@@ -7666,8 +7666,9 @@ nested evidence.
 > (input 30k/capture 25k/clipboard 25k/lock_hidden 20k) remains the historical
 > contract record. D152 keeps the 100,000-recovery union and rebalances it to
 > five 20,000-recovery sub-courts by adding `boundary_shell_protocols` for the
-> D146–D151 boundaries; the full revised 100,000 run is **NOT YET RUN**
-> (bounded smoke only). See §62 for the revised schedule/receipt/invariants.
+> D146–D151 boundaries; the full revised 100,000 run **PASSED** under D152
+> (`primitives-campaign-1798499885`, `-1798500243`, `-1798500593`,
+> `-1798500944`). See §62 for the revised schedule/receipt/invariants.
 
 The dedicated primitives campaign is a separately invoked, `#[ignore]`
 integration target (`tests/primitives_campaign.rs`, `./lab/run
@@ -9126,14 +9127,19 @@ accelerated paths.
   full Omarchy shell/desktop certification; full
   `behavior.global_shortcuts.workflow` certification remains OPEN.
 
-## 62. Extended primitives campaign schedule with `boundary_shell_protocols` (D152 part 1; full 100,000 run NOT YET RUN)
+## 62. Extended primitives campaign schedule with `boundary_shell_protocols` (D152; full 100,000 PASS)
 
 - **Scope / dependency boundary.** Test/docs-only revision of
   `tests/primitives_campaign.rs`, `tests/common/surface.rs` (reset stale
   focus-grab cleared count when a protocol id is reused for a new grab
-  object) and `lab/run` help text; D152 docs. No production `src/`,
-  dependency or `Cargo.lock` change; test-only code has no production budget
-  impact. The campaign remains `#[ignore]`, invoked only through
+  object) and `lab/run` help text; D152 docs. Test-only follow-up commit
+  `8adee12` pumps the long-lived boundary xdg clients (`win_a`/`win_b`,
+  1 ms/iteration) after the initial pre-fix shard 0 failure at boundary
+  iteration 336 proved the fixture never drained configures (bounded 4 KiB
+  wayland-backend outbound buffer kills a non-reading client); this changes
+  no production behavior or assertion. No production `src/`, dependency or
+  `Cargo.lock` change; test-only code has no production budget impact. The
+  campaign remains `#[ignore]`, invoked only through
   `./lab/run primitives-campaign` with the existing `lab-hooks` release
   build and bounded-container rules (§46); the command/options do not change.
 - **Revised schedule (union exactly 100,000; one worker SIGKILL/recovery per
@@ -9191,18 +9197,38 @@ accelerated paths.
   check counters cover stale/duplicate/wrong-target/reconnect/leak/cleanup
   checks. FD bounds remain constant within ±4 and RSS span/growth within
   recorded per-court bounds after warmup. A shard `PASS` requires
-  completed==expected and all zero invariants 0; union of four 20,000-split
-  shards must be exactly 100,000.
-- **Evidence / status.** Bounded smoke only in D152 part 1:
-  `primitives-campaign-1798498439` shard 0/100 **PASS 1,000/1,000** (200 per
-  court; wall 14,109 ms, container peak 575,184,896 B, oom 0; boundary court
-  898 ms, FD 27–27, RSS span/growth 100/100 KiB; all new branch counters
-  nonzero, all zero invariants 0), `shell-1798498474` focused compile PASS,
-  `fmt-1798498419` PASS, `clippy-1798498422` PASS, `test-1798498478` 508/0/45.
-  **FULL 100,000-recovery run NOT YET RUN / pending part 2** (planned four
-  serial shards `--shards 4 --shard S --timeout 3600`, 5,000/sub-court per
-  shard, 25,000/shard, union 100,000); budget/footprint NOT RUN (test/docs
-  only, production `src/` unchanged). See `docs/evidence.md` D152 and
+  completed==expected and all zero invariants 0; the union of four shards
+  over the five 20,000 sub-courts must be exactly 100,000 (20,000 per
+  sub-court, 25,000 per shard).
+- **Evidence / status.** Pre-fix failure (test fixture only, preserved):
+  `primitives-campaign-1798498639` shard 0 failed at boundary iteration 336
+  because long-lived xdg clients were never drained; fixed test-only in
+  `8adee12` and re-verified `shell-1798499850` boundary 400/400 PASS,
+  `shell-1798499871` focused compile PASS, `clippy-1798499875` PASS. Full
+  run on `8adee12`, `./lab/run doctor` `doctor-1798499881` PASS, four serial
+  release shards `./lab/run primitives-campaign --shards 4 --shard S
+  --timeout 3600` all **PASS**: S0 `primitives-campaign-1798499885` (wall
+  348,739 ms, container 356 s, peak 550,940,672 B, pids 29, oom_kill 0,
+  timed_out=no, 6,532 frame checks), S1
+  `primitives-campaign-1798500243` (347,466 ms, 348 s, 66,306,048 B, pids
+  10, oom 0, 6,514 frames), S2 `primitives-campaign-1798500593` (348,892
+  ms, 349 s, 66,875,392 B, pids 10, oom 0, 6,476 frames), S3
+  `primitives-campaign-1798500944` (349,597 ms, 350 s, 65,921,024 B, pids
+  10, oom 0, 6,563 frames). Each 25,000/25,000 (5,000/sub-court); union
+  **100,000/100,000**, all receipts `status=PASS`, all zero invariants 0
+  (forbidden frames/reconnect/raw leak/wrong target/stale completion); FD
+  constant per court: input 18–18, capture 15–15, clipboard 18–18,
+  lock_hidden 18–18, boundary 27–27; post-warmup RSS span/growth maxima
+  (KiB) input 1,884/1,392, capture 1,136/792, clipboard 1,932/1,264,
+  lock_hidden 1,128/736, boundary 952/664 over 128 samples/court/shard;
+  every aggregate branch counter nonzero (see `docs/evidence.md` D152).
+  Bounded smoke `primitives-campaign-1798498439` 1,000/1,000 PASS and
+  part-1 `fmt-1798498419`/`clippy-1798498422`/
+  `shell-1798498474`/`test-1798498478` remain historical; final
+  `test-1798501326` **PASS 508 passed / 0 failed / 45 ignored**; final
+  `./lab/run fmt` `fmt-1798501444` PASS after docs. Budget/footprint NOT
+  RUN (test/docs only, production `src/` unchanged). See `docs/evidence.md`
+  D152 and
   `docs/decisions.md` D152.
 - **Non-claims.** Same headless software-worker/synthetic Wayland client/
   real authority path scope as §46; no physical GPU/DRM/KMS/scanout/input/

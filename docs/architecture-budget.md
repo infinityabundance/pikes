@@ -1631,7 +1631,7 @@ D56/D58/D59/D61/D62/D63/D64/D65/D66/D67/D68/D73/D82/D83/D84/D85/D86/D87/D88/D89/
   physical GPU/DRM/input/seat/login; software-headless 320x240 only; no full
   Omarchy shell/desktop certification or general compatibility certification.
 
-### D152 schedule revision (extended primitives campaign `boundary_shell_protocols`, test/docs only; full 100,000 run NOT YET RUN)
+### D152 schedule revision (extended primitives campaign `boundary_shell_protocols`, test/docs only; full 100,000 PASS)
 
 - **Scope:** `tests/primitives_campaign.rs` rebalanced from four to five
   20,000-recovery sub-courts (still exactly 100,000 union): existing
@@ -1643,8 +1643,12 @@ D56/D58/D59/D61/D62/D63/D64/D65/D66/D67/D68/D73/D82/D83/D84/D85/D86/D87/D88/D89/
   presentation-worker SIGKILL/recovery per iteration. Test-only
   `tests/common/surface.rs` resets stale focus-grab cleared counts on reused
   protocol ids and `lab/run` help text updates counts; receipt adds
-  `boundary_counters_total`. No production `src/`, dependency, protocol or
-  `Cargo.lock` change; test-only code has no production/binary budget impact.
+  `boundary_counters_total`. Test-only follow-up `8adee12` pumps long-lived
+  boundary xdg clients each iteration after a pre-fix shard 0 failure
+  diagnosed a non-draining fixture (wayland-backend 4 KiB outbound buffer)
+  — no production bug/change or weakened assertion. No production `src/`,
+  dependency, protocol or `Cargo.lock` change; test-only code has no
+  production/binary budget impact.
 - **Budget/footprint:** **NOT RUN** because only test/doc files changed and
   no production/binary artifact is affected; tests are excluded from
   production SLOC/binary budgets. D150/D151 measured production ceilings
@@ -1661,8 +1665,24 @@ D56/D58/D59/D61/D62/D63/D64/D65/D66/D67/D68/D73/D82/D83/D84/D85/D86/D87/D88/D89/
   B, `oom_kill=0`; boundary court wall 898 ms, FD 27–27, RSS span/growth
   100/100 KiB, all branch counters nonzero, zero invariants 0); default
   `test-1798498478` **508 passed / 0 failed / 45 ignored** (unchanged).
-  **FULL 100,000-recovery run NOT YET RUN** (part 2: four serial release
-  shards, 25,000/shard). See `docs/decisions.md` D152,
+  Pre-fix shard-0 failure artifact `primitives-campaign-1798498639`
+  preserved (test-fixture drain bug); post-fix `shell-1798499871` compile
+  PASS, `clippy-1798499875` PASS, `shell-1798499850` boundary 400/400 PASS.
+  Full 100,000-recovery run on `8adee12`: `./lab/run doctor`
+  `doctor-1798499881` PASS; four serial release shards (5,000 per sub-court
+  = 25,000/shard) all **PASS**: S0 `primitives-campaign-1798499885` (wall
+  348,739 ms, container 356 s, peak 550,940,672 B, pids 29, oom 0), S1
+  `primitives-campaign-1798500243` (347,466 ms, 348 s, 66,306,048 B, pids
+  10, oom 0), S2 `primitives-campaign-1798500593` (348,892 ms, 349 s,
+  66,875,392 B, pids 10, oom 0), S3 `primitives-campaign-1798500944`
+  (349,597 ms, 350 s, 65,921,024 B, pids 10, oom 0); union
+  **100,000/100,000** across five 20,000 sub-courts, all receipts
+  `status=PASS`, 26,085 frame checks, all zero invariants 0; boundary court
+  FD 27–27, RSS span/growth ≤952/≤664 KiB per shard; every aggregate court
+  and boundary branch counter nonzero. Final `./lab/run test`
+  `test-1798501326` **508 passed / 0 failed / 45 ignored**; final
+  `./lab/run fmt` `fmt-1798501444` PASS after docs. See
+  `docs/decisions.md` D152,
   `docs/evidence.md` D152 and `docs/contracts.md` §62.
 - **Non-claims:** same headless software-worker/synthetic-Wayland-client/
   real-authority scope; no physical GPU/DRM/KMS/scanout/input/seat/login,

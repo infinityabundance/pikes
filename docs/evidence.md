@@ -9418,8 +9418,9 @@ no host devices, no Python). Artifacts are fresh under `lab/artifacts/`.
 > (30k/25k/25k/20k) and its full-run evidence below remain unchanged as the
 > historical record. D152 rebalances the same 100,000-recovery union to five
 > 20,000 sub-courts (adding `boundary_shell_protocols` for D146–D151
-> boundaries); the full revised 100,000 run is **NOT YET RUN** (bounded smoke
-> only). See D152 evidence at the end of this document.
+> boundaries); the full revised 100,000 run **PASSED** under D152
+> (`primitives-campaign-1798499885`, `-1798500243`, `-1798500593`,
+> `-1798500944`). See D152 evidence at the end of this document.
 
 - **Scope:** new ignored integration campaign `tests/primitives_campaign.rs`
   and `./lab/run primitives-campaign` (contract §46, D136) running exactly
@@ -11116,7 +11117,7 @@ no host devices, no Python). Artifacts are fresh under `lab/artifacts/`.
   Omarchy shell/desktop or general compatibility certification; full
   `behavior.global_shortcuts.workflow` certification remains OPEN.
 
-## Record: D152 extended 100,000-recovery primitives campaign schedule — `boundary_shell_protocols` added (FULL 100,000 RUN NOT YET RUN; bounded smoke only)
+## Record: D152 extended 100,000-recovery primitives campaign — `boundary_shell_protocols` added (FULL 100,000 PASS)
 
 - **Scope (test/docs only):** revise `tests/primitives_campaign.rs` to the
   D152 five-sub-court schedule totaling exactly **100,000** recoveries:
@@ -11177,11 +11178,138 @@ no host devices, no Python). Artifacts are fresh under `lab/artifacts/`.
   transition deliberately leaves one pre-lock press unpaired to prove lock
   release-pairing cleanup/no stray release after unlock.) Smoke unions:
   200×5 = 1,000; full-run union remains five 20,000 = 100,000.
-- **Explicit FULL RUN status:** **NOT YET RUN / pending part 2.** Planned
-  part 2: four serial release shards `--shards 4 --shard S --timeout 3600`
-  (`S=0..3`: 5,000 per sub-court/shard, 25,000/shard, union 100,000), with
-  per-shard receipts, counter union and FD/RSS trends recorded; no full
-  100,000-recovery PASS is claimed in D152 part 1.
+- **Pre-fix shard 0 failure and honest diagnosis (test-harness only):**
+  the first full-run attempt on `6a03478` (artifact
+  `primitives-campaign-1798498639`) failed in shard 0 at
+  `boundary_shell_protocols` global iteration 336 with
+  `timeout waiting for boundary lock deactivates foreign handles`. Root
+  cause was the test fixture: long-lived `win_a`/`win_b` xdg clients never
+  drained their event queues, so pending configures filled wayland-backend's
+  bounded 4 KiB server outbound buffer and the server killed the client
+  (`client_disconnected`) when `write_message`/`flush` failed; no production
+  `src/` bug was found and no assertion was weakened. Fix commit `8adee12`
+  adds `win_a.pump(1 ms)`/`win_b.pump(1 ms)` each iteration (test-only, 9
+  lines). Boundary-only release verification after the fix:
+  `shell-1798499850` **PASS 400/400** in 2.53 s; focused compile
+  `shell-1798499871` PASS; `clippy-1798499875` PASS. The failed artifact is
+  preserved alongside the passing four-shard records.
+- **Full 100,000-recovery run (PASS; code tree `8adee12`, release+lab-hooks,
+  hardware/container limits 4 GiB RAM, 0 swap, 2 CPUs, 256 PIDs):**
+  `./lab/run doctor` `doctor-1798499881` PASS; then four serial shards
+  `./lab/run primitives-campaign --shards 4 --shard S --timeout 3600`:
+
+  | Shard | Artifact | Expected/Completed | Receipt wall ms | Container s | Peak B | PIDs peak | `oom_kill` | `timed_out` | Frame checks |
+  |---:|---|---:|---:|---:|---:|---:|---:|---|---:|
+  | 0 | `primitives-campaign-1798499885` | 25,000/25,000 | 348,739 | 356 | 550,940,672 | 29 | 0 | no | 6,532 |
+  | 1 | `primitives-campaign-1798500243` | 25,000/25,000 | 347,466 | 348 | 66,306,048 | 10 | 0 | no | 6,514 |
+  | 2 | `primitives-campaign-1798500593` | 25,000/25,000 | 348,892 | 349 | 66,875,392 | 10 | 0 | no | 6,476 |
+  | 3 | `primitives-campaign-1798500944` | 25,000/25,000 | 349,597 | 350 | 65,921,024 | 10 | 0 | no | 6,563 |
+
+  All four receipts report `status=PASS`, `shards=4`, each sub-court
+  5,000/5,000 and remaining 0; union **100,000/100,000** across five 20,000
+  sub-courts (total receipt wall 1,394,694 ms). Every shard has
+  `forbidden_frames_total=0`, `reconnect_events_total=0`,
+  `raw_leak_events_total=0`, `wrong_target_events_total=0`,
+  `stale_completion_accepts_total=0` (26,085 frame checks total). Receipts:
+  `primitives-campaign-shard-0-of-4.json` … `-3-of-4.json`.
+
+- **Per-court aggregate (sum of four shard receipts):**
+
+  | Sub-court | Expected/Completed | Shard sessions | Court wall ms | FD bounds | RSS span/growth KiB per shard (max) | Zero invariants |
+  |---|---:|---:|---:|---|---|---|
+  | `primitive_input` | 20,000/20,000 | 4 | 368,459 | 18–18 | 1,732–1,884 / 176–1,392 | 0 |
+  | `primitive_capture` | 20,000/20,000 | 4 | 51,443 | 15–15 | 1,092–1,136 / 28–792 | 0 |
+  | `primitive_clipboard` | 20,000/20,000 | 4 | 141,878 | 18–18 | 1,772–1,932 / 1,136–1,264 | 0 |
+  | `primitive_lock_hidden` | 20,000/20,000 | 4 | 706,250 | 18–18 | 1,044–1,128 / 136–736 | 0 |
+  | `boundary_shell_protocols` | 20,000/20,000 | 4 | 126,656 | 27–27 | 948–952 / 632–664 | 0 |
+
+  All courts have 128 trend samples per shard and constant FD bounds; no
+  post-warmup unbounded FD/RSS growth was observed. Per-court shard wall
+  ranges: input 91,678–92,909 ms, capture 12,618–13,246 ms, clipboard
+  35,230–36,159 ms, lock_hidden 176,175–176,880 ms, boundary 31,447–31,878
+  ms. Latency detail (per-shard µs p50/p95/p99/max) is in each artifact
+  `console.log`; representative boundary court S0 detect
+  404/1,021/1,065/1,171, recover 1,315/2,388/2,473/2,852, verify
+  922/1,522/1,684/1,891; S3 detect 406/1,022/1,075/1,467, recover
+  1,315/2,408/2,506/2,897, verify 922/1,587/1,699/1,864.
+
+- **Aggregate exercised branches across all four shards (nonzero every
+  court, including all new D146–D151 boundaries):**
+  - `primitive_input`: idle kills 13,665 / active 1,250 / paused 2,527 /
+    pre-ready paused 2,558; paused-recovery actions 5,085; post-recovery
+    verified 20,000; stale pre-kill rejects 20,000; clicks 28,177 / keys
+    5,852 / moves 4,006 / axes 1,965; rejects stale_session 2,057 /
+    stale_layout 2,012 / unknown_window 1,927 / invalid_target 3,918 /
+    not_focused 2,054 / unsupported_version 1,949 / invalid_action 2,033 /
+    invalid_request 1,968; hidden checks+rejects 2,082; journal redaction
+    checks 79.
+  - `primitive_capture`: idle kills 13,801 / active 1,217 / paused 2,522 /
+    pre-ready paused 2,460; captures ok 40,156 (all fresh_worker);
+    recovering unavailable 4,982; rejects stale_session 4,844 /
+    stale_layout 4,894 / unknown_window 2,779 / window_gone 312 /
+    invalid_target 2,441 / invalid_request 2,357 / unsupported_version
+    2,373 / locked 312; hidden captures+input rejects 2,500; no-leak 156;
+    stale-completion 40,000.
+  - `primitive_clipboard`: idle kills 12,520 / active 2,509 / paused 2,495 /
+    pre-ready paused 2,476; serial sets 20,000 (primary 20,000); reuse ok
+    2,500 / over-bound silent rejects 1,250; focus-offer refreshes 19,844;
+    fd transfers 2,907 clipboard (1,094 primary) totaling 124,898 exact
+    bytes; wrong-connection rejects 1,250 / wrong-seat 156; owner-disconnect
+    clears 156; focus-enter accepts 156 / single-use rejects 156; lock clears
+    156 / locked set rejects 312; preserved across recovery 19,844;
+    post-unlock fresh 156 / stale rejects 156; no-leak 79; lock-state
+    preserved 156.
+  - `primitive_lock_hidden`: idle kills 14,999 / paused 5,001; lock cycles
+    20,000; engaging/locked checks 20,000 each; kills engaging 4,032 /
+    locked 15,968; input+clipboard rejects 35,968 each; capture rejects
+    35,968; clipboard clears 20,000 / sets 20,000; state preserved 20,000;
+    unlocks 20,000; post-unlock inputs+captures 20,000 each / fresh selection
+    20,000; stale rejects 40,000 generation + 20,000 selection; hidden
+    checks/captures/input rejects 13,206 (commits 2,053); forbidden frames
+    26,085; unlock frames 20,000.
+  - `boundary_shell_protocols`: recoveries 20,000; foreign initial events 8 /
+    titles 27,439 / appids 4,886 / states 23,775 / activate 2,522 / close
+    1,250 / closed 1,250 / stale ignored 1,250 / fullscreen 2,551 /
+    workspace 2,497 / recovery 20,000; mapping ok 40,000 / one-shot 40,000 /
+    recovery 20,000 / cleanup 41,875 / failed 1,875 (closed 1,250, stale
+    625) / wrong-client rejected 625; grab activate 21,250 / inside 20,000 /
+    motion no-clear 20,000 / keyboard 20,000 / outside clear 11,682 / commit
+    clear 2,343 / surface-destroy clear 1,250 / destroy 3,636 / replace
+    2,339 / lock clear 1,250 / recovery 18,750 / cleanup 20,000; shortcut
+    adapter install 4 / register 4 / pressed 41,875 / released 40,625 /
+    timestamps 41,875 / unknown target no-event 20,000 / unrelated chord
+    no-event 20,000 / duplicate release 5,000 / duplicate rejected 313 /
+    bounds rejected 79 / lock suppressed 1,250 / destroy cleanup 313 /
+    disconnect cleanup 312 / recovery 20,000; region empty click-through
+    25,000 / add hit 20,000 / subtract hole 20,000 / commit update 40,000 /
+    clear whole 5,000 / recovery 20,000; lock transitions 1,250 with
+    grab-cleared/shortcut-suppressed/foreign-refused/kill-locked/
+    stale-cleanup/restore/connection-preserved 1,250 each; no-stale/
+    duplicate/wrong-target/reconnect/leak/cleanup checks 20,000 each.
+    (`shortcut_pressed` exceeds `shortcut_released` by 1,250 because each
+    lock transition deliberately leaves one pre-lock press unpaired to prove
+    lock release-pairing cleanup/no stray release after unlock.)
+
+- **What this proves / honest non-claims:** inside the pinned bounded lab on
+  the release `lab-hooks` build, on the real authority/worker path with
+  synthetic Wayland clients and the software headless worker (320×240), the
+  revised five-sub-court campaign executed 100,000 seeded recoveries
+  (20,000 each, one presentation-worker SIGKILL/recovery per iteration),
+  exercising D146–D151 foreign-toplevel/mapping/focus-grab/global-shortcut/
+  layer-input-region/lock boundaries through worker recovery and lock
+  transitions with zero forbidden frames/reconnect/raw-leak/wrong-target/
+  stale-completion and bounded FD/RSS trends. It does not claim physical
+  GPU/DRM/KMS/scanout/presentation/input/seat/login, real toolkit/browser or
+  real-shell-at-100k behavior, nested parent-hidden placement, accelerated
+  path, device-loss or authority-crash behavior; paused-restore latencies
+  include harness hold; mapping wrong-client injection is rejected
+  fail-closed by Wayland object scoping without an address. No production
+  `src/`, dependency or `Cargo.lock` change; `./lab/run budget` and
+  `./lab/run footprint` **NOT RUN** (test/docs-only; tests excluded from
+  budgets; D150/D151 production ceilings remain current baseline).
+  `./lab/run test` after the test-only fix `test-1798501326` **PASS 508
+  passed / 0 failed / 45 ignored**; final `./lab/run fmt` `fmt-1798501444`
+  PASS after docs.
 - **Non-claims:** headless software presentation worker, synthetic real
   Wayland client fixtures, real authority path only; no physical GPU/DRM/
   KMS/scanout/presentation/input/seat/login, no real toolkit/browser or

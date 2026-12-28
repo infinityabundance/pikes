@@ -8597,7 +8597,10 @@ integration or model is implemented.
 > D136 run remain the historical record. D152 keeps the 100,000-recovery
 > union and rebalances it to five 20,000 sub-courts, adding
 > `boundary_shell_protocols` for the D146–D151 boundaries; the full revised
-> 100,000 run is **NOT YET RUN** (bounded smoke only). See D152 below.
+> 100,000 run **PASSED** under D152 (artifacts
+> `primitives-campaign-1798499885`, `primitives-campaign-1798500243`,
+> `primitives-campaign-1798500593`, `primitives-campaign-1798500944`). See
+> D152 below.
 
 - **Context:** the control-plane v5 agent primitives (`input`, `capture`),
   bounded clipboard/primary selection and lock/hidden-workspace handling added
@@ -10479,7 +10482,7 @@ integration or model is implemented.
   Omarchy shell/desktop or general compatibility certification; full
   `behavior.global_shortcuts.workflow` certification remains OPEN.
 
-## D152 — Extended 100,000-recovery primitives campaign with `boundary_shell_protocols` (schedule revision; full run pending)
+## D152 — Extended 100,000-recovery primitives campaign with `boundary_shell_protocols` (full 100,000 PASS)
 
 - **Context:** since D136, authority boundaries for
   `zwlr_foreign_toplevel_manager_v1` v3 (D146), layer/layer-popup
@@ -10496,7 +10499,12 @@ integration or model is implemented.
   `primitive_clipboard` 20,000, `primitive_lock_hidden` 20,000, and new
   `boundary_shell_protocols` 20,000 (court id 35; existing court ids 31–34
   and all existing sub-court logic/assertions unchanged; only counts, seed
-  partition, header and receipt expectations change). The new court uses one
+  partition, header and receipt expectations change). Test-only follow-up
+  commit `8adee12` drains the long-lived boundary xdg clients (`win_a`/
+  `win_b.pump(1 ms)`) each iteration after an initial pre-fix shard 0 failure
+  at boundary iteration 336 showed the fixture never reading its configures
+  (wayland-backend kills a client whose bounded 4 KiB outbound buffer fills);
+  no production `src/`, assertion or dependency changed. The new court uses one
   long-lived WM-enabled session per shard with real Wayland clients and one
   real presentation-worker SIGKILL/recovery per iteration (`SplitMix64` seed
   from court id 35 + global schedule index; contiguous `[total*shard/shards,
@@ -10531,7 +10539,9 @@ integration or model is implemented.
   change.
 - **Validation (bounded, serial, `./lab/run` only):** focused compile
   `shell-1798498474` PASS; `fmt-1798498419` PASS; `clippy-1798498422` PASS;
-  bounded smoke
+  post-drain-fix focused compile `shell-1798499871` PASS; `clippy-1798499875`
+  PASS; boundary-only 400-iteration release check `shell-1798499850` PASS
+  (400/400, 2.53 s); bounded smoke
   `./lab/run primitives-campaign --shards 100 --shard 0 --max-seconds 120
   --timeout 900` `primitives-campaign-1798498439` **PASS 1,000/1,000**
   (200 per sub-court, release+lab-hooks; wall 14,109 ms, container peak
@@ -10554,16 +10564,59 @@ integration or model is implemented.
   kill-locked/stale-cleanup/restore/connection-preserved 13 each; no-stale/
   duplicate/wrong-target/reconnect/leak/cleanup checks 200 each).
   `./lab/run test` `test-1798498478` **PASS 508 passed / 0 failed /
-  45 ignored** (default suite and ignored count unchanged from D151).
-  Budget/footprint **NOT RUN** (test/docs-only; production `src/` unchanged
-  and tests excluded from budgets; D150/D151 production ceilings remain the
-  current baseline).
-- **FULL 100,000-RECOVERY RUN: NOT YET RUN.** Part 1 records only the
-  revised schedule and bounded smoke. Part 2 will run four serial release
-  shards `./lab/run primitives-campaign --shards 4 --shard S --timeout 3600`
-  (`S=0..3`, 5,000 per sub-court per shard = 25,000/shard; union 100,000),
-  record per-shard receipts/artifacts/counters and update docs with full
-  evidence; no full-run PASS is claimed here.
+  45 ignored** (default suite and ignored count unchanged from D151); final
+  `./lab/run test` after the drain fix `test-1798501326` **PASS 508 passed /
+  0 failed / 45 ignored**.
+- **FULL 100,000-RECOVERY RUN: PASS** on code tree `8adee12` (schedule
+  `6a03478` + test-only drain fix), `./lab/run doctor` `doctor-1798499881`
+  PASS. Four serial release shards `./lab/run primitives-campaign --shards 4
+  --shard S --timeout 3600` (`S=0..3`) all **PASS**, each 25,000/25,000
+  (5,000 per sub-court): S0 `primitives-campaign-1798499885` (wall 348,739
+  ms, container 356 s, peak 550,940,672 B, pids peak 29, oom_kill 0,
+  timed_out=no), S1 `primitives-campaign-1798500243` (347,466 ms, 348 s,
+  66,306,048 B, pids 10, oom 0), S2 `primitives-campaign-1798500593`
+  (348,892 ms, 349 s, 66,875,392 B, pids 10, oom 0), S3
+  `primitives-campaign-1798500944` (349,597 ms, 350 s, 65,921,024 B, pids
+  10, oom 0); union **100,000/100,000**, remaining 0, all receipts
+  status=PASS. Zero invariants across all shards: `forbidden_frames=0`
+  (26,085 frame checks), `reconnect_events=0`, `raw_leak_events=0`,
+  `wrong_target_events=0`, `stale_completion_accepts=0`. Aggregate court
+  counters (all five courts nonzero branch coverage; 20,000 recoveries each):
+  input clicks 28,177/keys 5,852/moves 4,006/axes 1,965/rejects 15,918/
+  hidden checks+rejects 2,082/journal redaction 79; capture ok 40,156/
+  recovering unavailable 4,982/rejects 18,000/hidden 2,500/no-leak 156/
+  stale-completion 40,000; clipboard serial sets 20,000/primary 20,000/
+  reuse ok 2,500/over-bound rejects 1,250/focus refresh 19,844/transfers
+  2,907 clipboard + 1,094 primary (124,898 B)/wrong-conn 1,250/wrong-seat
+  156/disconnect clears 156/lock clears 156/post-unlock fresh+stale 156/
+  no-leak 79; lock_hidden lock cycles 20,000/engaging 20,000/locked 20,000/
+  kills engaging 4,032+locked 15,968/input+clipboard rejects 35,968 each/
+  capture rejects 35,968/clipboard clears 20,000/unlocks 20,000/post-unlock
+  fresh 60,000/stale rejects 40,000+20,000/hidden checks+captures+input
+  rejects 13,206 (commits 2,053)/forbidden frames 26,085/unlock frames
+  20,000; boundary recoveries 20,000, foreign initial 8/titles 27,439/
+  appids 4,886/states 23,775/activate 2,522/close 1,250/closed 1,250/
+  stale ignored 1,250/fullscreen 2,551/workspace 2,497/recovery 20,000;
+  mapping ok 40,000/one-shot 40,000/recovery 20,000/cleanup 41,875/failed
+  1,875 (closed 1,250, stale 625)/wrong-client rejected 625; grab activate
+  21,250/inside 20,000/motion 20,000/keyboard 20,000/outside clear 11,682/
+  commit clear 2,343/surface-destroy clear 1,250/destroy 3,636/replace
+  2,339/lock clear 1,250/recovery 18,750/cleanup 20,000; shortcut adapter
+  install 4/register 4/pressed 41,875/released 40,625/timestamps 41,875/
+  unknown-target 20,000/unrelated 20,000/duplicate-release 5,000/duplicate
+  rejected 313/bounds rejected 79/lock suppressed 1,250/destroy cleanup
+  313/disconnect cleanup 312/recovery 20,000; region empty click-through
+  25,000/add hit 20,000/subtract hole 20,000/commit update 40,000/clear
+  whole 5,000/recovery 20,000; lock transitions 1,250 with grab-cleared/
+  shortcut-suppressed/foreign-refused/kill-locked/stale-cleanup/restore/
+  connection-preserved 1,250 each; no-stale/duplicate/wrong-target/
+  reconnect/leak/cleanup checks 20,000 each. Boundary court FD 27–27 and RSS
+  span/growth ≤952/≤664 KiB per shard; every other court FD constant and
+  bounded RSS span/growth. `./lab/run test` `test-1798501326` PASS 508/0/45;
+  final `./lab/run fmt` `fmt-1798501444` PASS after docs. Budget/footprint
+  **NOT RUN** (test/docs-only; production `src/` unchanged and tests
+  excluded from budgets; D150/D151 production ceilings remain the current
+  baseline).
 - **Non-claims:** same headless software-worker/synthetic-Wayland-client/
   real-authority path scope as D136; no physical GPU/DRM/KMS/scanout/
   presentation/input/seat/login, no real toolkit/browser in this campaign,
