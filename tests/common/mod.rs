@@ -36,6 +36,7 @@ use wayland_protocols::xdg::shell::client::{
 };
 use wayland_protocols_wlr::layer_shell::v1::client::{zwlr_layer_shell_v1, zwlr_layer_surface_v1};
 
+pub mod data_control;
 pub mod surface;
 
 pub const FIXTURE_WIDTH: u32 = 160;
@@ -484,6 +485,7 @@ struct LaunchSpec<'a> {
     output_size: Option<(u32, u32)>,
     trusted_lockers: Vec<PathBuf>,
     trusted_input_sources: Vec<PathBuf>,
+    trusted_data_control: Vec<PathBuf>,
     quarantine_hold: Option<PathBuf>,
     input_source: bool,
     test_input_epoch_fence: bool,
@@ -507,6 +509,7 @@ impl<'a> LaunchSpec<'a> {
             output_size: None,
             trusted_lockers: default_trusted_lockers(),
             trusted_input_sources: default_trusted_input_sources(),
+            trusted_data_control: Vec::new(),
             quarantine_hold: None,
             input_source: false,
             test_input_epoch_fence: false,
@@ -705,6 +708,18 @@ impl SessionProc {
         Self::launch_internal(spec)
     }
 
+    /// Launch with an explicit trusted data-control executable allowlist
+    /// (empty default = globals omitted, fail-closed).
+    pub fn launch_with_data_control_allowlist(
+        stall_ms: u64,
+        retire_ms: u64,
+        allowlist: &[PathBuf],
+    ) -> Self {
+        let mut spec = LaunchSpec::new(stall_ms, retire_ms);
+        spec.trusted_data_control = allowlist.to_vec();
+        Self::launch_internal(spec)
+    }
+
     /// Launch with the optional private input-source IPC bound at `input.sock`
     /// and the test binary process as the trusted input-source executable.
     pub fn launch_with_input_source(stall_ms: u64, retire_ms: u64) -> Self {
@@ -797,6 +812,7 @@ impl SessionProc {
             output_size,
             trusted_lockers,
             trusted_input_sources,
+            trusted_data_control,
             quarantine_hold,
             input_source,
             test_input_epoch_fence,
@@ -857,6 +873,9 @@ impl SessionProc {
         }
         for trusted in &trusted_input_sources {
             cmd.arg("--trusted-input-source").arg(trusted);
+        }
+        for trusted in &trusted_data_control {
+            cmd.arg("--trusted-data-control").arg(trusted);
         }
         if let Some(hold) = quarantine_hold {
             cmd.arg("--test-quarantine-hold").arg(hold);

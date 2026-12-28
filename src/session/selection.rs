@@ -5,17 +5,37 @@
 //! stored by the authority, and selection state is authority-owned only (it
 //! survives presentation-worker replacement and never persists across
 //! authority sessions). There is no clipboard history, synchronisation, drag
-//! and drop or content logging. See `docs/contracts.md` §40.
+//! and drop or content logging. Privileged `wlr-data-control` and
+//! `ext-data-control` clients share the same ownership state and are admitted
+//! only through a fail-closed executable allowlist. See `docs/contracts.md` §40.
 
 use std::collections::{HashMap, HashSet};
 use std::os::fd::{AsFd, OwnedFd};
 
+use smithay::reexports::wayland_protocols_wlr::data_control::v1::server::{
+    zwlr_data_control_device_v1::{self, ZwlrDataControlDeviceV1},
+    zwlr_data_control_manager_v1::{self, ZwlrDataControlManagerV1},
+    zwlr_data_control_offer_v1::{self, ZwlrDataControlOfferV1},
+    zwlr_data_control_source_v1::{self, ZwlrDataControlSourceV1},
+};
 use smithay::reexports::wayland_server::backend::ObjectId;
 use smithay::reexports::wayland_server::protocol::{
     wl_data_device, wl_data_device_manager, wl_data_offer, wl_data_source, wl_seat,
 };
 use smithay::reexports::wayland_server::{
     Client, DataInit, Dispatch, DisplayHandle, GlobalDispatch, New, Resource,
+};
+use wayland_protocols::ext::data_control::v1::server::ext_data_control_device_v1::{
+    self, ExtDataControlDeviceV1,
+};
+use wayland_protocols::ext::data_control::v1::server::ext_data_control_manager_v1::{
+    self, ExtDataControlManagerV1,
+};
+use wayland_protocols::ext::data_control::v1::server::ext_data_control_offer_v1::{
+    self, ExtDataControlOfferV1,
+};
+use wayland_protocols::ext::data_control::v1::server::ext_data_control_source_v1::{
+    self, ExtDataControlSourceV1,
 };
 use wayland_protocols::wp::primary_selection::zv1::server::zwp_primary_selection_device_manager_v1::{
     self, ZwpPrimarySelectionDeviceManagerV1,
@@ -30,6 +50,7 @@ use wayland_protocols::wp::primary_selection::zv1::server::zwp_primary_selection
     self, ZwpPrimarySelectionSourceV1,
 };
 
+use super::trust::peer_matches_trusted_executable;
 use super::{ConnectionId, PikesClientData, SessionLockPhase, SessionState};
 
 /// Advertised `wl_data_device_manager` version. Version 3 covers the data
@@ -38,6 +59,12 @@ use super::{ConnectionId, PikesClientData, SessionLockPhase, SessionState};
 pub(crate) const DATA_DEVICE_MANAGER_VERSION: u32 = 3;
 /// Advertised `zwp_primary_selection_device_manager_v1` version.
 pub(crate) const PRIMARY_SELECTION_VERSION: u32 = 1;
+/// Advertised `zwlr_data_control_manager_v1` version (v2 adds primary).
+pub(crate) const WLR_DATA_CONTROL_VERSION: u32 = 2;
+/// Advertised `ext_data_control_manager_v1` version.
+pub(crate) const EXT_DATA_CONTROL_VERSION: u32 = 1;
+/// Maximum configured `--trusted-data-control` allowlist entries.
+pub(super) const MAX_TRUSTED_DATA_CONTROL: usize = 8;
 
 /// Bounds on untrusted protocol state. Excess objects are still created as
 /// protocol objects (so clients are not terminated) but are not tracked.
@@ -48,16 +75,32 @@ pub(crate) const MAX_SELECTION_DEVICES_PER_CONNECTION: usize = 8;
 pub(crate) const MAX_SELECTION_MIME_TYPES: usize = 64;
 pub(crate) const MAX_SELECTION_MIME_BYTES: usize = 256;
 pub(crate) const MAX_SELECTION_MIME_TOTAL_BYTES: usize = 4096;
+/// Bound on live server-created offer resources (active + obsolete waiting for
+/// client destroy) per connection and globally. Further offers wait until the
+/// client destroys old offers, keeping hostile offer hoarding bounded.
+pub(crate) const MAX_SELECTION_OFFERS_PER_CONNECTION: usize = 128;
+pub(crate) const MAX_SELECTION_OFFERS: usize = 512;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum SelectionKind {
     Clipboard,
     Primary,
 }
 
+impl SelectionKind {
+    fn index(self) -> usize {
+        match self {
+            Self::Clipboard => 0,
+            Self::Primary => 1,
+        }
+    }
+}
+
 pub(crate) enum SourceHandle {
     Data(wl_data_source::WlDataSource),
     Primary(ZwpPrimarySelectionSourceV1),
+    WlrControl(ZwlrDataControlSourceV1),
+    ExtControl(ExtDataControlSourceV1),
 }
 
 impl SourceHandle {
@@ -65,13 +108,21 @@ impl SourceHandle {
         match self {
             Self::Data(source) => source.is_alive(),
             Self::Primary(source) => source.is_alive(),
+            Self::WlrControl(source) => source.is_alive(),
+            Self::ExtControl(source) => source.is_alive(),
         }
+    }
+
+    fn is_control(&self) -> bool {
+        matches!(self, Self::WlrControl(_) | Self::ExtControl(_))
     }
 
     fn cancel(&self) {
         match self {
             Self::Data(source) => source.cancelled(),
             Self::Primary(source) => source.cancelled(),
+            Self::WlrControl(source) => source.cancelled(),
+            Self::ExtControl(source) => source.cancelled(),
         }
     }
 
@@ -79,6 +130,8 @@ impl SourceHandle {
         match self {
             Self::Data(source) => source.send(mime_type, fd.as_fd()),
             Self::Primary(source) => source.send(mime_type, fd.as_fd()),
+            Self::WlrControl(source) => source.send(mime_type, fd.as_fd()),
+            Self::ExtControl(source) => source.send(mime_type, fd.as_fd()),
         }
     }
 }
@@ -89,6 +142,7 @@ pub(crate) struct SelectionSource {
     connection: ConnectionId,
     mime_types: Vec<String>,
     mime_bytes: usize,
+    used: bool,
 }
 
 #[derive(Clone)]
@@ -97,26 +151,96 @@ struct Owner {
     generation: u64,
 }
 
+/// Explicit per-device/per-selection notification state. `Pending` means no
+/// notification is outstanding and the next focus enter (or device creation
+/// for data-control) must send one, `Empty` means `selection(NULL)` was
+/// delivered, and `Active` means the current offer was delivered.
+#[derive(Clone, PartialEq, Eq)]
+enum Delivery {
+    Pending,
+    Empty,
+    Active { source: ObjectId, generation: u64 },
+}
+
 #[derive(Clone)]
-struct Delivered {
-    source: ObjectId,
-    generation: u64,
+enum DeviceRef {
+    Data(wl_data_device::WlDataDevice),
+    Primary(ZwpPrimarySelectionDeviceV1),
+    WlrControl(ZwlrDataControlDeviceV1),
+    ExtControl(ExtDataControlDeviceV1),
 }
 
-struct DataDeviceRecord {
+impl DeviceRef {
+    fn is_alive(&self) -> bool {
+        match self {
+            Self::Data(device) => device.is_alive(),
+            Self::Primary(device) => device.is_alive(),
+            Self::WlrControl(device) => device.is_alive(),
+            Self::ExtControl(device) => device.is_alive(),
+        }
+    }
+
+    fn client(&self) -> Option<Client> {
+        match self {
+            Self::Data(device) => device.client(),
+            Self::Primary(device) => device.client(),
+            Self::WlrControl(device) => device.client(),
+            Self::ExtControl(device) => device.client(),
+        }
+    }
+
+    fn id(&self) -> ObjectId {
+        match self {
+            Self::Data(device) => device.id(),
+            Self::Primary(device) => device.id(),
+            Self::WlrControl(device) => device.id(),
+            Self::ExtControl(device) => device.id(),
+        }
+    }
+
+    fn is_control(&self) -> bool {
+        matches!(self, Self::WlrControl(_) | Self::ExtControl(_))
+    }
+
+    fn supports(&self, kind: SelectionKind) -> bool {
+        match (self, kind) {
+            (Self::Data(_), SelectionKind::Clipboard) => true,
+            (Self::Primary(_), SelectionKind::Primary) => true,
+            (Self::WlrControl(device), SelectionKind::Primary) => device.version() >= 2,
+            (Self::WlrControl(_), SelectionKind::Clipboard) => true,
+            (Self::ExtControl(_), _) => true,
+            _ => false,
+        }
+    }
+
+    fn emits_version(&self) -> u32 {
+        match self {
+            Self::Data(device) => device.version(),
+            Self::Primary(device) => device.version(),
+            Self::WlrControl(device) => device.version(),
+            Self::ExtControl(device) => device.version(),
+        }
+    }
+
+    fn is_focus_kind(&self, kind: SelectionKind) -> bool {
+        matches!(
+            (self, kind),
+            (Self::Data(_), SelectionKind::Clipboard) | (Self::Primary(_), SelectionKind::Primary)
+        )
+    }
+
+    fn is_control_kind(&self, kind: SelectionKind) -> bool {
+        self.is_control() && self.supports(kind)
+    }
+}
+
+struct DeviceRecord {
     id: ObjectId,
     connection: ConnectionId,
     seat_id: ObjectId,
-    device: wl_data_device::WlDataDevice,
-    delivered: Option<Delivered>,
-}
-
-struct PrimaryDeviceRecord {
-    id: ObjectId,
-    connection: ConnectionId,
-    seat_id: ObjectId,
-    device: ZwpPrimarySelectionDeviceV1,
-    delivered: Option<Delivered>,
+    device: DeviceRef,
+    focused: bool,
+    delivery: [Delivery; 2],
 }
 
 struct OfferRecord {
@@ -130,9 +254,10 @@ struct OfferRecord {
 pub(crate) struct SelectionState {
     sources: HashMap<ObjectId, SelectionSource>,
     owners: HashMap<SelectionKind, Owner>,
-    data_devices: Vec<DataDeviceRecord>,
-    primary_devices: Vec<PrimaryDeviceRecord>,
+    devices: Vec<DeviceRecord>,
     offers: HashMap<ObjectId, OfferRecord>,
+    offer_counts: HashMap<ConnectionId, usize>,
+    open_offers: usize,
     generation: u64,
 }
 
@@ -158,49 +283,46 @@ pub struct PrimaryDeviceData {
 
 pub struct PrimarySourceData;
 
-pub struct OfferData;
-
-impl std::fmt::Debug for DataDeviceManagerData {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("DataDeviceManagerData")
-    }
+pub struct OfferData {
+    connection: ConnectionId,
 }
 
-impl std::fmt::Debug for DataDeviceData {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("DataDeviceData")
-    }
+pub struct ControlManagerData {
+    connection: ConnectionId,
+    authorized: bool,
 }
 
-impl std::fmt::Debug for DataSourceData {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("DataSourceData")
-    }
+pub struct ControlDeviceData {
+    connection: ConnectionId,
+    authorized: bool,
 }
 
-impl std::fmt::Debug for PrimaryManagerData {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("PrimaryManagerData")
-    }
+pub struct ControlSourceData {
+    authorized: bool,
 }
 
-impl std::fmt::Debug for PrimaryDeviceData {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("PrimaryDeviceData")
-    }
+macro_rules! debug_data {
+    ($($ty:ty => $name:expr),* $(,)?) => {
+        $(impl std::fmt::Debug for $ty {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str($name)
+            }
+        })*
+    };
 }
 
-impl std::fmt::Debug for PrimarySourceData {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("PrimarySourceData")
-    }
-}
-
-impl std::fmt::Debug for OfferData {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("OfferData")
-    }
-}
+debug_data!(
+    DataDeviceManagerData => "DataDeviceManagerData",
+    DataDeviceData => "DataDeviceData",
+    DataSourceData => "DataSourceData",
+    PrimaryManagerData => "PrimaryManagerData",
+    PrimaryDeviceData => "PrimaryDeviceData",
+    PrimarySourceData => "PrimarySourceData",
+    OfferData => "OfferData",
+    ControlManagerData => "ControlManagerData",
+    ControlDeviceData => "ControlDeviceData",
+    ControlSourceData => "ControlSourceData",
+);
 
 fn client_connection(client: &Client) -> ConnectionId {
     client
@@ -219,7 +341,16 @@ fn valid_actions(mask: u32) -> bool {
     mask & !0b111 == 0
 }
 
+fn new_delivery() -> [Delivery; 2] {
+    [Delivery::Pending, Delivery::Pending]
+}
+
 impl SelectionState {
+    fn remove_offers_for_device_kind(&mut self, device: &ObjectId, kind: SelectionKind) {
+        self.offers
+            .retain(|_, offer| &offer.device != device || offer.kind != kind);
+    }
+
     fn remove_offers_for_device(&mut self, device: &ObjectId) {
         self.offers.retain(|_, offer| &offer.device != device);
     }
@@ -242,20 +373,10 @@ impl SessionState {
             .map(|(_, _, token)| *token)
     }
 
-    fn selection_desired(
-        &self,
-        kind: SelectionKind,
-        connection: ConnectionId,
-        seat_token: Option<u32>,
-    ) -> Option<(ObjectId, u64, Vec<String>)> {
+    fn selection_desired_any(&self, kind: SelectionKind) -> Option<(ObjectId, u64, Vec<String>)> {
         if !self.selection_unlocked() {
             return None;
         }
-        let seat_token = seat_token?;
-        if self.input.keyboard_focus()?.connection != connection {
-            return None;
-        }
-        let _ = seat_token;
         let owner = self.selection.owners.get(&kind)?;
         let source = self.selection.sources.get(&owner.source)?;
         if source.kind != kind || !source.handle.is_alive() {
@@ -268,134 +389,335 @@ impl SessionState {
         ))
     }
 
-    /// Send selection/offer events to every tracked data device according to
-    /// current keyboard focus, lock state and owner. Focus-less devices get a
-    /// NULL selection; previously focused devices are cleared on focus loss.
-    pub(super) fn refresh_selection_offers(&mut self) {
-        let data_count = self.selection.data_devices.len();
-        for index in 0..data_count {
-            let (device_id, connection, seat_id, device, version) = {
-                let record = &self.selection.data_devices[index];
-                (
-                    record.id.clone(),
-                    record.connection,
-                    record.seat_id.clone(),
-                    record.device.clone(),
-                    record.device.version(),
-                )
-            };
-            if !device.is_alive() {
-                continue;
-            }
-            let token = self.selection_seat_token(connection, &seat_id);
-            let desired = self.selection_desired(SelectionKind::Clipboard, connection, token);
-            let delivered = self.selection.data_devices[index]
-                .delivered
-                .as_ref()
-                .map(|entry| (entry.source.clone(), entry.generation));
-            match (desired, delivered) {
-                (None, None) => {}
-                (None, Some(_)) => {
-                    device.selection(None);
-                    self.selection.data_devices[index].delivered = None;
-                    self.selection.remove_offers_for_device(&device_id);
-                }
-                (Some((source, generation, _)), Some((old_source, old_generation)))
-                    if source == old_source && generation == old_generation => {}
-                (Some((source, generation, mime_types)), _) => {
-                    let Some(client) = device.client() else {
-                        continue;
-                    };
-                    let Ok(offer) = client
-                        .create_resource::<wl_data_offer::WlDataOffer, OfferData, SessionState>(
-                            &self.display_handle,
-                            version,
-                            OfferData,
-                        )
-                    else {
-                        continue;
-                    };
-                    device.data_offer(&offer);
-                    for mime_type in &mime_types {
-                        offer.offer(mime_type.clone());
-                    }
-                    device.selection(Some(&offer));
-                    self.selection.remove_offers_for_device(&device_id);
-                    self.selection.offers.insert(
-                        offer.id(),
-                        OfferRecord {
-                            kind: SelectionKind::Clipboard,
-                            source: source.clone(),
-                            device: device_id.clone(),
-                            connection,
-                        },
-                    );
-                    self.selection.data_devices[index].delivered =
-                        Some(Delivered { source, generation });
-                }
+    fn selection_desired(
+        &self,
+        kind: SelectionKind,
+        connection: ConnectionId,
+        seat_token: Option<u32>,
+    ) -> Option<(ObjectId, u64, Vec<String>)> {
+        seat_token?;
+        if self.input.keyboard_focus()?.connection != connection {
+            return None;
+        }
+        self.selection_desired_any(kind)
+    }
+
+    fn selection_can_open_offer(&self, connection: ConnectionId) -> bool {
+        self.selection.open_offers < MAX_SELECTION_OFFERS
+            && self
+                .selection
+                .offer_counts
+                .get(&connection)
+                .copied()
+                .unwrap_or(0)
+                < MAX_SELECTION_OFFERS_PER_CONNECTION
+    }
+
+    fn selection_note_offer_opened(&mut self, connection: ConnectionId) {
+        self.selection.open_offers = self.selection.open_offers.saturating_add(1);
+        let count = self.selection.offer_counts.entry(connection).or_insert(0);
+        *count = count.saturating_add(1);
+    }
+
+    fn selection_offer_destroyed(&mut self, offer_id: &ObjectId, connection: ConnectionId) {
+        self.selection.offers.remove(offer_id);
+        if let Some(count) = self.selection.offer_counts.get_mut(&connection) {
+            *count = count.saturating_sub(1);
+            self.selection.open_offers = self.selection.open_offers.saturating_sub(1);
+            if *count == 0 {
+                self.selection.offer_counts.remove(&connection);
             }
         }
-        let primary_count = self.selection.primary_devices.len();
-        for index in 0..primary_count {
-            let (device_id, connection, seat_id, device) = {
-                let record = &self.selection.primary_devices[index];
+    }
+
+    fn selection_emit_none(&self, kind: SelectionKind, device: &DeviceRef) {
+        match (device, kind) {
+            (DeviceRef::Data(device), SelectionKind::Clipboard) => device.selection(None),
+            (DeviceRef::Primary(device), SelectionKind::Primary) => device.selection(None),
+            (DeviceRef::WlrControl(device), SelectionKind::Clipboard) => device.selection(None),
+            (DeviceRef::WlrControl(device), SelectionKind::Primary) if device.version() >= 2 => {
+                device.primary_selection(None);
+            }
+            (DeviceRef::ExtControl(device), SelectionKind::Clipboard) => device.selection(None),
+            (DeviceRef::ExtControl(device), SelectionKind::Primary) => {
+                device.primary_selection(None);
+            }
+            _ => {}
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn selection_emit_offer(
+        &mut self,
+        device_id: &ObjectId,
+        connection: ConnectionId,
+        device: &DeviceRef,
+        kind: SelectionKind,
+        source_id: ObjectId,
+        _generation: u64,
+        mime_types: &[String],
+    ) -> bool {
+        if !device.supports(kind) || !self.selection_can_open_offer(connection) {
+            return false;
+        }
+        let Some(client) = device.client() else {
+            return false;
+        };
+        let version = device.emits_version();
+        let offer_id = match (device, kind) {
+            (DeviceRef::Data(target), SelectionKind::Clipboard) => {
+                let Ok(offer) = client
+                    .create_resource::<wl_data_offer::WlDataOffer, OfferData, SessionState>(
+                        &self.display_handle,
+                        version,
+                        OfferData { connection },
+                    )
+                else {
+                    return false;
+                };
+                let id = offer.id();
+                target.data_offer(&offer);
+                for mime_type in mime_types {
+                    offer.offer(mime_type.clone());
+                }
+                target.selection(Some(&offer));
+                id
+            }
+            (DeviceRef::Primary(target), SelectionKind::Primary) => {
+                let Ok(offer) = client
+                    .create_resource::<ZwpPrimarySelectionOfferV1, OfferData, SessionState>(
+                        &self.display_handle,
+                        version,
+                        OfferData { connection },
+                    )
+                else {
+                    return false;
+                };
+                let id = offer.id();
+                target.data_offer(&offer);
+                for mime_type in mime_types {
+                    offer.offer(mime_type.clone());
+                }
+                target.selection(Some(&offer));
+                id
+            }
+            (DeviceRef::WlrControl(target), SelectionKind::Clipboard) => {
+                let Ok(offer) = client
+                    .create_resource::<ZwlrDataControlOfferV1, OfferData, SessionState>(
+                        &self.display_handle,
+                        version,
+                        OfferData { connection },
+                    )
+                else {
+                    return false;
+                };
+                let id = offer.id();
+                target.data_offer(&offer);
+                for mime_type in mime_types {
+                    offer.offer(mime_type.clone());
+                }
+                target.selection(Some(&offer));
+                id
+            }
+            (DeviceRef::WlrControl(target), SelectionKind::Primary) => {
+                if version < 2 {
+                    return false;
+                }
+                let Ok(offer) = client
+                    .create_resource::<ZwlrDataControlOfferV1, OfferData, SessionState>(
+                        &self.display_handle,
+                        version,
+                        OfferData { connection },
+                    )
+                else {
+                    return false;
+                };
+                let id = offer.id();
+                target.data_offer(&offer);
+                for mime_type in mime_types {
+                    offer.offer(mime_type.clone());
+                }
+                target.primary_selection(Some(&offer));
+                id
+            }
+            (DeviceRef::ExtControl(target), SelectionKind::Clipboard) => {
+                let Ok(offer) = client
+                    .create_resource::<ExtDataControlOfferV1, OfferData, SessionState>(
+                        &self.display_handle,
+                        version,
+                        OfferData { connection },
+                    )
+                else {
+                    return false;
+                };
+                let id = offer.id();
+                target.data_offer(&offer);
+                for mime_type in mime_types {
+                    offer.offer(mime_type.clone());
+                }
+                target.selection(Some(&offer));
+                id
+            }
+            (DeviceRef::ExtControl(target), SelectionKind::Primary) => {
+                let Ok(offer) = client
+                    .create_resource::<ExtDataControlOfferV1, OfferData, SessionState>(
+                        &self.display_handle,
+                        version,
+                        OfferData { connection },
+                    )
+                else {
+                    return false;
+                };
+                let id = offer.id();
+                target.data_offer(&offer);
+                for mime_type in mime_types {
+                    offer.offer(mime_type.clone());
+                }
+                target.primary_selection(Some(&offer));
+                id
+            }
+            _ => return false,
+        };
+        self.selection_note_offer_opened(connection);
+        self.selection.offers.insert(
+            offer_id,
+            OfferRecord {
+                kind,
+                source: source_id,
+                device: device_id.clone(),
+                connection,
+            },
+        );
+        true
+    }
+
+    /// Refresh every tracked device's selection notification state according
+    /// to focus/lock/owner changes. Focus-based devices get a notification on
+    /// every focus enter (offer or explicit NULL) and are reset on focus loss;
+    /// data-control devices are focus-independent and receive the current
+    /// selection or NULL whenever it changes (and on creation).
+    pub(super) fn refresh_selection_offers(&mut self) {
+        let device_count = self.selection.devices.len();
+        for index in 0..device_count {
+            let (device_id, connection, seat_id, device, prev_focused) = {
+                let record = &self.selection.devices[index];
                 (
                     record.id.clone(),
                     record.connection,
                     record.seat_id.clone(),
                     record.device.clone(),
+                    record.focused,
                 )
             };
             if !device.is_alive() {
                 continue;
             }
             let token = self.selection_seat_token(connection, &seat_id);
-            let desired = self.selection_desired(SelectionKind::Primary, connection, token);
-            let delivered = self.selection.primary_devices[index]
-                .delivered
-                .as_ref()
-                .map(|entry| (entry.source.clone(), entry.generation));
-            match (desired, delivered) {
-                (None, None) => {}
-                (None, Some(_)) => {
-                    device.selection(None);
-                    self.selection.primary_devices[index].delivered = None;
-                    self.selection.remove_offers_for_device(&device_id);
+            let focus_eligible = if device.is_control() {
+                true
+            } else {
+                token.is_some()
+                    && self.input.keyboard_focus().map(|focus| focus.connection) == Some(connection)
+            };
+            let new_focused = if device.is_control() {
+                true
+            } else {
+                focus_eligible
+            };
+            let enter = new_focused && !prev_focused;
+            let leave = prev_focused && !new_focused;
+            for kind in [SelectionKind::Clipboard, SelectionKind::Primary] {
+                if !device.supports(kind) {
+                    continue;
                 }
-                (Some((source, generation, _)), Some((old_source, old_generation)))
-                    if source == old_source && generation == old_generation => {}
-                (Some((source, generation, mime_types)), _) => {
-                    let Some(client) = device.client() else {
-                        continue;
-                    };
-                    let Ok(offer) = client
-                        .create_resource::<ZwpPrimarySelectionOfferV1, OfferData, SessionState>(
-                            &self.display_handle,
-                            PRIMARY_SELECTION_VERSION,
-                            OfferData,
-                        )
-                    else {
-                        continue;
-                    };
-                    device.data_offer(&offer);
-                    for mime_type in &mime_types {
-                        offer.offer(mime_type.clone());
+                let desired = if device.is_control() {
+                    if token.is_some() {
+                        self.selection_desired_any(kind)
+                    } else {
+                        None
                     }
-                    device.selection(Some(&offer));
-                    self.selection.remove_offers_for_device(&device_id);
-                    self.selection.offers.insert(
-                        offer.id(),
-                        OfferRecord {
-                            kind: SelectionKind::Primary,
-                            source: source.clone(),
-                            device: device_id.clone(),
-                            connection,
-                        },
-                    );
-                    self.selection.primary_devices[index].delivered =
-                        Some(Delivered { source, generation });
-                }
+                } else if focus_eligible {
+                    self.selection_desired(kind, connection, token)
+                } else {
+                    None
+                };
+                let current = self.selection.devices[index].delivery[kind.index()].clone();
+                let next = if leave || !new_focused {
+                    if matches!(current, Delivery::Active { .. }) {
+                        self.selection
+                            .remove_offers_for_device_kind(&device_id, kind);
+                        self.selection_emit_none(kind, &device);
+                    }
+                    Delivery::Pending
+                } else if enter {
+                    self.selection
+                        .remove_offers_for_device_kind(&device_id, kind);
+                    match desired {
+                        Some((source, generation, mime_types)) => {
+                            if self.selection_emit_offer(
+                                &device_id,
+                                connection,
+                                &device,
+                                kind,
+                                source.clone(),
+                                generation,
+                                &mime_types,
+                            ) {
+                                Delivery::Active { source, generation }
+                            } else {
+                                Delivery::Pending
+                            }
+                        }
+                        None => {
+                            self.selection_emit_none(kind, &device);
+                            Delivery::Empty
+                        }
+                    }
+                } else {
+                    match (&current, desired) {
+                        (
+                            Delivery::Active {
+                                source: old_source,
+                                generation: old_generation,
+                            },
+                            Some((source, generation, mime_types)),
+                        ) if *old_source == source && *old_generation == generation => {
+                            let _ = mime_types;
+                            current.clone()
+                        }
+                        (_, Some((source, generation, mime_types))) => {
+                            self.selection
+                                .remove_offers_for_device_kind(&device_id, kind);
+                            if self.selection_emit_offer(
+                                &device_id,
+                                connection,
+                                &device,
+                                kind,
+                                source.clone(),
+                                generation,
+                                &mime_types,
+                            ) {
+                                Delivery::Active { source, generation }
+                            } else {
+                                Delivery::Pending
+                            }
+                        }
+                        (Delivery::Active { .. }, None) => {
+                            self.selection
+                                .remove_offers_for_device_kind(&device_id, kind);
+                            self.selection_emit_none(kind, &device);
+                            Delivery::Empty
+                        }
+                        (Delivery::Empty, None) => Delivery::Empty,
+                        (Delivery::Pending, None) => {
+                            self.selection_emit_none(kind, &device);
+                            Delivery::Empty
+                        }
+                    }
+                };
+                self.selection.devices[index].delivery[kind.index()] = next;
             }
+            self.selection.devices[index].focused = new_focused;
         }
     }
 
@@ -423,15 +745,15 @@ impl SessionState {
     /// pre-lock payload can be exposed after unlock without a fresh user
     /// action and source.
     pub(super) fn selection_cancel_for_lock(&mut self) {
-        if self.selection.owners.is_empty() && self.selection.offers.is_empty() {
-            return;
-        }
         let owners: Vec<ObjectId> = self
             .selection
             .owners
             .values()
             .map(|owner| owner.source.clone())
             .collect();
+        if owners.is_empty() && self.selection.offers.is_empty() {
+            return;
+        }
         self.selection.owners.clear();
         self.selection.offers.clear();
         let unique: HashSet<ObjectId> = owners.into_iter().collect();
@@ -467,18 +789,17 @@ impl SessionState {
                 drop(source);
             }
         }
-        let before = self.selection.data_devices.len() + self.selection.primary_devices.len();
+        let before = self.selection.devices.len();
         self.selection
-            .data_devices
-            .retain(|record| record.connection != connection);
-        self.selection
-            .primary_devices
+            .devices
             .retain(|record| record.connection != connection);
         self.selection
             .offers
             .retain(|_, offer| offer.connection != connection);
-        let after = self.selection.data_devices.len() + self.selection.primary_devices.len();
-        if changed || before != after {
+        if let Some(count) = self.selection.offer_counts.remove(&connection) {
+            self.selection.open_offers = self.selection.open_offers.saturating_sub(count);
+        }
+        if changed || before != self.selection.devices.len() {
             self.selection.next_generation();
             self.refresh_selection_offers();
         }
@@ -510,6 +831,7 @@ impl SessionState {
                 connection,
                 mime_types: Vec::new(),
                 mime_bytes: 0,
+                used: false,
             },
         );
     }
@@ -521,7 +843,8 @@ impl SessionState {
         let Some(source) = self.selection.sources.get_mut(source_id) else {
             return;
         };
-        if source.mime_types.len() >= MAX_SELECTION_MIME_TYPES
+        if source.used
+            || source.mime_types.len() >= MAX_SELECTION_MIME_TYPES
             || source.mime_bytes.saturating_add(mime_type.len()) > MAX_SELECTION_MIME_TOTAL_BYTES
             || source
                 .mime_types
@@ -532,6 +855,34 @@ impl SessionState {
         }
         source.mime_bytes = source.mime_bytes.saturating_add(mime_type.len());
         source.mime_types.push(mime_type.to_string());
+    }
+
+    fn selection_commit_owner(&mut self, kind: SelectionKind, source_id: Option<ObjectId>) {
+        let old_owner = self.selection.owners.get(&kind).cloned();
+        let same_source = old_owner
+            .as_ref()
+            .is_some_and(|owner| source_id.as_ref() == Some(&owner.source));
+        if let Some(owner) = old_owner {
+            if !same_source {
+                self.selection_remove_source(&owner.source, true, false);
+            }
+        }
+        let generation = self.selection.next_generation();
+        match source_id {
+            Some(source_id) => {
+                self.selection.owners.insert(
+                    kind,
+                    Owner {
+                        source: source_id,
+                        generation,
+                    },
+                );
+            }
+            None => {
+                self.selection.owners.remove(&kind);
+            }
+        }
+        self.refresh_selection_offers();
     }
 
     fn selection_set_owner(
@@ -546,18 +897,12 @@ impl SessionState {
         if !self.selection_unlocked() {
             return;
         }
-        let tracked = match kind {
-            SelectionKind::Clipboard => self.selection.data_devices.iter().any(|record| {
-                &record.id == device_id
-                    && record.connection == connection
-                    && &record.seat_id == seat_id
-            }),
-            SelectionKind::Primary => self.selection.primary_devices.iter().any(|record| {
-                &record.id == device_id
-                    && record.connection == connection
-                    && &record.seat_id == seat_id
-            }),
-        };
+        let tracked = self.selection.devices.iter().any(|record| {
+            &record.id == device_id
+                && record.connection == connection
+                && &record.seat_id == seat_id
+                && record.device.is_focus_kind(kind)
+        });
         if !tracked {
             return;
         }
@@ -566,48 +911,106 @@ impl SessionState {
         };
         if let Some(source_id) = &source_id {
             let valid_source = self.selection.sources.get(source_id).is_some_and(|source| {
-                source.kind == kind && source.connection == connection && source.handle.is_alive()
+                source.kind == kind
+                    && source.connection == connection
+                    && !source.handle.is_control()
+                    && source.handle.is_alive()
             });
             if !valid_source {
                 return;
             }
         }
-        let focus_connection = self.input.keyboard_focus().map(|focus| focus.connection);
-        let allowed = |surface: crate::core::SurfaceKey| {
-            surface.connection == connection && focus_connection == Some(connection)
+        let Some(focused) = self
+            .input
+            .keyboard_focus()
+            .filter(|focus| focus.connection == connection)
+        else {
+            return;
         };
         if self
             .input
-            .authorize_serial(serial, connection, seat_token, allowed)
+            .authorize_clipboard_serial(serial, connection, seat_token, focused, |surface| {
+                surface.connection == connection
+            })
             .is_err()
         {
             return;
         }
-        let key = kind;
-        let old_owner = self.selection.owners.get(&key).cloned();
-        let same_source = old_owner
-            .as_ref()
-            .is_some_and(|owner| source_id.as_ref() == Some(&owner.source));
-        if let Some(owner) = old_owner {
-            if !same_source {
-                self.selection_remove_source(&owner.source, true, false);
+        self.selection_commit_owner(kind, source_id);
+    }
+
+    fn selection_set_owner_control(
+        &mut self,
+        kind: SelectionKind,
+        device_id: &ObjectId,
+        connection: ConnectionId,
+        source_id: Option<ObjectId>,
+    ) {
+        if !self.selection_unlocked() {
+            return;
+        }
+        let Some(seat_id) = self
+            .selection
+            .devices
+            .iter()
+            .find(|record| {
+                &record.id == device_id
+                    && record.connection == connection
+                    && record.device.is_control_kind(kind)
+            })
+            .map(|record| record.seat_id.clone())
+        else {
+            return;
+        };
+        if self.selection_seat_token(connection, &seat_id).is_none() {
+            return;
+        }
+        if let Some(source_id) = &source_id {
+            let Some(source) = self.selection.sources.get(source_id) else {
+                return;
+            };
+            if source.connection != connection
+                || !source.handle.is_control()
+                || !source.handle.is_alive()
+                || source.used
+            {
+                return;
+            }
+            if let Some(source) = self.selection.sources.get_mut(source_id) {
+                source.used = true;
+                source.kind = kind;
             }
         }
-        let generation = self.selection.next_generation();
-        match source_id {
-            Some(source_id) => {
-                self.selection.owners.insert(
-                    key,
-                    Owner {
-                        source: source_id,
-                        generation,
-                    },
-                );
-            }
-            None => {
-                self.selection.owners.remove(&key);
-            }
+        self.selection_commit_owner(kind, source_id);
+    }
+
+    fn selection_track_control_device(
+        &mut self,
+        device: DeviceRef,
+        connection: ConnectionId,
+        seat_id: &ObjectId,
+    ) {
+        let total = self.selection.devices.len();
+        let per_connection = self
+            .selection
+            .devices
+            .iter()
+            .filter(|record| record.connection == connection)
+            .count();
+        if self.selection_seat_token(connection, seat_id).is_none()
+            || total >= MAX_SELECTION_DEVICES
+            || per_connection >= MAX_SELECTION_DEVICES_PER_CONNECTION
+        {
+            return;
         }
+        self.selection.devices.push(DeviceRecord {
+            id: device.id(),
+            connection,
+            seat_id: seat_id.clone(),
+            device,
+            focused: true,
+            delivery: new_delivery(),
+        });
         self.refresh_selection_offers();
     }
 
@@ -676,16 +1079,9 @@ impl SessionState {
         self.selection.offers.remove(offer_id);
     }
 
-    fn selection_remove_data_device(&mut self, device_id: &ObjectId) {
+    fn selection_remove_device(&mut self, device_id: &ObjectId) {
         self.selection
-            .data_devices
-            .retain(|record| &record.id != device_id);
-        self.selection.remove_offers_for_device(device_id);
-    }
-
-    fn selection_remove_primary_device(&mut self, device_id: &ObjectId) {
-        self.selection
-            .primary_devices
+            .devices
             .retain(|record| &record.id != device_id);
         self.selection.remove_offers_for_device(device_id);
     }
@@ -742,11 +1138,10 @@ impl Dispatch<wl_data_device_manager::WlDataDeviceManager, DataDeviceManagerData
                     },
                 );
                 let device_id = device.id();
-                let total =
-                    state.selection.data_devices.len() + state.selection.primary_devices.len();
+                let total = state.selection.devices.len();
                 let per_connection = state
                     .selection
-                    .data_devices
+                    .devices
                     .iter()
                     .filter(|record| record.connection == data.connection)
                     .count();
@@ -756,12 +1151,13 @@ impl Dispatch<wl_data_device_manager::WlDataDeviceManager, DataDeviceManagerData
                     && total < MAX_SELECTION_DEVICES
                     && per_connection < MAX_SELECTION_DEVICES_PER_CONNECTION
                 {
-                    state.selection.data_devices.push(DataDeviceRecord {
+                    state.selection.devices.push(DeviceRecord {
                         id: device_id,
                         connection: data.connection,
                         seat_id: seat.id(),
-                        device,
-                        delivered: None,
+                        device: DeviceRef::Data(device),
+                        focused: false,
+                        delivery: new_delivery(),
                     });
                     state.refresh_selection_offers();
                 }
@@ -798,7 +1194,7 @@ impl Dispatch<wl_data_device::WlDataDevice, DataDeviceData, SessionState> for Se
                 // request cleanly without terminating the client.
             }
             wl_data_device::Request::Release => {
-                state.selection_remove_data_device(&device.id());
+                state.selection_remove_device(&device.id());
             }
             _ => {}
         }
@@ -810,7 +1206,7 @@ impl Dispatch<wl_data_device::WlDataDevice, DataDeviceData, SessionState> for Se
         resource: &wl_data_device::WlDataDevice,
         _data: &DataDeviceData,
     ) {
-        state.selection_remove_data_device(&resource.id());
+        state.selection_remove_device(&resource.id());
     }
 }
 
@@ -881,9 +1277,10 @@ impl Dispatch<wl_data_offer::WlDataOffer, OfferData, SessionState> for SessionSt
         state: &mut SessionState,
         _client_id: smithay::reexports::wayland_server::backend::ClientId,
         resource: &wl_data_offer::WlDataOffer,
-        _data: &OfferData,
+        data: &OfferData,
     ) {
-        state.selection_remove_offer(&resource.id());
+        state.selection_offer_destroyed(&resource.id(), data.connection);
+        state.refresh_selection_offers();
     }
 }
 
@@ -936,11 +1333,10 @@ impl Dispatch<ZwpPrimarySelectionDeviceManagerV1, PrimaryManagerData, SessionSta
                     },
                 );
                 let device_id = device.id();
-                let total =
-                    state.selection.data_devices.len() + state.selection.primary_devices.len();
+                let total = state.selection.devices.len();
                 let per_connection = state
                     .selection
-                    .primary_devices
+                    .devices
                     .iter()
                     .filter(|record| record.connection == data.connection)
                     .count();
@@ -950,12 +1346,13 @@ impl Dispatch<ZwpPrimarySelectionDeviceManagerV1, PrimaryManagerData, SessionSta
                     && total < MAX_SELECTION_DEVICES
                     && per_connection < MAX_SELECTION_DEVICES_PER_CONNECTION
                 {
-                    state.selection.primary_devices.push(PrimaryDeviceRecord {
+                    state.selection.devices.push(DeviceRecord {
                         id: device_id,
                         connection: data.connection,
                         seat_id: seat.id(),
-                        device,
-                        delivered: None,
+                        device: DeviceRef::Primary(device),
+                        focused: false,
+                        delivery: new_delivery(),
                     });
                     state.refresh_selection_offers();
                 }
@@ -989,7 +1386,7 @@ impl Dispatch<ZwpPrimarySelectionDeviceV1, PrimaryDeviceData, SessionState> for 
                 );
             }
             zwp_primary_selection_device_v1::Request::Destroy => {
-                state.selection_remove_primary_device(&device.id());
+                state.selection_remove_device(&device.id());
             }
             _ => {}
         }
@@ -1001,7 +1398,7 @@ impl Dispatch<ZwpPrimarySelectionDeviceV1, PrimaryDeviceData, SessionState> for 
         resource: &ZwpPrimarySelectionDeviceV1,
         _data: &PrimaryDeviceData,
     ) {
-        state.selection_remove_primary_device(&resource.id());
+        state.selection_remove_device(&resource.id());
     }
 }
 
@@ -1061,8 +1458,382 @@ impl Dispatch<ZwpPrimarySelectionOfferV1, OfferData, SessionState> for SessionSt
         state: &mut SessionState,
         _client_id: smithay::reexports::wayland_server::backend::ClientId,
         resource: &ZwpPrimarySelectionOfferV1,
-        _data: &OfferData,
+        data: &OfferData,
     ) {
-        state.selection_remove_offer(&resource.id());
+        state.selection_offer_destroyed(&resource.id(), data.connection);
+        state.refresh_selection_offers();
+    }
+}
+
+fn data_control_authorized(state: &SessionState, client: &Client, dh: &DisplayHandle) -> bool {
+    !state.config.trusted_data_control.is_empty()
+        && client.get_credentials(dh).is_ok_and(|credentials| {
+            peer_matches_trusted_executable(
+                &state.config.trusted_data_control,
+                credentials.pid,
+                credentials.uid,
+            )
+        })
+}
+
+impl GlobalDispatch<ZwlrDataControlManagerV1, (), SessionState> for SessionState {
+    fn bind(
+        state: &mut SessionState,
+        dh: &DisplayHandle,
+        client: &Client,
+        resource: New<ZwlrDataControlManagerV1>,
+        _global_data: &(),
+        data_init: &mut DataInit<'_, SessionState>,
+    ) {
+        data_init.init(
+            resource,
+            ControlManagerData {
+                connection: client_connection(client),
+                authorized: data_control_authorized(state, client, dh),
+            },
+        );
+    }
+}
+
+impl Dispatch<ZwlrDataControlManagerV1, ControlManagerData, SessionState> for SessionState {
+    fn request(
+        state: &mut SessionState,
+        _client: &Client,
+        _manager: &ZwlrDataControlManagerV1,
+        request: zwlr_data_control_manager_v1::Request,
+        data: &ControlManagerData,
+        _dh: &DisplayHandle,
+        data_init: &mut DataInit<'_, SessionState>,
+    ) {
+        match request {
+            zwlr_data_control_manager_v1::Request::CreateDataSource { id } => {
+                let source = data_init.init(
+                    id,
+                    ControlSourceData {
+                        authorized: data.authorized,
+                    },
+                );
+                if data.authorized {
+                    state.selection_create_source(
+                        SelectionKind::Clipboard,
+                        source.id(),
+                        SourceHandle::WlrControl(source),
+                        data.connection,
+                    );
+                }
+            }
+            zwlr_data_control_manager_v1::Request::GetDataDevice { id, seat } => {
+                let device = data_init.init(
+                    id,
+                    ControlDeviceData {
+                        connection: data.connection,
+                        authorized: data.authorized,
+                    },
+                );
+                if data.authorized {
+                    state.selection_track_control_device(
+                        DeviceRef::WlrControl(device),
+                        data.connection,
+                        &seat.id(),
+                    );
+                }
+            }
+            zwlr_data_control_manager_v1::Request::Destroy => {}
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<ZwlrDataControlDeviceV1, ControlDeviceData, SessionState> for SessionState {
+    fn request(
+        state: &mut SessionState,
+        _client: &Client,
+        device: &ZwlrDataControlDeviceV1,
+        request: zwlr_data_control_device_v1::Request,
+        data: &ControlDeviceData,
+        _dh: &DisplayHandle,
+        _data_init: &mut DataInit<'_, SessionState>,
+    ) {
+        match request {
+            zwlr_data_control_device_v1::Request::SetSelection { source, .. } => {
+                if data.authorized {
+                    state.selection_set_owner_control(
+                        SelectionKind::Clipboard,
+                        &device.id(),
+                        data.connection,
+                        source.as_ref().map(|source| source.id()),
+                    );
+                }
+            }
+            zwlr_data_control_device_v1::Request::SetPrimarySelection { source, .. } => {
+                if data.authorized && device.version() >= 2 {
+                    state.selection_set_owner_control(
+                        SelectionKind::Primary,
+                        &device.id(),
+                        data.connection,
+                        source.as_ref().map(|source| source.id()),
+                    );
+                }
+            }
+            zwlr_data_control_device_v1::Request::Destroy => {
+                state.selection_remove_device(&device.id());
+            }
+            _ => {}
+        }
+    }
+
+    fn destroyed(
+        state: &mut SessionState,
+        _client_id: smithay::reexports::wayland_server::backend::ClientId,
+        resource: &ZwlrDataControlDeviceV1,
+        _data: &ControlDeviceData,
+    ) {
+        state.selection_remove_device(&resource.id());
+    }
+}
+
+impl Dispatch<ZwlrDataControlSourceV1, ControlSourceData, SessionState> for SessionState {
+    fn request(
+        state: &mut SessionState,
+        _client: &Client,
+        source: &ZwlrDataControlSourceV1,
+        request: zwlr_data_control_source_v1::Request,
+        data: &ControlSourceData,
+        _dh: &DisplayHandle,
+        _data_init: &mut DataInit<'_, SessionState>,
+    ) {
+        match request {
+            zwlr_data_control_source_v1::Request::Offer { mime_type } => {
+                if data.authorized {
+                    state.selection_source_offer(&source.id(), &mime_type);
+                }
+            }
+            zwlr_data_control_source_v1::Request::Destroy => {
+                state.selection_remove_source(&source.id(), false, true);
+            }
+            _ => {}
+        }
+    }
+
+    fn destroyed(
+        state: &mut SessionState,
+        _client_id: smithay::reexports::wayland_server::backend::ClientId,
+        resource: &ZwlrDataControlSourceV1,
+        _data: &ControlSourceData,
+    ) {
+        state.selection_remove_source(&resource.id(), false, true);
+    }
+}
+
+impl Dispatch<ZwlrDataControlOfferV1, OfferData, SessionState> for SessionState {
+    fn request(
+        state: &mut SessionState,
+        _client: &Client,
+        offer: &ZwlrDataControlOfferV1,
+        request: zwlr_data_control_offer_v1::Request,
+        _data: &OfferData,
+        _dh: &DisplayHandle,
+        _data_init: &mut DataInit<'_, SessionState>,
+    ) {
+        match request {
+            zwlr_data_control_offer_v1::Request::Receive { mime_type, fd } => {
+                state.selection_offer_receive(&offer.id(), &mime_type, fd);
+            }
+            zwlr_data_control_offer_v1::Request::Destroy => {
+                state.selection_remove_offer(&offer.id());
+            }
+            _ => {}
+        }
+    }
+
+    fn destroyed(
+        state: &mut SessionState,
+        _client_id: smithay::reexports::wayland_server::backend::ClientId,
+        resource: &ZwlrDataControlOfferV1,
+        data: &OfferData,
+    ) {
+        state.selection_offer_destroyed(&resource.id(), data.connection);
+        state.refresh_selection_offers();
+    }
+}
+
+impl GlobalDispatch<ExtDataControlManagerV1, (), SessionState> for SessionState {
+    fn bind(
+        state: &mut SessionState,
+        dh: &DisplayHandle,
+        client: &Client,
+        resource: New<ExtDataControlManagerV1>,
+        _global_data: &(),
+        data_init: &mut DataInit<'_, SessionState>,
+    ) {
+        data_init.init(
+            resource,
+            ControlManagerData {
+                connection: client_connection(client),
+                authorized: data_control_authorized(state, client, dh),
+            },
+        );
+    }
+}
+
+impl Dispatch<ExtDataControlManagerV1, ControlManagerData, SessionState> for SessionState {
+    fn request(
+        state: &mut SessionState,
+        _client: &Client,
+        _manager: &ExtDataControlManagerV1,
+        request: ext_data_control_manager_v1::Request,
+        data: &ControlManagerData,
+        _dh: &DisplayHandle,
+        data_init: &mut DataInit<'_, SessionState>,
+    ) {
+        match request {
+            ext_data_control_manager_v1::Request::CreateDataSource { id } => {
+                let source = data_init.init(
+                    id,
+                    ControlSourceData {
+                        authorized: data.authorized,
+                    },
+                );
+                if data.authorized {
+                    state.selection_create_source(
+                        SelectionKind::Clipboard,
+                        source.id(),
+                        SourceHandle::ExtControl(source),
+                        data.connection,
+                    );
+                }
+            }
+            ext_data_control_manager_v1::Request::GetDataDevice { id, seat } => {
+                let device = data_init.init(
+                    id,
+                    ControlDeviceData {
+                        connection: data.connection,
+                        authorized: data.authorized,
+                    },
+                );
+                if data.authorized {
+                    state.selection_track_control_device(
+                        DeviceRef::ExtControl(device),
+                        data.connection,
+                        &seat.id(),
+                    );
+                }
+            }
+            ext_data_control_manager_v1::Request::Destroy => {}
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<ExtDataControlDeviceV1, ControlDeviceData, SessionState> for SessionState {
+    fn request(
+        state: &mut SessionState,
+        _client: &Client,
+        device: &ExtDataControlDeviceV1,
+        request: ext_data_control_device_v1::Request,
+        data: &ControlDeviceData,
+        _dh: &DisplayHandle,
+        _data_init: &mut DataInit<'_, SessionState>,
+    ) {
+        match request {
+            ext_data_control_device_v1::Request::SetSelection { source } => {
+                if data.authorized {
+                    state.selection_set_owner_control(
+                        SelectionKind::Clipboard,
+                        &device.id(),
+                        data.connection,
+                        source.as_ref().map(|source| source.id()),
+                    );
+                }
+            }
+            ext_data_control_device_v1::Request::SetPrimarySelection { source } => {
+                if data.authorized {
+                    state.selection_set_owner_control(
+                        SelectionKind::Primary,
+                        &device.id(),
+                        data.connection,
+                        source.as_ref().map(|source| source.id()),
+                    );
+                }
+            }
+            ext_data_control_device_v1::Request::Destroy => {
+                state.selection_remove_device(&device.id());
+            }
+            _ => {}
+        }
+    }
+
+    fn destroyed(
+        state: &mut SessionState,
+        _client_id: smithay::reexports::wayland_server::backend::ClientId,
+        resource: &ExtDataControlDeviceV1,
+        _data: &ControlDeviceData,
+    ) {
+        state.selection_remove_device(&resource.id());
+    }
+}
+
+impl Dispatch<ExtDataControlSourceV1, ControlSourceData, SessionState> for SessionState {
+    fn request(
+        state: &mut SessionState,
+        _client: &Client,
+        source: &ExtDataControlSourceV1,
+        request: ext_data_control_source_v1::Request,
+        data: &ControlSourceData,
+        _dh: &DisplayHandle,
+        _data_init: &mut DataInit<'_, SessionState>,
+    ) {
+        match request {
+            ext_data_control_source_v1::Request::Offer { mime_type } => {
+                if data.authorized {
+                    state.selection_source_offer(&source.id(), &mime_type);
+                }
+            }
+            ext_data_control_source_v1::Request::Destroy => {
+                state.selection_remove_source(&source.id(), false, true);
+            }
+            _ => {}
+        }
+    }
+
+    fn destroyed(
+        state: &mut SessionState,
+        _client_id: smithay::reexports::wayland_server::backend::ClientId,
+        resource: &ExtDataControlSourceV1,
+        _data: &ControlSourceData,
+    ) {
+        state.selection_remove_source(&resource.id(), false, true);
+    }
+}
+
+impl Dispatch<ExtDataControlOfferV1, OfferData, SessionState> for SessionState {
+    fn request(
+        state: &mut SessionState,
+        _client: &Client,
+        offer: &ExtDataControlOfferV1,
+        request: ext_data_control_offer_v1::Request,
+        _data: &OfferData,
+        _dh: &DisplayHandle,
+        _data_init: &mut DataInit<'_, SessionState>,
+    ) {
+        match request {
+            ext_data_control_offer_v1::Request::Receive { mime_type, fd } => {
+                state.selection_offer_receive(&offer.id(), &mime_type, fd);
+            }
+            ext_data_control_offer_v1::Request::Destroy => {
+                state.selection_remove_offer(&offer.id());
+            }
+            _ => {}
+        }
+    }
+
+    fn destroyed(
+        state: &mut SessionState,
+        _client_id: smithay::reexports::wayland_server::backend::ClientId,
+        resource: &ExtDataControlOfferV1,
+        data: &OfferData,
+    ) {
+        state.selection_offer_destroyed(&resource.id(), data.connection);
+        state.refresh_selection_offers();
     }
 }

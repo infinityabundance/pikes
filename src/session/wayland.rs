@@ -328,6 +328,22 @@ pub(super) fn create_primary_selection_global(dh: &DisplayHandle) {
     >(selection::PRIMARY_SELECTION_VERSION, ());
 }
 
+/// Privileged data-control globals are advertised only when a non-empty
+/// `--trusted-data-control` executable allowlist is configured; bind still
+/// re-checks peer identity and keeps unauthorized managers inert.
+pub(super) fn create_data_control_globals(dh: &DisplayHandle) {
+    let _ = dh.create_global::<
+        SessionState,
+        smithay::reexports::wayland_protocols_wlr::data_control::v1::server::zwlr_data_control_manager_v1::ZwlrDataControlManagerV1,
+        (),
+    >(selection::WLR_DATA_CONTROL_VERSION, ());
+    let _ = dh.create_global::<
+        SessionState,
+        wayland_protocols::ext::data_control::v1::server::ext_data_control_manager_v1::ExtDataControlManagerV1,
+        (),
+    >(selection::EXT_DATA_CONTROL_VERSION, ());
+}
+
 pub(super) fn create_layer_shell_global(dh: &DisplayHandle) {
     let _ = dh.create_global::<SessionState, ZwlrLayerShellV1, ()>(LAYER_SHELL_VERSION, ());
 }
@@ -772,7 +788,7 @@ impl SessionState {
             return;
         };
         let serial = self.input.next_serial();
-        self.note_serial(serial, focus, seat, SerialProvenance::FocusEnter);
+        self.note_serial(serial, focus, seat, SerialProvenance::FocusEnterClipboard);
         let keys = self.keys_array();
         keyboard.enter(serial, &surface, keys);
         self.send_keyboard_modifiers(keyboard);
@@ -818,6 +834,9 @@ impl SessionState {
         if any_change {
             self.bump_state_generation();
         }
+        if delta.keyboard_changed() {
+            self.input.clear_focus_enter_clipboard_grants();
+        }
         if let Some(old) = delta.keyboard_leave {
             let targets = self.keyboard_targets(old.connection);
             if let Some(surface) = self.live_surface(old) {
@@ -832,7 +851,7 @@ impl SessionState {
             if let Some(surface) = self.live_surface(new) {
                 for (_, seat, keyboard) in targets {
                     let serial = self.input.next_serial();
-                    self.note_serial(serial, new, seat, SerialProvenance::FocusEnter);
+                    self.note_serial(serial, new, seat, SerialProvenance::FocusEnterClipboard);
                     let keys = self.keys_array();
                     keyboard.enter(serial, &surface, keys);
                     self.send_keyboard_modifiers(&keyboard);

@@ -122,14 +122,15 @@ if [ -n "$_lua_bin" ] && [ -x "$_lua_bin" ]; then
 fi
 [ -x "$HTTP_RUNTIME/lua" ] || log "warning: lua binary not staged; Lua binding phase will fail explicitly"
 
-for _b in /usr/bin/Hyprland /usr/bin/hyprctl /usr/bin/seatd /usr/bin/foot /usr/bin/wayland-info /usr/bin/grim; do
+for _b in /usr/bin/Hyprland /usr/bin/hyprctl /usr/bin/seatd /usr/bin/foot /usr/bin/wayland-info /usr/bin/grim /usr/bin/wl-copy /usr/bin/wl-paste; do
     stage_lib_closure "$_b" "$HTTP_RUNTIME/bin" || true
 done
-for _b in Hyprland hyprctl seatd foot wayland-info grim; do
+for _b in Hyprland hyprctl seatd foot wayland-info grim wl-copy wl-paste; do
     if [ -f "$HTTP_RUNTIME/bin/$_b" ]; then mv "$HTTP_RUNTIME/bin/$_b" "$HTTP_RUNTIME/$_b"; fi
 done
 chmod 755 "$HTTP_RUNTIME/pikes-bin" "$HTTP_RUNTIME/pikes-compat-lua" "$HTTP_RUNTIME"/Hyprland \
-    "$HTTP_RUNTIME"/hyprctl "$HTTP_RUNTIME"/seatd "$HTTP_RUNTIME"/foot "$HTTP_RUNTIME"/wayland-info "$HTTP_RUNTIME"/grim 2>/dev/null || true
+    "$HTTP_RUNTIME"/hyprctl "$HTTP_RUNTIME"/seatd "$HTTP_RUNTIME"/foot "$HTTP_RUNTIME"/wayland-info "$HTTP_RUNTIME"/grim \
+    "$HTTP_RUNTIME"/wl-copy "$HTTP_RUNTIME"/wl-paste 2>/dev/null || true
 if [ -x "$HTTP_RUNTIME/lua" ]; then chmod 755 "$HTTP_RUNTIME/lua"; fi
 for _f in "$HTTP_RUNTIME/bin"/*; do
     [ -f "$_f" ] || continue
@@ -197,6 +198,9 @@ cp -a "$R/libinput/." /usr/share/libinput/ 2>/dev/null || true
 export LOCPATH=/usr/lib/locale XDG_DATA_DIRS="$R/share:/usr/share"
 printf 'root:x:0:0:root:/tmp/home:/bin/sh\n' > /etc/passwd 2>/dev/null || true
 printf 'root:x:0:\n' > /etc/group 2>/dev/null || true
+for _a in cat mkdir rm mktemp chmod cp mv ln sleep; do
+    [ -e "/bin/$_a" ] || ln -s /bin/busybox "/bin/$_a" 2>/dev/null || true
+done
 
 ART_DIR=""
 if /bin/busybox mount -t 9p -o trans=virtio,version=9p2000.L guestout /mnt/guestout 2>/dev/null; then
@@ -368,6 +372,12 @@ chmod 755 "$HTTP_RUNTIME/pikes"
     printf 'compat_image_tag=%s\n' "$PIKES_COMPAT_IMAGE_TAG"
     printf 'compat_image_id=%s\n' "$(lock_val compat_image_id /pikes/lab/hyprland.lock)"
     printf 'lua_staged=%s\n' "$([ -x "$HTTP_RUNTIME/lua" ] && echo yes || echo no)"
+    printf 'wl_clipboard_version=%s\n' "$(lock_val wl_clipboard_version /pikes/lab/image.lock)"
+    printf 'wl_clipboard_banner=%s\n' "$(lock_val wl_clipboard_banner /pikes/lab/image.lock)"
+    printf 'wl_copy_staged=%s\n' "$([ -x "$HTTP_RUNTIME/wl-copy" ] && echo yes || echo no)"
+    printf 'wl_paste_staged=%s\n' "$([ -x "$HTTP_RUNTIME/wl-paste" ] && echo yes || echo no)"
+    printf 'wl_copy_sha256=%s\n' "$(sha256sum "$HTTP_RUNTIME/wl-copy" 2>/dev/null | awk '{print $1}')"
+    printf 'wl_paste_sha256=%s\n' "$(sha256sum "$HTTP_RUNTIME/wl-paste" 2>/dev/null | awk '{print $1}')"
 } > "$OUT/runtime-manifest.txt"
 
 # Prepare writable guest artifact share (optional evidence output).

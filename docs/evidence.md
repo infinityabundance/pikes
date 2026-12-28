@@ -8703,3 +8703,148 @@ run only through `./lab/run` inside the bounded Docker image
   protocol/serial/lock materially changed, so fresh bounded 1,000 and 10,000
   integrated shards were run instead; last full 100k pass at `0860a22`).
   `compat-behavior` remains OPEN (no wl-clipboard; other rows unimplemented).
+
+## Record: D124–D127 real wl-clipboard compatibility, data-control, empty-selection state and offer lifetime (fresh bounded lab)
+
+Working tree on `ce6fde6` with the clipboard compatibility change; all commands
+run only through `./lab/run` inside the bounded Docker lab (uid 1000, 4 GiB RAM,
+0 swap, 2 CPUs, 256 PIDs, offline/unprivileged execution; no host devices,
+no Python). Artifacts are fresh under `lab/artifacts/`.
+
+- **Image pins (bounded network phase):** `./lab/run image` added pinned Arch
+  `wl-clipboard` (`1:2.3.0-1`, banner `wl-clipboard 2.3.0`, 359-package
+  `lab/image-packages.lock` sha256
+  `cf8288e75b5f095abe34ffd7097899951b8efaa534c06416fb87edf28c314f2d`):
+  primary tag `pikes-lab-omarchy:4.6.3-arch2026-12-20-m1.5-quickshell-wlclipboard`,
+  image id `sha256:bb5a270ec4286621e8ffee5c33c520d7f9fe4ceb0984e5cd10ca39e74ed4a139`.
+  `./lab/run compat-image --force` (`compat-image-1798419323`) rebuilt the
+  compat layer from the new base: tag
+  `...-wlclipboard-compat-hyprland0.57.2`, id
+  `sha256:c0bba3291b3d15721bec598f72b3acb9a74143533d7db5ded2c75beaa414b3dd`,
+  hyprland 0.57.2-5; `lab/manifest.env`, `lab/image.lock`,
+  `lab/image-packages.lock`, `lab/omarchy.lock`, `lab/hyprland.lock` updated;
+  no Python package. `./lab/run doctor` fresh `doctor-1798420406` PASS
+  (`wl-clipboard=1:2.3.0-1 banner=wl-clipboard 2.3.0`, image lock match, all
+  bounded/no-host checks PASS).
+- **Commands/results (fresh):**
+  - `./lab/run fmt-fix` (`fmt-fix-1798419374` exit 0), final `./lab/run fmt`
+    (`fmt-1798420390`/`fmt-1798420392` exit 0), `./lab/run clippy`
+    (`clippy-1798420394` exit 0), feature clippy `./lab/run shell -- cargo
+    clippy --locked --offline --features nested-presenter,nested-court,lab-hooks
+    --all-targets -j 2 -- -D warnings` (`shell-1798420395` exit 0).
+  - `./lab/run test` `test-1798420618` exit 0: **376 passed, 0 failed, 34
+    ignored** (`clipboard_selection` 12/12, `clipboard_tools` 2/2; prior
+    D121 baseline 370/34).
+  - `./lab/run clipboard-court` `clipboard-court-1798420019` PASS (software
+    headless): cycles=8, transfers=32, worker_kill_recoveries=9, epoch=10,
+    bytes=904, FD 16..36, max RSS 9,676 KiB, elapsed 2,500 ms,
+    `lock_isolation=cleared`, `lock_inflight_fd_boundary=yes`,
+    `wl_clipboard_version=wl-clipboard_2.3.0`,
+    `wl_clipboard_roundtrip=ok`, `wl_clipboard_clear_no_hang=ok`,
+    `wl_clipboard_watch=ok`, `wl_clipboard_legacy_focus=ok`,
+    `data_control_protocols=wlr_v2+ext_v1`, `data_control_authorized=yes`,
+    `data_control_unauthorized_rejected=yes`, `empty_selection_state=yes`,
+    `legacy_focus_enter=yes`, `offer_cap=128`, `offer_over_cap_denied=12`,
+    `offer_late_destroy_safe=yes`, `offer_resumed=yes`,
+    `fresh_session_isolated=yes`, `real_app_clipboard=wl-copy+wl-paste+watch_court`.
+  - `./lab/run faults` `faults-1798420022`: **copy 101/101 PASS, arena 101/101
+    PASS** (kill-to-verified p50 2 ms, p99 28 ms; arena RSS delta 4 KiB,
+    copy 72 KiB; copy FD 15..15).
+  - Courts (fresh, all PASS): `surface-hierarchy-court-1798420031`
+    (`decoration_mode=server_side`), `app-court-1798420031`,
+    `wm-court-1798420032`, `layer-court-1798420032`,
+    `lock-court-1798420033` (4/4), `fallback-court-1798420039` (7/7),
+    `omarchy-court-1798420062`, `session-fallback-court-1798420064` (13/13),
+    `control-plane-court-1798420073` (4/4),
+    `lua-adapter-court-1798420074`, `native-commands-court-1798420080`.
+  - Guest nested QEMU TCG court `./lab/run nested-court --max-seconds 600`
+    `nested-court-1798419486` PASS (guest_wall 263 s; synthetic parent
+    Hyprland 0.57.2 + virtio-gpu/llvmpipe + uinput/seatd; not physical
+    GPU/input). Runtime manifest `wl_clipboard_version=1:2.3.0-1`,
+    `wl_clipboard_banner=wl-clipboard 2.3.0`, `wl_copy_staged=yes`,
+    `wl_paste_staged=yes`; guest transcript `wl_clipboard_phase
+    data_control=wlr_v2+ext_v1 allowlist=wl-copy,wl-paste oracle=exact
+    second_transfer=exact clear_no_hang=yes watch=nil+data+nil
+    worker_recovery=yes`; existing lock/parent-close/escape/lua phases
+    unchanged.
+  - Reference/compat: `compat-court-1798420087` guest result=RAN
+    (`fallback_hyprland_env_verified=yes`, pinned Hyprland 0.57.2 on virtio-gpu
+    TCG) and `compat-court-1798420174` Pikes PASS (`wayland_info_lines=34`,
+    default data-control globals omitted, dwindle geometry rows unchanged);
+    `compat-behavior-1798420084` OPEN (9 OPEN / 0 PASS; `wl-paste=yes`,
+    `wl-copy=yes`, `hyprsunset=no`; clipboard row reason updated honestly to
+    isolated real-utility proof with stock Omarchy plugin/shell not executed);
+    `compat-gate --self-test` `compat-gate-1798420086` PASS.
+  - Guest DRM session court `./lab/run drm-session-court --count 2
+    --max-seconds 300` `drm-session-court-1798420444` PASS (label
+    `guest_qemu_tcg_not_native`, seed 20261225, synthetic VKMS/virtio-gpu
+    writeback oracle 640x480; kill-to-restored n=2 min/avg/max
+    177/184/192 ms, b-commit-to-verified 81/87/94 ms; not physical GPU).
+  - Budget/footprint/performance: `./lab/run budget` `budget-1798420238` PASS
+    (`budget_verdict=PASS`, ready RSS 5,148/6,144 KiB, idle 0 ns/0 switches,
+    arena minflt 0, perf targets ok); `./lab/run footprint-1798420248`
+    `budget_verdict=yes`; `./lab/run perf-court` `perf-court-1798420252` PASS;
+    `./lab/run bench` `bench-1798420266` 17/17 PASS (an earlier fresh run
+    `bench-1798420254` transiently failed `workload2_multi_client_pipelined`
+    with 32 unexpected rejects and passed on clean rerun; no clipboard path is
+    involved and the existing `split_cpu_budget_5pct` informational line reports
+    the known ~16% arena-vs-monolithic overhead without failing the gate).
+  - Bounded integrated suites: `faults-extended-1798420274` (integrated,
+    shards 100, shard 0, --max-seconds 300) **1,000/1,000 PASS**
+    (forbidden_frames_total=0, wall 4,570 ms); `faults-extended-1798420285`
+    (shards 10, shard 0, --max-seconds 600) **10,000/10,000 PASS**
+    (forbidden_frames_total=0, stale/dup observed 0, wall 39,425 ms). Full
+    100,000 integrated suite **NOT RUN** (clipboard selection/offer/security
+    state changed, but the recovery/epoch state machine itself was not
+    materially changed; bounded 1,000 and 10,000 shards were run instead; last
+    full 100k pass at `0860a22`).
+- **Real wl-clipboard court scope:** installed `wl-clipboard 1:2.3.0-1`
+  (`/usr/bin/wl-copy`/`wl-paste`, also present in `/usr/sbin`); archived Omarchy sparse fixture audit
+  shows `Clipboard.qml:453,465` uses `wl-paste --type text|image --watch
+  capture.sh ...`, `capture.sh:32` uses `wl-paste --list-types`, and
+  `persist.sh:10,17,24` uses `wl-paste --list-types`/`wl-copy`; no direct
+  stock-shell data-control client beyond wl-clipboard was observed. Real
+  regression: `printf '%s' "pikes-clipboard-oracle" | timeout 5s wl-copy
+  --type text/plain`; `timeout 5s wl-paste --no-newline` exact match;
+  second transfer/`--type` replacement exact; `wl-copy --clear`; `wl-paste`
+  exits not 124 and empty; worker SIGKILL/restart preserves ownership;
+  `wl-paste --watch` logs initial nil, data one, data two, clear nil;
+  legacy path without data-control works through the focused keyboard-enter
+  clipboard grant, while `wl-paste --watch` fails explicitly (not timeout)
+  because no data-control global is advertised. Executed in both the bounded
+  container software-headless session (`tests/clipboard_tools.rs`,
+  `clipboard_court`) and the QEMU TCG guest (`nested_court`).
+- **Clipboard/primary/data-control/security matrix:** deterministic real
+  Wayland clients cover text/binary/primary fd transfer, focus offers/clear,
+  empty-selection focus notification state machine, scoped keyboard
+  focus-enter grants (focused client/seat only, single-use, stale/focus-loss/
+  unfocused/pointer/locked rejected, popup strict user-action preserved),
+  data-control wlr v2 + ext v1 authorized/un-authorized/default-omitted,
+  hostile 140-cycle offer cap (128 per connection/512 global, 12 deferred,
+  FD/RSS bounded, double proxy destroy safe, capacity resumes, disconnect
+  cleanup then fresh client offer), in-flight fd survives lock while new
+  offers/receives/ownership are rejected and post-unlock requires fresh user
+  action. Authority reads no payload bytes and logs none; no history/sync/AI;
+  DnD remains a clean no-op (`start_drag`).
+- **Budget numbers (fresh):** authority **34,959/35,600 SLOC** in 40 files
+  (641 headroom; `session/selection.rs` 1,700; `wayland.rs` 2,611;
+  `session/mod.rs` raw 6,650/6,700), renderer 1,753/1,800, nested presenter
+  1,214/1,225, adapter Rust 1,599/1,600, shim 753/800, deployment
+  **39,525/40,300**; stripped authority **3,535,976/3,584,000 B**, unstripped
+  **32,242,368/33,500,000 B** (deliberate measured revision 32,000,000→
+  33,500,000), combined deployment stripped **4,151,152/4,194,304 B**, adapter
+  2,074,800/2,500,000 B and 615,176/1,048,576 B, deps 64 normal / 70 all / 125
+  lock packages, ready RSS 5,148/6,144 KiB (budget) and baseline 4,860 KiB
+  (footprint), idle 0 ns/0 switches, arena minflt 0, hook strings absent.
+  D127 records the deliberate measured ceilings; unrelated ceilings unchanged.
+- **Gaps / non-claims / NOT RUN:** no clipboard history/sync/AI/manager, no
+  DnD, no payload memory/logging; no stock Omarchy clipboard plugin/Quickshell
+  shell execution (differential `behavior.clipboard.transfer` remains OPEN);
+  real utility compatibility is limited to pinned `wl-clipboard 2.3.0` in
+  isolated Pikes sessions (container + guest); live unmodified apps beyond
+  foot/waybar/quickshell-slice are not exercised; no physical GPU/DRM/KMS/
+  scanout/seat/logind/VT, no host input, no Xwayland, no LLM; guest evidence is
+  synthetic QEMU TCG + llvmpipe/virtio-gpu/VKMS. Data-control trusted-client
+  policy is an executable/uid allowlist, not a sandbox against a compromised
+  same-uid allowlisted binary. Full 100k integrated suite and older legacy
+  200k suites NOT RUN.

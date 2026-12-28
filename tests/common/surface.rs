@@ -1970,6 +1970,20 @@ impl SurfaceClient {
             .unwrap_or_default()
     }
 
+    pub fn destroy_offer(&mut self, offer_id: u32) {
+        if let Some(offer) = self.state.data_offer_proxies.get(&offer_id).cloned() {
+            offer.destroy();
+            let _ = self.flush();
+        }
+    }
+
+    pub fn destroy_primary_offer(&mut self, offer_id: u32) {
+        if let Some(offer) = self.state.primary_offer_proxies.get(&offer_id).cloned() {
+            offer.destroy();
+            let _ = self.flush();
+        }
+    }
+
     pub fn primary_offer_mimes(&self, offer_id: u32) -> Vec<String> {
         self.state
             .primary_offers

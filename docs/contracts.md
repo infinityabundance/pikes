@@ -51,7 +51,10 @@ lean clipboard/primary selection mediation over existing file descriptors in
   selection mediation globals `wl_data_device_manager` v3 and
   `zwp_primary_selection_device_manager_v1` v1 (§40): serial-authorized
   ownership, offer events, and file-descriptor forwarding of source→receiver
-  payloads without authority payload storage. Drag-and-drop is **not**
+  payloads without authority payload storage; privileged
+  `zwlr_data_control_manager_v1` v2 + `ext_data_control_manager_v1` v1 are
+  advertised only with a non-empty `--trusted-data-control` executable
+  allowlist and share the same selection state. Drag-and-drop is **not**
   implemented: `start_drag` is a clean no-op and DnD actions are not
   advertised; no clipboard manager/history/sync exists.
 - `wl_compositor`/`wl_shm`/`wl_output` semantics come from Smithay; see
@@ -5660,11 +5663,13 @@ no nested/physical session evidence.
   read-only, records observed source lines/tool availability and emits one
   `court<TAB>row<TAB>status=...` line per required behavioral row. It returns
   PASS only when every required behavioral row has an executed end-to-end
-  proof; currently all 9 courts are honestly **OPEN** (`compat-behavior-1798324427`,
-  exit 3, emits honest OPEN `behavioral-evidence.txt`) because the pinned lab
-  image lacks `wl-paste`/`wl-copy`/`hyprsunset` (so the stock clipboard plugin
-  path cannot execute end to end, even though Pikes implements the lean
-  selection subset in §40 with deterministic-client evidence), Pikes does not
+  proof; currently all 9 courts are honestly **OPEN** (`compat-behavior-1798420084`,
+  exit 3, emits honest OPEN `behavioral-evidence.txt`): the pinned image now
+  ships `wl-clipboard 1:2.3.0-1` (`wl-paste=yes`, `wl-copy=yes`) and Pikes' §40
+  selection mediation is exercised with those real utilities in isolated
+  sessions (container + guest court), but the stock Omarchy clipboard
+  plugin/watcher/Quickshell shell is not executed end to end and `hyprsunset`
+  remains absent; Pikes does not
   implement global shortcuts/focus-grab/night-light behavior, the stock
   Omarchy shell layer path, validated config translation or Hyprland IPC
   semantics, and other required behavior rows remain unproven end to end.
@@ -6446,7 +6451,8 @@ pointer/seat/logind session; the inner lock covers only the inner Pikes
 content and does not secure the parent desktop; no runtime resize, SSD
 titlebar/toolkit, scaling, clipboard history/sync/IME or Xwayland/full
 Omarchy shell/Quickshell/IPC (authority-side lean selection mediation §40 is
-not exercised by this nested court),
+exercised here with real pinned `wl-copy`/`wl-paste`/`--watch` in the isolated
+nested session, but not the stock Omarchy clipboard plugin/Quickshell shell),
 no model/LLM inference, and no claim that the outer parent window survives
 worker failure or preserves its parent client identity; intentional close
 stops the presenter without auto-recovery until explicit restart, and
@@ -6699,10 +6705,15 @@ nested evidence.
   app_id derivation, measured 1,214; rationale in `docs/decisions.md`).
   D121–D122 add lean clipboard/primary selection mediation (§40) and the
   server-side decoration policy/reference verification (§41) with the narrowly
-  scoped D123 budget revision. Clipboard history/sync/AI, drag-and-drop and SSD
-  titlebar/widget toolkits remain outside the core and unimplemented.
+  scoped D123 budget revision. D124–D127 add real pinned wl-clipboard
+  compatibility, privileged data-control protocols with fail-closed trusted
+  executable allowlist, scoped keyboard focus-enter clipboard grants, explicit
+  empty-selection delivery state, bounded offer lifetime and documented
+  in-flight fd lock boundary (§40), plus the measured image/budget revision.
+  Clipboard history/sync/AI, drag-and-drop and SSD titlebar/widget toolkits
+  remain outside the core and unimplemented.
 
-## 40. Lean clipboard and primary selection mediation (D121)
+## 40. Lean clipboard and primary selection mediation (D121/D124–D127)
 
 - **Scope and non-claims:** Pikes mediates selection ownership and transfer;
   it is not a clipboard manager. There is no clipboard history, persistence,
@@ -6715,7 +6726,11 @@ nested evidence.
   authority-owned, per-seat/per-connection, and survives renderer/worker
   replacement; it is never persisted across authority sessions/restarts.
   Drag-and-drop is not implemented or advertised beyond object versions
-  (`start_drag` is a clean no-op; no DnD actions are performed).
+  (`start_drag` is a clean no-op; no DnD actions are performed). There is one
+  clipboard/primary state machine (`src/session/selection.rs`); legacy
+  `wl_data_device`/primary, wlr-data-control and ext-data-control share the
+  same ownership/offers/sources and desktop policy is not inherited from
+  Hyprland.
 - **Protocol subset and advertised versions:**
   - `wl_data_device_manager` **version 3** global (`DATA_DEVICE_MANAGER_VERSION=3`):
     `create_data_source`, `get_data_device`; `wl_data_source` (v3)
@@ -6733,45 +6748,111 @@ nested evidence.
     `zwp_primary_selection_device_v1` `set_selection`/`destroy`;
     `zwp_primary_selection_offer_v1` `receive`/`destroy` plus `offer(mime_type)`
     and `selection(offer|NULL)` events. Primary offers have no `accept`.
-  - Destructors and explicit `destroy`/`release` requests cleanly remove
-    tracking and offers without terminating clients. No unsupported version
-    is advertised.
-- **Serial authorization (D119 registry reused):** `set_selection` (clipboard
-  and primary) requires a valid user-action serial delivered to that
-  connection on the exact bound `wl_seat` token, with keyboard focus on the
-  requesting connection. The registry's single-use `SerialGrant` is consumed
-  only on success: key/pointer press user-action serials authorize; focus-enter
-  and notification serials, unknown/reused serials, wrong connection, wrong
-  seat/device and unfocused requests are rejected silently (selection unchanged,
-  no error event, no client termination, no other client's grant consumed).
-  Replacing the selection cancels the previous owner's source (`cancelled`
-  event) and installs the new owner; setting a null source clears ownership
-  (previous source cancelled). Lock engage, confirmed `Locked`, lock-owner loss
-  and unlock invalidate pending grants through the existing
-  `clear_serial_grants` path.
-- **Focus, offers and source lifetime:** offers are created for every tracked
-  data/primary device associated with the keyboard-focused connection and its
-  live seat; the `data_offer`/`offer`/`selection(offer)` sequence is sent only
-  to focused devices. Unfocused devices and previously focused devices receive
-  `selection(NULL)` on focus change; the old source remains owned and is
-  re-offered if focus returns. Focus-less clients never receive offers. Offers
-  are refreshed atomically on keyboard focus changes, source changes/removal,
-  device creation and lock transitions. Destroying a source, a source client
-  disconnecting, or a device/offer destruction removes the owner/offers;
-  receivers holding a stale offer have their `receive`/`accept` requests
-  dropped and the passed fd closed (clean failure, no panic/block). An offer
-  only accepts/receives mime types that the live source actually offered; the
-  offer `accept` forwards `wl_data_source.target` only for clipboard offers.
-  A source replaced by a new owner or cancelled for lock receives `cancelled`.
-- **Locked-session isolation:** while lock is `Engaging`/`Locked`/`Lost` or
-  recovering, `selection_unlocked()` is false: `set_selection` is rejected,
-  all tracked owners are cancelled and removed, all offers are cleared, and
-  every device (including lock surfaces/clients) sees `selection(NULL)`. No
-  ordinary clipboard/primary content is disclosed to lock clients during
-  engaging, locked, lost or recovery states. Unlock is deterministic: pre-lock
-  ownership is **not** restored (fail-closed clear); a new owner requires a
-  fresh post-unlock user action and source. This preserves lock security and
-  the existing worker-recovery scene ownership rules.
+  - **Privileged data-control globals are omitted by default**: they are
+    advertised only when `--trusted-data-control PATH` is given at least once
+    (at most `MAX_TRUSTED_DATA_CONTROL=8` entries, canonicalized at startup).
+    With a non-empty allowlist the authority advertises
+    `zwlr_data_control_manager_v1` **version 2** (`WLR_DATA_CONTROL_VERSION=2`;
+    clipboard + primary) and `ext_data_control_manager_v1` **version 1**
+    (`EXT_DATA_CONTROL_VERSION=1`; clipboard + primary). Implemented subset:
+    `get_data_device`/`destroy`; `create_data_source`/`destroy`;
+    `device.set_selection(source|NULL)`, `device.set_primary_selection` (wlr
+    v2); `offer(mime_type)` on data-control offers and source `send`/
+    `cancelled`; offer/source `destroy`. Data-control offers never get
+    `accept` (clipboard accept/target stays legacy-only), never read payload,
+    never store history and use the same generation/ownership state.
+    `set_selection`/`set_primary_selection` on a data-control device
+    **clear** selection when passed NULL; an offer is emitted with the current
+    selection on device creation and whenever selection changes. Unsupported
+    interface versions are not advertised.
+  - **Fail-closed trusted-client authorization:** every data-control manager
+    bind/request is gated by `SO_PEERCRED` (peer uid must equal the authority's
+    effective uid) plus `/proc/<pid>/exe` canonicalized against the allowlisted
+    executable paths, reusing the same pattern as trusted locker/input-source
+    (`src/session/trust.rs`). The bind completes so clients are not killed, but
+    an unauthorized (or allowlist-empty) client's manager/device/source
+    requests are inert: no globals are advertised in the default session, and
+    when globals are advertised an unauthorized bind produces no tracked
+    device/source/selection events and cannot read, replace or cancel normal
+    selection. Authorized `wl-copy`/`wl-paste` (including `wl-paste --watch`)
+    share exact selection with legacy clients in both directions. The pinned
+    Omarchy clipboard plugin uses `wl-paste --watch capture.sh` /
+    `wl-paste --list-types` / `wl-copy` (`capture.sh`, `persist.sh`,
+    `Clipboard.qml:453,465`); wl-clipboard requires data-control for watch and
+    the allowlist is configured explicitly in the court, not inherited from
+    the parent desktop.
+- **Legacy clipboard serial grant provenance matrix (D126):** legacy
+  `wl_data_device.set_selection` / `zwp_primary_selection_device_v1.set_selection`
+  accepts a single-use serial only when delivered to that connection on the
+  exact bound `wl_seat` token and the requesting connection holds keyboard
+  focus. Two grant kinds are accepted for selection: user-action
+  (`KeyboardKeyPress`/`PointerButtonPress`) and the narrowly scoped
+  `FocusEnterClipboard` created only from a keyboard `enter` event and only
+  usable for legacy clipboard/primary `set_selection` while that same
+  surface remains the current keyboard focus on that seat/connection. It is
+  single-use, invalidated on focus loss/change, disconnect, seat destruction,
+  lock engage/locked/lost/unlock (`clear_serial_grants` plus focus-enter grant
+  clear), and **never** accepted by popup grabs or any other operation (popup
+  grab remains strict user-action-only). Pointer enter (`FocusEnter`),
+  notification, unknown/reused serials, wrong connection/seat/device,
+  unfocused or locked requests are rejected silently (selection unchanged, no
+  error event, no client termination, no other client's grant consumed).
+  Replacing selection cancels the previous owner's source (`cancelled`) and
+  installs the new owner; setting NULL clears ownership (previous source
+  cancelled). This lets legacy `wl-copy` work without data-control while
+  preserving strict popup/focus security; the default legacy path is tested
+  both with and without the data-control allowlist.
+- **Empty-selection focus notification state machine (D125):** per tracked
+  device and selection kind the authority tracks explicit delivery state:
+  `Pending` (not yet notified for this focus epoch), `Empty` (explicit
+  `selection(NULL)` delivered) or `Active { source, generation }` (offer
+  delivered). On keyboard focus enter the state resets to `Pending` and the
+  focused device always receives either `data_offer`+`offer(mime)`+
+  `selection(offer)` (active selection) or an explicit `selection(NULL)`
+  (none/cleared), so an empty clipboard never waits for an offer that will
+  not come (`wl-paste` exits instead of hanging). Focus loss sends
+  `selection(NULL)` for an active offer and returns to `Pending`; clear/source
+  destroy/replacement sends `selection(NULL)` once; steady `Active` with the
+  same source/generation and steady `Empty` with no selection emit no
+  duplicate events; previously notifying transitions emit exactly one NULL.
+  Data-control devices are focus-independent and receive current selection or
+  NULL on creation/change. Primary selection uses the same state machine.
+- **Offer lifetime and bounds (D125):** each `wl_data_offer`,
+  `zwp_primary_selection_offer_v1`, `zwlr_data_control_offer_v1` and
+  `ext_data_control_offer_v1` is tracked per device/kind with source and
+  generation; obsolete offers are removed from the usable tracking map on
+  focus change, selection replacement/clear, source destroy, device destroy,
+  lock and disconnect, so `accept`/`receive` on a stale offer closes the
+  passed fd with no payload and no panic. Live protocol offer resources
+  (active plus obsolete/inert awaiting client destruction) are bounded at
+  **128 per connection / 512 globally**; beyond the bound new offers are
+  deferred (state stays `Pending`, no client kill, no unbounded growth) until
+  a client destructor frees capacity. Wayland defines no server-side
+  destructor event for server-created `wl_data_offer` objects, so the server
+  cannot unilaterally free a live server-side offer while the client still
+  holds the proxy without making a later client `destroy` request a protocol
+  error; the backend destroys each offer resource via the client destructor
+  path or client disconnect, and the hard caps bound inert resources in the
+  meantime (`selection_offer_destroyed` decrements accounting on both paths).
+  A client double-destroying at the proxy API is safe (second request is
+  rejected locally / server receives at most one destructor); destroying an
+  old offer frees capacity and resumes deferred offers. Disconnect and lock
+  cancel/clear ownership and offers; per-connection accounting is released on
+  disconnect without double-subtract when backend destructors run.
+- **Locked-session isolation and in-flight fd boundary (D126):** while lock
+  is `Engaging`/`Locked`/`Lost` or recovering, `selection_unlocked()` is
+  false: `set_selection`/data-control set/clear are rejected, all tracked
+  owners are cancelled and removed, offers are cleared/inert, every device
+  receives `selection(NULL)`, and no new offer/transfer/receive/send is
+  authorized (stale receive closes its fd). Already-forwarded file descriptors
+  are outside compositor control: once a receiver's `receive` fd has been
+  forwarded to the source and the source writes, data flow on that pipe
+  continues even if lock engages afterwards; lock prevents only every new
+  transfer/offer/receive/set_selection. This boundary is documented and
+  demonstrated (`in_flight_transfer_survives_lock_but_new_offers_do_not`);
+  the authority keeps no payload bytes and logs none. Unlock is deterministic:
+  pre-lock ownership is **not** restored; a fresh post-unlock user action and
+  source are required.
 - **Session/worker isolation:** selection state lives only in the authority's
   `SelectionState`; it is not persisted to disk, not restored on authority
   restart, and has no cross-session or cross-seat sharing. A renderer/worker
@@ -6779,31 +6860,37 @@ nested evidence.
   transfers continue over the same accepted client connections with unchanged
   authority identity (authoritative state is worker-independent).
 - **Bounds and hostile input:** at most 64 live sources globally and 16 per
-  connection; at most 64 primary+data devices globally and 8 per connection
-  (objects beyond the limit are constructed but untracked, not a client-kill
-  path); at most 64 mime types per source, each ≤256 bytes, total ≤4096 bytes,
-  non-empty printable ASCII (`0x20..=0x7e`), duplicates ignored; invalid or
-  over-limit mime/offers are ignored and invalid `receive` mime types close the
-  descriptor. Queues/paths are non-blocking on the authority; the authority
-  never reads source payload, and all descriptors are owned (`OwnedFd`) and
-  closed on drop. Source/offer limits apply to `wl_data_device_manager` and
-  primary selection.
-- **Tests and court:** default `tests/clipboard_selection.rs` (8 tests:
-  deterministic real-wayland-client text and binary-mime fd transfer, primary
-  selection transfer, focus change offer/selection semantics, invalid/wrong
-  client/seat/focus-enter serial rejection and single-use reuse, pointer
-  user-action serial, DnD `start_drag` clean rejection, lock cancellation and
-  no disclosure/post-unlock fresh action, worker SIGKILL ownership/transfer
-  preservation, fresh-session non-persistence, hostile mime/source/device
-  bounds); ignored bounded court `tests/clipboard_court.rs` via
-  `./lab/run clipboard-court` (runs repeated worker-kill recovery cycles with
-  text+binary+primary transfers, lock isolation, FD/RSS bounds and an
-  artifact). The pinned lab image has no `wl-copy`/`wl-paste`/`wl-clipboard`,
-  so real application clipboard utilities are **untested**; deterministic
-  Wayland protocol clients are the evidence. The differential compatibility
-  court's `behavior.clipboard.transfer` row remains **OPEN** because the stock
-  Omarchy clipboard plugin/wl-clipboard path cannot execute in the pinned
-  image.
+  connection; at most 64 primary+data/control devices globally and 8 per
+  connection (objects beyond the limit are constructed but untracked, not a
+  client-kill path); at most 64 mime types per source, each ≤256 bytes, total
+  ≤4096 bytes, non-empty printable ASCII (`0x20..=0x7e`), duplicates ignored;
+  invalid or over-limit mime/offers are ignored and invalid `receive` mime
+  types close the descriptor; data-control allowlist at most 8 paths. Queues/
+  paths are non-blocking on the authority; the authority never reads source
+  payload, and all descriptors are owned (`OwnedFd`) and closed on drop.
+- **Tests and court:** default `tests/clipboard_selection.rs` (12 tests:
+  deterministic real-wayland-client text/binary fd transfer, pointer user
+  action, scoped keyboard focus-enter serial matrix, wrong seat, primary
+  selection, lock fail-closed and no disclosure, worker SIGKILL preservation,
+  hostile mime/source/device bounds, empty-selection state machine, data-
+  control authorized/unauthorized/default-omitted, offer lifetime/quota/late
+  destroy/disconnect cleanup, in-flight fd lock boundary) and
+  `tests/clipboard_tools.rs` (2 tests running real pinned `wl-copy`/`wl-paste`
+  /`--watch` with `timeout 5s` against isolated Pikes sessions: data-control
+  allowlist round-trip/replace/clear-no-hang/worker recovery/watch nil+data+
+  nil, and legacy focus path without data-control including explicit watch
+  failure). Ignored court `tests/clipboard_court.rs` via `./lab/run
+  clipboard-court` combines deterministic cycles, real pinned `wl-clipboard`,
+  worker kills, lock/in-flight boundary, data-control authorization and
+  hostile offer bound (fresh `clipboard-court-1798420019` PASS,
+  `real_app_clipboard=wl-copy+wl-paste+watch_court`). The pinned image now
+  ships `wl-clipboard 1:2.3.0-1` (`wl-clipboard 2.3.0`, 359-package lock);
+  guest QEMU TCG `nested-court-1798419486` also runs the real
+  `wl-copy`/`wl-paste`/`--watch` allowlist phase inside the synthetic parent
+  Hyprland session. Real coverage is limited to these pinned utilities in the
+  isolated Pikes session/guest, not the stock Omarchy clipboard plugin or
+  Quickshell shell; the differential `behavior.clipboard.transfer` row
+  remains **OPEN** (stock plugin/shell not executed).
 
 ## 41. Minimal server-side xdg-decoration negotiation (D122)
 

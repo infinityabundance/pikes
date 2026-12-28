@@ -276,6 +276,10 @@ pub struct SessionConfig {
     /// paths). Empty defaults fail-closed: every input-source connection is
     /// rejected without displacing any active source.
     pub trusted_input_sources: Vec<PathBuf>,
+    /// Configured trusted data-control client executable allowlist (canonical
+    /// paths). Empty defaults fail-closed: data-control globals are not
+    /// advertised; unauthorized binds are inert without terminating clients.
+    pub trusted_data_control: Vec<PathBuf>,
     /// Lab-only deterministic quarantine-hold simulation hook.
     #[cfg(feature = "lab-hooks")]
     pub test_quarantine_hold: Option<PathBuf>,
@@ -332,6 +336,7 @@ impl SessionConfig {
             background: crate::backend::software::BACKGROUND,
             trusted_lockers: Vec::new(),
             trusted_input_sources: Vec::new(),
+            trusted_data_control: Vec::new(),
             #[cfg(feature = "lab-hooks")]
             test_quarantine_hold: None,
             input_source_enabled: false,
@@ -5582,6 +5587,14 @@ pub fn run_session(mut config: SessionConfig) -> Result<(), String> {
         ));
     }
     config.trusted_input_sources = trust::canonicalize_allowlist(&config.trusted_input_sources);
+    if config.trusted_data_control.len() > selection::MAX_TRUSTED_DATA_CONTROL {
+        return Err(format!(
+            "too many --trusted-data-control paths: {} > {}",
+            config.trusted_data_control.len(),
+            selection::MAX_TRUSTED_DATA_CONTROL
+        ));
+    }
+    config.trusted_data_control = trust::canonicalize_allowlist(&config.trusted_data_control);
     let mut theme_background = None;
     let mut theme_foreground = None;
     let mut theme_accent = None;
@@ -5648,6 +5661,9 @@ pub fn run_session(mut config: SessionConfig) -> Result<(), String> {
     wayland::create_seat_global(&dh);
     wayland::create_data_device_manager_global(&dh);
     wayland::create_primary_selection_global(&dh);
+    if !config.trusted_data_control.is_empty() {
+        wayland::create_data_control_globals(&dh);
+    }
     wayland::create_layer_shell_global(&dh);
     wayland::create_decoration_global(&dh);
     wayland::create_session_lock_global(&dh);

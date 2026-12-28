@@ -17,8 +17,8 @@ lab's pinned Cargo cache (`lab/.state/cargo/registry/src/...`).
 |---|---|---|
 | Base image | `archlinux@sha256:ff915a70e9b20e35d4bd0b596df4d5955ad252c3df03b9fcc8f71890ea5ae334` | `lab/manifest.env`, `lab/image.lock` |
 | Arch package snapshot | `2026/12/20` | `lab/image.lock` |
-| Lab image (current, M1.5 native Omarchy adapter + real Quickshell slice) | `pikes-lab-omarchy:4.6.3-arch2026-12-20-m1.5-quickshell`, id `sha256:6d8af2364b78cb2f99ea2b384d88fe053f212f5201ff28bfe2a16c8109ad9356` | `lab/image.lock`; `./lab/run doctor` PASS (`doctor-1798311412`), built `image-1798257119`; supersedes M1.3 `-m3-layer` (`sha256:dced8cf0…`), M1.1 `-m3-app` (`sha256:05d39d50…`), historical `-m2-drm` (`sha256:2091d47b…`), M2 Step 0 `-m2` (`sha256:20019923…`) and base-snapshot image (`sha256:4326102d…`) |
-| Optional compatibility reference layer (D68) | `pikes-lab-omarchy:4.6.3-arch2026-12-20-m1.5-quickshell-compat-hyprland0.57.2`, id `sha256:a7c5b81120956684eebed5148195482ef3af6e75f6dc095ded0acb1130a86341` | `lab/hyprland.lock`, `lab/hyprland-packages.lock`; built by `./lab/run compat-image` (`lab/hyprland_image.sh`, explicit bounded network phase) from the primary image; primary `lab/image.lock`/`PIKES_IMAGE_TAG` unchanged |
+| Lab image (current, D124 real clipboard utility inputs over M1.5) | `pikes-lab-omarchy:4.6.3-arch2026-12-20-m1.5-quickshell-wlclipboard`, id `sha256:bb5a270ec4286621e8ffee5c33c520d7f9fe4ceb0984e5cd10ca39e74ed4a139` | `lab/image.lock`; `./lab/run doctor` PASS (`doctor-1798420406`), built `image` network phase with pinned `wl-clipboard 1:2.3.0-1`; supersedes M1.5 `-m1.5-quickshell` (`sha256:6d8af236…`, 358 packages), M1.3 `-m3-layer` (`sha256:dced8cf0…`), M1.1 `-m3-app` (`sha256:05d39d50…`), historical `-m2-drm` (`sha256:2091d47b…`), M2 Step 0 `-m2` (`sha256:20019923…`) and base-snapshot image (`sha256:4326102d…`) |
+| Optional compatibility reference layer (D68, rebuilt on D124 base) | `pikes-lab-omarchy:4.6.3-arch2026-12-20-m1.5-quickshell-wlclipboard-compat-hyprland0.57.2`, id `sha256:c0bba3291b3d15721bec598f72b3acb9a74143533d7db5ded2c75beaa414b3dd` | `lab/hyprland.lock`, `lab/hyprland-packages.lock`; built by `./lab/run compat-image --force` (`lab/hyprland_image.sh`, explicit bounded network phase, `compat-image-1798419323`) from the primary image; primary `lab/image.lock`/`PIKES_IMAGE_TAG` unchanged |
 | Package manifest (current, M1.5) | 358 packages, sha256 `6211d54da216e8d03b68b70bc39cf00be726f9770865f53c580e8f9b8c553c2e`; **no python**, no `llvm-lit`; includes QEMU `11.1.4-1`, M1.1 `foot 1.29.0-2`, `ttf-dejavu 2.37+18+g9b5d1b2f-8`/`fcft`/`fontconfig`, M1.3 `waybar 0.16.0-3` + `gtk-layer-shell 0.10.1-1` + GTK stack, and M1.5 `quickshell 0.3.2-1` + Qt `qt6-base 6.12.1-2`/`qt6-declarative 6.12.1-1`/`qt6-wayland 6.12.1-1`/`qt6-svg 6.12.1-1` + `pam 1.7.3-1`/`polkit 128-2` (+ Qt6/QML, cpptrace/jemalloc/libpipewire/xcb transitive closure) | `lab/image-packages.lock`; M1.3 334-package `-m3-layer` manifest sha256 `9ba7d0e9…`, M1.1 231-package `-m3-app` `d40badec…`, 223-package `-m2-drm` `b56d0248…`, M2 Step 0 190-package `a1b3ff37…` and 168-package `7bd97da8…` are superseded |
 | Rust toolchain | `rustc 1.100.1 (20ddd0171 2026-11-25)`, `cargo 1.100.1 (3acc79c0c 2026-11-05)`, Arch `rust 1:1.100.1-2`; `cargo-clippy` and `rustfmt` present; **no python**, no node | `./lab/run doctor` PASS |
 | Omarchy source | tag `v4.6.3`, commit `470ba00c2fc246eaa5903863d9a81c48225687e1`, `https://github.com/omacom/omarchy.git` | `lab/omarchy.lock`, `lab/manifest.env`, `./lab/run doctor` PASS |
@@ -39,8 +39,10 @@ QEMU absent), and the M2-drm image `pikes-lab-omarchy:4.6.3-arch2026-12-20-m2-dr
 (id `sha256:2091d47b…`, 223 packages, QEMU guest toolchain) is historical for
 the guest records; the M1.1 `-m3-app` image added the `foot` terminal and DejaVu
 font packages, the M1.3 `-m3-layer` image added the real panel `waybar`/GTK3
-stack, and the current `-m1.5-quickshell` image adds `quickshell 0.3.2-1` and
-its Qt6/QML/PAM/polkit runtime closure listed below.
+stack, the `-m1.5-quickshell` image added `quickshell 0.3.2-1` and its
+Qt6/QML/PAM/polkit runtime closure, and the current `-wlclipboard` image
+(D124) adds pinned `wl-clipboard 1:2.3.0-1` (`wl-copy`/`wl-paste`) with no
+extra crate/Python dependency; see the D124 section below.
 
 ### M2 Step 0 accelerated inputs and seam probe (`c8b68d2`)
 
@@ -428,6 +430,45 @@ its Qt6/QML/PAM/polkit runtime closure listed below.
   present through the pinned `gcc` package), not a new pin. Image
   `pikes-lab-omarchy:4.6.3-arch2026-12-20-m1.5-quickshell` and pinned inputs
   are unchanged.
+
+### D124 real clipboard utility inputs (`wl-clipboard 1:2.3.0-1`)
+
+- **Image pin:** primary tag
+  `pikes-lab-omarchy:4.6.3-arch2026-12-20-m1.5-quickshell-wlclipboard`, id
+  `sha256:bb5a270ec4286621e8ffee5c33c520d7f9fe4ceb0984e5cd10ca39e74ed4a139`,
+  base `archlinux@sha256:ff915a70e9b20e35d4bd0b596df4d5955ad252c3df03b9fcc8f71890ea5ae334`,
+  Arch snapshot `2026/12/20`, Rust `1.100.1`, Omarchy `v4.6.3` commit
+  `470ba00c2fc246eaa5903863d9a81c48225687e1` unchanged, 359 locked packages
+  (`lab/image-packages.lock` sha256
+  `cf8288e75b5f095abe34ffd7097899951b8efaa534c06416fb87edf28c314f2d`).
+  `PIKES_PACKAGES` appends `wl-clipboard`; observed version `1:2.3.0-1`, banner
+  `wl-clipboard 2.3.0` (the pinned snapshot ships 2.3.0 rather than 2.2.1),
+  binaries `wl-copy`/`wl-paste` with no Python package; `lab/image.lock` and
+  `./lab/run doctor` record/verify the version, banner and binaries. Built
+  with `./lab/run image` in the explicit bounded network phase.
+- **Compat layer:** rebuilt from the new base in the explicit bounded network
+  phase by `./lab/run compat-image --force` (`compat-image-1798419323`): tag
+  `pikes-lab-omarchy:4.6.3-arch2026-12-20-m1.5-quickshell-wlclipboard-compat-hyprland0.57.2`,
+  id `sha256:c0bba3291b3d15721bec598f72b3acb9a74143533d7db5ded2c75beaa414b3dd`,
+  `hyprland 0.57.2-5` (pinned packages/lock unchanged apart from base);
+  `lab/hyprland.lock`/`lab/hyprland-packages.lock` updated.
+- **Observed compatibility use:** pinned Omarchy clipboard plugin invokes
+  `wl-paste --type text|image --watch capture.sh ...` (`Clipboard.qml:453,465`),
+  `wl-paste --list-types`/`--type` (`capture.sh:32,137,143`) and `wl-copy`
+  (`persist.sh:17,24`). `wl-paste --watch` requires a data-control manager;
+  Pikes D124 advertises `zwlr_data_control_manager_v1` v2 +
+  `ext_data_control_manager_v1` v1 only with an explicit fail-closed
+  `--trusted-data-control` executable allowlist sharing the same
+  `SelectionState`; WLR data-control client protocol subset is in-tree
+  `wayland-protocols-wlr` and ext data-control in pinned
+  `wayland-protocols` (`Cargo.lock` unchanged, no new crate). Real pinned
+  `wl-copy`/`wl-paste`/`--watch` are staged into the guest runtime and
+  exercised in `nested-court-1798419486` and the bounded container
+  `clipboard-court-1798420019`; stock Omarchy plugin/Quickshell shell
+  execution remains unverified.
+- **Non-claims:** no clipboard history/sync/AI/manager, no DnD, no payload
+  storage/logging; the allowlist is an executable/uid trust policy, not a
+  sandbox against a compromised same-uid allowlisted binary.
 
 ### D68 differential compatibility reference inputs (`hyprland 0.57.2-5`)
 

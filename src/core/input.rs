@@ -103,11 +103,15 @@ pub struct LayerInputSurface {
 /// Provenance of one authority-delivered input serial. Only genuine user
 /// actions may authorize target-bound protocol operations; focus-enter,
 /// leave and configures are notifications and never authorize a popup grab.
+/// `FocusEnterClipboard` is the narrowly scoped keyboard focus-enter kind:
+/// it is accepted only by clipboard/primary selection for the currently
+/// keyboard-focused surface/seat, never by popup grabs or other operations.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SerialProvenance {
     PointerButtonPress,
     KeyboardKeyPress,
     FocusEnter,
+    FocusEnterClipboard,
     Notification,
 }
 
@@ -478,6 +482,13 @@ impl InputState {
         self.serial_grants.retain(|grant| grant.seat != seat);
     }
 
+    /// Invalidate keyboard focus-enter clipboard grants on every keyboard
+    /// focus change/loss. User-action grants are unaffected.
+    pub fn clear_focus_enter_clipboard_grants(&mut self) {
+        self.serial_grants
+            .retain(|grant| grant.provenance != SerialProvenance::FocusEnterClipboard);
+    }
+
     /// Validate and consume one single-use target-bound grant. `allowed`
     /// checks surface relation (for example same root tree as a popup parent).
     /// Rejected requests never consume another connection's grant.
@@ -504,6 +515,46 @@ impl InputState {
         }
         if grant.seat != seat {
             return Err(SerialAuthError::WrongSeat);
+        }
+        if !allowed(grant.surface) {
+            return Err(SerialAuthError::TargetNotAuthorized);
+        }
+        self.serial_grants.remove(index);
+        Ok(grant)
+    }
+
+    /// Clipboard/primary selection authorization: accepts a genuine
+    /// user-action serial or a `FocusEnterClipboard` serial, the latter only
+    /// for the currently keyboard-focused surface, requesting connection and
+    /// bound seat token. Popup grabs never use this path.
+    pub fn authorize_clipboard_serial<F: FnOnce(SurfaceKey) -> bool>(
+        &mut self,
+        serial: u32,
+        connection: ConnectionId,
+        seat: u32,
+        focused: SurfaceKey,
+        allowed: F,
+    ) -> Result<SerialGrant, SerialAuthError> {
+        let Some(index) = self
+            .serial_grants
+            .iter()
+            .position(|grant| grant.serial == serial)
+        else {
+            return Err(SerialAuthError::Unknown);
+        };
+        let grant = self.serial_grants[index];
+        if grant.surface.connection != connection {
+            return Err(SerialAuthError::WrongConnection);
+        }
+        if grant.seat != seat {
+            return Err(SerialAuthError::WrongSeat);
+        }
+        if !grant.provenance.is_user_action()
+            && (grant.provenance != SerialProvenance::FocusEnterClipboard
+                || self.keyboard_focus != Some(focused)
+                || grant.surface != focused)
+        {
+            return Err(SerialAuthError::NotUserAction);
         }
         if !allowed(grant.surface) {
             return Err(SerialAuthError::TargetNotAuthorized);
@@ -1476,6 +1527,26 @@ mod tests {
         input.grant_serial(2, a, seat_a, SerialProvenance::KeyboardKeyPress);
         input.grant_serial(3, a, seat_a, SerialProvenance::FocusEnter);
         input.grant_serial(4, a, seat_a, SerialProvenance::Notification);
+        input.grant_serial(7, a, seat_a, SerialProvenance::FocusEnterClipboard);
+        assert_eq!(
+            input.authorize_serial(3, ConnectionId(1), seat_a, |_| true),
+            Err(SerialAuthError::NotUserAction)
+        );
+        assert_eq!(
+            input.authorize_serial(7, ConnectionId(1), seat_a, |_| true),
+            Err(SerialAuthError::NotUserAction)
+        );
+        // Clipboard policy rejects focus-enter when the surface is not the
+        // current keyboard focus, then accepts the same serial once focused.
+        assert_eq!(
+            input.authorize_clipboard_serial(7, ConnectionId(1), seat_a, a, |_| true),
+            Err(SerialAuthError::NotUserAction)
+        );
+        assert_eq!(
+            input.authorize_clipboard_serial(7, ConnectionId(1), seat_b, a, |_| true),
+            Err(SerialAuthError::WrongSeat)
+        );
+        input.clear_focus_enter_clipboard_grants();
         assert_eq!(
             input.authorize_serial(3, ConnectionId(1), seat_a, |_| true),
             Err(SerialAuthError::NotUserAction)

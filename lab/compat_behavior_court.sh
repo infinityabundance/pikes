@@ -86,6 +86,8 @@ printf 'tool\tquickshell=%s\n' "$QUICKSHELL" >> "$OUT/behavior.txt"
 # court is honestly OPEN. The contracts define what must be observed:
 #  - clipboard: unmodified app A copies distinct text/image; unmodified app B
 #    pastes exact bytes via wl-copy/wl-paste and Omarchy clipboard capture.sh;
+#    isolated Pikes wl-clipboard utility transfer is proven in clipboard-court,
+#    but the stock Omarchy clipboard plugin/Quickshell shell is not executed;
 #  - subsurface: client commits positioned subsurfaces with synchronized
 #    parent/subsurface commits; independent output oracle matches composition;
 #  - global shortcuts: stock Omarchy shell registers default/omarchy/shortcuts
@@ -98,7 +100,7 @@ printf 'tool\tquickshell=%s\n' "$QUICKSHELL" >> "$OUT/behavior.txt"
 #    and panels with correct layer/anchors/exclusive zone and behaves;
 #  - config acceptance / IPC: validated translated config produces equivalent
 #    observable behavior and observed shell IPC workflows complete.
-emit_open behavior.clipboard.transfer "no_end_to_end_transfer_probe;pikes_wl_data_device_transfer_unimplemented;wl_paste=${WL_PASTE};wl_copy=${WL_COPY}"
+emit_open behavior.clipboard.transfer "real_wl_clipboard_utilities_proven_in_isolated_pikes_session_but_stock_omarchy_clipboard_plugin_and_quickshell_shell_not_executed;wl_paste=${WL_PASTE};wl_copy=${WL_COPY}"
 emit_open behavior.subsurface.composition "no_synchronized_subsurface_probe;pikes_presence_only_not_behavior"
 emit_open behavior.global_shortcuts.workflow "requires_unmodified_stock_omarchy_shell_with_hyprland_global_shortcuts_protocol"
 emit_open behavior.focus_grab.interaction "requires_unmodified_stock_omarchy_shell_dock_popup_focus_probe"

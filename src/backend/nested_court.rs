@@ -964,8 +964,16 @@ impl Court {
             .arg("--trusted-input-source")
             .arg(&self.exe)
             .arg("--trusted-locker")
-            .arg(&self.exe)
-            .arg("--worker-stall-ms")
+            .arg(&self.exe);
+        if let Some(dir) = self.exe.parent() {
+            for tool in ["wl-copy", "wl-paste"] {
+                let path = dir.join(tool);
+                if path.is_file() {
+                    cmd.arg("--trusted-data-control").arg(path);
+                }
+            }
+        }
+        cmd.arg("--worker-stall-ms")
             .arg("2000")
             .arg("--worker-retire-grace-ms")
             .arg("15000")
@@ -1591,6 +1599,224 @@ impl Court {
         let pixels =
             self.wait_headless(Duration::from_secs(20), "restored frame", |p| !p.is_empty())?;
         Ok((new_win, pixels))
+    }
+
+    fn clipboard_tool_path(&self, name: &str) -> Result<PathBuf, String> {
+        let path = self
+            .exe
+            .parent()
+            .map(|p| p.join(name))
+            .unwrap_or_else(|| PathBuf::from(format!("/mnt/runtime/{name}")));
+        check(
+            path.is_file(),
+            format!("staged {name} missing: {}", path.display()),
+        )?;
+        Ok(path)
+    }
+
+    fn wl_clipboard_env(&self, cmd: &mut Command) -> Result<(), String> {
+        let home = self.base.join("clip-home");
+        let tmp = self.base.join("clip-tmp");
+        fs::create_dir_all(&home).map_err(|e| format!("create clip home: {e}"))?;
+        fs::create_dir_all(&tmp).map_err(|e| format!("create clip tmp: {e}"))?;
+        cmd.env("XDG_RUNTIME_DIR", &self.auth_dir)
+            .env("WAYLAND_DISPLAY", "wayland-0")
+            .env("HOME", &home)
+            .env("TMPDIR", &tmp)
+            .env("PATH", "/mnt/runtime:/bin:/usr/bin:/sbin:/usr/sbin")
+            .env("LANG", "C.UTF-8")
+            .env("LC_ALL", "C.UTF-8");
+        Ok(())
+    }
+
+    fn wl_copy_run(
+        &self,
+        copy: &Path,
+        args: &[&str],
+        payload: Option<&str>,
+        tag: &str,
+    ) -> Result<(Option<i32>, String), String> {
+        let err_path = self.base.join(format!("clip-copy-{tag}.err"));
+        let stderr = File::create(&err_path).map_err(|e| format!("create clip err: {e}"))?;
+        let mut cmd = Command::new("/bin/busybox");
+        cmd.arg("timeout")
+            .arg("5")
+            .arg(copy)
+            .args(args)
+            .stdin(if payload.is_some() {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
+            .stdout(Stdio::null())
+            .stderr(Stdio::from(stderr));
+        self.wl_clipboard_env(&mut cmd)?;
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| format!("spawn wl-copy {tag}: {e}"))?;
+        if let Some(payload) = payload {
+            child
+                .stdin
+                .take()
+                .ok_or_else(|| format!("wl-copy {tag} stdin missing"))?
+                .write_all(payload.as_bytes())
+                .map_err(|e| format!("write wl-copy {tag}: {e}"))?;
+        }
+        let status = child
+            .wait()
+            .map_err(|e| format!("wait wl-copy {tag}: {e}"))?;
+        let stderr = fs::read_to_string(&err_path).unwrap_or_default();
+        Ok((status.code(), stderr))
+    }
+
+    fn wl_paste_run(&self, paste: &Path, args: &[&str]) -> Result<std::process::Output, String> {
+        let mut cmd = Command::new("/bin/busybox");
+        cmd.arg("timeout")
+            .arg("5")
+            .arg(paste)
+            .args(args)
+            .stdin(Stdio::null());
+        self.wl_clipboard_env(&mut cmd)?;
+        cmd.output()
+            .map_err(|e| format!("run wl-paste {args:?}: {e}"))
+    }
+
+    fn wl_clipboard_phase(&mut self) -> Result<(), String> {
+        let copy = self.clipboard_tool_path("wl-copy")?;
+        let paste = self.clipboard_tool_path("wl-paste")?;
+        let copy_ok = |tag: &str, out: &(Option<i32>, String)| -> Result<(), String> {
+            check(
+                out.0 == Some(0),
+                format!("wl-copy {tag} failed: {}", sanitize(&out.1, 160)),
+            )
+        };
+        copy_ok(
+            "oracle",
+            &self.wl_copy_run(
+                &copy,
+                &["--type", "text/plain"],
+                Some("pikes-clipboard-oracle"),
+                "oracle",
+            )?,
+        )?;
+        let out = self.wl_paste_run(&paste, &["--no-newline"])?;
+        check(
+            out.status.code() == Some(0) && out.stdout == b"pikes-clipboard-oracle",
+            format!(
+                "wl-paste oracle mismatch: status={:?} out={:?} err={:?}",
+                out.status.code(),
+                sanitize(&String::from_utf8_lossy(&out.stdout), 80),
+                sanitize(&String::from_utf8_lossy(&out.stderr), 120)
+            ),
+        )?;
+        copy_ok(
+            "second",
+            &self.wl_copy_run(
+                &copy,
+                &["--type", "text/plain"],
+                Some("guest-transfer-two"),
+                "second",
+            )?,
+        )?;
+        let out = self.wl_paste_run(&paste, &["--no-newline"])?;
+        check(
+            out.status.code() == Some(0) && out.stdout == b"guest-transfer-two",
+            format!(
+                "wl-paste second mismatch: status={:?} out={:?}",
+                out.status.code(),
+                sanitize(&String::from_utf8_lossy(&out.stdout), 80)
+            ),
+        )?;
+        copy_ok(
+            "clear",
+            &self.wl_copy_run(&copy, &["--clear"], None, "clear")?,
+        )?;
+        let out = self.wl_paste_run(&paste, &[])?;
+        check(
+            out.status.code() != Some(124),
+            "wl-paste hung after wl-copy --clear",
+        )?;
+        check(
+            out.stdout.is_empty(),
+            format!(
+                "wl-paste after clear returned {:?}",
+                sanitize(&String::from_utf8_lossy(&out.stdout), 80)
+            ),
+        )?;
+        copy_ok(
+            "recovery",
+            &self.wl_copy_run(
+                &copy,
+                &["--type", "text/plain"],
+                Some("before-guest-worker-kill"),
+                "recovery",
+            )?,
+        )?;
+        let _ = self.kill_worker_once("clipboard")?;
+        let out = self.wl_paste_run(&paste, &["--no-newline"])?;
+        check(
+            out.status.code() == Some(0) && out.stdout == b"before-guest-worker-kill",
+            format!(
+                "wl-paste after worker kill mismatch: status={:?} out={:?} err={:?}",
+                out.status.code(),
+                sanitize(&String::from_utf8_lossy(&out.stdout), 80),
+                sanitize(&String::from_utf8_lossy(&out.stderr), 120)
+            ),
+        )?;
+        copy_ok(
+            "watch-init-clear",
+            &self.wl_copy_run(&copy, &["--clear"], None, "watch-init-clear")?,
+        )?;
+        let log = self.base.join("clip-watch.log");
+        let script = self.base.join("clip-watch.sh");
+        let _ = fs::remove_file(&log);
+        fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\n{{ printf 'STATE=%s\\n' \"${{CLIPBOARD_STATE:-}}\"; cat; printf '\\nEND\\n'; }} >> '{}'\n",
+                log.display()
+            ),
+        )
+        .map_err(|e| format!("write clip watch script: {e}"))?;
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755))
+            .map_err(|e| format!("chmod clip watch script: {e}"))?;
+        let mut cmd = Command::new("/bin/busybox");
+        cmd.arg("timeout")
+            .arg("12")
+            .arg(&paste)
+            .arg("--watch")
+            .arg(&script)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        self.wl_clipboard_env(&mut cmd)?;
+        let mut watch = cmd
+            .spawn()
+            .map_err(|e| format!("spawn wl-paste --watch: {e}"))?;
+        wait_clipboard_watch(&log, "STATE=nil", 1, "watch initial nil")?;
+        copy_ok(
+            "watch-one",
+            &self.wl_copy_run(
+                &copy,
+                &["--type", "text/plain"],
+                Some("guest-watch-one"),
+                "watch-one",
+            )?,
+        )?;
+        wait_clipboard_watch(&log, "STATE=data\nguest-watch-one\nEND", 1, "watch data")?;
+        copy_ok(
+            "watch-clear",
+            &self.wl_copy_run(&copy, &["--clear"], None, "watch-clear")?,
+        )?;
+        wait_clipboard_watch(&log, "STATE=nil", 2, "watch clear nil")?;
+        let _ = watch.kill();
+        let _ = watch.wait();
+        self.record(&format!(
+            "wl_clipboard_phase data_control=wlr_v2+ext_v1 allowlist=wl-copy,wl-paste oracle=exact second_transfer=exact clear_no_hang=yes watch=nil+data+nil worker_recovery=yes wl_copy={} wl_paste={}",
+            copy.display(),
+            paste.display()
+        ));
+        Ok(())
     }
 
     fn verify_preservation(
@@ -3079,6 +3305,23 @@ fn layout_geometry(st: &BTreeMap<String, String>, key: &str) -> Option<(i32, i32
     Some((entry.x, entry.y, entry.tile_w, entry.tile_h))
 }
 
+fn wait_clipboard_watch(log: &Path, needle: &str, count: usize, what: &str) -> Result<(), String> {
+    let deadline = Instant::now() + Duration::from_secs(8);
+    loop {
+        let text = fs::read_to_string(log).unwrap_or_default();
+        if text.matches(needle).count() >= count {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            return Err(format!(
+                "timeout waiting for {what}: {:?}",
+                sanitize(&text, 240)
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(30));
+    }
+}
+
 fn wait_file_contains(
     path: &Path,
     needle: &str,
@@ -3358,6 +3601,7 @@ pub fn run_court_cli(args: &[String]) -> Result<(), String> {
     let result = (|| -> Result<(), String> {
         court.expired("startup")?;
         court.spawn_authority()?;
+        court.wl_clipboard_phase()?;
 
         // Open two real unmodified terminals; type into the first through the
         // complete parent uinput -> Hyprland -> nested presenter -> authority ->

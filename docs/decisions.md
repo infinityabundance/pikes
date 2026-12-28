@@ -7939,3 +7939,158 @@ integration or model is implemented.
   authority/deployment/stripped size falls back within the previous ceilings
   without removing the new protocol responsibilities (then restore the smaller
   ceiling deliberately).
+
+## D124 — Real pinned `wl-clipboard`, data-control protocols and fail-closed trusted-client allowlist
+
+- **Context:** Reviewer P0/P1 required real `wl-clipboard` (`wl-copy`/`wl-paste`,
+  watcher, clear/no-hang) coverage and honest data-control compatibility for
+  the pinned Omarchy clipboard plugin (`Clipboard.qml:453,465` runs
+  `wl-paste --type text --watch capture.sh text` and image watch;
+  `capture.sh` calls `wl-paste --list-types`; `persist.sh` calls `wl-copy`).
+  `wl-clipboard` requires a data-control manager for `--watch`; the pinned
+  image lacked it and the stock fixture uses no direct data-control client
+  beyond `wl-clipboard`.
+- **Decision:** Add pinned Arch `wl-clipboard` to the primary lab image and
+  explicitly rebuild the compat image layer through the bounded network phase
+  (`./lab/run image`, `./lab/run compat-image`). New pins in `lab/manifest.env`,
+  `lab/image.lock`, `lab/image-packages.lock`, `lab/omarchy.lock`,
+  `lab/hyprland.lock`: primary tag
+  `pikes-lab-omarchy:4.6.3-arch2026-12-20-m1.5-quickshell-wlclipboard`
+  (`image_id=sha256:bb5a270ec4286621e8ffee5c33c520d7f9fe4ceb0984e5cd10ca39e74ed4a139`,
+  `wl_clipboard_version=1:2.3.0-1`, banner `wl-clipboard 2.3.0`,
+  `packages_sha256=cf8288e75b5f095abe34ffd7097899951b8efaa534c06416fb87edf28c314f2d`,
+  359 locked packages; Arch snapshot 2026/12/20 ships 2.3.0, not 2.2.1) and
+  compat tag `...-wlclipboard-compat-hyprland0.57.2`
+  (`compat_image_id=sha256:c0bba3291b3d15721bec598f72b3acb9a74143533d7db5ded2c75beaa414b3dd`,
+  `compat-image-1798419323`). `lab/run doctor` verifies version/banner/binary.
+  Implement `zwlr_data_control_manager_v1` **v2** (clipboard + primary) and
+  `ext_data_control_manager_v1` **v1** in `src/session/selection.rs`, sharing
+  the one authority `SelectionState` (no separate clipboard system, history,
+  payload storage or content processing). Data-control globals are **omitted
+  by default**; they exist only with a non-empty `--trusted-data-control PATH`
+  allowlist (max 8, canonicalized), enforced with the same fail-closed
+  `SO_PEERCRED` uid + `/proc/<pid>/exe` check as trusted locker/input source
+  (`src/session/trust.rs`). Unauthorized binds complete but are inert (no
+  events/ownership/transfer/no client termination); production policy is not
+  inherited from Hyprland. Real 2.3.0 `wl-copy`/`wl-paste` (`--watch`)
+  round-trip/clear/no-hang are exercised in isolated container sessions
+  (`tests/clipboard_tools.rs`, `clipboard-court`) and the QEMU TCG guest
+  (`nested-court`).
+- **Acceptance:** fresh `tests/clipboard_selection.rs` 12/12 and
+  `tests/clipboard_tools.rs` 2/2 in `test-1798420618` (376 passed/0 failed/34
+  ignored); `clipboard-court-1798420019` PASS
+  (`real_app_clipboard=wl-copy+wl-paste+watch_court`);
+  `nested-court-1798419486` PASS with `wl_clipboard_phase` oracle/second
+  transfer/clear/watch nil+data+nil/worker recovery and staged
+  `wl_copy_staged=yes`/`wl_paste_staged=yes`; `doctor-1798418374` PASS;
+  `compat-court-1798420087` guest RAN and `compat-court-1798420174` Pikes PASS
+  (default globals unchanged at 34 wayland-info lines).
+- **Honest non-claims/gap:** no clipboard history/sync/AI/manager, no DnD, no
+  payload retention/logging; real coverage is the pinned `wl-clipboard`
+  utilities in isolated Pikes sessions, not the stock Omarchy clipboard plugin
+  or Quickshell shell; `behavior.clipboard.transfer` stays **OPEN**
+  (`compat-behavior-1798420084`, 9 OPEN/0 PASS). Data-control binds are a
+  trusted-executable policy (a compromised same-uid allowlisted executable is
+  trusted), not a sandbox.
+
+## D125 — Explicit empty-selection focus state machine and bounded offer lifetime
+
+- **Context:** Reviewer P1 found that absence of an offer could look like
+  absence of notification, hanging `wl-paste` on empty/cleared selections, and
+  required obsolete offers not to leak server-side protocol resources.
+- **Decision:** Track per tracked device and selection kind an explicit
+  delivery state: `Pending`, `Empty` (explicit `selection(NULL)` sent) or
+  `Active { source, generation }`. Focus enter always notifies the focused
+  device (offer sequence or explicit `selection(NULL)` when no selection);
+  clear/source destroy/replacement sends `selection(NULL)` once; focus loss
+  returns to `Pending`; steady `Active` same source/generation and steady
+  `Empty` emit no duplicates; primary selection shares the same state machine;
+  data-control devices are focus-independent and receive current selection or
+  NULL on creation/change. Offers are tracked per device/kind; obsolete offers
+  are removed from usable tracking on focus change, replacement/clear, source
+  destroy, device destroy, lock and disconnect (stale receive closes the fd),
+  while live server-side offer resources (active + inert) are bounded at 128
+  per connection / 512 globally and excess offers are deferred until client
+  destructor/disconnect frees capacity. Because Wayland defines no server-side
+  destructor event for server-created `wl_data_offer` objects, the authority
+  does not unilaterally destroy a live server-created offer while a client
+  still holds its proxy (that would turn a later client `destroy` request into
+  a protocol error); backend destructor on client destroy/disconnect
+  immediately frees the resource and accounting; double proxy destroy is safe
+  and disconnect/lock/source cleanup are covered by tests. This limitation is
+  documented in §40, not hidden.
+- **Acceptance:** `empty_selection_focus_notification_and_clear_state_machine`,
+  `offer_lifetime_bounded_and_late_destroy_safe` (140 focus/selection cycles,
+  128 cap, 12 denied, FD/RSS bounded, double destroy, resume, hostile client
+  disconnect then fresh client offer), `in_flight_transfer_survives_lock_but_new_offers_do_not`
+  in `tests/clipboard_selection.rs` and real `wl-paste` clear/no-hang/watch in
+  `tests/clipboard_tools.rs`/`clipboard-court-1798420019`.
+- **Reverse if:** empty selection hangs clients, duplicate selection events
+  appear for unchanged state, stale offers accept/receive, offer caps leak or
+  disconnect accounting double-subtracts, or lock leaves stale offers usable.
+
+## D126 — Scoped focus-enter clipboard grants and in-flight fd lock boundary
+
+- **Context:** Reviewer P1 required narrowly scoped legacy clipboard serial
+  semantics without relaxing popup grabs, and an explicit lock boundary for
+  already-forwarded descriptors.
+- **Decision:** Keep popup grabs strictly user-action-only. Add a distinct
+  `SerialProvenance::FocusEnterClipboard` created only from keyboard `enter`
+  events; legacy `wl_data_device.set_selection` / primary `set_selection`
+  accepts either user-action serials or `FocusEnterClipboard` only when the
+  same connection has the exact bound seat token, the keyboard-focused surface
+  matches the grant surface and is still current, single-use; invalidated on
+  focus loss/change, disconnect, seat destruction and lock transitions
+  (`clear_focus_enter_clipboard_grants`/`clear_serial_grants`). Pointer enter
+  (`FocusEnter`)/notification serials, wrong/unfocused/old-seat/locked
+  requests are rejected silently; popup grabs never accept the clipboard grant.
+  Lock prevents every new `set_selection`/data-control set/clear, offer,
+  offer receive/send transfer, cancels owners and exposes `selection(NULL)`;
+  post-unlock requires fresh user action/source. Already-forwarded receive fds
+  are outside compositor control: pipe data written by the source continues
+  even if lock engages (documented and demonstrated by the in-flight test);
+  the authority never reads/copies/logs payload.
+- **Acceptance:** `clipboard_scopes_keyboard_focus_enter_serial` matrix
+  (focused focus-enter accepted once, unfocused/old focus/stale/pointer/primary
+  misuse/locked/pre-lock/post-unlock covered), real
+  `real_wl_clipboard_legacy_focus_path_without_data_control` and
+  `real_wl_clipboard_data_control_roundtrip_clear_watch_recovery`, lock/stale
+  offer and in-flight fd tests in `test-1798420618` and
+  `clipboard-court-1798420019`.
+- **Reverse if:** focus-enter works for popup grab or unfocused/wrong-seat/
+  stale/locked clients, user-action provenance is weakened, lock allows new
+  transfer/offer or discloses pre-lock content, or payload bytes enter
+  authority memory/logs.
+
+## D127 — Deliberate measured image/budget revision for real clipboard compatibility
+
+- **Context:** D124–D126 add required clipboard compatibility (real pinned
+  wl-clipboard, data-control protocols, allowlist/trust hooks, empty-selection
+  state and offer bounds). Fresh bounded lab measurement: authority SLOC
+  34,162 → **34,959** in 40 files (+797: `src/session/selection.rs`
+  978 → 1,700; `wayland.rs` +15; `main.rs` +6; `session/mod.rs` +14 hooks), so
+  the previously deliberate 34,800 ceiling is exceeded by 159 SLOC; deployment
+  = 34,959 + renderer 1,753 + nested presenter 1,214 + adapter 1,599 =
+  **39,525**; authority unstripped binary 31,749,224 → **32,242,368 B**
+  (+493,144 B, +1.55%) exceeding the previous 32,000,000 B ceiling; stripped
+  authority **3,535,976 B** (+103,096 B, +3.0%) remains within 3,584,000 B;
+  combined deployment stripped **4,151,152/4,194,304 B** remains within.
+- **Decision:** Deliberately revise only the affected measured ceilings with
+  rationale in `lab/budgets.env`: authority SLOC 34,800 → **35,600** (641
+  headroom ~1.8%), deployment SLOC 39,500 → **40,300** (775 headroom ~2.0%),
+  unstripped authority binary 32,000,000 → **33,500,000 B** (3.9% headroom).
+  Unrelated ceilings stay unchanged: `session/mod.rs` raw 6,650/6,700,
+  renderer 1,753/1,800, nested presenter 1,214/1,225, adapter Rust
+  1,599/1,600, shim 753/800, stripped authority 3,535,976/3,584,000 B,
+  combined deployment stripped 4,151,152/4,194,304 B, adapter
+  2,074,800/2,500,000 and 615,176/1,048,576 B, deps 64/70/125, ready RSS
+  budget 5,148/6,144 KiB (footprint baseline 4,860 KiB). No code was moved out
+  of the trusted boundary or excluded to game counters; the new protocol state
+  is consolidated in the single existing `selection.rs`.
+- **Acceptance:** fresh `budget-1798420238` PASS, `footprint-1798420248`
+  `budget_verdict=yes`, `test-1798420618` architecture budget test PASS,
+  `perf-court-1798420252` PASS, `bench-1798420266` 17/17 PASS; fresh image
+  pins recorded in D124/`docs/evidence.md`.
+- **Reverse if:** unrelated ceilings are raised, code is moved out/excluded to
+  hide growth, or measured sizes fall back within previous ceilings without
+  removing the new protocol responsibilities.

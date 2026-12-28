@@ -146,8 +146,9 @@ authority on the headless software output, receives synthetic `wl_keyboard`
 input through a real PTY to `/bin/sh`, and keeps its terminal process,
 connection identity, focus and exact displayed pixels across idle and active
 presentation-worker kills. Minimal protocol additions were a
-`wl_data_device_manager` v3 object graph (later expanded by D121 to lean
-clipboard/primary selection fd mediation; no history/DnD), an expanded
+`wl_data_device_manager` v3 object graph (later expanded by D121/D124–D127 to
+lean clipboard/primary selection fd mediation with real pinned `wl-clipboard
+2.3.0`, conditional trusted data-control and no history/DnD), an expanded
 static basic-US keymap subset and toplevel-only scene role handling. This is
 one terminal only: **no broad application compatibility, GPU/DRM/EGL, physical
 seat/input (session lock only as the bounded M1.4 subset), Omarchy/Quickshell
@@ -512,16 +513,24 @@ This is not a daily-driver compositor yet.
   headless `wl_seat` v5 keyboard + pointer subset (no `wl_touch`, no physical
   devices; contract in `docs/contracts.md` §17), and lean
   `wl_data_device_manager` v3 + `zwp_primary_selection_device_manager_v1` v1
-  clipboard/primary selection mediation (D121; contract §40): serial-authorized
-  ownership (user-action serial from focused client on bound seat), focus-scoped
-  offers, source destroy/replacement cancellation, receiver fd forwarded to the
+  clipboard/primary selection mediation (D121/D124–D127; contract §40):
+  serial-authorized ownership (user-action serial or scoped single-use
+  keyboard focus-enter grant only for the focused eligible client/seat),
+  explicit empty-selection focus state machine, focus-scoped offers,
+  source destroy/replacement cancellation, receiver fd forwarded to the
   source `send` event with no authority payload storage/copy/logging, lock
-  cancellation/no disclosure, fresh-session isolation, worker-replacement
-  preservation and bounded sources/devices/mimes. DnD is not implemented
-  (`start_drag` clean no-op); there is no clipboard history/sync/AI/manager and
-  no SSD titlebar/widget toolkit, and layer-shell popups remain unsupported.
-  The pinned image lacks `wl-clipboard`/`wl-copy`/`wl-paste`, so real-app
-  clipboard utilities are untested. Output establishment
+  cancellation/no disclosure with documented in-flight fd boundary,
+  fresh-session isolation, worker-replacement preservation, bounded
+  sources/devices/mimes/offers and conditional privileged
+  `zwlr_data_control_manager_v1` v2/`ext_data_control_manager_v1` v1 sharing
+  the same state behind an explicit fail-closed `--trusted-data-control`
+  allowlist (omitted by default). DnD is not implemented (`start_drag` clean
+  no-op); there is no clipboard history/sync/AI/manager and no SSD
+  titlebar/widget toolkit, and layer-shell popups remain unsupported. The
+  pinned image now ships `wl-clipboard 1:2.3.0-1` and real
+  `wl-copy`/`wl-paste`/`--watch` are exercised in isolated container and QEMU
+  TCG guest sessions; the stock Omarchy clipboard plugin/Quickshell shell is
+  not executed. Output establishment
   is guarded per epoch: a worker is spawned only after that epoch's output
   generation is successfully created, initialized and published; rotation
   failures are deterministic and reportable.
@@ -574,9 +583,10 @@ This is not a daily-driver compositor yet.
   clipboard/primary selection exercise in this fixture and no full
   toolkit/GTK/Qt suite, no GPU/seat (and only the bounded M1.4 lock subset);
   minimal popups/subsurfaces/window geometry/server-side border-ring decoration
-  and lean clipboard/primary selection mediation are covered separately by the
-  D109–D122 tests/courts (`./lab/run clipboard-court`,
-  `./lab/run surface-hierarchy-court`).
+  and lean clipboard/primary selection mediation (including real pinned
+  `wl-clipboard 2.3.0` container/guest court) are covered separately by the
+  D109–D127 tests/courts (`./lab/run clipboard-court`,
+  `./lab/run surface-hierarchy-court`, `./lab/run nested-court`).
 - **M1.2 minimal keyboard tiling, focus and workspaces** (`./lab/run wm-court`,
   `tests/wm.rs`, `tests/wm_court.rs`, opt-in `--wm`, `docs/contracts.md` §21,
   D41): pure renderer-free `src/core/wm.rs` (`#![deny(unsafe_code)]`) owns
@@ -1154,9 +1164,10 @@ This is not a daily-driver compositor yet.
   titlebar/widget toolkit, layer-shell popups or full layer-shell;
   minimal xdg popups/subsurfaces/window geometry and minimal server-side
   border-ring decoration (D109–D116, D122) plus lean clipboard/primary
-  selection fd mediation (D121) are implemented and tested; real
-  `wl-clipboard`/stock clipboard plugin utilities are absent from the pinned
-  image/untested. M1.1 advertises a static basic-US
+  selection fd mediation (D121/D124–D127) are implemented and tested,
+  including real pinned `wl-clipboard 2.3.0` utilities in isolated Pikes
+  container/guest sessions; the stock Omarchy clipboard plugin/Quickshell
+  shell remains untested. M1.1 advertises a static basic-US
   keymap subset; M1.3 adds only the minimal layer-shell panel subset, three-
   color theme/root background and static waybar adapter. Only unmodified
   `foot` and `waybar` are tested as real applications, so no broad app
@@ -1210,11 +1221,12 @@ This is not a daily-driver compositor yet.
   `omarchy-shell` Unix-socket IPC (`ping`/`applyTheme`/bar widgets/plugin
   targets), `Quickshell.Hyprland`/Hyprland `.socket*`/`hyprctl`/Lua dispatch,
   lock plugin/PAM UI, theme `shell.toml`/assets/live apply, portals, idle,
-  notifications, tray, stock clipboard plugin/wl-clipboard transfer, IME,
+  notifications, tray, stock clipboard plugin execution, IME,
   Xwayland, multi-output/fractional scaling and physical GPU/DRM/input/seatd/
   logind/VT remain unimplemented (lean clipboard/primary selection mediation
-  D121 is tested separately with deterministic clients; no history/sync/AI or
-  DnD). The fixture is sparse and upstream tests rely on Python/Node;
+  D121/D124–D127 is tested separately with deterministic clients and real
+  pinned `wl-clipboard 2.3.0` in isolated container/guest sessions; no
+  history/sync/AI or DnD). The fixture is sparse and upstream tests rely on Python/Node;
   gate G4 remains open.
 - No diagnostic/model process, model/inference runtime, optional Propose/
   proposal engine or general Propose/Validate/Apply config transaction
@@ -1232,8 +1244,10 @@ This is not a daily-driver compositor yet.
 - Actual Omarchy shell/plugin preservation, Xwayland, real Hyprland fallback
   integration (a real pinned 0.57.2 reference now executes only in the
   bounded synthetic QEMU TCG guest, D68), production PAM/seat/logind,
-  physical GPU/DRM/scanout, multi-output, real-app clipboard utilities/stock
-  clipboard plugin and IME transfer remain open gates; the version-pinned included/excluded
+  physical GPU/DRM/scanout, multi-output, stock clipboard plugin/Quickshell
+  shell clipboard workflow and IME transfer remain open gates (real pinned
+  `wl-clipboard 2.3.0` utility transfer is proven only in isolated Pikes
+  sessions); the version-pinned included/excluded
   surface tables and current evidence mapping are in
   `docs/compatibility-profile.md`.
 - Against an **equivalent monolithic Wayland baseline** (real client + same
@@ -1941,8 +1955,8 @@ progress expectations; the shared-memory IPC ring stays **NOT INTRODUCED**.
   animations, curves, gestures, env effects, timers, arbitrary Lua callbacks,
   autostart execution), no `hyprctl`/Hyprland IPC/`omarchy-shell`/Quickshell,
   no PAM/Xwayland/portals/clipboard-history-sync/IME/physical GPU/DRM/seat/login
-  (lean clipboard/primary selection mediation D121 is separate and not exercised
-  by this adapter slice); no Lua
+  (lean clipboard/primary selection mediation D121/D124–D127 is separate and
+  not exercised by this adapter slice); no Lua
   5.4 claim; trusted `io.popen` is bounded read-only (discovery denies;
   `os.execute`/write popen/write io.open/`os.remove` denied; no binding-table
   clear operation), preserves real exit/signal/timeout completion status
@@ -2029,11 +2043,14 @@ progress expectations; the shared-memory IPC ring stays **NOT INTRODUCED**.
   It is currently **OPEN 9/9, 0 PASS** (`compat-behavior-1798324427`, exit 3):
   no end-to-end behavioral probe is proven for Pikes yet and presence/global
   evidence is never a pass. D121 adds deterministic-client clipboard/primary
-  selection transfer evidence and D122 adds server-side decoration negotiation
-  with pinned-Hyprland reference probes, but the pinned image lacks
-  `wl-clipboard`/`wl-copy`/`wl-paste`, so the stock clipboard plugin row
-  `behavior.clipboard.transfer` remains OPEN; real waybar Pikes layer-court is
-  separate subset evidence, not stock Omarchy shell behavior.
+  selection transfer evidence, D124–D126 add real pinned `wl-clipboard 2.3.0`
+  container/guest utility evidence plus data-control allowlist/empty-selection/
+  offer-lifetime behavior, and D122 adds server-side decoration negotiation
+  with pinned-Hyprland reference probes; the stock Omarchy clipboard plugin/
+  Quickshell shell is not executed, so `behavior.clipboard.transfer` remains
+  OPEN (`compat-behavior-1798420084`, `wl-paste=yes`, `wl-copy=yes`); real
+  waybar Pikes layer-court is separate subset evidence, not stock Omarchy
+  shell behavior.
 
 ## Nested presentation backend vertical slice status (D97–D102, D116–D118)
 
