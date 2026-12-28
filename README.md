@@ -64,7 +64,7 @@ authority-state/layout/presentation generations, bounded rollback history,
 session-and-layout-generation-bound mutations, explicit local
 same-UID trust only with no delegated agent permissions, and honest
 `accepted`/`worker_confirmed`/`parent_acknowledged`/`parent_presentation_confirmed`/`physical_presentation_confirmed`
-confirmation levels; `docs/contracts.md` §32/§33/§34/§36, D58/D59/D62/D63/D66/D69/D73). The control protocol is v5 with the six frozen layout/observation operations plus two explicit authorized agent primitives: `capture` (`pikes capture`, worker-materialized PPM fd via `SCM_RIGHTS`, generation/freshness metadata, default-deny trusted-controller executable+capture capability, rejected while locked/stale/unknown/destroyed/oversized, no pixel logs, no continuous screenshot service and honest GPU/guest `capture_unavailable`; §42/D129) and target-bound `input` (`pikes input`, closed atomic window-local pointer/key actions bound to stable `window_id` + exact session + optional layout/geometry generation, default-deny trusted-controller `input` capability, occlusion/exclusive-focus rejection and popup-grab preservation, temporary modifiers restored, WM shortcut bypass, lock rejection at authority root, worker-independent delivery, truthful `dispatched`/`accepted`/`consumed` status + event counts + pre-dispatch content/geometry generations, redacted `agent_input` journal with action kind/outcome/`window_id` only; §43/D131). Permanent architecture regression budgets
+confirmation levels; `docs/contracts.md` §32/§33/§34/§36, D58/D59/D62/D63/D66/D69/D73). The control protocol is v5 with the six frozen layout/observation operations plus two explicit authorized agent primitives: `capture` (`pikes capture`, worker-materialized PPM fd via `SCM_RIGHTS`, generation/freshness metadata, default-deny trusted-controller executable+capture capability, rejected while locked/stale/unknown/destroyed/oversized, no pixel logs, no continuous screenshot service and honest GPU/guest `capture_unavailable`; §42/D129) and target-bound `input` (`pikes input`, closed atomic window-local pointer/key actions bound to stable `window_id` + exact session + optional layout/geometry generation, default-deny trusted-controller `input` capability, occlusion/exclusive-focus rejection and popup-grab preservation, temporary modifiers restored, WM shortcut bypass, lock rejection at authority root, worker-independent delivery, truthful `dispatched`/`accepted`/`consumed` status + event counts + pre-dispatch content/geometry generations, redacted `agent_input` journal with action kind/outcome/`window_id` only; §43/D131). D133 adds a bounded real GTK3 3.24.52 + Qt6 6.12.1 fixture-client workload court (`./lab/run real-apps-court`, `tests/real_apps_court.rs`, offline-compiled C/C++ fixtures, software-headless; §44) covering form input, real `GtkMenu` popup capture/pointer/keyboard/dismissal, toolkit clipboard GTK↔Qt, animation, worker recovery, stale targets, lock rejection and log redaction; not Chromium/Firefox/Electron/nested/physical. Permanent architecture regression budgets
 (production SLOC, authority RSS, idle CPU, normal-frame allocations/copying,
 dependencies, binary size, control-plane interference and repeated statistical
 performance targets) are documented in `docs/architecture-budget.md` and gated
@@ -621,13 +621,17 @@ This is not a daily-driver compositor yet.
   multi-window WM benchmark tests and D51 presenter/fallback tests);
   `app-court` 2/2, FD 12/12,
   RSS delta ≤4 KiB. One terminal only — no broad app compatibility, no
-  clipboard/primary selection exercise in this fixture and no full
-  toolkit/GTK/Qt suite, no GPU/seat (and only the bounded M1.4 lock subset);
-  minimal popups/subsurfaces/window geometry/server-side border-ring decoration
-  and lean clipboard/primary selection mediation (including real pinned
-  `wl-clipboard 2.3.0` container/guest court) are covered separately by the
-  D109–D127 tests/courts (`./lab/run clipboard-court`,
-  `./lab/run surface-hierarchy-court`, `./lab/run nested-court`).
+  clipboard/primary selection exercise in this fixture; D133 separately adds
+  bounded real GTK3 3.24.52 + Qt6 6.12.1 fixture clients (`./lab/run
+  real-apps-court`, `docs/contracts.md` §44; fixed-size frameless windows,
+  software-headless), but there is still no full toolkit/desktop menu suite
+  and no Chromium/Firefox/Electron/nested/physical claim, no GPU/seat (and
+  only the bounded M1.4 lock subset); minimal popups/subsurfaces/window
+  geometry/server-side border-ring decoration and lean clipboard/primary
+  selection mediation (including real pinned `wl-clipboard 2.3.0` container/
+  guest court) are covered separately by the D109–D127 tests/courts
+  (`./lab/run clipboard-court`, `./lab/run surface-hierarchy-court`,
+  `./lab/run nested-court`).
 - **M1.2 minimal keyboard tiling, focus and workspaces** (`./lab/run wm-court`,
   `tests/wm.rs`, `tests/wm_court.rs`, opt-in `--wm`, `docs/contracts.md` §21,
   D41): pure renderer-free `src/core/wm.rs` (`#![deny(unsafe_code)]`) owns
@@ -1213,8 +1217,9 @@ This is not a daily-driver compositor yet.
   container/guest sessions; the stock Omarchy clipboard plugin/Quickshell
   shell remains untested. M1.1 advertises a static basic-US
   keymap subset; M1.3 adds only the minimal layer-shell panel subset, three-
-  color theme/root background and static waybar adapter. Only unmodified
-  `foot` and `waybar` are tested as real applications, so no broad app
+  color theme/root background and static waybar adapter. Real applications
+  tested are unmodified `foot`, `waybar` and (D133, software-headless
+  fixed-size fixtures) GTK3 3.24.52 + Qt6 6.12.1 clients, so no broad app
   compatibility is claimed. The M1 `wl_seat` v5 is synthetic/headless
   only, with a minimal deterministic focus policy and private-control-socket
   test injection; it does not claim evdev/libinput/udev/logind/seatd,
@@ -2182,6 +2187,7 @@ host. There is no Python anywhere.
 ./lab/run build      # cargo build --locked --offline (bounded, network disabled)
 ./lab/run test       # unit + boundary + integration + hostile + faults + bench + app_protocol + wm + layer_shell + session_lock + input_source + fallback + omarchy_adapter + session_supervisor + diagnose + control_plane + surface_hierarchy + presenter_nested tests with --features lab-hooks (360 passed + 33 ignored; court/extended targets ignored). Production ./lab/run build has no lab hooks; direct cargo test without the feature skips/does not satisfy hook-dependent tests.
 ./lab/run app-court  # M1.1 real unmodified foot terminal app court with worker-kill state preservation
+./lab/run real-apps-court # D133 bounded offline-compiled real GTK3 3.24.52 + Qt6 6.12.1 fixture workload court (form/popup/clipboard/animation/worker-kill/stale-target/lock/redaction; software-headless; NOT Chromium/Firefox/nested/physical; timeout PIKES_REAL_APPS_COURT_TIMEOUT=420)
 ./lab/run wm-court   # M1.2 minimal authority tiling/focus/workspace court with real foot terminals + worker-kill recovery
 ./lab/run layer-court # M1.3 real unmodified waybar panel + Omarchy theme + foot terminal; exclusive zone/stacking/input + worker-kill survival
 ./lab/run lock-court  # M1.4 fail-closed ext-session-lock court: real foot/waybar lock/input/unlock, lock-client SIGKILL, worker kills/stale/duplicate/saturation, authenticated takeover/quarantine fence (feature lock-fixture)
@@ -2376,6 +2382,7 @@ tests/
   input.rs               # M1 synthetic seat/keyboard/pointer court + recovery/stall dispatch
   app_protocol.rs        # M1.1 focused protocol tests (data-device graph, keymap, toplevel role guard, xdg-shell configure/ack matrix, D45 unmap/remap)
   app_terminal.rs        # ignored M1.1 unmodified foot terminal court (run via ./lab/run app-court)
+  real_apps_court.rs     # ignored D133 real GTK3/Qt6 fixture workload court (run via ./lab/run real-apps-court; fixtures gtk_app.c/qt_app.cpp compiled offline in lab)
   wm.rs                  # M1.2 minimal WM tiling/focus/workspace/configures/recovery integration tests
   wm_court.rs            # ignored M1.2 real-foot WM + worker-kill recovery court (run via ./lab/run wm-court)
   layer_shell.rs         # M1.3 deterministic SHM layer-shell protocol/stacking/zones/input/backpressure tests

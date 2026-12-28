@@ -6568,9 +6568,12 @@ nested evidence.
   `MAX_SERIAL_GRANTS=32`, single-use `SerialGrant` entries binding serial,
   destination surface, connection and live bound `wl_seat` token). Each grant
   records provenance: only genuine user actions (`PointerButtonPress`,
-  `KeyboardKeyPress`) are user-action serials; `FocusEnter` (keyboard/pointer
-  enter and focus enter) and `Notification` (releases/configures/other
-  notifications) are recorded for diagnostics but can never authorize a grab.
+  `KeyboardKeyPress`) are user-action serials; key releases are recorded as
+  `KeyboardKeyRelease` (the completion half of an already-pressed user key,
+  accepted only by legacy clipboard/primary selection per §40, never by popup
+  grabs); `FocusEnter` (keyboard/pointer enter and focus enter) and
+  `Notification` (configures/other notifications) are recorded for diagnostics
+  but can never authorize a grab.
   `authorize_serial` checks connection ownership, live seat token, user-action
   provenance, and a target predicate, consuming the grant once on success
   (reused, stale/unknown, focus-enter/notification, cross-client, wrong-seat
@@ -6823,8 +6826,11 @@ nested evidence.
   `wl_data_device.set_selection` / `zwp_primary_selection_device_v1.set_selection`
   accepts a single-use serial only when delivered to that connection on the
   exact bound `wl_seat` token and the requesting connection holds keyboard
-  focus. Two grant kinds are accepted for selection: user-action
-  (`KeyboardKeyPress`/`PointerButtonPress`) and the narrowly scoped
+  focus. Accepted for selection are user-action
+  (`KeyboardKeyPress`/`PointerButtonPress`), `KeyboardKeyRelease` (the
+  completion half of an already-pressed user key — real GTK3/Qt6 toolkits use
+  the latest keyboard serial, which for an atomic key tap is the release;
+  never accepted by popup grabs or focus-enter paths), and the narrowly scoped
   `FocusEnterClipboard` created only from a keyboard `enter` event and only
   usable for legacy clipboard/primary `set_selection` while that same
   surface remains the current keyboard focus on that seat/connection. It is
@@ -7290,8 +7296,9 @@ nested evidence.
   popup rule; exclusive layer focus is never bypassed. Each tap is atomic:
   requested depressed modifiers are temporarily sent in `wl_keyboard.modifiers`
   to the target client's keyboards, key press (user-action serial provenance)
-  and release (notification provenance) are enqueued directly with authority
-  serials, and the authority's current physical modifier state is restored and
+  and release (`KeyboardKeyRelease` provenance, accepted only by clipboard/
+  primary selection and never by popup grabs) are enqueued directly with
+  authority serials, and the authority's current physical modifier state is restored and
   sent even on a partial error, so no client or physical modifier state is
   left changed. Agent key taps are deliberately **not** interpreted as WM
   keybindings/shortcuts: the default/configured binding table never consumes
@@ -7356,3 +7363,90 @@ nested evidence.
   coordinates/buttons/text appear in journal/status/diagnose/events/logs; or
   the response claims commit/application/presentation success instead of
   dispatched events and pre-dispatch generations.
+
+## 44. Real GTK3/Qt6 application workload court (D133)
+
+- **Scope:** bounded, deterministic, ignored court
+  `tests/real_apps_court.rs` (single `#[ignore]` test
+  `real_apps_court_matrix_summary`, run only via
+  `./lab/run real-apps-court`, timeout
+  `PIKES_REAL_APPS_COURT_TIMEOUT=420`) exercising **real unmodified toolkit
+  processes** over real Wayland connections under the Pikes production
+  authority (`--wm` + `--trusted-controller PATH,capture,input`) on
+  software-headless. Fixtures `tests/fixtures/gtk_app.c` (GTK3 3.24.52, C) and
+  `tests/fixtures/qt_app.cpp` (Qt6Widgets 6.12.1, C++) are embedded with
+  `include_str!`, written into `sess.runtime_dir/fixtures/` (executable
+  runtime filesystem under `/lab/run`, never `/tmp` noexec or the read-only
+  repository) and compiled offline inside the bounded container with the
+  pinned `/usr/sbin/gcc` + `pkg-config gtk+-3.0` and `/usr/sbin/g++`
+  (`-fPIC -pie`) + `pkg-config Qt6Widgets`. No network, no Python, no new
+  Cargo crate, no image/package change. The court asserts compiler/
+  pkg-config/compile success and prints the exact toolkit versions. This is
+  real GTK3 + real Qt6 client evidence only: **NOT Chromium, Firefox,
+  Electron, nested/parent-hidden or physical GPU/presentation** (no browser is
+  pinned in the image; those gates remain NOT RUN).
+- **Fixtures and deterministic geometry:** both fixtures are fixed-size
+  frameless `300x220` windows on separate workspaces (each owns a
+  deterministic 320×240 output tile), use clean `env_clear()` environments
+  with `WAYLAND_DISPLAY`/`XDG_RUNTIME_DIR` pointing at the session runtime,
+  `XDG_SESSION_TYPE=wayland`, `LANG/LC_ALL=C.UTF-8` and toolkit backends
+  (`GDK_BACKEND=wayland GDK_GL=disable GDK_SCALE=1 NO_AT_BRIDGE=1`;
+  `QT_QPA_PLATFORM=wayland QT_WAYLAND_DISABLE_WINDOWDECORATION=1
+  QT_QUICK_BACKEND=software QT_OPENGL=software QT_SCALE_FACTOR=1`). GTK:
+  `GtkFixed` entry (20,20,220,32), Submit (20,64,120,32), Open Menu
+  (160,64,120,32), Animate (20,120,120,32), drawing area (160,120,120,60);
+  app_id `pikes-gtk-fixture` (`g_set_prgname`). A real `GtkMenu` popup is
+  opened with `gtk_menu_popup_at_widget` using the saved button-press event
+  serial and deterministic CSS (`menu` padding/margin/border/shadow zero,
+  `min-width:140px`; `menuitem` min-height 30px/padding zero); inspected
+  scene layer for the popup gives window-local rect x=160,y=98,w=141,h=60
+  (captured surface `153x72`; items at y offsets 0 and 30, 141×30 each); on
+  map it calls `gtk_menu_shell_select_first(menu, TRUE)` so keyboard
+  Down/Return deterministically activates Option Alpha. Qt: `QWidget` with
+  `Qt::FramelessWindowHint`, Fusion style, `QLineEdit` (20,20,220,32), Submit
+  (20,64,120,32), Animate (20,120,120,32), color swatch (160,120,120,60)
+  with a 50 ms `QTimer` toggle; `setDesktopFileName("pikes-qt-fixture")`
+  gives app_id `pikes-qt-fixture`. Both write bounded state logs (flushed)
+  to a `--log PATH` under the test runtime directory (`ready`, `entry=...`,
+  `submit=...`, `menu-mapped`, `menu-geometry`, `menu-activated=...`,
+  `animation=...`; `qt-ready`, `qt-entry=...`, `qt-submit=...`,
+  `qt-animation=...`). Application logs are the independent behavior oracle;
+  Pikes status/diagnose/journal/events/control responses never contain typed
+  sentinel text or keycodes/coordinates/buttons.
+- **Scenarios (all PASS, 10/10):** (1) real GTK3 window discovery via
+  `inspect workspace`, capture metadata/PPM hash sanity, authorized
+  target-bound agent click/type/click form fill with exact app log and
+  pre-dispatch `content_generation`/stable `geometry_generation`; (2) real
+  GTK `GtkMenu` popup capture layers 1→2, deterministic pointer click on
+  Option Alpha, second popup grabbing keyboard focus (verified
+  `keyboard_focus == pointer_focus ==` popup surface key) with targeted
+  Down/Return activation, and outside-click dismissal reporting
+  `status=consumed` with zero dispatched events; (3) real Qt6 form fill/
+  click plus real toolkit clipboard interoperability GTK→Qt and Qt→GTK via
+  targeted Ctrl+A/C/V key taps and real `wl_data_device` selection; (4)
+  continuous ~50 ms GTK and Qt animation does not invalidate agent input or
+  layout generation (stable `geometry_generation`, changing
+  `content_generation`, capture works, clean stop); (5) worker SIGKILL
+  mid-task preserves both real application PIDs/connections/`window_id`s and
+  partially typed state, continued input and Submit work without app
+  reconnect/relaunch; (6) closing/relaunching the GTK app rejects the old
+  target (`unknown_window`/`window_gone`) without crash, new `window_id`
+  differs, old target remains rejected, new target works; (7) trusted lock
+  engage/locked rejects agent input (`locked`) and capture with app logs
+  unchanged, apps stay connected/alive, authenticated unlock preserves app
+  state and allows fresh input/capture while old generation-pinned requests
+  reject `stale_layout_generation`; (8) redaction/no-raw-leak scans of
+  status/diagnose/journal/events/inspect/control responses with the `agent_input`
+  journal events containing only outcome/action kind/window_id; (9)
+  Chromium/Firefox/Electron/nested/physical gates explicitly NOT RUN and
+  labeled software-headless in the printed summary/artifact.
+- **Toolkit compatibility clarification (D133):** real GTK3/Qt6 clipboard
+  `set_selection` uses the most recent keyboard serial, which for an atomic
+  agent key tap is the **release** serial. Pikes now tags key releases with
+  `SerialProvenance::KeyboardKeyRelease` accepted only by clipboard/primary
+  selection (`is_clipboard_action`), never by popup grabs/focus-enter
+  (`is_user_action` unchanged) and still single-use. See D133 and `docs/evidence.md`.
+- **Reverse if:** the court drops real processes/connections, fakes application
+  oracle logs, weakens popup-grab/focus/serial/lock invariants, claims
+  Chromium/Firefox/Electron/nested/physical evidence, leaks raw input text or
+  pixels into Pikes logs/responses, or requires new crates/packages/network.

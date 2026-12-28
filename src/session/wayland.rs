@@ -1097,7 +1097,7 @@ impl SessionState {
                         if pressed {
                             SerialProvenance::KeyboardKeyPress
                         } else {
-                            SerialProvenance::Notification
+                            SerialProvenance::KeyboardKeyRelease
                         },
                     );
                     let state = if pressed {
@@ -1130,7 +1130,7 @@ impl SessionState {
                         if pressed {
                             SerialProvenance::KeyboardKeyPress
                         } else {
-                            SerialProvenance::Notification
+                            SerialProvenance::KeyboardKeyRelease
                         },
                     );
                     let state = if pressed {
@@ -1404,7 +1404,12 @@ impl SessionState {
                 self.bump_state_generation();
                 for (_, seat, keyboard) in &targets {
                     let serial = self.input.next_serial();
-                    self.note_serial(serial, focus, seat.clone(), SerialProvenance::Notification);
+                    self.note_serial(
+                        serial,
+                        focus,
+                        seat.clone(),
+                        SerialProvenance::KeyboardKeyRelease,
+                    );
                     keyboard.key(serial, time, keycode, wl_keyboard::KeyState::Released);
                     count = count.saturating_add(1);
                 }

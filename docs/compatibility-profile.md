@@ -133,7 +133,7 @@ translation is limited to the closed typed surface below.
 | Surface | Current status (lab profile) | Evidence / limit |
 |---|---|---|
 | Omarchy shell / plugin preservation | **OPEN — NOT MET** | Only a **Pikes-authored minimal Quickshell 0.3.2 QML slice** (`lab/omarchy-slice/shell.qml`: one top layer-shell `PanelWindow`, ten workspace blocks, focus label, lock/status chip, typed adapter process/`SplitParser`, `MouseArea` workspace clicks) is tested (`./lab/run omarchy-court` 1/1). The fixture `/usr/share/omarchy/shell/**`, plugins, `omarchy-shell` IPC, `Quickshell.Hyprland`, PAM lock UI, notification/tray/OSD/clipboard/idle plugins are **NOT RUN and NOT SUPPORTED**. |
-| Real applications under Pikes | **PARTIAL, narrow** | Real unmodified `foot 1.29.0-2` (terminal app + PTY input) and `waybar 0.16.0-3` (layer-shell panel) pass their courts; real `quickshell 0.3.2-1` runs only the Pikes-authored slice. No broad application compatibility claim. |
+| Real applications under Pikes | **PARTIAL, narrow** | Real unmodified `foot 1.29.0-2` (terminal app + PTY input) and `waybar 0.16.0-3` (layer-shell panel) pass their courts; real `quickshell 0.3.2-1` runs only the Pikes-authored slice. D133 adds a bounded real **GTK3 3.24.52 + Qt6 6.12.1** fixture court (`./lab/run real-apps-court`, `real-apps-court-1798460759`, 10/10 scenarios, software-headless): fixed-size frameless form entry/submit via target-bound input, real `GtkMenu` popup capture/pointer/keyboard/dismissal, toolkit clipboard GTK↔Qt, 50 ms animation, worker SIGKILL recovery, stale target lifecycle, lock rejection and log redaction. **NOT RUN/not claimed:** Chromium, Firefox, Electron, nested/parent-hidden, physical GPU/presentation, broad desktop-menu/titlebar compatibility. No broad application compatibility claim. |
 
 ## A.6 Unsupported operations fail explicitly (lab profile contract)
 
@@ -184,10 +184,13 @@ command/query, or open an emulation socket. Verified behavior:
   generation/freshness metadata, hierarchy/content-only coordinates, lock/
   worker-failure fail-closed, honest GPU/guest `capture_unavailable`, no pixel
   logs); there is **no continuous screenshot service, GPU-backed capture,
-  clipboard history/sync or authority image encoder**, and no full GTK/Qt/
-  Firefox/desktop menu suite, SSD titlebar/widget toolkit, stock Omarchy
-  clipboard plugin/Quickshell shell execution or layer-shell popups/
-  subsurfaces are claimed.
+  clipboard history/sync or authority image encoder**. D133 adds bounded
+  real GTK3 3.24.52 + Qt6 6.12.1 fixture-client evidence (fixed-size
+  frameless windows, deterministic form/popup/clipboard/animation/recovery/
+  lock scenarios, software-headless only); no Firefox/Chromium/Electron
+  suite, no broad desktop-menu/toolkit compatibility, no SSD titlebar/widget
+  toolkit, stock Omarchy clipboard plugin/Quickshell shell execution or
+  layer-shell popups/subsurfaces are claimed.
 - **Not production-ready:** `--wm` is opt-in and minimal; default session mode
   is unmanaged stacked toplevels; software/headless and pinned llvmpipe
   fallback only.
@@ -199,6 +202,7 @@ command/query, or open an emulation socket. Verified behavior:
 | Persistent authority + replaceable worker + recovery | `src/core`, `src/session`, software worker | 100,000 recovery campaign `69490ae`; faults 101/101 copy+arena; `docs/contracts.md` §1–§11, §31; `docs/evidence.md` |
 | Synthetic seat/input, focus, static keymap, control fairness | `src/core/input.rs`, `src/session/wayland.rs`, hooks (lab only) | `d8c9fa6` (M1 seat/input), `274d3b8` (D34/D35), `tests/input.rs`/`tests/input_source.rs`, `docs/contracts.md` §17 |
 | Real terminal application | minimal xdg-shell/data-device graph, foot court | `4a2e270` (M1.1), `./lab/run app-court` 2/2, `docs/contracts.md` §20 |
+| Real GTK3/Qt6 application workload (bounded fixtures) | real unmodified GTK3 3.24.52 + Qt6 6.12.1 processes, offline-compiled `tests/fixtures/{gtk_app.c,qt_app.cpp}` under `tests/real_apps_court.rs`, production `--wm` + capture/input controller, independent app logs as oracle | D133, `docs/contracts.md` §44, `./lab/run real-apps-court` `real-apps-court-1798460759` PASS (10/10, `toolkits=gtk3-3.24.52+qt6-6.12.1`, `gtk_capture_dimensions=300x220`, layers 1/2, 15 redacted `agent_input` events), `budget-1798460799` PASS (authority 37,931/38,600 SLOC, stripped unchanged 3,677,880 B), regressions `agent-input-court-1798460947`, `clipboard-court-1798460949`, `app-court-1798460952`, `capture-court-1798460955`, `lock-court-1798460956`; **software-headless fixed-size frameless fixtures only**; Chromium/Firefox/Electron/nested/parent-hidden/physical GPU/presentation NOT RUN and broad compatibility not claimed |
 | Minimal WM tiling/focus/workspaces + xdg configure/ack | `src/core/wm.rs` (D103–D105 pure dwindle tree, minimal gaps/border config), `--wm`, IPC v5 border metadata | `22366db` (M1.2), `b547d84` (D42), `f65e482` (D45), D103–D105, `./lab/run wm-court` 2/2 (`wm-court-1798385729`), `compat-court-1798386085` dwindle compare 15/15, §21 |
 | Layer-shell panel, exclusive zones, stacking, theme | `src/core/layer.rs`, `src/core/theme.rs`, waybar court | `730be54` (M1.3), `./lab/run layer-court` 2/2, §23 |
 | Fail-closed session lock + trusted-locker takeover/quarantine | `src/core/lock.rs`, `src/session/lock_auth.rs`, `ext-session-lock-v1` subset | `6fb5d58` (M1.4), `7028f38` (D49), `./lab/run lock-court` 4/4, §25 |

@@ -9112,3 +9112,142 @@ no host devices, no Python). Artifacts are fresh under `lab/artifacts/`.
   (`wm-court`, `app-court`, `layer-court`, `fallback-court`, `omarchy-court`,
   `session-fallback-court`, `lua-adapter-court`, `native-commands-court`) —
   they were unchanged and outside this diff's focused regression set.
+
+## Record: D133 real GTK3/Qt6 application workload court
+
+- **Scope:** new bounded ignored court `tests/real_apps_court.rs` (single
+  `#[ignore]` test `real_apps_court_matrix_summary`, run via
+  `./lab/run real-apps-court`, timeout `PIKES_REAL_APPS_COURT_TIMEOUT=420`)
+  with fixtures `tests/fixtures/gtk_app.c` and `tests/fixtures/qt_app.cpp`.
+  All validation ran only through `./lab/run` in the bounded container,
+  serially, software-headless. No new crates, packages, image pins, network
+  phases or Python. The court compiles the fixtures offline into
+  `sess.runtime_dir/fixtures/` using the pinned `/usr/sbin/gcc` +
+  `pkg-config --cflags/--libs gtk+-3.0` and `/usr/sbin/g++ -fPIC -pie` +
+  `pkg-config --cflags/--libs Qt6Widgets`; package versions measured by the
+  court are **GTK 3.24.52** and **Qt6Widgets 6.12.1** (Arch `gtk3 3.24.52`,
+  `qt6-base 6.12.1` pinned image packages). Fixtures are real unmodified
+  toolkit processes (`pikes-gtk-fixture`, `pikes-qt-fixture`) over real
+  Wayland connections with independent flushed application logs as oracle;
+  fixed-size frameless `300x220` windows on separate workspaces.
+- **Essential production fix (D133):** real GTK3/Qt6 clipboard
+  `set_selection` uses the latest keyboard serial, which for an atomic agent
+  key tap is the key-release serial. Pikes previously tagged releases
+  `SerialProvenance::Notification`, rejected by clipboard selection
+  authorization. `src/core/input.rs` adds `SerialProvenance::KeyboardKeyRelease`
+  and `is_clipboard_action()` (pointer-button-press / keyboard-key-press /
+  keyboard-key-release) used only by `authorize_clipboard_serial`; popup
+  grabs keep strict `is_user_action()` (press only), single-use grants,
+  wrong-seat/connection/target checks and lock/focus invalidation.
+  `src/session/wayland.rs` tags key-release serials in `synthetic_key` and
+  `agent_key_tap` with `KeyboardKeyRelease`. Unit tests extend the provenance
+  matrix (key-release rejected for popup grab, accepted for clipboard;
+  `Notification` rejected for clipboard). No security invariant was weakened,
+  no crate/dependency/package was added, and no code was moved out of the
+  trusted boundary.
+- **Court scenarios (all PASS, 10/10, `real-apps-court-1798460759`,
+  elapsed 3,436 ms, peak memory 544,886,784 B, oom_kill=0, exit=0):**
+  1. GTK3 form: discover GTK window via `inspect workspace`, capture
+     metadata/PPM hash (`300x220`), authorized target-bound click into entry,
+     type `Hello Pikes`, click Submit; app log receives exact entry/submit,
+     Qt app receives nothing; response `dispatched`/events and pre-dispatch
+     `content_generation`; content commit changes capture `content_generation`
+     while `geometry_generation` stays layout; keys/modifiers restored.
+  2. GTK `GtkMenu` popup: Open Menu click, app `menu-mapped`, capture layers
+     1→2 with popup geometry (popup surface `153x72`, window-local rect
+     x=160,y=98,w=141,h=60; CSS zero padding/margin/border/shadow,
+     `menuitem min-height:30px`), deterministic pointer click on Option Alpha
+     (`menu-activated=Option Alpha`), no cross-delivery; second popup grabs
+     keyboard focus (`keyboard_focus == pointer_focus ==` popup surface key)
+     and targeted Down/Return activates Option Alpha; outside click dismissal
+     returns `status=consumed` with `dispatched_events=0` and no release;
+     unrelated windows/panels excluded from capture.
+  3. Qt6 form + clipboard interoperability: move Qt to workspace 2, focus
+     window, targeted click/type/click on `QLineEdit`/Submit with exact Qt
+     app log; GTK→Qt clipboard via targeted Ctrl+A, Ctrl+C then focus/click
+     Qt entry and Ctrl+V, exact text pasted in Qt log; Qt→GTK reverse also
+     passes.
+  4. Continuous ~50 ms GTK and Qt animation: targeted clicks/keys/submit
+     accepted and logged while animating, `geometry_generation` stable,
+     `content_generation` changes, capture works, no stale-layout error
+     without generation pin, animation stops cleanly.
+  5. Worker SIGKILL mid-task: partial text typed in GTK and Qt; kill worker;
+     epoch advances; both app PIDs stay identical, both connections/window_ids
+     unchanged, app `ready` count remains 1 (no reconnect/relaunch), session
+     and layout generation preserved; continued typing concatenates and
+     Submit/click/capture work after recovery.
+  6. Target lifecycle/stale identity: terminate GTK fixture; old window_id
+     input/capture rejected `unknown_window`/`window_gone` without crash;
+     relaunch fixture yields a different `window_id`; old target stays
+     rejected, new target input/capture works; Qt unaffected.
+  7. Lock mid-task: with real GTK/Qt connected and trusted locker fixture
+     engaged, input rejects `locked`, capture rejects locked, app logs
+     unchanged, connections/PIDs unchanged through engaging/locked; after
+     authenticated unlock fresh input/capture works with app state preserved;
+     pre-lock generation-pinned input rejects `stale_layout_generation`;
+     keys/modifiers restored and 0 held.
+  8. Redaction/no raw leak: 15 `agent_input` journal events contain only
+     outcome/input_action/window_id; status, diagnose, journal, events,
+     inspect workspace and control responses contain no typed sentinel
+     (`PikesSecretXYZ`) or `P6` pixel payload; capture pixels checked only by
+     PPM size/format/hash/freshness.
+  9. Explicit NOT RUN gates: `chromium=NOT_RUN firefox=NOT_RUN
+     electron=NOT_RUN nested_parent_hidden=NOT_RUN
+     physical_gpu_presentation=NOT_RUN`; summary/artifact labels
+     `backend=software-headless`, `scope=real-process-toolkit-clients`,
+     `toolkits=gtk3-3.24.52+qt6-6.12.1`.
+- **Verification commands (all via `./lab/run`, serial, bounded):**
+  - `./lab/run doctor` `doctor-1798459412` **PASS** (4 GiB RAM, 0 swap, 2
+    CPUs, 256 PIDs, no-privs/seccomp, pinned image/rustc/Omarchy lock,
+    non-loopback network 0, no Python).
+  - `./lab/run fmt` `fmt-1798460782` **PASS**; `./lab/run clippy`
+    `clippy-1798460784` **PASS** (docs-only final recheck after record
+    updates: `fmt-1798461046` **PASS**, `clippy-1798461050` **PASS**).
+  - `./lab/run real-apps-court` `real-apps-court-1798460759` **PASS**:
+    `real-apps-court: PASS backend=software-headless
+    toolkits=gtk3-3.24.52+qt6-6.12.1 chromium=NOT_RUN firefox=NOT_RUN
+    electron=NOT_RUN nested=NOT_RUN scenarios=10/10 elapsed_ms=3436
+    (summary artifact lines as above; 10/10 scenarios PASS).
+  - `./lab/run test` `test-1798460851` **PASS**: **394 passed, 0 failed,
+    37 ignored** (36 previous ignored + new ignored `real_apps_court`;
+    default suite count unchanged otherwise).
+  - `./lab/run budget` `budget-1798460799` **PASS** (`budget_verdict=PASS`):
+    authority **37,931/38,600 SLOC in 42 files** (669 headroom; top
+    `session/mod.rs` 5,452, `core/control.rs` 3,007, `session/wayland.rs`
+    2,788, `session/surface.rs` 2,506, `session/control_plane.rs` 2,021,
+    `session/selection.rs` 1,762, `core/mod.rs` 1,652, `core/wm.rs` 1,621,
+    `supervisor.rs` 1,404, `ipc.rs` 1,294, `control_cli.rs` 1,236,
+    `session/status.rs` 1,123), `session/mod.rs` raw 6,764/6,800; focused
+    `control.rs` 3,007/3,060, `control_presentation.rs` 448/475,
+    `control_plane.rs` 2,021/2,050, `control_cli.rs` 1,236/1,260; renderer
+    **1,943/1,980**, nested 1,214/1,225, adapter 1,599/1,600, shim 753/800,
+    deployment **42,687/43,400**; unstripped authority
+    **33,115,168/33,500,000 B**, stripped **3,677,880/3,680,000 B** (2,120 B
+    headroom), combined deployment stripped **4,293,056/4,300,000 B** (6,944 B
+    headroom), adapter 2,074,800/2,500,000 B and 615,176/1,048,576 B, deps 64
+    normal/70 all/125 lock; ready RSS **4,932/6,144 KiB**, idle 0 ns/0 context
+    switches, arena minflt 0, perf/interference targets ok. No
+    `lab/budgets.env` ceiling revision: all existing ceilings hold and the
+    SLOC delta is +12 within unchanged ceilings.
+  - `./lab/run footprint` `footprint-1798460843` **PASS**
+    (`budget_verdict=yes`): unstripped 33,115,168 B, stripped 3,677,880 B,
+    adapter 2,074,800/615,176 B, baseline RSS **4,736/6,144 KiB**, hook
+    strings absent, production hook flags rejected, same four dynamic libs/no
+    Lua linkage, `budget_deployment_stripped_bytes=yes 4,293,056/4,300,000`.
+  - Regression courts after the production provenance fix (fresh, serial,
+    all **PASS**): `./lab/run agent-input-court`
+    `agent-input-court-1798460947`, `./lab/run clipboard-court`
+    `clipboard-court-1798460949` (wl-clipboard 2.3.0 roundtrip/clear/
+    watch/legacy focus PASS), `./lab/run app-court` `app-court-1798460952`
+    (foot 1.29.0, 2/2), `./lab/run capture-court` `capture-court-1798460955`,
+    `./lab/run lock-court` `lock-court-1798460956` (4/4, including real
+    waybar/foot lock and worker recovery).
+- **Truthfulness / non-claims:** real GTK3 3.24.52 and real Qt6 6.12.1
+  fixture clients on Pikes **software-headless** only. This is **not**
+  Chromium/Firefox/Electron evidence (no browser pinned in the image), not
+  parent-hidden/nested guest evidence, not physical GPU/DRM/presentation or
+  physical input/seat/login evidence, and not broad toolkit/desktop-menu/
+  titlebar compatibility; fixtures use fixed-size frameless windows and
+  deterministic geometry. Rows for Firefox/Chromium/desktop shell remain
+  OPEN/NOT RUN in compatibility docs. Docs edits after the final code/court
+  runs were documentation-only.

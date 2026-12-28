@@ -8400,3 +8400,90 @@ integration or model is implemented.
 - **Reverse if:** unrelated ceilings are raised, code is moved/excluded to
   hide growth, or measured sizes fall back within previous ceilings without
   removing the new target-bound input responsibilities.
+
+## D133 — Real GTK3/Qt6 application workload court and clipboard key-release serial provenance
+
+- **Context:** the lab had real unmodified `foot` terminal, `waybar` panel and a
+  Pikes-authored Quickshell slice, plus deterministic SHM fixtures, but no
+  real widget-toolkit client exercising production Pikes form input, popups,
+  clipboard, animation, worker replacement and lock. The pinned Arch image
+  already contains GTK3 3.24.52, Qt6 6.12.1, `gcc` and `g++`/`pkg-config`; the
+  court must compile tiny fixtures offline inside the bounded container with
+  those existing tools (no new crates, packages, image rebuild, network or
+  Python) and treat independent application logs as the oracle without
+  claiming Chromium/Firefox/Electron, nested or physical GPU/presentation
+  support.
+- **Decision:** add bounded ignored court `tests/real_apps_court.rs` (single
+  test `real_apps_court_matrix_summary`, run via new `./lab/run
+  real-apps-court`, timeout `PIKES_REAL_APPS_COURT_TIMEOUT=420`) plus fixtures
+  `tests/fixtures/gtk_app.c` (GTK3, C, compiled with `/usr/sbin/gcc` +
+  `pkg-config gtk+-3.0`) and `tests/fixtures/qt_app.cpp` (Qt6Widgets, C++,
+  compiled with `/usr/sbin/g++ -fPIC -pie` + `pkg-config Qt6Widgets`) into the
+  writable executable session runtime directory. The fixtures are real
+  unmodified toolkit processes over real Wayland connections: fixed-size
+  frameless `300x220` windows, deterministic `GtkFixed`/`setGeometry` child
+  rects, clean environment, app_id `pikes-gtk-fixture` / `pikes-qt-fixture`,
+  bounded flushed app logs as the oracle. The court runs Pikes `--wm` with
+  `--trusted-controller <test-exe>,capture,input`, launches both apps on
+  separate workspaces and covers: GTK form fill/click via target-bound input;
+  real `GtkMenu` popup capture (layers 1→2), deterministic pointer activation,
+  popup keyboard grab (verified focus equals popup surface key) with targeted
+  Down/Return, and outside-click dismissal `status=consumed`; Qt form fill;
+  GTK↔Qt clipboard transfer through targeted Ctrl+A/C/V and real
+  `wl_data_device`; continuous ~50 ms animation with stable
+  `geometry_generation` and changing `content_generation`; worker SIGKILL
+  mid-task preserving real app PIDs/connections/partial state; stale target
+  lifecycle (`unknown_window`/`window_gone`, new `window_id` after relaunch);
+  trusted lock engage/locked rejection of input and capture, app preservation,
+  authenticated unlock with post-unlock fresh input/capture and stale
+  generation-pinned request; redaction/no-raw-text scans and `agent_input`
+  journal metadata; and explicit NOT RUN labels for Chromium/Firefox/Electron/
+  nested/physical. The implementation also fixes an essential real-toolkit
+  clipboard incompatibility found by the court: real GTK3/Qt6 call
+  `set_selection` with the most recent keyboard serial, which for an atomic
+  agent key tap is the **key-release** serial. Pikes previously tagged
+  releases `SerialProvenance::Notification`, which
+  `authorize_clipboard_serial` rejects. Decision: add
+  `SerialProvenance::KeyboardKeyRelease` (completion half of an already-pressed
+  user key) and `is_clipboard_action()` accepting pointer-button-press /
+  keyboard-key-press / keyboard-key-release only for clipboard/primary
+  selection; tag key-release serials in `synthetic_key` and `agent_key_tap`
+  with it. Popup grabs still use unchanged strict `is_user_action()` (press
+  only), grants remain single-use and lock/focus invalidation is unchanged, so
+  no security invariant is weakened. Measured fresh (`budget-1798460799`,
+  `footprint-1798460843`): authority SLOC 37,919 → **37,931** in 42 files (+12;
+  `session/wayland.rs` 2,783 → 2,788, `core/input.rs` +7), deployment 42,675 →
+  **42,687** (authority 37,931 + renderer 1,943 + nested presenter 1,214 +
+  adapter 1,599); `session/mod.rs` raw 6,764/6,800 and focused/control modules
+  unchanged; unstripped authority 33,114,760 → **33,115,168 B** (within
+  unchanged 33,500,000), stripped authority **3,677,880 B** (unchanged, within
+  3,680,000), combined deployment stripped **4,293,056 B** (unchanged, within
+  4,300,000), ready RSS 4,932/6,144 KiB and footprint baseline 4,736/6,144
+  KiB. **No `lab/budgets.env` ceiling revision is needed**; all existing
+  ceilings hold and no code was moved or excluded.
+- **Alternatives rejected:** mapping key release to `KeyboardKeyPress`
+  globals (would make releases authorize popup grabs and widen user-action
+  provenance); accepting `Notification` for clipboard (would allow non-user
+  serials to claim selection); relaxing `is_user_action` or popup grabs;
+  adding a clipboard syncing/history subsystem or custom fixture clipboard
+  code instead of using real toolkit behavior; shelling out to a script or
+  adding Python/new crates/packages; faking app success from Pikes responses
+  instead of checking independent app logs; claiming Chromium/Firefox/Electron
+  or parent-hidden/physical coverage from real GTK3/Qt6 fixtures.
+- **Acceptance:** fresh `./lab/run real-apps-court`
+  `real-apps-court-1798460759` **PASS** (10/10 scenarios, elapsed
+  3,436 ms; `toolkits=gtk3-3.24.52+qt6-6.12.1`, `chromium=NOT_RUN
+  firefox=NOT_RUN electron=NOT_RUN nested=NOT_RUN`,
+  `gtk_capture_dimensions=300x220`, layers 1/2, `agent_input_events=15`);
+  `fmt-1798460782` PASS, `clippy-1798460784` PASS, `budget-1798460799` PASS,
+  `footprint-1798460843` `budget_verdict=yes`, full default suite
+  `test-1798460851` 394 passed/0 failed/37 ignored (36 previous + new ignored
+  `real_apps_court`), regression courts `agent-input-court-1798460947`,
+  `clipboard-court-1798460949`, `app-court-1798460952`,
+  `capture-court-1798460955`, `lock-court-1798460956` all PASS. Full receipts
+  in `docs/evidence.md`.
+- **Reverse if:** popup grabs or focus-enter gain authority from key-release
+  serials, grants become reusable, raw input text/keycodes/coordinates/buttons
+  leak into Pikes logs/responses, the court weakens lock/focus/serial
+  invariants or relies on non-real/faked app oracles, or any compatibility
+  claim exceeds real GTK3/Qt6 software-headless fixture evidence.

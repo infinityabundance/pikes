@@ -103,13 +103,18 @@ pub struct LayerInputSurface {
 /// Provenance of one authority-delivered input serial. Only genuine user
 /// actions may authorize target-bound protocol operations; focus-enter,
 /// leave and configures are notifications and never authorize a popup grab.
-/// `FocusEnterClipboard` is the narrowly scoped keyboard focus-enter kind:
-/// it is accepted only by clipboard/primary selection for the currently
-/// keyboard-focused surface/seat, never by popup grabs or other operations.
+/// `KeyboardKeyRelease` is the completion half of an already-pressed user key
+/// and is accepted only by clipboard/primary selection (real toolkits use the
+/// most recent keyboard serial, which for a key tap is the release), never by
+/// popup grabs. `FocusEnterClipboard` is the narrowly scoped keyboard
+/// focus-enter kind: it is accepted only by clipboard/primary selection for
+/// the currently keyboard-focused surface/seat, never by popup grabs or other
+/// operations.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SerialProvenance {
     PointerButtonPress,
     KeyboardKeyPress,
+    KeyboardKeyRelease,
     FocusEnter,
     FocusEnterClipboard,
     Notification,
@@ -118,6 +123,13 @@ pub enum SerialProvenance {
 impl SerialProvenance {
     pub fn is_user_action(self) -> bool {
         matches!(self, Self::PointerButtonPress | Self::KeyboardKeyPress)
+    }
+
+    pub fn is_clipboard_action(self) -> bool {
+        matches!(
+            self,
+            Self::PointerButtonPress | Self::KeyboardKeyPress | Self::KeyboardKeyRelease
+        )
     }
 }
 
@@ -549,7 +561,7 @@ impl InputState {
         if grant.seat != seat {
             return Err(SerialAuthError::WrongSeat);
         }
-        if !grant.provenance.is_user_action()
+        if !grant.provenance.is_clipboard_action()
             && (grant.provenance != SerialProvenance::FocusEnterClipboard
                 || self.keyboard_focus != Some(focused)
                 || grant.surface != focused)
@@ -1535,10 +1547,24 @@ mod tests {
         input.grant_serial(3, a, seat_a, SerialProvenance::FocusEnter);
         input.grant_serial(4, a, seat_a, SerialProvenance::Notification);
         input.grant_serial(7, a, seat_a, SerialProvenance::FocusEnterClipboard);
+        input.grant_serial(8, a, seat_a, SerialProvenance::KeyboardKeyRelease);
         assert_eq!(
             input.authorize_serial(3, ConnectionId(1), seat_a, |_| true),
             Err(SerialAuthError::NotUserAction)
         );
+        // Real toolkits may complete clipboard copy with the key-release serial;
+        // it remains rejected for popup grabs.
+        assert_eq!(
+            input.authorize_serial(8, ConnectionId(1), seat_a, |_| true),
+            Err(SerialAuthError::NotUserAction)
+        );
+        assert_eq!(
+            input.authorize_clipboard_serial(4, ConnectionId(1), seat_a, a, |_| true),
+            Err(SerialAuthError::NotUserAction)
+        );
+        assert!(input
+            .authorize_clipboard_serial(8, ConnectionId(1), seat_a, a, |_| true)
+            .is_ok());
         assert_eq!(
             input.authorize_serial(7, ConnectionId(1), seat_a, |_| true),
             Err(SerialAuthError::NotUserAction)

@@ -887,8 +887,8 @@ renderer-owned visual effects) remains OPEN. These budgets are regression
 gates for the bounded lab, not hardware or real-time guarantees; the D73 perf
 court measures only the software-headless SHM/arena path in the bounded
 container and is not a production SLO, real-time or physical-GPU claim. See
-`docs/contracts.md` §30/§32/§33/§34/§36/§37/§38/§39/§40/§41/§42/§43, `docs/decisions.md`
-D56/D58/D59/D61/D62/D63/D64/D65/D66/D67/D68/D73/D82/D83/D84/D85/D86/D87/D88/D89/D97/D98/D109/D110/D111/D112/D113/D114/D115/D116/D121/D122/D123/D124/D125/D126/D127/D128/D129/D130/D131/D132,
+`docs/contracts.md` §30/§32/§33/§34/§36/§37/§38/§39/§40/§41/§42/§43/§44, `docs/decisions.md`
+D56/D58/D59/D61/D62/D63/D64/D65/D66/D67/D68/D73/D82/D83/D84/D85/D86/D87/D88/D89/D97/D98/D109/D110/D111/D112/D113/D114/D115/D116/D121/D122/D123/D124/D125/D126/D127/D128/D129/D130/D131/D132/D133,
 `docs/evidence.md` and `README.md`.
 
 ### D131–D132 measured additions (fresh bounded lab)
@@ -923,3 +923,32 @@ D56/D58/D59/D61/D62/D63/D64/D65/D66/D67/D68/D73/D82/D83/D84/D85/D86/D87/D88/D89/
   general input stream/IME/text protocol, no application-level delivery or
   presentation confirmation, no delegated/general agent permission model;
   same-UID executable allowlists are not hostile same-UID isolation.
+
+### D133 measured addition (fresh bounded lab)
+
+- **Scope:** D133 adds the bounded ignored real GTK3/Qt6 application workload
+  court (`tests/real_apps_court.rs`, `tests/fixtures/gtk_app.c`,
+  `tests/fixtures/qt_app.cpp`, `./lab/run real-apps-court`). Fixtures compile
+  offline with existing pinned `gcc`/`g++`/`pkg-config` (no crate, package,
+  image or network change) and are test-only. The essential production fix
+  for real-toolkit clipboard interoperability adds
+  `SerialProvenance::KeyboardKeyRelease`/`is_clipboard_action()` in
+  `src/core/input.rs` and key-release provenance tags in
+  `src/session/wayland.rs` (popup grabs remain strict press-only user-action
+  grants; single-use/lock/focus invalidation unchanged).
+- **Measured fresh (`budget-1798460799`, `footprint-1798460843`):** authority
+  **37,931 SLOC in 42 files** (was 37,919; +12 within unchanged 38,600
+  ceiling, 669 headroom; `session/wayland.rs` 2,788, `core/input.rs` +7;
+  `session/mod.rs` raw 6,764/6,800, `control.rs` 3,007/3,060,
+  `control_presentation.rs` 448/475, `control_plane.rs` 2,021/2,050,
+  `control_cli.rs` 1,236/1,260), renderer 1,943/1,980, nested presenter
+  1,214/1,225, adapter Rust 1,599/1,600, deployment **42,687/43,400**;
+  unstripped authority 33,115,168/33,500,000 B, stripped authority
+  3,677,880/3,680,000 B (unchanged), combined deployment stripped
+  4,293,056/4,300,000 B (unchanged), adapter 2,074,800/2,500,000 and
+  615,176/1,048,576 B, deps 64 normal/70 all/125 lock packages; ready RSS
+  4,932/6,144 KiB (baseline 4,736/6,144), idle 0 ns/0 switches; budget
+  verdict PASS, footprint verdict yes. **No ceiling revision is needed.**
+- **Non-claims:** software-headless lab only; real GTK3 3.24.52 + Qt6 6.12.1
+  fixture clients are not Chromium/Firefox/Electron, nested/parent-hidden or
+  physical GPU/presentation evidence.
