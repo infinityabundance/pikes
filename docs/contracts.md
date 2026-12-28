@@ -7647,3 +7647,123 @@ campaign unless explicitly recorded); here hidden-workspace/target isolation is
 covered. Paused-restore timings include the harness's deliberate hold. This
 campaign is not evidence about all crash realisations or production
 accelerated paths.
+
+## 47. Bounded nested agent-desktop comparison court (`./lab/run nested-bench`, D137)
+
+- **Purpose / scope:** guest-only, non-default feature harness comparing an
+  equivalent nested Pikes desktop against nested unmodified pinned Hyprland
+  0.57.2 (Omarchy agent-desktop PR-style second Hyprland inside the parent)
+  in the same bounded QEMU TCG guest, same parent Hyprland 0.57.2, same
+  guest seatd/uinput and same llvmpipe/virtio-gpu software environment. No
+  host devices, network, Python, new Cargo dependency, image/lock pin change
+  or production authority behavior change (the gated `nested-bench` CLI arm/
+  stub in `main.rs` is counted production text: measured +15 authority SLOC
+  and +368 B stripped within existing ceilings, `budget-1798472545` PASS /
+  `footprint-1798472591` `budget_verdict=yes`). Bench code lives in
+  `src/backend/nested_bench.rs` behind `nested-court` (excluded from the
+  production architecture budget); `lab/nested_court.sh --mode bench` shares
+  staging/guest init with `./lab/run nested-court` (court mode unchanged).
+- **Command / bounds:** `./lab/run nested-bench [--seed N] [--max-seconds N]`
+  mirrors `nested-court` image/guest lock verification, bounded container
+  (read-only repo, network none, uid/gid 1000, 4 GiB/0 swap/2 CPU/256 PID
+  ceilings), serial bound and timeout handling. `lab/manifest.env` adds
+  `PIKES_NESTED_BENCH_TIMEOUT=1200`, `PIKES_GUEST_NESTED_BENCH_SEED=20261225`,
+  `PIKES_GUEST_NESTED_BENCH_MAX_SECONDS=600`,
+  `PIKES_GUEST_NESTED_BENCH_TIMEOUT=720`; existing nested-court vars are
+  unchanged. Artifacts are written under `lab/artifacts/nested-bench-*/`
+  with `summary.txt`, `receipt.txt`, `bench-receipt.txt` and
+  `guest-out/nested-bench-receipt.json` plus bounded attempt/parent logs.
+- **Candidate setup (both sequential in one guest):** minimal raw setups,
+  Omarchy shell/Quickshell/adapter excluded in both; same unmodified staged
+  `foot` marker workload at 1280×720; same parent hidden-workspace rule
+  `workspace = "1 silent"`; Pikes uses authority + replaceable nested
+  presenter worker + trusted-controller `capture,input` allowlist and one
+  inner foot; Hyprland reference uses private-bus minimal Lua config
+  (`scale=1`, `bitdepth=8`, animations/logo/splash/borders/gaps off,
+  Wayland backend) and `hyprctl -i <sig> dispatch exec_cmd` foot. Nested
+  Hyprland runs in a private mount namespace (`unshare(CLONE_NEWNS)`,
+  `MS_REC|MS_PRIVATE`; parent namespace and parent DRM master untouched)
+  with bounded device-node variants (`swap_nodes`, `bind_owner`, `bind_free`,
+  `hide_cards`, `hide_all_dri`); the selected `swap_nodes` mounts a private
+  tmpfs over `/dev/dri` and `mknod`s device-number-swapped nodes so libdrm's
+  dmabuf-feedback `dev_t` lookup resolves while Aquamarine's opened node
+  accepts software GBM dumb allocation. The parent client baseline is
+  captured before each attempt so the newly mapped outer window is
+  detected. Parent workspace 2/focus checks run for hidden placement;
+  candidate cleanup precedes the next candidate.
+- **Reference feasibility/launch rule (honest PASS/SKIP/FAIL):** before
+  measurement the court probes parent Wayland globals, bounded EGL/Wayland
+  initialization, guest DRM layout via `/sys/class/drm`,
+  `DRM_IOCTL_MODE_CREATE_DUMB` per card/render node, and bounded
+  EGL/GBM/dmabuf/PRIME import; it then attempts nested Hyprland with bounded
+  timeouts and private runtime. The receipt records
+  `hyprland_mount_primary/secondary`, `hyprland_mount_variant`,
+  `hyprland_env_variant`, `hyprland_dbus_mode`, `hyprland_drm_layout`,
+  `hyprland_drm_dumb_probe` and `hyprland_egl_dmabuf_probe`. If nested
+  Hyprland maps its outer window, the reference measurement runs and
+  `reference_status=PASS`; if it cannot map, the court records
+  `reference_status=SKIP` (or `FAIL` on fixture error) with exact bounded
+  reason/backend summary/attempt logs. Diagnostic preload/logging is enabled
+  only on failed/non-measured attempts; measurement attempts use no
+  diagnostic shim. A SKIP/FAIL reference must never produce fabricated
+  metrics, ratios, wins or losses: the receipt emits
+  `comparison=status=NOT_RUN_REFERENCE_SKIP|FAIL`,
+  `comparison_ratios=none_reference_not_available`, and still completes the
+  Pikes baseline when feasible.
+- **Comparison rule:** when both candidates complete, emit
+  `comparison_status=COMPARED_QEMU_TCG_SYNTHETIC` with ratio = Pikes /
+  Hyprland for startup total/outer, visible total/compositor RSS, visible
+  compositor PSS, visible idle CPU ms, visible uinput task ms, hidden total
+  RSS, hidden compositor PSS, hidden idle CPU ms and hidden total PSS; label
+  all ratios synthetic-guest observations, not native performance. A zero
+  Hyprland denominator is recorded as `NOT_RUN_denominator_zero` and, when
+  the Pikes value is nonzero, reported as a numeric loss (never silently
+  dropped or divided). Hyprland hidden target-bound task remains `NOT_RUN`
+  and Hyprland recovery `not_applicable` (capability differences, not
+  numeric races); record Hyprland private dbus/compositor-stack and foot
+  dispatch overhead asymmetries in the capability-loss notes.
+- **Pikes baseline scenario obligations:** record cold startup guest ms
+  separately (authority ready, outer window ready, inner foot proof ready,
+  total) and startup peak RSS/PSS; sum `/proc` process-tree RSS and PSS via
+  ppid descendants excluding parent/uinput/seatd for compositor-only and
+  total-including-foot rows visible and hidden; record PID lists/counts;
+  2,000 ms guest idle CPU tick deltas visible and hidden; deterministic
+  typing tasks (visible parent-uinput path, visible authority
+  control-protocol v5 target-bound input path, hidden workspace target-bound
+  task) verifying exact inner foot proof lines and parent workspace/focus;
+  hidden mode must keep parent active workspace 2, no focus theft, no worker
+  restart/epoch advance while hidden past the court dwell; wrong-target
+  focused-other-window target-bound input must reject (`not_focused`) with no
+  wrong proof change/wrong-window delivery; hidden nested presenter SIGKILL
+  recovery must report detection separately from outer recreation, restored
+  byte-exact frame, resumed task and preserve inner foot PIDs/connection,
+  hidden placement and no client reconnect. Hyprland lacks an equivalent
+  replaceable presenter worker (`recovery_not_applicable`) and target-bound
+  control input in this pinned build (hidden task/wrong-window numeric
+  comparison NOT RUN), labeled as capability differences, not numeric races.
+- **Receipt / human lines:** JSON schema `nested-bench/1` includes seed,
+  wall ms, status/reason, non-claims, and metrics for probes/parent protocol,
+  reference mount/env/dbus/DRM-layout/dumb/EGL-dmabuf fields, startup, memory,
+  idle CPU, task, hidden placement, wrong target, recovery, reference
+  status/reason/backend summary and comparison status/ratios/wins/losses.
+  Human lines use `PIKES-NESTED-BENCH:` for start, probes, reference
+  mount-plan/attempts/result/log, startup, memory, idle CPU, tasks, hidden,
+  wrong-target, recovery, comparison, summary and result. `PASS` means the
+  bounded bench harness and Pikes baseline completed with no fixture error
+  (and, if reference ran, comparison completed); a reference SKIP alone does
+  not turn a valid Pikes baseline into FAIL, but is visibly labeled in
+  summary/receipt.
+- **Non-claims (explicit):** QEMU TCG + llvmpipe guest synthetic only, not
+  physical GPU/DRM/scanout/presentation/input/seat/login and not
+  native-hardware performance; one unmodified inner `foot` terminal workload
+  (no Chromium/Firefox nested comparison; browser layer not staged -> nested
+  browser NOT RUN); no Omarchy shell/adapter/Quickshell in either candidate;
+  no model-token/screenshot/metrics for Hyprland internal API unless actually
+  measured; small sample (single guest run); parent pinned Hyprland 0.57.2;
+  a SKIP/FAIL reference reports only Pikes baseline with exact reason and no
+  numeric comparison; comparison ratios/wins/losses are bounded synthetic
+  guest observations with documented asymmetries (Hyprland full desktop
+  compositor stack + private dbus included in its memory/startup; Pikes
+  minimal core; foot dispatch overhead), not native performance; Pikes
+  recovery/target-bound input are capability differences with architectural
+  caveats, not a fair timing race.

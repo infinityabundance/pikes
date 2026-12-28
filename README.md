@@ -64,7 +64,7 @@ authority-state/layout/presentation generations, bounded rollback history,
 session-and-layout-generation-bound mutations, explicit local
 same-UID trust only with no delegated agent permissions, and honest
 `accepted`/`worker_confirmed`/`parent_acknowledged`/`parent_presentation_confirmed`/`physical_presentation_confirmed`
-confirmation levels; `docs/contracts.md` §32/§33/§34/§36, D58/D59/D62/D63/D66/D69/D73). The control protocol is v5 with the six frozen layout/observation operations plus two explicit authorized agent primitives: `capture` (`pikes capture`, worker-materialized PPM fd via `SCM_RIGHTS`, generation/freshness metadata, default-deny trusted-controller executable+capture capability, rejected while locked/stale/unknown/destroyed/oversized, no pixel logs, no continuous screenshot service and honest GPU/guest `capture_unavailable`; §42/D129) and target-bound `input` (`pikes input`, closed atomic window-local pointer/key actions bound to stable `window_id` + exact session + optional layout/geometry generation, default-deny trusted-controller `input` capability, occlusion/exclusive-focus rejection and popup-grab preservation, temporary modifiers restored, WM shortcut bypass, lock rejection at authority root, worker-independent delivery, truthful `dispatched`/`accepted`/`consumed` status + event counts + pre-dispatch content/geometry generations, redacted `agent_input` journal with action kind/outcome/`window_id` only; §43/D131). D133 adds a bounded real GTK3 3.24.52 + Qt6 6.12.1 fixture-client workload court (`./lab/run real-apps-court`, `tests/real_apps_court.rs`, offline-compiled C/C++ fixtures, software-headless; §44) covering form input, real `GtkMenu` popup capture/pointer/keyboard/dismissal, toolkit clipboard GTK↔Qt, animation, worker recovery, stale targets, lock rejection and log redaction; not Chromium/Firefox/Electron/nested/physical. D134–D135 add an optional pinned real unmodified Chromium 159.0.8154.112 browser layer (`./lab/run browser-image`, explicit network phase; primary/compat pins unchanged) and bounded offline court (`./lab/run browser-court`, `tests/browser_court.rs`, fixed local `file://` page, 320x240 software-headless; §45) covering startup/map/capture, target-bound form fill/submit, native `<select>` popup and custom menu, pinned `wl-paste`/`wl-copy` clipboard, animation, presentation-worker SIGKILL recovery, stale targets, lock rejection and redaction; a minimal bounded same-action selection-serial reuse (max 4) fixes real Chromium primary+clipboard ownership while popup grabs/focus-enter remain strictly single-use; no Firefox/Electron/general browser/GPU/nested/physical claim. D136 adds a separate dedicated 100,000-recovery primitives campaign (`./lab/run primitives-campaign`, `tests/primitives_campaign.rs`; §46) across four new sub-courts (`primitive_input` 30,000, `primitive_capture` 25,000, `primitive_clipboard` 25,000, `primitive_lock_hidden` 20,000) exercising authorized/rejected target-bound input, capture authorization/fd ownership, clipboard serials/ownership, lock/hidden-workspace rejection and state preservation across worker kills; the existing `faults-extended` integrated 100,000 suite is unchanged and separately runnable; headless software-worker synthetic clients only, no physical GPU/DRM/nested/browser claim. Permanent architecture regression budgets
+confirmation levels; `docs/contracts.md` §32/§33/§34/§36, D58/D59/D62/D63/D66/D69/D73). The control protocol is v5 with the six frozen layout/observation operations plus two explicit authorized agent primitives: `capture` (`pikes capture`, worker-materialized PPM fd via `SCM_RIGHTS`, generation/freshness metadata, default-deny trusted-controller executable+capture capability, rejected while locked/stale/unknown/destroyed/oversized, no pixel logs, no continuous screenshot service and honest GPU/guest `capture_unavailable`; §42/D129) and target-bound `input` (`pikes input`, closed atomic window-local pointer/key actions bound to stable `window_id` + exact session + optional layout/geometry generation, default-deny trusted-controller `input` capability, occlusion/exclusive-focus rejection and popup-grab preservation, temporary modifiers restored, WM shortcut bypass, lock rejection at authority root, worker-independent delivery, truthful `dispatched`/`accepted`/`consumed` status + event counts + pre-dispatch content/geometry generations, redacted `agent_input` journal with action kind/outcome/`window_id` only; §43/D131). D133 adds a bounded real GTK3 3.24.52 + Qt6 6.12.1 fixture-client workload court (`./lab/run real-apps-court`, `tests/real_apps_court.rs`, offline-compiled C/C++ fixtures, software-headless; §44) covering form input, real `GtkMenu` popup capture/pointer/keyboard/dismissal, toolkit clipboard GTK↔Qt, animation, worker recovery, stale targets, lock rejection and log redaction; not Chromium/Firefox/Electron/nested/physical. D134–D135 add an optional pinned real unmodified Chromium 159.0.8154.112 browser layer (`./lab/run browser-image`, explicit network phase; primary/compat pins unchanged) and bounded offline court (`./lab/run browser-court`, `tests/browser_court.rs`, fixed local `file://` page, 320x240 software-headless; §45) covering startup/map/capture, target-bound form fill/submit, native `<select>` popup and custom menu, pinned `wl-paste`/`wl-copy` clipboard, animation, presentation-worker SIGKILL recovery, stale targets, lock rejection and redaction; a minimal bounded same-action selection-serial reuse (max 4) fixes real Chromium primary+clipboard ownership while popup grabs/focus-enter remain strictly single-use; no Firefox/Electron/general browser/GPU/nested/physical claim. D136 adds a separate dedicated 100,000-recovery primitives campaign (`./lab/run primitives-campaign`, `tests/primitives_campaign.rs`; §46) across four new sub-courts (`primitive_input` 30,000, `primitive_capture` 25,000, `primitive_clipboard` 25,000, `primitive_lock_hidden` 20,000) exercising authorized/rejected target-bound input, capture authorization/fd ownership, clipboard serials/ownership, lock/hidden-workspace rejection and state preservation across worker kills; the existing `faults-extended` integrated 100,000 suite is unchanged and separately runnable; headless software-worker synthetic clients only, no physical GPU/DRM/nested/browser claim. D137 adds a guest-only bounded nested agent-desktop comparison court (`./lab/run nested-bench`, `src/backend/nested_bench.rs` behind `nested-court`, `lab/nested_court.sh --mode bench`; §47) in the same parent Hyprland 0.57.2 + uinput + llvmpipe QEMU TCG guest comparing the nested Pikes baseline against a PR-style nested Hyprland 0.57.2 reference; the reference now launches inside the same software-only guest via a private-namespace `/dev/dri` device-number swap (`swap_nodes`, parent DRM master/namespace untouched), yielding `COMPARED_QEMU_TCG_SYNTHETIC` ratios from one N=1 synthetic guest run (`nested-bench-1798471974`: Pikes lower startup total 0.328x, visible compositor RSS 0.164x / PSS 0.124x, visible idle CPU 0.080x, visible uinput task 0.102x, hidden total RSS 0.248x; hidden idle CPU 20 ms vs Hyprland 0 ms recorded as a zero-denominator numeric loss; Hyprland hidden task NOT_RUN and recovery not_applicable capability differences); synthetic guest only, small sample, not native performance or physical GPU/input. Permanent architecture regression budgets
 (production SLOC, authority RSS, idle CPU, normal-frame allocations/copying,
 dependencies, binary size, control-plane interference and repeated statistical
 performance targets) are documented in `docs/architecture-budget.md` and gated
@@ -2189,6 +2189,49 @@ shortcut-inhibit protocol (use honest no-global-inhibition fallback) remain
 unverified/documented. See `docs/contracts.md` §38, D97–D102/D116–D118 and the
 `docs/evidence.md` record.
 
+## Nested agent-desktop comparison court (D137)
+
+`./lab/run nested-bench [--seed N] [--max-seconds N]` runs the guest-only
+bounded comparison court inside the same QEMU TCG guest, parent Hyprland
+0.57.2, guest uinput/seatd and llvmpipe environment as `nested-court`
+(`lab/nested_court.sh --mode bench`; bench coordinator
+`src/backend/nested_bench.rs` behind non-default `nested-court`; no
+production authority behavior/image pin change and no new crate; the gated
+`nested-bench` CLI arm/stub in `main.rs` is counted production text and
+measured within existing ceilings: authority 37,962/38,600 SLOC, stripped
+authority 3,678,296/3,680,000 B, deployment stripped 4,293,472/4,300,000 B,
+`budget-1798472545` PASS / `footprint-1798472591` `budget_verdict=yes`). Both candidates use
+minimal raw setups (no Omarchy shell/adapter/Quickshell) and the same
+unmodified staged `foot` marker workload at 1280×720 with the same parent
+hidden-workspace rule. The Pikes nested baseline measures cold startup
+(authority/outer/foot/total), process-tree RSS+PSS visible/hidden,
+2 s idle CPU visible/hidden, visible uinput and target-bound control input
+task, hidden target-bound task and parent workspace/focus, wrong-target
+`not_focused` rejection, hidden placement stability and hidden nested
+presenter SIGKILL recovery (detection, outer recreation, restored frame,
+resumed typing, preserved inner PIDs/connections/placement). A nested
+unmodified pinned Hyprland 0.57.2 reference runs in the same guest with
+PR-style private-bus minimal Lua config using a private mount namespace and
+`swap_nodes` `/dev/dri` device-node swap (parent DRM master/namespace
+untouched; bounded `bind_owner`/`bind_free`/`hide_cards`/`hide_all_dri`
+variants and DRM dumb/EGL-dmabuf probes are recorded in the receipt). If it
+cannot map an outer window the receipt records `reference_status=SKIP|FAIL`
+with exact bounded logs and `comparison_status=NOT_RUN_REFERENCE_*` and
+computes **no ratios, wins or losses**. When it maps, the run emits
+`COMPARED_QEMU_TCG_SYNTHETIC` ratios with explicit zero-denominator
+semantics (the current fresh artifact `nested-bench-1798471974` is
+COMPARED: Pikes lower startup/memory/visible idle CPU/visible uinput task in
+this single synthetic guest run, hidden idle CPU 20 ms vs Hyprland 0 ms
+recorded as a numeric loss, Hyprland hidden task NOT_RUN and recovery
+`not_applicable`). Evidence is QEMU TCG/llvmpipe synthetic only, small sample
+(N=1), not native performance, physical GPU/DRM/input/login or Omarchy shell
+compatibility; Hyprland includes its full desktop compositor stack and
+private dbus daemon while Pikes is minimal core without shell/adapter; one
+inner foot workload; nested browser NOT RUN (not staged); Hyprland lacks an
+equivalent replaceable presenter worker and target-bound control input in
+this pinned build (capability differences, not a timing race). See
+`docs/contracts.md` §47, D137 and the `docs/evidence.md` record.
+
 ## Lab usage
 
 Everything builds/tests inside the bounded Docker lab; do not run Cargo on the
@@ -2217,6 +2260,7 @@ host. There is no Python anywhere.
 ./lab/run compat-behavior  # executable behavioral court contracts for required behavioral rows; reports honest OPEN until real end-to-end probes execute (presence is never a pass)
 ./lab/run seat-court  # M1.4 guest-only seat broker + virtual-device kernel input court (uinput/evdev in QEMU TCG; lock isolation, broker restart, worker kill; feature seat-court)
 ./lab/run nested-court [--seed N] [--max-seconds N]  # replaceable nested 1280x720 parent-Wayland presenter court in pinned QEMU TCG guest: real Hyprland 0.57.2 parent + virtio-gpu/llvmpipe + guest uinput/evdev + guest seatd, real foot terminals + deterministic client, parent keyboard/pointer/shortcuts, stable per-session app_id + parent window rule hidden placement (no court hyprctl move) across repeated hidden kills, genuine hidden+visible SIGSTOP stall detection with old-worker SIGCONT fencing, six worker SIGKILLs across scenarios with inner-session preservation vs outer-window recreation, two hidden-presenter hide/show cycles via parent workspace switch (callback-only informational visibility, bounded pending/coalescing, idle CPU/RSS, byte-exact latest on show, no restart/window recreation) + SIGKILL-while-hidden recovery, per-epoch input token fencing, intentional parent-close/Ctrl+Alt+Escape no-respawn + explicit `restart-presenter`, focused scoped shortcut inhibition/release-on-close, parent-presentation-confirmed evidence (never physical), inner lock isolation (not parent-desktop security), external Lua binding launch/recovery, log-redaction scan, screenshots/transcript artifacts (features nested-court,lab-hooks; 900 s bound)
+./lab/run nested-bench [--seed N] [--max-seconds N]  # D137 guest-only bounded nested agent-desktop comparison court in the same parent Hyprland 0.57.2 + uinput + llvmpipe QEMU TCG guest: nested Pikes baseline (startup/memory RSS+PSS/idle CPU visible+hidden/uinput+target-bound tasks/hidden placement/wrong-target reject/hidden presenter recovery) vs nested pinned Hyprland 0.57.2 PR-style reference (private-namespace swap_nodes DRM device-node binding); emits reference PASS/COMPARED_QEMU_TCG_SYNTHETIC ratios or honest SKIP/FAIL with exact logs and no fabricated ratios; synthetic guest only, small sample, not native performance/physical; timeout PIKES_NESTED_BENCH_TIMEOUT=1200
 ./lab/run faults     # seeded 100+ recovery court (copy and arena transports)
 ./lab/run faults-extended [--suite headless|wm|integrated|all] [--shard S] [--shards N] [--max-seconds S] [--timeout S] [--debug]
                      # separately invoked 100,000-recovery headless (default), WM-enabled or integrated new-path suite (release; receipts)
@@ -2445,7 +2489,7 @@ tests/
   perf_court.rs          # ignored D73 repeated interleaved paired statistical control-plane performance court (run via ./lab/run perf-court / budget)
 lab/                     # bounded Docker launcher, pins, package manifest, guest.lock
   browser_image.sh       # D134 explicit bounded network builder for the optional pinned Chromium browser layer (lab/browser.lock, lab/browser-packages.lock)
-  nested_court.sh        # D97 bounded QEMU TCG guest nested presenter court (pinned compat rootfs, parent Hyprland 0.57.2, virtio-gpu/llvmpipe, guest seatd, real uinput, grim/hyprctl, artifacts)
+  nested_court.sh        # D97 bounded QEMU TCG guest nested presenter court + D137 `--mode bench` nested agent-desktop comparison (pinned compat rootfs, parent Hyprland 0.57.2, virtio-gpu/llvmpipe, guest seatd, real uinput, grim/hyprctl, artifacts)
   session-supervisor-fixture.sh # P0 POSIX sh contract fixture: pre-admission/contradictory-gate authority, fallback-* and stubborn process-group survivor (NOT real Hyprland, no host effect)
   journal_export.sh      # external bounded/redacted POSIX sh+awk diagnose->JSON lab export fixture consuming `pikes diagnose --schema` (offline-tested, not a daemon, not a production protocol)
   omarchy-slice/shell.qml # M1.5 Pikes-authored minimal real Quickshell QML bar slice

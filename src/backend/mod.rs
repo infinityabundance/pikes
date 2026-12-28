@@ -65,6 +65,8 @@ pub mod nested_worker;
 // Guest-only bounded nested court coordinator and uinput parent-input fixture.
 // Non-default; never linked into production authority/worker builds.
 #[cfg(feature = "nested-court")]
+pub mod nested_bench;
+#[cfg(feature = "nested-court")]
 pub mod nested_court;
 #[cfg(feature = "nested-court")]
 pub mod nested_input;

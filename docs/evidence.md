@@ -9550,3 +9550,286 @@ no host devices, no Python). Artifacts are fresh under `lab/artifacts/`.
   campaign; hidden-workspace/target isolation is covered here instead).
   Paused-restore latencies include the harness hold. Docs edits after the last
   code/test runs were documentation-only.
+
+## Record: D137 bounded nested agent-desktop comparison court (nested Pikes baseline vs nested pinned Hyprland 0.57.2 reference; COMPARED in QEMU TCG synthetic guest)
+
+- **Code state / scope:** uncommitted working tree on `9f98893` (branch
+  `main`). Guest-only non-default feature harness
+  (`src/backend/nested_bench.rs`, `#[cfg(feature = "nested-court")]`,
+  `lab/nested_court.sh --mode bench`, `lab/run nested-bench`,
+  `lab/manifest.env` bench bounds). No production authority/core/session
+  behavior or image/lock pin was changed and no new Cargo crate/dependency
+  was added; `main.rs` gained the feature-gated `nested-bench` CLI arm/stub
+  and `backend/mod.rs` the gated module declaration (main.rs is counted in
+  production SLOC/binary: +15 authority SLOC, +368 B stripped). `src/backend`
+  bench code is excluded from the production architecture budget. Existing
+  `nested-court` behavior was preserved and re-run as a fresh regression
+  (`nested-court-1798472146` PASS). Final code includes guest DRM node
+  discovery + `CREATE_DUMB` probes + EGL/GBM/dmabuf/PRIME probe, private
+  mount-namespace nested Hyprland variants (selected `swap_nodes`), parent
+  client baseline captured before each attempt, and zero-denominator ratio
+  handling. The earlier reference-SKIP artifact `nested-bench-1798469244` is
+  superseded by the COMPARED run below.
+- **Commands actually run (serial inside the bounded lab):**
+  - `./lab/run doctor` **PASS** (`doctor-1798469025`), uid 1000, 4 GiB
+    RAM, 0 swap, 2 CPUs, 256 PIDs, network none, host display/input/bus
+    absent, pinned compat image/Rust 1.100.1/QEMU 11.1.4 present,
+    `/dev/kvm` absent (TCG only)
+  - `./lab/run fmt` PASS (`fmt-1798471920`); `./lab/run clippy` PASS
+    (`clippy-1798471922`); feature clippy `./lab/run shell -- cargo clippy
+    --locked --offline -j 2 --all-targets --features nested-court,lab-hooks
+    -- -D warnings` PASS (`shell-1798471922`)
+  - `./lab/run nested-bench --seed 20261225 --max-seconds 180` **PASS**
+    (`nested-bench-1798471974`, guest wall 54 s, build 7 s, qemu_exit=0,
+    coordinator exit 0, serial 17,907 B, binary sha256
+    `22c6240c9c1c56f70fd4d099fcfe2d955ab57c089e59bc6dea8bcb020e21d3f6`,
+    feature debug binary unstripped 57,596,088 B / stripped 12,523,672 B;
+    QEMU 11.1.4 TCG, guest kernel `7.3.9-arch1-1`). Verdict `PASS`,
+    `nested_bench_result=PASS`, `reference_status=PASS`,
+    `comparison_status=COMPARED_QEMU_TCG_SYNTHETIC`.
+  - `./lab/run nested-court --seed 20261225 --max-seconds 420` **PASS**
+    (`nested-court-1798472146`, guest wall 261 s, build 0 s, same binary
+    sha256 `22c6240c...e21d3f6`; 30 screenshots, 72 transcript lines,
+    `result=PASS`; all interactive/pointer/idle-kill/active-kill/
+    recovering-kill/inner-lock/parent-close/escape-close/explicit-restart/
+    lua-binding/shortcut-inhibition phases passed).
+  - `./lab/run test` PASS (`test-1798471937`): **394 passed, 0 failed,
+    39 ignored** (unchanged from D136; `nested-bench` adds no default/ignored
+    test).
+  - `./lab/run budget` **PASS** (`budget-1798472545`, `budget_verdict=PASS`,
+    43 s, peak 985,296,896 B, oom_kill=0): authority **37,962/38,600 SLOC**
+    in 42 files (638 headroom; +15 over D135 for main.rs/mod.rs gated
+    dispatch), `session/mod.rs` raw 6,764/6,800, `control.rs` 3,007/3,060,
+    `control_presentation.rs` 448/475, `control_plane.rs` 2,021/2,050,
+    `control_cli.rs` 1,236/1,260, renderer 1,943/1,980, nested presenter
+    1,214/1,225, adapter 1,599/1,600, deployment **42,718/43,400**;
+    unstripped authority 33,116,312/33,500,000 B, stripped authority
+    **3,678,296/3,680,000 B** (1,704 B headroom; +368 B over D135), combined
+    deployment stripped **4,293,472/4,300,000 B** (6,528 B headroom),
+    adapter 2,074,800/2,500,000 and 615,176/1,048,576 B, deps 64/70/125,
+    ready RSS 4,888/6,144 KiB, idle 0 ns/0 switches, perf/interference PASS.
+  - `./lab/run footprint` **PASS** (`footprint-1798472591`,
+    `budget_verdict=yes`, 1 s, peak 79,167,488 B, oom_kill=0): baseline RSS
+    5,040/6,144 KiB, same binary/size figures, hook strings absent, deps
+    64/70. No `lab/budgets.env` ceiling revision was needed.
+- **Phase 0 unblocking evidence (same QEMU TCG guest + same parent Hyprland
+  0.57.2 + same llvmpipe/uinput environment):**
+  - Parent environment probes: `wayland-info` against parent
+    `/tmp/run/wayland-1` and a private symlink both succeeded with 73 globals,
+    including `wl_compositor`, `wl_shm`, `xdg_wm_base`,
+    `zwp_linux_dmabuf_v1`, `wl_seat`, `wl_output` (all yes). Guest-side
+    EGL/Wayland probe initialized Mesa EGL 1.5 for `default`, `swrast`,
+    `kms_swrast`, `llvmpipe_always`, `swrast_always` (configs
+    60/60/165/60/60). Guest `/dev/dri` entries: `card0,card1,renderD128`.
+  - Guest DRM layout (from receipt):
+    `card0:driver=faux_driver:renders=none:dev=/dev/dri/card0`;
+    `card1:driver=virtio-pci:renders=renderD128:dev=/dev/dri/card1`.
+  - `CREATE_DUMB` probe (1280x720 bpp32): `/dev/dri/card0` ok
+    (`handle=1,pitch=5120,size=3686400`); `/dev/dri/card1` ok (same);
+    `/dev/dri/renderD128` `dumb=err:EACCES(13)`.
+  - EGL/GBM/dmabuf/PRIME probe: allocating on `/dev/dri/card1` (drm backend)
+    yields bo fd=10 stride=5120 fourcc=0x34325258 modifier=0x0 and imports
+    successfully into both `/dev/dri/renderD128` and `/dev/dri/card1`
+    (`prime_import rc=0 errno=0 handle=1`; EGL `ext_dma_import=1`,
+    `ext_dma_import_modifiers=1`, import with/without modifier `ok`
+    `err=0x3000`). Allocating on `/dev/dri/card0` yields a bo, but PRIME
+    import fails on both nodes (`rc=-1 errno=19 handle=0`) and EGL import
+    fails (`0x3003`).
+  - Prior Phase 0 blocker (superseded artifact `nested-bench-1798469244`):
+    nested Hyprland's Wayland backend opened `/dev/dri/renderD128`, received
+    the 1280x720 configure, and failed
+    `KMS: DRM_IOCTL_MODE_CREATE_DUMB failed: Permission denied` /
+    `GBM: Failed to allocate a GBM buffer: bo null` because the render node
+    rejects dumb allocation and parent Hyprland holds DRM master on the
+    primary card.
+  - Bounded private-namespace device-node variants (all inside
+    `unshare(CLONE_NEWNS)` + private mounts; parent mount namespace and
+    parent DRM master untouched):
+    - `bind_owner` (bind `/dev/dri/card1` over `/dev/dri/renderD128`) and
+      `hide_all_dri` (hide cards + render nodes): libdrm
+      `drmGetDeviceFromDevId failed` against the parent dmabuf feedback
+      dev_t, then `Cannot open backend: no allocator available` /
+      `CBackend::create() failed!` (artifact
+      `nested-bench-1798469817` attempts 4-5).
+    - `bind_free` (bind `/dev/dri/card0` over `/dev/dri/renderD128`): nested
+      process exited without a usable instance socket, and the card0 probe
+      above shows cross-device dmabuf/EGL import fails (`errno=19`/`0x3003`).
+    - `swap_nodes` (selected): private tmpfs over `/dev/dri` with `mknod`
+      character nodes whose device numbers are swapped -- `card1` carries
+      the renderD128 dev_t (so libdrm's feedback lookup resolves) and
+      `renderD128` carries the primary card1 dev_t (so Aquamarine's opened
+      node accepts software GBM dumb allocation). Diagnostic swap_nodes runs
+      (`nested-bench-1798470535`, `nested-bench-1798471342`) showed
+      `GBM: Allocated a new buffer ... LINEAR` and swapchain reconfiguration,
+      but still reported no outer window because the parent client baseline
+      was captured after Hyprland had already mapped the window. Capturing
+      the baseline before spawning each attempt fixed detection; attempt 1
+      then mapped outer `aquamarine` (`nested-bench-1798471445`,
+      `nested-bench-1798471571`, final `nested-bench-1798471974`).
+    - Other bounded env variants tested during investigation included
+      `wayland_llvmpipe`, `wayland_gbm_swrast`, `wayland_swrast`,
+      `wayland_gbm_always_sw`, `wayland_gbm_kms_sw` and direct vs
+      `dbus-run-session`; the final measurement used attempt 1
+      `dbus-run-session/wayland_gbm_always_sw/swap_nodes` without preload or
+      diagnostic logging.
+- **Reference candidate raw measurement (nested unmodified pinned Hyprland
+  0.57.2 inside parent Hyprland, private `dbus-run-session`, minimal Lua
+  config `scale=1`, `bitdepth=8`, animations/logo/splash/borders/gaps off,
+  one unmodified staged foot; `nested-bench-1798471974`):**
+  - Outer window: class `aquamarine`, title `aquamarine - WAYLAND-1`, pid 224
+    (Hyprland pid/root pid 222), geometry `1280x720@0,0`; inner foot pid 242
+    (child 243) launched with `hyprctl -i <sig> dispatch exec_cmd`
+    (`response=ok`); inner focus `bench-foot` pid 242 confirmed.
+  - Cold startup (guest monotonic ms): nested Hyprland instance signature
+    ready 4,535; outer window ready 5,804; inner foot ready 7,418; total
+    7,418; startup peak RSS 162,152 KiB / PSS 130,318 KiB. Visible
+    compositor tree pids 222,223,224 (includes private dbus daemon) RSS
+    157,948 / PSS 127,612 KiB; foot pids 242,243 RSS 11,828 / PSS 6,573 KiB;
+    total visible pids 222,223,224,242,243 RSS 169,776 / PSS 134,185 KiB.
+  - Hidden memory (outer placed on parent workspace 1 via
+    `hl.window_rule({ match = { class = "aquamarine" }, workspace = "1
+    silent" })`, response ok; parent active workspace 2; focus not stolen):
+    compositor pids 222,223,224 RSS 169,720 / PSS 139,322 KiB; foot pids
+    242,243 RSS 11,868 / PSS 6,610 KiB; total RSS 181,588 / PSS 145,932
+    KiB; dwell 2,400 ms alive yes foot alive yes.
+  - Idle CPU (2,000 ms guest window, `clk_tck=100`, roots 222,242): visible
+    25 ticks / 250 ms (`cpu_pct_x100=1250`); hidden 0 ticks / 0 ms
+    (`cpu_pct_x100=0`).
+  - Tasks: visible parent-uinput kernel evdev path via parent Hyprland into
+    focused nested Hyprland/foot, marker `abc` (keys=4), completion 98 ms,
+    proof ok. Hidden task **NOT_RUN**: pinned Hyprland 0.57.2 has no
+    target-bound/hidden-window control-input API; bounded `hyprctl dispatch`
+    probe `hl.dsp.send_key_state({ key = "a", state = "pressed" })` failed
+    with `hl.send_key_state: 'mods' is required` and
+    `send_key_state: 'state' must be "down", "up", or ...`; parent active
+    workspace stayed 2 and parent focus unchanged.
+  - Recovery: `not_applicable` (killing nested Hyprland is not equivalent to
+    a replaceable presentation worker: Hyprland alive after kill yes, inner
+    foot alive before yes / after no, outer window gone yes, inner session
+    lost yes, proof unchanged yes). Reported as an architectural capability
+    difference, not a timing race.
+- **Pikes nested baseline raw measurement (same guest/run; authority +
+  replaceable nested presenter worker + one unmodified staged foot; no
+  Omarchy shell/adapter; `nested-bench-1798471974`):**
+  - Candidate setup: authority pid 276, nested presenter worker pid 277
+    (session `a97c34d8dccf8efb`, app_id `pikes-a97c34d8dccf8efb`, outer
+    window `0x55eedcd432c0`, geometry `1280x720@0,0`), foot pid 280 (child
+    281); production default watchdog except court bounded stall settings
+    where applicable; trusted controller allowlist enabled for `capture,input`.
+  - Cold startup (guest monotonic ms): authority ready 271; outer window
+    ready 1,813; inner foot ready 620; total 2,433; startup peak RSS 36,776
+    KiB / PSS 22,046 KiB. Visible compositor pids 276,277 RSS 25,880 / PSS
+    15,811 KiB; foot pids 280,281 RSS 11,596 / PSS 6,858 KiB; total pids
+    276,277,280,281 RSS 37,476 / PSS 22,669 KiB.
+  - Hidden memory (parent rule `workspace = "1 silent"` for
+    `pikes-a97c34d8dccf8efb`, response ok; parent active workspace 2; focus
+    not stolen): compositor pids 276,277 RSS 33,472 / PSS 23,028 KiB; foot
+    pids 280,281 RSS 11,644 / PSS 6,906 KiB; total RSS 45,116 / PSS 29,934
+    KiB; dwell 2,501 ms stable yes, `hidden_visibility_log_delta=1`, epoch
+    1->1, worker pid 277->277 (no restart), parent active workspace 2, focus
+    unchanged.
+  - Idle CPU (2,000 ms, `clk_tck=100`, roots 276,280): visible 2 ticks /
+    20 ms (`cpu_pct_x100=100`); hidden 2 ticks / 20 ms (`cpu_pct_x100=100`).
+  - Tasks: visible parent-uinput path via parent Hyprland and nested
+    presenter authority into focused foot, marker `abc` (keys=4), completion
+    10 ms, proof ok; visible authority control-protocol v5 target-bound
+    input marker `def` (4 requests, 16 dispatched events), completion 20 ms,
+    proof ok; hidden (outer on parent workspace 1, parent workspace 2)
+    control-target marker `ghi` (4 requests, 16 events), completion 56 ms,
+    parent active workspace stayed 2, parent focus unchanged, proof ok.
+    Wrong-target/focus safety: focused `bench-other`, target `bench-foot`
+    (window id 1 vs focused id 2) rejected `not_focused`, both proof files
+    unchanged, wrong-window delivery no. Parent hidden placement rule
+    `hl.window_rule({ match = { class = "pikes-a97c34d8dccf8efb" },
+    workspace = "1 silent" })` response ok; active workspace 2, focus not
+    stolen.
+  - Presenter recovery (hidden SIGKILL of nested worker): old worker 277
+    epoch 1 -> new worker 314 epoch 2; `detect_ms_from_status=0` /
+    `detect_us_from_status=0` as recorded, `recover_us_from_status=286,630`,
+    wall recovery 321 ms; outer window recreated yes (new PID 314, parent
+    reused address `0x55eedcd432c0`) at 453 ms; restored inner headless
+    frame byte-exact at 547 ms; inner foot PIDs 280,306 preserved; inner
+    connection preserved; no client reconnect; hidden placement preserved
+    (outer workspace 1, parent active workspace 2, focus not stolen);
+    resumed typing marker `jkl` (16 events) 37 ms. Accepted/active inner
+    connections stayed unchanged (accepted 2, active ids `1,2`). Note: not a
+    fair timing race against Hyprland's process model (Hyprland lacks a
+    replaceable presentation worker; its kill loses the session).
+- **Raw comparison table (Pikes vs Hyprland; N=1 QEMU TCG synthetic guest;
+  ratio = Pikes/Hyprland, lower is better; NOT native-hardware
+  performance):**
+
+  | metric | Pikes | Hyprland | ratio / note |
+  |---|---|---|---|
+  | startup_total (ms) | 2433 | 7418 | 0.328 |
+  | startup_outer (ms) | 1813 | 5804 | 0.312 |
+  | visible_total_rss (KiB) | 37476 | 169776 | 0.221 |
+  | visible_compositor_rss (KiB) | 25880 | 157948 | 0.164 |
+  | visible_compositor_pss (KiB) | 15811 | 127612 | 0.124 |
+  | visible_idle_cpu_ms (2000 ms window) | 20 | 250 | 0.080 |
+  | visible_uinput_task_ms (abc, 4 keys) | 10 | 98 | 0.102 |
+  | hidden_total_rss (KiB) | 45116 | 181588 | 0.248 |
+  | hidden_compositor_pss (KiB) | 23028 | 139322 | 0.165 |
+  | hidden_idle_cpu_ms (2000 ms window) | 20 | 0 | `NOT_RUN_denominator_zero`; recorded numeric loss (`pikes:20>hyprland:0`) |
+  | hidden_total_pss (KiB) | 29934 | 145932 | 0.205 |
+
+  Additional raw rows not in the ratio list: Pikes visible foot RSS/PSS
+  11,596/6,858 KiB vs Hyprland 11,828/6,573; hidden foot RSS/PSS
+  11,644/6,906 vs 11,868/6,610; hidden compositor RSS 33,472 vs 169,720;
+  startup peak RSS/PSS 36,776/22,046 vs 162,152/130,318; hidden/visible total
+  RSS growth 1.20x (Pikes) vs 1.07x (Hyprland), though Pikes absolute hidden
+  total RSS is lower in this synthetic guest. Pikes visible control task 20
+  ms, hidden control task 56 ms, wrong-target `not_focused` rejected with no
+  wrong-window delivery; Hyprland hidden task NOT_RUN and recovery
+  `not_applicable` (capability differences, not numeric races).
+- **Receipt comparison summary:** `comparison_status=COMPARED_QEMU_TCG_SYNTHETIC`,
+  scope `SAME_QEMU_TCG_GUEST_SAME_PARENT_HYPRLAND_0.57.2_SAME_UINPUT_LLVMPIPE_SINGLE_INNER_FOOT_SMALL_SAMPLE`.
+  Numeric wins (Pikes lower): `startup_total(0.328x)`,
+  `startup_outer(0.312x)`, `visible_total_rss(0.221x)`,
+  `visible_compositor_rss(0.164x)`, `visible_compositor_pss(0.124x)`,
+  `visible_idle_cpu_ms(0.080x)`, `visible_uinput_task_ms(0.102x)`,
+  `hidden_total_rss(0.248x)`, `hidden_compositor_pss(0.165x)`,
+  `hidden_total_pss(0.205x)`. Numeric losses:
+  `hidden_idle_cpu_ms(pikes:20>hyprland:0,ratio_undefined_denominator_zero)`.
+  Capability wins recorded: hidden target-bound task supported by Pikes
+  authority control v5 vs Hyprland NOT_RUN; wrong-target `not_focused`
+  rejection/no wrong-window delivery vs Hyprland lacking equivalent API;
+  replaceable presentation worker recovery preserving inner session/PIDs vs
+  Hyprland compositor kill losing inner session. Capability losses recorded:
+  Hyprland reference includes full desktop compositor stack while Pikes
+  candidate is minimal core only (no Omarchy shell/adapter in either);
+  Hyprland private `dbus-run-session` is included in its compositor memory/
+  startup; nested Hyprland foot launch uses hyprctl dispatch overhead while
+  Pikes spawns foot directly.
+- **Wins / losses / capability differences (bounded):**
+  - Wins (synthetic guest): lower startup, visible/hidden memory, visible
+    idle CPU and visible uinput task latency in this single QEMU TCG guest
+    run; target-bound control input works for visible and hidden inner foot
+    with wrong-window rejection; hidden presenter SIGKILL preserves inner
+    PIDs/connections/placement and resumes typing; hidden operation/liveness
+    holds without worker restart/epoch advance.
+  - Losses / costs (observed): hidden idle CPU was 20 ms for Pikes vs 0 ms
+    for Hyprland in the sampled window (zero-denominator loss as recorded);
+    Pikes foot PSS slightly higher; Pikes hidden/visible total RSS grew 1.20x
+    vs 1.07x; Pikes uses a 2-process authority+worker model (Hyprland tree
+    includes a 3rd pid for its private dbus daemon); numbers are synthetic
+    TCG guest observations, not native hardware performance.
+  - Capability differences (not numeric races): Hyprland 0.57.2 has no
+    equivalent target-bound control-input primitive in this pinned build
+    (hidden task NOT_RUN, bounded dispatch probe recorded); Hyprland has no
+    replaceable presentation worker (killing nested Hyprland loses inner
+    clients, so Pikes recovery is an architectural capability difference,
+    not an apples-to-apples race).
+- **Explicit non-claims:** QEMU TCG + llvmpipe synthetic guest only, not
+  native hardware or production latency; one unmodified inner `foot`
+  workload (no Chromium/Firefox nested comparison; browser layer not staged
+  in the compat guest -> nested browser **NOT RUN**); no physical GPU/DRM/
+  scanout/seat/login/input; no Omarchy shell/adapter/Quickshell in either
+  candidate; no model-token/screenshot/wrong-window metrics for Hyprland
+  internal API (not measured); small sample (single guest run); parent
+  Hyprland pinned 0.57.2; comparison ratios/wins/losses are bounded
+  synthetic-guest observations with the asymmetries above, not native
+  performance claims; production default behavior unchanged, with the
+  feature-gated main.rs CLI stub measured within the existing authority SLOC/binary
+  ceilings (+15 SLOC, +368 B stripped) and fresh
+  `budget-1798472545`/`footprint-1798472591` PASS (no ceiling revision).

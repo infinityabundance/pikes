@@ -189,6 +189,13 @@ fn main() -> ExitCode {
                 ExitCode::from(1)
             }
         },
+        "nested-bench" => match run_nested_bench_command(&rest) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("nested-bench failed: {e}");
+                ExitCode::from(1)
+            }
+        },
         "nested-input" => match run_nested_input_command(&rest) {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {
@@ -784,6 +791,16 @@ fn run_nested_input_command(args: &[String]) -> Result<(), String> {
 #[cfg(not(feature = "nested-court"))]
 fn run_nested_input_command(_args: &[String]) -> Result<(), String> {
     Err("nested-input requires the nested-court feature".to_string())
+}
+
+#[cfg(feature = "nested-court")]
+fn run_nested_bench_command(args: &[String]) -> Result<(), String> {
+    pikes::backend::nested_bench::run_bench_cli(args)
+}
+
+#[cfg(not(feature = "nested-court"))]
+fn run_nested_bench_command(_args: &[String]) -> Result<(), String> {
+    Err("nested-bench requires the nested-court feature".to_string())
 }
 
 fn run_egl_caps_command(args: &[String]) -> Result<(), String> {

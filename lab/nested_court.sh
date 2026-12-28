@@ -15,13 +15,16 @@ SERIAL="$OUT/serial.log"
 SERIAL_MAX_BYTES=6291456
 SEED="${PIKES_GUEST_NESTED_SEED:-20261225}"
 MAX_SECONDS="${PIKES_GUEST_NESTED_MAX_SECONDS:-420}"
+MODE=court
 while [ $# -gt 0 ]; do
     case "$1" in
         --seed) [ $# -ge 2 ] || { echo "--seed requires a value" >&2; exit 2; }; SEED="$2"; shift 2 ;;
         --max-seconds) [ $# -ge 2 ] || { echo "--max-seconds requires a value" >&2; exit 2; }; MAX_SECONDS="$2"; shift 2 ;;
+        --mode) [ $# -ge 2 ] || { echo "--mode requires a value" >&2; exit 2; }; MODE="$2"; shift 2 ;;
         *) echo "unknown nested-court argument: $1" >&2; exit 2 ;;
     esac
 done
+case "$MODE" in court|bench) ;; *) echo "invalid nested-court mode: $MODE" >&2; exit 2 ;; esac
 for _v in "$SEED" "$MAX_SECONDS"; do
     case "$_v" in ''|*[!0-9]*) echo "nested-court numeric argument expected: $_v" >&2; exit 2 ;; esac
 done
@@ -125,12 +128,26 @@ fi
 for _b in /usr/bin/Hyprland /usr/bin/hyprctl /usr/bin/seatd /usr/bin/foot /usr/bin/wayland-info /usr/bin/grim /usr/bin/wl-copy /usr/bin/wl-paste; do
     stage_lib_closure "$_b" "$HTTP_RUNTIME/bin" || true
 done
-for _b in Hyprland hyprctl seatd foot wayland-info grim wl-copy wl-paste; do
+# Bench mode stages dbus-run-session/dbus-daemon for the Omarchy-PR-style
+# private session bus around the nested Hyprland reference attempt.
+if [ "$MODE" = "bench" ]; then
+    for _b in /usr/bin/dbus-run-session /usr/bin/dbus-daemon /usr/bin/dbus-launch; do
+        [ -e "$_b" ] || continue
+        _magic="$(head -c 4 "$_b" 2>/dev/null | od -An -tx1 | tr -d ' \n')"
+        if [ "$_magic" = "7f454c46" ]; then
+            stage_lib_closure "$_b" "$HTTP_RUNTIME/bin" || true
+        else
+            cp -L "$_b" "$HTTP_RUNTIME/bin/$(basename "$_b")" 2>/dev/null || true
+        fi
+    done
+fi
+for _b in Hyprland hyprctl seatd foot wayland-info grim wl-copy wl-paste dbus-run-session dbus-daemon dbus-launch; do
     if [ -f "$HTTP_RUNTIME/bin/$_b" ]; then mv "$HTTP_RUNTIME/bin/$_b" "$HTTP_RUNTIME/$_b"; fi
 done
 chmod 755 "$HTTP_RUNTIME/pikes-bin" "$HTTP_RUNTIME/pikes-compat-lua" "$HTTP_RUNTIME"/Hyprland \
     "$HTTP_RUNTIME"/hyprctl "$HTTP_RUNTIME"/seatd "$HTTP_RUNTIME"/foot "$HTTP_RUNTIME"/wayland-info "$HTTP_RUNTIME"/grim \
-    "$HTTP_RUNTIME"/wl-copy "$HTTP_RUNTIME"/wl-paste 2>/dev/null || true
+    "$HTTP_RUNTIME"/wl-copy "$HTTP_RUNTIME"/wl-paste "$HTTP_RUNTIME"/dbus-run-session \
+    "$HTTP_RUNTIME"/dbus-daemon "$HTTP_RUNTIME"/dbus-launch 2>/dev/null || true
 if [ -x "$HTTP_RUNTIME/lua" ]; then chmod 755 "$HTTP_RUNTIME/lua"; fi
 for _f in "$HTTP_RUNTIME/bin"/*; do
     [ -f "$_f" ] || continue
@@ -138,12 +155,11 @@ for _f in "$HTTP_RUNTIME/bin"/*; do
 done
 [ -f "$HTTP_RUNTIME/lib/ld-linux-x86-64.so.2" ] || cp -L /lib64/ld-linux-x86-64.so.2 "$HTTP_RUNTIME/lib/" 2>/dev/null || true
 
-_sw="$(readlink -f /usr/lib/dri/swrast_dri.so 2>/dev/null || true)"
-if [ -n "$_sw" ] && [ -f "$_sw" ]; then cp -L "$_sw" "$HTTP_RUNTIME/dri/swrast_dri.so" 2>/dev/null || true; fi
-_ksw="$(readlink -f /usr/lib/dri/kms_swrast_dri.so 2>/dev/null || true)"
-if [ -n "$_ksw" ] && [ -f "$_ksw" ]; then cp -L "$_ksw" "$HTTP_RUNTIME/dri/kms_swrast_dri.so" 2>/dev/null || true; fi
-_vg="$(readlink -f /usr/lib/dri/virtio_gpu_dri.so 2>/dev/null || true)"
-if [ -n "$_vg" ] && [ -f "$_vg" ]; then cp -L "$_vg" "$HTTP_RUNTIME/dri/virtio_gpu_dri.so" 2>/dev/null || true; fi
+for _d in /usr/lib/dri/*_dri.so; do
+    [ -e "$_d" ] || continue
+    cp -L "$_d" "$HTTP_RUNTIME/dri/$(basename "$_d")" 2>/dev/null || true
+done
+[ -e /usr/lib/dri/libdril_dri.so ] && cp -L /usr/lib/dri/libdril_dri.so "$HTTP_RUNTIME/dri/libdril_dri.so" 2>/dev/null || true
 cp -L /usr/share/glvnd/egl_vendor.d/50_mesa.json "$HTTP_RUNTIME/glvnd/" 2>/dev/null || true
 cp -aL /usr/lib/gbm/. "$HTTP_RUNTIME/gbm/" 2>/dev/null || true
 for _d in "$HTTP_RUNTIME/gbm"/*.so "$HTTP_RUNTIME/dri"/*.so; do
@@ -163,7 +179,202 @@ cp -aL /usr/share/xkeyboard-config-2/. "$HTTP_RUNTIME/xkb/" 2>/dev/null || true
 cp -aL /usr/share/X11/locale/. "$HTTP_RUNTIME/x11-locale/" 2>/dev/null || true
 cp -aL /usr/share/libinput/. "$HTTP_RUNTIME/libinput/" 2>/dev/null || true
 if [ -d /usr/share/hyprland ]; then cp -aL /usr/share/hyprland/. "$HTTP_RUNTIME/share/hyprland/" 2>/dev/null || true; fi
-printf 'seed=%s\nmax_seconds=%s\n' "$SEED" "$MAX_SECONDS" > "$HTTP_RUNTIME/court-config"
+if [ "$MODE" = "bench" ]; then
+    mkdir -p "$HTTP_RUNTIME/share/dbus-1" "$HTTP_RUNTIME/etc-dbus-1"
+    cat > /tmp/eglway-probe.c <<'EGLPROBE_EOF'
+#include <EGL/egl.h>
+#include <EGL/eglext.h>
+#include <stdio.h>
+int main(void) {
+  PFNEGLGETPLATFORMDISPLAYEXTPROC getpd = (PFNEGLGETPLATFORMDISPLAYEXTPROC)eglGetProcAddress("eglGetPlatformDisplayEXT");
+  EGLDisplay d = getpd ? getpd(EGL_PLATFORM_WAYLAND_KHR, EGL_DEFAULT_DISPLAY, NULL) : EGL_NO_DISPLAY;
+  if (d == EGL_NO_DISPLAY) { printf("display=none err=0x%x\n", eglGetError()); return 1; }
+  EGLint maj, min;
+  if (!eglInitialize(d, &maj, &min)) { printf("init=fail err=0x%x\n", eglGetError()); return 2; }
+  EGLint n=0; eglGetConfigs(d, NULL, 0, &n);
+  printf("init=ok egl=%d.%d vendor=%s version=%s apis=%s configs=%d\n", maj, min, eglQueryString(d, EGL_VENDOR), eglQueryString(d, EGL_VERSION), eglQueryString(d, EGL_CLIENT_APIS), n);
+  return 0;
+}
+EGLPROBE_EOF
+    gcc -O0 /tmp/eglway-probe.c -o "$HTTP_RUNTIME/eglway-probe" -lEGL 2>/dev/null || true
+    chmod 755 "$HTTP_RUNTIME/eglway-probe" 2>/dev/null || true
+    cat > /tmp/egldmabuf-probe.c <<'EGLDMABUF_EOF'
+#define _GNU_SOURCE
+#include <EGL/egl.h>
+#include <EGL/eglext.h>
+#include <dlfcn.h>
+#include <fcntl.h>
+#include <unistd.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <stdint.h>
+#include <errno.h>
+#define PROBE_FOURCC_XR24 0x34325258
+#define PROBE_GBM_FORMAT_XRGB8888 0x34325258u
+#define PROBE_GBM_BO_USE_RENDERING (1u << 2)
+#define PROBE_GBM_BO_USE_LINEAR (1u << 4)
+struct gbm_device;
+struct gbm_bo;
+typedef struct gbm_device *(*gbm_create_device_t)(int);
+typedef const char *(*gbm_device_get_backend_name_t)(struct gbm_device *);
+typedef struct gbm_bo *(*gbm_bo_create_t)(struct gbm_device *, uint32_t, uint32_t, uint32_t, uint32_t);
+typedef int (*gbm_bo_get_fd_t)(struct gbm_bo *);
+typedef uint32_t (*gbm_bo_get_stride_t)(struct gbm_bo *);
+typedef uint64_t (*gbm_bo_get_modifier_t)(struct gbm_bo *);
+typedef uint32_t (*gbm_bo_get_format_t)(struct gbm_bo *);
+typedef int (*drm_prime_fd_to_handle_t)(int, int, uint32_t *);
+typedef int (*drm_close_buffer_handle_t)(int, uint32_t);
+int main(void) {
+  void *glib = dlopen("libgbm.so.1", RTLD_NOW | RTLD_LOCAL);
+  if (!glib) { printf("gbm_dlopen=fail %s\n", dlerror()); return 1; }
+  void *drmlib = dlopen("libdrm.so.2", RTLD_NOW | RTLD_LOCAL);
+  drm_prime_fd_to_handle_t p_prime_to_handle = NULL;
+  drm_close_buffer_handle_t p_close_handle = NULL;
+  if (drmlib) {
+    p_prime_to_handle = (drm_prime_fd_to_handle_t)dlsym(drmlib, "drmPrimeFDToHandle");
+    p_close_handle = (drm_close_buffer_handle_t)dlsym(drmlib, "drmCloseBufferHandle");
+  }
+  printf("drm_dlsym prime=%d close=%d\n", p_prime_to_handle != NULL, p_close_handle != NULL);
+  gbm_create_device_t p_gbm_create_device = (gbm_create_device_t)dlsym(glib, "gbm_create_device");
+  gbm_device_get_backend_name_t p_gbm_backend = (gbm_device_get_backend_name_t)dlsym(glib, "gbm_device_get_backend_name");
+  gbm_bo_create_t p_gbm_bo_create = (gbm_bo_create_t)dlsym(glib, "gbm_bo_create");
+  gbm_bo_get_fd_t p_gbm_bo_get_fd = (gbm_bo_get_fd_t)dlsym(glib, "gbm_bo_get_fd");
+  gbm_bo_get_stride_t p_gbm_bo_get_stride = (gbm_bo_get_stride_t)dlsym(glib, "gbm_bo_get_stride");
+  gbm_bo_get_modifier_t p_gbm_bo_get_modifier = (gbm_bo_get_modifier_t)dlsym(glib, "gbm_bo_get_modifier");
+  gbm_bo_get_format_t p_gbm_bo_get_format = (gbm_bo_get_format_t)dlsym(glib, "gbm_bo_get_format");
+  if (!p_gbm_create_device || !p_gbm_backend || !p_gbm_bo_create || !p_gbm_bo_get_fd || !p_gbm_bo_get_stride) {
+    printf("gbm_dlsym=fail\n");
+    return 1;
+  }
+  const char *alloc_node = getenv("PROBE_ALLOC_NODE");
+  if (!alloc_node) alloc_node = "/dev/dri/card1";
+  const char *egl_node = getenv("PROBE_EGL_NODE");
+  if (!egl_node) egl_node = "/dev/dri/renderD128";
+  int afd = open(alloc_node, O_RDWR | O_CLOEXEC);
+  if (afd < 0) { printf("alloc_open=fail errno=%d %s\n", errno, strerror(errno)); return 1; }
+  struct gbm_device *agbm = p_gbm_create_device(afd);
+  if (!agbm) { printf("alloc_gbm=fail errno=%d %s\n", errno, strerror(errno)); return 1; }
+  printf("alloc_node=%s alloc_backend=%s\n", alloc_node, p_gbm_backend(agbm));
+  errno = 0;
+  struct gbm_bo *bo = p_gbm_bo_create(agbm, 1280, 720, PROBE_GBM_FORMAT_XRGB8888, PROBE_GBM_BO_USE_LINEAR | PROBE_GBM_BO_USE_RENDERING);
+  if (!bo) { errno = 0; bo = p_gbm_bo_create(agbm, 1280, 720, PROBE_GBM_FORMAT_XRGB8888, PROBE_GBM_BO_USE_LINEAR); }
+  if (!bo) { printf("bo_create=fail errno=%d %s\n", errno, strerror(errno)); return 1; }
+  int bfd = p_gbm_bo_get_fd(bo);
+  unsigned stride = p_gbm_bo_get_stride(bo);
+  uint64_t mod = p_gbm_bo_get_modifier ? p_gbm_bo_get_modifier(bo) : 0;
+  unsigned fourcc = p_gbm_bo_get_format ? p_gbm_bo_get_format(bo) : PROBE_GBM_FORMAT_XRGB8888;
+  printf("bo=ok fd=%d stride=%u fourcc=0x%x modifier=0x%llx\n", bfd, stride, fourcc, (unsigned long long)mod);
+  if (p_prime_to_handle) {
+    const char *nodes[2] = { "/dev/dri/renderD128", "/dev/dri/card1" };
+    for (int i = 0; i < 2; i++) {
+      int pfd = open(nodes[i], O_RDWR | O_CLOEXEC);
+      if (pfd < 0) { printf("prime_import node=%s open_errno=%d\n", nodes[i], errno); continue; }
+      uint32_t handle = 0;
+      errno = 0;
+      int rc = p_prime_to_handle(pfd, bfd, &handle);
+      printf("prime_import node=%s rc=%d errno=%d handle=%u\n", nodes[i], rc, errno, handle);
+      if (rc == 0 && p_close_handle) p_close_handle(pfd, handle);
+      close(pfd);
+    }
+  }
+  int efd = open(egl_node, O_RDWR | O_CLOEXEC);
+  if (efd < 0) { printf("egl_open=fail errno=%d %s\n", errno, strerror(errno)); return 1; }
+  struct gbm_device *egbm = p_gbm_create_device(efd);
+  if (!egbm) { printf("egl_gbm=fail errno=%d %s\n", errno, strerror(errno)); return 1; }
+  printf("egl_node=%s egl_backend=%s\n", egl_node, p_gbm_backend(egbm));
+  PFNEGLGETPLATFORMDISPLAYEXTPROC getpd = (PFNEGLGETPLATFORMDISPLAYEXTPROC)eglGetProcAddress("eglGetPlatformDisplayEXT");
+  EGLDisplay d = getpd ? getpd(EGL_PLATFORM_GBM_KHR, egbm, NULL) : EGL_NO_DISPLAY;
+  if (d == EGL_NO_DISPLAY) { printf("egl_display=none err=0x%x\n", eglGetError()); return 2; }
+  EGLint maj = 0, min = 0;
+  if (!eglInitialize(d, &maj, &min)) { printf("egl_init=fail err=0x%x\n", eglGetError()); return 3; }
+  const char *exts = eglQueryString(d, EGL_EXTENSIONS);
+  printf("ext_dma_import=%d ext_dma_import_modifiers=%d\n", exts && strstr(exts, "EGL_EXT_image_dma_buf_import") != NULL, exts && strstr(exts, "EGL_EXT_image_dma_buf_import_modifiers") != NULL);
+  PFNEGLCREATEIMAGEKHRPROC createImage = (PFNEGLCREATEIMAGEKHRPROC)eglGetProcAddress("eglCreateImageKHR");
+  PFNEGLDESTROYIMAGEKHRPROC destroyImage = (PFNEGLDESTROYIMAGEKHRPROC)eglGetProcAddress("eglDestroyImageKHR");
+  if (!createImage) { printf("create_image_proc=missing\n"); return 4; }
+  EGLint attrs_mod[] = {
+    EGL_WIDTH, 1280, EGL_HEIGHT, 720,
+    EGL_LINUX_DRM_FOURCC_EXT, (EGLint)PROBE_FOURCC_XR24,
+    EGL_DMA_BUF_PLANE0_FD_EXT, bfd,
+    EGL_DMA_BUF_PLANE0_OFFSET_EXT, 0,
+    EGL_DMA_BUF_PLANE0_PITCH_EXT, (EGLint)stride,
+    EGL_DMA_BUF_PLANE0_MODIFIER_LO_EXT, (EGLint)(mod & 0xffffffffu),
+    EGL_DMA_BUF_PLANE0_MODIFIER_HI_EXT, (EGLint)(mod >> 32),
+    EGL_NONE,
+  };
+  eglGetError();
+  EGLImage img_mod = createImage(d, EGL_NO_CONTEXT, EGL_LINUX_DMA_BUF_EXT, NULL, attrs_mod);
+  printf("import_with_modifier=%s err=0x%x\n", img_mod != EGL_NO_IMAGE_KHR ? "ok" : "fail", eglGetError());
+  if (img_mod != EGL_NO_IMAGE_KHR && destroyImage) destroyImage(d, img_mod);
+  EGLint attrs_nomod[] = {
+    EGL_WIDTH, 1280, EGL_HEIGHT, 720,
+    EGL_LINUX_DRM_FOURCC_EXT, (EGLint)PROBE_FOURCC_XR24,
+    EGL_DMA_BUF_PLANE0_FD_EXT, bfd,
+    EGL_DMA_BUF_PLANE0_OFFSET_EXT, 0,
+    EGL_DMA_BUF_PLANE0_PITCH_EXT, (EGLint)stride,
+    EGL_NONE,
+  };
+  eglGetError();
+  EGLImage img_nomod = createImage(d, EGL_NO_CONTEXT, EGL_LINUX_DMA_BUF_EXT, NULL, attrs_nomod);
+  printf("import_no_modifier=%s err=0x%x\n", img_nomod != EGL_NO_IMAGE_KHR ? "ok" : "fail", eglGetError());
+  if (img_nomod != EGL_NO_IMAGE_KHR && destroyImage) destroyImage(d, img_nomod);
+  return 0;
+}
+EGLDMABUF_EOF
+    if gcc -O0 /tmp/egldmabuf-probe.c -o "$HTTP_RUNTIME/egldmabuf-probe" -lEGL >/tmp/egldmabuf-probe.log 2>&1; then
+        log "egldmabuf-probe compiled"
+    else
+        log "warning: egldmabuf-probe compile failed: $(tail -n 4 /tmp/egldmabuf-probe.log | tr '\n' ' ')"
+    fi
+    chmod 755 "$HTTP_RUNTIME/egldmabuf-probe" 2>/dev/null || true
+    cat > /tmp/aqlogshim.c <<'AQSHIM_EOF'
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <stdio.h>
+#include <string.h>
+#include <unistd.h>
+typedef void (*setlvl_t)(void *, int);
+typedef void (*log_t)(void *, int, const void *);
+__attribute__((constructor)) static void aqshim_init(void) {
+  const char msg[] = "AQSHIM loaded\n";
+  if (write(2, msg, sizeof(msg) - 1) < 0) {}
+}
+void _ZN9Hyprutils3CLI17CLoggerConnection11setLogLevelENS0_9eLogLevelE(void *self, int lvl) {
+  static setlvl_t real;
+  if (!real) real = (setlvl_t)dlsym(RTLD_NEXT, "_ZN9Hyprutils3CLI17CLoggerConnection11setLogLevelENS0_9eLogLevelE");
+  const char msg[] = "AQSHIM setLogLevel\n";
+  if (write(2, msg, sizeof(msg) - 1) < 0) {}
+  if (real) real(self, 10); else { (void)lvl; }
+}
+void _ZN9Hyprutils3CLI7CLogger11setLogLevelENS0_9eLogLevelE(void *self, int lvl) {
+  static setlvl_t real;
+  if (!real) real = (setlvl_t)dlsym(RTLD_NEXT, "_ZN9Hyprutils3CLI7CLogger11setLogLevelENS0_9eLogLevelE");
+  if (real) real(self, 10); else { (void)lvl; }
+}
+void _ZN9Hyprutils3CLI17CLoggerConnection3logENS0_9eLogLevelERKSt17basic_string_viewIcSt11char_traitsIcEE(void *self, int lvl, const void *sv) {
+  static log_t real;
+  static int printed;
+  if (!real) real = (log_t)dlsym(RTLD_NEXT, "_ZN9Hyprutils3CLI17CLoggerConnection3logENS0_9eLogLevelERKSt17basic_string_viewIcSt11char_traitsIcEE");
+  if (printed < 160 && sv) {
+    size_t len = *(const size_t *)sv;
+    const char *const *p = (const char *const *)((const char *)sv + sizeof(size_t));
+    if (p && p[0] && len > 0) {
+      char buf[280];
+      size_t n = len > 200 ? 200 : len;
+      int k = snprintf(buf, sizeof(buf), "AQSHIM[%d] %.*s\n", lvl, (int)n, p[0]);
+      if (k > 0) { printed++; if (write(2, buf, (size_t)k) < 0) {} }
+    }
+  }
+  if (real) real(self, lvl, sv);
+}
+AQSHIM_EOF
+    gcc -shared -fPIC -O0 /tmp/aqlogshim.c -o "$HTTP_RUNTIME/aqlogshim.so" -ldl 2>/dev/null || true
+    chmod 755 "$HTTP_RUNTIME/aqlogshim.so" 2>/dev/null || true
+    cp -aL /usr/share/dbus-1/. "$HTTP_RUNTIME/share/dbus-1/" 2>/dev/null || true
+    cp -aL /etc/dbus-1/. "$HTTP_RUNTIME/etc-dbus-1/" 2>/dev/null || true
+fi
+printf 'seed=%s\nmax_seconds=%s\nmode=%s\n' "$SEED" "$MAX_SECONDS" "$MODE" > "$HTTP_RUNTIME/court-config"
 
 cat > "$HTTP_RUNTIME/pikes" <<'GUEST_EOF'
 #!/bin/sh
@@ -185,7 +396,10 @@ chmod 666 /dev/ptmx /dev/pts/ptmx 2>/dev/null || true
 export TMPDIR=/tmp/tmp
 unset WAYLAND_DISPLAY DISPLAY HYPRLAND_INSTANCE_SIGNATURE || true
 mkdir -p /usr/share/fonts /etc/fonts /usr/share/glvnd/egl_vendor.d /usr/lib/dri /usr/lib/gbm \
-    /usr/lib/locale /usr/share/xkeyboard-config-2 /usr/share/X11/locale /usr/share/libinput 2>/dev/null || true
+    /usr/lib/locale /usr/share/xkeyboard-config-2 /usr/share/X11/locale /usr/share/libinput \
+    /usr/share/dbus-1 /etc/dbus-1 2>/dev/null || true
+cp -a "$R/share/dbus-1/." /usr/share/dbus-1/ 2>/dev/null || true
+cp -a "$R/etc-dbus-1/." /etc/dbus-1/ 2>/dev/null || true
 cp -a "$R/share/fonts/." /usr/share/fonts/ 2>/dev/null || true
 cp -a "$R/share/fonts-conf/." /etc/fonts/ 2>/dev/null || true
 cp -a "$R/glvnd/50_mesa.json" /usr/share/glvnd/egl_vendor.d/ 2>/dev/null || true
@@ -342,16 +556,33 @@ echo "PIKES-NESTED: parent_devices=$(head -c 700 /tmp/hypr-devices.txt 2>/dev/nu
 
 seed_arg=$(awk -F= '$1 == "seed" { print $2; exit }' "$R/court-config" 2>/dev/null || echo 20261225)
 max_arg=$(awk -F= '$1 == "max_seconds" { print $2; exit }' "$R/court-config" 2>/dev/null || echo 420)
-set -- --base /tmp/nested-court --input-fifo /tmp/nested-input.fifo --input-ready /tmp/nested-input.ready \
-    --seed "$seed_arg" --max-seconds "$max_arg"
-if [ -n "$ART_DIR" ]; then
-    set -- "$@" --artifacts-dir "$ART_DIR"
-fi
-"$R/pikes-bin" nested-court "$@"
-rc=$?
-echo "PIKES-NESTED: coordinator_exit=$rc"
-echo "PIKES-NESTED: input_fixture_log=$(tail -n 6 /tmp/nested-input.log 2>/dev/null | tr '\n' ' ' | head -c 400)"
-echo "PIKES-NESTED: adapter_log=$(tail -n 8 /tmp/nested-court/lua/adapter.log 2>/dev/null | tr '\n' ' ' | head -c 500)"
+mode_arg=$(awk -F= '$1 == "mode" { print $2; exit }' "$R/court-config" 2>/dev/null || echo court)
+case "$mode_arg" in
+    bench)
+        set -- --base /tmp/nested-bench --input-fifo /tmp/nested-input.fifo --input-ready /tmp/nested-input.ready \
+            --seed "$seed_arg" --max-seconds "$max_arg"
+        if [ -n "$ART_DIR" ]; then
+            set -- "$@" --artifacts-dir "$ART_DIR"
+        fi
+        "$R/pikes-bin" nested-bench "$@"
+        rc=$?
+        echo "PIKES-NESTED: coordinator_exit=$rc"
+        echo "PIKES-NESTED: input_fixture_log=$(tail -n 6 /tmp/nested-input.log 2>/dev/null | tr '\n' ' ' | head -c 400)"
+        echo "PIKES-NESTED: hypr_nested_log=$(tail -n 10 /tmp/hypr-nested.log 2>/dev/null | tr '\n' ' ' | head -c 600)"
+        ;;
+    *)
+        set -- --base /tmp/nested-court --input-fifo /tmp/nested-input.fifo --input-ready /tmp/nested-input.ready \
+            --seed "$seed_arg" --max-seconds "$max_arg"
+        if [ -n "$ART_DIR" ]; then
+            set -- "$@" --artifacts-dir "$ART_DIR"
+        fi
+        "$R/pikes-bin" nested-court "$@"
+        rc=$?
+        echo "PIKES-NESTED: coordinator_exit=$rc"
+        echo "PIKES-NESTED: input_fixture_log=$(tail -n 6 /tmp/nested-input.log 2>/dev/null | tr '\n' ' ' | head -c 400)"
+        echo "PIKES-NESTED: adapter_log=$(tail -n 8 /tmp/nested-court/lua/adapter.log 2>/dev/null | tr '\n' ' ' | head -c 500)"
+        ;;
+esac
 kill "$hypr_pid" "$input_pid" "$seatd_pid" 2>/dev/null || true
 sleep 1
 exit "$rc"
@@ -378,6 +609,15 @@ chmod 755 "$HTTP_RUNTIME/pikes"
     printf 'wl_paste_staged=%s\n' "$([ -x "$HTTP_RUNTIME/wl-paste" ] && echo yes || echo no)"
     printf 'wl_copy_sha256=%s\n' "$(sha256sum "$HTTP_RUNTIME/wl-copy" 2>/dev/null | awk '{print $1}')"
     printf 'wl_paste_sha256=%s\n' "$(sha256sum "$HTTP_RUNTIME/wl-paste" 2>/dev/null | awk '{print $1}')"
+    printf 'mode=%s\n' "$MODE"
+    printf 'dbus_run_session_staged=%s\n' "$([ -e "$HTTP_RUNTIME/dbus-run-session" ] && echo yes || echo no)"
+    printf 'dbus_daemon_staged=%s\n' "$([ -e "$HTTP_RUNTIME/dbus-daemon" ] && echo yes || echo no)"
+    printf 'dbus_share_staged=%s\n' "$([ -d "$HTTP_RUNTIME/share/dbus-1" ] && echo yes || echo no)"
+    printf 'dri_files=%s\n' "$(find "$HTTP_RUNTIME/dri" -type f 2>/dev/null | wc -l | tr -d ' ')"
+    printf 'dri_bytes=%s\n' "$(du -sb "$HTTP_RUNTIME/dri" 2>/dev/null | awk '{print $1}')"
+    printf 'swrast_dri_staged=%s\n' "$([ -e "$HTTP_RUNTIME/dri/swrast_dri.so" ] && echo yes || echo no)"
+    printf 'libdril_dri_staged=%s\n' "$([ -e "$HTTP_RUNTIME/dri/libdril_dri.so" ] && echo yes || echo no)"
+    printf 'gallium_staged=%s\n' "$(ls "$HTTP_RUNTIME/lib"/libgallium* 2>/dev/null | head -n1 | sed 's#.*/##' || true)"
 } > "$OUT/runtime-manifest.txt"
 
 # Prepare writable guest artifact share (optional evidence output).
@@ -431,7 +671,7 @@ binary_sha="$(sha256sum "$HTTP_RUNTIME/pikes-bin" | awk '{print $1}')"
     printf 'feature_binary_stripped_bytes=%s\n' "$FEATURE_BIN_STRIPPED"
     printf 'guest_kernel_image_sha256=%s\n' "$(sha256sum "$GUEST/vmlinuz" | awk '{print $1}')"
     printf 'guest_initramfs_sha256=%s\n' "$(sha256sum "$GUEST/initramfs.cpio.zst" | awk '{print $1}')"
-    printf 'nested_mode=nested-court\n'
+    printf 'nested_mode=nested-%s\n' "$MODE"
     printf 'nested_seed=%s\n' "$SEED"
     printf 'nested_max_seconds=%s\n' "$MAX_SECONDS"
     printf 'guest_artifacts=%s\n' "$GUEST_OUT"

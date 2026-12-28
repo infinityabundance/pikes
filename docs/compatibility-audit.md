@@ -546,5 +546,20 @@ values must be `verified:<outcome>[:<mechanism>]` in the differential gate.
   broad GTK/Qt toolkit compatibility claim, no SSD titlebar/widget toolkit, no
   layer-shell popups/subsurfaces,
   no Pikes window rules, no clipboard history/sync/AI or DnD;
-  `behavior.clipboard.transfer` remains **OPEN**. The compat gate was not
-  rerun and remains separate honestly FAIL/OPEN.
+  `behavior.clipboard.transfer` remains **OPEN**. D137 adds a guest-only
+  bounded nested agent-desktop comparison court (`./lab/run nested-bench`,
+  `nested-bench-1798471974`): the nested Pikes baseline and nested pinned
+  Hyprland 0.57.2 reference both PASS in the same QEMU TCG/llvmpipe guest
+  (reference launched via private-namespace `/dev/dri` device-number swap;
+  parent DRM master untouched), yielding
+  `comparison_status=COMPARED_QEMU_TCG_SYNTHETIC` (Pikes lower startup total
+  2,433 vs 7,418 ms = 0.328x, visible compositor RSS 25,880 vs 157,948 KiB =
+  0.164x, visible idle CPU 20 vs 250 ms = 0.080x, hidden total RSS 45,116 vs
+  181,588 KiB = 0.248x; hidden idle CPU 20 vs 0 ms recorded as a
+  zero-denominator numeric loss; Pikes hidden presenter SIGKILL recovery wall
+  321 ms preserving inner PIDs/connection/placement with outer recreated;
+  Hyprland hidden task NOT_RUN and recovery `not_applicable` capability
+  differences). Single N=1 synthetic guest run, not native performance;
+  Hyprland reference includes its full desktop compositor stack + private
+  dbus while Pikes is minimal core; no browser/Omarchy shell. The compat
+  gate was not rerun and remains separate honestly FAIL/OPEN.

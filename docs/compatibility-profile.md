@@ -402,7 +402,8 @@ budgets are documented in
 `docs/architecture-budget.md` and are lab gates, not hardware/real-time
 claims.
 
-Honest non-claims for this tree: **no actual Omarchy shell/fixture plugins/
+Honest non-claims for this tree (D137 nested-bench added to the same
+synthetic-guest limits): **no actual Omarchy shell/fixture plugins/
 `omarchy-shell` IPC/`Quickshell.Hyprland` integration; only the bounded
 external real-Lua 5.5.1 compatibility-adapter vertical slice (unmodified
 pinned config load + validated native/alias keybinding records, real
@@ -420,7 +421,16 @@ recreating the outer parent window/client identity (the replacement keeps the
 stable per-session app_id so parent rules can place it; Pikes implements no
 window rules/placement logic and the hidden-placement rule is synthetic guest
 Hyprland evidence; guest SIGSTOP detection uses a bounded 2 s TCG watchdog while
-production default 500 ms is verified hostless); no runtime nested resize;
+production default 500 ms is verified hostless; D137's
+`./lab/run nested-bench` comparison court now launches a PR-style nested
+Hyprland 0.57.2 reference in the same software-only guest via a
+private-namespace `/dev/dri` device-number swap (parent DRM master/namespace
+untouched; private dbus/full desktop stack included on the Hyprland side),
+recording `COMPARED_QEMU_TCG_SYNTHETIC` ratios from one N=1 synthetic TCG
+guest run (`nested-bench-1798471974`); these are bounded synthetic-guest
+observations with documented asymmetries (hidden task NOT_RUN and recovery
+`not_applicable` for Hyprland), not native performance, and the compat gate
+status is unchanged); no runtime nested resize;
 no PAM/
 seat/logind/VT/physical input; no physical GPU/DRM/KMS/scanout; no model/LLM
 inference or provider integration; no Propose/proposal-engine or general

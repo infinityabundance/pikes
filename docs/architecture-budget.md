@@ -988,3 +988,32 @@ D56/D58/D59/D61/D62/D63/D64/D65/D66/D67/D68/D73/D82/D83/D84/D85/D86/D87/D88/D89/
   test-only flags, not production configuration. Not Firefox/Electron, not
   general browser/desktop/video/Web-Store compatibility, not nested/parent-
   hidden, physical GPU/DRM/scanout or physical input/seat/login evidence.
+
+### D137 measured addition (fresh bounded lab)
+
+- **Scope:** D137 adds the guest-only bounded nested agent-desktop
+  comparison court (`./lab/run nested-bench`, `src/backend/nested_bench.rs`
+  behind non-default `nested-court`, `lab/nested_court.sh --mode bench`). No
+  production authority/core/session behavior, image pin or dependency
+  changed; the feature-gated `nested-bench` CLI arm/stub in `src/main.rs`
+  and gated module declaration in `src/backend/mod.rs` add counted
+  production text (+15 authority SLOC; +368 B stripped binary). Bench code
+  under `src/backend` is excluded non-default guest harness.
+- **Measured fresh (`budget-1798472545`, `footprint-1798472591`):** authority
+  **37,962 SLOC in 42 files** (was 37,947; +15 within unchanged 38,600
+  ceiling, 638 headroom; `session/mod.rs` raw 6,764/6,800, `control.rs`
+  3,007/3,060, `control_presentation.rs` 448/475, `control_plane.rs`
+  2,021/2,050, `control_cli.rs` 1,236/1,260), renderer 1,943/1,980, nested
+  presenter 1,214/1,225, adapter Rust 1,599/1,600, deployment
+  **42,718/43,400**; unstripped authority 33,116,312/33,500,000 B, stripped
+  authority **3,678,296/3,680,000 B** (1,704 B headroom; +368 B over D135),
+  combined deployment stripped **4,293,472/4,300,000 B** (6,528 B headroom),
+  adapter 2,074,800/2,500,000 and 615,176/1,048,576 B, deps 64 normal/70
+  all/125 lock packages; ready RSS 4,888/6,144 KiB, idle 0 ns/0 switches,
+  perf/interference targets PASS; footprint baseline RSS 5,040/6,144 KiB,
+  hook strings absent, `budget_verdict=yes`. **No `lab/budgets.env` ceiling
+  revision is needed.**
+- **Non-claims:** QEMU TCG/llvmpipe synthetic guest only, not native-hardware
+  performance or production latency; one inner `foot` workload; nested
+  browser/Chromium NOT RUN; no physical GPU/DRM/input/login; small sample
+  (N=1) with documented candidate asymmetries.
