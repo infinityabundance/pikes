@@ -539,27 +539,44 @@ values must be `verified:<outcome>[:<mechanism>]` in the differential gate.
   fixed-size frameless windows, software-headless); D134–D135 add an optional
   pinned real unmodified Chromium 159.0.8154.112 layer and bounded local
   file-page court (`tests/browser_court.rs`, `./lab/run browser-court`,
-  `browser-court-1798462657` PASS 9/9, software-headless, 320x240, native
-  select popup PASS, clipboard with pinned wl-clipboard via bounded
-  same-action selection-serial reuse); no full desktop menu
-  framework, no Firefox/Electron or general browser compatibility suite, no
-  broad GTK/Qt toolkit compatibility claim, no SSD titlebar/widget toolkit, no
-  layer-shell popups/subsurfaces,
-  no Pikes window rules, no clipboard history/sync/AI or DnD;
-  `behavior.clipboard.transfer` remains **OPEN**. D137 adds a guest-only
-  bounded nested agent-desktop comparison court (`./lab/run nested-bench`,
-  `nested-bench-1798471974`): the nested Pikes baseline and nested pinned
-  Hyprland 0.57.2 reference both PASS in the same QEMU TCG/llvmpipe guest
-  (reference launched via private-namespace `/dev/dri` device-number swap;
-  parent DRM master untouched), yielding
-  `comparison_status=COMPARED_QEMU_TCG_SYNTHETIC` (Pikes lower startup total
-  2,433 vs 7,418 ms = 0.328x, visible compositor RSS 25,880 vs 157,948 KiB =
-  0.164x, visible idle CPU 20 vs 250 ms = 0.080x, hidden total RSS 45,116 vs
-  181,588 KiB = 0.248x; hidden idle CPU 20 vs 0 ms recorded as a
-  zero-denominator numeric loss; Pikes hidden presenter SIGKILL recovery wall
-  321 ms preserving inner PIDs/connection/placement with outer recreated;
-  Hyprland hidden task NOT_RUN and recovery `not_applicable` capability
-  differences). Single N=1 synthetic guest run, not native performance;
-  Hyprland reference includes its full desktop compositor stack + private
-  dbus while Pikes is minimal core; no browser/Omarchy shell. The compat
-  gate was not rerun and remains separate honestly FAIL/OPEN.
+  `browser-court-1798462657` PASS 9/9 historical; D141 `browser-court-1798478670`
+  PASS 10/10 with capture-driven control detection from captured pixels and
+  `real-apps-court-1798481392` PASS 2/2 with a real GTK3 3.24.52 +
+  gtk-layer-shell 0.10.1 layer bar/menu/submenu/null-buffer/worker-recovery
+  oracle, software-headless, 320x240; native select popup PASS, clipboard with
+  pinned wl-clipboard via bounded same-action selection-serial reuse); no full
+  desktop menu framework, no Firefox/Electron or general browser compatibility
+  suite, no broad GTK/Qt toolkit compatibility claim, no SSD titlebar/widget
+  toolkit, no full layer-shell/IME/subsurfaces (bounded `get_popup` layer
+  popups D138/D139 plus D141 real GTK layer-bar and D143 unmodified shell menu
+  overlay bring-up only), no Pikes window rules, no clipboard history/sync/AI
+  or DnD; `behavior.clipboard.transfer` remains **OPEN**. D137 adds a
+  guest-only bounded nested agent-desktop comparison court (`./lab/run
+  nested-bench`), and D142 (`5582694`) extends it to `--trials N` default 10
+  isolated alternating paired trials (`nested-bench-1798482560` PASS 10/10
+  complete pairs in the same QEMU TCG/llvmpipe guest, parent Hyprland 0.57.2:
+  13 median wins for Pikes including startup_total 2031.500 vs 5964 ms ratio
+  0.341, visible compositor PSS 15897 vs 130231 KiB ratio 0.122 and visible
+  idle CPU 20 vs 315 ms ratio 0.063; one honest zero-denominator numeric loss
+  `hidden_idle_cpu_ms` Pikes 20 ms vs Hyprland 0 ms with 8 zero-denom trials;
+  all functional counts 10/10, Hyprland hidden target-bound task NOT_RUN and
+  recovery `not_applicable`; historical single-run `nested-bench-1798471974`
+  remains recorded in `docs/evidence.md`). Bounded synthetic-guest results
+  from one guest/one foot workload, not native/hardware performance;
+  Hyprland reference includes its full desktop compositor stack/private dbus/
+  `hyprctl` dispatch while Pikes is minimal core; no browser/Omarchy shell. D143
+  (`2859d84`) adds a test-only bounded bring-up of the actual unmodified pinned
+  `/usr/share/omarchy/shell` tree at software-headless 320x240
+  (`omarchy-court-1798483632` PASS 2/2): four startup layers/usable
+  `0,26,320,214`, `qs ipc` ping ok, 44 plugins, `omarchy.bar` enabled+active,
+  `omarchy.menu` overlay layer `1:10` scene stack 4 kind overlay with output
+  hash change, hide/reopen, worker SIGKILL recovery epoch 1→2 byte-exact
+  `diff_pixels=0` with shell PID/connections unchanged. Explicit gaps: no
+  `HYPRLAND_INSTANCE_SIGNATURE`/`hyprctl`, so `Quickshell.Hyprland` monitors/
+  workspaces/toplevels/active-window, dock, shortcuts/dispatch and `hyprctl`
+  commands NOT RUN; `omarchy-shell` CLI not used (pinned image lacks `socat`,
+  direct `qs ipc`); no DBus/PipeWire/NetworkManager/UPower/PAM/polkit/network/
+  audio/tray, no `python3`/agent collectors; full menu item functionality and
+  synthetic keyboard Escape NOT verified/run; no physical GPU/DRM/input/seat/
+  login. Default suite `test-1798483713` 422 passed/0 failed/41 ignored. The
+  compat gate was not rerun and remains separate honestly FAIL/OPEN.

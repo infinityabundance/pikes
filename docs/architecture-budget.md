@@ -35,7 +35,7 @@ Single source for numeric budgets: `lab/budgets.env`. Default-suite gates:
 | Session-supervisor policy purity and process separation | Pure decision state in `src/core/session_supervisor.rs` (`#![deny(unsafe_code)]`, no clocks/IO/process handles/Vec, fixed 64-entry receipt ring, admission state machine incl. explicit `SpawnFailed` vs `Unknown`, no failure ring/freshness/rollback); separate `src/supervisor.rs` process with no authority protocol linkage (`crate::session`, `wayland_server`, `smithay`, `sh -c`, `unsafe`) | `tests/authority_boundary.rs::session_supervisor_policy_is_pure_and_process_separate`; 14 default pure policy unit tests; 6 fake-`/proc` unit tests |
 | Fallback isolation, deterministic admission, reauth latch, retirement proof and environment | Production default preserves the real desktop env/config/home/themes and the user's real `XDG_RUNTIME_DIR` (HOME, XDG config/data/cache/state, DBus, PipeWire, locale) for both managed authority and fallback; each launch atomically creates one unique private 0700 per-launch dir `l-<12hex>` under `--runtime-root` holding per-generation 0700 runtime subdirs (`<launch>/authority-1|fallback-1`), admission gate, logs, pid files and default receipt (explicit `--receipt` caller-owned); repeated/concurrent launches and stale entries never collide; bounded retention (D79) keeps at most 8 newest proven-retired `l-<12hex>` dirs (exact `supervisor-retired.txt` marker written only after proven cleanup retirement, current-euid owner/mode 0700/non-symlink, bounded symlink-safe removal, fail-closed) and never prunes active/unproven/pending-retirement/wrong-mode/wrong-owner/symlink/unrelated entries. Internal runtime path is passed via `{runtime-dir}`; **role-specific** `WAYLAND_DISPLAY`: only authority/session-children get absolute `WAYLAND_DISPLAY=<authority-dir>/wayland-0`; fallback compositor role gets no `WAYLAND_DISPLAY`/`WAYLAND_SOCKET`/`HYPRLAND_*` and starts native with user `XDG_RUNTIME_DIR` preserved; stale compositor/session vars (`WAYLAND_*`/`HYPRLAND_*`/`PIKES_*`/`DISPLAY`/`XAUTHORITY`/desktop/session/startup) are stripped without stripping `XDG_RUNTIME_DIR`; explicit `--isolated-test-env` keeps cleared-env private fixture mode; private supervisor gate (`<runtime-dir>/gate`, `PIKES_ADMISSION_GATE_DIR`) keeps all client-facing listeners absent until deterministic admit and gate release additionally requires the authority's live private `<runtime-dir>/ctl.sock` socket (D120); standalone launches admitted immediately; one startup fallback only with explicit fresh-auth trusted-context assertion, either explicit `SpawnFailed` (no process started; trivial retirement) or confirmed pre-admission death with **positive unreleased proof** (exact gate `pre_admission`, no `admit`/`admitted`, no release sent, no client-listener artifact, `startup_fallback_proof` recorded) and proven process-group retirement; `Unknown`/malformed/released/admitted/running-crash termination fails closed `auth_required`; after admission termination fails closed `reauthentication_required`; renderer/worker crashes recover within the existing authority session; missed probes preserve session; `/proc` retirement scan fails closed `Unknown`/unproven on unreadable/unparseable data | `tests/session_supervisor.rs` 16 default process regressions (incl. role-specific env, early-exit contradiction matrix, delayed pre-admission exit without control endpoint never releasing the gate, bounded retention with active/unproven/unrelated preservation, repeated/concurrent unique per-launch namespace, production env preservation/absolute authority `WAYLAND_DISPLAY` with real authority, spawn-failed fallback/refusal, isolated-env fixture); 6 fake-proc-root unit tests in `src/supervisor.rs`; `tests/session_fallback_court.rs` 13/13 contract scenarios; `lab/session-supervisor-fixture.sh` is contract-only; guest real-Hyprland fallback-role env verification in `compat-court --mode guest/all` (QEMU TCG synthetic guest only) |
 | Read-only diagnostic control plane bounds | `diagnose` payload ≤ `MAX_DIAGNOSE_BYTES = 4096` (76 ordered closed fields from single canonical `src/core/diagnose.rs` schema rendered through a validating builder; ASCII numeric/closed labels only; includes opaque `authority_session_id`, monotonic `authority_state_generation`, separate `lock_outputs_committed` vs `lock_outputs_secure_verified`), deterministic/redacted (no titles/app_id/content/input/pixels/clipboard/credentials/env/paths/PIDs/error text), existing nonblocking 32 KiB control path; client caps 64 KiB general/8 KiB diagnose; `pikes diagnose --schema` bounded machine-readable canonical schema; external `lab/journal_export.sh` is POSIX sh+awk **lab fixture** (not production protocol) requiring `--schema PATH` with no duplicated field list, default input ≤8192/output ≤4096 bytes, rejects schema/unknown/malformed/oversized/hostile values, never a daemon/systemd dependency | `tests/diagnose.rs` (7 default tests); `src/core/diagnose.rs` pure unit tests; `tests/authority_boundary.rs` unconditional production-dispatch assertions; `./lab/run footprint` production `diagnose`/`--schema`/export checks |
-| Control-plane protocol freeze and authorization/confirmation semantics | Exactly six frozen operations (`capabilities`, `inspect`, `events`, `validate`, `apply`, `rollback`) plus the two explicit authorized agent-primitive exceptions `capture` and `input` (`pikes-control` v5; `input` closed target-bound pointer/key actions with explicit controller input capability, required exact session, optional layout/geometry generation, lock rejection at authority root, dispatched/accepted/consumed truthful feedback and redacted journal metadata; `capture` independent bounds D140/§50: max dimension 4096, pixels 8,388,608, PPM file 25,165,888 B, worker working memory ~56 MiB, 4 pending / 64 MiB aggregate pending payload metadata, with `capabilities.limits` exposing `max_capture_dim`/`max_capture_pixels`/`max_capture_file_bytes`/`max_capture_working_bytes`/`max_pending_captures`/`max_pending_capture_bytes`); one reversible action (`layout.move_window` with explicit never-reused `window_id`); mutations require `expected_session_id` + `expected_layout_generation`; layout generation advances only on layout/security intent (never content/presentation/worker recovery/input-held state); capabilities advertises local same-UID private-socket CLI trust only and no delegated/scoped agent permissions; confirmation vocabulary is `accepted` / `worker_confirmed` / `parent_acknowledged` / `parent_presentation_confirmed` / `physical_presentation_confirmed`, with `worker_confirmed` bound to ack watermark >= committed scene generation with exact committed layout generation/session, committed unlocked state and unchanged layout intent (otherwise bounded `presentation_superseded` outcome expires pending), `parent_acknowledged` available only with `nested-presenter` from actual parent frame callback/buffer release (parent-side progress only), `parent_presentation_confirmed` unavailable/never emitted because no parent presentation-feedback protocol is bound, and `physical_presentation_confirmed` unavailable and never emitted on software/nested/synthetic guest workers | `tests/architecture_budget.rs::dependency_and_protocol_freeze_budgets_hold`, `tests/control_plane.rs` (9 tests incl. busy-desktop matrix, renderer restart, stale/wrong session/layout, fresh restart non-portable rollback, paused-worker accepted-vs-presented, no kernel scanout claim, A→B→A supersession, lock-before-presentation, pending confirmation across renderer restart), `tests/capture_window.rs` (4096×2049 pixel overage rejection and 1920×1080 full oracle), `src/core/control.rs`/`src/core/mod.rs` unit tests, `docs/control-plane.md`, `docs/contracts.md` §34/§50; D140 `test-1798477758` 422 passed / 0 failed / 39 ignored |
+| Control-plane protocol freeze and authorization/confirmation semantics | Exactly six frozen operations (`capabilities`, `inspect`, `events`, `validate`, `apply`, `rollback`) plus the two explicit authorized agent-primitive exceptions `capture` and `input` (`pikes-control` v5; `input` closed target-bound pointer/key actions with explicit controller input capability, required exact session, optional layout/geometry generation, lock rejection at authority root, dispatched/accepted/consumed truthful feedback and redacted journal metadata; `capture` independent bounds D140/§50: max dimension 4096, pixels 8,388,608, PPM file 25,165,888 B, worker working memory ~56 MiB, 4 pending / 64 MiB aggregate pending payload metadata, with `capabilities.limits` exposing `max_capture_dim`/`max_capture_pixels`/`max_capture_file_bytes`/`max_capture_working_bytes`/`max_pending_captures`/`max_pending_capture_bytes`); one reversible action (`layout.move_window` with explicit never-reused `window_id`); mutations require `expected_session_id` + `expected_layout_generation`; layout generation advances only on layout/security intent (never content/presentation/worker recovery/input-held state); capabilities advertises local same-UID private-socket CLI trust only and no delegated/scoped agent permissions; confirmation vocabulary is `accepted` / `worker_confirmed` / `parent_acknowledged` / `parent_presentation_confirmed` / `physical_presentation_confirmed`, with `worker_confirmed` bound to ack watermark >= committed scene generation with exact committed layout generation/session, committed unlocked state and unchanged layout intent (otherwise bounded `presentation_superseded` outcome expires pending), `parent_acknowledged` available only with `nested-presenter` from actual parent frame callback/buffer release (parent-side progress only), `parent_presentation_confirmed` unavailable/never emitted because no parent presentation-feedback protocol is bound, and `physical_presentation_confirmed` unavailable and never emitted on software/nested/synthetic guest workers | `tests/architecture_budget.rs::dependency_and_protocol_freeze_budgets_hold`, `tests/control_plane.rs` (9 tests incl. busy-desktop matrix, renderer restart, stale/wrong session/layout, fresh restart non-portable rollback, paused-worker accepted-vs-presented, no kernel scanout claim, A→B→A supersession, lock-before-presentation, pending confirmation across renderer restart), `tests/capture_window.rs` (4096×2049 pixel overage rejection and 1920×1080 full oracle), `src/core/control.rs`/`src/core/mod.rs` unit tests, `docs/control-plane.md`, `docs/contracts.md` §34/§50; D140 `test-1798477758` 422 passed / 0 failed / 39 ignored; D141–D143 current default suite `test-1798483713` 422 passed / 0 failed / 41 ignored (two new ignored tests; production sources unchanged) |
 
 ## Budget measurement commands
 
@@ -1144,3 +1144,90 @@ D56/D58/D59/D61/D62/D63/D64/D65/D66/D67/D68/D73/D82/D83/D84/D85/D86/D87/D88/D89/
   unit tests while pixel overage is covered end-to-end; bounded
   software-headless synthetic evidence only; no physical GPU/capture/DRM
   evidence and no real 4K application court.
+
+### D141 measured addition (test-only real-application oracles, commits `6c0a7a9` + `cc4b6ef`)
+
+- **Scope:** test-only; `tests/browser_court.rs` adds pure captured-pixel
+  observation helpers and a capture-driven Chromium form/menu scenario;
+  `tests/fixtures/gtk_layer_bar.c` (new) and `tests/real_apps_court.rs` add a
+  real GTK3 + gtk-layer-shell 0.10.1 layer-bar menu/submenu/null-buffer/
+  worker-recovery oracle. No production authority/worker/control-plane source,
+  dependency, image pin or `lab/budgets.env` change.
+- **Measured impact:** none in production; current production SLOC/binary/
+  footprint remain the D140 baseline (`budget-1798477945` PASS: authority
+  **38,822/39,400 SLOC in 42 files**, deployment **43,571/44,200 SLOC**,
+  unstripped authority **33,571,856/34,000,000 B**, stripped authority
+  **3,739,608/3,780,000 B**, deployment stripped **4,354,784/4,400,000 B**,
+  ready RSS **5,048/6,144 KiB**, deps 64/70/125; `footprint-1798477952`
+  `budget_verdict=yes`, baseline RSS **5,184/6,144 KiB**). No budget revision
+  and no fresh budget/footprint rerun (production sources unchanged).
+  Test-only additions increase the default ignored count from 39 to 41; fresh
+  default suite `test-1798483713`: **422 passed / 0 failed / 41 ignored**.
+- **Validation:** `browser-court-1798478670` PASS 10/10 (`elapsed_ms=6367`,
+  Chromium 159.0.8154.112, oom 0); `real-apps-court-1798481392` PASS 2/2
+  (matrix summary 10/10 3379 ms + layer-bar 1743 ms); recorded
+  `fmt-1798478602`, `fmt-1798478666`, `clippy-1798478606`,
+  `fmt-1798481366`, `fmt-1798481384`, `clippy-1798481389` PASS.
+- **Non-claims:** software-headless synthetic only; fixed local Chromium page
+  at 320x240 and real-toolkit GTK layer bar fixture, not Firefox/Electron/
+  waybar/Quickshell/stock shell/general browser/GPU/nested/physical; capture
+  detection depends on documented fixture CSS colors within ±8 plus defensive
+  size/density checks; no full menu/layer-shell/toolkit coverage.
+
+### D142 measured addition (guest harness/lab-only 10 alternating paired trials, commit `5582694`)
+
+- **Scope:** `src/backend/nested_bench.rs` (non-default `nested-court` feature
+  harness, excluded from production architecture budget), `lab/nested_court.sh`,
+  `lab/run`, `lab/manifest.env`. No production authority behavior, `src/main.rs`,
+  image/lock pin, dependency or `lab/budgets.env` change.
+- **Lab manifest defaults recorded:** `PIKES_NESTED_BENCH_TIMEOUT=1500`,
+  `PIKES_GUEST_NESTED_BENCH_TRIALS=10` (command `--trials N` default 10,
+  bounded 1..=64), `PIKES_GUEST_NESTED_BENCH_MAX_SECONDS=900`,
+  `PIKES_GUEST_NESTED_BENCH_TIMEOUT=1020`; existing nested-court vars
+  unchanged. Per-trial isolation `<base>/trial-NN`, alternating order,
+  aggregate statistics over complete pairs only, bounded 49-column
+  `nested-bench-trials.tsv` and per-trial attempt logs; `NON_CLAIMS` updated
+  to `repeated_paired_trials_same_single_guest_not_hardware`.
+- **Measured impact:** none in production; no new production code or binary
+  change, so the D140 baseline remains current and no budget/footprint rerun
+  or revision was needed. Default suite adds no test (`test-1798483713`: 422
+  passed / 0 failed / 41 ignored). Harness-only nested guest artifacts ran
+  within existing lab limits (`nested-bench-1798481944` 2/2 pairs,
+  `nested-bench-1798482067` 10/10, final `nested-bench-1798482560` 10/10
+  complete pairs, `memory.peak=2194862080 B`, oom 0).
+- **Validation:** `fmt-1798482551`, `clippy-1798482553`, feature clippy
+  `shell-1798482553` PASS; final aggregate 13 numeric wins and 1 honest
+  zero-denominator loss (`hidden_idle_cpu_ms`), all functional capability
+  counts 10/10 as recorded in `docs/evidence.md`.
+- **Non-claims:** one synthetic QEMU TCG llvmpipe guest, same parent Hyprland
+  0.57.2, one foot workload, no browser/Omarchy shell/adapter, repeated paired
+  trials not hardware/native; p95 nearest-rank n=10 equals max; documented
+  candidate asymmetries (Hyprland full compositor stack + private dbus +
+  `hyprctl` foot dispatch vs Pikes minimal core).
+
+### D143 measured addition (test-only unmodified Omarchy shell court, commit `2859d84`)
+
+- **Scope:** `tests/omarchy_court.rs` only; new ignored test launches the
+  actual unmodified pinned `/usr/share/omarchy/shell` via `quickshell -n -p`
+  on software-headless 320x240 with isolated HOME/XDG/runtime, direct `qs ipc`
+  (no `socat`, so no `omarchy-shell` CLI). No production/adapter/worker code,
+  dependency, image pin or `lab/budgets.env` change.
+- **Measured impact:** none in production; D140 baseline unchanged
+  (`budget-1798477945` / `footprint-1798477952`; no revision or rerun needed).
+  Default suite ignored count increases 39→41 with the new ignored test in
+  `omarchy_court` (plus the D141 test in `real_apps_court`): fresh
+  `test-1798483713` **422 passed / 0 failed / 41 ignored**.
+- **Validation:** `doctor-1798483466`, `fmt-1798483575`, `clippy-1798483577`,
+  `fmt-1798483620`, `fmt-1798483629` PASS (also `fmt-1798483503`,
+  `fmt-1798483513`, `clippy-1798483515` PASS); final
+  `omarchy-court-1798483632` PASS 2/2, container 4 s, `memory.peak=259010560
+  B`, oom 0; earlier `omarchy-court-1798483578` PASS 2/2.
+- **Non-claims / gaps:** not a full Omarchy desktop; Hyprland IPC/`hyprctl`/
+  `Quickshell.Hyprland` monitors/workspaces/toplevels/active-window/dock/
+  global shortcuts/dispatch NOT RUN (`HYPRLAND_INSTANCE_SIGNATURE` unset,
+  `hyprctl` absent); `omarchy-shell` CLI not used (pinned image lacks `socat`);
+  no DBus/PipeWire/NetworkManager/UPower/PAM/polkit/network/audio/tray, no
+  `python3`/agent collectors, no physical GPU/DRM/input/seat/login; menu
+  overlay layer/scene/output observed but full menu item functionality and
+  synthetic keyboard Escape NOT verified/run; pinned unmodified shell 4.6.3
+  tree at 320x240 software-headless only.

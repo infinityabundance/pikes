@@ -157,6 +157,136 @@ allocation or permanent framebuffer, and six new `capabilities.limits` fields
 real unmodified Omarchy/Quickshell shell, no real 4K application court and no
 physical GPU/capture/DRM/input/seat evidence.
 
+**D141 real-application oracle status (test-only, software-headless
+synthetic):** `6c0a7a9` adds capture-driven Chromium control detection to
+`tests/browser_court.rs`: pure pixel helpers (`CapturedPixels`, `PixelRect`,
+4-connected `find_solid_color` with ±8 color tolerance, `detect_dark_border`,
+size/density checks, `rect_pixel_diff`) discover the input/submit/toggle/beta
+controls from a fresh 320x240 capture, verify localized input-rect diff,
+submit hash/content change, custom menu activation and beta disappearance,
+unrelated window state/keys/raw-leak checks. Final `browser-court-1798478670`
+PASS 10/10 (`elapsed_ms=6367`, Chromium 159.0.8154.112, native select PASS,
+`agent_input_events=10`, `typed_key_events=48`, `chromium_rss_kib=212488`,
+peak 235,200,512 B, oom 0; detected `input=(125,30) submit=(65,70)
+toggle=(234,110) beta=(234,171)`); earlier `browser-court-1798478610` PASS;
+recorded `fmt-1798478602`, `fmt-1798478666`, `clippy-1798478606` PASS.
+`cc4b6ef` adds `tests/fixtures/gtk_layer_bar.c` (real GTK3 3.24.52 +
+`gtk-layer-shell 0.10.1`, offline gcc/pkg-config) and ignored
+`real_gtk_layer_shell_bar_menu_submenu_recovery` in `tests/real_apps_court.rs`:
+real Top layer namespace `pikes-gtk-layer-bar` 320x24, zone 24, keyboard
+OnDemand, real `GtkMenu` (`One`, `More` with real submenu `Sub A`/`Sub B`),
+layout/usable `0,24,320,216`, exact bar pixels `#203040`/button `#2e7d32`,
+menu/submenu scene geometry and constraints, item/Escape/outside-click
+dismissals, 5 menu opens/2 submenu maps, byte-exact bar-only pixels, no
+resurrection, focus return and hidden-scene worker SIGKILL recovery
+(`epoch 1->2`, worker 98->134, connection preserved, post-recovery `Sub B`).
+Final `real-apps-court-1798481392` PASS 2/2: matrix summary 10/10 3379 ms plus
+layer-bar 1743 ms (`toolkits=gtk3-3.24.52+gtk-layer-shell-0.10.1 bar=320x24
+zone=24 menus=5 popup_layers=2 recovery_epoch=1->2`); recorded
+`fmt-1798481366`, `fmt-1798481384`, `clippy-1798481389` PASS. Test-only: no
+production code/dependency/budget change; current default suite
+`test-1798483713` 422 passed/0 failed/41 ignored (two new ignored tests).
+Non-claims: fixed local fixture page/320x240/one Chromium with CSS-color
+within ±8 detection; GTK fixture is not waybar/Quickshell/Mousepad/Chromium;
+`gtk-layer-shell` requests width 0 for left+right anchors and Pikes configures
+320x24; no Firefox/Electron/general browser/GPU/nested/physical or full
+layer-shell/toolkit coverage.
+
+**D142 repeated alternating paired nested comparison (guest harness-only,
+synthetic):** `5582694` extends the guest-only `nested-bench` harness
+(`src/backend/nested_bench.rs`, `lab/nested_court.sh`, `lab/run`,
+`lab/manifest.env`) to `--trials N` default 10 (1..=64) isolated alternating
+paired trials under `<base>/trial-NN` with fresh runtime/fixtures/logs/markers,
+bounded cleanup/workspace restore, per-trial metric snapshots and aggregate
+statistics over complete pairs only (median average of middle two for even n;
+p95 nearest-rank `ceil(0.95n)`, n=10=max; population SD divisor n; paired
+delta Pikes−Hyprland; ratio-of-medians primary; per-trial paired ratio when
+Hyprland>0 with zero-denominator count). Reference SKIP/FAIL is recorded
+honestly; Pikes failure stops; incomplete pairs yield
+`comparison_status=NOT_RUN_INCOMPLETE_PAIRS` with no fabricated ratios/wins/
+losses; timeout fails with trial index/completed count. Manifest defaults:
+`PIKES_NESTED_BENCH_TIMEOUT=1500`, `PIKES_GUEST_NESTED_BENCH_TRIALS=10`,
+`PIKES_GUEST_NESTED_BENCH_MAX_SECONDS=900`,
+`PIKES_GUEST_NESTED_BENCH_TIMEOUT=1020`; bench-mode timeout bug fixed;
+receipt schema `nested-bench/1` extended with trial counts/aggregate metrics/
+`trial_records`; bounded 49-column `nested-bench-trials.tsv` and copied
+`trial-NN-hypr-nested-attempt-M.log`; `NON_CLAIMS` now
+`repeated_paired_trials_same_single_guest_not_hardware`. Final
+`nested-bench-1798482560` PASS 10/10 complete pairs (guest_wall 426 s,
+container 438 s, build 8 s, serial 150,362 B, `memory.peak=2194862080 B`,
+qemu_exit 0, timed_out no, OOM 0; `fmt-1798482551`,
+`clippy-1798482553`, `shell-1798482553` PASS; smoke `nested-bench-1798481944`
+PASS 2/2, initial full `nested-bench-1798482067` PASS 10/10). Aggregate n=10:
+startup_total Pikes median 2031.500 vs Hyprland 5964 ms ratio 0.341 (paired
+0.353 [0.174..0.646]); startup_outer 1485.500 vs 4393.500 ratio 0.338;
+visible_startup_peak_pss 22603.500 vs 132043 KiB ratio 0.171;
+visible_total_rss 38650 vs 173344 ratio 0.223; visible_total_pss 22756 vs
+136704 ratio 0.166; visible_compositor_rss 27052 vs 161488 ratio 0.168;
+visible_compositor_pss 15897 vs 130231 ratio 0.122; visible_idle_cpu_ms 20 vs
+315 ratio 0.063; visible_uinput_task_ms 10 vs 120 ratio 0.083; hidden_total_rss
+46344 vs 177780 ratio 0.261; hidden_total_pss 30065 vs 141174 ratio 0.213;
+hidden_compositor_rss 34702 vs 165890 ratio 0.209; hidden_compositor_pss
+23166.500 vs 134657 ratio 0.172; hidden_idle_cpu_ms Pikes 20 vs Hyprland 0 ms
+ratio `NOT_RUN_denominator_zero` (paired n=2 median 3.000 [3.000..3.000], 8
+zero-denom trials) → honest numeric LOSS. Functional counts all 10/10 include
+Pikes visible/hidden/target-bound tasks, hidden stability, wrong-target
+rejection/no wrong delivery/proof unchanged, recovery PASS/restored byte-
+exact/connection preserved/no reconnect/hidden placement preserved; Hyprland
+visible uinput task, hidden focus unchanged/stolen=no, task parent focus
+unchanged, alive/foot alive/rule installed, recovery outer window gone/inner
+session lost; Hyprland hidden target-bound task NOT_RUN all trials and
+Hyprland recovery `not_applicable`. No production/`src/main.rs`/budget change
+(production baseline D140 unchanged); no default-suite test added. Non-claims:
+one synthetic QEMU TCG llvmpipe guest, same parent Hyprland 0.57.2, one foot
+workload, no browser/Omarchy shell/adapter, not hardware/native; Hyprland
+reference includes full desktop compositor stack/private dbus/`hyprctl` foot
+dispatch while Pikes is minimal core; p95 n=10=max; documented asymmetries.
+
+**D143 unmodified pinned Omarchy shell bring-up status (test-only,
+software-headless):** `2859d84` adds ignored
+`tests/omarchy_court.rs::unmodified_omarchy_shell_layer_ipc_menu_worker_recovery`
+(run by `./lab/run omarchy-court`) launching the actual unmodified pinned
+`/usr/share/omarchy/shell` via `quickshell -n -p /usr/share/omarchy/shell`
+against Pikes `--wm --theme` at 320x240 with isolated HOME/XDG/runtime,
+`OMARCHY_PATH=/usr/share/omarchy`, and direct
+`qs ipc -n -p /usr/share/omarchy/shell call --` (not `omarchy-shell` CLI
+because pinned image lacks `socat`). Verified: four startup layers with
+usable `0,26,320,214` (bar `1:2` Top anchors=13 req 0x26 zone=26 geom
+0,0,320,26 keyboard=0 ns_len=11 `omarchy-bar`; bottom `1:4` Bottom anchors=13
+req 0x39 zone=-1 geom 320x39 ns_len=16; background `1:6` Background anchors=15
+geom 320x240 ns_len=18; panel `1:8` Top anchors=11 req 399x0 zone=-1 geom
+-79,0,399x240 ns_len=21); ping `ok`, 44 plugins, `omarchy.bar`
+enabled+active, `omarchy.menu` enabled/known kind `menu`; toggle opens real
+Overlay layer `1:10` (layer=3, anchors=15, req 0x0, zone=-1, keyboard=1, geom
+0,0,320,240, ns_len=12 `omarchy-menu`) at highest scene stack index 4 kind
+overlay, output hash changes (`0x1907840007c5b6ab` → `0xa68f06dce29e521b`, bar
+non-bg 5656, full non-bg 29964, distinct colors 538), render checks pass; hide
+returns to 4 layers/base scene/baseline hash; reopen works. Worker SIGKILL
+with menu open: epoch 1→2, worker PID 124→1871, shell PID 125 unchanged,
+accepted/active/connection ids 6/1/1 unchanged, layout/scene match pre-kill,
+recovered output epoch 2 byte-exact `diff_pixels=0` with no client commit,
+`commits` 44→44, `scene_generation` 46→46, `recovery_recover_us=6412`, post-
+recovery ping/hide/reopen/hide ok. Shell log clean of fatal errors; counted
+expected warnings: Hyprland signature unset=1, Hyprland IPC errors=6,
+`hyprctl` missing=4, DBus unavailable=8, PipeWire=1, network=1, `python3`
+missing=25, `inotifywait` missing=1, theme state=1, Qt ABI mismatch=1;
+`socat_present=false`, `omarchy_shell_cli_used=false`, descendants reaped,
+session quit, `elapsed_ms=2479`. Final `omarchy-court-1798483632` PASS 2/2,
+container 4 s, peak 259,010,560 B, oom 0; earlier
+`omarchy-court-1798483578` PASS 2/2; `doctor-1798483466`,
+`fmt-1798483575`, `clippy-1798483577`, `fmt-1798483620`,
+`fmt-1798483629` PASS; default suite `test-1798483713` 422 passed/0 failed/41
+ignored. No production code/dependency/budget change. Explicit gaps/non-claims:
+not a full Omarchy desktop; `HYPRLAND_INSTANCE_SIGNATURE` unset and `hyprctl`
+absent so `Quickshell.Hyprland` monitors/workspaces/toplevels/active-window,
+dock, global shortcuts, dispatch and `hyprctl` commands NOT RUN;
+`omarchy-shell` CLI not used (no `socat`, direct `qs ipc`); no DBus/PipeWire/
+NetworkManager/UPower/PAM/polkit/network/audio/tray, no `python3`/agent
+collectors; no physical GPU/DRM/input/seat/login; menu overlay layer/scene/
+output observed but full menu item functionality NOT verified; synthetic
+keyboard Escape NOT RUN; pinned unmodified Omarchy shell 4.6.3 tree at 320x240
+software-headless only.
+
 **M1.4 fail-closed session-lock status (minimal):** the production authority
 advertises `ext_session_lock_manager_v1` v1 and implements the v1
 `ext_session_lock_v1`/`ext_session_lock_surface_v1` configure/ack/commit
