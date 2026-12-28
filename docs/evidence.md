@@ -10449,9 +10449,12 @@ no host devices, no Python). Artifacts are fresh under `lab/artifacts/`.
   pointer-coordinate proof; proof is real adapter dispatch + shell event/pixel
   rendering); no `hyprctl` binary/commands (`hyprctl` absent in pinned
   primary image; Style/KeyboardLayout/layout scripts/nightlight/remote-session
-  warnings remain); no ToplevelManager/foreign-toplevel/
-  `hyprland_toplevel_mapping_v1`/`hyprland_focus_grab_v1`/
-  `hyprland_global_shortcuts_v1` protocols; no `startup-cover.sock` adapter
+  warnings remain); no `hyprland_toplevel_mapping_v1`/`hyprland_focus_grab_v1`/
+  `hyprland_global_shortcuts_v1` protocols (at D144; D146 later adds bounded
+  authority `zwlr_foreign_toplevel_manager_v1` v3 with real-shell
+  `ActiveWindow`/`ToplevelManager` court `omarchy-court-1798492589` PASS 4/0,
+  bar middle-click `NOT_RUN` due notifications overlay geometry hit test); no
+  `startup-cover.sock` adapter
   (shell logs bounded QLocalSocket ServerNotFoundError retries); no DBus/
   PipeWire/NetworkManager/UPower/PAM/polkit/network/audio/tray functionality
   or `python3`/agent collectors; no physical GPU/DRM/input/seat/login;
@@ -10464,7 +10467,10 @@ no host devices, no Python). Artifacts are fresh under `lab/artifacts/`.
   absent; D144 sets signature `pikes-hypr-court`, launches the external
   adapter, observes 5 layers including dock and `Quickshell.Hyprland`
   connected, while still having no `hyprctl` binary/commands or
-  foreign-toplevel/global-shortcut/focus-grab protocols. See
+  `hyprland_toplevel_mapping_v1`/global-shortcut/focus-grab protocols (D146
+  later adds bounded authority `zwlr_foreign_toplevel_manager_v1` v3 with
+  real-shell `ActiveWindow`/`ToplevelManager` court
+  `omarchy-court-1798492589` PASS 4/0; bar middle-click `NOT_RUN`). See
   `docs/contracts.md` §54 and D144.
 
 ### D145 evidence — client-only CLI presentation (`status`, `wait`, `events --follow/--jsonl`, `watch`)
@@ -10604,7 +10610,75 @@ no host devices, no Python). Artifacts are fresh under `lab/artifacts/`.
   fullscreen/max-min/rectangle, unmap/destroy/remap closed semantics, stale
   closed requests, manager stop/limit/hostile disconnect bounds, lock
   refusal/restore, v1 fullscreen omission and worker epoch handle preservation.
-  Real unmodified Omarchy/Quickshell `ToplevelManager` court is pending and not
-  claimed; no `parent` event, maximize/minimize/geometry/icon properties, no
+  The real unmodified Omarchy/Quickshell `ToplevelManager` court is recorded
+  below (`omarchy-court-1798492589` PASS 4/0) with bar middle-click `NOT_RUN`
+  because the full-screen notifications overlay wins the geometry-only layer
+  hit test; no `parent` event, maximize/minimize/geometry/icon properties, no
   Hyprland toplevel mapping protocol and no physical GPU/DRM/input/seat/login
   claims.
+
+### D146 follow-up evidence — real unmodified-shell `ToplevelManager` court
+
+- **Change scope:** test/docs only. New ignored court test
+  `unmodified_omarchy_shell_toplevel_manager_tracks_active_window` in
+  `tests/omarchy_court.rs` reuses the real pinned Omarchy shell 4.6.3 +
+  `pikes-compat-hypr` setup, enables built-in `omarchy.active-window` via
+  `qs ipc shell enablePlugin ... '{"section":"left"}'`, and observes
+  `Quickshell.Wayland.ToplevelManager` consumption through
+  `debugBarGeometry`, output bar/frame hashes, `omarchy-state` and synthetic
+  input. No production source, `Cargo.lock`, lab image, budget or dependency
+  changed.
+- **Validation commands and artifacts (bounded lab, sequential):**
+  `./lab/run doctor` `doctor-1798492124` PASS; focused
+  `./lab/run shell -- sh -c 'cargo test --locked --offline --features lock-fixture,lab-hooks -j 2 --test omarchy_court -- --ignored --test-threads=1 --exact unmodified_omarchy_shell_toplevel_manager_tracks_active_window --nocapture'`
+  `shell-1798492456` **1 passed / 0 failed** (`elapsed_ms=17352`, container
+  peak 308,940,800 B, oom 0); `./lab/run omarchy-court`
+  `omarchy-court-1798492589` **4 passed / 0 failed / 0 ignored** (39 s
+  container, peak 292,270,080 B, oom 0; new court `elapsed_ms=21394`);
+  `./lab/run fmt` `fmt-1798492533` PASS; `./lab/run clippy`
+  `clippy-1798492537` PASS; `./lab/run test` `test-1798492540`
+  **488 passed / 0 failed / 43 ignored** (new ignored test; prior default
+  42 ignored +1; no new default test); `budget`/`footprint` NOT RUN because
+  only tests/docs changed and the gates scan production `src/` (prior D146
+  `budget-1798491965` PASS and `footprint-1798491975` `budget_verdict=yes`
+  remain the production baseline).
+- **Measured real-shell evidence (`omarchy-court-1798492589`, software-headless
+  320x240, signature `pikes-hypr-court`, shell pid 4012/adapter pid 4011):**
+  five settled base layers/usable `0,26,320,214`; widget enabled through shell
+  IPC `ok`, section `left`; hidden baseline geometry at `x=141,y=0,width=0,height=0`,
+  `visible=false,itemVisible=false,itemWidth=0,itemHeight=26`, output hash
+  `0xf0938addaa3cccbe`, bar hash `0x7d0ff02dc3541031` equal to pre-enable bar
+  hash. Window A (`pikesA`/`pikes.alpha`, `omarchy-state id=2`) became visible
+  with slot `141,0,64,26`, `itemWidth=64`, frame hash `0xfca3c8bb3f392355`,
+  bar hash `0xd8bddb66bd8f5755`. Title `pikes-alpha-long` changed width to
+  136 (Δ72), frame hash `0x7bb412779709edaf`, bar hash
+  `0xdb2f467bcda421af`; empty title showed app_id `pikes.alpha` width 99
+  (frame/bar hashes `0x4d3173c6a45e0dd8`/`0x097472a2c1b801d8`); app_id change
+  to `pikes.alpha.app` gave width 128 (Δ29, frame/bar hashes
+  `0xb99fdd05c43c425d`/`0x2126ae257390765d`); restoring long title returned
+  width 136/bar hash `0xdb2f467bcda421af`. Window B (`beta-window-B`/
+  `pikes.beta`, `id=3`) focused via `omarchy-focus-window 3` produced slot
+  `141,0,114,26`, `itemWidth=114`, frame hash `0x7ee078c7c34aefc3`, bar hash
+  `0xc94772209747a3c3` (Δ-22 vs A). Synthetic pointer move to `198,13`
+  produced `pointer_focus=1:8` (notifications overlay layer 3, namespace len
+  21, geometry `-79,0,399,240`) instead of bar `1:2`; middle-click color is
+  `NOT_RUN` with that reason, and authority `omarchy-close-window 3` delivered
+  one xdg close to window B (`window_b_close_count=1`), after which dropping B
+  returned widget width 136/bar hash `0xdb2f467bcda421af` and window A active.
+  Worker SIGKILL while A active recovered epoch 1→2 (worker pid 4010→5313,
+  shell/adapter PIDs unchanged, accepted connections 44→44, active 2/ids
+  `1,33` unchanged, `recover_us=5551`, `detect_us=0`, output hash
+  `0x7bb412779709edaf`, bar hash `0xdb2f467bcda421af`, `diff_pixels=0`,
+  widget `itemWidth=136`, window A present, stale close 0); dropping A hid the
+  widget back to width 0 and baseline hashes. Log clean (fatal warnings 0,
+  `warn_hyprland_instance_signature_unset=0`, `warn_hyprland_ipc_errors=0`,
+  foreign-toplevel/ToplevelManager warning lines 0; expected hyprctl=8,
+  DBus=8, PipeWire=1, network=1, python3=25, inotifywait=1, theme-state=1,
+  Qt ABI=1 remain); shell descendants reaped, adapter/session gone.
+- **Non-claims:** no internal Quickshell protocol-log proof beyond observed
+  widget state/geometry/pixels; bar middle-click ToplevelManager.close path
+  `NOT_RUN` due overlay input-region limitation in the current authority layer
+  hit test; no full shell certification, no menu exercise in this focused
+  court, no `hyprland_toplevel_mapping_manager_v1`/focus-grab/global-shortcut,
+  no `hyprctl`, no DBus/PipeWire/network/audio/tray/PAM/polkit, no physical
+  GPU/DRM/input/seat/login; only software-headless 320x240.

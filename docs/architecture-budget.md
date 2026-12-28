@@ -1327,9 +1327,12 @@ D56/D58/D59/D61/D62/D63/D64/D65/D66/D67/D68/D73/D82/D83/D84/D85/D86/D87/D88/D89/
   accepted connections 45->47 due transient shell connections) are recorded in
   `docs/evidence.md` D144.
 - **Non-claims:** `bar_pointer_click=NOT_RUN` (no deterministic synthetic
-  pointer-coordinate proof); no `hyprctl` binary/commands; no ToplevelManager/
-  foreign-toplevel/`hyprland_toplevel_mapping_v1`/`hyprland_focus_grab_v1`/
-  `hyprland_global_shortcuts_v1` protocols; no `startup-cover.sock` adapter;
+  pointer-coordinate proof); no `hyprctl` binary/commands; no
+  `hyprland_toplevel_mapping_v1`/`hyprland_focus_grab_v1`/
+  `hyprland_global_shortcuts_v1` protocols (at D144; D146 later adds bounded
+  authority `zwlr_foreign_toplevel_manager_v1` v3 with real-shell ActiveWindow
+  court `omarchy-court-1798492589` PASS 4/0, bar middle-click `NOT_RUN`); no
+  `startup-cover.sock` adapter;
   no DBus/PipeWire/NetworkManager/UPower/PAM/polkit/network/audio/tray or
   `python3`/agent collectors; no physical GPU/DRM/input/seat/login;
   software-headless 320x240 only; menu overlay layer/scene/output observed but
@@ -1415,5 +1418,10 @@ D56/D58/D59/D61/D62/D63/D64/D65/D66/D67/D68/D73/D82/D83/D84/D85/D86/D87/D88/D89/
   `budget-1798491965` PASS (a prior `budget-1798491914` run failed only
   statistical perf-court outlier trials; SLOC/binary/RSS checks passed);
   `footprint-1798491975` `budget_verdict=yes`. See `docs/decisions.md` D146
-  and `docs/contracts.md` §56; real unmodified-shell `ToplevelManager` court
-  remains pending (no physical claims).
+  and `docs/contracts.md` §56. Test/docs-only follow-up: real unmodified-shell
+  `ActiveWindow`/`ToplevelManager` court `omarchy-court-1798492589` PASS 4/0
+  (`omarchy_court.rs` test only; no production SLOC/binary change), default
+  `test-1798492540` 488 passed/0 failed/43 ignored (new ignored test; prior 42
+  +1), `fmt-1798492533`/`clippy-1798492537` PASS; bar middle-click `NOT_RUN`
+  because notifications overlay geometry wins layer hit testing; no physical
+  claims; budget/footprint not rerun because production `src/` is unchanged.

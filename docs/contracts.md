@@ -8550,9 +8550,12 @@ accelerated paths.
 - **Explicit non-claims:** `bar_pointer_click=NOT_RUN` (no deterministic
   synthetic pointer-coordinate proof; proof is real adapter dispatch plus
   shell event/pixel rendering); no `hyprctl` binary/commands (`hyprctl` absent
-  in pinned primary image); no `ToplevelManager`/foreign-toplevel/
-  `hyprland_toplevel_mapping_v1`/`hyprland_focus_grab_v1`/
-  `hyprland_global_shortcuts_v1` protocols; no `startup-cover.sock` adapter;
+  in pinned primary image); no `hyprland_toplevel_mapping_v1`/
+  `hyprland_focus_grab_v1`/`hyprland_global_shortcuts_v1` protocols (at D144;
+  D146 later adds bounded authority `zwlr_foreign_toplevel_manager_v1` v3
+  with real-shell `ActiveWindow`/`ToplevelManager` court
+  `omarchy-court-1798492589` PASS 4/0, bar middle-click `NOT_RUN`); no
+  `startup-cover.sock` adapter;
   no DBus/PipeWire/NetworkManager/UPower/PAM/polkit/network/audio/tray or
   `python3`/agent collectors; no physical GPU/DRM/input/seat/login;
   software-headless 320x240 only; menu overlay layer/scene/output observed but
@@ -8717,7 +8720,32 @@ accelerated paths.
   focus/workspace/activate/close/fullscreen/max-min/rectangle, unmap/destroy/
   remap/closed semantics, stale/closed requests, stop/limit/hostile disconnect
   bounds, lock refusal/restore, v1 fullscreen omission and worker epoch handle
-  preservation. A real unmodified Omarchy/Quickshell `ToplevelManager` court
-  is still pending and not claimed; no physical GPU/DRM/input/seat/login
-  claims. Evidence: `test-1798491837` 488 passed/0 failed/42 ignored,
-  `budget-1798491965` PASS, `footprint-1798491975` `budget_verdict=yes`.
+  Real unmodified pinned Omarchy shell 4.6.3 + `pikes-compat-hypr` court
+  `unmodified_omarchy_shell_toplevel_manager_tracks_active_window`
+  (`omarchy-court-1798492589` PASS 4/0, software-headless 320x240) enables the
+  built-in `omarchy.active-window` bar widget through `qs ipc` and observes
+  `Quickshell.Wayland.ToplevelManager` tracking: hidden zero-width baseline
+  (`itemVisible=false`, `itemWidth=0`, bar hash unchanged), window A title
+  (`pikesA` width 64 → `pikes-alpha-long` width 136, Δ72, bar hashes
+  `0xd8bddb66bd8f5755` → `0xdb2f467bcda421af`), empty-title app_id fallback
+  (`pikes.alpha` width 99) and app_id change (`pikes.alpha.app` width 128,
+  Δ29), second window B focus (`beta-window-B` width 114, bar hash
+  `0xc94772209747a3c3`), authority `omarchy-close-window` xdg close with
+  return to window A (width 136, bar hash `0xdb2f467bcda421af`), worker
+  SIGKILL epoch 1→2 preserving widget width/bar hash/window and no stale
+  close (`recover_us=5551`, `diff_pixels=0`), and final hide returning
+  byte-exact baseline (`0xf0938addaa3cccbe`); expected warnings remain, no
+  fatal log, shell/adapter PIDs unchanged. The ActiveWindow middle-click path
+  is `NOT_RUN` in that court because the real shell's full-screen
+  notifications overlay (layer 3, namespace len 21, geometry `-79,0,399,240`)
+  owns pointer focus over the bar (`pointer_focus=1:8`, bar `1:2`) in the
+  current geometry-only layer hit test without `wl_surface` input-region
+  support; close is verified through authority `omarchy-close-window` and the
+  default-suite `tests/foreign_toplevel.rs` fixture. No `parent`, maximize/
+  minimize/geometry/icon claims; no physical GPU/DRM/input/seat/login claims.
+  Evidence: default `test-1798492540` 488 passed/0 failed/43 ignored (new
+  ignored court test; prior 42 +1), focused `shell-1798492456` 1 passed/0
+  failed, full `omarchy-court-1798492589` 4 passed/0 failed, no production
+  source change so `budget`/`footprint` NOT RUN (unchanged D146 measurements
+  `test-1798491837` 488/0/42, `budget-1798491965` PASS,
+  `footprint-1798491975` `budget_verdict=yes`).

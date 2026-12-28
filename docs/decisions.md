@@ -9586,9 +9586,12 @@ integration or model is implemented.
   pointer-coordinate proof; proof is real adapter dispatch plus shell
   event/pixel rendering); no `hyprctl` binary/commands (`hyprctl` absent in
   the pinned primary image; Style/KeyboardLayout/layout scripts/nightlight/
-  remote-session warnings remain); no `ToplevelManager`/foreign-toplevel/
-  `hyprland_toplevel_mapping_v1`/`hyprland_focus_grab_v1`/
-  `hyprland_global_shortcuts_v1` protocols; no `startup-cover.sock` adapter
+  remote-session warnings remain); no `hyprland_toplevel_mapping_v1`/
+  `hyprland_focus_grab_v1`/`hyprland_global_shortcuts_v1` protocols (later
+  D146 adds bounded authority `zwlr_foreign_toplevel_manager_v1` v3 with
+  real-shell `ActiveWindow`/`ToplevelManager` court
+  `omarchy-court-1798492589` PASS 4/0, bar middle-click `NOT_RUN`); no
+  `startup-cover.sock` adapter
   (shell logs bounded QLocalSocket ServerNotFoundError retries); no DBus/
   PipeWire/NetworkManager/UPower/PAM/polkit/network/audio/tray functionality
   and no `python3`/agent collectors; no physical GPU/DRM/input/seat/login;
@@ -9601,9 +9604,12 @@ integration or model is implemented.
   layers with `HYPRLAND_INSTANCE_SIGNATURE` unset and `hyprctl` absent; D144
   sets the signature and launches the external adapter, observing 5 layers
   including the dock and `Quickshell.Hyprland` connected, while still having
-  no `hyprctl` binary/commands or foreign-toplevel/global-shortcut/focus-grab
-  protocols. See `docs/contracts.md` §54 and the `docs/evidence.md` D144
-  record.
+  no `hyprctl` binary/commands or
+  `hyprland_toplevel_mapping_v1`/global-shortcut/focus-grab protocols (D146
+  later adds bounded authority `zwlr_foreign_toplevel_manager_v1` v3 with
+  real-shell `ActiveWindow`/`ToplevelManager` court
+  `omarchy-court-1798492589` PASS 4/0; bar middle-click `NOT_RUN`). See
+  `docs/contracts.md` §54 and the `docs/evidence.md` D144 record.
 
 ## D145 — Client-only CLI presentation: `status`, `wait`, `events --follow/--jsonl` and `watch`
 
@@ -9866,14 +9872,37 @@ integration or model is implemented.
   `budget-1798491965` PASS (first run `budget-1798491914` failed only the
   statistical perf court under noisy outlier trials; all SLOC/binary/RSS
   checks passed there too); `footprint-1798491975` `budget_verdict=yes`.
-- **Non-claims:** default-suite client fixture court only; the real unmodified
-  Omarchy/Quickshell `ToplevelManager` shell court is still pending; no
-  `parent` event, no maximize/minimize state, no floating/geometry/icon/pinned
-  properties, no Hyprland `hyprland_toplevel_mapping_v1` protocol; no physical
-  GPU/DRM/input/seat/login; no authority thread/timer or steady-state work
-  without a manager.
+  Real-shell follow-up (test/docs only, no production source change): `fmt-1798492533`
+  PASS, `clippy-1798492537` PASS, focused `shell-1798492456` 1 passed/0
+  failed, full `omarchy-court-1798492589` 4 passed/0 failed (new ignored
+  court test included; `elapsed_ms=21394`, container peak 292,270,080 B, oom
+  0), default `test-1798492540` **488 passed / 0 failed / 43 ignored** (new
+  ignored test; prior 42 +1); `budget`/`footprint` NOT RUN because only
+  tests/docs changed and the gates scan production `src/`.
+- **Real-shell ToplevelManager evidence (D146 follow-up, test/docs only):**
+  `unmodified_omarchy_shell_toplevel_manager_tracks_active_window` runs the
+  pinned unmodified Omarchy shell 4.6.3 + `pikes-compat-hypr` at
+  software-headless 320x240, enables `omarchy.active-window` through `qs ipc`,
+  and observes `Quickshell.Wayland.ToplevelManager` consumption: hidden
+  zero-width baseline, title changes and empty-title app_id fallback/app_id
+  change via measured widget width and bar-output hashes, second-window focus,
+  authority close xdg event with active-widget return to remaining window,
+  worker SIGKILL epoch 1→2 preserving widget width/bar hash/window with no
+  stale close (`diff_pixels=0`, `recover_us=5551`), and final hide returning
+  byte-exact baseline. Bar middle-click is `NOT_RUN`: the real shell's
+  full-screen notifications overlay (layer 3, namespace len 21, geometry
+  `-79,0,399,240`) owns pointer focus (`1:8`) over bar (`1:2`) in the current
+  geometry-only layer hit test (no `wl_surface` input-region support); close
+  is verified via authority `omarchy-close-window` and default-suite
+  `tests/foreign_toplevel.rs` fixture.
+- **Non-claims:** default-suite client fixture court plus the real unmodified
+  shell `ActiveWindow`/`ToplevelManager` court above (bar middle-click
+  `NOT_RUN`, no full shell certification); no `parent` event, no maximize/
+  minimize state, no floating/geometry/icon/pinned properties, no Hyprland
+  `hyprland_toplevel_mapping_v1` protocol; no physical GPU/DRM/input/seat/login;
+  no authority thread/timer or steady-state work without a manager.
 - **Reverse if:** a request bypasses lock/WM/handle/seat/output validation,
   emits/resurrects a closed handle, grows manager/handle state past the
   documented bounds or allocates/emits in steady state without a manager, or
-  the support is described as verified against the unmodified shell before
-  that court exists.
+  the support is described beyond the measured real-shell court (including
+  claiming bar middle-click or physical/DRM evidence).

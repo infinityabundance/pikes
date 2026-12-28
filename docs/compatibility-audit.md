@@ -5,7 +5,10 @@
 > bounded primary image (`./lab/run shell -- ...`, read-only). It is **source
 > inspection, not live unmodified Omarchy shell execution**. D143/D144 later
 > add bounded live unmodified-shell courts (4 layers; then 5 layers incl dock
-> with the external closed Hyprland IPC adapter) recorded in
+> with the external closed Hyprland IPC adapter) and D146 adds the real-shell
+> `ActiveWindow`/`ToplevelManager` court (`omarchy-court-1798492589` PASS 4/0;
+> bar middle-click `NOT_RUN` due notifications overlay geometry hit-test
+> precedence) recorded in
 > `docs/evidence.md`/`docs/contracts.md`, but full live shell/plugin/config/IPC
 > execution remains **NOT RUN / OPEN**. No source file in the Omarchy fixture
 > was modified. Anything not directly observed in the fixture
@@ -152,10 +155,13 @@ color/CTM logic.
   Quickshell binary binds it, and stock shell reads `Hyprland.toplevels[i].wayland`
   (`shell/plugins/dock/Dock.qml:100`). Standard foreign-toplevel protocols are
   separately required (`ext_foreign_toplevel_list_v1`,
-  `zwlr_foreign_toplevel_manager_v1`), but live unmodified shell execution is
-  needed to confirm whether this private mapping protocol is genuinely
-  required. Kept as a provisional `intentional_exclusion`; a live shell audit
-  must revisit it before release.
+  `zwlr_foreign_toplevel_manager_v1`); D146 implements only bounded
+  `zwlr_foreign_toplevel_manager_v1` v3 and its real unmodified-shell
+  `ActiveWindow`/`ToplevelManager` court (`omarchy-court-1798492589` PASS 4/0)
+  passes at software-headless 320x240, while `ext_foreign_toplevel_list_v1`
+  remains absent; whether this private mapping protocol is genuinely required
+  is still pending live shell verification. Kept as a provisional
+  `intentional_exclusion`; a live shell audit must revisit it before release.
 
 ## 4. Wayland protocol and global dependencies observed in the shell
 
@@ -177,7 +183,12 @@ Observed facts (source + Quickshell binary strings):
   `plugins/agents/Panel.qml:1320`; Quickshell binary binds
   `zwlr_foreign_toplevel_manager_v1`/`ext_foreign_toplevel_handle_v1`.
   `ext_foreign_toplevel_list_v1` and `zwlr_foreign_toplevel_manager_v1` are
-  required; Pikes misses both.
+  required; D146 now implements only the bounded
+  `zwlr_foreign_toplevel_manager_v1` v3 authority global with real-shell
+  `ActiveWindow`/`ToplevelManager` court evidence
+  (`omarchy-court-1798492589` PASS 4/0; bar middle-click `NOT_RUN` due
+  notifications overlay `1:8` geometry winning over bar `1:2`),
+  `ext_foreign_toplevel_list_v1` remains absent.
 - Capture/screencopy: `ScreencopyView` (`restart-cover.qml:48`); Quickshell
   binary binds `zwlr_screencopy_manager_v1`, `ext_image_copy_capture_manager_v1`,
   `ext_output_image_capture_source_manager_v1`, `ext_image_capture_source_v1`.
@@ -421,8 +432,10 @@ Observed facts:
   fullscreen) over typed authority commands; `.socket2.sock` closed events
   (no initial replay). `hyprctl` binary/commands remain absent in the pinned
   primary image; `keyword`/`reload`/`setcursor`/`eval`/`hyprsunset`/arbitrary
-  Lua/shell execution are NOT implemented; no foreign-toplevel/mapping/
-  focus-grab/global-shortcut protocols, no `startup-cover.sock`, no
+  Lua/shell execution are NOT implemented; no Hyprland toplevel mapping/
+  focus-grab/global-shortcut protocols (authority `zwlr_foreign_toplevel_manager_v1`
+  v3 is separate D146 with real-shell ActiveWindow court
+  `omarchy-court-1798492589` PASS 4/0), no `startup-cover.sock`, no
   `omarchy-shell` IPC. Real unmodified shell court `omarchy-court-1798487378`
   observes `Quickshell.Hyprland` connected with 5 settled layers incl dock
   `omarchy-dock` (see `docs/contracts.md` §54, `docs/evidence.md` D144).
@@ -435,12 +448,12 @@ Observed facts:
 | Subsurface composition | No direct shell QML use observed; real toolkits/apps depend on `wl_subcompositor`; Pikes now implements minimal synchronized/desynchronized wl_subsurface with parent-relative below/above stacking (D109/D114/D119) | **IMPLEMENTED minimal subset** — deterministic real-client sync/desync/position/parent-relative stacking/clipping/destroy/role/cycle/limit/worker-recovery probes in `tests/surface_hierarchy.rs` (20/20 incl. below/above opaque parent, pointer hits, recovery, atomic locked child removal) + `./lab/run surface-hierarchy-court`; full unmodified toolkit/shell composition probe and layer-shell subsurface composition remain **OPEN** |
 | xdg popups/window geometry/decorations | Stock apps/toolkits depend on `xdg_popup`, `set_window_geometry`, `xdg-decoration`; reviewer P0/P1 reported app termination/ignored geometry/absent negotiation/grab ownership | **IMPLEMENTED minimal subset (D109–D111, D113, D119, D122)** — real SHM-client deterministic positioner/configure/ack/serial-authorized grab (bounded reusable provenance registry: user pointer/keyboard press only, focus-enter/notification rejected, same hierarchy root-tree target, lock transitions clear, single-use)/dismissal/nested-chain/reposition/parent-retirement, popup keyboard focus with parent leave/held-key restore, shadow/geometry/input/oracle, minimal server-side decoration negotiation always answering `server_side` matching pinned Hyprland 0.57.2 (existing border ring only; tiled/floating draw, fullscreen suppressed; no titlebar/content inset/toolkit; mode errors + xdg-configure ordering documented deviations), border pixel oracle and ignored recovery court; reference verified by `wmprobe` in minimal and pinned Omarchy configs (guest `compat-court-1798412376` + Pikes `compat-court-1798412478`); D133 adds a bounded **real GTK3 3.24.52 + Qt6 6.12.1** fixture court (`tests/real_apps_court.rs`, `./lab/run real-apps-court`, `real-apps-court-1798460759` PASS 10/10, software-headless) covering fixed-size frameless form input, real `GtkMenu` popup capture/pointer/keyboard/dismissal, toolkit clipboard GTK↔Qt, animation, worker recovery, stale target and lock rejection; D134 adds an optional pinned **real unmodified Chromium 159.0.8154.112** layer and bounded court (`tests/browser_court.rs`, `./lab/run browser-court`, `browser-court-1798462657` PASS 9/9, software-headless, fixed 320x240 local file page) covering native `<select>` popup layer capture/keyboard selection, in-page menu, form input, clipboard with pinned wl-clipboard, animation, worker recovery, stale target, lock rejection and redaction; still no Firefox/Electron or general browser suite, no broad desktop-menu/toolkit suite, no SSD titlebar/toolkit; clipboard behavioral row remains OPEN/NOT PROVEN in the differential gate |
 | Global shortcuts | `shell.qml:1886` + `default/omarchy/shortcuts` + Quickshell `_GlobalShortcuts` → `hyprland_global_shortcuts_manager_v1` | **OPEN** — protocol NOT IMPLEMENTED; D143/D144 real unmodified shell courts run with the protocol absent and count expected shell warnings (`warn_global_shortcut_protocol=46` in D144 `omarchy-court-1798487378`, counts may vary); no global-shortcut behavioral pass |
-| Focus grab | `PopupCard.qml:89`, `DockWindow.qml:395` → `hyprland_focus_grab_manager_v1` | **OPEN** — protocol NOT IMPLEMENTED (`ToplevelManager`/foreign-toplevel/`hyprland_focus_grab_v1` absent); D144 real shell dock maps via closed Hyprland IPC `j/clients`/`j/monitors` state, not the focus-grab protocol; dock/popup focus-grab behavior remains unverified/OPEN |
+| Focus grab | `PopupCard.qml:89`, `DockWindow.qml:395` → `hyprland_focus_grab_manager_v1` | **OPEN** — `hyprland_focus_grab_v1` protocol NOT IMPLEMENTED (D146 authority `zwlr_foreign_toplevel_manager_v1` v3 has real-shell `ActiveWindow`/`ToplevelManager` court `omarchy-court-1798492589` PASS 4/0, not focus-grab); D144 real shell dock maps via closed Hyprland IPC `j/clients`/`j/monitors` state, not the focus-grab protocol; dock/popup focus-grab behavior remains unverified/OPEN |
 | Night light | `nightlight/Service.qml:51,60` + `hyprctl hyprsunset`; `hyprsunset` missing in image | **OPEN** — requires renderer/backend color transform probe |
 | Layer-shell stock shell | `PanelWindow` bar/dock/background/overlays/lock; real waybar subset court exists separately | **PARTIAL bring-up / OPEN for full stock shell** — D143 real unmodified shell court observes 4 startup layers + menu overlay `1:10` (`omarchy-court-1798483632` PASS 2/2); D144 with external closed Hyprland IPC adapter observes 5 settled base layers incl dock `omarchy-dock` and notifications panel Overlay plus menu overlay/lock/worker-recovery (`omarchy-court-1798487378` PASS 3/0); real waybar Pikes `layer-court` 2/2 is separate subset evidence; full layer-shell/IME/v5/dock/menu item functionality remains OPEN/not fully exercised |
 | Dwindle layout + gaps/borders + tiled states reference | Pinned Hyprland 0.57.2 + unmodified Omarchy config guest `compat-court-1798386085` (320×240, N=1..5) | **REFERENCE OBSERVED / PIKES D103–D105 IMPLEMENTED (minimal)** — Omarchy config sets `general.layout=dwindle`, `gaps_in=5`, `gaps_out=10`, `border_size=2`, `active_border.colors.1=33ccff`, `inactive_border=595959`, `force_split=2`, `preserve_split=true`; reference geometry N1..5 recorded and Pikes configured via the pinned Lua adapter matched 15/15 compared rows (`dwindle_reference_compare=matched=15 mismatched=0`); reference configure sends tiled edges `5 6 7 8` plus maximized `1`/activated `4`; Pikes v2 clients get `5 6 7 8` + `4` (no `1`; initial `0 0 []`), v1 omit tiled edges. Minimal closed dwindle semantics only: no `force_split`/`smart_split`/`split_bias`/`preserve_split=false`/`use_active_for_splits`/manual resize/layoutmsg/master/scrolling/pseudotile, no decoration/gradient/per-side gaps/rules; limited 320×240 N1..5 probe, no full layout parity claim |
 | Config acceptance | `config/hypr/hyprland.lua` + 4,524-line Lua subset; reference guest minimal Lua config no configerrors | **PARTIAL** — real pinned Lua 5.5.1 external adapter loads the unmodified config (discovery `load_status=ok` 2 probes denied; trusted `trusted_load_status=ok` 4 bounded probes executed; 252 bind calls) and atomically installs 102 validated records (44 native/58 aliases) plus closed style config (`general.layout=dwindle`, `gaps_in=5`, `gaps_out=10`, `border_size=2`, `33ccff`/`595959`); 150 binds/kinds explicitly skipped; configured table replaces defaults, unbound chords pass through; window rules/monitors/autostart/hyprctl/Quickshell/config semantics remain **OPEN** (`lua-adapter-court-1798385730`, `lua-adapter-court-1798353357`, `shell-1798353369`) |
-| Hyprland IPC semantic | `.socket`/`.socket2`, `hyprctl` commands and `omarchy-shell` IPC observed; agent has none of these endpoints | **PARTIAL closed subset via external `pikes-compat-hypr` (D144), gate OPEN** — serves only `.socket.sock` `j/status`/`j/monitors`/`j/workspaces`/`j/clients`, closed dispatch mapping (`o.workspaces.focus`, `hl.dsp.focus` workspace/monitor/window/direction, `hl.dsp.window.set_prop(no_anim)` no-op/move/close/float/fullscreen) and `.socket2.sock` closed events over authority state/typed commands; strict request/signature/interval/socket/queue/log bounds, lock check + authority guard, explicit rejections; real unmodified shell court `omarchy-court-1798487378` observes `Quickshell.Hyprland` connected/5 layers incl dock/workspace/window/lock/recovery; default `tests/hypr_ipc_adapter.rs`. **Gaps/open:** no `hyprctl` binary/commands or general query/dispatch/event set, no `keyword`/`reload`/`setcursor`/`eval`/`hyprsunset`, no Lua/shell execution, no foreign-toplevel/`ToplevelManager`/mapping/focus-grab/global-shortcut protocols, no `startup-cover.sock`, no `omarchy-shell` IPC, no DBus/PipeWire/services, no full shell; Pikes native adapter remains slice-only |
+| Hyprland IPC semantic | `.socket`/`.socket2`, `hyprctl` commands and `omarchy-shell` IPC observed; agent has none of these endpoints | **PARTIAL closed subset via external `pikes-compat-hypr` (D144), gate OPEN** — serves only `.socket.sock` `j/status`/`j/monitors`/`j/workspaces`/`j/clients`, closed dispatch mapping (`o.workspaces.focus`, `hl.dsp.focus` workspace/monitor/window/direction, `hl.dsp.window.set_prop(no_anim)` no-op/move/close/float/fullscreen) and `.socket2.sock` closed events over authority state/typed commands; strict request/signature/interval/socket/queue/log bounds, lock check + authority guard, explicit rejections; real unmodified shell court `omarchy-court-1798487378` observes `Quickshell.Hyprland` connected/5 layers incl dock/workspace/window/lock/recovery; default `tests/hypr_ipc_adapter.rs`. **Gaps/open:** no `hyprctl` binary/commands or general query/dispatch/event set, no `keyword`/`reload`/`setcursor`/`eval`/`hyprsunset`, no Lua/shell execution, no Hyprland toplevel mapping/focus-grab/global-shortcut protocols (authority `zwlr_foreign_toplevel_manager_v1` v3 is separate D146 with real-shell `ActiveWindow`/`ToplevelManager` court `omarchy-court-1798492589` PASS 4/0), no `startup-cover.sock`, no `omarchy-shell` IPC, no DBus/PipeWire/services, no full shell; Pikes native adapter remains slice-only |
 | Fullscreen/focus reference behavior | Pinned Hyprland 0.57.2 guest probe `compat-court-1798353205` (real foot A/B/C; default minimal config vs unmodified pinned Omarchy config loaded read-only, `omarchy_config_ready=1`/empty configerrors) | **REFERENCE OBSERVED / PIKES D96 IMPLEMENTED** — pinned Omarchy config sets `misc:on_focus_under_fullscreen = int: 1 set: true`: explicit focus A from fullscreen B makes A `fullscreen=2` at 0,0 active and B `fullscreen=0` tiled; mapping C behind fullscreen B makes C `fullscreen=2` focused; focusing A transfers fullscreen to A and unfullscreens C. Default minimal Hyprland config sets option int 2 (`set: false`) and only unfullscreens B without transferring fullscreen. Pikes implements option-1 takeover atomically (explicit/window/cycle/directional/API focus, rollback and worker recovery) and D102 also matches the observed mapping-C-while-fullscreen takeover atomically (new regular window fullscreen+focused, prior fullscreen cleared, one layout-intent gen; zero/exhausted usable area never steals), removing the former map-behind no-steal difference; limited probe scope, no full shell/IPC/Xwayland/physical-GPU parity claim |
 
 Executable contract lines live in `lab/compat_behavior_court.sh`
@@ -453,7 +466,9 @@ values must be `verified:<outcome>[:<mechanism>]` in the differential gate.
 - This is a **sparse-fixture source audit**, not live unmodified Omarchy shell,
   plugin, theme, PAM lock or IPC execution. D143/D144 add bounded live
   unmodified-shell courts (4 layers; then 5 layers incl dock with the external
-  closed Hyprland IPC adapter subset) recorded in `docs/evidence.md`, but they
+  closed Hyprland IPC adapter subset) and D146 adds a bounded real-shell
+  `ActiveWindow`/`ToplevelManager` court (`omarchy-court-1798492589` PASS 4/0;
+  bar middle-click `NOT_RUN`) recorded in `docs/evidence.md`, but they
   do not make this audit live execution or a full shell/drop-in claim.
 - `scripts/`, `test/` acceptance suites and full theme assets/fonts/icons are
   not in the sparse fixture paths audited; upstream acceptance tests were not
@@ -471,11 +486,13 @@ values must be `verified:<outcome>[:<mechanism>]` in the differential gate.
 - Per-client minimum protocol versions are provisional floors pending live
   client probes; advertising a version does not prove behavior.
 - `HyprlandWindow` surface extensions / `hyprland_toplevel_mapping_manager_v1`
-  remain pending live shell verification; D144's real-shell court still has no
-  `ToplevelManager`/foreign-toplevel/`hyprland_toplevel_mapping_v1`/
-  `hyprland_focus_grab_v1`/`hyprland_global_shortcuts_v1` protocols (the
-  external adapter serves only closed `.socket.sock`/`.socket2.sock` subset in
-  `docs/contracts.md` §54).
+  remain pending live shell verification; D146's real-shell court
+  `omarchy-court-1798492589` PASS 4/0 covers only bounded authority
+  `zwlr_foreign_toplevel_manager_v1` v3 via `ActiveWindow`/`ToplevelManager`
+  (bar middle-click `NOT_RUN`), while D144's external adapter serves only the
+  closed `.socket.sock`/`.socket2.sock` subset in `docs/contracts.md` §54 and
+  there is still no `hyprland_toplevel_mapping_v1`/`hyprland_focus_grab_v1`/
+  `hyprland_global_shortcuts_v1` protocol.
 - The D82/D90 vertical slice adds a separate external adapter process/binary
   and authority native binding records + a private adapter socket; the
   authority still links no Lua runtime, no `hyprctl`/IPC event socket, no
@@ -620,8 +637,10 @@ values must be `verified:<outcome>[:<mechanism>]` in the differential gate.
   requests/ping/menu/workspace reaction. D144 still has no `hyprctl` binary/
   commands (`hyprctl` absent in pinned primary image; expected warnings
   `hyprctl=8`, global-shortcut=46, DBus=8, PipeWire=1, network=1, `python3`=25,
-  `inotifywait`=1, theme-state=1, Qt ABI=1 may vary), no ToplevelManager/
-  foreign-toplevel/mapping/focus-grab/global-shortcut protocols, no
+  `inotifywait`=1, theme-state=1, Qt ABI=1 may vary), no `hyprland_toplevel_mapping_v1`/
+  mapping/focus-grab/global-shortcut protocols (D146 adds bounded authority
+  `zwlr_foreign_toplevel_manager_v1` v3 with real-shell ActiveWindow court
+  `omarchy-court-1798492589` PASS 4/0, bar middle-click `NOT_RUN`), no
   `startup-cover.sock`, no DBus/PipeWire/services, `bar_pointer_click=NOT_RUN`,
   no physical GPU/DRM/input/seat/login; `tests/hypr_ipc_adapter.rs` tests raw
   Quickshell-style sockets against the real authority/WM/lock fixture (not

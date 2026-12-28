@@ -41,6 +41,7 @@ const PANEL_ZONE: i32 = 24;
 const PANEL_NAMESPACE_LEN: usize = 19; // "pikes-omarchy-slice"
 const ANCHOR_TOP_SIDES: u32 = 1 | 4 | 8;
 const BTN_LEFT: u32 = 272;
+const BTN_MIDDLE: u32 = 274;
 
 const KEY_A: u32 = 30;
 const KEY_B: u32 = 48;
@@ -5586,4 +5587,958 @@ fn unmodified_omarchy_shell_consumes_external_hyprland_ipc_adapter() {
     copy_artifact_log("hypr-ipc-qs.err", &shell.log_path);
     copy_artifact_log("hypr-ipc-adapter.log", &adapter.log_path);
     copy_artifact_log("hypr-ipc-adapter.err", &adapter.proc.out_path);
+}
+
+// ---------------------------------------------------------------------------
+// Unmodified Omarchy shell ToplevelManager (ActiveWindow) court
+// ---------------------------------------------------------------------------
+
+const ACTIVE_WINDOW_ID: &str = "omarchy.active-window";
+// The real shell lays the ActiveWindow widget out in the left section after
+// menu/workspaces, so its slot can extend past the 320px bar edge. Keep these
+// labels short and visibly distinct near their start so the clipped on-screen
+// text and pixel hashes actually change with the ToplevelManager state.
+const ACTIVE_TITLE_A: &str = "pikesA";
+const ACTIVE_TITLE_A_LONG: &str = "pikes-alpha-long";
+const ACTIVE_APP_A: &str = "pikes.alpha";
+const ACTIVE_APP_A_LONG: &str = "pikes.alpha.app";
+const ACTIVE_TITLE_B: &str = "beta-window-B";
+const ACTIVE_APP_B: &str = "pikes.beta";
+const ACTIVE_WIN_A_COL: [u8; 4] = [0x30, 0x60, 0x90, 0xFF];
+const ACTIVE_WIN_B_COL: [u8; 4] = [0x90, 0x60, 0x30, 0xFF];
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ActiveWindowGeometry {
+    id: String,
+    section: String,
+    x: i64,
+    y: i64,
+    width: i64,
+    height: i64,
+    visible: bool,
+    item_visible: bool,
+    item_width: i64,
+    item_height: i64,
+}
+
+impl ActiveWindowGeometry {
+    fn center(&self) -> (i64, i64) {
+        (self.x + self.width / 2, self.y + self.height / 2)
+    }
+}
+
+fn active_window_geometry(reply_stdout: &str) -> Option<ActiveWindowGeometry> {
+    let value = pikes::core::control::parse_json(reply_stdout, 64 * 1024)
+        .unwrap_or_else(|e| panic!("parse debugBarGeometry JSON: {e}; stdout={reply_stdout:?}"));
+    let entries = value
+        .as_array()
+        .unwrap_or_else(|| panic!("debugBarGeometry must be a JSON array: {reply_stdout:?}"));
+    for entry in entries {
+        if entry.field("id").and_then(JsonValue::as_str) != Some(ACTIVE_WINDOW_ID) {
+            continue;
+        }
+        let int = |name: &str| {
+            entry
+                .field(name)
+                .and_then(JsonValue::as_i64)
+                .unwrap_or_else(|| {
+                    panic!("debugBarGeometry active-window missing {name}: {entry:?}")
+                })
+        };
+        let flag = |name: &str| {
+            entry
+                .field(name)
+                .and_then(JsonValue::as_bool)
+                .unwrap_or_else(|| {
+                    panic!("debugBarGeometry active-window missing {name}: {entry:?}")
+                })
+        };
+        return Some(ActiveWindowGeometry {
+            id: ACTIVE_WINDOW_ID.to_string(),
+            section: entry
+                .field("section")
+                .and_then(JsonValue::as_str)
+                .unwrap_or("")
+                .to_string(),
+            x: int("x"),
+            y: int("y"),
+            width: int("width"),
+            height: int("height"),
+            visible: flag("visible"),
+            item_visible: flag("itemVisible"),
+            item_width: int("itemWidth"),
+            item_height: int("itemHeight"),
+        });
+    }
+    None
+}
+
+fn wait_active_window_widget<F: FnMut(&ActiveWindowGeometry) -> bool>(
+    ctx: &RealShellCtx,
+    shell: &mut AppProc,
+    mut pred: F,
+    what: &str,
+) -> ActiveWindowGeometry {
+    let deadline = Instant::now() + STEP_BOUND;
+    let mut last: Option<ActiveWindowGeometry> = None;
+    let mut stable_since = Instant::now();
+    loop {
+        shell.assert_alive(what);
+        let reply = qs_ipc_ok(ctx, &["shell", "debugBarGeometry"], what);
+        let current = active_window_geometry(&reply.stdout);
+        if let Some(geometry) = current.as_ref() {
+            if pred(geometry) {
+                if last.as_ref() == Some(geometry)
+                    && stable_since.elapsed() >= Duration::from_millis(250)
+                {
+                    return geometry.clone();
+                }
+                if last.as_ref() != Some(geometry) {
+                    last = Some(geometry.clone());
+                    stable_since = Instant::now();
+                }
+            } else {
+                last = None;
+                stable_since = Instant::now();
+            }
+        } else {
+            last = None;
+            stable_since = Instant::now();
+        }
+        if Instant::now() >= deadline {
+            panic!(
+                "timeout waiting for active-window widget {what}; geometry={:?}",
+                reply.stdout.trim()
+            );
+        }
+        thread::sleep(Duration::from_millis(30));
+    }
+}
+
+#[ignore = "run via ./lab/run omarchy-court (requires quickshell 0.3.2, the pinned unmodified Omarchy shell tree and the pikes-compat-hypr binary in the lab image)"]
+#[test]
+fn unmodified_omarchy_shell_toplevel_manager_tracks_active_window() {
+    let started = Instant::now();
+    let quickshell_version = quickshell_version_string();
+    assert!(
+        Path::new(REAL_SHELL_QML).exists(),
+        "pinned unmodified Omarchy shell QML missing: {REAL_SHELL_QML}"
+    );
+    let theme_path = Path::new(THEME_PATH);
+    assert!(
+        theme_path.exists(),
+        "pinned Omarchy theme file missing: {THEME_PATH}"
+    );
+    let empty = expected_empty_output();
+
+    let mut sess = SessionProc::launch_wm_with_theme(theme_path);
+    sess.wait_epoch_running(1, T);
+
+    let mut adapter = HyprAdapterProc::spawn(&sess, HYPR_SIGNATURE);
+    let adapter_pid = adapter.proc.pid;
+    assert_eq!(adapter.request("j/status"), HYPR_STATUS_JSON);
+
+    let (mut shell, ctx) = spawn_real_omarchy_shell_with_signature(&sess, Some(HYPR_SIGNATURE));
+    let (initial_status, initial_layout) =
+        wait_real_shell_base_hypr(&sess, &mut shell, 5, STEP_BOUND);
+    shell.assert_alive("initial unmodified Omarchy shell for ToplevelManager");
+    let shell_pid = shell.pid;
+    let initial_accepted = initial_status["accepted_connections"].clone();
+    let initial_active = initial_status["active_connections"].clone();
+    let initial_ids = initial_status["active_connection_ids"].clone();
+    assert_eq!(initial_active, "1");
+    assert_eq!(initial_ids, "1");
+    assert_eq!(
+        parse_usable_area(&initial_status).unwrap(),
+        REAL_SHELL_USABLE_AREA
+    );
+    let base_info = assert_base_layers_with_ipc(&initial_layout, "ToplevelManager shell base");
+    let bar_key = base_info.bar.key();
+    let base_layout_len = initial_layout.len();
+
+    align_away_from_minute_rollover();
+    let (_, pre_enable_pixels) = wait_stable_output_with_header(
+        &sess,
+        1,
+        STEP_BOUND,
+        |pixels| render_with_bar_ok(pixels, &empty),
+        "pre-enable real-shell render for ToplevelManager",
+    );
+    let pre_enable_stats = real_shell_pixel_stats(&pre_enable_pixels);
+    assert_real_shell_render(
+        &pre_enable_pixels,
+        &empty,
+        &pre_enable_stats,
+        true,
+        "pre-enable shell render for ToplevelManager",
+    );
+
+    // Enable the built-in ActiveWindow bar widget through the unmodified
+    // shell's own IPC; it is not in the default bar layout.
+    let enable_reply = qs_ipc_ok(
+        &ctx,
+        &[
+            "shell",
+            "enablePlugin",
+            ACTIVE_WINDOW_ID,
+            "{\"section\":\"left\"}",
+        ],
+        "enable omarchy.active-window",
+    );
+    assert_eq!(
+        enable_reply.stdout.trim(),
+        "ok",
+        "enablePlugin omarchy.active-window output"
+    );
+    let hidden = wait_active_window_widget(
+        &ctx,
+        &mut shell,
+        |g| !g.item_visible && g.item_width == 0 && !g.visible && g.width == 0,
+        "hidden active-window widget with no mapped window",
+    );
+    let enabled_status = wait_quiet(&sess, "quiet after enabling active-window widget");
+    assert_eq!(
+        parse_layer_layout(&enabled_status).unwrap(),
+        initial_layout,
+        "enabling hidden active-window widget must not change base layers"
+    );
+    assert_eq!(
+        parse_usable_area(&enabled_status).unwrap(),
+        REAL_SHELL_USABLE_AREA,
+        "enabling hidden active-window widget must not change usable area"
+    );
+    let (_, baseline_pixels) = wait_stable_output_with_header(
+        &sess,
+        1,
+        STEP_BOUND,
+        |pixels| render_with_bar_ok(pixels, &empty),
+        "baseline real-shell render after enabling hidden active-window",
+    );
+    let baseline_stats = real_shell_pixel_stats(&baseline_pixels);
+    assert_eq!(
+        baseline_stats.bar_band_hash, pre_enable_stats.bar_band_hash,
+        "hidden active-window widget baseline bar band hash"
+    );
+    let baseline_geometry_text = format!("{hidden:?}");
+
+    // First real window maps; ActiveWindow becomes visible with its title.
+    let mut client_a =
+        WmFixtureClient::connect(&sess.socket_path, false).expect("connect window A fixture");
+    client_a.set_title(ACTIVE_TITLE_A);
+    client_a.set_app_id(ACTIVE_APP_A);
+    client_a
+        .commit_solid(ACTIVE_WIN_A_COL, OUTPUT_WIDTH, 240, T)
+        .expect("commit window A fixture");
+    let (_, win_a_layout) = wait_wm(
+        &sess,
+        |entries| {
+            entries.len() == 1
+                && entries[0].visible
+                && entries[0].focused
+                && entries[0].workspace == 1
+        },
+        "one visible focused window A with active-window widget",
+    );
+    assert_eq!((win_a_layout[0].x, win_a_layout[0].y), (0, 26));
+    assert_eq!(
+        (win_a_layout[0].tile_w, win_a_layout[0].tile_h),
+        (OUTPUT_WIDTH, 214)
+    );
+    let (state_a, windows_a) = wait_court_windows(
+        &sess,
+        |windows| windows.len() == 1 && windows[0].visible && windows[0].workspace == 1,
+        "omarchy-state reports window A",
+    );
+    let win_a_id = windows_a[0].id;
+    let win_a_key = windows_a[0].key.clone();
+    assert!(win_a_id > 0, "window A id in omarchy-state: {state_a}");
+    assert_eq!(win_a_layout[0].key(), win_a_key);
+    let geom_a = wait_active_window_widget(
+        &ctx,
+        &mut shell,
+        |g| g.item_visible && g.item_width > 0 && g.visible && g.width > 0,
+        "active-window widget showing window A title",
+    );
+    assert_eq!(geom_a.id, ACTIVE_WINDOW_ID);
+    assert!(
+        geom_a.x >= 0 && geom_a.x < OUTPUT_WIDTH as i64 && geom_a.y >= 0,
+        "window A active-window slot geometry out of bar bounds: {geom_a:?}"
+    );
+    assert!(
+        geom_a.y + geom_a.height <= REAL_SHELL_BAR_HEIGHT as i64,
+        "window A active-window slot geometry out of bar bounds: {geom_a:?}"
+    );
+    let (_, pixels_a) = wait_stable_output_with_header(
+        &sess,
+        1,
+        STEP_BOUND,
+        |pixels| {
+            let stats = real_shell_pixel_stats(pixels);
+            stats.bar_band_hash != baseline_stats.bar_band_hash
+                && render_with_bar_ok(pixels, &empty)
+        },
+        "bar renders active window A title",
+    );
+    let stats_a = real_shell_pixel_stats(&pixels_a);
+    assert_real_shell_render(
+        &pixels_a,
+        &empty,
+        &stats_a,
+        true,
+        "active window A shell render",
+    );
+    assert_ne!(stats_a.bar_band_hash, baseline_stats.bar_band_hash);
+    assert_ne!(stats_a.hash, baseline_stats.hash);
+    let geom_a = wait_active_window_widget(
+        &ctx,
+        &mut shell,
+        |g| g == &geom_a,
+        "settled active-window widget for window A title",
+    );
+
+    // Title update propagates through the real shell's ToplevelManager.
+    client_a.set_title(ACTIVE_TITLE_A_LONG);
+    let geom_a_long = wait_active_window_widget(
+        &ctx,
+        &mut shell,
+        |g| g.item_visible && g.item_width > geom_a.item_width,
+        "active-window widget width after longer title A",
+    );
+    let (_, pixels_a_long) = wait_stable_output_with_header(
+        &sess,
+        1,
+        STEP_BOUND,
+        |pixels| {
+            let stats = real_shell_pixel_stats(pixels);
+            stats.bar_band_hash != stats_a.bar_band_hash && render_with_bar_ok(pixels, &empty)
+        },
+        "bar renders longer title A",
+    );
+    let stats_a_long = real_shell_pixel_stats(&pixels_a_long);
+    assert_real_shell_render(
+        &pixels_a_long,
+        &empty,
+        &stats_a_long,
+        true,
+        "longer title A shell render",
+    );
+    assert_ne!(stats_a_long.bar_band_hash, stats_a.bar_band_hash);
+    let geom_a_long = wait_active_window_widget(
+        &ctx,
+        &mut shell,
+        |g| g == &geom_a_long,
+        "settled active-window widget for longer title A",
+    );
+
+    // Empty title falls back to app_id, and app_id changes update the widget.
+    client_a.set_title("");
+    let geom_a_app = wait_active_window_widget(
+        &ctx,
+        &mut shell,
+        |g| {
+            g.item_visible
+                && g.item_width > 0
+                && g.item_width != geom_a_long.item_width
+                && g.width > 0
+        },
+        "active-window widget empty-title app_id fallback",
+    );
+    let (_, pixels_a_app) = wait_stable_output_with_header(
+        &sess,
+        1,
+        STEP_BOUND,
+        |pixels| {
+            let stats = real_shell_pixel_stats(pixels);
+            stats.bar_band_hash != stats_a_long.bar_band_hash && render_with_bar_ok(pixels, &empty)
+        },
+        "bar renders empty-title app_id fallback",
+    );
+    let stats_a_app = real_shell_pixel_stats(&pixels_a_app);
+    assert_ne!(stats_a_app.bar_band_hash, stats_a_long.bar_band_hash);
+    let geom_a_app = wait_active_window_widget(
+        &ctx,
+        &mut shell,
+        |g| g == &geom_a_app,
+        "settled active-window widget for app_id fallback",
+    );
+    client_a.set_app_id(ACTIVE_APP_A_LONG);
+    let geom_app_long = wait_active_window_widget(
+        &ctx,
+        &mut shell,
+        |g| g.item_visible && g.item_width != geom_a_app.item_width && g.item_width > 0,
+        "active-window widget width after app_id change",
+    );
+    let (_, pixels_app_long) = wait_stable_output_with_header(
+        &sess,
+        1,
+        STEP_BOUND,
+        |pixels| {
+            let stats = real_shell_pixel_stats(pixels);
+            stats.bar_band_hash != stats_a_app.bar_band_hash && render_with_bar_ok(pixels, &empty)
+        },
+        "bar renders changed app_id fallback",
+    );
+    let stats_app_long = real_shell_pixel_stats(&pixels_app_long);
+    assert_ne!(stats_app_long.bar_band_hash, stats_a_app.bar_band_hash);
+    let geom_app_long = wait_active_window_widget(
+        &ctx,
+        &mut shell,
+        |g| g == &geom_app_long,
+        "settled active-window widget for changed app_id",
+    );
+
+    // Restore the non-empty title A for the remaining checks; the displayed
+    // width and bar hash return to the previously measured long-title values.
+    client_a.set_title(ACTIVE_TITLE_A_LONG);
+    let geom_a_restored = wait_active_window_widget(
+        &ctx,
+        &mut shell,
+        |g| g.item_visible && g.item_width == geom_a_long.item_width,
+        "active-window widget restored title A width",
+    );
+    let (_, pixels_a_restored) = wait_stable_output_with_header(
+        &sess,
+        1,
+        STEP_BOUND,
+        |pixels| {
+            let stats = real_shell_pixel_stats(pixels);
+            stats.bar_band_hash == stats_a_long.bar_band_hash && render_with_bar_ok(pixels, &empty)
+        },
+        "bar returns to restored title A",
+    );
+    let stats_a_restored = real_shell_pixel_stats(&pixels_a_restored);
+    assert_eq!(stats_a_restored.bar_band_hash, stats_a_long.bar_band_hash);
+    let geom_a_restored = wait_active_window_widget(
+        &ctx,
+        &mut shell,
+        |g| g == &geom_a_restored,
+        "settled active-window widget for restored title A",
+    );
+    assert_eq!(geom_a_restored.item_width, geom_a_long.item_width);
+
+    // Second real window maps and is focused; ActiveWindow shows title B.
+    let mut client_b =
+        WmFixtureClient::connect(&sess.socket_path, false).expect("connect window B fixture");
+    client_b.set_title(ACTIVE_TITLE_B);
+    client_b.set_app_id(ACTIVE_APP_B);
+    client_b
+        .commit_solid(ACTIVE_WIN_B_COL, OUTPUT_WIDTH, 240, T)
+        .expect("commit window B fixture");
+    let (_, windows_ab) = wait_court_windows(
+        &sess,
+        |windows| {
+            windows.len() == 2
+                && windows.iter().all(|w| w.visible && w.workspace == 1)
+                && windows.iter().any(|w| w.id == win_a_id)
+                && windows.iter().filter(|w| w.focused).count() == 1
+        },
+        "omarchy-state reports windows A and B",
+    );
+    let win_b = windows_ab
+        .iter()
+        .find(|w| w.id != win_a_id)
+        .expect("second window in omarchy-state");
+    let win_b_id = win_b.id;
+    let win_b_key = win_b.key.clone();
+    assert!(win_b_id > 0 && win_b_id != win_a_id);
+    let focus_b = ctl_ok(&sess, &format!("omarchy-focus-window {win_b_id}"));
+    assert_eq!(focus_b.trim(), format!("ok wm-focus-window {win_b_id}"));
+    wait_court_windows(
+        &sess,
+        |windows| {
+            windows.len() == 2
+                && windows
+                    .iter()
+                    .any(|w| w.id == win_b_id && w.focused && w.visible)
+                && windows.iter().filter(|w| w.focused).count() == 1
+        },
+        "window B focused in omarchy-state",
+    );
+    wait_wm(
+        &sess,
+        |entries| {
+            entries.len() == 2
+                && entries
+                    .iter()
+                    .find(|e| e.focused)
+                    .is_some_and(|e| e.key() == win_b_key)
+        },
+        "window B focused in wm layout",
+    );
+    let geom_b = wait_active_window_widget(
+        &ctx,
+        &mut shell,
+        |g| {
+            g.item_visible
+                && g.item_width > 0
+                && g.item_width != geom_a_restored.item_width
+                && g.visible
+                && g.width > 0
+        },
+        "active-window widget showing focused window B title",
+    );
+    assert_eq!(geom_b.id, ACTIVE_WINDOW_ID);
+    let (_, pixels_b) = wait_stable_output_with_header(
+        &sess,
+        1,
+        STEP_BOUND,
+        |pixels| {
+            let stats = real_shell_pixel_stats(pixels);
+            stats.bar_band_hash != stats_a_restored.bar_band_hash
+                && render_with_bar_ok(pixels, &empty)
+        },
+        "bar renders active window B title",
+    );
+    let stats_b = real_shell_pixel_stats(&pixels_b);
+    assert_real_shell_render(
+        &pixels_b,
+        &empty,
+        &stats_b,
+        true,
+        "active window B shell render",
+    );
+    assert_ne!(stats_b.bar_band_hash, stats_a_restored.bar_band_hash);
+    assert_ne!(geom_b.item_width, geom_a_restored.item_width);
+    let geom_b = wait_active_window_widget(
+        &ctx,
+        &mut shell,
+        |g| g == &geom_b,
+        "settled active-window widget for window B",
+    );
+
+    // Attempt a real middle click on the visible ActiveWindow widget. The
+    // shell's full-screen notifications overlay (layer=3, namespace len 21,
+    // geometry -79,0,399,240) wins this authority's layer hit test because the
+    // current layer shelf hit-tests surface geometry and does not apply
+    // wl_surface input regions. Diagnose that honestly rather than forcing a
+    // bar pointer claim; if a future layout/input mapping lets the bar win,
+    // exercise the shell's ToplevelManager.close() click path directly.
+    let (click_x, click_y) = geom_b.center();
+    assert!(
+        click_x > 0 && click_x < OUTPUT_WIDTH as i64,
+        "active-window click x={click_x} geometry={geom_b:?}"
+    );
+    assert!(
+        click_y >= 0 && click_y < REAL_SHELL_BAR_HEIGHT as i64,
+        "active-window click y={click_y} geometry={geom_b:?}"
+    );
+    ctl_ok(
+        &sess,
+        &format!("synthetic-pointer-move {click_x} {click_y}"),
+    );
+    let pointer_status = sess.wait_status(
+        |s| s.get("pointer_focus").is_some_and(|f| f != "-"),
+        T,
+        "pointer focus after synthetic move onto active-window widget",
+    );
+    let pointer_focus = pointer_status["pointer_focus"].clone();
+    let (close_click_status, close_via, window_b_close_count) = if pointer_focus == bar_key {
+        ctl_ok(
+            &sess,
+            &format!("synthetic-pointer-button {BTN_MIDDLE} pressed"),
+        );
+        ctl_ok(
+            &sess,
+            &format!("synthetic-pointer-button {BTN_MIDDLE} released"),
+        );
+        client_b
+            .wait_close(T)
+            .expect("window B receives xdg_toplevel.close from ActiveWindow middle click");
+        (
+            "PASS",
+            "shell-toplevelmanager-middle-click",
+            client_b.close_count(),
+        )
+    } else {
+        assert_eq!(
+            pointer_focus,
+            base_info.panel.key(),
+            "expected the topmost notifications overlay layer to own pointer focus over the bar; bar_key={bar_key} geom_b={geom_b:?}"
+        );
+        let close_reply = ctl_ok(&sess, &format!("omarchy-close-window {win_b_id}"));
+        assert_eq!(close_reply.trim(), format!("ok wm-close-window {win_b_id}"));
+        client_b
+            .wait_close(T)
+            .expect("window B receives xdg_toplevel.close via authority close command");
+        (
+            "NOT_RUN",
+            "authority-omarchy-close-window",
+            client_b.close_count(),
+        )
+    };
+    assert_eq!(window_b_close_count, 1, "window B close count");
+    let close_click_note = if close_click_status == "PASS" {
+        "shell ActiveWindow middle click".to_string()
+    } else {
+        format!(
+            "bar pointer blocked by full-screen notifications overlay layer=3 namespace_len=21 geometry=-79,0,399,240; pointer_focus panel key {} beats bar key {}; authority layer hit test does not apply wl_surface input region; close verified via authority omarchy-close-window and default-suite foreign_toplevel court",
+            base_info.panel.key(),
+            bar_key
+        )
+    };
+
+    // Drop the closed target: the remaining window A becomes active again.
+    drop(client_b);
+    wait_court_windows(
+        &sess,
+        |windows| {
+            windows.len() == 1
+                && windows[0].id == win_a_id
+                && windows[0].focused
+                && windows[0].visible
+        },
+        "remaining window A focused after closing B",
+    );
+    let geom_remaining = wait_active_window_widget(
+        &ctx,
+        &mut shell,
+        |g| g.item_visible && g.item_width == geom_a_restored.item_width,
+        "active-window widget returns to window A title after closing B",
+    );
+    let (_, pixels_remaining) = wait_stable_output_with_header(
+        &sess,
+        1,
+        STEP_BOUND,
+        |pixels| {
+            let stats = real_shell_pixel_stats(pixels);
+            stats.bar_band_hash == stats_a_restored.bar_band_hash
+                && render_with_bar_ok(pixels, &empty)
+        },
+        "bar returns to window A after closing B",
+    );
+    let stats_remaining = real_shell_pixel_stats(&pixels_remaining);
+    assert_eq!(
+        stats_remaining.bar_band_hash,
+        stats_a_restored.bar_band_hash
+    );
+    let geom_remaining = wait_active_window_widget(
+        &ctx,
+        &mut shell,
+        |g| g == &geom_remaining,
+        "settled active-window widget for remaining window A",
+    );
+    assert_eq!(geom_remaining.item_width, geom_a_restored.item_width);
+    shell.assert_alive("after active-window close click");
+    adapter.assert_alive("after active-window close click");
+
+    // Kill the presentation worker while window A remains active. Foreign
+    // toplevel handles and the shell connection survive the worker epoch.
+    let pre_status = wait_quiet(&sess, "pre toplevel worker kill quiet");
+    let pre_epoch: u64 = pre_status["epoch"].parse().expect("pre-kill epoch");
+    let pre_worker: u32 = pre_status["worker_pid"]
+        .parse()
+        .expect("pre-kill worker pid");
+    let pre_accepted = pre_status["accepted_connections"].clone();
+    let pre_active = pre_status["active_connections"].clone();
+    let pre_ids = pre_status["active_connection_ids"].clone();
+    let pre_layout = parse_layer_layout(&pre_status).expect("pre-kill layer_layout");
+    assert_eq!(pre_layout.len(), base_layout_len);
+    let pre_scene = real_scene_layers(&sess);
+    let (pre_hdr, pre_pixels) = wait_stable_output_with_header(
+        &sess,
+        1,
+        STEP_BOUND,
+        |pixels| {
+            let stats = real_shell_pixel_stats(pixels);
+            stats.bar_band_hash == stats_a_restored.bar_band_hash
+                && render_with_bar_ok(pixels, &empty)
+        },
+        "pre-kill active window A output",
+    );
+    assert_eq!(pre_hdr.epoch, pre_epoch);
+    let pre_stats = real_shell_pixel_stats(&pre_pixels);
+    let pre_commits = pre_status["commits"].clone();
+    let pre_scene_gen = pre_status["scene_generation"].clone();
+
+    sess.kill_worker(Signal::KILL);
+    let epoch1 = pre_epoch + 1;
+    let recovered_status = wait_real_shell_recovered(
+        &sess,
+        &mut shell,
+        &pre_layout,
+        &pre_scene,
+        epoch1,
+        pre_worker,
+        STEP_BOUND,
+    );
+    assert_eq!(recovered_status["epoch"], epoch1.to_string());
+    let recovered_worker: u32 = recovered_status["worker_pid"]
+        .parse()
+        .expect("recovered worker pid");
+    assert_ne!(recovered_worker, pre_worker);
+    assert_eq!(
+        recovered_status["accepted_connections"], pre_accepted,
+        "accepted_connections must not change across worker recovery"
+    );
+    assert_eq!(recovered_status["active_connections"], pre_active);
+    assert_eq!(recovered_status["active_connection_ids"], pre_ids);
+    assert_eq!(
+        parse_usable_area(&recovered_status).unwrap(),
+        REAL_SHELL_USABLE_AREA
+    );
+    assert_eq!(shell.pid, shell_pid);
+    shell.assert_alive("post worker recovery with active window");
+    adapter.assert_alive("post worker recovery with active window");
+    let (rec_hdr, rec_pixels) = wait_stable_output_with_header(
+        &sess,
+        epoch1,
+        STEP_BOUND,
+        |pixels| {
+            let stats = real_shell_pixel_stats(pixels);
+            stats.bar_band_hash == pre_stats.bar_band_hash && render_with_bar_ok(pixels, &empty)
+        },
+        "recovered active window A output",
+    );
+    assert!(rec_hdr.epoch >= epoch1);
+    assert_eq!(rec_hdr.pid, recovered_worker);
+    let rec_stats = real_shell_pixel_stats(&rec_pixels);
+    assert_eq!(
+        rec_stats.bar_band_hash, pre_stats.bar_band_hash,
+        "active-window bar band hash across worker recovery"
+    );
+    let geom_recovered = wait_active_window_widget(
+        &ctx,
+        &mut shell,
+        |g| g.item_visible && g.item_width == geom_a_restored.item_width,
+        "active-window widget survives worker recovery",
+    );
+    assert_eq!(geom_recovered.item_width, geom_a_restored.item_width);
+    assert_eq!(geom_recovered, geom_remaining);
+    let (_, windows_recovered) = wait_court_windows(
+        &sess,
+        |windows| {
+            windows.len() == 1
+                && windows[0].id == win_a_id
+                && windows[0].focused
+                && windows[0].visible
+        },
+        "window A still present and focused after worker recovery",
+    );
+    assert_eq!(windows_recovered[0].id, win_a_id);
+    client_a
+        .pump(Duration::from_millis(150))
+        .expect("pump window A after worker recovery");
+    assert_eq!(
+        client_a.close_count(),
+        0,
+        "no stale close to surviving window across worker recovery"
+    );
+    let detect_us: u64 = recovered_status["last_detect_us"].parse().unwrap_or(0);
+    let recover_us: u64 = recovered_status["last_recover_us"].parse().unwrap_or(0);
+    let pixels_equal = rec_pixels == pre_pixels;
+    let commits_changed = recovered_status["commits"] != pre_commits;
+    let scene_gen_changed = recovered_status["scene_generation"] != pre_scene_gen;
+    let diff_pixels = pre_pixels
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(rec_pixels.as_chunks::<4>().0.iter())
+        .filter(|(before, after)| before != after)
+        .count();
+    if !pixels_equal {
+        assert!(
+            commits_changed || scene_gen_changed,
+            "recovered active-window pixels differ from pre-kill (pre_hash={:#018x}, recovered_hash={:#018x}, diff_pixels={diff_pixels}) with no client commit and identical layer/scene state",
+            pre_stats.hash,
+            rec_stats.hash
+        );
+    }
+
+    // Drop the final window: ActiveWindow hides with zero width again.
+    drop(client_a);
+    wait_court_windows(
+        &sess,
+        |windows| windows.is_empty(),
+        "omarchy-state empty after dropping final window",
+    );
+    let final_hidden = wait_active_window_widget(
+        &ctx,
+        &mut shell,
+        |g| !g.item_visible && g.item_width == 0 && !g.visible && g.width == 0,
+        "active-window widget hides with no windows",
+    );
+    let (_, final_pixels) = wait_stable_output_with_header(
+        &sess,
+        epoch1,
+        STEP_BOUND,
+        |pixels| {
+            let stats = real_shell_pixel_stats(pixels);
+            stats.bar_band_hash == baseline_stats.bar_band_hash
+                && render_with_bar_ok(pixels, &empty)
+        },
+        "final hidden active-window output returns to baseline",
+    );
+    let final_stats = real_shell_pixel_stats(&final_pixels);
+    assert_eq!(final_stats.bar_band_hash, baseline_stats.bar_band_hash);
+    assert_eq!(final_hidden.item_width, 0);
+    shell.assert_alive("final active-window shell");
+    adapter.assert_alive("final active-window adapter");
+
+    let log_summary = real_shell_log_summary(
+        &shell,
+        "real unmodified Omarchy shell ToplevelManager court",
+    );
+    let mut full_log = fs::read_to_string(&shell.log_path).unwrap_or_default();
+    if !full_log.ends_with('\n') {
+        full_log.push('\n');
+    }
+    full_log.push_str(&fs::read_to_string(&shell.out_path).unwrap_or_default());
+    let lower_log = full_log.to_ascii_lowercase();
+    assert_eq!(
+        log_summary.hyprland_unset, 0,
+        "HYPRLAND_INSTANCE_SIGNATURE must be set for the unmodified shell"
+    );
+    assert_eq!(
+        log_summary.hyprland_ipc_errors, 0,
+        "Quickshell.Hyprland IPC requests must not error with the adapter serving sockets; log={full_log}"
+    );
+    assert_eq!(log_summary.hyprland_missing(), 0);
+    assert!(
+        !lower_log.contains("unable to find hyprland socket"),
+        "shell log must not report a missing hyprland socket; log={full_log}"
+    );
+    let foreign_toplevel_warnings = log_line_count(
+        &full_log,
+        &[
+            "foreign-toplevel",
+            "foreign_toplevel",
+            "toplevelmanager",
+            "toplevel manager",
+        ],
+    );
+
+    // Clean teardown.
+    let shell_descendants = all_descendants(shell.pid);
+    let descendant_count = shell_descendants.len();
+    let last_worker = sess.worker_pid();
+    shell.terminate();
+    wait_proc_gone(shell.pid, STEP_BOUND).expect("unmodified Omarchy shell reaped");
+    for pid in &shell_descendants {
+        if proc_alive(*pid) {
+            let _ = kill_process(Pid::from_raw(*pid as i32).expect("pid"), Signal::KILL);
+        }
+        wait_proc_gone(*pid, STEP_BOUND).expect("real shell descendant reaped");
+    }
+    adapter.terminate();
+    wait_proc_gone(adapter_pid, STEP_BOUND).expect("compat-hypr adapter reaped");
+    sess.quit();
+    wait_proc_gone(sess.pid, STEP_BOUND).expect("authority reaped");
+    wait_proc_gone(last_worker, STEP_BOUND).expect("worker reaped");
+
+    assert!(
+        started.elapsed() < Duration::from_secs(240),
+        "real-shell ToplevelManager court exceeded bounded duration: {:?}",
+        started.elapsed()
+    );
+
+    let summary = format!(
+        "real-shell-toplevel-manager PASS backend=software-headless shell_path={REAL_SHELL_PATH} quickshell_version={quickshell_version}\n\
+         test=unmodified_omarchy_shell_toplevel_manager_tracks_active_window\n\
+         result=PASS\n\
+         backend=software-headless output=320x240 backend_scope=software-headless-only\n\
+         shell=unmodified-omarchy-shell shell_path={REAL_SHELL_PATH} shell_pid={shell_pid}\n\
+         signature={HYPR_SIGNATURE} adapter_pid={adapter_pid}\n\
+         theme={THEME_PATH} base_layer_count={base_layout_len} usable_area=0,26,320,214\n\
+         accepted_connections_initial={initial_accepted} active_connections_initial={initial_active} active_connection_ids_initial={initial_ids}\n\
+         widget_id={ACTIVE_WINDOW_ID} enable_plugin_ipc=ok section={}\n\
+         baseline_hidden_geometry={baseline_geometry_text}\n\
+         baseline_output_hash={:#018x} baseline_bar_band_hash={:#018x} pre_enable_bar_band_hash={:#018x} hidden_widget_bar_unchanged=true\n\
+         window_a_id={win_a_id} window_a_key={win_a_key} window_a_title={ACTIVE_TITLE_A} window_a_app_id={ACTIVE_APP_A}\n\
+         active_a_slot_geometry={},{},{},{} active_a_item_width={} active_a_item_height={}\n\
+         active_a_output_hash={:#018x} active_a_bar_band_hash={:#018x} active_a_bar_changed_from_baseline=true\n\
+         title_a_long={ACTIVE_TITLE_A_LONG} title_a_long_item_width={} width_delta={} title_a_long_output_hash={:#018x} title_a_long_bar_band_hash={:#018x} title_change_bar_changed=true\n\
+         empty_title_app_id={ACTIVE_APP_A} empty_title_item_width={} empty_title_output_hash={:#018x} empty_title_bar_band_hash={:#018x} empty_title_fallback_bar_changed=true\n\
+         app_id_long={ACTIVE_APP_A_LONG} app_id_long_item_width={} app_id_width_delta={} app_id_long_output_hash={:#018x} app_id_long_bar_band_hash={:#018x} app_id_change_bar_changed=true\n\
+         restored_title_item_width={} restored_bar_band_hash={:#018x}\n\
+         window_b_id={win_b_id} window_b_key={win_b_key} window_b_title={ACTIVE_TITLE_B} window_b_app_id={ACTIVE_APP_B}\n\
+         active_b_slot_geometry={},{},{},{} active_b_item_width={} active_b_item_height={}\n\
+         active_b_output_hash={:#018x} active_b_bar_band_hash={:#018x} active_b_width_delta_from_a={}\n\
+         pointer_move={click_x},{click_y} pointer_focus={pointer_focus} bar_key={bar_key} close_click={close_click_status} close_via={close_via}\n\
+         close_click_note={close_click_note}\n\
+         window_b_close_request=ok window_b_close_count={} remaining_window_a_id={win_a_id} remaining_item_width={} remaining_bar_band_hash={:#018x}\n\
+         pre_kill_epoch={pre_epoch} pre_kill_worker_pid={pre_worker} pre_kill_accepted_connections={pre_accepted} pre_kill_active_connections={pre_active} pre_kill_active_connection_ids={pre_ids}\n\
+         pre_kill_output_hash={:#018x} pre_kill_bar_band_hash={:#018x}\n\
+         recovery_epoch={epoch1} recovery_worker_pid={recovered_worker} recovery_epoch_advanced=true\n\
+         recovery_shell_pid_unchanged=true recovery_adapter_pid_unchanged=true\n\
+         recovery_accepted_connections={} recovery_active_connections={} recovery_active_connection_ids={}\n\
+         recovery_output_epoch={} recovery_output_pid={} recovery_output_hash={:#018x} recovery_bar_band_hash={:#018x}\n\
+         recovery_pixels_equal={pixels_equal} recovery_output_diff_pixels={diff_pixels} recovery_commits_changed={commits_changed} recovery_scene_generation_changed={scene_gen_changed}\n\
+         recovery_detect_us={detect_us} recovery_recover_us={recover_us}\n\
+         recovery_widget_item_width={} recovery_widget_matches_pre_geometry=true recovery_window_a_present=true recovery_stale_close_count=0\n\
+         final_widget_hidden_geometry={final_hidden:?}\n\
+         final_output_hash={:#018x} final_bar_band_hash={:#018x} final_bar_matches_baseline=true\n\
+         shell_log_clean=true warn_hyprland_instance_signature_unset={} warn_hyprland_ipc_errors={} warn_foreign_toplevel_toplevelmanager={foreign_toplevel_warnings}\n\
+         warn_hyprctl_missing={} warn_dbus_unavailable={} warn_pipewire_unavailable={} warn_network_unavailable={} warn_python3_missing={} warn_inotifywait_missing={} warn_theme_state_missing={} warn_qt_abi_mismatch={}\n\
+         toplevel_manager_binding_proof=omarchy.active-window widget enabled via real shell IPC tracked title/app_id/active focus/close/hide through Quickshell ToplevelManager; no internal protocol logs claimed\n\
+         non_claim_protocols=no hyprland_toplevel_mapping_manager_v1/global-shortcut/focus-grab; no full shell certification; only software-headless 320x240\n\
+         non_claim_services=no DBus/PipeWire/NetworkManager/UPower/PAM/polkit/network/audio/tray; no python collectors; no physical GPU/DRM/input/seat/login; no hyprctl\n\
+         non_claim_menu=menu not exercised in this focused ToplevelManager court\n\
+         shell_descendant_count={descendant_count} shell_children_reaped=true shell_gone=true adapter_gone=true session_quit=true\n\
+         elapsed_ms={}\n",
+        hidden.section,
+        baseline_stats.hash,
+        baseline_stats.bar_band_hash,
+        pre_enable_stats.bar_band_hash,
+        geom_a.x,
+        geom_a.y,
+        geom_a.width,
+        geom_a.height,
+        geom_a.item_width,
+        geom_a.item_height,
+        stats_a.hash,
+        stats_a.bar_band_hash,
+        geom_a_long.item_width,
+        geom_a_long.item_width - geom_a.item_width,
+        stats_a_long.hash,
+        stats_a_long.bar_band_hash,
+        geom_a_app.item_width,
+        stats_a_app.hash,
+        stats_a_app.bar_band_hash,
+        geom_app_long.item_width,
+        geom_app_long.item_width - geom_a_app.item_width,
+        stats_app_long.hash,
+        stats_app_long.bar_band_hash,
+        geom_a_restored.item_width,
+        stats_a_restored.bar_band_hash,
+        geom_b.x,
+        geom_b.y,
+        geom_b.width,
+        geom_b.height,
+        geom_b.item_width,
+        geom_b.item_height,
+        stats_b.hash,
+        stats_b.bar_band_hash,
+        geom_b.item_width - geom_a_restored.item_width,
+        window_b_close_count,
+        geom_remaining.item_width,
+        stats_remaining.bar_band_hash,
+        pre_stats.hash,
+        pre_stats.bar_band_hash,
+        recovered_status["accepted_connections"],
+        recovered_status["active_connections"],
+        recovered_status["active_connection_ids"],
+        rec_hdr.epoch,
+        rec_hdr.pid,
+        rec_stats.hash,
+        rec_stats.bar_band_hash,
+        geom_recovered.item_width,
+        final_stats.hash,
+        final_stats.bar_band_hash,
+        log_summary.hyprland_unset,
+        log_summary.hyprland_ipc_errors,
+        log_summary.hyprctl,
+        log_summary.dbus,
+        log_summary.pipewire,
+        log_summary.network,
+        log_summary.python3,
+        log_summary.inotifywait,
+        log_summary.theme_state,
+        log_summary.qt_abi,
+        started.elapsed().as_millis(),
+    );
+    write_artifact("real-omarchy-shell-toplevel-manager", &summary);
+    copy_artifact_log("toplevel-qs.out", &shell.out_path);
+    copy_artifact_log("toplevel-qs.err", &shell.log_path);
+    copy_artifact_log("toplevel-adapter.log", &adapter.log_path);
+    copy_artifact_log("toplevel-adapter.err", &adapter.proc.out_path);
 }
