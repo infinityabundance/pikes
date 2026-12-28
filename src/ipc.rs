@@ -18,9 +18,8 @@ use rustix::net::{
 
 use crate::arena::{ARENA_PAGE, MAX_ARENA_BYTES};
 use crate::core::{
-    BorderStyle, ClipRect, PixelFormat, SnapshotId, SurfaceKey, MAX_CAPTURE_DIM,
-    MAX_CAPTURE_FILE_BYTES, MAX_CAPTURE_PIXELS, MAX_FDS_PER_MESSAGE, MAX_LAYERS, MAX_MESSAGE_BYTES,
-    MAX_SURFACE_DIM,
+    capture_geometry_fits, BorderStyle, ClipRect, PixelFormat, SnapshotId, SurfaceKey,
+    MAX_CAPTURE_FILE_BYTES, MAX_FDS_PER_MESSAGE, MAX_LAYERS, MAX_MESSAGE_BYTES, MAX_SURFACE_DIM,
 };
 
 pub const IPC_MAGIC: u32 = 0x5049_4B53; // "PIKS" little endian
@@ -395,13 +394,10 @@ impl<'a> Cursor<'a> {
 }
 
 fn validate_capture_dimensions(width: u32, height: u32) -> Result<(), IpcError> {
-    if width == 0 || height == 0 || width > MAX_CAPTURE_DIM || height > MAX_CAPTURE_DIM {
+    if width == 0 || height == 0 {
         return Err(IpcError::Protocol("invalid capture dimensions"));
     }
-    let pixels = (width as usize)
-        .checked_mul(height as usize)
-        .ok_or(IpcError::Protocol("capture dimension overflow"))?;
-    if pixels > MAX_CAPTURE_PIXELS {
+    if !capture_geometry_fits(width, height) {
         return Err(IpcError::Protocol("capture dimensions over limit"));
     }
     Ok(())
@@ -1766,5 +1762,44 @@ mod tests {
             accepted < iterations,
             "decoder accepted every random mutation ({accepted}/{iterations})"
         );
+    }
+
+    #[test]
+    fn capture_messages_enforce_shared_geometry_bounds() {
+        for (width, height) in [(4097u32, 1u32), (4096, 2049)] {
+            assert!(matches!(
+                encode_message(&Message::Capture {
+                    epoch: 1,
+                    capture_id: 1,
+                    width,
+                    height,
+                    layers: vec![],
+                }),
+                Err(IpcError::Protocol("capture dimensions over limit"))
+            ));
+            assert!(matches!(
+                encode_message(&Message::Captured {
+                    epoch: 1,
+                    capture_id: 1,
+                    width,
+                    height,
+                    byte_len: 0,
+                    hash: 0,
+                }),
+                Err(IpcError::Protocol("capture dimensions over limit"))
+            ));
+        }
+        let captured = Message::Captured {
+            epoch: 1,
+            capture_id: 2,
+            width: 1920,
+            height: 1080,
+            byte_len: 6_220_817,
+            hash: 7,
+        };
+        let bytes = encode_message(&captured).expect("1080p captured metadata fits");
+        let (decoded, fds) = decode_message(&bytes, vec![]).expect("decode captured");
+        assert!(fds.is_empty());
+        assert_eq!(decoded, captured);
     }
 }

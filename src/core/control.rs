@@ -1008,6 +1008,12 @@ pub const CAPABILITY_LIMITS_SCHEMA: SchemaDef = SchemaDef {
         f("max_events_bytes", "u64"),
         f("max_mutation_response_bytes", "u64"),
         f("max_capture_response_bytes", "u64"),
+        f("max_capture_dim", "u64"),
+        f("max_capture_pixels", "u64"),
+        f("max_capture_file_bytes", "u64"),
+        f("max_capture_working_bytes", "u64"),
+        f("max_pending_captures", "u64"),
+        f("max_pending_capture_bytes", "u64"),
         f("max_input_response_bytes", "u64"),
         f("max_event_records", "u64"),
         f("max_transaction_history", "u64"),
@@ -3268,6 +3274,10 @@ mod tests {
     use super::*;
     use crate::core::control_presentation::render_capabilities;
     use crate::core::wm::Wm;
+    use crate::core::{
+        MAX_CAPTURE_DIM, MAX_CAPTURE_FILE_BYTES, MAX_CAPTURE_PIXELS, MAX_CAPTURE_WORKING_BYTES,
+        MAX_PENDING_CAPTURES, MAX_PENDING_CAPTURE_BYTES,
+    };
 
     #[test]
     fn capabilities_are_bounded_canonical_and_closed() {
@@ -3345,6 +3355,40 @@ mod tests {
                 .field("max_input_response_bytes")
                 .and_then(JsonValue::as_u64),
             Some(MAX_INPUT_RESPONSE_BYTES as u64)
+        );
+        assert_eq!(
+            limits.field("max_capture_dim").and_then(JsonValue::as_u64),
+            Some(u64::from(MAX_CAPTURE_DIM))
+        );
+        assert_eq!(
+            limits
+                .field("max_capture_pixels")
+                .and_then(JsonValue::as_u64),
+            Some(MAX_CAPTURE_PIXELS as u64)
+        );
+        assert_eq!(
+            limits
+                .field("max_capture_file_bytes")
+                .and_then(JsonValue::as_u64),
+            Some(MAX_CAPTURE_FILE_BYTES as u64)
+        );
+        assert_eq!(
+            limits
+                .field("max_capture_working_bytes")
+                .and_then(JsonValue::as_u64),
+            Some(MAX_CAPTURE_WORKING_BYTES as u64)
+        );
+        assert_eq!(
+            limits
+                .field("max_pending_captures")
+                .and_then(JsonValue::as_u64),
+            Some(MAX_PENDING_CAPTURES as u64)
+        );
+        assert_eq!(
+            limits
+                .field("max_pending_capture_bytes")
+                .and_then(JsonValue::as_u64),
+            Some(MAX_PENDING_CAPTURE_BYTES as u64)
         );
         assert!(
             value

@@ -230,6 +230,34 @@ fn canonical_exe() -> std::path::PathBuf {
         .expect("canonical test exe")
 }
 
+fn proc_rss_kib(pid: u32) -> u64 {
+    if pid == 0 {
+        return 0;
+    }
+    let status = std::fs::read_to_string(format!("/proc/{pid}/status")).unwrap_or_default();
+    for line in status.lines() {
+        if let Some(rest) = line.strip_prefix("VmRSS:") {
+            return rest
+                .split_whitespace()
+                .next()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0);
+        }
+    }
+    0
+}
+
+fn scene_window_id(sess: &SessionProc) -> u64 {
+    let scene = sess.control_cmd(&ControlCommand::Inspect {
+        target: InspectTarget::Scene,
+    });
+    array_field(&scene, "layers")
+        .iter()
+        .filter_map(|layer| layer.field("window_id").and_then(JsonValue::as_u64))
+        .find(|window_id| *window_id != 0)
+        .expect("scene layer with window id")
+}
+
 #[test]
 fn capture_authorized_hierarchy_local_oracle_generations_and_no_pixel_logging() {
     let exe = canonical_exe();
@@ -928,16 +956,50 @@ fn capture_authorization_capabilities_cli_and_default_deny() {
 #[test]
 fn capture_rejects_unknown_destroyed_unmapped_and_oversized_targets() {
     let exe = canonical_exe();
-    // Oversized window: output 1025x240, single unset-geometry window fills the
-    // tile (1025 wide > MAX_CAPTURE_DIM=1024).
-    let mut sess =
-        SessionProc::launch_wm_with_output_size_and_capture_controller(1000, 3000, 1025, 240, &exe);
+    // Pixel-count overflow: commit a 4096x2049 window geometry (8,392,704
+    // pixels > MAX_CAPTURE_PIXELS=8,388,608) using tiny 1x1 edge subsurfaces;
+    // both axes stay within MAX_CAPTURE_DIM and the setup needs only 1x1
+    // buffers on the default output, so the authority rejects the request
+    // before allocating a memfd or asking the worker, with no response pixels.
+    let mut sess = SessionProc::launch_with_capture_controller(1000, 3000, &exe);
     sess.wait_epoch_running(1, T);
     let mut client = SurfaceClient::connect(&sess.socket_path, true).expect("connect oversized");
-    create_toplevel_pattern(&mut client, 1, "pikes.capture.large", None, 15, 1025, 240)
-        .expect("map oversized");
-    wait_quiet(&sess, "oversized mapped");
-    let large_id = window_id_for_app(&sess, "pikes.capture.large");
+    client
+        .create_toplevel(1, "pikes.capture.large")
+        .expect("oversized toplevel");
+    client.commit_empty(1).expect("initial empty commit");
+    client.wait_configure(1, 1, T).expect("initial configure");
+    client
+        .ack_latest_configure(1)
+        .expect("ack initial configure");
+    client.commit_pattern(1, 15, 1, 1).expect("map tiny root");
+    wait_quiet(&sess, "oversized root mapped");
+    let large_id = scene_window_id(&sess);
+    client
+        .create_subsurface(2, 1)
+        .expect("right edge subsurface");
+    client
+        .subsurface_set_position(2, 4095, 0)
+        .expect("right edge pos");
+    client
+        .commit_solid(2, BLUE, 1, 1)
+        .expect("right edge frame");
+    client
+        .create_subsurface(3, 1)
+        .expect("bottom edge subsurface");
+    client
+        .subsurface_set_position(3, 0, 2048)
+        .expect("bottom edge pos");
+    client
+        .commit_solid(3, GREEN, 1, 1)
+        .expect("bottom edge frame");
+    client.commit_empty(1).expect("apply edge subsurfaces");
+    wait_quiet(&sess, "oversized edge subsurfaces mapped");
+    client
+        .set_window_geometry(1, 0, 0, 4096, 2049)
+        .expect("oversized window geometry");
+    client.commit_empty(1).expect("apply oversized geometry");
+    wait_quiet(&sess, "oversized geometry mapped");
     let large = capture_raw(
         &sess.runtime_dir,
         &capture_request_json(large_id, None, None),
@@ -1002,6 +1064,83 @@ fn capture_rejects_unknown_destroyed_unmapped_and_oversized_targets() {
         &capture_request_json(unmap_id, None, None),
     );
     assert_capture_error(&unmapped, "window_gone");
+    assert!(client.protocol_error().is_none());
+    sess.quit();
+}
+
+#[test]
+fn capture_large_1080p_window_with_bounded_idle_resources() {
+    let exe = canonical_exe();
+    let mut sess = SessionProc::launch_wm_with_output_size_and_capture_controller(
+        1000, 3000, 1920, 1080, &exe,
+    );
+    sess.wait_epoch_running(1, T);
+    let mut client = SurfaceClient::connect(&sess.socket_path, true).expect("connect 1080p target");
+    create_toplevel_pattern(
+        &mut client,
+        1,
+        "pikes.capture.large1080",
+        Some((0, 0, 1920, 1080)),
+        31,
+        1920,
+        1080,
+    )
+    .expect("map 1080p target");
+    wait_quiet(&sess, "1080p target mapped");
+    let window_id = window_id_for_app(&sess, "pikes.capture.large1080");
+    let authority_rss_before = sess.rss_kib();
+    let worker_pid = sess.worker_pid();
+    assert!(worker_pid > 0, "worker pid missing");
+    let worker_rss_before = proc_rss_kib(worker_pid);
+
+    let pattern = pattern_pixels(31, 1920, 1080);
+    let expected_layers = vec![
+        CaptureLayer::pattern(0, 0, 1920, 1080, 0, 0, 1920, 1080, pattern)
+            .clipped(0, 0, 1920, 1080),
+    ];
+    let expected_rgb = capture_oracle_rgb(1920, 1080, &expected_layers);
+    let reply = capture_ok(&sess, window_id);
+    verify_capture_image(&reply, 1920, 1080, &expected_rgb);
+    assert_eq!(u64_field(&reply.value, "window_id"), window_id);
+    assert_eq!(str_field(&reply.value, "freshness"), "fresh_worker");
+    assert_eq!(
+        str_field(&reply.value, "materializer"),
+        "presentation_worker"
+    );
+    assert_eq!(u64_field(&reply.value, "worker_epoch"), sess.epoch());
+    let image = reply
+        .image
+        .as_ref()
+        .expect("1080p capture must deliver an image descriptor");
+    let expected_image_bytes = b"P6\n1920 1080\n255\n".len() + 1920 * 1080 * 3;
+    assert_eq!(image.len(), expected_image_bytes);
+    assert_eq!(
+        u64_field(&reply.value, "image_bytes"),
+        expected_image_bytes as u64
+    );
+    let hash = str_field(&reply.value, "image_hash").to_string();
+    assert_no_pixel_leak(&sess, &hash);
+
+    std::thread::sleep(Duration::from_millis(50));
+    wait_quiet(&sess, "idle after 1080p capture");
+    let authority_rss_after = sess.rss_kib();
+    let worker_rss_after = proc_rss_kib(sess.worker_pid());
+    assert_eq!(
+        sess.worker_pid(),
+        worker_pid,
+        "capture must not replace the presentation worker"
+    );
+    assert!(
+        authority_rss_after.saturating_sub(authority_rss_before) <= 4 * 1024,
+        "authority idle RSS inflated after capture: before={authority_rss_before} KiB after={authority_rss_after} KiB"
+    );
+    assert!(
+        worker_rss_after.saturating_sub(worker_rss_before) <= 32 * 1024,
+        "worker idle RSS inflated after capture: before={worker_rss_before} KiB after={worker_rss_after} KiB"
+    );
+    println!(
+        "capture-1080p: width=1920 height=1080 image_bytes={expected_image_bytes} authority_rss_before_kib={authority_rss_before} authority_rss_after_kib={authority_rss_after} worker_rss_before_kib={worker_rss_before} worker_rss_after_kib={worker_rss_after}"
+    );
     assert!(client.protocol_error().is_none());
     sess.quit();
 }

@@ -19,6 +19,10 @@ use pikes::core::control::JsonValue;
 use pikes::core::control::{
     validate_response_envelope, ControlAction, ControlCommand, InspectTarget,
 };
+use pikes::core::{
+    MAX_CAPTURE_DIM, MAX_CAPTURE_FILE_BYTES, MAX_CAPTURE_PIXELS, MAX_CAPTURE_WORKING_BYTES,
+    MAX_PENDING_CAPTURES, MAX_PENDING_CAPTURE_BYTES,
+};
 use rustix::process::Signal;
 
 const T: Duration = Duration::from_secs(10);
@@ -364,6 +368,30 @@ fn control_plane_reversible_layout_slice_inspect_events_apply_rollback() {
     assert_eq!(u64_field(limits, "max_event_records"), 64);
     assert_eq!(u64_field(limits, "max_transaction_history"), 16);
     assert_eq!(u64_field(limits, "max_input_response_bytes"), 4096);
+    assert_eq!(
+        u64_field(limits, "max_capture_dim"),
+        u64::from(MAX_CAPTURE_DIM)
+    );
+    assert_eq!(
+        u64_field(limits, "max_capture_pixels"),
+        MAX_CAPTURE_PIXELS as u64
+    );
+    assert_eq!(
+        u64_field(limits, "max_capture_file_bytes"),
+        MAX_CAPTURE_FILE_BYTES as u64
+    );
+    assert_eq!(
+        u64_field(limits, "max_capture_working_bytes"),
+        MAX_CAPTURE_WORKING_BYTES as u64
+    );
+    assert_eq!(
+        u64_field(limits, "max_pending_captures"),
+        MAX_PENDING_CAPTURES as u64
+    );
+    assert_eq!(
+        u64_field(limits, "max_pending_capture_bytes"),
+        MAX_PENDING_CAPTURE_BYTES as u64
+    );
     let schemas = array_field(&caps, "schemas");
     assert!(schemas.iter().any(
         |schema| schema.field("name").and_then(JsonValue::as_str) == Some("inspect_workspace")

@@ -25,7 +25,7 @@ use crate::backend::software::{
     Rect,
 };
 use crate::core::{
-    SurfaceKey, MAX_CAPTURE_DIM, MAX_CAPTURE_FILE_BYTES, MAX_CAPTURE_PIXELS, MAX_LAYERS,
+    capture_geometry_fits, capture_payload_bytes, SurfaceKey, MAX_CAPTURE_FILE_BYTES, MAX_LAYERS,
 };
 use crate::ipc::{
     recv_message_into, send_message_into, ArenaLayer, IpcError, LayerMeta, Message, PresentedStats,
@@ -1249,12 +1249,11 @@ impl Worker {
         layers: &[ImportedLayer],
         output: OwnedFd,
     ) -> WorkerResult<()> {
-        if width == 0
-            || height == 0
-            || width > MAX_CAPTURE_DIM
-            || height > MAX_CAPTURE_DIM
-            || (width as usize).saturating_mul(height as usize) > MAX_CAPTURE_PIXELS
-        {
+        // Checks MAX_CAPTURE_DIM, MAX_CAPTURE_PIXELS, MAX_CAPTURE_FILE_BYTES and
+        // MAX_CAPTURE_WORKING_BYTES (xRGB compose + PPM image) before allocating
+        // or composing. Capture working buffers are request-scoped and dropped
+        // after the image is written; no permanent framebuffer is retained.
+        if !capture_geometry_fits(width, height) {
             return Err("capture dimensions over limit".to_string());
         }
         let xrgb = {
@@ -1262,11 +1261,9 @@ impl Worker {
             compose_views_with_background(width, height, &views, [0, 0, 0, 0xff])
         };
         let header = format!("P6\n{width} {height}\n255\n");
-        let mut image = Vec::with_capacity(
-            header
-                .len()
-                .saturating_add((width as usize) * (height as usize) * 3),
-        );
+        let payload = capture_payload_bytes(width, height)
+            .ok_or_else(|| "capture image over limit".to_string())?;
+        let mut image = Vec::with_capacity(header.len().saturating_add(payload));
         image.extend_from_slice(header.as_bytes());
         for pixel in xrgb.as_chunks::<4>().0 {
             image.extend_from_slice(&[pixel[2], pixel[1], pixel[0]]);
@@ -1715,6 +1712,29 @@ mod tests {
         read_frame(&worker.output, (OUTPUT_WIDTH * OUTPUT_HEIGHT * 4) as usize)
             .expect("read output")
             .expect("published output frame")
+    }
+
+    #[test]
+    fn finish_capture_rejects_over_bound_geometry_before_allocating_output() {
+        let (mut worker, _peer) = make_worker();
+        for (capture_id, width, height) in
+            [(1, crate::core::MAX_CAPTURE_DIM + 1, 1), (2, 4096, 2049)]
+        {
+            let output = memfd_fd(&[]);
+            let check = output.try_clone().expect("clone output fd");
+            let err = worker
+                .finish_capture(capture_id, width, height, &[], output)
+                .expect_err("over-bound capture must be rejected");
+            assert!(
+                err.contains("over limit"),
+                "unexpected capture rejection: {err}"
+            );
+            assert_eq!(
+                File::from(check).metadata().expect("output metadata").len(),
+                0,
+                "rejected capture must not write output bytes"
+            );
+        }
     }
 
     #[test]

@@ -116,12 +116,77 @@ pub const MAX_IN_FLIGHT: usize = 64;
 pub const MAX_PENDING_CALLBACKS: usize = 128;
 pub const MAX_FDS_PER_MESSAGE: usize = 33;
 /// Bounded authorized window-capture geometry/bytes. Capture is an explicit
-/// agent primitive, not a continuous screenshot service; larger windows are
-/// rejected with `capture_too_large`.
-pub const MAX_CAPTURE_DIM: u32 = 1024;
-pub const MAX_CAPTURE_PIXELS: usize = (MAX_CAPTURE_DIM as usize) * (MAX_CAPTURE_DIM as usize);
+/// on-demand agent primitive, not a continuous screenshot service. Dimensions,
+/// pixel count, PPM file size, worker working memory and aggregate pending
+/// request bytes are bounded independently; larger windows are rejected with
+/// `capture_too_large` (aggregate pending saturation with `busy`).
+pub const MAX_CAPTURE_DIM: u32 = 4096;
+pub const MAX_CAPTURE_PIXELS: usize = 8_388_608;
 pub const MAX_CAPTURE_BYTES: usize = MAX_CAPTURE_PIXELS * 3;
 pub const MAX_CAPTURE_FILE_BYTES: usize = MAX_CAPTURE_BYTES + 64;
+/// Worker working-memory bound for one capture request: the transient xRGB
+/// compose buffer (`pixels * 4`) plus the bounded PPM image. Checked before the
+/// worker allocates or composes; no permanent worker framebuffer is added.
+pub const MAX_CAPTURE_WORKING_BYTES: usize = MAX_CAPTURE_PIXELS * 4 + MAX_CAPTURE_FILE_BYTES;
+/// Maximum simultaneous pending capture requests (count). Additional requests
+/// are rejected with `busy`.
+pub const MAX_PENDING_CAPTURES: usize = 4;
+/// Aggregate outstanding capture payload metadata bound (`width * height * 3`
+/// per pending request). The authority accounts metadata only and never
+/// allocates or stores pixels.
+pub const MAX_PENDING_CAPTURE_BYTES: usize = 64 * 1024 * 1024;
+
+/// Checked RGB payload bytes for one capture (`width * height * 3`).
+pub fn capture_payload_bytes(width: u32, height: u32) -> Option<usize> {
+    (width as usize)
+        .checked_mul(height as usize)?
+        .checked_mul(3)
+}
+
+/// Checked bounded PPM P6 file size for one capture, allowing 64 bytes of
+/// canonical header (`P6\nW H\n255\n`).
+pub fn capture_file_bytes(width: u32, height: u32) -> Option<usize> {
+    (width as usize)
+        .checked_mul(height as usize)?
+        .checked_mul(3)?
+        .checked_add(64)
+}
+
+/// Checked worker working-memory estimate for one capture: transient xRGB
+/// compose buffer plus the bounded PPM image.
+pub fn capture_working_bytes(width: u32, height: u32) -> Option<usize> {
+    let pixels = (width as usize).checked_mul(height as usize)?;
+    let file_bytes = pixels.checked_mul(3)?.checked_add(64)?;
+    pixels.checked_mul(4)?.checked_add(file_bytes)
+}
+
+/// True when capture geometry fits the independent dimension, pixel-count, PPM
+/// file and worker working-memory bounds. Shared by the authority and
+/// presentation worker so both enforce identical checked arithmetic.
+pub fn capture_geometry_fits(width: u32, height: u32) -> bool {
+    if width == 0 || height == 0 || width > MAX_CAPTURE_DIM || height > MAX_CAPTURE_DIM {
+        return false;
+    }
+    let Some(pixels) = (width as usize).checked_mul(height as usize) else {
+        return false;
+    };
+    if pixels > MAX_CAPTURE_PIXELS {
+        return false;
+    }
+    capture_file_bytes(width, height).is_some_and(|bytes| bytes <= MAX_CAPTURE_FILE_BYTES)
+        && capture_working_bytes(width, height)
+            .is_some_and(|bytes| bytes <= MAX_CAPTURE_WORKING_BYTES)
+}
+
+/// Checked aggregate pending-capture payload accounting (metadata only).
+pub fn capture_pending_budget_allows(outstanding_bytes: usize, width: u32, height: u32) -> bool {
+    let Some(add) = capture_payload_bytes(width, height) else {
+        return false;
+    };
+    outstanding_bytes
+        .checked_add(add)
+        .is_some_and(|total| total <= MAX_PENDING_CAPTURE_BYTES)
+}
 
 /// Number of replacement worker attempts allowed after the initial worker
 /// fails before the authority enters `Degraded`.
@@ -2936,5 +3001,57 @@ mod tests {
         assert_eq!(unmanaged.visible_layers_ordered(), vec![low, high]);
         assert_eq!(unmanaged.visible_stack_index(low.surface), Some(0));
         assert_eq!(unmanaged.visible_stack_index(high.surface), Some(1));
+    }
+
+    #[test]
+    fn capture_bounds_allow_1080p_and_4k_pixel_budget_but_reject_overages() {
+        for (w, h) in [
+            (1920, 1080),
+            (2048, 2048),
+            (3840, 2160),
+            (4096, 2048),
+            (MAX_CAPTURE_DIM, MAX_CAPTURE_PIXELS as u32 / MAX_CAPTURE_DIM),
+        ] {
+            assert!(capture_geometry_fits(w, h), "expected {w}x{h} to fit");
+        }
+        for (w, h) in [
+            (0, 1),
+            (1, 0),
+            (MAX_CAPTURE_DIM + 1, 1),
+            (1, MAX_CAPTURE_DIM + 1),
+            (4096, 2049),
+            (4096, 2160),
+            (u32::MAX, u32::MAX),
+        ] {
+            assert!(!capture_geometry_fits(w, h), "expected {w}x{h} rejected");
+        }
+        assert_eq!(
+            capture_payload_bytes(4096, 2048),
+            Some(MAX_CAPTURE_PIXELS * 3)
+        );
+        assert_eq!(capture_file_bytes(4096, 2048), Some(MAX_CAPTURE_FILE_BYTES));
+        assert_eq!(
+            capture_working_bytes(4096, 2048),
+            Some(MAX_CAPTURE_WORKING_BYTES)
+        );
+        assert_eq!(capture_payload_bytes(u32::MAX, u32::MAX), None);
+        assert_eq!(capture_file_bytes(u32::MAX, u32::MAX), None);
+        assert_eq!(capture_working_bytes(u32::MAX, u32::MAX), None);
+
+        // 1080p capture fits comfortably inside every independent bound.
+        assert!(capture_payload_bytes(1920, 1080).unwrap() < MAX_CAPTURE_PIXELS * 3);
+        assert!(capture_file_bytes(1920, 1080).unwrap() < MAX_CAPTURE_FILE_BYTES);
+        assert!(capture_working_bytes(1920, 1080).unwrap() < MAX_CAPTURE_WORKING_BYTES);
+
+        // Aggregate pending request accounting: two max-size requests fit,
+        // a third max-size request saturates the bound; four 1080p fit.
+        let max_payload = capture_payload_bytes(4096, 2048).unwrap();
+        assert!(capture_pending_budget_allows(0, 4096, 2048));
+        assert!(capture_pending_budget_allows(max_payload, 4096, 2048));
+        assert!(!capture_pending_budget_allows(max_payload * 2, 4096, 2048));
+        let hd_payload = capture_payload_bytes(1920, 1080).unwrap();
+        assert!(capture_pending_budget_allows(hd_payload * 3, 1920, 1080));
+        assert!(!capture_pending_budget_allows(usize::MAX, 1920, 1080));
+        assert!(!capture_pending_budget_allows(0, u32::MAX, u32::MAX));
     }
 }

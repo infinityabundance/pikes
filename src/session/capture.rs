@@ -18,7 +18,10 @@ use crate::core::control::{
     ERROR_SCHEMA,
 };
 use crate::core::journal::CaptureOutcome;
-use crate::core::{MAX_CAPTURE_DIM, MAX_CAPTURE_FILE_BYTES, MAX_CAPTURE_PIXELS};
+use crate::core::{
+    capture_geometry_fits, capture_payload_bytes, capture_pending_budget_allows,
+    MAX_CAPTURE_FILE_BYTES, MAX_PENDING_CAPTURES,
+};
 use crate::ipc::{ArenaLayer, Message};
 use rustix::fs::{memfd_create, MemfdFlags};
 use rustix::io::Errno;
@@ -32,7 +35,6 @@ use std::os::unix::fs::FileExt;
 pub(crate) const CONTROLLER_CAP_CAPTURE: u8 = 1;
 pub(crate) const CONTROLLER_CAP_INPUT: u8 = 2;
 pub(super) const MAX_TRUSTED_CONTROLLERS: usize = 8;
-const MAX_PENDING_CAPTURES: usize = 4;
 const CAPTURE_TIMEOUT: Duration = Duration::from_secs(2);
 const CAPTURE_FORMAT: &str = "ppm_p6";
 const CAPTURE_HASH_ALGORITHM: &str = "fnv1a64";
@@ -97,6 +99,13 @@ pub(super) fn controller_matches(
     trust::peer_matches_trusted_executable(&allowlist, pid, uid)
 }
 
+/// Saturating aggregate metadata bytes for pending capture requests.
+fn pending_capture_payload_bytes(dimensions: impl Iterator<Item = (u32, u32)>) -> usize {
+    dimensions.fold(0usize, |total, (width, height)| {
+        total.saturating_add(capture_payload_bytes(width, height).unwrap_or(usize::MAX))
+    })
+}
+
 /// Deterministic opaque content-version fingerprint over the captured
 /// hierarchy's ordered surface identities, per-surface content generations and
 /// snapshot ids. Changes only when captured content or hierarchy membership
@@ -126,12 +135,18 @@ fn validate_capture_file(
     byte_len: u64,
     reported_hash: u64,
 ) -> bool {
+    if !capture_geometry_fits(width, height) {
+        return false;
+    }
     let header = format!("P6\n{width} {height}\n255\n");
-    let expected_len = header
-        .len()
-        .checked_add((width as usize).saturating_mul(height as usize) * 3);
-    if expected_len.is_none_or(|len| len as u64 != byte_len)
-        || byte_len as usize > MAX_CAPTURE_FILE_BYTES
+    let Some(payload) = capture_payload_bytes(width, height) else {
+        return false;
+    };
+    let Some(expected_len) = header.len().checked_add(payload) else {
+        return false;
+    };
+    if u64::try_from(expected_len).ok() != Some(byte_len)
+        || byte_len > MAX_CAPTURE_FILE_BYTES as u64
     {
         return false;
     }
@@ -436,10 +451,7 @@ impl SessionState {
             return Err(reject(self, ControlErrorCode::WindowGone));
         };
         let content_generation = capture_content_generation(&layers);
-        if width > MAX_CAPTURE_DIM
-            || height > MAX_CAPTURE_DIM
-            || (width as usize).saturating_mul(height as usize) > MAX_CAPTURE_PIXELS
-        {
+        if !capture_geometry_fits(width, height) {
             return Err(reject(self, ControlErrorCode::CaptureTooLarge));
         }
         let presenter_supported = matches!(
@@ -453,7 +465,14 @@ impl SessionState {
         {
             return Err(reject(self, ControlErrorCode::CaptureUnavailable));
         }
-        if self.capture_pending.len() >= MAX_PENDING_CAPTURES {
+        let pending_bytes = pending_capture_payload_bytes(
+            self.capture_pending
+                .values()
+                .map(|pending| (pending.width, pending.height)),
+        );
+        if self.capture_pending.len() >= MAX_PENDING_CAPTURES
+            || !capture_pending_budget_allows(pending_bytes, width, height)
+        {
             return Err(reject(self, ControlErrorCode::Busy));
         }
         let capture_id = self.next_capture_seq.max(1);
@@ -672,5 +691,31 @@ pub(super) fn write_control_response(
                 return true;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pending_capture_payload_bytes_sums_and_saturates() {
+        assert_eq!(pending_capture_payload_bytes(std::iter::empty()), 0);
+        assert_eq!(
+            pending_capture_payload_bytes([(1920, 1080)].into_iter()),
+            1920 * 1080 * 3
+        );
+        assert_eq!(
+            pending_capture_payload_bytes([(4096, 2048), (4096, 2048)].into_iter()),
+            crate::core::MAX_CAPTURE_PIXELS * 6
+        );
+        assert_eq!(
+            pending_capture_payload_bytes([(u32::MAX, u32::MAX)].into_iter()),
+            usize::MAX
+        );
+        assert_eq!(
+            pending_capture_payload_bytes([(1920, 1080), (u32::MAX, u32::MAX)].into_iter()),
+            usize::MAX
+        );
     }
 }

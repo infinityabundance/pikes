@@ -25,6 +25,10 @@ use super::control::{
     PHYSICAL_PRESENTATION_EVIDENCE_AVAILABLE, RECT_SCHEMA, ROLLBACK_SCHEMA, SCENE_LAYER_SCHEMA,
     SURFACE_EXPLAIN_SCHEMA, VALIDATE_SCHEMA, WINDOW_ENTRY_SCHEMA, WORKSPACE_ENTRY_SCHEMA,
 };
+use super::{
+    MAX_CAPTURE_DIM, MAX_CAPTURE_FILE_BYTES, MAX_CAPTURE_PIXELS, MAX_CAPTURE_WORKING_BYTES,
+    MAX_PENDING_CAPTURES, MAX_PENDING_CAPTURE_BYTES,
+};
 
 pub const UNSUPPORTED_ACTIONS: &[&str] = &[
     "config.set",
@@ -391,6 +395,18 @@ pub fn render_capabilities() -> String {
     limits.u64(
         "max_capture_response_bytes",
         MAX_CAPTURE_RESPONSE_BYTES as u64,
+    );
+    limits.u64("max_capture_dim", u64::from(MAX_CAPTURE_DIM));
+    limits.u64("max_capture_pixels", MAX_CAPTURE_PIXELS as u64);
+    limits.u64("max_capture_file_bytes", MAX_CAPTURE_FILE_BYTES as u64);
+    limits.u64(
+        "max_capture_working_bytes",
+        MAX_CAPTURE_WORKING_BYTES as u64,
+    );
+    limits.u64("max_pending_captures", MAX_PENDING_CAPTURES as u64);
+    limits.u64(
+        "max_pending_capture_bytes",
+        MAX_PENDING_CAPTURE_BYTES as u64,
     );
     limits.u64("max_input_response_bytes", MAX_INPUT_RESPONSE_BYTES as u64);
     limits.u64("max_event_records", MAX_EVENT_RECORDS as u64);
