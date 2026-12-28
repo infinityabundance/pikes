@@ -21,9 +21,12 @@ use rustix::mm::{mmap, munmap, MapFlags, ProtFlags};
 
 use crate::arena::WorkerArenaMap;
 use crate::backend::software::{
-    covered_by_opaque_layer, layer_rect, FrameComposer, LayerView, Rect,
+    compose_views_with_background, covered_by_opaque_layer, layer_rect, FrameComposer, LayerView,
+    Rect,
 };
-use crate::core::{SurfaceKey, MAX_LAYERS};
+use crate::core::{
+    SurfaceKey, MAX_CAPTURE_DIM, MAX_CAPTURE_FILE_BYTES, MAX_CAPTURE_PIXELS, MAX_LAYERS,
+};
 use crate::ipc::{
     recv_message_into, send_message_into, ArenaLayer, IpcError, LayerMeta, Message, PresentedStats,
     ERROR_CODE_PRESENTER_CLOSED,
@@ -477,6 +480,15 @@ pub(crate) fn load_pixels(
 /// True when two layer metas describe identical content and placement.
 /// `stack` is authority ordering metadata, tracked by the ordered layer vector
 /// separately from content reuse.
+fn fnv1a64(bytes: &[u8]) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for byte in bytes {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
 fn meta_content_eq(a: &LayerMeta, b: &LayerMeta) -> bool {
     a.surface == b.surface
         && a.snapshot == b.snapshot
@@ -1169,6 +1181,118 @@ impl Worker {
         Ok(())
     }
 
+    fn handle_capture(
+        &mut self,
+        capture_id: u64,
+        width: u32,
+        height: u32,
+        metas: Vec<LayerMeta>,
+        mut fds: Vec<OwnedFd>,
+    ) -> WorkerResult<()> {
+        if fds.len() != metas.len() + 1 {
+            return Err("capture fd count mismatch".to_string());
+        }
+        let output = fds
+            .pop()
+            .ok_or_else(|| "capture missing output fd".to_string())?;
+        let mut layers = Vec::with_capacity(metas.len());
+        for (meta, fd) in metas.into_iter().zip(fds) {
+            let pixels = load_pixels(&meta, fd, self.import_mapped, None)?;
+            layers.push(ImportedLayer { meta, pixels });
+        }
+        self.finish_capture(capture_id, width, height, &layers, output)
+    }
+
+    fn handle_capture_arena(
+        &mut self,
+        capture_id: u64,
+        width: u32,
+        height: u32,
+        layers: Vec<ArenaLayer>,
+        mut fds: Vec<OwnedFd>,
+    ) -> WorkerResult<()> {
+        if fds.len() != 1 {
+            return Err("capture arena fd count mismatch".to_string());
+        }
+        let output = fds
+            .pop()
+            .ok_or_else(|| "capture missing output fd".to_string())?;
+        let Some(arena) = self.arena.as_ref() else {
+            return Err("arena capture without mapping".to_string());
+        };
+        let mut imported = Vec::with_capacity(layers.len());
+        for layer in layers {
+            let need = layer
+                .meta
+                .pixel_len()
+                .ok_or_else(|| "invalid snapshot length".to_string())?;
+            let offset = usize::try_from(layer.offset)
+                .map_err(|_| "arena offset out of range".to_string())?;
+            let len =
+                usize::try_from(layer.len).map_err(|_| "arena length out of range".to_string())?;
+            if len != need || arena.slice(offset, len).is_none() {
+                return Err("arena slice out of bounds".to_string());
+            }
+            imported.push(ImportedLayer {
+                meta: layer.meta,
+                pixels: ImportedPixels::Arena { offset, len },
+            });
+        }
+        self.finish_capture(capture_id, width, height, &imported, output)
+    }
+
+    fn finish_capture(
+        &mut self,
+        capture_id: u64,
+        width: u32,
+        height: u32,
+        layers: &[ImportedLayer],
+        output: OwnedFd,
+    ) -> WorkerResult<()> {
+        if width == 0
+            || height == 0
+            || width > MAX_CAPTURE_DIM
+            || height > MAX_CAPTURE_DIM
+            || (width as usize).saturating_mul(height as usize) > MAX_CAPTURE_PIXELS
+        {
+            return Err("capture dimensions over limit".to_string());
+        }
+        let xrgb = {
+            let views = Self::build_views(layers, self.arena.as_ref())?;
+            compose_views_with_background(width, height, &views, [0, 0, 0, 0xff])
+        };
+        let header = format!("P6\n{width} {height}\n255\n");
+        let mut image = Vec::with_capacity(
+            header
+                .len()
+                .saturating_add((width as usize) * (height as usize) * 3),
+        );
+        image.extend_from_slice(header.as_bytes());
+        for pixel in xrgb.as_chunks::<4>().0 {
+            image.extend_from_slice(&[pixel[2], pixel[1], pixel[0]]);
+        }
+        if image.len() > MAX_CAPTURE_FILE_BYTES {
+            return Err("capture image over limit".to_string());
+        }
+        let file = File::from(output);
+        file.set_len(image.len() as u64)
+            .map_err(|e| format!("capture output size: {e}"))?;
+        file.write_all_at(&image, 0)
+            .map_err(|e| format!("capture output write: {e}"))?;
+        let hash = fnv1a64(&image);
+        self.send(
+            &Message::Captured {
+                epoch: self.epoch,
+                capture_id,
+                width,
+                height,
+                byte_len: image.len() as u64,
+                hash,
+            },
+            &[],
+        )
+    }
+
     fn wait_message(&mut self) -> WorkerResult<Option<(Message, Vec<OwnedFd>)>> {
         if self.presenter.is_none() {
             loop {
@@ -1279,12 +1403,82 @@ impl Worker {
                     }
                     self.handle_remove(seq, surface)?;
                 }
+                Message::Capture {
+                    epoch,
+                    capture_id,
+                    width,
+                    height,
+                    layers,
+                } => {
+                    if epoch == self.epoch {
+                        if self
+                            .handle_capture(capture_id, width, height, layers, fds)
+                            .is_err()
+                        {
+                            self.send(
+                                &Message::CaptureFailed {
+                                    epoch: self.epoch,
+                                    capture_id,
+                                    code: 1,
+                                },
+                                &[],
+                            )?;
+                        }
+                    } else {
+                        drop(fds);
+                        self.send(
+                            &Message::CaptureFailed {
+                                epoch: self.epoch,
+                                capture_id,
+                                code: 2,
+                            },
+                            &[],
+                        )?;
+                    }
+                }
+                Message::CaptureArena {
+                    epoch,
+                    capture_id,
+                    width,
+                    height,
+                    layers,
+                } => {
+                    if epoch == self.epoch {
+                        if self
+                            .handle_capture_arena(capture_id, width, height, layers, fds)
+                            .is_err()
+                        {
+                            self.send(
+                                &Message::CaptureFailed {
+                                    epoch: self.epoch,
+                                    capture_id,
+                                    code: 1,
+                                },
+                                &[],
+                            )?;
+                        }
+                    } else {
+                        drop(fds);
+                        self.send(
+                            &Message::CaptureFailed {
+                                epoch: self.epoch,
+                                capture_id,
+                                code: 2,
+                            },
+                            &[],
+                        )?;
+                    }
+                }
                 Message::Shutdown { epoch } => {
                     if epoch == self.epoch {
                         return Ok(());
                     }
                 }
-                Message::Ready { .. } | Message::Presented { .. } | Message::Error { .. } => {
+                Message::Ready { .. }
+                | Message::Presented { .. }
+                | Message::Error { .. }
+                | Message::Captured { .. }
+                | Message::CaptureFailed { .. } => {
                     return Err("authority sent worker-only message".to_string());
                 }
             }

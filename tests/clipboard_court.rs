@@ -335,11 +335,15 @@ fn receive_legacy_to_tool(
     clear_ok(sess);
 }
 
-fn hostile_offer_bounds(sess: &mut SessionProc, client: &mut SurfaceClient) -> (usize, usize) {
+fn hostile_offer_bounds(
+    sess: &mut SessionProc,
+    client: &mut SurfaceClient,
+) -> (usize, usize, usize) {
     let fd_start = sess.fd_count();
     let rss_start = sess.rss_kib();
     let mut offers = Vec::new();
-    let mut missed = 0usize;
+    let mut cleared = 0usize;
+    let mut suppressed = 0usize;
     for cycle in 0..140usize {
         let label = 200 + cycle;
         client.create_source_label(label).expect("hostile source");
@@ -352,18 +356,17 @@ fn hostile_offer_bounds(sess: &mut SessionProc, client: &mut SurfaceClient) -> (
         client
             .set_selection_source(Some(label), serial)
             .expect("hostile selection");
-        let deadline = Instant::now() + Duration::from_millis(120);
-        let mut got = None;
-        while Instant::now() < deadline {
+        let deadline = Instant::now() + Duration::from_millis(40);
+        while Instant::now() < deadline && client.data_selection_events().len() == before {
             client.pump(Duration::from_millis(5)).expect("pump hostile");
-            if client.data_selection_events().len() > before {
-                got = client.data_selection_events().last().copied().flatten();
-                break;
-            }
         }
-        match got {
-            Some(offer) => offers.push(offer),
-            None => missed += 1,
+        if client.data_selection_events().len() > before {
+            match client.data_selection_events().last().copied().flatten() {
+                Some(offer) => offers.push(offer),
+                None => cleared += 1,
+            }
+        } else {
+            suppressed += 1;
         }
         assert!(
             sess.fd_count() <= fd_start + 4,
@@ -375,7 +378,15 @@ fn hostile_offer_bounds(sess: &mut SessionProc, client: &mut SurfaceClient) -> (
         );
     }
     assert_eq!(offers.len(), 128, "per-connection offer cap");
-    assert_eq!(missed, 12, "over-cap attempts are bounded and denied");
+    assert_eq!(
+        cleared, 1,
+        "over-cap transition clears stale selection with explicit NULL"
+    );
+    assert_eq!(suppressed, 11, "further over-cap changes stay silenced");
+    assert_eq!(
+        client.data_selection_events().last().copied().flatten(),
+        None
+    );
     let old = offers[0];
     let resume_before = client.data_selection_events().len();
     client.destroy_offer(old);
@@ -397,7 +408,7 @@ fn hostile_offer_bounds(sess: &mut SessionProc, client: &mut SurfaceClient) -> (
         b"hostile-139"
     );
     assert!(client.protocol_error().is_none());
-    (offers.len(), missed)
+    (offers.len(), cleared, suppressed)
 }
 
 #[test]
@@ -439,18 +450,19 @@ fn clipboard_primary_court_recovery_lock_and_bounded_resources() {
     .expect("empty selection state");
 
     // Unauthorized deterministic client (test binary is not in the allowlist)
-    // gets inert data-control managers without terminating or reading state.
+    // does not see data-control globals (per-client visibility), cannot bind or
+    // read state, and ordinary clients are unaffected.
     let mut denied = ControlClient::connect(&sess.socket_path).expect("denied control");
-    assert!(denied.has_wlr() && denied.has_ext());
+    assert!(!denied.has_wlr() && !denied.has_ext());
+    assert!(!denied
+        .global_list()
+        .iter()
+        .any(|name| name.contains("data_control")));
     denied.pump(Duration::from_millis(40)).expect("pump denied");
     assert!(denied.selection_events().is_empty());
     assert!(denied.primary_selection_events().is_empty());
-    denied.create_source(false, 1).expect("denied source");
-    denied
-        .source_offer(false, 1, TEXT_MIME)
-        .expect("denied mime");
-    denied.set_payload(false, 1, TEXT_MIME, b"denied");
-    denied.set_selection(false, Some(1)).expect("denied set");
+    assert!(denied.create_source(false, 1).is_err());
+    assert!(denied.set_selection(false, Some(1)).is_err());
     denied
         .pump(Duration::from_millis(40))
         .expect("pump denied 2");
@@ -750,7 +762,8 @@ fn clipboard_primary_court_recovery_lock_and_bounded_resources() {
     fresh.pump(Duration::from_millis(30)).expect("pump fresh");
     assert!(fresh.data_selection_events().iter().all(Option::is_none));
     assert!(fresh.primary_selection_events().iter().all(Option::is_none));
-    let (offer_cap, over_cap) = hostile_offer_bounds(&mut legacy, &mut fresh);
+    let (offer_cap, over_cap_cleared, over_cap_suppressed) =
+        hostile_offer_bounds(&mut legacy, &mut fresh);
     fd_min = fd_min.min(legacy.fd_count());
     fd_max = fd_max.max(legacy.fd_count());
     rss_max = rss_max.max(legacy.rss_kib());
@@ -766,9 +779,12 @@ fn clipboard_primary_court_recovery_lock_and_bounded_resources() {
          lock_inflight_fd_boundary=yes wl_clipboard_version={version_line} \
          wl_clipboard_roundtrip=ok wl_clipboard_clear_no_hang=ok wl_clipboard_watch=ok \
          wl_clipboard_legacy_focus=ok data_control_protocols=wlr_v2+ext_v1 \
-         data_control_authorized=yes data_control_unauthorized_rejected=yes \
+         data_control_authorized=yes data_control_per_client_visibility=yes \
+         data_control_unauthorized_rejected=yes \
          empty_selection_state=yes legacy_focus_enter=yes offer_cap={offer_cap} \
-         offer_over_cap_denied={over_cap} offer_late_destroy_safe=yes offer_resumed=yes \
+         offer_over_cap_cleared={over_cap_cleared} \
+         offer_over_cap_suppressed={over_cap_suppressed} \
+         offer_late_destroy_safe=yes offer_resumed=yes \
          fresh_session_isolated=yes real_app_clipboard=wl-copy+wl-paste+watch_court\n"
     );
     write_artifact("clipboard-court", &summary);

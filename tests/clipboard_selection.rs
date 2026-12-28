@@ -1168,6 +1168,9 @@ fn data_control_authorized_shares_selection_and_rejects_unauthorized_or_absent()
     let mut control = ControlClient::connect(&sess.socket_path).expect("control connect");
     assert!(control.has_wlr(), "authorized client sees wlr data-control");
     assert!(control.has_ext(), "authorized client sees ext data-control");
+    let wlr_global_name = control
+        .global_name("zwlr_data_control_manager_v1")
+        .expect("authorized wlr global name");
     control
         .wait_until(
             |state| {
@@ -1337,27 +1340,42 @@ fn data_control_authorized_shares_selection_and_rejects_unauthorized_or_absent()
     assert!(a.protocol_error().is_none());
     sess.quit();
 
-    // Unauthorized client (test exe not in allowlist) gets inert managers:
-    // no selection disclosure, no protocol termination; legacy selection works.
+    // Unauthorized client (test exe not in allowlist) does not see data-control
+    // globals at all (per-client protocol visibility), cannot bind them even by
+    // direct registry name, and still cannot terminate or affect ordinary
+    // clients; legacy selection works.
     let allowed = vec![PathBuf::from(env!("CARGO_BIN_EXE_pikes"))];
     let mut sess = SessionProc::launch_with_data_control_allowlist(1000, 3000, &allowed);
     sess.wait_epoch_running(1, T);
     let mut denied = ControlClient::connect(&sess.socket_path).expect("denied connect");
-    assert!(denied.has_wlr() && denied.has_ext());
-    denied.pump(Duration::from_millis(60)).expect("pump denied");
+    assert!(
+        !denied.has_wlr(),
+        "unauthorized client must not see wlr data-control"
+    );
+    assert!(
+        !denied.has_ext(),
+        "unauthorized client must not see ext data-control"
+    );
+    assert!(!denied
+        .global_list()
+        .iter()
+        .any(|name| name.contains("data_control")));
+    denied.pump(Duration::from_millis(40)).expect("pump denied");
     assert!(denied.selection_events().is_empty());
     assert!(denied.primary_selection_events().is_empty());
-    denied.create_source(false, 1).expect("denied source");
-    denied
-        .source_offer(false, 1, TEXT_MIME)
-        .expect("denied mime");
-    denied.set_payload(false, 1, TEXT_MIME, b"denied");
-    denied.set_selection(false, Some(1)).expect("denied set");
-    denied
-        .pump(Duration::from_millis(60))
-        .expect("pump denied 2");
-    assert!(denied.selection_events().is_empty());
+    assert!(denied.create_source(false, 1).is_err());
+    assert!(denied.set_selection(false, Some(1)).is_err());
     assert!(denied.protocol_error().is_none());
+    // Direct bind of the hidden global name fails cleanly with a protocol
+    // error on the adversarial connection only.
+    let mut probe = ControlClient::connect(&sess.socket_path).expect("probe connect");
+    probe.direct_bind_wlr(wlr_global_name);
+    probe.flush().expect("probe flush");
+    let _ = probe.pump(Duration::from_millis(80));
+    assert!(
+        probe.protocol_error().is_some(),
+        "direct bind of a hidden data-control global must raise a protocol error"
+    );
     let mut a = SurfaceClient::connect(&sess.socket_path, true).expect("connect legacy");
     map_toplevel(&mut a, 1, RED, 100, 80).expect("map legacy");
     wait_focus(&mut a, 1, "legacy focus").expect("legacy focus");
@@ -1381,6 +1399,7 @@ fn data_control_authorized_shares_selection_and_rejects_unauthorized_or_absent()
         .expect("pump denied 3");
     assert!(denied.selection_events().is_empty());
     assert!(denied.protocol_error().is_none());
+    assert!(a.protocol_error().is_none());
     sess.quit();
 
     // Default policy omits data-control globals entirely (fail-closed).
@@ -1406,7 +1425,8 @@ fn offer_lifetime_bounded_and_late_destroy_safe() {
     let fd_max = fd_start;
     let rss_max = rss_start;
     let mut offers = Vec::new();
-    let mut missed = 0usize;
+    let mut cleared = 0usize;
+    let mut suppressed = 0usize;
     for cycle in 0..140usize {
         let label = 10 + cycle;
         a.create_source_label(label).expect("cycle source");
@@ -1416,18 +1436,17 @@ fn offer_lifetime_bounded_and_late_destroy_safe() {
         let before = a.data_selection_events().len();
         a.set_selection_source(Some(label), serial)
             .expect("cycle selection");
-        let deadline = Instant::now() + Duration::from_millis(150);
-        let mut got = None;
-        while Instant::now() < deadline {
+        let deadline = Instant::now() + Duration::from_millis(40);
+        while Instant::now() < deadline && a.data_selection_events().len() == before {
             a.pump(Duration::from_millis(5)).expect("pump cycle");
-            if a.data_selection_events().len() > before {
-                got = a.data_selection_events().last().copied().flatten();
-                break;
-            }
         }
-        match got {
-            Some(offer) => offers.push(offer),
-            None => missed += 1,
+        if a.data_selection_events().len() > before {
+            match a.data_selection_events().last().copied().flatten() {
+                Some(offer) => offers.push(offer),
+                None => cleared += 1,
+            }
+        } else {
+            suppressed += 1;
         }
         let fd = sess.fd_count();
         let rss = sess.rss_kib();
@@ -1435,7 +1454,19 @@ fn offer_lifetime_bounded_and_late_destroy_safe() {
         assert!(rss <= rss_max + 2048, "authority RSS growth bounded");
     }
     assert_eq!(offers.len(), 128, "per-connection offer cap enforced");
-    assert_eq!(missed, 12, "search beyond offer cap stays bounded");
+    assert_eq!(
+        cleared, 1,
+        "first over-cap change clears stale selection with explicit NULL"
+    );
+    assert_eq!(
+        suppressed, 11,
+        "further over-cap changes stay silenced without duplicate NULL"
+    );
+    assert_eq!(
+        a.data_selection_events().last().copied().flatten(),
+        None,
+        "client has no stale selection while offers are deferred"
+    );
     assert!(sess.fd_count() <= fd_max + 4);
     assert!(sess.rss_kib() <= rss_max + 2048);
     // Deliberately destroy old offers (including double destroy), and prove
@@ -1505,6 +1536,125 @@ fn offer_lifetime_bounded_and_late_destroy_safe() {
     assert!(fresh.protocol_error().is_none());
     assert!(sess.fd_count() <= fd_max + 6);
     assert!(sess.rss_kib() <= rss_max + 2048);
+    sess.quit();
+}
+
+#[test]
+fn offer_budget_global_exhaustion_notifies_and_recovers() {
+    let exe = std::fs::canonicalize(std::env::current_exe().expect("current exe"))
+        .expect("canonical test exe");
+    let mut sess = SessionProc::launch_with_data_control_allowlist(1000, 3000, &[exe]);
+    sess.wait_epoch_running(1, T);
+    let mut clients: Vec<ControlClient> = (0..4)
+        .map(|_| ControlClient::connect(&sess.socket_path).expect("authorized control client"))
+        .collect();
+    let changes = 65usize;
+    let last_label = 10 + changes - 1;
+    for change in 0..changes {
+        let label = 10 + change;
+        clients[0]
+            .create_source(false, label)
+            .expect("global source");
+        clients[0]
+            .source_offer(false, label, TEXT_MIME)
+            .expect("global mime");
+        clients[0].set_payload(
+            false,
+            label,
+            TEXT_MIME,
+            format!("global-{change}").as_bytes(),
+        );
+        clients[0]
+            .set_selection(false, Some(label))
+            .expect("global selection");
+    }
+    for client in &mut clients {
+        client
+            .wait_until(
+                |state| {
+                    state.offer_proxies.len() >= 128
+                        && state.selections.len() >= 132
+                        && state.selections.last().is_some_and(Option::is_none)
+                },
+                T,
+                "global exhaustion client notification",
+            )
+            .expect("global exhaustion notification");
+        assert_eq!(
+            client.selection_events().last().copied().flatten(),
+            None,
+            "stale selection cleared when global/per-connection budget exhausted"
+        );
+    }
+    // Two compliant legacy clients can switch focus during exhaustion without
+    // hanging or retaining a stale offer: each gets explicit selection(NULL).
+    let mut a = SurfaceClient::connect(&sess.socket_path, true).expect("connect a");
+    map_toplevel(&mut a, 1, RED, 100, 80).expect("map a");
+    wait_focus(&mut a, 1, "a focus").expect("a focus");
+    assert_eq!(
+        a.wait_selection_event(1, T, "a exhausted notification")
+            .expect("a exhausted notification"),
+        None
+    );
+    let mut b = SurfaceClient::connect(&sess.socket_path, true).expect("connect b");
+    map_toplevel(&mut b, 1, BLUE, 100, 80).expect("map b");
+    wait_focus(&mut b, 1, "b focus").expect("b focus");
+    assert_eq!(
+        b.wait_selection_event(1, T, "b exhausted notification")
+            .expect("b exhausted notification"),
+        None
+    );
+    let a_before_refocus = a.data_selection_events().len();
+    map_toplevel(&mut a, 2, GREEN, 100, 80).expect("map a2");
+    wait_focus(&mut a, 2, "a2 focus").expect("a2 focus");
+    assert_eq!(
+        a.wait_selection_event(a_before_refocus + 1, T, "a2 exhausted notification")
+            .expect("a2 exhausted notification"),
+        None
+    );
+    a.pump(Duration::from_millis(40)).expect("pump a exhausted");
+    assert_eq!(
+        a.data_selection_events().last().copied().flatten(),
+        None,
+        "focused legacy client exposes no stale selection under exhaustion"
+    );
+    // Destroying offers on one hoarding connection frees budget; refresh
+    // resumes a deterministic offer for the focused compliant client.
+    let before_recovery = a.data_selection_events().len();
+    clients[0].destroy_all_offers();
+    clients[0].flush().expect("flush destroys");
+    clients[0]
+        .pump(Duration::from_millis(60))
+        .expect("pump destroys");
+    let offer = a
+        .wait_data_offer(before_recovery + 1, T, "legacy recovered offer")
+        .expect("legacy recovered offer");
+    let fd = a
+        .begin_receive_offer(offer, TEXT_MIME)
+        .expect("legacy recovered receive");
+    clients[0]
+        .wait_until(
+            |state| state.source_sends.contains_key(&(0, last_label)),
+            T,
+            "recovered source send",
+        )
+        .expect("recovered source send");
+    assert_eq!(
+        a.read_received(fd, T).expect("recovered payload"),
+        format!("global-{}", changes - 1).as_bytes(),
+    );
+    clients[1].pump(Duration::from_millis(40)).expect("pump c1");
+    assert_eq!(
+        clients[1].selection_events().last().copied().flatten(),
+        None,
+        "still-capped connection remains explicitly empty without stale offer"
+    );
+    assert!(a.protocol_error().is_none());
+    assert!(b.protocol_error().is_none());
+    for client in &clients {
+        assert!(client.protocol_error().is_none());
+    }
+    assert!(sess.ctl("status").contains("phase=running"));
     sess.quit();
 }
 

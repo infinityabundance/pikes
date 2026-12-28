@@ -199,23 +199,29 @@ text|image --watch capture.sh ...`; `capture.sh` calls `wl-paste --list-types`;
 `persist.sh` calls `wl-paste --list-types`/`wl-copy`); `wl-paste --watch`
 requires a data-control manager, while no other direct data-control client was
 observed in this sparse shell audit. The pinned image now ships
-`wl-clipboard 1:2.3.0-1` (`wl-clipboard 2.3.0`, D124). Pikes D121/D124–D127
+`wl-clipboard 1:2.3.0-1` (`wl-clipboard 2.3.0`, D124). Pikes D121/D124–D128
 implement the lean `wl_data_device_manager` v3 +
 `zwp_primary_selection_device_manager_v1` v1 mediation subset (scoped
 user-action/keyboard-focus-enter ownership, explicit empty-selection state,
 focus-scoped offers, fd forwarding, lock cancellation and in-flight boundary,
-borrowed/owned offer bounds, no payload storage/history/DnD) and privileged
+borrowed/owned offer bounds, no payload storage/history/DnD, deterministic
+exhaustion notification/recovery) and privileged
 `zwlr_data_control_manager_v1` v2 + `ext_data_control_manager_v1` v1 sharing
-the same authority state, omitted by default and enabled only through an
-explicit `--trusted-data-control` fail-closed executable allowlist (not
-inherited from Hyprland). Real pinned `wl-copy`/`wl-paste`/`--watch`
+the same authority state, omitted by default, **visible per client** only to
+clients matching an explicit `--trusted-data-control` fail-closed executable
+allowlist (not inherited from Hyprland; unauthorized direct bind raises a clean
+protocol error only on that connection; same-UID executable trust is not
+hostile isolation). Real pinned `wl-copy`/`wl-paste`/`--watch`
 round-trip/clear/no-hang are reproduced in isolated Pikes container sessions
-(`tests/clipboard_tools.rs`, `clipboard-court-1798420019`) and the QEMU TCG
-guest (`nested-court-1798419486`); the stock Omarchy clipboard plugin and
+(`tests/clipboard_tools.rs`, `clipboard-court-1798456906`) and the QEMU TCG
+guest (`nested-court-1798457087`); the stock Omarchy clipboard plugin and
 Quickshell shell are **not executed**, so that end-to-end path remains
 **PENDING/OPEN**. D122 changes `zxdg_decoration_manager_v1` to minimal
 server-side negotiation (border ring only, no titlebar) verified against the
-pinned Hyprland 0.57.2 guest probes.
+pinned Hyprland 0.57.2 guest probes. D129 adds only an explicit authorized
+per-window capture agent primitive (not a shell/desktop requirement, no
+continuous service, no GPU capture/authority encoder, no pixels in
+status/journal/diagnose/events).
 
 ## 5. Configuration, Lua subset and keybindings
 
@@ -408,7 +414,7 @@ Observed facts:
 
 | Capability | Pinned fixture evidence | Lab execution status |
 |---|---|---|
-| Clipboard transfer | `plugins/clipboard/{Clipboard.qml,capture.sh,persist.sh}` uses `wl-paste`/`wl-copy` including `wl-paste --watch` (requires data-control); pinned image ships `wl-clipboard 1:2.3.0-1`; stock plugin/Quickshell shell not executed | **OPEN in differential gate; Pikes real-utility/lean mediation IMPLEMENTED (D121/D124–D127)** — `wl_data_device_manager` v3 + `zwp_primary_selection_device_manager_v1` v1 serial-authorized (user-action or scoped keyboard focus-enter) ownership, explicit empty-selection state machine, focus offers/fd forwarding, primary selection, source destroy/cancel, lock fail-closed clear/cancel + documented in-flight fd boundary, fresh-session isolation, worker-replacement preservation, bounded sources/devices/mimes/offers (128/conn, 512 global), DnD cleanly rejected (`start_drag` no-op), and conditional `zwlr_data_control_manager_v1` v2 + `ext_data_control_manager_v1` v1 behind a fail-closed `SO_PEERCRED` + `/proc/<pid>/exe` allowlist sharing the same state. Real pinned `wl-copy`/`wl-paste`/`--watch` round-trip/replace/clear-no-hang/worker-recovery/legacy-focus tests pass in container (`tests/clipboard_selection.rs` 12/12, `tests/clipboard_tools.rs` 2/2, `clipboard-court-1798420019`) and guest TCG (`nested-court-1798419486`). Stock Omarchy clipboard plugin/Quickshell shell not run; behavioral row stays OPEN; no history/sync/AI/DnD |
+| Clipboard transfer | `plugins/clipboard/{Clipboard.qml,capture.sh,persist.sh}` uses `wl-paste`/`wl-copy` including `wl-paste --watch` (requires data-control); pinned image ships `wl-clipboard 1:2.3.0-1`; stock plugin/Quickshell shell not executed | **OPEN in differential gate; Pikes real-utility/lean mediation IMPLEMENTED (D121/D124–D128)** — `wl_data_device_manager` v3 + `zwp_primary_selection_device_manager_v1` v1 serial-authorized (user-action or scoped keyboard focus-enter) ownership, explicit empty-selection state machine, focus offers/fd forwarding, primary selection, source destroy/cancel, lock fail-closed clear/cancel + documented in-flight fd boundary, fresh-session isolation, worker-replacement preservation, bounded sources/devices/mimes/offers (128/conn, 512 global; explicit `selection(NULL)` notification while deferred, duplicate suppression, deterministic resume after destroy/disconnect), DnD cleanly rejected (`start_drag` no-op), and conditional `zwlr_data_control_manager_v1` v2 + `ext_data_control_manager_v1` v1 behind a fail-closed `SO_PEERCRED` + `/proc/<pid>/exe` allowlist sharing the same state with per-client registry visibility (unauthorized clients see no global; direct bind raises protocol error on that connection only; bind-time defense retained). Real pinned `wl-copy`/`wl-paste`/`--watch` round-trip/replace/clear-no-hang/worker-recovery/legacy-focus tests pass in container (`tests/clipboard_selection.rs` 13/13, `tests/clipboard_tools.rs` 2/2, `clipboard-court-1798456906`) and guest TCG (`nested-court-1798457087`). Stock Omarchy clipboard plugin/Quickshell shell not run; behavioral row stays OPEN; no history/sync/AI/DnD; same-UID executable allowlist is not hostile isolation |
 | Subsurface composition | No direct shell QML use observed; real toolkits/apps depend on `wl_subcompositor`; Pikes now implements minimal synchronized/desynchronized wl_subsurface with parent-relative below/above stacking (D109/D114/D119) | **IMPLEMENTED minimal subset** — deterministic real-client sync/desync/position/parent-relative stacking/clipping/destroy/role/cycle/limit/worker-recovery probes in `tests/surface_hierarchy.rs` (20/20 incl. below/above opaque parent, pointer hits, recovery, atomic locked child removal) + `./lab/run surface-hierarchy-court`; full unmodified toolkit/shell composition probe and layer-shell subsurface composition remain **OPEN** |
 | xdg popups/window geometry/decorations | Stock apps/toolkits depend on `xdg_popup`, `set_window_geometry`, `xdg-decoration`; reviewer P0/P1 reported app termination/ignored geometry/absent negotiation/grab ownership | **IMPLEMENTED minimal subset (D109–D111, D113, D119, D122)** — real SHM-client deterministic positioner/configure/ack/serial-authorized grab (bounded reusable provenance registry: user pointer/keyboard press only, focus-enter/notification rejected, same hierarchy root-tree target, lock transitions clear, single-use)/dismissal/nested-chain/reposition/parent-retirement, popup keyboard focus with parent leave/held-key restore, shadow/geometry/input/oracle, minimal server-side decoration negotiation always answering `server_side` matching pinned Hyprland 0.57.2 (existing border ring only; tiled/floating draw, fullscreen suppressed; no titlebar/content inset/toolkit; mode errors + xdg-configure ordering documented deviations), border pixel oracle and ignored recovery court; reference verified by `wmprobe` in minimal and pinned Omarchy configs (guest `compat-court-1798412376` + Pikes `compat-court-1798412478`); real unmodified GTK/Qt/Firefox suite not run; no SSD titlebar/toolkit; clipboard lean mediation D121 separate/OPEN in differential gate |
 | Global shortcuts | `shell.qml:1886` + `default/omarchy/shortcuts` + Quickshell `_GlobalShortcuts` → `hyprland_global_shortcuts_manager_v1` | **OPEN** — requires unmodified stock shell execution |
@@ -438,7 +444,10 @@ values must be `verified:<outcome>[:<mechanism>]` in the differential gate.
   isolated Pikes container and QEMU TCG guest sessions (D124), but the stock
   Omarchy clipboard plugin/Quickshell watcher workflow (`capture.sh`/`persist.sh`
   and full shell execution) is **not** run end to end; no clipboard
-  history/sync/AI/DnD is implemented.
+  history/sync/AI/DnD is implemented. Capture (D129) is an explicit authorized
+  agent primitive only: no continuous screenshot service, no GPU-backed
+  capture (honest `capture_unavailable`), no authority image encoder, and no
+  captured pixels/hashes in status/journal/diagnose/events.
 - Per-client minimum protocol versions are provisional floors pending live
   client probes; advertising a version does not prove behavior.
 - `HyprlandWindow` surface extensions / `hyprland_toplevel_mapping_manager_v1`
@@ -508,20 +517,23 @@ values must be `verified:<outcome>[:<mechanism>]` in the differential gate.
   broad serial acceptance with the bounded reusable provenance/root-tree
   authorization registry (lock transitions clear grants). D121 adds lean
   clipboard/primary selection mediation (`tests/clipboard_selection.rs`
-  12/12, `tests/clipboard_tools.rs` 2/2, `clipboard-court-1798420019` PASS,
-  real pinned `wl-clipboard 2.3.0`; D124–D127 add data-control allowlist,
-  empty-selection state/offer lifetime/in-flight fd boundary and guest
-  `nested-court-1798419486` wl_clipboard_phase; stock Omarchy plugin/Quickshell
+  13/13, `tests/clipboard_tools.rs` 2/2, `clipboard-court-1798456906` PASS,
+  real pinned `wl-clipboard 2.3.0`; D124–D128 add data-control per-client
+  visibility/allowlist, offer exhaustion notification/recovery, empty-
+  selection state/offer lifetime/in-flight fd boundary and guest
+  `nested-court-1798457087` wl_clipboard_phase; stock Omarchy plugin/Quickshell
   plugin path remains OPEN) and D122 adds minimal server-side decoration
   negotiation (border ring only; reference wmprobe evidence from pinned
   Hyprland 0.57.2 guest `compat-court-1798420087` and Pikes
   `compat-court-1798420174`; deliberate set/unset xdg-configure ordering
   difference). Evidence includes deterministic real Wayland SHM clients
   (`tests/surface_hierarchy.rs` 20/20,
-  `surface-hierarchy-court-1798420031` PASS with
-  `decoration_mode=server_side`, `test-1798420618` 376 passed/34 ignored,
-  `nested-court-1798419486` PASS) plus existing foot/waybar/Quickshell-slice
-  courts; no full desktop menu framework, no full GTK/Qt/Firefox application
+  `surface-hierarchy-court-1798456908` PASS with
+  `decoration_mode=server_side`, `test-1798456846` 385 passed/35 ignored,
+  `nested-court-1798457087` PASS) plus existing foot/waybar/Quickshell-slice
+  courts; D129 adds explicit authorized per-window capture (`capture_window`
+  8/8, `capture-court-1798456908` PASS; no continuous service/GPU capture/
+  authority encoder); no full desktop menu framework, no full GTK/Qt/Firefox application
   suite, no SSD titlebar/widget toolkit, no layer-shell popups/subsurfaces,
   no Pikes window rules, no clipboard history/sync/AI or DnD;
   `behavior.clipboard.transfer` remains **OPEN**. The compat gate was not

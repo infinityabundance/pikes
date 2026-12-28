@@ -3,6 +3,7 @@
 
 mod adapter_ipc;
 mod admission;
+mod capture;
 mod control;
 mod control_plane;
 #[cfg(feature = "lab-hooks")]
@@ -183,6 +184,7 @@ struct ControlPeer {
     pid: i32,
     uid: u32,
     trusted_locker: bool,
+    capture: bool,
 }
 
 struct ControlConnection {
@@ -192,6 +194,9 @@ struct ControlConnection {
     read_len: usize,
     response: Vec<u8>,
     response_offset: usize,
+    response_fd: Option<OwnedFd>,
+    fd_sent: bool,
+    capture: Option<u64>,
     responded: bool,
     accepted_at: Instant,
     deadline: Instant,
@@ -206,6 +211,9 @@ impl ControlConnection {
             read_len: 0,
             response: Vec::new(),
             response_offset: 0,
+            response_fd: None,
+            fd_sent: false,
+            capture: None,
             responded: false,
             accepted_at: now,
             deadline: Self::deadline_after(now, now),
@@ -280,6 +288,10 @@ pub struct SessionConfig {
     /// paths). Empty defaults fail-closed: data-control globals are not
     /// advertised; unauthorized binds are inert without terminating clients.
     pub trusted_data_control: Vec<PathBuf>,
+    /// Configured trusted agent/controller executable allowlist with bounded
+    /// capability bits (`capture` = 1, `input` = 2). Empty defaults fail-closed:
+    /// capture requires explicit same-UID executable + capture capability.
+    pub trusted_controllers: Vec<(PathBuf, u8)>,
     /// Lab-only deterministic quarantine-hold simulation hook.
     #[cfg(feature = "lab-hooks")]
     pub test_quarantine_hold: Option<PathBuf>,
@@ -337,6 +349,7 @@ impl SessionConfig {
             trusted_lockers: Vec::new(),
             trusted_input_sources: Vec::new(),
             trusted_data_control: Vec::new(),
+            trusted_controllers: Vec::new(),
             #[cfg(feature = "lab-hooks")]
             test_quarantine_hold: None,
             input_source_enabled: false,
@@ -657,6 +670,9 @@ pub struct PikesClientData {
     pub registry: Arc<ClientRegistry>,
     /// True only for connections accepted on the private trusted-locker socket.
     pub trusted_locker_channel: bool,
+    /// Accept-time executable-allowlist admission for privileged data-control
+    /// protocol visibility (`can_view`); bind-time checks remain as defense.
+    pub data_control_trusted: bool,
 }
 
 impl fmt::Debug for PikesClientData {
@@ -783,6 +799,11 @@ enum WorkerStateEffect {
         surface: SurfaceKey,
         arena: bool,
     },
+    CaptureArena {
+        capture_id: u64,
+        snapshots: Vec<SnapshotId>,
+        offsets: Vec<u64>,
+    },
 }
 
 /// One authority-to-worker message awaiting a writable socket. The queue is
@@ -847,6 +868,7 @@ struct WorkerOp {
 struct WorkerSceneShadow {
     pending: VecDeque<WorkerOp>,
     scene: BTreeMap<SurfaceKey, u64>,
+    capture_offsets: BTreeMap<u64, Vec<u64>>,
 }
 
 impl WorkerSceneShadow {
@@ -878,6 +900,14 @@ impl WorkerSceneShadow {
         self.push(seq, WorkerOpKind::Remove { surface });
     }
 
+    fn push_capture(&mut self, capture_id: u64, offsets: Vec<u64>) {
+        self.capture_offsets.insert(capture_id, offsets);
+    }
+
+    fn remove_capture(&mut self, capture_id: u64) {
+        self.capture_offsets.remove(&capture_id);
+    }
+
     /// Apply all pending ops acknowledged by `seq` (inclusive) in FIFO order.
     /// Duplicate or lower sequence acknowledgements are idempotent.
     fn apply_ack(&mut self, seq: u64) {
@@ -903,10 +933,12 @@ impl WorkerSceneShadow {
     fn clear(&mut self) {
         self.pending.clear();
         self.scene.clear();
+        self.capture_offsets.clear();
     }
 
     /// True if the current worker may read `offset`: it is present in the
-    /// applied layer map or referenced by any pending unacknowledged send.
+    /// applied layer map, referenced by any pending unacknowledged send or
+    /// pinned by an in-flight capture request.
     fn references_offset(&self, offset: u64) -> bool {
         self.scene.values().any(|&o| o == offset)
             || self.pending.iter().any(|op| match &op.kind {
@@ -916,6 +948,10 @@ impl WorkerSceneShadow {
                 WorkerOpKind::Present { offset: o, .. } => *o == offset,
                 WorkerOpKind::Remove { .. } => false,
             })
+            || self
+                .capture_offsets
+                .values()
+                .any(|offsets| offsets.contains(&offset))
     }
 }
 
@@ -1128,6 +1164,9 @@ pub struct SessionState {
     admission_phase: AdmissionPhase,
     admission_gate_dir: Option<PathBuf>,
     control_pending: Vec<ControlConnection>,
+    capture_pending: BTreeMap<u64, capture::PendingCapture>,
+    capture_done: BTreeMap<u64, capture::CaptureDone>,
+    next_capture_seq: u64,
     /// Other pending control connections while `service_control` holds the
     /// pending list locally (excludes the connection being serviced) so status
     /// reports an accurate pending count during command execution.
@@ -1719,6 +1758,20 @@ impl SessionState {
                 if *arena {
                     self.worker.shadow.push_remove(*seq, *surface);
                 }
+            }
+            WorkerStateEffect::CaptureArena {
+                capture_id,
+                snapshots,
+                offsets,
+            } => {
+                for snapshot in snapshots {
+                    if let Some(entry) = self.snapshots.get_mut(snapshot) {
+                        entry.sent_epochs.insert(epoch);
+                    }
+                }
+                self.worker
+                    .shadow
+                    .push_capture(*capture_id, offsets.clone());
             }
         }
     }
@@ -2780,6 +2833,7 @@ impl SessionState {
         self.recovering_from_failure = true;
         self.worker.pending_spawn = None;
         self.retire_or_kill_current(reason);
+        self.capture_fail_pending();
         if let Some(next_epoch) = self.core.epoch.0.checked_add(1) {
             if let PresenterOutcome::Fallback {
                 from,
@@ -2869,6 +2923,31 @@ impl SessionState {
                     if e == epoch.0 {
                         self.handle_worker_failure(WorkerEpoch(e), FailureReason::WorkerError, 0);
                     }
+                }
+                true
+            }
+            Message::Captured {
+                epoch: e,
+                capture_id,
+                width,
+                height,
+                byte_len,
+                hash,
+            } => {
+                if e == epoch.0 {
+                    self.worker.last_progress = now;
+                    self.capture_finish_success(e, capture_id, width, height, byte_len, hash);
+                }
+                true
+            }
+            Message::CaptureFailed {
+                epoch: e,
+                capture_id,
+                code,
+            } => {
+                if e == epoch.0 {
+                    self.worker.last_progress = now;
+                    self.capture_finish_failed(e, capture_id, code);
                 }
                 true
             }
@@ -3006,11 +3085,19 @@ impl SessionState {
                         continue;
                     }
                     let connection = self.clients.register();
+                    let data_control_trusted = socket_peercred(&stream).ok().is_some_and(|cred| {
+                        selection::data_control_peer_trusted(
+                            &self.config.trusted_data_control,
+                            cred.pid.as_raw_pid(),
+                            cred.uid.as_raw(),
+                        )
+                    });
                     let data = Arc::new(PikesClientData {
                         connection,
                         compositor_state: CompositorClientState::default(),
                         registry: self.clients.clone(),
                         trusted_locker_channel,
+                        data_control_trusted,
                     });
                     match display.handle().insert_client(stream, data) {
                         Ok(_client) => {
@@ -3520,6 +3607,7 @@ impl SessionState {
         self.lock_surface_records.clear();
         self.pre_lock_wm_focus = self.wm.focused();
         self.cancel_pending_target_for_lock();
+        self.capture_fail_pending();
         let _ = self.dismiss_all_popups();
         // Immediately suppress ordinary input routing and emit leave events.
         self.set_lock_input_active(true);
@@ -3931,6 +4019,7 @@ impl SessionState {
         self.lock_owner = Some(lock.clone());
         self.lock_required_generation = 0;
         self.lock_retain_on_loss = false;
+        self.capture_fail_pending();
         // Input isolation was already active in Lost; keep it active.
         self.set_lock_input_active(true);
         let blank = self.ensure_secure_blank_layer();
@@ -3986,6 +4075,7 @@ impl SessionState {
         self.lock_phase = SessionLockPhase::Lost;
         self.input.clear_serial_grants();
         self.selection_cancel_for_lock();
+        self.capture_fail_pending();
         self.lock_retain_on_loss = retain;
         self.lock_lost_owner_connection = Some(connection);
         self.lock_takeover_challenges.clear();
@@ -5122,12 +5212,19 @@ impl SessionState {
         }
         let mut reaped = 0usize;
         let mut keep = Vec::with_capacity(self.control_pending.len());
+        let mut aborted = Vec::new();
         for conn in self.control_pending.drain(..) {
             if reaped < MAX_CONTROL_REAPS_PER_ITERATION && now >= conn.deadline {
+                if let Some(capture_id) = conn.capture {
+                    aborted.push(capture_id);
+                }
                 reaped += 1;
             } else {
                 keep.push(conn);
             }
+        }
+        for capture_id in aborted {
+            self.capture_abort(capture_id);
         }
         self.control_reaped = self.control_reaped.saturating_add(reaped as u64);
         self.control_pending = keep;
@@ -5135,6 +5232,7 @@ impl SessionState {
 
     fn process_timers(&mut self, now: Instant) {
         self.reap_expired_control(now);
+        self.capture_expire(now);
         self.expire_input_source_handshake(now);
         if let Some((epoch, deadline)) = self.worker.pending_spawn {
             if now >= deadline {
@@ -5217,6 +5315,7 @@ impl SessionState {
                             pid,
                             uid,
                             trusted_locker: self.peer_is_trusted_locker(pid, uid),
+                            capture: self.peer_is_capture_controller(pid, uid),
                         }
                     });
                     self.control_pending
@@ -5266,7 +5365,7 @@ impl SessionState {
             }
             serviced += 1;
             let mut done = false;
-            if !conn.responded {
+            if !conn.responded && conn.capture.is_none() {
                 let mut command: Option<String> = None;
                 let mut too_long = false;
                 for _ in 0..MAX_CONTROL_READ_CALLS_PER_CONNECTION {
@@ -5306,44 +5405,45 @@ impl SessionState {
                     conn.response = b"err control line too long\n".to_vec();
                     conn.responded = true;
                 } else if let Some(command) = command {
-                    let response = self.execute_control(&command, conn.peer);
-                    conn.response = if response.len() > MAX_CONTROL_RESPONSE_BYTES {
-                        b"err response too large\n".to_vec()
-                    } else {
-                        response.into_bytes()
-                    };
-                    conn.responded = true;
+                    conn.read_len = 0;
+                    match self.execute_control(&command, conn.peer) {
+                        control::ControlDispatch::Reply(response) => {
+                            conn.response = if response.len() > MAX_CONTROL_RESPONSE_BYTES {
+                                b"err response too large\n".to_vec()
+                            } else {
+                                response.into_bytes()
+                            };
+                            conn.responded = true;
+                        }
+                        control::ControlDispatch::CapturePending(capture_id) => {
+                            conn.capture = Some(capture_id);
+                        }
+                    }
+                }
+            }
+            if !conn.responded {
+                if let Some(capture_id) = conn.capture {
+                    if let Some(done) = self.capture_done.remove(&capture_id) {
+                        conn.capture = None;
+                        conn.response_fd = done.fd;
+                        conn.response = if done.response.len() > MAX_CONTROL_RESPONSE_BYTES {
+                            conn.response_fd = None;
+                            b"err response too large\n".to_vec()
+                        } else {
+                            done.response.into_bytes()
+                        };
+                        conn.responded = true;
+                    }
                 }
             }
             if !done && conn.responded && write_budget > 0 {
-                loop {
-                    if conn.response_offset >= conn.response.len() {
-                        done = true;
-                        break;
-                    }
-                    if write_budget == 0 {
-                        break;
-                    }
-                    let end = (conn.response_offset + write_budget).min(conn.response.len());
-                    match conn.stream.write(&conn.response[conn.response_offset..end]) {
-                        Ok(0) => {
-                            done = true;
-                            break;
-                        }
-                        Ok(n) => {
-                            conn.response_offset += n;
-                            write_budget -= n;
-                            conn.note_progress(now);
-                        }
-                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
-                        Err(_) => {
-                            done = true;
-                            break;
-                        }
-                    }
-                }
+                done = capture::write_control_response(&mut conn, &mut write_budget, now);
             }
-            if !done {
+            if done {
+                if let Some(capture_id) = conn.capture.take() {
+                    self.capture_abort(capture_id);
+                }
+            } else {
                 keep.push(conn);
             }
         }
@@ -5378,6 +5478,7 @@ impl SessionState {
         self.adapter.cleanup();
         self.input_source = None;
         self.input_source_pending.clear();
+        self.capture_drain_transport();
         let _ = fs::remove_file(self.runtime_dir.join(&self.config.socket_name));
         let _ = fs::remove_file(&lock_socket_path);
         let _ = fs::remove_file(
@@ -5595,6 +5696,7 @@ pub fn run_session(mut config: SessionConfig) -> Result<(), String> {
         ));
     }
     config.trusted_data_control = trust::canonicalize_allowlist(&config.trusted_data_control);
+    capture::validate_and_canonicalize_controllers(&mut config.trusted_controllers)?;
     let mut theme_background = None;
     let mut theme_foreground = None;
     let mut theme_accent = None;
@@ -5805,6 +5907,9 @@ pub fn run_session(mut config: SessionConfig) -> Result<(), String> {
         admission_phase: AdmissionPhase::Admitted,
         admission_gate_dir: config.admission_gate_dir.clone(),
         control_pending: Vec::new(),
+        capture_pending: BTreeMap::new(),
+        capture_done: BTreeMap::new(),
+        next_capture_seq: 1,
         control_in_service: 0,
         control_accepted: 0,
         control_reaped: 0,
@@ -6312,6 +6417,9 @@ mod tests {
             admission_phase: AdmissionPhase::Admitted,
             admission_gate_dir: None,
             control_pending: Vec::new(),
+            capture_pending: BTreeMap::new(),
+            capture_done: BTreeMap::new(),
+            next_capture_seq: 1,
             control_in_service: 0,
             control_accepted: 0,
             control_reaped: 0,

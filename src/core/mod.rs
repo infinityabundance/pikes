@@ -115,6 +115,13 @@ pub const MAX_MESSAGE_BYTES: usize = 64 * 1024;
 pub const MAX_IN_FLIGHT: usize = 64;
 pub const MAX_PENDING_CALLBACKS: usize = 128;
 pub const MAX_FDS_PER_MESSAGE: usize = 33;
+/// Bounded authorized window-capture geometry/bytes. Capture is an explicit
+/// agent primitive, not a continuous screenshot service; larger windows are
+/// rejected with `capture_too_large`.
+pub const MAX_CAPTURE_DIM: u32 = 1024;
+pub const MAX_CAPTURE_PIXELS: usize = (MAX_CAPTURE_DIM as usize) * (MAX_CAPTURE_DIM as usize);
+pub const MAX_CAPTURE_BYTES: usize = MAX_CAPTURE_PIXELS * 3;
+pub const MAX_CAPTURE_FILE_BYTES: usize = MAX_CAPTURE_BYTES + 64;
 
 /// Number of replacement worker attempts allowed after the initial worker
 /// fails before the authority enters `Degraded`.

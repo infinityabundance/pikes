@@ -999,12 +999,34 @@ impl GlesWorker {
                     }
                     self.handle_remove(seq, surface)?;
                 }
+                Message::Capture {
+                    epoch, capture_id, ..
+                }
+                | Message::CaptureArena {
+                    epoch, capture_id, ..
+                } => {
+                    drop(fds);
+                    if epoch == self.epoch {
+                        let _ = self.send(
+                            &Message::CaptureFailed {
+                                epoch: self.epoch,
+                                capture_id,
+                                code: 3,
+                            },
+                            &[],
+                        );
+                    }
+                }
                 Message::Shutdown { epoch } => {
                     if epoch == self.epoch {
                         return Ok(());
                     }
                 }
-                Message::Ready { .. } | Message::Presented { .. } | Message::Error { .. } => {
+                Message::Ready { .. }
+                | Message::Presented { .. }
+                | Message::Error { .. }
+                | Message::Captured { .. }
+                | Message::CaptureFailed { .. } => {
                     return Err("authority sent worker-only message".to_string());
                 }
             }

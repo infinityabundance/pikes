@@ -329,7 +329,7 @@ fn control_plane_reversible_layout_slice_inspect_events_apply_rollback() {
     let caps_response = sess.control(&ControlCommand::Capabilities.render_request_json());
     assert!(caps_response.len() <= 28 * 1024);
     assert_eq!(str_field(&caps, "protocol"), "pikes-control");
-    assert_eq!(u64_field(&caps, "protocol_version"), 3);
+    assert_eq!(u64_field(&caps, "protocol_version"), 4);
     let ops: Vec<&str> = array_field(&caps, "operations")
         .iter()
         .filter_map(|op| op.field("name").and_then(JsonValue::as_str))
@@ -342,7 +342,8 @@ fn control_plane_reversible_layout_slice_inspect_events_apply_rollback() {
             "events",
             "validate",
             "apply",
-            "rollback"
+            "rollback",
+            "capture"
         ]
     );
     let actions = array_field(&caps, "actions");
@@ -374,8 +375,8 @@ fn control_plane_reversible_layout_slice_inspect_events_apply_rollback() {
     assert!(schemas.iter().any(|schema| {
         schema.field("name").and_then(JsonValue::as_str) == Some("capability_confirmation_level")
     }));
-    // Freeze: exactly six operations, no extras; apply/rollback require both
-    // expected session and expected generation; validate checks are optional.
+    // Freeze: six operations plus capture, no extras; apply/rollback require
+    // both expected session and expected generation; validate checks are optional.
     for op in array_field(&caps, "operations") {
         let name = str_field(op, "name");
         let requires_session = bool_field(op, "requires_expected_session");
@@ -402,7 +403,7 @@ fn control_plane_reversible_layout_slice_inspect_events_apply_rollback() {
     );
     assert_eq!(
         str_field(authorization, "scoped_agent_permissions"),
-        "none_not_implemented"
+        "explicit_trusted_controller_exe_capability_capture_only"
     );
     assert_eq!(
         str_field(authorization, "agent_identity"),
@@ -1254,7 +1255,7 @@ fn control_plane_reversible_layout_slice_inspect_events_apply_rollback() {
         .any(|item| item.as_str() == Some("layout.move_window")));
     // Request over the canonical request bound is rejected as invalid_request.
     let oversized_request = format!(
-        "{{\"protocol_version\":3,\"op\":\"events\",\"since\":0,\"padding\":\"{}\"}}",
+        "{{\"protocol_version\":4,\"op\":\"events\",\"since\":0,\"padding\":\"{}\"}}",
         "x".repeat(420)
     );
     let oversized_response = sess.control(&oversized_request);

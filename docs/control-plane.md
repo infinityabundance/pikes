@@ -16,32 +16,38 @@ transport or arbitrary command execution** anywhere in the control plane.
 | **Validate** | Authority checks a closed typed action, preconditions and optional expected session/layout generation against current state without mutating | **IMPLEMENTED (dry-run):** `control {"op":"validate",...}` / `pikes validate` returns predicted workspace/order/focus/visibility/configure/layout delta + predicted layout/authority/scene generations (`presentation_independent=true`), or explicit validation errors (`stale_session`/`stale_layout_generation`/`unknown_window` when applicable). Pure WM simulation; no side effects. |
 | **Apply + Verify** | Session-and-layout-generation-checked atomic apply of an explicit window/workspace target through the shared native command reducer and WM transaction path, bounded outcome record, separate accepted / worker-confirmed / parent-acknowledged / parent-presentation-confirmed / physical-presentation-confirmed milestones | **IMPLEMENTED (closed action set):** `control {"op":"apply",...}` / `pikes apply` supports the eight closed actions below (`layout.move_window`, `layout.swap_window`, `focus.window`, `focus.direction`, `workspace.switch`, `window.toggle_float`, `window.toggle_fullscreen`, `window.close`) with explicit `window_id`/`target_workspace` where applicable, requiring `--wm`, unlocked session, exact `expected_session_id`, exact `expected_layout_generation` and no pending WM target/backpressure. Control-plane actions validate/apply through the same pure `WmCommand` reducer used by physical bindings and the Lua adapter. Responses/events distinguish `accepted` from `worker_confirmed` (exact worker scene-ack watermark >= transaction scene generation with unchanged layout intent), `parent_acknowledged` (only when the nested parent-Wayland presenter actually received a parent frame callback/buffer release; available only with the non-default `nested-presenter` feature; parent-side progress, not display proof), `parent_presentation_confirmed` (only actual parent presentation feedback protocol evidence; unavailable and never emitted because this checkout binds none) and `physical_presentation_confirmed` (never emitted/claimed on software, nested or synthetic guest paths). `window.close` returns `status:"close_requested"` and is irreversible. |
 | **Rollback** | Session-and-layout-generation-checked atomic inverse of a bounded reversible transaction | **IMPLEMENTED (bounded history):** `control {"op":"rollback",...}` / `pikes rollback TXN` requires the current `expected_session_id` and `expected_layout_generation`, and reverts a committed reversible transaction (`layout.move_window`, `layout.swap_window`, `focus.window`, `focus.direction`, `workspace.switch`, `window.toggle_float`, `window.toggle_fullscreen`) when target windows are still live/non-reused, current layout intent (WM/layer) matches the after-state, and the session is unlocked. `window.close` transactions and rollback records are irreversible and rejected with `irreversible_transaction` (no fake undo). History is bounded (16 records), NOT portable across authority sessions, and rollback itself is recorded as a transaction/event. |
+| **Capture (agent primitive)** | Explicit authorized on-demand capture of one regular toplevel window's own committed surface hierarchy (toplevel + popups + subsurfaces) in window-local content coordinates, with generations/freshness and out-of-band image fd | **IMPLEMENTED (explicit default-deny capability, D129/§42):** `control {"op":"capture","window_id":N,...}` / `pikes capture --window ID [--output PATH]`; requires same-UID peer + configured `--trusted-agent-capture PATH`/`--trusted-controller PATH,caps` capture capability + unlocked running session; rejects unauthorized/locked/busy/stale/unknown/destroyed/unmapped/oversized targets; software/nested worker materializes over existing snapshots/IPC into an authority memfd as PPM P6 and hashes it; GPU/guest/in-process report `capture_unavailable` honestly; metadata ≤4 KiB + `SCM_RIGHTS` fd, max 1024×1024/1,048,576 px, 4 pending/2 s; hidden workspaces supported; no pixel/hash in status/journal/diagnose/events/logs and no continuous screenshot service or authority encoder. |
 | **Propose** | Optional external diagnostic process/model reads bounded redacted evidence and returns a typed proposal | **NOT IMPLEMENTED — open gate.** No diagnostic/model process, proposal schema, LLM/model runtime or provider integration exists. |
 
 All stages are **model-optional**: deterministic recovery, lock/unlock,
 presentation and courts never wait for a model or control-plane transaction.
 Interfaces are local Unix-socket only (`ctl.sock` in the private 0700 runtime
 dir, same-uid peer check); there is no network transport and no daemon.
-Authorization is **local same-UID private-socket CLI trust only**: no
-delegated, scoped, per-agent or role-based permission model is implemented or
-advertised (`capabilities.authorization` states this explicitly and marks
-delegated/scoped agent permissions unsupported). The six operations are frozen
-(`capabilities`, `inspect`, `events`, `validate`, `apply`, `rollback`).
+Authorization is **local same-UID private-socket CLI trust only** for
+observation and layout mutations: no delegated, per-agent or role-based
+permission model is implemented. Capture is the sole narrow scoped capability
+(`scoped_agent_permissions = explicit_trusted_controller_exe_capability_capture_only`):
+an explicit trusted-controller executable allowlist + `capture` bit + unlocked
+session, default deny; executable trust is not hostile same-UID isolation and
+no delegated agent identity exists (`capabilities.authorization` states this
+explicitly and marks general scoped/delegated agent permissions unsupported).
+The six layout/observation operations remain frozen; `capture` is the
+documented seventh agent-primitive exception (D129/§42).
 
 ## Canonical protocol (single source: `src/core/control.rs`)
 
 One versioned, typed protocol is shared by the authority, the CLI and external
 local adapters:
 
-- **Protocol:** `pikes-control`, `protocol_version = 3` (D88 added the closed
-action set/shared WM vocabulary fields; version 2 was the single
-`layout.move_window` slice), one bounded JSON
+- **Protocol:** `pikes-control`, `protocol_version = 4` (D129 added explicit
+  `capture`; D88 added the closed action set/shared WM vocabulary fields;
+  version 2 was the single `layout.move_window` slice), one bounded JSON
   request/response object per newline-delimited `ctl.sock` command
   (`control <json>`). Requests are limited to 400 bytes JSON (within the
   existing 512-byte control line bound); responses are capped at 32 KiB
   globally (`MAX_CONTROL_RESPONSE_BYTES`) with per-operation bounds
   (capabilities ≤28 KiB, inspect ≤32 KiB, events ≤32 KiB, validate/apply/
-  rollback ≤16 KiB).
+  rollback ≤16 KiB, capture metadata ≤4 KiB with pixels only out-of-band).
 - **Canonical definitions:** `src/core/control.rs` is the single source of
   truth for operation names/permissions, the closed action enum, error codes,
   limits, session/generation semantics, request parsing, pure simulation and
@@ -60,17 +66,21 @@ action set/shared WM vocabulary fields; version 2 was the single
   requests are rejected with a canonical `ok:false` error response
   (`invalid_request`, `unsupported_version`, `invalid_action`,
   `unsupported_action`, `invalid_target`, `stale_session`,
-  `stale_layout_generation`, `unknown_window`, `window_gone`, `unauthorized`, ...) without state change or panic.
+  `stale_layout_generation`, `unknown_window`, `window_gone`, `unauthorized`,
+  `locked`, `busy`, `capture_too_large`, `capture_unavailable`, ...) without
+  state change or panic.
 - **Response envelope:** `{"ok":true|false,"protocol":"pikes-control",
-  "protocol_version":3,"op":"...",...}`; success responses include
+  "protocol_version":4,"op":"...",...}`; success responses include
   `authority_session_id`, `authority_state_generation`, `layout_generation` and
   `presentation_seq` (capabilities is static/self-describing). Errors include a
   closed `error` code plus `expected_layout_generation`/`current_layout_generation`
   where relevant and the same current stamps.
-- **Operations (6):** `capabilities`, `inspect`, `events` (read-only);
-  `validate` (dry-run read); `apply`, `rollback` (authorize/mutate). The CLI
-  `--json` output is the exact canonical response; local `pikes capabilities`
-  renders the same canonical document from the shared module.
+- **Operations (7):** `capabilities`, `inspect`, `events` (read-only);
+  `validate` (dry-run read); `capture` (authorized read-only materialization
+  with explicit controller capability, §42); `apply`, `rollback` (authorize/
+  mutate). The CLI `--json` output is the exact canonical response; local
+  `pikes capabilities` renders the same canonical document from the shared
+  module.
 - **No hooks required in production:** the control plane is production code
   (not feature-gated by `lab-hooks`); `lab-hooks` remains non-default and
   absent from production builds.
@@ -89,6 +99,8 @@ pikes validate (move WINDOW_ID --workspace N | swap WINDOW_ID --direction D |
     [--session ID] [--if-layout-gen G] --runtime-dir DIR [--json]
 pikes apply (same action forms) --session ID --if-layout-gen G --runtime-dir DIR [--json]
 pikes rollback TXN --session ID --if-layout-gen G --runtime-dir DIR [--json]
+pikes capture --window WINDOW_ID [--output PATH] [--session ID] [--if-layout-gen G] \
+    --runtime-dir DIR [--json]
 ```
 
 Without `--json`, the CLI prints a concise human summary derived from the
@@ -101,17 +113,22 @@ and 1 for `ok:false`/transport failure; `validate` reports `valid:false` with
 ### `capabilities`
 
 Self-describing interface generated from the canonical tables and
-presentation-only documentation: protocol version; the frozen six operations
-with permission (`read` vs `authorize_mutate`), read-only flag,
+presentation-only documentation: protocol version (4); the seven operations
+(six frozen plus explicit `capture`) with permission (`read` vs
+`authorize_mutate` vs `authorize_capture`), read-only flag,
 expected-layout-generation and expected-session requirements, transport and response
 bound; supported actions with reversibility, `requires_window_id`,
 target-workspace range, preconditions and reverse action; explicit `unsupported_actions` (`config.set`,
 `presenter.set_preference`, `lock.takeover`, `input.inject`,
 `layout.swap_focused`, `arbitrary_command`); permissions, an explicit
-`authorization` object (local same-UID private-socket CLI trust only; no
-delegated/scoped/per-agent/role-based permissions), constraints, limits
+`authorization` object (local same-UID private-socket CLI trust only;
+`delegated_agent_permissions=none_not_implemented`;
+`scoped_agent_permissions=explicit_trusted_controller_exe_capability_capture_only`;
+`agent_identity=not_supported_local_same_uid_only`; no general per-agent/role/
+scoped model), constraints, limits
 (request/response/inspect/events/mutation/event-record/history/scene/window
-cap), three-counter generation/session semantics (authority state, layout intent,
+cap plus `max_capture_response_bytes` and capture file/pending bounds),
+three-counter generation/session semantics (authority state, layout intent,
 presentation sequence; window identity scheme; `presentation_binding` and
 closed `presentation_outcomes=presented_or_presentation_superseded`),
 `confirmation_levels` (`accepted`/`worker_confirmed` available;
@@ -124,11 +141,13 @@ layout intent; `parent_acknowledged` available only when built with
 `physical_presentation_confirmed` unavailable on software/nested/synthetic
 guest paths with `evidence=not_available_software_nested_guest_paths`), every response schema
 descriptor and explicit `unsupported` capabilities (including
-`delegated_agent_permissions`, `scoped_agent_permissions`,
+`delegated_agent_permissions`, general `scoped_agent_permissions` (the bounded
+capture-only controller capability is explicit), `continuous_screenshot_service`,
+`gpu_backed_capture`, `clipboard_history_or_sync`,
 `physical_presentation_confirmed_unavailable_software_nested_guest`, LLM inference, network
 transport, arbitrary command execution, general config transactions, agent
-proposal engine, control-protocol lock takeover/input injection,
-pixel/clipboard access, shell evaluation).
+proposal engine, control-protocol lock takeover/input injection, shell
+evaluation).
 
 ### `inspect <target>`
 
@@ -250,9 +269,13 @@ structurally equals an earlier one (A→B→A advances the monotonic generation)
 Content-only commits that advance scene generation before the ack do not lose
 this milestone; worker kill/restart with unchanged layout generation preserves
 pending eligibility and a replacement worker's covering ack can promote it.
-No event ever emits `parent_presentation_confirmed` or
+no event ever emits `parent_presentation_confirmed` or
 `physical_presentation_confirmed` on software headless, nested or synthetic
 guest paths; a transaction's `applied` milestone never implies presentation.
+The bounded `capture` event kind records only outcome
+(`requested`/`fresh_worker`/`unavailable`/`rejected`), `window_id`, `width`
+and `height` (dims zero on rejected requests); it never includes pixels, image
+hash, image bytes, output paths or a presentation-success claim.
 The five levels are defined in `capabilities.confirmation_levels`: `accepted`
 (authority atomic apply), `worker_confirmed` (exact worker scene ack),
 `parent_acknowledged` (parent frame callback/buffer release; not display
@@ -289,6 +312,12 @@ were dropped); `missed` reports gap + records omitted by the read bound;
   frames are acknowledged/presented; reported separately in inspect/events and
   never conflated with `layout_generation`. `validate` predictions are
   presentation-independent (`presentation_independent:true`).
+- **Capture generations/freshness (D129/§42):** `capture` responses carry
+  `content_generation` (opaque hierarchy content fingerprint, independent of
+  layout placement), `geometry_generation` (= `layout_generation` at request),
+  `worker_epoch`, monotonic `capture_seq`, and `freshness=fresh_worker` only
+  after epoch-matched worker success + validated PPM header/size/hash, else
+  `unavailable`; these are capture metadata, not user-presentation proof.
 
 Worked rule: a conditional layout transaction is invalidated by user layout/
 window/focus/workspace changes or lock/unlock, but NOT by a video/animation
@@ -450,23 +479,42 @@ worker kill/recovery, in `tests/control_plane.rs`,
 
 ### Permissions / authorization boundary
 
-- **Local same-UID private-socket CLI trust only.** The runtime directory is
-  `0700` and `ctl.sock` is private; the authority verifies the same-uid peer
-  credential on every canonical control request (`unauthorized` otherwise).
-  There is no network socket, no shell evaluation, no arbitrary command
-  execution and **no delegated, scoped, per-agent or role-based permission
-  model**: capabilities advertises this explicitly and lists
-  `delegated_agent_permissions`/`scoped_agent_permissions` as unsupported.
-  Do not treat any response as evidence of scoped agent authorization.
+- **Local same-UID private-socket CLI trust + explicit capture capability.** The
+  runtime directory is `0700` and `ctl.sock` is private; the authority verifies
+  the same-uid peer credential on every canonical control request
+  (`unauthorized` otherwise). There is no network socket, no shell evaluation,
+  no arbitrary command execution and **no delegated, per-agent or role-based
+  permission model**: capabilities advertises this explicitly and lists
+  `delegated_agent_permissions`/general `scoped_agent_permissions` as
+  unsupported. Do not treat any response as evidence of delegated agent
+  identity. The sole scoped capability is capture-only:
+  `scoped_agent_permissions=explicit_trusted_controller_exe_capability_capture_only`,
+  requiring the peer executable to match an explicit
+  `--trusted-agent-capture PATH`/`--trusted-controller PATH,caps` capture bit
+  (closed bits `capture`=1/`input`=2, max 8 canonicalized paths; default deny)
+  in an unlocked session; executable allowlisting among same-UID processes is
+  not hostile same-UID isolation and is not a general agent permission system.
 - Read operations need only the same-uid private channel; mutations (`apply`,
   `rollback`) additionally require enabled authority semantics (`--wm` for
   layout actions), an unlocked session, an exact expected session id
   (`stale_session` on mismatch, including after a fresh authority restart), an
   exact expected layout generation (`stale_layout_generation`), and no
   conflicting pending target. Locked sessions fail closed (`locked`).
+- `capture` additionally requires the explicit controller capability above, a
+  regular mapped toplevel target, an unlocked running session, optional exact
+  session/layout preconditions when supplied, and ≤1024×1024/1,048,576 px
+  bounds; it rejects `unauthorized`, `locked`, `busy`, `stale_session`,
+  `stale_layout_generation`, `unknown_window`, `invalid_target`, `window_gone`,
+  `capture_too_large` and honest unavailable states. A `window_id` is a target
+  identifier, not a permission token. Pending captures fail closed on lock and
+  worker failure; no pre-lock pixels are delivered under lock. The authority
+  does not compose/encode/log pixels; only the explicitly authorized controller
+  receives the worker-materialized image fd.
 - The authority remains the sole owner of validation and application; the
-  control plane cannot inject input, read pixels/clipboard, change lock policy
-  or bypass buffer-retirement/epoch safety.
+  control plane cannot inject input, read clipboard, change lock policy,
+  expose pixels in observation/status/journal/diagnose/events or bypass
+  buffer-retirement/epoch safety. The only pixel-bearing path is explicit
+  authorized `capture` delivering a bounded worker-materialized PPM fd.
 
 ### Confirmation levels (honest evidence vocabulary)
 
@@ -512,7 +560,9 @@ cleared) → optional `rollback` (session + layout generation/precondition check
 `presentation_seq`; events include per-record `session_id`, `layout_generation`,
 `presentation_seq` and optional `acked_scene_generation`.
 Response/record bounds: request 400 B, response 32 KiB, capabilities 28 KiB,
-inspect 32 KiB, events 32 KiB/64 records, mutation 16 KiB, history 16
+inspect 32 KiB, events 32 KiB/64 records, mutation 16 KiB, capture metadata
+4 KiB (+ image descriptor out-of-band; max 1024×1024/1,048,576 px, PPM file
+≤3·pixels+64 B, max 4 pending captures, 2 s pending timeout), history 16
 transactions, scene layers 32 reported, windows 16 reported.
 
 ### Performance and fairness (D73, §36)
@@ -557,29 +607,36 @@ compromised same-UID process.
   never journaled.
 - The authority retains sole ownership of validation/application and cannot be
   asked through the control/diagnostic interface to execute arbitrary
-  commands, inject input, read pixels/clipboard, disable locks or bypass
-  retirement. Unsupported actions fail explicitly (`unsupported_action`).
+  commands, inject input, read clipboard, disable locks or bypass retirement.
+  Unsupported actions fail explicitly (`unsupported_action`). Capture is the
+  bounded explicit-capability exception returning a worker-materialized image
+  fd to an authorized controller; pixels/hashes never enter status, diagnose,
+  journal, events or authority logs, and no continuous screenshot service
+  exists.
 
 ## Non-claims / remaining open gates
 
-The frozen six-operation protocol implements the eight closed actions above
-through the shared native command reducer: reversible move/swap/focus/
-workspace/float/fullscreen plus irreversible `window.close`. This is still a
-**minimal** WM semantics surface: deterministic dwindle tiling, ten
-workspaces, minimal closed gaps/focus borders, deterministic
-floating/fullscreen geometry and directional focus only — no full layout/
-decoration/monitor/visual effects/popups/CSD config rules,
-no full Hyprland config/Lua
-semantics/IPC, and no Omarchy shell integration. There is **no** general
-configuration transaction system, presenter/policy mutation action, delegated/
-scoped agent permission model, agent proposal engine, LLM/inference/model
-runtime or provider integration, no network transport, no durable/system-
-journal pipeline, no real Omarchy shell/Hyprland execution/Xwayland, no
-PAM/seat/logind/VT, and no physical GPU/DRM/KMS scanout. The software headless
-worker has no kernel scanout/fence evidence, so `physical_presentation_confirmed` is
-explicitly unavailable and never emitted. Authorization is local same-UID
-private-socket CLI trust only; permissions and confirmation levels are lab
-contracts, not hardware security or real-time guarantees. The external `lab/journal_export.sh` remains an offline lab
+The frozen six-operation protocol (plus the explicit `capture` agent-primitive
+exception, seven total) implements the eight closed actions above through the
+shared native command reducer: reversible move/swap/focus/workspace/float/
+fullscreen plus irreversible `window.close`. This is still a **minimal** WM
+semantics surface: deterministic dwindle tiling, ten workspaces, minimal closed
+gaps/focus borders, deterministic floating/fullscreen geometry and directional
+focus only — no full layout/decoration/monitor/visual effects/popups/CSD
+config rules, no full Hyprland config/Lua semantics/IPC, and no Omarchy shell
+integration. There is **no** general configuration transaction system,
+presenter/policy mutation action, delegated/general scoped agent permission
+model or agent identity, agent proposal engine, LLM/inference/model runtime or
+provider integration, no network transport, no durable/system-journal
+pipeline, no real Omarchy shell/Hyprland execution/Xwayland, no PAM/seat/
+logind/VT, and no physical GPU/DRM/KMS scanout. Capture is on-demand and
+bounded only: no continuous screenshot service, no clipboard history/sync, no
+GPU-backed capture (honest `capture_unavailable`), and no authority image
+encoder. The software headless worker has no kernel scanout/fence evidence, so
+`physical_presentation_confirmed` is explicitly unavailable and never emitted.
+Authorization is local same-UID private-socket CLI trust only plus the narrow
+explicit capture controller capability; permissions and confirmation levels
+are lab contracts, not hardware security or real-time guarantees. The external `lab/journal_export.sh` remains an offline lab
 fixture. Additional actions require a versioned canonical schema change with
 focused tests/courts; general config transactions and optional external
 proposal/model diagnostics remain open gates. Propose (including

@@ -16,7 +16,7 @@ mod lock_fixture;
 
 fn usage() -> ! {
     eprintln!(
-        "usage:\n  pikes session --runtime-dir DIR [--output-size WxH] [--socket NAME] [--worker-stall-ms N] [--worker-retire-grace-ms N] [--snapshot-budget-bytes N] [--snapshot-transport copy|mapped|arena] [--presenter software|accelerated|auto|guest|nested] [--trusted-locker PATH]... [--trusted-input-source PATH]... [--trusted-data-control PATH]... [--input-source] [--bench-in-process-presenter] [--wm]\n  pikes session-supervisor --runtime-root DIR [--freshly-authenticated-startup] [--authority PATH] [--authority-arg ARG]... [--fallback PATH] [--fallback-arg ARG]... [--fallback-ready-file NAME] [--authorized-terminate-unresponsive-ms N] [--isolated-test-env]\n  pikes worker --ipc-fd FD --epoch N --output-fd FD [--output-size WxH] [--import-transport copy|mapped|arena] [--arena-fd FD] [--presenter software|accelerated|guest|nested] [--input-socket PATH]\n  pikes omarchy-adapter --runtime-dir DIR (--once | --watch [--interval-ms N] [--log PATH] | --workspace N | --focus next|prev)\n  pikes ctl --runtime-dir DIR <status|diagnose|journal|omarchy-state|omarchy-workspace N|omarchy-focus next|prev|lock-takeover-challenge|lock-takeover-authorize NONCE|quit>\n  pikes diagnose --runtime-dir DIR | pikes diagnose --schema\n  pikes capabilities [--runtime-dir DIR] [--json]\n  pikes inspect <workspace|scene|renderer|resources|policies|recovery|metrics|surface KEY> --runtime-dir DIR [--explain] [--json]\n  pikes events --runtime-dir DIR [--since N] [--json]\n  pikes validate (move WINDOW_ID --workspace N | ACTION_JSON | --action-json JSON) [--session ID] [--if-layout-gen G] --runtime-dir DIR [--json]\n  pikes apply (move WINDOW_ID --workspace N | ACTION_JSON | --action-json JSON) --session ID --if-layout-gen G --runtime-dir DIR [--json]\n  pikes rollback TXN --session ID --if-layout-gen G --runtime-dir DIR [--json]"
+        "usage:\n  pikes session --runtime-dir DIR [--output-size WxH] [--socket NAME] [--worker-stall-ms N] [--worker-retire-grace-ms N] [--snapshot-budget-bytes N] [--snapshot-transport copy|mapped|arena] [--presenter software|accelerated|auto|guest|nested] [--trusted-locker PATH]... [--trusted-input-source PATH]... [--trusted-data-control PATH]... [--trusted-agent-capture PATH]... [--trusted-controller PATH,caps]... [--input-source] [--bench-in-process-presenter] [--wm]\n  pikes session-supervisor --runtime-root DIR [--freshly-authenticated-startup] [--authority PATH] [--authority-arg ARG]... [--fallback PATH] [--fallback-arg ARG]... [--fallback-ready-file NAME] [--authorized-terminate-unresponsive-ms N] [--isolated-test-env]\n  pikes worker --ipc-fd FD --epoch N --output-fd FD [--output-size WxH] [--import-transport copy|mapped|arena] [--arena-fd FD] [--presenter software|accelerated|guest|nested] [--input-socket PATH]\n  pikes omarchy-adapter --runtime-dir DIR (--once | --watch [--interval-ms N] [--log PATH] | --workspace N | --focus next|prev)\n  pikes ctl --runtime-dir DIR <status|diagnose|journal|omarchy-state|omarchy-workspace N|omarchy-focus next|prev|lock-takeover-challenge|lock-takeover-authorize NONCE|quit>\n  pikes diagnose --runtime-dir DIR | pikes diagnose --schema\n  pikes capabilities [--runtime-dir DIR] [--json]\n  pikes inspect <workspace|scene|renderer|resources|policies|recovery|metrics|surface KEY> --runtime-dir DIR [--explain] [--json]\n  pikes events --runtime-dir DIR [--since N] [--json]\n  pikes validate (move WINDOW_ID --workspace N | ACTION_JSON | --action-json JSON) [--session ID] [--if-layout-gen G] --runtime-dir DIR [--json]\n  pikes apply (move WINDOW_ID --workspace N | ACTION_JSON | --action-json JSON) --session ID --if-layout-gen G --runtime-dir DIR [--json]\n  pikes rollback TXN --session ID --if-layout-gen G --runtime-dir DIR [--json]\n  pikes capture --window WINDOW_ID [--output PATH] [--session ID] [--if-layout-gen G] --runtime-dir DIR [--json]"
     );
     #[cfg(feature = "lab-hooks")]
     eprintln!(
@@ -246,7 +246,7 @@ fn main() -> ExitCode {
                 ExitCode::from(1)
             }
         },
-        "capabilities" | "inspect" | "events" | "validate" | "apply" | "rollback" => {
+        "capabilities" | "inspect" | "events" | "validate" | "apply" | "rollback" | "capture" => {
             match control_cli::run_command(&command, &rest) {
                 Ok(output) => {
                     print!("{}", output.text);
@@ -302,6 +302,7 @@ fn run_session_command(args: &[String]) -> Result<(), String> {
     let mut trusted_lockers: Vec<PathBuf> = Vec::new();
     let mut trusted_input_sources: Vec<PathBuf> = Vec::new();
     let mut trusted_data_control: Vec<PathBuf> = Vec::new();
+    let mut trusted_controllers: Vec<(PathBuf, u8)> = Vec::new();
     #[cfg(feature = "lab-hooks")]
     let mut test_quarantine_hold: Option<PathBuf> = None;
     #[cfg(feature = "lab-hooks")]
@@ -393,6 +394,35 @@ fn run_session_command(args: &[String]) -> Result<(), String> {
                 &mut i,
                 "--trusted-data-control",
             )?)),
+            "--trusted-agent-capture" => {
+                let path = take_value(args, &mut i, "--trusted-agent-capture")?;
+                if path.is_empty() {
+                    return Err("--trusted-agent-capture requires a path".to_string());
+                }
+                trusted_controllers.push((PathBuf::from(path), 1));
+            }
+            "--trusted-controller" => {
+                let spec = take_value(args, &mut i, "--trusted-controller")?;
+                let Some((path, caps)) = spec.split_once(',') else {
+                    return Err(
+                        "--trusted-controller requires PATH,caps (capture[,input])".to_string()
+                    );
+                };
+                if path.is_empty() || caps.is_empty() {
+                    return Err("--trusted-controller path and capabilities required".to_string());
+                }
+                let mut mask = 0u8;
+                for cap in caps.split(',') {
+                    match cap {
+                        "capture" => mask |= 1,
+                        "input" => mask |= 2,
+                        other => {
+                            return Err(format!("unknown trusted-controller capability: {other}"))
+                        }
+                    }
+                }
+                trusted_controllers.push((PathBuf::from(path), mask));
+            }
             #[cfg(feature = "lab-hooks")]
             "--test-quarantine-hold" => {
                 test_quarantine_hold = Some(PathBuf::from(take_value(
@@ -516,6 +546,7 @@ fn run_session_command(args: &[String]) -> Result<(), String> {
     config.trusted_lockers = trusted_lockers;
     config.trusted_input_sources = trusted_input_sources;
     config.trusted_data_control = trusted_data_control;
+    config.trusted_controllers = trusted_controllers;
     config.input_source_enabled = input_source_enabled;
     if let Some(dir) = std::env::var_os("PIKES_ADMISSION_GATE_DIR") {
         if !dir.is_empty() {

@@ -1,12 +1,14 @@
 //! Production control-plane protocol handler (`control <json>` on ctl.sock).
 //!
-//! Implements the six canonical operations from `core::control`:
-//! capabilities, inspect, events, validate, apply and rollback. All reads are
-//! single-dispatch snapshots stamped with the authority state generation;
-//! mutations require the same-uid private socket, an unlocked session, `--wm`
-//! and an exact expected generation. Every response is rendered through the
-//! canonical validating schema builder and bounded before return.
+//! Implements the canonical operations from `core::control`: capabilities,
+//! inspect, events, validate, apply, rollback and the explicit authorized
+//! agent primitive capture. All reads are single-dispatch snapshots stamped
+//! with the authority state generation; mutations require the same-uid private
+//! socket, an unlocked session, `--wm` and an exact expected generation. Every
+//! response is rendered through the canonical validating schema builder and
+//! bounded before return.
 
+use super::control::ControlDispatch;
 use super::*;
 use crate::core::control::{
     parse_request_json, render_error_json, simulate_action, wm_layout_equal, ActionSimulation,
@@ -154,7 +156,7 @@ impl SessionState {
         &mut self,
         request_json: &str,
         peer: Option<ControlPeer>,
-    ) -> String {
+    ) -> ControlDispatch {
         let command = match parse_request_json(request_json) {
             Ok(command) => command,
             Err(error) => {
@@ -167,16 +169,36 @@ impl SessionState {
                     self.core.presented_seq,
                     None,
                 );
-                return format!("{err}\n");
+                return ControlDispatch::Reply(format!("{err}\n"));
             }
         };
         if !Self::control_peer_is_same_uid(peer) {
-            return format!(
+            return ControlDispatch::Reply(format!(
                 "{}\n",
                 self.control_error(command.op_label(), ControlErrorCode::Unauthorized, None)
-            );
+            ));
         }
         let op_label = command.op_label();
+        if let crate::core::control::ControlCommand::Capture {
+            window_id,
+            expected_layout_generation,
+            expected_session_id,
+        } = &command
+        {
+            return match self.capture_start(
+                *window_id,
+                *expected_layout_generation,
+                expected_session_id.as_deref(),
+                peer,
+            ) {
+                Ok(capture_id) => ControlDispatch::CapturePending(capture_id),
+                Err(code) => {
+                    let freshness =
+                        (code == ControlErrorCode::CaptureUnavailable).then_some("unavailable");
+                    ControlDispatch::Reply(format!("{}\n", self.capture_error_for(code, freshness)))
+                }
+            };
+        }
         let (response, bound) = match command {
             crate::core::control::ControlCommand::Capabilities => {
                 (render_capabilities(), MAX_CAPABILITIES_BYTES)
@@ -215,8 +237,9 @@ impl SessionState {
                 self.control_render_rollback(txn, expected_layout_generation, &expected_session_id),
                 MAX_MUTATION_RESPONSE_BYTES,
             ),
+            crate::core::control::ControlCommand::Capture { .. } => unreachable!(),
         };
-        self.control_bound_response(response, bound, op_label)
+        ControlDispatch::Reply(self.control_bound_response(response, bound, op_label))
     }
 
     // -----------------------------------------------------------------------
@@ -1087,6 +1110,15 @@ impl SessionState {
             | JournalKind::WorkerSpawnFailed
             | JournalKind::WorkerRetired => {
                 b.label("reason", failure_code_label(record.a));
+            }
+            JournalKind::Capture => {
+                let outcome = crate::core::journal::CaptureOutcome::from_code(record.a)
+                    .map(crate::core::journal::CaptureOutcome::label)
+                    .unwrap_or("unknown");
+                b.label("outcome", outcome);
+                b.u64("window_id", record.b);
+                b.u64("width", record.c);
+                b.u64("height", record.d);
             }
             _ => {}
         }

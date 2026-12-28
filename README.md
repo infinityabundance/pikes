@@ -64,7 +64,7 @@ authority-state/layout/presentation generations, bounded rollback history,
 session-and-layout-generation-bound mutations, explicit local
 same-UID trust only with no delegated agent permissions, and honest
 `accepted`/`worker_confirmed`/`parent_acknowledged`/`parent_presentation_confirmed`/`physical_presentation_confirmed`
-confirmation levels; `docs/contracts.md` §32/§33/§34/§36, D58/D59/D62/D63/D66/D69/D73). Permanent architecture regression budgets
+confirmation levels; `docs/contracts.md` §32/§33/§34/§36, D58/D59/D62/D63/D66/D69/D73). The control protocol is v4 with the six frozen layout/observation operations plus an explicit authorized per-window `capture` agent primitive (`pikes capture`, worker-materialized PPM fd via `SCM_RIGHTS`, generation/freshness metadata, default-deny trusted-controller executable+capture capability, rejected while locked/stale/unknown/destroyed/oversized, no pixel logs, no continuous screenshot service and honest GPU/guest `capture_unavailable`; §42/D129). Permanent architecture regression budgets
 (production SLOC, authority RSS, idle CPU, normal-frame allocations/copying,
 dependencies, binary size, control-plane interference and repeated statistical
 performance targets) are documented in `docs/architecture-budget.md` and gated
@@ -146,9 +146,10 @@ authority on the headless software output, receives synthetic `wl_keyboard`
 input through a real PTY to `/bin/sh`, and keeps its terminal process,
 connection identity, focus and exact displayed pixels across idle and active
 presentation-worker kills. Minimal protocol additions were a
-`wl_data_device_manager` v3 object graph (later expanded by D121/D124–D127 to
+`wl_data_device_manager` v3 object graph (later expanded by D121/D124–D128 to
 lean clipboard/primary selection fd mediation with real pinned `wl-clipboard
-2.3.0`, conditional trusted data-control and no history/DnD), an expanded
+2.3.0`, per-client visible conditional trusted data-control, deterministic
+offer-exhaustion notification/recovery and no history/DnD), an expanded
 static basic-US keymap subset and toplevel-only scene role handling. This is
 one terminal only: **no broad application compatibility, GPU/DRM/EGL, physical
 seat/input (session lock only as the bounded M1.4 subset), Omarchy/Quickshell
@@ -391,29 +392,43 @@ This is not a daily-driver compositor yet.
   `lab/budget.sh`, `tests/architecture_budget.rs`, `tests/bench.rs`,
   `tests/perf_court.rs`, `docs/architecture-budget.md`,
   `./lab/run budget`/`footprint`/`perf-court`, D67/D71/D73/D84/D85/D86):
-  executable regression gates for trusted production SLOC (26,461 SLOC/36
-  files; total ≤26,500, per-module ≤6,000, focused control budgets; external
-  real-Lua adapter measured separately: 1,526/1,600 Rust SLOC + 627/800 shim
-  lines + 1,958,472/594,104 B binary; adapter budget raised deliberately
-  1,400→1,600 for generation-bound alias transaction state), authority ready RSS (3,772 KiB fresh vs
-  6,144 KiB budget; baseline 3,904 KiB), 400 ms idle CPU/context switches
-  (observed 0/0), steady-state arena allocations/copying (minflt 0, one slot
-  per frame, zero retiring slots, exact snapshot volume), dependency count
-  (64 normal/70 all/125 lock packages), authority binary size (28,308,232 B
-  unstripped / 2,887,576 B stripped vs 30,000,000/3,145,728 B budgets), release control-plane interference outer safety ceilings (2
-  sustained readers; concurrent frame p99 within conservative 5×+50 ms bound;
-  synthetic-key dispatch within 250 ms) and D73 tightened statistical targets
-  (5 patterns × 5 interleaved paired trials: frame p50 delta ≤1 ms, p99 delta
-  ≤2 ms, concurrent frame p99 ≤5 ms, input p99 ≤2 ms, control p99 ≤2 ms with
-  0 errors, ≥1,000 frames/s and ≥5,000 control requests/s; observed worst
-  fresh frame p99 ~0.57 ms / input p99 ~0.53 ms / control p99 ~0.63 ms, zero
-  errors; 1024-binding release lookup mean 64.4 ns / p99 60 ns; fairness investigation found no material starvation and left D35
-  budgets unchanged). Trusted authority artifact footprint is distinguished
-  from complete deployment footprint (split authority+worker RSS ~7.1 MiB idle)
-  in `docs/architecture-budget.md`. Prose/schema descriptions and capabilities
-  rendering live in presentation-only `src/core/control_presentation.rs`;
-  typed validation and canonical JSON stay in the authority. These are lab
-  regression bounds, not hardware or real-time guarantees.
+  executable regression gates for trusted production SLOC (fresh
+  `budget-1798456960`: authority **36,528/37,200 SLOC in 41 files** (D130
+  deliberate measured ceiling; per-module ≤6,000; focused `control.rs`
+  2,673/2,710, `control_presentation.rs` 430/475, `control_plane.rs`
+  1,993/2,020, `control_cli.rs` 934/960; `session/mod.rs` raw 6,758/6,800; D130
+  revision covers per-client data-control visibility/offer exhaustion and
+  authorized window-capture auth/protocol/worker materialization), renderer
+  **1,943/1,980**, nested presenter **1,214/1,225**, complete deployment
+  **41,284/42,100**; external real-Lua adapter measured separately:
+  **1,599/1,600** Rust SLOC + **753/800** shim lines +
+  **2,074,800/2,500,000 B** unstripped / **615,176/1,048,576 B** stripped),
+  authority ready RSS (**4,972/6,144 KiB**; footprint baseline 5,076 KiB),
+  400 ms idle CPU/context switches (observed **0/0 ns/switches**), steady-state
+  arena allocations/copying (minflt 0, one slot per frame, zero retiring slots,
+  exact snapshot volume), dependency count (64 normal/70 all/125 lock
+  packages), authority binary size (**32,965,072/33,500,000 B** unstripped /
+  **3,635,760/3,680,000 B** stripped; combined deployment stripped
+  **4,250,936/4,300,000 B**; fresh `footprint-1798457003`), release
+  control-plane interference outer safety ceilings (2 sustained readers; fresh
+  `budget-1798456960`: 619 ok/0 err; base frame p50/p99 125.7/252.4 µs →
+  concurrent 181.1/241.8 µs within allowed 51,261.8 µs; input p99 23.8→70.5 µs
+  within 250,000 µs) and D73 tightened statistical targets (5 patterns × 5
+  interleaved paired trials: frame p50 delta ≤1 ms, p99 delta ≤2 ms,
+  concurrent frame p99 ≤5 ms, input p99 ≤2 ms, control p99 ≤2 ms with 0
+  errors, ≥1,000 frames/s and ≥5,000 control requests/s; fresh
+  `perf-court-1798457003`: worst pooled frame p50 delta 211,244 ns / p99 delta
+  462,092 ns, worst frame p99 710,054 ns, input p99 564,833 ns, control p99
+  803,829 ns, zero errors, min 2,672.23 frames/s and 24,282.58 control req/s;
+  1024-binding release lookup mean 64.4 ns / p99 60 ns; fairness investigation
+  found no material starvation and left D35 budgets unchanged; full `bench`
+  `bench-1798457005` 17/17 PASS). Trusted authority artifact footprint is
+  distinguished from complete deployment footprint (split authority+worker RSS
+  ~7.1 MiB idle) in `docs/architecture-budget.md`. Prose/schema descriptions
+  and capabilities rendering live in presentation-only
+  `src/core/control_presentation.rs`; typed validation and canonical JSON stay
+  in the authority. These are lab regression bounds, not hardware or real-time
+  guarantees.
 - **Read-only structured diagnostic control plane + external journal export
   fixture** (`ctl diagnose` / `pikes diagnose --runtime-dir DIR`, `pikes
   diagnose --schema`, `lab/journal_export.sh`, `tests/diagnose.rs`,
@@ -513,24 +528,39 @@ This is not a daily-driver compositor yet.
   headless `wl_seat` v5 keyboard + pointer subset (no `wl_touch`, no physical
   devices; contract in `docs/contracts.md` §17), and lean
   `wl_data_device_manager` v3 + `zwp_primary_selection_device_manager_v1` v1
-  clipboard/primary selection mediation (D121/D124–D127; contract §40):
+  clipboard/primary selection mediation (D121/D124–D128; contract §40):
   serial-authorized ownership (user-action serial or scoped single-use
   keyboard focus-enter grant only for the focused eligible client/seat),
   explicit empty-selection focus state machine, focus-scoped offers,
-  source destroy/replacement cancellation, receiver fd forwarded to the
-  source `send` event with no authority payload storage/copy/logging, lock
-  cancellation/no disclosure with documented in-flight fd boundary,
-  fresh-session isolation, worker-replacement preservation, bounded
-  sources/devices/mimes/offers and conditional privileged
-  `zwlr_data_control_manager_v1` v2/`ext_data_control_manager_v1` v1 sharing
-  the same state behind an explicit fail-closed `--trusted-data-control`
-  allowlist (omitted by default). DnD is not implemented (`start_drag` clean
-  no-op); there is no clipboard history/sync/AI/manager and no SSD
-  titlebar/widget toolkit, and layer-shell popups remain unsupported. The
-  pinned image now ships `wl-clipboard 1:2.3.0-1` and real
+  source destroy/replacement cancellation, deterministic offer-exhaustion
+  notification (`Delivery::Deferred`: explicit `selection(NULL)` on transition/
+  focus enter, duplicate suppression, retry/recovery after destroy/disconnect),
+  receiver fd forwarded to the source `send` event with no authority payload
+  storage/copy/logging, lock cancellation/no disclosure with documented
+  in-flight fd boundary, fresh-session isolation, worker-replacement
+  preservation, bounded sources/devices/mimes/offers and conditional
+  privileged `zwlr_data_control_manager_v1` v2/`ext_data_control_manager_v1`
+  v1 sharing the same state behind an explicit fail-closed
+  `--trusted-data-control` executable allowlist (omitted by default and
+  **visible per client** through wayland-server `can_view`; unauthorized
+  clients see no global, a direct bind raises a clean protocol error only on
+  that connection, bind-time authorization remains defense in depth; same-UID
+  executable trust is not hostile isolation). DnD is not implemented
+  (`start_drag` clean no-op); there is no clipboard history/sync/AI/manager
+  and no SSD titlebar/widget toolkit, and layer-shell popups remain
+  unsupported. The pinned image now ships `wl-clipboard 1:2.3.0-1` and real
   `wl-copy`/`wl-paste`/`--watch` are exercised in isolated container and QEMU
   TCG guest sessions; the stock Omarchy clipboard plugin/Quickshell shell is
-  not executed. Output establishment
+  not executed. D129 adds the explicit authorized on-demand per-window
+  `capture` agent primitive (`pikes capture`, protocol v4; worker-materialized
+  PPM P6 via memfd/`SCM_RIGHTS`, stable window id, window-local hierarchy/
+  content coordinates including attached popups/subsurfaces and excluding
+  unrelated windows/panels/borders, hidden workspaces, explicit content/
+  geometry generation + `fresh_worker`/`unavailable` freshness metadata,
+  default-deny controller allowlist/capability, locked/stale/unknown/destroyed/
+  oversized rejection, lock/worker-failure fail-closed, no pixels in status/
+  journal/diagnose/events/logs, honest GPU/guest unavailable; no continuous
+  screenshot service or authority image encoder — contract §42). Output establishment
   is guarded per epoch: a worker is spawned only after that epoch's output
   generation is successfully created, initialized and published; rotation
   failures are deterministic and reportable.
@@ -1160,11 +1190,14 @@ This is not a daily-driver compositor yet.
   fences, direct scanout, presentation-time, fractional scale or multi-output.
 - No **physical** seat, keyboard/pointer input, hotplug, touch/tablet,
   relative-pointer, grabs, key repeat timers, full XKB layout/compose database,
-  cursor rendering, DnD, clipboard history/sync/AI/manager, SSD
+  cursor rendering, DnD, clipboard history/sync/AI/manager, continuous
+  screenshot service, GPU-backed capture or authority image encoder, SSD
   titlebar/widget toolkit, layer-shell popups or full layer-shell;
   minimal xdg popups/subsurfaces/window geometry and minimal server-side
-  border-ring decoration (D109–D116, D122) plus lean clipboard/primary
-  selection fd mediation (D121/D124–D127) are implemented and tested,
+  border-ring decoration (D109–D116, D122), lean clipboard/primary
+  selection fd mediation with per-client data-control visibility/offer
+  exhaustion recovery (D121/D124–D128) and the explicit authorized on-demand
+  per-window capture agent primitive (D129) are implemented and tested,
   including real pinned `wl-clipboard 2.3.0` utilities in isolated Pikes
   container/guest sessions; the stock Omarchy clipboard plugin/Quickshell
   shell remains untested. M1.1 advertises a static basic-US
@@ -1202,8 +1235,9 @@ This is not a daily-driver compositor yet.
   credential handling in the authority—delegated to the trusted locker—no
   physical input, seatd/logind/libseat/VT switching, or production seat
   manager; the §26 guest-only uinput/evdev seat fixture is not a production
-  seat manager or host/physical device); no idle, portals/capture/screen-sharing
-  or Xwayland.
+  seat manager or host/physical device); no idle, portals/screen-sharing or
+  Xwayland; no continuous screenshot capture service (only the explicit
+  bounded authorized per-window `capture` agent primitive, D129).
 - No full Omarchy shell/Hyprland integration and **no real Hyprland
   execution**: M1.5 provides only the bounded native adapter subset
   (`omarchy-state`/workspace/focus) and the Pikes-authored minimal QML slice in
@@ -1224,19 +1258,21 @@ This is not a daily-driver compositor yet.
   notifications, tray, stock clipboard plugin execution, IME,
   Xwayland, multi-output/fractional scaling and physical GPU/DRM/input/seatd/
   logind/VT remain unimplemented (lean clipboard/primary selection mediation
-  D121/D124–D127 is tested separately with deterministic clients and real
+  D121/D124–D128 is tested separately with deterministic clients and real
   pinned `wl-clipboard 2.3.0` in isolated container/guest sessions; no
-  history/sync/AI or DnD). The fixture is sparse and upstream tests rely on Python/Node;
+  history/sync/AI or DnD; explicit authorized per-window capture D129 is a
+  bounded agent primitive, not a shell feature or continuous service). The fixture is sparse and upstream tests rely on Python/Node;
   gate G4 remains open.
 - No diagnostic/model process, model/inference runtime, optional Propose/
   proposal engine or general Propose/Validate/Apply config transaction
   framework (`docs/control-plane.md`). Implemented today: read-only Observe/
   Diagnose (`status`, `omarchy-state`, redacted `journal`, canonical-schema
   `diagnose`/`--schema`, schema-consuming external lab export fixture) and the
-  P1 six-operation local control protocol vertical slice
-  (`capabilities`/`inspect`/`events`/`validate`/`apply`/`rollback`) with
-  eight closed shared-vocabulary actions (seven reversible + irreversible
-  close) and a bounded in-memory transaction/rollback history. The bounded journal remains
+  P1 local control protocol v4 vertical slice (six frozen
+  `capabilities`/`inspect`/`events`/`validate`/`apply`/`rollback` operations
+  plus explicit authorized `capture` agent primitive §42) with eight closed
+  shared-vocabulary actions (seven reversible + irreversible close) and a
+  bounded in-memory transaction/rollback history. The bounded journal remains
   in-memory observational metadata only (no durable incident history, no real
   system-journal integration, no TSDB, no network/LLM integration); additional
   actions, config/presenter/policy mutations, agent proposal engine and

@@ -13,14 +13,14 @@ use super::control::{
     SchemaBuilder, SchemaDef, ACTIONS, ACTION_SCHEMA, APPLY_SCHEMA, CAPABILITIES_SCHEMA,
     CAPABILITY_ACTION_SCHEMA, CAPABILITY_AUTHORIZATION_SCHEMA, CAPABILITY_CONFIRMATION_SCHEMA,
     CAPABILITY_GENERATION_SCHEMA, CAPABILITY_LIMITS_SCHEMA, CAPABILITY_OPERATION_SCHEMA,
-    CAPABILITY_SCHEMA_SCHEMA, CONTROL_PROTOCOL, CONTROL_PROTOCOL_VERSION, DELTA_SCHEMA,
-    DELTA_WINDOW_SCHEMA, DELTA_WORKSPACE_SCHEMA, ERROR_SCHEMA, EVENTS_SCHEMA, EVENT_RECORD_SCHEMA,
-    INSPECT_METRICS_SCHEMA, INSPECT_POLICIES_SCHEMA, INSPECT_RECOVERY_SCHEMA,
+    CAPABILITY_SCHEMA_SCHEMA, CAPTURE_SCHEMA, CONTROL_PROTOCOL, CONTROL_PROTOCOL_VERSION,
+    DELTA_SCHEMA, DELTA_WINDOW_SCHEMA, DELTA_WORKSPACE_SCHEMA, ERROR_SCHEMA, EVENTS_SCHEMA,
+    EVENT_RECORD_SCHEMA, INSPECT_METRICS_SCHEMA, INSPECT_POLICIES_SCHEMA, INSPECT_RECOVERY_SCHEMA,
     INSPECT_RENDERER_SCHEMA, INSPECT_RESOURCES_SCHEMA, INSPECT_SCENE_SCHEMA,
     INSPECT_SURFACE_SCHEMA, INSPECT_WORKSPACE_SCHEMA, MAX_CAPABILITIES_BYTES,
-    MAX_CONTROL_REQUEST_BYTES, MAX_CONTROL_RESPONSE_BYTES, MAX_EVENTS_BYTES, MAX_EVENT_RECORDS,
-    MAX_INSPECT_BYTES, MAX_MUTATION_RESPONSE_BYTES, MAX_SCENE_LAYERS_REPORTED,
-    MAX_TRANSACTION_HISTORY, MAX_WINDOWS_REPORTED, OPERATIONS,
+    MAX_CAPTURE_RESPONSE_BYTES, MAX_CONTROL_REQUEST_BYTES, MAX_CONTROL_RESPONSE_BYTES,
+    MAX_EVENTS_BYTES, MAX_EVENT_RECORDS, MAX_INSPECT_BYTES, MAX_MUTATION_RESPONSE_BYTES,
+    MAX_SCENE_LAYERS_REPORTED, MAX_TRANSACTION_HISTORY, MAX_WINDOWS_REPORTED, OPERATIONS,
     PARENT_PRESENTATION_EVIDENCE_AVAILABLE, PHYSICAL_PRESENTATION_EVIDENCE_AVAILABLE, RECT_SCHEMA,
     ROLLBACK_SCHEMA, SCENE_LAYER_SCHEMA, SURFACE_EXPLAIN_SCHEMA, VALIDATE_SCHEMA,
     WINDOW_ENTRY_SCHEMA, WORKSPACE_ENTRY_SCHEMA,
@@ -38,8 +38,10 @@ pub const UNSUPPORTED_ACTIONS: &[&str] = &[
 pub const PERMISSIONS: &[&str] = &[
     "read:same_uid_private_runtime_dir_0700_ctl_socket",
     "mutate:same_uid_private_socket_plus_expected_session_id_wm_enabled_unlocked_expected_layout_generation_explicit_target",
+    "capture:explicit_trusted_controller_executable_plus_capability_same_uid_unlocked",
     "local_same_uid_private_socket_cli_trust_only",
     "no_delegated_or_scoped_agent_permissions",
+    "scoped_capture_only_explicit_controller_grant_no_delegated_identity",
     "no_network_transport",
     "no_arbitrary_command_execution",
     "no_model_or_inference_in_core",
@@ -48,9 +50,9 @@ pub const PERMISSIONS: &[&str] = &[
 pub const AUTHORIZATION_MODEL: &str = "local_same_uid_private_socket_cli_trust_only";
 pub const AUTHORIZATION_PEER_AUTH: &str = "same_uid_peer_credential_on_private_0700_ctl_sock";
 pub const AUTHORIZATION_DELEGATED: &str = "none_not_implemented";
-pub const AUTHORIZATION_SCOPED: &str = "none_not_implemented";
+pub const AUTHORIZATION_SCOPED: &str = "explicit_trusted_controller_exe_capability_capture_only";
 pub const AUTHORIZATION_AGENT_IDENTITY: &str = "not_supported_local_same_uid_only";
-pub const AUTHORIZATION_NOTE: &str = "Only same-UID local processes with access to the private runtime directory and ctl.sock are trusted; no delegated, scoped, per-agent or role-based permission model is implemented or advertised.";
+pub const AUTHORIZATION_NOTE: &str = "Local same-UID private-socket trust only; capture also requires an explicit trusted-controller executable allowlist + capture capability + unlocked session. Executable trust is not hostile same-UID isolation; no delegated or per-agent identity model.";
 
 pub const CONSTRAINTS: &[&str] = &[
     "actions_require_wm_enabled_and_explicit_window_or_workspace_target",
@@ -66,7 +68,8 @@ pub const CONSTRAINTS: &[&str] = &[
     "rollback_actions_are_irreversible",
     "event_history_is_poll_based_snapshot_no_per_watcher_stream",
     "untrusted_desktop_metadata_is_bounded_json_escaped_and_not_journaled",
-    "no_pixels_clipboard_keys_credentials_environment_or_paths",
+    "no_pixels_clipboard_keys_credentials_environment_or_paths_in_status_journal_or_control_metadata",
+    "capture_is_worker_materialized_fd_delivery_only_no_authority_pixel_logging_or_continuous_service",
 ];
 
 pub const UNSUPPORTED: &[&str] = &[
@@ -79,7 +82,9 @@ pub const UNSUPPORTED: &[&str] = &[
     "scoped_agent_permissions",
     "lock_takeover_via_control_protocol",
     "input_injection_via_control_protocol",
-    "pixel_or_clipboard_access",
+    "continuous_screenshot_service",
+    "gpu_backed_capture",
+    "clipboard_history_or_sync",
     "shell_evaluation",
     "physical_presentation_confirmed_unavailable_software_nested_guest",
 ];
@@ -168,6 +173,10 @@ const OPERATION_DESCRIPTIONS: &[(&str, &str)] = &[
     (
         "rollback",
         "session-and-generation-checked atomic inverse of a bounded reversible transaction",
+    ),
+    (
+        "capture",
+        "authorized unlocked window-hierarchy capture materialized by the replaceable worker; metadata/generation/freshness JSON plus out-of-band image fd",
     ),
 ];
 
@@ -303,6 +312,7 @@ pub const SCHEMAS: &[&SchemaDef] = &[
     &VALIDATE_SCHEMA,
     &APPLY_SCHEMA,
     &ROLLBACK_SCHEMA,
+    &CAPTURE_SCHEMA,
     &ERROR_SCHEMA,
 ];
 
@@ -360,6 +370,10 @@ pub fn render_capabilities() -> String {
     limits.u64(
         "max_mutation_response_bytes",
         MAX_MUTATION_RESPONSE_BYTES as u64,
+    );
+    limits.u64(
+        "max_capture_response_bytes",
+        MAX_CAPTURE_RESPONSE_BYTES as u64,
     );
     limits.u64("max_event_records", MAX_EVENT_RECORDS as u64);
     limits.u64("max_transaction_history", MAX_TRANSACTION_HISTORY as u64);

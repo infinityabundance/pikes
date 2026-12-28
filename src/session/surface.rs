@@ -843,6 +843,85 @@ impl SessionState {
         }
     }
 
+    /// Build the target toplevel's own hierarchy layers (toplevel, attached
+    /// popups and subsurfaces) in window-local content coordinates clipped to
+    /// the target window geometry. Unrelated windows, layer-shell panels and
+    /// lock surfaces are never included. Compositor borders/gaps are excluded
+    /// (content-only capture). Works for hidden workspaces because placement
+    /// uses each workspace's authoritative layout and retained snapshots.
+    pub(super) fn capture_hierarchy_layers(
+        &self,
+        root: SurfaceKey,
+    ) -> Option<(Vec<Layer>, u32, u32)> {
+        if !self.hierarchy.is_toplevel(root) {
+            return None;
+        }
+        let placed = self.placed_node(&self.hierarchy, root, &self.wm, &self.layer_stack, &[])?;
+        if placed.width == 0 || placed.height == 0 {
+            return None;
+        }
+        let root_layer =
+            self.placed_layer(&self.hierarchy, root, &self.wm, &self.layer_stack, &[])?;
+        let mut raw = Vec::new();
+        self.push_subsurface_side(
+            &self.hierarchy,
+            root,
+            true,
+            &self.wm,
+            &self.layer_stack,
+            &[],
+            &mut raw,
+        );
+        raw.push(root_layer);
+        self.push_subsurface_side(
+            &self.hierarchy,
+            root,
+            false,
+            &self.wm,
+            &self.layer_stack,
+            &[],
+            &mut raw,
+        );
+        self.push_popup_tree(
+            &self.hierarchy,
+            root,
+            &self.wm,
+            &self.layer_stack,
+            &[],
+            &mut raw,
+        );
+        let region = ClipRect {
+            x: 0,
+            y: 0,
+            width: placed.width,
+            height: placed.height,
+        };
+        let mut out = Vec::with_capacity(raw.len());
+        for layer in raw {
+            let clip = if layer.clip.is_none() {
+                region
+            } else {
+                let shifted = ClipRect {
+                    x: layer.clip.x.saturating_sub(placed.x),
+                    y: layer.clip.y.saturating_sub(placed.y),
+                    width: layer.clip.width,
+                    height: layer.clip.height,
+                };
+                match intersect_clip_rect(shifted, region) {
+                    Some(clip) => clip,
+                    None => continue,
+                }
+            };
+            let mut local = layer;
+            local.x = layer.x.saturating_sub(placed.x);
+            local.y = layer.y.saturating_sub(placed.y);
+            local.border = BorderStyle::default();
+            local.clip = clip;
+            out.push(local);
+        }
+        Some((out, placed.width, placed.height))
+    }
+
     /// Build the complete ordered visible layer set for the given tentative
     /// WM/layer state, hierarchy and pending commits.
     pub(super) fn build_visible_layers_with(

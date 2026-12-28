@@ -6,7 +6,11 @@
 //! envelope, and prints either the exact canonical JSON (`--json`) or a concise
 //! human summary. It never reshapes protocol fields for `--json`.
 
-use std::path::PathBuf;
+use std::fs::OpenOptions;
+use std::io::{Read, Write};
+use std::os::fd::OwnedFd;
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
 
 use pikes::core::control::{
     parse_action_json, parse_surface_ref, validate_response_envelope, ControlAction,
@@ -33,6 +37,8 @@ struct Flags {
     direction: Option<Direction>,
     follow: Option<bool>,
     action_json: Option<String>,
+    window: Option<u64>,
+    output: Option<PathBuf>,
     positionals: Vec<String>,
 }
 
@@ -63,6 +69,7 @@ fn parse_flags(
     allow_expected: bool,
     allow_to_workspace: bool,
     allow_action_json: bool,
+    allow_capture: bool,
 ) -> Result<Flags, String> {
     let mut flags = Flags {
         runtime_dir: None,
@@ -75,6 +82,8 @@ fn parse_flags(
         direction: None,
         follow: None,
         action_json: None,
+        window: None,
+        output: None,
         positionals: Vec::new(),
     };
     let mut i = 0usize;
@@ -113,6 +122,13 @@ fn parse_flags(
             "--no-follow" if allow_to_workspace => flags.follow = Some(false),
             "--action-json" if allow_action_json => {
                 flags.action_json = Some(take_value(args, &mut i, "--action-json")?);
+            }
+            "--window" if allow_capture => {
+                let value = take_value(args, &mut i, "--window")?;
+                flags.window = Some(parse_u64_arg("--window", &value)?);
+            }
+            "--output" if allow_capture => {
+                flags.output = Some(PathBuf::from(take_value(args, &mut i, "--output")?));
             }
             other if other.starts_with("--") => {
                 return Err(format!("unknown argument: {other}"));
@@ -444,6 +460,9 @@ fn print_events_human(value: &JsonValue) -> String {
                 "reason",
                 "session_id",
                 "confirmation_level",
+                "window_id",
+                "width",
+                "height",
             ] {
                 if let Some(val) = event.field(key) {
                     if let Some(text) = scalar_text(val) {
@@ -654,21 +673,99 @@ fn format_human(value: &JsonValue, op: &str) -> String {
         "inspect" => print_inspect_human(value),
         "events" => print_events_human(value),
         "validate" | "apply" | "rollback" => print_mutation_human(value, op),
+        "capture" => print_capture_human(value),
         _ => print_scalars(value),
     }
+}
+
+fn print_capture_human(value: &JsonValue) -> String {
+    let field = |name: &str| -> String {
+        match value.field(name) {
+            Some(JsonValue::Str(text)) => text.clone(),
+            Some(JsonValue::U64(number)) => number.to_string(),
+            Some(JsonValue::I64(number)) => number.to_string(),
+            Some(JsonValue::Bool(flag)) => flag.to_string(),
+            Some(JsonValue::Null) | None => "-".to_string(),
+            Some(other) => compact_json(other),
+        }
+    };
+    format!(
+        "ok=true op=capture window_id={} width={} height={} format={} freshness={} materializer={} layers={} image_bytes={} image_hash={} capture_seq={} content_generation={} geometry_generation={} worker_epoch={} fd_mode={}",
+        field("window_id"),
+        field("width"),
+        field("height"),
+        field("format"),
+        field("freshness"),
+        field("materializer"),
+        field("layers"),
+        field("image_bytes"),
+        field("image_hash"),
+        field("capture_seq"),
+        field("content_generation"),
+        field("geometry_generation"),
+        field("worker_epoch"),
+        field("fd_mode"),
+    )
+}
+
+fn save_capture_image(fd: OwnedFd, path: &Path, value: &JsonValue) -> Result<(), String> {
+    let expected_bytes = value
+        .field("image_bytes")
+        .and_then(JsonValue::as_u64)
+        .ok_or_else(|| "capture response missing image_bytes".to_string())?;
+    let expected_hash = value
+        .field("image_hash")
+        .and_then(JsonValue::as_str)
+        .ok_or_else(|| "capture response missing image_hash".to_string())?;
+    let mut input = std::fs::File::from(fd);
+    let mut output = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(path)
+        .map_err(|e| format!("open capture output {}: {e}", path.display()))?;
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    let mut total = 0u64;
+    let mut buf = [0u8; 16 * 1024];
+    loop {
+        let read = input
+            .read(&mut buf)
+            .map_err(|e| format!("read capture image: {e}"))?;
+        if read == 0 {
+            break;
+        }
+        total = total.saturating_add(read as u64);
+        if total > expected_bytes {
+            return Err("capture image exceeds image_bytes bound".to_string());
+        }
+        for byte in &buf[..read] {
+            hash ^= u64::from(*byte);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        output
+            .write_all(&buf[..read])
+            .map_err(|e| format!("write capture output: {e}"))?;
+    }
+    if total != expected_bytes || format!("{hash:016x}") != expected_hash {
+        return Err("capture image size/hash mismatch".to_string());
+    }
+    output
+        .flush()
+        .map_err(|e| format!("flush capture output: {e}"))
 }
 
 pub fn run_command(name: &str, args: &[String]) -> Result<CliOutput, String> {
     let (command, flags) = match name {
         "capabilities" => {
-            let flags = parse_flags(args, false, false, false, false, false)?;
+            let flags = parse_flags(args, false, false, false, false, false, false)?;
             if !flags.positionals.is_empty() {
                 return Err("capabilities accepts no positional arguments".to_string());
             }
             (ControlCommand::Capabilities, flags)
         }
         "inspect" => {
-            let flags = parse_flags(args, true, false, false, false, false)?;
+            let flags = parse_flags(args, true, false, false, false, false, false)?;
             let Some(first) = flags.positionals.first() else {
                 return Err("inspect target required (workspace|scene|renderer|resources|policies|recovery|metrics|surface KEY)".to_string());
             };
@@ -718,7 +815,7 @@ pub fn run_command(name: &str, args: &[String]) -> Result<CliOutput, String> {
             (ControlCommand::Inspect { target }, flags)
         }
         "events" => {
-            let flags = parse_flags(args, false, true, false, false, false)?;
+            let flags = parse_flags(args, false, true, false, false, false, false)?;
             if !flags.positionals.is_empty() {
                 return Err("events accepts no positional arguments".to_string());
             }
@@ -730,7 +827,7 @@ pub fn run_command(name: &str, args: &[String]) -> Result<CliOutput, String> {
             )
         }
         "validate" => {
-            let flags = parse_flags(args, false, false, true, true, true)?;
+            let flags = parse_flags(args, false, false, true, true, true, false)?;
             let action = parse_action_spec(&flags)?;
             (
                 ControlCommand::Validate {
@@ -742,7 +839,7 @@ pub fn run_command(name: &str, args: &[String]) -> Result<CliOutput, String> {
             )
         }
         "apply" => {
-            let flags = parse_flags(args, false, false, true, true, true)?;
+            let flags = parse_flags(args, false, false, true, true, true, false)?;
             let action = parse_action_spec(&flags)?;
             let expected_layout_generation = flags
                 .if_layout_gen
@@ -761,7 +858,7 @@ pub fn run_command(name: &str, args: &[String]) -> Result<CliOutput, String> {
             )
         }
         "rollback" => {
-            let flags = parse_flags(args, false, false, true, false, false)?;
+            let flags = parse_flags(args, false, false, true, false, false, false)?;
             if flags.positionals.len() != 1 {
                 return Err("rollback requires a transaction id".to_string());
             }
@@ -782,8 +879,42 @@ pub fn run_command(name: &str, args: &[String]) -> Result<CliOutput, String> {
                 flags,
             )
         }
+        "capture" => {
+            let flags = parse_flags(args, false, false, true, false, false, true)?;
+            let window_id = match flags.window {
+                Some(id) => {
+                    if !flags.positionals.is_empty() {
+                        return Err(
+                            "--window cannot be combined with positional arguments".to_string()
+                        );
+                    }
+                    id
+                }
+                None => {
+                    let Some(positional) = flags.positionals.first() else {
+                        return Err("--window WINDOW_ID required for capture".to_string());
+                    };
+                    if flags.positionals.len() != 1 {
+                        return Err("capture accepts one WINDOW_ID".to_string());
+                    }
+                    parse_u64_arg("WINDOW_ID", positional)?
+                }
+            };
+            if window_id == 0 {
+                return Err("invalid --window: expected nonzero WINDOW_ID".to_string());
+            }
+            (
+                ControlCommand::Capture {
+                    window_id,
+                    expected_layout_generation: flags.if_layout_gen,
+                    expected_session_id: flags.session.clone(),
+                },
+                flags,
+            )
+        }
         other => return Err(format!("unknown control command: {other}")),
     };
+    let mut response_fd: Option<OwnedFd> = None;
     let response = if name == "capabilities" && flags.runtime_dir.is_none() {
         format!("{}\n", render_capabilities())
     } else {
@@ -795,7 +926,14 @@ pub fn run_command(name: &str, args: &[String]) -> Result<CliOutput, String> {
         if request.len() > MAX_CONTROL_REQUEST_BYTES {
             return Err("control request exceeds canonical bound".to_string());
         }
-        ctl::control_request(runtime_dir, &request).map_err(|e| e.to_string())?
+        if name == "capture" {
+            let (text, fd) =
+                ctl::control_request_with_fd(runtime_dir, &request).map_err(|e| e.to_string())?;
+            response_fd = fd;
+            text
+        } else {
+            ctl::control_request(runtime_dir, &request).map_err(|e| e.to_string())?
+        }
     };
     let value = validate_response_envelope(&response)
         .map_err(|e| format!("invalid control response: {e}"))?;
@@ -803,6 +941,14 @@ pub fn run_command(name: &str, args: &[String]) -> Result<CliOutput, String> {
         .field("ok")
         .and_then(JsonValue::as_bool)
         .unwrap_or(false);
+    if name == "capture" && ok {
+        if let Some(output) = flags.output.as_deref() {
+            let fd = response_fd
+                .take()
+                .ok_or_else(|| "capture response missing image descriptor".to_string())?;
+            save_capture_image(fd, output, &value)?;
+        }
+    }
     let exit_code = if ok { 0 } else { 1 };
     if flags.json {
         let mut text = response;

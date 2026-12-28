@@ -293,8 +293,8 @@ fn dependency_and_protocol_freeze_budgets_hold() {
         packages <= package_budget,
         "Cargo.lock package count {packages} exceeds budget {package_budget}"
     );
-    // Exact six operations and one reversible action are frozen; capabilities
-    // must not advertise delegated/scoped agent permissions.
+    // Six operations plus the explicit authorized capture agent primitive
+    // are frozen; capabilities must not advertise delegated agent identity.
     let ops: Vec<&str> = pikes::core::control::OPERATIONS
         .iter()
         .map(|op| op.name)
@@ -307,9 +307,10 @@ fn dependency_and_protocol_freeze_budgets_hold() {
             "events",
             "validate",
             "apply",
-            "rollback"
+            "rollback",
+            "capture"
         ],
-        "control-plane operations are frozen at six"
+        "control-plane operations are frozen at six plus capture"
     );
     assert_eq!(pikes::core::control::ACTIONS.len(), 8);
     assert_eq!(pikes::core::control::ACTIONS[0].name, "layout.move_window");
@@ -356,7 +357,7 @@ fn dependency_and_protocol_freeze_budgets_hold() {
     );
     assert_eq!(
         pikes::core::control_presentation::AUTHORIZATION_SCOPED,
-        "none_not_implemented"
+        "explicit_trusted_controller_exe_capability_capture_only"
     );
     assert!(pikes::core::control_presentation::PERMISSIONS
         .contains(&"local_same_uid_private_socket_cli_trust_only"));

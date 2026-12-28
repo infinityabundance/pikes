@@ -8848,3 +8848,171 @@ no Python). Artifacts are fresh under `lab/artifacts/`.
   policy is an executable/uid allowlist, not a sandbox against a compromised
   same-uid allowlisted binary. Full 100k integrated suite and older legacy
   200k suites NOT RUN.
+
+## Record: D128–D130 data-control per-client visibility, offer exhaustion recovery and authorized worker-materialized window capture (fresh bounded lab)
+
+Working tree on `c95c59a` with the clipboard-refinement and capture change.
+All commands run only through `./lab/run` inside the bounded Docker lab
+(uid 1000, 4 GiB RAM, 0 swap, 2 CPUs, 256 PIDs, offline/unprivileged execution;
+no host devices, no Python). Artifacts are fresh under `lab/artifacts/`.
+
+- **Environment:** `./lab/run doctor` `doctor-1798457508` PASS (Docker 29.1.5,
+  cgroup v2 limits verified, pinned image
+  `pikes-lab-omarchy:4.6.3-arch2026-12-20-m1.5-quickshell-wlclipboard`
+  `sha256:bb5a270ec4286621e8ffee5c33c520d7f9fe4ceb0984e5cd10ca39e74ed4a139`
+  matches `lab/image.lock`, rustc 1.100.1, foot 1.29.0, wl-clipboard 2.3.0,
+  Lua 5.5.1, quickshell 0.3.2, waybar 0.16.0, no `/dev/kvm` → QEMU TCG only).
+- **Commands/results (fresh):**
+  - Formatting/clippy: `fmt-fix-1798456765` exit 0, `fmt-1798456775` exit 0,
+    `clippy-1798456777` exit 0, feature clippy `shell-1798456787`
+    (`accelerated-gl`, `nested-presenter`, `nested-court`, `drm-session-court`,
+    `lock-fixture` + `lab-hooks`, all-targets `-D warnings`) exit 0,
+    `seam-1798457367` PASS, `gl-seam-1798457385` 6/6 PASS (software-GL
+    llvmpipe nested contract; `gl-faults` 101 recoveries PASS, no hardware
+    scanout, R2/R3 not advertised).
+  - Focused capture: `shell-1798456768` `capture_window` **8/8 PASS**;
+    `shell-1798457462` accelerated feature test **1/1 PASS**
+    (`capture_unavailable` + `freshness=unavailable`, worker phase remains
+    running).
+  - Full default suite `./lab/run test` `test-1798456846` exit 0: **385
+    passed, 0 failed, 35 ignored** (prior D124–D127 baseline 376/34;
+    `clipboard_selection` 13/13, `clipboard_tools` 2/2, `capture_window`
+    8/8; new ignored `capture_court` makes 35 ignored).
+  - `./lab/run faults` `faults-1798456904`: **copy 101/101 PASS, arena
+    101/101 PASS** (kill-to-verified p50/p99 2/27–28 ms; arena RSS delta
+    8 KiB, FD 15..15).
+  - `./lab/run clipboard-court` `clipboard-court-1798456906` PASS:
+    cycles=8 transfers=32 worker_kill_recoveries=9 epoch=10 bytes=904
+    FD 16..36 RSS max 9,752 KiB elapsed 1,477 ms lock_isolation=cleared
+    lock_inflight_fd_boundary=yes wl_clipboard_version=wl-clipboard_2.3.0
+    wl_clipboard_roundtrip=ok wl_clipboard_clear_no_hang=ok
+    wl_clipboard_watch=ok wl_clipboard_legacy_focus=ok
+    data_control_protocols=wlr_v2+ext_v1 data_control_authorized=yes
+    data_control_per_client_visibility=yes data_control_unauthorized_rejected=yes
+    empty_selection_state=yes legacy_focus_enter=yes offer_cap=128
+    offer_over_cap_cleared=1 offer_over_cap_suppressed=11
+    offer_late_destroy_safe=yes offer_resumed=yes fresh_session_isolated=yes
+    real_app_clipboard=wl-copy+wl-paste+watch_court.
+  - `./lab/run capture-court` `capture-court-1798456908` PASS:
+    backend=software-headless protocol_version=4 format=ppm_p6 hash=fnv1a64
+    layers=4 hierarchy_oracle=exact unrelated_floating_window=excluded
+    top_panel=excluded hidden_workspace=yes
+    content_generation=changed_on_commit stable_on_layout
+    geometry_generation=layout_generation freshness=fresh_worker/unavailable
+    materializer=presentation_worker fd_mode=scm_rights
+    authorization=default_deny+capability_scoped cli_output=mode0600+hash_verified
+    worker_failure=unavailable_then_recovery lock=engaging/locked/unlocked/lost_rejected
+    no_pixel_log=status+diagnose+journal+events captured_hashes=3.
+  - Courts (all fresh PASS): `surface-hierarchy-court-1798456908`
+    (`decoration_mode=server_side`, cycles=8 recoveries=8 fd 17..17 RSS
+    9,012 KiB), `app-court-1798456908`, `wm-court-1798456909`,
+    `layer-court-1798456910`, `lock-court-1798456910` (4/4),
+    `fallback-court-1798456916` (7/7), `omarchy-court-1798456940`,
+    `session-fallback-court-1798456942`, `control-plane-court-1798456951`
+    (4/4), `lua-adapter-court-1798456952`, `native-commands-court-1798456957`.
+  - Budget/footprint/performance: `./lab/run budget` `budget-1798456960`
+    `budget_verdict=PASS` (ready RSS 4,972/6,144 KiB, idle 0 ns / 0 context
+    switches, arena minflt 0, all source/dependency/binary/perf checks ok);
+    `./lab/run footprint` `footprint-1798457003` `budget_verdict=yes`
+    (authority unstripped 32,965,072/33,500,000 B, stripped
+    3,635,760/3,680,000 B; deployment stripped 4,250,936/4,300,000 B;
+    adapter 2,074,800/2,500,000 B and 615,176/1,048,576 B; baseline RSS
+    5,076/6,144 KiB; deps 64 normal/70 all; hook strings absent);
+    `./lab/run perf-court` `perf-court-1798457003` PASS (25 trials, 5
+    patterns, `control_errors=0`, all target checks ok); `./lab/run bench`
+    `bench-1798457005` 17/17 PASS (same-backend parity checks all 1).
+  - Bounded integrated recoveries: `./lab/run faults-extended --suite
+    integrated --shards 100 --shard 0 --max-seconds 300`
+    `faults-extended-1798457025` **1,000/1,000 PASS** wall 4,607 ms;
+    `--shards 10 --shard 0 --max-seconds 600` `faults-extended-1798457036`
+    **10,000/10,000 PASS** wall 40,089 ms; both `forbidden_frames_total=0`.
+    Full 100,000 integrated suite **NOT RUN** (authority selection/control/
+    capture-lock guard changed, but the recovery/epoch state machine itself was
+    not materially changed; bounded 1,000 and 10,000 shards were run; last full
+    100k pass at `0860a22`).
+  - Guest QEMU TCG: `./lab/run drm-session-court --count 2 --max-seconds 300`
+    `drm-session-court-1798457076` PASS (TCG label
+    `guest_qemu_tcg_not_native`, synthetic VKMS/writeback oracle 640×480,
+    count=2 recoveries=2 verified_frames=5, `result=PASS`);
+    `./lab/run nested-court --max-seconds 600` `nested-court-1798457087`
+    PASS (synthetic parent Hyprland 0.57.2 + virtio-gpu/llvmpipe + uinput/seatd;
+    `wl_clipboard_phase data_control=wlr_v2+ext_v1 allowlist=wl-copy,wl-paste
+    oracle=exact second_transfer=exact clear_no_hang=yes
+    watch=nil+data+nil worker_recovery=yes`; lock/presenter/Lua phases PASS).
+    `compat-court` guest **SKIP (reason: image pins and package/Omarchy/
+    Hyprland locks unchanged; only `lab/run` capture-court wiring/timeout was
+    added, so no compat image layer change was needed)**.
+- **Data-control visibility/trust/offer-exhaustion matrix (D128, §40):**
+  unauthorized same-UID client (exe not in allowlist) sees no
+  `wlr_data_control_manager_v1`/`ext_data_control_manager_v1` global in its
+  registry; direct bind of the hidden global name raises a protocol error on
+  that adversarial connection only, with no inert manager/events and no
+  ordinary-client termination; legacy selection keeps working; bind-time auth
+  retained as defense in depth. Authorized allowlisted `wl-copy`/`wl-paste`/
+  `--watch` still work. Offer exhaustion across 4 connections/65 selection
+  changes: 128/connection + 512 global cap, explicit `selection(NULL)` on first
+  deferral/focus enter, duplicate NULL suppressed while still deferred
+  (`offer_over_cap_cleared=1`, `offer_over_cap_suppressed=11`), compliant legacy
+  focus switching exposes no stale selection, destroying offers frees budget
+  and resumes a fresh offer/payload, still-capped connection remains explicitly
+  empty, no client hang/termination. Documentation states same-UID executable
+  allowlisting is not hostile same-UID isolation and is not reused unmodified
+  for agent permissions.
+- **Capture authorization/protocol/materialization/no-log matrix (D129, §42):**
+  default-deny with no controller; input-only capability rejects capture
+  `unauthorized`; capture capability succeeds; capability strings report
+  `scoped_agent_permissions=explicit_trusted_controller_exe_capability_capture_only`,
+  no delegated/agent identity, protocol v4/7 operations with capture-only
+  unsupported additions; CLI writes mode-0600 PPM P6 whose bytes/hash match
+  metadata and oracle. Target hierarchy oracle matches byte-exact PPM pixels
+  for toplevel + inner/overflow subsurfaces + popup, window-local clipped to
+  placed window geometry; unrelated floating window and top panel excluded;
+  hidden workspace capture returns same content/oracle and advances geometry;
+  geometry offsets/borders/gaps/fullscreen transitions advance
+  `geometry_generation`/layout without changing content when pixels unchanged;
+  unknown/destroyed/unmapped/subsurface/oversized (>1024) targets rejected
+  without descriptors; null/zero/invalid ids rejected `invalid_request` or
+  `invalid_target`; stale layout/session rejected; engaging/locked/lost
+  reject `locked`; recovering worker and pending worker failure return
+  canonical `capture_unavailable` + `freshness=unavailable` with no
+  fd/image_hash; lock engagement while pending fails closed with unavailable
+  and no pixels; replacement worker restores scene and fresh capture succeeds
+  with new `worker_epoch`; GPU feature-gated worker returns honest
+  `capture_unavailable` with running phase preserved. Authority validates PPM
+  header/size and streaming FNV-1a64 over the worker-written file without
+  logging pixels; journal/events record only outcome/window_id/width/height;
+  `assert_no_pixel_leak` verifies no `P6\n` bytes, `image_hash`/`image_bytes`
+  metadata or captured hashes in status/diagnose/journal/events. Capture adds
+  no authority image encoding/composition, no continuous service, and no new
+  dependency/crate.
+- **Budget numbers (fresh):** authority **36,528/37,200 SLOC** in 41 files
+  (672 headroom; top `session/mod.rs` 5,447, `core/control.rs` 2,673,
+  `session/wayland.rs` 2,611, `session/surface.rs` 2,496,
+  `session/control_plane.rs` 1,993, `session/selection.rs` 1,762,
+  `core/mod.rs` 1,652, `core/wm.rs` 1,621, `supervisor.rs` 1,404,
+  `ipc.rs` 1,294, `session/status.rs` 1,123, `main.rs` 1,037),
+  `session/mod.rs` raw **6,758/6,800**; focused `control.rs` 2,673/2,710,
+  `control_presentation.rs` 430/475, `control_plane.rs` 1,993/2,020,
+  `control_cli.rs` 934/960; renderer **1,943/1,980**, nested presenter
+  1,214/1,225, adapter Rust 1,599/1,600, shim 753/800, deployment
+  **41,284/42,100**; stripped authority **3,635,760/3,680,000 B**, unstripped
+  **32,965,072/33,500,000 B**, combined deployment stripped
+  **4,250,936/4,300,000 B**, adapter 2,074,800/2,500,000 B and
+  615,176/1,048,576 B, deps 64 normal / 70 all / 125 lock packages,
+  ready RSS 4,972/6,144 KiB (budget) and baseline 5,076/6,144 KiB
+  (footprint), idle 0 ns/0 switches, arena minflt 0, hook strings absent.
+  D130 records deliberate measured ceilings; unrelated ceilings unchanged;
+  no code moved out of the trusted boundary or excluded.
+- **Gaps / non-claims / NOT RUN:** no LLM/model/inference/automation framework
+  or provider, no clipboard history/sync/AI/manager, no continuous screenshot
+  service or screenshot watcher, no GPU-backed capture (honest
+  `capture_unavailable`), no authority image encoder/graphics engine, no DnD,
+  no stock Omarchy clipboard plugin/Quickshell shell execution (behavioral
+  `clipboard.transfer` row remains OPEN), no full Omarchy shell/Hyprland IPC/
+  Xwayland, no PAM/seat/logind/VT/physical GPU/DRM/KMS scanout or host input,
+  synthetic QEMU TCG guest only. Same-UID executable allowlists for
+  data-control/capture are local policy trust, not hostile same-UID isolation
+  and not a general agent permission system. Full 100k integrated suite,
+  older legacy 200k suites, compat-court guest (image pins unchanged) and
+  physical-hardware evidence are NOT RUN; all other listed commands above ran
+  fresh and PASS.

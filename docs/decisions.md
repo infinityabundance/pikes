@@ -8094,3 +8094,166 @@ integration or model is implemented.
 - **Reverse if:** unrelated ceilings are raised, code is moved out/excluded to
   hide growth, or measured sizes fall back within previous ceilings without
   removing the new protocol responsibilities.
+
+## D128 — Per-client data-control visibility, deterministic offer-exhaustion notification and trust-boundary documentation
+
+- **Context:** Reviewer P1 found (a) unauthorized clients could still discover
+  and bind data-control globals and then receive inert protocol objects,
+  potentially selecting/waiting indefinitely, and (b) exhausted per-client/
+  global offer budgets left deliveries in silent `Pending` without notifying
+  compliant clients, risking hangs or stale selection state. The executable
+  allowlist also needed an explicit trust-boundary statement.
+- **Decision:** Keep bind-time authorization as defense in depth, and add
+  **per-client global visibility** in `src/session/selection.rs` using
+  wayland-server `GlobalDispatch::can_view` for both
+  `zwlr_data_control_manager_v1` (v2) and `ext_data_control_manager_v1` (v1).
+  Accept-time `PikesClientData.data_control_trusted` records the
+  `SO_PEERCRED` uid + canonical `/proc/<pid>/exe` allowlist decision;
+  unauthorized clients do not see data-control globals in their `wl_registry`
+  list, a direct bind attempt against a hidden global produces a clean
+  protocol error on that adversarial connection only (no inert object, no
+  ordinary-client termination), and any request reaching the handler remains
+  inert via the bind-time check. Standard selection protocols stay visible to
+  all. Replace silent deferral with explicit `Delivery::Deferred { source,
+  generation }`: the first over-budget transition or focus enter emits exactly
+  one `selection(NULL)` (`selection_emit_none`), repeated refresh at the same
+  deferred source/generation suppresses duplicate NULLs and keeps selection
+  consistent, destroying/releasing offers or client disconnect refreshes and
+  resumes a deterministic offer, and still-capped connections remain explicitly
+  empty. Document that local same-UID executable allowlisting is **not** an
+  isolation boundary against hostile same-UID processes and must not be reused
+  unmodified for future agent permissions.
+- **Acceptance:** fresh default suite `test-1798456846` (385 passed/0 failed/35
+  ignored; `clipboard_selection` 13/13 including
+  `data_control_authorized_shares_selection_and_rejects_unauthorized_or_absent`
+  registry visibility/direct-bind protocol error and
+  `offer_budget_global_exhaustion_notifies_and_recovers` with 4 connections/
+  65 changes, 128/512 exhaustion, explicit NULL notifications, focus switching
+  without stale selection, offer destroy recovery and current payload
+  transfer); `clipboard_tools` 2/2; real `clipboard-court-1798456906` PASS
+  (`data_control_per_client_visibility=yes`,
+  `data_control_unauthorized_rejected=yes`, `empty_selection_state=yes`,
+  `offer_over_cap_cleared=1`, `offer_over_cap_suppressed=11`,
+  `offer_late_destroy_safe=yes`, `offer_resumed=yes`,
+  `real_app_clipboard=wl-copy+wl-paste+watch_court`); guest QEMU TCG
+  `nested-court-1798457087` PASS with `wl_clipboard_phase data_control=wlr_v2+
+  ext_v1 allowlist=wl-copy,wl-paste oracle=exact second_transfer=exact
+  clear_no_hang=yes watch=nil+data+nil worker_recovery=yes`.
+- **Reverse if:** an unauthorized client can discover or bind data-control,
+  direct bind terminates unrelated clients or creates an inert manager that
+  receives events, exhaustion leaves a compliant client waiting without an
+  explicit NULL/offer or stale offer usable, capacity does not recover after
+  destroy/disconnect, or the trust limitation is hidden/reused as an agent
+  permission model.
+
+## D129 — Authorized per-window capture: explicit controller capability, replaceable-worker materialization, out-of-band delivery and honest freshness
+
+- **Context:** Reviewer P0/P1 required a native agent primitive for stable-
+  identity per-window capture that works on hidden workspaces, captures the
+  window's own surface hierarchy (popups/subsurfaces) without unrelated
+  windows/panels, materializes pixels in the replaceable worker, reports
+  explicit freshness/generation metadata, requires explicit authorization and
+  rejects locked sessions, never logs pixels, and reports GPU-backed
+  unavailability honestly. The authority must not become an image-processing
+  engine, no continuous screenshot service may exist, and the six frozen
+  control operations needed one documented agent-primitive exception.
+- **Decision:** Add control protocol **v4** operation `capture` (the sole
+  documented seven-operation exception; six otherwise frozen) with optional
+  `expected_layout_generation`/`expected_session_id`, canonical
+  `CAPTURE_SCHEMA`/error codes (`capture_too_large`, `capture_unavailable`) and
+  4 KiB metadata bound. Authorization is default-deny and explicit:
+  `--trusted-agent-capture PATH` (capture bit 1) and `--trusted-controller
+  PATH,caps` (`capture`=1, `input`=2 closed bits, max 8 canonicalized paths,
+  empty/unknown masks or >8 rejected at startup); same-UID peer + canonical
+  `/proc/<pid>/exe` match, unlocked running session, regular mapped toplevel;
+  no delegated agent identity/role model; `window_id` is a target identifier,
+  not a permission token; trust limitation documented (not hostile same-UID
+  isolation, not reused as a general permission system). Add
+  `src/session/capture.rs` for target/hierarchy selection, bounds, lock/
+  authorization rejection, FNV-1a64 content-generation fingerprint, memfd +
+  `SCM_RIGHTS` delivery, streaming PPM header/size/hash validation, timeout/
+  pending limits (4 pending, 2 s), and explicit `freshness=fresh_worker` vs
+  `unavailable`. `src/session/surface.rs` builds the target's own ordered
+  hierarchy (subsurfaces below/root/above + popup tree) in window-local
+  content coordinates clipped to placed window geometry, excluding borders/
+  gaps, unrelated windows, panels and lock surfaces; hidden workspaces use
+  authoritative layout + retained snapshots. Existing IPC gains bounded
+  `Capture`/`CaptureArena`/`Captured`/`CaptureFailed` messages (v7); the
+  replaceable software/nested worker composes over opaque black with existing
+  snapshot/compose machinery into the authority memfd as PPM P6 and hashes it;
+  accelerated-gl and guest workers reply `CaptureFailed` honestly, and the
+  authority rejects in-process/unsupported presenters as unavailable. Lock
+  transitions fail pending captures closed and requests are rejected in every
+  non-unlocked phase; worker failure/timeout fails pending captures explicitly
+  with no fd/pixels and replacement recovers fresh capture. Capture journal/
+  event records carry only outcome/window_id/width/height (no pixels/hash);
+  status/diagnose/journal/events never contain image data. Capture uses
+  existing snapshot/IPC/control state and adds no new crate, image encoder,
+  screenshot service or authority graphics engine.
+- **Acceptance:** default `tests/capture_window.rs` 8/8 in
+  `shell-1798456768` (hierarchy-local exact oracle with inner/overflow
+  subsurfaces+popup, unrelated floating window/top panel excluded, hidden
+  workspace, geometry offsets/gaps/borders/fullscreen generations, default-
+  deny/input-only/capture capability, CLI mode-0600 PPM/hash verified,
+  unknown/destroyed/unmapped/oversized/locked/recovering rejections, pending
+  worker failure unavailable then recovery, pending lock engagement fail-closed
+  without pixels); accelerated feature test `shell-1798457462` 1/1
+  (`capture_unavailable`, `freshness=unavailable`, running phase preserved);
+  fresh ignored `capture-court-1798456908` PASS with full matrix summary;
+  fresh default suite `test-1798456846` 385 passed/0 failed/35 ignored;
+  fresh `drm-session-court-1798457076` guest TCG (guest worker explicit
+  unavailable arm compiled; synthetic VKMS oracle PASS) and
+  `nested-court-1798457087` guest TCG PASS. No-pixel-leak checks cover status,
+  diagnose, journal and events (no P6 bytes, image_hash/image_bytes metadata
+  or captured hash).
+- **Reverse if:** unauthorized/locked/stale/unknown/destroyed/oversized targets
+  can capture; window geometry/hierarchy captures unrelated windows, panels,
+  borders or lock content; authority composes/encodes/logs pixels or exposes
+  hashes/pixels in status/journal/diagnose/events; freshness lies beyond
+  worker-epoch/dimension/header/hash validation; GPU/guest paths fabricate
+  pixels instead of unavailable; pending capture survives lock/worker failure;
+  or capture becomes an always-on screenshot service on the authority path.
+
+## D130 — Deliberate measured budget/ceiling revision for clipboard refinements and capture
+
+- **Context:** D128/D129 add essential per-client data-control visibility and
+  offer-exhaustion notification (selection state machine) plus the explicit
+  authorized window-capture primitive (control protocol v4/auth/CLI, capture
+  session state/memfd/SCM_RIGHTS delivery, worker materialization/PPM hashing,
+  hierarchy flattening, journal outcome, pending lock fail-closed). Fresh
+  bounded lab measurement: authority SLOC 34,959 → **36,528** in 41 files
+  (+1,569), `session/mod.rs` raw 6,650 → **6,758**, renderer 1,753 →
+  **1,943** (+190 worker-side capture composition/PPM materialization),
+  deployment 39,525 → **41,284** (authority 36,528 + renderer 1,943 + nested
+  1,214 + adapter 1,599); focused modules: `control.rs` 2,563 → **2,673**,
+  `control_plane.rs` 1,962 → **1,993**, `control_cli.rs` 790 → **934**,
+  `control_presentation.rs` 430/475 unchanged. Fresh release footprint:
+  unstripped authority 32,242,368 → **32,965,072 B**, stripped authority
+  3,535,976 → **3,635,760 B** (+99,784 B, +2.8%), combined deployment stripped
+  4,151,152 → **4,250,936 B** (+99,784 B); adapter 2,074,800/615,176 B and
+  deps 64/70/125 unchanged; ready RSS budget 4,972/6,144 KiB (footprint
+  baseline 5,076/6,144 KiB), idle 0 ns/0 switches.
+- **Decision:** Deliberately revise only affected measured ceilings with
+  rationale recorded in `lab/budgets.env`: authority SLOC 35,600 → **37,200**
+  (672 headroom ~1.8%), renderer 1,800 → **1,980** (37 headroom), deployment
+  40,300 → **42,100** (816 headroom ~2.0%), session/mod.rs raw 6,700 →
+  **6,800** (42 headroom), control.rs 2,650 → **2,710**, control_plane.rs
+  1,980 → **2,020**, control_cli.rs 820 → **960**; stripped authority
+  3,584,000 → **3,680,000 B** (44,240 headroom ~1.2%), combined deployment
+  stripped 4,194,304 → **4,300,000 B** (49,064 headroom ~1.1%). Unrelated
+  ceilings stay unchanged: control_presentation.rs 430/475, per-module
+  6,000, nested presenter 1,214/1,225, adapter Rust 1,599/1,600, shim 753/800,
+  adapter binary 2,074,800/2,500,000 and 615,176/1,048,576 B, unstripped
+  authority 32,965,072/33,500,000 B, ready RSS 6,144 KiB, deps 64/70/125,
+  idle/arena/perf targets. No code was moved out of the trusted boundary or
+  excluded to game counters; capture materialization is in the replaceable
+  worker and reuses existing IPC/control/snapshot state.
+- **Acceptance:** fresh `budget-1798456960` PASS (`budget_verdict=PASS`, ready
+  RSS 4,972/6,144 KiB, idle 0 ns/0 switches, arena minflt 0, perf targets ok),
+  `footprint-1798457003` `budget_verdict=yes`, `perf-court-1798457003` PASS,
+  `bench-1798457005` 17/17 PASS, `gl-seam-1798457385` 6/6 PASS, full test
+  `test-1798456846` architecture budget tests PASS, all courts fresh PASS
+  (see evidence record).
+- **Reverse if:** unrelated ceilings are raised, code is moved/excluded to
+  hide growth, or measured sizes fall back within previous ceilings without
+  removing the new responsibilities.

@@ -4832,10 +4832,15 @@ no nested/physical session evidence.
 
 - **Scope and non-claims:** implements the reviewer-agreed six operations
   (`capabilities`, `inspect`, `events`, `validate`, `apply`, `rollback`)
-  through ONE canonical, versioned, typed production protocol shared by the
-  authority, the `pikes` CLI and local external adapters. The six operations
-  are frozen; capabilities must not advertise delegated/scoped agent
-  permissions. It is local Unix-socket only, model-free (no
+  plus the explicitly versioned seventh **`capture`** agent primitive (D129,
+  §42) through ONE canonical, versioned, typed production protocol shared by
+  the authority, the `pikes` CLI and local external adapters. The six layout/
+  observation operations remain frozen; `capture` is the documented exception
+  for an explicit authorized agent primitive, not a general expansion. There
+  is no delegated/per-agent identity or general scoped permission model;
+  capabilities advertises only a closed capture-only controller capability
+  grant backed by an explicit executable allowlist plus unlocked session (and
+  is not hostile same-UID isolation). It is local Unix-socket only, model-free (no
   LLM/inference/network), read-only observation is separated from authorized
   mutation, and no arbitrary command execution or parallel agent/IPC
   framework exists. Mutations (`apply`, `rollback`) are bound to BOTH the
@@ -4892,10 +4897,14 @@ no nested/physical session evidence.
   against Wayland object-id reuse). Inspect `workspace`/`scene`/`surface`
   (optional for non-window layers) expose the decimal `window_id`; unknown,
   retired, destroyed, reused or other-session targets fail explicitly
-  (`unknown_window`/`window_gone`).
+  (`unknown_window`/`window_gone`). A `window_id` is a target identifier only,
+  never a permission token: capture requires explicit controller
+  authorization/capability gating in addition to the target.
 - **Canonical protocol module (`src/core/control.rs`, pure, no unsafe, no
-  deps):** single source of truth for `pikes-control` protocol version `3`
-  (D88; version `2` was the single-action slice), the six `OperationDef`s
+  deps):** single source of truth for `pikes-control` protocol version `4`
+  (D129 added explicit `capture`; D88 added the closed action set/shared WM
+  vocabulary fields; version `2` was the single-action slice), the seven
+  `OperationDef`s
   (name, permission, read-only, requires `expected_layout_generation`,
   response bound, transport), the closed `ActionDef` table (eight actions;
   `layout.move_window`/`workspace.switch` target workspace `1..=10`,
@@ -4915,11 +4924,14 @@ no nested/physical session evidence.
   panicking. `render_capabilities()` is generated from the tables and
   presentation descriptions. Bounds: response 32 KiB global
   `MAX_CONTROL_RESPONSE_BYTES`), capabilities 28 KiB, inspect 32 KiB, events
-  32 KiB, validate/apply/rollback 16 KiB, `MAX_EVENT_RECORDS = 64`,
+  32 KiB, validate/apply/rollback 16 KiB, capture metadata 4 KiB
+  (`MAX_CAPTURE_RESPONSE_BYTES`; image pixels travel only out-of-band via
+  `SCM_RIGHTS`), `MAX_EVENT_RECORDS = 64`,
   `MAX_TRANSACTION_HISTORY = 16`, `MAX_SCENE_LAYERS_REPORTED = 32`,
   `MAX_WINDOWS_REPORTED = 16`. Closed error codes include `stale_session`,
   `stale_layout_generation`, `unknown_window`, `window_gone`, `not_focused`,
-  `no_target`, `no_change` and `irreversible_transaction`.
+  `no_target`, `no_change`, `irreversible_transaction`, `capture_too_large`
+  and `capture_unavailable` (the latter with optional `freshness=unavailable`).
 - **Transport and authorization:** existing nonblocking budgeted private
   `ctl.sock` gains a `control <json>` command (same 512-byte line cap, 8
   pending connections, 4 accepts/service per iteration, 4 reads/connection,
@@ -4928,24 +4940,33 @@ no nested/physical session evidence.
   request (`unauthorized` otherwise) and never blocks input/presentation.
   Authorization is explicitly **local same-UID private-socket CLI trust only**
   (capabilities `authorization` object + `permissions`/`unsupported`); no
-  delegated, scoped, per-agent or role-based permission model is implemented
-  or advertised. Reads require only the same-uid private socket; mutations
-  require `--wm` where applicable, an unlocked session, exact
+  delegated, per-agent or role-based permission model is implemented or
+  advertised. Capture is the sole narrow scoped capability
+  (`explicit_trusted_controller_exe_capability_capture_only`): it additionally
+  requires the same-UID peer executable to match `--trusted-agent-capture PATH`
+  or `--trusted-controller PATH,caps` with the `capture` bit (closed bits
+  `capture`/`input`, at most 8 canonicalized paths), an unlocked session and
+  a regular mapped toplevel target; an executable allowlist is not an
+  isolation boundary against hostile same-UID processes and is not reused
+  unmodified as an agent permission system. Reads require only the same-uid
+  private socket; mutations require `--wm` where applicable, an unlocked session, exact
   `expected_session_id` matching `authority_session_id` (`stale_session`
   otherwise) AND exact `expected_layout_generation`
   (`stale_layout_generation`) and no pending WM transaction. No network
   transport, shell evaluation or arbitrary commands exist; `lab-hooks` remains
   non-default and absent from production.
 - **`capabilities`:** self-describing canonical JSON generated from the
-  definitions and presentation-only documentation: protocol/version; frozen
-  six operations+permissions+read_only+requires_expected_layout_generation+
-  requires_expected_session+bounds; actions+fields+window_id+
+  definitions and presentation-only documentation: protocol/version (4);
+  seven operations (six frozen + explicit `capture`)+permissions+read_only+
+  requires_expected_layout_generation+requires_expected_session+bounds; actions+fields+window_id+
   reversibility+requires_expected_session+constraints+reverse_action;
   unsupported_actions;
   permissions; explicit `authorization` object
   (`model=local_same_uid_private_socket_cli_trust_only`,
   `delegated_agent_permissions=none_not_implemented`,
-  `scoped_agent_permissions=none_not_implemented`); constraints; limits;
+  `scoped_agent_permissions=explicit_trusted_controller_exe_capability_capture_only`,
+  `agent_identity=not_supported_local_same_uid_only`); constraints; limits
+  (including `max_capture_response_bytes`);
   generation/session semantics (including `presentation_binding` and closed
   `presentation_outcomes=presented_or_presentation_superseded`);
   `confirmation_levels` (`accepted`/`worker_confirmed` available;
@@ -4958,8 +4979,10 @@ no nested/physical session evidence.
   `physical_presentation_confirmed` unavailable with
   `evidence=not_available_software_nested_guest_paths`); machine-readable schema
   descriptors for every canonical response record; and explicit unsupported
-  capabilities (incl. `delegated_agent_permissions`,
-  `scoped_agent_permissions`, `physical_presentation_confirmed_unavailable_software_nested_guest`).
+  capabilities (incl. `delegated_agent_permissions`, general
+  `scoped_agent_permissions`, `continuous_screenshot_service`,
+  `gpu_backed_capture`, `clipboard_history_or_sync`,
+  `physical_presentation_confirmed_unavailable_software_nested_guest`).
 - **`inspect <target>`:** one atomic authority dispatch snapshot stamped with
   the same `authority_session_id`, `authority_state_generation`,
   `layout_generation` and `presentation_seq` for every target. Targets:
@@ -5255,7 +5278,7 @@ no nested/physical session evidence.
   (any layout-intent change invalidates; no dependency tracking). Design intent
   and rejected alternatives are recorded in D63/D66/D67/D69 and
   `control-plane.md`/`docs/architecture-budget.md`.
-- **D93 open resize piece:** control plane v3 still advertises only the eight
+- **D93 open resize piece:** control plane v4 still advertises only the eight
   closed actions above; no `output.resize` action/transaction exists. Startup
   `--output-size WxH` is validated and covered by tests, and pure
   `OutputResizePlan` planning is tested, but live generation-bound output
@@ -6748,13 +6771,20 @@ nested evidence.
     `zwp_primary_selection_device_v1` `set_selection`/`destroy`;
     `zwp_primary_selection_offer_v1` `receive`/`destroy` plus `offer(mime_type)`
     and `selection(offer|NULL)` events. Primary offers have no `accept`.
-  - **Privileged data-control globals are omitted by default**: they are
-    advertised only when `--trusted-data-control PATH` is given at least once
-    (at most `MAX_TRUSTED_DATA_CONTROL=8` entries, canonicalized at startup).
-    With a non-empty allowlist the authority advertises
+  - **Privileged data-control globals are omitted by default and visible only
+    per authorized client:** globals are created only when
+    `--trusted-data-control PATH` is given at least once (at most
+    `MAX_TRUSTED_DATA_CONTROL=8` entries, canonicalized at startup). With a
+    non-empty allowlist the authority advertises
     `zwlr_data_control_manager_v1` **version 2** (`WLR_DATA_CONTROL_VERSION=2`;
     clipboard + primary) and `ext_data_control_manager_v1` **version 1**
-    (`EXT_DATA_CONTROL_VERSION=1`; clipboard + primary). Implemented subset:
+    (`EXT_DATA_CONTROL_VERSION=1`; clipboard + primary) **only to clients whose
+    accept-time `SO_PEERCRED` uid and canonical `/proc/<pid>/exe` match the
+    allowlist**, using wayland-server per-client global visibility
+    (`GlobalDispatch::can_view` for both manager globals keyed from the
+    accept-time decision). Ordinary clients do not see data-control globals in
+    their `wl_registry` list; standard `wl_data_device_manager`/primary
+    selection remain visible to all. Implemented subset:
     `get_data_device`/`destroy`; `create_data_source`/`destroy`;
     `device.set_selection(source|NULL)`, `device.set_primary_selection` (wlr
     v2); `offer(mime_type)` on data-control offers and source `send`/
@@ -6765,22 +6795,26 @@ nested evidence.
     **clear** selection when passed NULL; an offer is emitted with the current
     selection on device creation and whenever selection changes. Unsupported
     interface versions are not advertised.
-  - **Fail-closed trusted-client authorization:** every data-control manager
-    bind/request is gated by `SO_PEERCRED` (peer uid must equal the authority's
-    effective uid) plus `/proc/<pid>/exe` canonicalized against the allowlisted
-    executable paths, reusing the same pattern as trusted locker/input-source
-    (`src/session/trust.rs`). The bind completes so clients are not killed, but
-    an unauthorized (or allowlist-empty) client's manager/device/source
-    requests are inert: no globals are advertised in the default session, and
-    when globals are advertised an unauthorized bind produces no tracked
-    device/source/selection events and cannot read, replace or cancel normal
-    selection. Authorized `wl-copy`/`wl-paste` (including `wl-paste --watch`)
-    share exact selection with legacy clients in both directions. The pinned
-    Omarchy clipboard plugin uses `wl-paste --watch capture.sh` /
-    `wl-paste --list-types` / `wl-copy` (`capture.sh`, `persist.sh`,
-    `Clipboard.qml:453,465`); wl-clipboard requires data-control for watch and
-    the allowlist is configured explicitly in the court, not inherited from
-    the parent desktop.
+  - **Fail-closed trusted-client authorization (defense in depth):** every
+    data-control manager bind/request is additionally gated by `SO_PEERCRED`
+    (peer uid must equal the authority's effective uid) plus `/proc/<pid>/exe`
+    canonicalized against the allowlisted executable paths (`src/session/trust.rs`).
+    An unauthorized client sees no global; a direct bind request against a
+    hidden data-control global name fails cleanly with a Wayland protocol error
+    on that adversarial connection only (no inert manager object, no
+    termination or impact on ordinary clients). If a bind nevertheless reaches
+    the handler, the bind-time `authorized` flag keeps its device/source/
+    selection requests inert. Authorized `wl-copy`/`wl-paste` (including
+    `wl-paste --watch`) share exact selection with legacy clients in both
+    directions. The pinned Omarchy clipboard plugin uses `wl-paste --watch
+    capture.sh` / `wl-paste --list-types` / `wl-copy` (`capture.sh`,
+    `persist.sh`, `Clipboard.qml:453,465`); wl-clipboard requires data-control
+    for watch and the allowlist is configured explicitly in the court, not
+    inherited from the parent desktop. **Trust boundary:** executable-based
+    allowlisting among same-UID processes is a local policy convenience, **not
+    an isolation boundary against hostile same-UID processes**; it must not be
+    reused unmodified as a future agent permission system (capture uses an
+    explicit capability grant, D129/§42).
 - **Legacy clipboard serial grant provenance matrix (D126):** legacy
   `wl_data_device.set_selection` / `zwp_primary_selection_device_v1.set_selection`
   accepts a single-use serial only when delivered to that connection on the
@@ -6817,26 +6851,34 @@ nested evidence.
   duplicate events; previously notifying transitions emit exactly one NULL.
   Data-control devices are focus-independent and receive current selection or
   NULL on creation/change. Primary selection uses the same state machine.
-- **Offer lifetime and bounds (D125):** each `wl_data_offer`,
-  `zwp_primary_selection_offer_v1`, `zwlr_data_control_offer_v1` and
-  `ext_data_control_offer_v1` is tracked per device/kind with source and
-  generation; obsolete offers are removed from the usable tracking map on
-  focus change, selection replacement/clear, source destroy, device destroy,
-  lock and disconnect, so `accept`/`receive` on a stale offer closes the
-  passed fd with no payload and no panic. Live protocol offer resources
-  (active plus obsolete/inert awaiting client destruction) are bounded at
-  **128 per connection / 512 globally**; beyond the bound new offers are
-  deferred (state stays `Pending`, no client kill, no unbounded growth) until
-  a client destructor frees capacity. Wayland defines no server-side
-  destructor event for server-created `wl_data_offer` objects, so the server
-  cannot unilaterally free a live server-side offer while the client still
-  holds the proxy without making a later client `destroy` request a protocol
-  error; the backend destroys each offer resource via the client destructor
-  path or client disconnect, and the hard caps bound inert resources in the
-  meantime (`selection_offer_destroyed` decrements accounting on both paths).
-  A client double-destroying at the proxy API is safe (second request is
-  rejected locally / server receives at most one destructor); destroying an
-  old offer frees capacity and resumes deferred offers. Disconnect and lock
+- **Offer lifetime, deterministic exhaustion and bounds (D125/D128):** each
+  `wl_data_offer`, `zwp_primary_selection_offer_v1`,
+  `zwlr_data_control_offer_v1` and `ext_data_control_offer_v1` is tracked per
+  device/kind with source and generation; obsolete offers are removed from the
+  usable tracking map on focus change, selection replacement/clear, source
+  destroy, device destroy, lock and disconnect, so `accept`/`receive` on a
+  stale offer closes the passed fd with no payload and no panic. Live protocol
+  offer resources (active plus obsolete/inert awaiting client destruction) are
+  bounded at **128 per connection / 512 globally**. When a new offer cannot be
+  created within either bound the device enters explicit `Delivery::Deferred
+  { source, generation }` instead of silent `Pending`: on the transitioning
+  notification or focus enter the authority sends an explicit `selection(NULL)`
+  (so compliant legacy/data-control clients neither hang nor keep a stale
+  offer), and while capacity remains exhausted the same deferred source/
+  generation emits no duplicate NULL and selection state stays consistent.
+  Deferred devices are retried on every refresh (client offer destroy/
+  disconnect, focus/selection changes); destroying an old offer frees capacity
+  and resumes a deterministic offer for the focused eligible client, which
+  receives the current source payload; still-capped connections remain
+  explicitly empty. Wayland defines no server-side destructor event for
+  server-created `wl_data_offer` objects, so the server cannot unilaterally
+  free a live server-side offer while the client still holds the proxy without
+  making a later client `destroy` request a protocol error; the backend
+  destroys each offer resource via the client destructor path or client
+  disconnect, and the hard caps bound inert resources in the meantime
+  (`selection_offer_destroyed` decrements accounting on both paths). A client
+  double-destroying at the proxy API is safe (second request is rejected
+  locally / server receives at most one destructor). Disconnect and lock
   cancel/clear ownership and offers; per-connection accounting is released on
   disconnect without double-subtract when backend destructors run.
 - **Locked-session isolation and in-flight fd boundary (D126):** while lock
@@ -6868,24 +6910,29 @@ nested evidence.
   types close the descriptor; data-control allowlist at most 8 paths. Queues/
   paths are non-blocking on the authority; the authority never reads source
   payload, and all descriptors are owned (`OwnedFd`) and closed on drop.
-- **Tests and court:** default `tests/clipboard_selection.rs` (12 tests:
+- **Tests and court:** default `tests/clipboard_selection.rs` (13 tests:
   deterministic real-wayland-client text/binary fd transfer, pointer user
   action, scoped keyboard focus-enter serial matrix, wrong seat, primary
   selection, lock fail-closed and no disclosure, worker SIGKILL preservation,
   hostile mime/source/device bounds, empty-selection state machine, data-
-  control authorized/unauthorized/default-omitted, offer lifetime/quota/late
-  destroy/disconnect cleanup, in-flight fd lock boundary) and
+  control authorized/unauthorized/default-omitted with per-client registry
+  visibility and clean direct-bind protocol-error rejection, offer lifetime/
+  quota/late destroy/disconnect cleanup, global exhaustion notification/
+  suppression/recovery across focus switches, in-flight fd lock boundary) and
   `tests/clipboard_tools.rs` (2 tests running real pinned `wl-copy`/`wl-paste`
   /`--watch` with `timeout 5s` against isolated Pikes sessions: data-control
   allowlist round-trip/replace/clear-no-hang/worker recovery/watch nil+data+
   nil, and legacy focus path without data-control including explicit watch
   failure). Ignored court `tests/clipboard_court.rs` via `./lab/run
   clipboard-court` combines deterministic cycles, real pinned `wl-clipboard`,
-  worker kills, lock/in-flight boundary, data-control authorization and
-  hostile offer bound (fresh `clipboard-court-1798420019` PASS,
+  worker kills, lock/in-flight boundary, data-control per-client visibility/
+  authorization and hostile offer bound/exhaustion (fresh
+  `clipboard-court-1798456906` PASS,
+  `data_control_per_client_visibility=yes`, `data_control_unauthorized_rejected=yes`,
+  `offer_over_cap_cleared=1 offer_over_cap_suppressed=11 offer_late_destroy_safe=yes offer_resumed=yes`,
   `real_app_clipboard=wl-copy+wl-paste+watch_court`). The pinned image now
   ships `wl-clipboard 1:2.3.0-1` (`wl-clipboard 2.3.0`, 359-package lock);
-  guest QEMU TCG `nested-court-1798419486` also runs the real
+  guest QEMU TCG `nested-court-1798457087` also runs the real
   `wl-copy`/`wl-paste`/`--watch` allowlist phase inside the synthetic parent
   Hyprland session. Real coverage is limited to these pinned utilities in the
   isolated Pikes session/guest, not the stock Omarchy clipboard plugin or
@@ -6951,3 +6998,173 @@ nested evidence.
   beyond the border ring, no Xwayland; verification is synthetic guest QEMU
   TCG (pinned Hyprland 0.57.2 + pinned Omarchy config) and software-headless
   oracle pixels, not physical GPU/desktop evidence.
+
+## 42. Authorized per-window capture agent primitive (D129)
+
+- **Scope and non-claims:** explicit, on-demand, authorized capture of one
+  regular toplevel window's own committed surface hierarchy through the
+  canonical control protocol (`pikes-control` v4, operation `capture`). This
+  is a bounded agent primitive, **not a continuous screenshot service**, not a
+  graphics engine, not screen recording/streaming, not image encoding/cropping
+  in the authority, and not a clipboard/history feature. The authority selects
+  the target hierarchy and metadata, validates bounds and completion, and
+  forwards an out-of-band descriptor; composition/pixel materialization runs
+  in the replaceable presentation worker using existing snapshot/IPC
+  machinery. No captured pixel or image hash enters status, diagnose, journal,
+  events or logs, and no authority memory/log path stores image pixels beyond
+  streaming header/size/hash validation of the worker-written file. GPU-backed
+  capture is **not implemented** (honest `capture_unavailable`), no full
+  Omarchy shell/Hyprland IPC/Xwayland, and guest evidence is synthetic QEMU
+  TCG only.
+- **Authorization and capabilities (default deny):** capture requires all of:
+  (1) the same-UID private `ctl.sock` peer credential, (2) the peer's
+  canonical `/proc/<pid>/exe` matching an explicit controller allowlist with
+  the `capture` capability bit, (3) `--wm`/running software or nested
+  presenter worker, (4) an unlocked, non-recovering session (`lock_phase ==
+  Unlocked` and no lock-active input), and (5) a valid regular mapped toplevel
+  target and layout/session preconditions when supplied. Configuration:
+  `--trusted-agent-capture PATH` adds `PATH` with the capture capability;
+  `--trusted-controller PATH,caps` accepts a closed comma-separated capability
+  set (`capture` = bit 1, `input` = bit 2; any other/empty mask or >8 entries
+  is rejected at startup; paths are canonicalized). Default is deny with no
+  controllers. A `window_id` is a **target identifier, not a permission
+  token**; authorization is the explicit controller capability, not the
+  ability to name a window. There is no delegated agent identity, per-agent
+  identity, token exchange or role model; `authorization.agent_identity =
+  not_supported_local_same_uid_only`. **Trust boundary:** executable/UID
+  allowlisting among local same-UID processes is not isolation from hostile
+  same-UID processes and is not a general agent permission system; capture
+  adds an explicit capability and remains session/lock gated. Capability bits
+  and policy are validated before any capture dispatch; the `input` bit is
+  reserved policy state with no general input-injection op (input injection
+  remains unsupported).
+- **Protocol, CLI and bounds:** `pikes-control` protocol version **4**
+  advertises the seven operations (six frozen plus explicit `capture`; the
+  `capture` `OperationDef` is `read_only:true`, permission
+  `authorize_capture`, optional `expected_layout_generation`/
+  `expected_session_id`). Request: `{"protocol_version":4,"op":"capture",
+  "window_id":N,"expected_layout_generation":G?,"expected_session_id":S?}`
+  (`window_id` > 0; unknown/duplicate/wrong-type fields and over-400-byte
+  requests rejected `invalid_request`). CLI: `pikes capture --window
+  WINDOW_ID [--output PATH] [--session ID] [--if-layout-gen G] [--json]
+  --runtime-dir DIR`. Success response is bounded ≤4 KiB
+  (`MAX_CAPTURE_RESPONSE_BYTES`) canonical metadata: `ok=true`, protocol/
+  version, `op=capture`, `authority_session_id`, `authority_state_generation`,
+  `layout_generation`, `presentation_seq`, `window_id`, `width`, `height`,
+  `format=ppm_p6`, `hash_algorithm=fnv1a64`, `image_hash` (16 lowercase hex
+  FNV-1a64 of the complete PPM file), `image_bytes`, `capture_seq` (monotonic
+  authority counter), `content_generation`, `geometry_generation`,
+  `worker_epoch`, `freshness`, `materializer=presentation_worker`, `layers`,
+  `fd_mode=scm_rights`. Errors are canonical `ok=false` responses with
+  `error` in `unauthorized`, `locked`, `busy`, `stale_session`,
+  `stale_layout_generation`, `unknown_window`, `invalid_target`, `window_gone`,
+  `capture_too_large`, `capture_unavailable`, `invalid_request`; failed
+  captures carry no image/fd/hash (`capture_unavailable` includes optional
+  `freshness=unavailable`). Bounds: output window dimensions ≤1024×1024 and
+  ≤1,048,576 pixels (`capture_too_large`), PPM file ≤3·pixels+64 bytes, max
+  4 pending captures (additional → `busy`), 2 s pending timeout →
+  `capture_unavailable`, and max 8 configured controllers. `busy` also
+  rejects concurrent capture while a WM transaction target is pending. The
+  authority allocates a private memfd (`pikes-capture`, CLOEXEC+ALLOW_SEALING)
+  and sends the image descriptor once with the response via `SCM_RIGHTS`; the
+  CLI with `--output PATH` verifies byte length/hash and writes a mode-0600
+  file, failing without a file on mismatch. No continuous capture loop,
+  watcher or screenshot service exists.
+- **Target and hierarchy semantics:** only a regular mapped xdg_toplevel is a
+  valid target (`invalid_target` for non-toplevel/popup/subsurface targets,
+  `unknown_window` for unknown/retired/destroyed/reused ids, `window_gone` for
+  unmapped/destroyed or missing placed geometry). The captured hierarchy is
+  the target toplevel's own committed scene: ordered wl_subsurfaces below the
+  root, the root toplevel, subsurfaces above it, and the attached xdg popup
+  tree (each mapped popup and its own subsurfaces in parent-relative
+  stacking). Every layer is shifted into **window-local content coordinates**
+  by subtracting the placed root origin and clipped to the placed window
+  geometry region (non-intersecting child layers are omitted). Unrelated
+  windows (including overlapping/floating ones), layer-shell panels, other
+  surfaces, lock surfaces and compositor-drawn borders/gaps are **excluded**
+  (content-only capture; border style cleared). Hidden workspaces are
+  supported: placement uses each workspace's authoritative layout and
+  retained snapshots. `geometry_generation` equals `layout_generation` at
+  request time; fullscreen/move/resize advances geometry generation without
+  changing content generation; content-only commits change
+  `content_generation` while layout-only changes preserve it. Existing lock
+  semantics dismiss attached popups on lock engagement, so post-unlock
+  captures reflect the remaining toplevel/subsurface hierarchy.
+- **Materialization and delivery:** the authority selects the ordered layers
+  and their existing retained snapshot storage (copy transport passes snapshot
+  descriptor(s)+output fd; arena transport passes arena offsets+output fd) and
+  sends existing worker IPC `Capture`/`CaptureArena` with bounded dimensions. A
+  software or nested-presenter worker builds views from the existing snapshot/
+  arena machinery, composes over opaque black with the existing composition
+  helper, writes a raw PPM P6 (`P6\nW H\n255\n` + RGB) image into the
+  authority memfd, hashes the complete file with FNV-1a64, and replies
+  `Captured { epoch, capture_id, width, height, byte_len, hash }` or
+  `CaptureFailed`; `gles`/guest workers reply explicit `CaptureFailed`
+  unavailable for their epoch instead of fabricating pixels, and the
+  authority rejects in-process/non-software-non-nested presenters as
+  `capture_unavailable`. On completion the authority requires matching epoch,
+  pending dimensions, file size/header and streamed FNV-1a64 match before
+  delivering success and the fd; mismatch becomes `capture_unavailable` with
+  no fd. The authority never composes, encodes, decodes pixels for content,
+  logs pixels or exposes them in status/journal/diagnose/events; capture
+  writes only a bounded journal/event outcome (`requested`/`fresh_worker`/
+  `unavailable`/`rejected`, `window_id`, `width`, `height`).
+- **Generations and honest freshness:** `content_generation` is a
+  deterministic opaque FNV-1a64 fingerprint over the captured hierarchy's
+  ordered layer `(connection, surface, generation, snapshot)` identities; it
+  changes on content/hierarchy-membership changes and is stable across
+  layout/geometry-only placement changes. `geometry_generation` is the
+  authority `layout_generation` at request time. `worker_epoch` is the worker
+  epoch that materialized the image; `capture_seq` is a monotonic authority
+  capture id. `freshness` is `fresh_worker` only when the running worker of
+  that exact epoch returned success and the authority validated the complete
+  PPM bytes/hash; it is `unavailable` for worker failure/replacement during a
+  pending capture, timeout, unsupported GPU/guest/in-process presenter, or
+  lock engagement while pending. Freshness is limited to what is proven — the
+  captured generation/worker/materializer metadata — and is **not** proof
+  the user saw a frame or application presentation success. No capture result
+  is fabricated or downgraded silently.
+- **Worker failure, recovery and lock:** a request while the worker is
+  recovering/unavailable returns `capture_unavailable` + `freshness=unavailable`
+  without pixels; a pending capture when the worker is killed/replaced fails
+  explicitly the same way and never delivers an fd; the replacement worker's
+  epoch restores the accepted scene and a fresh authorized capture succeeds
+  with a new `worker_epoch`. Lock `Engaging`/`Locked`/`Lost` (and recovering)
+  rejects capture requests with `locked`; lock engagement/takeover/loss fails
+  any pending capture closed (`capture_unavailable`, no pixels), and a late
+  worker success observed while locked also becomes unavailable. Unlock
+  restores authorized capture; no continuous service or pre-lock pending
+  delivery survives lock.
+- **Tests and courts:** default `tests/capture_window.rs` now has 8 tests
+  (hierarchy-local oracle with inner/overflow subsurfaces+popup and exclusion
+  of floating unrelated window/top panel; geometry offsets/gaps/borders and
+  fullscreen content-vs-geometry generation; hidden workspace + stale
+  layout/session rejection; default-deny/input-only/capture capability, CLI
+  mode-0600 PPM hash and capabilities fields; unknown/destroyed/unmapped/
+  oversized target rejection; lock engaging/locked/unlocked/lost + recovering
+  worker and post-unlock recovery; pending worker failure unavailable then
+  recovery; pending lock engagement fail-closed without pixels) plus
+  `#[cfg(feature="accelerated-gl")] capture_accelerated_gpu_worker_reports_unavailable_honestly`.
+  Ignored `tests/capture_court.rs` via `./lab/run capture-court` runs the
+  deterministic matrix (fresh `capture-court-1798456908` PASS:
+  `backend=software-headless protocol_version=4 format=ppm_p6 hash=fnv1a64
+  layers=4 hierarchy_oracle=exact unrelated_floating_window=excluded
+  top_panel=excluded hidden_workspace=yes content_generation=changed_on_commit
+  stable_on_layout geometry_generation=layout_generation
+  freshness=fresh_worker/unavailable materializer=presentation_worker
+  fd_mode=scm_rights authorization=default_deny+capability_scoped
+  cli_output=mode0600+hash_verified worker_failure=unavailable_then_recovery
+  lock=engaging/locked/unlocked/lost_rejected
+  no_pixel_log=status+diagnose+journal+events`). Fresh default suite
+  `test-1798456846` is 385 passed/0 failed/35 ignored; focused
+  `shell-1798456768` 8/8. No pixel leak in status/journal/diagnose/events;
+  guest/GPU honest unavailability is covered by the feature-gated accelerated
+  test and worker arms.
+- **Reverse if:** capture is possible for an unauthorized client, while
+  locked, across a session/layout mismatch, or without explicit capability;
+  capture exposes unrelated windows, panels, borders/lock content, or pixels
+  in authority JSON/logs/status/journal/diagnose/events; freshness claims more
+  than worker/epoch/hash validation proves; GPU/guest capture invents pixels
+  instead of `unavailable`; a pending capture survives lock or worker failure;
+  or capture becomes a continuous screenshot/encoding service on the authority
+  hot path.

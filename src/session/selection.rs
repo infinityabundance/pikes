@@ -53,6 +53,16 @@ use wayland_protocols::wp::primary_selection::zv1::server::zwp_primary_selection
 use super::trust::peer_matches_trusted_executable;
 use super::{ConnectionId, PikesClientData, SessionLockPhase, SessionState};
 
+/// Executable-based data-control trust check shared by accept-time per-client
+/// visibility and bind-time defense in depth. Empty allowlists fail closed.
+pub(super) fn data_control_peer_trusted(
+    allowlist: &[std::path::PathBuf],
+    pid: i32,
+    uid: u32,
+) -> bool {
+    peer_matches_trusted_executable(allowlist, pid, uid)
+}
+
 /// Advertised `wl_data_device_manager` version. Version 3 covers the data
 /// source/device/offer subset implemented here (`set_actions` and v3 offer
 /// requests are accepted without DnD); selection transfer is not a manager.
@@ -154,12 +164,17 @@ struct Owner {
 /// Explicit per-device/per-selection notification state. `Pending` means no
 /// notification is outstanding and the next focus enter (or device creation
 /// for data-control) must send one, `Empty` means `selection(NULL)` was
-/// delivered, and `Active` means the current offer was delivered.
+/// delivered, `Active` means the current offer was delivered, and `Deferred`
+/// means the offer could not be created within the bounded offer budget (or
+/// resource failure): the device was explicitly notified with `selection(NULL)`
+/// (no stale selection and no indefinite wait) and the authority retries when
+/// capacity is released by a client offer destroy/disconnect.
 #[derive(Clone, PartialEq, Eq)]
 enum Delivery {
     Pending,
     Empty,
     Active { source: ObjectId, generation: u64 },
+    Deferred { source: ObjectId, generation: u64 },
 }
 
 #[derive(Clone)]
@@ -430,6 +445,41 @@ impl SessionState {
         }
     }
 
+    /// Deliver an offer, or deterministically defer it while notifying the
+    /// client with `selection(NULL)` when `notify_none` is set (suppression
+    /// transition or focus enter). A deferred device is retried on every
+    /// refresh (client offer destroy/disconnect, focus selection changes)
+    /// without duplicating NULL events.
+    #[allow(clippy::too_many_arguments)]
+    fn selection_deliver_offer(
+        &mut self,
+        device_id: &ObjectId,
+        connection: ConnectionId,
+        device: &DeviceRef,
+        kind: SelectionKind,
+        source: ObjectId,
+        generation: u64,
+        mime_types: &[String],
+        notify_none: bool,
+    ) -> Delivery {
+        if self.selection_emit_offer(
+            device_id,
+            connection,
+            device,
+            kind,
+            source.clone(),
+            generation,
+            mime_types,
+        ) {
+            Delivery::Active { source, generation }
+        } else {
+            if notify_none {
+                self.selection_emit_none(kind, device);
+            }
+            Delivery::Deferred { source, generation }
+        }
+    }
+
     fn selection_emit_none(&self, kind: SelectionKind, device: &DeviceRef) {
         match (device, kind) {
             (DeviceRef::Data(device), SelectionKind::Clipboard) => device.selection(None),
@@ -653,21 +703,16 @@ impl SessionState {
                     self.selection
                         .remove_offers_for_device_kind(&device_id, kind);
                     match desired {
-                        Some((source, generation, mime_types)) => {
-                            if self.selection_emit_offer(
-                                &device_id,
-                                connection,
-                                &device,
-                                kind,
-                                source.clone(),
-                                generation,
-                                &mime_types,
-                            ) {
-                                Delivery::Active { source, generation }
-                            } else {
-                                Delivery::Pending
-                            }
-                        }
+                        Some((source, generation, mime_types)) => self.selection_deliver_offer(
+                            &device_id,
+                            connection,
+                            &device,
+                            kind,
+                            source,
+                            generation,
+                            &mime_types,
+                            true,
+                        ),
                         None => {
                             self.selection_emit_none(kind, &device);
                             Delivery::Empty
@@ -685,9 +730,16 @@ impl SessionState {
                             let _ = mime_types;
                             current.clone()
                         }
-                        (_, Some((source, generation, mime_types))) => {
-                            self.selection
-                                .remove_offers_for_device_kind(&device_id, kind);
+                        (
+                            Delivery::Deferred {
+                                source: old_source,
+                                generation: old_generation,
+                            },
+                            Some((source, generation, mime_types)),
+                        ) if *old_source == source && *old_generation == generation => {
+                            // Retry a previously deferred offer; the device
+                            // already received selection(NULL), so do not
+                            // duplicate it while capacity is still exhausted.
                             if self.selection_emit_offer(
                                 &device_id,
                                 connection,
@@ -699,8 +751,24 @@ impl SessionState {
                             ) {
                                 Delivery::Active { source, generation }
                             } else {
-                                Delivery::Pending
+                                current.clone()
                             }
+                        }
+                        (_, Some((source, generation, mime_types))) => {
+                            self.selection
+                                .remove_offers_for_device_kind(&device_id, kind);
+                            let notify_none =
+                                matches!(current, Delivery::Active { .. } | Delivery::Pending);
+                            self.selection_deliver_offer(
+                                &device_id,
+                                connection,
+                                &device,
+                                kind,
+                                source,
+                                generation,
+                                &mime_types,
+                                notify_none,
+                            )
                         }
                         (Delivery::Active { .. }, None) => {
                             self.selection
@@ -708,7 +776,7 @@ impl SessionState {
                             self.selection_emit_none(kind, &device);
                             Delivery::Empty
                         }
-                        (Delivery::Empty, None) => Delivery::Empty,
+                        (Delivery::Empty | Delivery::Deferred { .. }, None) => Delivery::Empty,
                         (Delivery::Pending, None) => {
                             self.selection_emit_none(kind, &device);
                             Delivery::Empty
@@ -1476,7 +1544,17 @@ fn data_control_authorized(state: &SessionState, client: &Client, dh: &DisplayHa
         })
 }
 
+/// Per-client protocol visibility (wayland-server `can_view`): privileged
+/// data-control globals are advertised only to clients whose accept-time peer
+/// credentials match the configured executable allowlist. Bind-time
+/// authorization above remains as defense in depth.
 impl GlobalDispatch<ZwlrDataControlManagerV1, (), SessionState> for SessionState {
+    fn can_view(client: Client, _global_data: &()) -> bool {
+        client
+            .get_data::<PikesClientData>()
+            .is_some_and(|data| data.data_control_trusted)
+    }
+
     fn bind(
         state: &mut SessionState,
         dh: &DisplayHandle,
@@ -1658,6 +1736,12 @@ impl Dispatch<ZwlrDataControlOfferV1, OfferData, SessionState> for SessionState 
 }
 
 impl GlobalDispatch<ExtDataControlManagerV1, (), SessionState> for SessionState {
+    fn can_view(client: Client, _global_data: &()) -> bool {
+        client
+            .get_data::<PikesClientData>()
+            .is_some_and(|data| data.data_control_trusted)
+    }
+
     fn bind(
         state: &mut SessionState,
         dh: &DisplayHandle,

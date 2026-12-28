@@ -254,6 +254,7 @@ pub struct ControlClient {
     event_queue: EventQueue<ControlState>,
     state: ControlState,
     qh: QueueHandle<ControlState>,
+    registry: wl_registry::WlRegistry,
     wlr_manager: Option<zwlr_data_control_manager_v1::ZwlrDataControlManagerV1>,
     ext_manager: Option<ext_data_control_manager_v1::ExtDataControlManagerV1>,
     wlr_device: Option<zwlr_data_control_device_v1::ZwlrDataControlDeviceV1>,
@@ -261,6 +262,7 @@ pub struct ControlClient {
     wlr_sources: BTreeMap<usize, zwlr_data_control_source_v1::ZwlrDataControlSourceV1>,
     ext_sources: BTreeMap<usize, ext_data_control_source_v1::ExtDataControlSourceV1>,
     globals: Vec<String>,
+    global_names: BTreeMap<String, u32>,
 }
 
 impl ControlClient {
@@ -270,12 +272,16 @@ impl ControlClient {
         let conn = Connection::from_socket(stream).map_err(|e| format!("from_socket: {e:?}"))?;
         let (globals, event_queue) =
             registry_queue_init::<ControlState>(&conn).map_err(|e| format!("globals: {e:?}"))?;
-        let global_list: Vec<String> = globals
-            .contents()
-            .clone_list()
-            .into_iter()
-            .map(|global| global.interface)
+        let global_entries = globals.contents().clone_list();
+        let global_list: Vec<String> = global_entries
+            .iter()
+            .map(|global| global.interface.clone())
             .collect();
+        let global_names: BTreeMap<String, u32> = global_entries
+            .into_iter()
+            .map(|global| (global.interface, global.name))
+            .collect();
+        let registry = globals.registry().clone();
         let qh = event_queue.handle();
         let seat: wl_seat::WlSeat = globals
             .bind(&qh, 5..=5, ())
@@ -298,6 +304,7 @@ impl ControlClient {
             event_queue,
             state: ControlState::default(),
             qh,
+            registry,
             wlr_manager,
             ext_manager,
             wlr_device,
@@ -305,6 +312,7 @@ impl ControlClient {
             wlr_sources: BTreeMap::new(),
             ext_sources: BTreeMap::new(),
             globals: global_list,
+            global_names,
         })
     }
 
@@ -318,6 +326,33 @@ impl ControlClient {
 
     pub fn global_list(&self) -> &[String] {
         &self.globals
+    }
+
+    pub fn global_name(&self, interface: &str) -> Option<u32> {
+        self.global_names.get(interface).copied()
+    }
+
+    /// Send a raw `wl_registry.bind` for a specific global name (bypassing the
+    /// client-side advertised-globals lookup) to probe server visibility.
+    pub fn direct_bind_wlr(&self, name: u32) {
+        let _manager = self
+            .registry
+            .bind::<zwlr_data_control_manager_v1::ZwlrDataControlManagerV1, (), ControlState>(
+                name,
+                2,
+                &self.qh,
+                (),
+            );
+    }
+
+    pub fn offer_ids(&self) -> Vec<u32> {
+        self.state.offer_proxies.keys().copied().collect()
+    }
+
+    pub fn destroy_all_offers(&mut self) {
+        for id in self.offer_ids() {
+            self.destroy_offer(id);
+        }
     }
 
     pub fn protocol_error(&self) -> Option<(u32, String)> {

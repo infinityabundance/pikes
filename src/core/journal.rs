@@ -63,6 +63,7 @@ pub enum JournalKind {
     ControlTransactionPresented,
     ControlTransactionPresentationSuperseded,
     BindingTable,
+    Capture,
 }
 
 impl JournalKind {
@@ -108,6 +109,7 @@ impl JournalKind {
                 "control_transaction_presentation_superseded"
             }
             Self::BindingTable => "binding_table",
+            Self::Capture => "capture",
         }
     }
 
@@ -149,6 +151,7 @@ impl JournalKind {
         Self::ControlTransactionPresented,
         Self::ControlTransactionPresentationSuperseded,
         Self::BindingTable,
+        Self::Capture,
     ];
 }
 
@@ -422,6 +425,38 @@ pub fn fallback_reason_label(code: u64) -> &'static str {
     }
 }
 
+/// Closed capture outcome vocabulary recorded in the bounded journal (no
+/// pixels, hashes or target paths are ever recorded).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum CaptureOutcome {
+    Requested = 1,
+    FreshWorker = 2,
+    Unavailable = 3,
+    Rejected = 4,
+}
+
+impl CaptureOutcome {
+    pub fn from_code(code: u64) -> Option<Self> {
+        match code {
+            1 => Some(Self::Requested),
+            2 => Some(Self::FreshWorker),
+            3 => Some(Self::Unavailable),
+            4 => Some(Self::Rejected),
+            _ => None,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Requested => "requested",
+            Self::FreshWorker => "fresh_worker",
+            Self::Unavailable => "unavailable",
+            Self::Rejected => "rejected",
+        }
+    }
+}
+
 /// Closed set of typed journal events. Every variant carries only bounded
 /// scalar metadata or an opaque authority identifier.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -575,6 +610,12 @@ pub enum JournalEvent {
         generation: u64,
         records: u64,
         defaults_active: bool,
+    },
+    Capture {
+        outcome: CaptureOutcome,
+        window_id: u64,
+        width: u32,
+        height: u32,
     },
 }
 
@@ -761,6 +802,20 @@ impl JournalEvent {
                     generation,
                     records,
                     u64::from(defaults_active),
+                ],
+            ),
+            Self::Capture {
+                outcome,
+                window_id,
+                width,
+                height,
+            } => (
+                JournalKind::Capture,
+                [
+                    outcome as u64,
+                    window_id,
+                    u64::from(width),
+                    u64::from(height),
                 ],
             ),
         }

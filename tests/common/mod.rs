@@ -36,6 +36,7 @@ use wayland_protocols::xdg::shell::client::{
 };
 use wayland_protocols_wlr::layer_shell::v1::client::{zwlr_layer_shell_v1, zwlr_layer_surface_v1};
 
+pub mod capture;
 pub mod data_control;
 pub mod surface;
 
@@ -486,6 +487,8 @@ struct LaunchSpec<'a> {
     trusted_lockers: Vec<PathBuf>,
     trusted_input_sources: Vec<PathBuf>,
     trusted_data_control: Vec<PathBuf>,
+    capture_controllers: Vec<PathBuf>,
+    controller_specs: Vec<String>,
     quarantine_hold: Option<PathBuf>,
     input_source: bool,
     test_input_epoch_fence: bool,
@@ -510,6 +513,8 @@ impl<'a> LaunchSpec<'a> {
             trusted_lockers: default_trusted_lockers(),
             trusted_input_sources: default_trusted_input_sources(),
             trusted_data_control: Vec::new(),
+            capture_controllers: Vec::new(),
+            controller_specs: Vec::new(),
             quarantine_hold: None,
             input_source: false,
             test_input_epoch_fence: false,
@@ -720,6 +725,113 @@ impl SessionProc {
         Self::launch_internal(spec)
     }
 
+    /// Launch with an explicit `--trusted-agent-capture` executable allowlist.
+    pub fn launch_with_capture_controller(
+        stall_ms: u64,
+        retire_ms: u64,
+        controller: &Path,
+    ) -> Self {
+        Self::launch_with_capture_controllers(stall_ms, retire_ms, &[controller.to_path_buf()])
+    }
+
+    pub fn launch_with_capture_controllers(
+        stall_ms: u64,
+        retire_ms: u64,
+        controllers: &[PathBuf],
+    ) -> Self {
+        let mut spec = LaunchSpec::new(stall_ms, retire_ms);
+        spec.capture_controllers = controllers.to_vec();
+        Self::launch_internal(spec)
+    }
+
+    /// Launch the WM with an explicit capture controller executable.
+    pub fn launch_wm_with_capture_controller(
+        stall_ms: u64,
+        retire_ms: u64,
+        controller: &Path,
+    ) -> Self {
+        let mut spec = LaunchSpec::new(stall_ms, retire_ms);
+        spec.wm = true;
+        spec.capture_controllers = vec![controller.to_path_buf()];
+        Self::launch_internal(spec)
+    }
+
+    /// Launch the WM with multiple explicit capture controller executables.
+    pub fn launch_wm_with_capture_controllers(
+        stall_ms: u64,
+        retire_ms: u64,
+        controllers: &[PathBuf],
+    ) -> Self {
+        let mut spec = LaunchSpec::new(stall_ms, retire_ms);
+        spec.wm = true;
+        spec.capture_controllers = controllers.to_vec();
+        Self::launch_internal(spec)
+    }
+
+    /// Launch the WM with a raw `--trusted-controller PATH,caps` specification.
+    pub fn launch_wm_with_controller_spec(
+        stall_ms: u64,
+        retire_ms: u64,
+        controller_spec: &str,
+    ) -> Self {
+        let mut spec = LaunchSpec::new(stall_ms, retire_ms);
+        spec.wm = true;
+        spec.controller_specs = vec![controller_spec.to_string()];
+        Self::launch_internal(spec)
+    }
+
+    pub fn launch_wm_with_output_size_and_capture_controller(
+        stall_ms: u64,
+        retire_ms: u64,
+        width: u32,
+        height: u32,
+        controller: &Path,
+    ) -> Self {
+        let mut spec = LaunchSpec::new(stall_ms, retire_ms);
+        spec.wm = true;
+        spec.output_size = Some((width, height));
+        spec.capture_controllers = vec![controller.to_path_buf()];
+        Self::launch_internal(spec)
+    }
+
+    /// Launch with an explicit presenter and capture controller executable.
+    pub fn launch_with_presenter_and_capture_controller(
+        stall_ms: u64,
+        retire_ms: u64,
+        presenter: &str,
+        controller: &Path,
+    ) -> Self {
+        let mut spec = LaunchSpec::new(stall_ms, retire_ms);
+        spec.presenter = Some(presenter);
+        spec.wm = true;
+        spec.capture_controllers = vec![controller.to_path_buf()];
+        Self::launch_internal(spec)
+    }
+
+    /// Launch with a raw `--trusted-controller PATH,caps` specification.
+    pub fn launch_with_controller_spec(
+        stall_ms: u64,
+        retire_ms: u64,
+        controller_spec: &str,
+    ) -> Self {
+        let mut spec = LaunchSpec::new(stall_ms, retire_ms);
+        spec.controller_specs = vec![controller_spec.to_string()];
+        Self::launch_internal(spec)
+    }
+
+    /// Launch with a capture controller and a persistent lab-hooks worker fault.
+    pub fn launch_with_capture_controller_and_worker_fault(
+        stall_ms: u64,
+        retire_ms: u64,
+        controller: &Path,
+        worker_fault: &str,
+    ) -> Self {
+        let mut spec = LaunchSpec::new(stall_ms, retire_ms);
+        spec.capture_controllers = vec![controller.to_path_buf()];
+        spec.worker_fault = Some(worker_fault);
+        Self::launch_internal(spec)
+    }
+
     /// Launch with the optional private input-source IPC bound at `input.sock`
     /// and the test binary process as the trusted input-source executable.
     pub fn launch_with_input_source(stall_ms: u64, retire_ms: u64) -> Self {
@@ -813,6 +925,8 @@ impl SessionProc {
             trusted_lockers,
             trusted_input_sources,
             trusted_data_control,
+            capture_controllers,
+            controller_specs,
             quarantine_hold,
             input_source,
             test_input_epoch_fence,
@@ -876,6 +990,12 @@ impl SessionProc {
         }
         for trusted in &trusted_data_control {
             cmd.arg("--trusted-data-control").arg(trusted);
+        }
+        for controller in &capture_controllers {
+            cmd.arg("--trusted-agent-capture").arg(controller);
+        }
+        for controller in &controller_specs {
+            cmd.arg("--trusted-controller").arg(controller);
         }
         if let Some(hold) = quarantine_hold {
             cmd.arg("--test-quarantine-hold").arg(hold);

@@ -18,12 +18,13 @@ use rustix::net::{
 
 use crate::arena::{ARENA_PAGE, MAX_ARENA_BYTES};
 use crate::core::{
-    BorderStyle, ClipRect, PixelFormat, SnapshotId, SurfaceKey, MAX_FDS_PER_MESSAGE, MAX_LAYERS,
-    MAX_MESSAGE_BYTES, MAX_SURFACE_DIM,
+    BorderStyle, ClipRect, PixelFormat, SnapshotId, SurfaceKey, MAX_CAPTURE_DIM,
+    MAX_CAPTURE_FILE_BYTES, MAX_CAPTURE_PIXELS, MAX_FDS_PER_MESSAGE, MAX_LAYERS, MAX_MESSAGE_BYTES,
+    MAX_SURFACE_DIM,
 };
 
 pub const IPC_MAGIC: u32 = 0x5049_4B53; // "PIKS" little endian
-pub const IPC_VERSION: u16 = 6;
+pub const IPC_VERSION: u16 = 7;
 pub const IPC_HEADER_LEN: usize = 64;
 const LAYER_RECORD_LEN: usize = 96;
 const ARENA_LAYER_RECORD_LEN: usize = 112;
@@ -43,6 +44,10 @@ pub const KIND_SCENE_ARENA: u16 = 8;
 pub const KIND_READY: u16 = 10;
 pub const KIND_PRESENTED: u16 = 11;
 pub const KIND_ERROR: u16 = 12;
+pub const KIND_CAPTURE: u16 = 13;
+pub const KIND_CAPTURE_ARENA: u16 = 14;
+pub const KIND_CAPTURED: u16 = 15;
+pub const KIND_CAPTURE_FAILED: u16 = 16;
 /// Reserved `Message::Error` code for an intentional presenter close (parent
 /// window close or nested escape), not a graphics/epoch failure.
 pub const ERROR_CODE_PRESENTER_CLOSED: u32 = 0x5043;
@@ -195,6 +200,38 @@ pub enum Message {
         seq: u64,
         layers: Vec<ArenaLayer>,
     },
+    /// Authorized window-hierarchy capture request: snapshot layers in local
+    /// window coordinates plus the last descriptor as the worker-owned raw
+    /// output file. Materialized only by the replaceable worker.
+    Capture {
+        epoch: u64,
+        capture_id: u64,
+        width: u32,
+        height: u32,
+        layers: Vec<LayerMeta>,
+    },
+    CaptureArena {
+        epoch: u64,
+        capture_id: u64,
+        width: u32,
+        height: u32,
+        layers: Vec<ArenaLayer>,
+    },
+    /// Worker-to-authority capture completion metadata (image bytes travel
+    /// only through the authority-held output descriptor, never IPC payload).
+    Captured {
+        epoch: u64,
+        capture_id: u64,
+        width: u32,
+        height: u32,
+        byte_len: u64,
+        hash: u64,
+    },
+    CaptureFailed {
+        epoch: u64,
+        capture_id: u64,
+        code: u32,
+    },
     Remove {
         epoch: u64,
         seq: u64,
@@ -229,11 +266,15 @@ impl Message {
             Message::HelloArena { .. }
             | Message::PresentArena { .. }
             | Message::SceneArena { .. } => 0,
+            Message::Capture { layers, .. } => layers.len() + 1,
+            Message::CaptureArena { .. } => 1,
             Message::Remove { .. }
             | Message::Shutdown { .. }
             | Message::Ready { .. }
             | Message::Presented { .. }
-            | Message::Error { .. } => 0,
+            | Message::Error { .. }
+            | Message::Captured { .. }
+            | Message::CaptureFailed { .. } => 0,
         }
     }
 
@@ -250,6 +291,10 @@ impl Message {
             Message::Ready { .. } => KIND_READY,
             Message::Presented { .. } => KIND_PRESENTED,
             Message::Error { .. } => KIND_ERROR,
+            Message::Capture { .. } => KIND_CAPTURE,
+            Message::CaptureArena { .. } => KIND_CAPTURE_ARENA,
+            Message::Captured { .. } => KIND_CAPTURED,
+            Message::CaptureFailed { .. } => KIND_CAPTURE_FAILED,
         }
     }
 
@@ -265,7 +310,11 @@ impl Message {
             | Message::Shutdown { epoch }
             | Message::Ready { epoch }
             | Message::Presented { epoch, .. }
-            | Message::Error { epoch, .. } => *epoch,
+            | Message::Error { epoch, .. }
+            | Message::Capture { epoch, .. }
+            | Message::CaptureArena { epoch, .. }
+            | Message::Captured { epoch, .. }
+            | Message::CaptureFailed { epoch, .. } => *epoch,
         }
     }
 }
@@ -343,6 +392,19 @@ impl<'a> Cursor<'a> {
     fn remaining(&self) -> usize {
         self.bytes.len().saturating_sub(self.pos)
     }
+}
+
+fn validate_capture_dimensions(width: u32, height: u32) -> Result<(), IpcError> {
+    if width == 0 || height == 0 || width > MAX_CAPTURE_DIM || height > MAX_CAPTURE_DIM {
+        return Err(IpcError::Protocol("invalid capture dimensions"));
+    }
+    let pixels = (width as usize)
+        .checked_mul(height as usize)
+        .ok_or(IpcError::Protocol("capture dimension overflow"))?;
+    if pixels > MAX_CAPTURE_PIXELS {
+        return Err(IpcError::Protocol("capture dimensions over limit"));
+    }
+    Ok(())
 }
 
 fn validate_layer_meta(meta: &LayerMeta) -> Result<(), IpcError> {
@@ -576,6 +638,101 @@ pub fn encode_message_into(msg: &Message, out: &mut Vec<u8>) -> Result<(), IpcEr
             }
             (KIND_SCENE_ARENA, *epoch, *seq, layers.len() as u64, 0, 0, 0)
         }
+        Message::Capture {
+            epoch,
+            capture_id,
+            width,
+            height,
+            layers,
+        } => {
+            validate_capture_dimensions(*width, *height)?;
+            if layers.len() > MAX_LAYERS {
+                return Err(IpcError::Protocol("too many layers"));
+            }
+            for (index, layer) in layers.iter().enumerate() {
+                validate_layer_meta(layer)?;
+                if layer.stack as usize != index {
+                    return Err(IpcError::Protocol("capture layer stack order mismatch"));
+                }
+                encode_layer_meta(out, layer);
+            }
+            (
+                KIND_CAPTURE,
+                *epoch,
+                *capture_id,
+                u64::from(*width),
+                u64::from(*height),
+                layers.len() as u64,
+                0,
+            )
+        }
+        Message::CaptureArena {
+            epoch,
+            capture_id,
+            width,
+            height,
+            layers,
+        } => {
+            validate_capture_dimensions(*width, *height)?;
+            if layers.len() > MAX_LAYERS {
+                return Err(IpcError::Protocol("too many layers"));
+            }
+            for (index, layer) in layers.iter().enumerate() {
+                validate_arena_slice(&layer.meta, layer.offset, layer.len)?;
+                if layer.meta.stack as usize != index {
+                    return Err(IpcError::Protocol(
+                        "capture arena layer stack order mismatch",
+                    ));
+                }
+                encode_layer_meta(out, &layer.meta);
+                put_u64(out, layer.offset);
+                put_u64(out, layer.len);
+            }
+            (
+                KIND_CAPTURE_ARENA,
+                *epoch,
+                *capture_id,
+                u64::from(*width),
+                u64::from(*height),
+                layers.len() as u64,
+                0,
+            )
+        }
+        Message::Captured {
+            epoch,
+            capture_id,
+            width,
+            height,
+            byte_len,
+            hash,
+        } => {
+            validate_capture_dimensions(*width, *height)?;
+            if *byte_len > MAX_CAPTURE_FILE_BYTES as u64 {
+                return Err(IpcError::Protocol("capture byte length over limit"));
+            }
+            (
+                KIND_CAPTURED,
+                *epoch,
+                *capture_id,
+                u64::from(*width),
+                u64::from(*height),
+                *byte_len,
+                *hash,
+            )
+        }
+        Message::CaptureFailed {
+            epoch,
+            capture_id,
+            code,
+        } => (
+            KIND_CAPTURE_FAILED,
+            *epoch,
+            *capture_id,
+            u64::from(*code),
+            0,
+            0,
+            0,
+        ),
         Message::PresentArena {
             epoch,
             seq,
@@ -982,6 +1139,107 @@ pub fn decode_message(
                 frame_seq: arg0,
                 timestamp_ns: arg1,
                 stats,
+            }
+        }
+        KIND_CAPTURE => {
+            if arg3 != 0 {
+                return Err(IpcError::Protocol("nonzero capture field"));
+            }
+            let width = u32::try_from(arg0).map_err(|_| IpcError::Protocol("capture width"))?;
+            let height = u32::try_from(arg1).map_err(|_| IpcError::Protocol("capture height"))?;
+            validate_capture_dimensions(width, height)?;
+            if arg2 > MAX_LAYERS as u64 {
+                return Err(IpcError::Protocol("too many layers"));
+            }
+            let count = arg2 as usize;
+            if payload_len != count * LAYER_RECORD_LEN {
+                return Err(IpcError::Protocol("capture payload length"));
+            }
+            let mut layers = Vec::with_capacity(count);
+            for index in 0..count {
+                let meta = decode_layer_meta(&mut payload)?;
+                if meta.stack as usize != index {
+                    return Err(IpcError::Protocol("capture layer stack order mismatch"));
+                }
+                layers.push(meta);
+            }
+            if payload.remaining() != 0 {
+                return Err(IpcError::Protocol("trailing capture bytes"));
+            }
+            Message::Capture {
+                epoch,
+                capture_id: seq,
+                width,
+                height,
+                layers,
+            }
+        }
+        KIND_CAPTURE_ARENA => {
+            if arg3 != 0 {
+                return Err(IpcError::Protocol("nonzero capture arena field"));
+            }
+            let width = u32::try_from(arg0).map_err(|_| IpcError::Protocol("capture width"))?;
+            let height = u32::try_from(arg1).map_err(|_| IpcError::Protocol("capture height"))?;
+            validate_capture_dimensions(width, height)?;
+            if arg2 > MAX_LAYERS as u64 {
+                return Err(IpcError::Protocol("too many layers"));
+            }
+            let count = arg2 as usize;
+            if payload_len != count * ARENA_LAYER_RECORD_LEN {
+                return Err(IpcError::Protocol("capture arena payload length"));
+            }
+            let mut layers = Vec::with_capacity(count);
+            for index in 0..count {
+                let meta = decode_layer_meta(&mut payload)?;
+                if meta.stack as usize != index {
+                    return Err(IpcError::Protocol(
+                        "capture arena layer stack order mismatch",
+                    ));
+                }
+                let offset = payload.u64()?;
+                let len = payload.u64()?;
+                validate_arena_slice(&meta, offset, len)?;
+                layers.push(ArenaLayer { meta, offset, len });
+            }
+            if payload.remaining() != 0 {
+                return Err(IpcError::Protocol("trailing capture arena bytes"));
+            }
+            Message::CaptureArena {
+                epoch,
+                capture_id: seq,
+                width,
+                height,
+                layers,
+            }
+        }
+        KIND_CAPTURED => {
+            if payload_len != 0 {
+                return Err(IpcError::Protocol("captured trailing data"));
+            }
+            let width = u32::try_from(arg0).map_err(|_| IpcError::Protocol("capture width"))?;
+            let height = u32::try_from(arg1).map_err(|_| IpcError::Protocol("capture height"))?;
+            validate_capture_dimensions(width, height)?;
+            let byte_len = arg2;
+            if byte_len > MAX_CAPTURE_FILE_BYTES as u64 {
+                return Err(IpcError::Protocol("capture byte length over limit"));
+            }
+            Message::Captured {
+                epoch,
+                capture_id: seq,
+                width,
+                height,
+                byte_len,
+                hash: arg3,
+            }
+        }
+        KIND_CAPTURE_FAILED => {
+            if arg1 != 0 || arg2 != 0 || arg3 != 0 || payload_len != 0 {
+                return Err(IpcError::Protocol("capture failed trailing data"));
+            }
+            Message::CaptureFailed {
+                epoch,
+                capture_id: seq,
+                code: u32::try_from(arg0).map_err(|_| IpcError::Protocol("capture error code"))?,
             }
         }
         KIND_ERROR => {

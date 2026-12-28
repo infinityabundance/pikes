@@ -934,6 +934,14 @@ cmd_clipboard_court() {
         cargo test --locked --offline --features lab-hooks -j "$PIKES_CARGO_JOBS" --test clipboard_court -- --ignored --test-threads=1 --nocapture
 }
 
+cmd_capture_court() {
+    require_image; compute_budget; refuse_budget; check_disk
+    [ -f "$ROOT/Cargo.toml" ] || die "no Cargo.toml in repository yet"
+    _out="$(artifact_dir capture-court)"
+    run_bounded "capture-court" "$PIKES_IMAGE_TAG" "1000:1000" "none" "$PIKES_CAPTURE_COURT_TIMEOUT" "$_out" "ro" -- \
+        cargo test --locked --offline --features lab-hooks -j "$PIKES_CARGO_JOBS" --test capture_court -- --ignored --test-threads=1 --nocapture
+}
+
 cmd_layer_court() {
     require_image; compute_budget; refuse_budget; check_disk
     [ -f "$ROOT/Cargo.toml" ] || die "no Cargo.toml in repository yet"
@@ -2413,6 +2421,7 @@ case "$cmd" in
     wm-court) cmd_wm_court "$@" ;;
     surface-hierarchy-court) cmd_surface_hierarchy_court "$@" ;;
     clipboard-court) cmd_clipboard_court "$@" ;;
+    capture-court) cmd_capture_court "$@" ;;
     layer-court) cmd_layer_court "$@" ;;
     lock-court) cmd_lock_court "$@" ;;
     fallback-court) cmd_fallback_court "$@" ;;
@@ -2476,6 +2485,9 @@ commands:
   clipboard-court  run the bounded deterministic clipboard/primary selection
               transfer court across worker SIGKILL recovery, source replacement,
               focus changes and lock isolation with FD/RSS bounds
+  capture-court  run the bounded deterministic authorized per-window capture
+              court (hierarchy oracle, hidden workspace, generations, CLI,
+              authorization, lock rejection, worker failure) with no pixel logs
   layer-court run the M1.3 real unmodified layer-shell panel (waybar) + real
               terminal (foot) court: exclusive zones, stacking, Omarchy theme
               pixel checks and worker-kill preservation inside the bounded container

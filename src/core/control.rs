@@ -20,7 +20,7 @@ use super::SurfaceKey;
 /// Canonical protocol identifier.
 pub const CONTROL_PROTOCOL: &str = "pikes-control";
 /// Version of the request/response protocol and action schema.
-pub const CONTROL_PROTOCOL_VERSION: u32 = 3;
+pub const CONTROL_PROTOCOL_VERSION: u32 = 4;
 /// Hard bound on one control request JSON line (fits the existing 512-byte
 /// control line buffer with the `control ` prefix and newline).
 pub const MAX_CONTROL_REQUEST_BYTES: usize = 400;
@@ -35,6 +35,9 @@ pub const MAX_INSPECT_BYTES: usize = 32 * 1024;
 pub const MAX_EVENTS_BYTES: usize = 32 * 1024;
 /// Bound for validate/apply/rollback responses.
 pub const MAX_MUTATION_RESPONSE_BYTES: usize = 16 * 1024;
+/// Bound for capture metadata responses (pixels travel only through the
+/// out-of-band descriptor, never in JSON).
+pub const MAX_CAPTURE_RESPONSE_BYTES: usize = 4 * 1024;
 /// Maximum event records returned by one `events` read.
 pub const MAX_EVENT_RECORDS: usize = 64;
 /// Maximum stored reversible/rollback transaction history records.
@@ -114,6 +117,15 @@ pub const OPERATIONS: &[OperationDef] = &[
         requires_expected_layout_generation: true,
         requires_expected_session: true,
         response_bound_bytes: MAX_MUTATION_RESPONSE_BYTES,
+        transport: "local-unix-ctl-socket",
+    },
+    OperationDef {
+        name: "capture",
+        permission: "authorize_capture",
+        read_only: true,
+        requires_expected_layout_generation: false,
+        requires_expected_session: false,
+        response_bound_bytes: MAX_CAPTURE_RESPONSE_BYTES,
         transport: "local-unix-ctl-socket",
     },
 ];
@@ -237,6 +249,8 @@ pub enum ControlErrorCode {
     TransactionSuperseded,
     StateRejected,
     ResponseTooLarge,
+    CaptureTooLarge,
+    CaptureUnavailable,
     InternalError,
 }
 
@@ -267,6 +281,8 @@ impl ControlErrorCode {
             Self::TransactionSuperseded => "transaction_superseded",
             Self::StateRejected => "state_rejected",
             Self::ResponseTooLarge => "response_too_large",
+            Self::CaptureTooLarge => "capture_too_large",
+            Self::CaptureUnavailable => "capture_unavailable",
             Self::InternalError => "internal_error",
         }
     }
@@ -296,6 +312,8 @@ impl ControlErrorCode {
         Self::TransactionSuperseded,
         Self::StateRejected,
         Self::ResponseTooLarge,
+        Self::CaptureTooLarge,
+        Self::CaptureUnavailable,
         Self::InternalError,
     ];
 }
@@ -627,6 +645,11 @@ pub enum ControlCommand {
         expected_layout_generation: u64,
         expected_session_id: String,
     },
+    Capture {
+        window_id: u64,
+        expected_layout_generation: Option<u64>,
+        expected_session_id: Option<String>,
+    },
 }
 
 impl ControlCommand {
@@ -638,6 +661,7 @@ impl ControlCommand {
             Self::Validate { .. } => "validate",
             Self::Apply { .. } => "apply",
             Self::Rollback { .. } => "rollback",
+            Self::Capture { .. } => "capture",
         }
     }
 
@@ -712,6 +736,20 @@ impl ControlCommand {
                 );
                 out.push_str(",\"expected_session_id\":");
                 push_json_string(&mut out, expected_session_id);
+            }
+            Self::Capture {
+                window_id,
+                expected_layout_generation,
+                expected_session_id,
+            } => {
+                let _ = write!(out, ",\"window_id\":{window_id}");
+                if let Some(expected) = expected_layout_generation {
+                    let _ = write!(out, ",\"expected_layout_generation\":{expected}");
+                }
+                if let Some(session) = expected_session_id {
+                    out.push_str(",\"expected_session_id\":");
+                    push_json_string(&mut out, session);
+                }
             }
         }
         out.push('}');
@@ -815,6 +853,7 @@ pub const CAPABILITY_LIMITS_SCHEMA: SchemaDef = SchemaDef {
         f("max_inspect_bytes", "u64"),
         f("max_events_bytes", "u64"),
         f("max_mutation_response_bytes", "u64"),
+        f("max_capture_response_bytes", "u64"),
         f("max_event_records", "u64"),
         f("max_transaction_history", "u64"),
         f("max_scene_layers", "u64"),
@@ -1329,6 +1368,9 @@ pub const EVENT_RECORD_SCHEMA: SchemaDef = SchemaDef {
         fo("reason", "label"),
         fo("new_txn", "u64"),
         fo("confirmation_level", "label"),
+        fo("window_id", "u64"),
+        fo("width", "u64"),
+        fo("height", "u64"),
     ],
 };
 
@@ -1501,6 +1543,35 @@ pub const ROLLBACK_SCHEMA: SchemaDef = SchemaDef {
     ],
 };
 
+pub const CAPTURE_SCHEMA: SchemaDef = SchemaDef {
+    name: "capture",
+    fields: &[
+        f("ok", "bool"),
+        f("protocol", "label"),
+        f("protocol_version", "u64"),
+        f("op", "label"),
+        f("authority_session_id", "label"),
+        f("authority_state_generation", "u64"),
+        f("layout_generation", "u64"),
+        f("presentation_seq", "u64"),
+        f("window_id", "u64"),
+        f("width", "u64"),
+        f("height", "u64"),
+        f("format", "label"),
+        f("hash_algorithm", "label"),
+        f("image_hash", "label"),
+        f("image_bytes", "u64"),
+        f("capture_seq", "u64"),
+        f("content_generation", "u64"),
+        f("geometry_generation", "u64"),
+        f("worker_epoch", "u64"),
+        f("freshness", "label"),
+        f("materializer", "label"),
+        f("layers", "u64"),
+        f("fd_mode", "label"),
+    ],
+};
+
 pub const ERROR_SCHEMA: SchemaDef = SchemaDef {
     name: "error",
     fields: &[
@@ -1516,6 +1587,7 @@ pub const ERROR_SCHEMA: SchemaDef = SchemaDef {
         fo("expected_layout_generation", "u64"),
         fo("current_layout_generation", "u64"),
         fo("supported_actions", "array"),
+        fo("freshness", "label"),
     ],
 };
 
@@ -1550,6 +1622,7 @@ pub const SCHEMAS: &[&SchemaDef] = &[
     &VALIDATE_SCHEMA,
     &APPLY_SCHEMA,
     &ROLLBACK_SCHEMA,
+    &CAPTURE_SCHEMA,
     &ERROR_SCHEMA,
 ];
 
@@ -2344,6 +2417,7 @@ pub fn parse_request_json(input: &str) -> Result<ControlCommand, RequestError> {
         Some("validate") => "validate",
         Some("apply") => "apply",
         Some("rollback") => "rollback",
+        Some("capture") => "capture",
         _ => "unknown",
     };
     let err = |code: ControlErrorCode| request_error(code, op_label);
@@ -2552,6 +2626,45 @@ pub fn parse_request_json(input: &str) -> Result<ControlCommand, RequestError> {
                 .ok_or_else(|| err(ControlErrorCode::InvalidRequest))?;
             Ok(ControlCommand::Rollback {
                 txn,
+                expected_layout_generation,
+                expected_session_id,
+            })
+        }
+        "capture" => {
+            if check_keys(
+                &value,
+                &[
+                    "protocol_version",
+                    "op",
+                    "window_id",
+                    "expected_layout_generation",
+                    "expected_session_id",
+                ],
+            )
+            .is_err()
+            {
+                return Err(err(ControlErrorCode::InvalidRequest));
+            }
+            let window_id = value
+                .field("window_id")
+                .and_then(JsonValue::as_u64)
+                .ok_or_else(|| err(ControlErrorCode::InvalidTarget))?;
+            if window_id == 0 {
+                return Err(err(ControlErrorCode::InvalidTarget));
+            }
+            let expected_layout_generation = match value.field("expected_layout_generation") {
+                Some(v) => Some(
+                    v.as_u64()
+                        .ok_or_else(|| err(ControlErrorCode::InvalidRequest))?,
+                ),
+                None => None,
+            };
+            let expected_session_id = match value.field("expected_session_id") {
+                Some(v) => Some(parse_session_id_value(v).map_err(&err)?),
+                None => None,
+            };
+            Ok(ControlCommand::Capture {
+                window_id,
                 expected_layout_generation,
                 expected_session_id,
             })
@@ -2828,7 +2941,8 @@ mod tests {
                 "events",
                 "validate",
                 "apply",
-                "rollback"
+                "rollback",
+                "capture"
             ]
         );
         let actions = value
@@ -3166,12 +3280,12 @@ mod tests {
         .is_err());
         assert!(validate_response_envelope(r#"{"ok":true,"protocol":"pikes-control"}"#).is_err());
         let huge = format!(
-            "{{\"ok\":true,\"protocol\":\"pikes-control\",\"protocol_version\":3,\"x\":\"{}\"}}",
+            "{{\"ok\":true,\"protocol\":\"pikes-control\",\"protocol_version\":4,\"x\":\"{}\"}}",
             "a".repeat(MAX_CONTROL_RESPONSE_BYTES)
         );
         assert!(validate_response_envelope(&huge).is_err());
         assert!(validate_response_envelope(
-            r#"{"ok":true,"protocol":"pikes-control","protocol_version":3,"extra":[1,2,3]}"#
+            r#"{"ok":true,"protocol":"pikes-control","protocol_version":4,"extra":[1,2,3]}"#
         )
         .is_ok());
     }
