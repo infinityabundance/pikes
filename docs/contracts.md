@@ -7087,11 +7087,13 @@ nested evidence.
   `stale_layout_generation`, `unknown_window`, `invalid_target`, `window_gone`,
   `capture_too_large`, `capture_unavailable`, `invalid_request`; failed
   captures carry no image/fd/hash (`capture_unavailable` includes optional
-  `freshness=unavailable`). Bounds: output window dimensions ≤1024×1024 and
-  ≤1,048,576 pixels (`capture_too_large`), PPM file ≤3·pixels+64 bytes, max
-  4 pending captures (additional → `busy`), 2 s pending timeout →
-  `capture_unavailable`, and max 8 configured controllers. `busy` also
-  rejects concurrent capture while a WM transaction target is pending. The
+  `freshness=unavailable`). Bounds (D140/§50): output window dimensions
+  ≤4096 per axis and ≤8,388,608 pixels (`capture_too_large`), PPM file
+  ≤25,165,888 bytes (3·pixels+64; ~24 MiB), worker transient working memory
+  ≤~56 MiB (xRGB compose + PPM), max 4 pending captures and 64 MiB aggregate
+  pending payload metadata (additional/over-budget → `busy`), 2 s pending
+  timeout → `capture_unavailable`, and max 8 configured controllers. `busy`
+  also rejects concurrent capture while a WM transaction target is pending. The
   authority allocates a private memfd (`pikes-capture`, CLOEXEC+ALLOW_SEALING)
   and sends the image descriptor once with the response via `SCM_RIGHTS`; the
   CLI with `--output PATH` verifies byte length/hash and writes a mode-0600
@@ -7162,15 +7164,20 @@ nested evidence.
   worker success observed while locked also becomes unavailable. Unlock
   restores authorized capture; no continuous service or pre-lock pending
   delivery survives lock.
-- **Tests and courts:** default `tests/capture_window.rs` now has 8 tests
-  (hierarchy-local oracle with inner/overflow subsurfaces+popup and exclusion
-  of floating unrelated window/top panel; geometry offsets/gaps/borders and
-  fullscreen content-vs-geometry generation; hidden workspace + stale
-  layout/session rejection; default-deny/input-only/capture capability, CLI
-  mode-0600 PPM hash and capabilities fields; unknown/destroyed/unmapped/
+- **Tests and courts:** default `tests/capture_window.rs` originally had 8
+  tests at D129 (hierarchy-local oracle with inner/overflow subsurfaces+popup
+  and exclusion of floating unrelated window/top panel; geometry offsets/gaps/
+  borders and fullscreen content-vs-geometry generation; hidden workspace +
+  stale layout/session rejection; default-deny/input-only/capture capability,
+  CLI mode-0600 PPM hash and capabilities fields; unknown/destroyed/unmapped/
   oversized target rejection; lock engaging/locked/unlocked/lost + recovering
   worker and post-unlock recovery; pending worker failure unavailable then
-  recovery; pending lock engagement fail-closed without pixels) plus
+  recovery; pending lock engagement fail-closed without pixels). D139 adds
+  `capture_content_pixel_and_pointer_local_coordinates_correspond`; D140
+  raises it to 10 default tests, replacing the oversized case with a
+  `4096×2049` edge-subsurface pixel-overage rejection (`capture_too_large`, no
+  fd/pixels/healthy connection) and adding the 1920×1080 full PPM oracle with
+  bounded idle RSS; plus
   `#[cfg(feature="accelerated-gl")] capture_accelerated_gpu_worker_reports_unavailable_honestly`.
   Ignored `tests/capture_court.rs` via `./lab/run capture-court` runs the
   deterministic matrix (fresh `capture-court-1798456908` PASS:
@@ -7182,9 +7189,10 @@ nested evidence.
   fd_mode=scm_rights authorization=default_deny+capability_scoped
   cli_output=mode0600+hash_verified worker_failure=unavailable_then_recovery
   lock=engaging/locked/unlocked/lost_rejected
-  no_pixel_log=status+diagnose+journal+events`). Fresh default suite
-  `test-1798456846` is 385 passed/0 failed/35 ignored; focused
-  `shell-1798456768` 8/8. No pixel leak in status/journal/diagnose/events;
+  no_pixel_log=status+diagnose+journal+events`). D140 fresh
+  `capture-court-1798477755` PASS with the same matrix at `protocol_version=5`;
+  fresh default suite `test-1798477758` is **422 passed / 0 failed / 39
+  ignored**. No pixel leak in status/journal/diagnose/events;
   guest/GPU honest unavailability is covered by the feature-gated accelerated
   test and worker arms.
 - **Reverse if:** capture is possible for an unauthorized client, while
@@ -7866,3 +7874,178 @@ accelerated paths.
   directly exercised (node-count bound is); evidence is bounded
   software-headless SHM/worker synthetic, not physical GPU/DRM/scanout or
   physical input.
+
+## 49. Shared surface-local coordinates and popup/grab correctness (D139)
+
+- **Scope / commits:** the combined correctness bundle for `3432a92`
+  ("input: shared surface-local coordinate mapping across placement,
+  hit-testing, capture and agent input") and `f9a73a4` ("popups: fix
+  null-buffer lifecycle, mixed subtree retirement, nested layer constraints,
+  depth bounds and paired release serial denial semantics"). `lab/budgets.env`
+  D139 records the deliberate measured ceiling revision for this combined
+  bundle. No new crate, protocol version bump, separate coordinate module or
+  popup subsystem was introduced.
+- **Single coordinate mapping:** `src/core/surface.rs` owns one pure,
+  allocation-free `SurfaceMapping { x, y, width, height, origin_x, origin_y }`
+  (`#![deny(unsafe_code)]`): the half-open visible output rectangle plus the
+  surface-local origin corresponding to its top-left pixel (committed xdg
+  window geometry origin or placed buffer `src_x`/`src_y`). It provides
+  `new` (zero-origin legacy), `from_rect_and_origin`, `with_origin`,
+  `is_empty`, `contains` (checked i64 half-open bounds), saturating
+  `to_surface_local` (`(output - visible_origin) + surface_origin`, clamped to
+  `i32`) and `clip(cx, cy, cw, ch)` which intersects the visible rectangle and
+  shifts the origin by the clipped top-left offset. `src/core/input.rs`
+  re-exports it as `InputRect`, so input state, pointer-local coordinates and
+  lock hit-testing use the same mapping.
+- **Shared placement helpers:** `PlacedNode::input_mapping()`,
+  `layer_input_mapping(&Layer)` and `SessionState::wm_toplevel_input_mapping`
+  derive the mapping from authoritative placement rather than duplicating
+  arithmetic. WM toplevel mapping clamps the visible geometry dimensions to
+  the tile while preserving the committed geometry origin (legacy/unset
+  geometry keeps the full tile with zero origin). Hierarchy/unmanaged
+  toplevel mapping uses the placed layer `src_x`/`src_y` and visible tile.
+  Placement, pointer hit-testing, pointer-local delivery, capture content
+  coordinates, control-plane placement prediction and authorized agent input
+  therefore describe the same point.
+- **Regression coverage:** `tests/surface_hierarchy.rs::window_geometry_offsets_hit_testing_and_clamping`
+  now checks geometry origin/clamping on pointer enter/leave edges and the
+  double-buffered geometry-only update; `wm_window_geometry_clamps_visible_input_region_and_preserves_origin`
+  covers tile-clamped visible input with preserved geometry origin;
+  `tests/capture_window.rs::capture_content_pixel_and_pointer_local_coordinates_correspond`
+  verifies that a captured content pixel maps to the same output pixel and
+  surface-local coordinate for both physical/synthetic pointer input and the
+  authorized `input` controller (no double-add of the window geometry origin).
+- **Popup null-buffer lifecycle:** `apply_hierarchy_commit` distinguishes
+  popup states on null-buffer (`attach(NULL)`) commits: awaiting initial
+  configure, configured-but-unmapped, previously mapped, and
+  dismissed/retired. Initial/pre-map `attach(NULL)` preserves the node,
+  configured/applied state and lifecycle, completes callbacks without
+  `popup_done`, removal or scene change; a mapped popup unmaps, dismisses and
+  removes exactly once with `popup_done`, scene/input retirement; dismissed
+  nodes never resurrect from later buffers and emit no second `popup_done`.
+- **Mixed subtree retirement and layer input:** `SurfaceHierarchy` exposes
+  shared `subtree_keys()` (whole tracked subtree including the root) and
+  `subtree_height()` (leaf = 0, bounded by the hierarchy node limit), reused by
+  `remove_popup_nodes`, `retire_hierarchy_nodes` and
+  `destroy_popup_cleanup`. `dismiss_layer_popups()` retires the complete mixed
+  popup + subsurface subtree rooted at a layer surface, sends `popup_done`
+  only to `Popup` nodes in reverse creation order, removes every subtree node
+  from scene/input, and retains the layer root for remap. Layer-rooted popup
+  subsurfaces participate in layer input ordering via
+  `layer_popup_input_surfaces_for` (visible scene stack index, clipped
+  `SurfaceMapping`).
+- **Nested layer constraints:** `popup_configure_geometry` checks the
+  hierarchy root role; when the root is `Layer`, every nested layer-popup
+  descendant inherits the output-rectangle constraint, while toplevel-rooted
+  nested popups keep the usable-area behavior.
+- **Depth bounds:** popup attach validates
+  `depth(parent) + 1 + subtree_height(child) <= MAX_HIERARCHY_DEPTH`, and
+  pending subsurface adoption enforces the depth bound per edge, dropping
+  over-deep pending edges while keeping the valid adopted prefix.
+- **Paired serial authorization:** bounded keyboard action tracking
+  (`grant_key_serial`, keyed by surface/seat/keycode) pairs a press with its
+  release. The paired press/release serials share one strict single-use
+  popup-grab authorization; consuming either member invalidates both.
+  Unpaired releases remain clipboard/primary-selection-only and never
+  authorize a popup grab. Grants are cleared on lock, connection loss and seat
+  removal, and bounded serial-ring eviction clears pair/link references.
+- **Grab denial semantics:** `handle_popup_grab` keeps `invalid_grab`
+  protocol errors for structural violations (mapped/dismissed popup, non-live
+  or non-popup node, missing/unmapped parent, inactive parent popup grab).
+  Serial 0, unknown/reused/unpaired/focus-enter grants, wrong connection, wrong
+  seat, target not authorized, unbound/wrong-owner seat and lock denial now
+  gracefully dismiss the popup subtree (`popup_done`, scene/input retirement)
+  without a protocol error or client disconnect.
+- **Validation (bounded software-headless synthetic):**
+  - Coordinate commit: `budget-1798476327` PASS, `test-1798476205` PASS
+    (410 passed / 0 failed / 39 ignored), `capture-court-1798476278` PASS,
+    `agent-input-court-1798476281` PASS, `real-apps-court-1798476284`
+    10/10 PASS, `browser-court-1798476290` 9/9 PASS.
+  - Popup bundle: `budget-1798477304` PASS,
+    `footprint-1798477337` `budget_verdict=yes`, `test-1798477340`
+    **417 passed / 0 failed / 39 ignored**, `layer-court-1798477207` PASS,
+    `surface-hierarchy-court-1798477204` PASS,
+    `real-apps-court-1798477211` 10/10 PASS, `browser-court-1798477217`
+    9/9 PASS.
+  - Deliberate measured budget revision recorded in `lab/budgets.env`: authority
+    SLOC budget 38,600→**39,400**, deployment 43,400→**44,200**, unstripped
+    authority 33,500,000→**34,000,000 B**. Measured after both commits:
+    authority **38,744 SLOC in 42 files**, deployment **43,500 SLOC**,
+    unstripped authority **33,566,088 B**, stripped authority
+    **3,739,936/3,780,000 B**, deployment stripped **4,355,112/4,400,000 B**,
+    ready RSS **5,196/6,144 KiB** baseline (recorded in the D139 budget
+    comment; final artifacts `budget-1798477304` ready 5,264 KiB and
+    `footprint-1798477337` baseline 5,284 KiB remained under the unchanged
+    ceiling).
+- **Explicit non-claims:** evidence is bounded software-headless SHM/worker
+  synthetic only. No real unmodified Omarchy/Quickshell shell execution, no
+  physical GPU/DRM/KMS scanout, no physical input/seat/logind/VT/PAM and no
+  real 4K/1080p application court are claimed or run.
+
+## 50. Independent 1080p+ capture bounds (D140)
+
+- **Purpose / scope:** raise authorized window capture beyond the previous
+  1024×1024/1,048,576-pixel ceiling with independent dimension, pixel, PPM
+  file, worker working-memory and aggregate pending-request bounds, so a
+  1920×1080 window can be captured without letting one dimension or pending
+  queue multiply memory. No authority pixel storage or permanent worker
+  framebuffer is introduced; capture remains on-demand and worker-materialized.
+- **Limits and checked helpers (`src/core/mod.rs`):**
+  - `MAX_CAPTURE_DIM = 4096` (per axis), `MAX_CAPTURE_PIXELS = 8_388_608`,
+    `MAX_CAPTURE_BYTES = MAX_CAPTURE_PIXELS * 3 = 25_165_824`,
+    `MAX_CAPTURE_FILE_BYTES = MAX_CAPTURE_BYTES + 64 = 25_165_888`
+    (~24 MiB PPM), `MAX_CAPTURE_WORKING_BYTES = MAX_CAPTURE_PIXELS * 4 +
+    MAX_CAPTURE_FILE_BYTES = 58_720_320` (~56 MiB transient xRGB compose +
+    PPM), `MAX_PENDING_CAPTURES = 4`, and `MAX_PENDING_CAPTURE_BYTES =
+    67_108_864` (64 MiB aggregate pending payload metadata).
+  - Checked helpers `capture_payload_bytes`, `capture_file_bytes`,
+    `capture_working_bytes`, `capture_geometry_fits` and
+    `capture_pending_budget_allows` perform overflow-checked arithmetic and
+    are shared by the authority, presentation worker and IPC codec so every
+    layer enforces identical bounds.
+- **Protocol / worker behavior:**
+  - The authority validates geometry against `capture_geometry_fits`
+    (`capture_too_large` on overage), accounts pending requests by count and
+    saturating aggregate payload bytes (`busy` on count cap or aggregate
+    budget denial), and never allocates or stores pixels or a permanent
+    framebuffer.
+  - The software/nested presentation worker rejects over-bound geometry
+    through `capture_geometry_fits` before allocating/composing the transient
+    xRGB view or writing output bytes; rejected output fds remain empty. IPC
+    encode/decode validates the same shared geometry bounds and rejects
+    over-bound `Capture`/`Captured` messages.
+  - `capabilities.limits` schema and rendered output add six machine-readable
+    fields: `max_capture_dim`, `max_capture_pixels`,
+    `max_capture_file_bytes`, `max_capture_working_bytes`,
+    `max_pending_captures`, `max_pending_capture_bytes`.
+- **Tests:** `tests/capture_window.rs` adds an end-to-end pixel overage case
+  (`4096×2049` geometry built from 1×1 edge subsurfaces → `capture_too_large`,
+  no fd/pixels, connection remains healthy) and a full 1920×1080 oracle
+  verifying PPM header/pixels/length/hash, `fresh_worker`, unchanged worker
+  PID and bounded idle authority/worker RSS (printed measurements
+  `image_bytes=6220817 authority_rss_before_kib=16744 after=16752
+  worker_rss_before=23036 after=23100`). Unit tests cover the shared validators
+  in core, worker, IPC, session capture and control-plane capabilities
+  (`capture_bounds_allow_1080p_and_4k_pixel_budget_but_reject_overages`,
+  `finish_capture_rejects_over_bound_geometry_before_allocating_output`,
+  `capture_messages_enforce_shared_geometry_bounds`,
+  `pending_capture_payload_bytes_sums_and_saturates`).
+- **Fresh validation (recorded on the committed tree):**
+  `budget-1798477945` PASS: authority **38,822/39,400 SLOC** in 42 files,
+  deployment **43,571/44,200 SLOC**, unstripped authority
+  **33,571,856/34,000,000 B**, stripped authority **3,739,608/3,780,000 B**,
+  deployment stripped **4,354,784/4,400,000 B**, ready RSS **5,048/6,144
+  KiB**, deps 64 normal/70 all/125 lock, renderer **1,936/1,980**, adapter
+  **1,599/1,600**, nested presenter **1,214/1,225**; `footprint-1798477952`
+  `budget_verdict=yes`, baseline RSS **5,184/6,144 KiB**.
+  `test-1798477758`: **422 passed / 0 failed / 39 ignored**;
+  `capture-court-1798477755` PASS; `agent-input-court-1798477823` PASS;
+  `real-apps-court-1798477879` 10/10 PASS. Recorded `fmt-1798477739` and
+  `clippy-1798477725` PASS (cited as recorded; not rerun by the documentation
+  change).
+- **Explicit non-claims:** a direct >4096 dimension integration case is
+  unreachable because `MAX_SURFACE_DIM` is also 4096 and layer validation
+  rejects larger placed tiles, so dimension overage is covered by shared
+  validator/worker/IPC unit tests while pixel overage is covered end-to-end.
+  Evidence is software-headless synthetic only; no physical GPU/capture/DRM
+  evidence and no real 4K application court are claimed.

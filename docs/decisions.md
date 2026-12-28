@@ -8900,3 +8900,192 @@ integration or model is implemented.
   dedicated layer integration test; depth-limit enforcement is not directly
   tested; no physical GPU/DRM/input/seat/PAM evidence. See
   `docs/contracts.md` §48 and the `docs/evidence.md` D138 record.
+
+## D139 — Shared surface-local coordinates and popup/grab correctness
+
+- **Decision:** adopt one pure allocation-free `SurfaceMapping` in
+  `src/core/surface.rs` (visible output rectangle plus surface-local origin;
+  `InputRect` re-export in `src/core/input.rs`) as the single coordinate owner
+  across placement, hit-testing, pointer-local delivery, capture content
+  coordinates, control-plane prediction and authorized agent input, via shared
+  `PlacedNode::input_mapping()`, `layer_input_mapping()` and
+  `wm_toplevel_input_mapping()` helpers. In the same correctness bundle, fix
+  popup null-buffer lifecycle, mixed popup+subsurface subtree retirement,
+  nested layer-popup constraint inheritance, hierarchy depth bounds and paired
+  press/release serial denial semantics. This decision spans two commits:
+  `3432a92` (shared coordinate mapping) and `f9a73a4` (popup correctness); it
+  includes the deliberate measured ceiling revision already recorded as D139
+  in `lab/budgets.env`.
+- **Why:** duplicating placement subtraction/origin arithmetic in input,
+  capture and control prediction let window-geometry offsets and clipping
+  diverge between what was captured, what was hit-tested and what an
+  authorized agent input address meant. Separately, popup `attach(NULL)` before
+  first map was conflated with mapped unmap, layer popup retirement missed
+  subsurfaces, nested layer popups fell back to usable-area constraints, depth
+  could be exceeded by attaching a deep pending subtree, and a paired key
+  release could either double-authorize or hard-disconnect a client on denial.
+- **Semantics / protocol:**
+  - `SurfaceMapping` provides `new`, `from_rect_and_origin`, `with_origin`,
+    `is_empty`, checked half-open `contains`, saturating `to_surface_local`
+    and `clip` (which intersects the visible rectangle and shifts the origin).
+    WM mapping clamps visible geometry to the tile while preserving the
+    geometry origin; hierarchy/unmanaged mapping uses the placed layer
+    `src_x`/`src_y` and tile.
+  - `apply_hierarchy_commit` distinguishes awaiting-initial-configure,
+    configured-but-unmapped, previously-mapped and dismissed/retired popup
+    states on null-buffer commits. Initial/pre-map `attach(NULL)` preserves the
+    node/configured/applied state and completes callbacks without `popup_done`,
+    removal or scene change; a mapped popup dismisses/removes exactly once
+    with `popup_done` and no resurrection from later commits.
+  - Shared `subtree_keys()`/`subtree_height()` back mixed retirement;
+    `dismiss_layer_popups()` retires the complete mixed popup+subsurface
+    subtree, sends `popup_done` only to `Popup` nodes in reverse creation order
+    and retains the layer root. Layer-rooted popup subsurfaces are included in
+    layer input ordering with visible scene stack index and clip.
+    `popup_configure_geometry` checks the hierarchy root so nested layer popup
+    descendants inherit the output-rect constraint; toplevel-rooted nested
+    popups keep usable-area behavior.
+  - Popup attach enforces
+    `depth(parent) + 1 + subtree_height(child) <= MAX_HIERARCHY_DEPTH`; pending
+    subsurface adoption enforces depth per edge and drops over-deep pending
+    edges.
+  - Bounded paired key-action tracking (`grant_key_serial`, keyed by
+    surface/seat/keycode) gives a paired press/release strict single-use
+    popup-grab authorization shared across the pair; consuming one invalidates
+    both. Unpaired releases remain clipboard/primary-selection-only. Grants
+    clear on lock, connection loss and seat removal.
+  - `handle_popup_grab` retains `invalid_grab` protocol errors for structural
+    violations (mapped/dismissed/non-live/non-popup/parent-state) but serial
+    0/unknown/reused/unpaired/focus-enter, wrong connection/seat, target not
+    authorized, unbound/wrong-owner seat and lock denial now gracefully dismiss
+    the popup subtree (`popup_done`, scene/input retirement) without a protocol
+    error or disconnect.
+- **Alternatives rejected:** keeping per-caller coordinate arithmetic
+  (divergence risk); storing an origin-less input rectangle (cannot represent
+  window-geometry offsets with clipping); dismissing popups on pre-map
+  `attach(NULL)` (breaks real toolkit initial commit ordering); sending
+  `popup_done` to non-popup subtree nodes or removing the layer root (breaks
+  remap); a single dimension-only popup depth check (pending deep subtrees
+  still overflow); allowing paired release to authorize twice (single-use
+  violation) or disconnecting clients on denied grabs (unnecessary hostile
+  termination; structural violations still keep protocol errors).
+- **Risk:** a shared mapping used by four paths could subtly change pointer
+  or capture coordinates if origin/clamp semantics differ; mitigated by the
+  coordinate correspondence regression, geometry edge tests and full capture
+  oracles. Graceful denial could leak scene/input if retirement omits a node;
+  mitigated by mixed-subtree retirement tests and repeated denial/retry on a
+  healthy connection. Depth enforcement could reject legitimate deep pending
+  chains; mitigated by preserving the valid adopted prefix and testing the
+  boundary.
+- **Acceptance:** coordinate commit artifacts `budget-1798476327` PASS,
+  `test-1798476205` PASS (410 passed / 0 failed / 39 ignored),
+  `capture-court-1798476278` PASS, `agent-input-court-1798476281` PASS,
+  `real-apps-court-1798476284` 10/10 PASS, `browser-court-1798476290` 9/9
+  PASS. Popup bundle artifacts `budget-1798477304` PASS,
+  `footprint-1798477337` `budget_verdict=yes`, `test-1798477340` **417 passed
+  / 0 failed / 39 ignored**, `layer-court-1798477207` PASS,
+  `surface-hierarchy-court-1798477204` PASS, `real-apps-court-1798477211`
+  10/10 PASS, `browser-court-1798477217` 9/9 PASS and the updated
+  `tests/surface_hierarchy.rs`/`tests/layer_popups.rs`/`tests/capture_window.rs`
+  cases.
+- **Measured budget revision:** D139 deliberately revises `lab/budgets.env`:
+  authority SLOC 38,600→**39,400**, deployment 43,400→**44,200**, unstripped
+  authority 33,500,000→**34,000,000 B**. Measured after both commits: authority
+  **38,744 SLOC in 42 files**, deployment **43,500 SLOC**, unstripped
+  authority **33,566,088 B**, stripped authority **3,739,936/3,780,000 B**,
+  deployment stripped **4,355,112/4,400,000 B**, ready RSS **5,196/6,144 KiB**
+  baseline as recorded in the `lab/budgets.env` D139 comment (final recorded
+  artifacts `budget-1798477304` ready RSS 5,264 KiB and
+  `footprint-1798477337` baseline 5,284 KiB stayed within the unchanged
+  6,144 KiB ceiling); deps 64/70/125, renderer 1,943/1,980, nested presenter
+  1,214/1,225, adapter 1,599/1,600. No code was moved out of the trusted
+  boundary or excluded to game counters.
+- **Reverse if:** coordinate correspondence diverges between capture, physical
+  pointer and authorized input in any real client court; popup `attach(NULL)`
+  lifecycle or graceful grab denial causes a valid client protocol error,
+  disconnect or stale scene/input; mixed subtree retirement leaks nodes or
+  removes a layer root needed for remap; or depth enforcement rejects valid
+  clients that previously worked.
+- **Unverified / limits:** bounded software-headless SHM/worker synthetic
+  evidence only; no real unmodified Omarchy/Quickshell shell, no physical
+  GPU/DRM/KMS scanout and no physical input/seat/logind/VT/PAM evidence. See
+  `docs/contracts.md` §49 and the `docs/evidence.md` D139 record.
+
+## D140 — Independent 1080p+ capture bounds
+
+- **Decision:** replace the single 1024×1024/1,048,576-pixel capture ceiling
+  with independent checked bounds in `src/core/mod.rs`:
+  `MAX_CAPTURE_DIM=4096`, `MAX_CAPTURE_PIXELS=8_388_608`,
+  `MAX_CAPTURE_BYTES=pixels*3`, `MAX_CAPTURE_FILE_BYTES=MAX_CAPTURE_BYTES+64`,
+  `MAX_CAPTURE_WORKING_BYTES=MAX_CAPTURE_PIXELS*4+MAX_CAPTURE_FILE_BYTES`
+  (~56 MiB transient worker xRGB compose + PPM), `MAX_PENDING_CAPTURES=4` and
+  `MAX_PENDING_CAPTURE_BYTES=64 MiB` aggregate pending payload metadata.
+  Expose checked `capture_payload_bytes`, `capture_file_bytes`,
+  `capture_working_bytes`, `capture_geometry_fits` and
+  `capture_pending_budget_allows` to the authority, worker and IPC codec, and
+  add the six corresponding `capabilities.limits` fields.
+- **Why:** a 1080p+ window exceeded the old 1024 ceiling even though its pixel
+  count fits comfortably in bounded memory; dimension, pixel count, PPM file,
+  transient worker working memory and pending aggregate bytes must be bounded
+  separately so a long thin window or a burst of large pending captures cannot
+  bypass the intended memory ceiling. Shared checked arithmetic prevents the
+  authority, worker and IPC from disagreeing or overflowing.
+- **Protocol / semantics:** geometry validation uses `capture_geometry_fits`
+  (`capture_too_large` on overage); pending requests are rejected with `busy`
+  on the 4-request count cap or aggregate payload-byte budget denial
+  (saturating accounting). The worker rejects over-bound geometry before
+  allocating/composing/writing output (empty output fd on rejection) and drops
+  transient capture buffers after writing; the authority allocates no pixels
+  and keeps no permanent framebuffer. `capabilities.limits` and its schema add
+  `max_capture_dim`, `max_capture_pixels`, `max_capture_file_bytes`,
+  `max_capture_working_bytes`, `max_pending_captures` and
+  `max_pending_capture_bytes`. Capture remains an explicit default-deny,
+  unlocked-session, worker-materialized PPM P6 fd primitive with unchanged
+  freshness, lock fail-closed, redaction and no-continuous-service contracts.
+- **Alternatives rejected:** only raising dimension/pixel limits (still allows
+  unbounded PPM/working memory or pending queue); keeping 1024×1024 (blocks
+  ordinary 1080p windows); authority-side pixel allocation/framebuffers
+  (violates ownership and steady-state memory rules); separate ad-hoc limit
+  checks per layer (drift/overflow risk); a permanent worker capture
+  framebuffer (idle memory growth); compressing or encoding in the authority
+  (out of scope).
+- **Risk:** a 1080p capture transiently grows worker working memory (~56 MiB
+  worst-case bound) and could inflate idle RSS if buffers were retained;
+  mitigated by request-scoped buffers and the 1080p test asserting bounded
+  idle authority/worker RSS and unchanged worker PID. Pending memory could
+  grow with request count; mitigated by count + aggregate byte accounting.
+  Checked arithmetic mitigates `u32` dimension overflow. Tests cover 1080p,
+  4K pixel-count fit, overages and pending saturation.
+- **Acceptance:** `test-1798477758` **422 passed / 0 failed / 39 ignored**
+  (including new `tests/capture_window.rs` pixel-overage 4096×2049 via edge
+  subsurfaces → `capture_too_large` with no fd/pixels/healthy connection and
+  full 1920×1080 PPM header/pixels/length/hash oracle with `fresh_worker` and
+  bounded idle RSS; printed measurements `image_bytes=6220817
+  authority_rss_before_kib=16744 after=16752 worker_rss_before=23036
+  after=23100`), `capture-court-1798477755` PASS,
+  `agent-input-court-1798477823` PASS, `real-apps-court-1798477879` 10/10
+  PASS; recorded `fmt-1798477739` and `clippy-1798477725` PASS (cited as
+  recorded; not rerun by the documentation change). Fresh measured
+  `budget-1798477945` PASS and `footprint-1798477952`
+  `budget_verdict=yes` on the committed tree.
+- **Measured budget revision:** D140 needs no `lab/budgets.env` ceiling change
+  and uses the D139 ceilings. Fresh measurement: authority **38,822/39,400
+  SLOC in 42 files** (was 38,744; +78), deployment **43,571/44,200 SLOC** (was
+  43,500), unstripped authority **33,571,856/34,000,000 B** (was 33,566,088),
+  stripped authority **3,739,608/3,780,000 B** (was 3,739,936), deployment
+  stripped **4,354,784/4,400,000 B** (was 4,355,112), ready RSS **5,048/6,144
+  KiB** budget and baseline **5,184/6,144 KiB** (`footprint-1798477952`); deps
+  64 normal/70 all/125 lock, renderer **1,936/1,980**, adapter
+  **1,599/1,600**, nested presenter **1,214/1,225**.
+- **Reverse if:** a 1080p capture causes unbounded worker/authority memory
+  growth or retained buffers; over-bound geometry allocates/writes output
+  before rejection; pending capture count/bytes can exceed the ceilings;
+  capability limits disagree with authority/worker/IPC enforcement; or real
+  application capture at 1080p fails while synthetic tests pass.
+- **Unverified / limits:** a direct >4096 dimension integration case is
+  unreachable because `MAX_SURFACE_DIM` is also 4096 and layer validation
+  rejects larger placed tiles; dimension overage is therefore covered by
+  shared-validator/worker/IPC unit tests while pixel overage is covered
+  end-to-end. Evidence is software-headless synthetic only; no physical
+  GPU/capture/DRM evidence and no real 4K application court. See
+  `docs/contracts.md` §50 and the `docs/evidence.md` D140 record.

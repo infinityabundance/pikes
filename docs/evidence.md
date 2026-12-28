@@ -9901,3 +9901,122 @@ no host devices, no Python). Artifacts are fresh under `lab/artifacts/`.
   integration test; depth-limit enforcement is not directly exercised (node
   count bound is). All evidence is bounded software-headless SHM/worker
   synthetic in the lab container. See `docs/contracts.md` §48, D138.
+
+## Record: D139 shared surface-local coordinates and popup/grab correctness (commits `3432a92` + `f9a73a4`)
+
+- **Scope:** combined correctness bundle across two commits. `3432a92`
+  introduces the pure allocation-free `SurfaceMapping` in
+  `src/core/surface.rs` (visible output rectangle + surface-local origin;
+  `InputRect` re-export in `src/core/input.rs`) and shared placement helpers
+  `PlacedNode::input_mapping()`, `layer_input_mapping()`,
+  `wm_toplevel_input_mapping()` across placement, hit-testing, capture content
+  coordinates, control-plane prediction and authorized agent input; WM mapping
+  clamps visible geometry to the tile while preserving geometry origin, and
+  hierarchy/unmanaged mapping uses placed layer `src_x`/`src_y` and tile.
+  `f9a73a4` fixes `apply_hierarchy_commit` null-buffer popup lifecycle
+  distinction (awaiting initial configure / configured-but-unmapped /
+  previously mapped / dismissed-retired: pre-map `attach(NULL)` preserves
+  node/configured/applied state and completes callbacks without `popup_done`,
+  removal or scene change; mapped unmap dismisses/removes exactly once; no
+  resurrection), adds shared `subtree_keys()`/`subtree_height()` with
+  `dismiss_layer_popups()` retiring complete mixed popup+subsurface subtrees
+  (popup_done only to Popup nodes in reverse creation order, layer root
+  retained; reused by `remove_popup_nodes`/`retire_hierarchy_nodes`/
+  `destroy_popup_cleanup`), includes layer-rooted popup subsurfaces in layer
+  input ordering with visible scene stack index/clip, makes nested layer popup
+  descendants inherit the output-rect constraint via hierarchy-root detection
+  (toplevel-rooted nested popups keep usable area), enforces
+  `depth(parent)+1+subtree_height(child) <= MAX_HIERARCHY_DEPTH` on attach and
+  per pending-subsurface edge (dropping over-deep pending edges), and adds
+  bounded paired key-action tracking (`grant_key_serial`, surface/seat/keycode)
+  where paired press/release share strict single-use popup-grab authorization
+  (consuming one invalidates both; unpaired release is clipboard-only; grants
+  clear on lock/connection/seat). `handle_popup_grab` keeps `invalid_grab` for
+  structural violations while serial 0/unknown/reused/unpaired/focus-enter,
+  wrong connection/seat, unauthorized target, unbound/wrong-owner seat and
+  lock denial gracefully dismiss the popup subtree with `popup_done`/scene/
+  input retirement and no protocol error/disconnect. `tests/surface_hierarchy.rs::window_geometry_offsets_hit_testing_and_clamping`
+  was updated for geometry/clamping pointer correspondence, and
+  `tests/capture_window.rs::capture_content_pixel_and_pointer_local_coordinates_correspond`
+  verifies capture pixel ↔ physical/authorized-input correspondence.
+- **Recorded artifacts (bounded software-headless synthetic; not rerun for this documentation-only change):**
+  - Coordinate commit (`3432a92`): `budget-1798476327` PASS,
+    `test-1798476205` PASS (410 passed / 0 failed / 39 ignored),
+    `capture-court-1798476278` PASS, `agent-input-court-1798476281` PASS,
+    `real-apps-court-1798476284` 10/10 PASS, `browser-court-1798476290`
+    9/9 PASS.
+  - Popup bundle (`f9a73a4`, final): `budget-1798477304` PASS,
+    `footprint-1798477337` `budget_verdict=yes`, `test-1798477340`
+    **417 passed / 0 failed / 39 ignored**, `layer-court-1798477207` PASS,
+    `surface-hierarchy-court-1798477204` PASS,
+    `real-apps-court-1798477211` 10/10 PASS, `browser-court-1798477217`
+    9/9 PASS.
+  - Deliberate measured budget revision already present in `lab/budgets.env`
+    D139: authority SLOC 38,600→**39,400**, deployment 43,400→**44,200**,
+    unstripped authority 33,500,000→**34,000,000 B**. Measured after both
+    commits: authority **38,744 SLOC in 42 files**, deployment **43,500 SLOC**,
+    unstripped authority **33,566,088 B**, stripped authority
+    **3,739,936/3,780,000 B**, deployment stripped **4,355,112/4,400,000 B**,
+    ready RSS baseline **5,196/6,144 KiB** as recorded in the budget comment
+    (`budget-1798477304` ready RSS 5,264/6,144 KiB and `footprint-1798477337`
+    baseline 5,284/6,144 KiB stayed within the unchanged ceiling), deps
+    64/70/125, renderer 1,943/1,980, nested presenter 1,214/1,225, adapter
+    1,599/1,600.
+- **Not run / non-claims:** real unmodified Omarchy/Quickshell shell and
+  stock shell acceptance, physical GPU/DRM/KMS scanout and physical input/
+  seat/logind/VT/PAM are NOT RUN/not claimed. Evidence is bounded
+  software-headless SHM/worker synthetic in the lab container. See
+  `docs/contracts.md` §49 and D139.
+
+## Record: D140 independent 1080p+ capture bounds (commit `5d4014a` on `f9a73a4`)
+
+- **Scope:** replace the 1024×1024/1,048,576-pixel capture ceiling with
+  independent checked bounds in `src/core/mod.rs`:
+  `MAX_CAPTURE_DIM=4096`, `MAX_CAPTURE_PIXELS=8_388_608`,
+  `MAX_CAPTURE_BYTES=pixels*3`, `MAX_CAPTURE_FILE_BYTES=MAX_CAPTURE_BYTES+64`,
+  `MAX_CAPTURE_WORKING_BYTES=MAX_CAPTURE_PIXELS*4+MAX_CAPTURE_FILE_BYTES`
+  (~56 MiB transient worker xRGB compose + PPM), `MAX_PENDING_CAPTURES=4` and
+  `MAX_PENDING_CAPTURE_BYTES=64 MiB` aggregate pending payload metadata.
+  Checked helpers `capture_payload_bytes`, `capture_file_bytes`,
+  `capture_working_bytes`, `capture_geometry_fits` and
+  `capture_pending_budget_allows` are shared by authority, worker and IPC.
+  The worker rejects over-bound geometry before allocating/composing/writing
+  output; pending aggregate payload accounting rejects with `busy`; the
+  authority allocates no pixels and retains no permanent framebuffer;
+  `capabilities.limits` schema adds `max_capture_dim`,
+  `max_capture_pixels`, `max_capture_file_bytes`,
+  `max_capture_working_bytes`, `max_pending_captures` and
+  `max_pending_capture_bytes`. `tests/capture_window.rs` adds pixel overage
+  `4096×2049` via edge subsurfaces → `capture_too_large` (no fd/pixels/healthy
+  connection) and a full 1920×1080 oracle verifying PPM header/pixels/length/
+  hash, `fresh_worker`, unchanged worker PID and bounded idle RSS (printed
+  `image_bytes=6220817 authority_rss_before_kib=16744 after=16752
+  worker_rss_before=23036 after=23100`); unit tests cover core/worker/IPC/
+  session capture/control-plane validation.
+- **Fresh recorded commands/artifacts on committed tree (bounded software-headless synthetic):**
+  - `./lab/run budget` (`budget-1798477945`): PASS — authority
+    **38,822/39,400 SLOC in 42 files**, deployment **43,571/44,200 SLOC**,
+    unstripped authority **33,571,856/34,000,000 B**, stripped authority
+    **3,739,608/3,780,000 B**, deployment stripped **4,354,784/4,400,000 B**,
+    ready RSS **5,048/6,144 KiB**, deps 64/70/125, renderer **1,936/1,980**,
+    adapter **1,599/1,600**, nested presenter **1,214/1,225**.
+  - `./lab/run footprint` (`footprint-1798477952`): PASS,
+    `budget_verdict=yes`, baseline RSS **5,184/6,144 KiB**; both `budget` and
+    `footprint` were rerun fresh on the committed tree at 1798477945/
+    1798477952.
+  - `./lab/run test` (`test-1798477758`): PASS, **422 passed / 0 failed /
+    39 ignored** (includes `capture_large_1080p_window_with_bounded_idle_resources`
+    and updated oversized-target test).
+  - `./lab/run capture-court` (`capture-court-1798477755`): PASS;
+    `./lab/run agent-input-court` (`agent-input-court-1798477823`): PASS;
+    `./lab/run real-apps-court` (`real-apps-court-1798477879`): 10/10 PASS.
+  - Recorded subagent formatting/clippy artifacts `fmt-1798477739` and
+    `clippy-1798477725`: PASS (cited as recorded; not rerun by this
+    documentation-only change).
+- **Not run / non-claims:** direct >4096 dimension integration case is
+  unreachable because `MAX_SURFACE_DIM` is also 4096 and layer validation
+  rejects larger placed tiles; dimension overage is covered by shared-
+  validator/worker/IPC unit tests while pixel overage is covered end-to-end.
+  Evidence is software-headless synthetic only; no physical GPU/capture/DRM
+  evidence and no real 4K application court are claimed. See
+  `docs/contracts.md` §50 and D140.

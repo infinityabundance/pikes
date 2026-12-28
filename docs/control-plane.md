@@ -16,7 +16,7 @@ transport or arbitrary command execution** anywhere in the control plane.
 | **Validate** | Authority checks a closed typed action, preconditions and optional expected session/layout generation against current state without mutating | **IMPLEMENTED (dry-run):** `control {"op":"validate",...}` / `pikes validate` returns predicted workspace/order/focus/visibility/configure/layout delta + predicted layout/authority/scene generations (`presentation_independent=true`), or explicit validation errors (`stale_session`/`stale_layout_generation`/`unknown_window` when applicable). Pure WM simulation; no side effects. |
 | **Apply + Verify** | Session-and-layout-generation-checked atomic apply of an explicit window/workspace target through the shared native command reducer and WM transaction path, bounded outcome record, separate accepted / worker-confirmed / parent-acknowledged / parent-presentation-confirmed / physical-presentation-confirmed milestones | **IMPLEMENTED (closed action set):** `control {"op":"apply",...}` / `pikes apply` supports the eight closed actions below (`layout.move_window`, `layout.swap_window`, `focus.window`, `focus.direction`, `workspace.switch`, `window.toggle_float`, `window.toggle_fullscreen`, `window.close`) with explicit `window_id`/`target_workspace` where applicable, requiring `--wm`, unlocked session, exact `expected_session_id`, exact `expected_layout_generation` and no pending WM target/backpressure. Control-plane actions validate/apply through the same pure `WmCommand` reducer used by physical bindings and the Lua adapter. Responses/events distinguish `accepted` from `worker_confirmed` (exact worker scene-ack watermark >= transaction scene generation with unchanged layout intent), `parent_acknowledged` (only when the nested parent-Wayland presenter actually received a parent frame callback/buffer release; available only with the non-default `nested-presenter` feature; parent-side progress, not display proof), `parent_presentation_confirmed` (only actual parent presentation feedback protocol evidence; unavailable and never emitted because this checkout binds none) and `physical_presentation_confirmed` (never emitted/claimed on software, nested or synthetic guest paths). `window.close` returns `status:"close_requested"` and is irreversible. |
 | **Rollback** | Session-and-layout-generation-checked atomic inverse of a bounded reversible transaction | **IMPLEMENTED (bounded history):** `control {"op":"rollback",...}` / `pikes rollback TXN` requires the current `expected_session_id` and `expected_layout_generation`, and reverts a committed reversible transaction (`layout.move_window`, `layout.swap_window`, `focus.window`, `focus.direction`, `workspace.switch`, `window.toggle_float`, `window.toggle_fullscreen`) when target windows are still live/non-reused, current layout intent (WM/layer) matches the after-state, and the session is unlocked. `window.close` transactions and rollback records are irreversible and rejected with `irreversible_transaction` (no fake undo). History is bounded (16 records), NOT portable across authority sessions, and rollback itself is recorded as a transaction/event. |
-| **Capture (agent primitive)** | Explicit authorized on-demand capture of one regular toplevel window's own committed surface hierarchy (toplevel + popups + subsurfaces) in window-local content coordinates, with generations/freshness and out-of-band image fd | **IMPLEMENTED (explicit default-deny capability, D129/§42):** `control {"op":"capture","window_id":N,...}` / `pikes capture --window ID [--output PATH]`; requires same-UID peer + configured `--trusted-agent-capture PATH`/`--trusted-controller PATH,caps` capture capability + unlocked running session; rejects unauthorized/locked/busy/stale/unknown/destroyed/unmapped/oversized targets; software/nested worker materializes over existing snapshots/IPC into an authority memfd as PPM P6 and hashes it; GPU/guest/in-process report `capture_unavailable` honestly; metadata ≤4 KiB + `SCM_RIGHTS` fd, max 1024×1024/1,048,576 px, 4 pending/2 s; hidden workspaces supported; no pixel/hash in status/journal/diagnose/events/logs and no continuous screenshot service or authority encoder. |
+| **Capture (agent primitive)** | Explicit authorized on-demand capture of one regular toplevel window's own committed surface hierarchy (toplevel + popups + subsurfaces) in window-local content coordinates, with generations/freshness and out-of-band image fd | **IMPLEMENTED (explicit default-deny capability, D129/§42):** `control {"op":"capture","window_id":N,...}` / `pikes capture --window ID [--output PATH]`; requires same-UID peer + configured `--trusted-agent-capture PATH`/`--trusted-controller PATH,caps` capture capability + unlocked running session; rejects unauthorized/locked/busy/stale/unknown/destroyed/unmapped/oversized targets; software/nested worker materializes over existing snapshots/IPC into an authority memfd as PPM P6 and hashes it; GPU/guest/in-process report `capture_unavailable` honestly; metadata ≤4 KiB + `SCM_RIGHTS` fd, max 4096 per axis / 8,388,608 px / PPM ≤25,165,888 B (~24 MiB) / worker working ≤~56 MiB, 4 pending / 64 MiB aggregate pending payload metadata / 2 s (D140/§50; capabilities limits expose the six new capture fields); hidden workspaces supported; no pixel/hash in status/journal/diagnose/events/logs and no continuous screenshot service or authority encoder. |
 | **Target-bound input (agent primitive)** | Explicit authorized atomic pointer/key input bound to one stable `window_id`, exact authority session and optional layout/geometry generation | **IMPLEMENTED (explicit default-deny capability, D131/§43):** `control {"op":"input","window_id":N,"expected_session_id":S,"action":{...}}` / `pikes input`; requires same-UID peer + configured `--trusted-controller PATH,input` capability + unlocked session; pointer actions use window-local content coordinates mapped from authoritative placement and reject occlusion/layers/grabs instead of redirecting; keyboard taps require target hierarchy effective focus, bypass WM shortcut consumption, temporarily apply/restore modifiers and preserve popup-grab focus; works while worker recovers; truthful `dispatched`/`accepted`/`consumed` status + event counts + pre-dispatch content/geometry generation; journal records only action kind/outcome/`window_id` (never raw input content). |
 | **Propose** | Optional external diagnostic process/model reads bounded redacted evidence and returns a typed proposal | **NOT IMPLEMENTED — open gate.** No diagnostic/model process, proposal schema, LLM/model runtime or provider integration exists. |
 
@@ -139,7 +139,7 @@ target-workspace range, preconditions and reverse action; explicit `unsupported_
 `agent_identity=not_supported_local_same_uid_only`; no general per-agent/role/
 scoped model), constraints, limits
 (request/response/inspect/events/mutation/event-record/history/scene/window
-cap plus `max_capture_response_bytes` and `max_input_response_bytes`),
+cap plus `max_capture_response_bytes`, `max_capture_dim`, `max_capture_pixels`, `max_capture_file_bytes`, `max_capture_working_bytes`, `max_pending_captures`, `max_pending_capture_bytes` and `max_input_response_bytes`),
 three-counter generation/session semantics (authority state, layout intent,
 presentation sequence; window identity scheme; `presentation_binding` and
 closed `presentation_outcomes=presented_or_presentation_superseded`),
@@ -336,6 +336,18 @@ were dropped); `missed` reports gap + records omitted by the read bound;
   `worker_epoch`, monotonic `capture_seq`, and `freshness=fresh_worker` only
   after epoch-matched worker success + validated PPM header/size/hash, else
   `unavailable`; these are capture metadata, not user-presentation proof.
+- **Capture independent bounds (D140/§50):** capture geometry is bounded
+  independently by max dimension 4096 per axis, 8,388,608 pixels, PPM file
+  ≤25,165,888 B (3·pixels+64, ~24 MiB), worker transient working memory
+  ≤~56 MiB (xRGB compose + PPM), 4 pending requests and 64 MiB aggregate
+  pending payload metadata. Checked `capture_geometry_fits` (overage →
+  `capture_too_large`) and `capture_pending_budget_allows` (count/aggregate
+  overage → `busy`) are shared by authority, worker and IPC; the worker rejects
+  over-bound geometry before allocating/composing/writing output and retains
+  no permanent framebuffer. `capabilities.limits` and its schema expose
+  `max_capture_dim`, `max_capture_pixels`, `max_capture_file_bytes`,
+  `max_capture_working_bytes`, `max_pending_captures` and
+  `max_pending_capture_bytes`.
 - **Input generations/truthful feedback (D131/§43):** `input` responses stamp
   pre-dispatch target `content_generation` and `geometry_generation` (=
   `layout_generation` at acceptance) plus monotonic `input_seq`, `status`
@@ -530,8 +542,10 @@ worker kill/recovery, in `tests/control_plane.rs`,
   conflicting pending target. Locked sessions fail closed (`locked`).
 - `capture` additionally requires the explicit controller capability above, a
   regular mapped toplevel target, an unlocked running session, optional exact
-  session/layout preconditions when supplied, and ≤1024×1024/1,048,576 px
-  bounds; it rejects `unauthorized`, `locked`, `busy`, `stale_session`,
+  session/layout preconditions when supplied, and the independent D140/§50
+  bounds (dimension ≤4096, ≤8,388,608 pixels, PPM ≤25,165,888 B, worker
+  working ≤~56 MiB, ≤4 pending / 64 MiB aggregate pending payload metadata);
+  it rejects `unauthorized`, `locked`, `busy`, `stale_session`,
   `stale_layout_generation`, `unknown_window`, `invalid_target`, `window_gone`,
   `capture_too_large` and honest unavailable states. A `window_id` is a target
   identifier, not a permission token. Pending captures fail closed on lock and
@@ -602,8 +616,9 @@ cleared) → optional `rollback` (session + layout generation/precondition check
 `presentation_seq` and optional `acked_scene_generation`.
 Response/record bounds: request 400 B, response 32 KiB, capabilities 30 KiB,
 inspect 32 KiB, events 32 KiB/64 records, mutation 16 KiB, capture metadata
-4 KiB (+ image descriptor out-of-band; max 1024×1024/1,048,576 px, PPM file
-≤3·pixels+64 B, max 4 pending captures, 2 s pending timeout), input metadata
+4 KiB (+ image descriptor out-of-band; max 4096 per axis / 8,388,608 px, PPM
+file ≤25,165,888 B (~24 MiB), worker working ≤~56 MiB, max 4 pending captures
+/ 64 MiB aggregate pending payload metadata, 2 s pending timeout), input metadata
 4 KiB, history 16 transactions, scene layers 32 reported, windows 16 reported.
 
 ### Performance and fairness (D73, §36)
