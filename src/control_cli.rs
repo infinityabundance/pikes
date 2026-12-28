@@ -1060,6 +1060,13 @@ fn run_input_command(args: &[String]) -> Result<CliOutput, String> {
 }
 
 pub fn run_command(name: &str, args: &[String]) -> Result<CliOutput, String> {
+    if name == "events" && args.iter().any(|arg| arg == "--follow" || arg == "--jsonl") {
+        let output = crate::cli::run_events_command(args)?;
+        return Ok(CliOutput {
+            text: output.text,
+            exit_code: output.exit_code,
+        });
+    }
     if name == "input" {
         return run_input_command(args);
     }

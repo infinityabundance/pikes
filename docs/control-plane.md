@@ -122,6 +122,67 @@ locally and produces the identical document). Exit status is 0 for `ok:true`
 and 1 for `ok:false`/transport failure; `validate` reports `valid:false` with
 `ok:true` so scripts inspect `valid`/`validation_errors`.
 
+### Client-only presentation commands (binary-only, not authority protocol)
+
+`pikes wait`, `pikes events --follow/--jsonl` and `pikes watch` live only in
+the `pikes` binary (`src/cli/**`, excluded from trusted authority SLOC and
+absent from `pikes::*`). They poll the existing read-only `events`, `inspect`
+and `status` endpoints; they add no authority protocol, watcher, thread,
+queue or policy behavior. Client-derived schemas (`pikes-wait/1`,
+`pikes-watch/1`, `pikes-status/1`) are convenience envelopes, not canonical
+authority control schemas.
+
+- `pikes wait --runtime-dir DIR --for worker-confirmed --transaction TXN |
+  renderer-running [--epoch N] | locked | unlocked | content-changed --window ID
+  --after GEN [--timeout DURATION] [--json] [--color auto|always|never]
+  [--no-animation]`: polls at ~50 ms with a monotonic deadline (strict
+  `ms|s|m`, default `5s`, max `300000ms`). Success exit 0; rejected,
+  unsupported or `resync_required` exit 1; `superseded` exit 2; deadline
+  timeout exit 124 with a structured `outcome=timeout reason=deadline` (not a
+  rejection/failure claim). Plain output is one stable `wait ok=... outcome=...
+  key=value... elapsed_ms=N` line; `--json` is one compact `pikes-wait/1` line
+  with no ANSI. `worker-confirmed` scans retained journal pages (bounded to 16
+  pages / 2048 events) starting from `oldest_sequence - 1` so retained history
+  is not misreported as a gap, then polls `since=cursor`; an in-wait
+  `resync_required`/lost-history response returns explicit `resync_required`
+  exit 1 instead of waiting blindly. It can only observe retained or future
+  journal events (ring retention limit). `content-changed` matches only the
+  target `window_id` entry's `scene_generation > GEN`; window absence is not
+  success. Interactive TTY waits may show an ASCII spinner only after ~120 ms
+  at ~8 Hz, cleared with carriage-return/spaces (never percentages or delay of
+  fast completion); non-TTY, `--json`, `--no-animation` and `TERM=dumb` emit no
+  spinner.
+- `pikes events --runtime-dir DIR [--since N] [--follow] [--jsonl] [--json]
+  [--interval-ms N] [--color ...] [--no-animation]`: without
+  `--follow/--jsonl`, existing canonical behavior is unchanged. One-shot
+  `--jsonl` sends one `events` request from `--since` (default 0) and prints
+  each canonical event record as one compact JSON line (no wrapper/ANSI); event
+  records have no `type` field. When history is incomplete (`resync_required`
+  or `missed > 0`) it emits an explicit control line
+  `{"type":"resync","required":true,"reason":"history_gap",
+  "oldest_sequence":N,"newest_sequence":N,"missed":N,"dropped_total":N}`.
+  `--follow` tails from `--since N` or, by default, from the current
+  `newest_sequence` (tail semantics, prior events not printed); it pages
+  `has_more` bounded to 16 pages per cycle, emits each `seq > cursor` exactly
+  once in ascending order, sleeps `--interval-ms` (20..=1000, default 100)
+  only when caught up, and emits the same explicit resync control line (JSONL
+  stdout) or `resync_required ...` warning (human stderr) before continuing
+  from `oldest_sequence.saturating_sub(1)`. Human follow prints one stable
+  `seq=... epoch=... gen=... layout_gen=... kind=...` line per event with
+  closed fields in fixed order and `display_text` sanitization. Transport or
+  parse errors go to stderr with exit 1; JSONL never emits ANSI/spinner even
+  with `--color always`.
+- `pikes watch --runtime-dir DIR [--interval-ms N] [--once] [--json]
+  [--color ...] [--no-animation]`: client polling of `ctl status` only (no
+  authority watcher). `--once` renders exactly the `status` plain/pretty output
+  (or compact `pikes-watch/1` JSON with `--json`); continuous mode prints the
+  first frame immediately, then only changed selected reports (deduplicated),
+  with `--interval-ms` 50..=5000 (default 500). Non-TTY plain frames are one
+  stable `watch ok=true ...` line in status field order; TTY/`--color always`
+  uses the styled status block; `--json` is one compact `pikes-watch/1` line
+  per changed frame with no ANSI. No spinner, clear screen or alternate
+  screen; transport/parse errors exit 1.
+
 ### `capabilities`
 
 Self-describing interface generated from the canonical tables and

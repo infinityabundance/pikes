@@ -1339,35 +1339,44 @@ D56/D58/D59/D61/D62/D63/D64/D65/D66/D67/D68/D73/D82/D83/D84/D85/D86/D87/D88/D89/
   restart and lock refusal, not real Quickshell (separate court). D143 scope
   remains distinct (4 layers, signature unset, `hyprctl` absent).
 
-### D145 client presentation budget addition (client-only `pikes status` slice)
+### D145 client presentation budget addition (client-only `pikes status`, `wait`, `events --follow/--jsonl` and `watch` slice)
 
-- **Scope:** binary-only `src/cli/**` (`mod.rs`, `style.rs`, `status.rs`)
-  implements shared terminal/UX policy primitives and client-derived `pikes
-  status` presentation. No authority/control-plane/protocol changes and no new
-  crate or package; `src/lib.rs` does not reference the module and `src/cli/**`
-  contains no `unsafe` token (architecture test asserted).
+- **Scope:** binary-only `src/cli/**` (`mod.rs`, `style.rs`, `status.rs`,
+  `wait.rs`, `events.rs`, `watch.rs`) implements shared terminal/UX policy
+  primitives plus client-only `pikes status`, `pikes wait`, `pikes events
+  --follow/--jsonl` and `pikes watch` presentation. No authority/control-plane/
+  protocol behavior changes and no new crate or package; the only control
+  dispatch addition is the small `events --follow/--jsonl` intercept in
+  `src/control_cli.rs` (7 SLOC). `src/lib.rs` does not reference the module and
+  `src/cli/**` contains no `unsafe` token (architecture test asserted; required
+  file list includes the new modules). D145 status baseline: client 763 SLOC,
+  authority 38,976, deployment 46,355, unstripped 33,836,104 B, stripped
+  3,793,840 B, deployment stripped 4,901,720 B.
 - **Accounted separately, included in deployment:** `src/cli/**` is excluded
   from trusted authority SLOC and measured by
-  `CLIENT_PRESENTATION_SLOC_BUDGET=795` (measured 763: `status.rs` 421,
-  `style.rs` 216, `mod.rs` 126). Complete deployment SLOC now sums
-  `trusted + renderer + nested + adapter + client_presentation`: measured
-  **46,355** = 38,976 + 1,936 + 1,214 + 3,466 + 763;
-  `DEPLOYMENT_SLOC_BUDGET` deliberately revised 46,400 -> **48,000** (1,645
-  headroom, ~3.5%). Unchanged ceilings still hold: authority **38,976/39,400**,
-  renderer **1,936/1,980**, nested presenter **1,214/1,225**, adapter Rust
-  **3,466/3,550**.
+  `CLIENT_PRESENTATION_SLOC_BUDGET=795 -> 2,360` (measured **2,261**: `wait.rs`
+  856, `status.rs` 430, `events.rs` 381, `mod.rs` 249, `style.rs` 206,
+  `watch.rs` 139; 99 headroom, ~4.4%). Complete deployment SLOC sums `trusted
+  + renderer + nested + adapter + client_presentation`: measured **47,870** =
+  38,993 + 1,936 + 1,214 + 3,466 + 2,261 (`DEPLOYMENT_SLOC_BUDGET` unchanged
+  48,000, 130 headroom). Authority measured **38,993/39,400** (42 files, 407
+  headroom; +17 wiring/usage); `src/control_cli.rs` **1,243/1,260** (17
+  headroom); renderer **1,936/1,980**, nested presenter **1,214/1,225**,
+  adapter Rust **3,466/3,550** unchanged.
 - **Binary/deployment footprint:** client presentation compiles into the
-  default `pikes` CLI binary, not the authority hot path/state. Measured
-  (`footprint-1798488522` measurement, final `footprint-1798488609`): authority
-  unstripped **33,836,104/34,000,000 B** (unchanged ceiling), stripped
-  **3,793,840/3,920,000 B** (deliberate measured revision 3,780,000 ->
-  3,920,000 B, 126,160 B ~3.3% headroom), Lua adapter **2,074,800/2,500,000 B**
-  and **615,176/1,048,576 B**, Hyprland adapter **1,708,912/1,760,000 B** and
-  **492,704/512,000 B**, deployment stripped **4,901,720/4,950,000 B** (unchanged
-  ceiling, 48,280 B headroom), ready RSS **5,160/6,144 KiB** (budget) /
-  **4,872/6,144 KiB** baseline (footprint), deps **64 normal / 70 all / 125 lock
-  packages**.
-- **Validation:** `fmt-1798488500` PASS; `clippy-1798488505` PASS;
-  `shell-1798488510` 6 integration + 15 unit tests PASS; `test-1798488543`
-  461 passed / 0 failed / 42 ignored PASS; `budget-1798488592` PASS;
-  `footprint-1798488609` PASS. Full D145 documentation/evidence update follows.
+  default `pikes` CLI binary, not the authority hot path/state. Fresh final
+  measurements (`budget-1798489466`, `footprint-1798489489`): authority
+  unstripped **34,268,824/35,650,000 B** (deliberate measured revision
+  34,000,000 -> 35,650,000 B, 1,381,176 B ~4.0% headroom), stripped
+  **3,877,064/3,920,000 B** (ceiling unchanged; 42,936 B ~1.1% headroom), Lua
+  adapter **2,074,800/2,500,000 B** and **615,176/1,048,576 B**, Hyprland
+  adapter **1,708,912/1,760,000 B** and **492,704/512,000 B**, deployment
+  stripped **4,984,944/5,185,000 B** (deliberate measured revision 4,950,000 ->
+  5,185,000 B, 200,056 B ~4.0% headroom), ready RSS **4,900/6,144 KiB**
+  (budget) / **5,104/6,144 KiB** baseline (footprint), deps **64 normal / 70 all
+  / 125 lock packages**.
+- **Validation:** `fmt-1798489414` PASS; `clippy-1798489346` PASS;
+  `shell-1798489354` 15 `cli_presentation` integration tests PASS;
+  `shell-1798489360` 28 `--bin pikes` unit tests PASS; `test-1798489419`
+  483 passed / 0 failed / 42 ignored PASS; `budget-1798489466` PASS;
+  `footprint-1798489489` PASS. Full D145 documentation/evidence update follows.

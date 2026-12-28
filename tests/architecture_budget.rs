@@ -613,7 +613,14 @@ fn replaceable_nested_presenter_is_separate_and_bounded() {
 fn client_presentation_is_separate_and_bounded() {
     let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let map = budgets();
-    for required in ["src/cli/mod.rs", "src/cli/style.rs", "src/cli/status.rs"] {
+    for required in [
+        "src/cli/mod.rs",
+        "src/cli/style.rs",
+        "src/cli/status.rs",
+        "src/cli/wait.rs",
+        "src/cli/events.rs",
+        "src/cli/watch.rs",
+    ] {
         assert!(
             manifest.join(required).is_file(),
             "client presentation source {required} missing"
@@ -662,6 +669,10 @@ fn client_presentation_is_separate_and_bounded() {
     assert!(
         main.contains("\"status\" => match cli::run_command") && main.contains("cli::run_command"),
         "main.rs must dispatch pikes status through cli::run_command"
+    );
+    assert!(
+        main.contains("\"wait\" | \"watch\" => match cli::run_command"),
+        "main.rs must dispatch pikes wait/watch through cli::run_command"
     );
     let lib = fs::read_to_string(manifest.join("src/lib.rs")).expect("read lib.rs");
     assert!(

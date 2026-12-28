@@ -28,7 +28,6 @@ impl ColorChoice {
 pub struct Style {
     pub color: bool,
     pub unicode: bool,
-    #[allow(dead_code)]
     pub animation: bool,
     pub pretty: bool,
 }
@@ -165,12 +164,10 @@ pub fn display_text(text: &str, max_bytes: usize) -> String {
 }
 
 /// Maximum accepted duration for the strict duration parser (one hour).
-#[allow(dead_code)]
 pub const MAX_DURATION_MS: u64 = 3_600_000;
 
 /// Parse a strict decimal integer plus unit `ms|s|m` (no sign, spaces,
 /// fractions or other units), bounded to 1ms..=MAX_DURATION_MS.
-#[allow(dead_code)]
 pub fn parse_duration(input: &str) -> Result<Duration, String> {
     if input.is_empty() {
         return Err("invalid duration: expected non-empty decimal integer with ms|s|m".to_string());
@@ -210,14 +207,10 @@ pub fn parse_duration(input: &str) -> Result<Duration, String> {
 }
 
 /// Spinner appears only after a short delay, then advances at ~8 Hz.
-#[allow(dead_code)]
 pub const SPINNER_START_DELAY: Duration = Duration::from_millis(120);
-#[allow(dead_code)]
 pub const SPINNER_INTERVAL: Duration = Duration::from_millis(125);
-#[allow(dead_code)]
 pub const SPINNER_FRAMES: [&str; 4] = ["|", "/", "-", "\\"];
 
-#[allow(dead_code)]
 pub fn spinner_frame_index(elapsed: Duration) -> Option<usize> {
     if elapsed < SPINNER_START_DELAY {
         return None;
@@ -226,21 +219,18 @@ pub fn spinner_frame_index(elapsed: Duration) -> Option<usize> {
     Some((ticks % SPINNER_FRAMES.len() as u128) as usize)
 }
 
-#[allow(dead_code)]
 pub fn spinner_frame(elapsed: Duration) -> Option<&'static str> {
     spinner_frame_index(elapsed).map(|index| SPINNER_FRAMES[index])
 }
 
 /// Pure spinner state: only a frame selector for elapsed time. There is no
 /// percentage, no implicit timer and completion stops output immediately.
-#[allow(dead_code)]
 #[derive(Clone, Debug)]
 pub struct Spinner {
     enabled: bool,
     active: bool,
 }
 
-#[allow(dead_code)]
 impl Spinner {
     pub fn new(enabled: bool) -> Self {
         Self {

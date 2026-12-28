@@ -155,7 +155,11 @@ fn u64_field(status: &BTreeMap<String, String>, key: &str) -> Option<u64> {
 }
 
 pub fn render_plain(report: &StatusReport) -> String {
-    let mut out = String::from("status ok=true");
+    render_plain_named(report, "status")
+}
+
+pub fn render_plain_named(report: &StatusReport, name: &str) -> String {
+    let mut out = format!("{name} ok=true");
     push_text(&mut out, "health", Some(report.health.label()));
     push_text(&mut out, "phase", report.phase.as_deref());
     push_text(&mut out, "presenter", report.presenter.as_deref());
@@ -240,7 +244,14 @@ fn push_num(out: &mut String, key: &str, value: Option<u64>) {
 }
 
 pub fn render_json(report: &StatusReport) -> String {
-    let mut out = format!("{{\"ok\":true,\"op\":\"status\",\"schema\":\"{STATUS_SCHEMA}\"");
+    render_json_named(report, "status", STATUS_SCHEMA)
+}
+
+pub fn render_json_named(report: &StatusReport, op: &str, schema: &str) -> String {
+    let mut out = String::from("{\"ok\":true,\"op\":");
+    push_json_string(&mut out, op);
+    out.push_str(",\"schema\":");
+    push_json_string(&mut out, schema);
     push_json_text(&mut out, "health", Some(report.health.label()));
     push_json_text(&mut out, "phase", report.phase.as_deref());
     push_json_text(&mut out, "presenter", report.presenter.as_deref());
