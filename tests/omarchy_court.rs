@@ -9,19 +9,24 @@
 
 mod common;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use common::capture::array_field;
 use common::{
-    expected_solid_scene, parse_layer_layout, parse_usable_area, parse_wm_layout, wait_until,
-    LayerLayoutEntry, LockFixtureClient, SessionProc, SolidLayer, WmLayoutEntry,
+    expected_empty_output, expected_solid_scene, parse_layer_layout, parse_usable_area,
+    parse_wm_layout, wait_until, LayerLayoutEntry, LockFixtureClient, SessionProc, SolidLayer,
+    WmLayoutEntry,
 };
+use pikes::core::control::{ControlCommand, InspectTarget, JsonValue};
 use pikes::core::theme::{parse_omarchy_colors, rgb_to_xrgb_bytes, xrgb_bytes_to_hex};
 use pikes::core::{OUTPUT_HEIGHT, OUTPUT_WIDTH};
+use pikes::output::OutputHeader;
 use rustix::process::{kill_process, Pid, Signal};
 
 const T: Duration = Duration::from_secs(10);
@@ -1802,4 +1807,1852 @@ fn real_quickshell_omarchy_slice_desktop_recovery_and_lock() {
     sess.quit();
     wait_proc_gone(sess.pid, STEP_BOUND).expect("authority reaped");
     wait_proc_gone(last_worker, STEP_BOUND).expect("worker reaped");
+}
+
+// ---------------------------------------------------------------------------
+// Unmodified Omarchy shell (pinned primary image) real-shell court
+// ---------------------------------------------------------------------------
+
+const REAL_SHELL_PATH: &str = "/usr/share/omarchy/shell";
+const REAL_SHELL_QML: &str = "/usr/share/omarchy/shell/shell.qml";
+const REAL_OMARCHY_PATH: &str = "/usr/share/omarchy";
+const REAL_SHELL_BAR_ROWS: usize = 26;
+const REAL_SHELL_BAR_NAME_LEN: usize = 11; // "omarchy-bar"
+const REAL_SHELL_BOTTOM_NAME_LEN: usize = 16;
+const REAL_SHELL_BACKGROUND_NAME_LEN: usize = 18;
+const REAL_SHELL_PANEL_NAME_LEN: usize = 21;
+const REAL_SHELL_MENU_NAME_LEN: usize = 12; // "omarchy-menu"
+const REAL_SHELL_ANCHOR_TOP_SIDES: u32 = 1 | 4 | 8;
+const REAL_SHELL_ANCHOR_ALL: u32 = 1 | 2 | 4 | 8;
+const REAL_SHELL_ANCHOR_PANEL: u32 = 1 | 2 | 8;
+const REAL_SHELL_BAR_HEIGHT: u32 = 26;
+const REAL_SHELL_BAR_ZONE: i32 = 26;
+const REAL_SHELL_BOTTOM_HEIGHT: u32 = 39;
+const REAL_SHELL_PANEL_REQ_W: u32 = 399;
+const REAL_SHELL_PANEL_X: i32 = -79;
+const REAL_SHELL_USABLE_AREA: (i32, i32, u32, u32) = (0, 26, 320, 214);
+const REAL_SHELL_MIN_BAR_PIXELS: usize = 64;
+const REAL_SHELL_MIN_NON_BG_PIXELS: usize = 64;
+const REAL_SHELL_MENU_MIN_EXTRA_PIXELS: usize = 1024;
+
+static NEXT_QS_IPC: AtomicU64 = AtomicU64::new(1);
+
+struct RealShellCtx {
+    runtime: PathBuf,
+    dir: PathBuf,
+    home: PathBuf,
+    config_home: PathBuf,
+    cache_home: PathBuf,
+    data_home: PathBuf,
+    state_home: PathBuf,
+    wayland_display: String,
+}
+
+impl RealShellCtx {
+    fn new(sess: &SessionProc) -> Self {
+        let runtime = sess.runtime_dir.clone();
+        let dir = runtime.join("real-shell");
+        let home = dir.join("home");
+        let config_home = home.join(".config");
+        let cache_home = home.join(".cache");
+        let data_home = home.join(".local/share");
+        let state_home = home.join(".local/state");
+        for path in [
+            &dir,
+            &home,
+            &config_home,
+            &cache_home,
+            &data_home,
+            &state_home,
+        ] {
+            fs::create_dir_all(path).expect("create real shell isolated runtime directory");
+        }
+        let wayland_display = sess
+            .socket_path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("wayland-0")
+            .to_string();
+        Self {
+            runtime,
+            dir,
+            home,
+            config_home,
+            cache_home,
+            data_home,
+            state_home,
+            wayland_display,
+        }
+    }
+
+    fn configure(&self, cmd: &mut Command) {
+        cmd.env_clear()
+            .env(
+                "PATH",
+                format!("{REAL_OMARCHY_PATH}/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"),
+            )
+            .env("HOME", &self.home)
+            .env("XDG_RUNTIME_DIR", &self.runtime)
+            .env("XDG_CONFIG_HOME", &self.config_home)
+            .env("XDG_CACHE_HOME", &self.cache_home)
+            .env("XDG_DATA_HOME", &self.data_home)
+            .env("XDG_STATE_HOME", &self.state_home)
+            .env("XDG_DATA_DIRS", "/usr/local/share:/usr/share")
+            .env("WAYLAND_DISPLAY", &self.wayland_display)
+            .env("OMARCHY_PATH", REAL_OMARCHY_PATH)
+            .env("QT_QPA_PLATFORM", "wayland")
+            .env("QT_QUICK_BACKEND", "software")
+            .env("QT_LOGGING_RULES", "*.debug=false")
+            .env("NO_AT_BRIDGE", "1")
+            .env("LANG", "C.UTF-8")
+            .env("LC_ALL", "C.UTF-8")
+            .env("TMPDIR", "/tmp");
+    }
+}
+
+struct QsReply {
+    success: bool,
+    stdout: String,
+    stderr: String,
+}
+
+fn run_qs_ipc(ctx: &RealShellCtx, call_args: &[&str]) -> QsReply {
+    let seq = NEXT_QS_IPC.fetch_add(1, Ordering::Relaxed);
+    let out_path = ctx
+        .dir
+        .join(format!("ipc-{}-{seq}.out", std::process::id()));
+    let err_path = ctx
+        .dir
+        .join(format!("ipc-{}-{seq}.err", std::process::id()));
+    let out_file = File::create(&out_path).expect("create qs ipc stdout");
+    let err_file = File::create(&err_path).expect("create qs ipc stderr");
+    let mut cmd = Command::new("qs");
+    cmd.arg("ipc")
+        .arg("-n")
+        .arg("-p")
+        .arg(REAL_SHELL_PATH)
+        .arg("call")
+        .arg("--")
+        .args(call_args);
+    ctx.configure(&mut cmd);
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::from(out_file))
+        .stderr(Stdio::from(err_file));
+    let mut child = cmd.spawn().expect("spawn qs ipc client");
+    let deadline = Instant::now() + T;
+    loop {
+        match child.try_wait().expect("wait qs ipc client") {
+            Some(_) => break,
+            None if Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let stdout = fs::read_to_string(&out_path).unwrap_or_default();
+                let stderr = fs::read_to_string(&err_path).unwrap_or_default();
+                let _ = fs::remove_file(&out_path);
+                let _ = fs::remove_file(&err_path);
+                panic!(
+                    "qs ipc {call_args:?} timed out after {T:?}; stdout={stdout:?} stderr={stderr:?}"
+                );
+            }
+            None => thread::sleep(Duration::from_millis(5)),
+        }
+    }
+    let status = child.wait().expect("reap qs ipc client");
+    let stdout = fs::read_to_string(&out_path).unwrap_or_default();
+    let stderr = fs::read_to_string(&err_path).unwrap_or_default();
+    let _ = fs::remove_file(&out_path);
+    let _ = fs::remove_file(&err_path);
+    QsReply {
+        success: status.success(),
+        stdout,
+        stderr,
+    }
+}
+
+fn qs_ipc_ok(ctx: &RealShellCtx, call_args: &[&str], what: &str) -> QsReply {
+    let reply = run_qs_ipc(ctx, call_args);
+    assert!(
+        reply.success,
+        "qs ipc {call_args:?} ({what}) failed; stdout={:?} stderr={:?}",
+        reply.stdout, reply.stderr
+    );
+    reply
+}
+
+fn spawn_real_omarchy_shell(sess: &SessionProc) -> (AppProc, RealShellCtx) {
+    assert!(
+        Path::new(REAL_SHELL_QML).exists(),
+        "pinned unmodified Omarchy shell QML missing: {REAL_SHELL_QML}"
+    );
+    let ctx = RealShellCtx::new(sess);
+    let out_path = ctx.dir.join("qs.out");
+    let log_path = ctx.dir.join("qs.err");
+    let out_file = File::create(&out_path).expect("create real shell stdout");
+    let log_file = File::create(&log_path).expect("create real shell stderr");
+    let mut cmd = Command::new("quickshell");
+    cmd.arg("-n").arg("-p").arg(REAL_SHELL_PATH);
+    ctx.configure(&mut cmd);
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::from(out_file))
+        .stderr(Stdio::from(log_file));
+    let child = cmd.spawn().expect("spawn unmodified Omarchy shell");
+    let pid = child.id();
+    (
+        AppProc {
+            child,
+            pid,
+            log_path,
+            out_path,
+            reaped: false,
+        },
+        ctx,
+    )
+}
+
+fn all_descendants(root: u32) -> Vec<u32> {
+    let mut seen = BTreeSet::new();
+    let mut found = Vec::new();
+    let mut frontier = vec![root];
+    for _ in 0..16 {
+        let mut next = Vec::new();
+        for pid in frontier {
+            for child in proc_children(pid) {
+                if seen.insert(child) {
+                    found.push(child);
+                    next.push(child);
+                }
+            }
+        }
+        if next.is_empty() {
+            break;
+        }
+        frontier = next;
+    }
+    found
+}
+
+fn binary_in_path(name: &str) -> Option<PathBuf> {
+    let paths = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&paths) {
+        let candidate = dir.join(name);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+#[derive(Clone, Debug)]
+struct RealShellBaseInfo {
+    bar: LayerLayoutEntry,
+    bottom: LayerLayoutEntry,
+    background: LayerLayoutEntry,
+    panel: LayerLayoutEntry,
+}
+
+fn assert_base_layer_common(entry: &LayerLayoutEntry, what: &str) {
+    assert_eq!(entry.connection, 1, "{what}: shell connection id");
+    assert!(entry.mapped, "{what}: mapped");
+    assert!(entry.initial_configured, "{what}: initial configure");
+    assert!(entry.configured, "{what}: configured");
+    assert_eq!(entry.acked_serial, Some(entry.serial), "{what}: ack serial");
+}
+
+fn find_unique_layer<'a>(
+    layout: &'a [LayerLayoutEntry],
+    layer: u32,
+    namespace_len: usize,
+    what: &str,
+) -> &'a LayerLayoutEntry {
+    let mut matches = layout
+        .iter()
+        .filter(|entry| entry.layer == layer && entry.namespace_len == namespace_len);
+    let first = matches.next().unwrap_or_else(|| {
+        panic!("{what}: missing layer={layer} namespace_len={namespace_len}; layout={layout:?}")
+    });
+    assert!(
+        matches.next().is_none(),
+        "{what}: duplicate layer={layer} namespace_len={namespace_len}; layout={layout:?}"
+    );
+    first
+}
+
+fn assert_base_layers(layout: &[LayerLayoutEntry], what: &str) -> RealShellBaseInfo {
+    assert_eq!(
+        layout.len(),
+        4,
+        "{what}: expected 4 base layers: {layout:?}"
+    );
+    for entry in layout {
+        assert_base_layer_common(entry, what);
+    }
+    let bar = find_unique_layer(layout, 2, REAL_SHELL_BAR_NAME_LEN, what).clone();
+    assert_eq!(bar.order, 0, "{what}: bar order");
+    assert_eq!(bar.layer, 2, "{what}: bar layer");
+    assert_eq!(
+        bar.anchors, REAL_SHELL_ANCHOR_TOP_SIDES,
+        "{what}: bar anchors"
+    );
+    assert_eq!(bar.req_w, 0, "{what}: bar req width");
+    assert_eq!(bar.req_h, REAL_SHELL_BAR_HEIGHT, "{what}: bar req height");
+    assert_eq!(
+        bar.exclusive_zone, REAL_SHELL_BAR_ZONE,
+        "{what}: bar exclusive zone"
+    );
+    assert_eq!(
+        (
+            bar.margin_top,
+            bar.margin_right,
+            bar.margin_bottom,
+            bar.margin_left
+        ),
+        (0, 0, 0, 0),
+        "{what}: bar margins"
+    );
+    assert_eq!(bar.keyboard, 0, "{what}: bar keyboard interactivity");
+    assert_eq!((bar.x, bar.y), (0, 0), "{what}: bar position");
+    assert_eq!(
+        (bar.width, bar.height),
+        (OUTPUT_WIDTH, REAL_SHELL_BAR_HEIGHT),
+        "{what}: bar geometry"
+    );
+
+    let bottom = find_unique_layer(layout, 1, REAL_SHELL_BOTTOM_NAME_LEN, what).clone();
+    assert_eq!(bottom.order, 1, "{what}: bottom order");
+    assert_eq!(bottom.layer, 1, "{what}: bottom layer");
+    assert_eq!(
+        bottom.anchors, REAL_SHELL_ANCHOR_TOP_SIDES,
+        "{what}: bottom anchors"
+    );
+    assert_eq!(bottom.req_w, 0, "{what}: bottom req width");
+    assert_eq!(
+        bottom.req_h, REAL_SHELL_BOTTOM_HEIGHT,
+        "{what}: bottom req height"
+    );
+    assert_eq!(bottom.exclusive_zone, -1, "{what}: bottom exclusive zone");
+    assert_eq!(
+        (
+            bottom.margin_top,
+            bottom.margin_right,
+            bottom.margin_bottom,
+            bottom.margin_left
+        ),
+        (0, 0, 0, 0),
+        "{what}: bottom margins"
+    );
+    assert_eq!(bottom.keyboard, 0, "{what}: bottom keyboard interactivity");
+    assert_eq!((bottom.x, bottom.y), (0, 0), "{what}: bottom position");
+    assert_eq!(
+        (bottom.width, bottom.height),
+        (OUTPUT_WIDTH, REAL_SHELL_BOTTOM_HEIGHT),
+        "{what}: bottom geometry"
+    );
+
+    let background = find_unique_layer(layout, 0, REAL_SHELL_BACKGROUND_NAME_LEN, what).clone();
+    assert_eq!(background.order, 2, "{what}: background order");
+    assert_eq!(background.layer, 0, "{what}: background layer");
+    assert_eq!(
+        background.anchors, REAL_SHELL_ANCHOR_ALL,
+        "{what}: background anchors"
+    );
+    assert_eq!(background.req_w, 0, "{what}: background req width");
+    assert_eq!(background.req_h, 0, "{what}: background req height");
+    assert_eq!(
+        background.exclusive_zone, -1,
+        "{what}: background exclusive zone"
+    );
+    assert_eq!(
+        (
+            background.margin_top,
+            background.margin_right,
+            background.margin_bottom,
+            background.margin_left
+        ),
+        (0, 0, 0, 0),
+        "{what}: background margins"
+    );
+    assert_eq!(
+        background.keyboard, 0,
+        "{what}: background keyboard interactivity"
+    );
+    assert_eq!(
+        (background.x, background.y),
+        (0, 0),
+        "{what}: background position"
+    );
+    assert_eq!(
+        (background.width, background.height),
+        (OUTPUT_WIDTH, OUTPUT_HEIGHT),
+        "{what}: background geometry"
+    );
+
+    let panel = find_unique_layer(layout, 2, REAL_SHELL_PANEL_NAME_LEN, what).clone();
+    assert_eq!(panel.order, 3, "{what}: panel order");
+    assert_eq!(panel.layer, 2, "{what}: panel layer");
+    assert_eq!(
+        panel.anchors, REAL_SHELL_ANCHOR_PANEL,
+        "{what}: panel anchors"
+    );
+    assert_eq!(
+        panel.req_w, REAL_SHELL_PANEL_REQ_W,
+        "{what}: panel req width"
+    );
+    assert_eq!(panel.req_h, 0, "{what}: panel req height");
+    assert_eq!(panel.exclusive_zone, -1, "{what}: panel exclusive zone");
+    assert_eq!(
+        (
+            panel.margin_top,
+            panel.margin_right,
+            panel.margin_bottom,
+            panel.margin_left
+        ),
+        (0, 0, 0, 0),
+        "{what}: panel margins"
+    );
+    assert_eq!(panel.keyboard, 0, "{what}: panel keyboard interactivity");
+    assert_eq!(
+        (panel.x, panel.y),
+        (REAL_SHELL_PANEL_X, 0),
+        "{what}: panel position"
+    );
+    assert_eq!(
+        (panel.width, panel.height),
+        (REAL_SHELL_PANEL_REQ_W, OUTPUT_HEIGHT),
+        "{what}: panel geometry"
+    );
+
+    RealShellBaseInfo {
+        bar,
+        bottom,
+        background,
+        panel,
+    }
+}
+
+fn menu_overlay_fields_ok(entry: &LayerLayoutEntry) -> bool {
+    entry.connection == 1
+        && entry.layer == 3
+        && entry.anchors == REAL_SHELL_ANCHOR_ALL
+        && entry.req_w == 0
+        && entry.req_h == 0
+        && entry.exclusive_zone == -1
+        && entry.margin_top == 0
+        && entry.margin_right == 0
+        && entry.margin_bottom == 0
+        && entry.margin_left == 0
+        && entry.keyboard == 1
+        && entry.x == 0
+        && entry.y == 0
+        && entry.width == OUTPUT_WIDTH
+        && entry.height == OUTPUT_HEIGHT
+        && entry.mapped
+        && entry.initial_configured
+        && entry.configured
+        && entry.acked_serial == Some(entry.serial)
+        && entry.namespace_len == REAL_SHELL_MENU_NAME_LEN
+}
+
+fn assert_menu_overlay_entry(entry: &LayerLayoutEntry, what: &str) {
+    assert_eq!(entry.connection, 1, "{what}: overlay connection id");
+    assert_eq!(entry.layer, 3, "{what}: overlay layer");
+    assert_eq!(
+        entry.anchors, REAL_SHELL_ANCHOR_ALL,
+        "{what}: overlay anchors"
+    );
+    assert_eq!(entry.req_w, 0, "{what}: overlay req width");
+    assert_eq!(entry.req_h, 0, "{what}: overlay req height");
+    assert_eq!(entry.exclusive_zone, -1, "{what}: overlay exclusive zone");
+    assert_eq!(
+        (
+            entry.margin_top,
+            entry.margin_right,
+            entry.margin_bottom,
+            entry.margin_left
+        ),
+        (0, 0, 0, 0),
+        "{what}: overlay margins"
+    );
+    assert_eq!(entry.keyboard, 1, "{what}: overlay keyboard interactivity");
+    assert_eq!((entry.x, entry.y), (0, 0), "{what}: overlay position");
+    assert_eq!(
+        (entry.width, entry.height),
+        (OUTPUT_WIDTH, OUTPUT_HEIGHT),
+        "{what}: overlay geometry"
+    );
+    assert!(entry.mapped, "{what}: overlay mapped");
+    assert!(
+        entry.initial_configured,
+        "{what}: overlay initial configure"
+    );
+    assert!(entry.configured, "{what}: overlay configured");
+    assert_eq!(
+        entry.acked_serial,
+        Some(entry.serial),
+        "{what}: overlay ack serial"
+    );
+    assert_eq!(
+        entry.namespace_len, REAL_SHELL_MENU_NAME_LEN,
+        "{what}: overlay namespace length"
+    );
+}
+
+fn assert_menu_open_layout(
+    layout: &[LayerLayoutEntry],
+    base_layout: &[LayerLayoutEntry],
+    what: &str,
+) -> LayerLayoutEntry {
+    assert_eq!(layout.len(), 5, "{what}: expected 5 layers: {layout:?}");
+    let non_overlay: Vec<&LayerLayoutEntry> =
+        layout.iter().filter(|entry| entry.layer != 3).collect();
+    assert_eq!(
+        non_overlay.len(),
+        base_layout.len(),
+        "{what}: base layer count"
+    );
+    for (entry, base_entry) in non_overlay.iter().zip(base_layout.iter()) {
+        assert_eq!(*entry, base_entry, "{what}: base layer must be unchanged");
+    }
+    let mut overlays = layout.iter().filter(|entry| entry.layer == 3);
+    let overlay = overlays
+        .next()
+        .unwrap_or_else(|| panic!("{what}: missing overlay layer: {layout:?}"))
+        .clone();
+    assert!(
+        overlays.next().is_none(),
+        "{what}: duplicate overlay layer: {layout:?}"
+    );
+    assert_menu_overlay_entry(&overlay, what);
+    let max_base_order = base_layout
+        .iter()
+        .map(|entry| entry.order)
+        .max()
+        .unwrap_or(0);
+    assert!(
+        overlay.order > max_base_order,
+        "{what}: overlay order {} must exceed base max order {max_base_order}",
+        overlay.order
+    );
+    overlay
+}
+
+fn wait_real_shell_base(
+    sess: &SessionProc,
+    shell: &mut AppProc,
+    timeout: Duration,
+) -> (BTreeMap<String, String>, Vec<LayerLayoutEntry>) {
+    let deadline = Instant::now() + timeout;
+    loop {
+        shell.assert_alive("unmodified Omarchy shell startup");
+        let status = sess.status();
+        let quiet = status.get("phase").is_some_and(|v| v == "running")
+            && status.get("restoring").is_some_and(|v| v == "0")
+            && status.get("in_flight").is_some_and(|v| v == "0")
+            && status.get("pending_callbacks").is_some_and(|v| v == "0");
+        let connections_ok = status.get("active_connections") == Some(&"1".to_string())
+            && status.get("active_connection_ids") == Some(&"1".to_string())
+            && status
+                .get("accepted_connections")
+                .is_some_and(|value| value.parse::<u64>().is_ok_and(|count| count >= 1));
+        let layers_ok = status.get("layer_count") == Some(&"4".to_string())
+            && status.get("layer_mapped") == Some(&"4".to_string())
+            && status.get("layer_configured") == Some(&"4".to_string());
+        if quiet
+            && connections_ok
+            && layers_ok
+            && parse_usable_area(&status).ok() == Some(REAL_SHELL_USABLE_AREA)
+        {
+            if let Ok(layout) = parse_layer_layout(&status) {
+                if layout.len() == 4
+                    && layout.iter().all(|entry| {
+                        entry.connection == 1
+                            && entry.mapped
+                            && entry.initial_configured
+                            && entry.configured
+                            && entry.acked_serial == Some(entry.serial)
+                    })
+                {
+                    return (status, layout);
+                }
+            }
+        }
+        if Instant::now() >= deadline {
+            panic!(
+                "timeout waiting for unmodified Omarchy shell base layers; status={status:?}; log={:?}",
+                shell.log_text()
+            );
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn wait_menu_open(
+    sess: &SessionProc,
+    shell: &mut AppProc,
+    base_layout: &[LayerLayoutEntry],
+    timeout: Duration,
+) -> (
+    BTreeMap<String, String>,
+    Vec<LayerLayoutEntry>,
+    LayerLayoutEntry,
+) {
+    let deadline = Instant::now() + timeout;
+    let max_base_order = base_layout
+        .iter()
+        .map(|entry| entry.order)
+        .max()
+        .unwrap_or(0);
+    loop {
+        shell.assert_alive("unmodified Omarchy menu open");
+        let status = sess.status();
+        let quiet = status.get("phase").is_some_and(|v| v == "running")
+            && status.get("restoring").is_some_and(|v| v == "0")
+            && status.get("in_flight").is_some_and(|v| v == "0")
+            && status.get("pending_callbacks").is_some_and(|v| v == "0");
+        let connections_ok = status.get("active_connections") == Some(&"1".to_string())
+            && status.get("active_connection_ids") == Some(&"1".to_string());
+        let layers_ok = status.get("layer_count") == Some(&"5".to_string())
+            && status.get("layer_mapped") == Some(&"5".to_string())
+            && status.get("layer_configured") == Some(&"5".to_string());
+        if quiet
+            && connections_ok
+            && layers_ok
+            && parse_usable_area(&status).ok() == Some(REAL_SHELL_USABLE_AREA)
+        {
+            if let Ok(layout) = parse_layer_layout(&status) {
+                if layout.len() == 5 {
+                    let non_overlay: Vec<&LayerLayoutEntry> =
+                        layout.iter().filter(|entry| entry.layer != 3).collect();
+                    if non_overlay.len() == base_layout.len()
+                        && non_overlay
+                            .iter()
+                            .zip(base_layout.iter())
+                            .all(|(entry, base_entry)| *entry == base_entry)
+                    {
+                        if let Some(overlay) = layout.iter().find(|entry| entry.layer == 3).cloned()
+                        {
+                            if menu_overlay_fields_ok(&overlay) && overlay.order > max_base_order {
+                                return (status, layout.clone(), overlay);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if Instant::now() >= deadline {
+            panic!(
+                "timeout waiting for unmodified Omarchy menu overlay; status={status:?}; log={:?}",
+                shell.log_text()
+            );
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn wait_menu_hidden(
+    sess: &SessionProc,
+    shell: &mut AppProc,
+    base_layout: &[LayerLayoutEntry],
+    timeout: Duration,
+) -> BTreeMap<String, String> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        shell.assert_alive("unmodified Omarchy menu hide");
+        let status = sess.status();
+        let quiet = status.get("phase").is_some_and(|v| v == "running")
+            && status.get("restoring").is_some_and(|v| v == "0")
+            && status.get("in_flight").is_some_and(|v| v == "0")
+            && status.get("pending_callbacks").is_some_and(|v| v == "0");
+        let connections_ok = status.get("active_connections") == Some(&"1".to_string())
+            && status.get("active_connection_ids") == Some(&"1".to_string());
+        let layers_ok = status.get("layer_count") == Some(&"4".to_string())
+            && status.get("layer_mapped") == Some(&"4".to_string())
+            && status.get("layer_configured") == Some(&"4".to_string());
+        if quiet
+            && connections_ok
+            && layers_ok
+            && parse_usable_area(&status).ok() == Some(REAL_SHELL_USABLE_AREA)
+        {
+            if let Ok(layout) = parse_layer_layout(&status) {
+                if layout.as_slice() == base_layout {
+                    return status;
+                }
+            }
+        }
+        if Instant::now() >= deadline {
+            panic!(
+                "timeout waiting for unmodified Omarchy menu to hide; status={status:?}; log={:?}",
+                shell.log_text()
+            );
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct RealSceneLayer {
+    stack_index: u64,
+    surface: String,
+    kind: String,
+    x: i64,
+    y: i64,
+    tile_w: u64,
+    tile_h: u64,
+    src_w: u64,
+    src_h: u64,
+}
+
+fn real_scene_layers(sess: &SessionProc) -> Vec<RealSceneLayer> {
+    let scene = sess.control_cmd(&ControlCommand::Inspect {
+        target: InspectTarget::Scene,
+    });
+    array_field(&scene, "layers")
+        .iter()
+        .map(|layer| RealSceneLayer {
+            stack_index: layer
+                .field("stack_index")
+                .and_then(JsonValue::as_u64)
+                .expect("scene stack_index"),
+            surface: layer
+                .field("surface")
+                .and_then(JsonValue::as_str)
+                .expect("scene surface")
+                .to_string(),
+            kind: layer
+                .field("kind")
+                .and_then(JsonValue::as_str)
+                .expect("scene kind")
+                .to_string(),
+            x: layer
+                .field("x")
+                .and_then(JsonValue::as_i64)
+                .expect("scene x"),
+            y: layer
+                .field("y")
+                .and_then(JsonValue::as_i64)
+                .expect("scene y"),
+            tile_w: layer
+                .field("tile_width")
+                .and_then(JsonValue::as_u64)
+                .expect("scene tile_width"),
+            tile_h: layer
+                .field("tile_height")
+                .and_then(JsonValue::as_u64)
+                .expect("scene tile_height"),
+            src_w: layer
+                .field("src_width")
+                .and_then(JsonValue::as_u64)
+                .expect("scene src_width"),
+            src_h: layer
+                .field("src_height")
+                .and_then(JsonValue::as_u64)
+                .expect("scene src_height"),
+        })
+        .collect()
+}
+
+fn scene_summary(layers: &[RealSceneLayer]) -> String {
+    layers
+        .iter()
+        .map(|layer| {
+            format!(
+                "stack={}:surface={}:kind={}:rect={},{}:{}x{}:src={}x{}",
+                layer.stack_index,
+                layer.surface,
+                layer.kind,
+                layer.x,
+                layer.y,
+                layer.tile_w,
+                layer.tile_h,
+                layer.src_w,
+                layer.src_h
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("|")
+}
+
+fn wait_real_scene_layers<F: FnMut(&[RealSceneLayer]) -> bool>(
+    sess: &SessionProc,
+    mut pred: F,
+    timeout: Duration,
+    what: &str,
+) -> Vec<RealSceneLayer> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let layers = real_scene_layers(sess);
+        if pred(&layers) {
+            return layers;
+        }
+        if Instant::now() >= deadline {
+            panic!(
+                "timeout waiting for real-shell scene {what}; scene={}",
+                scene_summary(&layers)
+            );
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn expected_base_scene(base: &RealShellBaseInfo) -> Vec<RealSceneLayer> {
+    vec![
+        RealSceneLayer {
+            stack_index: 0,
+            surface: base.background.key(),
+            kind: "background".to_string(),
+            x: 0,
+            y: 0,
+            tile_w: u64::from(OUTPUT_WIDTH),
+            tile_h: u64::from(OUTPUT_HEIGHT),
+            src_w: u64::from(OUTPUT_WIDTH),
+            src_h: u64::from(OUTPUT_HEIGHT),
+        },
+        RealSceneLayer {
+            stack_index: 1,
+            surface: base.bottom.key(),
+            kind: "bottom".to_string(),
+            x: 0,
+            y: 0,
+            tile_w: u64::from(OUTPUT_WIDTH),
+            tile_h: u64::from(REAL_SHELL_BOTTOM_HEIGHT),
+            src_w: u64::from(OUTPUT_WIDTH),
+            src_h: u64::from(REAL_SHELL_BOTTOM_HEIGHT),
+        },
+        RealSceneLayer {
+            stack_index: 2,
+            surface: base.bar.key(),
+            kind: "top".to_string(),
+            x: 0,
+            y: 0,
+            tile_w: u64::from(OUTPUT_WIDTH),
+            tile_h: u64::from(REAL_SHELL_BAR_HEIGHT),
+            src_w: u64::from(OUTPUT_WIDTH),
+            src_h: u64::from(REAL_SHELL_BAR_HEIGHT),
+        },
+        RealSceneLayer {
+            stack_index: 3,
+            surface: base.panel.key(),
+            kind: "top".to_string(),
+            x: i64::from(REAL_SHELL_PANEL_X),
+            y: 0,
+            tile_w: u64::from(REAL_SHELL_PANEL_REQ_W),
+            tile_h: u64::from(OUTPUT_HEIGHT),
+            src_w: u64::from(REAL_SHELL_PANEL_REQ_W),
+            src_h: u64::from(OUTPUT_HEIGHT),
+        },
+    ]
+}
+
+fn expected_menu_scene(
+    base: &RealShellBaseInfo,
+    overlay: &LayerLayoutEntry,
+) -> Vec<RealSceneLayer> {
+    let mut layers = expected_base_scene(base);
+    layers.push(RealSceneLayer {
+        stack_index: 4,
+        surface: overlay.key(),
+        kind: "overlay".to_string(),
+        x: 0,
+        y: 0,
+        tile_w: u64::from(OUTPUT_WIDTH),
+        tile_h: u64::from(OUTPUT_HEIGHT),
+        src_w: u64::from(OUTPUT_WIDTH),
+        src_h: u64::from(OUTPUT_HEIGHT),
+    });
+    layers
+}
+
+fn wait_real_shell_recovered(
+    sess: &SessionProc,
+    shell: &mut AppProc,
+    pre_layout: &[LayerLayoutEntry],
+    pre_scene: &[RealSceneLayer],
+    expected_epoch: u64,
+    old_worker: u32,
+    timeout: Duration,
+) -> BTreeMap<String, String> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        shell.assert_alive("unmodified Omarchy shell during worker recovery");
+        let status = sess.status();
+        let epoch_ok = status
+            .get("epoch")
+            .and_then(|value| value.parse::<u64>().ok())
+            .is_some_and(|epoch| epoch >= expected_epoch);
+        let worker_ok = status
+            .get("worker_pid")
+            .and_then(|value| value.parse::<u32>().ok())
+            .is_some_and(|pid| pid != old_worker);
+        let quiet = status.get("phase").is_some_and(|v| v == "running")
+            && status.get("restoring").is_some_and(|v| v == "0")
+            && status.get("in_flight").is_some_and(|v| v == "0")
+            && status.get("pending_callbacks").is_some_and(|v| v == "0")
+            && status.get("scene_pending").is_some_and(|v| v == "0");
+        if epoch_ok && worker_ok && quiet {
+            if let Ok(layout) = parse_layer_layout(&status) {
+                if layout.as_slice() == pre_layout {
+                    let scene = real_scene_layers(sess);
+                    if scene.as_slice() == pre_scene {
+                        return status;
+                    }
+                }
+            }
+        }
+        if Instant::now() >= deadline {
+            panic!(
+                "timeout waiting for real-shell worker recovery; status={status:?}; log={:?}",
+                shell.log_text()
+            );
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[derive(Clone, Debug)]
+struct PixelStats {
+    hash: u64,
+    bar_band_hash: u64,
+    dominant: [u8; 4],
+    non_bg_total: usize,
+    bar_non_bg: usize,
+    distinct: usize,
+}
+
+fn pixel_hex(color: [u8; 4]) -> String {
+    format!(
+        "#{:02x}{:02x}{:02x}{:02x}",
+        color[0], color[1], color[2], color[3]
+    )
+}
+
+fn real_shell_pixel_stats(pixels: &[u8]) -> PixelStats {
+    let expected_len = OUTPUT_WIDTH as usize * OUTPUT_HEIGHT as usize * 4;
+    assert_eq!(pixels.len(), expected_len, "real-shell output frame length");
+    let mut counts: BTreeMap<[u8; 4], usize> = BTreeMap::new();
+    let chunks = pixels.as_chunks::<4>().0;
+    for color in chunks {
+        *counts.entry(*color).or_insert(0) += 1;
+    }
+    let dominant = counts
+        .iter()
+        .max_by_key(|(_, count)| **count)
+        .map(|(color, _)| *color)
+        .expect("non-empty output framebuffer");
+    let non_bg_total = chunks.iter().filter(|color| **color != dominant).count();
+    let bar_len = OUTPUT_WIDTH as usize * REAL_SHELL_BAR_ROWS * 4;
+    let bar_pixels = &pixels[..bar_len];
+    let bar = bar_pixels.as_chunks::<4>().0;
+    let bar_non_bg = bar.iter().filter(|color| **color != dominant).count();
+    PixelStats {
+        hash: fnv1a64(pixels),
+        bar_band_hash: fnv1a64(bar_pixels),
+        dominant,
+        non_bg_total,
+        bar_non_bg,
+        distinct: counts.len(),
+    }
+}
+
+fn render_nontrivial_ok(pixels: &[u8], empty: &[u8]) -> bool {
+    let expected_len = OUTPUT_WIDTH as usize * OUTPUT_HEIGHT as usize * 4;
+    if pixels.len() != expected_len || pixels == empty {
+        return false;
+    }
+    let stats = real_shell_pixel_stats(pixels);
+    stats.non_bg_total >= REAL_SHELL_MIN_NON_BG_PIXELS && stats.distinct >= 2
+}
+
+fn render_with_bar_ok(pixels: &[u8], empty: &[u8]) -> bool {
+    if !render_nontrivial_ok(pixels, empty) {
+        return false;
+    }
+    real_shell_pixel_stats(pixels).bar_non_bg >= REAL_SHELL_MIN_BAR_PIXELS
+}
+
+fn menu_overlay_render_ok(pixels: &[u8], empty: &[u8], base_non_bg: usize) -> bool {
+    if !render_nontrivial_ok(pixels, empty) {
+        return false;
+    }
+    let stats = real_shell_pixel_stats(pixels);
+    stats.non_bg_total >= base_non_bg.saturating_add(REAL_SHELL_MENU_MIN_EXTRA_PIXELS)
+}
+
+fn assert_menu_overlay_render(stats: &PixelStats, base_non_bg: usize, what: &str) {
+    assert!(
+        stats.non_bg_total >= base_non_bg.saturating_add(REAL_SHELL_MENU_MIN_EXTRA_PIXELS),
+        "{what}: menu overlay presented non-background pixels={} (base shell={base_non_bg}), expected at least {} extra overlay pixels",
+        stats.non_bg_total,
+        REAL_SHELL_MENU_MIN_EXTRA_PIXELS
+    );
+}
+
+fn assert_real_shell_render(
+    pixels: &[u8],
+    empty: &[u8],
+    stats: &PixelStats,
+    require_bar: bool,
+    what: &str,
+) {
+    let expected_len = OUTPUT_WIDTH as usize * OUTPUT_HEIGHT as usize * 4;
+    assert_eq!(pixels.len(), expected_len, "{what}: full output frame size");
+    assert_ne!(
+        pixels, empty,
+        "{what}: unmodified shell output must differ from empty software output"
+    );
+    assert!(
+        stats.non_bg_total >= REAL_SHELL_MIN_NON_BG_PIXELS,
+        "{what}: non-background pixels={} (expected bounded non-trivial shell content)",
+        stats.non_bg_total
+    );
+    assert!(
+        stats.distinct >= 2,
+        "{what}: distinct colors={} (expected non-trivial content)",
+        stats.distinct
+    );
+    if require_bar {
+        assert!(
+            stats.bar_non_bg >= REAL_SHELL_MIN_BAR_PIXELS,
+            "{what}: bar band non-background pixels={} (expected non-trivial shell bar content)",
+            stats.bar_non_bg
+        );
+    }
+}
+
+fn wait_stable_output_with_header<F: FnMut(&[u8]) -> bool>(
+    sess: &SessionProc,
+    min_epoch: u64,
+    timeout: Duration,
+    mut accept: F,
+    what: &str,
+) -> (OutputHeader, Vec<u8>) {
+    let deadline = Instant::now() + timeout;
+    let mut last: Option<(OutputHeader, Vec<u8>)> = None;
+    loop {
+        let status = sess.status();
+        let quiet = status.get("phase").is_some_and(|v| v == "running")
+            && status.get("restoring").is_some_and(|v| v == "0")
+            && status.get("in_flight").is_some_and(|v| v == "0")
+            && status.get("pending_callbacks").is_some_and(|v| v == "0");
+        if quiet {
+            if let Some((hdr, pixels)) = sess.read_output() {
+                if hdr.epoch >= min_epoch && hdr.seq > 0 && accept(&pixels) {
+                    if let Some((last_hdr, last_pixels)) = last.as_ref() {
+                        if last_pixels == &pixels
+                            && last_hdr.pid == hdr.pid
+                            && last_hdr.epoch == hdr.epoch
+                        {
+                            return (*last_hdr, last_pixels.clone());
+                        }
+                    }
+                    last = Some((hdr, pixels));
+                } else {
+                    last = None;
+                }
+            }
+        } else {
+            last = None;
+        }
+        if Instant::now() >= deadline {
+            panic!("timeout waiting for stable real-shell output {what}; status={status:?}");
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn log_line_count(log: &str, needles: &[&str]) -> usize {
+    log.lines()
+        .filter(|line| {
+            let lower = line.to_ascii_lowercase();
+            needles.iter().any(|needle| lower.contains(needle))
+        })
+        .count()
+}
+
+struct ShellLogSummary {
+    hyprland_unset: usize,
+    hyprland_ipc_errors: usize,
+    hyprctl: usize,
+    dbus: usize,
+    pipewire: usize,
+    network: usize,
+    python3: usize,
+    inotifywait: usize,
+    theme_state: usize,
+    qt_abi: usize,
+}
+
+impl ShellLogSummary {
+    fn hyprland_missing(&self) -> usize {
+        self.hyprland_unset + self.hyprland_ipc_errors
+    }
+}
+
+fn real_shell_log_summary(shell: &AppProc, what: &str) -> ShellLogSummary {
+    let mut log = fs::read_to_string(&shell.log_path).unwrap_or_default();
+    if !log.ends_with('\n') {
+        log.push('\n');
+    }
+    log.push_str(&fs::read_to_string(&shell.out_path).unwrap_or_default());
+    let lower = log.to_ascii_lowercase();
+    for fatal in [
+        "protocol error",
+        "lost connection",
+        "fatal",
+        "segfault",
+        "segmentation fault",
+        "core dumped",
+        "aborted",
+    ] {
+        assert!(
+            !lower.contains(fatal),
+            "real shell log contains fatal message {fatal:?} during {what}: {log}"
+        );
+    }
+    ShellLogSummary {
+        hyprland_unset: log_line_count(&log, &["hyprland_instance_signature is unset"]),
+        hyprland_ipc_errors: log_line_count(&log, &["quickshell.hyprland.ipc"]),
+        hyprctl: log_line_count(&log, &["hyprctl"]),
+        dbus: log_line_count(&log, &["dbus"]),
+        pipewire: log_line_count(&log, &["pipewire"]),
+        network: log_line_count(
+            &log,
+            &[
+                "network will not work",
+                "could not find an available backend",
+            ],
+        ),
+        python3: log_line_count(&log, &["python3"]),
+        inotifywait: log_line_count(&log, &["inotifywait"]),
+        theme_state: log_line_count(&log, &["theme.name failed"]),
+        qt_abi: log_line_count(&log, &["built against qt"]),
+    }
+}
+
+#[ignore = "run via ./lab/run omarchy-court (requires quickshell 0.3.2 and the pinned unmodified Omarchy shell tree in the lab image)"]
+#[test]
+fn unmodified_omarchy_shell_layer_ipc_menu_worker_recovery() {
+    let started = Instant::now();
+    let quickshell_version = quickshell_version_string();
+    assert!(
+        Path::new(REAL_SHELL_QML).exists(),
+        "pinned unmodified Omarchy shell QML missing: {REAL_SHELL_QML}"
+    );
+    let theme_path = Path::new(THEME_PATH);
+    assert!(
+        theme_path.exists(),
+        "pinned Omarchy theme file missing: {THEME_PATH}"
+    );
+    let empty = expected_empty_output();
+
+    let mut sess = SessionProc::launch_wm_with_theme(theme_path);
+    sess.wait_epoch_running(1, T);
+
+    let (mut shell, ctx) = spawn_real_omarchy_shell(&sess);
+    let (initial_status, initial_layout) = wait_real_shell_base(&sess, &mut shell, STEP_BOUND);
+    let base = assert_base_layers(&initial_layout, "initial unmodified Omarchy shell");
+    shell.assert_alive("initial unmodified Omarchy shell layers");
+    let shell_pid = shell.pid;
+    let initial_accepted = initial_status["accepted_connections"].clone();
+    let initial_active = initial_status["active_connections"].clone();
+    let initial_ids = initial_status["active_connection_ids"].clone();
+    assert_eq!(initial_active, "1");
+    assert_eq!(initial_ids, "1");
+    assert!(
+        initial_accepted
+            .parse::<u64>()
+            .is_ok_and(|count| count >= 1),
+        "accepted_connections must include the shell connection: {initial_accepted}"
+    );
+    assert_eq!(
+        parse_usable_area(&initial_status).unwrap(),
+        REAL_SHELL_USABLE_AREA
+    );
+    assert_eq!(initial_status["layer_count"], "4");
+    assert_eq!(initial_status["layer_mapped"], "4");
+    assert_eq!(initial_status["layer_configured"], "4");
+
+    let expected_scene = expected_base_scene(&base);
+    let initial_scene = wait_real_scene_layers(
+        &sess,
+        |layers| layers == expected_scene.as_slice(),
+        STEP_BOUND,
+        "initial layer stack",
+    );
+    assert_eq!(initial_scene, expected_scene);
+
+    let (_, initial_pixels) = wait_stable_output_with_header(
+        &sess,
+        1,
+        STEP_BOUND,
+        |pixels| render_with_bar_ok(pixels, &empty),
+        "initial real-shell render",
+    );
+    let initial_stats = real_shell_pixel_stats(&initial_pixels);
+    assert_real_shell_render(
+        &initial_pixels,
+        &empty,
+        &initial_stats,
+        true,
+        "initial unmodified Omarchy shell",
+    );
+    shell.assert_alive("initial unmodified Omarchy shell render");
+
+    // Real Quickshell IPC through the direct qs client (omarchy-shell CLI is
+    // deliberately not used: the pinned primary image lacks socat).
+    let ping_reply = qs_ipc_ok(&ctx, &["shell", "ping"], "shell ping");
+    assert_eq!(ping_reply.stdout.trim(), "ok", "shell ping output");
+    let plugins_reply = qs_ipc_ok(&ctx, &["shell", "listPlugins"], "shell listPlugins");
+    let plugins_value = pikes::core::control::parse_json(&plugins_reply.stdout, 64 * 1024)
+        .expect("parse real shell listPlugins JSON");
+    let plugin_entries = plugins_value
+        .as_array()
+        .expect("real shell listPlugins JSON array");
+    let plugin_count = plugin_entries.len();
+    assert!(
+        plugin_count > 20,
+        "expected more than 20 Omarchy plugins, got {plugin_count}"
+    );
+    let bar_plugin = plugin_entries
+        .iter()
+        .find(|plugin| plugin.field("id").and_then(JsonValue::as_str) == Some("omarchy.bar"))
+        .expect("omarchy.bar plugin present");
+    assert_eq!(
+        bar_plugin.field("enabled").and_then(JsonValue::as_bool),
+        Some(true),
+        "omarchy.bar enabled"
+    );
+    assert_eq!(
+        bar_plugin.field("active").and_then(JsonValue::as_bool),
+        Some(true),
+        "omarchy.bar active"
+    );
+    let menu_plugin = plugin_entries
+        .iter()
+        .find(|plugin| plugin.field("id").and_then(JsonValue::as_str) == Some("omarchy.menu"))
+        .expect("omarchy.menu plugin present");
+    assert_eq!(
+        menu_plugin.field("enabled").and_then(JsonValue::as_bool),
+        Some(true),
+        "omarchy.menu enabled"
+    );
+    let menu_kinds = menu_plugin
+        .field("kinds")
+        .and_then(JsonValue::as_array)
+        .expect("omarchy.menu kinds array");
+    assert!(
+        menu_kinds.iter().any(|kind| kind.as_str() == Some("menu")),
+        "omarchy.menu kinds must include menu: {menu_kinds:?}"
+    );
+    let menu_plugin_active = menu_plugin
+        .field("active")
+        .and_then(JsonValue::as_bool)
+        .unwrap_or(false);
+
+    // Real Omarchy menu overlay open.
+    let pre_menu_pixels = initial_pixels.clone();
+    let pre_menu_hash = initial_stats.hash;
+    let _open_reply = qs_ipc_ok(
+        &ctx,
+        &["shell", "toggle", "omarchy.menu", "{\"menu\":\"root\"}"],
+        "open omarchy.menu",
+    );
+    let (open_status, _open_layout, open_overlay) =
+        wait_menu_open(&sess, &mut shell, &initial_layout, STEP_BOUND);
+    assert_menu_overlay_entry(&open_overlay, "first menu overlay");
+    let open_expected_scene = expected_menu_scene(&base, &open_overlay);
+    let open_scene = wait_real_scene_layers(
+        &sess,
+        |layers| layers == open_expected_scene.as_slice(),
+        STEP_BOUND,
+        "menu open layer stack above base layers",
+    );
+    assert_eq!(open_scene, open_expected_scene);
+    assert_eq!(open_scene.last().expect("overlay layer").kind, "overlay");
+    assert_eq!(
+        open_scene.last().expect("overlay layer").stack_index,
+        4,
+        "menu overlay must be the highest scene stack layer"
+    );
+    let (_, open_pixels) = wait_stable_output_with_header(
+        &sess,
+        1,
+        STEP_BOUND,
+        |pixels| {
+            pixels != pre_menu_pixels.as_slice()
+                && menu_overlay_render_ok(pixels, &empty, initial_stats.non_bg_total)
+        },
+        "menu open output change",
+    );
+    let open_stats = real_shell_pixel_stats(&open_pixels);
+    assert_real_shell_render(
+        &open_pixels,
+        &empty,
+        &open_stats,
+        false,
+        "menu open unmodified Omarchy shell",
+    );
+    assert_ne!(
+        open_stats.hash, pre_menu_hash,
+        "menu overlay must change the output frame"
+    );
+    assert_menu_overlay_render(&open_stats, initial_stats.non_bg_total, "first menu open");
+    shell.assert_alive("menu open");
+
+    // Hide menu via real Quickshell IPC.
+    let _hide_reply = qs_ipc_ok(
+        &ctx,
+        &["shell", "hide", "omarchy.menu"],
+        "hide omarchy.menu",
+    );
+    let hide_status = wait_menu_hidden(&sess, &mut shell, &initial_layout, STEP_BOUND);
+    assert_eq!(
+        parse_layer_layout(&hide_status).unwrap().as_slice(),
+        initial_layout.as_slice()
+    );
+    let hide_scene = wait_real_scene_layers(
+        &sess,
+        |layers| layers == expected_scene.as_slice(),
+        STEP_BOUND,
+        "menu hidden base layer stack",
+    );
+    assert_eq!(hide_scene, expected_scene);
+    let (_, hide_pixels) = wait_stable_output_with_header(
+        &sess,
+        1,
+        STEP_BOUND,
+        |pixels| pixels != open_pixels.as_slice() && render_with_bar_ok(pixels, &empty),
+        "menu hidden output",
+    );
+    let hide_stats = real_shell_pixel_stats(&hide_pixels);
+    assert_real_shell_render(
+        &hide_pixels,
+        &empty,
+        &hide_stats,
+        true,
+        "menu hidden unmodified Omarchy shell",
+    );
+    shell.assert_alive("menu hidden");
+
+    // Reopen once to prove repeatability and leave the menu open for the
+    // presentation-worker SIGKILL recovery.
+    let _reopen_reply = qs_ipc_ok(
+        &ctx,
+        &["shell", "toggle", "omarchy.menu", "{\"menu\":\"root\"}"],
+        "reopen omarchy.menu",
+    );
+    let (open2_status, _open2_layout, open2_overlay) =
+        wait_menu_open(&sess, &mut shell, &initial_layout, STEP_BOUND);
+    assert_menu_overlay_entry(&open2_overlay, "reopened menu overlay");
+    let open2_expected_scene = expected_menu_scene(&base, &open2_overlay);
+    let open2_scene = wait_real_scene_layers(
+        &sess,
+        |layers| layers == open2_expected_scene.as_slice(),
+        STEP_BOUND,
+        "reopened menu layer stack",
+    );
+    assert_eq!(open2_scene, open2_expected_scene);
+    assert_eq!(open2_status["layer_count"], "5");
+    let (_, reopen_pixels) = wait_stable_output_with_header(
+        &sess,
+        1,
+        STEP_BOUND,
+        |pixels| {
+            pixels != hide_pixels.as_slice()
+                && menu_overlay_render_ok(pixels, &empty, initial_stats.non_bg_total)
+        },
+        "reopened menu output",
+    );
+    let reopen_stats = real_shell_pixel_stats(&reopen_pixels);
+    assert_real_shell_render(
+        &reopen_pixels,
+        &empty,
+        &reopen_stats,
+        false,
+        "reopened menu unmodified Omarchy shell",
+    );
+    assert_menu_overlay_render(&reopen_stats, initial_stats.non_bg_total, "reopened menu");
+    shell.assert_alive("menu reopened");
+
+    // Capture pre-kill status/output with the real shell and menu overlay open.
+    let pre_status = wait_quiet(&sess, "pre real-shell worker kill quiet");
+    let pre_epoch: u64 = pre_status["epoch"].parse().expect("pre-kill epoch");
+    let pre_worker: u32 = pre_status["worker_pid"]
+        .parse()
+        .expect("pre-kill worker pid");
+    let pre_accepted = pre_status["accepted_connections"].clone();
+    let pre_active = pre_status["active_connections"].clone();
+    let pre_ids = pre_status["active_connection_ids"].clone();
+    assert_eq!(pre_active, "1");
+    assert_eq!(pre_ids, "1");
+    let pre_commits = pre_status["commits"].clone();
+    let pre_scene_gen = pre_status["scene_generation"].clone();
+    assert_eq!(
+        parse_usable_area(&pre_status).unwrap(),
+        REAL_SHELL_USABLE_AREA
+    );
+    let pre_layout = parse_layer_layout(&pre_status).expect("pre-kill layer_layout");
+    let pre_overlay =
+        assert_menu_open_layout(&pre_layout, &initial_layout, "pre-kill menu overlay");
+    let pre_scene = real_scene_layers(&sess);
+    assert_eq!(pre_scene, expected_menu_scene(&base, &pre_overlay));
+    let (pre_hdr, pre_pixels) = wait_stable_output_with_header(
+        &sess,
+        pre_epoch,
+        STEP_BOUND,
+        |pixels| menu_overlay_render_ok(pixels, &empty, initial_stats.non_bg_total),
+        "pre-kill real-shell output",
+    );
+    assert_eq!(pre_hdr.epoch, pre_epoch);
+    let pre_stats = real_shell_pixel_stats(&pre_pixels);
+    assert_real_shell_render(
+        &pre_pixels,
+        &empty,
+        &pre_stats,
+        false,
+        "pre-kill menu open unmodified Omarchy shell",
+    );
+    assert_menu_overlay_render(&pre_stats, initial_stats.non_bg_total, "pre-kill menu");
+
+    // Presentation worker SIGKILL with the real shell + real menu overlay open.
+    sess.kill_worker(Signal::KILL);
+    let epoch1 = pre_epoch + 1;
+    let recovered_status = wait_real_shell_recovered(
+        &sess,
+        &mut shell,
+        &pre_layout,
+        &pre_scene,
+        epoch1,
+        pre_worker,
+        STEP_BOUND,
+    );
+    assert_eq!(recovered_status["epoch"], epoch1.to_string());
+    let recovered_worker: u32 = recovered_status["worker_pid"]
+        .parse()
+        .expect("recovered worker pid");
+    assert_ne!(recovered_worker, pre_worker);
+    assert_eq!(
+        recovered_status["accepted_connections"], pre_accepted,
+        "accepted_connections must not change across worker recovery"
+    );
+    assert_eq!(recovered_status["active_connections"], pre_active);
+    assert_eq!(recovered_status["active_connection_ids"], pre_ids);
+    assert_eq!(
+        parse_usable_area(&recovered_status).unwrap(),
+        REAL_SHELL_USABLE_AREA
+    );
+    assert_eq!(shell.pid, shell_pid);
+    shell.assert_alive("post worker recovery");
+    assert!(
+        proc_alive(shell_pid),
+        "real shell process must remain alive"
+    );
+
+    let (rec_hdr, rec_pixels) = wait_stable_output_with_header(
+        &sess,
+        epoch1,
+        STEP_BOUND,
+        |pixels| menu_overlay_render_ok(pixels, &empty, initial_stats.non_bg_total),
+        "recovered real-shell output",
+    );
+    assert_eq!(rec_hdr.epoch, epoch1);
+    assert_eq!(rec_hdr.pid, recovered_worker);
+    let rec_stats = real_shell_pixel_stats(&rec_pixels);
+    assert_real_shell_render(
+        &rec_pixels,
+        &empty,
+        &rec_stats,
+        false,
+        "recovered menu open unmodified Omarchy shell",
+    );
+    assert_menu_overlay_render(&rec_stats, initial_stats.non_bg_total, "recovered menu");
+
+    let post_status = wait_real_shell_recovered(
+        &sess,
+        &mut shell,
+        &pre_layout,
+        &pre_scene,
+        epoch1,
+        pre_worker,
+        STEP_BOUND,
+    );
+    assert_eq!(post_status["epoch"], epoch1.to_string());
+    assert_eq!(
+        post_status["accepted_connections"], pre_accepted,
+        "accepted_connections changed after recovery"
+    );
+    assert_eq!(post_status["active_connections"], "1");
+    assert_eq!(post_status["active_connection_ids"], "1");
+    let pixels_equal = rec_pixels == pre_pixels;
+    let commits_changed = post_status["commits"] != pre_commits;
+    let scene_gen_changed = post_status["scene_generation"] != pre_scene_gen;
+    let diff_pixels = pre_pixels
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(rec_pixels.as_chunks::<4>().0.iter())
+        .filter(|(before, after)| before != after)
+        .count();
+    if !pixels_equal {
+        assert!(
+            commits_changed || scene_gen_changed,
+            "recovered real-shell pixels differ from pre-kill (pre_hash={:#018x}, recovered_hash={:#018x}, diff_pixels={diff_pixels}) with no client commit and identical layer/scene state (commits={}, scene_generation={})",
+            pre_stats.hash,
+            rec_stats.hash,
+            post_status["commits"],
+            post_status["scene_generation"]
+        );
+    }
+    let detect_us: u64 = post_status["last_detect_us"].parse().unwrap_or(0);
+    let recover_us: u64 = post_status["last_recover_us"].parse().unwrap_or(0);
+
+    // Real IPC remains responsive after worker recovery.
+    let ping_after_recovery = qs_ipc_ok(&ctx, &["shell", "ping"], "shell ping after recovery");
+    assert_eq!(ping_after_recovery.stdout.trim(), "ok");
+    shell.assert_alive("ping after recovery");
+
+    // Hide the restored menu overlay after recovery.
+    let _hide_after_reply = qs_ipc_ok(
+        &ctx,
+        &["shell", "hide", "omarchy.menu"],
+        "hide omarchy.menu after recovery",
+    );
+    let hide_after_status = wait_menu_hidden(&sess, &mut shell, &initial_layout, STEP_BOUND);
+    assert_eq!(
+        parse_layer_layout(&hide_after_status).unwrap().as_slice(),
+        initial_layout.as_slice()
+    );
+    let hide_after_scene = wait_real_scene_layers(
+        &sess,
+        |layers| layers == expected_scene.as_slice(),
+        STEP_BOUND,
+        "post-recovery menu hidden layer stack",
+    );
+    assert_eq!(hide_after_scene, expected_scene);
+    let (_, hide_after_pixels) = wait_stable_output_with_header(
+        &sess,
+        epoch1,
+        STEP_BOUND,
+        |pixels| pixels != rec_pixels.as_slice() && render_with_bar_ok(pixels, &empty),
+        "post-recovery menu hidden output",
+    );
+    let hide_after_stats = real_shell_pixel_stats(&hide_after_pixels);
+    assert_real_shell_render(
+        &hide_after_pixels,
+        &empty,
+        &hide_after_stats,
+        true,
+        "post-recovery menu hidden unmodified Omarchy shell",
+    );
+    shell.assert_alive("menu hidden after recovery");
+
+    // Reopen and hide once more after recovery.
+    let _post_toggle_reply = qs_ipc_ok(
+        &ctx,
+        &["shell", "toggle", "omarchy.menu", "{\"menu\":\"root\"}"],
+        "post-recovery reopen omarchy.menu",
+    );
+    let (_post_open_status, _post_open_layout, post_open_overlay) =
+        wait_menu_open(&sess, &mut shell, &initial_layout, STEP_BOUND);
+    assert_menu_overlay_entry(&post_open_overlay, "post-recovery menu overlay");
+    let post_open_expected_scene = expected_menu_scene(&base, &post_open_overlay);
+    let post_open_scene = wait_real_scene_layers(
+        &sess,
+        |layers| layers == post_open_expected_scene.as_slice(),
+        STEP_BOUND,
+        "post-recovery reopened menu layer stack",
+    );
+    assert_eq!(post_open_scene, post_open_expected_scene);
+    let (_, post_open_pixels) = wait_stable_output_with_header(
+        &sess,
+        epoch1,
+        STEP_BOUND,
+        |pixels| {
+            pixels != hide_after_pixels.as_slice()
+                && menu_overlay_render_ok(pixels, &empty, initial_stats.non_bg_total)
+        },
+        "post-recovery reopened menu output",
+    );
+    let post_open_stats = real_shell_pixel_stats(&post_open_pixels);
+    assert_real_shell_render(
+        &post_open_pixels,
+        &empty,
+        &post_open_stats,
+        false,
+        "post-recovery reopened menu unmodified Omarchy shell",
+    );
+    assert_menu_overlay_render(
+        &post_open_stats,
+        initial_stats.non_bg_total,
+        "post-recovery reopened menu",
+    );
+    let _final_hide_reply = qs_ipc_ok(
+        &ctx,
+        &["shell", "hide", "omarchy.menu"],
+        "final hide omarchy.menu",
+    );
+    let final_hidden_status = wait_menu_hidden(&sess, &mut shell, &initial_layout, STEP_BOUND);
+    assert_eq!(
+        parse_layer_layout(&final_hidden_status).unwrap().as_slice(),
+        initial_layout.as_slice()
+    );
+    let final_scene = wait_real_scene_layers(
+        &sess,
+        |layers| layers == expected_scene.as_slice(),
+        STEP_BOUND,
+        "final menu hidden layer stack",
+    );
+    assert_eq!(final_scene, expected_scene);
+    let (_, final_pixels) = wait_stable_output_with_header(
+        &sess,
+        epoch1,
+        STEP_BOUND,
+        |pixels| pixels != post_open_pixels.as_slice() && render_with_bar_ok(pixels, &empty),
+        "final menu hidden output",
+    );
+    let final_stats = real_shell_pixel_stats(&final_pixels);
+    assert_real_shell_render(
+        &final_pixels,
+        &empty,
+        &final_stats,
+        true,
+        "final menu hidden unmodified Omarchy shell",
+    );
+    assert_eq!(shell.pid, shell_pid);
+    shell.assert_alive("final unmodified Omarchy shell");
+
+    let log_summary = real_shell_log_summary(&shell, "real unmodified Omarchy shell court");
+    assert!(
+        log_summary.hyprland_missing() > 0,
+        "expected Hyprland IPC absence warnings in the shell log: hyprland_unset={} ipc_errors={}",
+        log_summary.hyprland_unset,
+        log_summary.hyprland_ipc_errors
+    );
+    assert!(
+        log_summary.hyprctl > 0,
+        "expected absent-hyprctl warnings in the shell log"
+    );
+    assert!(
+        log_summary.dbus > 0,
+        "expected absent-DBus warnings in the shell log"
+    );
+    assert!(
+        log_summary.pipewire > 0,
+        "expected absent-PipeWire warnings in the shell log"
+    );
+    assert!(
+        log_summary.network > 0,
+        "expected absent-network backend warnings in the shell log"
+    );
+    assert!(
+        log_summary.python3 > 0,
+        "expected absent-python3 warnings in the shell log"
+    );
+    let socat_path = binary_in_path("socat");
+    let socat_present = socat_path.is_some();
+
+    // Clean teardown: terminate shell, reap all descendants, quit session.
+    let shell_descendants = all_descendants(shell.pid);
+    let descendant_count = shell_descendants.len();
+    let last_worker = sess.worker_pid();
+    shell.terminate();
+    wait_proc_gone(shell.pid, STEP_BOUND).expect("unmodified Omarchy shell reaped");
+    for pid in &shell_descendants {
+        if proc_alive(*pid) {
+            let _ = kill_process(Pid::from_raw(*pid as i32).expect("pid"), Signal::KILL);
+        }
+        wait_proc_gone(*pid, STEP_BOUND).expect("real shell descendant reaped");
+    }
+    for pid in &shell_descendants {
+        assert!(
+            !proc_alive(*pid),
+            "real shell descendant {pid} still alive after cleanup"
+        );
+    }
+    sess.quit();
+    wait_proc_gone(sess.pid, STEP_BOUND).expect("authority reaped");
+    wait_proc_gone(last_worker, STEP_BOUND).expect("worker reaped");
+
+    assert!(
+        started.elapsed() < Duration::from_secs(180),
+        "real-shell court exceeded bounded duration: {:?}",
+        started.elapsed()
+    );
+
+    let summary = format!(
+        "real-shell PASS backend=software-headless shell=unmodified-omarchy-shell path={REAL_SHELL_PATH} quickshell_version={quickshell_version}\n\
+         test=unmodified_omarchy_shell_layer_ipc_menu_worker_recovery\n\
+         result=PASS\n\
+         backend=software-headless output=320x240 backend_scope=software-headless-only\n\
+         shell=unmodified-omarchy-shell shell_path={REAL_SHELL_PATH}\n\
+         quickshell_version={quickshell_version}\n\
+         theme={THEME_PATH}\n\
+         shell_pid={shell_pid}\n\
+         accepted_connections_initial={initial_accepted}\n\
+         active_connections_initial={initial_active}\n\
+         active_connection_ids_initial={initial_ids}\n\
+         layer_count_initial=4 layer_mapped_initial=4 layer_configured_initial=4\n\
+         usable_area=0,26,320,214\n\
+         layer_layout_initial={}\n\
+         bar_key={} bar_layer=2 bar_anchors=13 bar_req=0x26 bar_exclusive_zone=26 bar_geometry=0,0,320,26 bar_keyboard=0 bar_namespace_len=11\n\
+         bottom_key={} bottom_layer=1 bottom_anchors=13 bottom_req=0x39 bottom_exclusive_zone=-1 bottom_geometry=0,0,320,39 bottom_namespace_len=16\n\
+         background_key={} background_layer=0 background_anchors=15 background_req=0x0 background_exclusive_zone=-1 background_geometry=0,0,320,240 background_namespace_len=18\n\
+         panel_key={} panel_layer=2 panel_anchors=11 panel_req=399x0 panel_exclusive_zone=-1 panel_geometry=-79,0,399,240 panel_namespace_len=21\n\
+         scene_initial={}\n\
+         empty_output_hash={:#018x}\n\
+         initial_output_hash={:#018x}\n\
+         initial_bar_band_hash={:#018x}\n\
+         initial_dominant_pixel_bgra={}\n\
+         initial_bar_non_bg_pixels={}\n\
+         initial_full_non_bg_pixels={}\n\
+         initial_distinct_colors={}\n\
+         ipc_ping=ok\n\
+         ipc_plugin_count={plugin_count}\n\
+         ipc_plugin_omarchy_bar_enabled=true\n\
+         ipc_plugin_omarchy_bar_active=true\n\
+         ipc_plugin_omarchy_menu_known=true\n\
+         ipc_plugin_omarchy_menu_enabled=true\n\
+         ipc_plugin_omarchy_menu_active={menu_plugin_active}\n\
+         menu_open_ipc=ok\n\
+         menu_open_layer_key={} menu_open_layer=3 menu_open_anchors=15 menu_open_req=0x0 menu_open_exclusive_zone=-1 menu_open_keyboard=1 menu_open_geometry=0,0,320,240 menu_open_namespace_len=12\n\
+         menu_open_layer_layout={}\n\
+         menu_open_scene={}\n\
+         menu_open_scene_stack_index={} menu_open_scene_kind={}\n\
+         menu_open_pre_hash={pre_menu_hash:#018x}\n\
+         menu_open_post_hash={:#018x}\n\
+         menu_open_output_changed=true\n\
+         menu_open_bar_non_bg_pixels={}\n\
+         menu_open_full_non_bg_pixels={}\n\
+         menu_open_distinct_colors={}\n\
+         menu_hide_ipc=ok\n\
+         menu_hide_layer_count=4 menu_hide_layout_matches=true menu_hide_scene_matches=true\n\
+         menu_hide_output_hash={:#018x}\n\
+         menu_reopen_ipc=ok\n\
+         menu_reopen_layer_key={} menu_reopen_output_hash={:#018x}\n\
+         pre_kill_epoch={pre_epoch}\n\
+         pre_kill_worker_pid={pre_worker}\n\
+         pre_kill_accepted_connections={pre_accepted}\n\
+         pre_kill_active_connections={pre_active}\n\
+         pre_kill_active_connection_ids={pre_ids}\n\
+         pre_kill_layer_count=5\n\
+         pre_kill_layer_layout={}\n\
+         pre_kill_scene={}\n\
+         pre_kill_output_hash={:#018x}\n\
+         pre_kill_bar_band_hash={:#018x}\n\
+         pre_kill_bar_non_bg_pixels={}\n\
+         recovery_epoch={epoch1}\n\
+         recovery_worker_pid={recovered_worker}\n\
+         recovery_epoch_advanced=true\n\
+         recovery_shell_pid_unchanged=true\n\
+         recovery_accepted_connections={}\n\
+         recovery_active_connections={}\n\
+         recovery_active_connection_ids={}\n\
+         recovery_layer_count={}\n\
+         recovery_layout_matches=true\n\
+         recovery_scene_matches=true\n\
+         recovery_output_epoch={}\n\
+         recovery_output_pid={}\n\
+         recovery_output_hash={:#018x}\n\
+         recovery_bar_band_hash={:#018x}\n\
+         recovery_bar_non_bg_pixels={}\n\
+         recovery_output_pixels_equal={pixels_equal}\n\
+         recovery_output_diff_pixels={diff_pixels}\n\
+         recovery_client_commit_window={}\n\
+         recovery_commits_before={pre_commits}\n\
+         recovery_commits_after={}\n\
+         recovery_scene_generation_before={pre_scene_gen}\n\
+         recovery_scene_generation_after={}\n\
+         recovery_detect_us={detect_us}\n\
+         recovery_recover_us={recover_us}\n\
+         recovery_ping=ok\n\
+         post_recovery_hide=ok\n\
+         post_recovery_hide_output_hash={:#018x}\n\
+         post_recovery_reopen=ok\n\
+         post_recovery_reopen_layer_key={} post_recovery_reopen_output_hash={:#018x}\n\
+         post_recovery_hide_again=ok\n\
+         final_hidden_output_hash={:#018x}\n\
+         shell_log_clean=true\n\
+         expected_warnings_allowed=true\n\
+         warn_hyprland_instance_signature_unset={}\n\
+         warn_hyprland_ipc_errors={}\n\
+         warn_hyprctl_missing={}\n\
+         warn_dbus_unavailable={}\n\
+         warn_pipewire_unavailable={}\n\
+         warn_network_unavailable={}\n\
+         warn_python3_missing={}\n\
+         warn_inotifywait_missing={}\n\
+         warn_theme_state_missing={}\n\
+         warn_qt_abi_mismatch={}\n\
+         socat_present={socat_present}\n\
+         omarchy_shell_cli_used=false\n\
+         synthetic_input=NOT RUN (menu key handling not verified in minimal lab image)\n\
+         non_claim_hyprland_ipc=NOT RUN: HYPRLAND_INSTANCE_SIGNATURE unset and hyprctl absent; Quickshell.Hyprland IPC (monitors/workspaces/toplevels/active-window), dock, global shortcuts, dispatch and hyprctl commands are not exercised\n\
+         non_claim_cli=omarchy-shell CLI not used because the pinned primary image lacks socat; direct Quickshell qs ipc used\n\
+         non_claim_services=no DBus/PipeWire/NetworkManager/UPower/PAM/polkit/network/audio/tray functionality in minimal lab container; no python3/agent collectors; no physical GPU/DRM/input/seat/login; synthetic software-headless only; unmodified pinned Omarchy shell 4.6.3 tree, 320x240\n\
+         non_claim_menu=menu overlay layer/scene/output observed; full menu item functionality NOT verified because Hyprland IPC is absent\n\
+         shell_descendant_count={descendant_count}\n\
+         shell_children_reaped=true\n\
+         shell_gone=true\n\
+         session_quit=true\n\
+         elapsed_ms={}\n",
+        initial_status["layer_layout"],
+        base.bar.key(),
+        base.bottom.key(),
+        base.background.key(),
+        base.panel.key(),
+        scene_summary(&initial_scene),
+        fnv1a64(&empty),
+        initial_stats.hash,
+        initial_stats.bar_band_hash,
+        pixel_hex(initial_stats.dominant),
+        initial_stats.bar_non_bg,
+        initial_stats.non_bg_total,
+        initial_stats.distinct,
+        open_overlay.key(),
+        open_status["layer_layout"],
+        scene_summary(&open_scene),
+        open_scene.last().expect("overlay scene layer").stack_index,
+        open_scene.last().expect("overlay scene layer").kind,
+        open_stats.hash,
+        open_stats.bar_non_bg,
+        open_stats.non_bg_total,
+        open_stats.distinct,
+        hide_stats.hash,
+        open2_overlay.key(),
+        reopen_stats.hash,
+        open2_status["layer_layout"],
+        scene_summary(&pre_scene),
+        pre_stats.hash,
+        pre_stats.bar_band_hash,
+        pre_stats.bar_non_bg,
+        recovered_status["accepted_connections"],
+        recovered_status["active_connections"],
+        recovered_status["active_connection_ids"],
+        recovered_status["layer_count"],
+        rec_hdr.epoch,
+        rec_hdr.pid,
+        rec_stats.hash,
+        rec_stats.bar_band_hash,
+        rec_stats.bar_non_bg,
+        commits_changed || scene_gen_changed,
+        post_status["commits"],
+        post_status["scene_generation"],
+        hide_after_stats.hash,
+        post_open_overlay.key(),
+        post_open_stats.hash,
+        final_stats.hash,
+        log_summary.hyprland_unset,
+        log_summary.hyprland_ipc_errors,
+        log_summary.hyprctl,
+        log_summary.dbus,
+        log_summary.pipewire,
+        log_summary.network,
+        log_summary.python3,
+        log_summary.inotifywait,
+        log_summary.theme_state,
+        log_summary.qt_abi,
+        started.elapsed().as_millis(),
+        socat_present = socat_present,
+    );
+    write_artifact("real-omarchy-shell", &summary);
+    copy_artifact_log("qs.out", &shell.out_path);
+    copy_artifact_log("qs.err", &shell.log_path);
 }
