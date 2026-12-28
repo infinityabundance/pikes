@@ -8,6 +8,8 @@
 //! state (`document.title`, bounded untrusted desktop metadata) and Chromium's
 //! console/stderr log are the application oracles; Pikes only observes them via
 //! standard inspect/control/capture and receives authorized target-bound input.
+//! A capture-driven form/menu scenario discovers control positions from
+//! successful captured pixels instead of blind scripted coordinates.
 //!
 //! Scope: software-headless presentation, one real unmodified Chromium
 //! process, fixed local file page, fixed 320x240 headless output. Explicitly
@@ -55,6 +57,14 @@ const KEY_V: u32 = 47;
 const KEY_DOWN: u32 = 108;
 const LOCK_COL: [u8; 4] = [0x12, 0x34, 0x56, 0xFF];
 const UNRELATED_COL: [u8; 4] = [0x20, 0x40, 0x60, 0xFF];
+
+// Fixture CSS control colors used by capture-driven observation; control
+// positions are discovered from captured pixels, never hardcoded.
+const CAPTURE_COLOR_TOLERANCE: u8 = 8;
+const CAPTURE_DARK_SUM_THRESHOLD: u32 = 120;
+const SUBMIT_COLOR: [u8; 3] = [0x33, 0x66, 0xcc];
+const CUSTOM_TOGGLE_COLOR: [u8; 3] = [0x66, 0x99, 0x33];
+const CUSTOM_BETA_COLOR: [u8; 3] = [0xcc, 0xcc, 0xcc];
 
 // Fixed page layout coordinates (viewport origin == window content origin).
 const INPUT_POINT: (u32, u32) = (80, 31);
@@ -500,6 +510,321 @@ fn wait_content_change(
         }
         thread::sleep(Duration::from_millis(20));
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PixelRect {
+    left: u32,
+    top: u32,
+    right: u32,
+    bottom: u32,
+}
+
+impl PixelRect {
+    fn width(self) -> u32 {
+        self.right - self.left + 1
+    }
+
+    fn height(self) -> u32 {
+        self.bottom - self.top + 1
+    }
+
+    fn area(self) -> u32 {
+        self.width().saturating_mul(self.height())
+    }
+
+    fn center(self) -> (u32, u32) {
+        ((self.left + self.right) / 2, (self.top + self.bottom) / 2)
+    }
+
+    fn describe(self) -> String {
+        format!(
+            "x={}..={} y={}..={} ({}x{})",
+            self.left,
+            self.right,
+            self.top,
+            self.bottom,
+            self.width(),
+            self.height()
+        )
+    }
+}
+
+struct CapturedPixels {
+    width: u32,
+    height: u32,
+    rgb: Vec<u8>,
+}
+
+impl CapturedPixels {
+    fn pixel(&self, x: u32, y: u32) -> [u8; 3] {
+        let index = ((y * self.width + x) as usize) * 3;
+        [self.rgb[index], self.rgb[index + 1], self.rgb[index + 2]]
+    }
+}
+
+fn capture_pixels(
+    sess: &SessionProc,
+    window_id: u64,
+    expected_layout: Option<u64>,
+) -> (CaptureReply, CapturedPixels) {
+    let reply = capture_app(sess, window_id, expected_layout);
+    let image = reply
+        .image
+        .as_ref()
+        .expect("successful capture must deliver an image descriptor");
+    let (width, height, rgb) = parse_ppm_p6(image).unwrap_or_else(|e| panic!("parse PPM: {e}"));
+    assert_eq!(
+        rgb.len(),
+        (width as usize) * (height as usize) * 3,
+        "captured RGB payload length"
+    );
+    (reply, CapturedPixels { width, height, rgb })
+}
+
+fn color_near(pixel: [u8; 3], target: [u8; 3], tolerance: u8) -> bool {
+    pixel[0].abs_diff(target[0]) <= tolerance
+        && pixel[1].abs_diff(target[1]) <= tolerance
+        && pixel[2].abs_diff(target[2]) <= tolerance
+}
+
+fn scan_pixels<F>(
+    pixels: &CapturedPixels,
+    region: (u32, u32, u32, u32),
+    matches: F,
+) -> Option<(PixelRect, usize)>
+where
+    F: Fn([u8; 3]) -> bool,
+{
+    let x_start = region.0.min(pixels.width);
+    let y_start = region.1.min(pixels.height);
+    let x_end = region.2.min(pixels.width);
+    let y_end = region.3.min(pixels.height);
+    let mut bbox: Option<PixelRect> = None;
+    let mut count = 0usize;
+    for y in y_start..y_end {
+        for x in x_start..x_end {
+            if matches(pixels.pixel(x, y)) {
+                count += 1;
+                let point = PixelRect {
+                    left: x,
+                    top: y,
+                    right: x,
+                    bottom: y,
+                };
+                bbox = Some(match bbox {
+                    None => point,
+                    Some(mut existing) => {
+                        existing.left = existing.left.min(x);
+                        existing.top = existing.top.min(y);
+                        existing.right = existing.right.max(x);
+                        existing.bottom = existing.bottom.max(y);
+                        existing
+                    }
+                });
+            }
+        }
+    }
+    bbox.map(|rect| (rect, count))
+}
+
+/// Locate the largest 4-connected component matching a solid control color.
+/// Antialiased glyph pixels from neighboring controls can accidentally fall
+/// within the per-channel tolerance, so isolated specks must not widen the
+/// detected control bounding box.
+fn find_solid_color(
+    pixels: &CapturedPixels,
+    target: [u8; 3],
+    tolerance: u8,
+    region: (u32, u32, u32, u32),
+) -> Option<(PixelRect, usize)> {
+    let x_start = region.0.min(pixels.width);
+    let y_start = region.1.min(pixels.height);
+    let x_end = region.2.min(pixels.width);
+    let y_end = region.3.min(pixels.height);
+    if x_start >= x_end || y_start >= y_end {
+        return None;
+    }
+    let region_w = (x_end - x_start) as usize;
+    let region_h = (y_end - y_start) as usize;
+    let mut matching = vec![false; region_w * region_h];
+    for y in y_start..y_end {
+        for x in x_start..x_end {
+            let index = (y - y_start) as usize * region_w + (x - x_start) as usize;
+            matching[index] = color_near(pixels.pixel(x, y), target, tolerance);
+        }
+    }
+    let mut visited = vec![false; region_w * region_h];
+    let mut best: Option<(PixelRect, usize)> = None;
+    let mut stack: Vec<(usize, usize)> = Vec::new();
+    for start_y in 0..region_h {
+        for start_x in 0..region_w {
+            let start_index = start_y * region_w + start_x;
+            if !matching[start_index] || visited[start_index] {
+                continue;
+            }
+            visited[start_index] = true;
+            stack.push((start_x, start_y));
+            let mut left = x_start + start_x as u32;
+            let mut right = left;
+            let mut top = y_start + start_y as u32;
+            let mut bottom = top;
+            let mut count = 0usize;
+            while let Some((cx, cy)) = stack.pop() {
+                count += 1;
+                let x = x_start + cx as u32;
+                let y = y_start + cy as u32;
+                left = left.min(x);
+                right = right.max(x);
+                top = top.min(y);
+                bottom = bottom.max(y);
+                if cx > 0 {
+                    let index = cy * region_w + cx - 1;
+                    if matching[index] && !visited[index] {
+                        visited[index] = true;
+                        stack.push((cx - 1, cy));
+                    }
+                }
+                if cx + 1 < region_w {
+                    let index = cy * region_w + cx + 1;
+                    if matching[index] && !visited[index] {
+                        visited[index] = true;
+                        stack.push((cx + 1, cy));
+                    }
+                }
+                if cy > 0 {
+                    let index = (cy - 1) * region_w + cx;
+                    if matching[index] && !visited[index] {
+                        visited[index] = true;
+                        stack.push((cx, cy - 1));
+                    }
+                }
+                if cy + 1 < region_h {
+                    let index = (cy + 1) * region_w + cx;
+                    if matching[index] && !visited[index] {
+                        visited[index] = true;
+                        stack.push((cx, cy + 1));
+                    }
+                }
+            }
+            if best.is_none_or(|(_, best_count)| count > best_count) {
+                best = Some((
+                    PixelRect {
+                        left,
+                        top,
+                        right,
+                        bottom,
+                    },
+                    count,
+                ));
+            }
+        }
+    }
+    best
+}
+
+fn detect_solid_color(
+    pixels: &CapturedPixels,
+    label: &str,
+    target: [u8; 3],
+    tolerance: u8,
+    region: (u32, u32, u32, u32),
+) -> (PixelRect, usize) {
+    find_solid_color(pixels, target, tolerance, region).unwrap_or_else(|| {
+        panic!(
+            "{label}: no pixels near rgb({},{},{}) ±{tolerance} in search region {:?} of {}x{} capture",
+            target[0], target[1], target[2], region, pixels.width, pixels.height
+        )
+    })
+}
+
+fn detect_dark_border(
+    pixels: &CapturedPixels,
+    label: &str,
+    region: (u32, u32, u32, u32),
+    dark_sum_threshold: u32,
+) -> (PixelRect, usize) {
+    scan_pixels(pixels, region, |pixel| {
+        u32::from(pixel[0]) + u32::from(pixel[1]) + u32::from(pixel[2]) < dark_sum_threshold
+    })
+    .unwrap_or_else(|| {
+        panic!(
+            "{label}: no dark pixels (r+g+b < {dark_sum_threshold}) in search region {:?} of {}x{} capture",
+            region, pixels.width, pixels.height
+        )
+    })
+}
+
+fn assert_detected_dims(
+    label: &str,
+    detection: (PixelRect, usize),
+    pixels: &CapturedPixels,
+    expected_width: (u32, u32),
+    expected_height: (u32, u32),
+) -> PixelRect {
+    let (rect, matches) = detection;
+    let width = rect.width();
+    let height = rect.height();
+    assert!(
+        (expected_width.0..=expected_width.1).contains(&width),
+        "{label}: detected bbox {} width {width} outside expected {}..={}; image={}x{} matches={matches}",
+        rect.describe(),
+        expected_width.0,
+        expected_width.1,
+        pixels.width,
+        pixels.height
+    );
+    assert!(
+        (expected_height.0..=expected_height.1).contains(&height),
+        "{label}: detected bbox {} height {height} outside expected {}..={}; image={}x{} matches={matches}",
+        rect.describe(),
+        expected_height.0,
+        expected_height.1,
+        pixels.width,
+        pixels.height
+    );
+    rect
+}
+
+fn assert_solid_density(
+    label: &str,
+    detection: (PixelRect, usize),
+    pixels: &CapturedPixels,
+    min_density_pct: u32,
+) {
+    let (rect, matches) = detection;
+    let density_pct = (matches as u64 * 100) / u64::from(rect.area().max(1));
+    assert!(
+        density_pct >= u64::from(min_density_pct),
+        "{label}: detected bbox {} solid-color density {density_pct}% below {min_density_pct}%; image={}x{} matches={matches}",
+        rect.describe(),
+        pixels.width,
+        pixels.height
+    );
+}
+
+fn rect_pixel_diff(a: &CapturedPixels, b: &CapturedPixels, rect: PixelRect) -> usize {
+    assert_eq!(
+        (a.width, a.height),
+        (b.width, b.height),
+        "pixel diff capture dimensions"
+    );
+    assert!(
+        rect.right < a.width && rect.bottom < a.height,
+        "pixel diff rect {} outside {}x{} capture",
+        rect.describe(),
+        a.width,
+        a.height
+    );
+    let mut diff = 0usize;
+    for y in rect.top..=rect.bottom {
+        for x in rect.left..=rect.right {
+            if a.pixel(x, y) != b.pixel(x, y) {
+                diff += 1;
+            }
+        }
+    }
+    diff
 }
 
 fn assert_capture_error_in(sess: &SessionProc, window_id: u64, codes: &[&str]) {
@@ -1297,6 +1622,278 @@ fn browser_court_matrix_summary() {
     );
     chromium.assert_alive("custom menu selection");
 
+    // --- Scenario 2b: capture-driven form + menu task ---
+    // Repeat the form/menu task using successful capture observation to find
+    // each control instead of blind scripted coordinates.
+    let (session, layout) = focus_chromium(&sess, window_id);
+    wait_quiet(&sess, "capture-driven focus quiet");
+    let (baseline_reply, baseline_pixels) = capture_pixels(&sess, window_id, Some(layout));
+    assert_eq!(
+        str_field(&baseline_reply.value, "freshness"),
+        "fresh_worker"
+    );
+    assert_eq!(
+        u64_field(&baseline_reply.value, "geometry_generation"),
+        layout
+    );
+    let baseline_content = u64_field(&baseline_reply.value, "content_generation");
+    let baseline_hash = str_field(&baseline_reply.value, "image_hash").to_string();
+
+    let input_search = (
+        0,
+        0,
+        baseline_pixels.width.min(280),
+        baseline_pixels.height.min(52),
+    );
+    let input_detected = detect_dark_border(
+        &baseline_pixels,
+        "capture-driven input border",
+        input_search,
+        CAPTURE_DARK_SUM_THRESHOLD,
+    );
+    assert!(
+        input_detected.1 >= 100,
+        "capture-driven input border: too few dark pixels {} in search region {:?}; image={}x{}",
+        input_detected.1,
+        input_search,
+        baseline_pixels.width,
+        baseline_pixels.height
+    );
+    let input_rect = assert_detected_dims(
+        "capture-driven input border",
+        input_detected,
+        &baseline_pixels,
+        (150, 260),
+        (20, 44),
+    );
+    let submit_detected = detect_solid_color(
+        &baseline_pixels,
+        "capture-driven submit button",
+        SUBMIT_COLOR,
+        CAPTURE_COLOR_TOLERANCE,
+        (0, 0, baseline_pixels.width, baseline_pixels.height),
+    );
+    let submit_rect = assert_detected_dims(
+        "capture-driven submit button",
+        submit_detected,
+        &baseline_pixels,
+        (70, 130),
+        (20, 44),
+    );
+    assert_solid_density(
+        "capture-driven submit button",
+        submit_detected,
+        &baseline_pixels,
+        50,
+    );
+    let input_center = input_rect.center();
+    let submit_center = submit_rect.center();
+
+    let click_input = click_at(&sess, window_id, &session, Some(layout), input_center);
+    assert_dispatched(&click_input, "pointer_click");
+    assert_eq!(u64_field(&click_input, "geometry_generation"), layout);
+    shortcut(&sess, window_id, &session, Some(layout), KEY_A);
+    let capture_sentinel = "CaptureDriven7";
+    send_text(&sess, window_id, &session, Some(layout), capture_sentinel);
+    wait_title_field(&sess, window_id, "name", capture_sentinel, ACT_T);
+    let deadline = Instant::now() + T;
+    let (typed_reply, _typed_pixels, input_diff) = loop {
+        let (reply, pixels) = capture_pixels(&sess, window_id, Some(layout));
+        let content = u64_field(&reply.value, "content_generation");
+        let hash = str_field(&reply.value, "image_hash");
+        let diff = rect_pixel_diff(&baseline_pixels, &pixels, input_rect);
+        if content != baseline_content && hash != baseline_hash && diff > 0 {
+            break (reply, pixels, diff);
+        }
+        if Instant::now() >= deadline {
+            panic!(
+                "timeout waiting for capture-driven input pixels to change; content {baseline_content}->{content} hash_changed={} input={} pixel_diff={diff} image={}x{}",
+                hash != baseline_hash,
+                input_rect.describe(),
+                pixels.width,
+                pixels.height
+            );
+        }
+        thread::sleep(Duration::from_millis(20));
+    };
+    assert!(
+        input_diff > 0,
+        "capture-driven input region did not change pixels"
+    );
+    assert_eq!(u64_field(&typed_reply.value, "geometry_generation"), layout);
+    let typed_content = u64_field(&typed_reply.value, "content_generation");
+    let typed_hash = str_field(&typed_reply.value, "image_hash").to_string();
+    chromium.assert_alive("capture-driven form typing");
+
+    let submit_click = click_at(&sess, window_id, &session, Some(layout), submit_center);
+    assert_dispatched(&submit_click, "pointer_click");
+    assert_eq!(u64_field(&submit_click, "geometry_generation"), layout);
+    wait_title_field(&sess, window_id, "submit", capture_sentinel, ACT_T);
+    let deadline = Instant::now() + T;
+    let (submitted_reply, _submitted_pixels) = loop {
+        let (reply, pixels) = capture_pixels(&sess, window_id, Some(layout));
+        let content = u64_field(&reply.value, "content_generation");
+        let hash = str_field(&reply.value, "image_hash");
+        if content != typed_content && hash != typed_hash {
+            break (reply, pixels);
+        }
+        if Instant::now() >= deadline {
+            panic!(
+                "timeout waiting for capture-driven submit capture change; content {typed_content}->{content} hash_changed={} image={}x{}",
+                hash != typed_hash,
+                pixels.width,
+                pixels.height
+            );
+        }
+        thread::sleep(Duration::from_millis(20));
+    };
+    assert_eq!(
+        u64_field(&submitted_reply.value, "geometry_generation"),
+        layout
+    );
+    let submitted_content = u64_field(&submitted_reply.value, "content_generation");
+    let submitted_hash = str_field(&submitted_reply.value, "image_hash").to_string();
+
+    let (menu_before_reply, menu_before_pixels) = capture_pixels(&sess, window_id, Some(layout));
+    let menu_before_content = u64_field(&menu_before_reply.value, "content_generation");
+    let menu_before_hash = str_field(&menu_before_reply.value, "image_hash").to_string();
+    let toggle_detected = detect_solid_color(
+        &menu_before_pixels,
+        "capture-driven custom toggle",
+        CUSTOM_TOGGLE_COLOR,
+        CAPTURE_COLOR_TOLERANCE,
+        (0, 0, menu_before_pixels.width, menu_before_pixels.height),
+    );
+    let toggle_rect = assert_detected_dims(
+        "capture-driven custom toggle",
+        toggle_detected,
+        &menu_before_pixels,
+        (60, 120),
+        (20, 44),
+    );
+    assert_solid_density(
+        "capture-driven custom toggle",
+        toggle_detected,
+        &menu_before_pixels,
+        50,
+    );
+    let toggle_center = toggle_rect.center();
+    let toggle_click = click_at(&sess, window_id, &session, Some(layout), toggle_center);
+    assert_dispatched(&toggle_click, "pointer_click");
+    assert_eq!(u64_field(&toggle_click, "geometry_generation"), layout);
+    let deadline = Instant::now() + T;
+    let (opened_reply, opened_pixels, beta_detected) = loop {
+        let (reply, pixels) = capture_pixels(&sess, window_id, Some(layout));
+        let content = u64_field(&reply.value, "content_generation");
+        let hash = str_field(&reply.value, "image_hash");
+        let region = (pixels.width / 2, 0, pixels.width, pixels.height);
+        let beta = find_solid_color(&pixels, CUSTOM_BETA_COLOR, CAPTURE_COLOR_TOLERANCE, region);
+        if content != menu_before_content && hash != menu_before_hash {
+            if let Some(detection) = beta {
+                if detection.1 >= 200 {
+                    break (reply, pixels, detection);
+                }
+            }
+        }
+        if Instant::now() >= deadline {
+            panic!(
+                "timeout waiting for capture-driven custom menu open; content {menu_before_content}->{content} hash_changed={} beta={beta:?} image={}x{}",
+                hash != menu_before_hash,
+                pixels.width,
+                pixels.height
+            );
+        }
+        thread::sleep(Duration::from_millis(20));
+    };
+    assert_eq!(
+        u64_field(&opened_reply.value, "geometry_generation"),
+        layout
+    );
+    let beta_rect = assert_detected_dims(
+        "capture-driven custom beta",
+        beta_detected,
+        &opened_pixels,
+        (60, 120),
+        (20, 44),
+    );
+    assert_solid_density(
+        "capture-driven custom beta",
+        beta_detected,
+        &opened_pixels,
+        50,
+    );
+    let beta_center = beta_rect.center();
+    let opened_content = u64_field(&opened_reply.value, "content_generation");
+    let opened_hash = str_field(&opened_reply.value, "image_hash").to_string();
+    assert_ne!(opened_content, submitted_content);
+    assert_ne!(opened_hash, submitted_hash);
+
+    let beta_click = click_at(&sess, window_id, &session, Some(layout), beta_center);
+    assert_dispatched(&beta_click, "pointer_click");
+    assert_eq!(u64_field(&beta_click, "geometry_generation"), layout);
+    wait_title_field(&sess, window_id, "custom", "Two", ACT_T);
+    let full_state = window_title(&sess, window_id);
+    if console_oracle_present {
+        assert!(
+            chromium.wait_console_state(&full_state, T),
+            "Chromium console oracle missing capture-driven state {full_state:?}; stderr_tail={}",
+            chromium.err_tail()
+        );
+    }
+    let deadline = Instant::now() + T;
+    let (closed_reply, closed_pixels, beta_remaining) = loop {
+        let (reply, pixels) = capture_pixels(&sess, window_id, Some(layout));
+        let content = u64_field(&reply.value, "content_generation");
+        let hash = str_field(&reply.value, "image_hash");
+        let region = (pixels.width / 2, 0, pixels.width, pixels.height);
+        let remaining =
+            find_solid_color(&pixels, CUSTOM_BETA_COLOR, CAPTURE_COLOR_TOLERANCE, region)
+                .map_or(0, |(_, count)| count);
+        if content != opened_content && hash != opened_hash && remaining < 64 {
+            break (reply, pixels, remaining);
+        }
+        if Instant::now() >= deadline {
+            panic!(
+                "timeout waiting for capture-driven custom menu close; content {opened_content}->{content} hash_changed={} beta_remaining={remaining} image={}x{}",
+                hash != opened_hash,
+                pixels.width,
+                pixels.height
+            );
+        }
+        thread::sleep(Duration::from_millis(20));
+    };
+    assert_eq!(
+        u64_field(&closed_reply.value, "geometry_generation"),
+        layout
+    );
+    assert_eq!(
+        (closed_pixels.width, closed_pixels.height),
+        (menu_before_pixels.width, menu_before_pixels.height)
+    );
+    assert!(
+        beta_remaining < 64,
+        "capture-driven custom menu still shows beta color pixels: {beta_remaining}"
+    );
+
+    chromium.assert_alive("capture-driven form and menu");
+    assert_eq!(sess.status()["keys_down"], "0");
+    assert_eq!(sess.status()["modifiers_active"], "0");
+    wait_quiet(&sess, "capture-driven form and menu done");
+    capture_app(&sess, window_id, Some(layout));
+    unrelated
+        .pump(Duration::from_millis(50))
+        .expect("pump unrelated after capture-driven task");
+    assert_eq!(unrelated.key_count(), unrel_keys_before);
+    assert_eq!(unrelated.pointer_buttons().len(), unrel_buttons_before);
+    assert_eq!(unrelated.pointer_enters().len(), unrel_enters_before);
+    let (capture_input_x, capture_input_y) = input_center;
+    let (capture_submit_x, capture_submit_y) = submit_center;
+    let (capture_toggle_x, capture_toggle_y) = toggle_center;
+    let (capture_beta_x, capture_beta_y) = beta_center;
+    println!(
+        "browser-court: capture_driven input=({capture_input_x},{capture_input_y}) submit=({capture_submit_x},{capture_submit_y}) toggle=({capture_toggle_x},{capture_toggle_y}) beta=({capture_beta_x},{capture_beta_y})"
+    );
+
     // --- Scenario 4: clipboard interoperability (Chromium <-> wl-clipboard) ---
     let (session, layout) = focus_chromium(&sess, window_id);
     let _ = click_at(&sess, window_id, &session, Some(layout), INPUT_POINT);
@@ -1597,6 +2194,7 @@ fn browser_court_matrix_summary() {
             lock_text,
             "NewWin",
             "AnimKey",
+            capture_sentinel,
             secret,
         ],
     );
@@ -1641,6 +2239,11 @@ fn browser_court_matrix_summary() {
          chromium_console_oracle={}\n\
          scenario_startup_map_geometry_capture=PASS\n\
          scenario_form_fill_submit=PASS\n\
+         scenario_capture_driven_form_menu=PASS\n\
+         capture_driven_input={capture_input_x},{capture_input_y}\n\
+         capture_driven_submit={capture_submit_x},{capture_submit_y}\n\
+         capture_driven_toggle={capture_toggle_x},{capture_toggle_y}\n\
+         capture_driven_beta={capture_beta_x},{capture_beta_y}\n\
          scenario_native_select={}\n\
          scenario_custom_menu_pointer=PASS\n\
          scenario_clipboard_interop=PASS\n\
@@ -1675,7 +2278,7 @@ fn browser_court_matrix_summary() {
         );
     }
     println!(
-        "browser-court: PASS backend=software-headless chromium={} app_id={} native_select={} firefox=NOT_RUN electron=NOT_RUN nested=NOT_RUN physical=NOT_RUN scenarios=9/9 elapsed_ms={}",
+        "browser-court: PASS backend=software-headless chromium={} app_id={} native_select={} firefox=NOT_RUN electron=NOT_RUN nested=NOT_RUN physical=NOT_RUN scenarios=10/10 elapsed_ms={}",
         chrome_version, app_id, native.status, elapsed_ms
     );
     chromium.terminate();
