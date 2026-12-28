@@ -98,6 +98,13 @@ impl SessionState {
         use std::fmt::Write as _;
         let mut out = String::new();
         let _ = writeln!(out, "v=1");
+        let _ = writeln!(out, "session_id={}", self.authority_session_id);
+        // Fixed single output advertised by the authority (`HEADLESS-1`,
+        // `wl_output` scale Integer(1)).
+        let _ = writeln!(out, "output_name=HEADLESS-1");
+        let _ = writeln!(out, "output_width={}", self.output_width());
+        let _ = writeln!(out, "output_height={}", self.output_height());
+        let _ = writeln!(out, "output_scale=1");
         let _ = writeln!(out, "wm={}", u8::from(self.config.wm_enabled));
         let current = self.wm.current_workspace();
         let _ = writeln!(out, "workspace={}", current + 1);
@@ -188,11 +195,20 @@ impl SessionState {
                     hex_encode(&app_id),
                     hex_encode(&title)
                 );
-                if out.len() + line.len() > MAX_OMARCHY_STATE_BYTES {
+                let meta_line = format!(
+                    "window_meta={}:{},{},{},{}\n",
+                    key.connection.0,
+                    key.surface,
+                    self.window_id_for(*key).unwrap_or(0),
+                    u8::from(self.wm.is_floating(*key)),
+                    u8::from(self.wm.is_fullscreen(*key))
+                );
+                if out.len() + line.len() + meta_line.len() > MAX_OMARCHY_STATE_BYTES {
                     truncated = true;
                     continue;
                 }
                 out.push_str(&line);
+                out.push_str(&meta_line);
                 emitted += 1;
             }
         }

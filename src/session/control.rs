@@ -6,6 +6,7 @@
 //! `hooks` module and are not compiled into production builds.
 
 use super::*;
+use crate::core::wm::Direction;
 
 pub(super) enum ControlDispatch {
     Reply(String),
@@ -13,6 +14,45 @@ pub(super) enum ControlDispatch {
 }
 
 impl SessionState {
+    fn wm_control_ready(&self) -> Option<&'static str> {
+        if !self.config.wm_enabled {
+            return Some("err wm disabled\n");
+        }
+        if self.core.lock_active() || self.lock_phase != SessionLockPhase::Unlocked {
+            return Some("err locked\n");
+        }
+        None
+    }
+
+    fn resolved_wm_window(&self, id: u64) -> Option<SurfaceKey> {
+        self.resolve_window_id(id)
+            .filter(|key| self.wm.contains(*key))
+    }
+
+    fn dispatch_window_command(
+        &mut self,
+        mut parts: std::str::SplitWhitespace<'_>,
+        usage: &'static str,
+        command: impl FnOnce(SurfaceKey) -> WmCommand,
+    ) -> Result<u64, &'static str> {
+        let value = parts.next();
+        let extra = parts.next();
+        let (Some(value), None) = (value, extra) else {
+            return Err(usage);
+        };
+        let Ok(id) = value.parse::<u64>() else {
+            return Err("err invalid window id\n");
+        };
+        if let Some(err) = self.wm_control_ready() {
+            return Err(err);
+        }
+        let Some(key) = self.resolved_wm_window(id) else {
+            return Err("err unknown window\n");
+        };
+        self.wm_handle_command(command(key));
+        Ok(id)
+    }
+
     pub(super) fn execute_control(
         &mut self,
         command: &str,
@@ -99,6 +139,98 @@ impl SessionState {
                 self.wm_handle_command(command);
                 format!("ok wm-focus {direction}\n")
             }
+            Some("omarchy-focus-window") => match self.dispatch_window_command(
+                parts,
+                "err usage: omarchy-focus-window WINDOW_ID\n",
+                WmCommand::FocusWindow,
+            ) {
+                Ok(id) => format!("ok wm-focus-window {id}\n"),
+                Err(err) => return ControlDispatch::Reply(err.to_string()),
+            },
+            Some("omarchy-focus-direction") => {
+                let direction = parts.next();
+                let extra = parts.next();
+                let (Some(label), None) = (direction, extra) else {
+                    return ControlDispatch::Reply(
+                        "err usage: omarchy-focus-direction left|right|up|down\n".to_string(),
+                    );
+                };
+                let Some(direction) = Direction::from_label(label) else {
+                    return ControlDispatch::Reply("err invalid focus direction\n".to_string());
+                };
+                if let Some(err) = self.wm_control_ready() {
+                    return ControlDispatch::Reply(err.to_string());
+                }
+                self.wm_handle_command(WmCommand::FocusDirection(direction));
+                format!("ok wm-focus-direction {}\n", direction.label())
+            }
+            Some("omarchy-move-window") => {
+                let id = parts.next();
+                let workspace = parts.next();
+                let mode = parts.next();
+                let extra = parts.next();
+                let (Some(id), Some(workspace), None) = (id, workspace, extra) else {
+                    return ControlDispatch::Reply(
+                        "err usage: omarchy-move-window WINDOW_ID WORKSPACE [follow|nofollow]\n"
+                            .to_string(),
+                    );
+                };
+                let Ok(id) = id.parse::<u64>() else {
+                    return ControlDispatch::Reply("err invalid window id\n".to_string());
+                };
+                let Ok(workspace) = workspace.parse::<usize>() else {
+                    return ControlDispatch::Reply("err invalid workspace\n".to_string());
+                };
+                if workspace == 0 || workspace > WORKSPACE_COUNT {
+                    return ControlDispatch::Reply("err workspace out of range\n".to_string());
+                }
+                let follow = match mode {
+                    None | Some("follow") => true,
+                    Some("nofollow") => false,
+                    Some(_) => {
+                        return ControlDispatch::Reply("err invalid follow mode\n".to_string())
+                    }
+                };
+                if let Some(err) = self.wm_control_ready() {
+                    return ControlDispatch::Reply(err.to_string());
+                }
+                let Some(key) = self.resolved_wm_window(id) else {
+                    return ControlDispatch::Reply("err unknown window\n".to_string());
+                };
+                self.wm_handle_command(WmCommand::MoveToWorkspace {
+                    window: Some(key),
+                    target: workspace - 1,
+                    follow,
+                });
+                format!(
+                    "ok wm-move-window {id} {workspace} {}\n",
+                    if follow { "follow" } else { "nofollow" }
+                )
+            }
+            Some("omarchy-close-window") => match self.dispatch_window_command(
+                parts,
+                "err usage: omarchy-close-window WINDOW_ID\n",
+                |key| WmCommand::Close(Some(key)),
+            ) {
+                Ok(id) => format!("ok wm-close-window {id}\n"),
+                Err(err) => return ControlDispatch::Reply(err.to_string()),
+            },
+            Some("omarchy-toggle-float") => match self.dispatch_window_command(
+                parts,
+                "err usage: omarchy-toggle-float WINDOW_ID\n",
+                |key| WmCommand::ToggleFloat(Some(key)),
+            ) {
+                Ok(id) => format!("ok wm-toggle-float {id}\n"),
+                Err(err) => return ControlDispatch::Reply(err.to_string()),
+            },
+            Some("omarchy-toggle-fullscreen") => match self.dispatch_window_command(
+                parts,
+                "err usage: omarchy-toggle-fullscreen WINDOW_ID\n",
+                |key| WmCommand::ToggleFullscreen(Some(key)),
+            ) {
+                Ok(id) => format!("ok wm-toggle-fullscreen {id}\n"),
+                Err(err) => return ControlDispatch::Reply(err.to_string()),
+            },
             Some("journal") => {
                 if parts.next().is_some() {
                     "err usage: journal\n".to_string()
