@@ -10,12 +10,13 @@ use std::fs::File;
 use std::io::{Read, Write};
 use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::fs::FileExt;
+use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
 use pikes::core::{OUTPUT_HEIGHT, OUTPUT_WIDTH};
 use rustix::event::{poll, PollFd, PollFlags, Timespec};
-use wayland_client::globals::{registry_queue_init, GlobalListContents};
+use wayland_client::globals::{registry_queue_init, GlobalList, GlobalListContents};
 use wayland_client::protocol::{
     wl_buffer, wl_callback, wl_compositor, wl_data_device, wl_data_device_manager, wl_data_offer,
     wl_data_source, wl_keyboard, wl_pointer, wl_region, wl_registry, wl_seat, wl_shm, wl_shm_pool,
@@ -35,6 +36,32 @@ use wayland_protocols::xdg::shell::client::{
     xdg_popup, xdg_positioner, xdg_surface, xdg_toplevel, xdg_wm_base,
 };
 use wayland_protocols_wlr::layer_shell::v1::client::{zwlr_layer_shell_v1, zwlr_layer_surface_v1};
+
+mod focus_grab_generated {
+    #![allow(dead_code, non_camel_case_types, unused_unsafe, unused_variables)]
+    #![allow(non_upper_case_globals, non_snake_case, unused_imports)]
+    #![allow(missing_docs, clippy::all)]
+
+    pub mod client {
+        use wayland_client;
+        use wayland_client::protocol::*;
+
+        pub mod __interfaces {
+            use wayland_client::backend as wayland_backend;
+            use wayland_client::protocol::__interfaces::*;
+
+            wayland_scanner::generate_interfaces!("protocols/hyprland/hyprland-focus-grab-v1.xml");
+        }
+        use self::__interfaces::*;
+
+        wayland_scanner::generate_client_code!("protocols/hyprland/hyprland-focus-grab-v1.xml");
+    }
+}
+
+use self::focus_grab_generated::client::hyprland_focus_grab_manager_v1::{
+    self, HyprlandFocusGrabManagerV1,
+};
+use self::focus_grab_generated::client::hyprland_focus_grab_v1::{self, HyprlandFocusGrabV1};
 
 pub fn pattern_pixels(tag: u8, width: u32, height: u32) -> Vec<u8> {
     let mut out = Vec::with_capacity((width as usize) * (height as usize) * 4);
@@ -279,6 +306,7 @@ pub struct SurfaceState {
     pub primary_source_sends: BTreeMap<usize, Vec<String>>,
     pub primary_source_cancelled: BTreeMap<usize, u32>,
     pub source_payloads: BTreeMap<(u8, usize, String), Vec<u8>>,
+    pub focus_grab_clears: BTreeMap<u32, usize>,
 }
 
 impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for SurfaceState {
@@ -464,6 +492,35 @@ impl Dispatch<zxdg_toplevel_decoration_v1::ZxdgToplevelDecorationV1, usize> for 
                 .or_default()
                 .push(value);
         }
+    }
+}
+
+impl Dispatch<HyprlandFocusGrabManagerV1, ()> for SurfaceState {
+    fn event(
+        _state: &mut Self,
+        _proxy: &HyprlandFocusGrabManagerV1,
+        _event: hyprland_focus_grab_manager_v1::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<HyprlandFocusGrabV1, ()> for SurfaceState {
+    fn event(
+        state: &mut Self,
+        proxy: &HyprlandFocusGrabV1,
+        event: hyprland_focus_grab_v1::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        let hyprland_focus_grab_v1::Event::Cleared = event;
+        *state
+            .focus_grab_clears
+            .entry(proxy.id().protocol_id())
+            .or_default() += 1;
     }
 }
 
@@ -761,9 +818,11 @@ struct ClientSurface {
 
 pub struct SurfaceClient {
     conn: Connection,
+    raw_socket: UnixStream,
     event_queue: EventQueue<SurfaceState>,
     state: SurfaceState,
     qh: QueueHandle<SurfaceState>,
+    globals: GlobalList,
     compositor: wl_compositor::WlCompositor,
     subcompositor: wl_subcompositor::WlSubcompositor,
     wm_base: xdg_wm_base::XdgWmBase,
@@ -788,12 +847,18 @@ pub struct SurfaceClient {
     extra_seat: Option<wl_seat::WlSeat>,
     _pointer: Option<wl_pointer::WlPointer>,
     _keyboard: Option<wl_keyboard::WlKeyboard>,
+    focus_grab_managers: Vec<HyprlandFocusGrabManagerV1>,
+    focus_grabs: BTreeMap<usize, HyprlandFocusGrabV1>,
+    focus_grab_ids: BTreeMap<usize, u32>,
 }
 
 impl SurfaceClient {
     pub fn connect(socket_path: &Path, with_seat: bool) -> Result<Self, String> {
         let stream = std::os::unix::net::UnixStream::connect(socket_path)
             .map_err(|e| format!("connect: {e}"))?;
+        let raw_socket = stream
+            .try_clone()
+            .map_err(|e| format!("clone socket: {e}"))?;
         let conn = Connection::from_socket(stream).map_err(|e| format!("from_socket: {e:?}"))?;
         let (globals, event_queue) =
             registry_queue_init::<SurfaceState>(&conn).map_err(|e| format!("globals: {e:?}"))?;
@@ -849,9 +914,11 @@ impl SurfaceClient {
         let pool = shm.create_pool(file.as_fd(), pool_size as i32, &qh, ());
         Ok(Self {
             conn,
+            raw_socket,
             event_queue,
             state: SurfaceState::default(),
             qh,
+            globals,
             compositor,
             subcompositor,
             wm_base,
@@ -876,10 +943,154 @@ impl SurfaceClient {
             extra_seat,
             _pointer: pointer,
             _keyboard: keyboard,
+            focus_grab_managers: Vec::new(),
+            focus_grabs: BTreeMap::new(),
+            focus_grab_ids: BTreeMap::new(),
         })
     }
 
-    fn flush(&self) -> Result<(), String> {
+    pub fn advertised_global_version(&self, interface: &str) -> Option<u32> {
+        self.globals.contents().with_list(|list| {
+            list.iter()
+                .find(|global| global.interface == interface)
+                .map(|global| global.version)
+        })
+    }
+
+    pub fn bind_focus_grab_manager(&mut self) -> Result<usize, String> {
+        let manager: HyprlandFocusGrabManagerV1 = self
+            .globals
+            .bind(&self.qh, 1..=1, ())
+            .map_err(|e| format!("bind hyprland focus grab manager: {e:?}"))?;
+        self.focus_grab_managers.push(manager);
+        self.flush()?;
+        Ok(self.focus_grab_managers.len() - 1)
+    }
+
+    pub fn create_focus_grab(&mut self, manager: usize, label: usize) -> Result<(), String> {
+        let manager = self
+            .focus_grab_managers
+            .get(manager)
+            .cloned()
+            .ok_or_else(|| format!("focus grab manager {manager} missing"))?;
+        let grab = manager.create_grab(&self.qh, ());
+        let id = grab.id().protocol_id();
+        self.focus_grabs.insert(label, grab);
+        self.focus_grab_ids.insert(label, id);
+        self.flush()
+    }
+
+    fn focus_grab_surface(&self, label: usize) -> Result<wl_surface::WlSurface, String> {
+        self.surfaces
+            .get(&label)
+            .map(|entry| entry.surface.clone())
+            .ok_or_else(|| format!("surface {label} missing"))
+    }
+
+    pub fn focus_grab_add_surface(&mut self, grab: usize, surface: usize) -> Result<(), String> {
+        let grab = self
+            .focus_grabs
+            .get(&grab)
+            .cloned()
+            .ok_or_else(|| format!("focus grab {grab} missing"))?;
+        let surface = self.focus_grab_surface(surface)?;
+        grab.add_surface(&surface);
+        self.flush()
+    }
+
+    pub fn send_foreign_add_surface_raw(
+        &self,
+        grab: usize,
+        foreign_surface_id: u32,
+    ) -> Result<(), String> {
+        let grab_id = *self
+            .focus_grab_ids
+            .get(&grab)
+            .ok_or_else(|| format!("focus grab {grab} id missing"))?;
+        let mut message = Vec::with_capacity(16);
+        message.extend_from_slice(&grab_id.to_ne_bytes());
+        message.extend_from_slice(&16u32.to_ne_bytes());
+        message.extend_from_slice(&0u32.to_ne_bytes());
+        message.extend_from_slice(&foreign_surface_id.to_ne_bytes());
+        (&self.raw_socket)
+            .write_all(&message)
+            .map_err(|e| format!("write raw add_surface: {e}"))
+    }
+
+    pub fn focus_grab_remove_surface(&mut self, grab: usize, surface: usize) -> Result<(), String> {
+        let grab = self
+            .focus_grabs
+            .get(&grab)
+            .cloned()
+            .ok_or_else(|| format!("focus grab {grab} missing"))?;
+        let surface = self.focus_grab_surface(surface)?;
+        grab.remove_surface(&surface);
+        self.flush()
+    }
+
+    pub fn focus_grab_commit(&mut self, grab: usize) -> Result<(), String> {
+        let grab = self
+            .focus_grabs
+            .get(&grab)
+            .cloned()
+            .ok_or_else(|| format!("focus grab {grab} missing"))?;
+        grab.commit();
+        self.flush()
+    }
+
+    pub fn destroy_focus_grab(&mut self, grab: usize) -> Result<(), String> {
+        let grab = self
+            .focus_grabs
+            .remove(&grab)
+            .ok_or_else(|| format!("focus grab {grab} missing"))?;
+        grab.destroy();
+        self.flush()
+    }
+
+    pub fn destroy_focus_grab_manager(&mut self, manager: usize) -> Result<(), String> {
+        let manager = self
+            .focus_grab_managers
+            .get(manager)
+            .cloned()
+            .ok_or_else(|| format!("focus grab manager {manager} missing"))?;
+        manager.destroy();
+        self.flush()
+    }
+
+    pub fn focus_grab_cleared(&self, grab: usize) -> usize {
+        self.focus_grab_ids
+            .get(&grab)
+            .and_then(|id| self.state.focus_grab_clears.get(id))
+            .copied()
+            .unwrap_or(0)
+    }
+
+    pub fn wait_focus_grab_cleared(
+        &mut self,
+        grab: usize,
+        count: usize,
+        timeout: Duration,
+    ) -> Result<(), String> {
+        let id = *self
+            .focus_grab_ids
+            .get(&grab)
+            .ok_or_else(|| format!("focus grab {grab} id missing"))?;
+        self.wait_until(
+            |state| state.focus_grab_clears.get(&id).copied().unwrap_or(0) >= count,
+            timeout,
+            &format!("focus grab {grab} cleared count {count}"),
+        )
+    }
+
+    pub fn roundtrip(&mut self) -> Result<(), String> {
+        self.conn.flush().map_err(|e| format!("flush: {e:?}"))?;
+        self.event_queue
+            .roundtrip(&mut self.state)
+            .map(|_| ())
+            .map_err(|e| format!("roundtrip: {e:?}"))
+    }
+
+    pub fn flush(&self) -> Result<(), String> {
         self.conn.flush().map_err(|e| format!("flush: {e:?}"))
     }
 

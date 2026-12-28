@@ -852,7 +852,11 @@ impl SessionState {
     /// Emit protocol events for a pure input-state delta and return the number
     /// of input protocol event calls enqueued to `target` (or all connections
     /// when `None`). Frame events are batching markers and are not counted.
-    fn apply_input_delta_for(&mut self, delta: InputDelta, target: Option<ConnectionId>) -> u64 {
+    pub(super) fn apply_input_delta_for(
+        &mut self,
+        delta: InputDelta,
+        target: Option<ConnectionId>,
+    ) -> u64 {
         let mut count = 0u64;
         let any_change = delta.keyboard_changed() || delta.pointer_changed();
         let focus_changed = delta.keyboard_leave.is_some()
@@ -1210,6 +1214,23 @@ impl SessionState {
     ) -> Result<(InputResult, u64), String> {
         let mut count = 0u64;
         if pressed && !self.input.lock_active() {
+            // An active Hyprland focus grab owns outside-whitelist clicks:
+            // clear it, emit `cleared`, bundle the focus delta and consume the
+            // press before xdg layer-popup dismissal/click-to-focus so the
+            // outside click cannot activate underlying surfaces. Inside a
+            // whitelisted surface the normal popup/click_focus path below runs.
+            if self.input.focus_grab_active() {
+                let inside_whitelist = self
+                    .input
+                    .pointer_focus()
+                    .is_some_and(|target| self.input.focus_grab_whitelist_contains(target));
+                if !inside_whitelist {
+                    let (was_active, events) = self.clear_active_focus_grab_for(target);
+                    if was_active {
+                        return Ok((InputResult::Consumed, events));
+                    }
+                }
+            }
             let mut dismissed = false;
             while let Some(grab_key) = self.hierarchy.topmost_grabbing_popup() {
                 let (px, py) = self.input.pointer_position();

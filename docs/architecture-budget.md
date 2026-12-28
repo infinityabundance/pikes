@@ -1329,7 +1329,9 @@ D56/D58/D59/D61/D62/D63/D64/D65/D66/D67/D68/D73/D82/D83/D84/D85/D86/D87/D88/D89/
 - **Non-claims:** `bar_pointer_click=NOT_RUN` (no deterministic synthetic
   pointer-coordinate proof); no `hyprctl` binary/commands; no
   `hyprland_toplevel_mapping_v1`/`hyprland_focus_grab_v1`/
-  `hyprland_global_shortcuts_v1` protocols (at D144; D146 later adds bounded
+  `hyprland_global_shortcuts_v1` protocols (at D144; D148 later adds
+    bounded `hyprland_toplevel_mapping_manager_v1` v1, D149 later adds bounded
+    `hyprland_focus_grab_manager_v1` v1; D146 later adds bounded
   authority `zwlr_foreign_toplevel_manager_v1` v3 with real-shell ActiveWindow
   court `omarchy-court-1798492589` PASS 4/0, bar middle-click `NOT_RUN`); no
   `startup-cover.sock` adapter;
@@ -1497,3 +1499,51 @@ D56/D58/D59/D61/D62/D63/D64/D65/D66/D67/D68/D73/D82/D83/D84/D85/D86/D87/D88/D89/
   0 failed / 43 ignored**; `budget-1798494087` PASS;
   `footprint-1798494136` `budget_verdict=yes`. See `docs/decisions.md` D148,
   `docs/evidence.md` D148 and `docs/contracts.md` §58.
+
+### D149 measured addition (bounded `hyprland_focus_grab_v1` v1 authority support)
+
+- **Scope:** new `src/session/focus_grab.rs` (521 SLOC; generated server
+  module from exact official `protocols/hyprland/hyprland-focus-grab-v1.xml`
+  using existing pinned `wayland-scanner = "=0.31.11"`) plus focused
+  whitelist/input work in `src/core/input.rs` (+101), pointer outside-click
+  handling in `src/session/wayland.rs` (+16), status counters in
+  `src/session/status.rs` (+8) and wiring in `src/session/mod.rs` (+14 SLOC,
+  raw 6,798 lines). No new crate or Cargo.lock package; no code moved or
+  excluded to game counters.
+- **SLOC (deliberate measured revision):** fresh bounded lab
+  `test-1798495356` / `budget-1798495076`: authority **40,677/41,200 SLOC**
+  in 45 files (was 40,017/44; +660; 523 headroom ~1.3%),
+  `src/session/mod.rs` raw lines **6,798/6,800**; renderer **1,936/1,980**,
+  nested presenter **1,214/1,225**, adapter Rust **3,466/3,550**, client
+  presentation **2,261/2,360** unchanged; complete deployment
+  **49,554/50,200 SLOC** = 40,677 + 1,936 + 1,214 + 3,466 + 2,261 (646
+  headroom ~1.3%). Deliberate measured ceiling revisions:
+  `SOURCE_TOTAL_SLOC_BUDGET` 40,500→41,200 and `DEPLOYMENT_SLOC_BUDGET`
+  49,500→50,200; all focused module ceilings unchanged.
+- **Footprint (within unchanged binary/RSS/deps ceilings):**
+  `footprint-1798495126` `budget_verdict=yes`: unstripped authority
+  **35,074,520/35,650,000 B**, stripped authority **4,002,392/4,100,000 B**,
+  deployment stripped **5,110,272/5,185,000 B**, Lua adapter **2,074,832/
+  2,500,000 B** and **615,176/1,048,576 B**, Hyprland adapter **1,708,896/
+  1,760,000 B** and **492,704/512,000 B**; ready RSS budget **4,716/6,144
+  KiB**, footprint baseline **4,632/6,144 KiB**, idle CPU 0/10,000,000 ns,
+  idle ctx 0/20, deps **64 normal / 70 all / 125 lock packages**.
+- **Validation:** `doctor-1798495324` PASS; `fmt-1798495327` PASS;
+  focused new `shell-1798495333` 8 passed/0 failed; focused real-shell
+  `shell-1798495336` 1/0; `clippy-1798495351` PASS; full
+  `test-1798495356` **503 passed / 0 failed / 44 ignored** (8 new default
+  tests; 43 prior ignored + 1 new ignored real-shell court);
+  `omarchy-court-1798495397` **5 passed / 0 failed** (container peak
+  210,391,040 B, oom 0; new focus-grab court reports `warn_hyprland_focus_grab=0`
+  in all three real-shell summaries and outside-click hash return);
+  `budget-1798495076` PASS; `footprint-1798495126` `budget_verdict=yes`.
+  See `docs/decisions.md` D149, `docs/evidence.md` D149 and
+  `docs/contracts.md` §59.
+- **Non-claims:** bounded authority subset; same-surface whitelist only; no
+  new status detail beyond active/grab counts; no
+  `hyprland_global_shortcuts_v1`, `ext-idle-notify-v1`, `hyprctl` binary/
+  commands, general Hyprland dispatch/Lua or other Hyprland-private
+  protocols; real-shell evidence covers the dock settings menu outside-click
+  path and worker recovery, not every PopupCard/menu/dock popup; no physical
+  GPU/DRM/input/seat/login; no full shell certification; software-headless
+  320x240 only.

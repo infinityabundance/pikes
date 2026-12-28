@@ -403,6 +403,10 @@ pub struct InputState {
     /// Active popup-grab keyboard focus: topmost mapped grabbing popup. Takes
     /// precedence over toplevel/layer keyboard focus until the grab ends.
     keyboard_grab: Option<SurfaceKey>,
+    /// Active Hyprland focus-grab committed whitelist. When present, keyboard
+    /// focus is restricted to a mapped whitelisted surface and pointer clicks
+    /// outside it clear the grab in the session layer. `None` is no grab.
+    focus_grab_whitelist: Option<Vec<SurfaceKey>>,
     /// Regular toplevel focus saved at lock activation and restored on unlock
     /// when that toplevel still exists.
     pre_lock_toplevel_focus: Option<SurfaceKey>,
@@ -444,6 +448,7 @@ impl InputState {
             hierarchy_surfaces: Vec::new(),
             grab_focus: None,
             keyboard_grab: None,
+            focus_grab_whitelist: None,
             pre_lock_toplevel_focus: None,
         }
     }
@@ -507,6 +512,7 @@ impl InputState {
             self.lock_active = true;
             self.grab_focus = None;
             self.keyboard_grab = None;
+            self.focus_grab_whitelist = None;
         } else {
             self.lock_active = false;
             self.lock_surfaces.clear();
@@ -924,12 +930,96 @@ impl InputState {
         Some(rect.to_surface_local(self.pointer_x, self.pointer_y))
     }
 
-    /// Effective keyboard focus: top/overlay exclusive layer surfaces always
-    /// win (topmost first); otherwise an authority-focused `on_demand` layer
-    /// surface; otherwise the regular toplevel focus.
+    /// True when a mapped whitelisted surface exists in the current input
+    /// state (layer surface, layer popup, hierarchy surface or toplevel).
+    fn focus_surface_mapped(&self, surface: SurfaceKey) -> bool {
+        self.layer_surfaces
+            .iter()
+            .any(|layer| layer.surface == surface)
+            || self
+                .layer_popups
+                .iter()
+                .any(|popup| popup.surface == surface)
+            || self
+                .hierarchy_surfaces
+                .iter()
+                .any(|(key, _)| *key == surface)
+            || self.toplevels.contains_key(&surface)
+    }
+
+    /// Deterministic stacking rank used when a newly active focus grab has no
+    /// whitelisted keyboard focus yet. Higher layer bands win; popups rank just
+    /// above their parent layer surface; hierarchy/toplevels sit between the
+    /// bottom and top layer bands. Ties keep committed whitelist order (the
+    /// caller iterates in order and only replaces on a strictly greater rank).
+    fn focus_grab_surface_rank(&self, surface: SurfaceKey) -> (u8, u64, u8, u64) {
+        if let Some(popup) = self
+            .layer_popups
+            .iter()
+            .find(|popup| popup.surface == surface)
+        {
+            return (
+                11 + popup.layer.as_u32() as u8 * 2,
+                popup.parent_order,
+                1,
+                popup.order,
+            );
+        }
+        if let Some(layer) = self
+            .layer_surfaces
+            .iter()
+            .find(|layer| layer.surface == surface)
+        {
+            return (10 + layer.layer.as_u32() as u8 * 2, layer.order, 0, 0);
+        }
+        if let Some(index) = self
+            .hierarchy_surfaces
+            .iter()
+            .position(|(key, _)| *key == surface)
+        {
+            return (13, index as u64, 0, 0);
+        }
+        if let Some(index) = self.toplevel_order.iter().position(|key| *key == surface) {
+            return (13, index as u64, 0, 0);
+        }
+        (0, 0, 0, 0)
+    }
+
+    /// Focus-grab keyboard target: existing keyboard focus if still whitelisted
+    /// and mapped, else the highest-stacking mapped whitelisted surface (ties by
+    /// committed whitelist order, so a Quickshell popup added first/above its
+    /// anchor bar wins). Returns `None` while all whitelisted surfaces are
+    /// unmapped, so keys never leak outside the whitelist.
+    fn focus_grab_keyboard_target(&self) -> Option<SurfaceKey> {
+        let whitelist = self.focus_grab_whitelist.as_ref()?;
+        if let Some(current) = self.keyboard_focus {
+            if whitelist.contains(&current) && self.focus_surface_mapped(current) {
+                return Some(current);
+            }
+        }
+        let mut best: Option<((u8, u64, u8, u64), SurfaceKey)> = None;
+        for surface in whitelist {
+            if !self.focus_surface_mapped(*surface) {
+                continue;
+            }
+            let rank = self.focus_grab_surface_rank(*surface);
+            if best.is_none_or(|(best_rank, _)| rank > best_rank) {
+                best = Some((rank, *surface));
+            }
+        }
+        best.map(|(_, surface)| surface)
+    }
+
+    /// Effective keyboard focus: lock surfaces win; an active Hyprland focus
+    /// grab restricts focus to its mapped whitelist; otherwise top/overlay
+    /// exclusive layer surfaces win (topmost first), then an authority-focused
+    /// `on_demand` layer surface, then the regular toplevel focus.
     fn effective_keyboard_focus(&self) -> Option<SurfaceKey> {
         if self.lock_active {
             return self.lock_surfaces.first().map(|lock| lock.surface);
+        }
+        if self.focus_grab_whitelist.is_some() {
+            return self.focus_grab_keyboard_target();
         }
         if let Some(grab) = self.keyboard_grab {
             return Some(grab);
@@ -951,14 +1041,53 @@ impl InputState {
         self.toplevel_keyboard_focus
     }
 
-    /// True when the effective keyboard focus is a layer-shell surface or a
-    /// grabbing layer-surface popup (so authority WM shortcuts must not consume
-    /// the surface's keys).
+    /// True when the effective keyboard focus is a layer-shell surface, a
+    /// grabbing layer-surface popup or an active focus-grab whitelist target
+    /// (so authority WM shortcuts must not consume the surface's keys).
     pub fn keyboard_focus_is_layer(&self) -> bool {
+        if self.focus_grab_whitelist.is_some() {
+            return true;
+        }
         self.keyboard_focus.is_some_and(|focus| {
             self.layer_surfaces.iter().any(|l| l.surface == focus)
                 || self.layer_popups.iter().any(|p| p.surface == focus)
         })
+    }
+
+    /// Replace the active Hyprland focus-grab committed whitelist. `Some` (even
+    /// empty) marks a focus grab active; the session clears active grabs while
+    /// locked so lock routing always wins. Recomputes keyboard focus and returns
+    /// the leave/enter delta.
+    pub fn sync_focus_grab_whitelist(&mut self, whitelist: Option<Vec<SurfaceKey>>) -> InputDelta {
+        let mut next = if self.lock_active { None } else { whitelist };
+        if let Some(list) = next.as_mut() {
+            let mut deduped = Vec::with_capacity(list.len().min(MAX_LAYERS));
+            for surface in list.iter().copied() {
+                if deduped.len() >= MAX_LAYERS {
+                    break;
+                }
+                if !deduped.contains(&surface) {
+                    deduped.push(surface);
+                }
+            }
+            *list = deduped;
+        }
+        self.focus_grab_whitelist = next;
+        let mut delta = InputDelta::default();
+        self.update_keyboard_focus(&mut delta);
+        delta
+    }
+
+    /// True while an active focus-grab whitelist is installed.
+    pub fn focus_grab_active(&self) -> bool {
+        self.focus_grab_whitelist.is_some()
+    }
+
+    /// True when `surface` is in the active focus-grab committed whitelist.
+    pub fn focus_grab_whitelist_contains(&self, surface: SurfaceKey) -> bool {
+        self.focus_grab_whitelist
+            .as_ref()
+            .is_some_and(|whitelist| whitelist.contains(&surface))
     }
 
     fn update_keyboard_focus(&mut self, delta: &mut InputDelta) {

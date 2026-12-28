@@ -7,6 +7,7 @@ mod agent_input;
 mod capture;
 mod control;
 mod control_plane;
+mod focus_grab;
 mod foreign_toplevel;
 #[cfg(feature = "lab-hooks")]
 mod hooks;
@@ -1084,6 +1085,7 @@ pub struct SessionState {
     pub(crate) positioners: std::collections::HashMap<ObjectId, crate::core::surface::Positioner>,
     pub(crate) decoration_records: std::collections::HashMap<ObjectId, DecorationRecord>,
     pub(crate) selection: selection::SelectionState,
+    pub(crate) focus_grab: focus_grab::FocusGrabState,
     pub(crate) foreign_toplevel: foreign_toplevel::ForeignToplevelState,
     pub(crate) hyprland_mapping: hyprland_mapping::HyprlandMappingState,
     pub(crate) hierarchy: surface::SurfaceHierarchy,
@@ -3132,6 +3134,7 @@ impl SessionState {
             self.forget_client_selection(connection);
             self.forget_foreign_toplevel_connection(connection);
             self.forget_hyprland_mapping_connection(connection);
+            self.forget_focus_grab_connection(connection);
             self.forget_client_input(connection);
             let keys: Vec<SurfaceKey> = self
                 .surfaces
@@ -3148,6 +3151,7 @@ impl SessionState {
 
     pub(crate) fn remove_surface_key(&mut self, key: SurfaceKey) {
         self.on_surface_forgotten(key);
+        self.forget_focus_grab_surface(key);
         let child_keys = if self.hierarchy.nodes.contains_key(&key) && !self.is_layer_key(key) {
             self.retire_hierarchy_nodes(key, true)
                 .into_iter()
@@ -3254,6 +3258,7 @@ impl SessionState {
     /// buffer. Configure serial monotonicity and the consumed-ack watermark are
     /// preserved across the unmap so old serials remain invalid.
     pub(crate) fn unmap_surface_key(&mut self, key: SurfaceKey) {
+        self.forget_focus_grab_surface(key);
         if let Some(node) = self.hierarchy.nodes.get_mut(&key) {
             node.mapped = false;
             node.buffer_size = None;
@@ -3326,6 +3331,7 @@ impl SessionState {
     /// wl_surface/xdg_surface identities are retired by their own destroy
     /// requests or client disconnect (`remove_surface_key`).
     pub(super) fn on_xdg_toplevel_destroy(&mut self, key: SurfaceKey) {
+        self.forget_focus_grab_surface(key);
         let child_keys = if self.hierarchy.nodes.contains_key(&key) {
             self.retire_hierarchy_nodes(key, true)
                 .into_iter()
@@ -3530,6 +3536,9 @@ impl SessionState {
         self.input.clear_serial_grants();
         let delta = self.input.set_lock_active(active);
         self.apply_input_delta(delta);
+        if active {
+            self.clear_active_focus_grab();
+        }
     }
 
     fn cancel_pending_target_for_lock(&mut self) {
@@ -4518,6 +4527,7 @@ impl SessionState {
     }
 
     fn drop_layer_key(&mut self, key: SurfaceKey) {
+        self.forget_focus_grab_surface(key);
         let retired = if self.hierarchy.nodes.contains_key(&key) {
             self.retire_hierarchy_nodes(key, true)
         } else {
@@ -4697,6 +4707,7 @@ impl SessionState {
             }
         }
         if unmapping {
+            self.forget_focus_grab_surface(key);
             // Null buffer unmaps the layer surface and resets it to its
             // post-get_layer_surface state while preserving protocol identity
             // and serial/acked watermark monotonicity.
@@ -5787,6 +5798,7 @@ pub fn run_session(mut config: SessionConfig) -> Result<(), String> {
     wayland::create_session_lock_global(&dh);
     foreign_toplevel::create_global(&dh);
     hyprland_mapping::create_global(&dh);
+    focus_grab::create_global(&dh);
     let output_manager_state = OutputManagerState::new_with_xdg_output::<SessionState>(&dh);
 
     let output = Output::new(
@@ -5847,6 +5859,7 @@ pub fn run_session(mut config: SessionConfig) -> Result<(), String> {
         positioners: std::collections::HashMap::new(),
         decoration_records: std::collections::HashMap::new(),
         selection: selection::SelectionState::default(),
+        focus_grab: focus_grab::FocusGrabState::default(),
         foreign_toplevel: foreign_toplevel::ForeignToplevelState::default(),
         hyprland_mapping: hyprland_mapping::HyprlandMappingState::default(),
         hierarchy: surface::SurfaceHierarchy::default(),
@@ -6140,6 +6153,7 @@ pub fn run_session(mut config: SessionConfig) -> Result<(), String> {
             state.service_input_source(Instant::now());
             state.adapter_service();
             state.sync_foreign_toplevels();
+            state.sync_focus_grab_state();
             if let Err(e) = display.flush_clients() {
                 state.set_last_error(format!("flush: {e}"));
             }
@@ -6375,6 +6389,7 @@ mod tests {
             positioners: std::collections::HashMap::new(),
             decoration_records: std::collections::HashMap::new(),
             selection: selection::SelectionState::default(),
+            focus_grab: focus_grab::FocusGrabState::default(),
             foreign_toplevel: foreign_toplevel::ForeignToplevelState::default(),
             hyprland_mapping: hyprland_mapping::HyprlandMappingState::default(),
             hierarchy: surface::SurfaceHierarchy::default(),

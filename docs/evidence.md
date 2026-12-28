@@ -10828,3 +10828,107 @@ no host devices, no Python). Artifacts are fresh under `lab/artifacts/`.
   general Hyprland dispatch/Lua or other Hyprland-private protocols; no
   physical GPU/DRM/input/seat/login; no full shell certification; lock does
   not gate metadata mapping.
+
+### D149 evidence — bounded `hyprland_focus_grab_v1` (v1) authority support and real-shell outside-click dismissal
+
+- **Scope/dependency:** new `protocols/hyprland/hyprland-focus-grab-v1.xml`
+  (exact official BSD-licensed Hyprland/Quickshell XML), new
+  `src/session/focus_grab.rs` (build-time server codegen via pinned
+  `wayland-scanner = "=0.31.11"`, global
+  `hyprland_focus_grab_manager_v1` v1), bounded focus-grab whitelist/keyboard
+  state and pointer ordering in `src/core/input.rs` and
+  `src/session/wayland.rs`, and small global/state/disconnect/prune wiring in
+  `src/session/mod.rs`. `src/session/status.rs` adds `focus_grab_active` and
+  `focus_grab_grabs`. No new crate or Cargo.lock package changes (125 lock
+  packages, 64 normal / 70 all deps unchanged).
+- **Semantics/bounds:** 16 managers global / 4 per connection; 32 grabs
+  global / 8 per connection / 4 per manager; 32 surfaces per grab
+  (`MAX_LAYERS`) over pending+committed lists. Over-capacity manager bind/grab
+  create and surface add fail closed with protocol error and no state growth;
+  manager destroy leaves existing grabs valid; disconnect drops all tracked
+  managers/grabs; wrong-client/dead/untracked surfaces are ignored/rejected.
+  Pending copies committed, duplicate adds/stable commits do not churn,
+  commit empty/non-empty drives activation/deactivation, another active grab is
+  cleared first with `cleared`, surface destruction/unmap removes from both
+  lists (active empty clears/emits; remaining mapped surface takes keyboard),
+  grab destroy deactivates without sending `cleared` to the destroyed object,
+  and lock clears active grabs and blocks activation while locked. The
+  authority owns grab state across worker epochs and runs one cheap per-loop
+  sync/prune before flush; no extra thread/timer.
+- **Input semantics:** keyboard focus precedence is lock > active focus-grab
+  target > existing keyboard grab/layer/toplevel; target is existing keyboard
+  focus when still whitelisted+mapped else highest-stacking mapped whitelisted
+  surface with committed-order ties (all-unmapped -> no focus, no leak). WM
+  shortcuts are gated off while a grab is active. Outside-whitelist pointer
+  button press clears the grab, emits `cleared`, applies focus delta, bumps
+  state and consumes the press before xdg popup dismissal/click-to-focus;
+  inside-whitelist clicks deliver normally; pointer motion never clears; agent
+  target-bound pointer input shares the path and consumes outside clicks.
+- **Default tests:** `tests/hyprland_focus_grab.rs` (real `wayland-client` +
+  generated client code from the same XML, 8 tests) PASS
+  (`shell-1798495333` 8/0, 0.62 s): global v1; active grab/keyboard routing;
+  inside click delivery, outside motion no-clear and outside click consumed
+  with no underlying button + focus restore; pending/commit/duplicates/empty
+  commit/unmap/layer and wl_surface destroy/grab destroy; shortcuts and lock
+  clearing/no locked activation/fresh post-unlock commit; two-client
+  single-active and disconnect isolation; worker SIGKILL preservation;
+  manager destroy keeps active grab and rebind slot; per-manager 4 /
+  per-connection 8 / global 32 grab and 32-surface overflow fail closed;
+  manager 4/conn + 16/global overflow; raw foreign surface id rejected and
+  isolated; agent target-bound outside click consumed. `tests/common/surface.rs`
+  adds the focus-grab client fixture and raw injection helper.
+- **Real-shell evidence:** `tests/omarchy_court.rs` tracks
+  `warn_hyprland_focus_grab` and asserts 0 in the Hyprland IPC,
+  ToplevelManager and new court summaries. New ignored court
+  `unmodified_omarchy_shell_focus_grab_dock_menu_outside_click` opens the real
+  unmodified shell dock settings menu via synthetic right click at `(160,213)`
+  on dock `1:8` (`0,33,320,207`), then clicks background `(160,29)`
+  (`pointer_focus=1:6`) and proves the menu closes via real
+  `HyprlandFocusGrab` `cleared` without shell hide IPC. Focused
+  `shell-1798495336` PASS 1/0 (10.88 s, container peak 342,343,680 B, oom 0):
+  `focus_grab_active_on_open=1 focus_grab_grabs_on_open=1`,
+  `baseline_output_hash=0xed63ca3726cfb304`, `open_output_hash=0xef0061114b115259`,
+  `open_diff_pixels=18269`, outside press `ok synthetic-pointer-button consumed`,
+  `focus_grab_active_after_outside=0`, `closed_output_hash=0xed63ca3726cfb304`
+  (`closed_diff_pixels=0`), reopen matches open, worker SIGKILL epoch 1→2
+  recovery active/hash matches reopen, post-recovery outside press consumed
+  and final output baseline, `warn_hyprland_focus_grab=0`. Full
+  `omarchy-court-1798495397` PASS **5 passed / 0 failed** (software-headless
+  320x240, container peak 210,391,040 B, oom 0, 51.73 s): dock key `1:8`,
+  baseline `0xaddb42e1e641ed7b`, open `0x4d9b02bcb083480a` diff 18269, closed
+  baseline diff 0, reopen matches open, recovery epoch 2 active/hash matches
+  reopen, final baseline, and all three real-shell log summaries record
+  `warn_hyprland_focus_grab=0` (existing expected warnings remain:
+  `hyprctl=7/8/6`, global-shortcut=46 in Hyprland IPC court, DBus=8,
+  PipeWire=1, network=1, python3=25, inotifywait=1, theme-state=1, Qt ABI=1).
+- **Budget/footprint (deliberate measured revision):** `test-1798495356`
+  **503 passed / 0 failed / 44 ignored** (495 prior + 8 new default tests;
+  ignored 43 prior + 1 new ignored real-shell court); `budget-1798495076`
+  PASS and `footprint-1798495126` `budget_verdict=yes`: authority
+  **40,677/41,200 SLOC** in 45 files (was 40,017/44; +660; focus_grab 521,
+  input +101, wayland +16, status +8, mod +14), `src/session/mod.rs` raw
+  **6,798/6,800**, deployment **49,554/50,200 SLOC** (+660), renderer
+  1,936/1,980, nested 1,214/1,225, adapter 3,466/3,550, client presentation
+  2,261/2,360. Deliberate ceilings revised `SOURCE_TOTAL_SLOC_BUDGET`
+  40,500→41,200 and `DEPLOYMENT_SLOC_BUDGET` 49,500→50,200 (~1.3% headroom);
+  no code moved/excluded. Binary/RSS/deps unchanged ceilings: unstripped
+  authority **35,074,520/35,650,000 B**, stripped **4,002,392/4,100,000 B**,
+  deployment stripped **5,110,272/5,185,000 B**, Lua adapter
+  **2,074,832/2,500,000 B** and **615,176/1,048,576 B**, Hyprland adapter
+  **1,708,896/1,760,000 B** and **492,704/512,000 B**, ready RSS budget
+  **4,716/6,144 KiB**, footprint baseline **4,632/6,144 KiB**, idle CPU
+  0 ns/ctx 0, deps 64 normal/70 all/125 lock.
+- **Validation artifacts:** `doctor-1798495324` PASS; `fmt-1798495327` PASS;
+  focused new `shell-1798495333` 8/0; focused real-shell `shell-1798495336`
+  1/0; `clippy-1798495351` PASS; full `test-1798495356` 503/0/44; full
+  `omarchy-court-1798495397` 5/0; `budget-1798495076` PASS;
+  `footprint-1798495126` `budget_verdict=yes`. See `docs/decisions.md` D149,
+  `docs/contracts.md` §59 and `docs/architecture-budget.md` D149.
+- **Non-claims:** bounded authority subset; same-surface whitelist only; no
+  new status listing beyond active/grab counts; no
+  `hyprland_global_shortcuts_v1`, `ext-idle-notify-v1`, `hyprctl` binary/
+  commands, general Hyprland dispatch/Lua or other Hyprland-private
+  protocols; real-shell evidence covers the dock settings menu outside-click
+  path and worker recovery, not every PopupCard/menu/dock popup workflow; no
+  physical GPU/DRM/input/seat/login; no full shell certification; software-
+  headless 320x240 only.

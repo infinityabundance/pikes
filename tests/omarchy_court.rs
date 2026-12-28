@@ -2885,6 +2885,7 @@ struct ShellLogSummary {
     hyprland_unset: usize,
     hyprland_ipc_errors: usize,
     hyprland_toplevel_mapping: usize,
+    hyprland_focus_grab: usize,
     hyprctl: usize,
     dbus: usize,
     pipewire: usize,
@@ -2928,6 +2929,10 @@ fn real_shell_log_summary(shell: &AppProc, what: &str) -> ShellLogSummary {
         hyprland_toplevel_mapping: log_line_count(
             &log,
             &["compositor does not support hyprland-toplevel-mapping-v1"],
+        ),
+        hyprland_focus_grab: log_line_count(
+            &log,
+            &["compositor does not support the hyprland_focus_grab_v1"],
         ),
         hyprctl: log_line_count(&log, &["hyprctl"]),
         dbus: log_line_count(&log, &["dbus"]),
@@ -5452,6 +5457,10 @@ fn unmodified_omarchy_shell_consumes_external_hyprland_ipc_adapter() {
         log_summary.hyprland_toplevel_mapping, 0,
         "Quickshell must not warn that hyprland-toplevel-mapping-v1 is unsupported; log={full_log}"
     );
+    assert_eq!(
+        log_summary.hyprland_focus_grab, 0,
+        "Quickshell must not warn that hyprland_focus_grab_v1 is unsupported; log={full_log}"
+    );
     let global_shortcut = log_line_count(&full_log, &["globalshortcut", "global shortcut"]);
     assert!(
         log_summary.hyprctl > 0,
@@ -5542,13 +5551,13 @@ fn unmodified_omarchy_shell_consumes_external_hyprland_ipc_adapter() {
          recovery_detect_us={detect_us} recovery_recover_us={recover_us}\n\
          post_recovery_adapter_requests=ok post_recovery_ping=ok post_recovery_menu_hide=ok post_recovery_workspace_2_dispatch=ok\n\
          post_recovery_workspace_2_bar_band_hash={:#018x} post_recovery_reopen_menu=ok post_recovery_hide_menu=ok\n\
-         shell_log_clean=true warn_hyprland_instance_signature_unset={} warn_hyprland_ipc_errors={} warn_hyprland_toplevel_mapping={} missing_socket_warning=0\n\
+         shell_log_clean=true warn_hyprland_instance_signature_unset={} warn_hyprland_ipc_errors={} warn_hyprland_toplevel_mapping={} warn_hyprland_focus_grab={} missing_socket_warning=0\n\
          warn_hyprctl_missing={} warn_global_shortcut_protocol={global_shortcut} warn_dbus_unavailable={} warn_pipewire_unavailable={} warn_network_unavailable={} warn_python3_missing={} warn_inotifywait_missing={} warn_theme_state_missing={} warn_qt_abi_mismatch={}\n\
          events_seen={}\n\
          bar_pointer_click=NOT_RUN (no deterministic pointer click coordinate proof in this court; real shell consumed adapter dispatch and rendered bar changes)\n\
          session_lock_with_real_shell=PASS (LockFixtureClient locked the real shell session; adapter reads answered, dispatch returned err locked, state stayed unchanged; unlock restored the shell scene; shell and adapter PIDs unchanged)\n\
          non_claim_hyprctl=no hyprctl binary in pinned primary image; hyprctl commands are not implemented or exercised\n\
-         non_claim_protocols=no global-shortcut/focus-grab protocols in Pikes; hyprland-toplevel-mapping-v1 warning asserted 0; other expected Quickshell warnings remain\n\
+         non_claim_protocols=no hyprland_global_shortcuts_v1 in Pikes; bounded hyprland_focus_grab_v1 implemented; hyprland-toplevel-mapping-v1 warning asserted 0; other expected Quickshell warnings remain\n\
          non_claim_startup_cover=adapter serves only .socket.sock/.socket2.sock; shell startup-cover.sock is absent and the shell logs its bounded QLocalSocket ServerNotFoundError retries\n\
          non_claim_services=no DBus/PipeWire/NetworkManager/UPower/PAM/polkit/network/audio/tray functionality in minimal lab container; no python collectors; no physical GPU/DRM/input/seat/login; software-headless only\n\
          non_claim_menu=menu overlay layer/scene/output observed; full menu item functionality not exercised\n\
@@ -5581,6 +5590,7 @@ fn unmodified_omarchy_shell_consumes_external_hyprland_ipc_adapter() {
         log_summary.hyprland_unset,
         log_summary.hyprland_ipc_errors,
         log_summary.hyprland_toplevel_mapping,
+        log_summary.hyprland_focus_grab,
         log_summary.hyprctl,
         log_summary.dbus,
         log_summary.pipewire,
@@ -6396,6 +6406,10 @@ fn unmodified_omarchy_shell_toplevel_manager_tracks_active_window() {
         log_summary.hyprland_toplevel_mapping, 0,
         "Quickshell must not warn that hyprland-toplevel-mapping-v1 is unsupported; log={full_log}"
     );
+    assert_eq!(
+        log_summary.hyprland_focus_grab, 0,
+        "Quickshell must not warn that hyprland_focus_grab_v1 is unsupported; log={full_log}"
+    );
     let foreign_toplevel_warnings = log_line_count(
         &full_log,
         &[
@@ -6466,10 +6480,10 @@ fn unmodified_omarchy_shell_toplevel_manager_tracks_active_window() {
          recovery_widget_item_width={} recovery_widget_matches_pre_geometry=true recovery_window_a_present=true recovery_stale_close_count=0\n\
          final_widget_hidden_geometry={final_hidden:?}\n\
          final_output_hash={:#018x} final_bar_band_hash={:#018x} final_bar_matches_baseline=true\n\
-         shell_log_clean=true warn_hyprland_instance_signature_unset={} warn_hyprland_ipc_errors={} warn_hyprland_toplevel_mapping={} warn_foreign_toplevel_toplevelmanager={foreign_toplevel_warnings}\n\
+         shell_log_clean=true warn_hyprland_instance_signature_unset={} warn_hyprland_ipc_errors={} warn_hyprland_toplevel_mapping={} warn_hyprland_focus_grab={} warn_foreign_toplevel_toplevelmanager={foreign_toplevel_warnings}\n\
          warn_hyprctl_missing={} warn_dbus_unavailable={} warn_pipewire_unavailable={} warn_network_unavailable={} warn_python3_missing={} warn_inotifywait_missing={} warn_theme_state_missing={} warn_qt_abi_mismatch={}\n\
          toplevel_manager_binding_proof=omarchy.active-window widget enabled via real shell IPC tracked title/app_id/active focus/close/hide through Quickshell ToplevelManager; no internal protocol logs claimed\n\
-         non_claim_protocols=no global-shortcut/focus-grab; hyprland-toplevel-mapping-v1 warning asserted 0; no full shell certification; only software-headless 320x240\n\
+         non_claim_protocols=no hyprland_global_shortcuts_v1; bounded hyprland_focus_grab_v1 implemented; hyprland-toplevel-mapping-v1 warning asserted 0; no full shell certification; only software-headless 320x240\n\
          non_claim_services=no DBus/PipeWire/NetworkManager/UPower/PAM/polkit/network/audio/tray; no python collectors; no physical GPU/DRM/input/seat/login; no hyprctl\n\
          non_claim_menu=menu not exercised in this focused ToplevelManager court\n\
          shell_descendant_count={descendant_count} shell_children_reaped=true shell_gone=true adapter_gone=true session_quit=true\n\
@@ -6526,6 +6540,7 @@ fn unmodified_omarchy_shell_toplevel_manager_tracks_active_window() {
         log_summary.hyprland_unset,
         log_summary.hyprland_ipc_errors,
         log_summary.hyprland_toplevel_mapping,
+        log_summary.hyprland_focus_grab,
         log_summary.hyprctl,
         log_summary.dbus,
         log_summary.pipewire,
@@ -6541,4 +6556,337 @@ fn unmodified_omarchy_shell_toplevel_manager_tracks_active_window() {
     copy_artifact_log("toplevel-qs.err", &shell.log_path);
     copy_artifact_log("toplevel-adapter.log", &adapter.log_path);
     copy_artifact_log("toplevel-adapter.err", &adapter.proc.out_path);
+}
+
+// ---------------------------------------------------------------------------
+// Unmodified Omarchy shell Hyprland focus-grab popup outside-click court
+// ---------------------------------------------------------------------------
+
+#[ignore = "run via ./lab/run omarchy-court (requires quickshell 0.3.2, the pinned unmodified Omarchy shell tree and the pikes-compat-hypr binary in the lab image)"]
+#[test]
+fn unmodified_omarchy_shell_focus_grab_dock_menu_outside_click() {
+    let started = Instant::now();
+    let quickshell_version = quickshell_version_string();
+    assert!(
+        Path::new(REAL_SHELL_QML).exists(),
+        "pinned unmodified Omarchy shell QML missing: {REAL_SHELL_QML}"
+    );
+    let theme_path = Path::new(THEME_PATH);
+    assert!(
+        theme_path.exists(),
+        "pinned Omarchy theme file missing: {THEME_PATH}"
+    );
+    let empty = expected_empty_output();
+
+    let mut sess = SessionProc::launch_wm_with_theme(theme_path);
+    sess.wait_epoch_running(1, T);
+    let mut adapter = HyprAdapterProc::spawn(&sess, HYPR_SIGNATURE);
+    let adapter_pid = adapter.proc.pid;
+    assert_eq!(adapter.request("j/status"), HYPR_STATUS_JSON);
+
+    let (mut shell, _ctx) = spawn_real_omarchy_shell_with_signature(&sess, Some(HYPR_SIGNATURE));
+    let (initial_status, initial_layout) =
+        wait_real_shell_base_hypr(&sess, &mut shell, 5, STEP_BOUND);
+    shell.assert_alive("initial unmodified Omarchy shell for focus-grab court");
+    let shell_pid = shell.pid;
+    let base_layer_count = initial_layout.len();
+    assert_eq!(base_layer_count, 5);
+    assert_eq!(
+        parse_usable_area(&initial_status).unwrap(),
+        REAL_SHELL_USABLE_AREA
+    );
+    let base_info = assert_base_layers_with_ipc(&initial_layout, "focus-grab shell base");
+    let dock = base_info.dock.clone();
+    let dock_key = dock.key();
+    // Empty workspace dock: only the apps slot is centered in the dock body
+    // (slot = 48px + 3px gap, iconInset 6, iconSize 36 at fontScale 1).
+    let click_x = dock.x + (dock.width as i32) / 2;
+    let click_y = dock.y + dock.height as i32 - (48 + 3) + 24;
+    let outside_x = dock.x + (dock.width as i32) / 2;
+    let outside_y = dock.y - 4;
+
+    align_away_from_minute_rollover();
+    let (_, baseline_pixels) = wait_stable_output_with_header(
+        &sess,
+        1,
+        STEP_BOUND,
+        |pixels| render_with_bar_ok(pixels, &empty),
+        "baseline real-shell render for focus grab",
+    );
+    let baseline_stats = real_shell_pixel_stats(&baseline_pixels);
+    assert_real_shell_render(
+        &baseline_pixels,
+        &empty,
+        &baseline_stats,
+        true,
+        "baseline focus-grab shell render",
+    );
+    assert_eq!(sess.status()["focus_grab_active"], "0");
+
+    // Right-click the dock apps slot: DockWindow opens its settings menu and
+    // the unmodified shell activates HyprlandFocusGrab on the dock surface.
+    ctl_ok(
+        &sess,
+        &format!("synthetic-pointer-move {click_x} {click_y}"),
+    );
+    sess.wait_status(
+        |s| s.get("pointer_focus").is_some_and(|v| *v == dock_key),
+        T,
+        "dock pointer focus before opening menu",
+    );
+    let open_press = ctl_ok(&sess, "synthetic-pointer-button 273 pressed");
+    assert!(
+        !open_press.contains("consumed"),
+        "dock right click must reach the shell: {open_press}"
+    );
+    ctl_ok(&sess, "synthetic-pointer-button 273 released");
+    sess.wait_status(
+        |s| s.get("focus_grab_active").is_some_and(|v| v == "1"),
+        T,
+        "real shell focus grab active after dock menu opens",
+    );
+    let open_status = sess.status();
+    let open_grabs = open_status["focus_grab_grabs"].clone();
+    let (_, open_pixels) = wait_stable_output_with_header(
+        &sess,
+        1,
+        STEP_BOUND,
+        |pixels| {
+            let stats = real_shell_pixel_stats(pixels);
+            stats.hash != baseline_stats.hash && render_with_bar_ok(pixels, &empty)
+        },
+        "dock menu open output change",
+    );
+    let open_stats = real_shell_pixel_stats(&open_pixels);
+    assert_ne!(open_stats.hash, baseline_stats.hash);
+    let open_diff_pixels = baseline_pixels
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(open_pixels.as_chunks::<4>().0.iter())
+        .filter(|(a, b)| a != b)
+        .count();
+    assert!(open_diff_pixels > 0, "dock menu must change output pixels");
+    shell.assert_alive("dock menu open");
+
+    // Synthetic left click outside the whitelisted dock surface on the
+    // background strip clears the real shell's HyprlandFocusGrab; the shell
+    // receives `cleared`, closes the menu via QML onCleared, and the output
+    // returns byte-exact to baseline without any shell hide IPC.
+    ctl_ok(
+        &sess,
+        &format!("synthetic-pointer-move {outside_x} {outside_y}"),
+    );
+    let outside_status = sess.status();
+    let outside_pointer_focus = outside_status["pointer_focus"].clone();
+    assert_ne!(
+        outside_pointer_focus, dock_key,
+        "outside click must not target the whitelisted dock surface"
+    );
+    let outside_press = ctl_ok(&sess, "synthetic-pointer-button 272 pressed");
+    assert!(
+        outside_press.contains("consumed"),
+        "outside focus-grab click must be consumed: {outside_press}"
+    );
+    ctl_ok(&sess, "synthetic-pointer-button 272 released");
+    sess.wait_status(
+        |s| s.get("focus_grab_active").is_some_and(|v| v == "0"),
+        T,
+        "focus grab cleared by outside click",
+    );
+    let (_, closed_pixels) = wait_stable_output_with_header(
+        &sess,
+        1,
+        STEP_BOUND,
+        |pixels| pixels == baseline_pixels.as_slice(),
+        "dock menu closed output returns baseline",
+    );
+    assert_eq!(closed_pixels, baseline_pixels);
+    let closed_stats = real_shell_pixel_stats(&closed_pixels);
+    assert_eq!(closed_stats.hash, baseline_stats.hash);
+    shell.assert_alive("dock menu closed by outside click");
+
+    // Reopen through the same real dock menu and then SIGKILL the presentation
+    // worker while the popup/grab is active; authority-owned grab state must
+    // survive recovery and the outside click must still dismiss the popup.
+    ctl_ok(
+        &sess,
+        &format!("synthetic-pointer-move {click_x} {click_y}"),
+    );
+    sess.wait_status(
+        |s| s.get("pointer_focus").is_some_and(|v| *v == dock_key),
+        T,
+        "dock pointer focus before reopening menu",
+    );
+    ctl_ok(&sess, "synthetic-pointer-button 273 pressed");
+    ctl_ok(&sess, "synthetic-pointer-button 273 released");
+    sess.wait_status(
+        |s| s.get("focus_grab_active").is_some_and(|v| v == "1"),
+        T,
+        "real shell focus grab active after reopen",
+    );
+    let (_, reopen_pixels) = wait_stable_output_with_header(
+        &sess,
+        1,
+        STEP_BOUND,
+        |pixels| {
+            let stats = real_shell_pixel_stats(pixels);
+            stats.hash != baseline_stats.hash && render_with_bar_ok(pixels, &empty)
+        },
+        "dock menu reopen output change",
+    );
+    let reopen_stats = real_shell_pixel_stats(&reopen_pixels);
+    let pre_kill_epoch = sess.epoch();
+    let pre_kill_worker = sess.worker_pid();
+    sess.kill_worker(Signal::KILL);
+    sess.wait_epoch_running(pre_kill_epoch + 1, T);
+    sess.wait_status(
+        |s| s.get("focus_grab_active").is_some_and(|v| v == "1"),
+        T,
+        "grab active after worker recovery",
+    );
+    let (recovered_hdr, recovered_pixels) = wait_stable_output_with_header(
+        &sess,
+        pre_kill_epoch + 1,
+        STEP_BOUND,
+        |pixels| {
+            let stats = real_shell_pixel_stats(pixels);
+            stats.hash != baseline_stats.hash && render_with_bar_ok(pixels, &empty)
+        },
+        "dock menu persisted across worker recovery",
+    );
+    let recovered_stats = real_shell_pixel_stats(&recovered_pixels);
+    assert_eq!(sess.status()["focus_grab_active"], "1");
+    ctl_ok(
+        &sess,
+        &format!("synthetic-pointer-move {outside_x} {outside_y}"),
+    );
+    let recovered_outside = ctl_ok(&sess, "synthetic-pointer-button 272 pressed");
+    assert!(
+        recovered_outside.contains("consumed"),
+        "outside click after recovery must be consumed: {recovered_outside}"
+    );
+    ctl_ok(&sess, "synthetic-pointer-button 272 released");
+    sess.wait_status(
+        |s| s.get("focus_grab_active").is_some_and(|v| v == "0"),
+        T,
+        "focus grab cleared after worker recovery",
+    );
+    let (_, final_pixels) = wait_stable_output_with_header(
+        &sess,
+        pre_kill_epoch + 1,
+        STEP_BOUND,
+        |pixels| pixels == baseline_pixels.as_slice(),
+        "post-recovery outside click returns baseline",
+    );
+    assert_eq!(final_pixels, baseline_pixels);
+    shell.assert_alive("final unmodified Omarchy shell focus grab court");
+    adapter.assert_alive("final compat-hypr adapter focus grab court");
+
+    let log_summary =
+        real_shell_log_summary(&shell, "real unmodified Omarchy shell focus-grab court");
+    let mut full_log = fs::read_to_string(&shell.log_path).unwrap_or_default();
+    if !full_log.ends_with('\n') {
+        full_log.push('\n');
+    }
+    full_log.push_str(&fs::read_to_string(&shell.out_path).unwrap_or_default());
+    assert_eq!(
+        log_summary.hyprland_unset, 0,
+        "HYPRLAND_INSTANCE_SIGNATURE must be set for the unmodified shell"
+    );
+    assert_eq!(
+        log_summary.hyprland_ipc_errors, 0,
+        "Quickshell.Hyprland IPC requests must not error with the adapter serving sockets; log={full_log}"
+    );
+    assert_eq!(
+        log_summary.hyprland_toplevel_mapping, 0,
+        "Quickshell must not warn that hyprland-toplevel-mapping-v1 is unsupported; log={full_log}"
+    );
+    assert_eq!(
+        log_summary.hyprland_focus_grab, 0,
+        "Quickshell must not warn that hyprland_focus_grab_v1 is unsupported; log={full_log}"
+    );
+
+    let shell_descendants = all_descendants(shell.pid);
+    let descendant_count = shell_descendants.len();
+    let last_worker = sess.worker_pid();
+    shell.terminate();
+    wait_proc_gone(shell.pid, STEP_BOUND).expect("unmodified Omarchy shell reaped");
+    for pid in &shell_descendants {
+        if proc_alive(*pid) {
+            let _ = kill_process(Pid::from_raw(*pid as i32).expect("pid"), Signal::KILL);
+        }
+        wait_proc_gone(*pid, STEP_BOUND).expect("real shell descendant reaped");
+    }
+    adapter.terminate();
+    wait_proc_gone(adapter_pid, STEP_BOUND).expect("compat-hypr adapter reaped");
+    sess.quit();
+    wait_proc_gone(sess.pid, STEP_BOUND).expect("authority reaped");
+    wait_proc_gone(last_worker, STEP_BOUND).expect("worker reaped");
+    assert!(
+        started.elapsed() < Duration::from_secs(240),
+        "real-shell focus-grab court exceeded bounded duration: {:?}",
+        started.elapsed()
+    );
+
+    let reopen_matches_open = reopen_stats.hash == open_stats.hash;
+    let recovered_equal = recovered_stats.hash == reopen_stats.hash;
+    let summary = format!(
+        "real-shell-focus-grab PASS backend=software-headless shell_path={REAL_SHELL_PATH} quickshell_version={quickshell_version}\n\
+         test=unmodified_omarchy_shell_focus_grab_dock_menu_outside_click\n\
+         result=PASS\n\
+         backend=software-headless output=320x240 backend_scope=software-headless-only\n\
+         shell=unmodified-omarchy-shell shell_path={REAL_SHELL_PATH} shell_pid={shell_pid}\n\
+         signature={HYPR_SIGNATURE} adapter_pid={adapter_pid}\n\
+         theme={THEME_PATH} base_layer_count={base_layer_count} usable_area=0,26,320,214\n\
+         dock_key={dock_key} dock_geometry={},{},{},{}\n\
+         dock_menu_open=ok open_pointer_click={click_x},{click_y} open_press={open_press}\n\
+         focus_grab_active_on_open={} focus_grab_grabs_on_open={open_grabs}\n\
+         baseline_output_hash={:#018x} open_output_hash={:#018x} open_diff_pixels={open_diff_pixels}\n\
+         outside_pointer_move={outside_x},{outside_y} outside_pointer_focus={outside_pointer_focus} outside_press={outside_press}\n\
+         outside_click_cleared=true focus_grab_active_after_outside=0\n\
+         closed_output_hash={:#018x} closed_matches_baseline=true closed_diff_pixels=0\n\
+         reopen_menu=ok reopen_output_hash={:#018x} reopen_matches_open={}\n\
+         pre_kill_epoch={pre_kill_epoch} pre_kill_worker_pid={pre_kill_worker} recovery_epoch={} recovery_worker_pid={} recovery_epoch_advanced=true\n\
+         focus_grab_active_after_recovery=1 recovery_output_hash={:#018x} recovery_matches_reopen={recovered_equal}\n\
+         post_recovery_outside_press={recovered_outside} post_recovery_focus_grab_active=0 final_output_hash={:#018x} final_matches_baseline=true\n\
+         shell_log_clean=true warn_hyprland_instance_signature_unset={} warn_hyprland_ipc_errors={} warn_hyprland_toplevel_mapping={} warn_hyprland_focus_grab={}\n\
+         warn_hyprctl_missing={} warn_dbus_unavailable={} warn_pipewire_unavailable={} warn_network_unavailable={} warn_python3_missing={} warn_inotifywait_missing={} warn_theme_state_missing={} warn_qt_abi_mismatch={}\n\
+         popup_proof=dock settings menu opened by real shell synthetic right click; outside synthetic click consumed by authority focus grab and shell cleared closed menu without shell hide IPC\n\
+         worker_recovery=grab active across worker SIGKILL epoch {pre_kill_epoch}->{}; outside click still closed menu\n\
+         non_claim_protocols=no hyprland_global_shortcuts_v1; hyprland_focus_grab_v1 bounded authority subset exercised through unmodified shell dock menu; no full shell certification\n\
+         non_claim_services=no DBus/PipeWire/NetworkManager/UPower/PAM/polkit/network/audio/tray; no python collectors; no physical GPU/DRM/input/seat/login; software-headless 320x240 only\n\
+         shell_descendant_count={descendant_count} shell_children_reaped=true shell_gone=true adapter_gone=true session_quit=true\n\
+         elapsed_ms={}\n",
+        dock.x, dock.y, dock.width, dock.height,
+        open_status["focus_grab_active"],
+        baseline_stats.hash, open_stats.hash,
+        closed_stats.hash,
+        reopen_stats.hash, recover_eq(reopen_matches_open),
+        recovered_hdr.epoch, recovered_hdr.pid,
+        recovered_stats.hash,
+        baseline_stats.hash,
+        log_summary.hyprland_unset, log_summary.hyprland_ipc_errors,
+        log_summary.hyprland_toplevel_mapping, log_summary.hyprland_focus_grab,
+        log_summary.hyprctl, log_summary.dbus, log_summary.pipewire,
+        log_summary.network, log_summary.python3, log_summary.inotifywait,
+        log_summary.theme_state, log_summary.qt_abi,
+        recovered_hdr.epoch,
+        started.elapsed().as_millis(),
+    );
+    let _ = &mut shell;
+    let _ = &mut adapter;
+    write_artifact("real-omarchy-shell-focus-grab", &summary);
+    copy_artifact_log("focus-grab-qs.out", &shell.out_path);
+    copy_artifact_log("focus-grab-qs.err", &shell.log_path);
+    copy_artifact_log("focus-grab-adapter.log", &adapter.log_path);
+    copy_artifact_log("focus-grab-adapter.err", &adapter.proc.out_path);
+}
+
+fn recover_eq(value: bool) -> &'static str {
+    if value {
+        "true"
+    } else {
+        "false"
+    }
 }
