@@ -42,6 +42,7 @@ fn collect_production_rust(dir: &Path, out: &mut Vec<PathBuf>) {
             if path.ends_with("backend")
                 || path.ends_with("compat_adapter")
                 || path.ends_with("bin")
+                || path.ends_with("cli")
             {
                 continue;
             }
@@ -262,10 +263,23 @@ fn external_lua_adapter_is_separate_and_bounded() {
     } else {
         0
     };
-    let deployment_sloc = trusted_sloc + renderer_sloc + nested_presenter_sloc + adapter_sloc;
+    let mut client_files = Vec::new();
+    collect_rust_files(&manifest.join("src/cli"), &mut client_files);
+    client_files.sort();
+    let client_presentation_sloc: usize = client_files
+        .iter()
+        .map(|file| {
+            production_sloc(&fs::read_to_string(file).expect("read client presentation source"))
+        })
+        .sum();
+    let deployment_sloc = trusted_sloc
+        + renderer_sloc
+        + nested_presenter_sloc
+        + adapter_sloc
+        + client_presentation_sloc;
     let deployment_budget = budget(&map, "DEPLOYMENT_SLOC_BUDGET");
     println!(
-        "architecture_budget: deployment_sloc={deployment_sloc} (authority={trusted_sloc} renderer={renderer_sloc} nested_presenter={nested_presenter_sloc} adapter={adapter_sloc}) budget={deployment_budget}"
+        "architecture_budget: deployment_sloc={deployment_sloc} (authority={trusted_sloc} renderer={renderer_sloc} nested_presenter={nested_presenter_sloc} adapter={adapter_sloc} client_presentation={client_presentation_sloc}) budget={deployment_budget}"
     );
     assert!(
         deployment_sloc <= deployment_budget,
@@ -593,4 +607,78 @@ fn replaceable_nested_presenter_is_separate_and_bounded() {
         input_source.contains("PresenterMode::Nested"),
         "session authority must carry only the neutral nested presenter mode"
     );
+}
+
+#[test]
+fn client_presentation_is_separate_and_bounded() {
+    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let map = budgets();
+    for required in ["src/cli/mod.rs", "src/cli/style.rs", "src/cli/status.rs"] {
+        assert!(
+            manifest.join(required).is_file(),
+            "client presentation source {required} missing"
+        );
+    }
+    let mut client_files = Vec::new();
+    collect_rust_files(&manifest.join("src/cli"), &mut client_files);
+    client_files.sort();
+    assert!(
+        !client_files.is_empty(),
+        "expected client presentation Rust sources"
+    );
+    let mut client_sloc = 0usize;
+    for file in &client_files {
+        let source = fs::read_to_string(file).expect("read client presentation source");
+        let rel = file
+            .strip_prefix(&manifest)
+            .unwrap_or(file)
+            .to_string_lossy()
+            .replace('\\', "/");
+        assert!(
+            !source.contains("unsafe"),
+            "client presentation source {rel} must not contain the word unsafe"
+        );
+        let cfg_test_count = source
+            .lines()
+            .filter(|line| line.trim_start().starts_with("#[cfg(test)]"))
+            .count();
+        assert!(
+            cfg_test_count <= 1,
+            "{rel} has {cfg_test_count} inline #[cfg(test)] blocks; the SLOC rule assumes at most one at the end"
+        );
+        client_sloc += production_sloc(&source);
+    }
+    let client_budget = budget(&map, "CLIENT_PRESENTATION_SLOC_BUDGET");
+    println!("architecture_budget: client_presentation_sloc={client_sloc} budget={client_budget}");
+    assert!(
+        client_sloc <= client_budget,
+        "client presentation SLOC {client_sloc} exceeds budget {client_budget}"
+    );
+    let main = fs::read_to_string(manifest.join("src/main.rs")).expect("read main.rs");
+    assert!(
+        main.contains("mod cli;"),
+        "main.rs must declare the binary-only cli presentation module"
+    );
+    assert!(
+        main.contains("\"status\" => match cli::run_command") && main.contains("cli::run_command"),
+        "main.rs must dispatch pikes status through cli::run_command"
+    );
+    let lib = fs::read_to_string(manifest.join("src/lib.rs")).expect("read lib.rs");
+    assert!(
+        !lib.contains("mod cli") && !lib.contains("cli::"),
+        "authority library must not reference the client presentation module"
+    );
+    let mut production_files = Vec::new();
+    collect_production_rust(&manifest.join("src"), &mut production_files);
+    for file in &production_files {
+        let rel = file
+            .strip_prefix(&manifest)
+            .unwrap_or(file)
+            .to_string_lossy()
+            .replace('\\', "/");
+        assert!(
+            !rel.starts_with("src/cli/"),
+            "trusted production accounting must exclude client presentation source {rel}"
+        );
+    }
 }

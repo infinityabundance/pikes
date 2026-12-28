@@ -10,13 +10,14 @@ use pikes::session::{run_session, PresenterMode, SessionConfig, SnapshotTranspor
 #[cfg(feature = "lab-hooks")]
 use pikes::session::{OutputFault, OutputFaultStage, TestPresenterFail};
 
+mod cli;
 mod control_cli;
 #[cfg(feature = "lock-fixture")]
 mod lock_fixture;
 
 fn usage() -> ! {
     eprintln!(
-        "usage:\n  pikes session --runtime-dir DIR [--output-size WxH] [--socket NAME] [--worker-stall-ms N] [--worker-retire-grace-ms N] [--snapshot-budget-bytes N] [--snapshot-transport copy|mapped|arena] [--presenter software|accelerated|auto|guest|nested] [--trusted-locker PATH]... [--trusted-input-source PATH]... [--trusted-data-control PATH]... [--trusted-agent-capture PATH]... [--trusted-controller PATH,caps]... [--input-source] [--bench-in-process-presenter] [--wm]\n  pikes session-supervisor --runtime-root DIR [--freshly-authenticated-startup] [--authority PATH] [--authority-arg ARG]... [--fallback PATH] [--fallback-arg ARG]... [--fallback-ready-file NAME] [--authorized-terminate-unresponsive-ms N] [--isolated-test-env]\n  pikes worker --ipc-fd FD --epoch N --output-fd FD [--output-size WxH] [--import-transport copy|mapped|arena] [--arena-fd FD] [--presenter software|accelerated|guest|nested] [--input-socket PATH]\n  pikes omarchy-adapter --runtime-dir DIR (--once | --watch [--interval-ms N] [--log PATH] | --workspace N | --focus next|prev)\n  pikes ctl --runtime-dir DIR <status|diagnose|journal|omarchy-state|omarchy-workspace N|omarchy-focus next|prev|lock-takeover-challenge|lock-takeover-authorize NONCE|quit>\n  pikes diagnose --runtime-dir DIR | pikes diagnose --schema\n  pikes capabilities [--runtime-dir DIR] [--json]\n  pikes inspect <workspace|scene|renderer|resources|policies|recovery|metrics|surface KEY> --runtime-dir DIR [--explain] [--json]\n  pikes events --runtime-dir DIR [--since N] [--json]\n  pikes validate (move WINDOW_ID --workspace N | ACTION_JSON | --action-json JSON) [--session ID] [--if-layout-gen G] --runtime-dir DIR [--json]\n  pikes apply (move WINDOW_ID --workspace N | ACTION_JSON | --action-json JSON) --session ID --if-layout-gen G --runtime-dir DIR [--json]\n  pikes rollback TXN --session ID --if-layout-gen G --runtime-dir DIR [--json]\n  pikes capture --window WINDOW_ID [--output PATH] [--session ID] [--if-layout-gen G] --runtime-dir DIR [--json]\n  pikes input --window WINDOW_ID --session ID [--if-geometry-gen G|--if-layout-gen G] --runtime-dir DIR [--json] (move X Y | click X Y [--button left|middle|right|CODE] | axis X Y vertical|horizontal VALUE | key KEYCODE [tap] [--modifiers MASK] | text STRING)"
+        "usage:\n  pikes session --runtime-dir DIR [--output-size WxH] [--socket NAME] [--worker-stall-ms N] [--worker-retire-grace-ms N] [--snapshot-budget-bytes N] [--snapshot-transport copy|mapped|arena] [--presenter software|accelerated|auto|guest|nested] [--trusted-locker PATH]... [--trusted-input-source PATH]... [--trusted-data-control PATH]... [--trusted-agent-capture PATH]... [--trusted-controller PATH,caps]... [--input-source] [--bench-in-process-presenter] [--wm]\n  pikes session-supervisor --runtime-root DIR [--freshly-authenticated-startup] [--authority PATH] [--authority-arg ARG]... [--fallback PATH] [--fallback-arg ARG]... [--fallback-ready-file NAME] [--authorized-terminate-unresponsive-ms N] [--isolated-test-env]\n  pikes worker --ipc-fd FD --epoch N --output-fd FD [--output-size WxH] [--import-transport copy|mapped|arena] [--arena-fd FD] [--presenter software|accelerated|guest|nested] [--input-socket PATH]\n  pikes omarchy-adapter --runtime-dir DIR (--once | --watch [--interval-ms N] [--log PATH] | --workspace N | --focus next|prev)\n  pikes ctl --runtime-dir DIR <status|diagnose|journal|omarchy-state|omarchy-workspace N|omarchy-focus next|prev|lock-takeover-challenge|lock-takeover-authorize NONCE|quit>\n  pikes status [--runtime-dir DIR] [--json] [--color auto|always|never] [--no-animation]\n  pikes diagnose --runtime-dir DIR | pikes diagnose --schema\n  pikes capabilities [--runtime-dir DIR] [--json]\n  pikes inspect <workspace|scene|renderer|resources|policies|recovery|metrics|surface KEY> --runtime-dir DIR [--explain] [--json]\n  pikes events --runtime-dir DIR [--since N] [--json]\n  pikes validate (move WINDOW_ID --workspace N | ACTION_JSON | --action-json JSON) [--session ID] [--if-layout-gen G] --runtime-dir DIR [--json]\n  pikes apply (move WINDOW_ID --workspace N | ACTION_JSON | --action-json JSON) --session ID --if-layout-gen G --runtime-dir DIR [--json]\n  pikes rollback TXN --session ID --if-layout-gen G --runtime-dir DIR [--json]\n  pikes capture --window WINDOW_ID [--output PATH] [--session ID] [--if-layout-gen G] --runtime-dir DIR [--json]\n  pikes input --window WINDOW_ID --session ID [--if-geometry-gen G|--if-layout-gen G] --runtime-dir DIR [--json] (move X Y | click X Y [--button left|middle|right|CODE] | axis X Y vertical|horizontal VALUE | key KEYCODE [tap] [--modifiers MASK] | text STRING)"
     );
     #[cfg(feature = "lab-hooks")]
     eprintln!(
@@ -250,6 +251,16 @@ fn main() -> ExitCode {
             }
             Err(e) => {
                 eprintln!("ctl failed: {e}");
+                ExitCode::from(1)
+            }
+        },
+        "status" => match cli::run_command(&command, &rest) {
+            Ok(output) => {
+                print!("{}", output.text);
+                ExitCode::from(output.exit_code)
+            }
+            Err(e) => {
+                eprintln!("{command} failed: {e}");
                 ExitCode::from(1)
             }
         },

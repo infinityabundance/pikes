@@ -25,7 +25,7 @@ check_le() {
 
 # --- Trusted production source size ----------------------------------------
 cd /pikes
-find src -name '*.rs' ! -path 'src/backend/*' ! -path 'src/compat_adapter/*' ! -path 'src/bin/*' ! -name 'lock_fixture.rs' | sort > /tmp/budget-prod-files.txt
+find src -name '*.rs' ! -path 'src/backend/*' ! -path 'src/compat_adapter/*' ! -path 'src/bin/*' ! -path 'src/cli/*' ! -name 'lock_fixture.rs' | sort > /tmp/budget-prod-files.txt
 awk '
 FNR == 1 {
     if (NR > 1) print n, raw, prev
@@ -121,6 +121,35 @@ ADAPTER_RUST_SLOC=$(awk '{ s += $1 } END { print s + 0 }' /tmp/budget-adapter-sl
 check_le adapter_rust_sloc "$ADAPTER_RUST_SLOC" "$ADAPTER_RUST_SLOC_BUDGET"
 ADAPTER_LUA_SHIM_LINES=$(wc -l < src/compat_adapter/hl_shim.lua | tr -d ' ')
 check_le adapter_lua_shim_lines "$ADAPTER_LUA_SHIM_LINES" "$ADAPTER_LUA_SHIM_LINES_BUDGET"
+
+# --- Client presentation module (binary-only, separate from authority, D145) --
+find src/cli -name '*.rs' | sort > /tmp/budget-cli-files.txt
+awk '
+FNR == 1 {
+    if (NR > 1) print n, raw, prev
+    prev = FILENAME
+    n = 0
+    raw = 0
+    skip = 0
+}
+{
+    raw++
+    if (skip) next
+    t = $0
+    sub(/^[ \t]+/, "", t)
+    if (t ~ /^#\[cfg\(test\)\]/) { skip = 1; next }
+    if (t == "" || t ~ /^\/\// || t ~ /^\/\*/) next
+    n++
+}
+END { if (NR > 0) print n, raw, prev }
+' $(cat /tmp/budget-cli-files.txt) > /tmp/budget-cli-sloc-raw.txt
+sort -nr /tmp/budget-cli-sloc-raw.txt > /tmp/budget-cli-sloc.txt
+awk 'NR <= 8 { printf "client_presentation_top_sloc=%s path=%s raw=%s\n", $1, $3, $2 }' /tmp/budget-cli-sloc.txt
+CLIENT_PRESENTATION_SLOC=$(awk '{ s += $1 } END { print s + 0 }' /tmp/budget-cli-sloc.txt)
+check_le client_presentation_sloc "$CLIENT_PRESENTATION_SLOC" "$CLIENT_PRESENTATION_SLOC_BUDGET"
+DEPLOYMENT_SLOC=$((TOTAL_SLOC + RENDERER_SLOC + NESTED_PRESENTER_SLOC + ADAPTER_RUST_SLOC + CLIENT_PRESENTATION_SLOC))
+check_le deployment_sloc "$DEPLOYMENT_SLOC" "$DEPLOYMENT_SLOC_BUDGET"
+printf 'budget_deployment_sloc_breakdown=authority_%s renderer_%s nested_%s adapter_%s client_presentation_%s\n' "$TOTAL_SLOC" "$RENDERER_SLOC" "$NESTED_PRESENTER_SLOC" "$ADAPTER_RUST_SLOC" "$CLIENT_PRESENTATION_SLOC"
 
 # --- Dependency count -------------------------------------------------------
 LOCK_PACKAGES=$(grep -c '^\[\[package\]\]' Cargo.lock)
