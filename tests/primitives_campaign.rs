@@ -6553,6 +6553,15 @@ fn run_boundary_shell_protocols(
             PrimitiveCourt::BoundaryShellProtocols,
             global_index,
         ));
+        // Keep the long-lived xdg clients draining their event queues; the
+        // server's per-client outgoing buffer is bounded (4 KiB), so a client
+        // that never reads is disconnected once pending configures fill it.
+        win_a
+            .pump(Duration::from_millis(1))
+            .expect("boundary window a drain");
+        win_b
+            .pump(Duration::from_millis(1))
+            .expect("boundary window b drain");
 
         if global_index % 16 == 0 {
             let temp_app = format!("pikes.prim.boundary.tmp.{global_index}");
