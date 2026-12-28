@@ -8567,3 +8567,98 @@ accelerated paths.
   or the court substitutes a slice/fixture for the real unmodified shell or
   claims `bar_pointer_click`, full menu item functionality, foreign-toplevel/
   focus-grab/global-shortcut protocols or drop-in desktop support.
+
+## 55. Client-only CLI presentation contract (D145; `status`, `wait`, `events --follow/--jsonl`, `watch`)
+
+- **Boundary.** `src/cli/**` is binary-only client presentation included by
+  `src/main.rs` (`mod cli;`), never by `src/lib.rs`, excluded from trusted
+  authority SLOC, measured separately by `CLIENT_PRESENTATION_SLOC_BUDGET`,
+  and included in complete deployment SLOC/footprint. It polls existing
+  read-only authority endpoints (`ctl status`, control `events`, `inspect
+  renderer`/`workspace`) and adds no authority protocol operation, watcher,
+  thread, queue or steady-state work. Existing `pikes capabilities`,
+  `inspect`, `events` (without `--follow/--jsonl`), `validate`, `apply`,
+  `rollback`, `capture` and `input` behavior and canonical `--json` responses
+  are unchanged; the only intercept is `events` with `--follow` or `--jsonl`.
+  These commands are not canonical authority control protocol operations;
+  their JSON envelopes (`pikes-status/1`, `pikes-wait/1`, `pikes-watch/1`)
+  are bounded client-derived convenience schemas.
+- **Terminal/UX policy.** TTY detection uses `std::io::IsTerminal`;
+  `--color auto|always|never` (default auto). Precedence: `--color never`
+  disables ANSI always; explicit `--color always` forces ANSI/Unicode pretty
+  output even when piped/`NO_COLOR`/`TERM=dumb`; otherwise non-empty
+  `NO_COLOR` disables colour, `TERM=dumb` selects ASCII/plain and no
+  animation, and non-TTY auto emits plain stable output. `--no-animation`
+  disables animation/spinner. No cursor hide/show, alternate screen or raw
+  mode; ANSI is limited to SGR styling plus carriage-return/space spinner
+  clearing; `--json`/`--jsonl` emit no ANSI/spinner/decoration; stdout data,
+  stderr diagnostics; untrusted/descriptive text passes `display_text`
+  (C0/C1/ESC/DEL/CR/LF/TAB -> spaces, UTF-8 bounded); strict durations are
+  unsigned decimal + `ms|s|m` in 1ms..=1h; spinner is TTY-only, delayed
+  ~120ms, ASCII ~8Hz, stops immediately and never displays fake percentages
+  or delays fast completion. `--help` exits 0 for the new commands; errors
+  exit 1 with no partial stdout/JSON.
+- **`pikes status`.** Required `--runtime-dir DIR`; selects only existing
+  `ctl status` fields and applies fail-closed health precedence: locked
+  (`locked=1` or missing/non-unlocked `lock_phase`) -> degraded
+  (`phase=degraded`/`presenter_closed=1`) -> starting -> recovering
+  (`phase=recovering`/`restoring=1`) -> operational (`phase=running`) ->
+  unknown. Missing numerics render `-` plain / `null` JSON; no RSS/field not
+  present in `status` is fabricated. Plain non-TTY is one fixed-order line
+  `status ok=true health=...` (no ANSI); TTY uses a bounded styled block;
+  `--json` is one compact line
+  `{"ok":true,"op":"status","schema":"pikes-status/1",...}`.
+- **`pikes wait`.** `--runtime-dir DIR --for CONDITION [flags] [--timeout
+  DURATION] [--json] [--color ...] [--no-animation]`. Conditions:
+  `worker-confirmed --transaction TXN` (scans retained journal from
+  `oldest_sequence-1`, bounded 16 pages/2048 events, matches
+  `control_transaction_presented` with matching txn/outcome/confirmation, emits
+  superseded` on `control_transaction_presentation_superseded`, exit 1 on
+  rejected transaction or in-wait `resync_required`; retained/future journal
+  only);
+  `renderer-running [--epoch N]` (`worker_phase=running`, optional
+  `worker_epoch >= N`); `locked`/`unlocked` (from `ctl status`);
+  `content-changed --window ID --after GEN` (target window entry only,
+  `scene_generation > GEN`; absence not success). Poll ~50ms against a
+  monotonic deadline; timeout strict `ms|s|m` default 5s max 300s. Exit codes:
+  0 satisfied; 1 error/rejected/unsupported/resync_required; 2 superseded; 124
+  timeout. Structured stdout is always
+  `wait ok=true|false outcome=... key=value... elapsed_ms=N` or compact
+  `pikes-wait/1` JSON; timeout is `outcome=timeout reason=deadline` and never
+  represents rejection/failure; transport/parse errors fail explicitly on
+  stderr/exit 1.
+- **`pikes events --follow/--jsonl`.** Existing `events` without these flags
+  is unchanged. One-shot `--jsonl` emits one canonical event record per
+  compact JSON line from one `events` request (no wrapper/ANSI; event records
+  have no `type`); incomplete history (`resync_required` or `missed>0`) emits
+  explicit control line `{"type":"resync","required":true,
+  "reason":"history_gap","oldest_sequence":N,"newest_sequence":N,
+  "missed":N,"dropped_total":N}`. `--follow` starts at `--since N` or the
+  current newest sequence (tail semantics), pages `has_more` bounded 16
+  pages/cycle, emits each `seq>cursor` once ascending, sleeps
+  `--interval-ms` 20..=1000 (default 100) only when caught up, and reports
+  history gaps explicitly (JSONL resync line on stdout or
+  `resync_required ...` on stderr for human output) before continuing from
+  `oldest_sequence.saturating_sub(1)`. `--follow --json` and `--jsonl --json`
+  are rejected. JSONL never contains ANSI/spinner; errors stderr/exit 1.
+- **`pikes watch`.** `--runtime-dir DIR [--interval-ms N] [--once] [--json]
+  [--color ...] [--no-animation]`; polls `ctl status` only. `--once` matches
+  `status` plain/pretty or emits compact `pikes-watch/1` JSON; continuous
+  prints the first frame immediately then only changed selected reports
+  (deduplicated), interval 50..=5000 (default 500). Non-TTY plain is stable
+  `watch ok=true ...`; TTY/`--color always` uses styled status block;
+  `--json` emits one compact `pikes-watch/1` line per changed frame. No
+  spinner, screen clear or alternate screen; errors stderr/exit 1.
+- **Non-claims / bounds.** No PTY-based interactive TTY test (policy/spinner
+  unit-tested, `--color always`/non-TTY integration tested); no full-screen
+  TTY dashboard; no session discovery (`--runtime-dir` required); pre-existing
+  control commands keep original plain/TTY output; no shell completions or
+  per-command help for pre-existing commands; Ctrl+C uses default signal
+  termination (no explicit handler, no raw mode/cursor hide/alternate
+  screen); `pikes-status/1`/`pikes-wait/1`/`pikes-watch/1` are client-derived
+  schemas; no authority hot-path/protocol/policy/steady-state change; client
+  presentation SLOC/binary growth is accounted separately and by deliberate
+  measured revisions; `lab/run budget` and `tests/architecture_budget.rs`
+  enforce the budgets. Evidence: `test-1798489419` 483 passed/0 failed/42
+  ignored, `budget-1798489466` PASS, `footprint-1798489489`
+  `budget_verdict=yes`; see D145 and `docs/evidence.md`.

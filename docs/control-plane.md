@@ -99,7 +99,10 @@ local adapters:
 pikes capabilities [--runtime-dir DIR] [--json]
 pikes inspect <workspace|scene|renderer|resources|policies|recovery|metrics|surface KEY> \
     --runtime-dir DIR [--explain] [--json]
-pikes events --runtime-dir DIR [--since N] [--json]
+pikes status [--runtime-dir DIR] [--json] [--color auto|always|never] [--no-animation]
+pikes events --runtime-dir DIR [--since N] [--json] [--follow] [--jsonl] [--interval-ms N]
+pikes wait --runtime-dir DIR --for CONDITION [CONDITION FLAGS] [--timeout DURATION] [--json] [--color auto|always|never] [--no-animation]
+pikes watch --runtime-dir DIR [--interval-ms N] [--once] [--json] [--color auto|always|never] [--no-animation]
 pikes validate (move WINDOW_ID --workspace N | swap WINDOW_ID --direction D |
     focus WINDOW_ID | focus-direction WINDOW_ID --direction D |
     workspace N | float WINDOW_ID | fullscreen WINDOW_ID | close WINDOW_ID |

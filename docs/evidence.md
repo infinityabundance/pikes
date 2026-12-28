@@ -10466,3 +10466,108 @@ no host devices, no Python). Artifacts are fresh under `lab/artifacts/`.
   connected, while still having no `hyprctl` binary/commands or
   foreign-toplevel/global-shortcut/focus-grab protocols. See
   `docs/contracts.md` §54 and D144.
+
+### D145 evidence — client-only CLI presentation (`status`, `wait`, `events --follow/--jsonl`, `watch`)
+
+- **Scope / commits:** `6ff4550` adds binary-only `src/cli/**`
+  (`mod.rs`, `style.rs`, `status.rs`) plus `pikes status` and separate
+  client-presentation budget accounting; `164151c` adds `src/cli/wait.rs`,
+  `src/cli/events.rs`, `src/cli/watch.rs`, `pikes wait`, `pikes events
+  --follow/--jsonl`, `pikes watch`, a 7-SLOC events intercept in
+  `src/control_cli.rs` and `"wait" | "watch"` dispatch in `src/main.rs`.
+  No authority/control-plane/protocol behavior change, no new crate/package/
+  dependency, existing control commands (including `events` without
+  `--follow/--jsonl`) unchanged; `src/lib.rs` never references `src/cli/**`.
+- **Status slice validation (`6ff4550`):** `doctor-1798488194` PASS;
+  `fmt-1798488500` PASS; `clippy-1798488505` PASS; `shell-1798488510` PASS
+  (6 `cli_presentation` integration + 15 `--bin pikes` unit);
+  `test-1798488543` **461 passed / 0 failed / 42 ignored**;
+  `budget-1798488592` PASS; `footprint-1798488609` `budget_verdict=yes`.
+  Baseline measurements (measurement artifacts `shell-1798488515`,
+  `footprint-1798488522`): client presentation 763 SLOC (`status.rs` 421,
+  `style.rs` 216, `mod.rs` 126); authority 38,976/39,400 (42 files); deployment
+  46,355; authority unstripped 33,836,104 B, stripped 3,793,840 B, deployment
+  stripped 4,901,720 B. Deliberate measured ceilings then: new
+  `CLIENT_PRESENTATION_SLOC_BUDGET=795`; `DEPLOYMENT_SLOC_BUDGET` 46,400->
+  48,000; `BINARY_STRIPPED_BYTES_BUDGET` 3,780,000->3,920,000 B.
+- **Extension validation (`164151c`):** `doctor-1798488936` PASS;
+  `fmt-1798489414` PASS; `clippy-1798489346` PASS; `shell-1798489354` PASS
+  (15/15 `cli_presentation` integration); `shell-1798489360` PASS (28/28
+  `--bin pikes` unit); `test-1798489419` **483 passed / 0 failed / 42
+  ignored** (53 test binaries); `budget-1798489466` PASS;
+  `footprint-1798489489` `budget_verdict=yes`.
+- **Final measured (`budget-1798489466` / `footprint-1798489489`):** client
+  presentation **2,261/2,360 SLOC** (`wait.rs` 856, `status.rs` 430,
+  `events.rs` 381, `mod.rs` 249, `style.rs` 206, `watch.rs` 139; 99 headroom
+  ~4.4%); authority **38,993/39,400 SLOC** (42 files; 407 headroom;
+  `src/control_cli.rs` 1,243/1,260); renderer 1,936/1,980; nested presenter
+  1,214/1,225; adapter Rust 3,466/3,550; deployment **47,870/48,000**
+  (38,993 + 1,936 + 1,214 + 3,466 + 2,261; 130 headroom); authority
+  unstripped **34,268,824/35,650,000 B** (deliberate measured revision
+  34,000,000->35,650,000, ~4.0% headroom), stripped **3,877,064/3,920,000 B**
+  (ceiling unchanged, 42,936 B ~1.1% headroom); Lua adapter
+  **2,074,800/2,500,000 B** and **615,176/1,048,576 B** unchanged; Hyprland
+  adapter **1,708,912/1,760,000 B** and **492,704/512,000 B** unchanged;
+  deployment stripped **4,984,944/5,185,000 B** (deliberate measured revision
+  4,950,000->5,185,000, ~4.0% headroom); ready RSS **4,900/6,144 KiB** budget /
+  **5,104/6,144 KiB** footprint baseline; idle CPU 0/10,000,000 ns, ctx 0/20;
+  deps 64 normal / 70 all / 125 lock packages. Other deliberate measured
+  revisions: `CLIENT_PRESENTATION_SLOC_BUDGET` 795->2,360,
+  `BINARY_UNSTRIPPED_BYTES_BUDGET` 34,000,000->35,650,000,
+  `DEPLOYMENT_STRIPPED_BYTES_BUDGET` 4,950,000->5,185,000; authority,
+  renderer, nested, adapter and RSS ceilings unchanged; no code moved/excluded
+  to game counters.
+- **Test coverage (`tests/cli_presentation.rs` + `src/cli/**` unit tests):**
+  status plain live fields, JSON single-line parity, colour precedence
+  (`--color always/never`, `NO_COLOR`, `TERM=dumb`, `--no-animation`), help/
+  errors, lock+unlock without state regression, worker recovery epoch/restarts;
+  wait help/errors/duration validation, renderer/lock/unlock conditions,
+  worker-confirmed presented+timeout, real integration superseded outcome,
+  content-changed per-window generation isolation; events help/invalid flag
+  combinations, one-shot JSONL matches canonical events, follow streams new
+  events exactly once, unit cursor/resync/duplicate/has_more helpers; watch
+  `--once` and continuous dedupe following workspace changes, help/arg errors;
+  unit style policy/sanitizer/duration/spinner/status parsing.
+- **Semantics recorded:** `pikes status` derives only existing `ctl status`
+  fields with fail-closed health (locked/degraded/starting/recovering/
+  operational/unknown), plain stable line, TTY styling, compact client-derived
+  `pikes-status/1` JSON. `pikes wait` supports `worker-confirmed --transaction
+  TXN`, `renderer-running [--epoch N]`, `locked|unlocked`, and
+  `content-changed --window ID --after GEN`, ~50ms monotonic polling, strict
+  timeout default 5s/max 300s, exit 0 satisfied/1 error-rejected-resync/2
+  superseded/124 timeout; timeout is an explicit structured outcome, not a
+  rejection/failure claim; transaction scans retained journal from
+  `oldest_sequence-1` bounded 16 pages/2048 events and emits explicit
+  `resync_required` on in-wait history loss; client-derived `pikes-wait/1`
+  JSON. `events --jsonl` emits canonical event records one per compact line
+  (no wrapper/ANSI; records have no `type`) and explicit
+  `{"type":"resync","required":true,"reason":"history_gap",...}` control
+  lines; `--follow` tails from `--since` or current newest, bounded 16
+  pages/cycle, emits each `seq>cursor` once ascending, interval 20..=1000ms
+  default 100ms, rejects `--follow --json`/`--jsonl --json`, human warnings on
+  stderr. `pikes watch` polls `ctl status` only, `--once` matches status,
+  continuous dedupes changed selected reports, interval 50..=5000ms default
+  500ms, client-derived `pikes-watch/1` JSON, no spinner/clear/alt-screen.
+  `--json`/`--jsonl` never contain ANSI/spinner; non-TTY plain is stable;
+  `display_text` strips control/ESC characters; no cursor hide/alt-screen/raw
+  mode; spinner only TTY animation after ~120ms at ~8Hz without percentages.
+- **Non-claims:** interactive PTY/TTY auto pretty+spinner rendering **NOT
+  RUN** in a PTY (policy and spinner unit-tested; `--color always` and
+  non-TTY integration tested); no full-screen TTY dashboard (watch prints
+  changed frames; no clear/alt-screen); no session discovery (`--runtime-dir`
+  required); pre-existing control commands keep original plain/TTY output
+  (reviewed dry-run/apply/inspect mockups not implemented); no shell
+  completions or per-command help for pre-existing commands; Ctrl+C uses
+  default signal termination (no explicit handler; no raw mode/cursor hide/
+  alternate screen; spinner cleared on normal completion); wait transaction
+  observes only retained/future bounded journal events; `pikes-status/1`,
+  `pikes-wait/1`, `pikes-watch/1` are client-derived convenience schemas,
+  not canonical authority control schemas; no authority hot-path/protocol/
+  policy/steady-state change, no new dependency, client code compiled into the
+  pikes binary (hence measured binary budget revisions). See
+  `docs/control-plane.md`, `docs/contracts.md` §55 and D145.
+- **Reverse if:** client code moves into or links the authority library,
+  authority steady-state work or new protocol operations are added for
+  presentation, `--json`/`--jsonl` gains decoration or loses canonical data,
+  timeout/superseded/resync are mislabeled as failure/success, JSONL silently
+  drops history, or pre-existing CLI behavior changes.
