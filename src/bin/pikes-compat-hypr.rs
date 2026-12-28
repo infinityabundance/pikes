@@ -1,0 +1,719 @@
+//! External Hyprland IPC compatibility adapter (`pikes-compat-hypr`).
+//!
+//! Thin std-only process around `src/compat_adapter/hypr_ipc.rs`. It binds
+//! `$XDG_RUNTIME_DIR/hypr/<signature>/.socket.sock` (request) and
+//! `.socket2.sock` (persistent events), polls the authority's bounded
+//! `omarchy-state` control response, answers the closed `j/*` queries and maps
+//! the closed dispatch subset onto typed authority control commands. It never
+//! links the authority or Lua adapter, never evaluates Lua or shell, never
+//! spawns processes, and never logs raw titles, app ids or dispatch
+//! expressions. Socket directory paths follow Quickshell 0.3.2:
+//! `runtimeDir + "/hypr/" + HYPRLAND_INSTANCE_SIGNATURE`, where Quickshell's
+//! runtimeDir is `$XDG_RUNTIME_DIR`. We require `XDG_RUNTIME_DIR` to be set,
+//! non-empty and absolute (no `/tmp` fallback) and refuse symlink/directory
+//! collisions; stale non-directory/non-symlink socket files are unlinked.
+
+#[path = "../compat_adapter/hypr_ipc.rs"]
+mod hypr;
+
+use std::env;
+use std::fs::{self, File, OpenOptions};
+use std::io::{ErrorKind, Read, Write};
+use std::net::Shutdown;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use hypr::{classify_request, Request, Snapshot};
+
+const DEFAULT_INTERVAL_MS: u64 = 100;
+const MIN_INTERVAL_MS: u64 = 20;
+const MAX_INTERVAL_MS: u64 = 1000;
+const REQUEST_READ_TIMEOUT: Duration = Duration::from_millis(10);
+const REQUEST_WRITE_TIMEOUT: Duration = Duration::from_millis(500);
+const CTL_TIMEOUT: Duration = Duration::from_secs(2);
+const CTL_MAX_RESPONSE_BYTES: usize = 64 * 1024;
+const INITIAL_ATTEMPTS: u32 = 100;
+const INITIAL_RETRY: Duration = Duration::from_millis(20);
+const MAX_EVENT_CLIENTS: usize = 8;
+const MAX_EVENT_QUEUE_BYTES: usize = 64 * 1024;
+const MAX_ACCEPTS_PER_ITERATION: usize = 8;
+const MAX_LOG_BYTES: usize = 64 * 1024;
+const IDLE_SLEEP: Duration = Duration::from_millis(3);
+
+struct Options {
+    runtime_dir: PathBuf,
+    signature: String,
+    interval_ms: u64,
+    log: Option<PathBuf>,
+}
+
+fn usage() -> ! {
+    eprintln!(
+        "usage: pikes-compat-hypr --runtime-dir DIR --signature SIG [--interval-ms N] [--log PATH]"
+    );
+    std::process::exit(2);
+}
+
+fn next_value(args: &[String], i: &mut usize, flag: &str) -> Result<String, String> {
+    *i += 1;
+    args.get(*i)
+        .cloned()
+        .ok_or_else(|| format!("missing value for {flag}"))
+}
+
+fn validate_signature(signature: &str) -> Result<(), String> {
+    if signature.is_empty()
+        || signature.len() > 64
+        || signature == "."
+        || signature == ".."
+        || !signature
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+    {
+        return Err("invalid --signature".to_string());
+    }
+    Ok(())
+}
+
+fn parse_options(args: &[String]) -> Result<Options, String> {
+    let mut runtime_dir = None;
+    let mut signature = None;
+    let mut interval_ms = DEFAULT_INTERVAL_MS;
+    let mut log = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--runtime-dir" => {
+                runtime_dir = Some(PathBuf::from(next_value(args, &mut i, "--runtime-dir")?))
+            }
+            "--signature" => signature = Some(next_value(args, &mut i, "--signature")?),
+            "--interval-ms" => {
+                let raw = next_value(args, &mut i, "--interval-ms")?;
+                let parsed: u64 = raw
+                    .parse()
+                    .map_err(|_| format!("invalid --interval-ms value: {raw}"))?;
+                if !(MIN_INTERVAL_MS..=MAX_INTERVAL_MS).contains(&parsed) {
+                    return Err(format!(
+                        "--interval-ms must be in {MIN_INTERVAL_MS}..={MAX_INTERVAL_MS}"
+                    ));
+                }
+                interval_ms = parsed;
+            }
+            "--log" => log = Some(PathBuf::from(next_value(args, &mut i, "--log")?)),
+            "-h" | "--help" => usage(),
+            other => return Err(format!("unknown compat-hypr argument: {other}")),
+        }
+        i += 1;
+    }
+    let runtime_dir = runtime_dir.ok_or_else(|| "missing --runtime-dir".to_string())?;
+    let signature = signature.ok_or_else(|| "missing --signature".to_string())?;
+    validate_signature(&signature)?;
+    Ok(Options {
+        runtime_dir,
+        signature,
+        interval_ms,
+        log,
+    })
+}
+
+struct Logger {
+    file: Option<File>,
+    written: usize,
+}
+
+impl Logger {
+    fn new(path: Option<&Path>) -> Self {
+        let file = path.and_then(|path| {
+            OpenOptions::new()
+                .create(true)
+                .append(true)
+                .mode(0o600)
+                .open(path)
+                .ok()
+        });
+        let written = file
+            .as_ref()
+            .and_then(|file| file.metadata().ok())
+            .map(|meta| meta.len() as usize)
+            .unwrap_or(0)
+            .min(MAX_LOG_BYTES);
+        Self { file, written }
+    }
+
+    fn log(&mut self, line: &str) {
+        if self.written >= MAX_LOG_BYTES {
+            return;
+        }
+        let clean: String = line
+            .chars()
+            .filter(|ch| !ch.is_control())
+            .take(240)
+            .collect();
+        let mut text = clean;
+        text.push('\n');
+        let allowed = (MAX_LOG_BYTES - self.written).min(text.len());
+        let mut cut = allowed;
+        while cut > 0 && !text.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        if cut == 0 {
+            return;
+        }
+        if let Some(file) = self.file.as_mut() {
+            if file.write_all(&text.as_bytes()[..cut]).is_ok() {
+                let _ = file.flush();
+                self.written += cut;
+            }
+        } else {
+            let _ = std::io::stderr().write_all(&text.as_bytes()[..cut]);
+        }
+    }
+}
+
+fn ctl_request_bounded(
+    runtime_dir: &Path,
+    command: &str,
+    timeout: Duration,
+) -> Result<String, &'static str> {
+    let path = runtime_dir.join("ctl.sock");
+    let mut stream = UnixStream::connect(path).map_err(|_| "connect_failed")?;
+    stream
+        .set_read_timeout(Some(timeout))
+        .map_err(|_| "timeout_failed")?;
+    stream
+        .set_write_timeout(Some(timeout))
+        .map_err(|_| "timeout_failed")?;
+    stream
+        .write_all(command.as_bytes())
+        .map_err(|_| "write_failed")?;
+    stream.write_all(b"\n").map_err(|_| "write_failed")?;
+    stream
+        .shutdown(Shutdown::Write)
+        .map_err(|_| "shutdown_failed")?;
+    let mut out = Vec::new();
+    let mut limited = Read::take(
+        &mut stream,
+        (CTL_MAX_RESPONSE_BYTES as u64).saturating_add(1),
+    );
+    limited.read_to_end(&mut out).map_err(|_| "read_failed")?;
+    if out.len() > CTL_MAX_RESPONSE_BYTES {
+        return Err("response_too_large");
+    }
+    String::from_utf8(out).map_err(|_| "response_not_utf8")
+}
+
+fn fetch_snapshot(runtime_dir: &Path) -> Result<Snapshot, &'static str> {
+    let response = ctl_request_bounded(runtime_dir, "omarchy-state", CTL_TIMEOUT)?;
+    hypr::parse_state_response(&response).map_err(|_| "parse_failed")
+}
+
+fn initial_snapshot(runtime_dir: &Path) -> Result<Snapshot, &'static str> {
+    let mut last = "connect_failed";
+    for attempt in 0..INITIAL_ATTEMPTS {
+        match fetch_snapshot(runtime_dir) {
+            Ok(snapshot) => return Ok(snapshot),
+            Err(code) => last = code,
+        }
+        if attempt + 1 < INITIAL_ATTEMPTS {
+            std::thread::sleep(INITIAL_RETRY);
+        }
+    }
+    Err(last)
+}
+
+fn ensure_private_dir(path: &Path) -> Result<(), &'static str> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err("socket_dir_collision");
+            }
+            Ok(())
+        }
+        Err(err) if err.kind() == ErrorKind::NotFound => {
+            match fs::DirBuilder::new().mode(0o700).create(path) {
+                Ok(()) => fs::set_permissions(path, fs::Permissions::from_mode(0o700))
+                    .map_err(|_| "socket_dir_permissions_failed"),
+                Err(err) if err.kind() == ErrorKind::AlreadyExists => {
+                    let meta =
+                        fs::symlink_metadata(path).map_err(|_| "socket_dir_inspect_failed")?;
+                    if meta.file_type().is_symlink() || !meta.is_dir() {
+                        Err("socket_dir_collision")
+                    } else {
+                        Ok(())
+                    }
+                }
+                Err(_) => Err("socket_dir_create_failed"),
+            }
+        }
+        Err(_) => Err("socket_dir_inspect_failed"),
+    }
+}
+
+fn setup_socket_dir(signature: &str) -> Result<PathBuf, &'static str> {
+    let xdg = env::var_os("XDG_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .ok_or("missing_xdg_runtime_dir")?;
+    if xdg.as_os_str().is_empty() || !xdg.is_absolute() {
+        return Err("invalid_xdg_runtime_dir");
+    }
+    let hypr_dir = xdg.join("hypr");
+    ensure_private_dir(&hypr_dir)?;
+    let signature_dir = hypr_dir.join(signature);
+    ensure_private_dir(&signature_dir)?;
+    Ok(signature_dir)
+}
+
+fn bind_listener(path: &Path) -> Result<UnixListener, &'static str> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || meta.is_dir() {
+                return Err("socket_path_collision");
+            }
+            fs::remove_file(path).map_err(|_| "stale_socket_unlink_failed")?;
+        }
+        Err(err) if err.kind() == ErrorKind::NotFound => {}
+        Err(_) => return Err("socket_path_inspect_failed"),
+    }
+    let listener = UnixListener::bind(path).map_err(|_| "socket_bind_failed")?;
+    let setup = fs::set_permissions(path, fs::Permissions::from_mode(0o600)).and_then(|()| {
+        listener
+            .set_nonblocking(true)
+            .map_err(std::io::Error::other)
+    });
+    if setup.is_err() {
+        let _ = fs::remove_file(path);
+        return Err("socket_setup_failed");
+    }
+    Ok(listener)
+}
+
+enum Incoming {
+    Data(Vec<u8>),
+    Oversized,
+    Empty,
+}
+
+fn request_complete(buf: &[u8]) -> bool {
+    if buf.iter().any(|byte| *byte < 0x20 || *byte == 0x7f) {
+        return true;
+    }
+    if matches!(
+        buf,
+        b"j/status" | b"j/monitors" | b"j/workspaces" | b"j/clients"
+    ) {
+        return true;
+    }
+    let Some(expression) = buf.strip_prefix(b"dispatch ") else {
+        return false;
+    };
+    // A dispatch payload is complete only when its outer parentheses balance
+    // at the end. This avoids ending early after an inner closing parenthesis
+    // such as `hl.get_window("address:...")` if the request arrives split.
+    let mut depth = 0i32;
+    let mut in_string = false;
+    for &byte in expression {
+        if in_string {
+            if byte == b'\\' {
+                return true;
+            }
+            if byte == b'"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match byte {
+            b'"' => in_string = true,
+            b'(' => depth += 1,
+            b')' => {
+                depth -= 1;
+                if depth < 0 {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    !in_string && depth == 0
+}
+
+fn read_request(stream: &mut UnixStream) -> Incoming {
+    let _ = stream.set_read_timeout(Some(REQUEST_READ_TIMEOUT));
+    let mut buf = Vec::with_capacity(128);
+    let mut chunk = [0u8; 512];
+    loop {
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                if buf.len().saturating_add(n) > hypr::MAX_REQUEST_BYTES {
+                    return Incoming::Oversized;
+                }
+                buf.extend_from_slice(&chunk[..n]);
+                if request_complete(&buf) {
+                    break;
+                }
+            }
+            Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+            Err(err)
+                if err.kind() == ErrorKind::WouldBlock || err.kind() == ErrorKind::TimedOut =>
+            {
+                break;
+            }
+            Err(_) => return Incoming::Empty,
+        }
+    }
+    if buf.is_empty() {
+        Incoming::Empty
+    } else {
+        Incoming::Data(buf)
+    }
+}
+
+fn safe_authority_error(response: &str) -> String {
+    let line = response.lines().next().unwrap_or("").trim_end();
+    if line.starts_with("err")
+        && !line.is_empty()
+        && line.len() <= 160
+        && line.bytes().all(|byte| (0x20..=0x7e).contains(&byte))
+    {
+        line.to_string()
+    } else {
+        hypr::ERR_UNSUPPORTED.to_string()
+    }
+}
+
+fn handle_request(
+    request: Request,
+    snapshot: &Snapshot,
+    opts: &Options,
+    logger: &mut Logger,
+    immediate_poll: &mut bool,
+) -> String {
+    match request {
+        Request::Status => hypr::status_json(),
+        Request::Monitors => hypr::monitors_json(snapshot),
+        Request::Workspaces => hypr::workspaces_json(snapshot),
+        Request::Clients => hypr::clients_json(snapshot),
+        Request::Dispatch(expression) => {
+            if snapshot.locked {
+                logger.log("event dispatch_locked");
+                return "err locked".to_string();
+            }
+            let action = match hypr::parse_dispatch(&expression, snapshot) {
+                Ok(action) => action,
+                Err(code) => {
+                    logger.log("event dispatch_invalid");
+                    return code.to_string();
+                }
+            };
+            match action.authority_line() {
+                None => {
+                    logger.log("event dispatch_noop");
+                    "ok".to_string()
+                }
+                Some(line) => match ctl_request_bounded(&opts.runtime_dir, &line, CTL_TIMEOUT) {
+                    Ok(response) if response.starts_with("ok") => {
+                        *immediate_poll = true;
+                        logger.log("event dispatch_ok");
+                        "ok".to_string()
+                    }
+                    Ok(response) => {
+                        logger.log("event dispatch_rejected");
+                        safe_authority_error(&response)
+                    }
+                    Err(_) => {
+                        logger.log("event authority_error");
+                        "authority unavailable".to_string()
+                    }
+                },
+            }
+        }
+        Request::Unknown => {
+            logger.log("event request_unknown");
+            "unknown request".to_string()
+        }
+        Request::Invalid => {
+            logger.log("event request_invalid");
+            hypr::ERR_INVALID.to_string()
+        }
+    }
+}
+
+fn write_response(stream: &mut UnixStream, response: &str) -> bool {
+    let _ = stream.set_write_timeout(Some(REQUEST_WRITE_TIMEOUT));
+    if stream.write_all(response.as_bytes()).is_err() {
+        return false;
+    }
+    let _ = stream.flush();
+    let _ = stream.shutdown(Shutdown::Write);
+    true
+}
+
+fn accept_requests(
+    listener: &UnixListener,
+    snapshot: &Snapshot,
+    opts: &Options,
+    logger: &mut Logger,
+    immediate_poll: &mut bool,
+) {
+    for _ in 0..MAX_ACCEPTS_PER_ITERATION {
+        match listener.accept() {
+            Ok((mut stream, _)) => match read_request(&mut stream) {
+                Incoming::Data(bytes) => {
+                    let request = classify_request(&bytes);
+                    let response = handle_request(request, snapshot, opts, logger, immediate_poll);
+                    let _ = write_response(&mut stream, &response);
+                    if *immediate_poll {
+                        break;
+                    }
+                }
+                Incoming::Oversized => {
+                    logger.log("event request_invalid");
+                    let _ = write_response(&mut stream, hypr::ERR_INVALID);
+                }
+                Incoming::Empty => {}
+            },
+            Err(err) if err.kind() == ErrorKind::WouldBlock => break,
+            Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+}
+
+struct EventClient {
+    stream: UnixStream,
+    queue: Vec<u8>,
+    offset: usize,
+}
+
+impl EventClient {
+    fn new(stream: UnixStream) -> Option<Self> {
+        stream.set_nonblocking(true).ok()?;
+        Some(Self {
+            stream,
+            queue: Vec::new(),
+            offset: 0,
+        })
+    }
+
+    fn enqueue_line(&mut self, line: &str) -> bool {
+        let pending = self.queue.len().saturating_sub(self.offset);
+        let needed = line.len().saturating_add(1);
+        if pending.saturating_add(needed) > MAX_EVENT_QUEUE_BYTES {
+            return false;
+        }
+        self.queue.extend_from_slice(line.as_bytes());
+        self.queue.push(b'\n');
+        true
+    }
+
+    fn flush(&mut self) -> bool {
+        loop {
+            if self.offset >= self.queue.len() {
+                self.queue.clear();
+                self.offset = 0;
+                break;
+            }
+            match self.stream.write(&self.queue[self.offset..]) {
+                Ok(0) => return false,
+                Ok(n) => {
+                    self.offset += n;
+                    if self.offset >= self.queue.len() {
+                        self.queue.clear();
+                        self.offset = 0;
+                        break;
+                    }
+                }
+                Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+                Err(err) if err.kind() == ErrorKind::WouldBlock => break,
+                Err(_) => return false,
+            }
+        }
+        if self.offset > 0 && self.offset * 2 >= self.queue.len() {
+            self.queue.drain(..self.offset);
+            self.offset = 0;
+        }
+        let mut probe = [0u8; 64];
+        match self.stream.read(&mut probe) {
+            Ok(0) => return false,
+            Ok(_) => {}
+            Err(err) if err.kind() == ErrorKind::WouldBlock => {}
+            Err(err) if err.kind() == ErrorKind::Interrupted => {}
+            Err(_) => return false,
+        }
+        true
+    }
+}
+
+fn accept_event_clients(
+    listener: &UnixListener,
+    clients: &mut Vec<EventClient>,
+    logger: &mut Logger,
+) {
+    for _ in 0..MAX_ACCEPTS_PER_ITERATION {
+        match listener.accept() {
+            Ok((stream, _)) => {
+                if clients.len() < MAX_EVENT_CLIENTS {
+                    if let Some(client) = EventClient::new(stream) {
+                        clients.push(client);
+                        logger.log(&format!("event event_client count={}", clients.len()));
+                    }
+                } else {
+                    logger.log("event event_client_rejected");
+                }
+            }
+            Err(err) if err.kind() == ErrorKind::WouldBlock => break,
+            Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+}
+
+fn flush_event_clients(clients: &mut Vec<EventClient>, logger: &mut Logger) {
+    let mut dropped = 0usize;
+    let mut index = 0usize;
+    while index < clients.len() {
+        if clients[index].flush() {
+            index += 1;
+        } else {
+            clients.swap_remove(index);
+            dropped += 1;
+        }
+    }
+    if dropped > 0 {
+        logger.log(&format!("event event_clients_dropped count={dropped}"));
+    }
+}
+
+fn broadcast_events(clients: &mut Vec<EventClient>, events: &[String], logger: &mut Logger) {
+    let mut dropped = 0usize;
+    let mut index = 0usize;
+    while index < clients.len() {
+        let mut ok = true;
+        for event in events {
+            if !clients[index].enqueue_line(event) {
+                ok = false;
+                break;
+            }
+        }
+        if ok && clients[index].flush() {
+            index += 1;
+        } else {
+            clients.swap_remove(index);
+            dropped += 1;
+        }
+    }
+    if dropped > 0 {
+        logger.log(&format!("event event_clients_dropped count={dropped}"));
+    }
+}
+
+fn poll_authority(
+    runtime_dir: &Path,
+    snapshot: &mut Snapshot,
+    clients: &mut Vec<EventClient>,
+    logger: &mut Logger,
+    authority_down: &mut bool,
+) {
+    match fetch_snapshot(runtime_dir) {
+        Ok(next) => {
+            if *authority_down {
+                logger.log("event authority_recovered");
+                *authority_down = false;
+            }
+            let events = if clients.is_empty() {
+                Vec::new()
+            } else {
+                hypr::diff_events(snapshot, &next)
+            };
+            *snapshot = next;
+            if !events.is_empty() {
+                logger.log(&format!("event events count={}", events.len()));
+                broadcast_events(clients, &events, logger);
+            }
+        }
+        Err(_) => {
+            if !*authority_down {
+                logger.log("event authority_error");
+                *authority_down = true;
+            }
+        }
+    }
+}
+
+fn main() {
+    std::process::exit(run_main());
+}
+
+fn run_main() -> i32 {
+    let args: Vec<String> = env::args().skip(1).collect();
+    let opts = match parse_options(&args) {
+        Ok(opts) => opts,
+        Err(err) => {
+            eprintln!("compat-hypr: {err}");
+            usage();
+        }
+    };
+    let mut logger = Logger::new(opts.log.as_deref());
+    let mut snapshot = match initial_snapshot(&opts.runtime_dir) {
+        Ok(snapshot) => snapshot,
+        Err(code) => {
+            logger.log(&format!("event initial_state_error code={code}"));
+            return 1;
+        }
+    };
+    let socket_dir = match setup_socket_dir(&opts.signature) {
+        Ok(dir) => dir,
+        Err(code) => {
+            logger.log(&format!("event socket_dir_error code={code}"));
+            return 1;
+        }
+    };
+    let request_listener = match bind_listener(&socket_dir.join(".socket.sock")) {
+        Ok(listener) => listener,
+        Err(code) => {
+            logger.log(&format!("event request_socket_error code={code}"));
+            return 1;
+        }
+    };
+    let event_listener = match bind_listener(&socket_dir.join(".socket2.sock")) {
+        Ok(listener) => listener,
+        Err(code) => {
+            logger.log(&format!("event event_socket_error code={code}"));
+            return 1;
+        }
+    };
+    let mut clients: Vec<EventClient> = Vec::new();
+    let mut authority_down = false;
+    let mut immediate_poll = false;
+    let interval = Duration::from_millis(opts.interval_ms);
+    let mut next_poll = Instant::now() + interval;
+    logger.log("event ready");
+    loop {
+        accept_requests(
+            &request_listener,
+            &snapshot,
+            &opts,
+            &mut logger,
+            &mut immediate_poll,
+        );
+        if !immediate_poll {
+            accept_event_clients(&event_listener, &mut clients, &mut logger);
+        }
+        flush_event_clients(&mut clients, &mut logger);
+        let now = Instant::now();
+        if immediate_poll || now >= next_poll {
+            poll_authority(
+                &opts.runtime_dir,
+                &mut snapshot,
+                &mut clients,
+                &mut logger,
+                &mut authority_down,
+            );
+            immediate_poll = false;
+            next_poll = Instant::now() + interval;
+        }
+        std::thread::sleep(IDLE_SLEEP);
+    }
+}

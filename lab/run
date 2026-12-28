@@ -764,6 +764,13 @@ cmd_footprint() {
             ADAPTER_UNSTRIPPED=$(stat -c %s /tmp/pikes-adapter-unstripped)
             ADAPTER_STRIPPED=$(stat -c %s /tmp/pikes-adapter-stripped)
             ADAPTER_LDD=$(ldd "$ADAPTER_BIN" 2>&1 | tr "\n" ";")
+            HYPR_ADAPTER_BIN="$CARGO_TARGET_DIR/release/pikes-compat-hypr"
+            cp "$HYPR_ADAPTER_BIN" /tmp/pikes-hypr-adapter-unstripped
+            cp "$HYPR_ADAPTER_BIN" /tmp/pikes-hypr-adapter-stripped
+            strip /tmp/pikes-hypr-adapter-stripped
+            HYPR_ADAPTER_UNSTRIPPED=$(stat -c %s /tmp/pikes-hypr-adapter-unstripped)
+            HYPR_ADAPTER_STRIPPED=$(stat -c %s /tmp/pikes-hypr-adapter-stripped)
+            HYPR_ADAPTER_LDD=$(ldd "$HYPR_ADAPTER_BIN" 2>&1 | tr "\n" ";")
             DEPS_NORMAL=$(cargo tree --locked --offline --edges normal --prefix none 2>/dev/null | awk "NF {print \$1}" | sort -u | wc -l | tr -d " ")
             DEPS_ALL=$(cargo tree --locked --offline --edges all --prefix none 2>/dev/null | awk "NF {print \$1}" | sort -u | wc -l | tr -d " ")
             HOOK_STRINGS=present
@@ -864,6 +871,11 @@ cmd_footprint() {
                 printf "adapter_stripped_bytes=%s\n" "$ADAPTER_STRIPPED"
                 printf "adapter_ldd=%s\n" "$ADAPTER_LDD"
                 printf "adapter_ready_rss_source=lua-adapter-court artifact\n"
+                printf "hypr_adapter_binary=release-default-external-std-only\n"
+                printf "hypr_adapter_unstripped_bytes=%s\n" "$HYPR_ADAPTER_UNSTRIPPED"
+                printf "hypr_adapter_stripped_bytes=%s\n" "$HYPR_ADAPTER_STRIPPED"
+                printf "hypr_adapter_ldd=%s\n" "$HYPR_ADAPTER_LDD"
+                printf "deployment_stripped_bytes=%s\n" "$((STRIPPED + ADAPTER_STRIPPED + HYPR_ADAPTER_STRIPPED))"
             } > "$OUT/footprint.txt"
             . /pikes/lab/budgets.env
             BUDGET_OK=yes
@@ -879,7 +891,9 @@ cmd_footprint() {
             _check authority_baseline_rss_kib "$RSS_KIB" "$AUTHORITY_READY_RSS_KIB_BUDGET"
             _check adapter_unstripped_bytes "$ADAPTER_UNSTRIPPED" "$ADAPTER_BINARY_UNSTRIPPED_BYTES_BUDGET"
             _check adapter_stripped_bytes "$ADAPTER_STRIPPED" "$ADAPTER_BINARY_STRIPPED_BYTES_BUDGET"
-            _check deployment_stripped_bytes "$((STRIPPED + ADAPTER_STRIPPED))" "$DEPLOYMENT_STRIPPED_BYTES_BUDGET"
+            _check hypr_adapter_unstripped_bytes "$HYPR_ADAPTER_UNSTRIPPED" "$HYPR_ADAPTER_BINARY_UNSTRIPPED_BYTES_BUDGET"
+            _check hypr_adapter_stripped_bytes "$HYPR_ADAPTER_STRIPPED" "$HYPR_ADAPTER_BINARY_STRIPPED_BYTES_BUDGET"
+            _check deployment_stripped_bytes "$((STRIPPED + ADAPTER_STRIPPED + HYPR_ADAPTER_STRIPPED))" "$DEPLOYMENT_STRIPPED_BYTES_BUDGET"
             printf "budget_verdict=%s\n" "$BUDGET_OK" >> "$OUT/footprint.txt"
             cat "$OUT/footprint.txt"
             [ "$BUDGET_OK" = yes ] || exit 1'
@@ -2875,9 +2889,10 @@ commands:
   image       build the pinned minimal Arch/Rust lab image (explicit network phase)
   fetch       fetch Cargo dependencies into the bounded cache (explicit network phase)
   build       cargo build --locked --offline inside the bounded container
-  footprint   release default (no lab-hooks) build: unstripped/stripped size,
-              ldd, dependency counts, hook-string/command absence, RSS baseline
-              and permanent binary/dependency/RSS budget checks
+  footprint   release default (no lab-hooks) build: authority plus external
+              Lua/Hyprland compatibility adapter unstripped/stripped sizes, ldd,
+              dependency counts, hook-string/command absence, RSS baseline and
+              permanent binary/dependency/RSS budget checks
   budget      permanent architecture regression gate: source SLOC/per-module
               budgets, dependency counts, release binary size, authority ready
               RSS/idle CPU/context switches, steady-state allocation and

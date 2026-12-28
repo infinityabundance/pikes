@@ -94,7 +94,7 @@ NESTED_PRESENTER_SLOC=$(awk '
 ' src/backend/nested_worker.rs)
 check_le nested_presenter_sloc "$NESTED_PRESENTER_SLOC" "$NESTED_PRESENTER_SLOC_BUDGET"
 
-# --- External real-Lua compatibility adapter (separate from authority) -------
+# --- External compatibility adapters (separate from authority) --------------
 find src/compat_adapter src/bin -name '*.rs' | sort > /tmp/budget-adapter-files.txt
 awk '
 FNR == 1 {
@@ -152,7 +152,18 @@ ADAPTER_STRIPPED=$(stat -c %s /tmp/pikes-adapter-stripped)
 check_le adapter_binary_unstripped_bytes "$ADAPTER_UNSTRIPPED" "$ADAPTER_BINARY_UNSTRIPPED_BYTES_BUDGET"
 check_le adapter_binary_stripped_bytes "$ADAPTER_STRIPPED" "$ADAPTER_BINARY_STRIPPED_BYTES_BUDGET"
 printf 'budget_adapter_binary=unstripped_%s stripped_%s\n' "$ADAPTER_UNSTRIPPED" "$ADAPTER_STRIPPED"
-DEPLOYMENT_STRIPPED=$((STRIPPED + ADAPTER_STRIPPED))
+HYPR_ADAPTER_BIN="$CARGO_TARGET_DIR/release/pikes-compat-hypr"
+cp "$HYPR_ADAPTER_BIN" /tmp/pikes-hypr-adapter-unstripped
+cp "$HYPR_ADAPTER_BIN" /tmp/pikes-hypr-adapter-stripped
+strip /tmp/pikes-hypr-adapter-stripped
+HYPR_ADAPTER_UNSTRIPPED=$(stat -c %s /tmp/pikes-hypr-adapter-unstripped)
+HYPR_ADAPTER_STRIPPED=$(stat -c %s /tmp/pikes-hypr-adapter-stripped)
+printf 'hypr_adapter_unstripped_bytes=%s\n' "$HYPR_ADAPTER_UNSTRIPPED"
+printf 'hypr_adapter_stripped_bytes=%s\n' "$HYPR_ADAPTER_STRIPPED"
+check_le hypr_adapter_binary_unstripped_bytes "$HYPR_ADAPTER_UNSTRIPPED" "$HYPR_ADAPTER_BINARY_UNSTRIPPED_BYTES_BUDGET"
+check_le hypr_adapter_binary_stripped_bytes "$HYPR_ADAPTER_STRIPPED" "$HYPR_ADAPTER_BINARY_STRIPPED_BYTES_BUDGET"
+printf 'budget_hypr_adapter_binary=unstripped_%s stripped_%s\n' "$HYPR_ADAPTER_UNSTRIPPED" "$HYPR_ADAPTER_STRIPPED"
+DEPLOYMENT_STRIPPED=$((STRIPPED + ADAPTER_STRIPPED + HYPR_ADAPTER_STRIPPED))
 check_le deployment_stripped_bytes "$DEPLOYMENT_STRIPPED" "$DEPLOYMENT_STRIPPED_BYTES_BUDGET"
 printf 'budget_deployment_binary=stripped_%s\n' "$DEPLOYMENT_STRIPPED"
 

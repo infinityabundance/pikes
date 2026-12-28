@@ -56,6 +56,18 @@ fn collect_production_rust(dir: &Path, out: &mut Vec<PathBuf>) {
 
 /// Non-empty, non-comment physical lines before the first inline `#[cfg(test)]`
 /// module. This is the documented trusted-production size metric.
+fn collect_rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
+    let entries = fs::read_dir(dir).unwrap_or_else(|e| panic!("read {}: {e}", dir.display()));
+    for entry in entries {
+        let path = entry.expect("dir entry").path();
+        if path.is_dir() {
+            collect_rust_files(&path, out);
+        } else if path.extension().is_some_and(|ext| ext == "rs") {
+            out.push(path);
+        }
+    }
+}
+
 fn production_sloc(source: &str) -> usize {
     let mut count = 0;
     for line in source.lines() {
@@ -208,7 +220,23 @@ fn external_lua_adapter_is_separate_and_bounded() {
         shim.contains("function hl.bind"),
         "Lua recording shim present"
     );
-    let adapter_sloc = production_sloc(&protocol) + production_sloc(&bin);
+    // Match lab/budget.sh: sum production SLOC over every .rs source under
+    // src/compat_adapter/** and src/bin/** (external Lua + Hyprland adapters).
+    let mut adapter_files = Vec::new();
+    for subdir in ["src/compat_adapter", "src/bin"] {
+        collect_rust_files(&manifest.join(subdir), &mut adapter_files);
+    }
+    adapter_files.sort();
+    assert!(
+        !adapter_files.is_empty(),
+        "expected external adapter Rust sources"
+    );
+    let adapter_sloc: usize = adapter_files
+        .iter()
+        .map(|file| {
+            production_sloc(&fs::read_to_string(file).expect("read external adapter source"))
+        })
+        .sum();
     let adapter_budget = budget(&map, "ADAPTER_RUST_SLOC_BUDGET");
     println!("architecture_budget: adapter_rust_sloc={adapter_sloc} budget={adapter_budget}");
     assert!(
@@ -275,6 +303,71 @@ fn external_lua_adapter_is_separate_and_bounded() {
                 "authority source {rel} must not reference external Lua adapter token {token:?}"
             );
         }
+    }
+}
+
+#[test]
+fn external_hyprland_adapter_is_separate_and_bounded() {
+    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let bin = fs::read_to_string(manifest.join("src/bin/pikes-compat-hypr.rs"))
+        .expect("read Hyprland adapter binary");
+    let module = fs::read_to_string(manifest.join("src/compat_adapter/hypr_ipc.rs"))
+        .expect("read Hyprland adapter module");
+    assert!(
+        bin.contains("pikes-compat-hypr"),
+        "Hyprland adapter binary target present"
+    );
+    assert!(
+        bin.contains("#[path = \"../compat_adapter/hypr_ipc.rs\"]"),
+        "Hyprland adapter must include the standalone pure module by path"
+    );
+    for needle in [
+        "pub fn parse_state_response",
+        "pub fn parse_dispatch",
+        "pub fn diff_events",
+        "pub fn monitors_json",
+        "pub fn workspaces_json",
+        "pub fn clients_json",
+    ] {
+        assert!(
+            module.contains(needle),
+            "Hyprland adapter module must own {needle:?}"
+        );
+    }
+    for (name, source) in [("hypr binary", &bin), ("hypr module", &module)] {
+        for token in [
+            "pikes::",
+            "Command::new",
+            "std::process::Command",
+            "mlua",
+            "hl_shim",
+            "pikes-compat-lua",
+        ] {
+            assert!(
+                !source.contains(token),
+                "{name} must stay standalone without token {token:?}"
+            );
+        }
+    }
+    for token in [
+        "std::fs",
+        "std::net",
+        "std::process",
+        "std::os::unix::net",
+        "UnixStream",
+        "UnixListener",
+    ] {
+        assert!(
+            !module.contains(token),
+            "pure hypr protocol module must not contain I/O token {token:?}"
+        );
+    }
+    let lib = fs::read_to_string(manifest.join("src/lib.rs")).expect("read lib.rs");
+    for token in ["compat_adapter", "hypr_ipc", "pikes-compat-hypr"] {
+        assert!(
+            !lib.contains(token),
+            "authority library must not reference external Hyprland adapter token {token:?}"
+        );
     }
 }
 
