@@ -10,6 +10,7 @@ mod control_plane;
 mod foreign_toplevel;
 #[cfg(feature = "lab-hooks")]
 mod hooks;
+mod hyprland_mapping;
 mod in_process;
 mod input_source;
 mod lock_auth;
@@ -1084,6 +1085,7 @@ pub struct SessionState {
     pub(crate) decoration_records: std::collections::HashMap<ObjectId, DecorationRecord>,
     pub(crate) selection: selection::SelectionState,
     pub(crate) foreign_toplevel: foreign_toplevel::ForeignToplevelState,
+    pub(crate) hyprland_mapping: hyprland_mapping::HyprlandMappingState,
     pub(crate) hierarchy: surface::SurfaceHierarchy,
     pub(crate) staged_commits: Vec<StagedCommit>,
     pub(crate) next_hierarchy_order: u64,
@@ -3129,6 +3131,7 @@ impl SessionState {
             self.handle_lock_owner_lost(connection, true);
             self.forget_client_selection(connection);
             self.forget_foreign_toplevel_connection(connection);
+            self.forget_hyprland_mapping_connection(connection);
             self.forget_client_input(connection);
             let keys: Vec<SurfaceKey> = self
                 .surfaces
@@ -5783,6 +5786,7 @@ pub fn run_session(mut config: SessionConfig) -> Result<(), String> {
     wayland::create_decoration_global(&dh);
     wayland::create_session_lock_global(&dh);
     foreign_toplevel::create_global(&dh);
+    hyprland_mapping::create_global(&dh);
     let output_manager_state = OutputManagerState::new_with_xdg_output::<SessionState>(&dh);
 
     let output = Output::new(
@@ -5844,6 +5848,7 @@ pub fn run_session(mut config: SessionConfig) -> Result<(), String> {
         decoration_records: std::collections::HashMap::new(),
         selection: selection::SelectionState::default(),
         foreign_toplevel: foreign_toplevel::ForeignToplevelState::default(),
+        hyprland_mapping: hyprland_mapping::HyprlandMappingState::default(),
         hierarchy: surface::SurfaceHierarchy::default(),
         staged_commits: Vec::new(),
         next_hierarchy_order: 1,
@@ -6371,6 +6376,7 @@ mod tests {
             decoration_records: std::collections::HashMap::new(),
             selection: selection::SelectionState::default(),
             foreign_toplevel: foreign_toplevel::ForeignToplevelState::default(),
+            hyprland_mapping: hyprland_mapping::HyprlandMappingState::default(),
             hierarchy: surface::SurfaceHierarchy::default(),
             staged_commits: Vec::new(),
             next_hierarchy_order: 1,

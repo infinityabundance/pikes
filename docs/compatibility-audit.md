@@ -152,17 +152,23 @@ color/CTM logic.
   `hyprland_toplevel_export_manager_v1`, and `HyprlandWindow` surface
   extensions exist, but no shell QML use of `HyprlandWindow`/`visibleMask` was
   observed. They remain `intentional_exclusion` with explicit re-audit notes.
-- `hyprland_toplevel_mapping_manager_v1`: **HYPOTHESIS / PENDING LIVE CHECK** —
-  Quickshell binary binds it, and stock shell reads `Hyprland.toplevels[i].wayland`
-  (`shell/plugins/dock/Dock.qml:100`). Standard foreign-toplevel protocols are
-  separately required (`ext_foreign_toplevel_list_v1`,
-  `zwlr_foreign_toplevel_manager_v1`); D146 implements only bounded
-  `zwlr_foreign_toplevel_manager_v1` v3 and its real unmodified-shell
-  `ActiveWindow`/`ToplevelManager` court (`omarchy-court-1798492589` PASS 4/0)
-  passes at software-headless 320x240, while `ext_foreign_toplevel_list_v1`
-  remains absent; whether this private mapping protocol is genuinely required
-  is still pending live shell verification. Kept as a provisional
-  `intentional_exclusion`; a live shell audit must revisit it before release.
+- `hyprland_toplevel_mapping_manager_v1`: **IMPLEMENTED bounded authority
+  subset (D148)** — Quickshell binary binds it and stock shell reads
+  `Hyprland.toplevels[i].wayland` (`shell/plugins/dock/Dock.qml:100`). Pikes
+  now advertises `hyprland_toplevel_mapping_manager_v1` v1 from the exact
+  official XML (`protocols/hyprland/hyprland-toplevel-mapping-v1.xml`, pinned
+  `wayland-scanner =0.31.11`, no new lock crate) and maps same-connection
+  live/non-closed wlr foreign-toplevel handles to authority stable synthetic
+  `0x<window_id>` addresses (same as `pikes-compat-hypr`), with `failed` for
+  closed/stale/unknown/wrong-connection targets, 16/4 managers, 64
+  handles/manager, over-limit protocol error and one-shot/destroy cleanup
+  (`docs/contracts.md` §58). Both real unmodified-shell courts
+  (`omarchy-court-1798493913` PASS 4/0) record
+  `warn_hyprland_toplevel_mapping=0`; default `tests/hyprland_mapping.rs`
+  (3 tests) proves real-client binding/mapping/failures/bounds. Pikes still
+  does not advertise `ext_foreign_toplevel_list_v1`; the ext request fails
+  closed (`failed`), and no real-shell internal handle-request/Dock-mapping
+  proof or full mapping behavioral row is claimed.
 
 ## 4. Wayland protocol and global dependencies observed in the shell
 
@@ -489,15 +495,18 @@ values must be `verified:<outcome>[:<mechanism>]` in the differential gate.
   captured pixels/hashes in status/journal/diagnose/events.
 - Per-client minimum protocol versions are provisional floors pending live
   client probes; advertising a version does not prove behavior.
-- `HyprlandWindow` surface extensions / `hyprland_toplevel_mapping_manager_v1`
-  remain pending live shell verification; D146's real-shell court
-  `omarchy-court-1798492589` PASS 4/0 covers only bounded authority
+- `HyprlandWindow` surface extensions remain pending live shell verification;
+  D148 implements bounded authority `hyprland_toplevel_mapping_manager_v1` v1
+  (`docs/contracts.md` §58; both real-shell courts in
+  `omarchy-court-1798493913` PASS 4/0 record
+  `warn_hyprland_toplevel_mapping=0`); D146's real-shell court
+  `omarchy-court-1798492589` PASS 4/0 covers bounded authority
   `zwlr_foreign_toplevel_manager_v1` v3 via `ActiveWindow`/`ToplevelManager`
   (D147 resolves bar middle-click PASS via shell ToplevelManager in
   `omarchy-court-1798493272`), while D144's external adapter serves only the
   closed `.socket.sock`/`.socket2.sock` subset in `docs/contracts.md` §54 and
-  there is still no `hyprland_toplevel_mapping_v1`/`hyprland_focus_grab_v1`/
-  `hyprland_global_shortcuts_v1` protocol.
+  there is still no `hyprland_focus_grab_v1`/`hyprland_global_shortcuts_v1`
+  protocol.
 - The D82/D90 vertical slice adds a separate external adapter process/binary
   and authority native binding records + a private adapter socket; the
   authority still links no Lua runtime, no `hyprctl`/IPC event socket, no
@@ -642,8 +651,11 @@ values must be `verified:<outcome>[:<mechanism>]` in the differential gate.
   requests/ping/menu/workspace reaction. D144 still has no `hyprctl` binary/
   commands (`hyprctl` absent in pinned primary image; expected warnings
   `hyprctl=8`, global-shortcut=46, DBus=8, PipeWire=1, network=1, `python3`=25,
-  `inotifywait`=1, theme-state=1, Qt ABI=1 may vary), no `hyprland_toplevel_mapping_v1`/
-  mapping/focus-grab/global-shortcut protocols (D146 adds bounded authority
+  `inotifywait`=1, theme-state=1, Qt ABI=1 may vary), no focus-grab/global-
+  shortcut protocols (D148 implements bounded authority
+  `hyprland_toplevel_mapping_manager_v1` v1 with
+  `warn_hyprland_toplevel_mapping=0` in both real-shell courts of
+  `omarchy-court-1798493913` PASS 4/0; D146 adds bounded authority
   `zwlr_foreign_toplevel_manager_v1` v3 with real-shell ActiveWindow court
   `omarchy-court-1798492589` PASS 4/0; D147 resolves bar middle-click PASS via
   shell ToplevelManager in `omarchy-court-1798493272`), no

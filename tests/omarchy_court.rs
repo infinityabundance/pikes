@@ -2884,6 +2884,7 @@ fn log_line_count(log: &str, needles: &[&str]) -> usize {
 struct ShellLogSummary {
     hyprland_unset: usize,
     hyprland_ipc_errors: usize,
+    hyprland_toplevel_mapping: usize,
     hyprctl: usize,
     dbus: usize,
     pipewire: usize,
@@ -2924,6 +2925,10 @@ fn real_shell_log_summary(shell: &AppProc, what: &str) -> ShellLogSummary {
     ShellLogSummary {
         hyprland_unset: log_line_count(&log, &["hyprland_instance_signature is unset"]),
         hyprland_ipc_errors: log_line_count(&log, &["quickshell.hyprland.ipc"]),
+        hyprland_toplevel_mapping: log_line_count(
+            &log,
+            &["compositor does not support hyprland-toplevel-mapping-v1"],
+        ),
         hyprctl: log_line_count(&log, &["hyprctl"]),
         dbus: log_line_count(&log, &["dbus"]),
         pipewire: log_line_count(&log, &["pipewire"]),
@@ -5443,6 +5448,10 @@ fn unmodified_omarchy_shell_consumes_external_hyprland_ipc_adapter() {
         !lower_log.contains("unable to find hyprland socket"),
         "shell log must not report a missing hyprland socket; log={full_log}"
     );
+    assert_eq!(
+        log_summary.hyprland_toplevel_mapping, 0,
+        "Quickshell must not warn that hyprland-toplevel-mapping-v1 is unsupported; log={full_log}"
+    );
     let global_shortcut = log_line_count(&full_log, &["globalshortcut", "global shortcut"]);
     assert!(
         log_summary.hyprctl > 0,
@@ -5533,13 +5542,13 @@ fn unmodified_omarchy_shell_consumes_external_hyprland_ipc_adapter() {
          recovery_detect_us={detect_us} recovery_recover_us={recover_us}\n\
          post_recovery_adapter_requests=ok post_recovery_ping=ok post_recovery_menu_hide=ok post_recovery_workspace_2_dispatch=ok\n\
          post_recovery_workspace_2_bar_band_hash={:#018x} post_recovery_reopen_menu=ok post_recovery_hide_menu=ok\n\
-         shell_log_clean=true warn_hyprland_instance_signature_unset={} warn_hyprland_ipc_errors={} missing_socket_warning=0\n\
+         shell_log_clean=true warn_hyprland_instance_signature_unset={} warn_hyprland_ipc_errors={} warn_hyprland_toplevel_mapping={} missing_socket_warning=0\n\
          warn_hyprctl_missing={} warn_global_shortcut_protocol={global_shortcut} warn_dbus_unavailable={} warn_pipewire_unavailable={} warn_network_unavailable={} warn_python3_missing={} warn_inotifywait_missing={} warn_theme_state_missing={} warn_qt_abi_mismatch={}\n\
          events_seen={}\n\
          bar_pointer_click=NOT_RUN (no deterministic pointer click coordinate proof in this court; real shell consumed adapter dispatch and rendered bar changes)\n\
          session_lock_with_real_shell=PASS (LockFixtureClient locked the real shell session; adapter reads answered, dispatch returned err locked, state stayed unchanged; unlock restored the shell scene; shell and adapter PIDs unchanged)\n\
          non_claim_hyprctl=no hyprctl binary in pinned primary image; hyprctl commands are not implemented or exercised\n\
-         non_claim_protocols=no ToplevelManager/foreign-toplevel/mapping/global-shortcut/focus-grab protocols in Pikes; expected Quickshell warnings remain\n\
+         non_claim_protocols=no global-shortcut/focus-grab protocols in Pikes; hyprland-toplevel-mapping-v1 warning asserted 0; other expected Quickshell warnings remain\n\
          non_claim_startup_cover=adapter serves only .socket.sock/.socket2.sock; shell startup-cover.sock is absent and the shell logs its bounded QLocalSocket ServerNotFoundError retries\n\
          non_claim_services=no DBus/PipeWire/NetworkManager/UPower/PAM/polkit/network/audio/tray functionality in minimal lab container; no python collectors; no physical GPU/DRM/input/seat/login; software-headless only\n\
          non_claim_menu=menu overlay layer/scene/output observed; full menu item functionality not exercised\n\
@@ -5571,6 +5580,7 @@ fn unmodified_omarchy_shell_consumes_external_hyprland_ipc_adapter() {
         rec_ws2_stats.bar_band_hash,
         log_summary.hyprland_unset,
         log_summary.hyprland_ipc_errors,
+        log_summary.hyprland_toplevel_mapping,
         log_summary.hyprctl,
         log_summary.dbus,
         log_summary.pipewire,
@@ -6382,6 +6392,10 @@ fn unmodified_omarchy_shell_toplevel_manager_tracks_active_window() {
         !lower_log.contains("unable to find hyprland socket"),
         "shell log must not report a missing hyprland socket; log={full_log}"
     );
+    assert_eq!(
+        log_summary.hyprland_toplevel_mapping, 0,
+        "Quickshell must not warn that hyprland-toplevel-mapping-v1 is unsupported; log={full_log}"
+    );
     let foreign_toplevel_warnings = log_line_count(
         &full_log,
         &[
@@ -6452,10 +6466,10 @@ fn unmodified_omarchy_shell_toplevel_manager_tracks_active_window() {
          recovery_widget_item_width={} recovery_widget_matches_pre_geometry=true recovery_window_a_present=true recovery_stale_close_count=0\n\
          final_widget_hidden_geometry={final_hidden:?}\n\
          final_output_hash={:#018x} final_bar_band_hash={:#018x} final_bar_matches_baseline=true\n\
-         shell_log_clean=true warn_hyprland_instance_signature_unset={} warn_hyprland_ipc_errors={} warn_foreign_toplevel_toplevelmanager={foreign_toplevel_warnings}\n\
+         shell_log_clean=true warn_hyprland_instance_signature_unset={} warn_hyprland_ipc_errors={} warn_hyprland_toplevel_mapping={} warn_foreign_toplevel_toplevelmanager={foreign_toplevel_warnings}\n\
          warn_hyprctl_missing={} warn_dbus_unavailable={} warn_pipewire_unavailable={} warn_network_unavailable={} warn_python3_missing={} warn_inotifywait_missing={} warn_theme_state_missing={} warn_qt_abi_mismatch={}\n\
          toplevel_manager_binding_proof=omarchy.active-window widget enabled via real shell IPC tracked title/app_id/active focus/close/hide through Quickshell ToplevelManager; no internal protocol logs claimed\n\
-         non_claim_protocols=no hyprland_toplevel_mapping_manager_v1/global-shortcut/focus-grab; no full shell certification; only software-headless 320x240\n\
+         non_claim_protocols=no global-shortcut/focus-grab; hyprland-toplevel-mapping-v1 warning asserted 0; no full shell certification; only software-headless 320x240\n\
          non_claim_services=no DBus/PipeWire/NetworkManager/UPower/PAM/polkit/network/audio/tray; no python collectors; no physical GPU/DRM/input/seat/login; no hyprctl\n\
          non_claim_menu=menu not exercised in this focused ToplevelManager court\n\
          shell_descendant_count={descendant_count} shell_children_reaped=true shell_gone=true adapter_gone=true session_quit=true\n\
@@ -6511,6 +6525,7 @@ fn unmodified_omarchy_shell_toplevel_manager_tracks_active_window() {
         final_stats.bar_band_hash,
         log_summary.hyprland_unset,
         log_summary.hyprland_ipc_errors,
+        log_summary.hyprland_toplevel_mapping,
         log_summary.hyprctl,
         log_summary.dbus,
         log_summary.pipewire,

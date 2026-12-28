@@ -156,6 +156,24 @@ impl SessionState {
         })
     }
 
+    pub(super) fn foreign_toplevel_handle_key(
+        &self,
+        handle: &ZwlrForeignToplevelHandleV1,
+        connection: ConnectionId,
+    ) -> Option<SurfaceKey> {
+        if !handle.is_alive() {
+            return None;
+        }
+        let data = handle.data::<ForeignToplevelHandleData>()?;
+        if data.connection != connection {
+            return None;
+        }
+        if !self.foreign_toplevel_handle_active(&handle.id(), data) {
+            return None;
+        }
+        Some(data.key)
+    }
+
     pub(super) fn forget_foreign_toplevel_connection(&mut self, connection: ConnectionId) {
         if self.foreign_toplevel.managers.is_empty() {
             return;

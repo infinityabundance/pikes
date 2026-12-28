@@ -8798,3 +8798,63 @@ accelerated paths.
   change; no layer ranking/stacking change; no physical GPU/DRM/input/seat/
   login; no full shell certification; D146 non-claims (`parent`, maximize/
   minimize/geometry/icon/pinned properties, `hyprctl`) remain unchanged.
+
+## 58. Bounded `hyprland_toplevel_mapping_v1` (v1) authority support (D148)
+
+- **Scope / protocol.** The authority advertises
+  `hyprland_toplevel_mapping_manager_v1` version 1 from the exact official
+  `protocols/hyprland/hyprland-toplevel-mapping-v1.xml` (BSD-licensed copy),
+  generated at build time with pinned `wayland-scanner = "=0.31.11"`
+  (`generate_interfaces!`/`generate_server_code!` mirroring the
+  wayland-protocols macro). Interfaces/messages/args keep official names:
+  manager requests `get_window_for_toplevel` (new
+  `hyprland_toplevel_window_mapping_handle_v1`, object
+  `ext_foreign_toplevel_handle_v1`), `get_window_for_toplevel_wlr` (new
+  handle, object `zwlr_foreign_toplevel_handle_v1`), `destroy`; handle events
+  `window_address(uint address_hi, uint address)`, `failed()`, request
+  `destroy`. No other crate, lock package or Hyprland IPC behavior is added;
+  external `pikes-compat-hypr` remains required/unchanged.
+- **Bounds / failure policy.** At most 16 managers globally and 4 per
+  connection; each manager tracks at most 64 mapping handles (`MAX_LAYERS *
+  2`). Manager `destroy` drops tracking while created handle objects remain
+  valid until their own `destroy` (their one-shot result was already emitted;
+  no further events are sent); disconnect removes all tracked managers and
+  handles for that connection. Over-capacity manager bind and handle creation
+  fail closed with a protocol error on the manager (`post_error(0, ...)`) and
+  do not accumulate state; the adversarial/overflow connection is isolated
+  from healthy clients.
+- **Mapping semantics.** `get_window_for_toplevel_wlr` validates the target
+  belongs to the same client/connection, is alive/non-closed and is an active
+  handle tracked by `ForeignToplevelState` for an authoritative WM window
+  (`foreign_toplevel_handle_key`). If `SessionState::window_id_for(key)`
+  yields a nonzero authority window id, the handle emits
+  `window_address((id >> 32) as u32, id as u32)` (small ids have `hi=0`,
+  `lo=window_id`; synthetic `0x<window_id>` matches `pikes-compat-hypr`
+  `j/clients`); otherwise it emits `failed`. Closed, stale, unknown,
+  unmapped and wrong-connection targets emit `failed`; handles are one-shot
+  and later/unknown requests are ignored without panicking. Lock state is
+  metadata-only and does not alter mapping; closed targets still fail.
+  Addresses derive from authority window identity, so they are stable across
+  worker epochs/replacement. Pikes does not advertise
+  `ext_foreign_toplevel_list_v1`; `get_window_for_toplevel` still initializes
+  the new handle object and immediately emits `failed`.
+- **Tests / real-shell evidence.** `tests/hyprland_mapping.rs` (real
+  `wayland-client`, `wayland-protocols-wlr` and generated client code from the
+  same XML; 3 tests) covers global v1, exact address/hi-lo, one-shot repeat,
+  lock neutrality, worker SIGKILL stability, closed/stopped `failed`, two
+  client isolation, manager/handle bounds and overflow/disconnect cleanup.
+  `tests/omarchy_court.rs` tracks `warn_hyprland_toplevel_mapping` and asserts
+  0 in both unmodified-shell courts; `omarchy-court-1798493913` PASS 4/0 with
+  `warn_hyprland_toplevel_mapping=0` in both (ToplevelManager court also
+  `warn_foreign_toplevel_toplevelmanager=0`) and prior warning counts kept.
+  Default `test-1798494045` 495 passed/0 failed/43 ignored;
+  `budget-1798494087` PASS / `footprint-1798494136` `budget_verdict=yes`
+  (deliberate measured SLOC ceiling revisions 40,000→40,500 and
+  49,000→49,500; authority 40,017/40,500, deployment 48,894/49,500; no
+  binary/deps/lock ceiling revisions).
+- **Non-claims.** No `ext_foreign_toplevel_list_v1`; no real-shell internal
+  handle-request/Dock-mapping proof beyond warning absence and default tests;
+  no `hyprland_focus_grab_v1`, `hyprland_global_shortcuts_v1`, `hyprctl`,
+  general Hyprland dispatch/Lua or other Hyprland-private protocols; no
+  physical GPU/DRM/input/seat/login; no full shell certification; locking
+  does not gate metadata mapping.

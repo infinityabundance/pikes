@@ -10746,3 +10746,85 @@ no host devices, no Python). Artifacts are fresh under `lab/artifacts/`.
   shell certification; D146 non-claims (`parent`, maximize/minimize/geometry/
   icon/pinned properties, Hyprland toplevel mapping protocol, `hyprctl`) remain
   unchanged.
+
+### D148 evidence — bounded `hyprland_toplevel_mapping_v1` (v1) authority support
+
+- **Scope/dependency:** new `protocols/hyprland/hyprland-toplevel-mapping-v1.xml`
+  (exact official Hyprland/Quickshell XML including BSD license), new
+  `src/session/hyprland_mapping.rs` (generated server module via
+  `wayland_scanner::generate_interfaces!`/`generate_server_code!` from that
+  XML; authority global `hyprland_toplevel_mapping_manager_v1` v1), a bounded
+  `foreign_toplevel_handle_key` accessor in `src/session/foreign_toplevel.rs`
+  and global/state/disconnect wiring in `src/session/mod.rs`. `Cargo.toml`
+  adds direct normal `wayland-scanner = "=0.31.11"` (already in
+  `Cargo.lock`/registry cache; `Cargo.lock` only adds `"wayland-scanner"` to
+  the `pikes` dependency list; no other crate, lock packages stay 125, deps
+  stay 64 normal / 70 all).
+- **Semantics/bounds:** 16 managers global / 4 per connection; 64 mapping
+  handles per manager; over-limit manager bind or handle creation is a
+  protocol error (`post_error(0, ...)` on the manager) with no unbounded
+  state; manager destroy drops tracking (created handles remain valid until
+  their destroy; no further events), handle destroy/disconnect clean up
+  tracked resources. `get_window_for_toplevel_wlr` validates same
+  client/connection and live/non-closed `ForeignToplevelState` handle, then
+  emits `window_address(hi, lo)` from `SessionState::window_id_for(key)`
+  (`hi=0`/`lo=window_id` for small ids; `0x<window_id>` matches
+  `pikes-compat-hypr` `j/clients`) or `failed` for closed/stale/unknown/
+  unmapped/wrong-connection targets. One-shot handles emit their result once;
+  lock is metadata-only and does not alter mapping; addresses are authority
+  state and stable across worker epochs. Pikes does not advertise
+  `ext_foreign_toplevel_list_v1`; `get_window_for_toplevel` initializes the
+  new handle and immediately emits `failed`. External `pikes-compat-hypr`
+  remains required/unchanged.
+- **Default tests:** new `tests/hyprland_mapping.rs` (real `wayland-client` +
+  `wayland-protocols-wlr` + generated client code from the same XML, 3 tests)
+  PASS (`shell-1798493885` 3/0): v1 global advertisement, exact hi/lo and
+  reconstructed `0x<window_id>` from `omarchy-state`, one-shot repeat,
+  lock-neutral mapping, worker SIGKILL epoch 1→2 same address, closed window
+  and stopped foreign manager `failed`, two-client isolation/teardown,
+  manager destroy slot reuse + handle destroy validity, 4/conn + 16/global
+  manager overflow, 64 handles success + 65th protocol error, disconnect
+  cleanup and healthy fresh-client remap. Ext-handle request is compile-only/
+  non-claimed because the absent ext global prevents constructing one.
+- **Real-shell evidence:** `tests/omarchy_court.rs` tracks
+  `warn_hyprland_toplevel_mapping` and asserts 0 in both real unmodified-shell
+  courts while preserving prior warnings assertions. Full
+  `omarchy-court-1798493913` PASS **4 passed / 0 failed** (software-headless
+  320x240, signature `pikes-hypr-court`, container peak 562,864,128 B, oom 0):
+  Hyprland IPC court log summary
+  `warn_hyprland_instance_signature_unset=0 warn_hyprland_ipc_errors=0
+  warn_hyprland_toplevel_mapping=0 missing_socket_warning=0` and expected
+  `warn_hyprctl_missing=8`, `warn_global_shortcut_protocol=46`, DBus=8,
+  PipeWire=1, network=1, python3=25, inotifywait=1, theme-state=1, Qt ABI=1;
+  ToplevelManager court log summary
+  `warn_hyprland_instance_signature_unset=0 warn_hyprland_ipc_errors=0
+  warn_hyprland_toplevel_mapping=0 warn_foreign_toplevel_toplevelmanager=0`.
+  The warning-absence plus default real-client binding tests are the evidence;
+  no internal Quickshell protocol-log or Dock-mapping claim is made.
+- **Budget/footprint (deliberate measured revision):** fresh bounded lab
+  `test-1798494045` **495 passed / 0 failed / 43 ignored**;
+  `budget-1798494087` PASS and `footprint-1798494136` `budget_verdict=yes`:
+  authority **40,017/40,500 SLOC** in 44 files (was 39,688/43; +329; 483
+  headroom), `src/session/mod.rs` raw **6,783/6,800**, deployment
+  **48,894/49,500 SLOC** (+329; 606 headroom), renderer 1,936/1,980, nested
+  1,214/1,225, adapter 3,466/3,550, client presentation 2,261/2,360.
+  `SOURCE_TOTAL_SLOC_BUDGET` deliberately revised 40,000→40,500 and
+  `DEPLOYMENT_SLOC_BUDGET` 49,000→49,500 for measured headroom; no code moved
+  or excluded. Unstripped authority 34,897,736/35,650,000 B, stripped
+  3,979,752/4,100,000 B, deployment stripped 5,087,632/5,185,000 B, Lua
+  adapter 2,074,832/2,500,000 B and 615,176/1,048,576 B, Hyprland adapter
+  1,708,896/1,760,000 B and 492,704/512,000 B, ready RSS budget 4,512/6,144
+  KiB, footprint baseline 4,348/6,144 KiB, idle CPU 0 ns/ctx 0, deps 64
+  normal/70 all/125 lock unchanged; no binary ceiling revision.
+- **Validation artifacts:** `doctor-1798493623` PASS; `fmt-1798493908` PASS;
+  `shell-1798493885` 3/0; `omarchy-court-1798493913` 4/0;
+  `clippy-1798493968` PASS; `test-1798494045` 495/0/43;
+  `budget-1798494087` PASS; `footprint-1798494136` `budget_verdict=yes`.
+  See `docs/decisions.md` D148, `docs/contracts.md` §58 and
+  `docs/architecture-budget.md` D148.
+- **Non-claims:** no `ext_foreign_toplevel_list_v1`; no Quickshell internal
+  handle-request or Dock-mapping proof beyond warning absence/default tests;
+  no `hyprland_focus_grab_v1`, `hyprland_global_shortcuts_v1`, `hyprctl`,
+  general Hyprland dispatch/Lua or other Hyprland-private protocols; no
+  physical GPU/DRM/input/seat/login; no full shell certification; lock does
+  not gate metadata mapping.

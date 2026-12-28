@@ -9997,3 +9997,113 @@ integration or model is implemented.
   popup state-only region commits fail to refresh pointer focus; or the
   real-shell court claims bar middle-click without observed bar pointer focus
   and shell `ToplevelManager` close evidence.
+
+## D148 Bounded `hyprland_toplevel_mapping_v1` (v1) authority support
+
+- **Problem:** Quickshell's `HyprlandToplevelMappingManager` warned
+  "Compositor does not support hyprland-toplevel-mapping-v1" because Pikes
+  advertised no `hyprland_toplevel_mapping_manager_v1` global. The real
+  unmodified Omarchy shell could not map wlr foreign-toplevel handles to
+  Pikes stable synthetic addresses (`0x<window_id>`, the same address space as
+  the external `pikes-compat-hypr` adapter's `j/clients`).
+- **Decision:** add `protocols/hyprland/hyprland-toplevel-mapping-v1.xml`
+  (exact official Hyprland/Quickshell XML including its BSD license) and
+  protocol codegen in new `src/session/hyprland_mapping.rs` using direct
+  normal dependency `wayland-scanner = "=0.31.11"` (already present in
+  `Cargo.lock` and the registry cache; the `pikes` package dependency list
+  adds `wayland-scanner`; no other crate, no new lock package: 125 lock
+  packages unchanged, deps 64 normal / 70 all unchanged). The generated
+  server module mirrors the wayland-protocols `protocol_macro` pattern
+  (`generate_interfaces!` + `generate_server_code!`, importing
+  `wayland_server`, core protocol interfaces,
+  `wayland_protocols::ext::foreign_toplevel_list::v1::server::*` and the
+  existing Smithay-reexported wlr foreign-toplevel types/interfaces). The
+  authority advertises global `hyprland_toplevel_mapping_manager_v1` v1
+  alongside its other globals. Pikes does **not** advertise
+  `ext_foreign_toplevel_list_v1`: `get_window_for_toplevel` still initializes
+  the new handle object and immediately emits `failed` (bounded valid
+  response).
+- **Semantics and bounds:** at most 16 managers globally and 4 per connection
+  (same style as D146); each manager is bounded to 64 mapping-handle records
+  (`MAX_LAYERS * 2`). Manager `destroy` drops its tracking while created
+  handles stay valid until their own `destroy` (they already received their
+  one-shot result and never get further events); client disconnect drops all
+  tracked managers/handles for the connection. Over-capacity manager bind and
+  handle creation fail closed with a protocol error on the manager
+  (`post_error(0, ...)`) without accumulating state; the tests prove the
+  4/connection, 16/global and 64/manager limits and recovery of a healthy
+  client after overflow/disconnect. `get_window_for_toplevel_wlr` validates
+  the target belongs to the same client/connection, is alive and non-closed,
+  and is an active handle tracked by `ForeignToplevelState`
+  (`foreign_toplevel_handle_key` added in `foreign_toplevel.rs` without
+  exposing internal fields). A live WM window with nonzero authority
+  `window_id_for(key)` emits `window_address((id >> 32) as u32, id as u32)`;
+  unknown, closed, stale, wrong-connection or unmapped targets emit `failed`.
+  Handles are one-shot: the immediate result is emitted once and later
+  `destroy` requests only remove tracking; stale/unknown requests are ignored
+  without panicking. Lock state is metadata-only and does not alter mapping;
+  closed targets still fail. Addresses come from authority window identity,
+  so they remain stable across worker epochs/replacement. External
+  `pikes-compat-hypr` remains required and unchanged for Hyprland IPC
+  `j/clients`/dispatch/events.
+- **Tests:** new `tests/hyprland_mapping.rs` (real `wayland-client` +
+  `wayland-protocols-wlr` + generated client code from the same XML, 3 tests)
+  covers v1 global advertisement; exact `hi=0`/`lo=window_id` from
+  `omarchy-state` and reconstructed `0x<window_id>` address semantics;
+  repeated one-shot requests; lock metadata neutrality; worker SIGKILL epoch
+  1→2 address stability; closed-window and stopped-foreign-manager `failed`;
+  two-client isolation/teardown; manager destroy cleanup and slot reuse;
+  per-connection/global manager overflow; 64-per-manager handle success and
+  65th protocol-error failure; hostile overflow/disconnect cleanup and healthy
+  fresh-client remap. A `get_window_for_toplevel` ext-handle request cannot be
+  constructed without the absent ext global, so it is documented as a
+  compile-only handler/non-claim rather than claimed as exercised.
+- **Real-shell court:** `tests/omarchy_court.rs` now tracks
+  `warn_hyprland_toplevel_mapping` in `ShellLogSummary` (count of lines
+  containing "Compositor does not support hyprland-toplevel-mapping-v1") and
+  asserts 0 in both real unmodified-shell courts (Hyprland IPC court and
+  ToplevelManager court), keeping prior warning assertions unchanged. Full
+  `omarchy-court-1798493913` PASS 4/0 (software-headless 320x240, container
+  peak 562,864,128 B, oom 0): both courts record
+  `warn_hyprland_toplevel_mapping=0`; the ToplevelManager court also records
+  `warn_foreign_toplevel_toplevelmanager=0`; expected prior warnings remain
+  (`hyprctl=8`, global-shortcut=46, DBus=8, PipeWire=1, network=1,
+  `python3`=25, inotifywait=1, theme-state=1, Qt ABI=1).
+- **Budget/footprint (deliberate measured revision):** fresh bounded lab
+  `test-1798494045` **495 passed / 0 failed / 43 ignored**;
+  `budget-1798494087` PASS and `footprint-1798494136` `budget_verdict=yes`:
+  authority **40,017/40,500 SLOC** in 44 files (was 39,688/43; +329; 483
+  headroom), `src/session/mod.rs` raw lines **6,783/6,800**, deployment
+  **48,894/49,500 SLOC** (+329; 606 headroom). Ceilings deliberately revised
+  `SOURCE_TOTAL_SLOC_BUDGET` 40,000→40,500 and `DEPLOYMENT_SLOC_BUDGET`
+  49,000→49,500 for measured ~1.2% headroom; no code moved or excluded to
+  game counters (protocol bindings are generated at build time from the
+  official XML by pinned `wayland-scanner`, exactly like wayland-protocols).
+  Renderer 1,936/1,980, nested 1,214/1,225, adapter 3,466/3,550 and client
+  presentation 2,261/2,360 unchanged. Footprint: unstripped authority
+  **34,897,736/35,650,000 B**, stripped **3,979,752/4,100,000 B**,
+  deployment stripped **5,087,632/5,185,000 B**, Lua adapter **2,074,832/
+  2,500,000 B** and **615,176/1,048,576 B**, Hyprland adapter **1,708,896/
+  1,760,000 B** and **492,704/512,000 B**; ready RSS budget **4,512/6,144
+  KiB**, footprint baseline **4,348/6,144 KiB**, idle CPU 0 ns/ctx 0, deps
+  64 normal/70 all/125 lock packages.
+- **Acceptance:** `doctor-1798493623` PASS; `fmt-1798493908` PASS; focused
+  `shell-1798493885` 3 passed/0 failed (`hyprland_mapping`); focused/full
+  `omarchy-court-1798493913` 4 passed/0 failed; `clippy-1798493968` PASS;
+  `test-1798494045` 495 passed/0 failed/43 ignored; `budget-1798494087` PASS;
+  `footprint-1798494136` `budget_verdict=yes`.
+- **Non-claims:** no `ext_foreign_toplevel_list_v1` advertisement (ext
+  request fails closed only); no real-shell internal protocol-log proof of
+  Quickshell handle requests or Dock mapping beyond observed warning absence
+  and default real-client binding tests; no `hyprland_focus_grab_manager_v1`/
+  `hyprland_focus_grab_v1`, `hyprland_global_shortcuts_manager_v1`/
+  `hyprland_global_shortcuts_v1`, `hyprctl` binary/commands, general Hyprland
+  dispatch/Lua or other Hyprland-private protocols; no physical
+  GPU/DRM/input/seat/login; no full Omarchy shell certification; lock does not
+  gate metadata mapping.
+- **Reverse if:** mapping emits an address for a closed, stale, foreign or
+  unknown handle; resurrects closed state; exceeds the documented
+  manager/handle bounds or panics on hostile disconnect/stale destroy; its
+  address diverges from authority window id/`0x<window_id>` compat-adapter
+  semantics; worker replacement changes an address; or the Quickshell mapping
+  warning returns in either real unmodified-shell court.

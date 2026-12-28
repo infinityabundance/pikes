@@ -1461,3 +1461,39 @@ D56/D58/D59/D61/D62/D63/D64/D65/D66/D67/D68/D73/D82/D83/D84/D85/D86/D87/D88/D89/
   peak 328,200,192 B, oom 0, bar `pointer_focus=1:2`, middle-click close
   `PASS` via shell `ToplevelManager`). See `docs/decisions.md` D147,
   `docs/evidence.md` D147 and `docs/contracts.md` §57.
+
+### D148 measured addition (bounded `hyprland_toplevel_mapping_v1` v1 authority support)
+
+- **Scope:** new `src/session/hyprland_mapping.rs` plus 5 SLOC integration in
+  `src/session/mod.rs` and a bounded
+  `src/session/foreign_toplevel.rs::foreign_toplevel_handle_key` accessor.
+  Generated protocol bindings come from the exact official
+  `protocols/hyprland/hyprland-toplevel-mapping-v1.xml` via direct pinned
+  `wayland-scanner = "=0.31.11"` (already in Cargo.lock/registry cache; only
+  the `pikes` dependency list changed; lock packages 125, deps 64 normal/70
+  all unchanged). No code was moved or excluded to game counters.
+- **SLOC (deliberate measured revision):** fresh bounded lab
+  `test-1798494045` / `budget-1798494087`: authority **40,017/40,500 SLOC**
+  in 44 files (was 39,688/43; +329; 483 headroom), `src/session/mod.rs` raw
+  lines **6,783/6,800**; renderer **1,936/1,980**, nested presenter
+  **1,214/1,225**, adapter Rust **3,466/3,550**, client presentation
+  **2,261/2,360** unchanged; complete deployment **48,894/49,500 SLOC** =
+  40,017 + 1,936 + 1,214 + 3,466 + 2,261 (606 headroom). Deliberate measured
+  ceiling revisions: `SOURCE_TOTAL_SLOC_BUDGET` 40,000→40,500 and
+  `DEPLOYMENT_SLOC_BUDGET` 49,000→49,500 (~1.2% headroom each).
+- **Footprint (within unchanged binary/RSS/deps ceilings):**
+  `footprint-1798494136` `budget_verdict=yes`: unstripped authority
+  **34,897,736/35,650,000 B**, stripped authority **3,979,752/4,100,000 B**,
+  deployment stripped **5,087,632/5,185,000 B**, Lua adapter **2,074,832/
+  2,500,000 B** and **615,176/1,048,576 B**, Hyprland adapter **1,708,896/
+  1,760,000 B** and **492,704/512,000 B**; ready RSS budget **4,512/6,144
+  KiB**, footprint baseline **4,348/6,144 KiB**, idle CPU 0/10,000,000 ns,
+  idle ctx 0/20, deps **64 normal / 70 all / 125 lock packages**.
+- **Validation:** `doctor-1798493623` PASS; `fmt-1798493908` PASS;
+  focused `shell-1798493885` 3 passed/0 failed (`hyprland_mapping`);
+  `clippy-1798493968` PASS; `omarchy-court-1798493913` 4 passed/0 failed
+  (`warn_hyprland_toplevel_mapping=0` in both real unmodified-shell courts,
+  container peak 562,864,128 B, oom 0); `test-1798494045` **495 passed /
+  0 failed / 43 ignored**; `budget-1798494087` PASS;
+  `footprint-1798494136` `budget_verdict=yes`. See `docs/decisions.md` D148,
+  `docs/evidence.md` D148 and `docs/contracts.md` §58.

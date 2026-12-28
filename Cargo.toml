@@ -9,6 +9,9 @@ publish = false
 [dependencies]
 smithay = { version = "=0.7.1", default-features = false, features = ["wayland_frontend"] }
 wayland-server = "=0.31.14"
+# Protocol codegen for the Hyprland toplevel-mapping protocol module.
+# Pinned to the version already present in Cargo.lock (no new crate fetch).
+wayland-scanner = "=0.31.11"
 wayland-protocols = { version = "=0.32.8", features = ["server", "client", "staging", "unstable"] }
 rustix = { version = "1.0.7", features = ["fs", "mm", "net", "pipe", "process", "event", "time", "system"] }
 # Optional direct dependency for the feature-gated guest DRM ioctl probe.
