@@ -13,7 +13,9 @@
 //! pure deterministic state: it contains no clocks, protocol handles, renderer
 //! handles, file descriptors or unsafe code.
 
-use super::control::{ControlActionCode, ControlRollbackOutcome, ControlTransactionOutcome};
+use super::control::{
+    ControlActionCode, ControlRollbackOutcome, ControlTransactionOutcome, InputActionKind,
+};
 use super::presenter::{FallbackReason, PresenterMode};
 use super::{FailureReason, StateError};
 
@@ -64,6 +66,7 @@ pub enum JournalKind {
     ControlTransactionPresentationSuperseded,
     BindingTable,
     Capture,
+    AgentInput,
 }
 
 impl JournalKind {
@@ -110,6 +113,7 @@ impl JournalKind {
             }
             Self::BindingTable => "binding_table",
             Self::Capture => "capture",
+            Self::AgentInput => "agent_input",
         }
     }
 
@@ -152,6 +156,7 @@ impl JournalKind {
         Self::ControlTransactionPresentationSuperseded,
         Self::BindingTable,
         Self::Capture,
+        Self::AgentInput,
     ];
 }
 
@@ -457,6 +462,38 @@ impl CaptureOutcome {
     }
 }
 
+/// Closed outcome vocabulary for authorized target-bound agent input (no raw
+/// keycodes, coordinates, buttons, modifiers or text are ever recorded).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum AgentInputOutcome {
+    Dispatched = 1,
+    Accepted = 2,
+    Consumed = 3,
+    Rejected = 4,
+}
+
+impl AgentInputOutcome {
+    pub fn from_code(code: u64) -> Option<Self> {
+        match code {
+            1 => Some(Self::Dispatched),
+            2 => Some(Self::Accepted),
+            3 => Some(Self::Consumed),
+            4 => Some(Self::Rejected),
+            _ => None,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Dispatched => "dispatched",
+            Self::Accepted => "accepted",
+            Self::Consumed => "consumed",
+            Self::Rejected => "rejected",
+        }
+    }
+}
+
 /// Closed set of typed journal events. Every variant carries only bounded
 /// scalar metadata or an opaque authority identifier.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -616,6 +653,11 @@ pub enum JournalEvent {
         window_id: u64,
         width: u32,
         height: u32,
+    },
+    AgentInput {
+        outcome: AgentInputOutcome,
+        action: InputActionKind,
+        window_id: u64,
     },
 }
 
@@ -817,6 +859,14 @@ impl JournalEvent {
                     u64::from(width),
                     u64::from(height),
                 ],
+            ),
+            Self::AgentInput {
+                outcome,
+                action,
+                window_id,
+            } => (
+                JournalKind::AgentInput,
+                [outcome as u64, action as u64, window_id, 0],
             ),
         }
     }

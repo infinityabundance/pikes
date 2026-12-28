@@ -1,4 +1,4 @@
-//! CLI front-end for the canonical six-operation control protocol.
+//! CLI front-end for the canonical control protocol.
 //!
 //! The CLI parses closed action/flag input into the same typed
 //! `core::control::ControlCommand` used by the authority, sends the canonical
@@ -14,11 +14,13 @@ use std::path::{Path, PathBuf};
 
 use pikes::core::control::{
     parse_action_json, parse_surface_ref, validate_response_envelope, ControlAction,
-    ControlCommand, ControlErrorCode, InspectTarget, JsonValue, SurfaceRef,
-    MAX_CONTROL_REQUEST_BYTES,
+    ControlCommand, ControlErrorCode, InputAction, InputAxis, InspectTarget, JsonValue, SurfaceRef,
+    MAX_CONTROL_REQUEST_BYTES, MAX_INPUT_MODIFIERS,
 };
 use pikes::core::control_presentation::render_capabilities;
+use pikes::core::input::{MAX_AXIS_VALUE, MAX_BUTTON_CODE, MAX_KEYCODE};
 use pikes::core::wm::Direction;
+use pikes::core::MAX_SURFACE_DIM;
 use pikes::ctl;
 
 pub struct CliOutput {
@@ -39,6 +41,8 @@ struct Flags {
     action_json: Option<String>,
     window: Option<u64>,
     output: Option<PathBuf>,
+    button: Option<String>,
+    modifiers: Option<u32>,
     positionals: Vec<String>,
 }
 
@@ -62,6 +66,7 @@ fn take_value(args: &[String], i: &mut usize, name: &str) -> Result<String, Stri
         .ok_or_else(|| format!("missing value for {name}"))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn parse_flags(
     args: &[String],
     allow_explain: bool,
@@ -70,6 +75,7 @@ fn parse_flags(
     allow_to_workspace: bool,
     allow_action_json: bool,
     allow_capture: bool,
+    allow_input: bool,
 ) -> Result<Flags, String> {
     let mut flags = Flags {
         runtime_dir: None,
@@ -84,6 +90,8 @@ fn parse_flags(
         action_json: None,
         window: None,
         output: None,
+        button: None,
+        modifiers: None,
         positionals: Vec::new(),
     };
     let mut i = 0usize;
@@ -99,7 +107,9 @@ fn parse_flags(
                 let value = take_value(args, &mut i, "--since")?;
                 flags.since = Some(parse_u64_arg("--since", &value)?);
             }
-            "--if-layout-gen" | "--expected-layout-generation" if allow_expected => {
+            "--if-layout-gen" | "--if-geometry-gen" | "--expected-layout-generation"
+                if allow_expected =>
+            {
                 let value = take_value(args, &mut i, arg)?;
                 flags.if_layout_gen = Some(parse_u64_arg(arg, &value)?);
             }
@@ -123,12 +133,25 @@ fn parse_flags(
             "--action-json" if allow_action_json => {
                 flags.action_json = Some(take_value(args, &mut i, "--action-json")?);
             }
-            "--window" if allow_capture => {
+            "--window" if allow_capture || allow_input => {
                 let value = take_value(args, &mut i, "--window")?;
                 flags.window = Some(parse_u64_arg("--window", &value)?);
             }
             "--output" if allow_capture => {
                 flags.output = Some(PathBuf::from(take_value(args, &mut i, "--output")?));
+            }
+            "--button" if allow_input => {
+                flags.button = Some(take_value(args, &mut i, "--button")?);
+            }
+            "--modifiers" if allow_input => {
+                let value = take_value(args, &mut i, "--modifiers")?;
+                let mask = value
+                    .parse::<u32>()
+                    .map_err(|_| "invalid --modifiers: expected unsigned integer".to_string())?;
+                if mask > MAX_INPUT_MODIFIERS {
+                    return Err("invalid --modifiers: exceeds bounded mask".to_string());
+                }
+                flags.modifiers = Some(mask);
             }
             other if other.starts_with("--") => {
                 return Err(format!("unknown argument: {other}"));
@@ -674,6 +697,7 @@ fn format_human(value: &JsonValue, op: &str) -> String {
         "events" => print_events_human(value),
         "validate" | "apply" | "rollback" => print_mutation_human(value, op),
         "capture" => print_capture_human(value),
+        "input" => print_input_human(value),
         _ => print_scalars(value),
     }
 }
@@ -755,17 +779,300 @@ fn save_capture_image(fd: OwnedFd, path: &Path, value: &JsonValue) -> Result<(),
         .map_err(|e| format!("flush capture output: {e}"))
 }
 
+fn print_input_human(value: &JsonValue) -> String {
+    let field = |name: &str| -> String {
+        match value.field(name) {
+            Some(JsonValue::Str(text)) => text.clone(),
+            Some(JsonValue::U64(number)) => number.to_string(),
+            Some(JsonValue::I64(number)) => number.to_string(),
+            Some(JsonValue::Bool(flag)) => flag.to_string(),
+            Some(JsonValue::Null) | None => "-".to_string(),
+            Some(other) => compact_json(other),
+        }
+    };
+    format!(
+        "ok=true op=input window_id={} action={} status={} dispatched={} dispatched_events={} input_seq={} content_generation={} geometry_generation={}",
+        field("window_id"),
+        field("input_action"),
+        field("status"),
+        field("dispatched"),
+        field("dispatched_events"),
+        field("input_seq"),
+        field("content_generation"),
+        field("geometry_generation"),
+    )
+}
+
+fn parse_button_code(value: &str) -> Result<u32, String> {
+    match value {
+        "left" => Ok(272),
+        "right" => Ok(273),
+        "middle" => Ok(274),
+        other => {
+            let code = other
+                .parse::<u32>()
+                .map_err(|_| "invalid --button: expected left|middle|right|CODE".to_string())?;
+            if code > MAX_BUTTON_CODE {
+                return Err("invalid --button: code out of range".to_string());
+            }
+            Ok(code)
+        }
+    }
+}
+
+fn us_key_for_char(ch: char) -> Option<(u32, bool)> {
+    let letter = match ch.to_ascii_lowercase() {
+        'q' => Some(16),
+        'w' => Some(17),
+        'e' => Some(18),
+        'r' => Some(19),
+        't' => Some(20),
+        'y' => Some(21),
+        'u' => Some(22),
+        'i' => Some(23),
+        'o' => Some(24),
+        'p' => Some(25),
+        'a' => Some(30),
+        's' => Some(31),
+        'd' => Some(32),
+        'f' => Some(33),
+        'g' => Some(34),
+        'h' => Some(35),
+        'j' => Some(36),
+        'k' => Some(37),
+        'l' => Some(38),
+        'z' => Some(44),
+        'x' => Some(45),
+        'c' => Some(46),
+        'v' => Some(47),
+        'b' => Some(48),
+        'n' => Some(49),
+        'm' => Some(50),
+        _ => None,
+    };
+    if let Some(code) = letter {
+        return Some((code, ch.is_ascii_uppercase()));
+    }
+    let (code, shift) = match ch {
+        '1' => (2, false),
+        '2' => (3, false),
+        '3' => (4, false),
+        '4' => (5, false),
+        '5' => (6, false),
+        '6' => (7, false),
+        '7' => (8, false),
+        '8' => (9, false),
+        '9' => (10, false),
+        '0' => (11, false),
+        '!' => (2, true),
+        '@' => (3, true),
+        '#' => (4, true),
+        '$' => (5, true),
+        '%' => (6, true),
+        '^' => (7, true),
+        '&' => (8, true),
+        '*' => (9, true),
+        '(' => (10, true),
+        ')' => (11, true),
+        '-' => (12, false),
+        '_' => (12, true),
+        '=' => (13, false),
+        '+' => (13, true),
+        '[' => (26, false),
+        '{' => (26, true),
+        ']' => (27, false),
+        '}' => (27, true),
+        '\\' => (43, false),
+        '|' => (43, true),
+        ';' => (39, false),
+        ':' => (39, true),
+        '\'' => (40, false),
+        '"' => (40, true),
+        '`' => (41, false),
+        '~' => (41, true),
+        ',' => (51, false),
+        '<' => (51, true),
+        '.' => (52, false),
+        '>' => (52, true),
+        '/' => (53, false),
+        '?' => (53, true),
+        ' ' => (57, false),
+        '\n' => (28, false),
+        '\t' => (15, false),
+        _ => return None,
+    };
+    Some((code, shift))
+}
+
+fn parse_input_actions(flags: &Flags) -> Result<Vec<InputAction>, String> {
+    let Some(first) = flags.positionals.first() else {
+        return Err("input action required (click X Y | move X Y | axis X Y AXIS VALUE | key KEYCODE [tap] | text STRING)".to_string());
+    };
+    if flags.button.is_some() && first != "click" {
+        return Err("--button is only valid for click".to_string());
+    }
+    if flags.modifiers.is_some() && first != "key" && first != "text" {
+        return Err("--modifiers is only valid for key/text".to_string());
+    }
+    let parse_coord = |value: &str, name: &str| -> Result<u32, String> {
+        let parsed = value
+            .parse::<u32>()
+            .map_err(|_| format!("invalid {name}: expected non-negative integer"))?;
+        if parsed > MAX_SURFACE_DIM {
+            return Err(format!("invalid {name}: out of range"));
+        }
+        Ok(parsed)
+    };
+    let action = match first.as_str() {
+        "move" => {
+            if flags.positionals.len() != 3 {
+                return Err("move requires X Y".to_string());
+            }
+            InputAction::PointerMove {
+                x: parse_coord(&flags.positionals[1], "X")?,
+                y: parse_coord(&flags.positionals[2], "Y")?,
+            }
+        }
+        "click" => {
+            if flags.positionals.len() != 3 {
+                return Err("click requires X Y".to_string());
+            }
+            let button = match flags.button.as_deref() {
+                Some(value) => parse_button_code(value)?,
+                None => 272,
+            };
+            InputAction::PointerClick {
+                x: parse_coord(&flags.positionals[1], "X")?,
+                y: parse_coord(&flags.positionals[2], "Y")?,
+                button,
+            }
+        }
+        "axis" => {
+            if flags.positionals.len() != 5 {
+                return Err("axis requires X Y vertical|horizontal VALUE".to_string());
+            }
+            let axis = InputAxis::from_label(&flags.positionals[3])
+                .ok_or_else(|| "invalid axis: expected vertical|horizontal".to_string())?;
+            let value = flags.positionals[4]
+                .parse::<i32>()
+                .map_err(|_| "invalid axis VALUE: expected nonzero integer".to_string())?;
+            if value == 0 || value.unsigned_abs() > MAX_AXIS_VALUE as u32 {
+                return Err("invalid axis VALUE: out of range".to_string());
+            }
+            InputAction::PointerAxis {
+                x: parse_coord(&flags.positionals[1], "X")?,
+                y: parse_coord(&flags.positionals[2], "Y")?,
+                axis,
+                value,
+            }
+        }
+        "key" => {
+            if flags.positionals.len() > 3
+                || (flags.positionals.len() == 3 && flags.positionals[2] != "tap")
+            {
+                return Err("key requires KEYCODE [tap]".to_string());
+            }
+            let keycode = flags.positionals[1]
+                .parse::<u32>()
+                .map_err(|_| "invalid KEYCODE: expected unsigned integer".to_string())?;
+            if keycode == 0 || keycode > MAX_KEYCODE {
+                return Err("invalid KEYCODE: out of range".to_string());
+            }
+            InputAction::Key {
+                keycode,
+                modifiers: flags.modifiers.unwrap_or(0),
+            }
+        }
+        "text" => {
+            if flags.positionals.len() != 2 {
+                return Err("text requires one STRING argument".to_string());
+            }
+            let text = flags.positionals[1].as_str();
+            if text.is_empty() || text.len() > 64 {
+                return Err("invalid text: expected 1..=64 bytes".to_string());
+            }
+            let mut actions = Vec::with_capacity(text.len());
+            for ch in text.chars() {
+                let Some((keycode, shift)) = us_key_for_char(ch) else {
+                    return Err("invalid text: printable ASCII plus newline/tab only".to_string());
+                };
+                let base = flags.modifiers.unwrap_or(0);
+                let modifiers = if shift { base | 1 } else { base };
+                actions.push(InputAction::Key { keycode, modifiers });
+            }
+            return Ok(actions);
+        }
+        other => return Err(format!("invalid_action: {other}")),
+    };
+    Ok(vec![action])
+}
+
+fn run_input_command(args: &[String]) -> Result<CliOutput, String> {
+    let flags = parse_flags(args, false, false, true, false, false, false, true)?;
+    let window_id = flags
+        .window
+        .ok_or_else(|| "--window WINDOW_ID required for input".to_string())?;
+    if window_id == 0 {
+        return Err("invalid --window: expected nonzero WINDOW_ID".to_string());
+    }
+    let session = flags
+        .session
+        .clone()
+        .ok_or_else(|| "--session ID required for input".to_string())?;
+    let actions = parse_input_actions(&flags)?;
+    let runtime_dir = flags
+        .runtime_dir
+        .as_deref()
+        .ok_or_else(|| "--runtime-dir DIR required".to_string())?;
+    let mut text = String::new();
+    let mut exit_code = 0u8;
+    for action in actions {
+        let command = ControlCommand::Input {
+            window_id,
+            expected_layout_generation: flags.if_layout_gen,
+            expected_session_id: session.clone(),
+            action,
+        };
+        let request = command.render_request_json();
+        if request.len() > MAX_CONTROL_REQUEST_BYTES {
+            return Err("control request exceeds canonical bound".to_string());
+        }
+        let response = ctl::control_request(runtime_dir, &request).map_err(|e| e.to_string())?;
+        let value = validate_response_envelope(&response)
+            .map_err(|e| format!("invalid control response: {e}"))?;
+        let ok = value
+            .field("ok")
+            .and_then(JsonValue::as_bool)
+            .unwrap_or(false);
+        if flags.json {
+            text.push_str(response.trim_end_matches('\n'));
+            text.push('\n');
+        } else {
+            text.push_str(&format_human(&value, "input"));
+            text.push('\n');
+        }
+        if !ok {
+            exit_code = 1;
+            break;
+        }
+    }
+    Ok(CliOutput { text, exit_code })
+}
+
 pub fn run_command(name: &str, args: &[String]) -> Result<CliOutput, String> {
+    if name == "input" {
+        return run_input_command(args);
+    }
     let (command, flags) = match name {
         "capabilities" => {
-            let flags = parse_flags(args, false, false, false, false, false, false)?;
+            let flags = parse_flags(args, false, false, false, false, false, false, false)?;
             if !flags.positionals.is_empty() {
                 return Err("capabilities accepts no positional arguments".to_string());
             }
             (ControlCommand::Capabilities, flags)
         }
         "inspect" => {
-            let flags = parse_flags(args, true, false, false, false, false, false)?;
+            let flags = parse_flags(args, true, false, false, false, false, false, false)?;
             let Some(first) = flags.positionals.first() else {
                 return Err("inspect target required (workspace|scene|renderer|resources|policies|recovery|metrics|surface KEY)".to_string());
             };
@@ -815,7 +1122,7 @@ pub fn run_command(name: &str, args: &[String]) -> Result<CliOutput, String> {
             (ControlCommand::Inspect { target }, flags)
         }
         "events" => {
-            let flags = parse_flags(args, false, true, false, false, false, false)?;
+            let flags = parse_flags(args, false, true, false, false, false, false, false)?;
             if !flags.positionals.is_empty() {
                 return Err("events accepts no positional arguments".to_string());
             }
@@ -827,7 +1134,7 @@ pub fn run_command(name: &str, args: &[String]) -> Result<CliOutput, String> {
             )
         }
         "validate" => {
-            let flags = parse_flags(args, false, false, true, true, true, false)?;
+            let flags = parse_flags(args, false, false, true, true, true, false, false)?;
             let action = parse_action_spec(&flags)?;
             (
                 ControlCommand::Validate {
@@ -839,7 +1146,7 @@ pub fn run_command(name: &str, args: &[String]) -> Result<CliOutput, String> {
             )
         }
         "apply" => {
-            let flags = parse_flags(args, false, false, true, true, true, false)?;
+            let flags = parse_flags(args, false, false, true, true, true, false, false)?;
             let action = parse_action_spec(&flags)?;
             let expected_layout_generation = flags
                 .if_layout_gen
@@ -858,7 +1165,7 @@ pub fn run_command(name: &str, args: &[String]) -> Result<CliOutput, String> {
             )
         }
         "rollback" => {
-            let flags = parse_flags(args, false, false, true, false, false, false)?;
+            let flags = parse_flags(args, false, false, true, false, false, false, false)?;
             if flags.positionals.len() != 1 {
                 return Err("rollback requires a transaction id".to_string());
             }
@@ -880,7 +1187,7 @@ pub fn run_command(name: &str, args: &[String]) -> Result<CliOutput, String> {
             )
         }
         "capture" => {
-            let flags = parse_flags(args, false, false, true, false, false, true)?;
+            let flags = parse_flags(args, false, false, true, false, false, true, false)?;
             let window_id = match flags.window {
                 Some(id) => {
                     if !flags.positionals.is_empty() {

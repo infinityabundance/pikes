@@ -9016,3 +9016,99 @@ no host devices, no Python). Artifacts are fresh under `lab/artifacts/`.
   older legacy 200k suites, compat-court guest (image pins unchanged) and
   physical-hardware evidence are NOT RUN; all other listed commands above ran
   fresh and PASS.
+
+## Record: D131–D132 authorized target-bound input (second explicit agent primitive)
+
+- **Scope:** protocol v5 adds the closed `input` operation over the existing
+  `ctl.sock`/CLI/schema/journal/generation stack (no new IPC, crate, daemon or
+  Python). Default-deny explicit trusted-controller executable
+  `input` capability (`CONTROLLER_CAP_INPUT = 2`; `--trusted-agent-capture`
+  remains capture-only), exact `expected_session_id`, optional
+  layout/geometry generation, stable never-reused `window_id`, atomic closed
+  actions (`pointer_move`, `pointer_click`, `pointer_axis`, `key` tap with
+  temporary modifiers restored), authority-owned placement mapping/read-only
+  hit-test/occlusion rejection, popup-grab and exclusive-layer focus
+  semantics, WM shortcut bypass for agent taps, lock rejection/revocation at
+  the authority dispatch root, worker-independent delivery during recovery,
+  truthful `dispatched`/`accepted`/`consumed` status plus pre-dispatch
+  `content_generation`/`geometry_generation`, bounded redacted `agent_input`
+  journal/events (outcome/action kind/window_id only) and CLI input
+  JSON/human/`text` convenience (bounded printable-ASCII US-keymap expansion).
+  The 8-operation capabilities response renders 29,646 B, so
+  `MAX_CAPABILITIES_BYTES` was deliberately revised 28 → 30 KiB (still below
+  the 32 KiB global response cap); docs/tests/perf limits updated. During
+  development focused tests caught a missing `input_generation` capabilities
+  schema field and the 28 KiB overrun; both were fixed before the final runs.
+- **Verification commands (all via `./lab/run`, serial, bounded):**
+  - `./lab/run doctor` `doctor-1798459163` **PASS** (4 GiB RAM, 0 swap, 2 CPUs,
+    256 PIDs, seccomp/no-privs, pinned image/rustc 1.100.1/Omarchy lock,
+    net non-loopback 0, no Python).
+  - `./lab/run fmt` `fmt-1798459042` **PASS**; `./lab/run clippy`
+    `clippy-1798459046` **PASS**.
+  - `./lab/run shell -- sh -c 'cd /pikes && for t in control_plane
+    agent_input capture_window architecture_budget authority_boundary; do
+    cargo test --locked --offline --features lab-hooks -j 2 --test "$t" --
+    --test-threads=1 || exit 1; done'` `shell-1798458948` **PASS**
+    (control_plane 11/11, agent_input 8/8, capture_window 8/8,
+    architecture_budget 4/4, authority_boundary 15/15).
+  - `./lab/run test` `test-1798458959` **PASS**: 46 suites, **394 passed, 36
+    ignored, 0 failed** (includes new `tests/agent_input.rs` 8/8;
+    `tests/agent_input_court.rs` 1 ignored default).
+  - `./lab/run agent-input-court` `agent-input-court-1798459020` **PASS**:
+    `backend=software-headless protocol_version=5
+    authorization=default_deny+input_capability window_local_click=dispatched
+    key_tap=delivered modifiers=temporary_restored
+    content_generation=changed_on_commit geometry_generation=layout_generation
+    lock=engaging/locked/unlocked_rejected
+    stale_after_unlock=stale_layout_generation
+    worker_recovery=stable_window_id_delivered journal=redacted+agent_input`.
+  - Regression courts (fresh PASS, serial): `capture-court-1798459024`
+    (`protocol_version=5`, hashes/oracle/fd/lock/worker-recovery matrix),
+    `control-plane-court-1798459026` 4/4, `lock-court-1798459032` 4/4
+    (including real panel/terminal + worker kill recovery),
+    `surface-hierarchy-court-1798459036` (8 cycles/8 recoveries, fd 17..17),
+    `clipboard-court-1798459038`.
+  - `./lab/run budget` `budget-1798459058` **PASS**
+    (`budget_verdict=PASS`): authority **37,919/38,600 SLOC in 42 files**
+    (681 headroom; top `session/mod.rs` 5,452, `core/control.rs` 3,007,
+    `session/wayland.rs` 2,783, `session/surface.rs` 2,506,
+    `session/control_plane.rs` 2,021, `session/selection.rs` 1,762,
+    `core/mod.rs` 1,652, `core/wm.rs` 1,621, `supervisor.rs` 1,404,
+    `ipc.rs` 1,294, `control_cli.rs` 1,236, `session/status.rs` 1,123),
+    `session/mod.rs` raw 6,764/6,800; focused `control.rs` 3,007/3,060,
+    `control_presentation.rs` 448/475, `control_plane.rs` 2,021/2,050,
+    `control_cli.rs` 1,236/1,260; renderer 1,943/1,980, nested 1,214/1,225,
+    adapter 1,599/1,600 (bin 790 + protocol 809), shim 753/800, deployment
+    **42,675/43,400**; unstripped authority 33,114,760/33,500,000 B, stripped
+    3,677,880/3,680,000 B, combined deployment stripped
+    4,293,056/4,300,000 B, adapter 2,074,800/2,500,000 B and
+    615,176/1,048,576 B, deps 64 normal/70 all/125 lock, ready RSS
+    **5,120/6,144 KiB**, idle 0 ns/0 context switches, arena minflt 0, all
+    perf/interference targets ok (perf control max bytes 29,647, 0 errors).
+  - `./lab/run footprint` `footprint-1798459106` **PASS**
+    (`budget_verdict=yes`): baseline RSS **5,152/6,144 KiB**, hook strings
+    absent, production hook flags rejected, same four dynamic libs/no Lua.
+    Final post-comment budget/footprint rechecks after no code changes:
+    `budget-1798459176` `budget_verdict=PASS` and `footprint-1798459191`
+    `budget_verdict=yes` (baseline RSS 4,864/6,144 KiB); the recorded SLOC/
+    binary/limit values are unchanged.
+- **Truthfulness / redaction evidence:** `tests/agent_input.rs` and
+  `tests/agent_input_court.rs` assert pointer/key delivery only to the
+  addressed client hierarchy, rejection (`no_target`/`not_focused`/`locked`/
+  `stale_layout_generation`/`invalid_target`/`unknown_window`/`window_gone`/
+  `stale_session`/`unsupported_version`) without wrong-window delivery,
+  pre-dispatch `content_generation` unchanged until client commit, no
+  raw keycode/coordinate/button/text in status/diagnose/journal/events, and
+  no application-level or presentation success claim.
+- **Gaps / non-claims / NOT RUN:** software-headless lab only; no physical
+  input devices/seat/libinput/uinput, no GPU/DRM/KMS scanout or hardware
+  presentation, no login/PAM; no general input stream/IME/text protocol
+  (CLI `text` is a bounded US-keymap convenience, not an authority feature);
+  no delegated/per-agent identity model and executable allowlists are not
+  hostile same-UID isolation. **NOT RUN:** full 100k integrated recovery
+  campaign, guest QEMU `drm-session-court`/`nested-court`/`compat-court` for
+  this change, full standalone `bench`/`perf-court` (only budget's bench/perf
+  assertions ran), and other non-capture/control-plane regression courts
+  (`wm-court`, `app-court`, `layer-court`, `fallback-court`, `omarchy-court`,
+  `session-fallback-court`, `lua-adapter-court`, `native-commands-court`) —
+  they were unchanged and outside this diff's focused regression set.

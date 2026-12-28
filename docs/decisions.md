@@ -8257,3 +8257,146 @@ integration or model is implemented.
 - **Reverse if:** unrelated ceilings are raised, code is moved/excluded to
   hide growth, or measured sizes fall back within previous ceilings without
   removing the new responsibilities.
+
+## D131 — Authorized target-bound input: authority-owned atomic dispatch, stable identity, truthful feedback and redaction
+
+- **Context:** reviewers required a second explicit agent primitive: bind
+  pointer/keyboard input to an explicit stable `window_id`, exact authority
+  session and optional layout/geometry generation; never redirect input to a
+  newly focused/occluding other window; recompute window-local coordinates
+  from authoritative placement so moved windows keep receiving clicks while
+  stale-generation-pinned requests reject; keep input authority-owned and
+  functional while the presentation worker recovers; reject at the authority
+  root during every lock state; preserve popup-grab, layer-exclusive and
+  normal focus/serial semantics; extend the existing canonical control
+  protocol (no new IPC stack) to v5 with a closed `input` operation; require
+  explicit default-deny `input` controller capability; report truthfully what
+  was actually enqueued to the target client versus subsequent content commit/
+  capture/presentation; and keep raw keycodes/coordinates/buttons/text out of
+  journal/status/diagnose/events/logs.
+- **Decision:** add `src/session/agent_input.rs` (production authority module)
+  plus canonical protocol v5 definitions in `src/core/control.rs`
+  (`ControlCommand::Input`, closed bounded `InputAction` {pointer_move,
+  pointer_click, pointer_axis, key}, `INPUT_SCHEMA`, `MAX_INPUT_RESPONSE_BYTES`,
+  eight-operation capabilities, updated authorization wording/constraints/
+  unsupported list), presentation docs in `core/control_presentation.rs`, and
+  routing through the existing `ctl.sock`/control/CLI/journal/generation
+  infrastructure. Authorization requires same-UID peer + canonical executable
+  allowlist with `input` bit (`--trusted-controller PATH,input`;
+  `--trusted-agent-capture` remains capture-only) + exact required
+  `expected_session_id` + unlocked session + optional exact
+  `expected_layout_generation`, all enforced inside `input_dispatch`
+  (`ControlPeer.input` derived at accept time via
+  `peer_is_input_controller`). Resolve target only through stable
+  `resolve_window_id`; reject unknown/destroyed/unmapped/non-toplevel/missing
+  geometry. Pointer actions validate window-local content bounds, map through
+  current `placed_node` placement (new `placed_toplevel_rect`) to a desktop
+  coordinate, and do a read-only authority hit test (`InputState::hit_test_at`)
+  requiring the hit surface's hierarchy root and connection to equal the
+  target before any mutation; occlusion, fullscreen/layer cover, hidden
+  workspace, another window's popup grab and missing target seat resources
+  reject `no_target` without moving the pointer. Pointer move/click/axis reuse
+  existing authority input paths with target-connection-aware event counting
+  in `wayland.rs`; click is atomic press+release, preserves popup-dismiss
+  `Consumed` (reported as `consumed`, no release), and restores the previous
+  pointer position best-effort on early post-move failure. Keyboard taps
+  require target hierarchy effective keyboard focus (popup grabbing focus
+  allowed; other window/popup grab/exclusive layer -> `not_focused` with no
+  key to either client), live target keyboard resources, then directly enqueue
+  temporary requested `wl_keyboard.modifiers`, user-action-provenance key
+  press, notification release, and restored authority physical modifiers to
+  the target client's keyboards with authority serials. Agent taps deliberately
+  bypass WM keybinding consumption and popup Escape dismissal so shortcuts
+  never trigger unrelated WM actions and input is delivered only to the
+  addressed hierarchy. `input_seq` is a bounded monotonic authority counter;
+  input never bumps layout generation and is independent of worker phase.
+  Responses expose `status` (`dispatched` if >0 input protocol events enqueued
+  to target resources, `accepted` for zero-event acceptance such as no-op
+  move, `consumed` for popup dismissal), `dispatched`/`dispatched_events`,
+  `input_seq`, pre-dispatch `content_generation` (shared fingerprint helper)
+  and `geometry_generation` (= acceptance layout generation). Journal adds
+  bounded `JournalKind::AgentInput`/`AgentInputOutcome` carrying only
+  outcome/action kind/`window_id`; `control_event_json` labels outcome,
+  `input_action`, `window_id`; no raw input content enters journal/status/
+  diagnose/events/logs. CLI adds `pikes input` with JSON/human output and a
+  bounded `text` convenience expanding fixed US evdev keycodes (shift bit
+  temporarily applied/restored); `--if-geometry-gen` is accepted as an alias
+  for input/expected-layout flags. Popup grab authorization keeps existing
+  single-use user-action serial provenance; authorized agent pointer presses
+  provide genuine user-action serials, so popup clients can grab from them
+  without weakening the grant model.
+- **Alternatives rejected:** direct client-side `wl_pointer`/`wl_keyboard`
+  injection or synthetic seat events outside the authority (would bypass
+  identity, lock, occlusion and serial ownership); changing keyboard focus to
+  the target or redirecting when another window is focused/occluding (violates
+  target-bound/no-redirect and normal focus semantics); relaxing popup grab/
+  clipboard serial provenance or introducing a reusable agent token; a separate
+  agent input socket/daemon/protocol or click/automation workflow engine (new
+  IPC surface, larger attack surface, not a bounded primitive); interpreting
+  agent keys as WM shortcuts or queueing/retrying actions after uncertain
+  delivery (unrelated state changes or blind replay); agent taps via synthetic
+  key path with popup Escape dismissal (would consume input meant for the
+  addressed target); new error codes where existing closed codes fit.
+- **Acceptance:** default `tests/agent_input.rs` 8/8 PASS (authorization/
+  capability default deny + honesty; pointer window-local/moved/occlusion/
+  focus-isolation/stale-generation/content-redraw; popup grab/routing/key/
+  dismissal; WM shortcut bypass/modifier restore/exclusive layer; invalid/
+  bounds/session/version/destroyed/unmapped/no-seat; lock phases/stale after
+  unlock; worker recovery identity/generations/redaction; CLI JSON/human/text
+  and argument bounds); `./lab/run agent-input-court` ignored matrix; full
+  default suite and budget/footprint results recorded in `docs/evidence.md`.
+- **Reverse if:** any unauthorized/cross-session/stale/locked/occluded/
+  exclusive-layer request is delivered; another window receives agent input or
+  focus changes to it; moved windows lose valid window-local mapping or content
+  redraws invalidate clicks; worker replacement blocks/loses target identity;
+  popup grab/exclusive focus semantics or serial authorization are weakened;
+  modifiers remain changed/keys remain held; agent taps trigger WM shortcuts;
+  raw input content appears in journal/status/diagnose/events/logs; or
+  responses claim commit/application/presentation success instead of
+  dispatched events plus pre-dispatch generations.
+
+## D132 — Deliberate measured budget/ceiling revision for authorized target-bound input
+
+- **Context:** D131 adds protocol v5 input definitions/parsing/schema, capability
+  docs, authority dispatch module `src/session/agent_input.rs`, target-aware
+  input event counting and atomic key tap in `session/wayland.rs`, placement
+  helper in `session/surface.rs`, `ControlPeer.input`/`input_seq` wiring in
+  `session/mod.rs`, routing/event labels in `session/control_plane.rs`, journal
+  event, CLI input/text/keymap parsing and README/docs. Fresh bounded lab
+  measurement: authority SLOC 36,528 → **37,919** in **42** files (+1,390; new
+  module is counted production code), deployment 41,284 → **42,675** (authority
+  37,919 + renderer 1,943 + nested 1,214 + adapter 1,599); focused modules:
+  `control.rs` 2,673 → **3,007**, `control_plane.rs` 1,993 → **2,021**,
+  `control_cli.rs` 934 → **1,236**, `control_presentation.rs` 430 → **448**,
+  `session/mod.rs` raw 6,758 → **6,764** (within unchanged 6,800). Fresh
+  release footprint: unstripped authority 32,965,072 → **33,114,760 B**
+  (within unchanged 33,500,000), stripped authority 3,635,760 → **3,677,880 B**
+  (2,120 B under unchanged 3,680,000), combined deployment stripped 4,250,936
+  → **4,293,056 B** (6,944 B under unchanged 4,300,000), adapter 2,074,800/
+  615,176 B and deps 64/70/125 unchanged; budget ready RSS 5,120/6,144 KiB
+  (footprint baseline 5,152/6,144 KiB), idle 0 ns/0 context switches.
+  The canonical 8-operation capabilities response renders 29,646 B, so the
+  bounded `MAX_CAPABILITIES_BYTES` constant is deliberately revised 28 → 30 KiB
+  (still below the 32 KiB global response cap); docs/tests and the perf
+  large-response limit were updated (measured control max 29,647 B).
+- **Decision:** deliberately revise only affected measured SLOC ceilings with
+  rationale in `lab/budgets.env`: authority SLOC 37,200 → **38,600** (681
+  headroom ~1.8%), deployment 42,100 → **43,400** (725 headroom ~1.7%),
+  `control.rs` 2,710 → **3,060**, `control_plane.rs` 2,020 → **2,050**,
+  `control_cli.rs` 960 → **1,260**; capabilities bound 28 → **30 KiB**
+  (still below the 32 KiB global cap, measured 29,646/29,647 B). All
+  binary/stripped ceilings, renderer
+  1,943/1,980, nested 1,214/1,225, adapter 1,599/1,600, shim 753/800,
+  `session/mod.rs` raw 6,764/6,800, `control_presentation.rs` 448/475,
+  per-module 6,000, deps 64/70/125, ready RSS 6,144 KiB and idle/arena/perf
+  targets are NOT raised. No code was moved out of the trusted boundary or
+  excluded to game counters; input is authority-owned production code in the
+  new counted module and reuses existing control/socket/serial/journal paths.
+- **Acceptance:** fresh `budget-1798459058` PASS (`budget_verdict=PASS`, ready
+  RSS 5,120/6,144 KiB, idle 0 ns/0 switches, arena and control-plane
+  interference/perf targets ok), `footprint-1798459106` `budget_verdict=yes`,
+  architecture budget tests 4/4 PASS, full default suite/court receipts in
+  `docs/evidence.md`.
+- **Reverse if:** unrelated ceilings are raised, code is moved/excluded to
+  hide growth, or measured sizes fall back within previous ceilings without
+  removing the new target-bound input responsibilities.

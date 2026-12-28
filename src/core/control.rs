@@ -14,13 +14,14 @@
 
 use std::fmt::Write as _;
 
+use super::input::{MAX_AXIS_VALUE, MAX_BUTTON_CODE, MAX_KEYCODE};
 use super::wm::{Direction, TileRect, Wm, WmCommand, WORKSPACE_COUNT};
-use super::SurfaceKey;
+use super::{SurfaceKey, MAX_SURFACE_DIM};
 
 /// Canonical protocol identifier.
 pub const CONTROL_PROTOCOL: &str = "pikes-control";
 /// Version of the request/response protocol and action schema.
-pub const CONTROL_PROTOCOL_VERSION: u32 = 4;
+pub const CONTROL_PROTOCOL_VERSION: u32 = 5;
 /// Hard bound on one control request JSON line (fits the existing 512-byte
 /// control line buffer with the `control ` prefix and newline).
 pub const MAX_CONTROL_REQUEST_BYTES: usize = 400;
@@ -28,7 +29,7 @@ pub const MAX_CONTROL_REQUEST_BYTES: usize = 400;
 pub const MAX_CONTROL_RESPONSE_BYTES: usize = 32 * 1024;
 /// Bound for the self-describing capabilities response (schema descriptors,
 /// authorization/confirmation vocabulary and documentation tables).
-pub const MAX_CAPABILITIES_BYTES: usize = 28 * 1024;
+pub const MAX_CAPABILITIES_BYTES: usize = 30 * 1024;
 /// Bound for any bounded inspect snapshot.
 pub const MAX_INSPECT_BYTES: usize = 32 * 1024;
 /// Bound for the bounded event history response.
@@ -38,6 +39,10 @@ pub const MAX_MUTATION_RESPONSE_BYTES: usize = 16 * 1024;
 /// Bound for capture metadata responses (pixels travel only through the
 /// out-of-band descriptor, never in JSON).
 pub const MAX_CAPTURE_RESPONSE_BYTES: usize = 4 * 1024;
+/// Bound for authorized target-bound input responses.
+pub const MAX_INPUT_RESPONSE_BYTES: usize = 4 * 1024;
+/// Maximum depressed modifier bitmask accepted by an authorized key tap.
+pub const MAX_INPUT_MODIFIERS: u32 = 0xff;
 /// Maximum event records returned by one `events` read.
 pub const MAX_EVENT_RECORDS: usize = 64;
 /// Maximum stored reversible/rollback transaction history records.
@@ -128,7 +133,134 @@ pub const OPERATIONS: &[OperationDef] = &[
         response_bound_bytes: MAX_CAPTURE_RESPONSE_BYTES,
         transport: "local-unix-ctl-socket",
     },
+    OperationDef {
+        name: "input",
+        permission: "authorize_input",
+        read_only: false,
+        requires_expected_layout_generation: false,
+        requires_expected_session: true,
+        response_bound_bytes: MAX_INPUT_RESPONSE_BYTES,
+        transport: "local-unix-ctl-socket",
+    },
 ];
+
+/// Closed authorized target-bound input action vocabulary. Events and journal
+/// records carry only these stable labels/codes, never raw input content.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum InputActionKind {
+    PointerMove = 1,
+    PointerClick = 2,
+    PointerAxis = 3,
+    Key = 4,
+}
+
+impl InputActionKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::PointerMove => "pointer_move",
+            Self::PointerClick => "pointer_click",
+            Self::PointerAxis => "pointer_axis",
+            Self::Key => "key",
+        }
+    }
+
+    pub fn from_code(code: u64) -> Option<Self> {
+        match code {
+            1 => Some(Self::PointerMove),
+            2 => Some(Self::PointerClick),
+            3 => Some(Self::PointerAxis),
+            4 => Some(Self::Key),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InputAxis {
+    Vertical,
+    Horizontal,
+}
+
+impl InputAxis {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Vertical => "vertical",
+            Self::Horizontal => "horizontal",
+        }
+    }
+
+    pub fn from_label(value: &str) -> Option<Self> {
+        match value {
+            "vertical" => Some(Self::Vertical),
+            "horizontal" => Some(Self::Horizontal),
+            _ => None,
+        }
+    }
+}
+
+/// Closed, bounded action payload for one atomic authorized input request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InputAction {
+    PointerMove {
+        x: u32,
+        y: u32,
+    },
+    PointerClick {
+        x: u32,
+        y: u32,
+        button: u32,
+    },
+    PointerAxis {
+        x: u32,
+        y: u32,
+        axis: InputAxis,
+        value: i32,
+    },
+    Key {
+        keycode: u32,
+        modifiers: u32,
+    },
+}
+
+impl InputAction {
+    pub fn kind(self) -> InputActionKind {
+        match self {
+            Self::PointerMove { .. } => InputActionKind::PointerMove,
+            Self::PointerClick { .. } => InputActionKind::PointerClick,
+            Self::PointerAxis { .. } => InputActionKind::PointerAxis,
+            Self::Key { .. } => InputActionKind::Key,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        self.kind().label()
+    }
+
+    /// Canonical request action object (also used by the CLI).
+    pub fn render_json(self) -> String {
+        let mut out = String::from("{\"action\":");
+        push_json_string(&mut out, self.label());
+        match self {
+            Self::PointerMove { x, y } => {
+                let _ = write!(out, ",\"x\":{x},\"y\":{y}");
+            }
+            Self::PointerClick { x, y, button } => {
+                let _ = write!(out, ",\"x\":{x},\"y\":{y},\"button\":{button}");
+            }
+            Self::PointerAxis { x, y, axis, value } => {
+                let _ = write!(out, ",\"x\":{x},\"y\":{y},\"axis\":");
+                push_json_string(&mut out, axis.label());
+                let _ = write!(out, ",\"value\":{value}");
+            }
+            Self::Key { keycode, modifiers } => {
+                let _ = write!(out, ",\"keycode\":{keycode},\"modifiers\":{modifiers}");
+            }
+        }
+        out.push('}');
+        out
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ActionDef {
@@ -650,6 +782,12 @@ pub enum ControlCommand {
         expected_layout_generation: Option<u64>,
         expected_session_id: Option<String>,
     },
+    Input {
+        window_id: u64,
+        expected_layout_generation: Option<u64>,
+        expected_session_id: String,
+        action: InputAction,
+    },
 }
 
 impl ControlCommand {
@@ -662,6 +800,7 @@ impl ControlCommand {
             Self::Apply { .. } => "apply",
             Self::Rollback { .. } => "rollback",
             Self::Capture { .. } => "capture",
+            Self::Input { .. } => "input",
         }
     }
 
@@ -750,6 +889,21 @@ impl ControlCommand {
                     out.push_str(",\"expected_session_id\":");
                     push_json_string(&mut out, session);
                 }
+            }
+            Self::Input {
+                window_id,
+                expected_layout_generation,
+                expected_session_id,
+                action,
+            } => {
+                let _ = write!(out, ",\"window_id\":{window_id}");
+                if let Some(expected) = expected_layout_generation {
+                    let _ = write!(out, ",\"expected_layout_generation\":{expected}");
+                }
+                out.push_str(",\"expected_session_id\":");
+                push_json_string(&mut out, expected_session_id);
+                out.push_str(",\"action\":");
+                out.push_str(&action.render_json());
             }
         }
         out.push('}');
@@ -854,6 +1008,7 @@ pub const CAPABILITY_LIMITS_SCHEMA: SchemaDef = SchemaDef {
         f("max_events_bytes", "u64"),
         f("max_mutation_response_bytes", "u64"),
         f("max_capture_response_bytes", "u64"),
+        f("max_input_response_bytes", "u64"),
         f("max_event_records", "u64"),
         f("max_transaction_history", "u64"),
         f("max_scene_layers", "u64"),
@@ -882,6 +1037,7 @@ pub const CAPABILITY_GENERATION_SCHEMA: SchemaDef = SchemaDef {
         f("window_identity", "label"),
         f("presentation_binding", "label"),
         f("presentation_outcomes", "label"),
+        f("input_generation", "label"),
     ],
 };
 
@@ -1371,6 +1527,7 @@ pub const EVENT_RECORD_SCHEMA: SchemaDef = SchemaDef {
         fo("window_id", "u64"),
         fo("width", "u64"),
         fo("height", "u64"),
+        fo("input_action", "label"),
     ],
 };
 
@@ -1572,6 +1729,28 @@ pub const CAPTURE_SCHEMA: SchemaDef = SchemaDef {
     ],
 };
 
+pub const INPUT_SCHEMA: SchemaDef = SchemaDef {
+    name: "input",
+    fields: &[
+        f("ok", "bool"),
+        f("protocol", "label"),
+        f("protocol_version", "u64"),
+        f("op", "label"),
+        f("authority_session_id", "label"),
+        f("authority_state_generation", "u64"),
+        f("layout_generation", "u64"),
+        f("presentation_seq", "u64"),
+        f("window_id", "u64"),
+        f("input_action", "label"),
+        f("status", "label"),
+        f("dispatched", "bool"),
+        f("dispatched_events", "u64"),
+        f("input_seq", "u64"),
+        f("content_generation", "u64"),
+        f("geometry_generation", "u64"),
+    ],
+};
+
 pub const ERROR_SCHEMA: SchemaDef = SchemaDef {
     name: "error",
     fields: &[
@@ -1623,6 +1802,7 @@ pub const SCHEMAS: &[&SchemaDef] = &[
     &APPLY_SCHEMA,
     &ROLLBACK_SCHEMA,
     &CAPTURE_SCHEMA,
+    &INPUT_SCHEMA,
     &ERROR_SCHEMA,
 ];
 
@@ -2394,6 +2574,131 @@ pub fn parse_action_json(input: &str) -> Result<ControlAction, ControlErrorCode>
     parse_action_value(&value)
 }
 
+fn parse_input_coord(value: &JsonValue) -> Result<u32, ControlErrorCode> {
+    let coord = value.as_u64().ok_or(ControlErrorCode::InvalidAction)?;
+    if coord > u64::from(MAX_SURFACE_DIM) {
+        return Err(ControlErrorCode::InvalidAction);
+    }
+    Ok(coord as u32)
+}
+
+fn parse_input_action_value(value: &JsonValue) -> Result<InputAction, ControlErrorCode> {
+    let Some(entries) = value.as_object() else {
+        return Err(ControlErrorCode::InvalidAction);
+    };
+    let mut name: Option<&str> = None;
+    let mut x: Option<u32> = None;
+    let mut y: Option<u32> = None;
+    let mut button: Option<u32> = None;
+    let mut axis: Option<InputAxis> = None;
+    let mut axis_value: Option<i32> = None;
+    let mut keycode: Option<u32> = None;
+    let mut modifiers: Option<u32> = None;
+    for (key, val) in entries {
+        match key.as_str() {
+            "action" => {
+                name = Some(val.as_str().ok_or(ControlErrorCode::InvalidAction)?);
+            }
+            "x" => x = Some(parse_input_coord(val)?),
+            "y" => y = Some(parse_input_coord(val)?),
+            "button" => {
+                let code = val.as_u64().ok_or(ControlErrorCode::InvalidAction)?;
+                if code > u64::from(MAX_BUTTON_CODE) {
+                    return Err(ControlErrorCode::InvalidAction);
+                }
+                button = Some(code as u32);
+            }
+            "axis" => {
+                let label = val.as_str().ok_or(ControlErrorCode::InvalidAction)?;
+                axis = Some(InputAxis::from_label(label).ok_or(ControlErrorCode::InvalidAction)?);
+            }
+            "value" => {
+                let raw = val.as_i64().ok_or(ControlErrorCode::InvalidAction)?;
+                if raw == 0
+                    || raw.unsigned_abs() > MAX_AXIS_VALUE as u64
+                    || i32::try_from(raw).is_err()
+                {
+                    return Err(ControlErrorCode::InvalidAction);
+                }
+                axis_value = Some(raw as i32);
+            }
+            "keycode" => {
+                let code = val.as_u64().ok_or(ControlErrorCode::InvalidAction)?;
+                if code == 0 || code > u64::from(MAX_KEYCODE) {
+                    return Err(ControlErrorCode::InvalidAction);
+                }
+                keycode = Some(code as u32);
+            }
+            "modifiers" => {
+                let mask = val.as_u64().ok_or(ControlErrorCode::InvalidAction)?;
+                if mask > u64::from(MAX_INPUT_MODIFIERS) {
+                    return Err(ControlErrorCode::InvalidAction);
+                }
+                modifiers = Some(mask as u32);
+            }
+            _ => return Err(ControlErrorCode::InvalidAction),
+        }
+    }
+    let Some(name) = name else {
+        return Err(ControlErrorCode::InvalidAction);
+    };
+    match name {
+        "pointer_move" => {
+            if button.is_some()
+                || axis.is_some()
+                || axis_value.is_some()
+                || keycode.is_some()
+                || modifiers.is_some()
+            {
+                return Err(ControlErrorCode::InvalidAction);
+            }
+            Ok(InputAction::PointerMove {
+                x: x.ok_or(ControlErrorCode::InvalidAction)?,
+                y: y.ok_or(ControlErrorCode::InvalidAction)?,
+            })
+        }
+        "pointer_click" => {
+            if axis.is_some() || axis_value.is_some() || keycode.is_some() || modifiers.is_some() {
+                return Err(ControlErrorCode::InvalidAction);
+            }
+            let button = button.ok_or(ControlErrorCode::InvalidAction)?;
+            Ok(InputAction::PointerClick {
+                x: x.ok_or(ControlErrorCode::InvalidAction)?,
+                y: y.ok_or(ControlErrorCode::InvalidAction)?,
+                button,
+            })
+        }
+        "pointer_axis" => {
+            if button.is_some() || keycode.is_some() || modifiers.is_some() {
+                return Err(ControlErrorCode::InvalidAction);
+            }
+            let axis = axis.ok_or(ControlErrorCode::InvalidAction)?;
+            let value = axis_value.ok_or(ControlErrorCode::InvalidAction)?;
+            Ok(InputAction::PointerAxis {
+                x: x.ok_or(ControlErrorCode::InvalidAction)?,
+                y: y.ok_or(ControlErrorCode::InvalidAction)?,
+                axis,
+                value,
+            })
+        }
+        "key" => {
+            if x.is_some()
+                || y.is_some()
+                || button.is_some()
+                || axis.is_some()
+                || axis_value.is_some()
+            {
+                return Err(ControlErrorCode::InvalidAction);
+            }
+            Ok(InputAction::Key {
+                keycode: keycode.ok_or(ControlErrorCode::InvalidAction)?,
+                modifiers: modifiers.unwrap_or(0),
+            })
+        }
+        _ => Err(ControlErrorCode::InvalidAction),
+    }
+}
+
 /// Parse the `control` wire request JSON into a closed typed command.
 pub fn parse_request_json(input: &str) -> Result<ControlCommand, RequestError> {
     let value = parse_json(input, MAX_CONTROL_REQUEST_BYTES)
@@ -2418,6 +2723,7 @@ pub fn parse_request_json(input: &str) -> Result<ControlCommand, RequestError> {
         Some("apply") => "apply",
         Some("rollback") => "rollback",
         Some("capture") => "capture",
+        Some("input") => "input",
         _ => "unknown",
     };
     let err = |code: ControlErrorCode| request_error(code, op_label);
@@ -2667,6 +2973,53 @@ pub fn parse_request_json(input: &str) -> Result<ControlCommand, RequestError> {
                 window_id,
                 expected_layout_generation,
                 expected_session_id,
+            })
+        }
+        "input" => {
+            if check_keys(
+                &value,
+                &[
+                    "protocol_version",
+                    "op",
+                    "window_id",
+                    "expected_layout_generation",
+                    "expected_session_id",
+                    "action",
+                ],
+            )
+            .is_err()
+            {
+                return Err(err(ControlErrorCode::InvalidRequest));
+            }
+            let window_id = value
+                .field("window_id")
+                .and_then(JsonValue::as_u64)
+                .ok_or_else(|| err(ControlErrorCode::InvalidTarget))?;
+            if window_id == 0 {
+                return Err(err(ControlErrorCode::InvalidTarget));
+            }
+            let expected_session_id = value
+                .field("expected_session_id")
+                .map(parse_session_id_value)
+                .transpose()
+                .map_err(&err)?
+                .ok_or_else(|| err(ControlErrorCode::InvalidRequest))?;
+            let expected_layout_generation = match value.field("expected_layout_generation") {
+                Some(v) => Some(
+                    v.as_u64()
+                        .ok_or_else(|| err(ControlErrorCode::InvalidRequest))?,
+                ),
+                None => None,
+            };
+            let action = value
+                .field("action")
+                .ok_or_else(|| err(ControlErrorCode::InvalidAction))?;
+            let action = parse_input_action_value(action).map_err(&err)?;
+            Ok(ControlCommand::Input {
+                window_id,
+                expected_layout_generation,
+                expected_session_id,
+                action,
             })
         }
         _ => Err(err(ControlErrorCode::InvalidRequest)),
@@ -2942,7 +3295,8 @@ mod tests {
                 "validate",
                 "apply",
                 "rollback",
-                "capture"
+                "capture",
+                "input"
             ]
         );
         let actions = value
@@ -2985,6 +3339,12 @@ mod tests {
                 .field("max_event_records")
                 .and_then(JsonValue::as_u64),
             Some(MAX_EVENT_RECORDS as u64)
+        );
+        assert_eq!(
+            limits
+                .field("max_input_response_bytes")
+                .and_then(JsonValue::as_u64),
+            Some(MAX_INPUT_RESPONSE_BYTES as u64)
         );
         assert!(
             value
@@ -3178,6 +3538,91 @@ mod tests {
     }
 
     #[test]
+    fn input_parsing_is_closed_bounded_and_round_trips() {
+        let session = "0123456789abcdef".to_string();
+        for action in [
+            InputAction::PointerMove { x: 10, y: 20 },
+            InputAction::PointerClick {
+                x: 3,
+                y: 4,
+                button: 272,
+            },
+            InputAction::PointerAxis {
+                x: 1,
+                y: 2,
+                axis: InputAxis::Vertical,
+                value: -5,
+            },
+            InputAction::Key {
+                keycode: 30,
+                modifiers: 1,
+            },
+        ] {
+            let command = ControlCommand::Input {
+                window_id: 9,
+                expected_layout_generation: Some(7),
+                expected_session_id: session.clone(),
+                action,
+            };
+            let rendered = command.render_request_json();
+            assert!(rendered.len() <= MAX_CONTROL_REQUEST_BYTES);
+            assert_eq!(parse_request_json(&rendered), Ok(command));
+        }
+        let base = r#"{"op":"input","window_id":9,"expected_session_id":"s","action":"#;
+        let parse = |action: &str| parse_request_json(&format!("{base}{action}}}"));
+        assert_eq!(
+            parse(r#"{"action":"pointer_move","x":1,"y":2,"extra":1}"#)
+                .unwrap_err()
+                .code,
+            ControlErrorCode::InvalidAction
+        );
+        assert_eq!(
+            parse(r#"{"action":"pointer_move","x":-1,"y":2}"#)
+                .unwrap_err()
+                .code,
+            ControlErrorCode::InvalidAction
+        );
+        assert_eq!(
+            parse(r#"{"action":"pointer_click","x":1,"y":2,"button":70000}"#)
+                .unwrap_err()
+                .code,
+            ControlErrorCode::InvalidAction
+        );
+        assert_eq!(
+            parse(r#"{"action":"pointer_axis","x":1,"y":2,"axis":"diagonal","value":1}"#)
+                .unwrap_err()
+                .code,
+            ControlErrorCode::InvalidAction
+        );
+        assert_eq!(
+            parse(r#"{"action":"pointer_axis","x":1,"y":2,"axis":"vertical","value":0}"#)
+                .unwrap_err()
+                .code,
+            ControlErrorCode::InvalidAction
+        );
+        assert_eq!(
+            parse(r#"{"action":"key","keycode":0}"#).unwrap_err().code,
+            ControlErrorCode::InvalidAction
+        );
+        assert_eq!(
+            parse(r#"{"action":"key","keycode":30,"modifiers":256}"#)
+                .unwrap_err()
+                .code,
+            ControlErrorCode::InvalidAction
+        );
+        let missing_session = r#"{"protocol_version":5,"op":"input","window_id":9,"action":{"action":"key","keycode":30}}"#;
+        assert_eq!(
+            parse_request_json(missing_session).unwrap_err().code,
+            ControlErrorCode::InvalidRequest
+        );
+        let wrong_version = r#"{"protocol_version":4,"op":"input","window_id":9,"expected_session_id":"s","action":{"action":"key","keycode":30}}"#;
+        assert_eq!(
+            parse_request_json(wrong_version).unwrap_err().code,
+            ControlErrorCode::UnsupportedVersion
+        );
+    }
+
+    #[test]
     fn action_simulation_is_pure_and_deterministic() {
         let mut wm = Wm::new();
         let a = SurfaceKey {
@@ -3280,12 +3725,12 @@ mod tests {
         .is_err());
         assert!(validate_response_envelope(r#"{"ok":true,"protocol":"pikes-control"}"#).is_err());
         let huge = format!(
-            "{{\"ok\":true,\"protocol\":\"pikes-control\",\"protocol_version\":4,\"x\":\"{}\"}}",
+            "{{\"ok\":true,\"protocol\":\"pikes-control\",\"protocol_version\":5,\"x\":\"{}\"}}",
             "a".repeat(MAX_CONTROL_RESPONSE_BYTES)
         );
         assert!(validate_response_envelope(&huge).is_err());
         assert!(validate_response_envelope(
-            r#"{"ok":true,"protocol":"pikes-control","protocol_version":4,"extra":[1,2,3]}"#
+            r#"{"ok":true,"protocol":"pikes-control","protocol_version":5,"extra":[1,2,3]}"#
         )
         .is_ok());
     }

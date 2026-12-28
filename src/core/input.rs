@@ -727,6 +727,13 @@ impl InputState {
         self.hit_test_layers(x, y, false)
     }
 
+    /// Read-only hit test at an output-space point using the current
+    /// lock/grab/layer/hierarchy/toplevel state. Used by authorized target-bound
+    /// input to reject occluded or redirecting targets before any state change.
+    pub fn hit_test_at(&self, x: i32, y: i32) -> Option<SurfaceKey> {
+        self.hit_test(x, y)
+    }
+
     fn pointer_delta(
         &self,
         old_focus: Option<SurfaceKey>,

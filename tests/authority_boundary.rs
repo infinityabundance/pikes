@@ -653,7 +653,7 @@ fn lab_hooks_are_feature_gated_and_absent_from_production_dispatch() {
     );
     assert!(
         main.contains(
-            "\"capabilities\" | \"inspect\" | \"events\" | \"validate\" | \"apply\" | \"rollback\" | \"capture\" =>"
+            "\"capabilities\" | \"inspect\" | \"events\" | \"validate\" | \"apply\" | \"rollback\" | \"capture\"\n        | \"input\" =>"
         ) && main.contains("control_cli::run_command"),
         "six-operation plus capture control CLI must remain unconditional production dispatch"
     );

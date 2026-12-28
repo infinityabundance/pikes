@@ -3,6 +3,7 @@
 
 mod adapter_ipc;
 mod admission;
+mod agent_input;
 mod capture;
 mod control;
 mod control_plane;
@@ -185,6 +186,7 @@ struct ControlPeer {
     uid: u32,
     trusted_locker: bool,
     capture: bool,
+    input: bool,
 }
 
 struct ControlConnection {
@@ -1167,6 +1169,7 @@ pub struct SessionState {
     capture_pending: BTreeMap<u64, capture::PendingCapture>,
     capture_done: BTreeMap<u64, capture::CaptureDone>,
     next_capture_seq: u64,
+    next_input_seq: u64,
     /// Other pending control connections while `service_control` holds the
     /// pending list locally (excludes the connection being serviced) so status
     /// reports an accurate pending count during command execution.
@@ -5316,6 +5319,7 @@ impl SessionState {
                             uid,
                             trusted_locker: self.peer_is_trusted_locker(pid, uid),
                             capture: self.peer_is_capture_controller(pid, uid),
+                            input: self.peer_is_input_controller(pid, uid),
                         }
                     });
                     self.control_pending
@@ -5910,6 +5914,7 @@ pub fn run_session(mut config: SessionConfig) -> Result<(), String> {
         capture_pending: BTreeMap::new(),
         capture_done: BTreeMap::new(),
         next_capture_seq: 1,
+        next_input_seq: 1,
         control_in_service: 0,
         control_accepted: 0,
         control_reaped: 0,
@@ -6420,6 +6425,7 @@ mod tests {
             capture_pending: BTreeMap::new(),
             capture_done: BTreeMap::new(),
             next_capture_seq: 1,
+            next_input_seq: 1,
             control_in_service: 0,
             control_accepted: 0,
             control_reaped: 0,

@@ -199,6 +199,22 @@ impl SessionState {
                 }
             };
         }
+        if let crate::core::control::ControlCommand::Input {
+            window_id,
+            expected_layout_generation,
+            expected_session_id,
+            action,
+        } = &command
+        {
+            let response = self.input_dispatch(
+                *window_id,
+                *expected_layout_generation,
+                expected_session_id,
+                *action,
+                peer,
+            );
+            return ControlDispatch::Reply(format!("{}\n", response));
+        }
         let (response, bound) = match command {
             crate::core::control::ControlCommand::Capabilities => {
                 (render_capabilities(), MAX_CAPABILITIES_BYTES)
@@ -237,7 +253,8 @@ impl SessionState {
                 self.control_render_rollback(txn, expected_layout_generation, &expected_session_id),
                 MAX_MUTATION_RESPONSE_BYTES,
             ),
-            crate::core::control::ControlCommand::Capture { .. } => unreachable!(),
+            crate::core::control::ControlCommand::Capture { .. }
+            | crate::core::control::ControlCommand::Input { .. } => unreachable!(),
         };
         ControlDispatch::Reply(self.control_bound_response(response, bound, op_label))
     }
@@ -1119,6 +1136,17 @@ impl SessionState {
                 b.u64("window_id", record.b);
                 b.u64("width", record.c);
                 b.u64("height", record.d);
+            }
+            JournalKind::AgentInput => {
+                let outcome = crate::core::journal::AgentInputOutcome::from_code(record.a)
+                    .map(crate::core::journal::AgentInputOutcome::label)
+                    .unwrap_or("unknown");
+                let action = crate::core::control::InputActionKind::from_code(record.b)
+                    .map(crate::core::control::InputActionKind::label)
+                    .unwrap_or("unknown");
+                b.label("outcome", outcome);
+                b.u64("window_id", record.c);
+                b.label("input_action", action);
             }
             _ => {}
         }

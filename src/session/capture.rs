@@ -83,7 +83,12 @@ pub(super) fn validate_and_canonicalize_controllers(
     Ok(())
 }
 
-fn controller_matches(controllers: &[(PathBuf, u8)], required: u8, pid: i32, uid: u32) -> bool {
+pub(super) fn controller_matches(
+    controllers: &[(PathBuf, u8)],
+    required: u8,
+    pid: i32,
+    uid: u32,
+) -> bool {
     let allowlist: Vec<PathBuf> = controllers
         .iter()
         .filter(|(_, capabilities)| capabilities & required != 0)
@@ -96,7 +101,7 @@ fn controller_matches(controllers: &[(PathBuf, u8)], required: u8, pid: i32, uid
 /// hierarchy's ordered surface identities, per-surface content generations and
 /// snapshot ids. Changes only when captured content or hierarchy membership
 /// changes, independent of layout/geometry placement changes.
-fn capture_content_generation(layers: &[Layer]) -> u64 {
+pub(super) fn capture_content_generation(layers: &[Layer]) -> u64 {
     let mut hash = 0xcbf2_9ce4_8422_2325u64;
     for layer in layers {
         for part in [

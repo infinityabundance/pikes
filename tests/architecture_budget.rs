@@ -293,8 +293,9 @@ fn dependency_and_protocol_freeze_budgets_hold() {
         packages <= package_budget,
         "Cargo.lock package count {packages} exceeds budget {package_budget}"
     );
-    // Six operations plus the explicit authorized capture agent primitive
-    // are frozen; capabilities must not advertise delegated agent identity.
+    // Six operations plus the explicit authorized capture and target-bound
+    // input agent primitives are frozen; capabilities must not advertise
+    // delegated agent identity.
     let ops: Vec<&str> = pikes::core::control::OPERATIONS
         .iter()
         .map(|op| op.name)
@@ -308,9 +309,10 @@ fn dependency_and_protocol_freeze_budgets_hold() {
             "validate",
             "apply",
             "rollback",
-            "capture"
+            "capture",
+            "input"
         ],
-        "control-plane operations are frozen at six plus capture"
+        "control-plane operations are frozen at six plus capture and input"
     );
     assert_eq!(pikes::core::control::ACTIONS.len(), 8);
     assert_eq!(pikes::core::control::ACTIONS[0].name, "layout.move_window");
@@ -325,8 +327,8 @@ fn dependency_and_protocol_freeze_budgets_hold() {
     for op in pikes::core::control::OPERATIONS {
         assert_eq!(
             op.requires_expected_session,
-            op.name == "apply" || op.name == "rollback",
-            "session binding required for apply/rollback only"
+            op.name == "apply" || op.name == "rollback" || op.name == "input",
+            "session binding required for apply/rollback/input"
         );
     }
     let levels: Vec<&str> = pikes::core::control::ConfirmationLevel::ALL
@@ -357,7 +359,7 @@ fn dependency_and_protocol_freeze_budgets_hold() {
     );
     assert_eq!(
         pikes::core::control_presentation::AUTHORIZATION_SCOPED,
-        "explicit_trusted_controller_exe_capability_capture_only"
+        "explicit_trusted_controller_exe_capabilities_capture_and_input"
     );
     assert!(pikes::core::control_presentation::PERMISSIONS
         .contains(&"local_same_uid_private_socket_cli_trust_only"));

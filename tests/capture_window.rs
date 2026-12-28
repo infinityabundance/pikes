@@ -667,9 +667,9 @@ fn capture_authorization_capabilities_cli_and_default_deny() {
     allowed.wait_epoch_running(1, T);
     let capabilities = allowed.control_cmd(&ControlCommand::Capabilities);
     assert_eq!(str_field(&capabilities, "protocol"), "pikes-control");
-    assert_eq!(u64_field(&capabilities, "protocol_version"), 4);
+    assert_eq!(u64_field(&capabilities, "protocol_version"), 5);
     let operations = array_field(&capabilities, "operations");
-    assert_eq!(operations.len(), 7);
+    assert_eq!(operations.len(), 8);
     assert!(operations
         .iter()
         .any(|op| op.field("name").and_then(JsonValue::as_str) == Some("capture")));
@@ -689,7 +689,7 @@ fn capture_authorization_capabilities_cli_and_default_deny() {
         .expect("authorization object");
     assert_eq!(
         str_field(authorization, "scoped_agent_permissions"),
-        "explicit_trusted_controller_exe_capability_capture_only"
+        "explicit_trusted_controller_exe_capabilities_capture_and_input"
     );
     assert_eq!(
         str_field(authorization, "delegated_agent_permissions"),
@@ -834,7 +834,7 @@ fn capture_rejects_unknown_destroyed_unmapped_and_oversized_targets() {
     assert_capture_error(&unknown, "unknown_window");
     let zero = capture_raw(
         &sess.runtime_dir,
-        r#"{"protocol_version":4,"op":"capture","window_id":0}"#,
+        r#"{"protocol_version":5,"op":"capture","window_id":0}"#,
     );
     assert_capture_error(&zero, "invalid_target");
     assert!(client.protocol_error().is_none());

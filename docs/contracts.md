@@ -4898,13 +4898,13 @@ no nested/physical session evidence.
   (optional for non-window layers) expose the decimal `window_id`; unknown,
   retired, destroyed, reused or other-session targets fail explicitly
   (`unknown_window`/`window_gone`). A `window_id` is a target identifier only,
-  never a permission token: capture requires explicit controller
+  never a permission token: capture/input require explicit controller
   authorization/capability gating in addition to the target.
 - **Canonical protocol module (`src/core/control.rs`, pure, no unsafe, no
-  deps):** single source of truth for `pikes-control` protocol version `4`
-  (D129 added explicit `capture`; D88 added the closed action set/shared WM
-  vocabulary fields; version `2` was the single-action slice), the seven
-  `OperationDef`s
+  deps):** single source of truth for `pikes-control` protocol version `5`
+  (D131 added explicit target-bound `input`; D129 added explicit `capture`;
+  D88 added the closed action set/shared WM vocabulary fields; version `2`
+  was the single-action slice), the eight `OperationDef`s
   (name, permission, read-only, requires `expected_layout_generation`,
   response bound, transport), the closed `ActionDef` table (eight actions;
   `layout.move_window`/`workspace.switch` target workspace `1..=10`,
@@ -4923,15 +4923,17 @@ no nested/physical session evidence.
   canonical field order/kind/required coverage and fails closed instead of
   panicking. `render_capabilities()` is generated from the tables and
   presentation descriptions. Bounds: response 32 KiB global
-  `MAX_CONTROL_RESPONSE_BYTES`), capabilities 28 KiB, inspect 32 KiB, events
+  `MAX_CONTROL_RESPONSE_BYTES`), capabilities 30 KiB, inspect 32 KiB, events
   32 KiB, validate/apply/rollback 16 KiB, capture metadata 4 KiB
   (`MAX_CAPTURE_RESPONSE_BYTES`; image pixels travel only out-of-band via
-  `SCM_RIGHTS`), `MAX_EVENT_RECORDS = 64`,
+  `SCM_RIGHTS`), input metadata 4 KiB (`MAX_INPUT_RESPONSE_BYTES`),
+  `MAX_EVENT_RECORDS = 64`,
   `MAX_TRANSACTION_HISTORY = 16`, `MAX_SCENE_LAYERS_REPORTED = 32`,
   `MAX_WINDOWS_REPORTED = 16`. Closed error codes include `stale_session`,
   `stale_layout_generation`, `unknown_window`, `window_gone`, `not_focused`,
-  `no_target`, `no_change`, `irreversible_transaction`, `capture_too_large`
-  and `capture_unavailable` (the latter with optional `freshness=unavailable`).
+  `no_target`, `no_change`, `irreversible_transaction`, `state_rejected`,
+  `capture_too_large` and `capture_unavailable` (the latter with optional
+  `freshness=unavailable`).
 - **Transport and authorization:** existing nonblocking budgeted private
   `ctl.sock` gains a `control <json>` command (same 512-byte line cap, 8
   pending connections, 4 accepts/service per iteration, 4 reads/connection,
@@ -4941,14 +4943,16 @@ no nested/physical session evidence.
   Authorization is explicitly **local same-UID private-socket CLI trust only**
   (capabilities `authorization` object + `permissions`/`unsupported`); no
   delegated, per-agent or role-based permission model is implemented or
-  advertised. Capture is the sole narrow scoped capability
-  (`explicit_trusted_controller_exe_capability_capture_only`): it additionally
-  requires the same-UID peer executable to match `--trusted-agent-capture PATH`
-  or `--trusted-controller PATH,caps` with the `capture` bit (closed bits
-  `capture`/`input`, at most 8 canonicalized paths), an unlocked session and
-  a regular mapped toplevel target; an executable allowlist is not an
-  isolation boundary against hostile same-UID processes and is not reused
-  unmodified as an agent permission system. Reads require only the same-uid
+  advertised. Capture and target-bound input are the narrow scoped
+  capabilities
+  (`explicit_trusted_controller_exe_capabilities_capture_and_input`): each
+  additionally requires the same-UID peer executable to match
+  `--trusted-agent-capture PATH` (capture bit only) or `--trusted-controller
+  PATH,caps` with the closed `capture`=1/`input`=2 bits (at most 8
+  canonicalized paths), an unlocked session and explicit target/preconditions;
+  an executable allowlist is not an isolation boundary against hostile
+  same-UID processes and is not reused unmodified as an agent permission
+  system. Reads require only the same-uid
   private socket; mutations require `--wm` where applicable, an unlocked session, exact
   `expected_session_id` matching `authority_session_id` (`stale_session`
   otherwise) AND exact `expected_layout_generation`
@@ -4956,17 +4960,17 @@ no nested/physical session evidence.
   transport, shell evaluation or arbitrary commands exist; `lab-hooks` remains
   non-default and absent from production.
 - **`capabilities`:** self-describing canonical JSON generated from the
-  definitions and presentation-only documentation: protocol/version (4);
-  seven operations (six frozen + explicit `capture`)+permissions+read_only+
+  definitions and presentation-only documentation: protocol/version (5);
+  eight operations (six frozen + explicit `capture` and `input`)+permissions+read_only+
   requires_expected_layout_generation+requires_expected_session+bounds; actions+fields+window_id+
   reversibility+requires_expected_session+constraints+reverse_action;
   unsupported_actions;
   permissions; explicit `authorization` object
   (`model=local_same_uid_private_socket_cli_trust_only`,
   `delegated_agent_permissions=none_not_implemented`,
-  `scoped_agent_permissions=explicit_trusted_controller_exe_capability_capture_only`,
+  `scoped_agent_permissions=explicit_trusted_controller_exe_capabilities_capture_and_input`,
   `agent_identity=not_supported_local_same_uid_only`); constraints; limits
-  (including `max_capture_response_bytes`);
+  (including `max_capture_response_bytes`/`max_input_response_bytes`);
   generation/session semantics (including `presentation_binding` and closed
   `presentation_outcomes=presented_or_presentation_superseded`);
   `confirmation_levels` (`accepted`/`worker_confirmed` available;
@@ -5728,8 +5732,8 @@ no nested/physical session evidence.
   concurrent-first per pattern+trial; 100 frames and 100 input samples per
   phase): `single_reader` (1 mixed reader), `multi_reader` (4 mixed readers),
   `large_response` (3 readers cycling `capabilities`, inspect
-  scene/resources/recovery, events; measured max response 24,921 B ≈ 87% of
-  the 28 KiB capabilities bound and 76% of the 32 KiB global cap),
+  scene/resources/recovery, events; measured max response 29,647 B ≈ 96% of
+  the 30 KiB capabilities bound and 90% of the 32 KiB global cap),
   `many_connections` (6 large-response readers near the 8-slot cap) and
   `connection_churn` (one legitimate mixed reader plus noise holding
   partial/idle connections and issuing garbage/oversized/truncated commands).
@@ -7003,7 +7007,7 @@ nested evidence.
 
 - **Scope and non-claims:** explicit, on-demand, authorized capture of one
   regular toplevel window's own committed surface hierarchy through the
-  canonical control protocol (`pikes-control` v4, operation `capture`). This
+  canonical control protocol (`pikes-control` v5, operation `capture`). This
   is a bounded agent primitive, **not a continuous screenshot service**, not a
   graphics engine, not screen recording/streaming, not image encoding/cropping
   in the authority, and not a clipboard/history feature. The authority selects
@@ -7035,14 +7039,17 @@ nested evidence.
   allowlisting among local same-UID processes is not isolation from hostile
   same-UID processes and is not a general agent permission system; capture
   adds an explicit capability and remains session/lock gated. Capability bits
-  and policy are validated before any capture dispatch; the `input` bit is
-  reserved policy state with no general input-injection op (input injection
-  remains unsupported).
-- **Protocol, CLI and bounds:** `pikes-control` protocol version **4**
-  advertises the seven operations (six frozen plus explicit `capture`; the
-  `capture` `OperationDef` is `read_only:true`, permission
+  adds an explicit capability and remains session/lock gated. Capability bits
+  and policy are validated before any capture dispatch. The `input` bit is
+  implemented by the explicit target-bound input primitive (§43), not by a
+  general input-injection op.
+- **Protocol, CLI and bounds:** `pikes-control` protocol version **5**
+  advertises the eight operations (six frozen plus explicit `capture` and
+  `input`; the `capture` `OperationDef` is `read_only:true`, permission
   `authorize_capture`, optional `expected_layout_generation`/
-  `expected_session_id`). Request: `{"protocol_version":4,"op":"capture",
+  `expected_session_id`; `input` is `read_only:false`, permission
+  `authorize_input`, required `expected_session_id`, optional
+  `expected_layout_generation`). Request: `{"protocol_version":5,"op":"capture",
   "window_id":N,"expected_layout_generation":G?,"expected_session_id":S?}`
   (`window_id` > 0; unknown/duplicate/wrong-type fields and over-400-byte
   requests rejected `invalid_request`). CLI: `pikes capture --window
@@ -7168,3 +7175,184 @@ nested evidence.
   instead of `unavailable`; a pending capture survives lock or worker failure;
   or capture becomes a continuous screenshot/encoding service on the authority
   hot path.
+
+## 43. Authorized target-bound input agent primitive (D131)
+
+- **Scope and non-claims:** the second explicit agent primitive: one bounded,
+  atomic, authorized pointer or keyboard action bound to an explicit stable
+  `window_id`, exact authority session and optional layout/geometry
+  generation through the canonical control protocol (`pikes-control` v5,
+  operation `input`) and CLI (`pikes input`). It is **not** a general input
+  stream, workflow engine, text/IME engine, drag/gesture system, global focus
+  controller or remote-execution channel; there is no new IPC stack, socket,
+  daemon or crate. Input dispatch is owned by the session authority and never
+  depends on the replaceable presentation worker. Responses never claim
+  content commit, application success, capture freshness or presentation.
+- **Authorization and capability (default deny):** `input` requires all of:
+  (1) the same-UID private `ctl.sock` peer credential, (2) the peer canonical
+  `/proc/<pid>/exe` matching an explicit controller allowlist entry with the
+  `input` capability bit (`--trusted-controller PATH,input` or
+  `PATH,capture,input`; `--trusted-agent-capture PATH` remains capture-only;
+  closed bits `capture`=1, `input`=2; max 8 canonicalized paths; empty/unknown
+  masks rejected at startup), (3) exact `expected_session_id` matching
+  `authority_session_id` (`stale_session` otherwise; missing/malformed is
+  `invalid_request`), (4) an unlocked session where `lock_phase == Unlocked`
+  and no lock-active input (engaging/locked/lost/recovering all reject
+  `locked` at the authority dispatch root), and (5) optionally exact
+  `expected_layout_generation` (`stale_layout_generation` with expected/
+  current stamps). `ControlPeer.input` is derived at accept time and
+  `peer_is_input_controller` uses the same trust helper as capture. Executable
+  allowlisting among same-UID processes is not hostile same-UID isolation and
+  is not a delegated/per-agent/role permission model; it is not reused
+  unmodified as a general permission system. Capability bits and policy are
+  validated before dispatch; the authority input path (not the CLI) enforces
+  target/session/lock/generation checks.
+- **Protocol, CLI and bounds:** `pikes-control` protocol version **5**
+  advertises eight operations (six frozen plus `capture` and `input`). The
+  `input` `OperationDef` is `read_only:false`, permission `authorize_input`,
+  `requires_expected_layout_generation:false`, `requires_expected_session:true`,
+  response bound `MAX_INPUT_RESPONSE_BYTES=4096`. Request: `{"protocol_version":
+  5,"op":"input","window_id":N,"expected_session_id":S,
+  "expected_layout_generation":G?,"action":{...}}` where `window_id > 0`,
+  `expected_session_id` is required 1..=64 alphanumeric bytes, and `action` is
+  a closed object with no unknown/duplicate keys or wrong types:
+  - `{"action":"pointer_move","x":u32,"y":u32}` — window-local content
+    coordinates (`<= MAX_SURFACE_DIM` parse bound; must be strictly inside the
+    target window's current content bounds `0..width`/`0..height` at dispatch)
+  - `{"action":"pointer_click","x":u32,"y":u32,"button":u32}` — window-local
+    coordinates; atomic press+release; explicit valid evdev button code
+    `<= MAX_BUTTON_CODE` (CLI default left=272; aliases left/right/middle)
+  - `{"action":"pointer_axis","x":u32,"y":u32,"axis":"vertical"|"horizontal",
+    "value":i32}` — nonzero bounded integer value (`|value| <= MAX_AXIS_VALUE`)
+    converted to `f64` and validated by `InputState::validate_axis`
+  - `{"action":"key","keycode":u32,"modifiers":u32}` — keycode
+    `1..=MAX_KEYCODE`, optional depressed modifier mask `0..=0xff` (default 0);
+    atomic key tap only (press+release), never raw text in the protocol.
+  CLI: `pikes input --window WINDOW_ID --session ID [--if-geometry-gen G |
+  --if-layout-gen G] [--runtime-dir DIR] [--json] (move X Y | click X Y
+  [--button left|middle|right|CODE] | axis X Y vertical|horizontal VALUE |
+  key KEYCODE [tap] [--modifiers MASK] | text STRING)`. `text STRING` is a
+  CLI-only convenience (1..=64 bytes; printable ASCII plus newline/tab) that
+  expands through the fixed US evdev keycodes matching `MINIMAL_KEYMAP_TEXT`,
+  ORs the shift bit where needed, sends one canonical atomic `key` request per
+  character and stops on first error; the protocol remains minimal. Invalid
+  CLI arguments fail before the socket; exit 0 only when all responses are
+  `ok:true`. A success response is bounded ≤4 KiB canonical metadata:
+  `ok`, protocol/version 5, `op=input`, `authority_session_id`,
+  `authority_state_generation`, `layout_generation`, `presentation_seq`,
+  `window_id`, `input_action` (closed kind label), `status`, `dispatched`,
+  `dispatched_events`, `input_seq` (monotonic bounded authority counter),
+  `content_generation` (pre-dispatch target hierarchy content fingerprint using
+  the shared capture helper), `geometry_generation` (authoritative
+  `layout_generation` at acceptance). Errors use the canonical error envelope
+  with `op=input` and existing closed codes: `unauthorized`, `stale_session`,
+  `locked`, `stale_layout_generation`, `unknown_window`, `invalid_target`,
+  `window_gone`, `not_focused`, `no_target`, `invalid_action`,
+  `invalid_request`, `unsupported_version`, `state_rejected`.
+- **Target identity and pointer semantics:** `window_id` resolves only through
+  the authority's stable monotonic never-reused identity table; unknown/
+  retired/destroyed targets reject `unknown_window`, unmapped targets or
+  missing placed geometry `window_gone`, non-toplevel ids `invalid_target`
+  (popups/subsurfaces are members of the owning toplevel hierarchy, not
+  separately addressable ids). The target must be a mapped regular toplevel
+  present in the committed scene with a live hierarchy. Window-local `(x,y)`
+  is validated inside the target's current placed content bounds and mapped to
+  output coordinates from the **current authoritative placement** (recomputed
+  from `placed_node` every request, so a window that moved on the desktop —
+  swap/workspace/layout — still receives a window-local click at its new
+  position while a request pinned to the old layout generation rejects
+  `stale_layout_generation`). Before any pointer state mutation a read-only
+  authority hit test at the mapped desktop point must resolve to a surface in
+  the same target hierarchy root (and same target client connection); a
+  higher window, fullscreen window, layer-shell panel/overlay, hidden workspace
+  or another window's popup grab rejects `no_target` instead of redirecting or
+  moving the pointer. The target client must have live pointer resources,
+  otherwise `no_target` is returned before state mutation. Pointer actions
+  reuse the existing authority move/click/axis path (focus/delta computation,
+  enter/leave/motion/button/axis events, serial provenance); a click is atomic
+  move + press + release, and if the press is consumed by existing popup-grab
+  dismissal it reports `status=consumed`, does not send a release and does not
+  claim button dispatch. On an early failure after a pointer move the previous
+  pointer position is restored best-effort; the pointer is never left on a
+  wrong window without a click. Moving the pointer away from a previously
+  hovered other window necessarily emits the normal pointer-leave notification
+  to that window; no button/key input is ever redirected to it. Content-only
+  redraws/animation (including through a recoverable worker cycle) do not
+  bump layout/geometry generation and therefore do not invalidate a
+  generation-pinned window-local click; target placement changes do.
+- **Keyboard semantics:** a key tap verifies the target client has live
+  keyboard resources and that the authority's effective keyboard focus
+  belongs to the target window hierarchy root (including a grabbing popup of
+  that target); focus owned by another window, a popup grab of another window,
+  or an exclusive top/overlay layer rejects `not_focused` with no key event to
+  either client (no focus change or redirection). A grabbing popup of the
+  target receives keyboard focus under the existing hierarchy topmost grabbing
+  popup rule; exclusive layer focus is never bypassed. Each tap is atomic:
+  requested depressed modifiers are temporarily sent in `wl_keyboard.modifiers`
+  to the target client's keyboards, key press (user-action serial provenance)
+  and release (notification provenance) are enqueued directly with authority
+  serials, and the authority's current physical modifier state is restored and
+  sent even on a partial error, so no client or physical modifier state is
+  left changed. Agent key taps are deliberately **not** interpreted as WM
+  keybindings/shortcuts: the default/configured binding table never consumes
+  or triggers an action for an authorized agent tap (e.g. Alt+q is delivered
+  as key input and does not close the window; layout generation is unchanged).
+  Popup Escape dismissal is likewise not applied to agent taps; pointer click
+  dismissal semantics remain unchanged. Duplicate/limit key state rejects
+  `state_rejected`; no key remains held after a tap.
+- **Lock, worker recovery and stable identity:** lock rejection is enforced at
+  the authority dispatch root for every input action across engaging, locked,
+  lost and any non-unlocked phase (`locked`). Lock transitions bump layout
+  generation, so generation-pinned requests from before lock become stale
+  after unlock; no held agent key/button/modifier/queue state survives lock
+  or unlock, and no input is delivered while locked. Input works while the
+  presentation worker is recovering/degraded or replaced because dispatch,
+  focus, serials, placement and hierarchy are authority-owned; `window_id` and
+  target hierarchy remain stable across worker epochs and input neither waits
+  for nor triggers presentation. `input` does not bump layout generation
+  (normal pointer/click focus updates bump authority state generation only)
+  and never queues or blindly replays uncertain delivery: exactly one bounded
+  atomic action is attempted per request synchronously.
+- **Truthful feedback vocabulary:** responses separate (a) authority
+  acceptance (`ok:true`), (b) input protocol events actually enqueued to the
+  intended target client's resources (`dispatched` bool, `dispatched_events`
+  count of input protocol event calls — enter/leave/motion/button/axis/key/
+  modifiers, excluding pointer frame batching — and `status=dispatched` when
+  count>0, `accepted` for authority acceptance with zero client events e.g. a
+  no-op move already at the point, `consumed` for popup-dismiss consumption
+  with no button event), from (c) target content commit/capture/presentation
+  (`content_generation` is pre-dispatch and advances only when the client later
+  commits new content; `geometry_generation` is acceptance layout generation;
+  callers check later via `capture`/`inspect`/`events`). Missing seat resources
+  return an explicit error (`no_target`) and never claim dispatch; no
+  application-level success or presentation is claimed.
+- **Audit/redaction:** the bounded journal adds closed
+  `JournalKind::AgentInput` with `AgentInputOutcome` (`dispatched`/`accepted`/
+  `consumed`/`rejected`) and closed `InputActionKind` plus `window_id` only.
+  Events expose `kind=agent_input`, `outcome`, `input_action`, `window_id`;
+  no raw keycodes, coordinates, button codes, modifier masks, text, clipboard,
+  pixels or credentials enter journal, events, status, diagnose or logs.
+  `input_seq` is monotonic bounded u64; journal ring bounds apply.
+- **Tests and courts:** default `tests/agent_input.rs` has 8 tests covering
+  default-deny/capability/capabilities honesty; pointer window-local mapping,
+  focus isolation, occlusion rejection, layout swap moved-window mapping,
+  stale generation, content redraw non-invalidation and accepted-zero-event
+  move; popup grab serial provenance/pointer routing/keyboard focus/
+  dismissal consumption; WM shortcut bypass, modifier restore and exclusive
+  layer focus rejection; all invalid bounds/session/version/destroyed/
+  unmapped/no-seat rejections; lock engaging/locked/unlocked/lost with stale
+  generation after unlock; worker recovery identity/content/geometry and
+  redacted journal/events; CLI JSON/human/text convenience and argument
+  bounds. Ignored `tests/agent_input_court.rs` runs via
+  `./lab/run agent-input-court`. These are software-headless lab contracts,
+  not physical input-device or production-session evidence.
+- **Reverse if:** unauthorized/cross-session/stale/unknown/destroyed/locked/
+  occluded/exclusive-layer input is delivered; another window ever receives
+  agent input or focus is changed to it; a window-local action is pinned to old
+  desktop coordinates or content redraw/animation invalidates a valid click;
+  worker replacement loses identity or blocks input; popup grab serials or
+  popup/exclusive focus semantics are weakened; temporary modifiers remain
+  changed or keys stay held; agent taps trigger WM shortcuts; raw keycodes/
+  coordinates/buttons/text appear in journal/status/diagnose/events/logs; or
+  the response claims commit/application/presentation success instead of
+  dispatched events and pre-dispatch generations.

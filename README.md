@@ -64,7 +64,7 @@ authority-state/layout/presentation generations, bounded rollback history,
 session-and-layout-generation-bound mutations, explicit local
 same-UID trust only with no delegated agent permissions, and honest
 `accepted`/`worker_confirmed`/`parent_acknowledged`/`parent_presentation_confirmed`/`physical_presentation_confirmed`
-confirmation levels; `docs/contracts.md` §32/§33/§34/§36, D58/D59/D62/D63/D66/D69/D73). The control protocol is v4 with the six frozen layout/observation operations plus an explicit authorized per-window `capture` agent primitive (`pikes capture`, worker-materialized PPM fd via `SCM_RIGHTS`, generation/freshness metadata, default-deny trusted-controller executable+capture capability, rejected while locked/stale/unknown/destroyed/oversized, no pixel logs, no continuous screenshot service and honest GPU/guest `capture_unavailable`; §42/D129). Permanent architecture regression budgets
+confirmation levels; `docs/contracts.md` §32/§33/§34/§36, D58/D59/D62/D63/D66/D69/D73). The control protocol is v5 with the six frozen layout/observation operations plus two explicit authorized agent primitives: `capture` (`pikes capture`, worker-materialized PPM fd via `SCM_RIGHTS`, generation/freshness metadata, default-deny trusted-controller executable+capture capability, rejected while locked/stale/unknown/destroyed/oversized, no pixel logs, no continuous screenshot service and honest GPU/guest `capture_unavailable`; §42/D129) and target-bound `input` (`pikes input`, closed atomic window-local pointer/key actions bound to stable `window_id` + exact session + optional layout/geometry generation, default-deny trusted-controller `input` capability, occlusion/exclusive-focus rejection and popup-grab preservation, temporary modifiers restored, WM shortcut bypass, lock rejection at authority root, worker-independent delivery, truthful `dispatched`/`accepted`/`consumed` status + event counts + pre-dispatch content/geometry generations, redacted `agent_input` journal with action kind/outcome/`window_id` only; §43/D131). Permanent architecture regression budgets
 (production SLOC, authority RSS, idle CPU, normal-frame allocations/copying,
 dependencies, binary size, control-plane interference and repeated statistical
 performance targets) are documented in `docs/architecture-budget.md` and gated
@@ -393,33 +393,34 @@ This is not a daily-driver compositor yet.
   `tests/perf_court.rs`, `docs/architecture-budget.md`,
   `./lab/run budget`/`footprint`/`perf-court`, D67/D71/D73/D84/D85/D86):
   executable regression gates for trusted production SLOC (fresh
-  `budget-1798456960`: authority **36,528/37,200 SLOC in 41 files** (D130
+  `budget-1798459058`: authority **37,919/38,600 SLOC in 42 files** (D132
   deliberate measured ceiling; per-module ≤6,000; focused `control.rs`
-  2,673/2,710, `control_presentation.rs` 430/475, `control_plane.rs`
-  1,993/2,020, `control_cli.rs` 934/960; `session/mod.rs` raw 6,758/6,800; D130
-  revision covers per-client data-control visibility/offer exhaustion and
-  authorized window-capture auth/protocol/worker materialization), renderer
+  3,007/3,060, `control_presentation.rs` 448/475, `control_plane.rs`
+  2,021/2,050, `control_cli.rs` 1,236/1,260; `session/mod.rs` raw 6,764/6,800; D132
+  revision covers the explicit target-bound input protocol/authority dispatch/
+  CLI; earlier D130 covered per-client data-control visibility/offer exhaustion
+  and authorized window-capture auth/protocol/worker materialization), renderer
   **1,943/1,980**, nested presenter **1,214/1,225**, complete deployment
-  **41,284/42,100**; external real-Lua adapter measured separately:
+  **42,675/43,400**; external real-Lua adapter measured separately:
   **1,599/1,600** Rust SLOC + **753/800** shim lines +
   **2,074,800/2,500,000 B** unstripped / **615,176/1,048,576 B** stripped),
-  authority ready RSS (**4,972/6,144 KiB**; footprint baseline 5,076 KiB),
+  authority ready RSS (**5,120/6,144 KiB**; footprint baseline 5,152 KiB),
   400 ms idle CPU/context switches (observed **0/0 ns/switches**), steady-state
   arena allocations/copying (minflt 0, one slot per frame, zero retiring slots,
-  exact snapshot volume), dependency count (64 normal/70 all/125 lock
-  packages), authority binary size (**32,965,072/33,500,000 B** unstripped /
-  **3,635,760/3,680,000 B** stripped; combined deployment stripped
-  **4,250,936/4,300,000 B**; fresh `footprint-1798457003`), release
+  exact snapshot volume), dependency count (64 normal/70 all/125 lock),
+  authority binary size (**33,114,760/33,500,000 B** unstripped /
+  **3,677,880/3,680,000 B** stripped; combined deployment stripped
+  **4,293,056/4,300,000 B**; fresh `footprint-1798459106`), release
   control-plane interference outer safety ceilings (2 sustained readers; fresh
-  `budget-1798456960`: 619 ok/0 err; base frame p50/p99 125.7/252.4 µs →
-  concurrent 181.1/241.8 µs within allowed 51,261.8 µs; input p99 23.8→70.5 µs
+  `budget-1798459058`: 618 ok/0 err; base frame p50/p99 125.4/273.4 µs →
+  concurrent 185.7/265.5 µs within allowed 51,367.2 µs; input p99 42.5→97.4 µs
   within 250,000 µs) and D73 tightened statistical targets (5 patterns × 5
   interleaved paired trials: frame p50 delta ≤1 ms, p99 delta ≤2 ms,
   concurrent frame p99 ≤5 ms, input p99 ≤2 ms, control p99 ≤2 ms with 0
   errors, ≥1,000 frames/s and ≥5,000 control requests/s; fresh
-  `perf-court-1798457003`: worst pooled frame p50 delta 211,244 ns / p99 delta
-  462,092 ns, worst frame p99 710,054 ns, input p99 564,833 ns, control p99
-  803,829 ns, zero errors, min 2,672.23 frames/s and 24,282.58 control req/s;
+  `budget-1798459058` perf phase: worst pooled frame p50 delta 242,704 ns / p99
+  delta 447,557 ns, worst frame p99 572,070 ns, input p99 515,024 ns, control
+  p99 707,203 ns, zero errors, min 2,650.84 frames/s and 23,921.14 control req/s;
   1024-binding release lookup mean 64.4 ns / p99 60 ns; fairness investigation
   found no material starvation and left D35 budgets unchanged; full `bench`
   `bench-1798457005` 17/17 PASS). Trusted authority artifact footprint is
@@ -552,7 +553,7 @@ This is not a daily-driver compositor yet.
   `wl-copy`/`wl-paste`/`--watch` are exercised in isolated container and QEMU
   TCG guest sessions; the stock Omarchy clipboard plugin/Quickshell shell is
   not executed. D129 adds the explicit authorized on-demand per-window
-  `capture` agent primitive (`pikes capture`, protocol v4; worker-materialized
+  `capture` agent primitive (`pikes capture`, protocol v5; worker-materialized
   PPM P6 via memfd/`SCM_RIGHTS`, stable window id, window-local hierarchy/
   content coordinates including attached popups/subsurfaces and excluding
   unrelated windows/panels/borders, hidden workspaces, explicit content/
@@ -560,7 +561,17 @@ This is not a daily-driver compositor yet.
   default-deny controller allowlist/capability, locked/stale/unknown/destroyed/
   oversized rejection, lock/worker-failure fail-closed, no pixels in status/
   journal/diagnose/events/logs, honest GPU/guest unavailable; no continuous
-  screenshot service or authority image encoder — contract §42). Output establishment
+  screenshot service or authority image encoder — contract §42). D131 adds
+  the second explicit authorized agent primitive `input` (`pikes input`,
+  protocol v5; closed window-local pointer move/click/axis and atomic key taps
+  bound to a stable `window_id`, exact session and optional layout/geometry
+  generation; default-deny `--trusted-controller PATH,input` capability;
+  authoritative placement mapping, occlusion/layer/exclusive-focus rejection
+  instead of redirection, popup-grab focus/serial preservation, temporary
+  modifiers restored, WM shortcut bypass, lock-phase rejection at the authority
+  root, worker-independent recovery-time delivery, truthful dispatched-event
+  counts and pre-dispatch generations, redacted `agent_input` journal —
+  contract §43). Output establishment
   is guarded per epoch: a worker is spawned only after that epoch's output
   generation is successfully created, initialized and published; rotation
   failures are deterministic and reportable.
@@ -1268,10 +1279,11 @@ This is not a daily-driver compositor yet.
   framework (`docs/control-plane.md`). Implemented today: read-only Observe/
   Diagnose (`status`, `omarchy-state`, redacted `journal`, canonical-schema
   `diagnose`/`--schema`, schema-consuming external lab export fixture) and the
-  P1 local control protocol v4 vertical slice (six frozen
+  P1 local control protocol v5 slice (six frozen
   `capabilities`/`inspect`/`events`/`validate`/`apply`/`rollback` operations
-  plus explicit authorized `capture` agent primitive §42) with eight closed
-  shared-vocabulary actions (seven reversible + irreversible close) and a
+  plus explicit authorized `capture` §42 and target-bound `input` §43 agent
+  primitives) with eight closed shared-vocabulary actions (seven reversible +
+  irreversible close) and a
   bounded in-memory transaction/rollback history. The bounded journal remains
   in-memory observational metadata only (no durable incident history, no real
   system-journal integration, no TSDB, no network/LLM integration); additional
@@ -2400,7 +2412,7 @@ docs/
   compatibility.md       # audited Omarchy v4.6.3 integration matrix
   compatibility-profile.md # Laboratory vs Target compatibility contracts, architecture ownership boundary, acceptance matrix, evidence mapping, open gates
   positioning.md         # positioning statement, Arcan prior art, layer ownership, AI/control-plane boundaries
-  control-plane.md       # native typed Observe/Diagnose/Validate/Apply+Verify/rollback contract (P1 six-op slice + eight closed shared-vocabulary actions, seven reversible + irreversible close; Propose/model/general config transactions open)
+  control-plane.md       # native typed Observe/Diagnose/Validate/Apply+Verify/rollback + capture/input agent primitives (P1 six frozen ops + eight closed shared-vocabulary actions, seven reversible + irreversible close; Propose/model/general config transactions open)
   smithay-seam.md        # source audit: DRM/exporter/seat seam for accelerated worker
   accelerated-recovery.md # cited research: DMA-BUF/sync/DRM/seat/GPU-reset recovery seam
   m2-hardware-plan.md    # BLOCKED bounded M2(b)/(c)/Hardware court stages, evidence matrix, authorization

@@ -843,6 +843,21 @@ impl SessionState {
         }
     }
 
+    /// Authoritative desktop placement (origin + content size) of one mapped
+    /// toplevel in the current layout, including hidden workspaces. Used by
+    /// target-bound input to recompute window-local coordinates from current
+    /// placement rather than pinning old desktop coordinates.
+    pub(super) fn placed_toplevel_rect(&self, root: SurfaceKey) -> Option<(i32, i32, u32, u32)> {
+        if !self.hierarchy.is_toplevel(root) {
+            return None;
+        }
+        let placed = self.placed_node(&self.hierarchy, root, &self.wm, &self.layer_stack, &[])?;
+        if placed.width == 0 || placed.height == 0 {
+            return None;
+        }
+        Some((placed.x, placed.y, placed.width, placed.height))
+    }
+
     /// Build the target toplevel's own hierarchy layers (toplevel, attached
     /// popups and subsurfaces) in window-local content coordinates clipped to
     /// the target window geometry. Unrelated windows, layer-shell panels and

@@ -826,6 +826,14 @@ impl SessionState {
 
     /// Emit protocol leave/enter/motion events for a pure input-state delta.
     pub(super) fn apply_input_delta(&mut self, delta: InputDelta) {
+        let _ = self.apply_input_delta_for(delta, None);
+    }
+
+    /// Emit protocol events for a pure input-state delta and return the number
+    /// of input protocol event calls enqueued to `target` (or all connections
+    /// when `None`). Frame events are batching markers and are not counted.
+    fn apply_input_delta_for(&mut self, delta: InputDelta, target: Option<ConnectionId>) -> u64 {
+        let mut count = 0u64;
         let any_change = delta.keyboard_changed() || delta.pointer_changed();
         let focus_changed = delta.keyboard_leave.is_some()
             || delta.keyboard_enter.is_some()
@@ -843,6 +851,9 @@ impl SessionState {
                 for (_, _, keyboard) in targets {
                     let serial = self.input.next_serial();
                     keyboard.leave(serial, &surface);
+                    if target.is_none_or(|conn| conn == old.connection) {
+                        count = count.saturating_add(1);
+                    }
                 }
             }
         }
@@ -855,6 +866,9 @@ impl SessionState {
                     let keys = self.keys_array();
                     keyboard.enter(serial, &surface, keys);
                     self.send_keyboard_modifiers(&keyboard);
+                    if target.is_none_or(|conn| conn == new.connection) {
+                        count = count.saturating_add(2);
+                    }
                 }
             }
         }
@@ -867,6 +881,9 @@ impl SessionState {
                     let serial = self.input.next_serial();
                     pointer.leave(serial, surface);
                     sent_leave = true;
+                    if target.is_none_or(|conn| conn == old.connection) {
+                        count = count.saturating_add(1);
+                    }
                 }
             }
             if sent_leave {
@@ -898,6 +915,9 @@ impl SessionState {
                         if pointer.version() >= 5 {
                             pointer.frame();
                         }
+                        if target.is_none_or(|conn| conn == new.connection) {
+                            count = count.saturating_add(1);
+                        }
                     }
                 }
             }
@@ -912,6 +932,9 @@ impl SessionState {
                             pointer.motion(time, f64::from(x), f64::from(y));
                             if pointer.version() >= 5 {
                                 pointer.frame();
+                            }
+                            if target.is_none_or(|conn| conn == focus.connection) {
+                                count = count.saturating_add(1);
                             }
                         }
                     }
@@ -945,6 +968,28 @@ impl SessionState {
                 pointer_connection,
             });
         }
+        count
+    }
+
+    fn sync_hierarchy_pointer_input_for(&mut self, target: Option<ConnectionId>) -> u64 {
+        let (regions, grab) = self.hierarchy_pointer_regions();
+        let keyboard_grab = self.hierarchy.topmost_mapped_grabbing_popup();
+        let delta = self
+            .input
+            .sync_hierarchy_surfaces(regions, grab, keyboard_grab);
+        self.apply_input_delta_for(delta, target)
+    }
+
+    pub(super) fn connection_has_pointer(&self, connection: ConnectionId) -> bool {
+        self.pointers
+            .iter()
+            .any(|record| record.connection == connection)
+    }
+
+    pub(super) fn connection_has_keyboard(&self, connection: ConnectionId) -> bool {
+        self.keyboards
+            .iter()
+            .any(|record| record.connection == connection)
     }
 
     pub(super) fn update_input_after_commit(
@@ -1124,21 +1169,43 @@ impl SessionState {
         InputResult::Applied
     }
 
-    pub(super) fn synthetic_pointer_move(&mut self, x: i32, y: i32) -> Result<(), String> {
+    fn pointer_move_internal(
+        &mut self,
+        x: i32,
+        y: i32,
+        target: Option<ConnectionId>,
+    ) -> Result<u64, String> {
         let delta = self
             .input
             .move_pointer(x, y)
             .map_err(|err| err.to_string())?;
-        self.apply_input_delta(delta);
-        self.sync_hierarchy_pointer_input();
-        Ok(())
+        let mut count = self.apply_input_delta_for(delta, target);
+        count = count.saturating_add(self.sync_hierarchy_pointer_input_for(target));
+        Ok(count)
     }
 
-    pub(super) fn synthetic_pointer_button(
+    pub(super) fn synthetic_pointer_move(&mut self, x: i32, y: i32) -> Result<(), String> {
+        self.pointer_move_internal(x, y, None).map(|_| ())
+    }
+
+    /// Target-bound pointer move for the authorized input primitive. Returns
+    /// the number of input protocol events enqueued to `connection`.
+    pub(super) fn agent_pointer_move(
+        &mut self,
+        x: i32,
+        y: i32,
+        connection: ConnectionId,
+    ) -> Result<u64, String> {
+        self.pointer_move_internal(x, y, Some(connection))
+    }
+
+    fn pointer_button_internal(
         &mut self,
         button: u32,
         pressed: bool,
-    ) -> Result<InputResult, String> {
+        target: Option<ConnectionId>,
+    ) -> Result<(InputResult, u64), String> {
+        let mut count = 0u64;
         if pressed && !self.input.lock_active() {
             let mut dismissed = false;
             while let Some(grab_key) = self.hierarchy.topmost_grabbing_popup() {
@@ -1156,10 +1223,10 @@ impl SessionState {
             }
             if dismissed {
                 self.bump_state_generation();
-                return Ok(InputResult::Consumed);
+                return Ok((InputResult::Consumed, 0));
             }
             let delta = self.input.click_focus();
-            self.apply_input_delta(delta);
+            count = count.saturating_add(self.apply_input_delta_for(delta, target));
         }
         let result = if pressed {
             self.input.press_button(button)
@@ -1193,21 +1260,47 @@ impl SessionState {
                     if pointer.version() >= 5 {
                         pointer.frame();
                     }
+                    if target.is_none_or(|conn| conn == focus.connection) {
+                        count = count.saturating_add(1);
+                    }
                 }
             }
         }
-        Ok(result)
+        Ok((result, count))
     }
 
-    pub(super) fn synthetic_pointer_axis(
+    pub(super) fn synthetic_pointer_button(
+        &mut self,
+        button: u32,
+        pressed: bool,
+    ) -> Result<InputResult, String> {
+        self.pointer_button_internal(button, pressed, None)
+            .map(|(result, _)| result)
+    }
+
+    /// Target-bound pointer button for the authorized input primitive. Returns
+    /// the input result (including popup-dismissal `Consumed`) and the number of
+    /// input protocol events enqueued to `connection`.
+    pub(super) fn agent_pointer_button(
+        &mut self,
+        button: u32,
+        pressed: bool,
+        connection: ConnectionId,
+    ) -> Result<(InputResult, u64), String> {
+        self.pointer_button_internal(button, pressed, Some(connection))
+    }
+
+    fn pointer_axis_internal(
         &mut self,
         axis: u32,
         value: f64,
-    ) -> Result<InputResult, String> {
+        target: Option<ConnectionId>,
+    ) -> Result<(InputResult, u64), String> {
         InputState::validate_axis(axis, value).map_err(|err| err.to_string())?;
         let Some(focus) = self.input.pointer_focus() else {
-            return Ok(InputResult::NoFocus);
+            return Ok((InputResult::NoFocus, 0));
         };
+        let mut count = 0u64;
         let time = self.now_ms();
         let targets = self.pointer_targets(focus.connection);
         for (_, _, pointer) in targets {
@@ -1220,8 +1313,115 @@ impl SessionState {
             if pointer.version() >= 5 {
                 pointer.frame();
             }
+            if target.is_none_or(|conn| conn == focus.connection) {
+                count = count.saturating_add(1);
+            }
         }
-        Ok(InputResult::Applied)
+        Ok((InputResult::Applied, count))
+    }
+
+    pub(super) fn synthetic_pointer_axis(
+        &mut self,
+        axis: u32,
+        value: f64,
+    ) -> Result<InputResult, String> {
+        self.pointer_axis_internal(axis, value, None)
+            .map(|(result, _)| result)
+    }
+
+    /// Target-bound pointer axis for the authorized input primitive. Returns
+    /// the input result and the number of axis events enqueued to `connection`.
+    pub(super) fn agent_pointer_axis(
+        &mut self,
+        axis: u32,
+        value: f64,
+        connection: ConnectionId,
+    ) -> Result<(InputResult, u64), String> {
+        self.pointer_axis_internal(axis, value, Some(connection))
+    }
+
+    fn send_keyboard_modifiers_values(
+        &mut self,
+        keyboard: &wl_keyboard::WlKeyboard,
+        modifiers: Modifiers,
+    ) {
+        let serial = self.input.next_serial();
+        keyboard.modifiers(
+            serial,
+            modifiers.depressed,
+            modifiers.latched,
+            modifiers.locked,
+            modifiers.group,
+        );
+    }
+
+    /// Atomic authorized target-bound key tap: temporarily apply `depressed`
+    /// modifiers to the focused client's keyboards, send press+release directly
+    /// (bypassing WM shortcut interpretation and popup Escape dismissal), and
+    /// always restore and send the authority's physical modifiers. Returns the
+    /// number of keyboard protocol events enqueued (temporary modifiers + key
+    /// press/release + restored modifiers).
+    pub(super) fn agent_key_tap(
+        &mut self,
+        focus: SurfaceKey,
+        keycode: u32,
+        depressed: u32,
+    ) -> Result<u64, String> {
+        let targets = self.keyboard_targets(focus.connection);
+        if targets.is_empty() {
+            return Err("no keyboard target".to_string());
+        }
+        let restore = self.input.modifiers();
+        let temporary = Modifiers {
+            depressed,
+            latched: restore.latched,
+            locked: restore.locked,
+            group: restore.group,
+        };
+        let mut count = 0u64;
+        for (_, _, keyboard) in &targets {
+            self.send_keyboard_modifiers_values(keyboard, temporary);
+            count = count.saturating_add(1);
+        }
+        let press = self.input.press_key(keycode);
+        let press_ok = matches!(press, Ok(InputResult::Applied) | Ok(InputResult::NoFocus));
+        if press_ok {
+            self.bump_state_generation();
+            let time = self.now_ms();
+            for (_, seat, keyboard) in &targets {
+                let serial = self.input.next_serial();
+                self.note_serial(
+                    serial,
+                    focus,
+                    seat.clone(),
+                    SerialProvenance::KeyboardKeyPress,
+                );
+                keyboard.key(serial, time, keycode, wl_keyboard::KeyState::Pressed);
+                count = count.saturating_add(1);
+            }
+            let release = self.input.release_key(keycode);
+            if matches!(release, Ok(InputResult::Applied) | Ok(InputResult::NoFocus)) {
+                self.bump_state_generation();
+                for (_, seat, keyboard) in &targets {
+                    let serial = self.input.next_serial();
+                    self.note_serial(serial, focus, seat.clone(), SerialProvenance::Notification);
+                    keyboard.key(serial, time, keycode, wl_keyboard::KeyState::Released);
+                    count = count.saturating_add(1);
+                }
+            }
+        }
+        for (_, _, keyboard) in &targets {
+            self.send_keyboard_modifiers_values(keyboard, restore);
+            count = count.saturating_add(1);
+        }
+        match press {
+            Ok(InputResult::Applied) | Ok(InputResult::NoFocus) => Ok(count),
+            Ok(InputResult::Duplicate) => Err("key already down".to_string()),
+            Ok(InputResult::Limit) => Err("key state limit reached".to_string()),
+            Ok(InputResult::Consumed) => Err("key consumed".to_string()),
+            Ok(InputResult::Ignored) => Err("key not down".to_string()),
+            Err(err) => Err(err.to_string()),
+        }
     }
 }
 
