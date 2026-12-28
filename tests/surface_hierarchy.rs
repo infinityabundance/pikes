@@ -344,8 +344,8 @@ fn window_geometry_offsets_hit_testing_and_clamping() {
         .expect("enter");
     assert_eq!(
         client.pointer_enters()[0],
-        (surface_id, 5.0, 5.0),
-        "window-relative pointer coordinates"
+        (surface_id, 15.0, 13.0),
+        "surface-local pointer coordinates include window geometry origin"
     );
     // A point inside the buffer but in the shadow area outside the window
     // geometry is not interactive.
@@ -357,7 +357,7 @@ fn window_geometry_offsets_hit_testing_and_clamping() {
     client
         .wait_until(|s| s.pointer_enters.len() >= 2, T, "edge enter")
         .expect("edge enter");
-    assert_eq!(client.pointer_enters()[1], (surface_id, 119.0, 79.0));
+    assert_eq!(client.pointer_enters()[1], (surface_id, 129.0, 87.0));
     ctl_ok(&sess, "synthetic-pointer-move 120 80");
     client
         .wait_until(|s| s.pointer_leaves.len() >= 2, T, "edge leave")
@@ -384,7 +384,7 @@ fn window_geometry_offsets_hit_testing_and_clamping() {
     client
         .wait_until(|s| s.pointer_enters.len() >= 3, T, "updated enter")
         .expect("updated enter");
-    assert_eq!(client.pointer_enters()[2], (surface_id, 99.0, 59.0));
+    assert_eq!(client.pointer_enters()[2], (surface_id, 119.0, 69.0));
     ctl_ok(&sess, "synthetic-pointer-move 105 65");
     client
         .wait_until(|s| s.pointer_leaves.len() >= 3, T, "updated leave")
@@ -399,6 +399,263 @@ fn window_geometry_offsets_hit_testing_and_clamping() {
         0, 0, 20, 20, 120, 80, 140, 100, pattern,
     )]);
     wait_output(&sess, &expected, "clamped geometry");
+    assert!(client.protocol_error().is_none());
+    sess.quit();
+}
+
+#[test]
+fn wm_window_geometry_clamps_visible_input_region_and_preserves_origin() {
+    let mut sess = SessionProc::launch_wm(1000, 3000, None);
+    sess.wait_epoch_running(1, T);
+    let mut a = SurfaceClient::connect(&sess.socket_path, true).expect("connect a");
+    a.create_toplevel(1, "pikes.wm.geom.a").expect("create a");
+    a.set_window_geometry(1, 10, 8, 300, 200)
+        .expect("geometry a");
+    a.commit_empty(1).expect("initial a");
+    a.wait_configure(1, 1, T).expect("configure a");
+    a.ack_latest_configure(1).expect("ack a");
+    a.commit_pattern(1, 21, 320, 220).expect("map a");
+
+    let mut b = SurfaceClient::connect(&sess.socket_path, true).expect("connect b");
+    b.create_toplevel(1, "pikes.wm.geom.b").expect("create b");
+    b.set_window_geometry(1, 12, 9, 120, 90)
+        .expect("geometry b");
+    b.commit_empty(1).expect("initial b");
+    b.wait_configure(1, 1, T).expect("configure b");
+    b.ack_latest_configure(1).expect("ack b");
+    b.commit_pattern(1, 22, 160, 120).expect("map b");
+
+    // Two tall tile halves: A tile 160x240, geometry 300x200 clamps visible
+    // width to the tile; B tile at (160,0), geometry 120x90 stays within it.
+    let expected = expected_scene(&[
+        OracleLayer::window(
+            0,
+            0,
+            160,
+            200,
+            10,
+            8,
+            320,
+            220,
+            pattern_pixels(21, 320, 220),
+        ),
+        OracleLayer::window(
+            160,
+            0,
+            120,
+            90,
+            12,
+            9,
+            160,
+            120,
+            pattern_pixels(22, 160, 120),
+        ),
+    ]);
+    wait_output(&sess, &expected, "wm geometry-clamped scene");
+    let a_id = a.surface_id(1).expect("a surface id");
+    let b_id = b.surface_id(1).expect("b surface id");
+
+    ctl_ok(&sess, "synthetic-pointer-move 5 5");
+    a.wait_until(
+        |s| {
+            s.pointer_enters
+                .last()
+                .is_some_and(|(id, x, y)| *id == a_id && *x == 15.0 && *y == 13.0)
+        },
+        T,
+        "a tile-clamped geometry origin",
+    )
+    .expect("a enter");
+
+    ctl_ok(&sess, "synthetic-pointer-move 170 10");
+    b.wait_until(
+        |s| {
+            s.pointer_enters
+                .last()
+                .is_some_and(|(id, x, y)| *id == b_id && *x == 22.0 && *y == 19.0)
+        },
+        T,
+        "b geometry origin",
+    )
+    .expect("b enter");
+
+    // Inside B's tile but outside its visible geometry width: not interactive.
+    let b_leaves = b.pointer_leaves().len();
+    ctl_ok(&sess, "synthetic-pointer-move 300 10");
+    b.wait_until(
+        |s| s.pointer_leaves.len() > b_leaves,
+        T,
+        "b visible width boundary leave",
+    )
+    .expect("b width leave");
+    assert_eq!(sess.status()["pointer_focus"], "-");
+
+    // Inside A's tile but outside its visible geometry height: not interactive.
+    let a_enters = a.pointer_enters().len();
+    ctl_ok(&sess, "synthetic-pointer-move 5 5");
+    a.wait_until(|s| s.pointer_enters.len() > a_enters, T, "a re-enter")
+        .expect("a re-enter");
+    let a_leaves = a.pointer_leaves().len();
+    ctl_ok(&sess, "synthetic-pointer-move 5 205");
+    a.wait_until(
+        |s| s.pointer_leaves.len() > a_leaves,
+        T,
+        "a visible height boundary leave",
+    )
+    .expect("a height leave");
+    assert_eq!(sess.status()["pointer_focus"], "-");
+    assert!(a.protocol_error().is_none());
+    assert!(b.protocol_error().is_none());
+    sess.quit();
+}
+
+#[test]
+fn popup_window_geometry_origin_and_parent_offset_hit_testing() {
+    let (mut sess, mut client) = launch_unmanaged(true);
+    client
+        .create_toplevel(1, "pikes.popup.geom")
+        .expect("create");
+    client
+        .set_window_geometry(1, 10, 8, 100, 80)
+        .expect("parent geometry");
+    client.commit_empty(1).expect("initial commit");
+    client.wait_configure(1, 1, T).expect("configure");
+    client.ack_latest_configure(1).expect("ack");
+    client.commit_solid(1, RED, 140, 100).expect("parent frame");
+    wait_output(
+        &sess,
+        &expected_scene(&[OracleLayer::solid(0, 0, 100, 80, RED)]),
+        "offset parent",
+    );
+    let parent_id = client.surface_id(1).expect("parent id");
+
+    let spec = PositionerSpec {
+        width: 40,
+        height: 30,
+        anchor_x: 10,
+        anchor_y: 10,
+        anchor_w: 10,
+        anchor_h: 10,
+        anchor: 8,
+        gravity: 8,
+        adjustment: 0,
+        offset_x: 0,
+        offset_y: 0,
+        reactive: false,
+    };
+    let configure = open_popup(&mut client, 2, 1, &spec).expect("popup");
+    assert_eq!(configure, (20, 20, 40, 30));
+    client
+        .set_window_geometry(2, 5, 4, 30, 20)
+        .expect("popup geometry");
+    client.commit_solid(2, BLUE, 40, 30).expect("popup frame");
+    wait_output(
+        &sess,
+        &expected_scene(&[
+            OracleLayer::solid(0, 0, 100, 80, RED),
+            OracleLayer::solid(20, 20, 30, 20, BLUE),
+        ]),
+        "popup geometry-clamped scene",
+    );
+    let popup_id = client.surface_id(2).expect("popup id");
+
+    ctl_ok(&sess, "synthetic-pointer-move 25 25");
+    client
+        .wait_until(
+            |s| {
+                s.pointer_enters
+                    .last()
+                    .is_some_and(|(id, x, y)| *id == popup_id && *x == 10.0 && *y == 9.0)
+            },
+            T,
+            "popup surface-local origin",
+        )
+        .expect("popup enter");
+
+    // Buffer shadow outside popup window geometry falls through to the offset
+    // parent, whose own local coordinates include its geometry origin.
+    ctl_ok(&sess, "synthetic-pointer-move 55 25");
+    client
+        .wait_until(
+            |s| {
+                s.pointer_enters
+                    .last()
+                    .is_some_and(|(id, x, y)| *id == parent_id && *x == 65.0 && *y == 33.0)
+            },
+            T,
+            "popup shadow falls through to parent",
+        )
+        .expect("parent enter");
+    assert!(client.protocol_error().is_none());
+    sess.quit();
+}
+
+#[test]
+fn subsurface_under_offset_parent_keeps_buffer_local_coordinates() {
+    let (mut sess, mut client) = launch_unmanaged(true);
+    client
+        .create_toplevel(1, "pikes.sub.offset")
+        .expect("create");
+    client
+        .set_window_geometry(1, 10, 8, 80, 60)
+        .expect("parent geometry");
+    client.commit_empty(1).expect("initial commit");
+    client.wait_configure(1, 1, T).expect("configure");
+    client.ack_latest_configure(1).expect("ack");
+    client.commit_solid(1, RED, 100, 80).expect("parent frame");
+    wait_output(
+        &sess,
+        &expected_scene(&[OracleLayer::solid(0, 0, 80, 60, RED)]),
+        "offset parent",
+    );
+    let parent_id = client.surface_id(1).expect("parent id");
+
+    client.create_subsurface(2, 1).expect("subsurface");
+    client
+        .subsurface_set_position(2, 5, 5)
+        .expect("subsurface position");
+    client.commit_solid(2, BLUE, 20, 15).expect("child frame");
+    client.commit_empty(1).expect("parent commit");
+    wait_output(
+        &sess,
+        &expected_scene(&[
+            OracleLayer::solid(0, 0, 80, 60, RED),
+            OracleLayer::solid(-5, -3, 20, 15, BLUE).clipped(0, 0, 80, 60),
+        ]),
+        "offset parent with clipped subsurface",
+    );
+    let child_id = client.surface_id(2).expect("child id");
+
+    // Child buffer origin is parent buffer origin (-10,-8) plus (5,5). The
+    // clipped visible region starts at (0,0) but keeps the shifted origin so
+    // output (10,10) is child-local (15,13).
+    ctl_ok(&sess, "synthetic-pointer-move 10 10");
+    client
+        .wait_until(
+            |s| {
+                s.pointer_enters
+                    .last()
+                    .is_some_and(|(id, x, y)| *id == child_id && *x == 15.0 && *y == 13.0)
+            },
+            T,
+            "offset parent subsurface local coordinates",
+        )
+        .expect("child enter");
+
+    // Half-open clip boundary (15,12) leaves the child and hits the parent,
+    // which reports its own window-geometry-origin local coordinates.
+    ctl_ok(&sess, "synthetic-pointer-move 15 12");
+    client
+        .wait_until(
+            |s| {
+                s.pointer_enters
+                    .last()
+                    .is_some_and(|(id, x, y)| *id == parent_id && *x == 25.0 && *y == 20.0)
+            },
+            T,
+            "clip boundary to offset parent",
+        )
+        .expect("parent enter at clip boundary");
     assert!(client.protocol_error().is_none());
     sess.quit();
 }

@@ -59,9 +59,7 @@ use super::{
     PikesClientData, SessionState, XdgRoleKind, XdgSurfaceRecord, MAX_APP_ID_BYTES,
     MAX_TITLE_BYTES,
 };
-use crate::core::input::{
-    InputDelta, InputRect, InputResult, InputState, Modifiers, SerialProvenance,
-};
+use crate::core::input::{InputDelta, InputResult, InputState, Modifiers, SerialProvenance};
 use crate::core::journal::{JournalEvent, SeatEventKind};
 use crate::core::layer::{
     Anchor, KeyboardInteractivity, LayerKind, LayerState, Margins, MAX_EXCLUSIVE_ZONE,
@@ -1001,7 +999,8 @@ impl SessionState {
         if !self.xdg_records.contains_key(&surface.id()) {
             return;
         }
-        let rect = InputRect::new(layer.x, layer.y, layer.width, layer.height);
+        let placed = self.core.scene.get(&key).copied().unwrap_or(*layer);
+        let rect = super::surface::layer_input_mapping(&placed);
         match self.input.map_toplevel(key, rect) {
             Ok(delta) => self.apply_input_delta(delta),
             Err(err) => self.set_last_error(format!("input map rejected: {err}")),
@@ -1211,8 +1210,7 @@ impl SessionState {
             while let Some(grab_key) = self.hierarchy.topmost_grabbing_popup() {
                 let (px, py) = self.input.pointer_position();
                 let inside = self.core.scene.get(&grab_key).is_some_and(|layer| {
-                    let rect =
-                        InputRect::new(layer.x, layer.y, layer.tile_width, layer.tile_height);
+                    let rect = super::surface::layer_input_mapping(layer);
                     rect.contains(px, py)
                 });
                 if inside {

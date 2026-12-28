@@ -52,6 +52,121 @@ impl WindowGeometry {
     }
 }
 
+/// Allocation-free mapping from a visible output-space rectangle to
+/// surface-local coordinates. `(x, y, width, height)` is the half-open output
+/// rectangle used for hit testing; `(origin_x, origin_y)` is the surface-local
+/// coordinate corresponding to its top-left pixel (committed xdg window
+/// geometry origin or placed buffer `src_x`/`src_y`). Keeping the origin with
+/// the visible rectangle ensures hit testing, delivered pointer coordinates and
+/// capture content coordinates all describe the same point.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SurfaceMapping {
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+    pub origin_x: i32,
+    pub origin_y: i32,
+}
+
+impl SurfaceMapping {
+    /// Zero-origin mapping for legacy/sized-only placements.
+    pub const fn new(x: i32, y: i32, width: u32, height: u32) -> Self {
+        Self {
+            x,
+            y,
+            width,
+            height,
+            origin_x: 0,
+            origin_y: 0,
+        }
+    }
+
+    pub const fn from_rect_and_origin(
+        x: i32,
+        y: i32,
+        width: u32,
+        height: u32,
+        origin_x: i32,
+        origin_y: i32,
+    ) -> Self {
+        Self {
+            x,
+            y,
+            width,
+            height,
+            origin_x,
+            origin_y,
+        }
+    }
+
+    pub const fn with_origin(self, origin_x: i32, origin_y: i32) -> Self {
+        Self {
+            origin_x,
+            origin_y,
+            ..self
+        }
+    }
+
+    pub const fn is_empty(self) -> bool {
+        self.width == 0 || self.height == 0
+    }
+
+    pub fn contains(&self, x: i32, y: i32) -> bool {
+        let x = i64::from(x);
+        let y = i64::from(y);
+        let x0 = i64::from(self.x);
+        let y0 = i64::from(self.y);
+        let x1 = x0.saturating_add(i64::from(self.width));
+        let y1 = y0.saturating_add(i64::from(self.height));
+        x >= x0 && x < x1 && y >= y0 && y < y1
+    }
+
+    /// Surface-local coordinate corresponding to an output-space point:
+    /// `(output - visible_origin) + surface_origin`, saturated to `i32`.
+    pub fn to_surface_local(&self, output_x: i32, output_y: i32) -> (i32, i32) {
+        let local_x = i64::from(output_x) - i64::from(self.x) + i64::from(self.origin_x);
+        let local_y = i64::from(output_y) - i64::from(self.y) + i64::from(self.origin_y);
+        (
+            local_x.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32,
+            local_y.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32,
+        )
+    }
+
+    /// Clip the visible output rectangle to `(cx, cy, cw, ch)` and shift the
+    /// surface-local origin by the clipped top-left offset. Returns `None`
+    /// when the intersection is empty.
+    pub fn clip(&self, cx: i32, cy: i32, cw: u32, ch: u32) -> Option<Self> {
+        let x0 = i64::from(self.x).max(i64::from(cx));
+        let y0 = i64::from(self.y).max(i64::from(cy));
+        let x1 = i64::from(self.x)
+            .saturating_add(i64::from(self.width))
+            .min(i64::from(cx).saturating_add(i64::from(cw)));
+        let y1 = i64::from(self.y)
+            .saturating_add(i64::from(self.height))
+            .min(i64::from(cy).saturating_add(i64::from(ch)));
+        if x1 <= x0 || y1 <= y0 {
+            return None;
+        }
+        let width = u32::try_from(x1 - x0).ok()?;
+        let height = u32::try_from(y1 - y0).ok()?;
+        let x = i32::try_from(x0).ok()?;
+        let y = i32::try_from(y0).ok()?;
+        let origin_x = (i64::from(self.origin_x) + (x0 - i64::from(self.x)))
+            .clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
+        let origin_y = (i64::from(self.origin_y) + (y0 - i64::from(self.y)))
+            .clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
+        Some(Self {
+            x,
+            y,
+            width,
+            height,
+            origin_x,
+            origin_y,
+        })
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PopupGeometry {
     pub x: i32,
@@ -455,6 +570,52 @@ mod tests {
         p.anchor_y = 220;
         let g = popup_geometry(&p, (0, 0, 320, 240));
         assert_eq!((g.x, g.y, g.width, g.height), (310, 230, 10, 10));
+    }
+
+    #[test]
+    fn surface_mapping_round_trips_clips_and_saturates() {
+        let mapping = SurfaceMapping::from_rect_and_origin(20, 30, 40, 20, 10, 8);
+        assert_eq!(mapping.to_surface_local(20, 30), (10, 8));
+        assert_eq!(mapping.to_surface_local(59, 49), (49, 27));
+        let local = mapping.to_surface_local(25, 35);
+        assert_eq!(local, (15, 13));
+        assert_eq!(
+            mapping.to_surface_local(20 + local.0 - 10, 30 + local.1 - 8),
+            local
+        );
+        assert!(mapping.contains(20, 30));
+        assert!(mapping.contains(59, 49));
+        assert!(!mapping.contains(60, 49));
+        assert!(!mapping.contains(20, 50));
+
+        // Clipping from the left/top shifts the surface-local origin so the
+        // same output pixel keeps the same surface-local coordinate.
+        let clipped = mapping.clip(25, 32, 20, 20).expect("intersection");
+        assert_eq!(
+            (clipped.x, clipped.y, clipped.width, clipped.height),
+            (25, 32, 20, 18)
+        );
+        assert_eq!((clipped.origin_x, clipped.origin_y), (15, 10));
+        assert_eq!(
+            clipped.to_surface_local(25, 32),
+            mapping.to_surface_local(25, 32)
+        );
+        assert_eq!(
+            clipped.to_surface_local(44, 49),
+            mapping.to_surface_local(44, 49)
+        );
+        assert!(mapping.clip(60, 30, 5, 5).is_none());
+        assert!(mapping.clip(20, 50, 5, 5).is_none());
+        assert!(mapping.clip(0, 0, 20, 20).is_none());
+
+        // Saturating conversion never overflows at i32 extremes.
+        let extreme =
+            SurfaceMapping::from_rect_and_origin(i32::MIN, i32::MAX, 1, 1, i32::MAX, i32::MIN);
+        assert_eq!(
+            extreme.to_surface_local(i32::MAX, i32::MIN),
+            (i32::MAX, i32::MIN)
+        );
+        assert_eq!(SurfaceMapping::new(0, 0, 4, 4).origin_x, 0);
     }
 
     #[test]

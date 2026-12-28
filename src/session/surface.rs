@@ -530,6 +530,33 @@ struct PlacedNode {
     clip: ClipRect,
 }
 
+impl PlacedNode {
+    fn input_mapping(&self) -> InputRect {
+        InputRect::from_rect_and_origin(
+            self.x,
+            self.y,
+            self.width,
+            self.height,
+            self.src_x,
+            self.src_y,
+        )
+    }
+}
+
+/// Input mapping derived from one placed scene layer: the visible output tile
+/// is hit-tested while surface-local coordinates retain the layer source
+/// origin (window geometry / placed `src_x`/`src_y`).
+pub(super) fn layer_input_mapping(layer: &Layer) -> InputRect {
+    InputRect::from_rect_and_origin(
+        layer.x,
+        layer.y,
+        layer.tile_width,
+        layer.tile_height,
+        layer.src_x,
+        layer.src_y,
+    )
+}
+
 impl SessionState {
     fn subsurface_position(&self, key: SurfaceKey) -> (i32, i32) {
         let Some(surface) = self.surfaces.get(&key) else {
@@ -703,6 +730,30 @@ impl SessionState {
 
     fn wm_area(&self, layers: &LayerRegistry) -> TileRect {
         self.usable_area_for(layers)
+    }
+
+    /// Input mapping matching `placed_node`'s WM toplevel placement. With an
+    /// explicit committed window geometry the visible output rect is clamped
+    /// to the tile and surface-local coordinates start at the geometry origin;
+    /// legacy/unset geometry keeps the full tile with zero origin.
+    pub(super) fn wm_toplevel_input_mapping(&self, key: SurfaceKey, tile: TileRect) -> InputRect {
+        let geometry = self
+            .hierarchy
+            .nodes
+            .get(&key)
+            .filter(|node| matches!(node.role, NodeRole::Toplevel))
+            .and_then(|node| node.geometry);
+        match geometry {
+            Some(geometry) => InputRect::from_rect_and_origin(
+                tile.x,
+                tile.y,
+                geometry.width.min(tile.width),
+                geometry.height.min(tile.height),
+                geometry.x,
+                geometry.y,
+            ),
+            None => InputRect::new(tile.x, tile.y, tile.width, tile.height),
+        }
     }
 
     fn placed_node(
@@ -979,10 +1030,12 @@ impl SessionState {
         }
     }
 
-    /// Authoritative desktop placement (origin + content size) of one mapped
-    /// toplevel in the current layout, including hidden workspaces. Used by
-    /// target-bound input to recompute window-local coordinates from current
-    /// placement rather than pinning old desktop coordinates.
+    /// Authoritative desktop placement (visible output origin + content size)
+    /// of one mapped toplevel in the current layout, including hidden
+    /// workspaces. This is the same placement used by capture and hit testing:
+    /// authorized window-local input adds the capture content coordinate to
+    /// this visible output origin (never to the geometry origin, which the
+    /// input mapping applies once when converting back to surface-local).
     pub(super) fn placed_toplevel_rect(&self, root: SurfaceKey) -> Option<(i32, i32, u32, u32)> {
         if !self.hierarchy.is_toplevel(root) {
             return None;
@@ -1201,26 +1254,17 @@ impl SessionState {
             {
                 continue;
             }
-            let mut rect = InputRect::new(layer.x, layer.y, layer.tile_width, layer.tile_height);
+            let mut rect = layer_input_mapping(&layer);
             if !layer.clip.is_none() {
-                let cx = layer.clip.x;
-                let cy = layer.clip.y;
-                let cx1 = cx.saturating_add(layer.clip.width.min(i32::MAX as u32) as i32);
-                let cy1 = cy.saturating_add(layer.clip.height.min(i32::MAX as u32) as i32);
-                let rx1 = rect
-                    .x
-                    .saturating_add(rect.width.min(i32::MAX as u32) as i32);
-                let ry1 = rect
-                    .y
-                    .saturating_add(rect.height.min(i32::MAX as u32) as i32);
-                let x0 = rect.x.max(cx);
-                let y0 = rect.y.max(cy);
-                let x1 = rx1.min(cx1);
-                let y1 = ry1.min(cy1);
-                if x1 <= x0 || y1 <= y0 {
+                let Some(clipped) = rect.clip(
+                    layer.clip.x,
+                    layer.clip.y,
+                    layer.clip.width,
+                    layer.clip.height,
+                ) else {
                     continue;
-                }
-                rect = InputRect::new(x0, y0, (x1 - x0) as u32, (y1 - y0) as u32);
+                };
+                rect = clipped;
             }
             regions.push((key, rect));
         }
@@ -1232,10 +1276,7 @@ impl SessionState {
                 match &node.role {
                     NodeRole::Popup(popup) if !popup.dismissed => {
                         let layer = self.core.scene.get(&key)?;
-                        Some((
-                            key,
-                            InputRect::new(layer.x, layer.y, layer.tile_width, layer.tile_height),
-                        ))
+                        Some((key, layer_input_mapping(layer)))
                     }
                     _ => None,
                 }
@@ -1549,7 +1590,7 @@ impl SessionState {
             out.push(LayerPopupInputSurface {
                 surface: *key,
                 parent: root,
-                rect: InputRect::new(placed.x, placed.y, placed.width, placed.height),
+                rect: placed.input_mapping(),
                 layer: layer_surface.state.layer,
                 parent_order: layer_surface.order,
                 order: node.order,
@@ -2346,12 +2387,7 @@ impl SessionState {
                         if self.config.wm_enabled {
                             self.wm_sync_input();
                         } else if let Some(layer) = root_placed {
-                            let rect = InputRect::new(
-                                layer.x,
-                                layer.y,
-                                layer.tile_width,
-                                layer.tile_height,
-                            );
+                            let rect = layer_input_mapping(&layer);
                             match self.input.map_toplevel(root_key, rect) {
                                 Ok(delta) => self.apply_input_delta(delta),
                                 Err(err) => {
@@ -2859,8 +2895,7 @@ impl SessionState {
                     }
                 } else if matches!(root_node.role, NodeRole::Toplevel) {
                     if let Some(layer) = root_placed {
-                        let rect =
-                            InputRect::new(layer.x, layer.y, layer.tile_width, layer.tile_height);
+                        let rect = layer_input_mapping(&layer);
                         match self.input.map_toplevel(root_key, rect) {
                             Ok(delta) => self.apply_input_delta(delta),
                             Err(err) => self.set_last_error(format!("input map rejected: {err}")),

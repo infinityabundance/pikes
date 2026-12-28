@@ -356,9 +356,9 @@ impl SessionState {
             let mut visible = Vec::new();
             for key in self.wm.visible_windows() {
                 if let Some(rect) = self.wm.rect_for(key, output, area) {
-                    if !rect.is_empty() {
-                        visible
-                            .push((key, InputRect::new(rect.x, rect.y, rect.width, rect.height)));
+                    let mapping = self.wm_toplevel_input_mapping(key, rect);
+                    if !mapping.is_empty() {
+                        visible.push((key, mapping));
                     }
                 }
             }

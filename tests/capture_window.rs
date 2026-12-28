@@ -23,7 +23,8 @@ use common::{
     expected_empty_output, FixtureLayer, LayerFixtureClient, LockFixtureClient, SessionProc,
 };
 use pikes::core::control::{
-    validate_response_envelope, ControlAction, ControlCommand, InspectTarget, JsonValue,
+    validate_response_envelope, ControlAction, ControlCommand, InputAction, InspectTarget,
+    JsonValue,
 };
 use rustix::process::Signal;
 
@@ -467,6 +468,121 @@ fn capture_geometry_offsets_style_borders_and_fullscreen_content_oracle() {
         content_before,
         "layout-only change keeps content generation"
     );
+    assert!(client.protocol_error().is_none());
+    sess.quit();
+}
+
+#[test]
+fn capture_content_pixel_and_pointer_local_coordinates_correspond() {
+    let exe = canonical_exe();
+    let spec = format!("{},capture,input", exe.display());
+    let mut sess = SessionProc::launch_wm_with_controller_spec(1000, 3000, &spec);
+    sess.wait_epoch_running(1, T);
+    let mut client = SurfaceClient::connect(&sess.socket_path, true).expect("connect target");
+    create_toplevel_pattern(
+        &mut client,
+        1,
+        "pikes.capture.correspondence",
+        Some((10, 8, 120, 80)),
+        7,
+        140,
+        100,
+    )
+    .expect("map correspondence target");
+    wait_quiet(&sess, "correspondence target mapped");
+    let window_id = window_id_for_app(&sess, "pikes.capture.correspondence");
+    let pattern = pattern_pixels(7, 140, 100);
+    let expected_layers = vec![CaptureLayer::pattern(
+        0,
+        0,
+        120,
+        80,
+        10,
+        8,
+        140,
+        100,
+        pattern.clone(),
+    )];
+    let expected_rgb = capture_oracle_rgb(120, 80, &expected_layers);
+    let reply = capture_ok(&sess, window_id);
+    verify_capture_image(&reply, 120, 80, &expected_rgb);
+    let image = reply
+        .image
+        .as_ref()
+        .expect("successful capture must deliver pixels");
+    let (width, height, rgb) = parse_ppm_p6(image).expect("parse captured PPM");
+    assert_eq!((width, height), (120, 80));
+    let surface_id = client.surface_id(1).expect("target surface id");
+
+    // Captured content coordinate (u,v) is the buffer pixel at geometry origin
+    // (10,8)+(u,v), and the output point over the window's visible origin must
+    // deliver surface-local (10+u, 8+v).
+    let (u, v) = (37u32, 23u32);
+    let buffer_index = (((8 + v) * 140 + (10 + u)) * 4) as usize;
+    let captured_index = ((v * 120 + u) * 3) as usize;
+    assert_eq!(
+        &rgb[captured_index..captured_index + 3],
+        &[
+            pattern[buffer_index + 2],
+            pattern[buffer_index + 1],
+            pattern[buffer_index]
+        ],
+        "captured pixel must match the buffer pixel at geometry origin + content coordinate"
+    );
+    let moved = sess.ctl(&format!("synthetic-pointer-move {u} {v}"));
+    assert!(
+        moved.starts_with("ok"),
+        "synthetic pointer move failed: {moved}"
+    );
+    let expected_enter = (surface_id, f64::from(10 + u), f64::from(8 + v));
+    client
+        .wait_until(
+            |s| s.pointer_enters.last().copied() == Some(expected_enter),
+            T,
+            "physical pointer local coordinate matches geometry origin + captured content",
+        )
+        .expect("physical pointer correspondence");
+
+    // The authorized input controller takes capture content coordinates and
+    // must land on the same output point/surface-local mapping (no double-add
+    // of the window geometry origin).
+    let (u2, v2) = (81u32, 49u32);
+    let buffer_index2 = (((8 + v2) * 140 + (10 + u2)) * 4) as usize;
+    let captured_index2 = ((v2 * 120 + u2) * 3) as usize;
+    assert_eq!(
+        &rgb[captured_index2..captured_index2 + 3],
+        &[
+            pattern[buffer_index2 + 2],
+            pattern[buffer_index2 + 1],
+            pattern[buffer_index2]
+        ],
+        "second captured pixel must match buffer at geometry origin + content coordinate"
+    );
+    let workspace = inspect_workspace(&sess);
+    let session_id = str_field(&workspace, "authority_session_id").to_string();
+    let response = sess.control_cmd(&ControlCommand::Input {
+        window_id,
+        expected_layout_generation: None,
+        expected_session_id: session_id,
+        action: InputAction::PointerMove { x: u2, y: v2 },
+    });
+    assert!(
+        bool_field(&response, "ok"),
+        "authorized input move failed: {response:?}"
+    );
+    let expected_local = (f64::from(10 + u2), f64::from(8 + v2));
+    client
+        .wait_until(
+            |s| {
+                s.pointer_motions.last().copied() == Some(expected_local)
+                    || s.pointer_enters
+                        .last()
+                        .is_some_and(|(_, x, y)| (*x, *y) == expected_local)
+            },
+            T,
+            "authorized input local coordinate matches geometry origin + content",
+        )
+        .expect("authorized input correspondence");
     assert!(client.protocol_error().is_none());
     sess.quit();
 }

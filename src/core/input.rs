@@ -28,6 +28,10 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use super::layer::{KeyboardInteractivity, LayerKind};
 use super::{ConnectionId, SurfaceKey, MAX_LAYERS, OUTPUT_HEIGHT, OUTPUT_WIDTH};
 
+/// Half-open output-space rectangle with its surface-local origin, shared with
+/// placement and capture via [`crate::core::surface::SurfaceMapping`].
+pub use crate::core::surface::SurfaceMapping as InputRect;
+
 /// Maximum simultaneously pressed synthetic keys tracked for one seat.
 pub const MAX_KEYS_DOWN: usize = 32;
 /// Maximum pending authority input-serial grants (bounded single-use ring).
@@ -54,36 +58,6 @@ pub const AXIS_VERTICAL: u32 = 0;
 pub const AXIS_HORIZONTAL: u32 = 1;
 
 type LayerHitRank = (u32, u64, u8, u64, u64, u64);
-
-/// Half-open output-space rectangle of a mapped xdg_toplevel.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct InputRect {
-    pub x: i32,
-    pub y: i32,
-    pub width: u32,
-    pub height: u32,
-}
-
-impl InputRect {
-    pub fn new(x: i32, y: i32, width: u32, height: u32) -> Self {
-        Self {
-            x,
-            y,
-            width,
-            height,
-        }
-    }
-
-    pub fn contains(&self, x: i32, y: i32) -> bool {
-        let x = i64::from(x);
-        let y = i64::from(y);
-        let x0 = i64::from(self.x);
-        let y0 = i64::from(self.y);
-        let x1 = x0.saturating_add(i64::from(self.width));
-        let y1 = y0.saturating_add(i64::from(self.height));
-        x >= x0 && x < x1 && y >= y0 && y < y1
-    }
-}
 
 /// Pointer/keyboard-relevant geometry of one lock surface while the session
 /// is locked. Lock surfaces capture all keyboard focus and pointer hit-testing
@@ -671,10 +645,7 @@ impl InputState {
                     .find(|lock| lock.surface == surface)
                     .map(|lock| lock.rect)
             })?;
-        Some((
-            self.pointer_x.saturating_sub(rect.x),
-            self.pointer_y.saturating_sub(rect.y),
-        ))
+        Some(rect.to_surface_local(self.pointer_x, self.pointer_y))
     }
 
     /// Effective keyboard focus: top/overlay exclusive layer surfaces always
@@ -1540,6 +1511,19 @@ mod tests {
         assert_eq!(delta.pointer_enter, Some(c));
         assert!(input.keys_down().is_empty());
         assert!(input.buttons_down().is_empty());
+    }
+
+    #[test]
+    fn pointer_local_includes_surface_origin_and_clip_shift() {
+        let mut input = InputState::new();
+        let a = skey(1, 1);
+        let mapped = InputRect::from_rect_and_origin(0, 0, 80, 60, 10, 8);
+        input.map_toplevel(a, mapped).unwrap();
+        input.move_pointer(5, 5).unwrap();
+        assert_eq!(input.pointer_local(a), Some((15, 13)));
+        let clipped = mapped.clip(4, 2, 40, 30).unwrap();
+        input.map_toplevel(a, clipped).unwrap();
+        assert_eq!(input.pointer_local(a), Some((15, 13)));
     }
 
     #[test]

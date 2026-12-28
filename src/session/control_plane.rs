@@ -1371,9 +1371,9 @@ impl SessionState {
             let mut visible_input = Vec::new();
             for key in simulation.after.visible_windows() {
                 if let Some(tile) = simulation.after.rect_for(key, output, area) {
-                    if !tile.is_empty() {
-                        visible_input
-                            .push((key, InputRect::new(tile.x, tile.y, tile.width, tile.height)));
+                    let mapping = self.wm_toplevel_input_mapping(key, tile);
+                    if !mapping.is_empty() {
+                        visible_input.push((key, mapping));
                     }
                 }
             }
