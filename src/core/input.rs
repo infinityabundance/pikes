@@ -36,6 +36,8 @@ pub use crate::core::surface::SurfaceMapping as InputRect;
 pub const MAX_KEYS_DOWN: usize = 32;
 /// Maximum pending authority input-serial grants (bounded single-use ring).
 pub const MAX_SERIAL_GRANTS: usize = 32;
+/// Maximum pending pressed-key action records used to pair press/release serials.
+pub const MAX_KEY_ACTIONS: usize = 32;
 /// Maximum selection updates (clipboard/primary) one genuine user-action
 /// serial may authorize for the same focused connection/seat. Real Chromium
 /// updates primary and clipboard selections with one Ctrl+C serial; popup
@@ -95,13 +97,16 @@ pub struct LayerPopupInputSurface {
 /// Provenance of one authority-delivered input serial. Only genuine user
 /// actions may authorize target-bound protocol operations; focus-enter,
 /// leave and configures are notifications and never authorize a popup grab.
-/// `KeyboardKeyRelease` is the completion half of an already-pressed user key
-/// and is accepted only by clipboard/primary selection (real toolkits use the
-/// most recent keyboard serial, which for a key tap is the release), never by
-/// popup grabs. `FocusEnterClipboard` is the narrowly scoped keyboard
-/// focus-enter kind: it is accepted only by clipboard/primary selection for
-/// the currently keyboard-focused surface/seat, never by popup grabs or other
-/// operations.
+/// `KeyboardKeyRelease` is the completion half of an already-pressed user key.
+/// A release paired with a tracked genuine `KeyboardKeyPress` action on the
+/// same surface/seat/keycode is eligible for popup-grab authorization under
+/// strict single-use across the action pair: consuming either member consumes
+/// and invalidates the other. An unpaired release is accepted only by
+/// clipboard/primary selection (real toolkits use the most recent keyboard
+/// serial, which for a key tap is the release), never by popup grabs.
+/// `FocusEnterClipboard` is the narrowly scoped keyboard focus-enter kind: it
+/// is accepted only by clipboard/primary selection for the currently
+/// keyboard-focused surface/seat, never by popup grabs or other operations.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SerialProvenance {
     PointerButtonPress,
@@ -126,8 +131,10 @@ impl SerialProvenance {
 }
 
 /// One bounded authorization grant bound to the delivering connection/surface
-/// and seat token. Popup grabs consume it strictly once; selection updates
-/// consume it once per selection request up to `MAX_SELECTION_SERIAL_USES`.
+/// and seat token. Popup grabs consume it strictly once (consuming either
+/// member of a paired key press/release action invalidates both); selection
+/// updates consume it once per selection request up to
+/// `MAX_SELECTION_SERIAL_USES`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SerialGrant {
     pub serial: u32,
@@ -135,6 +142,19 @@ pub struct SerialGrant {
     pub seat: u32,
     pub provenance: SerialProvenance,
     selection_uses: u8,
+    /// Serial of the opposite member of a paired keyboard action (press or
+    /// release), if this grant completed a tracked key action pair.
+    pair_serial: Option<u32>,
+}
+
+/// Pending pressed-key action awaiting its matching release serial on the same
+/// surface/seat/keycode. Bounded by `MAX_KEY_ACTIONS`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct KeyActionRecord {
+    surface: SurfaceKey,
+    seat: u32,
+    keycode: u32,
+    press_serial: u32,
 }
 
 /// Validation failure for a target-bound serial authorization request.
@@ -228,6 +248,9 @@ pub struct InputState {
     next_serial: u32,
     next_seat_token: u32,
     serial_grants: VecDeque<SerialGrant>,
+    /// Pressed keyboard actions whose release serial has not been delivered
+    /// yet. Used to pair press/release serials for single user actions.
+    key_actions: VecDeque<KeyActionRecord>,
     keyboard_focus: Option<SurfaceKey>,
     pointer_focus: Option<SurfaceKey>,
     pointer_x: i32,
@@ -292,6 +315,7 @@ impl InputState {
             next_serial: 1,
             next_seat_token: 1,
             serial_grants: VecDeque::new(),
+            key_actions: VecDeque::new(),
             keyboard_focus: None,
             pointer_focus: None,
             // Outside the headless output: no pointer focus until a synthetic
@@ -463,6 +487,9 @@ impl InputState {
     }
 
     /// Record a delivered serial with provenance (bounded single-use ring).
+    /// This direct path never pairs key press/release serials; callers that
+    /// deliver keyboard key events use `grant_key_serial` so a paired release
+    /// can share its action's single-use popup-grab authorization.
     pub fn grant_serial(
         &mut self,
         serial: u32,
@@ -470,8 +497,91 @@ impl InputState {
         seat: u32,
         provenance: SerialProvenance,
     ) {
-        if serial == 0 || self.serial_grants.iter().any(|g| g.serial == serial) {
+        self.push_serial_grant(serial, surface, seat, provenance, None);
+    }
+
+    /// Record a delivered keyboard key serial and pair a matching release with
+    /// its genuine press action on the same surface/seat/keycode. The pair
+    /// shares one popup-grab authorization; unpaired releases remain
+    /// clipboard-only.
+    pub fn grant_key_serial(
+        &mut self,
+        serial: u32,
+        surface: SurfaceKey,
+        seat: u32,
+        keycode: u32,
+        pressed: bool,
+    ) {
+        let provenance = if pressed {
+            SerialProvenance::KeyboardKeyPress
+        } else {
+            SerialProvenance::KeyboardKeyRelease
+        };
+        if !self.push_serial_grant(serial, surface, seat, provenance, None) {
             return;
+        }
+        if pressed {
+            self.key_actions.retain(|action| {
+                !(action.surface == surface && action.seat == seat && action.keycode == keycode)
+            });
+            self.key_actions.push_back(KeyActionRecord {
+                surface,
+                seat,
+                keycode,
+                press_serial: serial,
+            });
+            while self.key_actions.len() > MAX_KEY_ACTIONS {
+                self.key_actions.pop_front();
+            }
+            return;
+        }
+        let Some(index) = self
+            .key_actions
+            .iter()
+            .position(|action| action.seat == seat && action.keycode == keycode)
+        else {
+            return;
+        };
+        let Some(action) = self.key_actions.remove(index) else {
+            return;
+        };
+        if action.surface != surface {
+            return;
+        }
+        let press_ready = self.serial_grants.iter().any(|grant| {
+            grant.serial == action.press_serial
+                && grant.provenance == SerialProvenance::KeyboardKeyPress
+                && grant.selection_uses == 0
+        });
+        if !press_ready {
+            return;
+        }
+        if let Some(press) = self
+            .serial_grants
+            .iter_mut()
+            .find(|grant| grant.serial == action.press_serial)
+        {
+            press.pair_serial = Some(serial);
+        }
+        if let Some(release) = self
+            .serial_grants
+            .iter_mut()
+            .find(|grant| grant.serial == serial)
+        {
+            release.pair_serial = Some(action.press_serial);
+        }
+    }
+
+    fn push_serial_grant(
+        &mut self,
+        serial: u32,
+        surface: SurfaceKey,
+        seat: u32,
+        provenance: SerialProvenance,
+        pair_serial: Option<u32>,
+    ) -> bool {
+        if serial == 0 || self.serial_grants.iter().any(|g| g.serial == serial) {
+            return false;
         }
         self.serial_grants.push_back(SerialGrant {
             serial,
@@ -479,24 +589,58 @@ impl InputState {
             seat,
             provenance,
             selection_uses: 0,
+            pair_serial,
         });
         while self.serial_grants.len() > MAX_SERIAL_GRANTS {
-            self.serial_grants.pop_front();
+            if let Some(old) = self.serial_grants.pop_front() {
+                self.forget_serial_references(old.serial);
+            }
+        }
+        true
+    }
+
+    /// Drop pending key-action records for an expired/consumed serial and
+    /// unlink any opposite member of an action pair that referenced it.
+    fn forget_serial_references(&mut self, serial: u32) {
+        self.key_actions
+            .retain(|action| action.press_serial != serial);
+        for grant in self.serial_grants.iter_mut() {
+            if grant.pair_serial == Some(serial) {
+                grant.pair_serial = None;
+            }
         }
     }
 
-    /// Invalidate every outstanding grant (lock transitions/fence).
+    fn reconcile_serial_references(&mut self) {
+        let live: BTreeSet<u32> = self.serial_grants.iter().map(|g| g.serial).collect();
+        self.key_actions
+            .retain(|action| live.contains(&action.press_serial));
+        for grant in self.serial_grants.iter_mut() {
+            if grant.pair_serial.is_some_and(|pair| !live.contains(&pair)) {
+                grant.pair_serial = None;
+            }
+        }
+    }
+
+    /// Invalidate every outstanding grant and pending key action (lock
+    /// transitions/fence).
     pub fn clear_serial_grants(&mut self) {
         self.serial_grants.clear();
+        self.key_actions.clear();
     }
 
     pub fn clear_serial_grants_for_connection(&mut self, connection: ConnectionId) {
         self.serial_grants
             .retain(|grant| grant.surface.connection != connection);
+        self.key_actions
+            .retain(|action| action.surface.connection != connection);
+        self.reconcile_serial_references();
     }
 
     pub fn clear_serial_grants_for_seat(&mut self, seat: u32) {
         self.serial_grants.retain(|grant| grant.seat != seat);
+        self.key_actions.retain(|action| action.seat != seat);
+        self.reconcile_serial_references();
     }
 
     /// Invalidate keyboard focus-enter clipboard grants on every keyboard
@@ -504,11 +648,14 @@ impl InputState {
     pub fn clear_focus_enter_clipboard_grants(&mut self) {
         self.serial_grants
             .retain(|grant| grant.provenance != SerialProvenance::FocusEnterClipboard);
+        self.reconcile_serial_references();
     }
 
     /// Validate and consume one single-use target-bound grant. `allowed`
     /// checks surface relation (for example same root tree as a popup parent).
-    /// Rejected requests never consume another connection's grant.
+    /// A paired release of a genuine key action is eligible; consuming either
+    /// member invalidates the pair. Rejected requests never consume another
+    /// connection's grant.
     pub fn authorize_serial<F: FnOnce(SurfaceKey) -> bool>(
         &mut self,
         serial: u32,
@@ -524,10 +671,21 @@ impl InputState {
             return Err(SerialAuthError::Unknown);
         };
         let grant = self.serial_grants[index];
-        if !grant.provenance.is_user_action() {
+        let paired = grant.pair_serial.and_then(|pair| {
+            self.serial_grants
+                .iter()
+                .find(|other| other.serial == pair)
+                .copied()
+        });
+        let paired_release = grant.provenance == SerialProvenance::KeyboardKeyRelease
+            && paired.is_some_and(|other| other.selection_uses == 0);
+        if !grant.provenance.is_user_action() && !paired_release {
             return Err(SerialAuthError::NotUserAction);
         }
-        if grant.selection_uses != 0 {
+        if grant.selection_uses != 0
+            || (grant.provenance.is_user_action()
+                && paired.is_some_and(|other| other.selection_uses != 0))
+        {
             return Err(SerialAuthError::Unknown);
         }
         if grant.surface.connection != connection {
@@ -540,6 +698,15 @@ impl InputState {
             return Err(SerialAuthError::TargetNotAuthorized);
         }
         self.serial_grants.remove(index);
+        if let Some(pair) = grant.pair_serial {
+            if let Some(pos) = self.serial_grants.iter().position(|g| g.serial == pair) {
+                self.serial_grants.remove(pos);
+            }
+        }
+        self.forget_serial_references(grant.serial);
+        if let Some(pair) = grant.pair_serial {
+            self.forget_serial_references(pair);
+        }
         Ok(grant)
     }
 
@@ -581,12 +748,14 @@ impl InputState {
         }
         if grant.provenance == SerialProvenance::FocusEnterClipboard {
             self.serial_grants.remove(index);
+            self.forget_serial_references(grant.serial);
             return Ok(grant);
         }
         let mut grant = grant;
         grant.selection_uses = grant.selection_uses.saturating_add(1);
         if grant.selection_uses >= MAX_SELECTION_SERIAL_USES {
             self.serial_grants.remove(index);
+            self.forget_serial_references(grant.serial);
         } else {
             self.serial_grants[index] = grant;
         }
@@ -1629,7 +1798,7 @@ mod tests {
             Err(SerialAuthError::NotUserAction)
         );
         // Real toolkits may complete clipboard copy with the key-release serial;
-        // it remains rejected for popup grabs.
+        // a directly granted (unpaired) release remains rejected for popup grabs.
         assert_eq!(
             input.authorize_serial(8, ConnectionId(1), seat_a, |_| true),
             Err(SerialAuthError::NotUserAction)
@@ -1710,6 +1879,7 @@ mod tests {
                 seat: seat_a,
                 provenance: SerialProvenance::PointerButtonPress,
                 selection_uses: 0,
+                pair_serial: None,
             })
         );
         assert_eq!(
@@ -1730,6 +1900,108 @@ mod tests {
         assert_eq!(
             input.authorize_serial(6, ConnectionId(1), seat_a, |_| true),
             Err(SerialAuthError::Unknown)
+        );
+    }
+
+    #[test]
+    fn paired_key_actions_share_strict_single_use_popup_authorization() {
+        let mut input = InputState::new();
+        let a = SurfaceKey {
+            connection: ConnectionId(1),
+            surface: 10,
+        };
+        let other = SurfaceKey {
+            connection: ConnectionId(1),
+            surface: 11,
+        };
+        let seat = input.allocate_seat_token();
+        let key = 30;
+
+        // Press authorization consumes the paired release too.
+        input.grant_key_serial(100, a, seat, key, true);
+        input.grant_key_serial(101, a, seat, key, false);
+        assert!(input
+            .authorize_serial(100, ConnectionId(1), seat, |_| true)
+            .is_ok());
+        assert_eq!(
+            input.authorize_serial(101, ConnectionId(1), seat, |_| true),
+            Err(SerialAuthError::Unknown)
+        );
+
+        // Release authorization consumes the paired press too.
+        input.grant_key_serial(102, a, seat, key, true);
+        input.grant_key_serial(103, a, seat, key, false);
+        assert!(input
+            .authorize_serial(103, ConnectionId(1), seat, |_| true)
+            .is_ok());
+        assert_eq!(
+            input.authorize_serial(102, ConnectionId(1), seat, |_| true),
+            Err(SerialAuthError::Unknown)
+        );
+
+        // Unpaired release remains clipboard-only.
+        input.grant_key_serial(104, a, seat, key, false);
+        assert_eq!(
+            input.authorize_serial(104, ConnectionId(1), seat, |_| true),
+            Err(SerialAuthError::NotUserAction)
+        );
+        assert!(input
+            .authorize_clipboard_serial(104, ConnectionId(1), seat, a, |_| true)
+            .is_ok());
+
+        // Using the press for a popup grab expires its pending action so the
+        // later release is unpaired.
+        input.grant_key_serial(105, a, seat, key, true);
+        assert!(input
+            .authorize_serial(105, ConnectionId(1), seat, |_| true)
+            .is_ok());
+        input.grant_key_serial(106, a, seat, key, false);
+        assert_eq!(
+            input.authorize_serial(106, ConnectionId(1), seat, |_| true),
+            Err(SerialAuthError::NotUserAction)
+        );
+
+        // A release delivered to another surface does not pair with the press.
+        input.grant_key_serial(107, a, seat, key, true);
+        input.grant_key_serial(108, other, seat, key, false);
+        assert_eq!(
+            input.authorize_serial(108, ConnectionId(1), seat, |_| true),
+            Err(SerialAuthError::NotUserAction)
+        );
+
+        // Selection use of a paired member prevents sharing the action with a
+        // popup grab.
+        input.grant_key_serial(109, a, seat, key, true);
+        input.grant_key_serial(110, a, seat, key, false);
+        assert!(input
+            .authorize_clipboard_serial(110, ConnectionId(1), seat, a, |_| true)
+            .is_ok());
+        assert_eq!(
+            input.authorize_serial(109, ConnectionId(1), seat, |_| true),
+            Err(SerialAuthError::Unknown)
+        );
+
+        // Clearing connection/seat/all grants clears pending key actions too.
+        input.grant_key_serial(111, a, seat, key, true);
+        input.clear_serial_grants_for_connection(ConnectionId(1));
+        input.grant_key_serial(112, a, seat, key, false);
+        assert_eq!(
+            input.authorize_serial(112, ConnectionId(1), seat, |_| true),
+            Err(SerialAuthError::NotUserAction)
+        );
+        input.grant_key_serial(113, a, seat, key, true);
+        input.clear_serial_grants_for_seat(seat);
+        input.grant_key_serial(114, a, seat, key, false);
+        assert_eq!(
+            input.authorize_serial(114, ConnectionId(1), seat, |_| true),
+            Err(SerialAuthError::NotUserAction)
+        );
+        input.grant_key_serial(115, a, seat, key, true);
+        input.clear_serial_grants();
+        input.grant_key_serial(116, a, seat, key, false);
+        assert_eq!(
+            input.authorize_serial(116, ConnectionId(1), seat, |_| true),
+            Err(SerialAuthError::NotUserAction)
         );
     }
 

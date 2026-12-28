@@ -32,6 +32,7 @@ const YELLOW: [u8; 4] = [0x20, 0xD0, 0xD0, 0xFF];
 const PANEL: [u8; 4] = [0x1A, 0x2B, 0x3C, 0xFF];
 const PANEL_B: [u8; 4] = [0x3C, 0x2B, 0x1A, 0xFF];
 const OVERLAY: [u8; 4] = [0x50, 0x60, 0x70, 0xFF];
+const WHITE: [u8; 4] = [0xF0, 0xF0, 0xF0, 0xFF];
 const POPUP: [u8; 4] = [0xE0, 0xE0, 0x10, 0xFF];
 const POPUP2: [u8; 4] = [0x10, 0xE0, 0xE0, 0xFF];
 const LOCK_COL: [u8; 4] = [0x12, 0x34, 0x56, 0xFF];
@@ -108,6 +109,25 @@ fn open_layer_popup(
 ) -> Result<(i32, i32, i32, i32), String> {
     let positioner = client.create_positioner(spec);
     client.create_layer_popup(layer_label, popup_label, &positioner)?;
+    client.commit_empty(popup_label)?;
+    client.wait_popup_configure(popup_label, 1, T)?;
+    client.wait_configure(popup_label, 1, T)?;
+    let configure = *client
+        .popup_configures(popup_label)
+        .last()
+        .ok_or_else(|| "missing popup configure".to_string())?;
+    client.ack_latest_configure(popup_label)?;
+    Ok(configure)
+}
+
+fn open_popup(
+    client: &mut SurfaceClient,
+    popup_label: usize,
+    parent_label: usize,
+    spec: &PositionerSpec,
+) -> Result<(i32, i32, i32, i32), String> {
+    let positioner = client.create_positioner(spec);
+    client.create_popup(popup_label, parent_label, &positioner)?;
     client.commit_empty(popup_label)?;
     client.wait_popup_configure(popup_label, 1, T)?;
     client.wait_configure(popup_label, 1, T)?;
@@ -818,10 +838,39 @@ fn layer_popup_keyboard_focus_grab_wm_shortcuts_and_on_demand() {
     sess.quit();
 }
 
-fn expect_invalid_grab(client: &mut SurfaceClient, popup: usize, serial: u32, what: &str) {
+fn expect_denied_grab(client: &mut SurfaceClient, popup: usize, serial: u32, what: &str) {
+    let before = client.popup_done_count(popup);
     client.popup_grab(popup, serial).expect("send grab");
-    let (code, message) = client.wait_protocol_error(T).expect("invalid grab error");
-    assert_eq!(code, 0, "xdg_popup.grab bad_grab ({what}): {message}");
+    client
+        .wait_popup_done(popup, before + 1, T)
+        .unwrap_or_else(|_| panic!("{what}: expected graceful popup_done"));
+    client.pump(Duration::from_millis(10)).expect("pump denial");
+    assert!(
+        client.protocol_error().is_none(),
+        "{what}: denied grab must not post protocol error: {:?}",
+        client.protocol_error()
+    );
+}
+
+fn expect_denied_grab_extra_seat(
+    client: &mut SurfaceClient,
+    popup: usize,
+    serial: u32,
+    what: &str,
+) {
+    let before = client.popup_done_count(popup);
+    client
+        .popup_grab_on_extra_seat(popup, serial)
+        .expect("send extra-seat grab");
+    client
+        .wait_popup_done(popup, before + 1, T)
+        .unwrap_or_else(|_| panic!("{what}: expected graceful popup_done"));
+    client.pump(Duration::from_millis(10)).expect("pump denial");
+    assert!(
+        client.protocol_error().is_none(),
+        "{what}: denied grab must not post protocol error: {:?}",
+        client.protocol_error()
+    );
 }
 
 #[test]
@@ -906,17 +955,26 @@ fn layer_popup_serial_authorization_rejects_wrong_owner_and_is_single_use() {
     wrong_client
         .create_layer_popup(10, 12, &positioner)
         .expect("wrong client popup");
-    expect_invalid_grab(
+    expect_denied_grab(
         &mut wrong_client,
         12,
         key_press_serial,
         "wrong client key-press serial",
     );
+    wrong_client
+        .commit_solid(1, GREEN, 60, 40)
+        .expect("wrong client remains usable");
+    assert!(wrong_client.protocol_error().is_none());
+    sess.wait_status(
+        |s| s.get("active_connections").map(String::as_str) == Some("2"),
+        T,
+        "wrong client and owner both active after denial",
+    );
     drop(wrong_client);
     sess.wait_status(
         |s| s.get("active_connections").map(String::as_str) == Some("1"),
         T,
-        "wrong client disconnected, owner remains",
+        "wrong client disconnected cleanly, owner remains",
     );
 
     // Owner's serial is still valid, then strictly single-use.
@@ -942,17 +1000,30 @@ fn layer_popup_serial_authorization_rejects_wrong_owner_and_is_single_use() {
     owner
         .create_layer_popup(10, 3, &positioner)
         .expect("owner popup 2");
-    owner.popup_grab(3, key_press_serial).expect("reuse grab");
-    let (code, message) = owner.wait_protocol_error(T).expect("reuse rejected");
-    assert_eq!(code, 0, "single-use serial: {message}");
-    assert!(message.contains("unknown grab serial"), "msg={message}");
+    expect_denied_grab(
+        &mut owner,
+        3,
+        key_press_serial,
+        "owner reuse of consumed key-press serial",
+    );
+    assert_eq!(owner.popup_done_count(3), 1);
+    assert!(owner.protocol_error().is_none());
+    // The originally grabbing popup remains mapped; the denial only dismissed
+    // the new popup.
+    let expected = expected_scene(&[
+        OracleLayer::solid(0, 0, 60, 40, RED),
+        OracleLayer::solid(0, 0, 120, 50, PANEL),
+        OracleLayer::solid(10, 10, 40, 30, POPUP),
+    ]);
+    assert_output(&sess, &expected, "owner first popup remains after denial");
     drop(owner);
     sess.quit();
 
-    // Focus-enter, key-release and wrong-seat serials are all rejected.
+    // Focus-enter, unpaired key-release and wrong-seat serials are all denied
+    // gracefully.
     for (case, kind) in [
         ("focus-enter", 0u8),
-        ("key-release", 1u8),
+        ("unpaired-key-release", 1u8),
         ("wrong-seat", 2u8),
     ] {
         let (mut sess, mut client) = launch_unmanaged(true);
@@ -981,6 +1052,11 @@ fn layer_popup_serial_authorization_rejects_wrong_owner_and_is_single_use() {
                 *client.pointer_enter_serials().last().unwrap()
             }
             1 => {
+                // Press while no keyboard focus exists, then focus the layer
+                // and release: the release serial is delivered without a
+                // matching press grant (unpaired).
+                let press = ctl_ok(&sess, &format!("synthetic-key {KEY_A} pressed"));
+                assert!(!press.contains("consumed"), "unfocused press: {press}");
                 let _ = click_at(&sess, &mut client, 10, 10);
                 client
                     .wait_until(
@@ -989,7 +1065,6 @@ fn layer_popup_serial_authorization_rejects_wrong_owner_and_is_single_use() {
                         "keyboard focus",
                     )
                     .expect("keyboard focus");
-                ctl_ok(&sess, &format!("synthetic-key {KEY_A} pressed"));
                 ctl_ok(&sess, &format!("synthetic-key {KEY_A} released"));
                 client
                     .wait_until(
@@ -1015,18 +1090,14 @@ fn layer_popup_serial_authorization_rejects_wrong_owner_and_is_single_use() {
             .create_layer_popup(10, 12, &positioner)
             .expect("reject popup");
         if kind == 2 {
-            client
-                .popup_grab_on_extra_seat(12, serial)
-                .expect("send wrong seat grab");
-            let (code, message) = client.wait_protocol_error(T).expect("wrong seat error");
-            assert_eq!(code, 0, "{case}: {message}");
-            assert!(
-                message.contains("seat") || message.contains("user action"),
-                "{case}: {message}"
-            );
+            expect_denied_grab_extra_seat(&mut client, 12, serial, case);
         } else {
-            expect_invalid_grab(&mut client, 12, serial, case);
+            expect_denied_grab(&mut client, 12, serial, case);
         }
+        client
+            .commit_solid(10, PANEL, 120, 50)
+            .expect("client remains usable after denial");
+        assert!(client.protocol_error().is_none());
         drop(client);
         sess.quit();
     }
@@ -1075,12 +1146,16 @@ fn layer_popup_serial_authorization_rejects_wrong_owner_and_is_single_use() {
         .create_layer_popup(10, 11, &positioner)
         .expect("layer1 popup");
     let _ = layer2_id;
-    expect_invalid_grab(
+    expect_denied_grab(
         &mut client,
         11,
         unrelated_serial,
         "unrelated layer root serial",
     );
+    client
+        .commit_solid(10, PANEL, 80, 40)
+        .expect("client remains usable after unrelated denial");
+    assert!(client.protocol_error().is_none());
     drop(client);
     sess.quit();
 }
@@ -1387,15 +1462,18 @@ fn layer_popup_lock_dismisses_rejects_commits_and_unlocks_clean() {
         .expect("locked popup buffer");
     wait_output(&sess, &lock_scene, "locked scene stays clean");
 
-    // Popup grab requests while locked are rejected (and do not disturb the
-    // first client/layer).
+    // Popup grab requests while locked are denied gracefully (dismissed with
+    // popup_done, no protocol error, connection stays healthy and the first
+    // client/layer is undisturbed).
     let positioner = other.create_positioner(&spec);
     other
         .create_layer_popup(20, 22, &positioner)
         .expect("other locked popup");
-    other.popup_grab(22, 0xDEAD_BEEF).expect("locked grab");
-    let (code, message) = other.wait_protocol_error(T).expect("locked grab error");
-    assert_eq!(code, 0, "locked grab: {message}");
+    expect_denied_grab(&mut other, 22, 0xDEAD_BEEF, "locked grab");
+    other
+        .commit_solid(20, GREEN, 70, 30)
+        .expect("other layer stays usable while locked");
+    assert!(other.protocol_error().is_none());
     drop(other);
     wait_until(
         || parse_layer_layout(&sess.status()).is_ok_and(|layout| layout.len() == 1),
@@ -1418,6 +1496,532 @@ fn layer_popup_lock_dismisses_rejects_commits_and_unlocks_clean() {
         .commit_solid(11, POPUP, 60, 40)
         .expect("stale popup commit");
     assert_output(&sess, &panel_only, "stale popup absent after unlock");
+    sess.quit();
+}
+
+#[test]
+fn layer_popup_mixed_popup_subsurface_subtree_retires_cleanly() {
+    let (mut sess, mut client) = launch_unmanaged(true);
+    map_layer(
+        &mut client,
+        10,
+        FixtureLayer::Top,
+        ANCHOR_TOP_LEFT,
+        240,
+        160,
+        -1,
+        2,
+        PANEL,
+        240,
+        160,
+    )
+    .expect("mixed layer");
+    let parent_spec = PositionerSpec {
+        width: 80,
+        height: 60,
+        anchor_x: 20,
+        anchor_y: 20,
+        anchor_w: 10,
+        anchor_h: 10,
+        anchor: 8,
+        gravity: 8,
+        adjustment: 0,
+        offset_x: 0,
+        offset_y: 0,
+        reactive: false,
+    };
+    let configure = open_layer_popup(&mut client, 10, 11, &parent_spec).expect("parent popup");
+    assert_eq!(configure, (30, 30, 80, 60));
+    client
+        .commit_solid(11, POPUP, 80, 60)
+        .expect("map parent popup");
+
+    // Synchronized subsurface under the parent popup.
+    client.create_subsurface(13, 11).expect("sync popup sub");
+    client
+        .subsurface_set_position(13, 10, 10)
+        .expect("sync sub position");
+    client
+        .commit_solid(13, BLUE, 30, 20)
+        .expect("sync sub commit");
+    client.commit_empty(11).expect("flush sync popup sub");
+
+    let child_spec = PositionerSpec {
+        width: 40,
+        height: 30,
+        anchor_x: 0,
+        anchor_y: 0,
+        anchor_w: 10,
+        anchor_h: 10,
+        anchor: 8,
+        gravity: 8,
+        adjustment: 0,
+        offset_x: 0,
+        offset_y: 0,
+        reactive: false,
+    };
+    let configure = open_popup(&mut client, 12, 11, &child_spec).expect("nested popup");
+    assert_eq!(configure, (10, 10, 40, 30));
+    client
+        .commit_solid(12, POPUP2, 40, 30)
+        .expect("map nested popup");
+
+    // Desynchronized subsurface under the nested popup.
+    client.create_subsurface(14, 12).expect("desync popup sub");
+    client.subsurface_set_sync(14, false).expect("desync sub");
+    client
+        .subsurface_set_position(14, 5, 5)
+        .expect("desync sub position");
+    client
+        .commit_solid(14, YELLOW, 20, 15)
+        .expect("desync sub commit");
+
+    let expected = expected_scene(&[
+        OracleLayer::solid(0, 0, 240, 160, PANEL),
+        OracleLayer::solid(30, 30, 80, 60, POPUP),
+        OracleLayer::solid(40, 40, 30, 20, BLUE).clipped(30, 30, 80, 60),
+        OracleLayer::solid(40, 40, 40, 30, POPUP2),
+        OracleLayer::solid(45, 45, 20, 15, YELLOW).clipped(40, 40, 40, 30),
+    ]);
+    wait_output(&sess, &expected, "mixed popup/subsurface scene");
+
+    let popup_id = client.surface_id(12).expect("nested popup id");
+    let sub_id = client.surface_id(14).expect("nested sub id");
+    // Pointer hit-testing matches the rendered mixed scene: the nested popup
+    // wins over the lower popup subsurface, then its own top subsurface wins.
+    ctl_ok(&sess, "synthetic-pointer-move 42 42");
+    client
+        .wait_until(
+            |s| {
+                s.pointer_enters
+                    .last()
+                    .is_some_and(|(id, x, y)| *id == popup_id && *x == 2.0 && *y == 2.0)
+            },
+            T,
+            "pointer on visible nested popup",
+        )
+        .expect("pointer nested popup");
+    ctl_ok(&sess, "synthetic-pointer-move 52 52");
+    client
+        .wait_until(
+            |s| {
+                s.pointer_enters
+                    .last()
+                    .is_some_and(|(id, x, y)| *id == sub_id && *x == 7.0 && *y == 7.0)
+            },
+            T,
+            "pointer on visible popup subsurface",
+        )
+        .expect("pointer popup subsurface");
+
+    let popup_done_11 = client.popup_done_count(11);
+    let popup_done_12 = client.popup_done_count(12);
+    client.commit_null(10).expect("unmap mixed layer");
+    client
+        .wait_popup_done(12, popup_done_12 + 1, T)
+        .expect("nested popup_done");
+    client
+        .wait_popup_done(11, popup_done_11 + 1, T)
+        .expect("parent popup_done");
+    client
+        .wait_until(
+            |s| s.pointer_leaves.last().copied() == Some(sub_id),
+            T,
+            "pointer leaves retired subsurface",
+        )
+        .expect("pointer leave retired subtree");
+    assert_eq!(client.popup_done_count(11), popup_done_11 + 1);
+    assert_eq!(client.popup_done_count(12), popup_done_12 + 1);
+    assert_eq!(client.popup_done_count(13), 0);
+    assert_eq!(client.popup_done_count(14), 0);
+    wait_output(
+        &sess,
+        &expected_scene(&[]),
+        "mixed subtree unmap clears scene",
+    );
+    let status = sess.wait_status(
+        |s| {
+            s.get("snapshots").map(String::as_str) == Some("0")
+                && s.get("live_snapshot_bytes").map(String::as_str) == Some("0")
+                && s.get("phase").map(String::as_str) == Some("running")
+                && s.get("in_flight").map(String::as_str) == Some("0")
+                && s.get("pending_callbacks").map(String::as_str) == Some("0")
+        },
+        T,
+        "mixed subtree snapshots released",
+    );
+    assert_eq!(status["snapshots"], "0");
+    assert_eq!(status["live_snapshot_bytes"], "0");
+
+    // Old popup and subsurface nodes are gone: later commits never resurrect
+    // them or emit extra popup_done events.
+    client
+        .commit_solid(13, BLUE, 30, 20)
+        .expect("old sync sub commit");
+    client
+        .commit_solid(14, YELLOW, 20, 15)
+        .expect("old desync sub commit");
+    client
+        .commit_solid(11, POPUP, 80, 60)
+        .expect("old parent popup commit");
+    client
+        .commit_solid(12, POPUP2, 40, 30)
+        .expect("old nested popup commit");
+    client
+        .pump(Duration::from_millis(20))
+        .expect("pump orphans");
+    assert_eq!(client.popup_done_count(11), popup_done_11 + 1);
+    assert_eq!(client.popup_done_count(12), popup_done_12 + 1);
+    assert_output(&sess, &expected_scene(&[]), "orphan commits stay absent");
+
+    // Remap the retained layer root and confirm a fresh popup works with no
+    // orphan snapshots retained.
+    client.layer_set_anchor(10, ANCHOR_TOP_LEFT).unwrap();
+    client.layer_set_size(10, 120, 30).unwrap();
+    client.layer_set_exclusive_zone(10, -1).unwrap();
+    client.layer_set_keyboard_interactivity(10, 0).unwrap();
+    client.commit_empty(10).expect("remap layer state");
+    client
+        .wait_layer_configure(10, 2, T)
+        .expect("remap layer configure");
+    let remap = *client.layer_configures(10).last().unwrap();
+    client.ack_layer_configure(10, remap.0).unwrap();
+    client
+        .commit_solid(10, PANEL, 120, 30)
+        .expect("remap layer");
+    let fresh_spec = PositionerSpec {
+        width: 30,
+        height: 20,
+        anchor_x: 0,
+        anchor_y: 0,
+        anchor_w: 10,
+        anchor_h: 10,
+        anchor: 8,
+        gravity: 8,
+        adjustment: 0,
+        offset_x: 0,
+        offset_y: 0,
+        reactive: false,
+    };
+    let recfg = open_layer_popup(&mut client, 10, 15, &fresh_spec).expect("fresh popup");
+    assert_eq!(recfg, (10, 10, 30, 20));
+    client
+        .commit_solid(15, BLUE, 30, 20)
+        .expect("fresh popup map");
+    wait_output(
+        &sess,
+        &expected_scene(&[
+            OracleLayer::solid(0, 0, 120, 30, PANEL),
+            OracleLayer::solid(10, 10, 30, 20, BLUE),
+        ]),
+        "remapped layer and fresh popup",
+    );
+    let status = sess.wait_status(
+        |s| s.get("snapshots").map(String::as_str) == Some("2"),
+        T,
+        "remap snapshot count",
+    );
+    assert_eq!(status["snapshots"], "2");
+    let expected_bytes = (120u64 * 30 + 30 * 20) * 4;
+    assert_eq!(
+        status["live_snapshot_bytes"],
+        expected_bytes.to_string(),
+        "no orphan snapshot bytes after mixed subtree retirement"
+    );
+    assert!(client.protocol_error().is_none());
+    sess.quit();
+}
+
+#[test]
+fn nested_layer_popup_inherits_output_constraint_and_toplevel_keeps_usable_area() {
+    // Layer-rooted nested popup inherits the full-output constraint target.
+    let (mut sess, mut client) = launch_unmanaged(false);
+    client
+        .create_layer_surface(10, FixtureLayer::Top, "pikes.layer.nested")
+        .expect("nested layer");
+    client.layer_set_anchor(10, ANCHOR_TOP_SIDES).unwrap();
+    client.layer_set_size(10, 0, 24).unwrap();
+    client.layer_set_exclusive_zone(10, 24).unwrap();
+    client.layer_set_keyboard_interactivity(10, 0).unwrap();
+    client.commit_empty(10).expect("layer initial");
+    client
+        .wait_layer_configure(10, 1, T)
+        .expect("layer configure");
+    let cfg = *client.layer_configures(10).last().unwrap();
+    client.ack_layer_configure(10, cfg.0).unwrap();
+    client.commit_solid(10, PANEL, 320, 24).expect("map layer");
+    wait_quiet(&sess, "nested usable area");
+    let status = sess.status();
+    assert_eq!(parse_usable_area(&status).unwrap(), (0, 24, 320, 216));
+
+    let parent_spec = PositionerSpec {
+        width: 60,
+        height: 40,
+        anchor_x: 50,
+        anchor_y: 0,
+        anchor_w: 10,
+        anchor_h: 10,
+        anchor: 8,
+        gravity: 8,
+        adjustment: 3,
+        offset_x: 0,
+        offset_y: 0,
+        reactive: false,
+    };
+    let configure = open_layer_popup(&mut client, 10, 11, &parent_spec).expect("layer parent");
+    assert_eq!(configure, (60, 10, 60, 40));
+    client
+        .commit_solid(11, POPUP, 60, 40)
+        .expect("layer parent map");
+    let child_spec = PositionerSpec {
+        width: 20,
+        height: 20,
+        anchor_x: 0,
+        anchor_y: 0,
+        anchor_w: 10,
+        anchor_h: 10,
+        anchor: 8,
+        gravity: 8,
+        adjustment: 2,
+        offset_x: 0,
+        offset_y: 0,
+        reactive: false,
+    };
+    let configure = open_popup(&mut client, 12, 11, &child_spec).expect("nested layer child");
+    assert_eq!(
+        configure,
+        (10, 10, 20, 20),
+        "layer-rooted nested popup clamps to output, not usable area"
+    );
+    client
+        .commit_solid(12, BLUE, 20, 20)
+        .expect("nested layer child map");
+    wait_output(
+        &sess,
+        &expected_scene(&[
+            OracleLayer::solid(0, 0, 320, 24, PANEL),
+            OracleLayer::solid(60, 10, 60, 40, POPUP),
+            OracleLayer::solid(70, 20, 20, 20, BLUE),
+        ]),
+        "layer-rooted nested popup scene",
+    );
+    assert!(client.protocol_error().is_none());
+    sess.quit();
+
+    // Toplevel-rooted nested popup keeps the existing usable-area constraint.
+    let (mut sess, mut client) = launch_unmanaged(false);
+    client
+        .create_layer_surface(10, FixtureLayer::Top, "pikes.toplevel.nested")
+        .expect("toplevel nested layer");
+    client.layer_set_anchor(10, ANCHOR_TOP_SIDES).unwrap();
+    client.layer_set_size(10, 0, 24).unwrap();
+    client.layer_set_exclusive_zone(10, 24).unwrap();
+    client.layer_set_keyboard_interactivity(10, 0).unwrap();
+    client.commit_empty(10).expect("top layer initial");
+    client
+        .wait_layer_configure(10, 1, T)
+        .expect("top layer configure");
+    let cfg = *client.layer_configures(10).last().unwrap();
+    client.ack_layer_configure(10, cfg.0).unwrap();
+    client
+        .commit_solid(10, PANEL, 320, 24)
+        .expect("map top layer");
+    wait_quiet(&sess, "top layer usable area");
+    assert_eq!(
+        parse_usable_area(&sess.status()).unwrap(),
+        (0, 24, 320, 216)
+    );
+    map_toplevel_window(&mut client, 1, RED, 100, 80);
+    let toplevel_parent_spec = PositionerSpec {
+        width: 60,
+        height: 40,
+        anchor_x: 0,
+        anchor_y: 0,
+        anchor_w: 10,
+        anchor_h: 10,
+        anchor: 8,
+        gravity: 8,
+        adjustment: 0,
+        offset_x: 0,
+        offset_y: 0,
+        reactive: false,
+    };
+    let configure = open_popup(&mut client, 2, 1, &toplevel_parent_spec).expect("toplevel parent");
+    assert_eq!(configure, (10, 10, 60, 40));
+    client
+        .commit_solid(2, GREEN, 60, 40)
+        .expect("toplevel parent map");
+    let configure = open_popup(&mut client, 3, 2, &child_spec).expect("nested toplevel child");
+    assert_eq!(
+        configure,
+        (10, 14, 20, 20),
+        "toplevel-rooted nested popup keeps usable-area clamp"
+    );
+    client
+        .commit_solid(3, YELLOW, 20, 20)
+        .expect("nested toplevel child map");
+    wait_output(
+        &sess,
+        &expected_scene(&[
+            OracleLayer::solid(0, 0, 100, 80, RED),
+            OracleLayer::solid(10, 10, 60, 40, GREEN),
+            OracleLayer::solid(20, 24, 20, 20, YELLOW),
+            OracleLayer::solid(0, 0, 320, 24, PANEL),
+        ]),
+        "toplevel-rooted nested popup scene",
+    );
+    assert!(client.protocol_error().is_none());
+    sess.quit();
+}
+
+#[test]
+fn layer_and_pending_subsurface_depth_limits_are_enforced() {
+    // Deep unparented popup chain attached via layer get_popup exceeds the
+    // resulting subtree depth and is rejected.
+    let (mut sess, mut client) = launch_unmanaged(false);
+    map_layer(
+        &mut client,
+        1,
+        FixtureLayer::Top,
+        ANCHOR_TOP_LEFT,
+        120,
+        40,
+        -1,
+        0,
+        PANEL,
+        120,
+        40,
+    )
+    .expect("depth layer");
+    let root_positioner = client.create_positioner(&PositionerSpec::default());
+    client
+        .create_unparented_popup(10, &root_positioner)
+        .expect("deep unparented root");
+    for (child, parent) in [(11, 10), (12, 11), (13, 12), (14, 13)] {
+        let positioner = client.create_positioner(&PositionerSpec::default());
+        client
+            .create_popup(child, parent, &positioner)
+            .expect("deep popup chain");
+    }
+    client
+        .attach_popup_to_layer(1, 10)
+        .expect("send deep attach");
+    let (code, message) = client.wait_protocol_error(T).expect("deep attach error");
+    assert_eq!(code, 0, "layer invalid_surface_state: {message}");
+    assert!(
+        message.contains("popup hierarchy depth limit reached"),
+        "msg={message}"
+    );
+    drop(client);
+    sess.quit();
+
+    // A populated subtree within the depth bound attaches and maps normally.
+    let (mut sess, mut client) = launch_unmanaged(false);
+    map_layer(
+        &mut client,
+        1,
+        FixtureLayer::Top,
+        ANCHOR_TOP_LEFT,
+        120,
+        40,
+        -1,
+        0,
+        PANEL,
+        120,
+        40,
+    )
+    .expect("valid depth layer");
+    let root_positioner = client.create_positioner(&PositionerSpec::default());
+    client
+        .create_unparented_popup(10, &root_positioner)
+        .expect("valid unparented root");
+    for (child, parent) in [(11, 10), (12, 11), (13, 12)] {
+        let positioner = client.create_positioner(&PositionerSpec::default());
+        client
+            .create_popup(child, parent, &positioner)
+            .expect("valid depth chain");
+    }
+    client
+        .attach_popup_to_layer(1, 10)
+        .expect("valid populated attach");
+    client.commit_empty(10).expect("valid root initial");
+    client
+        .wait_popup_configure(10, 1, T)
+        .expect("valid root configure");
+    client
+        .wait_configure(10, 1, T)
+        .expect("valid root xdg configure");
+    client.ack_latest_configure(10).expect("valid root ack");
+    client
+        .commit_solid(10, POPUP, 40, 30)
+        .expect("valid root map");
+    wait_output(
+        &sess,
+        &expected_scene(&[
+            OracleLayer::solid(0, 0, 120, 40, PANEL),
+            OracleLayer::solid(10, 10, 40, 30, POPUP),
+        ]),
+        "valid populated subtree mapped",
+    );
+    assert!(client.protocol_error().is_none());
+    sess.quit();
+
+    // Deferred subsurface chain adopted when the parent acquires a toplevel
+    // role keeps the valid depth prefix and drops the over-deep edge.
+    let (mut sess, mut client) = launch_unmanaged(false);
+    client.create_plain_surface(1).expect("pending parent");
+    let mut parent = 1;
+    for label in 2..=6 {
+        client
+            .create_plain_surface(label)
+            .expect("pending child surface");
+        client
+            .assign_subsurface(label, parent)
+            .expect("pending subsurface edge");
+        parent = label;
+    }
+    client.request_xdg_surface(1).expect("pending xdg surface");
+    client
+        .request_toplevel(1, "pikes.pending.depth")
+        .expect("pending toplevel role");
+    client.commit_empty(1).expect("pending parent initial");
+    client
+        .wait_configure(1, 1, T)
+        .expect("pending parent configure");
+    client.ack_latest_configure(1).expect("pending parent ack");
+    client
+        .commit_solid(1, RED, 100, 80)
+        .expect("pending parent map");
+    let children = [
+        (2, BLUE, 10, 10, 80, 70),
+        (3, GREEN, 10, 10, 60, 50),
+        (4, YELLOW, 10, 10, 40, 30),
+        (5, WHITE, 10, 10, 20, 15),
+        (6, OVERLAY, 0, 0, 30, 30),
+    ];
+    for (label, color, x, y, width, height) in children {
+        client
+            .subsurface_set_position(label, x, y)
+            .expect("pending child position");
+        client
+            .commit_solid(label, color, width, height)
+            .expect("pending child commit");
+    }
+    client
+        .commit_empty(1)
+        .expect("flush synchronized pending children");
+    wait_output(
+        &sess,
+        &expected_scene(&[
+            OracleLayer::solid(0, 0, 100, 80, RED),
+            OracleLayer::solid(10, 10, 80, 70, BLUE).clipped(0, 0, 100, 80),
+            OracleLayer::solid(20, 20, 60, 50, GREEN).clipped(10, 10, 80, 70),
+            OracleLayer::solid(30, 30, 40, 30, YELLOW).clipped(20, 20, 60, 50),
+            OracleLayer::solid(40, 40, 20, 15, WHITE).clipped(30, 30, 40, 30),
+        ]),
+        "pending depth prefix only",
+    );
+    assert!(client.protocol_error().is_none());
     sess.quit();
 }
 

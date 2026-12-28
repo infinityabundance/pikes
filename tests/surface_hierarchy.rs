@@ -1027,12 +1027,28 @@ fn last_key_press_serial(client: &SurfaceClient, key: u32) -> u32 {
         .expect("pressed keyboard serial")
 }
 
-fn expect_invalid_grab(client: &mut SurfaceClient, label: usize, serial: u32, what: &str) {
+fn last_key_release_serial(client: &SurfaceClient, key: u32) -> u32 {
+    client
+        .keyboard_keys()
+        .iter()
+        .rev()
+        .find(|(_, k, pressed)| *k == key && !*pressed)
+        .map(|(serial, _, _)| *serial)
+        .expect("released keyboard serial")
+}
+
+fn expect_denied_grab(client: &mut SurfaceClient, label: usize, serial: u32, what: &str) {
+    let before = client.popup_done_count(label);
     client.popup_grab(label, serial).expect("send grab");
-    let (code, message) = client
-        .wait_protocol_error(T)
-        .unwrap_or_else(|| panic!("{what}: expected protocol error"));
-    assert_eq!(code, 0, "{what}: xdg_popup.grab bad_grab: {message}");
+    client
+        .wait_popup_done(label, before + 1, T)
+        .unwrap_or_else(|_| panic!("{what}: expected graceful popup_done"));
+    client.pump(Duration::from_millis(10)).expect("pump denial");
+    assert!(
+        client.protocol_error().is_none(),
+        "{what}: denied grab must not post protocol error: {:?}",
+        client.protocol_error()
+    );
 }
 
 #[test]
@@ -1098,7 +1114,10 @@ fn popup_grab_serial_provenance_relation_lock_and_recovery() {
     .expect("keyboard enter serial");
     let kb_enter = *a.keyboard_enter_serials().last().expect("keyboard enter");
     let _ = open_popup(&mut a, 2, 1, &spec).expect("keyboard enter popup");
-    expect_invalid_grab(&mut a, 2, kb_enter, "keyboard focus-enter serial");
+    expect_denied_grab(&mut a, 2, kb_enter, "keyboard focus-enter serial");
+    a.commit_solid(1, GREEN, 100, 80)
+        .expect("A remains usable after denied grab");
+    assert!(a.protocol_error().is_none());
     drop(a);
     let mut b = SurfaceClient::connect(&sess.socket_path, true).expect("connect pointer enter");
     map_toplevel(&mut b, 11, BLUE, 100, 80).expect("map pointer parent");
@@ -1111,7 +1130,10 @@ fn popup_grab_serial_provenance_relation_lock_and_recovery() {
     .expect("pointer enter serial");
     let ptr_enter = *b.pointer_enter_serials().last().expect("pointer enter");
     let _ = open_popup(&mut b, 12, 11, &spec).expect("pointer enter popup");
-    expect_invalid_grab(&mut b, 12, ptr_enter, "pointer focus-enter serial");
+    expect_denied_grab(&mut b, 12, ptr_enter, "pointer focus-enter serial");
+    b.commit_solid(11, BLUE, 100, 80)
+        .expect("B remains usable after denied grab");
+    assert!(b.protocol_error().is_none());
     drop(b);
     sess.quit();
 
@@ -1142,12 +1164,15 @@ fn popup_grab_serial_provenance_relation_lock_and_recovery() {
     let unrelated_serial = last_key_press_serial(&same, KEY_A);
     ctl_ok(&sess, &format!("synthetic-key {KEY_A} released"));
     let _ = open_popup(&mut same, 3, 1, &spec).expect("related popup");
-    expect_invalid_grab(
+    expect_denied_grab(
         &mut same,
         3,
         unrelated_serial,
         "same-client unrelated surface serial",
     );
+    same.commit_solid(1, RED, 100, 80)
+        .expect("same client remains usable");
+    assert!(same.protocol_error().is_none());
     drop(same);
     let mut related = SurfaceClient::connect(&sess.socket_path, true).expect("connect related");
     map_toplevel(&mut related, 11, GREEN, 100, 80).expect("map parent");
@@ -1233,12 +1258,16 @@ fn popup_grab_serial_provenance_relation_lock_and_recovery() {
         "unlocked",
     );
     let _ = open_popup(&mut client, 2, 1, &spec).expect("post-unlock popup");
-    expect_invalid_grab(
+    expect_denied_grab(
         &mut client,
         2,
         prelock_serial,
         "pre-lock serial after unlock",
     );
+    client
+        .commit_solid(1, GREEN, 100, 80)
+        .expect("post-unlock client remains usable");
+    assert!(client.protocol_error().is_none());
     drop(client);
     sess.quit();
 }
@@ -1286,18 +1315,26 @@ fn popup_grab_serial_is_owned_by_client_seat_and_single_use() {
         reactive: false,
     };
 
-    // Client B may not use A's serial, even with a valid popup and seat.
+    // Client B may not use A's serial, even with a valid popup and seat. The
+    // denial is graceful: B's popup is dismissed and B stays connected/usable,
+    // while A's grant is not consumed.
     let mut b = SurfaceClient::connect(&sess.socket_path, true).expect("connect B");
     map_toplevel(&mut b, 11, BLUE, 80, 60).expect("map B toplevel");
     let _ = open_popup(&mut b, 12, 11, &spec).expect("B popup");
-    b.popup_grab(12, serial_a).expect("send cross-client grab");
-    let (code, message) = b.wait_protocol_error(T).expect("cross-client grab error");
-    assert_eq!(code, 0, "xdg_popup.grab bad_grab: {message}");
+    expect_denied_grab(&mut b, 12, serial_a, "cross-client grab");
+    b.commit_solid(11, GREEN, 80, 60)
+        .expect("B remains usable after denial");
+    assert!(b.protocol_error().is_none());
+    sess.wait_status(
+        |s| s.get("active_connections").map(String::as_str) == Some("2"),
+        T,
+        "A and B both active after graceful denial",
+    );
     drop(b);
     sess.wait_status(
         |s| s.get("active_connections").map(String::as_str) == Some("1"),
         T,
-        "B disconnected, A remains",
+        "B disconnected cleanly, A remains",
     );
 
     // A's serial is still valid for A's own seat-bound popup and single-use.
@@ -1350,15 +1387,28 @@ fn popup_grab_serial_is_owned_by_client_seat_and_single_use() {
     c.pump(Duration::from_millis(10)).expect("C pump");
     let serial_c = last_button_serial(&c);
     let _ = open_popup(&mut c, 32, 31, &spec).expect("C popup");
+    let before = c.popup_done_count(32);
     c.popup_grab_on_extra_seat(32, serial_c)
         .expect("send wrong-seat grab");
-    let (code, message) = c.wait_protocol_error(T).expect("wrong-seat grab error");
-    assert_eq!(code, 0, "xdg_popup.grab bad_grab: {message}");
+    c.wait_popup_done(32, before + 1, T)
+        .expect("wrong-seat graceful popup_done");
+    c.pump(Duration::from_millis(10)).expect("C pump");
+    assert!(c.protocol_error().is_none());
+    // The wrong-seat denial did not consume C's grant; it still works on the
+    // original seat with a fresh popup.
+    let _ = open_popup(&mut c, 33, 31, &spec).expect("C retry popup");
+    c.popup_grab(33, serial_c)
+        .expect("C serial still valid on original seat");
+    sess.wait_status(
+        |s| s.get("active_connections").map(String::as_str) == Some("2"),
+        T,
+        "A and C both active after graceful denial",
+    );
     drop(c);
     sess.wait_status(
         |s| s.get("active_connections").map(String::as_str) == Some("1"),
         T,
-        "C disconnected, A remains",
+        "C disconnected cleanly, A remains",
     );
 
     // Serial reuse after a successful grab is rejected and consumes nothing
@@ -1392,28 +1442,30 @@ fn popup_grab_serial_is_owned_by_client_seat_and_single_use() {
     let _ = open_popup(&mut e, 22, 21, &spec).expect("E first popup");
     e.popup_grab(22, serial_e).expect("first grab valid");
     let _ = open_popup(&mut e, 23, 21, &spec).expect("E second popup");
-    e.popup_grab(23, serial_e).expect("send reused serial");
-    let (code, message) = e.wait_protocol_error(T).expect("reused serial error");
-    assert_eq!(code, 0, "xdg_popup.grab bad_grab: {message}");
+    expect_denied_grab(&mut e, 23, serial_e, "reused serial");
+    e.commit_solid(21, GREEN, 80, 60)
+        .expect("E remains usable after reuse denial");
+    assert!(e.protocol_error().is_none());
     drop(e);
     sess.wait_status(
         |s| s.get("active_connections").map(String::as_str) == Some("1"),
         T,
-        "E disconnected, A remains",
+        "E disconnected cleanly, A remains",
     );
 
     // Unknown/stale nonzero serial is rejected too.
     let mut f = SurfaceClient::connect(&sess.socket_path, true).expect("connect F");
     map_toplevel(&mut f, 41, RED, 80, 60).expect("map F toplevel");
     let _ = open_popup(&mut f, 42, 41, &spec).expect("F popup");
-    f.popup_grab(42, 0x7fff_ffff).expect("send stale serial");
-    let (code, message) = f.wait_protocol_error(T).expect("stale grab error");
-    assert_eq!(code, 0, "xdg_popup.grab bad_grab: {message}");
+    expect_denied_grab(&mut f, 42, 0x7fff_ffff, "stale serial");
+    f.commit_solid(41, RED, 80, 60)
+        .expect("F remains usable after stale denial");
+    assert!(f.protocol_error().is_none());
     drop(f);
     sess.wait_status(
         |s| s.get("active_connections").map(String::as_str) == Some("1"),
         T,
-        "F disconnected, A remains",
+        "F disconnected cleanly, A remains",
     );
 
     a.commit_solid(1, GREEN, 100, 80).expect("A continues");
@@ -1424,6 +1476,263 @@ fn popup_grab_serial_is_owned_by_client_seat_and_single_use() {
     );
     assert!(a.protocol_error().is_none());
     sess.quit();
+}
+
+#[test]
+fn popup_null_buffer_lifecycle_distinguishes_states() {
+    let (mut sess, mut client) = launch_unmanaged(true);
+    map_toplevel(&mut client, 1, RED, 100, 80).expect("map parent");
+    let red = expected_scene(&[OracleLayer::solid(0, 0, 100, 80, RED)]);
+    wait_output(&sess, &red, "parent mapped");
+    let spec = grab_spec();
+
+    // (a) Initial attach(NULL) before configure is a bufferless initial
+    // commit: it gets configured, can be acknowledged and mapped normally,
+    // with no popup_done.
+    let positioner = client.create_positioner(&spec);
+    client
+        .create_popup(2, 1, &positioner)
+        .expect("initial null popup");
+    client.commit_null(2).expect("initial attach(null) commit");
+    client
+        .wait_popup_configure(2, 1, T)
+        .expect("initial configure after attach(null)");
+    client
+        .wait_configure(2, 1, T)
+        .expect("initial xdg configure after attach(null)");
+    assert_eq!(client.popup_done_count(2), 0);
+    client.ack_latest_configure(2).expect("ack initial popup");
+    client
+        .commit_solid(2, BLUE, 40, 30)
+        .expect("map popup after initial null");
+    let popup2_id = client.surface_id(2).expect("popup 2 id");
+    let with_blue = expected_scene(&[
+        OracleLayer::solid(0, 0, 100, 80, RED),
+        OracleLayer::solid(20, 20, 40, 30, BLUE),
+    ]);
+    wait_output(&sess, &with_blue, "popup mapped after initial null");
+    assert_eq!(client.popup_done_count(2), 0);
+
+    // (b) Configured+acked popup attach(NULL) before its first buffer keeps
+    // node/configured/applied state, emits no popup_done, and can map later.
+    let positioner = client.create_positioner(&spec);
+    client
+        .create_popup(3, 1, &positioner)
+        .expect("configured null popup");
+    client.commit_empty(3).expect("initial empty popup commit");
+    client
+        .wait_popup_configure(3, 1, T)
+        .expect("popup 3 configure");
+    client
+        .wait_configure(3, 1, T)
+        .expect("popup 3 xdg configure");
+    client.ack_latest_configure(3).expect("popup 3 ack");
+    client
+        .commit_null(3)
+        .expect("configured pre-map attach(null)");
+    client
+        .pump(Duration::from_millis(20))
+        .expect("pump pre-map null");
+    assert_eq!(client.popup_done_count(3), 0);
+    client
+        .commit_solid(3, GREEN, 40, 30)
+        .expect("map popup after pre-map null");
+    let popup3_id = client.surface_id(3).expect("popup 3 id");
+    let with_green = expected_scene(&[
+        OracleLayer::solid(0, 0, 100, 80, RED),
+        OracleLayer::solid(20, 20, 40, 30, BLUE),
+        OracleLayer::solid(20, 20, 40, 30, GREEN),
+    ]);
+    wait_output(&sess, &with_green, "configured null popup later mapped");
+
+    // Pointer hit-testing matches the visible popup scene before unmap.
+    ctl_ok(&sess, "synthetic-pointer-move 25 25");
+    client
+        .wait_until(
+            |s| {
+                s.pointer_enters
+                    .last()
+                    .is_some_and(|(id, _, _)| *id == popup3_id)
+            },
+            T,
+            "pointer over mapped popup 3",
+        )
+        .expect("pointer popup 3");
+
+    // (c) Previously mapped popup attach(NULL) dismisses it exactly once,
+    // removes scene/input and cannot be resurrected by later commits.
+    client.commit_null(3).expect("unmap mapped popup");
+    client
+        .wait_popup_done(3, 1, T)
+        .expect("popup_done from mapped popup unmap");
+    client.pump(Duration::from_millis(20)).expect("pump unmap");
+    assert_eq!(client.popup_done_count(3), 1);
+    wait_output(&sess, &with_blue, "mapped popup unmap clears scene");
+    client
+        .wait_until(
+            |s| {
+                s.pointer_enters
+                    .last()
+                    .is_some_and(|(id, _, _)| *id == popup2_id)
+            },
+            T,
+            "pointer falls through to lower popup",
+        )
+        .expect("pointer popup 2");
+
+    // (d) A later buffer commit on the dismissed popup does not resurrect it
+    // or emit a second popup_done.
+    client
+        .commit_solid(3, YELLOW, 40, 30)
+        .expect("later commit to dismissed popup");
+    client
+        .pump(Duration::from_millis(20))
+        .expect("pump dismissed");
+    assert_eq!(client.popup_done_count(3), 1);
+    assert_output(&sess, &with_blue, "dismissed popup stays absent");
+    assert!(client.protocol_error().is_none());
+    sess.quit();
+}
+
+#[test]
+fn popup_grab_paired_key_action_single_use_and_graceful_denial_retry() {
+    let spec = grab_spec();
+    for use_release in [false, true] {
+        let (mut sess, mut client) = launch_unmanaged(true);
+        map_toplevel(&mut client, 1, RED, 100, 80).expect("map parent");
+        let parent_id = client.surface_id(1).expect("parent id");
+        client
+            .wait_until(
+                |s| s.keyboard_enters.last().copied() == Some(parent_id),
+                T,
+                "parent keyboard focus",
+            )
+            .expect("parent focus");
+        ctl_ok(&sess, &format!("synthetic-key {KEY_A} pressed"));
+        client
+            .wait_until(
+                |s| {
+                    s.keyboard_keys
+                        .last()
+                        .is_some_and(|(_, key, pressed)| *key == KEY_A && *pressed)
+                },
+                T,
+                "paired key press",
+            )
+            .expect("key press");
+        let press_serial = last_key_press_serial(&client, KEY_A);
+        ctl_ok(&sess, &format!("synthetic-key {KEY_A} released"));
+        client
+            .wait_until(
+                |s| {
+                    s.keyboard_keys
+                        .last()
+                        .is_some_and(|(_, key, pressed)| *key == KEY_A && !*pressed)
+                },
+                T,
+                "paired key release",
+            )
+            .expect("key release");
+        let release_serial = last_key_release_serial(&client, KEY_A);
+        assert_ne!(press_serial, release_serial);
+        let (grab_serial, paired_serial) = if use_release {
+            (release_serial, press_serial)
+        } else {
+            (press_serial, release_serial)
+        };
+
+        let _ = open_popup(&mut client, 2, 1, &spec).expect("paired popup");
+        client
+            .popup_grab(2, grab_serial)
+            .expect("paired key serial grab");
+        let popup2_id = client.surface_id(2).expect("popup 2 id");
+        client
+            .commit_solid(2, BLUE, 40, 30)
+            .expect("map grabbing popup");
+        client
+            .wait_until(
+                |s| s.keyboard_enters.last().copied() == Some(popup2_id),
+                T,
+                "grabbing popup focus",
+            )
+            .expect("popup focus");
+
+        // The opposite member of the consumed action pair cannot authorize a
+        // second popup; it is denied gracefully.
+        let _ = open_popup(&mut client, 3, 1, &spec).expect("second popup");
+        expect_denied_grab(&mut client, 3, paired_serial, "paired action single-use");
+        assert_eq!(client.popup_done_count(3), 1);
+        client
+            .commit_solid(3, YELLOW, 40, 30)
+            .expect("commit denied popup");
+        let only_popup2 = expected_scene(&[
+            OracleLayer::solid(0, 0, 100, 80, RED),
+            OracleLayer::solid(20, 20, 40, 30, BLUE),
+        ]);
+        wait_output(&sess, &only_popup2, "denied popup stays absent");
+        client.destroy_popup(3).expect("destroy denied popup");
+        client
+            .pump(Duration::from_millis(10))
+            .expect("pump destroy");
+        assert!(client.protocol_error().is_none());
+
+        // Dismiss the first grabbing popup and retry over the same healthy
+        // connection with a fresh genuine key action.
+        ctl_ok(&sess, &format!("synthetic-key {KEY_ESC} pressed"));
+        ctl_ok(&sess, &format!("synthetic-key {KEY_ESC} released"));
+        client
+            .wait_popup_done(2, 1, T)
+            .expect("first popup dismissed");
+        client
+            .wait_until(
+                |s| s.keyboard_enters.last().copied() == Some(parent_id),
+                T,
+                "parent focus restored",
+            )
+            .expect("focus restored");
+        ctl_ok(&sess, &format!("synthetic-key {KEY_A} pressed"));
+        client
+            .wait_until(
+                |s| {
+                    s.keyboard_keys
+                        .last()
+                        .is_some_and(|(_, key, pressed)| *key == KEY_A && *pressed)
+                },
+                T,
+                "retry key press",
+            )
+            .expect("retry key press");
+        let retry_serial = last_key_press_serial(&client, KEY_A);
+        ctl_ok(&sess, &format!("synthetic-key {KEY_A} released"));
+        client.pump(Duration::from_millis(10)).expect("pump retry");
+        let _ = open_popup(&mut client, 4, 1, &spec).expect("retry popup");
+        client
+            .popup_grab(4, retry_serial)
+            .expect("retry grab accepted");
+        let popup4_id = client.surface_id(4).expect("popup 4 id");
+        client
+            .commit_solid(4, GREEN, 40, 30)
+            .expect("retry popup map");
+        client
+            .wait_until(
+                |s| s.keyboard_enters.last().copied() == Some(popup4_id),
+                T,
+                "retry popup focus",
+            )
+            .expect("retry popup focus");
+        assert!(client.protocol_error().is_none());
+        client.destroy_popup(4).expect("destroy retry popup");
+        client
+            .commit_solid(1, GREEN, 100, 80)
+            .expect("parent continues after retry");
+        wait_output(
+            &sess,
+            &expected_scene(&[OracleLayer::solid(0, 0, 100, 80, GREEN)]),
+            "connection healthy after denial and retry",
+        );
+        assert!(client.protocol_error().is_none());
+        sess.quit();
+    }
 }
 
 #[test]
@@ -2635,7 +2944,8 @@ fn hierarchy_invalid_requests_rejected_without_harming_other_clients() {
     let red = expected_scene(&[OracleLayer::solid(0, 0, 100, 80, RED)]);
     wait_output(&sess, &red, "good toplevel");
 
-    // Invalid popup grab serial.
+    // Invalid popup grab serial is denied gracefully: the popup is dismissed
+    // with popup_done and the connection remains healthy without a protocol error.
     let mut bad = SurfaceClient::connect(&sess.socket_path, true).expect("connect grab");
     map_toplevel(&mut bad, 10, BLUE, 80, 60).expect("map grab parent");
     let spec = PositionerSpec::default();
@@ -2645,9 +2955,39 @@ fn hierarchy_invalid_requests_rejected_without_harming_other_clients() {
     bad.wait_popup_configure(11, 1, T).expect("configure");
     bad.wait_configure(11, 1, T).expect("xdg configure");
     bad.ack_latest_configure(11).expect("ack");
-    bad.popup_grab(11, 0).expect("send invalid grab");
-    let (code, message) = bad.wait_protocol_error(T).expect("invalid_grab error");
+    expect_denied_grab(&mut bad, 11, 0, "invalid grab serial");
+    bad.commit_solid(10, BLUE, 80, 60)
+        .expect("grab client remains usable");
+    assert!(bad.protocol_error().is_none());
+    drop(bad);
+
+    // Grabbing after the popup has mapped remains a mandatory protocol error.
+    let mut mapped = SurfaceClient::connect(&sess.socket_path, true).expect("connect mapped grab");
+    map_toplevel(&mut mapped, 70, GREEN, 80, 60).expect("map mapped-grab parent");
+    let positioner = mapped.create_positioner(&spec);
+    mapped
+        .create_popup(71, 70, &positioner)
+        .expect("mapped popup");
+    mapped.commit_empty(71).expect("mapped popup initial");
+    mapped
+        .wait_popup_configure(71, 1, T)
+        .expect("mapped popup configure");
+    mapped
+        .wait_configure(71, 1, T)
+        .expect("mapped popup xdg configure");
+    mapped.ack_latest_configure(71).expect("mapped popup ack");
+    mapped
+        .commit_solid(71, YELLOW, 40, 30)
+        .expect("map popup before grab");
+    mapped
+        .popup_grab(71, 0x1234)
+        .expect("send grab after mapping");
+    let (code, message) = mapped
+        .wait_protocol_error(T)
+        .expect("grab after mapping protocol error");
     assert_eq!(code, 0, "xdg_popup.invalid_grab: {message}");
+    assert!(message.contains("after mapping"), "msg={message}");
+    drop(mapped);
 
     // Subsurface parent cycle.
     let mut bad = SurfaceClient::connect(&sess.socket_path, false).expect("connect cycle");

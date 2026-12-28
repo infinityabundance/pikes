@@ -695,6 +695,28 @@ impl SessionState {
         self.input.grant_serial(serial, surface, token, provenance);
     }
 
+    /// Record a delivered keyboard key serial with keycode/pressed context so
+    /// the matching press/release action pair shares one popup-grab grant.
+    pub(super) fn note_key_serial(
+        &mut self,
+        serial: u32,
+        surface: SurfaceKey,
+        seat: ObjectId,
+        keycode: u32,
+        pressed: bool,
+    ) {
+        let Some(token) = self
+            .seat_bindings
+            .iter()
+            .find(|(id, _, _)| *id == seat)
+            .map(|(_, _, token)| *token)
+        else {
+            return;
+        };
+        self.input
+            .grant_key_serial(serial, surface, token, keycode, pressed);
+    }
+
     fn keys_array(&self) -> Vec<u8> {
         let mut bytes = Vec::with_capacity(self.input.keys_down().len() * 4);
         for key in self.input.keys_down() {
@@ -1089,16 +1111,7 @@ impl SessionState {
                 let targets = self.keyboard_targets(focus.connection);
                 for (_, seat, keyboard) in targets {
                     let serial = self.input.next_serial();
-                    self.note_serial(
-                        serial,
-                        focus,
-                        seat,
-                        if pressed {
-                            SerialProvenance::KeyboardKeyPress
-                        } else {
-                            SerialProvenance::KeyboardKeyRelease
-                        },
-                    );
+                    self.note_key_serial(serial, focus, seat, keycode, pressed);
                     let state = if pressed {
                         wl_keyboard::KeyState::Pressed
                     } else {
@@ -1122,16 +1135,7 @@ impl SessionState {
                 let targets = self.keyboard_targets(focus.connection);
                 for (_, seat, keyboard) in targets {
                     let serial = self.input.next_serial();
-                    self.note_serial(
-                        serial,
-                        focus,
-                        seat,
-                        if pressed {
-                            SerialProvenance::KeyboardKeyPress
-                        } else {
-                            SerialProvenance::KeyboardKeyRelease
-                        },
-                    );
+                    self.note_key_serial(serial, focus, seat, keycode, pressed);
                     let state = if pressed {
                         wl_keyboard::KeyState::Pressed
                     } else {
@@ -1388,12 +1392,7 @@ impl SessionState {
             let time = self.now_ms();
             for (_, seat, keyboard) in &targets {
                 let serial = self.input.next_serial();
-                self.note_serial(
-                    serial,
-                    focus,
-                    seat.clone(),
-                    SerialProvenance::KeyboardKeyPress,
-                );
+                self.note_key_serial(serial, focus, seat.clone(), keycode, true);
                 keyboard.key(serial, time, keycode, wl_keyboard::KeyState::Pressed);
                 count = count.saturating_add(1);
             }
@@ -1402,12 +1401,7 @@ impl SessionState {
                 self.bump_state_generation();
                 for (_, seat, keyboard) in &targets {
                     let serial = self.input.next_serial();
-                    self.note_serial(
-                        serial,
-                        focus,
-                        seat.clone(),
-                        SerialProvenance::KeyboardKeyRelease,
-                    );
+                    self.note_key_serial(serial, focus, seat.clone(), keycode, false);
                     keyboard.key(serial, time, keycode, wl_keyboard::KeyState::Released);
                     count = count.saturating_add(1);
                 }

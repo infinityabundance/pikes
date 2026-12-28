@@ -1116,6 +1116,19 @@ impl SurfaceClient {
         self.flush()
     }
 
+    pub fn request_toplevel(&mut self, label: usize, app_id: &str) -> Result<(), String> {
+        let xdg = self
+            .surfaces
+            .get(&label)
+            .and_then(|entry| entry.xdg_surface.clone())
+            .ok_or_else(|| format!("xdg_surface {label} missing"))?;
+        let toplevel = xdg.get_toplevel(&self.qh, label);
+        toplevel.set_title(format!("pikes-surface-{label}"));
+        toplevel.set_app_id(app_id.to_string());
+        self.surface_mut(label)?.toplevel = Some(toplevel);
+        self.flush()
+    }
+
     pub fn wait_protocol_error(&mut self, timeout: Duration) -> Option<(u32, String)> {
         let deadline = Instant::now() + timeout;
         loop {
