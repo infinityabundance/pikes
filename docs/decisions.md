@@ -9356,3 +9356,251 @@ integration or model is implemented.
   not deterministic in the minimal image); pinned unmodified Omarchy shell
   4.6.3 tree at 320x240 software-headless only. See `docs/contracts.md` §28,
   §53 and the `docs/evidence.md` D143 record.
+
+## D144 — External Hyprland IPC compatibility adapter, authority state/commands and unmodified-shell IPC court
+
+- **Decision:** add three bounded pieces without moving ownership into the
+  authority or faking a Hyprland desktop:
+  - `3d77332` extends `omarchy-state` **additively** (v=1 unchanged) with
+    `session_id`, `output_name=HEADLESS-1`, `output_width`, `output_height`,
+    `output_scale=1`, and a per-window
+    `window_meta=<conn:surf>,<window_id>,<floating>,<fullscreen>` line emitted
+    immediately after each `window=` line. Truncation accounting includes both
+    lines atomically, so a window without its meta line is never emitted; the
+    existing `pikes omarchy-adapter` parser ignores unknown additive keys. Add
+    the closed typed authority commands `omarchy-focus-window ID`,
+    `omarchy-focus-direction left|right|up|down`,
+    `omarchy-move-window ID WORKSPACE [follow|nofollow]`,
+    `omarchy-close-window ID`, `omarchy-toggle-float ID` and
+    `omarchy-toggle-fullscreen ID`. They reuse the existing `WmCommand` /
+    `Direction` reducer, the shared WM/lock guard, strict argument parsing and
+    id-based target validation/resolution, and reject with
+    `err wm disabled`, `err locked`, `err unknown window` (plus existing
+    usage/invalid/range errors). `tests/omarchy_commands.rs` is added.
+  - `67da531` adds a standalone external Hyprland IPC compatibility adapter:
+    new std-only thin process `src/bin/pikes-compat-hypr.rs` and pure
+    std-only protocol/state/JSON/event/dispatch parser
+    `src/compat_adapter/hypr_ipc.rs` (`no pikes::`, no I/O/process; unit tests
+    at end), plus default-suite `tests/hypr_ipc_adapter.rs`. The authority
+    links no Hyprland IPC, JSON, Lua or shell engine.
+  - `abae9d3` adds a test-only real unmodified shell IPC court in
+    `tests/omarchy_court.rs`:
+    `unmodified_omarchy_shell_consumes_external_hyprland_ipc_adapter` (the
+    existing slice and D143 tests remain unchanged).
+- **Why:** D143 observed the real unmodified pinned Omarchy shell (4 layers)
+  with `HYPRLAND_INSTANCE_SIGNATURE` unset and no adapter, so
+  `Quickshell.Hyprland` queries/dispatch/events, dock and startup/layout state
+  were absent. The pinned shell actually consumes the Hyprland request/event
+  sockets; serving the observed closed subset from a separate process lets the
+  authority remain free of Hyprland/Lua/shell parsing while still exposing
+  typed, lock-guarded WM mutations and deterministic state to the shell. The
+  new authority state/commands are additive and preserve the native
+  `omarchy-adapter` protocol.
+- **Semantics — adapter process and bounds:** `pikes-compat-hypr
+  --runtime-dir DIR --signature SIG [--interval-ms N] [--log PATH]`; signature
+  is 1..=64 bytes of `[A-Za-z0-9._-]`; interval is 20..=1000 ms
+  (out-of-range strictly rejected). Socket directory is strictly
+  `<XDG_RUNTIME_DIR>/hypr/<SIG>` (requires absolute `XDG_RUNTIME_DIR`, no
+  `/tmp` fallback); directories are 0700 and sockets 0600; symlink/directory
+  collisions are refused; stale socket files are unlinked/rebound. Initial
+  bounded `omarchy-state` fetch retries; control requests use 2 s timeouts and
+  a 64 KiB response cap. One single-threaded nonblocking request/event loop;
+  request max 4096 bytes, one request per connection, a Quickshell-like
+  no-EOF-required response in one write with no trailing newline; dispatch
+  parsing completes on balanced parentheses so chunked requests cannot end
+  early. Event clients are capped at 8, nonblocking, with a 64 KiB per-client
+  queue; slow/overflowing clients are dropped. The optional log is capped at
+  64 KiB and records only closed event/count/error tokens (no titles, app_ids
+  or raw expressions).
+- **Semantics — queries:** `j/status` returns `{"configProvider":"lua"}`.
+  `j/monitors` returns one synthetic `HEADLESS-1` monitor (id 0, output
+  width/height/scale from state, synthetic 96-DPI physical dimensions,
+  refresh 60.0, focused true, active workspace numeric id/name without a hex
+  address, reserved clamped from usable area, available modes). `j/workspaces`
+  returns active plus occupied workspaces sorted by numeric id with numeric
+  names, monitor `HEADLESS-1`, monitorID 0, window count, `hasfullscreen` and
+  `tiledLayout:dwindle`. `j/clients` returns deterministic order with synthetic
+  stable `address:"0x<window_id>"`, class/initialClass app_id,
+  title/initialTitle, pid 0, workspace id/name, monitor 0, at/size, floating,
+  fullscreen/fullscreenClient 2 when fullscreen else 0, pinned false, tags [],
+  hidden false, mapped true, focus history (0 for focused, deterministic
+  otherwise) and stableId. Unknown requests return `unknown request`;
+  malformed/oversized requests return `invalid request`. Dispatch returns
+  exact `ok` only when the authority response starts with `ok`; otherwise a
+  bounded safe `err ...`, `unsupported request` or `authority unavailable`.
+- **Semantics — closed dispatch subset:** mapped to the typed authority
+  commands above: `o.workspaces.focus(<slot>, "<output_name>")` ->
+  `omarchy-workspace N`; `hl.dsp.focus({workspace="N"})`;
+  `hl.dsp.focus({monitor="HEADLESS-1"})` (no-op);
+  `hl.dsp.focus({window="address:<hex>"})` and the
+  `hl.get_window(...)` form -> `omarchy-focus-window`;
+  `hl.dsp.focus({direction="l"|"r"|"u"|"d"})` ->
+  `omarchy-focus-direction`; `hl.dsp.window.set_prop(no_anim "1"|"unset")`
+  (no-op); `hl.dsp.window.move({workspace="N", follow=true|false optional
+  default true, window=...})`; `hl.dsp.window.close`; `hl.dsp.window.float`
+  (`action="toggle"|"on"|"off"`); `hl.dsp.window.fullscreen`
+  (`mode="fullscreen"`). Window addresses accept optional `0x`, 1..=16 hex
+  digits and resolve to a snapshot `window_id`. Relative/special/named
+  workspaces, `maximized`, unknown/extra/duplicate fields, escapes, control
+  characters, multiline Lua functions, `hl.dsp.layout/global/exec_cmd`, `alter_zorder`/`pin`/`tag`/`resize`/`center`, `hl.config`/`hl.window_rule`/`eval`, raw shell/`hyprctl` strings, arbitrary text and unknown window addresses are explicitly rejected. A lock check runs before dispatch in addition to the authority's own lock guard; no Lua, shell execution or client-supplied command strings exist.
+- **Semantics — events:** `event>>data\n` on `.socket2.sock` with no initial
+  replay (initial state comes from `j/*`). Field order matches Quickshell
+  0.3.2 expectations: `createworkspacev2>>id,id` before window/workspace events
+  for a new workspace; `focusedmon>>HEADLESS-1,ws` and `workspacev2>>ws,ws`;
+  `closewindow>>0x..`; `movewindowv2>>0x..,ws,ws`;
+  `changefloatingmode>>0x..,0|1`; `windowtitlev2>>0x..,title`;
+  `openwindow>>0x..,ws,class,title`; `activewindowv2>>0x..` and empty
+  `activewindowv2>>` on focus-clear (raw listeners only; Quickshell 0.3.2
+  ignores empty data for its active model — known limitation, no ghost
+  nonzero address is fabricated); focused-workspace aggregate `fullscreen>>1`/`0`;
+  `configreloaded>>` on output/usable-area change; `destroyworkspacev2>>id,id`
+  after closes/moves/switch; a `session_id` change closes previous windows and
+  emits `configreloaded>>`. Titles/classes are sanitized (control characters ->
+  space; class commas -> space; bounded 256 bytes). Diff ordering is
+  deterministic.
+- **Semantics — budget/lab:** `tests/architecture_budget.rs` now sums
+  production SLOC across all `src/compat_adapter/**` + `src/bin/**` and adds
+  `external_hyprland_adapter_is_separate_and_bounded` as a hygiene test.
+  `lab/budget.sh`/`lab/run footprint` measure `pikes-compat-hypr` and include
+  it in complete deployment stripped bytes (`authority + pikes-compat-lua +
+  pikes-compat-hypr`). `lab/budgets.env` makes deliberate measured revisions:
+  `ADAPTER_RUST_SLOC_BUDGET` 1,600 -> 3,550; `DEPLOYMENT_SLOC_BUDGET` 44,200 ->
+  46,400; `DEPLOYMENT_STRIPPED_BYTES_BUDGET` 4,400,000 -> 4,950,000; new
+  `HYPR_ADAPTER_BINARY_UNSTRIPPED_BYTES_BUDGET=1,760,000` and
+  `HYPR_ADAPTER_BINARY_STRIPPED_BYTES_BUDGET=512,000`. Rationale: a standalone
+  external adapter for the observed pinned shell's `Quickshell.Hyprland`;
+  authority SLOC/binary ceilings are unchanged; no code was moved or excluded
+  to game counters; no new crate or dependency.
+- **Alternatives rejected:** injecting a fake `hyprctl` binary or relaxing the
+  shell's environment expectation (does not exercise real IPC and hides
+  unsupported commands); putting Hyprland IPC parsing/JSON/sockets in the
+  authority (violates ownership and the no-Hyprland-in-core boundary);
+  evaluating Lua/shell or forwarding arbitrary command strings from clients
+  (unbounded execution surface); accepting extra/unknown fields or multiline
+  Lua in dispatch (ambiguous and spoofable); adding a Lua/JSON dependency or
+  Python helper (violates scope and the Python ban); moving existing code out
+  of the authority or adapter counters to fit old ceilings (dishonest budget
+  accounting); claiming D143's gaps resolved without the real unmodified shell
+  court.
+- **Risk:** a broad or sloppy dispatch parser could become a command-injection
+  surface for the shell-facing socket; mitigated by the closed typed mapping,
+  strict field/duplicate/escape rejection, character and size bounds, no
+  Lua/shell evaluation and authority-side lock/WM guards. Socket path/mode
+  collisions could hijack or spoof endpoints; mitigated by strict runtime-dir
+  layout, 0700/0600 modes, symlink/dir refusal and stale-file rules. A slow
+  event client could stall the loop; mitigated by nonblocking capped clients,
+  bounded queue and drop policy. The extra process grows the complete
+  deployment; mitigated by measured budget revisions and no new dependency.
+  Run-to-run shell warning counts may vary; the court asserts the expected
+  gap categories and clean-of-fatal status rather than exact counts. During
+  worker recovery the unmodified shell commits frames and transient Wayland
+  connections appear, so the court's oracle is byte-exact output/layout/scene
+  with unchanged PIDs and active connection ids, not unchanged commit counters
+  or exact accepted counts.
+- **Acceptance:** `fmt-1798485355` PASS, `clippy-1798485360` PASS,
+  `shell-1798485376` PASS (4 tests), `shell-1798485386` PASS (3 tests, old
+  adapter), `test-1798485389` **426 passed / 0 failed / 41 ignored**;
+  `fmt-1798486460` PASS, `clippy-1798486462` PASS, `shell-1798486463` PASS
+  (2 integration + 10 unit), `test-1798486467` 439 passed/0 failed/41 ignored
+  (pre-court; final after court `test-1798487408` 439 passed/0 failed/42
+  ignored), `budget-1798486526` PASS, `footprint-1798486537`
+  `budget_verdict=yes`; `fmt-1798487375` PASS, `clippy-1798487377` PASS,
+  `omarchy-court-1798487378` **PASS 3 passed / 0 failed / 25.74 s** (container
+  27 s, `memory.peak=290,684,928 B`, `oom_kill=0`), `test-1798487408`
+  439 passed/0 failed/42 ignored. Court artifact
+  `lab/artifacts/omarchy-court-1798487378/omarchy-court-real-omarchy-shell-hyprland-ipc.txt`
+  (distinct logs `omarchy-court-hypr-ipc-*.log/err`).
+- **Observed real-shell court facts (D144; software-headless):** signature
+  `pikes-hypr-court` with adapter command/env; `j/status` exact; `j/monitors`
+  `HEADLESS-1` 320x240 focused true active workspace 1 with reserved
+  `[0,0,0,0]` before shell and `[0,26,0,0]` after the shell exclusive zone;
+  `j/workspaces` workspace 1; `j/clients` empty. Five settled base
+  layers/usable `0,26,320,214`: bar Top(2) order 0 anchors 13 req 0x26
+  zone 26 geom 320x26 ns_len 11; bottom Bottom(1) order 1 anchors 13 req 0x39
+  zone -1 geom 320x39 ns_len 16; background Background(0) order 2 anchors 15
+  geom 320x240 ns_len 18; notifications panel Overlay(3) order 3/4 anchors 11
+  req 399x0 zone -1 geom -79,0 399x240 ns_len 21; dock Top(2) order 3/4
+  anchors 14 req 0x207 zone 0 geom 0,33 320x207 ns_len 12 (`omarchy-dock`).
+  Panel/dock async insertion order may swap; after fullscreen toggle the
+  notifications panel may remap; the test re-reads settled layout/scene and
+  asserts distinct insertion slots 0..=4. The dock now maps and the panel moves
+  to Overlay because the external adapter supplies monitor/workspace state and
+  startup completes (D143 had 4 layers without IPC). `qs ipc shell ping`=ok,
+  44 plugins, `omarchy.bar` enabled+active; shell log summary
+  `warn_hyprland_instance_signature_unset=0`, `warn_hyprland_ipc_errors=0`,
+  missing-hyprland-socket warning 0; expected gaps remain `hyprctl=8`,
+  global-shortcut=46, DBus=8, PipeWire=1, network=1, `python3`=25,
+  `inotifywait`=1, theme-state=1, Qt ABI=1; shell log clean of fatal errors
+  (warning counts may vary run-to-run). Workspace IPC:
+  `dispatch o.workspaces.focus(2, "HEADLESS-1")` -> ok, authority workspace 2,
+  `j/monitors` active 2, `j/workspaces` ws2 windows 0 and no ws1; events
+  `createworkspacev2>>2,2|focusedmon>>HEADLESS-1,2|workspacev2>>2,2|destroyworkspacev2>>1,1`
+  (plus initial `configreloaded>>` when usable area changed); shell bar band
+  and output changed (`initial_output_hash=0x77a7b65bccdbeb0f`, initial bar
+  band `0x1c73b2cc78b46a98`, ws2 bar `0x45be648c3549333f`, ws2 output
+  `0xe71d6e12e30a84dc`); `dispatch hl.dsp.focus({ workspace = "1" })` ->
+  ok and the shell returned byte-exact to initial hash
+  `0x77a7b65bccdbeb0f`; events for 1. The minute-rollover alignment helper may
+  sleep up to 10 s near a minute boundary (bounded). Window path: real
+  `WmFixtureClient` key `45:11`, `window_id=2`, address `0x2`, title
+  `pikes-hypr-title`, app_id `pikes.hypr`; authority WM tiled at `0,26`
+  320x214 configured active; `j/clients`/`j/workspaces` fields; events
+  `openwindow>>0x2,1,pikes.hypr,pikes-hypr-title`, `activewindowv2>>0x2`;
+  output diff exactly 68,480 px = 320x214 and exact HYPR_WIN_COL pixels;
+  `window_bar_changed=false` honestly (workspace 1 already active/full-opacity
+  slot; bar stats valid). Verified focus, `set_prop no_anim` no-op, move
+  follow/nofollow, float toggle, fullscreen toggle (`fullscreen>>1`/`0`),
+  close (`closewindow>>0x2`), refusals (`exec_cmd`, special workspace, unknown
+  address, multiline -> non-ok, no pwn file
+  `/tmp/pikes-hypr-ipc-court-pwned`, state unchanged, shell alive), and real
+  `LockFixtureClient` lock (adapter reads answered, mutating dispatch
+  `err locked`, state unchanged, unlock restored scene, shell/adapter PIDs
+  unchanged). Menu + worker recovery: menu overlay opened/hidden with IPC;
+  worker SIGKILL with menu open: epoch 1->2, worker pid 131->1683, shell pid
+  133 unchanged, adapter pid 132 unchanged, active_connections=1 /
+  active_connection_ids=1; layout/scene restored; recovered output byte-exact
+  `diff_pixels=0` (hash `0x123434f228651bb2`), `recover_us=5405`,
+  `detect_us=0`; commits 86->101 and scene_generation 95->110 (the shell did
+  commit frames during/after recovery) so do **not** claim "no client
+  commit"; the oracle is byte-exact output/layout/scene plus unchanged PIDs
+  and active connection ids. Accepted connections grew 45->47 due transient
+  unmodified-shell Wayland connections during recovery; the test asserts
+  non-regression plus unchanged active ids (do not claim accepted exactly
+  unchanged). Initial accepted connections=22. Post-recovery adapter requests,
+  ping, menu hide/reopen, workspace 2 dispatch and bar reaction all ok.
+- **Measured budget revision (fresh `budget-1798486526`, `footprint-1798486537`):**
+  authority **38,965/39,400 SLOC in 42 files** (unchanged ceiling; 435
+  headroom), renderer **1,936/1,980**, nested presenter **1,214/1,225**,
+  adapter Rust **3,466/3,550** (Lua 1,599 + Hyprland 1,867: `hypr_ipc` 1,200 +
+  `bin` 667), shim **753/800**, deployment **45,581/46,400** (authority 38,965
+  + renderer 1,936 + nested 1,214 + adapter 3,466); authority unstripped
+  **33,604,168/34,000,000 B**, stripped **3,748,536/3,780,000 B**; Lua adapter
+  **2,074,800/2,500,000 B** and **615,176/1,048,576 B**; Hyprland adapter
+  **1,708,912/1,760,000 B** and **492,704/512,000 B**; deployment stripped
+  **4,856,416/4,950,000 B** (authority 3,748,536 + Lua 615,176 + Hyprland
+  492,704); ready RSS budget **4,876/6,144 KiB**, footprint baseline
+  **5,004/6,144 KiB**; idle CPU **0/10,000,000 ns**, ctx **0/20**; deps
+  64 normal/70 all/125 lock. Hyprland adapter `ldd` has the same four libs
+  (`linux-vdso`, `libgcc_s`, `libc`, `ld-linux`) and no Lua linkage.
+- **Non-claims:** `bar_pointer_click=NOT_RUN` (no deterministic synthetic
+  pointer-coordinate proof; proof is real adapter dispatch plus shell
+  event/pixel rendering); no `hyprctl` binary/commands (`hyprctl` absent in
+  the pinned primary image; Style/KeyboardLayout/layout scripts/nightlight/
+  remote-session warnings remain); no `ToplevelManager`/foreign-toplevel/
+  `hyprland_toplevel_mapping_v1`/`hyprland_focus_grab_v1`/
+  `hyprland_global_shortcuts_v1` protocols; no `startup-cover.sock` adapter
+  (shell logs bounded QLocalSocket ServerNotFoundError retries); no DBus/
+  PipeWire/NetworkManager/UPower/PAM/polkit/network/audio/tray functionality
+  and no `python3`/agent collectors; no physical GPU/DRM/input/seat/login;
+  software-headless 320x240 only; menu overlay layer/scene/output observed but
+  full menu item functionality not exercised; no full desktop/drop-in
+  certification. The default `tests/hypr_ipc_adapter.rs` covers raw
+  Quickshell-style sockets against the real authority/WM/lock fixture
+  including stale-socket restart and lock refusal, but not real Quickshell
+  (that is the separate court). D143 scope remains distinct: D143 observed 4
+  layers with `HYPRLAND_INSTANCE_SIGNATURE` unset and `hyprctl` absent; D144
+  sets the signature and launches the external adapter, observing 5 layers
+  including the dock and `Quickshell.Hyprland` connected, while still having
+  no `hyprctl` binary/commands or foreign-toplevel/global-shortcut/focus-grab
+  protocols. See `docs/contracts.md` §54 and the `docs/evidence.md` D144
+  record.
