@@ -363,7 +363,7 @@ fn control_plane_court_real_foot_reversible_slice_and_worker_recovery() {
     let (cli_ok, _, caps) = cli_json(&["capabilities"], &sess.runtime_dir);
     assert!(cli_ok);
     assert_eq!(str_field(&caps, "protocol"), "pikes-control");
-    assert_eq!(u64_field(&caps, "protocol_version"), 6);
+    assert_eq!(u64_field(&caps, "protocol_version"), 7);
     let ctl_path = sess.runtime_dir.join("ctl.sock");
     let mut partials = Vec::new();
     for _ in 0..6 {

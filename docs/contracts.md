@@ -10089,3 +10089,33 @@ accelerated paths.
   authority production 41,942/42,500 SLOC; `src/session/mod.rs` raw
   6,811/6,830; stripped 4,227,920/4,300,000 B; deployment 5,360,016/
   5,430,000 B. See `docs/decisions.md` D164 and `docs/evidence.md` D164.
+
+## 71. Lossless 64-bit JSON encoding in the native protocol (D165, v7)
+
+- **Invariant.** No native protocol JSON field can lose 64-bit precision for an
+  IEEE-754 double consumer or arbitrary-precision consumer. Token fields
+  (`window_id`, `moved_window_id`, `snapshot_id`, `generation`,
+  `*_generation` including authority/layout/scene/acked/content/geometry/layer/
+  hierarchy/bindings/lock-required, `epoch`/`worker_epoch`/`output_epoch`/
+  `fallback_epoch`/`recovery_last_event_epoch`, `txn`/`new_txn`/`target_txn`/
+  `rolled_back_txn`, `seq`/`capture_seq`/`input_seq`/`since`/`oldest_sequence`/
+  `newest_sequence`/`presentation_seq`/`journal_last_seq`/
+  `recovery_last_event_seq`, timestamps and event `a`/`b`/`c`/`d`) are always
+  canonical decimal strings. All other `u64`/`i64` fields remain JSON numbers
+  within `[-(2^53-1), 2^53-1]` and become canonical decimal strings outside it.
+- **Parsing/rendering.** `JsonValue::as_u64`/`as_i64` and request parsing accept
+  JSON numbers and canonical decimal strings, rejecting leading zeros, `+`,
+  `-0` and overflow; `render_request_json` emits the lossless form;
+  `pikes status --json`/`pikes wait --json` use the same helper. Bounded
+  dimensions, limits, counts and coordinates remain safe numbers. Protocol
+  version is 7; schema kinds remain `u64`/`i64` documented as lossless under
+  this rule (renaming kinds exceeded the 30 KiB capabilities bound).
+- **Tests/evidence (fresh):** `test-1798518917` 574 passed/0 failed/46 ignored;
+  `capture-court-1798519054` PASS (`protocol_version=7`);
+  `agent-input-court-1798519057` PASS; `control-plane-court-1798519058` 4/0;
+  `budget-1798518995` PASS; `footprint-1798519050` `budget_verdict=yes`.
+  Includes max-value Rust round-trips, hostile decimal rejection, JS double
+  boundary simulation, live protocol v7 string verification and status JSON
+  max-value coverage. Node.js/Python runtime consumers are SKIP (absent in the
+  pinned image; Python prohibited). See `docs/decisions.md` D165,
+  `docs/evidence.md` D165 and `docs/control-plane.md`.

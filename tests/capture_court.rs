@@ -568,7 +568,7 @@ fn capture_court_matrix_summary() {
     input_only.quit();
 
     println!(
-        "capture-court: PASS backend=software-headless protocol_version=6 format=ppm_p6 hash=fnv1a64 layers=4 \
+        "capture-court: PASS backend=software-headless protocol_version=7 format=ppm_p6 hash=fnv1a64 layers=4 \
 hierarchy_oracle=exact unrelated_floating_window=excluded top_panel=excluded hidden_workspace=yes \
 content_generation=changed_on_commit stable_on_layout geometry_generation=layout_generation \
 freshness=fresh_worker/unavailable materializer=presentation_worker fd_mode=scm_rights \

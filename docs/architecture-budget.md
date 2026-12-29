@@ -2203,3 +2203,29 @@ D56/D58/D59/D61/D62/D63/D64/D65/D66/D67/D68/D73/D82/D83/D84/D85/D86/D87/D88/D89/
   **571 passed / 0 failed / 46 ignored**; `capture-court-1798517663` PASS;
   `lock-court-1798517872` 4/0 PASS. See `docs/decisions.md` D164 and
   `docs/evidence.md` D164.
+
+### D165 measured addition (lossless 64-bit JSON encoding, protocol v7)
+
+- **Scope:** `src/core/control.rs` token-field classification, canonical
+  decimal parsing, safe-range fallback and lossless request rendering;
+  protocol version 6 -> 7; `src/cli/status.rs`/`src/cli/wait.rs` reuse the same
+  value helper for client JSON; tests updated/added. No dependency/image/
+  manifest/lock change.
+- **Fresh measurements (`budget-1798518995` PASS, `footprint-1798519050`
+  `budget_verdict=yes`):** authority production **42,014 / 42,500 SLOC** in
+  48 files; `src/core/control.rs` **3,135 / 3,180 SLOC** (deliberate measured
+  revision `SOURCE_CONTROL_SLOC_BUDGET` 3,120 -> 3,180, 45 headroom);
+  `src/session/mod.rs` 5,492 SLOC raw 6,811/6,830; client presentation
+  **3,250 / 3,250 SLOC** (ceiling unchanged; exactly at cap); deployment
+  **52,349 / 52,900 SLOC**; renderer 1,936/1,980; nested 1,214/1,225; adapter
+  Rust 3,935/4,030; authority unstripped 36,317,560 / 37,300,000 B; stripped
+  **4,234,920 / 4,300,000 B**; deployment stripped 5,367,016 / 5,430,000 B;
+  adapter 2,074,896/616,920 and 1,848,240/515,176 B; deps 64 normal / 70 all /
+  125 lock; ready RSS baseline 4,696 / 6,144 KiB; idle CPU 0 ns / 0 ctx; all
+  perf/interference gates `ok=yes`.
+- **Non-claims:** bounded software-headless/synthetic-client lab only. Fresh
+  `test-1798518917` **574 passed / 0 failed / 46 ignored**;
+  `capture-court-1798519054` PASS; `agent-input-court-1798519057` PASS;
+  `control-plane-court-1798519058` 4/0 PASS. JS/Python runtime consumer checks
+  are SKIP (absent runtime / Python prohibited). See `docs/decisions.md` D165
+  and `docs/evidence.md` D165.

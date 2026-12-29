@@ -314,7 +314,7 @@ fn agent_input_authorization_default_deny_capabilities_and_unauthorized() {
     denied_client.pump(Duration::from_millis(50)).expect("pump");
     assert!(denied_client.pointer_buttons().is_empty());
     assert!(denied_client.pointer_enters().is_empty());
-    assert!(raw.contains("\"protocol_version\":6"));
+    assert!(raw.contains("\"protocol_version\":7"));
     // Denied attempts are journaled with action kind/outcome/window_id only.
     let events = agent_input_events(&denied);
     assert!(events.iter().any(|event| {
@@ -396,7 +396,7 @@ fn agent_input_authorization_default_deny_capabilities_and_unauthorized() {
     allowed.wait_epoch_running(1, T);
     let capabilities = allowed.control_cmd(&ControlCommand::Capabilities);
     assert_eq!(str_field(&capabilities, "protocol"), "pikes-control");
-    assert_eq!(u64_field(&capabilities, "protocol_version"), 6);
+    assert_eq!(u64_field(&capabilities, "protocol_version"), 7);
     let operations = array_field(&capabilities, "operations");
     assert_eq!(operations.len(), 8);
     let input_op = operations
@@ -1077,7 +1077,7 @@ fn agent_input_rejects_invalid_bounds_sessions_versions_destroyed_unmapped_and_n
     let (_, missing_session) = input_raw_json(
         &sess,
         &format!(
-            r#"{{"protocol_version":6,"op":"input","window_id":{id},"action":{{"action":"pointer_move","x":1,"y":1}}}}"#
+            r#"{{"protocol_version":7,"op":"input","window_id":{id},"action":{{"action":"pointer_move","x":1,"y":1}}}}"#
         ),
     );
     assert_error(&missing_session, "invalid_request");
@@ -1095,7 +1095,7 @@ fn agent_input_rejects_invalid_bounds_sessions_versions_destroyed_unmapped_and_n
     let (_, zero_window) = input_raw_json(
         &sess,
         &format!(
-            r#"{{"protocol_version":6,"op":"input","window_id":0,"expected_session_id":"{session}","action":{{"action":"pointer_move","x":1,"y":1}}}}"#
+            r#"{{"protocol_version":7,"op":"input","window_id":0,"expected_session_id":"{session}","action":{{"action":"pointer_move","x":1,"y":1}}}}"#
         ),
     );
     assert_error(&zero_window, "invalid_target");
@@ -1106,14 +1106,14 @@ fn agent_input_rejects_invalid_bounds_sessions_versions_destroyed_unmapped_and_n
     let (_, negative_x) = input_raw_json(
         &sess,
         &format!(
-            r#"{{"protocol_version":6,"op":"input","window_id":{id},"expected_session_id":"{session}","action":{{"action":"pointer_move","x":-1,"y":1}}}}"#
+            r#"{{"protocol_version":7,"op":"input","window_id":{id},"expected_session_id":"{session}","action":{{"action":"pointer_move","x":-1,"y":1}}}}"#
         ),
     );
     assert_error(&negative_x, "invalid_target");
     let (_, oversized_x) = input_raw_json(
         &sess,
         &format!(
-            r#"{{"protocol_version":6,"op":"input","window_id":{id},"expected_session_id":"{session}","action":{{"action":"pointer_move","x":5000,"y":1}}}}"#
+            r#"{{"protocol_version":7,"op":"input","window_id":{id},"expected_session_id":"{session}","action":{{"action":"pointer_move","x":5000,"y":1}}}}"#
         ),
     );
     assert_error(&oversized_x, "invalid_action");
@@ -1133,7 +1133,7 @@ fn agent_input_rejects_invalid_bounds_sessions_versions_destroyed_unmapped_and_n
     let (_, bad_button) = input_raw_json(
         &sess,
         &format!(
-            r#"{{"protocol_version":6,"op":"input","window_id":{id},"expected_session_id":"{session}","action":{{"action":"pointer_click","x":1,"y":1,"button":70000}}}}"#
+            r#"{{"protocol_version":7,"op":"input","window_id":{id},"expected_session_id":"{session}","action":{{"action":"pointer_click","x":1,"y":1,"button":70000}}}}"#
         ),
     );
     assert_error(&bad_button, "invalid_action");
@@ -1151,7 +1151,7 @@ fn agent_input_rejects_invalid_bounds_sessions_versions_destroyed_unmapped_and_n
     let (_, bad_modifiers) = input_raw_json(
         &sess,
         &format!(
-            r#"{{"protocol_version":6,"op":"input","window_id":{id},"expected_session_id":"{session}","action":{{"action":"key","keycode":30,"modifiers":256}}}}"#
+            r#"{{"protocol_version":7,"op":"input","window_id":{id},"expected_session_id":"{session}","action":{{"action":"key","keycode":30,"modifiers":256}}}}"#
         ),
     );
     assert_error(&bad_modifiers, "invalid_action");

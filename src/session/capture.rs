@@ -251,7 +251,7 @@ impl SessionState {
         }
         b.finish().unwrap_or_else(|_| {
             format!(
-                "{{\"ok\":false,\"protocol\":\"{CONTROL_PROTOCOL}\",\"protocol_version\":{CONTROL_PROTOCOL_VERSION},\"op\":\"capture\",\"error\":\"internal_error\",\"authority_session_id\":\"{}\",\"authority_state_generation\":{},\"layout_generation\":{},\"presentation_seq\":{}}}",
+                "{{\"ok\":false,\"protocol\":\"{CONTROL_PROTOCOL}\",\"protocol_version\":{CONTROL_PROTOCOL_VERSION},\"op\":\"capture\",\"error\":\"internal_error\",\"authority_session_id\":\"{}\",\"authority_state_generation\":\"{}\",\"layout_generation\":\"{}\",\"presentation_seq\":\"{}\"}}",
                 self.authority_session_id,
                 self.state_generation,
                 self.layout_generation,

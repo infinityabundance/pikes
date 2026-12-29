@@ -11909,3 +11909,60 @@ integration or model is implemented.
   any delivered locked capture carries a descriptor or success, a withdrawn
   result resurrects after unlock, a success journal record is emitted for an
   undelivered result, or any cited artifact does not match its receipt.
+
+## D165 — Lossless 64-bit JSON encoding in the native control protocol (v7)
+
+- **Problem.** 64-bit identifiers, generations, epochs, transaction ids, sequence
+  cursors, timestamps and opaque event payloads were emitted as JSON numbers.
+  JavaScript `Number` (IEEE-754 double) is exact only through
+  `2^53 - 1 = 9_007_199_254_740_991`; a large generation or id lost precision
+  for a JS consumer and could round-trip to a different value.
+- **Fix.** Protocol version `6 -> 7`. `MAX_SAFE_JSON_INTEGER` is defined once in
+  `src/core/control.rs`. Token fields (`window_id`, `moved_window_id`,
+  `snapshot_id`, `generation`, `*_generation`, `epoch`/`*_epoch`,
+  `txn`/`new_txn`/`target_txn`/`rolled_back_txn`,
+  `seq`/`capture_seq`/`input_seq`/`since`/`oldest_sequence`/`newest_sequence`/
+  `presentation_seq`/`journal_last_seq`/`recovery_last_event_seq`, timestamps
+  `last_detect_us`/`last_recover_us`/`uptime_ms`, and event `a`/`b`/`c`/`d`) are
+  always canonical decimal strings. All other `u64`/`i64` values stay JSON
+  numbers inside `[-(2^53-1), 2^53-1]` and become canonical decimal strings
+  outside it, so every 64-bit integer is lossless. Rust retains native integer
+  state; `JsonValue::as_u64`/`as_i64` and request parsing accept numbers and
+  canonical decimal strings (rejecting `01`, `+1`, `-0`, overflow), and
+  `render_request_json` emits the lossless form. `pikes status --json` and
+  `pikes wait --json` use the same helper for client convenience fields.
+  Capabilities schema kinds remain `u64`/`i64` and are documented in
+  `docs/control-plane.md` as lossless under this rule (renaming schema kinds
+  would exceed the 30 KiB capabilities bound; no capability field/schema was
+  removed).
+- **Tests / evidence (fresh bounded serial `./lab/run` only):**
+  `test-1798518917` **574 passed / 0 failed / 46 ignored**;
+  `capture-court-1798519054` PASS (`protocol_version=7`);
+  `agent-input-court-1798519057` PASS (`protocol_version=7`);
+  `control-plane-court-1798519058` 4/0 PASS; `budget-1798518995` PASS;
+  `footprint-1798519050` `budget_verdict=yes`. New tests:
+  `core::control::tests::lossless_json_64bit_integers_round_trip_at_maximum_values`
+  (u64::MAX/i64::MIN/i64::MAX round-trips, safe/unsafe boundary, JS double
+  semantics, hostile decimal spellings), status JSON max-value test, and
+  `native_protocol_v7_encodes_identifiers_and_generations_as_decimal_strings`
+  against a live session. JS/Python runtime consumer tests are **SKIP** (no
+  Node.js/Python in the pinned image; Python is prohibited by repository
+  policy); Rust max-value round-trip and IEEE-754 simulation cover the
+  boundary deterministically.
+- **Budget / footprint.** Authority production **42,014 / 42,500 SLOC** in 48
+  files; `src/core/control.rs` **3,135 / 3,180 SLOC** with deliberate measured
+  `SOURCE_CONTROL_SLOC_BUDGET` revision `3,120 -> 3,180` (45 headroom) for the
+  token classifier, canonical decimal parsing and safe-range fallback; no code
+  moved/excluded. `src/session/mod.rs` 5,492 SLOC raw 6,811/6,830; client
+  presentation 3,250/3,250 (no client ceiling revision; 2 lines added by
+  status/wait lossless helpers); deployment 52,349/52,900 SLOC; renderer
+  1,936/1,980; nested 1,214/1,225; adapter Rust 3,935/4,030; authority
+  unstripped 36,317,560/37,300,000 B; stripped **4,234,920 / 4,300,000 B**;
+  deployment stripped 5,367,016/5,430,000 B; deps 64/70/125; ready RSS
+  baseline 4,696/6,144 KiB; idle CPU 0 ns / 0 ctx.
+- **Reverse if:** any protocol identifier/generation/sequence/timestamp/opaque
+  event field is emitted as a JSON number, any 64-bit value outside the safe
+  range is emitted as a JSON number, request parsing rejects canonical decimal
+  strings or accepts non-canonical hostile spellings, request rendering emits
+  a lossy form, a consumer test regresses, or any cited artifact does not match
+  its receipt.

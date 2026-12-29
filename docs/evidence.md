@@ -12303,3 +12303,33 @@ no host devices, no Python). Artifacts are fresh under `lab/artifacts/`.
   stripped 5,360,016/5,430,000 B; adapter 2,074,896/616,920 and
   1,848,240/515,176 B; ready RSS baseline 4,624/6,144 KiB; idle CPU 0 ns /
   ctx 0. See `docs/decisions.md` D164 and `docs/contracts.md` §70.
+
+### D165 evidence — lossless 64-bit JSON encoding (protocol v7)
+
+- **Fresh D165 validation (bounded lab, serial, `./lab/run` only):**
+  `doctor-1798517387` PASS (4 GiB / zero swap / 2 CPUs / 256 PIDs, image pin);
+  `test-1798518917` **574 passed / 0 failed / 46 ignored**;
+  `capture-court-1798519054` **PASS** (`protocol_version=7`);
+  `agent-input-court-1798519057` **PASS** (`protocol_version=7`);
+  `control-plane-court-1798519058` **4/0 PASS**; `budget-1798518995` **PASS**;
+  `footprint-1798519050` `budget_verdict=yes`.
+- **Coverage.** `lossless_json_64bit_integers_round_trip_at_maximum_values`
+  verifies token strings, safe numeric limits, `u64::MAX`/`i64::MAX`/`i64::MIN`
+  round-trips, hostile decimal rejection and IEEE-754 double boundary;
+  `native_protocol_v7_encodes_identifiers_and_generations_as_decimal_strings`
+  verifies live workspace/scene generations are decimal strings while bounded
+  limits remain numbers; status JSON max-value test verifies the client
+  projection. JavaScript/Node.js and Python runtimes are absent from the pinned
+  image (no Python is permitted), so runtime consumer tests are **SKIP** with
+  that reason; Rust/Python-like arbitrary-precision decimal round-trips are
+  covered deterministically.
+- **Budget / footprint (fresh).** Authority production 42,014/42,500 SLOC in
+  48 files; `src/core/control.rs` 3,135/3,180 SLOC (deliberate revision
+  `SOURCE_CONTROL_SLOC_BUDGET` 3,120 -> 3,180); `src/session/mod.rs` raw
+  6,811/6,830; client presentation 3,250/3,250; deployment 52,349/52,900;
+  renderer 1,936/1,980; nested 1,214/1,225; adapter Rust 3,935/4,030;
+  authority unstripped 36,317,560/37,300,000 B; stripped 4,234,920/4,300,000 B;
+  deployment stripped 5,367,016/5,430,000 B; adapter 2,074,896/616,920 and
+  1,848,240/515,176 B; deps 64/70/125; ready RSS baseline 4,696/6,144 KiB;
+  idle CPU 0 ns / ctx 0. See `docs/decisions.md` D165 and
+  `docs/contracts.md` §71.

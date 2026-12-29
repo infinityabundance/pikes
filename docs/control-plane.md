@@ -76,12 +76,34 @@ local adapters:
   `locked`, `busy`, `capture_too_large`, `capture_unavailable`, ...) without
   state change or panic.
 - **Response envelope:** `{"ok":true|false,"protocol":"pikes-control",
-  "protocol_version":6,"op":"...",...}`; success responses include
+  "protocol_version":7,"op":"...",...}`; success responses include
   `authority_session_id`, `authority_state_generation`, `layout_generation` and
   `presentation_seq` (capabilities is static/self-describing). Errors include a
   closed `error` code plus `expected_layout_generation`/`current_layout_generation`
   and `expected_hierarchy_generation`/`current_hierarchy_generation` where
   relevant and the same current stamps.
+- **Lossless 64-bit integers (D165, protocol v7):** the largest integer that a
+  JavaScript `Number` (IEEE-754 double) represents exactly is
+  `MAX_SAFE_JSON_INTEGER = 9_007_199_254_740_991` (`2^53 - 1`). Identifier,
+  generation, epoch, transaction, sequence, timestamp and opaque event-payload
+  fields (`window_id`, `moved_window_id`, `snapshot_id`, `*_generation`,
+  `generation`, `epoch`/`*_epoch`, `txn`/`new_txn`/`target_txn`/`rolled_back_txn`,
+  `seq`/`capture_seq`/`input_seq`/`since`/`oldest_sequence`/`newest_sequence`,
+  `presentation_seq`, `journal_last_seq`, `recovery_last_event_seq`, timestamps
+  and event fields `a`/`b`/`c`/`d`) are emitted as canonical decimal JSON
+  strings regardless of magnitude. All other `u64`/`i64` fields stay JSON
+  numbers while within `[-(2^53 - 1), 2^53 - 1]` and are emitted as canonical
+  decimal strings above that range, so no JSON consumer can lose precision.
+  Rust keeps native integers internally; `JsonValue::as_u64`/`as_i64` and request
+  parsing accept both JSON numbers and canonical decimal strings (rejecting
+  leading-zero/plus/-0/overflow spellings), while `render_request_json` emits
+  the lossless form. The native `u64`/`i64` schema kinds therefore mean lossless
+  integers under this rule; bounded dimensions/limits/counts remain safe JSON
+  numbers. `pikes status --json` and `pikes wait --json` apply the same helper to
+  their client-side convenience fields. Rust max-value round-trips and IEEE-754
+  boundary semantics are tested in `src/core/control.rs`; Node.js and Python
+  runtimes are not present in the pinned image (and no Python is permitted in
+  this repository), so those consumer runtime checks are SKIP, not claimed.
 - **Operations (8):** `capabilities`, `inspect`, `events` (read-only);
   `validate` (dry-run read); `capture` (authorized read-only materialization
   with explicit controller capability, §42); `input` (authorized target-bound

@@ -11,7 +11,9 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use pikes::core::control::{push_json_string, ControlCommand, InspectTarget, JsonValue};
+use pikes::core::control::{
+    push_json_string, push_json_u64, ControlCommand, InspectTarget, JsonValue,
+};
 
 use super::style::{display_text, parse_duration, ColorChoice, Spinner, Style};
 use super::{
@@ -448,11 +450,11 @@ fn render_json(report: &WaitReport) -> String {
         match value {
             FieldValue::Text(Some(text)) => push_json_string(&mut out, text),
             FieldValue::Text(None) | FieldValue::Num(None) => out.push_str("null"),
-            FieldValue::Num(Some(number)) => out.push_str(&number.to_string()),
+            FieldValue::Num(Some(number)) => push_json_u64(&mut out, key, *number),
         }
     }
     out.push_str(",\"elapsed_ms\":");
-    out.push_str(&report.elapsed_ms.to_string());
+    push_json_u64(&mut out, "elapsed_ms", report.elapsed_ms);
     out.push_str("}\n");
     out
 }

@@ -333,7 +333,7 @@ fn control_plane_reversible_layout_slice_inspect_events_apply_rollback() {
     let caps_response = sess.control(&ControlCommand::Capabilities.render_request_json());
     assert!(caps_response.len() <= 30 * 1024);
     assert_eq!(str_field(&caps, "protocol"), "pikes-control");
-    assert_eq!(u64_field(&caps, "protocol_version"), 6);
+    assert_eq!(u64_field(&caps, "protocol_version"), 7);
     let ops: Vec<&str> = array_field(&caps, "operations")
         .iter()
         .filter_map(|op| op.field("name").and_then(JsonValue::as_str))
@@ -1286,7 +1286,7 @@ fn control_plane_reversible_layout_slice_inspect_events_apply_rollback() {
         .any(|item| item.as_str() == Some("layout.move_window")));
     // Request over the canonical request bound is rejected as invalid_request.
     let oversized_request = format!(
-        "{{\"protocol_version\":6,\"op\":\"events\",\"since\":0,\"padding\":\"{}\"}}",
+        "{{\"protocol_version\":7,\"op\":\"events\",\"since\":0,\"padding\":\"{}\"}}",
         "x".repeat(420)
     );
     let oversized_response = sess.control(&oversized_request);
@@ -3454,5 +3454,47 @@ fn control_plane_follow_move_and_fullscreen_focus_invariant() {
     assert!(bool_field(&apply, "ok"), "focus B apply: {apply:?}");
     wait_quiet(&sess, "quiet after focus B");
     assert_eq!(str_field(&inspect_workspace(&sess), "focus"), key_b);
+    sess.quit();
+}
+
+#[test]
+fn native_protocol_v7_encodes_identifiers_and_generations_as_decimal_strings() {
+    let mut sess = SessionProc::launch_wm(1000, 3000, None);
+    sess.wait_epoch_running(1, T);
+    let caps = sess.control_cmd(&ControlCommand::Capabilities);
+    assert_eq!(u64_field(&caps, "protocol_version"), 7);
+    let limits = caps.field("limits").expect("limits object");
+    assert!(
+        matches!(limits.field("max_windows"), Some(JsonValue::U64(_))),
+        "bounded safe limits remain JSON numbers: {limits:?}"
+    );
+    let workspace = sess.control_cmd(&ControlCommand::Inspect {
+        target: InspectTarget::Workspace,
+    });
+    for key in [
+        "authority_state_generation",
+        "layout_generation",
+        "presentation_seq",
+    ] {
+        let value = workspace
+            .field(key)
+            .unwrap_or_else(|| panic!("missing {key}"));
+        let text = value
+            .as_str()
+            .unwrap_or_else(|| panic!("{key} must be a canonical decimal string: {value:?}"));
+        assert_eq!(value.as_u64(), Some(u64_field(&workspace, key)));
+        assert!(!text.starts_with('0') || text == "0");
+    }
+    let scene = sess.control_cmd(&ControlCommand::Inspect {
+        target: InspectTarget::Scene,
+    });
+    for key in ["scene_generation", "scene_acked_generation"] {
+        let value = scene.field(key).unwrap_or_else(|| panic!("missing {key}"));
+        assert!(
+            value.as_str().is_some(),
+            "{key} must be a decimal string: {value:?}"
+        );
+        assert_eq!(value.as_u64(), Some(u64_field(&scene, key)));
+    }
     sess.quit();
 }

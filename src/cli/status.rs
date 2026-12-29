@@ -9,7 +9,7 @@
 
 use std::collections::BTreeMap;
 
-use pikes::core::control::push_json_string;
+use pikes::core::control::{push_json_string, push_json_u64};
 
 use super::style::{display_text, Style};
 
@@ -335,7 +335,7 @@ fn push_json_text(out: &mut String, key: &str, value: Option<&str>) {
 fn push_json_num(out: &mut String, key: &str, value: Option<u64>) {
     push_json_key(out, key);
     match value {
-        Some(number) => out.push_str(&number.to_string()),
+        Some(number) => push_json_u64(out, key, number),
         None => out.push_str("null"),
     }
 }
@@ -506,6 +506,26 @@ mod tests {
             ("scene_generation", "9"),
             ("scene_acked_generation", "8"),
         ])
+    }
+
+    #[test]
+    fn json_output_keeps_large_generations_and_ids_lossless() {
+        let mut map = full_status();
+        map.insert("epoch".to_string(), u64::MAX.to_string());
+        map.insert(
+            "layout_generation".to_string(),
+            (9_007_199_254_740_991u64 + 1).to_string(),
+        );
+        let report = StatusReport::from_status(&map);
+        let line = render_json(&report);
+        let value = parse_json(line.trim_end(), 64 * 1024).expect("valid status JSON");
+        let epoch = value.field("worker_epoch").expect("worker_epoch");
+        assert_eq!(epoch.as_str(), Some("18446744073709551615"));
+        assert_eq!(epoch.as_u64(), Some(u64::MAX));
+        let layout = value.field("layout_generation").expect("layout_generation");
+        assert_eq!(layout.as_str(), Some("9007199254740992"));
+        assert_eq!(layout.as_u64(), Some(9_007_199_254_740_992));
+        assert!(matches!(value.field("workspace"), Some(JsonValue::U64(1))));
     }
 
     #[test]

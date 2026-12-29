@@ -2435,7 +2435,7 @@ fn run_primitive_input(range: Range<u64>, deadline: &Deadline, court: &mut Primi
                     let (_, reply) = input_raw_json(
                         &sess,
                         &format!(
-                            r#"{{"protocol_version":6,"op":"input","window_id":0,"expected_session_id":"{session}","action":{{"action":"pointer_move","x":1,"y":1}}}}"#
+                            r#"{{"protocol_version":7,"op":"input","window_id":0,"expected_session_id":"{session}","action":{{"action":"pointer_move","x":1,"y":1}}}}"#
                         ),
                     );
                     assert_input_error(&reply, "invalid_target");
@@ -2491,7 +2491,7 @@ fn run_primitive_input(range: Range<u64>, deadline: &Deadline, court: &mut Primi
                     let (_, reply) = input_raw_json(
                         &sess,
                         &format!(
-                            r#"{{"protocol_version":6,"op":"input","window_id":{target_id},"expected_session_id":"{session}","action":{{"action":"bogus"}}}}"#
+                            r#"{{"protocol_version":7,"op":"input","window_id":{target_id},"expected_session_id":"{session}","action":{{"action":"bogus"}}}}"#
                         ),
                     );
                     assert_input_error(&reply, "invalid_action");
@@ -2502,7 +2502,7 @@ fn run_primitive_input(range: Range<u64>, deadline: &Deadline, court: &mut Primi
                     let (_, reply) = input_raw_json(
                         &sess,
                         &format!(
-                            r#"{{"protocol_version":6,"op":"input","window_id":{target_id},"action":{{"action":"pointer_move","x":1,"y":1}}}}"#
+                            r#"{{"protocol_version":7,"op":"input","window_id":{target_id},"action":{{"action":"pointer_move","x":1,"y":1}}}}"#
                         ),
                     );
                     assert_input_error(&reply, "invalid_request");
@@ -2970,7 +2970,7 @@ fn run_primitive_capture(range: Range<u64>, deadline: &Deadline, court: &mut Pri
                 3 => {
                     let r = capture_raw(
                         &sess.runtime_dir,
-                        r#"{"protocol_version":6,"op":"capture","window_id":0}"#,
+                        r#"{"protocol_version":7,"op":"capture","window_id":0}"#,
                     );
                     assert_capture_error(&r, "invalid_target");
                     counts.capture_rejects_invalid_target += 1;
@@ -2979,7 +2979,7 @@ fn run_primitive_capture(range: Range<u64>, deadline: &Deadline, court: &mut Pri
                     let r = capture_raw(
                         &sess.runtime_dir,
                         &format!(
-                            r#"{{"protocol_version":6,"op":"capture","window_id":{window_id},"unexpected":1}}"#
+                            r#"{{"protocol_version":7,"op":"capture","window_id":{window_id},"unexpected":1}}}}"#
                         ),
                     );
                     assert_capture_error(&r, "invalid_request");

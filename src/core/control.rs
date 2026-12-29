@@ -21,7 +21,37 @@ use super::{SurfaceKey, MAX_SURFACE_DIM};
 /// Canonical protocol identifier.
 pub const CONTROL_PROTOCOL: &str = "pikes-control";
 /// Version of the request/response protocol and action schema.
-pub const CONTROL_PROTOCOL_VERSION: u32 = 6;
+pub const CONTROL_PROTOCOL_VERSION: u32 = 7;
+/// Largest integer that is exactly representable as an IEEE-754 double (and
+/// therefore as a JavaScript `Number`). Protocol integers outside
+/// `[-(MAX_SAFE_JSON_INTEGER), MAX_SAFE_JSON_INTEGER]` are emitted as canonical
+/// decimal strings so JSON consumers never lose precision.
+pub const MAX_SAFE_JSON_INTEGER: u64 = 9_007_199_254_740_991;
+
+/// Fields whose 64-bit value is an identifier, generation, epoch, transaction,
+/// sequence cursor, timestamp or opaque event payload. These are always emitted
+/// as canonical decimal strings regardless of magnitude.
+const LOSSLESS_U64_TOKEN_FIELDS: &str = concat!(
+    "window_id moved_window_id snapshot_id generation recovery_last_event_gen ",
+    "bindings_generation lock_required_generation layer_generation content_generation ",
+    "geometry_generation hierarchy_generation expected_hierarchy_generation ",
+    "current_hierarchy_generation authority_state_generation layout_generation ",
+    "scene_generation scene_acked_generation acked_scene_generation ",
+    "committed_authority_state_generation committed_layout_generation ",
+    "current_layout_generation expected_layout_generation predicted_layout_generation ",
+    "predicted_authority_state_generation predicted_scene_generation ",
+    "epoch worker_epoch output_epoch fallback_epoch recovery_last_event_epoch ",
+    "txn new_txn target_txn rolled_back_txn seq capture_seq input_seq journal_last_seq ",
+    "oldest_sequence newest_sequence since recovery_last_event_seq presentation_seq ",
+    "last_detect_us last_recover_us uptime_ms a b c d"
+);
+
+pub fn is_lossless_u64_token_field(name: &str) -> bool {
+    LOSSLESS_U64_TOKEN_FIELDS
+        .split_ascii_whitespace()
+        .any(|field| field == name)
+}
+
 /// Hard bound on one control request JSON line (fits the existing 512-byte
 /// control line buffer with the `control ` prefix and newline).
 pub const MAX_CONTROL_REQUEST_BYTES: usize = 400;
@@ -838,7 +868,7 @@ impl ControlCommand {
                 }
             },
             Self::Events { since } => {
-                let _ = write!(out, ",\"since\":{since}");
+                push_json_u64_member(&mut out, "since", *since);
             }
             Self::Validate {
                 action,
@@ -848,7 +878,7 @@ impl ControlCommand {
                 out.push_str(",\"action\":");
                 out.push_str(&action.render_json());
                 if let Some(expected) = expected_layout_generation {
-                    let _ = write!(out, ",\"expected_layout_generation\":{expected}");
+                    push_json_u64_member(&mut out, "expected_layout_generation", *expected);
                 }
                 if let Some(session) = expected_session_id {
                     out.push_str(",\"expected_session_id\":");
@@ -862,9 +892,10 @@ impl ControlCommand {
             } => {
                 out.push_str(",\"action\":");
                 out.push_str(&action.render_json());
-                let _ = write!(
-                    out,
-                    ",\"expected_layout_generation\":{expected_layout_generation}"
+                push_json_u64_member(
+                    &mut out,
+                    "expected_layout_generation",
+                    *expected_layout_generation,
                 );
                 out.push_str(",\"expected_session_id\":");
                 push_json_string(&mut out, expected_session_id);
@@ -874,9 +905,11 @@ impl ControlCommand {
                 expected_layout_generation,
                 expected_session_id,
             } => {
-                let _ = write!(
-                    out,
-                    ",\"txn\":{txn},\"expected_layout_generation\":{expected_layout_generation}"
+                push_json_u64_member(&mut out, "txn", *txn);
+                push_json_u64_member(
+                    &mut out,
+                    "expected_layout_generation",
+                    *expected_layout_generation,
                 );
                 out.push_str(",\"expected_session_id\":");
                 push_json_string(&mut out, expected_session_id);
@@ -887,12 +920,12 @@ impl ControlCommand {
                 expected_hierarchy_generation,
                 expected_session_id,
             } => {
-                let _ = write!(out, ",\"window_id\":{window_id}");
+                push_json_u64_member(&mut out, "window_id", *window_id);
                 if let Some(expected) = expected_layout_generation {
-                    let _ = write!(out, ",\"expected_layout_generation\":{expected}");
+                    push_json_u64_member(&mut out, "expected_layout_generation", *expected);
                 }
                 if let Some(expected) = expected_hierarchy_generation {
-                    let _ = write!(out, ",\"expected_hierarchy_generation\":{expected}");
+                    push_json_u64_member(&mut out, "expected_hierarchy_generation", *expected);
                 }
                 if let Some(session) = expected_session_id {
                     out.push_str(",\"expected_session_id\":");
@@ -906,12 +939,12 @@ impl ControlCommand {
                 expected_session_id,
                 action,
             } => {
-                let _ = write!(out, ",\"window_id\":{window_id}");
+                push_json_u64_member(&mut out, "window_id", *window_id);
                 if let Some(expected) = expected_layout_generation {
-                    let _ = write!(out, ",\"expected_layout_generation\":{expected}");
+                    push_json_u64_member(&mut out, "expected_layout_generation", *expected);
                 }
                 if let Some(expected) = expected_hierarchy_generation {
-                    let _ = write!(out, ",\"expected_hierarchy_generation\":{expected}");
+                    push_json_u64_member(&mut out, "expected_hierarchy_generation", *expected);
                 }
                 out.push_str(",\"expected_session_id\":");
                 push_json_string(&mut out, expected_session_id);
@@ -1857,6 +1890,24 @@ pub fn push_json_string(out: &mut String, value: &str) {
     out.push('"');
 }
 
+/// Append one lossless 64-bit integer JSON value (no key or separator).
+pub fn push_json_u64(out: &mut String, name: &str, value: u64) {
+    if is_lossless_u64_token_field(name) || value > MAX_SAFE_JSON_INTEGER {
+        let _ = write!(out, "\"{value}\"");
+    } else {
+        let _ = write!(out, "{value}");
+    }
+}
+
+/// Append `"name":value` where token fields are always quoted decimal strings
+/// and other 64-bit integers are quoted only when outside safe-number range.
+fn push_json_u64_member(out: &mut String, name: &str, value: u64) {
+    out.push(',');
+    push_json_string(out, name);
+    out.push(':');
+    push_json_u64(out, name, value);
+}
+
 fn valid_label(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= 128
@@ -1928,14 +1979,18 @@ impl SchemaBuilder {
 
     pub fn u64(&mut self, name: &str, value: u64) -> &mut Self {
         if self.begin(name, "u64") {
-            let _ = write!(self.out, "{value}");
+            push_json_u64(&mut self.out, name, value);
         }
         self
     }
 
     pub fn i64(&mut self, name: &str, value: i64) -> &mut Self {
         if self.begin(name, "i64") {
-            let _ = write!(self.out, "{value}");
+            if value.unsigned_abs() > MAX_SAFE_JSON_INTEGER {
+                let _ = write!(self.out, "\"{value}\"");
+            } else {
+                let _ = write!(self.out, "{value}");
+            }
         }
         self
     }
@@ -2089,7 +2144,7 @@ pub fn render_error_json(
     }
     b.finish().unwrap_or_else(|_| {
         format!(
-            "{{\"ok\":false,\"protocol\":\"{CONTROL_PROTOCOL}\",\"protocol_version\":{CONTROL_PROTOCOL_VERSION},\"op\":\"unknown\",\"error\":\"internal_error\",\"authority_session_id\":\"{session_id}\",\"authority_state_generation\":{generation},\"layout_generation\":{layout_generation},\"presentation_seq\":{presentation_seq}}}"
+            "{{\"ok\":false,\"protocol\":\"{CONTROL_PROTOCOL}\",\"protocol_version\":{CONTROL_PROTOCOL_VERSION},\"op\":\"unknown\",\"error\":\"internal_error\",\"authority_session_id\":\"{session_id}\",\"authority_state_generation\":\"{generation}\",\"layout_generation\":\"{layout_generation}\",\"presentation_seq\":\"{presentation_seq}\"}}"
         )
     })
 }
@@ -2126,6 +2181,7 @@ impl JsonValue {
     pub fn as_u64(&self) -> Option<u64> {
         match self {
             JsonValue::U64(value) => Some(*value),
+            JsonValue::Str(text) => parse_canonical_u64_str(text),
             _ => None,
         }
     }
@@ -2134,6 +2190,7 @@ impl JsonValue {
         match self {
             JsonValue::I64(value) => Some(*value),
             JsonValue::U64(value) => i64::try_from(*value).ok(),
+            JsonValue::Str(text) => parse_canonical_i64_str(text),
             _ => None,
         }
     }
@@ -2164,6 +2221,41 @@ impl JsonValue {
             JsonValue::Object(entries) => Some(entries),
             _ => None,
         }
+    }
+}
+
+/// Parse only canonical unsigned decimal strings (`0` or `[1-9][0-9]*`).
+fn parse_canonical_u64_str(text: &str) -> Option<u64> {
+    if text.is_empty() || text.len() > 20 {
+        return None;
+    }
+    if text != "0" && (text.starts_with('0') || !text.bytes().all(|b| b.is_ascii_digit())) {
+        return None;
+    }
+    if text == "0" {
+        return Some(0);
+    }
+    text.parse::<u64>().ok()
+}
+
+/// Parse only canonical signed decimal strings (`-` optionally followed by a
+/// canonical unsigned decimal, rejecting `-0`).
+fn parse_canonical_i64_str(text: &str) -> Option<i64> {
+    let Some(rest) = text.strip_prefix('-') else {
+        let magnitude = parse_canonical_u64_str(text)?;
+        return i64::try_from(magnitude).ok();
+    };
+    if rest == "0" {
+        return None;
+    }
+    let magnitude = parse_canonical_u64_str(rest)?;
+    if magnitude > (i64::MAX as u64).checked_add(1)? {
+        return None;
+    }
+    if magnitude == (i64::MAX as u64) + 1 {
+        Some(i64::MIN)
+    } else {
+        Some(-(magnitude as i64))
     }
 }
 
@@ -3715,7 +3807,7 @@ mod tests {
                 .code,
             ControlErrorCode::InvalidAction
         );
-        let missing_session = r#"{"protocol_version":6,"op":"input","window_id":9,"action":{"action":"key","keycode":30}}"#;
+        let missing_session = r#"{"protocol_version":7,"op":"input","window_id":9,"action":{"action":"key","keycode":30}}"#;
         assert_eq!(
             parse_request_json(missing_session).unwrap_err().code,
             ControlErrorCode::InvalidRequest
@@ -3830,14 +3922,119 @@ mod tests {
         .is_err());
         assert!(validate_response_envelope(r#"{"ok":true,"protocol":"pikes-control"}"#).is_err());
         let huge = format!(
-            "{{\"ok\":true,\"protocol\":\"pikes-control\",\"protocol_version\":6,\"x\":\"{}\"}}",
+            "{{\"ok\":true,\"protocol\":\"pikes-control\",\"protocol_version\":7,\"x\":\"{}\"}}",
             "a".repeat(MAX_CONTROL_RESPONSE_BYTES)
         );
         assert!(validate_response_envelope(&huge).is_err());
         assert!(validate_response_envelope(
-            r#"{"ok":true,"protocol":"pikes-control","protocol_version":6,"extra":[1,2,3]}"#
+            r#"{"ok":true,"protocol":"pikes-control","protocol_version":7,"extra":[1,2,3]}"#
         )
         .is_ok());
+    }
+
+    #[test]
+    fn lossless_json_64bit_integers_round_trip_at_maximum_values() {
+        // Token fields (identifiers, generations, epochs, transactions, sequence
+        // cursors, timestamps and opaque event payloads) are always canonical
+        // decimal strings, even when the value is small.
+        let mut b = SchemaBuilder::new(&ACTION_SCHEMA);
+        b.label("action", "layout.move_window");
+        b.u64("window_id", u64::MAX);
+        b.u64("target_workspace", u64::MAX);
+        let action = b.finish().expect("max action json");
+        assert!(
+            action.contains("\"window_id\":\"18446744073709551615\""),
+            "{action}"
+        );
+        assert!(
+            action.contains("\"target_workspace\":\"18446744073709551615\""),
+            "{action}"
+        );
+        let parsed = parse_json(&action, MAX_CONTROL_REQUEST_BYTES).expect("parse action");
+        assert_eq!(
+            parsed.field("window_id").and_then(JsonValue::as_u64),
+            Some(u64::MAX)
+        );
+        assert_eq!(
+            parsed.field("target_workspace").and_then(JsonValue::as_u64),
+            Some(u64::MAX)
+        );
+
+        // Non-token integers stay JSON numbers inside the IEEE-754 safe range
+        // and become canonical decimal strings outside it, so a JavaScript
+        // Number consumer never sees an inexact numeric literal.
+        let mut r = SchemaBuilder::new(&RECT_SCHEMA);
+        r.i64("x", 12);
+        r.i64("y", -i64::MAX);
+        r.u64("width", 80);
+        r.u64("height", MAX_SAFE_JSON_INTEGER + 1);
+        let rect = r.finish().expect("rect json");
+        assert!(rect.contains("\"x\":12,"), "{rect}");
+        assert!(rect.contains("\"y\":\"-9223372036854775807\""), "{rect}");
+        assert!(rect.contains("\"width\":80,"), "{rect}");
+        assert!(rect.contains("\"height\":\"9007199254740992\""), "{rect}");
+        let parsed = parse_json(&rect, 512).expect("parse rect");
+        assert_eq!(parsed.field("x").and_then(JsonValue::as_i64), Some(12));
+        assert_eq!(
+            parsed.field("y").and_then(JsonValue::as_i64),
+            Some(-i64::MAX)
+        );
+        assert_eq!(parsed.field("width").and_then(JsonValue::as_u64), Some(80));
+        assert_eq!(
+            parsed.field("height").and_then(JsonValue::as_u64),
+            Some(MAX_SAFE_JSON_INTEGER + 1)
+        );
+
+        // Signed extremes and the safe numeric boundary round-trip exactly.
+        let mut r = SchemaBuilder::new(&RECT_SCHEMA);
+        r.i64("x", i64::MIN);
+        r.i64("y", i64::MAX);
+        r.u64("width", MAX_SAFE_JSON_INTEGER);
+        r.u64("height", 0);
+        let rect = r.finish().expect("i64 extremes");
+        assert!(rect.contains("\"x\":\"-9223372036854775808\""), "{rect}");
+        assert!(rect.contains("\"y\":\"9223372036854775807\""), "{rect}");
+        assert!(
+            rect.contains(&format!("\"width\":{MAX_SAFE_JSON_INTEGER},")),
+            "{rect}"
+        );
+        assert!(rect.contains("\"height\":0}"), "{rect}");
+        let parsed = parse_json(&rect, 512).expect("parse extremes");
+        assert_eq!(
+            parsed.field("x").and_then(JsonValue::as_i64),
+            Some(i64::MIN)
+        );
+        assert_eq!(
+            parsed.field("y").and_then(JsonValue::as_i64),
+            Some(i64::MAX)
+        );
+        assert_eq!(
+            parsed.field("width").and_then(JsonValue::as_u64),
+            Some(MAX_SAFE_JSON_INTEGER)
+        );
+
+        // Only canonical decimal strings parse back; hostile spellings reject.
+        let hostile = parse_json(
+            r#"{"a":"01","b":"+1","c":"-0","d":"-9223372036854775808"}"#,
+            128,
+        )
+        .expect("parse hostile");
+        assert!(hostile.field("a").and_then(JsonValue::as_u64).is_none());
+        assert!(hostile.field("b").and_then(JsonValue::as_u64).is_none());
+        assert!(hostile.field("c").and_then(JsonValue::as_i64).is_none());
+        assert_eq!(
+            hostile.field("d").and_then(JsonValue::as_i64),
+            Some(i64::MIN)
+        );
+
+        // JS `Number` (IEEE-754 double) is exact through MAX_SAFE_JSON_INTEGER
+        // and cannot distinguish the next integers; that is why they are
+        // strings. Pinned-image runtime checks are recorded separately.
+        assert_eq!(MAX_SAFE_JSON_INTEGER as f64, 9_007_199_254_740_991.0);
+        assert_eq!(
+            (MAX_SAFE_JSON_INTEGER + 1) as f64,
+            (MAX_SAFE_JSON_INTEGER + 2) as f64
+        );
     }
 
     #[test]
