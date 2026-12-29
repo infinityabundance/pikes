@@ -10053,3 +10053,39 @@ accelerated paths.
   env/XDG values, loses explicit/env precedence, applies discovery checks to
   explicit paths, breaks `capabilities` local mode or `diagnose --schema`, or
   exceeds any budget/footprint ceiling.
+
+## 70. Capture results withdrawn at lock engagement (D164)
+
+- **Invariant.** Once lock engagement takes effect (`Engaging`, takeover
+  engagement or `Lost`), no capture result admitted before it may be released:
+  a completed worker result already queued in `capture_done` or already
+  prepared on a waiting control connection must be withdrawn, including when
+  its descriptor was not yet sent. Withdrawn results become explicit
+  `capture_unavailable` with freshness `unavailable` and never deliver pixels,
+  a descriptor, `fresh_worker` or `image_hash`, including after unlock.
+- **Implementation.** `capture_fail_on_lock` runs at `begin_session_lock`,
+  `begin_takeover_lock` and `handle_lock_owner_lost`. It fails pending captures,
+  scrubs completed successes in `capture_done` (drops fd, replaces response),
+  scrubs prepared unsent capture responses on control connections
+  (`responded && response_fd.is_some() && !fd_sent`), and journals exactly one
+  `unavailable` outcome with the window dimensions. Success journaling is
+  withheld until actual release (`CaptureDone.pending_journal` ->
+  `ControlConnection.capture_pending_journal`); only a delivered response with
+  `fd_sent` records `fresh_worker`, otherwise `unavailable`.
+  `deliver_capture_result` re-checks `core.lock_active()` and `lock_phase` as
+  defense in depth. Existing capture success/error wire schema and protocol
+  version 6 are unchanged.
+- **Deterministic tests.** `src/session/capture.rs`:
+  `lock_transition_withdraws_completed_capture_before_delivery`,
+  `lock_transition_scrubs_prepared_capture_response_before_fd_send`,
+  `locked_service_control_refuses_capture_done_without_prior_scrub`. Each
+  receives on a real socketpair and asserts zero SCM_RIGHTS descriptors, error
+  `capture_unavailable`, freshness `unavailable`, no `fresh_worker`/`image_hash`,
+  and journal outcome `unavailable`. Existing
+  `capture_pending_lock_engagement_fails_closed_without_pixels` remains green.
+- **Evidence (fresh):** `test-1798517747` 571 passed/0 failed/46 ignored;
+  `capture-court-1798517663` PASS; `lock-court-1798517872` 4/0 PASS;
+  `budget-1798517790` PASS; `footprint-1798517845` `budget_verdict=yes`;
+  authority production 41,942/42,500 SLOC; `src/session/mod.rs` raw
+  6,811/6,830; stripped 4,227,920/4,300,000 B; deployment 5,360,016/
+  5,430,000 B. See `docs/decisions.md` D164 and `docs/evidence.md` D164.

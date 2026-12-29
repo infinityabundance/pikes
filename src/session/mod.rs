@@ -204,6 +204,9 @@ struct ControlConnection {
     response_fd: Option<OwnedFd>,
     fd_sent: bool,
     capture: Option<u64>,
+    /// Withheld success journal metadata for a prepared capture response; the
+    /// success record is emitted only once the response/descriptor is released.
+    capture_pending_journal: Option<(u64, u32, u32)>,
     responded: bool,
     accepted_at: Instant,
     deadline: Instant,
@@ -221,6 +224,7 @@ impl ControlConnection {
             response_fd: None,
             fd_sent: false,
             capture: None,
+            capture_pending_journal: None,
             responded: false,
             accepted_at: now,
             deadline: Self::deadline_after(now, now),
@@ -3632,7 +3636,7 @@ impl SessionState {
         self.lock_surface_records.clear();
         self.pre_lock_wm_focus = self.wm.focused();
         self.cancel_pending_target_for_lock();
-        self.capture_fail_pending();
+        self.capture_fail_on_lock();
         let _ = self.dismiss_all_popups();
         // Immediately suppress ordinary input routing and emit leave events.
         self.set_lock_input_active(true);
@@ -4044,7 +4048,7 @@ impl SessionState {
         self.lock_owner = Some(lock.clone());
         self.lock_required_generation = 0;
         self.lock_retain_on_loss = false;
-        self.capture_fail_pending();
+        self.capture_fail_on_lock();
         // Input isolation was already active in Lost; keep it active.
         self.set_lock_input_active(true);
         let blank = self.ensure_secure_blank_layer();
@@ -4100,7 +4104,7 @@ impl SessionState {
         self.lock_phase = SessionLockPhase::Lost;
         self.input.clear_serial_grants();
         self.selection_cancel_for_lock();
-        self.capture_fail_pending();
+        self.capture_fail_on_lock();
         self.lock_retain_on_loss = retain;
         self.lock_lost_owner_connection = Some(connection);
         self.lock_takeover_challenges.clear();
@@ -5461,17 +5465,7 @@ impl SessionState {
             }
             if !conn.responded {
                 if let Some(capture_id) = conn.capture {
-                    if let Some(done) = self.capture_done.remove(&capture_id) {
-                        conn.capture = None;
-                        conn.response_fd = done.fd;
-                        conn.response = if done.response.len() > MAX_CONTROL_RESPONSE_BYTES {
-                            conn.response_fd = None;
-                            b"err response too large\n".to_vec()
-                        } else {
-                            done.response.into_bytes()
-                        };
-                        conn.responded = true;
-                    }
+                    self.deliver_capture_result(&mut conn, capture_id);
                 }
             }
             if !done && conn.responded && write_budget > 0 {
@@ -5481,6 +5475,7 @@ impl SessionState {
                 if let Some(capture_id) = conn.capture.take() {
                     self.capture_abort(capture_id);
                 }
+                self.finish_capture_delivery_journal(&mut conn);
             } else {
                 keep.push(conn);
             }
@@ -6332,7 +6327,7 @@ mod tests {
         assert_eq!(retired_and_queued, BTreeSet::from([3]));
     }
 
-    fn test_session_arena() -> (SessionState, Display<SessionState>, PathBuf) {
+    pub(super) fn test_session_arena() -> (SessionState, Display<SessionState>, PathBuf) {
         let runtime_dir = std::env::temp_dir().join(format!(
             "pikes-unit-{}-{}",
             std::process::id(),

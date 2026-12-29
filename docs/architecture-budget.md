@@ -2181,3 +2181,25 @@ D56/D58/D59/D61/D62/D63/D64/D65/D66/D67/D68/D73/D82/D83/D84/D85/D86/D87/D88/D89/
   toolkit/browser/accelerated/device-loss/authority-crash/diagnostic claim;
   D158/D159 new boundaries remain default-test evidence rather than new
   campaign schedule branches.
+
+### D164 measured addition (capture results withdrawn at lock engagement)
+
+- **Scope:** production change in `src/session/capture.rs` and
+  `src/session/mod.rs` (lock-transition scrub of completed/prepared captures,
+  delivery lock re-check, deferred success journal) plus deterministic ordering
+  unit tests in `src/session/capture.rs`. No protocol/schema version change,
+  no dependency/image/manifest/lock change, no budget ceiling change.
+- **Fresh measurements (`budget-1798517790` PASS, `footprint-1798517845`
+  `budget_verdict=yes`):** authority production **41,942 / 42,500 SLOC** in
+  48 files; `src/session/mod.rs` **5,492 SLOC**, raw **6,811 / 6,830**;
+  renderer 1,936/1,980; authority unstripped 36,241,536 / 37,300,000 B;
+  stripped **4,227,920 / 4,300,000 B** (72,080 B headroom); deployment
+  stripped **5,360,016 / 5,430,000 B**; adapter unstripped/stripped
+  2,074,896/616,920 and 1,848,240/515,176 B; deps 64 normal/70 all/125 lock;
+  ready RSS baseline 4,624 / 6,144 KiB; idle CPU 0 ns / 0 ctx; all perf and
+  interference gates `ok=yes`.
+- **Non-claims:** bounded software-headless/synthetic-client lab only; no
+  physical GPU/DRM/seat/login/full-shell claim. Fresh `test-1798517747`
+  **571 passed / 0 failed / 46 ignored**; `capture-court-1798517663` PASS;
+  `lock-court-1798517872` 4/0 PASS. See `docs/decisions.md` D164 and
+  `docs/evidence.md` D164.

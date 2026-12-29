@@ -12273,3 +12273,33 @@ no host devices, no Python). Artifacts are fresh under `lab/artifacts/`.
   latencies include harness hold; campaign does not add new D158/D159 schedule
   branches (covered by dedicated default tests); D156 remains historical;
   diagnostic/model interface not exercised.
+
+### D164 evidence — capture results withdrawn at lock engagement
+
+- **Fresh D164 validation (bounded lab, serial, `./lab/run` only):**
+  `doctor-1798517387` PASS (4 GiB / zero swap / 2 CPUs / 256 PIDs, image pin);
+  `test-1798517747` **571 passed / 0 failed / 46 ignored**; `capture_window`
+  11/0 (includes `capture_pending_lock_engagement_fails_closed_without_pixels`);
+  `capture-court-1798517663` **PASS** (`protocol_version=6`,
+  `freshness=fresh_worker/unavailable`, `lock=engaging/locked/unlocked/lost_rejected`);
+  `lock-court-1798517872` **4/0 PASS** (real foot/waybar lock/unlock/restore,
+  worker recovery lock matrix, stale/duplicate/unlock transitions, two `ok`
+  artifacts); `budget-1798517790` **PASS**; `footprint-1798517845`
+  `budget_verdict=yes` (stripped authority 4,227,920/4,300,000 B, deployment
+  5,360,016/5,430,000 B, deps 64/70, ready RSS 4,624/6,144 KiB).
+- **Deterministic ordering coverage.** `src/session/capture.rs` unit tests:
+  `lock_transition_withdraws_completed_capture_before_delivery` (completed
+  success in `capture_done`; lock scrub; error-only delivery with 0 SCM_RIGHTS
+  fds; result stays withdrawn after unlock),
+  `lock_transition_scrubs_prepared_capture_response_before_fd_send` (response
+  prepared while unlocked, descriptor not yet sent; scrubbed to error before
+  transfer), `locked_service_control_refuses_capture_done_without_prior_scrub`
+  (defense-in-depth delivery re-check). All assert journal outcome
+  `unavailable` and no `fresh_worker`/`image_hash` on locked delivery.
+- **Budget / footprint (fresh).** Authority production 41,942/42,500 SLOC in
+  48 files; `src/session/mod.rs` 5,492 SLOC raw 6,811/6,830; renderer
+  1,936/1,980; deps 64 normal / 70 all / 125 lock; authority unstripped
+  36,241,536/37,300,000 B; stripped 4,227,920/4,300,000 B; deployment
+  stripped 5,360,016/5,430,000 B; adapter 2,074,896/616,920 and
+  1,848,240/515,176 B; ready RSS baseline 4,624/6,144 KiB; idle CPU 0 ns /
+  ctx 0. See `docs/decisions.md` D164 and `docs/contracts.md` §70.

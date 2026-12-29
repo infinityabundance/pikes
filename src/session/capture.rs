@@ -84,6 +84,10 @@ impl CaptureStartError {
 pub(super) struct CaptureDone {
     pub response: String,
     pub fd: Option<OwnedFd>,
+    /// Window/dimensions of a validated capture whose success journal record is
+    /// withheld until the result is actually released to the controller. Lock
+    /// engagement scrubs this so no stale success is recorded or delivered.
+    pub pending_journal: Option<(u64, u32, u32)>,
 }
 
 /// Validate, bound and canonicalize configured trusted agents/controllers.
@@ -295,7 +299,7 @@ impl SessionState {
         })
     }
 
-    fn capture_journal(
+    pub(super) fn capture_journal(
         &mut self,
         outcome: CaptureOutcome,
         window_id: u64,
@@ -320,6 +324,7 @@ impl SessionState {
                 None,
             ),
             fd: None,
+            pending_journal: None,
         }
     }
 
@@ -600,17 +605,14 @@ impl SessionState {
             return;
         }
         let response = self.capture_success_json(&pending, capture_id, hash, byte_len);
-        self.capture_journal(
-            CaptureOutcome::FreshWorker,
-            pending.window_id,
-            width,
-            height,
-        );
+        let window_id = pending.window_id;
+        let output_fd = pending.output_fd;
         self.capture_done.insert(
             capture_id,
             CaptureDone {
                 response,
-                fd: Some(pending.output_fd),
+                fd: Some(output_fd),
+                pending_journal: Some((window_id, width, height)),
             },
         );
     }
@@ -644,6 +646,97 @@ impl SessionState {
             self.capture_done.insert(capture_id, done);
         }
         self.flush_arena_retire();
+    }
+
+    /// Lock engagement fail-closed transition: in addition to failing pending
+    /// work, withdraw every completed capture whose result has not yet been
+    /// released. Once lock engagement takes effect, no capture result admitted
+    /// before it may be delivered, including an already-materialized success
+    /// response or prepared descriptor. Such results become explicit
+    /// `capture_unavailable` (freshness `unavailable`) without pixels and the
+    /// withheld success is never journaled.
+    pub(super) fn capture_fail_on_lock(&mut self) {
+        self.capture_fail_pending();
+        let locked_response = self.capture_error_json(
+            ControlErrorCode::CaptureUnavailable,
+            Some(CAPTURE_FRESHNESS_UNAVAILABLE),
+            None,
+            None,
+        );
+        let done = std::mem::take(&mut self.capture_done);
+        let mut kept = BTreeMap::new();
+        let mut scrubbed = Vec::new();
+        for (capture_id, mut entry) in done {
+            if entry.fd.is_some() || entry.pending_journal.is_some() {
+                if let Some(meta) = entry.pending_journal.take() {
+                    scrubbed.push(meta);
+                }
+                entry.fd = None;
+                entry.response = locked_response.clone();
+            }
+            kept.insert(capture_id, entry);
+        }
+        self.capture_done = kept;
+        let mut scrubbed_conns = Vec::new();
+        for conn in &mut self.control_pending {
+            if conn.responded && conn.response_fd.is_some() && !conn.fd_sent {
+                conn.response_fd = None;
+                conn.response = locked_response.as_bytes().to_vec();
+                conn.response_offset = 0;
+                if let Some(meta) = conn.capture_pending_journal.take() {
+                    scrubbed_conns.push(meta);
+                }
+            }
+        }
+        for (window_id, width, height) in scrubbed.into_iter().chain(scrubbed_conns) {
+            self.capture_journal(CaptureOutcome::Unavailable, window_id, width, height);
+        }
+    }
+
+    /// Move a finished capture result onto its waiting control connection.
+    /// Lock state is re-checked at delivery so no success/descriptor can be
+    /// released after lock engagement, even without a prior scrub.
+    pub(super) fn deliver_capture_result(&mut self, conn: &mut ControlConnection, capture_id: u64) {
+        let Some(mut done) = self.capture_done.remove(&capture_id) else {
+            return;
+        };
+        conn.capture = None;
+        let locked = self.core.lock_active() || self.lock_phase != SessionLockPhase::Unlocked;
+        if locked && (done.fd.is_some() || done.pending_journal.is_some()) {
+            if let Some((window_id, width, height)) = done.pending_journal.take() {
+                self.capture_journal(CaptureOutcome::Unavailable, window_id, width, height);
+            }
+            done.fd = None;
+            done.response = self.capture_error_json(
+                ControlErrorCode::CaptureUnavailable,
+                Some(CAPTURE_FRESHNESS_UNAVAILABLE),
+                None,
+                None,
+            );
+        }
+        conn.response_fd = done.fd;
+        conn.capture_pending_journal = done.pending_journal;
+        conn.response = if done.response.len() > super::MAX_CONTROL_RESPONSE_BYTES {
+            conn.response_fd = None;
+            conn.capture_pending_journal = None;
+            b"err response too large\n".to_vec()
+        } else {
+            done.response.into_bytes()
+        };
+        conn.responded = true;
+    }
+
+    /// Emit the withheld success journal record only once the response and its
+    /// descriptor were actually released (or record unavailable on failure).
+    pub(super) fn finish_capture_delivery_journal(&mut self, conn: &mut ControlConnection) {
+        if let Some((window_id, width, height)) = conn.capture_pending_journal.take() {
+            let outcome = if conn.fd_sent {
+                CaptureOutcome::FreshWorker
+            } else {
+                CaptureOutcome::Unavailable
+            };
+            self.capture_journal(outcome, window_id, width, height);
+        }
     }
 
     pub(super) fn capture_expire(&mut self, now: Instant) {
@@ -773,5 +866,173 @@ mod tests {
             pending_capture_payload_bytes([(1920, 1080), (u32::MAX, u32::MAX)].into_iter()),
             usize::MAX
         );
+    }
+
+    fn recv_control_response_with_fds(stream: &UnixStream) -> (String, usize) {
+        use rustix::net::{recvmsg, RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags};
+        use std::io::IoSliceMut;
+        use std::mem::MaybeUninit;
+        let mut out = String::new();
+        let mut fds = 0usize;
+        let mut buf = [0u8; 2048];
+        loop {
+            let mut cmsg_space = [MaybeUninit::<u8>::uninit(); rustix::cmsg_space!(ScmRights(4))];
+            let mut ctrl = RecvAncillaryBuffer::new(&mut cmsg_space);
+            let mut iov = [IoSliceMut::new(&mut buf)];
+            let result = match recvmsg(stream.as_fd(), &mut iov, &mut ctrl, RecvFlags::CMSG_CLOEXEC)
+            {
+                Ok(result) => result,
+                Err(rustix::io::Errno::INTR) => continue,
+                Err(e) => panic!("test recvmsg: {e}"),
+            };
+            for ancillary in ctrl.drain() {
+                if let RecvAncillaryMessage::ScmRights(iter) = ancillary {
+                    fds += iter.count();
+                }
+            }
+            if result.bytes == 0 {
+                break;
+            }
+            out.push_str(&String::from_utf8_lossy(&buf[..result.bytes]));
+        }
+        (out, fds)
+    }
+
+    fn unit_control_pair(now: Instant) -> (ControlConnection, UnixStream) {
+        let (server, peer) = UnixStream::pair().expect("control pair");
+        server.set_nonblocking(true).expect("nonblocking control");
+        (ControlConnection::new(server, None, now), peer)
+    }
+
+    fn capture_journal_unavailable(state: &SessionState, window_id: u64) -> bool {
+        state.journal.iter().any(|record| {
+            record.kind == crate::core::journal::JournalKind::Capture
+                && record.a == crate::core::journal::CaptureOutcome::Unavailable as u64
+                && record.b == window_id
+        })
+    }
+
+    #[test]
+    fn lock_transition_withdraws_completed_capture_before_delivery() {
+        let (mut state, display, runtime_dir) = crate::session::tests::test_session_arena();
+        let now = Instant::now();
+        let (mut conn, peer) = unit_control_pair(now);
+        let fd = memfd_create("pikes-test-capture", MemfdFlags::CLOEXEC).expect("memfd");
+        state.capture_done.insert(
+            42,
+            CaptureDone {
+                response: "{\"ok\":true,\"op\":\"capture\",\"freshness\":\"fresh_worker\"}"
+                    .to_string(),
+                fd: Some(fd),
+                pending_journal: Some((7, 80, 60)),
+            },
+        );
+        conn.capture = Some(42);
+        state.control_pending.push(conn);
+        state.lock_phase = SessionLockPhase::Engaging;
+
+        // Deterministic ordering: the worker completed a capture successfully,
+        // then lock engagement took effect before the control response was
+        // serviced. The completed result must be withdrawn without pixels.
+        state.capture_fail_on_lock();
+        let scrubbed = state.capture_done.get(&42).expect("scrubbed entry");
+        assert!(scrubbed.fd.is_none(), "no descriptor may survive lock");
+        assert!(scrubbed.pending_journal.is_none());
+        assert!(scrubbed.response.contains("\"capture_unavailable\""));
+        assert!(scrubbed.response.contains("\"freshness\":\"unavailable\""));
+        assert!(!scrubbed.response.contains("fresh_worker"));
+        assert!(capture_journal_unavailable(&state, 7));
+
+        // Withdrawing is permanent: even if the lock is released before the
+        // pending control connection is serviced, the pre-lock result must not
+        // resurrect as a success.
+        state.lock_phase = SessionLockPhase::Unlocked;
+        state.service_control(now);
+        let (text, fds) = recv_control_response_with_fds(&peer);
+        assert_eq!(fds, 0, "locked capture must not release a descriptor");
+        assert!(text.contains("\"error\":\"capture_unavailable\""), "{text}");
+        assert!(text.contains("\"freshness\":\"unavailable\""), "{text}");
+        assert!(!text.contains("image_hash"));
+        assert!(state.capture_done.is_empty());
+        assert!(state.control_pending.is_empty());
+
+        drop(state);
+        drop(peer);
+        drop(display);
+        let _ = std::fs::remove_dir_all(&runtime_dir);
+    }
+
+    #[test]
+    fn lock_transition_scrubs_prepared_capture_response_before_fd_send() {
+        let (mut state, display, runtime_dir) = crate::session::tests::test_session_arena();
+        let now = Instant::now();
+        let (mut conn, peer) = unit_control_pair(now);
+        let fd = memfd_create("pikes-test-capture-prepared", MemfdFlags::CLOEXEC).expect("memfd");
+        conn.response = b"{\"ok\":true,\"op\":\"capture\",\"freshness\":\"fresh_worker\"}".to_vec();
+        conn.response_fd = Some(fd);
+        conn.capture_pending_journal = Some((9, 40, 30));
+        conn.responded = true;
+        state.control_pending.push(conn);
+        state.lock_phase = SessionLockPhase::Engaging;
+
+        // The response was prepared while unlocked but its descriptor was not
+        // yet sent (write-budget/deferred ordering). Lock engagement must
+        // replace it with an error before any descriptor transfer.
+        state.capture_fail_on_lock();
+        let prepared = &state.control_pending[0];
+        assert!(prepared.response_fd.is_none());
+        assert!(prepared.capture_pending_journal.is_none());
+        assert!(prepared.response.starts_with(b"{\"ok\":false"));
+        assert_eq!(prepared.response_offset, 0);
+        assert!(capture_journal_unavailable(&state, 9));
+
+        state.service_control(now);
+        let (text, fds) = recv_control_response_with_fds(&peer);
+        assert_eq!(fds, 0, "no descriptor after lock");
+        assert!(text.contains("\"error\":\"capture_unavailable\""), "{text}");
+        assert!(!text.contains("fresh_worker"));
+        assert!(state.control_pending.is_empty());
+
+        drop(state);
+        drop(peer);
+        drop(display);
+        let _ = std::fs::remove_dir_all(&runtime_dir);
+    }
+
+    #[test]
+    fn locked_service_control_refuses_capture_done_without_prior_scrub() {
+        let (mut state, display, runtime_dir) = crate::session::tests::test_session_arena();
+        let now = Instant::now();
+        let (mut conn, peer) = unit_control_pair(now);
+        let fd = memfd_create("pikes-test-capture-late", MemfdFlags::CLOEXEC).expect("memfd");
+        state.capture_done.insert(
+            43,
+            CaptureDone {
+                response: "{\"ok\":true,\"op\":\"capture\",\"freshness\":\"fresh_worker\"}"
+                    .to_string(),
+                fd: Some(fd),
+                pending_journal: Some((11, 64, 32)),
+            },
+        );
+        conn.capture = Some(43);
+        state.control_pending.push(conn);
+        state.lock_phase = SessionLockPhase::Locked;
+
+        // Defense in depth: even if a success somehow survived to delivery,
+        // service_control re-checks lock state and refuses the descriptor.
+        state.service_control(now);
+        let (text, fds) = recv_control_response_with_fds(&peer);
+        assert_eq!(fds, 0, "locked delivery must not attach a descriptor");
+        assert!(text.contains("\"error\":\"capture_unavailable\""), "{text}");
+        assert!(text.contains("\"freshness\":\"unavailable\""), "{text}");
+        assert!(!text.contains("fresh_worker"));
+        assert!(capture_journal_unavailable(&state, 11));
+        assert!(state.capture_done.is_empty());
+        assert!(state.control_pending.is_empty());
+
+        drop(state);
+        drop(peer);
+        drop(display);
+        let _ = std::fs::remove_dir_all(&runtime_dir);
     }
 }

@@ -11861,3 +11861,51 @@ integration or model is implemented.
   branch, any zero-invariant counter becomes nonzero, post-warmup FD/RSS growth
   becomes unbounded, or a shard fails/incompletes; or any cited D163 artifact
   does not match its receipt/report.
+
+## D164 — Capture results withdrawn at lock engagement (fail-closed ordering fix)
+
+- **Problem / root cause.** `capture_fail_pending` drained only in-flight
+  `capture_pending` entries. A completed worker capture validated before lock
+  engagement was already stored in `capture_done` with its image descriptor,
+  and could also already be prepared on a waiting `ControlConnection`
+  (`responded`, `response_fd` set, `fd_sent` false) when lock engagement began.
+  The existing pending-capture test only covered the still-pending case, so the
+  completed-result window could intermittently release a success response/fd
+  after `Engaging`/`Locked` was entered.
+- **Fix.** `capture_fail_on_lock` now runs at every lock engagement
+  (`begin_session_lock`, `begin_takeover_lock`, `handle_lock_owner_lost`): it
+  fails pending captures as before, scrubs completed successes in
+  `capture_done` (drops descriptor, replaces with explicit
+  `capture_unavailable`/freshness `unavailable`), and scrubs prepared but
+  unsent capture responses on control connections. Success journaling is
+  withheld until the response/fd is actually released
+  (`CaptureDone.pending_journal` -> `ControlConnection.capture_pending_journal`);
+  scrubbed entries journal exactly `unavailable`. Delivery (`deliver_capture_result`)
+  re-checks lock state as defense in depth, so even an unscrubbed success can
+  never release pixels while locked. Withdrawn results never resurrect after
+  unlock. No protocol version, schema, dependency or lock/input semantics change.
+- **Tests.** Three deterministic ordering unit tests in `src/session/capture.rs`
+  cover (1) completed success in `capture_done` followed by lock engagement
+  before control servicing, including permanence after unlock; (2) prepared
+  response/fd on a waiting connection before descriptor send; (3) delivery
+  re-check with `Locked` and no prior scrub. Each asserts no descriptor is
+  received (`recvmsg` ancillary count 0), error `capture_unavailable` with
+  freshness `unavailable`, no `fresh_worker`/`image_hash`, and journal outcome
+  `unavailable`. Existing `capture_pending_lock_engagement_fails_closed_without_pixels`
+  and the full `capture_window`/`capture_court` matrices remain green.
+- **Validation (fresh bounded serial `./lab/run` only):** `doctor-1798517387`
+  PASS; full `test-1798517747` **571 passed / 0 failed / 46 ignored**;
+  `capture_window` 11/0 and `capture_court` (`capture-court-1798517663`) PASS;
+  `lock-court-1798517872` 4/0 PASS; `budget-1798517790` PASS;
+  `footprint-1798517845` `budget_verdict=yes`.
+- **Budget / footprint.** Authority production **41,942 / 42,500 SLOC** in 48
+  files; `src/session/mod.rs` **5,492 SLOC**, raw **6,811 / 6,830**;
+  renderer 1,936/1,980; deps 64/70/125; authority unstripped 36,241,536 /
+  37,300,000 B; stripped **4,227,920 / 4,300,000 B**; deployment stripped
+  **5,360,016 / 5,430,000 B**; adapter unstripped/stripped 2,074,896/616,920
+  and 1,848,240/515,176 B; ready RSS baseline 4,624/6,144 KiB; idle CPU 0 ns /
+  ctx 0. No budget ceiling change.
+- **Reverse if:** any lock engagement path fails to run `capture_fail_on_lock`,
+  any delivered locked capture carries a descriptor or success, a withdrawn
+  result resurrects after unlock, a success journal record is emitted for an
+  undelivered result, or any cited artifact does not match its receipt.
