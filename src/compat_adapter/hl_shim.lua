@@ -366,8 +366,12 @@ local function classify_dispatch(dispatcher)
   if kind == "window.fullscreen" then
     local mode = type(arg) == "table" and arg.mode or nil
     local action = type(arg) == "table" and arg.action or nil
-    if (mode ~= nil and mode ~= "fullscreen") or (action ~= nil and action ~= "toggle") then
+    if (mode ~= nil and mode ~= "fullscreen" and mode ~= "maximized")
+        or (action ~= nil and action ~= "toggle") then
       return "unsupported", "window_fullscreen:" .. tostring(mode or action)
+    end
+    if mode == "maximized" then
+      return "native", "maximized"
     end
     return "native", "fullscreen"
   end

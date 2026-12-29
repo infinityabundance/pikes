@@ -85,6 +85,16 @@ use super::{SurfaceKey, MAX_LAYERS, OUTPUT_HEIGHT, OUTPUT_WIDTH};
 
 /// Fixed workspace count for the minimal M1.2 WM (ten workspaces).
 pub const WORKSPACE_COUNT: usize = 10;
+
+/// Window fullscreen state matching pinned Hyprland `eFullscreenMode` values.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(u8)]
+pub enum FullscreenMode {
+    #[default]
+    None = 0,
+    Maximized = 1,
+    Fullscreen = 2,
+}
 /// Deterministic floating-window cascade offset per floating index (pixels).
 pub const FLOATING_CASCADE: i32 = 16;
 
@@ -531,6 +541,7 @@ pub enum WmCommand {
     Close(Option<SurfaceKey>),
     ToggleFloat(Option<SurfaceKey>),
     ToggleFullscreen(Option<SurfaceKey>),
+    ToggleMaximized(Option<SurfaceKey>),
     ToggleSplit,
 }
 
@@ -621,7 +632,7 @@ fn digit_workspace(keycode: u32) -> Option<usize> {
 struct WindowMeta {
     workspace: usize,
     floating: bool,
-    fullscreen: bool,
+    fullscreen: FullscreenMode,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -778,9 +789,15 @@ impl Wm {
     }
 
     pub fn is_fullscreen(&self, surface: SurfaceKey) -> bool {
+        self.fullscreen_mode(surface) != FullscreenMode::None
+    }
+
+    /// Fullscreen state of a tracked window (`None`, `Maximized`, `Fullscreen`).
+    pub fn fullscreen_mode(&self, surface: SurfaceKey) -> FullscreenMode {
         self.windows
             .get(&surface)
-            .is_some_and(|meta| meta.fullscreen)
+            .map(|meta| meta.fullscreen)
+            .unwrap_or_default()
     }
 
     /// Stable order of windows on one workspace, bottom to top.
@@ -801,7 +818,7 @@ impl Wm {
                 let Some(meta) = self.windows.get(key) else {
                     continue;
                 };
-                let window_rank = if meta.fullscreen {
+                let window_rank = if meta.fullscreen != FullscreenMode::None {
                     2
                 } else if meta.floating {
                     1
@@ -872,8 +889,10 @@ impl Wm {
             let Some(meta) = self.windows.get(key) else {
                 continue;
             };
-            let rect = if meta.fullscreen {
+            let rect = if meta.fullscreen == FullscreenMode::Fullscreen {
                 output
+            } else if meta.fullscreen == FullscreenMode::Maximized {
+                work
             } else if meta.floating {
                 let rect = inset_rect(
                     floating_rect(area, floating_index),
@@ -1036,7 +1055,11 @@ impl Wm {
             if !Self::covers(other, rect) {
                 continue;
             }
-            if !self.windows.get(higher).is_some_and(|meta| meta.fullscreen) {
+            if !self
+                .windows
+                .get(higher)
+                .is_some_and(|meta| meta.fullscreen != FullscreenMode::None)
+            {
                 return None;
             }
             targets.push(*higher);
@@ -1047,11 +1070,11 @@ impl Wm {
         let mut trial = self.clone();
         for key in &targets {
             if let Some(meta) = trial.windows.get_mut(key) {
-                meta.fullscreen = false;
+                meta.fullscreen = FullscreenMode::None;
             }
         }
         if let Some(meta) = trial.windows.get_mut(&surface) {
-            meta.fullscreen = true;
+            meta.fullscreen = FullscreenMode::Fullscreen;
         }
         trial.note_layout_intent();
         trial
@@ -1080,7 +1103,11 @@ impl Wm {
             .iter()
             .copied()
             .filter(|key| {
-                *key != surface && self.windows.get(key).is_some_and(|meta| meta.fullscreen)
+                *key != surface
+                    && self
+                        .windows
+                        .get(key)
+                        .is_some_and(|meta| meta.fullscreen != FullscreenMode::None)
             })
             .collect();
         if targets.is_empty() {
@@ -1088,11 +1115,11 @@ impl Wm {
         }
         for key in targets {
             if let Some(meta) = self.windows.get_mut(&key) {
-                meta.fullscreen = false;
+                meta.fullscreen = FullscreenMode::None;
             }
         }
         if let Some(meta) = self.windows.get_mut(&surface) {
-            meta.fullscreen = true;
+            meta.fullscreen = FullscreenMode::Fullscreen;
         }
         self.invalidate_layout_cache();
         true
@@ -1115,11 +1142,11 @@ impl Wm {
         let targets = self.reveal_plan_in(surface, workspace, output, area)?;
         for key in targets {
             if let Some(meta) = self.windows.get_mut(&key) {
-                meta.fullscreen = false;
+                meta.fullscreen = FullscreenMode::None;
             }
         }
         if let Some(meta) = self.windows.get_mut(&surface) {
-            meta.fullscreen = true;
+            meta.fullscreen = FullscreenMode::Fullscreen;
         }
         self.invalidate_layout_cache();
         Some(true)
@@ -1316,7 +1343,7 @@ impl Wm {
             WindowMeta {
                 workspace,
                 floating: false,
-                fullscreen: false,
+                fullscreen: FullscreenMode::None,
             },
         );
         self.note_layout_intent();
@@ -1778,7 +1805,7 @@ impl Wm {
         let Some(meta) = self.windows.get(&surface).copied() else {
             return false;
         };
-        if meta.floating || meta.fullscreen {
+        if meta.floating || meta.fullscreen != FullscreenMode::None {
             return false;
         }
         let Some(ws) = self.workspaces.get_mut(meta.workspace) else {
@@ -1806,7 +1833,33 @@ impl Wm {
             let Some(meta) = self.windows.get_mut(&surface) else {
                 return false;
             };
-            meta.fullscreen = !meta.fullscreen;
+            meta.fullscreen = if meta.fullscreen == FullscreenMode::Fullscreen {
+                FullscreenMode::None
+            } else {
+                FullscreenMode::Fullscreen
+            };
+        }
+        self.note_layout_intent();
+        true
+    }
+
+    /// Toggle maximized state (pinned Omarchy `SUPER+ALT+F`, Hyprland
+    /// `fullscreen({ mode = "maximized" })`): fills the workspace work area
+    /// (usable area minus `gaps_out`), stacks and takes focus like fullscreen,
+    /// and restores the prior tiled/floating rect when toggled back.
+    pub fn toggle_maximized(&mut self, window: Option<SurfaceKey>) -> bool {
+        let Some(surface) = self.resolve_target(window) else {
+            return false;
+        };
+        {
+            let Some(meta) = self.windows.get_mut(&surface) else {
+                return false;
+            };
+            meta.fullscreen = if meta.fullscreen == FullscreenMode::Maximized {
+                FullscreenMode::None
+            } else {
+                FullscreenMode::Maximized
+            };
         }
         self.note_layout_intent();
         true
@@ -1992,6 +2045,7 @@ impl Wm {
                 outcome(self.toggle_floating_in(target, output, area))
             }
             WmCommand::ToggleFullscreen(target) => outcome(self.toggle_fullscreen(target)),
+            WmCommand::ToggleMaximized(target) => outcome(self.toggle_maximized(target)),
             WmCommand::ToggleSplit => outcome(self.toggle_split_in()),
         };
         if !matches!(result, CommandOutcome::Close(_))
@@ -2554,6 +2608,72 @@ mod tests {
         assert!(third.remove_window(key(3)));
         assert!(!third.is_floating(key(3)));
         assert_eq!(third.workspace_of(key(3)), None);
+    }
+
+    #[test]
+    fn toggle_maximized_fills_work_area_and_restores_tiled_state() {
+        let output = TileRect::new(0, 0, 320, 240);
+        let config = WmConfig {
+            gaps_in: 5,
+            gaps_out: 10,
+            border_size: 2,
+            active_border: 0x33ccff,
+            inactive_border: 0x595959,
+        };
+        let mut wm = Wm::new();
+        wm.set_config(config);
+        assert!(wm.map_window_in(key(1), output, output));
+        assert!(wm.map_window_in(key(2), output, output));
+        assert_eq!(wm.fullscreen_mode(key(2)), FullscreenMode::None);
+        let tiled = wm.clone();
+        let version = wm.layout_version();
+        assert!(wm
+            .apply_command_in(WmCommand::ToggleMaximized(None), output, output)
+            .changed());
+        assert_eq!(wm.layout_version(), version + 1);
+        assert_eq!(wm.fullscreen_mode(key(2)), FullscreenMode::Maximized);
+        assert!(wm.is_fullscreen(key(2)));
+        assert!(!wm.layout_equal(&tiled));
+        assert_eq!(wm.visible_windows(), vec![key(1), key(2)]);
+        assert_eq!(
+            wm.rect_for(key(2), output, output),
+            Some(TileRect::new(10, 10, 300, 220))
+        );
+        // Explicit usable area: maximized fills that work area (minus gaps).
+        let area = TileRect::new(0, 24, 320, 216);
+        assert_eq!(
+            wm.rect_for(key(2), output, area),
+            Some(TileRect::new(10, 34, 300, 196))
+        );
+        // Fullscreen still covers the full output; toggle back restores tiling.
+        assert!(wm
+            .apply_command_in(WmCommand::ToggleFullscreen(None), output, output)
+            .changed());
+        assert_eq!(wm.fullscreen_mode(key(2)), FullscreenMode::Fullscreen);
+        assert_eq!(
+            wm.rect_for(key(2), output, output),
+            Some(TileRect::new(0, 0, 320, 240))
+        );
+        assert!(wm
+            .apply_command_in(WmCommand::ToggleFullscreen(None), output, output)
+            .changed());
+        assert_eq!(wm.fullscreen_mode(key(2)), FullscreenMode::None);
+        assert!(wm
+            .apply_command_in(WmCommand::ToggleMaximized(None), output, output)
+            .changed());
+        assert!(wm
+            .apply_command_in(WmCommand::ToggleMaximized(None), output, output)
+            .changed());
+        assert_eq!(wm.fullscreen_mode(key(2)), FullscreenMode::None);
+        assert!(wm.layout_equal(&tiled));
+        assert_eq!(
+            wm.rect_for(key(2), output, output),
+            tiled.rect_for(key(2), output, output)
+        );
+        // Unknown targets and empty state are no-ops.
+        assert!(!wm.toggle_maximized(Some(key(999))));
+        let mut empty = Wm::new();
+        assert!(!empty.toggle_maximized(None));
     }
 
     #[test]

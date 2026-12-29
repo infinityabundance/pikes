@@ -104,7 +104,7 @@ use crate::core::presenter::{
 use crate::core::theme::{
     parse_omarchy_colors, rgb_to_xrgb_bytes, xrgb_bytes_to_hex, ThemeColors, MAX_THEME_BYTES,
 };
-use crate::core::wm::{TileRect, Wm, WmCommand, WORKSPACE_COUNT};
+use crate::core::wm::{FullscreenMode, TileRect, Wm, WmCommand, WORKSPACE_COUNT};
 use crate::core::{
     BorderStyle, ClipRect, ConnectionId, Effect, Event, FailureReason, Layer, OutputGeometry,
     PixelFormat, SessionCore, SnapshotId, StateError, SurfaceKey, WorkerEpoch, WorkerPhase,
@@ -140,6 +140,8 @@ const MAX_TRUSTED_LOCKERS: usize = 8;
 const MAX_TAKEOVER_CHALLENGES: usize = 4;
 const MAX_TAKEOVER_AUTHORIZATIONS: usize = 4;
 const TAKEOVER_TTL: Duration = Duration::from_secs(5);
+/// xdg_toplevel `state` wire value for `maximized` (xdg-shell v1/v5).
+const XDG_TOPLEVEL_STATE_MAXIMIZED: u8 = 1;
 /// xdg_toplevel `state` wire value for `fullscreen` (xdg-shell v1/v5).
 const XDG_TOPLEVEL_STATE_FULLSCREEN: u8 = 2;
 /// xdg_toplevel `state` wire value for `activated` (xdg-shell v1/v5).
@@ -509,8 +511,9 @@ pub(crate) struct XdgSurfaceRecord {
     pub configured_size: Option<(u32, u32)>,
     /// Last configured activated state sent by the minimal WM path.
     pub configured_active: bool,
-    /// Last configured fullscreen state sent by the minimal WM path.
-    pub configured_fullscreen: bool,
+    /// Last configured fullscreen mode sent by the minimal WM path
+    /// (0 none, 1 maximized, 2 fullscreen).
+    pub configured_fullscreen: u8,
     /// Last configured tiled state sent by the minimal WM path.
     pub configured_tiled: bool,
     /// Bound xdg_wm_base version of this surface's client.
@@ -3285,7 +3288,7 @@ impl SessionState {
                 record.configured = false;
                 record.configured_size = None;
                 record.configured_active = false;
-                record.configured_fullscreen = false;
+                record.configured_fullscreen = 0;
                 record.configured_tiled = false;
             }
         }

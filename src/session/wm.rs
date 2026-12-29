@@ -380,8 +380,8 @@ impl SessionState {
         for key in self.wm.visible_windows() {
             if let Some(rect) = self.wm.rect_for(key, output, area) {
                 if !rect.is_empty() {
-                    let fullscreen = self.wm.is_fullscreen(key);
-                    let tiled = !fullscreen && !self.wm.is_floating(key);
+                    let fullscreen = self.wm.fullscreen_mode(key);
+                    let tiled = fullscreen == FullscreenMode::None && !self.wm.is_floating(key);
                     desired.push((
                         key,
                         rect.width,
@@ -406,7 +406,7 @@ impl SessionState {
             };
             if record.configured_size == Some((width, height))
                 && record.configured_active == active
-                && record.configured_fullscreen == fullscreen
+                && record.configured_fullscreen == fullscreen as u8
                 && record.configured_tiled == tiled
             {
                 continue;
@@ -427,8 +427,10 @@ impl SessionState {
                     push_state(state);
                 }
             }
-            if fullscreen {
+            if fullscreen == FullscreenMode::Fullscreen {
                 push_state(XDG_TOPLEVEL_STATE_FULLSCREEN);
+            } else if fullscreen == FullscreenMode::Maximized {
+                push_state(XDG_TOPLEVEL_STATE_MAXIMIZED);
             }
             if active {
                 push_state(XDG_TOPLEVEL_STATE_ACTIVATED);
@@ -441,7 +443,7 @@ impl SessionState {
             record.xdg_surface.configure(record.serial);
             record.configured_size = Some((width, height));
             record.configured_active = active;
-            record.configured_fullscreen = fullscreen;
+            record.configured_fullscreen = fullscreen as u8;
             record.configured_tiled = tiled;
         }
     }
@@ -784,9 +786,9 @@ impl SessionState {
         let current = self
             .pending_target
             .as_ref()
-            .map(|pending| pending.wm.is_fullscreen(key))
-            .unwrap_or_else(|| self.wm.is_fullscreen(key));
-        if current == fullscreen {
+            .map(|pending| pending.wm.fullscreen_mode(key))
+            .unwrap_or_else(|| self.wm.fullscreen_mode(key));
+        if (current == FullscreenMode::Fullscreen) == fullscreen {
             return;
         }
         self.wm_handle_command(WmCommand::ToggleFullscreen(Some(key)));

@@ -704,7 +704,7 @@ fn external_real_lua_adapter_and_native_bindings_vertical_slice() {
     let initial = wait_adapter_ready(
         &sess,
         &mut adapter,
-        (1, 144, 48, 58, 38),
+        (1, 145, 49, 58, 38),
         "initial Omarchy config",
     );
     sample(&mut fd_max, &mut rss_min, &mut rss_max);
@@ -718,7 +718,7 @@ fn external_real_lua_adapter_and_native_bindings_vertical_slice() {
         "raw_binds=252 bind_calls=252",
         "252 bind calls recorded",
     );
-    wait_log_contains(&adapter_log, "event install_ok reload=0 gen=1 records=144 native=48 aliases=58 skipped=108 duplicate_shadows=0 globals=38", "initial install summary");
+    wait_log_contains(&adapter_log, "event install_ok reload=0 gen=1 records=145 native=49 aliases=58 skipped=107 duplicate_shadows=0 globals=38", "initial install summary");
     wait_log_contains(
         &adapter_log,
         "keys_unsupported:15",
@@ -899,6 +899,34 @@ fn external_real_lua_adapter_and_native_bindings_vertical_slice() {
         },
         "configured SUPER+F toggle back",
     );
+    // Configured SUPER+ALT+F maximizes to the workspace work area (usable
+    // area minus gaps_out=10) and restores the tiled split on toggle back.
+    shortcut(&sess, MOD_SUPER | MOD_ALT, KEY_F);
+    wait_wm(
+        &sess,
+        |l| {
+            l.iter().filter(|e| e.visible).count() == 2
+                && l.iter().any(|e| {
+                    e.key() == second_key
+                        && e.x == 10
+                        && e.y == 10
+                        && e.tile_w == 300
+                        && e.tile_h == 220
+                })
+                && l.iter()
+                    .any(|e| e.key() == first_key && e.tile_w == 141 && e.tile_h == 216)
+        },
+        "configured SUPER+ALT+F maximized",
+    );
+    shortcut(&sess, MOD_SUPER | MOD_ALT, KEY_F);
+    wait_wm(
+        &sess,
+        |l| {
+            visible_keys(l) == vec![first_key.clone(), second_key.clone()]
+                && l.iter().all(|e| e.tile_w == 141 && e.tile_h == 216)
+        },
+        "configured SUPER+ALT+F toggle back",
+    );
     // Configured SUPER+J toggles the focused window's immediate parent split
     // (pinned Omarchy hl.dsp.layout("togglesplit")) directly in Rust and back.
     shortcut(&sess, MOD_SUPER, KEY_J);
@@ -1062,7 +1090,7 @@ fn external_real_lua_adapter_and_native_bindings_vertical_slice() {
     );
     assert_eq!(idle_recovered["wm_windows"], "2");
     assert_eq!(idle_recovered["bindings_generation"], "1");
-    assert_eq!(idle_recovered["bindings_records"], "144");
+    assert_eq!(idle_recovered["bindings_records"], "145");
     assert_eq!(idle_recovered["adapter_connected"], "1");
     assert_eq!(idle_recovered["adapter_installs_ok"], "1");
     assert_eq!(
@@ -1141,7 +1169,7 @@ fn external_real_lua_adapter_and_native_bindings_vertical_slice() {
     );
     assert_eq!(active_recovered["wm_windows"], "2");
     assert_eq!(active_recovered["bindings_generation"], "1");
-    assert_eq!(active_recovered["bindings_records"], "144");
+    assert_eq!(active_recovered["bindings_records"], "145");
     assert_eq!(active_recovered["adapter_connected"], "1");
     assert_eq!(
         log_count(&adapter_log, "event dispatch"),
@@ -1210,7 +1238,7 @@ fn external_real_lua_adapter_and_native_bindings_vertical_slice() {
     assert_eq!(locked_after["adapter_dispatch_queued"], queued_locked);
     assert_eq!(locked_after["wm_windows"], "2");
     assert_eq!(locked_after["workspace"], "1");
-    assert_eq!(locked_after["bindings_records"], "144");
+    assert_eq!(locked_after["bindings_records"], "145");
     let lock_dispatch_before = log_count(&adapter_log, "event dispatch");
     assert_eq!(lock_dispatch_before, dispatch_log_before_kill);
     lock.unlock_and_destroy().expect("unlock");
@@ -1235,7 +1263,7 @@ fn external_real_lua_adapter_and_native_bindings_vertical_slice() {
         |s| s.get("wm_focus") == Some(&first_key),
         "configured focus after unlock",
     );
-    assert_eq!(unlocked_focus["bindings_records"], "144");
+    assert_eq!(unlocked_focus["bindings_records"], "145");
     shortcut(&sess, MOD_SUPER, KEY_RIGHT);
     wait_status(
         &sess,
@@ -1253,7 +1281,7 @@ fn external_real_lua_adapter_and_native_bindings_vertical_slice() {
         |s| {
             s.get("adapter_connected") == Some(&"0".to_string())
                 && s.get("bindings_installed") == Some(&"1".to_string())
-                && s.get("bindings_records") == Some(&"144".to_string())
+                && s.get("bindings_records") == Some(&"145".to_string())
                 && s.get("wm_windows") == Some(&"2".to_string())
         },
         "adapter disconnected while bindings remain",
@@ -1308,14 +1336,14 @@ fn external_real_lua_adapter_and_native_bindings_vertical_slice() {
     let restarted = wait_adapter_ready(
         &sess,
         &mut adapter2,
-        (2, 144, 48, 58, 38),
+        (2, 145, 49, 58, 38),
         "restarted adapter",
     );
     assert_eq!(restarted["adapter_installs_ok"], "2");
-    assert_eq!(restarted["bindings_records"], "144");
+    assert_eq!(restarted["bindings_records"], "145");
     wait_log_contains(
         &adapter2_log,
-        "event install_ok reload=0 gen=2 records=144 native=48 aliases=58 skipped=108 duplicate_shadows=0 globals=38",
+        "event install_ok reload=0 gen=2 records=145 native=49 aliases=58 skipped=107 duplicate_shadows=0 globals=38",
         "restart install gen=2",
     );
     let queued_before_term3 = restarted["adapter_dispatch_queued"].clone();
@@ -1506,13 +1534,13 @@ fn external_real_lua_adapter_and_native_bindings_vertical_slice() {
         fs::read(format!("{PINNED_CONFIG}/hyprland.lua")).unwrap()
     );
     adapter2.send_line("reload");
-    wait_log_contains(&adapter2_log, "event install_ok reload=1 gen=5 records=144 native=48 aliases=58 skipped=108 duplicate_shadows=0 globals=38", "restored pinned config install");
+    wait_log_contains(&adapter2_log, "event install_ok reload=1 gen=5 records=145 native=49 aliases=58 skipped=107 duplicate_shadows=0 globals=38", "restored pinned config install");
     let restored = wait_status(
         &sess,
         |s| {
             s.get("bindings_generation") == Some(&"5".to_string())
-                && s.get("bindings_records") == Some(&"144".to_string())
-                && s.get("bindings_native") == Some(&"48".to_string())
+                && s.get("bindings_records") == Some(&"145".to_string())
+                && s.get("bindings_native") == Some(&"49".to_string())
                 && s.get("bindings_aliases") == Some(&"58".to_string())
                 && s.get("bindings_globals") == Some(&"38".to_string())
         },
@@ -1791,17 +1819,17 @@ fn external_real_lua_adapter_and_native_bindings_vertical_slice() {
          lua_executed=yes\n\
          lua_load_status=ok\n\
          lua_bind_calls=252\n\
-         bindings_initial_records=144\n\
-         bindings_initial_native=48\n\
+         bindings_initial_records=145\n\
+         bindings_initial_native=49\n\
          bindings_initial_aliases=58\n\
          bindings_initial_globals=38\n\
-         bindings_initial_skipped=108\n\
-         unsupported_skipped_explicit=callback_expression:8,callback_lua:7,dispatch:30,focus_monitor:2,keys_unsupported:15,option_unsupported:38,window_fullscreen:1,window_move:5,window_move_workspace:2\n\
+         bindings_initial_skipped=107\n\
+         unsupported_skipped_explicit=callback_expression:8,callback_lua:7,dispatch:30,focus_monitor:2,keys_unsupported:15,option_unsupported:38,window_move:5,window_move_workspace:2\n\
          super_return_terminal=foot\n\
          terminal1_key={first_key}\n\
          terminal2_key={second_key}\n\
          terminal_typing_abc=yes\n\
-         native_shortcuts=workspace_switch,workspace_relative,previous_workspace,focus,swap,move_workspace,float,fullscreen,toggle_split,close\n\
+         native_shortcuts=workspace_switch,workspace_relative,previous_workspace,focus,swap,move_workspace,float,fullscreen,maximized,toggle_split,close\n\
          native_shortcut_focus_ctl_us={focus_us}\n\
          native_shortcut_adapter_dispatches=0\n\
          layout_generation_changes=yes\n\
@@ -1825,7 +1853,7 @@ fn external_real_lua_adapter_and_native_bindings_vertical_slice() {
          malformed_lua_last_known_good=yes explicit_error=yes\n\
          hostile_infinite_loop=timeout_bounded,last_known_good_retained\n\
          hostile_oversized=refused,last_known_good_retained\n\
-         config_restored_after_reload=gen 5 records=144 native=48 aliases=58 globals=38\n\
+         config_restored_after_reload=gen 5 records=145 native=49 aliases=58 globals=38\n\
          authority_fd_initial={fd_initial}\n\
          authority_fd_max={fd_max}\n\
          authority_fd_final={authority_final_fds}\n\

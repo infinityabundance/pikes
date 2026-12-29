@@ -43,6 +43,7 @@ pub enum NativeAction {
     Close,
     ToggleFloat,
     ToggleFullscreen,
+    ToggleMaximized,
     ToggleSplit,
     SwitchWorkspace(usize),
     SwitchWorkspaceRelative(i32),
@@ -67,6 +68,7 @@ const NATIVE_TOKENS: &[(&str, NativeAction)] = &[
     ("close", NativeAction::Close),
     ("float", NativeAction::ToggleFloat),
     ("fullscreen", NativeAction::ToggleFullscreen),
+    ("maximized", NativeAction::ToggleMaximized),
     ("toggle_split", NativeAction::ToggleSplit),
     ("previous_workspace", NativeAction::SwitchWorkspacePrevious),
 ];

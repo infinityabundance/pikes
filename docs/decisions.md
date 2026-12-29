@@ -12236,3 +12236,65 @@ integration or model is implemented.
   not updated by all active-workspace transitions or toggles incorrectly,
   invalid relative tokens are accepted, the unmodified pinned Lua court loses
   these bindings or uses adapter dispatches, or budget gates fail.
+
+## D172 — Maximized fullscreen mode for Omarchy `SUPER+ALT+F`
+
+- **Problem.** Pinned Omarchy `default/hypr/bindings/tiling.lua` binds
+  `SUPER + ALT + F` -> `hl.dsp.window.fullscreen({ mode = "maximized" })`
+  ("Full width"); the Lua shim skipped it as `window_fullscreen` because Pikes'
+  window state was a single fullscreen boolean.
+- **Reference semantics.** Pinned Hyprland 0.57.2 `FullscreenTypes.hpp` defines
+  `FSMODE_NONE=0`, `FSMODE_MAXIMIZED=1`, `FSMODE_FULLSCREEN=2`.
+  `FullscreenHandler.cpp` positions `FSMODE_FULLSCREEN` on the monitor logical
+  box and `FSMODE_MAXIMIZED` on the workspace work area (`Space.cpp`:
+  reserved-subtracted monitor box minus `gaps_out`); both modes take part in
+  the fullscreen stack/focus-takeover path. Pikes now uses a three-state
+  `FullscreenMode` in `WindowMeta` (kept `is_fullscreen()` meaning any
+  non-`None` mode): fullscreen uses the output rect, maximized uses the
+  existing `work_area(area, gaps_out)` rect, both stack as the covering
+  fullscreen rank and suppress the border ring, and toggling restores the
+  prior tiled/floating state. Known bounded deviations: the Hyprland
+  `hyprctl` adapter still rejects `mode = "maximized"` dispatch and reports
+  maximized windows through the existing boolean fullscreen field in
+  `omarchy-state`; `maximized` is a native binding command only (not a new
+  control-plane action) and initial configure remains `0 0 []`.
+- **Implementation.** `src/core/wm.rs` replaces the boolean with
+  `FullscreenMode` and adds `toggle_maximized`/`WmCommand::ToggleMaximized`;
+  `src/session/wm.rs` derives xdg configure state `1` (maximized) versus `2`
+  (fullscreen) from the same mode and stores the mode as `u8` in the existing
+  `configured_fullscreen` field; `src/core/bindings.rs` adds closed token
+  `maximized`; external adapter `protocol.rs` maps `NativeAction::ToggleMaximized`;
+  `hl_shim.lua` maps `hl.dsp.window.fullscreen({ mode = "maximized" })` and
+  leaves other modes/actions explicitly unsupported. No crate, dependency,
+  protocol version, image/lock or new module change.
+- **Tests.** `core::wm::tests::toggle_maximized_fills_work_area_and_restores_tiled_state`
+  covers work-area geometry (including an explicit usable area), stacking,
+  toggle restore, fullscreen mode distinction and no-op targets; bindings and
+  adapter protocol token tests; real unmodified pinned Lua court
+  `lua-adapter-court-1798523168` PASS (`records=145 native=49 aliases=58
+  globals=38 skipped=107`, `window_fullscreen` removed) with real
+  `SUPER+ALT+F` geometry `300x220` at `(10,10)` and restore to `141x216` with
+  zero adapter dispatches; `compat_lua_adapter` pinned-style test verifies xdg
+  configure `[1, 4]` and output pixels; `omarchy-court-1798523184` 7/0 PASS.
+- **Validation (fresh bounded serial `./lab/run` only):**
+  `doctor-1798522703` PASS; `shell-1798523125` fmt + clippy `--lib --tests
+  --features lab-hooks -- -D warnings` + focused unit/vocabulary tests PASS;
+  `shell-1798523163` pinned-style configured authority test 1/0 PASS;
+  `lua-adapter-court-1798523168` PASS; `omarchy-court-1798523184` 7/0 PASS;
+  `test-1798523251` **584 passed / 0 failed / 46 ignored**;
+  `budget-1798523404` **PASS** (an earlier `budget-1798523339` failed only
+  `perf_court large_response/frames_per_s_min` 638.60 < 1000 while all
+  source/binary/RSS/idle gates passed; fresh rerun passed);
+  `footprint-1798523418` `budget_verdict=yes`.
+- **Budget / footprint.** Authority production **42,296 / 42,500 SLOC** in 48
+  files (+49; `src/core/wm.rs` 1,779/3,355 raw; `src/session/mod.rs` raw
+  6,814/6,830); adapter Rust 3,960/4,030; Lua shim 790/800; client
+  presentation 3,271/3,300 unchanged; deployment 52,677/52,900 SLOC;
+  authority unstripped 36,340,248/37,300,000 B; stripped 4,243,912/4,300,000 B;
+  deployment stripped 5,377,480/5,430,000 B; adapter 2,082,304/618,392 and
+  1,848,240/515,176 B; deps 64/70/125; ready RSS 4,948/6,144 KiB (budget),
+  baseline 4,756/6,144 KiB (footprint); idle CPU 0 ns / 0 ctx.
+- **Reverse if:** maximized fails work-area geometry or toggle restore, it is
+  confused with full-output fullscreen or omits the xdg maximized state, the
+  unmodified pinned Lua court loses `SUPER+ALT+F` or uses adapter dispatches,
+  or budget gates fail.

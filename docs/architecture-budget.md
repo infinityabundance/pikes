@@ -2325,3 +2325,28 @@ D56/D58/D59/D61/D62/D63/D64/D65/D66/D67/D68/D73/D82/D83/D84/D85/D86/D87/D88/D89/
   4,748/6,144 KiB (budget), baseline 4,900/6,144 KiB (footprint); idle CPU
   0 ns / 0 ctx; perf/interference gates `ok=yes`. See `docs/decisions.md`
   D170/D171 and `docs/evidence.md` D170/D171.
+
+### D172 measured addition (maximized fullscreen mode / Omarchy `SUPER+ALT+F`)
+
+- **Scope:** `src/core/wm.rs` replaces the window fullscreen boolean with the
+  three-state `FullscreenMode` and adds `ToggleMaximized` over the existing
+  layout/focus reducer; `src/session/wm.rs` derives xdg state `1`/`2` for the
+  same mode; `src/core/bindings.rs` and external adapter protocol/shim map
+  `hl.dsp.window.fullscreen({ mode = "maximized" })`; tests/docs. No new crate,
+  dependency, protocol version, image/lock, module or control-plane action.
+- **Fresh measurements (`budget-1798523404` PASS,
+  `footprint-1798523418` `budget_verdict=yes`, `test-1798523251` 584/0/46,
+  `lua-adapter-court-1798523168` PASS, `omarchy-court-1798523184` 7/0):**
+  authority production **42,296 / 42,500 SLOC** in 48 files (+49;
+  `src/core/wm.rs` 1,779/3,355 raw; `src/session/mod.rs` raw 6,814/6,830);
+  adapter Rust 3,960/4,030; Lua shim 790/800; client presentation 3,271/3,300
+  unchanged; deployment **52,677 / 52,900 SLOC**; renderer 1,936/1,980; nested
+  1,214/1,225; authority unstripped 36,340,248 / 37,300,000 B; stripped
+  **4,243,912 / 4,300,000 B**; deployment stripped 5,377,480 / 5,430,000 B;
+  adapter 2,082,304/618,392 and 1,848,240/515,176 B; deps 64/70/125; ready RSS
+  4,948/6,144 KiB (budget), baseline 4,756/6,144 KiB (footprint); idle CPU
+  0 ns / 0 ctx; perf/interference gates `ok=yes`. An earlier
+  `budget-1798523339` failed only the timing-only
+  `perf_court large_response/frames_per_s_min` gate (638.60 < 1000) with all
+  source/binary/RSS/idle gates passing; fresh rerun passed. See
+  `docs/decisions.md` D172 and `docs/evidence.md` D172.

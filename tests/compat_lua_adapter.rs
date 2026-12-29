@@ -136,6 +136,11 @@ fn native_move_follow_payloads_map_to_distinct_wire_tokens() {
     );
     assert_eq!(NativeAction::ToggleSplit.wire_token(), "toggle_split");
     assert_eq!(
+        NativeAction::from_shim_payload("maximized"),
+        Some(NativeAction::ToggleMaximized)
+    );
+    assert_eq!(NativeAction::ToggleMaximized.wire_token(), "maximized");
+    assert_eq!(
         NativeAction::from_shim_payload("workspace_rel:1"),
         Some(NativeAction::SwitchWorkspaceRelative(1))
     );
@@ -1361,10 +1366,11 @@ fn adapter_config_installs_dwindle_gaps_borders_atomically_and_exact_pixels() {
             "cfg general.col.inactive_border rgba(595959aa)",
             "rec 64 105 native focus_left",
             "rec 64 28 native fullscreen",
+            "rec 72 33 native maximized",
         ],
     );
     assert!(
-        ok.starts_with("ok install token=1 gen=1 records=2 native=2 aliases=0"),
+        ok.starts_with("ok install token=1 gen=1 records=3 native=3 aliases=0"),
         "install config: {ok}"
     );
     let status = sess.status();
@@ -1387,7 +1393,7 @@ fn adapter_config_installs_dwindle_gaps_borders_atomically_and_exact_pixels() {
     assert_eq!(bad_num, "err install token=3 reason=invalid_config\n");
     let after_bad = sess.status();
     assert_eq!(after_bad["bindings_generation"], "1");
-    assert_eq!(after_bad["bindings_records"], "2");
+    assert_eq!(after_bad["bindings_records"], "3");
     assert_eq!(after_bad["wm_gaps_out"], "10");
     assert_eq!(after_bad["wm_border_size"], "2");
 
@@ -1537,6 +1543,55 @@ fn adapter_config_installs_dwindle_gaps_borders_atomically_and_exact_pixels() {
     a.wait_toplevel_configure_states(141, 216, &[5, 6, 7, 8, 4], T)
         .expect("unfullscreen restores tiled edge states");
     sess.wait_output_raw(1, &expected_a_active, T, "restored bordered scene");
+
+    let (press, _) = shortcut(&sess, MOD_SUPER | MOD_ALT, 33);
+    assert!(press.contains("consumed"));
+    sess.wait_status(
+        |s| {
+            s.get("wm_focus") == Some(&a_key)
+                && parse_wm_layout(s).is_ok_and(|l| {
+                    l.iter().any(|e| {
+                        e.key() == a_key
+                            && e.x == 10
+                            && e.y == 10
+                            && e.tile_w == 300
+                            && e.tile_h == 220
+                    })
+                })
+        },
+        T,
+        "maximized fills work area without border",
+    );
+    a.wait_toplevel_configure_states(300, 220, &[1, 4], T)
+        .expect("maximized configure sends maximized state");
+    let maximized_a = SolidLayer {
+        x: 10,
+        y: 10,
+        tile_w: 300,
+        tile_h: 220,
+        src_w: 320,
+        src_h: 240,
+        color: col_a,
+    };
+    let expected_maximized =
+        expected_solid_scene_with_borders(&[(layer_b, Some((2, 0x595959))), (maximized_a, None)]);
+    sess.wait_output_raw(1, &expected_maximized, T, "maximized output at work area");
+    let (press, _) = shortcut(&sess, MOD_SUPER | MOD_ALT, 33);
+    assert!(press.contains("consumed"));
+    sess.wait_status(
+        |s| {
+            parse_wm_layout(s).is_ok_and(|l| {
+                l.len() == 2
+                    && l.iter()
+                        .any(|e| e.key() == a_key && e.tile_w == 141 && e.focused)
+            })
+        },
+        T,
+        "unmaximized restores bordered dwindle",
+    );
+    a.wait_toplevel_configure_states(141, 216, &[5, 6, 7, 8, 4], T)
+        .expect("unmaximized restores tiled edge states");
+    sess.wait_output_raw(1, &expected_a_active, T, "restored scene after maximize");
 
     let pre = sess.wait_status(
         |s| {

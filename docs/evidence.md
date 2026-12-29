@@ -12458,3 +12458,34 @@ no host devices, no Python). Artifacts are fresh under `lab/artifacts/`.
   deps 64/70/125; ready RSS 4,748/6,144 KiB (budget), baseline 4,900/6,144
   KiB (footprint); idle CPU 0 ns / 0 ctx. See `docs/decisions.md` D171 and
   `docs/contracts.md` §76.
+
+### D172 evidence — maximized fullscreen mode for Omarchy `SUPER+ALT+F`
+
+- **Fresh D172 validation (bounded lab, serial, `./lab/run` only):**
+  `doctor-1798522703` PASS; `shell-1798523125` fmt + clippy `--lib --tests
+  --features lab-hooks -- -D warnings` + focused unit/vocabulary tests PASS;
+  `shell-1798523163` pinned-style configured authority test PASS;
+  `lua-adapter-court-1798523168` PASS (`records=145 native=49 aliases=58
+  globals=38 skipped=107`, `window_fullscreen` removed, real `SUPER+ALT+F`
+  300x220 at `(10,10)` and restore to 141x216, zero adapter dispatches);
+  `omarchy-court-1798523184` **7/0 PASS**; `test-1798523251` **584 passed /
+  0 failed / 46 ignored**; `budget-1798523404` PASS; `footprint-1798523418`
+  `budget_verdict=yes`. An earlier `budget-1798523339` failed only
+  `perf_court large_response/frames_per_s_min` (638.60 < 1000) while all
+  source/binary/RSS/idle gates passed; the fresh rerun passed.
+- **Coverage.** `toggle_maximized_fills_work_area_and_restores_tiled_state`
+  proves work-area geometry (default and explicit usable area), maximized vs
+  fullscreen distinction, toggle restore, layout equality and no-op targets;
+  `compat_lua_adapter` proves closed token/wire mapping and xdg configure
+  `[1, 4]` plus exact output pixels in the pinned Omarchy gaps/border style;
+  the real unmodified pinned Lua court exercises `SUPER+ALT+F` through the
+  shared native command reducer with zero adapter dispatches.
+- **Budget / footprint (fresh).** Authority production 42,296/42,500 SLOC in
+  48 files (`src/core/wm.rs` 1,779/3,355 raw; `src/session/mod.rs` raw
+  6,814/6,830); adapter Rust 3,960/4,030; Lua shim 790/800; client
+  presentation 3,271/3,300; deployment 52,677/52,900 SLOC; renderer
+  1,936/1,980; nested 1,214/1,225; authority unstripped 36,340,248/37,300,000
+  B; stripped 4,243,912/4,300,000 B; deployment stripped 5,377,480/5,430,000
+  B; adapter 2,082,304/618,392 and 1,848,240/515,176 B; deps 64/70/125; ready
+  RSS 4,948/6,144 KiB (budget), baseline 4,756/6,144 KiB (footprint); idle
+  CPU 0 ns / 0 ctx. See `docs/decisions.md` D172 and `docs/contracts.md` §77.

@@ -2484,7 +2484,8 @@ full 100k campaign).
   native-endian `u32` array on the wire: state `5 6 7 8` (tiled
   left/right/top/bottom) for tiled non-fullscreen windows when the client
   bound `xdg_wm_base` version ≥2 (v1 clients omit them), `2` (`fullscreen`)
-  while the window is fullscreen, and `4` (`activated`) for the focused
+  while the window is fullscreen, `1` (`maximized`) while the window is in
+  the D172 maximized mode, and `4` (`activated`) for the focused
   window, followed by
   `xdg_surface.configure(serial)` using a monotonically increasing nonzero
   serial. Client-requested `xdg_toplevel.set_fullscreen`/
@@ -10302,3 +10303,52 @@ accelerated paths.
   or stale after any workspace transition, malformed relative tokens are
   accepted, the real pinned Lua court drops the bindings or emits adapter
   dispatches, or budgets fail.
+
+## 77. Maximized fullscreen mode for Omarchy `SUPER+ALT+F` (D172)
+
+- **Consumer contract.** Pinned Omarchy `default/hypr/bindings/tiling.lua`
+  binds `SUPER + ALT + F` -> `hl.dsp.window.fullscreen({ mode = "maximized" })`
+  ("Full width"). Pinned Hyprland 0.57.2 defines `FSMODE_NONE=0`,
+  `FSMODE_MAXIMIZED=1`, `FSMODE_FULLSCREEN=2`; the default handler positions
+  fullscreen on the monitor logical box and maximized on the workspace work
+  area (`Space.cpp` subtracts reserved area and `gaps_out`), and both modes
+  participate in fullscreen stacking/focus takeover.
+- **Authority reducer.** `core::wm::FullscreenMode` (`None`/`Maximized`/
+  `Fullscreen`) replaces the boolean in `WindowMeta`. `is_fullscreen()` remains
+  true for any non-`None` mode; `fullscreen_mode()` exposes the state.
+  `WmCommand::ToggleMaximized` / `Wm::toggle_maximized` reuses the existing
+  stacking/focus/occlusion reducer: fullscreen uses the full output rect,
+  maximized uses `work_area(area, gaps_out)`, both take the covering
+  fullscreen stack rank, focus takeover and border suppression, and toggling
+  restores prior tiled/floating geometry. No new state machine, tree, scene
+  graph, crate or protocol version; no new control-plane action.
+- **Configure/vocabulary.** `session/wm.rs` derives xdg configure state `1`
+  (`maximized`) versus `2` (`fullscreen`) from the same mode, storing the mode
+  in the existing `configured_fullscreen` byte field; initial configure remains
+  `0 0 []`. `core::bindings` accepts closed native token `maximized`; external
+  adapter `NativeAction::ToggleMaximized` and `hl_shim.lua` map only
+  `mode = "maximized"` (optional `action = "toggle"`); the Hyprland
+  `hyprctl` dispatch shim continues to reject maximized dispatch and the
+  boolean `fullscreen` field in `omarchy-state` remains unchanged.
+- **Tests/evidence (fresh):**
+  `core::wm::tests::toggle_maximized_fills_work_area_and_restores_tiled_state`;
+  bindings and adapter protocol token tests; `compat_lua_adapter` pinned-style
+  test asserts exact output pixels and xdg configure `[1, 4]`;
+  `shell-1798523125` fmt/clippy/focused tests; `shell-1798523163` configured
+  pinned-style test; `lua-adapter-court-1798523168` PASS (real unmodified pinned
+  Omarchy config `records=145 native=49 aliases=58 globals=38 skipped=107`,
+  `window_fullscreen` removed, real `SUPER+ALT+F` work-area 300x220 at `(10,10)`
+  and restore 141x216, zero adapter dispatches); `omarchy-court-1798523184` 7/0
+  PASS; `test-1798523251` **584 passed / 0 failed / 46 ignored**;
+  `budget-1798523404` PASS; `footprint-1798523418` `budget_verdict=yes`.
+- **Budget / footprint.** Authority 42,296/42,500 SLOC in 48 files
+  (`src/core/wm.rs` 1,779/3,355 raw; `src/session/mod.rs` raw 6,814/6,830);
+  adapter Rust 3,960/4,030; Lua shim 790/800; client presentation 3,271/3,300;
+  deployment 52,677/52,900 SLOC; stripped authority 4,243,912/4,300,000 B;
+  deployment stripped 5,377,480/5,430,000 B; deps 64/70/125; ready RSS
+  4,948/6,144 KiB (budget), baseline 4,756/6,144 KiB (footprint); idle CPU
+  0 ns / 0 ctx.
+- **Reverse if:** maximized does not use the work area or fails toggle
+  restore, is confused with full output fullscreen, omits xdg state `1`, the
+  real pinned Lua court drops `SUPER+ALT+F` or emits adapter dispatches, or
+  budget gates fail.

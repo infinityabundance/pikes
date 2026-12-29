@@ -326,10 +326,12 @@ same `authority_session_id`, `authority_state_generation`,
   authority-assigned `window_id`, index, tile/float/fullscreen rect,
   source/configured geometry, configured-active/focused/floating/fullscreen/
   visible flags, scene presence/generation, bounded app_id/title metadata.
-  Floating windows use deterministic bounded 2/3 usable-area rects and
-  fullscreen uses the full output rect; both are excluded from dwindle tiling
-  and stack above tiled windows within the regular layer (tiled < floating <
-  fullscreen < layer top/overlay). Metadata is
+  Floating windows use deterministic bounded 2/3 usable-area rects,
+  fullscreen uses the full output rect, and the D172 native maximized mode
+  uses the workspace work area (usable area minus `gaps_out`); all are
+  excluded from dwindle tiling and stack above tiled windows within the
+  regular layer (tiled < floating < fullscreen/maximized < layer
+  top/overlay). Metadata is
   explicitly `untrusted_desktop_metadata`: bounded, control-stripped,
   JSON-escaped and never journaled.
 - `scene`: visible layers bottom→top with stack index, surface, optional
@@ -642,9 +644,11 @@ window was the current focused window, otherwise the target's remembered focus
 is preserved; `current_workspace` is unchanged. Floating/fullscreen toggles
 preserve stable order and restore the previous geometry state on toggle back;
 configure updates include `xdg_toplevel` state `fullscreen` (2) while
-fullscreen and `activated` (4) for focus, and client-requested
+fullscreen, `maximized` (1) for the D172 native maximized binding,
+`activated` (4) for focus, and client-requested
 `set_fullscreen`/`unset_fullscreen` map onto the same reducer when state
-differs. A rejected `apply` records a bounded `control_transaction` rejected
+differs. The native `maximized` binding is not a new control-plane action;
+control-plane `window.toggle_fullscreen` remains the full-output mode. A rejected `apply` records a bounded `control_transaction` rejected
 event and never mutates WM/scene/input/configure state or advances generation.
 A hidden-only change that produces no visible scene generation change is
 `accepted` but has no `worker_confirmed` milestone (no new frame to

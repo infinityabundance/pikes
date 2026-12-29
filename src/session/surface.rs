@@ -2898,7 +2898,7 @@ impl SessionState {
                         record.configured = false;
                         record.configured_size = None;
                         record.configured_active = false;
-                        record.configured_fullscreen = false;
+                        record.configured_fullscreen = 0;
                         record.configured_tiled = false;
                     }
                     self.record_window_unmap(root_key, self.config.wm_enabled);
@@ -2944,7 +2944,7 @@ impl SessionState {
                     record.configured = false;
                     record.configured_size = None;
                     record.configured_active = false;
-                    record.configured_fullscreen = false;
+                    record.configured_fullscreen = 0;
                     record.configured_tiled = false;
                 }
                 self.record_window_unmap(root_key, self.config.wm_enabled);
