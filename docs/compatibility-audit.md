@@ -1467,3 +1467,45 @@ values must be `verified:<outcome>[:<mechanism>]` in the differential gate.
   (`field_count=76`) and no differential Hyprland/physical/full-certification
   claim. See `docs/decisions.md` D196, `docs/evidence.md` D196 and
   `docs/contracts.md` §97.
+- **D197 follow-up — stock Omarchy minimize-to-dock and dock restore:**
+  pinned `bin/omarchy-hyprland-window-minimize:1-48` (bound to Super+M at
+  `default/hypr/bindings/tiling.lua:35`) and `bin/omarchy-dock`
+  `restore_minimized` (~63-70) now run end-to-end through the closed
+  compatibility surface. Hyprland IPC accepts only
+  `hl.dsp.window.tag({ tag = "+name"|"-name", window = <ref> })` (required
+  sign, bounded D196 tag charset/length 1..=32, optional focused snapshot
+  window; malformed/oversized/unknown rejected) -> authority
+  `omarchy-tag-window <id> +/-name` -> `WmCommand::TagWindow` reducer with
+  bounds/count/bytes, idempotent duplicate add/absent remove, explicit
+  overflow error, no geometry/focus change and truthful
+  `window_tags`/clients/activewindow tags. Explicit-address
+  normal/`special:<name>` `window.move` with `follow` reuses the existing
+  D183/D196 reducer for `special:minimized` hide/restore. `hyprctl.rs`
+  recognizes only the exact normalized pinned 10-line focus-without-warp
+  eval template (one digits-only non-zero workspace id) and translates it
+  to existing `hl.dsp.focus({ workspace = "N" })`; all other eval strings and
+  raw socket eval fail closed with bounded errors, with no Lua evaluation or
+  pointer warp anywhere. Newly occupied named special workspaces now emit
+  `createworkspacev2>>-<id>,special:<name>` before move events so the real
+  shell tracks `special:minimized` cleanly. Real pinned-script proof in
+  `working-day-court` new `minimize_dock_restore` PASS
+  (`working-day-court-1798575045`/`-1798575219`, **23 PASS / 5 SKIP / 6
+  BLOCKED / 0 FAIL across 34 scenarios**): authority/client tag
+  `omarchy-minimized-from-1`, hidden `special:minimized` membership,
+  `12,38,296x190` geometry, hidden/restored pixel oracle, eval focus return,
+  worker-SIGKILL preservation (pid/epoch changed), real
+  `omarchy-dock visibility off` exact restore with retained tag, multi-window
+  exact restore, second minimize old-tag replacement to from-2 and workspace-2
+  restore, lock/malformed bounded refusal; `dock_glass_sync` explicit SKIP
+  for external glass/restart side effect. Default `test-1798575248` 643/0/50;
+  `lua-adapter-court-1798575068`, `usability-court-1798574981`/
+  `-1798574997`, `omarchy-court-1798575076` 9/0, `lock-court-1798575167`
+  4/0, `wm-court-1798575172` 2/0, `capture-court-1798575175` 1/0;
+  `budget-1798575297` PASS and `footprint-1798575358` `budget_verdict=yes`
+  with documented measured Hyprland adapter/deployment binary ceiling
+  revisions, all oom_kill=0. Non-claims: general eval/Lua/expressions,
+  pointer warp, external dock glass/restart-hyprctl, shell-config refresh
+  side effect, window-pop/transparency/group/titlebar, monitor-relative
+  rules, diagnose schema change (`field_count=76`) and differential/physical/
+  full certification. See `docs/decisions.md` D197, `docs/evidence.md` D197
+  and `docs/contracts.md` §98.

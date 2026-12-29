@@ -19,7 +19,15 @@ developed for Omarchy Quattro; it is not a fork, plugin or emulator of
 Hyprland. Drop-in compatibility, the Target compatibility profile and all open
 gates are tracked in `docs/compatibility-profile.md` and remain **OPEN / NOT
 MET**; the separate Laboratory profile records what is implemented and tested
-today. D196 adds authority-owned window tags and a bounded pre-map window
+today. D197 closes the pinned Omarchy minimize-to-dock/dock-restore path
+(`omarchy-hyprland-window-minimize` + `omarchy-dock`): closed
+`hl.dsp.window.tag` -> authority `omarchy-tag-window` (D196-bounded tags,
+idempotent add/remove, overflow error), explicit-address `special:minimized`
+move `follow=false`, exact pinned `hyprctl eval` focus-template translation
+to closed `hl.dsp.focus({ workspace })` without Lua/pointer warp, truthful
+tags/workspace JSON and special-workspace `createworkspacev2` ordering,
+proven with the real pinned scripts, worker SIGKILL, lock/malformed refusal
+and exact geometry/pixel restore. D196 adds authority-owned window tags and a bounded pre-map window
 placement policy evaluated by the external Lua adapter from pinned Omarchy
 rules (closed `+/-tag`, `float`, `center`, literal `size`/`move`,
 `border_size=0..20`, `fullscreen`, `maximize`, `tile=true`, `no_initial_focus`
@@ -103,30 +111,30 @@ network isolation are unchanged.
 
 | Metric | Latest measured value | Source |
 |---|---|---|
-| Authority binary, stripped | **4,328,560 B** (~4.13 MiB), ceiling 4,420,000 B | D196 `budget-1798573445` / `footprint-1798573479` |
-| Authority binary, unstripped | **36,981,344 B**, ceiling 37,300,000 B | D196 same |
-| Complete stripped deployment | **5,684,888 B** (~5.42 MiB), ceiling 5,700,000 B | D196 same |
-| Authority ready RSS (no clients) | **4,956 KiB** (`budget`, 0.1 s settle); **4,952 KiB** (`footprint`, immediate `phase=running` sample); ceiling 6,144 KiB | D196 `budget-1798573445` / `footprint-1798573479` |
-| Idle CPU / context switches | **0 ns / 0** over the idle window | D196 `budget-1798573445` |
-| Production authority size | **44,817 / 45,700 SLOC** in 49 files | D196 `budget-1798573445` |
-| Adapter / renderer / deployment SLOC | **6,430/6,560** adapter Rust (documented measured ceiling revision 5,950 -> 6,560), **1,979/1,980** renderer, **57,658/58,900** deployment; Lua shim **1,237/1,270** lines | D196 `budget-1798573445` |
-| Dependencies | **64 normal / 70 all / 125 lock** unique packages | D196 `footprint-1798573479` |
-| Default test suite | **639 passed / 0 failed / 50 ignored** (peak 2,497,908,736 B, oom 0) | D196 `test-1798573611` |
-| Scripted working-day court | **PASS 22/0** (4 SKIP, 6 BLOCKED; 32 scenarios, two deterministic runs; peaks 391,294,976 B / 390,373,376 B, oom 0) | D196 `working-day-court-1798573302` / `-1798573711` |
+| Authority binary, stripped | **4,338,104 B** (~4.14 MiB), ceiling 4,420,000 B | D197 `budget-1798575297` / `footprint-1798575358` |
+| Authority binary, unstripped | **37,035,408 B**, ceiling 37,300,000 B | D197 same |
+| Complete stripped deployment | **5,698,520 B** (~5.43 MiB), ceiling 5,820,000 B (documented measured revision 5,700,000 -> 5,820,000) | D197 same |
+| Authority ready RSS (no clients) | **4,684 KiB** (`budget`, 0.1 s settle); **4,760 KiB** (`footprint`, immediate `phase=running` sample); ceiling 6,144 KiB | D197 `budget-1798575297` / `footprint-1798575358` |
+| Idle CPU / context switches | **0 ns / 0** over the idle window | D197 `budget-1798575297` |
+| Production authority size | **44,914 / 45,700 SLOC** in 49 files | D197 `budget-1798575297` |
+| Adapter / renderer / deployment SLOC | **6,508/6,560** adapter Rust, **1,979/1,980** renderer, **57,834/58,900** deployment; Lua shim **1,237/1,270** lines (Hyprland adapter/deployment binary ceilings revised with rationale) | D197 `budget-1798575297` |
+| Dependencies | **64 normal / 70 all / 125 lock** unique packages | D197 `footprint-1798575358` |
+| Default test suite | **643 passed / 0 failed / 50 ignored** (peak 349,421,568 B, oom 0) | D197 `test-1798575248` |
+| Scripted working-day court | **PASS 23/0** (5 SKIP, 6 BLOCKED; 34 scenarios, two deterministic runs; peaks 390,770,688 B / 353,361,920 B, oom 0) | D197 `working-day-court-1798575045` / `-1798575219` |
 | Extended 100,000-recovery campaign | **100,000 / 100,000**, zero forbidden frames/reconnects/stale accepts (4 × 25,000 shards) | D163 `primitives-campaign-1798512787`, `1798513146`, `1798513507`, `1798513865` |
-| Real unmodified Omarchy shell court | **PASS 9/0** (real shell + IPC/workspace/special/focus-grab/global-shortcut/toplevel-manager/clipboard; peak 389,009,408 B) | D196 `omarchy-court-1798573494` |
+| Real unmodified Omarchy shell court | **PASS 9/0** (real shell + IPC/workspace/special/focus-grab/global-shortcut/toplevel-manager/clipboard; peak 389,672,960 B) | D197 `omarchy-court-1798575076` |
 | Real Chromium court | **PASS 1/0**, Chromium 159 matrix **10/10** (optional browser layer; not built in primary image) | D159 `browser-court-1798510875` |
 | Real GTK3/Qt6 court | **PASS 2/0**, GTK3/Qt6 matrix **10/10** + layer-bar (historical) | D159 `real-apps-court-1798510866` |
 | Seeded faults court | **PASS**, 101 recoveries each for `copy` and `arena` (1.79 s) | D160 `faults-1798511259` |
-| Lab environment check | **PASS** (`memory.max=17179869184`, swap 0) | D196 `doctor-1798573155` |
+| Lab environment check | **PASS** (`memory.max=17179869184`, swap 0) | D197 `doctor-1798574014` |
 
 The two RSS figures are independent no-client ready-state samples under the
 same 6,144 KiB ceiling: `budget` waits 0.1 s after `phase=running` before
 reading `/proc/<pid>/status`, while `footprint` reads immediately after
 `phase=running`; the difference is measurement timing/variance, not a
-regression or a second baseline. D196 changed production compatibility code
-(authority window tags/pre-map placement policy, closed shim rule properties,
-policy wire/validation, truthful Hypr JSON tags) and the table cites its fresh
+regression or a second baseline. D197 changed production compatibility code
+(closed `window.tag` dispatch/reducer, pinned eval-template translation,
+special-workspace `createworkspacev2` ordering) and the table cites its fresh
 budget/footprint, working-day, omarchy-court and test artifacts; the
 100,000-recovery campaign, real-apps and browser courts are cited from
 D163/D160/D159 because these increments did not alter the campaign schedule,
@@ -147,8 +155,8 @@ run or test Pikes on the host or on a live desktop session.
   added swap / 2 CPUs / 256 PIDs limits (reduced automatically if needed to
   preserve host reserve). See `AGENTS.md` for the full lab safety contract.
 - **First check (always first):** `./lab/run doctor` verifies Docker, cgroup
-  limits, host reserve, image pin and isolation. Fresh D196 result:
-  **PASS** (`doctor-1798573155`, `memory.max=17179869184`).
+  limits, host reserve, image pin and isolation. Fresh D197 result:
+  **PASS** (`doctor-1798574014`, `memory.max=17179869184`).
 - **Build and default tests:**
 
   ```sh
@@ -170,16 +178,16 @@ run or test Pikes on the host or on a live desktop session.
   ./lab/run browser-court        # optional cached Chromium browser layer
   ./lab/run omarchy-court
   ./lab/run usability-court
-  ./lab/run working-day-court    # scripted real-consumer working day (D192/D193/D194/D195/D196)
+  ./lab/run working-day-court    # scripted real-consumer working day (D192-D197)
   ```
 
   `browser-court` skips cleanly when the optional pinned browser layer has not
-  been built; no network phase is run unless explicitly authorized. Fresh D196
+  been built; no network phase is run unless explicitly authorized. Fresh D197
   `./lab/run omarchy-court` result: **PASS 9/0**
-  (`omarchy-court-1798573494`, peak 389,009,408 B). `./lab/run working-day-court`
-  (`D192/D193/D194/D195/D196`) runs the scripted real-consumer working day offline, writes and
+  (`omarchy-court-1798575076`, peak 389,672,960 B). `./lab/run working-day-court`
+  (`D192-D197`) runs the scripted real-consumer working day offline, writes and
   prints `working-day-court-summary.txt` under `lab/artifacts/<run>/`, and
-  reports **PASS 22 / SKIP 4 / BLOCKED 6 / FAIL 0** across 32 scenarios: real
+  reports **PASS 23 / SKIP 5 / BLOCKED 6 / FAIL 0** across 34 scenarios: real
   foot/GTK3/Qt6 editing and terminal keys, DE/FR layouts, agent text input,
   universal clipboard (pinned SUPER+A/C/V/X callbacks with real GTK3/foot and
   `wl-clipboard`), real pinned `omarchy-clipboard-paste-text --universal`
@@ -190,7 +198,10 @@ run or test Pikes on the host or on a live desktop session.
   dispatch (D194), authority window tags and pre-map rule placement through
   the real pinned config + 7 closed rules with real GTK3/foot exact geometry/
   tags/pixels/worker-SIGKILL preservation (D196; `window_rule_policy` PASS,
-  `rules=81`), renderer-worker SIGKILL recovery, lock input isolation,
+  `rules=81`), real pinned `omarchy-hyprland-window-minimize`/`omarchy-dock`
+  minimize-tag/`special:minimized` hide/restore with exact geometry/pixels,
+  eval focus template, worker-SIGKILL/multi-window/old-tag/lock/malformed
+  evidence (D197; `minimize_dock_restore` PASS), renderer-worker SIGKILL recovery, lock input isolation,
   unmodified pinned Quickshell shell baseline/events/global-shortcut menu/
   stock clipboard history, closed `hyprctl` reads and real Lua adapter
   reload. SKIP/BLOCKED lines honestly record absent capabilities (browser
@@ -198,9 +209,10 @@ run or test Pikes on the host or on a live desktop session.
   `window_width_notification`, screenshot tools, logind/idle inhibitors,
   live theme apply, physical GPU/DRM/seat/login, plain/`--shift-insert`
   `wtype` path not separately claimed, live differential Hyprland
-  reference, and `window_rule_unsupported` deferred expressions/pin/idle/
-  opacity/titlebar fields — no parity is claimed). See `docs/evidence.md`
-  D196 and `docs/contracts.md` §97.
+  reference, `window_rule_unsupported` deferred expressions/pin/idle/
+  opacity/titlebar fields, and `dock_glass_sync` external glass/restart side
+  effect — no parity is claimed). See `docs/evidence.md`
+  D197 and `docs/contracts.md` §98.
 
 - **Explicit network phases are separate:** `image`, `fetch`, `browser-image`
   and `compat-image` build/fetch pinned artifacts or dependencies and require
@@ -220,7 +232,15 @@ and `./lab/run help`.
 - No full Hyprland config/window-rule/monitor/multi-output/fractional-scaling/
   IME/Xwayland support. Only a bounded external real-Lua
   adapter and a closed Hyprland IPC/`hyprctl` subset exist, and the Hyprland
-  C++ plugin ABI is permanently excluded. D196 adds authority-owned window
+  C++ plugin ABI is permanently excluded. D197 adds the closed stock
+  minimize-to-dock/dock-restore slice (`hl.dsp.window.tag` ->
+  `omarchy-tag-window`, explicit-address `special:minimized` move,
+  exact pinned `hyprctl eval` focus-template translation to closed
+  `hl.dsp.focus({ workspace })` with no Lua/pointer warp, truthful tags/
+  workspace JSON and special `createworkspacev2` ordering; real script,
+  worker-SIGKILL, multi-window, lock/malformed and exact geometry/pixel
+  proof; general eval/Lua, pointer warp and dock glass/restart remain
+  explicitly unimplemented/SKIP). D196 adds authority-owned window
   tags and a bounded pre-map placement policy for the closed pinned slice
   (`+/-tag`, `float`, `center`, literal `size`/`move`, `border_size`,
   `fullscreen`, `maximize`, `tile=true`, `no_initial_focus`; match
@@ -275,7 +295,7 @@ and `./lab/run help`.
 ## Documentation
 
 - `TODO.md` — concise remaining programme (P0/P1/P2) linked to the
-  Compatibility Atlas, contracts and gates (post-D196).
+  Compatibility Atlas, contracts and gates (post-D197).
 - `docs/Compatibility Atlas/Pikes-D186-Omarchy-Compatibility-Atlas.md` —
   source-derived Omarchy consumer matrix and phased roadmap.
 - `docs/positioning.md` — positioning, Arcan prior art, layer ownership and

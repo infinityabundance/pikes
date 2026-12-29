@@ -21,11 +21,17 @@
 //!   `getoption NAME` commands only (blank-line separated JSON chunks).
 //! * `-j devices` synthetic single fixed static-US keyboard seat (stub-backed;
 //!   Pikes has no physical devices or layout switching).
-//! * `hyprctl hyprsunset ...`, `keyword`, `reload`, `eval`, `binds`,
-//!   `instances`, `switchxkblayout`, plain `activeworkspace`/`activewindow`,
-//!   `layers`, `monitors all`, arbitrary option names and malformed/oversized
-//!   arguments are rejected explicitly (nonzero exit, bounded stderr, no
-//!   stdout, no fabricated success).
+//! * `eval <template>` accepts only the exact normalized pinned
+//!   `omarchy-hyprland-window-minimize` focus-without-warp Lua template with
+//!   one digits-only workspace id, translated to the existing closed
+//!   `hl.dsp.focus({ workspace = "N" })` dispatch (Pikes never warps the
+//!   pointer, so `cursor.no_warps` semantics hold inherently). No Lua is
+//!   evaluated in the shim, adapter or authority.
+//! * `hyprctl hyprsunset ...`, `keyword`, `reload`, all other `eval` strings,
+//!   `binds`, `instances`, `switchxkblayout`, plain `activeworkspace`/
+//!   `activewindow`, `layers`, `monitors all`, arbitrary option names and
+//!   malformed/oversized arguments are rejected explicitly (nonzero exit,
+//!   bounded stderr, no stdout, no fabricated success).
 //!
 //! Arguments are bounded in count/length/total bytes and restricted to
 //! printable ASCII without control characters. Output JSON bytes are stable.
@@ -178,6 +184,28 @@ fn parse_batch(spec: &str) -> Result<Vec<OptionName>, ShmError> {
     Ok(options)
 }
 
+/// Closed pinned `omarchy-hyprland-window-minimize` focus-without-warp
+/// template: exact normalized structure, one digits-only workspace id.
+pub fn parse_eval_focus_workspace(text: &str) -> Option<&str> {
+    let trimmed = text.trim();
+    if trimmed.len() > 512 {
+        return None;
+    }
+    let rest = trimmed.strip_prefix("local focus = hl.dsp.focus({ workspace = \"")?;
+    let (workspace, tail) = rest.split_once(
+        "\" })\n  if hl.get_config('cursor.no_warps') then\n    return hl.dispatch(focus)\n  end\n\n  hl.config({ cursor = { no_warps = true } })\n  local ok, result = pcall(hl.dispatch, focus)\n  hl.config({ cursor = { no_warps = false } })\n  if not ok then\n    error(result)\n  end\n  return result",
+    )?;
+    if !tail.is_empty()
+        || workspace.is_empty()
+        || workspace.len() > 4
+        || workspace.starts_with('0')
+        || !workspace.bytes().all(|byte| byte.is_ascii_digit())
+    {
+        return None;
+    }
+    Some(workspace)
+}
+
 /// Parse one bounded `hyprctl` argv (without argv[0]).
 pub fn parse_args(args: &[String]) -> Result<Command, ShmError> {
     if args.is_empty() {
@@ -186,8 +214,9 @@ pub fn parse_args(args: &[String]) -> Result<Command, ShmError> {
     if args.len() > MAX_ARGS {
         return Err(ShmError::TooManyArgs);
     }
+    let eval_template = args.len() == 2 && args[0] == "eval";
     let mut total = 0usize;
-    for arg in args {
+    for (index, arg) in args.iter().enumerate() {
         if arg.is_empty() {
             return Err(ShmError::Empty);
         }
@@ -198,7 +227,11 @@ pub fn parse_args(args: &[String]) -> Result<Command, ShmError> {
         if total > MAX_TOTAL_ARG_BYTES {
             return Err(ShmError::TotalTooLong);
         }
-        if !arg.bytes().all(|byte| (0x20..=0x7e).contains(&byte)) {
+        let allow_lf = eval_template && index == 1;
+        if !arg
+            .bytes()
+            .all(|byte| (0x20..=0x7e).contains(&byte) || (allow_lf && byte == b'\n'))
+        {
             return Err(ShmError::InvalidChar);
         }
     }
@@ -273,6 +306,18 @@ pub fn parse_args(args: &[String]) -> Result<Command, ShmError> {
                 return Err(ShmError::Usage);
             }
             Ok(Command::Dispatch(words[1].to_string()))
+        }
+        "eval" => {
+            if json {
+                return Err(ShmError::UnexpectedJson);
+            }
+            if words.len() != 2 {
+                return Err(ShmError::Usage);
+            }
+            let workspace = parse_eval_focus_workspace(words[1]).ok_or(ShmError::Unsupported)?;
+            Ok(Command::Dispatch(format!(
+                "hl.dsp.focus({{ workspace = \"{workspace}\" }})"
+            )))
         }
         _ => Err(ShmError::Unsupported),
     }
@@ -474,6 +519,56 @@ mod tests {
             chunks[2],
             "{\"option\":\"animations:enabled\",\"int\":0,\"bool\":false}"
         );
+    }
+
+    fn eval_template(workspace: &str) -> String {
+        format!(
+            "\n  local focus = hl.dsp.focus({{ workspace = \"{workspace}\" }})\n  if hl.get_config('cursor.no_warps') then\n    return hl.dispatch(focus)\n  end\n\n  hl.config({{ cursor = {{ no_warps = true }} }})\n  local ok, result = pcall(hl.dispatch, focus)\n  hl.config({{ cursor = {{ no_warps = false }} }})\n  if not ok then\n    error(result)\n  end\n  return result\n"
+        )
+    }
+
+    #[test]
+    fn parses_only_exact_pinned_eval_focus_template() {
+        for workspace in ["1", "2", "10"] {
+            let template = eval_template(workspace);
+            assert_eq!(parse_eval_focus_workspace(&template), Some(workspace));
+            assert_eq!(
+                parse_args(&args(&["eval", template.as_str()])),
+                Ok(Command::Dispatch(format!(
+                    "hl.dsp.focus({{ workspace = \"{workspace}\" }})"
+                )))
+            );
+        }
+        let valid = eval_template("2");
+        for bad in [
+            "hl.config({})".to_string(),
+            valid.replace("workspace = \"2\"", "workspace = \"m+1\""),
+            valid.replace("workspace = \"2\"", "workspace = \"0\""),
+            valid.replace("workspace = \"2\"", "workspace = \"02\""),
+            valid.replace("no_warps = true", "no_warps = false"),
+            valid.replace("return result", "return result end"),
+            format!("{valid}\nhl.dsp.exec_cmd('true')"),
+            valid.replace('\n', "\r\n"),
+            "x".repeat(513),
+        ] {
+            assert!(
+                parse_eval_focus_workspace(&bad).is_none(),
+                "accepted {bad:?}"
+            );
+            assert!(
+                parse_args(&args(&["eval", bad.as_str()])).is_err(),
+                "parse_args accepted invalid eval {bad:?}"
+            );
+        }
+        let template = eval_template("2");
+        for raw in [
+            vec!["eval"],
+            vec!["eval", template.as_str(), "extra"],
+            vec!["-j", "eval", template.as_str()],
+            vec!["eval", template.as_str(), "-j"],
+        ] {
+            assert!(parse_args(&args(&raw)).is_err(), "accepted {raw:?}");
+        }
     }
 
     #[test]

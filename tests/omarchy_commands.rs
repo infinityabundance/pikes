@@ -661,6 +661,27 @@ fn omarchy_window_commands_drive_wm_and_reject_invalid_input() {
         ),
         ("omarchy-move-window 999999 2", "err unknown window"),
         (
+            "omarchy-tag-window",
+            "err usage: omarchy-tag-window WINDOW_ID +|-NAME",
+        ),
+        (
+            "omarchy-tag-window 1",
+            "err usage: omarchy-tag-window WINDOW_ID +|-NAME",
+        ),
+        (
+            "omarchy-tag-window 1 +ok extra",
+            "err usage: omarchy-tag-window WINDOW_ID +|-NAME",
+        ),
+        ("omarchy-tag-window abc +ok", "err invalid window id"),
+        ("omarchy-tag-window 1 ok", "err invalid window tag"),
+        ("omarchy-tag-window 1 +", "err invalid window tag"),
+        (
+            "omarchy-tag-window 1 +bad name",
+            "err usage: omarchy-tag-window WINDOW_ID +|-NAME",
+        ),
+        ("omarchy-tag-window 1 +bad/name", "err invalid window tag"),
+        ("omarchy-tag-window 999999 +ok", "err unknown window"),
+        (
             "omarchy-close-window",
             "err usage: omarchy-close-window WINDOW_ID",
         ),
@@ -763,6 +784,94 @@ fn omarchy_window_commands_drive_wm_and_reject_invalid_input() {
 }
 
 #[test]
+fn omarchy_window_tag_commands_are_idempotent_bounded_and_report_truth() {
+    let sess = SessionProc::launch_wm(1000, 3000, None);
+    sess.wait_epoch_running(1, T);
+    let mut client = WmFixtureClient::connect(&sess.socket_path, true).expect("connect client");
+    client.set_app_id("pikes.alpha");
+    client
+        .commit_solid(COL_A, 320, 240, T)
+        .expect("commit solid");
+    let layout = wait_layout(
+        &sess,
+        |entries| entries.len() == 1 && entries[0].visible && entries[0].focused,
+        "one visible focused window",
+    );
+    let key = layout[0].key();
+    let response = wait_state(
+        &sess,
+        |state| parse_state_windows(state).len() == 1,
+        "window metadata line",
+    );
+    let id = parse_state_windows(&response)[0].id;
+    let baseline_status = sess.status();
+    let add = format!("omarchy-tag-window {id} +omarchy-minimized-from-1");
+    assert_eq!(
+        ctl_ok(&sess, &add).trim_end(),
+        format!("ok wm-tag-window {id} +omarchy-minimized-from-1")
+    );
+    let tagged = wait_state(
+        &sess,
+        |state| {
+            state
+                .lines()
+                .any(|line| line == format!("window_tags={key},omarchy-minimized-from-1"))
+        },
+        "authority tag applied",
+    );
+    assert_eq!(sess.status()["wm_layout"], baseline_status["wm_layout"]);
+    assert_eq!(sess.status()["wm_focus"], baseline_status["wm_focus"]);
+    assert_eq!(
+        ctl_ok(&sess, &add).trim_end(),
+        format!("ok wm-tag-window {id} +omarchy-minimized-from-1")
+    );
+    assert_eq!(sess.ctl("omarchy-state"), tagged);
+    let absent = format!("omarchy-tag-window {id} -omarchy-minimized-from-2");
+    assert_eq!(
+        ctl_ok(&sess, &absent).trim_end(),
+        format!("ok wm-tag-window {id} -omarchy-minimized-from-2")
+    );
+    assert_eq!(sess.ctl("omarchy-state"), tagged);
+    let add_two = format!("omarchy-tag-window {id} +omarchy-minimized-from-2");
+    ctl_ok(&sess, &add_two);
+    let remove_one = format!("omarchy-tag-window {id} -omarchy-minimized-from-1");
+    assert_eq!(
+        ctl_ok(&sess, &remove_one).trim_end(),
+        format!("ok wm-tag-window {id} -omarchy-minimized-from-1")
+    );
+    wait_state(
+        &sess,
+        |state| {
+            state
+                .lines()
+                .any(|line| line == format!("window_tags={key},omarchy-minimized-from-2"))
+        },
+        "old workspace tag removed",
+    );
+    ctl_ok(
+        &sess,
+        &format!("omarchy-tag-window {id} -omarchy-minimized-from-2"),
+    );
+    for index in 0..8 {
+        ctl_ok(&sess, &format!("omarchy-tag-window {id} +tag-{index}"));
+    }
+    let full = sess.ctl("omarchy-state");
+    assert_eq!(
+        sess.ctl(&format!("omarchy-tag-window {id} +tag-overflow"))
+            .trim_end(),
+        "err window tag limit"
+    );
+    assert_eq!(sess.ctl("omarchy-state"), full);
+    assert_eq!(
+        sess.ctl(&format!("omarchy-tag-window {id} -tag-overflow"))
+            .trim_end(),
+        format!("ok wm-tag-window {id} -tag-overflow")
+    );
+    assert_eq!(sess.ctl("omarchy-state"), full);
+    assert_eq!(sess.status()["wm_layout"], baseline_status["wm_layout"]);
+}
+
+#[test]
 fn omarchy_window_commands_fail_closed_without_wm() {
     let sess = SessionProc::launch(1000, 3000, None);
     sess.wait_epoch_running(1, T);
@@ -773,6 +882,7 @@ fn omarchy_window_commands_fail_closed_without_wm() {
         "omarchy-focus-window 1",
         "omarchy-focus-direction right",
         "omarchy-move-window 1 2 follow",
+        "omarchy-tag-window 1 +omarchy-minimized-from-1",
         "omarchy-close-window 1",
         "omarchy-toggle-float 1",
         "omarchy-toggle-fullscreen 1",
@@ -827,6 +937,7 @@ fn omarchy_window_commands_reject_while_locked() {
         format!("omarchy-focus-window {id}"),
         "omarchy-focus-direction right".to_string(),
         format!("omarchy-move-window {id} 2 follow"),
+        format!("omarchy-tag-window {id} +omarchy-minimized-from-1"),
         format!("omarchy-close-window {id}"),
         format!("omarchy-toggle-float {id}"),
         format!("omarchy-toggle-fullscreen {id}"),

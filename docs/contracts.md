@@ -12093,3 +12093,61 @@ accelerated paths.
   blocks on the adapter, pending maps map before validation/lock cancellation,
   callbacks/snapshots leak on cancel, authority tags/geometry do not survive
   worker SIGKILL, or JSON/state reporting is not truthful.
+
+## 98. Stock minimize-to-dock and dock restore (D197)
+
+- **Closed `window.tag` dispatch.** `src/compat_adapter/hypr_ipc.rs` accepts
+  only `hl.dsp.window.tag({ tag = "+name"|"-name", window = <window ref> })`
+  with required `+`/`-`, a bounded valid tag name 1..=32 ASCII
+  alphanumeric/`_`/`-`/`.`/`*`, and optional `window` ref resolving to the
+  focused snapshot window; malformed/missing sign/empty/oversized/bad-char/
+  duplicate/extra fields/unknown window are rejected. It emits exactly
+  `omarchy-tag-window <window_id> +|-name`.
+- **Authority tag command/reducer.** `src/session/control.rs` adds closed
+  `omarchy-tag-window WINDOW_ID +/-NAME` (usage/`err invalid window id`/
+  `err invalid window tag`/`err unknown window`/`err wm disabled`/`err
+  locked`/`err window tag limit`; success `ok wm-tag-window <id> +|-name`).
+  `src/core/wm.rs` adds `WmCommand::TagWindow` (owned `String`, `WmCommand`
+  is `Clone`, not `Copy`) and `tag_window_in`/`validate_window_tag` using D196
+  bounds (`MAX_WINDOW_TAGS=8`, `MAX_TAG_BYTES=32`, `MAX_TOTAL_TAG_BYTES=120`):
+  add dedups, absent remove is a successful no-op, overflow is explicit and
+  non-mutating, tags change no geometry/focus and appear in authority
+  `omarchy-state`/Hypr JSON `tags`/activewindow. Explicit-address normal and
+  `special:<name>` `window.move` with `follow` remain the D183/D196 closed
+  reducer reused for `special:minimized` hide/restore.
+- **Bounded `hyprctl eval` template.** `src/compat_adapter/hyprctl.rs`
+  accepts only `eval <template>` where the normalized template is exactly the
+  pinned `omarchy-hyprland-window-minimize` focus-without-warp Lua text
+  (<=512 bytes, exact lines/indentation, one digits-only non-zero workspace
+  id <=4 digits) and translates it to the existing closed dispatch
+  `hl.dsp.focus({ workspace = "N" })` -> authority `omarchy-workspace N`.
+  Pikes never warps the pointer so `cursor.no_warps` semantics hold
+  inherently; no Lua is evaluated in shim/adapter/authority. All other eval
+  strings, wrong arg counts, `-j` eval, CR/control/newline outside the exact
+  template, injected trailing code and oversized text are rejected with
+  bounded stderr; direct IPC `eval ...` remains invalid/unknown.
+- **Special-workspace event ordering.** A named special workspace newly
+  present with `windows > 0` in the next snapshot emits
+  `createworkspacev2>>-<id>,special:<name>` before move/active events; newly
+  appearing empty specials keep the activespecial-only contract. This keeps
+  real Quickshell workspace tracking clean for `special:minimized`.
+- **Evidence / non-claims.** `working-day-court-1798575045`/
+  `-1798575219` PASS **23/5/6/0 across 34** with new
+  `minimize_dock_restore` (real pinned minimize/dock scripts, authority and
+  JSON tags, hidden `special:minimized`, exact `12,38,296x190` geometry and
+  restored interior pixels, eval focus return, worker-SIGKILL preservation,
+  multi-window exact restore, old-tag replacement from workspace 2, lock/
+  malformed bounded refusal, `dock_glass_sync` honest SKIP);
+  `test-1798575248` 643/0/50; `budget-1798575297` PASS with measured Hyprland
+  adapter and deployment stripped binary ceiling revisions documented in
+  `lab/budgets.env`; `footprint-1798575358` `budget_verdict=yes`; courts
+  `lua-adapter-court-1798575068`, `omarchy-court-1798575076` 9/0,
+  `lock-court-1798575167` 4/0, `wm-court-1798575172` 2/0,
+  `capture-court-1798575175` 1/0, `usability-court-1798574981`/
+  `-1798574997`. Explicit SKIP/not-claimed: general eval/Lua/expressions,
+  pointer warp, external dock glass/restart-hyprctl, shell-config refresh
+  side effect, window-pop/transparency/group/titlebar, monitor-relative
+  rules, differential/physical/full certification; no diagnose schema change
+  (`field_count=76`). Reverse if any non-closed tag/eval is accepted, tag
+  bounds/idempotence/truth fail, geometry/focus/tags do not survive worker
+  SIGKILL, or real minimize/dock restore/tag/workspace oracles diverge.

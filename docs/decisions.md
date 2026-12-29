@@ -14922,3 +14922,105 @@ integration or model is implemented.
   `pinned`/`tags` is not truthful from authority state; the pinned real-app
   geometry/pixel/configure oracles change; or any deferred item is claimed
   without tests.
+
+## D197 — Stock Omarchy minimize-to-dock and dock restore
+
+- **Observed pinned consumer and goal.** Pinned Omarchy v4.6.3
+  (`470ba00c2fc246eaa5903863d9a81c48225687e1`) `bin/omarchy-hyprland-window-minimize`
+  (48 lines; bound to `SUPER+M` at `default/hypr/bindings/tiling.lua:35` ->
+  installed exec alias) reads `hyprctl activewindow -j` (or explicit address
+  via `clients -j`) for `address` + `workspace.id`, checks
+  `[[ $(omarchy-dock visibility) != "off" ]] || exit 0` (reads `shell.json`
+  through `omarchy-shell-config`), removes old tags matching
+  `^omarchy-minimized-from-[0-9]+$` through
+  `hl.dsp.window.tag({ tag = "-$tag", window = "address:$address" })`, adds
+  `+omarchy-minimized-from-$WORKSPACE`, dispatches
+  `hl.dsp.window.move({ workspace = "special:minimized", follow = false,
+  window = "address:$ADDRESS" })`, then runs `hyprctl eval "..."` with a fixed
+  10-line focus-without-warp template using `hl.dsp.focus({ workspace =
+  "$WORKSPACE" })`, `hl.get_config('cursor.no_warps')` and
+  `hl.config({cursor={no_warps=...}})`. Pinned `bin/omarchy-dock` (lines
+  ~63-70 `restore_minimized`) reads `hyprctl clients -j`, selects
+  `.workspace.name == "special:minimized"`, extracts the digits from tag
+  `omarchy-minimized-from-<n>` and dispatches
+  `hl.dsp.window.move({ workspace = "$workspace", follow = false, window =
+  "address:$address" })`; `cmd_visibility off` then calls
+  `sync_glass`/`omarchy-restart-hyprctl` (external side effects). D197 closes
+  this observed stock minimize/restore path without adding general eval/Lua
+  or a second WM state machine.
+- **Closed `window.tag` dispatch and authority command.** `hypr_ipc.rs`
+  accepts only `hl.dsp.window.tag({ tag = "+name"|"-name", window = <window
+  ref> })` (window optional = focused snapshot; sign required; bounded
+  `valid_window_tag` name 1..=32 ASCII alphanumeric/`_`/`-`/`.`/`*`; malformed,
+  missing sign, empty/oversized/bad-char, duplicate/extra fields and unknown
+  windows rejected) and emits `omarchy-tag-window <id> +|-name`. Authority
+  `src/session/control.rs` parses the closed command with usage/`err invalid
+  window id`/`err invalid window tag`/`err unknown window`/`err wm
+  disabled`/`err locked`/`err window tag limit`; `src/core/wm.rs` adds
+  `WmCommand::TagWindow` (now owned `String`, so `WmCommand` is `Clone` not
+  `Copy`) and `tag_window_in`/`validate_window_tag` applying D196 bounds
+  (`MAX_WINDOW_TAGS=8`, `MAX_TAG_BYTES=32`, `MAX_TOTAL_TAG_BYTES=120`).
+  Duplicate add and absent remove are successful idempotent no-ops; overflow
+  is an explicit error with no mutation; tags do not change geometry/focus
+  and are reported through `omarchy-state` `window_tags`, Hypr JSON `tags`
+  and `activewindow`; tag meta changes advance the normal WM authority state
+  generation/layout metadata transaction. Existing `window.move` parser and
+  `MoveToSpecial`/`MoveToWorkspace` reducer already supported explicit
+  address + normal/special + `follow` from D183/D196 and are reused unchanged
+  for `special:minimized` hide/restore.
+- **Bounded `hyprctl eval` subset.** `hyprctl.rs` recognizes only the exact
+  normalized pinned focus-without-warp template (`trim()` + exact prefix and
+  10-line body, <=512 bytes) extracting one digits-only non-zero workspace id
+  (<=4 digits, no leading zero), and translates it to the existing closed
+  dispatch `hl.dsp.focus({ workspace = "N" })` -> authority
+  `omarchy-workspace N`. No Lua is evaluated in shim, adapter or authority;
+  Pikes never warps the pointer, so `cursor.no_warps` semantics hold
+  inherently. Any other eval string, missing/extra args, JSON flag,
+  malformed template, CR/control char, injected trailing code or oversized
+  template is rejected with bounded stderr; raw socket `eval ...` remains
+  invalid/unknown.
+- **Special-workspace event truth.** A newly occupied named special workspace
+  that was absent from the previous snapshot now emits
+  `createworkspacev2>>-<id>,special:<name>` before `movewindowv2`/active
+  events so the real Quickshell shell tracks it (fixes observed real-shell
+  warning for `special:minimized`); newly appearing empty specials keep the
+  existing activespecial-only event contract.
+- **Real pinned script, recovery and lock evidence.** `working-day-court`
+  new `minimize_dock_restore` PASS with the real unmodified pinned scripts
+  and private `hyprctl` shim under a private `HOME` shell.json fixture
+  (`dock.visibility="always"`, `dock.background="none"`): single real foot
+  minimize (`geometry=12,38,296x190`, authority/client tag
+  `omarchy-minimized-from-1`, workspace `special:minimized`, hidden from
+  layout, focus not stuck, eval template returns focus/workspace), worker
+  SIGKILL preserving tags/special membership/frame/worker pid/epoch, real
+  `omarchy-dock visibility off` restore returning exact geometry and interior
+  pixels with retained tag, two-window minimize of the focused second window
+  keeping the first visible/focused and restoring both exact tiled columns,
+  second minimize after moving to workspace 2 removing old tag and adding
+  `omarchy-minimized-from-2` then restoring to workspace 2, lock refusal for
+  the real minimize script plus direct tag/move/eval dispatch
+  (`err locked`, no mutation), and bounded malformed tag/move/eval rejection.
+  The `dock_glass_sync` line is explicit SKIP because the private fixture
+  `background=none` avoids the external glass/`omarchy-restart-hyprctl`
+  side effect; only minimize/restore dispatch and visibility commit are
+  claimed.
+- **Evidence and non-claims.** `working-day-court-1798575045`/
+  `-1798575219` PASS **23 PASS / 5 SKIP / 6 BLOCKED / 0 FAIL across 34
+  scenarios** (plus earlier passing `-1798574683`), new scenario
+  `minimize_dock_restore`; `test-1798575248` **643/0/50**; `budget-1798575297`
+  PASS and `footprint-1798575358` `budget_verdict=yes` with measured
+  revisions; `lua-adapter-court-1798575068`, `omarchy-court-1798575076` 9/0,
+  `lock-court-1798575167` 4/0, `wm-court-1798575172` 2/0,
+  `capture-court-1798575175` 1/0, `usability-court-1798574981`/
+  `-1798574997`. Explicit non-claims: no general eval/Lua/expression support,
+  no pointer-warp emulation, no dock shell glass/restart-hyprctl side effect,
+  no window-pop/transparency/pin/group/titlebar behavior, no monitor-relative
+  rule expressions, no diagnose schema change (`field_count=76`) and no
+  differential Hyprland/physical/full-certification claim.
+- **Reverse if:** arbitrary `window.tag` names/signs or non-closed eval text
+  are accepted; authority tag add/remove exceeds D196 bounds, mutates
+  geometry/focus or loses tags across worker recovery/lock; the pinned
+  minimize/restore scripts fail to produce the exact tag/special/geometry/
+  pixel/focus oracles; `special:minimized` restore does not return to the
+  recorded original workspace; or external dock glass/restart side effects
+  are claimed without separate evidence.

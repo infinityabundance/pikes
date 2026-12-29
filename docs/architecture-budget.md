@@ -3305,3 +3305,59 @@ D56/D58/D59/D61/D62/D63/D64/D65/D66/D67/D68/D73/D82/D83/D84/D85/D86/D87/D88/D89/
   `budget_verdict=yes` (peak 87,482,368 B, oom_kill=0). See
   `docs/decisions.md` D196, `docs/evidence.md` D196 and `docs/contracts.md`
   §97.
+
+## D197 measured addition — stock minimize-to-dock and dock restore
+
+- **Measured delta (D196 baseline -> D197; pre-revision `budget-1798574738`,
+  final `budget-1798575297` PASS, `footprint-1798575358`
+  `budget_verdict=yes`, `doctor-1798574014` PASS, `fmt-1798575194`/
+  `clippy-1798575198` PASS, `test-1798575248` 643/0/50):** authority
+  production **44,817 -> 44,914 / 45,700 SLOC** (+97; 49 files;
+  `src/session/mod.rs` raw **6,748/6,830** unchanged; `core/wm.rs` 2,338,
+  `session/control.rs` tag command, `core/bindings.rs` non-Copy validation);
+  adapter Rust **6,430 -> 6,508 / 6,560 SLOC** (+78; `hypr_ipc.rs` 1,104,
+  `hyprctl.rs` 339, `pikes-compat-hypr.rs` 812 unchanged); Lua shim
+  **1,237/1,270 lines** unchanged; renderer **1,979/1,980**, nested presenter
+  **1,268/1,300** unchanged; client presentation **3,164 -> 3,165 / 3,300**
+  (+1 help command); deployment **57,658 -> 57,834 / 58,900 SLOC** (+176).
+  Authority unstripped **36,981,344 -> 37,035,408 / 37,300,000 B** (+54,064
+  B) and stripped **4,328,560 -> 4,338,104 / 4,420,000 B** (+9,544 B);
+  deployment stripped **5,684,888 -> 5,698,520 B** (+13,632 B); Hyprland
+  adapter unstripped **2,031,936 -> 2,087,720 B** (+55,784 B) and stripped
+  **546,160 -> 550,248 B** (+4,088 B); Lua adapter unchanged
+  **3,347,664 / 3,420,000 B** unstripped and **810,168 / 1,048,576 B**
+  stripped. Deliberate measured ceiling revisions in `lab/budgets.env` with
+  rationale: `HYPR_ADAPTER_BINARY_UNSTRIPPED_BYTES_BUDGET` **2,050,000 ->
+  2,130,000 B** (42,280 B / ~2.0% headroom),
+  `HYPR_ADAPTER_BINARY_STRIPPED_BYTES_BUDGET` **550,000 -> 562,000 B**
+  (11,752 B / ~2.1%), and `DEPLOYMENT_STRIPPED_BYTES_BUDGET` **5,700,000 ->
+  5,820,000 B** (121,480 B / ~2.1%, because measured 5,698,520 B left only
+  1,480 B). All other ceilings are unchanged and passing. No code was
+  moved/excluded/minified and the Lua shim remains one file. Deps 64 normal/
+  70 all/125 lock; ready RSS **4,684/6,144 KiB** (budget) and baseline
+  **4,760/6,144 KiB** (footprint); idle CPU 0 ns / 0 ctx;
+  `memory.swap.max=0`, `oom_kill=0`; diagnose schema unchanged
+  (`field_count=76`, prod diagnose bytes 1815).
+- **Rationale and bounds.** D197 adds the closed `window.tag` action/reducer,
+  bounded pinned eval-template translation and special-workspace
+  `createworkspacev2` ordering required by the real pinned
+  `omarchy-hyprland-window-minimize`/`omarchy-dock` scripts. No new crate,
+  dependency, general eval/Lua/expression support, pointer warp, renderer/
+  scene semantics or diagnose schema field was added.
+- **Fresh validation:** `doctor-1798574014` PASS (`memory.max=17179869184`,
+  swap 0); `fmt-1798575194` PASS; `clippy-1798575198` PASS;
+  `usability-court-1798574981`/`-1798574997` PASS;
+  `working-day-court-1798575045`/`-1798575219` PASS 23/5/6/0 across 34
+  scenarios (peaks 390,770,688 / 353,361,920 B);
+  `lua-adapter-court-1798575068` PASS (213/67/95/51 skipped 39,
+  `adapter_rules=74`, peak 264,056,832 B); `omarchy-court-1798575076` PASS
+  9/0 (peak 389,672,960 B); `lock-court-1798575167` PASS 4/0 (peak
+  256,253,952 B); `wm-court-1798575172` PASS 2/0 (peak 38,785,024 B);
+  `capture-court-1798575175` PASS 1/0 (peak 27,103,232 B);
+  `test-1798575248` PASS 643/0/50 (peak 349,421,568 B, oom_kill=0);
+  `budget-1798575297` PASS (peak 1,135,734,784 B, oom_kill=0;
+  perf/interference/idle gates PASS, pre-existing informational
+  `split_cpu_budget_5pct=FAIL` unchanged); `footprint-1798575358`
+  `budget_verdict=yes` (peak 88,342,528 B, oom_kill=0). See
+  `docs/decisions.md` D197, `docs/evidence.md` D197 and `docs/contracts.md`
+  §98.

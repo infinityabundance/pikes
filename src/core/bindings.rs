@@ -302,7 +302,7 @@ pub fn parse_action_token(token: &str) -> Result<BindingAction, BindError> {
             }
         }
     };
-    validate_native_command(command)?;
+    validate_native_command(&command)?;
     Ok(BindingAction::Native(command))
 }
 
@@ -370,15 +370,17 @@ fn parse_workspace(raw: &str) -> Result<usize, BindError> {
     Ok(value)
 }
 
-fn validate_native_command(command: WmCommand) -> Result<(), BindError> {
+fn validate_native_command(command: &WmCommand) -> Result<(), BindError> {
     match command {
         WmCommand::SwitchWorkspace(n) | WmCommand::MoveToWorkspace { target: n, .. }
-            if n >= WORKSPACE_COUNT =>
+            if *n >= WORKSPACE_COUNT =>
         {
             return Err(BindError::InvalidWorkspace);
         }
         WmCommand::Resize { x, y }
-            if x.abs() > MAX_RESIZE_PIXELS || y.abs() > MAX_RESIZE_PIXELS || (x == 0 && y == 0) =>
+            if x.abs() > MAX_RESIZE_PIXELS
+                || y.abs() > MAX_RESIZE_PIXELS
+                || (*x == 0 && *y == 0) =>
         {
             return Err(BindError::InvalidAction);
         }
@@ -480,7 +482,7 @@ impl BindingTable {
             }
             keys.push(packed_key(record.keycode, record.modifiers));
             match &record.action {
-                BindingAction::Native(command) => validate_native_command(*command)?,
+                BindingAction::Native(command) => validate_native_command(command)?,
                 BindingAction::DispatchAlias(alias) => validate_alias(alias)?,
                 BindingAction::GlobalShortcut(target) => validate_global_target(target)?,
             }

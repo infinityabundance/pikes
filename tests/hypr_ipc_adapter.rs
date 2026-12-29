@@ -685,6 +685,9 @@ fn hypr_ipc_serves_state_dispatch_events_and_refusals() {
         format!("hl.dsp.window.alter_zorder({{ window = \"address:{addr_a}\" }})"),
         format!("hl.dsp.window.pin({{ window = \"address:{addr_a}\" }})"),
         format!("hl.dsp.window.tag({{ window = \"address:{addr_a}\" }})"),
+        format!("hl.dsp.window.tag({{ tag = \"+bad name\", window = \"address:{addr_a}\" }})"),
+        "hl.dsp.window.tag({ tag = \"+omarchy-minimized-from-1\", window = \"address:deadbeef\" })"
+            .to_string(),
         format!("hl.dsp.window.resize({{ window = \"address:{addr_a}\", x = 1 }})"),
         format!("hl.dsp.window.center({{ window = \"address:{addr_a}\" }})"),
         "hl.dsp.layout(\"dwindle\")".to_string(),
@@ -1552,6 +1555,268 @@ fn hypr_ipc_reports_special_workspace_state_events_and_dispatch() {
     assert_eq!(map.get("workspace").map(String::as_str), Some("1"));
 }
 
+fn state_tags(response: &str) -> BTreeMap<String, Vec<String>> {
+    let mut out = BTreeMap::new();
+    for line in response.lines() {
+        if let Some(rest) = line.strip_prefix("window_tags=") {
+            let mut fields = rest.split(',');
+            let key = fields.next().unwrap_or("").to_string();
+            out.insert(key, fields.map(str::to_string).collect());
+        }
+    }
+    out
+}
+
+fn eval_focus_template(workspace: &str) -> String {
+    format!(
+        "\n  local focus = hl.dsp.focus({{ workspace = \"{workspace}\" }})\n  if hl.get_config('cursor.no_warps') then\n    return hl.dispatch(focus)\n  end\n\n  hl.config({{ cursor = {{ no_warps = true }} }})\n  local ok, result = pcall(hl.dispatch, focus)\n  hl.config({{ cursor = {{ no_warps = false }} }})\n  if not ok then\n    error(result)\n  end\n  return result\n"
+    )
+}
+
+#[test]
+fn hypr_ipc_window_tag_eval_and_minimized_dock_roundtrip() {
+    let sess = SessionProc::launch_wm(1000, 3000, None);
+    sess.wait_epoch_running(1, T);
+    let xdg = create_private_xdg(&sess);
+    let signature = format!("hypr-d197-{}", std::process::id());
+    let adapter = AdapterProc::spawn(&sess, &xdg, &signature);
+    let shim_link = create_hyprctl_symlink(&xdg);
+    let shim_work = create_shim_workdir(&xdg);
+
+    let mut alpha = WmFixtureClient::connect(&sess.socket_path, true).expect("connect alpha");
+    alpha.set_title("alpha-title");
+    alpha.set_app_id("pikes.alpha");
+    alpha
+        .commit_solid(COL_A, 320, 240, T)
+        .expect("commit alpha");
+    let (_, wins) = wait_authority(
+        &sess,
+        |_, windows| windows.len() == 1 && windows[0].visible,
+        "one mapped focused window",
+    );
+    let key = wins[0].key.clone();
+    let id = wins[0].id;
+    let addr = format!("0x{id:x}");
+    wait_request_contains(
+        &adapter,
+        "j/clients",
+        &format!("\"address\":\"{addr}\""),
+        "adapter sees alpha before dispatch",
+    );
+    let baseline = sess.status();
+
+    let tag_cmd = |op: &str, name: &str| {
+        format!("hl.dsp.window.tag({{ tag = \"{op}{name}\", window = \"address:{addr}\" }})")
+    };
+    assert_eq!(
+        adapter.dispatch(&tag_cmd("+", "omarchy-minimized-from-1")),
+        "ok"
+    );
+    let (_, _) = wait_authority(
+        &sess,
+        |_, _| {
+            state_tags(&sess.ctl("omarchy-state")).get(&key)
+                == Some(&vec!["omarchy-minimized-from-1".to_string()])
+        },
+        "tag add",
+    );
+    wait_request_contains(
+        &adapter,
+        "j/clients",
+        "\"tags\":[\"omarchy-minimized-from-1\"]",
+        "clients tag truth",
+    );
+    wait_request_contains(
+        &adapter,
+        "j/activewindow",
+        "\"tags\":[\"omarchy-minimized-from-1\"]",
+        "activewindow tag truth",
+    );
+    let tagged_state = sess.ctl("omarchy-state");
+    assert_eq!(
+        adapter.dispatch(&tag_cmd("+", "omarchy-minimized-from-1")),
+        "ok"
+    );
+    let (_, _) = wait_authority(&sess, |_, _| true, "duplicate tag settled");
+    assert_eq!(
+        state_tags(&sess.ctl("omarchy-state"))
+            .get(&key)
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        adapter.dispatch(&tag_cmd("+", "omarchy-minimized-from-2")),
+        "ok"
+    );
+    assert_eq!(
+        adapter.dispatch(&tag_cmd("-", "omarchy-minimized-from-1")),
+        "ok"
+    );
+    let (_, _) = wait_authority(
+        &sess,
+        |_, _| {
+            state_tags(&sess.ctl("omarchy-state")).get(&key)
+                == Some(&vec!["omarchy-minimized-from-2".to_string()])
+        },
+        "old workspace tag removed",
+    );
+    assert_eq!(
+        adapter.dispatch(&tag_cmd("-", "omarchy-minimized-from-2")),
+        "ok"
+    );
+    let (_, _) = wait_authority(
+        &sess,
+        |_, _| !state_tags(&sess.ctl("omarchy-state")).contains_key(&key),
+        "tag removed",
+    );
+    assert_eq!(adapter.dispatch(&tag_cmd("-", "absent")), "ok");
+    let _ = tagged_state;
+    for index in 0..8 {
+        assert_eq!(
+            adapter.dispatch(&tag_cmd("+", &format!("tag-{index}"))),
+            "ok"
+        );
+    }
+    assert_eq!(
+        adapter.dispatch(&tag_cmd("+", "tag-overflow")),
+        "err window tag limit"
+    );
+    for index in 0..8 {
+        assert_eq!(
+            adapter.dispatch(&tag_cmd("-", &format!("tag-{index}"))),
+            "ok"
+        );
+    }
+    let (_, _) = wait_authority(
+        &sess,
+        |_, _| !state_tags(&sess.ctl("omarchy-state")).contains_key(&key),
+        "overflow tags removed",
+    );
+    assert_eq!(sess.status()["wm_layout"], baseline["wm_layout"]);
+    assert_eq!(sess.status()["wm_focus"], baseline["wm_focus"]);
+
+    // Closed dispatch with explicit address/follow=false hides on a named
+    // special workspace; tags and membership survive, then restore geometrically.
+    assert_eq!(
+        adapter.dispatch(&tag_cmd("+", "omarchy-minimized-from-1")),
+        "ok"
+    );
+    assert_eq!(
+        adapter.dispatch(&format!(
+            "hl.dsp.window.move({{ workspace = \"special:minimized\", follow = false, window = \"address:{addr}\" }})"
+        )),
+        "ok"
+    );
+    wait_authority(
+        &sess,
+        |_, windows| {
+            windows
+                .iter()
+                .any(|window| window.id == id && window.workspace == 11 && !window.visible)
+        },
+        "alpha hidden on special:minimized",
+    );
+    sess.wait_status(
+        |s| {
+            s.get("workspace").is_some_and(|v| v == "1")
+                && s.get("wm_special_active").is_some_and(|v| v == "-")
+        },
+        T,
+        "minimized keeps workspace and hides special",
+    );
+    let clients = wait_request_contains(
+        &adapter,
+        "j/clients",
+        "\"workspace\":{\"id\":-1,\"name\":\"special:minimized\"}",
+        "clients minimized special workspace",
+    );
+    assert!(clients.contains(&format!("\"address\":\"{addr}\"")));
+    assert!(clients.contains("\"tags\":[\"omarchy-minimized-from-1\"]"));
+    assert!(state_tags(&sess.ctl("omarchy-state"))
+        .get(&key)
+        .is_some_and(|tags| tags == &vec!["omarchy-minimized-from-1".to_string()]));
+
+    // The pinned script's eval template translates only to a closed focus
+    // dispatch: from workspace 2 it returns to workspace 1 without warp.
+    assert_eq!(
+        adapter.dispatch("hl.dsp.focus({ workspace = \"2\" })"),
+        "ok"
+    );
+    wait_workspace(&sess, "2", "workspace 2 before eval focus");
+    let (ok, stdout, stderr) = run_shim(
+        &shim_link,
+        &shim_work,
+        &["eval", eval_focus_template("1").as_str()],
+        Some(&xdg),
+        Some(&signature),
+    );
+    assert!(
+        ok && stderr.is_empty(),
+        "eval template failed: stdout={stdout:?} stderr={stderr:?}"
+    );
+    assert_eq!(stdout, "ok\n");
+    wait_workspace(&sess, "1", "eval focus template returns workspace 1");
+    for bad in [
+        "hl.config({})".to_string(),
+        eval_focus_template("0"),
+        eval_focus_template("m+1"),
+        format!("{} extra", eval_focus_template("1")),
+        eval_focus_template("1").replace("error(result)", "os.execute('true')"),
+    ] {
+        let stderr = assert_shim_rejected(
+            &shim_link,
+            &shim_work,
+            &["eval", bad.as_str()],
+            Some(&xdg),
+            Some(&signature),
+            "malformed eval",
+        );
+        assert!(stderr.len() <= 300);
+    }
+    assert_eq!(
+        adapter.request(&format!("eval {}", eval_focus_template("2")), false),
+        "invalid request"
+    );
+
+    assert_eq!(
+        adapter.dispatch(&format!(
+            "hl.dsp.window.move({{ workspace = \"1\", follow = false, window = \"address:{addr}\" }})"
+        )),
+        "ok"
+    );
+    wait_authority(
+        &sess,
+        |map, windows| {
+            map.get("workspace").is_some_and(|v| v == "1")
+                && windows
+                    .iter()
+                    .any(|window| window.id == id && window.workspace == 1 && window.visible)
+        },
+        "alpha restored to workspace 1",
+    );
+    assert_eq!(sess.status()["wm_layout"], baseline["wm_layout"]);
+    wait_request_contains(
+        &adapter,
+        "j/clients",
+        "\"workspace\":{\"id\":1,\"name\":\"1\"}",
+        "clients restored workspace 1",
+    );
+    assert!(state_tags(&sess.ctl("omarchy-state"))
+        .get(&key)
+        .is_some_and(|tags| tags == &vec!["omarchy-minimized-from-1".to_string()]));
+    assert_eq!(
+        adapter.dispatch(&tag_cmd("-", "omarchy-minimized-from-1")),
+        "ok"
+    );
+    let (_, _) = wait_authority(
+        &sess,
+        |_, _| !state_tags(&sess.ctl("omarchy-state")).contains_key(&key),
+        "restored tag removed",
+    );
+    assert_eq!(sess.status()["wm_layout"], baseline["wm_layout"]);
+}
+
 #[test]
 fn hyprctl_shim_serves_closed_subset_and_forwards_adapter_requests() {
     let mut sess = SessionProc::launch_wm(1000, 3000, None);
@@ -1906,6 +2171,8 @@ fn hypr_ipc_answers_reads_and_rejects_dispatch_while_locked() {
         "hl.dsp.focus({ workspace = \"2\" })".to_string(),
         format!("hl.dsp.window.move({{ workspace = \"2\", window = \"address:{addr}\" }})"),
         format!("hl.dsp.window.move({{ workspace = \"special:scratchpad\", window = \"address:{addr}\" }})"),
+        format!("hl.dsp.window.move({{ workspace = \"special:minimized\", follow = false, window = \"address:{addr}\" }})"),
+        format!("hl.dsp.window.tag({{ tag = \"+omarchy-minimized-from-1\", window = \"address:{addr}\" }})"),
         "hl.dsp.workspace.toggle_special(\"scratchpad\")".to_string(),
         format!("hl.dsp.window.close({{ window = \"address:{addr}\" }})"),
         format!("hl.dsp.window.float({{ action = \"toggle\", window = \"address:{addr}\" }})"),
@@ -1946,6 +2213,18 @@ fn hypr_ipc_answers_reads_and_rejects_dispatch_while_locked() {
     assert!(stderr.contains("err locked"), "locked stderr={stderr:?}");
     assert!(stderr.len() <= 300);
     assert_eq!(adapter.dispatch("o.universal_paste"), "err locked");
+    let stderr = assert_shim_rejected(
+        &shim_link,
+        &shim_work,
+        &["eval", eval_focus_template("2").as_str()],
+        Some(&xdg),
+        Some(&signature),
+        "locked eval focus template",
+    );
+    assert!(
+        stderr.contains("err locked"),
+        "locked eval stderr={stderr:?}"
+    );
     let (ok, stdout, stderr) = run_shim(
         &shim_link,
         &shim_work,

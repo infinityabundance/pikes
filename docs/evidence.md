@@ -14572,3 +14572,90 @@ no host devices, no Python). Artifacts are fresh under `lab/artifacts/`.
   (`hyprbars`) fields, `initial_title` distinct from first-commit title
   tracking, and no differential Hyprland/physical/full-certification claim;
   no diagnose schema change (`field_count=76`).
+
+## D197 — Stock Omarchy minimize-to-dock and dock restore
+
+- **Pinned consumer verified.** `/usr/share/omarchy/bin/omarchy-hyprland-window-minimize`
+  (48 lines, pinned Super+M at `default/hypr/bindings/tiling.lua:35`) uses
+  `activewindow -j`/`clients -j` (`address` + `workspace.id`),
+  `omarchy-dock visibility` (`shell.json`), `hl.dsp.window.tag({ tag =
+  "+/-omarchy-minimized-from-<n>", window = "address:<hex>" })`,
+  `hl.dsp.window.move({ workspace = "special:minimized", follow = false,
+  window = "address:<hex>" })` and the exact 10-line `hyprctl eval`
+  focus-without-warp template (`hl.dsp.focus({ workspace = "N" })` +
+  `cursor.no_warps`). Pinned `bin/omarchy-dock` `restore_minimized` (~63-70)
+  selects `clients -j` entries with `workspace.name == "special:minimized"`,
+  extracts digits from `omarchy-minimized-from-<n>` tags and dispatches
+  `hl.dsp.window.move({ workspace = "<n>", follow = false, window =
+  "address:<hex>" })`; `visibility off` then calls `sync_glass`/
+  `omarchy-restart-hyprctl` externally.
+- **Semantics implemented.** Closed `hl.dsp.window.tag` parsing (required
+  +/- sign, valid tag 1..=32 bytes, optional focused snapshot window, rejects
+  malformed/oversized/unknown/extra) -> `omarchy-tag-window <id> +|-name`;
+  authority `control.rs` command and `core/wm.rs` `WmCommand::TagWindow`
+  reducer enforce D196 bounds (8 tags, 32/tag, 120 total), idempotent duplicate
+  add/absent remove, explicit `err window tag limit` overflow, no geometry/
+  focus change and normal authority/status/client tag reporting. Existing
+  explicit-address normal/special `window.move` reducer reused unchanged for
+  `special:minimized`. `hyprctl.rs` accepts only the exact normalized pinned
+  eval template (<=512 bytes, one digits-only 1..9999 workspace id) and
+  translates it to existing `hl.dsp.focus({ workspace = "N" })`; raw socket
+  eval and all other eval text fail closed with bounded errors (no Lua in
+  shim/adapter/authority; Pikes has no pointer warp so no_warps holds
+  inherently). Newly occupied named special workspaces emit
+  `createworkspacev2>>-<id>,special:<name>` before move events so the real
+  shell tracks `special:minimized` without warnings.
+- **Real script/worker/lock evidence.** `working-day-court-1798575045`/
+  `-1798575219` (and earlier `-1798574683`) PASS **23 PASS / 5 SKIP / 6
+  BLOCKED / 0 FAIL across 34 scenarios**, all PASS lines `claim=pikes_only`
+  software-headless 320x240; new `minimize_dock_restore` PASS:
+  `scripts=omarchy-hyprland-window-minimize,omarchy-dock`, private path
+  `hyprctl`, `geometry=12,38,296x190`, `hidden_pixel_changed=true`,
+  `restored_pixels_exact=true`, `eval_template_focus=true`,
+  `worker_kill_preserved=true`, `worker_pid_changed=true`,
+  `multi_window_restore_exact=true`, `old_tag_replaced=omarchy-minimized-from-2`,
+  `locked_refused=true`, `malformed_bounded=true` (ms=786). It exercises
+  authority `window_tags` and `hyprctl clients -j` truthful tags/workspace
+  `special:minimized`, hidden layout/focus truth, worker SIGKILL frame/tag/
+  special preservation, real `omarchy-dock visibility off` exact geometry/
+  pixel/focus restore with retained tag, second foot window minimize keeping
+  the first visible/focused and restoring both exact tiled columns, second
+  minimize after workspace-2 move removing old tag/adding from-2 and restoring
+  to workspace 2, lock refusal for the real script and direct tag/move/eval
+  shim dispatch without mutation, and bounded malformed rejection. New
+  `dock_glass_sync` SKIP records that the private `shell.json` fixture uses
+  `background=none`, so external `sync_glass`/`omarchy-restart-hyprctl` is not
+  exercised/claimed.
+- **Default/focused tests.** `tests/hypr_ipc_adapter.rs` now **7/0** (new tag
+  add/remove/overflow/state/clients/activewindow truth, explicit-address
+  special:minimized hide/restore roundtrip, exact eval template accept/return,
+  malformed eval rejection, locked tag/move/eval refusal); `hyprctl` unit
+  **22/0** (pinned eval template accept/reject matrix); `core/wm.rs` new tag
+  idempotence/bounds/layout-preservation unit; `tests/omarchy_commands.rs`
+  **5/0** (tag command usage/invalid/unknown/idempotence/overflow/state/status/
+  layout invariants); full `test-1798575248` **643 passed / 0 failed / 50
+  ignored** (peak 349,421,568 B, `oom_kill=0`).
+- **Budget/footprint and validation artifacts.** `budget-1798575297` PASS
+  (peak 1,135,734,784 B; post-revision measured
+  `HYPR_ADAPTER_BINARY_UNSTRIPPED_BYTES_BUDGET` 2,130,000 B,
+  `HYPR_ADAPTER_BINARY_STRIPPED_BYTES_BUDGET` 562,000 B,
+  `DEPLOYMENT_STRIPPED_BYTES_BUDGET` 5,820,000 B; all other ceilings
+  unchanged); `footprint-1798575358` `budget_verdict=yes` (peak 88,342,528 B).
+  `doctor-1798574014` PASS `memory.max=17179869184`; `fmt-1798575194` PASS;
+  `clippy-1798575198` PASS; `usability-court-1798574981`/`-1798574997` PASS;
+  `lua-adapter-court-1798575068` PASS; `omarchy-court-1798575076` PASS 9/0;
+  `lock-court-1798575167` PASS 4/0; `wm-court-1798575172` PASS 2/0;
+  `capture-court-1798575175` PASS 1/0. All containers `memory.max=
+  17179869184`, swap 0, `oom_kill=0`. Note: `working-day-court` D196 scenario
+  `window_rule_policy` had a pre-existing pre-kill layout race
+  (`src_w/src_h` before the fullscreen client's configured buffer commit);
+  the test now waits for configured fullscreen buffer dimensions before
+  capturing the pre-kill layout, with no production behavior change.
+- **Remaining unverified / SKIP.** General `hyprctl eval`/Lua/expressions are
+  not implemented; pointer warp is not emulated (no-op semantics only);
+  external dock shell glass/`omarchy-restart-hyprctl` side effect is SKIP
+  with background=none fixture; `omarchy-dock` shell config refresh side
+  effect is not separately asserted; window-pop/transparency/group/titlebar
+  behavior, monitor-relative rule expressions and differential/physical/full
+  certification remain unverified; no diagnose schema change
+  (`field_count=76`).

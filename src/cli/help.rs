@@ -68,6 +68,7 @@ const CTL_COMMANDS: &[&str] = &[
     "omarchy-focus-window",
     "omarchy-focus-direction",
     "omarchy-move-window",
+    "omarchy-tag-window",
     "omarchy-toggle-special",
     "omarchy-close-window",
     "omarchy-toggle-float",
@@ -397,13 +398,13 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
     CommandSpec {
         name: "ctl",
         summary: "Send one closed newline-delimited authority control command.",
-        usage: "usage: pikes ctl [--runtime-dir DIR] <status|diagnose|journal|omarchy-state|omarchy-workspace N|omarchy-focus next|prev|omarchy-focus-window ID|omarchy-focus-direction left|right|up|down|omarchy-move-window ID N|special:NAME [follow|nofollow]|omarchy-toggle-special NAME|omarchy-close-window ID|omarchy-toggle-float ID|omarchy-toggle-fullscreen ID|lock-takeover-challenge|lock-takeover-authorize NONCE|restart-presenter|quit>",
+        usage: "usage: pikes ctl [--runtime-dir DIR] <status|diagnose|journal|omarchy-state|omarchy-workspace N|omarchy-focus next|prev|omarchy-focus-window ID|omarchy-focus-direction left|right|up|down|omarchy-move-window ID N|special:NAME [follow|nofollow]|omarchy-tag-window ID +|-NAME|omarchy-toggle-special NAME|omarchy-close-window ID|omarchy-toggle-float ID|omarchy-toggle-fullscreen ID|lock-takeover-challenge|lock-takeover-authorize NONCE|restart-presenter|quit>",
         options: &[
             RUNTIME_NOTE,
             "  commands: status | diagnose | journal | omarchy-state | quit | restart-presenter",
             "  omarchy-workspace N | omarchy-focus next|prev | omarchy-focus-window ID",
             "  omarchy-focus-direction left|right|up|down",
-            "  omarchy-move-window ID N|special:NAME [follow|nofollow] | omarchy-toggle-special NAME",
+            "  omarchy-move-window ID N|special:NAME [follow|nofollow] | omarchy-tag-window ID +|-NAME | omarchy-toggle-special NAME",
             "  omarchy-close-window ID | omarchy-toggle-float ID | omarchy-toggle-fullscreen ID",
             "  lock-takeover-challenge | lock-takeover-authorize NONCE",
             "  Remaining arguments are joined with spaces into one control request line.",

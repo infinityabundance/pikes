@@ -942,3 +942,43 @@ relative expressions, pin/idle/opacity/titlebar semantics, dynamic workspace
 modes, `get_windows({tag})`, diagnose schema change (`field_count=76`) or
 differential Hyprland/physical/full-certification claim. See
 `docs/decisions.md` D196, `docs/evidence.md` D196 and `docs/contracts.md` §97.
+
+## D197 stock minimize-to-dock and dock restore snapshot
+
+Pinned `bin/omarchy-hyprland-window-minimize` (bound to Super+M at
+`default/hypr/bindings/tiling.lua:35`) and `bin/omarchy-dock`
+`restore_minimized` now run through the closed compatibility surface.
+`hl.dsp.window.tag({ tag = "+name"|"-name", window = <window ref> })`
+requires a bounded valid tag (1..=32 `[A-Za-z0-9_.*-]`, optional focused
+window), maps to `omarchy-tag-window <id> +|-name`, and the authority
+`WmCommand::TagWindow` reducer enforces D196 bounds (8 tags/32 per tag/120
+total), idempotent add/absent remove, explicit overflow error and no
+geometry/focus change, with truthful `window_tags`/clients/activewindow tags.
+Existing explicit-address `window.move` normal/`special:<name>` with `follow`
+reuses the D183/D196 reducer for `special:minimized` hide/restore.
+`hyprctl.rs` accepts only the exact normalized pinned 10-line focus-without-
+warp eval template (one digits-only non-zero workspace id, <=512 bytes) and
+translates it to existing `hl.dsp.focus({ workspace = "N" })`; all other
+eval inputs and raw socket eval fail closed with bounded errors, no Lua is
+evaluated and Pikes has no pointer warp. Newly occupied named special
+workspaces emit `createworkspacev2>>-<id>,special:<name>` before move events
+so real Quickshell tracks `special:minimized`. Real pinned-script proof in
+`working-day-court` scenario `minimize_dock_restore` PASS
+(`working-day-court-1798575045`/`-1798575219`, **23 PASS / 5 SKIP / 6 BLOCKED
+/ 0 FAIL across 34 scenarios**): tag/workspace hidden/restored geometry
+`12,38,296x190` and interior pixels, eval focus return, worker-SIGKILL
+preservation, multi-window exact restore, workspace-2 second minimize
+replacing the old tag with `omarchy-minimized-from-2`, lock/malformed bounded
+refusal; `dock_glass_sync` SKIP for external glass/restart side effect.
+Default `test-1798575248` 643/0/50; `lua-adapter-court-1798575068`,
+`usability-court-1798574981`/`-1798574997`, `omarchy-court-1798575076` 9/0,
+`lock-court-1798575167` 4/0, `wm-court-1798575172` 2/0,
+`capture-court-1798575175` 1/0; `budget-1798575297` PASS (authority
+44,914/45,700; adapter Rust 6,508/6,560; Lua shim 1,237/1,270; deployment
+57,834/58,900; Hyprland adapter unstripped 2,087,720/2,130,000 B, stripped
+550,248/562,000 B; deployment stripped 5,698,520/5,820,000 B with documented
+measured revisions) and `footprint-1798575358` `budget_verdict=yes`, all
+`oom_kill=0`. No general eval/Lua, pointer warp, dock glass/restart side
+effect, window-pop/transparency/group/titlebar, diagnose schema change
+(`field_count=76`) or differential/physical/full-certification claim. See
+`docs/decisions.md` D197, `docs/evidence.md` D197 and `docs/contracts.md` §98.

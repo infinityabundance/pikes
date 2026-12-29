@@ -783,6 +783,41 @@ change (`field_count=76`). This does not promote any gate above; drop-in
 compatibility remains OPEN/NOT MET. See `docs/decisions.md` D196,
 `docs/evidence.md` D196 and `docs/contracts.md` §97.
 
+**D197 stock minimize-to-dock and dock restore status update:** the observed
+pinned `omarchy-hyprland-window-minimize` and `omarchy-dock` restore path now
+runs end-to-end through the closed adapter/authority surface. `window.tag`
+(`+/-name` required, bounded D196 tag charset/length, optional focused
+snapshot window) maps to authority `omarchy-tag-window` with bounded
+`WmCommand::TagWindow` idempotent add/remove and explicit overflow error;
+existing explicit-address `window.move` to `special:minimized` with
+`follow=false` is reused; `hyprctl eval` accepts only the exact normalized
+pinned focus-without-warp template and translates it to the existing closed
+`hl.dsp.focus({ workspace = "N" })` (no Lua evaluation/pointer warp; all
+other eval rejected with bounded errors); newly occupied named special
+workspaces emit `createworkspacev2` before move events. Real pinned-script
+proof in `working-day-court` scenario `minimize_dock_restore` PASS
+(`working-day-court-1798575045`/`-1798575219`, **23 PASS / 5 SKIP / 6
+BLOCKED / 0 FAIL across 34 scenarios**): tags/workspace hidden/restored
+geometry `12,38,296x190` and pixels, eval focus return, worker-SIGKILL
+preservation, multi-window exact restore, workspace-2 old-tag replacement,
+lock/malformed bounded refusal; external `dock_glass_sync` explicitly SKIP
+(background=none fixture). Default `test-1798575248` 643/0/50; courts
+`lua-adapter-court-1798575068`, `usability-court-1798574981`/
+`-1798574997`, `omarchy-court-1798575076` 9/0, `lock-court-1798575167` 4/0,
+`wm-court-1798575172` 2/0, `capture-court-1798575175` 1/0;
+`budget-1798575297` PASS (authority 44,914/45,700 SLOC; adapter Rust
+6,508/6,560; Lua shim 1,237/1,270; deployment 57,834/58,900; Hyprland
+adapter unstripped 2,087,720/2,130,000 B, stripped 550,248/562,000 B;
+deployment stripped 5,698,520/5,820,000 B; documented measured revisions) and
+`footprint-1798575358` `budget_verdict=yes`, all oom_kill=0. Explicit
+non-claims: general eval/Lua/expressions, pointer warp, external dock
+glass/restart, shell-config refresh side effect, window-pop/transparency/
+group/titlebar, monitor-relative rules, diagnose schema change
+(`field_count=76`), differential/physical/full certification. This does not
+promote any gate above; drop-in compatibility remains OPEN/NOT MET. See
+`docs/decisions.md` D197, `docs/evidence.md` D197 and `docs/contracts.md`
+§98.
+
 ## B.5 Profile change policy
 
 - Both contracts are closed and versioned. Adding a supported surface,

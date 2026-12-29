@@ -7,7 +7,8 @@
 
 use super::*;
 use crate::core::wm::{
-    Direction, FullscreenMode, SpecialWorkspaceName, MAX_RESIZE_PIXELS, MAX_SPECIAL_WORKSPACES,
+    valid_window_tag, Direction, FullscreenMode, SpecialWorkspaceName, MAX_RESIZE_PIXELS,
+    MAX_SPECIAL_WORKSPACES,
 };
 use adapter_ipc::AdapterAction;
 
@@ -236,6 +237,49 @@ impl SessionState {
                 format!(
                     "ok wm-move-window {id} {workspace} {}\n",
                     if follow { "follow" } else { "nofollow" }
+                )
+            }
+            Some("omarchy-tag-window") => {
+                let id = parts.next();
+                let tag_arg = parts.next();
+                let extra = parts.next();
+                let (Some(id), Some(tag_arg), None) = (id, tag_arg, extra) else {
+                    return ControlDispatch::Reply(
+                        "err usage: omarchy-tag-window WINDOW_ID +|-NAME\n".to_string(),
+                    );
+                };
+                let Ok(id) = id.parse::<u64>() else {
+                    return ControlDispatch::Reply("err invalid window id\n".to_string());
+                };
+                let (add, name) = match tag_arg.as_bytes().first() {
+                    Some(b'+') => (true, &tag_arg[1..]),
+                    Some(b'-') => (false, &tag_arg[1..]),
+                    _ => return ControlDispatch::Reply("err invalid window tag\n".to_string()),
+                };
+                if !valid_window_tag(name) {
+                    return ControlDispatch::Reply("err invalid window tag\n".to_string());
+                }
+                if let Some(err) = self.wm_control_ready() {
+                    return ControlDispatch::Reply(err.to_string());
+                }
+                let Some(key) = self.resolved_wm_window(id) else {
+                    return ControlDispatch::Reply("err unknown window\n".to_string());
+                };
+                let check = match &self.pending_target {
+                    Some(pending) => pending.wm.validate_window_tag(key, add, name),
+                    None => self.wm.validate_window_tag(key, add, name),
+                };
+                if let Err(err) = check {
+                    return ControlDispatch::Reply(format!("err {err}\n"));
+                }
+                self.wm_handle_command(WmCommand::TagWindow {
+                    window: Some(key),
+                    add,
+                    tag: name.to_string(),
+                });
+                format!(
+                    "ok wm-tag-window {id} {}{name}\n",
+                    if add { '+' } else { '-' }
                 )
             }
             Some("omarchy-toggle-special") => {

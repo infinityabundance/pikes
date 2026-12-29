@@ -2093,6 +2093,78 @@ fn run_ctx_tool(
     }
 }
 
+fn run_script_tool(
+    ctx: &RealShellCtx,
+    home: &Path,
+    bin: &Path,
+    args: &[&str],
+    signature: &str,
+) -> QsReply {
+    let seq = NEXT_QS_IPC.fetch_add(1, Ordering::Relaxed);
+    let out_path = ctx
+        .dir
+        .join(format!("script-{}-{seq}.out", std::process::id()));
+    let err_path = ctx
+        .dir
+        .join(format!("script-{}-{seq}.err", std::process::id()));
+    let out_file = File::create(&out_path).expect("create script stdout");
+    let err_file = File::create(&err_path).expect("create script stderr");
+    let mut cmd = Command::new(bin);
+    cmd.args(args);
+    ctx.configure(&mut cmd);
+    cmd.env("HOME", home)
+        .env("XDG_CONFIG_HOME", home.join(".config"))
+        .env("XDG_CACHE_HOME", home.join(".cache"))
+        .env("XDG_DATA_HOME", home.join(".local/share"))
+        .env("XDG_STATE_HOME", home.join(".local/state"))
+        .env("HYPRLAND_INSTANCE_SIGNATURE", signature);
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::from(out_file))
+        .stderr(Stdio::from(err_file));
+    let mut child = cmd
+        .spawn()
+        .unwrap_or_else(|e| panic!("spawn {}: {e}", bin.display()));
+    let deadline = Instant::now() + T;
+    loop {
+        match child.try_wait().expect("wait script child") {
+            Some(_) => break,
+            None if Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("script {} {:?} timed out after {T:?}", bin.display(), args);
+            }
+            None => thread::sleep(Duration::from_millis(5)),
+        }
+    }
+    let status = child.wait().expect("reap script child");
+    let stdout = fs::read_to_string(&out_path).unwrap_or_default();
+    let stderr = fs::read_to_string(&err_path).unwrap_or_default();
+    let _ = fs::remove_file(&out_path);
+    let _ = fs::remove_file(&err_path);
+    QsReply {
+        success: status.success(),
+        stdout,
+        stderr,
+    }
+}
+
+fn eval_focus_template(workspace: &str) -> String {
+    format!(
+        "\n  local focus = hl.dsp.focus({{ workspace = \"{workspace}\" }})\n  if hl.get_config('cursor.no_warps') then\n    return hl.dispatch(focus)\n  end\n\n  hl.config({{ cursor = {{ no_warps = true }} }})\n  local ok, result = pcall(hl.dispatch, focus)\n  hl.config({{ cursor = {{ no_warps = false }} }})\n  if not ok then\n    error(result)\n  end\n  return result\n"
+    )
+}
+
+fn write_minimize_shell_fixture(home: &Path) {
+    let cfg = home.join(".config/omarchy/shell.json");
+    fs::create_dir_all(cfg.parent().expect("shell.json parent"))
+        .expect("create minimize shell config dir");
+    fs::write(
+        &cfg,
+        "{\n  \"version\": 1,\n  \"plugins\": [],\n  \"dock\": {\n    \"position\": \"bottom\",\n    \"visibility\": \"always\",\n    \"background\": \"none\",\n    \"pinned\": []\n  }\n}\n",
+    )
+    .expect("write minimize shell fixture");
+}
+
 fn run_qs_ipc(ctx: &RealShellCtx, call_args: &[&str]) -> QsReply {
     let seq = NEXT_QS_IPC.fetch_add(1, Ordering::Relaxed);
     let out_path = ctx
@@ -5259,6 +5331,21 @@ hl.window_rule({ match = { class = \"rule-unsupported\" }, size = { \"(monitor_h
     assert_focus_invariants(&sess, "after rule policy windows");
 
     wait_quiet(&sess, "rule scene quiet");
+    wait_until(
+        || {
+            parse_wm_layout(&sess.status()).is_ok_and(|layout| {
+                layout.iter().any(|entry| {
+                    entry.key() == full_key
+                        && entry.visible
+                        && entry.src_w == entry.configured_w
+                        && entry.src_h == entry.configured_h
+                })
+            })
+        },
+        T,
+        "fullscreen rule client commits configured buffer",
+    )
+    .expect("fullscreen rule client commits configured buffer");
     let pre_rule_layout = parse_wm_layout(&sess.status()).unwrap();
     let (_, pre_rule_pixels) =
         wait_stable_pixels(&sess, 1, STEP_BOUND, |_| true, "pre-kill rule scene");
@@ -6678,6 +6765,677 @@ fn run_shell_working_day(lines: &mut Vec<String>, lines_static: &mut Vec<String>
         t_paste_script.elapsed().as_millis()
     ));
 
+    // --- D5d: stock minimize-to-dock and dock restore (D197) ---
+    let t_minimize = Instant::now();
+    let minimize_script = scripts_dir.join("omarchy-hyprland-window-minimize");
+    let dock_script = scripts_dir.join("omarchy-dock");
+    for script in [&minimize_script, &dock_script] {
+        assert!(
+            script.is_file(),
+            "pinned Omarchy minimize/dock script missing: {}",
+            script.display()
+        );
+    }
+    let minimize_home = ctx.dir.join("minimize-home");
+    write_minimize_shell_fixture(&minimize_home);
+    for sub in [".cache", ".local/share", ".local/state"] {
+        fs::create_dir_all(minimize_home.join(sub)).expect("create minimize home subdir");
+    }
+    let visibility = run_script_tool(
+        &ctx,
+        &minimize_home,
+        &dock_script,
+        &["visibility"],
+        HYPR_SIGNATURE,
+    );
+    assert!(
+        visibility.success && visibility.stderr.is_empty(),
+        "pinned omarchy-dock visibility failed: stdout={:?} stderr={:?}",
+        bounded(&visibility.stdout),
+        bounded(&visibility.stderr)
+    );
+    assert_eq!(visibility.stdout.trim(), "always");
+    focus_app(&sess, "foot");
+    wait_quiet(&sess, "foot focus before minimize");
+    wait_focus(&sess, &foot_key, "foot keyboard focus before minimize");
+    let pre_min = wait_quiet(&sess, "pre minimize stable status");
+    let min_special_count = (pre_min
+        .get("wm_special_count")
+        .and_then(|v| v.parse::<u32>().ok())
+        .unwrap_or(0)
+        + 1)
+    .to_string();
+    let pre_min_layout = parse_wm_layout(&pre_min).expect("pre minimize layout");
+    let foot_geom = layout_geom(&pre_min_layout, &foot_key).expect("foot pre-minimize geometry");
+    let (_, baseline_pixels) =
+        wait_stable_pixels(&sess, 1, STEP_BOUND, |_| true, "minimize baseline pixels");
+    let interior_eq = |pixels: &[u8], base: &[u8]| -> bool {
+        let x0 = foot_geom.0 as usize;
+        let x1 = x0 + foot_geom.2 as usize;
+        let y0 = foot_geom.1 as usize + 16;
+        let y1 = foot_geom.1 as usize + foot_geom.3 as usize;
+        for y in y0..y1 {
+            let start = (y * OUTPUT_WIDTH as usize + x0) * 4;
+            let end = (y * OUTPUT_WIDTH as usize + x1) * 4;
+            if pixels.get(start..end) != base.get(start..end) {
+                return false;
+            }
+        }
+        true
+    };
+    let center = |pixels: &[u8]| -> [u8; 4] {
+        let x = foot_geom.0 as usize + foot_geom.2 as usize / 2;
+        let y = foot_geom.1 as usize + foot_geom.3 as usize / 2;
+        let i = (y * OUTPUT_WIDTH as usize + x) * 4;
+        [pixels[i], pixels[i + 1], pixels[i + 2], pixels[i + 3]]
+    };
+    let foot_addr = format!("0x{foot_id:x}");
+    let hypr_clients = || -> Vec<JsonValue> {
+        let reply = run_ctx_tool(
+            &ctx,
+            &hyprctl,
+            &["clients", "-j"],
+            None,
+            Some(HYPR_SIGNATURE),
+        );
+        assert!(
+            reply.success && reply.stderr.is_empty(),
+            "hyprctl clients -j failed: stdout={:?} stderr={:?}",
+            bounded(&reply.stdout),
+            bounded(&reply.stderr)
+        );
+        pikes::core::control::parse_json(reply.stdout.trim_end(), 64 * 1024)
+            .expect("parse hyprctl clients JSON")
+            .as_array()
+            .expect("hyprctl clients array")
+            .to_vec()
+    };
+    let client_entry = |clients: &[JsonValue], address: &str| -> JsonValue {
+        clients
+            .iter()
+            .find(|entry| str_field(entry, "address") == address)
+            .cloned()
+            .unwrap_or_else(|| panic!("clients missing {address}"))
+    };
+    let client_tags = |entry: &JsonValue| -> Vec<String> {
+        array_field(entry, "tags")
+            .iter()
+            .filter_map(|tag| tag.as_str().map(str::to_string))
+            .collect()
+    };
+    let minimize_tags = |state: &str| -> Vec<String> {
+        state_window_tags(state, &foot_key)
+            .into_iter()
+            .filter(|tag| tag.starts_with("omarchy-minimized-from-"))
+            .collect()
+    };
+
+    // Real pinned script: tags window, moves to special:minimized without
+    // following, and returns focus to the original workspace via eval.
+    let minimize_reply =
+        run_script_tool(&ctx, &minimize_home, &minimize_script, &[], HYPR_SIGNATURE);
+    assert!(
+        minimize_reply.success,
+        "pinned minimize script failed: stdout={:?} stderr={:?}",
+        bounded(&minimize_reply.stdout),
+        bounded(&minimize_reply.stderr)
+    );
+    assert!(
+        minimize_reply.stderr.is_empty(),
+        "pinned minimize script stderr: {:?}",
+        bounded(&minimize_reply.stderr)
+    );
+    wait_quiet(&sess, "after real minimize script");
+    let min_status = sess.wait_status(
+        |s| {
+            s.get("workspace").is_some_and(|v| v == "1")
+                && s.get("wm_special_active").is_some_and(|v| v == "-")
+                && s.get("wm_special_count") == Some(&min_special_count)
+        },
+        T,
+        "minimized window hidden on special:minimized",
+    );
+    let min_state = sess.ctl("omarchy-state");
+    assert_eq!(
+        minimize_tags(&min_state),
+        vec!["omarchy-minimized-from-1".to_string()],
+        "minimize authority tag"
+    );
+    assert!(
+        !min_state
+            .lines()
+            .any(|line| line == format!("focus_key={foot_key}")),
+        "minimized hidden window must not retain focus"
+    );
+    let min_layout = parse_wm_layout(&min_status).expect("minimized wm_layout");
+    assert!(
+        layout_geom(&min_layout, &foot_key).is_none(),
+        "minimized window must be hidden from visible layout"
+    );
+    assert_ne!(min_status.get("wm_focus"), Some(&foot_key));
+    let min_clients = hypr_clients();
+    let min_entry = client_entry(&min_clients, &foot_addr);
+    let min_ws = min_entry.field("workspace").expect("client workspace");
+    assert_eq!(str_field(min_ws, "name"), "special:minimized");
+    assert!(client_tags(&min_entry).contains(&"omarchy-minimized-from-1".to_string()));
+    assert_eq!(
+        min_entry.field("pinned").and_then(JsonValue::as_bool),
+        Some(false)
+    );
+    assert_eq!(
+        min_entry.field("mapped").and_then(JsonValue::as_bool),
+        Some(true)
+    );
+    let (_, hidden_pixels) =
+        wait_stable_pixels(&sess, 1, STEP_BOUND, |_| true, "minimized hidden pixels");
+    assert_ne!(
+        center(&hidden_pixels),
+        center(&baseline_pixels),
+        "minimized window changes its output pixel"
+    );
+
+    // Worker SIGKILL recovery preserves tags, special membership and frame.
+    let pre_min_kill = wait_quiet(&sess, "pre worker kill minimized");
+    let pre_min_worker = sess.worker_pid();
+    let pre_min_epoch = sess.epoch();
+    sess.kill_worker(Signal::KILL);
+    let min_recovered = sess.wait_status(
+        |s| {
+            s.get("phase").is_some_and(|v| v == "running")
+                && s.get("restoring").is_some_and(|v| v == "0")
+                && s.get("in_flight").is_some_and(|v| v == "0")
+                && s.get("pending_callbacks").is_some_and(|v| v == "0")
+                && s.get("epoch")
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .is_some_and(|v| v > pre_min_epoch)
+        },
+        STEP_BOUND,
+        "worker SIGKILL recovery while minimized",
+    );
+    let rec_min_worker: u32 = min_recovered["worker_pid"]
+        .parse()
+        .expect("recovered minimized worker pid");
+    assert_ne!(rec_min_worker, pre_min_worker);
+    assert_eq!(min_recovered["wm_layout"], pre_min_kill["wm_layout"]);
+    assert_eq!(min_recovered["workspace"], "1");
+    assert_eq!(min_recovered["wm_special_active"], "-");
+    assert_eq!(min_recovered["wm_special_count"], min_special_count);
+    let rec_min_state = sess.ctl("omarchy-state");
+    assert_eq!(
+        minimize_tags(&rec_min_state),
+        vec!["omarchy-minimized-from-1".to_string()]
+    );
+    let rec_min_epoch: u64 = min_recovered["epoch"].parse().expect("recovered epoch");
+    let (_, recovered_hidden_pixels) = wait_stable_pixels(
+        &sess,
+        rec_min_epoch,
+        STEP_BOUND,
+        |pixels| pixels == hidden_pixels.as_slice(),
+        "worker recovery preserves minimized frame",
+    );
+    assert_eq!(recovered_hidden_pixels, hidden_pixels);
+    let rec_clients = hypr_clients();
+    let rec_entry = client_entry(&rec_clients, &foot_addr);
+    assert_eq!(
+        str_field(rec_entry.field("workspace").expect("workspace"), "name"),
+        "special:minimized"
+    );
+    shell.assert_alive("minimize worker recovery");
+
+    // Real pinned dock restore: visibility off calls restore_minimized with the
+    // real hyprctl dispatch; shell.json private fixture background=none avoids
+    // the external hyprctl restart/glass side effect.
+    let restore_reply = run_script_tool(
+        &ctx,
+        &minimize_home,
+        &dock_script,
+        &["visibility", "off"],
+        HYPR_SIGNATURE,
+    );
+    assert!(
+        restore_reply.success,
+        "pinned omarchy-dock visibility off failed: stdout={:?} stderr={:?}",
+        bounded(&restore_reply.stdout),
+        bounded(&restore_reply.stderr)
+    );
+    assert!(
+        restore_reply.stdout.contains("Dock visibility set to off"),
+        "dock visibility output: {:?}",
+        bounded(&restore_reply.stdout)
+    );
+    wait_quiet(&sess, "after real dock restore");
+    let restored_status = sess.wait_status(
+        |s| {
+            s.get("workspace").is_some_and(|v| v == "1")
+                && parse_wm_layout(s)
+                    .is_ok_and(|layout| layout_geom(&layout, &foot_key) == Some(foot_geom))
+        },
+        T,
+        "dock restore returns exact geometry",
+    );
+    assert_eq!(restored_status["wm_focus"], pre_min["wm_focus"]);
+    wait_focus(&sess, &foot_key, "foot focus after dock restore");
+    let restored_state = sess.ctl("omarchy-state");
+    assert_eq!(
+        minimize_tags(&restored_state),
+        vec!["omarchy-minimized-from-1".to_string()],
+        "stock restore retains authority tag"
+    );
+    let restored_clients = hypr_clients();
+    let restored_entry = client_entry(&restored_clients, &foot_addr);
+    assert_eq!(
+        str_field(
+            restored_entry.field("workspace").expect("workspace"),
+            "name"
+        ),
+        "1"
+    );
+    let (_, restored_pixels) = wait_stable_pixels(
+        &sess,
+        1,
+        STEP_BOUND,
+        |pixels| center(pixels) == center(&baseline_pixels),
+        "dock restore baseline pixel",
+    );
+    assert_eq!(center(&restored_pixels), center(&baseline_pixels));
+    assert!(
+        interior_eq(&restored_pixels, &baseline_pixels),
+        "restored window interior pixels must match pre-minimize baseline"
+    );
+
+    // Multiple windows: minimize the focused second window, keep the first
+    // visible/focused, then restore both tiled columns exactly.
+    write_minimize_shell_fixture(&minimize_home);
+    let mut min_foot_two =
+        spawn_terminal_keys_app(&sess, &terminal_bin, "min-foot-two", Some("min-foot-two"));
+    wait_terminal_ready(&mut min_foot_two, APP_T);
+    wait_until(
+        || find_window(&sess, "min-foot-two").is_some(),
+        APP_T,
+        "second minimize foot mapped",
+    )
+    .expect("second minimize foot mapped");
+    let second = wait_window(&sess, "min-foot-two", APP_T);
+    let second_key = str_field(&second, "key").to_string();
+    let second_id = u64_field(&second, "window_id");
+    let second_addr = format!("0x{second_id:x}");
+    sess.wait_status(
+        |s| s.get("wm_focus") == Some(&second_key),
+        APP_T,
+        "second minimize foot focused",
+    );
+    wait_hypr_request_contains(
+        &hypr_adapter,
+        "j/activewindow",
+        &format!("\"address\":\"{second_addr}\""),
+        "adapter sees second minimize foot focused",
+    );
+    wait_hypr_request_contains(
+        &hypr_adapter,
+        "j/clients",
+        &format!("\"address\":\"{second_addr}\""),
+        "adapter sees second minimize foot client",
+    );
+    wait_quiet(&sess, "two windows before multi minimize");
+    let two_status = sess.wait_status(
+        |s| {
+            parse_wm_layout(s).is_ok_and(|layout| {
+                layout.iter().filter(|entry| entry.visible).count() == 2
+                    && layout_geom(&layout, &foot_key).is_some()
+                    && layout_geom(&layout, &second_key).is_some()
+            })
+        },
+        T,
+        "two tiled windows before multi minimize",
+    );
+    let two_layout = parse_wm_layout(&two_status).expect("two-window layout");
+    let foot_two_geom = layout_geom(&two_layout, &foot_key).expect("foot geom in two");
+    let second_geom = layout_geom(&two_layout, &second_key).expect("second geom in two");
+    let multi_min = run_script_tool(&ctx, &minimize_home, &minimize_script, &[], HYPR_SIGNATURE);
+    assert!(
+        multi_min.success && multi_min.stderr.is_empty(),
+        "multi-window minimize script failed: stdout={:?} stderr={:?}",
+        bounded(&multi_min.stdout),
+        bounded(&multi_min.stderr)
+    );
+    wait_quiet(&sess, "after multi-window minimize");
+    let multi_min_status = sess.wait_status(
+        |s| {
+            parse_wm_layout(s).is_ok_and(|layout| {
+                layout.iter().filter(|entry| entry.visible).count() == 1
+                    && layout_geom(&layout, &second_key).is_none()
+                    && layout_geom(&layout, &foot_key).is_some()
+            })
+        },
+        T,
+        "second window hidden while first remains visible",
+    );
+    assert_eq!(multi_min_status["wm_focus"], foot_key);
+    let multi_min_state = sess.ctl("omarchy-state");
+    assert_eq!(
+        minimize_tags(&multi_min_state),
+        vec!["omarchy-minimized-from-1".to_string()]
+    );
+    assert!(state_window_tags(&multi_min_state, &second_key)
+        .contains(&"omarchy-minimized-from-1".to_string()));
+    let multi_clients = hypr_clients();
+    let second_entry = client_entry(&multi_clients, &second_addr);
+    assert_eq!(
+        str_field(
+            second_entry.field("workspace").expect("second workspace"),
+            "name"
+        ),
+        "special:minimized"
+    );
+    let multi_restore = run_script_tool(
+        &ctx,
+        &minimize_home,
+        &dock_script,
+        &["visibility", "off"],
+        HYPR_SIGNATURE,
+    );
+    assert!(
+        multi_restore.success,
+        "multi-window dock restore failed: stdout={:?} stderr={:?}",
+        bounded(&multi_restore.stdout),
+        bounded(&multi_restore.stderr)
+    );
+    wait_quiet(&sess, "after multi-window restore");
+    sess.wait_status(
+        |s| {
+            parse_wm_layout(s).is_ok_and(|layout| {
+                layout.iter().filter(|entry| entry.visible).count() == 2
+                    && layout_geom(&layout, &foot_key) == Some(foot_two_geom)
+                    && layout_geom(&layout, &second_key) == Some(second_geom)
+            })
+        },
+        T,
+        "multi-window restore exact tiled geometry",
+    );
+    let multi_restored_clients = hypr_clients();
+    let second_restored = client_entry(&multi_restored_clients, &second_addr);
+    assert_eq!(
+        str_field(
+            second_restored.field("workspace").expect("workspace"),
+            "name"
+        ),
+        "1"
+    );
+    min_foot_two.terminate();
+    wait_until(
+        || find_window(&sess, "min-foot-two").is_none(),
+        T,
+        "second minimize foot retired",
+    )
+    .expect("second minimize foot retired");
+    wait_quiet(&sess, "after multi-window cleanup");
+    write_minimize_shell_fixture(&minimize_home);
+
+    // Second minimize updates/removes the old workspace tag: move the single
+    // foot window to workspace 2, run the real script with explicit address,
+    // then restore through the real dock path and verify return to workspace 2.
+    let handle_old = format!("omarchy-tag-window {foot_id} -omarchy-minimized-from-1");
+    ctl_ok(&sess, &handle_old);
+    wait_until(
+        || minimize_tags(&sess.ctl("omarchy-state")).is_empty(),
+        T,
+        "old minimize tag cleared before second minimize",
+    )
+    .expect("old minimize tag cleared");
+    let move_two = run_ctx_tool(
+        &ctx,
+        &hyprctl,
+        &[
+            "dispatch",
+            &format!(
+                "hl.dsp.window.move({{ workspace = \"2\", follow = false, window = \"address:{foot_addr}\" }})"
+            ),
+        ],
+        None,
+        Some(HYPR_SIGNATURE),
+    );
+    assert!(
+        move_two.success && move_two.stderr.is_empty(),
+        "move foot to workspace 2 failed: stdout={:?} stderr={:?}",
+        bounded(&move_two.stdout),
+        bounded(&move_two.stderr)
+    );
+    wait_quiet(&sess, "foot on workspace 2 before second minimize");
+    let second_min = run_script_tool(
+        &ctx,
+        &minimize_home,
+        &minimize_script,
+        &[&foot_addr],
+        HYPR_SIGNATURE,
+    );
+    assert!(
+        second_min.success && second_min.stderr.is_empty(),
+        "second minimize script failed: stdout={:?} stderr={:?}",
+        bounded(&second_min.stdout),
+        bounded(&second_min.stderr)
+    );
+    wait_quiet(&sess, "after second minimize");
+    let second_min_status = sess.wait_status(
+        |s| {
+            s.get("workspace").is_some_and(|v| v == "2")
+                && s.get("wm_special_active").is_some_and(|v| v == "-")
+                && parse_wm_layout(s).is_ok_and(|layout| layout_geom(&layout, &foot_key).is_none())
+        },
+        T,
+        "second minimize on workspace 2",
+    );
+    assert_eq!(second_min_status["workspace"], "2");
+    let second_min_state = sess.ctl("omarchy-state");
+    assert_eq!(
+        minimize_tags(&second_min_state),
+        vec!["omarchy-minimized-from-2".to_string()],
+        "second minimize replaces old workspace tag"
+    );
+    let second_min_restore = run_script_tool(
+        &ctx,
+        &minimize_home,
+        &dock_script,
+        &["visibility", "off"],
+        HYPR_SIGNATURE,
+    );
+    assert!(
+        second_min_restore.success,
+        "second dock restore failed: stdout={:?} stderr={:?}",
+        bounded(&second_min_restore.stdout),
+        bounded(&second_min_restore.stderr)
+    );
+    wait_quiet(&sess, "after second minimize restore");
+    sess.wait_status(
+        |s| {
+            s.get("workspace").is_some_and(|v| v == "2")
+                && parse_wm_layout(s)
+                    .is_ok_and(|layout| layout_geom(&layout, &foot_key) == Some(foot_geom))
+        },
+        T,
+        "second restore returns to workspace 2 with exact geometry",
+    );
+    let second_restored_clients = hypr_clients();
+    let second_restored_entry = client_entry(&second_restored_clients, &foot_addr);
+    assert_eq!(
+        str_field(
+            second_restored_entry.field("workspace").expect("workspace"),
+            "name"
+        ),
+        "2"
+    );
+    assert_eq!(
+        minimize_tags(&sess.ctl("omarchy-state")),
+        vec!["omarchy-minimized-from-2".to_string()]
+    );
+    for dispatch in [
+        "hl.dsp.focus({ workspace = \"1\" })".to_string(),
+        format!(
+            "hl.dsp.window.move({{ workspace = \"1\", follow = false, window = \"address:{foot_addr}\" }})"
+        ),
+    ] {
+        let reply = run_ctx_tool(
+            &ctx,
+            &hyprctl,
+            &["dispatch", dispatch.as_str()],
+            None,
+            Some(HYPR_SIGNATURE),
+        );
+        assert!(
+            reply.success && reply.stderr.is_empty(),
+            "cleanup dispatch {dispatch} failed: {:?}",
+            bounded(&reply.stderr)
+        );
+    }
+    wait_quiet(
+        &sess,
+        "foot restored to workspace 1 after second minimize test",
+    );
+    wait_focus(&sess, &foot_key, "foot focus after second minimize test");
+    ctl_ok(
+        &sess,
+        &format!("omarchy-tag-window {foot_id} -omarchy-minimized-from-2"),
+    );
+    write_minimize_shell_fixture(&minimize_home);
+
+    // Unsupported/malformed tag/move/eval are rejected with bounded errors and
+    // no authority mutation.
+    wait_quiet(&sess, "before malformed minimize dispatch");
+    let malformed_baseline = sess.ctl("omarchy-state");
+    let malformed_layout = sess.status()["wm_layout"].clone();
+    for dispatch in [
+        format!("hl.dsp.window.tag({{ tag = \"+bad name\", window = \"address:{foot_addr}\" }})"),
+        format!("hl.dsp.window.tag({{ tag = \"omarchy-minimized-from-1\", window = \"address:{foot_addr}\" }})"),
+        format!("hl.dsp.window.move({{ workspace = \"0\", follow = false, window = \"address:{foot_addr}\" }})"),
+        format!("hl.dsp.window.move({{ workspace = \"special:minimized\", follow = \"false\", window = \"address:{foot_addr}\" }})"),
+    ] {
+        let reply = run_ctx_tool(&ctx, &hyprctl, &["dispatch", &dispatch], None, Some(HYPR_SIGNATURE));
+        assert!(!reply.success, "malformed dispatch {dispatch} succeeded");
+        assert!(reply.stdout.is_empty());
+        assert!(
+            reply.stderr.starts_with("pikes-compat-hypr: ")
+                && reply.stderr.len() <= 300
+                && reply.stderr.ends_with('\n'),
+            "malformed dispatch stderr not bounded: {:?}",
+            bounded(&reply.stderr)
+        );
+    }
+    for eval_bad in [
+        "hl.config({})".to_string(),
+        "\n  local focus = hl.dsp.focus({ workspace = \"1\" })\n  return hl.dispatch(focus)\n"
+            .to_string(),
+        "hl.dsp.focus({ workspace = \"1\" }) os.execute('true')".to_string(),
+    ] {
+        let reply = run_ctx_tool(
+            &ctx,
+            &hyprctl,
+            &["eval", &eval_bad],
+            None,
+            Some(HYPR_SIGNATURE),
+        );
+        assert!(!reply.success, "malformed eval {eval_bad:?} succeeded");
+        assert!(reply.stdout.is_empty());
+        assert!(
+            reply.stderr.starts_with("pikes-compat-hypr: ") && reply.stderr.len() <= 300,
+            "malformed eval stderr not bounded: {:?}",
+            bounded(&reply.stderr)
+        );
+    }
+    assert_eq!(sess.ctl("omarchy-state"), malformed_baseline);
+    assert_eq!(sess.status()["wm_layout"], malformed_layout);
+
+    // Lock refusal for real minimize script, tag/move dispatch and eval.
+    let lock_baseline = sess.ctl("omarchy-state");
+    let lock_layout = sess.status()["wm_layout"].clone();
+    let lock_tags = state_window_tags(&lock_baseline, &foot_key);
+    let lock_special_count = sess.status()["wm_special_count"].clone();
+    let mut min_lock =
+        LockFixtureClient::connect(&sess.lock_socket_path, true).expect("lock fixture minimize");
+    min_lock
+        .lock_and_commit(LOCK_COL, 320, 240, T)
+        .expect("lock and commit minimize");
+    min_lock.wait_locked(T).expect("locked minimize event");
+    sess.wait_status(
+        |s| {
+            s.get("lock_phase").is_some_and(|v| v == "locked")
+                && s.get("locked").is_some_and(|v| v == "1")
+        },
+        T,
+        "locked for minimize script",
+    );
+    let locked_min = run_script_tool(
+        &ctx,
+        &minimize_home,
+        &minimize_script,
+        &[&foot_addr],
+        HYPR_SIGNATURE,
+    );
+    assert!(
+        !locked_min.success,
+        "locked minimize script must fail closed: stdout={:?} stderr={:?}",
+        bounded(&locked_min.stdout),
+        bounded(&locked_min.stderr)
+    );
+    for args in [
+        vec![
+            "dispatch".to_string(),
+            format!("hl.dsp.window.tag({{ tag = \"+omarchy-minimized-from-9\", window = \"address:{foot_addr}\" }})"),
+        ],
+        vec![
+            "dispatch".to_string(),
+            format!("hl.dsp.window.move({{ workspace = \"special:minimized\", follow = false, window = \"address:{foot_addr}\" }})"),
+        ],
+        vec!["eval".to_string(), eval_focus_template("1")],
+    ] {
+        let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        let reply = run_ctx_tool(&ctx, &hyprctl, &refs, None, Some(HYPR_SIGNATURE));
+        assert!(!reply.success, "locked {refs:?} must fail closed");
+        assert!(reply.stdout.is_empty());
+        assert!(
+            reply.stderr.contains("err locked")
+                && reply.stderr.len() <= 300
+                && reply.stderr.starts_with("pikes-compat-hypr: "),
+            "locked stderr: {:?}",
+            bounded(&reply.stderr)
+        );
+    }
+    thread::sleep(Duration::from_millis(80));
+    let locked_state = sess.ctl("omarchy-state");
+    assert_eq!(state_window_tags(&locked_state, &foot_key), lock_tags);
+    assert!(minimize_tags(&locked_state).is_empty());
+    let locked_status = sess.status();
+    assert_eq!(locked_status["workspace"], "1");
+    assert_eq!(locked_status["wm_special_active"], "-");
+    assert_eq!(locked_status["wm_special_count"], lock_special_count);
+    assert!(locked_state
+        .lines()
+        .any(|line| line.starts_with(&format!("window={foot_key},1,"))));
+    min_lock.unlock_and_destroy().expect("unlock minimize");
+    sess.wait_status(
+        |s| s.get("lock_phase").is_some_and(|v| v == "unlocked"),
+        T,
+        "unlocked after minimize lock test",
+    );
+    wait_focus(&sess, &foot_key, "foot focus after minimize lock test");
+    wait_quiet(&sess, "after minimize lock test");
+    assert_eq!(sess.status()["wm_layout"], lock_layout);
+    assert_eq!(
+        state_window_tags(&sess.ctl("omarchy-state"), &foot_key),
+        lock_tags
+    );
+    shell.assert_alive("minimize/dock restore");
+    lines.push(format!(
+        "scenario=minimize_dock_restore result=PASS claim=pikes_only scripts=omarchy-hyprland-window-minimize,omarchy-dock shim=private_path_hyprctl tag=omarchy-minimized-from-1 special=special:minimized geometry={},{},{}x{} hidden_pixel_changed=true restored_pixels_exact=true eval_template_focus=true worker_kill_preserved=true worker_pid_changed=true multi_window_restore_exact=true old_tag_replaced=omarchy-minimized-from-2 locked_refused=true malformed_bounded=true ms={}",
+        foot_geom.0,
+        foot_geom.1,
+        foot_geom.2,
+        foot_geom.3,
+        t_minimize.elapsed().as_millis()
+    ));
+    lines.push(
+        "scenario=dock_glass_sync result=SKIP reason=private shell.json fixture uses dock.background=none so stock omarchy-dock sync_glass does not invoke omarchy-restart-hyprctl or the shell glass/restart path; only minimize/restore dispatch and visibility commit are claimed claim=pikes_only"
+            .to_string(),
+    );
+
     // --- D6: Lua adapter real reload + last-known-good ---
     let t_reload = Instant::now();
     let config_backup = fs::read(&lua_fx.config).expect("read pinned config copy");
@@ -6991,7 +7749,7 @@ fn omarchy_working_day_court_summary() {
         summary.push('\n');
     }
     write_text_artifact(&summary);
-    assert_eq!(pass, 22, "expected 22 PASS scenarios, got {pass}");
+    assert_eq!(pass, 23, "expected 23 PASS scenarios, got {pass}");
     assert!(skip >= 4, "expected honest SKIP lines");
     assert!(blocked >= 5, "expected honest BLOCKED lines");
     assert!(

@@ -29,7 +29,11 @@
 //! * `hl.dsp.workspace.toggle_special("<name>")` (bounded name,
 //!   1..=32 ASCII alphanumeric/`_`/`-`)
 //! * `hl.dsp.window.move({ workspace = "special:<name>", follow = true|false,
-//!   window = <window ref> })` (`follow` optional, default true)
+//!   window = <window ref> })` (`follow` optional, default true; explicit
+//!   address + `follow = false` covers stock minimize/dock restore)
+//! * `hl.dsp.window.tag({ tag = "+name"|"-name", window = <window ref> })`
+//!   (bounded valid tag <=32 bytes, window optional focused snapshot window;
+//!   maps to `omarchy-tag-window <id> +|-name`)
 //! * `hl.dsp.window.close({ window = <window ref> })`
 //! * `hl.dsp.window.float({ action = "toggle"|"on"|"off",
 //!   window = <window ref> })` (`window` optional: focused snapshot window)
@@ -53,15 +57,20 @@
 //! `fullscreen` mode, unknown/extra/duplicate fields, malformed/overflowing
 //! integers, escapes, control characters, multiline Lua functions,
 //! `hl.dsp.layout`, `hl.dsp.global`, `hl.dsp.exec_cmd`, `alter_zorder`, `pin`,
-//! `tag`, absolute resize, `center`, `hl.config`, `hl.window_rule`, `eval`,
-//! raw shell/hyprctl strings and arbitrary text. Strings have no escape
-//! syntax; backslashes are refused.
+//! `window.tag` missing sign/invalid/oversized name, absolute resize, `center`,
+//! `hl.config`, `hl.window_rule`, arbitrary `eval` expressions (the pinned
+//! minimize focus-without-warp template is translated by the external
+//! `hyprctl` shim to the existing closed `hl.dsp.focus({ workspace = "N" })`
+//! dispatch), raw shell/hyprctl strings and arbitrary text. Strings have no
+//! escape syntax; backslashes are refused.
 //!
 //! Event socket (`<event>>>data\n`, no initial replay)
 //! ------------------------------------------------
 //! `diff_events` emits a deterministic, bounded sequence for changed fields.
 //! Order: `configreloaded` (output/usable area), new workspaces
-//! (`createworkspacev2`) before window/workspace events, active workspace
+//! (`createworkspacev2`, including a newly occupied named special with its
+//! synthetic negative id and `special:<name>` before moves/active events),
+//! active workspace
 //! (`focusedmon` then `workspacev2`), active special workspace
 //! (`activespecial>>name,monitor` then `activespecialv2>>name,id,monitor`;
 //! empty name and id `0` when no special is shown), window closes, workspace
@@ -156,6 +165,11 @@ pub enum DispatchAction {
         x: i32,
         y: i32,
     },
+    TagWindow {
+        window: u64,
+        tag: String,
+        add: bool,
+    },
     UniversalPaste,
 }
 
@@ -195,6 +209,10 @@ impl DispatchAction {
             DispatchAction::ResizeWindow { window, x, y } => {
                 Some(format!("omarchy-resize-window {window} {x} {y}"))
             }
+            DispatchAction::TagWindow { window, tag, add } => Some(format!(
+                "omarchy-tag-window {window} {}{tag}",
+                if *add { '+' } else { '-' }
+            )),
             DispatchAction::UniversalPaste => {
                 Some("omarchy-adapter-action universal_paste".to_string())
             }
@@ -554,6 +572,14 @@ pub fn diff_events(previous: &Snapshot, next: &Snapshot) -> Vec<String> {
     let next_workspaces = workspace_ids(next);
     for id in next_workspaces.difference(&previous_workspaces) {
         events.push(format!("createworkspacev2>>{id},{id}"));
+    }
+    for special in &next.specials {
+        if special.windows > 0 && !previous.specials.iter().any(|old| old.name == special.name) {
+            events.push(format!(
+                "createworkspacev2>>{},{}",
+                special.id, special.name
+            ));
+        }
     }
     if previous.workspace != next.workspace {
         events.push(format!(
@@ -1112,6 +1138,31 @@ pub fn parse_dispatch(
                 window,
                 workspace,
                 follow,
+            })
+        }
+        ["window", "tag"] => {
+            if fields.len() > 2
+                || !fields.contains_key("tag")
+                || fields
+                    .keys()
+                    .any(|key| !matches!(key.as_str(), "tag" | "window"))
+            {
+                return Err(ERR_UNSUPPORTED);
+            }
+            let raw = expect_str(&fields["tag"])?;
+            let (add, name) = match raw.as_bytes().first() {
+                Some(b'+') => (true, &raw[1..]),
+                Some(b'-') => (false, &raw[1..]),
+                _ => return Err(ERR_UNSUPPORTED),
+            };
+            if !valid_window_tag(name) {
+                return Err(ERR_UNSUPPORTED);
+            }
+            let window = resolve_window_field(&fields, snapshot)?;
+            Ok(DispatchAction::TagWindow {
+                window,
+                tag: name.to_string(),
+                add,
             })
         }
         ["window", "close"] => {
@@ -1863,6 +1914,22 @@ mod tests {
                 Some("omarchy-move-window 26 2 follow"),
             ),
             (
+                "hl.dsp.window.tag({ tag = \"+omarchy-minimized-from-1\", window = \"address:0x1a\" })",
+                Some("omarchy-tag-window 26 +omarchy-minimized-from-1"),
+            ),
+            (
+                "hl.dsp.window.tag({ tag = \"-omarchy-minimized-from-1\", window = \"address:0x1a\" })",
+                Some("omarchy-tag-window 26 -omarchy-minimized-from-1"),
+            ),
+            (
+                "hl.dsp.window.tag({ tag = \"+rule-float\" })",
+                Some("omarchy-tag-window 26 +rule-float"),
+            ),
+            (
+                "hl.dsp.window.tag({ window = hl.get_window(\"address:1a\"), tag = \"-rule-float\" })",
+                Some("omarchy-tag-window 26 -rule-float"),
+            ),
+            (
                 "hl.dsp.window.close({ window = \"address:0x1a\" })",
                 Some("omarchy-close-window 26"),
             ),
@@ -2094,6 +2161,15 @@ mod tests {
             "hl.dsp.window.alter_zorder({ window = \"address:0x1a\" })",
             "hl.dsp.window.pin({ window = \"address:0x1a\" })",
             "hl.dsp.window.tag({ window = \"address:0x1a\" })",
+            "hl.dsp.window.tag({ tag = \"omarchy-minimized-from-1\", window = \"address:0x1a\" })",
+            "hl.dsp.window.tag({ tag = \"+\", window = \"address:0x1a\" })",
+            "hl.dsp.window.tag({ tag = \"+bad name\", window = \"address:0x1a\" })",
+            "hl.dsp.window.tag({ tag = \"+aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\", window = \"address:0x1a\" })",
+            "hl.dsp.window.tag({ tag = \"+ok\", window = \"address:0xdeadbeef\" })",
+            "hl.dsp.window.tag({ tag = \"+ok\", tag = \"+dup\", window = \"address:0x1a\" })",
+            "hl.dsp.window.tag({ tag = \"+ok\", window = \"address:0x1a\", extra = 1 })",
+            "hl.dsp.window.tag({ tag = true, window = \"address:0x1a\" })",
+            "hl.dsp.window.tags({ tag = \"+ok\", window = \"address:0x1a\" })",
             "hl.dsp.window.resize({ window = \"address:0x1a\", x = 1 })",
             "hl.dsp.window.center({ window = \"address:0x1a\" })",
             "hl.config({ general = {} })",
@@ -2242,6 +2318,21 @@ mod tests {
             vec![
                 "activespecial>>special:qconsole,HEADLESS-1".to_string(),
                 "activespecialv2>>special:qconsole,-2,HEADLESS-1".to_string(),
+            ]
+        );
+        // A newly appearing named special is announced with createworkspacev2
+        // before movewindowv2 so clients track its synthetic negative id.
+        let mut newly_special = inactive.clone();
+        newly_special.specials[0].windows = 1;
+        newly_special.windows[0].workspace = 11;
+        let mut without_new_special = newly_special.clone();
+        without_new_special.specials.clear();
+        without_new_special.windows[0].workspace = 1;
+        assert_eq!(
+            diff_events(&without_new_special, &newly_special),
+            vec![
+                "createworkspacev2>>-1,special:scratchpad".to_string(),
+                "movewindowv2>>0x1,-1,special:scratchpad".to_string(),
             ]
         );
         // Invalid special state is rejected: out-of-range id, bad name,

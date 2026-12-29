@@ -639,7 +639,7 @@ impl Direction {
 /// Closed shared native command vocabulary. Physical bindings use `None`/focused
 /// targets resolved at dispatch time; explicit-target dispatch maps an
 /// authority window id to a surface and uses the `Some(surface)` forms.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum WmCommand {
     FocusPrev,
     FocusNext,
@@ -672,6 +672,11 @@ pub enum WmCommand {
     SetFullscreenMode {
         window: Option<SurfaceKey>,
         mode: FullscreenMode,
+    },
+    TagWindow {
+        window: Option<SurfaceKey>,
+        add: bool,
+        tag: String,
     },
     ToggleSplit,
     Resize {
@@ -1044,6 +1049,52 @@ impl Wm {
             .get(&surface)
             .map(|meta| meta.tags.as_slice())
             .unwrap_or(&[])
+    }
+
+    /// Validate a closed tag add/remove against D196 bounds without mutating.
+    pub fn validate_window_tag(
+        &self,
+        surface: SurfaceKey,
+        add: bool,
+        tag: &str,
+    ) -> Result<(), &'static str> {
+        if !valid_window_tag(tag) {
+            return Err("invalid tag");
+        }
+        let meta = self.windows.get(&surface).ok_or("unknown window")?;
+        if !add || meta.tags.iter().any(|existing| existing == tag) {
+            return Ok(());
+        }
+        let total: usize = meta.tags.iter().map(String::len).sum();
+        if meta.tags.len() >= MAX_WINDOW_TAGS
+            || total.saturating_add(tag.len()) > MAX_TOTAL_TAG_BYTES
+        {
+            return Err("window tag limit");
+        }
+        Ok(())
+    }
+
+    fn tag_window_in(&mut self, window: Option<SurfaceKey>, add: bool, tag: &str) -> bool {
+        let Some(surface) = self.resolve_target(window) else {
+            return false;
+        };
+        if self.validate_window_tag(surface, add, tag).is_err() {
+            return false;
+        }
+        let Some(meta) = self.windows.get_mut(&surface) else {
+            return false;
+        };
+        if add {
+            if meta.tags.iter().any(|existing| existing == tag) {
+                return false;
+            }
+            meta.tags.push(tag.to_string());
+            true
+        } else {
+            let before = meta.tags.len();
+            meta.tags.retain(|existing| existing != tag);
+            meta.tags.len() != before
+        }
     }
 
     fn ensure_special_workspace(&mut self, name: SpecialWorkspaceName) -> Option<usize> {
@@ -2636,6 +2687,9 @@ impl Wm {
             WmCommand::Resize { x, y } => outcome(self.resize_focused_in(x, y, area)),
             WmCommand::ResizeWindow { window, x, y } => {
                 outcome(self.resize_window_in(window, x, y, area))
+            }
+            WmCommand::TagWindow { window, add, tag } => {
+                outcome(self.tag_window_in(window, add, &tag))
             }
         };
         if !matches!(result, CommandOutcome::Close(_))
@@ -4805,7 +4859,7 @@ mod tests {
         for step in 0..72 {
             let (x, y) = deltas[step % deltas.len()];
             let command = WmCommand::Resize { x, y };
-            let outcome_a = a.apply_command_in(command, output, output);
+            let outcome_a = a.apply_command_in(command.clone(), output, output);
             let outcome_b = b.apply_command_in(command, output, output);
             assert_eq!(outcome_a, outcome_b);
             assert!(a.layout_equal(&b));
@@ -4829,5 +4883,82 @@ mod tests {
             }
             assert_eq!(area, u64::from(output.width) * u64::from(output.height));
         }
+    }
+
+    #[test]
+    fn window_tag_commands_add_remove_idempotently_and_enforce_bounds() {
+        let output = TileRect::new(0, 0, 320, 240);
+        let mut wm = Wm::new();
+        assert!(wm.map_window_in(key(1), output, output));
+        let layout = wm.layout_in_output(0, output, output);
+        let tag = |add: bool, name: &str| WmCommand::TagWindow {
+            window: Some(key(1)),
+            add,
+            tag: name.to_string(),
+        };
+        assert!(wm
+            .apply_command(tag(true, "omarchy-minimized-from-1"))
+            .changed());
+        assert_eq!(
+            wm.window_tags(key(1)),
+            &["omarchy-minimized-from-1".to_string()]
+        );
+        assert_eq!(wm.layout_in_output(0, output, output), layout);
+        assert_eq!(wm.focused(), Some(key(1)));
+        assert!(!wm
+            .apply_command(tag(true, "omarchy-minimized-from-1"))
+            .changed());
+        assert!(!wm.apply_command(tag(false, "absent")).changed());
+        assert!(wm
+            .apply_command(tag(true, "omarchy-minimized-from-2"))
+            .changed());
+        assert!(wm
+            .apply_command(tag(false, "omarchy-minimized-from-1"))
+            .changed());
+        assert_eq!(
+            wm.window_tags(key(1)),
+            &["omarchy-minimized-from-2".to_string()]
+        );
+        assert!(wm
+            .apply_command(tag(false, "omarchy-minimized-from-2"))
+            .changed());
+        for index in 0..MAX_WINDOW_TAGS {
+            let name = format!("tag-{index}");
+            assert!(wm.apply_command(tag(true, &name)).changed());
+        }
+        assert_eq!(wm.window_tags(key(1)).len(), MAX_WINDOW_TAGS);
+        assert_eq!(
+            wm.validate_window_tag(key(1), true, "tag-overflow"),
+            Err("window tag limit")
+        );
+        assert!(!wm.apply_command(tag(true, "tag-overflow")).changed());
+        assert_eq!(
+            wm.validate_window_tag(key(1), true, "bad tag"),
+            Err("invalid tag")
+        );
+        assert_eq!(
+            wm.validate_window_tag(key(1), true, &"a".repeat(MAX_TAG_BYTES + 1)),
+            Err("invalid tag")
+        );
+        assert_eq!(
+            wm.validate_window_tag(key(999), true, "ok"),
+            Err("unknown window")
+        );
+        let mut bytes = Wm::new();
+        assert!(bytes.map_window_in(key(2), output, output));
+        let wide = "a".repeat(MAX_TAG_BYTES - 1);
+        for tag in [format!("b{wide}"), format!("c{wide}"), format!("d{wide}")] {
+            assert!(bytes
+                .apply_command(WmCommand::TagWindow {
+                    window: Some(key(2)),
+                    add: true,
+                    tag,
+                })
+                .changed());
+        }
+        assert_eq!(
+            bytes.validate_window_tag(key(2), true, &format!("e{wide}")),
+            Err("window tag limit")
+        );
     }
 }
