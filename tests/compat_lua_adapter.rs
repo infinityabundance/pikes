@@ -437,6 +437,33 @@ fn native_special_workspace_payloads_translate_the_four_pinned_records() {
     assert_eq!(NativeAction::from_shim_payload("workspace_rel:0"), None);
     assert_eq!(NativeAction::from_shim_payload("workspace_rel:10"), None);
     assert_eq!(NativeAction::from_shim_payload("workspace_rel:+1"), None);
+    // D198 bounded window-group native payloads and wire tokens.
+    for (payload, wire) in [
+        ("group_toggle", "group_toggle"),
+        ("group_next", "group_next"),
+        ("group_prev", "group_prev"),
+        ("group_move_out", "group_move_out"),
+        ("group_active:1", "group_active:1"),
+        ("group_active:8", "group_active:8"),
+        ("move_into_group:left", "move_into_group:left"),
+        ("move_into_group:right", "move_into_group:right"),
+        ("move_into_group:up", "move_into_group:up"),
+        ("move_into_group:down", "move_into_group:down"),
+    ] {
+        let action = NativeAction::from_shim_payload(payload)
+            .unwrap_or_else(|| panic!("group payload {payload:?} rejected"));
+        assert_eq!(action.wire_token(), wire);
+    }
+    for rejected in [
+        "group_active:0",
+        "group_active:9",
+        "group_active:01",
+        "group_active:+1",
+        "move_into_group:diagonal",
+        "move_into_group:",
+    ] {
+        assert_eq!(NativeAction::from_shim_payload(rejected), None);
+    }
 }
 
 #[test]

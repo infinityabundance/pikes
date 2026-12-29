@@ -1509,3 +1509,43 @@ values must be `verified:<outcome>[:<mechanism>]` in the differential gate.
   rules, diagnose schema change (`field_count=76`) and differential/physical/
   full certification. See `docs/decisions.md` D197, `docs/evidence.md` D197
   and `docs/contracts.md` §98.
+- **D198 follow-up — bounded stock Hyprland window groups:** pinned
+  `default/hypr/bindings/tiling.lua:88-106` binds (group.toggle 1,
+  window.move out_of_group 1, into_group l/r/u/d 4, group.next 3, group.prev
+  3, group.active index 1..5 5; no options) now classify closed native through
+  `hl_shim.lua`/`protocol.rs`/`core/bindings.rs` as `group_toggle`,
+  `group_next`, `group_prev`, `group_move_out`, `group_active:<1..8>` and
+  `move_into_group:<left|right|up|down>`; malformed/leading-zero/out-of-range/
+  extra fields/options fail closed, and runtime `hyprctl`/Lua group dispatch
+  remains unsupported/not used. Pinned install is **230 records = 84 native +
+  95 aliases + 51 globals, 22 skipped**
+  (`callback_expression:8,dispatch:3,focus_monitor:2,keys_unsupported:8,
+  window_resize:1`; no `option_unsupported`), eliminating all 12 group
+  dispatch and 5 `window_move` skips. Pure `core/wm.rs` owns bounded per-
+  workspace ordered groups (8 groups, 8 members, tiled-only) with one dwindle
+  cell represented by the active member: only active member is composed/
+  configured/input/focus-visible (inactive hidden with zero layout rect,
+  retaining order/metadata), toggle create/disassemble, active-group map
+  join, next/prev wrap, bounded active selection, directional move-in,
+  move-out, collapse at <=1, detach on float/workspace move/close, special
+  workspace slots, layout equality and worker-SIGKILL/lock invariants. Real
+  evidence: `tests/wm.rs` real SHM configured-binding exact solid pixels/
+  full-cell vs split, hidden/config/focus, recovery and lock isolation;
+  `usability-court-1798576301`/`-1798576682` and
+  `working-day-court-1798576313`/`-1798576691` (**24 PASS / 6 SKIP / 6
+  BLOCKED / 0 FAIL across 36**) real foot + real pinned Lua adapter group
+  scenarios exact `12,12,296x216` vs `12+141,167+141`, pixel gap, typed PTY
+  active-member oracle, worker-SIGKILL recovery and honest
+  `window_grouping_visual` SKIP. `lua-adapter-court-1798576860` PASS,
+  `omarchy-court-1798576969` 9/0, `lock-court-1798577062` 4/0,
+  `wm-court-1798577063` 2/0, `capture-court-1798577064` 1/0,
+  `test-1798576715` 647/0/50, `budget-1798576775` PASS (authority
+  45,296/45,700; adapter Rust 6,536/6,560; Lua shim 1,269/1,270; deployment
+  58,244/58,900; stripped authority 4,355,504/4,420,000 B; deployment
+  stripped 5,718,480/5,820,000 B; no revisions), `footprint-1798576786`
+  `budget_verdict=yes`, all oom_kill=0. Explicit non-claims: group titlebar/
+  groupbar visual decoration/animations/plugins, runtime `hyprctl`/Lua group
+  dispatch, drag/mouse group visuals, multi-monitor/workspace-mode grouping,
+  differential/physical/full certification; no diagnose schema change
+  (`field_count=76`). See `docs/decisions.md` D198, `docs/evidence.md` D198
+  and `docs/contracts.md` §99.

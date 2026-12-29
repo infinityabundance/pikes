@@ -377,6 +377,14 @@ local function classify_dispatch(dispatcher)
       end
       return "unsupported", "window_move_workspace:" .. ws
     end
+    local fields = {}
+    for key in pairs(arg) do fields[#fields + 1] = key end
+    if #fields == 1 and arg.out_of_group == true then
+      return "native", "group_move_out"
+    end
+    if #fields == 1 and directions[arg.into_group] then
+      return "native", "move_into_group:" .. directions[arg.into_group]
+    end
     return "unsupported", "window_move"
   end
   if kind == "window.resize" then
@@ -416,6 +424,30 @@ local function classify_dispatch(dispatcher)
       return "native", "maximized"
     end
     return "native", "fullscreen"
+  end
+  if kind == "group.toggle" and next(args) == nil then
+    return "native", "group_toggle"
+  end
+  if kind == "group.next" and next(args) == nil then
+    return "native", "group_next"
+  end
+  if kind == "group.prev" and next(args) == nil then
+    return "native", "group_prev"
+  end
+  if kind == "group.active" and args[2] == nil and type(arg) == "table" then
+    local fields = 0
+    for key in pairs(arg) do
+      if key ~= "index" then
+        return "unsupported", "group_active"
+      end
+      fields = fields + 1
+    end
+    local index = arg.index
+    if fields == 1 and type(index) == "number" and index == math.floor(index)
+        and index >= 1 and index <= 8 then
+      return "native", "group_active:" .. tostring(index)
+    end
+    return "unsupported", "group_active"
   end
   if kind == "global" then
     if valid_global_target(arg) then

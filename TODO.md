@@ -208,15 +208,14 @@ authority `WmCommand` reducer and stay inside budgets.
   paired runs on an authorized combined image, whole compositor group
   PSS/RSS/USS incl adapter/worker/supervisor, shell/services separately; no
   equivalence between renderer-kill and physical GPU reset.
-- [ ] **Budget hygiene:** D197 measured authority 44,914/45,700, adapter
-  Rust 6,508/6,560, Lua shim 1,237/1,270 lines in the single shim, client
-  presentation 3,165/3,300, deployment 57,834/58,900; authority stripped
-  4,338,104/4,420,000 B, unstripped 37,035,408/37,300,000 B; deployment
-  stripped 5,698,520/5,820,000 B (revised 5,700,000 -> 5,820,000 with
-  rationale); Lua adapter unstripped 3,347,664/3,420,000 B; Lua adapter
-  stripped 810,168/1,048,576 B; Hyprland adapter unstripped 2,087,720/
-  2,130,000 B (revised 2,050,000 -> 2,130,000) and stripped 550,248/562,000 B
-  (revised 550,000 -> 562,000); renderer remains 1,979/1,980. Consolidate before further
+- [ ] **Budget hygiene:** D198 measured authority 45,296/45,700, adapter
+  Rust 6,536/6,560, Lua shim 1,269/1,270 lines in the single shim, client
+  presentation 3,165/3,300, deployment 58,244/58,900; authority stripped
+  4,355,504/4,420,000 B, unstripped 37,140,064/37,300,000 B; deployment
+  stripped 5,718,480/5,820,000 B; Lua adapter unstripped 3,352,984/
+  3,420,000 B, stripped 812,728/1,048,576 B; Hyprland adapter unstripped
+  2,087,720/2,130,000 B and stripped 550,248/562,000 B; renderer remains
+  1,979/1,980. No ceiling revision was needed in D198. Consolidate before further
   growth and never exclude test code, split the Lua shim to evade its line
   metric, minify, or move code to game counters. Lab memory ceiling is `16g`
   (`memory.max=17179869184`) per maintainer override; keep CPU/PIDs/jobs/
@@ -240,27 +239,26 @@ authority `WmCommand` reducer and stay inside budgets.
   representative workflows pass. Current D192 artifact runs at least twice
   deterministically in the bounded lab and records peak memory/oom_kill.
 
-## Verification snapshot (D197, bounded lab)
+## Verification snapshot (D198, bounded lab)
 
-- `doctor-1798574014` PASS: `memory.max=17179869184`, swap 0, 2 CPUs, 256 PIDs.
-- `lua-adapter-court-1798575068` PASS (213 records = 67 native + 95 aliases +
-  51 globals, 39 skipped; `adapter_rules=74`); `usability-court-1798574981` /
-  `-1798574997` PASS; `working-day-court-1798575045` / `-1798575219` PASS
-  23/5/6/0 across 34 scenarios (new `minimize_dock_restore` PASS with real
-  pinned minimize/dock scripts, tags, `special:minimized`, exact
-  `12,38,296x190` geometry/pixels, eval focus template, worker-SIGKILL,
-  multi-window/old-tag/lock/malformed proof; honest `dock_glass_sync` SKIP;
-  earlier `-1798574683` PASS); `omarchy-court-1798575076` 9/0;
-  `lock-court-1798575167` 4/0; `wm-court-1798575172` 2/0;
-  `capture-court-1798575175` 1/0; all oom_kill=0.
-- `test-1798575248`: 643 passed / 0 failed / 50 ignored (peak 349,421,568 B,
-  oom 0); `budget-1798575297` PASS (authority 44,914/45,700, adapter
-  6,508/6,560, Lua shim 1,237/1,270, deployment 57,834/58,900, stripped
-  authority 4,338,104/4,420,000 B, deployment stripped 5,698,520/5,820,000 B,
+- `doctor-1798575494` PASS: `memory.max=17179869184`, swap 0, 2 CPUs, 256 PIDs.
+- `lua-adapter-court-1798576860` PASS (230 records = 84 native + 95 aliases +
+  51 globals, 22 skipped; `adapter_rules=74`); `usability-court-1798576301` /
+  `-1798576682` PASS; `working-day-court-1798576313` / `-1798576691` PASS
+  24/6/6/0 across 36 scenarios (new `window_grouping` PASS via real pinned
+  config + real foot, exact `12,12,296x216` grouped vs `12+141,167+141` split
+  geometry/pixels, typed active-member focus, worker SIGKILL; honest
+  `window_grouping_visual` SKIP); `omarchy-court-1798576969` 9/0;
+  `lock-court-1798577062` 4/0; `wm-court-1798577063` 2/0;
+  `capture-court-1798577064` 1/0; all oom_kill=0.
+- `test-1798576715`: 647 passed / 0 failed / 50 ignored (peak 348,217,344 B,
+  oom 0); `budget-1798576775` PASS (authority 45,296/45,700, adapter
+  6,536/6,560, Lua shim 1,269/1,270, deployment 58,244/58,900, stripped
+  authority 4,355,504/4,420,000 B, deployment stripped 5,718,480/5,820,000 B,
   Hyprland adapter unstripped 2,087,720/2,130,000 B and stripped
-  550,248/562,000 B, Lua adapter unstripped 3,347,664/3,420,000 B) with
-  documented measured revisions; `footprint-1798575358`
-  `budget_verdict=yes`.
+  550,248/562,000 B, Lua adapter unstripped 3,352,984/3,420,000 B, stripped
+  812,728/1,048,576 B; no ceiling revision needed);
+  `footprint-1798576786` `budget_verdict=yes`.
 - Real-consumer PASS slice: foot/GTK3/Qt6 editing and terminal, DE/FR layouts,
   agent text, pinned universal clipboard (`SUPER+A/C/V/X` with real
   `wl-copy`/`wl-paste`, GTK3, foot `Ctrl+Shift+V`), real pinned
@@ -277,7 +275,10 @@ authority `WmCommand` reducer and stay inside budgets.
   D197 real pinned minimize-to-dock/dock restore (tag `omarchy-minimized-from-1`/
   `from-2`, `special:minimized` hide/show, exact `12,38,296x190` geometry/
   pixels/focus, eval focus template, worker SIGKILL/multi-window/old-tag/
-  lock/malformed, `dock_glass_sync` SKIP),
+  lock/malformed, `dock_glass_sync` SKIP), D198 bounded stock window groups
+  (pinned group binds native, one-cell active-only visibility/focus, toggle/
+  cycle/active/move-in/out/collapse/special/recovery/lock, exact real-client
+  geometry/pixel/focus oracles, `window_grouping_visual` SKIP),
   D190 special workspace/qconsole pixels, worker SIGKILL recovery, lock input
   isolation and synthetic `send_key_state` lock refusal, unmodified
   Quickshell baseline/workspace/special events/global-shortcut menu/stock

@@ -9,6 +9,8 @@
 mod common;
 
 use std::collections::BTreeMap;
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::net::UnixStream;
 use std::process::Command;
 use std::time::Duration;
 
@@ -5287,5 +5289,406 @@ fn wm_qconsole_dimmed_underlying_composition_geometry_recovery_and_lock() {
         "unlock restores dimmed composition",
     );
     assert_eq!(sess.status()["wm_special_active"], "qconsole");
+    assert_eq!(sess.status()["wm_focus"], key_b);
+}
+
+const KEY_G: u32 = 34;
+const KEY_TAB: u32 = 15;
+const KEY_LEFT: u32 = 105;
+const KEY_RIGHT: u32 = 106;
+const MOD_SUPER: u32 = 64;
+const MOD_SUPER_ALT: u32 = 72;
+const MOD_SUPER_ALT_SHIFT: u32 = 73;
+const MOD_SUPER_CTRL: u32 = 68;
+
+struct TrustedInput {
+    stream: UnixStream,
+}
+
+impl TrustedInput {
+    fn connect(sess: &SessionProc) -> Self {
+        let stream = UnixStream::connect(sess.input_socket_path()).expect("connect input.sock");
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+        let mut input = Self { stream };
+        input.send("hello caps=keyboard,pointer name=wm-group-broker");
+        sess.wait_status(
+            |s| {
+                s.get("input_source_connected").is_some_and(|v| v == "1")
+                    && s.get("input_source_name")
+                        .is_some_and(|v| v == "wm-group-broker")
+            },
+            T,
+            "trusted input source connected",
+        );
+        input
+    }
+
+    fn send(&mut self, line: &str) {
+        self.stream
+            .write_all(line.as_bytes())
+            .and_then(|_| self.stream.write_all(b"\n"))
+            .and_then(|_| self.stream.flush())
+            .unwrap_or_else(|e| panic!("send input line {line:?}: {e}"));
+    }
+
+    fn modifiers(&mut self, depressed: u32) {
+        self.send(&format!("modifiers {depressed} 0 0 0"));
+    }
+
+    fn tap(&mut self, keycode: u32) {
+        self.send(&format!("key {keycode} pressed"));
+        self.send(&format!("key {keycode} released"));
+    }
+
+    fn shortcut(&mut self, depressed: u32, keycode: u32) {
+        self.modifiers(depressed);
+        self.tap(keycode);
+        self.modifiers(0);
+    }
+}
+
+fn install_group_bindings(sess: &SessionProc) -> String {
+    let stream =
+        UnixStream::connect(sess.runtime_dir.join("adapter.sock")).expect("adapter socket");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .expect("read timeout");
+    stream
+        .set_write_timeout(Some(Duration::from_secs(3)))
+        .expect("write timeout");
+    let mut writer = stream.try_clone().expect("clone adapter socket");
+    let mut reader = BufReader::new(stream);
+    writer.write_all(b"hello 4\n").expect("hello");
+    writer.flush().expect("flush hello");
+    let mut line = String::new();
+    reader.read_line(&mut line).expect("hello response");
+    assert_eq!(line, "ok hello\n");
+    let records = [
+        "rec 64 34 native group_toggle",
+        "rec 72 34 native group_move_out",
+        "rec 72 105 native move_into_group:left",
+        "rec 72 106 native move_into_group:right",
+        "rec 72 103 native move_into_group:up",
+        "rec 72 108 native move_into_group:down",
+        "rec 72 15 native group_next",
+        "rec 73 15 native group_prev",
+        "rec 68 105 native group_prev",
+        "rec 68 106 native group_next",
+        "rec 72 2 native group_active:1",
+        "rec 72 3 native group_active:2",
+        "rec 72 6 native group_active:5",
+        "rec 64 105 native focus_left",
+        "rec 64 106 native focus_right",
+    ];
+    let mut text = format!("install 1 {}\n", records.len());
+    for record in records {
+        text.push_str(record);
+        text.push('\n');
+    }
+    text.push_str("end 1\n");
+    writer.write_all(text.as_bytes()).expect("install");
+    writer.flush().expect("flush install");
+    line.clear();
+    reader.read_line(&mut line).expect("install response");
+    assert!(
+        line.starts_with("ok install token=1 gen=1 records=15 native=15"),
+        "unexpected install response: {line:?}"
+    );
+    line
+}
+
+fn wait_wm_commands(sess: &SessionProc, min: u64, what: &str) {
+    sess.wait_status(
+        |s| {
+            s.get("wm_commands")
+                .and_then(|v| v.parse::<u64>().ok())
+                .is_some_and(|n| n >= min)
+        },
+        T,
+        what,
+    );
+}
+
+fn group_single_visible(
+    key: &str,
+    other: &str,
+    focused: bool,
+) -> impl Fn(&[WmLayoutEntry]) -> bool + 'static {
+    let key = key.to_string();
+    let other = other.to_string();
+    move |layout| {
+        layout.len() == 2
+            && layout.iter().filter(|entry| entry.visible).count() == 1
+            && layout.iter().any(|entry| {
+                entry.key() == key.as_str()
+                    && entry.visible
+                    && entry.x == 0
+                    && entry.y == 0
+                    && entry.tile_w == 320
+                    && entry.tile_h == 240
+                    && entry.configured_w == 320
+                    && entry.configured_h == 240
+                    && entry.configured_active == focused
+                    && entry.focused == focused
+            })
+            && layout.iter().any(|entry| {
+                entry.key() == other.as_str()
+                    && !entry.visible
+                    && !entry.focused
+                    && entry.tile_w == 0
+                    && entry.tile_h == 0
+            })
+    }
+}
+
+#[test]
+fn wm_groups_configured_bindings_pixels_focus_recovery_and_lock() {
+    let sess = SessionProc::launch_with_input_source_wm(1000, 3000);
+    sess.wait_epoch_running(1, T);
+    let install = install_group_bindings(&sess);
+    assert!(install.contains("records=15 native=15"));
+    assert_eq!(sess.status()["bindings_mode"], "configured");
+    assert_eq!(sess.status()["bindings_native"], "15");
+    let mut input = TrustedInput::connect(&sess);
+
+    let mut a = WmFixtureClient::connect(&sess.socket_path, true).expect("connect a");
+    a.commit_solid(COL_A, 320, 240, T).expect("a commit");
+    let mut b = WmFixtureClient::connect(&sess.socket_path, true).expect("connect b");
+    b.commit_solid(COL_B, 320, 240, T).expect("b commit");
+    let (_, layout) = wait_layout(
+        &sess,
+        |l| {
+            l.len() == 2
+                && l.iter()
+                    .all(|entry| entry.visible && entry.tile_w == 160 && entry.tile_h == 240)
+        },
+        "two real SHM windows tiled",
+    );
+    let key_a = layout[0].key();
+    let key_b = layout[1].key();
+    assert_eq!(sess.status()["wm_focus"], key_b);
+    let expected_ab = expected_solid_scene(&[
+        SolidLayer {
+            x: 0,
+            y: 0,
+            tile_w: 160,
+            tile_h: 240,
+            src_w: 320,
+            src_h: 240,
+            color: COL_A,
+        },
+        SolidLayer {
+            x: 160,
+            y: 0,
+            tile_w: 160,
+            tile_h: 240,
+            src_w: 320,
+            src_h: 240,
+            color: COL_B,
+        },
+    ]);
+    wait_output(&sess, &expected_ab, "side-by-side solid scene");
+
+    // Pinned SUPER+G creates a group around the focused window; SUPER+ALT+Right
+    // moves the left window into that group.
+    input.shortcut(MOD_SUPER, KEY_G);
+    wait_wm_commands(&sess, 1, "SUPER+G group create");
+    input.shortcut(MOD_SUPER, KEY_LEFT);
+    sess.wait_status(
+        |s| s.get("wm_focus").is_some_and(|v| v == &key_a),
+        T,
+        "focus left window before grouped move",
+    );
+    input.shortcut(MOD_SUPER_ALT, KEY_RIGHT);
+    wait_layout(
+        &sess,
+        group_single_visible(&key_a, &key_b, true),
+        "A moved into B group",
+    );
+    wait_output(
+        &sess,
+        &solid_full(COL_A, 320, 240),
+        "group active member A full cell",
+    );
+
+    // Cycle next/prev through configured adapters bindings: exact cell + pixels.
+    input.shortcut(MOD_SUPER_ALT, KEY_TAB);
+    wait_layout(
+        &sess,
+        group_single_visible(&key_b, &key_a, true),
+        "group next -> B",
+    );
+    wait_output(
+        &sess,
+        &solid_full(COL_B, 320, 240),
+        "group active member B full cell",
+    );
+    input.shortcut(MOD_SUPER_ALT_SHIFT, KEY_TAB);
+    wait_layout(
+        &sess,
+        group_single_visible(&key_a, &key_b, true),
+        "group prev -> A",
+    );
+    wait_output(
+        &sess,
+        &solid_full(COL_A, 320, 240),
+        "group prev restores A frame",
+    );
+    // Direct index selection (1-based pinned group active binds).
+    input.shortcut(MOD_SUPER_ALT, KEY_1);
+    wait_layout(
+        &sess,
+        group_single_visible(&key_b, &key_a, true),
+        "group active 1 -> B",
+    );
+    wait_output(&sess, &solid_full(COL_B, 320, 240), "group active 1 pixels");
+    input.shortcut(MOD_SUPER_ALT, 3);
+    wait_layout(
+        &sess,
+        group_single_visible(&key_a, &key_b, true),
+        "group active 2 -> A",
+    );
+    wait_output(&sess, &solid_full(COL_A, 320, 240), "group active 2 pixels");
+    let commands = sess.status()["wm_commands"]
+        .parse::<u64>()
+        .expect("wm_commands");
+    input.shortcut(MOD_SUPER_ALT, 6);
+    wait_wm_commands(&sess, commands + 1, "out-of-range group active no-op");
+    wait_output(
+        &sess,
+        &solid_full(COL_A, 320, 240),
+        "out-of-range group active unchanged",
+    );
+    // Ctrl+Left/Right bound to prev/next too.
+    input.shortcut(MOD_SUPER_CTRL, KEY_RIGHT);
+    wait_layout(
+        &sess,
+        group_single_visible(&key_b, &key_a, true),
+        "group ctrl next -> B",
+    );
+    wait_output(
+        &sess,
+        &solid_full(COL_B, 320, 240),
+        "group ctrl next pixels",
+    );
+
+    // Move active window B out of the group: remaining one-member group
+    // collapses and both windows tile side by side again (A left, B right).
+    input.shortcut(MOD_SUPER_ALT, KEY_G);
+    wait_layout(
+        &sess,
+        |l| {
+            l.len() == 2
+                && l.iter().filter(|entry| entry.visible).count() == 2
+                && l.iter().any(|entry| {
+                    entry.key() == key_a && entry.x == 0 && entry.tile_w == 160 && !entry.focused
+                })
+                && l.iter().any(|entry| {
+                    entry.key() == key_b && entry.x == 160 && entry.tile_w == 160 && entry.focused
+                })
+        },
+        "B moved out of collapsed group",
+    );
+    assert_eq!(sess.status()["wm_focus"], key_b);
+    wait_output(&sess, &expected_ab, "post-group side-by-side pixels");
+
+    // Move B back into the group via directional into_group binding, then
+    // SIGKILL the presentation worker and prove group membership/active member.
+    input.shortcut(MOD_SUPER_ALT, KEY_LEFT);
+    wait_layout(
+        &sess,
+        group_single_visible(&key_b, &key_a, true),
+        "B re-grouped with A",
+    );
+    wait_output(
+        &sess,
+        &solid_full(COL_B, 320, 240),
+        "grouped B before worker kill",
+    );
+    let epoch = sess.epoch();
+    let accepted_before = sess.status()["accepted_connections"].clone();
+    sess.kill_worker(Signal::KILL);
+    sess.wait_epoch_running(epoch + 1, T);
+    wait_layout(
+        &sess,
+        group_single_visible(&key_b, &key_a, true),
+        "group preserved across kill",
+    );
+    wait_output(
+        &sess,
+        &solid_full(COL_B, 320, 240),
+        "recovered grouped B frame",
+    );
+    a.commit_solid(COL_C, 320, 240, T)
+        .expect("hidden original client commit after recovery");
+    input.shortcut(MOD_SUPER_ALT, KEY_TAB);
+    wait_layout(
+        &sess,
+        group_single_visible(&key_a, &key_b, true),
+        "group cycle after kill",
+    );
+    wait_output(
+        &sess,
+        &solid_full(COL_C, 320, 240),
+        "original connection frame C after recovery",
+    );
+    assert_eq!(sess.status()["accepted_connections"], accepted_before);
+    let _ = &mut b;
+
+    // Lock isolation: lock frame replaces composition; configured native group
+    // bindings are refused while locked and keys route only to the lock client.
+    let mut lock = LockFixtureClient::connect(&sess.lock_socket_path, true).expect("lock fixture");
+    lock.lock_and_commit(LOCK_COL, 320, 240, T)
+        .expect("lock commit");
+    lock.wait_locked(T).expect("locked event");
+    sess.wait_output_raw(1, &solid_full(LOCK_COL, 320, 240), T, "lock frame");
+    let lock_keys_before = lock.key_events().len();
+    let commands_locked = sess.status()["wm_commands"]
+        .parse::<u64>()
+        .expect("wm_commands");
+    input.shortcut(MOD_SUPER_ALT, KEY_TAB);
+    let deadline = std::time::Instant::now() + T;
+    loop {
+        if lock.key_events().len() > lock_keys_before {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "locked key not routed to lock client"
+        );
+        lock.pump(Duration::from_millis(2))
+            .expect("pump lock client");
+    }
+    assert_eq!(
+        sess.status()["wm_commands"]
+            .parse::<u64>()
+            .expect("wm_commands"),
+        commands_locked,
+        "locked group binding must not reach WM"
+    );
+    assert_eq!(sess.status()["wm_focus"], key_a);
+    sess.wait_output_raw(1, &solid_full(LOCK_COL, 320, 240), T, "lock frame retained");
+    lock.unlock_and_destroy().expect("unlock");
+    sess.wait_status(
+        |s| s.get("lock_phase").is_some_and(|v| v == "unlocked"),
+        T,
+        "unlocked",
+    );
+    wait_output(
+        &sess,
+        &solid_full(COL_C, 320, 240),
+        "unlock restores grouped A frame",
+    );
+    input.shortcut(MOD_SUPER_ALT, KEY_TAB);
+    wait_layout(
+        &sess,
+        group_single_visible(&key_b, &key_a, true),
+        "group cycle after unlock",
+    );
+    wait_output(
+        &sess,
+        &solid_full(COL_B, 320, 240),
+        "group cycle after unlock pixels",
+    );
     assert_eq!(sess.status()["wm_focus"], key_b);
 }

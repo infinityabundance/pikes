@@ -214,6 +214,33 @@ run or test Pikes on the host or on a live desktop session.
   effect — no parity is claimed). See `docs/evidence.md`
   D197 and `docs/contracts.md` §98.
 
+- **D198 bounded window grouping (fresh lab evidence):** pinned stock group
+  binds (`tiling.lua:88-106`: `group.toggle` 1, `window.move`
+  out_of_group 1/into_group 4, `group.next` 3, `group.prev` 3,
+  `group.active` 1..5) now install as closed native records
+  (`group_toggle/next/prev/move_out`, `group_active:1..8`,
+  `move_into_group:<direction>`); pinned install is **230 records = 84 native
+  + 95 aliases + 51 globals, 22 skipped** (`callback_expression:8,dispatch:3,
+  focus_monitor:2,keys_unsupported:8,window_resize:1`). Pure authority groups
+  are bounded (8 groups/workspace, 8 members/group, tiled-only): one tile
+  cell, only active member composed/configured/focused, inactive hidden with
+  metadata retained; toggle/map-join/cycle/active/move-in/out/collapse/float/
+  workspace/special/recovery/lock invariants tested with real SHM configured
+  bindings and real foot + real pinned Lua adapter (`usability-court-
+  1798576301`/`-1798576682`; `working-day-court-1798576313`/`-1798576691`
+  24 PASS / 6 SKIP / 6 BLOCKED / 0 FAIL across 36 with exact
+  `12,12,296x216` vs `12+141,167+141` geometry, pixel and typed focus
+  oracles, worker SIGKILL and `window_grouping_visual` SKIP).
+  `lua-adapter-court-1798576860` PASS, `omarchy-court-1798576969` 9/0,
+  `lock-court-1798577062` 4/0, `wm-court-1798577063` 2/0,
+  `capture-court-1798577064` 1/0, `test-1798576715` 647/0/50,
+  `budget-1798576775`/`footprint-1798576786` PASS (authority 45,296/45,700;
+  adapter Rust 6,536/6,560; Lua shim 1,269/1,270; deployment 58,244/58,900;
+  all binary ceilings unchanged), all `oom_kill=0`. Group visual chrome/
+  animations/plugins, runtime `hyprctl`/Lua group dispatch and drag/mouse
+  group visuals remain SKIP/unimplemented. See `docs/evidence.md` D198 and
+  `docs/contracts.md` §99.
+
 - **Explicit network phases are separate:** `image`, `fetch`, `browser-image`
   and `compat-image` build/fetch pinned artifacts or dependencies and require
   explicit authorization. Normal build, tests, courts and campaigns run
@@ -232,7 +259,11 @@ and `./lab/run help`.
 - No full Hyprland config/window-rule/monitor/multi-output/fractional-scaling/
   IME/Xwayland support. Only a bounded external real-Lua
   adapter and a closed Hyprland IPC/`hyprctl` subset exist, and the Hyprland
-  C++ plugin ABI is permanently excluded. D197 adds the closed stock
+  C++ plugin ABI is permanently excluded. D198 adds bounded stock window
+  grouping (one cell per group, active member only visible/focused, bounded
+  toggle/cycle/active/move-in/out, closed native tokens, hidden-member and
+  worker-recovery/lock invariants; no visual group chrome/titlebar/plugin or
+  runtime group dispatch). D197 adds the closed stock
   minimize-to-dock/dock-restore slice (`hl.dsp.window.tag` ->
   `omarchy-tag-window`, explicit-address `special:minimized` move,
   exact pinned `hyprctl eval` focus-template translation to closed

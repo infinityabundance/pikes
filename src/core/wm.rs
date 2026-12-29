@@ -89,6 +89,9 @@ pub const WORKSPACE_COUNT: usize = 10;
 pub const MAX_SPECIAL_WORKSPACES: usize = 8;
 /// Bounded special workspace name length.
 pub const MAX_SPECIAL_NAME_BYTES: usize = 32;
+/// Bounded window groups per workspace and members per group.
+pub const MAX_GROUPS_PER_WORKSPACE: usize = 8;
+pub const MAX_GROUP_MEMBERS: usize = 8;
 /// Pinned Omarchy `default/hypr/qconsole.lua` `decoration.dim_special = 0.6`
 /// rendered by Hyprland as a full-screen black overlay (alpha `round(0.6*255)`)
 /// between the normal workspace and the active special workspace.
@@ -678,6 +681,12 @@ pub enum WmCommand {
         add: bool,
         tag: String,
     },
+    GroupToggle,
+    GroupNext,
+    GroupPrev,
+    GroupActive(usize),
+    GroupMoveOut,
+    MoveIntoGroup(Direction),
     ToggleSplit,
     Resize {
         x: i32,
@@ -800,6 +809,12 @@ impl WindowMeta {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct WindowGroup {
+    members: Vec<SurfaceKey>,
+    active: SurfaceKey,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct Workspace {
     /// Stable bottom-to-top window order (map order, modified by swap/move).
@@ -808,9 +823,21 @@ struct Workspace {
     focused: Option<SurfaceKey>,
     /// Binary dwindle tree for non-floating windows on this workspace.
     tree: Option<DwindleNode>,
+    /// Bounded active window groups on this workspace.
+    groups: Vec<WindowGroup>,
 }
 
 impl Workspace {
+    fn group_index(&self, key: SurfaceKey) -> Option<usize> {
+        self.groups
+            .iter()
+            .position(|group| group.members.contains(&key))
+    }
+
+    fn group_hidden(&self, key: SurfaceKey) -> bool {
+        self.group_index(key)
+            .is_some_and(|index| self.groups[index].active != key)
+    }
     fn insert_tiled(&mut self, key: SurfaceKey, hint: Option<SurfaceKey>, work: TileRect) {
         let Some(tree) = self.tree.take() else {
             self.tree = Some(DwindleNode::Leaf(key));
@@ -991,6 +1018,18 @@ impl Wm {
         } else {
             0
         }
+    }
+
+    fn group_hidden_in(&self, workspace: usize, key: SurfaceKey) -> bool {
+        self.workspaces
+            .get(workspace)
+            .is_some_and(|ws| ws.group_hidden(key))
+    }
+
+    fn is_group_hidden(&self, key: SurfaceKey) -> bool {
+        self.windows
+            .get(&key)
+            .is_some_and(|meta| self.group_hidden_in(meta.workspace, key))
     }
 
     fn is_qconsole_special(&self, workspace: usize) -> bool {
@@ -1211,23 +1250,19 @@ impl Wm {
     /// special workspace overlays the current normal workspace, which stays
     /// visible underneath dimmed by `SPECIAL_DIM_ALPHA`.
     pub fn visible_with_dim(&self) -> Vec<(SurfaceKey, u8)> {
-        if let Some(special) = self.active_special_workspace() {
-            let mut out: Vec<(SurfaceKey, u8)> = self
-                .stacked_windows(self.current)
+        let visible = |workspace: usize| {
+            self.stacked_windows(workspace)
                 .into_iter()
+                .filter(move |key| !self.group_hidden_in(workspace, *key))
+        };
+        if let Some(special) = self.active_special_workspace() {
+            let mut out: Vec<(SurfaceKey, u8)> = visible(self.current)
                 .map(|key| (key, SPECIAL_DIM_ALPHA))
                 .collect();
-            out.extend(
-                self.stacked_windows(special)
-                    .into_iter()
-                    .map(|key| (key, 0)),
-            );
+            out.extend(visible(special).map(|key| (key, 0)));
             out
         } else {
-            self.stacked_windows(self.current)
-                .into_iter()
-                .map(|key| (key, 0))
-                .collect()
+            visible(self.current).map(|key| (key, 0)).collect()
         }
     }
 
@@ -1241,7 +1276,11 @@ impl Wm {
 
     /// Windows of the effective (displayed/focusable) workspace only.
     pub fn displayed_windows(&self) -> Vec<SurfaceKey> {
-        self.stacked_windows(self.effective_workspace())
+        let workspace = self.effective_workspace();
+        self.stacked_windows(workspace)
+            .into_iter()
+            .filter(|key| !self.group_hidden_in(workspace, *key))
+            .collect()
     }
 
     pub fn window_dim(&self, surface: SurfaceKey) -> u8 {
@@ -1305,7 +1344,10 @@ impl Wm {
             let Some(meta) = self.windows.get(key) else {
                 continue;
             };
-            let rect = if meta.fullscreen == FullscreenMode::Fullscreen {
+            let hidden = self.group_hidden_in(workspace, *key);
+            let rect = if hidden {
+                TileRect::default()
+            } else if meta.fullscreen == FullscreenMode::Fullscreen {
                 output
             } else if meta.fullscreen == FullscreenMode::Maximized {
                 work
@@ -1701,9 +1743,9 @@ impl Wm {
     /// Whether a window is part of the composed scene (current normal
     /// workspace plus the active special workspace when shown).
     pub fn is_visible(&self, surface: SurfaceKey) -> bool {
-        self.windows
-            .get(&surface)
-            .is_some_and(|meta| self.workspace_is_visible(meta.workspace))
+        self.windows.get(&surface).is_some_and(|meta| {
+            self.workspace_is_visible(meta.workspace) && !self.is_group_hidden(surface)
+        })
     }
 
     /// Structural layout equality (workspace orders/focus/current workspace and
@@ -1723,6 +1765,8 @@ impl Wm {
                 || self.focused_in(workspace) != other.focused_in(workspace)
                 || self.workspaces.get(workspace).map(|ws| &ws.tree)
                     != other.workspaces.get(workspace).map(|ws| &ws.tree)
+                || self.workspaces.get(workspace).map(|ws| &ws.groups)
+                    != other.workspaces.get(workspace).map(|ws| &ws.groups)
             {
                 return false;
             }
@@ -1730,6 +1774,278 @@ impl Wm {
         self.windows
             .iter()
             .all(|(key, meta)| other.windows.get(key) == Some(meta))
+    }
+
+    fn active_group_for_map(
+        &self,
+        workspace: usize,
+        focus: Option<SurfaceKey>,
+    ) -> Option<(usize, SurfaceKey)> {
+        let focus = focus?;
+        let ws = self.workspaces.get(workspace)?;
+        let group = ws.group_index(focus)?;
+        let entry = &ws.groups[group];
+        let tiled = self
+            .windows
+            .get(&focus)
+            .is_some_and(|meta| !meta.floating && meta.fullscreen == FullscreenMode::None);
+        (tiled && entry.active == focus && entry.members.len() < MAX_GROUP_MEMBERS)
+            .then_some((group, focus))
+    }
+
+    fn detach_group_member(&mut self, workspace: usize, surface: SurfaceKey) -> Option<SurfaceKey> {
+        let ws = self.workspaces.get_mut(workspace)?;
+        let group_index = ws.group_index(surface)?;
+        let group = &mut ws.groups[group_index];
+        let position = group.members.iter().position(|key| *key == surface)?;
+        let was_active = group.active == surface;
+        group.members.remove(position);
+        let mut focus = None;
+        if was_active && !group.members.is_empty() {
+            let next = group.members[position.min(group.members.len() - 1)];
+            group.active = next;
+            focus = Some(next);
+            if let Some(tree) = ws.tree.take() {
+                ws.tree = Some(tree.replace_leaf(surface, next));
+            }
+        }
+        if group.members.len() <= 1 {
+            ws.groups.remove(group_index);
+        }
+        focus
+    }
+
+    fn set_group_active(&mut self, workspace: usize, group: usize, member: usize) -> bool {
+        let (old, new) = {
+            let Some(entry) = self
+                .workspaces
+                .get(workspace)
+                .and_then(|ws| ws.groups.get(group))
+            else {
+                return false;
+            };
+            let Some(new) = entry.members.get(member).copied() else {
+                return false;
+            };
+            if entry.active == new {
+                return false;
+            }
+            (entry.active, new)
+        };
+        let Some(ws) = self.workspaces.get_mut(workspace) else {
+            return false;
+        };
+        ws.groups[group].active = new;
+        if let Some(tree) = ws.tree.take() {
+            ws.tree = Some(tree.replace_leaf(old, new));
+        }
+        ws.focused = Some(new);
+        self.note_layout_intent();
+        self.invalidate_layout_cache();
+        true
+    }
+
+    fn toggle_group_in(&mut self, area: TileRect) -> bool {
+        let Some(surface) = self.focused() else {
+            return false;
+        };
+        let Some(workspace) = self.workspace_of(surface) else {
+            return false;
+        };
+        let Some(meta) = self.windows.get(&surface) else {
+            return false;
+        };
+        if meta.floating || meta.fullscreen != FullscreenMode::None {
+            return false;
+        }
+        let existing = self
+            .workspaces
+            .get(workspace)
+            .and_then(|ws| ws.group_index(surface));
+        let Some(existing) = existing else {
+            let Some(ws) = self.workspaces.get_mut(workspace) else {
+                return false;
+            };
+            if ws.groups.len() >= MAX_GROUPS_PER_WORKSPACE {
+                return false;
+            }
+            ws.groups.push(WindowGroup {
+                members: vec![surface],
+                active: surface,
+            });
+            self.note_layout_intent();
+            self.invalidate_layout_cache();
+            return true;
+        };
+        let work = self.workspace_work_area(workspace, area);
+        let Some(ws) = self.workspaces.get_mut(workspace) else {
+            return false;
+        };
+        let group = ws.groups.remove(existing);
+        let active = group.active;
+        for member in group.members {
+            if member != active && ws.order.contains(&member) {
+                ws.insert_tiled(member, Some(active), work);
+            }
+        }
+        self.note_layout_intent();
+        self.invalidate_layout_cache();
+        true
+    }
+
+    fn group_step_in(&mut self, previous: bool) -> bool {
+        let Some(surface) = self.focused() else {
+            return false;
+        };
+        let Some(workspace) = self.workspace_of(surface) else {
+            return false;
+        };
+        let Some((group, position, len)) = self.workspaces.get(workspace).and_then(|ws| {
+            let group = ws.group_index(surface)?;
+            let entry = &ws.groups[group];
+            let position = entry.members.iter().position(|key| *key == surface)?;
+            Some((group, position, entry.members.len()))
+        }) else {
+            return false;
+        };
+        if len < 2 {
+            return false;
+        }
+        let member = if previous {
+            (position + len - 1) % len
+        } else {
+            (position + 1) % len
+        };
+        self.set_group_active(workspace, group, member)
+    }
+
+    fn group_active_in(&mut self, index: usize) -> bool {
+        let Some(surface) = self.focused() else {
+            return false;
+        };
+        let Some(workspace) = self.workspace_of(surface) else {
+            return false;
+        };
+        let Some(group) = self
+            .workspaces
+            .get(workspace)
+            .and_then(|ws| ws.group_index(surface))
+        else {
+            return false;
+        };
+        self.set_group_active(workspace, group, index)
+    }
+
+    fn group_move_out_in(&mut self, area: TileRect) -> bool {
+        let Some(surface) = self.focused() else {
+            return false;
+        };
+        let Some(workspace) = self.workspace_of(surface) else {
+            return false;
+        };
+        if self
+            .workspaces
+            .get(workspace)
+            .and_then(|ws| ws.group_index(surface))
+            .is_none()
+        {
+            return false;
+        }
+        let anchor = self.detach_group_member(workspace, surface);
+        let work = self.workspace_work_area(workspace, area);
+        let Some(ws) = self.workspaces.get_mut(workspace) else {
+            return false;
+        };
+        let in_tree = ws.tree.as_ref().is_some_and(|tree| tree.contains(surface));
+        if !in_tree {
+            let hint = anchor.or_else(|| ws.tree.as_ref().and_then(DwindleNode::first_leaf));
+            ws.insert_tiled(surface, hint, work);
+        }
+        ws.focused = Some(surface);
+        self.note_layout_intent();
+        self.invalidate_layout_cache();
+        true
+    }
+
+    fn move_into_group_in(
+        &mut self,
+        direction: Direction,
+        output: TileRect,
+        area: TileRect,
+    ) -> bool {
+        let Some(surface) = self.focused() else {
+            return false;
+        };
+        let Some(meta) = self.windows.get(&surface).cloned() else {
+            return false;
+        };
+        if meta.floating || meta.fullscreen != FullscreenMode::None {
+            return false;
+        }
+        let workspace = meta.workspace;
+        if self
+            .workspaces
+            .get(workspace)
+            .and_then(|ws| ws.group_index(surface))
+            .is_some()
+        {
+            return false;
+        }
+        let Some(neighbor) = self.directional_neighbor(surface, direction, output, area, false)
+        else {
+            return false;
+        };
+        if self.workspace_of(neighbor) != Some(workspace)
+            || self.windows.get(&neighbor).is_some_and(|neighbor_meta| {
+                neighbor_meta.floating || neighbor_meta.fullscreen != FullscreenMode::None
+            })
+        {
+            return false;
+        }
+        let group = match self
+            .workspaces
+            .get(workspace)
+            .and_then(|ws| ws.group_index(neighbor))
+        {
+            Some(group) => {
+                if self
+                    .workspaces
+                    .get(workspace)
+                    .and_then(|ws| ws.groups.get(group))
+                    .is_some_and(|entry| entry.members.len() >= MAX_GROUP_MEMBERS)
+                {
+                    return false;
+                }
+                group
+            }
+            None => {
+                let Some(ws) = self.workspaces.get_mut(workspace) else {
+                    return false;
+                };
+                if ws.groups.len() >= MAX_GROUPS_PER_WORKSPACE {
+                    return false;
+                }
+                ws.groups.push(WindowGroup {
+                    members: vec![neighbor],
+                    active: neighbor,
+                });
+                ws.groups.len() - 1
+            }
+        };
+        let Some(ws) = self.workspaces.get_mut(workspace) else {
+            return false;
+        };
+        let old_active = ws.groups[group].active;
+        ws.groups[group].members.push(surface);
+        ws.groups[group].active = surface;
+        ws.remove_tiled(surface);
+        if let Some(tree) = ws.tree.take() {
+            ws.tree = Some(tree.replace_leaf(old_active, surface));
+        }
+        ws.focused = Some(surface);
+        self.note_layout_intent();
+        self.invalidate_layout_cache();
+        true
     }
 
     fn ensure_workspace_focus(&mut self, workspace: usize, output: TileRect, area: TileRect) {
@@ -1751,10 +2067,19 @@ impl Wm {
         let workspace = self.effective_workspace();
         let previous_focus = self.focused_in(workspace);
         let work = self.workspace_work_area(workspace, area);
+        let join = self.active_group_for_map(workspace, previous_focus);
         let Some(ws) = self.workspaces.get_mut(workspace) else {
             return false;
         };
-        ws.insert_tiled(surface, previous_focus, work);
+        if let Some((group, active)) = join {
+            if let Some(tree) = ws.tree.take() {
+                ws.tree = Some(tree.replace_leaf(active, surface));
+            }
+            ws.groups[group].members.push(surface);
+            ws.groups[group].active = surface;
+        } else {
+            ws.insert_tiled(surface, previous_focus, work);
+        }
         ws.order.push(surface);
         ws.focused = Some(surface);
         self.windows.insert(surface, WindowMeta::plain(workspace));
@@ -1787,10 +2112,24 @@ impl Wm {
         let workspace = self.effective_workspace();
         let previous_focus = self.focused_in(workspace);
         let work = self.workspace_work_area(workspace, area);
+        let join = if policy.floating
+            || policy.fullscreen != FullscreenMode::None
+            || (policy.no_initial_focus && previous_focus.is_some())
+        {
+            None
+        } else {
+            self.active_group_for_map(workspace, previous_focus)
+        };
         let Some(ws) = self.workspaces.get_mut(workspace) else {
             return false;
         };
-        if !policy.floating {
+        if let Some((group, active)) = join {
+            if let Some(tree) = ws.tree.take() {
+                ws.tree = Some(tree.replace_leaf(active, surface));
+            }
+            ws.groups[group].members.push(surface);
+            ws.groups[group].active = surface;
+        } else if !policy.floating {
             ws.insert_tiled(surface, previous_focus, work);
         }
         ws.order.push(surface);
@@ -1866,8 +2205,10 @@ impl Wm {
         let Some(meta) = self.windows.remove(&surface) else {
             return false;
         };
-        self.note_layout_intent();
         let workspace = meta.workspace;
+        let group_focus = self.detach_group_member(workspace, surface);
+        self.note_layout_intent();
+        self.invalidate_layout_cache();
         let Some(ws) = self.workspaces.get_mut(workspace) else {
             return true;
         };
@@ -1877,12 +2218,14 @@ impl Wm {
         ws.order.remove(index);
         ws.remove_tiled(surface);
         if ws.focused == Some(surface) {
-            ws.focused = if ws.order.is_empty() {
-                None
-            } else {
-                let next = index.min(ws.order.len() - 1);
-                Some(ws.order[next])
-            };
+            ws.focused = group_focus.filter(|k| ws.order.contains(k)).or_else(|| {
+                if ws.order.is_empty() {
+                    None
+                } else {
+                    let next = index.min(ws.order.len() - 1);
+                    Some(ws.order[next])
+                }
+            });
         } else if ws.focused.is_some_and(|f| !ws.order.contains(&f)) {
             ws.focused = ws.order.last().copied();
         }
@@ -2022,25 +2365,28 @@ impl Wm {
             let Some(ws) = self.workspaces.get(current) else {
                 return false;
             };
-            let n = ws.order.len();
+            let visible: Vec<SurfaceKey> = ws
+                .order
+                .iter()
+                .copied()
+                .filter(|key| !ws.group_hidden(*key))
+                .collect();
+            let n = visible.len();
             if n < 2 {
                 return false;
             }
             let Some(focused) = ws.focused else {
                 return false;
             };
-            let Some(index) = ws.order.iter().position(|s| *s == focused) else {
+            let Some(index) = visible.iter().position(|s| *s == focused) else {
                 return false;
             };
             let neighbor = if previous {
-                (index + n - 1) % n
+                visible[(index + n - 1) % n]
             } else {
-                (index + 1) % n
+                visible[(index + 1) % n]
             };
-            if neighbor == index {
-                return false;
-            }
-            (focused, ws.order[neighbor])
+            (focused, neighbor)
         };
         self.swap_placed_in(current, focused, neighbor)
     }
@@ -2240,10 +2586,26 @@ impl Wm {
             return false;
         };
         let workspace = meta.workspace;
+        let activate = self.workspaces.get(workspace).and_then(|ws| {
+            let group = ws.group_index(surface)?;
+            let entry = &ws.groups[group];
+            (entry.active != surface).then_some((group, entry.active))
+        });
+        if let Some((group, old)) = activate {
+            if let Some(ws) = self.workspaces.get_mut(workspace) {
+                ws.groups[group].active = surface;
+                if let Some(tree) = ws.tree.take() {
+                    ws.tree = Some(tree.replace_leaf(old, surface));
+                }
+            }
+            self.note_layout_intent();
+            self.invalidate_layout_cache();
+        }
         let Some(mut changed) = self.take_over_focus_in(surface, workspace, output, area) else {
             return false;
         };
-        if changed {
+        if changed || activate.is_some() {
+            changed = true;
             self.note_layout_intent();
         }
         if workspace >= WORKSPACE_COUNT {
@@ -2298,6 +2660,7 @@ impl Wm {
         let now_floating = !meta.floating;
         let work = self.workspace_work_area(workspace, area);
         if now_floating {
+            let _ = self.detach_group_member(workspace, surface);
             if let Some(ws) = self.workspaces.get_mut(workspace) {
                 ws.remove_tiled(surface);
             }
@@ -2517,6 +2880,7 @@ impl Wm {
         else {
             return false;
         };
+        let group_focus = self.detach_group_member(source, surface);
         let work = self.workspace_work_area(target, area);
         let target_hint = self.focused_in(target);
         {
@@ -2526,11 +2890,13 @@ impl Wm {
             src.order.remove(source_index);
             src.remove_tiled(surface);
             if source_was_focused {
-                src.focused = if src.order.is_empty() {
-                    None
-                } else {
-                    Some(src.order[source_index.min(src.order.len() - 1)])
-                };
+                src.focused = group_focus.filter(|k| src.order.contains(k)).or_else(|| {
+                    if src.order.is_empty() {
+                        None
+                    } else {
+                        Some(src.order[source_index.min(src.order.len() - 1)])
+                    }
+                });
             }
         }
         {
@@ -2690,6 +3056,14 @@ impl Wm {
             }
             WmCommand::TagWindow { window, add, tag } => {
                 outcome(self.tag_window_in(window, add, &tag))
+            }
+            WmCommand::GroupToggle => outcome(self.toggle_group_in(area)),
+            WmCommand::GroupNext => outcome(self.group_step_in(false)),
+            WmCommand::GroupPrev => outcome(self.group_step_in(true)),
+            WmCommand::GroupActive(index) => outcome(self.group_active_in(index)),
+            WmCommand::GroupMoveOut => outcome(self.group_move_out_in(area)),
+            WmCommand::MoveIntoGroup(direction) => {
+                outcome(self.move_into_group_in(direction, output, area))
             }
         };
         if !matches!(result, CommandOutcome::Close(_))
@@ -4960,5 +5334,231 @@ mod tests {
             bytes.validate_window_tag(key(2), true, &format!("e{wide}")),
             Err("window tag limit")
         );
+    }
+
+    #[test]
+    fn wm_groups_toggle_cycle_active_move_and_collapse() {
+        let output = TileRect::new(0, 0, 320, 240);
+        let mut wm = Wm::new();
+        assert!(wm.map_window_in(key(1), output, output));
+        assert!(wm.map_window_in(key(2), output, output));
+        assert_eq!(wm.focused(), Some(key(2)));
+        assert!(wm.apply_command(WmCommand::GroupToggle).changed());
+        assert!(!wm.apply_command(WmCommand::GroupNext).changed());
+        assert!(!wm.apply_command(WmCommand::GroupPrev).changed());
+        assert!(!wm.apply_command(WmCommand::GroupActive(1)).changed());
+        // Map joins the active group (pinned Omarchy grouping behavior).
+        assert!(wm.map_window_in(key(3), output, output));
+        assert_eq!(wm.focused(), Some(key(3)));
+        let ws = &wm.workspaces[0];
+        assert_eq!(
+            ws.groups,
+            vec![WindowGroup {
+                members: vec![key(2), key(3)],
+                active: key(3),
+            }]
+        );
+        assert_eq!(wm.visible_windows(), vec![key(1), key(3)]);
+        assert_eq!(wm.displayed_windows(), vec![key(1), key(3)]);
+        assert!(wm.is_group_hidden(key(2)));
+        let hidden_rect = wm.rect_for(key(2), output, output).unwrap();
+        assert!(hidden_rect.is_empty());
+        let cell = wm.rect_for(key(3), output, output).unwrap();
+        assert!(!cell.is_empty());
+        // Cycle within the group keeps the cell geometry and toggles visibility.
+        assert!(wm.apply_command(WmCommand::GroupNext).changed());
+        assert_eq!(wm.focused(), Some(key(2)));
+        assert_eq!(wm.rect_for(key(2), output, output), Some(cell));
+        assert!(wm.rect_for(key(3), output, output).unwrap().is_empty());
+        assert_eq!(wm.visible_windows(), vec![key(1), key(2)]);
+        assert!(wm.apply_command(WmCommand::GroupPrev).changed());
+        assert_eq!(wm.focused(), Some(key(3)));
+        assert_eq!(wm.rect_for(key(3), output, output), Some(cell));
+        assert!(wm.apply_command(WmCommand::GroupNext).changed());
+        assert!(wm.apply_command(WmCommand::GroupNext).changed());
+        assert_eq!(wm.focused(), Some(key(3)));
+        assert!(wm.apply_command(WmCommand::GroupActive(0)).changed());
+        assert_eq!(wm.focused(), Some(key(2)));
+        assert!(!wm.apply_command(WmCommand::GroupActive(0)).changed());
+        assert!(!wm.apply_command(WmCommand::GroupActive(9)).changed());
+        assert!(!wm
+            .apply_command(WmCommand::GroupActive(MAX_GROUP_MEMBERS + 3))
+            .changed());
+        // Focus of a hidden member activates it first.
+        assert!(wm.apply_command(WmCommand::FocusWindow(key(3))).changed());
+        assert_eq!(wm.focused(), Some(key(3)));
+        assert_eq!(wm.visible_windows(), vec![key(1), key(3)]);
+        // Moving the active member out collapses the one-member remainder.
+        assert!(wm.apply_command(WmCommand::GroupMoveOut).changed());
+        assert_eq!(wm.focused(), Some(key(3)));
+        assert_eq!(wm.workspaces[0].groups.len(), 0);
+        assert!(!wm.is_group_hidden(key(2)));
+        assert!(wm.is_visible(key(2)) && wm.is_visible(key(3)));
+        let layout = wm.layout_in_output(0, output, output);
+        assert_eq!(layout.len(), 3);
+        assert!(layout.iter().all(|(_, rect)| !rect.is_empty()));
+        // Disassemble restores independent tiled cells and determinism.
+        let saved = wm.clone();
+        assert!(wm.apply_command(WmCommand::GroupToggle).changed());
+        assert!(wm.apply_command(WmCommand::GroupToggle).changed());
+        assert!(wm.layout_equal(&saved));
+        // Invalid targets are bounded no-ops.
+        assert!(!wm.apply_command(WmCommand::GroupMoveOut).changed());
+        let floating = wm.clone();
+        let mut floating = floating;
+        assert!(floating
+            .apply_command(WmCommand::ToggleFloat(Some(key(3))))
+            .changed());
+        assert!(!floating.apply_command(WmCommand::GroupToggle).changed());
+        assert!(!floating
+            .apply_command(WmCommand::MoveIntoGroup(Direction::Left))
+            .changed());
+    }
+
+    #[test]
+    fn wm_groups_move_into_group_direction_close_and_bounds() {
+        let output = TileRect::new(0, 0, 320, 240);
+        let mut wm = Wm::new();
+        assert!(wm.map_window_in(key(1), output, output));
+        assert!(wm.map_window_in(key(2), output, output));
+        assert_eq!(wm.focused(), Some(key(2)));
+        // Create a target group around the right window.
+        assert!(wm.apply_command(WmCommand::GroupToggle).changed());
+        assert!(wm.apply_command(WmCommand::FocusWindow(key(1))).changed());
+        assert!(wm
+            .apply_command(WmCommand::MoveIntoGroup(Direction::Right))
+            .changed());
+        assert_eq!(wm.focused(), Some(key(1)));
+        assert!(wm.is_group_hidden(key(2)));
+        assert_eq!(wm.visible_windows(), vec![key(1)]);
+        let cell = wm.rect_for(key(1), output, output).unwrap();
+        assert!(wm.rect_for(key(2), output, output).unwrap().is_empty());
+        // Closing the active member selects the remaining member and collapses.
+        assert!(wm.remove_window_in(key(1), output, output));
+        assert_eq!(wm.focused(), Some(key(2)));
+        assert_eq!(wm.workspaces[0].groups.len(), 0);
+        assert_eq!(wm.rect_for(key(2), output, output), Some(cell));
+        // Move into an ungrouped neighbor creates a group; closing inactive member collapses.
+        assert!(wm.map_window_in(key(3), output, output));
+        assert!(wm.apply_command(WmCommand::FocusWindow(key(2))).changed());
+        assert!(wm
+            .apply_command(WmCommand::MoveIntoGroup(Direction::Right))
+            .changed());
+        assert_eq!(wm.focused(), Some(key(2)));
+        assert!(wm.is_group_hidden(key(3)));
+        assert!(wm.remove_window_in(key(3), output, output));
+        assert_eq!(wm.workspaces[0].groups.len(), 0);
+        assert!(wm.is_visible(key(2)));
+        // Group bounds: explicit groups per workspace and members per group.
+        let mut bounded = Wm::new();
+        for i in 1..=(MAX_GROUP_MEMBERS as u64 + 2) {
+            assert!(bounded.map_window_in(key(i), output, output));
+        }
+        assert!(bounded.apply_command(WmCommand::GroupToggle).changed());
+        // Focus each ungrouped window and create a group until the workspace bound.
+        for i in 1..=(MAX_GROUPS_PER_WORKSPACE as u64 + 2) {
+            if !bounded.contains(key(i)) {
+                break;
+            }
+            let _ = bounded.apply_command(WmCommand::FocusWindow(key(i)));
+            if !bounded.is_group_hidden(key(i)) {
+                let _ = bounded.apply_command(WmCommand::GroupToggle);
+            }
+            assert!(bounded.workspaces[0].groups.len() <= MAX_GROUPS_PER_WORKSPACE);
+        }
+        let mut members = Wm::new();
+        for i in 1..=(MAX_GROUP_MEMBERS as u64 + 1) {
+            assert!(members.map_window_in(key(i), output, output));
+        }
+        let mut target = Wm::new();
+        assert!(target.map_window_in(key(1), output, output));
+        assert!(target.apply_command(WmCommand::GroupToggle).changed());
+        for i in 2..=(MAX_GROUP_MEMBERS as u64 + 1) {
+            assert!(target.map_window_in(key(i), output, output));
+        }
+        assert_eq!(target.workspaces[0].groups.len(), 1);
+        assert_eq!(
+            target.workspaces[0].groups[0].members.len(),
+            MAX_GROUP_MEMBERS
+        );
+        // Overflowing tiled map remains independent/visible (not hidden).
+        assert!(!target.is_group_hidden(key(MAX_GROUP_MEMBERS as u64 + 1)));
+        assert_eq!(target.focused(), Some(key(MAX_GROUP_MEMBERS as u64 + 1)));
+    }
+
+    #[test]
+    fn wm_groups_float_workspace_special_recovery_and_layout_equality() {
+        let output = TileRect::new(0, 0, 320, 240);
+        let mut wm = Wm::new();
+        assert!(wm.map_window_in(key(1), output, output));
+        assert!(wm.map_window_in(key(2), output, output));
+        assert!(wm.apply_command(WmCommand::GroupToggle).changed());
+        assert!(wm.map_window_in(key(3), output, output));
+        assert_eq!(wm.workspaces[0].groups[0].members.len(), 2);
+        // Floating one member detaches it and collapses a one-member remainder.
+        assert!(wm
+            .apply_command(WmCommand::ToggleFloat(Some(key(3))))
+            .changed());
+        assert_eq!(wm.workspaces[0].groups.len(), 0);
+        assert!(wm.is_visible(key(2)) && wm.is_visible(key(3)) && wm.is_visible(key(1)));
+        assert!(wm.is_floating(key(3)));
+        // Moving a grouped window to another workspace detaches it there.
+        assert!(wm
+            .apply_command(WmCommand::ToggleFloat(Some(key(3))))
+            .changed());
+        assert!(wm.apply_command(WmCommand::FocusWindow(key(2))).changed());
+        assert!(wm.apply_command(WmCommand::GroupToggle).changed());
+        assert!(wm.map_window_in(key(4), output, output));
+        assert_eq!(wm.workspaces[0].groups[0].members.len(), 2);
+        assert!(wm
+            .apply_command(WmCommand::MoveToWorkspace {
+                window: Some(key(4)),
+                target: 1,
+                follow: false,
+            })
+            .changed());
+        assert_eq!(wm.workspaces[0].groups.len(), 0);
+        assert_eq!(wm.workspace_of(key(4)), Some(1));
+        assert!(!wm.is_group_hidden(key(2)));
+        assert!(wm.apply_command(WmCommand::FocusWindow(key(4))).changed());
+        assert!(wm.apply_command(WmCommand::GroupToggle).changed());
+        assert!(wm.map_window_in(key(5), output, output));
+        assert_eq!(wm.workspaces[1].groups[0].members.len(), 2);
+        // Special-workspace groups preserve membership while hidden.
+        let showing = special("scratchpad");
+        assert!(wm
+            .apply_command_in(
+                WmCommand::MoveToSpecial {
+                    window: Some(key(5)),
+                    target: showing,
+                    follow: true,
+                },
+                output,
+                output
+            )
+            .changed());
+        assert_eq!(wm.workspace_of(key(5)), Some(WORKSPACE_COUNT));
+        assert!(wm.apply_command(WmCommand::GroupToggle).changed());
+        assert!(wm.map_window_in(key(6), output, output));
+        assert_eq!(wm.workspaces[WORKSPACE_COUNT].groups[0].members.len(), 2);
+        assert!(wm.is_group_hidden(key(5)));
+        assert_eq!(wm.visible_windows(), vec![key(4), key(6)]);
+        assert!(wm
+            .apply_command_in(WmCommand::ToggleSpecial(showing), output, output)
+            .changed());
+        assert!(!wm.is_visible(key(6)));
+        // Clone/recovery retains group membership, active member and exact layout.
+        let recovered = wm.clone();
+        let mut recovered = recovered;
+        assert!(recovered.layout_equal(&wm));
+        assert!(recovered
+            .apply_command_in(WmCommand::ToggleSpecial(showing), output, output)
+            .changed());
+        assert_eq!(recovered.focused(), Some(key(6)));
+        assert!(recovered.is_visible(key(6)));
+        assert!(recovered.is_group_hidden(key(5)));
+        assert!(recovered.apply_command(WmCommand::GroupNext).changed());
+        assert_eq!(recovered.focused(), Some(key(5)));
+        assert_eq!(recovered.visible_windows(), vec![key(4), key(5)]);
     }
 }

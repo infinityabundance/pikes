@@ -3361,3 +3361,43 @@ D56/D58/D59/D61/D62/D63/D64/D65/D66/D67/D68/D73/D82/D83/D84/D85/D86/D87/D88/D89/
   `budget_verdict=yes` (peak 88,342,528 B, oom_kill=0). See
   `docs/decisions.md` D197, `docs/evidence.md` D197 and `docs/contracts.md`
   §98.
+
+## D198 measured addition — stock window groups
+
+- **Measured delta (D197 baseline -> D198; `budget-1798576775` PASS,
+  `footprint-1798576786` `budget_verdict=yes`, `doctor-1798575494` PASS,
+  `fmt-fix-1798576678`/`clippy-1798576681` PASS, `test-1798576715`
+  647/0/50):** authority production **44,914 -> 45,296 / 45,700 SLOC**
+  (+382; 49 files; `src/core/wm.rs` 2,338 -> 2,698, `core/bindings.rs`
+  closed group tokens; `src/session/mod.rs` raw **6,748/6,830** unchanged);
+  adapter Rust **6,508 -> 6,536 / 6,560 SLOC** (+28; `protocol.rs` group
+  payload parse/wire only); Lua shim **1,237 -> 1,269 / 1,270 lines** (+32,
+  still one file); renderer **1,979/1,980**, nested presenter **1,268/1,300**
+  unchanged; client presentation **3,165/3,300** unchanged; deployment
+  **57,834 -> 58,244 / 58,900 SLOC** (+410). Authority unstripped
+  **37,035,408 -> 37,140,064 / 37,300,000 B** (+104,656 B) and stripped
+  **4,338,104 -> 4,355,504 / 4,420,000 B** (+17,400 B); deployment stripped
+  **5,698,520 -> 5,718,480 / 5,820,000 B** (+19,960 B); Lua adapter
+  **3,347,664 -> 3,352,984 / 3,420,000 B** unstripped (+5,320 B) and
+  **810,168 -> 812,728 / 1,048,576 B** stripped (+2,560 B); Hyprland
+  adapter unchanged **2,087,720/2,130,000 B** unstripped and
+  **550,248/562,000 B** stripped. No ceiling revisions were required. No
+  code was moved/excluded/minified; no new crate, dependency or Lua file.
+  Deps 64 normal/70 all/125 lock; ready RSS **4,808/6,144 KiB** (budget) and
+  baseline **4,948/6,144 KiB** (footprint); idle CPU 0 ns / 0 ctx;
+  `memory.swap.max=0`, `oom_kill=0`; diagnose schema unchanged
+  (`field_count=76`, prod diagnose bytes 1815).
+- **Rationale and bounds.** D198 requires bounded authority-side group
+  membership/active state, hidden-member visibility/configure/input/focus
+  filtering, deterministic layout/equality and closed group parser/tokens
+  for the pinned Omarchy grouping binds; no new daemon/protocol/crate or
+  visual group rendering was added.
+- **Fresh validation:** `doctor-1798575494` PASS; `fmt-fix-1798576678`,
+  `clippy-1798576681` PASS; `lua-adapter-court-1798576860` PASS
+  (230/84/95/51 skipped 22); `usability-court-1798576301`/`-1798576682`
+  PASS; `working-day-court-1798576313`/`-1798576691` PASS 24/6/6/0 across
+  36; `omarchy-court-1798576969` 9/0; `lock-court-1798577062` 4/0;
+  `wm-court-1798577063` 2/0; `capture-court-1798577064` 1/0;
+  `test-1798576715` 647/0/50; `budget-1798576775` PASS; footprint-
+  1798576786 `budget_verdict=yes`. See `docs/decisions.md` D198,
+  `docs/evidence.md` D198 and `docs/contracts.md` §99.

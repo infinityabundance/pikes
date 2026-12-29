@@ -21,8 +21,8 @@
 
 use super::input::MAX_KEYCODE;
 use super::wm::{
-    Direction, SpecialWorkspaceName, WmCommand, MAX_RESIZE_PIXELS, MOD_ALT, MOD_CONTROL, MOD_SHIFT,
-    WORKSPACE_COUNT,
+    Direction, SpecialWorkspaceName, WmCommand, MAX_GROUP_MEMBERS, MAX_RESIZE_PIXELS, MOD_ALT,
+    MOD_CONTROL, MOD_SHIFT, WORKSPACE_COUNT,
 };
 
 /// XKB `Mod4` (Super/Logo) modifier bit as delivered in depressed modifiers.
@@ -260,6 +260,10 @@ pub fn parse_action_token(token: &str) -> Result<BindingAction, BindError> {
         "maximized" => WmCommand::ToggleMaximized(None),
         "toggle_split" => WmCommand::ToggleSplit,
         "previous_workspace" => WmCommand::SwitchWorkspacePrevious,
+        "group_toggle" => WmCommand::GroupToggle,
+        "group_next" => WmCommand::GroupNext,
+        "group_prev" => WmCommand::GroupPrev,
+        "group_move_out" => WmCommand::GroupMoveOut,
         other => {
             if let Some(raw) = other.strip_prefix("workspace_rel:") {
                 WmCommand::SwitchWorkspaceRelative(parse_relative(raw)?)
@@ -297,6 +301,11 @@ pub fn parse_action_token(token: &str) -> Result<BindingAction, BindError> {
                     target: parse_special(raw)?,
                     follow: false,
                 }
+            } else if let Some(raw) = other.strip_prefix("group_active:") {
+                WmCommand::GroupActive(parse_group_index(raw)?)
+            } else if let Some(raw) = other.strip_prefix("move_into_group:") {
+                let direction = Direction::from_label(raw).ok_or(BindError::InvalidAction)?;
+                WmCommand::MoveIntoGroup(direction)
             } else {
                 return Err(BindError::InvalidAction);
             }
@@ -359,6 +368,17 @@ fn parse_special(raw: &str) -> Result<SpecialWorkspaceName, BindError> {
     SpecialWorkspaceName::parse(raw).ok_or(BindError::InvalidAction)
 }
 
+fn parse_group_index(raw: &str) -> Result<usize, BindError> {
+    if raw.is_empty() || raw.len() > 1 || !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(BindError::InvalidAction);
+    }
+    let value: usize = raw.parse().map_err(|_| BindError::InvalidAction)?;
+    if value == 0 || value > MAX_GROUP_MEMBERS {
+        return Err(BindError::InvalidAction);
+    }
+    Ok(value - 1)
+}
+
 fn parse_workspace(raw: &str) -> Result<usize, BindError> {
     if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
         return Err(BindError::InvalidWorkspace);
@@ -382,6 +402,9 @@ fn validate_native_command(command: &WmCommand) -> Result<(), BindError> {
                 || y.abs() > MAX_RESIZE_PIXELS
                 || (*x == 0 && *y == 0) =>
         {
+            return Err(BindError::InvalidAction);
+        }
+        WmCommand::GroupActive(index) if *index >= MAX_GROUP_MEMBERS => {
             return Err(BindError::InvalidAction);
         }
         _ => {}
@@ -902,6 +925,37 @@ mod tests {
             parse_action_token("workspace:999999999999999999999999"),
             Err(BindError::InvalidWorkspace)
         );
+        for (token, command) in [
+            ("group_toggle", WmCommand::GroupToggle),
+            ("group_next", WmCommand::GroupNext),
+            ("group_prev", WmCommand::GroupPrev),
+            ("group_move_out", WmCommand::GroupMoveOut),
+            ("group_active:1", WmCommand::GroupActive(0)),
+            ("group_active:8", WmCommand::GroupActive(7)),
+            (
+                "move_into_group:left",
+                WmCommand::MoveIntoGroup(Direction::Left),
+            ),
+            (
+                "move_into_group:down",
+                WmCommand::MoveIntoGroup(Direction::Down),
+            ),
+        ] {
+            assert_eq!(
+                parse_action_token(token),
+                Ok(BindingAction::Native(command))
+            );
+        }
+        for bad in [
+            "group_active:0",
+            "group_active:9",
+            "group_active:01",
+            "group_active:x",
+            "move_into_group:diagonal",
+            "move_into_group:",
+        ] {
+            assert_eq!(parse_action_token(bad), Err(BindError::InvalidAction));
+        }
     }
 
     #[test]

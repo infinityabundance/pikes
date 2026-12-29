@@ -66,6 +66,7 @@ pub const KEYCODE_MOUSE_UP: u32 = 0x3fe;
 pub const MAX_SPECIAL_NAME_BYTES: usize = 32;
 /// Largest accepted relative keyboard resize delta per axis (pixels).
 pub const MAX_RESIZE_PIXELS: i32 = 1024;
+pub const MAX_GROUP_MEMBERS: usize = 8;
 
 /// Validated bounded inline named special-workspace token (Copy).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -126,6 +127,12 @@ pub enum NativeAction {
     MoveFocusedToSpecial(SpecialName),
     MoveFocusedToSpecialFollow(SpecialName),
     Resize { x: i32, y: i32 },
+    GroupToggle,
+    GroupNext,
+    GroupPrev,
+    GroupActive(usize),
+    GroupMoveOut,
+    MoveIntoGroup(&'static str),
 }
 
 const NATIVE_TOKENS: &[(&str, NativeAction)] = &[
@@ -147,6 +154,10 @@ const NATIVE_TOKENS: &[(&str, NativeAction)] = &[
     ("maximized", NativeAction::ToggleMaximized),
     ("toggle_split", NativeAction::ToggleSplit),
     ("previous_workspace", NativeAction::SwitchWorkspacePrevious),
+    ("group_toggle", NativeAction::GroupToggle),
+    ("group_next", NativeAction::GroupNext),
+    ("group_prev", NativeAction::GroupPrev),
+    ("group_move_out", NativeAction::GroupMoveOut),
 ];
 
 impl NativeAction {
@@ -177,6 +188,21 @@ impl NativeAction {
             }
             return Some(Self::Resize { x, y });
         }
+        if kind == "group_active" {
+            let n = parse_slot(raw)?;
+            return (raw.len() == 1 && (1..=MAX_GROUP_MEMBERS).contains(&n))
+                .then(|| Self::GroupActive(n - 1));
+        }
+        if kind == "move_into_group" {
+            let direction = match raw {
+                "left" => "left",
+                "right" => "right",
+                "up" => "up",
+                "down" => "down",
+                _ => return None,
+            };
+            return Some(Self::MoveIntoGroup(direction));
+        }
         let n = parse_slot(raw)?;
         match kind {
             "switch_workspace" => Some(Self::SwitchWorkspace(n)),
@@ -203,6 +229,8 @@ impl NativeAction {
                 format!("move_special_follow:{}", name.as_str())
             }
             Self::Resize { x, y } => format!("resize:{x}:{y}"),
+            Self::GroupActive(index) => format!("group_active:{}", index + 1),
+            Self::MoveIntoGroup(direction) => format!("move_into_group:{direction}"),
             _ => String::new(),
         }
     }

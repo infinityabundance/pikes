@@ -14659,3 +14659,73 @@ no host devices, no Python). Artifacts are fresh under `lab/artifacts/`.
   behavior, monitor-relative rule expressions and differential/physical/full
   certification remain unverified; no diagnose schema change
   (`field_count=76`).
+
+## D198 — Stock Hyprland window groups
+
+- **Pinned evidence.** `default/hypr/bindings/tiling.lua:88-106` (no options):
+  `group.toggle` 1, `window.move({out_of_group=true})` 1,
+  `window.move({into_group="l"|"r"|"u"|"d"})` 4, `group.next` 3
+  (`SUPER+ALT+TAB`, `SUPER+CTRL+RIGHT`, `SUPER+ALT+mouse_down`),
+  `group.prev` 3 (`SUPER+ALT+SHIFT+TAB`, `SUPER+CTRL+LEFT`,
+  `SUPER+ALT+mouse_up`), `group.active({index=1..5})` 5;
+  `manual/04-navigation.md:63-67`/`07-hotkeys.md:80-87` document one-cell
+  groups, active-member visibility/focus, active-group map joining,
+  cycle/index selection, move-out (`Super+Alt+G`) and directional move-in;
+  `Super+G` toggles create/disassemble.
+- **Implemented semantics.** Pure `src/core/wm.rs` groups are bounded
+  (`MAX_GROUPS_PER_WORKSPACE=8`, `MAX_GROUP_MEMBERS=8`, tiled-only) with
+  ordered members/active member, one dwindle cell represented by the active
+  leaf, inactive members hidden from compose/layout/configure/input/focus
+  while retaining order/metadata, deterministic toggle create/disassemble,
+  map-join, next/prev wrap, bounded active index, directional move-into
+  (including creating a target group from an ungrouped neighbor), move-out,
+  collapse at <=1 member, detach on float/workspace-move/close, special
+  workspace slots, `layout_equal` group equality and clone/worker recovery;
+  lock path rejects native group bindings unchanged. Adapter shim/closed
+  protocol/bindings map pinned group dispatch to native tokens
+  (`group_toggle`, `group_next`, `group_prev`, `group_active:1..8`,
+  `group_move_out`, `move_into_group:<direction>`); malformed/leading-zero/
+  out-of-range/extra fields/unsupported options fail closed and runtime
+  `hyprctl`/Lua group dispatch remains unsupported/not needed by pinned
+  consumers. Pinned install: **records=230 native=84 aliases=95 globals=51
+  skipped=22** (`callback_expression:8,dispatch:3,focus_monitor:2,
+  keys_unsupported:8,window_resize:1`; no `option_unsupported`), all 12
+  group dispatch and 5 `window_move` skips removed.
+- **Tests and real-client evidence.** `src/core/wm.rs` adds 3 unit tests
+  (toggle/cycle/active/move/collapse/layout equality, move-into direction/
+  close/bounds, float/workspace/special/recovery); `tests/wm.rs` adds a
+  real-SHM configured-binding test driving trusted input-source chords with
+  exact full-cell/side-by-side solid pixels, hidden tile zero/configure,
+  focus/visibility truth, worker SIGKILL group preservation and lock frame/
+  key-route isolation; `tests/compat_lua_adapter.rs` and `core/bindings.rs`
+  cover group payload/token accept/reject bounds. `tests/usability_court.rs`
+  and `tests/working_day_court.rs` add real-foot pinned-config group
+  scenarios with exact `12,12,296x216` grouped cell vs `12+141,167+141` split,
+  background-gap pixel oracle, typed PTY active-member oracle, worker-SIGKILL
+  pid/frame/membership proof and explicit `window_grouping_visual` SKIP.
+- **Validation (sequential inside 16 GiB lab, all oom_kill=0).**
+  `doctor-1798575494` PASS `memory.max=17179869184`/swap 0;
+  `fmt-fix-1798576678`/`fmt` PASS; `clippy-1798576681` PASS;
+  `lua-adapter-court-1798576860` PASS (230/84/95/51 skipped 22,
+  `adapter_rules=74`, peak 260,329,472 B);
+  `usability-court-1798576301`/`-1798576682` PASS (peaks 390,955,008 /
+  355,282,944 B); `working-day-court-1798576313`/`-1798576691` PASS **24 PASS
+  / 6 SKIP / 6 BLOCKED / 0 FAIL across 36 scenarios** (peaks 395,112,448 /
+  350,691,328 B); `omarchy-court-1798576969` PASS 9/0 (peak 389,324,800 B);
+  `lock-court-1798577062` PASS 4/0 (peak 258,756,608 B);
+  `wm-court-1798577063` PASS 2/0 (peak 610,709,504 B);
+  `capture-court-1798577064` PASS 1/0 (peak 267,554,816 B);
+  `test-1798576715` PASS **647/0/50** (peak 348,217,344 B);
+  `budget-1798576775` PASS (peak 228,065,280 B; authority 45,296/45,700 SLOC,
+  adapter Rust 6,536/6,560, Lua shim 1,269/1,270, deployment 58,244/58,900,
+  stripped authority 4,355,504/4,420,000 B, Lua adapter 3,352,984/3,420,000
+  B unstripped / 812,728/1,048,576 B stripped, Hyprland adapter 2,087,720/
+  2,130,000 B unstripped / 550,248/562,000 B stripped, deployment stripped
+  5,718,480/5,820,000 B, no revisions needed); `footprint-1798576786`
+  `budget_verdict=yes` (peak 87,871,488 B).
+- **Remaining unverified / SKIP.** Group visual/titlebar/groupbar decoration,
+  animations, plugin hooks and per-group UI are not rendered
+  (`window_grouping_visual` SKIP); runtime `hyprctl`/Lua arbitrary group
+  dispatch, mouse drag/resize group visuals, multi-monitor/workspace-mode
+  grouping, differential/full/physical/accelerated certification remain
+  unverified; no diagnose schema change (`field_count=76`).

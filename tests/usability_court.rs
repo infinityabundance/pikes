@@ -53,6 +53,8 @@ const MOD_SHIFT: u32 = 1;
 const MOD_CTRL: u32 = 4;
 const MOD_NUMLOCK: u32 = 16;
 const MOD_SUPER: u32 = 64;
+const MOD_SUPER_ALT: u32 = 72;
+const MOD_SUPER_ALT_SHIFT: u32 = 73;
 const MOD_ALTGR: u32 = 128;
 
 const KEY_ESC: u32 = 1;
@@ -75,6 +77,10 @@ const KEY_P: u32 = 25;
 const KEY_DE_U_UMLAUT: u32 = 26;
 const KEY_RETURN: u32 = 28;
 const KEY_LEFTCTRL: u32 = 29;
+const KEY_G: u32 = 34;
+const KEY_TAB: u32 = 15;
+const KEY_1: u32 = 2;
+const KEY_2: u32 = 3;
 const KEY_LEFTMETA: u32 = 125;
 const KEY_V: u32 = 47;
 const KEY_A: u32 = 30;
@@ -905,6 +911,26 @@ fn wait_terminal_ready(term: &mut TermProc, timeout: Duration) {
                 "timeout waiting for terminal fixture READY; proof={:?}",
                 bounded(&text)
             );
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn wait_rx_append(term: &mut TermProc, before: usize, expected: &[u8], what: &str) {
+    let deadline = Instant::now() + LOG_T;
+    loop {
+        let bytes = terminal_rx_bytes(&term.proof);
+        if bytes.len() >= before + expected.len() {
+            assert_eq!(
+                &bytes[before..before + expected.len()],
+                expected,
+                "{what}: unexpected appended terminal bytes"
+            );
+            return;
+        }
+        term.assert_alive(what);
+        if Instant::now() >= deadline {
+            panic!("{what}: timeout waiting appended terminal bytes");
         }
         thread::sleep(Duration::from_millis(5));
     }
@@ -2181,8 +2207,8 @@ fn everyday_real_application_usability_court_summary() {
             s.get("adapter_connected").map(String::as_str) == Some("1")
                 && s.get("bindings_installed").map(String::as_str) == Some("1")
                 && status_u64(s, "bindings_generation") == 1
-                && status_u64(s, "bindings_records") == 213
-                && status_u64(s, "bindings_native") == 67
+                && status_u64(s, "bindings_records") == 230
+                && status_u64(s, "bindings_native") == 84
                 && status_u64(s, "bindings_aliases") == 95
                 && status_u64(s, "bindings_globals") == 51
                 && s.get("bindings_rejected").map(String::as_str) == Some("0")
@@ -2192,13 +2218,13 @@ fn everyday_real_application_usability_court_summary() {
     );
     wait_adapter_log(
         &mut adapter,
-        "event install_ok reload=0 gen=1 records=213 native=67 aliases=95 skipped=39 duplicate_shadows=0 globals=51",
+        "event install_ok reload=0 gen=1 records=230 native=84 aliases=95 skipped=22 duplicate_shadows=0 globals=51",
         "pinned Omarchy install summary",
     );
     assert_eq!(initial["adapter_installs_ok"], "1");
     assert_eq!(initial["adapter_installs_rejected"], "0");
     lines.push(
-        "scenario=omarchy_pinned_install result=PASS adapter=pikes-compat-lua+lua-5.5.1 records=213 native=67 aliases=95 globals=51 skipped=39 rejected=0 action_universal_paste=installed".to_string(),
+        "scenario=omarchy_pinned_install result=PASS adapter=pikes-compat-lua+lua-5.5.1 records=230 native=84 aliases=95 globals=51 skipped=22 rejected=0 action_universal_paste=installed".to_string(),
     );
 
     let mut broker_b = InputBroker::connect(&sess_b);
@@ -2217,8 +2243,21 @@ fn everyday_real_application_usability_court_summary() {
         &[],
     );
     let mut foot_a = spawn_terminal_keys(&sess_b, &terminal_bin_b, "resize-foot-a");
-    let mut foot_b = spawn_terminal_keys(&sess_b, &terminal_bin_b, "resize-foot-b");
     wait_terminal_ready(&mut foot_a, APP_T);
+    wait_until(
+        || {
+            let ws = inspect_workspace(&sess_b);
+            array_field(&ws, "windows")
+                .iter()
+                .filter(|w| w.field("app_id").and_then(JsonValue::as_str) == Some("foot"))
+                .count()
+                == 1
+        },
+        APP_T,
+        "first real foot window mapped",
+    )
+    .expect("first real foot mapped");
+    let mut foot_b = spawn_terminal_keys(&sess_b, &terminal_bin_b, "resize-foot-b");
     wait_terminal_ready(&mut foot_b, APP_T);
     wait_until(
         || {
@@ -2286,8 +2325,8 @@ fn everyday_real_application_usability_court_summary() {
     .expect("resized foot pixel boundary oracle");
     let st = sess_b.status();
     assert_eq!(st["bindings_generation"], "1");
-    assert_eq!(st["bindings_records"], "213");
-    assert_eq!(st["bindings_native"], "67");
+    assert_eq!(st["bindings_records"], "230");
+    assert_eq!(st["bindings_native"], "84");
     broker_b.modifiers(MOD_SUPER, 0, 0, 0);
     broker_b.tap(KEY_EQUAL);
     broker_b.modifiers(0, 0, 0, 0);
@@ -2304,6 +2343,150 @@ fn everyday_real_application_usability_court_summary() {
     .expect("restored foot pixel boundary oracle");
     foot_a.assert_alive("foot resize a");
     foot_b.assert_alive("foot resize b");
+
+    // --- D198: stock window grouping via real pinned config bindings ---
+    let group_start = Instant::now();
+    let before_group = parse_wm_layout(&sess_b.status()).expect("pre-group layout");
+    let key_left = before_group
+        .iter()
+        .find(|entry| entry.visible && entry.x == 12 && entry.tile_w == 141)
+        .expect("left foot")
+        .key();
+    let key_right = before_group
+        .iter()
+        .find(|entry| entry.visible && entry.x == 167 && entry.tile_w == 141)
+        .expect("right foot")
+        .key();
+    assert_eq!(sess_b.status()["wm_focus"], key_right);
+    let wait_grouped = |active: &str, inactive: &str| {
+        let active = active.to_string();
+        let inactive = inactive.to_string();
+        sess_b.wait_status(
+            move |s| {
+                parse_wm_layout(s).is_ok_and(|l| {
+                    l.len() == 2
+                        && l.iter().filter(|e| e.visible).count() == 1
+                        && l.iter().any(|e| {
+                            e.key() == active
+                                && e.visible
+                                && e.x == 12
+                                && e.y == 12
+                                && e.tile_w == 296
+                                && e.tile_h == 216
+                                && e.focused
+                        })
+                        && l.iter().any(|e| {
+                            e.key() == inactive
+                                && !e.visible
+                                && !e.focused
+                                && e.tile_w == 0
+                                && e.tile_h == 0
+                        })
+                })
+            },
+            T,
+            "grouped foot layout",
+        )
+    };
+    let commands = status_u64(&sess_b.status(), "wm_commands");
+    trigger_combo(&mut broker_b, MOD_SUPER, KEY_G);
+    sess_b.wait_status(
+        |s| status_u64(s, "wm_commands") > commands,
+        T,
+        "SUPER+G group create",
+    );
+    trigger_combo(&mut broker_b, MOD_SUPER, KEY_LEFT);
+    sess_b.wait_status(
+        |s| s.get("wm_focus").is_some_and(|v| v == &key_left),
+        T,
+        "focus left foot via SUPER+LEFT",
+    );
+    trigger_combo(&mut broker_b, MOD_SUPER_ALT, KEY_RIGHT);
+    wait_grouped(&key_left, &key_right);
+    wait_until(
+        || {
+            sess_b.read_output().is_some_and(|(_, pixels)| {
+                !pixel_is_bg(&pixels, 60, 120) && !pixel_is_bg(&pixels, 160, 120)
+            })
+        },
+        APP_T,
+        "grouped foot fills center gap",
+    )
+    .expect("grouped pixel oracle");
+    let before_a = terminal_rx_bytes(&foot_a.proof).len();
+    let before_b = terminal_rx_bytes(&foot_b.proof).len();
+    broker_b.tap(KEY_A);
+    wait_rx_append(
+        &mut foot_a,
+        before_a,
+        b"a",
+        "grouped active foot_a receives input",
+    );
+    assert_eq!(terminal_rx_bytes(&foot_b.proof).len(), before_b);
+
+    trigger_combo(&mut broker_b, MOD_SUPER_ALT, KEY_TAB);
+    wait_grouped(&key_right, &key_left);
+    broker_b.tap(KEY_B);
+    wait_rx_append(
+        &mut foot_b,
+        before_b,
+        b"b",
+        "group next foot_b receives input",
+    );
+    assert_eq!(terminal_rx_bytes(&foot_a.proof).len(), before_a + 1);
+    trigger_combo(&mut broker_b, MOD_SUPER_ALT, KEY_2);
+    wait_grouped(&key_left, &key_right);
+    broker_b.tap(KEY_C);
+    wait_rx_append(
+        &mut foot_a,
+        before_a + 1,
+        b"c",
+        "group active 2 foot_a receives input",
+    );
+    trigger_combo(&mut broker_b, MOD_SUPER_ALT, KEY_1);
+    wait_grouped(&key_right, &key_left);
+
+    let epoch = sess_b.epoch();
+    let worker_before = sess_b.worker_pid();
+    sess_b.kill_worker(Signal::KILL);
+    sess_b.wait_epoch_running(epoch + 1, APP_T);
+    assert_ne!(sess_b.worker_pid(), worker_before);
+    wait_grouped(&key_right, &key_left);
+    wait_until(
+        || {
+            sess_b
+                .read_output()
+                .is_some_and(|(_, pixels)| !pixel_is_bg(&pixels, 160, 120))
+        },
+        APP_T,
+        "recovered grouped foot pixels",
+    )
+    .expect("recovered grouped pixel oracle");
+    broker_b.tap(KEY_D);
+    wait_rx_append(&mut foot_b, before_b + 1, b"d", "recovered active foot_b");
+    assert_eq!(terminal_rx_bytes(&foot_a.proof).len(), before_a + 2);
+    trigger_combo(&mut broker_b, MOD_SUPER_ALT_SHIFT, KEY_TAB);
+    wait_grouped(&key_left, &key_right);
+    broker_b.tap(KEY_E);
+    wait_rx_append(&mut foot_a, before_a + 2, b"e", "group prev after recovery");
+    trigger_combo(&mut broker_b, MOD_SUPER_ALT, KEY_G);
+    pinned_resize_layout(12, 141, 167, 141);
+    wait_until(
+        || {
+            sess_b
+                .read_output()
+                .is_some_and(|(_, pixels)| pixel_is_bg(&pixels, 160, 120))
+        },
+        APP_T,
+        "group move out restores background gap",
+    )
+    .expect("post-group gap pixel oracle");
+    broker_b.tap(KEY_H);
+    wait_rx_append(&mut foot_a, before_a + 3, b"h", "moved-out foot_a focused");
+    assert_eq!(terminal_rx_bytes(&foot_b.proof).len(), before_b + 2);
+    foot_a.assert_alive("foot group a");
+    foot_b.assert_alive("foot group b");
+    let group_ms = group_start.elapsed().as_millis();
     foot_a.terminate();
     foot_b.terminate();
     wait_until(
@@ -2317,8 +2500,14 @@ fn everyday_real_application_usability_court_summary() {
     .expect("foot windows retired");
     wait_quiet(&sess_b, "post-resize foot retirement");
     lines.push(format!(
-        "scenario=omarchy_keyboard_resize result=PASS app=foot-{foot_version} bindings=SUPER+code:20/21 input=trusted-source before=12+141,167+141 resized=12+41,67+241 restored=12+141,167+141 pixel_oracle=background_gap_swap bindings_generation=1 records=213 native=67"
+        "scenario=omarchy_keyboard_resize result=PASS app=foot-{foot_version} bindings=SUPER+code:20/21 input=trusted-source before=12+141,167+141 resized=12+41,67+241 restored=12+141,167+141 pixel_oracle=background_gap_swap bindings_generation=1 records=230 native=84"
     ));
+    lines.push(format!(
+        "scenario=window_grouping result=PASS claim=pikes_only adapter=pikes-compat-lua+lua-5.5.1 bindings=SUPER+G,SUPER+ALT+G,SUPER+ALT+ARROWS/1/2/TAB,SUPER+ALT+SHIFT+TAB,SUPER+CTRL+ARROWS input=trusted-source real=foot-{foot_version} geometry_grouped=12,12,296x216 geometry_split=12+141,167+141 active_member_oracle=foot_a/foot_b pixel_oracle=background_gap_swap worker_kill_preserved=true worker_pid_changed=true frame_exact=true bindings_generation=1 records=230 native=84 ms={group_ms}"
+    ));
+    lines.push(
+        "scenario=window_grouping_visual result=SKIP reason=group titlebar/groupbar decoration, animations and plugin hooks are not rendered; bounded authority membership, active member, focus, layout and pixels are verified claim=pikes_only".to_string(),
+    );
 
     // --- D193: pinned universal clipboard callbacks, timers and key_state ---
     let gtk_bin_b = compile_fixture(
@@ -2491,7 +2680,7 @@ fn everyday_real_application_usability_court_summary() {
     assert_eq!(st_after_foot["keys_down"], "0");
     assert_eq!(st_after_foot["modifiers_active"], "0");
     assert_eq!(st_after_foot["adapter_key_pending"], "0");
-    assert_eq!(st_after_foot["bindings_records"], "213");
+    assert_eq!(st_after_foot["bindings_records"], "230");
     assert_eq!(st_after_foot["bindings_aliases"], "95");
     let key_state_log = adapter.log_text();
     for needle in [
@@ -3391,7 +3580,11 @@ fn wait_wl_paste(sess: &SessionProc, bin: &Path, expected: &[u8], what: &str) ->
 }
 
 fn trigger_super_key(broker: &mut InputBroker, key: u32) {
-    broker.with_modifiers(KEY_LEFTMETA, MOD_SUPER, &[key]);
+    trigger_combo(broker, MOD_SUPER, key);
+}
+
+fn trigger_combo(broker: &mut InputBroker, mods: u32, key: u32) {
+    broker.with_modifiers(KEY_LEFTMETA, mods, &[key]);
 }
 
 fn adapter_log_count(adapter: &AdapterProc, needle: &str) -> usize {

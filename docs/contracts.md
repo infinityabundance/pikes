@@ -12151,3 +12151,78 @@ accelerated paths.
   (`field_count=76`). Reverse if any non-closed tag/eval is accepted, tag
   bounds/idempotence/truth fail, geometry/focus/tags do not survive worker
   SIGKILL, or real minimize/dock restore/tag/workspace oracles diverge.
+
+## 99. Stock Hyprland window groups (D198)
+
+- **Pinned consumer and closed vocabulary.** `/usr/share/omarchy/default/hypr/bindings/tiling.lua:88-106`
+  binds `hl.dsp.group.toggle()` (1), `hl.dsp.window.move({ out_of_group =
+  true })` (1), `hl.dsp.window.move({ into_group = "l"|"r"|"u"|"d" })`
+  (4), `hl.dsp.group.next()` (3), `hl.dsp.group.prev()` (3) and
+  `hl.dsp.group.active({ index = 1..5 })` (5), all with no options. The shim
+  accepts only those shapes and classifies them as closed native payloads
+  `group_toggle`, `group_next`, `group_prev`, `group_move_out`,
+  `group_active:<1..8>` (1-based, single digit) and
+  `move_into_group:<left|right|up|down>`; extra/unknown fields, missing/non-
+  boolean `out_of_group`, non-direction `into_group`, non-integer/
+  out-of-range/leading-zero/empty active index and options fail closed as
+  explicit skips. `protocol.rs` parses/wire-encodes only this set (range
+  checked before subtract) and `core/bindings.rs` maps it into `WmCommand`
+  (`GroupToggle`, `GroupNext`, `GroupPrev`, `GroupActive(0-based)`,
+  `GroupMoveOut`, `MoveIntoGroup(Direction)`) with closed validation; there
+  is no Lua/eval/arbitrary dispatch in the authority and no runtime
+  `hyprctl`/Lua group dispatch addition (not used by pinned consumers).
+  Pinned real config installs **230 records = 84 native + 95 aliases + 51
+  globals, 22 skipped** (`callback_expression:8,dispatch:3,focus_monitor:2,
+  keys_unsupported:8,window_resize:1`; no `option_unsupported`).
+- **Authority WM model (`src/core/wm.rs`).** Each workspace owns bounded
+  ordered groups (`MAX_GROUPS_PER_WORKSPACE=8`, `MAX_GROUP_MEMBERS=8`) with
+  ordered members and one active member; membership is tiled-only. One
+  dwindle tree leaf represents a group cell and always names the active
+  member (`replace_leaf` on active change preserves exact geometry). Inactive
+  members retain stable order/window metadata (tags/flags/workspace/focus
+  memory) but have zero layout rect, are filtered from `visible_windows`,
+  `displayed_windows`, `is_visible`, configure and input focus, and never
+  become focused by fallback; D188 at-most-one actual focus/visibility and
+  D190 special dim/overlay semantics are unchanged. `GroupToggle` creates a
+  group on an ungrouped tiled focused window (single-member groups are
+  permitted for active-group map joining) and disassembles all members into
+  deterministic tiled cells on a grouped window; new tiled maps join an
+  active focused group up to the member bound (overflow stays independent);
+  `GroupNext/Prev` cycle with wrap; `GroupActive` selects a bounded member;
+  `MoveIntoGroup(direction)` finds the directional neighbor, creates a group
+  with an ungrouped neighbor or joins an existing target group (bounds
+  enforced) and makes the moved window active; `GroupMoveOut` detaches the
+  active member and re-tiles it anchored to the remaining group/cell. Float,
+  workspace move and close detach membership; any group reduced to at most
+  one member collapses. Explicit `FocusWindow` on a hidden member activates
+  it first. Groups are pure authority state, so they survive presentation-
+  worker replacement/SIGKILL exactly; session lock rejects native group
+  bindings and leaves group state untouched.
+- **Session/real-client evidence.** `tests/wm.rs` real SHM clients +
+  configured adapter bindings + trusted input source prove exact
+  `320x240` group cell vs `160+160` split solid-color pixels, hidden/config/
+  focus truth, cycle/active/move-in/out, worker SIGKILL recovery of group
+  membership/active member/original-connection frames and lock frame/key-
+  route isolation. `tests/usability_court.rs` and
+  `tests/working_day_court.rs` real unmodified foot + real pinned Lua adapter
+  + trusted input prove exact `12,12,296x216` grouped geometry vs
+  `12+141,167+141` split, background-gap pixel oracle, typed PTY active-
+  member (`foot_a`/`foot_b`) focus oracle, worker-SIGKILL pid/frame/logic
+  preservation and restore, with explicit `window_grouping_visual` SKIP for
+  unrendered group chrome/animations/plugins.
+- **Evidence / non-claims.** `lua-adapter-court-1798576860` PASS;
+  `usability-court-1798576301`/`-1798576682` PASS;
+  `working-day-court-1798576313`/`-1798576691` PASS **24/6/6/0 across 36**;
+  `omarchy-court-1798576969` 9/0; `lock-court-1798577062` 4/0;
+  `wm-court-1798577063` 2/0; `capture-court-1798577064` 1/0;
+  `test-1798576715` 647/0/50; `budget-1798576775` PASS and
+  `footprint-1798576786` `budget_verdict=yes`, all `oom_kill=0`,
+  `memory.max=17179869184`. Explicit SKIP/not-claimed: group titlebar/
+  groupbar visual decoration/animations/plugins, runtime `hyprctl`/Lua group
+  dispatch, arbitrary dispatch/eval, drag/mouse group visuals, multi-monitor/
+  workspace-mode grouping, differential/physical/accelerated certification;
+  no diagnose schema change (`field_count=76`). Reverse if any malformed/
+  extra group payload is accepted, bounds/collapse/focus/visibility invariants
+  fail, inactive members compose or receive input, group state does not
+  survive worker SIGKILL/lock, or pinned real-client geometry/pixel/focus
+  oracles diverge.

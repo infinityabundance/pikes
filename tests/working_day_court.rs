@@ -70,6 +70,7 @@ const MOD_SUPER: u32 = 64;
 const MOD_SUPER_SHIFT: u32 = MOD_SUPER | MOD_SHIFT;
 const MOD_SUPER_CTRL: u32 = MOD_SUPER | MOD_CTRL;
 const MOD_SUPER_ALT: u32 = MOD_SUPER | MOD_ALT;
+const MOD_SUPER_ALT_SHIFT: u32 = MOD_SUPER | MOD_ALT | MOD_SHIFT;
 const MOD_ALTGR: u32 = 128;
 
 const KEY_ESC: u32 = 1;
@@ -100,6 +101,7 @@ const KEY_A: u32 = 30;
 const KEY_S: u32 = 31;
 const KEY_D: u32 = 32;
 const KEY_F: u32 = 33;
+const KEY_G: u32 = 34;
 const KEY_H: u32 = 35;
 const KEY_J: u32 = 36;
 const KEY_K: u32 = 37;
@@ -3453,12 +3455,12 @@ fn run_main_working_day(lines: &mut Vec<String>) {
     wait_lua_configured(
         &sess,
         &mut lua,
-        (1, 213, 67, 95, 51),
+        (1, 230, 84, 95, 51),
         "pinned Omarchy Lua config for working day",
     );
     wait_log_contains(
         &lua_log,
-        "event install_ok reload=0 gen=1 records=213 native=67 aliases=95 skipped=39 duplicate_shadows=0 globals=51",
+        "event install_ok reload=0 gen=1 records=230 native=84 aliases=95 skipped=22 duplicate_shadows=0 globals=51",
         "pinned Omarchy install summary",
     );
 
@@ -4126,7 +4128,7 @@ fn run_main_working_day(lines: &mut Vec<String>) {
     );
     assert_eq!(clipboard_status["keys_down"], "0");
     assert_eq!(clipboard_status["modifiers_active"], "0");
-    assert_eq!(clipboard_status["bindings_records"], "213");
+    assert_eq!(clipboard_status["bindings_records"], "230");
     assert_eq!(clipboard_status["bindings_aliases"], "95");
     let lua_clip_log = fs::read_to_string(&lua_log).unwrap_or_default();
     for needle in [
@@ -4415,8 +4417,8 @@ fn run_main_working_day(lines: &mut Vec<String>) {
     .expect("resized foot pixel boundary oracle");
     let resize_status = sess.status();
     assert_eq!(resize_status["bindings_generation"], "1");
-    assert_eq!(resize_status["bindings_records"], "213");
-    assert_eq!(resize_status["bindings_native"], "67");
+    assert_eq!(resize_status["bindings_records"], "230");
+    assert_eq!(resize_status["bindings_native"], "84");
     shortcut(&sess, MOD_SUPER, KEY_EQUAL);
     let after_resize = sess.wait_status(
         |s| {
@@ -4546,9 +4548,171 @@ fn run_main_working_day(lines: &mut Vec<String>) {
     );
     assert_focus_invariants(&sess, "window moved back to ws1");
     lines.push(format!(
-        "scenario=window_management_day result=PASS claim=pikes_only clients=2 real=foot-{foot_version} tile_split_focus_swap=true maximize_fullscreen=true workspace_nav_and_move=true keyboard_resize=12+41,67+241->12+141,167+141 pixel_oracle=background_gap_swap focus_remembered_visible=true bindings_generation=1 records=213 native=67 ms={}",
+        "scenario=window_management_day result=PASS claim=pikes_only clients=2 real=foot-{foot_version} tile_split_focus_swap=true maximize_fullscreen=true workspace_nav_and_move=true keyboard_resize=12+41,67+241->12+141,167+141 pixel_oracle=background_gap_swap focus_remembered_visible=true bindings_generation=1 records=230 native=84 ms={}",
         t_wm.elapsed().as_millis()
     ));
+
+    // --- D198: stock grouped windows via real pinned config bindings ---
+    let t_group = Instant::now();
+    let wait_grouped = |active: &str, inactive: &str| {
+        let active = active.to_string();
+        let inactive = inactive.to_string();
+        sess.wait_status(
+            move |s| {
+                parse_wm_layout(s).is_ok_and(|l| {
+                    l.len() == 2
+                        && l.iter().filter(|e| e.visible).count() == 1
+                        && l.iter().any(|e| {
+                            e.key() == active
+                                && e.visible
+                                && e.x == 12
+                                && e.y == 12
+                                && e.tile_w == 296
+                                && e.tile_h == 216
+                                && e.focused
+                        })
+                        && l.iter().any(|e| {
+                            e.key() == inactive
+                                && !e.visible
+                                && !e.focused
+                                && e.tile_w == 0
+                                && e.tile_h == 0
+                        })
+                })
+            },
+            T,
+            "working-day grouped foot layout",
+        )
+    };
+    let group_commands = status_u64(&sess.status(), "wm_commands");
+    shortcut(&sess, MOD_SUPER, KEY_G);
+    sess.wait_status(
+        |s| status_u64(s, "wm_commands") > group_commands,
+        T,
+        "working-day SUPER+G group create",
+    );
+    shortcut(&sess, MOD_SUPER, KEY_LEFT);
+    sess.wait_status(
+        |s| s.get("wm_focus") == Some(&first_key),
+        T,
+        "working-day focus left before group move",
+    );
+    shortcut(&sess, MOD_SUPER_ALT, KEY_RIGHT);
+    wait_grouped(&first_key, &second_key);
+    assert_focus_invariants(&sess, "grouped active first foot");
+    wait_until(
+        || {
+            sess.read_output().is_some_and(|(_, pixels)| {
+                !pixel_is_bg(&pixels, 60, 120) && !pixel_is_bg(&pixels, 160, 120)
+            })
+        },
+        APP_T,
+        "working-day grouped foot fills center gap",
+    )
+    .expect("working-day grouped pixel oracle");
+    let ga_start = terminal_rx_bytes(&foot_a.proof).len();
+    let gb_start = terminal_rx_bytes(&foot_b.proof).len();
+    broker.tap(KEY_A);
+    wait_terminal_suffix(
+        &mut foot_a,
+        ga_start,
+        b"a",
+        "working-day grouped foot_a input",
+    );
+    assert_eq!(terminal_rx_bytes(&foot_b.proof).len(), gb_start);
+    shortcut(&sess, MOD_SUPER_ALT, KEY_TAB);
+    wait_grouped(&second_key, &first_key);
+    broker.tap(KEY_B);
+    wait_terminal_suffix(
+        &mut foot_b,
+        gb_start,
+        b"b",
+        "working-day group next foot_b input",
+    );
+    assert_eq!(terminal_rx_bytes(&foot_a.proof).len(), ga_start + 1);
+    shortcut(&sess, MOD_SUPER_ALT, KEY_2);
+    wait_grouped(&first_key, &second_key);
+    broker.tap(KEY_C);
+    wait_terminal_suffix(
+        &mut foot_a,
+        ga_start + 1,
+        b"c",
+        "working-day group active 2 foot_a input",
+    );
+    shortcut(&sess, MOD_SUPER_ALT, KEY_1);
+    wait_grouped(&second_key, &first_key);
+    let group_epoch = sess.epoch();
+    let group_worker = sess.worker_pid();
+    sess.kill_worker(Signal::KILL);
+    sess.wait_epoch_running(group_epoch + 1, APP_T);
+    assert_ne!(sess.worker_pid(), group_worker);
+    wait_grouped(&second_key, &first_key);
+    wait_until(
+        || {
+            sess.read_output()
+                .is_some_and(|(_, pixels)| !pixel_is_bg(&pixels, 160, 120))
+        },
+        APP_T,
+        "working-day recovered grouped pixels",
+    )
+    .expect("working-day recovered grouped pixel oracle");
+    broker.tap(KEY_D);
+    wait_terminal_suffix(
+        &mut foot_b,
+        gb_start + 1,
+        b"d",
+        "working-day recovered active foot_b input",
+    );
+    assert_eq!(terminal_rx_bytes(&foot_a.proof).len(), ga_start + 2);
+    shortcut(&sess, MOD_SUPER_ALT_SHIFT, KEY_TAB);
+    wait_grouped(&first_key, &second_key);
+    broker.tap(KEY_E);
+    wait_terminal_suffix(
+        &mut foot_a,
+        ga_start + 2,
+        b"e",
+        "working-day group prev after recovery input",
+    );
+    shortcut(&sess, MOD_SUPER_ALT, KEY_1);
+    wait_grouped(&second_key, &first_key);
+    shortcut(&sess, MOD_SUPER_ALT, KEY_G);
+    sess.wait_status(
+        |s| {
+            parse_wm_layout(s).is_ok_and(|l| {
+                visible_keys(&l) == vec![first_key.clone(), second_key.clone()]
+                    && l.iter()
+                        .all(|e| e.tile_w == 141 && e.tile_h == 216 && (e.x == 12 || e.x == 167))
+                    && l.iter().any(|e| e.key() == second_key && e.focused)
+            })
+        },
+        T,
+        "working-day group move out restores split layout",
+    );
+    assert_focus_invariants(&sess, "group moved out");
+    wait_until(
+        || {
+            sess.read_output()
+                .is_some_and(|(_, pixels)| pixel_is_bg(&pixels, 160, 120))
+        },
+        APP_T,
+        "working-day group move out restores gap",
+    )
+    .expect("working-day post-group gap pixel oracle");
+    broker.tap(KEY_H);
+    wait_terminal_suffix(
+        &mut foot_b,
+        gb_start + 2,
+        b"h",
+        "working-day moved-out foot_b focused input",
+    );
+    assert_eq!(terminal_rx_bytes(&foot_a.proof).len(), ga_start + 3);
+    lines.push(format!(
+        "scenario=window_grouping result=PASS claim=pikes_only adapter=pikes-compat-lua+lua-5.5.1 bindings=SUPER+G,SUPER+ALT+G,SUPER+ALT+ARROWS/1/2/TAB,SUPER+ALT+SHIFT+TAB real=foot-{foot_version} geometry_grouped=12,12,296x216 geometry_split=12+141,167+141 active_member_oracle=foot_a/foot_b pixel_oracle=background_gap_swap worker_kill_preserved=true worker_pid_changed=true frame_exact=true bindings_generation=1 records=230 native=84 ms={}",
+        t_group.elapsed().as_millis()
+    ));
+    lines.push(
+        "scenario=window_grouping_visual result=SKIP reason=group titlebar/groupbar decoration, animations and plugin hooks are not rendered; bounded authority membership, active member, focus, layout and pixels are verified claim=pikes_only".to_string(),
+    );
 
     // --- A3: special workspace scratchpad + qconsole (D190) ---
     let t_special = Instant::now();
@@ -5065,7 +5229,7 @@ hl.window_rule({ match = { class = \"rule-unsupported\" }, size = { \"(monitor_h
     lua.send_line("reload");
     wait_log_contains(
         &lua_log,
-        "event install_ok reload=1 gen=2 records=213 native=67 aliases=95 skipped=39 duplicate_shadows=0 globals=51",
+        "event install_ok reload=1 gen=2 records=230 native=84 aliases=95 skipped=22 duplicate_shadows=0 globals=51",
         "rule config install",
     );
     sess.wait_status(
@@ -5428,14 +5592,14 @@ fn run_shell_working_day(lines: &mut Vec<String>, lines_static: &mut Vec<String>
     wait_lua_configured(
         &sess,
         &mut lua,
-        (1, 213, 67, 95, 51),
+        (1, 230, 84, 95, 51),
         "pinned Omarchy Lua config for shell working day",
     );
     wait_log_contains(&lua_log, "event ready", "Lua adapter ready");
     assert_eq!(
         lua.log_text()
             .lines()
-            .filter(|line| line.contains("event install_ok reload=0 gen=1 records=213 native=67 aliases=95 skipped=39 duplicate_shadows=0 globals=51"))
+            .filter(|line| line.contains("event install_ok reload=0 gen=1 records=230 native=84 aliases=95 skipped=22 duplicate_shadows=0 globals=51"))
             .count(),
         1
     );
@@ -5446,8 +5610,8 @@ fn run_shell_working_day(lines: &mut Vec<String>, lines_static: &mut Vec<String>
     let shell_pid = shell.pid;
     assert_eq!(shell_status["global_shortcuts"], "46");
     assert_eq!(shell_status["bindings_mode"], "configured");
-    assert_eq!(shell_status["bindings_records"], "213");
-    assert_eq!(shell_status["bindings_native"], "67");
+    assert_eq!(shell_status["bindings_records"], "230");
+    assert_eq!(shell_status["bindings_native"], "84");
     assert_eq!(shell_status["bindings_aliases"], "95");
     assert_eq!(shell_status["bindings_globals"], "51");
     assert_eq!(shell_status["bindings_rejected"], "0");
@@ -5516,7 +5680,7 @@ fn run_shell_working_day(lines: &mut Vec<String>, lines_static: &mut Vec<String>
         .is_some_and(|kinds| kinds.iter().any(|kind| kind.as_str() == Some("overlay"))));
 
     lines.push(format!(
-        "scenario=shell_baseline result=PASS claim=pikes_only shell=unmodified-omarchy-shell path={REAL_SHELL_PATH} quickshell={quickshell_version} layers=5 bar_dock_panel_geometry_exact=true usable_area=0,26,320,214 theme={} plugins={} ping=ok global_shortcuts=46 bindings=213/67/95/51 ms={}",
+        "scenario=shell_baseline result=PASS claim=pikes_only shell=unmodified-omarchy-shell path={REAL_SHELL_PATH} quickshell={quickshell_version} layers=5 bar_dock_panel_geometry_exact=true usable_area=0,26,320,214 theme={} plugins={} ping=ok global_shortcuts=46 bindings=230/84/95/51 ms={}",
         theme.bg_hex,
         plugin_entries.len(),
         t_shell_start.elapsed().as_millis()
@@ -5696,7 +5860,7 @@ fn run_shell_working_day(lines: &mut Vec<String>, lines_static: &mut Vec<String>
         (OUTPUT_WIDTH, OUTPUT_HEIGHT)
     );
     assert_eq!(open_status["global_shortcuts"], "46");
-    assert_eq!(open_status["bindings_records"], "213");
+    assert_eq!(open_status["bindings_records"], "230");
     let open_pixels = wait_stable_pixels(
         &sess,
         1,
@@ -6564,7 +6728,7 @@ fn run_shell_working_day(lines: &mut Vec<String>, lines_static: &mut Vec<String>
         T,
         "stock paste script GTK state released",
     );
-    assert_eq!(gtk_status["bindings_records"], "213");
+    assert_eq!(gtk_status["bindings_records"], "230");
     assert_eq!(gtk_status["bindings_aliases"], "95");
 
     // Locked refusal: the stock script still exits 0 (hyprctl error is
@@ -6663,7 +6827,7 @@ fn run_shell_working_day(lines: &mut Vec<String>, lines_static: &mut Vec<String>
     assert_eq!(paste_recovered["adapter_connected"], "1");
     assert_eq!(paste_recovered["adapter_action_installed"], "1");
     assert_eq!(paste_recovered["bindings_generation"], "1");
-    assert_eq!(paste_recovered["bindings_records"], "213");
+    assert_eq!(paste_recovered["bindings_records"], "230");
     assert_eq!(
         paste_recovered["active_connection_ids"],
         pre_paste_connections
@@ -6742,7 +6906,7 @@ fn run_shell_working_day(lines: &mut Vec<String>, lines_static: &mut Vec<String>
         T,
         "stock paste final state released",
     );
-    assert_eq!(paste_status["bindings_records"], "213");
+    assert_eq!(paste_status["bindings_records"], "230");
     assert_eq!(paste_status["bindings_aliases"], "95");
     synth_key(&sess, KEY_Z);
     wait_terminal_suffix(
@@ -7527,14 +7691,14 @@ fn run_shell_working_day(lines: &mut Vec<String>, lines_static: &mut Vec<String>
     lua.send_line("reload");
     wait_log_contains(
         &lua_log,
-        "event install_ok reload=1 gen=3 records=213 native=67 aliases=95 skipped=39 duplicate_shadows=0 globals=51",
+        "event install_ok reload=1 gen=3 records=230 native=84 aliases=95 skipped=22 duplicate_shadows=0 globals=51",
         "restored pinned config install",
     );
     let restored = sess.wait_status(
         |s| {
             s.get("bindings_generation") == Some(&"3".to_string())
-                && s.get("bindings_records") == Some(&"213".to_string())
-                && s.get("bindings_native") == Some(&"67".to_string())
+                && s.get("bindings_records") == Some(&"230".to_string())
+                && s.get("bindings_native") == Some(&"84".to_string())
                 && s.get("bindings_aliases") == Some(&"95".to_string())
                 && s.get("bindings_globals") == Some(&"51".to_string())
         },
@@ -7546,7 +7710,7 @@ fn run_shell_working_day(lines: &mut Vec<String>, lines_static: &mut Vec<String>
     assert_eq!(ping_after.stdout.trim(), "ok");
     shell.assert_alive("lua adapter reload");
     lines.push(format!(
-        "scenario=lua_adapter_reload result=PASS claim=pikes_only adapter=pikes-compat-lua+lua-5.5.1 valid_reload_gen=2 records=3 native=2 aliases=1 alias_executed=true malformed_lua_error=true last_known_good_retained=true restore_gen=3 records=213 native=67 aliases=95 globals=51 shell_alive=true ms={}",
+        "scenario=lua_adapter_reload result=PASS claim=pikes_only adapter=pikes-compat-lua+lua-5.5.1 valid_reload_gen=2 records=3 native=2 aliases=1 alias_executed=true malformed_lua_error=true last_known_good_retained=true restore_gen=3 records=230 native=84 aliases=95 globals=51 shell_alive=true ms={}",
         t_reload.elapsed().as_millis()
     ));
 
@@ -7749,7 +7913,7 @@ fn omarchy_working_day_court_summary() {
         summary.push('\n');
     }
     write_text_artifact(&summary);
-    assert_eq!(pass, 23, "expected 23 PASS scenarios, got {pass}");
+    assert_eq!(pass, 24, "expected 24 PASS scenarios, got {pass}");
     assert!(skip >= 4, "expected honest SKIP lines");
     assert!(blocked >= 5, "expected honest BLOCKED lines");
     assert!(
