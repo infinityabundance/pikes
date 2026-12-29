@@ -1841,6 +1841,7 @@ const REAL_SHELL_GLOBAL_SHORTCUT_COUNT: usize = 46;
 const REAL_SHELL_MIN_BAR_PIXELS: usize = 64;
 const REAL_SHELL_MIN_NON_BG_PIXELS: usize = 64;
 const REAL_SHELL_MENU_MIN_EXTRA_PIXELS: usize = 1024;
+const REAL_SHELL_CLIPBOARD_NAME_LEN: usize = 17; // "omarchy-clipboard"
 
 static NEXT_QS_IPC: AtomicU64 = AtomicU64::new(1);
 
@@ -2896,6 +2897,55 @@ fn assert_real_shell_render(
             "{what}: bar band non-background pixels={} (expected non-trivial shell bar content)",
             stats.bar_non_bg
         );
+    }
+}
+
+fn wait_settled_output<F: FnMut(&[u8]) -> bool>(
+    sess: &SessionProc,
+    min_epoch: u64,
+    timeout: Duration,
+    mut accept: F,
+    what: &str,
+) -> (OutputHeader, Vec<u8>) {
+    let deadline = Instant::now() + timeout;
+    let mut last: Option<(OutputHeader, Vec<u8>)> = None;
+    let mut stable_since = Instant::now();
+    loop {
+        let status = sess.status();
+        let quiet = status.get("phase").is_some_and(|v| v == "running")
+            && status.get("restoring").is_some_and(|v| v == "0")
+            && status.get("in_flight").is_some_and(|v| v == "0")
+            && status.get("pending_callbacks").is_some_and(|v| v == "0");
+        if quiet {
+            if let Some((hdr, pixels)) = sess.read_output() {
+                if hdr.epoch >= min_epoch && hdr.seq > 0 && accept(&pixels) {
+                    if let Some((last_hdr, last_pixels)) = last.as_ref() {
+                        if last_pixels == &pixels
+                            && last_hdr.pid == hdr.pid
+                            && last_hdr.epoch == hdr.epoch
+                        {
+                            if stable_since.elapsed() >= Duration::from_millis(120) {
+                                return (*last_hdr, last_pixels.clone());
+                            }
+                        } else {
+                            last = Some((hdr, pixels));
+                            stable_since = Instant::now();
+                        }
+                    } else {
+                        last = Some((hdr, pixels));
+                        stable_since = Instant::now();
+                    }
+                } else {
+                    last = None;
+                }
+            }
+        } else {
+            last = None;
+        }
+        if Instant::now() >= deadline {
+            panic!("timeout waiting for settled real-shell output {what}; status={status:?}");
+        }
+        thread::sleep(Duration::from_millis(10));
     }
 }
 
@@ -7039,6 +7089,11 @@ const KEY_SPACE: u32 = 57;
 const KEY_ESCAPE: u32 = 1;
 /// XKB Mod4 (Super) bit, matching `pikes::core::bindings::MOD_SUPER`.
 const MOD_SUPER: u32 = 1 << 6;
+const MOD_CTRL: u32 = 1 << 2;
+const KEY_S: u32 = 31;
+const KEY_V: u32 = 47;
+/// `code:49` in the pinned Omarchy binding: evdev keycode 41.
+const KEY_CODE49: u32 = 41;
 
 fn lua_write_executable(path: &Path, text: &str) {
     fs::write(path, text).expect("write executable fixture");
@@ -7470,6 +7525,18 @@ fn diff_pixels_between(a: &[u8], b: &[u8]) -> usize {
         .0
         .iter()
         .zip(b.as_chunks::<4>().0.iter())
+        .filter(|(before, after)| before != after)
+        .count()
+}
+
+fn diff_bar_pixels_between(a: &[u8], b: &[u8]) -> usize {
+    let bar_len = OUTPUT_WIDTH as usize * REAL_SHELL_BAR_ROWS * 4;
+    assert!(a.len() >= bar_len && b.len() >= bar_len, "bar band length");
+    a[..bar_len]
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(b[..bar_len].as_chunks::<4>().0.iter())
         .filter(|(before, after)| before != after)
         .count()
 }
@@ -8207,4 +8274,1092 @@ fn unmodified_omarchy_shell_idle_monitor_tracks_idle_and_seat_activity() {
     write_artifact("real-omarchy-shell-idle-notify", &summary);
     copy_artifact_log("idle-qs.out", &shell.out_path);
     copy_artifact_log("idle-qs.err", &shell.log_path);
+}
+
+fn run_ctx_tool(ctx: &RealShellCtx, bin: &Path, args: &[&str], stdin: Option<&[u8]>) -> QsReply {
+    let seq = NEXT_QS_IPC.fetch_add(1, Ordering::Relaxed);
+    let out_path = ctx
+        .dir
+        .join(format!("tool-{}-{seq}.out", std::process::id()));
+    let err_path = ctx
+        .dir
+        .join(format!("tool-{}-{seq}.err", std::process::id()));
+    let out_file = File::create(&out_path).expect("create tool stdout");
+    let err_file = File::create(&err_path).expect("create tool stderr");
+    let mut cmd = Command::new(bin);
+    cmd.args(args);
+    ctx.configure(&mut cmd);
+    cmd.stdin(if stdin.is_some() {
+        Stdio::piped()
+    } else {
+        Stdio::null()
+    })
+    .stdout(Stdio::from(out_file))
+    .stderr(Stdio::from(err_file));
+    let mut child = cmd
+        .spawn()
+        .unwrap_or_else(|e| panic!("spawn {}: {e}", bin.display()));
+    if let Some(data) = stdin {
+        let mut pipe = child.stdin.take().expect("tool stdin pipe");
+        pipe.write_all(data).expect("write tool stdin");
+    }
+    let deadline = Instant::now() + T;
+    loop {
+        match child.try_wait().expect("wait tool child") {
+            Some(_) => break,
+            None if Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("tool {} {:?} timed out after {T:?}", bin.display(), args);
+            }
+            None => thread::sleep(Duration::from_millis(5)),
+        }
+    }
+    let status = child.wait().expect("reap tool child");
+    let stdout = fs::read_to_string(&out_path).unwrap_or_default();
+    let stderr = fs::read_to_string(&err_path).unwrap_or_default();
+    let _ = fs::remove_file(&out_path);
+    let _ = fs::remove_file(&err_path);
+    QsReply {
+        success: status.success(),
+        stdout,
+        stderr,
+    }
+}
+
+fn pinned_clipboard_tool_paths() -> (PathBuf, PathBuf, Vec<PathBuf>) {
+    let mut wl_copy: Option<PathBuf> = None;
+    let mut wl_paste: Option<PathBuf> = None;
+    let mut allowlist: Vec<PathBuf> = Vec::new();
+    for candidate in [
+        "/usr/bin/wl-copy",
+        "/usr/sbin/wl-copy",
+        "/usr/bin/wl-paste",
+        "/usr/sbin/wl-paste",
+    ] {
+        let path = Path::new(candidate);
+        if !path.is_file() {
+            continue;
+        }
+        let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        if !allowlist.contains(&canonical) {
+            allowlist.push(canonical.clone());
+        }
+        if candidate.ends_with("wl-copy") && wl_copy.is_none() {
+            wl_copy = Some(canonical.clone());
+        }
+        if candidate.ends_with("wl-paste") && wl_paste.is_none() {
+            wl_paste = Some(canonical);
+        }
+    }
+    (
+        wl_copy.expect("pinned wl-copy missing from lab image"),
+        wl_paste.expect("pinned wl-paste missing from lab image"),
+        allowlist,
+    )
+}
+
+fn shell_connection_active(status: &BTreeMap<String, String>) -> bool {
+    status
+        .get("active_connection_ids")
+        .is_some_and(|ids| ids.split(',').any(|id| id.trim() == "1"))
+}
+
+fn wait_clipboard_base_hypr(
+    sess: &SessionProc,
+    shell: &mut AppProc,
+    expected_layers: usize,
+    timeout: Duration,
+) -> (BTreeMap<String, String>, Vec<LayerLayoutEntry>) {
+    let deadline = Instant::now() + timeout;
+    let expected_text = expected_layers.to_string();
+    loop {
+        shell.assert_alive("unmodified Omarchy stock clipboard shell base");
+        let status = sess.status();
+        let quiet = status.get("phase").is_some_and(|v| v == "running")
+            && status.get("restoring").is_some_and(|v| v == "0")
+            && status.get("in_flight").is_some_and(|v| v == "0")
+            && status.get("pending_callbacks").is_some_and(|v| v == "0");
+        let connections_ok = shell_connection_active(&status)
+            && status
+                .get("active_connections")
+                .and_then(|value| value.parse::<u64>().ok())
+                .is_some_and(|count| count >= 1);
+        let layers_ok = status.get("layer_count") == Some(&expected_text)
+            && status.get("layer_mapped") == Some(&expected_text)
+            && status.get("layer_configured") == Some(&expected_text);
+        let shortcuts_ok = status
+            .get("global_shortcuts")
+            .and_then(|value| value.parse::<usize>().ok())
+            == Some(REAL_SHELL_GLOBAL_SHORTCUT_COUNT);
+        if quiet
+            && connections_ok
+            && layers_ok
+            && shortcuts_ok
+            && parse_usable_area(&status).ok() == Some(REAL_SHELL_USABLE_AREA)
+        {
+            if let Ok(layout) = parse_layer_layout(&status) {
+                let panel_settled = layout.len() == expected_layers
+                    && layout.iter().any(|entry| {
+                        entry.layer == 3 && entry.namespace_len == REAL_SHELL_PANEL_NAME_LEN
+                    });
+                if panel_settled
+                    && layout.iter().all(|entry| {
+                        entry.connection == 1
+                            && entry.mapped
+                            && entry.initial_configured
+                            && entry.configured
+                            && entry.acked_serial == Some(entry.serial)
+                    })
+                {
+                    return (status, layout);
+                }
+            }
+        }
+        if Instant::now() >= deadline {
+            panic!(
+                "timeout waiting for unmodified Omarchy shell base layers with IPC (clipboard watchers allowed); expected={expected_layers}; status={status:?}; log={:?}",
+                shell.log_text()
+            );
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn wait_clipboard_overlay_hypr(
+    sess: &SessionProc,
+    shell: &mut AppProc,
+    base_layout: &[LayerLayoutEntry],
+    timeout: Duration,
+) -> (
+    BTreeMap<String, String>,
+    Vec<LayerLayoutEntry>,
+    LayerLayoutEntry,
+) {
+    let deadline = Instant::now() + timeout;
+    let expected_layers = base_layout.len() + 1;
+    let expected_text = expected_layers.to_string();
+    loop {
+        shell.assert_alive("unmodified Omarchy clipboard overlay");
+        let status = sess.status();
+        let quiet = status.get("phase").is_some_and(|v| v == "running")
+            && status.get("restoring").is_some_and(|v| v == "0")
+            && status.get("in_flight").is_some_and(|v| v == "0")
+            && status.get("pending_callbacks").is_some_and(|v| v == "0");
+        let connections_ok = shell_connection_active(&status);
+        let layers_ok = status.get("layer_count") == Some(&expected_text)
+            && status.get("layer_mapped") == Some(&expected_text)
+            && status.get("layer_configured") == Some(&expected_text);
+        if quiet
+            && connections_ok
+            && layers_ok
+            && parse_usable_area(&status).ok() == Some(REAL_SHELL_USABLE_AREA)
+        {
+            if let Ok(layout) = parse_layer_layout(&status) {
+                if layout.len() == expected_layers {
+                    let base_present = base_layout
+                        .iter()
+                        .all(|base_entry| layout.contains(base_entry));
+                    let extras: Vec<&LayerLayoutEntry> = layout
+                        .iter()
+                        .filter(|entry| !base_layout.contains(entry))
+                        .collect();
+                    if base_present && extras.len() == 1 {
+                        let overlay = (*extras[0]).clone();
+                        if overlay.layer == 3
+                            && overlay.namespace_len == REAL_SHELL_CLIPBOARD_NAME_LEN
+                            && overlay.mapped
+                            && overlay.initial_configured
+                            && overlay.configured
+                            && overlay.acked_serial == Some(overlay.serial)
+                        {
+                            return (status, layout.clone(), overlay);
+                        }
+                    }
+                }
+            }
+        }
+        if Instant::now() >= deadline {
+            panic!(
+                "timeout waiting for unmodified Omarchy clipboard overlay; status={status:?}; log={:?}",
+                shell.log_text()
+            );
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn assert_real_shell_log_clean(shell: &AppProc, what: &str) -> ShellLogSummary {
+    let log_summary = real_shell_log_summary(shell, what);
+    let mut full_log = fs::read_to_string(&shell.log_path).unwrap_or_default();
+    if !full_log.ends_with('\n') {
+        full_log.push('\n');
+    }
+    full_log.push_str(&fs::read_to_string(&shell.out_path).unwrap_or_default());
+    assert_eq!(
+        log_summary.hyprland_unset, 0,
+        "HYPRLAND_INSTANCE_SIGNATURE must be set for the unmodified shell; log={full_log}"
+    );
+    assert_eq!(
+        log_summary.hyprland_ipc_errors, 0,
+        "Quickshell.Hyprland IPC requests must not error; log={full_log}"
+    );
+    assert_eq!(
+        log_summary.hyprland_toplevel_mapping, 0,
+        "Quickshell must not warn that hyprland-toplevel-mapping-v1 is unsupported; log={full_log}"
+    );
+    assert_eq!(
+        log_summary.hyprland_focus_grab, 0,
+        "Quickshell must not warn that hyprland_focus_grab_v1 is unsupported; log={full_log}"
+    );
+    assert_eq!(
+        log_summary.global_shortcut_protocol, 0,
+        "Quickshell must not warn that hyprland_global_shortcuts_v1 is unsupported; log={full_log}"
+    );
+    assert_eq!(
+        log_summary.idle_notify, 0,
+        "Quickshell must not warn that ext-idle-notify-v1 is unsupported; log={full_log}"
+    );
+    assert_eq!(
+        log_summary.hyprctl, 0,
+        "private-path bounded hyprctl shim must remove missing-hyprctl warnings; log={full_log}"
+    );
+    log_summary
+}
+
+#[ignore = "run via ./lab/run omarchy-court (requires quickshell 0.3.2, the pinned unmodified Omarchy shell tree, the pikes-compat-hypr and pikes-compat-lua binaries and pinned Lua 5.5.1 in the lab image)"]
+#[test]
+fn unmodified_omarchy_shell_consumes_special_workspace_events() {
+    let started = Instant::now();
+    let quickshell_version = quickshell_version_string();
+    let lua_version = lua_version_string();
+    assert!(
+        lua_version.contains("Lua 5.5.1"),
+        "pinned Lua 5.5.1 required, got: {lua_version:?}"
+    );
+    assert!(
+        Path::new(REAL_SHELL_QML).exists(),
+        "pinned unmodified Omarchy shell QML missing: {REAL_SHELL_QML}"
+    );
+    assert!(
+        Path::new(&format!("{LUA_PINNED_CONFIG}/hyprland.lua")).exists(),
+        "pinned Omarchy Lua config fixture missing"
+    );
+    let theme_path = Path::new(THEME_PATH);
+    assert!(
+        theme_path.exists(),
+        "pinned Omarchy theme file missing: {THEME_PATH}"
+    );
+    let empty = expected_empty_output();
+
+    let mut sess = SessionProc::launch_wm_with_theme(theme_path);
+    sess.wait_epoch_running(1, T);
+
+    let mut hypr_adapter = HyprAdapterProc::spawn(&sess, HYPR_SIGNATURE);
+    let hypr_adapter_pid = hypr_adapter.proc.pid;
+    assert_eq!(hypr_adapter.request("j/status"), HYPR_STATUS_JSON);
+    let mut events = HyprEvents::connect(&hypr_adapter.event_socket);
+    wait_adapter_event_client_count(&hypr_adapter.log_path, 1);
+
+    let fx = setup_lua_fixture(&sess);
+    let lua_log = sess.runtime_dir.join("lua-fixture").join("adapter.log");
+    let mut lua_adapter = LuaAdapterProc::spawn(&sess, &fx, &lua_log, 3000, "trusted");
+    let lua_adapter_pid = lua_adapter.pid;
+    let initial_status = wait_lua_bindings_configured(
+        &sess,
+        &mut lua_adapter,
+        (1, 194, 55, 88, 51),
+        "initial pinned Omarchy Lua config for special workspace court",
+    );
+    wait_lua_log_contains(
+        &lua_log,
+        "event install_ok reload=0 gen=1 records=194 native=55 aliases=88 skipped=58 duplicate_shadows=0 globals=51",
+        "pinned special bindings install_ok",
+    );
+    wait_lua_log_contains(&lua_log, "event ready", "Lua adapter ready");
+    assert_eq!(initial_status["bindings_mode"], "configured");
+
+    let (mut shell, ctx) = spawn_real_omarchy_shell_with_signature(&sess, Some(HYPR_SIGNATURE));
+    let (shell_status, base_layout) = wait_real_shell_base_hypr(&sess, &mut shell, 5, STEP_BOUND);
+    shell.assert_alive("initial unmodified Omarchy shell for special workspace court");
+    let shell_pid = shell.pid;
+    assert_eq!(shell_status["global_shortcuts"], "46");
+    assert_eq!(shell_status["bindings_mode"], "configured");
+    assert_eq!(shell_status["bindings_records"], "194");
+    assert_eq!(shell_status["bindings_native"], "55");
+    assert_eq!(shell_status["bindings_aliases"], "88");
+    assert_eq!(shell_status["bindings_globals"], "51");
+    assert_eq!(shell_status["bindings_rejected"], "0");
+    assert_eq!(shell_status["adapter_installs_ok"], "1");
+    assert_eq!(shell_status["adapter_installs_rejected"], "0");
+    assert_eq!(
+        parse_usable_area(&shell_status).unwrap(),
+        REAL_SHELL_USABLE_AREA
+    );
+    let base_layer_count = base_layout.len();
+    let base_info = assert_base_layers_with_ipc(&base_layout, "special shell base");
+    let expected_base_scene = expected_ipc_base_scene(&base_info);
+    let base_scene = wait_real_scene_layers(
+        &sess,
+        |layers| layers == expected_base_scene.as_slice(),
+        STEP_BOUND,
+        "base layer stack for special workspace court",
+    );
+    assert_eq!(base_scene, expected_base_scene);
+    let base_layer_keys = base_layout
+        .iter()
+        .map(|entry| format!("{}:{}:order={}", entry.layer, entry.key(), entry.order))
+        .collect::<Vec<_>>()
+        .join("|");
+    let plugins_reply = qs_ipc_ok(
+        &ctx,
+        &["shell", "listPlugins"],
+        "shell listPlugins for special workspace court",
+    );
+    let plugins_value = pikes::core::control::parse_json(&plugins_reply.stdout, 64 * 1024)
+        .expect("parse real shell listPlugins JSON for special court");
+    let workspaces_plugin = plugins_value
+        .as_array()
+        .expect("listPlugins array")
+        .iter()
+        .find(|plugin| plugin.field("id").and_then(JsonValue::as_str) == Some("omarchy.workspaces"))
+        .expect("omarchy.workspaces plugin present");
+    assert_eq!(
+        workspaces_plugin
+            .field("enabled")
+            .and_then(JsonValue::as_bool),
+        Some(true)
+    );
+    assert!(hypr_adapter
+        .request("j/monitors")
+        .contains("\"specialWorkspace\":{\"id\":0,\"name\":\"\"}"));
+    assert!(hypr_adapter
+        .request("j/workspaces")
+        .contains("{\"id\":1,\"name\":\"1\""));
+
+    align_away_from_minute_rollover();
+    let (_, baseline_pixels) = wait_settled_output(
+        &sess,
+        1,
+        STEP_BOUND,
+        |pixels| render_with_bar_ok(pixels, &empty),
+        "baseline real-shell render for special workspace court",
+    );
+    let baseline_stats = real_shell_pixel_stats(&baseline_pixels);
+    assert_real_shell_render(
+        &baseline_pixels,
+        &empty,
+        &baseline_stats,
+        true,
+        "baseline special-workspace shell render",
+    );
+
+    // Pinned SUPER+code:49 toggles special:qconsole through the configured
+    // native binding. The external adapter emits activespecial/activespecialv2;
+    // the real unmodified shell's Bar.qml consumes activespecial and fills the
+    // clear bar with the theme background while special:qconsole is open.
+    shortcut(&sess, MOD_SUPER, KEY_CODE49);
+    let qconsole_status = sess.wait_status(
+        |s| {
+            s.get("wm_special_active")
+                .is_some_and(|value| value == "qconsole")
+                && s.get("wm_special_count").is_some_and(|v| v == "1")
+                && s.get("workspace").is_some_and(|v| v == "1")
+                && s.get("wm_visible").is_some_and(|v| v == "0")
+        },
+        T,
+        "pinned SUPER+code:49 shows qconsole special workspace",
+    );
+    events.wait_exact("activespecial>>special:qconsole,HEADLESS-1");
+    events.wait_exact("activespecialv2>>special:qconsole,-1,HEADLESS-1");
+    let monitors_qconsole = wait_hypr_request_contains(
+        &hypr_adapter,
+        "j/monitors",
+        "\"specialWorkspace\":{\"id\":-1,\"name\":\"special:qconsole\"}",
+        "monitor active qconsole special",
+    );
+    assert!(monitors_qconsole.contains("\"activeWorkspace\":{\"id\":1,\"name\":\"1\"}"));
+    let workspaces_qconsole = wait_hypr_request_contains(
+        &hypr_adapter,
+        "j/workspaces",
+        "{\"id\":-1,\"name\":\"special:qconsole\",",
+        "qconsole special workspace listed",
+    );
+    assert!(workspaces_qconsole.contains("\"windows\":0"));
+    let (_, qconsole_pixels) = wait_settled_output(
+        &sess,
+        1,
+        STEP_BOUND,
+        |pixels| {
+            let stats = real_shell_pixel_stats(pixels);
+            stats.bar_band_hash != baseline_stats.bar_band_hash
+                && render_with_bar_ok(pixels, &empty)
+        },
+        "real shell bar reaction to activespecial qconsole",
+    );
+    let qconsole_stats = real_shell_pixel_stats(&qconsole_pixels);
+    assert_real_shell_render(
+        &qconsole_pixels,
+        &empty,
+        &qconsole_stats,
+        true,
+        "qconsole special shell render",
+    );
+    assert_ne!(qconsole_stats.bar_band_hash, baseline_stats.bar_band_hash);
+    assert_ne!(qconsole_stats.hash, baseline_stats.hash);
+    let qconsole_diff_pixels = diff_pixels_between(&baseline_pixels, &qconsole_pixels);
+    let qconsole_bar_diff_pixels = diff_bar_pixels_between(&baseline_pixels, &qconsole_pixels);
+    let qconsole_outside_bar_diff_pixels = qconsole_diff_pixels - qconsole_bar_diff_pixels;
+    assert!(
+        qconsole_bar_diff_pixels >= REAL_SHELL_MIN_BAR_PIXELS,
+        "real shell bar must repaint for activespecial qconsole: bar_diff={qconsole_bar_diff_pixels} full_diff={qconsole_diff_pixels}"
+    );
+    assert_eq!(
+        qconsole_outside_bar_diff_pixels, 0,
+        "activespecial qconsole bar reaction must stay inside the bar band: full_diff={qconsole_diff_pixels} bar_diff={qconsole_bar_diff_pixels}"
+    );
+    let ping_qconsole = qs_ipc_ok(&ctx, &["shell", "ping"], "shell ping with qconsole open");
+    assert_eq!(ping_qconsole.stdout.trim(), "ok");
+    shell.assert_alive("qconsole special shown");
+
+    // Toggle qconsole off: exact hide events, adapter state reset, and the
+    // output returns byte-exact to the baseline frame.
+    shortcut(&sess, MOD_SUPER, KEY_CODE49);
+    let qconsole_hidden_status = sess.wait_status(
+        |s| {
+            s.get("wm_special_active").is_some_and(|value| value == "-")
+                && s.get("wm_special_count").is_some_and(|v| v == "1")
+                && s.get("workspace").is_some_and(|v| v == "1")
+        },
+        T,
+        "pinned SUPER+code:49 hides qconsole special workspace",
+    );
+    events.wait_exact("activespecial>>,HEADLESS-1");
+    events.wait_exact("activespecialv2>>,0,HEADLESS-1");
+    wait_hypr_request_contains(
+        &hypr_adapter,
+        "j/monitors",
+        "\"specialWorkspace\":{\"id\":0,\"name\":\"\"}",
+        "monitor no active special after qconsole hide",
+    );
+    let (_, qconsole_closed_pixels) = wait_settled_output(
+        &sess,
+        1,
+        STEP_BOUND,
+        |pixels| pixels == baseline_pixels.as_slice(),
+        "real shell output returns baseline after qconsole hide",
+    );
+    assert_eq!(qconsole_closed_pixels, baseline_pixels);
+    let qconsole_closed_stats = real_shell_pixel_stats(&qconsole_closed_pixels);
+    assert_eq!(qconsole_closed_stats.hash, baseline_stats.hash);
+
+    // Pinned SUPER+S toggles special:scratchpad through the configured native
+    // binding. The pinned Workspaces.qml filters non-positive workspace ids
+    // (it does not render special overlays), so the bar/output stays at the
+    // baseline while the adapter event stream and monitor JSON report the
+    // scratchpad show/hide and the shell remains healthy.
+    shortcut(&sess, MOD_SUPER, KEY_S);
+    let scratchpad_status = sess.wait_status(
+        |s| {
+            s.get("wm_special_active")
+                .is_some_and(|value| value == "scratchpad")
+                && s.get("wm_special_count").is_some_and(|v| v == "2")
+                && s.get("workspace").is_some_and(|v| v == "1")
+                && s.get("wm_visible").is_some_and(|v| v == "0")
+        },
+        T,
+        "pinned SUPER+S shows scratchpad special workspace",
+    );
+    events.wait_exact("activespecial>>special:scratchpad,HEADLESS-1");
+    events.wait_exact("activespecialv2>>special:scratchpad,-2,HEADLESS-1");
+    let monitors_scratchpad = wait_hypr_request_contains(
+        &hypr_adapter,
+        "j/monitors",
+        "\"specialWorkspace\":{\"id\":-2,\"name\":\"special:scratchpad\"}",
+        "monitor active scratchpad special",
+    );
+    assert!(monitors_scratchpad.contains("\"activeWorkspace\":{\"id\":1,\"name\":\"1\"}"));
+    let workspaces_scratchpad = wait_hypr_request_contains(
+        &hypr_adapter,
+        "j/workspaces",
+        "{\"id\":-2,\"name\":\"special:scratchpad\",",
+        "scratchpad special workspace listed",
+    );
+    assert!(workspaces_scratchpad.contains("\"windows\":0"));
+    let (_, scratchpad_pixels) = wait_settled_output(
+        &sess,
+        1,
+        STEP_BOUND,
+        |pixels| pixels == baseline_pixels.as_slice(),
+        "real shell output stable across empty scratchpad show",
+    );
+    assert_eq!(scratchpad_pixels, baseline_pixels);
+    let ping_scratchpad = qs_ipc_ok(&ctx, &["shell", "ping"], "shell ping with scratchpad open");
+    assert_eq!(ping_scratchpad.stdout.trim(), "ok");
+
+    shortcut(&sess, MOD_SUPER, KEY_S);
+    let scratchpad_hidden_status = sess.wait_status(
+        |s| {
+            s.get("wm_special_active").is_some_and(|value| value == "-")
+                && s.get("wm_special_count").is_some_and(|v| v == "2")
+                && s.get("workspace").is_some_and(|v| v == "1")
+        },
+        T,
+        "pinned SUPER+S hides scratchpad special workspace",
+    );
+    events.wait_exact("activespecial>>,HEADLESS-1");
+    events.wait_exact("activespecialv2>>,0,HEADLESS-1");
+    wait_hypr_request_contains(
+        &hypr_adapter,
+        "j/monitors",
+        "\"specialWorkspace\":{\"id\":0,\"name\":\"\"}",
+        "monitor no active special after scratchpad hide",
+    );
+    let (_, final_pixels) = wait_settled_output(
+        &sess,
+        1,
+        STEP_BOUND,
+        |pixels| pixels == baseline_pixels.as_slice(),
+        "final real shell output baseline after scratchpad hide",
+    );
+    assert_eq!(final_pixels, baseline_pixels);
+    let final_stats = real_shell_pixel_stats(&final_pixels);
+    assert_eq!(final_stats.hash, baseline_stats.hash);
+    shell.assert_alive("final unmodified Omarchy shell special workspace court");
+    hypr_adapter.assert_alive("final compat-hypr adapter special workspace court");
+    assert!(
+        lua_adapter.alive(),
+        "final Lua adapter special workspace court"
+    );
+
+    let log_summary = assert_real_shell_log_clean(
+        &shell,
+        "real unmodified Omarchy shell special workspace court",
+    );
+    let lua_log_text = lua_adapter.log_text();
+    assert!(
+        !lua_log_text.contains("install_rejected")
+            && !lua_log_text.contains("config_error")
+            && !lua_log_text.contains("socket_error"),
+        "Lua adapter log must report a clean pinned-config install: {lua_log_text:?}"
+    );
+
+    let lua_descendants = all_descendants(lua_adapter.pid);
+    let lua_descendant_count = lua_descendants.len();
+    let shell_descendants = all_descendants(shell.pid);
+    let shell_descendant_count = shell_descendants.len();
+    let last_worker = sess.worker_pid();
+    lua_adapter.terminate();
+    wait_proc_gone(lua_adapter_pid, STEP_BOUND).expect("Lua adapter reaped");
+    for pid in &lua_descendants {
+        if proc_alive(*pid) {
+            let _ = kill_process(Pid::from_raw(*pid as i32).expect("pid"), Signal::KILL);
+        }
+        wait_proc_gone(*pid, STEP_BOUND).expect("Lua adapter descendant reaped");
+    }
+    shell.terminate();
+    wait_proc_gone(shell.pid, STEP_BOUND).expect("unmodified Omarchy shell reaped");
+    for pid in &shell_descendants {
+        if proc_alive(*pid) {
+            let _ = kill_process(Pid::from_raw(*pid as i32).expect("pid"), Signal::KILL);
+        }
+        wait_proc_gone(*pid, STEP_BOUND).expect("real shell descendant reaped");
+    }
+    hypr_adapter.terminate();
+    wait_proc_gone(hypr_adapter_pid, STEP_BOUND).expect("compat-hypr adapter reaped");
+    sess.quit();
+    wait_proc_gone(sess.pid, STEP_BOUND).expect("authority reaped");
+    wait_proc_gone(last_worker, STEP_BOUND).expect("worker reaped");
+    assert!(
+        started.elapsed() < Duration::from_secs(240),
+        "real-shell special-workspace court exceeded bounded duration: {:?}",
+        started.elapsed()
+    );
+
+    let events_seen = events.seen.join("|");
+    let final_stats_hash = final_stats.hash;
+    let summary = format!(
+        "real-shell-special-workspace PASS backend=software-headless shell_path={REAL_SHELL_PATH} quickshell_version={quickshell_version}\n\
+         test=unmodified_omarchy_shell_consumes_special_workspace_events\n\
+         result=PASS\n\
+         backend=software-headless output=320x240 backend_scope=software-headless-only\n\
+         shell=unmodified-omarchy-shell shell_path={REAL_SHELL_PATH} shell_pid={shell_pid}\n\
+         hypr_signature={HYPR_SIGNATURE} hypr_adapter_pid={hypr_adapter_pid}\n\
+         lua_adapter=external-pikes-compat-lua lua_adapter_pid={lua_adapter_pid} lua_version={lua_version}\n\
+         config_source={LUA_PINNED_CONFIG}/hyprland.lua config_copy_verified=true config_unmodified=yes config_files={} config_bytes={} config_fnv1a64={:016x}\n\
+         adapter_install_ok=event install_ok reload=0 gen=1 records=194 native=55 aliases=88 skipped=58 duplicate_shadows=0 globals=51\n\
+         bindings_mode=configured bindings_records=194 bindings_native=55 bindings_aliases=88 bindings_globals=51 bindings_rejected=0 adapter_installs_ok=1 adapter_installs_rejected=0\n\
+         base_layer_count={base_layer_count} base_layer_keys={base_layer_keys} usable_area=0,26,320,214\n\
+         workspaces_plugin=omarchy.workspaces workspaces_plugin_enabled=true\n\
+         qconsole_status active={} count={} workspace={} visible={}\n\
+         qconsole_events=activespecial>>special:qconsole,HEADLESS-1|activespecialv2>>special:qconsole,-1,HEADLESS-1\n\
+         qconsole_monitor={} qconsole_workspaces={}\n\
+         qconsole_bar_band_hash={:#018x} qconsole_output_hash={:#018x} qconsole_diff_pixels={qconsole_diff_pixels} qconsole_bar_diff_pixels={qconsole_bar_diff_pixels} qconsole_outside_bar_diff_pixels={qconsole_outside_bar_diff_pixels}\n\
+         qconsole_close_events=activespecial>>,HEADLESS-1|activespecialv2>>,0,HEADLESS-1 qconsole_close_status active={} count={} workspace={} qconsole_closed_hash={:#018x} qconsole_closed_matches_baseline=true\n\
+         scratchpad_status active={} count={} workspace={} visible={}\n\
+         scratchpad_events=activespecial>>special:scratchpad,HEADLESS-1|activespecialv2>>special:scratchpad,-2,HEADLESS-1\n\
+         scratchpad_monitor={} scratchpad_workspaces={}\n\
+         scratchpad_output_unchanged=true scratchpad_output_hash={:#018x}\n\
+         scratchpad_close_events=activespecial>>,HEADLESS-1|activespecialv2>>,0,HEADLESS-1 scratchpad_close_status active={} count={} workspace={}\n\
+         final_output_hash={final_stats_hash:#018x} final_matches_baseline=true\n\
+         adapter_events_seen={events_seen}\n\
+         shell_log_clean=true warn_hyprland_instance_signature_unset={} warn_hyprland_ipc_errors={} warn_hyprland_toplevel_mapping={} warn_hyprland_focus_grab={} warn_idle_notify={} warn_global_shortcut_protocol={} warn_hyprctl_missing={}\n\
+         shell_consumer_proof=pinned SUPER+code:49 and SUPER+S bound shortcuts executed through the real Lua adapter; compat-hypr emitted exact activespecial/activespecialv2 payloads and monitor JSON; unmodified shell Bar.qml noteSpecial consoleMonitor consumed activespecial and repainted only the 320x26 bar band (bar_diff={qconsole_bar_diff_pixels}, hash {:#018x}->{:#018x}), then returned byte-exact baseline on hide. notifications/Service.qml also handles activespecial/activespecialv2 refresh; pinned Workspaces.qml filters id<=0 special workspaces and does not render special overlays, so scratchpad show/hide leaves the baseline frame and the bar geometry unchanged.\n\
+         non_claim_protocols=bounded named special workspace state/JSON/events/dispatch only; no multi-monitor specials, no hl.dsp.focus special, no general Hyprland dispatch/Lua; no physical GPU/DRM/input/seat/login; software-headless 320x240 only\n\
+         non_claim_services=no DBus/PipeWire/NetworkManager/UPower/PAM/polkit/network/audio/tray; no python collectors; no full Omarchy shell certification\n\
+         shell_descendant_count={shell_descendant_count} lua_descendant_count={lua_descendant_count} shell_children_reaped=true lua_children_reaped=true shell_gone=true hypr_adapter_gone=true lua_adapter_gone=true session_quit=true worker_gone=true\n\
+         elapsed_ms={}\n",
+        fx.config_files,
+        fx.config_bytes,
+        fx.config_hash,
+        qconsole_status["wm_special_active"],
+        qconsole_status["wm_special_count"],
+        qconsole_status["workspace"],
+        qconsole_status["wm_visible"],
+        monitors_qconsole.trim(),
+        workspaces_qconsole.trim(),
+        qconsole_stats.bar_band_hash,
+        qconsole_stats.hash,
+        qconsole_hidden_status["wm_special_active"],
+        qconsole_hidden_status["wm_special_count"],
+        qconsole_hidden_status["workspace"],
+        qconsole_closed_stats.hash,
+        scratchpad_status["wm_special_active"],
+        scratchpad_status["wm_special_count"],
+        scratchpad_status["workspace"],
+        scratchpad_status["wm_visible"],
+        monitors_scratchpad.trim(),
+        workspaces_scratchpad.trim(),
+        real_shell_pixel_stats(&scratchpad_pixels).hash,
+        scratchpad_hidden_status["wm_special_active"],
+        scratchpad_hidden_status["wm_special_count"],
+        scratchpad_hidden_status["workspace"],
+        log_summary.hyprland_unset,
+        log_summary.hyprland_ipc_errors,
+        log_summary.hyprland_toplevel_mapping,
+        log_summary.hyprland_focus_grab,
+        log_summary.idle_notify,
+        log_summary.global_shortcut_protocol,
+        log_summary.hyprctl,
+        baseline_stats.bar_band_hash,
+        qconsole_stats.bar_band_hash,
+        started.elapsed().as_millis(),
+    );
+    write_artifact("real-omarchy-shell-special-workspace", &summary);
+    copy_artifact_log("special-qs.out", &shell.out_path);
+    copy_artifact_log("special-qs.err", &shell.log_path);
+    copy_artifact_log("special-hypr-adapter.log", &hypr_adapter.log_path);
+    copy_artifact_log("special-hypr-adapter.err", &hypr_adapter.proc.out_path);
+    copy_artifact_log("special-lua-adapter.log", &lua_log);
+    copy_artifact_log("special-lua-adapter.err", &lua_adapter.err_path);
+    let _ = (&ctx, &mut shell, &mut hypr_adapter);
+}
+
+#[ignore = "run via ./lab/run omarchy-court (requires quickshell 0.3.2, the pinned unmodified Omarchy shell tree with the stock clipboard plugin, wl-clipboard, the pikes-compat-hypr and pikes-compat-lua binaries and pinned Lua 5.5.1 in the lab image)"]
+#[test]
+fn unmodified_omarchy_shell_stock_clipboard_plugin_end_to_end() {
+    let started = Instant::now();
+    let quickshell_version = quickshell_version_string();
+    let lua_version = lua_version_string();
+    assert!(
+        lua_version.contains("Lua 5.5.1"),
+        "pinned Lua 5.5.1 required, got: {lua_version:?}"
+    );
+    assert!(
+        Path::new(REAL_SHELL_QML).exists(),
+        "pinned unmodified Omarchy shell QML missing: {REAL_SHELL_QML}"
+    );
+    assert!(
+        Path::new(&format!("{LUA_PINNED_CONFIG}/hyprland.lua")).exists(),
+        "pinned Omarchy Lua config fixture missing"
+    );
+    assert!(
+        Path::new("/usr/share/omarchy/shell/plugins/clipboard/Clipboard.qml").exists(),
+        "pinned stock Omarchy clipboard plugin missing"
+    );
+    assert!(
+        Path::new("/usr/share/omarchy/bin/omarchy-clipboard-paste-text").exists(),
+        "pinned Omarchy clipboard paste helper missing"
+    );
+    let theme_path = Path::new(THEME_PATH);
+    assert!(
+        theme_path.exists(),
+        "pinned Omarchy theme file missing: {THEME_PATH}"
+    );
+    let empty = expected_empty_output();
+    let (wl_copy, wl_paste, allowlist) = pinned_clipboard_tool_paths();
+    let mut sess =
+        SessionProc::launch_wm_with_theme_and_data_control_allowlist(theme_path, &allowlist);
+    sess.wait_epoch_running(1, T);
+
+    let mut hypr_adapter = HyprAdapterProc::spawn(&sess, HYPR_SIGNATURE);
+    let hypr_adapter_pid = hypr_adapter.proc.pid;
+    assert_eq!(hypr_adapter.request("j/status"), HYPR_STATUS_JSON);
+
+    let fx = setup_lua_fixture(&sess);
+    let lua_log = sess.runtime_dir.join("lua-fixture").join("adapter.log");
+    let mut lua_adapter = LuaAdapterProc::spawn(&sess, &fx, &lua_log, 3000, "trusted");
+    let lua_adapter_pid = lua_adapter.pid;
+    let initial_status = wait_lua_bindings_configured(
+        &sess,
+        &mut lua_adapter,
+        (1, 194, 55, 88, 51),
+        "initial pinned Omarchy Lua config for stock clipboard court",
+    );
+    wait_lua_log_contains(
+        &lua_log,
+        "event install_ok reload=0 gen=1 records=194 native=55 aliases=88 skipped=58 duplicate_shadows=0 globals=51",
+        "pinned clipboard shortcut bindings install_ok",
+    );
+    wait_lua_log_contains(&lua_log, "event ready", "Lua adapter ready");
+    assert_eq!(initial_status["bindings_mode"], "configured");
+
+    let (mut shell, ctx) = spawn_real_omarchy_shell_with_signature(&sess, Some(HYPR_SIGNATURE));
+    let (shell_status, base_layout) = wait_clipboard_base_hypr(&sess, &mut shell, 5, STEP_BOUND);
+    shell.assert_alive("initial unmodified Omarchy shell for stock clipboard court");
+    let shell_pid = shell.pid;
+    assert_eq!(shell_status["global_shortcuts"], "46");
+    assert_eq!(shell_status["bindings_mode"], "configured");
+    assert_eq!(shell_status["bindings_records"], "194");
+    assert_eq!(shell_status["bindings_native"], "55");
+    assert_eq!(shell_status["bindings_aliases"], "88");
+    assert_eq!(shell_status["bindings_globals"], "51");
+    assert_eq!(shell_status["adapter_installs_ok"], "1");
+    assert_eq!(shell_status["adapter_installs_rejected"], "0");
+    assert_eq!(
+        parse_usable_area(&shell_status).unwrap(),
+        REAL_SHELL_USABLE_AREA
+    );
+    let base_layer_count = base_layout.len();
+    let base_info = assert_base_layers_with_ipc(&base_layout, "stock clipboard shell base");
+    let expected_base_scene = expected_ipc_base_scene(&base_info);
+    let base_scene = wait_real_scene_layers(
+        &sess,
+        |layers| layers == expected_base_scene.as_slice(),
+        STEP_BOUND,
+        "base layer stack for stock clipboard court",
+    );
+    assert_eq!(base_scene, expected_base_scene);
+    let base_layer_keys = base_layout
+        .iter()
+        .map(|entry| format!("{}:{}:order={}", entry.layer, entry.key(), entry.order))
+        .collect::<Vec<_>>()
+        .join("|");
+
+    let plugins_reply = qs_ipc_ok(
+        &ctx,
+        &["shell", "listPlugins"],
+        "shell listPlugins for stock clipboard court",
+    );
+    let plugins_value = pikes::core::control::parse_json(&plugins_reply.stdout, 64 * 1024)
+        .expect("parse real shell listPlugins JSON for clipboard court");
+    let plugin_entries = plugins_value
+        .as_array()
+        .expect("listPlugins array for clipboard court");
+    let clipboard_plugin = plugin_entries
+        .iter()
+        .find(|plugin| plugin.field("id").and_then(JsonValue::as_str) == Some("omarchy.clipboard"))
+        .expect("omarchy.clipboard plugin present");
+    assert_eq!(
+        clipboard_plugin
+            .field("enabled")
+            .and_then(JsonValue::as_bool),
+        Some(true)
+    );
+    assert!(
+        clipboard_plugin
+            .field("kinds")
+            .and_then(JsonValue::as_array)
+            .is_some_and(|kinds| kinds.iter().any(|kind| kind.as_str() == Some("overlay"))),
+        "omarchy.clipboard plugin must declare overlay kind: {clipboard_plugin:?}"
+    );
+
+    let history_path = ctx.home.join(".local/state/omarchy/clipboard-history.json");
+    wait_until(
+        || {
+            fs::read_to_string(&history_path)
+                .map(|text| text.contains("[]"))
+                .unwrap_or(false)
+        },
+        STEP_BOUND,
+        "stock clipboard plugin initializes history file",
+    )
+    .unwrap_or_else(|e| panic!("{e}; shell_log={:?}", shell.log_text()));
+    wait_until(
+        || find_descendant(shell.pid, &["wl-paste", "--watch", "capture.sh"]).is_some(),
+        STEP_BOUND,
+        "stock clipboard plugin wl-paste --watch watcher running",
+    )
+    .unwrap_or_else(|e| panic!("{e}; shell_log={:?}", shell.log_text()));
+    let watcher_ready = true;
+
+    align_away_from_minute_rollover();
+    let (_, baseline_pixels) = wait_settled_output(
+        &sess,
+        1,
+        STEP_BOUND,
+        |pixels| render_with_bar_ok(pixels, &empty),
+        "baseline real-shell render for stock clipboard court",
+    );
+    let baseline_stats = real_shell_pixel_stats(&baseline_pixels);
+    assert_real_shell_render(
+        &baseline_pixels,
+        &empty,
+        &baseline_stats,
+        true,
+        "baseline stock clipboard shell render",
+    );
+
+    // Real wl-copy publishes a text selection; the stock shell clipboard
+    // plugin's wl-paste --watch watcher (allowed by the authority data-control
+    // allowlist) runs capture.sh and records the entry in its history file.
+    let allowlist_text = allowlist
+        .iter()
+        .map(|path| path.display().to_string())
+        .collect::<Vec<_>>()
+        .join(",");
+    let clip_text = "pikes-stock-clipboard-e2e";
+    let copy = run_ctx_tool(
+        &ctx,
+        &wl_copy,
+        &["--type", "text/plain"],
+        Some(clip_text.as_bytes()),
+    );
+    assert!(
+        copy.success,
+        "real wl-copy failed: stdout={:?} stderr={:?}",
+        copy.stdout, copy.stderr
+    );
+    wait_until(
+        || {
+            fs::read_to_string(&history_path)
+                .map(|text| text.contains(clip_text))
+                .unwrap_or(false)
+        },
+        STEP_BOUND,
+        "stock clipboard plugin captures copied text",
+    )
+    .unwrap_or_else(|e| {
+        panic!(
+            "{e}; history={:?}; shell_log={:?}",
+            fs::read_to_string(&history_path).unwrap_or_default(),
+            shell.log_text()
+        )
+    });
+    let history_text = fs::read_to_string(&history_path).expect("read clipboard history");
+    let history_value = pikes::core::control::parse_json(&history_text, 64 * 1024)
+        .expect("parse clipboard history");
+    let history_entries = history_value
+        .as_array()
+        .expect("clipboard history JSON array");
+    let recorded_index = history_entries
+        .iter()
+        .position(|entry| {
+            entry.field("type").and_then(JsonValue::as_str) == Some("text")
+                && entry.field("text").and_then(JsonValue::as_str) == Some(clip_text)
+        })
+        .unwrap_or_else(|| panic!("copied text missing from clipboard history: {history_text:?}"));
+    let history_entries_before_overlay = history_entries.len();
+    assert_eq!(
+        history_entries[recorded_index]
+            .field("text")
+            .and_then(JsonValue::as_str),
+        Some(clip_text)
+    );
+
+    // The stock shell's own paste helper reads that history entry and re-copies
+    // it through real wl-clipboard; an independent wl-paste observes the text.
+    let paste_script = Path::new("/usr/share/omarchy/bin/omarchy-clipboard-paste-text");
+    let index_text = recorded_index.to_string();
+    let paste_reply = run_ctx_tool(
+        &ctx,
+        paste_script,
+        &["--copy-only", "--history-index", &index_text],
+        None,
+    );
+    assert!(
+        paste_reply.success,
+        "stock clipboard paste helper failed: stdout={:?} stderr={:?}",
+        paste_reply.stdout, paste_reply.stderr
+    );
+    let pasted = run_ctx_tool(&ctx, &wl_paste, &["--no-newline"], None);
+    assert!(
+        pasted.success,
+        "real wl-paste after stock helper failed: stdout={:?} stderr={:?}",
+        pasted.stdout, pasted.stderr
+    );
+    assert_eq!(pasted.stdout, clip_text, "stock clipboard paste roundtrip");
+    let paste_roundtrip_text = pasted.stdout.trim().to_string();
+
+    // Pinned SUPER+CTRL+V dispatches the shell's own panel global shortcut
+    // (omarchy:panel.omarchy.clipboard); the stock clipboard overlay maps and
+    // renders its history entry, then hides back to the settled baseline.
+    shortcut(&sess, MOD_SUPER | MOD_CTRL, KEY_V);
+    let (overlay_status, overlay_layout, overlay_entry) =
+        wait_clipboard_overlay_hypr(&sess, &mut shell, &base_layout, STEP_BOUND);
+    assert_eq!(overlay_layout.len(), base_layer_count + 1);
+    assert_eq!(overlay_entry.layer, 3, "clipboard overlay layer");
+    assert_eq!(
+        overlay_entry.namespace_len, REAL_SHELL_CLIPBOARD_NAME_LEN,
+        "clipboard overlay namespace length"
+    );
+    assert_eq!(overlay_entry.anchors, REAL_SHELL_ANCHOR_ALL);
+    assert_eq!((overlay_entry.x, overlay_entry.y), (0, 0));
+    assert_eq!(
+        (overlay_entry.width, overlay_entry.height),
+        (OUTPUT_WIDTH, OUTPUT_HEIGHT)
+    );
+    let overlay_key = overlay_entry.key();
+    let overlay_order = overlay_entry.order;
+    let (_, overlay_pixels) = wait_settled_output(
+        &sess,
+        1,
+        STEP_BOUND,
+        |pixels| {
+            pixels != baseline_pixels.as_slice()
+                && render_nontrivial_ok(pixels, &empty)
+                && real_shell_pixel_stats(pixels).hash != baseline_stats.hash
+        },
+        "real shell renders stock clipboard overlay with history",
+    );
+    let overlay_stats = real_shell_pixel_stats(&overlay_pixels);
+    assert_ne!(overlay_stats.hash, baseline_stats.hash);
+    let overlay_diff_pixels = diff_pixels_between(&baseline_pixels, &overlay_pixels);
+    assert!(
+        overlay_diff_pixels >= REAL_SHELL_MIN_NON_BG_PIXELS,
+        "clipboard overlay must present bounded visible changes: diff_pixels={overlay_diff_pixels}"
+    );
+    let ping_overlay = qs_ipc_ok(
+        &ctx,
+        &["shell", "ping"],
+        "shell ping with clipboard overlay open",
+    );
+    assert_eq!(ping_overlay.stdout.trim(), "ok");
+    shell.assert_alive("stock clipboard overlay shown");
+    hypr_adapter.assert_alive("compat-hypr adapter clipboard court");
+    assert!(lua_adapter.alive(), "Lua adapter clipboard court");
+
+    let escape_response = synth_key(&sess, KEY_ESCAPE);
+    let (closed_status, closed_layout) =
+        wait_clipboard_base_hypr(&sess, &mut shell, base_layer_count, STEP_BOUND);
+    assert_eq!(
+        closed_layout, base_layout,
+        "clipboard overlay hide restores base layers"
+    );
+    assert_eq!(
+        parse_layer_layout(&closed_status).unwrap(),
+        base_layout,
+        "clipboard overlay hide restores base layer entries"
+    );
+    let (_, closed_pixels) = wait_settled_output(
+        &sess,
+        1,
+        STEP_BOUND,
+        |pixels| pixels == baseline_pixels.as_slice(),
+        "real shell output baseline after clipboard overlay hide",
+    );
+    assert_eq!(closed_pixels, baseline_pixels);
+    let closed_stats = real_shell_pixel_stats(&closed_pixels);
+    assert_eq!(closed_stats.hash, baseline_stats.hash);
+    shell.assert_alive("final unmodified Omarchy shell stock clipboard court");
+    hypr_adapter.assert_alive("final compat-hypr adapter stock clipboard court");
+    assert!(
+        lua_adapter.alive(),
+        "final Lua adapter stock clipboard court"
+    );
+
+    let log_summary = assert_real_shell_log_clean(
+        &shell,
+        "real unmodified Omarchy shell stock clipboard plugin court",
+    );
+    let lua_log_text = lua_adapter.log_text();
+    assert!(
+        !lua_log_text.contains("install_rejected")
+            && !lua_log_text.contains("config_error")
+            && !lua_log_text.contains("socket_error"),
+        "Lua adapter log must report a clean pinned-config install: {lua_log_text:?}"
+    );
+
+    let lua_descendants = all_descendants(lua_adapter.pid);
+    let lua_descendant_count = lua_descendants.len();
+    let shell_descendants = all_descendants(shell.pid);
+    let shell_descendant_count = shell_descendants.len();
+    let last_worker = sess.worker_pid();
+    lua_adapter.terminate();
+    wait_proc_gone(lua_adapter_pid, STEP_BOUND).expect("Lua adapter reaped");
+    for pid in &lua_descendants {
+        if proc_alive(*pid) {
+            let _ = kill_process(Pid::from_raw(*pid as i32).expect("pid"), Signal::KILL);
+        }
+        wait_proc_gone(*pid, STEP_BOUND).expect("Lua adapter descendant reaped");
+    }
+    shell.terminate();
+    wait_proc_gone(shell.pid, STEP_BOUND).expect("unmodified Omarchy shell reaped");
+    for pid in &shell_descendants {
+        if proc_alive(*pid) {
+            let _ = kill_process(Pid::from_raw(*pid as i32).expect("pid"), Signal::KILL);
+        }
+        wait_proc_gone(*pid, STEP_BOUND).expect("real shell descendant reaped");
+    }
+    hypr_adapter.terminate();
+    wait_proc_gone(hypr_adapter_pid, STEP_BOUND).expect("compat-hypr adapter reaped");
+    sess.quit();
+    wait_proc_gone(sess.pid, STEP_BOUND).expect("authority reaped");
+    wait_proc_gone(last_worker, STEP_BOUND).expect("worker reaped");
+    assert!(
+        started.elapsed() < Duration::from_secs(240),
+        "real-shell stock clipboard court exceeded bounded duration: {:?}",
+        started.elapsed()
+    );
+
+    let summary = format!(
+        "real-shell-stock-clipboard PASS backend=software-headless shell_path={REAL_SHELL_PATH} quickshell_version={quickshell_version}\n\
+         test=unmodified_omarchy_shell_stock_clipboard_plugin_end_to_end\n\
+         result=PASS\n\
+         backend=software-headless output=320x240 backend_scope=software-headless-only\n\
+         shell=unmodified-omarchy-shell shell_path={REAL_SHELL_PATH} shell_pid={shell_pid}\n\
+         hypr_signature={HYPR_SIGNATURE} hypr_adapter_pid={hypr_adapter_pid}\n\
+         lua_adapter=external-pikes-compat-lua lua_adapter_pid={lua_adapter_pid} lua_version={lua_version}\n\
+         config_source={LUA_PINNED_CONFIG}/hyprland.lua config_copy_verified=true config_unmodified=yes config_files={} config_bytes={} config_fnv1a64={:016x}\n\
+         bindings_mode=configured bindings_records=194 bindings_native=55 bindings_aliases=88 bindings_globals=51 adapter_installs_ok=1 adapter_installs_rejected=0\n\
+         base_layer_count={base_layer_count} base_layer_keys={base_layer_keys} usable_area=0,26,320,214\n\
+         plugin_id=omarchy.clipboard plugin_enabled=true plugin_kinds_overlay=true plugin_count={}\n\
+         data_control_allowlist={allowlist_text} data_control_allowlist_count={} data_control_watcher_ready={watcher_ready} history_file_initialized=true\n\
+         copied_text={clip_text} wl_copy_exit=ok wl_paste_roundtrip={paste_roundtrip_text} history_entries={history_entries_before_overlay} history_index={recorded_index}\n\
+         stock_paste_helper=omarchy-clipboard-paste-text stock_paste_helper_exit=ok\n\
+         overlay_shortcut=SUPER+CTRL+V overlay_global_target=omarchy:panel.omarchy.clipboard overlay_layer_key={overlay_key} overlay_layer_order={overlay_order} overlay_layer=3 overlay_namespace_len=17 overlay_geometry=0,0,320,240\n\
+         overlay_output_hash={:#018x} overlay_diff_pixels={overlay_diff_pixels} baseline_output_hash={:#018x} overlay_layer_count={} overlay_status_layer_count={}\n\
+         overlay_close_path=synthetic_escape overlay_close_escape_response={escape_response:?} closed_output_hash={:#018x} closed_matches_baseline=true closed_diff_pixels=0\n\
+         shell_log_clean=true warn_hyprland_instance_signature_unset={} warn_hyprland_ipc_errors={} warn_hyprland_toplevel_mapping={} warn_hyprland_focus_grab={} warn_idle_notify={} warn_global_shortcut_protocol={} warn_hyprctl_missing={}\n\
+         clipboard_consumer_proof=real unmodified Omarchy shell stock omarchy.clipboard plugin loaded at startup (overlay keepLoaded, first-party enabled); shell wl-paste --watch watcher captured real wl-copy text through the authority trusted data-control allowlist into clipboard-history.json; pinned omarchy-clipboard-paste-text read that history entry and re-copied via real wl-copy observed by independent wl-paste; pinned SUPER+CTRL+V global shortcut opened the stock omarchy-clipboard overlay layer and changed the rendered output; synthetic Escape delivered to the overlay's exclusive keyboard focus closed it and restored byte-exact baseline.\n\
+         non_claim_services=no DBus/PipeWire/NetworkManager/UPower/PAM/polkit/network/audio/tray; no python3 (sweep.sh python path is skipped on a fresh history); image clipboard entries/capture.sh image branch not exercised; no physical GPU/DRM/input/seat/login; software-headless 320x240 only\n\
+         shell_descendant_count={shell_descendant_count} lua_descendant_count={lua_descendant_count} shell_children_reaped=true lua_children_reaped=true shell_gone=true hypr_adapter_gone=true lua_adapter_gone=true session_quit=true worker_gone=true\n\
+         elapsed_ms={}\n",
+        fx.config_files,
+        fx.config_bytes,
+        fx.config_hash,
+        plugin_entries.len(),
+        allowlist.len(),
+        overlay_stats.hash,
+        baseline_stats.hash,
+        overlay_layout.len(),
+        overlay_status["layer_count"],
+        closed_stats.hash,
+        log_summary.hyprland_unset,
+        log_summary.hyprland_ipc_errors,
+        log_summary.hyprland_toplevel_mapping,
+        log_summary.hyprland_focus_grab,
+        log_summary.idle_notify,
+        log_summary.global_shortcut_protocol,
+        log_summary.hyprctl,
+        started.elapsed().as_millis(),
+    );
+    write_artifact("real-omarchy-shell-stock-clipboard", &summary);
+    copy_artifact_log("clipboard-qs.out", &shell.out_path);
+    copy_artifact_log("clipboard-qs.err", &shell.log_path);
+    copy_artifact_log("clipboard-hypr-adapter.log", &hypr_adapter.log_path);
+    copy_artifact_log("clipboard-hypr-adapter.err", &hypr_adapter.proc.out_path);
+    copy_artifact_log("clipboard-lua-adapter.log", &lua_log);
+    copy_artifact_log("clipboard-lua-adapter.err", &lua_adapter.err_path);
+    let _ = (&ctx, &mut shell, &mut hypr_adapter);
 }

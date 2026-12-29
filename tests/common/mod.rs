@@ -613,6 +613,19 @@ impl SessionProc {
         Self::launch_internal(spec)
     }
 
+    /// Launch the M1.2/M1.3 authority WM/theme with an explicit data-control
+    /// executable allowlist for a real stock-shell clipboard plugin court.
+    pub fn launch_wm_with_theme_and_data_control_allowlist(
+        theme_path: &Path,
+        allowlist: &[PathBuf],
+    ) -> Self {
+        let mut spec = LaunchSpec::new(1000, 3000);
+        spec.wm = true;
+        spec.theme_path = Some(theme_path);
+        spec.trusted_data_control = allowlist.to_vec();
+        Self::launch_internal(spec)
+    }
+
     pub fn launch_wm_with_output_size(width: u32, height: u32) -> Self {
         let mut spec = LaunchSpec::new(1000, 3000);
         spec.wm = true;

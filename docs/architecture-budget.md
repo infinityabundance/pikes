@@ -2690,3 +2690,34 @@ D56/D58/D59/D61/D62/D63/D64/D65/D66/D67/D68/D73/D82/D83/D84/D85/D86/D87/D88/D89/
   budget peak 389,353,472 B, swap.max=0, oom_kill=0; perf/interference gates
   PASS. See `docs/decisions.md` D183, `docs/evidence.md` D183 and
   `docs/contracts.md` §86.
+
+### D184 measured addition (real-shell special-workspace consumer and stock clipboard plugin proof; test/docs only)
+
+- **Scope:** test-only bounded real-shell court expansion in
+  `tests/omarchy_court.rs` (`unmodified_omarchy_shell_consumes_special_workspace_events`,
+  `unmodified_omarchy_shell_stock_clipboard_plugin_end_to_end` and shared
+  helpers) plus test-only
+  `SessionProc::launch_wm_with_theme_and_data_control_allowlist` in
+  `tests/common/mod.rs`, a refined OPEN reason in
+  `lab/compat_behavior_court.sh`, and docs. No production Rust, protocol
+  version, diagnose schema, crate/dependency, binary or production SLOC
+  change; no ceiling revised.
+- **Fresh measurements (`doctor-1798545682` PASS, `fmt-fix-1798546451`/
+  `fmt-1798546462` PASS, `clippy-1798546462` PASS, `test-1798546613`
+  608/0/49, `omarchy-court-1798546480`/`-1798546757` PASS 9/0 each,
+  `usability-court-1798546709`/`-1798546717` PASS 1/1 each,
+  `lua-adapter-court-1798546724` PASS, `budget-1798546732` PASS,
+  `footprint-1798546754` `budget_verdict=yes`):** authority production
+  **42,903 / 43,100 SLOC** in 49 files (`src/session/mod.rs` raw 6,719/6,830;
+  control.rs 3,135/3,180; control_presentation 487/500; control_plane
+  1,916/2,050; control_cli 1,190/1,300); adapter Rust **4,272 / 4,400**;
+  Lua shim **798/800**; client presentation 3,217/3,300; renderer 1,936/1,980;
+  nested presenter 1,266/1,300; deployment **53,594 / 53,800 SLOC**; authority
+  unstripped 36,291,512/37,300,000 B and stripped **4,245,216/4,300,000 B**;
+  deployment stripped **5,402,280/5,430,000 B**; Lua adapter 2,109,712/
+  2,500,000 B and 625,736/1,048,576 B; Hyprland adapter **1,973,984/
+  2,050,000 B** and 531,328/536,000 B; deps 64/70/125; ready RSS 5,396/6,144
+  KiB (budget), baseline 5,548/6,144 KiB (footprint); idle CPU 0 ns / 0 ctx;
+  container budget peak 356,880,384 B, swap.max=0, oom_kill=0; perf/
+  interference gates PASS. See `docs/decisions.md` D184 and `docs/evidence.md`
+  D184.

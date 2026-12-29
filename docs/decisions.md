@@ -13185,3 +13185,125 @@ integration or model is implemented.
   or breaks, lock/worker recovery loses or leaks special state, >8 specials or
   >32-byte names are accepted, adapter JSON/events disagree with authority
   state, or pinned counts/budgets drift without evidence.
+
+## D184 — Real-shell consumer proof for special workspace events and stock clipboard plugin
+
+- **Findings.** D183 left live real-shell UI triggering of `activespecial`
+  unproven and the stock Omarchy clipboard plugin/Quickshell path OPEN. The
+  pinned unmodified shell's real `activespecial` consumer is
+  `shell/plugins/bar/Bar.qml:92-101,1835-1848`: `noteSpecial()` sets
+  `consoleMonitor`/`consoleShown` for `special:qconsole`, which blends the
+  clear bar to the theme background; `notifications/Service.qml:134-158`
+  also handles `activespecial`/`activespecialv2` for state refresh.
+  `shell/plugins/bar/widgets/Workspaces.qml:196-213` handles
+  `configreloaded`/`workspacev2`/`moveworkspacev2`/`changeworkspaceid` and
+  its `workspaceIds()` filters non-positive ids, so it does not render
+  special overlays or react visibly to scratchpad show/hide; D184 records
+  that correction rather than claiming a Workspaces-widget change. The
+  pinned `omarchy.clipboard` plugin is a first-party `keepLoaded` overlay and
+  is implicitly enabled; `Clipboard.qml` runs `wl-paste --watch capture.sh`,
+  `capture.sh`/`persist.sh` use pinned `wl-clipboard`/`jq`/`perl`, and history
+  is written to `~/.local/state/omarchy/clipboard-history.json`. On a fresh
+  history the text capture path does not invoke `python3` (`sweep.sh` only
+  runs when an existing history is found); the pinned image already ships
+  every required tool. `pikes session --trusted-data-control` can expose the
+  conditional data-control globals to the allowlisted `wl-paste`/`wl-copy`
+  executables already used by the plugin. No production adapter/event defect
+  was exposed by the real shell.
+- **Changes (test-only).** Added two bounded ignored tests in
+  `tests/omarchy_court.rs` (run by `./lab/run omarchy-court`):
+  `unmodified_omarchy_shell_consumes_special_workspace_events` and
+  `unmodified_omarchy_shell_stock_clipboard_plugin_end_to_end`; shared helpers
+  in `tests/omarchy_court.rs` (`wait_settled_output`,
+  `diff_bar_pixels_between`, `run_ctx_tool`, `pinned_clipboard_tool_paths`,
+  `shell_connection_active`, `wait_clipboard_base_hypr`,
+  `wait_clipboard_overlay_hypr`, `assert_real_shell_log_clean`); and
+  test-only `SessionProc::launch_wm_with_theme_and_data_control_allowlist` in
+  `tests/common/mod.rs`. Refined the `behavior.clipboard.transfer` OPEN
+  reason in `lab/compat_behavior_court.sh` to state the real-shell stock
+  plugin text proof while keeping the differential behavioral gate OPEN
+  (image/sweep/differential reference workflows remain unproven there). No
+  production Rust, protocol version, diagnose schema, crate/dependency or
+  budget ceiling changed. Pinned install remains `194 records = 55 native +
+  88 aliases + 51 globals`, skipped 58.
+- **Observed real-shell evidence.** In `omarchy-court-1798546757` (and
+  deterministically in `omarchy-court-1798546480`), the unmodified pinned
+  shell ran against Pikes with the external `pikes-compat-hypr` and real-Lua
+  adapters. Pinned `SUPER+code:49` executed the configured native
+  `toggle_special("qconsole")`: authority status showed
+  `wm_special_active=qconsole wm_special_count=1 workspace=1 wm_visible=0`,
+  the independent event observer saw exactly
+  `activespecial>>special:qconsole,HEADLESS-1` then
+  `activespecialv2>>special:qconsole,-1,HEADLESS-1`, adapter `j/monitors`
+  reported `specialWorkspace:{id:-1,name:"special:qconsole"}` while
+  `activeWorkspace` stayed `1`, and `j/workspaces` listed the negative-id
+  special. The unmodified shell `Bar.qml` consumed `activespecial` and
+  repainted only the 320x26 bar band (`bar_diff=8293`, `full_diff=8293`,
+  `outside_bar_diff=0`, baseline hash `0xa24065f727988919` -> qconsole
+  `0x542e81940824d93f`/bar `0x343c097b68df2f48`); the second toggle emitted
+  `activespecial>>,HEADLESS-1` + `activespecialv2>>,0,HEADLESS-1`, reset
+  `monitors[].specialWorkspace` to id `0`/empty, and returned the output
+  byte-exact to `0xa24065f727988919`. Pinned `SUPER+S` similarly emitted
+  `activespecial>>special:scratchpad,HEADLESS-1` +
+  `activespecialv2>>special:scratchpad,-2,HEADLESS-1` with monitor id `-2`
+  and kept the baseline output unchanged (the pinned Workspaces widget does
+  not render special ids); hide events reset id `0` and final output stayed
+  baseline. In the stock plugin test, `listPlugins` showed
+  `omarchy.clipboard` enabled with `overlay` kind (44 plugins); authority
+  allowlisted `/usr/bin/wl-copy,/usr/bin/wl-paste`; the shell's
+  `wl-paste --watch` watcher was running; real `wl-copy --type text/plain`
+  copied `pikes-stock-clipboard-e2e`, the plugin recorded exactly one text
+  entry in `clipboard-history.json` (`history_entries=1 history_index=0`),
+  pinned `omarchy-clipboard-paste-text --copy-only --history-index 0`
+  re-copied it and independent `wl-paste --no-newline` returned exact
+  text; pinned `SUPER+CTRL+V` dispatched global
+  `omarchy:panel.omarchy.clipboard` and mapped the stock overlay layer
+  (`layer=3`, namespace len `17`, key `1:10`, order `5`, geometry
+  `0,0,320,240`, base 5 -> 6 layers) with full render change
+  (`overlay_diff_pixels=76800`, hash `0x6e6721c8d89fbbf1` ->
+  `0x80fdafa04c1084ca`); synthetic Escape delivered to the overlay's
+  exclusive keyboard focus closed it and the output returned byte-exact to
+  `0x6e6721c8d89fbbf1` with the base layers restored. Both tests asserted
+  clean shell logs (all Hyprland/protocol/hyprctl warnings `0`) and clean
+  adapter installs.
+- **Validation (fresh bounded lab, `./lab/run` only).** `doctor-1798545682`
+  PASS; `fmt-fix-1798546451`/`fmt-1798546462` PASS; `clippy-1798546462` PASS;
+  focused `omarchy_court` special test 1/0 and clipboard test 1/0;
+  `test-1798546613` **608 passed / 0 failed / 49 ignored** (75 s, peak
+  2,279,841,792 B, swap.max=0, oom_kill=0); `omarchy-court-1798546480` and
+  `omarchy-court-1798546757` PASS **9/0** each (96.72 s / 87.13 s);
+  `usability-court-1798546709` and `-1798546717` PASS 1/1 each;
+  `lua-adapter-court-1798546724` PASS (`194/55/88/51 skipped=58`, scratchpad
+  evidence preserved); `budget-1798546732` PASS (`budget_verdict=PASS`, 11 s,
+  peak 356,880,384 B, swap.max=0, oom_kill=0); `footprint-1798546754`
+  `budget_verdict=yes`.
+- **Budget / footprint numbers.** Test/docs-only addition: authority
+  production **42,903 / 43,100 SLOC** in 49 files (`src/session/mod.rs` raw
+  6,719/6,830; control.rs 3,135/3,180; control_presentation 487/500;
+  control_plane 1,916/2,050; control_cli 1,190/1,300), adapter Rust
+  **4,272 / 4,400**, Lua shim **798/800**, client presentation 3,217/3,300,
+  renderer 1,936/1,980, nested presenter 1,266/1,300, deployment **53,594 /
+  53,800 SLOC**, authority unstripped 36,291,512/37,300,000 B and stripped
+  4,245,216/4,300,000 B, deployment stripped 5,402,280/5,430,000 B, Lua
+  adapter 2,109,712/2,500,000 B and 625,736/1,048,576 B, Hyprland adapter
+  unstripped 1,973,984/2,050,000 B and stripped 531,328/536,000 B, deps
+  64/70/125, ready RSS 5,396/6,144 KiB (budget) and baseline 5,548/6,144 KiB
+  (footprint), idle CPU 0 ns / 0 ctx. No ceiling revised.
+- **Non-claims / SKIPs.** Pinned `Workspaces.qml` does not display special
+  workspaces; D184's visible UI proof is `Bar.qml` console-bar consumption of
+  `activespecial` (and `notifications/Service.qml` handles both event names
+  for refresh, though no notification surface behavior was asserted).
+  Clipboard proof covers the fresh-history text capture/history/paste-helper/
+  overlay path; image entries, `sweep.sh`'s python3 path, owner-exit
+  `persist.sh` re-offer behavior, DBus/notifications/tray and physical
+  GPU/DRM/input/seat/login remain unverified. The differential
+  `behavior.clipboard.transfer` gate remains OPEN (not re-run as a pass; the
+  compat-behavior script now records the bounded real-shell text proof in
+  its OPEN reason). Multi-monitor special workspaces, `hl.dsp.focus` special,
+  general named/relative workspace selectors and live real-shell wheel
+  injection remain unverified.
+- **Reverse if:** the real-shell special test stops observing exact
+  `activespecial`/`activespecialv2` payloads or bar-only repaint/byte-exact
+  baseline return, the stock clipboard plugin stops capturing text through
+  the pinned allowlist/history/paste/overlay path, a previously pinned tool
+  or package becomes required, or pinned counts/budgets regress.

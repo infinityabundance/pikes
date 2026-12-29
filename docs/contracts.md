@@ -7044,10 +7044,22 @@ nested evidence.
   ships `wl-clipboard 1:2.3.0-1` (`wl-clipboard 2.3.0`, 359-package lock);
   guest QEMU TCG `nested-court-1798457087` also runs the real
   `wl-copy`/`wl-paste`/`--watch` allowlist phase inside the synthetic parent
-  Hyprland session. Real coverage is limited to these pinned utilities in the
-  isolated Pikes session/guest, not the stock Omarchy clipboard plugin or
-  Quickshell shell; the differential `behavior.clipboard.transfer` row
-  remains **OPEN** (stock plugin/shell not executed).
+  Hyprland session. D184 adds test-only real-shell consumer evidence
+  (`unmodified_omarchy_shell_stock_clipboard_plugin_end_to_end` in
+  `omarchy-court-1798546757` PASS 9/0): the unmodified pinned shell loads its
+  first-party keepLoaded `omarchy.clipboard` overlay plugin; the authority's
+  explicit `--trusted-data-control /usr/bin/wl-copy,/usr/bin/wl-paste`
+  allowlist lets the plugin's `wl-paste --watch capture.sh` watcher capture a
+  real `wl-copy` text entry into `clipboard-history.json` (1 entry), pinned
+  `omarchy-clipboard-paste-text --copy-only --history-index 0` re-copies it
+  and independent `wl-paste --no-newline` observes the exact text, and pinned
+  `SUPER+CTRL+V` opens the stock overlay layer (layer 3, namespace len 17,
+  geometry `0,0,320,240`, 76,800 changed pixels) with synthetic Escape closing
+  it byte-exact. Remaining limits: image entries, `sweep.sh` python3 path,
+  owner-exit `persist.sh`, DBus/notifications/tray and a differential
+  `behavior.clipboard.transfer` PASS are unverified; that differential gate
+  row remains **OPEN** (not re-run as a pass; the compat-behavior script
+  reason now records the bounded real-shell text proof).
 
 ## 41. Minimal server-side xdg-decoration negotiation (D122)
 
@@ -11030,13 +11042,32 @@ accelerated paths.
   2/0; `omarchy-court-1798545017` 7/0; `lock-court-1798545121` 4/0;
   `capture-court-1798545125` 1/0; `budget-1798544947`/`footprint-1798545010`
   measured revision and PASS (see `docs/decisions.md` D183,
-  `docs/evidence.md` D183).
+  `docs/evidence.md` D183). D184 adds test-only real-shell consumer evidence
+  (`unmodified_omarchy_shell_consumes_special_workspace_events`, recorded in
+  `omarchy-court-1798546480` and `-1798546757` PASS 9/0): pinned
+  `SUPER+code:49` and `SUPER+S` through the real Lua adapter produced exact
+  `activespecial>>`/`activespecialv2>>` payloads and monitor JSON; unmodified
+  `Bar.qml` `noteSpecial`/`consoleMonitor` consumed `activespecial` for
+  `special:qconsole` and repainted only the bar band (`bar_diff=8293`,
+  `outside_bar_diff=0`) before returning byte-exact baseline.
+- **Real-shell consumer evidence (D184, test-only).** The pinned unmodified
+  shell's `Bar.qml:92-101,1835-1848` handles `activespecial` and blends the
+  clear bar to the theme background while `special:qconsole` is open;
+  `notifications/Service.qml:134-158` handles both `activespecial` and
+  `activespecialv2` for state refresh. `Workspaces.qml:196-213` handles
+  `configreloaded`/`workspacev2`/`moveworkspacev2`/`changeworkspaceid` and
+  filters non-positive ids, so it does not render special overlays or react
+  visibly to scratchpad show/hide. The court observes exact show/hide events,
+  adapter `j/monitors`/`j/workspaces` special identities, bar-only repaint on
+  qconsole and unchanged baseline on empty scratchpad, with shell log warnings
+  all 0; no production change was required.
 - **Non-claims / SKIPs.** No multi-monitor special workspaces, no
   `hl.dsp.focus` to a special workspace, no arbitrary named/relative
   workspace selectors, no Hyprland special workspace rules/animations,
   gestures or `qconsole.lua` callbacks/scripts (`workspace.special_active`
-  callbacks, shell slide animations, real-shell live `activespecial` UI
-  trigger beyond adapter tests), no physical GPU/input/seat/login. The
+  callbacks, shell slide animations; pinned Workspaces.qml does not render
+  special overlays and notification Service refresh on these events is not
+  UI-asserted), no physical GPU/input/seat/login. The
   native `pikes omarchy-adapter` slice reports window visibility changes but
   does not model named special workspace entries.
 - **Reverse if:** a hidden special presents pixels or focus, `follow=false`
