@@ -57,14 +57,10 @@ impl SessionState {
         window_id: u64,
         expected_layout_generation: Option<u64>,
     ) -> String {
-        self.input_journal(AgentInputOutcome::Rejected, action.kind(), window_id);
-        render_error_json(
-            "input",
+        self.input_reject_hierarchy(
             code,
-            &self.authority_session_id,
-            self.state_generation,
-            self.layout_generation,
-            self.core.presented_seq,
+            action,
+            window_id,
             expected_layout_generation,
             None,
             None,

@@ -144,6 +144,61 @@ impl SessionState {
         )
     }
 
+    /// Shared mutation preconditions for `apply` and `rollback` in protocol
+    /// order (WM, lock, pending target, session, layout generation).
+    fn control_mutation_precheck(
+        &self,
+        expected_layout_generation: u64,
+        expected_session_id: &str,
+    ) -> Option<ControlErrorCode> {
+        if !self.config.wm_enabled {
+            return Some(ControlErrorCode::WmDisabled);
+        }
+        if self.control_locked() {
+            return Some(ControlErrorCode::Locked);
+        }
+        if self.pending_target.is_some() {
+            return Some(ControlErrorCode::Busy);
+        }
+        if expected_session_id != self.authority_session_id {
+            return Some(ControlErrorCode::StaleSession);
+        }
+        (expected_layout_generation != self.layout_generation)
+            .then_some(ControlErrorCode::StaleLayoutGeneration)
+    }
+
+    /// Newly created pending-target failures clear the pending target before
+    /// mapping the scene error to the bounded control error code.
+    fn control_apply_target(
+        &mut self,
+        target: PendingTarget,
+        label: &'static str,
+    ) -> Result<(), ControlErrorCode> {
+        match self.apply_scene_target(target, false, label, true) {
+            Ok(()) => Ok(()),
+            Err(err) if Self::wm_error_deferrable(&err) => {
+                self.pending_target = None;
+                Err(ControlErrorCode::Deferred)
+            }
+            Err(_) => {
+                self.pending_target = None;
+                Err(ControlErrorCode::StateRejected)
+            }
+        }
+    }
+
+    fn control_presentation_evidence(&self, b: &mut SchemaBuilder, parent_acknowledged: bool) {
+        b.bool("parent_acknowledged", parent_acknowledged);
+        b.bool(
+            "parent_presentation_confirmed",
+            PARENT_PRESENTATION_EVIDENCE_AVAILABLE,
+        );
+        b.bool(
+            "physical_presentation_confirmed",
+            PHYSICAL_PRESENTATION_EVIDENCE_AVAILABLE,
+        );
+    }
+
     fn control_bound_response(&self, response: String, bound: usize, op: &str) -> String {
         if response.len().saturating_add(1) > bound
             || response.len().saturating_add(1) > MAX_CONTROL_RESPONSE_BYTES
@@ -162,17 +217,7 @@ impl SessionState {
         let command = match parse_request_json(request_json) {
             Ok(command) => command,
             Err(error) => {
-                let err = render_error_json(
-                    error.op,
-                    error.code,
-                    &self.authority_session_id,
-                    self.state_generation,
-                    self.layout_generation,
-                    self.core.presented_seq,
-                    None,
-                    None,
-                    None,
-                );
+                let err = self.control_error(error.op, error.code, None);
                 return ControlDispatch::Reply(format!("{err}\n"));
             }
         };
@@ -203,7 +248,7 @@ impl SessionState {
                         .then_some("unavailable");
                     ControlDispatch::Reply(format!(
                         "{}\n",
-                        self.capture_error_for(
+                        self.capture_error_json(
                             error.code,
                             freshness,
                             error.expected_hierarchy_generation,
@@ -469,15 +514,7 @@ impl SessionState {
                 "unavailable"
             },
         );
-        b.bool("parent_acknowledged", parent_acknowledged);
-        b.bool(
-            "parent_presentation_confirmed",
-            PARENT_PRESENTATION_EVIDENCE_AVAILABLE,
-        );
-        b.bool(
-            "physical_presentation_confirmed",
-            PHYSICAL_PRESENTATION_EVIDENCE_AVAILABLE,
-        );
+        self.control_presentation_evidence(&mut b, parent_acknowledged);
         b.bool("locked", self.control_locked());
         b.u64("visible_count", layers.len() as u64);
         b.u64("retained_count", retained_count as u64);
@@ -551,15 +588,7 @@ impl SessionState {
                 && self.core.last_failure == Some(FailureReason::PresenterClosed),
         );
         b.bool("worker_confirmed", worker_confirmed);
-        b.bool("parent_acknowledged", parent_acknowledged);
-        b.bool(
-            "parent_presentation_confirmed",
-            PARENT_PRESENTATION_EVIDENCE_AVAILABLE,
-        );
-        b.bool(
-            "physical_presentation_confirmed",
-            PHYSICAL_PRESENTATION_EVIDENCE_AVAILABLE,
-        );
+        self.control_presentation_evidence(&mut b, parent_acknowledged);
         b.finish()
     }
 
@@ -1032,15 +1061,7 @@ impl SessionState {
         b.u64("stack_index", u64::from(stack_index.unwrap_or(0)));
         b.bool("present_verified", present_verified);
         b.bool("worker_confirmed", present_verified);
-        b.bool("parent_acknowledged", parent_acknowledged);
-        b.bool(
-            "parent_presentation_confirmed",
-            PARENT_PRESENTATION_EVIDENCE_AVAILABLE,
-        );
-        b.bool(
-            "physical_presentation_confirmed",
-            PHYSICAL_PRESENTATION_EVIDENCE_AVAILABLE,
-        );
+        self.control_presentation_evidence(&mut b, parent_acknowledged);
         b.label(
             "confirmation_level",
             if parent_acknowledged {
@@ -1688,40 +1709,10 @@ impl SessionState {
         expected_layout_generation: u64,
         expected_session_id: &str,
     ) -> String {
-        if !self.config.wm_enabled {
-            return self.control_reject_apply(
-                action,
-                ControlErrorCode::WmDisabled,
-                expected_layout_generation,
-            );
-        }
-        if self.control_locked() {
-            return self.control_reject_apply(
-                action,
-                ControlErrorCode::Locked,
-                expected_layout_generation,
-            );
-        }
-        if self.pending_target.is_some() {
-            return self.control_reject_apply(
-                action,
-                ControlErrorCode::Busy,
-                expected_layout_generation,
-            );
-        }
-        if expected_session_id != self.authority_session_id {
-            return self.control_reject_apply(
-                action,
-                ControlErrorCode::StaleSession,
-                expected_layout_generation,
-            );
-        }
-        if expected_layout_generation != self.layout_generation {
-            return self.control_reject_apply(
-                action,
-                ControlErrorCode::StaleLayoutGeneration,
-                expected_layout_generation,
-            );
+        if let Some(code) =
+            self.control_mutation_precheck(expected_layout_generation, expected_session_id)
+        {
+            return self.control_reject_apply(action, code, expected_layout_generation);
         }
         let output = self.wm_output_rect();
         let area = self.usable_area_for(&self.layer_stack);
@@ -1769,26 +1760,8 @@ impl SessionState {
                 removals: BTreeSet::new(),
                 commit: None,
             };
-            match self.apply_scene_target(target, false, "control apply", true) {
-                Ok(()) => {}
-                Err(err) if Self::wm_error_deferrable(&err) => {
-                    // We rejected a pre-existing pending target above, so this
-                    // pending target was created by this attempt only.
-                    self.pending_target = None;
-                    return self.control_reject_apply(
-                        action,
-                        ControlErrorCode::Deferred,
-                        expected_layout_generation,
-                    );
-                }
-                Err(_) => {
-                    self.pending_target = None;
-                    return self.control_reject_apply(
-                        action,
-                        ControlErrorCode::StateRejected,
-                        expected_layout_generation,
-                    );
-                }
+            if let Err(code) = self.control_apply_target(target, "control apply") {
+                return self.control_reject_apply(action, code, expected_layout_generation);
             }
         }
         let committed_generation = self.state_generation;
@@ -1852,15 +1825,7 @@ impl SessionState {
                 ConfirmationLevel::Accepted.label()
             },
         );
-        b.bool("parent_acknowledged", false);
-        b.bool(
-            "parent_presentation_confirmed",
-            PARENT_PRESENTATION_EVIDENCE_AVAILABLE,
-        );
-        b.bool(
-            "physical_presentation_confirmed",
-            PHYSICAL_PRESENTATION_EVIDENCE_AVAILABLE,
-        );
+        self.control_presentation_evidence(&mut b, false);
         b.bool("presented_verified", presented_verified);
         b.bool("reversible", simulation.reversible);
         b.u64("history_capacity", MAX_TRANSACTION_HISTORY as u64);
@@ -1898,40 +1863,10 @@ impl SessionState {
         expected_layout_generation: u64,
         expected_session_id: &str,
     ) -> String {
-        if !self.config.wm_enabled {
-            return self.control_reject_rollback(
-                target_txn,
-                ControlErrorCode::WmDisabled,
-                expected_layout_generation,
-            );
-        }
-        if self.control_locked() {
-            return self.control_reject_rollback(
-                target_txn,
-                ControlErrorCode::Locked,
-                expected_layout_generation,
-            );
-        }
-        if self.pending_target.is_some() {
-            return self.control_reject_rollback(
-                target_txn,
-                ControlErrorCode::Busy,
-                expected_layout_generation,
-            );
-        }
-        if expected_session_id != self.authority_session_id {
-            return self.control_reject_rollback(
-                target_txn,
-                ControlErrorCode::StaleSession,
-                expected_layout_generation,
-            );
-        }
-        if expected_layout_generation != self.layout_generation {
-            return self.control_reject_rollback(
-                target_txn,
-                ControlErrorCode::StaleLayoutGeneration,
-                expected_layout_generation,
-            );
+        if let Some(code) =
+            self.control_mutation_precheck(expected_layout_generation, expected_session_id)
+        {
+            return self.control_reject_rollback(target_txn, code, expected_layout_generation);
         }
         let Some(record) = self
             .control_transactions
@@ -2006,24 +1941,8 @@ impl SessionState {
             removals: BTreeSet::new(),
             commit: None,
         };
-        match self.apply_scene_target(target, false, "control rollback", true) {
-            Ok(()) => {}
-            Err(err) if Self::wm_error_deferrable(&err) => {
-                self.pending_target = None;
-                return self.control_reject_rollback(
-                    target_txn,
-                    ControlErrorCode::Deferred,
-                    expected_layout_generation,
-                );
-            }
-            Err(_) => {
-                self.pending_target = None;
-                return self.control_reject_rollback(
-                    target_txn,
-                    ControlErrorCode::StateRejected,
-                    expected_layout_generation,
-                );
-            }
+        if let Err(code) = self.control_apply_target(target, "control rollback") {
+            return self.control_reject_rollback(target_txn, code, expected_layout_generation);
         }
         let committed_generation = self.state_generation;
         let committed_layout_generation = self.layout_generation;
@@ -2086,15 +2005,7 @@ impl SessionState {
                 ConfirmationLevel::Accepted.label()
             },
         );
-        b.bool("parent_acknowledged", false);
-        b.bool(
-            "parent_presentation_confirmed",
-            PARENT_PRESENTATION_EVIDENCE_AVAILABLE,
-        );
-        b.bool(
-            "physical_presentation_confirmed",
-            PHYSICAL_PRESENTATION_EVIDENCE_AVAILABLE,
-        );
+        self.control_presentation_evidence(&mut b, false);
         b.bool("presented_verified", presented_verified);
         b.bool("reversible", false);
         b.u64("history_capacity", MAX_TRANSACTION_HISTORY as u64);

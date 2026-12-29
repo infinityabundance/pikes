@@ -77,10 +77,7 @@ pub fn status(runtime_dir: &Path) -> io::Result<BTreeMap<String, String>> {
 /// optional out-of-band descriptor (capture image `SCM_RIGHTS`). Client-side
 /// bounds match `control_request`; at most one descriptor is retained and
 /// unexpected extras are closed.
-pub fn control_request_with_fd(
-    runtime_dir: &Path,
-    request_json: &str,
-) -> io::Result<(String, Option<OwnedFd>)> {
+fn validate_control_request(request_json: &str) -> io::Result<()> {
     if request_json
         .bytes()
         .any(|b| b == b'\n' || b == b'\r' || b == 0)
@@ -91,6 +88,14 @@ pub fn control_request_with_fd(
             "control request exceeds bound or contains a newline",
         ));
     }
+    Ok(())
+}
+
+pub fn control_request_with_fd(
+    runtime_dir: &Path,
+    request_json: &str,
+) -> io::Result<(String, Option<OwnedFd>)> {
+    validate_control_request(request_json)?;
     let line = format!("control {request_json}\n");
     let mut stream = UnixStream::connect(runtime_dir.join("ctl.sock"))?;
     stream.set_read_timeout(Some(Duration::from_secs(5)))?;
@@ -140,16 +145,7 @@ pub fn control_request_with_fd(
 /// control socket (`control <json>`) and return the raw canonical response.
 /// The client hard cap (64 KiB) and server response bound (32 KiB) both apply.
 pub fn control_request(runtime_dir: &Path, request_json: &str) -> io::Result<String> {
-    if request_json
-        .bytes()
-        .any(|b| b == b'\n' || b == b'\r' || b == 0)
-        || request_json.len() > 400
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "control request exceeds bound or contains a newline",
-        ));
-    }
+    validate_control_request(request_json)?;
     let line = format!("control {request_json}");
     ctl_request_bounded(runtime_dir, &line, MAX_CTL_RESPONSE_BYTES)
 }

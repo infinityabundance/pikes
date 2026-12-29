@@ -11555,3 +11555,94 @@ integration or model is implemented.
   material limitation/non-claim, mislabels an artifact/scope or invents a
   result; or any future change relies on the README as evidence without the
   underlying artifact/contract record.
+
+## D161 — Authority helper consolidation gate
+
+- **Context:** reviewer-requested audit of trusted authority (`src/core/**`,
+  `src/session/**`, `src/ctl.rs`, `src/ipc.rs`, etc.) for duplicated state,
+  validation, protocol dispatch, serialization, bounds/geometry and
+  error-rendering machinery. No protocol, schema, canonical-output, dependency,
+  lab image/manifest/lock or behavior change; the goal was measurable SLOC
+  headroom plus an explicit record of safe consolidations and retained
+  distinctions.
+- **Consolidated (exact behavior preserved):**
+  - removed the duplicate `capture_error_for` wrapper; `capture_error_json` is
+    now the single capture error renderer used by control dispatch and
+    internal failure paths;
+  - `agent_input::input_reject` delegates to
+    `input_reject_hierarchy(..., None, None)`, giving one reject/journal/render
+    implementation;
+  - `control_plane` shared helpers: `control_mutation_precheck`
+    for the ordered WM/lock/pending/session/layout checks in `apply` and
+    `rollback`, `control_apply_target` for pending-target clearing and
+    deferrable/state error mapping in both scene-target commits,
+    `control_presentation_evidence` for the authority/parent/physical evidence
+    fields across inspect scene/renderer/surface and apply/rollback, and
+    `control_error` for request parse errors;
+  - six duplicate `client_connection(client)` helpers in `focus_grab`,
+    `foreign_toplevel`, `global_shortcuts`, `hyprland_mapping`, `idle` and
+    `selection` now share `session::window_identity::client_connection` (same
+    `PikesClientData` lookup and `ConnectionId(0)` default);
+  - `src/ctl.rs` shares `validate_control_request` for the identical newline/
+    NUL/400-byte request bound in `control_request_with_fd` and
+    `control_request`.
+- **Audited and intentionally left distinct:** `capture_error_json` vs
+  `core::control::render_error_json` (capture errors intentionally omit
+  `current_layout_generation` and append optional `freshness` after hierarchy
+  fields; merging would add serialized fields or option plumbing without
+  reducing real code); `core/control.rs` schema/field order and capability
+  descriptors (already data-driven closed contracts); `surface.rs` geometry/
+  clip/shift paths (`capture_hierarchy_layers`, `placed_node`,
+  `hierarchy_pointer_regions`, `intersect_clip_rect` — different coordinate
+  spaces/precision and popup/subsurface clipping semantics; sharing would risk
+  overflow/rounding or behavior drift); protocol modules' capacity/ownership/
+  cleanup rules in `wayland`, `selection`, `foreign_toplevel`, `focus_grab`,
+  `global_shortcuts`, `hyprland_mapping`, `idle` (limits, error codes and
+  closed/resource cleanup semantics are protocol-specific; only the identical
+  client-connection lookup was shared); `validate` error accumulation versus
+  fail-fast mutation/session paths and capture/input authorization/journaling
+  (observable response semantics differ). No test helper consolidation was
+  needed; production code was the priority.
+- **SLOC/budget (fresh bounded lab, no ceiling revisions):** baseline
+  `budget-1798511513` versus after `budget-1798511751`: authority **42,020 ->
+  41,880 / 42,500 SLOC** (-140; 620 headroom) in 48 files; focused
+  `src/session/control_plane.rs` **2,037 -> 1,943 / 2,050** (-94; 107 headroom);
+  `src/session/selection.rs` 1,762 -> 1,757; `src/session/mod.rs` raw
+  **6,816/6,830** unchanged; `src/core/control.rs` 3,063/3,120,
+  `control_presentation.rs` 479/500, `control_cli.rs` 1,273/1,300 unchanged;
+  client presentation 3,126/3,250 unchanged; complete deployment **52,231 ->
+  52,091 / 52,900 SLOC** (-140). Binary footprint after (`footprint-1798511811`
+  `budget_verdict=yes`): authority unstripped 36,160,080 -> **36,164,864 /
+  37,300,000 B** (+4,784); authority stripped 4,215,368 -> **4,216,192 /
+  4,220,000 B** (+824; 3,808 B ~0.09% headroom); deployment stripped 5,347,464
+  -> **5,348,288 / 5,430,000 B** (+824; 81,712 B ~1.5% headroom); Lua adapter
+  2,074,896/2,500,000 and 616,920/1,048,576 B, Hyprland adapter 1,848,240/
+  1,925,000 and 515,176/536,000 B unchanged; deps 64 normal / 70 all / 125 lock;
+  hook strings absent; ready RSS 4,908/6,144 KiB (`budget-1798511751`), baseline
+  RSS 4,728/6,144 KiB (`footprint-1798511811`), idle CPU 0 ns / 0 ctx; budget
+  peak 1,254,203,392 B, oom 0. No numeric ceiling changed; the measured binary
+  change was verified under the existing ceilings.
+- **Validation (fresh bounded lab, serial, `./lab/run` only):**
+  `doctor-1798511509` PASS; baseline `budget-1798511513` PASS and
+  `footprint-1798511535` `budget_verdict=yes`; initial `fmt-1798511591` FAIL
+  (blank-line formatting after removals) fixed -> final `fmt-1798511614` PASS;
+  initial `clippy-1798511605` FAIL (`&str` label lifetime in new helper) fixed
+  -> final `clippy-1798511617` PASS; full `test-1798511644` **558 passed / 0
+  failed / 46 ignored** (peak 2,471,919,616 B, oom 0);
+  `capture-court-1798511735` PASS 1/0;
+  `agent-input-court-1798511738` PASS 1/0;
+  `control-plane-court-1798511742` PASS 4/0;
+  `real-apps-court-1798511827` PASS 2/0;
+  `omarchy-court-1798511835` PASS 7/0 (66.23 s); `budget-1798511751` PASS;
+  `footprint-1798511811` `budget_verdict=yes`. `browser-court` and the 100,000
+  campaign are NOT RUN (not required for helper-only consolidation; no
+  protocol path semantics changed). No production behavior changed.
+- **Non-claims:** no behavior, protocol, schema, key order, error code or
+  limit change; no new crate/dependency/unsafe; no lab image/manifest/lock
+  change; no code moved or excluded; SLOC reduction is only eliminated
+  duplicates. Stripped authority headroom remains tight (3,808 B) and must be
+  remeasured on the next change; evidence is bounded software-headless lab
+  only.
+- **Reverse if:** any canonical error/response JSON byte or key order changes,
+  any protocol validation/cleanup/capacity behavior changes, any test/court
+  fails, or any budget/footprint ceiling is exceeded.

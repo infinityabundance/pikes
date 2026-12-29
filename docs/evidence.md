@@ -12077,3 +12077,56 @@ no host devices, no Python). Artifacts are fresh under `lab/artifacts/`.
 - **Non-claims:** no production behavior, protocol, compatibility, recovery,
   physical, visual-effects or model-runtime change; drop-in compatibility
   remains OPEN; citations preserve artifact/scope labels.
+
+### D161 evidence — authority helper consolidation gate
+
+- **Scope and behavior:** consolidated exact duplicate authority helpers only:
+  removed `capture_error_for` wrapper, delegated `input_reject` to
+  `input_reject_hierarchy`, shared control mutation precheck/apply-target/
+  presentation-evidence/parse-error helpers in `session/control_plane.rs`,
+  centralized the six identical `client_connection` implementations in
+  `session/window_identity.rs`, and shared `ctl.rs` request validation. No
+  protocol/schema/key-order/error-code/limit/behavior change, no new crate/
+  dependency/unsafe, no lab image/manifest/lock change, no code moved/excluded.
+  Audited retained distinctions are recorded in `docs/decisions.md` D161
+  (`capture_error_json` vs `render_error_json` field differences, schema
+  contracts, surface coordinate-space/clip semantics, protocol-specific
+  capacity/cleanup rules, validate vs fail-fast error accumulation).
+- **Fresh D161 validation (bounded lab, serial, `./lab/run` only):**
+  `./lab/run doctor` -> `doctor-1798511509` **PASS**; baseline
+  `./lab/run budget` -> `budget-1798511513` **PASS** and
+  `./lab/run footprint` -> `footprint-1798511535` `budget_verdict=yes`;
+  initial `fmt-1798511591` **FAIL** (blank lines left after removals) fixed,
+  final `fmt-1798511614` **PASS**; initial `clippy-1798511605` **FAIL**
+  (`&str` label lifetime in shared helper) fixed, final `clippy-1798511617`
+  **PASS**; full `test-1798511644` **558 passed / 0 failed / 46 ignored**
+  (peak 2,471,919,616 B, oom 0); `capture-court-1798511735` **PASS 1/0**;
+  `agent-input-court-1798511738` **PASS 1/0**;
+  `control-plane-court-1798511742` **PASS 4/0**;
+  `real-apps-court-1798511827` **PASS 2/0** (GTK3/Qt6 matrix 10/10 +
+  GTK3 layer-bar menus/recovery); `omarchy-court-1798511835` **PASS 7/0**
+  (66.23 s, real shell leaves incl. focus grab, global shortcut and
+  ToplevelManager); after `budget-1798511751` **PASS** (peak 1,254,203,392 B,
+  oom 0, ready RSS 4,908/6,144 KiB, idle CPU 0 ns/0 ctx); after
+  `footprint-1798511811` **`budget_verdict=yes`** (baseline RSS 4,728/6,144
+  KiB, deps 64/70, hook strings absent). `browser-court` and 100,000 campaign
+  **NOT RUN** (not required; no protocol path semantics changed).
+- **Measured budget/footprint (no ceiling revisions):** authority SLOC
+  **42,020 -> 41,880 / 42,500** (-140, 620 headroom) in 48 files; focused
+  `control_plane.rs` **2,037 -> 1,943 / 2,050** (-94, 107 headroom);
+  `selection.rs` 1,762 -> 1,757; `session/mod.rs` raw **6,816/6,830** and
+  focused `control.rs` 3,063/3,120, `control_presentation.rs` 479/500,
+  `control_cli.rs` 1,273/1,300 unchanged; client presentation 3,126/3,250;
+  complete deployment **52,231 -> 52,091 / 52,900** (-140). Authority
+  unstripped **36,160,080 -> 36,164,864 / 37,300,000 B** (+4,784); authority
+  stripped **4,215,368 -> 4,216,192 / 4,220,000 B** (+824; 3,808 B ~0.09%
+  headroom); combined deployment stripped **5,347,464 -> 5,348,288 /
+  5,430,000 B** (+824; 81,712 B ~1.5% headroom); Lua adapter 2,074,896/
+  2,500,000 and 616,920/1,048,576 B, Hyprland adapter 1,848,240/1,925,000 and
+  515,176/536,000 B unchanged. All existing ceilings pass; no numeric ceiling
+  changed; stripped authority headroom remains tight and must be remeasured on
+  the next change.
+- **Non-claims:** helper consolidation only; no new protocol/global/crate/
+  dependency, no canonical JSON/key-order/error/limit/behavior change, no code
+  moved/excluded, no physical/GPU/seat/login/full-shell claim; courts and tests
+  remain bounded Docker software-headless evidence.

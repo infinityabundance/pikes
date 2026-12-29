@@ -219,22 +219,7 @@ impl SessionState {
         )
     }
 
-    pub(super) fn capture_error_for(
-        &self,
-        code: ControlErrorCode,
-        freshness: Option<&str>,
-        expected_hierarchy_generation: Option<u64>,
-        current_hierarchy_generation: Option<u64>,
-    ) -> String {
-        self.capture_error_json(
-            code,
-            freshness,
-            expected_hierarchy_generation,
-            current_hierarchy_generation,
-        )
-    }
-
-    fn capture_error_json(
+    pub(super) fn capture_error_json(
         &self,
         code: ControlErrorCode,
         freshness: Option<&str>,

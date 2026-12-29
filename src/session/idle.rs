@@ -47,7 +47,8 @@ use wayland_protocols::ext::idle_notify::v1::server::ext_idle_notifier_v1::{
     self, ExtIdleNotifierV1,
 };
 
-use super::{PikesClientData, SessionState};
+use super::window_identity::client_connection;
+use super::SessionState;
 use crate::core::idle::{IdleEvent, IdleState};
 use crate::core::ConnectionId;
 
@@ -85,13 +86,6 @@ pub struct IdleNotificationData {
 
 pub(super) fn create_global(dh: &DisplayHandle) {
     let _ = dh.create_global::<SessionState, ExtIdleNotifierV1, ()>(EXT_IDLE_NOTIFIER_VERSION, ());
-}
-
-fn client_connection(client: &Client) -> ConnectionId {
-    client
-        .get_data::<PikesClientData>()
-        .map(|data| data.connection)
-        .unwrap_or(ConnectionId(0))
 }
 
 impl SessionState {

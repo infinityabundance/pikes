@@ -70,7 +70,8 @@ use self::generated::server::hyprland_toplevel_mapping_manager_v1::{
 use self::generated::server::hyprland_toplevel_window_mapping_handle_v1::{
     self, HyprlandToplevelWindowMappingHandleV1,
 };
-use super::{PikesClientData, SessionState};
+use super::window_identity::client_connection;
+use super::SessionState;
 use crate::core::{ConnectionId, MAX_LAYERS};
 
 pub(super) const HYPRLAND_TOPLEVEL_MAPPING_MANAGER_VERSION: u32 = 1;
@@ -109,13 +110,6 @@ pub(super) fn create_global(dh: &DisplayHandle) {
         HYPRLAND_TOPLEVEL_MAPPING_MANAGER_VERSION,
         (),
     );
-}
-
-fn client_connection(client: &Client) -> ConnectionId {
-    client
-        .get_data::<PikesClientData>()
-        .map(|data| data.connection)
-        .unwrap_or(ConnectionId(0))
 }
 
 impl SessionState {

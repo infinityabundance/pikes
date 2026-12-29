@@ -65,7 +65,8 @@ use smithay::reexports::wayland_server::{
 
 use self::generated::server::hyprland_focus_grab_manager_v1::{self, HyprlandFocusGrabManagerV1};
 use self::generated::server::hyprland_focus_grab_v1::{self, HyprlandFocusGrabV1};
-use super::{PikesClientData, SessionLockPhase, SessionState};
+use super::window_identity::client_connection;
+use super::{SessionLockPhase, SessionState};
 use crate::core::{ConnectionId, SurfaceKey, MAX_LAYERS};
 
 pub(super) const HYPRLAND_FOCUS_GRAB_MANAGER_VERSION: u32 = 1;
@@ -459,13 +460,6 @@ pub(super) fn create_global(dh: &DisplayHandle) {
         HYPRLAND_FOCUS_GRAB_MANAGER_VERSION,
         (),
     );
-}
-
-fn client_connection(client: &Client) -> ConnectionId {
-    client
-        .get_data::<PikesClientData>()
-        .map(|data| data.connection)
-        .unwrap_or(ConnectionId(0))
 }
 
 impl GlobalDispatch<HyprlandFocusGrabManagerV1, (), SessionState> for SessionState {

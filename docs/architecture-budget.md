@@ -2041,3 +2041,51 @@ D56/D58/D59/D61/D62/D63/D64/D65/D66/D67/D68/D73/D82/D83/D84/D85/D86/D87/D88/D89/
 - **Non-claims:** no new protocol/global/crate/dependency or lab image/manifest
   change; no code moved/excluded; campaign 100,000 and omarchy-court NOT RUN
   in this task; no physical GPU/DRM/input/seat/login/full-shell claim.
+
+### D161 measured addition (authority helper consolidation gate)
+
+- **Measurement (fresh bounded lab, no ceiling revision):** baseline
+  `budget-1798511513` / `footprint-1798511535` versus after
+  `budget-1798511751` / `footprint-1798511811` `budget_verdict=yes`; authority
+  **42,020 -> 41,880/42,500 SLOC** in 48 files (-140; 620 headroom),
+  `src/session/control_plane.rs` **2,037 -> 1,943/2,050** (-94; 107 headroom),
+  `src/session/selection.rs` 1,762 -> 1,757, `src/session/mod.rs` raw
+  **6,816/6,830** unchanged, `src/core/control.rs` 3,063/3,120,
+  `src/core/control_presentation.rs` 479/500, `src/control_cli.rs` 1,273/1,300
+  unchanged; renderer 1,936/1,980, nested presenter 1,214/1,225, adapter Rust
+  3,935/4,030, Lua shim 777/800, client presentation 3,126/3,250; complete
+  deployment **52,231 -> 52,091/52,900 SLOC** (-140). Authority unstripped
+  **36,160,080 -> 36,164,864/37,300,000 B** (+4,784), stripped **4,215,368 ->
+  4,216,192/4,220,000 B** (+824; 3,808 B ~0.09% headroom); combined deployment
+  stripped **5,347,464 -> 5,348,288/5,430,000 B** (+824; 81,712 B ~1.5%
+  headroom); Lua adapter 2,074,896/2,500,000 and 616,920/1,048,576 B,
+  Hyprland adapter 1,848,240/1,925,000 and 515,176/536,000 B unchanged; deps
+  64 normal / 70 all / 125 lock; hook strings absent; ready RSS 4,908/6,144
+  KiB (`budget-1798511751`), baseline RSS 4,728/6,144 KiB
+  (`footprint-1798511811`), idle CPU 0 ns / 0 ctx; budget peak 1,254,203,392 B,
+  oom 0. No ceiling was revised; the measured binary change was verified under
+  the existing ceilings.
+- **Consolidation and retained distinctions:** D161 removed exact duplicated
+  helpers (capture error wrapper, input reject render delegation, shared
+  control mutation precheck/apply-target/presentation-evidence/parse-error
+  helpers, one `client_connection` in `session/window_identity.rs`, shared
+  `ctl.rs` request validation). Audited and intentionally retained distinct:
+  capture error schema ordering/omitted `current_layout_generation`,
+  `core/control.rs` closed schema contracts, surface capture/pointer geometry
+  coordinate spaces and clipping semantics, protocol-specific capacity/cleanup
+  rules, and validate-vs-fail-fast error aggregation. Details in
+  `docs/decisions.md` D161 and `docs/evidence.md` D161.
+- **Validation:** `doctor-1798511509` PASS; initial `fmt-1798511591` FAIL
+  (blank-line formatting) fixed -> final `fmt-1798511614` PASS; initial
+  `clippy-1798511605` FAIL (`&str` label lifetime) fixed -> final
+  `clippy-1798511617` PASS; full `test-1798511644` **558 passed / 0 failed /
+  46 ignored** (peak 2,471,919,616 B, oom 0); `capture-court-1798511735` PASS
+  1/0; `agent-input-court-1798511738` PASS 1/0;
+  `control-plane-court-1798511742` PASS 4/0;
+  `real-apps-court-1798511827` PASS 2/0;
+  `omarchy-court-1798511835` PASS 7/0 (66.23 s); baseline/after budget and
+  footprint artifacts above. `browser-court` and 100,000 campaign NOT RUN.
+- **Non-claims:** no protocol/schema/behavior/dependency/unsafe/lab-image
+  change and no moved/excluded code; stripped authority headroom remains tight
+  (3,808 B) and must be remeasured on the next change; software-headless
+  synthetic lab only.

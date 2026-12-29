@@ -31,7 +31,8 @@ use smithay::reexports::wayland_server::{
     Client, DataInit, Dispatch, DisplayHandle, GlobalDispatch, New, Resource,
 };
 
-use super::{PikesClientData, SessionLockPhase, SessionState};
+use super::window_identity::client_connection;
+use super::{SessionLockPhase, SessionState};
 use crate::core::wm::{WmCommand, WORKSPACE_COUNT};
 use crate::core::{ConnectionId, SurfaceKey, MAX_LAYERS, MAX_SURFACE_DIM};
 
@@ -93,13 +94,6 @@ pub(super) fn create_global(dh: &DisplayHandle) {
         FOREIGN_TOPLEVEL_MANAGER_VERSION,
         (),
     );
-}
-
-fn client_connection(client: &Client) -> ConnectionId {
-    client
-        .get_data::<PikesClientData>()
-        .map(|data| data.connection)
-        .unwrap_or(ConnectionId(0))
 }
 
 fn push_state(states: &mut Vec<u8>, state: u32) {

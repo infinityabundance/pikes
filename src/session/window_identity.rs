@@ -14,7 +14,17 @@
 //! rewound or reused inside an authority session, which protects rollback and
 //! explicit targets against Wayland object-id reuse.
 
+use smithay::reexports::wayland_server::Client;
+
 use super::*;
+
+/// Resolve the accepted connection identity attached to a Wayland client.
+pub(super) fn client_connection(client: &Client) -> ConnectionId {
+    client
+        .get_data::<PikesClientData>()
+        .map(|data| data.connection)
+        .unwrap_or(ConnectionId(0))
+}
 
 impl SessionState {
     pub(crate) fn bump_layout_generation(&mut self) {

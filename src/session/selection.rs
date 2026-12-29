@@ -51,6 +51,7 @@ use wayland_protocols::wp::primary_selection::zv1::server::zwp_primary_selection
 };
 
 use super::trust::peer_matches_trusted_executable;
+use super::window_identity::client_connection;
 use super::{ConnectionId, PikesClientData, SessionLockPhase, SessionState};
 
 /// Executable-based data-control trust check shared by accept-time per-client
@@ -338,13 +339,6 @@ debug_data!(
     ControlDeviceData => "ControlDeviceData",
     ControlSourceData => "ControlSourceData",
 );
-
-fn client_connection(client: &Client) -> ConnectionId {
-    client
-        .get_data::<PikesClientData>()
-        .map(|data| data.connection)
-        .unwrap_or(ConnectionId(0))
-}
 
 fn valid_mime_type(mime_type: &str) -> bool {
     !mime_type.is_empty()

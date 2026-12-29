@@ -75,7 +75,8 @@ use self::generated::server::hyprland_global_shortcut_v1::{self, HyprlandGlobalS
 use self::generated::server::hyprland_global_shortcuts_manager_v1::{
     self, HyprlandGlobalShortcutsManagerV1,
 };
-use super::{PikesClientData, SessionLockPhase, SessionState};
+use super::window_identity::client_connection;
+use super::{SessionLockPhase, SessionState};
 use crate::core::bindings::global_target_parts;
 use crate::core::ConnectionId;
 
@@ -324,13 +325,6 @@ pub(super) fn create_global(dh: &DisplayHandle) {
         HYPRLAND_GLOBAL_SHORTCUTS_MANAGER_VERSION,
         (),
     );
-}
-
-fn client_connection(client: &Client) -> ConnectionId {
-    client
-        .get_data::<PikesClientData>()
-        .map(|data| data.connection)
-        .unwrap_or(ConnectionId(0))
 }
 
 impl GlobalDispatch<HyprlandGlobalShortcutsManagerV1, (), SessionState> for SessionState {
