@@ -85,6 +85,41 @@ use super::{SurfaceKey, MAX_LAYERS, OUTPUT_HEIGHT, OUTPUT_WIDTH};
 
 /// Fixed workspace count for the minimal M1.2 WM (ten workspaces).
 pub const WORKSPACE_COUNT: usize = 10;
+/// Bounded named special workspaces per session (scratchpad/qconsole/...).
+pub const MAX_SPECIAL_WORKSPACES: usize = 8;
+/// Bounded special workspace name length.
+pub const MAX_SPECIAL_NAME_BYTES: usize = 32;
+
+/// Validated bounded inline name for a named special workspace. `Copy` so the
+/// shared `WmCommand` vocabulary stays value-typed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct SpecialWorkspaceName {
+    bytes: [u8; MAX_SPECIAL_NAME_BYTES],
+    len: u8,
+}
+
+impl SpecialWorkspaceName {
+    pub fn parse(name: &str) -> Option<Self> {
+        if name.is_empty()
+            || name.len() > MAX_SPECIAL_NAME_BYTES
+            || !name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+        {
+            return None;
+        }
+        let mut bytes = [0u8; MAX_SPECIAL_NAME_BYTES];
+        bytes[..name.len()].copy_from_slice(name.as_bytes());
+        Some(Self {
+            bytes,
+            len: name.len() as u8,
+        })
+    }
+
+    pub fn as_str(&self) -> &str {
+        std::str::from_utf8(&self.bytes[..usize::from(self.len)]).unwrap_or("")
+    }
+}
 
 /// Window fullscreen state matching pinned Hyprland `eFullscreenMode` values.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -503,6 +538,12 @@ pub enum WmCommand {
         target: usize,
         follow: bool,
     },
+    ToggleSpecial(SpecialWorkspaceName),
+    MoveToSpecial {
+        window: Option<SurfaceKey>,
+        target: SpecialWorkspaceName,
+        follow: bool,
+    },
     Close(Option<SurfaceKey>),
     ToggleFloat(Option<SurfaceKey>),
     ToggleFullscreen(Option<SurfaceKey>),
@@ -658,9 +699,15 @@ struct LayoutCache {
 #[derive(Debug, Clone)]
 pub struct Wm {
     current: usize,
-    /// Previously focused workspace (single monitor model).
+    /// Previously focused normal workspace (single monitor model).
     last_workspace: Option<usize>,
+    /// Normal workspaces `0..WORKSPACE_COUNT` followed by special workspaces
+    /// in creation order; `specials[i]` names slot `WORKSPACE_COUNT + i`.
     workspaces: Vec<Workspace>,
+    specials: Vec<SpecialWorkspaceName>,
+    /// Active named special workspace overlay (index into `specials`); hidden
+    /// normal workspace state in `current` is preserved while it is shown.
+    active_special: Option<usize>,
     /// Window membership and per-window layout state.
     windows: BTreeMap<SurfaceKey, WindowMeta>,
     /// Keys whose press was consumed as a WM shortcut and whose release must
@@ -685,6 +732,8 @@ impl Wm {
             current: 0,
             last_workspace: None,
             workspaces: vec![Workspace::default(); WORKSPACE_COUNT],
+            specials: Vec::new(),
+            active_special: None,
             windows: BTreeMap::new(),
             consumed_keys: BTreeSet::new(),
             config: WmConfig::default(),
@@ -735,6 +784,63 @@ impl Wm {
 
     pub fn current_workspace(&self) -> usize {
         self.current
+    }
+
+    pub fn active_special(&self) -> Option<&str> {
+        self.active_special
+            .and_then(|index| self.specials.get(index))
+            .map(SpecialWorkspaceName::as_str)
+    }
+
+    pub fn active_special_workspace(&self) -> Option<usize> {
+        self.active_special.map(|index| WORKSPACE_COUNT + index)
+    }
+
+    pub fn special_names(&self) -> &[SpecialWorkspaceName] {
+        &self.specials
+    }
+
+    pub fn special_workspace_slot(&self, name: &str) -> Option<usize> {
+        self.specials
+            .iter()
+            .position(|entry| entry.as_str() == name)
+            .map(|index| WORKSPACE_COUNT + index)
+    }
+
+    pub fn special_name_for(&self, workspace: usize) -> Option<&str> {
+        workspace
+            .checked_sub(WORKSPACE_COUNT)
+            .and_then(|index| self.specials.get(index))
+            .map(SpecialWorkspaceName::as_str)
+    }
+
+    /// Total workspace slots: ten normal plus lazily created specials.
+    pub fn workspace_slots(&self) -> usize {
+        self.workspaces.len()
+    }
+
+    /// Workspace currently displayed on the single output (active special
+    /// overlays the normal workspace when shown).
+    pub fn effective_workspace(&self) -> usize {
+        self.active_special_workspace().unwrap_or(self.current)
+    }
+
+    pub fn workspace_is_visible(&self, workspace: usize) -> bool {
+        workspace == self.effective_workspace()
+    }
+
+    fn ensure_special_workspace(&mut self, name: SpecialWorkspaceName) -> Option<usize> {
+        if let Some(index) = self.specials.iter().position(|entry| *entry == name) {
+            return Some(WORKSPACE_COUNT + index);
+        }
+        if self.specials.len() >= MAX_SPECIAL_WORKSPACES {
+            return None;
+        }
+        self.specials.push(name);
+        self.workspaces.push(Workspace::default());
+        self.note_layout_intent();
+        self.invalidate_layout_cache();
+        Some(WORKSPACE_COUNT + self.specials.len() - 1)
     }
 
     pub fn contains(&self, surface: SurfaceKey) -> bool {
@@ -802,9 +908,9 @@ impl Wm {
         out
     }
 
-    /// Windows on the current workspace in regular-layer stacking order.
+    /// Windows on the displayed workspace in regular-layer stacking order.
     pub fn visible_windows(&self) -> Vec<SurfaceKey> {
-        self.stacked_windows(self.current)
+        self.stacked_windows(self.effective_workspace())
     }
 
     fn covers(outer: TileRect, inner: TileRect) -> bool {
@@ -893,9 +999,10 @@ impl Wm {
             Some(c) if c.version == self.layout_version
                 && c.output == output
                 && c.area == area
+                && c.workspaces.len() == self.workspaces.len()
         );
         if stale {
-            let workspaces = (0..WORKSPACE_COUNT)
+            let workspaces = (0..self.workspaces.len())
                 .map(|ws| self.compute_layout_in_output(ws, output, area))
                 .collect();
             *cache = Some(LayoutCache {
@@ -1160,7 +1267,7 @@ impl Wm {
     /// any remembered focus changed.
     pub fn enforce_focus_visibility(&mut self, output: TileRect, area: TileRect) -> bool {
         let mut changed = false;
-        for workspace in 0..WORKSPACE_COUNT {
+        for workspace in 0..self.workspaces.len() {
             let desired = match self.focused_in(workspace) {
                 Some(focused) if self.is_focusable_in(focused, workspace, output, area) => {
                     Some(focused)
@@ -1178,9 +1285,9 @@ impl Wm {
         changed
     }
 
-    /// Focused window of the current workspace, if any.
+    /// Focused window of the displayed workspace, if any.
     pub fn focused(&self) -> Option<SurfaceKey> {
-        let ws = self.workspaces.get(self.current)?;
+        let ws = self.workspaces.get(self.effective_workspace())?;
         let focused = ws.focused?;
         ws.order.contains(&focused).then_some(focused)
     }
@@ -1255,11 +1362,11 @@ impl Wm {
         self.with_layout(workspace, output, area, |layout| layout.to_vec())
     }
 
-    /// Whether a window is part of the current workspace's presented scene.
+    /// Whether a window is part of the displayed workspace's presented scene.
     pub fn is_visible(&self, surface: SurfaceKey) -> bool {
         self.windows
             .get(&surface)
-            .is_some_and(|meta| meta.workspace == self.current)
+            .is_some_and(|meta| meta.workspace == self.effective_workspace())
     }
 
     /// Structural layout equality (workspace orders/focus/current workspace and
@@ -1267,12 +1374,14 @@ impl Wm {
     pub fn layout_equal(&self, other: &Wm) -> bool {
         if self.current != other.current
             || self.last_workspace != other.last_workspace
+            || self.specials != other.specials
+            || self.active_special != other.active_special
             || self.windows.len() != other.windows.len()
             || self.config != other.config
         {
             return false;
         }
-        for workspace in 0..WORKSPACE_COUNT {
+        for workspace in 0..self.workspaces.len() {
             if self.workspace_windows(workspace) != other.workspace_windows(workspace)
                 || self.focused_in(workspace) != other.focused_in(workspace)
                 || self.workspaces.get(workspace).map(|ws| &ws.tree)
@@ -1306,7 +1415,7 @@ impl Wm {
         if self.windows.contains_key(&surface) || self.is_full() {
             return false;
         }
-        let workspace = self.current;
+        let workspace = self.effective_workspace();
         let previous_focus = self.focused_in(workspace);
         let work = work_area(area, self.config.gaps_out);
         let Some(ws) = self.workspaces.get_mut(workspace) else {
@@ -1380,6 +1489,9 @@ impl Wm {
         } else if ws.focused.is_some_and(|f| !ws.order.contains(&f)) {
             ws.focused = ws.order.last().copied();
         }
+        if ws.order.is_empty() && self.active_special == workspace.checked_sub(WORKSPACE_COUNT) {
+            self.active_special = None;
+        }
         self.enforce_focus_visibility(output, area);
         true
     }
@@ -1389,14 +1501,41 @@ impl Wm {
             self.last_workspace = Some(self.current);
             self.current = workspace;
         }
+        self.active_special = None;
     }
 
     fn switch_workspace_in(&mut self, workspace: usize, output: TileRect, area: TileRect) -> bool {
-        if workspace >= WORKSPACE_COUNT || workspace == self.current {
+        if workspace >= WORKSPACE_COUNT {
             return false;
         }
-        self.enter_workspace(workspace);
+        if workspace == self.current {
+            if self.active_special.take().is_none() {
+                return false;
+            }
+        } else {
+            self.enter_workspace(workspace);
+        }
         self.ensure_workspace_focus(workspace, output, area);
+        true
+    }
+
+    fn toggle_special_in(
+        &mut self,
+        name: SpecialWorkspaceName,
+        output: TileRect,
+        area: TileRect,
+    ) -> bool {
+        let Some(slot) = self.ensure_special_workspace(name) else {
+            return false;
+        };
+        let index = slot - WORKSPACE_COUNT;
+        if self.active_special == Some(index) {
+            self.active_special = None;
+        } else {
+            self.active_special = Some(index);
+            self.ensure_workspace_focus(slot, output, area);
+        }
+        self.note_layout_intent();
         true
     }
 
@@ -1412,10 +1551,10 @@ impl Wm {
     }
 
     fn switch_workspace_previous_in(&mut self, output: TileRect, area: TileRect) -> bool {
-        let Some(previous) = self.last_workspace else {
-            return false;
-        };
-        self.switch_workspace_in(previous, output, area)
+        if let Some(previous) = self.last_workspace {
+            return self.switch_workspace_in(previous, output, area);
+        }
+        self.active_special.take().is_some()
     }
 
     /// Switch the current workspace, restoring its remembered focus.
@@ -1435,7 +1574,7 @@ impl Wm {
     }
 
     fn focus_step_in(&mut self, previous: bool, output: TileRect, area: TileRect) -> bool {
-        let current = self.current;
+        let current = self.effective_workspace();
         let candidates: Vec<SurfaceKey> = self
             .workspace_windows(current)
             .iter()
@@ -1481,7 +1620,7 @@ impl Wm {
     }
 
     fn swap_step(&mut self, previous: bool) -> bool {
-        let current = self.current;
+        let current = self.effective_workspace();
         let (focused, neighbor) = {
             let Some(ws) = self.workspaces.get(current) else {
                 return false;
@@ -1654,7 +1793,7 @@ impl Wm {
         let Some(source) = self.focused() else {
             return false;
         };
-        let current = self.current;
+        let current = self.effective_workspace();
         let Some(target) = self.directional_neighbor(source, direction, output, area, true) else {
             return false;
         };
@@ -1703,18 +1842,24 @@ impl Wm {
         let Some(meta) = self.windows.get(&surface).copied() else {
             return false;
         };
-        let Some(mut changed) = self.take_over_focus_in(surface, meta.workspace, output, area)
-        else {
+        let workspace = meta.workspace;
+        let Some(mut changed) = self.take_over_focus_in(surface, workspace, output, area) else {
             return false;
         };
         if changed {
             self.note_layout_intent();
         }
-        if meta.workspace != self.current {
-            self.enter_workspace(meta.workspace);
+        if workspace >= WORKSPACE_COUNT {
+            let index = workspace - WORKSPACE_COUNT;
+            if self.active_special != Some(index) {
+                self.active_special = Some(index);
+                changed = true;
+            }
+        } else if workspace != self.current || self.active_special.is_some() {
+            self.enter_workspace(workspace);
             changed = true;
         }
-        let Some(ws) = self.workspaces.get_mut(self.current) else {
+        let Some(ws) = self.workspaces.get_mut(workspace) else {
             return false;
         };
         if !ws.order.contains(&surface) {
@@ -1865,11 +2010,36 @@ impl Wm {
         if target >= WORKSPACE_COUNT {
             return false;
         }
+        self.move_window_to_slot_in(surface, target, follow, output, area)
+    }
+
+    fn move_window_to_special_in(
+        &mut self,
+        surface: SurfaceKey,
+        target: SpecialWorkspaceName,
+        follow: bool,
+        output: TileRect,
+        area: TileRect,
+    ) -> bool {
+        let Some(slot) = self.ensure_special_workspace(target) else {
+            return false;
+        };
+        self.move_window_to_slot_in(surface, slot, follow, output, area)
+    }
+
+    fn move_window_to_slot_in(
+        &mut self,
+        surface: SurfaceKey,
+        target: usize,
+        follow: bool,
+        output: TileRect,
+        area: TileRect,
+    ) -> bool {
         let Some(meta) = self.windows.get(&surface).copied() else {
             return false;
         };
         let source = meta.workspace;
-        if source == target {
+        if source == target || target >= self.workspaces.len() {
             return false;
         }
         let source_was_focused = self
@@ -1920,7 +2090,17 @@ impl Wm {
             meta.workspace = target;
         }
         if follow {
-            self.enter_workspace(target);
+            if target >= WORKSPACE_COUNT {
+                self.active_special = Some(target - WORKSPACE_COUNT);
+                self.ensure_workspace_focus(target, output, area);
+            } else {
+                self.enter_workspace(target);
+            }
+        }
+        if self.workspace_windows(source).is_empty()
+            && self.active_special == source.checked_sub(WORKSPACE_COUNT)
+        {
+            self.active_special = None;
         }
         self.note_layout_intent();
         self.enforce_workspace_focus(source, output, area);
@@ -2016,6 +2196,17 @@ impl Wm {
                 };
                 outcome(self.move_window_to_workspace_in(surface, target, follow, output, area))
             }
+            WmCommand::ToggleSpecial(name) => outcome(self.toggle_special_in(name, output, area)),
+            WmCommand::MoveToSpecial {
+                window,
+                target,
+                follow,
+            } => {
+                let Some(surface) = self.resolve_target(window) else {
+                    return CommandOutcome::Unchanged;
+                };
+                outcome(self.move_window_to_special_in(surface, target, follow, output, area))
+            }
             WmCommand::Close(target) => match self.resolve_target(target) {
                 Some(surface) => CommandOutcome::Close(surface),
                 None => CommandOutcome::Unchanged,
@@ -2074,7 +2265,9 @@ impl Wm {
         let Some(workspace) = self.workspace_of(surface) else {
             return false;
         };
-        if workspace != self.current || !self.is_focusable_in(surface, workspace, output, area) {
+        if workspace != self.effective_workspace()
+            || !self.is_focusable_in(surface, workspace, output, area)
+        {
             return false;
         }
         let Some(ws) = self.workspaces.get_mut(workspace) else {
@@ -3383,5 +3576,339 @@ mod tests {
         assert!(!live.consumed_keys().contains(&KEY_H));
         assert!(live.release_consumed(KEY_L));
         assert!(live.consumed_keys().is_empty());
+    }
+
+    fn special(name: &str) -> SpecialWorkspaceName {
+        SpecialWorkspaceName::parse(name).expect("valid special name")
+    }
+
+    fn wm_area() -> (TileRect, TileRect) {
+        let area = TileRect::new(0, 0, OUTPUT_WIDTH, OUTPUT_HEIGHT);
+        (area, area)
+    }
+
+    #[test]
+    fn special_workspace_toggle_visibility_move_and_layout_equality() {
+        let (output, area) = wm_area();
+        let mut wm = Wm::new();
+        assert!(wm.map_window_in(key(1), output, area));
+        assert!(wm.map_window_in(key(2), output, area));
+        assert_eq!(wm.visible_windows(), vec![key(1), key(2)]);
+        assert_eq!(wm.focused(), Some(key(2)));
+
+        // Toggling an empty scratchpad overlays an empty special workspace and
+        // hides the normal scene without losing its order/focus.
+        assert!(wm
+            .apply_command_in(
+                WmCommand::ToggleSpecial(special("scratchpad")),
+                output,
+                area
+            )
+            .changed());
+        assert_eq!(wm.active_special(), Some("scratchpad"));
+        assert_eq!(wm.active_special_workspace(), Some(WORKSPACE_COUNT));
+        assert_eq!(wm.effective_workspace(), WORKSPACE_COUNT);
+        assert_eq!(wm.workspace_slots(), WORKSPACE_COUNT + 1);
+        assert!(wm.visible_windows().is_empty());
+        assert_eq!(wm.focused(), None);
+        assert!(!wm.is_visible(key(1)) && !wm.workspace_is_visible(0));
+        assert!(wm.workspace_is_visible(WORKSPACE_COUNT));
+        assert_eq!(wm.current_workspace(), 0);
+
+        // Toggling it off restores the normal scene and remembered focus.
+        assert!(wm
+            .apply_command_in(
+                WmCommand::ToggleSpecial(special("scratchpad")),
+                output,
+                area
+            )
+            .changed());
+        assert_eq!(wm.active_special(), None);
+        assert_eq!(wm.effective_workspace(), 0);
+        assert_eq!(wm.visible_windows(), vec![key(1), key(2)]);
+        assert_eq!(wm.focused(), Some(key(2)));
+
+        // Moving the focused window to a new special with follow=false hides
+        // it, keeps normal focus, and retains its per-special layout.
+        assert!(wm
+            .apply_command_in(
+                WmCommand::MoveToSpecial {
+                    window: None,
+                    target: special("scratchpad"),
+                    follow: false,
+                },
+                output,
+                area,
+            )
+            .changed());
+        assert_eq!(wm.workspace_of(key(2)), Some(WORKSPACE_COUNT));
+        assert_eq!(wm.visible_windows(), vec![key(1)]);
+        assert_eq!(wm.focused(), Some(key(1)));
+        assert_eq!(wm.active_special(), None);
+        assert!(!wm.is_visible(key(2)));
+        assert_eq!(
+            wm.layout_in_output(WORKSPACE_COUNT, output, area),
+            vec![(key(2), TileRect::new(0, 0, 320, 240))]
+        );
+        let normal_layout = wm.layout_in_output(0, output, area);
+        assert_eq!(normal_layout, vec![(key(1), TileRect::new(0, 0, 320, 240))]);
+
+        // Showing scratchpad swaps the visible scene/layout/focus.
+        assert!(wm
+            .apply_command_in(
+                WmCommand::ToggleSpecial(special("scratchpad")),
+                output,
+                area
+            )
+            .changed());
+        assert_eq!(wm.visible_windows(), vec![key(2)]);
+        assert_eq!(wm.focused(), Some(key(2)));
+        assert!(wm.is_visible(key(2)) && !wm.is_visible(key(1)));
+        assert_eq!(wm.layout_in_output(0, output, area), normal_layout);
+
+        // Structural layout equality reflects active/membership changes.
+        let shown = wm.clone();
+        assert!(shown.layout_equal(&wm));
+        let mut hidden = wm.clone();
+        assert!(hidden
+            .apply_command_in(
+                WmCommand::ToggleSpecial(special("scratchpad")),
+                output,
+                area
+            )
+            .changed());
+        assert!(!shown.layout_equal(&hidden));
+        let mut renamed = shown.clone();
+        assert!(renamed
+            .apply_command_in(WmCommand::ToggleSpecial(special("qconsole")), output, area)
+            .changed());
+        assert!(!shown.layout_equal(&renamed));
+        assert_eq!(renamed.special_names().len(), 2);
+        assert_eq!(renamed.special_workspace_slot("scratchpad"), Some(10));
+        assert_eq!(renamed.special_workspace_slot("qconsole"), Some(11));
+        assert_eq!(renamed.special_name_for(11), Some("qconsole"));
+        assert_eq!(renamed.special_name_for(10), Some("scratchpad"));
+        assert_eq!(renamed.special_name_for(1), None);
+
+        // Switching directly between named specials is independent.
+        assert!(renamed
+            .apply_command_in(
+                WmCommand::ToggleSpecial(special("scratchpad")),
+                output,
+                area
+            )
+            .changed());
+        assert_eq!(renamed.active_special(), Some("scratchpad"));
+        assert_eq!(renamed.visible_windows(), vec![key(2)]);
+
+        // Focus cycling/swap operate on the displayed special workspace.
+        let mut two = Wm::new();
+        assert!(two.map_window_in(key(1), output, area));
+        assert!(two.map_window_in(key(2), output, area));
+        assert!(two
+            .apply_command_in(
+                WmCommand::MoveToSpecial {
+                    window: Some(key(1)),
+                    target: special("scratchpad"),
+                    follow: false,
+                },
+                output,
+                area,
+            )
+            .changed());
+        assert!(two
+            .apply_command_in(
+                WmCommand::MoveToSpecial {
+                    window: None,
+                    target: special("scratchpad"),
+                    follow: false,
+                },
+                output,
+                area,
+            )
+            .changed());
+        assert!(two
+            .apply_command_in(
+                WmCommand::ToggleSpecial(special("scratchpad")),
+                output,
+                area
+            )
+            .changed());
+        assert_eq!(two.visible_windows(), vec![key(1), key(2)]);
+        assert_eq!(two.focused(), Some(key(2)));
+        assert!(two.focus_prev());
+        assert_eq!(two.focused(), Some(key(1)));
+        assert!(two.swap_prev());
+        assert_eq!(two.visible_windows(), vec![key(2), key(1)]);
+        assert_eq!(two.focused(), Some(key(1)));
+        assert_eq!(
+            two.layout_in_output(WORKSPACE_COUNT, output, area),
+            vec![
+                (key(2), TileRect::new(0, 0, 160, 240)),
+                (key(1), TileRect::new(160, 0, 160, 240)),
+            ]
+        );
+
+        // Switching normal workspace clears the special overlay and does not
+        // disturb special membership.
+        assert!(two
+            .apply_command_in(WmCommand::SwitchWorkspace(1), output, area)
+            .changed());
+        assert_eq!(two.current_workspace(), 1);
+        assert_eq!(two.active_special(), None);
+        assert!(two.visible_windows().is_empty());
+        assert!(two
+            .apply_command_in(WmCommand::SwitchWorkspace(0), output, area)
+            .changed());
+        assert!(two.visible_windows().is_empty());
+        assert!(two
+            .apply_command_in(
+                WmCommand::ToggleSpecial(special("scratchpad")),
+                output,
+                area
+            )
+            .changed());
+        assert_eq!(two.visible_windows(), vec![key(2), key(1)]);
+        assert_eq!(two.focused(), Some(key(1)));
+    }
+
+    #[test]
+    fn special_workspace_names_bounds_cleanup_and_empty_auto_hide() {
+        assert_eq!(SpecialWorkspaceName::parse(""), None);
+        assert_eq!(SpecialWorkspaceName::parse("bad name"), None);
+        assert_eq!(SpecialWorkspaceName::parse("special:x"), None);
+        assert_eq!(SpecialWorkspaceName::parse("slash/name"), None);
+        assert_eq!(
+            SpecialWorkspaceName::parse(&"a".repeat(MAX_SPECIAL_NAME_BYTES + 1)),
+            None
+        );
+        assert_eq!(special("scratchpad").as_str(), "scratchpad");
+        assert_eq!(special("qconsole").as_str(), "qconsole");
+        assert_eq!(special("a_b-C9").as_str(), "a_b-C9");
+
+        let (output, area) = wm_area();
+        let mut wm = Wm::new();
+        assert!(wm.map_window_in(key(1), output, area));
+        let mut names = Vec::new();
+        for index in 0..MAX_SPECIAL_WORKSPACES {
+            let name = format!("s{index}");
+            names.push(name.clone());
+            assert!(wm
+                .apply_command_in(WmCommand::ToggleSpecial(special(&name)), output, area)
+                .changed());
+        }
+        assert_eq!(wm.special_names().len(), MAX_SPECIAL_WORKSPACES);
+        assert_eq!(
+            wm.workspace_slots(),
+            WORKSPACE_COUNT + MAX_SPECIAL_WORKSPACES
+        );
+        // A ninth distinct special is bounded and changes nothing.
+        assert_eq!(
+            wm.apply_command_in(WmCommand::ToggleSpecial(special("overflow")), output, area),
+            CommandOutcome::Unchanged
+        );
+        assert_eq!(
+            wm.apply_command_in(
+                WmCommand::MoveToSpecial {
+                    window: Some(key(1)),
+                    target: special("overflow"),
+                    follow: false,
+                },
+                output,
+                area,
+            ),
+            CommandOutcome::Unchanged
+        );
+        assert_eq!(wm.special_names().len(), MAX_SPECIAL_WORKSPACES);
+        assert_eq!(wm.workspace_of(key(1)), Some(0));
+        // Existing names still toggle normally at the limit.
+        let last = names.last().expect("last special name");
+        assert_eq!(wm.active_special(), Some(last.as_str()));
+        assert!(wm
+            .apply_command_in(WmCommand::ToggleSpecial(special(last)), output, area)
+            .changed());
+        assert_eq!(wm.active_special(), None);
+        assert!(wm
+            .apply_command_in(WmCommand::ToggleSpecial(special(last)), output, area)
+            .changed());
+        assert_eq!(wm.active_special(), Some(last.as_str()));
+
+        // Move into a fresh special, show it, then move the last window out
+        // silently: the active special auto-hides and the normal scene returns.
+        let mut wm = Wm::new();
+        assert!(wm.map_window_in(key(1), output, area));
+        assert!(wm.map_window_in(key(2), output, area));
+        assert!(wm
+            .apply_command_in(
+                WmCommand::MoveToSpecial {
+                    window: None,
+                    target: special("scratchpad"),
+                    follow: false,
+                },
+                output,
+                area,
+            )
+            .changed());
+        assert!(wm
+            .apply_command_in(
+                WmCommand::ToggleSpecial(special("scratchpad")),
+                output,
+                area
+            )
+            .changed());
+        assert_eq!(wm.focused(), Some(key(2)));
+        assert!(wm
+            .apply_command_in(
+                WmCommand::MoveToWorkspace {
+                    window: Some(key(2)),
+                    target: 1,
+                    follow: false,
+                },
+                output,
+                area,
+            )
+            .changed());
+        assert_eq!(wm.active_special(), None);
+        assert_eq!(wm.effective_workspace(), 0);
+        assert_eq!(wm.visible_windows(), vec![key(1)]);
+        assert_eq!(wm.workspace_of(key(2)), Some(1));
+        assert_eq!(wm.special_names().len(), 1);
+
+        // Closing the only window in an active special also hides it.
+        assert!(wm
+            .apply_command_in(
+                WmCommand::MoveToSpecial {
+                    window: None,
+                    target: special("qconsole"),
+                    follow: true,
+                },
+                output,
+                area,
+            )
+            .changed());
+        assert_eq!(wm.active_special(), Some("qconsole"));
+        assert_eq!(wm.focused(), Some(key(1)));
+        assert!(wm.remove_window_in(key(1), output, area));
+        assert_eq!(wm.active_special(), None);
+        assert_eq!(wm.effective_workspace(), 0);
+        assert!(wm.visible_windows().is_empty());
+        assert_eq!(wm.focused(), None);
+        assert_eq!(wm.workspace_of(key(1)), None);
+
+        // No focused window: implicit special move is a no-op.
+        let mut empty = Wm::new();
+        assert_eq!(
+            empty.apply_command_in(
+                WmCommand::MoveToSpecial {
+                    window: None,
+                    target: special("scratchpad"),
+                    follow: false,
+                },
+                output,
+                area,
+            ),
+            CommandOutcome::Unchanged
+        );
+        assert!(empty.special_names().is_empty());
     }
 }

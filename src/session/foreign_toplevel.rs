@@ -33,7 +33,7 @@ use smithay::reexports::wayland_server::{
 
 use super::window_identity::client_connection;
 use super::{SessionLockPhase, SessionState};
-use crate::core::wm::{WmCommand, WORKSPACE_COUNT};
+use crate::core::wm::WmCommand;
 use crate::core::{ConnectionId, SurfaceKey, MAX_LAYERS, MAX_SURFACE_DIM};
 
 pub(super) const FOREIGN_TOPLEVEL_MANAGER_VERSION: u32 = 3;
@@ -278,7 +278,7 @@ impl SessionState {
                 .client_outputs(&client)
                 .find(|output| output.is_alive());
             let locked = self.foreign_toplevel_locked();
-            for workspace in 0..WORKSPACE_COUNT {
+            for workspace in 0..self.wm.workspace_slots() {
                 let order = self.wm.workspace_windows(workspace);
                 for &key in order {
                     let (app_id, title) = self.window_labels(key);

@@ -14,9 +14,10 @@ use std::time::Duration;
 
 use common::{
     expected_empty_output, expected_solid_scene, expected_solid_scene_sized, parse_usable_area,
-    parse_wm_layout, wait_until, FixtureLayer, LayerFixtureClient, SessionProc, SolidLayer,
-    SolidPipelinedClient, WmFixtureClient, WmLayoutEntry,
+    parse_wm_layout, wait_until, FixtureLayer, LayerFixtureClient, LockFixtureClient, SessionProc,
+    SolidLayer, SolidPipelinedClient, WmFixtureClient, WmLayoutEntry,
 };
+use pikes::core::control::JsonValue;
 use rustix::process::Signal;
 
 const T: Duration = Duration::from_secs(10);
@@ -33,6 +34,7 @@ const COL_A: [u8; 4] = [0x10, 0x20, 0x30, 0xFF];
 const COL_B: [u8; 4] = [0x40, 0x50, 0x60, 0xFF];
 const COL_C: [u8; 4] = [0x70, 0x80, 0x90, 0xFF];
 const COL_D: [u8; 4] = [0xA0, 0xB0, 0xC0, 0xFF];
+const LOCK_COL: [u8; 4] = [0x12, 0x34, 0x56, 0xFF];
 
 fn ctl_ok(sess: &SessionProc, command: &str) -> String {
     let response = sess.ctl(command);
@@ -4732,4 +4734,347 @@ fn output_geometry_validation_resize_plan_and_layer_scaling_are_bounded() {
         registry.usable_area(500, 300).unwrap(),
         LayerRect::new(0, 40, 500, 260)
     );
+}
+
+fn window_id_for_key(sess: &SessionProc, key: &str) -> u64 {
+    let state = sess.ctl("omarchy-state");
+    for line in state.lines() {
+        let Some(rest) = line.strip_prefix("window_meta=") else {
+            continue;
+        };
+        let fields: Vec<&str> = rest.split(',').collect();
+        if fields.len() == 4 && fields[0] == key {
+            return fields[1].parse().expect("window_meta id");
+        }
+    }
+    panic!("window_meta missing for {key}: {state:?}");
+}
+
+fn inspect_workspace(sess: &SessionProc) -> JsonValue {
+    sess.control_json("{\"op\":\"inspect\",\"target\":\"workspace\"}")
+}
+
+fn json_u64(value: &JsonValue, name: &str) -> u64 {
+    value
+        .field(name)
+        .and_then(JsonValue::as_u64)
+        .unwrap_or_else(|| panic!("missing u64 field {name}: {value:?}"))
+}
+
+fn json_bool(value: &JsonValue, name: &str) -> bool {
+    value
+        .field(name)
+        .and_then(JsonValue::as_bool)
+        .unwrap_or_else(|| panic!("missing bool field {name}: {value:?}"))
+}
+
+fn json_str<'a>(value: &'a JsonValue, name: &str) -> &'a str {
+    value
+        .field(name)
+        .and_then(JsonValue::as_str)
+        .unwrap_or_else(|| panic!("missing str field {name}: {value:?}"))
+}
+
+fn json_array<'a>(value: &'a JsonValue, name: &str) -> &'a [JsonValue] {
+    value
+        .field(name)
+        .and_then(JsonValue::as_array)
+        .unwrap_or_else(|| panic!("missing array field {name}: {value:?}"))
+}
+
+#[test]
+fn wm_special_workspace_scratchpad_toggle_move_visibility_recovery_and_lock() {
+    let sess = SessionProc::launch_wm(1000, 3000, None);
+    sess.wait_epoch_running(1, T);
+    assert_eq!(sess.status()["wm_special_active"], "-");
+    assert_eq!(sess.status()["wm_special_count"], "0");
+
+    let mut a = WmFixtureClient::connect(&sess.socket_path, true).expect("connect a");
+    a.commit_solid(COL_A, 320, 240, T).expect("a commit");
+    let mut b = WmFixtureClient::connect(&sess.socket_path, true).expect("connect b");
+    b.commit_solid(COL_B, 320, 240, T).expect("b commit");
+    let (_, layout) = wait_layout(
+        &sess,
+        |l| {
+            l.len() == 2
+                && l.iter().all(|entry| entry.visible && entry.workspace == 1)
+                && l.iter()
+                    .all(|entry| entry.tile_w == 160 && entry.tile_h == 240)
+        },
+        "two normal workspace tiles",
+    );
+    let key_a = layout[0].key();
+    let key_b = layout[1].key();
+    assert_eq!(sess.status()["wm_focus"], key_b);
+    let id_b = window_id_for_key(&sess, &key_b);
+    let expected_ab = expected_solid_scene(&[
+        SolidLayer {
+            x: 0,
+            y: 0,
+            tile_w: 160,
+            tile_h: 240,
+            src_w: 320,
+            src_h: 240,
+            color: COL_A,
+        },
+        SolidLayer {
+            x: 160,
+            y: 0,
+            tile_w: 160,
+            tile_h: 240,
+            src_w: 320,
+            src_h: 240,
+            color: COL_B,
+        },
+    ]);
+    wait_output(&sess, &expected_ab, "two tiled solid windows");
+
+    // Move the focused window B to special:scratchpad silently (nofollow):
+    // B hides, A fills the normal workspace and keeps focus.
+    assert!(ctl_ok(
+        &sess,
+        &format!("omarchy-move-window {id_b} special:scratchpad nofollow")
+    )
+    .starts_with("ok wm-move-window"));
+    let (status, _layout) = wait_layout(
+        &sess,
+        |l| {
+            l.len() == 2
+                && l.iter()
+                    .any(|entry| entry.workspace == 1 && entry.visible && entry.tile_w == 320)
+                && l.iter()
+                    .any(|entry| entry.workspace == 11 && !entry.visible && entry.tile_w == 320)
+        },
+        "B moved to hidden scratchpad, A fills workspace",
+    );
+    assert_eq!(status["wm_special_active"], "-");
+    assert_eq!(status["wm_special_count"], "1");
+    assert_eq!(status["wm_focus"], key_a);
+    assert_eq!(status["workspace"], "1");
+    assert_eq!(status["wm_visible"], "1");
+    wait_output(
+        &sess,
+        &solid_full(COL_A, 320, 240),
+        "hidden scratchpad window leaves only A",
+    );
+    let workspace = inspect_workspace(&sess);
+    assert_eq!(json_u64(&workspace, "workspace"), 1);
+    assert_eq!(json_u64(&workspace, "workspace_count"), 10);
+    assert_eq!(json_str(&workspace, "focus"), key_a);
+    let workspaces = json_array(&workspace, "workspaces");
+    let normal1 = workspaces
+        .iter()
+        .find(|w| json_u64(w, "id") == 1)
+        .expect("workspace 1 entry");
+    assert!(json_bool(normal1, "active"));
+    assert_eq!(json_u64(normal1, "window_count"), 1);
+    assert_eq!(json_u64(normal1, "visible_count"), 1);
+    let special11 = workspaces
+        .iter()
+        .find(|w| json_u64(w, "id") == 11)
+        .expect("special workspace 11 entry");
+    assert!(!json_bool(special11, "active"));
+    assert_eq!(json_u64(special11, "window_count"), 1);
+    assert_eq!(json_u64(special11, "visible_count"), 0);
+    let windows = json_array(&workspace, "windows");
+    let win_a_view = windows
+        .iter()
+        .find(|w| json_str(w, "key") == key_a)
+        .expect("A in inspect workspace");
+    assert!(json_bool(win_a_view, "visible"));
+    assert_eq!(json_u64(win_a_view, "workspace"), 1);
+    let win_b_view = windows
+        .iter()
+        .find(|w| json_str(w, "key") == key_b)
+        .expect("B in inspect workspace");
+    assert!(!json_bool(win_b_view, "visible"));
+    assert_eq!(json_u64(win_b_view, "workspace"), 11);
+
+    // Toggle scratchpad on: B overlays the normal workspace with exact pixels
+    // and focus, while A is hidden.
+    assert!(ctl_ok(&sess, "omarchy-toggle-special scratchpad")
+        .starts_with("ok wm-toggle-special scratchpad"));
+    let (status, _layout) = wait_layout(
+        &sess,
+        |l| {
+            l.iter().any(|entry| entry.workspace == 1 && !entry.visible)
+                && l.iter()
+                    .any(|entry| entry.workspace == 11 && entry.visible && entry.focused)
+        },
+        "scratchpad shown over normal workspace",
+    );
+    assert_eq!(status["wm_special_active"], "scratchpad");
+    assert_eq!(status["wm_focus"], key_b);
+    assert_eq!(status["workspace"], "1");
+    assert_eq!(status["wm_visible"], "1");
+    wait_output(
+        &sess,
+        &solid_full(COL_B, 320, 240),
+        "scratchpad B presented over hidden A",
+    );
+    let workspace = inspect_workspace(&sess);
+    assert_eq!(json_u64(&workspace, "workspace"), 11);
+    assert_eq!(json_u64(&workspace, "workspace_count"), 10);
+    assert_eq!(json_str(&workspace, "focus"), key_b);
+    let workspaces = json_array(&workspace, "workspaces");
+    let normal1 = workspaces
+        .iter()
+        .find(|w| json_u64(w, "id") == 1)
+        .expect("workspace 1 entry");
+    assert!(!json_bool(normal1, "active"));
+    assert_eq!(json_u64(normal1, "visible_count"), 0);
+    let special11 = workspaces
+        .iter()
+        .find(|w| json_u64(w, "id") == 11)
+        .expect("special workspace 11 entry");
+    assert!(json_bool(special11, "active"));
+    assert_eq!(json_u64(special11, "visible_count"), 1);
+    let windows = json_array(&workspace, "windows");
+    assert!(!json_bool(
+        windows
+            .iter()
+            .find(|w| json_str(w, "key") == key_a)
+            .expect("A view"),
+        "visible"
+    ));
+    assert!(json_bool(
+        windows
+            .iter()
+            .find(|w| json_str(w, "key") == key_b)
+            .expect("B view"),
+        "visible"
+    ));
+
+    // A second named special workspace is independent and switches the
+    // overlay; an empty qconsole shows the background.
+    assert!(ctl_ok(&sess, "omarchy-toggle-special qconsole")
+        .starts_with("ok wm-toggle-special qconsole"));
+    wait_layout(
+        &sess,
+        |l| l.iter().filter(|entry| entry.visible).count() == 0,
+        "empty qconsole overlay hides scratchpad",
+    );
+    assert_eq!(sess.status()["wm_special_active"], "qconsole");
+    assert_eq!(sess.status()["wm_special_count"], "2");
+    wait_output(
+        &sess,
+        &expected_empty_output(),
+        "empty qconsole overlay shows background",
+    );
+    // Toggling qconsole off hides the overlay and shows the normal workspace.
+    assert!(ctl_ok(&sess, "omarchy-toggle-special qconsole")
+        .starts_with("ok wm-toggle-special qconsole"));
+    assert_eq!(sess.status()["wm_special_active"], "-");
+    wait_output(
+        &sess,
+        &solid_full(COL_A, 320, 240),
+        "toggling qconsole off restores normal workspace",
+    );
+    // Show scratchpad, switch directly to qconsole overlay, then back.
+    assert!(ctl_ok(&sess, "omarchy-toggle-special scratchpad")
+        .starts_with("ok wm-toggle-special scratchpad"));
+    wait_output(
+        &sess,
+        &solid_full(COL_B, 320, 240),
+        "scratchpad re-shown with B",
+    );
+    assert!(ctl_ok(&sess, "omarchy-toggle-special qconsole")
+        .starts_with("ok wm-toggle-special qconsole"));
+    assert_eq!(sess.status()["wm_special_active"], "qconsole");
+    wait_output(
+        &sess,
+        &expected_empty_output(),
+        "qconsole switches overlay from scratchpad",
+    );
+    assert!(ctl_ok(&sess, "omarchy-toggle-special scratchpad")
+        .starts_with("ok wm-toggle-special scratchpad"));
+    assert_eq!(sess.status()["wm_special_active"], "scratchpad");
+    wait_output(
+        &sess,
+        &solid_full(COL_B, 320, 240),
+        "scratchpad switched back over qconsole",
+    );
+
+    // Worker SIGKILL preserves special state, scene pixels, connection and
+    // client progress over the original connection.
+    let epoch = sess.epoch();
+    sess.kill_worker(Signal::KILL);
+    sess.wait_epoch_running(epoch + 1, T);
+    sess.wait_status(
+        |s| {
+            s.get("wm_special_active")
+                .is_some_and(|v| v == "scratchpad")
+        },
+        T,
+        "special state preserved across worker kill",
+    );
+    wait_output(
+        &sess,
+        &solid_full(COL_B, 320, 240),
+        "recovered worker restores scratchpad frame",
+    );
+    b.commit_solid(COL_C, 320, 240, T)
+        .expect("client B commit after recovery");
+    wait_output(
+        &sess,
+        &solid_full(COL_C, 320, 240),
+        "recovered scratchpad client frame C",
+    );
+    let recovered = sess.status();
+    assert_eq!(recovered["wm_special_active"], "scratchpad");
+    assert_eq!(recovered["wm_special_count"], "2");
+    assert_eq!(recovered["wm_focus"], key_b);
+
+    // Lock isolation: lock output replaces the scene; special commands are
+    // rejected while locked; unlock restores scratchpad frame and state.
+    let mut lock =
+        LockFixtureClient::connect(&sess.lock_socket_path, true).expect("lock fixture client");
+    lock.lock_and_commit(LOCK_COL, 320, 240, T)
+        .expect("lock and commit");
+    lock.wait_locked(T).expect("locked event");
+    sess.wait_status(
+        |s| s.get("lock_phase").is_some_and(|v| v == "locked"),
+        T,
+        "session locked",
+    );
+    sess.wait_output_raw(1, &solid_full(LOCK_COL, 320, 240), T, "lock frame");
+    assert_eq!(
+        sess.ctl("omarchy-toggle-special scratchpad").trim(),
+        "err locked"
+    );
+    assert_eq!(
+        sess.ctl(&format!("omarchy-move-window {id_b} 1 nofollow"))
+            .trim(),
+        "err locked"
+    );
+    assert_eq!(sess.status()["wm_special_active"], "scratchpad");
+    assert_eq!(sess.status()["wm_special_count"], "2");
+    lock.unlock_and_destroy().expect("unlock");
+    sess.wait_status(
+        |s| s.get("lock_phase").is_some_and(|v| v == "unlocked"),
+        T,
+        "session unlocked",
+    );
+    wait_output(
+        &sess,
+        &solid_full(COL_C, 320, 240),
+        "unlock restores scratchpad frame C",
+    );
+    assert_eq!(sess.status()["wm_special_active"], "scratchpad");
+
+    // Toggle scratchpad off: normal workspace A is restored with exact pixels.
+    assert!(ctl_ok(&sess, "omarchy-toggle-special scratchpad").starts_with("ok"));
+    wait_layout(
+        &sess,
+        |l| l.iter().any(|entry| entry.workspace == 1 && entry.visible),
+        "normal workspace restored after hiding scratchpad",
+    );
+    wait_output(
+        &sess,
+        &solid_full(COL_A, 320, 240),
+        "A restored after scratchpad hidden",
+    );
+    assert_eq!(sess.status()["wm_special_active"], "-");
+    assert_eq!(sess.status()["wm_special_count"], "2");
+    assert_eq!(sess.status()["wm_focus"], key_a);
 }

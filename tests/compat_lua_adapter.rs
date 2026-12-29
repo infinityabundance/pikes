@@ -258,6 +258,88 @@ fn native_move_follow_payloads_map_to_distinct_wire_tokens() {
         NativeAction::SwitchWorkspacePrevious.wire_token(),
         "previous_workspace"
     );
+}
+
+#[test]
+fn native_special_workspace_payloads_translate_the_four_pinned_records() {
+    for (payload, wire) in [
+        ("toggle_special:scratchpad", "toggle_special:scratchpad"),
+        (
+            "move_focused_to_special:scratchpad",
+            "move_special:scratchpad",
+        ),
+        ("toggle_special:qconsole", "toggle_special:qconsole"),
+        ("move_focused_to_special:qconsole", "move_special:qconsole"),
+        (
+            "move_focused_to_special_follow:qconsole",
+            "move_special_follow:qconsole",
+        ),
+    ] {
+        let action = NativeAction::from_shim_payload(payload)
+            .unwrap_or_else(|| panic!("valid special payload {payload:?}"));
+        assert_eq!(action.wire_token(), wire);
+    }
+    for rejected in [
+        "toggle_special:",
+        "toggle_special:bad name",
+        "toggle_special:special:scratchpad",
+        "toggle_special:slash/name",
+        "move_focused_to_special:",
+        "move_focused_to_special:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    ] {
+        assert_eq!(
+            NativeAction::from_shim_payload(rejected),
+            None,
+            "payload {rejected:?}"
+        );
+    }
+    assert_eq!(
+        NativeAction::from_shim_payload("move_focused_to_special_follow:a-b_c")
+            .unwrap()
+            .wire_token(),
+        "move_special_follow:a-b_c"
+    );
+
+    let text = shim_text(&[
+        "bind\tSUPER + S\tToggle scratchpad\tnative\ttoggle_special:scratchpad\tdescription",
+        "bind\tSUPER + ALT + S\tMove window to scratchpad\tnative\tmove_focused_to_special:scratchpad\tdescription",
+        "bind\tSUPER + code:49\tToggle Quake console\tnative\ttoggle_special:qconsole\tdescription",
+        "bind\tSUPER + SHIFT + code:49\tMove window to Quake console\tnative\tmove_focused_to_special:qconsole\tdescription",
+    ]);
+    let report = parse_shim_output(&text).expect("parse special shim");
+    let translation = translate(&report, "t1").expect("translate special binds");
+    assert_eq!(translation.raw_binds, 4);
+    assert_eq!(translation.bindings.len(), 4);
+    assert_eq!(translation.native_count, 4);
+    assert_eq!(translation.alias_count, 0);
+    assert_eq!(translation.global_count, 0);
+    assert_eq!(translation.skipped_total, 0);
+    assert!(matches!(
+        translation.bindings[0].action,
+        WireAction::Native(NativeAction::ToggleSpecial(_))
+    ));
+    assert!(matches!(
+        translation.bindings[1].action,
+        WireAction::Native(NativeAction::MoveFocusedToSpecial(_))
+    ));
+    assert!(matches!(
+        translation.bindings[2].action,
+        WireAction::Native(NativeAction::ToggleSpecial(_))
+    ));
+    assert!(matches!(
+        translation.bindings[3].action,
+        WireAction::Native(NativeAction::MoveFocusedToSpecial(_))
+    ));
+    let (mods, key) = parse_chord("SUPER + S").unwrap();
+    let (alt_mods, alt_key) = parse_chord("SUPER + ALT + S").unwrap();
+    let (q_mods, q_key) = parse_chord("SUPER + code:49").unwrap();
+    let (sq_mods, sq_key) = parse_chord("SUPER + SHIFT + code:49").unwrap();
+    assert_eq!(
+        encode_install(7, &translation),
+        format!(
+            "install 7 4\nrec {mods} {key} native toggle_special:scratchpad\nrec {alt_mods} {alt_key} native move_special:scratchpad\nrec {q_mods} {q_key} native toggle_special:qconsole\nrec {sq_mods} {sq_key} native move_special:qconsole\nend 7\n"
+        )
+    );
     assert_eq!(NativeAction::from_shim_payload("workspace_rel:0"), None);
     assert_eq!(NativeAction::from_shim_payload("workspace_rel:10"), None);
     assert_eq!(NativeAction::from_shim_payload("workspace_rel:+1"), None);

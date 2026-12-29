@@ -45,6 +45,8 @@ const KEY_T: u32 = 20;
 const KEY_Y: u32 = 21;
 const KEY_1: u32 = 2;
 const KEY_2: u32 = 3;
+const KEY_S: u32 = 31;
+const KEY_CODE49: u32 = 41;
 const KEY_TAB: u32 = 15;
 const KEY_J: u32 = 36;
 const KEY_LEFT: u32 = 105;
@@ -53,6 +55,7 @@ const MOD_SHIFT: u32 = 1;
 const MOD_ALT: u32 = 8;
 const MOD_SUPER: u32 = 64;
 const MOD_SUPER_SHIFT: u32 = MOD_SUPER | MOD_SHIFT;
+const MOD_SUPER_ALT: u32 = MOD_SUPER | MOD_ALT;
 const MOD_SUPER_CTRL: u32 = MOD_SUPER | 4;
 
 const LOCK_COL: [u8; 4] = [0x12, 0x34, 0x56, 0xFF];
@@ -704,7 +707,7 @@ fn external_real_lua_adapter_and_native_bindings_vertical_slice() {
     let initial = wait_adapter_ready(
         &sess,
         &mut adapter,
-        (1, 190, 51, 88, 51),
+        (1, 194, 55, 88, 51),
         "initial Omarchy config",
     );
     sample(&mut fd_max, &mut rss_min, &mut rss_max);
@@ -718,7 +721,7 @@ fn external_real_lua_adapter_and_native_bindings_vertical_slice() {
         "raw_binds=252 bind_calls=252",
         "252 bind calls recorded",
     );
-    wait_log_contains(&adapter_log, "event install_ok reload=0 gen=1 records=190 native=51 aliases=88 skipped=62 duplicate_shadows=0 globals=51", "initial install summary");
+    wait_log_contains(&adapter_log, "event install_ok reload=0 gen=1 records=194 native=55 aliases=88 skipped=58 duplicate_shadows=0 globals=51", "initial install summary");
     wait_log_contains(
         &adapter_log,
         "keys_unsupported:8",
@@ -726,7 +729,7 @@ fn external_real_lua_adapter_and_native_bindings_vertical_slice() {
     );
     wait_log_contains(
         &adapter_log,
-        "event install_skipped total=62 reasons=callback_expression:8,callback_lua:7,dispatch:30,focus_monitor:2,keys_unsupported:8,window_move:5,window_move_workspace:2",
+        "event install_skipped total=58 reasons=callback_expression:8,callback_lua:7,dispatch:28,focus_monitor:2,keys_unsupported:8,window_move:5",
         "explicit skipped diagnostics",
     );
     assert!(!adapter.log_text().contains("option_unsupported"));
@@ -1059,6 +1062,217 @@ fn external_real_lua_adapter_and_native_bindings_vertical_slice() {
         .find(|e| e.focused)
         .map(WmLayoutEntry::key);
     assert_eq!(restored_focus, Some(second_key.clone()));
+
+    // --- Pinned Omarchy scratchpad special workspace bindings (real foot) ---
+    let special_queued = restored_status["adapter_dispatch_queued"].clone();
+    // SUPER+ALT+S moves the focused foot window to special:scratchpad with
+    // follow=false: it hides, keeps special layout geometry, and the other
+    // foot window fills the normal workspace with focus.
+    shortcut(&sess, MOD_SUPER_ALT, KEY_S);
+    let (hidden_special, hidden_layout) = wait_wm(
+        &sess,
+        |l| {
+            visible_keys(l) == vec![first_key.clone()]
+                && all_keys_for_workspace(l, 11) == vec![second_key.clone()]
+                && l.iter().any(|e| {
+                    e.key() == first_key
+                        && e.visible
+                        && e.x == 12
+                        && e.y == 12
+                        && e.tile_w == OUTPUT_WIDTH - 24
+                        && e.tile_h == OUTPUT_HEIGHT - 24
+                })
+                && l.iter().any(|e| {
+                    e.key() == second_key
+                        && e.workspace == 11
+                        && !e.visible
+                        && e.tile_w == OUTPUT_WIDTH - 24
+                        && e.tile_h == OUTPUT_HEIGHT - 24
+                })
+        },
+        "pinned SUPER+ALT+S moves foot to hidden scratchpad",
+    );
+    assert_eq!(hidden_special["wm_special_active"], "-");
+    assert_eq!(hidden_special["wm_special_count"], "1");
+    assert_eq!(hidden_special["workspace"], "1");
+    assert_eq!(hidden_special["wm_visible"], "1");
+    assert_eq!(hidden_special["wm_focus"], first_key);
+    assert_eq!(hidden_special["adapter_dispatch_queued"], special_queued);
+    assert_eq!(
+        log_count(&adapter_log, "event dispatch"),
+        dispatch_log_before
+    );
+    assert_eq!(
+        hidden_layout
+            .iter()
+            .find(|e| e.focused)
+            .map(WmLayoutEntry::key),
+        Some(first_key.clone())
+    );
+    // SUPER+S toggles scratchpad on: the moved foot window fills the overlay
+    // with exact tile geometry and focus; normal workspace entries hide.
+    shortcut(&sess, MOD_SUPER, KEY_S);
+    let (shown_special, shown_layout) = wait_wm(
+        &sess,
+        |l| {
+            visible_keys(l) == vec![second_key.clone()]
+                && all_keys_for_workspace(l, 11) == vec![second_key.clone()]
+                && all_keys_for_workspace(l, 1) == vec![first_key.clone()]
+                && l.iter().any(|e| {
+                    e.key() == second_key
+                        && e.workspace == 11
+                        && e.visible
+                        && e.focused
+                        && e.x == 12
+                        && e.y == 12
+                        && e.tile_w == OUTPUT_WIDTH - 24
+                        && e.tile_h == OUTPUT_HEIGHT - 24
+                })
+                && l.iter()
+                    .any(|e| e.key() == first_key && e.workspace == 1 && !e.visible)
+        },
+        "pinned SUPER+S shows scratchpad foot window",
+    );
+    assert_eq!(shown_special["wm_special_active"], "scratchpad");
+    assert_eq!(shown_special["wm_special_count"], "1");
+    assert_eq!(shown_special["wm_visible"], "1");
+    assert_eq!(shown_special["wm_focus"], second_key);
+    assert_eq!(shown_special["workspace"], "1");
+    assert_eq!(shown_special["adapter_dispatch_queued"], special_queued);
+    assert_eq!(
+        shown_layout
+            .iter()
+            .find(|e| e.focused && e.visible)
+            .map(WmLayoutEntry::key),
+        Some(second_key.clone())
+    );
+    // Toggle off restores the normal workspace and its remembered focus.
+    shortcut(&sess, MOD_SUPER, KEY_S);
+    wait_wm(
+        &sess,
+        |l| {
+            visible_keys(l) == vec![first_key.clone()]
+                && all_keys_for_workspace(l, 11) == vec![second_key.clone()]
+        },
+        "pinned SUPER+S hides scratchpad and restores normal workspace",
+    );
+    wait_status(
+        &sess,
+        |s| {
+            s.get("wm_special_active") == Some(&"-".to_string())
+                && s.get("wm_focus") == Some(&first_key)
+                && s.get("wm_visible") == Some(&"1".to_string())
+        },
+        "scratchpad hidden state",
+    );
+    // Toggle on again and kill the presentation worker: the active special
+    // overlay, geometry, connection and foot progress survive recovery.
+    shortcut(&sess, MOD_SUPER, KEY_S);
+    wait_status(
+        &sess,
+        |s| {
+            s.get("wm_special_active") == Some(&"scratchpad".to_string())
+                && s.get("wm_focus") == Some(&second_key)
+        },
+        "scratchpad shown before worker kill",
+    );
+    let special_pre = wait_quiet(&sess, "pre-special-kill quiet");
+    let special_epoch: u64 = special_pre["epoch"].parse().expect("epoch");
+    let special_connections = special_pre["active_connection_ids"].clone();
+    let special_accepted = special_pre["accepted_connections"].clone();
+    sess.kill_worker(Signal::KILL);
+    let special_recovered = wait_status(
+        &sess,
+        |s| {
+            s.get("phase").is_some_and(|v| v == "running")
+                && s.get("epoch")
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .is_some_and(|v| v > special_epoch)
+                && s.get("restoring").is_some_and(|v| v == "0")
+                && s.get("in_flight").is_some_and(|v| v == "0")
+                && s.get("wm_special_active") == Some(&"scratchpad".to_string())
+        },
+        "worker recovery preserves active scratchpad",
+    );
+    assert_eq!(
+        special_recovered["active_connection_ids"],
+        special_connections
+    );
+    assert_eq!(special_recovered["accepted_connections"], special_accepted);
+    assert_eq!(special_recovered["bindings_records"], "194");
+    assert_eq!(special_recovered["wm_special_count"], "1");
+    assert_eq!(special_recovered["wm_focus"], second_key);
+    let recovered_layout = parse_wm_layout(&special_recovered).unwrap();
+    assert_eq!(visible_keys(&recovered_layout), vec![second_key.clone()]);
+    assert!(recovered_layout.iter().any(|e| {
+        e.key() == second_key
+            && e.workspace == 11
+            && e.visible
+            && e.focused
+            && e.x == 12
+            && e.y == 12
+            && e.tile_w == OUTPUT_WIDTH - 24
+            && e.tile_h == OUTPUT_HEIGHT - 24
+    }));
+    assert!(recovered_layout
+        .iter()
+        .any(|e| e.key() == first_key && e.workspace == 1 && !e.visible));
+    type_line(&sess, &[KEY_A, KEY_B, KEY_G]);
+    wait_proof_count(
+        &fx.proof,
+        "LINE:abg",
+        1,
+        "typing into recovered scratchpad foot",
+    );
+    // Pinned move-to-workspace-1 binding returns the foot window from the
+    // active special to the normal workspace and leaves the special hidden.
+    shortcut(&sess, MOD_SUPER_SHIFT, KEY_1);
+    let (home_status, home_layout) = wait_wm(
+        &sess,
+        |l| {
+            visible_keys(l) == vec![first_key.clone(), second_key.clone()]
+                && all_keys_for_workspace(l, 11).is_empty()
+                && all_keys_for_workspace(l, 1) == vec![first_key.clone(), second_key.clone()]
+                && l.iter().all(|e| e.tile_w == 141 && e.tile_h == 216)
+        },
+        "pinned SUPER+SHIFT+1 returns scratchpad foot to workspace 1",
+    );
+    assert_eq!(home_status["workspace"], "1");
+    assert_eq!(home_status["wm_special_active"], "-");
+    assert_eq!(home_status["wm_special_count"], "1");
+    assert_eq!(home_status["wm_focus"], second_key);
+    assert_eq!(home_status["adapter_dispatch_queued"], special_queued);
+    assert_eq!(
+        home_layout
+            .iter()
+            .find(|e| e.focused)
+            .map(WmLayoutEntry::key),
+        Some(second_key.clone())
+    );
+    // Pinned SUPER+code:49 toggles the separate empty qconsole overlay and
+    // back, hiding/restoring the normal workspace without losing focus.
+    shortcut(&sess, MOD_SUPER, KEY_CODE49);
+    wait_status(
+        &sess,
+        |s| {
+            s.get("wm_special_active") == Some(&"qconsole".to_string())
+                && s.get("wm_special_count") == Some(&"2".to_string())
+                && s.get("wm_visible") == Some(&"0".to_string())
+        },
+        "pinned SUPER+code:49 shows qconsole overlay",
+    );
+    shortcut(&sess, MOD_SUPER, KEY_CODE49);
+    wait_status(
+        &sess,
+        |s| {
+            s.get("wm_special_active") == Some(&"-".to_string())
+                && s.get("wm_special_count") == Some(&"2".to_string())
+                && s.get("wm_visible") == Some(&"2".to_string())
+                && s.get("wm_focus") == Some(&second_key)
+        },
+        "pinned SUPER+code:49 hides qconsole overlay",
+    );
+    let scratchpad_evidence = "pinned_super_s_scratchpad=yes,super_alt_s_move_follow_false=yes,super_s_restore=yes,special_kill_recovery=yes,super_shift_1_return=yes,pinned_code49_qconsole=yes";
     let connections_before_kill = sess.status()["active_connection_ids"].clone();
     let accepted_before_kill = sess.status()["accepted_connections"].clone();
     let dispatch_log_before_kill = log_count(&adapter_log, "event dispatch");
@@ -1091,7 +1305,7 @@ fn external_real_lua_adapter_and_native_bindings_vertical_slice() {
     );
     assert_eq!(idle_recovered["wm_windows"], "2");
     assert_eq!(idle_recovered["bindings_generation"], "1");
-    assert_eq!(idle_recovered["bindings_records"], "190");
+    assert_eq!(idle_recovered["bindings_records"], "194");
     assert_eq!(idle_recovered["adapter_connected"], "1");
     assert_eq!(idle_recovered["adapter_installs_ok"], "1");
     assert_eq!(
@@ -1170,7 +1384,7 @@ fn external_real_lua_adapter_and_native_bindings_vertical_slice() {
     );
     assert_eq!(active_recovered["wm_windows"], "2");
     assert_eq!(active_recovered["bindings_generation"], "1");
-    assert_eq!(active_recovered["bindings_records"], "190");
+    assert_eq!(active_recovered["bindings_records"], "194");
     assert_eq!(active_recovered["adapter_connected"], "1");
     assert_eq!(
         log_count(&adapter_log, "event dispatch"),
@@ -1239,7 +1453,7 @@ fn external_real_lua_adapter_and_native_bindings_vertical_slice() {
     assert_eq!(locked_after["adapter_dispatch_queued"], queued_locked);
     assert_eq!(locked_after["wm_windows"], "2");
     assert_eq!(locked_after["workspace"], "1");
-    assert_eq!(locked_after["bindings_records"], "190");
+    assert_eq!(locked_after["bindings_records"], "194");
     let lock_dispatch_before = log_count(&adapter_log, "event dispatch");
     assert_eq!(lock_dispatch_before, dispatch_log_before_kill);
     lock.unlock_and_destroy().expect("unlock");
@@ -1264,7 +1478,7 @@ fn external_real_lua_adapter_and_native_bindings_vertical_slice() {
         |s| s.get("wm_focus") == Some(&first_key),
         "configured focus after unlock",
     );
-    assert_eq!(unlocked_focus["bindings_records"], "190");
+    assert_eq!(unlocked_focus["bindings_records"], "194");
     shortcut(&sess, MOD_SUPER, KEY_RIGHT);
     wait_status(
         &sess,
@@ -1282,7 +1496,7 @@ fn external_real_lua_adapter_and_native_bindings_vertical_slice() {
         |s| {
             s.get("adapter_connected") == Some(&"0".to_string())
                 && s.get("bindings_installed") == Some(&"1".to_string())
-                && s.get("bindings_records") == Some(&"190".to_string())
+                && s.get("bindings_records") == Some(&"194".to_string())
                 && s.get("wm_windows") == Some(&"2".to_string())
         },
         "adapter disconnected while bindings remain",
@@ -1337,14 +1551,14 @@ fn external_real_lua_adapter_and_native_bindings_vertical_slice() {
     let restarted = wait_adapter_ready(
         &sess,
         &mut adapter2,
-        (2, 190, 51, 88, 51),
+        (2, 194, 55, 88, 51),
         "restarted adapter",
     );
     assert_eq!(restarted["adapter_installs_ok"], "2");
-    assert_eq!(restarted["bindings_records"], "190");
+    assert_eq!(restarted["bindings_records"], "194");
     wait_log_contains(
         &adapter2_log,
-        "event install_ok reload=0 gen=2 records=190 native=51 aliases=88 skipped=62 duplicate_shadows=0 globals=51",
+        "event install_ok reload=0 gen=2 records=194 native=55 aliases=88 skipped=58 duplicate_shadows=0 globals=51",
         "restart install gen=2",
     );
     let queued_before_term3 = restarted["adapter_dispatch_queued"].clone();
@@ -1535,13 +1749,13 @@ fn external_real_lua_adapter_and_native_bindings_vertical_slice() {
         fs::read(format!("{PINNED_CONFIG}/hyprland.lua")).unwrap()
     );
     adapter2.send_line("reload");
-    wait_log_contains(&adapter2_log, "event install_ok reload=1 gen=5 records=190 native=51 aliases=88 skipped=62 duplicate_shadows=0 globals=51", "restored pinned config install");
+    wait_log_contains(&adapter2_log, "event install_ok reload=1 gen=5 records=194 native=55 aliases=88 skipped=58 duplicate_shadows=0 globals=51", "restored pinned config install");
     let restored = wait_status(
         &sess,
         |s| {
             s.get("bindings_generation") == Some(&"5".to_string())
-                && s.get("bindings_records") == Some(&"190".to_string())
-                && s.get("bindings_native") == Some(&"51".to_string())
+                && s.get("bindings_records") == Some(&"194".to_string())
+                && s.get("bindings_native") == Some(&"55".to_string())
                 && s.get("bindings_aliases") == Some(&"88".to_string())
                 && s.get("bindings_globals") == Some(&"51".to_string())
         },
@@ -1820,17 +2034,18 @@ fn external_real_lua_adapter_and_native_bindings_vertical_slice() {
          lua_executed=yes\n\
          lua_load_status=ok\n\
          lua_bind_calls=252\n\
-         bindings_initial_records=190\n\
-         bindings_initial_native=51\n\
+         bindings_initial_records=194\n\
+         bindings_initial_native=55\n\
          bindings_initial_aliases=88\n\
          bindings_initial_globals=51\n\
-         bindings_initial_skipped=62\n\
-         unsupported_skipped_explicit=callback_expression:8,callback_lua:7,dispatch:30,focus_monitor:2,keys_unsupported:8,window_move:5,window_move_workspace:2\n\
+         bindings_initial_skipped=58\n\
+         unsupported_skipped_explicit=callback_expression:8,callback_lua:7,dispatch:28,focus_monitor:2,keys_unsupported:8,window_move:5\n\
          super_return_terminal=foot\n\
          terminal1_key={first_key}\n\
          terminal2_key={second_key}\n\
          terminal_typing_abc=yes\n\
          native_shortcuts=workspace_switch,workspace_relative,previous_workspace,focus,swap,move_workspace,float,fullscreen,maximized,toggle_split,close\n\
+         scratchpad={scratchpad_evidence}\n\
          native_shortcut_focus_ctl_us={focus_us}\n\
          native_shortcut_adapter_dispatches=0\n\
          layout_generation_changes=yes\n\
@@ -1854,7 +2069,7 @@ fn external_real_lua_adapter_and_native_bindings_vertical_slice() {
          malformed_lua_last_known_good=yes explicit_error=yes\n\
          hostile_infinite_loop=timeout_bounded,last_known_good_retained\n\
          hostile_oversized=refused,last_known_good_retained\n\
-         config_restored_after_reload=gen 5 records=190 native=51 aliases=88 globals=51\n\
+         config_restored_after_reload=gen 5 records=194 native=55 aliases=88 globals=51\n\
          authority_fd_initial={fd_initial}\n\
          authority_fd_max={fd_max}\n\
          authority_fd_final={authority_final_fds}\n\

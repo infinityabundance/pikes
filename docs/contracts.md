@@ -8580,7 +8580,8 @@ accelerated paths.
   `HEADLESS-1`, monitorID 0, window count, `hasfullscreen`, `tiledLayout:dwindle`;
   `j/clients` -> deterministic order with synthetic stable
   `address:"0x<window_id>"`, class/initialClass app_id, title/initialTitle,
-  pid 0, workspace id/name, monitor 0, at/size, floating,
+  pid 0, workspace id/name (D183 named special windows use sequential
+  synthetic negative ids `-1`, `-2`, ... and `special:<name>`), monitor 0, at/size, floating,
   fullscreen/fullscreenClient 2 if fullscreen else 0, pinned false, tags [],
   hidden false, mapped true, focusHistoryID 0 for focused else deterministic,
   stableId. Unknown -> `unknown request`; malformed/oversized -> `invalid
@@ -8594,12 +8595,15 @@ accelerated paths.
   `hl.dsp.focus({window="address:<hex>"})` and `hl.get_window(...)` form ->
   `omarchy-focus-window`; `hl.dsp.focus({direction="l"|"r"|"u"|"d"})` ->
   `omarchy-focus-direction`; `hl.dsp.window.set_prop(no_anim "1"|"unset")`
-  no-op; `hl.dsp.window.move({workspace="N", follow=true|false optional
-  default true, window=...})`; `hl.dsp.window.close`;
+  no-op; `hl.dsp.window.move({workspace="N"|"special:<name>", follow=true|false
+  optional default true, window=...})`; D183
+  `hl.dsp.workspace.toggle_special("<name>")`; `hl.dsp.window.close`;
   `hl.dsp.window.float({action="toggle"|"on"|"off"})`;
   `hl.dsp.window.fullscreen({mode="fullscreen"})`. Addresses accept optional
-  `0x` and 1..=16 hex digits and resolve to a snapshot `window_id`. Relative/
-  special/named workspaces, `maximized`, unknown/extra/duplicate fields,
+  `0x` and 1..=16 hex digits and resolve to a snapshot `window_id`. Special
+  names are 1..=32 ASCII alphanumeric/`_`/`-`; `special:<name>` is accepted
+  only by `toggle_special` and `window.move` (not `hl.dsp.focus`). Relative/
+  named workspaces, `maximized`, unknown/extra/duplicate fields,
   escapes, control characters, multiline Lua functions,
   `hl.dsp.layout/global/exec_cmd`, `alter_zorder`/`pin`/`tag`/`resize`/
   `center`, `hl.config`/`hl.window_rule`/`eval`, raw shell/`hyprctl` strings,
@@ -8614,11 +8618,16 @@ accelerated paths.
   `openwindow>>0x..,ws,class,title`; `activewindowv2>>0x..` and empty
   `activewindowv2>>` on focus-clear (raw listeners only; Quickshell 0.3.2
   ignores empty data for its active model — known limitation, no ghost
-  address); focused-workspace aggregate `fullscreen>>1`/`0`;
-  `configreloaded>>` on output/usable change; `destroyworkspacev2>>id,id`
-  after closes/moves/switch; `session_id` change emits previous-window close
-  events and `configreloaded>>`. Titles/classes sanitized (control chars and
-  class commas to space; bounded 256 bytes). Deterministic diff ordering.
+  address); D183 `activespecial>>name,monitor` then
+  `activespecialv2>>name,id,monitor` (empty name and id `0` when no special
+  is shown; synthetic negative id when active); focused-workspace aggregate
+  `fullscreen>>1`/`0`; `configreloaded>>` on output/usable change;
+  `destroyworkspacev2>>id,id` after closes/moves/switch; `session_id` change
+  emits previous-window close events and `configreloaded>>`. Titles/classes
+  sanitized (control chars and class commas to space; bounded 256 bytes).
+  Deterministic diff ordering. `j/monitors` reports the active special in
+  `specialWorkspace` (`{"id":0,"name":""}` when none) and `j/workspaces`
+  includes occupied/active special workspaces.
 - **Budget/lab contract:** `tests/architecture_budget.rs` sums production SLOC
   across all `src/compat_adapter/**` + `src/bin/**` and adds
   `external_hyprland_adapter_is_separate_and_bounded` hygiene test;
@@ -10319,7 +10328,9 @@ accelerated paths.
   `0`/±10 are no-ops) and `SwitchWorkspacePrevious` switches to the remembered
   workspace or is `Unchanged`. Fixed ten-workspace modular wrapping is a
   documented Pikes deviation from Hyprland's existing-workspace walk; `r±N`,
-  `e±N`, multi-monitor and special workspaces remain unsupported.
+  `e±N`, multi-monitor and general special workspaces remain unsupported;
+  D183 adds only a bounded named special-workspace toggle/move overlay
+  subset (`docs/contracts.md` §86).
 - **Adapter vocabulary.** Closed tokens `workspace_rel:-9..-1|1..9` and
   `previous_workspace` map to the same reducer; external adapter
   `NativeAction` encodes/decodes them; the Lua shim maps only exact `m+1`,
@@ -10931,3 +10942,105 @@ accelerated paths.
   workspace, unmatched/horizontal/wrong-modifier/wrong-button axes stop
   passing through, or worker recovery/generation replacement loses wheel
   bindings.
+
+## 86. Bounded named special workspaces / scratchpad toggles (D183)
+
+- **Consumer contract.** Pinned unmodified Omarchy
+  `default/hypr/bindings/tiling.lua:32-36` binds `SUPER + S` ->
+  `hl.dsp.workspace.toggle_special("scratchpad")`, `SUPER + ALT + S` ->
+  `hl.dsp.window.move({ workspace = "special:scratchpad", follow = false })`,
+  `SUPER + code:49` -> `hl.dsp.workspace.toggle_special("qconsole")` and
+  `SUPER + SHIFT + code:49` -> `hl.dsp.window.move({ workspace =
+  "special:qconsole", follow = false })`. The pinned Quickshell shell consumes
+  `activespecial`/`activespecialv2` (`notifications/Service.qml:143`,
+  `bar/Bar.qml:1842`), `monitors[].specialWorkspace` (`notifications/Service.qml:110-116`,
+  `bar/BarModel.js:658-665`) and per-client workspace id/name
+  (`dock/DockModel.js:59-70`; negative ids keep special windows out of the
+  dock).
+- **Pure WM model (`src/core/wm.rs`).** Ten normal workspace slots `0..9` are
+  unchanged; up to `MAX_SPECIAL_WORKSPACES=8` named special workspaces are
+  created lazily in creation order as slots `10..17`. Names are 1..=32 ASCII
+  alphanumeric/`_`/`-` (`SpecialWorkspaceName`); invalid names are rejected by
+  bindings/control/adapters and a ninth distinct name is a bounded no-op
+  (control returns `err special workspace limit`). At most one named special
+  overlays the current normal workspace (`active_special: Option<usize>`);
+  `effective_workspace()` is the active special slot or `current`.
+  `WmCommand::ToggleSpecial(name)` creates and shows/hides/switches the
+  overlay; `WmCommand::MoveToSpecial { window, target, follow }` moves a
+  window into its per-special order/tree (implicit target resolves focused),
+  with `follow=false` keeping the normal/focused workspace and `follow=true`
+  showing the target special. Each special has independent order, dwindle tree,
+  layout/focus memory; hidden specials are not visible, do not present pixels
+  or receive focus; `visible_windows`/`is_visible`/`focused`/`map_window` and
+  focus-step/swap/directional/focus-surface paths operate on the effective
+  workspace. Normal workspace switch (including relative/previous) clears the
+  special overlay and is otherwise unaffected; hiding a special restores the
+  normal workspace and its remembered focus. Removing/moving the last window
+  out of the active special auto-hides it (no blank overlay). `layout_equal`
+  includes special names/active overlay/slots/trees/focus; layout cache and
+  effective scene use the effective workspace.
+- **Authority status/control (`src/session/*`, `src/core/bindings.rs`).**
+  `status` adds `wm_special_active` (`-` or name) and `wm_special_count`;
+  `omarchy-state` adds ordered `special_entry=<slot+1>,<name>,<active>,<windows>`
+  lines and emits window workspaces as slot+1 (`11..` for specials). Closed
+  control commands `omarchy-toggle-special NAME` and
+  `omarchy-move-window ID special:NAME [follow|nofollow]` validate name/count,
+  share the WM-enabled/unlocked guard (`err locked`/`err wm disabled`) and
+  window-id resolution, and dispatch the shared reducer. `inspect workspace`
+  reports the displayed workspace id (`11..` when an overlay is shown), marks
+  that workspace active, includes special workspace entries (`id 11..`,
+  counts/order) and all special windows with `visible`/`workspace` reflecting
+  the effective scene; `workspace_count` remains the normal ten. Control delta
+  workspace simulation covers allocated special slots. The native binding
+  vocabulary adds `toggle_special:<name>`, `move_special:<name>` (no-follow)
+  and `move_special_follow:<name>`; unknown/invalid names are rejected.
+- **Adapters.** Lua shim classifies the four pinned records (with identical
+  `window.move` follow validation/ordering after consolidating target
+  classification; 798/800 lines). Protocol `NativeAction` adds bounded
+  `SpecialName` tokens `toggle_special:<name>`, `move_special:<name>`,
+  `move_special_follow:<name>`. External `pikes-compat-hypr` accepts
+  `hl.dsp.workspace.toggle_special("<name>")` and
+  `hl.dsp.window.move({workspace="special:<name>", follow, window})` (while
+  `hl.dsp.focus` special remains rejected), reports special workspaces with
+  sequential synthetic negative ids (`-1`, `-2`, ...) and `special:<name>`
+  names in `j/workspaces`, `j/clients`, `monitors[].specialWorkspace`, and
+  emits deterministic `activespecial>>name,monitor` +
+  `activespecialv2>>name,id,monitor` (`name=""`, id `0` when none), with
+  `movewindowv2`/`openwindow`/client workspace identities updated for specials.
+- **Recovery/lock.** All special state is authority-owned `Wm` state; worker
+  SIGKILL/replacement restores the active special scene/geometry/focus and
+  client connection unchanged; lock renders only the lock frame, rejects
+  special control/dispatch (`err locked`) and restores the special overlay on
+  unlock.
+- **Tests/evidence (fresh).** Pure WM unit tests
+  `special_workspace_toggle_visibility_move_and_layout_equality` and
+  `special_workspace_names_bounds_cleanup_and_empty_auto_hide`;
+  `tests/wm.rs::wm_special_workspace_scratchpad_toggle_move_visibility_recovery_and_lock`
+  (real SHM fixtures, exact output pixels/geometry, hidden/shown, focus,
+  two specials, status/inspect fields, worker recovery, lock rejection and
+  restore); `tests/compat_lua_adapter.rs` 4-pinned-record translation/encode
+  and invalid-name tests; `tests/hypr_ipc_adapter.rs` 4 tests incl special
+  state/JSON/events/dispatch and lock refusal; real-foot
+  `lua-adapter-court-1798544929` (`194 records = 55 native + 88 aliases + 51
+  globals`, skipped 58 reasons
+  `callback_expression:8,callback_lua:7,dispatch:28,focus_monitor:2,keys_unsupported:8,window_move:5`;
+  `SUPER+ALT+S` hidden move, `SUPER+S` show/hide/restore, special worker-kill
+  recovery with `LINE:abg`, `SUPER+SHIFT+1` return, `code:49` qconsole).
+  `usability-court-1798545107`/`-1798545114` PASS 1/1; `wm-court-1798545014`
+  2/0; `omarchy-court-1798545017` 7/0; `lock-court-1798545121` 4/0;
+  `capture-court-1798545125` 1/0; `budget-1798544947`/`footprint-1798545010`
+  measured revision and PASS (see `docs/decisions.md` D183,
+  `docs/evidence.md` D183).
+- **Non-claims / SKIPs.** No multi-monitor special workspaces, no
+  `hl.dsp.focus` to a special workspace, no arbitrary named/relative
+  workspace selectors, no Hyprland special workspace rules/animations,
+  gestures or `qconsole.lua` callbacks/scripts (`workspace.special_active`
+  callbacks, shell slide animations, real-shell live `activespecial` UI
+  trigger beyond adapter tests), no physical GPU/input/seat/login. The
+  native `pikes omarchy-adapter` slice reports window visibility changes but
+  does not model named special workspace entries.
+- **Reverse if:** a hidden special presents pixels or focus, `follow=false`
+  changes normal focus, normal workspace navigation breaks or loses special
+  membership, a hidden/active special leaks across lock or worker recovery,
+  more than 8 specials/33-byte names are accepted, or adapter event/JSON
+  identities disagree with the authority state.

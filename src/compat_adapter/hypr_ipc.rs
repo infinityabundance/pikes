@@ -21,6 +21,10 @@
 //!   window = <window ref> })` (Pikes has no animations: ok no-op)
 //! * `hl.dsp.window.move({ workspace = "<N>", follow = true|false,
 //!   window = <window ref> })` (`follow` optional, default true)
+//! * `hl.dsp.workspace.toggle_special("<name>")` (bounded name,
+//!   1..=32 ASCII alphanumeric/`_`/`-`)
+//! * `hl.dsp.window.move({ workspace = "special:<name>", follow = true|false,
+//!   window = <window ref> })` (`follow` optional, default true)
 //! * `hl.dsp.window.close({ window = <window ref> })`
 //! * `hl.dsp.window.float({ action = "toggle"|"on"|"off",
 //!   window = <window ref> })`
@@ -29,8 +33,10 @@
 //!
 //! `<window ref>` is `"address:<hex>"` (optional `0x`, 1..=16 hex digits) or
 //! `hl.get_window("address:<hex>")`. Everything else is rejected explicitly:
-//! relative/special/named workspaces, `maximized`, unknown/extra/duplicate
-//! fields, escapes, control characters, multiline Lua functions, `hl.dsp.layout`,
+//! relative/named workspaces (`special:<name>` is accepted only by the two
+//! commands above; `hl.dsp.focus` still rejects it), `maximized`,
+//! unknown/extra/duplicate fields, escapes, control characters, multiline Lua
+//! functions, `hl.dsp.layout`,
 //! `hl.dsp.global`, `hl.dsp.exec_cmd`, `alter_zorder`, `pin`, `tag`, `resize`,
 //! `center`, `hl.config`, `hl.window_rule`, `eval`, raw shell/hyprctl strings
 //! and arbitrary text. Strings have no escape syntax; backslashes are refused.
@@ -40,11 +46,16 @@
 //! `diff_events` emits a deterministic, bounded sequence for changed fields.
 //! Order: `configreloaded` (output/usable area), new workspaces
 //! (`createworkspacev2`) before window/workspace events, active workspace
-//! (`focusedmon` then `workspacev2`), window closes, workspace moves
-//! (`movewindowv2`), floating changes, title changes, new windows
+//! (`focusedmon` then `workspacev2`), active special workspace
+//! (`activespecial>>name,monitor` then `activespecialv2>>name,id,monitor`;
+//! empty name and id `0` when no special is shown), window closes, workspace
+//! moves (`movewindowv2`), floating changes, title changes, new windows
 //! (`openwindow`), focus (`activewindowv2`, empty data when focus becomes
 //! none), focused-workspace fullscreen aggregate (`fullscreen`), and finally
 //! removed workspaces (`destroyworkspacev2`) after closes/moves/switch.
+//! Named special workspaces are reported with sequential synthetic negative
+//! ids (`-1`, `-2`, ...) and their `special:<name>` workspace name in
+//! `j/workspaces`, `j/clients` and `monitors[].specialWorkspace`.
 //! A changed `session_id` (authority restart) emits only `closewindow` for
 //! every previous window followed by `configreloaded`; old/new state semantics
 //! are not mixed (clients re-query `j/*` after `configreloaded`). Titles and
@@ -70,6 +81,8 @@ pub const MAX_TOKEN_BYTES: usize = 64;
 pub const MAX_REQUEST_BYTES: usize = 4096;
 pub const MAX_DISPATCH_BYTES: usize = 2048;
 pub const MAX_DISPATCH_FIELDS: usize = 8;
+pub const MAX_SPECIAL_WORKSPACES: usize = 8;
+pub const MAX_SPECIAL_NAME_BYTES: usize = 32;
 
 pub const ERR_INVALID: &str = "invalid request";
 pub const ERR_UNSUPPORTED: &str = "unsupported request";
@@ -118,6 +131,15 @@ pub struct WindowEntry {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SpecialWorkspace {
+    pub workspace: u32,
+    pub id: i32,
+    pub name: String,
+    pub windows: u32,
+    pub active: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Snapshot {
     pub session_id: String,
     pub output_name: String,
@@ -128,6 +150,7 @@ pub struct Snapshot {
     pub workspace: u32,
     pub workspace_count: u32,
     pub workspaces: Vec<WorkspaceEntry>,
+    pub specials: Vec<SpecialWorkspace>,
     pub focus: Option<String>,
     pub locked: bool,
     pub usable_area: (i32, i32, u32, u32),
@@ -158,6 +181,12 @@ pub enum DispatchAction {
         workspace: u32,
         follow: bool,
     },
+    ToggleSpecial(String),
+    MoveWindowSpecial {
+        window: u64,
+        special: String,
+        follow: bool,
+    },
     CloseWindow(u64),
     ToggleFloat(u64),
     ToggleFullscreen(u64),
@@ -179,6 +208,15 @@ impl DispatchAction {
                 follow,
             } => Some(format!(
                 "omarchy-move-window {window} {workspace} {}",
+                if *follow { "follow" } else { "nofollow" }
+            )),
+            DispatchAction::ToggleSpecial(name) => Some(format!("omarchy-toggle-special {name}")),
+            DispatchAction::MoveWindowSpecial {
+                window,
+                special,
+                follow,
+            } => Some(format!(
+                "omarchy-move-window {window} special:{special} {}",
                 if *follow { "follow" } else { "nofollow" }
             )),
             DispatchAction::CloseWindow(id) => Some(format!("omarchy-close-window {id}")),
@@ -223,6 +261,14 @@ fn validate_key(value: &str) -> Result<String, String> {
         return Err("invalid surface key".to_string());
     }
     Ok(value.to_string())
+}
+
+fn valid_special_name(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= MAX_SPECIAL_NAME_BYTES
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
 }
 
 fn validate_token(value: &str, max: usize, what: &str) -> Result<String, String> {
@@ -286,6 +332,7 @@ pub fn parse_state_response(response: &str) -> Result<Snapshot, String> {
     let mut workspace: Option<u32> = None;
     let mut workspace_count: Option<u32> = None;
     let mut workspaces: Vec<WorkspaceEntry> = Vec::new();
+    let mut specials: Vec<SpecialWorkspace> = Vec::new();
     let mut focus: Option<Option<String>> = None;
     let mut locked: Option<bool> = None;
     let mut usable_area: Option<(i32, i32, u32, u32)> = None;
@@ -390,6 +437,30 @@ pub fn parse_state_response(response: &str) -> Result<Snapshot, String> {
                     id,
                     active,
                     windows,
+                });
+            }
+            "special_entry" => {
+                if specials.len() >= MAX_SPECIAL_WORKSPACES {
+                    return Err("too many special workspaces".to_string());
+                }
+                let fields: Vec<&str> = value.split(',').collect();
+                if fields.len() != 4 {
+                    return Err("malformed special_entry".to_string());
+                }
+                let workspace = parse_u32_digits(fields[0], MAX_WORKSPACES, "special workspace")?;
+                if !valid_special_name(fields[1]) {
+                    return Err("invalid special workspace name".to_string());
+                }
+                let active = parse_bool01(fields[2], "special active")?;
+                let windows =
+                    parse_u32_digits(fields[3], MAX_WORKSPACE_WINDOWS, "special windows")?;
+                let id = -(specials.len() as i32 + 1);
+                specials.push(SpecialWorkspace {
+                    workspace,
+                    id,
+                    name: format!("special:{}", fields[1]),
+                    windows,
+                    active,
                 });
             }
             "focus_key" => {
@@ -534,6 +605,27 @@ pub fn parse_state_response(response: &str) -> Result<Snapshot, String> {
     if active_entries != 1 {
         return Err("exactly one active workspace required".to_string());
     }
+    let mut active_special = 0usize;
+    for (index, special) in specials.iter().enumerate() {
+        if special.workspace != workspace_count + index as u32 + 1 {
+            return Err("special workspace ids must follow normal workspaces".to_string());
+        }
+        if special.active {
+            active_special += 1;
+        }
+    }
+    if active_special > 1 {
+        return Err("at most one active special workspace required".to_string());
+    }
+    for window in &windows {
+        if window.workspace > workspace_count
+            && !specials
+                .iter()
+                .any(|special| special.workspace == window.workspace)
+        {
+            return Err("window references unknown special workspace".to_string());
+        }
+    }
     let emitted = windows_emitted.ok_or_else(|| "missing windows_emitted".to_string())?;
     if emitted as usize != windows.len() {
         return Err("windows_emitted mismatch".to_string());
@@ -550,6 +642,7 @@ pub fn parse_state_response(response: &str) -> Result<Snapshot, String> {
         workspace,
         workspace_count,
         workspaces,
+        specials,
         focus: focus.ok_or_else(|| "missing focus_key".to_string())?,
         locked: locked.ok_or_else(|| "missing locked".to_string())?,
         usable_area: usable_area.ok_or_else(|| "missing usable_area".to_string())?,
@@ -629,7 +722,18 @@ pub fn monitors_json(snapshot: &Snapshot) -> String {
             snapshot.workspace, snapshot.workspace
         ),
     );
-    out.push_str(",\"specialWorkspace\":{\"id\":0,\"name\":\"\"}");
+    out.push_str(",\"specialWorkspace\":");
+    match snapshot.specials.iter().find(|special| special.active) {
+        Some(special) => {
+            let _ = std::fmt::Write::write_fmt(
+                &mut out,
+                format_args!("{{\"id\":{},\"name\":", special.id),
+            );
+            push_json_string(&mut out, &special.name);
+            out.push('}');
+        }
+        None => out.push_str("{\"id\":0,\"name\":\"\"}"),
+    }
     let _ = std::fmt::Write::write_fmt(
         &mut out,
         format_args!(",\"reserved\":[{left},{top},{right},{bottom}]"),
@@ -655,27 +759,60 @@ fn workspace_ids(snapshot: &Snapshot) -> BTreeSet<u32> {
     ids
 }
 
-/// `j/workspaces` response: active workspace plus occupied workspaces.
+fn workspace_identity(snapshot: &Snapshot, workspace: u32) -> (i32, String) {
+    match snapshot
+        .specials
+        .iter()
+        .find(|special| special.workspace == workspace)
+    {
+        Some(special) => (special.id, special.name.clone()),
+        None => (workspace as i32, workspace.to_string()),
+    }
+}
+
+/// `j/workspaces` response: active workspace plus occupied workspaces and
+/// occupied/active named special workspaces (negative id, `special:<name>`).
 pub fn workspaces_json(snapshot: &Snapshot) -> String {
-    let mut out = String::from("[");
-    for (index, id) in workspace_ids(snapshot).into_iter().enumerate() {
-        if index > 0 {
-            out.push(',');
+    let mut entries: Vec<(i32, String, u32, bool)> = workspace_ids(snapshot)
+        .into_iter()
+        .map(|id| {
+            let windows = snapshot
+                .workspaces
+                .iter()
+                .find(|entry| entry.id == id)
+                .map(|entry| entry.windows)
+                .unwrap_or(0);
+            let hasfullscreen = snapshot
+                .windows
+                .iter()
+                .any(|window| window.workspace == id && window.fullscreen);
+            (id as i32, id.to_string(), windows, hasfullscreen)
+        })
+        .collect();
+    for special in &snapshot.specials {
+        if special.windows == 0 && !special.active {
+            continue;
         }
-        let windows = snapshot
-            .workspaces
-            .iter()
-            .find(|entry| entry.id == id)
-            .map(|entry| entry.windows)
-            .unwrap_or(0);
         let hasfullscreen = snapshot
             .windows
             .iter()
-            .any(|window| window.workspace == id && window.fullscreen);
-        let _ = std::fmt::Write::write_fmt(
-            &mut out,
-            format_args!("{{\"id\":{id},\"name\":\"{id}\",\"monitor\":"),
-        );
+            .any(|window| window.workspace == special.workspace && window.fullscreen);
+        entries.push((
+            special.id,
+            special.name.clone(),
+            special.windows,
+            hasfullscreen,
+        ));
+    }
+    entries.sort_by_key(|entry| entry.0);
+    let mut out = String::from("[");
+    for (index, (id, name, windows, hasfullscreen)) in entries.iter().enumerate() {
+        if index > 0 {
+            out.push(',');
+        }
+        let _ = std::fmt::Write::write_fmt(&mut out, format_args!("{{\"id\":{id},\"name\":"));
+        push_json_string(&mut out, name);
+        out.push_str(",\"monitor\":");
         push_json_string(&mut out, &snapshot.output_name);
         let _ = std::fmt::Write::write_fmt(
             &mut out,
@@ -722,13 +859,10 @@ pub fn clients_json(snapshot: &Snapshot) -> String {
         out.push_str(",\"initialTitle\":");
         push_json_string(&mut out, &window.title);
         out.push_str(",\"pid\":0,\"workspace\":");
-        let _ = std::fmt::Write::write_fmt(
-            &mut out,
-            format_args!(
-                "{{\"id\":{},\"name\":\"{}\"}}",
-                window.workspace, window.workspace
-            ),
-        );
+        let (ws_id, ws_name) = workspace_identity(snapshot, window.workspace);
+        let _ = std::fmt::Write::write_fmt(&mut out, format_args!("{{\"id\":{ws_id},\"name\":"));
+        push_json_string(&mut out, &ws_name);
+        out.push('}');
         let _ = std::fmt::Write::write_fmt(
             &mut out,
             format_args!(
@@ -768,10 +902,16 @@ fn sanitize_event_text(value: &str, for_class: bool) -> String {
 }
 
 fn active_workspace_fullscreen(snapshot: &Snapshot) -> bool {
+    let workspace = snapshot
+        .specials
+        .iter()
+        .find(|special| special.active)
+        .map(|special| special.workspace)
+        .unwrap_or(snapshot.workspace);
     snapshot
         .windows
         .iter()
-        .any(|window| window.workspace == snapshot.workspace && window.fullscreen)
+        .any(|window| window.workspace == workspace && window.fullscreen)
 }
 
 fn focus_window_id(snapshot: &Snapshot) -> Option<u64> {
@@ -828,6 +968,21 @@ pub fn diff_events(previous: &Snapshot, next: &Snapshot) -> Vec<String> {
             next.workspace, next.workspace
         ));
     }
+    let previous_special = previous.specials.iter().find(|special| special.active);
+    let next_special = next.specials.iter().find(|special| special.active);
+    if previous_special.map(|special| special.name.as_str())
+        != next_special.map(|special| special.name.as_str())
+    {
+        let (name, id_text) = match next_special {
+            Some(special) => (special.name.as_str(), special.id.to_string()),
+            None => ("", "0".to_string()),
+        };
+        events.push(format!("activespecial>>{name},{}", next.output_name));
+        events.push(format!(
+            "activespecialv2>>{name},{id_text},{}",
+            next.output_name
+        ));
+    }
     let previous_windows = window_map(previous);
     let next_windows = window_map(next);
     for id in previous_windows.keys() {
@@ -838,10 +993,8 @@ pub fn diff_events(previous: &Snapshot, next: &Snapshot) -> Vec<String> {
     for (id, window) in &next_windows {
         if let Some(old) = previous_windows.get(id) {
             if old.workspace != window.workspace {
-                events.push(format!(
-                    "movewindowv2>>0x{id:x},{},{}",
-                    window.workspace, window.workspace
-                ));
+                let (ws_id, ws_name) = workspace_identity(next, window.workspace);
+                events.push(format!("movewindowv2>>0x{id:x},{ws_id},{ws_name}"));
             }
         }
     }
@@ -867,9 +1020,9 @@ pub fn diff_events(previous: &Snapshot, next: &Snapshot) -> Vec<String> {
     }
     for (id, window) in &next_windows {
         if !previous_windows.contains_key(id) {
+            let (_, ws_name) = workspace_identity(next, window.workspace);
             events.push(format!(
-                "openwindow>>0x{id:x},{},{},{}",
-                window.workspace,
+                "openwindow>>0x{id:x},{ws_name},{},{}",
                 sanitize_event_text(&window.app_id, true),
                 sanitize_event_text(&window.title, false)
             ));
@@ -1196,11 +1349,22 @@ pub fn parse_dispatch(
     }
     parser.skip_spaces();
     parser.expect("(")?;
+    let path: Vec<&str> = path.iter().map(String::as_str).collect();
+    if path.as_slice() == ["workspace", "toggle_special"] {
+        parser.skip_spaces();
+        let name = parser.parse_string()?;
+        parser.skip_spaces();
+        parser.expect(")")?;
+        parser.finish()?;
+        if !valid_special_name(&name) {
+            return Err(ERR_UNSUPPORTED);
+        }
+        return Ok(DispatchAction::ToggleSpecial(name));
+    }
     let fields = parser.parse_fields()?;
     parser.skip_spaces();
     parser.expect(")")?;
     parser.finish()?;
-    let path: Vec<&str> = path.iter().map(String::as_str).collect();
     match path.as_slice() {
         ["focus"] => {
             if fields.len() != 1 {
@@ -1261,12 +1425,23 @@ pub fn parse_dispatch(
             {
                 return Err(ERR_UNSUPPORTED);
             }
-            let workspace = parse_workspace_arg(expect_str(&fields["workspace"])?, snapshot)?;
+            let workspace_arg = expect_str(&fields["workspace"])?;
             let follow = match fields.get("follow") {
                 Some(value) => expect_bool(value)?,
                 None => true,
             };
             let window = parse_window_field(&fields["window"], snapshot)?;
+            if let Some(name) = workspace_arg.strip_prefix("special:") {
+                if !valid_special_name(name) {
+                    return Err(ERR_UNSUPPORTED);
+                }
+                return Ok(DispatchAction::MoveWindowSpecial {
+                    window,
+                    special: name.to_string(),
+                    follow,
+                });
+            }
+            let workspace = parse_workspace_arg(workspace_arg, snapshot)?;
             Ok(DispatchAction::MoveWindow {
                 window,
                 workspace,
@@ -1456,6 +1631,7 @@ mod tests {
             workspace: active,
             workspace_count: 10,
             workspaces,
+            specials: Vec::new(),
             focus: focus.map(str::to_string),
             locked: false,
             usable_area: (0, 0, 320, 240),
@@ -1855,6 +2031,26 @@ mod tests {
                 Some("omarchy-move-window 26 2 follow"),
             ),
             (
+                "hl.dsp.workspace.toggle_special(\"scratchpad\")",
+                Some("omarchy-toggle-special scratchpad"),
+            ),
+            (
+                "hl.dsp.workspace.toggle_special(\"qconsole\")",
+                Some("omarchy-toggle-special qconsole"),
+            ),
+            (
+                "hl.dsp.window.move({ workspace = \"special:scratchpad\", follow = false, window = \"address:0x1a\" })",
+                Some("omarchy-move-window 26 special:scratchpad nofollow"),
+            ),
+            (
+                "hl.dsp.window.move({ workspace = \"special:qconsole\", follow = false, window = \"address:0x1a\" })",
+                Some("omarchy-move-window 26 special:qconsole nofollow"),
+            ),
+            (
+                "hl.dsp.window.move({ workspace = \"special:qconsole\", window = hl.get_window(\"address:1a\") })",
+                Some("omarchy-move-window 26 special:qconsole follow"),
+            ),
+            (
                 "hl.dsp.window.move({ workspace = \"2\", follow = false, window = \"address:0x1a\" })",
                 Some("omarchy-move-window 26 2 nofollow"),
             ),
@@ -1924,6 +2120,11 @@ mod tests {
             "hl.dsp.focus({ workspace = \"m+1\" })",
             "hl.dsp.focus({ workspace = \"r-1\" })",
             "hl.dsp.focus({ workspace = \"special:scratchpad\" })",
+            "hl.dsp.workspace.toggle_special(\"\")",
+            "hl.dsp.workspace.toggle_special(\"special:scratchpad\")",
+            "hl.dsp.workspace.toggle_special(\"bad name\")",
+            "hl.dsp.workspace.toggle_special(\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\")",
+            "hl.dsp.workspace.toggle_special({ name = \"scratchpad\" })",
             "hl.dsp.focus({ workspace = \"0\" })",
             "hl.dsp.focus({ workspace = \"11\" })",
             "hl.dsp.focus({ workspace = \"01\" })",
@@ -1948,7 +2149,8 @@ mod tests {
             "hl.config({ general = {} })",
             "hl.window_rule({})",
             "eval hl.config({})",
-            "hl.dsp.window.move({ workspace = \"special:scratchpad\", window = \"address:0x1a\" })",
+            "hl.dsp.window.move({ workspace = \"special:\", window = \"address:0x1a\" })",
+            "hl.dsp.window.move({ workspace = \"special:bad name\", window = \"address:0x1a\" })",
             "hl.dsp.window.move({ workspace = \"2\", follow = \"false\", window = \"address:0x1a\" })",
             "hl.dsp.window.move({ workspace = \"2\", follow = false, window = \"address:0x1a\", monitor = \"HEADLESS-1\" })",
             "hl.dsp.window.move({ workspace = \"2\", workspace = \"3\", window = \"address:0x1a\" })",
@@ -1993,6 +2195,124 @@ mod tests {
             "hl.dsp.focus({ workspace = \"1\" }); os.execute(\"x\")",
             &snapshot
         )
+        .is_err());
+    }
+
+    #[test]
+    fn special_workspace_state_json_and_events_represent_named_specials() {
+        let base = state_text(
+            "s1",
+            1,
+            Some("1:10"),
+            false,
+            (0, 0, 320, 240),
+            &[StateWin {
+                key: "1:10",
+                id: 1,
+                ws: 11,
+                focused: true,
+                visible: true,
+                app: "pikes.alpha",
+                title: "alpha-title",
+                floating: false,
+                fullscreen: false,
+            }],
+        );
+        let active =
+            parse_ok(&base.replace("focus_key=", "special_entry=11,scratchpad,1,1\nfocus_key="));
+        assert_eq!(active.specials.len(), 1);
+        assert_eq!(active.specials[0].id, -1);
+        assert_eq!(active.specials[0].name, "special:scratchpad");
+        assert!(active.specials[0].active);
+        assert!(monitors_json(&active)
+            .contains("\"specialWorkspace\":{\"id\":-1,\"name\":\"special:scratchpad\"}"));
+        assert!(workspaces_json(&active).contains(
+            "{\"id\":-1,\"name\":\"special:scratchpad\",\"monitor\":\"HEADLESS-1\",\"monitorID\":0,\"windows\":1,\"hasfullscreen\":false,\"tiledLayout\":\"dwindle\"}"
+        ));
+        assert!(clients_json(&active)
+            .contains("\"workspace\":{\"id\":-1,\"name\":\"special:scratchpad\"}"));
+        let inactive =
+            parse_ok(&base.replace("focus_key=", "special_entry=11,scratchpad,0,1\nfocus_key="));
+        assert!(monitors_json(&inactive).contains("\"specialWorkspace\":{\"id\":0,\"name\":\"\"}"));
+        assert_eq!(
+            diff_events(&inactive, &active),
+            vec![
+                "activespecial>>special:scratchpad,HEADLESS-1".to_string(),
+                "activespecialv2>>special:scratchpad,-1,HEADLESS-1".to_string(),
+            ]
+        );
+        assert_eq!(
+            diff_events(&active, &inactive),
+            vec![
+                "activespecial>>,HEADLESS-1".to_string(),
+                "activespecialv2>>,0,HEADLESS-1".to_string(),
+            ]
+        );
+        let mut normal_window = active.clone();
+        normal_window.specials[0].active = false;
+        normal_window.windows[0].workspace = 1;
+        normal_window.focus = None;
+        let mut special_window = normal_window.clone();
+        special_window.windows[0].workspace = 11;
+        special_window.focus = Some("1:10".to_string());
+        special_window.specials[0].active = true;
+        assert_eq!(
+            diff_events(&normal_window, &special_window),
+            vec![
+                "activespecial>>special:scratchpad,HEADLESS-1".to_string(),
+                "activespecialv2>>special:scratchpad,-1,HEADLESS-1".to_string(),
+                "movewindowv2>>0x1,-1,special:scratchpad".to_string(),
+                "activewindowv2>>0x1".to_string(),
+            ]
+        );
+        // Two named specials get sequential negative ids; an inactive empty
+        // special is omitted from j/workspaces while an active empty one is
+        // listed, and switching specials emits the matching event pair.
+        let two = parse_ok(&base.replace(
+            "focus_key=",
+            "special_entry=11,scratchpad,0,1\nspecial_entry=12,qconsole,1,0\nfocus_key=",
+        ));
+        assert_eq!(two.specials.len(), 2);
+        assert_eq!(two.specials[0].id, -1);
+        assert_eq!(two.specials[1].id, -2);
+        assert_eq!(two.specials[1].name, "special:qconsole");
+        assert!(monitors_json(&two)
+            .contains("\"specialWorkspace\":{\"id\":-2,\"name\":\"special:qconsole\"}"));
+        let list = workspaces_json(&two);
+        assert!(list.contains("{\"id\":-1,\"name\":\"special:scratchpad\""));
+        assert!(list.contains("{\"id\":-2,\"name\":\"special:qconsole\""));
+        let empty_active = parse_ok(&base.replace("window=1:10,11,", "window=1:10,12,").replace(
+            "focus_key=",
+            "special_entry=11,scratchpad,0,0\nspecial_entry=12,qconsole,1,1\nfocus_key=",
+        ));
+        assert!(!workspaces_json(&empty_active).contains("\"id\":-1,"));
+        assert!(workspaces_json(&empty_active).contains("\"id\":-2,"));
+        assert_eq!(
+            diff_events(&inactive, &two),
+            vec![
+                "activespecial>>special:qconsole,HEADLESS-1".to_string(),
+                "activespecialv2>>special:qconsole,-2,HEADLESS-1".to_string(),
+            ]
+        );
+        // Invalid special state is rejected: out-of-range id, bad name,
+        // multiple active specials and unknown window workspace.
+        assert!(parse_state_response(
+            &base.replace("focus_key=", "special_entry=12,scratchpad,1,1\nfocus_key=")
+        )
+        .is_err());
+        assert!(parse_state_response(
+            &base.replace("focus_key=", "special_entry=11,bad name,1,1\nfocus_key=")
+        )
+        .is_err());
+        assert!(parse_state_response(&base.replace(
+            "focus_key=",
+            "special_entry=11,a,1,1\nspecial_entry=12,b,1,0\nfocus_key="
+        ))
+        .is_err());
+        assert!(parse_state_response(&base.replace(
+            "focus_key=",
+            "special_entry=11,a,0,1\nspecial_entry=13,b,0,0\nfocus_key="
+        ))
         .is_err());
     }
 

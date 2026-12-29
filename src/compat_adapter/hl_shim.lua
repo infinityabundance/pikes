@@ -61,6 +61,7 @@ local MAX_WORKSPACE_SLOTS = 10
 local function workspace_slot(n)
   return n and n >= 1 and n <= MAX_WORKSPACE_SLOTS
 end
+local function special_name(v) if type(v) == "string" and #v > 0 and #v <= 32 and v:match("^[A-Za-z0-9_%-]+$") then return v end end
 
 local lines = {}
 local counts = {}
@@ -290,6 +291,11 @@ local function classify_dispatch(dispatcher)
     return "unsupported", "exec_cmd_non_string"
   end
   local directions = { l = "left", r = "right", u = "up", d = "down" }
+  if kind == "workspace.toggle_special" then
+    local name = special_name(arg)
+    if name then return "native", "toggle_special:" .. name end
+    return "unsupported", "toggle_special"
+  end
   if kind == "focus" and type(arg) == "table" then
     if directions[arg.direction] then
       return "native", "focus_" .. directions[arg.direction]
@@ -327,19 +333,17 @@ local function classify_dispatch(dispatcher)
   if kind == "window.move" and type(arg) == "table" then
     if arg.workspace ~= nil then
       local ws = tostring(arg.workspace)
-      if ws:match("^%d+$") then
-        local n = tonumber(ws)
-        if workspace_slot(n) then
-          local follow = true
-          if arg.follow ~= nil then
-            if type(arg.follow) ~= "boolean" then
-              return "unsupported", "window_move_follow:" .. tostring(arg.follow)
-            end
-            follow = arg.follow
-          end
-          return "native", (follow and "move_focused_to_workspace_follow:"
-            or "move_focused_to_workspace:") .. tostring(n - 1)
+      local n = ws:match("^%d+$") and tonumber(ws)
+      local special = special_name(ws:match("^special:(.*)$"))
+      if special or (n and workspace_slot(n)) then
+        local follow = arg.follow
+        if follow ~= nil and type(follow) ~= "boolean" then
+          return "unsupported", "window_move_follow:" .. tostring(follow)
         end
+        if follow == nil then follow = true end
+        local base = special and "move_focused_to_special" or "move_focused_to_workspace"
+        local target = special or tostring(n - 1)
+        return "native", (follow and (base .. "_follow:") or (base .. ":")) .. target
       end
       return "unsupported", "window_move_workspace:" .. ws
     end

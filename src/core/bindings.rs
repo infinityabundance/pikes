@@ -20,7 +20,9 @@
 #![deny(unsafe_code)]
 
 use super::input::MAX_KEYCODE;
-use super::wm::{Direction, WmCommand, MOD_ALT, MOD_CONTROL, MOD_SHIFT, WORKSPACE_COUNT};
+use super::wm::{
+    Direction, SpecialWorkspaceName, WmCommand, MOD_ALT, MOD_CONTROL, MOD_SHIFT, WORKSPACE_COUNT,
+};
 
 /// XKB `Mod4` (Super/Logo) modifier bit as delivered in depressed modifiers.
 pub const MOD_SUPER: u32 = 1 << 6;
@@ -219,8 +221,9 @@ pub fn validate_global_target(target: &str) -> Result<(), BindError> {
 /// Native tokens: `focus_prev`, `focus_next`, `focus_left|right|up|down`,
 /// `swap_prev`, `swap_next`, `swap_left|right|up|down`, `close`, `float`,
 /// `fullscreen`, `maximized`, `toggle_split`, `previous_workspace`, `workspace_rel:-9..-1|1..9`,
-/// `workspace:<0-based N>`, `move_workspace:<0-based N>` (no-follow) and
-/// `move_workspace_follow:<0-based N>` (follow).
+/// `workspace:<0-based N>`, `move_workspace:<0-based N>` (no-follow),
+/// `move_workspace_follow:<0-based N>` (follow), `toggle_special:<name>`,
+/// `move_special:<name>` (no-follow) and `move_special_follow:<name>` (follow).
 pub fn parse_action_token(token: &str) -> Result<BindingAction, BindError> {
     let command = match token {
         "focus_prev" => WmCommand::FocusPrev,
@@ -273,6 +276,20 @@ pub fn parse_action_token(token: &str) -> Result<BindingAction, BindError> {
                     target: n,
                     follow: false,
                 }
+            } else if let Some(raw) = other.strip_prefix("toggle_special:") {
+                WmCommand::ToggleSpecial(parse_special(raw)?)
+            } else if let Some(raw) = other.strip_prefix("move_special_follow:") {
+                WmCommand::MoveToSpecial {
+                    window: None,
+                    target: parse_special(raw)?,
+                    follow: true,
+                }
+            } else if let Some(raw) = other.strip_prefix("move_special:") {
+                WmCommand::MoveToSpecial {
+                    window: None,
+                    target: parse_special(raw)?,
+                    follow: false,
+                }
             } else {
                 return Err(BindError::InvalidAction);
             }
@@ -299,6 +316,10 @@ fn parse_relative(raw: &str) -> Result<i32, BindError> {
         return Err(BindError::InvalidWorkspace);
     }
     Ok(if negative { -value } else { value })
+}
+
+fn parse_special(raw: &str) -> Result<SpecialWorkspaceName, BindError> {
+    SpecialWorkspaceName::parse(raw).ok_or(BindError::InvalidAction)
 }
 
 fn parse_workspace(raw: &str) -> Result<usize, BindError> {

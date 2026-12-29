@@ -12987,3 +12987,96 @@ no host devices, no Python). Artifacts are fresh under `lab/artifacts/`.
   full suite and courts.
 - **Reverse if:** any output byte/field count/order, pinned install count,
   court result or measured budget regresses.
+
+### D183 evidence — bounded named special workspaces and scratchpad toggles
+
+- **Scope / behavior.** Pure WM named special workspaces (max 8, names
+  1..=32 ASCII alphanumeric/`_`/`-`, slots 10..17, one active overlay) with
+  `ToggleSpecial`/`MoveToSpecial`, hidden-unless-active effective workspace,
+  per-special order/dwindle tree/layout/focus, focus-step/swap/directional/
+  focus-surface/scene/map using the effective workspace, normal-workspace
+  switch clearing the overlay, empty-active-special auto-hide, and
+  layout/equality/cache inclusion. Authority exposes `wm_special_active`,
+  `wm_special_count`, `special_entry=<slot+1>,<name>,<active>,<windows>`,
+  `omarchy-toggle-special NAME`, `omarchy-move-window ID special:NAME
+  [follow|nofollow]`, special-aware `inspect workspace`/delta, closed native
+  tokens; Hyprland IPC adapter serves special JSON/`activespecial`+
+  `activespecialv2`/toggle/move dispatch; Lua shim maps the four pinned
+  records. No protocol version, diagnose schema, crate or dependency change.
+- **Measured pinned install (fresh lab).** `lua-adapter-court-1798544929`:
+  `records=194 native=55 aliases=88 globals=51 skipped=58`; explicit reasons
+  `callback_expression:8,callback_lua:7,dispatch:28,focus_monitor:2,keys_unsupported:8,window_move:5`
+  (`window_move_workspace` removed). All 4 pinned special binds are native.
+- **Real-client / real-app evidence.**
+  `wm_special_workspace_scratchpad_toggle_move_visibility_recovery_and_lock`
+  (real SHM clients, exact output oracles): two tiled windows -> silent move
+  to scratchpad hides B and leaves A full 320x240 with exact pixels/focus;
+  toggle shows B full 320x240 and focus; second named special qconsole switches
+  overlay/background and toggles back; worker SIGKILL restores scratchpad B
+  pixel-exact and B commits a distinct frame C over the original connection;
+  lock frame replaces the scene and rejects special commands (`err locked`),
+  unlock restores B/C and special state; toggle off restores A. `inspect
+  workspace` fields (workspace 11 when shown, workspace_count 10, workspaces
+  id 11 active/visible counts, windows workspace/visible/focus) asserted.
+  `lua-adapter-court-1798544929` (real unmodified Omarchy config + real foot):
+  `SUPER+ALT+S` moves focused foot to hidden scratchpad (workspace 11,
+  geometry 12,12 296x216, other foot full 296x216, zero adapter dispatches);
+  `SUPER+S` shows/hides/restores with focus; active special survives worker
+  SIGKILL (bindings=194, connections unchanged) and typing reaches the
+  recovered focused foot (`LINE:abg`); `SUPER+SHIFT+1` returns it to workspace
+  1 two-tile 141x216 geometry with focus; `SUPER+code:49` toggles empty
+  qconsole overlay and restores the normal workspace. `wm-court-1798545014`
+  2/0, `omarchy-court-1798545017` 7/0, `lock-court-1798545121` 4/0,
+  `capture-court-1798545125` 1/0, `usability-court-1798545107` /
+  `-1798545114` 1/1 each PASS.
+- **Adapter evidence.** `tests/compat_lua_adapter.rs` (26/0) covers all four
+  pinned payload translations/wire tokens and invalid-name rejection;
+  `tests/hypr_ipc_adapter.rs` (4/0) covers `j/workspaces` negative special
+  ids, `j/clients` special identity, `monitors[].specialWorkspace`, hidden
+  occupied/inactive-empty omitted vs active-empty listed, `activespecial>>`
+  and `activespecialv2>>` show/hide/switch payloads, move/follow dispatch,
+  `movewindowv2`/`openwindow` special names and locked rejection
+  (`toggle_special`/special move return `err locked`); `pikes-compat-hypr`
+  unit tests (18/0) cover closed dispatch/state/error bounds.
+- **Commands actually run (bounded lab, `./lab/run` only).** `doctor-1798543999`
+  PASS; `fmt-1798545450`/`fmt-1798545454` PASS; `clippy-1798545457` PASS;
+  focused `lib core::wm::tests` 19/0, `shell-1798544664` wm special 1/0,
+  `compat_lua_adapter` 26/0, `pikes-compat-hypr` unit 18/0,
+  `hypr_ipc_adapter` 4/0; `test-1798545463` **608 passed / 0 failed / 47
+  ignored** (44 s, peak 454,987,776 B, swap.max=0, oom_kill=0);
+  `lua-adapter-court-1798544929` PASS; `usability-court-1798545107` and
+  `-1798545114` PASS 1/1 each; `wm-court-1798545014` PASS 2/0;
+  `omarchy-court-1798545017` PASS 7/0; `lock-court-1798545121` PASS 4/0;
+  `capture-court-1798545125` PASS 1/0; `budget-1798544947` pre-revision FAIL
+  (Hyprland adapter unstripped 1,973,984 > 1,925,000 B) then measured ceiling
+  revision and `budget-1798545516` PASS (`budget_verdict=PASS`, 10 s, peak
+  389,353,472 B, swap.max=0, oom_kill=0, perf/interference gates PASS);
+  `footprint-1798545010` `budget_verdict=yes`.
+- **Budget/footprint numbers.** Authority production **42,903 / 43,100 SLOC**
+  in 49 files (`src/session/mod.rs` raw 6,719/6,830; control.rs 3,135/3,180;
+  control_presentation 487/500; control_plane 1,916/2,050; control_cli
+  1,190/1,300); adapter Rust **4,272 / 4,400** (deliberate measured revision
+  4,090 -> 4,400, 128 headroom ~3.0%); Lua shim **798/800** (consolidated from
+  813 with identical behavior, no revision); client presentation 3,217/3,300;
+  renderer 1,936/1,980; nested presenter 1,266/1,300; deployment **53,594 /
+  53,800 SLOC**; authority unstripped 36,291,512/37,300,000 B; stripped
+  4,245,216/4,300,000 B; deployment stripped 5,402,280/5,430,000 B; Lua
+  adapter 2,109,712/2,500,000 B and 625,736/1,048,576 B; Hyprland adapter
+  unstripped 1,973,984/2,050,000 B (deliberate measured revision 1,925,000 ->
+  2,050,000 B, 76,016 B ~3.7% headroom) and stripped 531,328/536,000 B;
+  deps 64/70/125; ready RSS 5,512/6,144 KiB (budget), baseline 5,664/6,144 KiB
+  (footprint); idle CPU 0 ns / 0 ctx. No other ceiling revised.
+- **Remaining unverified / SKIPs.** Multi-monitor special workspaces,
+  `hl.dsp.focus` special, general named/relative workspace selectors, Hyprland
+  workspace rules/animations/gestures, `qconsole.lua` callbacks/scripts/shell
+  slide animations, live real-shell UI triggering of `activespecial` (adapter
+  event tests + real-Lua real-foot court cover the mechanism; real-shell
+  court rerun passed 7/0 without injecting a special toggle), native
+  `pikes omarchy-adapter` special modeling, physical GPU/input/seat/login and
+  live real-shell wheel/global-shortcut triggering remain unverified or NOT
+  IMPLEMENTED.
+- **Reverse if:** hidden special visibility/focus leaks, `follow=false` changes
+  normal focus, normal workspace navigation breaks or loses special
+  membership, lock/worker recovery loses/leaks special state, bounds accept
+  >8/ >32-byte names, adapter JSON/events/authority state disagree, or pinned
+  counts/budgets regress.

@@ -577,7 +577,13 @@ fn hypr_ipc_serves_state_dispatch_events_and_refusals() {
         "hl.dsp.focus({ workspace = \"2\", extra = true })".to_string(),
         "hl.dsp.focus({ workspace = \"2\\\" })".to_string(),
         format!("hl.dsp.window.fullscreen({{ mode = \"maximized\", window = \"address:{addr_a}\" }})"),
-        format!("hl.dsp.window.move({{ workspace = \"special:scratchpad\", window = \"address:{addr_a}\" }})"),
+        format!("hl.dsp.window.move({{ workspace = \"special:\", window = \"address:{addr_a}\" }})"),
+        format!("hl.dsp.window.move({{ workspace = \"special:bad name\", window = \"address:{addr_a}\" }})"),
+        format!("hl.dsp.window.move({{ workspace = \"special:{}\", window = \"address:{addr_a}\" }})", "a".repeat(33)),
+        "hl.dsp.workspace.toggle_special(\"\")".to_string(),
+        "hl.dsp.workspace.toggle_special(\"bad name\")".to_string(),
+        "hl.dsp.workspace.toggle_special(\"special:scratchpad\")".to_string(),
+        "hl.dsp.workspace.toggle_special({ name = \"scratchpad\" })".to_string(),
         format!("hl.dsp.window.move({{ workspace = \"2\", follow = \"false\", window = \"address:{addr_a}\" }})"),
         format!("hl.dsp.window.float({{ window = \"address:{addr_a}\" }})"),
         format!("hl.dsp.window.alter_zorder({{ window = \"address:{addr_a}\" }})"),
@@ -966,6 +972,268 @@ fn hypr_ipc_serves_state_dispatch_events_and_refusals() {
 }
 
 #[test]
+fn hypr_ipc_reports_special_workspace_state_events_and_dispatch() {
+    let sess = SessionProc::launch_wm(1000, 3000, None);
+    sess.wait_epoch_running(1, T);
+    let xdg = create_private_xdg(&sess);
+    let signature = format!("hypr-special-{}", std::process::id());
+    let adapter = AdapterProc::spawn(&sess, &xdg, &signature);
+    let mut events = EventReader::connect(&adapter.event_socket);
+
+    let mut alpha = WmFixtureClient::connect(&sess.socket_path, true).expect("connect alpha");
+    alpha.set_title("alpha-title");
+    alpha.set_app_id("pikes.alpha");
+    alpha
+        .commit_solid(COL_A, 320, 240, T)
+        .expect("commit alpha");
+    let (_, wins) = wait_authority(
+        &sess,
+        |_, windows| windows.len() == 1 && windows[0].visible,
+        "one mapped window",
+    );
+    let id = wins[0].id;
+    let addr = format!("0x{id:x}");
+    events.wait_exact(&format!("openwindow>>{addr},1,pikes.alpha,alpha-title"));
+    events.wait_exact(&format!("activewindowv2>>{addr}"));
+    events.clear();
+
+    // Move the focused window into a new named special workspace silently.
+    assert_eq!(
+        adapter.dispatch(&format!(
+            "hl.dsp.window.move({{ workspace = \"special:scratchpad\", follow = false, window = \"address:{addr}\" }})"
+        )),
+        "ok"
+    );
+    wait_authority(
+        &sess,
+        |_, windows| {
+            windows
+                .iter()
+                .any(|window| window.id == id && window.workspace == 11 && !window.visible)
+        },
+        "alpha hidden on special scratchpad",
+    );
+    sess.wait_status(
+        |s| {
+            s.get("wm_special_active").is_some_and(|value| value == "-")
+                && s.get("wm_special_count").is_some_and(|v| v == "1")
+        },
+        T,
+        "scratchpad created and hidden",
+    );
+    events.wait_exact(&format!("movewindowv2>>{addr},-1,special:scratchpad"));
+    events.wait_exact("activewindowv2>>");
+    let workspaces = wait_request_contains(
+        &adapter,
+        "j/workspaces",
+        "{\"id\":-1,\"name\":\"special:scratchpad\",",
+        "hidden special workspace listed",
+    );
+    assert!(workspaces.contains("\"windows\":1"));
+    let clients = wait_request_contains(
+        &adapter,
+        "j/clients",
+        "\"workspace\":{\"id\":-1,\"name\":\"special:scratchpad\"}",
+        "client reports special workspace",
+    );
+    assert!(clients.contains(&format!("\"address\":\"{addr}\"")));
+    let monitors = adapter.request("j/monitors", false);
+    assert!(monitors.contains("\"activeWorkspace\":{\"id\":1,\"name\":\"1\"}"));
+    assert!(monitors.contains("\"specialWorkspace\":{\"id\":0,\"name\":\"\"}"));
+
+    // Toggle the special workspace on and off: exact event payloads and JSON.
+    events.clear();
+    assert_eq!(
+        adapter.dispatch("hl.dsp.workspace.toggle_special(\"scratchpad\")"),
+        "ok"
+    );
+    wait_authority(
+        &sess,
+        |_, windows| {
+            windows
+                .iter()
+                .any(|window| window.id == id && window.visible)
+        },
+        "scratchpad shown",
+    );
+    sess.wait_status(
+        |s| {
+            s.get("wm_special_active")
+                .is_some_and(|value| value == "scratchpad")
+        },
+        T,
+        "scratchpad active",
+    );
+    events.wait_exact("activespecial>>special:scratchpad,HEADLESS-1");
+    events.wait_exact("activespecialv2>>special:scratchpad,-1,HEADLESS-1");
+    events.wait_exact(&format!("activewindowv2>>{addr}"));
+    let monitors = wait_request_contains(
+        &adapter,
+        "j/monitors",
+        "\"specialWorkspace\":{\"id\":-1,\"name\":\"special:scratchpad\"}",
+        "monitor active special",
+    );
+    assert!(monitors.contains("\"activeWorkspace\":{\"id\":1,\"name\":\"1\"}"));
+
+    events.clear();
+    assert_eq!(
+        adapter.dispatch("hl.dsp.workspace.toggle_special(\"scratchpad\")"),
+        "ok"
+    );
+    wait_authority(
+        &sess,
+        |_, windows| {
+            windows
+                .iter()
+                .any(|window| window.id == id && !window.visible)
+        },
+        "scratchpad hidden again",
+    );
+    sess.wait_status(
+        |s| s.get("wm_special_active").is_some_and(|value| value == "-"),
+        T,
+        "scratchpad hidden state",
+    );
+    events.wait_exact("activespecial>>,HEADLESS-1");
+    events.wait_exact("activespecialv2>>,0,HEADLESS-1");
+    events.wait_exact("activewindowv2>>");
+    wait_request_contains(
+        &adapter,
+        "j/monitors",
+        "\"specialWorkspace\":{\"id\":0,\"name\":\"\"}",
+        "monitor no active special",
+    );
+
+    // Second named special: synthetic negative id -2, active while empty.
+    events.clear();
+    assert_eq!(
+        adapter.dispatch("hl.dsp.workspace.toggle_special(\"qconsole\")"),
+        "ok"
+    );
+    sess.wait_status(
+        |s| {
+            s.get("wm_special_active")
+                .is_some_and(|value| value == "qconsole")
+                && s.get("wm_special_count").is_some_and(|v| v == "2")
+        },
+        T,
+        "qconsole active",
+    );
+    events.wait_exact("activespecial>>special:qconsole,HEADLESS-1");
+    events.wait_exact("activespecialv2>>special:qconsole,-2,HEADLESS-1");
+    let workspaces = wait_request_contains(
+        &adapter,
+        "j/workspaces",
+        "{\"id\":-2,\"name\":\"special:qconsole\",",
+        "empty active qconsole listed",
+    );
+    assert!(workspaces.contains("\"id\":-1,\"name\":\"special:scratchpad\""));
+    let monitors = wait_request_contains(
+        &adapter,
+        "j/monitors",
+        "\"specialWorkspace\":{\"id\":-2,\"name\":\"special:qconsole\"}",
+        "monitor active qconsole",
+    );
+    assert!(monitors.contains("\"activeWorkspace\":{\"id\":1,\"name\":\"1\"}"));
+    assert_eq!(
+        adapter.dispatch("hl.dsp.workspace.toggle_special(\"qconsole\")"),
+        "ok"
+    );
+    sess.wait_status(
+        |s| s.get("wm_special_active").is_some_and(|value| value == "-"),
+        T,
+        "qconsole hidden",
+    );
+
+    // Move the window to qconsole with follow=true: switches the overlay,
+    // updates workspace identity in movewindowv2 and focus.
+    events.clear();
+    assert_eq!(
+        adapter.dispatch(&format!(
+            "hl.dsp.window.move({{ workspace = \"special:qconsole\", window = \"address:{addr}\" }})"
+        )),
+        "ok"
+    );
+    wait_authority(
+        &sess,
+        |_, windows| {
+            windows
+                .iter()
+                .any(|window| window.id == id && window.workspace == 12 && window.visible)
+        },
+        "alpha moved to qconsole with follow",
+    );
+    sess.wait_status(
+        |s| {
+            s.get("wm_special_active")
+                .is_some_and(|value| value == "qconsole")
+        },
+        T,
+        "qconsole active with moved window",
+    );
+    events.wait_exact("activespecial>>special:qconsole,HEADLESS-1");
+    events.wait_exact("activespecialv2>>special:qconsole,-2,HEADLESS-1");
+    events.wait_exact(&format!("movewindowv2>>{addr},-2,special:qconsole"));
+    events.wait_exact(&format!("activewindowv2>>{addr}"));
+    wait_request_contains(
+        &adapter,
+        "j/clients",
+        "\"workspace\":{\"id\":-2,\"name\":\"special:qconsole\"}",
+        "client moved to qconsole",
+    );
+
+    // Toggle qconsole off and move alpha back to normal workspace 1.
+    events.clear();
+    assert_eq!(
+        adapter.dispatch("hl.dsp.workspace.toggle_special(\"qconsole\")"),
+        "ok"
+    );
+    sess.wait_status(
+        |s| s.get("wm_special_active").is_some_and(|value| value == "-"),
+        T,
+        "qconsole hidden before home move",
+    );
+    events.wait_exact("activespecial>>,HEADLESS-1");
+    events.wait_exact("activespecialv2>>,0,HEADLESS-1");
+    events.wait_exact("activewindowv2>>");
+    events.clear();
+    assert_eq!(
+        adapter.dispatch(&format!(
+            "hl.dsp.window.move({{ workspace = \"1\", window = \"address:{addr}\" }})"
+        )),
+        "ok"
+    );
+    wait_authority(
+        &sess,
+        |map, windows| {
+            map.get("workspace").is_some_and(|value| value == "1")
+                && windows
+                    .iter()
+                    .any(|window| window.id == id && window.workspace == 1 && window.visible)
+        },
+        "alpha back on workspace 1",
+    );
+    events.wait_exact(&format!("movewindowv2>>{addr},1,1"));
+    events.wait_exact(&format!("activewindowv2>>{addr}"));
+    wait_request_contains(
+        &adapter,
+        "j/clients",
+        "\"workspace\":{\"id\":1,\"name\":\"1\"}",
+        "client back on workspace 1",
+    );
+    // Both named specials are now empty and inactive: they stay out of
+    // j/workspaces while the authority retains their names (count=2).
+    let workspaces = adapter.request("j/workspaces", false);
+    assert!(!workspaces.contains("\"id\":-1,"));
+    assert!(!workspaces.contains("\"id\":-2,"));
+    let (map, _) = wait_authority(&sess, |_, _| true, "final special state");
+    let final_status = sess.status();
+    assert_eq!(final_status["wm_special_active"], "-");
+    assert_eq!(final_status["wm_special_count"], "2");
+    assert_eq!(map.get("workspace").map(String::as_str), Some("1"));
+}
+
+#[test]
 fn hyprctl_shim_serves_closed_subset_and_forwards_adapter_requests() {
     let mut sess = SessionProc::launch_wm(1000, 3000, None);
     sess.wait_epoch_running(1, T);
@@ -1293,6 +1561,8 @@ fn hypr_ipc_answers_reads_and_rejects_dispatch_while_locked() {
         "o.workspaces.focus(2, \"HEADLESS-1\")".to_string(),
         "hl.dsp.focus({ workspace = \"2\" })".to_string(),
         format!("hl.dsp.window.move({{ workspace = \"2\", window = \"address:{addr}\" }})"),
+        format!("hl.dsp.window.move({{ workspace = \"special:scratchpad\", window = \"address:{addr}\" }})"),
+        "hl.dsp.workspace.toggle_special(\"scratchpad\")".to_string(),
         format!("hl.dsp.window.close({{ window = \"address:{addr}\" }})"),
         format!("hl.dsp.window.float({{ action = \"toggle\", window = \"address:{addr}\" }})"),
         format!(

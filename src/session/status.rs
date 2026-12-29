@@ -89,9 +89,9 @@ fn push_bounded_ids<I: Iterator<Item = u64>>(out: &mut String, name: &str, ids: 
 
 impl SessionState {
     pub(super) fn wm_layout_status(&self) -> String {
-        let current = self.wm.current_workspace();
+        let displayed = self.wm.effective_workspace();
         let mut text = String::new();
-        for workspace in 0..WORKSPACE_COUNT {
+        for workspace in 0..self.wm.workspace_slots() {
             let order = self.wm.workspace_windows(workspace);
             let area = self.usable_area_for(&self.layer_stack);
             let layout = self
@@ -114,7 +114,7 @@ impl SessionState {
                     None => (0, 0, false),
                 };
                 let focused = self.wm.focused_in(workspace) == Some(*key);
-                let visible = workspace == current && !tile.is_empty();
+                let visible = workspace == displayed && !tile.is_empty();
                 if !text.is_empty() {
                     text.push(';');
                 }
@@ -169,6 +169,17 @@ impl SessionState {
                 self.wm.workspace_windows(workspace).len()
             );
         }
+        for (slot, name) in self.wm.special_names().iter().enumerate() {
+            let workspace = WORKSPACE_COUNT + slot;
+            let _ = writeln!(
+                out,
+                "special_entry={},{},{},{}",
+                workspace + 1,
+                name.as_str(),
+                u8::from(self.wm.active_special_workspace() == Some(workspace)),
+                self.wm.workspace_windows(workspace).len()
+            );
+        }
         let focus = self.wm.focused();
         match focus {
             Some(key) => {
@@ -216,7 +227,8 @@ impl SessionState {
         let mut emitted = 0usize;
         let mut truncated = false;
         let mut scratch = String::new();
-        for workspace in 0..WORKSPACE_COUNT {
+        let displayed = self.wm.effective_workspace();
+        for workspace in 0..self.wm.workspace_slots() {
             let order = self.wm.workspace_windows(workspace);
             let layout = self
                 .wm
@@ -230,7 +242,7 @@ impl SessionState {
                 let tile = layout.get(index).map(|(_, tile)| *tile).unwrap_or_default();
                 let (app_id, title) = self.window_labels(*key);
                 let focused = self.wm.focused_in(workspace) == Some(*key);
-                let visible = workspace == current && !tile.is_empty();
+                let visible = workspace == displayed && !tile.is_empty();
                 scratch.clear();
                 let _ = write!(scratch, "window={}:{}", key.connection.0, key.surface);
                 let _ = write!(scratch, ",{}", workspace + 1);
@@ -879,6 +891,12 @@ impl SessionState {
         let _ = writeln!(out, "wm_col_inactive_border={:06x}", wm_cfg.inactive_border);
         write_field!(out, "workspace", self.wm.current_workspace() + 1);
         let _ = writeln!(out, "workspace_count={WORKSPACE_COUNT}");
+        write_field!(
+            out,
+            "wm_special_active",
+            self.wm.active_special().unwrap_or("-")
+        );
+        write_field!(out, "wm_special_count", self.wm.special_names().len());
         write_field!(out, "wm_windows", self.wm.window_count());
         write_field!(out, "wm_visible", self.wm.visible_windows().len());
         write_focus_field(&mut out, "wm_focus", self.wm.focused());

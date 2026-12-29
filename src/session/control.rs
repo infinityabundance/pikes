@@ -6,7 +6,7 @@
 //! `hooks` module and are not compiled into production builds.
 
 use super::*;
-use crate::core::wm::Direction;
+use crate::core::wm::{Direction, SpecialWorkspaceName, MAX_SPECIAL_WORKSPACES};
 
 pub(super) enum ControlDispatch {
     Reply(String),
@@ -178,12 +178,27 @@ impl SessionState {
                 let Ok(id) = id.parse::<u64>() else {
                     return ControlDispatch::Reply("err invalid window id\n".to_string());
                 };
-                let Ok(workspace) = workspace.parse::<usize>() else {
-                    return ControlDispatch::Reply("err invalid workspace\n".to_string());
+                let special = workspace.strip_prefix("special:");
+                let normal = if special.is_none() {
+                    let Ok(parsed) = workspace.parse::<usize>() else {
+                        return ControlDispatch::Reply("err invalid workspace\n".to_string());
+                    };
+                    if parsed == 0 || parsed > WORKSPACE_COUNT {
+                        return ControlDispatch::Reply("err workspace out of range\n".to_string());
+                    }
+                    Some(parsed - 1)
+                } else {
+                    None
                 };
-                if workspace == 0 || workspace > WORKSPACE_COUNT {
-                    return ControlDispatch::Reply("err workspace out of range\n".to_string());
-                }
+                let special = match special {
+                    Some(raw) => match SpecialWorkspaceName::parse(raw) {
+                        Some(name) => Some(name),
+                        None => {
+                            return ControlDispatch::Reply("err invalid workspace\n".to_string())
+                        }
+                    },
+                    None => None,
+                };
                 let follow = match mode {
                     None | Some("follow") => true,
                     Some("nofollow") => false,
@@ -197,15 +212,53 @@ impl SessionState {
                 let Some(key) = self.resolved_wm_window(id) else {
                     return ControlDispatch::Reply("err unknown window\n".to_string());
                 };
-                self.wm_handle_command(WmCommand::MoveToWorkspace {
-                    window: Some(key),
-                    target: workspace - 1,
-                    follow,
-                });
+                if let Some(target) = special {
+                    if self.wm.special_workspace_slot(target.as_str()).is_none()
+                        && self.wm.special_names().len() >= MAX_SPECIAL_WORKSPACES
+                    {
+                        return ControlDispatch::Reply("err special workspace limit\n".to_string());
+                    }
+                }
+                let command = match (normal, special) {
+                    (Some(target), None) => WmCommand::MoveToWorkspace {
+                        window: Some(key),
+                        target,
+                        follow,
+                    },
+                    (None, Some(target)) => WmCommand::MoveToSpecial {
+                        window: Some(key),
+                        target,
+                        follow,
+                    },
+                    _ => unreachable!("workspace target validated above"),
+                };
+                self.wm_handle_command(command);
                 format!(
                     "ok wm-move-window {id} {workspace} {}\n",
                     if follow { "follow" } else { "nofollow" }
                 )
+            }
+            Some("omarchy-toggle-special") => {
+                let name = parts.next();
+                let extra = parts.next();
+                let (Some(name), None) = (name, extra) else {
+                    return ControlDispatch::Reply(
+                        "err usage: omarchy-toggle-special NAME\n".to_string(),
+                    );
+                };
+                let Some(special) = SpecialWorkspaceName::parse(name) else {
+                    return ControlDispatch::Reply("err invalid special workspace\n".to_string());
+                };
+                if let Some(err) = self.wm_control_ready() {
+                    return ControlDispatch::Reply(err.to_string());
+                }
+                if self.wm.special_workspace_slot(special.as_str()).is_none()
+                    && self.wm.special_names().len() >= MAX_SPECIAL_WORKSPACES
+                {
+                    return ControlDispatch::Reply("err special workspace limit\n".to_string());
+                }
+                self.wm_handle_command(WmCommand::ToggleSpecial(special));
+                format!("ok wm-toggle-special {}\n", special.as_str())
             }
             Some("omarchy-close-window") => match self.dispatch_window_command(
                 parts,

@@ -34,6 +34,38 @@ pub const OPTION_REPEATING: u8 = 2;
 /// authority only on vertical pointer axis events.
 pub const KEYCODE_MOUSE_DOWN: u32 = 0x3fd;
 pub const KEYCODE_MOUSE_UP: u32 = 0x3fe;
+pub const MAX_SPECIAL_NAME_BYTES: usize = 32;
+
+/// Validated bounded inline named special-workspace token (Copy).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SpecialName {
+    bytes: [u8; MAX_SPECIAL_NAME_BYTES],
+    len: u8,
+}
+
+impl SpecialName {
+    pub fn parse(name: &str) -> Option<Self> {
+        if name.is_empty()
+            || name.len() > MAX_SPECIAL_NAME_BYTES
+            || !name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+        {
+            return None;
+        }
+        let mut bytes = [0u8; MAX_SPECIAL_NAME_BYTES];
+        bytes[..name.len()].copy_from_slice(name.as_bytes());
+        Some(Self {
+            bytes,
+            len: name.len() as u8,
+        })
+    }
+
+    pub fn as_str(&self) -> &str {
+        std::str::from_utf8(&self.bytes[..usize::from(self.len)]).unwrap_or("")
+    }
+}
+
 /// Closed native WM action vocabulary accepted from the adapter.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NativeAction {
@@ -59,6 +91,9 @@ pub enum NativeAction {
     SwitchWorkspacePrevious,
     MoveFocusedToWorkspace(usize),
     MoveFocusedToWorkspaceFollow(usize),
+    ToggleSpecial(SpecialName),
+    MoveFocusedToSpecial(SpecialName),
+    MoveFocusedToSpecialFollow(SpecialName),
 }
 
 const NATIVE_TOKENS: &[(&str, NativeAction)] = &[
@@ -92,6 +127,15 @@ impl NativeAction {
         if kind == "workspace_rel" {
             return parse_relative(raw).map(Self::SwitchWorkspaceRelative);
         }
+        if kind == "toggle_special" {
+            return SpecialName::parse(raw).map(Self::ToggleSpecial);
+        }
+        if kind == "move_focused_to_special_follow" {
+            return SpecialName::parse(raw).map(Self::MoveFocusedToSpecialFollow);
+        }
+        if kind == "move_focused_to_special" {
+            return SpecialName::parse(raw).map(Self::MoveFocusedToSpecial);
+        }
         let n = parse_slot(raw)?;
         match kind {
             "switch_workspace" => Some(Self::SwitchWorkspace(n)),
@@ -112,6 +156,11 @@ impl NativeAction {
             Self::SwitchWorkspacePrevious => "previous_workspace".to_string(),
             Self::MoveFocusedToWorkspace(n) => format!("move_workspace:{n}"),
             Self::MoveFocusedToWorkspaceFollow(n) => format!("move_workspace_follow:{n}"),
+            Self::ToggleSpecial(name) => format!("toggle_special:{}", name.as_str()),
+            Self::MoveFocusedToSpecial(name) => format!("move_special:{}", name.as_str()),
+            Self::MoveFocusedToSpecialFollow(name) => {
+                format!("move_special_follow:{}", name.as_str())
+            }
             _ => String::new(),
         }
     }

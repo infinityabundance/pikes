@@ -339,18 +339,18 @@ impl SessionState {
     }
 
     fn control_render_inspect_workspace(&self) -> Result<String, String> {
-        let current = self.wm.current_workspace();
+        let displayed = self.wm.effective_workspace();
         let area = self.usable_area_for(&self.layer_stack);
         let mut workspace_items = Vec::new();
         let mut window_items = Vec::new();
         let mut total = 0usize;
         let mut truncated = false;
-        for workspace in 0..WORKSPACE_COUNT {
+        for workspace in 0..self.wm.workspace_slots() {
             let order = self.wm.workspace_windows(workspace);
             let layout = self
                 .wm
                 .layout_in_output(workspace, self.wm_output_rect(), area);
-            let visible_count = if workspace == current {
+            let visible_count = if workspace == displayed {
                 layout.iter().filter(|(_, tile)| !tile.is_empty()).count()
             } else {
                 0
@@ -363,7 +363,7 @@ impl SessionState {
             let focus = self.wm.focused_in(workspace).map(surface_key_label);
             let mut entry = SchemaBuilder::new(&WORKSPACE_ENTRY_SCHEMA);
             entry.u64("id", workspace as u64 + 1);
-            entry.bool("active", workspace == current);
+            entry.bool("active", workspace == displayed);
             entry.null_label("focus", focus.as_deref());
             entry.u64("window_count", order.len() as u64);
             entry.u64("visible_count", visible_count as u64);
@@ -384,7 +384,7 @@ impl SessionState {
                 let (cfg_w, cfg_h, cfg_active) = self.control_window_configure(*key);
                 let (app_id, title) = self.window_labels(*key);
                 let focused = self.wm.focused_in(workspace) == Some(*key);
-                let visible = workspace == current && !tile.is_empty();
+                let visible = workspace == displayed && !tile.is_empty();
                 let mut w = SchemaBuilder::new(&WINDOW_ENTRY_SCHEMA);
                 w.label("key", &surface_key_label(*key));
                 w.u64("window_id", self.window_id_for(*key).unwrap_or(0));
@@ -420,7 +420,7 @@ impl SessionState {
         let mut b = SchemaBuilder::new(&INSPECT_WORKSPACE_SCHEMA);
         self.control_common(&mut b, "inspect");
         b.label("target", "workspace");
-        b.u64("workspace", current as u64 + 1);
+        b.u64("workspace", displayed as u64 + 1);
         b.u64("workspace_count", WORKSPACE_COUNT as u64);
         b.null_label("focus", focus.as_deref());
         b.raw("usable_area", "object", &rect_json);
@@ -909,7 +909,7 @@ impl SessionState {
         visible: bool,
         stack_index: Option<u32>,
     ) -> Result<String, String> {
-        let current = self.wm.current_workspace();
+        let current = self.wm.effective_workspace();
         let wm_tracked = self.wm.contains(key);
         let hidden_reason = if self.control_locked() {
             "locked_override"
@@ -1227,7 +1227,11 @@ impl SessionState {
         let before_focus = focus_before.map(surface_key_label);
         let after_focus = focus_after.map(surface_key_label);
         let mut workspace_items = Vec::new();
-        for workspace in 0..WORKSPACE_COUNT {
+        let slots = simulation
+            .before
+            .workspace_slots()
+            .max(simulation.after.workspace_slots());
+        for workspace in 0..slots {
             let order_before: Vec<String> = simulation
                 .before
                 .workspace_windows(workspace)
@@ -1243,7 +1247,7 @@ impl SessionState {
             let before_refs: Vec<&str> = order_before.iter().map(String::as_str).collect();
             let after_refs: Vec<&str> = order_after.iter().map(String::as_str).collect();
             let layout_after = simulation.after.layout_in_output(workspace, output, area);
-            let ws_visible = workspace == simulation.after.current_workspace();
+            let ws_visible = workspace == simulation.after.effective_workspace();
             let mut layout_items = Vec::new();
             for (index, key) in order_after_keys.iter().enumerate() {
                 let tile = layout_after

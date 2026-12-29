@@ -2642,3 +2642,51 @@ D56/D58/D59/D61/D62/D63/D64/D65/D66/D67/D68/D73/D82/D83/D84/D85/D86/D87/D88/D89/
   perf/interference gates PASS; container budget peak 1,070,784,512 B,
   swap.max=0, oom_kill=0. See `docs/decisions.md` D182 and `docs/evidence.md`
   D182.
+
+### D183 measured addition (bounded named special workspaces / scratchpad toggles)
+
+- **Scope:** pure `src/core/wm.rs` named special workspace model/commands and
+  effective-workspace scene/focus/layout/equality/auto-hide;
+  `src/session/status.rs` `wm_special_active`/`wm_special_count` + ordered
+  `special_entry` state lines; `src/session/control.rs`
+  `omarchy-toggle-special` / `special:<name>` move commands with limit/lock
+  guards; `src/session/control_plane.rs` effective displayed workspace,
+  special entries/windows and delta slots; `src/session/foreign_toplevel.rs`
+  allocated slot enumeration; `src/core/bindings.rs` closed special tokens;
+  `src/compat_adapter/hl_shim.lua` pinned-record classification with
+  consolidated follow/target handling (798/800 lines);
+  `src/compat_adapter/protocol.rs` bounded `SpecialName` tokens;
+  `src/compat_adapter/hypr_ipc.rs` special state/JSON/events/dispatch;
+  tests/courts and docs. No crate, dependency, protocol version or diagnose
+  schema change; no code moved or excluded.
+- **Deliberate measured revisions:** `ADAPTER_RUST_SLOC_BUDGET` 4,090 -> 4,400
+  (measured 4,272; 128 SLOC ~3.0% headroom) for bounded Hyprland IPC special
+  state/JSON/event/dispatch and protocol tokens; no shim revision (813 -> 798
+  by consolidating duplicated `window_move` target/follow classification with
+  identical behavior; 2-line headroom);
+  `HYPR_ADAPTER_BINARY_UNSTRIPPED_BYTES_BUDGET` 1,925,000 -> 2,050,000 B
+  (measured 1,973,984 B, +125,744 B; 76,016 B ~3.7% headroom). Authority,
+  deployment SLOC, stripped authority/deployment, stripped Hyprland adapter,
+  Lua adapter, focused module, dependency and RSS ceilings unchanged.
+- **Fresh measurements (`doctor-1798543999` PASS, `fmt-1798545450`/`5454` PASS,
+  `clippy-1798545457` PASS, `test-1798545463` 608/0/47, focused lib WM 19/0,
+  `compat_lua_adapter` 26/0, `pikes-compat-hypr` unit 18/0, `hypr_ipc_adapter`
+  4/0, `lua-adapter-court-1798544929` PASS, `usability-court-1798545107`/
+  `-1798545114` PASS 1/1 each, `wm-court-1798545014` 2/0,
+  `omarchy-court-1798545017` 7/0, `lock-court-1798545121` 4/0,
+  `capture-court-1798545125` 1/0, `budget-1798544947` pre-revision FAIL then
+  `budget-1798545516` PASS, `footprint-1798545010` `budget_verdict=yes`):**
+  authority production **42,903 / 43,100 SLOC** in 49 files
+  (`src/session/mod.rs` raw 6,719/6,830; control.rs 3,135/3,180;
+  control_presentation 487/500; control_plane 1,916/2,050; control_cli
+  1,190/1,300); adapter Rust **4,272 / 4,400**; Lua shim **798/800**; client
+  presentation 3,217/3,300; renderer 1,936/1,980; nested presenter
+  1,266/1,300; deployment **53,594 / 53,800 SLOC**; authority unstripped
+  36,291,512/37,300,000 B and stripped **4,245,216/4,300,000 B**; deployment
+  stripped **5,402,280/5,430,000 B**; Lua adapter 2,109,712/2,500,000 B and
+  625,736/1,048,576 B; Hyprland adapter **1,973,984/2,050,000 B** and
+  531,328/536,000 B; deps 64/70/125; ready RSS 5,512/6,144 KiB (budget),
+  baseline 5,664/6,144 KiB (footprint); idle CPU 0 ns / 0 ctx; container
+  budget peak 389,353,472 B, swap.max=0, oom_kill=0; perf/interference gates
+  PASS. See `docs/decisions.md` D183, `docs/evidence.md` D183 and
+  `docs/contracts.md` §86.
