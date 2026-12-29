@@ -9,6 +9,7 @@
 //! is dropped and counted while native bindings and the last-known-good
 //! binding table remain active.
 
+use std::collections::VecDeque;
 use std::fmt::Write as _;
 use std::io::{Read, Write};
 use std::net::Shutdown;
@@ -22,12 +23,15 @@ use rustix::net::sockopt::socket_peercred;
 use super::wayland::{SEAT_REPEAT_DELAY, SEAT_REPEAT_RATE};
 use super::{SessionLockPhase, SessionState, StateError};
 use crate::core::bindings::{
-    parse_action_token, validate_alias, validate_global_target, BindingAction, BindingRecord,
-    BindingTable, BINDING_OPTION_LOCKED, BINDING_OPTION_REPEATING, MAX_ALIAS_BYTES, MAX_BINDINGS,
+    is_axis_keycode, parse_action_token, supported_keycode, validate_alias, validate_global_target,
+    BindingAction, BindingRecord, BindingTable, BINDING_OPTION_LOCKED,
+    BINDING_OPTION_NON_CONSUMING, BINDING_OPTION_REPEATING, MAX_ALIAS_BYTES, MAX_BINDINGS,
+    MOD_ALLOWED_MASK,
 };
 use crate::core::input::MAX_KEYS_DOWN;
 use crate::core::journal::{BindingTableOutcome, JournalEvent};
 use crate::core::wm::WmConfig;
+use crate::core::SurfaceKey;
 
 const SOCKET_NAME: &str = "adapter.sock";
 const MAX_ADAPTER_LINE_BYTES: usize = 512;
@@ -35,15 +39,73 @@ const MAX_ADAPTER_WRITE_BUF: usize = 8192;
 const MAX_ADAPTER_LINES_PER_SERVICE: usize = 16;
 const BINDING_REPEAT_DELAY_MS: u64 = SEAT_REPEAT_DELAY as u64;
 const BINDING_REPEAT_INTERVAL_MS: u64 = (1000 / SEAT_REPEAT_RATE) as u64;
+pub(super) const MAX_ADAPTER_KEYS_HELD: usize = 8;
+pub(super) const ADAPTER_KEY_DEADLINE_MS: u64 = 1000;
+const MAX_ADAPTER_KEY_QUEUE: usize = 16;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct AdapterKeyRequest {
+    pub token: u64,
+    pub mods: u32,
+    pub keycode: u32,
+    pub down: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct HeldAdapterKey {
+    pub token: u64,
+    pub mods: u32,
+    pub keycode: u32,
+    pub target: SurfaceKey,
+    pub deadline: Instant,
+}
 
 fn parse_rec_options(raw: Option<&str>) -> Result<u8, &'static str> {
-    match raw {
-        None => Ok(0),
-        Some("locked") => Ok(BINDING_OPTION_LOCKED),
-        Some("repeating") => Ok(BINDING_OPTION_REPEATING),
-        Some("locked,repeating") => Ok(BINDING_OPTION_LOCKED | BINDING_OPTION_REPEATING),
-        Some(_) => Err("invalid_options"),
+    let Some(raw) = raw else {
+        return Ok(0);
+    };
+    let mut options = 0u8;
+    for opt in raw.split(',') {
+        match opt {
+            "locked" => options |= BINDING_OPTION_LOCKED,
+            "repeating" => options |= BINDING_OPTION_REPEATING,
+            "non_consuming" => options |= BINDING_OPTION_NON_CONSUMING,
+            _ => return Err("invalid_options"),
+        }
     }
+    Ok(options)
+}
+
+fn parse_key_request(parts: &[&str]) -> Result<AdapterKeyRequest, &'static str> {
+    if parts.len() != 5 || parts[0] != "key" {
+        return Err("invalid_key_request");
+    }
+    if parts[1].is_empty() || parts[1].len() > 20 || !parts[1].bytes().all(|b| b.is_ascii_digit()) {
+        return Err("invalid_key_token");
+    }
+    let token: u64 = parts[1].parse().map_err(|_| "invalid_key_token")?;
+    if token == 0 {
+        return Err("invalid_key_token");
+    }
+    let mods: u32 = parts[2].parse().map_err(|_| "invalid_key_mods")?;
+    if mods == 0 || mods & !MOD_ALLOWED_MASK != 0 {
+        return Err("invalid_key_mods");
+    }
+    let keycode: u32 = parts[3].parse().map_err(|_| "invalid_key_keycode")?;
+    if !supported_keycode(keycode) || is_axis_keycode(keycode) {
+        return Err("invalid_key_keycode");
+    }
+    let down = match parts[4] {
+        "down" => true,
+        "up" => false,
+        _ => return Err("invalid_key_state"),
+    };
+    Ok(AdapterKeyRequest {
+        token,
+        mods,
+        keycode,
+        down,
+    })
 }
 
 struct PendingInstall {
@@ -142,6 +204,10 @@ pub(super) struct AdapterBridge {
     dispatch_queued: u64,
     dispatch_dropped: u64,
     repeat: Vec<(u32, u32, Instant)>,
+    key_queue: VecDeque<AdapterKeyRequest>,
+    key_queued: u64,
+    key_dropped: u64,
+    key_rejected: u64,
 }
 
 impl AdapterBridge {
@@ -166,6 +232,46 @@ impl AdapterBridge {
             dispatch_queued: 0,
             dispatch_dropped: 0,
             repeat: Vec::new(),
+            key_queue: VecDeque::new(),
+            key_queued: 0,
+            key_dropped: 0,
+            key_rejected: 0,
+        }
+    }
+
+    pub(super) fn connection_active(&self) -> bool {
+        self.connection.is_some()
+    }
+
+    pub(super) fn disconnect_count(&self) -> u64 {
+        self.disconnects
+    }
+
+    fn clear_key_queue(&mut self) {
+        let dropped = self.key_queue.len() as u64;
+        self.key_queue.clear();
+        self.key_dropped = self.key_dropped.saturating_add(dropped);
+    }
+
+    pub(super) fn take_key_requests(&mut self) -> Vec<AdapterKeyRequest> {
+        self.key_queue.drain(..).collect()
+    }
+
+    pub(super) fn note_key_rejected(&mut self) {
+        self.key_rejected = self.key_rejected.saturating_add(1);
+    }
+
+    fn handle_key_line(&mut self, parts: &[&str]) {
+        match parse_key_request(parts) {
+            Ok(request) => {
+                if self.key_queue.len() >= MAX_ADAPTER_KEY_QUEUE {
+                    self.key_dropped = self.key_dropped.saturating_add(1);
+                    return;
+                }
+                self.key_queue.push_back(request);
+                self.key_queued = self.key_queued.saturating_add(1);
+            }
+            Err(_) => self.note_key_rejected(),
         }
     }
 
@@ -325,6 +431,7 @@ impl AdapterBridge {
         }
         if self.connection.take().is_some() {
             self.disconnects = self.disconnects.saturating_add(1);
+            self.clear_key_queue();
         }
         self.accepted = self.accepted.saturating_add(1);
         self.connection = Some(AdapterConnection::new(stream));
@@ -403,6 +510,7 @@ impl AdapterBridge {
         if let Some(conn) = self.connection.take() {
             let _ = conn.stream.shutdown(Shutdown::Both);
             self.disconnects = self.disconnects.saturating_add(1);
+            self.clear_key_queue();
         }
     }
 
@@ -430,6 +538,10 @@ impl AdapterBridge {
             .as_ref()
             .is_some_and(|conn| conn.pending.is_some());
         let command = parts.first().copied();
+        if pending_open && command == Some("key") {
+            self.note_key_rejected();
+            return;
+        }
         if pending_open && !matches!(command, Some("rec" | "cfg" | "end" | "install")) {
             if let Some(pending) = self
                 .connection
@@ -564,6 +676,7 @@ impl AdapterBridge {
                     .config
                     .push((parts[1].to_string(), parts[2].to_string()));
             }
+            Some("key") => self.handle_key_line(&parts),
             Some("end") => {
                 let token = match parts.len() {
                     2 => parts[1].parse::<u64>().ok(),
@@ -637,6 +750,9 @@ impl AdapterBridge {
         let _ = writeln!(out, "adapter_installs_rejected={}", self.installs_rejected);
         let _ = writeln!(out, "adapter_dispatch_queued={}", self.dispatch_queued);
         let _ = writeln!(out, "adapter_dispatch_dropped={}", self.dispatch_dropped);
+        let _ = writeln!(out, "adapter_key_queued={}", self.key_queued);
+        let _ = writeln!(out, "adapter_key_dropped={}", self.key_dropped);
+        let _ = writeln!(out, "adapter_key_rejected={}", self.key_rejected);
         let _ = writeln!(
             out,
             "bindings_installed={}",
@@ -694,13 +810,16 @@ impl SessionState {
         let Some((action, options)) = self.adapter.match_binding(keycode, depressed) else {
             return false;
         };
-        self.wm.consume_key(keycode);
+        let consume = options & BINDING_OPTION_NON_CONSUMING == 0;
+        if consume {
+            self.wm.consume_key(keycode);
+        }
         if options & BINDING_OPTION_REPEATING != 0 {
             self.adapter
                 .start_repeat(keycode, depressed, Instant::now());
         }
         self.dispatch_adapter_action(keycode, action, false);
-        true
+        consume
     }
 
     /// Match a vertical pointer-wheel pseudo-key chord against the configured
@@ -738,13 +857,16 @@ impl SessionState {
         if options & BINDING_OPTION_LOCKED == 0 || matches!(action, BindingAction::Native(_)) {
             return false;
         }
-        self.wm.consume_key(keycode);
+        let consume = options & BINDING_OPTION_NON_CONSUMING == 0;
+        if consume {
+            self.wm.consume_key(keycode);
+        }
         if options & BINDING_OPTION_REPEATING != 0 {
             self.adapter
                 .start_repeat(keycode, depressed, Instant::now());
         }
         self.dispatch_adapter_action(keycode, action, true);
-        true
+        consume
     }
 
     pub(super) fn binding_repeat_next_deadline(&self) -> Option<Instant> {
@@ -842,7 +964,18 @@ impl SessionState {
         let before_ok = self.adapter.installs_ok();
         let before_rejected = self.adapter.installs_rejected();
         let before_generation = self.adapter.bindings_generation();
+        let before_disconnects = self.adapter.disconnect_count();
+        let was_connected = self.adapter.connection_active();
         self.adapter.service();
+        if self.adapter.disconnect_count() > before_disconnects && was_connected {
+            self.release_all_adapter_keys();
+        }
+        let now = Instant::now();
+        let requests = self.adapter.take_key_requests();
+        for request in requests {
+            self.handle_adapter_key_request(request, now);
+        }
+        self.process_adapter_keys(now);
         if let Some(ready) = self.adapter.take_ready() {
             self.admit_adapter_install(ready);
         }

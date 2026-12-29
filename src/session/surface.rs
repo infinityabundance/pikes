@@ -77,6 +77,12 @@ impl SurfaceHierarchy {
             .is_some_and(|node| matches!(node.role, NodeRole::Toplevel))
     }
 
+    pub fn is_layer(&self, key: SurfaceKey) -> bool {
+        self.nodes
+            .get(&key)
+            .is_some_and(|node| matches!(node.role, NodeRole::Layer))
+    }
+
     pub fn is_subsurface(&self, key: SurfaceKey) -> bool {
         self.nodes
             .get(&key)

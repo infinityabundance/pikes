@@ -470,17 +470,23 @@ and D95 bounded subprocess completion status):
   `follow=false`), and installed configured tables replace the authority
   default shortcut table entirely (unbound chords pass to the focused client;
   failed reload/adapter loss keeps last-known-good).
-- **Unsupported/live gaps still open:** arbitrary Lua function callbacks
-  (closures with runtime state), general special/group/layout/monitor/shell
-  dispatch constructors (D183 implements only the bounded named special-
-  workspace `toggle_special`/`workspace="special:<name>"` move subset),
-  mouse/device bind options (`locked`/`repeating` accepted for
-    exec/global per D180 §84), workspaces beyond
-  10, window rules/monitors/layers/animations/curves/gestures/env effects
-  (recorded by the shim, not applied by the authority), autostart/timer
-  callbacks, `hyprctl`/`.socket*`/`omarchy-shell` IPC, Quickshell, arbitrary
-  user Lua modules that need host APIs beyond the bounded shim, and
-  load-time shell execution. `omarchy-launch-terminal` invokes
+- **Unsupported/live gaps still open:** D193 executes bounded persistent
+  external Lua binding callbacks/timers/live window queries/tag derivation
+  and closed `send_key_state` actions (including the 7 formerly skipped
+  `callback_lua` binds), but `hl.on` event callbacks remain recorded-only and
+  never executed, and workspace modes/`get_windows({tag})`, runtime
+  `hl.config`, authority-owned window-rule/tag/pin effects and arbitrary Lua
+  function closures beyond the bounded callback table remain deferred.
+  General special/group/layout/monitor/shell dispatch constructors (D183
+  implements only the bounded named special-workspace
+  `toggle_special`/`workspace="special:<name>"` move subset), mouse/device
+  bind options (`locked`/`repeating` accepted for exec/global per D180 §84),
+  workspaces beyond 10, window rules/monitors/layers/animations/curves/
+  gestures/env effects (recorded by the shim, not applied by the authority),
+  autostart callbacks, `hyprctl`/`.socket*`/`omarchy-shell` IPC, Quickshell,
+  `jis.lua` KP_Add/asciicircum, real IME/Fcitx, plugin ABI, XWayland,
+  arbitrary user Lua modules that need host APIs beyond the bounded shim, and
+  load-time shell execution remain open. `omarchy-launch-terminal` invokes
   caller. `omarchy-launch-terminal` invokes
   `omarchy-cmd-terminal-cwd`, which logs a nonfatal `hyprctl: command not
   found` in the lab and falls back to `$HOME`; no `hyprctl` compatibility is
@@ -1129,10 +1135,12 @@ values must be `verified:<outcome>[:<mechanism>]` in the differential gate.
   floating/fullscreen/maximized/lone/inactive-axis unchanged, advances
   layout intent/cache and survives worker replacement; lock suppresses it
   without WM state change. Pinned unmodified Omarchy install is now
-  `records=206 native=67 aliases=88 globals=51 skipped=46` (`dispatch:15`,
-  `keys_unsupported:8`, `window_move:5`, `focus_monitor:2`,
-  `callback_expression:8`, `callback_lua:7`, `window_resize:1`; no
-  `option_unsupported`); D180 policy keeps native options explicitly skipped
+  `records=213 native=67 aliases=95 globals=51 skipped=39` (D193 moves the 7
+  `callback_lua` binds to callback aliases; remaining reasons
+  `callback_expression:8`, `dispatch:15`, `focus_monitor:2`,
+  `keys_unsupported:8`, `window_move:5`, `window_resize:1`; no
+  `option_unsupported`, `lua-adapter-court-1798569152`); D180 policy keeps
+  native options explicitly skipped
   (`option_unsupported`) and authority-rejected (`invalid_options`). Real
   unmodified pinned Lua court `lua-adapter-court-1798548719` PASS proves real
   foot `SUPER+code:20`/`code:21` geometry `12+141,167+141 -> 12+41,67+241 ->
@@ -1267,3 +1275,51 @@ values must be `verified:<outcome>[:<mechanism>]` in the differential gate.
   physical or differential Hyprland certification claim. See
   `docs/decisions.md` D192, `docs/evidence.md` D192 and `docs/contracts.md`
   §93.
+- **D193 follow-up — persistent external Lua runtime and universal clipboard:**
+  pinned `default/hypr/bindings/clipboard.lua` defines `send_shortcut_once`
+  (`hl.dispatch(hl.dsp.send_key_state({mods,key,state="down"}))` plus a 50 ms
+  one-shot `hl.timer` for `state="up"`), `active_window_is_terminal` checking
+  `window.tags` with trailing `*` stripped for `"terminal"`, and binds
+  `SUPER+A/C/V/X` (with `o.universal_paste` on `SUPER+V`); pinned
+  `default/hypr/apps/terminals.lua` derives `+terminal` from a full-match
+  class regex over Alacritty/kitty/ghostty/foot/…/`org.omarchy.*`/`TUI.*`.
+  D193 keeps all Lua and callback execution in the external
+  `pikes-compat-lua` process with a single `src/compat_adapter/hl_shim.lua`
+  `--serve` loop: bounded callback table (128), timers (32, 1..=60000 ms,
+  oneshot/repeat), pcall-bounded/redacted errors, bounded stdout line sink,
+  atomic candidate-runtime reload that retains the old runtime and bindings on
+  rejected/malformed config and clears old timers on swap, and process-group
+  termination on quit/drop. `hl.on` is still recorded only (event execution
+  deferred). Live `hl.get_active_window()`/`hl.get_window(id)` read a bounded
+  adapter snapshot from `omarchy-state` with class/title/workspace/geometry/
+  flags/tags; the shim emits bounded `rule` records (match
+  class/title/initial_title/tag + tag `+/-name`) compiled by the std-only
+  bounded full-match matcher `src/compat_adapter/rule_match.rs` (closed PCRE
+  subset, pattern 1024 B, 512 nodes, 8192-step budget, match limits); the
+  adapter derives active-window tags and does not yet apply rules in the
+  authority (tags/pin/authority-owned rules remain open). Closed
+  `send_key_state` accepts only `A/C/V/X` and `SHIFT/CTRL/ALT/SUPER`, emitting
+  `action key_state` lines translated to authority
+  `key <token> <mods> <keycode> <down|up>`; other dispatch kinds remain
+  rejected and runtime `hl.config` is counted `runtime_config_ignored`. The
+  authority validates/queues typed key lines outside install (queue 16, held 8,
+  1000 ms deadline, duplicate/stale/mismatch rejection, counters), requires WM
+  enabled + unlocked + live toplevel/mapped layer focus, delivers explicit
+  temporary modifiers without merging physical state or mutating `InputState`,
+  uses clipboard-only serial provenance (no popup-grab authorization), and
+  auto-releases on up/timeout/lock/focus change/target or adapter disconnect.
+  Pinned install counts are now `records=213 native=67 aliases=95 globals=51
+  skipped=39`. Fresh real-app proof: `usability-court-1798569159`/`-1798569169`
+  (GTK3 copy observed by real `wl-paste` = `hello`; real `wl-copy` sentinel
+  pasted into GTK entry = `paste-sentinel`; terminal-tagged foot exact bytes
+  `terminal-paste` via synthetic `CTRL+SHIFT+V`; no stuck modifiers; lock
+  refuses key_state with no leak; adapter kill releases; reload cancels old
+  timer; hostile `error(...)` redacted and callback continues; infinite-loop
+  callback times out while authority input stays responsive; malformed reload
+  keeps old runtime) and `working-day-court-1798569180`/`-1798569196`
+  (`universal_clipboard` PASS, 19/3/5/0 across 27 scenarios). Explicit
+  deferred non-claims: `hl.on` event execution, workspace modes /
+  `get_windows({tag})`, runtime `hl.config`, authority-owned tags/pin,
+  `hyprctl dispatch o.universal_paste`, `jis.lua` KP_Add/asciicircum, real
+  IME/Fcitx, plugin ABI and XWayland. See `docs/decisions.md` D193,
+  `docs/evidence.md` D193 and `docs/contracts.md` §94.

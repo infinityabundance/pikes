@@ -22,6 +22,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -74,6 +75,8 @@ const KEY_P: u32 = 25;
 const KEY_DE_U_UMLAUT: u32 = 26;
 const KEY_RETURN: u32 = 28;
 const KEY_LEFTCTRL: u32 = 29;
+const KEY_LEFTMETA: u32 = 125;
+const KEY_V: u32 = 47;
 const KEY_A: u32 = 30;
 const KEY_D: u32 = 32;
 const KEY_H: u32 = 35;
@@ -87,7 +90,11 @@ const KEY_Z: u32 = 44;
 const KEY_C: u32 = 46;
 const KEY_B: u32 = 48;
 const KEY_F1: u32 = 59;
+const KEY_F2: u32 = 60;
+const KEY_F3: u32 = 61;
+const KEY_F4: u32 = 62;
 const KEY_F5: u32 = 63;
+const KEY_F6: u32 = 64;
 const KEY_NUMLOCK: u32 = 69;
 const KEY_KP7: u32 = 71;
 const KEY_KP8: u32 = 72;
@@ -1217,6 +1224,14 @@ impl AdapterProc {
     fn alive(&mut self) -> bool {
         !self.reaped && matches!(self.child.try_wait(), Ok(None))
     }
+
+    fn kill(&mut self) {
+        if self.alive() {
+            let _ = self.child.kill();
+        }
+        let _ = self.child.wait();
+        self.reaped = true;
+    }
 }
 
 impl Drop for AdapterProc {
@@ -2152,7 +2167,9 @@ fn everyday_real_application_usability_court_summary() {
     sess.quit();
 
     // ===================== Session B: Omarchy shortcut tokens ==============
-    let mut sess_b = SessionProc::launch_with_input_source_wm(1000, 3000);
+    let (wl_copy, wl_paste, clipboard_allowlist) = pinned_clipboard_tools();
+    let mut sess_b =
+        SessionProc::launch_with_input_source_wm_and_data_control(1000, 3000, &clipboard_allowlist);
     sess_b.wait_epoch_running(1, T);
     let fx = setup_adapter_fixture(&sess_b);
     let adapter_log = sess_b.runtime_dir.join("adapter.log");
@@ -2164,9 +2181,9 @@ fn everyday_real_application_usability_court_summary() {
             s.get("adapter_connected").map(String::as_str) == Some("1")
                 && s.get("bindings_installed").map(String::as_str) == Some("1")
                 && status_u64(s, "bindings_generation") == 1
-                && status_u64(s, "bindings_records") == 206
+                && status_u64(s, "bindings_records") == 213
                 && status_u64(s, "bindings_native") == 67
-                && status_u64(s, "bindings_aliases") == 88
+                && status_u64(s, "bindings_aliases") == 95
                 && status_u64(s, "bindings_globals") == 51
                 && s.get("bindings_rejected").map(String::as_str) == Some("0")
         },
@@ -2174,13 +2191,13 @@ fn everyday_real_application_usability_court_summary() {
     );
     wait_adapter_log(
         &mut adapter,
-        "event install_ok reload=0 gen=1 records=206 native=67 aliases=88 skipped=46 duplicate_shadows=0 globals=51",
+        "event install_ok reload=0 gen=1 records=213 native=67 aliases=95 skipped=39 duplicate_shadows=0 globals=51",
         "pinned Omarchy install summary",
     );
     assert_eq!(initial["adapter_installs_ok"], "1");
     assert_eq!(initial["adapter_installs_rejected"], "0");
     lines.push(
-        "scenario=omarchy_pinned_install result=PASS adapter=pikes-compat-lua+lua-5.5.1 records=206 native=67 aliases=88 globals=51 skipped=46 rejected=0".to_string(),
+        "scenario=omarchy_pinned_install result=PASS adapter=pikes-compat-lua+lua-5.5.1 records=213 native=67 aliases=95 globals=51 skipped=39 rejected=0".to_string(),
     );
 
     let mut broker_b = InputBroker::connect(&sess_b);
@@ -2268,7 +2285,7 @@ fn everyday_real_application_usability_court_summary() {
     .expect("resized foot pixel boundary oracle");
     let st = sess_b.status();
     assert_eq!(st["bindings_generation"], "1");
-    assert_eq!(st["bindings_records"], "206");
+    assert_eq!(st["bindings_records"], "213");
     assert_eq!(st["bindings_native"], "67");
     broker_b.modifiers(MOD_SUPER, 0, 0, 0);
     broker_b.tap(KEY_EQUAL);
@@ -2299,7 +2316,216 @@ fn everyday_real_application_usability_court_summary() {
     .expect("foot windows retired");
     wait_quiet(&sess_b, "post-resize foot retirement");
     lines.push(format!(
-        "scenario=omarchy_keyboard_resize result=PASS app=foot-{foot_version} bindings=SUPER+code:20/21 input=trusted-source before=12+141,167+141 resized=12+41,67+241 restored=12+141,167+141 pixel_oracle=background_gap_swap bindings_generation=1 records=206 native=67"
+        "scenario=omarchy_keyboard_resize result=PASS app=foot-{foot_version} bindings=SUPER+code:20/21 input=trusted-source before=12+141,167+141 resized=12+41,67+241 restored=12+141,167+141 pixel_oracle=background_gap_swap bindings_generation=1 records=213 native=67"
+    ));
+
+    // --- D193: pinned universal clipboard callbacks, timers and key_state ---
+    let gtk_bin_b = compile_fixture(
+        &fixture_dir_b,
+        "gtk_app.c",
+        GTK_APP_SRC,
+        "pikes-gtk-fixture",
+        "gcc",
+        Some("gtk+-3.0"),
+        &[],
+    );
+    let mut gtk_b = spawn_app(&sess_b, &gtk_bin_b, "gtk", AppKind::Gtk);
+    wait_log_line(&mut gtk_b, "ready", APP_T);
+    let gtk_entry_b = wait_window(&sess_b, GTK_APP_ID, APP_T);
+    let gtk_key_b = str_field(&gtk_entry_b, "key").to_string();
+    click_entry(&mut broker_b, &sess_b, GTK_APP_ID);
+    wait_quiet(&sess_b, "GTK focused for universal clipboard");
+    wait_focus(&sess_b, &gtk_key_b, "GTK focus for universal clipboard");
+    for key in [KEY_H, KEY_E, KEY_L, KEY_L, KEY_O] {
+        broker_b.tap(key);
+    }
+    wait_last_prefix(
+        &mut gtk_b,
+        "entry=",
+        "entry=hello",
+        LOG_T,
+        "GTK text before universal copy",
+    );
+    let clip_queued_before = status_u64(&sess_b.status(), "adapter_key_queued");
+    // Pinned clipboard.lua SUPER+A callback -> synthetic Ctrl+A (keycode 30).
+    trigger_super_key(&mut broker_b, KEY_A);
+    wait_adapter_key_state(
+        &mut adapter,
+        MOD_CTRL,
+        KEY_A,
+        "up",
+        1,
+        "SUPER+A synthetic Ctrl+A",
+    );
+    wait_adapter_keys_released(
+        &sess_b,
+        &mut adapter,
+        clip_queued_before + 2,
+        "SUPER+A synthetic key released",
+    );
+    // Pinned SUPER+C callback -> synthetic Ctrl+C (keycode 46) copy.
+    trigger_super_key(&mut broker_b, KEY_C);
+    wait_adapter_key_state(
+        &mut adapter,
+        MOD_CTRL,
+        KEY_C,
+        "up",
+        1,
+        "SUPER+C synthetic Ctrl+C",
+    );
+    wait_adapter_keys_released(
+        &sess_b,
+        &mut adapter,
+        clip_queued_before + 4,
+        "SUPER+C synthetic key released",
+    );
+    let copied = wait_wl_paste(
+        &sess_b,
+        &wl_paste,
+        b"hello",
+        "real wl-paste observes GTK universal copy",
+    );
+    assert_eq!(copied, b"hello");
+    // Real wl-copy publishes a sentinel; pinned SUPER+V paste through the
+    // external runtime must deliver synthetic Ctrl+V into the focused GTK entry.
+    wl_copy_ok(&sess_b, &wl_copy, "paste-sentinel");
+    clear_entry(
+        &mut broker_b,
+        &mut gtk_b,
+        "entry=",
+        "GTK clear before universal paste",
+    );
+    trigger_super_key(&mut broker_b, KEY_V);
+    wait_adapter_key_state(
+        &mut adapter,
+        MOD_CTRL,
+        KEY_V,
+        "up",
+        1,
+        "SUPER+V synthetic Ctrl+V",
+    );
+    wait_last_prefix(
+        &mut gtk_b,
+        "entry=",
+        "entry=paste-sentinel",
+        LOG_T,
+        "GTK entry receives wl-copy sentinel via pinned SUPER+V",
+    );
+    wait_adapter_keys_released(
+        &sess_b,
+        &mut adapter,
+        clip_queued_before + 6,
+        "SUPER+V synthetic key released",
+    );
+    let st_after_paste = sess_b.status();
+    assert_eq!(
+        st_after_paste["keys_down"], "0",
+        "synthetic paste left keys down"
+    );
+    assert_eq!(
+        st_after_paste["modifiers_active"], "0",
+        "synthetic paste left modifiers active"
+    );
+    assert_eq!(st_after_paste["adapter_key_pending"], "0");
+    broker_b.tap(KEY_X);
+    wait_last_prefix(
+        &mut gtk_b,
+        "entry=",
+        "entry=paste-sentinelx",
+        LOG_T,
+        "physical typing works after synthetic clipboard chord",
+    );
+    gtk_b.assert_alive("GTK universal clipboard");
+    // Real foot terminal: tags.lua terminal rule selects CTRL SHIFT V paste.
+    wl_copy_ok(&sess_b, &wl_copy, "terminal-paste");
+    let mut clip_foot = spawn_terminal_keys(&sess_b, &terminal_bin_b, "clip-foot");
+    wait_terminal_ready(&mut clip_foot, APP_T);
+    let foot_window = wait_window(&sess_b, "foot", APP_T);
+    let foot_key = str_field(&foot_window, "key").to_string();
+    focus_app(&sess_b, "foot");
+    wait_quiet(&sess_b, "focus foot for universal clipboard");
+    wait_focus(&sess_b, &foot_key, "foot focus for universal clipboard");
+    let foot_bytes_before = terminal_rx_bytes(&clip_foot.proof).len();
+    trigger_super_key(&mut broker_b, KEY_V);
+    wait_adapter_key_state(
+        &mut adapter,
+        MOD_CTRL | MOD_SHIFT,
+        KEY_V,
+        "up",
+        1,
+        "SUPER+V terminal synthetic Ctrl+Shift+V",
+    );
+    wait_until(
+        || terminal_rx_bytes(&clip_foot.proof)[foot_bytes_before..] == b"terminal-paste"[..],
+        LOG_T,
+        "foot receives exact pasted clipboard bytes",
+    )
+    .unwrap_or_else(|e| {
+        panic!(
+            "{e}; foot_rx={:?} adapter_log={:?}",
+            hex_bytes(&terminal_rx_bytes(&clip_foot.proof)),
+            bounded(&adapter.log_text())
+        )
+    });
+    wait_adapter_keys_released(
+        &sess_b,
+        &mut adapter,
+        clip_queued_before + 8,
+        "terminal synthetic key released",
+    );
+    clip_foot.assert_alive("foot universal paste");
+    broker_b.tap(KEY_Q);
+    wait_until(
+        || terminal_rx_bytes(&clip_foot.proof)[foot_bytes_before..] == b"terminal-pasteq"[..],
+        LOG_T,
+        "physical typing works in foot after universal paste",
+    )
+    .unwrap_or_else(|e| {
+        panic!(
+            "{e}; foot_rx={:?}",
+            hex_bytes(&terminal_rx_bytes(&clip_foot.proof))
+        )
+    });
+    let st_after_foot = sess_b.status();
+    assert_eq!(st_after_foot["keys_down"], "0");
+    assert_eq!(st_after_foot["modifiers_active"], "0");
+    assert_eq!(st_after_foot["adapter_key_pending"], "0");
+    assert_eq!(st_after_foot["bindings_records"], "213");
+    assert_eq!(st_after_foot["bindings_aliases"], "95");
+    let key_state_log = adapter.log_text();
+    for needle in [
+        "mods=4 keycode=30 state=down",
+        "mods=4 keycode=30 state=up",
+        "mods=4 keycode=46 state=down",
+        "mods=4 keycode=46 state=up",
+        "mods=4 keycode=47 state=down",
+        "mods=4 keycode=47 state=up",
+        "mods=5 keycode=47 state=down",
+        "mods=5 keycode=47 state=up",
+    ] {
+        assert!(
+            key_state_log.lines().any(|line| line.contains(needle)),
+            "adapter log missing {needle:?}: {:?}",
+            bounded(&key_state_log)
+        );
+    }
+    assert!(key_state_log.contains("event callback_dispatch"));
+    assert!(key_state_log.contains("status=ok"));
+    clip_foot.terminate();
+    wait_until(
+        || {
+            let ws = inspect_workspace(&sess_b);
+            array_field(&ws, "windows")
+                .iter()
+                .all(|w| w.field("app_id").and_then(JsonValue::as_str) != Some("foot"))
+        },
+        T,
+        "clipboard foot retired",
+    )
+    .expect("clipboard foot retired");
+    wait_quiet(&sess_b, "post-clipboard foot retirement");
+    lines.push(format!(
+        "scenario=omarchy_universal_clipboard result=PASS adapter=pikes-compat-lua+lua-5.5.1 bindings=SUPER+A/C/V/X gtk=gtk3-{gtk_version} gtk_copy_wl_paste=hello gtk_paste_entry=paste-sentinel gtk_timer_up=true terminal=foot-{foot_version} foot_paste_bytes=terminal-paste terminal_mods=CTRL+SHIFT key_state_ops=8 no_stuck_modifiers=true physical_typing_after=true"
     ));
 
     // Bare non-typing pinned tokens (media/brightness/PRINT) install with
@@ -2399,22 +2625,10 @@ fn everyday_real_application_usability_court_summary() {
     ));
 
     // --- Locked/repeating options with a real GTK app focused ---
-    let gtk_bin_b = compile_fixture(
-        &fixture_dir_b,
-        "gtk_app.c",
-        GTK_APP_SRC,
-        "pikes-gtk-fixture",
-        "gcc",
-        Some("gtk+-3.0"),
-        &[],
-    );
-    let mut gtk_b = spawn_app(&sess_b, &gtk_bin_b, "gtk", AppKind::Gtk);
-    wait_log_line(&mut gtk_b, "ready", APP_T);
-    let gtk_entry_b = wait_window(&sess_b, GTK_APP_ID, APP_T);
-    let gtk_key_b = str_field(&gtk_entry_b, "key").to_string();
     click_entry(&mut broker_b, &sess_b, GTK_APP_ID);
     wait_quiet(&sess_b, "GTK focused before lock");
     wait_focus(&sess_b, &gtk_key_b, "GTK focus before lock");
+    clear_entry(&mut broker_b, &mut gtk_b, "entry=", "GTK clear before lock");
     let gtk_log_before_lock = gtk_b.log_text();
     let bright_before = proof_line_count(&fx.proof, "USABILITY_BRIGHTNESS_UP");
     let mic_before = proof_line_count(&fx.proof, "USABILITY_MIC_UNLOCKED");
@@ -2568,6 +2782,377 @@ fn everyday_real_application_usability_court_summary() {
         volume_before_lock, locked_volume
     ));
 
+    // --- D193: persistent runtime robustness, lock refusal and adapter loss ---
+    let r1_config = "hl.bind(\"SUPER + F1\", function()\n\
+        hl.dispatch(hl.dsp.send_key_state({ mods = \"CTRL\", key = \"A\", state = \"down\" }))\n\
+        hl.timer(function()\n\
+          hl.dispatch(hl.dsp.send_key_state({ mods = \"CTRL\", key = \"A\", state = \"up\" }))\n\
+        end, { timeout = 2000, type = \"oneshot\" })\n\
+        end)\n";
+    fs::write(&fx.config, r1_config).expect("write timer cancel config");
+    adapter.send_line("reload");
+    wait_adapter_log(
+        &mut adapter,
+        "event install_ok reload=1 gen=3 records=1 native=0 aliases=1 skipped=0",
+        "timer cancel config install",
+    );
+    wait_adapter_status(
+        &sess_b,
+        &mut adapter,
+        |s| status_u64(s, "bindings_generation") == 3 && status_u64(s, "bindings_records") == 1,
+        "timer cancel bindings installed",
+    );
+    let a_down_before = adapter_log_count(&adapter, "mods=4 keycode=30 state=down");
+    let a_up_before = adapter_log_count(&adapter, "mods=4 keycode=30 state=up");
+    trigger_super_key(&mut broker_b, KEY_F1);
+    wait_adapter_key_state(
+        &mut adapter,
+        MOD_CTRL,
+        KEY_A,
+        "down",
+        a_down_before + 1,
+        "timer cancel key down",
+    );
+    wait_adapter_status(
+        &sess_b,
+        &mut adapter,
+        |s| status_u64(s, "adapter_key_pending") == 1,
+        "timer cancel key pending",
+    );
+    let r2_config = "hl.bind(\"SUPER + F2\", function() error(\"hostile callback boom\") end)\n\
+        hl.bind(\"SUPER + F3\", function()\n\
+          hl.dispatch(hl.dsp.send_key_state({ mods = \"CTRL\", key = \"X\", state = \"down\" }))\n\
+          hl.dispatch(hl.dsp.send_key_state({ mods = \"CTRL\", key = \"X\", state = \"up\" }))\n\
+        end)\n\
+        hl.bind(\"SUPER + F4\", function()\n\
+          hl.dispatch(hl.dsp.send_key_state({ mods = \"CTRL\", key = \"A\", state = \"down\" }))\n\
+          hl.timer(function()\n\
+            hl.dispatch(hl.dsp.send_key_state({ mods = \"CTRL\", key = \"A\", state = \"up\" }))\n\
+          end, { timeout = 5000, type = \"oneshot\" })\n\
+        end)\n\
+        hl.bind(\"SUPER + F6\", function()\n\
+          hl.dispatch(hl.dsp.send_key_state({ mods = \"CTRL\", key = \"V\", state = \"down\" }))\n\
+          hl.timer(function()\n\
+            hl.dispatch(hl.dsp.send_key_state({ mods = \"CTRL\", key = \"V\", state = \"up\" }))\n\
+          end, { timeout = 50, type = \"oneshot\" })\n\
+        end, { locked = true })\n";
+    fs::write(&fx.config, r2_config).expect("write runtime robustness config");
+    adapter.send_line("reload");
+    wait_adapter_log(
+        &mut adapter,
+        "event install_ok reload=1 gen=4 records=4 native=0 aliases=4 skipped=0",
+        "runtime robustness config install",
+    );
+    wait_adapter_log_count(
+        &mut adapter,
+        "event runtime_swap old_timers=1",
+        1,
+        "reload swapped runtime with pending timer",
+    );
+    wait_adapter_status(
+        &sess_b,
+        &mut adapter,
+        |s| status_u64(s, "bindings_generation") == 4 && status_u64(s, "bindings_records") == 4,
+        "runtime robustness bindings installed",
+    );
+    thread::sleep(Duration::from_millis(2100));
+    assert_eq!(
+        adapter_log_count(&adapter, "keycode=30 state=up"),
+        a_up_before,
+        "cancelled reload timer still executed: {:?}",
+        bounded(&adapter.log_text())
+    );
+    wait_adapter_status(
+        &sess_b,
+        &mut adapter,
+        |s| status_u64(s, "adapter_key_pending") == 0,
+        "authority deadline release after reload timer cancel",
+    );
+    let st = sess_b.status();
+    assert_eq!(st["keys_down"], "0");
+    assert_eq!(st["modifiers_active"], "0");
+
+    // Hostile callback error is pcall-bounded, redacted, and runtime survives.
+    let done_before = adapter_log_count(&adapter, "event callback_done id=");
+    trigger_super_key(&mut broker_b, KEY_F2);
+    wait_adapter_log_count(
+        &mut adapter,
+        "event callback_error id=",
+        1,
+        "hostile callback error bounded",
+    );
+    assert!(
+        !adapter.log_text().contains("hostile callback boom"),
+        "raw Lua error text leaked into adapter log: {:?}",
+        bounded(&adapter.log_text())
+    );
+    let x_down_before = adapter_log_count(&adapter, "mods=4 keycode=45 state=down");
+    let x_up_before = adapter_log_count(&adapter, "mods=4 keycode=45 state=up");
+    trigger_super_key(&mut broker_b, KEY_F3);
+    wait_adapter_key_state(
+        &mut adapter,
+        MOD_CTRL,
+        KEY_X,
+        "down",
+        x_down_before + 1,
+        "callback after hostile error down",
+    );
+    wait_adapter_key_state(
+        &mut adapter,
+        MOD_CTRL,
+        KEY_X,
+        "up",
+        x_up_before + 1,
+        "callback after hostile error up",
+    );
+    wait_adapter_log_count(
+        &mut adapter,
+        "event callback_done id=",
+        done_before + 1,
+        "callback after hostile error completes",
+    );
+    wait_adapter_status(
+        &sess_b,
+        &mut adapter,
+        |s| status_u64(s, "adapter_key_pending") == 0,
+        "callback after hostile error released",
+    );
+    assert!(adapter.alive(), "adapter died after hostile callback error");
+
+    // Rejected reload keeps the old persistent runtime and its callback
+    // bindings working (last-known-good runtime, not just bindings table).
+    fs::write(&fx.config, "hl.bind(\n").expect("write malformed reload config");
+    adapter.send_line("reload");
+    wait_adapter_log(
+        &mut adapter,
+        "event reload_error reason=lua error:",
+        "malformed reload rejected while runtime active",
+    );
+    wait_adapter_status(
+        &sess_b,
+        &mut adapter,
+        |s| status_u64(s, "bindings_generation") == 4 && status_u64(s, "bindings_records") == 4,
+        "malformed reload retains last-known-good table",
+    );
+    let x_down_after = adapter_log_count(&adapter, "mods=4 keycode=45 state=down");
+    let x_up_after = adapter_log_count(&adapter, "mods=4 keycode=45 state=up");
+    trigger_super_key(&mut broker_b, KEY_F3);
+    wait_adapter_key_state(
+        &mut adapter,
+        MOD_CTRL,
+        KEY_X,
+        "down",
+        x_down_after + 1,
+        "last-known-good runtime callback down",
+    );
+    wait_adapter_key_state(
+        &mut adapter,
+        MOD_CTRL,
+        KEY_X,
+        "up",
+        x_up_after + 1,
+        "last-known-good runtime callback up",
+    );
+    wait_adapter_status(
+        &sess_b,
+        &mut adapter,
+        |s| status_u64(s, "adapter_key_pending") == 0,
+        "last-known-good runtime callback released",
+    );
+    assert!(adapter.alive(), "adapter died after rejected reload");
+
+    // send_key_state is refused while locked: no key reaches GTK or the lock
+    // client and no held state remains.
+    clear_entry(
+        &mut broker_b,
+        &mut gtk_b,
+        "entry=",
+        "GTK clear before locked key_state",
+    );
+    let gtk_log_before = gtk_b.log_text();
+    let rejected_before = status_u64(&sess_b.status(), "adapter_key_rejected");
+    let mut lock_r =
+        LockFixtureClient::connect(&sess_b.lock_socket_path, true).expect("lock fixture client r");
+    lock_r
+        .lock_and_commit(LOCK_COL, 320, 240, T)
+        .expect("lock and commit r");
+    lock_r.wait_locked(T).expect("locked event r");
+    sess_b.wait_status(
+        |s| {
+            s.get("lock_phase").is_some_and(|v| v == "locked")
+                && s.get("locked").is_some_and(|v| v == "1")
+        },
+        T,
+        "locked for key_state refusal",
+    );
+    let v_down_before = adapter_log_count(&adapter, "mods=4 keycode=47 state=down");
+    let v_up_before = adapter_log_count(&adapter, "mods=4 keycode=47 state=up");
+    trigger_super_key(&mut broker_b, KEY_F6);
+    wait_adapter_key_state(
+        &mut adapter,
+        MOD_CTRL,
+        KEY_V,
+        "down",
+        v_down_before + 1,
+        "locked send_key_state down",
+    );
+    wait_adapter_key_state(
+        &mut adapter,
+        MOD_CTRL,
+        KEY_V,
+        "up",
+        v_up_before + 1,
+        "locked send_key_state up",
+    );
+    let st = sess_b.wait_status(
+        |s| {
+            status_u64(s, "adapter_key_rejected") >= rejected_before + 2
+                && status_u64(s, "adapter_key_pending") == 0
+        },
+        T,
+        "locked key_state rejected without pending",
+    );
+    assert_eq!(st["locked"], "1");
+    assert_eq!(st["keys_down"], "0");
+    assert_eq!(st["modifiers_active"], "0");
+    lock_r.pump(Duration::from_millis(40)).expect("pump lock r");
+    assert!(
+        lock_r.key_events().iter().all(|event| event.key != KEY_V),
+        "locked send_key_state leaked V to lock client: {:?}",
+        lock_r.key_events()
+    );
+    assert_eq!(
+        gtk_b.log_text(),
+        gtk_log_before,
+        "locked send_key_state changed GTK log"
+    );
+    lock_r.unlock_and_destroy().expect("unlock r");
+    sess_b.wait_status(
+        |s| s.get("lock_phase").is_some_and(|v| v == "unlocked"),
+        T,
+        "unlocked after key_state refusal",
+    );
+    wait_focus(&sess_b, &gtk_key_b, "GTK focus after key_state lock");
+    wait_quiet(&sess_b, "post locked key_state unlock");
+
+    // Killing the adapter between synthetic down and up auto-releases the key
+    // and restores physical modifiers so ordinary typing continues.
+    clear_entry(
+        &mut broker_b,
+        &mut gtk_b,
+        "entry=",
+        "GTK clear before adapter loss release",
+    );
+    let down_before = adapter_log_count(&adapter, "mods=4 keycode=30 state=down");
+    trigger_super_key(&mut broker_b, KEY_F4);
+    wait_adapter_log_count(
+        &mut adapter,
+        "mods=4 keycode=30 state=down",
+        down_before + 1,
+        "adapter loss key down",
+    );
+    sess_b.wait_status(
+        |s| s.get("adapter_key_pending") == Some(&"1".to_string()),
+        T,
+        "adapter loss pending key",
+    );
+    adapter.kill();
+    let st = sess_b.wait_status(
+        |s| {
+            s.get("adapter_connected").is_some_and(|v| v == "0")
+                && s.get("adapter_key_pending") == Some(&"0".to_string())
+        },
+        T,
+        "adapter kill auto released key",
+    );
+    assert_eq!(st["keys_down"], "0");
+    assert_eq!(st["modifiers_active"], "0");
+    broker_b.tap(KEY_O);
+    wait_last_prefix(
+        &mut gtk_b,
+        "entry=",
+        "entry=o",
+        LOG_T,
+        "physical typing after adapter kill",
+    );
+    gtk_b.assert_alive("adapter loss release");
+    drop(adapter);
+
+    // A looping callback is timed out in the external runtime while authority
+    // input stays responsive and independent of the stalled Lua child.
+    let r3_config = "hl.bind(\"SUPER + F5\", function() while true do end end)\n";
+    fs::write(&fx.config, r3_config).expect("write looping callback config");
+    let runtime2_log = sess_b.runtime_dir.join("adapter-runtime2.log");
+    let mut adapter2 = AdapterProc::spawn(&sess_b, &fx, &runtime2_log);
+    wait_adapter_log(
+        &mut adapter2,
+        "event install_ok reload=0 gen=5 records=1 native=0 aliases=1 skipped=0",
+        "restarted adapter installs looping callback",
+    );
+    wait_adapter_status(
+        &sess_b,
+        &mut adapter2,
+        |s| {
+            s.get("adapter_connected").map(String::as_str) == Some("1")
+                && status_u64(s, "bindings_generation") == 5
+                && status_u64(s, "bindings_records") == 1
+        },
+        "looping callback bindings installed",
+    );
+    clear_entry(
+        &mut broker_b,
+        &mut gtk_b,
+        "entry=",
+        "GTK clear before looping callback",
+    );
+    let loop_started = Instant::now();
+    trigger_super_key(&mut broker_b, KEY_F5);
+    broker_b.tap(KEY_O);
+    wait_last_prefix(
+        &mut gtk_b,
+        "entry=",
+        "entry=o",
+        LOG_T,
+        "authority input stays responsive during looping callback",
+    );
+    let typed_elapsed = loop_started.elapsed();
+    assert!(
+        !adapter2.log_text().contains("event callback_timeout"),
+        "typing only observed after callback timeout; elapsed={typed_elapsed:?}"
+    );
+    assert!(
+        typed_elapsed < Duration::from_millis(1500),
+        "authority input latency while callback loop runs: {typed_elapsed:?}"
+    );
+    wait_adapter_log_count(
+        &mut adapter2,
+        "event callback_timeout id=",
+        1,
+        "looping callback timed out",
+    );
+    wait_adapter_log_count(
+        &mut adapter2,
+        "event runtime_ended reason=callback_timeout",
+        1,
+        "looping runtime killed",
+    );
+    assert!(adapter2.alive(), "adapter died after callback timeout");
+    broker_b.tap(KEY_K);
+    wait_last_prefix(
+        &mut gtk_b,
+        "entry=",
+        "entry=ok",
+        LOG_T,
+        "physical typing after looping callback timeout",
+    );
+    assert_eq!(sess_b.status()["phase"], "running");
+    gtk_b.assert_alive("looping callback timeout");
+    lines.push(
+        "scenario=omarchy_lua_runtime_robustness result=PASS adapter=pikes-compat-lua+lua-5.5.1 reload_cancels_timer=true cancelled_timer_ups=0 authority_deadline_release=true hostile_error_bounded=true raw_error_redacted=true callback_after_error=ok lock_refused_key_state=2 lock_key_leak=false adapter_kill_releases=true physical_typing_after_kill=true input_during_loop=true callback_timeout=true alive_after_timeout=true"
+            .to_string(),
+    );
+    drop(adapter2);
+
     let tools = tool_probe();
     lines.push(format!(
         "scenario=omarchy_system_effects result=SKIP reason=actual audio/brightness/screenshot effects are not verified in the bounded lab; env_probe=[{tools}]"
@@ -2587,7 +3172,6 @@ fn everyday_real_application_usability_court_summary() {
 
     gtk_b.terminate();
     sess_b.quit();
-    drop(adapter);
 
     lines.push(format!(
         "scope=software-headless-synthetic-input-source apps=gtk3-{gtk_version},qt6-{qt_version},foot-{foot_version},pikes-compat-lua duration_ms={}",
@@ -2595,6 +3179,210 @@ fn everyday_real_application_usability_court_summary() {
     ));
     let summary = format!("{}\n", lines.join("\n"));
     write_artifact("matrix", &summary);
+}
+
+static TOOL_SEQ: AtomicU64 = AtomicU64::new(0);
+
+struct ClipboardReply {
+    success: bool,
+    stdout: Vec<u8>,
+    stderr: String,
+}
+
+fn pinned_clipboard_tools() -> (PathBuf, PathBuf, Vec<PathBuf>) {
+    let mut wl_copy: Option<PathBuf> = None;
+    let mut wl_paste: Option<PathBuf> = None;
+    let mut allowlist: Vec<PathBuf> = Vec::new();
+    for candidate in [
+        "/usr/bin/wl-copy",
+        "/usr/sbin/wl-copy",
+        "/usr/bin/wl-paste",
+        "/usr/sbin/wl-paste",
+    ] {
+        let path = Path::new(candidate);
+        if !path.is_file() {
+            continue;
+        }
+        let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        if !allowlist.contains(&canonical) {
+            allowlist.push(canonical.clone());
+        }
+        if candidate.ends_with("wl-copy") && wl_copy.is_none() {
+            wl_copy = Some(canonical.clone());
+        }
+        if candidate.ends_with("wl-paste") && wl_paste.is_none() {
+            wl_paste = Some(canonical);
+        }
+    }
+    (
+        wl_copy.expect("pinned wl-copy missing from lab image"),
+        wl_paste.expect("pinned wl-paste missing from lab image"),
+        allowlist,
+    )
+}
+
+fn run_clipboard_tool(
+    sess: &SessionProc,
+    bin: &Path,
+    args: &[&str],
+    stdin: Option<&[u8]>,
+) -> ClipboardReply {
+    let seq = TOOL_SEQ.fetch_add(1, Ordering::Relaxed);
+    let dir = sess.runtime_dir.join("clipboard-tools");
+    fs::create_dir_all(dir.join("home")).expect("create clipboard tool dir");
+    let out_path = dir.join(format!("{}-{seq}.out", std::process::id()));
+    let err_path = dir.join(format!("{}-{seq}.err", std::process::id()));
+    let out_file = File::create(&out_path).expect("create clipboard tool stdout");
+    let err_file = File::create(&err_path).expect("create clipboard tool stderr");
+    let display = sess
+        .socket_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("wayland-0")
+        .to_string();
+    let mut cmd = Command::new(bin);
+    cmd.args(args);
+    cmd.env_clear()
+        .env(
+            "PATH",
+            "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+        )
+        .env("HOME", dir.join("home"))
+        .env("XDG_RUNTIME_DIR", &sess.runtime_dir)
+        .env("WAYLAND_DISPLAY", &display)
+        .env("LANG", "C.UTF-8")
+        .env("LC_ALL", "C.UTF-8")
+        .env("TMPDIR", "/tmp");
+    cmd.stdin(if stdin.is_some() {
+        Stdio::piped()
+    } else {
+        Stdio::null()
+    })
+    .stdout(Stdio::from(out_file))
+    .stderr(Stdio::from(err_file));
+    let mut child = cmd
+        .spawn()
+        .unwrap_or_else(|e| panic!("spawn clipboard tool {}: {e}", bin.display()));
+    if let Some(data) = stdin {
+        if let Some(mut pipe) = child.stdin.take() {
+            pipe.write_all(data).expect("write clipboard tool stdin");
+        }
+    }
+    let deadline = Instant::now() + T;
+    loop {
+        match child.try_wait().expect("wait clipboard tool") {
+            Some(_) => break,
+            None if Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("clipboard tool {} {args:?} timed out", bin.display());
+            }
+            None => thread::sleep(Duration::from_millis(5)),
+        }
+    }
+    let status = child.wait().expect("reap clipboard tool");
+    let stdout = fs::read(&out_path).unwrap_or_default();
+    let stderr = String::from_utf8_lossy(&fs::read(&err_path).unwrap_or_default()).into_owned();
+    let _ = fs::remove_file(&out_path);
+    let _ = fs::remove_file(&err_path);
+    ClipboardReply {
+        success: status.success(),
+        stdout,
+        stderr,
+    }
+}
+
+fn wl_copy_ok(sess: &SessionProc, bin: &Path, text: &str) {
+    let reply = run_clipboard_tool(sess, bin, &[], Some(text.as_bytes()));
+    assert!(
+        reply.success,
+        "real wl-copy failed: stdout={:?} stderr={:?}",
+        String::from_utf8_lossy(&reply.stdout),
+        reply.stderr
+    );
+}
+
+fn wait_wl_paste(sess: &SessionProc, bin: &Path, expected: &[u8], what: &str) -> Vec<u8> {
+    let deadline = Instant::now() + LOG_T;
+    loop {
+        let last = run_clipboard_tool(sess, bin, &["--no-newline"], None);
+        if last.success && last.stdout == expected {
+            return last.stdout;
+        }
+        if Instant::now() >= deadline {
+            panic!(
+                "timeout waiting for {what}: expected={:?} success={} stdout={:?} stderr={:?}",
+                String::from_utf8_lossy(expected),
+                last.success,
+                String::from_utf8_lossy(&last.stdout),
+                last.stderr
+            );
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+}
+
+fn trigger_super_key(broker: &mut InputBroker, key: u32) {
+    broker.with_modifiers(KEY_LEFTMETA, MOD_SUPER, &[key]);
+}
+
+fn adapter_log_count(adapter: &AdapterProc, needle: &str) -> usize {
+    adapter
+        .log_text()
+        .lines()
+        .filter(|line| line.contains(needle))
+        .count()
+}
+
+fn wait_adapter_log_count(adapter: &mut AdapterProc, needle: &str, min_count: usize, what: &str) {
+    let deadline = Instant::now() + STEP;
+    loop {
+        if adapter_log_count(adapter, needle) >= min_count {
+            return;
+        }
+        assert!(
+            adapter.alive(),
+            "adapter exited before {what}; log={:?} stderr={:?}",
+            bounded(&adapter.log_text()),
+            bounded(&adapter.stderr_text())
+        );
+        if Instant::now() >= deadline {
+            panic!(
+                "timeout waiting for adapter log count {needle:?} x{min_count} ({what}); log={:?}",
+                bounded(&adapter.log_text())
+            );
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn wait_adapter_key_state(
+    adapter: &mut AdapterProc,
+    mods: u32,
+    keycode: u32,
+    state: &str,
+    min_count: usize,
+    what: &str,
+) {
+    let needle = format!("mods={mods} keycode={keycode} state={state}");
+    wait_adapter_log_count(adapter, &needle, min_count, what);
+}
+
+fn wait_adapter_keys_released(
+    sess: &SessionProc,
+    adapter: &mut AdapterProc,
+    min_queued: u64,
+    what: &str,
+) {
+    wait_adapter_status(
+        sess,
+        adapter,
+        |s| {
+            status_u64(s, "adapter_key_queued") >= min_queued
+                && s.get("adapter_key_pending").map(String::as_str) == Some("0")
+        },
+        what,
+    );
 }
 
 fn sh_quote(path: &Path) -> String {

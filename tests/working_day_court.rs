@@ -95,6 +95,7 @@ const KEY_P: u32 = 25;
 const KEY_DE_U_UMLAUT: u32 = 26;
 const KEY_RETURN: u32 = 28;
 const KEY_LEFTCTRL: u32 = 29;
+const KEY_LEFTMETA: u32 = 125;
 const KEY_A: u32 = 30;
 const KEY_S: u32 = 31;
 const KEY_D: u32 = 32;
@@ -2106,6 +2107,99 @@ fn qs_ipc_ok(ctx: &RealShellCtx, call_args: &[&str], what: &str) -> QsReply {
     reply
 }
 
+static NEXT_CLIP_TOOL: AtomicU64 = AtomicU64::new(0);
+
+fn run_clip_tool(
+    sess: &SessionProc,
+    bin: &Path,
+    args: &[&str],
+    stdin: Option<&[u8]>,
+) -> (bool, String, String) {
+    let seq = NEXT_CLIP_TOOL.fetch_add(1, Ordering::Relaxed);
+    let dir = sess.runtime_dir.join("working-clip-tools");
+    fs::create_dir_all(dir.join("home")).expect("create working clipboard tool dir");
+    let out_path = dir.join(format!("tool-{}-{seq}.out", std::process::id()));
+    let err_path = dir.join(format!("tool-{}-{seq}.err", std::process::id()));
+    let out_file = File::create(&out_path).expect("create clipboard tool stdout");
+    let err_file = File::create(&err_path).expect("create clipboard tool stderr");
+    let display = sess
+        .socket_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("wayland-0")
+        .to_string();
+    let mut cmd = Command::new(bin);
+    cmd.args(args);
+    cmd.env_clear()
+        .env(
+            "PATH",
+            "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+        )
+        .env("HOME", dir.join("home"))
+        .env("XDG_RUNTIME_DIR", &sess.runtime_dir)
+        .env("WAYLAND_DISPLAY", &display)
+        .env("LANG", "C.UTF-8")
+        .env("LC_ALL", "C.UTF-8")
+        .env("TMPDIR", "/tmp");
+    cmd.stdin(if stdin.is_some() {
+        Stdio::piped()
+    } else {
+        Stdio::null()
+    })
+    .stdout(Stdio::from(out_file))
+    .stderr(Stdio::from(err_file));
+    let mut child = cmd
+        .spawn()
+        .unwrap_or_else(|e| panic!("spawn clipboard tool {}: {e}", bin.display()));
+    if let Some(data) = stdin {
+        if let Some(mut pipe) = child.stdin.take() {
+            pipe.write_all(data).expect("write clipboard tool stdin");
+        }
+    }
+    let deadline = Instant::now() + T;
+    loop {
+        match child.try_wait().expect("wait clipboard tool") {
+            Some(_) => break,
+            None if Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("clipboard tool {} {args:?} timed out", bin.display());
+            }
+            None => thread::sleep(Duration::from_millis(5)),
+        }
+    }
+    let status = child.wait().expect("reap clipboard tool");
+    let stdout = fs::read_to_string(&out_path).unwrap_or_default();
+    let stderr = fs::read_to_string(&err_path).unwrap_or_default();
+    let _ = fs::remove_file(&out_path);
+    let _ = fs::remove_file(&err_path);
+    (status.success(), stdout, stderr)
+}
+
+fn wl_copy_ok(sess: &SessionProc, bin: &Path, text: &str) {
+    let (ok, stdout, stderr) = run_clip_tool(sess, bin, &[], Some(text.as_bytes()));
+    assert!(
+        ok,
+        "real wl-copy failed: stdout={stdout:?} stderr={stderr:?}"
+    );
+}
+
+fn wait_wl_paste(sess: &SessionProc, bin: &Path, expected: &str, what: &str) {
+    let deadline = Instant::now() + LOG_T;
+    loop {
+        let (ok, stdout, stderr) = run_clip_tool(sess, bin, &["--no-newline"], None);
+        if ok && stdout == expected {
+            return;
+        }
+        if Instant::now() >= deadline {
+            panic!(
+                "timeout waiting for {what}: expected={expected:?} ok={ok} stdout={stdout:?} stderr={stderr:?}"
+            );
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+}
+
 fn pinned_clipboard_tool_paths() -> (PathBuf, PathBuf, Vec<PathBuf>) {
     let mut wl_copy: Option<PathBuf> = None;
     let mut wl_paste: Option<PathBuf> = None;
@@ -3212,8 +3306,13 @@ fn run_main_working_day(lines: &mut Vec<String>) {
     let pikes_bin = std::fs::canonicalize(std::path::PathBuf::from(env!("CARGO_BIN_EXE_pikes")))
         .expect("canonical pikes binary");
     let controllers = vec![format!("{},input", pikes_bin.display())];
-    let mut sess =
-        SessionProc::launch_with_input_source_wm_and_controllers(1000, 3000, &controllers);
+    let (wl_copy, wl_paste, clipboard_allowlist) = pinned_clipboard_tool_paths();
+    let mut sess = SessionProc::launch_with_input_source_wm_controllers_and_data_control(
+        1000,
+        3000,
+        &controllers,
+        &clipboard_allowlist,
+    );
     sess.wait_epoch_running(1, T);
 
     // Install the real pinned Omarchy Lua config first (style + native bindings).
@@ -3223,12 +3322,12 @@ fn run_main_working_day(lines: &mut Vec<String>) {
     wait_lua_configured(
         &sess,
         &mut lua,
-        (1, 206, 67, 88, 51),
+        (1, 213, 67, 95, 51),
         "pinned Omarchy Lua config for working day",
     );
     wait_log_contains(
         &lua_log,
-        "event install_ok reload=0 gen=1 records=206 native=67 aliases=88 skipped=46 duplicate_shadows=0 globals=51",
+        "event install_ok reload=0 gen=1 records=213 native=67 aliases=95 skipped=39 duplicate_shadows=0 globals=51",
         "pinned Omarchy install summary",
     );
 
@@ -3753,6 +3852,177 @@ fn run_main_working_day(lines: &mut Vec<String>) {
         t_text.elapsed().as_millis()
     ));
 
+    // --- A1b: pinned Omarchy universal clipboard callbacks + key_state ---
+    let t_clip = Instant::now();
+    click_entry(&mut broker, &sess, GTK_APP_ID);
+    wait_quiet(&sess, "working-day GTK focus for universal clipboard");
+    wait_focus(&sess, &gtk_key, "working-day GTK focus for shortcut");
+    clear_entry(
+        &mut broker,
+        &mut gtk,
+        "entry=",
+        "GTK clear before working-day universal clipboard",
+    );
+    for code in [KEY_H, KEY_E, KEY_L, KEY_L, KEY_O] {
+        broker.tap(code);
+    }
+    wait_last_prefix(
+        &mut gtk,
+        "entry=",
+        "entry=hello",
+        LOG_T,
+        "GTK hello before working-day universal copy",
+    );
+    broker.with_modifiers(KEY_LEFTMETA, MOD_SUPER, &[KEY_A]);
+    wait_log_contains(
+        &lua_log,
+        "mods=4 keycode=30 state=up",
+        "working-day SUPER+A synthetic Ctrl+A",
+    );
+    sess.wait_status(
+        |s| {
+            s.get("adapter_key_pending") == Some(&"0".to_string())
+                && s.get("adapter_key_queued")
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .is_some_and(|v| v >= 2)
+        },
+        T,
+        "working-day SUPER+A released",
+    );
+    broker.with_modifiers(KEY_LEFTMETA, MOD_SUPER, &[KEY_C]);
+    wait_log_contains(
+        &lua_log,
+        "mods=4 keycode=46 state=up",
+        "working-day SUPER+C synthetic Ctrl+C",
+    );
+    sess.wait_status(
+        |s| {
+            s.get("adapter_key_pending") == Some(&"0".to_string())
+                && s.get("adapter_key_queued")
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .is_some_and(|v| v >= 4)
+        },
+        T,
+        "working-day SUPER+C released",
+    );
+    wait_wl_paste(
+        &sess,
+        &wl_paste,
+        "hello",
+        "working-day wl-paste observes GTK copy",
+    );
+    wl_copy_ok(&sess, &wl_copy, "day-paste");
+    clear_entry(
+        &mut broker,
+        &mut gtk,
+        "entry=",
+        "GTK clear before working-day universal paste",
+    );
+    broker.with_modifiers(KEY_LEFTMETA, MOD_SUPER, &[KEY_V]);
+    wait_last_prefix(
+        &mut gtk,
+        "entry=",
+        "entry=day-paste",
+        LOG_T,
+        "GTK receives wl-copy sentinel via working-day SUPER+V",
+    );
+    wait_log_contains(
+        &lua_log,
+        "mods=4 keycode=47 state=up",
+        "working-day SUPER+V synthetic Ctrl+V released",
+    );
+    sess.wait_status(
+        |s| {
+            s.get("adapter_key_pending") == Some(&"0".to_string())
+                && s.get("adapter_key_queued")
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .is_some_and(|v| v >= 6)
+        },
+        T,
+        "working-day SUPER+V released",
+    );
+    broker.tap(KEY_X);
+    wait_last_prefix(
+        &mut gtk,
+        "entry=",
+        "entry=day-pastex",
+        LOG_T,
+        "working-day physical typing after universal paste",
+    );
+    wl_copy_ok(&sess, &wl_copy, "day-terminal");
+    focus_app(&sess, "foot");
+    wait_quiet(&sess, "working-day foot focus for universal paste");
+    wait_focus(&sess, &term_key, "working-day foot focus for clipboard");
+    let foot_clip_start = terminal_rx_bytes(&term.proof).len();
+    broker.with_modifiers(KEY_LEFTMETA, MOD_SUPER, &[KEY_V]);
+    wait_log_contains(
+        &lua_log,
+        "mods=5 keycode=47 state=up",
+        "working-day terminal synthetic Ctrl+Shift+V",
+    );
+    sess.wait_status(
+        |s| {
+            s.get("adapter_key_pending") == Some(&"0".to_string())
+                && s.get("adapter_key_queued")
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .is_some_and(|v| v >= 8)
+        },
+        T,
+        "working-day terminal SUPER+V released",
+    );
+    wait_terminal_suffix(
+        &mut term,
+        foot_clip_start,
+        b"day-terminal",
+        "working-day foot receives universal paste bytes",
+    );
+    broker.tap(KEY_Q);
+    wait_terminal_suffix(
+        &mut term,
+        foot_clip_start,
+        b"day-terminalq",
+        "working-day physical typing after terminal universal paste",
+    );
+    let clipboard_status = sess.wait_status(
+        |s| {
+            s.get("adapter_key_pending") == Some(&"0".to_string())
+                && s.get("adapter_key_queued")
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .is_some_and(|v| v >= 8)
+        },
+        T,
+        "working-day universal clipboard state released",
+    );
+    assert_eq!(clipboard_status["keys_down"], "0");
+    assert_eq!(clipboard_status["modifiers_active"], "0");
+    assert_eq!(clipboard_status["bindings_records"], "213");
+    assert_eq!(clipboard_status["bindings_aliases"], "95");
+    let lua_clip_log = fs::read_to_string(&lua_log).unwrap_or_default();
+    for needle in [
+        "mods=4 keycode=30 state=down",
+        "mods=4 keycode=30 state=up",
+        "mods=4 keycode=46 state=down",
+        "mods=4 keycode=46 state=up",
+        "mods=4 keycode=47 state=down",
+        "mods=4 keycode=47 state=up",
+        "mods=5 keycode=47 state=down",
+        "mods=5 keycode=47 state=up",
+    ] {
+        assert!(
+            lua_clip_log.lines().any(|line| line.contains(needle)),
+            "working-day Lua log missing {needle:?}: {}",
+            bounded(&lua_clip_log)
+        );
+    }
+    assert!(lua_clip_log.contains("event callback_dispatch"));
+    assert!(lua_clip_log.contains("status=ok"));
+    gtk.assert_alive("working-day universal clipboard gtk");
+    term.assert_alive("working-day universal clipboard foot");
+    lines.push(format!(
+        "scenario=universal_clipboard result=PASS claim=pikes_only adapter=pikes-compat-lua+lua-5.5.1 gtk=gtk3-{gtk_version} gtk_copy_wl_paste=hello gtk_paste_entry=day-paste terminal=foot-{foot_version} terminal_paste_bytes=day-terminal key_state_ops=8 no_stuck_modifiers=true physical_typing_after=true ms={}",
+        t_clip.elapsed().as_millis()
+    ));
+
     // Terminate editing apps; keep Session A for WM/lock/recovery.
     term.terminate();
     qt.terminate();
@@ -4014,7 +4284,7 @@ fn run_main_working_day(lines: &mut Vec<String>) {
     .expect("resized foot pixel boundary oracle");
     let resize_status = sess.status();
     assert_eq!(resize_status["bindings_generation"], "1");
-    assert_eq!(resize_status["bindings_records"], "206");
+    assert_eq!(resize_status["bindings_records"], "213");
     assert_eq!(resize_status["bindings_native"], "67");
     shortcut(&sess, MOD_SUPER, KEY_EQUAL);
     let after_resize = sess.wait_status(
@@ -4145,7 +4415,7 @@ fn run_main_working_day(lines: &mut Vec<String>) {
     );
     assert_focus_invariants(&sess, "window moved back to ws1");
     lines.push(format!(
-        "scenario=window_management_day result=PASS claim=pikes_only clients=2 real=foot-{foot_version} tile_split_focus_swap=true maximize_fullscreen=true workspace_nav_and_move=true keyboard_resize=12+41,67+241->12+141,167+141 pixel_oracle=background_gap_swap focus_remembered_visible=true bindings_generation=1 records=206 native=67 ms={}",
+        "scenario=window_management_day result=PASS claim=pikes_only clients=2 real=foot-{foot_version} tile_split_focus_swap=true maximize_fullscreen=true workspace_nav_and_move=true keyboard_resize=12+41,67+241->12+141,167+141 pixel_oracle=background_gap_swap focus_remembered_visible=true bindings_generation=1 records=213 native=67 ms={}",
         t_wm.elapsed().as_millis()
     ));
 
@@ -4663,14 +4933,14 @@ fn run_shell_working_day(lines: &mut Vec<String>, lines_static: &mut Vec<String>
     wait_lua_configured(
         &sess,
         &mut lua,
-        (1, 206, 67, 88, 51),
+        (1, 213, 67, 95, 51),
         "pinned Omarchy Lua config for shell working day",
     );
     wait_log_contains(&lua_log, "event ready", "Lua adapter ready");
     assert_eq!(
         lua.log_text()
             .lines()
-            .filter(|line| line.contains("event install_ok reload=0 gen=1 records=206 native=67 aliases=88 skipped=46 duplicate_shadows=0 globals=51"))
+            .filter(|line| line.contains("event install_ok reload=0 gen=1 records=213 native=67 aliases=95 skipped=39 duplicate_shadows=0 globals=51"))
             .count(),
         1
     );
@@ -4681,9 +4951,9 @@ fn run_shell_working_day(lines: &mut Vec<String>, lines_static: &mut Vec<String>
     let shell_pid = shell.pid;
     assert_eq!(shell_status["global_shortcuts"], "46");
     assert_eq!(shell_status["bindings_mode"], "configured");
-    assert_eq!(shell_status["bindings_records"], "206");
+    assert_eq!(shell_status["bindings_records"], "213");
     assert_eq!(shell_status["bindings_native"], "67");
-    assert_eq!(shell_status["bindings_aliases"], "88");
+    assert_eq!(shell_status["bindings_aliases"], "95");
     assert_eq!(shell_status["bindings_globals"], "51");
     assert_eq!(shell_status["bindings_rejected"], "0");
     assert_eq!(shell_status["adapter_installs_ok"], "1");
@@ -4751,7 +5021,7 @@ fn run_shell_working_day(lines: &mut Vec<String>, lines_static: &mut Vec<String>
         .is_some_and(|kinds| kinds.iter().any(|kind| kind.as_str() == Some("overlay"))));
 
     lines.push(format!(
-        "scenario=shell_baseline result=PASS claim=pikes_only shell=unmodified-omarchy-shell path={REAL_SHELL_PATH} quickshell={quickshell_version} layers=5 bar_dock_panel_geometry_exact=true usable_area=0,26,320,214 theme={} plugins={} ping=ok global_shortcuts=46 bindings=206/67/88/51 ms={}",
+        "scenario=shell_baseline result=PASS claim=pikes_only shell=unmodified-omarchy-shell path={REAL_SHELL_PATH} quickshell={quickshell_version} layers=5 bar_dock_panel_geometry_exact=true usable_area=0,26,320,214 theme={} plugins={} ping=ok global_shortcuts=46 bindings=213/67/95/51 ms={}",
         theme.bg_hex,
         plugin_entries.len(),
         t_shell_start.elapsed().as_millis()
@@ -4931,7 +5201,7 @@ fn run_shell_working_day(lines: &mut Vec<String>, lines_static: &mut Vec<String>
         (OUTPUT_WIDTH, OUTPUT_HEIGHT)
     );
     assert_eq!(open_status["global_shortcuts"], "46");
-    assert_eq!(open_status["bindings_records"], "206");
+    assert_eq!(open_status["bindings_records"], "213");
     let open_pixels = wait_stable_pixels(
         &sess,
         1,
@@ -5305,15 +5575,15 @@ fn run_shell_working_day(lines: &mut Vec<String>, lines_static: &mut Vec<String>
     lua.send_line("reload");
     wait_log_contains(
         &lua_log,
-        "event install_ok reload=1 gen=3 records=206 native=67 aliases=88 skipped=46 duplicate_shadows=0 globals=51",
+        "event install_ok reload=1 gen=3 records=213 native=67 aliases=95 skipped=39 duplicate_shadows=0 globals=51",
         "restored pinned config install",
     );
     let restored = sess.wait_status(
         |s| {
             s.get("bindings_generation") == Some(&"3".to_string())
-                && s.get("bindings_records") == Some(&"206".to_string())
+                && s.get("bindings_records") == Some(&"213".to_string())
                 && s.get("bindings_native") == Some(&"67".to_string())
-                && s.get("bindings_aliases") == Some(&"88".to_string())
+                && s.get("bindings_aliases") == Some(&"95".to_string())
                 && s.get("bindings_globals") == Some(&"51".to_string())
         },
         T,
@@ -5324,7 +5594,7 @@ fn run_shell_working_day(lines: &mut Vec<String>, lines_static: &mut Vec<String>
     assert_eq!(ping_after.stdout.trim(), "ok");
     shell.assert_alive("lua adapter reload");
     lines.push(format!(
-        "scenario=lua_adapter_reload result=PASS claim=pikes_only adapter=pikes-compat-lua+lua-5.5.1 valid_reload_gen=2 records=3 native=2 aliases=1 alias_executed=true malformed_lua_error=true last_known_good_retained=true restore_gen=3 records=206 native=67 aliases=88 globals=51 shell_alive=true ms={}",
+        "scenario=lua_adapter_reload result=PASS claim=pikes_only adapter=pikes-compat-lua+lua-5.5.1 valid_reload_gen=2 records=3 native=2 aliases=1 alias_executed=true malformed_lua_error=true last_known_good_retained=true restore_gen=3 records=213 native=67 aliases=95 globals=51 shell_alive=true ms={}",
         t_reload.elapsed().as_millis()
     ));
 
@@ -5527,7 +5797,7 @@ fn omarchy_working_day_court_summary() {
         summary.push('\n');
     }
     write_text_artifact(&summary);
-    assert_eq!(pass, 18, "expected 18 PASS scenarios, got {pass}");
+    assert_eq!(pass, 19, "expected 19 PASS scenarios, got {pass}");
     assert!(skip >= 3, "expected honest SKIP lines");
     assert!(blocked >= 4, "expected honest BLOCKED lines");
     assert!(

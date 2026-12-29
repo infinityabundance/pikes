@@ -9,6 +9,8 @@ mod common;
 
 #[path = "../src/compat_adapter/protocol.rs"]
 mod protocol;
+#[path = "../src/compat_adapter/rule_match.rs"]
+mod rule_match;
 
 #[cfg(feature = "lab-hooks")]
 use std::fs::{self, DirBuilder};
@@ -37,10 +39,12 @@ use common::{
 #[cfg(feature = "lab-hooks")]
 use protocol::HELLO_LINE;
 use protocol::{
-    encode_install, parse_chord, parse_hello_response, parse_install_error, parse_install_response,
-    parse_shim_output, translate, AckOutcome, AliasBook, DispatchLookup, NativeAction, RawBind,
-    ShimReport, WireAction, KEYCODE_MOUSE_DOWN, KEYCODE_MOUSE_UP, MAX_BINDINGS,
-    MAX_SHIM_OUTPUT_BYTES, MOD_CONTROL, MOD_SHIFT, OPTION_LOCKED, OPTION_REPEATING,
+    decode_callback_target, encode_callback_target, encode_install, parse_chord,
+    parse_hello_response, parse_install_error, parse_install_response, parse_runtime_action,
+    parse_runtime_timer, parse_shim_output, translate, AckOutcome, AliasBook, DispatchLookup,
+    NativeAction, RawBind, RuntimeAction, ShimReport, ShimTimer, WindowRule, WireAction,
+    KEYCODE_MOUSE_DOWN, KEYCODE_MOUSE_UP, MAX_BINDINGS, MAX_SHIM_OUTPUT_BYTES, MOD_CONTROL,
+    MOD_SHIFT, OPTION_LOCKED, OPTION_NON_CONSUMING, OPTION_REPEATING,
 };
 #[cfg(feature = "lab-hooks")]
 use rustix::process::Signal;
@@ -658,6 +662,8 @@ fn translation_rejects_more_than_max_bindings() {
         config: "/tmp/hyprland.lua".to_string(),
         config_values: std::collections::BTreeMap::new(),
         raw_binds,
+        window_rules: Vec::new(),
+        timers: Vec::new(),
         bind_calls: MAX_BINDINGS + 1,
         records: MAX_BINDINGS + 1,
         counts: std::collections::BTreeMap::new(),
@@ -2954,5 +2960,572 @@ fn configured_binding_table_replaces_defaults_atomically_and_unbound_chords_pass
         .expect("unbound chord delivered after adapter loss");
     assert_eq!(sess.status()["workspace"], "1");
     assert!(sess.ctl("journal").contains("kind=binding_table"));
+    sess.quit();
+}
+
+#[test]
+fn rule_matcher_accepts_pinned_subsets_and_rejects_unsupported_syntax() {
+    use rule_match::{full_match, Matcher};
+    let terminal = r"(Alacritty|kitty|com\.mitchellh\.ghostty|foot|org\.codeberg\.dnkl\.foot|wezterm|org\.omarchy\..*|TUI\..*)";
+    for accepted in [
+        "Alacritty",
+        "kitty",
+        "com.mitchellh.ghostty",
+        "foot",
+        "org.codeberg.dnkl.foot",
+        "wezterm",
+        "org.omarchy.btop",
+        "org.omarchy.terminal",
+        "TUI.float",
+    ] {
+        assert_eq!(
+            full_match(terminal, accepted),
+            Ok(true),
+            "accept {accepted:?}"
+        );
+    }
+    for rejected in ["footx", "xfoot", "Foot", "", "orgxomarchyfoo", "TUIxfloat"] {
+        assert_eq!(
+            full_match(terminal, rejected),
+            Ok(false),
+            "reject {rejected:?}"
+        );
+    }
+    assert_eq!(full_match(r"^foo[0-9]+bar$", "foo123bar"), Ok(true));
+    assert_eq!(full_match(r"^foo[0-9]+bar$", "foo123barx"), Ok(false));
+    assert_eq!(full_match(r"(?:ab|cd)?e", "e"), Ok(true));
+    assert_eq!(full_match(r"(?:ab|cd)?e", "cde"), Ok(true));
+    assert_eq!(full_match(r"(?:ab|cd)?e", "ae"), Ok(false));
+    assert_eq!(full_match(r"\d+\.\d+", "12.34"), Ok(true));
+    assert_eq!(full_match(r"\d+\.\d+", "12.34x"), Ok(false));
+    assert_eq!(full_match(r"[^a-c]+", "xyz"), Ok(true));
+    assert_eq!(full_match(r"[^a-c]+", "ax"), Ok(false));
+    assert_eq!(full_match(r"a\.b", "a.b"), Ok(true));
+    assert_eq!(full_match(r"a\.b", "axb"), Ok(false));
+    assert_eq!(full_match(r"a*b+c?d", "aaabbccd"), Ok(false));
+    assert_eq!(full_match(r"a*b+c?d", "aaabbbcd"), Ok(true));
+    assert_eq!(Matcher::compile("a{2}"), Err("unsupported_repeat"));
+    assert_eq!(Matcher::compile("(?=a)"), Err("unsupported_group"));
+    assert_eq!(Matcher::compile("[a"), Err("unclosed_class"));
+    assert_eq!(Matcher::compile(r"\w"), Err("unsupported_escape"));
+    assert_eq!(Matcher::compile("("), Err("unclosed_group"));
+    assert_eq!(Matcher::compile("a)"), Err("trailing_pattern"));
+    assert_eq!(Matcher::compile(&"a".repeat(1025)), Err("pattern_too_long"));
+    assert_eq!(
+        Matcher::compile(&"a".repeat(513)),
+        Err("pattern_too_complex")
+    );
+    // Bounded work: repeated match output limits and the fixed step budget
+    // both stop pathological patterns instead of running unbounded.
+    let long = "a".repeat(5000);
+    assert_eq!(full_match("a*", &long), Err("match_limit"));
+    let branches = format!("{}|a", vec!["b"; 69].join("|"));
+    let expensive = format!("({branches})*");
+    assert_eq!(full_match(&expensive, &"a".repeat(120)), Err("step_budget"));
+    assert_eq!(
+        encode_callback_target(7),
+        "\u{1}cb:7",
+        "callback target marker"
+    );
+    assert_eq!(decode_callback_target("\u{1}cb:7"), Some(7));
+    assert_eq!(decode_callback_target("echo hello"), None);
+}
+
+#[test]
+fn shim_callback_rules_timers_and_runtime_lines_parse_bounded() {
+    let mut text = shim_text(&[
+        "bind\tSUPER + A\tselect all\tcallback\t7\t",
+        "bind\tSUPER + V\tpaste\tcallback\t8\tnon_consuming",
+    ]);
+    text.push_str("rule\tfoot\t\t\t+\t+terminal\n");
+    text.push_str("rule\t\tfoo.*\t\t\t-tagged\n");
+    text.push_str("timer\t9\t50\toneshot\n");
+    text.push_str("timer\t10\t60000\trepeat\n");
+    let report = parse_shim_output(&text).expect("parse callback shim report");
+    assert_eq!(report.raw_binds.len(), 2);
+    assert_eq!(report.raw_binds[0].class, "callback");
+    assert_eq!(report.raw_binds[0].payload, "7");
+    assert_eq!(report.raw_binds[1].options, "non_consuming");
+    assert_eq!(
+        report.window_rules,
+        vec![
+            WindowRule {
+                match_class: "foot".to_string(),
+                match_title: String::new(),
+                match_initial_title: String::new(),
+                match_tag: "+".to_string(),
+                tag: "+terminal".to_string(),
+            },
+            WindowRule {
+                match_class: String::new(),
+                match_title: "foo.*".to_string(),
+                match_initial_title: String::new(),
+                match_tag: String::new(),
+                tag: "-tagged".to_string(),
+            },
+        ]
+    );
+    assert_eq!(
+        report.timers,
+        vec![
+            ShimTimer {
+                callback_id: 9,
+                timeout_ms: 50,
+                repeat: false,
+            },
+            ShimTimer {
+                callback_id: 10,
+                timeout_ms: 60000,
+                repeat: true,
+            },
+        ]
+    );
+    let translation = translate(&report, "cb").expect("translate callbacks");
+    assert_eq!(translation.alias_count, 2);
+    assert_eq!(translation.native_count, 0);
+    assert_eq!(translation.skipped_total, 0);
+    assert_eq!(translation.bindings[0].options, 0);
+    assert_eq!(translation.bindings[1].options, OPTION_NON_CONSUMING);
+    for (index, expected_id) in [(0usize, 7u32), (1, 8)] {
+        let WireAction::Alias(alias) = &translation.bindings[index].action else {
+            panic!("callback bind did not translate to an alias");
+        };
+        let command = translation
+            .aliases
+            .iter()
+            .find(|(name, _)| name == alias)
+            .map(|(_, command)| command.as_str())
+            .expect("callback alias command");
+        assert_eq!(decode_callback_target(command), Some(expected_id));
+    }
+
+    for (raw, expected) in [
+        (
+            "bind\tSUPER + V\tpaste\tcallback\t0\t",
+            "action_unsupported",
+        ),
+        (
+            "bind\tSUPER + V\tpaste\tcallback\t129\t",
+            "action_unsupported",
+        ),
+        (
+            "bind\tSUPER + V\tpaste\tcallback\tabc\t",
+            "action_unsupported",
+        ),
+    ] {
+        let report = parse_shim_output(&shim_text(&[raw])).expect("parse bad callback id");
+        let translation = translate(&report, "cb").expect("translate skips bad callback id");
+        assert_eq!(translation.skipped_total, 1, "{raw}");
+        assert_eq!(
+            translation.skipped_reasons,
+            vec![(expected.to_string(), 1)],
+            "{raw}"
+        );
+    }
+    for bad_rule in [
+        "rule\tfoot\n",
+        "rule\ta\tb\tc\td\n",
+        "rule\tfoo\x01\t\t\t\t+tag\n",
+    ] {
+        let mut malformed = shim_text(&[]);
+        malformed.push_str(bad_rule);
+        assert!(parse_shim_output(&malformed).is_err(), "{bad_rule:?}");
+    }
+    for bad_timer in [
+        "timer\t0\t50\toneshot\n",
+        "timer\t129\t50\toneshot\n",
+        "timer\t9\t0\toneshot\n",
+        "timer\t9\t60001\toneshot\n",
+        "timer\t9\t50\tbogus\n",
+        "timer\t9\t50\n",
+    ] {
+        let mut malformed = shim_text(&[]);
+        malformed.push_str(bad_timer);
+        assert!(parse_shim_output(&malformed).is_err(), "{bad_timer:?}");
+    }
+    assert_eq!(
+        parse_runtime_action("action key_state 1 4 47 down"),
+        Ok(RuntimeAction::KeyState {
+            token: 1,
+            mods: 4,
+            keycode: 47,
+            down: true,
+        })
+    );
+    assert_eq!(
+        parse_runtime_action("action key_state 12 5 47 up"),
+        Ok(RuntimeAction::KeyState {
+            token: 12,
+            mods: 5,
+            keycode: 47,
+            down: false,
+        })
+    );
+    assert_eq!(
+        parse_runtime_action("action key_state 3 64 30 down"),
+        Ok(RuntimeAction::KeyState {
+            token: 3,
+            mods: 64,
+            keycode: 30,
+            down: true,
+        })
+    );
+    for bad in [
+        "action key_state 0 4 47 down",
+        "action key_state 1 0 47 down",
+        "action key_state 1 2 47 down",
+        "action key_state 1 32 47 down",
+        "action key_state 1 4 48 down",
+        "action key_state 1 4 47 press",
+        "action key_state 1 4 47 down extra",
+        "action key_state 1 4",
+        "action other 1 4 47 down",
+        "key_state 1 4 47 down",
+    ] {
+        assert!(parse_runtime_action(bad).is_err(), "{bad:?}");
+    }
+    assert_eq!(
+        parse_runtime_timer("timer 9 50 oneshot"),
+        Ok(ShimTimer {
+            callback_id: 9,
+            timeout_ms: 50,
+            repeat: false,
+        })
+    );
+    assert_eq!(
+        parse_runtime_timer("timer 10 250 repeat"),
+        Ok(ShimTimer {
+            callback_id: 10,
+            timeout_ms: 250,
+            repeat: true,
+        })
+    );
+    for bad in [
+        "timer 0 50 oneshot",
+        "timer 129 50 oneshot",
+        "timer 9 0 oneshot",
+        "timer 9 60001 repeat",
+        "timer 9 50 bogus",
+        "timer 9 50",
+    ] {
+        assert!(parse_runtime_timer(bad).is_err(), "{bad:?}");
+    }
+}
+
+#[cfg(feature = "lab-hooks")]
+fn status_num(status: &std::collections::BTreeMap<String, String>, key: &str) -> u64 {
+    status
+        .get(key)
+        .and_then(|value| value.parse::<u64>().ok())
+        .unwrap_or_else(|| panic!("missing numeric status {key}"))
+}
+
+#[cfg(feature = "lab-hooks")]
+#[test]
+fn authority_adapter_key_state_validates_tracks_and_auto_releases() {
+    let mut sess = SessionProc::launch_wm(1000, 3000, None);
+    sess.wait_epoch_running(1, T);
+    let mut a = WmFixtureClient::connect(&sess.socket_path, true).expect("connect a");
+    a.commit_solid([0x10, 0x20, 0x30, 0xFF], 320, 240, T)
+        .expect("a commit");
+    let mut b = WmFixtureClient::connect(&sess.socket_path, true).expect("connect b");
+    b.commit_solid([0x40, 0x50, 0x60, 0xFF], 320, 240, T)
+        .expect("b commit");
+    let status = sess.wait_status(
+        |s| s.get("wm_windows") == Some(&"2".to_string()),
+        T,
+        "two windows mapped",
+    );
+    assert_eq!(status["adapter_key_queued"], "0");
+    assert_eq!(status["adapter_key_dropped"], "0");
+    assert_eq!(status["adapter_key_rejected"], "0");
+    assert_eq!(status["adapter_key_pending"], "0");
+    let mut adapter = AdapterClient::connect(&sess);
+    adapter.send(HELLO_LINE);
+    assert_eq!(adapter.recv(), "ok hello\n");
+
+    // Malformed key lines are rejected without queuing or delaying installs.
+    adapter.send(
+        "key 0 4 47 down\n\
+         key 1 0 47 down\n\
+         key 1 2 47 down\n\
+         key 1 4 0 down\n\
+         key 1 4 1024 down\n\
+         key 1 4 1021 down\n\
+         key 1 4 47 bogus\n\
+         key 1 4 47\n\
+         key 1 4 47 down extra\n",
+    );
+    let status = sess.wait_status(
+        |s| s.get("adapter_key_rejected") == Some(&"9".to_string()),
+        T,
+        "malformed key lines rejected",
+    );
+    assert_eq!(status["adapter_key_queued"], "0");
+    assert_eq!(status["adapter_key_pending"], "0");
+    assert_eq!(b.key_events().len(), 0);
+
+    // Key lines are refused while an install transaction is open and do not
+    // poison the pending installation.
+    adapter.send(
+        "install 1 1\n\
+         key 2 4 47 down\n\
+         rec 64 105 native focus_left\n\
+         end 1\n",
+    );
+    let installed = adapter.recv();
+    assert!(
+        installed.starts_with("ok install token=1 gen=1 records=1 native=1 aliases=0"),
+        "install with concurrent key line failed: {installed}"
+    );
+    let status = sess.status();
+    assert_eq!(status["adapter_key_queued"], "0");
+    assert_eq!(status["adapter_key_rejected"], "10");
+    assert_eq!(status["adapter_key_pending"], "0");
+
+    // A valid down is delivered with explicit temporary modifiers, tracked as
+    // pending and never mutates physical key/modifier state.
+    let b_before = b.key_events().len();
+    adapter.send("key 10 4 47 down\n");
+    let status = sess.wait_status(
+        |s| s.get("adapter_key_pending") == Some(&"1".to_string()),
+        T,
+        "synthetic key down pending",
+    );
+    assert_eq!(status["adapter_key_queued"], "1");
+    assert_eq!(status["adapter_key_rejected"], "10");
+    b.wait_key_count(b_before + 1, T)
+        .expect("synthetic key press delivered");
+    assert_eq!(
+        (
+            b.key_events().last().unwrap().key,
+            b.key_events().last().unwrap().state
+        ),
+        (47, 1)
+    );
+    assert_eq!(sess.status()["keys_down"], "0");
+    assert_eq!(sess.status()["modifiers_active"], "0");
+
+    // Duplicate token, duplicate held keycode, mismatched modifiers/keycode and
+    // unmatched up are rejected while the held entry stays pending.
+    let rejected_before = status_num(&sess.status(), "adapter_key_rejected");
+    adapter.send(
+        "key 10 4 47 down\n\
+         key 11 4 47 down\n\
+         key 10 5 47 up\n\
+         key 10 4 46 up\n\
+         key 99 4 47 up\n",
+    );
+    let status = sess.wait_status(
+        |s| status_num(s, "adapter_key_rejected") >= rejected_before + 5,
+        T,
+        "duplicate and mismatched key requests rejected",
+    );
+    assert_eq!(status["adapter_key_pending"], "1");
+    assert_eq!(b.key_events().len(), b_before + 1);
+
+    // The matching up releases the held key and restores physical modifiers.
+    adapter.send("key 10 4 47 up\n");
+    let status = sess.wait_status(
+        |s| s.get("adapter_key_pending") == Some(&"0".to_string()),
+        T,
+        "synthetic key up released",
+    );
+    b.wait_key_count(b_before + 2, T)
+        .expect("synthetic key release delivered");
+    assert_eq!(
+        (
+            b.key_events().last().unwrap().key,
+            b.key_events().last().unwrap().state
+        ),
+        (47, 0)
+    );
+    assert_eq!(status["keys_down"], "0");
+    assert_eq!(status["modifiers_active"], "0");
+    let stale_before = status_num(&sess.status(), "adapter_key_rejected");
+    adapter.send("key 10 4 47 up\n");
+    sess.wait_status(
+        |s| status_num(s, "adapter_key_rejected") >= stale_before + 1,
+        T,
+        "stale up rejected",
+    );
+
+    // Deadline auto-release: a down without up is released within the bounded
+    // lifetime and does not leave synthetic modifiers active.
+    let started = Instant::now();
+    let b_before = b.key_events().len();
+    adapter.send("key 20 8 47 down\n");
+    sess.wait_status(
+        |s| s.get("adapter_key_pending") == Some(&"1".to_string()),
+        T,
+        "deadline key down pending",
+    );
+    b.wait_key_count(b_before + 1, T)
+        .expect("deadline key down delivered");
+    let status = sess.wait_status(
+        |s| s.get("adapter_key_pending") == Some(&"0".to_string()),
+        Duration::from_secs(4),
+        "deadline auto release",
+    );
+    assert!(
+        started.elapsed() >= Duration::from_millis(500),
+        "synthetic key released before its deadline: {:?}",
+        started.elapsed()
+    );
+    b.wait_key_count(b_before + 2, T)
+        .expect("deadline key release delivered");
+    assert_eq!(
+        (
+            b.key_events().last().unwrap().key,
+            b.key_events().last().unwrap().state
+        ),
+        (47, 0)
+    );
+    assert_eq!(status["modifiers_active"], "0");
+
+    // Focus change auto-release: SUPER+LEFT switches focus to a; the held key
+    // aimed at b is released.
+    let focus_before = sess.status()["wm_focus"].clone();
+    let other_focus = parse_wm_layout(&sess.status())
+        .expect("wm layout")
+        .iter()
+        .map(|entry| entry.key())
+        .find(|key| *key != focus_before)
+        .expect("second window key");
+    let b_before = b.key_events().len();
+    adapter.send("key 30 4 47 down\n");
+    sess.wait_status(
+        |s| s.get("adapter_key_pending") == Some(&"1".to_string()),
+        T,
+        "focus change key down pending",
+    );
+    b.wait_key_count(b_before + 1, T)
+        .expect("focus change key down delivered");
+    let (press, release) = shortcut(&sess, MOD_SUPER, 105);
+    assert!(
+        press.contains("consumed") && release.contains("consumed"),
+        "focus_left binding did not execute: {press} {release}"
+    );
+    let status = sess.wait_status(
+        |s| {
+            s.get("adapter_key_pending") == Some(&"0".to_string())
+                && s.get("wm_focus") == Some(&other_focus)
+        },
+        T,
+        "focus change auto release",
+    );
+    assert_eq!(status["modifiers_active"], "0");
+    b.wait_key_count(b_before + 2, T)
+        .expect("focus change key release delivered");
+    assert_eq!(
+        (
+            b.key_events().last().unwrap().key,
+            b.key_events().last().unwrap().state
+        ),
+        (47, 0)
+    );
+
+    // Lock engagement auto-releases the held synthetic key.
+    let a_before = a.key_events().len();
+    adapter.send("key 40 4 47 down\n");
+    sess.wait_status(
+        |s| s.get("adapter_key_pending") == Some(&"1".to_string()),
+        T,
+        "lock key down pending",
+    );
+    a.wait_key_count(a_before + 1, T)
+        .expect("lock key down delivered to focused a");
+    let mut lock =
+        LockFixtureClient::connect(&sess.lock_socket_path, true).expect("lock fixture connect");
+    lock.lock_and_commit([0x12, 0x34, 0x56, 0xFF], 320, 240, T)
+        .expect("lock and commit");
+    lock.wait_locked(T).expect("locked event");
+    let status = sess.wait_status(
+        |s| {
+            s.get("locked") == Some(&"1".to_string())
+                && s.get("adapter_key_pending") == Some(&"0".to_string())
+        },
+        T,
+        "lock auto release",
+    );
+    assert_eq!(status["modifiers_active"], "0");
+    a.wait_key_count(a_before + 2, T)
+        .expect("lock key release delivered");
+    assert_eq!(
+        (
+            a.key_events().last().unwrap().key,
+            a.key_events().last().unwrap().state
+        ),
+        (47, 0)
+    );
+    lock.pump(Duration::from_millis(40)).expect("pump lock");
+    assert!(
+        lock.key_events().is_empty(),
+        "synthetic key leaked to lock client: {:?}",
+        lock.key_events()
+    );
+    lock.unlock_and_destroy().expect("unlock");
+    let status = sess.wait_status(
+        |s| s.get("lock_phase") == Some(&"unlocked".to_string()),
+        T,
+        "unlocked",
+    );
+    assert_eq!(status["adapter_key_pending"], "0");
+
+    // Adapter disconnect while a key is held releases it and restores state.
+    let a_before = a.key_events().len();
+    adapter.send("key 50 4 47 down\n");
+    sess.wait_status(
+        |s| s.get("adapter_key_pending") == Some(&"1".to_string()),
+        T,
+        "adapter loss key down pending",
+    );
+    a.wait_key_count(a_before + 1, T)
+        .expect("adapter loss key down delivered");
+    drop(adapter);
+    let status = sess.wait_status(
+        |s| {
+            s.get("adapter_connected") == Some(&"0".to_string())
+                && s.get("adapter_key_pending") == Some(&"0".to_string())
+        },
+        T,
+        "adapter loss auto release",
+    );
+    assert_eq!(status["modifiers_active"], "0");
+    a.wait_key_count(a_before + 2, T)
+        .expect("adapter loss key release delivered");
+    assert_eq!(
+        (
+            a.key_events().last().unwrap().key,
+            a.key_events().last().unwrap().state
+        ),
+        (47, 0)
+    );
+
+    // Focused client disconnect while a key is held is also bounded: the
+    // authority drops the pending entry without panicking.
+    let mut adapter2 = AdapterClient::connect(&sess);
+    adapter2.send(HELLO_LINE);
+    assert_eq!(adapter2.recv(), "ok hello\n");
+    let a_before = a.key_events().len();
+    adapter2.send("key 60 4 47 down\n");
+    sess.wait_status(
+        |s| s.get("adapter_key_pending") == Some(&"1".to_string()),
+        T,
+        "client loss key down pending",
+    );
+    a.wait_key_count(a_before + 1, T)
+        .expect("client loss key down delivered");
+    drop(a);
+    let status = sess.wait_status(
+        |s| {
+            s.get("adapter_key_pending") == Some(&"0".to_string())
+                && s.get("wm_windows") == Some(&"1".to_string())
+        },
+        T,
+        "client disconnect clears pending key",
+    );
+    assert_eq!(status["keys_down"], "0");
+    assert_eq!(status["modifiers_active"], "0");
     sess.quit();
 }

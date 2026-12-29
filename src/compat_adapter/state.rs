@@ -1,0 +1,516 @@
+//! Shared bounded adapter state snapshot parsing (pure std, no I/O).
+//!
+//! Extracted from the Hyprland IPC adapter module so both the Hyprland
+//! compatibility adapter and the external Lua adapter parse the same
+//! authority `omarchy-state` snapshot. Pure data + parsing only.
+#![allow(dead_code)]
+
+pub const MAX_STATE_RESPONSE_BYTES: usize = 64 * 1024;
+pub const MAX_STATE_LINES: usize = 512;
+pub const MAX_LINE_BYTES: usize = 4096;
+pub const MAX_KEY_BYTES: usize = 64;
+pub const MAX_LABEL_BYTES: usize = 256;
+pub const MAX_WINDOWS: usize = 32;
+pub const MAX_WORKSPACES: u32 = 32;
+pub const MAX_WORKSPACE_WINDOWS: u32 = 4096;
+pub const MAX_DIM: u32 = 16384;
+pub const MAX_POINTER: u32 = 4096;
+pub const MAX_TOKEN_BYTES: usize = 64;
+pub const MAX_REQUEST_BYTES: usize = 4096;
+pub const MAX_DISPATCH_BYTES: usize = 2048;
+pub const MAX_DISPATCH_FIELDS: usize = 8;
+pub const MAX_SPECIAL_WORKSPACES: usize = 8;
+pub const MAX_SPECIAL_NAME_BYTES: usize = 32;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WorkspaceEntry {
+    pub id: u32,
+    pub active: bool,
+    pub windows: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WindowEntry {
+    pub key: String,
+    pub id: u64,
+    pub workspace: u32,
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+    pub focused: bool,
+    pub visible: bool,
+    pub app_id: String,
+    pub title: String,
+    pub floating: bool,
+    pub fullscreen: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SpecialWorkspace {
+    pub workspace: u32,
+    pub id: i32,
+    pub name: String,
+    pub windows: u32,
+    pub active: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Snapshot {
+    pub session_id: String,
+    pub output_name: String,
+    pub output_width: u32,
+    pub output_height: u32,
+    pub output_scale: u32,
+    pub wm: bool,
+    pub workspace: u32,
+    pub workspace_count: u32,
+    pub workspaces: Vec<WorkspaceEntry>,
+    pub specials: Vec<SpecialWorkspace>,
+    pub focus: Option<String>,
+    pub pointer_x: i32,
+    pub pointer_y: i32,
+    pub locked: bool,
+    pub usable_area: (i32, i32, u32, u32),
+    pub windows: Vec<WindowEntry>,
+    pub windows_total: u32,
+    pub truncated: bool,
+}
+
+pub fn parse_u32_digits(value: &str, max: u32, what: &str) -> Result<u32, String> {
+    if value.is_empty() || value.len() > 10 || !value.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(format!("invalid {what}"));
+    }
+    let parsed: u32 = value.parse().map_err(|_| format!("invalid {what}"))?;
+    if parsed > max {
+        return Err(format!("{what} out of range"));
+    }
+    Ok(parsed)
+}
+
+pub fn parse_i32_signed(value: &str, max: u32, what: &str) -> Result<i32, String> {
+    let magnitude = parse_u32_digits(value.strip_prefix('-').unwrap_or(value), max, what)? as i32;
+    let sign = if value.starts_with('-') { -1 } else { 1 };
+    Ok(sign * magnitude)
+}
+
+pub fn parse_bool01(value: &str, what: &str) -> Result<bool, String> {
+    match value {
+        "0" => Ok(false),
+        "1" => Ok(true),
+        _ => Err(format!("invalid {what} flag")),
+    }
+}
+
+pub fn validate_key(value: &str) -> Result<String, String> {
+    if value.is_empty() || value.len() > MAX_KEY_BYTES {
+        return Err("invalid surface key length".to_string());
+    }
+    let mut parts = value.split(':');
+    let conn = parts.next().unwrap_or("");
+    let surf = parts.next().unwrap_or("");
+    if parts.next().is_some()
+        || conn.is_empty()
+        || surf.is_empty()
+        || !conn.bytes().all(|b| b.is_ascii_digit())
+        || !surf.bytes().all(|b| b.is_ascii_digit())
+    {
+        return Err("invalid surface key".to_string());
+    }
+    Ok(value.to_string())
+}
+
+pub fn valid_special_name(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= MAX_SPECIAL_NAME_BYTES
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+}
+
+pub fn validate_token(value: &str, max: usize, what: &str) -> Result<String, String> {
+    if value.is_empty()
+        || value.len() > max
+        || !value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b':'))
+    {
+        return Err(format!("invalid {what}"));
+    }
+    Ok(value.to_string())
+}
+
+pub fn hex_val(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+pub fn decode_hex_text(value: &str, max_bytes: usize) -> Result<String, String> {
+    if !value.len().is_multiple_of(2) || value.len() > max_bytes.saturating_mul(2) {
+        return Err("invalid hex text length".to_string());
+    }
+    let raw = value.as_bytes();
+    let mut bytes = Vec::with_capacity(raw.len() / 2);
+    let mut i = 0;
+    while i < raw.len() {
+        let hi = hex_val(raw[i]).ok_or_else(|| "invalid hex text".to_string())?;
+        let lo = hex_val(raw[i + 1]).ok_or_else(|| "invalid hex text".to_string())?;
+        bytes.push((hi << 4) | lo);
+        i += 2;
+    }
+    let text = String::from_utf8(bytes).map_err(|_| "hex text is not utf-8".to_string())?;
+    if text.chars().any(char::is_control) {
+        return Err("hex text contains control characters".to_string());
+    }
+    Ok(text)
+}
+
+/// Parse the bounded `omarchy-state` response including output/session/window
+/// metadata. Rejects oversized or malformed input; unknown bounded keys are
+/// ignored for forward compatibility.
+pub fn parse_state_response(response: &str) -> Result<Snapshot, String> {
+    if response.len() > MAX_STATE_RESPONSE_BYTES {
+        return Err("state response too large".to_string());
+    }
+    if !response.starts_with("ok\n") {
+        return Err("missing ok header".to_string());
+    }
+    let mut version: Option<u32> = None;
+    let mut session_id: Option<String> = None;
+    let mut output_name: Option<String> = None;
+    let mut output_width: Option<u32> = None;
+    let mut output_height: Option<u32> = None;
+    let mut output_scale: Option<u32> = None;
+    let mut wm: Option<bool> = None;
+    let mut workspace: Option<u32> = None;
+    let mut workspace_count: Option<u32> = None;
+    let mut workspaces: Vec<WorkspaceEntry> = Vec::new();
+    let mut specials: Vec<SpecialWorkspace> = Vec::new();
+    let mut focus: Option<Option<String>> = None;
+    let mut pointer_x: Option<i32> = None;
+    let mut pointer_y: Option<i32> = None;
+    let mut locked: Option<bool> = None;
+    let mut usable_area: Option<(i32, i32, u32, u32)> = None;
+    let mut windows: Vec<WindowEntry> = Vec::new();
+    let mut pending_meta: Option<(String, usize)> = None;
+    let mut windows_total: Option<u32> = None;
+    let mut windows_emitted: Option<u32> = None;
+    let mut truncated: Option<bool> = None;
+    let mut saw_end = false;
+    let mut lines = 0usize;
+
+    for line in response.lines().skip(1) {
+        lines += 1;
+        if lines > MAX_STATE_LINES {
+            return Err("state response has too many lines".to_string());
+        }
+        if line.is_empty() {
+            continue;
+        }
+        if saw_end {
+            return Err("state response has data after end".to_string());
+        }
+        if line == "end" {
+            if pending_meta.is_some() {
+                return Err("window missing window_meta".to_string());
+            }
+            saw_end = true;
+            continue;
+        }
+        if line.len() > MAX_LINE_BYTES {
+            return Err("state line too long".to_string());
+        }
+        let Some((key, value)) = line.split_once('=') else {
+            return Err("malformed state line".to_string());
+        };
+        if key.is_empty() || key.len() > 48 || value.len() > MAX_LINE_BYTES {
+            return Err("malformed state key/value".to_string());
+        }
+        if key != "window_meta" && pending_meta.is_some() {
+            return Err("window missing window_meta".to_string());
+        }
+        match key {
+            "v" => version = Some(parse_u32_digits(value, 16, "version")?),
+            "session_id" => {
+                session_id = Some(validate_token(value, MAX_TOKEN_BYTES, "session_id")?)
+            }
+            "output_name" => {
+                output_name = Some(validate_token(value, MAX_TOKEN_BYTES, "output_name")?)
+            }
+            "output_width" => {
+                let width = parse_u32_digits(value, MAX_DIM, "output width")?;
+                if width == 0 {
+                    return Err("output width must be non-zero".to_string());
+                }
+                output_width = Some(width);
+            }
+            "output_height" => {
+                let height = parse_u32_digits(value, MAX_DIM, "output height")?;
+                if height == 0 {
+                    return Err("output height must be non-zero".to_string());
+                }
+                output_height = Some(height);
+            }
+            "output_scale" => {
+                let scale = parse_u32_digits(value, 16, "output scale")?;
+                if scale == 0 {
+                    return Err("output scale must be non-zero".to_string());
+                }
+                output_scale = Some(scale);
+            }
+            "wm" => wm = Some(parse_bool01(value, "wm")?),
+            "workspace" => {
+                let ws = parse_u32_digits(value, MAX_WORKSPACES, "workspace")?;
+                if ws == 0 {
+                    return Err("workspace must be non-zero".to_string());
+                }
+                workspace = Some(ws);
+            }
+            "workspace_count" => {
+                let count = parse_u32_digits(value, MAX_WORKSPACES, "workspace_count")?;
+                if count == 0 {
+                    return Err("workspace_count must be non-zero".to_string());
+                }
+                workspace_count = Some(count);
+            }
+            "workspace_entry" => {
+                if workspaces.len() >= MAX_WORKSPACES as usize {
+                    return Err("too many workspace entries".to_string());
+                }
+                let fields: Vec<&str> = value.split(',').collect();
+                if fields.len() != 3 {
+                    return Err("malformed workspace_entry".to_string());
+                }
+                let id = parse_u32_digits(fields[0], MAX_WORKSPACES, "workspace id")?;
+                if id == 0 {
+                    return Err("workspace id must be non-zero".to_string());
+                }
+                let active = parse_bool01(fields[1], "workspace active")?;
+                let windows =
+                    parse_u32_digits(fields[2], MAX_WORKSPACE_WINDOWS, "workspace windows")?;
+                workspaces.push(WorkspaceEntry {
+                    id,
+                    active,
+                    windows,
+                });
+            }
+            "special_entry" => {
+                if specials.len() >= MAX_SPECIAL_WORKSPACES {
+                    return Err("too many special workspaces".to_string());
+                }
+                let fields: Vec<&str> = value.split(',').collect();
+                if fields.len() != 4 {
+                    return Err("malformed special_entry".to_string());
+                }
+                let workspace = parse_u32_digits(fields[0], MAX_WORKSPACES, "special workspace")?;
+                if !valid_special_name(fields[1]) {
+                    return Err("invalid special workspace name".to_string());
+                }
+                let active = parse_bool01(fields[2], "special active")?;
+                let windows =
+                    parse_u32_digits(fields[3], MAX_WORKSPACE_WINDOWS, "special windows")?;
+                let id = -(specials.len() as i32 + 1);
+                specials.push(SpecialWorkspace {
+                    workspace,
+                    id,
+                    name: format!("special:{}", fields[1]),
+                    windows,
+                    active,
+                });
+            }
+            "focus_key" => {
+                focus = Some(if value == "-" {
+                    None
+                } else {
+                    Some(validate_key(value)?)
+                });
+            }
+            "focus_app_hex" | "focus_title_hex" => {
+                let _ = decode_hex_text(value, MAX_LABEL_BYTES)?;
+            }
+            "pointer_x" => pointer_x = Some(parse_i32_signed(value, MAX_POINTER, "pointer x")?),
+            "pointer_y" => pointer_y = Some(parse_i32_signed(value, MAX_POINTER, "pointer y")?),
+            "locked" => locked = Some(parse_bool01(value, "locked")?),
+            "usable_area" => {
+                let fields: Vec<&str> = value.split(',').collect();
+                if fields.len() != 4 {
+                    return Err("malformed usable_area".to_string());
+                }
+                let x = parse_u32_digits(fields[0], MAX_DIM, "usable x")? as i32;
+                let y = parse_u32_digits(fields[1], MAX_DIM, "usable y")? as i32;
+                let width = parse_u32_digits(fields[2], MAX_DIM, "usable width")?;
+                let height = parse_u32_digits(fields[3], MAX_DIM, "usable height")?;
+                usable_area = Some((x, y, width, height));
+            }
+            "window" => {
+                if windows.len() >= MAX_WINDOWS {
+                    return Err("too many window entries".to_string());
+                }
+                let fields: Vec<&str> = value.split(',').collect();
+                if fields.len() != 10 {
+                    return Err("malformed window entry".to_string());
+                }
+                let key = validate_key(fields[0])?;
+                let ws = parse_u32_digits(fields[1], MAX_WORKSPACES, "window workspace")?;
+                if ws == 0 {
+                    return Err("window workspace must be non-zero".to_string());
+                }
+                let x = parse_u32_digits(fields[2], MAX_DIM, "window x")? as i32;
+                let y = parse_u32_digits(fields[3], MAX_DIM, "window y")? as i32;
+                let width = parse_u32_digits(fields[4], MAX_DIM, "window width")?;
+                let height = parse_u32_digits(fields[5], MAX_DIM, "window height")?;
+                let focused = parse_bool01(fields[6], "window focused")?;
+                let visible = parse_bool01(fields[7], "window visible")?;
+                let app_id = decode_hex_text(fields[8], MAX_LABEL_BYTES)?;
+                let title = decode_hex_text(fields[9], MAX_LABEL_BYTES)?;
+                windows.push(WindowEntry {
+                    key,
+                    id: 0,
+                    workspace: ws,
+                    x,
+                    y,
+                    width,
+                    height,
+                    focused,
+                    visible,
+                    app_id,
+                    title,
+                    floating: false,
+                    fullscreen: false,
+                });
+                pending_meta = Some((fields[0].to_string(), windows.len() - 1));
+            }
+            "window_meta" => {
+                let Some((pending_key, index)) = pending_meta.take() else {
+                    return Err("window_meta without window".to_string());
+                };
+                let fields: Vec<&str> = value.split(',').collect();
+                if fields.len() != 4 {
+                    return Err("malformed window_meta".to_string());
+                }
+                if fields[0] != pending_key {
+                    return Err("window_meta key mismatch".to_string());
+                }
+                if fields[1].is_empty()
+                    || fields[1].len() > 20
+                    || !fields[1].bytes().all(|b| b.is_ascii_digit())
+                {
+                    return Err("invalid window_meta id".to_string());
+                }
+                let id: u64 = fields[1]
+                    .parse()
+                    .map_err(|_| "invalid window_meta id".to_string())?;
+                if id == 0 {
+                    return Err("window_meta id must be non-zero".to_string());
+                }
+                if windows.iter().any(|window| window.id == id) {
+                    return Err("duplicate window_meta id".to_string());
+                }
+                let window = &mut windows[index];
+                window.id = id;
+                window.floating = parse_bool01(fields[2], "window floating")?;
+                window.fullscreen = parse_bool01(fields[3], "window fullscreen")?;
+            }
+            "windows_total" => {
+                windows_total = Some(parse_u32_digits(
+                    value,
+                    MAX_WORKSPACE_WINDOWS,
+                    "windows_total",
+                )?)
+            }
+            "windows_emitted" => {
+                windows_emitted = Some(parse_u32_digits(
+                    value,
+                    MAX_WINDOWS as u32,
+                    "windows_emitted",
+                )?)
+            }
+            "truncated" => truncated = Some(parse_bool01(value, "truncated")?),
+            _ => {}
+        }
+    }
+    if pending_meta.is_some() {
+        return Err("window missing window_meta".to_string());
+    }
+    if !saw_end {
+        return Err("missing end marker".to_string());
+    }
+    let version = version.ok_or_else(|| "missing version".to_string())?;
+    if version != 1 {
+        return Err("unsupported version".to_string());
+    }
+    let workspace_count = workspace_count.ok_or_else(|| "missing workspace_count".to_string())?;
+    let workspace = workspace.ok_or_else(|| "missing workspace".to_string())?;
+    if workspace > workspace_count {
+        return Err("workspace out of range".to_string());
+    }
+    if workspaces.len() != workspace_count as usize {
+        return Err("workspace_entry count mismatch".to_string());
+    }
+    let mut active_entries = 0usize;
+    for (index, entry) in workspaces.iter().enumerate() {
+        if entry.id != index as u32 + 1 {
+            return Err("workspace ids must be contiguous from 1".to_string());
+        }
+        if entry.active {
+            active_entries += 1;
+        }
+        if entry.active != (entry.id == workspace) {
+            return Err("workspace active mismatch".to_string());
+        }
+    }
+    if active_entries != 1 {
+        return Err("exactly one active workspace required".to_string());
+    }
+    let mut active_special = 0usize;
+    for (index, special) in specials.iter().enumerate() {
+        if special.workspace != workspace_count + index as u32 + 1 {
+            return Err("special workspace ids must follow normal workspaces".to_string());
+        }
+        if special.active {
+            active_special += 1;
+        }
+    }
+    if active_special > 1 {
+        return Err("at most one active special workspace required".to_string());
+    }
+    for window in &windows {
+        if window.workspace > workspace_count
+            && !specials
+                .iter()
+                .any(|special| special.workspace == window.workspace)
+        {
+            return Err("window references unknown special workspace".to_string());
+        }
+    }
+    let emitted = windows_emitted.ok_or_else(|| "missing windows_emitted".to_string())?;
+    if emitted as usize != windows.len() {
+        return Err("windows_emitted mismatch".to_string());
+    }
+    let windows_total = windows_total.ok_or_else(|| "missing windows_total".to_string())?;
+    let truncated = truncated.ok_or_else(|| "missing truncated".to_string())?;
+    Ok(Snapshot {
+        session_id: session_id.ok_or_else(|| "missing session_id".to_string())?,
+        output_name: output_name.ok_or_else(|| "missing output_name".to_string())?,
+        output_width: output_width.ok_or_else(|| "missing output_width".to_string())?,
+        output_height: output_height.ok_or_else(|| "missing output_height".to_string())?,
+        output_scale: output_scale.ok_or_else(|| "missing output_scale".to_string())?,
+        wm: wm.ok_or_else(|| "missing wm".to_string())?,
+        workspace,
+        workspace_count,
+        workspaces,
+        specials,
+        focus: focus.ok_or_else(|| "missing focus_key".to_string())?,
+        pointer_x: pointer_x.ok_or_else(|| "missing pointer_x".to_string())?,
+        pointer_y: pointer_y.ok_or_else(|| "missing pointer_y".to_string())?,
+        locked: locked.ok_or_else(|| "missing locked".to_string())?,
+        usable_area: usable_area.ok_or_else(|| "missing usable_area".to_string())?,
+        windows,
+        windows_total,
+        truncated,
+    })
+}

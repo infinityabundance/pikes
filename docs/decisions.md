@@ -14165,3 +14165,155 @@ integration or model is implemented.
   input, the unmodified shell/adapter/Lua reload/clipboard/hyprctl lines
   regress, or absent capabilities are reported as PASS instead of
   SKIP/BLOCKED.
+
+## D193 — Persistent external Lua callbacks, timers, queries/actions and Omarchy universal clipboard
+
+- **Scope: external compatibility adapter + typed authority key-state action;
+  no Lua engine in the authority.** The pinned Omarchy universal clipboard
+  (`default/hypr/bindings/clipboard.lua` `SUPER+A/C/V/X`, 50 ms one-shot up
+  timer, `o.universal_paste`, `hl.get_active_window()` tag check; terminal tag
+  rule in `default/hypr/apps/terminals.lua`) requires real Lua callbacks,
+  timers, live window queries, window-rule tags and a closed `send_key_state`
+  bridge. All Lua execution remains in the separate `pikes-compat-lua`
+  process and the single `src/compat_adapter/hl_shim.lua`; the authority gains
+  only a bounded typed `key` line and temporary synthetic key delivery. No new
+  crate/dependency, package, protocol XML, diagnose field
+  (`field_count=76` unchanged), or network image build. The maintainer 16 GiB
+  lab override is preserved (`doctor-1798568543` `memory.max=17179869184`,
+  swap 0, 2 CPUs, 256 PIDs).
+- **Persistent runtime and bounded callbacks/timers.** `pikes-compat-lua`
+  now launches the shim with `--serve` after one-shot evaluation and keeps it
+  alive behind a bounded stdin/stdout line channel (4096 B lines, 64-slot
+  reader channel, bounded stdout sink). The shim owns a 128-entry callback
+  table, 32-entry timer table (1..=60000 ms, `oneshot`/`repeat`), 64
+  runtime actions per invocation, `pcall` error containment and bounded
+  redacted logging (`event callback_error id=N`, no raw Lua error/title/class/
+  text). `hl.on` remains recorded/assigned callback ids only: **event
+  execution is explicitly deferred**. Reload builds/validates a candidate
+  runtime and installs atomically after authority ack; malformed/hostile
+  config keeps the old runtime and bindings live, accepted swaps drop old
+  timers (`event runtime_swap old_timers=N`), and quit/drop kills the child
+  process group. Runtime `hl.config` has no authority effect and is counted
+  `runtime_config_ignored`. Live `hl.get_active_window()`/`hl.get_window(id)`
+  read a bounded `omarchy-state` snapshot supplied by the adapter
+  (`class`/`title`/workspace/geometry/flags/tags; nil when no focused
+  ordinary toplevel). `hl.window_rule` emits bounded `rule` records; the new
+  std-only `src/compat_adapter/rule_match.rs` implements a closed whole-string
+  PCRE subset (pattern <=1024 B, <=512 nodes, 8192-step budget, match limits;
+  unsupported syntax rejected) so the adapter derives tags such as
+  `terminal*` for the active window. Authority-owned tags/pin/rule effects and
+  `get_windows({tag})`/workspace modes are deferred.
+- **Closed `send_key_state` and typed authority action.** Only
+  `hl.dispatch(hl.dsp.send_key_state({mods,key,state}))` with
+  `A/C/V/X` and a nonzero `SHIFT/CTRL/ALT/SUPER` mask and `down|up` is
+  accepted; others are rejected visibly. The shim emits `action key_state
+  <token> <mods> <keycode> <down|up>`; the adapter maps tokens and writes
+  `key <token> <mods> <keycode> <down|up>` to the authority. The authority
+  validates/queues typed keys only outside install (bounded queue 16, held
+  max 8, 1000 ms deadline, duplicate/stale/mismatch rejection, counters
+  `adapter_key_queued/dropped/rejected` and status `adapter_key_pending`).
+  Delivery requires `--wm` enabled, unlocked (`lock_active`, `lock_phase`,
+  input lock), and a live mapped toplevel or mapped layer focus; it sends
+  explicit temporary modifiers (never merging physically held SUPER), never
+  mutates `InputState` `keys_down`/modifiers or WM consumer state, uses
+  clipboard-only serial provenance (no popup-grab authorization), and
+  auto-releases on up/timeout/lock/focus change or loss/target disconnect/
+  adapter disconnect, restoring physical modifiers. Protocol/translation
+  updates: bind class `callback` becomes an alias target carrying a bounded
+  callback id, `non_consuming` option bit (`OPTION_NON_CONSUMING=4`,
+  `BINDING_OPTION_NON_CONSUMING=4`), `rule`/`timer` shim lines and runtime
+  action/timer parsers, plus bounded `rule`/`timer` fields on `ShimReport`.
+  Pinned install counts move 7 callback-Lua binds from skipped to installed
+  aliases: **records 206->213, native 67, aliases 88->95, globals 51,
+  skipped 46->39** (`callback_expression:8`, `dispatch:15`,
+  `focus_monitor:2`, `keys_unsupported:8`, `window_move:5`,
+  `window_resize:1`; no `callback_lua`/`option_unsupported`).
+- **Consolidation before budget revision.** Extracted shared Hyprland-IPC
+  state snapshot/parsing into `src/compat_adapter/state.rs` (used by both
+  adapters), bounded ctl-request helper into `src/compat_adapter/ctl.rs`, and
+  the closed matcher into `src/compat_adapter/rule_match.rs`. The Lua shim
+  remains one file (`src/compat_adapter/hl_shim.lua`, 1,129 lines); no second
+  Lua file, minification or obfuscation was introduced, and no code was moved
+  out of measured boundaries to game counters. Deliberate measured budget
+  revisions in `lab/budgets.env` with rationale: authority
+  `43,600 -> 44,200` SLOC (measured 43,755/49 files; session raw 6,717/6,830
+  unchanged), adapter Rust `4,400 -> 5,750` (measured 5,608),
+  Lua shim `800 -> 1,160` lines (measured 1,129), deployment SLOC
+  `54,400 -> 56,300` (measured 55,774 = 43,755+1,979+1,268+5,608+3,164),
+  Lua adapter unstripped bytes `2,500,000 -> 3,250,000` (measured 3,108,784)
+  and deployment stripped bytes `5,500,000 -> 5,700,000` (measured 5,580,560).
+  Authority stripped 4,276,984/4,300,000 B and unstripped
+  36,665,592/37,300,000 B stay within unchanged ceilings; adapter stripped
+  769,280/1,048,576 B; Hyprland adapter 1,968,936/2,050,000 B unstripped and
+  534,296/536,000 B stripped unchanged; renderer 1,979/1,980, nested
+  presenter 1,268/1,300, client presentation 3,164/3,300 unchanged; deps
+  64 normal/70 all/125 lock; ready RSS 4,852/6,144 KiB (budget) and
+  4,780/6,144 KiB (footprint); idle CPU 0 ns / 0 ctx; swap.max=0, oom_kill=0.
+- **Real-app/fault proof.** `usability-court` (real GTK3 3.24.52 + real
+  foot 1.29.0 + pinned `wl-copy`/`wl-paste` + real `pikes-compat-lua` Lua
+  5.5.1 under pinned config): `omarchy_universal_clipboard` PASS — SUPER+A/C
+  copy observed by independent `wl-paste` equals `hello`; real `wl-copy`
+  sentinel `paste-sentinel` reaches GTK entry through pinned SUPER+V and the
+  50 ms up timer; terminal-tagged foot receives exact bytes `terminal-paste`
+  through synthetic `CTRL+SHIFT+V` and physical typing continues; status
+  `keys_down=0`, `modifiers_active=0`, `adapter_key_pending=0`; log shows 8
+  key_state ops with correct `CTRL`/`CTRL SHIFT` masks (4/5) and keycodes
+  (A/30, C/46, V/47). `omarchy_lua_runtime_robustness` PASS — reload cancels
+  a pending 2000 ms timer (`old_timers=1`, no up), authority deadline releases
+  the held key; hostile `error("hostile callback boom")` is bounded to
+  `callback_error` with raw text absent and a following callback succeeds;
+  locked `send_key_state` is rejected (`adapter_key_rejected` +2,
+  `adapter_key_pending=0`, no synthetic key to lock client or GTK, GTK log
+  unchanged); SIGKILL of the adapter between down/up auto-releases the key
+  and physical typing continues; a `while true do end` callback times out in
+  the external runtime while authority physical input is observed before the
+  timeout and adapters/authority stay alive; malformed reload retains the
+  live runtime callback. Default `tests/compat_lua_adapter.rs` adds
+  rule-matcher accept/reject/bound tests (including exact `step_budget` and
+  `match_limit`), protocol callback/`non_consuming`/rule/timer/runtime
+  parsing and a focused-client authority key-state test covering invalid
+  lines, rejection during pending install, valid down delivery, duplicate
+  token/keycode/mismatched/stale rejection, deadline/focus-change/lock/
+  adapter-disconnect/client-disconnect auto-release and status counters.
+  `working-day-court` adds `universal_clipboard` PASS and now reports
+  **19 PASS / 3 SKIP / 5 BLOCKED / 0 FAIL across 27 scenarios** (two runs).
+- **Fresh bounded lab validation (sequential, 16 GiB).**
+  `doctor-1798568543` PASS (`memory.max=17179869184`, swap 0);
+  `fmt-fix-1798569110`/`fmt-1798569113`/`clippy-1798569116` PASS;
+  focused `shell-1798568832` compat_lua_adapter 30/0;
+  `lua-adapter-court-1798569152` PASS (213/67/95/51 skipped 39);
+  `usability-court-1798569159` PASS (peak 386,998,272 B) and
+  `-1798569169` PASS (peak 346,161,152 B);
+  `working-day-court-1798569180` PASS 19/3/5/0 elapsed_ms=15722 (peak
+  348,053,504 B) and `-1798569196` PASS 19/3/5/0 elapsed_ms=15500 (peak
+  347,856,896 B); `omarchy-court-1798569213` PASS 9/0 (80.46 s, peak
+  387,956,736 B); `lock-court-1798569295` PASS 4/0 (peak 255,827,968 B);
+  `wm-court-1798569298` PASS 2/0 (peak 240,906,240 B);
+  `capture-court-1798569299` PASS 1/0 (peak 264,695,808 B); full
+  `test-1798569309` **626 passed / 0 failed / 50 ignored** (peak
+  2,642,362,368 B, oom_kill=0); `budget-1798569396` PASS (peak 912,498,688 B,
+  oom_kill=0; perf/interference/idle gates PASS, pre-existing informational
+  `split_cpu_budget_5pct=FAIL` unchanged); `footprint-1798569429`
+  `budget_verdict=yes` (peak 87,199,744 B, oom_kill=0).
+- **Remaining unverified / explicit SKIP-deferred.** `hl.on` event callback
+  execution; workspace modes/`get_windows({tag})`; runtime `hl.config` effects;
+  authority-owned window rules/tags/pin; `hyprctl dispatch o.universal_paste`
+  routing; `jis.lua` `KP_Add`/`asciicircum`; real IME/Fcitx; Hyprland plugin
+  ABI; XWayland; layer-focus synthetic key delivery was not exercised by a
+  real layer-surface app (toplevel GTK/foot only; the mapped-layer target
+  path exists but is NOT RUN with a real layer client); physical
+  GPU/DRM/seat/login and drop-in
+  Hyprland differential parity remain out of scope. The 7 callback aliases
+  include the two zoom callbacks that call runtime `hl.config`; they execute
+  as callbacks but do not change zoom and count `runtime_config_ignored`;
+  input-method CTRL+SPACE installs with `non_consuming` but real IME/Fcitx
+  switching is not claimed.
+- **Reverse if:** pinned callback binds stop installing/executing or counts
+  drift from 213/67/95/51 skipped 39; `send_key_state` accepts keys/mods
+  outside A/C/V/X + SHIFT/CTRL/ALT/SUPER or mutates physical
+  `keys_down`/modifiers/popup grabs; synthetic keys remain held or leak
+  across lock/focus/client/adapter loss or deadline; real `wl-clipboard`
+  + GTK3/foot universal paste/copy/timer proof regresses; malformed reload
+  loses the last-known-good runtime; callback errors/titles/text leak into
+  logs; looping callbacks block authority input or escape the bounded
+  timeout; or any deferred item is claimed without tests.

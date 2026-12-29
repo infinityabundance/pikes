@@ -953,6 +953,38 @@ impl SessionProc {
         Self::launch_internal(spec)
     }
 
+    /// Launch with the private input-source IPC, the M1.2 WM, explicit
+    /// trusted controllers and an explicit trusted data-control allowlist.
+    pub fn launch_with_input_source_wm_controllers_and_data_control(
+        stall_ms: u64,
+        retire_ms: u64,
+        controller_specs: &[String],
+        allowlist: &[PathBuf],
+    ) -> Self {
+        let mut spec = LaunchSpec::new(stall_ms, retire_ms);
+        spec.input_source = true;
+        spec.trusted_input_sources = default_trusted_input_sources();
+        spec.wm = true;
+        spec.controller_specs = controller_specs.to_vec();
+        spec.trusted_data_control = allowlist.to_vec();
+        Self::launch_internal(spec)
+    }
+
+    /// Launch with private input-source IPC, the WM and an explicit trusted
+    /// data-control executable allowlist (real wl-clipboard selection access).
+    pub fn launch_with_input_source_wm_and_data_control(
+        stall_ms: u64,
+        retire_ms: u64,
+        allowlist: &[PathBuf],
+    ) -> Self {
+        let mut spec = LaunchSpec::new(stall_ms, retire_ms);
+        spec.input_source = true;
+        spec.trusted_input_sources = default_trusted_input_sources();
+        spec.wm = true;
+        spec.trusted_data_control = allowlist.to_vec();
+        Self::launch_internal(spec)
+    }
+
     /// Launch with the test-only deterministic quarantine-hold simulation path.
     pub fn launch_quarantine_hold(stall_ms: u64, retire_ms: u64, hold_path: &Path) -> Self {
         let mut spec = LaunchSpec::new(stall_ms, retire_ms);

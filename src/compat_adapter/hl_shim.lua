@@ -20,6 +20,7 @@
 
 local cfg_path = arg[1]
 local out_path = arg[2]
+local serve_mode = arg[3] == "--serve"
 
 local real_io_open = io.open
 local real_io_popen = io.popen
@@ -58,6 +59,26 @@ local MAX_FIELD = 512
 local MAX_BINDS = 1024
 local MAX_CONFIG_KEYS = 1024
 local MAX_WORKSPACE_SLOTS = 10
+local MAX_CALLBACKS = 128
+local MAX_TIMERS = 32
+local MAX_TIMER_MS = 60000
+local MAX_RUNTIME_ACTIONS = 64
+local callbacks = {}
+local callback_count = 0
+local callback_timer = {}
+local timer_count = 0
+local loaded = false
+local in_callback = false
+local runtime_action_count = 0
+local action_seq = 0
+local active_tokens = {}
+local current_windows = {}
+local active_window = nil
+local function emit_runtime(line)
+  io.stdout:write(line, "\n")
+  io.stdout:flush()
+end
+
 local function workspace_slot(n)
   return n and n >= 1 and n <= MAX_WORKSPACE_SLOTS
 end
@@ -89,6 +110,19 @@ end
 
 local function bump(key)
   counts[key] = (counts[key] or 0) + 1
+end
+
+local function alloc_callback(fn)
+  if type(fn) ~= "function" then
+    return nil
+  end
+  if callback_count >= MAX_CALLBACKS then
+    bump("callback_limit")
+    return nil
+  end
+  callback_count = callback_count + 1
+  callbacks[callback_count] = fn
+  return callback_count
 end
 
 local function add_line(line)
@@ -268,7 +302,11 @@ local function classify_dispatch(dispatcher)
         return "unsupported", "callback_expression:" .. expr
       end
     end
-    return "unsupported", "callback_lua"
+    local id = alloc_callback(dispatcher)
+    if id then
+      return "callback", tostring(id)
+    end
+    return "unsupported", "callback_limit"
   end
   if type(dispatcher) ~= "table" then
     return "unsupported", "dispatcher_type:" .. type(dispatcher)
@@ -413,11 +451,7 @@ function hl.bind(keys, dispatcher, options)
     opts_parts = opt_keys
   end
   local class, payload = classify_dispatch(dispatcher)
-  if blocked and class == "native" then
-    class, payload = "unsupported", "options:" .. table.concat(opts_parts, ",")
-  elseif blocked and class == "exec" then
-    class, payload = "unsupported", "options:" .. table.concat(opts_parts, ",")
-  elseif blocked and class == "global" then
+  if blocked and (class == "native" or class == "exec" or class == "global") then
     class, payload = "unsupported", "options:" .. table.concat(opts_parts, ",")
   end
   if bind_count <= MAX_BINDS then
@@ -451,14 +485,115 @@ function hl.unbind(keys)
   rec("unbind", keys)
 end
 
+local KEYCODES = { A = 30, C = 46, V = 47, X = 45 }
+local MODS = { SHIFT = 1, CTRL = 4, ALT = 8, SUPER = 64 }
+local function runtime_reject(reason)
+  bump("runtime_action_rejected")
+  emit_runtime("action_rejected reason=" .. tostring(reason))
+end
+local function dispatch_key_state(obj)
+  local args = obj._args or {}
+  local spec = args[1]
+  if type(spec) ~= "table" then
+    runtime_reject("shape")
+    return
+  end
+  for field in pairs(spec) do
+    if field ~= "mods" and field ~= "key" and field ~= "state" then
+      runtime_reject("field")
+      return
+    end
+  end
+  if type(spec.mods) ~= "string" or #spec.mods == 0 or #spec.mods > 32 then
+    runtime_reject("mods")
+    return
+  end
+  local mask = 0
+  local mod_count = 0
+  for token in spec.mods:gmatch("%S+") do
+    local bit_value = MODS[token]
+    if not bit_value then
+      runtime_reject("mod_token")
+      return
+    end
+    if mask & bit_value ~= 0 then
+      runtime_reject("mod_duplicate")
+      return
+    end
+    mask = mask | bit_value
+    mod_count = mod_count + 1
+  end
+  if mod_count == 0 or mask == 0 then
+    runtime_reject("mods")
+    return
+  end
+  if type(spec.key) ~= "string" then
+    runtime_reject("key")
+    return
+  end
+  local keycode = KEYCODES[spec.key]
+  if not keycode then
+    runtime_reject("key_token")
+    return
+  end
+  local down
+  if spec.state == "down" then
+    down = true
+  elseif spec.state == "up" then
+    down = false
+  else
+    runtime_reject("state")
+    return
+  end
+  if runtime_action_count >= MAX_RUNTIME_ACTIONS then
+    runtime_reject("limit")
+    return
+  end
+  local key_id = tostring(mask) .. ":" .. tostring(keycode)
+  local token
+  if down then
+    if active_tokens[key_id] then
+      runtime_reject("key_already_down")
+      return
+    end
+    action_seq = action_seq + 1
+    if action_seq > 0x7fffffff then
+      action_seq = 1
+    end
+    token = action_seq
+    active_tokens[key_id] = token
+  else
+    token = active_tokens[key_id]
+    if not token then
+      runtime_reject("key_not_down")
+      return
+    end
+    active_tokens[key_id] = nil
+  end
+  runtime_action_count = runtime_action_count + 1
+  emit_runtime(string.format("action key_state %d %d %d %s", token, mask, keycode, down and "down" or "up"))
+end
 function hl.dispatch(obj)
   bump("hl.dispatch")
   local kind = type(obj) == "table" and obj._kind or type(obj)
+  if serve_mode and in_callback then
+    if kind == "send_key_state" then
+      dispatch_key_state(obj)
+    else
+      runtime_reject("dispatch_kind")
+    end
+    return
+  end
   rec("dispatch", kind)
 end
 
 function hl.config(config)
   bump("hl.config")
+  if serve_mode and (in_callback or loaded) then
+    bump("runtime_config_ignored")
+    emit_runtime("runtime_config_ignored")
+    return
+  end
   if type(config) ~= "table" then
     return
   end
@@ -499,6 +634,9 @@ end
 
 function hl.on(event, callback)
   bump("hl.on")
+  if type(callback) == "function" then
+    alloc_callback(callback)
+  end
   rec("on", event, type(callback))
 end
 
@@ -530,9 +668,30 @@ end
 
 function hl.window_rule(spec)
   bump("hl.window_rule")
-  if type(spec) == "table" then
-    rec("window_rule", spec.match and spec.match.class, spec.workspace, spec.float)
+  if type(spec) ~= "table" then
+    return
   end
+  local match = type(spec.match) == "table" and spec.match or {}
+  for key in pairs(match) do
+    if key ~= "class" and key ~= "title" and key ~= "initial_title" and key ~= "tag" then
+      bump("window_rule_unsupported")
+      return
+    end
+  end
+  local function text(value)
+    if type(value) == "string" and #value <= 1024 then
+      return value
+    end
+    return ""
+  end
+  add_line(table.concat({
+    "rule",
+    esc(text(match.class)),
+    esc(text(match.title)),
+    esc(text(match.initial_title)),
+    esc(text(match.tag)),
+    esc(text(spec.tag)),
+  }, "\t"))
 end
 
 function hl.workspace_rule(spec)
@@ -563,10 +722,44 @@ end
 
 function hl.timer(callback, options)
   bump("hl.timer")
-  if type(options) == "table" then
-    rec("timer", options.type, options.timeout, type(callback))
+  if type(callback) ~= "function" or type(options) ~= "table" then
+    bump("timer_rejected")
+    emit_runtime("timer_rejected reason=shape")
+    return
+  end
+  local timeout = options.timeout
+  if type(timeout) ~= "number" or timeout ~= math.floor(timeout)
+      or timeout < 1 or timeout > MAX_TIMER_MS then
+    bump("timer_rejected")
+    emit_runtime("timer_rejected reason=timeout")
+    return
+  end
+  local kind = options.type == nil and "oneshot" or tostring(options.type)
+  if kind == "repeating" then
+    kind = "repeat"
+  end
+  if kind ~= "oneshot" and kind ~= "repeat" then
+    bump("timer_rejected")
+    emit_runtime("timer_rejected reason=type")
+    return
+  end
+  if timer_count >= MAX_TIMERS then
+    bump("timer_rejected")
+    emit_runtime("timer_rejected reason=limit")
+    return
+  end
+  local id = alloc_callback(callback)
+  if not id then
+    bump("timer_rejected")
+    emit_runtime("timer_rejected reason=callback_limit")
+    return
+  end
+  timer_count = timer_count + 1
+  callback_timer[id] = kind
+  if loaded and serve_mode then
+    emit_runtime(string.format("timer %d %d %s", id, timeout, kind))
   else
-    rec("timer", type(callback))
+    add_line(string.format("timer\t%d\t%d\t%s", id, timeout, kind))
   end
 end
 
@@ -616,12 +809,31 @@ end
 
 function hl.get_window(id)
   bump("hl.get_window")
+  if type(id) == "number" then
+    for _, window in ipairs(current_windows) do
+      if window.id == id then
+        return window
+      end
+    end
+    return nil
+  end
+  if type(id) ~= "string" then
+    return nil
+  end
+  local hex = id:match("^address:(.+)$") or id
+  hex = hex:gsub("^0[xX]", "")
+  for _, window in ipairs(current_windows) do
+    local own = tostring(window.address):gsub("^0[xX]", "")
+    if own == hex then
+      return window
+    end
+  end
   return nil
 end
 
 function hl.get_active_window()
   bump("hl.get_active_window")
-  return nil
+  return active_window
 end
 
 function hl.get_active_monitor()
@@ -748,6 +960,100 @@ pcall(setmetatable, _G, {
   end,
 })
 
+local function from_hex(text)
+  if type(text) ~= "string" or #text % 2 ~= 0 or #text > 4096 then
+    return ""
+  end
+  return (text:gsub("%x%x", function(pair)
+    return string.char(tonumber(pair, 16))
+  end))
+end
+
+local function split_char(text, sep)
+  local out = {}
+  local start = 1
+  while true do
+    local at = text:find(sep, start, true)
+    if not at then
+      out[#out + 1] = text:sub(start)
+      break
+    end
+    out[#out + 1] = text:sub(start, at - 1)
+    start = at + 1
+    if #out > 128 then
+      break
+    end
+  end
+  return out
+end
+
+local function set_state(payload)
+  current_windows = {}
+  active_window = nil
+  local space = payload:find(" ", 1, true)
+  local active_id = space and payload:sub(1, space - 1) or payload
+  local windows_text = space and payload:sub(space + 1) or ""
+  if windows_text ~= "" then
+    for _, record in ipairs(split_char(windows_text, ";")) do
+      local f = split_char(record, ",")
+      if #f >= 14 then
+        local id = tonumber(f[1])
+        if id then
+          local tags = {}
+          local tags_text = from_hex(f[14])
+          if tags_text ~= "" then
+            for _, tag in ipairs(split_char(tags_text, ",")) do
+              if tag ~= "" then
+                tags[#tags + 1] = tag
+              end
+            end
+          end
+          local wsid = tonumber(f[5]) or 0
+          local window = {
+            id = id,
+            address = f[2],
+            title = from_hex(f[4]),
+            workspace = { id = wsid, name = from_hex(f[6]), special = wsid < 0, visible = true },
+            at = { x = tonumber(f[7]) or 0, y = tonumber(f[8]) or 0 },
+            size = { x = tonumber(f[9]) or 0, y = tonumber(f[10]) or 0 },
+            floating = f[11] == "1",
+            fullscreen = f[12] == "1" and 2 or 0,
+            pinned = f[13] == "1",
+            tags = tags,
+            pid = 0,
+          }
+          window["class"] = from_hex(f[3])
+          current_windows[#current_windows + 1] = window
+          if active_id ~= "-" and tostring(id) == active_id then
+            active_window = window
+          end
+        end
+      end
+    end
+  end
+end
+
+local function run_callback(id)
+  runtime_action_count = 0
+  in_callback = true
+  local fn = callbacks[id]
+  if type(fn) ~= "function" then
+    in_callback = false
+    emit_runtime("done " .. tostring(id) .. " missing")
+    return
+  end
+  local kind = callback_timer[id]
+  if kind == "oneshot" then
+    callback_timer[id] = nil
+    if timer_count > 0 then
+      timer_count = timer_count - 1
+    end
+  end
+  local ok_callback = pcall(fn)
+  in_callback = false
+  emit_runtime("done " .. tostring(id) .. (ok_callback and " ok" or " error"))
+end
+
 local ok, err
 if type(cfg_path) ~= "string" or cfg_path == "" or type(out_path) ~= "string" or out_path == "" then
   ok = false
@@ -796,3 +1102,28 @@ end
 handle:write(table.concat(out, "\n"))
 handle:write("\n")
 handle:close()
+
+if serve_mode and ok then
+  loaded = true
+  emit_runtime("serve_ready")
+  while true do
+    local line = io.read("*l")
+    if not line then
+      break
+    end
+    if line:sub(1, 6) == "state " then
+      set_state(line:sub(7))
+    elseif line:sub(1, 5) == "call " or line:sub(1, 5) == "fire " then
+      local id = tonumber(line:sub(6):match("^%s*(%d+)%s*$"))
+      if id then
+        run_callback(id)
+      else
+        emit_runtime("protocol_error")
+      end
+    elseif line == "quit" then
+      break
+    elseif line ~= "" then
+      emit_runtime("protocol_error")
+    end
+  end
+end

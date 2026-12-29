@@ -1198,6 +1198,9 @@ pub struct SessionState {
     control_in_service: usize,
     control_accepted: u64,
     control_reaped: u64,
+    /// Bounded adapter-injected synthetic key holds awaiting explicit release
+    /// or automatic release on timeout/lock/focus/disconnect.
+    adapter_key_held: Vec<adapter_ipc::HeldAdapterKey>,
     /// Optional private input-source listener and active connection (neutral
     /// normalized input events; broker-owned device access stays off-authority).
     input_source_listener: Option<UnixListener>,
@@ -5224,6 +5227,9 @@ impl SessionState {
         if let Some(deadline) = self.binding_repeat_next_deadline() {
             consider(deadline);
         }
+        if let Some(deadline) = self.adapter_key_next_deadline() {
+            consider(deadline);
+        }
         best.map(|b| b.saturating_duration_since(now))
     }
 
@@ -5260,6 +5266,7 @@ impl SessionState {
         self.capture_expire(now);
         self.expire_input_source_handshake(now);
         self.process_binding_repeat(now);
+        self.process_adapter_keys(now);
         if let Some((epoch, deadline)) = self.worker.pending_spawn {
             if now >= deadline {
                 self.worker.pending_spawn = None;
@@ -5801,6 +5808,7 @@ pub fn run_session(mut config: SessionConfig) -> Result<(), String> {
         layer_stack: LayerRegistry::new(),
         wm: Wm::new(),
         adapter: adapter_ipc::AdapterBridge::new(&config.runtime_dir),
+        adapter_key_held: Vec::new(),
         pending_target: None,
         theme_background,
         theme_foreground,
@@ -6335,6 +6343,7 @@ mod tests {
             layer_stack: LayerRegistry::new(),
             wm: Wm::new(),
             adapter: adapter_ipc::AdapterBridge::new(&runtime_dir),
+            adapter_key_held: Vec::new(),
             pending_target: None,
             theme_background: None,
             theme_foreground: None,

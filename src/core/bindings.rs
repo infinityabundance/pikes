@@ -47,7 +47,9 @@ pub const MAX_GLOBAL_TARGET_PART_BYTES: usize = 128;
 /// Bounded binding option bits. Only alias/global actions may carry them.
 pub const BINDING_OPTION_LOCKED: u8 = 1;
 pub const BINDING_OPTION_REPEATING: u8 = 2;
-pub const BINDING_OPTIONS_MASK: u8 = BINDING_OPTION_LOCKED | BINDING_OPTION_REPEATING;
+pub const BINDING_OPTION_NON_CONSUMING: u8 = 4;
+pub const BINDING_OPTIONS_MASK: u8 =
+    BINDING_OPTION_LOCKED | BINDING_OPTION_REPEATING | BINDING_OPTION_NON_CONSUMING;
 
 /// Closed native action plus adapter alias and global-shortcut actions.
 #[derive(Clone, Debug, PartialEq, Eq)]

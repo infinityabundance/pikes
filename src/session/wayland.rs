@@ -8,6 +8,7 @@
 //! the session authority and survive presentation-worker replacement.
 
 use std::os::fd::AsFd;
+use std::time::{Duration, Instant};
 
 use smithay::output::Output;
 use smithay::reexports::wayland_protocols_wlr::layer_shell::v1::server::zwlr_layer_shell_v1::{
@@ -53,8 +54,8 @@ use wayland_protocols::xdg::shell::server::xdg_wm_base::{self, XdgWmBase};
 
 use super::{
     bounded_label, selection, DecorationRecord, LayerSurfaceRecord, LockRequestDecision,
-    PikesClientData, SessionState, XdgRoleKind, XdgSurfaceRecord, MAX_APP_ID_BYTES,
-    MAX_TITLE_BYTES,
+    PikesClientData, SessionLockPhase, SessionState, XdgRoleKind, XdgSurfaceRecord,
+    MAX_APP_ID_BYTES, MAX_TITLE_BYTES,
 };
 use crate::core::input::{
     InputDelta, InputResult, InputState, Modifiers, SerialProvenance, MAX_INPUT_REGION_RECTS,
@@ -505,6 +506,11 @@ impl Dispatch<wl_touch::WlTouch, (), SessionState> for SessionState {
         _data_init: &mut DataInit<'_, SessionState>,
     ) {
     }
+}
+
+enum KeySerialGrant {
+    PopupPair,
+    ClipboardOnly,
 }
 
 impl SessionState {
@@ -1301,6 +1307,63 @@ impl SessionState {
         );
     }
 
+    fn temporary_modifiers(&self, depressed: u32) -> Modifiers {
+        let restore = self.input.modifiers();
+        Modifiers {
+            depressed,
+            latched: restore.latched,
+            locked: restore.locked,
+            group: restore.group,
+        }
+    }
+
+    fn send_modifiers_to_targets(
+        &mut self,
+        targets: &[(ObjectId, ObjectId, wl_keyboard::WlKeyboard)],
+        modifiers: Modifiers,
+    ) -> u64 {
+        let mut count = 0u64;
+        for (_, _, keyboard) in targets {
+            self.send_keyboard_modifiers_values(keyboard, modifiers);
+            count = count.saturating_add(1);
+        }
+        count
+    }
+
+    fn send_key_to_targets(
+        &mut self,
+        targets: &[(ObjectId, ObjectId, wl_keyboard::WlKeyboard)],
+        focus: SurfaceKey,
+        keycode: u32,
+        pressed: bool,
+        time: u32,
+        grant: KeySerialGrant,
+    ) -> u64 {
+        let mut count = 0u64;
+        for (_, seat, keyboard) in targets {
+            let serial = self.input.next_serial();
+            match grant {
+                KeySerialGrant::PopupPair => {
+                    self.note_key_serial(serial, focus, seat.clone(), keycode, pressed)
+                }
+                KeySerialGrant::ClipboardOnly => self.note_serial(
+                    serial,
+                    focus,
+                    seat.clone(),
+                    SerialProvenance::KeyboardKeyRelease,
+                ),
+            }
+            let state = if pressed {
+                wl_keyboard::KeyState::Pressed
+            } else {
+                wl_keyboard::KeyState::Released
+            };
+            keyboard.key(serial, time, keycode, state);
+            count = count.saturating_add(1);
+        }
+        count
+    }
+
     /// Atomic authorized target-bound key tap: temporarily apply `depressed`
     /// modifiers to the focused client's keyboards, send press+release directly
     /// (bypassing WM shortcut interpretation and popup Escape dismissal), and
@@ -1318,43 +1381,35 @@ impl SessionState {
             return Err("no keyboard target".to_string());
         }
         let restore = self.input.modifiers();
-        let temporary = Modifiers {
-            depressed,
-            latched: restore.latched,
-            locked: restore.locked,
-            group: restore.group,
-        };
-        let mut count = 0u64;
-        for (_, _, keyboard) in &targets {
-            self.send_keyboard_modifiers_values(keyboard, temporary);
-            count = count.saturating_add(1);
-        }
+        let temporary = self.temporary_modifiers(depressed);
+        let mut count = self.send_modifiers_to_targets(&targets, temporary);
         let press = self.input.press_key(keycode);
         let press_ok = matches!(press, Ok(InputResult::Applied) | Ok(InputResult::NoFocus));
         if press_ok {
             self.bump_state_generation();
             let time = self.now_ms();
-            for (_, seat, keyboard) in &targets {
-                let serial = self.input.next_serial();
-                self.note_key_serial(serial, focus, seat.clone(), keycode, true);
-                keyboard.key(serial, time, keycode, wl_keyboard::KeyState::Pressed);
-                count = count.saturating_add(1);
-            }
+            count = count.saturating_add(self.send_key_to_targets(
+                &targets,
+                focus,
+                keycode,
+                true,
+                time,
+                KeySerialGrant::PopupPair,
+            ));
             let release = self.input.release_key(keycode);
             if matches!(release, Ok(InputResult::Applied) | Ok(InputResult::NoFocus)) {
                 self.bump_state_generation();
-                for (_, seat, keyboard) in &targets {
-                    let serial = self.input.next_serial();
-                    self.note_key_serial(serial, focus, seat.clone(), keycode, false);
-                    keyboard.key(serial, time, keycode, wl_keyboard::KeyState::Released);
-                    count = count.saturating_add(1);
-                }
+                count = count.saturating_add(self.send_key_to_targets(
+                    &targets,
+                    focus,
+                    keycode,
+                    false,
+                    time,
+                    KeySerialGrant::PopupPair,
+                ));
             }
         }
-        for (_, _, keyboard) in &targets {
-            self.send_keyboard_modifiers_values(keyboard, restore);
-            count = count.saturating_add(1);
-        }
+        count = count.saturating_add(self.send_modifiers_to_targets(&targets, restore));
         match press {
             Ok(InputResult::Applied) | Ok(InputResult::NoFocus) => Ok(count),
             Ok(InputResult::Duplicate) => Err("key already down".to_string()),
@@ -1363,6 +1418,150 @@ impl SessionState {
             Ok(InputResult::Ignored) => Err("key not down".to_string()),
             Err(err) => Err(err.to_string()),
         }
+    }
+
+    fn adapter_key_focus_target(&self) -> Option<SurfaceKey> {
+        if !self.config.wm_enabled
+            || self.core.lock_active()
+            || self.lock_phase != SessionLockPhase::Unlocked
+            || self.input.lock_active()
+        {
+            return None;
+        }
+        let focus = self.input.keyboard_focus()?;
+        if self.live_surface(focus).is_none() || self.keyboard_targets(focus.connection).is_empty()
+        {
+            return None;
+        }
+        let valid = (self.hierarchy.is_toplevel(focus) && self.core.scene.contains_key(&focus))
+            || (self.hierarchy.is_layer(focus) && self.layer_stack.is_mapped(focus));
+        valid.then_some(focus)
+    }
+
+    pub(super) fn handle_adapter_key_request(
+        &mut self,
+        request: super::adapter_ipc::AdapterKeyRequest,
+        now: Instant,
+    ) {
+        if request.down {
+            if self
+                .adapter_key_held
+                .iter()
+                .any(|h| h.token == request.token)
+                || self.adapter_key_held.len() >= super::adapter_ipc::MAX_ADAPTER_KEYS_HELD
+                || self
+                    .adapter_key_held
+                    .iter()
+                    .any(|h| h.keycode == request.keycode)
+            {
+                self.adapter.note_key_rejected();
+                return;
+            }
+            let Some(focus) = self.adapter_key_focus_target() else {
+                self.adapter.note_key_rejected();
+                return;
+            };
+            let targets = self.keyboard_targets(focus.connection);
+            if targets.is_empty() {
+                self.adapter.note_key_rejected();
+                return;
+            }
+            let temporary = self.temporary_modifiers(request.mods);
+            self.send_modifiers_to_targets(&targets, temporary);
+            let time = self.now_ms();
+            self.send_key_to_targets(
+                &targets,
+                focus,
+                request.keycode,
+                true,
+                time,
+                KeySerialGrant::ClipboardOnly,
+            );
+            self.bump_state_generation();
+            self.adapter_key_held
+                .push(super::adapter_ipc::HeldAdapterKey {
+                    token: request.token,
+                    mods: request.mods,
+                    keycode: request.keycode,
+                    target: focus,
+                    deadline: now
+                        + Duration::from_millis(super::adapter_ipc::ADAPTER_KEY_DEADLINE_MS),
+                });
+            return;
+        }
+        let Some(index) = self
+            .adapter_key_held
+            .iter()
+            .position(|h| h.token == request.token)
+        else {
+            self.adapter.note_key_rejected();
+            return;
+        };
+        if self.adapter_key_held[index].keycode != request.keycode
+            || self.adapter_key_held[index].mods != request.mods
+        {
+            self.adapter.note_key_rejected();
+            return;
+        }
+        let entry = self.adapter_key_held.remove(index);
+        self.release_adapter_key_entry(entry);
+    }
+
+    fn release_adapter_key_entry(&mut self, entry: super::adapter_ipc::HeldAdapterKey) {
+        let targets = self.keyboard_targets(entry.target.connection);
+        if targets.is_empty() {
+            return;
+        }
+        let time = self.now_ms();
+        self.send_key_to_targets(
+            &targets,
+            entry.target,
+            entry.keycode,
+            false,
+            time,
+            KeySerialGrant::ClipboardOnly,
+        );
+        let restore = self.input.modifiers();
+        self.send_modifiers_to_targets(&targets, restore);
+        self.bump_state_generation();
+    }
+
+    pub(super) fn release_all_adapter_keys(&mut self) {
+        let held = std::mem::take(&mut self.adapter_key_held);
+        for entry in held {
+            self.release_adapter_key_entry(entry);
+        }
+    }
+
+    pub(super) fn process_adapter_keys(&mut self, now: Instant) {
+        let locked = !self.config.wm_enabled
+            || self.core.lock_active()
+            || self.lock_phase != SessionLockPhase::Unlocked
+            || self.input.lock_active();
+        let current_focus = if locked {
+            None
+        } else {
+            self.adapter_key_focus_target()
+        };
+        let mut release_indices = Vec::new();
+        for (index, entry) in self.adapter_key_held.iter().enumerate() {
+            let focused = current_focus == Some(entry.target);
+            let target_alive = self.live_surface(entry.target).is_some();
+            if locked || !focused || !target_alive || now >= entry.deadline {
+                release_indices.push(index);
+            }
+        }
+        for index in release_indices.into_iter().rev() {
+            let entry = self.adapter_key_held.remove(index);
+            self.release_adapter_key_entry(entry);
+        }
+    }
+
+    pub(super) fn adapter_key_next_deadline(&self) -> Option<Instant> {
+        self.adapter_key_held
+            .iter()
+            .map(|entry| entry.deadline)
+            .min()
     }
 
     /// Atomic authorized layout-independent text transaction scoped to the

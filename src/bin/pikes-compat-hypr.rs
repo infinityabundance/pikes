@@ -15,6 +15,8 @@
 //! non-empty and absolute (no `/tmp` fallback) and refuse symlink/directory
 //! collisions; stale non-directory/non-symlink socket files are unlinked.
 
+#[path = "../compat_adapter/ctl.rs"]
+mod ctl;
 #[path = "../compat_adapter/hypr_ipc.rs"]
 mod hypr;
 #[path = "../compat_adapter/hyprctl.rs"]
@@ -37,7 +39,7 @@ const MAX_INTERVAL_MS: u64 = 1000;
 const REQUEST_READ_TIMEOUT: Duration = Duration::from_millis(10);
 const REQUEST_WRITE_TIMEOUT: Duration = Duration::from_millis(500);
 const CTL_TIMEOUT: Duration = Duration::from_secs(2);
-const CTL_MAX_RESPONSE_BYTES: usize = 64 * 1024;
+
 const INITIAL_ATTEMPTS: u32 = 100;
 const INITIAL_RETRY: Duration = Duration::from_millis(20);
 const MAX_EVENT_CLIENTS: usize = 8;
@@ -176,40 +178,8 @@ impl Logger {
     }
 }
 
-fn ctl_request_bounded(
-    runtime_dir: &Path,
-    command: &str,
-    timeout: Duration,
-) -> Result<String, &'static str> {
-    let path = runtime_dir.join("ctl.sock");
-    let mut stream = UnixStream::connect(path).map_err(|_| "connect_failed")?;
-    stream
-        .set_read_timeout(Some(timeout))
-        .map_err(|_| "timeout_failed")?;
-    stream
-        .set_write_timeout(Some(timeout))
-        .map_err(|_| "timeout_failed")?;
-    stream
-        .write_all(command.as_bytes())
-        .map_err(|_| "write_failed")?;
-    stream.write_all(b"\n").map_err(|_| "write_failed")?;
-    stream
-        .shutdown(Shutdown::Write)
-        .map_err(|_| "shutdown_failed")?;
-    let mut out = Vec::new();
-    let mut limited = Read::take(
-        &mut stream,
-        (CTL_MAX_RESPONSE_BYTES as u64).saturating_add(1),
-    );
-    limited.read_to_end(&mut out).map_err(|_| "read_failed")?;
-    if out.len() > CTL_MAX_RESPONSE_BYTES {
-        return Err("response_too_large");
-    }
-    String::from_utf8(out).map_err(|_| "response_not_utf8")
-}
-
 fn fetch_snapshot(runtime_dir: &Path) -> Result<Snapshot, &'static str> {
-    let response = ctl_request_bounded(runtime_dir, "omarchy-state", CTL_TIMEOUT)?;
+    let response = ctl::ctl_request_bounded(runtime_dir, "omarchy-state", CTL_TIMEOUT)?;
     hypr::parse_state_response(&response).map_err(|_| "parse_failed")
 }
 
@@ -427,7 +397,8 @@ fn handle_request(
                     logger.log("event dispatch_noop");
                     "ok".to_string()
                 }
-                Some(line) => match ctl_request_bounded(&opts.runtime_dir, &line, CTL_TIMEOUT) {
+                Some(line) => match ctl::ctl_request_bounded(&opts.runtime_dir, &line, CTL_TIMEOUT)
+                {
                     Ok(response) if response.starts_with("ok") => {
                         *immediate_poll = true;
                         logger.log("event dispatch_ok");

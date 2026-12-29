@@ -3071,3 +3071,60 @@ D56/D58/D59/D61/D62/D63/D64/D65/D66/D67/D68/D73/D82/D83/D84/D85/D86/D87/D88/D89/
   `wm-court-1798566995` (2/0), `capture-court-1798566998` (1/0) all PASS with
   oom_kill=0. See `docs/decisions.md` D192, `docs/evidence.md` D192 and
   `docs/contracts.md` §93.
+
+## D193 measured addition — persistent external Lua runtime and universal clipboard
+
+- **Measured delta (D192 baseline -> D193; `budget-1798569396` PASS,
+  `footprint-1798569429` `budget_verdict=yes`, `doctor-1798568543` PASS,
+  fmt/clippy PASS, `test-1798569309` 626/0/50):** authority production
+  **43,428 -> 43,755 / 44,200 SLOC** (+327; 49 files; deliberate measured
+  ceiling revision 43,600 -> 44,200, headroom 445 / ~1.0%; top module
+  `src/session/mod.rs` sloc 5,406 and raw 6,717/6,830 unchanged);
+  adapter Rust **4,397 -> 5,608 / 5,750 SLOC** (+1,211; deliberate measured
+  ceiling revision 4,400 -> 5,750, 142 headroom / ~2.5%; breakdown
+  `pikes-compat-lua.rs` 1,452, `protocol.rs` 1,237, `hypr_ipc.rs` 921,
+  `pikes-compat-hypr.rs` 812, new `state.rs` 493, new `rule_match.rs` 356,
+  `hyprctl.rs` 303, new `ctl.rs` 34); Lua shim **798 -> 1,129 / 1,160 lines**
+  (single `src/compat_adapter/hl_shim.lua`; deliberate measured ceiling
+  revision 800 -> 1,160, 31 headroom / ~2.7%; no second Lua file and no
+  minification/obfuscation); renderer **1,979/1,980**, nested presenter
+  **1,268/1,300**, client presentation **3,164/3,300** unchanged; deployment
+  **54,236 -> 55,774 / 56,300 SLOC** (+1,538; deliberate measured ceiling
+  revision 54,400 -> 56,300, 526 headroom / ~0.9%; = 43,755 authority + 1,979
+  renderer + 1,268 nested + 5,608 adapter + 3,164 client). Authority
+  unstripped **36,665,592 / 37,300,000 B**; stripped **4,276,984 /
+  4,300,000 B** unchanged ceiling; Lua adapter unstripped **3,108,784 /
+  3,250,000 B** (deliberate measured ceiling revision 2,500,000 -> 3,250,000,
+  141,216 B / ~4.5% headroom) and stripped **769,280 / 1,048,576 B**
+  unchanged; Hyprland adapter unstripped **1,968,936 / 2,050,000 B** and
+  stripped **534,296 / 536,000 B** unchanged; deployment stripped
+  **5,580,560 / 5,700,000 B** (deliberate measured ceiling revision
+  5,500,000 -> 5,700,000, 119,440 B / ~2.1% headroom); deps 64/70/125; ready
+  RSS 4,852/6,144 KiB (budget), baseline 4,780/6,144 KiB (footprint); idle
+  CPU 0 ns / 0 ctx; swap.max=0, oom_kill=0.
+- **Consolidation and rationale.** Shared Hyprland-IPC snapshot/state parsing
+  was extracted into `src/compat_adapter/state.rs` and used by both adapters;
+  bounded ctl requests were extracted into `src/compat_adapter/ctl.rs`; the
+  closed std-only rule matcher lives in `src/compat_adapter/rule_match.rs`.
+  The required contract (persistent external callbacks/timers/live window
+  query + tag-rule derivation + closed typed `send_key_state` for pinned
+  Omarchy universal clipboard) legitimately increases the measured adapter,
+  shim, authority, deployment SLOC and Lua adapter/deployment bytes; ceilings
+  were deliberately revised with the measured numbers above. No code was
+  moved out of a measured boundary, no Lua file was split to evade the shim
+  metric, and nothing was minified or obfuscated. All other focused/module/
+  binary/RSS ceilings are unchanged and passing.
+- **Fresh validation:** `doctor-1798568543` PASS (`memory.max=17179869184`);
+  `fmt-fix-1798569110`/`fmt-1798569113`/`clippy-1798569116` PASS; focused
+  `shell-1798568832` compat_lua_adapter 30/0; `lua-adapter-court-1798569152`
+  PASS (213/67/95/51 skipped 39); `usability-court-1798569159`/`-1798569169`
+  PASS (universal clipboard + runtime robustness + lock/adapter-loss/timeout);
+  `working-day-court-1798569180`/`-1798569196` PASS 19/3/5/0 across 27
+  scenarios; `omarchy-court-1798569213` 9/0; `lock-court-1798569295` 4/0;
+  `wm-court-1798569298` 2/0; `capture-court-1798569299` 1/0; full
+  `test-1798569309` 626/0/50 (peak 2,642,362,368 B, swap.max=0, oom_kill=0);
+  `budget-1798569396` PASS (peak 912,498,688 B, oom_kill=0; pre-existing
+  informational `split_cpu_budget_5pct=FAIL` unchanged);
+  `footprint-1798569429` `budget_verdict=yes` (peak 87,199,744 B,
+  oom_kill=0). See `docs/decisions.md` D193, `docs/evidence.md` D193 and
+  `docs/contracts.md` §94.

@@ -11671,3 +11671,125 @@ accelerated paths.
   background pixels, special hide leaves stale dimmed pixels, or any listed
   real-consumer, recovery, lock, shell, clipboard, hyprctl or Lua-reload
   contract regresses.
+
+## 94. Persistent external Lua callbacks/timers/queries/actions and universal clipboard (D193)
+
+- **Ownership and boundary.** No Lua engine, interpreter, clipboard payload or
+  arbitrary command execution is added to the authority. All config
+  evaluation, callback invocation, timers, window-query projections and
+  tag-rule matching remain in the separate external `pikes-compat-lua`
+  process (with the single pinned `src/compat_adapter/hl_shim.lua` and a
+  std-only bounded rule matcher in `src/compat_adapter/rule_match.rs`). The
+  authority accepts only bounded typed `key <token> <mods> <keycode>
+  <down|up>` lines over the trusted adapter socket outside an install
+  transaction; it never interprets Lua, rules, titles, classes or clipboard
+  contents.
+- **Persistent runtime protocol (`--serve`).** The adapter starts the shim
+  with `--serve` after the existing one-shot config evaluation and keeps the
+  child alive behind a bounded stdin/stdout line channel (max runtime line
+  4096 B, bounded channel depth 64, bounded stdout sink; overflow/EOF kills
+  and drops the runtime). The shim emits `serve_ready` when loaded, accepts
+  `state <hex-encoded bounded window snapshot>` and `call <callback-id>` /
+  `fire <callback-id>` lines, and executes callbacks under `pcall`.
+  `hl.on` registrations are recorded and assigned callback ids but **event
+  execution is deferred and not implemented** (explicit non-claim). Callback
+  capacity is 128; timer capacity is 32 with integer timeout 1..=60000 ms,
+  `oneshot` and `repeat`, and a 64-action per-invocation cap; malformed
+  runtime lines are rejected/counted (`action_rejected`, `timer_rejected`,
+  `protocol_error`), duplicate active key tokens and unknown keys/mods are
+  rejected, and errors are logged as bounded `event callback_error id=N`
+  without raw Lua messages, titles, classes or text.
+- **Reload semantics and last-known-good.** A reload builds and validates a
+  candidate runtime/translation and installs it atomically only after the
+  authority acknowledges the binding table. On malformed/hostile config the
+  old persistent runtime and its bindings remain live (last-known-good,
+  including callbacks/timers), and an explicit `event reload_error reason=...`
+  is logged. On an accepted swap the old runtime process group is killed and
+  its pending timers are dropped (`event runtime_swap old_timers=N`); quit or
+  adapter drop kills the child process group. Runtime `hl.config` remains
+  no-authority-effect and bumps/emits `runtime_config_ignored` (zoom
+  callbacks therefore cannot claim configuration success).
+- **Live window query and rule-derived tags.** On callback/timer dispatch the
+  adapter takes one bounded `omarchy-state` snapshot and sends a bounded line
+  (max 48 KiB, 14 comma-separated fields per record, hex-encoded strings) with the
+  active window id (`-` when unfocused/locked/layer focus) and records
+  containing address/id, class, title, workspace id/name, geometry, floating/
+  fullscreen/pinned flags and derived tags. `hl.get_active_window()` returns
+  nil when no ordinary focused toplevel exists; `hl.get_window(id)` matches a
+  numeric id or `0x<address>`. `hl.window_rule` emits bounded `rule` records
+  (match `class`/`title`/`initial_title`/`tag` and action `tag`
+  `+name`/`-name`; other match keys count `window_rule_unsupported` and emit
+  no rule). The adapter compiles rules with a closed full-match PCRE subset
+  (literals, `.`, `*`, `+`, `?`, `|`, `(...)`, `(?:...)`, `[...]` ranges/
+  negation, `^`, `$`, `\d`/escaped literals; reject `{m,n}`, lookaround and
+  unsupported escapes; pattern <=1024 B, <=512 nodes, 8192-step budget,
+  bounded match output) and derives tags for the active window (e.g.
+  `terminal*` from pinned `apps/terminals.lua`). Rule actions are used only
+  for this adapter-side query/tag projection; authority-owned tags/pin/
+  rule effects and `get_windows({tag})`/workspace modes remain deferred.
+- **Closed key-state dispatch.** `hl.dispatch(hl.dsp.send_key_state({mods,
+  key, state}))` is the only runtime dispatch kind accepted: shape must have
+  exactly `mods`, `key`, `state`; `mods` is a nonempty space-separated subset
+  of `SHIFT` (1), `CTRL` (4), `ALT` (8), `SUPER` (64), `key` is one of
+  `A`(30)/`C`(46)/`V`(47)/`X`(45), and `state` is `down` or `up`. The shim
+  emits `action key_state <token> <mods-mask> <keycode> <down|up>`; the
+  adapter maps the local token to a monotonic authority token and writes the
+  bounded line; unmatched/stale ups are dropped/rejected without affecting
+  current held keys. Other dispatch kinds are rejected with bounded
+  `action_rejected reason=dispatch_kind` records.
+- **Authority key-state contract.** The adapter socket parses `key` only
+  outside an open install transaction (a concurrent key line is rejected and
+  counted without poisoning the pending install), validates a nonzero decimal
+  token (<=20 digits), allowed nonzero modifier mask, supported non-axis
+  evdev keycode 1..=1023, and `down|up`; syntax-valid requests enter a
+  bounded queue (max 16, excess counted `dropped`), with counters
+  `adapter_key_queued`, `adapter_key_dropped`, `adapter_key_rejected` and
+  status `adapter_key_pending` (held entries, max 8). A `down` is rejected on
+  duplicate token, already-held keycode or full held table. Delivery requires
+  `--wm` enabled, lock inactive/unlocked/input unlocked, and a live ordinary
+  mapped toplevel **or** mapped layer surface with keyboard targets. The
+  authority sends explicit temporary modifiers computed from the requested
+  mask to that connection's keyboards (it never merges physical held
+  modifiers such as the physically held SUPER), sends the key press/release
+  with direct keyboard protocol serials, and never mutates `InputState`
+  `keys_down`/modifiers or `wm` key state. Serial grants use clipboard-only
+  provenance (`KeyboardKeyRelease`) for selection authorization and **do not**
+  authorize popup grabs. Held entries carry a 1000 ms deadline and are
+  auto-released (key release + restore current physical modifiers) on `up`,
+  deadline timeout, lock engagement, focus change/loss, target surface/client
+  loss, or adapter disconnect; an `up` must match the held token, keycode and
+  modifiers else it is rejected. No clipboard data flows through the
+  authority.
+- **Universal clipboard proof.** Pinned `default/hypr/bindings/clipboard.lua`
+  (`SUPER+A/C/V/X`, `o.universal_paste`, 50 ms one-shot up timer,
+  terminal-tag detection) and `default/hypr/apps/terminals.lua` (`+terminal`)
+  are executed by the real adapter against the production authority:
+  `usability-court` proves real GTK3 copy observed by real `wl-paste`
+  (`hello`), real `wl-copy` sentinel pasted into the GTK entry
+  (`paste-sentinel`) through pinned `SUPER+V`, exact foot terminal paste bytes
+  (`terminal-paste`) via synthetic `CTRL+SHIFT+V` with terminal rule tag, no
+  stuck synthetic modifiers (`keys_down=0`, `modifiers_active=0`,
+  `adapter_key_pending=0`), and ordinary physical typing after; it also proves
+  lock refusal (`send_key_state` rejected while locked with no leak to lock
+  client/GTK), adapter kill between down/up auto-release, reload cancelling a
+  pending old timer, malformed reload retaining the live runtime, hostile
+  `error(...)` bounded/redacted with subsequent callback success, and an
+  infinite-loop callback timing out while authority input stays responsive.
+  `working-day-court` includes the same universal clipboard scenario.
+- **Explicit deferred non-claims.** `hl.on` event callback execution;
+  workspace modes/`get_windows({tag})`; runtime `hl.config` effects;
+  authority-owned window rules/tags/pin; `hyprctl dispatch
+  o.universal_paste` routing; `jis.lua` `KP_Add`/`asciicircum`; real
+  IME/Fcitx; Hyprland C++ plugin ABI; XWayland; and physical
+  GPU/DRM/seat/login. Bounded callback-table/timer limits and the closed
+  key/mod set are cooperative external-adapter limits, not a general Lua
+  permission sandbox for hostile arbitrary config.
+- **Evidence / reverse if.** Fresh D193 counts, real-app/foot/GTK clipboard,
+  timer, lock, adapter-loss, looping-callback and budget/footprint evidence are
+  in `docs/evidence.md` D193 and `docs/decisions.md` D193. Reverse if the
+  pinned callback binds stop installing/executing, `send_key_state` accepts
+  keys/mods outside the closed set or mutates physical state/popup grabs,
+  synthetic keys outlive lock/focus/adapter-loss/deadline, universal
+  clipboard stops working with real `wl-clipboard`/GTK3/foot, malformed
+  reload drops the last-known-good runtime, or any deferred item is claimed
+  without tests.

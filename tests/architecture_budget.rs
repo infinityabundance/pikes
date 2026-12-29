@@ -327,6 +327,8 @@ fn external_hyprland_adapter_is_separate_and_bounded() {
         .expect("read Hyprland adapter binary");
     let module = fs::read_to_string(manifest.join("src/compat_adapter/hypr_ipc.rs"))
         .expect("read Hyprland adapter module");
+    let state = fs::read_to_string(manifest.join("src/compat_adapter/state.rs"))
+        .expect("read shared adapter state module");
     let hyprctl = fs::read_to_string(manifest.join("src/compat_adapter/hyprctl.rs"))
         .expect("read hyprctl shim module");
     assert!(
@@ -342,7 +344,6 @@ fn external_hyprland_adapter_is_separate_and_bounded() {
         "Hyprland adapter must include the standalone pure hyprctl module by path"
     );
     for needle in [
-        "pub fn parse_state_response",
         "pub fn parse_dispatch",
         "pub fn diff_events",
         "pub fn monitors_json",
@@ -354,6 +355,10 @@ fn external_hyprland_adapter_is_separate_and_bounded() {
             "Hyprland adapter module must own {needle:?}"
         );
     }
+    assert!(
+        state.contains("pub fn parse_state_response"),
+        "shared adapter state module must own parse_state_response"
+    );
     for needle in [
         "pub fn parse_args",
         "pub fn batch_json",

@@ -910,6 +910,7 @@ impl SessionState {
         write_field!(out, "wm_layout_recomputes", self.wm.layout_recomputes());
         write_field!(out, "wm_layout_cache_reuses", self.wm.layout_cache_reuses());
         out.push_str(&self.adapter.status_text());
+        write_field!(out, "adapter_key_pending", self.adapter_key_held.len());
         write_field!(out, "hidden_commits", self.hidden_commits);
         write_field!(out, "scene_generation", self.core.scene_generation);
         write_field!(

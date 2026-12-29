@@ -20,6 +20,12 @@ pub const MAX_OPTIONS_BYTES: usize = 128;
 pub const MAX_SHIM_OUTPUT_BYTES: usize = 512 * 1024;
 pub const MAX_CONFIG_BYTES: usize = 512 * 1024;
 pub const MAX_RAW_BINDS: usize = 1024;
+pub const MAX_CALLBACKS: usize = 128;
+pub const MAX_WINDOW_RULES: usize = 512;
+pub const MAX_RULE_FIELD_BYTES: usize = 1024;
+pub const MAX_TIMERS: usize = 32;
+pub const MAX_TIMER_MS: u32 = 60_000;
+pub const MAX_ACTION_TOKEN: u32 = 0x7fff_ffff;
 
 pub const MOD_SHIFT: u32 = 1 << 0;
 pub const MOD_CONTROL: u32 = 1 << 2;
@@ -29,6 +35,18 @@ pub const MOD_ALLOWED_MASK: u32 = MOD_SHIFT | MOD_CONTROL | MOD_ALT | MOD_SUPER;
 /// Binding option bits shared with the authority wire `rec` option field.
 pub const OPTION_LOCKED: u8 = 1;
 pub const OPTION_REPEATING: u8 = 2;
+pub const OPTION_NON_CONSUMING: u8 = 4;
+
+/// Internal alias target marker for an adapter-side Lua callback id. The
+/// leading control character cannot appear in a validated config command, so
+/// callback aliases are unambiguous inside `AliasBook`.
+pub fn encode_callback_target(id: u32) -> String {
+    format!("\u{1}cb:{id}")
+}
+
+pub fn decode_callback_target(command: &str) -> Option<u32> {
+    command.strip_prefix("\u{1}cb:")?.parse().ok()
+}
 /// Reserved pseudo-keycodes shared with the authority for pointer-wheel bind
 /// chords (`mouse_down`/`mouse_up`). They sit above Linux input `KEY_MAX`
 /// (0x2ff) inside the validated 10-bit keycode range and are matched by the
@@ -252,9 +270,37 @@ pub struct ShimReport {
     pub config: String,
     pub config_values: BTreeMap<String, String>,
     pub raw_binds: Vec<RawBind>,
+    pub window_rules: Vec<WindowRule>,
+    pub timers: Vec<ShimTimer>,
     pub bind_calls: usize,
     pub records: usize,
     pub counts: BTreeMap<String, u64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WindowRule {
+    pub match_class: String,
+    pub match_title: String,
+    pub match_initial_title: String,
+    pub match_tag: String,
+    pub tag: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ShimTimer {
+    pub callback_id: u32,
+    pub timeout_ms: u32,
+    pub repeat: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RuntimeAction {
+    KeyState {
+        token: u32,
+        mods: u32,
+        keycode: u32,
+        down: bool,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -526,6 +572,8 @@ pub fn parse_shim_output(text: &str) -> Result<ShimReport, String> {
     let mut status: Option<String> = None;
     let mut error: Option<String> = None;
     let mut raw_binds = Vec::new();
+    let mut window_rules = Vec::new();
+    let mut timers = Vec::new();
     let mut bind_calls = 0usize;
     let mut records = 0usize;
     let mut counts = BTreeMap::new();
@@ -547,6 +595,41 @@ pub fn parse_shim_output(text: &str) -> Result<ShimReport, String> {
                 if fields.len() == 2 {
                     config = unescape(fields[1], 1024)?;
                 }
+            }
+            "rule" => {
+                if fields.len() != 6 {
+                    return Err("malformed shim rule record".to_string());
+                }
+                if window_rules.len() >= MAX_WINDOW_RULES {
+                    return Err("too many shim rule records".to_string());
+                }
+                let field = |i: usize| unescape(fields[i], MAX_RULE_FIELD_BYTES);
+                let rule = WindowRule {
+                    match_class: field(1)?,
+                    match_title: field(2)?,
+                    match_initial_title: field(3)?,
+                    match_tag: field(4)?,
+                    tag: field(5)?,
+                };
+                for text in [
+                    &rule.match_class,
+                    &rule.match_title,
+                    &rule.match_initial_title,
+                    &rule.match_tag,
+                    &rule.tag,
+                ] {
+                    if text.chars().any(char::is_control) {
+                        return Err("rule field contains control characters".to_string());
+                    }
+                }
+                window_rules.push(rule);
+            }
+            "timer" => {
+                let timer = parse_timer_fields(fields.get(1..).unwrap_or(&[]))?;
+                if timers.len() >= MAX_TIMERS {
+                    return Err("too many shim timers".to_string());
+                }
+                timers.push(timer);
             }
             "cfgval" => {
                 if fields.len() != 3 {
@@ -578,7 +661,10 @@ pub fn parse_shim_output(text: &str) -> Result<ShimReport, String> {
                 let keys = unescape(fields[1], MAX_KEYS_BYTES)?;
                 let description = unescape(fields[2], MAX_DESCRIPTION_BYTES)?;
                 let class = fields[3].to_string();
-                if !matches!(class.as_str(), "native" | "exec" | "global" | "unsupported") {
+                if !matches!(
+                    class.as_str(),
+                    "native" | "exec" | "global" | "callback" | "unsupported"
+                ) {
                     return Err("unsupported shim bind class".to_string());
                 }
                 let payload = unescape(fields[4], MAX_COMMAND_BYTES)?;
@@ -613,10 +699,92 @@ pub fn parse_shim_output(text: &str) -> Result<ShimReport, String> {
         config,
         config_values,
         raw_binds,
+        window_rules,
+        timers,
         bind_calls,
         records,
         counts,
     })
+}
+
+fn parse_timer_fields(fields: &[&str]) -> Result<ShimTimer, String> {
+    if fields.len() != 3 {
+        return Err("malformed shim timer record".to_string());
+    }
+    let callback_id: u32 = fields[0]
+        .parse()
+        .map_err(|_| "invalid timer callback id".to_string())?;
+    if callback_id == 0 || callback_id as usize > MAX_CALLBACKS {
+        return Err("timer callback id out of range".to_string());
+    }
+    let timeout_ms: u32 = fields[1]
+        .parse()
+        .map_err(|_| "invalid timer timeout".to_string())?;
+    if timeout_ms == 0 || timeout_ms > MAX_TIMER_MS {
+        return Err("timer timeout out of range".to_string());
+    }
+    let repeat = match fields[2] {
+        "oneshot" => false,
+        "repeat" | "repeating" => true,
+        _ => return Err("unsupported timer type".to_string()),
+    };
+    Ok(ShimTimer {
+        callback_id,
+        timeout_ms,
+        repeat,
+    })
+}
+
+/// Parse one bounded runtime action line emitted by the Lua shim:
+/// `action key_state <token> <mods-mask> <keycode> <down|up>`.
+pub fn parse_runtime_action(line: &str) -> Result<RuntimeAction, String> {
+    let fields: Vec<&str> = line.split_whitespace().collect();
+    if fields.len() != 6 || fields[0] != "action" || fields[1] != "key_state" {
+        return Err("malformed runtime action".to_string());
+    }
+    let token: u32 = fields[2]
+        .parse()
+        .map_err(|_| "invalid action token".to_string())?;
+    if token == 0 || token > MAX_ACTION_TOKEN {
+        return Err("action token out of range".to_string());
+    }
+    let mods: u32 = fields[3]
+        .parse()
+        .map_err(|_| "invalid action modifiers".to_string())?;
+    let keycode: u32 = fields[4]
+        .parse()
+        .map_err(|_| "invalid action keycode".to_string())?;
+    if mods == 0 || mods & !MOD_ALLOWED_MASK != 0 {
+        return Err("unsupported action modifiers".to_string());
+    }
+    let allowed = ["A", "C", "V", "X"];
+    if !allowed
+        .iter()
+        .any(|key| parse_key_token(key) == Some(keycode))
+    {
+        return Err("unsupported action key".to_string());
+    }
+    let down = match fields[5] {
+        "down" => true,
+        "up" => false,
+        _ => return Err("invalid action state".to_string()),
+    };
+    Ok(RuntimeAction::KeyState {
+        token,
+        mods,
+        keycode,
+        down,
+    })
+}
+
+/// Parse one bounded runtime timer registration line:
+/// `timer <callback-id> <timeout-ms> <oneshot|repeat>`.
+pub fn parse_runtime_timer(line: &str) -> Result<ShimTimer, String> {
+    let fields: Vec<&str> = line.split_whitespace().collect();
+    if fields.len() != 4 || fields[0] != "timer" {
+        return Err("malformed runtime timer".to_string());
+    }
+    parse_timer_fields(&fields[1..])
 }
 
 fn truncate(value: &str, max: usize) -> String {
@@ -636,7 +804,7 @@ fn supported_keycode(keycode: u32) -> bool {
     (1..=MAX_EVDEV_KEYCODE).contains(&keycode)
 }
 
-fn parse_modifier(token: &str) -> Option<u32> {
+pub fn parse_modifier(token: &str) -> Option<u32> {
     match token.to_ascii_uppercase().as_str() {
         "SUPER" | "LOGO" | "WIN" | "MOD4" | "SUPER_L" | "SUPER_R" => Some(MOD_SUPER),
         "SHIFT" => Some(MOD_SHIFT),
@@ -646,7 +814,7 @@ fn parse_modifier(token: &str) -> Option<u32> {
     }
 }
 
-fn parse_key_token(token: &str) -> Option<u32> {
+pub fn parse_key_token(token: &str) -> Option<u32> {
     let lower = token.to_ascii_lowercase();
     if let Some(raw) = lower.strip_prefix("code:") {
         if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
@@ -881,25 +1049,36 @@ fn parse_options(raw: &str) -> Result<u8, ()> {
             "" | "description" => {}
             "locked" | "locked=1" => options |= OPTION_LOCKED,
             "repeating" | "repeating=1" => options |= OPTION_REPEATING,
-            "locked=0" | "repeating=0" => {}
+            "non_consuming" | "non_consuming=1" => options |= OPTION_NON_CONSUMING,
+            "locked=0" | "repeating=0" | "non_consuming=0" => {}
             _ => return Err(()),
         }
     }
     Ok(options)
 }
 
-fn encode_options(options: u8) -> &'static str {
-    match options & (OPTION_LOCKED | OPTION_REPEATING) {
-        OPTION_LOCKED => " locked",
-        OPTION_REPEATING => " repeating",
-        3 => " locked,repeating",
-        _ => "",
+fn encode_options(options: u8) -> String {
+    let mut parts = Vec::new();
+    if options & OPTION_LOCKED != 0 {
+        parts.push("locked");
+    }
+    if options & OPTION_REPEATING != 0 {
+        parts.push("repeating");
+    }
+    if options & OPTION_NON_CONSUMING != 0 {
+        parts.push("non_consuming");
+    }
+    if parts.is_empty() {
+        String::new()
+    } else {
+        format!(" {}", parts.join(","))
     }
 }
 
 enum CandidateAction {
     Native(NativeAction),
     Exec(String),
+    Callback(u32),
     Global(String),
 }
 
@@ -960,6 +1139,18 @@ pub fn translate(report: &ShimReport, alias_prefix: &str) -> Result<Translation,
                 continue;
             }
             CandidateAction::Global(raw.payload.clone())
+        } else if raw.class == "callback" {
+            let Ok(id) = raw.payload.parse::<u32>() else {
+                skip("action_unsupported");
+                skipped_total += 1;
+                continue;
+            };
+            if id == 0 || id as usize > MAX_CALLBACKS {
+                skip("action_unsupported");
+                skipped_total += 1;
+                continue;
+            }
+            CandidateAction::Callback(id)
         } else {
             let Ok(command) = validate_command(&raw.payload) else {
                 skip("command_invalid");
@@ -1006,6 +1197,14 @@ pub fn translate(report: &ShimReport, alias_prefix: &str) -> Result<Translation,
                     return Err("invalid_alias".to_string());
                 }
                 aliases.push((alias.clone(), command));
+                WireAction::Alias(alias)
+            }
+            CandidateAction::Callback(id) => {
+                let alias = format!("{alias_prefix}-{}", bindings.len());
+                if !validate_alias(&alias) {
+                    return Err("invalid_alias".to_string());
+                }
+                aliases.push((alias.clone(), encode_callback_target(id)));
                 WireAction::Alias(alias)
             }
             CandidateAction::Global(target) => {

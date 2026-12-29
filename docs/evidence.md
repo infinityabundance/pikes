@@ -13971,3 +13971,156 @@ no host devices, no Python). Artifacts are fresh under `lab/artifacts/`.
   dim-background regression test fails, special show/hide leaves stale
   background pixels, worker recovery loses real app state, lock leaks input,
   or the shell/clipboard/hyprctl/Lua-reload lines regress.
+
+## D193 — Persistent external Lua callbacks, timers, queries/actions and Omarchy universal clipboard
+
+- **Pinned source facts verified in the lab image (v4.6.3
+  `470ba00c2fc246eaa5903863d9a81c48225687e1`).**
+  `default/hypr/bindings/clipboard.lua` defines `send_shortcut_once(mods,key)`
+  with `hl.dispatch(hl.dsp.send_key_state({mods,key,state="down"}))` and a 50 ms
+  one-shot `hl.timer` for `state="up"`, `active_window_is_terminal()` checking
+  `window.tags` entries with trailing `*` stripped for `"terminal"`, and binds
+  `SUPER + A/C/V/X` (terminal variant `CTRL SHIFT` V/C; `o.universal_paste` on
+  `SUPER+V`). `default/hypr/apps/terminals.lua` derives `+terminal` from the
+  full-match class regex `(Alacritty|kitty|com.mitchellh.ghostty|foot|
+  org\.codeberg\.dnkl\.foot|wezterm|org\.omarchy\..*|TUI\..*)`.
+  `bin/omarchy-clipboard-paste-text` routes `--universal` through
+  `hyprctl dispatch 'o.universal_paste'` (not claimed here).
+- **Observed pinned binding counts (fresh lab).** `lua-adapter-court-1798569152`:
+  `raw_binds=252 bind_calls=252`, installed
+  `bindings_initial_records=213 native=67 aliases=95 globals=51 skipped=39`,
+  explicit skipped reasons
+  `callback_expression:8,dispatch:15,focus_monitor:2,keys_unsupported:8,window_move:5,window_resize:1`
+  (the 7 pinned `callback_lua` binds moved from skipped to installed callback
+  aliases; `callback_lua` no longer appears; no `option_unsupported`).
+- **Budget / footprint (fresh, final tree; `budget-1798569396` PASS,
+  `footprint-1798569429` `budget_verdict=yes`).** Authority production
+  **43,755 / 44,200 SLOC** in 49 files (`src/session/mod.rs` raw
+  6,717/6,830; max module 5,406/6,000); adapter Rust **5,608 / 5,750 SLOC**
+  (*pikes-compat-lua 1,452; protocol 1,237; hypr_ipc 921; pikes-compat-hypr
+  812; state 493; rule_match 356; hyprctl 303; ctl 34); Lua shim
+  **1,129 / 1,160** lines (single `src/compat_adapter/hl_shim.lua` file);
+  renderer **1,979 / 1,980**; nested presenter **1,268 / 1,300**; client
+  presentation **3,164 / 3,300**; deployment **55,774 / 56,300 SLOC**
+  (= 43,755 + 1,979 + 1,268 + 5,608 + 3,164). Authority unstripped
+  **36,665,592 / 37,300,000 B**; stripped **4,276,984 / 4,300,000 B**; Lua
+  adapter **3,108,784 / 3,250,000 B** unstripped and **769,280 / 1,048,576 B**
+  stripped; Hyprland adapter **1,968,936 / 2,050,000 B** unstripped and
+  **534,296 / 536,000 B** stripped; deployment stripped **5,580,560 /
+  5,700,000 B**; deps **64 normal / 70 all / 125 lock**; ready RSS
+  **4,852/6,144 KiB** (budget), baseline **4,780/6,144 KiB** (footprint);
+  idle CPU **0 ns / 0 ctx**; `memory.max=17179869184`, `swap.max=0`,
+  `oom_kill=0`. Deliberate measured revisions in `lab/budgets.env`:
+  `SOURCE_TOTAL_SLOC_BUDGET 43,600 -> 44,200`,
+  `DEPLOYMENT_SLOC_BUDGET 54,400 -> 56,300`,
+  `DEPLOYMENT_STRIPPED_BYTES_BUDGET 5,500,000 -> 5,700,000`,
+  `ADAPTER_RUST_SLOC_BUDGET 4,400 -> 5,750`,
+  `ADAPTER_LUA_SHIM_LINES_BUDGET 800 -> 1,160`,
+  `ADAPTER_BINARY_UNSTRIPPED_BYTES_BUDGET 2,500,000 -> 3,250,000`; all other
+  ceilings unchanged and passing. Shared state parsing, ctl request and closed
+  rule matcher were consolidated first; no second Lua file, minification, or
+  boundary gaming.
+- **Validation commands/results (all inside bounded lab, sequential, 16 GiB).**
+  - `./lab/run doctor` (`doctor-1798568543`) **PASS**,
+    `memory.max=17179869184`, swap 0, 2 CPUs, 256 PIDs.
+  - `./lab/run fmt-fix` (`fmt-fix-1798569110`), `./lab/run fmt`
+    (`fmt-1798569113`), `./lab/run clippy` (`clippy-1798569116`) **PASS**.
+  - `./lab/run shell -- cargo test --locked --offline --features lab-hooks
+    --test compat_lua_adapter -- --test-threads=2` (`shell-1798568832`)
+    **PASS 30/0** (rule matcher accept/reject/step-budget/match-limit,
+    protocol callback/rule/timer/runtime parsing, authority key-state focused
+    client validation/queue/duplicate/stale/deadline/focus/lock/adapter/client
+    disconnect auto-release and counters).
+  - `./lab/run lua-adapter-court` (`lua-adapter-court-1798569152`) **PASS**
+    (peak 260,399,104 B, oom_kill=0; counts above).
+  - `./lab/run usability-court` twice: `usability-court-1798569159` **PASS**
+    (peak 386,998,272 B, oom_kill=0) and
+    `usability-court-1798569169` **PASS** (peak 346,161,152 B, oom_kill=0).
+    Scenarios include `omarchy_universal_clipboard` and
+    `omarchy_lua_runtime_robustness` (details below); pre-existing 4 SKIP
+    scenarios unchanged.
+  - `./lab/run working-day-court` twice:
+    `working-day-court-1798569180` **PASS** (19 PASS / 3 SKIP / 5 BLOCKED /
+    0 FAIL, 27 scenarios, elapsed_ms=15722, peak 348,053,504 B, oom_kill=0)
+    and `working-day-court-1798569196` **PASS** (19/3/5/0, elapsed_ms=15500,
+    peak 347,856,896 B, oom_kill=0); new `scenario=universal_clipboard
+    result=PASS claim=pikes_only` line with GTK
+    `gtk_copy_wl_paste=hello gtk_paste_entry=day-paste` and foot
+    `terminal_paste_bytes=day-terminal key_state_ops=8
+    no_stuck_modifiers=true physical_typing_after=true`.
+  - `./lab/run omarchy-court` (`omarchy-court-1798569213`) **PASS 9/0**
+    (80.46 s, peak 387,956,736 B, oom_kill=0).
+  - `./lab/run lock-court` (`lock-court-1798569295`) **PASS 4/0** (peak
+    255,827,968 B, oom_kill=0); `./lab/run wm-court`
+    (`wm-court-1798569298`) **PASS 2/0** (peak 240,906,240 B, oom_kill=0);
+    `./lab/run capture-court` (`capture-court-1798569299`) **PASS 1/0**
+    (peak 264,695,808 B, oom_kill=0).
+  - `./lab/run test` (`test-1798569309`) **PASS 626 passed / 0 failed / 50
+    ignored**, peak 2,642,362,368 B, `memory.max=17179869184`, `swap.max=0`,
+    `oom_kill=0`.
+  - `./lab/run budget` (`budget-1798569396`) **PASS** (`budget_verdict=PASS`,
+    peak 912,498,688 B, oom_kill=0; idle 0 ns/0 ctx, interference/bench/
+    perf-court budget PASS; pre-existing informational
+    `split_cpu_budget_5pct=FAIL` unchanged).
+  - `./lab/run footprint` (`footprint-1798569429`) **PASS**
+    (`budget_verdict=yes`, peak 87,199,744 B, oom_kill=0; production hook
+    strings absent, prod diagnose/schema/export 76 fields, error IPC hook
+    rejected).
+- **Real GTK3/foot/wl-clipboard universal clipboard evidence
+  (`usability-court`).** `omarchy_universal_clipboard result=PASS
+  adapter=pikes-compat-lua+lua-5.5.1 bindings=SUPER+A/C/V/X
+  gtk=gtk3-3.24.52 gtk_copy_wl_paste=hello gtk_paste_entry=paste-sentinel
+  gtk_timer_up=true terminal=foot-1.29.0 foot_paste_bytes=terminal-paste
+  terminal_mods=CTRL+SHIFT key_state_ops=8 no_stuck_modifiers=true
+  physical_typing_after=true`. Independent oracles: real GTK3 fixture
+  `entry=` log, real `wl-paste --no-newline` stdout `hello` after pinned
+  SUPER+A + SUPER+C, real `wl-copy` sentinel `paste-sentinel` observed as
+  `entry=paste-sentinel` after pinned SUPER+V (synthetic Ctrl+V through 50 ms
+  one-shot up timer), real foot PTY byte proof exact `terminal-paste` via
+  terminal-rule synthetic Ctrl+Shift+V, physical typing to
+  `entry=paste-sentinelx` and foot `terminal-pasteq`; adapter log shows
+  `event key_state token=... mods=4 keycode=30/46/47` and `mods=5 keycode=47`
+  down/up pairs, `event callback_dispatch`, `event callback_done ... status=ok`;
+  authority status `keys_down=0 modifiers_active=0 adapter_key_pending=0`.
+- **Runtime robustness/lock/adapter-loss/timer evidence (`usability-court`
+  `omarchy_lua_runtime_robustness result=PASS`).** `reload_cancels_timer=true
+  cancelled_timer_ups=0 authority_deadline_release=true` (pending 2000 ms
+  timer dropped on swap `old_timers=1`; authority released at 1000 ms
+  deadline); `hostile_error_bounded=true raw_error_redacted=true
+  callback_after_error=ok` (`error("hostile callback boom")` produced
+  `event callback_error id=...` with raw string absent from log, next callback
+  succeeded); `lock_refused_key_state=2 lock_key_leak=false` (locked callback
+  down/up rejected, no V key to lock client, GTK log unchanged); malformed
+  reload kept generation 4 and old callback runtime live; `adapter_kill_releases=true
+  physical_typing_after_kill=true` (SIGKILL between down/up auto-released and
+  GTK entry received `o`); `input_during_loop=true callback_timeout=true
+  alive_after_timeout=true` (infinite-loop callback timed out in external
+  runtime while authority physical typing completed before timeout; adapter
+  and authority alive and further typing `entry=ok`).
+- **Default-suite key-state/contract tests (`compat_lua_adapter` 30/0).**
+  Focused real `WmFixtureClient` + authority adapter socket test proves:
+  malformed key lines (`token 0`, mods 0/2, keycode 0/1024/axis 1021, bad
+  state, short/extra) counted rejected without queuing; valid key while an
+  install is open rejected without poisoning the install; valid down delivers
+  keypress (key 47) with explicit temporary modifiers while
+  `keys_down=0`/`modifiers_active=0`; duplicate token/keycode, mismatched
+  mods/keycode and unmatched/stale up rejected; correct up delivers release;
+  deadline auto-release at ≥500 ms and bounded; focus change (SUPER+LEFT
+  native) auto-release; lock engagement auto-release with no key event to
+  lock client; adapter disconnect auto-release; focused client disconnect
+  clears pending without panic; status counters `adapter_key_queued/
+  dropped/rejected/pending` observed. Protocol/rule tests cover pinned
+  terminal regex accept/reject, group/class/escape subset, unsupported
+  syntax rejection, 1025-byte pattern and 513-node rejection, exact
+  `match_limit` and `step_budget`, number of callback id/type/rules
+  validation, `non_consuming` option encoding, `action key_state` and
+  `timer` parse accept/reject matrix.
+- **Non-claims / deferred (SKIP or unimplemented, never claimed PASS).**
+  `hl.on` event execution; workspace modes/`get_windows({tag})`; runtime
+  `hl.config` authority effect (counted `runtime_config_ignored`); authority
+  rules/tags/pin; `hyprctl dispatch o.universal_paste`; `jis.lua`
+  `KP_Add`/`asciicircum`; real IME/Fcitx; Hyprland plugin ABI; XWayland;
+  layer-focus synthetic key delivery (real-app proof is toplevel GTK3/foot;
+  layer target path exists but is NOT RUN with a real layer client and is
+  contract-only); physical GPU/DRM/seat/login; drop-in Hyprland differential
+  parity. No diagnose schema change (`field_count=76`).
