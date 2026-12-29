@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use common::{parse_wm_layout, LockFixtureClient, SessionProc, WmFixtureClient};
+use common::{parse_wm_layout, wait_until, LockFixtureClient, SessionProc, WmFixtureClient};
 
 const T: Duration = Duration::from_secs(10);
 const COL_A: [u8; 4] = [0x10, 0x20, 0x30, 0xFF];
@@ -683,13 +683,17 @@ fn hypr_ipc_serves_state_dispatch_events_and_refusals() {
         format!("hl.dsp.window.move({{ workspace = \"2\", follow = \"false\", window = \"address:{addr_a}\" }})"),
         format!("hl.dsp.window.float({{ window = \"address:{addr_a}\" }})"),
         format!("hl.dsp.window.alter_zorder({{ window = \"address:{addr_a}\" }})"),
-        format!("hl.dsp.window.pin({{ window = \"address:{addr_a}\" }})"),
+        format!("hl.dsp.window.alter_zorder({{ window = \"address:{addr_a}\", mode = \"side\" }})"),
+        format!("hl.dsp.window.pin({{ window = \"address:{addr_a}\", action = \"set\" }})"),
         format!("hl.dsp.window.tag({{ window = \"address:{addr_a}\" }})"),
         format!("hl.dsp.window.tag({{ tag = \"+bad name\", window = \"address:{addr_a}\" }})"),
         "hl.dsp.window.tag({ tag = \"+omarchy-minimized-from-1\", window = \"address:deadbeef\" })"
             .to_string(),
         format!("hl.dsp.window.resize({{ window = \"address:{addr_a}\", x = 1 }})"),
-        format!("hl.dsp.window.center({{ window = \"address:{addr_a}\" }})"),
+        format!("hl.dsp.window.resize({{ window = \"address:{addr_a}\", x = 0, y = 10 }})"),
+        format!("hl.dsp.window.resize({{ window = \"address:{addr_a}\", x = 16385, y = 10 }})"),
+        format!("hl.dsp.window.move({{ window = \"address:{addr_a}\", x = 10, y = 0, relative = true }})"),
+        format!("hl.dsp.window.center({{ window = \"address:{addr_a}\", extra = 1 }})"),
         "hl.dsp.layout(\"dwindle\")".to_string(),
         "hl.dsp.global(\"fullscreen\")".to_string(),
         "hl.dsp.exec_cmd(\"touch /tmp/pikes-hypr-pwned\")".to_string(),
@@ -2325,4 +2329,411 @@ fn hypr_ipc_universal_paste_maps_closed_symbol_to_installed_action() {
     assert_eq!(adapter.dispatch("o.universal_paste"), "err locked");
     lock.unlock_and_destroy().expect("unlock");
     assert_eq!(sess.status()["workspace"], "1");
+}
+
+fn state_window_pin(state: &str, key: &str) -> Option<bool> {
+    state.lines().find_map(|line| {
+        let rest = line.strip_prefix("window_pin=")?;
+        let (entry, flag) = rest.split_once(',')?;
+        (entry == key).then_some(flag == "1")
+    })
+}
+
+fn state_window_meta(state: &str, key: &str) -> Vec<String> {
+    let prefix = format!("window_meta={key},");
+    state
+        .lines()
+        .find_map(|line| line.strip_prefix(&prefix))
+        .map(|rest| rest.split(',').map(str::to_string).collect())
+        .unwrap_or_default()
+}
+
+#[test]
+fn hypr_ipc_window_pop_pin_geometry_zorder_and_batch() {
+    let sess = SessionProc::launch_wm(1000, 3000, None);
+    sess.wait_epoch_running(1, T);
+    let xdg = create_private_xdg(&sess);
+    let signature = format!("hypr-d199-{}", std::process::id());
+    let adapter = AdapterProc::spawn(&sess, &xdg, &signature);
+    let shim_link = create_hyprctl_symlink(&xdg);
+    let shim_work = create_shim_workdir(&xdg);
+
+    let mut alpha = WmFixtureClient::connect(&sess.socket_path, true).expect("connect alpha");
+    alpha.set_title("alpha-title");
+    alpha.set_app_id("pikes.alpha");
+    alpha
+        .commit_solid(COL_A, 320, 240, T)
+        .expect("commit alpha");
+    let (_, wins) = wait_authority(
+        &sess,
+        |_, windows| windows.len() == 1 && windows[0].visible,
+        "alpha mapped",
+    );
+    let key = wins[0].key.clone();
+    let id = wins[0].id;
+    let addr = format!("0x{id:x}");
+    wait_request_contains(
+        &adapter,
+        "j/clients",
+        &format!("\"address\":\"{addr}\""),
+        "adapter sees alpha before window-pop",
+    );
+
+    // Pin on a tiled window is rejected with no state mutation.
+    let baseline = sess.ctl("omarchy-state");
+    let baseline_layout = sess.status()["wm_layout"].clone();
+    assert_eq!(
+        adapter.dispatch(&format!(
+            "hl.dsp.window.pin({{ window = \"address:{addr}\" }})"
+        )),
+        "err window not floating"
+    );
+    assert_eq!(
+        adapter.dispatch(&format!(
+            "hl.dsp.window.alter_zorder({{ window = \"address:{addr}\", mode = \"top\" }})"
+        )),
+        "err window not floating"
+    );
+    assert_eq!(
+        adapter.dispatch(&format!(
+            "hl.dsp.window.resize({{ window = \"address:{addr}\", x = 200, y = 120 }})"
+        )),
+        "err window not floating"
+    );
+    assert_eq!(sess.ctl("omarchy-state"), baseline);
+    assert_eq!(sess.status()["wm_layout"], baseline_layout);
+
+    // Real shim --batch contract: the stock script's unpinned six-command
+    // sequence succeeds with one ok line per command and no -j flag.
+    let batch = format!(
+        "dispatch hl.dsp.window.float({{ window = \"address:{addr}\", action = \"toggle\" }}) ; \
+         dispatch hl.dsp.window.resize({{ window = \"address:{addr}\", x = 1300, y = 900 }}) ; \
+         dispatch hl.dsp.window.center({{ window = \"address:{addr}\" }}) ; \
+         dispatch hl.dsp.window.pin({{ window = \"address:{addr}\" }}) ; \
+         dispatch hl.dsp.window.alter_zorder({{ window = \"address:{addr}\", mode = \"top\" }}) ; \
+         dispatch hl.dsp.window.tag({{ window = \"address:{addr}\", tag = \"+pop\" }})"
+    );
+    let (ok, stdout, stderr) = run_shim(
+        &shim_link,
+        &shim_work,
+        &["--batch", &batch],
+        Some(&xdg),
+        Some(&signature),
+    );
+    assert!(ok, "window-pop batch failed: stderr={stderr:?}");
+    assert!(stderr.is_empty(), "window-pop batch stderr={stderr:?}");
+    assert_eq!(stdout, "ok\nok\nok\nok\nok\nok\n");
+    let layout = wait_layout(&sess, |layout| {
+        layout.iter().any(|entry| {
+            entry.key() == key
+                && entry.visible
+                && entry.x == 0
+                && entry.y == 0
+                && entry.tile_w == 320
+                && entry.tile_h == 240
+        })
+    });
+    let entry = layout
+        .iter()
+        .find(|entry| entry.key() == key)
+        .expect("alpha layout");
+    assert_eq!(
+        (entry.x, entry.y, entry.tile_w, entry.tile_h),
+        (0, 0, 320, 240)
+    );
+    wait_until(
+        || {
+            state_window_pin(&sess.ctl("omarchy-state"), &key) == Some(true)
+                && state_tags(&sess.ctl("omarchy-state"))
+                    .get(&key)
+                    .is_some_and(|tags| tags == &vec!["pop".to_string()])
+        },
+        T,
+        "authority pinned and tagged",
+    )
+    .expect("authority pinned and tagged");
+    let clients = wait_request_contains(
+        &adapter,
+        "j/clients",
+        &format!("\"address\":\"{addr}\""),
+        "clients alpha",
+    );
+    assert!(clients.contains("\"floating\":true"));
+    assert!(clients.contains("\"pinned\":true"));
+    assert!(clients.contains("\"tags\":[\"pop\"]"));
+    let active = wait_request_contains(
+        &adapter,
+        "j/activewindow",
+        "\"pinned\":true",
+        "activewindow pinned true",
+    );
+    assert!(active.contains(&format!("\"address\":\"{addr}\"")));
+
+    // Explicit absolute geometry + center + move clamp through the adapter.
+    assert_eq!(
+        adapter.dispatch(&format!(
+            "hl.dsp.window.resize({{ window = \"address:{addr}\", x = 200, y = 120 }})"
+        )),
+        "ok"
+    );
+    assert_eq!(
+        adapter.dispatch(&format!(
+            "hl.dsp.window.move({{ window = \"address:{addr}\", x = 300, y = 300 }})"
+        )),
+        "ok"
+    );
+    wait_layout(&sess, |layout| {
+        layout.iter().any(|entry| {
+            entry.key() == key
+                && entry.visible
+                && entry.x == 120
+                && entry.y == 120
+                && entry.tile_w == 200
+                && entry.tile_h == 120
+        })
+    });
+    assert_eq!(
+        adapter.dispatch(&format!(
+            "hl.dsp.window.center({{ window = \"address:{addr}\" }})"
+        )),
+        "ok"
+    );
+    wait_layout(&sess, |layout| {
+        layout.iter().any(|entry| {
+            entry.key() == key
+                && entry.visible
+                && entry.x == 60
+                && entry.y == 60
+                && entry.tile_w == 200
+                && entry.tile_h == 120
+        })
+    });
+    assert_eq!(
+        adapter.dispatch(&format!(
+            "hl.dsp.window.move({{ window = \"address:{addr}\", x = 40, y = 50 }})"
+        )),
+        "ok"
+    );
+    wait_layout(&sess, |layout| {
+        layout.iter().any(|entry| {
+            entry.key() == key
+                && entry.visible
+                && entry.x == 40
+                && entry.y == 50
+                && entry.tile_w == 200
+                && entry.tile_h == 120
+        })
+    });
+
+    // Pinned window remains visible and above after switching workspace.
+    assert_eq!(
+        adapter.dispatch("hl.dsp.focus({ workspace = \"2\" })"),
+        "ok"
+    );
+    wait_workspace(&sess, "2", "workspace 2 for pinned visibility");
+    wait_until(
+        || {
+            parse_wm_layout(&sess.status()).is_ok_and(|layout| {
+                layout.iter().any(|entry| {
+                    entry.key() == key
+                        && entry.workspace == 1
+                        && entry.visible
+                        && entry.x == 40
+                        && entry.y == 50
+                })
+            }) && sess.status().get("wm_visible").is_some_and(|v| v == "1")
+        },
+        T,
+        "pinned window visible on workspace 2",
+    )
+    .expect("pinned window visible on workspace 2");
+    let (_, wins) = wait_authority(
+        &sess,
+        |map, windows| {
+            map.get("workspace").is_some_and(|value| value == "2")
+                && windows
+                    .iter()
+                    .any(|window| window.id == id && window.visible)
+        },
+        "authority pinned visible on workspace 2",
+    );
+    assert!(wins.iter().any(|window| window.id == id));
+    assert_eq!(
+        adapter.dispatch("hl.dsp.focus({ workspace = \"1\" })"),
+        "ok"
+    );
+    wait_workspace(&sess, "1", "workspace 1 restored");
+
+    // Lock rejects pin/geometry/zorder/batch with no mutation.
+    let lock_state = sess.ctl("omarchy-state");
+    let lock_meta = state_window_meta(&lock_state, &key);
+    let lock_tags = state_tags(&lock_state).get(&key).cloned();
+    let lock_pin = state_window_pin(&lock_state, &key);
+    let window_geom = |status: &BTreeMap<String, String>| -> Option<(i32, i32, u32, u32)> {
+        parse_wm_layout(status).ok().and_then(|layout| {
+            layout
+                .iter()
+                .find(|entry| entry.key() == key)
+                .map(|entry| (entry.x, entry.y, entry.tile_w, entry.tile_h))
+        })
+    };
+    assert_eq!(window_geom(&sess.status()), Some((40, 50, 200, 120)));
+    let mut lock =
+        LockFixtureClient::connect(&sess.lock_socket_path, true).expect("connect lock fixture");
+    lock.lock_and_commit(LOCK_COL, 320, 240, T)
+        .expect("lock and commit");
+    lock.wait_locked(T).expect("locked event");
+    sess.wait_status(
+        |s| {
+            s.get("lock_phase").is_some_and(|v| v == "locked")
+                && s.get("locked").is_some_and(|v| v == "1")
+        },
+        T,
+        "locked for window-pop",
+    );
+    let locked_batch = format!(
+        "dispatch hl.dsp.window.pin({{ window = \"address:{addr}\" }}) ; \
+         dispatch hl.dsp.window.resize({{ window = \"address:{addr}\", x = 100, y = 80 }}) ; \
+         dispatch hl.dsp.window.move({{ window = \"address:{addr}\", x = 10, y = 10 }}) ; \
+         dispatch hl.dsp.window.center({{ window = \"address:{addr}\" }}) ; \
+         dispatch hl.dsp.window.alter_zorder({{ window = \"address:{addr}\", mode = \"bottom\" }}) ; \
+         dispatch hl.dsp.window.tag({{ window = \"address:{addr}\", tag = \"+locked\" }})"
+    );
+    let (ok, stdout, stderr) = run_shim(
+        &shim_link,
+        &shim_work,
+        &["--batch", &locked_batch],
+        Some(&xdg),
+        Some(&signature),
+    );
+    assert!(ok, "locked batch shim exits zero with per-command errors");
+    assert!(stderr.is_empty(), "locked batch stderr={stderr:?}");
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(
+        lines.len(),
+        6,
+        "one line per locked batch command: {stdout:?}"
+    );
+    assert!(lines.iter().all(|line| *line == "err locked"));
+    let locked_state = sess.ctl("omarchy-state");
+    assert_eq!(state_window_meta(&locked_state, &key), lock_meta);
+    assert_eq!(state_tags(&locked_state).get(&key).cloned(), lock_tags);
+    assert_eq!(state_window_pin(&locked_state, &key), lock_pin);
+    assert_eq!(window_geom(&sess.status()), Some((40, 50, 200, 120)));
+    assert_eq!(
+        adapter.dispatch(&format!(
+            "hl.dsp.window.pin({{ window = \"address:{addr}\" }})"
+        )),
+        "err locked"
+    );
+    lock.unlock_and_destroy().expect("unlock");
+    sess.wait_status(
+        |s| s.get("lock_phase").is_some_and(|v| v == "unlocked"),
+        T,
+        "unlocked after window-pop lock",
+    );
+    wait_until(
+        || sess.status().get("keyboard_focus") == Some(&key),
+        T,
+        "focus restored after window-pop unlock",
+    )
+    .expect("focus restored after window-pop unlock");
+    let unlocked_state = sess.ctl("omarchy-state");
+    assert_eq!(state_window_meta(&unlocked_state, &key), lock_meta);
+    assert_eq!(state_tags(&unlocked_state).get(&key).cloned(), lock_tags);
+    assert_eq!(state_window_pin(&unlocked_state, &key), lock_pin);
+    assert_eq!(window_geom(&sess.status()), Some((40, 50, 200, 120)));
+    thread::sleep(Duration::from_millis(80));
+
+    // Unpinned script path: float toggle off, tag -pop, pin off.
+    let unpin_batch = format!(
+        "dispatch hl.dsp.window.pin({{ window = \"address:{addr}\" }}) ; \
+         dispatch hl.dsp.window.float({{ window = \"address:{addr}\", action = \"toggle\" }}) ; \
+         dispatch hl.dsp.window.tag({{ window = \"address:{addr}\", tag = \"-pop\" }})"
+    );
+    let (ok, stdout, stderr) = run_shim(
+        &shim_link,
+        &shim_work,
+        &["--batch", &unpin_batch],
+        Some(&xdg),
+        Some(&signature),
+    );
+    assert!(ok && stderr.is_empty(), "unpop batch: {stderr:?}");
+    assert_eq!(stdout, "ok\nok\nok\n");
+    wait_until(
+        || {
+            state_window_pin(&sess.ctl("omarchy-state"), &key) == Some(false)
+                && !state_tags(&sess.ctl("omarchy-state")).contains_key(&key)
+        },
+        T,
+        "unpinned and untagged",
+    )
+    .expect("unpinned and untagged");
+    wait_layout(&sess, |layout| {
+        layout.iter().any(|entry| {
+            entry.key() == key
+                && entry.visible
+                && entry.x == 0
+                && entry.y == 0
+                && entry.tile_w == 320
+                && entry.tile_h == 240
+        })
+    });
+    let unpinned_clients = wait_request_contains(
+        &adapter,
+        "j/clients",
+        &format!("\"address\":\"{addr}\""),
+        "clients alpha unpinned",
+    );
+    assert!(unpinned_clients.contains("\"floating\":false"));
+    assert!(unpinned_clients.contains("\"pinned\":false"));
+
+    // Malformed/oversized/too-many batch chunks reject safely with no stdout.
+    let after_unpin_state = sess.ctl("omarchy-state");
+    let after_unpin_layout = sess.status()["wm_layout"].clone();
+    let mut many = Vec::new();
+    for _ in 0..=16 {
+        many.push(format!(
+            "dispatch hl.dsp.window.pin({{ window = \"address:{addr}\" }})"
+        ));
+    }
+    let many = many.join(" ; ");
+    assert_shim_rejected(
+        &shim_link,
+        &shim_work,
+        &["--batch", many.as_str()],
+        Some(&xdg),
+        Some(&signature),
+        "too many batch chunks",
+    );
+    assert_shim_rejected(
+        &shim_link,
+        &shim_work,
+        &["--batch", "getoption decoration:rounding"],
+        Some(&xdg),
+        Some(&signature),
+        "non-dispatch batch without json",
+    );
+    assert_shim_rejected(
+        &shim_link,
+        &shim_work,
+        &[
+            "-j",
+            "--batch",
+            "dispatch hl.dsp.window.pin({ window = \"address:0x1\" })",
+        ],
+        Some(&xdg),
+        Some(&signature),
+        "json dispatch batch rejected",
+    );
+    let after_reject = sess.ctl("omarchy-state");
+    assert_eq!(after_reject, after_unpin_state);
+    assert_eq!(sess.status()["wm_layout"], after_unpin_layout);
+    assert_eq!(
+        adapter.dispatch(&format!(
+            "hl.dsp.window.resize({{ window = \"address:{addr}\", x = 16385, y = 10 }})"
+        )),
+        "unsupported request"
+    );
+    assert_eq!(sess.ctl("omarchy-state"), after_reject);
 }

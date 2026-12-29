@@ -7,8 +7,8 @@
 
 use super::*;
 use crate::core::wm::{
-    valid_window_tag, Direction, FullscreenMode, SpecialWorkspaceName, MAX_RESIZE_PIXELS,
-    MAX_SPECIAL_WORKSPACES,
+    valid_window_tag, Direction, FullscreenMode, SpecialWorkspaceName, MAX_FLOAT_COORD,
+    MAX_FLOAT_DIMENSION, MAX_RESIZE_PIXELS, MAX_SPECIAL_WORKSPACES,
 };
 use adapter_ipc::AdapterAction;
 
@@ -60,6 +60,16 @@ impl SessionState {
         };
         self.wm_handle_command(command(key));
         Ok(id)
+    }
+
+    fn require_float_window(&self, key: SurfaceKey) -> Result<(), &'static str> {
+        if !self.wm.is_floating(key) {
+            return Err("err window not floating\n");
+        }
+        if self.wm.fullscreen_mode(key) != FullscreenMode::None {
+            return Err("err window fullscreen\n");
+        }
+        Ok(())
     }
 
     pub(super) fn execute_control(
@@ -380,6 +390,188 @@ impl SessionState {
                     Err("adapter_disconnected") => "err adapter disconnected\n".to_string(),
                     Err(_) => "err adapter busy\n".to_string(),
                 }
+            }
+            Some("omarchy-pin-window") => {
+                let id = parts.next();
+                let action = parts.next();
+                let extra = parts.next();
+                let (Some(id), None) = (id, extra) else {
+                    return ControlDispatch::Reply(
+                        "err usage: omarchy-pin-window WINDOW_ID [toggle|on|off]\n".to_string(),
+                    );
+                };
+                let Ok(id) = id.parse::<u64>() else {
+                    return ControlDispatch::Reply("err invalid window id\n".to_string());
+                };
+                let action = match action {
+                    None | Some("toggle") => "toggle",
+                    Some("on") => "on",
+                    Some("off") => "off",
+                    Some(_) => {
+                        return ControlDispatch::Reply("err invalid pin action\n".to_string())
+                    }
+                };
+                if let Some(err) = self.wm_control_ready() {
+                    return ControlDispatch::Reply(err.to_string());
+                }
+                let Some(key) = self.resolved_wm_window(id) else {
+                    return ControlDispatch::Reply("err unknown window\n".to_string());
+                };
+                let current = self.wm.is_pinned(key);
+                let desired = match action {
+                    "on" => true,
+                    "off" => false,
+                    _ => !current,
+                };
+                if desired && !current {
+                    if let Err(err) = self.require_float_window(key) {
+                        return ControlDispatch::Reply(err.to_string());
+                    }
+                }
+                let pinned = match action {
+                    "toggle" => None,
+                    "on" => Some(true),
+                    _ => Some(false),
+                };
+                self.wm_handle_command(WmCommand::PinWindow {
+                    window: Some(key),
+                    pinned,
+                });
+                format!(
+                    "ok wm-pin-window {id} {}\n",
+                    if desired { "on" } else { "off" }
+                )
+            }
+            Some("omarchy-float-resize") => {
+                let id = parts.next();
+                let width = parts.next();
+                let height = parts.next();
+                let extra = parts.next();
+                let (Some(id), Some(width), Some(height), None) = (id, width, height, extra) else {
+                    return ControlDispatch::Reply(
+                        "err usage: omarchy-float-resize WINDOW_ID WIDTH HEIGHT\n".to_string(),
+                    );
+                };
+                let Ok(id) = id.parse::<u64>() else {
+                    return ControlDispatch::Reply("err invalid window id\n".to_string());
+                };
+                let (Ok(width), Ok(height)) = (width.parse::<u32>(), height.parse::<u32>()) else {
+                    return ControlDispatch::Reply("err invalid resize size\n".to_string());
+                };
+                if width == 0
+                    || height == 0
+                    || width > MAX_FLOAT_DIMENSION
+                    || height > MAX_FLOAT_DIMENSION
+                {
+                    return ControlDispatch::Reply("err invalid resize size\n".to_string());
+                }
+                if let Some(err) = self.wm_control_ready() {
+                    return ControlDispatch::Reply(err.to_string());
+                }
+                let Some(key) = self.resolved_wm_window(id) else {
+                    return ControlDispatch::Reply("err unknown window\n".to_string());
+                };
+                if let Err(err) = self.require_float_window(key) {
+                    return ControlDispatch::Reply(err.to_string());
+                }
+                self.wm_handle_command(WmCommand::SetFloatSize {
+                    window: Some(key),
+                    width,
+                    height,
+                });
+                format!("ok wm-float-resize {id} {width} {height}\n")
+            }
+            Some("omarchy-float-move") => {
+                let id = parts.next();
+                let x = parts.next();
+                let y = parts.next();
+                let extra = parts.next();
+                let (Some(id), Some(x), Some(y), None) = (id, x, y, extra) else {
+                    return ControlDispatch::Reply(
+                        "err usage: omarchy-float-move WINDOW_ID X Y\n".to_string(),
+                    );
+                };
+                let Ok(id) = id.parse::<u64>() else {
+                    return ControlDispatch::Reply("err invalid window id\n".to_string());
+                };
+                let (Ok(x), Ok(y)) = (x.parse::<i32>(), y.parse::<i32>()) else {
+                    return ControlDispatch::Reply("err invalid move position\n".to_string());
+                };
+                if x.unsigned_abs() > MAX_FLOAT_COORD as u32
+                    || y.unsigned_abs() > MAX_FLOAT_COORD as u32
+                {
+                    return ControlDispatch::Reply("err invalid move position\n".to_string());
+                }
+                if let Some(err) = self.wm_control_ready() {
+                    return ControlDispatch::Reply(err.to_string());
+                }
+                let Some(key) = self.resolved_wm_window(id) else {
+                    return ControlDispatch::Reply("err unknown window\n".to_string());
+                };
+                if let Err(err) = self.require_float_window(key) {
+                    return ControlDispatch::Reply(err.to_string());
+                }
+                self.wm_handle_command(WmCommand::SetFloatPosition {
+                    window: Some(key),
+                    x,
+                    y,
+                });
+                format!("ok wm-float-move {id} {x} {y}\n")
+            }
+            Some("omarchy-float-center") => {
+                let value = parts.next();
+                let extra = parts.next();
+                let (Some(value), None) = (value, extra) else {
+                    return ControlDispatch::Reply(
+                        "err usage: omarchy-float-center WINDOW_ID\n".to_string(),
+                    );
+                };
+                let Ok(id) = value.parse::<u64>() else {
+                    return ControlDispatch::Reply("err invalid window id\n".to_string());
+                };
+                if let Some(err) = self.wm_control_ready() {
+                    return ControlDispatch::Reply(err.to_string());
+                }
+                let Some(key) = self.resolved_wm_window(id) else {
+                    return ControlDispatch::Reply("err unknown window\n".to_string());
+                };
+                if let Err(err) = self.require_float_window(key) {
+                    return ControlDispatch::Reply(err.to_string());
+                }
+                self.wm_handle_command(WmCommand::CenterFloat(Some(key)));
+                format!("ok wm-float-center {id}\n")
+            }
+            Some("omarchy-alter-zorder") => {
+                let id = parts.next();
+                let mode = parts.next();
+                let extra = parts.next();
+                let (Some(id), Some(mode), None) = (id, mode, extra) else {
+                    return ControlDispatch::Reply(
+                        "err usage: omarchy-alter-zorder WINDOW_ID top|bottom\n".to_string(),
+                    );
+                };
+                let Ok(id) = id.parse::<u64>() else {
+                    return ControlDispatch::Reply("err invalid window id\n".to_string());
+                };
+                let top = match mode {
+                    "top" => true,
+                    "bottom" => false,
+                    _ => return ControlDispatch::Reply("err invalid z-order mode\n".to_string()),
+                };
+                if let Some(err) = self.wm_control_ready() {
+                    return ControlDispatch::Reply(err.to_string());
+                }
+                let Some(key) = self.resolved_wm_window(id) else {
+                    return ControlDispatch::Reply("err unknown window\n".to_string());
+                };
+                if let Err(err) = self.require_float_window(key) {
+                    return ControlDispatch::Reply(err.to_string());
+                }
+                self.wm_handle_command(WmCommand::AlterZorder {
+                    window: Some(key),
+                    top,
+                });
+                format!("ok wm-alter-zorder {id} {mode}\n")
             }
             Some("omarchy-resize-window") => {
                 let id = parts.next();

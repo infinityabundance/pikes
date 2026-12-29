@@ -849,6 +849,38 @@ above; drop-in compatibility remains OPEN/NOT MET. See
 `docs/decisions.md` D198, `docs/evidence.md` D198 and `docs/contracts.md`
 §99.
 
+**D199 bounded stock pop-out window workflow status update:** pinned
+`bin/omarchy-hyprland-window-pop` now runs end-to-end through the private
+`hyprctl` shim and closed adapter/authority surface: bounded floating-only
+pin state (visible on every workspace above regular layers, undimmed over
+special overlays, preserved across worker SIGKILL/lock), checked/clamped
+absolute floating resize/move, usable-area center, floating `alter_zorder
+top|bottom` and truthful `window_pin`/Hypr JSON `pinned`; closed
+`hl.dsp.window.pin`/absolute resize/move/center/alter_zorder forms and
+bounded non-JSON `hyprctl --batch` dispatch (<=16 chunks, one `ok`/bounded
+error line per command). Real pinned-script proof in `working-day-court`
+scenario `window_pop` (`working-day-court-1798577966`/`-1798578295`, **25
+PASS / 7 SKIP / 6 BLOCKED / 0 FAIL across 38**): batch `6/6 ok`, default
+clamped/centered `2,28,316x210`, explicit `42,62,196x116`, pin/tag/floating/
+JSON truth, pinned visibility/pixels on workspace 2, worker-SIGKILL
+frame/state preservation, exact unpin restore, lock refusal and bounded
+malformed batch with honest `window_pop_legacy_fallback` SKIP. `test-
+1798578080` 651/0/50; `usability-court-1798578172`/`-1798578182` PASS;
+`lua-adapter-court-1798578193` PASS; `omarchy-court-1798578199` 9/0;
+`lock-court-1798578292` 4/0; `wm-court-1798578294` 2/0;
+`capture-court-1798578295` 1/0; `budget-1798578355` PASS (authority
+45,668/46,600; adapter Rust 6,732/6,870; Lua shim 1,269/1,270; deployment
+58,812/60,000; Hyprland adapter 2,126,000/2,170,000 B unstripped and
+557,952/570,000 B stripped; documented measured revisions) and
+`footprint-1798578353` `budget_verdict=yes`, all oom_kill=0. Explicit
+non-claims: stock legacy fallback dispatch forms, rule `pin = true`
+effects, visual decoration/animations, pointer drag/resize, multi-monitor
+pinned coordinates, arbitrary eval/dispatch, diagnose schema change
+(`field_count=76`), differential/physical/full certification. This does not
+promote any gate above; drop-in compatibility remains OPEN/NOT MET. See
+`docs/decisions.md` D199, `docs/evidence.md` D199 and `docs/contracts.md`
+§100.
+
 ## B.5 Profile change policy
 
 - Both contracts are closed and versioned. Adding a supported surface,

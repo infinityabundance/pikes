@@ -145,6 +145,9 @@ pub const MAX_TAG_BYTES: usize = 32;
 pub const MAX_TOTAL_TAG_BYTES: usize = 120;
 /// Largest accepted rule-driven border override (matches config bound).
 pub const MAX_WINDOW_BORDER: u32 = 20;
+/// Bounded absolute floating geometry input limits (matching adapter/state).
+pub const MAX_FLOAT_DIMENSION: u32 = 16384;
+pub const MAX_FLOAT_COORD: i32 = 16384;
 
 /// Validated authority-owned pre-map placement policy for one new toplevel.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -697,6 +700,25 @@ pub enum WmCommand {
         x: i32,
         y: i32,
     },
+    PinWindow {
+        window: Option<SurfaceKey>,
+        pinned: Option<bool>,
+    },
+    SetFloatSize {
+        window: Option<SurfaceKey>,
+        width: u32,
+        height: u32,
+    },
+    SetFloatPosition {
+        window: Option<SurfaceKey>,
+        x: i32,
+        y: i32,
+    },
+    CenterFloat(Option<SurfaceKey>),
+    AlterZorder {
+        window: Option<SurfaceKey>,
+        top: bool,
+    },
 }
 
 /// Outcome of applying one shared native command to pure WM state.
@@ -786,6 +808,7 @@ fn digit_workspace(keycode: u32) -> Option<usize> {
 struct WindowMeta {
     workspace: usize,
     floating: bool,
+    pinned: bool,
     fullscreen: FullscreenMode,
     tags: Vec<String>,
     float_size: Option<(u32, u32)>,
@@ -799,6 +822,7 @@ impl WindowMeta {
         Self {
             workspace,
             floating: false,
+            pinned: false,
             fullscreen: FullscreenMode::None,
             tags: Vec::new(),
             float_size: None,
@@ -1170,6 +1194,22 @@ impl Wm {
         self.windows.get(&surface).is_some_and(|meta| meta.floating)
     }
 
+    pub fn is_pinned(&self, surface: SurfaceKey) -> bool {
+        self.windows.get(&surface).is_some_and(|meta| meta.pinned)
+    }
+
+    fn pinned_ordered(&self) -> Vec<SurfaceKey> {
+        let mut out = Vec::new();
+        for workspace in 0..self.workspaces.len() {
+            for key in self.workspace_windows(workspace) {
+                if self.is_pinned(*key) {
+                    out.push(*key);
+                }
+            }
+        }
+        out
+    }
+
     fn managed_floating_rect(meta: &WindowMeta, area: TileRect, index: usize) -> TileRect {
         if area.width == 0 || area.height == 0 {
             return TileRect::default();
@@ -1180,7 +1220,7 @@ impl Wm {
             None => (base.width, base.height),
         };
         let (mut x, mut y) = if let Some((mx, my)) = meta.float_move {
-            (area.x.saturating_add(mx), area.y.saturating_add(my))
+            (mx, my)
         } else if meta.float_center {
             (
                 area.x + (area.width - w) as i32 / 2,
@@ -1222,16 +1262,19 @@ impl Wm {
     }
 
     /// Windows on one workspace in regular-layer stacking order: tiled
-    /// (stable order) < floating (stable order) < fullscreen (stable order).
+    /// (stable order) < floating (stable order) < fullscreen (stable order)
+    /// < pinned floating (stable order).
     pub fn stacked_windows(&self, workspace: usize) -> Vec<SurfaceKey> {
         let order = self.workspace_windows(workspace);
         let mut out = Vec::with_capacity(order.len());
-        for rank in 0..3u8 {
+        for rank in 0..4u8 {
             for key in order {
                 let Some(meta) = self.windows.get(key) else {
                     continue;
                 };
-                let window_rank = if meta.fullscreen != FullscreenMode::None {
+                let window_rank = if meta.pinned {
+                    3
+                } else if meta.fullscreen != FullscreenMode::None {
                     2
                 } else if meta.floating {
                     1
@@ -1253,9 +1296,10 @@ impl Wm {
         let visible = |workspace: usize| {
             self.stacked_windows(workspace)
                 .into_iter()
-                .filter(move |key| !self.group_hidden_in(workspace, *key))
+                .filter(move |key| !self.is_pinned(*key) && !self.group_hidden_in(workspace, *key))
         };
-        if let Some(special) = self.active_special_workspace() {
+        let mut out: Vec<(SurfaceKey, u8)> = if let Some(special) = self.active_special_workspace()
+        {
             let mut out: Vec<(SurfaceKey, u8)> = visible(self.current)
                 .map(|key| (key, SPECIAL_DIM_ALPHA))
                 .collect();
@@ -1263,7 +1307,11 @@ impl Wm {
             out
         } else {
             visible(self.current).map(|key| (key, 0)).collect()
-        }
+        };
+        // Pinned floating windows stay visible on every workspace above the
+        // regular layers and are not dimmed by an active special overlay.
+        out.extend(self.pinned_ordered().into_iter().map(|key| (key, 0)));
+        out
     }
 
     /// Windows on the composed scene in regular-layer stacking order.
@@ -1274,16 +1322,23 @@ impl Wm {
             .collect()
     }
 
-    /// Windows of the effective (displayed/focusable) workspace only.
+    /// Windows of the effective (displayed/focusable) workspace plus pinned
+    /// floating windows from any workspace.
     pub fn displayed_windows(&self) -> Vec<SurfaceKey> {
         let workspace = self.effective_workspace();
-        self.stacked_windows(workspace)
+        let mut out: Vec<SurfaceKey> = self
+            .stacked_windows(workspace)
             .into_iter()
-            .filter(|key| !self.group_hidden_in(workspace, *key))
-            .collect()
+            .filter(|key| !self.is_pinned(*key) && !self.group_hidden_in(workspace, *key))
+            .collect();
+        out.extend(self.pinned_ordered());
+        out
     }
 
     pub fn window_dim(&self, surface: SurfaceKey) -> u8 {
+        if self.is_pinned(surface) {
+            return 0;
+        }
         if self.active_special.is_some() && self.workspace_of(surface) == Some(self.current) {
             SPECIAL_DIM_ALPHA
         } else {
@@ -1744,7 +1799,8 @@ impl Wm {
     /// workspace plus the active special workspace when shown).
     pub fn is_visible(&self, surface: SurfaceKey) -> bool {
         self.windows.get(&surface).is_some_and(|meta| {
-            self.workspace_is_visible(meta.workspace) && !self.is_group_hidden(surface)
+            (meta.pinned || self.workspace_is_visible(meta.workspace))
+                && !self.is_group_hidden(surface)
         })
     }
 
@@ -2142,6 +2198,7 @@ impl Wm {
             WindowMeta {
                 workspace,
                 floating: policy.floating,
+                pinned: false,
                 fullscreen: FullscreenMode::None,
                 tags,
                 float_size: policy.size,
@@ -2401,6 +2458,9 @@ impl Wm {
             return false;
         };
         if a_meta.workspace != workspace || b_meta.workspace != workspace {
+            return false;
+        }
+        if a_meta.pinned || b_meta.pinned {
             return false;
         }
         let a_floating = a_meta.floating;
@@ -2672,7 +2732,123 @@ impl Wm {
         }
         if let Some(meta) = self.windows.get_mut(&surface) {
             meta.floating = now_floating;
+            if !now_floating {
+                meta.pinned = false;
+            }
         }
+        self.note_layout_intent();
+        self.invalidate_layout_cache();
+        true
+    }
+
+    fn float_target(&self, window: Option<SurfaceKey>) -> Option<SurfaceKey> {
+        let surface = self.resolve_target(window)?;
+        let meta = self.windows.get(&surface)?;
+        (meta.floating && meta.fullscreen == FullscreenMode::None).then_some(surface)
+    }
+
+    fn pin_window_in(&mut self, window: Option<SurfaceKey>, pinned: Option<bool>) -> bool {
+        let Some(surface) = self.resolve_target(window) else {
+            return false;
+        };
+        let Some(meta) = self.windows.get(&surface) else {
+            return false;
+        };
+        let desired = pinned.unwrap_or(!meta.pinned);
+        if desired == meta.pinned {
+            return false;
+        }
+        if desired && (!meta.floating || meta.fullscreen != FullscreenMode::None) {
+            return false;
+        }
+        if let Some(meta) = self.windows.get_mut(&surface) {
+            meta.pinned = desired;
+        }
+        self.note_layout_intent();
+        self.invalidate_layout_cache();
+        true
+    }
+
+    fn set_float_size_in(&mut self, window: Option<SurfaceKey>, width: u32, height: u32) -> bool {
+        if width == 0 || height == 0 || width > MAX_FLOAT_DIMENSION || height > MAX_FLOAT_DIMENSION
+        {
+            return false;
+        }
+        let Some(surface) = self.float_target(window) else {
+            return false;
+        };
+        let Some(meta) = self.windows.get_mut(&surface) else {
+            return false;
+        };
+        if meta.float_size == Some((width, height)) {
+            return false;
+        }
+        meta.float_size = Some((width, height));
+        self.note_layout_intent();
+        self.invalidate_layout_cache();
+        true
+    }
+
+    fn move_float_in(&mut self, window: Option<SurfaceKey>, x: i32, y: i32) -> bool {
+        if x.unsigned_abs() > MAX_FLOAT_COORD as u32 || y.unsigned_abs() > MAX_FLOAT_COORD as u32 {
+            return false;
+        }
+        let Some(surface) = self.float_target(window) else {
+            return false;
+        };
+        let Some(meta) = self.windows.get_mut(&surface) else {
+            return false;
+        };
+        if meta.float_move == Some((x, y)) && !meta.float_center {
+            return false;
+        }
+        meta.float_move = Some((x, y));
+        meta.float_center = false;
+        self.note_layout_intent();
+        self.invalidate_layout_cache();
+        true
+    }
+
+    fn center_float_in(&mut self, window: Option<SurfaceKey>) -> bool {
+        let Some(surface) = self.float_target(window) else {
+            return false;
+        };
+        let Some(meta) = self.windows.get_mut(&surface) else {
+            return false;
+        };
+        if meta.float_center && meta.float_move.is_none() {
+            return false;
+        }
+        meta.float_center = true;
+        meta.float_move = None;
+        self.note_layout_intent();
+        self.invalidate_layout_cache();
+        true
+    }
+
+    fn alter_zorder_in(&mut self, window: Option<SurfaceKey>, top: bool) -> bool {
+        let Some(surface) = self.resolve_target(window) else {
+            return false;
+        };
+        let Some(meta) = self.windows.get(&surface) else {
+            return false;
+        };
+        if !meta.floating || meta.fullscreen != FullscreenMode::None {
+            return false;
+        }
+        let Some(ws) = self.workspaces.get_mut(meta.workspace) else {
+            return false;
+        };
+        let Some(index) = ws.order.iter().position(|key| *key == surface) else {
+            return false;
+        };
+        let target = if top { ws.order.len() - 1 } else { 0 };
+        if index == target {
+            return false;
+        }
+        ws.order.remove(index);
+        let insert = if top { ws.order.len() } else { 0 };
+        ws.order.insert(insert, surface);
         self.note_layout_intent();
         self.invalidate_layout_cache();
         true
@@ -3054,6 +3230,17 @@ impl Wm {
             WmCommand::ResizeWindow { window, x, y } => {
                 outcome(self.resize_window_in(window, x, y, area))
             }
+            WmCommand::PinWindow { window, pinned } => outcome(self.pin_window_in(window, pinned)),
+            WmCommand::SetFloatSize {
+                window,
+                width,
+                height,
+            } => outcome(self.set_float_size_in(window, width, height)),
+            WmCommand::SetFloatPosition { window, x, y } => {
+                outcome(self.move_float_in(window, x, y))
+            }
+            WmCommand::CenterFloat(window) => outcome(self.center_float_in(window)),
+            WmCommand::AlterZorder { window, top } => outcome(self.alter_zorder_in(window, top)),
             WmCommand::TagWindow { window, add, tag } => {
                 outcome(self.tag_window_in(window, add, &tag))
             }
@@ -5560,5 +5747,225 @@ mod tests {
         assert!(recovered.apply_command(WmCommand::GroupNext).changed());
         assert_eq!(recovered.focused(), Some(key(5)));
         assert_eq!(recovered.visible_windows(), vec![key(4), key(5)]);
+    }
+
+    #[test]
+    fn pinned_float_visibility_geometry_zorder_and_recovery() {
+        let output = TileRect::new(0, 0, 320, 240);
+        let mut wm = Wm::new();
+        assert!(wm.map_window_in(key(1), output, output));
+        assert!(wm.map_window_in(key(2), output, output));
+        // Pin requires a floating, non-fullscreen window.
+        assert!(!wm
+            .apply_command(WmCommand::PinWindow {
+                window: Some(key(1)),
+                pinned: None,
+            })
+            .changed());
+        assert!(!wm.is_pinned(key(1)));
+        assert!(wm
+            .apply_command(WmCommand::ToggleFloat(Some(key(1))))
+            .changed());
+        assert!(wm
+            .apply_command(WmCommand::PinWindow {
+                window: Some(key(1)),
+                pinned: None,
+            })
+            .changed());
+        assert!(wm.is_pinned(key(1)));
+        assert!(!wm
+            .apply_command(WmCommand::PinWindow {
+                window: Some(key(1)),
+                pinned: Some(true),
+            })
+            .changed());
+        assert!(wm
+            .apply_command(WmCommand::PinWindow {
+                window: Some(key(1)),
+                pinned: Some(false),
+            })
+            .changed());
+        assert!(!wm.is_pinned(key(1)));
+        assert!(wm
+            .apply_command(WmCommand::PinWindow {
+                window: Some(key(1)),
+                pinned: Some(true),
+            })
+            .changed());
+
+        // Absolute floating size clamps to the usable area and centers within it.
+        assert!(wm
+            .apply_command(WmCommand::SetFloatSize {
+                window: Some(key(1)),
+                width: 200,
+                height: 120,
+            })
+            .changed());
+        assert!(wm
+            .apply_command(WmCommand::CenterFloat(Some(key(1))))
+            .changed());
+        assert_eq!(
+            wm.rect_for(key(1), output, output),
+            Some(TileRect::new(60, 60, 200, 120))
+        );
+        assert!(wm
+            .apply_command(WmCommand::SetFloatPosition {
+                window: Some(key(1)),
+                x: 300,
+                y: 300,
+            })
+            .changed());
+        assert_eq!(
+            wm.rect_for(key(1), output, output),
+            Some(TileRect::new(120, 120, 200, 120))
+        );
+        assert!(wm
+            .apply_command(WmCommand::SetFloatSize {
+                window: Some(key(1)),
+                width: 1300,
+                height: 900,
+            })
+            .changed());
+        assert_eq!(
+            wm.rect_for(key(1), output, output),
+            Some(TileRect::new(0, 0, 320, 240))
+        );
+        assert!(wm
+            .apply_command(WmCommand::SetFloatSize {
+                window: Some(key(1)),
+                width: 200,
+                height: 120,
+            })
+            .changed());
+        assert!(wm
+            .apply_command(WmCommand::CenterFloat(Some(key(1))))
+            .changed());
+        assert_eq!(
+            wm.rect_for(key(1), output, output),
+            Some(TileRect::new(60, 60, 200, 120))
+        );
+        assert!(!wm
+            .apply_command(WmCommand::SetFloatSize {
+                window: Some(key(1)),
+                width: 0,
+                height: 10,
+            })
+            .changed());
+        assert!(!wm
+            .apply_command(WmCommand::SetFloatSize {
+                window: Some(key(1)),
+                width: MAX_FLOAT_DIMENSION + 1,
+                height: 10,
+            })
+            .changed());
+        assert!(!wm
+            .apply_command(WmCommand::SetFloatPosition {
+                window: Some(key(1)),
+                x: MAX_FLOAT_COORD + 1,
+                y: 0,
+            })
+            .changed());
+        assert!(!wm
+            .apply_command(WmCommand::SetFloatSize {
+                window: Some(key(2)),
+                width: 100,
+                height: 100,
+            })
+            .changed());
+        assert!(!wm
+            .apply_command(WmCommand::CenterFloat(Some(key(2))))
+            .changed());
+        assert!(!wm
+            .apply_command(WmCommand::AlterZorder {
+                window: Some(key(2)),
+                top: true,
+            })
+            .changed());
+
+        // Pinned stays visible across workspaces and above tiled/floating/fullscreen.
+        assert!(wm.map_window_in(key(3), output, output));
+        assert!(wm.map_window_in(key(4), output, output));
+        assert!(wm
+            .apply_command(WmCommand::ToggleFloat(Some(key(3))))
+            .changed());
+        assert!(wm
+            .apply_command(WmCommand::ToggleFloat(Some(key(4))))
+            .changed());
+        let stacked = wm.stacked_windows(0);
+        assert_eq!(stacked.last().copied(), Some(key(1)));
+        assert!(wm
+            .apply_command(WmCommand::AlterZorder {
+                window: Some(key(3)),
+                top: true,
+            })
+            .changed());
+        let after_top = wm.stacked_windows(0);
+        assert_eq!(after_top.last().copied(), Some(key(1)));
+        assert!(
+            after_top.iter().position(|k| *k == key(4))
+                < after_top.iter().position(|k| *k == key(3))
+        );
+        assert!(
+            after_top.iter().position(|k| *k == key(4))
+                < after_top.iter().position(|k| *k == key(3))
+        );
+        assert!(wm
+            .apply_command(WmCommand::AlterZorder {
+                window: Some(key(3)),
+                top: false,
+            })
+            .changed());
+        let after_bottom = wm.stacked_windows(0);
+        assert_eq!(after_bottom.last().copied(), Some(key(1)));
+        let pos3 = after_bottom.iter().position(|k| *k == key(3)).unwrap();
+        let pos4 = after_bottom.iter().position(|k| *k == key(4)).unwrap();
+        assert!(
+            pos3 < pos4,
+            "alter_zorder bottom must lower floating window"
+        );
+        assert_eq!(wm.focused(), Some(key(4)));
+        assert!(wm.apply_command(WmCommand::SwitchWorkspace(1)).changed());
+        assert!(wm.visible_windows().contains(&key(1)));
+        assert!(!wm.is_visible(key(2)) && !wm.is_visible(key(3)));
+        assert!(wm.is_visible(key(1)));
+        assert_eq!(wm.displayed_windows(), vec![key(1)]);
+        // Special overlay dims regular layers but not the pinned window.
+        assert!(wm
+            .apply_command_in(
+                WmCommand::ToggleSpecial(special("scratchpad")),
+                output,
+                output
+            )
+            .changed());
+        let dims = wm.visible_with_dim();
+        assert_eq!(dims.last().copied(), Some((key(1), 0)));
+        assert!(!dims.iter().any(|(k, dim)| *k == key(1) && *dim != 0));
+        assert!(wm
+            .apply_command_in(
+                WmCommand::ToggleSpecial(special("scratchpad")),
+                output,
+                output
+            )
+            .changed());
+
+        // Clone/recovery preserves pin, geometry, stacking and visibility.
+        let recovered = wm.clone();
+        assert!(recovered.layout_equal(&wm));
+        assert!(recovered.is_pinned(key(1)));
+        assert_eq!(
+            recovered.rect_for(key(1), output, output),
+            wm.rect_for(key(1), output, output)
+        );
+        assert_eq!(recovered.visible_windows(), wm.visible_windows());
+
+        // Returning to tiled clears pinned and hidden-workspace visibility.
+        assert!(wm.apply_command(WmCommand::FocusWindow(key(1))).changed());
+        assert!(wm
+            .apply_command(WmCommand::ToggleFloat(Some(key(1))))
+            .changed());
+        assert!(!wm.is_pinned(key(1)));
+        assert!(!wm.is_floating(key(1)));
+        assert!(wm.apply_command(WmCommand::SwitchWorkspace(1)).changed());
+        assert!(!wm.is_visible(key(1)));
     }
 }

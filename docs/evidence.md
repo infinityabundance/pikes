@@ -14729,3 +14729,76 @@ no host devices, no Python). Artifacts are fresh under `lab/artifacts/`.
   dispatch, mouse drag/resize group visuals, multi-monitor/workspace-mode
   grouping, differential/full/physical/accelerated certification remain
   unverified; no diagnose schema change (`field_count=76`).
+
+## D199 — Stock Omarchy pop-out window workflow (pin, geometry, z-order, batch)
+
+- **Pinned consumer evidence.** `bin/omarchy-hyprland-window-pop` (85 lines)
+  reads `activewindow -j` `.pinned`/`.address`, batches
+  `hl.dsp.window.float/ resize(absolute)/center|move(absolute)/pin/
+  alter_zorder(top)/tag(+pop)` through `hyprctl --batch` expecting one `ok`
+  line per command, and unpins with `pin` + `float toggle` + `tag(-pop)`;
+  `default/hypr/workspace-modes.lua:209-214` defines pinned as kept above
+  everything and unpinned when tiled; `default/hypr/pop.lua` uses the `pop`
+  tag. Rule `pin = true` in `apps/pip.lua`/`webcam-overlay.lua` remains
+  counted unsupported (not approximated).
+- **Implemented semantics.** `src/core/wm.rs` owns bounded `pinned` window
+  state (floating non-fullscreen only; pin on tiled/fullscreen rejected;
+  float-off clears pin), pinned visibility on every workspace/above regular
+  layers (tiled < floating < fullscreen < pinned, undimmed over active special
+  overlays), absolute checked/clamped floating resize/move (1..=16384,
+  |coord|<=16384, usable-area clamp), center within usable area and floating
+  `alter_zorder top|bottom`; all reuse the existing D196 floating rect
+  override/layout reducer and survive `layout_equal`/clone/worker recovery.
+  `session/control.rs` adds closed lock/no-WM/bounds/precondition-checked
+  `omarchy-pin-window`, `omarchy-float-resize`, `omarchy-float-move`,
+  `omarchy-float-center`, `omarchy-alter-zorder`; `omarchy-state` adds
+  forward-compatible `window_pin=KEY,0|1` (4-field `window_meta` unchanged)
+  and Hyprland JSON emits truthful `pinned:true|false`. Adapter
+  `hypr_ipc.rs` accepts closed pin/absolute resize/absolute move/center/
+  alter_zorder forms (optional focused window, reject malformed/extra/
+  overflow); `hyprctl.rs`/`pikes-compat-hypr.rs` add bounded non-JSON
+  `--batch` dispatch chunks (<=16, one `ok`/bounded error line per command,
+  structural/mixed/oversized/too-many rejected nonzero empty stdout) while
+  preserving `-j --batch getoption`; Lua shim unchanged.
+- **Real script/oracles.** `working-day-court` `window_pop` PASS: real
+  pinned `omarchy-hyprland-window-pop` + private `hyprctl` shim + real foot
+  produced batch `6/6 ok`, default clamped/centered `2,28,316x210`, explicit
+  `200 120 40 60` -> `42,62,196x116`, pin/tag/floating state and
+  `activewindow`/`clients` `pinned:true`, visible+exact pixels on workspace
+  2, worker-SIGKILL recovery (pid changed, layout/state/pixels exact), pinned
+  path unpin restored exact original tiled geometry/pixels, lock pre-lock
+  state/frame restored with direct batch `err locked` per command, malformed
+  batch bounded; honest `window_pop_legacy_fallback` SKIP. Real SHM
+  integration `hypr_ipc_window_pop_pin_geometry_zorder_and_batch` covers
+  tiled rejection with no mutation, batch/lock/unpop/malformed and state/JSON
+  truth; pure WM and adapter unit tests cover visibility/stacking/geometry/
+  z-order/bounds/batch parsing.
+- **Validation (sequential inside 16 GiB lab, all oom_kill=0).**
+  `doctor-1798577122` PASS `memory.max=17179869184`, swap 0, 2 CPUs, 256
+  PIDs; `fmt-fix-1798578325`/`fmt-1798578328`/`clippy-1798578331` PASS;
+  `test-1798578080` PASS **651 passed / 0 failed / 50 ignored** (peak
+  2,757,279,744 B); `usability-court-1798578172`/`-1798578182` PASS (peaks
+  387,641,344/346,906,624 B); `working-day-court-1798577966`/`-1798578295`
+  PASS **25 PASS / 7 SKIP / 6 BLOCKED / 0 FAIL across 38 scenarios** (peaks
+  397,410,304/348,893,184 B); `lua-adapter-court-1798578193` PASS (peak
+  267,739,136 B, 230/84/95/51 skipped 22); `omarchy-court-1798578199` PASS
+  9/0 (peak 390,688,768 B); `lock-court-1798578292` PASS 4/0 (peak
+  255,143,936 B); `wm-court-1798578294` PASS 2/0 (peak 38,703,104 B);
+  `capture-court-1798578295` PASS 1/0 (peak 27,103,232 B);
+  `budget-1798578355` PASS (peak 441,925,632 B; authority 45,668/46,600
+  SLOC, adapter Rust 6,732/6,870, Lua shim 1,269/1,270, deployment
+  58,812/60,000, stripped authority 4,364,672/4,420,000 B, deployment
+  stripped 5,735,544/5,820,000 B, Lua adapter 3,358,272/3,420,000 B
+  unstripped / 812,920/1,048,576 B stripped, Hyprland adapter
+  2,126,000/2,170,000 B unstripped / 557,952/570,000 B stripped; documented
+  measured SLOC/binary revisions); `footprint-1798578353`
+  `budget_verdict=yes` (peak 88,768,512 B, authority baseline RSS 4,860
+  KiB, deps 64/70/125, `prod_diagnose_bytes=1815`, `field_count=76`
+  unchanged).
+- **Remaining unverified / SKIP.** Stock legacy fallback dispatch
+  (`pin`/`togglefloating`/`resizeactive exact`/`moveactive`/`centerwindow`/
+  `alterzorder top`/`tagwindow ±pop`) not accepted by the closed shim;
+  rule `pin = true` remains counted unsupported; visual border/shadow/
+  animation, pointer drag/resize, multi-monitor pinned coordinates,
+  arbitrary dispatch/eval and differential/physical/full certification
+  remain unverified; no diagnose schema change (`field_count=76`).

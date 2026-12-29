@@ -263,6 +263,13 @@ impl SessionState {
                     }
                     scratch.push('\n');
                 }
+                let _ = writeln!(
+                    scratch,
+                    "window_pin={}:{},{}",
+                    key.connection.0,
+                    key.surface,
+                    u8::from(self.wm.is_pinned(*key))
+                );
                 if out.len() + scratch.len() > MAX_OMARCHY_STATE_BYTES {
                     truncated = true;
                     continue;

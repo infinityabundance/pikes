@@ -19,7 +19,14 @@ developed for Omarchy Quattro; it is not a fork, plugin or emulator of
 Hyprland. Drop-in compatibility, the Target compatibility profile and all open
 gates are tracked in `docs/compatibility-profile.md` and remain **OPEN / NOT
 MET**; the separate Laboratory profile records what is implemented and tested
-today. D197 closes the pinned Omarchy minimize-to-dock/dock-restore path
+today. D199 closes the pinned stock `omarchy-hyprland-window-pop` workflow:
+floating-only authority pin state (visible on every workspace above regular
+layers, undimmed over active specials, preserved across worker SIGKILL/lock),
+checked/clamped absolute floating resize/move/center, floating `alter_zorder
+top|bottom`, truthful `window_pin`/Hypr JSON `pinned`, closed `hl.dsp.window`
+pin/geometry/z-order dispatch and bounded non-JSON `hyprctl --batch` dispatch,
+proven with the real pinned script, real foot geometry/pixel/workspace/
+worker-SIGKILL/lock oracles. D197 closes the pinned Omarchy minimize-to-dock/dock-restore path
 (`omarchy-hyprland-window-minimize` + `omarchy-dock`): closed
 `hl.dsp.window.tag` -> authority `omarchy-tag-window` (D196-bounded tags,
 idempotent add/remove, overflow error), explicit-address `special:minimized`
@@ -111,34 +118,33 @@ network isolation are unchanged.
 
 | Metric | Latest measured value | Source |
 |---|---|---|
-| Authority binary, stripped | **4,338,104 B** (~4.14 MiB), ceiling 4,420,000 B | D197 `budget-1798575297` / `footprint-1798575358` |
-| Authority binary, unstripped | **37,035,408 B**, ceiling 37,300,000 B | D197 same |
-| Complete stripped deployment | **5,698,520 B** (~5.43 MiB), ceiling 5,820,000 B (documented measured revision 5,700,000 -> 5,820,000) | D197 same |
-| Authority ready RSS (no clients) | **4,684 KiB** (`budget`, 0.1 s settle); **4,760 KiB** (`footprint`, immediate `phase=running` sample); ceiling 6,144 KiB | D197 `budget-1798575297` / `footprint-1798575358` |
-| Idle CPU / context switches | **0 ns / 0** over the idle window | D197 `budget-1798575297` |
-| Production authority size | **44,914 / 45,700 SLOC** in 49 files | D197 `budget-1798575297` |
-| Adapter / renderer / deployment SLOC | **6,508/6,560** adapter Rust, **1,979/1,980** renderer, **57,834/58,900** deployment; Lua shim **1,237/1,270** lines (Hyprland adapter/deployment binary ceilings revised with rationale) | D197 `budget-1798575297` |
-| Dependencies | **64 normal / 70 all / 125 lock** unique packages | D197 `footprint-1798575358` |
-| Default test suite | **643 passed / 0 failed / 50 ignored** (peak 349,421,568 B, oom 0) | D197 `test-1798575248` |
-| Scripted working-day court | **PASS 23/0** (5 SKIP, 6 BLOCKED; 34 scenarios, two deterministic runs; peaks 390,770,688 B / 353,361,920 B, oom 0) | D197 `working-day-court-1798575045` / `-1798575219` |
+| Authority binary, stripped | **4,364,672 B** (~4.16 MiB), ceiling 4,420,000 B | D199 `budget-1798578355` / `footprint-1798578353` |
+| Authority binary, unstripped | **37,183,872 B**, ceiling 37,300,000 B | D199 same |
+| Complete stripped deployment | **5,735,544 B** (~5.47 MiB), ceiling 5,820,000 B | D199 same |
+| Authority ready RSS (no clients) | **5,008 KiB** (`budget`, 0.1 s settle); **4,860 KiB** (`footprint`, immediate `phase=running` baseline); ceiling 6,144 KiB | D199 `budget-1798578355` / `footprint-1798578353` |
+| Idle CPU / context switches | **0 ns / 0** over the idle window | D199 `budget-1798578355` |
+| Production authority size | **45,668 / 46,600 SLOC** in 49 files (documented measured revision) | D199 `budget-1798578355` |
+| Adapter / renderer / deployment SLOC | **6,732/6,870** adapter Rust, **1,979/1,980** renderer, **58,812/60,000** deployment; Lua shim **1,269/1,270** lines (documented measured SLOC and Hyprland adapter binary revisions) | D199 `budget-1798578355` |
+| Dependencies | **64 normal / 70 all / 125 lock** unique packages | D199 `footprint-1798578353` |
+| Default test suite | **651 passed / 0 failed / 50 ignored** (peak 2,757,279,744 B, oom 0) | D199 `test-1798578080` |
+| Scripted working-day court | **PASS 25/7/6/0** (25 PASS, 7 SKIP, 6 BLOCKED across 38 scenarios, two deterministic runs; peaks 397,410,304 B / 348,893,184 B, oom 0) | D199 `working-day-court-1798577966` / `-1798578295` |
 | Extended 100,000-recovery campaign | **100,000 / 100,000**, zero forbidden frames/reconnects/stale accepts (4 × 25,000 shards) | D163 `primitives-campaign-1798512787`, `1798513146`, `1798513507`, `1798513865` |
-| Real unmodified Omarchy shell court | **PASS 9/0** (real shell + IPC/workspace/special/focus-grab/global-shortcut/toplevel-manager/clipboard; peak 389,672,960 B) | D197 `omarchy-court-1798575076` |
+| Real unmodified Omarchy shell court | **PASS 9/0** (real shell + IPC/workspace/special/focus-grab/global-shortcut/toplevel-manager/clipboard; peak 390,688,768 B) | D199 `omarchy-court-1798578199` |
 | Real Chromium court | **PASS 1/0**, Chromium 159 matrix **10/10** (optional browser layer; not built in primary image) | D159 `browser-court-1798510875` |
 | Real GTK3/Qt6 court | **PASS 2/0**, GTK3/Qt6 matrix **10/10** + layer-bar (historical) | D159 `real-apps-court-1798510866` |
 | Seeded faults court | **PASS**, 101 recoveries each for `copy` and `arena` (1.79 s) | D160 `faults-1798511259` |
-| Lab environment check | **PASS** (`memory.max=17179869184`, swap 0) | D197 `doctor-1798574014` |
+| Lab environment check | **PASS** (`memory.max=17179869184`, swap 0) | D199 `doctor-1798577122` |
 
 The two RSS figures are independent no-client ready-state samples under the
 same 6,144 KiB ceiling: `budget` waits 0.1 s after `phase=running` before
 reading `/proc/<pid>/status`, while `footprint` reads immediately after
 `phase=running`; the difference is measurement timing/variance, not a
-regression or a second baseline. D197 changed production compatibility code
-(closed `window.tag` dispatch/reducer, pinned eval-template translation,
-special-workspace `createworkspacev2` ordering) and the table cites its fresh
-budget/footprint, working-day, omarchy-court and test artifacts; the
-100,000-recovery campaign, real-apps and browser courts are cited from
-D163/D160/D159 because these increments did not alter the campaign schedule,
-browser layer or toolkit fixture paths. QEMU TCG guest DRM/seat experiments remain synthetic guest
+regression or a second baseline. D199 changed production compatibility code
+(closed window pop-out pin/geometry/z-order state and closed dispatch/batch
+parsing) and the table cites its fresh budget/footprint, working-day,
+omarchy-court and test artifacts; the 100,000-recovery campaign, real-apps and
+browser courts are cited from D163/D160/D159 because these increments did not
+alter the campaign schedule, browser layer or toolkit fixture paths. QEMU TCG guest DRM/seat experiments remain synthetic guest
 evidence, not physical GPU/DRM/seat/login validation. See
 `docs/architecture-budget.md` for ceilings, historical measurements and
 non-claims; the remaining programme is in `TODO.md`.
@@ -241,6 +247,24 @@ run or test Pikes on the host or on a live desktop session.
   group visuals remain SKIP/unimplemented. See `docs/evidence.md` D198 and
   `docs/contracts.md` §99.
 
+- **D199 bounded pop-out window workflow (fresh lab evidence):** pinned
+  `omarchy-hyprland-window-pop` now executes end-to-end through the private
+  `hyprctl` shim: bounded floating-only authority pin state visible on every
+  workspace above regular layers and undimmed over specials, checked/clamped
+  absolute floating resize/move, usable-area center and `alter_zorder
+  top|bottom`, truthful `window_pin`/Hypr JSON `pinned`, closed adapter
+  pin/geometry/z-order forms and bounded non-JSON `hyprctl --batch` (<=16
+  chunks, one `ok`/bounded error line per command). Real foot proof:
+  `working-day-court-1798577966`/`-1798578295` (25 PASS / 7 SKIP / 6 BLOCKED /
+  0 FAIL across 38; default `2,28,316x210`, explicit `42,62,196x116`, batch
+  `6/6 ok`, pin/tag/floating/JSON truth, workspace-2 visibility/pixels,
+  worker-SIGKILL frame/state recovery, exact unpin restore, lock refusal,
+  bounded malformed batch, `window_pop_legacy_fallback` SKIP).
+  `test-1798578080` 651/0/50, `budget-1798578355` PASS,
+  `footprint-1798578353` `budget_verdict=yes`, all `oom_kill=0`. Stock legacy
+  fallbacks and rule `pin=true` remain SKIP/unimplemented. See
+  `docs/evidence.md` D199 and `docs/contracts.md` §100.
+
 - **Explicit network phases are separate:** `image`, `fetch`, `browser-image`
   and `compat-image` build/fetch pinned artifacts or dependencies and require
   explicit authorization. Normal build, tests, courts and campaigns run
@@ -259,7 +283,12 @@ and `./lab/run help`.
 - No full Hyprland config/window-rule/monitor/multi-output/fractional-scaling/
   IME/Xwayland support. Only a bounded external real-Lua
   adapter and a closed Hyprland IPC/`hyprctl` subset exist, and the Hyprland
-  C++ plugin ABI is permanently excluded. D198 adds bounded stock window
+  C++ plugin ABI is permanently excluded. D199 adds bounded stock pop-out
+  window workflow (floating-only pin visible across workspaces/above regular
+  layers, absolute clamped resize/move/center, floating z-order, truthful
+  JSON pin/geometry and bounded `hyprctl --batch` dispatch; no legacy
+  fallback forms, rule `pin=true`, visual decoration/animations or
+  multi-monitor pinned coordinates). D198 adds bounded stock window
   grouping (one cell per group, active member only visible/focused, bounded
   toggle/cycle/active/move-in/out, closed native tokens, hidden-member and
   worker-recovery/lock invariants; no visual group chrome/titlebar/plugin or
@@ -278,7 +307,7 @@ and `./lab/run help`.
   `class`/`title`/`initial_title`/`tag`) evaluated by the external Lua
   adapter from the pinned config (74 base rule records, 51 unsupported
   properties counted; 200 ms/4-pending fallback; truthful Hypr JSON `tags`
-  and `pinned:false`), proven with real GTK3/foot/worker-SIGKILL
+  and runtime `pinned`), proven with real GTK3/foot/worker-SIGKILL
   oracles. D195 closes `hyprctl dispatch
   o.universal_paste` through the installed closed Lua callback action alias
   (only closed shim `symbol universal_paste <id>`, protocol v4 `hello 4`

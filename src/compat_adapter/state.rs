@@ -44,6 +44,7 @@ pub struct WindowEntry {
     pub title: String,
     pub floating: bool,
     pub fullscreen: bool,
+    pub pinned: bool,
     pub tags: Vec<String>,
 }
 
@@ -394,6 +395,7 @@ pub fn parse_state_response(response: &str) -> Result<Snapshot, String> {
                     title,
                     floating: false,
                     fullscreen: false,
+                    pinned: false,
                     tags: Vec::new(),
                 });
                 pending_meta = Some((fields[0].to_string(), windows.len() - 1));
@@ -453,6 +455,19 @@ pub fn parse_state_response(response: &str) -> Result<Snapshot, String> {
                     }
                 }
                 windows[index].tags = tags;
+            }
+            "window_pin" => {
+                let fields: Vec<&str> = value.split(',').collect();
+                if fields.len() != 2 {
+                    return Err("malformed window_pin".to_string());
+                }
+                let key = validate_key(fields[0])?;
+                let pinned = parse_bool01(fields[1], "window pinned")?;
+                let window = windows
+                    .iter_mut()
+                    .find(|window| window.key == key)
+                    .ok_or_else(|| "window_pin unknown window".to_string())?;
+                window.pinned = pinned;
             }
             "windows_total" => {
                 windows_total = Some(parse_u32_digits(

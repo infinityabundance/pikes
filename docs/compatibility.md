@@ -1024,3 +1024,40 @@ drag/mouse group visuals, multi-monitor/workspace-mode grouping, diagnose
 schema change (`field_count=76`) or differential/physical/full claim. See
 `docs/decisions.md` D198, `docs/evidence.md` D198 and `docs/contracts.md`
 §99.
+
+## D199 bounded pop-out window workflow snapshot
+
+Pinned `bin/omarchy-hyprland-window-pop` now runs end-to-end through the
+private `hyprctl` shim: authority `core/wm.rs` owns bounded floating-only pin
+state (visible on every workspace above regular layers, undimmed over active
+special, preserved across worker SIGKILL/lock), checked/clamped absolute
+floating resize/move (1..=16384, |coord|<=16384) reusing D196 floating rect
+overrides, usable-area center and floating `alter_zorder top|bottom`;
+`session/control.rs` adds closed lock/no-WM/bounds-checked
+`omarchy-pin-window`/`omarchy-float-resize`/`omarchy-float-move`/
+`omarchy-float-center`/`omarchy-alter-zorder`; `omarchy-state` adds
+forward-compatible `window_pin=KEY,0|1` (4-field `window_meta` unchanged)
+and Hypr JSON emits truthful `pinned:true|false`. Adapter `hypr_ipc.rs`
+accepts only closed pin/absolute geometry/center/alter_zorder forms;
+`hyprctl` shim adds bounded non-JSON `--batch` dispatch (<=16 chunks, one
+`ok`/bounded error line per command, structural/mixed/oversized/too-many
+rejected) preserving `-j --batch getoption`; Lua shim unchanged. Real
+pinned-script proof in `working-day-court` `window_pop`
+(`working-day-court-1798577966`/`-1798578295`, **25 PASS / 7 SKIP / 6
+BLOCKED / 0 FAIL across 38**): batch `6/6 ok`, default `2,28,316x210`,
+explicit `42,62,196x116`, pin/tag/floating/JSON truth, workspace-2 visibility
+and exact pixels, worker-SIGKILL frame/state recovery, exact unpin restore,
+lock refusal and bounded malformed batch with honest
+`window_pop_legacy_fallback` SKIP. `test-1798578080` 651/0/50;
+`usability-court-1798578172`/`-1798578182` PASS; `lua-adapter-court-
+1798578193` PASS; `omarchy-court-1798578199` 9/0; `lock-court-1798578292`
+4/0; `wm-court-1798578294` 2/0; `capture-court-1798578295` 1/0;
+`budget-1798578355` PASS (authority 45,668/46,600; adapter Rust
+6,732/6,870; Lua shim 1,269/1,270; deployment 58,812/60,000; Hyprland
+adapter 2,126,000/2,170,000 B unstripped and 557,952/570,000 B stripped;
+documented measured revisions) and `footprint-1798578353`
+`budget_verdict=yes`, all oom_kill=0. No stock legacy fallback dispatch,
+rule `pin=true`, visual decoration/animations, pointer drag/resize,
+multi-monitor pinned coordinates, diagnose schema change (`field_count=76`)
+or differential/physical/full claim. See `docs/decisions.md` D199,
+`docs/evidence.md` D199 and `docs/contracts.md` §100.

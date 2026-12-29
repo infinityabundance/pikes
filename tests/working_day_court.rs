@@ -1818,6 +1818,14 @@ fn state_window_tags(state: &str, key: &str) -> Vec<String> {
     Vec::new()
 }
 
+fn state_window_pin(state: &str, key: &str) -> Option<bool> {
+    state.lines().find_map(|line| {
+        let rest = line.strip_prefix("window_pin=")?;
+        let (entry, flag) = rest.split_once(',')?;
+        (entry == key).then_some(flag == "1")
+    })
+}
+
 fn state_window_meta(state: &str, key: &str) -> Vec<String> {
     let prefix = format!("window_meta={key},");
     for line in state.lines() {
@@ -7600,6 +7608,502 @@ fn run_shell_working_day(lines: &mut Vec<String>, lines_static: &mut Vec<String>
             .to_string(),
     );
 
+    // --- D5e: stock pop-out window workflow (D199) ---
+    let t_pop = Instant::now();
+    let pop_script = scripts_dir.join("omarchy-hyprland-window-pop");
+    assert!(
+        pop_script.is_file(),
+        "pinned Omarchy window-pop script missing: {}",
+        pop_script.display()
+    );
+    focus_app(&sess, "foot");
+    wait_quiet(&sess, "foot focus before window-pop");
+    wait_focus(&sess, &foot_key, "foot keyboard focus before window-pop");
+    let pop_pre_status = wait_quiet(&sess, "pre window-pop baseline");
+    let pop_pre_layout = parse_wm_layout(&pop_pre_status).expect("pre-pop layout");
+    let pop_pre_geom = layout_geom(&pop_pre_layout, &foot_key).expect("pre-pop foot geometry");
+    let pop_base_tags = state_window_tags(&sess.ctl("omarchy-state"), &foot_key);
+    let (_, pop_base_pixels) =
+        wait_stable_pixels(&sess, 1, STEP_BOUND, |_| true, "window-pop baseline pixels");
+    let pop_pixel_at = |pixels: &[u8], x: usize, y: usize| -> [u8; 4] {
+        let i = (y * OUTPUT_WIDTH as usize + x) * 4;
+        [pixels[i], pixels[i + 1], pixels[i + 2], pixels[i + 3]]
+    };
+    let pop_pin_state = |pinned: bool, pop_tagged: bool| -> bool {
+        let state = sess.ctl("omarchy-state");
+        let meta = state_window_meta(&state, &foot_key);
+        let current_tags = state_window_tags(&state, &foot_key);
+        let mut expected_tags = pop_base_tags.clone();
+        if pop_tagged {
+            expected_tags.push("pop".to_string());
+        }
+        state_window_pin(&state, &foot_key) == Some(pinned)
+            && meta.get(1).map(String::as_str) == Some(if pinned { "1" } else { "0" })
+            && meta.get(2).map(String::as_str) == Some("0")
+            && current_tags == expected_tags
+    };
+
+    // Real pinned script default path: float, clamped absolute size, center,
+    // pin, z-order top and +pop tag through one hyprctl --batch call.
+    let pop_reply = run_script_tool(&ctx, &minimize_home, &pop_script, &[], HYPR_SIGNATURE);
+    assert!(
+        pop_reply.success,
+        "pinned window-pop default script failed: stdout={:?} stderr={:?}",
+        bounded(&pop_reply.stdout),
+        bounded(&pop_reply.stderr)
+    );
+    assert!(
+        pop_reply.stderr.is_empty(),
+        "pinned window-pop default stderr: {:?}",
+        bounded(&pop_reply.stderr)
+    );
+    let pop_status = sess.wait_status(
+        |s| {
+            parse_wm_layout(s)
+                .is_ok_and(|layout| layout_geom(&layout, &foot_key) == Some((2, 28, 316, 210)))
+        },
+        T,
+        "window-pop default clamped centered geometry",
+    );
+    assert_eq!(
+        layout_geom(
+            &parse_wm_layout(&pop_status).expect("pop layout"),
+            &foot_key
+        ),
+        Some((2, 28, 316, 210))
+    );
+    wait_until(
+        || pop_pin_state(true, true),
+        T,
+        "window-pop pinned floating pop tag state",
+    )
+    .expect("window-pop pinned floating pop tag state");
+    let pop_active = wait_hypr_request_contains(
+        &hypr_adapter,
+        "j/activewindow",
+        "\"pinned\":true",
+        "activewindow pinned true after pop",
+    );
+    assert!(pop_active.contains("\"floating\":true"));
+    assert!(pop_active.contains("\"pop\""));
+    assert!(pop_active.contains("\"at\":[2,28]"));
+    assert!(pop_active.contains("\"size\":[316,210]"));
+    let (_, pop_pixels) = wait_stable_pixels(
+        &sess,
+        1,
+        STEP_BOUND,
+        |pixels| pop_pixel_at(pixels, 6, 32) != pop_pixel_at(&pop_base_pixels, 6, 32),
+        "window-pop expanded frame pixels",
+    );
+    let pop_interior_pixel = pop_pixel_at(&pop_pixels, 6, 32);
+
+    // Pinned window remains visible over another workspace and its pixels stay.
+    let pop_ws2 = run_ctx_tool(
+        &ctx,
+        &hyprctl,
+        &["dispatch", "hl.dsp.focus({ workspace = \"2\" })"],
+        None,
+        Some(HYPR_SIGNATURE),
+    );
+    assert!(
+        pop_ws2.success && pop_ws2.stderr.is_empty(),
+        "workspace 2 dispatch failed: stdout={:?} stderr={:?}",
+        bounded(&pop_ws2.stdout),
+        bounded(&pop_ws2.stderr)
+    );
+    sess.wait_status(
+        |s| s.get("workspace") == Some(&"2".to_string()),
+        T,
+        "workspace 2 with pinned window",
+    );
+    wait_until(
+        || {
+            parse_wm_layout(&sess.status()).is_ok_and(|layout| {
+                layout.iter().any(|entry| {
+                    entry.key() == foot_key
+                        && entry.workspace == 1
+                        && entry.visible
+                        && (entry.x, entry.y, entry.tile_w, entry.tile_h) == (2, 28, 316, 210)
+                })
+            }) && sess
+                .read_output()
+                .is_some_and(|(_, pixels)| pop_pixel_at(&pixels, 6, 32) == pop_interior_pixel)
+        },
+        T,
+        "pinned window visible with exact pixels on workspace 2",
+    )
+    .expect("pinned window visible with exact pixels on workspace 2");
+    wait_hypr_request_contains(
+        &hypr_adapter,
+        "j/clients",
+        "\"pinned\":true",
+        "clients pinned true across workspace",
+    );
+    let pop_ws1 = run_ctx_tool(
+        &ctx,
+        &hyprctl,
+        &["dispatch", "hl.dsp.focus({ workspace = \"1\" })"],
+        None,
+        Some(HYPR_SIGNATURE),
+    );
+    assert!(
+        pop_ws1.success && pop_ws1.stderr.is_empty(),
+        "workspace 1 dispatch failed: stdout={:?} stderr={:?}",
+        bounded(&pop_ws1.stdout),
+        bounded(&pop_ws1.stderr)
+    );
+    sess.wait_status(
+        |s| s.get("workspace") == Some(&"1".to_string()),
+        T,
+        "workspace 1 restored after pinned visibility",
+    );
+    wait_focus(
+        &sess,
+        &foot_key,
+        "foot focus restored after pinned visibility",
+    );
+
+    // Worker SIGKILL recovery preserves pin, geometry, tag, visibility and frame.
+    let pre_pop_kill = wait_quiet(&sess, "pre worker kill pinned window");
+    let pre_pop_kill_layout = parse_wm_layout(&pre_pop_kill).expect("pre-kill pinned layout");
+    let pre_pop_epoch = sess.epoch();
+    let pre_pop_worker = sess.worker_pid();
+    let (_, pre_pop_kill_pixels) = wait_stable_pixels(
+        &sess,
+        pre_pop_epoch,
+        STEP_BOUND,
+        |_| true,
+        "pre-kill pinned frame",
+    );
+    sess.kill_worker(Signal::KILL);
+    let pop_recovered = sess.wait_status(
+        |s| {
+            s.get("phase").is_some_and(|v| v == "running")
+                && s.get("restoring").is_some_and(|v| v == "0")
+                && s.get("in_flight").is_some_and(|v| v == "0")
+                && s.get("pending_callbacks").is_some_and(|v| v == "0")
+                && s.get("epoch")
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .is_some_and(|v| v > pre_pop_epoch)
+        },
+        STEP_BOUND,
+        "worker recovery with pinned window",
+    );
+    let pop_recovered_worker: u32 = pop_recovered["worker_pid"]
+        .parse()
+        .expect("recovered pinned worker pid");
+    assert_ne!(pop_recovered_worker, pre_pop_worker);
+    assert_eq!(
+        parse_wm_layout(&pop_recovered).expect("recovered pinned layout"),
+        pre_pop_kill_layout
+    );
+    wait_until(
+        || pop_pin_state(true, true),
+        T,
+        "window-pop state preserved across worker kill",
+    )
+    .expect("window-pop state preserved across worker kill");
+    wait_hypr_request_contains(
+        &hypr_adapter,
+        "j/activewindow",
+        "\"pinned\":true",
+        "activewindow pinned after worker recovery",
+    );
+    let (_, recovered_pop_pixels) = wait_stable_pixels(
+        &sess,
+        sess.epoch(),
+        STEP_BOUND,
+        |pixels| pixels == pre_pop_kill_pixels,
+        "recovered pinned frame exact",
+    );
+    assert_eq!(recovered_pop_pixels, pre_pop_kill_pixels);
+
+    // Real script pinned path: unpin, tile, remove tag and restore exact state.
+    let unpop_reply = run_script_tool(&ctx, &minimize_home, &pop_script, &[], HYPR_SIGNATURE);
+    assert!(
+        unpop_reply.success,
+        "pinned window-pop unpop script failed: stdout={:?} stderr={:?}",
+        bounded(&unpop_reply.stdout),
+        bounded(&unpop_reply.stderr)
+    );
+    assert!(unpop_reply.stderr.is_empty());
+    sess.wait_status(
+        |s| {
+            parse_wm_layout(s)
+                .is_ok_and(|layout| layout_geom(&layout, &foot_key) == Some(pop_pre_geom))
+        },
+        T,
+        "window-pop unpop restores tiled geometry",
+    );
+    wait_until(
+        || pop_pin_state(false, false),
+        T,
+        "window-pop unpinned state restored",
+    )
+    .expect("window-pop unpinned state restored");
+    let unpop_active = wait_hypr_request_contains(
+        &hypr_adapter,
+        "j/activewindow",
+        "\"pinned\":false",
+        "activewindow pinned false after unpop",
+    );
+    assert!(!unpop_active.contains("\"pinned\":true"));
+    wait_until(
+        || {
+            sess.read_output()
+                .is_some_and(|(_, pixels)| pixels == pop_base_pixels)
+        },
+        T,
+        "window-pop unpop restores baseline pixels exactly",
+    )
+    .expect("window-pop unpop restores baseline pixels exactly");
+
+    // Real script with explicit width/height/x/y: absolute clamped size, move
+    // and exact content geometry including the pinned 2px border inset.
+    let explicit_reply = run_script_tool(
+        &ctx,
+        &minimize_home,
+        &pop_script,
+        &["200", "120", "40", "60"],
+        HYPR_SIGNATURE,
+    );
+    assert!(
+        explicit_reply.success,
+        "explicit window-pop script failed: stdout={:?} stderr={:?}",
+        bounded(&explicit_reply.stdout),
+        bounded(&explicit_reply.stderr)
+    );
+    assert!(explicit_reply.stderr.is_empty());
+    let explicit_geom = (42, 62, 196, 116);
+    let explicit_status = sess.wait_status(
+        |s| {
+            parse_wm_layout(s)
+                .is_ok_and(|layout| layout_geom(&layout, &foot_key) == Some(explicit_geom))
+        },
+        T,
+        "window-pop explicit geometry",
+    );
+    assert_eq!(
+        layout_geom(
+            &parse_wm_layout(&explicit_status).expect("explicit pop layout"),
+            &foot_key
+        ),
+        Some(explicit_geom)
+    );
+    wait_until(
+        || pop_pin_state(true, true),
+        T,
+        "explicit window-pop pinned state",
+    )
+    .expect("explicit window-pop pinned state");
+    let explicit_active = wait_hypr_request_contains(
+        &hypr_adapter,
+        "j/activewindow",
+        "\"pinned\":true",
+        "activewindow pinned true after explicit pop",
+    );
+    assert!(explicit_active.contains("\"at\":[42,62]"));
+    assert!(explicit_active.contains("\"size\":[196,116]"));
+    assert!(explicit_active.contains("\"pop\""));
+
+    // Lock rejects pin/geometry/zorder/batch with no mutation and exact restore.
+    let pop_window_state = |state: &str| -> String {
+        state
+            .lines()
+            .filter_map(|line| {
+                if line.starts_with("window=") && line.contains(&foot_key) {
+                    let fields: Vec<&str> = line.split(',').collect();
+                    return Some(fields.into_iter().take(6).collect::<Vec<_>>().join(","));
+                }
+                ((line.starts_with("window_meta=") && line.contains(&foot_key))
+                    || (line.starts_with("window_tags=") && line.contains(&foot_key))
+                    || (line.starts_with("window_pin=") && line.contains(&foot_key)))
+                .then_some(line.to_string())
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let lock_window_state = pop_window_state(&sess.ctl("omarchy-state"));
+    let lock_layout_geom = layout_geom(
+        &parse_wm_layout(&sess.status()).expect("pre-pop-lock layout"),
+        &foot_key,
+    );
+    assert_eq!(lock_layout_geom, Some(explicit_geom));
+    let (_, lock_pixels) =
+        wait_stable_pixels(&sess, 1, STEP_BOUND, |_| true, "pre-pop-lock pixels");
+    let mut pop_lock =
+        LockFixtureClient::connect(&sess.lock_socket_path, true).expect("lock fixture window-pop");
+    pop_lock
+        .lock_and_commit(LOCK_COL, 320, 240, T)
+        .expect("lock and commit window-pop");
+    pop_lock.wait_locked(T).expect("locked window-pop event");
+    sess.wait_status(
+        |s| {
+            s.get("lock_phase").is_some_and(|v| v == "locked")
+                && s.get("locked").is_some_and(|v| v == "1")
+        },
+        T,
+        "locked for window-pop script",
+    );
+    thread::sleep(Duration::from_millis(80));
+    let locked_pop = run_script_tool(&ctx, &minimize_home, &pop_script, &[], HYPR_SIGNATURE);
+    // Under lock `activewindow -j` reports no focused window, so the stock
+    // script exits cleanly without dispatching; direct locked batch below
+    // proves the authority rejects every command.
+    assert!(
+        locked_pop.stdout.is_empty() && locked_pop.stderr.is_empty(),
+        "locked window-pop script output: stdout={:?} stderr={:?}",
+        bounded(&locked_pop.stdout),
+        bounded(&locked_pop.stderr)
+    );
+    let locked_batch = format!(
+        "dispatch hl.dsp.window.pin({{ window = \"address:{foot_addr}\" }}) ; \
+         dispatch hl.dsp.window.resize({{ window = \"address:{foot_addr}\", x = 100, y = 80 }}) ; \
+         dispatch hl.dsp.window.move({{ window = \"address:{foot_addr}\", x = 10, y = 10 }}) ; \
+         dispatch hl.dsp.window.alter_zorder({{ window = \"address:{foot_addr}\", mode = \"bottom\" }})"
+    );
+    let locked_batch_reply = run_ctx_tool(
+        &ctx,
+        &hyprctl,
+        &["--batch", &locked_batch],
+        None,
+        Some(HYPR_SIGNATURE),
+    );
+    assert!(
+        locked_batch_reply.success && locked_batch_reply.stderr.is_empty(),
+        "locked batch shim invocation: stdout={:?} stderr={:?}",
+        bounded(&locked_batch_reply.stdout),
+        bounded(&locked_batch_reply.stderr)
+    );
+    let locked_lines: Vec<&str> = locked_batch_reply.stdout.lines().collect();
+    assert_eq!(locked_lines.len(), 4, "locked batch line count");
+    assert!(locked_lines.iter().all(|line| *line == "err locked"));
+    thread::sleep(Duration::from_millis(80));
+    assert_eq!(
+        pop_window_state(&sess.ctl("omarchy-state")),
+        lock_window_state
+    );
+    assert_eq!(
+        parse_wm_layout(&sess.status())
+            .expect("locked pop layout")
+            .iter()
+            .find(|entry| entry.key() == foot_key)
+            .map(|entry| (entry.x, entry.y, entry.tile_w, entry.tile_h)),
+        Some(explicit_geom)
+    );
+    pop_lock.unlock_and_destroy().expect("unlock window-pop");
+    sess.wait_status(
+        |s| s.get("lock_phase").is_some_and(|v| v == "unlocked"),
+        T,
+        "unlocked after window-pop lock test",
+    );
+    wait_focus(&sess, &foot_key, "foot focus after window-pop unlock");
+    wait_quiet(&sess, "after window-pop lock test");
+    assert_eq!(
+        pop_window_state(&sess.ctl("omarchy-state")),
+        lock_window_state
+    );
+    wait_until(
+        || {
+            sess.read_output()
+                .is_some_and(|(_, pixels)| pixels == lock_pixels)
+        },
+        T,
+        "window-pop lock restores exact frame",
+    )
+    .expect("window-pop lock restores exact frame");
+
+    // Malformed/oversized/too-many batch chunks reject safely, no mutation.
+    let mut many = Vec::new();
+    for _ in 0..=16 {
+        many.push(format!(
+            "dispatch hl.dsp.window.pin({{ window = \"address:{foot_addr}\" }})"
+        ));
+    }
+    let many = many.join(" ; ");
+    let oversized = format!("dispatch {}", "a".repeat(3000));
+    for spec in [
+        many.as_str(),
+        "getoption decoration:rounding",
+        "dispatch hl.dsp.window.pin({ window = \"address:deadbeef\" }) ;",
+        oversized.as_str(),
+    ] {
+        let reply = run_ctx_tool(
+            &ctx,
+            &hyprctl,
+            &["--batch", spec],
+            None,
+            Some(HYPR_SIGNATURE),
+        );
+        assert!(!reply.success, "malformed batch {spec:?} succeeded");
+        assert!(reply.stdout.is_empty(), "malformed batch wrote stdout");
+        assert!(
+            reply.stderr.starts_with("pikes-compat-hypr: ")
+                && reply.stderr.len() <= 300
+                && reply.stderr.ends_with('\n'),
+            "malformed batch stderr not bounded: {:?}",
+            bounded(&reply.stderr)
+        );
+    }
+    assert_eq!(
+        pop_window_state(&sess.ctl("omarchy-state")),
+        lock_window_state
+    );
+    assert_eq!(
+        layout_geom(
+            &parse_wm_layout(&sess.status()).expect("post-malformed pop layout"),
+            &foot_key
+        ),
+        Some(explicit_geom)
+    );
+
+    // Final pinned-path unpop returns the window to the original tiled scene.
+    let final_unpop = run_script_tool(&ctx, &minimize_home, &pop_script, &[], HYPR_SIGNATURE);
+    assert!(
+        final_unpop.success,
+        "final window-pop unpop failed: stdout={:?} stderr={:?}",
+        bounded(&final_unpop.stdout),
+        bounded(&final_unpop.stderr)
+    );
+    assert!(final_unpop.stderr.is_empty());
+    sess.wait_status(
+        |s| {
+            parse_wm_layout(s)
+                .is_ok_and(|layout| layout_geom(&layout, &foot_key) == Some(pop_pre_geom))
+        },
+        T,
+        "final unpop restores exact tiled geometry",
+    );
+    wait_until(
+        || pop_pin_state(false, false),
+        T,
+        "final unpop clears pin and pop tag",
+    )
+    .expect("final unpop clears pin and pop tag");
+    wait_until(
+        || {
+            sess.read_output()
+                .is_some_and(|(_, pixels)| pixels == pop_base_pixels)
+        },
+        T,
+        "final unpop restores baseline pixels exactly",
+    )
+    .expect("final unpop restores baseline pixels exactly");
+    assert!(lua.alive(), "Lua adapter exited during window-pop");
+    assert!(
+        hypr_adapter.alive(),
+        "Hyprland adapter exited during window-pop"
+    );
+    shell.assert_alive("window-pop");
+    lines.push(format!(
+        "scenario=window_pop result=PASS claim=pikes_only script=omarchy-hyprland-window-pop shim=private_path_hyprctl batch=6/6 default_clamped_centered=2,28,316x210 explicit=42,62,196x116 pin_truth=true tags=pop visible_across_workspace=true zorder=top worker_kill_preserved=true worker_pid_changed=true frame_exact=true unpop_restored=true lock_refused=true malformed_bounded=true ms={}",
+        t_pop.elapsed().as_millis()
+    ));
+    lines.push(
+        "scenario=window_pop_legacy_fallback result=SKIP reason=stock script legacy pin/togglefloating/resizeactive/moveactive/centerwindow/alterzorder/tagwindow fallbacks only run after primary hyprctl --batch failure and are not accepted by the closed shim; primary hl.dsp batch path is proven and locked/malformed failures are closed claim=pikes_only"
+            .to_string(),
+    );
+
     // --- D6: Lua adapter real reload + last-known-good ---
     let t_reload = Instant::now();
     let config_backup = fs::read(&lua_fx.config).expect("read pinned config copy");
@@ -7913,7 +8417,7 @@ fn omarchy_working_day_court_summary() {
         summary.push('\n');
     }
     write_text_artifact(&summary);
-    assert_eq!(pass, 24, "expected 24 PASS scenarios, got {pass}");
+    assert_eq!(pass, 25, "expected 25 PASS scenarios, got {pass}");
     assert!(skip >= 4, "expected honest SKIP lines");
     assert!(blocked >= 5, "expected honest BLOCKED lines");
     assert!(

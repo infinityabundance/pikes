@@ -3399,5 +3399,58 @@ D56/D58/D59/D61/D62/D63/D64/D65/D66/D67/D68/D73/D82/D83/D84/D85/D86/D87/D88/D89/
   36; `omarchy-court-1798576969` 9/0; `lock-court-1798577062` 4/0;
   `wm-court-1798577063` 2/0; `capture-court-1798577064` 1/0;
   `test-1798576715` 647/0/50; `budget-1798576775` PASS; footprint-
-  1798576786 `budget_verdict=yes`. See `docs/decisions.md` D198,
+  `footprint-1798576786` `budget_verdict=yes`. See `docs/decisions.md` D198,
   `docs/evidence.md` D198 and `docs/contracts.md` §99.
+
+## D199 measured addition — stock pop-out window workflow
+
+- **Measured delta (D198 baseline -> D199; `budget-1798578355` PASS,
+  `footprint-1798578353` `budget_verdict=yes`, `doctor-1798577122` PASS,
+  `fmt-fix-1798578325`/`fmt-1798578328`/`clippy-1798578331` PASS,
+  `test-1798578080` 651/0/50):** authority production **45,296 -> 45,668 /
+  46,600 SLOC** (+372; 49 files; `src/core/wm.rs` 2,698 -> 2,872,
+  `session/control.rs`, `session/status.rs`; `src/session/mod.rs` raw
+  **6,748/6,830** unchanged); adapter Rust **6,536 -> 6,732 / 6,870 SLOC**
+  (+196; `hypr_ipc.rs` 1,232, `pikes-compat-hypr.rs` 835, `state.rs` 546,
+  `hyprctl.rs` 369); Lua shim **1,269/1,270 lines** unchanged (one file);
+  renderer **1,979/1,980**, nested presenter **1,268/1,300** unchanged;
+  client presentation **3,165/3,300** unchanged; deployment **58,244 ->
+  58,812 / 60,000 SLOC** (+568). Authority unstripped **37,140,064 ->
+  37,183,872 / 37,300,000 B** (+43,808 B) and stripped **4,355,504 ->
+  4,364,672 / 4,420,000 B** (+9,168 B); deployment stripped **5,718,480 ->
+  5,735,544 / 5,820,000 B** (+17,064 B); Lua adapter **3,352,984 ->
+  3,358,272 / 3,420,000 B** unstripped (+5,288 B) and **812,728 ->
+  812,920 / 1,048,576 B** stripped (+192 B); Hyprland adapter **2,087,720 ->
+  2,126,000 / 2,170,000 B** unstripped (+38,280 B) and **550,248 ->
+  557,952 / 570,000 B** stripped (+7,704 B). Deps 64 normal/70 all/125 lock;
+  ready RSS **5,008/6,144 KiB** (budget) and baseline **4,860/6,144 KiB**
+  (footprint); idle CPU 0 ns / 0 ctx; `memory.swap.max=0`, `oom_kill=0`;
+  diagnose schema unchanged (`field_count=76`, prod diagnose bytes 1815).
+- **Documented deliberate measured revisions.**
+  `SOURCE_TOTAL_SLOC_BUDGET` 45,700 -> 46,600 (932 headroom ~2.0%),
+  `ADAPTER_RUST_SLOC_BUDGET` 6,560 -> 6,870 (138 headroom ~2.0%),
+  `DEPLOYMENT_SLOC_BUDGET` 58,900 -> 60,000 (1,188 headroom ~2.0%) for the
+  required authority pin/geometry/z-order state, closed adapter dispatch
+  forms and bounded hyprctl batch parser; Hyprland adapter binary ceilings
+  `HYPR_ADAPTER_BINARY_UNSTRIPPED_BYTES_BUDGET` 2,130,000 -> 2,170,000
+  (44,000 B ~2.1% headroom) and
+  `HYPR_ADAPTER_BINARY_STRIPPED_BYTES_BUDGET` 562,000 -> 570,000 (12,048 B
+  ~2.1% headroom) because the new closed dispatch production code left
+  4,000/4,048 B tight headroom. No code was moved out of a measured
+  boundary/excluded, the Lua shim was not split or changed, and no code was
+  minified.
+- **Rationale and bounds.** D199 requires bounded authority pin/visibility/
+  stacking, absolute checked/clamped floating size/move/center, floating
+  z-order and closed batch dispatch for the pinned `omarchy-hyprland-window-pop`
+  consumer; no new daemon/protocol/crate, rule-pin approximation or visual
+  effect was added.
+- **Fresh validation:** `doctor-1798577122` PASS; `fmt-fix-1798578325`,
+  `fmt-1798578328`, `clippy-1798578331` PASS;
+  `usability-court-1798578172`/`-1798578182` PASS;
+  `working-day-court-1798577966`/`-1798578295` PASS 25/7/6/0 across 38;
+  `lua-adapter-court-1798578193` PASS; `omarchy-court-1798578199` 9/0;
+  `lock-court-1798578292` 4/0; `wm-court-1798578294` 2/0;
+  `capture-court-1798578295` 1/0; `test-1798578080` 651/0/50;
+  `budget-1798578355` PASS; `footprint-1798578353` `budget_verdict=yes`.
+  See `docs/decisions.md` D199, `docs/evidence.md` D199 and
+  `docs/contracts.md` §100.

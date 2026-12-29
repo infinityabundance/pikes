@@ -1549,3 +1549,40 @@ values must be `verified:<outcome>[:<mechanism>]` in the differential gate.
   differential/physical/full certification; no diagnose schema change
   (`field_count=76`). See `docs/decisions.md` D198, `docs/evidence.md` D198
   and `docs/contracts.md` §99.
+- **D199 follow-up — bounded stock pop-out window workflow:** pinned
+  `bin/omarchy-hyprland-window-pop` reads `activewindow -j` `.pinned`/
+  `.address` and drives one `hyprctl --batch` of closed
+  `hl.dsp.window.float/ resize(absolute)/center|move(absolute)/pin/
+  alter_zorder(top)/tag(+pop)` commands. Authority `core/wm.rs` now owns
+  bounded floating-only pin state (visible on every workspace above
+  tiled/floating/fullscreen, undimmed over special, preserved across
+  worker recovery/lock), checked/clamped absolute floating size/move/center
+  reusing D196 rect overrides, and floating `alter_zorder top|bottom`;
+  `session/control.rs`
+  exposes closed lock/no-WM/bounds-checked `omarchy-pin-window`,
+  `omarchy-float-resize`, `omarchy-float-move`, `omarchy-float-center`,
+  `omarchy-alter-zorder`; `omarchy-state` adds forward-compatible
+  `window_pin=KEY,0|1` (4-field `window_meta` unchanged) and Hypr JSON
+  emits truthful `pinned:true|false`. `hypr_ipc.rs` accepts only closed
+  pin/absolute geometry/center/alter_zorder forms; `hyprctl` shim adds
+  bounded non-JSON `--batch` dispatch (<=16 chunks, one `ok`/bounded error
+  line per command, structural/mixed/oversized/too-many rejected) while
+  preserving `-j --batch getoption`. Real proof: `working-day-court`
+  `window_pop` PASS via real pinned script/private shim/real foot
+  (`working-day-court-1798577966`/`-1798578295`, **25 PASS / 7 SKIP / 6
+  BLOCKED / 0 FAIL across 38**; default `2,28,316x210`, explicit
+  `42,62,196x116`, batch `6/6 ok`, exact unpop geometry/pixels, workspace
+  visibility, worker SIGKILL, lock/malformed bounded), real SHM integration
+  `hypr_ipc_window_pop_pin_geometry_zorder_and_batch`, pure WM and adapter
+  unit tests. `test-1798578080` 651/0/50, `lua-adapter-court-1798578193`
+  PASS, `omarchy-court-1798578199` 9/0, `lock-court-1798578292` 4/0,
+  `wm-court-1798578294` 2/0, `capture-court-1798578295` 1/0,
+  `budget-1798578355` PASS (authority 45,668/46,600; adapter Rust
+  6,732/6,870; Lua shim 1,269/1,270; deployment 58,812/60,000; documented
+  measured SLOC/Hypr binary revisions), `footprint-1798578353`
+  `budget_verdict=yes`, all oom_kill=0. Explicit non-claims: stock legacy
+  fallback dispatch forms, rule `pin=true` effects, visual decoration/
+  animations, pointer drag/resize, multi-monitor pinned coordinates,
+  arbitrary eval/dispatch, diagnose schema change (`field_count=76`),
+  differential/physical/full certification. See `docs/decisions.md` D199,
+  `docs/evidence.md` D199 and `docs/contracts.md` §100.

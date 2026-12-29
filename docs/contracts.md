@@ -12226,3 +12226,75 @@ accelerated paths.
   fail, inactive members compose or receive input, group state does not
   survive worker SIGKILL/lock, or pinned real-client geometry/pixel/focus
   oracles diverge.
+
+## 100. Stock pop-out window workflow: pin, absolute floating geometry and bounded dispatch batch (D199)
+
+- **Consumer contract (`bin/omarchy-hyprland-window-pop`).** The pinned
+  script reads `hyprctl activewindow -j` `.pinned`/`.address`; its primary
+  path sends one `hyprctl --batch` request containing closed
+  `hl.dsp.window.float({ action = "toggle" })`,
+  `hl.dsp.window.resize({ x = width, y = height })` (absolute size),
+  `hl.dsp.window.center({ window = ... })` or `hl.dsp.window.move({ x, y })`
+  (absolute position), `hl.dsp.window.pin({ window = ... })`,
+  `hl.dsp.window.alter_zorder({ mode = "top" })` and
+  `hl.dsp.window.tag({ tag = "+pop" })`. Success is one `ok` output line per
+  command (total==count and ok==count); partial/zero ok is failure. The
+  pinned path un-pins via `pin`, float toggle and `tag = "-pop"`.
+- **Authority pin/geometry/z-order model (`src/core/wm.rs`).** `WindowMeta`
+  owns a bounded `pinned` flag requiring a floating non-fullscreen window;
+  pinning tiled/fullscreen is rejected with no mutation and toggling float
+  off clears pin. Pinned windows remain visible on every workspace on the
+  single output and compose above regular layers
+  (tiled < floating < fullscreen < pinned), are undimmed by an active special
+  overlay, remain in their home workspace order/focus membership and survive
+  clone/worker recovery, `layout_equal` and lock isolation. Absolute floating
+  geometry reuses the D196 `float_size`/`float_move`/`float_center` override:
+  resize takes checked width/height 1..=16384 clamped to the usable area;
+  move takes checked |x|,|y|<=16384 as absolute output coordinates clamped
+  inside the usable area; center clears move and centers within the usable
+  area; only floating non-fullscreen targets are accepted. `alter_zorder
+  top|bottom` reorders a floating non-fullscreen window deterministically in
+  its workspace stacking order (pinned stays in the pinned tier). Existing
+  border inset/layout geometry is unchanged.
+- **Closed control commands.** No-WM/locked state returns `err wm disabled`/
+  `err locked`; unknown/malformed targets, invalid bounds, invalid pin action
+  or z-order mode and tiled/fullscreen targets return bounded `err ...` lines
+  with no mutation. Accepted commands are exactly
+  `omarchy-pin-window WINDOW_ID [toggle|on|off]`,
+  `omarchy-float-resize WINDOW_ID WIDTH HEIGHT`,
+  `omarchy-float-move WINDOW_ID X Y`,
+  `omarchy-float-center WINDOW_ID` and
+  `omarchy-alter-zorder WINDOW_ID top|bottom`, routed through the shared
+  `WmCommand` reducer. `omarchy-state` adds forward-compatible
+  `window_pin=KEY,0|1` after the unchanged 4-field `window_meta`/optional
+  `window_tags`; Hyprland `clients`/`activewindow` JSON reports truthful
+  `pinned:true|false`.
+- **Adapter/batch closure.** `hypr_ipc.rs` accepts only closed
+  `hl.dsp.window.pin({ window?, action="toggle"|"on"|"off" })`,
+  absolute `resize({ window?, x, y })`, absolute `move({ window?, x, y })`,
+  `center({ window? })` and `alter_zorder({ window?, mode="top"|"bottom" })`
+  (window optional -> focused snapshot window; malformed/extra fields,
+  non-positive/oversized sizes, out-of-range coordinates and unknown
+  windows rejected). `hyprctl` multi-call shim adds non-JSON
+  `--batch "dispatch EXPR ; ..."` for at most 16 bounded chunks (each
+  expression parsed by the same closed dispatch parser), emitting one
+  `ok`/bounded error line per command, while preserving `-j --batch
+  getoption` blank-line JSON output; structural/mixed/oversized/too-many
+  chunks fail nonzero with empty stdout. Stock legacy fallback dispatch
+  forms are not accepted by the closed shim (SKIP); rule `pin = true`
+  remains counted unsupported in the D196 policy slice; the Lua shim line
+  count is unchanged.
+- **Evidence.** `working-day-court` real pinned script scenario `window_pop`
+  (`working-day-court-1798577966`/`-1798578295`, 25/7/6/0 across 38) proves
+  batch `6/6 ok`, default `2,28,316x210`, explicit `42,62,196x116`, pin/tag/
+  floating/JSON truth, visible exact pixels on workspace 2, worker-SIGKILL
+  frame/state preservation, unpin exact tiled/pixel restore, lock refusal
+  and bounded malformed batch; `tests/hypr_ipc_adapter.rs` adds real SHM +
+  shim coverage; pure WM/adapter unit tests cover bounds, visibility,
+  stacking, z-order and batch parsing. `test-1798578080` 651/0/50;
+  `budget-1798578355` PASS and `footprint-1798578353`
+  `budget_verdict=yes`, all oom_kill=0, `memory.max=17179869184`. Explicit
+  non-claims: legacy fallback forms, rule pin effects, visual animations/
+  borders/shadows, pointer drag/resize, multi-monitor pinned coordinates,
+  arbitrary eval/dispatch, diagnose schema change (`field_count=76`),
+  differential/physical/full certification.

@@ -19,6 +19,9 @@
 //! * `-j getoption NAME` for the closed Pikes policy option set below.
 //! * `-j --batch "getoption A ; getoption B ; ..."` for semicolon-separated
 //!   `getoption NAME` commands only (blank-line separated JSON chunks).
+//! * `--batch "dispatch EXPR ; dispatch EXPR ..."` for up to 16 bounded
+//!   semicolon-separated closed dispatch requests (one `ok`/error line per
+//!   command, matching the stock window-pop script's batch contract).
 //! * `-j devices` synthetic single fixed static-US keyboard seat (stub-backed;
 //!   Pikes has no physical devices or layout switching).
 //! * `eval <template>` accepts only the exact normalized pinned
@@ -42,6 +45,7 @@ pub const MAX_ARGS: usize = 16;
 pub const MAX_ARG_BYTES: usize = 2048;
 pub const MAX_TOTAL_ARG_BYTES: usize = 4096;
 pub const MAX_BATCH_OPTIONS: usize = 8;
+pub const MAX_BATCH_DISPATCH: usize = 16;
 pub const MAX_RESPONSE_BYTES: usize = 64 * 1024;
 pub const MAX_ERROR_BYTES: usize = 240;
 
@@ -155,6 +159,7 @@ pub enum Command {
     Dispatch(String),
     GetOption(OptionName),
     Batch(Vec<OptionName>),
+    BatchDispatch(Vec<String>),
     Devices,
 }
 
@@ -182,6 +187,34 @@ fn parse_batch(spec: &str) -> Result<Vec<OptionName>, ShmError> {
         return Err(ShmError::InvalidBatch);
     }
     Ok(options)
+}
+
+fn parse_batch_dispatch(spec: &str) -> Result<Vec<String>, ShmError> {
+    let mut expressions = Vec::new();
+    for raw in spec.split(';') {
+        let chunk = raw.trim_matches(' ');
+        if chunk.is_empty() {
+            return Err(ShmError::InvalidBatch);
+        }
+        let expression = chunk
+            .strip_prefix("dispatch ")
+            .ok_or(ShmError::InvalidBatch)?
+            .trim_matches(' ');
+        if expression.is_empty() {
+            return Err(ShmError::InvalidBatch);
+        }
+        if expression.len() > MAX_ARG_BYTES {
+            return Err(ShmError::ArgTooLong);
+        }
+        if expressions.len() >= MAX_BATCH_DISPATCH {
+            return Err(ShmError::BatchTooLarge);
+        }
+        expressions.push(expression.to_string());
+    }
+    if expressions.is_empty() {
+        return Err(ShmError::InvalidBatch);
+    }
+    Ok(expressions)
 }
 
 /// Closed pinned `omarchy-hyprland-window-minimize` focus-without-warp
@@ -281,13 +314,14 @@ pub fn parse_args(args: &[String]) -> Result<Command, ShmError> {
             Ok(Command::GetOption(option))
         }
         "--batch" => {
-            if !json {
-                return Err(ShmError::MissingJson);
-            }
             if words.len() != 2 {
                 return Err(ShmError::Usage);
             }
-            Ok(Command::Batch(parse_batch(words[1])?))
+            if json {
+                Ok(Command::Batch(parse_batch(words[1])?))
+            } else {
+                Ok(Command::BatchDispatch(parse_batch_dispatch(words[1])?))
+            }
         }
         "devices" => {
             if !json {
@@ -645,6 +679,51 @@ mod tests {
         assert_eq!(
             parse_args(&args(&["-j", "getoption", "decoration:rounding", "extra"])),
             Err(ShmError::Usage)
+        );
+    }
+
+    #[test]
+    fn parses_bounded_dispatch_batch_without_json_and_rejects_all_else() {
+        let spec = "dispatch hl.dsp.window.float({ window = \"address:0x1a\", action = \"toggle\" }) ; dispatch hl.dsp.window.resize({ window = \"address:0x1a\", x = 1300, y = 900 }) ; dispatch hl.dsp.window.center({ window = \"address:0x1a\" })";
+        let parsed = parse_args(&args(&["--batch", spec])).expect("dispatch batch parse");
+        assert_eq!(
+            parsed,
+            Command::BatchDispatch(vec![
+                "hl.dsp.window.float({ window = \"address:0x1a\", action = \"toggle\" })"
+                    .to_string(),
+                "hl.dsp.window.resize({ window = \"address:0x1a\", x = 1300, y = 900 })"
+                    .to_string(),
+                "hl.dsp.window.center({ window = \"address:0x1a\" })".to_string(),
+            ])
+        );
+        for raw in [
+            vec!["--batch"],
+            vec!["--batch", ""],
+            vec!["--batch", "dispatch "],
+            vec!["--batch", "dispatch hl.dsp.focus({ workspace = \"1\" }) ;"],
+            vec!["--batch", "getoption decoration:rounding"],
+            vec![
+                "-j",
+                "--batch",
+                "dispatch hl.dsp.focus({ workspace = \"1\" })",
+            ],
+            vec![
+                "--batch",
+                "dispatch hl.dsp.focus({ workspace = \"1\" }) ; getoption decoration:rounding",
+            ],
+        ] {
+            assert!(
+                parse_args(&args(&raw)).is_err(),
+                "must reject dispatch batch {raw:?}"
+            );
+        }
+        let many = (0..=MAX_BATCH_DISPATCH)
+            .map(|_| "dispatch hl.dsp.focus({ workspace = \"1\" })")
+            .collect::<Vec<_>>()
+            .join(" ; ");
+        assert_eq!(
+            parse_args(&args(&["--batch", many.as_str()])),
+            Err(ShmError::BatchTooLarge)
         );
     }
 

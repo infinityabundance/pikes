@@ -15127,3 +15127,106 @@ integration or model is implemented.
   collapse/lock/worker-recovery or special-workspace invariants diverge from
   the real-client geometry/pixel/focus oracles; or unrendered group visuals
   are claimed without separate evidence.
+
+## D199 — Stock Omarchy pop-out window workflow (pin, floating geometry, z-order, bounded batch)
+
+- **Observed pinned consumer evidence.** Pinned Omarchy v4.6.3
+  (`470ba00c2fc246eaa5903863d9a81c48225687e1`)
+  `bin/omarchy-hyprland-window-pop` (85 lines) reads
+  `hyprctl activewindow -j` `.pinned`/`.address`; builds a single
+  `hyprctl --batch` request from `hl.dsp.window.float({action="toggle"})`,
+  `resize({x=width,y=height})` absolute size, `center({window})` or
+  `move({x,y})` absolute, `pin({window})`, `alter_zorder({mode="top"})`
+  and `tag({tag="+pop"})`; treats one `ok` line per command (total==count and
+  ok==count) as success, partial/zero ok as failure; and uses the pinned
+  path `pin`, float toggle, `tag="-pop"` to return to tiled geometry.
+  `default/hypr/workspace-modes.lua:209-214` defines a pinned window as kept
+  above everything (tiling it also unpins it); `default/hypr/pop.lua` keys
+  popped behaviour on the `pop` tag; pinned `apps/pip.lua`/
+  `webcam-overlay.lua` also request `pin = true` (rule pin remains counted
+  unsupported in the D196 policy slice).
+- **Bounded pure WM model (`src/core/wm.rs`).** `WindowMeta` gains a bounded
+  `pinned` flag. Pin requires a floating, non-fullscreen window; pinning
+  tiled/fullscreen targets is rejected explicitly with no mutation, toggling
+  float off clears pin, and `layout_equal`/clone recovery preserve pin,
+  geometry and z-order. Pinned floating windows remain visible on every
+  workspace on the single output and compose above regular layers
+  (tiled < floating < fullscreen < pinned), are not dimmed by an active
+  special overlay, are included in `is_visible`/`visible_with_dim`/
+  `displayed_windows` truth and input/configure sync, and retain their home
+  workspace/focus/order membership. Absolute floating geometry reuses the
+  D196 `float_size`/`float_move`/`float_center` override: resize width/height
+  is checked 1..=16384 and clamped to the usable area, move x/y is
+  checked |coord|<=16384 and clamped inside the usable area (absolute output
+  coordinates), center clears move and centers within the usable area;
+  only floating non-fullscreen targets are accepted and existing border
+  inset/layout computation is unchanged. `alter_zorder top|bottom` reorders
+  a floating non-fullscreen window deterministically within its workspace
+  order (pinned stays in the pinned tier) and bumps layout state. Control
+  commands `omarchy-pin-window`, `omarchy-float-resize`, `omarchy-float-move`,
+  `omarchy-float-center` and `omarchy-alter-zorder` validate lock/no-WM,
+  window lookup, bounds and floating/fullscreen preconditions before dispatch
+  through the shared `WmCommand` reducer; no mutation occurs on rejection.
+  `omarchy-state` adds forward-compatible `window_pin=KEY,0|1` after the
+  unchanged 4-field `window_meta`/optional `window_tags`; Hyprland
+  `clients`/`activewindow` JSON emits truthful `pinned:true|false`.
+- **Closed adapter/batch vocabulary.** `hypr_ipc.rs` adds closed
+  `hl.dsp.window.pin({window?, action="toggle"|"on"|"off"})`,
+  absolute `resize({window?, x, y})`, absolute `move({window?, x, y})`,
+  `center({window?})` and `alter_zorder({window?, mode="top"|"bottom"})`,
+  emitting only the closed authority lines above; malformed/extra fields,
+  non-positive/oversized sizes, out-of-range coordinates, invalid modes and
+  unknown windows fail closed. `hyprctl` shim extends `--batch` to up to 16
+  bounded ``dispatch <closed expr>`` chunks separated by `;` (no `-j`
+  required), preserving `-j --batch getoption` blank-line JSON behavior;
+  it emits one `ok`/bounded error line per command and exits 0 so the stock
+  script's total/ok classification works, while structural, mixed,
+  oversized or too-many chunks fail nonzero with empty stdout. Legacy stock
+  fallbacks (`pin`, `togglefloating`, `resizeactive exact`, `moveactive`,
+  `centerwindow`, `alterzorder top`, `tagwindow ±pop`) are not accepted by
+  the closed shim and are recorded as SKIP; rule `pin = true` remains counted
+  unsupported in the D196 policy slice. No Lua shim line changed (1,269).
+- **Real-client/session evidence.** `tests/hypr_ipc_adapter.rs` adds a real
+  SHM + real `pikes-compat-hypr` shim test proving pin-on-tiled rejection
+  with no mutation, the six-command `--batch` `ok` contract, clamped/centered
+  and explicit absolute geometry, state/JSON pin/tag truth, pinned visibility
+  on another workspace, lock batch per-command `err locked` with unchanged
+  window state/layout, unpop restore and malformed/oversized/too-many batch
+  rejection. `tests/working_day_court.rs` adds the real pinned
+  `omarchy-hyprland-window-pop` script through the private `hyprctl` shim
+  with a real foot window: default `1300x900` clamps/centers to exact usable
+  content `2,28,316x210` (bar usable `0,26,320,214`, border 2), explicit
+  `200 120 40 60` gives `42,62,196x116`; pin/tag/floating state and JSON
+  truth, visible+exact pixels across workspace 2, worker-SIGKILL pid/frame/
+  state recovery, pinned-path unpin returning to exact original tiled
+  geometry/pixels, lock refusal with exact frame/state restore, malformed
+  batch bounding and `window_pop_legacy_fallback` SKIP. Pure
+  `core/wm.rs` tests cover pin visibility/stacking across workspaces/special
+  dim, absolute geometry clamp/center/move, z-order and recovery/layout
+  equality; adapter unit tests cover all new forms and dispatch batch
+  parsing/bounds.
+- **Evidence and non-claims.** `doctor-1798577122` PASS
+  (`memory.max=17179869184`, swap 0); `fmt-fix-1798578325`/
+  `fmt-1798578328`/`clippy-1798578331` PASS;
+  `working-day-court-1798577966`/`-1798578295` PASS **25 PASS / 7 SKIP /
+  6 BLOCKED / 0 FAIL across 38 scenarios**; `usability-court-1798578172`/
+  `-1798578182` PASS; `lua-adapter-court-1798578193` PASS;
+  `omarchy-court-1798578199` PASS 9/0; `lock-court-1798578292` PASS 4/0;
+  `wm-court-1798578294` PASS 2/0; `capture-court-1798578295` PASS 1/0;
+  `test-1798578080` **651 passed / 0 failed / 50 ignored**;
+  `budget-1798578355` PASS (authority 45,668/46,600; adapter Rust
+  6,732/6,870; Lua shim 1,269/1,270; deployment 58,812/60,000; stripped
+  authority 4,364,672/4,420,000 B; deployment stripped 5,735,544/5,820,000
+  B; Hyprland adapter 2,126,000/2,170,000 B unstripped and
+  557,952/570,000 B stripped with documented measured revisions) and
+  `footprint-1798578353` `budget_verdict=yes`, all `oom_kill=0`. Explicit
+  non-claims: stock legacy fallback dispatch forms, rule `pin=true` effects,
+  visual borders/shadows/animations, pointer drag/resize, multi-monitor
+  pinned coordinates, arbitrary dispatch/eval, diagnose schema change
+  (`field_count=76`), differential/physical/full certification.
+- **Reverse if:** malformed/extra/oversized pin/geometry/zorder/batch input
+  is accepted; pin on tiled/fullscreen or geometry on tiled/fullscreen
+  mutates state; pinned windows disappear across workspace switches, compose
+  below regular layers or dim under special overlays, lose geometry/tag/pin
+  across worker SIGKILL/lock, or break exact unpop restore; the stock script's
+  primary `hl.dsp` batch path fails or its `ok` line contract is faked.

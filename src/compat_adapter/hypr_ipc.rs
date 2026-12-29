@@ -46,6 +46,16 @@
 //! * `hl.dsp.window.resize({ x = <int>, y = <int>, relative = true,
 //!   window = <window ref> })` (`relative` must be `true`, non-zero dx/dy
 //!   within +/-1024, `window` optional; only the focused tiled window)
+//! * `hl.dsp.window.resize({ x = <width>, y = <height>, window = <window ref> })`
+//!   (absolute floating content size, positive 1..=16384, `window` optional)
+//! * `hl.dsp.window.move({ x = <int>, y = <int>, window = <window ref> })`
+//!   (absolute floating position, |coord| <= 16384, `window` optional)
+//! * `hl.dsp.window.center({ window = <window ref> })` (`window` optional;
+//!   centers within the usable area)
+//! * `hl.dsp.window.pin({ window = <window ref> })` (optional
+//!   `action = "toggle"|"on"|"off"`, default toggle; floating only)
+//! * `hl.dsp.window.alter_zorder({ mode = "top"|"bottom",
+//!   window = <window ref> })` (`window` optional; floating only)
 //! * `o.universal_paste` (closed script-dispatch symbol -> authority
 //!   `omarchy-adapter-action universal_paste` queued to the installed Lua
 //!   callback alias; no arbitrary symbol/name accepted)
@@ -56,8 +66,8 @@
 //! commands above; `hl.dsp.focus` still rejects it), `maximized` as a
 //! `fullscreen` mode, unknown/extra/duplicate fields, malformed/overflowing
 //! integers, escapes, control characters, multiline Lua functions,
-//! `hl.dsp.layout`, `hl.dsp.global`, `hl.dsp.exec_cmd`, `alter_zorder`, `pin`,
-//! `window.tag` missing sign/invalid/oversized name, absolute resize, `center`,
+//! `hl.dsp.layout`, `hl.dsp.global`, `hl.dsp.exec_cmd`,
+//! `window.tag` missing sign/invalid/oversized name,
 //! `hl.config`, `hl.window_rule`, arbitrary `eval` expressions (the pinned
 //! minimize focus-without-warp template is translated by the external
 //! `hyprctl` shim to the existing closed `hl.dsp.focus({ workspace = "N" })`
@@ -170,6 +180,25 @@ pub enum DispatchAction {
         tag: String,
         add: bool,
     },
+    PinWindow {
+        window: u64,
+        pinned: Option<bool>,
+    },
+    ResizeFloat {
+        window: u64,
+        width: u32,
+        height: u32,
+    },
+    MoveFloat {
+        window: u64,
+        x: i32,
+        y: i32,
+    },
+    CenterFloat(u64),
+    AlterZorder {
+        window: u64,
+        top: bool,
+    },
     UniversalPaste,
 }
 
@@ -212,6 +241,27 @@ impl DispatchAction {
             DispatchAction::TagWindow { window, tag, add } => Some(format!(
                 "omarchy-tag-window {window} {}{tag}",
                 if *add { '+' } else { '-' }
+            )),
+            DispatchAction::PinWindow { window, pinned } => Some(format!(
+                "omarchy-pin-window {window} {}",
+                match pinned {
+                    None => "toggle",
+                    Some(true) => "on",
+                    Some(false) => "off",
+                }
+            )),
+            DispatchAction::ResizeFloat {
+                window,
+                width,
+                height,
+            } => Some(format!("omarchy-float-resize {window} {width} {height}")),
+            DispatchAction::MoveFloat { window, x, y } => {
+                Some(format!("omarchy-float-move {window} {x} {y}"))
+            }
+            DispatchAction::CenterFloat(window) => Some(format!("omarchy-float-center {window}")),
+            DispatchAction::AlterZorder { window, top } => Some(format!(
+                "omarchy-alter-zorder {window} {}",
+                if *top { "top" } else { "bottom" }
             )),
             DispatchAction::UniversalPaste => {
                 Some("omarchy-adapter-action universal_paste".to_string())
@@ -433,7 +483,7 @@ fn push_window_json(
     out.push('}');
     let _ = write!(
         out,
-        ",\"monitor\":0,\"at\":[{},{}],\"size\":[{},{}],\"floating\":{},\"fullscreen\":{},\"fullscreenClient\":{},\"pinned\":false,\"tags\":[",
+        ",\"monitor\":0,\"at\":[{},{}],\"size\":[{},{}],\"floating\":{},\"fullscreen\":{},\"fullscreenClient\":{},\"pinned\":{},\"tags\":[",
             window.x,
             window.y,
             window.width,
@@ -441,6 +491,7 @@ fn push_window_json(
             window.floating,
             if window.fullscreen { 2 } else { 0 },
             if window.fullscreen { 2 } else { 0 },
+            window.pinned,
     );
     for (index, tag) in window.tags.iter().enumerate() {
         if index > 0 {
@@ -1107,38 +1158,57 @@ pub fn parse_dispatch(
             Ok(DispatchAction::Noop)
         }
         ["window", "move"] => {
-            if fields.len() < 2
-                || fields.len() > 3
-                || !fields.contains_key("workspace")
-                || !fields.contains_key("window")
-                || fields
-                    .keys()
-                    .any(|key| !matches!(key.as_str(), "workspace" | "window" | "follow"))
-            {
-                return Err(ERR_UNSUPPORTED);
-            }
-            let workspace_arg = expect_str(&fields["workspace"])?;
-            let follow = match fields.get("follow") {
-                Some(value) => expect_bool(value)?,
-                None => true,
-            };
-            let window = parse_window_field(&fields["window"], snapshot)?;
-            if let Some(name) = workspace_arg.strip_prefix("special:") {
-                if !valid_special_name(name) {
+            if fields.contains_key("workspace") {
+                if fields.len() < 2
+                    || fields.len() > 3
+                    || !fields.contains_key("window")
+                    || fields
+                        .keys()
+                        .any(|key| !matches!(key.as_str(), "workspace" | "window" | "follow"))
+                {
                     return Err(ERR_UNSUPPORTED);
                 }
-                return Ok(DispatchAction::MoveWindowSpecial {
+                let workspace_arg = expect_str(&fields["workspace"])?;
+                let follow = match fields.get("follow") {
+                    Some(value) => expect_bool(value)?,
+                    None => true,
+                };
+                let window = parse_window_field(&fields["window"], snapshot)?;
+                if let Some(name) = workspace_arg.strip_prefix("special:") {
+                    if !valid_special_name(name) {
+                        return Err(ERR_UNSUPPORTED);
+                    }
+                    return Ok(DispatchAction::MoveWindowSpecial {
+                        window,
+                        special: name.to_string(),
+                        follow,
+                    });
+                }
+                let workspace = parse_workspace_arg(workspace_arg, snapshot)?;
+                Ok(DispatchAction::MoveWindow {
                     window,
-                    special: name.to_string(),
+                    workspace,
                     follow,
-                });
+                })
+            } else {
+                if fields.len() < 2
+                    || fields.len() > 3
+                    || !fields.contains_key("x")
+                    || !fields.contains_key("y")
+                    || fields
+                        .keys()
+                        .any(|key| !matches!(key.as_str(), "x" | "y" | "window"))
+                {
+                    return Err(ERR_UNSUPPORTED);
+                }
+                let x = expect_int(&fields["x"])?;
+                let y = expect_int(&fields["y"])?;
+                if x.unsigned_abs() > MAX_DIM || y.unsigned_abs() > MAX_DIM {
+                    return Err(ERR_UNSUPPORTED);
+                }
+                let window = resolve_window_field(&fields, snapshot)?;
+                Ok(DispatchAction::MoveFloat { window, x, y })
             }
-            let workspace = parse_workspace_arg(workspace_arg, snapshot)?;
-            Ok(DispatchAction::MoveWindow {
-                window,
-                workspace,
-                follow,
-            })
         }
         ["window", "tag"] => {
             if fields.len() > 2
@@ -1234,33 +1304,101 @@ pub fn parse_dispatch(
             fullscreen_state_action(window, client)
         }
         ["window", "resize"] => {
-            if fields.len() < 3
-                || fields.len() > 4
-                || !fields.contains_key("x")
-                || !fields.contains_key("y")
-                || !fields.contains_key("relative")
+            if fields.contains_key("relative") {
+                if fields.len() < 3
+                    || fields.len() > 4
+                    || !fields.contains_key("x")
+                    || !fields.contains_key("y")
+                    || fields
+                        .keys()
+                        .any(|key| !matches!(key.as_str(), "x" | "y" | "relative" | "window"))
+                {
+                    return Err(ERR_UNSUPPORTED);
+                }
+                if !expect_bool(&fields["relative"])? {
+                    return Err(ERR_UNSUPPORTED);
+                }
+                let x = expect_int(&fields["x"])?;
+                let y = expect_int(&fields["y"])?;
+                if (x == 0 && y == 0)
+                    || x.unsigned_abs() > MAX_RESIZE_DELTA as u32
+                    || y.unsigned_abs() > MAX_RESIZE_DELTA as u32
+                {
+                    return Err(ERR_UNSUPPORTED);
+                }
+                let window = resolve_window_field(&fields, snapshot)?;
+                if focus_window_id(snapshot) != Some(window) {
+                    return Err(ERR_UNSUPPORTED);
+                }
+                Ok(DispatchAction::ResizeWindow { window, x, y })
+            } else {
+                if fields.len() < 2
+                    || fields.len() > 3
+                    || !fields.contains_key("x")
+                    || !fields.contains_key("y")
+                    || fields
+                        .keys()
+                        .any(|key| !matches!(key.as_str(), "x" | "y" | "window"))
+                {
+                    return Err(ERR_UNSUPPORTED);
+                }
+                let width = expect_int(&fields["x"])?;
+                let height = expect_int(&fields["y"])?;
+                if width <= 0 || height <= 0 || width as u32 > MAX_DIM || height as u32 > MAX_DIM {
+                    return Err(ERR_UNSUPPORTED);
+                }
+                let window = resolve_window_field(&fields, snapshot)?;
+                Ok(DispatchAction::ResizeFloat {
+                    window,
+                    width: width as u32,
+                    height: height as u32,
+                })
+            }
+        }
+        ["window", "pin"] => {
+            if fields.len() > 2
                 || fields
                     .keys()
-                    .any(|key| !matches!(key.as_str(), "x" | "y" | "relative" | "window"))
+                    .any(|key| !matches!(key.as_str(), "action" | "window"))
             {
                 return Err(ERR_UNSUPPORTED);
             }
-            if !expect_bool(&fields["relative"])? {
-                return Err(ERR_UNSUPPORTED);
-            }
-            let x = expect_int(&fields["x"])?;
-            let y = expect_int(&fields["y"])?;
-            if (x == 0 && y == 0)
-                || x.unsigned_abs() > MAX_RESIZE_DELTA as u32
-                || y.unsigned_abs() > MAX_RESIZE_DELTA as u32
-            {
+            let pinned = match fields.get("action") {
+                None => None,
+                Some(value) => match expect_str(value)? {
+                    "toggle" => None,
+                    "on" => Some(true),
+                    "off" => Some(false),
+                    _ => return Err(ERR_UNSUPPORTED),
+                },
+            };
+            let window = resolve_window_field(&fields, snapshot)?;
+            Ok(DispatchAction::PinWindow { window, pinned })
+        }
+        ["window", "center"] => {
+            if fields.len() > 1 || fields.keys().any(|key| !matches!(key.as_str(), "window")) {
                 return Err(ERR_UNSUPPORTED);
             }
             let window = resolve_window_field(&fields, snapshot)?;
-            if focus_window_id(snapshot) != Some(window) {
+            Ok(DispatchAction::CenterFloat(window))
+        }
+        ["window", "alter_zorder"] => {
+            if fields.is_empty()
+                || fields.len() > 2
+                || !fields.contains_key("mode")
+                || fields
+                    .keys()
+                    .any(|key| !matches!(key.as_str(), "mode" | "window"))
+            {
                 return Err(ERR_UNSUPPORTED);
             }
-            Ok(DispatchAction::ResizeWindow { window, x, y })
+            let top = match expect_str(&fields["mode"])? {
+                "top" => true,
+                "bottom" => false,
+                _ => return Err(ERR_UNSUPPORTED),
+            };
+            let window = resolve_window_field(&fields, snapshot)?;
+            Ok(DispatchAction::AlterZorder { window, top })
         }
         _ => Err(ERR_UNSUPPORTED),
     }
@@ -1345,6 +1483,7 @@ mod tests {
                 u8::from(window.floating),
                 u8::from(window.fullscreen)
             ));
+            out.push_str(&format!("window_pin={},0\n", window.key));
         }
         out.push_str(&format!(
             "windows_total={}\nwindows_emitted={}\ntruncated=0\nend\n",
@@ -1377,6 +1516,7 @@ mod tests {
             title: title.to_string(),
             floating,
             fullscreen,
+            pinned: false,
             tags: Vec::new(),
         }
     }
@@ -1999,6 +2139,50 @@ mod tests {
                 Some("omarchy-resize-window 26 0 -25"),
             ),
             (
+                "hl.dsp.window.resize({ window = \"address:0x1a\", x = 200, y = 120 })",
+                Some("omarchy-float-resize 26 200 120"),
+            ),
+            (
+                "hl.dsp.window.resize({ x = 1300, y = 900 })",
+                Some("omarchy-float-resize 26 1300 900"),
+            ),
+            (
+                "hl.dsp.window.move({ window = \"address:0x1a\", x = 40, y = 50 })",
+                Some("omarchy-float-move 26 40 50"),
+            ),
+            (
+                "hl.dsp.window.move({ x = -10, y = 20 })",
+                Some("omarchy-float-move 26 -10 20"),
+            ),
+            (
+                "hl.dsp.window.center({ window = \"address:0x1a\" })",
+                Some("omarchy-float-center 26"),
+            ),
+            (
+                "hl.dsp.window.center({})",
+                Some("omarchy-float-center 26"),
+            ),
+            (
+                "hl.dsp.window.pin({ window = \"address:0x1a\" })",
+                Some("omarchy-pin-window 26 toggle"),
+            ),
+            (
+                "hl.dsp.window.pin({ action = \"on\" })",
+                Some("omarchy-pin-window 26 on"),
+            ),
+            (
+                "hl.dsp.window.pin({ window = \"address:0x1a\", action = \"off\" })",
+                Some("omarchy-pin-window 26 off"),
+            ),
+            (
+                "hl.dsp.window.alter_zorder({ window = \"address:0x1a\", mode = \"top\" })",
+                Some("omarchy-alter-zorder 26 top"),
+            ),
+            (
+                "hl.dsp.window.alter_zorder({ mode = \"bottom\" })",
+                Some("omarchy-alter-zorder 26 bottom"),
+            ),
+            (
                 "o.universal_paste",
                 Some("omarchy-adapter-action universal_paste"),
             ),
@@ -2159,7 +2343,7 @@ mod tests {
             "hl.dsp.layout(\"dwindle\")",
             "hl.dsp.global(\"fullscreen\")",
             "hl.dsp.window.alter_zorder({ window = \"address:0x1a\" })",
-            "hl.dsp.window.pin({ window = \"address:0x1a\" })",
+            "hl.dsp.window.pin({ window = \"address:0x1a\", action = \"set\" })",
             "hl.dsp.window.tag({ window = \"address:0x1a\" })",
             "hl.dsp.window.tag({ tag = \"omarchy-minimized-from-1\", window = \"address:0x1a\" })",
             "hl.dsp.window.tag({ tag = \"+\", window = \"address:0x1a\" })",
@@ -2171,7 +2355,14 @@ mod tests {
             "hl.dsp.window.tag({ tag = true, window = \"address:0x1a\" })",
             "hl.dsp.window.tags({ tag = \"+ok\", window = \"address:0x1a\" })",
             "hl.dsp.window.resize({ window = \"address:0x1a\", x = 1 })",
-            "hl.dsp.window.center({ window = \"address:0x1a\" })",
+            "hl.dsp.window.resize({ x = 0, y = 10 })",
+            "hl.dsp.window.resize({ x = 10, y = -1 })",
+            "hl.dsp.window.resize({ x = 16385, y = 10 })",
+            "hl.dsp.window.resize({ x = 10, y = 10, extra = 1 })",
+            "hl.dsp.window.move({ x = 16385, y = 0 })",
+            "hl.dsp.window.move({ x = 10, y = 0, relative = true })",
+            "hl.dsp.window.alter_zorder({ mode = \"side\" })",
+            "hl.dsp.window.center({ window = \"address:0x1a\", extra = 1 })",
             "hl.config({ general = {} })",
             "hl.window_rule({})",
             "eval hl.config({})",
@@ -2386,5 +2577,40 @@ mod tests {
         assert_eq!(classify_request(&[0xff, 0xfe]), Request::Invalid);
         let oversized = vec![b'a'; MAX_REQUEST_BYTES + 1];
         assert_eq!(classify_request(&oversized), Request::Invalid);
+    }
+
+    #[test]
+    fn parses_and_reports_authority_window_pin_truthfully() {
+        let base = state_text(
+            "s1",
+            1,
+            Some("1:10"),
+            false,
+            (0, 0, 320, 240),
+            &[StateWin {
+                key: "1:10",
+                id: 10,
+                ws: 1,
+                focused: true,
+                visible: true,
+                app: "pikes.alpha",
+                title: "alpha",
+                floating: true,
+                fullscreen: false,
+            }],
+        );
+        let unpinned = parse_ok(&base);
+        assert!(!unpinned.windows[0].pinned);
+        assert!(clients_json(&unpinned).contains("\"pinned\":false"));
+        let pinned = parse_ok(&base.replace("window_pin=1:10,0", "window_pin=1:10,1"));
+        assert!(pinned.windows[0].pinned);
+        assert!(clients_json(&pinned).contains("\"pinned\":true"));
+        assert!(active_window_json(&pinned).contains("\"pinned\":true"));
+        assert!(
+            parse_state_response(&base.replace("window_pin=1:10,0", "window_pin=1:10,2")).is_err()
+        );
+        assert!(
+            parse_state_response(&base.replace("window_pin=1:10,0", "window_pin=1:11,1")).is_err()
+        );
     }
 }

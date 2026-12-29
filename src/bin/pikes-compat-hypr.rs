@@ -727,6 +727,29 @@ fn execute_shim(command: hyprctl::Command) -> Result<String, String> {
     match command {
         hyprctl::Command::GetOption(option) => Ok(option.json().to_string()),
         hyprctl::Command::Batch(options) => Ok(hyprctl::batch_json(&options)),
+        hyprctl::Command::BatchDispatch(expressions) => {
+            let path = shim_socket_path().map_err(|code| code.to_string())?;
+            let mut lines = Vec::with_capacity(expressions.len());
+            for expression in expressions {
+                let request = format!("dispatch {expression}");
+                match shim_request(&path, &request) {
+                    Ok(response) if response == "ok" => lines.push("ok".to_string()),
+                    Ok(response) => {
+                        let bounded = hyprctl::bounded_text(&response, 160);
+                        lines.push(if bounded.is_empty() {
+                            "error".to_string()
+                        } else {
+                            bounded
+                        });
+                    }
+                    Err(code) => lines.push(format!(
+                        "authority error: {}",
+                        hyprctl::bounded_text(code, 80)
+                    )),
+                }
+            }
+            Ok(lines.join("\n"))
+        }
         hyprctl::Command::Devices => Ok(hyprctl::devices_json()),
         hyprctl::Command::Query(query) => {
             let path = shim_socket_path().map_err(|code| code.to_string())?;
