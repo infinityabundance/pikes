@@ -2721,3 +2721,39 @@ D56/D58/D59/D61/D62/D63/D64/D65/D66/D67/D68/D73/D82/D83/D84/D85/D86/D87/D88/D89/
   container budget peak 356,880,384 B, swap.max=0, oom_kill=0; perf/
   interference gates PASS. See `docs/decisions.md` D184 and `docs/evidence.md`
   D184.
+
+### D185 measured addition (keyboard window resizing with bounded dwindle split weights)
+
+- **Scope:** `src/core/wm.rs` fixed-point dwindle split weights (ratio
+  0.1..=1.9, default 1.0), in-place deepest-axis `resize_axis_for`,
+  `WmCommand::Resize`/`resize_focused_in` (±1024 px bounds, layout
+  intent/cache invalidation, focus preserved) and move-to-workspace
+  layout-intent ordering fix; `src/core/bindings.rs` canonical
+  `resize:<x>:<y>`; `src/compat_adapter/protocol.rs` `NativeAction::Resize`;
+  `src/compat_adapter/hl_shim.lua` bounded relative `window.resize`
+  classification (798/800 lines unchanged); tests and docs. No crate,
+  dependency, protocol version, diagnose schema or control action change;
+  no code moved or excluded.
+- **Fresh measurements (`doctor-1798548208` PASS, `fmt-fix-1798548978`/
+  `fmt-1798548981` PASS, `clippy-1798548984` PASS, `test-1798549003`
+  613/0/49, `wm-court-1798548716` 2/0, `lua-adapter-court-1798548719` PASS,
+  `omarchy-court-1798548731` 9/0, `usability-court-1798548826`/
+  `-1798548841` PASS 1/1 each, `lock-court-1798548848` 4/0,
+  `capture-court-1798548852` 1/0, `budget-1798549154` PASS,
+  `footprint-1798549209` `budget_verdict=yes`):** authority production
+  **43,068 / 43,100 SLOC** in 49 files (32 headroom; top module 5,414/6,000;
+  `src/session/mod.rs` raw 6,719/6,830; `src/core/wm.rs` 2,053 SLOC/4,374 raw;
+  control.rs 3,135/3,180; control_presentation 487/500; control_plane
+  1,916/2,050; control_cli 1,190/1,300); adapter Rust **4,303 / 4,400**;
+  Lua shim **798/800**; client presentation 3,217/3,300; renderer
+  1,936/1,980; nested presenter 1,266/1,300; deployment **53,790 / 53,800
+  SLOC** (10 headroom); authority unstripped 36,306,456/37,300,000 B and
+  stripped **4,249,088/4,300,000 B**; deployment stripped **5,407,464/
+  5,430,000 B**; Lua adapter 2,118,432/2,500,000 B and 627,048/1,048,576 B;
+  Hyprland adapter **1,973,984/2,050,000 B** and 531,328/536,000 B; deps
+  64/70/125; ready RSS 5,388/6,144 KiB (budget), baseline 5,472/6,144 KiB
+  (footprint); idle CPU 0 ns / 0 ctx; container budget peak 1,104,310,272 B,
+  swap.max=0, oom_kill=0; perf/interference gates PASS. No ceiling revised
+  (all measured values fit existing ceilings without obfuscation; deployment
+  SLOC headroom is now only 10). See `docs/decisions.md` D185,
+  `docs/evidence.md` D185 and `docs/contracts.md` §87.

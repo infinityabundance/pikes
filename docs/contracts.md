@@ -11075,3 +11075,99 @@ accelerated paths.
   membership, a hidden/active special leaks across lock or worker recovery,
   more than 8 specials/33-byte names are accepted, or adapter event/JSON
   identities disagree with the authority state.
+
+## 87. Keyboard window resizing with bounded dwindle split weights (D185)
+
+- **Consumer contract.** Pinned unmodified Omarchy
+  `default/hypr/bindings/tiling.lua:67-80` declares 12 relative keyboard
+  resize binds: horizontal `SUPER+code:20`/`code:21` `{x=-100,y=0}` /
+  `{x=100,y=0}`, `SUPER+ALT+...` `±25` and `SUPER+CTRL+...` `±300`; vertical
+  `SUPER+SHIFT+code:20`/`code:21` `{x=0,y=-100}` / `{x=0,y=100}`,
+  `SUPER+SHIFT+ALT+...` `±25` and `SUPER+CTRL+SHIFT+...` `±300`; all with
+  `relative=true`, no `window`, and no `locked`/`repeating` option. Pinned
+  `tiling.lua:86` mouse resize (`hl.dsp.window.resize()`, `{mouse=true}`)
+  remains unsupported (`window_resize`). Pinned Hyprland 0.57.2
+  `Actions::resize` -> `LayoutManager::resizeTarget` ->
+  `DwindleAlgorithm::resizeTarget(delta, target, CORNER_NONE)` adjusts the
+  deepest ancestor split on each non-zero axis by
+  `splitRatio += delta * 2 / parentExtent` clamped to `0.1..=1.9`; a child
+  receives `ratio/2` of its parent extent (default ratio `1.0`).
+- **Pure WM model (`src/core/wm.rs`).** `DwindleNode::Split` stores a bounded
+  fixed-point `ratio` (`SPLIT_RATIO_SCALE=10_000`, default `10_000`, clamp
+  `1_000..=19_000`, i.e. 5%..95% of the parent extent for the first child).
+  `WmCommand::Resize { x, y }` accepts each signed axis delta in
+  `-1024..=1024` with not both zero (`MAX_RESIZE_PIXELS=1024`). Focused tiled
+  windows adjust only the deepest split whose orientation matches each
+  non-zero axis, in place, with no new split creation, no node allocation on
+  the path, and no layout cache recomputation beyond the intent bump. Lone,
+  floating, fullscreen and maximized windows and axes without a matching
+  split are unchanged. Changed resizes advance `layout_version`, invalidate
+  the layout cache and preserve focus; invalid/over-bound/no-change commands
+  return `Unchanged`. Fixed-point ratios are deterministic across equal state
+  and clones; child boxes share one floating split edge and round once, so
+  tiles have no gaps/overlaps and cover the work area exactly. The latent
+  move-to-workspace layout-cache ordering bug (focus resolved before the
+  layout version advanced) is fixed by bumping `note_layout_intent` before
+  focus enforcement.
+- **Bindings/adapters.** `parse_action_token` accepts canonical
+  `resize:<x>:<y>` signed decimal tokens (no leading zero, no `+`, no `-0`,
+  max ±1024, not both zero) and rejects malformed/over-bound values. The
+  bounded Lua shim classifies `hl.dsp.window.resize` only when its first
+  argument is a table with `relative == true`, `window == nil`, finite
+  integer `x`/`y` within ±1024 and not both zero, emitting native
+  `resize:<x>:<y>`; otherwise it records explicit `window_resize` skip
+  (mouse drag/resize line 86 and non-relative/window-targeted forms). The
+  adapter protocol `NativeAction::Resize` parses/encodes the same canonical
+  token for all 12 pinned records. Consistent with D180, native actions never
+  carry `locked`/`repeating` options: the adapter skips such records as
+  `option_unsupported` and the authority rejects them as `invalid_options`;
+  a pinned resize with explicit repeating/locked options is therefore
+  explicitly skipped, never silently dropped or accepted unbounded.
+- **Authority/recovery/lock.** Resize dispatches through the shared
+  authority `WmCommand` reducer from configured native bindings and the
+  configured table replaces defaults; accepted key presses are consumed,
+  layout/scene status and generation advance, and clients receive new
+  configure/tile geometry. Worker SIGKILL/replacement restores committed
+  resized geometry, focus, pixels, connection identity and binding generation
+  from authority state. Lock never dispatches or mutates resize state: keys
+  route to the lock surface, WM command/layout generation/queued adapter
+  counts stay unchanged, and unlocked resize resumes. Adapter restart/reload
+  preserves the installed 12 native resize records.
+- **Tests/evidence (fresh; `lua-adapter-court-1798548719`,
+  `usability-court-1798548826`/`-1798548841`,
+  `input_source` in `test-1798549003`):** pure WM unit tests
+  `resize_split_ratio_geometry_clamps_and_preserves_coverage`,
+  `resize_pinned_style_nested_special_and_ineligible_windows`, and
+  `resize_repeated_bounded_deltas_preserve_full_coverage_and_determinism`;
+  `tests/compat_lua_adapter.rs` 12-record translate/encode + bound/option
+  tests; `tests/input_source.rs`
+  `configured_resize_bindings_adjust_geometry_pixels_recovery_and_lock`
+  (real SHM clients, exact 0/320 geometry and exact solid output pixels,
+  negative/positive/±25/vertical/clamp, worker SIGKILL recovery, lock
+  suppression, unlock resume); real unmodified pinned Lua court
+  `lua-adapter-court-1798548719` installs `records=206 native=67 aliases=88
+  globals=51 skipped=46` (`dispatch:15`, `keys_unsupported:8`,
+  `window_resize:1`; no `option_unsupported`) and proves real foot
+  `SUPER+code:20`/`code:21` geometry `12+141,167+141 -> 12+41,67+241 ->
+  12+141,167+141`, boundary pixel oracle, worker kill preservation and
+  zero adapter dispatches; `usability-court-1798548826`/`-1798548841` PASS
+  1/1 each with real foot geometry/pixel oracle; `wm-court-1798548716` 2/0,
+  `lock-court-1798548848` 4/0, `capture-court-1798548852` 1/0,
+  `omarchy-court-1798548731` 9/0, full `test-1798549003` 613/0/49,
+  `budget-1798549154` PASS, `footprint-1798549209` `budget_verdict=yes`.
+- **Non-claims / SKIPs.** No floating-window keyboard resize, no
+  fullscreen/maximized resize, no mouse drag/resize or pointer-grab resize, no
+  window grouping, no `layoutmsg` `splitratio`/manual resize/`force_split`/
+  `smart_split`/`split_bias`/`preserve_split=false`, no multi-monitor or
+  mixed-DPI resize, no physical GPU/DRM/input/seat/login. Pinned resize binds
+  have no `repeating` option; native+repeating repeated resize is explicitly
+  rejected by D180 policy rather than implemented. No live Hyprland resize
+  differential reference was run for this milestone (semantics were audited
+  from pinned Hyprland 0.57.2 `DwindleAlgorithm.cpp` and the real pinned Omarchy
+  Lua bindings).
+- **Reverse if:** a matched resize no longer covers the work area without
+  gaps/overlaps, clamps leave a zero-size tile, a floating/fullscreen window
+  mutates, a locked key mutates layout/WM state or leaks to ordinary clients,
+  worker recovery loses resized geometry, adapter translate skips a pinned
+  resize (or accepts an over-bound/optioned one), or pinned counts/budgets
+  regress.

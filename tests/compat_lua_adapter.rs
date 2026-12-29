@@ -258,6 +258,92 @@ fn native_move_follow_payloads_map_to_distinct_wire_tokens() {
         NativeAction::SwitchWorkspacePrevious.wire_token(),
         "previous_workspace"
     );
+    assert_eq!(
+        NativeAction::from_shim_payload("resize:-100:0"),
+        Some(NativeAction::Resize { x: -100, y: 0 })
+    );
+    assert_eq!(
+        NativeAction::Resize { x: 0, y: 300 }.wire_token(),
+        "resize:0:300"
+    );
+    for rejected in [
+        "resize:",
+        "resize:1",
+        "resize:0:0",
+        "resize:-0:1",
+        "resize:01:0",
+        "resize:1025:0",
+        "resize:0:-1025",
+        "resize:+1:0",
+        "resize:1.0:0",
+        "resize:1:2:3",
+    ] {
+        assert_eq!(
+            NativeAction::from_shim_payload(rejected),
+            None,
+            "payload {rejected:?}"
+        );
+    }
+}
+
+#[test]
+fn native_resize_payloads_translate_all_pinned_records_and_encode() {
+    let pinned = [
+        ("SUPER + code:20", "resize:-100:0"),
+        ("SUPER + code:21", "resize:100:0"),
+        ("SUPER + SHIFT + code:20", "resize:0:-100"),
+        ("SUPER + SHIFT + code:21", "resize:0:100"),
+        ("SUPER + ALT + code:20", "resize:-25:0"),
+        ("SUPER + ALT + code:21", "resize:25:0"),
+        ("SUPER + SHIFT + ALT + code:20", "resize:0:-25"),
+        ("SUPER + SHIFT + ALT + code:21", "resize:0:25"),
+        ("SUPER + CTRL + code:20", "resize:-300:0"),
+        ("SUPER + CTRL + code:21", "resize:300:0"),
+        ("SUPER + CTRL + SHIFT + code:20", "resize:0:-300"),
+        ("SUPER + CTRL + SHIFT + code:21", "resize:0:300"),
+    ];
+    let mut records = Vec::new();
+    for (keys, payload) in pinned {
+        records.push(format!(
+            "bind\t{keys}\tResize\tnative\t{payload}\tdescription"
+        ));
+    }
+    let raw: Vec<&str> = records.iter().map(String::as_str).collect();
+    let report = parse_shim_output(&shim_text(&raw)).expect("parse resize shim");
+    let translation = translate(&report, "t1").expect("translate resize binds");
+    assert_eq!(translation.raw_binds, 12);
+    assert_eq!(translation.bindings.len(), 12);
+    assert_eq!(translation.native_count, 12);
+    assert_eq!(translation.skipped_total, 0);
+    let encoded = encode_install(11, &translation);
+    assert!(encoded.starts_with("install 11 12\n"));
+    for (keys, payload) in pinned {
+        let (mods, key) = parse_chord(keys).unwrap();
+        assert!(
+            encoded.contains(&format!("rec {mods} {key} native {payload}\n")),
+            "missing encoded record for {keys}"
+        );
+    }
+    assert!(encoded.ends_with("end 11\n"));
+    let invalid = shim_text(&[
+        "bind\tSUPER + code:20\tBad\tnative\tresize:1025:0\tdescription",
+        "bind\tSUPER + code:21\tBad\tnative\tresize:0:0\tdescription",
+        "bind\tSUPER + ALT + code:20\tBad\tnative\tresize:1:2:3\tdescription",
+        "bind\tSUPER + ALT + code:21\tOld\tunsupported\twindow_resize\tdescription",
+        // D180 policy: native actions never carry locked/repeating options; an
+        // explicitly optioned resize is skipped, never silently dropped.
+        "bind\tSUPER + code:20\tRepeat\tnative\tresize:-100:0\tdescription,repeating",
+        "bind\tSUPER + code:21\tLocked\tnative\tresize:100:0\tdescription,locked",
+    ]);
+    let report = parse_shim_output(&invalid).expect("parse invalid resize shim");
+    let translation = translate(&report, "t1").expect("translate invalid resize");
+    assert_eq!(translation.bindings.len(), 0);
+    assert_eq!(translation.skipped_total, 6);
+    let reasons: std::collections::BTreeMap<_, _> =
+        translation.skipped_reasons.iter().cloned().collect();
+    assert_eq!(reasons.get("action_unsupported"), Some(&3));
+    assert_eq!(reasons.get("window_resize"), Some(&1));
+    assert_eq!(reasons.get("option_unsupported"), Some(&2));
 }
 
 #[test]

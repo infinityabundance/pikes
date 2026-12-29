@@ -252,11 +252,31 @@ fn work_area(area: TileRect, gaps_out: u32) -> TileRect {
 
 type FloatRect = (f64, f64, f64, f64);
 
-fn split_boxes(split_top: bool, x: f64, y: f64, w: f64, h: f64) -> (FloatRect, FloatRect) {
+/// Fixed-point dwindle split ratio matching pinned Hyprland `splitRatio`
+/// semantics: the first (left/top) child receives `ratio/2` of the parent
+/// extent, default `1.0`, clamped to Hyprland's `0.1..=1.9` (5%..95%).
+pub const SPLIT_RATIO_SCALE: u32 = 10_000;
+const SPLIT_RATIO_DEFAULT: u32 = SPLIT_RATIO_SCALE;
+const SPLIT_RATIO_MIN: u32 = SPLIT_RATIO_SCALE / 10;
+const SPLIT_RATIO_MAX: u32 = SPLIT_RATIO_SCALE * 19 / 10;
+/// Largest accepted relative keyboard resize delta per axis (pixels).
+pub const MAX_RESIZE_PIXELS: i32 = 1024;
+
+fn split_boxes(
+    split_top: bool,
+    ratio: u32,
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+) -> (FloatRect, FloatRect) {
+    let fraction = f64::from(ratio) / (2.0 * f64::from(SPLIT_RATIO_SCALE));
     if split_top {
-        ((x, y, w, h / 2.0), (x, y + h / 2.0, w, h - h / 2.0))
+        let first = h * fraction;
+        ((x, y, w, first), (x, y + first, w, h - first))
     } else {
-        ((x, y, w / 2.0, h), (x + w / 2.0, y, w - w / 2.0, h))
+        let first = w * fraction;
+        ((x, y, first, h), (x + first, y, w - first, h))
     }
 }
 
@@ -300,6 +320,7 @@ enum DwindleNode {
     Leaf(SurfaceKey),
     Split {
         split_top: bool,
+        ratio: u32,
         first: Box<DwindleNode>,
         second: Box<DwindleNode>,
     },
@@ -325,10 +346,11 @@ impl DwindleNode {
             Self::Leaf(k) => out.push((*k, rounded_box(x, y, w, h))),
             Self::Split {
                 split_top,
+                ratio,
                 first,
                 second,
             } => {
-                let (fb, sb) = split_boxes(*split_top, x, y, w, h);
+                let (fb, sb) = split_boxes(*split_top, *ratio, x, y, w, h);
                 first.layout_boxes(fb.0, fb.1, fb.2, fb.3, out);
                 second.layout_boxes(sb.0, sb.1, sb.2, sb.3, out);
             }
@@ -348,30 +370,35 @@ impl DwindleNode {
         match self {
             Self::Leaf(k) if k == anchor => Self::Split {
                 split_top: w <= h,
+                ratio: SPLIT_RATIO_DEFAULT,
                 first: Box::new(Self::Leaf(k)),
                 second: Box::new(Self::Leaf(key)),
             },
             Self::Split {
                 split_top,
+                ratio,
                 first,
                 second,
             } => {
-                let (fb, sb) = split_boxes(split_top, x, y, w, h);
+                let (fb, sb) = split_boxes(split_top, ratio, x, y, w, h);
                 if first.contains(anchor) {
                     Self::Split {
                         split_top,
+                        ratio,
                         first: Box::new(first.insert_at(anchor, key, fb.0, fb.1, fb.2, fb.3)),
                         second,
                     }
                 } else if second.contains(anchor) {
                     Self::Split {
                         split_top,
+                        ratio,
                         first,
                         second: Box::new(second.insert_at(anchor, key, sb.0, sb.1, sb.2, sb.3)),
                     }
                 } else {
                     Self::Split {
                         split_top,
+                        ratio,
                         first,
                         second,
                     }
@@ -387,11 +414,13 @@ impl DwindleNode {
             Self::Leaf(k) => Some(Self::Leaf(k)),
             Self::Split {
                 split_top,
+                ratio,
                 first,
                 second,
             } => match (first.remove_leaf(key), second.remove_leaf(key)) {
                 (Some(first), Some(second)) => Some(Self::Split {
                     split_top,
+                    ratio,
                     first: Box::new(first),
                     second: Box::new(second),
                 }),
@@ -406,10 +435,12 @@ impl DwindleNode {
             Self::Leaf(k) => Self::Leaf(if k == old { new } else { k }),
             Self::Split {
                 split_top,
+                ratio,
                 first,
                 second,
             } => Self::Split {
                 split_top,
+                ratio,
                 first: Box::new(first.replace_leaf(old, new)),
                 second: Box::new(second.replace_leaf(old, new)),
             },
@@ -427,10 +458,12 @@ impl DwindleNode {
             }),
             Self::Split {
                 split_top,
+                ratio,
                 first,
                 second,
             } => Self::Split {
                 split_top,
+                ratio,
                 first: Box::new(first.swap_leaves(a, b)),
                 second: Box::new(second.swap_leaves(a, b)),
             },
@@ -444,6 +477,7 @@ impl DwindleNode {
             split_top,
             first,
             second,
+            ..
         } = self
         else {
             return false;
@@ -456,6 +490,61 @@ impl DwindleNode {
         } else {
             first.toggle_split_for(key) || second.toggle_split_for(key)
         }
+    }
+
+    /// Resize the focused leaf by adjusting the deepest ancestor split on the
+    /// requested axis (`vertical=false` for x/width, `true` for y/height),
+    /// matching pinned Hyprland dwindle relative resize ratio semantics.
+    fn resize_axis_for(
+        &mut self,
+        key: SurfaceKey,
+        vertical: bool,
+        delta: i32,
+        rect: FloatRect,
+    ) -> Option<bool> {
+        let (x, y, w, h) = rect;
+        if delta == 0 {
+            return None;
+        }
+        let Self::Split {
+            split_top,
+            ratio,
+            first,
+            second,
+        } = self
+        else {
+            return None;
+        };
+        let (fb, sb) = split_boxes(*split_top, *ratio, x, y, w, h);
+        let (child, cb) = if first.contains(key) {
+            (first.as_mut(), fb)
+        } else if second.contains(key) {
+            (second.as_mut(), sb)
+        } else {
+            return None;
+        };
+        if let Some(changed) = child.resize_axis_for(key, vertical, delta, cb) {
+            return Some(changed);
+        }
+        if *split_top != vertical {
+            return None;
+        }
+        let extent = if vertical { h } else { w };
+        if extent <= 0.0 {
+            return Some(false);
+        }
+        let change = (f64::from(delta) * 2.0 * f64::from(SPLIT_RATIO_SCALE) / extent).round();
+        if !change.is_finite() {
+            return Some(false);
+        }
+        let updated = (i64::from(*ratio) + change as i64)
+            .clamp(i64::from(SPLIT_RATIO_MIN), i64::from(SPLIT_RATIO_MAX))
+            as u32;
+        if updated == *ratio {
+            return Some(false);
+        }
+        *ratio = updated;
+        Some(true)
     }
 }
 
@@ -553,6 +642,10 @@ pub enum WmCommand {
         mode: FullscreenMode,
     },
     ToggleSplit,
+    Resize {
+        x: i32,
+        y: i32,
+    },
 }
 
 /// Outcome of applying one shared native command to pure WM state.
@@ -1944,6 +2037,55 @@ impl Wm {
         true
     }
 
+    /// Relative keyboard resize of the focused tiled window (pinned Hyprland
+    /// `window.resize({x,y,relative=true})`): adjust the deepest ancestor
+    /// split matching each non-zero axis by bounded pixel deltas, clamping the
+    /// split ratio to `0.1..=1.9`. Lone, floating, fullscreen/maximized and
+    /// inactive-axis windows are unchanged.
+    fn resize_focused_in(&mut self, dx: i32, dy: i32, area: TileRect) -> bool {
+        if (dx == 0 && dy == 0) || dx.abs() > MAX_RESIZE_PIXELS || dy.abs() > MAX_RESIZE_PIXELS {
+            return false;
+        }
+        let Some(surface) = self.focused() else {
+            return false;
+        };
+        let Some(meta) = self.windows.get(&surface).copied() else {
+            return false;
+        };
+        if meta.floating || meta.fullscreen != FullscreenMode::None {
+            return false;
+        }
+        let work = work_area(area, self.config.gaps_out);
+        if work.is_empty() {
+            return false;
+        }
+        let Some(ws) = self.workspaces.get_mut(meta.workspace) else {
+            return false;
+        };
+        let Some(tree) = ws.tree.as_mut() else {
+            return false;
+        };
+        let rect = (
+            f64::from(work.x),
+            f64::from(work.y),
+            f64::from(work.width),
+            f64::from(work.height),
+        );
+        let changed_x = tree
+            .resize_axis_for(surface, false, dx, rect)
+            .unwrap_or(false);
+        let changed_y = tree
+            .resize_axis_for(surface, true, dy, rect)
+            .unwrap_or(false);
+        if changed_x || changed_y {
+            self.note_layout_intent();
+            self.invalidate_layout_cache();
+            true
+        } else {
+            false
+        }
+    }
+
     /// Set an explicit fullscreen mode on an explicit or focused window.
     pub fn set_fullscreen_mode(
         &mut self,
@@ -2089,6 +2231,7 @@ impl Wm {
         if let Some(meta) = self.windows.get_mut(&surface) {
             meta.workspace = target;
         }
+        self.note_layout_intent();
         if follow {
             if target >= WORKSPACE_COUNT {
                 self.active_special = Some(target - WORKSPACE_COUNT);
@@ -2102,7 +2245,6 @@ impl Wm {
         {
             self.active_special = None;
         }
-        self.note_layout_intent();
         self.enforce_workspace_focus(source, output, area);
         self.enforce_workspace_focus(target, output, area);
         true
@@ -2220,6 +2362,7 @@ impl Wm {
                 outcome(self.set_fullscreen_mode(window, mode))
             }
             WmCommand::ToggleSplit => outcome(self.toggle_split_in()),
+            WmCommand::Resize { x, y } => outcome(self.resize_focused_in(x, y, area)),
         };
         if !matches!(result, CommandOutcome::Close(_))
             && self.enforce_focus_visibility(output, area)
@@ -3910,5 +4053,322 @@ mod tests {
             CommandOutcome::Unchanged
         );
         assert!(empty.special_names().is_empty());
+    }
+
+    #[test]
+    fn resize_split_ratio_geometry_clamps_and_preserves_coverage() {
+        let output = TileRect::new(0, 0, 320, 240);
+        let mut wm = Wm::new();
+        assert!(wm.map_window_in(key(1), output, output));
+        assert_eq!(
+            wm.apply_command_in(WmCommand::Resize { x: -80, y: 0 }, output, output),
+            CommandOutcome::Unchanged
+        );
+        assert!(wm.map_window_in(key(2), output, output));
+        assert_eq!(wm.focused(), Some(key(2)));
+        assert_eq!(
+            wm.layout_in_output(0, output, output),
+            vec![
+                (key(1), TileRect::new(0, 0, 160, 240)),
+                (key(2), TileRect::new(160, 0, 160, 240)),
+            ]
+        );
+        let before = wm.clone();
+        let version = wm.layout_version();
+        assert!(wm
+            .apply_command_in(WmCommand::Resize { x: -80, y: 0 }, output, output)
+            .changed());
+        assert_eq!(wm.layout_version(), version + 1);
+        assert!(!wm.layout_equal(&before));
+        assert_eq!(
+            wm.layout_in_output(0, output, output),
+            vec![
+                (key(1), TileRect::new(0, 0, 80, 240)),
+                (key(2), TileRect::new(80, 0, 240, 240)),
+            ]
+        );
+        assert!(wm
+            .apply_command_in(WmCommand::Resize { x: -80, y: 0 }, output, output)
+            .changed());
+        assert_eq!(
+            wm.layout_in_output(0, output, output),
+            vec![
+                (key(1), TileRect::new(0, 0, 16, 240)),
+                (key(2), TileRect::new(16, 0, 304, 240)),
+            ]
+        );
+        assert_eq!(
+            wm.apply_command_in(WmCommand::Resize { x: -80, y: 0 }, output, output),
+            CommandOutcome::Unchanged
+        );
+        assert_eq!(
+            wm.apply_command_in(WmCommand::Resize { x: 9999, y: 0 }, output, output),
+            CommandOutcome::Unchanged
+        );
+        assert_eq!(
+            wm.apply_command_in(WmCommand::Resize { x: 0, y: 0 }, output, output),
+            CommandOutcome::Unchanged
+        );
+        let mut a = before.clone();
+        let mut b = before.clone();
+        for _ in 0..2 {
+            a.apply_command_in(WmCommand::Resize { x: -80, y: 0 }, output, output);
+            b.apply_command_in(WmCommand::Resize { x: -80, y: 0 }, output, output);
+        }
+        assert!(a.layout_equal(&b));
+        assert_eq!(
+            a.layout_in_output(0, output, output),
+            b.layout_in_output(0, output, output)
+        );
+        assert!(wm
+            .apply_command_in(WmCommand::Resize { x: 300, y: 0 }, output, output)
+            .changed());
+        assert_eq!(
+            wm.layout_in_output(0, output, output),
+            vec![
+                (key(1), TileRect::new(0, 0, 304, 240)),
+                (key(2), TileRect::new(304, 0, 16, 240)),
+            ]
+        );
+        assert_eq!(
+            wm.apply_command_in(WmCommand::Resize { x: 300, y: 0 }, output, output),
+            CommandOutcome::Unchanged
+        );
+        let mut vertical = Wm::new();
+        assert!(vertical.map_window_in(key(1), output, output));
+        assert!(vertical.map_window_in(key(2), output, output));
+        assert!(vertical
+            .apply_command_in(WmCommand::ToggleSplit, output, output)
+            .changed());
+        assert_eq!(
+            vertical.layout_in_output(0, output, output),
+            vec![
+                (key(1), TileRect::new(0, 0, 320, 120)),
+                (key(2), TileRect::new(0, 120, 320, 120)),
+            ]
+        );
+        assert!(vertical
+            .apply_command_in(WmCommand::Resize { x: 0, y: 60 }, output, output)
+            .changed());
+        assert_eq!(
+            vertical.layout_in_output(0, output, output),
+            vec![
+                (key(1), TileRect::new(0, 0, 320, 180)),
+                (key(2), TileRect::new(0, 180, 320, 60)),
+            ]
+        );
+        assert_eq!(
+            vertical.apply_command_in(WmCommand::Resize { x: 10, y: 0 }, output, output),
+            CommandOutcome::Unchanged
+        );
+        assert_eq!(
+            vertical.apply_command_in(WmCommand::Resize { x: 0, y: 300 }, output, output),
+            CommandOutcome::Changed
+        );
+        assert_eq!(
+            vertical.layout_in_output(0, output, output),
+            vec![
+                (key(1), TileRect::new(0, 0, 320, 228)),
+                (key(2), TileRect::new(0, 228, 320, 12)),
+            ]
+        );
+    }
+
+    #[test]
+    fn resize_pinned_style_nested_special_and_ineligible_windows() {
+        let output = TileRect::new(0, 0, 320, 240);
+        let pinned = WmConfig {
+            gaps_in: 5,
+            gaps_out: 10,
+            border_size: 2,
+            active_border: 0x33ccff,
+            inactive_border: 0x595959,
+        };
+        let mut wm = Wm::new();
+        wm.set_config(pinned);
+        assert!(wm.map_window_in(key(1), output, output));
+        assert!(wm.map_window_in(key(2), output, output));
+        assert_eq!(
+            wm.layout_in_output(0, output, output),
+            vec![
+                (key(1), TileRect::new(12, 12, 141, 216)),
+                (key(2), TileRect::new(167, 12, 141, 216)),
+            ]
+        );
+        assert!(wm
+            .apply_command_in(WmCommand::Resize { x: -100, y: 0 }, output, output)
+            .changed());
+        let resized = wm.layout_in_output(0, output, output);
+        assert_eq!(
+            resized,
+            vec![
+                (key(1), TileRect::new(12, 12, 41, 216)),
+                (key(2), TileRect::new(67, 12, 241, 216)),
+            ]
+        );
+        assert!(wm
+            .apply_command_in(WmCommand::Resize { x: 100, y: 0 }, output, output)
+            .changed());
+        assert_eq!(
+            wm.layout_in_output(0, output, output),
+            vec![
+                (key(1), TileRect::new(12, 12, 141, 216)),
+                (key(2), TileRect::new(167, 12, 141, 216)),
+            ]
+        );
+        assert!(wm.apply_command(WmCommand::ToggleFloat(None)).changed());
+        assert_eq!(
+            wm.apply_command_in(WmCommand::Resize { x: -100, y: 0 }, output, output),
+            CommandOutcome::Unchanged
+        );
+        assert!(wm.apply_command(WmCommand::ToggleFloat(None)).changed());
+        assert!(wm
+            .apply_command(WmCommand::ToggleFullscreen(None))
+            .changed());
+        assert_eq!(
+            wm.apply_command_in(WmCommand::Resize { x: -100, y: 0 }, output, output),
+            CommandOutcome::Unchanged
+        );
+        assert!(wm
+            .apply_command(WmCommand::ToggleFullscreen(None))
+            .changed());
+        let mut nested = Wm::new();
+        for i in 1..=3 {
+            assert!(nested.map_window_in(key(i), output, output));
+        }
+        assert_eq!(nested.focused(), Some(key(3)));
+        assert!(nested
+            .apply_command_in(WmCommand::Resize { x: -80, y: 0 }, output, output)
+            .changed());
+        assert_eq!(
+            nested.layout_in_output(0, output, output),
+            vec![
+                (key(1), TileRect::new(0, 0, 80, 240)),
+                (key(2), TileRect::new(80, 0, 240, 120)),
+                (key(3), TileRect::new(80, 120, 240, 120)),
+            ]
+        );
+        assert!(nested
+            .apply_command_in(WmCommand::Resize { x: 0, y: -60 }, output, output)
+            .changed());
+        assert_eq!(
+            nested.layout_in_output(0, output, output),
+            vec![
+                (key(1), TileRect::new(0, 0, 80, 240)),
+                (key(2), TileRect::new(80, 0, 240, 60)),
+                (key(3), TileRect::new(80, 60, 240, 180)),
+            ]
+        );
+        let mut special_wm = Wm::new();
+        for i in 1..=3 {
+            assert!(special_wm.map_window_in(key(i), output, output));
+        }
+        assert!(special_wm
+            .apply_command_in(
+                WmCommand::MoveToSpecial {
+                    window: Some(key(2)),
+                    target: special("scratchpad"),
+                    follow: false,
+                },
+                output,
+                output,
+            )
+            .changed());
+        assert!(special_wm
+            .apply_command_in(
+                WmCommand::MoveToSpecial {
+                    window: Some(key(1)),
+                    target: special("scratchpad"),
+                    follow: true,
+                },
+                output,
+                output,
+            )
+            .changed());
+        assert_eq!(special_wm.active_special(), Some("scratchpad"));
+        assert_eq!(special_wm.focused(), Some(key(1)));
+        assert!(special_wm
+            .apply_command_in(WmCommand::Resize { x: -80, y: 0 }, output, output)
+            .changed());
+        let resized_special = special_wm.layout_in_output(WORKSPACE_COUNT, output, output);
+        assert_eq!(
+            resized_special,
+            vec![
+                (key(2), TileRect::new(0, 0, 80, 240)),
+                (key(1), TileRect::new(80, 0, 240, 240)),
+            ]
+        );
+        assert_eq!(
+            special_wm.layout_in_output(0, output, output),
+            vec![(key(3), TileRect::new(0, 0, 320, 240))]
+        );
+        assert!(special_wm
+            .apply_command_in(
+                WmCommand::ToggleSpecial(special("scratchpad")),
+                output,
+                output
+            )
+            .changed());
+        assert!(special_wm
+            .apply_command_in(
+                WmCommand::ToggleSpecial(special("scratchpad")),
+                output,
+                output
+            )
+            .changed());
+        assert_eq!(
+            special_wm.layout_in_output(WORKSPACE_COUNT, output, output),
+            resized_special
+        );
+    }
+
+    #[test]
+    fn resize_repeated_bounded_deltas_preserve_full_coverage_and_determinism() {
+        let output = TileRect::new(0, 0, 320, 240);
+        let mut base = Wm::new();
+        assert!(base.map_window_in(key(1), output, output));
+        assert!(base.map_window_in(key(2), output, output));
+        assert!(base.map_window_in(key(3), output, output));
+        assert_eq!(base.focused(), Some(key(3)));
+        let mut a = base.clone();
+        let mut b = base.clone();
+        let deltas = [
+            (1024, 0),
+            (-1024, 0),
+            (-300, 0),
+            (25, 0),
+            (-25, 0),
+            (0, 1024),
+            (0, -1024),
+            (0, 300),
+            (0, -300),
+        ];
+        for step in 0..72 {
+            let (x, y) = deltas[step % deltas.len()];
+            let command = WmCommand::Resize { x, y };
+            let outcome_a = a.apply_command_in(command, output, output);
+            let outcome_b = b.apply_command_in(command, output, output);
+            assert_eq!(outcome_a, outcome_b);
+            assert!(a.layout_equal(&b));
+            assert_eq!(a.focused(), Some(key(3)));
+            let layout = a.layout_in_output(0, output, output);
+            assert_eq!(layout.len(), 3);
+            let mut area = 0u64;
+            for (index, (_, rect)) in layout.iter().enumerate() {
+                assert!(!rect.is_empty(), "empty tile at step {step}: {rect:?}");
+                assert!(rect.x >= 0 && rect.y >= 0);
+                assert!(rect.x + rect.width as i32 <= output.width as i32);
+                assert!(rect.y + rect.height as i32 <= output.height as i32);
+                area += u64::from(rect.width) * u64::from(rect.height);
+                for (_, other) in &layout[index + 1..] {
+                    let x_overlap = rect.x < other.x + other.width as i32
+                        && other.x < rect.x + rect.width as i32;
+                    let y_overlap = rect.y < other.y + other.height as i32
+                        && other.y < rect.y + rect.height as i32;
+                    assert!(!(x_overlap && y_overlap), "overlap at step {step}");
+                }
+            }
+            assert_eq!(area, u64::from(output.width) * u64::from(output.height));
+        }
     }
 }

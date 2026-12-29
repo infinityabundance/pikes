@@ -1114,3 +1114,35 @@ values must be `verified:<outcome>[:<mechanism>]` in the differential gate.
   `test-1798541786` 602/0/47, `budget-1798541718` PASS,
   `footprint-1798541779` `budget_verdict=yes`; see `docs/decisions.md` D181,
   `docs/evidence.md` D181 and `docs/contracts.md` §85.
+- **D185 follow-up — keyboard window resizing with bounded split weights:**
+  pinned `default/hypr/bindings/tiling.lua:67-80` has 12 relative
+  `hl.dsp.window.resize({x, y, relative = true})` binds (±100/±25/±300, no
+  `locked`/`repeating`, no window target) and line 86 is mouse resize
+  `hl.dsp.window.resize()` with `{mouse=true}`. The shim now classifies only
+  bounded relative keyboard resize as native `resize:<x>:<y>` and records
+  mouse/other forms as explicit `window_resize`; the adapter protocol adds
+  `NativeAction::Resize` (canonical parse/wire token, ±1024 px per axis,
+  nonzero); authority `WmCommand::Resize` adjusts the deepest matching dwindle
+  split ratio in place (fixed-point 0.1..=1.9, default 1.0, first child
+  `ratio/2`), preserves full coverage/no-overlap determinism/focus, leaves
+  floating/fullscreen/maximized/lone/inactive-axis unchanged, advances
+  layout intent/cache and survives worker replacement; lock suppresses it
+  without WM state change. Pinned unmodified Omarchy install is now
+  `records=206 native=67 aliases=88 globals=51 skipped=46` (`dispatch:15`,
+  `keys_unsupported:8`, `window_move:5`, `focus_monitor:2`,
+  `callback_expression:8`, `callback_lua:7`, `window_resize:1`; no
+  `option_unsupported`); D180 policy keeps native options explicitly skipped
+  (`option_unsupported`) and authority-rejected (`invalid_options`). Real
+  unmodified pinned Lua court `lua-adapter-court-1798548719` PASS proves real
+  foot `SUPER+code:20`/`code:21` geometry `12+141,167+141 -> 12+41,67+241 ->
+  12+141,167+141`, exact boundary pixels, worker-kill preservation and zero
+  adapter dispatches; `usability-court-1798548826`/`-1798548841` repeat real
+  foot geometry/pixel oracle; real-SHM `tests/input_source.rs` covers exact
+  geometry/pixels, clamping, vertical split, worker recovery and lock
+  suppression; `wm-court-1798548716` 2/0, `omarchy-court-1798548731` 9/0,
+  `lock-court-1798548848` 4/0, `capture-court-1798548852` 1/0,
+  `test-1798549003` 613/0/49, `budget-1798549154` PASS,
+  `footprint-1798549209` `budget_verdict=yes`; see `docs/decisions.md` D185,
+  `docs/evidence.md` D185 and `docs/contracts.md` §87. Mouse drag/resize,
+  floating/fullscreen/maximized keyboard resize, grouping, multi-monitor and
+  live Hyprland differential resize remain open.

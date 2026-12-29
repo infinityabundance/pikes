@@ -13307,3 +13307,100 @@ integration or model is implemented.
   baseline return, the stock clipboard plugin stops capturing text through
   the pinned allowlist/history/paste/overlay path, a previously pinned tool
   or package becomes required, or pinned counts/budgets regress.
+
+## D185 — Keyboard window resizing with bounded dwindle split weights
+
+- **Findings.** Pinned unmodified Omarchy
+  `default/hypr/bindings/tiling.lua:67-80` has 12
+  `hl.dsp.window.resize({x, y, relative = true})` binds (four each for
+  horizontal `SUPER`, `SUPER+ALT`, `SUPER+CTRL` and vertical `SUPER+SHIFT`,
+  `SUPER+SHIFT+ALT`, `SUPER+CTRL+SHIFT`; `code:20`/`code:21`,
+  negative/positive deltas `100`, `25`, `300` on one axis) and no `locked` or
+  `repeating` option; line 86 mouse resize
+  `hl.dsp.window.resize()` with `{mouse=true}` is a separate unsupported
+  construct. The shim previously classified all 13 as
+  `dispatch:window.resize`, so the adapter skipped all 12 relative keyboard
+  records. Pinned Hyprland 0.57.2 `Actions::resize` routes relative deltas
+  through `LayoutManager::resizeTarget` into
+  `CDwindleAlgorithm::resizeTarget(..., CORNER_NONE)`, which adjusts the
+  deepest ancestor split matching each requested axis with
+  `splitRatio += delta * 2 / parentExtent` clamped to `0.1..=1.9` and lays
+  the first child out at `ratio / 2` of the parent extent (default 1.0).
+- **Changes.** `src/core/wm.rs` adds fixed-point dwindle split weights
+  (`SPLIT_RATIO_SCALE=10_000`, default 10,000, clamp 1,000..=19,000),
+  `split_boxes` ratio math, `DwindleNode::resize_axis_for` (deepest matching
+  split per axis, in-place, bounded ±1024 px, unchanged for lone/floating/
+  fullscreen/maximized/inactive-axis), `WmCommand::Resize`, and the
+  `Wm::resize_focused_in` reducer path (layout intent/cache invalidation,
+  focus preserved). Also fixed the latent move-to-workspace layout-cache
+  ordering bug by bumping `note_layout_intent` before focus enforcement so
+  the layout version advances before focus resolves cached layout. The
+  shared native vocabulary (`src/core/bindings.rs`) parses/validates
+  canonical `resize:<x>:<y>`; `src/compat_adapter/protocol.rs` adds
+  `NativeAction::Resize`; `src/compat_adapter/hl_shim.lua` classifies only the
+  bounded relative keyboard form as native `resize:x:y` and records other
+  forms (`window_resize`). No crate/dependency, protocol version, diagnose
+  schema (still 76 fields), control action set or wire version changed.
+- **Options policy.** Pinned resize binds carry no `locked`/`repeating`
+  option. D180 policy is retained: native actions with any configured option
+  are skipped by the adapter as `option_unsupported` and rejected by the
+  authority as `invalid_options`; an explicit `repeating`/`locked` resize is
+  therefore explicitly skipped and covered by tests, never silently dropped.
+  Native+repeating repeated resize is not implemented (repeating remains
+  bounded to alias/global records).
+- **Observed install counts.** Pinned config now installs
+  `records=206 native=67 aliases=88 globals=51 skipped=46` (was 194/55/88/51
+  skipped=58): `dispatch` drops 28→15, explicit `window_resize:1` records
+  line 86, and all 12 relative resize binds install as native records with
+  zero `option_unsupported`. Updated counts in
+  `tests/lua_adapter_court.rs`, `tests/omarchy_court.rs`,
+  `tests/usability_court.rs`, `tests/compat_lua_adapter.rs` and docs.
+- **Recovery/lock/real-app evidence.** Real SHM `input_source` test proves
+  exact geometry and solid-pixel oracles across -100/±25/vertical/clamped
+  deltas, worker SIGKILL replacement preserves geometry/pixels/connection
+  identity/binding generation, lock routes keys only to the lock client with
+  zero WM command/layout generation/adapter-queue change, and unlocked
+  resize resumes. Real unmodified pinned Lua court `lua-adapter-court-1798548719`
+  proves real foot `SUPER+code:20`/`code:21` geometry
+  `12+141,167+141 -> 12+41,67+241 -> 12+141,167+141` with exact boundary
+  pixels, worker-kill preservation and zero adapter dispatches; usability
+  courts (`usability-court-1798548826`/`-1798548841`) independently repeat
+  real foot geometry and pixel-oracle proof.
+- **Validation (fresh bounded lab, `./lab/run` only).** `doctor-1798548208`
+  PASS; `fmt-fix-1798548978`/`fmt-1798548981` PASS;
+  `clippy-1798548984` PASS; full `test-1798549003` **613 passed / 0 failed /
+  49 ignored**; `wm-court-1798548716` 2/0; `lua-adapter-court-1798548719`
+  PASS; `omarchy-court-1798548731` 9/0;
+  `usability-court-1798548826`/`-1798548841` PASS 1/1 each;
+  `lock-court-1798548848` 4/0; `capture-court-1798548852` 1/0;
+  `budget-1798549154` PASS; `footprint-1798549209` `budget_verdict=yes`.
+- **Budget numbers (no ceiling revised).** Authority production
+  **43,068 / 43,100 SLOC** in 49 files (`src/session/mod.rs` raw 6,719/6,830;
+  `src/core/wm.rs` 2,053 SLOC / 4,374 raw; control.rs 3,135/3,180;
+  control_presentation 487/500; control_plane 1,916/2,050; control_cli
+  1,190/1,300); adapter Rust **4,303 / 4,400**; Lua shim **798/800**; client
+  presentation 3,217/3,300; renderer 1,936/1,980; nested presenter
+  1,266/1,300; deployment **53,790 / 53,800 SLOC**; authority unstripped
+  36,306,456/37,300,000 B and stripped **4,249,088/4,300,000 B**;
+  deployment stripped **5,407,464/5,430,000 B**; Lua adapter 2,118,432/
+  2,500,000 B and 627,048/1,048,576 B; Hyprland adapter **1,973,984/
+  2,050,000 B** and 531,328/536,000 B; deps 64/70/125; ready RSS
+  5,388/6,144 KiB (budget), baseline 5,472/6,144 KiB (footprint); idle CPU
+  0 ns / 0 ctx; container budget peak 1,104,310,272 B, swap.max=0, oom_kill=0;
+  perf/interference gates PASS. Authority SLOC headroom is 32 and deployment
+  headroom 10; no ceiling revision was needed because all measured values
+  stay inside the D183/D184 ceilings without moving or excluding code.
+- **Non-claims / SKIPs.** Floating-window keyboard resize, fullscreen/
+  maximized resize, mouse drag/resize/pointer-grab resize, window grouping,
+  `layoutmsg` `splitratio`/manual resize/`force_split`/`smart_split`/
+  `split_bias`/`preserve_split=false`, multi-monitor or mixed-DPI resize and
+  physical GPU/DRM/input/seat/login remain unimplemented or unverified.
+  Pinned resize binds do not use `repeating`; native+repeating repeated resize
+  is explicitly rejected under D180 policy. No live Hyprland resize
+  differential reference was run (semantics audited from pinned Hyprland
+  0.57.2 `DwindleAlgorithm.cpp` and pinned Omarchy `tiling.lua`).
+- **Reverse if:** a matched resize introduces gaps/overlaps or a zero-size
+  tile, a floating/fullscreen window mutates, locked resize mutates WM state
+  or leaks, worker recovery loses resized geometry, adapter translation
+  skips a pinned resize or accepts an over-bound/optioned resize, or pinned
+  counts/budgets regress.

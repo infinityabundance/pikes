@@ -13179,3 +13179,95 @@ no host devices, no Python). Artifacts are fresh under `lab/artifacts/`.
   baseline or stock clipboard text capture/history/paste/overlay proof
   regresses, a new package/tool becomes required for the clipboard path, or
   pinned counts/budgets drift.
+
+### D185 evidence — keyboard window resizing with bounded dwindle split weights
+
+- **Scope / behavior.** Production: `src/core/wm.rs` fixed-point dwindle
+  split weights (`SPLIT_RATIO_SCALE=10_000`, default 1.0, clamp 0.1..=1.9),
+  `split_boxes` ratio geometry, in-place `DwindleNode::resize_axis_for`
+  deepest-matching-axis adjustment, `WmCommand::Resize` dispatch via
+  `Wm::resize_focused_in` with ±1024 px bounds and layout intent/cache
+  invalidation, plus the move-to-workspace layout-intent ordering fix;
+  `src/core/bindings.rs` canonical `resize:<x>:<y>` parsing/validation;
+  `src/compat_adapter/protocol.rs` `NativeAction::Resize` parse/wire token;
+  `src/compat_adapter/hl_shim.lua` bounded relative `window.resize`
+  classification (explicit `window_resize` skip otherwise; shim unchanged at
+  798/800 lines). No crate, dependency, protocol version, diagnose schema or
+  control action change. Tests: pure WM unit tests (including repeated
+  72-step ±1024/±300/±25 delta coverage/no-overlap/full-area determinism),
+  `tests/compat_lua_adapter.rs` 12-pinned-record translate/encode plus
+  over-bound/optioned rejection, `tests/input_source.rs` real SHM resize
+  geometry/pixels/recovery/lock, `tests/lua_adapter_court.rs`,
+  `tests/omarchy_court.rs`, `tests/usability_court.rs` real-foot proof and
+  updated counts.
+- **Observed pinned install counts.** `lua-adapter-court-1798548719`
+  (`lua_bind_calls=252`, unmodified 9-file/9,383 B config FNV-1a64
+  `882acb64fc679115`): `records=206 native=67 aliases=88 globals=51
+  skipped=46`; explicit skipped reasons
+  `callback_expression:8,callback_lua:7,dispatch:15,focus_monitor:2,keys_unsupported:8,window_move:5,window_resize:1`;
+  no `option_unsupported`. All 12 pinned relative resize binds are native
+  (`resize:±100:0`, `resize:0:±100`, `resize:±25:0`, `resize:0:±25`,
+  `resize:±300:0`, `resize:0:±300`) and line 86 mouse resize stays
+  `window_resize`. Adapter option policy: explicit
+  `repeating`/`locked` native resize records are skipped as
+  `option_unsupported` (unit test), matching D180 and authority
+  `invalid_options`.
+- **Real-client / recovery / lock evidence.** `tests/input_source.rs`
+  `configured_resize_bindings_adjust_geometry_pixels_recovery_and_lock`
+  (default suite `test-1798549003`, 12 input_source tests): real SHM clients
+  with exact initial `0+160,160+160` geometry/pixels, trusted `SUPER+code:20`
+  -> `0+60,60+260` exact pixels and client configures, ±25 exact `0+35` /
+  `0+60` and exact pixels, worker SIGKILL preserves `0+60,60+260` geometry,
+  pixels, connection ids/accepted count and binding generation, lock routes
+  the resize key to the lock client with unchanged `layout_generation`,
+  `wm_commands`, `adapter_dispatch_queued` and geometry, unlock resumes to
+  `0+160,160+160`, `SUPER+J` toggle_split + vertical `±100`/`±300` deltas and
+  ratio clamps produce exact `320x20/220`, `320x228/12`, `320x12/228` solid
+  scenes with `adapter_dispatch_queued=0`.
+- **Real unmodified pinned Omarchy/foot evidence.**
+  `lua-adapter-court-1798548719` PASS: real foot windows with pinned style
+  `12+141,167+141`, synthetic pinned `SUPER+code:20` -> `12+41,67+241` then
+  `SUPER+code:21` -> `12+141,167+141`, boundary-pixel oracle
+  (`background_gap_swap`), worker kill preserves geometry/pixels/connection
+  and binding generation 1/206/67, zero adapter dispatches, then later lock
+  isolation and reload remain intact. `usability-court-1798548826` and
+  `-1798548841` PASS 1/1 each: real foot (`foot 1.29.0`, trusted input
+  source) exact geometry/pixels before/resized/restored, bindings 206/67,
+  foot processes alive. `omarchy-court-1798548731` PASS 9/0 confirms the
+  unmodified pinned shell installs `records=206 native=67 aliases=88
+  globals=51 skipped=46` with `bindings_generation=1`, `bindings_rejected=0`
+  and all existing special/clipboard evidence preserved.
+- **Commands actually run (bounded lab, `./lab/run` only).**
+  `doctor-1798548208` PASS; `fmt-fix-1798548978`/`fmt-1798548981` PASS;
+  `clippy-1798548984` PASS; `test-1798549003` **613 passed / 0 failed / 49
+  ignored** (81 s, peak 2,749,980,672 B, swap.max=0, oom_kill=0);
+  `wm-court-1798548716` PASS 2/0; `lua-adapter-court-1798548719` PASS 1/0;
+  `omarchy-court-1798548731` PASS 9/0; `usability-court-1798548826` PASS 1/1;
+  `usability-court-1798548841` PASS 1/1; `lock-court-1798548848` PASS 4/0;
+  `capture-court-1798548852` PASS 1/0; `budget-1798549154` PASS
+  (`budget_verdict=PASS`, 51 s, peak 1,104,310,272 B, swap.max=0, oom_kill=0);
+  `footprint-1798549209` `budget_verdict=yes`.
+- **Budget/footprint numbers (no ceiling revised).** Authority production
+  **43,068 / 43,100 SLOC** in 49 files (`src/session/mod.rs` raw 6,719/6,830;
+  `src/core/wm.rs` 2,053 SLOC / 4,374 raw; control.rs 3,135/3,180;
+  control_presentation 487/500; control_plane 1,916/2,050; control_cli
+  1,190/1,300); adapter Rust **4,303 / 4,400**; Lua shim **798/800**; client
+  presentation 3,217/3,300; renderer 1,936/1,980; nested presenter
+  1,266/1,300; deployment **53,790 / 53,800 SLOC**; authority unstripped
+  36,306,456/37,300,000 B and stripped **4,249,088/4,300,000 B**;
+  deployment stripped **5,407,464/5,430,000 B**; Lua adapter 2,118,432/
+  2,500,000 B and 627,048/1,048,576 B; Hyprland adapter **1,973,984/
+  2,050,000 B** and 531,328/536,000 B; deps 64/70/125; ready RSS
+  5,388/6,144 KiB (budget), baseline 5,472/6,144 KiB (footprint); idle CPU
+  0 ns / 0 ctx; perf/interference gates PASS.
+- **Remaining unverified / SKIPs.** Floating-window keyboard resize,
+  fullscreen/maximized resize, mouse drag/resize/pointer-grab resize, window
+  grouping, `layoutmsg` `splitratio`/manual resize/`force_split`/
+  `smart_split`/`split_bias`/`preserve_split=false`, multi-monitor or
+  mixed-DPI resize, live Hyprland resize differential reference, physical
+  GPU/DRM/input/seat/login and native+repeating repeated resize (explicitly
+  rejected by D180 policy) remain unverified or NOT IMPLEMENTED.
+- **Reverse if:** a resize leaves gaps/overlaps/zero-size tiles, changes
+  focus or mutates floating/fullscreen/locked state, fails to survive worker
+  replacement, skips a pinned record or accepts an over-bound/optioned one,
+  or pinned install counts/budgets drift.

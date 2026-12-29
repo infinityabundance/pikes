@@ -18,8 +18,8 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 use common::{
-    expected_output, expected_solid_scene, FixtureClient, LockFixtureClient, SessionProc,
-    SolidLayer, WmFixtureClient,
+    expected_output, expected_solid_scene, parse_wm_layout, FixtureClient, LockFixtureClient,
+    SessionProc, SolidLayer, WmFixtureClient, WmLayoutEntry,
 };
 use rustix::process::Signal;
 
@@ -27,8 +27,14 @@ const T: Duration = Duration::from_secs(10);
 const LOCK_COL: [u8; 4] = [0x12, 0x34, 0x56, 0xFF];
 const KEY_A: u32 = 30;
 const KEY_B: u32 = 48;
+const KEY_MINUS: u32 = 12;
+const KEY_EQUAL: u32 = 13;
+const KEY_J: u32 = 36;
 const KEY_LEFTSHIFT: u32 = 42;
 const BTN_LEFT: u32 = 272;
+const MOD_SHIFT: u32 = 1;
+const MOD_ALT: u32 = 8;
+const MOD_CTRL: u32 = 4;
 const MOD_SUPER: u32 = 64;
 const KEYCODE_MOUSE_DOWN: u32 = 0x3fd;
 
@@ -136,6 +142,32 @@ fn wait_status<F: FnMut(&BTreeMap<String, String>) -> bool>(
     mut pred: F,
 ) -> BTreeMap<String, String> {
     sess.wait_status(|s| pred(s), T, what)
+}
+
+fn wait_layout<F: FnMut(&[WmLayoutEntry]) -> bool>(
+    sess: &SessionProc,
+    mut pred: F,
+    what: &str,
+) -> (BTreeMap<String, String>, Vec<WmLayoutEntry>) {
+    let deadline = Instant::now() + T;
+    loop {
+        let status = sess.status();
+        let layout = parse_wm_layout(&status).expect("parse wm_layout");
+        if pred(&layout) {
+            return (status, layout);
+        }
+        if Instant::now() >= deadline {
+            panic!("timeout waiting for wm layout {what}; status={status:?}");
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+fn key_chord(broker: &mut FakeBroker, modifiers: u32, keycode: u32) {
+    broker.send(&format!("modifiers {modifiers} 0 0 0"));
+    broker.send(&format!("key {keycode} pressed"));
+    broker.send(&format!("key {keycode} released"));
+    broker.send("modifiers 0 0 0 0");
 }
 
 fn wait_source_connected(sess: &SessionProc) {
@@ -770,6 +802,309 @@ fn configured_wheel_bindings_switch_workspaces_and_respect_lock_and_recovery() {
     let axes = a.pointer_axes();
     assert_eq!((axes[2].axis, axes[2].value), (0, 15.0));
     assert_eq!(sess.status()["workspace"], "1");
+    sess.quit();
+}
+
+#[test]
+fn configured_resize_bindings_adjust_geometry_pixels_recovery_and_lock() {
+    const COL_A: [u8; 4] = [0x10, 0x20, 0x30, 0xFF];
+    const COL_B: [u8; 4] = [0x40, 0x50, 0x60, 0xFF];
+    let scene = |a: (i32, i32, u32, u32), b: (i32, i32, u32, u32)| {
+        expected_solid_scene(&[
+            SolidLayer {
+                x: a.0,
+                y: a.1,
+                tile_w: a.2,
+                tile_h: a.3,
+                src_w: 320,
+                src_h: 240,
+                color: COL_A,
+            },
+            SolidLayer {
+                x: b.0,
+                y: b.1,
+                tile_w: b.2,
+                tile_h: b.3,
+                src_w: 320,
+                src_h: 240,
+                color: COL_B,
+            },
+        ])
+    };
+    let mut sess = SessionProc::launch_with_input_source_wm(1000, 3000);
+    sess.wait_epoch_running(1, T);
+    let mut broker = FakeBroker::connect(&sess);
+    broker.hello("keyboard,pointer", "resize-seat");
+    wait_source_connected(&sess);
+    let mut adapter = TestAdapter::connect(&sess);
+    adapter.send("hello 3\n");
+    assert_eq!(adapter.recv(), "ok hello\n");
+    let records = [
+        "rec 64 12 native resize:-100:0",
+        "rec 64 13 native resize:100:0",
+        "rec 65 12 native resize:0:-100",
+        "rec 65 13 native resize:0:100",
+        "rec 72 12 native resize:-25:0",
+        "rec 72 13 native resize:25:0",
+        "rec 73 12 native resize:0:-25",
+        "rec 73 13 native resize:0:25",
+        "rec 68 12 native resize:-300:0",
+        "rec 68 13 native resize:300:0",
+        "rec 69 12 native resize:0:-300",
+        "rec 69 13 native resize:0:300",
+        "rec 64 36 native toggle_split",
+    ];
+    assert_eq!(
+        adapter.install(1, &records),
+        "ok install token=1 gen=1 records=13 native=13 aliases=0 defaults=0\n"
+    );
+    let mut a = WmFixtureClient::connect(&sess.socket_path, true).expect("connect a");
+    a.commit_solid(COL_A, 320, 240, T).expect("a commit");
+    let mut b = WmFixtureClient::connect(&sess.socket_path, true).expect("connect b");
+    b.commit_solid(COL_B, 320, 240, T).expect("b commit");
+    let (_, layout) = wait_layout(
+        &sess,
+        |l| {
+            l.len() == 2
+                && l[0].x == 0
+                && l[0].tile_w == 160
+                && l[1].x == 160
+                && l[1].tile_w == 160
+                && l[1].focused
+        },
+        "initial two tiled windows",
+    );
+    let a_key = layout[0].key();
+    let b_key = layout[1].key();
+    assert_eq!(sess.status()["wm_focus"], b_key);
+    sess.wait_output_raw(
+        1,
+        &scene((0, 0, 160, 240), (160, 0, 160, 240)),
+        T,
+        "initial solid scene",
+    );
+
+    // Pinned SUPER+code:20 (resize -100:0) expands the focused right window
+    // leftwards to 60/260 px through the configured binding and trusted input.
+    key_chord(&mut broker, MOD_SUPER, KEY_MINUS);
+    let (st, _layout) = wait_layout(
+        &sess,
+        |l| {
+            l.len() == 2
+                && l[0].key() == a_key
+                && l[0].x == 0
+                && l[0].tile_w == 60
+                && l[1].key() == b_key
+                && l[1].x == 60
+                && l[1].tile_w == 260
+                && l[1].focused
+                && l[1].configured_w == 260
+        },
+        "configured SUPER+code:20 resize",
+    );
+    assert_eq!(st["bindings_generation"], "1");
+    assert_eq!(st["bindings_records"], "13");
+    assert_eq!(st["bindings_native"], "13");
+    assert_eq!(st["adapter_dispatch_queued"], "0");
+    assert_eq!(st["adapter_installs_ok"], "1");
+    let commands_after_resize = status_u64(&st, "wm_commands");
+    a.wait_toplevel_configure(60, 240, false, T)
+        .expect("a configure after resize");
+    b.wait_toplevel_configure(260, 240, true, T)
+        .expect("b configure after resize");
+    a.pump(Duration::from_millis(30)).expect("a pump");
+    b.pump(Duration::from_millis(30)).expect("b pump");
+    assert!(a.key_events().is_empty() && b.key_events().is_empty());
+    sess.wait_output_raw(
+        1,
+        &scene((0, 0, 60, 240), (60, 0, 260, 240)),
+        T,
+        "exact solid pixels after resize -100",
+    );
+
+    // Pinned small deltas: SUPER+ALT+code:20 (-25) then code:21 (+25) restore
+    // the exact 60/260 boundary; repeated resize is deterministic.
+    key_chord(&mut broker, MOD_SUPER | MOD_ALT, KEY_MINUS);
+    wait_layout(
+        &sess,
+        |l| l.len() == 2 && l[0].tile_w == 35 && l[1].x == 35 && l[1].tile_w == 285,
+        "resize -25",
+    );
+    sess.wait_output_raw(
+        1,
+        &scene((0, 0, 35, 240), (35, 0, 285, 240)),
+        T,
+        "exact solid pixels after resize -25",
+    );
+    key_chord(&mut broker, MOD_SUPER | MOD_ALT, KEY_EQUAL);
+    let (st, _) = wait_layout(
+        &sess,
+        |l| l.len() == 2 && l[0].tile_w == 60 && l[1].x == 60 && l[1].tile_w == 260,
+        "resize +25 back",
+    );
+    assert_eq!(st["bindings_generation"], "1");
+    assert_eq!(status_u64(&st, "wm_commands"), commands_after_resize + 2);
+
+    // Worker SIGKILL replacement preserves resized geometry, exact pixels,
+    // connection identity and bindings generation.
+    let pre = sess.status();
+    let pre_epoch = status_u64(&pre, "epoch");
+    let old_pid = sess.worker_pid();
+    let pre_connections = pre["active_connection_ids"].clone();
+    let pre_accepted = pre["accepted_connections"].clone();
+    sess.kill_worker(Signal::KILL);
+    let recovered = sess.wait_status(
+        |s| {
+            s.get("phase").is_some_and(|v| v == "running")
+                && s.get("epoch")
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .is_some_and(|v| v > pre_epoch)
+                && s.get("restoring").is_some_and(|v| v == "0")
+                && s.get("in_flight").is_some_and(|v| v == "0")
+        },
+        T,
+        "worker recovery after resize",
+    );
+    assert_ne!(sess.worker_pid(), old_pid);
+    assert_eq!(recovered["active_connection_ids"], pre_connections);
+    assert_eq!(recovered["accepted_connections"], pre_accepted);
+    assert_eq!(recovered["bindings_generation"], "1");
+    assert_eq!(recovered["bindings_records"], "13");
+    let (_, recovered_layout) = wait_layout(
+        &sess,
+        |l| l.len() == 2 && l[0].tile_w == 60 && l[1].x == 60 && l[1].tile_w == 260 && l[1].focused,
+        "resized geometry after recovery",
+    );
+    assert_eq!(recovered_layout[0].key(), a_key);
+    assert_eq!(recovered_layout[1].key(), b_key);
+    sess.wait_output_raw(
+        recovered["epoch"].parse().unwrap(),
+        &scene((0, 0, 60, 240), (60, 0, 260, 240)),
+        T,
+        "recovered resized solid pixels",
+    );
+
+    // Lock suppresses configured native resize: key goes to the lock surface,
+    // no WM mutation, no layout generation change, no command count change.
+    let mut lock = LockFixtureClient::connect(&sess.lock_socket_path, true).expect("lock client");
+    lock.lock_and_commit(LOCK_COL, 320, 240, T)
+        .expect("lock flow");
+    lock.wait_locked(T).expect("locked event");
+    let locked_before = sess.wait_status(
+        |s| s.get("lock_phase").is_some_and(|v| v == "locked"),
+        T,
+        "locked status",
+    );
+    let locked_generation = locked_before["layout_generation"].clone();
+    let locked_commands = status_u64(&locked_before, "wm_commands");
+    let locked_queued = locked_before["adapter_dispatch_queued"].clone();
+    key_chord(&mut broker, MOD_SUPER, KEY_MINUS);
+    lock.wait_key_count(2, T).expect("lock receives resize key");
+    let locked_after = sess.status();
+    assert_eq!(locked_after["lock_phase"], "locked");
+    assert_eq!(locked_after["layout_generation"], locked_generation);
+    assert_eq!(status_u64(&locked_after, "wm_commands"), locked_commands);
+    assert_eq!(locked_after["adapter_dispatch_queued"], locked_queued);
+    assert_eq!(locked_after["bindings_generation"], "1");
+    assert_eq!(locked_after["bindings_records"], "13");
+    let (_, locked_layout) = wait_layout(
+        &sess,
+        |l| l.len() == 2 && l[0].tile_w == 60 && l[1].x == 60 && l[1].tile_w == 260,
+        "locked resize suppressed geometry",
+    );
+    assert_eq!(locked_layout[0].key(), a_key);
+    lock.unlock_and_destroy().expect("unlock");
+    sess.wait_status(
+        |s| s.get("lock_phase").is_some_and(|v| v == "unlocked"),
+        T,
+        "unlocked",
+    );
+    // Unlocked resize resumes: SUPER+code:21 (+100:0) restores 160/160.
+    key_chord(&mut broker, MOD_SUPER, KEY_EQUAL);
+    let (st, _) = wait_layout(
+        &sess,
+        |l| l.len() == 2 && l[0].tile_w == 160 && l[1].x == 160 && l[1].tile_w == 160,
+        "resize resumes after unlock",
+    );
+    assert_eq!(st["bindings_generation"], "1");
+    assert!(status_u64(&st, "wm_commands") > locked_commands);
+    sess.wait_output_raw(
+        1,
+        &scene((0, 0, 160, 240), (160, 0, 160, 240)),
+        T,
+        "restored solid pixels after unlock",
+    );
+
+    // Toggle split (pinned SUPER+J) then vertical pinned resize deltas and
+    // ratio clamps, with exact solid scene oracles throughout.
+    key_chord(&mut broker, MOD_SUPER, KEY_J);
+    wait_layout(
+        &sess,
+        |l| {
+            l.len() == 2
+                && l[0].x == 0
+                && l[0].y == 0
+                && l[0].tile_w == 320
+                && l[0].tile_h == 120
+                && l[1].x == 0
+                && l[1].y == 120
+                && l[1].tile_w == 320
+                && l[1].tile_h == 120
+        },
+        "vertical split after toggle_split",
+    );
+    sess.wait_output_raw(
+        1,
+        &scene((0, 0, 320, 120), (0, 120, 320, 120)),
+        T,
+        "vertical split solid scene",
+    );
+    key_chord(&mut broker, MOD_SUPER | MOD_SHIFT, KEY_MINUS);
+    wait_layout(
+        &sess,
+        |l| l.len() == 2 && l[0].tile_h == 20 && l[1].y == 20 && l[1].tile_h == 220,
+        "vertical resize -100",
+    );
+    sess.wait_output_raw(
+        1,
+        &scene((0, 0, 320, 20), (0, 20, 320, 220)),
+        T,
+        "vertical resize -100 pixels",
+    );
+    key_chord(&mut broker, MOD_SUPER | MOD_SHIFT, KEY_EQUAL);
+    wait_layout(
+        &sess,
+        |l| l.len() == 2 && l[0].tile_h == 120 && l[1].y == 120 && l[1].tile_h == 120,
+        "vertical resize +100 back",
+    );
+    key_chord(&mut broker, MOD_SUPER | MOD_CTRL | MOD_SHIFT, KEY_EQUAL);
+    wait_layout(
+        &sess,
+        |l| l.len() == 2 && l[0].tile_h == 228 && l[1].y == 228 && l[1].tile_h == 12,
+        "vertical resize +300 clamped",
+    );
+    sess.wait_output_raw(
+        1,
+        &scene((0, 0, 320, 228), (0, 228, 320, 12)),
+        T,
+        "vertical clamp +300 pixels",
+    );
+    key_chord(&mut broker, MOD_SUPER | MOD_CTRL | MOD_SHIFT, KEY_MINUS);
+    wait_layout(
+        &sess,
+        |l| l.len() == 2 && l[0].tile_h == 12 && l[1].y == 12 && l[1].tile_h == 228,
+        "vertical resize -300 clamped",
+    );
+    sess.wait_output_raw(
+        1,
+        &scene((0, 0, 320, 12), (0, 12, 320, 228)),
+        T,
+        "vertical clamp -300 pixels",
+    );
+    let final_status = sess.status();
+    assert_eq!(final_status["bindings_generation"], "1");
+    assert_eq!(final_status["bindings_records"], "13");
+    assert_eq!(final_status["adapter_dispatch_queued"], "0");
     sess.quit();
 }
 

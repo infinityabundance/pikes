@@ -49,6 +49,8 @@ const KEY_S: u32 = 31;
 const KEY_CODE49: u32 = 41;
 const KEY_TAB: u32 = 15;
 const KEY_J: u32 = 36;
+const KEY_MINUS: u32 = 12;
+const KEY_EQUAL: u32 = 13;
 const KEY_LEFT: u32 = 105;
 const KEY_RIGHT: u32 = 106;
 const MOD_SHIFT: u32 = 1;
@@ -707,7 +709,7 @@ fn external_real_lua_adapter_and_native_bindings_vertical_slice() {
     let initial = wait_adapter_ready(
         &sess,
         &mut adapter,
-        (1, 194, 55, 88, 51),
+        (1, 206, 67, 88, 51),
         "initial Omarchy config",
     );
     sample(&mut fd_max, &mut rss_min, &mut rss_max);
@@ -721,7 +723,7 @@ fn external_real_lua_adapter_and_native_bindings_vertical_slice() {
         "raw_binds=252 bind_calls=252",
         "252 bind calls recorded",
     );
-    wait_log_contains(&adapter_log, "event install_ok reload=0 gen=1 records=194 native=55 aliases=88 skipped=58 duplicate_shadows=0 globals=51", "initial install summary");
+    wait_log_contains(&adapter_log, "event install_ok reload=0 gen=1 records=206 native=67 aliases=88 skipped=46 duplicate_shadows=0 globals=51", "initial install summary");
     wait_log_contains(
         &adapter_log,
         "keys_unsupported:8",
@@ -729,7 +731,7 @@ fn external_real_lua_adapter_and_native_bindings_vertical_slice() {
     );
     wait_log_contains(
         &adapter_log,
-        "event install_skipped total=58 reasons=callback_expression:8,callback_lua:7,dispatch:28,focus_monitor:2,keys_unsupported:8,window_move:5",
+        "event install_skipped total=46 reasons=callback_expression:8,callback_lua:7,dispatch:15,focus_monitor:2,keys_unsupported:8,window_move:5,window_resize:1",
         "explicit skipped diagnostics",
     );
     assert!(!adapter.log_text().contains("option_unsupported"));
@@ -964,6 +966,150 @@ fn external_real_lua_adapter_and_native_bindings_vertical_slice() {
         },
         "configured SUPER+J toggle split back",
     );
+    // Pinned Omarchy keyboard resize (SUPER+code:20/21) through the real shim
+    // config, with exact geometry/pixel oracles and worker recovery.
+    let pixel_is_bg = |pixels: &[u8], x: usize, y: usize| {
+        let i = (y * 320 + x) * 4;
+        pixels[i..i + 4] == background[..]
+    };
+    wait_until(
+        || {
+            sess.read_output().is_some_and(|(_, pixels)| {
+                !pixel_is_bg(&pixels, 60, 120) && pixel_is_bg(&pixels, 160, 120)
+            })
+        },
+        STEP_BOUND,
+        "two foot windows painted under resize geometry",
+    )
+    .expect("two foot paint oracle before resize");
+    let resize_before = sess.status();
+    let resize_generation = resize_before["layout_generation"].clone();
+    let resize_commands: u64 = resize_before["wm_commands"].parse().unwrap_or(0);
+    let resize_queued = resize_before["adapter_dispatch_queued"].clone();
+    shortcut(&sess, MOD_SUPER, KEY_MINUS);
+    let (resize_status, resize_layout) = wait_wm(
+        &sess,
+        |l| {
+            visible_keys(l) == vec![first_key.clone(), second_key.clone()]
+                && l.iter().any(|e| {
+                    e.key() == first_key
+                        && e.x == 12
+                        && e.y == 12
+                        && e.tile_w == 41
+                        && e.tile_h == 216
+                })
+                && l.iter().any(|e| {
+                    e.key() == second_key
+                        && e.x == 67
+                        && e.y == 12
+                        && e.tile_w == 241
+                        && e.tile_h == 216
+                        && e.focused
+                })
+        },
+        "pinned SUPER+code:20 resize -100",
+    );
+    assert_eq!(resize_status["bindings_generation"], "1");
+    assert_eq!(resize_status["bindings_records"], "206");
+    assert_eq!(resize_status["bindings_native"], "67");
+    assert_eq!(resize_status["adapter_dispatch_queued"], resize_queued);
+    assert_ne!(resize_status["layout_generation"], resize_generation);
+    assert!(resize_status["wm_commands"].parse::<u64>().unwrap_or(0) > resize_commands);
+    assert_eq!(resize_layout.len(), 2);
+    wait_until(
+        || {
+            sess.read_output().is_some_and(|(_, pixels)| {
+                pixel_is_bg(&pixels, 60, 120) && !pixel_is_bg(&pixels, 160, 120)
+            })
+        },
+        STEP_BOUND,
+        "resized foot boundary pixel oracle",
+    )
+    .expect("resized foot pixel oracle");
+    let resize_pre_kill = wait_quiet(&sess, "pre-resize-kill quiet");
+    let resize_epoch: u64 = resize_pre_kill["epoch"].parse().expect("epoch");
+    let resize_connections = resize_pre_kill["active_connection_ids"].clone();
+    let resize_accepted = resize_pre_kill["accepted_connections"].clone();
+    sess.kill_worker(Signal::KILL);
+    let resize_recovered = wait_status(
+        &sess,
+        |s| {
+            s.get("phase").is_some_and(|v| v == "running")
+                && s.get("epoch")
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .is_some_and(|v| v > resize_epoch)
+                && s.get("restoring").is_some_and(|v| v == "0")
+                && s.get("in_flight").is_some_and(|v| v == "0")
+        },
+        "worker recovery preserves resized geometry",
+    );
+    assert_eq!(
+        resize_recovered["active_connection_ids"],
+        resize_connections
+    );
+    assert_eq!(resize_recovered["accepted_connections"], resize_accepted);
+    assert_eq!(resize_recovered["bindings_generation"], "1");
+    assert_eq!(resize_recovered["bindings_records"], "206");
+    let (rec_layout_status, rec_layout) = wait_wm(
+        &sess,
+        |l| {
+            visible_keys(l) == vec![first_key.clone(), second_key.clone()]
+                && l.iter().any(|e| {
+                    e.key() == first_key
+                        && e.x == 12
+                        && e.y == 12
+                        && e.tile_w == 41
+                        && e.tile_h == 216
+                })
+                && l.iter().any(|e| {
+                    e.key() == second_key
+                        && e.x == 67
+                        && e.y == 12
+                        && e.tile_w == 241
+                        && e.tile_h == 216
+                        && e.focused
+                })
+        },
+        "resized geometry preserved across worker kill",
+    );
+    assert_eq!(rec_layout_status["bindings_generation"], "1");
+    assert_eq!(rec_layout.len(), 2);
+    wait_until(
+        || {
+            sess.read_output().is_some_and(|(_, pixels)| {
+                pixel_is_bg(&pixels, 60, 120) && !pixel_is_bg(&pixels, 160, 120)
+            })
+        },
+        STEP_BOUND,
+        "recovered resized foot boundary pixel oracle",
+    )
+    .expect("recovered resized foot pixel oracle");
+    shortcut(&sess, MOD_SUPER, KEY_EQUAL);
+    wait_wm(
+        &sess,
+        |l| {
+            visible_keys(l) == vec![first_key.clone(), second_key.clone()]
+                && l.iter().all(|e| e.tile_w == 141 && e.tile_h == 216)
+        },
+        "pinned SUPER+code:21 resize back",
+    );
+    wait_until(
+        || {
+            sess.read_output().is_some_and(|(_, pixels)| {
+                !pixel_is_bg(&pixels, 60, 120) && pixel_is_bg(&pixels, 160, 120)
+            })
+        },
+        STEP_BOUND,
+        "restored foot boundary pixel oracle",
+    )
+    .expect("restored foot pixel oracle");
+    let resize_done = wait_status(
+        &sess,
+        |s| s.get("bindings_generation") == Some(&"1".to_string()),
+        "generation retained after resize",
+    );
+    assert_eq!(resize_done["bindings_records"], "206");
+    assert_eq!(resize_done["adapter_dispatch_queued"], resize_queued);
     // Workspace switch 2 and back.
     shortcut(&sess, MOD_SUPER, KEY_2);
     wait_status(
@@ -1199,7 +1345,7 @@ fn external_real_lua_adapter_and_native_bindings_vertical_slice() {
         special_connections
     );
     assert_eq!(special_recovered["accepted_connections"], special_accepted);
-    assert_eq!(special_recovered["bindings_records"], "194");
+    assert_eq!(special_recovered["bindings_records"], "206");
     assert_eq!(special_recovered["wm_special_count"], "1");
     assert_eq!(special_recovered["wm_focus"], second_key);
     let recovered_layout = parse_wm_layout(&special_recovered).unwrap();
@@ -1305,7 +1451,7 @@ fn external_real_lua_adapter_and_native_bindings_vertical_slice() {
     );
     assert_eq!(idle_recovered["wm_windows"], "2");
     assert_eq!(idle_recovered["bindings_generation"], "1");
-    assert_eq!(idle_recovered["bindings_records"], "194");
+    assert_eq!(idle_recovered["bindings_records"], "206");
     assert_eq!(idle_recovered["adapter_connected"], "1");
     assert_eq!(idle_recovered["adapter_installs_ok"], "1");
     assert_eq!(
@@ -1384,7 +1530,7 @@ fn external_real_lua_adapter_and_native_bindings_vertical_slice() {
     );
     assert_eq!(active_recovered["wm_windows"], "2");
     assert_eq!(active_recovered["bindings_generation"], "1");
-    assert_eq!(active_recovered["bindings_records"], "194");
+    assert_eq!(active_recovered["bindings_records"], "206");
     assert_eq!(active_recovered["adapter_connected"], "1");
     assert_eq!(
         log_count(&adapter_log, "event dispatch"),
@@ -1453,7 +1599,7 @@ fn external_real_lua_adapter_and_native_bindings_vertical_slice() {
     assert_eq!(locked_after["adapter_dispatch_queued"], queued_locked);
     assert_eq!(locked_after["wm_windows"], "2");
     assert_eq!(locked_after["workspace"], "1");
-    assert_eq!(locked_after["bindings_records"], "194");
+    assert_eq!(locked_after["bindings_records"], "206");
     let lock_dispatch_before = log_count(&adapter_log, "event dispatch");
     assert_eq!(lock_dispatch_before, dispatch_log_before_kill);
     lock.unlock_and_destroy().expect("unlock");
@@ -1478,7 +1624,7 @@ fn external_real_lua_adapter_and_native_bindings_vertical_slice() {
         |s| s.get("wm_focus") == Some(&first_key),
         "configured focus after unlock",
     );
-    assert_eq!(unlocked_focus["bindings_records"], "194");
+    assert_eq!(unlocked_focus["bindings_records"], "206");
     shortcut(&sess, MOD_SUPER, KEY_RIGHT);
     wait_status(
         &sess,
@@ -1496,7 +1642,7 @@ fn external_real_lua_adapter_and_native_bindings_vertical_slice() {
         |s| {
             s.get("adapter_connected") == Some(&"0".to_string())
                 && s.get("bindings_installed") == Some(&"1".to_string())
-                && s.get("bindings_records") == Some(&"194".to_string())
+                && s.get("bindings_records") == Some(&"206".to_string())
                 && s.get("wm_windows") == Some(&"2".to_string())
         },
         "adapter disconnected while bindings remain",
@@ -1551,14 +1697,14 @@ fn external_real_lua_adapter_and_native_bindings_vertical_slice() {
     let restarted = wait_adapter_ready(
         &sess,
         &mut adapter2,
-        (2, 194, 55, 88, 51),
+        (2, 206, 67, 88, 51),
         "restarted adapter",
     );
     assert_eq!(restarted["adapter_installs_ok"], "2");
-    assert_eq!(restarted["bindings_records"], "194");
+    assert_eq!(restarted["bindings_records"], "206");
     wait_log_contains(
         &adapter2_log,
-        "event install_ok reload=0 gen=2 records=194 native=55 aliases=88 skipped=58 duplicate_shadows=0 globals=51",
+        "event install_ok reload=0 gen=2 records=206 native=67 aliases=88 skipped=46 duplicate_shadows=0 globals=51",
         "restart install gen=2",
     );
     let queued_before_term3 = restarted["adapter_dispatch_queued"].clone();
@@ -1749,13 +1895,13 @@ fn external_real_lua_adapter_and_native_bindings_vertical_slice() {
         fs::read(format!("{PINNED_CONFIG}/hyprland.lua")).unwrap()
     );
     adapter2.send_line("reload");
-    wait_log_contains(&adapter2_log, "event install_ok reload=1 gen=5 records=194 native=55 aliases=88 skipped=58 duplicate_shadows=0 globals=51", "restored pinned config install");
+    wait_log_contains(&adapter2_log, "event install_ok reload=1 gen=5 records=206 native=67 aliases=88 skipped=46 duplicate_shadows=0 globals=51", "restored pinned config install");
     let restored = wait_status(
         &sess,
         |s| {
             s.get("bindings_generation") == Some(&"5".to_string())
-                && s.get("bindings_records") == Some(&"194".to_string())
-                && s.get("bindings_native") == Some(&"55".to_string())
+                && s.get("bindings_records") == Some(&"206".to_string())
+                && s.get("bindings_native") == Some(&"67".to_string())
                 && s.get("bindings_aliases") == Some(&"88".to_string())
                 && s.get("bindings_globals") == Some(&"51".to_string())
         },
@@ -2034,12 +2180,12 @@ fn external_real_lua_adapter_and_native_bindings_vertical_slice() {
          lua_executed=yes\n\
          lua_load_status=ok\n\
          lua_bind_calls=252\n\
-         bindings_initial_records=194\n\
-         bindings_initial_native=55\n\
+         bindings_initial_records=206\n\
+         bindings_initial_native=67\n\
          bindings_initial_aliases=88\n\
          bindings_initial_globals=51\n\
-         bindings_initial_skipped=58\n\
-         unsupported_skipped_explicit=callback_expression:8,callback_lua:7,dispatch:28,focus_monitor:2,keys_unsupported:8,window_move:5\n\
+         bindings_initial_skipped=46\n\
+         unsupported_skipped_explicit=callback_expression:8,callback_lua:7,dispatch:15,focus_monitor:2,keys_unsupported:8,window_move:5,window_resize:1\n\
          super_return_terminal=foot\n\
          terminal1_key={first_key}\n\
          terminal2_key={second_key}\n\
@@ -2048,6 +2194,7 @@ fn external_real_lua_adapter_and_native_bindings_vertical_slice() {
          scratchpad={scratchpad_evidence}\n\
          native_shortcut_focus_ctl_us={focus_us}\n\
          native_shortcut_adapter_dispatches=0\n\
+         keyboard_resize=super_code20_code21_geometry_41_241,worker_kill_preserved,restored_141_141,pixel_oracle=background_gap_swap\n\
          layout_generation_changes=yes\n\
          worker_idle_kill=epoch {idle_epoch}->{} detect_us={idle_detect_us} recover_us={idle_recover_us}\n\
          worker_active_kill=epoch {active_epoch}->{final_epoch} detect_us={active_detect_us} recover_us={active_recover_us}\n\
@@ -2069,7 +2216,7 @@ fn external_real_lua_adapter_and_native_bindings_vertical_slice() {
          malformed_lua_last_known_good=yes explicit_error=yes\n\
          hostile_infinite_loop=timeout_bounded,last_known_good_retained\n\
          hostile_oversized=refused,last_known_good_retained\n\
-         config_restored_after_reload=gen 5 records=194 native=55 aliases=88 globals=51\n\
+         config_restored_after_reload=gen 5 records=206 native=67 aliases=88 globals=51\n\
          authority_fd_initial={fd_initial}\n\
          authority_fd_max={fd_max}\n\
          authority_fd_final={authority_final_fds}\n\

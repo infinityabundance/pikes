@@ -21,7 +21,8 @@
 
 use super::input::MAX_KEYCODE;
 use super::wm::{
-    Direction, SpecialWorkspaceName, WmCommand, MOD_ALT, MOD_CONTROL, MOD_SHIFT, WORKSPACE_COUNT,
+    Direction, SpecialWorkspaceName, WmCommand, MAX_RESIZE_PIXELS, MOD_ALT, MOD_CONTROL, MOD_SHIFT,
+    WORKSPACE_COUNT,
 };
 
 /// XKB `Mod4` (Super/Logo) modifier bit as delivered in depressed modifiers.
@@ -223,7 +224,8 @@ pub fn validate_global_target(target: &str) -> Result<(), BindError> {
 /// `fullscreen`, `maximized`, `toggle_split`, `previous_workspace`, `workspace_rel:-9..-1|1..9`,
 /// `workspace:<0-based N>`, `move_workspace:<0-based N>` (no-follow),
 /// `move_workspace_follow:<0-based N>` (follow), `toggle_special:<name>`,
-/// `move_special:<name>` (no-follow) and `move_special_follow:<name>` (follow).
+/// `move_special:<name>` (no-follow), `move_special_follow:<name>` (follow)
+/// and `resize:<x>:<y>` (bounded relative pixels, not both zero).
 pub fn parse_action_token(token: &str) -> Result<BindingAction, BindError> {
     let command = match token {
         "focus_prev" => WmCommand::FocusPrev,
@@ -276,6 +278,9 @@ pub fn parse_action_token(token: &str) -> Result<BindingAction, BindError> {
                     target: n,
                     follow: false,
                 }
+            } else if let Some(raw) = other.strip_prefix("resize:") {
+                let (x, y) = parse_resize(raw)?;
+                WmCommand::Resize { x, y }
             } else if let Some(raw) = other.strip_prefix("toggle_special:") {
                 WmCommand::ToggleSpecial(parse_special(raw)?)
             } else if let Some(raw) = other.strip_prefix("move_special_follow:") {
@@ -297,6 +302,36 @@ pub fn parse_action_token(token: &str) -> Result<BindingAction, BindError> {
     };
     validate_native_command(command)?;
     Ok(BindingAction::Native(command))
+}
+
+fn parse_resize_delta(raw: &str) -> Result<i32, BindError> {
+    let (negative, digits) = match raw.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, raw),
+    };
+    if digits.is_empty()
+        || digits.len() > 4
+        || !digits.bytes().all(|b| b.is_ascii_digit())
+        || (digits.len() > 1 && digits.starts_with('0'))
+        || (negative && digits == "0")
+    {
+        return Err(BindError::InvalidAction);
+    }
+    let value: i32 = digits.parse().map_err(|_| BindError::InvalidAction)?;
+    if value > MAX_RESIZE_PIXELS {
+        return Err(BindError::InvalidAction);
+    }
+    Ok(if negative { -value } else { value })
+}
+
+fn parse_resize(raw: &str) -> Result<(i32, i32), BindError> {
+    let (x_raw, y_raw) = raw.split_once(':').ok_or(BindError::InvalidAction)?;
+    let x = parse_resize_delta(x_raw)?;
+    let y = parse_resize_delta(y_raw)?;
+    if x == 0 && y == 0 {
+        return Err(BindError::InvalidAction);
+    }
+    Ok((x, y))
 }
 
 fn parse_relative(raw: &str) -> Result<i32, BindError> {
@@ -339,6 +374,11 @@ fn validate_native_command(command: WmCommand) -> Result<(), BindError> {
             if n >= WORKSPACE_COUNT =>
         {
             return Err(BindError::InvalidWorkspace);
+        }
+        WmCommand::Resize { x, y }
+            if x.abs() > MAX_RESIZE_PIXELS || y.abs() > MAX_RESIZE_PIXELS || (x == 0 && y == 0) =>
+        {
+            return Err(BindError::InvalidAction);
         }
         _ => {}
     }
@@ -784,6 +824,33 @@ mod tests {
             parse_action_token("previous_workspace"),
             Ok(BindingAction::Native(WmCommand::SwitchWorkspacePrevious))
         );
+        assert_eq!(
+            parse_action_token("resize:-100:0"),
+            Ok(BindingAction::Native(WmCommand::Resize { x: -100, y: 0 }))
+        );
+        assert_eq!(
+            parse_action_token("resize:0:300"),
+            Ok(BindingAction::Native(WmCommand::Resize { x: 0, y: 300 }))
+        );
+        for bad in [
+            "resize:",
+            "resize:1",
+            "resize:1:",
+            "resize::0",
+            "resize:0:0",
+            "resize:-0:1",
+            "resize:01:0",
+            "resize:1025:0",
+            "resize:0:-1025",
+            "resize:+1:0",
+            "resize:1:2:3",
+        ] {
+            assert_eq!(
+                parse_action_token(bad),
+                Err(BindError::InvalidAction),
+                "{bad}"
+            );
+        }
         assert_eq!(
             parse_action_token("workspace_rel:1"),
             Ok(BindingAction::Native(WmCommand::SwitchWorkspaceRelative(1)))

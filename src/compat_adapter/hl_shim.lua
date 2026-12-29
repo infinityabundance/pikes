@@ -66,15 +66,7 @@ local function special_name(v) if type(v) == "string" and #v > 0 and #v <= 32 an
 local lines = {}
 local counts = {}
 local config_values = {}
-local WANTED_CONFIG = {
-  "general.layout",
-  "general.gaps_in",
-  "general.gaps_out",
-  "general.border_size",
-  "general.col.active_border",
-  "general.col.active_border.colors.1",
-  "general.col.inactive_border",
-}
+local WANTED_CONFIG = { "general.layout", "general.gaps_in", "general.gaps_out", "general.border_size", "general.col.active_border", "general.col.active_border.colors.1", "general.col.inactive_border" }
 local WANTED_SET = {}
 for _, key in ipairs(WANTED_CONFIG) do
   WANTED_SET[key] = true
@@ -348,6 +340,14 @@ local function classify_dispatch(dispatcher)
       return "unsupported", "window_move_workspace:" .. ws
     end
     return "unsupported", "window_move"
+  end
+  if kind == "window.resize" then
+    if type(arg) == "table" and arg.relative == true and arg.window == nil and type(arg.x) == "number" and type(arg.y) == "number"
+        and arg.x == math.floor(arg.x) and arg.y == math.floor(arg.y) and math.abs(arg.x) <= 1024 and math.abs(arg.y) <= 1024
+        and (arg.x ~= 0 or arg.y ~= 0) then
+      return "native", "resize:" .. tostring(math.floor(arg.x)) .. ":" .. tostring(math.floor(arg.y))
+    end
+    return "unsupported", "window_resize"
   end
   if kind == "window.cycle_next" then
     if type(arg) == "table" and arg.next == false then

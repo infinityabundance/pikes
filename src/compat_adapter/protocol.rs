@@ -35,6 +35,8 @@ pub const OPTION_REPEATING: u8 = 2;
 pub const KEYCODE_MOUSE_DOWN: u32 = 0x3fd;
 pub const KEYCODE_MOUSE_UP: u32 = 0x3fe;
 pub const MAX_SPECIAL_NAME_BYTES: usize = 32;
+/// Largest accepted relative keyboard resize delta per axis (pixels).
+pub const MAX_RESIZE_PIXELS: i32 = 1024;
 
 /// Validated bounded inline named special-workspace token (Copy).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -94,6 +96,7 @@ pub enum NativeAction {
     ToggleSpecial(SpecialName),
     MoveFocusedToSpecial(SpecialName),
     MoveFocusedToSpecialFollow(SpecialName),
+    Resize { x: i32, y: i32 },
 }
 
 const NATIVE_TOKENS: &[(&str, NativeAction)] = &[
@@ -136,6 +139,15 @@ impl NativeAction {
         if kind == "move_focused_to_special" {
             return SpecialName::parse(raw).map(Self::MoveFocusedToSpecial);
         }
+        if kind == "resize" {
+            let (x_raw, y_raw) = raw.split_once(':')?;
+            let x = parse_resize_delta(x_raw)?;
+            let y = parse_resize_delta(y_raw)?;
+            if x == 0 && y == 0 {
+                return None;
+            }
+            return Some(Self::Resize { x, y });
+        }
         let n = parse_slot(raw)?;
         match kind {
             "switch_workspace" => Some(Self::SwitchWorkspace(n)),
@@ -161,9 +173,30 @@ impl NativeAction {
             Self::MoveFocusedToSpecialFollow(name) => {
                 format!("move_special_follow:{}", name.as_str())
             }
+            Self::Resize { x, y } => format!("resize:{x}:{y}"),
             _ => String::new(),
         }
     }
+}
+
+fn parse_resize_delta(raw: &str) -> Option<i32> {
+    let (negative, digits) = match raw.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, raw),
+    };
+    if digits.is_empty()
+        || digits.len() > 4
+        || !digits.bytes().all(|b| b.is_ascii_digit())
+        || (digits.len() > 1 && digits.starts_with('0'))
+        || (negative && digits == "0")
+    {
+        return None;
+    }
+    let value: i32 = digits.parse().ok()?;
+    if value > MAX_RESIZE_PIXELS {
+        return None;
+    }
+    Some(if negative { -value } else { value })
 }
 
 fn parse_slot(raw: &str) -> Option<usize> {

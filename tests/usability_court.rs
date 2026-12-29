@@ -26,7 +26,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use common::capture::{array_field, bool_field, str_field, u64_field};
-use common::{parse_wm_layout, FixtureClient, LockFixtureClient, SessionProc};
+use common::{parse_wm_layout, wait_until, FixtureClient, LockFixtureClient, SessionProc};
 use pikes::core::control::{ControlAction, ControlCommand, InspectTarget, JsonValue};
 use rustix::process::Signal;
 
@@ -49,11 +49,14 @@ const BTN_LEFT: u32 = 272;
 const MOD_SHIFT: u32 = 1;
 const MOD_CTRL: u32 = 4;
 const MOD_NUMLOCK: u32 = 16;
+const MOD_SUPER: u32 = 64;
 const MOD_ALTGR: u32 = 128;
 
 const KEY_ESC: u32 = 1;
 const KEY_FR_2: u32 = 3;
 const KEY_FR_0: u32 = 11;
+const KEY_MINUS: u32 = 12;
+const KEY_EQUAL: u32 = 13;
 const KEY_DE_SS: u32 = 12;
 const KEY_DE_DEAD_ACUTE: u32 = 13;
 const KEY_BACKSPACE: u32 = 14;
@@ -1878,8 +1881,8 @@ fn everyday_real_application_usability_court_summary() {
             s.get("adapter_connected").map(String::as_str) == Some("1")
                 && s.get("bindings_installed").map(String::as_str) == Some("1")
                 && status_u64(s, "bindings_generation") == 1
-                && status_u64(s, "bindings_records") == 194
-                && status_u64(s, "bindings_native") == 55
+                && status_u64(s, "bindings_records") == 206
+                && status_u64(s, "bindings_native") == 67
                 && status_u64(s, "bindings_aliases") == 88
                 && status_u64(s, "bindings_globals") == 51
                 && s.get("bindings_rejected").map(String::as_str) == Some("0")
@@ -1888,18 +1891,133 @@ fn everyday_real_application_usability_court_summary() {
     );
     wait_adapter_log(
         &mut adapter,
-        "event install_ok reload=0 gen=1 records=194 native=55 aliases=88 skipped=58 duplicate_shadows=0 globals=51",
+        "event install_ok reload=0 gen=1 records=206 native=67 aliases=88 skipped=46 duplicate_shadows=0 globals=51",
         "pinned Omarchy install summary",
     );
     assert_eq!(initial["adapter_installs_ok"], "1");
     assert_eq!(initial["adapter_installs_rejected"], "0");
     lines.push(
-        "scenario=omarchy_pinned_install result=PASS adapter=pikes-compat-lua+lua-5.5.1 records=194 native=55 aliases=88 globals=51 skipped=58 rejected=0".to_string(),
+        "scenario=omarchy_pinned_install result=PASS adapter=pikes-compat-lua+lua-5.5.1 records=206 native=67 aliases=88 globals=51 skipped=46 rejected=0".to_string(),
     );
 
     let mut broker_b = InputBroker::connect(&sess_b);
     broker_b.hello("usability-lua-broker");
     wait_source_connected(&sess_b);
+
+    // --- Pinned Omarchy keyboard resize with real foot + trusted input ---
+    let fixture_dir_b = sess_b.runtime_dir.join("fixtures");
+    let terminal_bin_b = compile_fixture(
+        &fixture_dir_b,
+        "terminal_keys.c",
+        TERMINAL_KEYS_SRC,
+        "terminal_keys",
+        "gcc",
+        None,
+        &[],
+    );
+    let mut foot_a = spawn_terminal_keys(&sess_b, &terminal_bin_b, "resize-foot-a");
+    let mut foot_b = spawn_terminal_keys(&sess_b, &terminal_bin_b, "resize-foot-b");
+    wait_terminal_ready(&mut foot_a, APP_T);
+    wait_terminal_ready(&mut foot_b, APP_T);
+    wait_until(
+        || {
+            let ws = inspect_workspace(&sess_b);
+            array_field(&ws, "windows")
+                .iter()
+                .filter(|w| w.field("app_id").and_then(JsonValue::as_str) == Some("foot"))
+                .count()
+                == 2
+        },
+        APP_T,
+        "two real foot windows for resize",
+    )
+    .expect("two real foot windows mapped");
+    let pinned_resize_layout = |x0: i32, w0: u32, x1: i32, w1: u32| {
+        sess_b.wait_status(
+            |s| {
+                parse_wm_layout(s).is_ok_and(|l| {
+                    l.iter().filter(|e| e.visible).count() == 2
+                        && l.iter().any(|e| {
+                            e.x == x0
+                                && e.y == 12
+                                && e.tile_w == w0
+                                && e.tile_h == 216
+                                && !e.focused
+                        })
+                        && l.iter().any(|e| {
+                            e.x == x1 && e.y == 12 && e.tile_w == w1 && e.tile_h == 216 && e.focused
+                        })
+                })
+            },
+            T,
+            "pinned foot resize layout",
+        )
+    };
+    pinned_resize_layout(12, 141, 167, 141);
+    let background = pikes::backend::software::BACKGROUND;
+    let pixel_is_bg = |pixels: &[u8], x: usize, y: usize| {
+        let i = (y * 320 + x) * 4;
+        pixels[i..i + 4] == background[..]
+    };
+    wait_until(
+        || {
+            sess_b.read_output().is_some_and(|(_, pixels)| {
+                !pixel_is_bg(&pixels, 60, 120) && pixel_is_bg(&pixels, 160, 120)
+            })
+        },
+        APP_T,
+        "initial foot paint under pinned geometry",
+    )
+    .expect("initial foot resize paint oracle");
+    broker_b.modifiers(MOD_SUPER, 0, 0, 0);
+    broker_b.tap(KEY_MINUS);
+    broker_b.modifiers(0, 0, 0, 0);
+    pinned_resize_layout(12, 41, 67, 241);
+    wait_until(
+        || {
+            sess_b.read_output().is_some_and(|(_, pixels)| {
+                pixel_is_bg(&pixels, 60, 120) && !pixel_is_bg(&pixels, 160, 120)
+            })
+        },
+        APP_T,
+        "resized foot boundary pixel oracle",
+    )
+    .expect("resized foot pixel boundary oracle");
+    let st = sess_b.status();
+    assert_eq!(st["bindings_generation"], "1");
+    assert_eq!(st["bindings_records"], "206");
+    assert_eq!(st["bindings_native"], "67");
+    broker_b.modifiers(MOD_SUPER, 0, 0, 0);
+    broker_b.tap(KEY_EQUAL);
+    broker_b.modifiers(0, 0, 0, 0);
+    pinned_resize_layout(12, 141, 167, 141);
+    wait_until(
+        || {
+            sess_b.read_output().is_some_and(|(_, pixels)| {
+                !pixel_is_bg(&pixels, 60, 120) && pixel_is_bg(&pixels, 160, 120)
+            })
+        },
+        APP_T,
+        "restored foot boundary pixel oracle",
+    )
+    .expect("restored foot pixel boundary oracle");
+    foot_a.assert_alive("foot resize a");
+    foot_b.assert_alive("foot resize b");
+    foot_a.terminate();
+    foot_b.terminate();
+    wait_until(
+        || {
+            let ws = inspect_workspace(&sess_b);
+            array_field(&ws, "windows").is_empty()
+        },
+        T,
+        "foot windows retired before proof reload",
+    )
+    .expect("foot windows retired");
+    wait_quiet(&sess_b, "post-resize foot retirement");
+    lines.push(format!(
+        "scenario=omarchy_keyboard_resize result=PASS app=foot-{foot_version} bindings=SUPER+code:20/21 input=trusted-source before=12+141,167+141 resized=12+41,67+241 restored=12+141,167+141 pixel_oracle=background_gap_swap bindings_generation=1 records=206 native=67"
+    ));
 
     // Bare non-typing pinned tokens (media/brightness/PRINT) install with
     // configured locked/repeating options; a locked native record is skipped.
@@ -1998,7 +2116,6 @@ fn everyday_real_application_usability_court_summary() {
     ));
 
     // --- Locked/repeating options with a real GTK app focused ---
-    let fixture_dir_b = sess_b.runtime_dir.join("fixtures");
     let gtk_bin_b = compile_fixture(
         &fixture_dir_b,
         "gtk_app.c",
