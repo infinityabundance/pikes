@@ -1947,3 +1947,52 @@ D56/D58/D59/D61/D62/D63/D64/D65/D66/D67/D68/D73/D82/D83/D84/D85/D86/D87/D88/D89/
   script execution in an interactive shell, no authority/hot-path/protocol/
   canonical-output change, no new dependency, and internal lab-only commands
   remain outside the 19-command user-facing help registry.
+
+### D158 measured addition (fail-closed bounded input-region overflow)
+
+- **Scope:** pure `src/core/input.rs` explicit `SurfaceInputRegion` overflow
+  state and fail-closed construction/lookup plus `src/session/wayland.rs`
+  custom `wl_region` dispatch early 65-positive-op per-region cap and static
+  status error; `committed_input_region` conversion doc update. No new
+  protocol/global/crate/dependency/`Cargo.lock`/lab image change and no code
+  moved out of the trusted boundary or excluded. Tests add 3 default
+  `tests/input_region.rs` cases, 1 pure `core::input` case/test update and 1
+  `tests/agent_input.rs` target-bound regression.
+- **SLOC (no ceiling revision):** fresh bounded lab `budget-1798509162` /
+  `test-1798509079`: authority **41,676/42,500 SLOC** in 48 files (was 41,628;
+  +48: `src/core/input.rs` 1,412, `src/session/wayland.rs` 2,939), 824 SLOC
+  headroom; `src/session/mod.rs` raw **6,816/6,830** unchanged; focused
+  `control.rs` 3,013/3,060, `control_presentation.rs` 464/475,
+  `control_plane.rs` 2,021/2,050, `control_cli.rs` 1,243/1,260 unchanged;
+  renderer 1,936/1,980, nested presenter 1,214/1,225, adapter Rust 3,935/4,030,
+  Lua shim 777/800, client presentation 3,116/3,250 unchanged. Complete
+  deployment **51,877/52,900 SLOC** (authority 41,676 + renderer 1,936 + nested
+  presenter 1,214 + adapter 3,935 + client presentation 3,116; was 51,829;
+  +48; 1,023 headroom ~1.9%). No ceiling revision is needed: the required
+  pure fail-closed state and bounded dispatch fit inside the existing
+  authority/deployment ceilings.
+- **Footprint (no ceiling revision):** fresh `budget-1798509162` /
+  `footprint-1798509221` `budget_verdict=yes`: authority unstripped
+  **36,109,552/37,300,000 B** (+60,344) and stripped **4,199,848/4,220,000 B**
+  (+7,680; 20,152 B ~0.48% headroom); Lua adapter 2,074,896/2,500,000 and
+  616,920/1,048,576 B, Hyprland adapter 1,848,240/1,925,000 and 515,176/536,000
+  B unchanged; combined deployment stripped **5,331,944/5,430,000 B** (was
+  5,324,264; +7,680; 98,056 B ~1.8% headroom); ready RSS 5,016/6,144 KiB budget
+  and baseline 4,920/6,144 KiB; idle CPU 0 ns/10,000,000 and ctx 0/20; deps 64
+  normal / 70 all / 125 lock; hook strings absent. Existing ceilings retained
+  with measured headroom; no numeric ceiling in `lab/budgets.env` changed.
+- **Validation:** `doctor-1798509009` PASS; `fmt-1798509013` PASS;
+  `clippy-1798509019` PASS; feature clippy `shell-1798509059` PASS; focused
+  pure `shell-1798509039` 13 passed/0 failed; focused integration
+  `shell-1798509046` 10 passed/0 failed; focused agent regression
+  `shell-1798509054` 1 passed/0 failed; full `test-1798509079` **556 passed /
+  0 failed / 46 ignored**; `real-apps-court-1798509224` PASS 2/0; initial
+  `omarchy-court-1798509232` FAIL 5/2 on existing strict shell
+  `accepted_connections` equality after recovery, isolated rerun
+  `shell-1798509353` PASS 1/0 and full rerun `omarchy-court-1798509371` PASS
+  7/0; browser court NOT RUN. See `docs/decisions.md` D158,
+  `docs/evidence.md` D158 and `docs/contracts.md` §67.
+- **Non-claims:** no arbitrary-size regions; >64 valid ops fail closed
+  click-through rather than approximate; no new protocol/dependency; no
+  change to keyboard focus/stacking/lock/popup-grab capture, pointer
+  constraints/cursor/touch, or physical GPU/DRM/input/seat/login claims.

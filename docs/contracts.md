@@ -8775,9 +8775,15 @@ accelerated paths.
   `MAX_INPUT_REGION_RECTS=64` ordered `InputRegionRect` values with
   `InputRegionOp::Add`/`Subtract` in surface-local coordinates. Only positive
   width/height rectangles are retained; non-positive rectangles are skipped.
-  Rectangles beyond the cap are ignored deterministically. `None` means the
-  protocol default whole surface; `Some(empty)` excludes every point (fully
-  click-through). Points are tested by mapping the output-space point through
+  D147/D153 historically retained the first 64 rectangles and ignored later
+  ones deterministically; D158 supersedes that truncation (see §67):
+  encountering a 65th positive rectangle yields an explicit overflow region
+  (`is_overflow() == true`) with no retained rectangles (`rects()` empty,
+  `is_empty()` true) and `contains_local`/`region_hit` false everywhere
+  (fail-closed click-through), so a dropped subtract can never widen the
+  region. `None` means the protocol default whole surface; `Some(empty)`
+  excludes every point (fully click-through), and overflow is also
+  click-through. Points are tested by mapping the output-space point through
   `InputRect::to_surface_local`, honoring clipped/mapping origins for layer
   popups; hit testing first requires the mapping rectangle to contain the point
   and then requires the effective surface-local region to include it.
@@ -9642,3 +9648,89 @@ accelerated paths.
   completion scripts become non-deterministic, write files, call external
   commands, embed environment/time data or ANSI, or mishandle shell arguments;
   `control_cli` exceeds budget or non-help CLI behavior/error tests change.
+
+## 67. Fail-closed bounded `wl_surface` input-region overflow (D158)
+
+- **Scope / boundary.** Extends the D147/D153 bounded input-region subset;
+  no new protocol, global, crate, dependency, `Cargo.lock` package or lab
+  image/manifest change. Pure `src/core/input.rs` gains explicit overflow
+  state on `SurfaceInputRegion`; `src/session/wayland.rs` replaces the
+  `delegate_dispatch!` wl_region delegation with a custom
+  `Dispatch<wl_region::WlRegion, RegionUserData, SessionState>`; `committed_input_region`
+  in `src/session/surface.rs` converts the committed attributes through
+  `SurfaceInputRegion::from_rects`. Keyboard focus, stacking, lock surfaces,
+  popup-grab capture and interface support stay unchanged.
+- **Pure overflow semantics.** Non-positive width/height rectangles are
+  protocol no-ops and are skipped without counting toward
+  `MAX_INPUT_REGION_RECTS=64`. Up to 64 positive ordered Add/Subtract rectangles
+  evaluate exactly as before. If construction encounters a 65th positive
+  rectangle, it returns an overflowed region with no retained rectangles
+  (`is_overflow() == true`, `rects()` empty, `is_empty()` true) whose
+  `contains_local`/`region_hit` is false everywhere (fail-closed click-through);
+  `SurfaceInputRegion::overflow()` constructs the same state explicitly. This
+  supersedes the D147/D153 behavior of ignoring rectangles beyond the cap,
+  specifically so a 65th subtract can never be dropped into an over-inclusive
+  clickable region. `None` remains the whole surface; `Some(empty)` and overflow
+  are click-through.
+- **Early per-region cap and error surfacing.** The custom dispatch skips
+  non-positive Add/Subtract requests locally so they never accumulate in
+  Smithay. For positive ops it inspects
+  `get_region_attributes(region).rects.len()` (bounded <=65): at 64 stored
+  rectangles it sets the static sanitized status error
+  `input region overflow: fail-closed` via `set_last_error` (visible as
+  `last_worker_error`) and forwards that one op so Smithay stores 65; above 65
+  stored rectangles it ignores the new op, bounding each region at 65
+  rectangles with at most 65-rect scans. All other requests (including
+  Destroy) and all forwarded ops delegate to
+  `<CompositorState as Dispatch<wl_region::WlRegion, RegionUserData,
+  SessionState>>::request`, preserving Smithay behavior including
+  `client_scale` conversion. No protocol error or disconnect is sent and no
+  journal entries are added; repeated ops on an overflowed region stay bounded
+  and do not spam the error. `committed_input_region` then yields the overflow
+  fail-closed region for the committed surface.
+- **Tests and evidence.** Pure `src/core/input.rs` tests cover exact behavior
+  through 64, 65 adds overflow, 64 adds + subtract-as-65th overflow (no
+  truncated accept), exact subtracts within the bound, non-positive ops beyond
+  the cap not overflowing, and overflow rejecting all points. Default
+  `tests/input_region.rs` has 10 real Wayland SHM client tests (2 D147 + 5 D153
+  + 3 D158): 64 adds + 65th subtract fails closed click-through with
+  `last_worker_error` containing `input region overflow`, no client click
+  delivery, no disconnect, and recovery via a valid region or clear; 64 adds +
+  150 non-positive ops stay exact without overflow; 65 adds and 140 positive
+  ops stay bounded fail-closed without panic/disconnect. `tests/agent_input.rs`
+  adds 1 target-bound regression where an authorized `pointer_click` on an
+  overflowed window returns `no_target` with no client button event and a valid
+  region restores delivery. Fresh bounded-lab validation:
+  `doctor-1798509009` PASS; `fmt-1798509013` PASS; `clippy-1798509019` PASS;
+  feature clippy `shell-1798509059` PASS; focused pure
+  `shell-1798509039` 13 passed/0 failed; focused integration
+  `shell-1798509046` 10 passed/0 failed; focused agent regression
+  `shell-1798509054` 1 passed/0 failed; full `test-1798509079` **556 passed /
+  0 failed / 46 ignored**; `budget-1798509162` PASS; `footprint-1798509221`
+  `budget_verdict=yes`; `real-apps-court-1798509224` PASS 2/0;
+  `omarchy-court-1798509232` FAIL 5/2 on existing strict
+  `accepted_connections` equality after recovery (layer-IPC 6 expected/got 8;
+  ToplevelManager 52 expected/got 54), isolated rerun `shell-1798509353` PASS
+  1/0 and full rerun `omarchy-court-1798509371` PASS 7/0. Browser court NOT
+  RUN.
+- **Budget / footprint.** Authority **41,676/42,500 SLOC** (+48; 48 files),
+  `src/session/mod.rs` raw **6,816/6,830** unchanged; deployment
+  **51,877/52,900 SLOC**; authority unstripped **36,109,552/37,300,000 B** and
+  stripped **4,199,848/4,220,000 B**; combined deployment stripped
+  **5,331,944/5,430,000 B**; all ceilings unchanged with no measured revision.
+- **Non-claims.** No arbitrary-size input regions; more than 64 valid ordered
+  ops fail closed click-through rather than approximating; no new protocol/
+  crate/lab change; no change to keyboard focus, stacking, lock, popup-grab
+  capture, pointer constraints, cursor shape or touch; no client disconnect or
+  protocol error; overflow applies per `wl_region` object (including opaque
+  region objects) with the static status message; no physical GPU/DRM/input/
+  seat/login, real toolkit/browser or full-shell dependency change claim. The
+  two initial omarchy-court failures are pre-existing transient shell
+  connection-count assertions in tests untouched by D158; both passing reruns
+  are recorded and no connection-acceptance code changed.
+- **Reverse if:** >64 positive ops ever produces a hit (truncated or empty
+  region reports `is_overflow() == false`, non-empty `rects()`, or
+  `contains_local` true); a 65th subtract leaves an over-inclusive region;
+  overflow status is missing or a client is disconnected/protocol-errored for
+  bounded ops; non-positive ops count/overflow; a `wl_region` accumulates more
+  than 65 rectangles; real clients/shell regress; or budgets are exceeded.

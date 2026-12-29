@@ -916,3 +916,220 @@ fn toplevel_input_region_survives_worker_recovery() {
 
     sess.quit();
 }
+
+#[test]
+fn toplevel_input_region_overflow_fails_closed_and_recovers() {
+    let mut sess = SessionProc::launch(1000, 3000, None);
+    sess.wait_epoch_running(1, T);
+    let mut lower = SurfaceClient::connect(&sess.socket_path, true).expect("connect lower");
+    map_toplevel_with(
+        &mut lower,
+        1,
+        "pikes.input.overflow.lower",
+        RED,
+        100,
+        80,
+        None,
+        None,
+    );
+    wait_quiet(&sess, "overflow lower mapped");
+    ctl_ok(&sess, "synthetic-pointer-move 10 10");
+    let lower_key = wait_pointer_focus_set(&sess, "overflow lower focus");
+
+    let mut upper = SurfaceClient::connect(&sess.socket_path, true).expect("connect upper");
+    map_toplevel_with(
+        &mut upper,
+        1,
+        "pikes.input.overflow.upper",
+        BOTTOM,
+        100,
+        80,
+        None,
+        None,
+    );
+    wait_quiet(&sess, "overflow upper mapped");
+    let upper_id = upper.surface_id(1).expect("upper id");
+    ctl_ok(&sess, "synthetic-pointer-move 10 10");
+    let upper_key = wait_pointer_focus_other(&sess, &[&lower_key], "overflow upper focus");
+    wait_pointer_enter(&mut upper, upper_id, 10.0, 10.0, "upper before overflow");
+    assert_eq!(sess.status()["last_worker_error"], "-");
+
+    // 64 adds cover the whole window and the 65th op is a subtract of the same
+    // area. Dropping that subtract (the old truncation) would leave an
+    // over-inclusive clickable region; overflow must fail closed instead.
+    let mut rects: Vec<FixtureRegionRect> = (0..64)
+        .map(|_| FixtureRegionRect::add(0, 0, 100, 80))
+        .collect();
+    rects.push(FixtureRegionRect::subtract(0, 0, 100, 80));
+    commit_region(&mut upper, 1, &rects);
+    wait_pointer_focus(&sess, &lower_key, "overflow region click-through to lower");
+    let status = sess.status();
+    assert!(
+        status["last_worker_error"].contains("input region overflow"),
+        "overflow error not surfaced: {:?}",
+        status["last_worker_error"]
+    );
+    assert!(
+        upper.protocol_error().is_none(),
+        "overflow must not disconnect the client"
+    );
+
+    // The overflowed window receives no clicks; the lower window receives them.
+    let lower_buttons = lower.pointer_buttons().len();
+    let upper_buttons = upper.pointer_buttons().len();
+    ctl_ok(&sess, "synthetic-pointer-button 272 pressed");
+    ctl_ok(&sess, "synthetic-pointer-button 272 released");
+    lower
+        .wait_until(
+            |s| s.pointer_buttons.len() >= lower_buttons + 2,
+            T,
+            "overflow click-through lower buttons",
+        )
+        .expect("lower button events");
+    upper.pump(Duration::from_millis(20)).expect("upper pump");
+    assert_eq!(
+        upper.pointer_buttons().len(),
+        upper_buttons,
+        "overflowed window received click-through input"
+    );
+
+    // A fresh valid region restores target focus/routing and clearing restores
+    // the whole-surface default.
+    commit_region(&mut upper, 1, &[FixtureRegionRect::add(10, 10, 30, 20)]);
+    move_and_expect(&sess, 20, 20, &upper_key, "valid region restores upper");
+    move_and_expect(&sess, 60, 60, &lower_key, "valid region outside");
+    upper.clear_input_region(1).expect("clear overflow region");
+    upper.commit_empty(1).expect("clear overflow commit");
+    move_and_expect(
+        &sess,
+        60,
+        60,
+        &upper_key,
+        "cleared region restores whole surface",
+    );
+
+    sess.quit();
+}
+
+#[test]
+fn toplevel_input_region_nonpositive_ops_after_cap_do_not_overflow() {
+    let mut sess = SessionProc::launch(1000, 3000, None);
+    sess.wait_epoch_running(1, T);
+    let mut lower = SurfaceClient::connect(&sess.socket_path, true).expect("connect lower");
+    map_toplevel_with(
+        &mut lower,
+        1,
+        "pikes.input.nonpositive.lower",
+        RED,
+        100,
+        80,
+        None,
+        None,
+    );
+    wait_quiet(&sess, "nonpositive lower mapped");
+    ctl_ok(&sess, "synthetic-pointer-move 10 10");
+    let lower_key = wait_pointer_focus_set(&sess, "nonpositive lower focus");
+
+    let mut upper = SurfaceClient::connect(&sess.socket_path, true).expect("connect upper");
+    map_toplevel_with(
+        &mut upper,
+        1,
+        "pikes.input.nonpositive.upper",
+        BOTTOM,
+        100,
+        80,
+        None,
+        None,
+    );
+    wait_quiet(&sess, "nonpositive upper mapped");
+    ctl_ok(&sess, "synthetic-pointer-move 10 10");
+    let upper_key = wait_pointer_focus_other(&sess, &[&lower_key], "nonpositive upper focus");
+
+    // 64 positive adds plus many non-positive add/subtract operations must stay
+    // exact: non-positive ops are protocol no-ops and never overflow the cap.
+    let mut rects: Vec<FixtureRegionRect> = (0..64)
+        .map(|_| FixtureRegionRect::add(0, 0, 50, 50))
+        .collect();
+    for i in 0..150 {
+        if i % 2 == 0 {
+            rects.push(FixtureRegionRect::add(0, 0, 0, 50));
+        } else {
+            rects.push(FixtureRegionRect::subtract(0, 0, 50, -1));
+        }
+    }
+    commit_region(&mut upper, 1, &rects);
+    assert_eq!(sess.status()["last_worker_error"], "-");
+    move_and_expect(&sess, 25, 25, &upper_key, "inner add region exact");
+    move_and_expect(&sess, 75, 75, &lower_key, "outside add region");
+    assert_eq!(
+        sess.status()["last_worker_error"],
+        "-",
+        "non-positive ops must not report overflow"
+    );
+    assert!(upper.protocol_error().is_none());
+
+    sess.quit();
+}
+
+#[test]
+fn toplevel_input_region_positive_ops_beyond_cap_fail_closed_and_bounded() {
+    let mut sess = SessionProc::launch(1000, 3000, None);
+    sess.wait_epoch_running(1, T);
+    let mut lower = SurfaceClient::connect(&sess.socket_path, true).expect("connect lower");
+    map_toplevel_with(
+        &mut lower,
+        1,
+        "pikes.input.bound.lower",
+        RED,
+        100,
+        80,
+        None,
+        None,
+    );
+    wait_quiet(&sess, "bounded lower mapped");
+    ctl_ok(&sess, "synthetic-pointer-move 5 5");
+    let lower_key = wait_pointer_focus_set(&sess, "bounded lower focus");
+
+    let mut upper = SurfaceClient::connect(&sess.socket_path, true).expect("connect upper");
+    map_toplevel_with(
+        &mut upper,
+        1,
+        "pikes.input.bound.upper",
+        BOTTOM,
+        100,
+        80,
+        None,
+        None,
+    );
+    wait_quiet(&sess, "bounded upper mapped");
+    ctl_ok(&sess, "synthetic-pointer-move 5 5");
+    let upper_key = wait_pointer_focus_other(&sess, &[&lower_key], "bounded upper focus");
+
+    // 65 positive adds overflow and fail closed even though the first 64 would
+    // have accepted the point.
+    let adds65: Vec<FixtureRegionRect> = (0..65)
+        .map(|_| FixtureRegionRect::add(0, 0, 10, 10))
+        .collect();
+    commit_region(&mut upper, 1, &adds65);
+    wait_pointer_focus(&sess, &lower_key, "65 adds click-through");
+    assert!(sess.status()["last_worker_error"].contains("input region overflow"));
+
+    // Many more positive operations stay bounded and fail closed without
+    // panicking or disconnecting the client.
+    let mut many: Vec<FixtureRegionRect> = (0..70)
+        .map(|_| FixtureRegionRect::add(0, 0, 100, 80))
+        .collect();
+    for _ in 0..70 {
+        many.push(FixtureRegionRect::subtract(10, 10, 20, 20));
+    }
+    commit_region(&mut upper, 1, &many);
+    move_and_expect(&sess, 50, 50, &lower_key, "bounded overflow click-through");
+    assert!(sess.status()["last_worker_error"].contains("input region overflow"));
+    assert!(upper.protocol_error().is_none());
+
+    // A valid region still restores the target afterwards.
+    commit_region(&mut upper, 1, &[FixtureRegionRect::add(0, 0, 100, 80)]);
+    move_and_expect(&sess, 50, 50, &upper_key, "valid region after many ops");
+
+    sess.quit();
+}

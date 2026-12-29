@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use common::capture::{array_field, bool_field, str_field, u64_field};
 use common::surface::{PositionerSpec, SurfaceClient};
-use common::{FixtureLayer, LayerFixtureClient, LockFixtureClient, SessionProc};
+use common::{FixtureLayer, FixtureRegionRect, LayerFixtureClient, LockFixtureClient, SessionProc};
 use pikes::core::control::{
     validate_response_envelope, ControlAction, ControlCommand, InputAction, InputAxis,
     InspectTarget, JsonValue,
@@ -1781,5 +1781,85 @@ fn agent_input_cli_json_human_text_convenience_and_argument_bounds() {
     assert_eq!(client.pointer_buttons().len(), buttons_before);
     assert_eq!(client.keyboard_keys().len(), keys_before);
     assert!(client.protocol_error().is_none());
+    sess.quit();
+}
+
+#[test]
+fn agent_input_does_not_dispatch_to_overflowed_input_region_target() {
+    let exe = canonical_exe();
+    let mut sess = launch_input_wm(&exe);
+    sess.wait_epoch_running(1, T);
+    let mut target = SurfaceClient::connect(&sess.socket_path, true).expect("connect target");
+    create_toplevel_pattern(
+        &mut target,
+        1,
+        "pikes.agent.overflow",
+        Some((0, 0, 120, 90)),
+        7,
+        120,
+        90,
+    )
+    .expect("map overflow target");
+    wait_quiet(&sess, "overflow target mapped");
+    let id = window_id_for_app(&sess, "pikes.agent.overflow");
+
+    // 64 adds cover the window and the 65th operation is a subtract of the
+    // same area; truncation would over-accept, overflow fails closed.
+    let mut rects: Vec<FixtureRegionRect> = (0..64)
+        .map(|_| FixtureRegionRect::add(0, 0, 120, 90))
+        .collect();
+    rects.push(FixtureRegionRect::subtract(0, 0, 120, 90));
+    target.set_input_region(1, &rects).expect("overflow region");
+    target.commit_empty(1).expect("overflow region commit");
+    wait_quiet(&sess, "overflow region committed");
+    assert!(sess.status()["last_worker_error"].contains("input region overflow"));
+    let (session, layout) = session_and_layout(&sess);
+
+    let (_, value) = input_cmd(
+        &sess,
+        id,
+        &session,
+        Some(layout),
+        InputAction::PointerClick {
+            x: 10,
+            y: 20,
+            button: BTN_LEFT,
+        },
+    );
+    assert_error(&value, "no_target");
+    target.pump(Duration::from_millis(20)).expect("target pump");
+    assert!(
+        target.pointer_buttons().is_empty(),
+        "overflowed target received authorized agent click"
+    );
+
+    // A valid bounded region restores target-bound delivery.
+    target
+        .set_input_region(1, &[FixtureRegionRect::add(0, 0, 120, 90)])
+        .expect("valid region");
+    target.commit_empty(1).expect("valid region commit");
+    wait_quiet(&sess, "valid region committed");
+    let (_, value) = input_cmd(
+        &sess,
+        id,
+        &session,
+        None,
+        InputAction::PointerClick {
+            x: 10,
+            y: 20,
+            button: BTN_LEFT,
+        },
+    );
+    assert_ok_dispatched(&value, "pointer_click");
+    target
+        .wait_until(
+            |s| s.pointer_buttons.len() >= 2,
+            T,
+            "target click after valid region",
+        )
+        .expect("target receives click after valid region");
+    assert_eq!(target.pointer_buttons()[0].1, BTN_LEFT);
+    assert!(target.pointer_buttons()[0].2);
+    assert!(!target.pointer_buttons()[1].2);
     sess.quit();
 }

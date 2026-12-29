@@ -11818,3 +11818,114 @@ no host devices, no Python). Artifacts are fresh under `lab/artifacts/`.
   commands, embed environment/time data or ANSI, or reject valid shells/
   missing/unknown/extra arguments incorrectly; `control_cli` grows beyond
   budget or non-help CLI behavior/error tests change.
+
+### D158 evidence — fail-closed bounded input-region overflow
+
+- **Scope:** pure `src/core/input.rs` (`SurfaceInputRegion` explicit
+  `overflow: bool`, `SurfaceInputRegion::overflow()`, `is_overflow()`, fail-closed
+  `from_rects`/`contains_local`, comments updated for
+  `MAX_INPUT_REGION_RECTS=64` no longer ignoring later ops) and
+  `src/session/wayland.rs` custom
+  `Dispatch<wl_region::WlRegion, RegionUserData, SessionState>` replacing the
+  `delegate_dispatch!` line: non-positive Add/Subtract skipped locally;
+  positive ops inspect `get_region_attributes(region).rects.len()` (cloned
+  bounded <=65), set `set_last_error("input region overflow: fail-closed")` at
+  64 stored rects and forward the 65th, drop further positive ops above 65,
+  and delegate all other/forwarded requests to `CompositorState` preserving
+  Smithay behavior including `client_scale`. `committed_input_region` in
+  `src/session/surface.rs` doc updated; conversion already goes through
+  `SurfaceInputRegion::from_rects` and therefore yields overflow fail-closed.
+  No new protocol/global/crate/dependency/`Cargo.lock`/lab image change; no
+  code moved out of the trusted boundary or excluded.
+- **Tests:** `src/core/input.rs` pure tests updated/added: exact through 64,
+  65 adds overflow, 64 adds + 65th subtract overflow with no truncated accept,
+  exact subtracts within bound, non-positive ops after cap skipped without
+  overflow, explicit/constructed overflow rejects all points (13 `core::input`
+  tests total). `tests/input_region.rs` adds 3 default tests (10 total):
+  `toplevel_input_region_overflow_fails_closed_and_recovers` (64 adds + 65th
+  subtract: click-through to lower, `last_worker_error` contains `input region
+  overflow`, no client disconnect, click delivered to lower not overflowed,
+  valid region/clear restores), `toplevel_input_region_nonpositive_ops_after_cap_do_not_overflow`
+  (64 adds + 150 non-positive ops exact and no overflow error), and
+  `toplevel_input_region_positive_ops_beyond_cap_fail_closed_and_bounded`
+  (65 adds and 140 mixed positive ops fail closed, bounded, no disconnect,
+  valid region restores). `tests/agent_input.rs` adds
+  `agent_input_does_not_dispatch_to_overflowed_input_region_target` proving an
+  authorized target-bound `pointer_click` on an overflowed window returns
+  `no_target` with no client button event and a valid bounded region restores
+  delivery.
+- **Validation (fresh bounded lab, serial, `./lab/run` only):**
+  `./lab/run doctor` -> `doctor-1798509009` **PASS**; `./lab/run fmt` ->
+  `fmt-1798509013` **PASS**; `./lab/run clippy` -> `clippy-1798509019`
+  **PASS**; feature clippy `./lab/run shell -- sh -c 'cargo clippy --locked
+  --offline -j 2 --all-targets --features lab-hooks -- -D warnings'` ->
+  `shell-1798509059` **PASS**; focused pure `cargo test --locked --offline
+  --lib core::input::tests` -> `shell-1798509039` **13 passed / 0 failed**
+  (147 filtered out); focused integration `cargo test --locked --offline
+  --features lab-hooks --test input_region -- --test-threads=1` ->
+  `shell-1798509046` **10 passed / 0 failed**; focused agent regression
+  `cargo test ... --test agent_input
+  agent_input_does_not_dispatch_to_overflowed_input_region_target` ->
+  `shell-1798509054` **1 passed / 0 failed**; full `./lab/run test` ->
+  `test-1798509079` **556 passed / 0 failed / 46 ignored** (73 s, peak
+  2,409,226,240 B, oom 0; prior 551/0/46, +5 new default tests);
+  `./lab/run budget` -> `budget-1798509162` **PASS** (`budget_verdict=PASS`,
+  52 s, peak 1,092,231,168 B, oom 0; ready RSS 5,016/6,144 KiB; idle CPU 0
+  ns/ctx 0); `./lab/run footprint` -> `footprint-1798509221`
+  **`budget_verdict=yes`** (baseline RSS 4,920/6,144 KiB, 0 s peak 86,085,632 B,
+  oom 0). `./lab/run real-apps-court` -> `real-apps-court-1798509224`
+  **PASS 2/0** (GTK3/Qt6 matrix 10/10, layer-bar menus/recovery PASS, 5.16 s
+  test / 5 s container, peak 346,677,248 B, oom 0). `./lab/run omarchy-court`
+  -> `omarchy-court-1798509232` **FAIL 5 passed / 2 failed** (74 s, peak
+  576,827,392 B, oom 0): existing strict `accepted_connections` assertions
+  after worker recovery in `unmodified_omarchy_shell_layer_ipc_menu_worker_recovery`
+  (line 3387, expected "6", got "8") and
+  `unmodified_omarchy_shell_toplevel_manager_tracks_active_window` (line 6381,
+  expected "52", got "54"); all other five real-shell leaves (including
+  hyprland IPC, focus grab, global shortcut, idle, slice) passed. Isolated
+  rerun `./lab/run shell -- sh -c 'cargo test --locked --offline --features
+  lock-fixture,lab-hooks -j 2 --test omarchy_court -- --ignored
+  --test-threads=1 --nocapture
+  unmodified_omarchy_shell_layer_ipc_menu_worker_recovery'` ->
+  `shell-1798509353` **PASS 1/0** (2.45 s). Full rerun `./lab/run
+  omarchy-court` -> `omarchy-court-1798509371` **PASS 7/0** (54.85 s, peak
+  222,212,096 B, oom 0), all real-shell leaves including ToplevelManager and
+  idle. The failing tests' own `qs ipc` client invocations are known transient
+  Wayland connections (pre-accepted counts 6 and 52 match shell + qs calls);
+  no connection acceptance code changed. Minimal reproducer is the two named
+  existing tests under the full court invocation; both pass in the reruns.
+  Browser court **NOT RUN** (not requested).
+- **Budget/footprint (ceilings unchanged; no measured revision):** authority
+  **41,676/42,500 SLOC** in 48 files (was 41,628; +48 in `src/core/input.rs`
+  1,412 and `src/session/wayland.rs` 2,939), `src/session/mod.rs` raw
+  **6,816/6,830** unchanged, focused control budgets unchanged (`control.rs`
+  3,013/3,060, `control_presentation.rs` 464/475, `control_plane.rs`
+  2,021/2,050, `control_cli.rs` 1,243/1,260), renderer 1,936/1,980, nested
+  presenter 1,214/1,225, adapter Rust 3,935/4,030, Lua shim 777/800, client
+  presentation 3,116/3,250; deployment **51,877/52,900 SLOC** (was 51,829;
+  +48; 1,023 headroom ~1.9%). Binary footprint from
+  `budget-1798509162`/`footprint-1798509221`: authority unstripped
+  **36,109,552/37,300,000 B** (+60,344), stripped **4,199,848/4,220,000 B**
+  (+7,680; 20,152 B ~0.48% headroom); Lua adapter 2,074,896/2,500,000 and
+  616,920/1,048,576 B, Hyprland adapter 1,848,240/1,925,000 and 515,176/536,000
+  B unchanged; combined deployment stripped **5,331,944/5,430,000 B** (was
+  5,324,264; +7,680; 98,056 B ~1.8% headroom); deps 64 normal / 70 all / 125
+  lock; hook strings absent. Rationale for keeping existing ceilings is in
+  `docs/decisions.md` D158, `docs/architecture-budget.md` D158 and
+  `lab/budgets.env` D158; `docs/contracts.md` §57/§67.
+- **Non-claims:** no arbitrary-size input regions; more than 64 valid ordered
+  operations fail closed click-through rather than being approximated; no new
+  protocol/global/crate/dependency/`Cargo.lock`/lab image change; no change to
+  keyboard focus, stacking, lock surfaces, popup-grab capture, pointer
+  constraints, cursor shape or touch; overflow is per `wl_region` object and the
+  early cap applies to all `wl_region` ops (including opaque regions) with the
+  static status message; no client disconnect/protocol error/journal spam; no
+  physical GPU/DRM/input/seat/login or full-shell certification claim.
+- **Reverse if:** a region with more than 64 positive ordered operations ever
+  contains a point (`is_overflow()` false, non-empty `rects()`, `is_empty()`
+  false or `contains_local` true); a 65th subtract yields an over-inclusive
+  clickable region; a 65th positive op is silently dropped instead of failing
+  closed or status is missing; non-positive ops trigger overflow/count toward
+  the cap; a `wl_region` exceeds 65 rectangles; real clients/shell regress or
+  receive protocol errors/disconnects from the custom dispatch; or any
+  budget/footprint ceiling is exceeded.

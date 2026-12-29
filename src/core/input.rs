@@ -58,8 +58,9 @@ pub const MAX_AXIS_VALUE: f64 = 4096.0;
 /// Axis index values matching `wl_pointer.axis`.
 pub const AXIS_VERTICAL: u32 = 0;
 pub const AXIS_HORIZONTAL: u32 = 1;
-/// Maximum ordered add/subtract rectangles retained per committed surface
-/// input region. Rectangles beyond this bound are ignored deterministically.
+/// Maximum ordered add/subtract rectangles accepted per committed surface
+/// input region. A region with more positive rectangles fails closed
+/// (click-through) instead of being truncated or approximated.
 pub const MAX_INPUT_REGION_RECTS: usize = 64;
 
 type LayerHitRank = (u32, u64, u8, u64, u64, u64);
@@ -131,10 +132,14 @@ impl InputRegionRect {
 /// surface-local coordinates. Rectangles are evaluated in order: `Add`
 /// includes, `Subtract` excludes. An empty region excludes every point
 /// (fully click-through). `None` at the owning surface means the default
-/// whole-surface region.
+/// whole-surface region. A region built from more than
+/// `MAX_INPUT_REGION_RECTS` positive rectangles is marked overflowed,
+/// retains no rectangles and excludes every point (fail-closed click-through)
+/// so dropping an operation can never widen the clickable region.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SurfaceInputRegion {
     rects: Vec<InputRegionRect>,
+    overflow: bool,
 }
 
 impl SurfaceInputRegion {
@@ -142,24 +147,41 @@ impl SurfaceInputRegion {
         Self::default()
     }
 
+    /// Explicit fail-closed region that rejects every point.
+    pub fn overflow() -> Self {
+        Self {
+            rects: Vec::new(),
+            overflow: true,
+        }
+    }
+
     /// Build a region from ordered rectangles, skipping non-positive
-    /// dimensions and capping retained rectangles at `MAX_INPUT_REGION_RECTS`.
+    /// dimensions. If more than `MAX_INPUT_REGION_RECTS` positive rectangles
+    /// are encountered, the result is overflowed with no retained rectangles
+    /// and rejects every point.
     pub fn from_rects<I: IntoIterator<Item = InputRegionRect>>(rects: I) -> Self {
         let mut out = Vec::new();
         for rect in rects {
-            if out.len() >= MAX_INPUT_REGION_RECTS {
-                break;
-            }
             if rect.width <= 0 || rect.height <= 0 {
                 continue;
             }
+            if out.len() >= MAX_INPUT_REGION_RECTS {
+                return Self::overflow();
+            }
             out.push(rect);
         }
-        Self { rects: out }
+        Self {
+            rects: out,
+            overflow: false,
+        }
     }
 
     pub fn rects(&self) -> &[InputRegionRect] {
         &self.rects
+    }
+
+    pub fn is_overflow(&self) -> bool {
+        self.overflow
     }
 
     pub fn is_empty(&self) -> bool {
@@ -167,6 +189,9 @@ impl SurfaceInputRegion {
     }
 
     pub fn contains_local(&self, x: i32, y: i32) -> bool {
+        if self.overflow {
+            return false;
+        }
         let mut inside = false;
         for rect in &self.rects {
             if rect.contains(x, y) {
@@ -1112,7 +1137,8 @@ impl InputState {
 
     /// True when output-space `(x, y)` is inside `rect` and, if committed,
     /// inside its surface-local input region. `None` is the default
-    /// whole-surface region; `Some(empty)` excludes every point.
+    /// whole-surface region; `Some(empty)` and overflowed regions exclude
+    /// every point.
     fn region_hit(rect: InputRect, region: &Option<SurfaceInputRegion>, x: i32, y: i32) -> bool {
         if !rect.contains(x, y) {
             return false;
@@ -2049,14 +2075,92 @@ mod tests {
         assert_eq!(skipped.rects().len(), 1);
         assert!(skipped.contains_local(1, 1));
 
-        // Retained rectangles are capped deterministically at the documented
-        // bound; rectangles beyond the cap are ignored.
-        let rects = (0..MAX_INPUT_REGION_RECTS + 8)
-            .map(|i| InputRegionRect::add(i as i32, 0, 1, 1).unwrap());
-        let capped = SurfaceInputRegion::from_rects(rects);
-        assert_eq!(capped.rects().len(), MAX_INPUT_REGION_RECTS);
-        assert!(capped.contains_local((MAX_INPUT_REGION_RECTS - 1) as i32, 0));
-        assert!(!capped.contains_local(MAX_INPUT_REGION_RECTS as i32, 0));
+        // Exactly the documented bound stays exact.
+        let exact_rects: Vec<InputRegionRect> = (0..MAX_INPUT_REGION_RECTS)
+            .map(|i| InputRegionRect::add(i as i32, 0, 1, 1).unwrap())
+            .collect();
+        let exact = SurfaceInputRegion::from_rects(exact_rects.clone());
+        assert!(!exact.is_overflow());
+        assert_eq!(exact.rects().len(), MAX_INPUT_REGION_RECTS);
+        assert!(exact.contains_local((MAX_INPUT_REGION_RECTS - 1) as i32, 0));
+        assert!(!exact.contains_local(MAX_INPUT_REGION_RECTS as i32, 0));
+
+        // One more positive rectangle fails closed rather than truncating.
+        let overflow = SurfaceInputRegion::from_rects(
+            exact_rects
+                .into_iter()
+                .chain(std::iter::once(InputRegionRect::add(0, 0, 1, 1).unwrap())),
+        );
+        assert!(overflow.is_overflow());
+        assert!(overflow.is_empty());
+        assert!(overflow.rects().is_empty());
+        assert!(!overflow.contains_local(0, 0));
+        assert!(!overflow.contains_local((MAX_INPUT_REGION_RECTS - 1) as i32, 0));
+    }
+
+    #[test]
+    fn surface_input_region_overflow_is_fail_closed_for_subtract_and_nonpositive_ops() {
+        // A subtract as the 65th positive op must not be dropped into a
+        // truncated over-inclusive region.
+        let mut rects = vec![InputRegionRect::add(0, 0, 100, 100).unwrap()];
+        for i in 0..(MAX_INPUT_REGION_RECTS - 1) {
+            rects.push(InputRegionRect::add(1000 + i as i32, 0, 1, 1).unwrap());
+        }
+        let truncated = SurfaceInputRegion::from_rects(rects.clone());
+        assert!(!truncated.is_overflow());
+        assert!(truncated.contains_local(5, 5));
+        rects.push(InputRegionRect::subtract(0, 0, 100, 100).unwrap());
+        let overflow = SurfaceInputRegion::from_rects(rects);
+        assert!(overflow.is_overflow());
+        assert!(overflow.is_empty());
+        assert!(overflow.rects().is_empty());
+        assert!(!overflow.contains_local(5, 5));
+        assert!(!overflow.contains_local(50, 50));
+
+        // Subtracts within the bound remain exact and ordered.
+        let exact = SurfaceInputRegion::from_rects([
+            InputRegionRect::add(0, 0, 100, 100).unwrap(),
+            InputRegionRect::subtract(10, 10, 20, 20).unwrap(),
+            InputRegionRect::subtract(40, 40, 20, 20).unwrap(),
+        ]);
+        assert!(!exact.is_overflow());
+        assert!(!exact.contains_local(15, 15));
+        assert!(!exact.contains_local(45, 45));
+        assert!(exact.contains_local(5, 5));
+        assert!(exact.contains_local(30, 30));
+
+        // Non-positive operations beyond the cap are skipped, never overflow.
+        let mut capped: Vec<InputRegionRect> = (0..MAX_INPUT_REGION_RECTS)
+            .map(|i| InputRegionRect::add(i as i32, 0, 1, 1).unwrap())
+            .collect();
+        for i in 0..200 {
+            capped.push(InputRegionRect {
+                op: if i % 2 == 0 {
+                    InputRegionOp::Add
+                } else {
+                    InputRegionOp::Subtract
+                },
+                x: 0,
+                y: 0,
+                width: 0,
+                height: if i % 3 == 0 { -1 } else { 10 },
+            });
+        }
+        let bounded = SurfaceInputRegion::from_rects(capped);
+        assert!(!bounded.is_overflow());
+        assert_eq!(bounded.rects().len(), MAX_INPUT_REGION_RECTS);
+        assert!(bounded.contains_local(0, 0));
+        assert!(bounded.contains_local((MAX_INPUT_REGION_RECTS - 1) as i32, 0));
+        assert!(!bounded.contains_local(MAX_INPUT_REGION_RECTS as i32, 0));
+
+        // Overflow regions reject every point, including the explicit form.
+        let explicit = SurfaceInputRegion::overflow();
+        assert!(explicit.is_overflow());
+        assert!(explicit.is_empty());
+        assert!(explicit.rects().is_empty());
+        for (x, y) in [(0, 0), (5, 5), (-100, -100), (1000, 1000)] {
+            assert!(!explicit.contains_local(x, y));
+        }
     }
 
     #[test]

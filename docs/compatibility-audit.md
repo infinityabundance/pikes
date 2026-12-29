@@ -13,7 +13,12 @@
 > extends bounded input-region routing to toplevels/xdg popups/subsurfaces
 > (deterministic fixtures; post-commit existing real-app/shell/browser courts
 > PASS `real-apps-court-1798502290` 2/0, `omarchy-court-1798502297` 6/0,
-> `browser-court-1798502374` 1/0), D148
+> `browser-court-1798502374` 1/0), D158 makes more than 64 positive ordered
+> input-region ops fail closed click-through with explicit overflow and an
+> early 65-op per-`wl_region` cap in custom dispatch (default
+> `tests/input_region.rs` 10 tests, `tests/agent_input.rs` target-bound
+> regression, `real-apps-court-1798509224` 2/0, omarchy rerun
+> `omarchy-court-1798509371` 7/0; `docs/contracts.md` §67), D148
 > adds bounded authority `hyprland_toplevel_mapping_manager_v1` v1 and D149
 > adds bounded authority `hyprland_focus_grab_manager_v1` v1 with real-shell
 > dock-menu outside-click dismissal (`omarchy-court-1798495397` PASS 5/0,

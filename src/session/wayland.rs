@@ -29,9 +29,9 @@ use smithay::reexports::wayland_server::{
 };
 use smithay::wayland::buffer::BufferHandler;
 use smithay::wayland::compositor::{
-    get_parent, get_role, give_role, with_states, BufferAssignment, CompositorClientState,
-    CompositorHandler, CompositorState, RegionUserData, SubsurfaceUserData, SurfaceAttributes,
-    SurfaceUserData,
+    get_parent, get_region_attributes, get_role, give_role, with_states, BufferAssignment,
+    CompositorClientState, CompositorHandler, CompositorState, RegionUserData, SubsurfaceUserData,
+    SurfaceAttributes, SurfaceUserData,
 };
 use smithay::wayland::output::OutputHandler;
 use smithay::wayland::shm::{ShmHandler, ShmState};
@@ -59,7 +59,9 @@ use super::{
     PikesClientData, SessionState, XdgRoleKind, XdgSurfaceRecord, MAX_APP_ID_BYTES,
     MAX_TITLE_BYTES,
 };
-use crate::core::input::{InputDelta, InputResult, InputState, Modifiers, SerialProvenance};
+use crate::core::input::{
+    InputDelta, InputResult, InputState, Modifiers, SerialProvenance, MAX_INPUT_REGION_RECTS,
+};
 use crate::core::journal::{JournalEvent, SeatEventKind};
 use crate::core::layer::{
     Anchor, KeyboardInteractivity, LayerKind, LayerState, Margins, MAX_EXCLUSIVE_ZONE,
@@ -3114,10 +3116,41 @@ impl Dispatch<wl_subsurface::WlSubsurface, SubsurfaceUserData, SessionState> for
     }
 }
 
+impl Dispatch<wl_region::WlRegion, RegionUserData, SessionState> for SessionState {
+    fn request(
+        state: &mut SessionState,
+        client: &Client,
+        region: &wl_region::WlRegion,
+        request: wl_region::Request,
+        data: &RegionUserData,
+        dh: &DisplayHandle,
+        data_init: &mut DataInit<'_, SessionState>,
+    ) {
+        match &request {
+            wl_region::Request::Add { width, height, .. }
+            | wl_region::Request::Subtract { width, height, .. } => {
+                if *width <= 0 || *height <= 0 {
+                    return;
+                }
+                let stored = get_region_attributes(region).rects.len();
+                if stored > MAX_INPUT_REGION_RECTS {
+                    return;
+                }
+                if stored == MAX_INPUT_REGION_RECTS {
+                    state.set_last_error("input region overflow: fail-closed");
+                }
+            }
+            _ => {}
+        }
+        <CompositorState as Dispatch<wl_region::WlRegion, RegionUserData, SessionState>>::request(
+            state, client, region, request, data, dh, data_init,
+        );
+    }
+}
+
 smithay::reexports::wayland_server::delegate_global_dispatch!(SessionState: [wl_compositor::WlCompositor: ()] => CompositorState);
 smithay::reexports::wayland_server::delegate_dispatch!(SessionState: [wl_compositor::WlCompositor: ()] => CompositorState);
 smithay::reexports::wayland_server::delegate_dispatch!(SessionState: [wl_surface::WlSurface: SurfaceUserData] => CompositorState);
-smithay::reexports::wayland_server::delegate_dispatch!(SessionState: [wl_region::WlRegion: RegionUserData] => CompositorState);
 smithay::reexports::wayland_server::delegate_dispatch!(SessionState: [wl_callback::WlCallback: ()] => CompositorState);
 smithay::reexports::wayland_server::delegate_global_dispatch!(SessionState: [wl_subcompositor::WlSubcompositor: ()] => CompositorState);
 smithay::delegate_shm!(SessionState);

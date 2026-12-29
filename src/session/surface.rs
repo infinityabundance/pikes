@@ -1642,8 +1642,9 @@ impl SessionState {
     /// Read the committed `wl_surface.set_input_region` for a mapped surface
     /// and convert its ordered add/subtract rectangles into the bounded pure
     /// [`SurfaceInputRegion`]. `None` means no region was set (whole surface).
-    /// Non-positive rectangles are skipped and rectangles beyond
-    /// `MAX_INPUT_REGION_RECTS` are ignored deterministically.
+    /// Non-positive rectangles are skipped; more than
+    /// `MAX_INPUT_REGION_RECTS` positive rectangles fail closed
+    /// (click-through) rather than being truncated.
     pub(super) fn committed_input_region(&self, key: SurfaceKey) -> Option<SurfaceInputRegion> {
         let surface = self.surfaces.get(&key)?;
         let committed = with_states(surface, |states| {
