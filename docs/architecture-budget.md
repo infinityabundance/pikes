@@ -1855,3 +1855,37 @@ D56/D58/D59/D61/D62/D63/D64/D65/D66/D67/D68/D73/D82/D83/D84/D85/D86/D87/D88/D89/
   new crate/dependency/authority change; stub-backed `devices`/`getoption`
   values reflect Pikes fixed static US keymap/zero gaps/zero rounding/no
   animations.
+
+### D156 extended boundary campaign (D153 toplevel input regions + D154 idle notifications; test/docs only; full 100,000 PASS)
+
+- **Scope:** test/docs-only extension of `tests/primitives_campaign.rs`
+  `boundary_shell_protocols` plus test-only `WmFixtureClient` region helpers in
+  `tests/common/mod.rs`; schedule union remains five 20,000 = 100,000. No
+  production `src/`, dependency, protocol, `Cargo.lock`, lab image/manifest/
+  lock or production budget ceiling change; existing D152 test-only exclusion
+  applies.
+- **Budget/footprint:** **NOT RUN** (test/docs-only; production `src/` and
+  production binary/RSS/SLOC artifacts unchanged; tests excluded from
+  production budgets). D153/D154/D155 measured ceilings remain the current
+  baseline (authority 41,629/42,500 SLOC in 48 files, `src/session/mod.rs`
+  6,816/6,830, deployment 50,975/51,600 SLOC, renderer 1,936/1,980, nested
+  presenter 1,214/1,225, adapter Rust 3,935/4,030, Lua shim 777/800, client
+  presentation 2,261/2,360; deps 64 normal / 70 all / 125 lock).
+- **Validation:** `doctor-1798504926` PASS; `fmt-1798504931` /
+  `fmt-1798505086` PASS; `clippy-1798504949` PASS; smoke
+  `primitives-campaign-1798504959` **PASS 1,000/1,000**; default
+  `test-1798504988` **538 passed / 0 failed / 46 ignored**; full 100,000
+  PASS across four serial release shards `primitives-campaign-1798505102`
+  (S0), `-1798505454` (S1), `-1798505805` (S2), `-1798506162` (S3), each
+  25,000/25,000 with 26,085 frame checks and all zero invariants 0; new
+  boundary counters nonzero (toplevel region empty/restored 2,500 each,
+  recovery 625; idle created/idled/recovery/resumed/destroyed 625 each,
+  input-variant 313); boundary court FD 28–28 and RSS span/growth
+  ≤952/≤652 KiB per shard. See `docs/decisions.md` D156,
+  `docs/evidence.md` D156 and `docs/contracts.md` §65.
+- **Non-claims:** same headless software-worker/synthetic-Wayland-client/real
+  authority path as D152; no physical GPU/DRM/KMS/scanout/input/seat/login,
+  real toolkit/browser, nested parent-hidden placement, accelerated path,
+  device-loss, authority-crash or `zwp_idle_inhibit_manager_v1` inhibitor
+  claim; D153 toplevel region and D154 idle branches are bounded authority
+  subsets.

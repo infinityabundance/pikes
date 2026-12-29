@@ -11004,3 +11004,105 @@ integration or model is implemented.
   control/oversize args, falls back to `/tmp`/host Hyprland, hangs unbounded,
   logs raw args/titles, changes adapter server mode when argv0 is not
   `hyprctl`, or any real-shell leaf logs missing-`hyprctl` warnings again.
+
+## D156 — Extended boundary campaign with D153 toplevel input regions and D154 idle notifications (schedule unchanged 100,000; full PASS)
+
+- **Context:** D152's `boundary_shell_protocols` sub-court covered the
+  D146–D151 authority boundaries. After D152, D153 added bounded toplevel/
+  hierarchy `wl_surface.set_input_region` pointer routing and D154 added
+  bounded `ext-idle-notify-v1` v2 idle notification state/timers. The
+  extended recovery campaign must exercise those two new authority boundaries
+  while keeping the five-sub-court union at exactly **100,000** recoveries
+  (each still 20,000).
+- **Decision (test/docs only; schedule union unchanged):** extend only
+  `tests/primitives_campaign.rs::run_boundary_shell_protocols` and add
+  test-only `tests/common/mod.rs::WmFixtureClient` helpers
+  `set_input_region`, `clear_input_region` and `commit_surface_state`
+  (state-only `wl_surface.commit` without attaching a buffer, reusing the
+  existing `wl_region`/compositor fixture pattern). No production `src/`,
+  dependency, `Cargo.lock`, lab image/manifest/lock, existing sub-court
+  assertion or historical D152 artifact change. D153 branch: every 8th
+  global index resolves the tiled toplevel under exposed point `(250,100)`
+  from the workspace key, commits an empty input region, verifies pointer
+  focus leaves the target (`!= target_key`, not assuming another surface) and
+  keyboard focus is unchanged, then restores the whole-surface default and
+  verifies focus returns; every 32nd index at offset 8 holds the empty region
+  across worker SIGKILL/recovery and verifies click-through persists after
+  recovery before restoring. D154 branch: one long-lived real
+  `wayland-client` v2 idle connection joins the base connection-id set;
+  every 32nd index at offset 24 (non-lock phase) creates a timeout-0
+  `ext_idle_notification_v1` alternating `get_idle_notification` /
+  `get_input_idle_notification`, waits for exactly one `idled`, checks object
+  validity and coherent `[Idled]`/no duplicate/no recovery-induced `resumed`
+  after worker SIGKILL/recovery, triggers genuine synthetic seat pointer
+  activity, asserts exactly one `resumed` and exact
+  `[Idled, Resumed, Idled]` zero-timeout re-arm sequence, then destroys the
+  notification and roundtrips. Counts add `boundary_toplevel_region_empty/`
+  `restored/recovery`, `boundary_idle_created/idled/recovery/resumed/`
+  `destroyed/input_variant` in `PrimitiveCounts`, merge/summary/JSON and the
+  `boundary_counters_total` receipt aggregate, with nonzero checks for a
+  completed range that schedules those branches. Module doc and
+  `docs/contracts.md` §65 updated; D152 wording/artifacts preserved.
+- **Validation (fresh, bounded, serial, `./lab/run` only):**
+  `./lab/run doctor` -> `doctor-1798504926` PASS; `./lab/run fmt` ->
+  `fmt-1798504931` PASS (final pre-commit `fmt-1798505086` PASS);
+  `./lab/run clippy` -> `clippy-1798504949` PASS; post-docs `./lab/run fmt` ->
+  `fmt-1798506620` PASS; bounded smoke
+  `./lab/run primitives-campaign --shards 100 --shard 0 --timeout 300` ->
+  `primitives-campaign-1798504959` **PASS 1,000/1,000** (remaining 0,
+  `oom_kill=0`; wall 13,803 ms, container 22 s, peak 617,381,888 B, pids 10;
+  boundary court wall 1,307 ms, detect µs 414/1,032/1,121/1,164, recover µs
+  1,321/2,468/2,596/2,649, verify µs 921/1,629/1,768/1,846, FD 28–28, RSS
+  6,208–6,292 KiB span/growth 84/84; new counters toplevel empty 25/
+  restored 25/recovery 6, idle created 6/idled 6/recovery 6/resumed 6/
+  destroyed 6/input-variant 3; all zero invariants 0); `./lab/run test` ->
+  `test-1798504988` **PASS 538 passed / 0 failed / 46 ignored** (duration
+  72 s, peak 2,442,440,704 B, `oom_kill=0`).
+- **FULL 100,000-RECOVERY RUN: PASS** on code tree `c49b808`, four serial
+  release shards `./lab/run primitives-campaign --shards 4 --shard S
+  --timeout 1200` (`S=0..3`), each 25,000/25,000 (5,000 per sub-court): S0
+  `primitives-campaign-1798505102` (wall 348,657 ms, container 349 s, peak
+  66,912,256 B, pids 10, `oom_kill=0`, frame checks 6,532), S1
+  `primitives-campaign-1798505454` (348,391 ms, 349 s, 66,564,096 B, pids 10,
+  oom 0, 6,514), S2 `primitives-campaign-1798505805` (353,644 ms, 354 s,
+  65,736,704 B, pids 10, oom 0, 6,476), S3 `primitives-campaign-1798506162`
+  (351,441 ms, 351 s, 66,609,152 B, pids 10, oom 0, 6,563); all
+  `timed_out=no`, receipts `status=PASS`, union **100,000/100,000**, remaining
+  0, total receipt wall 1,402,133 ms, 26,085 frame checks. Zero invariants
+  across all shards: `forbidden_frames=0`, `reconnect_events=0`,
+  `raw_leak_events=0`, `wrong_target_events=0`,
+  `stale_completion_accepts=0`. Aggregate court counters remain nonzero for
+  every branch: existing D152 aggregates unchanged plus D156 new aggregates
+  toplevel region empty 2,500/restored 2,500/recovery 625, idle created 625/
+  idled 625/recovery 625/resumed 625/destroyed 625/input-variant 313
+  (per-shard toplevel 625/625/156–157, idle 156–157 each, input variant
+  78–79). Boundary court FD 28–28 (one extra constant FD over D152's 27 from
+  the long-lived idle client) and RSS span/growth ≤952/≤652 KiB per shard;
+  other courts FD constant (input 18–18, capture 15–15, clipboard 18–18,
+  lock_hidden 18–18) with bounded RSS spans/growth. Aggregate court walls:
+  input 368,743 ms, capture 50,556 ms, clipboard 141,374 ms, lock_hidden
+  711,592 ms, boundary 129,858 ms; boundary latency S0 detect
+  406/1,023/1,072/1,172, recover 1,326/2,413/2,535/2,840, verify
+  929/1,495/1,708/2,018; S3 detect 415/1,064/1,174/6,599, recover
+  1,391/2,495/2,819/9,549, verify 971/1,467/1,794/8,777. No shard failed and
+  no minimal reproducer was needed. Budget/footprint **NOT RUN**
+  (test/docs-only; production `src/` unchanged and tests excluded from
+  budgets; D153/D154/D155 production ceilings remain current baseline).
+- **Non-claims:** same headless software-worker/synthetic-Wayland-client/real
+  authority path scope as D136/D152; no physical GPU/DRM/KMS/scanout/present/
+  input/seat/login, no real toolkit/browser, no nested parent-hidden
+  placement, no accelerated path/device-loss/authority-crash claim; paused-
+  restore latencies include harness hold. The D154 branch covers only the
+  bounded no-inhibitor v2 notification subset (Pikes advertises no
+  `zwp_idle_inhibit_manager_v1`); the D153 branch covers only the bounded
+  toplevel pointer hit-test commit/restore/recovery behavior on one tiled
+  window at a fixed exposed point, not toolkit/full-shell region semantics;
+  agent target-bound input was not added to the idle activity workload
+  (covered by default `tests/ext_idle_notify.rs`).
+- **Reverse if:** the five-sub-court union or per-court allocation diverges
+  from 100,000/20,000 each, a completed range skips a scheduled D153/D154
+  branch, toplevel empty region changes keyboard focus or fails to persist
+  across worker replacement, idle notifications duplicate/misorder events
+  across recovery or activity, the idle connection changes accepted/base
+  identity, any zero-invariant counter becomes nonzero, or post-warmup FD/RSS
+  growth becomes unbounded.

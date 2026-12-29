@@ -9154,6 +9154,12 @@ accelerated paths.
 
 ## 62. Extended primitives campaign schedule with `boundary_shell_protocols` (D152; full 100,000 PASS)
 
+> **D156 extension (§65):** the same five 20,000-recovery union remains
+> exactly 100,000; `boundary_shell_protocols` now also exercises the D153
+> toplevel `wl_surface.set_input_region` pointer-routing boundary and the D154
+> bounded `ext-idle-notify-v1` v2 idle-notification boundary. D152 artifacts
+> and historical non-claims below remain unchanged.
+
 - **Scope / dependency boundary.** Test/docs-only revision of
   `tests/primitives_campaign.rs`, `tests/common/surface.rs` (reset stale
   focus-grab cleared count when a protocol id is reused for a new grab
@@ -9502,10 +9508,37 @@ accelerated paths.
   6/resumed 6/destroyed 6/input-variant 3; all zero invariants 0).
   `./lab/run test` -> `test-1798504988` **PASS 538 passed / 0 failed /
   46 ignored** (duration 72 s, peak 2,442,440,704 B, `oom_kill=0`);
-  `./lab/run fmt` -> `fmt-1798504931` PASS; `./lab/run clippy` ->
-  `clippy-1798504949` PASS; `./lab/run doctor` -> `doctor-1798504926` PASS.
-  Budget/footprint NOT RUN (test/docs-only; production `src/` unchanged and
-  tests excluded from budgets).
+  `./lab/run fmt` -> `fmt-1798504931` PASS (final `fmt-1798505086` PASS after
+  the commit-prep check, post-docs `fmt-1798506620` PASS); `./lab/run clippy`
+  -> `clippy-1798504949` PASS;
+  `./lab/run doctor` -> `doctor-1798504926` PASS. Budget/footprint NOT RUN
+  (test/docs-only; production `src/` unchanged and tests excluded from
+  budgets).
+- **Full 100,000-recovery run (fresh, bounded, serial, code tree `c49b808`).**
+  Four serial release shards `./lab/run primitives-campaign --shards 4 --shard
+  S --timeout 1200` (`S=0..3`) all **PASS**, each 25,000/25,000 (5,000 per
+  sub-court, remaining 0, `oom_kill=0`, `timed_out=no`): S0
+  `primitives-campaign-1798505102` (receipt wall 348,657 ms, container 349 s,
+  peak 66,912,256 B, pids 10, frame checks 6,532), S1
+  `primitives-campaign-1798505454` (348,391 ms, 349 s, 66,564,096 B, pids 10,
+  6,514), S2 `primitives-campaign-1798505805` (353,644 ms, 354 s,
+  65,736,704 B, pids 10, 6,476), S3 `primitives-campaign-1798506162`
+  (351,441 ms, 351 s, 66,609,152 B, pids 10, 6,563); union
+  **100,000/100,000** across five 20,000 sub-courts, all receipts `status=PASS`,
+  total receipt wall 1,402,133 ms, 26,085 frame checks. Every shard has
+  `forbidden_frames_total=0`, `reconnect_events_total=0`,
+  `raw_leak_events_total=0`, `wrong_target_events_total=0`,
+  `stale_completion_accepts_total=0`. Aggregate per-court counters remain
+  nonzero for every branch (all existing D146–D152 aggregates unchanged plus
+  new D156 aggregates): toplevel region empty 2,500 / restored 2,500 /
+  recovery 625; idle created 625 / idled 625 / recovery 625 / resumed 625 /
+  destroyed 625 / input-variant 313. Boundary court FD 28–28 and RSS
+  span/growth ≤952/≤652 KiB per shard (the one extra constant FD over D152's
+  27 is the long-lived idle client connection); other courts keep constant
+  input 18–18, capture 15–15, clipboard 18–18, lock_hidden 18–18. Aggregate
+  court walls: input 368,743 ms, capture 50,556 ms, clipboard 141,374 ms,
+  lock_hidden 711,592 ms, boundary 129,858 ms. No failed shard and no
+  reproducer required.
 - **Non-claims.** Same headless software-worker/synthetic-Wayland-client/real
   authority path scope as §46/§62; no physical GPU/DRM/KMS/scanout/physical
   input/seat/login, no real toolkit/browser, no nested parent-hidden
