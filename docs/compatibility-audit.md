@@ -934,3 +934,16 @@ values must be `verified:<outcome>[:<mechanism>]` in the differential gate.
   Hyprland `hyprctl` dispatch shim remains explicitly unsupported; remaining
   observable bindings (`scratchpad`, minimize, groups, workspace layout cycle,
   mouse resize/drag, window rules and multi-output) remain open.
+- **D170/D171 audit update — manifest reconciliation and relative workspace
+  navigation:** `requirements-v3.tsv` now classifies observed
+  `hyprland_toplevel_mapping_manager_v1` as required with D148/real-shell
+  evidence; all nine required behavioural rows remain OPEN with current
+  partial-evidence reasons (`compat-behavior-1798521681` 9/0 OPEN by design,
+  gate/court self-tests PASS). Pinned `default/hypr/bindings/tiling.lua`
+  `m+1`/`m-1`/`previous_per_monitor` now map to
+  `WmCommand::SwitchWorkspaceRelative`/`SwitchWorkspacePrevious` with one
+  `last_workspace` history slot; real unmodified pinned Lua court
+  `lua-adapter-court-1798522322` PASS installs `records=144 native=48 aliases=58
+  globals=38 skipped=108` and triggers all three bindings with zero adapter
+  dispatches; `omarchy-court-1798522422` 7/0 PASS; `test-1798522337` 583/0/46;
+  `budget-1798522488` PASS; `footprint-1798522545` `budget_verdict=yes`.

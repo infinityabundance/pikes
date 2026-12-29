@@ -548,7 +548,8 @@ One closed native command reducer (`src/core/wm.rs::WmCommand` +
 tokens, the control plane and the future Hyprland IPC path. Commands are
 `FocusPrev`/`FocusNext`/`FocusDirection(Left|Right|Up|Down)`/`FocusWindow`,
 `SwapPrev`/`SwapNext`/`SwapDirection`,
-`SwitchWorkspace(0..10)`/`MoveToWorkspace { window, target, follow }`, `Close`,
+`SwitchWorkspace(0..10)`/`SwitchWorkspaceRelative(i32)`/
+`SwitchWorkspacePrevious`/`MoveToWorkspace { window, target, follow }`, `Close`,
 `ToggleFloat`, `ToggleFullscreen`, `ToggleSplit` (D90 atomic follow; D91 focus-visibility
 invariant rejects/skips obscured targets so keyboard input never reaches a
 completely covered window). Semantics are shared; permissions are not:

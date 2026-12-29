@@ -12431,3 +12431,30 @@ no host devices, no Python). Artifacts are fresh under `lab/artifacts/`.
   behavioural rows remain OPEN with reasons updated to existing partial
   unmodified-shell/Lua/adapter evidence. No production or budget change; D169
   budget/footprint remain current.
+
+### D171 evidence — relative and previous workspace navigation for Omarchy `SUPER+TAB`
+
+- **Fresh D171 validation (bounded lab, serial, `./lab/run` only):**
+  `doctor-1798522554` PASS; `shell-1798522284` fmt + clippy
+  `--lib --tests -D warnings` + focused unit/protocol tests; `shell-1798522318`
+  configured native vocabulary test 1/0; `lua-adapter-court-1798522322` PASS
+  (`records=144 native=48 aliases=58 globals=38 skipped=108`,
+  `focus_workspace` removed, `keys_unsupported:15`, real `SUPER+TAB`,
+  `SUPER+SHIFT+TAB`, `SUPER+CTRL+TAB` workspace transitions, zero adapter
+  dispatches); `omarchy-court-1798522422` **7/0 PASS**;
+  `test-1798522337` **583 passed / 0 failed / 46 ignored**;
+  `budget-1798522488` PASS; `footprint-1798522545` `budget_verdict=yes`.
+- **Coverage.** `relative_and_previous_workspace_commands_wrap_and_track_history`
+  proves modular wrap, zero/±10 no-op, previous toggling, hidden-focus/follow
+  history updates and layout equality; token tests cover `workspace_rel`/
+  `previous_workspace` acceptance/rejection and shim wire mapping; configured
+  authority and real pinned Lua courts exercise all three bindings.
+- **Budget / footprint (fresh).** Authority production 42,247/42,500 SLOC in
+  48 files (`src/core/wm.rs` 1,734/3,235 raw); adapter Rust 3,958/4,030; Lua
+  shim 786/800; client presentation 3,271/3,300; deployment 52,626/52,900
+  SLOC; renderer 1,936/1,980; nested 1,214/1,225; authority unstripped
+  36,344,928/37,300,000 B; stripped 4,245,488/4,300,000 B; deployment stripped
+  5,378,832/5,430,000 B; adapter 2,081,888/618,168 and 1,848,240/515,176 B;
+  deps 64/70/125; ready RSS 4,748/6,144 KiB (budget), baseline 4,900/6,144
+  KiB (footprint); idle CPU 0 ns / 0 ctx. See `docs/decisions.md` D171 and
+  `docs/contracts.md` §76.

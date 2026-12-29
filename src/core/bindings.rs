@@ -158,8 +158,8 @@ pub fn validate_global_target(target: &str) -> Result<(), BindError> {
 /// Parse an authority-side action token into the closed shared command enum.
 /// Native tokens: `focus_prev`, `focus_next`, `focus_left|right|up|down`,
 /// `swap_prev`, `swap_next`, `swap_left|right|up|down`, `close`, `float`,
-/// `fullscreen`, `toggle_split`, `workspace:<0-based N>`,
-/// `move_workspace:<0-based N>` (no-follow) and
+/// `fullscreen`, `toggle_split`, `previous_workspace`, `workspace_rel:-9..-1|1..9`,
+/// `workspace:<0-based N>`, `move_workspace:<0-based N>` (no-follow) and
 /// `move_workspace_follow:<0-based N>` (follow).
 pub fn parse_action_token(token: &str) -> Result<BindingAction, BindError> {
     let command = match token {
@@ -191,8 +191,11 @@ pub fn parse_action_token(token: &str) -> Result<BindingAction, BindError> {
         "float" => WmCommand::ToggleFloat(None),
         "fullscreen" => WmCommand::ToggleFullscreen(None),
         "toggle_split" => WmCommand::ToggleSplit,
+        "previous_workspace" => WmCommand::SwitchWorkspacePrevious,
         other => {
-            if let Some(raw) = other.strip_prefix("workspace:") {
+            if let Some(raw) = other.strip_prefix("workspace_rel:") {
+                WmCommand::SwitchWorkspaceRelative(parse_relative(raw)?)
+            } else if let Some(raw) = other.strip_prefix("workspace:") {
                 let n = parse_workspace(raw)?;
                 WmCommand::SwitchWorkspace(n)
             } else if let Some(raw) = other.strip_prefix("move_workspace_follow:") {
@@ -216,6 +219,25 @@ pub fn parse_action_token(token: &str) -> Result<BindingAction, BindError> {
     };
     validate_native_command(command)?;
     Ok(BindingAction::Native(command))
+}
+
+fn parse_relative(raw: &str) -> Result<i32, BindError> {
+    let (negative, digits) = match raw.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, raw),
+    };
+    if digits.is_empty()
+        || digits.len() > 1
+        || !digits.bytes().all(|b| b.is_ascii_digit())
+        || digits == "0"
+    {
+        return Err(BindError::InvalidWorkspace);
+    }
+    let value: i32 = digits.parse().map_err(|_| BindError::InvalidWorkspace)?;
+    if value == 0 || value >= WORKSPACE_COUNT as i32 {
+        return Err(BindError::InvalidWorkspace);
+    }
+    Ok(if negative { -value } else { value })
 }
 
 fn parse_workspace(raw: &str) -> Result<usize, BindError> {
@@ -595,6 +617,35 @@ mod tests {
             parse_action_token("toggle_split"),
             Ok(BindingAction::Native(WmCommand::ToggleSplit))
         );
+        assert_eq!(
+            parse_action_token("previous_workspace"),
+            Ok(BindingAction::Native(WmCommand::SwitchWorkspacePrevious))
+        );
+        assert_eq!(
+            parse_action_token("workspace_rel:1"),
+            Ok(BindingAction::Native(WmCommand::SwitchWorkspaceRelative(1)))
+        );
+        assert_eq!(
+            parse_action_token("workspace_rel:-1"),
+            Ok(BindingAction::Native(WmCommand::SwitchWorkspaceRelative(
+                -1
+            )))
+        );
+        for bad in [
+            "workspace_rel:0",
+            "workspace_rel:10",
+            "workspace_rel:-0",
+            "workspace_rel:+1",
+            "workspace_rel:01",
+            "workspace_rel:x",
+            "workspace_rel:",
+        ] {
+            assert_eq!(
+                parse_action_token(bad),
+                Err(BindError::InvalidWorkspace),
+                "{bad}"
+            );
+        }
         assert_eq!(
             parse_action_token("workspace:9"),
             Ok(BindingAction::Native(WmCommand::SwitchWorkspace(9)))

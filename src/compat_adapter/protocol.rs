@@ -45,6 +45,8 @@ pub enum NativeAction {
     ToggleFullscreen,
     ToggleSplit,
     SwitchWorkspace(usize),
+    SwitchWorkspaceRelative(i32),
+    SwitchWorkspacePrevious,
     MoveFocusedToWorkspace(usize),
     MoveFocusedToWorkspaceFollow(usize),
 }
@@ -66,6 +68,7 @@ const NATIVE_TOKENS: &[(&str, NativeAction)] = &[
     ("float", NativeAction::ToggleFloat),
     ("fullscreen", NativeAction::ToggleFullscreen),
     ("toggle_split", NativeAction::ToggleSplit),
+    ("previous_workspace", NativeAction::SwitchWorkspacePrevious),
 ];
 
 impl NativeAction {
@@ -75,6 +78,9 @@ impl NativeAction {
             return Some(*action);
         }
         let (kind, raw) = payload.split_once(':')?;
+        if kind == "workspace_rel" {
+            return parse_relative(raw).map(Self::SwitchWorkspaceRelative);
+        }
         let n = parse_slot(raw)?;
         match kind {
             "switch_workspace" => Some(Self::SwitchWorkspace(n)),
@@ -91,6 +97,8 @@ impl NativeAction {
         }
         match self {
             Self::SwitchWorkspace(n) => format!("workspace:{n}"),
+            Self::SwitchWorkspaceRelative(delta) => format!("workspace_rel:{delta}"),
+            Self::SwitchWorkspacePrevious => "previous_workspace".to_string(),
             Self::MoveFocusedToWorkspace(n) => format!("move_workspace:{n}"),
             Self::MoveFocusedToWorkspaceFollow(n) => format!("move_workspace_follow:{n}"),
             _ => String::new(),
@@ -104,6 +112,20 @@ fn parse_slot(raw: &str) -> Option<usize> {
     }
     let value: usize = raw.parse().ok()?;
     (value < 10).then_some(value)
+}
+
+fn parse_relative(raw: &str) -> Option<i32> {
+    let (negative, digits) = match raw.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, raw),
+    };
+    if digits.len() != 1 || !digits.bytes().all(|b| b.is_ascii_digit()) || digits == "0" {
+        return None;
+    }
+    let value: i32 = digits.parse().ok()?;
+    (1..10)
+        .contains(&value)
+        .then_some(if negative { -value } else { value })
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

@@ -135,6 +135,29 @@ fn native_move_follow_payloads_map_to_distinct_wire_tokens() {
         Some(NativeAction::ToggleSplit)
     );
     assert_eq!(NativeAction::ToggleSplit.wire_token(), "toggle_split");
+    assert_eq!(
+        NativeAction::from_shim_payload("workspace_rel:1"),
+        Some(NativeAction::SwitchWorkspaceRelative(1))
+    );
+    assert_eq!(
+        NativeAction::from_shim_payload("workspace_rel:-1"),
+        Some(NativeAction::SwitchWorkspaceRelative(-1))
+    );
+    assert_eq!(
+        NativeAction::from_shim_payload("previous_workspace"),
+        Some(NativeAction::SwitchWorkspacePrevious)
+    );
+    assert_eq!(
+        NativeAction::SwitchWorkspaceRelative(-1).wire_token(),
+        "workspace_rel:-1"
+    );
+    assert_eq!(
+        NativeAction::SwitchWorkspacePrevious.wire_token(),
+        "previous_workspace"
+    );
+    assert_eq!(NativeAction::from_shim_payload("workspace_rel:0"), None);
+    assert_eq!(NativeAction::from_shim_payload("workspace_rel:10"), None);
+    assert_eq!(NativeAction::from_shim_payload("workspace_rel:+1"), None);
 }
 
 #[test]
@@ -1140,10 +1163,13 @@ fn authority_dispatches_shared_native_command_vocabulary_tokens() {
             "rec 64 16 native close",
             "rec 64 3 native workspace:9",
             "rec 64 36 native toggle_split",
+            "rec 64 15 native workspace_rel:1",
+            "rec 65 15 native workspace_rel:-1",
+            "rec 68 15 native previous_workspace",
         ],
     );
     assert!(
-        ok.starts_with("ok install token=1 gen=1 records=6 native=6 aliases=0"),
+        ok.starts_with("ok install token=1 gen=1 records=9 native=9 aliases=0"),
         "install shared vocabulary: {ok}"
     );
 
@@ -1274,6 +1300,36 @@ fn authority_dispatches_shared_native_command_vocabulary_tokens() {
         |s| s.get("workspace") == Some(&"1".to_string()),
         T,
         "workspace 1 for close",
+    );
+
+    // Configured relative workspace navigation wraps/returns and records the
+    // previous workspace for previous_per_monitor.
+    let (press, _) = shortcut(&sess, MOD_SUPER, 15);
+    assert!(press.contains("consumed"));
+    sess.wait_status(
+        |s| s.get("workspace") == Some(&"2".to_string()),
+        T,
+        "configured workspace_rel:+1",
+    );
+    let (press, _) = shortcut(&sess, MOD_SUPER | 1, 15);
+    assert!(press.contains("consumed"));
+    sess.wait_status(
+        |s| s.get("workspace") == Some(&"1".to_string()),
+        T,
+        "configured workspace_rel:-1",
+    );
+    let (press, _) = shortcut(&sess, MOD_SUPER | 4, 15);
+    assert!(press.contains("consumed"));
+    sess.wait_status(
+        |s| s.get("workspace") == Some(&"2".to_string()),
+        T,
+        "configured previous_workspace",
+    );
+    assert!(sess.ctl("omarchy-workspace 1").starts_with("ok"));
+    sess.wait_status(
+        |s| s.get("workspace") == Some(&"1".to_string()),
+        T,
+        "workspace 1 restored for close",
     );
 
     // Configured close requests xdg_toplevel.close on the focused window.

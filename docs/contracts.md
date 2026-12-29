@@ -2255,9 +2255,10 @@ full 100k campaign).
     per-window `floating`/`fullscreen` flags; hidden windows remain tracked
     with their order/focus/layout membership. All mutations flow through the
     single pure `WmCommand` reducer (`FocusPrev/Next/Direction/Window`,
-    `SwapPrev/Next/Direction`, `SwitchWorkspace`, `MoveToWorkspace { window,
-    target, follow }`, `Close`, `ToggleFloat`, `ToggleFullscreen`,
-    `ToggleSplit`) returning
+    `SwapPrev/Next/Direction`, `SwitchWorkspace`,
+    `SwitchWorkspaceRelative(i32)`, `SwitchWorkspacePrevious`,
+    `MoveToWorkspace { window, target, follow }`, `Close`, `ToggleFloat`,
+    `ToggleFullscreen`, `ToggleSplit`) returning
     `Changed`/`Unchanged` or
     `Close(surface)`; control-plane explicit targets resolve to `Some(surface)`
     while physical/Lua shortcuts resolve the focused/current target at dispatch
@@ -2370,7 +2371,9 @@ full 100k campaign).
     `SUPER + J` / `hl.dsp.layout("togglesplit")` maps to native
     `toggle_split`, flipping only the focused tiled window's immediate parent
     dwindle split and rejecting lone/floating/fullscreen focused windows
-    (D169/§75); control-plane/CLI `move` defaults to `follow=false` and accepts explicit
+    (D169/§75); `m+1`/`m-1`/`previous_per_monitor` map to relative/previous
+    workspace navigation over the one history slot (D171/§76);
+    control-plane/CLI `move` defaults to `follow=false` and accepts explicit
     JSON `follow` or `--follow`/`--no-follow`. There is no two-command
     composition: one reducer transition, one layout-generation advance and one
     atomic scene/configure transaction. `focus_direction` picks the nearest
@@ -5954,6 +5957,7 @@ no nested/physical session evidence.
     Space/arrows). Actions are the closed enum `focus_prev`, `focus_next`,
     `focus_left|right|up|down`, `swap_prev`, `swap_next`,
     `swap_left|right|up|down`, `close`, `float`, `fullscreen`, `toggle_split`,
+    `previous_workspace`, `workspace_rel:-9..-1|1..9`,
     `workspace:0..9`, `move_workspace:0..9` (no-follow),
     `move_workspace_follow:0..9` (follow) or an opaque adapter alias token
     `[A-Za-z0-9_.-]{1,64}`; these wire tokens map onto the shared authority
@@ -10256,3 +10260,45 @@ accelerated paths.
   ancestor/other split/child order, fails pinned-style geometry, the unmodified
   pinned Lua config omits the binding, or the binding is satisfied through an
   adapter dispatch instead of the shared native reducer.
+
+## 76. Relative and previous workspace navigation (D171)
+
+- **Consumer contract.** Pinned Omarchy `default/hypr/bindings/tiling.lua`
+  binds `SUPER + TAB` -> `hl.dsp.focus({ workspace = "m+1" })`, `SUPER +
+  SHIFT + TAB` -> `"m-1"`, and `SUPER + CTRL + TAB` ->
+  `"previous_per_monitor"`. In the pinned single-monitor profile these are
+  relative workspace focus commands with wrapping and a last-focused workspace
+  history.
+- **Authority reducer.** `Wm` adds one `last_workspace: Option<usize>` updated
+  on every active-workspace change (`switch_workspace_in`, hidden-window focus,
+  follow move) and included in `layout_equal`. `WmCommand::SwitchWorkspaceRelative(i32)`
+  uses modular arithmetic over the ten existing workspaces (`rem_euclid`;
+  `0`/±10 are no-ops) and `SwitchWorkspacePrevious` switches to the remembered
+  workspace or is `Unchanged`. Fixed ten-workspace modular wrapping is a
+  documented Pikes deviation from Hyprland's existing-workspace walk; `r±N`,
+  `e±N`, multi-monitor and special workspaces remain unsupported.
+- **Adapter vocabulary.** Closed tokens `workspace_rel:-9..-1|1..9` and
+  `previous_workspace` map to the same reducer; external adapter
+  `NativeAction` encodes/decodes them; the Lua shim maps only exact `m+1`,
+  `m-1`, `previous_per_monitor` and leaves other workspace selectors explicitly
+  unsupported. Mouse-wheel binds that use `m±1` still have unsupported chord
+  keys (`keys_unsupported`), not native records.
+- **Tests/evidence (fresh):** `relative_and_previous_workspace_commands_wrap_and_track_history`,
+  bindings/protocol token tests, configured authority vocabulary test;
+  `shell-1798522284` fmt/clippy/focused tests; `shell-1798522318` 1/0;
+  `lua-adapter-court-1798522322` PASS (real pinned config
+  `records=144 native=48 aliases=58 globals=38 skipped=108`, real
+  `SUPER+TAB`/`SUPER+SHIFT+TAB`/`SUPER+CTRL+TAB`, zero adapter dispatches);
+  `omarchy-court-1798522422` 7/0 PASS; `test-1798522337` **583 passed / 0
+  failed / 46 ignored**; `budget-1798522488` PASS; `footprint-1798522545`
+  `budget_verdict=yes`.
+- **Budget / footprint.** Authority 42,247/42,500 SLOC in 48 files
+  (`src/core/wm.rs` 1,734/3,235 raw); adapter Rust 3,958/4,030; Lua shim
+  786/800; client presentation 3,271/3,300; deployment 52,626/52,900 SLOC;
+  stripped authority 4,245,488/4,300,000 B; deployment stripped
+  5,378,832/5,430,000 B; deps 64/70/125; ready RSS 4,748/6,144 KiB (budget),
+  baseline 4,900/6,144 KiB (footprint); idle CPU 0 ns / 0 ctx.
+- **Reverse if:** relative switching does not wrap, previous history is missed
+  or stale after any workspace transition, malformed relative tokens are
+  accepted, the real pinned Lua court drops the bindings or emits adapter
+  dispatches, or budgets fail.

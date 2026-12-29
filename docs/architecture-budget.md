@@ -2301,3 +2301,27 @@ D56/D58/D59/D61/D62/D63/D64/D65/D66/D67/D68/D73/D82/D83/D84/D85/D86/D87/D88/D89/
   `records=141 native=45 aliases=58 globals=38 skipped=111` and real
   `SUPER+J` geometry transitions. See `docs/decisions.md` D169 and
   `docs/evidence.md` D169.
+
+### D170/D171 measured addition (manifest reconciliation; relative workspace navigation)
+
+- **D170:** lab manifest/court-script/docs only; no production change or new
+  budget measurement; `compat-behavior-1798521681` OPEN 9/0 (by design),
+  `compat-gate-1798521686` PASS, `compat-court-1798521691` PASS.
+- **D171 scope:** `src/core/wm.rs` adds `last_workspace` on the existing Wm and
+  `SwitchWorkspaceRelative`/`SwitchWorkspacePrevious` over the same reducer;
+  `src/core/bindings.rs` and external adapter protocol/shim map the three
+  observed Omarchy bindings; tests/docs. No new crate, dependency, protocol
+  version, image/lock or module.
+- **Fresh D171 measurements (`budget-1798522488` PASS,
+  `footprint-1798522545` `budget_verdict=yes`, `test-1798522337` 583/0/46,
+  `lua-adapter-court-1798522322` PASS, `omarchy-court-1798522422` 7/0):**
+  authority production **42,247 / 42,500 SLOC** in 48 files (+54;
+  `src/core/wm.rs` 1,734/3,235 raw); adapter Rust 3,958/4,030; Lua shim
+  786/800; client presentation 3,271/3,300 unchanged; deployment
+  **52,626 / 52,900 SLOC**; renderer 1,936/1,980; nested 1,214/1,225;
+  authority unstripped 36,344,928 / 37,300,000 B; stripped **4,245,488 /
+  4,300,000 B**; deployment stripped 5,378,832 / 5,430,000 B; adapter
+  2,081,888/618,168 and 1,848,240/515,176 B; deps 64/70/125; ready RSS
+  4,748/6,144 KiB (budget), baseline 4,900/6,144 KiB (footprint); idle CPU
+  0 ns / 0 ctx; perf/interference gates `ok=yes`. See `docs/decisions.md`
+  D170/D171 and `docs/evidence.md` D170/D171.

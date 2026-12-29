@@ -12183,3 +12183,56 @@ integration or model is implemented.
 - **Reverse if:** the manifest drops/re-excludes the observed toplevel-mapping
   consumer, a behavioural row becomes PASS without a real paired probe, or
   `compat-behavior`/gate self-tests stop reporting fail-closed results.
+
+## D171 — Relative and previous workspace navigation for Omarchy `SUPER+TAB`
+
+- **Problem.** Pinned Omarchy `default/hypr/bindings/tiling.lua` binds
+  `SUPER + TAB` -> `hl.dsp.focus({ workspace = "m+1" })`,
+  `SUPER + SHIFT + TAB` -> `"m-1"`, `SUPER + CTRL + TAB` ->
+  `"previous_per_monitor"`; Pikes only had absolute `SwitchWorkspace` and the
+  Lua shim skipped these workspace selectors as `focus_workspace`.
+- **Reference semantics.** Pinned Hyprland resolution for `m±N` walks existing
+  non-special workspaces on the current monitor and wraps; `previous_per_monitor`
+  returns the last-focused workspace or no-ops when absent. Pikes is single-monitor
+  with ten always-existing workspaces, so `m±N` is modular over 0..9 (`rem_euclid`)
+  and previous collapses to one global history slot; nonexistent-workspace walking
+  (`r±N`), multi-monitor (`e±N`) and special workspaces remain explicitly
+  unsupported.
+- **Implementation.** `Wm` keeps one `last_workspace: Option<usize>` updated by
+  `enter_workspace` on every active-workspace transition (`switch_workspace_in`,
+  hidden-window `focus_window_in`, follow `move_window_to_workspace_in`);
+  `layout_equal` includes it. `WmCommand::SwitchWorkspaceRelative(i32)` and
+  `SwitchWorkspacePrevious` reuse the existing `Wm`/scene transaction. Closed
+  binding tokens `workspace_rel:-9..-1|1..9` and `previous_workspace` are parsed
+  in `bindings.rs`; external adapter `NativeAction` encodes/decodes them; the Lua
+  shim maps only exact `m+1`, `m-1`, `previous_per_monitor`. Mouse-wheel bindings
+  remain skipped at chord parsing (`keys_unsupported`). No protocol version,
+  crate, dependency, image/lock or new module change.
+- **Tests.** `core::wm::tests::relative_and_previous_workspace_commands_wrap_and_track_history`
+  covers wrap at boundaries, delta 0/±10 no-op, previous toggling, hidden-focus
+  and follow-move history, and `layout_equal`; `bindings` and adapter protocol
+  tests cover token bounds/rejection; configured authority test exercises all
+  three native commands. Real unmodified pinned Lua court
+  `lua-adapter-court-1798522322` PASS installs
+  `records=144 native=48 aliases=58 globals=38 skipped=108`
+  (`focus_workspace` removed; `keys_unsupported:15`) and triggers real
+  `SUPER+TAB`, `SUPER+SHIFT+TAB` and `SUPER+CTRL+TAB` workspace transitions with
+  zero adapter dispatches; `omarchy-court-1798522422` 7/0 PASS.
+- **Validation (fresh bounded serial `./lab/run` only):**
+  `doctor-1798522554` PASS; `shell-1798522284` fmt + clippy
+  `--lib --tests -D warnings` + focused unit/protocol tests;
+  `shell-1798522318` configured native vocabulary test 1/0;
+  `lua-adapter-court-1798522322` PASS; `omarchy-court-1798522422` 7/0 PASS;
+  `test-1798522337` **583 passed / 0 failed / 46 ignored**;
+  `budget-1798522488` **PASS**; `footprint-1798522545` `budget_verdict=yes`.
+- **Budget / footprint.** Authority production **42,247 / 42,500 SLOC** in 48
+  files (+54; `src/core/wm.rs` 1,734/3,235 raw); adapter Rust 3,958/4,030;
+  Lua shim 786/800; client presentation 3,271/3,300 unchanged; deployment
+  52,626/52,900 SLOC; authority unstripped 36,344,928/37,300,000 B; stripped
+  4,245,488/4,300,000 B; deployment stripped 5,378,832/5,430,000 B; deps
+  64/70/125; ready RSS 4,748/6,144 KiB (budget), baseline 4,900/6,144 KiB
+  (footprint); idle CPU 0 ns / 0 ctx.
+- **Reverse if:** relative switching fails modular wrap, previous history is
+  not updated by all active-workspace transitions or toggles incorrectly,
+  invalid relative tokens are accepted, the unmodified pinned Lua court loses
+  these bindings or uses adapter dispatches, or budget gates fail.

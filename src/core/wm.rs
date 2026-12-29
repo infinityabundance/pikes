@@ -521,6 +521,8 @@ pub enum WmCommand {
         direction: Direction,
     },
     SwitchWorkspace(usize),
+    SwitchWorkspaceRelative(i32),
+    SwitchWorkspacePrevious,
     MoveToWorkspace {
         window: Option<SurfaceKey>,
         target: usize,
@@ -676,6 +678,8 @@ struct LayoutCache {
 #[derive(Debug, Clone)]
 pub struct Wm {
     current: usize,
+    /// Previously focused workspace (single monitor model).
+    last_workspace: Option<usize>,
     workspaces: Vec<Workspace>,
     /// Window membership and per-window layout state.
     windows: BTreeMap<SurfaceKey, WindowMeta>,
@@ -699,6 +703,7 @@ impl Wm {
     pub fn new() -> Self {
         Self {
             current: 0,
+            last_workspace: None,
             workspaces: vec![Workspace::default(); WORKSPACE_COUNT],
             windows: BTreeMap::new(),
             consumed_keys: BTreeSet::new(),
@@ -1257,6 +1262,7 @@ impl Wm {
     /// floating/fullscreen flags). Live consumed-key tracking is ignored.
     pub fn layout_equal(&self, other: &Wm) -> bool {
         if self.current != other.current
+            || self.last_workspace != other.last_workspace
             || self.windows.len() != other.windows.len()
             || self.config != other.config
         {
@@ -1374,13 +1380,38 @@ impl Wm {
         true
     }
 
+    fn enter_workspace(&mut self, workspace: usize) {
+        if workspace != self.current {
+            self.last_workspace = Some(self.current);
+            self.current = workspace;
+        }
+    }
+
     fn switch_workspace_in(&mut self, workspace: usize, output: TileRect, area: TileRect) -> bool {
         if workspace >= WORKSPACE_COUNT || workspace == self.current {
             return false;
         }
-        self.current = workspace;
+        self.enter_workspace(workspace);
         self.ensure_workspace_focus(workspace, output, area);
         true
+    }
+
+    fn switch_workspace_relative_in(
+        &mut self,
+        delta: i32,
+        output: TileRect,
+        area: TileRect,
+    ) -> bool {
+        let count = WORKSPACE_COUNT as i64;
+        let next = (self.current as i64 + i64::from(delta)).rem_euclid(count) as usize;
+        self.switch_workspace_in(next, output, area)
+    }
+
+    fn switch_workspace_previous_in(&mut self, output: TileRect, area: TileRect) -> bool {
+        let Some(previous) = self.last_workspace else {
+            return false;
+        };
+        self.switch_workspace_in(previous, output, area)
     }
 
     /// Switch the current workspace, restoring its remembered focus.
@@ -1676,7 +1707,7 @@ impl Wm {
             self.note_layout_intent();
         }
         if meta.workspace != self.current {
-            self.current = meta.workspace;
+            self.enter_workspace(meta.workspace);
             changed = true;
         }
         let Some(ws) = self.workspaces.get_mut(self.current) else {
@@ -1857,7 +1888,7 @@ impl Wm {
             meta.workspace = target;
         }
         if follow {
-            self.current = target;
+            self.enter_workspace(target);
         }
         self.note_layout_intent();
         self.enforce_workspace_focus(source, output, area);
@@ -1936,6 +1967,12 @@ impl Wm {
             }
             WmCommand::SwitchWorkspace(workspace) => {
                 outcome(self.switch_workspace_in(workspace, output, area))
+            }
+            WmCommand::SwitchWorkspaceRelative(delta) => {
+                outcome(self.switch_workspace_relative_in(delta, output, area))
+            }
+            WmCommand::SwitchWorkspacePrevious => {
+                outcome(self.switch_workspace_previous_in(output, area))
             }
             WmCommand::MoveToWorkspace {
                 window,
@@ -2624,6 +2661,83 @@ mod tests {
         assert!(blocked.layout_equal(&floating_state));
         assert!(blocked.toggle_floating(Some(key(2))));
         assert!(blocked.apply_command(WmCommand::ToggleSplit).changed());
+    }
+
+    #[test]
+    fn relative_and_previous_workspace_commands_wrap_and_track_history() {
+        let mut wm = Wm::new();
+        assert!(!wm
+            .apply_command(WmCommand::SwitchWorkspacePrevious)
+            .changed());
+        assert!(!wm
+            .apply_command(WmCommand::SwitchWorkspaceRelative(0))
+            .changed());
+        assert!(!wm
+            .apply_command(WmCommand::SwitchWorkspaceRelative(10))
+            .changed());
+        assert!(!wm
+            .apply_command(WmCommand::SwitchWorkspaceRelative(-10))
+            .changed());
+        assert!(wm.switch_workspace(9));
+        assert!(wm
+            .apply_command(WmCommand::SwitchWorkspaceRelative(1))
+            .changed());
+        assert_eq!(wm.current_workspace(), 0);
+        assert!(wm
+            .apply_command(WmCommand::SwitchWorkspaceRelative(-1))
+            .changed());
+        assert_eq!(wm.current_workspace(), 9);
+
+        let mut history = Wm::new();
+        assert!(history.switch_workspace(3));
+        assert!(history.switch_workspace(5));
+        assert!(history
+            .apply_command(WmCommand::SwitchWorkspacePrevious)
+            .changed());
+        assert_eq!(history.current_workspace(), 3);
+        assert!(history
+            .apply_command(WmCommand::SwitchWorkspacePrevious)
+            .changed());
+        assert_eq!(history.current_workspace(), 5);
+
+        // Focus of a hidden window and follow-moves update the previous
+        // workspace history too.
+        let mut hidden = Wm::new();
+        hidden.map_window(key(1), 320, 240);
+        assert!(hidden.move_window_to_workspace(key(1), 4));
+        assert!(hidden.switch_workspace(2));
+        assert!(hidden.focus_window(key(1)));
+        assert_eq!(hidden.current_workspace(), 4);
+        assert!(hidden
+            .apply_command(WmCommand::SwitchWorkspacePrevious)
+            .changed());
+        assert_eq!(hidden.current_workspace(), 2);
+
+        let mut follow = Wm::new();
+        follow.map_window(key(1), 320, 240);
+        assert!(follow.switch_workspace(1));
+        assert!(follow.switch_workspace(2));
+        assert!(follow
+            .apply_command(WmCommand::MoveToWorkspace {
+                window: Some(key(1)),
+                target: 5,
+                follow: true,
+            })
+            .changed());
+        assert_eq!(follow.current_workspace(), 5);
+        assert!(follow
+            .apply_command(WmCommand::SwitchWorkspacePrevious)
+            .changed());
+        assert_eq!(follow.current_workspace(), 2);
+
+        let mut a = Wm::new();
+        assert!(a.switch_workspace(1));
+        let b = a.clone();
+        assert!(a.layout_equal(&b));
+        assert!(a
+            .apply_command(WmCommand::SwitchWorkspacePrevious)
+            .changed());
+        assert!(!a.layout_equal(&b));
     }
 
     #[test]

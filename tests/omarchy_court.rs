@@ -7514,7 +7514,7 @@ fn unmodified_omarchy_shell_global_shortcut_opens_menu() {
     let configured_status = wait_lua_bindings_configured(
         &sess,
         &mut lua_adapter,
-        (1, 141, 45, 58, 38),
+        (1, 144, 48, 58, 38),
         "initial pinned Omarchy Lua config",
     );
     wait_lua_log_contains(
@@ -7524,13 +7524,13 @@ fn unmodified_omarchy_shell_global_shortcut_opens_menu() {
     );
     wait_lua_log_contains(
         &lua_log,
-        "event install_ok reload=0 gen=1 records=141 native=45 aliases=58 skipped=111 duplicate_shadows=0 globals=38",
+        "event install_ok reload=0 gen=1 records=144 native=48 aliases=58 skipped=108 duplicate_shadows=0 globals=38",
         "initial install_ok with pinned config globals",
     );
     wait_lua_log_contains(&lua_log, "event ready", "Lua adapter ready");
     assert_eq!(configured_status["bindings_mode"], "configured");
-    assert_eq!(configured_status["bindings_records"], "141");
-    assert_eq!(configured_status["bindings_native"], "45");
+    assert_eq!(configured_status["bindings_records"], "144");
+    assert_eq!(configured_status["bindings_native"], "48");
     assert_eq!(configured_status["bindings_aliases"], "58");
     assert_eq!(configured_status["bindings_globals"], "38");
 
@@ -7558,8 +7558,8 @@ fn unmodified_omarchy_shell_global_shortcut_opens_menu() {
         "real shell must register at least one global shortcuts manager: {initial_status:?}"
     );
     assert_eq!(initial_status["bindings_mode"], "configured");
-    assert_eq!(initial_status["bindings_records"], "141");
-    assert_eq!(initial_status["bindings_native"], "45");
+    assert_eq!(initial_status["bindings_records"], "144");
+    assert_eq!(initial_status["bindings_native"], "48");
     assert_eq!(initial_status["bindings_aliases"], "58");
     assert_eq!(initial_status["bindings_globals"], "38");
     assert_eq!(initial_status["bindings_rejected"], "0");
@@ -7619,8 +7619,8 @@ fn unmodified_omarchy_shell_global_shortcut_opens_menu() {
     let open_overlay_order = open_overlay.order;
     assert_eq!(open_status["global_shortcuts"], "46");
     assert_eq!(open_status["bindings_mode"], "configured");
-    assert_eq!(open_status["bindings_records"], "141");
-    assert_eq!(open_status["bindings_native"], "45");
+    assert_eq!(open_status["bindings_records"], "144");
+    assert_eq!(open_status["bindings_native"], "48");
     assert_eq!(open_status["bindings_aliases"], "58");
     assert_eq!(open_status["bindings_globals"], "38");
     let expected_open_scene = {
@@ -7740,8 +7740,8 @@ fn unmodified_omarchy_shell_global_shortcut_opens_menu() {
     assert_eq!(recovered_status["active_connections"], pre_active);
     assert_eq!(recovered_status["active_connection_ids"], pre_ids);
     assert_eq!(recovered_status["bindings_mode"], "configured");
-    assert_eq!(recovered_status["bindings_records"], "141");
-    assert_eq!(recovered_status["bindings_native"], "45");
+    assert_eq!(recovered_status["bindings_records"], "144");
+    assert_eq!(recovered_status["bindings_native"], "48");
     assert_eq!(recovered_status["bindings_aliases"], "58");
     assert_eq!(recovered_status["bindings_globals"], "38");
     assert_eq!(recovered_status["bindings_rejected"], "0");
@@ -7787,7 +7787,7 @@ fn unmodified_omarchy_shell_global_shortcut_opens_menu() {
     let post_overlay_order = post_overlay.order;
     assert_eq!(post_open_status["global_shortcuts"], "46");
     assert_eq!(post_open_status["bindings_mode"], "configured");
-    assert_eq!(post_open_status["bindings_records"], "141");
+    assert_eq!(post_open_status["bindings_records"], "144");
     assert_eq!(post_open_status["bindings_globals"], "38");
     let expected_post_open_scene = {
         let mut layers = base_scene.clone();
@@ -7972,8 +7972,8 @@ fn unmodified_omarchy_shell_global_shortcut_opens_menu() {
          hypr_signature={HYPR_SIGNATURE} hypr_adapter_pid={hypr_adapter_pid}\n\
          lua_adapter=external-pikes-compat-lua lua_adapter_pid={lua_adapter_pid} lua_version={lua_version}\n\
          config_source={LUA_PINNED_CONFIG}/hyprland.lua config_copy_verified=true config_unmodified=yes config_files={} config_bytes={} config_fnv1a64={:016x}\n\
-         adapter_install_ok=event install_ok reload=0 gen=1 records=141 native=45 aliases=58 skipped=111 duplicate_shadows=0 globals=38\n\
-         bindings_mode=configured bindings_installed=1 bindings_generation=1 bindings_records=141 bindings_native=45 bindings_aliases=58 bindings_globals=38 bindings_rejected=0 adapter_installs_ok=1 adapter_installs_rejected=0\n\
+         adapter_install_ok=event install_ok reload=0 gen=1 records=144 native=48 aliases=58 skipped=108 duplicate_shadows=0 globals=38\n\
+         bindings_mode=configured bindings_installed=1 bindings_generation=1 bindings_records=144 bindings_native=48 bindings_aliases=58 bindings_globals=38 bindings_rejected=0 adapter_installs_ok=1 adapter_installs_rejected=0\n\
          theme={THEME_PATH} base_layer_count={base_layer_count} usable_area=0,26,320,214\n\
          base_layer_keys={base_layer_keys}\n\
          menu_overlay_absent_at_baseline=true global_shortcuts=46 global_shortcut_managers={global_shortcut_managers}\n\
@@ -7988,7 +7988,7 @@ fn unmodified_omarchy_shell_global_shortcut_opens_menu() {
          recovery_epoch={} recovery_worker_pid={recovered_worker} recovery_epoch_advanced=true\n\
          recovery_shell_pid_unchanged=true recovery_lua_adapter_pid_unchanged=true recovery_hypr_adapter_pid_unchanged=true\n\
          recovery_accepted_connections={} recovery_active_connections={} recovery_active_connection_ids={}\n\
-         recovery_bindings_mode=configured recovery_bindings_records=141 recovery_bindings_native=45 recovery_bindings_aliases=58 recovery_bindings_globals=38 recovery_global_shortcuts=46 recovery_adapter_connected=1\n\
+         recovery_bindings_mode=configured recovery_bindings_records=144 recovery_bindings_native=48 recovery_bindings_aliases=58 recovery_bindings_globals=38 recovery_global_shortcuts=46 recovery_adapter_connected=1\n\
          recovery_output_epoch={} recovery_output_pid={} recovery_output_hash={recovery_hash:#018x} recovery_matches_baseline=true recovery_output_diff_pixels={recovery_diff_pixels}\n\
          recovery_detect_us={detect_us} recovery_recover_us={recover_us} recovery_wall_ms={recovery_wall_ms}\n\
          post_recovery_shortcut_trigger=ok post_recovery_menu_open_ms={post_recovery_menu_open_ms}\n\

@@ -295,7 +295,13 @@ local function classify_dispatch(dispatcher)
       return "native", "focus_" .. directions[arg.direction]
     elseif arg.workspace ~= nil then
       local ws = tostring(arg.workspace)
-      if ws:match("^%d+$") then
+      if ws == "m+1" then
+        return "native", "workspace_rel:1"
+      elseif ws == "m-1" then
+        return "native", "workspace_rel:-1"
+      elseif ws == "previous_per_monitor" then
+        return "native", "previous_workspace"
+      elseif ws:match("^%d+$") then
         local n = tonumber(ws)
         if workspace_slot(n) then
           return "native", "switch_workspace:" .. tostring(n - 1)
