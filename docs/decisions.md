@@ -12298,3 +12298,89 @@ integration or model is implemented.
   confused with full-output fullscreen or omits the xdg maximized state, the
   unmodified pinned Lua court loses `SUPER+ALT+F` or uses adapter dispatches,
   or budget gates fail.
+
+## D173 — Maximized takeover preservation, client maximized requests and consolidation
+
+- **Findings.** Review of D172 identified two semantic gaps: all three
+  fullscreen takeover paths unconditionally assigned `FullscreenMode::Fullscreen`
+  (losing a covering maximized mode), and `xdg_toplevel.set_maximized`/
+  `unset_maximized` were not handled. The review also proposed making D169's
+  split toggle allocation-free and investigating an intermittent
+  `perf_court large_response/frames_per_s_min` failure (638.60 < 1000 once,
+  while source/binary/RSS/idle gates passed).
+- **Pinned reference semantics.** Hyprland 0.57.2 source
+  `src/desktop/state/FocusState.cpp` (`onFullscreenWorkspaceFocusWindow` case 1,
+  used by Omarchy's `misc:on_focus_under_fullscreen = 1`) calls
+  `setFullscreenMode(pWindow, FSMODE_INTERNAL, ...)` using the previous
+  workspace fullscreen window's internal mode; `src/desktop/view/window/Window.cpp`
+  (`mapWindow`) does the same when a new tiled window maps while fullscreen.
+  `CWindow::requestClientFullscreen` treats maximize separately: maximizing is
+  ignored when client state is fullscreen, unmaximizing clears only maximized,
+  and unset_fullscreen clears only fullscreen. Source-verified against the
+  pinned tag; no guest execution was re-run for this slice.
+- **Implementation.** `core::wm` takeover (`reveal_plan_in`,
+  `take_over_fullscreen_for_map`, `take_over_focus_in`) now transfers the
+  covering window's mode (last/topmost covering window for determinism);
+  `WmCommand::SetFullscreenMode` and `Wm::set_fullscreen_mode` provide one
+  explicit-mode reducer, with `toggle_fullscreen`/`toggle_maximized` sharing
+  `toggle_fullscreen_mode`. `session/wm.rs` routes client `set/unset_fullscreen`
+  and `set/unset_maximized` through the same reducer transaction (maximize
+  ignored while fullscreen; unmaximize clears only maximized; maximize request
+  on a fullscreen window is ignored; maximize from none/tiled sets Maximized;
+  unset_fullscreen clears only fullscreen). `session/wayland.rs` dispatches
+  `SetMaximized`/`UnsetMaximized`. `DwindleNode::toggle_split_for(&mut self)`
+  flips the immediate parent in place through a short-circuit traversal with no
+  tree reconstruction, box allocation or subtree `contains` search;
+  `toggle_split_in` mutates the tree via `as_mut`. `render_capabilities` builds
+  its static schema document once through a `OnceLock` and clones it;
+  `control_bound_response` appends the newline in place. No new crate,
+  dependency, protocol version, action or module. Bounded deviations: no
+  separate internal/client fullscreen restore stack for client maximize+
+  fullscreen transitions; foreign-toplevel maximize remains an accepted no-op
+  per existing contract; `hyprctl` adapter still rejects maximized dispatch;
+  `omarchy-state` retains its boolean fullscreen field.
+- **Performance investigation (bounded release `perf-court`, identical
+  containers, threshold unchanged).** Six pre-optimization runs
+  (`perf-court-1798524214/4256/4262/4267/4273/4279`) all PASS with
+  `large_response/frames_per_s_min` 2085.92–2188.36 (mean 2139.7), concurrent
+  control throughput ~15.7–16.8k req/s and authority CPU ~0.61–0.67
+  ms/frame. Five post-optimization runs
+  (`perf-court-1798524330/4355/4361/4366/4372`) all PASS with minimum
+  2854.02–3163.56 (mean 3031.5, +42%), control throughput ~25.6–29.1k req/s
+  and authority CPU ~0.37–0.47 ms/frame; test wall fell ~1.53s to
+  ~1.27–1.31s. The earlier `budget-1798523339` failure had only the
+  timing-sensitive 638.60 < 1000 gate; thresholds were not lowered. This
+  comparison is pre/post control-response optimization on the same D172/D173
+  lineage; raw D171-vs-D172 interleaved runs were not performed because
+  D171/D172 do not alter the control response builder. Residual risk of a
+  container 2-CPU CFS scheduling outlier remains and is recorded honestly.
+- **Tests.** New `core::wm::tests::fullscreen_takeover_preserves_maximized_mode_for_focus_and_map`
+  covers explicit-focus and map takeover mode preservation, fullscreen transfer
+  and work-area geometry; the pinned-style `compat_lua_adapter` test exercises
+  client `set_maximized`/`unset_maximized` with xdg states `[1,4]` and exact
+  pixels; existing `toggle_split_*` tests cover in-place traversal equivalence;
+  `core::control::tests::capabilities_are_bounded_canonical_and_closed`,
+  `architecture_budget` 6/0 and `authority_boundary` 15/0 pass.
+- **Validation (fresh bounded serial `./lab/run` only):**
+  `doctor-1798524640` PASS; `shell-1798523967` fmt/clippy + focused wm/compat
+  `shell-1798524298` fmt/clippy + architecture/authority/capability
+  tests PASS; `shell-1798524689` final fmt/clippy PASS;
+  `test-1798524395` **585 passed / 0 failed / 46 ignored**;
+  `lua-adapter-court-1798524480` PASS (145/49/58/38, skipped 107);
+  `omarchy-court-1798524494` **7/0 PASS**; `native-commands-court-1798524554`
+  PASS; `budget-1798524559` **PASS**; `footprint-1798524615`
+  `budget_verdict=yes`; isolated perf-court runs listed above all PASS.
+- **Budget / footprint.** Authority production **42,318 / 42,500 SLOC** in 48
+  files (`src/core/wm.rs` 1,758/3,387 raw; `src/session/control_plane.rs`
+  1,944/2,024 raw; `src/core/control_presentation.rs` 487/500;
+  `src/core/control.rs` 3,135/3,180 unchanged; `src/session/mod.rs` raw
+  6,814/6,830); adapter Rust 3,960/4,030; Lua shim 790/800; client
+  presentation 3,271/3,300 unchanged; deployment 52,699/52,900 SLOC;
+  authority unstripped 36,378,688/37,300,000 B; stripped 4,247,272/4,300,000 B;
+  deployment stripped 5,380,840/5,430,000 B; adapter 2,082,304/618,392 and
+  1,848,240/515,176 B; deps 64/70/125; ready RSS 4,844/6,144 KiB (budget),
+  baseline 4,760/6,144 KiB (footprint); idle CPU 0 ns / 0 ctx.
+- **Reverse if:** takeover loses a covering maximized mode, client maximize/
+  unmaximize bypasses the shared reducer or emits the wrong xdg state, in-place
+  split toggling changes geometry/focus, cached capabilities bytes or bounds
+  differ or include dynamic state, perf runs regress, or budget gates fail.

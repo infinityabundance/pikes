@@ -12489,3 +12489,48 @@ no host devices, no Python). Artifacts are fresh under `lab/artifacts/`.
   B; adapter 2,082,304/618,392 and 1,848,240/515,176 B; deps 64/70/125; ready
   RSS 4,948/6,144 KiB (budget), baseline 4,756/6,144 KiB (footprint); idle
   CPU 0 ns / 0 ctx. See `docs/decisions.md` D172 and `docs/contracts.md` §77.
+
+### D173 evidence — maximized takeover preservation, client max requests and response consolidation
+
+- **Fresh D173 validation (bounded lab, serial, `./lab/run` only):**
+  `doctor-1798524640` PASS; `shell-1798523967` fmt + clippy + focused wm and
+  pinned-style compat tests PASS; `shell-1798524298` fmt + clippy +
+  architecture_budget 6/0 + authority_boundary 15/0 + capabilities unit PASS;
+  `shell-1798524689` final fmt/clippy PASS;
+  `test-1798524395` **585 passed / 0 failed / 46 ignored**;
+  `lua-adapter-court-1798524480` PASS (`records=145 native=49 aliases=58
+  globals=38 skipped=107`); `omarchy-court-1798524494` **7/0 PASS**;
+  `native-commands-court-1798524554` PASS; `budget-1798524559` PASS;
+  `footprint-1798524615` `budget_verdict=yes`.
+- **Coverage.** `fullscreen_takeover_preserves_maximized_mode_for_focus_and_map`
+  proves explicit-focus and map takeover preserve maximized work-area geometry
+  while fullscreen still transfers full output; `compat_lua_adapter` exercises
+  client `set_maximized`/`unset_maximized` with xdg `[1,4]`/`[5,6,7,8,4]` and
+  exact pixels; `toggle_split_*` proves the in-place mutation preserves
+  geometry/focus; `capabilities_are_bounded_canonical_and_closed` plus
+  architecture/authority budgets cover the once-built capabilities document and
+  in-place response newline.
+- **Controlled performance observation (release `perf-court`, threshold
+  unchanged):** six pre-optimization runs
+  `perf-court-1798524214/4256/4262/4267/4273/4279` PASS with
+  `large_response/frames_per_s_min` 2085.92–2188.36 (mean 2139.7), control
+  ~15.7–16.8k req/s, concurrent CPU ~0.61–0.67 ms/frame; five post-optimization
+  runs `perf-court-1798524330/4355/4361/4366/4372` PASS with 2854.02–3163.56
+  (mean 3031.5, +42%), control ~25.6–29.1k req/s, CPU ~0.37–0.47 ms/frame,
+  wall ~1.27–1.31s vs ~1.53s. The earlier `budget-1798523339` failed only
+  `large_response/frames_per_s_min` 638.60 < 1000 with all source/binary/RSS/
+  idle gates passing; thresholds were not lowered. Comparison is pre/post
+  control-response optimization on D172/D173 lineage (raw D171-vs-D172
+  interleaved runs not performed because neither changes the response builder);
+  residual 2-CPU container CFS outlier risk remains documented.
+- **Budget / footprint (fresh).** Authority production 42,318/42,500 SLOC in
+  48 files (`src/core/wm.rs` 1,758/3,387 raw; `src/session/control_plane.rs`
+  1,944/2,024 raw; `src/core/control_presentation.rs` 487/500;
+  `src/session/mod.rs` raw 6,814/6,830); adapter Rust 3,960/4,030; Lua shim
+  790/800; client presentation 3,271/3,300; deployment 52,699/52,900 SLOC;
+  renderer 1,936/1,980; nested 1,214/1,225; authority unstripped
+  36,378,688/37,300,000 B; stripped 4,247,272/4,300,000 B; deployment stripped
+  5,380,840/5,430,000 B; adapter 2,082,304/618,392 and 1,848,240/515,176 B;
+  deps 64/70/125; ready RSS 4,844/6,144 KiB (budget), baseline 4,760/6,144
+  KiB (footprint); idle CPU 0 ns / 0 ctx. See `docs/decisions.md` D173 and
+  `docs/contracts.md` §78.

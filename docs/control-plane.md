@@ -647,8 +647,14 @@ configure updates include `xdg_toplevel` state `fullscreen` (2) while
 fullscreen, `maximized` (1) for the D172 native maximized binding,
 `activated` (4) for focus, and client-requested
 `set_fullscreen`/`unset_fullscreen` map onto the same reducer when state
-differs. The native `maximized` binding is not a new control-plane action;
-control-plane `window.toggle_fullscreen` remains the full-output mode. A rejected `apply` records a bounded `control_transaction` rejected
+differs. D173 maps client `set_fullscreen`/`unset_fullscreen` and
+`set_maximized`/`unset_maximized` onto the same explicit-mode reducer (maximize
+ignored while fullscreen; unmaximize clears only maximized; unset_fullscreen
+clears only fullscreen) and preserves the covering mode on focus/map
+takeover. The native `maximized` binding is not a new control-plane action;
+control-plane `window.toggle_fullscreen` remains the full-output mode.
+The capabilities document is derived only from static protocol descriptors and
+is built once then reused; response bounds and canonical bytes are unchanged. A rejected `apply` records a bounded `control_transaction` rejected
 event and never mutates WM/scene/input/configure state or advances generation.
 A hidden-only change that produces no visible scene generation change is
 `accepted` but has no `worker_confirmed` milestone (no new frame to

@@ -2350,3 +2350,32 @@ D56/D58/D59/D61/D62/D63/D64/D65/D66/D67/D68/D73/D82/D83/D84/D85/D86/D87/D88/D89/
   `perf_court large_response/frames_per_s_min` gate (638.60 < 1000) with all
   source/binary/RSS/idle gates passing; fresh rerun passed. See
   `docs/decisions.md` D172 and `docs/evidence.md` D172.
+
+### D173 measured addition (takeover mode preservation, client max requests, consolidation)
+
+- **Scope:** `src/core/wm.rs` transfers covering fullscreen mode on takeover,
+  adds an explicit-mode reducer shared by toggles, and mutates split toggles in
+  place; `src/session/wm.rs`/`wayland.rs` route xdg `set/unset_maximized` and
+  `set/unset_fullscreen` through that reducer; `src/core/control_presentation.rs`
+  caches the static capabilities document once via `OnceLock`; `src/session/control_plane.rs`
+  appends response newlines in place. No crate, dependency, protocol/action
+  change or module added.
+- **Fresh measurements (`budget-1798524559` PASS,
+  `footprint-1798524615` `budget_verdict=yes`, `test-1798524395` 585/0/46,
+  `lua-adapter-court-1798524480` PASS, `omarchy-court-1798524494` 7/0,
+  `native-commands-court-1798524554` PASS):** authority production **42,318 /
+  42,500 SLOC** in 48 files (`src/core/wm.rs` 1,758/3,387 raw;
+  `src/session/control_plane.rs` 1,944/2,024 raw;
+  `src/core/control_presentation.rs` 487/500; `src/core/control.rs`
+  3,135/3,180; `src/session/mod.rs` raw 6,814/6,830); adapter Rust 3,960/4,030;
+  Lua shim 790/800; client presentation 3,271/3,300 unchanged; deployment
+  **52,699 / 52,900 SLOC**; renderer 1,936/1,980; nested 1,214/1,225;
+  authority unstripped 36,378,688 / 37,300,000 B; stripped **4,247,272 /
+  4,300,000 B**; deployment stripped 5,380,840 / 5,430,000 B; adapter
+  2,082,304/618,392 and 1,848,240/515,176 B; deps 64/70/125; ready RSS
+  4,844/6,144 KiB (budget), baseline 4,760/6,144 KiB (footprint); idle CPU
+  0 ns / 0 ctx; perf/interference gates `ok=yes`. Controlled release
+  `perf-court` measurements: six pre-optimization runs all PASS with
+  `large_response/frames_per_s_min` 2085.92–2188.36 and ~15.7–16.8k control
+  req/s; five post-optimization runs all PASS with 2854.02–3163.56 and
+  ~25.6–29.1k req/s. See `docs/decisions.md` D173 and `docs/evidence.md` D173.

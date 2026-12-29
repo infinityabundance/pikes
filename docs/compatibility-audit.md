@@ -961,3 +961,18 @@ values must be `verified:<outcome>[:<mechanism>]` in the differential gate.
   `budget-1798523404` PASS; `footprint-1798523418` `budget_verdict=yes`.
   Remaining observable bindings (`scratchpad`, minimize, groups, workspace
   layout cycle, mouse resize/drag, window rules and multi-output) remain open.
+- **D173 follow-up — takeover mode preservation, client maximize and
+  consolidation:** Pinned Hyprland 0.57.2 `FocusState.cpp`/`Window.cpp` show
+  focus/map takeover transfers the existing workspace fullscreen
+  `FSMODE_INTERNAL` and `requestClientFullscreen` handles maximize separately.
+  Pikes now preserves the covering mode on all takeover paths, routes xdg
+  `set/unset_maximized` and `set/unset_fullscreen` through one explicit-mode
+  reducer, mutates split toggles in place, and caches the static capabilities
+  document. Fresh `test-1798524395` 585/0/46;
+  `lua-adapter-court-1798524480` PASS; `omarchy-court-1798524494` 7/0 PASS;
+  `native-commands-court-1798524554` PASS; `budget-1798524559` PASS;
+  `footprint-1798524615` `budget_verdict=yes`. Controlled release perf-court:
+  pre-optimization six runs `large_response/frames_per_s_min` 2085.92–2188.36,
+  post-optimization five runs 2854.02–3163.56 (~+42%) with control throughput
+  ~25.6–29.1k vs ~15.7–16.8k req/s; thresholds unchanged and earlier transient
+  failure recorded. Remaining observable and behavioural gaps stay open.

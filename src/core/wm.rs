@@ -402,59 +402,24 @@ impl DwindleNode {
         }
     }
 
-    /// Toggle the split orientation of `key`'s immediate parent split. Returns
-    /// the tree and whether a parent split existed (a lone leaf is unchanged).
-    fn toggle_split_for(self, key: SurfaceKey) -> (Self, bool) {
-        match self {
-            Self::Leaf(_) => (self, false),
-            Self::Split {
-                split_top,
-                first,
-                second,
-            } => {
-                let direct = matches!(first.as_ref(), Self::Leaf(k) if *k == key)
-                    || matches!(second.as_ref(), Self::Leaf(k) if *k == key);
-                if direct {
-                    return (
-                        Self::Split {
-                            split_top: !split_top,
-                            first,
-                            second,
-                        },
-                        true,
-                    );
-                }
-                if first.contains(key) {
-                    let (new_first, changed) = (*first).toggle_split_for(key);
-                    (
-                        Self::Split {
-                            split_top,
-                            first: Box::new(new_first),
-                            second,
-                        },
-                        changed,
-                    )
-                } else if second.contains(key) {
-                    let (new_second, changed) = (*second).toggle_split_for(key);
-                    (
-                        Self::Split {
-                            split_top,
-                            first,
-                            second: Box::new(new_second),
-                        },
-                        changed,
-                    )
-                } else {
-                    (
-                        Self::Split {
-                            split_top,
-                            first,
-                            second,
-                        },
-                        false,
-                    )
-                }
-            }
+    /// Toggle the split orientation of `key`'s immediate parent split in
+    /// place. Returns whether a parent split existed (a lone leaf is unchanged).
+    fn toggle_split_for(&mut self, key: SurfaceKey) -> bool {
+        let Self::Split {
+            split_top,
+            first,
+            second,
+        } = self
+        else {
+            return false;
+        };
+        if matches!(first.as_ref(), Self::Leaf(k) if *k == key)
+            || matches!(second.as_ref(), Self::Leaf(k) if *k == key)
+        {
+            *split_top = !*split_top;
+            true
+        } else {
+            first.toggle_split_for(key) || second.toggle_split_for(key)
         }
     }
 }
@@ -542,6 +507,10 @@ pub enum WmCommand {
     ToggleFloat(Option<SurfaceKey>),
     ToggleFullscreen(Option<SurfaceKey>),
     ToggleMaximized(Option<SurfaceKey>),
+    SetFullscreenMode {
+        window: Option<SurfaceKey>,
+        mode: FullscreenMode,
+    },
     ToggleSplit,
 }
 
@@ -1040,7 +1009,7 @@ impl Wm {
         workspace: usize,
         output: TileRect,
         area: TileRect,
-    ) -> Option<Vec<SurfaceKey>> {
+    ) -> Option<(Vec<SurfaceKey>, FullscreenMode)> {
         let rect = self.layout_rect_in(surface, workspace, output, area)?;
         if !Self::presentable(rect, output) {
             return None;
@@ -1067,6 +1036,10 @@ impl Wm {
         if targets.is_empty() {
             return None;
         }
+        let mode = targets
+            .last()
+            .copied()
+            .map_or(FullscreenMode::Fullscreen, |key| self.fullscreen_mode(key));
         let mut trial = self.clone();
         for key in &targets {
             if let Some(meta) = trial.windows.get_mut(key) {
@@ -1074,12 +1047,12 @@ impl Wm {
             }
         }
         if let Some(meta) = trial.windows.get_mut(&surface) {
-            meta.fullscreen = FullscreenMode::Fullscreen;
+            meta.fullscreen = mode;
         }
         trial.note_layout_intent();
         trial
             .is_focusable_in(surface, workspace, output, area)
-            .then_some(targets)
+            .then_some((targets, mode))
     }
 
     /// Mapping takeover matching the pinned Omarchy option-1 configuration:
@@ -1113,13 +1086,17 @@ impl Wm {
         if targets.is_empty() {
             return false;
         }
+        let mode = targets
+            .last()
+            .copied()
+            .map_or(FullscreenMode::Fullscreen, |key| self.fullscreen_mode(key));
         for key in targets {
             if let Some(meta) = self.windows.get_mut(&key) {
                 meta.fullscreen = FullscreenMode::None;
             }
         }
         if let Some(meta) = self.windows.get_mut(&surface) {
-            meta.fullscreen = FullscreenMode::Fullscreen;
+            meta.fullscreen = mode;
         }
         self.invalidate_layout_cache();
         true
@@ -1139,14 +1116,14 @@ impl Wm {
         if self.is_focusable_in(surface, workspace, output, area) {
             return Some(false);
         }
-        let targets = self.reveal_plan_in(surface, workspace, output, area)?;
+        let (targets, mode) = self.reveal_plan_in(surface, workspace, output, area)?;
         for key in targets {
             if let Some(meta) = self.windows.get_mut(&key) {
                 meta.fullscreen = FullscreenMode::None;
             }
         }
         if let Some(meta) = self.windows.get_mut(&surface) {
-            meta.fullscreen = FullscreenMode::Fullscreen;
+            meta.fullscreen = mode;
         }
         self.invalidate_layout_cache();
         Some(true)
@@ -1811,12 +1788,10 @@ impl Wm {
         let Some(ws) = self.workspaces.get_mut(meta.workspace) else {
             return false;
         };
-        let Some(tree) = ws.tree.take() else {
+        let Some(tree) = ws.tree.as_mut() else {
             return false;
         };
-        let (tree, changed) = tree.toggle_split_for(surface);
-        ws.tree = Some(tree);
-        if !changed {
+        if !tree.toggle_split_for(surface) {
             return false;
         }
         self.note_layout_intent();
@@ -1824,23 +1799,41 @@ impl Wm {
         true
     }
 
-    /// Toggle fullscreen state of an explicit or focused window.
-    pub fn toggle_fullscreen(&mut self, window: Option<SurfaceKey>) -> bool {
+    /// Set an explicit fullscreen mode on an explicit or focused window.
+    pub fn set_fullscreen_mode(
+        &mut self,
+        window: Option<SurfaceKey>,
+        mode: FullscreenMode,
+    ) -> bool {
         let Some(surface) = self.resolve_target(window) else {
             return false;
         };
-        {
-            let Some(meta) = self.windows.get_mut(&surface) else {
-                return false;
-            };
-            meta.fullscreen = if meta.fullscreen == FullscreenMode::Fullscreen {
-                FullscreenMode::None
-            } else {
-                FullscreenMode::Fullscreen
-            };
+        let Some(meta) = self.windows.get_mut(&surface) else {
+            return false;
+        };
+        if meta.fullscreen == mode {
+            return false;
         }
+        meta.fullscreen = mode;
         self.note_layout_intent();
         true
+    }
+
+    fn toggle_fullscreen_mode(&mut self, window: Option<SurfaceKey>, mode: FullscreenMode) -> bool {
+        let Some(surface) = self.resolve_target(window) else {
+            return false;
+        };
+        let next = if self.fullscreen_mode(surface) == mode {
+            FullscreenMode::None
+        } else {
+            mode
+        };
+        self.set_fullscreen_mode(Some(surface), next)
+    }
+
+    /// Toggle fullscreen state of an explicit or focused window.
+    pub fn toggle_fullscreen(&mut self, window: Option<SurfaceKey>) -> bool {
+        self.toggle_fullscreen_mode(window, FullscreenMode::Fullscreen)
     }
 
     /// Toggle maximized state (pinned Omarchy `SUPER+ALT+F`, Hyprland
@@ -1848,21 +1841,7 @@ impl Wm {
     /// (usable area minus `gaps_out`), stacks and takes focus like fullscreen,
     /// and restores the prior tiled/floating rect when toggled back.
     pub fn toggle_maximized(&mut self, window: Option<SurfaceKey>) -> bool {
-        let Some(surface) = self.resolve_target(window) else {
-            return false;
-        };
-        {
-            let Some(meta) = self.windows.get_mut(&surface) else {
-                return false;
-            };
-            meta.fullscreen = if meta.fullscreen == FullscreenMode::Maximized {
-                FullscreenMode::None
-            } else {
-                FullscreenMode::Maximized
-            };
-        }
-        self.note_layout_intent();
-        true
+        self.toggle_fullscreen_mode(window, FullscreenMode::Maximized)
     }
 
     /// Move one explicitly targeted window to `target`, appended at the top of
@@ -2046,6 +2025,9 @@ impl Wm {
             }
             WmCommand::ToggleFullscreen(target) => outcome(self.toggle_fullscreen(target)),
             WmCommand::ToggleMaximized(target) => outcome(self.toggle_maximized(target)),
+            WmCommand::SetFullscreenMode { window, mode } => {
+                outcome(self.set_fullscreen_mode(window, mode))
+            }
             WmCommand::ToggleSplit => outcome(self.toggle_split_in()),
         };
         if !matches!(result, CommandOutcome::Close(_))
@@ -2674,6 +2656,56 @@ mod tests {
         assert!(!wm.toggle_maximized(Some(key(999))));
         let mut empty = Wm::new();
         assert!(!empty.toggle_maximized(None));
+    }
+
+    #[test]
+    fn fullscreen_takeover_preserves_maximized_mode_for_focus_and_map() {
+        let output = TileRect::new(0, 0, 320, 240);
+        let area = TileRect::new(0, 24, 320, 216);
+        let mut wm = Wm::new();
+        wm.set_config(WmConfig {
+            gaps_in: 5,
+            gaps_out: 10,
+            border_size: 2,
+            active_border: 0x33ccff,
+            inactive_border: 0x595959,
+        });
+        assert!(wm.map_window_in(key(1), output, area));
+        assert!(wm.map_window_in(key(2), output, area));
+        assert!(wm.set_fullscreen_mode(Some(key(2)), FullscreenMode::Maximized));
+        assert!(!wm.set_fullscreen_mode(Some(key(2)), FullscreenMode::Maximized));
+        assert_eq!(
+            wm.rect_for(key(2), output, area),
+            Some(TileRect::new(10, 34, 300, 196))
+        );
+        // Explicit focus under a maximized window transfers the mode.
+        assert!(wm
+            .apply_command_in(WmCommand::FocusWindow(key(1)), output, area)
+            .changed());
+        assert_eq!(wm.focused(), Some(key(1)));
+        assert_eq!(wm.fullscreen_mode(key(2)), FullscreenMode::None);
+        assert_eq!(wm.fullscreen_mode(key(1)), FullscreenMode::Maximized);
+        assert_eq!(
+            wm.rect_for(key(1), output, area),
+            Some(TileRect::new(10, 34, 300, 196))
+        );
+        // Mapping a new window while maximized transfers the mode too.
+        assert!(wm.map_window_in(key(3), output, area));
+        assert_eq!(wm.focused(), Some(key(3)));
+        assert_eq!(wm.fullscreen_mode(key(1)), FullscreenMode::None);
+        assert_eq!(wm.fullscreen_mode(key(3)), FullscreenMode::Maximized);
+        assert_eq!(
+            wm.rect_for(key(3), output, area),
+            Some(TileRect::new(10, 34, 300, 196))
+        );
+        // Fullscreen takeover still transfers full-output fullscreen.
+        assert!(wm.set_fullscreen_mode(Some(key(3)), FullscreenMode::Fullscreen));
+        assert!(wm
+            .apply_command_in(WmCommand::FocusWindow(key(1)), output, area)
+            .changed());
+        assert_eq!(wm.fullscreen_mode(key(3)), FullscreenMode::None);
+        assert_eq!(wm.fullscreen_mode(key(1)), FullscreenMode::Fullscreen);
+        assert_eq!(wm.rect_for(key(1), output, area), Some(output));
     }
 
     #[test]

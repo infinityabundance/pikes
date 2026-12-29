@@ -1593,6 +1593,44 @@ fn adapter_config_installs_dwindle_gaps_borders_atomically_and_exact_pixels() {
         .expect("unmaximized restores tiled edge states");
     sess.wait_output_raw(1, &expected_a_active, T, "restored scene after maximize");
 
+    // Client-requested xdg_toplevel.set_maximized/unset_maximized reuse the
+    // same reducer and send the maximized xdg state.
+    a.set_maximized_request();
+    sess.wait_status(
+        |s| {
+            s.get("wm_focus") == Some(&a_key)
+                && parse_wm_layout(s).is_ok_and(|l| {
+                    l.iter().any(|e| {
+                        e.key() == a_key
+                            && e.x == 10
+                            && e.y == 10
+                            && e.tile_w == 300
+                            && e.tile_h == 220
+                    })
+                })
+        },
+        T,
+        "client set_maximized fills work area",
+    );
+    a.wait_toplevel_configure_states(300, 220, &[1, 4], T)
+        .expect("client set_maximized configure state");
+    sess.wait_output_raw(1, &expected_maximized, T, "client set_maximized pixels");
+    a.unset_maximized_request();
+    sess.wait_status(
+        |s| {
+            parse_wm_layout(s).is_ok_and(|l| {
+                l.len() == 2
+                    && l.iter()
+                        .any(|e| e.key() == a_key && e.tile_w == 141 && e.focused)
+            })
+        },
+        T,
+        "client unset_maximized restores tiled geometry",
+    );
+    a.wait_toplevel_configure_states(141, 216, &[5, 6, 7, 8, 4], T)
+        .expect("client unset_maximized configure state");
+    sess.wait_output_raw(1, &expected_a_active, T, "client unset_maximized pixels");
+
     let pre = sess.wait_status(
         |s| {
             s.get("phase").is_some_and(|v| v == "running")

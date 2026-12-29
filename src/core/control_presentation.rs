@@ -29,6 +29,7 @@ use super::{
     MAX_CAPTURE_DIM, MAX_CAPTURE_FILE_BYTES, MAX_CAPTURE_PIXELS, MAX_CAPTURE_WORKING_BYTES,
     MAX_PENDING_CAPTURES, MAX_PENDING_CAPTURE_BYTES,
 };
+use std::sync::OnceLock;
 
 pub const UNSUPPORTED_ACTIONS: &[&str] = &[
     "config.set",
@@ -355,8 +356,15 @@ pub const SCHEMAS: &[&SchemaDef] = &[
     &ERROR_SCHEMA,
 ];
 
-/// Canonical self-describing capabilities document.
+static CAPABILITIES: OnceLock<String> = OnceLock::new();
+
+/// Canonical self-describing capabilities document. Derived only from static
+/// protocol descriptors, so it is built once and reused per request.
 pub fn render_capabilities() -> String {
+    CAPABILITIES.get_or_init(build_capabilities).clone()
+}
+
+fn build_capabilities() -> String {
     let mut operation_items = Vec::new();
     for op in OPERATIONS {
         let mut b = SchemaBuilder::new(&CAPABILITY_OPERATION_SCHEMA);

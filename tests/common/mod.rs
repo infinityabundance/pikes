@@ -2652,6 +2652,16 @@ impl WmFixtureClient {
         let _ = self.conn.flush();
     }
 
+    pub fn set_maximized_request(&mut self) {
+        self._toplevel.set_maximized();
+        let _ = self.conn.flush();
+    }
+
+    pub fn unset_maximized_request(&mut self) {
+        self._toplevel.unset_maximized();
+        let _ = self.conn.flush();
+    }
+
     pub fn released_count(&self) -> u64 {
         self.state.released
     }

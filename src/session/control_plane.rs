@@ -199,14 +199,15 @@ impl SessionState {
         );
     }
 
-    fn control_bound_response(&self, response: String, bound: usize, op: &str) -> String {
+    fn control_bound_response(&self, mut response: String, bound: usize, op: &str) -> String {
         if response.len().saturating_add(1) > bound
             || response.len().saturating_add(1) > MAX_CONTROL_RESPONSE_BYTES
         {
             let err = self.control_error(op, ControlErrorCode::ResponseTooLarge, None);
             return format!("{err}\n");
         }
-        format!("{response}\n")
+        response.push('\n');
+        response
     }
 
     pub(super) fn execute_control_request(

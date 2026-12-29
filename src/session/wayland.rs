@@ -1932,6 +1932,16 @@ impl Dispatch<XdgToplevel, XdgToplevelData, SessionState> for SessionState {
                     state.wm_client_set_fullscreen(key, false);
                 }
             }
+            wayland_protocols::xdg::shell::server::xdg_toplevel::Request::SetMaximized => {
+                if let Some(key) = state.surface_keys.get(&data.wl_surface.id()).copied() {
+                    state.wm_client_set_maximized(key, true);
+                }
+            }
+            wayland_protocols::xdg::shell::server::xdg_toplevel::Request::UnsetMaximized => {
+                if let Some(key) = state.surface_keys.get(&data.wl_surface.id()).copied() {
+                    state.wm_client_set_maximized(key, false);
+                }
+            }
             wayland_protocols::xdg::shell::server::xdg_toplevel::Request::Destroy => {
                 let surface_id = data.wl_surface.id();
                 state.xdg_records.remove(&surface_id);

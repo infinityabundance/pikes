@@ -777,20 +777,56 @@ impl SessionState {
         }
     }
 
-    /// Client-requested `xdg_toplevel.set_fullscreen`/`unset_fullscreen` mapped
-    /// onto the shared toggle-fullscreen command when state differs.
-    pub(super) fn wm_client_set_fullscreen(&mut self, key: SurfaceKey, fullscreen: bool) {
-        if !self.config.wm_enabled {
-            return;
-        }
-        let current = self
-            .pending_target
+    /// Effective pending-or-committed fullscreen mode for client requests.
+    fn wm_client_mode(&self, key: SurfaceKey) -> FullscreenMode {
+        self.pending_target
             .as_ref()
             .map(|pending| pending.wm.fullscreen_mode(key))
-            .unwrap_or_else(|| self.wm.fullscreen_mode(key));
-        if (current == FullscreenMode::Fullscreen) == fullscreen {
+            .unwrap_or_else(|| self.wm.fullscreen_mode(key))
+    }
+
+    /// Apply a client-requested mode through the shared reducer transaction.
+    fn wm_client_set_mode(&mut self, key: SurfaceKey, mode: FullscreenMode) {
+        if !self.config.wm_enabled || self.wm_client_mode(key) == mode {
             return;
         }
-        self.wm_handle_command(WmCommand::ToggleFullscreen(Some(key)));
+        self.wm_handle_command(WmCommand::SetFullscreenMode {
+            window: Some(key),
+            mode,
+        });
+    }
+
+    /// Client-requested `xdg_toplevel.set_fullscreen`/`unset_fullscreen` mapped
+    /// onto the shared reducer when state differs.
+    pub(super) fn wm_client_set_fullscreen(&mut self, key: SurfaceKey, fullscreen: bool) {
+        if (self.wm_client_mode(key) == FullscreenMode::Fullscreen) == fullscreen {
+            return;
+        }
+        let mode = if fullscreen {
+            FullscreenMode::Fullscreen
+        } else {
+            FullscreenMode::None
+        };
+        self.wm_client_set_mode(key, mode);
+    }
+
+    /// Client-requested `xdg_toplevel.set_maximized`/`unset_maximized` mapped
+    /// onto the shared reducer: maximize is ignored while fullscreen and
+    /// unmaximize clears only an active maximized mode (pinned Hyprland
+    /// `CWindow::requestClientFullscreen`).
+    pub(super) fn wm_client_set_maximized(&mut self, key: SurfaceKey, maximized: bool) {
+        let current = self.wm_client_mode(key);
+        let mode = if maximized {
+            if current != FullscreenMode::None {
+                return;
+            }
+            FullscreenMode::Maximized
+        } else {
+            if current != FullscreenMode::Maximized {
+                return;
+            }
+            FullscreenMode::None
+        };
+        self.wm_client_set_mode(key, mode);
     }
 }

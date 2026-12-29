@@ -2489,8 +2489,12 @@ full 100k campaign).
   window, followed by
   `xdg_surface.configure(serial)` using a monotonically increasing nonzero
   serial. Client-requested `xdg_toplevel.set_fullscreen`/
-  `unset_fullscreen` map onto the same `ToggleFullscreen` command when state
-  differs (single fixed output; the requested output argument is ignored). Configures and input routing advance only after the corresponding
+  `unset_fullscreen` and `set_maximized`/`unset_maximized` map onto the same
+  explicit-mode reducer when state differs (single fixed output; requested
+  output arguments are ignored): maximize is ignored while fullscreen,
+  unmaximize clears only maximized, and unset_fullscreen clears only
+  fullscreen (D173). Focus/map fullscreen takeover transfers the covering
+  window's maximized/fullscreen mode rather than forcing fullscreen. Configures and input routing advance only after the corresponding
   scene transaction is accepted by the core; an admission-rejected transition
   sends no configure and changes no focus. The minimal xdg-shell subset
   implements the pinned wayland-protocols 0.32.8 normative configure/ack
@@ -10352,3 +10356,66 @@ accelerated paths.
   restore, is confused with full output fullscreen, omits xdg state `1`, the
   real pinned Lua court drops `SUPER+ALT+F` or emits adapter dispatches, or
   budget gates fail.
+
+## 78. Maximized takeover preservation, client maximized requests and consolidation (D173)
+
+- **Consumer/reference contract.** Pinned Hyprland 0.57.2
+  `src/desktop/state/FocusState.cpp` (`onFullscreenWorkspaceFocusWindow` case 1,
+  under Omarchy `misc:on_focus_under_fullscreen = 1`) transfers the existing
+  workspace fullscreen window's internal mode (`FSMODE_MAXIMIZED` or
+  `FSMODE_FULLSCREEN`) to the newly focused window;
+  `src/desktop/view/window/Window.cpp` (`mapWindow`) does the same for a new
+  tiled window. `CWindow::requestClientFullscreen` handles xdg maximize
+  separately: maximize is ignored while client fullscreen, unmaximize clears
+  only maximized, set_fullscreen sets fullscreen, and unset_fullscreen clears
+  only fullscreen.
+- **Authority reducer.** `Wm::set_fullscreen_mode` is the single explicit-mode
+  transition used by `WmCommand::SetFullscreenMode`; `toggle_fullscreen` and
+  `toggle_maximized` share `toggle_fullscreen_mode`. Fullscreen focus/map
+  takeover transfers the last covering window's mode and clears covering
+  windows in one transaction. `DwindleNode::toggle_split_for(&mut self)`
+  mutates the immediate parent split in place with a short-circuit traversal
+  (no tree reconstruction/box allocation). `session/wayland.rs` maps
+  `SetMaximized`/`UnsetMaximized` and `SetFullscreen`/`UnsetFullscreen` onto
+  this reducer through `wm_client_mode`/`wm_client_set_mode`; no new crate,
+  dependency, protocol version or control-plane action.
+- **Response consolidation.** `render_capabilities` is derived only from
+  compile-time protocol descriptors and is built once via `OnceLock`; the
+  authority still enforces `MAX_CAPABILITIES_BYTES`/`MAX_CONTROL_RESPONSE_BYTES`
+  and validates the same canonical bytes. `control_bound_response` appends its
+  newline in place with unchanged bounds/error behavior.
+- **Bounded deviations.** Pikes has a single fullscreen mode (no separate
+  internal/client restore stack): a client fullscreen request on a maximized
+  window promotes to fullscreen, unset_fullscreen returns to none;
+  foreign-toplevel maximize remains an accepted no-op; `hyprctl` dispatch still
+  rejects maximized; `omarchy-state` retains its boolean fullscreen field.
+- **Tests/evidence (fresh):**
+  `core::wm::tests::fullscreen_takeover_preserves_maximized_mode_for_focus_and_map`;
+  `compat_lua_adapter` pinned-style client maximize/unmaximize xdg `[1,4]` and
+  exact pixels; `toggle_split_*` in-place equivalence; `shell-1798523967`,
+  `shell-1798524298` fmt/clippy/architecture/authority/capability;
+  `shell-1798524689` final fmt/clippy; `test-1798524395` **585 passed / 0
+  failed / 46 ignored**;
+  `lua-adapter-court-1798524480` PASS; `omarchy-court-1798524494` 7/0 PASS;
+  `native-commands-court-1798524554` PASS; `doctor-1798524640` PASS;
+  `budget-1798524559` PASS; `footprint-1798524615` `budget_verdict=yes`.
+  Release `perf-court`: six pre-optimization runs
+  (`1798524214/4256/4262/4267/4273/4279`) PASS with
+  `large_response/frames_per_s_min` 2085.92–2188.36; five post-optimization
+  runs (`1798524330/4355/4361/4366/4372`) PASS with 2854.02–3163.56 (~+42%),
+  control throughput ~25.6–29.1k req/s vs ~15.7–16.8k, concurrent authority
+  CPU ~0.37–0.47 vs ~0.61–0.67 ms/frame. Thresholds were not changed. The
+  earlier `budget-1798523339` transient failure (638.60) remains recorded; raw
+  D171-vs-D172 interleaved runs were not performed (no control-response delta).
+- **Budget / footprint.** Authority 42,318/42,500 SLOC in 48 files
+  (`src/core/wm.rs` 1,758/3,387 raw; `src/session/control_plane.rs`
+  1,944/2,024 raw; `src/core/control_presentation.rs` 487/500;
+  `src/session/mod.rs` raw 6,814/6,830); adapter Rust 3,960/4,030; Lua shim
+  790/800; client presentation 3,271/3,300; deployment 52,699/52,900 SLOC;
+  stripped authority 4,247,272/4,300,000 B; deployment stripped
+  5,380,840/5,430,000 B; deps 64/70/125; ready RSS 4,844/6,144 KiB (budget),
+  baseline 4,760/6,144 KiB (footprint); idle CPU 0 ns / 0 ctx.
+- **Reverse if:** takeover loses the covering mode, client maximize/unmaximize
+  bypasses the shared reducer or emits wrong xdg state, in-place split toggling
+  changes geometry/focus, cached capabilities differ/bounds regress, or budget
+  gates fail.
