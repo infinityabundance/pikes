@@ -2737,3 +2737,178 @@ fn hypr_ipc_window_pop_pin_geometry_zorder_and_batch() {
     );
     assert_eq!(sess.ctl("omarchy-state"), after_reject);
 }
+
+#[test]
+fn hyprctl_getprop_and_set_prop_opaque_follow_authority_state() {
+    let sess = SessionProc::launch_wm(1000, 3000, None);
+    sess.wait_epoch_running(1, T);
+    let xdg = create_private_xdg(&sess);
+    let signature = format!("hypr-d201-{}", std::process::id());
+    let adapter = AdapterProc::spawn(&sess, &xdg, &signature);
+    let shim_link = create_hyprctl_symlink(&xdg);
+    let shim_work = create_shim_workdir(&xdg);
+
+    // Fake Lua adapter installs one rule-capability window and answers the
+    // pre-map policy with bounded opacity 0.985/0.96.
+    let mut policy_adapter = ScriptActionAdapter::connect(&sess);
+    policy_adapter.send_line("install 1 0\ncfg window.rules 1\nend 1");
+    let reply = policy_adapter.recv();
+    assert!(
+        reply.starts_with("ok install token=1"),
+        "install: {reply:?}"
+    );
+    sess.wait_status(
+        |s| s.get("adapter_rules") == Some(&"1".to_string()),
+        T,
+        "rules active",
+    );
+    let mut alpha = WmFixtureClient::connect(&sess.socket_path, true).expect("connect alpha");
+    alpha.set_title("alpha-title");
+    alpha.set_app_id("pikes.alpha");
+    let (seq, released) = alpha.begin_solid(COL_A, 320, 240).unwrap();
+    let request = policy_adapter.recv();
+    let fields: Vec<&str> = request.split_whitespace().collect();
+    assert_eq!(fields.first().copied(), Some("policy?"), "{request:?}");
+    let (token, generation) = (fields[1], fields[2]);
+    policy_adapter.send_line(&format!(
+        "policy {token} {generation} - 0 0 - - 0 - 0 0 985 960"
+    ));
+    alpha.wait_callback(seq, T).expect("alpha callback");
+    alpha.wait_released(released + 1, T).expect("alpha release");
+    let (_, wins) = wait_authority(
+        &sess,
+        |map, windows| {
+            windows.len() == 1
+                && windows[0].visible
+                && map
+                    .get("focus_key")
+                    .is_some_and(|key| key == &windows[0].key)
+        },
+        "alpha policy mapped",
+    );
+    let key = wins[0].key.clone();
+    let id = wins[0].id;
+    let addr = format!("address:0x{id:x}");
+    wait_request_contains(
+        &adapter,
+        "j/clients",
+        &format!("\"address\":\"0x{id:x}\""),
+        "adapter snapshot sees alpha",
+    );
+    let state = sess.ctl("omarchy-state");
+    assert!(
+        state.contains(&format!("window_opacity={key},985,960,0")),
+        "state missing opacity: {state}"
+    );
+    let getprop = |prop: &str| {
+        let (ok, stdout, stderr) = run_shim(
+            &shim_link,
+            &shim_work,
+            &["getprop", &addr, prop],
+            Some(&xdg),
+            Some(&signature),
+        );
+        assert!(ok, "getprop {prop} failed: {stderr:?}");
+        assert!(stderr.is_empty());
+        stdout
+    };
+    assert_eq!(getprop("opacity"), "0.985\n");
+    assert_eq!(getprop("opacity_inactive"), "0.96\n");
+
+    let dispatch_opaque = |value: &str| {
+        let expr = format!(
+            "hl.dsp.window.set_prop({{ window = \"{addr}\", prop = \"opaque\", value = \"{value}\" }})"
+        );
+        let (ok, stdout, stderr) = run_shim(
+            &shim_link,
+            &shim_work,
+            &["dispatch", &expr],
+            Some(&xdg),
+            Some(&signature),
+        );
+        assert!(ok, "dispatch opaque {value} failed: {stderr:?}");
+        assert_eq!(stdout, "ok\n");
+    };
+    dispatch_opaque("toggle");
+    wait_until(
+        || {
+            sess.ctl("omarchy-state")
+                .contains(&format!("window_opacity={key},1000,1000,1"))
+        },
+        T,
+        "opaque toggle on",
+    )
+    .expect("opaque on");
+    assert_eq!(getprop("opacity"), "1\n");
+    assert_eq!(getprop("opacity_inactive"), "1\n");
+    dispatch_opaque("toggle");
+    wait_until(
+        || {
+            sess.ctl("omarchy-state")
+                .contains(&format!("window_opacity={key},985,960,0"))
+        },
+        T,
+        "opaque toggle off",
+    )
+    .expect("opaque off");
+    assert_eq!(getprop("opacity"), "0.985\n");
+    assert_eq!(getprop("opacity_inactive"), "0.96\n");
+
+    // Lock refuses opaque mutation with no state change; getprop still reports
+    // the authoritative values.
+    let mut lock = LockFixtureClient::connect(&sess.lock_socket_path, true).expect("lock client");
+    lock.lock_and_commit(LOCK_COL, 320, 240, T)
+        .expect("lock commit");
+    lock.wait_locked(T).expect("locked");
+    assert_eq!(
+        adapter.dispatch(&format!(
+            "hl.dsp.window.set_prop({{ window = \"{addr}\", prop = \"opaque\", value = \"toggle\" }})"
+        )),
+        "err locked"
+    );
+    assert!(sess
+        .ctl("omarchy-state")
+        .contains(&format!("window_opacity={key},985,960,0")));
+    assert_eq!(getprop("opacity"), "0.985\n");
+    lock.unlock_and_destroy().expect("unlock");
+    wait_until(|| sess.status()["lock_phase"] == "unlocked", T, "unlocked").expect("unlocked");
+
+    // Closed rejection matrix for getprop and set_prop.
+    for (args, what) in [
+        (vec!["getprop", addr.as_str(), "border"], "prop border"),
+        (vec!["getprop", "class:foot", "opacity"], "class ref"),
+        (
+            vec!["-j", "getprop", addr.as_str(), "opacity"],
+            "json getprop",
+        ),
+        (vec!["getprop", addr.as_str()], "missing prop"),
+        (
+            vec!["getprop", "address:0xdeadbeef", "opacity"],
+            "unknown window",
+        ),
+    ] {
+        let _ = assert_shim_rejected(
+            &shim_link,
+            &shim_work,
+            &args,
+            Some(&xdg),
+            Some(&signature),
+            what,
+        );
+    }
+    assert_eq!(
+        adapter.dispatch(&format!(
+            "hl.dsp.window.set_prop({{ window = \"{addr}\", prop = \"opacity\", value = \"0.5\" }})"
+        )),
+        "unsupported request"
+    );
+    assert_eq!(
+        adapter.dispatch(&format!(
+            "hl.dsp.window.set_prop({{ window = \"{addr}\", prop = \"opaque\", value = \"1\" }})"
+        )),
+        "unsupported request"
+    );
+    assert!(sess
+        .ctl("omarchy-state")
+        .contains(&format!("window_opacity={key},985,960,0")));
+}

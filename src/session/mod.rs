@@ -105,7 +105,9 @@ use crate::core::presenter::{
 use crate::core::theme::{
     parse_omarchy_colors, rgb_to_xrgb_bytes, xrgb_bytes_to_hex, ThemeColors, MAX_THEME_BYTES,
 };
-use crate::core::wm::{FullscreenMode, TileRect, Wm, WmCommand, WORKSPACE_COUNT};
+use crate::core::wm::{
+    FullscreenMode, TileRect, Wm, WmCommand, MAX_WINDOW_OPACITY_MILLI, WORKSPACE_COUNT,
+};
 use crate::core::{
     BorderStyle, ClipRect, ConnectionId, Effect, Event, FailureReason, Layer, OutputGeometry,
     PixelFormat, SessionCore, SnapshotId, StateError, SurfaceKey, WorkerEpoch, WorkerPhase,
@@ -467,6 +469,7 @@ fn layer_meta_of(layer: &Layer, stack: u32) -> LayerMeta {
         src_y: layer.src_y,
         clip: layer.clip,
         dim: layer.dim,
+        opacity: layer.opacity,
     }
 }
 
@@ -650,6 +653,14 @@ struct PendingMap {
     generation: u64,
     deadline: Instant,
     hierarchy: bool,
+}
+
+/// One bounded post-map rule re-evaluation staged after a tag change.
+struct PendingEval {
+    key: SurfaceKey,
+    token: u64,
+    generation: u64,
+    deadline: Instant,
 }
 
 /// Lifecycle state of one bounded control-plane transaction record.
@@ -1143,6 +1154,9 @@ pub struct SessionState {
     lock_takeover_nonce_next: u64,
     lock_takeover_challenges: Vec<TakeoverChallenge>,
     lock_takeover_authorizations: Vec<TakeoverAuthorization>,
+    /// True only while building the restored UnlockScene so active per-window
+    /// opacity predicts post-unlock ordinary focus (D201).
+    lock_unlock_preview: bool,
     lock_takeover_challenge_count: u64,
     lock_takeover_authorized_count: u64,
     lock_takeover_rejected_auth: u64,
@@ -1169,6 +1183,7 @@ pub struct SessionState {
     /// into it instead of queueing.
     pending_target: Option<PendingTarget>,
     pending_maps: Vec<PendingMap>,
+    pending_evals: Vec<PendingEval>,
     next_policy_token: u64,
     /// Theme colors configured from a pinned Omarchy colors.toml, or `None`
     /// when the default background is in use. Only the three bounded hex
@@ -3483,6 +3498,7 @@ impl SessionState {
                     src_y: 0,
                     clip: ClipRect::NONE,
                     dim: 0,
+                    opacity: MAX_WINDOW_OPACITY_MILLI,
                 };
                 self.secure_blank_layer = Some(layer);
                 Some(layer)
@@ -3924,6 +3940,7 @@ impl SessionState {
             src_y: 0,
             clip: ClipRect::NONE,
             dim: 0,
+            opacity: MAX_WINDOW_OPACITY_MILLI,
         };
         let visible = self.lock_visible_layers(Some(layer));
         let callback_pending = !callbacks.is_empty();
@@ -4249,8 +4266,10 @@ impl SessionState {
                 ))
             }
             SessionLockPhase::Locked => {
+                self.lock_unlock_preview = true;
                 let visible =
                     self.visible_layers_for(&self.wm, &self.layer_stack, &[], &BTreeSet::new());
+                self.lock_unlock_preview = false;
                 match self.core.reduce(Event::UnlockScene { visible }) {
                     Ok(effects) => {
                         self.lock_phase = SessionLockPhase::Unlocked;
@@ -4803,6 +4822,7 @@ impl SessionState {
                     src_y: 0,
                     clip: ClipRect::NONE,
                     dim: 0,
+                    opacity: MAX_WINDOW_OPACITY_MILLI,
                 };
                 self.layer_commit_transaction(key, layer, pending_state, key.connection, callbacks);
             }
@@ -4980,6 +5000,7 @@ impl SessionState {
                             src_y: 0,
                             clip: ClipRect::NONE,
                             dim: 0,
+                            opacity: MAX_WINDOW_OPACITY_MILLI,
                         };
                         self.snapshots.insert(snapshot_id, entry);
                         let (layer_w, layer_h) = (layer.width, layer.height);
@@ -5254,6 +5275,9 @@ impl SessionState {
             consider(deadline);
         }
         for pending in &self.pending_maps {
+            consider(pending.deadline);
+        }
+        for pending in &self.pending_evals {
             consider(pending.deadline);
         }
         best.map(|b| b.saturating_duration_since(now))
@@ -5817,6 +5841,7 @@ pub fn run_session(mut config: SessionConfig) -> Result<(), String> {
         lock_takeover_nonce_next: 1,
         lock_takeover_challenges: Vec::new(),
         lock_takeover_authorizations: Vec::new(),
+        lock_unlock_preview: false,
         secure_blank_layer: None,
         pre_lock_wm_focus: None,
         lock_rejected_requests: 0,
@@ -5838,6 +5863,7 @@ pub fn run_session(mut config: SessionConfig) -> Result<(), String> {
         adapter_key_held: Vec::new(),
         pending_target: None,
         pending_maps: Vec::new(),
+        pending_evals: Vec::new(),
         next_policy_token: 1,
         theme_background,
         theme_foreground,
@@ -6354,6 +6380,7 @@ mod tests {
             lock_takeover_nonce_next: 1,
             lock_takeover_challenges: Vec::new(),
             lock_takeover_authorizations: Vec::new(),
+            lock_unlock_preview: false,
             secure_blank_layer: None,
             pre_lock_wm_focus: None,
             lock_rejected_requests: 0,
@@ -6375,6 +6402,7 @@ mod tests {
             adapter_key_held: Vec::new(),
             pending_target: None,
             pending_maps: Vec::new(),
+            pending_evals: Vec::new(),
             next_policy_token: 1,
             theme_background: None,
             theme_foreground: None,
@@ -6500,6 +6528,7 @@ mod tests {
             src_y: 0,
             clip: ClipRect::NONE,
             dim: 0,
+            opacity: MAX_WINDOW_OPACITY_MILLI,
         }
     }
 

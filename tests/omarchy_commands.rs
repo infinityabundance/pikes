@@ -722,6 +722,30 @@ fn omarchy_window_commands_drive_wm_and_reject_invalid_input() {
             "err unknown window",
         ),
         (
+            "omarchy-set-window-opaque",
+            "err usage: omarchy-set-window-opaque WINDOW_ID true|false|toggle",
+        ),
+        (
+            "omarchy-set-window-opaque 1",
+            "err usage: omarchy-set-window-opaque WINDOW_ID true|false|toggle",
+        ),
+        (
+            "omarchy-set-window-opaque 1 true extra",
+            "err usage: omarchy-set-window-opaque WINDOW_ID true|false|toggle",
+        ),
+        (
+            "omarchy-set-window-opaque abc true",
+            "err invalid window id",
+        ),
+        (
+            "omarchy-set-window-opaque 1 sideways",
+            "err invalid opaque action",
+        ),
+        (
+            "omarchy-set-window-opaque 999999 true",
+            "err unknown window",
+        ),
+        (
             "omarchy-resize-window",
             "err usage: omarchy-resize-window WINDOW_ID DX DY",
         ),
@@ -872,6 +896,64 @@ fn omarchy_window_tag_commands_are_idempotent_bounded_and_report_truth() {
 }
 
 #[test]
+fn omarchy_window_opaque_toggle_reports_effective_state_and_is_bounded() {
+    let sess = SessionProc::launch_wm(1000, 3000, None);
+    sess.wait_epoch_running(1, T);
+    let mut client = WmFixtureClient::connect(&sess.socket_path, true).expect("connect client");
+    client.set_app_id("pikes.opaque");
+    client
+        .commit_solid(COL_A, 320, 240, T)
+        .expect("commit solid");
+    let layout = wait_layout(
+        &sess,
+        |entries| entries.len() == 1 && entries[0].visible && entries[0].focused,
+        "one window",
+    );
+    let key = layout[0].key();
+    let response = wait_state(
+        &sess,
+        |state| parse_state_windows(state).len() == 1,
+        "window metadata",
+    );
+    let id = parse_state_windows(&response)[0].id;
+    assert!(response.contains(&format!("window_opacity={key},1000,1000,0")));
+    let baseline_layout = sess.status()["wm_layout"].clone();
+    assert_eq!(
+        ctl_ok(&sess, &format!("omarchy-set-window-opaque {id} true")).trim_end(),
+        format!("ok wm-set-window-opaque {id} true")
+    );
+    let opaque = wait_state(
+        &sess,
+        |state| state.contains(&format!("window_opacity={key},1000,1000,1")),
+        "window opaque",
+    );
+    assert_eq!(sess.status()["wm_layout"], baseline_layout);
+    assert_eq!(
+        ctl_ok(&sess, &format!("omarchy-set-window-opaque {id} toggle")).trim_end(),
+        format!("ok wm-set-window-opaque {id} false")
+    );
+    let transparent = wait_state(
+        &sess,
+        |state| state.contains(&format!("window_opacity={key},1000,1000,0")),
+        "window transparent again",
+    );
+    assert_ne!(opaque, transparent);
+    assert_eq!(
+        ctl_ok(&sess, &format!("omarchy-set-window-opaque {id} false")).trim_end(),
+        format!("ok wm-set-window-opaque {id} false")
+    );
+    assert_eq!(sess.ctl("omarchy-state"), transparent);
+    assert_eq!(
+        ctl_ok(&sess, &format!("omarchy-set-window-opaque {id} toggle")).trim_end(),
+        format!("ok wm-set-window-opaque {id} true")
+    );
+    assert_eq!(
+        ctl_ok(&sess, &format!("omarchy-set-window-opaque {id} toggle")).trim_end(),
+        format!("ok wm-set-window-opaque {id} false")
+    );
+}
+
+#[test]
 fn omarchy_window_commands_fail_closed_without_wm() {
     let sess = SessionProc::launch(1000, 3000, None);
     sess.wait_epoch_running(1, T);
@@ -887,6 +969,7 @@ fn omarchy_window_commands_fail_closed_without_wm() {
         "omarchy-toggle-float 1",
         "omarchy-toggle-fullscreen 1",
         "omarchy-set-fullscreen 1 fullscreen",
+        "omarchy-set-window-opaque 1 true",
         "omarchy-resize-window 1 -80 0",
         "omarchy-adapter-action universal_paste",
     ] {
@@ -942,6 +1025,7 @@ fn omarchy_window_commands_reject_while_locked() {
         format!("omarchy-toggle-float {id}"),
         format!("omarchy-toggle-fullscreen {id}"),
         format!("omarchy-set-fullscreen {id} fullscreen"),
+        format!("omarchy-set-window-opaque {id} true"),
         format!("omarchy-resize-window {id} -80 0"),
         "omarchy-adapter-action universal_paste".to_string(),
     ] {

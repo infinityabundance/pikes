@@ -226,6 +226,9 @@ int main(int argc, char **argv) {
 
     g_set_prgname("pikes-gtk-fixture");
     gtk_init(&argc, &argv);
+    if (gtk_settings_get_default() != NULL) {
+        g_object_set(gtk_settings_get_default(), "gtk-cursor-blink", FALSE, NULL);
+    }
     install_css();
 
     GtkWidget *window = gtk_window_new(GTK_WINDOW_TOPLEVEL);

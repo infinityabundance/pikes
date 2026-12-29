@@ -152,6 +152,43 @@ impl Query {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PropName {
+    Opacity,
+    OpacityInactive,
+}
+
+impl PropName {
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "opacity" => Some(Self::Opacity),
+            "opacity_inactive" => Some(Self::OpacityInactive),
+            _ => None,
+        }
+    }
+
+    pub fn token(self) -> &'static str {
+        match self {
+            Self::Opacity => "opacity",
+            Self::OpacityInactive => "opacity_inactive",
+        }
+    }
+}
+
+fn valid_window_ref_token(value: &str) -> bool {
+    if value.len() > 80 {
+        return false;
+    }
+    let Some(raw) = value.strip_prefix("address:") else {
+        return false;
+    };
+    let hex = raw
+        .strip_prefix("0x")
+        .or_else(|| raw.strip_prefix("0X"))
+        .unwrap_or(raw);
+    !hex.is_empty() && hex.len() <= 16 && hex.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Command {
     Query(Query),
@@ -160,6 +197,7 @@ pub enum Command {
     GetOption(OptionName),
     Batch(Vec<OptionName>),
     BatchDispatch(Vec<String>),
+    GetProp { window: String, prop: PropName },
     Devices,
 }
 
@@ -323,6 +361,22 @@ pub fn parse_args(args: &[String]) -> Result<Command, ShmError> {
                 Ok(Command::BatchDispatch(parse_batch_dispatch(words[1])?))
             }
         }
+        "getprop" => {
+            if json {
+                return Err(ShmError::UnexpectedJson);
+            }
+            if words.len() != 3 {
+                return Err(ShmError::Usage);
+            }
+            if !valid_window_ref_token(words[1]) {
+                return Err(ShmError::Unsupported);
+            }
+            let prop = PropName::parse(words[2]).ok_or(ShmError::Unsupported)?;
+            Ok(Command::GetProp {
+                window: words[1].to_string(),
+                prop,
+            })
+        }
         "devices" => {
             if !json {
                 return Err(ShmError::MissingJson);
@@ -403,6 +457,21 @@ pub fn devices_json() -> String {
         json_string("English (US)"),
         json_string("us")
     )
+}
+
+/// Validate a bounded plain `getprop` opacity response (`1`, `0`, or a
+/// trimmed `0.xxx` thousandths decimal without control characters).
+pub fn opacity_prop_response_ok(response: &str) -> bool {
+    if response == "1" || response == "0" {
+        return true;
+    }
+    let Some(frac) = response.strip_prefix("0.") else {
+        return false;
+    };
+    !frac.is_empty()
+        && frac.len() <= 3
+        && frac.bytes().all(|byte| byte.is_ascii_digit())
+        && !frac.ends_with('0')
 }
 
 /// Validate a caller-bounded `cursorpos` socket response: JSON object for
@@ -501,6 +570,29 @@ mod tests {
             parse_args(&args(&["cursorpos", "-j"])),
             Ok(Command::CursorPos { json: true })
         );
+        assert_eq!(
+            parse_args(&args(&["getprop", "address:0x1a", "opacity"])),
+            Ok(Command::GetProp {
+                window: "address:0x1a".to_string(),
+                prop: PropName::Opacity
+            })
+        );
+        assert_eq!(
+            parse_args(&args(&["getprop", "address:1a", "opacity_inactive"])),
+            Ok(Command::GetProp {
+                window: "address:1a".to_string(),
+                prop: PropName::OpacityInactive
+            })
+        );
+        for bad in [
+            vec!["-j", "getprop", "address:0x1a", "opacity"],
+            vec!["getprop", "class:foot", "opacity"],
+            vec!["getprop", "address:0x1a", "border"],
+            vec!["getprop", "address:0x1a"],
+            vec!["getprop", "address:0x1a", "opacity", "extra"],
+        ] {
+            assert!(parse_args(&args(&bad)).is_err(), "accepted {bad:?}");
+        }
         assert_eq!(Query::ActiveWindow.socket_request(), "j/activewindow");
         assert_eq!(Query::ActiveWorkspace.socket_request(), "j/activeworkspace");
     }
@@ -806,6 +898,27 @@ mod tests {
                 !cursorpos_response_ok(bad, false),
                 "must reject plain cursorpos response {bad:?}"
             );
+        }
+    }
+
+    #[test]
+    fn opacity_prop_response_validation_is_strict() {
+        for good in ["1", "0", "0.985", "0.96", "0.75", "0.5", "0.001"] {
+            assert!(opacity_prop_response_ok(good), "rejected {good:?}");
+        }
+        for bad in [
+            "",
+            "1.0",
+            "0.9850",
+            "0.",
+            "0.1234",
+            ".5",
+            "2",
+            "-0.5",
+            "unsupported request",
+            "0.96\n",
+        ] {
+            assert!(!opacity_prop_response_ok(bad), "accepted {bad:?}");
         }
     }
 

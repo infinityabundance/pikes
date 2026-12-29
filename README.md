@@ -25,7 +25,14 @@ window/focus dispatch through existing closed authority commands) in the
 external real-Lua adapter, proven with real pinned config, real GTK3/Qt6/foot
 windows, reload/lock/worker-SIGKILL and hostile-callback oracles; multi-output/
 layer/startup events and runtime workspace rules/config remain explicitly
-deferred/counted. D199 closes the pinned stock `omarchy-hyprland-window-pop` workflow:
+deferred/counted. D201 adds authority-owned per-window active/inactive opacity
+thousandths and an independent opaque override from the pinned
+`o.transparent_window`/`window-opaque` rules, exact renderer/worker alpha
+composition (dim/border/ARGB/damage/recompose) surviving worker SIGKILL and
+lock/unlock, bounded tag-triggered rule re-evaluation, and closed `getprop`
+opacity / `set_prop opaque` + real pinned
+`omarchy-hyprland-window-transparency-toggle` proof; blur/glassy effects remain
+unrendered and explicitly SKIPped. D199 closes the pinned stock `omarchy-hyprland-window-pop` workflow:
 floating-only authority pin state (visible on every workspace above regular
 layers, undimmed over active specials, preserved across worker SIGKILL/lock),
 checked/clamped absolute floating resize/move/center, floating `alter_zorder
@@ -124,34 +131,35 @@ network isolation are unchanged.
 
 | Metric | Latest measured value | Source |
 |---|---|---|
-| Authority binary, stripped | **4,364,672 B** (~4.16 MiB), ceiling 4,420,000 B | D200 `budget-1798580079` / `footprint-1798580099` |
-| Authority binary, unstripped | **37,183,872 B**, ceiling 37,300,000 B | D200 same |
-| Complete stripped deployment | **5,847,760 B** (~5.58 MiB), ceiling 5,980,000 B | D200 same |
-| Authority ready RSS (no clients) | **4,976 KiB** (`budget`, 0.1 s settle); **5,096 KiB** (`footprint`, immediate `phase=running` baseline); ceiling 6,144 KiB | D200 `budget-1798580079` / `footprint-1798580099` |
-| Idle CPU / context switches | **0 ns / 0** over the idle window | D200 `budget-1798580079` |
-| Production authority size | **45,668 / 46,600 SLOC** in 49 files (unchanged from D199) | D200 `budget-1798580079` |
-| Adapter / renderer / deployment SLOC | **7,747/7,920** adapter Rust, **1,979/1,980** renderer, **59,827/61,100** deployment; Lua shim **1,768/1,810** lines (documented measured adapter/shim/deployment/Lua-binary revisions) | D200 `budget-1798580079` |
-| Dependencies | **64 normal / 70 all / 125 lock** unique packages | D200 `footprint-1798580099` |
-| Default test suite | **657 passed / 0 failed / 51 ignored** (peak 523,407,360 B, oom 0) | D200 `test-1798579976` |
-| Scripted working-day court | **PASS 26/8/6/0** (26 PASS, 8 SKIP, 6 BLOCKED across 40 scenarios, two deterministic runs; peaks 349,503,488 B / 348,540,928 B, oom 0) | D200 `working-day-court-1798579825` / `-1798580033` |
+| Authority binary, stripped | **4,382,224 B** (~4.18 MiB), ceiling 4,470,000 B | D201 `budget-1798582927` / `footprint-1798582963` |
+| Authority binary, unstripped | **37,340,720 B**, ceiling 38,100,000 B | D201 same |
+| Complete stripped deployment | **5,883,680 B** (~5.61 MiB), ceiling 6,010,000 B | D201 same |
+| Authority ready RSS (no clients) | **4,968 KiB** (`budget`, 0.1 s settle); **5,060 KiB** (`footprint`, immediate `phase=running` baseline); ceiling 6,144 KiB | D201 `budget-1798582927` / `footprint-1798582963` |
+| Idle CPU / context switches | **0 ns / 0** over the idle window | D201 `budget-1798582927` |
+| Production authority size | **46,129 / 47,050 SLOC** in 49 files | D201 `budget-1798582927` |
+| Adapter / renderer / deployment SLOC | **8,181/8,350** adapter Rust, **2,032/2,075** renderer, **60,775/62,000** deployment; Lua shim **1,797/1,835** lines (documented measured authority/renderer/adapter/shim/deployment/binary revisions) | D201 `budget-1798582927` |
+| Dependencies | **64 normal / 70 all / 125 lock** unique packages | D201 `footprint-1798582963` |
+| Default test suite | **665 passed / 0 failed / 51 ignored** (peak 441,483,264 B, oom 0) | D201 `test-1798582877` |
+| Scripted working-day court | **PASS 27/10/6/0** (27 PASS, 10 SKIP, 6 BLOCKED across 43 scenarios, two deterministic runs; peaks 355,524,608 B / 350,371,840 B, oom 0) | D201 `working-day-court-1798582997` / `-1798583024` |
 | Extended 100,000-recovery campaign | **100,000 / 100,000**, zero forbidden frames/reconnects/stale accepts (4 × 25,000 shards) | D163 `primitives-campaign-1798512787`, `1798513146`, `1798513507`, `1798513865` |
-| Real unmodified Omarchy shell court | **PASS 9/0** (real shell + IPC/workspace/special/focus-grab/global-shortcut/toplevel-manager/clipboard; peak 187,396,096 B) | D200 `omarchy-court-1798579879` |
+| Real unmodified Omarchy shell court | **PASS 9/0** (real shell + IPC/workspace/special/focus-grab/global-shortcut/toplevel-manager/clipboard; peak 390,995,968 B) | D201 `omarchy-court-1798582614` |
 | Real Chromium court | **PASS 1/0**, Chromium 159 matrix **10/10** (optional browser layer; not built in primary image) | D159 `browser-court-1798510875` |
 | Real GTK3/Qt6 court | **PASS 2/0**, GTK3/Qt6 matrix **10/10** + layer-bar (historical) | D159 `real-apps-court-1798510866` |
 | Seeded faults court | **PASS**, 101 recoveries each for `copy` and `arena` (1.79 s) | D160 `faults-1798511259` |
-| Lab environment check | **PASS** (`memory.max=17179869184`, swap 0) | D200 `doctor-1798579867` |
+| Lab environment check | **PASS** (`memory.max=17179869184`, swap 0) | D201 `doctor-1798582048` |
 
 The two RSS figures are independent no-client ready-state samples under the
 same 6,144 KiB ceiling: `budget` waits 0.1 s after `phase=running` before
 reading `/proc/<pid>/status`, while `footprint` reads immediately after
 `phase=running`; the difference is measurement timing/variance, not a
-regression or a second baseline. D200 changed production compatibility code
-(external Lua event callbacks, live queries and closed runtime dispatch plus
-adapter event polling/diff) and the table cites its fresh budget/footprint,
-working-day, omarchy-court and test artifacts; the 100,000-recovery campaign,
-real-apps and browser courts are cited from D163/D160/D159 because these
-increments did not alter the campaign schedule, browser layer or toolkit
-fixture paths. QEMU TCG guest DRM/seat experiments remain synthetic guest
+regression or a second baseline. D201 changed production authority,
+renderer and adapter code (per-window opacity/opaque rules, renderer alpha
+composition, IPC v9, tag-triggered bounded rule re-evaluation and closed
+`getprop`/`set_prop opaque`) and the table cites its fresh
+budget/footprint, working-day, omarchy-court and test artifacts; the
+100,000-recovery campaign, real-apps and browser courts are cited from
+D163/D160/D159 because these increments did not alter the campaign schedule,
+browser layer or toolkit fixture paths. QEMU TCG guest DRM/seat experiments remain synthetic guest
 evidence, not physical GPU/DRM/seat/login validation. See
 `docs/architecture-budget.md` for ceilings, historical measurements and
 non-claims; the remaining programme is in `TODO.md`.
@@ -168,8 +176,8 @@ run or test Pikes on the host or on a live desktop session.
   added swap / 2 CPUs / 256 PIDs limits (reduced automatically if needed to
   preserve host reserve). See `AGENTS.md` for the full lab safety contract.
 - **First check (always first):** `./lab/run doctor` verifies Docker, cgroup
-  limits, host reserve, image pin and isolation. Fresh D200 result:
-  **PASS** (`doctor-1798579867`, `memory.max=17179869184`).
+  limits, host reserve, image pin and isolation. Fresh D201 result:
+  **PASS** (`doctor-1798582048`, `memory.max=17179869184`).
 - **Build and default tests:**
 
   ```sh
@@ -191,16 +199,16 @@ run or test Pikes on the host or on a live desktop session.
   ./lab/run browser-court        # optional cached Chromium browser layer
   ./lab/run omarchy-court
   ./lab/run usability-court
-  ./lab/run working-day-court    # scripted real-consumer working day (D192-D200)
+  ./lab/run working-day-court    # scripted real-consumer working day (D192-D201)
   ```
 
   `browser-court` skips cleanly when the optional pinned browser layer has not
-  been built; no network phase is run unless explicitly authorized. Fresh D200
+  been built; no network phase is run unless explicitly authorized. Fresh D201
   `./lab/run omarchy-court` result: **PASS 9/0**
-  (`omarchy-court-1798579879`, peak 187,396,096 B). `./lab/run working-day-court`
-  (`D192-D200`) runs the scripted real-consumer working day offline, writes and
+  (`omarchy-court-1798582614`, peak 390,995,968 B). `./lab/run working-day-court`
+  (`D192-D201`) runs the scripted real-consumer working day offline, writes and
   prints `working-day-court-summary.txt` under `lab/artifacts/<run>/`, and
-  reports **PASS 26 / SKIP 8 / BLOCKED 6 / FAIL 0** across 40 scenarios: real
+  reports **PASS 27 / SKIP 10 / BLOCKED 6 / FAIL 0** across 43 scenarios: real
   foot/GTK3/Qt6 editing and terminal keys, DE/FR layouts, agent text input,
   universal clipboard (pinned SUPER+A/C/V/X callbacks with real GTK3/foot and
   `wl-clipboard`), real pinned `omarchy-clipboard-paste-text --universal`
@@ -214,7 +222,11 @@ run or test Pikes on the host or on a live desktop session.
   `rules=81`), real pinned `omarchy-hyprland-window-minimize`/`omarchy-dock`
   minimize-tag/`special:minimized` hide/restore with exact geometry/pixels,
   eval focus template, worker-SIGKILL/multi-window/old-tag/lock/malformed
-  evidence (D197; `minimize_dock_restore` PASS), renderer-worker SIGKILL recovery, lock input isolation,
+  evidence (D197; `minimize_dock_restore` PASS), D201 real pinned
+  `omarchy-hyprland-window-transparency-toggle` with per-window opacity/opaque
+  rules, exact active/inactive/opaque/dim/group/pin pixels, tag re-evaluation,
+  worker-SIGKILL and lock/unlock exact frames (`window_transparency_toggle`
+  PASS; `window_blur`/`window_glassy_toggle` SKIP), renderer-worker SIGKILL recovery, lock input isolation,
   unmodified pinned Quickshell shell baseline/events/global-shortcut menu/
   stock clipboard history, closed `hyprctl` reads and real Lua adapter
   reload. SKIP/BLOCKED lines honestly record absent capabilities (browser
@@ -223,11 +235,12 @@ run or test Pikes on the host or on a live desktop session.
   live theme apply, physical GPU/DRM/seat/login, plain/`--shift-insert`
   `wtype` path not separately claimed, live differential Hyprland
   reference, `window_rule_unsupported` deferred expressions/pin/idle/
-  opacity/titlebar fields, `dock_glass_sync` external glass/restart side
+  rounding/titlebar fields (D201 supports opacity rules and proves the stock
+  transparency toggle; blur/glassy effects remain SKIP), `dock_glass_sync` external glass/restart side
   effect, `workspace_modes_callbacks` runtime-rule dependent workspace modes,
   multi-output/monitor/layer/startup events and runtime `hl.config`/
   `hl.exec_cmd`/`hl.animation` effects — no parity is claimed). See
-  `docs/evidence.md` D200 and `docs/contracts.md` §101.
+  `docs/evidence.md` D201 and `docs/contracts.md` §102.
 
 - **D198 bounded window grouping (fresh lab evidence):** pinned stock group
   binds (`tiling.lua:88-106`: `group.toggle` 1, `window.move`
@@ -255,6 +268,34 @@ run or test Pikes on the host or on a live desktop session.
   animations/plugins, runtime `hyprctl`/Lua group dispatch and drag/mouse
   group visuals remain SKIP/unimplemented. See `docs/evidence.md` D198 and
   `docs/contracts.md` §99.
+
+- **D201 per-window opacity rules and stock transparency toggle (fresh lab
+  evidence):** pinned `o.transparent_window` rules (`0.985 0.96`, `1 1`,
+  `0.75 0.75`, `1.0 override 1.0 override`, independent `opaque` override)
+  now evaluate pre-map and on bounded tag changes in the authority, with
+  active/inactive thousandths chosen from D188 ordinary focus truth, exact
+  software/GL/worker XRGB dim+opacity/border and premultiplied ARGB alpha
+  composition (damage recompose equal, reuse checks include opacity/dim,
+  IPC v9), and exact survival of worker SIGKILL and lock/unlock frames.
+  Closed Hyprland adapter/`hyprctl` surfaces add address-only `getprop
+  opacity|opacity_inactive` (`1`/`0`/trimmed decimal) and `set_prop opaque
+  true|false|toggle` -> `omarchy-set-window-opaque`; `omarchy-state` adds
+  `window_opacity=KEY,active,inactive,opaque`. Real pinned
+  `omarchy-hyprland-window-transparency-toggle` proof in `working-day-court`
+  scenario `window_transparency_toggle` (`working-day-court-1798582997`/
+  `-1798583024` **27 PASS / 10 SKIP / 6 BLOCKED / 0 FAIL across 43**):
+  pinned base **74 rules/47 unsupported** (opacity supported; no opacity
+  reason) and window-opaque **75 rules/47 unsupported**, getprop
+  0.985/0.96 -> 1/1 -> 0.985/0.96, active 985/inactive 960/opaque-source
+  exact pixels, real GTK tag re-evaluation, toggle/pin/special-dim/group
+  exact oracles, worker SIGKILL, exact opaque lock frame, locked script
+  no-op/dispatch refusal and exact unlock restore; honest `window_blur` and
+  `window_glassy_toggle` SKIP (blur/glass not rendered).
+  `compat_lua_adapter` real-SHM opacity/recovery/lock test,
+  `hypr_ipc_adapter` getprop/set_prop real-shim test, `omarchy_commands`
+  bounded control tests; `test-1798582877` 665/0/51,
+  `budget-1798582927` PASS, `footprint-1798582963` `budget_verdict=yes`, all
+  `oom_kill=0`. See `docs/evidence.md` D201 and `docs/contracts.md` §102.
 
 - **D200 persistent Lua event callbacks, live queries and closed dispatch
   (fresh lab evidence):** the external real-Lua adapter now executes pinned
@@ -324,7 +365,14 @@ and `./lab/run help`.
   single-output allowlisted Lua event callbacks/live queries/closed dispatch;
   monitor/layer/startup/multi-output events, workspace-mode runtime rules,
   runtime `hl.config`/`hl.exec_cmd`/`hl.animation` and arbitrary Lua/eval in
-  the authority remain explicitly deferred/ignored. D199 adds bounded stock pop-out
+  the authority remain explicitly deferred/ignored. D201 adds closed
+  per-window opacity rules/active-inactive/opaque override, exact renderer
+  alpha composition (XRGB dim+opacity/border, premultiplied ARGB, damage
+  recompose) preserved across worker SIGKILL/lock, bounded tag-triggered
+  rule re-evaluation and real pinned transparency-toggle/getprop/set_prop
+  proof (base 74 rules/47 unsupported; window-opaque 75/47); blur,
+  backdrop-filter and frosted glass remain unrendered and explicitly SKIP.
+  D199 adds bounded stock pop-out
   window workflow (floating-only pin visible across workspaces/above regular
   layers, absolute clamped resize/move/center, floating z-order, truthful
   JSON pin/geometry and bounded `hyprctl --batch` dispatch; no legacy
@@ -346,8 +394,9 @@ and `./lab/run help`.
   (`+/-tag`, `float`, `center`, literal `size`/`move`, `border_size`,
   `fullscreen`, `maximize`, `tile=true`, `no_initial_focus`; match
   `class`/`title`/`initial_title`/`tag`) evaluated by the external Lua
-  adapter from the pinned config (74 base rule records, 51 unsupported
-  properties counted; 200 ms/4-pending fallback; truthful Hypr JSON `tags`
+  adapter from the pinned config (74 base rule records; 51 unsupported
+  properties counted in D196, 47 in D201 with opacity supported; 200 ms/
+  4-pending fallback; truthful Hypr JSON `tags`
   and runtime `pinned`), proven with real GTK3/foot/worker-SIGKILL
   oracles. D195 closes `hyprctl dispatch
   o.universal_paste` through the installed closed Lua callback action alias
@@ -367,8 +416,9 @@ and `./lab/run help`.
   `send_key_state` path for pinned universal clipboard `SUPER+A/C/V/X` (proven
   with real `wl-copy`/`wl-paste`, GTK3 and foot); `hl.on` event callbacks,
   workspace modes/`get_windows({tag})`, runtime `hl.config`, monitor-relative
-  rule expressions, pin/idle_inhibit/no_screen_share/no_focus/opacity/
-  rounding/no_shadow/no_anim/keep_aspect_ratio rule effects, dynamic
+  rule expressions, pin/idle_inhibit/no_screen_share/no_focus/rounding/
+  no_shadow/no_anim/keep_aspect_ratio rule effects (D201 closes opacity/
+  opaque rules and the stock transparency toggle), dynamic
   workspace-mode rules, titlebar/hyprbars fields, arbitrary script symbols/
   actions, clipboard image/sweep/persist, `jis.lua` `KP_Add`/`asciicircum`,
   real IME/Fcitx and XWayland remain explicitly unimplemented/deferred.
@@ -377,8 +427,9 @@ and `./lab/run help`.
   pinned subset only.
 - No Firefox, Electron or general browser compatibility; Chromium is a single
   pinned optional layer for the bounded court. Mousepad is absent / NOT RUN.
-- No visual effects implementation (animations/rounding/blur are renderer-owned
-  and not implemented).
+- No visual effects implementation (animations/rounding/blur/frosted glass
+  are renderer-owned and not implemented; D201 renders bounded per-window
+  opacity alpha composition only).
 - **CLI session discovery is bounded and local only:** client commands use an
   explicit `--runtime-dir DIR`, then `PIKES_RUNTIME_DIR`, then exactly one
   unambiguous live private session under `$XDG_RUNTIME_DIR/pikes/<id>` (zero
@@ -396,7 +447,7 @@ and `./lab/run help`.
 ## Documentation
 
 - `TODO.md` — concise remaining programme (P0/P1/P2) linked to the
-  Compatibility Atlas, contracts and gates (post-D200).
+  Compatibility Atlas, contracts and gates (post-D201).
 - `docs/Compatibility Atlas/Pikes-D186-Omarchy-Compatibility-Atlas.md` —
   source-derived Omarchy consumer matrix and phased roadmap.
 - `docs/positioning.md` — positioning, Arcan prior art, layer ownership and

@@ -131,6 +131,22 @@ impl Direction {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GetPropKind {
+    Opacity,
+    OpacityInactive,
+}
+
+impl GetPropKind {
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "opacity" => Some(Self::Opacity),
+            "opacity_inactive" => Some(Self::OpacityInactive),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Request {
     Status,
@@ -141,6 +157,7 @@ pub enum Request {
     ActiveWorkspace,
     CursorPosJson,
     CursorPosPlain,
+    GetProp { window: String, prop: GetPropKind },
     Dispatch(String),
     Unknown,
     Invalid,
@@ -179,6 +196,10 @@ pub enum DispatchAction {
         window: u64,
         tag: String,
         add: bool,
+    },
+    SetWindowOpaque {
+        window: u64,
+        opaque: Option<bool>,
     },
     PinWindow {
         window: u64,
@@ -241,6 +262,14 @@ impl DispatchAction {
             DispatchAction::TagWindow { window, tag, add } => Some(format!(
                 "omarchy-tag-window {window} {}{tag}",
                 if *add { '+' } else { '-' }
+            )),
+            DispatchAction::SetWindowOpaque { window, opaque } => Some(format!(
+                "omarchy-set-window-opaque {window} {}",
+                match opaque {
+                    None => "toggle",
+                    Some(true) => "true",
+                    Some(false) => "false",
+                }
             )),
             DispatchAction::PinWindow { window, pinned } => Some(format!(
                 "omarchy-pin-window {window} {}",
@@ -507,6 +536,47 @@ pub fn clients_json(snapshot: &Snapshot) -> String {
     out
 }
 
+/// Format bounded opacity thousandths as Hyprland's plain `getprop` text:
+/// exact `1` for 1000, `0` for zero, otherwise trimmed three-decimal form.
+pub fn format_opacity_milli(milli: u16) -> String {
+    if milli == 1000 {
+        return "1".to_string();
+    }
+    if milli == 0 {
+        return "0".to_string();
+    }
+    let mut text = format!("0.{milli:03}");
+    while text.ends_with('0') {
+        text.pop();
+    }
+    text
+}
+
+/// Authoritative effective opacity for one live window reference.
+pub fn getprop_response(
+    snapshot: &Snapshot,
+    window_ref: &str,
+    prop: GetPropKind,
+) -> Result<String, &'static str> {
+    if !valid_window_ref_token(window_ref) {
+        return Err(ERR_UNSUPPORTED);
+    }
+    let id = parse_window_ref(window_ref, snapshot)?;
+    let window = snapshot
+        .windows
+        .iter()
+        .find(|window| window.id == id)
+        .ok_or(ERR_UNSUPPORTED)?;
+    let milli = match prop {
+        GetPropKind::Opacity => window.opacity_active_milli,
+        GetPropKind::OpacityInactive => window.opacity_inactive_milli,
+    };
+    if milli > 1000 {
+        return Err(ERR_UNSUPPORTED);
+    }
+    Ok(format_opacity_milli(milli))
+}
+
 /// `j/activewindow` response: focused client object, or `{}` when none.
 pub fn active_window_json(snapshot: &Snapshot) -> String {
     let key = snapshot.focus.as_deref();
@@ -710,7 +780,24 @@ pub fn classify_request(bytes: &[u8]) -> Request {
         "cursorpos" => Request::CursorPosPlain,
         _ => match text.strip_prefix("dispatch ") {
             Some(expression) => Request::Dispatch(expression.to_string()),
-            None => Request::Unknown,
+            None => match text.strip_prefix("getprop ") {
+                Some(rest) => {
+                    let mut parts = rest.split_whitespace();
+                    let (Some(window), Some(prop), None) =
+                        (parts.next(), parts.next(), parts.next())
+                    else {
+                        return Request::Unknown;
+                    };
+                    match GetPropKind::parse(prop) {
+                        Some(prop) if valid_window_ref_token(window) => Request::GetProp {
+                            window: window.to_string(),
+                            prop,
+                        },
+                        _ => Request::Unknown,
+                    }
+                }
+                None => Request::Unknown,
+            },
         },
     }
 }
@@ -908,6 +995,20 @@ fn parse_workspace_arg(value: &str, snapshot: &Snapshot) -> Result<u32, &'static
         return Err(ERR_UNSUPPORTED);
     }
     Ok(workspace)
+}
+
+fn valid_window_ref_token(value: &str) -> bool {
+    if value.len() > 80 {
+        return false;
+    }
+    let Some(raw) = value.strip_prefix("address:") else {
+        return false;
+    };
+    let hex = raw
+        .strip_prefix("0x")
+        .or_else(|| raw.strip_prefix("0X"))
+        .unwrap_or(raw);
+    !hex.is_empty() && hex.len() <= 16 && hex.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
 fn parse_window_ref(value: &str, snapshot: &Snapshot) -> Result<u64, &'static str> {
@@ -1111,15 +1212,23 @@ pub fn parse_dispatch(
             {
                 return Err(ERR_UNSUPPORTED);
             }
-            if expect_str(&fields["prop"])? != "no_anim" {
-                return Err(ERR_UNSUPPORTED);
+            let window = parse_window_field(&fields["window"], snapshot)?;
+            match expect_str(&fields["prop"])? {
+                "no_anim" => match expect_str(&fields["value"])? {
+                    "1" | "unset" => Ok(DispatchAction::Noop),
+                    _ => Err(ERR_UNSUPPORTED),
+                },
+                "opaque" => {
+                    let opaque = match expect_str(&fields["value"])? {
+                        "true" => Some(true),
+                        "false" => Some(false),
+                        "toggle" => None,
+                        _ => return Err(ERR_UNSUPPORTED),
+                    };
+                    Ok(DispatchAction::SetWindowOpaque { window, opaque })
+                }
+                _ => Err(ERR_UNSUPPORTED),
             }
-            match expect_str(&fields["value"])? {
-                "1" | "unset" => {}
-                _ => return Err(ERR_UNSUPPORTED),
-            }
-            let _ = parse_window_field(&fields["window"], snapshot)?;
-            Ok(DispatchAction::Noop)
         }
         ["window", "move"] => {
             if fields.contains_key("workspace") {
@@ -1482,6 +1591,9 @@ mod tests {
             fullscreen,
             pinned: false,
             tags: Vec::new(),
+            opacity_active_milli: 1000,
+            opacity_inactive_milli: 1000,
+            opaque: false,
         }
     }
 
@@ -1986,6 +2098,18 @@ mod tests {
                 None,
             ),
             (
+                "hl.dsp.window.set_prop({ prop = \"opaque\", value = \"true\", window = \"address:0x1a\" })",
+                Some("omarchy-set-window-opaque 26 true"),
+            ),
+            (
+                "hl.dsp.window.set_prop({ window = \"address:1a\", prop = \"opaque\", value = \"false\" })",
+                Some("omarchy-set-window-opaque 26 false"),
+            ),
+            (
+                "hl.dsp.window.set_prop({ prop = \"opaque\", value = \"toggle\", window = \"address:0x1a\" })",
+                Some("omarchy-set-window-opaque 26 toggle"),
+            ),
+            (
                 "hl.dsp.window.move({ workspace = \"2\", window = \"address:0x1a\" })",
                 Some("omarchy-move-window 26 2 follow"),
             ),
@@ -2256,6 +2380,10 @@ mod tests {
             "fullscreenstate 0 x",
             "fullscreenstate 0 99999999999",
             "hl.dsp.window.resize({ x = 10, y = 0, relative = true, window = \"address:0xdeadbeef\" })",
+            "hl.dsp.window.set_prop({ prop = \"opaque\", value = \"1\", window = \"address:0x1a\" })",
+            "hl.dsp.window.set_prop({ prop = \"opacity\", value = \"0.5\", window = \"address:0x1a\" })",
+            "hl.dsp.window.set_prop({ prop = \"opaque\", value = \"toggle\", window = \"address:0xdeadbeef\" })",
+            "hl.dsp.window.set_prop({ prop = \"opaque\", value = \"toggle\" })",
             "resizeactive 10 0",
             "o.universal_paste()",
             "o.universal_paste extra",
@@ -2576,5 +2704,93 @@ mod tests {
         assert!(
             parse_state_response(&base.replace("window_pin=1:10,0", "window_pin=1:11,1")).is_err()
         );
+    }
+
+    #[test]
+    fn parses_window_opacity_and_formats_getprop_truthfully() {
+        assert_eq!(format_opacity_milli(1000), "1");
+        assert_eq!(format_opacity_milli(985), "0.985");
+        assert_eq!(format_opacity_milli(960), "0.96");
+        assert_eq!(format_opacity_milli(750), "0.75");
+        assert_eq!(format_opacity_milli(500), "0.5");
+        assert_eq!(format_opacity_milli(0), "0");
+        let base = state_text(
+            "s1",
+            1,
+            Some("1:10"),
+            false,
+            (0, 0, 320, 240),
+            &[StateWin {
+                key: "1:10",
+                id: 0x1a,
+                ws: 1,
+                focused: true,
+                visible: true,
+                app: "foot",
+                title: "foot",
+                floating: false,
+                fullscreen: false,
+            }],
+        );
+        let default = parse_ok(&base);
+        assert_eq!(default.windows[0].opacity_active_milli, 1000);
+        assert_eq!(default.windows[0].opacity_inactive_milli, 1000);
+        assert_eq!(
+            getprop_response(&default, "address:0x1a", GetPropKind::Opacity),
+            Ok("1".to_string())
+        );
+        let with_opacity = parse_ok(&base.replace(
+            "window_pin=1:10,0",
+            "window_pin=1:10,0\nwindow_opacity=1:10,985,960,0",
+        ));
+        assert_eq!(
+            getprop_response(&with_opacity, "address:1a", GetPropKind::Opacity),
+            Ok("0.985".to_string())
+        );
+        assert_eq!(
+            getprop_response(&with_opacity, "address:0x1a", GetPropKind::OpacityInactive),
+            Ok("0.96".to_string())
+        );
+        for bad in [
+            "window_opacity=1:10,1001,960,0",
+            "window_opacity=1:10,985,960,2",
+            "window_opacity=1:10,985,960",
+            "window_opacity=1:11,985,960,0",
+        ] {
+            assert!(
+                parse_state_response(&base.replace("window_pin=1:10,0", bad)).is_err(),
+                "accepted {bad:?}"
+            );
+        }
+        assert_eq!(
+            getprop_response(&default, "class:foot", GetPropKind::Opacity),
+            Err(ERR_UNSUPPORTED)
+        );
+        assert_eq!(
+            getprop_response(&default, "address:0x1b", GetPropKind::Opacity),
+            Err(ERR_UNSUPPORTED)
+        );
+        assert_eq!(
+            classify_request(b"getprop address:0x1a opacity"),
+            Request::GetProp {
+                window: "address:0x1a".to_string(),
+                prop: GetPropKind::Opacity
+            }
+        );
+        assert_eq!(
+            classify_request(b"getprop address:0x1a opacity_inactive"),
+            Request::GetProp {
+                window: "address:0x1a".to_string(),
+                prop: GetPropKind::OpacityInactive
+            }
+        );
+        for bad in [
+            &b"getprop address:0x1a border"[..],
+            &b"getprop class:foot opacity"[..],
+            &b"getprop address:0x1a"[..],
+            &b"getprop address:0x1a opacity extra"[..],
+        ] {
+            assert_eq!(classify_request(bad), Request::Unknown, "accepted {bad:?}");
+        }
     }
 }

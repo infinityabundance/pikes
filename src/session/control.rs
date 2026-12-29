@@ -292,6 +292,41 @@ impl SessionState {
                     if add { '+' } else { '-' }
                 )
             }
+            Some("omarchy-set-window-opaque") => {
+                let id = parts.next();
+                let action = parts.next();
+                let extra = parts.next();
+                let (Some(id), Some(action), None) = (id, action, extra) else {
+                    return ControlDispatch::Reply(
+                        "err usage: omarchy-set-window-opaque WINDOW_ID true|false|toggle\n"
+                            .to_string(),
+                    );
+                };
+                let Ok(id) = id.parse::<u64>() else {
+                    return ControlDispatch::Reply("err invalid window id\n".to_string());
+                };
+                let opaque = match action {
+                    "true" => Some(true),
+                    "false" => Some(false),
+                    "toggle" => None,
+                    _ => return ControlDispatch::Reply("err invalid opaque action\n".to_string()),
+                };
+                if let Some(err) = self.wm_control_ready() {
+                    return ControlDispatch::Reply(err.to_string());
+                }
+                let Some(key) = self.resolved_wm_window(id) else {
+                    return ControlDispatch::Reply("err unknown window\n".to_string());
+                };
+                let desired = opaque.unwrap_or(!self.wm.window_opaque(key));
+                self.wm_handle_command(WmCommand::SetWindowOpaque {
+                    window: Some(key),
+                    opaque,
+                });
+                format!(
+                    "ok wm-set-window-opaque {id} {}\n",
+                    if desired { "true" } else { "false" }
+                )
+            }
             Some("omarchy-toggle-special") => {
                 let name = parts.next();
                 let extra = parts.next();

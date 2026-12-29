@@ -286,6 +286,9 @@ fn request_complete(buf: &[u8]) -> bool {
     ) {
         return true;
     }
+    if buf.starts_with(b"getprop ") {
+        return std::str::from_utf8(buf).is_ok_and(|text| text.split_whitespace().count() >= 3);
+    }
     let Some(expression) = buf.strip_prefix(b"dispatch ") else {
         return false;
     };
@@ -380,6 +383,9 @@ fn handle_request(
         Request::ActiveWorkspace => hypr::active_workspace_json(snapshot),
         Request::CursorPosJson => hypr::cursorpos_json(snapshot),
         Request::CursorPosPlain => hypr::cursorpos_plain(snapshot),
+        Request::GetProp { window, prop } => {
+            hypr::getprop_response(snapshot, &window, prop).unwrap_or_else(|code| code.to_string())
+        }
         Request::Dispatch(expression) => {
             if snapshot.locked {
                 logger.log("event dispatch_locked");
@@ -749,6 +755,19 @@ fn execute_shim(command: hyprctl::Command) -> Result<String, String> {
                 }
             }
             Ok(lines.join("\n"))
+        }
+        hyprctl::Command::GetProp { window, prop } => {
+            let path = shim_socket_path().map_err(|code| code.to_string())?;
+            let request = format!("getprop {window} {}", prop.token());
+            let response = shim_request(&path, &request).map_err(|code| code.to_string())?;
+            if hyprctl::opacity_prop_response_ok(&response) {
+                Ok(response)
+            } else {
+                Err(format!(
+                    "getprop rejected: {}",
+                    hyprctl::bounded_text(&response, 160)
+                ))
+            }
         }
         hyprctl::Command::Devices => Ok(hyprctl::devices_json()),
         hyprctl::Command::Query(query) => {

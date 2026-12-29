@@ -505,6 +505,7 @@ fn meta_content_eq(a: &LayerMeta, b: &LayerMeta) -> bool {
         && a.src_y == b.src_y
         && a.clip == b.clip
         && a.dim == b.dim
+        && a.opacity == b.opacity
 }
 
 fn rect_area(rect: Rect, width: u32, height: u32) -> u32 {
@@ -1687,6 +1688,7 @@ mod tests {
             src_y: 0,
             clip: crate::core::ClipRect::NONE,
             dim: 0,
+            opacity: 1000,
         }
     }
 

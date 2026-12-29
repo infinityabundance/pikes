@@ -1,4 +1,4 @@
-# Pikes × Omarchy remaining programme (post-D200)
+# Pikes × Omarchy remaining programme (post-D201)
 
 This is the concise, honest remaining-work tracker for the pinned Omarchy
 Quattro programme. It does **not** replace the source-derived consumer matrix:
@@ -8,13 +8,13 @@ with contracts in [`docs/contracts.md`](docs/contracts.md) and the
 Laboratory/Target profiles and gates in
 [`docs/compatibility-profile.md`](docs/compatibility-profile.md).
 
-**Status today (D200):** bounded software-headless laboratory implementation
+**Status today (D201):** bounded software-headless laboratory implementation
 only; drop-in compatibility is a target and all Target gates remain
 **OPEN / NOT MET**. The working-day court
 (`./lab/run working-day-court`, `tests/working_day_court.rs`) records
-**26 PASS / 8 SKIP / 6 BLOCKED / 0 FAIL** across 40 scenarios, all PASS lines
+**27 PASS / 10 SKIP / 6 BLOCKED / 0 FAIL** across 43 scenarios, all PASS lines
 labeled `claim=pikes_only` software-headless 320x240. Evidence:
-[`docs/evidence.md` D200](docs/evidence.md), contracts §101, decisions D200.
+[`docs/evidence.md` D201](docs/evidence.md), contracts §102, decisions D201.
 No claim of differential Hyprland parity, stock Omarchy certification, physical
 GPU/DRM/seat/login, or browser/portal/service compatibility.
 
@@ -68,21 +68,22 @@ GPU/DRM/seat/login, or browser/portal/service compatibility.
   closure, D195 closed `o.universal_paste` dispatch, D196 bounded
   window-rule placement/tag policy, D197 closed `window.tag`/`special:
   minimized` move/exact pinned eval focus-template subset, D198 bounded
-  grouping closure, D199 closed pop-out pin/geometry/z-order/batch subset
-  and D200 allowlisted single-output `hl.on`/live-query/closed callback
-  window dispatch subset and closed Lua binding subset are served;
+  grouping closure, D199 closed pop-out pin/geometry/z-order/batch subset,
+  D200 allowlisted single-output `hl.on`/live-query/closed callback
+  window dispatch subset and D201 closed opacity rule/opaque/getprop subset
+  and closed Lua binding subset are served;
   generalized `eval`/Lua/expressions remain rejected outside the closed
   template; D193 adds the persistent external Lua runtime with bounded
   callbacks, timers, live window query/tag-derived state, closed
   `send_key_state` actions and pinned universal clipboard `SUPER+A/C/V/X`.
-  Remaining consumer-validated forms: `layers`, `getprop`, `binds`,
+  Remaining consumer-validated forms: `layers`, `binds`,
   `instances`, `monitors all`, plain `activewindow`/`activeworkspace`,
   `switchxkblayout`, `reload`, `eval`/`keyword`/`configerrors`/`plugin`
   (fail-closed, bounded, out of authority), actual live device/layout data,
   workspace modes/runtime `workspace_rule`, runtime
   `hl.config`/`exec_cmd`/`animation`, multi-output/monitor/layer/startup
   events, remaining window-rule monitor-relative expressions/pin/idle/
-  opacity/titlebar effects, monitors,
+  titlebar effects (D201 supports opacity/opaque and getprop), monitors,
   animations, gestures, autostart, arbitrary user callbacks, legacy
   unquoted multiword hyprctl dispatch and other pinned script action
   symbols. Links: Atlas I01–I06/I15, Q01–Q15;
@@ -91,7 +92,9 @@ GPU/DRM/seat/login, or browser/portal/service compatibility.
   window/workspace/monitor queries and closed callback window/focus dispatch;
   multi-output/monitor/layer/startup events, workspace-mode callbacks needing
   runtime `workspace_rule`, runtime `hl.config`/`exec_cmd`/`animation`
-  effects and arbitrary Lua remain explicitly deferred/ignored.
+  effects and arbitrary Lua remain explicitly deferred/ignored; D201 adds
+  closed opacity rules/opaque/getprop/set_prop and real pinned transparency
+  toggle (blur/glassy SKIP).
 - [x] **Stock minimize-to-dock and dock restore (D197; I02/I03/I09).**
   Real unmodified pinned `omarchy-hyprland-window-minimize` and
   `omarchy-dock visibility off`/`restore_minimized` now execute end-to-end:
@@ -106,7 +109,8 @@ GPU/DRM/seat/login, or browser/portal/service compatibility.
   `omarchy-minimized-from-1`/`from-2`, worker-SIGKILL, multi-window, lock/
   malformed, honest `dock_glass_sync` SKIP), contracts §98. Remaining open:
   general eval/Lua, pointer warp, dock shell glass/restart side effect,
-  window-pop/transparency/group/titlebar.
+  titlebar/hyprbars visual chrome (D199/D201 close window-pop and
+  transparency; D198 bounded groups remain).
 - [x] **Stock pop-out window workflow (D199; I02/I03/I08/I11).** Real pinned
   `omarchy-hyprland-window-pop` now runs end-to-end through the private
   `hyprctl` shim: bounded floating-only authority pin state visible across
@@ -144,16 +148,44 @@ GPU/DRM/seat/login, or browser/portal/service compatibility.
   workspace-mode callbacks requiring runtime `workspace_rule`, runtime
   `hl.config`/`hl.exec_cmd`/`hl.animation` effects, arbitrary Lua/commands in
   authority.
+- [x] **Per-window opacity rules, opaque override and stock transparency toggle
+  (D201; I03/I11/I13).** Pinned `o.transparent_window` opacity forms
+  (`0.985 0.96`, `1 1`, `0.75 0.75`, `1.0 override 1.0 override`; override
+  precedence, malformed counted unsupported) now evaluate through the closed
+  shim/adapter protocol with 17-field rules, optional tag-seeded policy eval
+  and 14-field results; pinned base is 74 rules/47 unsupported (was 51; no
+  opacity reason) and window-opaque is 75/47. The authority owns bounded
+  active/inactive thousandths (D188 focus truth; lock/control-lock inactive;
+  unlock preview), independent opaque override (effective 1000/1000 preserving
+  rule values), bounded post-map tag re-evaluation (max 4 pending, token/
+  generation/unlocked/window checks, preserves tag order/dynamic tags,
+  recomputes rule tags/opacity, rejects overflow, no feedback loops), IPC v9
+  layer opacity validation and exact renderer/worker composition (XRGB dim+
+  opacity/border, premultiplied ARGB, damage recompose, reuse equality,
+  opaque occlusion only at 1000); `omarchy-set-window-opaque` and
+  `window_opacity` state; closed address-only Hyprland `getprop opacity` or
+  `opacity_inactive` (`1`/`0`/trimmed decimal) and `set_prop opaque
+  true|false|toggle`. Evidence: real pinned
+  `omarchy-hyprland-window-transparency-toggle` in `working-day-court`
+  `window_transparency_toggle` (`working-day-court-1798582997`/
+  `-1798583024`, 27/10/6/0 across 43; getprop 0.985/0.96 -> 1/1 -> 0.985/0.96,
+  active 985/inactive 960/opaque source, GTK tag re-eval, toggle/pin/special-
+  dim/group exact oracles, worker SIGKILL, exact lock/unlock frames),
+  `compat_lua_adapter`/`hypr_ipc_adapter`/`omarchy_commands` tests, contracts
+  §102. Remaining open/deferred: window/layer blur, backdrop-filter and
+  frosted-glass/`window-glassy.lua` visual effects are not rendered
+  (`window_blur`/`window_glassy_toggle` SKIP).
 - [x] **Authority window tags and bounded pre-map placement policy (D196;
   I11/I06/I15).** The external Lua adapter now parses the pinned closed rule
   property allowlist (`+/-tag`, `float`, `center`, literal `size`/`move`,
   `fullscreen`, `maximize`, `border_size=0..20`, `no_initial_focus`,
   `tile=true`; match only `class`/`title`/`initial_title`/`tag`) and evaluates
   ordered rules with the existing bounded `rule_match.rs` matcher; unsupported
-  expressions/pin/idle/no_screen_share/no_focus/opacity/rounding/no_shadow/
+  expressions/pin/idle/no_screen_share/no_focus/rounding/no_shadow/
   no_anim/keep_aspect_ratio, xwayland/content/float/fullscreen/pin matches,
   dynamic workspace modes and titlebar/hyprbars fields are counted by reason
-  and never approximated (base pinned: 74 rule records, 51 unsupported). The
+  and never approximated (base pinned in D196: 74 rule records, 51
+  unsupported; D201 adds opacity rules, 47 unsupported). The
   authority stages at most 4 bounded pre-map pending maps (200 ms deadline,
   coalescing) only when WM is unlocked and adapter rules are active, validates
   token/generation/unlocked/connected state, applies tags/explicit floating
@@ -170,17 +202,19 @@ GPU/DRM/seat/login, or browser/portal/service compatibility.
   and worker-SIGKILL preservation in `working-day-court-1798573302`/
   `-1798573711` (`window_rule_policy` PASS, 22/4/6/0 across 32,
   `window_rule_unsupported` SKIP line), contracts §97. Remaining open:
-  monitor-relative expressions, pin/idle_inhibit/opacity/rounding/titlebar
-  effects, xwayland/content matches, dynamic workspace modes,
+  monitor-relative expressions, pin/idle_inhibit/rounding/titlebar
+  effects (D201 closes opacity/opaque), xwayland/content matches, dynamic workspace modes,
   distinct initial-title tracking (D200 closed live `get_windows({tag})`).
 - [ ] **Stock WM operations and rules (OPEN; I03, Q02, Q03, E01, E15).**
   D194 adds explicit `fullscreen_state` modes and focused-target bounded
   relative resize to the authority reducer; D196 adds authority-owned tags and
   the bounded pre-map placement policy slice above; D197 adds stock
   minimize-to-dock/dock restore. Remaining closed stock
-  workflows: monitor-relative/pin/idle/opacity rule effects and remaining rule
-  match keys, drag/resize and maximized/non-focused resize beyond
-  D185/D194/D199/D200, floating and fullscreen interactions, focus-special
+  workflows: monitor-relative/pin/idle rule effects and remaining rule
+  match keys (D201 closes opacity/opaque rules and the stock transparency
+  toggle; blur/glassy remain unrendered), drag/resize and
+  maximized/non-focused resize beyond D185/D194/D199/D200, floating and
+  fullscreen interactions, focus-special
   dispatch, general named workspace selectors,
   stock titlebar interactions via native bounded geometry/Lua facade (no C++
   plugin ABI), multi-monitor behavior. Must share the existing
@@ -254,16 +288,19 @@ authority `WmCommand` reducer and stay inside budgets.
   paired runs on an authorized combined image, whole compositor group
   PSS/RSS/USS incl adapter/worker/supervisor, shell/services separately; no
   equivalence between renderer-kill and physical GPU reset.
-- [ ] **Budget hygiene:** D200 measured authority 45,668/46,600 (unchanged),
-  adapter Rust 7,747/7,920, Lua shim 1,768/1,810 lines in the single shim,
-  client presentation 3,165/3,300, deployment 59,827/61,100; authority
-  stripped 4,364,672/4,420,000 B, unstripped 37,183,872/37,300,000 B;
-  deployment stripped 5,847,760/5,980,000 B; Lua adapter unstripped
-  4,365,272/4,460,000 B, stripped 925,488/1,048,576 B; Hyprland adapter
-  unstripped 2,128,440/2,170,000 B and stripped 557,600/570,000 B; renderer
-  remains 1,979/1,980. D200 deliberately revised adapter Rust/Lua shim/
-  deployment SLOC and Lua-adapter unstripped/deployment stripped binary
-  ceilings with documented rationale. Consolidate before further
+- [ ] **Budget hygiene:** D201 measured authority 46,129/47,050,
+  session/mod.rs raw 6,777/6,920, adapter Rust 8,181/8,350, Lua shim
+  1,797/1,835 lines in the single shim, renderer 2,032/2,075, nested
+  1,268/1,300, client presentation 3,165/3,300, deployment 60,775/62,000;
+  authority unstripped 37,340,720/38,100,000 B, stripped 4,382,224/
+  4,470,000 B; deployment stripped 5,883,680/6,010,000 B; Lua adapter
+  unstripped 4,416,696/4,510,000 B, stripped 935,824/1,048,576 B; Hyprland
+  adapter unstripped 2,183,440/2,230,000 B and stripped 565,632/580,000 B;
+  deps 64/70/125; ready RSS 4,968/6,144 KiB. D201 deliberately revised
+  authority/session-raw/renderer/adapter-Rust/Lua-shim/deployment SLOC and
+  authority/adapter/deployment binary ceilings with documented rationale
+  for required per-window opacity/renderer/closed protocol growth.
+  Consolidate before further
   growth and never exclude test code, split the Lua shim to evade its line
   metric, minify, or move code to game counters. Lab memory ceiling is `16g`
   (`memory.max=17179869184`) per maintainer override; keep CPU/PIDs/jobs/
@@ -287,29 +324,30 @@ authority `WmCommand` reducer and stay inside budgets.
   representative workflows pass. Current D192 artifact runs at least twice
   deterministically in the bounded lab and records peak memory/oom_kill.
 
-## Verification snapshot (D200, bounded lab)
+## Verification snapshot (D201, bounded lab)
 
-- `doctor-1798579867` PASS: `memory.max=17179869184`, swap 0, 2 CPUs, 256 PIDs.
-- `lua-adapter-court-1798579868` PASS 2/2 (230 records = 84 native + 95
-  aliases + 51 globals, 22 skipped; pinned `unique_events=8 registrations=12
-  deferred=11`; pinned qconsole/pop callbacks ok; live queries; closed
-  dispatch real GTK3/Qt6/foot geometry/tags/pixels; reload/lock/worker-SIGKILL/
-  hostile callback); `usability-court-1798579814` / `-1798580056` PASS;
-  `working-day-court-1798579825` / `-1798580033` PASS 26/8/6/0 across 40
-  scenarios (new `lua_event_callbacks` PASS with `40,50,200x120`/
-  `60,60,200x120`/timer `70,70,180x100` geometry, tags `d200-gtk,d200-qt,
-  moved2,special,fullscreen,unfull`, worker kill, reload cancel; honest
-  `workspace_modes_callbacks` SKIP); `omarchy-court-1798579879` 9/0;
-  `lock-court-1798579968` 4/0; `wm-court-1798579971` 2/0;
-  `capture-court-1798579974` 1/0; all oom_kill=0.
-- `test-1798579976`: 657 passed / 0 failed / 51 ignored (peak 523,407,360 B,
-  oom 0); `budget-1798580079` PASS (authority 45,668/46,600, adapter
-  7,747/7,920, Lua shim 1,768/1,810, deployment 59,827/61,100, stripped
-  authority 4,364,672/4,420,000 B, deployment stripped 5,847,760/5,980,000 B,
-  Hyprland adapter unstripped 2,128,440/2,170,000 B and stripped
-  557,600/570,000 B, Lua adapter unstripped 4,365,272/4,460,000 B, stripped
-  925,488/1,048,576 B; documented measured adapter/shim/deployment/Lua-binary
-  revisions); `footprint-1798580099` `budget_verdict=yes`.
+- `doctor-1798582048` PASS: `memory.max=17179869184`, swap 0, 2 CPUs, 256 PIDs.
+- `lua-adapter-court-1798582580` PASS 2/2; `usability-court-1798582592` /
+  `-1798582602` PASS; `working-day-court-1798582997` / `-1798583024` PASS
+  27/10/6/0 across 43 scenarios (new `window_transparency_toggle` PASS with
+  real pinned transparency toggle: 74/75 rules, `rule_unsupported=47`, getprop
+  0.985/0.96 -> 1/1 -> 0.985/0.96, exact active/inactive/opaque/dim/group/pin
+  pixels, GTK tag re-eval, worker SIGKILL, exact lock/unlock frames; honest
+  `window_blur`/`window_glassy_toggle` SKIP; D200 `lua_event_callbacks` still
+  PASS); `omarchy-court-1798582614` 9/0; `lock-court-1798582711` 4/0;
+  `wm-court-1798582714` 2/0; `capture-court-1798583187` 1/0; all oom_kill=0.
+- `test-1798582877`: 665 passed / 0 failed / 51 ignored (peak 441,483,264 B,
+  oom 0); `budget-1798582927` PASS (authority 46,129/47,050 SLOC in 49 files,
+  session/mod.rs raw 6,777/6,920, renderer 2,032/2,075, nested 1,268/1,300,
+  adapter Rust 8,181/8,350, Lua shim 1,797/1,835, client presentation
+  3,165/3,300, deployment 60,775/62,000; authority unstripped 37,340,720/
+  38,100,000 B, stripped 4,382,224/4,470,000 B; deployment stripped
+  5,883,680/6,010,000 B; Lua adapter 4,416,696/4,510,000 B unstripped and
+  935,824/1,048,576 B stripped; Hyprland adapter 2,183,440/2,230,000 B
+  unstripped and 565,632/580,000 B stripped; ready RSS 4,968/6,144 KiB;
+  documented measured ceiling revisions); `footprint-1798582963`
+  `budget_verdict=yes` (baseline RSS 5,060/6,144 KiB; deps 64/70/125;
+  `prod_diagnose_bytes=1815`, `field_count=76`).
 - Real-consumer PASS slice: foot/GTK3/Qt6 editing and terminal, DE/FR layouts,
   agent text, pinned universal clipboard (`SUPER+A/C/V/X` with real
   `wl-copy`/`wl-paste`, GTK3, foot `Ctrl+Shift+V`), real pinned
@@ -337,7 +375,10 @@ authority `WmCommand` reducer and stay inside budgets.
   live queries (pinned allowlisted events/callbacks ok, real GTK3/Qt6/foot
   exact geometry/tags/pixels, reload cancel, lock refusal, worker-SIGKILL
   baseline/state, hostile callback redacted, `workspace_modes_callbacks` SKIP),
-  D190 special workspace/qconsole pixels, worker SIGKILL recovery, lock input
+  D201 per-window opacity/opaque rules and real pinned transparency toggle
+  (74/75 rules, `rule_unsupported=47`, exact active/inactive/opaque/dim/group/
+  pin pixels, tag re-eval, worker SIGKILL, exact lock/unlock frames;
+  `window_blur`/`window_glassy_toggle` SKIP), D190 special workspace/qconsole pixels, worker SIGKILL recovery, lock input
   isolation and synthetic `send_key_state` lock refusal, unmodified
   Quickshell baseline/workspace/special events/global-shortcut menu/stock
   clipboard text, `hyprctl` closed reads, real Lua reload/last-known-good

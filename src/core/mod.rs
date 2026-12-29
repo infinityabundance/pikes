@@ -306,6 +306,8 @@ pub struct Layer {
     /// Black overlay alpha applied to this layer only (`0` normal, `153`
     /// pinned Omarchy `decoration:dim_special = 0.6`). Bounded `u8`.
     pub dim: u8,
+    /// Per-layer opacity in thousandths (`0..=1000`; default `1000`).
+    pub opacity: u16,
 }
 
 impl Layer {
@@ -324,6 +326,7 @@ impl Layer {
             || self.src_x.unsigned_abs() > MAX_SURFACE_DIM
             || self.src_y.unsigned_abs() > MAX_SURFACE_DIM
             || !self.clip.validate()
+            || self.opacity > crate::core::wm::MAX_WINDOW_OPACITY_MILLI
         {
             return Err(StateError::InvalidGeometry);
         }
@@ -1971,6 +1974,7 @@ mod tests {
             src_y: 0,
             clip: ClipRect::NONE,
             dim: 0,
+            opacity: 1000,
         }
     }
 
@@ -2747,6 +2751,7 @@ mod tests {
                                 src_y: 0,
                                 clip: ClipRect::NONE,
                                 dim: 0,
+                                opacity: 1000,
                             },
                         }
                     }

@@ -34,6 +34,7 @@ pub const MAX_RULE_SIZE: u32 = 4096;
 pub const MAX_RULE_COORD: i32 = 16384;
 pub const MAX_RULE_BORDER: u32 = 20;
 pub const MAX_RULE_UNSUPPORTED: u32 = 4096;
+pub const MAX_OPACITY_MILLI: u16 = 1000;
 pub const MAX_POLICY_CLASS_BYTES: usize = 64;
 pub const MAX_POLICY_TITLE_BYTES: usize = 128;
 pub const MAX_POLICY_WORKSPACE: u32 = 32;
@@ -347,6 +348,14 @@ pub struct ShimReport {
 /// Closed literal rule properties supported by the pre-map policy slice.
 /// Expressions/unsupported properties are counted in `unsupported` at load
 /// time and on each matching rule rather than being approximated.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RuleOpacity {
+    pub active_milli: u16,
+    pub inactive_milli: u16,
+    pub active_override: bool,
+    pub inactive_override: bool,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RuleProps {
     pub float: Option<bool>,
@@ -358,6 +367,7 @@ pub struct RuleProps {
     pub border_size: Option<u32>,
     pub no_initial_focus: Option<bool>,
     pub tile: bool,
+    pub opacity: Option<RuleOpacity>,
     pub unsupported: u32,
 }
 
@@ -960,8 +970,85 @@ fn parse_rule_move(value: &str) -> Result<Option<(i32, i32)>, String> {
     Ok(Some((parse(x)?, parse(y)?)))
 }
 
+fn parse_opacity_milli(token: &str) -> Result<u16, String> {
+    if token.is_empty() || token.len() > 8 || token.starts_with('.') {
+        return Err("invalid opacity token".to_string());
+    }
+    let (whole, frac) = match token.split_once('.') {
+        Some((whole, frac)) => (whole, Some(frac)),
+        None => (token, None),
+    };
+    if whole.is_empty() || !whole.bytes().all(|b| b.is_ascii_digit()) || whole.len() > 2 {
+        return Err("invalid opacity token".to_string());
+    }
+    let whole_value: u32 = whole
+        .parse()
+        .map_err(|_| "invalid opacity token".to_string())?;
+    let frac_value = match frac {
+        None => 0u32,
+        Some(frac) => {
+            if frac.is_empty() || frac.len() > 3 || !frac.bytes().all(|b| b.is_ascii_digit()) {
+                return Err("invalid opacity token".to_string());
+            }
+            let padded = format!("{frac:0<3}");
+            padded
+                .parse::<u32>()
+                .map_err(|_| "invalid opacity token".to_string())?
+        }
+    };
+    let milli = whole_value
+        .checked_mul(1000)
+        .and_then(|v| v.checked_add(frac_value))
+        .ok_or_else(|| "opacity out of range".to_string())?;
+    if milli > u32::from(MAX_OPACITY_MILLI) {
+        return Err("opacity out of range".to_string());
+    }
+    Ok(milli as u16)
+}
+
+/// Parse the closed pinned opacity rule forms: `<active> <inactive>` or with
+/// optional `override` markers after each value (`0.985 0.96`,
+/// `1 1`, `1.0 override 1.0 override`). Values are exact thousandths.
+pub fn parse_rule_opacity(text: &str) -> Result<Option<RuleOpacity>, String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed.len() > 64 {
+        return Err("opacity text too long".to_string());
+    }
+    let tokens: Vec<&str> = trimmed.split_whitespace().collect();
+    if !(2..=4).contains(&tokens.len()) {
+        return Err("invalid opacity text".to_string());
+    }
+    let active_milli = parse_opacity_milli(tokens[0])?;
+    let mut index = 1usize;
+    let active_override = tokens.get(index) == Some(&"override");
+    if active_override {
+        index += 1;
+    }
+    let inactive_token = tokens
+        .get(index)
+        .ok_or_else(|| "invalid opacity text".to_string())?;
+    let inactive_milli = parse_opacity_milli(inactive_token)?;
+    index += 1;
+    let inactive_override = tokens.get(index) == Some(&"override");
+    if inactive_override {
+        index += 1;
+    }
+    if index != tokens.len() {
+        return Err("invalid opacity text".to_string());
+    }
+    Ok(Some(RuleOpacity {
+        active_milli,
+        inactive_milli,
+        active_override,
+        inactive_override,
+    }))
+}
+
 fn parse_rule_fields(fields: &[&str]) -> Result<WindowRule, String> {
-    if fields.len() != 6 && fields.len() != 16 {
+    if fields.len() != 6 && fields.len() != 16 && fields.len() != 17 {
         return Err("malformed shim rule record".to_string());
     }
     let field = |i: usize| unescape(fields[i], MAX_RULE_FIELD_BYTES);
@@ -1012,6 +1099,11 @@ fn parse_rule_fields(fields: &[&str]) -> Result<WindowRule, String> {
             "" | "0" => false,
             "1" => true,
             _ => return Err("invalid rule tile".to_string()),
+        },
+        opacity: if fields.len() == 17 {
+            parse_rule_opacity(&text(16)?)?
+        } else {
+            None
         },
         unsupported: {
             let raw = text(15)?;
@@ -1068,6 +1160,7 @@ pub struct PolicyResult {
     pub mode: PolicyMode,
     pub border_size: Option<u32>,
     pub no_initial_focus: bool,
+    pub opacity: Option<(u16, u16)>,
     pub unsupported: u32,
 }
 
@@ -1078,6 +1171,7 @@ pub struct PolicyRequest {
     pub workspace: u32,
     pub class: String,
     pub title: String,
+    pub tags: Vec<String>,
 }
 
 pub fn valid_rule_tag(tag: &str) -> bool {
@@ -1171,9 +1265,41 @@ pub fn encode_policy_request(
     ))
 }
 
+pub fn encode_policy_request_with_tags(
+    token: u64,
+    generation: u64,
+    workspace: u32,
+    class: &str,
+    title: &str,
+    tags: &[String],
+) -> Result<String, String> {
+    if token == 0 || generation == 0 {
+        return Err("invalid policy token".to_string());
+    }
+    if workspace == 0 || workspace > MAX_POLICY_WORKSPACE {
+        return Err("invalid policy workspace".to_string());
+    }
+    let class_hex = encode_hex_field(class, MAX_POLICY_CLASS_BYTES)?;
+    let title_hex = encode_hex_field(title, MAX_POLICY_TITLE_BYTES)?;
+    let mut total = 0usize;
+    for tag in tags {
+        if !valid_rule_tag(tag) {
+            return Err("invalid policy tag".to_string());
+        }
+        total = total.saturating_add(tag.len());
+    }
+    if tags.len() > MAX_RULE_TAGS || total > MAX_RULE_TAG_TOTAL_BYTES {
+        return Err("policy tags too large".to_string());
+    }
+    let tags_hex = encode_hex_field(&tags.join(","), MAX_RULE_TAG_TOTAL_BYTES)?;
+    Ok(format!(
+        "policy? {token} {generation} {workspace} {class_hex} {title_hex} {tags_hex}"
+    ))
+}
+
 pub fn parse_policy_request(line: &str) -> Result<PolicyRequest, String> {
     let fields: Vec<&str> = line.split_whitespace().collect();
-    if fields.len() != 6 || fields[0] != "policy?" {
+    if (fields.len() != 6 && fields.len() != 7) || fields[0] != "policy?" {
         return Err("malformed policy request".to_string());
     }
     let token = parse_positive_u64(fields[1], "token")?;
@@ -1188,12 +1314,32 @@ pub fn parse_policy_request(line: &str) -> Result<PolicyRequest, String> {
     if workspace == 0 || workspace > MAX_POLICY_WORKSPACE {
         return Err("policy workspace out of range".to_string());
     }
+    let mut tags = Vec::new();
+    if fields.len() == 7 {
+        let tags_text = decode_hex_field(fields[6], MAX_RULE_TAG_TOTAL_BYTES, true)?;
+        if !tags_text.is_empty() {
+            let mut total = 0usize;
+            for tag in tags_text.split(',') {
+                if !valid_rule_tag(tag) {
+                    return Err("invalid policy tag".to_string());
+                }
+                total = total.saturating_add(tag.len());
+                if tags.len() >= MAX_RULE_TAGS || total > MAX_RULE_TAG_TOTAL_BYTES {
+                    return Err("policy tags too large".to_string());
+                }
+                if !tags.iter().any(|existing| existing == tag) {
+                    tags.push(tag.to_string());
+                }
+            }
+        }
+    }
     Ok(PolicyRequest {
         token,
         generation,
         workspace,
         class: decode_hex_field(fields[4], MAX_POLICY_CLASS_BYTES, true)?,
         title: decode_hex_field(fields[5], MAX_POLICY_TITLE_BYTES, true)?,
+        tags,
     })
 }
 
@@ -1223,6 +1369,11 @@ pub fn validate_policy_result(result: &PolicyResult) -> Result<(), String> {
     }
     if result.border_size.is_some_and(|n| n > MAX_RULE_BORDER) {
         return Err("policy border out of range".to_string());
+    }
+    if let Some((active, inactive)) = result.opacity {
+        if active > MAX_OPACITY_MILLI || inactive > MAX_OPACITY_MILLI {
+            return Err("policy opacity out of range".to_string());
+        }
     }
     if result.unsupported > MAX_RULE_UNSUPPORTED {
         return Err("policy unsupported count out of range".to_string());
@@ -1254,8 +1405,12 @@ pub fn encode_policy_result(
         Some(n) => n.to_string(),
         None => "-".to_string(),
     };
+    let (opacity_active, opacity_inactive) = match result.opacity {
+        Some((active, inactive)) => (active.to_string(), inactive.to_string()),
+        None => ("-".to_string(), "-".to_string()),
+    };
     Ok(format!(
-        "policy {token} {generation} {tags} {} {} {size} {move_to} {} {border} {} {}",
+        "policy {token} {generation} {tags} {} {} {size} {move_to} {} {border} {} {} {opacity_active} {opacity_inactive}",
         u8::from(result.floating),
         u8::from(result.center),
         result.mode.as_u8(),
@@ -1266,7 +1421,7 @@ pub fn encode_policy_result(
 
 pub fn parse_policy_result(line: &str) -> Result<(u64, u64, PolicyResult), String> {
     let fields: Vec<&str> = line.split_whitespace().collect();
-    if fields.len() != 12 || fields[0] != "policy" {
+    if (fields.len() != 12 && fields.len() != 14) || fields[0] != "policy" {
         return Err("malformed policy result".to_string());
     }
     let token = parse_positive_u64(fields[1], "token")?;
@@ -1328,6 +1483,34 @@ pub fn parse_policy_result(line: &str) -> Result<(u64, u64, PolicyResult), Strin
         }
         n
     };
+    let opacity = if fields.len() == 14 {
+        match (fields[12], fields[13]) {
+            ("-", "-") => None,
+            (active_raw, inactive_raw) => {
+                if active_raw.is_empty()
+                    || active_raw.len() > 4
+                    || !active_raw.bytes().all(|b| b.is_ascii_digit())
+                    || inactive_raw.is_empty()
+                    || inactive_raw.len() > 4
+                    || !inactive_raw.bytes().all(|b| b.is_ascii_digit())
+                {
+                    return Err("invalid policy opacity".to_string());
+                }
+                let active: u16 = active_raw
+                    .parse()
+                    .map_err(|_| "invalid policy opacity".to_string())?;
+                let inactive: u16 = inactive_raw
+                    .parse()
+                    .map_err(|_| "invalid policy opacity".to_string())?;
+                if active > MAX_OPACITY_MILLI || inactive > MAX_OPACITY_MILLI {
+                    return Err("policy opacity out of range".to_string());
+                }
+                Some((active, inactive))
+            }
+        }
+    } else {
+        None
+    };
     let result = PolicyResult {
         tags,
         floating: bool01(fields[4], "floating")?,
@@ -1337,6 +1520,7 @@ pub fn parse_policy_result(line: &str) -> Result<(u64, u64, PolicyResult), Strin
         mode,
         border_size,
         no_initial_focus: bool01(fields[10], "focus")?,
+        opacity,
         unsupported,
     };
     validate_policy_result(&result)?;

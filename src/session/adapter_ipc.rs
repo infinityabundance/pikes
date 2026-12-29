@@ -37,7 +37,7 @@ use crate::core::wm::{
 use crate::core::{SurfaceKey, MAX_SURFACE_DIM};
 
 const SOCKET_NAME: &str = "adapter.sock";
-const MAX_ADAPTER_LINE_BYTES: usize = 512;
+const MAX_ADAPTER_LINE_BYTES: usize = 1024;
 const MAX_ADAPTER_WRITE_BUF: usize = 8192;
 const MAX_ADAPTER_LINES_PER_SERVICE: usize = 16;
 const BINDING_REPEAT_DELAY_MS: u64 = SEAT_REPEAT_DELAY as u64;
@@ -327,7 +327,7 @@ fn parse_policy_move(raw: &str) -> Option<(i32, i32)> {
 
 fn parse_policy_reply_line(line: &str) -> Option<PolicyReply> {
     let fields: Vec<&str> = line.split_whitespace().collect();
-    if fields.len() != 12 || fields[0] != "policy" {
+    if (fields.len() != 12 && fields.len() != 14) || fields[0] != "policy" {
         return None;
     }
     let token = parse_positive(fields[1])?;
@@ -396,6 +396,32 @@ fn parse_policy_reply_line(line: &str) -> Option<PolicyReply> {
     if unsupported > 4096 {
         return None;
     }
+    let opacity = if fields.len() == 14 {
+        match (fields[12], fields[13]) {
+            ("-", "-") => None,
+            (active_raw, inactive_raw) => {
+                if active_raw.is_empty()
+                    || active_raw.len() > 4
+                    || !active_raw.bytes().all(|b| b.is_ascii_digit())
+                    || inactive_raw.is_empty()
+                    || inactive_raw.len() > 4
+                    || !inactive_raw.bytes().all(|b| b.is_ascii_digit())
+                {
+                    return None;
+                }
+                let active: u16 = active_raw.parse().ok()?;
+                let inactive: u16 = inactive_raw.parse().ok()?;
+                if active > crate::core::wm::MAX_WINDOW_OPACITY_MILLI
+                    || inactive > crate::core::wm::MAX_WINDOW_OPACITY_MILLI
+                {
+                    return None;
+                }
+                Some((active, inactive))
+            }
+        }
+    } else {
+        None
+    };
     Some(PolicyReply {
         token,
         generation,
@@ -408,6 +434,7 @@ fn parse_policy_reply_line(line: &str) -> Option<PolicyReply> {
             fullscreen,
             border_size,
             no_initial_focus,
+            opacity,
         },
         unsupported,
     })
@@ -466,6 +493,8 @@ pub(super) struct AdapterBridge {
     rule_count: usize,
     policy_requests: u64,
     policy_ok: u64,
+    policy_eval_requests: u64,
+    policy_eval_ok: u64,
     policy_coalesced: u64,
     policy_malformed: u64,
     policy_stale: u64,
@@ -506,6 +535,8 @@ impl AdapterBridge {
             rule_count: 0,
             policy_requests: 0,
             policy_ok: 0,
+            policy_eval_requests: 0,
+            policy_eval_ok: 0,
             policy_coalesced: 0,
             policy_malformed: 0,
             policy_stale: 0,
@@ -527,6 +558,14 @@ impl AdapterBridge {
 
     pub(super) fn note_policy_ok(&mut self) {
         self.policy_ok = self.policy_ok.saturating_add(1);
+    }
+
+    pub(super) fn note_policy_eval_request(&mut self) {
+        self.policy_eval_requests = self.policy_eval_requests.saturating_add(1);
+    }
+
+    pub(super) fn note_policy_eval_ok(&mut self) {
+        self.policy_eval_ok = self.policy_eval_ok.saturating_add(1);
     }
 
     pub(super) fn note_policy_coalesced(&mut self) {
@@ -564,13 +603,60 @@ impl AdapterBridge {
         class: &str,
         title: &str,
     ) -> bool {
+        self.queue_policy_line(token, generation, workspace, class, title, None)
+    }
+
+    /// Queue a tag-seeded post-map rule re-evaluation request.
+    pub(super) fn queue_policy_eval_request(
+        &mut self,
+        token: u64,
+        generation: u64,
+        workspace: u32,
+        class: &str,
+        title: &str,
+        tags: &[String],
+    ) -> bool {
+        self.queue_policy_line(token, generation, workspace, class, title, Some(tags))
+    }
+
+    fn queue_policy_line(
+        &mut self,
+        token: u64,
+        generation: u64,
+        workspace: u32,
+        class: &str,
+        title: &str,
+        tags: Option<&[String]>,
+    ) -> bool {
         if generation == 0 || workspace == 0 || workspace > MAX_POLICY_WORKSPACE {
             return false;
         }
         let (Some(class_hex), Some(title_hex)) = (hex_text(class, 64), hex_text(title, 128)) else {
             return false;
         };
-        let line = format!("policy? {token} {generation} {workspace} {class_hex} {title_hex}\n");
+        let line = match tags {
+            Some(tags) => {
+                let mut total = 0usize;
+                for tag in tags {
+                    if !valid_window_tag(tag) {
+                        return false;
+                    }
+                    total = total.saturating_add(tag.len());
+                }
+                if tags.len() > MAX_WINDOW_TAGS || total > MAX_TOTAL_TAG_BYTES {
+                    return false;
+                }
+                let Some(tags_hex) = hex_text(&tags.join(","), MAX_TOTAL_TAG_BYTES) else {
+                    return false;
+                };
+                format!(
+                    "policy? {token} {generation} {workspace} {class_hex} {title_hex} {tags_hex}\n"
+                )
+            }
+            None => {
+                format!("policy? {token} {generation} {workspace} {class_hex} {title_hex}\n")
+            }
+        };
         if line.len() > MAX_ADAPTER_LINE_BYTES {
             return false;
         }
@@ -1211,6 +1297,12 @@ impl AdapterBridge {
         let _ = writeln!(out, "adapter_rules={}", self.rule_count);
         let _ = writeln!(out, "adapter_policy_requests={}", self.policy_requests);
         let _ = writeln!(out, "adapter_policy_ok={}", self.policy_ok);
+        let _ = writeln!(
+            out,
+            "adapter_policy_eval_requests={}",
+            self.policy_eval_requests
+        );
+        let _ = writeln!(out, "adapter_policy_eval_ok={}", self.policy_eval_ok);
         let _ = writeln!(out, "adapter_policy_coalesced={}", self.policy_coalesced);
         let _ = writeln!(out, "adapter_policy_malformed={}", self.policy_malformed);
         let _ = writeln!(out, "adapter_policy_stale={}", self.policy_stale);

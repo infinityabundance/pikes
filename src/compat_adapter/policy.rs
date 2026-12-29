@@ -6,8 +6,8 @@
 #![allow(dead_code)]
 
 use crate::protocol::{
-    valid_rule_tag, PolicyMode, PolicyResult, RuleProps, WindowRule, MAX_RULE_TAGS,
-    MAX_RULE_TAG_TOTAL_BYTES,
+    valid_rule_tag, PolicyMode, PolicyResult, RuleProps, WindowRule, MAX_OPACITY_MILLI,
+    MAX_RULE_TAGS, MAX_RULE_TAG_TOTAL_BYTES,
 };
 use crate::rule_match;
 
@@ -105,7 +105,34 @@ fn apply_tag(tags: &mut Vec<String>, spec: &str, unsupported: &mut u32) -> bool 
 /// accumulate in rule order; placement/mode/border properties follow rule
 /// order (last matching rule wins per property). `tile = true` forces tiled.
 pub fn evaluate(rules: &[CompiledRule], class: &str, title: &str) -> PolicyResult {
+    evaluate_with_tags(rules, class, title, &[])
+}
+
+/// Evaluate ordered rules seeded with existing dynamic authority tags
+/// (post-map rule re-evaluation after tag changes). Seed tags participate in
+/// `match.tag` and are retained; rule-applied tags accumulate as usual.
+pub fn evaluate_with_tags(
+    rules: &[CompiledRule],
+    class: &str,
+    title: &str,
+    initial_tags: &[String],
+) -> PolicyResult {
     let mut result = PolicyResult::default();
+    for tag in initial_tags {
+        if !valid_rule_tag(tag)
+            || result.tags.iter().any(|existing| existing == tag)
+            || result.tags.len() >= MAX_RULE_TAGS
+            || tag_total_bytes(&result.tags).saturating_add(tag.len()) > MAX_RULE_TAG_TOTAL_BYTES
+        {
+            continue;
+        }
+        result.tags.push(tag.clone());
+    }
+    let mut base_active: Option<u16> = None;
+    let mut base_inactive: Option<u16> = None;
+    let mut override_active: Option<u16> = None;
+    let mut override_inactive: Option<u16> = None;
+    let mut any_opacity = false;
     for rule in rules {
         if let Some(matcher) = &rule.class {
             if !matcher.is_full_match(class).unwrap_or(false) {
@@ -163,7 +190,32 @@ pub fn evaluate(rules: &[CompiledRule], class: &str, title: &str) -> PolicyResul
         if let Some(no_focus) = props.no_initial_focus {
             result.no_initial_focus = no_focus;
         }
+        if let Some(opacity) = props.opacity {
+            any_opacity = true;
+            if opacity.active_milli <= MAX_OPACITY_MILLI {
+                if opacity.active_override {
+                    override_active = Some(opacity.active_milli);
+                } else {
+                    base_active = Some(opacity.active_milli);
+                }
+            }
+            if opacity.inactive_milli <= MAX_OPACITY_MILLI {
+                if opacity.inactive_override {
+                    override_inactive = Some(opacity.inactive_milli);
+                } else {
+                    base_inactive = Some(opacity.inactive_milli);
+                }
+            }
+        }
         result.unsupported = result.unsupported.saturating_add(props.unsupported);
+    }
+    if any_opacity {
+        result.opacity = Some((
+            override_active.or(base_active).unwrap_or(MAX_OPACITY_MILLI),
+            override_inactive
+                .or(base_inactive)
+                .unwrap_or(MAX_OPACITY_MILLI),
+        ));
     }
     result
 }

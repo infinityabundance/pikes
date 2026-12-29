@@ -148,6 +148,9 @@ pub const MAX_WINDOW_BORDER: u32 = 20;
 /// Bounded absolute floating geometry input limits (matching adapter/state).
 pub const MAX_FLOAT_DIMENSION: u32 = 16384;
 pub const MAX_FLOAT_COORD: i32 = 16384;
+/// Bounded per-window opacity in thousandths (`0..=1000`; 985 = 0.985).
+pub const MAX_WINDOW_OPACITY_MILLI: u16 = 1000;
+pub const DEFAULT_WINDOW_OPACITY_MILLI: u16 = 1000;
 
 /// Validated authority-owned pre-map placement policy for one new toplevel.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -160,6 +163,8 @@ pub struct WindowPolicy {
     pub fullscreen: FullscreenMode,
     pub border_size: Option<u32>,
     pub no_initial_focus: bool,
+    /// Optional rule opacity `(active, inactive)` in thousandths.
+    pub opacity: Option<(u16, u16)>,
 }
 
 /// Closed tag-name validation shared by authority acceptance and snapshots.
@@ -684,6 +689,10 @@ pub enum WmCommand {
         add: bool,
         tag: String,
     },
+    SetWindowOpaque {
+        window: Option<SurfaceKey>,
+        opaque: Option<bool>,
+    },
     GroupToggle,
     GroupNext,
     GroupPrev,
@@ -815,6 +824,9 @@ struct WindowMeta {
     float_move: Option<(i32, i32)>,
     float_center: bool,
     border_size: Option<u32>,
+    opacity_active_milli: u16,
+    opacity_inactive_milli: u16,
+    opaque: bool,
 }
 
 impl WindowMeta {
@@ -829,6 +841,9 @@ impl WindowMeta {
             float_move: None,
             float_center: false,
             border_size: None,
+            opacity_active_milli: DEFAULT_WINDOW_OPACITY_MILLI,
+            opacity_inactive_milli: DEFAULT_WINDOW_OPACITY_MILLI,
+            opaque: false,
         }
     }
 }
@@ -1112,6 +1127,117 @@ impl Wm {
             .get(&surface)
             .map(|meta| meta.tags.as_slice())
             .unwrap_or(&[])
+    }
+
+    /// Authority-owned per-window opaque override (default false).
+    pub fn window_opaque(&self, surface: SurfaceKey) -> bool {
+        self.windows.get(&surface).is_some_and(|meta| meta.opaque)
+    }
+
+    /// Rule-derived active/inactive opacity in thousandths before the opaque
+    /// override is applied.
+    pub fn window_rule_opacity(&self, surface: SurfaceKey) -> (u16, u16) {
+        self.windows
+            .get(&surface)
+            .map(|meta| (meta.opacity_active_milli, meta.opacity_inactive_milli))
+            .unwrap_or((DEFAULT_WINDOW_OPACITY_MILLI, DEFAULT_WINDOW_OPACITY_MILLI))
+    }
+
+    /// Effective `(active, inactive)` opacity in thousandths: opaque forces
+    /// `1000/1000`, otherwise the rule-derived values (default `1000/1000`).
+    pub fn window_effective_opacity(&self, surface: SurfaceKey) -> (u16, u16) {
+        let Some(meta) = self.windows.get(&surface) else {
+            return (DEFAULT_WINDOW_OPACITY_MILLI, DEFAULT_WINDOW_OPACITY_MILLI);
+        };
+        if meta.opaque {
+            (MAX_WINDOW_OPACITY_MILLI, MAX_WINDOW_OPACITY_MILLI)
+        } else {
+            (meta.opacity_active_milli, meta.opacity_inactive_milli)
+        }
+    }
+
+    /// Effective scene opacity for one window given whether it currently owns
+    /// actual ordinary focus (D188).
+    pub fn window_opacity_for_focus(&self, surface: SurfaceKey, active: bool) -> u16 {
+        let (active_milli, inactive_milli) = self.window_effective_opacity(surface);
+        if active {
+            active_milli
+        } else {
+            inactive_milli
+        }
+    }
+
+    /// Apply bounded rule re-evaluation results (tags/opacity only) to an
+    /// existing window: dynamic tags (without trailing `*`) are preserved,
+    /// rule-applied tags are recomputed from `tags`, and opacity replaces the
+    /// rule-derived pair (`None` resets to 1000/1000). Returns whether anything
+    /// changed. Bounded: rejects overflow instead of truncating.
+    pub fn apply_window_rule_eval(
+        &mut self,
+        surface: SurfaceKey,
+        tags: &[String],
+        opacity: Option<(u16, u16)>,
+    ) -> bool {
+        let Some(meta) = self.windows.get(&surface) else {
+            return false;
+        };
+        let (active_milli, inactive_milli) =
+            opacity.unwrap_or((DEFAULT_WINDOW_OPACITY_MILLI, DEFAULT_WINDOW_OPACITY_MILLI));
+        if active_milli > MAX_WINDOW_OPACITY_MILLI || inactive_milli > MAX_WINDOW_OPACITY_MILLI {
+            return false;
+        }
+        if tags.iter().any(|tag| !valid_window_tag(tag)) {
+            return false;
+        }
+        // Preserve existing tag order: dynamic tags (no trailing `*`) always
+        // stay; rule-applied tags stay only while the new rule result still
+        // produces them. New rule tags append after existing tags.
+        let mut next_tags: Vec<String> = Vec::new();
+        let mut total = 0usize;
+        for tag in &meta.tags {
+            let keep = !tag.ends_with('*') || tags.iter().any(|next| next == tag);
+            if keep && !next_tags.contains(tag) {
+                total = total.saturating_add(tag.len());
+                next_tags.push(tag.clone());
+            }
+        }
+        for tag in tags {
+            if !tag.ends_with('*') || next_tags.contains(tag) {
+                continue;
+            }
+            total = total.saturating_add(tag.len());
+            next_tags.push(tag.clone());
+        }
+        if next_tags.len() > MAX_WINDOW_TAGS || total > MAX_TOTAL_TAG_BYTES {
+            return false;
+        }
+        let Some(meta) = self.windows.get_mut(&surface) else {
+            return false;
+        };
+        let changed = meta.tags != next_tags
+            || meta.opacity_active_milli != active_milli
+            || meta.opacity_inactive_milli != inactive_milli;
+        meta.tags = next_tags;
+        meta.opacity_active_milli = active_milli;
+        meta.opacity_inactive_milli = inactive_milli;
+        changed
+    }
+
+    fn set_window_opaque_in(&mut self, window: Option<SurfaceKey>, opaque: Option<bool>) -> bool {
+        let Some(surface) = self.resolve_target(window) else {
+            return false;
+        };
+        let Some(meta) = self.windows.get(&surface) else {
+            return false;
+        };
+        let desired = opaque.unwrap_or(!meta.opaque);
+        if desired == meta.opaque {
+            return false;
+        }
+        if let Some(meta) = self.windows.get_mut(&surface) {
+            meta.opaque = desired;
+        }
+        true
     }
 
     /// Validate a closed tag add/remove against D196 bounds without mutating.
@@ -2193,6 +2319,10 @@ impl Wm {
             ws.focused = Some(surface);
         }
         let tags = policy.tags.clone();
+        let (opacity_active_milli, opacity_inactive_milli) = policy
+            .opacity
+            .filter(|(a, b)| *a <= MAX_WINDOW_OPACITY_MILLI && *b <= MAX_WINDOW_OPACITY_MILLI)
+            .unwrap_or((DEFAULT_WINDOW_OPACITY_MILLI, DEFAULT_WINDOW_OPACITY_MILLI));
         self.windows.insert(
             surface,
             WindowMeta {
@@ -2205,6 +2335,9 @@ impl Wm {
                 float_move: policy.move_to,
                 float_center: policy.center,
                 border_size: policy.border_size,
+                opacity_active_milli,
+                opacity_inactive_milli,
+                opaque: false,
             },
         );
         self.note_layout_intent();
@@ -3243,6 +3376,9 @@ impl Wm {
             WmCommand::AlterZorder { window, top } => outcome(self.alter_zorder_in(window, top)),
             WmCommand::TagWindow { window, add, tag } => {
                 outcome(self.tag_window_in(window, add, &tag))
+            }
+            WmCommand::SetWindowOpaque { window, opaque } => {
+                outcome(self.set_window_opaque_in(window, opaque))
             }
             WmCommand::GroupToggle => outcome(self.toggle_group_in(area)),
             WmCommand::GroupNext => outcome(self.group_step_in(false)),
@@ -5967,5 +6103,80 @@ mod tests {
         assert!(!wm.is_floating(key(1)));
         assert!(wm.apply_command(WmCommand::SwitchWorkspace(1)).changed());
         assert!(!wm.is_visible(key(1)));
+    }
+
+    #[test]
+    fn window_opacity_rules_opaque_toggle_and_rule_reeval_are_bounded() {
+        let output = TileRect::new(0, 0, OUTPUT_WIDTH, OUTPUT_HEIGHT);
+        let key = key(1);
+        let mut wm = Wm::new();
+        let policy = WindowPolicy {
+            tags: vec!["terminal*".to_string(), "transparent-window*".to_string()],
+            opacity: Some((985, 960)),
+            ..WindowPolicy::default()
+        };
+        assert!(wm.map_window_with_policy_in(key, output, output, &policy));
+        assert_eq!(wm.window_rule_opacity(key), (985, 960));
+        assert_eq!(wm.window_effective_opacity(key), (985, 960));
+        assert_eq!(wm.window_opacity_for_focus(key, true), 985);
+        assert_eq!(wm.window_opacity_for_focus(key, false), 960);
+        assert!(!wm.window_opaque(key));
+
+        assert!(wm
+            .apply_command(WmCommand::SetWindowOpaque {
+                window: Some(key),
+                opaque: Some(true),
+            })
+            .changed());
+        assert!(wm.window_opaque(key));
+        assert_eq!(wm.window_effective_opacity(key), (1000, 1000));
+        assert_eq!(wm.window_rule_opacity(key), (985, 960));
+        assert!(!wm
+            .apply_command(WmCommand::SetWindowOpaque {
+                window: Some(key),
+                opaque: Some(true),
+            })
+            .changed());
+        assert!(wm
+            .apply_command(WmCommand::SetWindowOpaque {
+                window: Some(key),
+                opaque: None,
+            })
+            .changed());
+        assert!(!wm.window_opaque(key));
+        assert_eq!(wm.window_effective_opacity(key), (985, 960));
+
+        // Rule re-evaluation preserves dynamic tags, recomputes rule tags and
+        // opacity, and rejects overflow instead of truncating.
+        assert!(wm
+            .apply_command(WmCommand::TagWindow {
+                window: Some(key),
+                add: true,
+                tag: "transparent".to_string(),
+            })
+            .changed());
+        assert!(wm.apply_window_rule_eval(
+            key,
+            &[
+                "transparent".to_string(),
+                "terminal*".to_string(),
+                "transparent-window*".to_string(),
+            ],
+            Some((1000, 1000))
+        ));
+        assert_eq!(
+            wm.window_tags(key),
+            &[
+                "terminal*".to_string(),
+                "transparent-window*".to_string(),
+                "transparent".to_string()
+            ]
+        );
+        assert_eq!(wm.window_rule_opacity(key), (1000, 1000));
+        assert!(!wm.apply_window_rule_eval(key, &["transparent".to_string()], Some((1001, 1000))));
+        assert!(!wm.apply_window_rule_eval(key, &["x".repeat(33)], None));
+        let too_many: Vec<String> = (0..9).map(|i| format!("tag{i}*")).collect();
+        assert!(!wm.apply_window_rule_eval(key, &too_many, None));
+        assert_eq!(wm.window_tags(key).len(), 3);
     }
 }

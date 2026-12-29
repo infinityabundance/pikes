@@ -1584,7 +1584,8 @@ impl Adapter {
                 return;
             }
         };
-        let result = policy::evaluate(&self.rules, &request.class, &request.title);
+        let result =
+            policy::evaluate_with_tags(&self.rules, &request.class, &request.title, &request.tags);
         let response = match encode_policy_result(request.token, request.generation, &result) {
             Ok(response) => response,
             Err(_) => {

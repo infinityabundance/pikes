@@ -48,6 +48,10 @@ pub struct WindowEntry {
     pub fullscreen: bool,
     pub pinned: bool,
     pub tags: Vec<String>,
+    /// Effective `(active, inactive)` opacity in thousandths (`0..=1000`).
+    pub opacity_active_milli: u16,
+    pub opacity_inactive_milli: u16,
+    pub opaque: bool,
 }
 
 pub fn valid_window_tag(tag: &str) -> bool {
@@ -272,6 +276,9 @@ pub fn diff_state_events(previous: &Snapshot, next: &Snapshot) -> Vec<StateEvent
             if old.floating != window.floating
                 || old.pinned != window.pinned
                 || old.tags != window.tags
+                || old.opacity_active_milli != window.opacity_active_milli
+                || old.opacity_inactive_milli != window.opacity_inactive_milli
+                || old.opaque != window.opaque
             {
                 events.push(event(EventKind::WindowUpdateRules, Some(*id), None, true));
             }
@@ -619,6 +626,9 @@ pub fn parse_state_response(response: &str) -> Result<Snapshot, String> {
                     fullscreen: false,
                     pinned: false,
                     tags: Vec::new(),
+                    opacity_active_milli: 1000,
+                    opacity_inactive_milli: 1000,
+                    opaque: false,
                 });
                 pending_meta = Some((fields[0].to_string(), windows.len() - 1));
             }
@@ -690,6 +700,23 @@ pub fn parse_state_response(response: &str) -> Result<Snapshot, String> {
                     .find(|window| window.key == key)
                     .ok_or_else(|| "window_pin unknown window".to_string())?;
                 window.pinned = pinned;
+            }
+            "window_opacity" => {
+                let fields: Vec<&str> = value.split(',').collect();
+                if fields.len() != 4 {
+                    return Err("malformed window_opacity".to_string());
+                }
+                let key = validate_key(fields[0])?;
+                let active = parse_u32_digits(fields[1], 1000, "window opacity")? as u16;
+                let inactive = parse_u32_digits(fields[2], 1000, "window opacity")? as u16;
+                let opaque = parse_bool01(fields[3], "window opaque")?;
+                let window = windows
+                    .iter_mut()
+                    .find(|window| window.key == key)
+                    .ok_or_else(|| "window_opacity unknown window".to_string())?;
+                window.opacity_active_milli = active;
+                window.opacity_inactive_milli = inactive;
+                window.opaque = opaque;
             }
             "windows_total" => {
                 windows_total = Some(parse_u32_digits(

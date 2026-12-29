@@ -23,12 +23,12 @@ use crate::core::{
 };
 
 pub const IPC_MAGIC: u32 = 0x5049_4B53; // "PIKS" little endian
-pub const IPC_VERSION: u16 = 8;
+pub const IPC_VERSION: u16 = 9;
 pub const IPC_HEADER_LEN: usize = 64;
-const LAYER_RECORD_LEN: usize = 100;
-const ARENA_LAYER_RECORD_LEN: usize = 116;
-const PRESENT_PAYLOAD_LEN: usize = 76;
-const PRESENT_ARENA_PAYLOAD_LEN: usize = 92;
+const LAYER_RECORD_LEN: usize = 104;
+const ARENA_LAYER_RECORD_LEN: usize = 120;
+const PRESENT_PAYLOAD_LEN: usize = 80;
+const PRESENT_ARENA_PAYLOAD_LEN: usize = 96;
 const PRESENTED_PAYLOAD_LEN: usize = 16;
 const MAX_ERROR_TEXT: usize = 512;
 
@@ -79,6 +79,8 @@ pub struct LayerMeta {
     pub clip: ClipRect,
     /// Per-layer black overlay alpha (`0` normal, `153` = 0.6 dim).
     pub dim: u8,
+    /// Per-layer opacity in thousandths (`0..=1000`; default `1000`).
+    pub opacity: u16,
 }
 
 /// Presentation-path work counters reported with `Presented`. They are
@@ -434,6 +436,9 @@ fn validate_layer_meta(meta: &LayerMeta) -> Result<(), IpcError> {
     {
         return Err(IpcError::Protocol("invalid layer source/clip"));
     }
+    if meta.opacity > crate::core::wm::MAX_WINDOW_OPACITY_MILLI {
+        return Err(IpcError::Protocol("invalid opacity"));
+    }
     Ok(())
 }
 
@@ -481,6 +486,7 @@ fn encode_layer_meta(out: &mut Vec<u8>, meta: &LayerMeta) {
     put_u32(out, meta.clip.width);
     put_u32(out, meta.clip.height);
     put_u32(out, u32::from(meta.dim));
+    put_u32(out, u32::from(meta.opacity));
 }
 
 fn decode_border(cur: &mut Cursor<'_>) -> Result<BorderStyle, IpcError> {
@@ -513,6 +519,7 @@ fn decode_layer_meta(cur: &mut Cursor<'_>) -> Result<LayerMeta, IpcError> {
         height: cur.u32()?,
     };
     let dim = u8::try_from(cur.u32()?).map_err(|_| IpcError::Protocol("invalid dim"))?;
+    let opacity = u16::try_from(cur.u32()?).map_err(|_| IpcError::Protocol("invalid opacity"))?;
     let format =
         PixelFormat::from_wl(format_raw).ok_or(IpcError::Protocol("unsupported pixel format"))?;
     let meta = LayerMeta {
@@ -535,6 +542,7 @@ fn decode_layer_meta(cur: &mut Cursor<'_>) -> Result<LayerMeta, IpcError> {
         src_y,
         clip,
         dim,
+        opacity,
     };
     validate_layer_meta(&meta)?;
     Ok(meta)
@@ -587,6 +595,7 @@ pub fn encode_message_into(msg: &Message, out: &mut Vec<u8>) -> Result<(), IpcEr
             put_u32(out, layer.clip.width);
             put_u32(out, layer.clip.height);
             put_u32(out, u32::from(layer.dim));
+            put_u32(out, u32::from(layer.opacity));
             (
                 KIND_PRESENT,
                 *epoch,
@@ -761,6 +770,7 @@ pub fn encode_message_into(msg: &Message, out: &mut Vec<u8>) -> Result<(), IpcEr
             put_u32(out, layer.clip.width);
             put_u32(out, layer.clip.height);
             put_u32(out, u32::from(layer.dim));
+            put_u32(out, u32::from(layer.opacity));
             put_u64(out, *offset);
             put_u64(out, *len);
             (
@@ -929,6 +939,8 @@ pub fn decode_message(
             };
             let dim =
                 u8::try_from(payload.u32()?).map_err(|_| IpcError::Protocol("invalid dim"))?;
+            let opacity =
+                u16::try_from(payload.u32()?).map_err(|_| IpcError::Protocol("invalid opacity"))?;
             let format = PixelFormat::from_wl(format_raw)
                 .ok_or(IpcError::Protocol("unsupported pixel format"))?;
             let layer = LayerMeta {
@@ -951,6 +963,7 @@ pub fn decode_message(
                 src_y,
                 clip,
                 dim,
+                opacity,
             };
             validate_layer_meta(&layer)?;
             Message::Present { epoch, seq, layer }
@@ -1060,6 +1073,8 @@ pub fn decode_message(
             };
             let dim =
                 u8::try_from(payload.u32()?).map_err(|_| IpcError::Protocol("invalid dim"))?;
+            let opacity =
+                u16::try_from(payload.u32()?).map_err(|_| IpcError::Protocol("invalid opacity"))?;
             let offset = payload.u64()?;
             let len = payload.u64()?;
             let format = PixelFormat::from_wl(format_raw)
@@ -1084,6 +1099,7 @@ pub fn decode_message(
                 src_y,
                 clip,
                 dim,
+                opacity,
             };
             validate_arena_slice(&layer, offset, len)?;
             Message::PresentArena {
@@ -1408,6 +1424,7 @@ mod tests {
             src_y: 0,
             clip: ClipRect::NONE,
             dim: 0,
+            opacity: 1000,
         }
     }
 
@@ -1591,7 +1608,7 @@ mod tests {
 
         // Decoding rejects a corrupted unaligned offset.
         let mut corrupt = encode_message(&present).unwrap();
-        let offset_at = IPC_HEADER_LEN + PRESENT_PAYLOAD_LEN;
+        let offset_at = IPC_HEADER_LEN + PRESENT_ARENA_PAYLOAD_LEN - 16;
         corrupt[offset_at..offset_at + 8].copy_from_slice(&1u64.to_le_bytes());
         assert!(matches!(
             decode_message(&corrupt, vec![]),

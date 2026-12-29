@@ -1064,7 +1064,15 @@ impl InputState {
         &self,
         toplevel_focus: Option<SurfaceKey>,
     ) -> Option<SurfaceKey> {
-        if self.lock_active {
+        self.effective_keyboard_focus_with_lock(toplevel_focus, self.lock_active)
+    }
+
+    fn effective_keyboard_focus_with_lock(
+        &self,
+        toplevel_focus: Option<SurfaceKey>,
+        lock_active: bool,
+    ) -> Option<SurfaceKey> {
+        if lock_active {
             return self.lock_surfaces.first().map(|lock| lock.surface);
         }
         if self.focus_grab_whitelist.is_some() {
@@ -1096,6 +1104,14 @@ impl InputState {
     /// that same window).
     pub fn focused_window_for(&self, window: Option<SurfaceKey>) -> Option<SurfaceKey> {
         self.effective_keyboard_focus_with(window)
+            .filter(|focus| Some(*focus) == window)
+    }
+
+    /// Post-unlock ordinary focus preview used while building the restored
+    /// UnlockScene: layer/popup/grab precedence applies but lock routing is
+    /// ignored (the lock input state is released in the same transition).
+    pub fn focused_window_unlocked_for(&self, window: Option<SurfaceKey>) -> Option<SurfaceKey> {
+        self.effective_keyboard_focus_with_lock(window, false)
             .filter(|focus| Some(*focus) == window)
     }
 

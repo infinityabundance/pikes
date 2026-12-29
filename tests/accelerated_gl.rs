@@ -206,6 +206,7 @@ fn gl_worker_real_client_pixel_oracle_and_two_processes() {
             src_y: 0,
             clip: pikes::core::ClipRect::NONE,
             dim: 0,
+            opacity: 1000,
         };
         let mut reference = vec![0u8; (OUTPUT_WIDTH * OUTPUT_HEIGHT * 4) as usize];
         assert!(compose_views_into(
@@ -1143,6 +1144,7 @@ fn gl_border_ring_and_content_match_software_composition() {
             src_y: 0,
             clip: pikes::core::ClipRect::NONE,
             dim: 0,
+            opacity: 1000,
         },
         LayerMeta {
             surface: SurfaceKey {
@@ -1167,6 +1169,7 @@ fn gl_border_ring_and_content_match_software_composition() {
             src_y: 0,
             clip: pikes::core::ClipRect::NONE,
             dim: 0,
+            opacity: 1000,
         },
     ];
     let pixels: Vec<Vec<u8>> = vec![fixture_pixels(3, 141, 216), fixture_pixels(9, 80, 60)];
@@ -1272,6 +1275,7 @@ fn gl_monolithic_control_and_split_worker_timing() {
         src_y: 0,
         clip: pikes::core::ClipRect::NONE,
         dim: 0,
+        opacity: 1000,
     };
     let mut pixels = Vec::new();
     let mut frame_buf = Vec::new();

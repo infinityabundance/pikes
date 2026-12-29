@@ -14889,3 +14889,102 @@ no host devices, no Python). Artifacts are fresh under `lab/artifacts/`.
   authority, layers/menus/visual effects, diagnose schema change
   (`field_count=76`), differential/physical/full certification remain
   unverified.
+
+## D201 — Per-window opacity rules, opaque override and stock transparency toggle
+
+- **Pinned consumer evidence.** Pinned Omarchy v4.6.3
+  `default/hypr/helpers.lua:412-414` (`o.transparent_window(match, opacity)` ->
+  `o.window(match, { opacity = opacity or "0.985 0.96", tag =
+  "+transparent-window" })`), `default/hypr/windows.lua:22-26` (terminal/
+  privileged-class/transparent matches), `default/hypr/toggles/window-opaque.
+  lua` (`o.window({ tag = "transparent-window" }, { opacity = "1 1" })`),
+  `default/hypr/toggles/window-glassy.lua:9` (`"0.75 0.75"` plus blur/glass),
+  `default/hypr/workspace-modes.lua:620` (`"1.0 override 1.0 override"`) and
+  `bin/omarchy-hyprland-window-transparency-toggle` (`activewindow -j`,
+  `getprop address:... opacity|opacity_inactive`, tag `+transparent` and
+  `set_prop opaque false` at `1/1`, otherwise `set_prop opaque toggle`).
+  Pinned base install: **74 rule records, rule_unsupported total=47**
+  (opacity no longer counted unsupported; D196 was 51); adding pinned
+  `window-opaque` gives **75 rules, total=47**.
+- **Implemented semantics.** Authority `src/core/wm.rs` adds bounded
+  per-window active/inactive opacity in thousandths (`0..=1000`, default
+  1000/1000), independent `opaque` override forcing effective 1000/1000 while
+  preserving the rule pair, closed `SetWindowOpaque` (`true|false|toggle`),
+  `apply_window_rule_eval` preserving existing tag order/dynamic tags,
+  recomputing rule-applied tags and opacity, and rejecting overflow. `Layer`
+  gains validated `opacity`; session scene build chooses active/inactive from
+  actual ordinary focus (D188, lock/control-lock inactive, post-unlock
+  preview), stamps roots/scene layers, and exposes `omarchy-set-window-opaque`
+  and `window_opacity=KEY,active,inactive,opaque` (`window_meta` unchanged).
+  Tag changes trigger at most 4 bounded `policy? ... tags` re-evaluations with
+  token/generation/unlocked/window checks, no request while a target
+  transaction is pending, and fallback counters; malformed/oversized replies
+  change nothing. IPC bumps to **v9** (layer record 100->104, arena 116->120,
+  present 76->80, arena 92->96; opacity >1000 rejected on decode). Software
+  renderer blends XRGB opacity over dim/border composition and premultiplied
+  ARGB opacity exactly (`round((src*dim*m + dst*(1000-m))/1000)`), excludes
+  non-1000 XRGB from opaque occlusion, and damage recomposition equals the
+  full frame; worker/GL/in-process reuse equality includes opacity and dim,
+  and GL applies opacity alpha without opaque occlusion. Adapter `protocol.rs`
+  parses exact opacity forms (`0.985 0.96`, `1 1`, `0.75 0.75`,
+  `1.0 override 1.0 override`), optional override precedence, 17-field rules
+  (old 16 accepted), optional 7-field `policy?` tags and 14-field results
+  (old 12 accepted); `policy.rs` seeds dynamic tags for `match.tag`; Lua shim
+  validates/normalizes and emits the 17th field while malformed values count
+  `opacity` unsupported; `hypr_ipc.rs`/`hyprctl.rs`/`pikes-compat-hypr.rs`
+  add closed `getprop address:<hex> opacity|opacity_inactive` with exact
+  `1`/`0`/trimmed-decimal output and `set_prop opaque true|false|toggle`
+  mapped to `omarchy-set-window-opaque`; `state.rs` parses `window_opacity`
+  and emits `window.update_rules` on opacity/opaque/tag changes. No diagnose
+  schema change (`field_count=76`).
+- **Real-app/custom evidence.** `working-day-court-1798582997`/`-1798583024`
+  PASS **27 PASS / 10 SKIP / 6 BLOCKED / 0 FAIL across 43**; new
+  `window_transparency_toggle` PASS: pinned `rules=74`/`75`,
+  `rule_unsupported_total=47`/`47` with no opacity unsupported;
+  `getprop_initial=0.985,0.96`, `getprop_opaque=1,1`,
+  `getprop_restored=0.985,0.96`; `active_opacity=985`, `inactive_opacity=960`,
+  opaque pixel equal source, tag rule re-evaluation, GTK default `1000,1000`
+  -> `985,960`, toggle cycles, pin inactive cycle, special dim+opacity exact,
+  group active-member/roundtrip exact frames, window-opaque rule `1,1` with
+  undimmed pixel and script no-op, worker-SIGKILL preserved/pid changed,
+  exact frame, exact opaque lock frame, locked script no-op/locked dispatch
+  refusal and exact unlock frame restore. `compat_lua_adapter` adds real-SHM
+  `authority_window_opacity_rules_tag_reeval_opaque_pixels_and_recovery`
+  (`500/250` active/inactive pixels, tag eval `985/960`, malformed eval
+  fallback, opaque toggle, worker SIGKILL, lock/unlock restore) and bounded
+  parse/override/tag-seed tests; `hypr_ipc_adapter` adds real shim/SHM
+  getprop/set_prop/lock/closed-rejection test; `omarchy_commands` adds
+  bounded control tests; GTK fixture caret blink disabled for deterministic
+  exact frame comparisons.
+- **Validation (sequential inside 16 GiB lab, all oom_kill=0).**
+  `doctor-1798582048` PASS `memory.max=17179869184`, swap 0, 2 CPUs, 256
+  PIDs; `fmt-fix-1798582847`/`fmt-1798582851`/`clippy-1798582855` PASS;
+  `lua-adapter-court-1798582580` PASS 2/0 (peak 275,836,928 B);
+  `usability-court-1798582592`/`-1798582602` PASS (peaks 387,035,136 /
+  345,317,376 B); `working-day-court-1798582997`/`-1798583024` PASS
+  **27/10/6/0 across 43** (peaks 355,524,608 / 350,371,840 B);
+  `omarchy-court-1798582614` PASS 9/0 (peak 390,995,968 B);
+  `lock-court-1798582711` PASS 4/0 (peak 44,027,904 B);
+  `wm-court-1798582714` PASS 2/0 (peak 242,581,504 B);
+  `capture-court-1798583187` PASS 1/0 (peak 26,923,008 B);
+  `test-1798582877` PASS **665 passed / 0 failed / 51 ignored** (peak
+  441,483,264 B); `budget-1798582927` PASS (peak 966,656,000 B; authority
+  46,129/47,050 SLOC in 49 files, session/mod.rs raw 6,777/6,920, renderer
+  2,032/2,075, nested 1,268/1,300, adapter Rust 8,181/8,350, Lua shim
+  1,797/1,835 lines in the single shim, client presentation 3,165/3,300,
+  deployment 60,775/62,000; authority unstripped 37,340,720/38,100,000 B,
+  stripped 4,382,224/4,470,000 B; deployment stripped 5,883,680/6,010,000 B;
+  Lua adapter 4,416,696/4,510,000 B unstripped and 935,824/1,048,576 B
+  stripped; Hyprland adapter 2,183,440/2,230,000 B unstripped and
+  565,632/580,000 B stripped; ready RSS 4,968/6,144 KiB, idle CPU 0 ns/0 ctx;
+  documented measured ceiling revisions); `footprint-1798582963`
+  `budget_verdict=yes` (peak 88,702,976 B; baseline RSS 5,060/6,144 KiB;
+  deps 64/70/125; `prod_diagnose_bytes=1815`, schema `field_count=76`).
+- **Remaining unverified / SKIP.** Window/layer blur, backdrop-filter,
+  frosted glass and `window-glassy.lua` visual effects are not rendered
+  (`window_blur`/`window_glassy_toggle` SKIP with reasons; only closed
+  opacity including `0.75 0.75` formatting is unit-tested); monitor-relative/
+  pin/idle/rounding/no_shadow/no_anim/titlebar rule semantics, arbitrary Lua/
+  commands/eval in the authority, multi-output, physical GPU/DRM/seat/login,
+  differential Hyprland reference and full certification remain unverified;
+  no diagnose schema change (`field_count=76`).

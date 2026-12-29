@@ -3510,3 +3510,74 @@ D56/D58/D59/D61/D62/D63/D64/D65/D66/D67/D68/D73/D82/D83/D84/D85/D86/D87/D88/D89/
   `test-1798579976` 657/0/51; `budget-1798580079` PASS;
   `footprint-1798580099` `budget_verdict=yes`. See `docs/decisions.md` D200,
   `docs/evidence.md` D200 and `docs/contracts.md` §101.
+
+## D201 measured addition — per-window opacity rules and stock transparency toggle
+
+- **Measured delta (D200 baseline -> D201; `budget-1798582927` PASS,
+  `footprint-1798582963` `budget_verdict=yes`, `doctor-1798582048` PASS,
+  `fmt-fix-1798582847`/`fmt-1798582851`/`clippy-1798582855` PASS,
+  `test-1798582877` 665/0/51):** authority production **45,668 -> 46,129 /
+  47,050 SLOC** (+461; 49 files; `src/core/wm.rs` opacity rules/opaque/
+  re-eval, `src/session/wm.rs` bounded pending rule eval + active/inactive
+  focus truth, `src/session/control.rs`/`status.rs`/`surface.rs`/`mod.rs`
+  and `src/core/input.rs` unlock preview); `src/session/mod.rs` raw
+  **6,748 -> 6,777 / 6,920 lines** (+29); renderer **1,979 -> 2,032 / 2,075
+  SLOC** (+53; `backend/software.rs` XRGB/ARGB opacity/dim/border blending
+  and damage recompose, `backend/gles_worker.rs` opacity alpha/occlusion/
+  reuse equality, `backend/worker.rs` content equality); nested presenter
+  **1,268/1,300** unchanged; adapter Rust **7,747 -> 8,181 / 8,350 SLOC**
+  (+434; `protocol.rs` 2,240, `pikes-compat-lua.rs` 1,979, `hypr_ipc.rs`
+  1,301, `pikes-compat-hypr.rs` 854, `state.rs` 784, `hyprctl.rs` 431,
+  `rule_match.rs` 356, `policy.rs` 202, `ctl.rs` 34); Lua shim **1,768 ->
+  1,797 / 1,835 lines** (+29 in the single `hl_shim.lua` file); client
+  presentation **3,165/3,300** unchanged; deployment **59,827 -> 60,775 /
+  62,000 SLOC** (+948). Authority unstripped **37,183,872 -> 37,340,720 /
+  38,100,000 B** (+156,848 B) and stripped **4,364,672 -> 4,382,224 /
+  4,470,000 B** (+17,552 B); deployment stripped **5,847,760 -> 5,883,680 /
+  6,010,000 B** (+35,920 B); Lua adapter **4,365,272 -> 4,416,696 /
+  4,510,000 B** unstripped (+51,424 B) and **925,488 -> 935,824 /
+  1,048,576 B** stripped (+10,336 B); Hyprland adapter **2,128,440 ->
+  2,183,440 / 2,230,000 B** unstripped (+55,000 B) and **557,600 ->
+  565,632 / 580,000 B** stripped (+8,032 B). Deps 64 normal/70 all/125 lock;
+  ready RSS **4,968/6,144 KiB** (budget, peak 966,656,000 B) and baseline
+  **5,060/6,144 KiB** (footprint, peak 88,702,976 B); idle CPU 0 ns / 0 ctx;
+  `memory.swap.max=0`, `oom_kill=0`; diagnose schema unchanged
+  (`field_count=76`, prod diagnose bytes 1815).
+- **Documented deliberate measured revisions.**
+  `SOURCE_TOTAL_SLOC_BUDGET` 46,600 -> 47,050 (921 headroom ~2.0%),
+  `SOURCE_SESSION_MOD_MAX_RAW_LINES_BUDGET` 6,830 -> 6,920 (143 ~2.1%),
+  `RENDERER_SLOC_BUDGET` 1,980 -> 2,075 (43 ~2.1%),
+  `ADAPTER_RUST_SLOC_BUDGET` 7,920 -> 8,350 (169 ~2.1%),
+  `ADAPTER_LUA_SHIM_LINES_BUDGET` 1,810 -> 1,835 (38 ~2.1%),
+  `DEPLOYMENT_SLOC_BUDGET` 61,100 -> 62,000 (1,225 ~2.0%),
+  `BINARY_UNSTRIPPED_BYTES_BUDGET` 37,300,000 -> 38,100,000 (759,280 B
+  ~2.0%), `BINARY_STRIPPED_BYTES_BUDGET` 4,420,000 -> 4,470,000 (87,776 B
+  ~2.0%), `ADAPTER_BINARY_UNSTRIPPED_BYTES_BUDGET` 4,460,000 -> 4,510,000
+  (93,304 B ~2.1%), `HYPR_ADAPTER_BINARY_UNSTRIPPED_BYTES_BUDGET` 2,170,000
+  -> 2,230,000 (46,560 B ~2.1%), `HYPR_ADAPTER_BINARY_STRIPPED_BYTES_BUDGET`
+  570,000 -> 580,000 (14,368 B ~2.5%),
+  `DEPLOYMENT_STRIPPED_BYTES_BUDGET` 5,980,000 -> 6,010,000 (126,320 B
+  ~2.1%) for required authority-owned opacity/opaque state, bounded tag
+  policy re-evaluation, renderer alpha composition, IPC v9 and closed
+  adapter opacity/getprop/set_prop protocol/I/O. No code was moved out of a
+  measured boundary/excluded, the Lua shim was not split, no Lua file was
+  added, no code was minified/obfuscated, and no diagnose schema changed
+  (`field_count=76`). All other ceilings unchanged and passing.
+- **Rationale and bounds.** Pinned Omarchy window opacity rules, independent
+  opaque override and the stock transparency toggle require per-window
+  active/inactive opacity in the authority, exact focus-truth selection,
+  alpha blending in the replaceable renderer and closed adapter parsing; the
+  authority owns window/tag/opacity state so it survives worker replacement
+  and lock/unlock. Only the closed opacity rule forms and `opaque` set_prop
+  are accepted; blur/glassy effects are not rendered and are explicitly
+  SKIPped.
+- **Fresh validation:** `doctor-1798582048` PASS;
+  `fmt-fix-1798582847`/`fmt-1798582851`/`clippy-1798582855` PASS;
+  `lua-adapter-court-1798582580` PASS 2/0;
+  `usability-court-1798582592`/`-1798582602` PASS;
+  `working-day-court-1798582997`/`-1798583024` PASS 27/10/6/0 across 43;
+  `omarchy-court-1798582614` 9/0; `lock-court-1798582711` 4/0;
+  `wm-court-1798582714` 2/0; `capture-court-1798583187` 1/0;
+  `test-1798582877` 665/0/51; `budget-1798582927` PASS;
+  `footprint-1798582963` `budget_verdict=yes`. See `docs/decisions.md` D201,
+  `docs/evidence.md` D201 and `docs/contracts.md` §102.

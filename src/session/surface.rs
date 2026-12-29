@@ -1114,6 +1114,7 @@ impl SessionState {
         layer.clip = placed.clip;
         let root = hierarchy.root_of(key).unwrap_or(key);
         layer.dim = wm.window_dim(root);
+        layer.opacity = self.wm_layer_opacity(wm, root);
         Some(layer)
     }
 
@@ -1357,6 +1358,7 @@ impl SessionState {
             };
             if let Some(mut layer) = self.layer_layer_for_in(layers, key, base) {
                 layer.dim = dim;
+                layer.opacity = MAX_WINDOW_OPACITY_MILLI;
                 out.push(layer);
                 self.push_popup_tree(hierarchy, key, wm, layers, commits, out);
             }
@@ -1391,11 +1393,13 @@ impl SessionState {
             if self.config.wm_enabled {
                 if let Some(mut layer) = self.wm_layer_for_in(wm, layers, key, base) {
                     layer.dim = wm.window_dim(key);
+                    layer.opacity = self.wm_layer_opacity(wm, key);
                     out.push(layer);
                 }
             } else {
                 let mut layer = base;
                 layer.dim = 0;
+                layer.opacity = MAX_WINDOW_OPACITY_MILLI;
                 out.push(layer);
             }
         };
@@ -2441,6 +2445,7 @@ impl SessionState {
                     src_y: 0,
                     clip: ClipRect::NONE,
                     dim: 0,
+                    opacity: MAX_WINDOW_OPACITY_MILLI,
                 })
             }
             Err(reason) => {

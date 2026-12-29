@@ -37,20 +37,21 @@ use std::time::{Duration, Instant};
 
 #[cfg(feature = "lab-hooks")]
 use common::{
-    expected_solid_scene_with_borders, parse_wm_layout, LockFixtureClient, SessionProc, SolidLayer,
-    WmFixtureClient,
+    expected_solid_scene_with_borders, parse_wm_layout, wait_until, LockFixtureClient, SessionProc,
+    SolidLayer, WmFixtureClient,
 };
 #[cfg(feature = "lab-hooks")]
 use protocol::HELLO_LINE;
 use protocol::{
     decode_callback_target, encode_callback_target, encode_install, encode_policy_request,
-    encode_policy_result, parse_chord, parse_hello_response, parse_install_error,
-    parse_install_response, parse_policy_request, parse_policy_result, parse_runtime_action,
-    parse_runtime_timer, parse_shim_output, translate, AckOutcome, AliasBook, DispatchLookup,
-    NativeAction, PolicyMode, PolicyResult, RawBind, RuleProps, RuntimeAction, ShimEvent,
-    ShimReport, ShimTimer, WindowRule, WireAction, KEYCODE_MOUSE_DOWN, KEYCODE_MOUSE_UP,
-    MAX_BINDINGS, MAX_EVENT_REGISTRATIONS, MAX_SHIM_OUTPUT_BYTES, MOD_CONTROL, MOD_SHIFT,
-    OPTION_LOCKED, OPTION_NON_CONSUMING, OPTION_REPEATING,
+    encode_policy_request_with_tags, encode_policy_result, parse_chord, parse_hello_response,
+    parse_install_error, parse_install_response, parse_policy_request, parse_policy_result,
+    parse_rule_opacity, parse_runtime_action, parse_runtime_timer, parse_shim_output, translate,
+    AckOutcome, AliasBook, DispatchLookup, NativeAction, PolicyMode, PolicyResult, RawBind,
+    RuleOpacity, RuleProps, RuntimeAction, ShimEvent, ShimReport, ShimTimer, WindowRule,
+    WireAction, KEYCODE_MOUSE_DOWN, KEYCODE_MOUSE_UP, MAX_BINDINGS, MAX_EVENT_REGISTRATIONS,
+    MAX_SHIM_OUTPUT_BYTES, MOD_CONTROL, MOD_SHIFT, OPTION_LOCKED, OPTION_NON_CONSUMING,
+    OPTION_REPEATING,
 };
 #[cfg(feature = "lab-hooks")]
 use rustix::process::Signal;
@@ -1496,7 +1497,7 @@ fn authority_rejects_malformed_install_transactions_and_keeps_last_known_good() 
     let mut client = AdapterClient::connect(&sess);
     client.send(HELLO_LINE);
     assert_eq!(client.recv(), "ok hello\n");
-    let _ = client.stream.write_all(&vec![b'x'; 600]);
+    let _ = client.stream.write_all(&vec![b'x'; 1200]);
     let _ = client.stream.write_all(b"\n");
     let status = sess.wait_status(
         |s| s.get("adapter_connected") == Some(&"0".to_string()),
@@ -4050,6 +4051,7 @@ fn shim_rule_properties_and_policy_wire_are_closed_and_bounded() {
         mode: PolicyMode::Maximized,
         border_size: Some(0),
         no_initial_focus: false,
+        opacity: None,
         unsupported: 2,
     };
     let line = encode_policy_result(9, 4, &result).unwrap();
@@ -4139,6 +4141,174 @@ fn ordered_rule_policy_matches_pinned_semantics_and_counts_unsupported() {
     assert!(result.tags.is_empty());
 }
 
+#[test]
+fn opacity_rule_parsing_override_precedence_and_tag_seeded_eval_are_bounded() {
+    assert_eq!(parse_rule_opacity("").unwrap(), None);
+    assert_eq!(
+        parse_rule_opacity("0.985 0.96").unwrap(),
+        Some(RuleOpacity {
+            active_milli: 985,
+            inactive_milli: 960,
+            active_override: false,
+            inactive_override: false,
+        })
+    );
+    assert_eq!(
+        parse_rule_opacity("1 1").unwrap().unwrap().active_milli,
+        1000
+    );
+    assert_eq!(
+        parse_rule_opacity("0.75 0.75")
+            .unwrap()
+            .unwrap()
+            .inactive_milli,
+        750
+    );
+    assert_eq!(
+        parse_rule_opacity("1.0 override 1.0 override").unwrap(),
+        Some(RuleOpacity {
+            active_milli: 1000,
+            inactive_milli: 1000,
+            active_override: true,
+            inactive_override: true,
+        })
+    );
+    assert!(parse_rule_opacity("0.5 override 1 1").is_err());
+    for bad in [
+        "1",
+        "1 2",
+        "-1 1",
+        "0.1234 1",
+        "1.0 override",
+        "override 1 1",
+        "1 override override 1",
+        ".5 1",
+        "1. 1",
+        "1 1 extra",
+    ] {
+        assert!(parse_rule_opacity(bad).is_err(), "accepted opacity {bad:?}");
+    }
+
+    let rule_line = |unsupported: &str, opacity: &str| {
+        [
+            "rule",
+            "terminal",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "0",
+            unsupported,
+            opacity,
+        ]
+        .join("\t")
+    };
+    let mut text = shim_text(&[]);
+    text.push_str(&rule_line("0", "0.985 0.96"));
+    text.push('\n');
+    let report = parse_shim_output(&text).expect("17-field opacity rule");
+    assert_eq!(report.window_rules.len(), 1);
+    assert_eq!(
+        report.window_rules[0].props.opacity.unwrap().active_milli,
+        985
+    );
+    let mut bad = shim_text(&[]);
+    bad.push_str(&rule_line("0", "2 1"));
+    bad.push('\n');
+    assert!(parse_shim_output(&bad).is_err());
+
+    let rule = |class: &str, match_tag: &str, tag: &str, props: RuleProps| WindowRule {
+        match_class: class.to_string(),
+        match_title: String::new(),
+        match_initial_title: String::new(),
+        match_tag: match_tag.to_string(),
+        tag: tag.to_string(),
+        props,
+    };
+    let opacity_props = |active, inactive, override_both| RuleProps {
+        opacity: Some(RuleOpacity {
+            active_milli: active,
+            inactive_milli: inactive,
+            active_override: override_both,
+            inactive_override: override_both,
+        }),
+        ..RuleProps::default()
+    };
+    let rules = [
+        rule("foot", "", "+terminal", opacity_props(985, 960, false)),
+        rule("foot", "", "+transparent-window", RuleProps::default()),
+        rule(
+            "",
+            "transparent",
+            "+transparent-window",
+            opacity_props(750, 750, false),
+        ),
+        rule(
+            "",
+            "transparent-window",
+            "",
+            opacity_props(1000, 1000, true),
+        ),
+        rule("foot", "", "", opacity_props(500, 500, false)),
+    ];
+    let (compiled, rejected) = policy::compile_rules(&rules);
+    assert_eq!((compiled.len(), rejected), (5, 0));
+    let first = policy::evaluate(&compiled, "foot", "");
+    assert_eq!(first.opacity, Some((1000, 1000)));
+    assert_eq!(
+        first.tags,
+        vec!["terminal*".to_string(), "transparent-window*".to_string()]
+    );
+    let reeval = policy::evaluate_with_tags(&compiled, "foot", "", &["transparent".to_string()]);
+    assert_eq!(reeval.opacity, Some((1000, 1000)));
+    assert!(reeval.tags.contains(&"transparent".to_string()));
+    assert!(reeval.tags.contains(&"transparent-window*".to_string()));
+    // Override opacity wins over later non-override rules; no rule opacity => None.
+    let (compiled, _) = policy::compile_rules(&[
+        rule("x", "", "", opacity_props(750, 750, false)),
+        rule("x", "", "", opacity_props(1000, 1000, true)),
+        rule("x", "", "", opacity_props(500, 500, false)),
+    ]);
+    assert_eq!(
+        policy::evaluate(&compiled, "x", "").opacity,
+        Some((1000, 1000))
+    );
+    let (compiled, _) = policy::compile_rules(&[rule("x", "", "+t", RuleProps::default())]);
+    assert_eq!(policy::evaluate(&compiled, "x", "").opacity, None);
+
+    let request =
+        encode_policy_request_with_tags(7, 2, 3, "foot", "term", &["transparent".to_string()])
+            .unwrap();
+    assert!(request.starts_with("policy? 7 2 3 "));
+    let parsed = parse_policy_request(&request).unwrap();
+    assert_eq!(parsed.tags, vec!["transparent".to_string()]);
+    assert!(parse_policy_request(&request.replace(" 7 ", " 0 ")).is_err());
+    let result = PolicyResult {
+        opacity: Some((985, 960)),
+        ..PolicyResult::default()
+    };
+    let line = encode_policy_result(9, 4, &result).unwrap();
+    assert_eq!(parse_policy_result(&line).unwrap(), (9, 4, result));
+    assert!(parse_policy_result(&line.replace(" 985 960", " 985 1001")).is_err());
+    assert!(encode_policy_result(
+        1,
+        1,
+        &PolicyResult {
+            opacity: Some((1001, 1000)),
+            ..PolicyResult::default()
+        }
+    )
+    .is_err());
+}
+
 #[cfg(feature = "lab-hooks")]
 #[test]
 fn authority_pre_map_policy_applies_and_falls_back_bounded() {
@@ -4178,6 +4348,7 @@ fn authority_pre_map_policy_applies_and_falls_back_bounded() {
         mode: PolicyMode::None,
         border_size: Some(0),
         no_initial_focus: false,
+        opacity: None,
         unsupported: 2,
     };
     let reply = encode_policy_result(request.token, request.generation, &result).unwrap();
@@ -4664,6 +4835,9 @@ fn test_window(
         fullscreen,
         pinned,
         tags: tags.iter().map(|tag| tag.to_string()).collect(),
+        opacity_active_milli: 1000,
+        opacity_inactive_milli: 1000,
+        opaque: false,
     }
 }
 
@@ -5288,4 +5462,335 @@ end)
     assert_eq!(actions, 64, "{stdout:?}");
     assert_eq!(rejected, 6, "{stdout:?}");
     assert!(stdout.lines().any(|line| line == "done 1 ok"));
+}
+
+#[cfg(feature = "lab-hooks")]
+fn opacity_frame(left: ([u8; 4], u16), right: ([u8; 4], u16)) -> Vec<u8> {
+    fn blend(src: [u8; 4], milli: u16) -> [u8; 4] {
+        let bg = pikes::backend::software::BACKGROUND;
+        let m = u32::from(milli);
+        let inv = 1000 - m;
+        let channel = |s: u8, d: u8| ((u32::from(s) * m + u32::from(d) * inv + 500) / 1000) as u8;
+        [
+            channel(src[0], bg[0]),
+            channel(src[1], bg[1]),
+            channel(src[2], bg[2]),
+            0xFF,
+        ]
+    }
+    let l = blend(left.0, left.1);
+    let r = blend(right.0, right.1);
+    let mut out = Vec::with_capacity(320 * 240 * 4);
+    for _y in 0..240 {
+        for x in 0..320 {
+            out.extend_from_slice(if x < 160 { &l } else { &r });
+        }
+    }
+    out
+}
+
+#[cfg(feature = "lab-hooks")]
+fn state_window_id(state: &str, key: &str) -> u64 {
+    state
+        .lines()
+        .find_map(|line| {
+            let rest = line.strip_prefix(&format!("window_meta={key},"))?;
+            rest.split(',').next()?.parse::<u64>().ok()
+        })
+        .unwrap_or_else(|| panic!("missing window_meta id for {key}: {state:?}"))
+}
+
+#[cfg(feature = "lab-hooks")]
+fn state_window_opacity(state: &str, key: &str) -> Option<(u16, u16, bool)> {
+    state.lines().find_map(|line| {
+        let rest = line.strip_prefix(&format!("window_opacity={key},"))?;
+        let mut parts = rest.split(',');
+        let active = parts.next()?.parse::<u16>().ok()?;
+        let inactive = parts.next()?.parse::<u16>().ok()?;
+        let opaque = parts.next()? == "1";
+        (parts.next().is_none()).then_some((active, inactive, opaque))
+    })
+}
+
+#[cfg(feature = "lab-hooks")]
+#[test]
+fn authority_window_opacity_rules_tag_reeval_opaque_pixels_and_recovery() {
+    const COL_L: [u8; 4] = [0x10, 0x20, 0x30, 0xFF];
+    const COL_R: [u8; 4] = [0x60, 0x50, 0x40, 0xFF];
+    const LOCK: [u8; 4] = [0x12, 0x34, 0x56, 0xFF];
+    let sess = SessionProc::launch_wm(1000, 3000, None);
+    sess.wait_epoch_running(1, T);
+    let mut adapter = AdapterClient::connect(&sess);
+    adapter.send(HELLO_LINE);
+    assert_eq!(adapter.recv(), "ok hello\n");
+    let ok = install_records(&mut adapter, 1, &["cfg window.rules 1"]);
+    assert!(ok.starts_with("ok install"), "install: {ok}");
+    sess.wait_status(
+        |s| s.get("adapter_rules") == Some(&"1".to_string()),
+        T,
+        "rule capability accepted",
+    );
+    let rule = |opacity: Option<(u16, u16)>, tags: Vec<String>| PolicyResult {
+        tags,
+        opacity,
+        ..PolicyResult::default()
+    };
+    let mut a = WmFixtureClient::connect(&sess.socket_path, false).expect("connect a");
+    a.set_app_id("opacity.a");
+    a.set_title("Alpha");
+    let (seq_a, released_a) = a.begin_solid(COL_L, 320, 240).unwrap();
+    let req_a = parse_policy_request(adapter.recv().trim()).expect("policy request a");
+    assert_eq!(req_a.class, "opacity.a");
+    assert!(req_a.tags.is_empty());
+    let res_a = rule(Some((500, 250)), vec!["transparent-window*".to_string()]);
+    adapter.send(&format!(
+        "{}\n",
+        encode_policy_result(req_a.token, req_a.generation, &res_a).unwrap()
+    ));
+    a.wait_callback(seq_a, T).expect("a callback");
+    a.wait_released(released_a + 1, T).expect("a release");
+    wait_until(
+        || {
+            parse_wm_layout(&sess.status()).is_ok_and(|l| {
+                l.len() == 1 && l[0].visible && l[0].tile_w == 320 && l[0].tile_h == 240
+            })
+        },
+        T,
+        "a tiled full width",
+    )
+    .expect("a tiled");
+    let mut b = WmFixtureClient::connect(&sess.socket_path, false).expect("connect b");
+    b.set_app_id("opacity.b");
+    b.set_title("Beta");
+    let (seq_b, released_b) = b.begin_solid(COL_R, 320, 240).unwrap();
+    let req_b = parse_policy_request(adapter.recv().trim()).expect("policy request b");
+    assert_eq!(req_b.class, "opacity.b");
+    adapter.send(&format!(
+        "{}\n",
+        encode_policy_result(
+            req_b.token,
+            req_b.generation,
+            &rule(Some((500, 250)), vec!["transparent-window*".to_string()])
+        )
+        .unwrap()
+    ));
+    b.wait_callback(seq_b, T).expect("b callback");
+    b.wait_released(released_b + 1, T).expect("b release");
+    let key_b = wait_until(
+        || {
+            parse_wm_layout(&sess.status()).is_ok_and(|l| {
+                l.len() == 2
+                    && l.iter()
+                        .all(|e| e.visible && e.tile_w == 160 && e.tile_h == 240)
+                    && l.iter().any(|e| e.focused && e.x == 160)
+            })
+        },
+        T,
+        "two tiled opacity windows",
+    )
+    .map(|()| {
+        parse_wm_layout(&sess.status())
+            .unwrap()
+            .into_iter()
+            .find(|e| e.x == 160)
+            .unwrap()
+            .key()
+    })
+    .expect("two tiled");
+    let layout = parse_wm_layout(&sess.status()).unwrap();
+    let key_a = layout.iter().find(|e| e.key() != key_b).unwrap().key();
+    let state = sess.ctl("omarchy-state");
+    assert_eq!(
+        state_window_opacity(&state, &key_a),
+        Some((500, 250, false)),
+        "{state}"
+    );
+    assert_eq!(
+        state_window_opacity(&state, &key_b),
+        Some((500, 250, false)),
+        "{state}"
+    );
+    let id_a = state_window_id(&state, &key_a);
+    let id_b = state_window_id(&state, &key_b);
+    // B focused -> active 500 on right, inactive 250 on left.
+    sess.wait_output_raw(
+        1,
+        &opacity_frame((COL_L, 250), (COL_R, 500)),
+        T,
+        "active/inactive opacity",
+    );
+    assert_eq!(
+        sess.ctl(&format!("omarchy-focus-window {id_a}")).trim_end(),
+        format!("ok wm-focus-window {id_a}")
+    );
+    wait_until(
+        || {
+            parse_wm_layout(&sess.status())
+                .is_ok_and(|l| l.iter().any(|e| e.key() == key_a && e.focused))
+        },
+        T,
+        "focus a",
+    )
+    .expect("focus a");
+    sess.wait_output_raw(
+        1,
+        &opacity_frame((COL_L, 500), (COL_R, 250)),
+        T,
+        "focus active opacity",
+    );
+    assert_eq!(
+        sess.ctl(&format!("omarchy-focus-window {id_b}")).trim_end(),
+        format!("ok wm-focus-window {id_b}")
+    );
+    wait_until(
+        || {
+            parse_wm_layout(&sess.status())
+                .is_ok_and(|l| l.iter().any(|e| e.key() == key_b && e.focused))
+        },
+        T,
+        "focus b",
+    )
+    .expect("focus b");
+    // Runtime tag change requests bounded adapter re-evaluation with dynamic tags.
+    assert_eq!(
+        sess.ctl(&format!("omarchy-tag-window {id_b} +transparent"))
+            .trim_end(),
+        format!("ok wm-tag-window {id_b} +transparent")
+    );
+    let eval = parse_policy_request(adapter.recv().trim()).expect("policy eval request");
+    assert_eq!(eval.class, "opacity.b");
+    assert_eq!(eval.tags, vec!["transparent".to_string()]);
+    let eval_result = rule(
+        Some((985, 960)),
+        vec!["transparent".to_string(), "transparent-window*".to_string()],
+    );
+    adapter.send(&format!(
+        "{}\n",
+        encode_policy_result(eval.token, eval.generation, &eval_result).unwrap()
+    ));
+    wait_until(
+        || {
+            let state = sess.ctl("omarchy-state");
+            state_window_opacity(&state, &key_b) == Some((985, 960, false))
+                && state.contains(&format!(
+                    "window_tags={key_b},transparent-window*,transparent"
+                ))
+        },
+        T,
+        "tag rule opacity applied",
+    )
+    .expect("tag rule opacity");
+    sess.wait_output_raw(
+        1,
+        &opacity_frame((COL_L, 250), (COL_R, 985)),
+        T,
+        "rule opacity pixels",
+    );
+    // Malformed re-eval reply is rejected bounded and leaves opacity unchanged.
+    assert_eq!(
+        sess.ctl(&format!("omarchy-tag-window {id_b} +other"))
+            .trim_end(),
+        format!("ok wm-tag-window {id_b} +other")
+    );
+    let bad_eval = parse_policy_request(adapter.recv().trim()).expect("policy eval 2");
+    assert_eq!(
+        bad_eval.tags,
+        vec!["transparent".to_string(), "other".to_string()]
+    );
+    adapter.send(&format!("policy {} 1broken\n", bad_eval.token));
+    sess.wait_status(
+        |s| s.get("adapter_policy_fallback_malformed") == Some(&"1".to_string()),
+        T,
+        "malformed eval fallback",
+    );
+    let state = sess.ctl("omarchy-state");
+    assert_eq!(
+        state_window_opacity(&state, &key_b),
+        Some((985, 960, false))
+    );
+    // Opaque override forces 1/1 pixels; toggle back restores rule opacity.
+    assert_eq!(
+        sess.ctl(&format!("omarchy-set-window-opaque {id_b} true"))
+            .trim_end(),
+        format!("ok wm-set-window-opaque {id_b} true")
+    );
+    wait_until(
+        || {
+            let state = sess.ctl("omarchy-state");
+            state_window_opacity(&state, &key_b) == Some((1000, 1000, true))
+        },
+        T,
+        "opaque true",
+    )
+    .expect("opaque true");
+    sess.wait_output_raw(
+        1,
+        &opacity_frame((COL_L, 250), (COL_R, 1000)),
+        T,
+        "opaque pixels",
+    );
+    assert_eq!(
+        sess.ctl(&format!("omarchy-set-window-opaque {id_b} toggle"))
+            .trim_end(),
+        format!("ok wm-set-window-opaque {id_b} false")
+    );
+    wait_until(
+        || {
+            let state = sess.ctl("omarchy-state");
+            state_window_opacity(&state, &key_b) == Some((985, 960, false))
+        },
+        T,
+        "opaque toggled off",
+    )
+    .expect("opaque off");
+    sess.wait_output_raw(
+        1,
+        &opacity_frame((COL_L, 250), (COL_R, 985)),
+        T,
+        "opaque off pixels",
+    );
+    // Worker SIGKILL recovery preserves opacity/opaque/tags and exact frame on
+    // the same connection.
+    let old_worker = sess.worker_pid();
+    sess.kill_worker(Signal::KILL);
+    sess.wait_epoch_running(2, T);
+    assert_ne!(sess.worker_pid(), old_worker);
+    sess.wait_output_raw(
+        2,
+        &opacity_frame((COL_L, 250), (COL_R, 985)),
+        T,
+        "recovered opacity frame",
+    );
+    let state = sess.ctl("omarchy-state");
+    assert_eq!(
+        state_window_opacity(&state, &key_b),
+        Some((985, 960, false))
+    );
+    assert!(state.contains(&format!(
+        "window_tags={key_b},transparent-window*,transparent,other"
+    )));
+    b.commit_solid([0x11, 0x22, 0x33, 0xFF], 320, 240, T)
+        .expect("post-recovery frame");
+    sess.wait_output_raw(
+        2,
+        &opacity_frame((COL_L, 250), ([0x11, 0x22, 0x33, 0xFF], 985)),
+        T,
+        "post-recovery next frame",
+    );
+    // Lock hides ordinary windows entirely; unlock restores opacity pixels.
+    let mut lock = LockFixtureClient::connect(&sess.lock_socket_path, true).expect("lock client");
+    lock.lock_and_commit(LOCK, 320, 240, T)
+        .expect("lock commit");
+    lock.wait_locked(T).expect("locked");
+    let lock_expected: Vec<u8> = (0..320 * 240)
+        .flat_map(|_| [LOCK[0], LOCK[1], LOCK[2], 0xFF])
+        .collect();
+    sess.wait_output_raw(2, &lock_expected, T, "lock frame opacity independent");
+    lock.unlock_and_destroy().expect("unlock");
+    sess.wait_output_raw(
+        2,
+        &opacity_frame((COL_L, 250), ([0x11, 0x22, 0x33, 0xFF], 985)),
+        T,
+        "unlock restored opacity",
+    );
 }

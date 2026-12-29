@@ -270,6 +270,16 @@ impl SessionState {
                     key.surface,
                     u8::from(self.wm.is_pinned(*key))
                 );
+                let (opacity_active, opacity_inactive) = self.wm.window_effective_opacity(*key);
+                let _ = writeln!(
+                    scratch,
+                    "window_opacity={}:{},{},{},{}",
+                    key.connection.0,
+                    key.surface,
+                    opacity_active,
+                    opacity_inactive,
+                    u8::from(self.wm.window_opaque(*key))
+                );
                 if out.len() + scratch.len() > MAX_OMARCHY_STATE_BYTES {
                     truncated = true;
                     continue;
@@ -926,6 +936,7 @@ impl SessionState {
         write_field!(out, "wm_layout_cache_reuses", self.wm.layout_cache_reuses());
         out.push_str(&self.adapter.status_text());
         write_field!(out, "adapter_policy_pending", self.pending_maps.len());
+        write_field!(out, "adapter_policy_eval_pending", self.pending_evals.len());
         write_field!(out, "adapter_key_pending", self.adapter_key_held.len());
         write_field!(out, "hidden_commits", self.hidden_commits);
         write_field!(out, "scene_generation", self.core.scene_generation);

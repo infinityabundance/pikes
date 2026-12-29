@@ -212,10 +212,11 @@ pub fn layer_rect(meta: &LayerMeta) -> Rect {
     }
 }
 
-/// Rectangle of a valid opaque XRGB layer, or `None` for ARGB and malformed
-/// (wrong pixel length / empty) layers. ARGB layers are never assumed opaque.
+/// Rectangle of a valid opaque XRGB layer, or `None` for ARGB, non-opaque
+/// opacity and malformed (wrong pixel length / empty) layers. ARGB layers are
+/// never assumed opaque.
 pub fn opaque_layer_rect(layer: &LayerView<'_>) -> Option<Rect> {
-    if layer.meta.format != PixelFormat::Xrgb8888 {
+    if layer.meta.format != PixelFormat::Xrgb8888 || layer.meta.opacity != 1000 {
         return None;
     }
     let expected = layer.meta.pixel_len()?;
@@ -251,6 +252,35 @@ fn dim_color(color: [u8; 4], dim: u8) -> [u8; 4] {
         dim_channel(color[2], keep),
         color[3],
     ]
+}
+
+/// Blend a solid source color over one output rect with bounded opacity
+/// (`out = round((src * milli + dst * (1000 - milli)) / 1000)` per BGR channel).
+fn blend_solid_in_region(
+    out: &mut [u8],
+    width: u32,
+    region: Rect,
+    color: [u8; 4],
+    opacity_milli: u16,
+) {
+    if opacity_milli >= 1000 {
+        fill_background_rect(out, width, region, color);
+        return;
+    }
+    let m = u32::from(opacity_milli);
+    let inv = 1000 - m;
+    for oy in region.y0..region.y1 {
+        let row = ((oy as usize) * (width as usize) + region.x0 as usize) * 4;
+        for p in out[row..row + (region.x1 - region.x0) as usize * 4]
+            .as_chunks_mut::<4>()
+            .0
+        {
+            for c in 0..3 {
+                p[c] = ((u32::from(color[c]) * m + u32::from(p[c]) * inv + 500) / 1000) as u8;
+            }
+            p[3] = 0xFF;
+        }
+    }
 }
 
 fn composite_border_in_region(
@@ -297,7 +327,7 @@ fn composite_border_in_region(
             band = band.intersect(clip);
         }
         if !band.is_empty() {
-            fill_background_rect(out, width, band, color);
+            blend_solid_in_region(out, width, band, color, meta.opacity);
         }
     }
 }
@@ -417,10 +447,33 @@ fn fill_background_rect(out: &mut [u8], width: u32, region: Rect, background: [u
 }
 
 /// Copy one XRGB8888 row, forcing every output alpha byte to `0xFF` and
-/// applying the layer's optional black-overlay dim in the same pass.
-fn copy_xrgb_row_masked(out: &mut [u8], src: &[u8], dim: u8) {
+/// applying the layer's optional black-overlay dim and bounded opacity in the
+/// same pass (`out = round((dim(src) * milli + dst * (1000 - milli))/1000)`).
+fn copy_xrgb_row_masked(out: &mut [u8], src: &[u8], dim: u8, opacity_milli: u16) {
     debug_assert_eq!(out.len(), src.len());
     debug_assert_eq!(out.len() % 4, 0);
+    if opacity_milli < 1000 {
+        let keep = 255 - u32::from(dim);
+        let m = u32::from(opacity_milli);
+        let inv = 1000 - m;
+        for (d, s) in out
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(src.as_chunks::<4>().0)
+        {
+            for c in 0..3 {
+                let sv = if dim != 0 {
+                    dim_channel(s[c], keep)
+                } else {
+                    s[c]
+                };
+                d[c] = ((u32::from(sv) * m + u32::from(d[c]) * inv + 500) / 1000) as u8;
+            }
+            d[3] = 0xFF;
+        }
+        return;
+    }
     if dim != 0 {
         let keep = 255 - u32::from(dim);
         let chunks = out.as_chunks_mut::<4>().0.iter_mut();
@@ -538,6 +591,7 @@ fn composite_layer_in_region(
                     &mut out[dst..dst + row_bytes],
                     &layer.pixels[src..src + row_bytes],
                     layer.meta.dim,
+                    layer.meta.opacity,
                 );
             }
         }
@@ -562,19 +616,25 @@ fn composite_layer_in_region(
                     }
                     let s = &s;
                     let a = s[3] as u32;
-                    if a == 0 {
+                    let opacity = u32::from(layer.meta.opacity);
+                    let a_scaled = u64::from(a) * u64::from(opacity);
+                    if a_scaled == 0 {
                         continue;
                     }
-                    if a == 255 {
+                    if a == 255 && opacity == 1000 {
                         out[dst] = s[0];
                         out[dst + 1] = s[1];
                         out[dst + 2] = s[2];
                         out[dst + 3] = 0xFF;
                     } else {
-                        let inv = 255 - a;
+                        // Premultiplied ARGB with opacity: source contribution
+                        // is `s * opacity / 1000`, destination is attenuated by
+                        // `(1 - a*m/255000)`; combined denominator 255000.
+                        let dest_keep = 255_000 - a_scaled;
                         for c in 0..3 {
-                            let blended = (s[c] as u32) + ((out[dst + c] as u32 * inv + 127) / 255);
-                            out[dst + c] = blended.min(255) as u8;
+                            let src_num = u64::from(s[c]) * u64::from(opacity) * 255;
+                            let dst_num = u64::from(out[dst + c]) * dest_keep;
+                            out[dst + c] = ((src_num + dst_num + 127_500) / 255_000).min(255) as u8;
                         }
                         out[dst + 3] = 0xFF;
                     }
@@ -644,6 +704,7 @@ pub(crate) mod tests {
             src_y: 0,
             clip: ClipRect::NONE,
             dim: 0,
+            opacity: 1000,
         }
     }
 
@@ -668,6 +729,111 @@ pub(crate) mod tests {
         // background B=0x20, G=0x18, R=0x10; out = 128 + bg/2 (rounded)
         assert_eq!(out[0], (128u32 + (0x20u32 * 127 + 127) / 255) as u8);
         assert_eq!(out[3], 0xFF);
+    }
+
+    fn blend_oracle(src: [u8; 4], dst: [u8; 4], milli: u16) -> [u8; 4] {
+        let m = u32::from(milli);
+        let inv = 1000 - m;
+        [
+            ((u32::from(src[0]) * m + u32::from(dst[0]) * inv + 500) / 1000) as u8,
+            ((u32::from(src[1]) * m + u32::from(dst[1]) * inv + 500) / 1000) as u8,
+            ((u32::from(src[2]) * m + u32::from(dst[2]) * inv + 500) / 1000) as u8,
+            0xFF,
+        ]
+    }
+
+    #[test]
+    fn xrgb_opacity_blends_exactly_with_dim_border_and_damage() {
+        let color = [0x80, 0x40, 0x20, 0xFF];
+        let mut m = meta(0, 0, 2, 2, PixelFormat::Xrgb8888);
+        m.opacity = 985;
+        m.dim = 51;
+        m.border.width = 1;
+        m.border.rgb = 0x33ccff;
+        let layer = LayerPixels {
+            meta: m,
+            pixels: color.repeat(4),
+        };
+        let out = compose(4, 4, std::slice::from_ref(&layer));
+        let background = dim_color(BACKGROUND, 51);
+        let dimmed = dim_color(color, 51);
+        let content = blend_oracle(dimmed, background, 985);
+        let border_rgb = dim_color([0xff, 0xcc, 0x33, 0xFF], 51);
+        let border = blend_oracle(border_rgb, background, 985);
+        // Content occupies (0,0)-(2,2); border ring is visible on the right
+        // (x=2) and bottom (y=2); outside remains dimmed background.
+        let pixel = |x: usize, y: usize| -> &[u8] {
+            let offset = (y * 4 + x) * 4;
+            &out[offset..offset + 4]
+        };
+        assert_eq!(pixel(1, 1), &content);
+        assert_eq!(pixel(0, 0), &content);
+        assert_eq!(pixel(0, 2), &border);
+        assert_eq!(pixel(2, 0), &border);
+        assert_eq!(pixel(3, 3), &background);
+        // Incremental damage matches the full-frame oracle.
+        let mut damage = vec![0u8; out.len()];
+        let views = [LayerView {
+            meta: layer.meta,
+            pixels: &layer.pixels,
+        }];
+        assert!(compose_damage_into(
+            &mut damage,
+            4,
+            4,
+            &views,
+            Rect::from_xywh(0, 0, 4, 4)
+        ));
+        assert_eq!(damage, out);
+        // Opacity zero leaves the background unchanged; zero-alpha ARGB is
+        // skipped; premultiplied ARGB scales with opacity.
+        let mut zero = layer.meta;
+        zero.opacity = 0;
+        zero.border.width = 0;
+        zero.dim = 0;
+        let out = compose(
+            4,
+            4,
+            &[LayerPixels {
+                meta: zero,
+                pixels: color.repeat(4),
+            }],
+        );
+        assert_eq!(&out[0..4], &BACKGROUND);
+        let mut argb = meta(0, 0, 1, 1, PixelFormat::Argb8888);
+        argb.opacity = 500;
+        let out = compose(
+            1,
+            1,
+            &[LayerPixels {
+                meta: argb,
+                pixels: vec![64, 32, 16, 128],
+            }],
+        );
+        let expected = [
+            ((64u64 * 500 * 255 + u64::from(BACKGROUND[0]) * (255_000 - 128 * 500) + 127_500)
+                / 255_000) as u8,
+            ((32u64 * 500 * 255 + u64::from(BACKGROUND[1]) * (255_000 - 128 * 500) + 127_500)
+                / 255_000) as u8,
+            ((16u64 * 500 * 255 + u64::from(BACKGROUND[2]) * (255_000 - 128 * 500) + 127_500)
+                / 255_000) as u8,
+            0xFF,
+        ];
+        assert_eq!(&out[0..4], &expected);
+        let mut translucent = meta(0, 0, 4, 4, PixelFormat::Xrgb8888);
+        translucent.opacity = 985;
+        let layer = LayerPixels {
+            meta: translucent,
+            pixels: vec![0; 4 * 4 * 4],
+        };
+        assert!(
+            opaque_layer_rect(&LayerView {
+                meta: layer.meta,
+                pixels: &layer.pixels
+            })
+            .is_none(),
+            "transparent-opacity XRGB must not occlude"
+        );
     }
 
     #[test]
@@ -779,6 +945,7 @@ pub(crate) mod tests {
             src_y: 0,
             clip: ClipRect::NONE,
             dim: 0,
+            opacity: 1000,
         }
     }
 

@@ -67,6 +67,7 @@ fn meta_content_eq(a: &LayerMeta, b: &LayerMeta) -> bool {
         && a.src_y == b.src_y
         && a.clip == b.clip
         && a.dim == b.dim
+        && a.opacity == b.opacity
 }
 
 /// A GL texture imported from an authority snapshot plus its placement
@@ -91,6 +92,7 @@ impl GlesLayer {
     /// checks, matching the software composition contract.
     fn is_opaque_xrgb(&self) -> bool {
         self.meta.format == PixelFormat::Xrgb8888
+            && self.meta.opacity == 1000
             && self
                 .meta
                 .pixel_len()
@@ -373,9 +375,13 @@ impl GlesCompositor {
                                 src,
                                 dest,
                                 std::slice::from_ref(&local),
-                                std::slice::from_ref(&local),
+                                if layer.meta.opacity == 1000 {
+                                    std::slice::from_ref(&local)
+                                } else {
+                                    &[]
+                                },
                                 Transform::Normal,
-                                1.0,
+                                f32::from(layer.meta.opacity) / 1000.0,
                                 None,
                                 &[],
                             )
@@ -408,7 +414,7 @@ impl GlesCompositor {
                 .to_f64();
                 let local = Rectangle::from_size(dest.size);
                 let opaque: &[Rectangle<i32, Physical>] =
-                    if layer.meta.format == PixelFormat::Xrgb8888 {
+                    if layer.meta.format == PixelFormat::Xrgb8888 && layer.meta.opacity == 1000 {
                         std::slice::from_ref(&local)
                     } else {
                         &[]
@@ -421,7 +427,7 @@ impl GlesCompositor {
                         std::slice::from_ref(&local),
                         opaque,
                         Transform::Normal,
-                        1.0,
+                        f32::from(layer.meta.opacity) / 1000.0,
                         None,
                         &[],
                     )
@@ -615,6 +621,8 @@ impl GlesWorker {
                     && old.src_y == meta.src_y
                     && old.clip == meta.clip
                     && old.border == meta.border
+                    && old.dim == meta.dim
+                    && old.opacity == meta.opacity
             })
         {
             return self.report_presentation(seq, PresentedStats::skipped(reused_layers));
@@ -1156,6 +1164,7 @@ mod tests {
             src_y: 0,
             clip: crate::core::ClipRect::NONE,
             dim: 0,
+            opacity: 1000,
         };
         let meta2 = LayerMeta {
             surface: SurfaceKey {
@@ -1177,6 +1186,7 @@ mod tests {
             src_y: 0,
             clip: crate::core::ClipRect::NONE,
             dim: 0,
+            opacity: 1000,
         };
         let px1 = xrgb_pattern(160, 120, 1);
         let px2 = xrgb_pattern(40, 30, 9);

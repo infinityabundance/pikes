@@ -1826,6 +1826,22 @@ fn state_window_pin(state: &str, key: &str) -> Option<bool> {
     })
 }
 
+fn state_window_opacity(state: &str, key: &str) -> Option<(u16, u16, bool)> {
+    let prefix = format!("window_opacity={key},");
+    state.lines().find_map(|line| {
+        let rest = line.strip_prefix(&prefix)?;
+        let mut parts = rest.split(',');
+        let active = parts.next()?.parse::<u16>().ok()?;
+        let inactive = parts.next()?.parse::<u16>().ok()?;
+        let opaque = match parts.next()? {
+            "0" => false,
+            "1" => true,
+            _ => return None,
+        };
+        parts.next().is_none().then_some((active, inactive, opaque))
+    })
+}
+
 fn state_window_meta(state: &str, key: &str) -> Vec<String> {
     let prefix = format!("window_meta={key},");
     for line in state.lines() {
@@ -5256,8 +5272,12 @@ hl.window_rule({ match = { class = \"rule-unsupported\" }, size = { \"(monitor_h
         .unwrap_or("event rule_unsupported total=0")
         .to_string();
     assert!(
-        unsupported_line.contains("total=56") && unsupported_line.contains("pin:4"),
+        unsupported_line.contains("total=52") && unsupported_line.contains("pin:4"),
         "unsupported rule property report: {unsupported_line}"
+    );
+    assert!(
+        !unsupported_line.contains("opacity"),
+        "opacity is supported and must not be counted unsupported: {unsupported_line}"
     );
     let unsupported_total = unsupported_line
         .split_whitespace()
@@ -5567,7 +5587,7 @@ hl.window_rule({ match = { class = \"rule-unsupported\" }, size = { \"(monitor_h
         t_rules.elapsed().as_millis()
     ));
     lines.push(
-        "scenario=window_rule_unsupported result=SKIP reason=monitor-relative size/move expressions (webcam-overlay/PiP), pin, idle_inhibit, opacity/rounding/no_shadow/no_anim/keep_aspect_ratio/no_screen_share/no_focus, xwayland/content matches and workspace/titlebar/hyprbars fields are omitted and counted by the adapter (never approximated); no claim=pikes_only".to_string(),
+        "scenario=window_rule_unsupported result=SKIP reason=monitor-relative size/move expressions (webcam-overlay/PiP), pin, idle_inhibit, rounding/no_shadow/no_anim/keep_aspect_ratio/no_screen_share/no_focus, xwayland/content matches and workspace/titlebar/hyprbars fields are omitted and counted by the adapter (never approximated); opacity rules are evaluated and proven in window_transparency_toggle claim=pikes_only".to_string(),
     );
 
     // --- D8: persistent Lua event callbacks, live queries and closed dispatch (D200) ---
@@ -5888,6 +5908,1104 @@ hl.on("window.destroy", function(window) end)
     ));
     lines.push(
         "scenario=workspace_modes_callbacks result=SKIP reason=workspace-modes.lua callbacks (window.open/window.move_to_workspace/window.fullscreen) are only registered when a saved workspace layout calls o.workspace_mode(); runtime hl.workspace_rule/hl.config are explicitly ignored and counted, so floating-workspace layout parity is not claimed claim=pikes_only".to_string(),
+    );
+
+    // --- D8b: per-window opacity rules and stock transparency toggle (D201) ---
+    let t_transparency = Instant::now();
+    ctl_ok(&sess, "omarchy-workspace 1");
+    wait_until(
+        || {
+            let status = sess.status();
+            status.get("workspace").map(String::as_str) == Some("1")
+                && status.get("wm_windows").map(String::as_str) == Some("0")
+                && status.get("wm_special_active").map(String::as_str) == Some("-")
+        },
+        T,
+        "clean workspace for D201 transparency",
+    )
+    .expect("clean workspace for D201 transparency");
+    wait_quiet(&sess, "pre D201 quiet");
+
+    let pinned_hyprland = Path::new(PINNED_CONFIG).join("hyprland.lua");
+    fs::copy(&pinned_hyprland, &lua_fx.config).expect("restore pinned hyprland.lua");
+    assert_eq!(
+        fs::read(&pinned_hyprland).expect("read pinned hyprland.lua"),
+        fs::read(&lua_fx.config).expect("read restored hyprland.lua"),
+        "D201 config must be byte-identical to pinned source"
+    );
+    lua.send_line("reload");
+    wait_log_contains(
+        &lua_log,
+        "event install_ok reload=1 gen=4 records=230 native=84 aliases=95 skipped=22 duplicate_shadows=0 globals=51",
+        "D201 pinned config install",
+    );
+    sess.wait_status(
+        |s| {
+            s.get("bindings_generation").map(String::as_str) == Some("4")
+                && s.get("adapter_rules").map(String::as_str) == Some("74")
+        },
+        T,
+        "D201 pinned adapter ready",
+    );
+    let d201_rule_line = lua
+        .log_text()
+        .lines()
+        .rev()
+        .find(|line| line.starts_with("event rule_unsupported"))
+        .unwrap_or("event rule_unsupported total=0")
+        .to_string();
+    assert!(
+        !d201_rule_line.contains("opacity"),
+        "D201 opacity rules must be supported: {d201_rule_line}"
+    );
+    let d201_rule_total = d201_rule_line
+        .split_whitespace()
+        .find_map(|token| token.strip_prefix("total="))
+        .unwrap_or("0")
+        .to_string();
+
+    let trans_script =
+        Path::new(OMARCHY_PATH).join("bin/omarchy-hyprland-window-transparency-toggle");
+    assert!(
+        trans_script.is_file(),
+        "pinned Omarchy transparency toggle script missing: {}",
+        trans_script.display()
+    );
+    let d201_ctx = RealShellCtx::new(&sess);
+    let d201_sig = "d201-transparency";
+    let mut d201_hypr = HyprAdapterProc::spawn(&sess, d201_sig);
+    assert_eq!(d201_hypr.request("j/status"), HYPR_STATUS_JSON);
+    let d201_hyprctl = d201_ctx.bin_dir.join("hyprctl");
+    let run_trans = || run_script_tool(&d201_ctx, &d201_ctx.home, &trans_script, &[], d201_sig);
+    let assert_trans = |reply: &QsReply, expected_stdout: &str, what: &str| {
+        assert!(
+            reply.success && reply.stderr.is_empty() && reply.stdout == expected_stdout,
+            "D201 {what} script: stdout={:?} stderr={:?}",
+            bounded(&reply.stdout),
+            bounded(&reply.stderr)
+        );
+    };
+    let getprop = |addr: &str, prop: &str| {
+        let window_ref = format!("address:{addr}");
+        run_ctx_tool(
+            &d201_ctx,
+            &d201_hyprctl,
+            &["getprop", window_ref.as_str(), prop],
+            None,
+            Some(d201_sig),
+        )
+    };
+    let wait_getprop = |addr: &str, prop: &str, expected: &str, what: &str| {
+        wait_until(
+            || {
+                let reply = getprop(addr, prop);
+                reply.success && reply.stderr.is_empty() && reply.stdout == expected
+            },
+            T,
+            what,
+        )
+        .unwrap_or_else(|e| {
+            let reply = getprop(addr, prop);
+            panic!(
+                "{e}; stdout={:?} stderr={:?}",
+                bounded(&reply.stdout),
+                bounded(&reply.stderr)
+            )
+        });
+    };
+    let wait_adapter_active = |addr: &str, what: &str| {
+        wait_until(
+            || {
+                d201_hypr
+                    .request("j/activewindow")
+                    .contains(&format!("\"address\":\"{addr}\""))
+            },
+            T,
+            what,
+        )
+        .unwrap_or_else(|e| {
+            panic!(
+                "{e}; active={}",
+                bounded(&d201_hypr.request("j/activewindow"))
+            )
+        });
+    };
+    let pixel_at = |pixels: &[u8], x: usize, y: usize| -> [u8; 4] {
+        let i = (y * OUTPUT_WIDTH as usize + x) * 4;
+        [pixels[i], pixels[i + 1], pixels[i + 2], pixels[i + 3]]
+    };
+    let blend = |src: [u8; 4], dst: [u8; 4], milli: u16| -> [u8; 4] {
+        let m = u32::from(milli);
+        let inv = 1000 - m;
+        let channel =
+            |s: u8, d: u8| -> u8 { ((u32::from(s) * m + u32::from(d) * inv + 500) / 1000) as u8 };
+        [
+            channel(src[0], dst[0]),
+            channel(src[1], dst[1]),
+            channel(src[2], dst[2]),
+            0xFF,
+        ]
+    };
+    let wait_opacity = |key: &str, active: u16, inactive: u16, opaque: bool, what: &str| {
+        wait_until(
+            || {
+                state_window_opacity(&sess.ctl("omarchy-state"), key)
+                    == Some((active, inactive, opaque))
+            },
+            T,
+            what,
+        )
+        .unwrap_or_else(|e| panic!("{e}; state={}", bounded(&sess.ctl("omarchy-state"))));
+    };
+    let geometry = |key: &str| -> (i32, i32, u32, u32) {
+        let status = sess.status();
+        let layout = parse_wm_layout(&status).expect("D201 parse layout");
+        layout_geom(&layout, key)
+            .unwrap_or_else(|| panic!("D201 visible layout entry missing for {key}: {layout:?}"))
+    };
+    let stable =
+        |what: &str| -> Vec<u8> { wait_stable_pixels(&sess, 1, STEP_BOUND, |_| true, what).1 };
+    let state_subset = |state: &str| -> String {
+        state
+            .lines()
+            .filter(|line| {
+                line.starts_with("window=")
+                    || line.starts_with("window_meta=")
+                    || line.starts_with("window_tags=")
+                    || line.starts_with("window_pin=")
+                    || line.starts_with("window_opacity=")
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let opacity_state_subset = |state: &str| -> String {
+        state
+            .lines()
+            .filter(|line| {
+                line.starts_with("window_meta=")
+                    || line.starts_with("window_tags=")
+                    || line.starts_with("window_pin=")
+                    || line.starts_with("window_opacity=")
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+
+    let bg = pikes::backend::software::BACKGROUND;
+    let dim = pikes::core::wm::SPECIAL_DIM_ALPHA;
+    // High-contrast terminal background so 0.985/0.96/1.0 alpha oracles are
+    // distinguishable from the unchanged source pixel.
+    let d201_foot_cfg = sess.runtime_dir.join("d201-foot/home/config/foot");
+    fs::create_dir_all(&d201_foot_cfg).expect("create D201 foot config dir");
+    fs::write(
+        d201_foot_cfg.join("foot.ini"),
+        "[colors-dark]\nbackground=ffffff\nforeground=000000\n",
+    )
+    .expect("write D201 foot colors");
+    let mut trans_foot = spawn_terminal_keys(&sess, &terminal_bin, "d201-foot");
+    wait_terminal_ready(&mut trans_foot, APP_T);
+    let trans_entry = wait_window(&sess, "foot", APP_T);
+    let trans_key = str_field(&trans_entry, "key").to_string();
+    let trans_id = u64_field(&trans_entry, "window_id");
+    let trans_addr = format!("0x{trans_id:x}");
+    wait_focus(&sess, &trans_key, "D201 terminal focused");
+    wait_quiet(&sess, "D201 terminal mapped");
+    wait_opacity(&trans_key, 985, 960, false, "D201 terminal rule opacity");
+    let trans_state = sess.ctl("omarchy-state");
+    let trans_tags = state_window_tags(&trans_state, &trans_key);
+    assert!(
+        trans_tags.contains(&"terminal*".to_string())
+            && trans_tags.contains(&"transparent-window*".to_string()),
+        "D201 terminal rule tags missing: {trans_state}"
+    );
+    wait_hypr_request_contains(
+        &d201_hypr,
+        "j/clients",
+        &format!("\"address\":\"{trans_addr}\""),
+        "D201 terminal in adapter snapshot",
+    );
+    wait_getprop(
+        &trans_addr,
+        "opacity",
+        "0.985\n",
+        "D201 terminal initial active getprop",
+    );
+    wait_getprop(
+        &trans_addr,
+        "opacity_inactive",
+        "0.96\n",
+        "D201 terminal initial inactive getprop",
+    );
+    wait_adapter_active(&trans_addr, "D201 adapter terminal active");
+    let initial_frame = stable("D201 terminal initial 985 frame");
+    let g_term_single = geometry(&trans_key);
+    let c_term_single = (
+        g_term_single.0 as usize + g_term_single.2 as usize * 3 / 4,
+        g_term_single.1 as usize + g_term_single.3 as usize * 3 / 4,
+    );
+    let initial_pixel = pixel_at(&initial_frame, c_term_single.0, c_term_single.1);
+
+    // Real pinned script on transparent terminal: rule opacity 1/1 -> opaque 1/1.
+    let reply = run_trans();
+    assert_trans(&reply, "ok\n", "opaque toggle");
+    wait_opacity(&trans_key, 1000, 1000, true, "D201 terminal opaque");
+    wait_getprop(
+        &trans_addr,
+        "opacity",
+        "1\n",
+        "D201 terminal opaque getprop",
+    );
+    wait_getprop(
+        &trans_addr,
+        "opacity_inactive",
+        "1\n",
+        "D201 terminal opaque inactive getprop",
+    );
+    wait_quiet(&sess, "D201 terminal opaque quiet");
+    let opaque_frame = stable("D201 terminal opaque frame");
+    let s_term = pixel_at(&opaque_frame, c_term_single.0, c_term_single.1);
+    assert_ne!(s_term, bg, "D201 terminal source pixel must differ from bg");
+    let expected_985 = blend(s_term, bg, 985);
+    assert_ne!(expected_985, s_term);
+    assert_eq!(
+        initial_pixel, expected_985,
+        "D201 initial active 0.985 opacity pixel oracle"
+    );
+    let reply = run_trans();
+    assert_trans(&reply, "ok\nok\n", "transparent toggle");
+    wait_opacity(
+        &trans_key,
+        985,
+        960,
+        false,
+        "D201 terminal transparent again",
+    );
+    let trans_state = sess.ctl("omarchy-state");
+    let trans_tags = state_window_tags(&trans_state, &trans_key);
+    assert!(
+        trans_tags.contains(&"transparent".to_string())
+            && trans_tags.contains(&"terminal*".to_string())
+            && trans_tags.contains(&"transparent-window*".to_string()),
+        "D201 terminal tags after toggle: {trans_state}"
+    );
+    wait_getprop(
+        &trans_addr,
+        "opacity",
+        "0.985\n",
+        "D201 terminal restored active getprop",
+    );
+    wait_getprop(
+        &trans_addr,
+        "opacity_inactive",
+        "0.96\n",
+        "D201 terminal restored inactive getprop",
+    );
+    wait_adapter_active(&trans_addr, "D201 adapter terminal active before restore");
+    wait_quiet(&sess, "D201 terminal transparent quiet");
+    let restored_trans = stable("D201 terminal restored 985 frame");
+    assert_eq!(
+        pixel_at(&restored_trans, c_term_single.0, c_term_single.1),
+        expected_985,
+        "D201 script restore active opacity pixel"
+    );
+
+    // Real GTK window: default 1/1, tag-driven rule re-evaluation makes it
+    // transparent, then the stock script toggles opaque and back.
+    let mut trans_gtk = spawn_app(&sess, &gtk_bin, "d201-gtk", AppKind::Gtk);
+    wait_log_line(&mut trans_gtk, "ready", APP_T);
+    let gtk_entry = wait_window(&sess, GTK_APP_ID, APP_T);
+    let gtk_key = str_field(&gtk_entry, "key").to_string();
+    let gtk_id = u64_field(&gtk_entry, "window_id");
+    let gtk_addr = format!("0x{gtk_id:x}");
+    focus_app(&sess, GTK_APP_ID);
+    wait_focus(&sess, &gtk_key, "D201 GTK focused");
+    wait_quiet(&sess, "D201 split quiet");
+    wait_opacity(&gtk_key, 1000, 1000, false, "D201 GTK default opacity");
+    wait_until(
+        || {
+            parse_wm_layout(&sess.status()).is_ok_and(|layout| {
+                layout_geom(&layout, &trans_key).is_some()
+                    && layout_geom(&layout, &gtk_key).is_some()
+                    && visible_keys(&layout).len() == 2
+            })
+        },
+        T,
+        "D201 two-window split layout",
+    )
+    .expect("D201 two-window split layout");
+    wait_hypr_request_contains(
+        &d201_hypr,
+        "j/clients",
+        &format!("\"address\":\"{gtk_addr}\""),
+        "D201 GTK in adapter snapshot",
+    );
+    let g_term = geometry(&trans_key);
+    let g_gtk = geometry(&gtk_key);
+    let c_term = (
+        g_term.0 as usize + g_term.2 as usize * 3 / 4,
+        g_term.1 as usize + g_term.3 as usize * 3 / 4,
+    );
+    let split_frame = stable("D201 split frame GTK active");
+    // Static GTK window background below all widgets (local y > 180), so the
+    // opacity oracle is independent of GTK focus-ring or widget redraws.
+    let c_gtk = (
+        g_gtk.0 as usize + 8,
+        g_gtk.1 as usize + g_gtk.3 as usize - 8,
+    );
+    let s_gtk = pixel_at(&split_frame, c_gtk.0, c_gtk.1);
+    assert_ne!(s_gtk, bg, "D201 GTK source pixel must differ from bg");
+    assert_ne!(blend(s_gtk, bg, 985), s_gtk);
+    assert_ne!(blend(s_gtk, bg, 960), s_gtk);
+    assert_ne!(blend(s_gtk, bg, 985), blend(s_gtk, bg, 960));
+    assert_eq!(
+        pixel_at(&split_frame, c_term.0, c_term.1),
+        blend(s_term, bg, 960),
+        "D201 terminal inactive 0.96 opacity pixel"
+    );
+    focus_app(&sess, "foot");
+    wait_focus(&sess, &trans_key, "D201 terminal refocused");
+    wait_quiet(&sess, "D201 terminal focus quiet");
+    let terminal_active_frame = stable("D201 terminal active split frame");
+    assert_eq!(
+        pixel_at(&terminal_active_frame, c_term.0, c_term.1),
+        blend(s_term, bg, 985),
+        "D201 terminal active 0.985 opacity pixel"
+    );
+    assert_eq!(
+        pixel_at(&terminal_active_frame, c_gtk.0, c_gtk.1),
+        s_gtk,
+        "D201 GTK default opaque inactive pixel equals source"
+    );
+    focus_app(&sess, GTK_APP_ID);
+    wait_focus(&sess, &gtk_key, "D201 GTK refocused");
+    wait_quiet(&sess, "D201 GTK focus quiet");
+    wait_getprop(&gtk_addr, "opacity", "1\n", "D201 GTK initial getprop");
+    wait_getprop(
+        &gtk_addr,
+        "opacity_inactive",
+        "1\n",
+        "D201 GTK initial inactive getprop",
+    );
+    wait_adapter_active(&gtk_addr, "D201 adapter GTK active");
+    let reply = run_trans();
+    assert_trans(&reply, "ok\nok\n", "GTK tag re-eval");
+    wait_opacity(&gtk_key, 985, 960, false, "D201 GTK transparent via tag");
+    let gtk_state = sess.ctl("omarchy-state");
+    let gtk_tags = state_window_tags(&gtk_state, &gtk_key);
+    assert!(
+        gtk_tags.contains(&"transparent".to_string())
+            && gtk_tags.contains(&"transparent-window*".to_string()),
+        "D201 GTK tag rule tags: {gtk_state}"
+    );
+    wait_getprop(
+        &gtk_addr,
+        "opacity",
+        "0.985\n",
+        "D201 GTK transparent active getprop",
+    );
+    wait_getprop(
+        &gtk_addr,
+        "opacity_inactive",
+        "0.96\n",
+        "D201 GTK transparent inactive getprop",
+    );
+    wait_quiet(&sess, "D201 GTK tag eval quiet");
+    let gtk_transparent_frame = stable("D201 GTK active 985 frame");
+    assert_eq!(
+        pixel_at(&gtk_transparent_frame, c_gtk.0, c_gtk.1),
+        blend(s_gtk, bg, 985),
+        "D201 GTK active 0.985 opacity pixel after tag rule"
+    );
+    assert_eq!(
+        pixel_at(&gtk_transparent_frame, c_term.0, c_term.1),
+        blend(s_term, bg, 960),
+        "D201 terminal inactive pixel with GTK active"
+    );
+    let reply = run_trans();
+    assert_trans(&reply, "ok\n", "GTK opaque toggle");
+    wait_opacity(&gtk_key, 1000, 1000, true, "D201 GTK opaque toggle");
+    wait_getprop(&gtk_addr, "opacity", "1\n", "D201 GTK opaque getprop");
+    wait_getprop(
+        &gtk_addr,
+        "opacity_inactive",
+        "1\n",
+        "D201 GTK opaque inactive getprop",
+    );
+    wait_quiet(&sess, "D201 GTK opaque quiet");
+    let gtk_opaque_frame = stable("D201 GTK opaque frame");
+    assert_eq!(
+        pixel_at(&gtk_opaque_frame, c_gtk.0, c_gtk.1),
+        s_gtk,
+        "D201 GTK opaque pixel equals source"
+    );
+    let reply = run_trans();
+    assert_trans(&reply, "ok\nok\n", "GTK transparent toggle back");
+    wait_opacity(
+        &gtk_key,
+        985,
+        960,
+        false,
+        "D201 GTK transparent toggle back",
+    );
+    wait_getprop(
+        &gtk_addr,
+        "opacity",
+        "0.985\n",
+        "D201 GTK restored active getprop",
+    );
+    wait_getprop(
+        &gtk_addr,
+        "opacity_inactive",
+        "0.96\n",
+        "D201 GTK restored inactive getprop",
+    );
+    wait_quiet(&sess, "D201 GTK restored quiet");
+    let split_transparent_frame = stable("D201 split transparent frame");
+    assert_eq!(
+        pixel_at(&split_transparent_frame, c_gtk.0, c_gtk.1),
+        blend(s_gtk, bg, 985),
+        "D201 GTK restored active opacity pixel"
+    );
+    assert_eq!(
+        pixel_at(&split_transparent_frame, c_term.0, c_term.1),
+        blend(s_term, bg, 960),
+        "D201 terminal inactive restored pixel"
+    );
+
+    // Pin interaction: floating pinned terminal keeps rule opacity active on
+    // its workspace and inactive (0.96) while visible over an empty workspace.
+    // Move GTK to workspace 2 first so the pinned window is over a uniform bg.
+    ctl_ok(&sess, &format!("omarchy-move-window {gtk_id} 2 nofollow"));
+    wait_until(
+        || {
+            parse_wm_layout(&sess.status()).is_ok_and(|layout| {
+                layout
+                    .iter()
+                    .any(|entry| entry.key() == gtk_key && entry.workspace == 2)
+            })
+        },
+        T,
+        "D201 GTK moved to workspace 2 for pin test",
+    )
+    .expect("D201 GTK moved to workspace 2 for pin test");
+    focus_app(&sess, "foot");
+    wait_focus(&sess, &trans_key, "D201 terminal focus before pin");
+    wait_quiet(&sess, "D201 pre-pin quiet");
+    let g_term_alone = geometry(&trans_key);
+    ctl_ok(&sess, &format!("omarchy-toggle-float {trans_id}"));
+    wait_until(
+        || {
+            parse_wm_layout(&sess.status()).is_ok_and(|layout| {
+                layout_geom(&layout, &trans_key).is_some_and(|geom| geom != g_term)
+            })
+        },
+        T,
+        "D201 terminal floating geometry",
+    )
+    .expect("D201 terminal floating geometry");
+    ctl_ok(&sess, &format!("omarchy-pin-window {trans_id} on"));
+    wait_until(
+        || state_window_pin(&sess.ctl("omarchy-state"), &trans_key) == Some(true),
+        T,
+        "D201 terminal pinned",
+    )
+    .expect("D201 terminal pinned");
+    wait_quiet(&sess, "D201 pinned quiet");
+    let g_pin = geometry(&trans_key);
+    let c_pin = (
+        g_pin.0 as usize + g_pin.2 as usize * 3 / 4,
+        g_pin.1 as usize + g_pin.3 as usize * 3 / 4,
+    );
+    ctl_ok(&sess, &format!("omarchy-set-window-opaque {trans_id} true"));
+    wait_opacity(&trans_key, 1000, 1000, true, "D201 pinned opaque source");
+    wait_quiet(&sess, "D201 pinned opaque quiet");
+    let pin_opaque_frame = stable("D201 pinned opaque frame");
+    let s_pin = pixel_at(&pin_opaque_frame, c_pin.0, c_pin.1);
+    assert_ne!(s_pin, bg);
+    ctl_ok(
+        &sess,
+        &format!("omarchy-set-window-opaque {trans_id} false"),
+    );
+    wait_opacity(&trans_key, 985, 960, false, "D201 pinned transparent");
+    wait_quiet(&sess, "D201 pinned transparent quiet");
+    let pin_frame = stable("D201 pinned active frame");
+    assert_eq!(
+        pixel_at(&pin_frame, c_pin.0, c_pin.1),
+        blend(s_pin, bg, 985),
+        "D201 pinned active opacity pixel"
+    );
+    ctl_ok(&sess, "omarchy-workspace 3");
+    wait_until(
+        || sess.status().get("workspace").map(String::as_str) == Some("3"),
+        T,
+        "D201 workspace 3",
+    )
+    .expect("D201 workspace 3");
+    wait_until(
+        || {
+            parse_wm_layout(&sess.status()).is_ok_and(|layout| {
+                layout.iter().any(|entry| {
+                    entry.key() == trans_key
+                        && entry.workspace == 1
+                        && entry.visible
+                        && (entry.x, entry.y, entry.tile_w, entry.tile_h) == g_pin
+                })
+            })
+        },
+        T,
+        "D201 pinned terminal visible over workspace 3",
+    )
+    .expect("D201 pinned terminal visible over workspace 3");
+    wait_quiet(&sess, "D201 workspace 3 quiet");
+    let ws3_frame = stable("D201 pinned inactive frame");
+    assert_eq!(
+        pixel_at(&ws3_frame, c_pin.0, c_pin.1),
+        blend(s_pin, bg, 960),
+        "D201 pinned inactive opacity pixel over workspace 3"
+    );
+    assert_eq!(
+        state_window_opacity(&sess.ctl("omarchy-state"), &trans_key),
+        Some((985, 960, false))
+    );
+    ctl_ok(&sess, "omarchy-workspace 1");
+    wait_until(
+        || sess.status().get("workspace").map(String::as_str) == Some("1"),
+        T,
+        "D201 workspace 1 restored",
+    )
+    .expect("D201 workspace 1 restored");
+    wait_quiet(&sess, "D201 workspace 1 quiet");
+    wait_focus(&sess, &trans_key, "D201 pinned terminal focus restored");
+    let ws1_frame = stable("D201 pinned active restored frame");
+    assert_eq!(
+        pixel_at(&ws1_frame, c_pin.0, c_pin.1),
+        blend(s_pin, bg, 985),
+        "D201 pinned active opacity pixel restored"
+    );
+    ctl_ok(&sess, &format!("omarchy-pin-window {trans_id} off"));
+    wait_until(
+        || state_window_pin(&sess.ctl("omarchy-state"), &trans_key) == Some(false),
+        T,
+        "D201 terminal unpinned",
+    )
+    .expect("D201 terminal unpinned");
+    ctl_ok(&sess, &format!("omarchy-toggle-float {trans_id}"));
+    wait_until(
+        || {
+            parse_wm_layout(&sess.status())
+                .is_ok_and(|layout| layout_geom(&layout, &trans_key) == Some(g_term_alone))
+        },
+        T,
+        "D201 terminal tiled alone after float off",
+    )
+    .expect("D201 terminal tiled alone after float off");
+    ctl_ok(&sess, &format!("omarchy-move-window {gtk_id} 1 follow"));
+    wait_until(
+        || {
+            parse_wm_layout(&sess.status()).is_ok_and(|layout| {
+                layout_geom(&layout, &trans_key) == Some(g_term)
+                    && layout_geom(&layout, &gtk_key) == Some(g_gtk)
+            })
+        },
+        T,
+        "D201 split layout restored after pin/floating",
+    )
+    .expect("D201 split layout restored after pin/floating");
+    wait_quiet(&sess, "D201 post-pin quiet");
+
+    // Special workspace: underlying terminal is dimmed (0.6) and inactive
+    // (0.96) with exact multiplicative composition; overlay restores exact.
+    focus_app(&sess, GTK_APP_ID);
+    wait_focus(&sess, &gtk_key, "D201 GTK focus before special");
+    wait_quiet(&sess, "D201 pre-special quiet");
+    ctl_ok(
+        &sess,
+        &format!("omarchy-move-window {gtk_id} special:qconsole follow"),
+    );
+    wait_until(
+        || sess.status().get("wm_special_active").map(String::as_str) == Some("qconsole"),
+        T,
+        "D201 special qconsole active",
+    )
+    .expect("D201 special qconsole active");
+    wait_quiet(&sess, "D201 special quiet");
+    let special_frame = stable("D201 special dim+opacity frame");
+    assert_eq!(
+        pixel_at(&special_frame, c_term.0, c_term.1),
+        blend(dim_color(s_term, dim), dim_color(bg, dim), 960),
+        "D201 special dim and inactive opacity compose exactly"
+    );
+    assert_eq!(
+        state_window_opacity(&sess.ctl("omarchy-state"), &trans_key),
+        Some((985, 960, false))
+    );
+    ctl_ok(&sess, &format!("omarchy-move-window {gtk_id} 1 follow"));
+    wait_until(
+        || {
+            let status = sess.status();
+            status.get("wm_special_active").map(String::as_str) == Some("-")
+                && status.get("workspace").map(String::as_str) == Some("1")
+        },
+        T,
+        "D201 special hidden after return",
+    )
+    .expect("D201 special hidden after return");
+    wait_quiet(&sess, "D201 post-special quiet");
+    wait_focus(&sess, &gtk_key, "D201 GTK focus after special return");
+    wait_until(
+        || {
+            parse_wm_layout(&sess.status()).is_ok_and(|layout| {
+                layout_geom(&layout, &trans_key) == Some(g_term)
+                    && layout_geom(&layout, &gtk_key) == Some(g_gtk)
+            })
+        },
+        T,
+        "D201 split geometry restored after special",
+    )
+    .expect("D201 split geometry restored after special");
+    let post_special_frame = stable("D201 post special frame");
+    assert_eq!(
+        post_special_frame, split_transparent_frame,
+        "D201 special roundtrip restores exact opacity frame"
+    );
+
+    // Group interaction: grouped active member fills the area with its active
+    // opacity; group next switches active member opacity; move out restores.
+    let group_commands = status_u64(&sess.status(), "wm_commands");
+    shortcut(&sess, MOD_SUPER, KEY_G);
+    sess.wait_status(
+        |s| status_u64(s, "wm_commands") > group_commands,
+        T,
+        "D201 SUPER+G group create",
+    );
+    shortcut(&sess, MOD_SUPER, KEY_LEFT);
+    sess.wait_status(
+        |s| s.get("wm_focus").map(String::as_str) == Some(trans_key.as_str()),
+        T,
+        "D201 focus left before group move",
+    );
+    shortcut(&sess, MOD_SUPER_ALT, KEY_RIGHT);
+    wait_until(
+        || {
+            parse_wm_layout(&sess.status()).is_ok_and(|layout| {
+                layout.len() == 2
+                    && layout.iter().filter(|entry| entry.visible).count() == 1
+                    && layout.iter().any(|entry| {
+                        entry.key() == trans_key
+                            && entry.visible
+                            && entry.focused
+                            && (entry.x, entry.y, entry.tile_w, entry.tile_h) == (12, 12, 296, 216)
+                    })
+                    && layout
+                        .iter()
+                        .any(|entry| entry.key() == gtk_key && !entry.visible && entry.tile_w == 0)
+            })
+        },
+        T,
+        "D201 grouped active terminal layout",
+    )
+    .expect("D201 grouped active terminal layout");
+    wait_quiet(&sess, "D201 grouped term quiet");
+    let grouped_term_frame = stable("D201 grouped active terminal frame");
+    let g_group = geometry(&trans_key);
+    let c_group = (
+        g_group.0 as usize + g_group.2 as usize * 3 / 4,
+        g_group.1 as usize + g_group.3 as usize * 3 / 4,
+    );
+    assert_eq!(
+        pixel_at(&grouped_term_frame, c_group.0, c_group.1),
+        blend(s_term, bg, 985),
+        "D201 grouped active terminal opacity pixel"
+    );
+    shortcut(&sess, MOD_SUPER_ALT, KEY_TAB);
+    wait_until(
+        || {
+            parse_wm_layout(&sess.status()).is_ok_and(|layout| {
+                layout.len() == 2
+                    && layout.iter().filter(|entry| entry.visible).count() == 1
+                    && layout.iter().any(|entry| {
+                        entry.key() == gtk_key
+                            && entry.visible
+                            && entry.focused
+                            && (entry.x, entry.y, entry.tile_w, entry.tile_h) == (12, 12, 296, 216)
+                    })
+                    && layout.iter().any(|entry| {
+                        entry.key() == trans_key && !entry.visible && entry.tile_w == 0
+                    })
+            })
+        },
+        T,
+        "D201 grouped active GTK layout",
+    )
+    .expect("D201 grouped active GTK layout");
+    wait_quiet(&sess, "D201 grouped gtk quiet");
+    ctl_ok(&sess, &format!("omarchy-set-window-opaque {gtk_id} true"));
+    wait_opacity(&gtk_key, 1000, 1000, true, "D201 grouped GTK opaque source");
+    wait_quiet(&sess, "D201 grouped GTK opaque quiet");
+    let grouped_gtk_opaque = stable("D201 grouped GTK opaque frame");
+    let s_gtk_group = pixel_at(&grouped_gtk_opaque, c_group.0, c_group.1);
+    assert_ne!(s_gtk_group, bg);
+    ctl_ok(&sess, &format!("omarchy-set-window-opaque {gtk_id} false"));
+    wait_opacity(&gtk_key, 985, 960, false, "D201 grouped GTK transparent");
+    wait_quiet(&sess, "D201 grouped GTK transparent quiet");
+    let grouped_gtk_frame = stable("D201 grouped GTK active frame");
+    assert_eq!(
+        pixel_at(&grouped_gtk_frame, c_group.0, c_group.1),
+        blend(s_gtk_group, bg, 985),
+        "D201 grouped active GTK opacity pixel"
+    );
+    shortcut(&sess, MOD_SUPER_ALT, KEY_G);
+    wait_until(
+        || {
+            parse_wm_layout(&sess.status()).is_ok_and(|layout| {
+                layout_geom(&layout, &trans_key) == Some(g_term)
+                    && layout_geom(&layout, &gtk_key) == Some(g_gtk)
+                    && layout
+                        .iter()
+                        .any(|entry| entry.key() == gtk_key && entry.focused)
+            })
+        },
+        T,
+        "D201 group move out split layout",
+    )
+    .expect("D201 group move out split layout");
+    wait_quiet(&sess, "D201 post group quiet");
+    let post_group_frame = stable("D201 post group frame");
+    assert_eq!(
+        post_group_frame, split_transparent_frame,
+        "D201 group roundtrip restores exact opacity frame"
+    );
+
+    // Worker SIGKILL recovery preserves opacity/tags/frame and script works.
+    let pre_kill_state = state_subset(&sess.ctl("omarchy-state"));
+    let pre_kill_layout = parse_wm_layout(&sess.status()).expect("D201 pre-kill layout");
+    let pre_kill_epoch = sess.epoch();
+    let pre_kill_worker = sess.worker_pid();
+    let pre_kill_frame = stable("D201 pre-kill opacity frame");
+    sess.kill_worker(Signal::KILL);
+    let recovered = sess.wait_status(
+        |s| {
+            s.get("phase").map(String::as_str) == Some("running")
+                && s.get("restoring").map(String::as_str) == Some("0")
+                && s.get("in_flight").map(String::as_str) == Some("0")
+                && s.get("pending_callbacks").map(String::as_str) == Some("0")
+                && s.get("epoch")
+                    .and_then(|value| value.parse::<u64>().ok())
+                    .is_some_and(|epoch| epoch > pre_kill_epoch)
+        },
+        STEP_BOUND,
+        "D201 worker recovery with opacity windows",
+    );
+    let recovered_worker: u32 = recovered["worker_pid"]
+        .parse()
+        .expect("D201 recovered worker pid");
+    assert_ne!(recovered_worker, pre_kill_worker);
+    assert_eq!(
+        parse_wm_layout(&recovered).expect("D201 recovered layout"),
+        pre_kill_layout
+    );
+    wait_until(
+        || state_subset(&sess.ctl("omarchy-state")) == pre_kill_state,
+        T,
+        "D201 opacity/tags/focus state preserved across worker kill",
+    )
+    .unwrap_or_else(|e| {
+        panic!(
+            "{e}; pre={pre_kill_state}\npost={}",
+            state_subset(&sess.ctl("omarchy-state"))
+        )
+    });
+    wait_getprop(
+        &trans_addr,
+        "opacity",
+        "0.985\n",
+        "D201 terminal opacity after recovery",
+    );
+    wait_getprop(
+        &gtk_addr,
+        "opacity",
+        "0.985\n",
+        "D201 GTK opacity after recovery",
+    );
+    wait_focus(&sess, &gtk_key, "D201 GTK focus after recovery");
+    wait_adapter_active(&gtk_addr, "D201 adapter GTK active after recovery");
+    wait_quiet(&sess, "D201 post recovery quiet");
+    let recovered_frame = stable("D201 recovered opacity frame");
+    assert_eq!(recovered_frame, pre_kill_frame);
+    let reply = run_trans();
+    assert_trans(&reply, "ok\n", "post recovery opaque");
+    wait_opacity(&gtk_key, 1000, 1000, true, "D201 post recovery opaque");
+    wait_getprop(
+        &gtk_addr,
+        "opacity",
+        "1\n",
+        "D201 GTK opaque after recovery getprop",
+    );
+    wait_quiet(&sess, "D201 post recovery opaque quiet");
+    let post_recovery_opaque = stable("D201 post recovery opaque frame");
+    assert_eq!(
+        pixel_at(&post_recovery_opaque, c_gtk.0, c_gtk.1),
+        s_gtk,
+        "D201 post-recovery script opaque pixel"
+    );
+    let reply = run_trans();
+    assert_trans(&reply, "ok\nok\n", "post recovery transparent");
+    wait_opacity(&gtk_key, 985, 960, false, "D201 post recovery transparent");
+    wait_quiet(&sess, "D201 post recovery transparent quiet");
+    let post_recovery_frame = stable("D201 post recovery transparent frame");
+    assert_eq!(
+        pixel_at(&post_recovery_frame, c_gtk.0, c_gtk.1),
+        blend(s_gtk, bg, 985),
+        "D201 post-recovery script transparent pixel"
+    );
+
+    // Lock: exact opaque lock frame independent of window opacity; unlock
+    // restores the exact pre-lock opacity frame and state.
+    focus_app(&sess, GTK_APP_ID);
+    wait_focus(&sess, &gtk_key, "D201 GTK focus before lock");
+    wait_quiet(&sess, "D201 pre-lock quiet");
+    let lock_state = state_subset(&sess.ctl("omarchy-state"));
+    let lock_opacity_state = opacity_state_subset(&sess.ctl("omarchy-state"));
+    let lock_layout = parse_wm_layout(&sess.status()).expect("D201 pre-lock layout");
+    let lock_pre_frame = stable("D201 pre-lock frame");
+    let mut d201_lock = LockFixtureClient::connect(&sess.lock_socket_path, true)
+        .expect("D201 lock fixture connect");
+    d201_lock
+        .lock_and_commit(LOCK_COL, OUTPUT_WIDTH, OUTPUT_HEIGHT, T)
+        .expect("D201 lock and commit");
+    d201_lock.wait_locked(T).expect("D201 locked event");
+    sess.wait_status(
+        |s| {
+            s.get("lock_phase").map(String::as_str) == Some("locked")
+                && s.get("locked").map(String::as_str) == Some("1")
+        },
+        T,
+        "D201 locked status",
+    );
+    let lock_expected: Vec<u8> = (0..OUTPUT_WIDTH as usize * OUTPUT_HEIGHT as usize)
+        .flat_map(|_| [LOCK_COL[0], LOCK_COL[1], LOCK_COL[2], 0xFF])
+        .collect();
+    let (_, lock_frame) = wait_stable_pixels(
+        &sess,
+        1,
+        STEP_BOUND,
+        |pixels| pixels == lock_expected.as_slice(),
+        "D201 exact lock frame",
+    );
+    assert_eq!(lock_frame, lock_expected);
+    wait_until(
+        || d201_hypr.request("j/activewindow") == "{}",
+        T,
+        "D201 adapter observes locked empty focus",
+    )
+    .unwrap_or_else(|e| {
+        panic!(
+            "{e}; active={}",
+            bounded(&d201_hypr.request("j/activewindow"))
+        )
+    });
+    let locked_script = run_trans();
+    assert!(
+        locked_script.success && locked_script.stdout.is_empty() && locked_script.stderr.is_empty(),
+        "D201 locked transparency script must be a clean no-op: stdout={:?} stderr={:?}",
+        bounded(&locked_script.stdout),
+        bounded(&locked_script.stderr)
+    );
+    let locked_dispatch = run_ctx_tool(
+        &d201_ctx,
+        &d201_hyprctl,
+        &[
+            "dispatch",
+            &format!(
+                "hl.dsp.window.set_prop({{ window = \"address:{gtk_addr}\", prop = \"opaque\", value = \"toggle\" }})"
+            ),
+        ],
+        None,
+        Some(d201_sig),
+    );
+    assert!(!locked_dispatch.success && locked_dispatch.stdout.is_empty());
+    assert!(
+        locked_dispatch.stderr.contains("err locked")
+            && locked_dispatch.stderr.len() <= 300
+            && locked_dispatch.stderr.starts_with("pikes-compat-hypr: "),
+        "D201 locked dispatch stderr: {:?}",
+        bounded(&locked_dispatch.stderr)
+    );
+    thread::sleep(Duration::from_millis(60));
+    assert_eq!(
+        opacity_state_subset(&sess.ctl("omarchy-state")),
+        lock_opacity_state
+    );
+    d201_lock.unlock_and_destroy().expect("D201 unlock");
+    sess.wait_status(
+        |s| s.get("lock_phase").map(String::as_str) == Some("unlocked"),
+        T,
+        "D201 unlocked status",
+    );
+    wait_focus(&sess, &gtk_key, "D201 GTK focus after unlock");
+    wait_quiet(&sess, "D201 post-unlock quiet");
+    wait_until(
+        || parse_wm_layout(&sess.status()).is_ok_and(|layout| layout == lock_layout),
+        T,
+        "D201 post-unlock layout restored",
+    )
+    .expect("D201 post-unlock layout restored");
+    wait_until(
+        || state_subset(&sess.ctl("omarchy-state")) == lock_state,
+        T,
+        "D201 post-unlock state restored",
+    )
+    .unwrap_or_else(|e| {
+        panic!(
+            "{e}; pre={lock_state}\npost={}",
+            state_subset(&sess.ctl("omarchy-state"))
+        )
+    });
+    let post_unlock_frame = stable("D201 post-unlock opacity frame");
+    assert_eq!(
+        post_unlock_frame, lock_pre_frame,
+        "D201 unlock restores exact opacity frame"
+    );
+
+    // Pinned toggles/window-opaque.lua: an opaque rule for transparent-window
+    // tagged windows forces effective 1/1 even after the transparency tag.
+    let pinned_text = fs::read_to_string(&pinned_hyprland).expect("read pinned hyprland.lua");
+    fs::write(
+        &lua_fx.config,
+        format!("{pinned_text}\nrequire(\"default.hypr.toggles.window-opaque\")\n"),
+    )
+    .expect("write pinned config with window-opaque rule");
+    lua.send_line("reload");
+    wait_log_contains(
+        &lua_log,
+        "event install_ok reload=1 gen=5 records=230 native=84 aliases=95 skipped=22 duplicate_shadows=0 globals=51",
+        "D201 window-opaque config install",
+    );
+    sess.wait_status(
+        |s| {
+            s.get("bindings_generation").map(String::as_str) == Some("5")
+                && s.get("adapter_rules").map(String::as_str) == Some("75")
+        },
+        T,
+        "D201 window-opaque adapter ready",
+    );
+    let opaque_rule_line = lua
+        .log_text()
+        .lines()
+        .rev()
+        .find(|line| line.starts_with("event rule_unsupported"))
+        .unwrap_or("event rule_unsupported total=0")
+        .to_string();
+    assert!(
+        !opaque_rule_line.contains("opacity"),
+        "D201 window-opaque opacity rules must be supported: {opaque_rule_line}"
+    );
+    let opaque_rule_total = opaque_rule_line
+        .split_whitespace()
+        .find_map(|token| token.strip_prefix("total="))
+        .unwrap_or("0")
+        .to_string();
+    let tag_reply = ctl_ok(
+        &sess,
+        &format!("omarchy-tag-window {trans_id} +d201-opaque-rule"),
+    );
+    assert_eq!(
+        tag_reply.trim_end(),
+        format!("ok wm-tag-window {trans_id} +d201-opaque-rule")
+    );
+    wait_opacity(
+        &trans_key,
+        1000,
+        1000,
+        false,
+        "D201 window-opaque rule re-eval",
+    );
+    let opaque_rule_state = sess.ctl("omarchy-state");
+    let opaque_rule_tags = state_window_tags(&opaque_rule_state, &trans_key);
+    for tag in [
+        "transparent",
+        "d201-opaque-rule",
+        "terminal*",
+        "transparent-window*",
+    ] {
+        assert!(
+            opaque_rule_tags.contains(&tag.to_string()),
+            "D201 window-opaque tag {tag} missing: {opaque_rule_state}"
+        );
+    }
+    wait_getprop(
+        &trans_addr,
+        "opacity",
+        "1\n",
+        "D201 window-opaque rule active getprop",
+    );
+    wait_getprop(
+        &trans_addr,
+        "opacity_inactive",
+        "1\n",
+        "D201 window-opaque rule inactive getprop",
+    );
+    focus_app(&sess, GTK_APP_ID);
+    wait_focus(&sess, &gtk_key, "D201 GTK focus window-opaque");
+    wait_quiet(&sess, "D201 window-opaque quiet");
+    let opaque_rule_frame = stable("D201 window-opaque frame");
+    assert_eq!(
+        pixel_at(&opaque_rule_frame, c_term.0, c_term.1),
+        s_term,
+        "D201 window-opaque terminal inactive pixel equals source"
+    );
+    assert_eq!(
+        pixel_at(&opaque_rule_frame, c_gtk.0, c_gtk.1),
+        blend(s_gtk, bg, 985),
+        "D201 window-opaque GTK active opacity pixel"
+    );
+    focus_app(&sess, "foot");
+    wait_focus(&sess, &trans_key, "D201 terminal focus window-opaque");
+    wait_adapter_active(&trans_addr, "D201 adapter terminal active window-opaque");
+    wait_getprop(
+        &trans_addr,
+        "opacity",
+        "1\n",
+        "D201 window-opaque terminal active getprop",
+    );
+    wait_quiet(&sess, "D201 window-opaque terminal quiet");
+    let reply = run_trans();
+    assert_trans(&reply, "ok\nok\n", "window-opaque script no-op");
+    wait_opacity(
+        &trans_key,
+        1000,
+        1000,
+        false,
+        "D201 window-opaque script no-op state",
+    );
+    wait_quiet(&sess, "D201 window-opaque script quiet");
+    let opaque_after_script = stable("D201 window-opaque after script frame");
+    assert_eq!(
+        pixel_at(&opaque_after_script, c_term.0, c_term.1),
+        s_term,
+        "D201 window-opaque stays 1/1 after script"
+    );
+
+    trans_foot.terminate();
+    trans_gtk.terminate();
+    wait_until(
+        || sess.status().get("wm_windows").map(String::as_str) == Some("0"),
+        T,
+        "D201 clients retired",
+    )
+    .expect("D201 clients retired");
+    assert!(lua.alive(), "D201 Lua adapter exited");
+    assert!(d201_hypr.alive(), "D201 hypr adapter exited");
+    d201_hypr.terminate();
+    lines.push(format!(
+        "scenario=window_transparency_toggle result=PASS claim=pikes_only script=omarchy-hyprland-window-transparency-toggle shim=private_path_hyprctl adapter=pikes-compat-lua+lua-5.5.1 rules=74 window_opaque_rule_rules=75 rule_unsupported_total={d201_rule_total} window_opaque_rule_unsupported_total={opaque_rule_total} getprop_initial=0.985,0.96 getprop_opaque=1,1 getprop_restored=0.985,0.96 active_opacity=985 inactive_opacity=960 opaque_pixel_equal_source=true rule_reeval_tag=true gtk_initial=1000,1000 gtk_tag_reeval=985,960 gtk_toggle_cycle=true pin_inactive_cycle=true special_dim_opacity_exact=true group_active_member_exact=true group_roundtrip_exact=true window_opaque_rule=1,1 window_opaque_pixel_undimmed=true window_opaque_script_noop=true worker_kill_preserved=true worker_pid_changed=true frame_exact=true lock_frame_exact=true lock_script_noop=true lock_dispatch_refused=true unlock_frame_exact=true ms={}",
+        t_transparency.elapsed().as_millis()
+    ));
+    lines.push(
+        "scenario=window_blur result=SKIP reason=window/layer blur, backdrop-filter and frosted glass are not rendered by the bounded software compositor; only bounded opacity alpha composition is claimed claim=pikes_only".to_string(),
+    );
+    lines.push(
+        "scenario=window_glassy_toggle result=SKIP reason=pinned toggles/window-glassy.lua combines global opacity 0.75 0.75 with blur/glassy effects; blur is unsupported and not rendered, so only the closed opacity rule capability (including 0.75 formatting) is unit-tested claim=pikes_only".to_string(),
     );
     lua.terminate();
     sess.quit();
@@ -8737,7 +9855,7 @@ fn omarchy_working_day_court_summary() {
         summary.push('\n');
     }
     write_text_artifact(&summary);
-    assert_eq!(pass, 26, "expected 26 PASS scenarios, got {pass}");
+    assert_eq!(pass, 27, "expected 27 PASS scenarios, got {pass}");
     assert!(skip >= 4, "expected honest SKIP lines");
     assert!(blocked >= 5, "expected honest BLOCKED lines");
     assert!(

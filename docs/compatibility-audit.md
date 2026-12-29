@@ -1630,3 +1630,47 @@ values must be `verified:<outcome>[:<mechanism>]` in the differential gate.
   (`field_count=76`), differential/physical/full certification. See
   `docs/decisions.md` D200, `docs/evidence.md` D200 and `docs/contracts.md`
   §101.
+- **D201 follow-up — per-window opacity rules, opaque override and stock
+  transparency toggle:** the closed shim rule allowlist now includes exact
+  `opacity` forms (`"0.985 0.96"`, `"1 1"`, `"0.75 0.75"`, `"1.0 override
+  1.0 override"`; 2-4 tokens, 0..=1, <=3 fractional digits, <=64 B) with
+  `override` precedence; malformed values are counted `opacity` unsupported
+  and never approximated. Pinned base install is 74 rule records with
+  `rule_unsupported=47` (opacity supported, no opacity reason; D196 was 51);
+  loading pinned `toggles/window-opaque.lua` adds rule 75 with the same 47
+  unsupported. Authority `core/wm.rs` owns per-window active/inactive
+  thousandths, independent `opaque` override (`1000/1000`, preserves rule
+  values), bounded post-map tag re-evaluation (max 4 pending, token/
+  generation/unlocked/window checks, preserves tag order/dynamic tags,
+  recomputes rule tags/opacity, rejects overflow, no feedback loop) and
+  `omarchy-set-window-opaque`; `session/surface.rs` selects active/inactive
+  from D188 ordinary focus truth (lock/control-lock inactive, unlock preview),
+  `session/status.rs` exposes `window_opacity=KEY,active,inactive,opaque`,
+  and IPC v9/renderer/worker/GL compose and preserve opacity (XRGB dim+
+  opacity, border, premultiplied ARGB, damage recompose, reuse equality,
+  no opaque occlusion unless 1000). Adapter `protocol.rs`/`policy.rs`
+  support optional tags on policy requests and 14-field opacity results;
+  `hypr_ipc.rs`/`hyprctl.rs` add closed address-only `getprop` for
+  `opacity`/`opacity_inactive` with exact `1`/`0`/trimmed decimal formatting
+  and `hl.dsp.window.set_prop({prop="opaque", value="true|false|toggle"})`;
+  `state.rs` parses bounded `window_opacity` and emits `window.update_rules`.
+  Real pinned `bin/omarchy-hyprland-window-transparency-toggle` proof in
+  `working-day-court-1798582997`/`-1798583024` (`window_transparency_toggle`
+  PASS; **27 PASS / 10 SKIP / 6 BLOCKED / 0 FAIL across 43**): getprop
+  0.985/0.96 -> opaque 1/1 -> restore 0.985/0.96, active 985/inactive 960/o
+  opaque-source pixel oracles, real GTK tag re-eval 1000/1000 -> 985/960,
+  window-opaque rule 1/1 undimmed, pinned inactive cycle, special dim+
+  opacity exact, group active-member/roundtrip exact, worker SIGKILL,
+  exact lock frame/script no-op/dispatch refusal/unlock frame restore.
+  `compat_lua_adapter` real-SHM active/inactive/tag-eval/opaque/recovery/
+  lock test, `hypr_ipc_adapter` getprop/set_prop real-shim test,
+  `omarchy_commands` bounded control tests; `test-1798582877` 665/0/51;
+  `budget-1798582927` PASS and `footprint-1798582963` `budget_verdict=yes`
+  (documented measured revisions), all oom_kill=0. Explicit non-claims:
+  window/layer blur, backdrop-filter and frosted-glass/`window-glassy.lua`
+  visual effects are not rendered (`window_blur`/`window_glassy_toggle` SKIP;
+  only closed opacity including `0.75 0.75` formatting unit-tested),
+  monitor-relative/pin/idle/rounding/titlebar rules remain unsupported/
+  counted, no diagnose schema change (`field_count=76`), no differential/
+  physical/full certification. See `docs/decisions.md` D201,
+  `docs/evidence.md` D201 and `docs/contracts.md` §102.

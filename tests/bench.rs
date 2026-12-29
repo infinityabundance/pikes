@@ -273,6 +273,7 @@ fn layer_meta() -> LayerMeta {
         src_y: 0,
         clip: pikes::core::ClipRect::NONE,
         dim: 0,
+        opacity: 1000,
     }
 }
 
@@ -2351,6 +2352,7 @@ fn primitive_layer(n: u64) -> Layer {
         src_y: 0,
         clip: pikes::core::ClipRect::NONE,
         dim: 0,
+        opacity: 1000,
     }
 }
 

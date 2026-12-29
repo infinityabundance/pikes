@@ -6,6 +6,8 @@ use super::*;
 use crate::core::input::LayerPopupInputSurface;
 use crate::core::wm::{CommandOutcome, WindowPolicy};
 
+const MAX_PENDING_EVALS: usize = 4;
+
 impl SessionState {
     pub(super) fn output_width(&self) -> u32 {
         self.config.output_width
@@ -24,6 +26,39 @@ impl SessionState {
 
     pub(super) fn wm_output_rect(&self) -> TileRect {
         TileRect::new(0, 0, self.output_width(), self.output_height())
+    }
+
+    /// Predicted actual ordinary focus for a tentative WM state: the
+    /// tentative focused window of a visible workspace when effective seat
+    /// ownership (unlocked; no layer/panel/popup/focus-grab override) resolves
+    /// to it. Used to choose active vs inactive per-window opacity at scene
+    /// build time (D188/D201).
+    pub(super) fn wm_opacity_active(&self, wm: &Wm, key: SurfaceKey) -> bool {
+        let preview = self.lock_unlock_preview;
+        if !preview && self.control_locked() {
+            return false;
+        }
+        if !preview && (self.input.lock_active() || self.lock_phase != SessionLockPhase::Unlocked) {
+            return false;
+        }
+        let root = self.hierarchy.root_of(key).unwrap_or(key);
+        let Some(focus) = wm.focused() else {
+            return false;
+        };
+        let focus_ok = if preview {
+            self.input.focused_window_unlocked_for(Some(focus)) == Some(focus)
+        } else {
+            self.input.focused_window_for(Some(focus)) == Some(focus)
+        };
+        focus == root
+            && wm.workspace_is_visible(wm.workspace_of(focus).unwrap_or(usize::MAX))
+            && focus_ok
+    }
+
+    /// Effective per-layer opacity in thousandths for one window root.
+    pub(super) fn wm_layer_opacity(&self, wm: &Wm, key: SurfaceKey) -> u16 {
+        let root = self.hierarchy.root_of(key).unwrap_or(key);
+        wm.window_opacity_for_focus(root, self.wm_opacity_active(wm, root))
     }
 
     /// Actual ordinary keyboard-focus recipient: the WM-focused window of the
@@ -577,6 +612,10 @@ impl SessionState {
             .unwrap_or_else(|| self.wm.clone());
         let output = self.wm_output_rect();
         let area = self.usable_area_for(&self.layer_stack);
+        let tag_target = match &command {
+            WmCommand::TagWindow { window, .. } => Some(*window),
+            _ => None,
+        };
         match candidate.apply_command_in(command, output, area) {
             CommandOutcome::Close(key) => {
                 if self.wm_send_close(key) {
@@ -590,13 +629,73 @@ impl SessionState {
                     }
                 }
             }
-            CommandOutcome::Changed => {
-                if let Err(err) = self.wm_try_apply(candidate, had_pending) {
+            CommandOutcome::Changed => match self.wm_try_apply(candidate, had_pending) {
+                Ok(()) => {
+                    if let Some(target) = tag_target {
+                        if self.pending_target.is_none() {
+                            let key = match target {
+                                Some(key) => Some(key),
+                                None => self.wm.focused(),
+                            };
+                            if let Some(key) = key {
+                                self.request_window_policy_eval(key);
+                            }
+                        }
+                    }
+                }
+                Err(err) => {
                     self.set_last_error(format!("wm transaction deferred: {err:?}"));
                 }
-            }
+            },
         }
         self.enforce_popup_grab_focus();
+    }
+
+    fn request_window_policy_eval(&mut self, key: SurfaceKey) {
+        if !self.config.wm_enabled
+            || self.lock_phase != SessionLockPhase::Unlocked
+            || self.core.lock_active()
+            || !self.adapter.rules_active()
+            || !self.wm.contains(key)
+        {
+            return;
+        }
+        if self.pending_evals.len() >= MAX_PENDING_EVALS {
+            self.adapter
+                .note_policy_fallback(adapter_ipc::PolicyFallback::Full);
+            return;
+        }
+        self.pending_evals.retain(|pending| pending.key != key);
+        let token = self.next_policy_token.max(1);
+        self.next_policy_token = token.saturating_add(1).max(1);
+        let generation = self.adapter.bindings_generation();
+        let workspace = (self.wm.workspace_of(key).unwrap_or(0) + 1) as u32;
+        let (class, title) = {
+            let (class, title) = self.window_labels(key);
+            (class.to_string(), title.to_string())
+        };
+        let tags: Vec<String> = self
+            .wm
+            .window_tags(key)
+            .iter()
+            .filter(|tag| !tag.ends_with('*'))
+            .cloned()
+            .collect();
+        if self
+            .adapter
+            .queue_policy_eval_request(token, generation, workspace, &class, &title, &tags)
+        {
+            self.pending_evals.push(PendingEval {
+                key,
+                token,
+                generation,
+                deadline: Instant::now() + Duration::from_millis(adapter_ipc::POLICY_DEADLINE_MS),
+            });
+            self.adapter.note_policy_eval_request();
+        } else {
+            self.adapter
+                .note_policy_fallback(adapter_ipc::PolicyFallback::QueueFull);
+        }
     }
 
     /// Dismiss an active popup grab when its root toplevel is no longer visible
@@ -1016,30 +1115,66 @@ impl SessionState {
     }
 
     pub(super) fn apply_policy_reply(&mut self, reply: adapter_ipc::PolicyReply) {
-        let Some(index) = self
+        if let Some(index) = self
             .pending_maps
+            .iter()
+            .position(|pending| pending.token == reply.token)
+        {
+            let generation_matches = reply.generation == self.pending_maps[index].generation
+                && reply.generation == self.adapter.bindings_generation();
+            let unlocked =
+                self.lock_phase == SessionLockPhase::Unlocked && !self.core.lock_active();
+            if !generation_matches || !unlocked || !self.adapter.connection_active() {
+                self.adapter.note_policy_stale();
+                let pending = self.pending_maps.remove(index);
+                self.adapter
+                    .note_policy_fallback(adapter_ipc::PolicyFallback::Stale);
+                self.wm_finish_pending_map(pending, None);
+                return;
+            }
+            let pending = self.pending_maps.remove(index);
+            self.adapter.note_policy_ok();
+            self.adapter.note_policy_unsupported(reply.unsupported);
+            self.bump_state_generation();
+            self.wm_finish_pending_map(pending, Some(&reply.policy));
+            return;
+        }
+        let Some(index) = self
+            .pending_evals
             .iter()
             .position(|pending| pending.token == reply.token)
         else {
             self.adapter.note_policy_stale();
             return;
         };
-        let generation_matches = reply.generation == self.pending_maps[index].generation
+        let generation_matches = reply.generation == self.pending_evals[index].generation
             && reply.generation == self.adapter.bindings_generation();
         let unlocked = self.lock_phase == SessionLockPhase::Unlocked && !self.core.lock_active();
-        if !generation_matches || !unlocked || !self.adapter.connection_active() {
+        let pending = self.pending_evals.remove(index);
+        if !generation_matches
+            || !unlocked
+            || !self.adapter.connection_active()
+            || !self.wm.contains(pending.key)
+        {
             self.adapter.note_policy_stale();
-            let pending = self.pending_maps.remove(index);
             self.adapter
                 .note_policy_fallback(adapter_ipc::PolicyFallback::Stale);
-            self.wm_finish_pending_map(pending, None);
             return;
         }
-        let pending = self.pending_maps.remove(index);
-        self.adapter.note_policy_ok();
+        self.adapter.note_policy_eval_ok();
         self.adapter.note_policy_unsupported(reply.unsupported);
-        self.bump_state_generation();
-        self.wm_finish_pending_map(pending, Some(&reply.policy));
+        let had_pending = self.pending_target.is_some();
+        let mut candidate = self
+            .pending_target
+            .as_ref()
+            .map(|pending_target| pending_target.wm.clone())
+            .unwrap_or_else(|| self.wm.clone());
+        candidate.copy_consumed_from(&self.wm);
+        if candidate.apply_window_rule_eval(pending.key, &reply.policy.tags, reply.policy.opacity) {
+            if let Err(err) = self.wm_try_apply(candidate, had_pending) {
+                self.set_last_error(format!("wm rule eval deferred: {err:?}"));
+            }
+        }
     }
 
     pub(super) fn fallback_pending_policy_token(
@@ -1055,10 +1190,22 @@ impl SessionState {
             let pending = self.pending_maps.remove(index);
             self.adapter.note_policy_fallback(fallback);
             self.wm_finish_pending_map(pending, None);
+            return;
+        }
+        if let Some(index) = self
+            .pending_evals
+            .iter()
+            .position(|pending| pending.token == token)
+        {
+            self.pending_evals.remove(index);
+            self.adapter.note_policy_fallback(fallback);
         }
     }
 
     pub(super) fn fallback_all_pending_maps(&mut self, fallback: adapter_ipc::PolicyFallback) {
+        for _ in std::mem::take(&mut self.pending_evals) {
+            self.adapter.note_policy_fallback(fallback);
+        }
         if self.pending_maps.is_empty() {
             return;
         }
@@ -1080,9 +1227,22 @@ impl SessionState {
                 .note_policy_fallback(adapter_ipc::PolicyFallback::Timeout);
             self.wm_finish_pending_map(pending, None);
         }
+        while let Some(index) = self
+            .pending_evals
+            .iter()
+            .position(|pending| now >= pending.deadline)
+        {
+            self.pending_evals.remove(index);
+            self.adapter
+                .note_policy_fallback(adapter_ipc::PolicyFallback::Timeout);
+        }
     }
 
     pub(super) fn cancel_pending_maps_for_lock(&mut self) {
+        for _ in std::mem::take(&mut self.pending_evals) {
+            self.adapter
+                .note_policy_fallback(adapter_ipc::PolicyFallback::Locked);
+        }
         if self.pending_maps.is_empty() {
             return;
         }
@@ -1098,6 +1258,15 @@ impl SessionState {
     }
 
     pub(super) fn cancel_pending_map_for_key(&mut self, key: SurfaceKey) {
+        if let Some(index) = self
+            .pending_evals
+            .iter()
+            .position(|pending| pending.key == key)
+        {
+            self.pending_evals.remove(index);
+            self.adapter
+                .note_policy_fallback(adapter_ipc::PolicyFallback::Client);
+        }
         let Some(index) = self
             .pending_maps
             .iter()

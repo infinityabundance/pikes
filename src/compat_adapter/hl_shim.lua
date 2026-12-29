@@ -950,8 +950,29 @@ function hl.window_rule(spec)
     end
     return nil
   end
+  local function opacity_value(value)
+    if type(value) ~= "string" or #value == 0 or #value > 64 then return nil end
+    local parts = {}
+    for token in value:gmatch("%S+") do parts[#parts + 1] = token end
+    if #parts < 2 or #parts > 4 then return nil end
+    local numbers, prev_number = 0, false
+    for _, token in ipairs(parts) do
+      if token == "override" then
+        if not prev_number then return nil end
+        prev_number = false
+      else
+        if numbers >= 2 or not (token:match("^%d%d?$") or token:match("^%d%d?%.%d%d?%d?$")) then return nil end
+        local n = tonumber(token)
+        if not n or n < 0 or n > 1 then return nil end
+        numbers = numbers + 1
+        prev_number = true
+      end
+    end
+    if numbers ~= 2 then return nil end
+    return table.concat(parts, " ")
+  end
   local float_v, center_v, full_v, max_v, nofocus_v = "", "", "", "", ""
-  local size_v, move_v, border_v, tile_v = "", "", "", ""
+  local size_v, move_v, border_v, tile_v, opacity_v = "", "", "", "", ""
   local tag_v = text(spec.tag)
   if spec.tag ~= nil and type(spec.tag) ~= "string" then
     reject("tag")
@@ -968,6 +989,13 @@ function hl.window_rule(spec)
         max_v = bool_value(value, "maximize")
       elseif key == "no_initial_focus" then
         nofocus_v = bool_value(value, "no_initial_focus")
+      elseif key == "opacity" then
+        local parsed = opacity_value(value)
+        if parsed ~= nil then
+          opacity_v = parsed
+        else
+          reject("opacity")
+        end
       elseif key == "tile" then
         if value == true then
           tile_v = "1"
@@ -1023,6 +1051,7 @@ function hl.window_rule(spec)
     nofocus_v,
     tile_v,
     tostring(unsupported),
+    opacity_v,
   }, "\t"))
 end
 

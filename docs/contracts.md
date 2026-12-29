@@ -12415,3 +12415,123 @@ accelerated paths.
   config, runtime `hl.config`/`hl.exec_cmd`/`hl.animation` effects, arbitrary
   Lua/commands/eval in the authority, diagnose schema change
   (`field_count=76`), differential/physical/full certification.
+
+## 102. Per-window opacity rules, opaque override and stock transparency toggle (D201)
+
+- **Pinned opacity rule contract.** `o.transparent_window(match, opacity)`
+  (`default/hypr/helpers.lua:412-414`) and pinned `windows.lua` rules pass an
+  opacity string; accepted forms are exactly two `0..=1` numbers with an
+  optional `override` marker after each (`"0.985 0.96"`, `"1 1"`,
+  `"0.75 0.75"`, `"1.0 override 1.0 override"`), 2-4 whitespace tokens, <=64
+  bytes, exact thousandths with up to 3 fractional digits (`0` <=> 0,
+  `1`/`1.0` <=> 1000, `0.985` <=> 985, `0.96` <=> 960, `0.75` <=> 750).
+  Malformed/expression/out-of-range/oversized values are counted by the
+  adapter/shim as explicit `opacity` unsupported properties (never
+  approximated or truncated, and never rejected as arbitrary expressions).
+  The shim emits a 17th rule field (empty when absent); parser accepts old
+  16-field records and rejects extra/early extra fields. Precedence:
+  non-override opacity applies in rule order (last wins), `override` opacity
+  wins over every non-override rule, and later `override` rules win among
+  overrides; `1 1` forces effective opacity 1000/1000 (also used by pinned
+  `toggles/window-opaque.lua` for `match.tag = "transparent-window"`).
+  Pinned base config yields 74 rule records and `rule_unsupported=47`
+  (opacity supported; no opacity reason); loading `window-opaque.lua` yields
+  75 rules and the same 47 unsupported. Only the closed `rule_match.rs`
+  matcher and bounded tag/opacity allowlist are evaluated; runtime
+  `hl.window_rule` remains ignored/counted.
+- **Authority per-window opacity and opaque state.** `src/core/wm.rs` stores
+  rule-derived `(active, inactive)` in thousandths (`0..=1000`, default
+  1000/1000) and an independent `opaque` bool; `opaque=true` forces effective
+  `1000/1000` without discarding rule opacity, and toggling it back restores
+  the rule values. `WmCommand::SetWindowOpaque` accepts explicit `true`/
+  `false` or `None` (toggle of the current opaque flag) over the resolved
+  target/focused window. `WindowPolicy.opacity` is applied atomically on
+  pre-map policy acceptance (values >1000 rejected, default 1000/1000).
+  Active vs inactive is chosen from D188 actual ordinary focus at scene build:
+  the WM-focused window of a visible workspace when it also owns effective
+  seat keyboard focus; control-locked or lock-engaged windows are inactive;
+  the unlock transition builds the restored `UnlockScene` with a post-unlock
+  focus preview because lock input is released in the same transaction. The
+  per-window opacity is not a focus change and never overrides border/geometry
+  state; pinned/special/group interactions use the existing visibility/focus
+  rules (only active member/visible workspaces compose at their effective
+  opacity; special dim and opacity compose independently).
+- **Bounded tag-triggered policy re-evaluation.** A successful
+  `TagWindow` change may queue one post-map policy re-evaluation for the
+  affected window (`policy? <token> <generation> <workspace> <class-hex>
+  <title-hex> <tags-hex>`, 7th optional bounded comma-separated dynamic-tag
+  field, <=8 tags/120 bytes, existing 6-field form still accepted). At most
+  4 pending evaluations exist (queue-full counted fallback), requests are
+  not issued while a WM target transaction is pending or when WM is disabled/
+  locked/no rules/disconnected, each has a bounded deadline and is validated
+  on reply for token, generation, unlocked state, active adapter connection
+  and existing window; stale/malformed/timeout/lock/client-cancel/disconnect/
+  reload replies mutate nothing and increment existing fallback counters
+  (`adapter_policy_fallback_*`), with
+  `adapter_policy_eval_requests/ok` and status
+  `adapter_policy_eval_pending`. Re-evaluation preserves existing tag order
+  and dynamic tags, keeps rule-applied `*` tags only while still produced,
+  appends new rule tags, replaces rule opacity (`None` resets to 1000/1000)
+  and rejects overflow (tags >8/32-byte tag/>120 total, opacity >1000)
+  without truncating. `policy` results accept old 12-field (no opacity) and
+  14-field (`<opacity-active> <opacity-inactive>` or `- -`) forms, values
+  0..=1000; a tag-triggered reply cannot itself request another tag change,
+  preventing feedback loops.
+- **Renderer, worker and IPC contract.** IPC is **version 9** (`LAYER_RECORD_
+  LEN=104`, `ARENA_LAYER_RECORD_LEN=120`, `PRESENT_PAYLOAD_LEN=80`,
+  `PRESENT_ARENA_PAYLOAD_LEN=96`; layer meta adds `opacity: u16` in
+  thousandths, validated `0..=1000` on encode/decode/receive). Software
+  composition applies: XRGB layer dim then opacity blend
+  `round((dim(src)*m + dst*(1000-m))/1000)` per BGR channel (alpha `0xFF`),
+  opacity-blended borders, premultiplied ARGB opacity blend with
+  combined denominator 255,000, and only `XRGB8888` with `opacity==1000` may
+  be treated as an opaque occluder; damage recomposition must equal the full
+  frame. Worker/in-process/GL reuse equality includes `dim` and `opacity`;
+  GL uses opacity as draw alpha and drops the opaque occlusion hint when
+  opacity != 1000. Presentation-worker SIGKILL restores the exact committed
+  opacity/tags/state/frame from authority-owned state on the same client
+  connection. Lock composes only lock surface/secure blank (ordinary windows
+  hidden regardless of opacity), refuses opacity mutation, and unlock
+  restores the exact pre-lock opacity frame/state.
+- **External adapter and control surface.** `src/session/status.rs` emits
+  forward-compatible `window_opacity=<conn>:<surface>,<active>,<inactive>,
+  <opaque>` (4-field `window_meta` unchanged; values bounded 0..=1000 and
+  bool); adapter state parser rejects malformed/short/extra/out-of-range/
+  unknown-window lines, defaults 1000/1000/false, and emits shared
+  `window.update_rules` events on opacity/opaque/tag/pin/floating changes.
+  `src/session/control.rs` accepts only
+  `omarchy-set-window-opaque WINDOW_ID true|false|toggle` (usage/invalid id/
+  invalid action/unknown window/WM not ready/locked errors, bounded response
+  `ok wm-set-window-opaque <id> <true|false>` truthfully reporting the
+  desired opaque flag). Hyprland adapter exposes closed
+  `getprop <address:0xhex> opacity|opacity_inactive` (address-only bounded
+  hex window ref; unknown window/class ref/other prop/malformed/extra/json
+  rejected) formatted exactly `1` (1000), `0` (0), or trimmed three-decimal
+  `0.xxx` (e.g. `0.985`, `0.96`, `0.75`; no trailing zeros, no newline inside
+  the value) and `hl.dsp.window.set_prop({ window=<address>, prop="opaque",
+  value="true"|"false"|"toggle" })` -> `omarchy-set-window-opaque <id>
+  true|false|toggle` (other props/values/extra/missing target rejected);
+  `hyprctl` shim validates bounded getprop args (`-j` rejected, exactly
+  window+prop, address hex <=16 digits) and response text. Adapter authority
+  line limit is bounded at 1024 bytes for the optional tag field. No
+  diagnose schema change (`field_count=76`).
+- **Evidence and non-claims.** `working-day-court-1798582997`/
+  `-1798583024` PASS 27/10/6/0 across 43 (`window_transparency_toggle` PASS
+  with real pinned config/script/GTK3/foot, `getprop_initial=0.985,0.96`,
+  `getprop_opaque=1,1`, `getprop_restored=0.985,0.96`, exact active 985 /
+  inactive 960 / opaque-source pixels, tag re-eval `1000/1000 -> 985/960`,
+  pinned special dim+opacity, group/pin, worker SIGKILL, lock/unlock exact
+  frames; `window_blur`/`window_glassy_toggle` SKIP);
+  `compat_lua_adapter` real-SHM active/inactive/tag-eval/opaque/recovery/
+  lock test; `hypr_ipc_adapter` getprop/set_prop real-shim test;
+  `omarchy_commands` bounded control tests; full `test-1798582877`
+  665/0/51; `budget-1798582927` PASS (46,129/47,050 total, renderer
+  2,032/2,075, adapter Rust 8,181/8,350, Lua shim 1,797/1,835, deployment
+  60,775/62,000, documented measured revisions) and `footprint-1798582963`
+  `budget_verdict=yes`, all `oom_kill=0`, `memory.max=17179869184`.
+  Non-claims: window/layer blur, backdrop-filter, frosted glass and
+  `window-glassy.lua` visual effects are not rendered; monitor-relative/pin/
+  idle/rounding/no_shadow/no_anim/titlebar rules, arbitrary Lua/commands/eval
+  in the authority, multi-output, physical GPU/DRM/seat/login,
+  differential/physical/full certification remain unverified; no diagnose
+  schema change (`field_count=76`).

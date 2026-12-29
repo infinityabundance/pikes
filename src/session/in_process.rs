@@ -26,6 +26,7 @@ pub(super) fn in_process_meta_eq(a: &LayerMeta, b: &LayerMeta) -> bool {
         && a.format == b.format
         && a.border == b.border
         && a.dim == b.dim
+        && a.opacity == b.opacity
 }
 
 pub(super) fn in_process_reused_layers(old: &[LayerMeta], next: &[LayerMeta]) -> u32 {
