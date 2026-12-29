@@ -61,6 +61,14 @@
   row's explicit success vocabulary plus fresh paired-court provenance
   (`compat-behavioral-evidence/1`), and presence of a global/object graph or
   matching failure/timeout outcomes is never behavioral compatibility.
+  D177 adds a bounded everyday real-application usability court
+  (`./lab/run usability-court`, `tests/usability_court.rs`,
+  `docs/contracts.md` §82) covering real GTK3/Qt6 editing, foot function/
+  control bytes, keypad/NumLock, real `de`/`fr` layouts with AltGr and dead-key
+  compose, live layout switching, worker recovery, lock isolation and Omarchy
+  media/PRINT token install/dispatch proof; actual audio/brightness/screenshot
+  system effects and plain single-token media/PRINT chords remain explicitly
+  SKIPped with reasons.
 
 # Part A — Laboratory profile (`pikes-omarchy-lab-profile/1`, implemented today)
 

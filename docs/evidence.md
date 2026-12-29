@@ -12653,3 +12653,58 @@ no host devices, no Python). Artifacts are fresh under `lab/artifacts/`.
   `budget_deployment_stripped_bytes` at 5,432,376 B; allocation-free id
   rendering brought it to 5,409,280 B with no ceiling change. See
   `docs/decisions.md` D176 and `docs/contracts.md` §81.
+
+### D177 evidence — everyday real-application usability court
+
+- **Fresh D177 validation (bounded lab, `./lab/run` only):**
+  `doctor-1798537712` PASS (cgroup v2 uid 1000, memory.max=4 GiB,
+  memory.swap.max=0, cpu.max=200000 100000, pids.max=256, no host
+  display/devices/network); `fmt-1798538223` PASS; `clippy-1798538226` PASS
+  (`--all-targets -D warnings`); `usability-court-1798538197`,
+  `-1798538210` and `-1798538227` PASS 3/3 deterministic (2.27–2.31 s,
+  artifact `usability-court-matrix.txt`); `lock-court-1798538281` PASS 4/0;
+  `lua-adapter-court-1798538285` PASS; `omarchy-court-1798538414` PASS 7/0
+  (first attempt `-1798538293` 6/1 on an unrelated global-shortcut recovery
+  `accepted_connections` 22→24 assertion); `test-1798538357` **592 passed /
+  0 failed / 47 ignored** (41 s, peak 245,280,768 B, swap.max=0, oom_kill=0);
+  `budget-1798538403` **PASS** (5 s, peak 87,945,216 B, oom_kill=0,
+  perf_court 25/25 trials PASS); `footprint-1798538410`
+  `budget_verdict=yes`. `real-apps-court` FAILED 1/1 twice
+  (`real-apps-court-1798538232`, `-1798538254`): its existing keyboard-popup
+  Down/Return assertion at `tests/real_apps_court.rs:1708` expects
+  `Option Alpha` while GTK activates `Option Beta`; no production code was
+  changed by D177 and that unrelated test remains unfixed.
+- **Scenario evidence (artifact lines).** Text editing GTK
+  `hello,helo,hel,xl,ab`, Qt `hello,ello,ell,el,qt`; terminal bytes
+  `[1b 4f 50 1b 5b 31 35 7e 1b 5b 32 34 7e 1b 5b 41 1b 5b 42 1b 5b 44 1b 5b 43
+  1b 03 04]`; keypad NumLock-on `[37 38 39 34 35 36 31 32 33 30 2b 2d 2a 2f 2e]`,
+  NumLock-off navigation `[1b 5b 48 1b 5b 41 1b 5b 44 1b 5b 43 1b 5b 46 1b 5b 42
+  1b 5b 32 7e]`; dead key GTK `entry=éw` PASS; German `über`, `äöüß`, AltGr
+  `@€`, French `éà`, restored US `y`, keymap_generation 1→5 / installs 0→4
+  with SurfaceClient keymap byte equality at every install; live us→de switch
+  with held key (keys_down 1→0, focus `2:4`, connections `1,2,3,4` retained);
+  worker recovery epoch 1→2 changing pid while retaining generation 5,
+  connections and focus and reaching final `partial`; lock isolation lock
+  client received 8 exact key events while GTK log stayed byte-identical,
+  then post-unlock `entry=ok`; Omarchy pinned install 154/49/66/39 skipped 98;
+  plain single-token media/PRINT minimal config records=1 skipped=3 with no
+  dispatch (SKIP); safe modified chords `ALT+XF86AudioRaiseVolume`,
+  `ALT+XF86MonBrightnessUp`, `SUPER+CTRL+PRINT` dispatch queued 0→3 and proof
+  lines exact; system effects SKIP with observed
+  `env_probe=[wpctl=absent pw-cli=absent pactl=present upower=present
+  hyprsunset=absent omasnap=absent slurp=absent grim=absent dbus_session=unset]`.
+- **Scope/limits.** software-headless 320x240, synthetic trusted input source,
+  GTK3 3.24.52/Qt6 6.12.1/foot 1.29.0/pikes-compat-lua Lua 5.5.1; no physical
+  GPU/seat/login/audio/DBus; actual volume/brightness/screenshot effects remain
+  SKIP; plain single-token Omarchy XF86/PRINT chords remain skipped by current
+  configured-chord policy (requires a modifier and only `description` option).
+- **Budget / footprint (fresh).** Authority production **42,609/43,100 SLOC**
+  in 49 files (`src/session/mod.rs` raw 6,817/6,830 unchanged); adapter Rust
+  4,005/4,030; Lua shim 790/800; client presentation 3,271/3,300; renderer
+  1,936/1,980; nested presenter 1,266/1,300; deployment **53,087/53,800
+  SLOC**; authority unstripped 36,563,120/37,300,000 B; stripped
+  4,273,104/4,300,000 B; deployment stripped 5,409,280/5,430,000 B; adapter
+  2,090,704/621,000 B; Hyprland adapter 1,848,240/515,176 B; deps 64/70/125;
+  ready RSS 5,488/6,144 KiB (budget), baseline 5,512/6,144 KiB (footprint);
+  idle CPU 0 ns / 0 ctx. See `docs/decisions.md` D177 and
+  `docs/contracts.md` §82.

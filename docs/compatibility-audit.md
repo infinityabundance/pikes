@@ -1005,3 +1005,29 @@ values must be `verified:<outcome>[:<mechanism>]` in the differential gate.
   no layout source and uses the default US fallback; no system XKB database,
   compose/dead keys, multi-layout groups or layout engine is claimed.
   Remaining observable and behavioural gaps stay open.
+- **D177 usability follow-up — everyday real-application court:**
+  `tests/usability_court.rs` + `tests/fixtures/terminal_keys.c` and
+  `./lab/run usability-court` establish the first permanent real-application
+  everyday-usability court (software-headless, trusted input source). Observed
+  PASSes cover real GTK3/Qt6 typing/Delete/Backspace/Home/End/arrows/selection,
+  real foot F1/F5/F12/arrows/Escape/Ctrl+C/Ctrl+D exact PTY bytes, compiled
+  `us` keypad KP7..KP0/add/subtract/multiply/divide/decimal with Num Lock
+  on/off, real `de`/`fr` keymap installs with SurfaceClient descriptor bytes,
+  German `über`/`äöüß`, AltGr Mod5 `@€`, GTK dead-key compose `éw`, French
+  `éà`, live us→de held-key switch, worker-kill recovery and lock input
+  isolation with exact app logs; Omarchy pinned install 154/49/66/39 skipped
+  98 and safe modified `ALT+XF86AudioRaiseVolume`/`ALT+XF86MonBrightnessUp`/
+  `SUPER+CTRL+PRINT` dispatch proof via real `pikes-compat-lua`. Observed
+  honest gaps: plain single-token pinned volume/brightness/PRINT chords are
+  skipped by the configured-chord policy (requires modifier, only
+  `description` option) and actual audio/brightness/screenshot system effects
+  are explicitly SKIPped (no audio/DBus/backlight/UPower/hyprsunset/omasnap/
+  slurp; grim only in optional compat layer). `real-apps-court` has an
+  unrelated existing keyboard-popup assertion failure (Down activates Option
+  Beta, test expects Alpha; observed twice). Fresh
+  `usability-court-1798538227` PASS 3/3 deterministic, `test-1798538357`
+  592/0/47, `budget-1798538403` PASS, `footprint-1798538410`
+  `budget_verdict=yes`, `lock-court-1798538281` PASS 4/0,
+  `lua-adapter-court-1798538285` PASS, `omarchy-court-1798538414` PASS 7/0;
+  see `docs/decisions.md` D177, `docs/evidence.md` D177 and
+  `docs/contracts.md` §82.

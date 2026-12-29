@@ -10606,3 +10606,81 @@ accelerated paths.
   failure diagnostics leak pixels/hashes/titles/app ids/focus labels/
   keycodes/raw input, diagnose field count changes, the socket test fails
   misleadingly as root instead of skipping, or budget gates fail.
+
+## 82. Everyday real-application usability court (D177)
+
+- **Entry point and scope.** `./lab/run usability-court` runs one ignored
+  summary test, `everyday_real_application_usability_court_summary` in
+  `tests/usability_court.rs`, using `--features lock-fixture,lab-hooks` inside
+  the bounded primary lab container. It compiles real GTK3 3.24.52 and Qt6
+  6.12.1 fixtures and `tests/fixtures/terminal_keys.c` offline with pinned
+  `gcc`/`g++`/`pkg-config`, launches unmodified foot 1.29.0 and real
+  `pikes-compat-lua`/Lua 5.5.1, and drives the production software-headless
+  `--wm` authority through the trusted input source (`input.sock`) with real
+  applications. Independent oracles are app state logs, PTY byte stream,
+  proof files and `SurfaceClient` keymap descriptor bytes; no authority
+  self-report establishes a scenario. Scope is software-headless 320x240,
+  synthetic trusted input source; physical GPU/seat/login/audio/DBus are not
+  covered.
+- **Text editing / terminal / keypad contracts.** GTK3 and Qt6 text editing
+  asserts exact `entry=` / `qt-entry=` lines for typing, Delete (evdev 111),
+  Backspace, Home/End, arrows, Shift+arrow selection and Ctrl+A replacement.
+  Real foot + `terminal_keys.c` raw termios PTY proof asserts exact bytes:
+  F1/F5/F12/Up/Down/Left/Right/Escape/Ctrl+C/Ctrl+D =
+  `1b 4f 50 1b 5b 31 35 7e 1b 5b 32 34 7e 1b 5b 41 1b 5b 42 1b 5b 44 1b 5b 43
+  1b 03 04`. With compiled `us` XKB layout, NumLock-on KP7..KP0/add/subtract/
+  multiply/divide/decimal produce `7894561230+-*/.`; NumLock-off keypad
+  navigation produces `1b 5b 48 1b 5b 41 1b 5b 44 1b 5b 43 1b 5b 46 1b 5b 42
+  1b 5b 32 7e`.
+- **International layout and live switch contract.** Real `xkbcli
+  compile-keymap --no-pretty --layout {us,de,fr}` text is installed in bounded
+  chunks through trusted input-source `keymap <total> <hex>` lines;
+  `keymap_generation` 1→5, `keymap_installs` 0→4 and the retained raw
+  SurfaceClient descriptor bytes are asserted at each install. German typing
+  asserts `über`, `äöüß`, AltGr Mod5 (ISO_Level3_Shift) `@€`, and dead-key
+  `dead_acute+e+w` composing to `éw` in real GTK3; French asserts `éà`; the
+  restored original default US descriptor asserts `y`. Live us→de switch with
+  a held key preserves `keys_down` (1→0), focus and active connections,
+  retains generation/focus through switch back, and subsequent typing follows
+  the active layout.
+- **Recovery and lock contracts.** Worker SIGKILL in the middle of GTK text
+  entry advances the epoch and changes `worker_pid` while retaining
+  `keymap_generation`, accepted/active client connections, keyboard focus and
+  prior app log lines; continued typing reaches the exact combined entry.
+  With a real GTK app focused, a trusted lock client locks the session; keys
+  sent through the input source reach only the lock client (8 exact events)
+  and the GTK log stays byte-identical; unlock restores focus and typing
+  reaches `entry=ok`.
+- **Omarchy media/PRINT and system-effect contract.** Real unmodified pinned
+  Omarchy config installed via `pikes-compat-lua` asserts existing counts
+  `records=154 native=49 aliases=66 globals=39 skipped=98 rejected=0`. Plain
+  single-token pinned `XF86AudioRaiseVolume`/`XF86MonBrightnessUp`/`PRINT`
+  chords are SKIPped with an explicit reason: configured authority chords
+  require a modifier and non-`description` options (`locked`/`repeating`) are
+  skipped; a minimal config with those exact tokens plus one valid native
+  binding installs `records=1 skipped=3` and dispatches no proof line. A
+  minimal safe adapter config binds the modified pinned tokens
+  `ALT+XF86AudioRaiseVolume`, `ALT+XF86MonBrightnessUp` and
+  `SUPER+CTRL+PRINT` to proof commands and asserts real dispatch queued 0→3
+  and exact proof lines `USABILITY_VOLUME_UP`, `USABILITY_BRIGHTNESS_UP`,
+  `USABILITY_SCREENSHOT`. Actual audio/brightness/screenshot system effects
+  are explicitly SKIPped with reasons (no audio/DBus server, no
+  backlight/UPower/hyprsunset, no omasnap/slurp; grim only in the optional
+  compat layer) and observed tool probe evidence is recorded in the artifact.
+- **Artifact/limits.** The test writes a bounded `usability-court-matrix.txt`
+  artifact (PASS/SKIP/NOT RUN lines with exact observed evidence, no pixels or
+  sensitive content) to `PIKES_ARTIFACT_DIR` and prints its path. It adds no
+  production code, crate, dependency, Cargo change or protocol change; test
+  and fixture files are outside production SLOC budgets.
+- **Evidence (fresh):** `usability-court-1798538197`/`-1798538210`/
+  `-1798538227` PASS 3/3 deterministic; `test-1798538357` 592/0/47;
+  `budget-1798538403` PASS; `footprint-1798538410` `budget_verdict=yes`;
+  `lock-court-1798538281` PASS 4/0; `lua-adapter-court-1798538285` PASS;
+  `omarchy-court-1798538414` PASS 7/0 (earlier `-1798538293` 6/1 unrelated
+  connection-count flake); `real-apps-court` FAIL 1/1 at its existing
+  keyboard-popup assertion (`-1798538232`, `-1798538254`, no production code
+  changed).
+- **Reverse if:** the court loses independent real-app/PTY/keymap-byte
+  oracles, claims actual audio/brightness/screenshot effects or plain
+  single-token media/PRINT support without evidence, or budget/footprint
+  gates fail.

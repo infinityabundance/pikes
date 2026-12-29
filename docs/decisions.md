@@ -12611,3 +12611,81 @@ integration or model is implemented.
   include pixels/hashes/titles/app ids/focus labels/keycodes/raw input, the
   diagnose schema changes, the root-dependent socket test fails or hangs under
   uid 0 instead of skipping with reason, or budget gates fail.
+
+## D177 — Everyday real-application usability court
+
+- **Findings.** Existing courts exercised compositor operations more deeply
+  than ordinary desktop usage; a missing Delete key or broken keypad/
+  international layout would not have been found by the existing matrices.
+  The trusted input source already supports normalized evdev key/modifier/
+  pointer events and staged XKB `keymap` installs, and real GTK3/Qt6/foot/
+  `pikes-compat-lua` fixtures are pinned in the primary image. Two real gaps
+  were observed: (1) pinned Omarchy volume/brightness/PRINT defaults are
+  single-token chords (no modifier) and/or carry `locked`/`repeating` options
+  that the current configured-chord policy skips (pinned install summary
+  `skipped=98`; a minimal config with the exact plain tokens plus one valid
+  native binding installed `records=1 skipped=3` and dispatched nothing);
+  (2) actual audio/brightness/screenshot system effects cannot be verified in
+  the bounded lab (no audio/DBus server, no backlight/UPower/hyprsunset, no
+  omasnap/slurp; grim only in the optional compat layer).
+- **Implementation.** New `tests/usability_court.rs` single ignored summary
+  test and tiny `tests/fixtures/terminal_keys.c` raw-PTY byte-proof fixture,
+  compiled offline with pinned `gcc`/`g++`/`pkg-config` (no new dependency,
+  Cargo/protocol changes or production code changes). `./lab/run
+  usability-court` (`lock-fixture,lab-hooks`, bounded
+  `PIKES_USABILITY_COURT_TIMEOUT=600`) drives real GTK3 3.24.52, Qt6 6.12.1,
+  unmodified foot 1.29.0 and real `pikes-compat-lua`/Lua 5.5.1 through the
+  production software-headless `--wm` authority and trusted input source;
+  independent oracles are app logs, PTY bytes, proof files and SurfaceClient
+  keymap bytes, never authority self-report. Coverage: GTK/Qt text editing
+  (typing, Delete evdev 111, Backspace, Home/End, arrows, Shift+arrow
+  selection, Ctrl+A, exact `entry=`/`qt-entry=` lines); foot F1/F5/F12,
+  arrows, Escape, Ctrl+C/Ctrl+D exact byte sequences; compiled `us` keymap
+  keypad KP7..KP0/add/subtract/multiply/divide/decimal and Num Lock on/off;
+  real `de`/`fr` keymap installs via `keymap <total> <hex>` with
+  generation/installs/client bytes oracle, German `über`/`äöüß`, AltGr Mod5
+  `@€`, dead-key `dead_acute+e` compose and French `éà`; live us→de switch
+  with a held key, focus/keys_down/connection retention and switch back;
+  worker SIGKILL recovery retaining keymap generation/connections/focus and
+  completing the exact app text; lock input isolation with ordinary app log
+  unchanged and typing resumed after unlock; Omarchy pinned install counts
+  (154/49/66/39, skipped 98) and minimal safe modified XF86/PRINT chord
+  dispatch proof; explicit SKIP lines for plain single-key chords and actual
+  system effects. `docs/contracts.md` §82 records the court contract.
+- **Tests.** `./lab/run usability-court`: 3/3 deterministic PASS
+  (`usability-court-1798538197`, `-1798538210`, `-1798538227`) with exact
+  artifact lines including `dead_key_compose PASS output=entry=éw`,
+  `terminal_keys` bytes `1b4f50 1b5b31357e 1b5b32347e … 03 04`, keypad on
+  `7894561230+-*/.` and NumLock-off navigation, keymap generation 1→5 /
+  installs 0→4, worker recovery epoch 1→2 retaining generation 5 and
+  connections, lock isolation 8 lock-client events with unchanged app log,
+  and safe shortcut proof `USABILITY_VOLUME_UP/USABILITY_BRIGHTNESS_UP/
+  USABILITY_SCREENSHOT`.
+- **Validation (fresh bounded lab, `./lab/run` only):**
+  `doctor-1798537712` PASS (uid 1000; 4 GiB/0 swap/2 CPU/256 PID, no
+  network/host paths); `fmt-1798538223` PASS; `clippy-1798538226` PASS;
+  `usability-court-1798538197`/`-1798538210`/`-1798538227` PASS;
+  `lock-court-1798538281` PASS 4/0; `lua-adapter-court-1798538285` PASS;
+  `omarchy-court-1798538414` PASS 7/0 (first attempt `-1798538293` 6/1 on an
+  unrelated global-shortcut recovery `accepted_connections` 22→24 assertion);
+  `test-1798538357` **592 passed / 0 failed / 47 ignored**;
+  `budget-1798538403` **PASS** (5 s, peak 87,945,216 B, OOM 0);
+  `footprint-1798538410` `budget_verdict=yes`. `real-apps-court` was invoked
+  twice (`-1798538232`, `-1798538254`) and FAILED 1/1 at its existing
+  keyboard-popup assertion `tests/real_apps_court.rs:1708` (Down selects
+  `Option Beta`, assertion expects `Option Alpha`); this diff changes no
+  production code and leaves that unrelated test unfixed.
+- **Budget / footprint.** Authority production **42,609 / 43,100 SLOC** in 49
+  files (`src/session/mod.rs` raw 6,817/6,830 unchanged); adapter Rust
+  4,005/4,030; Lua shim 790/800; client presentation 3,271/3,300; renderer
+  1,936/1,980; nested presenter 1,266/1,300; deployment **53,087 / 53,800
+  SLOC**; authority unstripped 36,563,120/37,300,000 B; stripped
+  4,273,104/4,300,000 B; deployment stripped 5,409,280/5,430,000 B; adapter
+  2,090,704/621,000 B; Hyprland adapter 1,848,240/515,176 B; deps 64/70/125;
+  ready RSS 5,488/6,144 KiB (budget), baseline 5,512/6,144 KiB (footprint);
+  idle CPU 0 ns / 0 ctx. No ceiling revision; test/fixture files are outside
+  production SLOC.
+- **Reverse if:** the court drops independent app/PTY/keymap-byte oracles,
+  actual system effects are claimed without evidence, plain single-token
+  media/PRINT policy or dispatch proof is overstated, keymap/live-switch/
+  worker/lock evidence regresses, or budget/footprint gates fail.
