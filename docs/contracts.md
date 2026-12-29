@@ -9431,3 +9431,92 @@ accelerated paths.
   accepts control/oversize args, falls back to `/tmp`/host Hyprland, hangs
   unbounded, logs raw args/titles, changes adapter server mode when argv0 is
   not `hyprctl`, or any real-shell leaf logs missing-`hyprctl` warnings again.
+
+## 65. Extended boundary court for D153 toplevel input regions and D154 idle notifications (D156, schedule unchanged 100,000)
+
+- **Scope / dependency boundary.** Test/docs-only extension of
+  `tests/primitives_campaign.rs` plus test-only helpers on
+  `tests/common/mod.rs::WmFixtureClient` (`set_input_region`,
+  `clear_input_region`, `commit_surface_state` reusing the existing
+  `wl_region`/compositor fixture pattern) and D156 docs. The five-sub-court
+  union stays exactly **100,000** recoveries (20,000 per sub-court); only
+  `boundary_shell_protocols` (court id 35) gains the D153 toplevel input-region
+  and D154 `ext-idle-notify-v1` v2 boundaries. No production `src/`,
+  dependency, `Cargo.lock`, lab image/manifest/lock or existing sub-court
+  assertion change; historical D152 artifacts remain unchanged. The campaign
+  remains `#[ignore]`, invoked through `./lab/run primitives-campaign`
+  (release+`lab-hooks`, bounded container, one worker SIGKILL/recovery per
+  iteration).
+- **D153 toplevel `wl_surface.set_input_region` branch.** Every 8th global
+  schedule index resolves the tiled toplevel under the existing exposed point
+  `(250,100)` from the workspace key (`win_a` or `win_b`), sets that client's
+  input region empty with a state-only `wl_surface.commit` (no new buffer),
+  moves the synthetic pointer there and asserts `pointer_focus` leaves the
+  target (`!= target_key`; no other surface/layer is assumed at the point) and
+  `keyboard_focus` is unchanged. It then clears the region (whole-surface
+  protocol default via state-only commit) and asserts focus returns to the
+  target, moving the pointer back to the existing overlay point. Every 32nd
+  index at offset 8 (`global_index % 32 == 8`, non-lock phase) holds the empty
+  region across that iteration's presentation-worker SIGKILL/recovery, asserts
+  the target is still click-through after recovery, then restores and asserts
+  focus returns. Existing layer/focus-grab pointer assertions remain unchanged.
+- **D154 `ext-idle-notify-v1` v2 branch.** One long-lived real
+  `wayland-client` idle connection (seat + `ext_idle_notifier_v1` version 2)
+  joins the court before the base connection-id snapshot and is counted in
+  `expected_accepted`/base active ids. Every 32nd index at offset 24
+  (`global_index % 32 == 24`, non-lock phase) creates one
+  `ext_idle_notification_v1` with timeout 0 on that connection's seat,
+  alternating `get_idle_notification` and v2 `get_input_idle_notification`,
+  waits boundedly for exactly one `idled` and zero `resumed`. The worker is
+  then SIGKILLed/recovered; before any seat input the branch asserts the
+  notification object still exists with exactly `[Idled]` (no duplicate
+  `idled`, no recovery-induced `resumed`). Genuine synthetic seat activity
+  (existing `synthetic-pointer-move` path) then yields exactly one `resumed`,
+  zero-timeout re-arms exactly one more `idled` with exact event sequence
+  `[Idled, Resumed, Idled]` (no duplicate/spec-invalid events), then the
+  notification is destroyed with a clean roundtrip. Idle client events are
+  drained on every exercise to avoid outbound-buffer disconnects; all waits
+  use the existing bounded `T`/poll helpers.
+- **Counters / invariants.** `PrimitiveCounts` / `PrimitiveCourtStats`
+  accumulation/merge and JSON/summary output add
+  `boundary_toplevel_region_empty`, `boundary_toplevel_region_restored`,
+  `boundary_toplevel_region_recovery`, `boundary_idle_created`,
+  `boundary_idle_idled`, `boundary_idle_recovery`, `boundary_idle_resumed`,
+  `boundary_idle_destroyed` and `boundary_idle_input_variant` (all included in
+  the existing `boundary_counters_total` receipt aggregate via the counter
+  macro). When a completed shard range includes a scheduled branch index, the
+  court asserts the corresponding new counters are nonzero (skip only when the
+  range has no such index or the shard stopped incomplete on `max_seconds`).
+  Existing zero-invariant totals (`forbidden_frames`, `reconnect_events`,
+  `raw_leak_events`, `wrong_target_events`, `stale_completion_accepts`) remain
+  strictly 0 and unchanged.
+- **Smoke evidence (fresh, bounded, serial).**
+  `./lab/run primitives-campaign --shards 100 --shard 0 --timeout 300` ->
+  `primitives-campaign-1798504959` **PASS 1,000/1,000** (200 per sub-court,
+  remaining 0, `oom_kill=0`; total wall 13,803 ms, container peak
+  617,381,888 B; boundary court wall 1,307 ms, detect µs
+  414/1,032/1,121/1,164, recover µs 1,321/2,468/2,596/2,649,
+  verify-after-detect µs 921/1,629/1,768/1,846, FD 28–28, RSS
+  6,208–6,292 KiB span/growth 84/84 over 180 samples; new counters: toplevel
+  region empty 25/restored 25/recovery 6, idle created 6/idled 6/recovery
+  6/resumed 6/destroyed 6/input-variant 3; all zero invariants 0).
+  `./lab/run test` -> `test-1798504988` **PASS 538 passed / 0 failed /
+  46 ignored** (duration 72 s, peak 2,442,440,704 B, `oom_kill=0`);
+  `./lab/run fmt` -> `fmt-1798504931` PASS; `./lab/run clippy` ->
+  `clippy-1798504949` PASS; `./lab/run doctor` -> `doctor-1798504926` PASS.
+  Budget/footprint NOT RUN (test/docs-only; production `src/` unchanged and
+  tests excluded from budgets).
+- **Non-claims.** Same headless software-worker/synthetic-Wayland-client/real
+  authority path scope as §46/§62; no physical GPU/DRM/KMS/scanout/physical
+  input/seat/login, no real toolkit/browser, no nested parent-hidden
+  placement, no accelerated/device-loss/authority-crash claim; idle branch
+  tests the bounded no-inhibitor v2 notification subset only (no
+  `zwp_idle_inhibit_manager_v1`); paused-restore latencies include harness
+  hold.
+- **Reverse if:** the five-sub-court union diverges from 100,000, the D153
+  toplevel region or D154 idle branches are skipped on a completed range that
+  schedules them, toplevel empty region alters keyboard focus or fails to
+  persist across worker replacement, idle notifications duplicate/misorder
+  events across recovery or activity, idle connection identity changes, any
+  zero-invariant counter becomes nonzero, or post-warmup FD/RSS growth becomes
+  unbounded.

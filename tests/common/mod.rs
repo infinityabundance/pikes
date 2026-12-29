@@ -2585,6 +2585,40 @@ impl WmFixtureClient {
         let _ = self.conn.flush();
     }
 
+    fn region(&self, rects: &[FixtureRegionRect]) -> wl_region::WlRegion {
+        let region = self.compositor.create_region(&self.qh, ());
+        for rect in rects {
+            match rect.op {
+                FixtureRegionOp::Add => region.add(rect.x, rect.y, rect.width, rect.height),
+                FixtureRegionOp::Subtract => {
+                    region.subtract(rect.x, rect.y, rect.width, rect.height)
+                }
+            }
+        }
+        region
+    }
+
+    /// Set a wl_surface input region for the next commit. An empty slice sets
+    /// an empty region (fully click-through).
+    pub fn set_input_region(&mut self, rects: &[FixtureRegionRect]) -> Result<(), String> {
+        let region = self.region(rects);
+        self.surface.set_input_region(Some(&region));
+        region.destroy();
+        self.conn.flush().map_err(|e| format!("flush: {e:?}"))
+    }
+
+    /// Reset the wl_surface input region to the protocol default whole surface.
+    pub fn clear_input_region(&mut self) -> Result<(), String> {
+        self.surface.set_input_region(None);
+        self.conn.flush().map_err(|e| format!("flush: {e:?}"))
+    }
+
+    /// Commit pending surface state without attaching a new buffer.
+    pub fn commit_surface_state(&mut self) -> Result<(), String> {
+        self.surface.commit();
+        self.conn.flush().map_err(|e| format!("flush: {e:?}"))
+    }
+
     pub fn toplevel_configures(&self) -> &[ToplevelConfigureRecord] {
         &self.state.toplevel_configures
     }

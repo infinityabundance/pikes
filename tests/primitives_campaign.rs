@@ -57,11 +57,21 @@
 //!   layer `wl_surface.set_input_region` empty click-through, add/subtract/clear
 //!   and committed state-only updates; occasional lock transition with grab
 //!   clearing, shortcut suppression, foreign-control refusal and restoration
-//!   preserving connection identity; bounded FD/RSS.
+//!   preserving connection identity; D153 bounded toplevel
+//!   `wl_surface.set_input_region` empty click-through (state-only commit,
+//!   keyboard focus unchanged), restore-to-whole and held-empty-region
+//!   persistence across worker SIGKILL/recovery; D154 bounded
+//!   `ext-idle-notify-v1` v2 notification creation (timeout 0, alternating
+//!   `get_idle_notification`/`get_input_idle_notification`), exactly one
+//!   `idled`, coherent state across worker recovery with no duplicate event,
+//!   one `resumed` on genuine seat activity, re-arm and clean destroy; bounded
+//!   FD/RSS.
 //!
-//! D152 keeps the union at exactly 100,000 (five 20,000 sub-courts); the full
-//! 100,000-recovery run for this revised schedule is pending a separate
-//! release run (only bounded smoke evidence is recorded for D152).
+//! D152 kept the union at exactly 100,000 (five 20,000 sub-courts) and its full
+//! 100,000-recovery PASS remains historical. D156 keeps the same five 20,000
+//! split (union exactly 100,000) and extends only the
+//! `boundary_shell_protocols` sub-court with the D153 toplevel input-region and
+//! D154 idle-notification boundaries; see `docs/decisions.md` D156.
 //!
 //! Shard/resume semantics:
 //! - `PIKES_PRIMITIVES_SHARD` (0-based, default 0) and `PIKES_PRIMITIVES_SHARDS`
@@ -625,6 +635,15 @@ macro_rules! for_each_primitive_count {
             boundary_no_reconnect_checks,
             boundary_no_leak_checks,
             boundary_cleanup_checks,
+            boundary_toplevel_region_empty,
+            boundary_toplevel_region_restored,
+            boundary_toplevel_region_recovery,
+            boundary_idle_created,
+            boundary_idle_idled,
+            boundary_idle_recovery,
+            boundary_idle_resumed,
+            boundary_idle_destroyed,
+            boundary_idle_input_variant,
             forbidden_frames,
             reconnect_events,
             raw_leak_events,
@@ -703,6 +722,15 @@ macro_rules! for_each_boundary_count {
             boundary_no_reconnect_checks,
             boundary_no_leak_checks,
             boundary_cleanup_checks,
+            boundary_toplevel_region_empty,
+            boundary_toplevel_region_restored,
+            boundary_toplevel_region_recovery,
+            boundary_idle_created,
+            boundary_idle_idled,
+            boundary_idle_recovery,
+            boundary_idle_resumed,
+            boundary_idle_destroyed,
+            boundary_idle_input_variant,
         );
     };
 }
@@ -868,6 +896,15 @@ struct PrimitiveCounts {
     boundary_no_reconnect_checks: u64,
     boundary_no_leak_checks: u64,
     boundary_cleanup_checks: u64,
+    boundary_toplevel_region_empty: u64,
+    boundary_toplevel_region_restored: u64,
+    boundary_toplevel_region_recovery: u64,
+    boundary_idle_created: u64,
+    boundary_idle_idled: u64,
+    boundary_idle_recovery: u64,
+    boundary_idle_resumed: u64,
+    boundary_idle_destroyed: u64,
+    boundary_idle_input_variant: u64,
     forbidden_frames: u64,
     reconnect_events: u64,
     raw_leak_events: u64,
@@ -4845,6 +4882,12 @@ use wayland_client::protocol::{wl_output, wl_registry, wl_seat};
 use wayland_client::{
     delegate_noop, event_created_child, Connection, Dispatch, EventQueue, Proxy, QueueHandle,
 };
+use wayland_protocols::ext::idle_notify::v1::client::ext_idle_notification_v1::{
+    self as bnd_idle_notification_proto, ExtIdleNotificationV1,
+};
+use wayland_protocols::ext::idle_notify::v1::client::ext_idle_notifier_v1::{
+    self as bnd_idle_notifier_proto, ExtIdleNotifierV1,
+};
 use wayland_protocols_wlr::foreign_toplevel::v1::client::zwlr_foreign_toplevel_handle_v1::{
     self as bnd_wlr_handle_proto, ZwlrForeignToplevelHandleV1,
 };
@@ -5972,6 +6015,288 @@ impl BndAdapterClient {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BndIdleEvent {
+    Idled,
+    Resumed,
+}
+
+#[derive(Default)]
+struct BndIdleObs {
+    idled: usize,
+    resumed: usize,
+    events: Vec<BndIdleEvent>,
+}
+
+#[derive(Default)]
+struct BndIdleState {
+    notifications: BTreeMap<u32, BndIdleObs>,
+}
+
+impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for BndIdleState {
+    fn event(
+        _state: &mut Self,
+        _proxy: &wl_registry::WlRegistry,
+        _event: wl_registry::Event,
+        _data: &GlobalListContents,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<ExtIdleNotifierV1, ()> for BndIdleState {
+    fn event(
+        _state: &mut Self,
+        _proxy: &ExtIdleNotifierV1,
+        _event: bnd_idle_notifier_proto::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<ExtIdleNotificationV1, ()> for BndIdleState {
+    fn event(
+        state: &mut Self,
+        proxy: &ExtIdleNotificationV1,
+        event: bnd_idle_notification_proto::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        let id = proxy.id().protocol_id();
+        let obs = state.notifications.entry(id).or_default();
+        match event {
+            bnd_idle_notification_proto::Event::Idled => {
+                obs.idled += 1;
+                obs.events.push(BndIdleEvent::Idled);
+            }
+            bnd_idle_notification_proto::Event::Resumed => {
+                obs.resumed += 1;
+                obs.events.push(BndIdleEvent::Resumed);
+            }
+            _ => {}
+        }
+    }
+}
+
+delegate_noop!(BndIdleState: ignore wl_seat::WlSeat);
+
+struct BndIdleClient {
+    conn: Connection,
+    event_queue: EventQueue<BndIdleState>,
+    state: BndIdleState,
+    globals: GlobalList,
+    seat: wl_seat::WlSeat,
+    notifier: ExtIdleNotifierV1,
+    notifications: BTreeMap<usize, (u32, ExtIdleNotificationV1)>,
+}
+
+impl BndIdleClient {
+    fn connect(socket_path: &Path) -> Result<Self, String> {
+        let stream = std::os::unix::net::UnixStream::connect(socket_path)
+            .map_err(|e| format!("connect idle: {e}"))?;
+        let conn = Connection::from_socket(stream).map_err(|e| format!("from_socket: {e:?}"))?;
+        let (globals, event_queue) =
+            registry_queue_init::<BndIdleState>(&conn).map_err(|e| format!("globals: {e:?}"))?;
+        let qh = event_queue.handle();
+        let seat: wl_seat::WlSeat = globals
+            .bind(&qh, 5..=5, ())
+            .map_err(|e| format!("bind wl_seat: {e:?}"))?;
+        let notifier: ExtIdleNotifierV1 = globals
+            .bind(&qh, 2..=2, ())
+            .map_err(|e| format!("bind ext_idle_notifier_v1: {e:?}"))?;
+        conn.flush().map_err(|e| format!("flush: {e:?}"))?;
+        let mut client = Self {
+            conn,
+            event_queue,
+            state: BndIdleState::default(),
+            globals,
+            seat,
+            notifier,
+            notifications: BTreeMap::new(),
+        };
+        client.roundtrip()?;
+        Ok(client)
+    }
+
+    fn advertised_version(&self, interface: &str) -> Option<u32> {
+        self.globals.contents().with_list(|list| {
+            list.iter()
+                .find(|global| global.interface == interface)
+                .map(|global| global.version)
+        })
+    }
+
+    fn roundtrip(&mut self) -> Result<(), String> {
+        self.conn.flush().map_err(|e| format!("flush: {e:?}"))?;
+        self.event_queue
+            .roundtrip(&mut self.state)
+            .map_err(|e| format!("roundtrip: {e:?}"))?;
+        Ok(())
+    }
+
+    fn create_notification(
+        &mut self,
+        label: usize,
+        timeout: u32,
+        input_variant: bool,
+    ) -> Result<(), String> {
+        let qh = self.event_queue.handle();
+        let notification = if input_variant {
+            self.notifier
+                .get_input_idle_notification(timeout, &self.seat, &qh, ())
+        } else {
+            self.notifier
+                .get_idle_notification(timeout, &self.seat, &qh, ())
+        };
+        let id = notification.id().protocol_id();
+        self.state.notifications.insert(id, BndIdleObs::default());
+        self.notifications.insert(label, (id, notification));
+        self.conn.flush().map_err(|e| format!("flush: {e:?}"))
+    }
+
+    fn destroy_notification(&mut self, label: usize) -> Result<(), String> {
+        let (id, notification) = self
+            .notifications
+            .remove(&label)
+            .ok_or_else(|| format!("notification {label} missing"))?;
+        self.state.notifications.remove(&id);
+        notification.destroy();
+        self.conn.flush().map_err(|e| format!("flush: {e:?}"))
+    }
+
+    fn notification_id(&self, label: usize) -> Result<u32, String> {
+        self.notifications
+            .get(&label)
+            .map(|(id, _)| *id)
+            .ok_or_else(|| format!("notification {label} missing"))
+    }
+
+    fn idled_count(&self, label: usize) -> usize {
+        self.notification_id(label)
+            .ok()
+            .and_then(|id| self.state.notifications.get(&id))
+            .map_or(0, |obs| obs.idled)
+    }
+
+    fn resumed_count(&self, label: usize) -> usize {
+        self.notification_id(label)
+            .ok()
+            .and_then(|id| self.state.notifications.get(&id))
+            .map_or(0, |obs| obs.resumed)
+    }
+
+    fn events(&self, label: usize) -> Vec<BndIdleEvent> {
+        self.notification_id(label)
+            .ok()
+            .and_then(|id| self.state.notifications.get(&id))
+            .map_or_else(Vec::new, |obs| obs.events.clone())
+    }
+
+    fn wait_idled(&mut self, label: usize, count: usize, timeout: Duration) -> Result<(), String> {
+        let id = self.notification_id(label)?;
+        self.wait_until(
+            timeout,
+            |state| {
+                state
+                    .notifications
+                    .get(&id)
+                    .is_some_and(|obs| obs.idled >= count)
+            },
+            &format!("boundary idle notification {label} idled count {count}"),
+        )
+    }
+
+    fn wait_resumed(
+        &mut self,
+        label: usize,
+        count: usize,
+        timeout: Duration,
+    ) -> Result<(), String> {
+        let id = self.notification_id(label)?;
+        self.wait_until(
+            timeout,
+            |state| {
+                state
+                    .notifications
+                    .get(&id)
+                    .is_some_and(|obs| obs.resumed >= count)
+            },
+            &format!("boundary idle notification {label} resumed count {count}"),
+        )
+    }
+
+    fn drain_now(&mut self) -> Result<(), String> {
+        self.event_queue
+            .dispatch_pending(&mut self.state)
+            .map_err(|e| format!("dispatch: {e:?}"))?;
+        if let Some(guard) = self.event_queue.prepare_read() {
+            let fd = guard.connection_fd();
+            let mut pfds = [PollFd::from_borrowed_fd(fd, PollFlags::IN)];
+            let ts = Timespec {
+                tv_sec: 0,
+                tv_nsec: 0,
+            };
+            let ready = matches!(poll(&mut pfds, Some(&ts)), Ok(n) if n > 0);
+            if ready {
+                match guard.read() {
+                    Ok(_) => {}
+                    Err(WaylandError::Io(e)) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                    Err(e) => return Err(format!("read: {e:?}")),
+                }
+            } else {
+                drop(guard);
+            }
+        }
+        self.event_queue
+            .dispatch_pending(&mut self.state)
+            .map_err(|e| format!("dispatch: {e:?}"))?;
+        Ok(())
+    }
+
+    fn wait_until<F>(&mut self, timeout: Duration, mut pred: F, what: &str) -> Result<(), String>
+    where
+        F: FnMut(&BndIdleState) -> bool,
+    {
+        let deadline = Instant::now() + timeout;
+        loop {
+            self.event_queue
+                .dispatch_pending(&mut self.state)
+                .map_err(|e| format!("dispatch: {e:?}"))?;
+            if pred(&self.state) {
+                return Ok(());
+            }
+            if Instant::now() >= deadline {
+                return Err(format!("timeout waiting for {what}"));
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let ms = remaining.as_millis().clamp(1, 10) as i64;
+            let ts = Timespec {
+                tv_sec: 0,
+                tv_nsec: ms * 1_000_000,
+            };
+            let Some(guard) = self.event_queue.prepare_read() else {
+                continue;
+            };
+            let fd = guard.connection_fd();
+            let mut pfds = [PollFd::from_borrowed_fd(fd, PollFlags::IN)];
+            let ready = matches!(poll(&mut pfds, Some(&ts)), Ok(n) if n > 0);
+            if ready {
+                match guard.read() {
+                    Ok(_) => {}
+                    Err(WaylandError::Io(e)) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                    Err(e) => return Err(format!("read: {e:?}")),
+                }
+            } else {
+                drop(guard);
+            }
+        }
+    }
+}
+
 fn bnd_ctl_ok(sess: &SessionProc, command: &str) -> String {
     let response = sess.ctl(command);
     assert!(
@@ -6537,6 +6862,13 @@ fn run_boundary_shell_protocols(
     });
     counts.boundary_shortcut_register += 1;
 
+    let mut idle = BndIdleClient::connect(&sess.socket_path).expect("boundary idle client");
+    assert_eq!(
+        idle.advertised_version("ext_idle_notifier_v1"),
+        Some(2),
+        "boundary ext_idle_notifier_v1 must advertise version 2"
+    );
+
     let base_status = sess.status();
     let base_ids_sorted = sorted_ids(&base_status);
     let base_len = base_ids_sorted.len() as u64;
@@ -6545,7 +6877,7 @@ fn run_boundary_shell_protocols(
     let mut current_pid = status_u64(&base_status, "worker_pid") as u32;
     let mut trend = TrendCollector::new(len);
 
-    for (ordinal, global_index) in range.enumerate() {
+    for (ordinal, global_index) in range.clone().enumerate() {
         if deadline.expired() {
             break;
         }
@@ -6787,6 +7119,69 @@ fn run_boundary_shell_protocols(
         );
         counts.boundary_region_subtract_hole += 1;
         bnd_move_expect(&sess, 5, 5, &over_key, "boundary region recovery point");
+
+        let toplevel_key_a = str_field(&window_entry_from_ws(&ws, APP_BND_A), "key").to_string();
+        let toplevel_key_b = str_field(&window_entry_from_ws(&ws, APP_BND_B), "key").to_string();
+        let toplevel_is_a = toplevel_key == toplevel_key_a;
+        assert!(
+            toplevel_is_a || toplevel_key == toplevel_key_b,
+            "boundary exposed point key {toplevel_key} must name win_a or win_b ({toplevel_key_a}/{toplevel_key_b})"
+        );
+        let toplevel_hold_region = global_index % 32 == 8;
+        if global_index % 8 == 0 {
+            let keyboard_before = status_field(&sess.status(), "keyboard_focus").to_string();
+            {
+                let target = if toplevel_is_a {
+                    &mut win_a
+                } else {
+                    &mut win_b
+                };
+                target
+                    .set_input_region(&[])
+                    .expect("boundary toplevel empty region");
+                target
+                    .commit_surface_state()
+                    .expect("boundary toplevel empty state commit");
+            }
+            bnd_ctl_ok(&sess, "synthetic-pointer-move 250 100");
+            fast_wait_status(
+                &sess,
+                "boundary toplevel empty region clickthrough",
+                |status| status_field(status, "pointer_focus") != toplevel_key.as_str(),
+            );
+            assert_eq!(
+                status_field(&sess.status(), "keyboard_focus"),
+                keyboard_before.as_str(),
+                "boundary toplevel empty pointer region must not alter keyboard focus"
+            );
+            counts.boundary_toplevel_region_empty += 1;
+            if !toplevel_hold_region {
+                {
+                    let target = if toplevel_is_a {
+                        &mut win_a
+                    } else {
+                        &mut win_b
+                    };
+                    target
+                        .clear_input_region()
+                        .expect("boundary toplevel restore region");
+                    target
+                        .commit_surface_state()
+                        .expect("boundary toplevel restore state commit");
+                }
+                fast_wait_status(&sess, "boundary toplevel region restored focus", |status| {
+                    status_field(status, "pointer_focus") == toplevel_key.as_str()
+                });
+                counts.boundary_toplevel_region_restored += 1;
+                bnd_move_expect(
+                    &sess,
+                    5,
+                    5,
+                    &over_key,
+                    "boundary toplevel region restore pointer",
+                );
+            }
+        }
 
         let map_is_a = (rng.next() & 1) == 0;
         if map_is_a {
@@ -7518,6 +7913,31 @@ fn run_boundary_shell_protocols(
             counts.boundary_no_wrong_target_checks += 1;
             counts.boundary_no_duplicate_checks += 1;
         } else {
+            let idle_exercise = global_index % 32 == 24;
+            if idle_exercise {
+                let input_variant = (global_index / 32).is_multiple_of(2);
+                idle.create_notification(0, 0, input_variant)
+                    .expect("boundary idle create notification");
+                counts.boundary_idle_created += 1;
+                if input_variant {
+                    counts.boundary_idle_input_variant += 1;
+                }
+                idle.wait_idled(0, 1, T)
+                    .expect("boundary idle notification idles promptly");
+                idle.drain_now().expect("boundary idle initial drain");
+                assert_eq!(
+                    idle.idled_count(0),
+                    1,
+                    "boundary idle zero timeout must emit exactly one idled"
+                );
+                assert_eq!(
+                    idle.resumed_count(0),
+                    0,
+                    "boundary idle must not resume without activity"
+                );
+                assert_eq!(idle.events(0), vec![BndIdleEvent::Idled]);
+                counts.boundary_idle_idled += 1;
+            }
             ft.drain_now().expect("boundary pre snapshot drain");
             let snapshot_before_kill = bnd_foreign_snapshot(&ft);
             let shortcut_count_before =
@@ -7579,6 +7999,25 @@ fn run_boundary_shell_protocols(
                 over_key.as_str(),
                 "boundary region state must survive recovery"
             );
+            if idle_exercise {
+                idle.drain_now().expect("boundary idle post-recovery drain");
+                assert_eq!(
+                    idle.idled_count(0),
+                    1,
+                    "boundary idle must not duplicate idled across worker recovery"
+                );
+                assert_eq!(
+                    idle.resumed_count(0),
+                    0,
+                    "boundary worker recovery must not resume idle without seat activity"
+                );
+                assert_eq!(
+                    idle.events(0),
+                    vec![BndIdleEvent::Idled],
+                    "boundary idle events must be coherent across worker recovery"
+                );
+                counts.boundary_idle_recovery += 1;
+            }
             bnd_move_expect(
                 &sess,
                 15,
@@ -7586,6 +8025,37 @@ fn run_boundary_shell_protocols(
                 &top_key,
                 "boundary post recovery region hole",
             );
+            if idle_exercise {
+                idle.wait_resumed(0, 1, T)
+                    .expect("boundary idle resumes after genuine seat activity");
+                idle.wait_idled(0, 2, T)
+                    .expect("boundary idle zero timeout re-arms after resume");
+                idle.drain_now().expect("boundary idle activity drain");
+                assert_eq!(
+                    idle.idled_count(0),
+                    2,
+                    "boundary idle timeout 0 must re-idle once after resume"
+                );
+                assert_eq!(
+                    idle.resumed_count(0),
+                    1,
+                    "boundary idle must emit exactly one resumed per activity"
+                );
+                assert_eq!(
+                    idle.events(0),
+                    vec![
+                        BndIdleEvent::Idled,
+                        BndIdleEvent::Resumed,
+                        BndIdleEvent::Idled
+                    ],
+                    "boundary idle events must alternate with no duplicate/spec-invalid event"
+                );
+                counts.boundary_idle_resumed += 1;
+                idle.destroy_notification(0)
+                    .expect("boundary idle destroy notification");
+                idle.roundtrip().expect("boundary idle destroy roundtrip");
+                counts.boundary_idle_destroyed += 1;
+            }
             bnd_move_expect(
                 &sess,
                 5,
@@ -7594,6 +8064,41 @@ fn run_boundary_shell_protocols(
                 "boundary post recovery region point",
             );
             counts.boundary_region_recovery += 1;
+            if toplevel_hold_region {
+                bnd_ctl_ok(&sess, "synthetic-pointer-move 250 100");
+                fast_wait_status(
+                    &sess,
+                    "boundary toplevel held empty region recovery clickthrough",
+                    |status| status_field(status, "pointer_focus") != toplevel_key.as_str(),
+                );
+                counts.boundary_toplevel_region_recovery += 1;
+                {
+                    let target = if toplevel_is_a {
+                        &mut win_a
+                    } else {
+                        &mut win_b
+                    };
+                    target
+                        .clear_input_region()
+                        .expect("boundary toplevel post-recovery restore region");
+                    target
+                        .commit_surface_state()
+                        .expect("boundary toplevel post-recovery restore commit");
+                }
+                fast_wait_status(
+                    &sess,
+                    "boundary toplevel post-recovery region restored focus",
+                    |status| status_field(status, "pointer_focus") == toplevel_key.as_str(),
+                );
+                counts.boundary_toplevel_region_restored += 1;
+                bnd_move_expect(
+                    &sess,
+                    5,
+                    5,
+                    &over_key,
+                    "boundary toplevel post-recovery restore pointer",
+                );
+            }
             ft.drain_now().expect("boundary post snapshot drain");
             assert_eq!(
                 bnd_foreign_snapshot(&ft),
@@ -7771,6 +8276,53 @@ fn run_boundary_shell_protocols(
         trend.maybe_sample(ordinal as u64, &sess);
     }
 
+    if counts.boundary_recoveries == len {
+        if range.clone().any(|index| index % 8 == 0) {
+            assert!(
+                counts.boundary_toplevel_region_empty > 0,
+                "boundary toplevel empty-region click-through branch must be exercised"
+            );
+            assert!(
+                counts.boundary_toplevel_region_restored > 0,
+                "boundary toplevel region restore branch must be exercised"
+            );
+        }
+        if range.clone().any(|index| index % 32 == 8) {
+            assert!(
+                counts.boundary_toplevel_region_recovery > 0,
+                "boundary toplevel held empty-region recovery branch must be exercised"
+            );
+        }
+        if range.clone().any(|index| index % 32 == 24) {
+            assert!(
+                counts.boundary_idle_created > 0,
+                "boundary idle notification creation branch must be exercised"
+            );
+            assert!(
+                counts.boundary_idle_idled > 0,
+                "boundary idle notification idled branch must be exercised"
+            );
+            assert!(
+                counts.boundary_idle_recovery > 0,
+                "boundary idle notification recovery branch must be exercised"
+            );
+            assert!(
+                counts.boundary_idle_resumed > 0,
+                "boundary idle notification resumed branch must be exercised"
+            );
+            assert!(
+                counts.boundary_idle_destroyed > 0,
+                "boundary idle notification destroy branch must be exercised"
+            );
+        }
+        if range.clone().any(|index| index % 64 == 24) {
+            assert!(
+                counts.boundary_idle_input_variant > 0,
+                "boundary v2 get_input_idle_notification branch must be exercised"
+            );
+        }
+    }
+    drop(idle);
     drop(scut);
     drop(sc);
     drop(mapc);
