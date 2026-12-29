@@ -11695,15 +11695,18 @@ accelerated paths.
   child alive behind a bounded stdin/stdout line channel (max runtime line
   4096 B, bounded channel depth 64, bounded stdout sink; overflow/EOF kills
   and drops the runtime). The shim emits `serve_ready` when loaded, accepts
-  `state <hex-encoded bounded window snapshot>` and `call <callback-id>` /
-  `fire <callback-id>` lines, and executes callbacks under `pcall`.
-  `hl.on` registrations are recorded and assigned callback ids but **event
-  execution is deferred and not implemented** (explicit non-claim). Callback
-  capacity is 128; timer capacity is 32 with integer timeout 1..=60000 ms,
-  `oneshot` and `repeat`, and a 64-action per-invocation cap; malformed
-  runtime lines are rejected/counted (`action_rejected`, `timer_rejected`,
-  `protocol_error`), duplicate active key tokens and unknown keys/mods are
-  rejected, and errors are logged as bounded `event callback_error id=N`
+  `state <v2 bounded snapshot>` and `call <event> <callback-id> <payload>` /
+  `call <callback-id>` / `fire <callback-id>` lines, and executes callbacks
+  under `pcall`. D200 replaces the historical v1 state line with the bounded
+  v2 monitor/workspace/window payload described in §101; `hl.on` records
+  only the closed event allowlist (`on\t<event>\t<id>`, max 128) and executes
+  registered events with marshalled objects, while unallowlisted names are
+  deferred/counted. Callback capacity is 128; timer capacity is 32 with
+  integer timeout 1..=60000 ms, `oneshot` and `repeat`, and a 64-action
+  per-invocation cap; malformed runtime lines are rejected/counted
+  (`action_rejected`, `timer_rejected`, `protocol_error`), duplicate active
+  key tokens and unknown keys/mods are rejected, and errors are logged as
+  bounded `event callback_error id=N` (with optional allowlisted `event=...`)
   without raw Lua messages, titles, classes or text.
 - **Reload semantics and last-known-good.** A reload builds and validates a
   candidate runtime/translation and installs it atomically only after the
@@ -11715,33 +11718,42 @@ accelerated paths.
   adapter drop kills the child process group. Runtime `hl.config` remains
   no-authority-effect and bumps/emits `runtime_config_ignored` (zoom
   callbacks therefore cannot claim configuration success).
-- **Live window query and rule-derived tags.** On callback/timer dispatch the
-  adapter takes one bounded `omarchy-state` snapshot and sends a bounded line
-  (max 48 KiB, 14 comma-separated fields per record, hex-encoded strings) with the
+- **Live window query and rule-derived tags.** On callback/timer/event
+  dispatch the adapter takes one bounded `omarchy-state` snapshot and sends
+  one bounded v2 state line (max 48 KiB; monitor/workspace/special arrays and
+  15 comma-separated window fields with hex-encoded strings; §101) with the
   active window id (`-` when unfocused/locked/layer focus) and records
   containing address/id, class, title, workspace id/name, geometry, floating/
-  fullscreen/pinned flags and derived tags. `hl.get_active_window()` returns
-  nil when no ordinary focused toplevel exists; `hl.get_window(id)` matches a
-  numeric id or `0x<address>`. `hl.window_rule` emits bounded `rule` records
-  (match `class`/`title`/`initial_title`/`tag` and action `tag`
+  fullscreen/pinned flags, visibility and derived tags. D200 exposes live
+  `get_active_window`, `get_window`, `get_windows({tag|class|title})`,
+  `get_workspace`, `get_workspace_windows`, `get_workspaces`,
+  `get_active_workspace`, `get_active_monitor`, `get_monitors` and
+  `get_monitor` (truthful empty/nil when locked/no-WM/absent; single
+  `HEADLESS-1` only). `hl.get_active_window()` returns nil when no ordinary
+  focused toplevel exists; `hl.get_window(id)` matches a numeric id or
+  `0x<address>`. `hl.window_rule` emits bounded `rule` records (match
+  `class`/`title`/`initial_title`/`tag` and action `tag`
   `+name`/`-name`; other match keys count `window_rule_unsupported` and emit
   no rule). The adapter compiles rules with a closed full-match PCRE subset
   (literals, `.`, `*`, `+`, `?`, `|`, `(...)`, `(?:...)`, `[...]` ranges/
   negation, `^`, `$`, `\d`/escaped literals; reject `{m,n}`, lookaround and
   unsupported escapes; pattern <=1024 B, <=512 nodes, 8192-step budget,
   bounded match output) and derives tags for the active window (e.g.
-  `terminal*` from pinned `apps/terminals.lua`). Rule actions are used only
-  for this adapter-side query/tag projection; authority-owned tags/pin/
-  rule effects and `get_windows({tag})`/workspace modes remain deferred.
-- **Closed key-state dispatch.** `hl.dispatch(hl.dsp.send_key_state({mods,
-  key, state}))` is the only runtime dispatch kind accepted: shape must have
-  exactly `mods`, `key`, `state`; `mods` is a nonempty space-separated subset
-  of `SHIFT` (1), `CTRL` (4), `ALT` (8), `SUPER` (64), `key` is one of
+  `terminal*` from pinned `apps/terminals.lua`). Authority-owned tags/pin/
+  rule effects are used through D196/D199; dynamic workspace-mode rules
+  remain deferred/ignored.
+- **Closed key-state and window dispatch.** `hl.dispatch(hl.dsp.send_key_state(
+  {mods, key, state}))` remains the key-state runtime dispatch kind: shape
+  must have exactly `mods`, `key`, `state`; `mods` is a nonempty space-separated
+  subset of `SHIFT` (1), `CTRL` (4), `ALT` (8), `SUPER` (64), `key` is one of
   `A`(30)/`C`(46)/`V`(47)/`X`(45), and `state` is `down` or `up`. The shim
   emits `action key_state <token> <mods-mask> <keycode> <down|up>`; the
   adapter maps the local token to a monotonic authority token and writes the
   bounded line; unmatched/stale ups are dropped/rejected without affecting
-  current held keys. Other dispatch kinds are rejected with bounded
+  current held keys. D200 additionally accepts only the closed callback
+  window/focus dispatch kinds in §101 (`focus`, `window.tag/center/move/
+  resize/float/fullscreen`), mapped to existing closed authority ctl commands
+  with bounded results. Other dispatch kinds are rejected with bounded
   `action_rejected reason=dispatch_kind` records.
 - **Authority key-state contract.** The adapter socket parses `key` only
   outside an open install transaction (a concurrent key line is rejected and
@@ -11782,14 +11794,17 @@ accelerated paths.
   `error(...)` bounded/redacted with subsequent callback success, and an
   infinite-loop callback timing out while authority input stays responsive.
   `working-day-court` includes the same universal clipboard scenario.
-- **Explicit deferred non-claims.** `hl.on` event callback execution;
-  workspace modes/`get_windows({tag})`; runtime `hl.config` effects;
-  authority-owned window rules/tags/pin; `hyprctl dispatch
-  o.universal_paste` routing (closed by D195, §96); `jis.lua`
-  `KP_Add`/`asciicircum`; real
-  IME/Fcitx; Hyprland C++ plugin ABI; XWayland; and physical
-  GPU/DRM/seat/login. Bounded callback-table/timer limits and the closed
-  key/mod set are cooperative external-adapter limits, not a general Lua
+- **Explicit deferred non-claims.** D200 closes allowlisted single-output
+  event callbacks and `get_windows({tag|class|title})` (§101); still
+  deferred/counted are multi-output/layer/startup events (`monitor.*`,
+  `layer.*`, `workspace.move_to_monitor`, `hyprland.start`), workspace-mode
+  callbacks requiring runtime `workspace_rule`/dynamic config, runtime
+  `hl.config`/`hl.exec_cmd`/`hl.animation` effects, arbitrary Lua/eval in
+  the authority, `hyprctl dispatch o.universal_paste` routing (closed by
+  D195, §96), `jis.lua` `KP_Add`/`asciicircum`, real IME/Fcitx, Hyprland
+  C++ plugin ABI, XWayland, and physical GPU/DRM/seat/login. Bounded
+  callback-table/timer/event/action limits and the closed event/key/mod/
+  action sets are cooperative external-adapter limits, not a general Lua
   permission sandbox for hostile arbitrary config.
 - **Evidence / reverse if.** Fresh D193 counts, real-app/foot/GTK clipboard,
   timer, lock, adapter-loss, looping-callback and budget/footprint evidence are
@@ -12298,3 +12313,105 @@ accelerated paths.
   borders/shadows, pointer drag/resize, multi-monitor pinned coordinates,
   arbitrary eval/dispatch, diagnose schema change (`field_count=76`),
   differential/physical/full certification.
+
+## 101. Persistent Lua event callbacks, live queries and closed runtime dispatch (D200)
+
+- **Event allowlist and registration contract (`hl.on`).** The external
+  single-file shim `src/compat_adapter/hl_shim.lua` accepts `hl.on(event,
+  callback)` only for the closed allowlist `window.open`, `window.destroy`,
+  `window.move_to_workspace`, `window.update_rules`, `window.active`,
+  `window.fullscreen`, `workspace.special_active`, `workspace.created` and
+  `config.reloaded`, with a function callback and at most 128 total event
+  registrations. Matching registrations emit bounded `on\t<event>\t<id>`
+  records and receive event payloads; duplicate/out-of-range ids are
+  rejected. Non-allowlisted event names (monitor/layer/startup/multi-output
+  events actually present in the pinned config) are counted as deferred
+  (`event_deferred`, `event_deferred_<name>`) and never executed; malformed
+  registrations and runtime `hl.on` are rejected/counted. Each callback runs
+  under `pcall`; the shim reports only `done <id> ok|error|missing`, and the
+  adapter records bounded `event callback_done id=N status=ok event=<name>
+  ok=N error=N`, `callback_error id=N event=<name> error=N`,
+  `callback_missing` and `callback_queued` lines without raw Lua messages,
+  titles, classes, payloads or text. The authority-facing adapter control
+  protocol remains v4 (`hello 4`, no bump required); the v2 state line is the
+  private paired adapter-to-shim format and its shim output/record assertions
+  were updated together in tests.
+- **Bounded event generation and ordering (`state.rs` + adapter).** Snapshot
+  diff logic is shared between the Lua and Hyprland adapters. Only while event
+  callbacks are registered does `pikes-compat-lua` poll `omarchy-state` at a
+  fixed 100 ms interval; the first snapshot is a baseline (no startup opens).
+  Ordered diff events are `config.reloaded` (session restart also emits
+  destroys first; output geometry/workspace/scale change emits reload),
+  `workspace.created` (named/occupied normal then special workspaces),
+  `window.destroy`, `window.move_to_workspace`, `window.update_rules`
+  (floating/pinned/tags changes), `window.open`, `window.active` (window or
+  `-`), `window.fullscreen`, and `workspace.special_active` (`ws=-` when
+  inactive / active special id + monitor flag). At most 64 diff events per
+  poll and 64 pending event callbacks are queued (`events_dropped count=N
+  reason=limit|locked`); locked/no-WM snapshots drop event callbacks and
+  suppress effects (`callback_dropped reason=locked`). An accepted reload
+  swaps the runtime, clears/cancels old callbacks/timers/queues, resets the
+  baseline and enqueues one `config.reloaded`; a worker SIGKILL preserves the
+  adapter baseline/state. Callbacks arriving while another callback is in
+  flight wait in a bounded 16-entry FIFO arrival queue, preserving ordered
+  action pairs such as clipboard key down/up.
+- **Bounded v2 state and live query contract.** The adapter sends
+  `state 2\t<active-id|->\t<locked>\t<wm>\t<monitor 9 fields packed>
+  \t<workspaces>\t<specials>\t<windows>` (max 48 KiB; window records 15
+  comma-separated fields with hex-encoded strings). The shim projects:
+  - monitor: `id=0`, `name` (`HEADLESS-1`), `description`, `x/y/width/
+    height`, `scale`, `transform`, `refreshRate`, `focused`, `active_workspace`,
+    `special_workspace`, `reserved{top,left,right,bottom}`, `is_mirror`;
+  - workspace: `id`, `name`, `empty`, `visible`, `monitor{id,name}`;
+  - window: `address`, `id`, `class`, `title`, `workspace{id,name}`, `at{x,y}`,
+    `size{width,height}`, `floating`, `fullscreen`, `pinned`, `tags`,
+    `visible`.
+  Queries `get_active_window()`, `get_window(id|0xaddress)`,
+  `get_windows(filter)` (only `tag` exact or `name*`, `class`, `title`;
+  unsupported filter keys count `query_filter_unsupported` and return `{}`),
+  `get_workspace(id_or_name)`, `get_workspace_windows(id_or_name)`,
+  `get_workspaces()`, `get_active_workspace()`, `get_active_monitor()`,
+  `get_monitors()` and `get_monitor(name)` return truthful nil/empty objects
+  when locked/no-WM/absent; no second monitor or fabricated field is
+  returned, and event argument objects use the same projections.
+- **Closed callback dispatch and authority mapping.** Within callbacks
+  `hl.dispatch` accepts only `send_key_state` (D193 contract) plus:
+  `focus({window})`/`focus({workspace})`; `window.tag({window, tag=
+  "+/-name"})`; `window.center({window})`; `window.move({window, workspace=
+  "<slot>"|"special:<name>", follow?})` or `window.move({window, x, y})`;
+  `window.resize({window, x, y, relative?})`; `window.float({window,
+  action="toggle"|"on"|"off"})`; `window.fullscreen({window, mode=
+  "fullscreen"|"maximized", action="toggle"|"set"|"unset"})`. Target
+  windows come from the bounded snapshot address lookup; every shape rejects
+  extra/missing/malformed fields, out-of-slot workspaces, invalid special
+  names and bounds (`tag` length/characters, `|xy|<=16384`, relative resize
+  nonzero `|v|<=1024`, absolute `1..=16384`). The shim emits only bounded
+  `action window <op> ...`/`action focus_window|focus_workspace ...` lines
+  with at most 64 actions per callback (`action_rejected reason=limit`). The
+  adapter maps them to existing closed authority ctl commands
+  (`omarchy-tag-window`, `omarchy-move-window`, `omarchy-float-move`,
+  `omarchy-float-center`, `omarchy-resize-window`, `omarchy-float-resize`,
+  `omarchy-toggle-float`, `omarchy-toggle-fullscreen`, `omarchy-set-fullscreen`,
+  `omarchy-focus-window`, `omarchy-workspace`) and sends each through the
+  bounded trusted ctl socket with a deadline, logging only `event
+  window_action op=<op> result=ok|rejected|noop|error` and refreshing the
+  snapshot after accepted effects. Locked/no-WM/unknown-window/unsupported
+  targets are refused with bounded results and no mutation. Runtime
+  `hl.config` stays `runtime_config_ignored`; `hl.exec_cmd`,
+  `hl.workspace_rule` and `hl.animation` emit counted `runtime_ignored
+  kind=...` and have no authority effect; unknown dispatch kinds remain
+  `action_rejected reason=dispatch_kind`.
+- **Evidence and non-claims.** Real pinned-config and custom real-Lua proof
+  in `lua-adapter-court-1798579868` (pinned `records=230 native=84 aliases=95
+  globals=51 skipped=22`; events `unique_events=8 registrations=12 deferred=11`;
+  pinned qconsole/pop callbacks ok; live queries; closed dispatch exact GTK3/
+  Qt6/foot geometry/tags/pixels; lock; worker SIGKILL; hostile redacted
+  callback) and `working-day-court-1798579825`/`-1798580033` (`lua_event_
+  callbacks` PASS, **26/8/6/0 across 40**, `workspace_modes_callbacks` SKIP).
+  Full validation `test-1798579976` 657/0/51, `budget-1798580079` PASS,
+  `footprint-1798580099` `budget_verdict=yes`, all oom_kill=0,
+  `memory.max=17179869184`. Non-claims: monitor/layer/startup/multi-output
+  events, workspace-mode callbacks requiring runtime `workspace_rule`/
+  config, runtime `hl.config`/`hl.exec_cmd`/`hl.animation` effects, arbitrary
+  Lua/commands/eval in the authority, diagnose schema change
+  (`field_count=76`), differential/physical/full certification.

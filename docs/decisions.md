@@ -15230,3 +15230,149 @@ integration or model is implemented.
   below regular layers or dim under special overlays, lose geometry/tag/pin
   across worker SIGKILL/lock, or break exact unpop restore; the stock script's
   primary `hl.dsp` batch path fails or its `ok` line contract is faked.
+
+## D200 — Persistent Lua event callbacks, live queries and closed runtime dispatch
+
+- **Observed pinned consumer evidence.** Pinned Omarchy v4.6.3
+  (`470ba00c2fc246eaa5903863d9a81c48225687e1`) config registers
+  `unique_events=8 registrations=12` for the closed single-output allowlist
+  `window.open`, `window.destroy`, `window.move_to_workspace`,
+  `window.update_rules`, `window.active`, `window.fullscreen`,
+  `workspace.special_active`, `workspace.created` and `config.reloaded`;
+  the remaining `deferred=11` registrations are recorded/counted explicitly
+  (`hyprland_start:3,layer_closed:1,layer_opened:1,monitor_added:2,
+  monitor_focused:1,monitor_layout_changed:1,monitor_removed:1,
+  workspace_move_to_monitor:1`) because they depend on startup side effects,
+  layer lists or multi-output topology. Pinned `qconsole.lua`,
+  `workspace-modes.lua`, `pop.lua`, `games.lua`, `helpers.lua` and
+  `monitor-workspaces.lua` consume the window/workspace/monitor query
+  objects, `get_windows({ tag = ... })`/class/title filters, and closed
+  dispatch/window operations exercised below; pinned `qconsole`/`pop`
+  callbacks ran with `ok` counters and no error (`runtime_ignored` counted for
+  runtime `exec_cmd`/`workspace_rule`). Workspace-mode callbacks that require
+  runtime `workspace_rule` remain an explicit SKIP; no refit parity is
+  claimed.
+- **Shim event/query surface (`src/compat_adapter/hl_shim.lua`).** The single
+  shim file records tab-separated `on <event> <id>` records only for the
+  closed `EVENT_ALLOW` set and function callbacks, with at most 128
+  registrations; duplicate/out-of-range ids are rejected, deferred event
+  names are counted (`event_deferred`, `event_deferred_<name>`), and
+  malformed/`hl.on` at runtime is rejected/counted. State input is the
+  bounded adapter line v2 (tab-separated version `2`, active id, locked, wm,
+  packed 9-field monitor, workspaces, specials and windows) rebuilt on every
+  state update: monitor object
+  (`id=0`, name/description/geometry/scale/transform/refreshRate/focused/
+  reserved/active/special workspaces), workspace objects (id/name/empty/
+  visible/monitor) and window objects (address/id/class/title/workspace{
+  id,name}/at/size/floating/fullscreen/pinned/tags/visible), bounded to
+  `MAX_STATE_LINE_BYTES` 48 KiB and `MAX_WORKSPACE_SLOTS` 10. Live queries
+  `get_active_window()`, `get_window(id|0xaddress)`, `get_windows(filter)`
+  (closed `tag`/`class`/`title` only; exact tag or `name*`, unsupported keys
+  count `query_filter_unsupported` and return `{}`), `get_workspace(id_or_
+  name)`, `get_workspace_windows`, `get_workspaces`, `get_active_workspace`,
+  `get_active_monitor`, `get_monitors` and `get_monitor(name)` return
+  truthful empty/nil when locked/no-WM/absent and never fabricate a second
+  output (single HEADLESS-1). Event callbacks receive marshalled window /
+  workspace objects for their event; `call <event> <id> <payload>` invokes
+  only a registered allowlisted event, while timers keep `call`/`fire <id>`;
+  callbacks run under `pcall`, log only `done <id> ok|error|missing` and the
+  adapter publishes bounded `callback_done`/`callback_error` counters without
+  raw Lua messages, titles, classes or payloads.
+- **Closed runtime dispatch and ignored kinds.** From callbacks the shim
+  accepts only the closed subset of authority-supported operations:
+  `send_key_state` (D193 unchanged), `focus` (window address or workspace),
+  `window.tag` (`+/-name`), `window.center`, `window.move` (workspace/
+  `special:<name>` with follow or checked xy), `window.resize` (checked
+  relative or absolute), `window.float` (toggle/on/off), `window.fullscreen`
+  (fullscreen/maximized set/unset/toggle) — each with exact-shape/extra-field
+  rejection, 64 runtime actions per callback (`action_rejected reason=limit`)
+  and bounded line bytes. The adapter maps these to existing closed control
+  commands (`omarchy-tag-window`, `omarchy-move-window`, `omarchy-float-move`,
+  `omarchy-float-center`, `omarchy-resize-window`, `omarchy-float-resize`,
+  `omarchy-toggle-float`, `omarchy-toggle-fullscreen`/`omarchy-set-fullscreen`,
+  `omarchy-focus-window`, `omarchy-workspace`) over the trusted ctl socket with
+  a bounded request deadline, rejecting locked/no-WM/stale/unknown-window
+  actions (`event window_action result=...`) and refreshing the snapshot after
+  accepted effects. `hl.config` remains no-authority-effect
+  (`runtime_config_ignored`); runtime `hl.exec_cmd`, `hl.workspace_rule` and
+  `hl.animation` emit counted `runtime_ignored kind=...` and never spawn or
+  mutate authority rules from callbacks; unsupported dispatch kinds remain
+  `action_rejected reason=dispatch_kind`.
+- **Bounded event generation, ordering and lifecycle (`src/compat_adapter/
+  state.rs`, `src/bin/pikes-compat-lua.rs`).** Snapshot diff logic is shared
+  with the Hyprland adapter (`hypr_ipc.rs` now uses `state::*`); only while
+  event callbacks are registered does the adapter poll `omarchy-state` every
+  100 ms, using the first snapshot as the baseline (no spurious opens on
+  startup), a bounded ordered queue (64 pending event callbacks, at most 64
+  diff events per poll) and deterministic order (`config.reloaded`, workspace
+  creation normal/specials, destroys, moves, rule/float/pin/tag changes,
+  opens, active focus/window, fullscreen, special active). Session restart
+  emits destroys plus `config.reloaded`; an accepted reload swaps the runtime,
+  cancels old callbacks/timers and enqueues one `config.reloaded`; locked/
+  no-WM snapshots drop queued event callbacks (`callback_dropped reason=
+  locked`, `events_dropped`) and timers/actions refresh and refuse safely; a
+  worker SIGKILL preserves the adapter event baseline and live state. Queue/
+  poll overflow and missing callbacks are counted (`events_dropped`,
+  `callback_missing`, `callback_queued`) without event storms; callbacks
+  arriving while a callback is in flight wait in the bounded 16-entry FIFO
+  callback queue so action callbacks (including universal clipboard key up/
+  down pairs) are not dropped as busy. Idle polling is off when no event
+  callbacks are registered; the budget idle window (no adapter callbacks)
+  measured 0 ns/0 context switches for the authority/worker, and no separate
+  adapter+court idle-CPU claim is made beyond the bounded 100 ms registered-
+  callbacks poll interval.
+- **Real-client/pinned/custom evidence.** `lua-adapter-court` D200 test
+  (`lua-adapter-court-1798579868`) loads the real pinned config in real Lua
+  5.5.1 with `records=230 native=84 aliases=95 globals=51 skipped=22`,
+  records the 8 event names/12 registrations and 11 deferred reasons, executes
+  pinned `qconsole`/`pop` callbacks for open/active/workspace.created/
+  special_active/destroy with `ok` and no errors, counts runtime ignored
+  `exec_cmd`/`workspace_rule`, proves reload `config.reloaded` plus old-
+  callback cancellation, exercises every live query, and proves closed
+  dispatch kinds on real GTK3/Qt6/foot windows with exact geometry
+  (`center_outer_60_60_200x120_border2_content_62_62_196x116_timer_recenter=
+  62_62`, workspace2 tags `moved2`, special tags `special`, fullscreen tags
+  `fullscreen+unfull`), lock refuses callbacks/destroys and post-unlock events
+  resume, worker SIGKILL preserves baseline/state/adapter, and hostile
+  `error(...)` callback is bounded/redacted while the adapter stays alive.
+  `working-day-court` adds `lua_event_callbacks` PASS with real
+  GTK3/Qt6/foot exact geometry/pixels/tags (`40,50,200x120`,
+  `60,60,200x120`, timer `70,70,180x100`, tags `d200-gtk,d200-qt,moved2,
+  special,fullscreen,unfull`, worker kill, reload cancel) and explicit
+  `workspace_modes_callbacks` SKIP for runtime `workspace_rule`/config
+  dependent workspace-mode callbacks.
+- **Evidence and non-claims.** `doctor-1798579867` PASS
+  (`memory.max=17179869184`, swap 0); `fmt-fix-1798580067`/
+  `fmt-1798580072`/`clippy-1798580077` PASS;
+  `lua-adapter-court-1798579868` PASS (both tests);
+  `usability-court-1798579814`/`-1798580056` PASS;
+  `working-day-court-1798579825`/`-1798580033` PASS **26 PASS / 8 SKIP / 6
+  BLOCKED / 0 FAIL across 40 scenarios**; `omarchy-court-1798579879` PASS
+  9/0; `lock-court-1798579968` PASS 4/0; `wm-court-1798579971` PASS 2/0;
+  `capture-court-1798579974` PASS 1/0; `test-1798579976` **657 passed / 0
+  failed / 51 ignored**; `budget-1798580079` PASS (authority
+  45,668/46,600 SLOC; adapter Rust 7,747/7,920; Lua shim 1,768/1,810;
+  deployment 59,827/61,100; stripped authority 4,364,672/4,420,000 B;
+  deployment stripped 5,847,760/5,980,000 B; Lua adapter unstripped
+  4,365,272/4,460,000 B and stripped 925,488/1,048,576 B; Hyprland adapter
+  2,128,440/2,170,000 B and 557,600/570,000 B; ready RSS 4,976/6,144 KiB;
+  documented measured adapter/shim/deployment/Lua-binary ceiling revisions)
+  and `footprint-1798580099` `budget_verdict=yes`, all `oom_kill=0`.
+  Explicit non-claims: multi-output/layer/startup events (`monitor.*`,
+  `layer.*`, `workspace.move_to_monitor`, `hyprland.start` deferred/counted),
+  workspace-mode callbacks relying on runtime `workspace_rule`/dynamic config,
+  runtime `hl.config`/`hl.exec_cmd`/`hl.animation` effects, arbitrary Lua/
+  eval/command execution in the authority, layer/menu/visual effects,
+  diagnose schema change (`field_count=76`), differential/physical/full
+  certification.
+- **Reverse if:** unallowlisted/pinned-deferred event names or malformed
+  registrations execute; event payloads/query objects fabricate windows,
+  workspaces, monitors or fields under lock/no-WM/absence; event generation
+  drops or reorders within the bounded queue, storms on startup/flood/lock, or
+  loses the baseline/state across reload or worker SIGKILL; clock/timer/reload
+  interplay leaves old callbacks/actions live; any runtime callback spawns a
+  command, changes authority rules/config, or bypasses the closed authority
+  command set; hostile/looping/erroring callbacks or callback action floods
+  block authority input, typing, lock or worker recovery; lock permits event
+  callbacks/actions; or pinned deferred/ignored behavior is claimed without
+  explicit counters/SKIPs.

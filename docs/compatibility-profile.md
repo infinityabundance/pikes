@@ -881,6 +881,44 @@ promote any gate above; drop-in compatibility remains OPEN/NOT MET. See
 `docs/decisions.md` D199, `docs/evidence.md` D199 and `docs/contracts.md`
 §100.
 
+**D200 persistent Lua event/query/dispatch status update:** the external real
+Lua adapter now executes pinned allowlisted `hl.on` callbacks for
+`window.open/destroy/move_to_workspace/update_rules/active/fullscreen`,
+`workspace.special_active/created` and `config.reloaded` (pinned
+`unique_events=8 registrations=12`, `deferred=11` monitor/layer/startup
+registrations counted with reasons), serves bounded live queries
+`get_active_window`/`get_window`/`get_windows({tag|class|title})`/
+`get_workspace`/`get_workspace_windows`/`get_workspaces`/
+`get_active_workspace`/`get_active_monitor`/`get_monitors`/`get_monitor`
+(truthful empty/nil under lock/no-WM/absence; single `HEADLESS-1`), and
+accepts closed callback dispatch `send_key_state`/`focus`/`window.tag/
+center/move/resize/float/fullscreen` mapped to existing closed authority ctl
+commands with bounded lock/no-WM/unknown-window refusal. Events come from a
+shared bounded `omarchy-state` diff polled every 100 ms only while callbacks
+are registered, with ordered bounded queues, lock suppression, reload swap/
+old-callback cancellation + `config.reloaded`, and worker-SIGKILL baseline/
+state preservation; errors are pcall-redacted. Runtime `hl.config`,
+`hl.exec_cmd`, `hl.workspace_rule` and `hl.animation` are explicitly ignored/
+counted. Real proof: `lua-adapter-court-1798579868` PASS 2/2 and
+`working-day-court-1798579825`/`-1798580033` **26 PASS / 8 SKIP / 6 BLOCKED /
+0 FAIL across 40** (`lua_event_callbacks` PASS on real GTK3/Qt6/foot exact
+geometry/pixels/tags, reload cancel, worker kill; `workspace_modes_callbacks`
+SKIP); `test-1798579976` 657/0/51; `usability-court-1798579814`/
+`-1798580056` PASS; `omarchy-court-1798579879` 9/0;
+`lock-court-1798579968` 4/0; `wm-court-1798579971` 2/0;
+`capture-court-1798579974` 1/0; `budget-1798580079` PASS (adapter Rust
+7,747/7,920; Lua shim 1,768/1,810; deployment 59,827/61,100; Lua adapter
+4,365,272/4,460,000 B unstripped and 925,488/1,048,576 B stripped;
+Hyprland adapter 2,128,440/2,170,000 B and 557,600/570,000 B; documented
+measured revisions) and `footprint-1798580099` `budget_verdict=yes`, all
+oom_kill=0. Explicit non-claims: monitor/layer/startup/multi-output events,
+workspace-mode callbacks needing runtime `workspace_rule`, runtime config/
+`exec_cmd`/animation effects, arbitrary Lua/commands/eval in authority,
+diagnose schema change (`field_count=76`), differential/physical/full
+certification. This does not promote any gate above; drop-in compatibility
+remains OPEN/NOT MET. See `docs/decisions.md` D200, `docs/evidence.md` D200
+and `docs/contracts.md` §101.
+
 ## B.5 Profile change policy
 
 - Both contracts are closed and versioned. Adding a supported surface,

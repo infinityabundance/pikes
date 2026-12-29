@@ -3454,3 +3454,59 @@ D56/D58/D59/D61/D62/D63/D64/D65/D66/D67/D68/D73/D82/D83/D84/D85/D86/D87/D88/D89/
   `budget-1798578355` PASS; `footprint-1798578353` `budget_verdict=yes`.
   See `docs/decisions.md` D199, `docs/evidence.md` D199 and
   `docs/contracts.md` §100.
+
+## D200 measured addition — persistent Lua event callbacks, live queries and closed runtime dispatch
+
+- **Measured delta (D199 baseline -> D200; `budget-1798580079` PASS,
+  `footprint-1798580099` `budget_verdict=yes`, `doctor-1798579867` PASS,
+  `fmt-fix-1798580067`/`fmt-1798580072`/`clippy-1798580077` PASS,
+  `test-1798579976` 657/0/51):** authority production **45,668 / 46,600 SLOC**
+  unchanged (49 files; `src/session/mod.rs` raw **6,748/6,830** unchanged);
+  adapter Rust **6,732 -> 7,747 / 7,920 SLOC** (+1,015;
+  `protocol.rs` 2,063, `pikes-compat-lua.rs` 1,978, `hypr_ipc.rs` 1,200,
+  `state.rs` 758, `pikes-compat-hypr.rs` 835, `hyprctl.rs` 369,
+  `rule_match.rs` 356, `policy.rs` 154, `ctl.rs` 34); Lua shim **1,269 -> 1,768 / 1,810
+  lines** (+499 in the single `hl_shim.lua` file); renderer **1,979/1,980**,
+  nested presenter **1,268/1,300** and client presentation **3,165/3,300**
+  unchanged; deployment **58,812 -> 59,827 / 61,100 SLOC** (+1,015). Authority
+  unstripped **37,183,872 / 37,300,000 B** and stripped **4,364,672 /
+  4,420,000 B** unchanged; deployment stripped **5,735,544 -> 5,847,760 /
+  5,980,000 B** (+112,216 B); Lua adapter **3,358,272 -> 4,365,272 /
+  4,460,000 B** unstripped (+1,007,000 B) and **812,920 -> 925,488 /
+  1,048,576 B** stripped (+112,568 B); Hyprland adapter **2,126,000 ->
+  2,128,440 / 2,170,000 B** unstripped (+2,440 B) and **557,952 -> 557,600 /
+  570,000 B** stripped (-352 B, shared state extraction). Deps 64 normal/70
+  all/125 lock; ready RSS **4,976/6,144 KiB** (budget) and baseline
+  **5,096/6,144 KiB** (footprint); idle CPU 0 ns / 0 ctx;
+  `memory.swap.max=0`, `oom_kill=0`; diagnose schema unchanged
+  (`field_count=76`, prod diagnose bytes 1815).
+- **Documented deliberate measured revisions.**
+  `ADAPTER_RUST_SLOC_BUDGET` 6,870 -> 7,920 (173 headroom ~2.2%),
+  `ADAPTER_LUA_SHIM_LINES_BUDGET` 1,270 -> 1,810 (42 headroom ~2.4%) and
+  `DEPLOYMENT_SLOC_BUDGET` 60,000 -> 61,100 (1,273 headroom ~2.1%) for the
+  required closed event registration/query/action shim surface, shared state
+  event diff and closed runtime action validation/poll/queue/action bridge;
+  `ADAPTER_BINARY_UNSTRIPPED_BYTES_BUDGET` 3,420,000 -> 4,460,000 (94,728 B
+  ~2.1% headroom; stripped stays 925,488/1,048,576 B) and
+  `DEPLOYMENT_STRIPPED_BYTES_BUDGET` 5,820,000 -> 5,980,000 (132,240 B ~2.2%
+  headroom) because the same required external adapter production code grew
+  the measured binaries well past the old ceilings. Authority SLOC/binary
+  ceilings, renderer/nested/client ceilings, Lua-adapter stripped ceiling and
+  Hyprland adapter ceilings are unchanged.
+- **Rationale and bounds.** D200 requires bounded persistent Lua `hl.on`
+  execution for the closed single-output allowlist, live window/workspace/
+  monitor queries, bounded event diff/poll/delivery and closed callback window
+  dispatch mapped to existing authority commands; no authority Lua, new
+  daemon/protocol/crate, arbitrary command/eval path or extra Lua file was
+  added. Idle polling is disabled without event callbacks; registered-event
+  polling is a fixed bounded 100 ms interval.
+- **Fresh validation:** `doctor-1798579867` PASS; `fmt-fix-1798580067`,
+  `fmt-1798580072`, `clippy-1798580077` PASS;
+  `lua-adapter-court-1798579868` PASS 2/2;
+  `usability-court-1798579814`/`-1798580056` PASS;
+  `working-day-court-1798579825`/`-1798580033` PASS 26/8/6/0 across 40;
+  `omarchy-court-1798579879` 9/0; `lock-court-1798579968` 4/0;
+  `wm-court-1798579971` 2/0; `capture-court-1798579974` 1/0;
+  `test-1798579976` 657/0/51; `budget-1798580079` PASS;
+  `footprint-1798580099` `budget_verdict=yes`. See `docs/decisions.md` D200,
+  `docs/evidence.md` D200 and `docs/contracts.md` §101.

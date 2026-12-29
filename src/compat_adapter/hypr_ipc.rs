@@ -100,7 +100,7 @@
 //! active-window model (known limitation, documented rather than fabricating a
 //! nonzero ghost address).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
 pub const STATUS_JSON: &str = "{\"configProvider\":\"lua\"}";
@@ -352,25 +352,6 @@ pub fn monitors_json(snapshot: &Snapshot) -> String {
     out
 }
 
-fn workspace_ids(snapshot: &Snapshot) -> BTreeSet<u32> {
-    let mut ids = BTreeSet::new();
-    ids.insert(snapshot.workspace);
-    for entry in &snapshot.workspaces {
-        if entry.windows > 0 {
-            ids.insert(entry.id);
-        }
-    }
-    ids
-}
-
-fn workspace_id(snapshot: &Snapshot, workspace: u32) -> i32 {
-    snapshot
-        .specials
-        .iter()
-        .find(|special| special.workspace == workspace)
-        .map_or(workspace as i32, |special| special.id)
-}
-
 fn push_workspace_name_plain(out: &mut String, snapshot: &Snapshot, workspace: u32) {
     if let Some(special) = snapshot.specials.iter().find(|s| s.workspace == workspace) {
         out.push_str(&special.name);
@@ -578,23 +559,6 @@ fn active_workspace_fullscreen(snapshot: &Snapshot) -> bool {
         .windows
         .iter()
         .any(|window| window.workspace == workspace && window.fullscreen)
-}
-
-fn focus_window_id(snapshot: &Snapshot) -> Option<u64> {
-    let key = snapshot.focus.as_deref()?;
-    snapshot
-        .windows
-        .iter()
-        .find(|window| window.key == key)
-        .map(|window| window.id)
-}
-
-fn window_map(snapshot: &Snapshot) -> BTreeMap<u64, &WindowEntry> {
-    snapshot
-        .windows
-        .iter()
-        .map(|window| (window.id, window))
-        .collect()
 }
 
 /// Deterministic bounded Hyprland event lines (`event>>data`, no newline).

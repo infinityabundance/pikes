@@ -5,6 +5,8 @@
 //! authority `omarchy-state` snapshot. Pure data + parsing only.
 #![allow(dead_code)]
 
+use std::collections::{BTreeMap, BTreeSet};
+
 pub const MAX_STATE_RESPONSE_BYTES: usize = 64 * 1024;
 pub const MAX_STATE_LINES: usize = 512;
 pub const MAX_LINE_BYTES: usize = 4096;
@@ -85,6 +87,226 @@ pub struct Snapshot {
     pub windows: Vec<WindowEntry>,
     pub windows_total: u32,
     pub truncated: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EventKind {
+    ConfigReloaded,
+    WindowOpen,
+    WindowDestroy,
+    WindowMoveToWorkspace,
+    WindowUpdateRules,
+    WindowActive,
+    WindowFullscreen,
+    WorkspaceCreated,
+    WorkspaceSpecialActive,
+}
+
+impl EventKind {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::ConfigReloaded => "config.reloaded",
+            Self::WindowOpen => "window.open",
+            Self::WindowDestroy => "window.destroy",
+            Self::WindowMoveToWorkspace => "window.move_to_workspace",
+            Self::WindowUpdateRules => "window.update_rules",
+            Self::WindowActive => "window.active",
+            Self::WindowFullscreen => "window.fullscreen",
+            Self::WorkspaceCreated => "workspace.created",
+            Self::WorkspaceSpecialActive => "workspace.special_active",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StateEvent {
+    pub kind: EventKind,
+    pub window: Option<u64>,
+    pub workspace: Option<i32>,
+    pub monitor: bool,
+}
+
+impl StateEvent {
+    pub fn payload(&self) -> String {
+        match self.kind {
+            EventKind::ConfigReloaded => "-".to_string(),
+            EventKind::WindowActive => format!(
+                "win={}",
+                self.window
+                    .map(|id| id.to_string())
+                    .unwrap_or_else(|| "-".to_string())
+            ),
+            EventKind::WindowMoveToWorkspace => format!(
+                "win={} ws={}",
+                self.window.unwrap_or(0),
+                self.workspace.unwrap_or(0)
+            ),
+            EventKind::WorkspaceCreated => format!(
+                "ws={}",
+                self.workspace
+                    .map(|id| id.to_string())
+                    .unwrap_or_else(|| "-".to_string())
+            ),
+            EventKind::WorkspaceSpecialActive => format!(
+                "ws={} mon={}",
+                self.workspace
+                    .map(|id| id.to_string())
+                    .unwrap_or_else(|| "-".to_string()),
+                u8::from(self.monitor)
+            ),
+            _ => format!("win={}", self.window.unwrap_or(0)),
+        }
+    }
+}
+
+pub fn workspace_ids(snapshot: &Snapshot) -> BTreeSet<u32> {
+    let mut ids = BTreeSet::new();
+    ids.insert(snapshot.workspace);
+    for entry in &snapshot.workspaces {
+        if entry.windows > 0 {
+            ids.insert(entry.id);
+        }
+    }
+    ids
+}
+
+pub fn workspace_id(snapshot: &Snapshot, workspace: u32) -> i32 {
+    snapshot
+        .specials
+        .iter()
+        .find(|special| special.workspace == workspace)
+        .map_or(workspace as i32, |special| special.id)
+}
+
+pub fn focus_window_id(snapshot: &Snapshot) -> Option<u64> {
+    let key = snapshot.focus.as_deref()?;
+    snapshot
+        .windows
+        .iter()
+        .find(|window| window.key == key)
+        .map(|window| window.id)
+}
+
+pub fn window_map(snapshot: &Snapshot) -> BTreeMap<u64, &WindowEntry> {
+    snapshot
+        .windows
+        .iter()
+        .map(|window| (window.id, window))
+        .collect()
+}
+
+pub fn diff_state_events(previous: &Snapshot, next: &Snapshot) -> Vec<StateEvent> {
+    let event =
+        |kind: EventKind, window: Option<u64>, workspace: Option<i32>, monitor: bool| StateEvent {
+            kind,
+            window,
+            workspace,
+            monitor,
+        };
+    if previous.session_id != next.session_id {
+        let mut ids: Vec<u64> = previous.windows.iter().map(|window| window.id).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        let mut events: Vec<StateEvent> = ids
+            .into_iter()
+            .map(|id| event(EventKind::WindowDestroy, Some(id), None, true))
+            .collect();
+        events.push(event(EventKind::ConfigReloaded, None, None, true));
+        return events;
+    }
+    let mut events = Vec::new();
+    if previous.output_name != next.output_name
+        || previous.output_width != next.output_width
+        || previous.output_height != next.output_height
+        || previous.output_scale != next.output_scale
+        || previous.usable_area != next.usable_area
+    {
+        events.push(event(EventKind::ConfigReloaded, None, None, true));
+    }
+    let previous_workspaces = workspace_ids(previous);
+    let next_workspaces = workspace_ids(next);
+    for id in next_workspaces.difference(&previous_workspaces) {
+        events.push(event(
+            EventKind::WorkspaceCreated,
+            None,
+            Some(*id as i32),
+            true,
+        ));
+    }
+    let previous_specials: BTreeSet<&str> = previous
+        .specials
+        .iter()
+        .map(|special| special.name.as_str())
+        .collect();
+    for special in &next.specials {
+        if !previous_specials.contains(special.name.as_str()) {
+            events.push(event(
+                EventKind::WorkspaceCreated,
+                None,
+                Some(special.id),
+                true,
+            ));
+        }
+    }
+    let previous_windows = window_map(previous);
+    let next_windows = window_map(next);
+    for id in previous_windows.keys() {
+        if !next_windows.contains_key(id) {
+            events.push(event(EventKind::WindowDestroy, Some(*id), None, true));
+        }
+    }
+    for (id, window) in &next_windows {
+        if let Some(old) = previous_windows.get(id) {
+            if old.workspace != window.workspace {
+                events.push(event(
+                    EventKind::WindowMoveToWorkspace,
+                    Some(*id),
+                    Some(workspace_id(next, window.workspace)),
+                    true,
+                ));
+            }
+        }
+    }
+    for (id, window) in &next_windows {
+        if let Some(old) = previous_windows.get(id) {
+            if old.floating != window.floating
+                || old.pinned != window.pinned
+                || old.tags != window.tags
+            {
+                events.push(event(EventKind::WindowUpdateRules, Some(*id), None, true));
+            }
+        }
+    }
+    for id in next_windows.keys() {
+        if !previous_windows.contains_key(id) {
+            events.push(event(EventKind::WindowOpen, Some(*id), None, true));
+        }
+    }
+    let previous_focus = focus_window_id(previous);
+    let next_focus = focus_window_id(next);
+    if previous_focus != next_focus {
+        events.push(event(EventKind::WindowActive, next_focus, None, true));
+    }
+    for (id, window) in &next_windows {
+        if let Some(old) = previous_windows.get(id) {
+            if old.fullscreen != window.fullscreen {
+                events.push(event(EventKind::WindowFullscreen, Some(*id), None, true));
+            }
+        }
+    }
+    let previous_special = previous.specials.iter().find(|special| special.active);
+    let next_special = next.specials.iter().find(|special| special.active);
+    if previous_special.map(|special| special.name.as_str())
+        != next_special.map(|special| special.name.as_str())
+    {
+        events.push(event(
+            EventKind::WorkspaceSpecialActive,
+            None,
+            next_special.map(|special| special.id),
+            true,
+        ));
+    }
+    events
 }
 
 pub fn parse_u32_digits(value: &str, max: u32, what: &str) -> Result<u32, String> {

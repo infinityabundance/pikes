@@ -26,7 +26,7 @@ mod rule_match;
 #[path = "../compat_adapter/state.rs"]
 mod state;
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::env;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -64,6 +64,11 @@ const CALLBACK_TIMEOUT: Duration = Duration::from_millis(250);
 const STATE_CTL_TIMEOUT: Duration = Duration::from_millis(250);
 const MAX_STATE_LINE_BYTES: usize = 48 * 1024;
 const RUNTIME_CHANNEL_DEPTH: usize = 64;
+const EVENT_POLL_INTERVAL: Duration = Duration::from_millis(100);
+const EVENT_QUEUE_DEPTH: usize = 64;
+const MAX_EVENTS_PER_POLL: usize = 64;
+const MAX_CALLBACK_QUEUE: usize = 16;
+const ACTION_CTL_TIMEOUT: Duration = Duration::from_millis(250);
 
 struct Options {
     runtime_dir: PathBuf,
@@ -353,6 +358,241 @@ fn hex_text(value: &str, max_bytes: usize) -> String {
     hex_encode(bounded_utf8(value, max_bytes).as_bytes())
 }
 
+fn event_map(report: &protocol::ShimReport) -> BTreeMap<String, Vec<u32>> {
+    let mut map: BTreeMap<String, Vec<u32>> = BTreeMap::new();
+    for event in &report.events {
+        map.entry(event.event.clone())
+            .or_default()
+            .push(event.callback_id);
+    }
+    map
+}
+
+fn state_payload(snapshot: &state::Snapshot) -> String {
+    let active_id = if snapshot.wm && !snapshot.locked {
+        snapshot
+            .windows
+            .iter()
+            .find(|window| window.focused && snapshot.focus.as_deref() == Some(window.key.as_str()))
+            .map(|window| window.id)
+    } else {
+        None
+    };
+    let active = active_id
+        .map(|id| id.to_string())
+        .unwrap_or_else(|| "-".to_string());
+    let (ux, uy, uw, uh) = snapshot.usable_area;
+    let monitor = format!(
+        "{},{},{},{},{},{},{},{},{}",
+        hex_text(&snapshot.output_name, 64),
+        snapshot.output_width,
+        snapshot.output_height,
+        snapshot.output_scale,
+        ux,
+        uy,
+        uw,
+        uh,
+        snapshot.workspace
+    );
+    let workspaces: Vec<String> = snapshot
+        .workspaces
+        .iter()
+        .map(|entry| {
+            let active = u8::from(entry.active);
+            format!("{},{},{active},{active}", entry.id, entry.windows)
+        })
+        .collect();
+    let specials: Vec<String> = snapshot
+        .specials
+        .iter()
+        .map(|special| {
+            let active = u8::from(special.active);
+            format!(
+                "{},{},{},{},{active},{active}",
+                special.workspace,
+                special.id,
+                hex_text(&special.name, 64),
+                special.windows
+            )
+        })
+        .collect();
+    let base = format!(
+        "2\t{active}\t{}\t{}\t{monitor}\t{}\t{}\t",
+        u8::from(snapshot.locked),
+        u8::from(snapshot.wm),
+        workspaces.join(";"),
+        specials.join(";")
+    );
+    let mut records = Vec::new();
+    let mut total = base.len();
+    for window in &snapshot.windows {
+        let (wsid, wsname) = snapshot
+            .specials
+            .iter()
+            .find(|special| special.workspace == window.workspace)
+            .map(|special| (special.id, special.name.clone()))
+            .unwrap_or_else(|| (window.workspace as i32, window.workspace.to_string()));
+        let address = format!("0x{:x}", window.id);
+        let record = format!(
+            "{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
+            window.id,
+            address,
+            hex_text(&window.app_id, 96),
+            hex_text(&window.title, 96),
+            wsid,
+            hex_text(&wsname, 64),
+            window.x,
+            window.y,
+            window.width,
+            window.height,
+            u8::from(window.floating),
+            u8::from(window.fullscreen),
+            u8::from(window.pinned),
+            hex_text(&window.tags.join(","), 256),
+            u8::from(window.visible)
+        );
+        if total.saturating_add(record.len()).saturating_add(1) > MAX_STATE_LINE_BYTES {
+            break;
+        }
+        total += record.len() + 1;
+        records.push(record);
+    }
+    format!("{base}{}", records.join(";"))
+}
+
+fn action_window_id(
+    window: &Option<String>,
+    snapshot: &state::Snapshot,
+) -> Result<u64, &'static str> {
+    let Some(raw) = window else {
+        return state::focus_window_id(snapshot).ok_or("no_focus");
+    };
+    let hex = raw.strip_prefix("address:0x").ok_or("invalid_window")?;
+    let id = u64::from_str_radix(hex, 16).map_err(|_| "invalid_window")?;
+    if id == 0 || !snapshot.windows.iter().any(|entry| entry.id == id) {
+        return Err("unknown_window");
+    }
+    Ok(id)
+}
+
+fn window_action_command(
+    action: &RuntimeAction,
+    snapshot: &state::Snapshot,
+) -> Result<(Option<String>, &'static str), &'static str> {
+    match action {
+        RuntimeAction::KeyState { .. } => Err("not_window"),
+        RuntimeAction::WindowTag { window, add, tag } => {
+            let id = action_window_id(window, snapshot)?;
+            let sign = if *add { '+' } else { '-' };
+            Ok((Some(format!("omarchy-tag-window {id} {sign}{tag}")), "tag"))
+        }
+        RuntimeAction::WindowMoveWorkspace {
+            window,
+            workspace,
+            follow,
+        } => {
+            let id = action_window_id(window, snapshot)?;
+            let target = match workspace.strip_prefix("special:") {
+                Some(name) => {
+                    if !state::valid_special_name(name) {
+                        return Err("invalid_workspace");
+                    }
+                    format!("special:{name}")
+                }
+                None => {
+                    let slot: u32 = workspace.parse().map_err(|_| "invalid_workspace")?;
+                    if slot == 0 || slot > snapshot.workspace_count {
+                        return Err("invalid_workspace");
+                    }
+                    slot.to_string()
+                }
+            };
+            Ok((
+                Some(format!(
+                    "omarchy-move-window {id} {target} {}",
+                    if *follow { "follow" } else { "nofollow" }
+                )),
+                "move_workspace",
+            ))
+        }
+        RuntimeAction::WindowMoveFloat { window, x, y } => {
+            let id = action_window_id(window, snapshot)?;
+            Ok((Some(format!("omarchy-float-move {id} {x} {y}")), "move_xy"))
+        }
+        RuntimeAction::WindowCenter { window } => {
+            let id = action_window_id(window, snapshot)?;
+            Ok((Some(format!("omarchy-float-center {id}")), "center"))
+        }
+        RuntimeAction::WindowResizeRelative { window, x, y } => {
+            let id = action_window_id(window, snapshot)?;
+            if state::focus_window_id(snapshot) != Some(id) {
+                return Err("not_focused");
+            }
+            Ok((
+                Some(format!("omarchy-resize-window {id} {x} {y}")),
+                "resize_rel",
+            ))
+        }
+        RuntimeAction::WindowResizeFloat {
+            window,
+            width,
+            height,
+        } => {
+            let id = action_window_id(window, snapshot)?;
+            Ok((
+                Some(format!("omarchy-float-resize {id} {width} {height}")),
+                "resize_abs",
+            ))
+        }
+        RuntimeAction::WindowFloat { window, action } => {
+            let id = action_window_id(window, snapshot)?;
+            let floating = snapshot
+                .windows
+                .iter()
+                .find(|entry| entry.id == id)
+                .map(|entry| entry.floating)
+                .ok_or("unknown_window")?;
+            let command = match *action {
+                "toggle" => Some(format!("omarchy-toggle-float {id}")),
+                "on" if floating => None,
+                "off" if !floating => None,
+                "on" | "off" => Some(format!("omarchy-toggle-float {id}")),
+                _ => return Err("invalid_action"),
+            };
+            Ok((command, "float"))
+        }
+        RuntimeAction::WindowFullscreen {
+            window,
+            mode,
+            action,
+        } => {
+            let id = action_window_id(window, snapshot)?;
+            let command = match (*mode, *action) {
+                ("fullscreen", "toggle") => format!("omarchy-toggle-fullscreen {id}"),
+                ("fullscreen", "set") => format!("omarchy-set-fullscreen {id} fullscreen"),
+                ("fullscreen", "unset") => format!("omarchy-set-fullscreen {id} none"),
+                ("maximized", "set") => format!("omarchy-set-fullscreen {id} maximized"),
+                ("maximized", "unset") => format!("omarchy-set-fullscreen {id} none"),
+                _ => return Err("invalid_action"),
+            };
+            Ok((Some(command), "fullscreen"))
+        }
+        RuntimeAction::FocusWindow { window } => {
+            let id = action_window_id(&Some(window.clone()), snapshot)?;
+            Ok((Some(format!("omarchy-focus-window {id}")), "focus_window"))
+        }
+        RuntimeAction::FocusWorkspace { workspace } => {
+            if *workspace == 0 || *workspace > snapshot.workspace_count {
+                return Err("invalid_workspace");
+            }
+            Ok((
+                Some(format!("omarchy-workspace {workspace}")),
+                "focus_workspace",
+            ))
+        }
+    }
+}
+
 struct ActiveTimer {
     timeout_ms: u32,
     repeat: bool,
@@ -362,6 +602,13 @@ struct ActiveTimer {
 struct PendingCall {
     callback_id: u32,
     deadline: Instant,
+    event: Option<String>,
+}
+
+struct PendingEvent {
+    event: String,
+    callback_id: u32,
+    payload: String,
 }
 
 enum RuntimeEvent {
@@ -376,6 +623,7 @@ struct LuaRuntime {
     rx: Receiver<RuntimeEvent>,
     timers: BTreeMap<u32, ActiveTimer>,
     pending_call: Option<PendingCall>,
+    events: BTreeMap<String, Vec<u32>>,
     alive: bool,
 }
 
@@ -488,6 +736,12 @@ struct Adapter {
     rules: Vec<policy::CompiledRule>,
     next_key_token: u64,
     key_token_map: HashMap<u32, u64>,
+    last_snapshot: Option<state::Snapshot>,
+    previous_snapshot: Option<state::Snapshot>,
+    event_queue: VecDeque<PendingEvent>,
+    callback_queue: VecDeque<u32>,
+    next_event_poll: Instant,
+    callback_stats: BTreeMap<String, (u64, u64)>,
 }
 
 impl Adapter {
@@ -520,6 +774,12 @@ impl Adapter {
             rules: Vec::new(),
             next_key_token: 0,
             key_token_map: HashMap::new(),
+            last_snapshot: None,
+            previous_snapshot: None,
+            event_queue: VecDeque::new(),
+            callback_queue: VecDeque::new(),
+            next_event_poll: Instant::now(),
+            callback_stats: BTreeMap::new(),
         })
     }
 
@@ -663,6 +923,7 @@ impl Adapter {
                     rx,
                     timers: BTreeMap::new(),
                     pending_call: None,
+                    events: event_map(&report),
                     alive: false,
                 },
                 rules,
@@ -672,12 +933,14 @@ impl Adapter {
         let translation = translate(&report, alias_prefix)?;
         let (rules, rejected) = policy::compile_rules(&report.window_rules);
         self.log_lua_loaded(&report, mode, rules.len(), rejected);
+        let events = event_map(&report);
         let mut runtime = LuaRuntime {
             child,
             stdin,
             rx,
             timers: BTreeMap::new(),
             pending_call: None,
+            events,
             alive: true,
         };
         for timer in &report.timers {
@@ -700,8 +963,9 @@ impl Adapter {
         rules: usize,
         rejected: usize,
     ) {
+        let deferred = report.counts.get("event_deferred").copied().unwrap_or(0);
         self.logger.log(&format!(
-            "event lua_loaded lua_version={} raw_binds={} bind_calls={} records={} mode={} io_popen={} io_popen_denied={} rules={} rules_rejected={} timers={} action_symbol={}",
+            "event lua_loaded lua_version={} raw_binds={} bind_calls={} records={} mode={} io_popen={} io_popen_denied={} rules={} rules_rejected={} timers={} action_symbol={} events={} event_registrations={} events_deferred={}",
             log_escape(&report.lua_version),
             report.raw_binds.len(),
             report.bind_calls,
@@ -716,8 +980,24 @@ impl Adapter {
                 "universal_paste"
             } else {
                 "-"
-            }
+            },
+            report.events.iter().map(|event| event.event.as_str()).collect::<std::collections::BTreeSet<_>>().len(),
+            report.events.len(),
+            deferred
         ));
+        if deferred > 0 {
+            let reasons = report
+                .counts
+                .iter()
+                .filter(|(key, _)| key.starts_with("event_deferred_"))
+                .map(|(key, count)| format!("{}:{count}", &key["event_deferred_".len()..]))
+                .collect::<Vec<_>>()
+                .join(",");
+            self.logger.log(&format!(
+                "event event_deferred total={deferred} reasons={}",
+                bounded_utf8(&reasons, 320)
+            ));
+        }
         let unsupported = report
             .counts
             .get("window_rule_unsupported")
@@ -738,63 +1018,52 @@ impl Adapter {
         }
     }
 
-    fn build_state_line(&self) -> String {
-        let snapshot =
-            ctl::ctl_request_bounded(&self.opts.runtime_dir, "omarchy-state", STATE_CTL_TIMEOUT)
-                .ok()
-                .and_then(|response| state::parse_state_response(&response).ok());
-        let Some(snapshot) = snapshot else {
-            return "-".to_string();
-        };
-        let mut records = Vec::new();
-        let mut active_id: Option<u64> = None;
-        let mut total = 0usize;
-        for window in &snapshot.windows {
-            let tags = &window.tags;
-            let (wsid, wsname) = snapshot
-                .specials
-                .iter()
-                .find(|special| special.workspace == window.workspace)
-                .map(|special| (special.id, special.name.clone()))
-                .unwrap_or_else(|| (window.workspace as i32, window.workspace.to_string()));
-            let address = format!("0x{:x}", window.id);
-            let record = format!(
-                "{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
-                window.id,
-                address,
-                hex_text(&window.app_id, 96),
-                hex_text(&window.title, 96),
-                wsid,
-                hex_text(&wsname, 64),
-                window.x,
-                window.y,
-                window.width,
-                window.height,
-                u8::from(window.floating),
-                u8::from(window.fullscreen),
-                0u8,
-                hex_text(&tags.join(","), 256)
-            );
-            if total.saturating_add(record.len()).saturating_add(1) > MAX_STATE_LINE_BYTES {
-                break;
+    fn fetch_snapshot(&self) -> Option<state::Snapshot> {
+        ctl::ctl_request_bounded(&self.opts.runtime_dir, "omarchy-state", STATE_CTL_TIMEOUT)
+            .ok()
+            .and_then(|response| state::parse_state_response(&response).ok())
+    }
+
+    fn refresh_state(&mut self) -> String {
+        match self.fetch_snapshot() {
+            Some(snapshot) => {
+                let line = state_payload(&snapshot);
+                self.last_snapshot = Some(snapshot);
+                line
             }
-            total += record.len() + 1;
-            if snapshot.wm
-                && !snapshot.locked
-                && window.focused
-                && snapshot.focus.as_deref() == Some(window.key.as_str())
-            {
-                active_id = Some(window.id);
+            None => {
+                self.last_snapshot = None;
+                "-".to_string()
             }
-            records.push(record);
         }
-        let active = active_id
-            .map(|id| id.to_string())
-            .unwrap_or_else(|| "-".to_string());
-        if records.is_empty() {
-            active
-        } else {
-            format!("{active} {}", records.join(";"))
+    }
+
+    fn locked_now(&self) -> bool {
+        self.last_snapshot
+            .as_ref()
+            .is_some_and(|snapshot| snapshot.locked || !snapshot.wm)
+    }
+
+    fn enqueue_named_event(&mut self, event: &str, payload: &str) {
+        let callbacks = self
+            .runtime
+            .as_ref()
+            .filter(|runtime| runtime.alive)
+            .and_then(|runtime| runtime.events.get(event))
+            .cloned()
+            .unwrap_or_default();
+        for callback_id in callbacks {
+            if self.event_queue.len() >= EVENT_QUEUE_DEPTH {
+                self.logger.log(&format!(
+                    "event event_dropped reason=queue_full event={event}"
+                ));
+                return;
+            }
+            self.event_queue.push_back(PendingEvent {
+                event: event.to_string(),
+                callback_id,
+                payload: payload.to_string(),
+            });
         }
     }
 
@@ -832,26 +1101,81 @@ impl Adapter {
         ));
     }
 
-    fn invoke_callback(&mut self, callback_id: u32, now: Instant) {
-        let state_line = self.build_state_line();
-        let Some(runtime) = self.runtime.as_mut() else {
-            self.logger.log(&format!(
-                "event callback_dropped reason=unavailable id={callback_id}"
-            ));
+    fn forward_window_action(&mut self, action: RuntimeAction) {
+        if self.locked_now() {
+            self.logger
+                .log("event window_action result=rejected reason=locked");
+            return;
+        }
+        let Some(snapshot) = self.last_snapshot.clone() else {
+            self.logger
+                .log("event window_action result=rejected reason=no_state");
             return;
         };
-        if !runtime.alive {
-            self.logger.log(&format!(
-                "event callback_dropped reason=unavailable id={callback_id}"
-            ));
+        let (command, op) = match window_action_command(&action, &snapshot) {
+            Ok(prepared) => prepared,
+            Err(reason) => {
+                self.logger.log(&format!(
+                    "event window_action result=rejected reason={reason}"
+                ));
+                return;
+            }
+        };
+        let Some(command) = command else {
+            self.logger
+                .log(&format!("event window_action op={op} result=noop"));
             return;
+        };
+        match ctl::ctl_request_bounded(&self.opts.runtime_dir, &command, ACTION_CTL_TIMEOUT) {
+            Ok(response) if response.starts_with("ok") => {
+                self.logger
+                    .log(&format!("event window_action op={op} result=ok"));
+                if let Some(updated) = self.fetch_snapshot() {
+                    self.last_snapshot = Some(updated);
+                }
+            }
+            Ok(_) => self
+                .logger
+                .log(&format!("event window_action op={op} result=rejected")),
+            Err(reason) => self.logger.log(&format!(
+                "event window_action op={op} result=error reason={}",
+                runtime_reason(reason)
+            )),
         }
-        if runtime.pending_call.is_some() {
-            self.logger.log(&format!(
-                "event callback_dropped reason=busy id={callback_id}"
-            ));
+    }
+
+    fn invoke_callback(&mut self, callback_id: u32, now: Instant) {
+        match self.runtime.as_ref() {
+            None => {
+                self.logger.log(&format!(
+                    "event callback_dropped reason=unavailable id={callback_id}"
+                ));
+                return;
+            }
+            Some(runtime) if !runtime.alive => {
+                self.logger.log(&format!(
+                    "event callback_dropped reason=unavailable id={callback_id}"
+                ));
+                return;
+            }
+            Some(runtime) if runtime.pending_call.is_some() || !self.callback_queue.is_empty() => {
+                if self.callback_queue.len() >= MAX_CALLBACK_QUEUE {
+                    self.logger.log(&format!(
+                        "event callback_dropped reason=busy id={callback_id}"
+                    ));
+                } else {
+                    self.callback_queue.push_back(callback_id);
+                    self.logger
+                        .log(&format!("event callback_queued id={callback_id}"));
+                }
+                return;
+            }
+            _ => {}
+        }
+        let state_line = self.refresh_state();
+        let Some(runtime) = self.runtime.as_mut() else {
             return;
-        }
+        };
         let result = runtime
             .write_line(&format!("state {state_line}"))
             .and_then(|_| runtime.write_line(&format!("call {callback_id}")));
@@ -865,7 +1189,158 @@ impl Adapter {
         runtime.pending_call = Some(PendingCall {
             callback_id,
             deadline: now + CALLBACK_TIMEOUT,
+            event: None,
         });
+    }
+
+    fn deliver_queued_action(&mut self, runtime: &mut LuaRuntime, now: Instant) -> bool {
+        let Some(callback_id) = self.callback_queue.pop_front() else {
+            return false;
+        };
+        if !runtime.alive {
+            self.logger.log(&format!(
+                "event callback_dropped reason=unavailable id={callback_id}"
+            ));
+            return false;
+        }
+        let state_line = self.refresh_state();
+        let result = runtime
+            .write_line(&format!("state {state_line}"))
+            .and_then(|_| runtime.write_line(&format!("call {callback_id}")));
+        if result.is_err() {
+            self.logger.log(&format!(
+                "event callback_dropped reason=write id={callback_id}"
+            ));
+            runtime.kill();
+            return true;
+        }
+        runtime.pending_call = Some(PendingCall {
+            callback_id,
+            deadline: now + CALLBACK_TIMEOUT,
+            event: None,
+        });
+        true
+    }
+
+    fn deliver_pending_event(&mut self, runtime: &mut LuaRuntime, now: Instant) -> bool {
+        let Some(pending) = self.event_queue.pop_front() else {
+            return false;
+        };
+        if self.locked_now() {
+            let dropped = 1 + self.event_queue.len();
+            self.event_queue.clear();
+            self.logger.log(&format!(
+                "event callback_dropped reason=locked id={}",
+                pending.callback_id
+            ));
+            self.logger.log(&format!(
+                "event events_dropped count={dropped} reason=locked"
+            ));
+            return true;
+        }
+        if !runtime.alive {
+            self.logger.log(&format!(
+                "event callback_dropped reason=unavailable id={}",
+                pending.callback_id
+            ));
+            return false;
+        }
+        let state_line = self.refresh_state();
+        if self.locked_now() {
+            let dropped = 1 + self.event_queue.len();
+            self.event_queue.clear();
+            self.logger.log(&format!(
+                "event callback_dropped reason=locked id={}",
+                pending.callback_id
+            ));
+            self.logger.log(&format!(
+                "event events_dropped count={dropped} reason=locked"
+            ));
+            return true;
+        }
+        let result = runtime
+            .write_line(&format!("state {state_line}"))
+            .and_then(|_| {
+                runtime.write_line(&format!(
+                    "call {} {} {}",
+                    pending.event, pending.callback_id, pending.payload
+                ))
+            });
+        if result.is_err() {
+            self.logger.log(&format!(
+                "event callback_dropped reason=write id={}",
+                pending.callback_id
+            ));
+            runtime.kill();
+            return false;
+        }
+        runtime.pending_call = Some(PendingCall {
+            callback_id: pending.callback_id,
+            deadline: now + CALLBACK_TIMEOUT,
+            event: Some(pending.event),
+        });
+        true
+    }
+
+    fn poll_events(&mut self, runtime: &LuaRuntime, now: Instant) {
+        if !runtime.alive || runtime.events.is_empty() || now < self.next_event_poll {
+            return;
+        }
+        self.next_event_poll = now + EVENT_POLL_INTERVAL;
+        let Some(snapshot) = self.fetch_snapshot() else {
+            return;
+        };
+        if self.previous_snapshot.is_none() {
+            self.last_snapshot = Some(snapshot.clone());
+            self.previous_snapshot = Some(snapshot);
+            return;
+        }
+        if snapshot.locked || !snapshot.wm {
+            let dropped = self.event_queue.len();
+            if dropped > 0 {
+                self.event_queue.clear();
+                self.logger.log(&format!(
+                    "event events_dropped count={dropped} reason=locked"
+                ));
+            }
+            self.last_snapshot = Some(snapshot.clone());
+            self.previous_snapshot = Some(snapshot);
+            return;
+        }
+        let previous = self
+            .previous_snapshot
+            .take()
+            .unwrap_or_else(|| snapshot.clone());
+        let events = state::diff_state_events(&previous, &snapshot);
+        self.previous_snapshot = Some(snapshot.clone());
+        self.last_snapshot = Some(snapshot);
+        let mut dropped = 0usize;
+        for event in events.iter().take(MAX_EVENTS_PER_POLL) {
+            let name = event.kind.name();
+            let Some(callbacks) = runtime.events.get(name) else {
+                continue;
+            };
+            let payload = event.payload();
+            for &callback_id in callbacks {
+                if self.event_queue.len() >= EVENT_QUEUE_DEPTH {
+                    dropped += 1;
+                    continue;
+                }
+                self.event_queue.push_back(PendingEvent {
+                    event: name.to_string(),
+                    callback_id,
+                    payload: payload.clone(),
+                });
+            }
+        }
+        if events.len() > MAX_EVENTS_PER_POLL {
+            dropped += events.len() - MAX_EVENTS_PER_POLL;
+        }
+        if dropped > 0 {
+            self.logger.log(&format!(
+                "event events_dropped count={dropped} reason=limit"
+            ));
+        }
     }
 
     fn handle_runtime_line(&mut self, runtime: &mut LuaRuntime, line: &str, now: Instant) {
@@ -877,6 +1352,7 @@ impl Adapter {
                     keycode,
                     down,
                 }) => self.forward_key_state(token, mods, keycode, down),
+                Ok(action) => self.forward_window_action(action),
                 Err(_) => self.logger.log("event runtime_action_rejected"),
             }
             return;
@@ -903,13 +1379,37 @@ impl Adapter {
                     .as_ref()
                     .is_some_and(|call| call.callback_id == id)
                 {
-                    runtime.pending_call = None;
-                    match status {
-                        "ok" => self
-                            .logger
-                            .log(&format!("event callback_done id={id} status=ok")),
-                        "missing" => self.logger.log(&format!("event callback_missing id={id}")),
-                        _ => self.logger.log(&format!("event callback_error id={id}")),
+                    let event = runtime.pending_call.take().and_then(|call| call.event);
+                    if let Some(event) = event {
+                        let entry = self.callback_stats.entry(event.clone()).or_insert((0, 0));
+                        match status {
+                            "ok" => entry.0 = entry.0.saturating_add(1),
+                            "missing" => {}
+                            _ => entry.1 = entry.1.saturating_add(1),
+                        }
+                        match status {
+                            "ok" => self.logger.log(&format!(
+                                "event callback_done id={id} status=ok event={event} ok={} error={}",
+                                entry.0, entry.1
+                            )),
+                            "missing" => self.logger.log(&format!(
+                                "event callback_missing id={id} event={event}"
+                            )),
+                            _ => self.logger.log(&format!(
+                                "event callback_error id={id} event={event} error={}",
+                                entry.1
+                            )),
+                        }
+                    } else {
+                        match status {
+                            "ok" => self
+                                .logger
+                                .log(&format!("event callback_done id={id} status=ok")),
+                            "missing" => {
+                                self.logger.log(&format!("event callback_missing id={id}"))
+                            }
+                            _ => self.logger.log(&format!("event callback_error id={id}")),
+                        }
                     }
                 }
             }
@@ -917,6 +1417,12 @@ impl Adapter {
         }
         if line == "runtime_config_ignored" {
             self.logger.log("event runtime_config_ignored");
+            return;
+        }
+        if let Some(rest) = line.strip_prefix("runtime_ignored ") {
+            let kind = runtime_reason(rest.strip_prefix("kind=").unwrap_or(rest));
+            self.logger
+                .log(&format!("event runtime_ignored kind={kind}"));
             return;
         }
         if let Some(rest) = line.strip_prefix("action_rejected ") {
@@ -946,6 +1452,8 @@ impl Adapter {
         };
         if !runtime.alive {
             self.key_token_map.clear();
+            self.event_queue.clear();
+            self.callback_queue.clear();
             return;
         }
         let mut kill_reason: Option<&'static str> = None;
@@ -982,33 +1490,63 @@ impl Adapter {
             }
         }
         if runtime.alive && kill_reason.is_none() && runtime.pending_call.is_none() {
-            let due = runtime
-                .timers
-                .iter()
-                .min_by_key(|(_, timer)| timer.deadline)
-                .map(|(&id, timer)| (id, timer.deadline, timer.timeout_ms, timer.repeat));
-            if let Some((id, deadline, timeout_ms, repeat)) = due {
-                if deadline <= now {
-                    if repeat {
-                        if let Some(timer) = runtime.timers.get_mut(&id) {
-                            timer.deadline = now + Duration::from_millis(u64::from(timeout_ms));
+            let started_action = self.deliver_queued_action(&mut runtime, now);
+            if !runtime.alive {
+                kill_reason = Some("write");
+            }
+            if runtime.alive
+                && kill_reason.is_none()
+                && runtime.pending_call.is_none()
+                && !started_action
+                && self.deliver_pending_event(&mut runtime, now)
+            {
+                // event started or locked-dropped
+            } else if runtime.alive
+                && kill_reason.is_none()
+                && runtime.pending_call.is_none()
+                && !started_action
+            {
+                let due = runtime
+                    .timers
+                    .iter()
+                    .min_by_key(|(_, timer)| timer.deadline)
+                    .map(|(&id, timer)| (id, timer.deadline, timer.timeout_ms, timer.repeat));
+                let mut started_timer = false;
+                if let Some((id, deadline, timeout_ms, repeat)) = due {
+                    if deadline <= now {
+                        started_timer = true;
+                        if repeat {
+                            if let Some(timer) = runtime.timers.get_mut(&id) {
+                                timer.deadline = now + Duration::from_millis(u64::from(timeout_ms));
+                            }
+                        } else {
+                            runtime.timers.remove(&id);
                         }
-                    } else {
-                        runtime.timers.remove(&id);
+                        let state_line = self.refresh_state();
+                        let result = runtime
+                            .write_line(&format!("state {state_line}"))
+                            .and_then(|_| runtime.write_line(&format!("call {id}")));
+                        if result.is_err() {
+                            self.logger
+                                .log(&format!("event callback_dropped reason=write id={id}"));
+                            kill_reason = Some("write");
+                        } else {
+                            runtime.pending_call = Some(PendingCall {
+                                callback_id: id,
+                                deadline: now + CALLBACK_TIMEOUT,
+                                event: None,
+                            });
+                        }
                     }
-                    let state_line = self.build_state_line();
-                    let result = runtime
-                        .write_line(&format!("state {state_line}"))
-                        .and_then(|_| runtime.write_line(&format!("call {id}")));
-                    if result.is_err() {
-                        self.logger
-                            .log(&format!("event callback_dropped reason=write id={id}"));
-                        kill_reason = Some("write");
-                    } else {
-                        runtime.pending_call = Some(PendingCall {
-                            callback_id: id,
-                            deadline: now + CALLBACK_TIMEOUT,
-                        });
+                }
+                if runtime.alive
+                    && kill_reason.is_none()
+                    && runtime.pending_call.is_none()
+                    && !started_timer
+                {
+                    self.poll_events(&runtime, now);
+                    if !self.event_queue.is_empty() {
+                        self.deliver_pending_event(&mut runtime, now);
                     }
                 }
             }
@@ -1020,6 +1558,16 @@ impl Adapter {
             self.runtime = Some(runtime);
         } else {
             self.key_token_map.clear();
+            let dropped = self.event_queue.len();
+            self.event_queue.clear();
+            self.callback_queue.clear();
+            self.previous_snapshot = None;
+            self.last_snapshot = None;
+            if dropped > 0 {
+                self.logger.log(&format!(
+                    "event events_dropped count={dropped} reason=runtime_ended"
+                ));
+            }
             if let Some(reason) = kill_reason {
                 self.logger
                     .log(&format!("event runtime_ended reason={reason}"));
@@ -1327,6 +1875,15 @@ impl Adapter {
                                     .log(&format!("event runtime_swap old_timers={old_timers}"));
                                 self.rules = rules;
                                 self.runtime = Some(runtime);
+                                self.event_queue.clear();
+                                self.callback_queue.clear();
+                                self.previous_snapshot = None;
+                                self.last_snapshot = None;
+                                self.callback_stats.clear();
+                                self.next_event_poll = Instant::now();
+                                if reload {
+                                    self.enqueue_named_event("config.reloaded", "-");
+                                }
                                 self.log_install_ok(reload, &response, &translation);
                                 return Ok(());
                             }

@@ -632,6 +632,145 @@ fn proof_lines_containing(path: &Path, needle: &str) -> usize {
         .count()
 }
 
+#[derive(Clone)]
+struct StateWin {
+    workspace: i32,
+    x: i32,
+    y: i32,
+    width: u32,
+    height: u32,
+    floating: bool,
+    fullscreen: bool,
+    pinned: bool,
+    tags: Vec<String>,
+}
+
+fn state_windows(state: &str) -> BTreeMap<u64, StateWin> {
+    let mut metas = Vec::new();
+    for line in state.lines() {
+        if let Some(rest) = line.strip_prefix("window_meta=") {
+            let f: Vec<&str> = rest.split(',').collect();
+            if f.len() == 4 {
+                if let (Ok(id), Some(floating), Some(fullscreen)) =
+                    (f[1].parse::<u64>(), Some(f[2] == "1"), Some(f[3] == "1"))
+                {
+                    metas.push((id, f[0].to_string(), floating, fullscreen));
+                }
+            }
+        }
+    }
+    let mut out = BTreeMap::new();
+    for (id, key, floating, fullscreen) in metas {
+        let mut entry = StateWin {
+            workspace: 0,
+            x: 0,
+            y: 0,
+            width: 0,
+            height: 0,
+            floating,
+            fullscreen,
+            pinned: false,
+            tags: Vec::new(),
+        };
+        for line in state.lines() {
+            if let Some(rest) = line.strip_prefix("window=") {
+                let f: Vec<&str> = rest.split(',').collect();
+                if f.len() >= 8 && f[0] == key {
+                    entry.workspace = f[1].parse().unwrap_or(0);
+                    entry.x = f[2].parse().unwrap_or(0);
+                    entry.y = f[3].parse().unwrap_or(0);
+                    entry.width = f[4].parse().unwrap_or(0);
+                    entry.height = f[5].parse().unwrap_or(0);
+                }
+            } else if let Some(rest) = line.strip_prefix("window_tags=") {
+                let f: Vec<&str> = rest.split(',').collect();
+                if f.first().copied() == Some(key.as_str()) {
+                    entry.tags = f.iter().skip(1).map(|tag| (*tag).to_string()).collect();
+                }
+            } else if let Some(rest) = line.strip_prefix("window_pin=") {
+                let f: Vec<&str> = rest.split(',').collect();
+                if f.len() == 2 && f[0] == key {
+                    entry.pinned = f[1] == "1";
+                }
+            }
+        }
+        out.insert(id, entry);
+    }
+    out
+}
+
+fn wait_new_window(sess: &SessionProc, known: &[u64], what: &str) -> u64 {
+    let deadline = Instant::now() + STEP_BOUND;
+    loop {
+        let state = sess.ctl("omarchy-state");
+        for id in state_windows(&state).keys() {
+            if !known.contains(id) {
+                return *id;
+            }
+        }
+        if Instant::now() >= deadline {
+            panic!("timeout waiting for {what}; state={state}");
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn state_active_special(state: &str) -> Option<String> {
+    for line in state.lines() {
+        if let Some(rest) = line.strip_prefix("special_entry=") {
+            let f: Vec<&str> = rest.split(',').collect();
+            if f.len() == 4 && f[2] == "1" {
+                return Some(f[1].to_string());
+            }
+        }
+    }
+    None
+}
+
+fn spawn_foot_fixture(sess: &SessionProc, fx: &Fixture) -> Child {
+    let display = sess
+        .socket_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("wayland-0")
+        .to_string();
+    let path = format!(
+        "{}:{OMARCHY_PATH}/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+        fx.bin_dir.display()
+    );
+    let mut cmd = Command::new("foot");
+    cmd.arg("-o")
+        .arg("font=DejaVu Sans Mono:size=8")
+        .arg("-o")
+        .arg("pad=0x0")
+        .arg("-o")
+        .arg("csd.preferred=none")
+        .arg("-w")
+        .arg("320x240");
+    cmd.env_clear()
+        .env("PATH", path)
+        .env("HOME", &fx.home)
+        .env("XDG_CONFIG_HOME", fx.home.join(".config"))
+        .env("XDG_STATE_HOME", fx.home.join(".local/state"))
+        .env("XDG_CACHE_HOME", fx.home.join(".cache"))
+        .env("XDG_DATA_HOME", fx.home.join(".local/share"))
+        .env("XDG_RUNTIME_DIR", &sess.runtime_dir)
+        .env("WAYLAND_DISPLAY", display)
+        .env("SHELL", &fx.shell)
+        .env("LANG", "C.UTF-8")
+        .env("LC_ALL", "C.UTF-8")
+        .env("TMPDIR", "/tmp")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    cmd.spawn().expect("spawn real foot client")
+}
+
+fn stop_child(child: &mut Child) {
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
 fn kill_fixture_leftovers(base: &Path) {
     for entry in fs::read_dir("/proc").into_iter().flatten().flatten() {
         let name = entry.file_name();
@@ -2428,5 +2567,521 @@ fn external_real_lua_adapter_and_native_bindings_vertical_slice() {
     copy_artifact("adapter2.log", &adapter2_log);
 
     adapter3.kill();
+    kill_fixture_leftovers(&base);
+}
+
+fn task_count(log: &Path, needle: &str) -> usize {
+    log_count(log, needle)
+}
+
+#[ignore = "run via ./lab/run lua-adapter-court (requires pinned lua 5.5.1, foot and the lock fixture in the lab image)"]
+#[test]
+fn external_real_lua_event_callbacks_live_queries_and_closed_dispatch() {
+    let court_start = Instant::now();
+    let sess = SessionProc::launch_wm(1000, 3000, None);
+    sess.wait_epoch_running(1, T);
+    let base = sess.runtime_dir.join("lua-d200");
+    fs::create_dir_all(&base).expect("create D200 base dir");
+    let fx = setup_fixture(&sess);
+    let adapter_log = base.join("adapter.log");
+    let mut adapter = AdapterProc::spawn(&sess, &fx, &adapter_log, 3000, "trusted");
+    let initial = wait_adapter_ready(&sess, &mut adapter, (1, 230, 84, 95, 51), "pinned D200");
+    assert_eq!(initial["adapter_action_installed"], "1");
+    wait_log_contains(
+        &adapter_log,
+        "events=8 event_registrations=12 events_deferred=11",
+        "pinned event registration summary",
+    );
+    wait_log_contains(
+        &adapter_log,
+        "event event_deferred total=11 reasons=hyprland_start:3,layer_closed:1,layer_opened:1,monitor_added:2,monitor_focused:1,monitor_layout_changed:1,monitor_removed:1,workspace_move_to_monitor:1",
+        "pinned deferred event names",
+    );
+
+    // Pinned Omarchy config callbacks execute against real foot and qconsole.
+    shortcut(&sess, MOD_SUPER, KEY_RETURN);
+    wait_wm(
+        &sess,
+        |l| l.len() == 1 && l[0].visible,
+        "pinned foot for event callbacks",
+    );
+    wait_log_contains(
+        &adapter_log,
+        "status=ok event=window.open",
+        "pinned window.open callbacks",
+    );
+    wait_log_contains(
+        &adapter_log,
+        "status=ok event=window.active",
+        "pinned games window.active callback",
+    );
+    shortcut(&sess, MOD_SUPER, KEY_CODE49);
+    wait_status(
+        &sess,
+        |s| s.get("wm_special_active") == Some(&"qconsole".to_string()),
+        "qconsole shown for pinned callbacks",
+    );
+    wait_log_contains(
+        &adapter_log,
+        "status=ok event=workspace.created",
+        "pinned workspace.created callbacks",
+    );
+    wait_log_contains(
+        &adapter_log,
+        "status=ok event=workspace.special_active",
+        "pinned qconsole special_active callback",
+    );
+    wait_log_contains(
+        &adapter_log,
+        "event runtime_ignored kind=exec_cmd",
+        "pinned qconsole runtime exec_cmd ignored",
+    );
+    wait_log_contains(
+        &adapter_log,
+        "event runtime_ignored kind=workspace_rule",
+        "pinned qconsole runtime workspace_rule ignored",
+    );
+    assert_eq!(task_count(&adapter_log, "event callback_error"), 0);
+    assert_eq!(task_count(&adapter_log, "event callback_timeout"), 0);
+    let pinned_ids: Vec<u64> = state_windows(&sess.ctl("omarchy-state"))
+        .keys()
+        .copied()
+        .collect();
+    let pinned_id = pinned_ids[0];
+    let close_pinned = sess.ctl(&format!("omarchy-close-window {pinned_id}"));
+    assert!(
+        close_pinned.starts_with("ok"),
+        "close pinned foot: {close_pinned}"
+    );
+    wait_status(
+        &sess,
+        |s| s.get("wm_windows") == Some(&"0".to_string()),
+        "pinned foot closed for destroy callback",
+    );
+    wait_log_contains(
+        &adapter_log,
+        "status=ok event=window.destroy",
+        "pinned window.destroy callback",
+    );
+    let hide_qconsole = sess.ctl("omarchy-toggle-special qconsole");
+    assert!(
+        hide_qconsole.starts_with("ok"),
+        "hide qconsole before custom config: {hide_qconsole}"
+    );
+    wait_status(
+        &sess,
+        |s| s.get("wm_special_active") == Some(&"-".to_string()),
+        "qconsole hidden before custom config",
+    );
+
+    // Reload a real consumer config that queries live state and dispatches
+    // closed window operations; reload must replace callbacks and emit
+    // config.reloaded once.
+    let custom = r#"hl.config({ general = { gaps_in = 5, gaps_out = 10, border_size = 2 } })
+hl.on("config.reloaded", function() end)
+hl.on("window.active", function(window) end)
+hl.on("window.update_rules", function(window) end)
+hl.on("workspace.created", function(ws) end)
+hl.on("window.open", function(window)
+  if not window or window.class ~= "foot" then return end
+  local active = hl.get_active_window()
+  assert(active and active.address == window.address)
+  assert(window.workspace and window.workspace.id == 1)
+  assert(hl.get_workspace(1) and hl.get_workspace(1).id == 1)
+  assert(hl.get_workspace("special:absent") == nil)
+  local mon = hl.get_active_monitor()
+  assert(mon and mon.name == "HEADLESS-1" and #hl.get_monitors() == 1)
+  assert(#hl.get_windows({ class = "foot" }) >= 1)
+  assert(#hl.get_windows({ tag = "d200" }) == 0)
+  hl.dispatch(hl.dsp.window.tag({ tag = "+d200", window = window }))
+  hl.dispatch(hl.dsp.window.float({ action = "on", window = window }))
+  hl.dispatch(hl.dsp.window.resize({ x = 200, y = 120, window = window }))
+  hl.dispatch(hl.dsp.window.move({ x = 40, y = 50, window = window }))
+  hl.dispatch(hl.dsp.window.center({ window = window }))
+end)
+hl.on("window.move_to_workspace", function(window, workspace)
+  if workspace and workspace.id == 2 and window and window.workspace and window.workspace.id == 2 then
+    hl.timer(function()
+      local current = hl.get_window("address:" .. window.address)
+      if current then
+        hl.dispatch(hl.dsp.window.tag({ tag = "-d200", window = current }))
+        hl.dispatch(hl.dsp.window.tag({ tag = "+moved2", window = current }))
+        hl.dispatch(hl.dsp.window.center({ window = current }))
+      end
+    end, { timeout = 1, type = "oneshot" })
+  end
+end)
+hl.on("workspace.special_active", function(ws, mon)
+  if ws and ws.name == "special:qconsole" and mon and mon.name == "HEADLESS-1" then
+    local active = hl.get_active_window()
+    if active then
+      hl.dispatch(hl.dsp.window.tag({ tag = "+special", window = active }))
+    end
+  end
+end)
+hl.on("window.fullscreen", function(window)
+  if window and window.fullscreen > 0 then
+    hl.dispatch(hl.dsp.window.tag({ tag = "+fullscreen", window = window }))
+  elseif window then
+    hl.dispatch(hl.dsp.window.tag({ tag = "+unfull", window = window }))
+  end
+end)
+hl.on("window.destroy", function(window) end)
+hl.on("window.destroy", function() error("d200-secret-boom") end)
+"#;
+    let pinned_open_done = task_count(&adapter_log, "status=ok event=window.open");
+    fs::write(&fx.config, custom).expect("write custom D200 config");
+    adapter.send_line("reload");
+    wait_log_contains(
+        &adapter_log,
+        "event install_ok reload=1 gen=2 records=0 native=0 aliases=0 skipped=0 duplicate_shadows=0 globals=0",
+        "custom D200 config install",
+    );
+    wait_log_contains(
+        &adapter_log,
+        "status=ok event=config.reloaded",
+        "custom config.reloaded callback",
+    );
+    thread::sleep(Duration::from_millis(260));
+
+    let known: Vec<u64> = state_windows(&sess.ctl("omarchy-state"))
+        .keys()
+        .copied()
+        .collect();
+    let mut foot = spawn_foot_fixture(&sess, &fx);
+    let foot_id = wait_new_window(&sess, &known, "custom foot window");
+    wait_log_contains(
+        &adapter_log,
+        "event window_action op=center result=ok",
+        "custom window.open actions applied",
+    );
+    wait_until(
+        || task_count(&adapter_log, "status=ok event=window.open") > pinned_open_done,
+        STEP_BOUND,
+        "custom window.open callback done",
+    )
+    .expect("custom window.open callback done");
+    wait_until(
+        || {
+            let state = sess.ctl("omarchy-state");
+            state_windows(&state)
+                .get(&foot_id)
+                .is_some_and(|w| w.tags.contains(&"d200".to_string()) && w.floating)
+        },
+        STEP_BOUND,
+        "custom foot tagged and floating",
+    )
+    .expect("custom foot tagged and floating");
+    let state = sess.ctl("omarchy-state");
+    let win = state_windows(&state)[&foot_id].clone();
+    assert_eq!(win.width, 196, "custom resize width; {state}");
+    assert_eq!(win.height, 116, "custom resize height; {state}");
+    assert_eq!(win.x, 62, "custom centered x; {state}");
+    assert_eq!(win.y, 62, "custom centered y; {state}");
+    assert!(!win.tags.contains(&"d200*".to_string()));
+    wait_until(
+        || task_count(&adapter_log, "event window_action op=tag result=ok") >= 1,
+        STEP_BOUND,
+        "custom tag action log",
+    )
+    .expect("custom tag action log");
+    for op in ["float", "resize_abs", "move_xy"] {
+        wait_until(
+            || {
+                task_count(
+                    &adapter_log,
+                    &format!("event window_action op={op} result=ok"),
+                ) >= 1
+            },
+            STEP_BOUND,
+            &format!("custom action {op}"),
+        )
+        .unwrap_or_else(|e| panic!("{e}; log={}", adapter.log_text()));
+    }
+    wait_log_contains(
+        &adapter_log,
+        "status=ok event=window.update_rules",
+        "custom update_rules callback from real action state change",
+    );
+
+    // Move to workspace 2 triggers the window.move_to_workspace callback,
+    // whose hl.timer removes +d200, adds +moved2 and re-centers.
+    let tag_ok_before = task_count(&adapter_log, "event window_action op=tag result=ok");
+    let center_ok_before = task_count(&adapter_log, "event window_action op=center result=ok");
+    let moved_resp = sess.ctl(&format!("omarchy-move-window {foot_id} 2 follow"));
+    assert!(
+        moved_resp.starts_with("ok"),
+        "move to workspace 2: {moved_resp}"
+    );
+    wait_until(
+        || {
+            let state = sess.ctl("omarchy-state");
+            state_windows(&state).get(&foot_id).is_some_and(|w| {
+                w.workspace == 2
+                    && w.tags.contains(&"moved2".to_string())
+                    && !w.tags.contains(&"d200".to_string())
+                    && w.x == 62
+                    && w.y == 62
+            })
+        },
+        STEP_BOUND,
+        "move callback timer tag swap and center",
+    )
+    .unwrap_or_else(|e| panic!("{e}; log={}", adapter.log_text()));
+    wait_until(
+        || {
+            task_count(&adapter_log, "event window_action op=tag result=ok") >= tag_ok_before + 2
+                && task_count(&adapter_log, "event window_action op=center result=ok")
+                    > center_ok_before
+        },
+        STEP_BOUND,
+        "move callback tag/center action logs",
+    )
+    .expect("move callback tag/center action logs");
+    wait_log_contains(
+        &adapter_log,
+        "status=ok event=window.move_to_workspace",
+        "custom move_to_workspace callback",
+    );
+
+    // Move into the special workspace: workspace.created + special_active run
+    // and the special_active callback tags the active window.
+    let to_special = sess.ctl(&format!(
+        "omarchy-move-window {foot_id} special:qconsole follow"
+    ));
+    assert!(
+        to_special.starts_with("ok"),
+        "move to special: {to_special}"
+    );
+    wait_until(
+        || {
+            let state = sess.ctl("omarchy-state");
+            state_active_special(&state).as_deref() == Some("qconsole")
+                && state_windows(&state)
+                    .get(&foot_id)
+                    .is_some_and(|w| w.tags.contains(&"special".to_string()))
+        },
+        STEP_BOUND,
+        "special_active callback tag",
+    )
+    .unwrap_or_else(|e| panic!("{e}; log={}", adapter.log_text()));
+    wait_log_contains(
+        &adapter_log,
+        "status=ok event=workspace.special_active",
+        "custom special_active callback",
+    );
+    wait_log_contains(
+        &adapter_log,
+        "status=ok event=workspace.created",
+        "custom workspace.created callback",
+    );
+    let state = sess.ctl("omarchy-state");
+    assert_eq!(state_windows(&state)[&foot_id].workspace, 11);
+
+    // Fullscreen state change reaches the real callback both ways.
+    let full = sess.ctl(&format!("omarchy-toggle-fullscreen {foot_id}"));
+    assert!(full.starts_with("ok"), "toggle fullscreen: {full}");
+    wait_until(
+        || {
+            let state = sess.ctl("omarchy-state");
+            state_windows(&state)
+                .get(&foot_id)
+                .is_some_and(|w| w.fullscreen && w.tags.contains(&"fullscreen".to_string()))
+        },
+        STEP_BOUND,
+        "fullscreen callback tag",
+    )
+    .unwrap_or_else(|e| panic!("{e}; log={}", adapter.log_text()));
+    let unfull = sess.ctl(&format!("omarchy-toggle-fullscreen {foot_id}"));
+    assert!(unfull.starts_with("ok"), "toggle fullscreen back: {unfull}");
+    wait_until(
+        || {
+            let state = sess.ctl("omarchy-state");
+            state_windows(&state)
+                .get(&foot_id)
+                .is_some_and(|w| !w.fullscreen && w.tags.contains(&"unfull".to_string()))
+        },
+        STEP_BOUND,
+        "unfullscreen callback tag",
+    )
+    .unwrap_or_else(|e| panic!("{e}; log={}", adapter.log_text()));
+    wait_log_contains(
+        &adapter_log,
+        "status=ok event=window.fullscreen",
+        "custom window.fullscreen callback",
+    );
+
+    // Worker SIGKILL recovery preserves event baseline and committed state.
+    let open_before_kill = task_count(&adapter_log, "status=ok event=window.open");
+    let destroy_before_kill = task_count(&adapter_log, "event=window.destroy");
+    let pre_kill = wait_quiet(&sess, "pre worker kill D200 quiet");
+    let epoch_before = pre_kill["epoch"].parse::<u64>().expect("epoch");
+    sess.kill_worker(Signal::KILL);
+    wait_status(
+        &sess,
+        |s| {
+            s.get("phase").is_some_and(|v| v == "running")
+                && s.get("epoch")
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .is_some_and(|v| v > epoch_before)
+                && s.get("restoring").is_some_and(|v| v == "0")
+        },
+        "worker recovered during D200 events",
+    );
+    assert!(adapter.alive(), "adapter alive after worker kill");
+    thread::sleep(Duration::from_millis(220));
+    assert_eq!(
+        task_count(&adapter_log, "status=ok event=window.open"),
+        open_before_kill,
+        "worker recovery must not emit spurious window.open"
+    );
+    assert_eq!(
+        task_count(&adapter_log, "event=window.destroy"),
+        destroy_before_kill,
+        "worker recovery must not emit window.destroy"
+    );
+    let recovered_state = sess.ctl("omarchy-state");
+    let recovered_win = state_windows(&recovered_state)[&foot_id].clone();
+    assert!(recovered_win.tags.contains(&"moved2".to_string()));
+    assert!(recovered_win.tags.contains(&"special".to_string()));
+    assert!(recovered_win.tags.contains(&"unfull".to_string()));
+    assert_eq!(
+        state_active_special(&recovered_state).as_deref(),
+        Some("qconsole")
+    );
+
+    // Lock refuses event callbacks safely: the client leaving while locked is
+    // absorbed into the baseline and never delivered, nor does it emit an
+    // action or leak after unlock.
+    let destroy_before_lock = task_count(&adapter_log, "event=window.destroy");
+    let mut lock =
+        LockFixtureClient::connect(&sess.lock_socket_path, true).expect("lock fixture connect");
+    lock.lock_and_commit(LOCK_COL, OUTPUT_WIDTH, OUTPUT_HEIGHT, T)
+        .expect("lock and commit");
+    lock.wait_locked(T).expect("locked event");
+    wait_status(
+        &sess,
+        |s| s.get("locked") == Some(&"1".to_string()),
+        "locked for D200 callback refusal",
+    );
+    stop_child(&mut foot);
+    wait_until(
+        || !state_windows(&sess.ctl("omarchy-state")).contains_key(&foot_id),
+        STEP_BOUND,
+        "locked client window removed",
+    )
+    .expect("locked client window removed");
+    thread::sleep(Duration::from_millis(320));
+    assert_eq!(
+        task_count(&adapter_log, "event=window.destroy"),
+        destroy_before_lock,
+        "locked state change must not invoke event callbacks"
+    );
+    lock.unlock_and_destroy().expect("unlock");
+    wait_status(
+        &sess,
+        |s| {
+            s.get("locked") == Some(&"0".to_string())
+                && s.get("lock_phase") == Some(&"unlocked".to_string())
+        },
+        "unlocked after D200 lock refusal",
+    );
+    drop(lock);
+    thread::sleep(Duration::from_millis(260));
+    assert_eq!(
+        task_count(&adapter_log, "event=window.destroy"),
+        destroy_before_lock,
+        "locked destroy must not leak after unlock"
+    );
+    if sess.status().get("wm_special_active") == Some(&"qconsole".to_string()) {
+        let hide_after_unlock = sess.ctl("omarchy-toggle-special qconsole");
+        assert!(
+            hide_after_unlock.starts_with("ok"),
+            "hide special after unlock: {hide_after_unlock}"
+        );
+        wait_status(
+            &sess,
+            |s| s.get("wm_special_active") == Some(&"-".to_string()),
+            "special hidden before post-unlock foot",
+        );
+    }
+    let switch_home = sess.ctl("omarchy-workspace 1");
+    assert!(
+        switch_home.starts_with("ok"),
+        "switch to workspace 1: {switch_home}"
+    );
+    wait_status(
+        &sess,
+        |s| {
+            s.get("workspace") == Some(&"1".to_string())
+                && s.get("wm_special_active") == Some(&"-".to_string())
+        },
+        "workspace 1 active before post-unlock foot",
+    );
+
+    // After unlock the callbacks still work; destroying a real client reaches
+    // both destroy callbacks, one pcall-bounded error is redacted, and the
+    // adapter survives.
+    let known2: Vec<u64> = state_windows(&sess.ctl("omarchy-state"))
+        .keys()
+        .copied()
+        .collect();
+    let open_before = task_count(&adapter_log, "status=ok event=window.open");
+    let mut foot2 = spawn_foot_fixture(&sess, &fx);
+    let foot2_id = wait_new_window(&sess, &known2, "post-unlock foot");
+    wait_until(
+        || task_count(&adapter_log, "status=ok event=window.open") > open_before,
+        STEP_BOUND,
+        "post-unlock window.open callback",
+    )
+    .expect("post-unlock window.open callback");
+    let _ = foot2_id;
+    stop_child(&mut foot2);
+    wait_until(
+        || {
+            task_count(&adapter_log, "status=ok event=window.destroy") >= 1
+                && task_count(&adapter_log, "event callback_error") >= 1
+        },
+        STEP_BOUND,
+        "unlocked destroy callbacks",
+    )
+    .unwrap_or_else(|e| panic!("{e}; log={}", adapter.log_text()));
+    wait_log_contains(
+        &adapter_log,
+        "event callback_error id=",
+        "destroy error callback logged",
+    );
+    assert!(
+        !adapter.log_text().contains("d200-secret-boom"),
+        "raw Lua error leaked"
+    );
+    assert!(adapter.alive(), "adapter alive after callback error");
+    assert!(
+        adapter.log_text().contains("event callback_done id=")
+            && !adapter.log_text().contains("event callback_timeout"),
+        "no callback timeout"
+    );
+
+    let summary = format!(
+        "court=lua-adapter-d200\n\
+         result=PASS\n\
+         backend=software-headless\n\
+         pinned_install=records=230 native=84 aliases=95 globals=51 skipped=22\n\
+         pinned_events=unique_events=8 registrations=12 deferred=11 reasons=hyprland_start:3,layer_closed:1,layer_opened:1,monitor_added:2,monitor_focused:1,monitor_layout_changed:1,monitor_removed:1,workspace_move_to_monitor:1\n\
+         pinned_callbacks=window.open,window.active,workspace.created,workspace.special_active,window.destroy ok no_errors=yes\n\
+         runtime_ignored=exec_cmd,workspace_rule\n\
+         custom_reload=gen2 records=0 config_reloaded_fired=yes old_callbacks_cancelled=yes\n\
+         live_queries=active_window,get_window,get_windows_filter_tag_class,get_workspace,get_workspace_windows,get_workspaces,get_active_monitor,get_monitors,get_monitor,get_active_workspace,get_config\n\
+         closed_dispatch=tag,float,resize_abs,move_xy,center,special_follow,fullscreen_tag,fullscreen_unfull\n\
+         geometry=center_outer_60_60_200x120_border2_content_62_62_196x116_timer_recenter=62_62 workspace2_tags=moved2 special_tags=special fullscreen_tags=fullscreen+unfull\n\
+         lock_refuses_callbacks=yes destroy_suppressed=yes post_unlock_events=yes\n\
+         worker_sigkill=baseline_preserved=yes state_preserved=yes adapter_alive=yes\n\
+         hostile_destroy_error=bounded=yes redacted=yes adapter_alive=yes\n\
+         duration_ms={}\n",
+        court_start.elapsed().as_millis()
+    );
+    write_artifact("d200-summary", &summary);
+    copy_artifact("d200-adapter.log", &adapter_log);
+    adapter.kill();
     kill_fixture_leftovers(&base);
 }

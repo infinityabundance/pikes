@@ -21,6 +21,10 @@ pub const MAX_SHIM_OUTPUT_BYTES: usize = 512 * 1024;
 pub const MAX_CONFIG_BYTES: usize = 512 * 1024;
 pub const MAX_RAW_BINDS: usize = 1024;
 pub const MAX_CALLBACKS: usize = 128;
+pub const MAX_EVENT_REGISTRATIONS: usize = 128;
+pub const MAX_RUNTIME_ACTION_BYTES: usize = 256;
+pub const MAX_WORKSPACE_SLOTS: u32 = 10;
+pub const MAX_ACTION_DIM: u32 = 16384;
 pub const MAX_WINDOW_RULES: usize = 512;
 pub const MAX_RULE_FIELD_BYTES: usize = 1024;
 pub const MAX_RULE_TAGS: usize = 8;
@@ -303,6 +307,28 @@ pub struct RawBind {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ShimEvent {
+    pub event: String,
+    pub callback_id: u32,
+}
+
+const EVENT_NAMES: &[&str] = &[
+    "window.open",
+    "window.destroy",
+    "window.move_to_workspace",
+    "window.update_rules",
+    "window.active",
+    "window.fullscreen",
+    "workspace.special_active",
+    "workspace.created",
+    "config.reloaded",
+];
+
+pub fn event_allowed(event: &str) -> bool {
+    EVENT_NAMES.contains(&event)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ShimReport {
     pub lua_version: String,
     pub config: String,
@@ -310,6 +336,7 @@ pub struct ShimReport {
     pub raw_binds: Vec<RawBind>,
     pub window_rules: Vec<WindowRule>,
     pub timers: Vec<ShimTimer>,
+    pub events: Vec<ShimEvent>,
     /// Closed `o.universal_paste` callback id when pinned config exposes it.
     pub universal_paste: Option<u32>,
     pub bind_calls: usize,
@@ -351,13 +378,56 @@ pub struct ShimTimer {
     pub repeat: bool,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RuntimeAction {
     KeyState {
         token: u32,
         mods: u32,
         keycode: u32,
         down: bool,
+    },
+    WindowTag {
+        window: Option<String>,
+        add: bool,
+        tag: String,
+    },
+    WindowMoveWorkspace {
+        window: Option<String>,
+        workspace: String,
+        follow: bool,
+    },
+    WindowMoveFloat {
+        window: Option<String>,
+        x: i32,
+        y: i32,
+    },
+    WindowCenter {
+        window: Option<String>,
+    },
+    WindowResizeRelative {
+        window: Option<String>,
+        x: i32,
+        y: i32,
+    },
+    WindowResizeFloat {
+        window: Option<String>,
+        width: u32,
+        height: u32,
+    },
+    WindowFloat {
+        window: Option<String>,
+        action: &'static str,
+    },
+    WindowFullscreen {
+        window: Option<String>,
+        mode: &'static str,
+        action: &'static str,
+    },
+    FocusWindow {
+        window: String,
+    },
+    FocusWorkspace {
+        workspace: u32,
     },
 }
 
@@ -679,6 +749,7 @@ pub fn parse_shim_output(text: &str) -> Result<ShimReport, String> {
     let mut raw_binds = Vec::new();
     let mut window_rules = Vec::new();
     let mut timers = Vec::new();
+    let mut events = Vec::new();
     let mut universal_paste = None;
     let mut bind_calls = 0usize;
     let mut records = 0usize;
@@ -714,6 +785,30 @@ pub fn parse_shim_output(text: &str) -> Result<ShimReport, String> {
                     return Err("too many shim timers".to_string());
                 }
                 timers.push(timer);
+            }
+            "on" => {
+                if fields.len() != 3 {
+                    return Err("malformed shim on record".to_string());
+                }
+                let event = unescape(fields[1], 64)?;
+                if !event_allowed(&event) {
+                    return Err("unsupported shim event".to_string());
+                }
+                let callback_id: u32 = fields[2]
+                    .parse()
+                    .map_err(|_| "invalid event callback id".to_string())?;
+                if callback_id == 0 || callback_id as usize > MAX_CALLBACKS {
+                    return Err("event callback id out of range".to_string());
+                }
+                if events.len() >= MAX_EVENT_REGISTRATIONS {
+                    return Err("too many shim event registrations".to_string());
+                }
+                if events.iter().any(|entry: &ShimEvent| {
+                    entry.event == event && entry.callback_id == callback_id
+                }) {
+                    return Err("duplicate shim event registration".to_string());
+                }
+                events.push(ShimEvent { event, callback_id });
             }
             "symbol" => {
                 if fields.len() != 3 {
@@ -803,6 +898,7 @@ pub fn parse_shim_output(text: &str) -> Result<ShimReport, String> {
         raw_binds,
         window_rules,
         timers,
+        events,
         universal_paste,
         bind_calls,
         records,
@@ -1275,46 +1371,249 @@ fn parse_timer_fields(fields: &[&str]) -> Result<ShimTimer, String> {
     })
 }
 
+fn parse_action_window(raw: &str) -> Result<Option<String>, String> {
+    if raw == "-" {
+        return Ok(None);
+    }
+    let hex = raw
+        .strip_prefix("address:0x")
+        .ok_or_else(|| "invalid action window".to_string())?;
+    if hex.is_empty()
+        || hex.len() > 16
+        || !hex.bytes().all(|byte| byte.is_ascii_hexdigit())
+        || u64::from_str_radix(hex, 16).map_err(|_| "invalid action window".to_string())? == 0
+    {
+        return Err("invalid action window".to_string());
+    }
+    Ok(Some(format!("address:0x{}", hex.to_ascii_lowercase())))
+}
+
+fn parse_action_int(raw: &str, max_abs: i32) -> Result<i32, String> {
+    let digits = raw.strip_prefix('-').unwrap_or(raw);
+    if digits.is_empty()
+        || digits.len() > 10
+        || !digits.bytes().all(|byte| byte.is_ascii_digit())
+        || (digits.len() > 1 && digits.starts_with('0'))
+        || (raw.starts_with('-') && digits == "0")
+    {
+        return Err("invalid action integer".to_string());
+    }
+    let value: i64 = raw
+        .parse()
+        .map_err(|_| "invalid action integer".to_string())?;
+    if value < -i64::from(max_abs) || value > i64::from(max_abs) {
+        return Err("action integer out of range".to_string());
+    }
+    Ok(value as i32)
+}
+
+fn parse_action_u32(raw: &str, min: u32, max: u32) -> Result<u32, String> {
+    if raw.is_empty()
+        || raw.len() > 10
+        || !raw.bytes().all(|byte| byte.is_ascii_digit())
+        || (raw.len() > 1 && raw.starts_with('0'))
+    {
+        return Err("invalid action dimension".to_string());
+    }
+    let value: u32 = raw
+        .parse()
+        .map_err(|_| "invalid action dimension".to_string())?;
+    if value < min || value > max {
+        return Err("action dimension out of range".to_string());
+    }
+    Ok(value)
+}
+
+fn parse_action_workspace(raw: &str) -> Result<String, String> {
+    if let Some(name) = raw.strip_prefix("special:") {
+        let special =
+            SpecialName::parse(name).ok_or_else(|| "invalid action workspace".to_string())?;
+        return Ok(format!("special:{}", special.as_str()));
+    }
+    let value = parse_action_u32(raw, 1, MAX_WORKSPACE_SLOTS)?;
+    Ok(value.to_string())
+}
+
 /// Parse one bounded runtime action line emitted by the Lua shim:
-/// `action key_state <token> <mods-mask> <keycode> <down|up>`.
+/// `action key_state <token> <mods-mask> <keycode> <down|up>` or a closed
+/// `action window <op> ...` / `action focus_*` window operation.
 pub fn parse_runtime_action(line: &str) -> Result<RuntimeAction, String> {
-    let fields: Vec<&str> = line.split_whitespace().collect();
-    if fields.len() != 6 || fields[0] != "action" || fields[1] != "key_state" {
+    if line.len() > MAX_RUNTIME_ACTION_BYTES || line.chars().any(char::is_control) {
         return Err("malformed runtime action".to_string());
     }
-    let token: u32 = fields[2]
-        .parse()
-        .map_err(|_| "invalid action token".to_string())?;
-    if token == 0 || token > MAX_ACTION_TOKEN {
-        return Err("action token out of range".to_string());
+    let fields: Vec<&str> = line.split_whitespace().collect();
+    if fields.len() < 2 || fields[0] != "action" {
+        return Err("malformed runtime action".to_string());
     }
-    let mods: u32 = fields[3]
-        .parse()
-        .map_err(|_| "invalid action modifiers".to_string())?;
-    let keycode: u32 = fields[4]
-        .parse()
-        .map_err(|_| "invalid action keycode".to_string())?;
-    if mods == 0 || mods & !MOD_ALLOWED_MASK != 0 {
-        return Err("unsupported action modifiers".to_string());
+    if fields[1] == "key_state" {
+        if fields.len() != 6 {
+            return Err("malformed runtime action".to_string());
+        }
+        let token: u32 = fields[2]
+            .parse()
+            .map_err(|_| "invalid action token".to_string())?;
+        if token == 0 || token > MAX_ACTION_TOKEN {
+            return Err("action token out of range".to_string());
+        }
+        let mods: u32 = fields[3]
+            .parse()
+            .map_err(|_| "invalid action modifiers".to_string())?;
+        let keycode: u32 = fields[4]
+            .parse()
+            .map_err(|_| "invalid action keycode".to_string())?;
+        if mods == 0 || mods & !MOD_ALLOWED_MASK != 0 {
+            return Err("unsupported action modifiers".to_string());
+        }
+        let allowed = ["A", "C", "V", "X"];
+        if !allowed
+            .iter()
+            .any(|key| parse_key_token(key) == Some(keycode))
+        {
+            return Err("unsupported action key".to_string());
+        }
+        let down = match fields[5] {
+            "down" => true,
+            "up" => false,
+            _ => return Err("invalid action state".to_string()),
+        };
+        return Ok(RuntimeAction::KeyState {
+            token,
+            mods,
+            keycode,
+            down,
+        });
     }
-    let allowed = ["A", "C", "V", "X"];
-    if !allowed
-        .iter()
-        .any(|key| parse_key_token(key) == Some(keycode))
-    {
-        return Err("unsupported action key".to_string());
+    if fields[1] == "focus_window" {
+        if fields.len() != 3 {
+            return Err("malformed runtime action".to_string());
+        }
+        let window =
+            parse_action_window(fields[2])?.ok_or_else(|| "missing action window".to_string())?;
+        return Ok(RuntimeAction::FocusWindow { window });
     }
-    let down = match fields[5] {
-        "down" => true,
-        "up" => false,
-        _ => return Err("invalid action state".to_string()),
-    };
-    Ok(RuntimeAction::KeyState {
-        token,
-        mods,
-        keycode,
-        down,
-    })
+    if fields[1] == "focus_workspace" {
+        if fields.len() != 3 {
+            return Err("malformed runtime action".to_string());
+        }
+        let workspace = parse_action_u32(fields[2], 1, MAX_WORKSPACE_SLOTS)?;
+        return Ok(RuntimeAction::FocusWorkspace { workspace });
+    }
+    if fields[1] != "window" || fields.len() < 4 {
+        return Err("malformed runtime action".to_string());
+    }
+    let op = fields[2];
+    let window = parse_action_window(fields[3])?;
+    match op {
+        "tag" => {
+            if fields.len() != 5 {
+                return Err("malformed runtime action".to_string());
+            }
+            let raw = fields[4];
+            let (add, name) = match raw.as_bytes().first() {
+                Some(b'+') => (true, &raw[1..]),
+                Some(b'-') => (false, &raw[1..]),
+                _ => return Err("invalid action tag".to_string()),
+            };
+            if !valid_rule_tag(name) {
+                return Err("invalid action tag".to_string());
+            }
+            Ok(RuntimeAction::WindowTag {
+                window,
+                add,
+                tag: name.to_string(),
+            })
+        }
+        "center" => {
+            if fields.len() != 4 {
+                return Err("malformed runtime action".to_string());
+            }
+            Ok(RuntimeAction::WindowCenter { window })
+        }
+        "move_workspace" => {
+            if fields.len() != 6 {
+                return Err("malformed runtime action".to_string());
+            }
+            let workspace = parse_action_workspace(fields[4])?;
+            let follow = match fields[5] {
+                "follow" => true,
+                "nofollow" => false,
+                _ => return Err("invalid action follow".to_string()),
+            };
+            Ok(RuntimeAction::WindowMoveWorkspace {
+                window,
+                workspace,
+                follow,
+            })
+        }
+        "move_xy" => {
+            if fields.len() != 6 {
+                return Err("malformed runtime action".to_string());
+            }
+            let x = parse_action_int(fields[4], MAX_ACTION_DIM as i32)?;
+            let y = parse_action_int(fields[5], MAX_ACTION_DIM as i32)?;
+            Ok(RuntimeAction::WindowMoveFloat { window, x, y })
+        }
+        "resize_rel" => {
+            if fields.len() != 6 {
+                return Err("malformed runtime action".to_string());
+            }
+            let x = parse_action_int(fields[4], MAX_RESIZE_PIXELS)?;
+            let y = parse_action_int(fields[5], MAX_RESIZE_PIXELS)?;
+            if x == 0 && y == 0 {
+                return Err("invalid action resize".to_string());
+            }
+            Ok(RuntimeAction::WindowResizeRelative { window, x, y })
+        }
+        "resize_abs" => {
+            if fields.len() != 6 {
+                return Err("malformed runtime action".to_string());
+            }
+            let width = parse_action_u32(fields[4], 1, MAX_ACTION_DIM)?;
+            let height = parse_action_u32(fields[5], 1, MAX_ACTION_DIM)?;
+            Ok(RuntimeAction::WindowResizeFloat {
+                window,
+                width,
+                height,
+            })
+        }
+        "float" => {
+            if fields.len() != 5 {
+                return Err("malformed runtime action".to_string());
+            }
+            let action = match fields[4] {
+                "toggle" => "toggle",
+                "on" => "on",
+                "off" => "off",
+                _ => return Err("invalid action float".to_string()),
+            };
+            Ok(RuntimeAction::WindowFloat { window, action })
+        }
+        "fullscreen" => {
+            if fields.len() != 6 {
+                return Err("malformed runtime action".to_string());
+            }
+            let mode = match fields[4] {
+                "fullscreen" => "fullscreen",
+                "maximized" => "maximized",
+                _ => return Err("invalid action fullscreen".to_string()),
+            };
+            let action = match fields[5] {
+                "toggle" => "toggle",
+                "set" => "set",
+                "unset" => "unset",
+                _ => return Err("invalid action fullscreen".to_string()),
+            };
+            if mode == "maximized" && action == "toggle" {
+                return Err("invalid action fullscreen".to_string());
+            }
+            Ok(RuntimeAction::WindowFullscreen {
+                window,
+                mode,
+                action,
+            })
+        }
+        _ => Err("unsupported runtime action".to_string()),
+    }
 }
 
 /// Parse one bounded runtime timer registration line:

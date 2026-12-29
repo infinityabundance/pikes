@@ -13,6 +13,8 @@ mod policy;
 mod protocol;
 #[path = "../src/compat_adapter/rule_match.rs"]
 mod rule_match;
+#[path = "../src/compat_adapter/state.rs"]
+mod state;
 
 #[cfg(feature = "lab-hooks")]
 use std::fs::{self, DirBuilder};
@@ -45,10 +47,10 @@ use protocol::{
     encode_policy_result, parse_chord, parse_hello_response, parse_install_error,
     parse_install_response, parse_policy_request, parse_policy_result, parse_runtime_action,
     parse_runtime_timer, parse_shim_output, translate, AckOutcome, AliasBook, DispatchLookup,
-    NativeAction, PolicyMode, PolicyResult, RawBind, RuleProps, RuntimeAction, ShimReport,
-    ShimTimer, WindowRule, WireAction, KEYCODE_MOUSE_DOWN, KEYCODE_MOUSE_UP, MAX_BINDINGS,
-    MAX_SHIM_OUTPUT_BYTES, MOD_CONTROL, MOD_SHIFT, OPTION_LOCKED, OPTION_NON_CONSUMING,
-    OPTION_REPEATING,
+    NativeAction, PolicyMode, PolicyResult, RawBind, RuleProps, RuntimeAction, ShimEvent,
+    ShimReport, ShimTimer, WindowRule, WireAction, KEYCODE_MOUSE_DOWN, KEYCODE_MOUSE_UP,
+    MAX_BINDINGS, MAX_EVENT_REGISTRATIONS, MAX_SHIM_OUTPUT_BYTES, MOD_CONTROL, MOD_SHIFT,
+    OPTION_LOCKED, OPTION_NON_CONSUMING, OPTION_REPEATING,
 };
 #[cfg(feature = "lab-hooks")]
 use rustix::process::Signal;
@@ -695,6 +697,7 @@ fn translation_rejects_more_than_max_bindings() {
         raw_binds,
         window_rules: Vec::new(),
         timers: Vec::new(),
+        events: Vec::new(),
         universal_paste: None,
         bind_calls: MAX_BINDINGS + 1,
         records: MAX_BINDINGS + 1,
@@ -4631,4 +4634,658 @@ fn authority_policy_reload_disconnect_full_capacity_and_client_cancel() {
     assert!(status["snapshots"].parse::<u64>().unwrap() < snapshot_before);
     assert_eq!(parse_wm_layout(&status).unwrap().len(), 6);
     sess.quit();
+}
+
+#[allow(clippy::too_many_arguments)]
+fn test_window(
+    id: u64,
+    key: &str,
+    workspace: u32,
+    app_id: &str,
+    title: &str,
+    floating: bool,
+    fullscreen: bool,
+    pinned: bool,
+    tags: &[&str],
+) -> state::WindowEntry {
+    state::WindowEntry {
+        key: key.to_string(),
+        id,
+        workspace,
+        x: 12,
+        y: 12,
+        width: 296,
+        height: 216,
+        focused: false,
+        visible: true,
+        app_id: app_id.to_string(),
+        title: title.to_string(),
+        floating,
+        fullscreen,
+        pinned,
+        tags: tags.iter().map(|tag| tag.to_string()).collect(),
+    }
+}
+
+fn test_snapshot(
+    active: u32,
+    focus: Option<&str>,
+    windows: Vec<state::WindowEntry>,
+) -> state::Snapshot {
+    let workspaces = (1..=10u32)
+        .map(|id| state::WorkspaceEntry {
+            id,
+            active: id == active,
+            windows: windows.iter().filter(|w| w.workspace == id).count() as u32,
+        })
+        .collect();
+    let total = windows.len() as u32;
+    state::Snapshot {
+        session_id: "s1".to_string(),
+        output_name: "HEADLESS-1".to_string(),
+        output_width: 320,
+        output_height: 240,
+        output_scale: 1,
+        wm: true,
+        workspace: active,
+        workspace_count: 10,
+        workspaces,
+        specials: Vec::new(),
+        focus: focus.map(str::to_string),
+        pointer_x: 0,
+        pointer_y: 0,
+        locked: false,
+        usable_area: (0, 0, 320, 240),
+        windows,
+        windows_total: total,
+        truncated: false,
+    }
+}
+
+#[test]
+fn shim_event_registrations_parse_closed_allowlist_and_bounds() {
+    let mut text = shim_text(&[]);
+    text.push_str("on\twindow.open\t7\n");
+    text.push_str("on\twindow.open\t8\n");
+    text.push_str("on\tconfig.reloaded\t9\n");
+    let report = parse_shim_output(&text).expect("parse event registrations");
+    assert_eq!(
+        report.events,
+        vec![
+            ShimEvent {
+                event: "window.open".to_string(),
+                callback_id: 7,
+            },
+            ShimEvent {
+                event: "window.open".to_string(),
+                callback_id: 8,
+            },
+            ShimEvent {
+                event: "config.reloaded".to_string(),
+                callback_id: 9,
+            },
+        ]
+    );
+    for bad in [
+        "on\twindow.open\n",
+        "on\tmonitor.added\t7\n",
+        "on\twindow.open\t0\n",
+        "on\twindow.open\t129\n",
+        "on\twindow.open\tabc\n",
+        "on\twindow.open\t7\textra\n",
+    ] {
+        let mut malformed = shim_text(&[]);
+        malformed.push_str(bad);
+        assert!(parse_shim_output(&malformed).is_err(), "{bad:?}");
+    }
+    let mut duplicate = shim_text(&[]);
+    duplicate.push_str("on\twindow.open\t7\n");
+    duplicate.push_str("on\twindow.open\t7\n");
+    assert!(parse_shim_output(&duplicate).is_err());
+
+    let names = [
+        "window.open",
+        "window.destroy",
+        "window.move_to_workspace",
+        "window.update_rules",
+        "window.active",
+        "window.fullscreen",
+        "workspace.special_active",
+        "workspace.created",
+        "config.reloaded",
+    ];
+    let mut limit = shim_text(&[]);
+    for index in 0..MAX_EVENT_REGISTRATIONS {
+        let event = names[index % names.len()];
+        let id = 1 + index / names.len();
+        limit.push_str(&format!("on\t{event}\t{id}\n"));
+    }
+    assert_eq!(
+        parse_shim_output(&limit).unwrap().events.len(),
+        MAX_EVENT_REGISTRATIONS
+    );
+    let event = names[MAX_EVENT_REGISTRATIONS % names.len()];
+    let id = 1 + MAX_EVENT_REGISTRATIONS / names.len();
+    limit.push_str(&format!("on\t{event}\t{id}\n"));
+    assert!(parse_shim_output(&limit).is_err());
+}
+
+#[test]
+fn state_diff_emits_ordered_bounded_lua_events() {
+    let empty = test_snapshot(1, None, Vec::new());
+    let opened = test_snapshot(
+        1,
+        Some("1:1"),
+        vec![test_window(
+            0x1a,
+            "1:1",
+            1,
+            "foot",
+            "term",
+            false,
+            false,
+            false,
+            &[],
+        )],
+    );
+    let events = state::diff_state_events(&empty, &opened);
+    assert_eq!(
+        events
+            .iter()
+            .map(|event| event.kind.name())
+            .collect::<Vec<_>>(),
+        vec!["window.open", "window.active"]
+    );
+    assert_eq!(events[0].payload(), "win=26");
+    assert_eq!(events[1].payload(), "win=26");
+
+    let moved = test_snapshot(
+        1,
+        Some("1:1"),
+        vec![test_window(
+            0x1a,
+            "1:1",
+            2,
+            "foot",
+            "term",
+            false,
+            false,
+            false,
+            &[],
+        )],
+    );
+    let events = state::diff_state_events(&opened, &moved);
+    assert_eq!(
+        events
+            .iter()
+            .map(|event| event.kind.name())
+            .collect::<Vec<_>>(),
+        vec!["workspace.created", "window.move_to_workspace"]
+    );
+    assert_eq!(events[0].payload(), "ws=2");
+    assert_eq!(events[1].payload(), "win=26 ws=2");
+
+    let updated = test_snapshot(
+        1,
+        Some("1:1"),
+        vec![test_window(
+            0x1a,
+            "1:1",
+            1,
+            "foot",
+            "term",
+            true,
+            true,
+            true,
+            &["keep"],
+        )],
+    );
+    let events = state::diff_state_events(&opened, &updated);
+    assert_eq!(
+        events
+            .iter()
+            .map(|event| event.kind.name())
+            .collect::<Vec<_>>(),
+        vec!["window.update_rules", "window.fullscreen"]
+    );
+    assert_eq!(events[0].payload(), "win=26");
+    assert_eq!(events[1].payload(), "win=26");
+
+    let unfocused = test_snapshot(
+        1,
+        None,
+        vec![test_window(
+            0x1a,
+            "1:1",
+            1,
+            "foot",
+            "term",
+            false,
+            false,
+            false,
+            &[],
+        )],
+    );
+    let events = state::diff_state_events(&opened, &unfocused);
+    assert_eq!(
+        events
+            .iter()
+            .map(|event| event.kind.name())
+            .collect::<Vec<_>>(),
+        vec!["window.active"]
+    );
+    assert_eq!(events[0].payload(), "win=-");
+
+    let events = state::diff_state_events(&opened, &empty);
+    assert_eq!(
+        events
+            .iter()
+            .map(|event| event.kind.name())
+            .collect::<Vec<_>>(),
+        vec!["window.destroy", "window.active"]
+    );
+    assert_eq!(events[0].payload(), "win=26");
+    assert_eq!(events[1].payload(), "win=-");
+
+    let mut special = opened.clone();
+    special.specials = vec![state::SpecialWorkspace {
+        workspace: 11,
+        id: -1,
+        name: "special:qconsole".to_string(),
+        windows: 0,
+        active: true,
+    }];
+    let events = state::diff_state_events(&opened, &special);
+    assert_eq!(
+        events
+            .iter()
+            .map(|event| event.kind.name())
+            .collect::<Vec<_>>(),
+        vec!["workspace.created", "workspace.special_active"]
+    );
+    assert_eq!(events[0].payload(), "ws=-1");
+    assert_eq!(events[1].payload(), "ws=-1 mon=1");
+    let hidden = test_snapshot(
+        1,
+        Some("1:1"),
+        vec![test_window(
+            0x1a,
+            "1:1",
+            1,
+            "foot",
+            "term",
+            false,
+            false,
+            false,
+            &[],
+        )],
+    );
+    let mut hidden = hidden;
+    hidden.specials = vec![state::SpecialWorkspace {
+        workspace: 11,
+        id: -1,
+        name: "special:qconsole".to_string(),
+        windows: 0,
+        active: false,
+    }];
+    let events = state::diff_state_events(&special, &hidden);
+    assert_eq!(
+        events
+            .iter()
+            .map(|event| event.kind.name())
+            .collect::<Vec<_>>(),
+        vec!["workspace.special_active"]
+    );
+    assert_eq!(events[0].payload(), "ws=- mon=1");
+
+    let mut restarted = opened.clone();
+    restarted.session_id = "s2".to_string();
+    restarted.focus = None;
+    restarted.windows.clear();
+    let events = state::diff_state_events(&opened, &restarted);
+    assert_eq!(
+        events
+            .iter()
+            .map(|event| event.kind.name())
+            .collect::<Vec<_>>(),
+        vec!["window.destroy", "config.reloaded"]
+    );
+}
+
+#[test]
+fn runtime_window_actions_parse_closed_set_and_bounds() {
+    assert_eq!(
+        parse_runtime_action("action window tag address:0x1A +keep").unwrap(),
+        RuntimeAction::WindowTag {
+            window: Some("address:0x1a".to_string()),
+            add: true,
+            tag: "keep".to_string(),
+        }
+    );
+    assert_eq!(
+        parse_runtime_action("action window center -").unwrap(),
+        RuntimeAction::WindowCenter { window: None }
+    );
+    assert_eq!(
+        parse_runtime_action("action window move_workspace address:0x1a special:qconsole nofollow")
+            .unwrap(),
+        RuntimeAction::WindowMoveWorkspace {
+            window: Some("address:0x1a".to_string()),
+            workspace: "special:qconsole".to_string(),
+            follow: false,
+        }
+    );
+    assert_eq!(
+        parse_runtime_action("action window move_xy address:0x1 -10 20").unwrap(),
+        RuntimeAction::WindowMoveFloat {
+            window: Some("address:0x1".to_string()),
+            x: -10,
+            y: 20,
+        }
+    );
+    assert_eq!(
+        parse_runtime_action("action window resize_rel - -80 0").unwrap(),
+        RuntimeAction::WindowResizeRelative {
+            window: None,
+            x: -80,
+            y: 0,
+        }
+    );
+    assert_eq!(
+        parse_runtime_action("action window resize_abs address:0x1 200 120").unwrap(),
+        RuntimeAction::WindowResizeFloat {
+            window: Some("address:0x1".to_string()),
+            width: 200,
+            height: 120,
+        }
+    );
+    assert_eq!(
+        parse_runtime_action("action window float address:0x1 on").unwrap(),
+        RuntimeAction::WindowFloat {
+            window: Some("address:0x1".to_string()),
+            action: "on",
+        }
+    );
+    assert_eq!(
+        parse_runtime_action("action window fullscreen address:0x1 maximized set").unwrap(),
+        RuntimeAction::WindowFullscreen {
+            window: Some("address:0x1".to_string()),
+            mode: "maximized",
+            action: "set",
+        }
+    );
+    assert_eq!(
+        parse_runtime_action("action focus_window address:0x1b").unwrap(),
+        RuntimeAction::FocusWindow {
+            window: "address:0x1b".to_string(),
+        }
+    );
+    assert_eq!(
+        parse_runtime_action("action focus_workspace 3").unwrap(),
+        RuntimeAction::FocusWorkspace { workspace: 3 }
+    );
+    for bad in [
+        "action window tag address:0x0 +keep",
+        "action window tag 0x1a +keep",
+        "action window tag address:0x1a +",
+        "action window tag address:0x1a *keep",
+        "action window center address:0x1 extra",
+        "action window move_workspace address:0x1a 0 follow",
+        "action window move_workspace address:0x1a 11 follow",
+        "action window move_workspace address:0x1a special:bad_name! follow",
+        "action window move_workspace address:0x1a 2 maybe",
+        "action window move_xy address:0x1 16385 0",
+        "action window resize_rel address:0x1 0 0",
+        "action window resize_rel address:0x1 1025 0",
+        "action window resize_abs address:0x1 0 10",
+        "action window resize_abs address:0x1 16385 10",
+        "action window float address:0x1 set",
+        "action window fullscreen address:0x1 maximized toggle",
+        "action window fullscreen address:0x1 fullscreen bogus",
+        "action focus_window -",
+        "action focus_workspace 0",
+        "action focus_workspace 11",
+        "action window bogus address:0x1",
+        "action window center address:0x1\u{1}",
+    ] {
+        assert!(parse_runtime_action(bad).is_err(), "{bad:?}");
+    }
+    let long = format!("action window center {}", "a".repeat(300));
+    assert!(parse_runtime_action(&long).is_err());
+}
+
+#[cfg(feature = "lab-hooks")]
+fn shim_hex(value: &str) -> String {
+    value.bytes().map(|byte| format!("{byte:02x}")).collect()
+}
+
+#[cfg(feature = "lab-hooks")]
+fn shim_state_line(locked: u8, pinned: u8) -> String {
+    let monitor = format!(
+        "{},{},{},{},{},{},{},{},{}",
+        shim_hex("HEADLESS-1"),
+        320,
+        240,
+        1,
+        0,
+        0,
+        320,
+        240,
+        2
+    );
+    let workspaces = "1,0,0,0;2,1,1,1";
+    let specials = format!("11,-1,{},0,0,0", shim_hex("special:qconsole"));
+    let windows = format!(
+        "1,0x1,{},{},2,{},12,12,296,216,0,0,{},{},1",
+        shim_hex("foot"),
+        shim_hex("term"),
+        shim_hex("2"),
+        pinned,
+        shim_hex("keep")
+    );
+    format!("state 2\t1\t{locked}\t1\t{monitor}\t{workspaces}\t{specials}\t{windows}\n")
+}
+
+#[cfg(feature = "lab-hooks")]
+fn run_shim(config_text: &str, input: &str) -> String {
+    let base = std::env::temp_dir().join(format!(
+        "pikes-shim-test-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    DirBuilder::new()
+        .recursive(true)
+        .create(&base)
+        .expect("create shim test dir");
+    let config = base.join("config.lua");
+    let out = base.join("out.txt");
+    fs::write(&config, config_text).expect("write shim test config");
+    let shim =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/compat_adapter/hl_shim.lua");
+    let mut child = Command::new("lua")
+        .arg(&shim)
+        .arg(&config)
+        .arg(&out)
+        .arg("--serve")
+        .env("PIKES_LUA_WORK_DIR", &base)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn lua shim");
+    {
+        let mut stdin = child.stdin.take().expect("shim stdin");
+        stdin.write_all(input.as_bytes()).expect("write shim input");
+    }
+    let output = child.wait_with_output().expect("wait lua shim");
+    let report = fs::read_to_string(&out).unwrap_or_default();
+    let _ = fs::remove_dir_all(&base);
+    assert!(
+        output.status.success(),
+        "lua shim failed: {} stderr={:?} report={:?}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr),
+        report
+    );
+    String::from_utf8_lossy(&output.stdout).to_string()
+}
+
+#[cfg(feature = "lab-hooks")]
+#[test]
+fn shim_event_callbacks_marshal_live_queries_and_closed_actions() {
+    let config = r#"
+hl.config({ general = { gaps_in = 5 } })
+hl.on("window.open", function(w)
+  assert(w and w.id == 1 and w.class == "foot" and w.title == "term" and w.address == "0x1")
+  assert(w.workspace and w.workspace.id == 2 and w.workspace.name == "2" and w.workspace.visible)
+  assert(w.at.x == 12 and w.at.y == 12 and w.size.x == 296 and w.size.y == 216)
+  assert(w.floating == false and w.fullscreen == 0 and w.pinned == true and w.tags[1] == "keep")
+  assert(w.monitor and w.monitor.id == 0 and w.monitor.name == "HEADLESS-1")
+  local active = hl.get_active_window()
+  assert(active and active.id == 1)
+  assert(hl.get_window("address:0x1") and hl.get_window(1))
+  local tagged = hl.get_windows({ tag = "keep" })
+  assert(#tagged == 1 and tagged[1].id == 1)
+  local by_class = hl.get_windows({ class = "foot" })
+  assert(#by_class == 1)
+  local by_title = hl.get_windows({ title = "term" })
+  assert(#by_title == 1)
+  assert(#hl.get_windows({ nope = true }) == 0)
+  assert(#hl.get_windows() == 1)
+  local ws = hl.get_workspace(2)
+  assert(ws and ws.id == 2 and ws.name == "2" and ws.visible and ws.active and ws.windows == 1)
+  local special = hl.get_workspace("special:qconsole")
+  assert(special and special.id == -1 and special.name == "special:qconsole")
+  assert(special.is_empty and special.empty and special.special)
+  assert(hl.get_workspace(99) == nil)
+  assert(hl.get_workspace("special:absent") == nil)
+  local wswins = hl.get_workspace_windows(2)
+  assert(#wswins == 1 and wswins[1].id == 1)
+  assert(#hl.get_workspace_windows("special:qconsole") == 0)
+  assert(#hl.get_workspace_windows("missing") == 0)
+  local workspaces = hl.get_workspaces()
+  assert(#workspaces == 1 and workspaces[1].id == 2)
+  local mon = hl.get_active_monitor()
+  assert(mon and mon.name == "HEADLESS-1" and mon.width == 320 and mon.height == 240 and mon.scale == 1)
+  assert(mon.reserved.top == 0 and mon.reserved.right == 0)
+  assert(hl.get_monitor("HEADLESS-1") == mon and hl.get_monitor("HEADLESS-2") == nil)
+  local mons = hl.get_monitors()
+  assert(#mons == 1 and mons[1] == mon)
+  assert(mon.active_workspace and mon.active_workspace.id == 2)
+  assert(hl.get_active_workspace() == mon.active_workspace)
+  assert(hl.get_config("general.gaps_in") == 5)
+  hl.dispatch(hl.dsp.window.tag({ tag = "+seen", window = w }))
+  hl.dispatch(hl.dsp.window.center({ window = "address:" .. w.address }))
+  hl.dispatch(hl.dsp.window.move({ workspace = "special:qconsole", follow = false, window = w }))
+  hl.dispatch(hl.dsp.window.resize({ x = 200, y = 120, window = w }))
+  hl.dispatch(hl.dsp.window.resize({ x = -10, y = 0, relative = true, window = w }))
+  hl.dispatch(hl.dsp.window.float({ action = "on", window = w }))
+  hl.dispatch(hl.dsp.window.fullscreen({ mode = "maximized", action = "set", window = w }))
+  hl.dispatch(hl.dsp.focus({ workspace = 3 }))
+  hl.dispatch(hl.dsp.focus({ window = w }))
+  hl.config({ general = { gaps_in = 0 } })
+  hl.exec_cmd("touch /tmp/pikes-shim-never")
+  hl.workspace_rule({ workspace = "1", layout = "dwindle" })
+  hl.animation({ leaf = "global", enabled = true })
+  hl.timer(function() hl.dispatch(hl.dsp.window.tag({ tag = "+timer", window = w })) end,
+    { timeout = 10, type = "oneshot" })
+end)
+"#;
+    let input = format!(
+        "{}call window.open 1 win=1\ncall 2\nquit\n",
+        shim_state_line(0, 1)
+    );
+    let stdout = run_shim(config, &input);
+    let lines: Vec<&str> = stdout.lines().collect();
+    for expected in [
+        "action window tag address:0x1 +seen",
+        "action window center address:0x1",
+        "action window move_workspace address:0x1 special:qconsole nofollow",
+        "action window resize_abs address:0x1 200 120",
+        "action window resize_rel address:0x1 -10 0",
+        "action window float address:0x1 on",
+        "action window fullscreen address:0x1 maximized set",
+        "action focus_workspace 3",
+        "action focus_window address:0x1",
+        "runtime_config_ignored",
+        "runtime_ignored kind=exec_cmd",
+        "runtime_ignored kind=workspace_rule",
+        "runtime_ignored kind=animation",
+        "timer 2 10 oneshot",
+        "done 1 ok",
+        "done 2 ok",
+        "action window tag address:0x1 +timer",
+    ] {
+        assert!(
+            lines.contains(&expected),
+            "missing {expected:?} in {stdout:?}"
+        );
+    }
+    let index = |needle: &str| lines.iter().position(|line| *line == needle).unwrap();
+    assert!(
+        index("action window tag address:0x1 +seen") < index("action window center address:0x1")
+    );
+    assert!(
+        index("action window fullscreen address:0x1 maximized set")
+            < index("action focus_workspace 3")
+    );
+    assert!(!stdout.contains("done 1 error"));
+}
+
+#[cfg(feature = "lab-hooks")]
+#[test]
+fn shim_locked_queries_are_empty_and_hostile_errors_redacted() {
+    let config = r#"
+hl.on("window.open", function(w)
+  assert(w == nil)
+  assert(hl.get_active_window() == nil)
+  assert(#hl.get_windows() == 0)
+  assert(hl.get_workspace(2) == nil)
+  assert(#hl.get_workspaces() == 0)
+  assert(hl.get_active_monitor() == nil)
+  assert(#hl.get_monitors() == 0)
+  assert(hl.get_active_workspace() == nil)
+  assert(hl.get_monitor("HEADLESS-1") == nil)
+end)
+hl.on("window.destroy", function(w) error("hostile-secret-boom") end)
+"#;
+    let input = format!(
+        "{}call window.open 1 win=1\ncall window.destroy 2 win=1\nquit\n",
+        shim_state_line(1, 0)
+    );
+    let stdout = run_shim(config, &input);
+    assert!(stdout.lines().any(|line| line == "done 1 ok"), "{stdout:?}");
+    assert!(
+        stdout.lines().any(|line| line == "done 2 error"),
+        "{stdout:?}"
+    );
+    assert!(!stdout.contains("hostile-secret-boom"));
+}
+
+#[cfg(feature = "lab-hooks")]
+#[test]
+fn shim_action_count_is_bounded_per_callback() {
+    let config = r#"
+hl.on("window.open", function(w)
+  for i = 1, 70 do
+    hl.dispatch(hl.dsp.window.tag({ tag = "+n" .. i, window = w }))
+  end
+end)
+"#;
+    let input = format!("{}call window.open 1 win=1\nquit\n", shim_state_line(0, 0));
+    let stdout = run_shim(config, &input);
+    let actions = stdout
+        .lines()
+        .filter(|line| line.starts_with("action window tag "))
+        .count();
+    let rejected = stdout
+        .lines()
+        .filter(|line| *line == "action_rejected reason=limit")
+        .count();
+    assert_eq!(actions, 64, "{stdout:?}");
+    assert_eq!(rejected, 6, "{stdout:?}");
+    assert!(stdout.lines().any(|line| line == "done 1 ok"));
 }

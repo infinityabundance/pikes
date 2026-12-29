@@ -60,9 +60,15 @@ local MAX_BINDS = 1024
 local MAX_CONFIG_KEYS = 1024
 local MAX_WORKSPACE_SLOTS = 10
 local MAX_CALLBACKS = 128
+local MAX_EVENT_REGISTRATIONS = 128
 local MAX_TIMERS = 32
 local MAX_TIMER_MS = 60000
 local MAX_RUNTIME_ACTIONS = 64
+local EVENT_ALLOW = {
+  ["window.open"] = true, ["window.destroy"] = true, ["window.move_to_workspace"] = true,
+  ["window.update_rules"] = true, ["window.active"] = true, ["window.fullscreen"] = true,
+  ["workspace.special_active"] = true, ["workspace.created"] = true, ["config.reloaded"] = true,
+}
 local callbacks = {}
 local callback_count = 0
 local callback_timer = {}
@@ -72,7 +78,19 @@ local in_callback = false
 local runtime_action_count = 0
 local action_seq = 0
 local active_tokens = {}
+local event_callbacks = {}
+local event_registration_count = 0
+local state_loaded = false
+local state_locked = false
+local state_wm = false
+local monitor = nil
+local workspaces_by_id = {}
+local workspace_by_name = {}
+local workspace_list = {}
+local special_list = {}
 local current_windows = {}
+local window_by_id = {}
+local known_windows = {}
 local active_window = nil
 local function emit_runtime(line)
   io.stdout:write(line, "\n")
@@ -83,6 +101,21 @@ local function workspace_slot(n)
   return n and n >= 1 and n <= MAX_WORKSPACE_SLOTS
 end
 local function special_name(v) if type(v) == "string" and #v > 0 and #v <= 32 and v:match("^[A-Za-z0-9_%-]+$") then return v end end
+local function usable_state()
+  return state_loaded and state_wm and not state_locked
+end
+local function resolve_workspace(ref)
+  if type(ref) == "number" then
+    return workspaces_by_id[ref]
+  end
+  if type(ref) ~= "string" or #ref > 64 then
+    return nil
+  end
+  if ref:match("^%-?%d+$") then
+    return workspaces_by_id[tonumber(ref)]
+  end
+  return workspace_by_name[ref]
+end
 
 local lines = {}
 local counts = {}
@@ -605,12 +638,157 @@ local function dispatch_key_state(obj)
   runtime_action_count = runtime_action_count + 1
   emit_runtime(string.format("action key_state %d %d %d %s", token, mask, keycode, down and "down" or "up"))
 end
+local function emit_action(...)
+  if runtime_action_count >= MAX_RUNTIME_ACTIONS then
+    runtime_reject("limit")
+    return
+  end
+  runtime_action_count = runtime_action_count + 1
+  local parts = { "action" }
+  for _, value in ipairs({ ... }) do
+    parts[#parts + 1] = tostring(value)
+  end
+  emit_runtime(table.concat(parts, " "))
+end
+local function only_fields(tbl, allowed)
+  for key in pairs(tbl) do
+    if not allowed[key] then
+      return false
+    end
+  end
+  return true
+end
+local function int_field(value, lo, hi)
+  if type(value) == "number" and value == math.floor(value) and value >= lo and value <= hi then
+    return math.floor(value)
+  end
+  return nil
+end
+local function win_ref_token(ref)
+  if ref == nil then
+    return "-"
+  end
+  local addr
+  if type(ref) == "string" then
+    addr = ref:match("^address:(.+)$") or ref
+  elseif type(ref) == "table" and type(ref.address) == "string" then
+    addr = ref.address
+  else
+    return nil
+  end
+  addr = tostring(addr):gsub("^0[xX]", "")
+  if #addr < 1 or #addr > 16 or not addr:match("^[0-9a-fA-F]+$") then
+    return nil
+  end
+  return "address:0x" .. addr:lower()
+end
+local function dispatch_window(kind, arg)
+  if type(arg) ~= "table" then
+    runtime_reject("shape")
+    return
+  end
+  local wref = win_ref_token(arg.window)
+  if not wref then
+    runtime_reject("window")
+    return
+  end
+  if kind == "window.tag" then
+    if not only_fields(arg, { tag = true, window = true }) then runtime_reject("field") return end
+    local raw = arg.tag
+    if type(raw) ~= "string" or #raw < 2 or #raw > 33 then runtime_reject("tag") return end
+    local sign, name = raw:sub(1, 1), raw:sub(2)
+    if (sign ~= "+" and sign ~= "-") or #name > 32 or not name:match("^[A-Za-z0-9_.%-%*]+$") then
+      runtime_reject("tag")
+      return
+    end
+    emit_action("window", "tag", wref, sign .. name)
+  elseif kind == "window.center" then
+    if not only_fields(arg, { window = true }) then runtime_reject("field") return end
+    emit_action("window", "center", wref)
+  elseif kind == "window.move" then
+    if arg.workspace ~= nil then
+      if not only_fields(arg, { workspace = true, window = true, follow = true }) then runtime_reject("field") return end
+      local ws = arg.workspace
+      if type(ws) == "number" then ws = tostring(ws) end
+      if type(ws) ~= "string" or #ws < 1 or #ws > 40 then runtime_reject("workspace") return end
+      local special = ws:match("^special:(.*)$")
+      if special then
+        if not special_name(special) then runtime_reject("workspace") return end
+      else
+        local n = ws:match("^%d+$") and tonumber(ws)
+        if not workspace_slot(n) then runtime_reject("workspace") return end
+        ws = tostring(n)
+      end
+      local follow = arg.follow
+      if follow == nil then follow = true end
+      if type(follow) ~= "boolean" then runtime_reject("follow") return end
+      emit_action("window", "move_workspace", wref, ws, follow and "follow" or "nofollow")
+    else
+      if not only_fields(arg, { x = true, y = true, window = true }) then runtime_reject("field") return end
+      local x, y = int_field(arg.x, -16384, 16384), int_field(arg.y, -16384, 16384)
+      if not x or not y then runtime_reject("xy") return end
+      emit_action("window", "move_xy", wref, x, y)
+    end
+  elseif kind == "window.resize" then
+    if arg.relative == true then
+      if not only_fields(arg, { x = true, y = true, relative = true, window = true }) then runtime_reject("field") return end
+      local x, y = int_field(arg.x, -1024, 1024), int_field(arg.y, -1024, 1024)
+      if not x or not y or (x == 0 and y == 0) then runtime_reject("resize") return end
+      emit_action("window", "resize_rel", wref, x, y)
+    else
+      if not only_fields(arg, { x = true, y = true, window = true }) then runtime_reject("field") return end
+      local w, h = int_field(arg.x, 1, 16384), int_field(arg.y, 1, 16384)
+      if not w or not h then runtime_reject("resize") return end
+      emit_action("window", "resize_abs", wref, w, h)
+    end
+  elseif kind == "window.float" then
+    if not only_fields(arg, { action = true, window = true }) then runtime_reject("field") return end
+    local action = arg.action or "toggle"
+    if action ~= "toggle" and action ~= "on" and action ~= "off" then runtime_reject("float") return end
+    emit_action("window", "float", wref, action)
+  elseif kind == "window.fullscreen" then
+    if not only_fields(arg, { mode = true, action = true, window = true }) then runtime_reject("field") return end
+    local mode, action = arg.mode or "fullscreen", arg.action or "toggle"
+    if (mode ~= "fullscreen" and mode ~= "maximized")
+        or (action ~= "toggle" and action ~= "set" and action ~= "unset")
+        or (mode == "maximized" and action == "toggle") then
+      runtime_reject("fullscreen")
+      return
+    end
+    emit_action("window", "fullscreen", wref, mode, action)
+  else
+    runtime_reject("dispatch_kind")
+  end
+end
+local function dispatch_focus(arg)
+  if type(arg) ~= "table" then runtime_reject("shape") return end
+  if arg.window ~= nil and arg.workspace == nil then
+    if not only_fields(arg, { window = true }) then runtime_reject("field") return end
+    local wref = win_ref_token(arg.window)
+    if not wref or wref == "-" then runtime_reject("window") return end
+    emit_action("focus_window", wref)
+  elseif arg.workspace ~= nil and arg.window == nil then
+    if not only_fields(arg, { workspace = true }) then runtime_reject("field") return end
+    local ws = arg.workspace
+    if type(ws) == "number" then ws = tostring(ws) end
+    local n = type(ws) == "string" and ws:match("^%d+$") and tonumber(ws)
+    if not workspace_slot(n) then runtime_reject("workspace") return end
+    emit_action("focus_workspace", n)
+  else
+    runtime_reject("dispatch_kind")
+  end
+end
 function hl.dispatch(obj)
   bump("hl.dispatch")
   local kind = type(obj) == "table" and obj._kind or type(obj)
   if serve_mode and in_callback then
     if kind == "send_key_state" then
       dispatch_key_state(obj)
+    elseif kind == "focus" then
+      dispatch_focus(obj._args and obj._args[1])
+    elseif kind == "window.tag" or kind == "window.center" or kind == "window.move"
+        or kind == "window.resize" or kind == "window.float" or kind == "window.fullscreen" then
+      dispatch_window(kind, obj._args and obj._args[1])
     else
       runtime_reject("dispatch_kind")
     end
@@ -666,14 +844,43 @@ end
 
 function hl.on(event, callback)
   bump("hl.on")
-  if type(callback) == "function" then
-    alloc_callback(callback)
+  if serve_mode and loaded then
+    runtime_reject("on_runtime")
+    return
+  end
+  if type(event) == "string" and EVENT_ALLOW[event] and type(callback) == "function" then
+    if event_registration_count >= MAX_EVENT_REGISTRATIONS then
+      bump("event_limit")
+    else
+      local id = alloc_callback(callback)
+      if id then
+        local list = event_callbacks[event]
+        if not list then
+          list = {}
+          event_callbacks[event] = list
+        end
+        list[#list + 1] = id
+        event_registration_count = event_registration_count + 1
+        add_line("on\t" .. esc(event) .. "\t" .. tostring(id))
+        bump("event_registered")
+      end
+    end
+  elseif type(event) == "string" and not EVENT_ALLOW[event] then
+    bump("event_deferred")
+    bump("event_deferred_" .. event:gsub("[^%w]", "_"))
+  else
+    bump("event_invalid")
   end
   rec("on", event, type(callback))
 end
 
 function hl.exec_cmd(command)
   bump("hl.exec_cmd")
+  if serve_mode and (in_callback or loaded) then
+    bump("runtime_exec_ignored")
+    emit_runtime("runtime_ignored kind=exec_cmd")
+    return
+  end
   rec("exec_cmd", command)
 end
 
@@ -821,6 +1028,11 @@ end
 
 function hl.workspace_rule(spec)
   bump("hl.workspace_rule")
+  if serve_mode and (in_callback or loaded) then
+    bump("runtime_workspace_rule_ignored")
+    emit_runtime("runtime_ignored kind=workspace_rule")
+    return
+  end
   if type(spec) == "table" then
     rec("workspace_rule", spec.workspace, spec.layout, spec.persistent)
   end
@@ -828,6 +1040,11 @@ end
 
 function hl.animation(spec)
   bump("hl.animation")
+  if serve_mode and (in_callback or loaded) then
+    bump("runtime_animation_ignored")
+    emit_runtime("runtime_ignored kind=animation")
+    return
+  end
   if type(spec) == "table" then
     rec("animation", spec.leaf, spec.enabled)
   end
@@ -904,71 +1121,161 @@ hl.plugin = plugin
 
 function hl.get_monitors()
   bump("hl.get_monitors")
-  return {}
+  if not usable_state() or not monitor then
+    return {}
+  end
+  return { monitor }
 end
 
 function hl.get_monitor(name)
   bump("hl.get_monitor")
+  if not usable_state() or not monitor then
+    return nil
+  end
+  if name == nil or name == monitor.name or (type(name) == "table" and name.name == monitor.name) then
+    return monitor
+  end
   return nil
 end
 
 function hl.get_workspaces()
   bump("hl.get_workspaces")
-  return {}
+  if not usable_state() then
+    return {}
+  end
+  local out = {}
+  for _, workspace in ipairs(workspace_list) do
+    if workspace.active or workspace.windows > 0 then
+      out[#out + 1] = workspace
+    end
+  end
+  for _, workspace in ipairs(special_list) do
+    if workspace.active or workspace.windows > 0 then
+      out[#out + 1] = workspace
+    end
+  end
+  return out
 end
 
 function hl.get_workspace(id)
   bump("hl.get_workspace")
-  return nil
+  if not usable_state() then
+    return nil
+  end
+  return resolve_workspace(id)
 end
 
 function hl.get_workspace_windows(workspace)
   bump("hl.get_workspace_windows")
-  return {}
+  if not usable_state() then
+    return {}
+  end
+  local target = resolve_workspace(workspace)
+  if not target then
+    return {}
+  end
+  local out = {}
+  for _, window in ipairs(current_windows) do
+    if window.workspace and window.workspace.id == target.id then
+      out[#out + 1] = window
+    end
+  end
+  return out
 end
 
 function hl.get_windows(filter)
   bump("hl.get_windows")
-  return {}
+  if not usable_state() then
+    return {}
+  end
+  local want_tag, want_class, want_title = nil, nil, nil
+  if filter ~= nil then
+    if type(filter) ~= "table" then
+      bump("query_filter_unsupported")
+      return {}
+    end
+    for key, value in pairs(filter) do
+      if key == "tag" and type(value) == "string" then
+        want_tag = value
+      elseif key == "class" and type(value) == "string" then
+        want_class = value
+      elseif key == "title" and type(value) == "string" then
+        want_title = value
+      else
+        bump("query_filter_unsupported")
+        return {}
+      end
+    end
+  end
+  local out = {}
+  for _, window in ipairs(current_windows) do
+    local ok = true
+    if want_tag then
+      local found = false
+      for _, tag in ipairs(window.tags or {}) do
+        if tag == want_tag or tag == want_tag .. "*" then
+          found = true
+          break
+        end
+      end
+      if not found then
+        ok = false
+      end
+    end
+    if ok and want_class and window.class ~= want_class then ok = false end
+    if ok and want_title and window.title ~= want_title then ok = false end
+    if ok then
+      out[#out + 1] = window
+    end
+  end
+  return out
 end
 
 function hl.get_window(id)
   bump("hl.get_window")
-  if type(id) == "number" then
-    for _, window in ipairs(current_windows) do
-      if window.id == id then
-        return window
-      end
-    end
+  if not usable_state() then
     return nil
+  end
+  if type(id) == "number" then
+    return window_by_id[id]
   end
   if type(id) ~= "string" then
     return nil
   end
   local hex = id:match("^address:(.+)$") or id
   hex = hex:gsub("^0[xX]", "")
-  for _, window in ipairs(current_windows) do
-    local own = tostring(window.address):gsub("^0[xX]", "")
-    if own == hex then
-      return window
-    end
+  if #hex < 1 or #hex > 16 or not hex:match("^[0-9a-fA-F]+$") then
+    return nil
   end
-  return nil
+  local target = tonumber(hex, 16)
+  if not target then
+    return nil
+  end
+  return window_by_id[target]
 end
 
 function hl.get_active_window()
   bump("hl.get_active_window")
+  if not usable_state() then
+    return nil
+  end
   return active_window
 end
 
 function hl.get_active_monitor()
   bump("hl.get_active_monitor")
-  return nil
+  if not usable_state() then
+    return nil
+  end
+  return monitor
 end
 
 function hl.get_active_workspace()
   bump("hl.get_active_workspace")
-  return nil
+  if not usable_state() or not monitor then
+    return nil
+  end
+  return monitor.active_workspace
 end
 
 hl.dsp = dsp
@@ -1112,53 +1419,217 @@ local function split_char(text, sep)
   return out
 end
 
-local function set_state(payload)
+local function payload_fields(payload)
+  local fields = {}
+  for token in tostring(payload or ""):gmatch("%S+") do
+    local key, value = token:match("^([%w_]+)=(.*)$")
+    if key then
+      fields[key] = value
+    end
+  end
+  return fields
+end
+
+local function reset_state(locked, wm)
   current_windows = {}
+  window_by_id = {}
   active_window = nil
-  local space = payload:find(" ", 1, true)
-  local active_id = space and payload:sub(1, space - 1) or payload
-  local windows_text = space and payload:sub(space + 1) or ""
-  if windows_text ~= "" then
-    for _, record in ipairs(split_char(windows_text, ";")) do
-      local f = split_char(record, ",")
-      if #f >= 14 then
-        local id = tonumber(f[1])
-        if id then
-          local tags = {}
-          local tags_text = from_hex(f[14])
-          if tags_text ~= "" then
-            for _, tag in ipairs(split_char(tags_text, ",")) do
-              if tag ~= "" then
-                tags[#tags + 1] = tag
-              end
-            end
-          end
-          local wsid = tonumber(f[5]) or 0
-          local window = {
-            id = id,
-            address = f[2],
-            title = from_hex(f[4]),
-            workspace = { id = wsid, name = from_hex(f[6]), special = wsid < 0, visible = true },
-            at = { x = tonumber(f[7]) or 0, y = tonumber(f[8]) or 0 },
-            size = { x = tonumber(f[9]) or 0, y = tonumber(f[10]) or 0 },
-            floating = f[11] == "1",
-            fullscreen = f[12] == "1" and 2 or 0,
-            pinned = f[13] == "1",
-            tags = tags,
-            pid = 0,
-          }
-          window["class"] = from_hex(f[3])
-          current_windows[#current_windows + 1] = window
-          if active_id ~= "-" and tostring(id) == active_id then
-            active_window = window
+  monitor = nil
+  workspaces_by_id = {}
+  workspace_by_name = {}
+  workspace_list = {}
+  special_list = {}
+  state_locked = locked
+  state_wm = wm
+  state_loaded = true
+end
+
+local function set_state(payload)
+  reset_state(false, false)
+  if type(payload) ~= "string" or payload == "" or payload == "-" or payload:sub(1, 2) ~= "2\t" then
+    return
+  end
+  local sec = split_char(payload, "\t")
+  if #sec < 8 then
+    return
+  end
+  local active_id = sec[2]
+  state_locked = sec[3] == "1"
+  state_wm = sec[4] == "1"
+  local mf = split_char(sec[5], ",")
+  if #mf >= 9 then
+    local name = from_hex(mf[1])
+    local width, height = tonumber(mf[2]) or 0, tonumber(mf[3]) or 0
+    local scale = tonumber(mf[4]) or 1
+    if scale <= 0 then scale = 1 end
+    local ux, uy = tonumber(mf[5]) or 0, tonumber(mf[6]) or 0
+    local uw, uh = tonumber(mf[7]) or 0, tonumber(mf[8]) or 0
+    monitor = {
+      id = 0, name = name, description = name, x = 0, y = 0,
+      width = width, height = height, scale = scale, transform = 0,
+      refreshRate = 60, focused = true, is_mirror = false,
+      reserved = {
+        top = uy, left = ux,
+        right = math.max(0, width - (ux + uw)),
+        bottom = math.max(0, height - (uy + uh)),
+      },
+    }
+  end
+  for _, record in ipairs(split_char(sec[6], ";")) do
+    local f = split_char(record, ",")
+    local id = #f >= 4 and tonumber(f[1]) or nil
+    if id then
+      local windows_n = tonumber(f[2]) or 0
+      local active = f[3] == "1"
+      local ws = {
+        id = id, name = tostring(id), windows = windows_n,
+        is_empty = windows_n == 0, empty = windows_n == 0,
+        visible = f[4] == "1", active = active, focused = active,
+        special = false, monitor = monitor,
+      }
+      workspaces_by_id[id] = ws
+      workspace_by_name[ws.name] = ws
+      workspace_list[#workspace_list + 1] = ws
+    end
+  end
+  for _, record in ipairs(split_char(sec[7], ";")) do
+    local f = split_char(record, ",")
+    local id = #f >= 6 and tonumber(f[2]) or nil
+    local name = #f >= 6 and from_hex(f[3]) or ""
+    if id and name ~= "" then
+      local windows_n = tonumber(f[4]) or 0
+      local active = f[5] == "1"
+      local ws = {
+        id = id, name = name, windows = windows_n,
+        is_empty = windows_n == 0, empty = windows_n == 0,
+        visible = f[6] == "1", active = active, focused = active,
+        special = true, monitor = monitor,
+      }
+      workspaces_by_id[id] = ws
+      workspace_by_name[name] = ws
+      special_list[#special_list + 1] = ws
+    end
+  end
+  local current_id = tonumber(mf[9])
+  if monitor then
+    monitor.active_workspace = current_id and workspaces_by_id[current_id] or nil
+    local special = nil
+    for _, ws in ipairs(special_list) do
+      if ws.active then
+        special = ws
+        break
+      end
+    end
+    monitor.special_workspace = special
+  end
+  for _, record in ipairs(split_char(sec[8], ";")) do
+    local f = split_char(record, ",")
+    local id = #f >= 14 and tonumber(f[1]) or nil
+    if id then
+      local tags = {}
+      local tags_text = from_hex(f[14])
+      if tags_text ~= "" then
+        for _, tag in ipairs(split_char(tags_text, ",")) do
+          if tag ~= "" then
+            tags[#tags + 1] = tag
           end
         end
       end
+      local wsid = tonumber(f[5]) or 0
+      local wsname = from_hex(f[6])
+      local ws = workspace_by_name[wsname] or workspaces_by_id[wsid]
+      if not ws then
+        ws = {
+          id = wsid, name = wsname, windows = 0,
+          is_empty = true, empty = true, visible = false, active = false,
+          special = wsid < 0, monitor = monitor,
+        }
+      end
+      local window = {
+        id = id,
+        address = f[2],
+        title = from_hex(f[4]),
+        workspace = ws,
+        at = { x = tonumber(f[7]) or 0, y = tonumber(f[8]) or 0 },
+        size = { x = tonumber(f[9]) or 0, y = tonumber(f[10]) or 0 },
+        floating = f[11] == "1",
+        fullscreen = f[12] == "1" and 2 or 0,
+        pinned = f[13] == "1",
+        tags = tags,
+        pid = 0,
+        monitor = monitor,
+        visible = (#f < 15) or f[15] == "1",
+      }
+      window["class"] = from_hex(f[3])
+      current_windows[#current_windows + 1] = window
+      window_by_id[id] = window
+      known_windows[id] = window
+    end
+  end
+  if active_id ~= "-" then
+    active_window = window_by_id[tonumber(active_id) or -1]
+  end
+  local known_count = 0
+  for _ in pairs(known_windows) do
+    known_count = known_count + 1
+  end
+  if known_count > 128 then
+    known_windows = {}
+    for key, value in pairs(window_by_id) do
+      known_windows[key] = value
     end
   end
 end
 
-local function run_callback(id)
+local function workspace_from_payload(fields)
+  local raw = fields.ws
+  if raw == nil or raw == "-" then
+    return nil
+  end
+  local id = tonumber(raw)
+  if not id then
+    return nil
+  end
+  return workspaces_by_id[id]
+end
+
+local function event_args(event, payload)
+  if not usable_state() then
+    return nil, nil
+  end
+  local f = payload_fields(payload)
+  if event == "window.move_to_workspace" then
+    local id = tonumber(f.win or "")
+    return (id and (window_by_id[id] or known_windows[id])) or nil, workspace_from_payload(f)
+  elseif event == "workspace.created" then
+    return workspace_from_payload(f), nil
+  elseif event == "workspace.special_active" then
+    return workspace_from_payload(f), (f.mon == "1" and monitor or nil)
+  elseif event == "config.reloaded" then
+    return nil, nil
+  else
+    local id = tonumber(f.win or "")
+    if not id then
+      return nil, nil
+    end
+    return window_by_id[id] or known_windows[id], nil
+  end
+end
+
+local function registered_event(event, id)
+  local list = event_callbacks[event]
+  if not list then
+    return false
+  end
+  for _, value in ipairs(list) do
+    if value == id then
+      return true
+    end
+  end
+  return false
+end
+
+local function run_callback(id, arg1, arg2)
   runtime_action_count = 0
   in_callback = true
   local fn = callbacks[id]
@@ -1174,9 +1645,18 @@ local function run_callback(id)
       timer_count = timer_count - 1
     end
   end
-  local ok_callback = pcall(fn)
+  local ok_callback = pcall(fn, arg1, arg2)
   in_callback = false
   emit_runtime("done " .. tostring(id) .. (ok_callback and " ok" or " error"))
+end
+
+local function run_event(event, id, payload)
+  if not EVENT_ALLOW[event] or not registered_event(event, id) then
+    emit_runtime("done " .. tostring(id) .. " missing")
+    return
+  end
+  local a, b = event_args(event, payload)
+  run_callback(id, a, b)
 end
 
 local ok, err
@@ -1253,7 +1733,26 @@ if serve_mode and ok then
     end
     if line:sub(1, 6) == "state " then
       set_state(line:sub(7))
-    elseif line:sub(1, 5) == "call " or line:sub(1, 5) == "fire " then
+    elseif line:sub(1, 5) == "call " then
+      local rest = line:sub(6):match("^%s*(.-)%s*$") or ""
+      local token, tail = rest:match("^(%S+)%s*(.*)$")
+      if token and token:match("^%d+$") then
+        if tail == "" then
+          run_callback(tonumber(token))
+        else
+          emit_runtime("protocol_error")
+        end
+      elseif token and EVENT_ALLOW[token] then
+        local id_raw, payload = tail:match("^(%d+)%s*(.*)$")
+        if id_raw then
+          run_event(token, tonumber(id_raw), payload)
+        else
+          emit_runtime("protocol_error")
+        end
+      else
+        emit_runtime("protocol_error")
+      end
+    elseif line:sub(1, 5) == "fire " then
       local id = tonumber(line:sub(6):match("^%s*(%d+)%s*$"))
       if id then
         run_callback(id)

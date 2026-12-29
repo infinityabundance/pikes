@@ -14802,3 +14802,90 @@ no host devices, no Python). Artifacts are fresh under `lab/artifacts/`.
   animation, pointer drag/resize, multi-monitor pinned coordinates,
   arbitrary dispatch/eval and differential/physical/full certification
   remain unverified; no diagnose schema change (`field_count=76`).
+
+## D200 — Persistent Lua event callbacks, live queries and closed runtime dispatch
+
+- **Pinned consumer evidence.** Real pinned Omarchy v4.6.3 config loaded by
+  the external Lua 5.5.1 adapter reports `records=230 native=84 aliases=95
+  globals=51 skipped=22` (unchanged) and `unique_events=8 registrations=12
+  deferred=11 reasons=hyprland_start:3,layer_closed:1,layer_opened:1,
+  monitor_added:2,monitor_focused:1,monitor_layout_changed:1,
+  monitor_removed:1,workspace_move_to_monitor:1`. Executed allowlisted
+  callbacks: `window.open`, `window.active`, `workspace.created`,
+  `workspace.special_active`, `window.destroy` with `ok` counters and no
+  errors for pinned qconsole/pop functions; runtime `exec_cmd` and
+  `workspace_rule` emit counted `runtime_ignored`; `hl.config` remains
+  `runtime_config_ignored`. Pinned workspace-mode callbacks that depend on
+  runtime `workspace_rule` are not claimed (`workspace_modes_callbacks` SKIP).
+- **Implemented semantics.** `src/compat_adapter/hl_shim.lua` (single file,
+  **1,768 lines**) adds closed `EVENT_ALLOW` registrations
+  (`on\t<event>\t<id>`, max 128, deferred counted), v2 bounded adapter state
+  (monitor/workspace/window objects with fields pinned callbacks use), live
+  `get_active_window`/`get_window`/`get_windows({tag|class|title})`/
+  `get_workspace`/`get_workspace_windows`/`get_workspaces`/
+  `get_active_workspace`/`get_active_monitor`/`get_monitors`/`get_monitor`,
+  truthful empty/nil under lock/no-WM/absence, and closed callback dispatch
+  (`send_key_state` unchanged, `focus`, `window.tag/center/move/resize/float/
+  fullscreen`, max 64 actions per callback, `action_rejected` for unsupported
+  shapes/kinds/limits). `src/compat_adapter/state.rs` owns shared snapshot
+  diff/ordered `EventKind`/`StateEvent` payloads; `hypr_ipc.rs` reuses them
+  (no duplicate diff logic). `src/compat_adapter/protocol.rs` parses `on`
+  records and the closed `RuntimeAction` set with strict bounds.
+  `src/bin/pikes-compat-lua.rs` polls `omarchy-state` every 100 ms only when
+  event callbacks are registered, baselines the first snapshot, bounds queues
+  (64 pending callbacks, 64 diff events/poll, 16-entry arrival queue), drops
+  event delivery while locked, swaps runtime/cancels old callbacks on accepted
+  reload with one `config.reloaded`, maps actions to existing closed authority
+  ctl commands with request bounds and lock/no-WM/unknown-window refusal, and
+  logs bounded `callback_done`/`callback_error`/`callback_missing`/
+  `events_dropped`/`window_action` records without raw Lua errors or
+  sensitive window data.
+- **Real-app/query/dispatch evidence.** `lua-adapter-court-1798579868` D200
+  test PASS: real pinned config callbacks; custom reload (`gen2 records=0`,
+  `config_reloaded_fired=yes`, `old_callbacks_cancelled=yes`); every live
+  query; closed dispatch `tag,float,resize_abs,move_xy,center,special_follow,
+  fullscreen_tag,fullscreen_unfull` on real GTK3/Qt6/foot with exact
+  `center_outer_60_60_200x120_border2_content_62_62_196x116_timer_recenter=
+  62_62`, `workspace2_tags=moved2`, `special_tags=special`,
+  `fullscreen_tags=fullscreen+unfull`; lock refuses callbacks/destroys and
+  post-unlock events resume; worker SIGKILL preserves baseline/state/adapter;
+  hostile destroy callback bounded/redacted with adapter alive. Artifact
+  `lua-adapter-court-d200-summary.txt` (`duration_ms=2991`).
+  `working-day-court` `lua_event_callbacks` PASS: real GTK3/Qt6/foot
+  geometry `40,50,200x120`, `60,60,200x120`, timer center `70,70,180x100`,
+  tags `d200-gtk,d200-qt,moved2,special,fullscreen,unfull`, real pixels,
+  worker kill, reload cancel; `workspace_modes_callbacks` SKIP with reason.
+- **Validation (sequential inside 16 GiB lab, all oom_kill=0).**
+  `doctor-1798579867` PASS `memory.max=17179869184`, swap 0, 2 CPUs, 256
+  PIDs; `fmt-fix-1798580067`/`fmt-1798580072`/`clippy-1798580077` PASS;
+  `lua-adapter-court-1798579868` PASS 2/2 (peak 51,019,776 B);
+  `usability-court-1798579814`/`-1798580056` PASS (peaks 345,493,504 /
+  347,021,312 B); `working-day-court-1798579825`/`-1798580033` PASS **26
+  PASS / 8 SKIP / 6 BLOCKED / 0 FAIL across 40 scenarios** (peaks
+  349,503,488 / 348,540,928 B); `omarchy-court-1798579879` PASS 9/0 (peak
+  187,396,096 B); `lock-court-1798579968` PASS 4/0 (peak 43,741,184 B);
+  `wm-court-1798579971` PASS 2/0 (peak 154,210,304 B);
+  `capture-court-1798579974` PASS 1/0 (peak 26,718,208 B);
+  `test-1798579976` PASS **657 passed / 0 failed / 51 ignored** (peak
+  523,407,360 B); `budget-1798580079` PASS (peak 502,575,104 B; authority
+  45,668/46,600 SLOC, adapter Rust 7,747/7,920, Lua shim 1,768/1,810 lines
+  in the single shim, deployment 59,827/61,100, stripped authority
+  4,364,672/4,420,000 B, deployment stripped 5,847,760/5,980,000 B, Lua
+  adapter 4,365,272/4,460,000 B unstripped and 925,488/1,048,576 B
+  stripped, Hyprland adapter 2,128,440/2,170,000 B unstripped and
+  557,600/570,000 B stripped; ready RSS 4,976/6,144 KiB, idle CPU 0 ns/0
+  ctx; documented measured adapter/shim/deployment/Lua-binary ceiling
+  revisions); `footprint-1798580099` `budget_verdict=yes` (peak 87,650,304 B,
+  authority baseline RSS 5,096 KiB, deps 64/70/125, `prod_diagnose_bytes=1815`,
+  schema unchanged `field_count=76`).
+- **Remaining unverified / SKIP.** Multi-output/monitor/layer/startup events
+  (`monitor.*`, `layer.*`, `workspace.move_to_monitor`, `hyprland.start`)
+  are deferred/counted with reasons; workspace-mode callbacks needing runtime
+  `workspace_rule`/dynamic config are SKIP; runtime `hl.config`,
+  `hl.exec_cmd`, `hl.animation` and general rules/workspace modes have no
+  authority effect; no separate adapter+court idle-CPU claim beyond idle
+  poll disabled without event callbacks (authority/worker 0 ns/0 ctx) and the
+  100 ms registered-event poll interval; arbitrary Lua/commands/eval in the
+  authority, layers/menus/visual effects, diagnose schema change
+  (`field_count=76`), differential/physical/full certification remain
+  unverified.

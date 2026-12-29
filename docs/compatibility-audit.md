@@ -1586,3 +1586,47 @@ values must be `verified:<outcome>[:<mechanism>]` in the differential gate.
   arbitrary eval/dispatch, diagnose schema change (`field_count=76`),
   differential/physical/full certification. See `docs/decisions.md` D199,
   `docs/evidence.md` D199 and `docs/contracts.md` §100.
+- **D200 follow-up — persistent Lua event callbacks, live queries and closed
+  runtime dispatch:** the single external shim now executes `hl.on` for the
+  closed single-output allowlist (`window.open`, `window.destroy`,
+  `window.move_to_workspace`, `window.update_rules`, `window.active`,
+  `window.fullscreen`, `workspace.special_active`, `workspace.created`,
+  `config.reloaded`; pinned `unique_events=8 registrations=12`, deferred 11
+  monitor/layer/startup events counted with reasons), with bounded
+  registrations/callbacks, pcall-redacted errors, v2 monitor/workspace/window
+  state projection and live `get_active_window`/`get_window`/
+  `get_windows({tag|class|title})`/`get_workspace`/`get_workspace_windows`/
+  `get_workspaces`/`get_active_workspace`/`get_active_monitor`/`get_monitors`/
+  `get_monitor` queries (truthful empty/nil under lock/no-WM/absence; single
+  `HEADLESS-1`). The adapter polls `omarchy-state` every 100 ms only while
+  event callbacks are registered, baselines the first snapshot, emits ordered
+  bounded diffs (64 events/poll, 64 queue depth), drops event callbacks under
+  lock, swaps/cancels old callbacks on reload with one `config.reloaded`, and
+  preserves baseline/state across worker SIGKILL. Closed callback dispatch
+  extends `send_key_state` with `focus` and `window.tag/center/move/resize/
+  float/fullscreen` (max 64 actions/callback) mapped to existing closed ctl
+  commands with bounded lock/no-WM/unknown-window refusal; runtime
+  `hl.exec_cmd`/`hl.workspace_rule`/`hl.animation` are counted ignored and
+  `hl.config` remains `runtime_config_ignored`. Real proof:
+  `lua-adapter-court-1798579868` PASS 2/2 (pinned qconsole/pop callbacks ok,
+  live queries, real GTK3/Qt6/foot exact geometry/tags/pixels, reload cancel,
+  lock refusal, worker SIGKILL baseline/state, hostile callback redacted) and
+  `working-day-court-1798579825`/`-1798580033` **26 PASS / 8 SKIP / 6 BLOCKED
+  / 0 FAIL across 40** (`lua_event_callbacks` PASS with exact
+  `40,50,200x120`/`60,60,200x120`/timer `70,70,180x100` geometry and tags
+  `d200-gtk,d200-qt,moved2,special,fullscreen,unfull`; honest
+  `workspace_modes_callbacks` SKIP). `test-1798579976` 657/0/51,
+  `usability-court-1798579814`/`-1798580056` PASS,
+  `omarchy-court-1798579879` 9/0, `lock-court-1798579968` 4/0,
+  `wm-court-1798579971` 2/0, `capture-court-1798579974` 1/0,
+  `budget-1798580079` PASS (adapter Rust 7,747/7,920; Lua shim 1,768/1,810;
+  deployment 59,827/61,100; Lua adapter 4,365,272/4,460,000 B unstripped and
+  925,488/1,048,576 B stripped; deployment stripped 5,847,760/5,980,000 B;
+  documented measured revisions), `footprint-1798580099`
+  `budget_verdict=yes`, all oom_kill=0. Explicit non-claims: monitor/layer/
+  startup/multi-output events, workspace-mode callbacks needing runtime
+  `workspace_rule`, runtime `hl.config`/`exec_cmd`/`animation` effects,
+  arbitrary Lua/commands/eval in authority, diagnose schema change
+  (`field_count=76`), differential/physical/full certification. See
+  `docs/decisions.md` D200, `docs/evidence.md` D200 and `docs/contracts.md`
+  §101.

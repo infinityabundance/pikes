@@ -19,7 +19,13 @@ developed for Omarchy Quattro; it is not a fork, plugin or emulator of
 Hyprland. Drop-in compatibility, the Target compatibility profile and all open
 gates are tracked in `docs/compatibility-profile.md` and remain **OPEN / NOT
 MET**; the separate Laboratory profile records what is implemented and tested
-today. D199 closes the pinned stock `omarchy-hyprland-window-pop` workflow:
+today. D200 executes persistent pinned allowlisted `hl.on` event callbacks
+(with bounded live window/workspace/monitor queries and closed callback
+window/focus dispatch through existing closed authority commands) in the
+external real-Lua adapter, proven with real pinned config, real GTK3/Qt6/foot
+windows, reload/lock/worker-SIGKILL and hostile-callback oracles; multi-output/
+layer/startup events and runtime workspace rules/config remain explicitly
+deferred/counted. D199 closes the pinned stock `omarchy-hyprland-window-pop` workflow:
 floating-only authority pin state (visible on every workspace above regular
 layers, undimmed over active specials, preserved across worker SIGKILL/lock),
 checked/clamped absolute floating resize/move/center, floating `alter_zorder
@@ -118,33 +124,34 @@ network isolation are unchanged.
 
 | Metric | Latest measured value | Source |
 |---|---|---|
-| Authority binary, stripped | **4,364,672 B** (~4.16 MiB), ceiling 4,420,000 B | D199 `budget-1798578355` / `footprint-1798578353` |
-| Authority binary, unstripped | **37,183,872 B**, ceiling 37,300,000 B | D199 same |
-| Complete stripped deployment | **5,735,544 B** (~5.47 MiB), ceiling 5,820,000 B | D199 same |
-| Authority ready RSS (no clients) | **5,008 KiB** (`budget`, 0.1 s settle); **4,860 KiB** (`footprint`, immediate `phase=running` baseline); ceiling 6,144 KiB | D199 `budget-1798578355` / `footprint-1798578353` |
-| Idle CPU / context switches | **0 ns / 0** over the idle window | D199 `budget-1798578355` |
-| Production authority size | **45,668 / 46,600 SLOC** in 49 files (documented measured revision) | D199 `budget-1798578355` |
-| Adapter / renderer / deployment SLOC | **6,732/6,870** adapter Rust, **1,979/1,980** renderer, **58,812/60,000** deployment; Lua shim **1,269/1,270** lines (documented measured SLOC and Hyprland adapter binary revisions) | D199 `budget-1798578355` |
-| Dependencies | **64 normal / 70 all / 125 lock** unique packages | D199 `footprint-1798578353` |
-| Default test suite | **651 passed / 0 failed / 50 ignored** (peak 2,757,279,744 B, oom 0) | D199 `test-1798578080` |
-| Scripted working-day court | **PASS 25/7/6/0** (25 PASS, 7 SKIP, 6 BLOCKED across 38 scenarios, two deterministic runs; peaks 397,410,304 B / 348,893,184 B, oom 0) | D199 `working-day-court-1798577966` / `-1798578295` |
+| Authority binary, stripped | **4,364,672 B** (~4.16 MiB), ceiling 4,420,000 B | D200 `budget-1798580079` / `footprint-1798580099` |
+| Authority binary, unstripped | **37,183,872 B**, ceiling 37,300,000 B | D200 same |
+| Complete stripped deployment | **5,847,760 B** (~5.58 MiB), ceiling 5,980,000 B | D200 same |
+| Authority ready RSS (no clients) | **4,976 KiB** (`budget`, 0.1 s settle); **5,096 KiB** (`footprint`, immediate `phase=running` baseline); ceiling 6,144 KiB | D200 `budget-1798580079` / `footprint-1798580099` |
+| Idle CPU / context switches | **0 ns / 0** over the idle window | D200 `budget-1798580079` |
+| Production authority size | **45,668 / 46,600 SLOC** in 49 files (unchanged from D199) | D200 `budget-1798580079` |
+| Adapter / renderer / deployment SLOC | **7,747/7,920** adapter Rust, **1,979/1,980** renderer, **59,827/61,100** deployment; Lua shim **1,768/1,810** lines (documented measured adapter/shim/deployment/Lua-binary revisions) | D200 `budget-1798580079` |
+| Dependencies | **64 normal / 70 all / 125 lock** unique packages | D200 `footprint-1798580099` |
+| Default test suite | **657 passed / 0 failed / 51 ignored** (peak 523,407,360 B, oom 0) | D200 `test-1798579976` |
+| Scripted working-day court | **PASS 26/8/6/0** (26 PASS, 8 SKIP, 6 BLOCKED across 40 scenarios, two deterministic runs; peaks 349,503,488 B / 348,540,928 B, oom 0) | D200 `working-day-court-1798579825` / `-1798580033` |
 | Extended 100,000-recovery campaign | **100,000 / 100,000**, zero forbidden frames/reconnects/stale accepts (4 × 25,000 shards) | D163 `primitives-campaign-1798512787`, `1798513146`, `1798513507`, `1798513865` |
-| Real unmodified Omarchy shell court | **PASS 9/0** (real shell + IPC/workspace/special/focus-grab/global-shortcut/toplevel-manager/clipboard; peak 390,688,768 B) | D199 `omarchy-court-1798578199` |
+| Real unmodified Omarchy shell court | **PASS 9/0** (real shell + IPC/workspace/special/focus-grab/global-shortcut/toplevel-manager/clipboard; peak 187,396,096 B) | D200 `omarchy-court-1798579879` |
 | Real Chromium court | **PASS 1/0**, Chromium 159 matrix **10/10** (optional browser layer; not built in primary image) | D159 `browser-court-1798510875` |
 | Real GTK3/Qt6 court | **PASS 2/0**, GTK3/Qt6 matrix **10/10** + layer-bar (historical) | D159 `real-apps-court-1798510866` |
 | Seeded faults court | **PASS**, 101 recoveries each for `copy` and `arena` (1.79 s) | D160 `faults-1798511259` |
-| Lab environment check | **PASS** (`memory.max=17179869184`, swap 0) | D199 `doctor-1798577122` |
+| Lab environment check | **PASS** (`memory.max=17179869184`, swap 0) | D200 `doctor-1798579867` |
 
 The two RSS figures are independent no-client ready-state samples under the
 same 6,144 KiB ceiling: `budget` waits 0.1 s after `phase=running` before
 reading `/proc/<pid>/status`, while `footprint` reads immediately after
 `phase=running`; the difference is measurement timing/variance, not a
-regression or a second baseline. D199 changed production compatibility code
-(closed window pop-out pin/geometry/z-order state and closed dispatch/batch
-parsing) and the table cites its fresh budget/footprint, working-day,
-omarchy-court and test artifacts; the 100,000-recovery campaign, real-apps and
-browser courts are cited from D163/D160/D159 because these increments did not
-alter the campaign schedule, browser layer or toolkit fixture paths. QEMU TCG guest DRM/seat experiments remain synthetic guest
+regression or a second baseline. D200 changed production compatibility code
+(external Lua event callbacks, live queries and closed runtime dispatch plus
+adapter event polling/diff) and the table cites its fresh budget/footprint,
+working-day, omarchy-court and test artifacts; the 100,000-recovery campaign,
+real-apps and browser courts are cited from D163/D160/D159 because these
+increments did not alter the campaign schedule, browser layer or toolkit
+fixture paths. QEMU TCG guest DRM/seat experiments remain synthetic guest
 evidence, not physical GPU/DRM/seat/login validation. See
 `docs/architecture-budget.md` for ceilings, historical measurements and
 non-claims; the remaining programme is in `TODO.md`.
@@ -161,8 +168,8 @@ run or test Pikes on the host or on a live desktop session.
   added swap / 2 CPUs / 256 PIDs limits (reduced automatically if needed to
   preserve host reserve). See `AGENTS.md` for the full lab safety contract.
 - **First check (always first):** `./lab/run doctor` verifies Docker, cgroup
-  limits, host reserve, image pin and isolation. Fresh D197 result:
-  **PASS** (`doctor-1798574014`, `memory.max=17179869184`).
+  limits, host reserve, image pin and isolation. Fresh D200 result:
+  **PASS** (`doctor-1798579867`, `memory.max=17179869184`).
 - **Build and default tests:**
 
   ```sh
@@ -184,16 +191,16 @@ run or test Pikes on the host or on a live desktop session.
   ./lab/run browser-court        # optional cached Chromium browser layer
   ./lab/run omarchy-court
   ./lab/run usability-court
-  ./lab/run working-day-court    # scripted real-consumer working day (D192-D197)
+  ./lab/run working-day-court    # scripted real-consumer working day (D192-D200)
   ```
 
   `browser-court` skips cleanly when the optional pinned browser layer has not
-  been built; no network phase is run unless explicitly authorized. Fresh D197
+  been built; no network phase is run unless explicitly authorized. Fresh D200
   `./lab/run omarchy-court` result: **PASS 9/0**
-  (`omarchy-court-1798575076`, peak 389,672,960 B). `./lab/run working-day-court`
-  (`D192-D197`) runs the scripted real-consumer working day offline, writes and
+  (`omarchy-court-1798579879`, peak 187,396,096 B). `./lab/run working-day-court`
+  (`D192-D200`) runs the scripted real-consumer working day offline, writes and
   prints `working-day-court-summary.txt` under `lab/artifacts/<run>/`, and
-  reports **PASS 23 / SKIP 5 / BLOCKED 6 / FAIL 0** across 34 scenarios: real
+  reports **PASS 26 / SKIP 8 / BLOCKED 6 / FAIL 0** across 40 scenarios: real
   foot/GTK3/Qt6 editing and terminal keys, DE/FR layouts, agent text input,
   universal clipboard (pinned SUPER+A/C/V/X callbacks with real GTK3/foot and
   `wl-clipboard`), real pinned `omarchy-clipboard-paste-text --universal`
@@ -216,9 +223,11 @@ run or test Pikes on the host or on a live desktop session.
   live theme apply, physical GPU/DRM/seat/login, plain/`--shift-insert`
   `wtype` path not separately claimed, live differential Hyprland
   reference, `window_rule_unsupported` deferred expressions/pin/idle/
-  opacity/titlebar fields, and `dock_glass_sync` external glass/restart side
-  effect — no parity is claimed). See `docs/evidence.md`
-  D197 and `docs/contracts.md` §98.
+  opacity/titlebar fields, `dock_glass_sync` external glass/restart side
+  effect, `workspace_modes_callbacks` runtime-rule dependent workspace modes,
+  multi-output/monitor/layer/startup events and runtime `hl.config`/
+  `hl.exec_cmd`/`hl.animation` effects — no parity is claimed). See
+  `docs/evidence.md` D200 and `docs/contracts.md` §101.
 
 - **D198 bounded window grouping (fresh lab evidence):** pinned stock group
   binds (`tiling.lua:88-106`: `group.toggle` 1, `window.move`
@@ -246,6 +255,34 @@ run or test Pikes on the host or on a live desktop session.
   animations/plugins, runtime `hyprctl`/Lua group dispatch and drag/mouse
   group visuals remain SKIP/unimplemented. See `docs/evidence.md` D198 and
   `docs/contracts.md` §99.
+
+- **D200 persistent Lua event callbacks, live queries and closed dispatch
+  (fresh lab evidence):** the external real-Lua adapter now executes pinned
+  allowlisted `hl.on` callbacks (`window.open/destroy/move_to_workspace/
+  update_rules/active/fullscreen`, `workspace.special_active/created`,
+  `config.reloaded`; pinned `unique_events=8 registrations=12`, 11 monitor/
+  layer/startup events deferred/counted), serves bounded live
+  `get_active_window`/`get_window`/`get_windows({tag|class|title})`/
+  `get_workspace`/`get_workspace_windows`/`get_workspaces`/
+  `get_active_workspace`/`get_active_monitor`/`get_monitors`/`get_monitor`
+  queries and accepts closed callback `focus`/`window.tag/center/move/resize/
+  float/fullscreen` dispatch mapped to existing closed authority ctl commands
+  (max 64 actions/callback). Events come from the shared bounded
+  `omarchy-state` diff polled every 100 ms only while callbacks are
+  registered, with ordered bounded queues, lock suppression, reload
+  old-callback cancellation + `config.reloaded`, worker-SIGKILL baseline/
+  state preservation and pcall-redacted errors; runtime `hl.config`/
+  `hl.exec_cmd`/`hl.workspace_rule`/`hl.animation` remain explicitly ignored/
+  counted. Real proof: `lua-adapter-court-1798579868` PASS 2/2 (pinned
+  qconsole/pop callbacks ok, live queries, real GTK3/Qt6/foot exact geometry/
+  tags/pixels, lock, worker kill, hostile redacted) and `working-day-court-
+  1798579825`/`-1798580033` **26 PASS / 8 SKIP / 6 BLOCKED / 0 FAIL across
+  40** (`lua_event_callbacks` PASS with `40,50,200x120`/`60,60,200x120`/
+  timer `70,70,180x100` geometry and tags `d200-gtk,d200-qt,moved2,special,
+  fullscreen,unfull`; honest `workspace_modes_callbacks` SKIP).
+  `test-1798579976` 657/0/51, `budget-1798580079` PASS,
+  `footprint-1798580099` `budget_verdict=yes`, all `oom_kill=0`. See
+  `docs/evidence.md` D200 and `docs/contracts.md` §101.
 
 - **D199 bounded pop-out window workflow (fresh lab evidence):** pinned
   `omarchy-hyprland-window-pop` now executes end-to-end through the private
@@ -283,7 +320,11 @@ and `./lab/run help`.
 - No full Hyprland config/window-rule/monitor/multi-output/fractional-scaling/
   IME/Xwayland support. Only a bounded external real-Lua
   adapter and a closed Hyprland IPC/`hyprctl` subset exist, and the Hyprland
-  C++ plugin ABI is permanently excluded. D199 adds bounded stock pop-out
+  C++ plugin ABI is permanently excluded. D200 executes only the closed
+  single-output allowlisted Lua event callbacks/live queries/closed dispatch;
+  monitor/layer/startup/multi-output events, workspace-mode runtime rules,
+  runtime `hl.config`/`hl.exec_cmd`/`hl.animation` and arbitrary Lua/eval in
+  the authority remain explicitly deferred/ignored. D199 adds bounded stock pop-out
   window workflow (floating-only pin visible across workspaces/above regular
   layers, absolute clamped resize/move/center, floating z-order, truthful
   JSON pin/geometry and bounded `hyprctl --batch` dispatch; no legacy
@@ -355,7 +396,7 @@ and `./lab/run help`.
 ## Documentation
 
 - `TODO.md` — concise remaining programme (P0/P1/P2) linked to the
-  Compatibility Atlas, contracts and gates (post-D197).
+  Compatibility Atlas, contracts and gates (post-D200).
 - `docs/Compatibility Atlas/Pikes-D186-Omarchy-Compatibility-Atlas.md` —
   source-derived Omarchy consumer matrix and phased roadmap.
 - `docs/positioning.md` — positioning, Arcan prior art, layer ownership and

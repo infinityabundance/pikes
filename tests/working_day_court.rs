@@ -5569,6 +5569,326 @@ hl.window_rule({ match = { class = \"rule-unsupported\" }, size = { \"(monitor_h
     lines.push(
         "scenario=window_rule_unsupported result=SKIP reason=monitor-relative size/move expressions (webcam-overlay/PiP), pin, idle_inhibit, opacity/rounding/no_shadow/no_anim/keep_aspect_ratio/no_screen_share/no_focus, xwayland/content matches and workspace/titlebar/hyprbars fields are omitted and counted by the adapter (never approximated); no claim=pikes_only".to_string(),
     );
+
+    // --- D8: persistent Lua event callbacks, live queries and closed dispatch (D200) ---
+    let t_events = Instant::now();
+    let switch_home = sess.ctl("omarchy-workspace 1");
+    assert!(
+        switch_home.starts_with("ok"),
+        "switch workspace 1: {switch_home}"
+    );
+    wait_until(
+        || {
+            let status = sess.status();
+            status.get("workspace").map(String::as_str) == Some("1")
+                && status.get("wm_windows").map(String::as_str) == Some("0")
+                && status.get("wm_special_active").map(String::as_str) == Some("-")
+        },
+        T,
+        "clean workspace for Lua event callbacks",
+    )
+    .expect("clean workspace for Lua event callbacks");
+    let pinned_open_before = lua_log_count(
+        &lua_log,
+        "event callback_done id=12 status=ok event=window.open",
+    );
+    let event_config = r#"hl.config({ general = { gaps_in = 5, gaps_out = 10, border_size = 0 } })
+hl.on("config.reloaded", function() end)
+hl.on("window.active", function(window) end)
+hl.on("window.update_rules", function(window) end)
+hl.on("workspace.created", function(ws) end)
+hl.on("window.open", function(window)
+  if not window then return end
+  local class = window.class or ""
+  local active = hl.get_active_window()
+  local mon = hl.get_active_monitor()
+  assert(mon and mon.name == "HEADLESS-1" and #hl.get_monitors() == 1)
+  assert(hl.get_workspace(window.workspace.id) ~= nil)
+  if class == "pikes-gtk-fixture" then
+    assert(active and active.address == window.address)
+    assert(#hl.get_windows({ class = class }) >= 1)
+    hl.dispatch(hl.dsp.window.tag({ tag = "+d200-gtk", window = window }))
+    hl.dispatch(hl.dsp.window.float({ action = "on", window = window }))
+    hl.dispatch(hl.dsp.window.resize({ x = 200, y = 120, window = window }))
+    hl.dispatch(hl.dsp.window.move({ x = 40, y = 50, window = window }))
+  elseif class == "pikes-qt-fixture" then
+    hl.dispatch(hl.dsp.window.tag({ tag = "+d200-qt", window = window }))
+    hl.dispatch(hl.dsp.window.float({ action = "on", window = window }))
+    hl.dispatch(hl.dsp.window.resize({ x = 200, y = 120, window = window }))
+    hl.dispatch(hl.dsp.window.center({ window = window }))
+  elseif class == "d200-foot" then
+    hl.dispatch(hl.dsp.window.tag({ tag = "+d200-foot", window = window }))
+    hl.dispatch(hl.dsp.window.float({ action = "on", window = window }))
+    hl.dispatch(hl.dsp.window.resize({ x = 180, y = 100, window = window }))
+    hl.dispatch(hl.dsp.window.move({ workspace = "2", follow = true, window = window }))
+  end
+end)
+hl.on("window.move_to_workspace", function(window, workspace)
+  if workspace and workspace.id == 2 and window and window.class == "d200-foot"
+      and window.workspace and window.workspace.id == 2 then
+    hl.timer(function()
+      local current = hl.get_window("address:" .. window.address)
+      if current then
+        hl.dispatch(hl.dsp.window.tag({ tag = "-d200-foot", window = current }))
+        hl.dispatch(hl.dsp.window.tag({ tag = "+moved2", window = current }))
+        hl.dispatch(hl.dsp.window.center({ window = current }))
+      end
+    end, { timeout = 1, type = "oneshot" })
+  end
+end)
+hl.on("workspace.special_active", function(ws, mon)
+  if ws and ws.name == "special:qconsole" and mon and mon.name == "HEADLESS-1" then
+    local active = hl.get_active_window()
+    if active then
+      hl.dispatch(hl.dsp.window.tag({ tag = "+special", window = active }))
+    end
+  end
+end)
+hl.on("window.fullscreen", function(window)
+  if window and window.fullscreen > 0 then
+    hl.dispatch(hl.dsp.window.tag({ tag = "+fullscreen", window = window }))
+  elseif window then
+    hl.dispatch(hl.dsp.window.tag({ tag = "+unfull", window = window }))
+  end
+end)
+hl.on("window.destroy", function(window) end)
+"#;
+    fs::write(&lua_fx.config, event_config).expect("write D200 event config");
+    lua.send_line("reload");
+    wait_log_contains(
+        &lua_log,
+        "event install_ok reload=1 gen=3 records=0 native=0 aliases=0 skipped=0 duplicate_shadows=0 globals=0",
+        "D200 event config install",
+    );
+    wait_log_contains(
+        &lua_log,
+        "status=ok event=config.reloaded",
+        "D200 config.reloaded callback",
+    );
+    thread::sleep(Duration::from_millis(260));
+
+    let mut ev_gtk = spawn_app(&sess, &gtk_bin, "d200-gtk", AppKind::Gtk);
+    wait_log_line(&mut ev_gtk, "ready", APP_T);
+    let gtk_ev_entry = wait_window(&sess, GTK_APP_ID, APP_T);
+    let gtk_ev_key = str_field(&gtk_ev_entry, "key").to_string();
+    wait_until(
+        || {
+            let state = sess.ctl("omarchy-state");
+            parse_wm_layout(&sess.status())
+                .is_ok_and(|layout| layout_geom(&layout, &gtk_ev_key) == Some((40, 50, 200, 120)))
+                && state_window_tags(&state, &gtk_ev_key).contains(&"d200-gtk".to_string())
+                && state_window_meta(&state, &gtk_ev_key)
+                    .get(1)
+                    .is_some_and(|v| v == "1")
+        },
+        APP_T,
+        "real GTK3 callback tag/float/resize/move geometry",
+    )
+    .unwrap_or_else(|e| {
+        panic!(
+            "{e}; state={}; log={}",
+            sess.ctl("omarchy-state"),
+            bounded(&lua.log_text())
+        )
+    });
+    wait_until(
+        || {
+            sess.read_output().is_some_and(|(_, pixels)| {
+                !pixel_is_bg(&pixels, 100, 100) && pixel_is_bg(&pixels, 39, 100)
+            })
+        },
+        APP_T,
+        "real GTK3 callback pixel oracle",
+    )
+    .expect("real GTK3 callback pixel oracle");
+
+    let mut ev_qt = spawn_app(&sess, &qt_bin, "d200-qt", AppKind::Qt);
+    wait_log_line(&mut ev_qt, "qt-ready", APP_T);
+    let qt_ev_entry = wait_window(&sess, QT_APP_ID, APP_T);
+    let qt_ev_key = str_field(&qt_ev_entry, "key").to_string();
+    wait_until(
+        || {
+            let state = sess.ctl("omarchy-state");
+            parse_wm_layout(&sess.status())
+                .is_ok_and(|layout| layout_geom(&layout, &qt_ev_key) == Some((60, 60, 200, 120)))
+                && state_window_tags(&state, &qt_ev_key).contains(&"d200-qt".to_string())
+                && state_window_meta(&state, &qt_ev_key)
+                    .get(1)
+                    .is_some_and(|v| v == "1")
+        },
+        APP_T,
+        "real Qt6 callback tag/float/resize/center geometry",
+    )
+    .unwrap_or_else(|e| {
+        panic!(
+            "{e}; state={}; log={}",
+            sess.ctl("omarchy-state"),
+            bounded(&lua.log_text())
+        )
+    });
+    wait_until(
+        || {
+            sess.read_output().is_some_and(|(_, pixels)| {
+                !pixel_is_bg(&pixels, 250, 100) && pixel_is_bg(&pixels, 261, 100)
+            })
+        },
+        APP_T,
+        "real Qt6 callback pixel oracle",
+    )
+    .expect("real Qt6 callback pixel oracle");
+
+    let mut ev_foot = spawn_terminal_keys_app(&sess, &terminal_bin, "d200-foot", Some("d200-foot"));
+    wait_terminal_ready(&mut ev_foot, APP_T);
+    let foot_ev_entry = wait_window(&sess, "d200-foot", APP_T);
+    let foot_ev_key = str_field(&foot_ev_entry, "key").to_string();
+    let foot_ev_id = u64_field(&foot_ev_entry, "window_id");
+    wait_until(
+        || {
+            let state = sess.ctl("omarchy-state");
+            let status = sess.status();
+            let tags = state_window_tags(&state, &foot_ev_key);
+            status.get("workspace").map(String::as_str) == Some("2")
+                && parse_wm_layout(&status).is_ok_and(|layout| {
+                    layout_geom(&layout, &foot_ev_key) == Some((70, 70, 180, 100))
+                })
+                && tags.contains(&"moved2".to_string())
+                && !tags.contains(&"d200-foot".to_string())
+        },
+        APP_T,
+        "real foot move_to_workspace timer tag swap and center",
+    )
+    .unwrap_or_else(|e| {
+        panic!(
+            "{e}; state={}; log={}",
+            sess.ctl("omarchy-state"),
+            bounded(&lua.log_text())
+        )
+    });
+    wait_until(
+        || {
+            sess.read_output().is_some_and(|(_, pixels)| {
+                !pixel_is_bg(&pixels, 100, 100) && pixel_is_bg(&pixels, 69, 100)
+            })
+        },
+        APP_T,
+        "real foot callback pixel oracle",
+    )
+    .expect("real foot callback pixel oracle");
+
+    let full_on = sess.ctl(&format!("omarchy-toggle-fullscreen {foot_ev_id}"));
+    assert!(full_on.starts_with("ok"), "D200 fullscreen on: {full_on}");
+    wait_until(
+        || {
+            let state = sess.ctl("omarchy-state");
+            state_window_tags(&state, &foot_ev_key).contains(&"fullscreen".to_string())
+                && state_window_meta(&state, &foot_ev_key)
+                    .get(2)
+                    .is_some_and(|v| v == "1")
+        },
+        APP_T,
+        "real foot fullscreen callback",
+    )
+    .unwrap_or_else(|e| panic!("{e}; log={}", bounded(&lua.log_text())));
+    let full_off = sess.ctl(&format!("omarchy-toggle-fullscreen {foot_ev_id}"));
+    assert!(
+        full_off.starts_with("ok"),
+        "D200 fullscreen off: {full_off}"
+    );
+    wait_until(
+        || {
+            let state = sess.ctl("omarchy-state");
+            let tags = state_window_tags(&state, &foot_ev_key);
+            tags.contains(&"unfull".to_string())
+                && state_window_meta(&state, &foot_ev_key)
+                    .get(2)
+                    .is_some_and(|v| v == "0")
+        },
+        APP_T,
+        "real foot unfullscreen callback",
+    )
+    .unwrap_or_else(|e| panic!("{e}; log={}", bounded(&lua.log_text())));
+
+    let to_special = sess.ctl(&format!(
+        "omarchy-move-window {foot_ev_id} special:qconsole follow"
+    ));
+    assert!(
+        to_special.starts_with("ok"),
+        "D200 move special: {to_special}"
+    );
+    wait_until(
+        || {
+            let state = sess.ctl("omarchy-state");
+            let status = sess.status();
+            status.get("wm_special_active").map(String::as_str) == Some("qconsole")
+                && state_window_tags(&state, &foot_ev_key).contains(&"special".to_string())
+        },
+        APP_T,
+        "real foot special_active callback",
+    )
+    .unwrap_or_else(|e| panic!("{e}; log={}", bounded(&lua.log_text())));
+
+    let pre_event_kill = wait_quiet(&sess, "pre D200 worker kill quiet");
+    let event_epoch = pre_event_kill["epoch"].parse::<u64>().expect("epoch");
+    let open_before_kill = lua_log_count(&lua_log, "event callback_done id=");
+    let destroy_before_kill = lua_log_count(&lua_log, "event=window.destroy");
+    sess.kill_worker(Signal::KILL);
+    let event_recovered = sess.wait_status(
+        |s| {
+            s.get("phase").is_some_and(|v| v == "running")
+                && s.get("epoch")
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .is_some_and(|v| v > event_epoch)
+                && s.get("restoring").is_some_and(|v| v == "0")
+                && s.get("in_flight").is_some_and(|v| v == "0")
+        },
+        STEP_BOUND,
+        "worker recovery during Lua event callbacks",
+    );
+    assert_ne!(event_recovered["worker_pid"], pre_event_kill["worker_pid"]);
+    thread::sleep(Duration::from_millis(220));
+    assert_eq!(
+        lua_log_count(&lua_log, "event=window.destroy"),
+        destroy_before_kill,
+        "worker recovery must not emit spurious destroy events"
+    );
+    let event_state = sess.ctl("omarchy-state");
+    let event_tags = state_window_tags(&event_state, &foot_ev_key);
+    for tag in ["moved2", "special", "fullscreen", "unfull"] {
+        assert!(
+            event_tags.contains(&tag.to_string()),
+            "D200 state tag {tag} missing after worker recovery: {event_state}"
+        );
+    }
+    assert_eq!(
+        lua_log_count(
+            &lua_log,
+            "event callback_done id=12 status=ok event=window.open",
+        ),
+        pinned_open_before,
+        "reload must cancel old pinned window.open callbacks"
+    );
+    assert_eq!(lua_log_count(&lua_log, "event callback_error"), 0);
+    assert_eq!(lua_log_count(&lua_log, "event callback_timeout"), 0);
+    let _ = open_before_kill;
+    ev_foot.terminate();
+    ev_gtk.terminate();
+    ev_qt.terminate();
+    wait_until(
+        || {
+            let status = sess.status();
+            status.get("wm_windows").map(String::as_str) == Some("0")
+        },
+        T,
+        "D200 clients retired",
+    )
+    .expect("D200 clients retired");
+    lines.push(format!(
+        "scenario=lua_event_callbacks result=PASS claim=pikes_only adapter=pikes-compat-lua+lua-5.5.1 events=config.reloaded,window.open,window.active,window.update_rules,workspace.created,window.move_to_workspace,workspace.special_active,window.fullscreen,window.destroy real=gtk3-{gtk_version},qt6-{qt_version},foot-{foot_version} queries=active_window,get_active_monitor,get_monitors,get_workspace,get_windows_filter dispatch=tag,float,resize_abs,move_xy,center,workspace_move_follow geometry_gtk=40,50,200x120 geometry_qt=60,60,200x120 geometry_foot_timer_center=70,70,180x100 tags=d200-gtk,d200-qt,moved2,special,fullscreen,unfull pixel_oracle=gtk3,qt6,foot worker_kill_preserved=true worker_pid_changed=true reload_cancelled_old=true ms={}",
+        t_events.elapsed().as_millis()
+    ));
+    lines.push(
+        "scenario=workspace_modes_callbacks result=SKIP reason=workspace-modes.lua callbacks (window.open/window.move_to_workspace/window.fullscreen) are only registered when a saved workspace layout calls o.workspace_mode(); runtime hl.workspace_rule/hl.config are explicitly ignored and counted, so floating-workspace layout parity is not claimed claim=pikes_only".to_string(),
+    );
     lua.terminate();
     sess.quit();
 }
@@ -8417,7 +8737,7 @@ fn omarchy_working_day_court_summary() {
         summary.push('\n');
     }
     write_text_artifact(&summary);
-    assert_eq!(pass, 25, "expected 25 PASS scenarios, got {pass}");
+    assert_eq!(pass, 26, "expected 26 PASS scenarios, got {pass}");
     assert!(skip >= 4, "expected honest SKIP lines");
     assert!(blocked >= 5, "expected honest BLOCKED lines");
     assert!(
