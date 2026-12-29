@@ -174,6 +174,14 @@ fn omarchy_state_reports_session_output_and_window_meta() {
         "session id must be 16 hex digits: {session_id:?}"
     );
     assert_eq!(session_id, sess.status()["authority_session_id"]);
+    assert_eq!(
+        state_value(&initial, "pid").and_then(|value| value.parse::<u32>().ok()),
+        Some(sess.pid)
+    );
+    assert_eq!(state_value(&initial, "wl_socket"), Some("wayland-0"));
+    assert!(state_value(&initial, "session_time")
+        .and_then(|value| value.parse::<u64>().ok())
+        .is_some_and(|value| value > 0));
     assert_eq!(state_value(&initial, "output_name"), Some("HEADLESS-1"));
     assert_eq!(state_value(&initial, "output_width"), Some("320"));
     assert_eq!(state_value(&initial, "output_height"), Some("240"));

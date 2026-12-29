@@ -1268,6 +1268,9 @@ pub struct SessionState {
     control_presentation_superseded: u64,
     /// Stable opaque per-session diagnostic identity (never an auth token).
     authority_session_id: String,
+    /// Unix epoch seconds when this authority session started (bounded
+    /// `omarchy-state` instance time; stable for the session).
+    session_started_epoch_s: u64,
     quitting: bool,
     rejected_commits: u64,
     last_worker_error: String,
@@ -5942,6 +5945,10 @@ pub fn run_session(mut config: SessionConfig) -> Result<(), String> {
         control_presented: 0,
         control_presentation_superseded: 0,
         authority_session_id: new_authority_session_id(&config.runtime_dir),
+        session_started_epoch_s: std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0),
         quitting: false,
         rejected_commits: 0,
         last_worker_error: String::new(),
@@ -6467,6 +6474,10 @@ mod tests {
             control_presented: 0,
             control_presentation_superseded: 0,
             authority_session_id: new_authority_session_id(&runtime_dir),
+            session_started_epoch_s: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0),
             quitting: false,
             rejected_commits: 0,
             last_worker_error: String::new(),

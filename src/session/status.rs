@@ -140,6 +140,9 @@ impl SessionState {
         let mut out = String::new();
         let _ = writeln!(out, "v=1");
         write_field!(out, "session_id", self.authority_session_id);
+        write_field!(out, "pid", std::process::id());
+        write_field!(out, "wl_socket", self.config.socket_name);
+        write_field!(out, "session_time", self.session_started_epoch_s);
         // Fixed single output advertised by the authority (`HEADLESS-1`,
         // `wl_output` scale Integer(1)).
         let _ = writeln!(out, "output_name=HEADLESS-1");
@@ -216,6 +219,40 @@ impl SessionState {
             area.x, area.y, area.width, area.height
         );
         write_field!(out, "layers_mapped", self.layer_stack.mapped_count());
+        let mut layer_surfaces: Vec<&crate::core::layer::LayerSurface> =
+            self.layer_stack.iter_surfaces().collect();
+        layer_surfaces.sort_by_key(|surface| (surface.order, surface.key));
+        for surface in layer_surfaces {
+            let geometry =
+                compute_geometry(&surface.state, self.output_width(), self.output_height());
+            let (x, y, w, h) = match geometry {
+                Ok(rect) => (rect.x, rect.y, rect.width, rect.height),
+                Err(_) => (0, 0, 0, 0),
+            };
+            let onscreen = surface.mapped && self.core.visible.contains(&surface.key);
+            let mut line = String::new();
+            let _ = write!(
+                line,
+                "layer={}:{},",
+                surface.key.connection.0, surface.key.surface
+            );
+            push_hex(&mut line, &surface.namespace);
+            let _ = writeln!(
+                line,
+                ",{},{},{},{},{},{},{},{}",
+                surface.state.layer.as_u32(),
+                x,
+                y,
+                w,
+                h,
+                u8::from(surface.mapped),
+                u8::from(onscreen),
+                surface.order
+            );
+            if out.len() + line.len() <= MAX_OMARCHY_STATE_BYTES {
+                out.push_str(&line);
+            }
+        }
         let mut total = 0usize;
         let mut emitted = 0usize;
         let mut truncated = false;

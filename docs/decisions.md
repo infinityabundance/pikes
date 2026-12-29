@@ -15512,3 +15512,115 @@ integration or model is implemented.
   from the independent blend/data-preservation oracle; worker SIGKILL or
   lock/unlock loses opacity/tags/frame truth; or blur/glassy effects are
   claimed without rendering evidence.
+
+## D202 — hyprctl layers, instances, plugin list and extended options for stock Omarchy scripts
+
+- **Pinned consumers verified in the locked Omarchy fixture.**
+  `bin/omarchy-hyprland-workspace-layout-toggle:102-103` runs
+  `hyprctl plugin list -j | jq -e 'any(.[]?; .name == "hyprbars")'`;
+  `bin/omarchy-debug-idle:42-50` runs `hyprctl layers -j` with recursive
+  `.. | objects | select(.namespace? == "org.omarchy.screensaver")` and
+  prints `[.pid,.namespace,.x,.y,.w,.h]`;
+  `bin/omarchy-restart-hyprctl:30-31,45` reads
+  `hyprctl -j instances | .[0] | select(.pid != null and .instance != null)`
+  and passes `--instance 0` for outside-session reload;
+  `bin/omarchy-restart-shell:36-37` selects `.instance ==
+  $HYPRLAND_INSTANCE_SIGNATURE | .wl_socket`;
+  `bin/omarchy-theme-set-herdr-machines:62` uses `max_by(.time) | ".instance
+  .wl_socket"`; `bin/omarchy-hyprland-reload-guard:22-37,85-86` uses
+  `--instance <sig>` with `-j getoption` (exact dotted options
+  `misc.disable_autoreload`/`debug.suppress_errors`) and `-j instances`
+  `.instance == $signature | .pid`;
+  `bin/omarchy-hyprland-software-rendering:50` checks
+  `animations:enabled`, `decoration:blur:enabled` and
+  `decoration:shadow:enabled` via `.bool`; `omarchy-theme-set-t3code:46-47`
+  uses `--instance 0 -j getoption decoration:rounding` outside the session.
+- **Closed response/state contract.** No new crate, daemon, protocol version
+  or diagnose schema field (`field_count=76`). Authority `omarchy-state`
+  remains `v=1` and `MAX_OMARCHY_STATE_BYTES=16 KiB`; it adds bounded
+  `pid=<authority pid>`, `wl_socket=<socket name>`, `session_time=<unix
+  epoch secs at session start>` and `layer=<conn>:<surface>,<namespace_hex>,
+  <layer>,<x>,<y>,<w>,<h>,<mapped>,<onscreen>,<order>` lines (sorted by
+  authority insertion order, at most 32 registry surfaces, namespace <=64
+  bytes hex, geometry from `compute_geometry`, `onscreen = mapped &&
+  core.visible.contains(key)` so locked layers report mapped with onscreen
+  false). Shared `compat_adapter/state.rs` requires the new scalars, parses
+  layers with strict field/range/duplicate/onscreen-implies-mapped checks and
+  keeps existing window/opacity/special parsing unchanged. Native
+  `omarchy.rs` ignores the bounded additive lines as before.
+  `hyprctl -j layers` (`.socket.sock` `j/layers`) returns Hyprland's nested
+  monitor object `{"HEADLESS-1":{"levels":{"0":[...],"1":[...],"2":[...],
+  "3":[...]}}}` listing only mapped registry surfaces in level arrays in
+  authority order; each entry has `address` (deterministic synthetic `0x` id
+  from authority connection/surface key), `namespace`, `pid:0` (authority does
+  not track client process ids, matching `clients` pid 0),
+  `x,y,w,h`, `monitor:0`, `monitorName:"HEADLESS-1"`, `mapped:true`,
+  `onscreen` and `order`. `hyprctl -j instances` (`j/instances`) returns the
+  single truthful entry `[{"instance":"<adapter --signature>","pid":
+  <authority pid>,"wl_socket":"<authority socket>","time":<session time>}]`;
+  no second process/session is forged. `hyprctl plugin list -j` is a local
+  closed `[]` (Pikes has no Hyprland C++ plugin ABI); the plain form and any
+  other plugin action are rejected. `--instance <name>` accepts exactly one
+  bounded name (1..=64 `[A-Za-z0-9._-]`, not `.`/`..`, no duplicate/missing/
+  malformed value); it must match the current live instance signature (env
+  `HYPRLAND_INSTANCE_SIGNATURE` when present, otherwise a bounded single-live
+  `.socket.sock` discovery under `$XDG_RUNTIME_DIR/hypr`; `0` selects that
+  current single instance as pinned scripts expect), and mismatch/unavailable
+  cases fail closed with bounded stderr/no stdout. No-flag behavior is
+  preserved except `-j instances` can discover the single live instance for
+  outside-session pinned callers. Closed getoption additions are
+  `misc:disable_autoreload`, `debug:suppress_errors`,
+  `decoration:blur:enabled`, `decoration:shadow:enabled` (plus exact pinned
+  dot aliases for the first two), all truthfully returning
+  `{"option":"<canonical>","int":0,"bool":false}`; the existing six options
+  and closed rejection of all other names are unchanged.
+- **Evidence and non-claims.** Fresh sequential validation in the 16 GiB lab
+  (all `oom_kill=0`, `memory.max=17179869184`): `doctor-1798583242` PASS;
+  `fmt-fix-1798583670`/`-1798583726`, `clippy-1798583679`/`-1798583732` PASS;
+  unit `pikes-compat-hypr` **27/0** and `hypr_ipc_adapter` **10/0** including
+  the new `hyprctl_layers_instances_plugin_options_and_instance_match_
+  authority` test with a real SHM layer client (`org.omarchy.screensaver`,
+  exact `0,0,100x40` geometry, lock onscreen false, unlock true, unmap
+  filtered from `j/layers` while state keeps the 10-field line),
+  real-authority pid/socket/time equality, env-less instances discovery,
+  `--instance 0`/matching accept and wrong/malformed reject, plugin `[]` and
+  rejected other plugin args; `omarchy_commands` **6/0**; real unmodified
+  shell `working-day-court-1798583736`/`-1798584015` PASS **27 PASS / 12 SKIP
+  / 6 BLOCKED / 0 FAIL across 45** (`hyprctl_read_queries` proves real
+  `layers` 5 entries incl `omarchy-bar`/`omarchy-dock` with pinned `jq`
+  screensaver-selection shape, `instances` pid/socket/time/env-less/`--instance
+  0`, wrong-instance bounded reject, plugin `[]` with pinned `jq` `hyprbars`
+  expression false, four extended options false, matching `--instance`
+  getoption; honest SKIPs for reload-guard and restart/theme script side
+  effects); `lua-adapter-court-1798583877` 2/0;
+  `usability-court-1798583989`/`-1798584002` PASS;
+  `omarchy-court-1798583889` 9/0; `lock-court-1798583976` 4/0;
+  `wm-court-1798583981` 2/0; `capture-court-1798583985` 1/0;
+  `test-1798584044` **667 passed / 0 failed / 51 ignored**;
+  `budget-1798583859` PASS (authority 46,171/47,050 SLOC in 49 files;
+  `session/mod.rs` raw 6,788/6,920; renderer 2,032/2,075; nested 1,268/1,300;
+  adapter Rust 8,476/8,650 after deliberate measured revision; Lua shim
+  1,797/1,835; client presentation 3,165/3,300; deployment 61,112/62,000;
+  stripped authority 4,386,520/4,470,000 B; unstripped authority
+  37,376,408/38,100,000 B; deployment stripped 5,922,776/6,010,000 B; Lua
+  adapter 4,474,296/4,510,000 B unstripped and 947,840/1,048,576 B stripped;
+  Hyprland adapter 2,279,192/2,330,000 B unstripped and 588,416/600,000 B
+  stripped after deliberate measured revisions; ready RSS 4,976/6,144 KiB,
+  idle CPU 0 ns/0 ctx) and `footprint-1798583874` `budget_verdict=yes`
+  (baseline RSS 4,948/6,144 KiB, deps 64/70/125, `prod_diagnose_bytes=1815`,
+  schema `field_count=76`). Explicit non-claims: no Hyprland plugin ABI/
+  plugin loading, no client pid tracking for layers (`pid:0` documented), no
+  general `hyprctl`/drop-in compatibility, no destructive reload-guard/
+  restart-shell/theme script execution (bounded direct shim query proofs and
+  explicit SKIPs only), no multi-instance/session forgery, no physical GPU/
+  DRM/seat/login or differential/full certification. Diagnose schema is
+  unchanged (`field_count=76`).
+- **Reverse if:** layer order/geometry/onscreen truth diverges from
+  `LayerRegistry`/committed visible scene (including lock/unmap); instances
+  reports a pid/socket/signature/time not matching the live authority/adapter
+  runtime or accepts a non-matching `--instance`; plugin list fabricates a
+  plugin or accepts arbitrary plugin actions; extended getoption values are
+  not truthful false or arbitrary option names are accepted; malformed/
+  oversized state lines, layer entries or `--instance` arguments cause
+  mutation/panic/unbounded output; or any of these surfaces claims Hyprland
+  parity/destructive script effects beyond the bounded tests.

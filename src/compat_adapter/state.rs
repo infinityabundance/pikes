@@ -23,6 +23,8 @@ pub const MAX_DISPATCH_BYTES: usize = 2048;
 pub const MAX_DISPATCH_FIELDS: usize = 8;
 pub const MAX_SPECIAL_WORKSPACES: usize = 8;
 pub const MAX_SPECIAL_NAME_BYTES: usize = 32;
+pub const MAX_LAYERS: usize = 32;
+pub const MAX_NAMESPACE_BYTES: usize = 64;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct WorkspaceEntry {
@@ -72,8 +74,25 @@ pub struct SpecialWorkspace {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LayerEntry {
+    pub key: String,
+    pub namespace: String,
+    pub layer: u8,
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+    pub mapped: bool,
+    pub onscreen: bool,
+    pub order: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Snapshot {
     pub session_id: String,
+    pub pid: u32,
+    pub wl_socket: String,
+    pub session_time: u32,
     pub output_name: String,
     pub output_width: u32,
     pub output_height: u32,
@@ -88,6 +107,7 @@ pub struct Snapshot {
     pub pointer_y: i32,
     pub locked: bool,
     pub usable_area: (i32, i32, u32, u32),
+    pub layers: Vec<LayerEntry>,
     pub windows: Vec<WindowEntry>,
     pub windows_total: u32,
     pub truncated: bool,
@@ -420,6 +440,9 @@ pub fn parse_state_response(response: &str) -> Result<Snapshot, String> {
     }
     let mut version: Option<u32> = None;
     let mut session_id: Option<String> = None;
+    let mut pid: Option<u32> = None;
+    let mut wl_socket: Option<String> = None;
+    let mut session_time: Option<u32> = None;
     let mut output_name: Option<String> = None;
     let mut output_width: Option<u32> = None;
     let mut output_height: Option<u32> = None;
@@ -434,6 +457,7 @@ pub fn parse_state_response(response: &str) -> Result<Snapshot, String> {
     let mut pointer_y: Option<i32> = None;
     let mut locked: Option<bool> = None;
     let mut usable_area: Option<(i32, i32, u32, u32)> = None;
+    let mut layers: Vec<LayerEntry> = Vec::new();
     let mut windows: Vec<WindowEntry> = Vec::new();
     let mut pending_meta: Option<(String, usize)> = None;
     let mut post_meta: Option<usize> = None;
@@ -480,6 +504,17 @@ pub fn parse_state_response(response: &str) -> Result<Snapshot, String> {
             "v" => version = Some(parse_u32_digits(value, 16, "version")?),
             "session_id" => {
                 session_id = Some(validate_token(value, MAX_TOKEN_BYTES, "session_id")?)
+            }
+            "pid" => {
+                let parsed = parse_u32_digits(value, u32::MAX, "pid")?;
+                if parsed == 0 {
+                    return Err("pid must be non-zero".to_string());
+                }
+                pid = Some(parsed);
+            }
+            "wl_socket" => wl_socket = Some(validate_token(value, MAX_TOKEN_BYTES, "wl_socket")?),
+            "session_time" => {
+                session_time = Some(parse_u32_digits(value, u32::MAX, "session_time")?)
             }
             "output_name" => {
                 output_name = Some(validate_token(value, MAX_TOKEN_BYTES, "output_name")?)
@@ -588,6 +623,43 @@ pub fn parse_state_response(response: &str) -> Result<Snapshot, String> {
                 let width = parse_u32_digits(fields[2], MAX_DIM, "usable width")?;
                 let height = parse_u32_digits(fields[3], MAX_DIM, "usable height")?;
                 usable_area = Some((x, y, width, height));
+            }
+            "layer" => {
+                if layers.len() >= MAX_LAYERS {
+                    return Err("too many layer entries".to_string());
+                }
+                let fields: Vec<&str> = value.split(',').collect();
+                if fields.len() != 10 {
+                    return Err("malformed layer entry".to_string());
+                }
+                let key = validate_key(fields[0])?;
+                if layers.iter().any(|layer| layer.key == key) {
+                    return Err("duplicate layer key".to_string());
+                }
+                let namespace = decode_hex_text(fields[1], MAX_NAMESPACE_BYTES)?;
+                let kind = parse_u32_digits(fields[2], 3, "layer kind")? as u8;
+                let x = parse_i32_signed(fields[3], MAX_DIM, "layer x")?;
+                let y = parse_i32_signed(fields[4], MAX_DIM, "layer y")?;
+                let width = parse_u32_digits(fields[5], MAX_DIM, "layer width")?;
+                let height = parse_u32_digits(fields[6], MAX_DIM, "layer height")?;
+                let mapped = parse_bool01(fields[7], "layer mapped")?;
+                let onscreen = parse_bool01(fields[8], "layer onscreen")?;
+                if onscreen && !mapped {
+                    return Err("layer onscreen without mapped".to_string());
+                }
+                let order = parse_u32_digits(fields[9], u32::MAX, "layer order")? as u64;
+                layers.push(LayerEntry {
+                    key,
+                    namespace,
+                    layer: kind,
+                    x,
+                    y,
+                    width,
+                    height,
+                    mapped,
+                    onscreen,
+                    order,
+                });
             }
             "window" => {
                 if windows.len() >= MAX_WINDOWS {
@@ -798,6 +870,9 @@ pub fn parse_state_response(response: &str) -> Result<Snapshot, String> {
     let truncated = truncated.ok_or_else(|| "missing truncated".to_string())?;
     Ok(Snapshot {
         session_id: session_id.ok_or_else(|| "missing session_id".to_string())?,
+        pid: pid.ok_or_else(|| "missing pid".to_string())?,
+        wl_socket: wl_socket.ok_or_else(|| "missing wl_socket".to_string())?,
+        session_time: session_time.ok_or_else(|| "missing session_time".to_string())?,
         output_name: output_name.ok_or_else(|| "missing output_name".to_string())?,
         output_width: output_width.ok_or_else(|| "missing output_width".to_string())?,
         output_height: output_height.ok_or_else(|| "missing output_height".to_string())?,
@@ -812,6 +887,7 @@ pub fn parse_state_response(response: &str) -> Result<Snapshot, String> {
         pointer_y: pointer_y.ok_or_else(|| "missing pointer_y".to_string())?,
         locked: locked.ok_or_else(|| "missing locked".to_string())?,
         usable_area: usable_area.ok_or_else(|| "missing usable_area".to_string())?,
+        layers,
         windows,
         windows_total,
         truncated,

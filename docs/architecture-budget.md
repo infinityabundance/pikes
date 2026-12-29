@@ -3581,3 +3581,58 @@ D56/D58/D59/D61/D62/D63/D64/D65/D66/D67/D68/D73/D82/D83/D84/D85/D86/D87/D88/D89/
   `test-1798582877` 665/0/51; `budget-1798582927` PASS;
   `footprint-1798582963` `budget_verdict=yes`. See `docs/decisions.md` D201,
   `docs/evidence.md` D201 and `docs/contracts.md` §102.
+
+## D202 measured addition — hyprctl layers, instances, plugin list and extended options
+
+- **Measured delta (D201 baseline -> D202; `budget-1798583859` PASS,
+  `footprint-1798583874` `budget_verdict=yes`, `doctor-1798583242` PASS
+  `memory.max=17179869184`, `fmt-fix-1798583670`/`-1798583726` PASS,
+  `clippy-1798583679`/`-1798583732` PASS, `test-1798584044` 667/0/51):**
+  authority production **46,129 -> 46,171 / 47,050 SLOC** (+42; 49 files;
+  `src/session/status.rs` additive pid/wl_socket/session_time/layer lines,
+  `src/session/mod.rs` session epoch field); `src/session/mod.rs` raw
+  **6,777 -> 6,788 / 6,920 lines** (+11); renderer **2,032/2,075** and
+  nested **1,268/1,300** unchanged; adapter Rust **8,181 -> 8,476 / 8,650
+  SLOC** (+295; `protocol.rs` 2,240, `pikes-compat-lua.rs` 1,979,
+  `hypr_ipc.rs` 1,357, `pikes-compat-hypr.rs` 936, `state.rs` 859,
+  `hyprctl.rs` 513, `rule_match.rs` 356, `policy.rs` 202, `ctl.rs` 34);
+  Lua shim **1,797/1,835 lines** and client presentation **3,165/3,300**
+  unchanged; deployment **60,775 -> 61,112 / 62,000 SLOC** (+337). Authority
+  unstripped **37,340,720 -> 37,376,408 / 38,100,000 B** (+35,688 B) and
+  stripped **4,382,224 -> 4,386,520 / 4,470,000 B** (+4,296 B); deployment
+  stripped **5,883,680 -> 5,922,776 / 6,010,000 B** (+39,096 B); Lua
+  adapter **4,416,696 -> 4,474,296 / 4,510,000 B** unstripped (+57,600 B)
+  and **935,824 -> 947,840 / 1,048,576 B** stripped (+12,016 B); Hyprland
+  adapter **2,183,440 -> 2,279,192 / 2,330,000 B** unstripped (+95,752 B)
+  and **565,632 -> 588,416 / 600,000 B** stripped (+22,784 B). Deps 64
+  normal/70 all/125 lock; ready RSS **4,976/6,144 KiB** (budget, peak
+  423,837,696 B) and baseline **4,948/6,144 KiB** (footprint, peak
+  88,621,056 B); idle CPU 0 ns / 0 ctx; `memory.swap.max=0`, `oom_kill=0`;
+  diagnose schema unchanged (`field_count=76`, prod diagnose bytes 1815).
+- **Documented deliberate measured revisions (minimal, measured).**
+  `ADAPTER_RUST_SLOC_BUDGET` 8,350 -> 8,650 (174 headroom ~2.1%),
+  `HYPR_ADAPTER_BINARY_UNSTRIPPED_BYTES_BUDGET` 2,230,000 -> 2,330,000 B
+  (50,808 B ~2.2% headroom) and
+  `HYPR_ADAPTER_BINARY_STRIPPED_BYTES_BUDGET` 580,000 -> 600,000 B
+  (11,584 B ~2.0% headroom) for the required closed state/layers/instances/
+  plugin-list/--instance and extended getoption shim surface. Authority,
+  renderer, nested, Lua shim, client presentation, deployment SLOC and all
+  other binary ceilings are unchanged and passing; no code was moved out of
+  a measured boundary/excluded, no Lua file was added/split, and no
+  diagnose schema change (`field_count=76`).
+- **Rationale and bounds.** Pinned Omarchy scripts consume
+  `plugin list -j`, `layers -j`, `instances -j`/`--instance`, and four
+  boolean getoptions; the authority owns layer registry/visibility and
+  process/socket/session identity, so additive bounded state lines and
+  strict adapter parsing are required, while the external shim only serves
+  closed truthful JSON/[]/boolean forms and fails closed on mismatches.
+- **Fresh validation:** `doctor-1798583242` PASS;
+  `fmt-fix-1798583670`/`-1798583726`, `clippy-1798583679`/`-1798583732`
+  PASS; `lua-adapter-court-1798583877` 2/0;
+  `usability-court-1798583989`/`-1798584002` PASS;
+  `working-day-court-1798583736`/`-1798584015` PASS 27/12/6/0 across 45;
+  `omarchy-court-1798583889` 9/0; `lock-court-1798583976` 4/0;
+  `wm-court-1798583981` 2/0; `capture-court-1798583985` 1/0;
+  `test-1798584044` 667/0/51; `budget-1798583859` PASS;
+  `footprint-1798583874` `budget_verdict=yes`. See `docs/decisions.md`
+  D202, `docs/evidence.md` D202 and `docs/contracts.md` §103.

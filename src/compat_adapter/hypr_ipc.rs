@@ -155,6 +155,8 @@ pub enum Request {
     Clients,
     ActiveWindow,
     ActiveWorkspace,
+    Layers,
+    Instances,
     CursorPosJson,
     CursorPosPlain,
     GetProp { window: String, prop: GetPropKind },
@@ -330,6 +332,67 @@ fn synthetic_physical_mm(pixels: u32) -> u64 {
 /// `j/status` response (Quickshell treats `configProvider=lua` as Lua mode).
 pub fn status_json() -> String {
     STATUS_JSON.to_string()
+}
+
+/// `j/instances` response: the single truthful Pikes authority session as the
+/// one live instance (signature supplied by the adapter runtime).
+pub fn instances_json(snapshot: &Snapshot, signature: &str) -> String {
+    let mut out = String::from("[{\"instance\":");
+    push_json_string(&mut out, signature);
+    let _ = write!(out, ",\"pid\":{},\"wl_socket\":", snapshot.pid);
+    push_json_string(&mut out, &snapshot.wl_socket);
+    let _ = write!(out, ",\"time\":{}}}]", snapshot.session_time);
+    out
+}
+
+/// `j/layers` response in Hyprland's monitor -> level -> entries shape.
+/// Only mapped authority layer surfaces are listed; `pid` is truthfully 0
+/// (the authority does not track client process ids) and `onscreen` reflects
+/// the committed visible scene. Addresses are deterministic synthetic ids.
+/// `namespace` is a JSON string in each entry and matches `hyprctl -j layers`.
+pub fn layers_json(snapshot: &Snapshot) -> String {
+    let mut out = String::from("{");
+    push_json_string(&mut out, &snapshot.output_name);
+    out.push_str(":{\"levels\":{");
+    for level in 0..4u8 {
+        if level > 0 {
+            out.push(',');
+        }
+        let _ = write!(out, "\"{level}\":[");
+        let mut first = true;
+        for layer in snapshot
+            .layers
+            .iter()
+            .filter(|entry| entry.mapped && entry.layer == level)
+        {
+            if !first {
+                out.push(',');
+            }
+            first = false;
+            let (connection, surface) = layer
+                .key
+                .split_once(':')
+                .and_then(|(c, s)| Some((c.parse::<u64>().ok()?, s.parse::<u64>().ok()?)))
+                .unwrap_or((0, 0));
+            let address = connection.wrapping_shl(32) | (surface & 0xffff_ffff);
+            let _ = write!(out, "{{\"address\":\"0x{address:x}\",\"namespace\":");
+            push_json_string(&mut out, &layer.namespace);
+            let _ = write!(
+                out,
+                ",\"pid\":0,\"x\":{},\"y\":{},\"w\":{},\"h\":{},\"monitor\":0,\"monitorName\":",
+                layer.x, layer.y, layer.width, layer.height
+            );
+            push_json_string(&mut out, &snapshot.output_name);
+            let _ = write!(
+                out,
+                ",\"mapped\":true,\"onscreen\":{},\"order\":{}}}",
+                layer.onscreen, layer.order
+            );
+        }
+        out.push(']');
+    }
+    out.push_str("}}}");
+    out
 }
 
 /// `j/monitors` response for the single software headless output.
@@ -776,6 +839,8 @@ pub fn classify_request(bytes: &[u8]) -> Request {
         "j/clients" => Request::Clients,
         "j/activewindow" => Request::ActiveWindow,
         "j/activeworkspace" => Request::ActiveWorkspace,
+        "j/layers" => Request::Layers,
+        "j/instances" => Request::Instances,
         "j/cursorpos" => Request::CursorPosJson,
         "cursorpos" => Request::CursorPosPlain,
         _ => match text.strip_prefix("dispatch ") {
@@ -1513,6 +1578,7 @@ mod tests {
         let mut out = String::from("ok\n");
         out.push_str("v=1\n");
         out.push_str(&format!("session_id={session}\n"));
+        out.push_str("pid=1000\nwl_socket=wayland-0\nsession_time=1700000000\n");
         out.push_str("output_name=HEADLESS-1\n");
         out.push_str("output_width=320\noutput_height=240\noutput_scale=1\n");
         out.push_str("wm=1\n");
@@ -1613,6 +1679,9 @@ mod tests {
         }
         Snapshot {
             session_id: session.to_string(),
+            pid: 1000,
+            wl_socket: "wayland-0".to_string(),
+            session_time: 1_700_000_000,
             output_name: "HEADLESS-1".to_string(),
             output_width: 320,
             output_height: 240,
@@ -1627,6 +1696,7 @@ mod tests {
             pointer_y: -1,
             locked: false,
             usable_area: (0, 0, 320, 240),
+            layers: Vec::new(),
             windows,
             windows_total: 0,
             truncated: false,
@@ -2641,6 +2711,68 @@ mod tests {
     }
 
     #[test]
+    fn parses_layer_lines_and_serves_truthful_layers_and_instances() {
+        let base = state_text("0123456789abcdef", 1, None, false, (0, 0, 320, 240), &[]);
+        let ns = hex_encode("org.omarchy.screensaver");
+        let layer_line = format!("layer=1:10,{ns},3,10,20,100,40,1,1,7\n");
+        let unmapped = format!("layer=1:11,{ns},2,0,0,0,0,0,0,8\n");
+        let text = base.replace(
+            "windows_total=",
+            &format!("{layer_line}{unmapped}windows_total="),
+        );
+        let snapshot = parse_ok(&text);
+        assert_eq!(snapshot.pid, 1000);
+        assert_eq!(snapshot.wl_socket, "wayland-0");
+        assert_eq!(snapshot.session_time, 1_700_000_000);
+        assert_eq!(snapshot.layers.len(), 2);
+        assert_eq!(snapshot.layers[0].namespace, "org.omarchy.screensaver");
+        assert_eq!((snapshot.layers[0].x, snapshot.layers[0].y), (10, 20));
+        assert_eq!(
+            (snapshot.layers[0].width, snapshot.layers[0].height),
+            (100, 40)
+        );
+        assert!(snapshot.layers[0].mapped && snapshot.layers[0].onscreen);
+        assert_eq!(snapshot.layers[0].order, 7);
+        let layers = layers_json(&snapshot);
+        assert!(layers.starts_with("{\"HEADLESS-1\":{\"levels\":{\"0\":["));
+        assert!(layers.contains("\"namespace\":\"org.omarchy.screensaver\""));
+        assert!(layers.contains("\"pid\":0"));
+        assert!(layers.contains("\"x\":10,\"y\":20,\"w\":100,\"h\":40"));
+        assert!(layers.contains("\"monitor\":0,\"monitorName\":\"HEADLESS-1\""));
+        assert!(layers.contains("\"mapped\":true,\"onscreen\":true"));
+        assert_eq!(layers.matches("org.omarchy.screensaver").count(), 1);
+        assert!(layers.contains("\"2\":[]"));
+        assert_eq!(
+            instances_json(&snapshot, "sig-1"),
+            "[{\"instance\":\"sig-1\",\"pid\":1000,\"wl_socket\":\"wayland-0\",\"time\":1700000000}]"
+        );
+        for bad in [
+            format!("layer=1:10,{ns},4,0,0,1,1,1,1,1\n"),
+            format!("layer=1:10,{ns},2,0,0,1,1,2,0,1\n"),
+            format!("layer=1:10,{ns},2,0,0,1,1,0,1,1\n"),
+            "layer=1:10,zz,2,0,0,1,1,1,1,1\n".to_string(),
+            "layer=1:10,00,2,0,0,1,1,1\n".to_string(),
+            format!("layer=1:10,{ns},2,0,0,1,1,1,1,1\nlayer=1:10,{ns},2,0,0,1,1,1,1,2\n"),
+            format!("layer=1:10,{ns},2,-99999,0,1,1,1,1,1\n"),
+        ] {
+            let bad_text = base.replace("windows_total=", &format!("{bad}windows_total="));
+            assert!(parse_state_response(&bad_text).is_err(), "accepted {bad:?}");
+        }
+        for missing in [
+            "pid=1000\n",
+            "wl_socket=wayland-0\n",
+            "session_time=1700000000\n",
+        ] {
+            assert!(
+                parse_state_response(&base.replace(missing, "")).is_err(),
+                "accepted missing {missing:?}"
+            );
+        }
+        assert!(parse_state_response(&base.replace("pid=1000", "pid=0")).is_err());
+        assert!(parse_state_response(&base.replace("pid=1000", "pid=+1")).is_err());
+    }
+
+    #[test]
     fn request_classification_is_bounded_and_strict() {
         assert_eq!(classify_request(b"j/status"), Request::Status);
         assert_eq!(classify_request(b"j/monitors"), Request::Monitors);
@@ -2651,6 +2783,8 @@ mod tests {
             classify_request(b"j/activeworkspace"),
             Request::ActiveWorkspace
         );
+        assert_eq!(classify_request(b"j/layers"), Request::Layers);
+        assert_eq!(classify_request(b"j/instances"), Request::Instances);
         assert_eq!(classify_request(b"j/cursorpos"), Request::CursorPosJson);
         assert_eq!(classify_request(b"cursorpos"), Request::CursorPosPlain);
         assert_eq!(classify_request(b"activewindow"), Request::Unknown);

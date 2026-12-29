@@ -281,6 +281,8 @@ fn request_complete(buf: &[u8]) -> bool {
             | b"j/clients"
             | b"j/activewindow"
             | b"j/activeworkspace"
+            | b"j/layers"
+            | b"j/instances"
             | b"j/cursorpos"
             | b"cursorpos"
     ) {
@@ -381,6 +383,8 @@ fn handle_request(
         Request::Clients => hypr::clients_json(snapshot),
         Request::ActiveWindow => hypr::active_window_json(snapshot),
         Request::ActiveWorkspace => hypr::active_workspace_json(snapshot),
+        Request::Layers => hypr::layers_json(snapshot),
+        Request::Instances => hypr::instances_json(snapshot, &opts.signature),
         Request::CursorPosJson => hypr::cursorpos_json(snapshot),
         Request::CursorPosPlain => hypr::cursorpos_plain(snapshot),
         Request::GetProp { window, prop } => {
@@ -669,15 +673,73 @@ fn shim_dir(path: &Path) -> Result<(), &'static str> {
     }
 }
 
-fn shim_socket_path() -> Result<PathBuf, &'static str> {
+fn shim_discover_instance(xdg: &Path) -> Result<String, &'static str> {
+    let hypr_dir = xdg.join("hypr");
+    shim_dir(&hypr_dir)?;
+    let entries = fs::read_dir(&hypr_dir).map_err(|_| "instance_discovery_failed")?;
+    let mut found: Option<String> = None;
+    for (index, entry) in entries.enumerate() {
+        if index >= 64 {
+            return Err("instance_discovery_bounded");
+        }
+        let entry = entry.map_err(|_| "instance_discovery_failed")?;
+        if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            continue;
+        }
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        if validate_signature(&name).is_err() {
+            continue;
+        }
+        let socket = entry.path().join(".socket.sock");
+        let Ok(meta) = fs::symlink_metadata(&socket) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || meta.is_dir() {
+            continue;
+        }
+        if found.is_some() {
+            return Err("instance_ambiguous");
+        }
+        found = Some(name);
+    }
+    found.ok_or("instance_unavailable")
+}
+
+fn shim_socket_path(instance: Option<&str>, discover: bool) -> Result<PathBuf, &'static str> {
     let xdg = env::var_os("XDG_RUNTIME_DIR")
         .map(PathBuf::from)
         .ok_or("missing_xdg_runtime_dir")?;
     if xdg.as_os_str().is_empty() || !xdg.is_absolute() {
         return Err("invalid_xdg_runtime_dir");
     }
-    let signature =
-        env::var("HYPRLAND_INSTANCE_SIGNATURE").map_err(|_| "missing_hyprland_signature")?;
+    let env_signature = env::var("HYPRLAND_INSTANCE_SIGNATURE").ok();
+    if let Some(signature) = env_signature.as_deref() {
+        validate_signature(signature).map_err(|_| "invalid_hyprland_signature")?;
+    }
+    let signature = match instance {
+        Some("0") => match env_signature.as_deref() {
+            Some(signature) => signature.to_string(),
+            None => shim_discover_instance(&xdg)?,
+        },
+        Some(name) => {
+            validate_signature(name).map_err(|_| "invalid_instance")?;
+            let current = match env_signature.as_deref() {
+                Some(signature) => signature.to_string(),
+                None => shim_discover_instance(&xdg)?,
+            };
+            if current != name {
+                return Err("instance_mismatch");
+            }
+            name.to_string()
+        }
+        None => match env_signature.as_deref() {
+            Some(signature) => signature.to_string(),
+            None if discover => shim_discover_instance(&xdg)?,
+            None => return Err("missing_hyprland_signature"),
+        },
+    };
     validate_signature(&signature).map_err(|_| "invalid_hyprland_signature")?;
     let hypr_dir = xdg.join("hypr");
     shim_dir(&hypr_dir)?;
@@ -729,12 +791,30 @@ fn shim_request(path: &Path, request: &str) -> Result<String, &'static str> {
     String::from_utf8(out).map_err(|_| "response_invalid")
 }
 
-fn execute_shim(command: hyprctl::Command) -> Result<String, String> {
+fn execute_shim(command: hyprctl::Command, instance: Option<&str>) -> Result<String, String> {
+    let resolve =
+        |discover: bool| shim_socket_path(instance, discover).map_err(|code| code.to_string());
+    let validate_instance = || -> Result<(), String> {
+        if instance.is_some() {
+            resolve(true)?;
+        }
+        Ok(())
+    };
     match command {
-        hyprctl::Command::GetOption(option) => Ok(option.json().to_string()),
-        hyprctl::Command::Batch(options) => Ok(hyprctl::batch_json(&options)),
+        hyprctl::Command::GetOption(option) => {
+            validate_instance()?;
+            Ok(option.json().to_string())
+        }
+        hyprctl::Command::Batch(options) => {
+            validate_instance()?;
+            Ok(hyprctl::batch_json(&options))
+        }
+        hyprctl::Command::PluginList => {
+            validate_instance()?;
+            Ok("[]".to_string())
+        }
         hyprctl::Command::BatchDispatch(expressions) => {
-            let path = shim_socket_path().map_err(|code| code.to_string())?;
+            let path = resolve(false)?;
             let mut lines = Vec::with_capacity(expressions.len());
             for expression in expressions {
                 let request = format!("dispatch {expression}");
@@ -757,7 +837,7 @@ fn execute_shim(command: hyprctl::Command) -> Result<String, String> {
             Ok(lines.join("\n"))
         }
         hyprctl::Command::GetProp { window, prop } => {
-            let path = shim_socket_path().map_err(|code| code.to_string())?;
+            let path = resolve(false)?;
             let request = format!("getprop {window} {}", prop.token());
             let response = shim_request(&path, &request).map_err(|code| code.to_string())?;
             if hyprctl::opacity_prop_response_ok(&response) {
@@ -769,9 +849,12 @@ fn execute_shim(command: hyprctl::Command) -> Result<String, String> {
                 ))
             }
         }
-        hyprctl::Command::Devices => Ok(hyprctl::devices_json()),
+        hyprctl::Command::Devices => {
+            validate_instance()?;
+            Ok(hyprctl::devices_json())
+        }
         hyprctl::Command::Query(query) => {
-            let path = shim_socket_path().map_err(|code| code.to_string())?;
+            let path = resolve(matches!(query, hyprctl::Query::Instances))?;
             let response =
                 shim_request(&path, query.socket_request()).map_err(|code| code.to_string())?;
             if response.starts_with('{') || response.starts_with('[') {
@@ -784,7 +867,7 @@ fn execute_shim(command: hyprctl::Command) -> Result<String, String> {
             }
         }
         hyprctl::Command::CursorPos { json } => {
-            let path = shim_socket_path().map_err(|code| code.to_string())?;
+            let path = resolve(false)?;
             let request = if json { "j/cursorpos" } else { "cursorpos" };
             let response = shim_request(&path, request).map_err(|code| code.to_string())?;
             if hyprctl::cursorpos_response_ok(&response, json) {
@@ -797,7 +880,7 @@ fn execute_shim(command: hyprctl::Command) -> Result<String, String> {
             }
         }
         hyprctl::Command::Dispatch(expression) => {
-            let path = shim_socket_path().map_err(|code| code.to_string())?;
+            let path = resolve(false)?;
             let request = format!("dispatch {expression}");
             let response = shim_request(&path, &request).map_err(|code| code.to_string())?;
             if response == "ok" {
@@ -821,11 +904,11 @@ fn run_hyprctl_shim() -> i32 {
         Ok(args) => args,
         Err(_) => return shim_error("invalid argument encoding", 2),
     };
-    let command = match hyprctl::parse_args(&args) {
-        Ok(command) => command,
+    let (instance, command) = match hyprctl::parse_invocation(&args) {
+        Ok(parsed) => parsed,
         Err(err) => return shim_error(err.message(), 2),
     };
-    match execute_shim(command) {
+    match execute_shim(command, instance.as_deref()) {
         Ok(output) => match shim_write_stdout(&output) {
             Ok(()) => 0,
             Err(err) => shim_error(err, 1),

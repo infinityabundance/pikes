@@ -7615,15 +7615,241 @@ fn run_shell_working_day(lines: &mut Vec<String>, lines_static: &mut Vec<String>
         hypr_adapter.request("j/cursorpos")
     );
     assert_eq!(cursor_json.stdout.trim_end(), "{\"x\":42,\"y\":84}");
+    let layers_reply = run_ctx_tool(
+        &ctx,
+        &hyprctl,
+        &["-j", "layers"],
+        None,
+        Some(HYPR_SIGNATURE),
+    );
+    assert!(
+        layers_reply.success && layers_reply.stderr.is_empty(),
+        "hyprctl layers failed: stdout={:?} stderr={:?}",
+        layers_reply.stdout,
+        layers_reply.stderr
+    );
+    assert_eq!(
+        layers_reply.stdout.trim_end(),
+        hypr_adapter.request("j/layers")
+    );
+    let layers_json = pikes::core::control::parse_json(layers_reply.stdout.trim_end(), 64 * 1024)
+        .expect("parse hyprctl layers JSON");
+    let levels = layers_json
+        .field("HEADLESS-1")
+        .and_then(|monitor| monitor.field("levels"))
+        .and_then(JsonValue::as_object)
+        .expect("layers monitor levels object");
+    let mut layer_entries = Vec::new();
+    for (level, value) in levels {
+        assert!(matches!(level.as_str(), "0" | "1" | "2" | "3"));
+        for entry in value.as_array().expect("layers level array") {
+            assert_eq!(entry.field("pid").and_then(JsonValue::as_u64), Some(0));
+            assert_eq!(entry.field("monitor").and_then(JsonValue::as_u64), Some(0));
+            assert_eq!(
+                entry.field("monitorName").and_then(JsonValue::as_str),
+                Some("HEADLESS-1")
+            );
+            assert_eq!(
+                entry.field("mapped").and_then(JsonValue::as_bool),
+                Some(true)
+            );
+            assert_eq!(
+                entry.field("onscreen").and_then(JsonValue::as_bool),
+                Some(true)
+            );
+            assert!(entry.field("x").and_then(JsonValue::as_i64).is_some());
+            assert!(entry.field("y").and_then(JsonValue::as_i64).is_some());
+            assert!(entry.field("w").and_then(JsonValue::as_u64).is_some());
+            assert!(entry.field("h").and_then(JsonValue::as_u64).is_some());
+            layer_entries.push(
+                entry
+                    .field("namespace")
+                    .and_then(JsonValue::as_str)
+                    .unwrap_or(""),
+            );
+        }
+    }
+    assert_eq!(layer_entries.len(), base_layout.len());
+    assert!(layer_entries.contains(&"omarchy-bar"));
+    assert!(layer_entries.contains(&"omarchy-dock"));
+    let jq_layers = run_ctx_tool(
+        &ctx,
+        Path::new("/usr/sbin/jq"),
+        &[
+            "-e",
+            "[.. | objects | select(.namespace? == \"org.omarchy.screensaver\")] | length == 0",
+        ],
+        Some(layers_reply.stdout.as_bytes()),
+        None,
+    );
+    assert!(
+        jq_layers.success && jq_layers.stderr.is_empty(),
+        "pinned jq layers query failed: stdout={:?} stderr={:?}",
+        jq_layers.stdout,
+        jq_layers.stderr
+    );
+    let instances_reply = run_ctx_tool(
+        &ctx,
+        &hyprctl,
+        &["-j", "instances"],
+        None,
+        Some(HYPR_SIGNATURE),
+    );
+    assert!(
+        instances_reply.success && instances_reply.stderr.is_empty(),
+        "hyprctl instances failed: stdout={:?} stderr={:?}",
+        instances_reply.stdout,
+        instances_reply.stderr
+    );
+    assert_eq!(
+        instances_reply.stdout.trim_end(),
+        hypr_adapter.request("j/instances")
+    );
+    let instances_json =
+        pikes::core::control::parse_json(instances_reply.stdout.trim_end(), 64 * 1024)
+            .expect("parse hyprctl instances JSON");
+    let instance_entries = instances_json.as_array().expect("instances array");
+    assert_eq!(instance_entries.len(), 1);
+    assert_eq!(
+        instance_entries[0]
+            .field("instance")
+            .and_then(JsonValue::as_str),
+        Some(HYPR_SIGNATURE)
+    );
+    assert_eq!(
+        instance_entries[0].field("pid").and_then(JsonValue::as_u64),
+        Some(u64::from(sess.pid))
+    );
+    assert_eq!(
+        instance_entries[0]
+            .field("wl_socket")
+            .and_then(JsonValue::as_str),
+        Some(ctx.wayland_display.as_str())
+    );
+    assert!(instance_entries[0]
+        .field("time")
+        .and_then(JsonValue::as_u64)
+        .is_some_and(|t| t > 0));
+    let instances_no_env = run_ctx_tool(&ctx, &hyprctl, &["-j", "instances"], None, None);
+    assert!(
+        instances_no_env.success && instances_no_env.stderr.is_empty(),
+        "env-less hyprctl instances failed: stdout={:?} stderr={:?}",
+        instances_no_env.stdout,
+        instances_no_env.stderr
+    );
+    assert_eq!(
+        instances_no_env.stdout.trim_end(),
+        instances_reply.stdout.trim_end()
+    );
+    let instances_zero_envless = run_ctx_tool(
+        &ctx,
+        &hyprctl,
+        &["--instance", "0", "-j", "instances"],
+        None,
+        None,
+    );
+    assert!(
+        instances_zero_envless.success && instances_zero_envless.stderr.is_empty(),
+        "--instance 0 failed: stdout={:?} stderr={:?}",
+        instances_zero_envless.stdout,
+        instances_zero_envless.stderr
+    );
+    assert_eq!(
+        instances_zero_envless.stdout.trim_end(),
+        instances_reply.stdout.trim_end()
+    );
+    let instance_wrong = run_ctx_tool(
+        &ctx,
+        &hyprctl,
+        &["--instance", "wrong-instance", "-j", "instances"],
+        None,
+        None,
+    );
+    assert!(!instance_wrong.success && instance_wrong.stdout.is_empty());
+    assert!(instance_wrong.stderr.contains("instance_mismatch"));
+    assert!(instance_wrong.stderr.len() <= 300);
+    let plugin_reply = run_ctx_tool(&ctx, &hyprctl, &["plugin", "list", "-j"], None, None);
+    assert!(
+        plugin_reply.success && plugin_reply.stderr.is_empty() && plugin_reply.stdout == "[]\n",
+        "hyprctl plugin list: stdout={:?} stderr={:?}",
+        plugin_reply.stdout,
+        plugin_reply.stderr
+    );
+    let jq_plugin = run_ctx_tool(
+        &ctx,
+        Path::new("/usr/sbin/jq"),
+        &["-e", "any(.[]?; .name == \"hyprbars\")"],
+        Some(plugin_reply.stdout.as_bytes()),
+        None,
+    );
+    assert!(!jq_plugin.success && jq_plugin.stderr.is_empty());
+    assert_eq!(jq_plugin.stdout.trim(), "false");
+    for (name, expected) in [
+        (
+            "misc:disable_autoreload",
+            "{\"option\":\"misc:disable_autoreload\",\"int\":0,\"bool\":false}",
+        ),
+        (
+            "debug:suppress_errors",
+            "{\"option\":\"debug:suppress_errors\",\"int\":0,\"bool\":false}",
+        ),
+        (
+            "decoration:blur:enabled",
+            "{\"option\":\"decoration:blur:enabled\",\"int\":0,\"bool\":false}",
+        ),
+        (
+            "decoration:shadow:enabled",
+            "{\"option\":\"decoration:shadow:enabled\",\"int\":0,\"bool\":false}",
+        ),
+    ] {
+        let option_reply = run_ctx_tool(&ctx, &hyprctl, &["-j", "getoption", name], None, None);
+        assert!(
+            option_reply.success && option_reply.stderr.is_empty(),
+            "hyprctl getoption {name}: stdout={:?} stderr={:?}",
+            option_reply.stdout,
+            option_reply.stderr
+        );
+        assert_eq!(option_reply.stdout.trim_end(), expected);
+    }
+    let instance_option = run_ctx_tool(
+        &ctx,
+        &hyprctl,
+        &[
+            "--instance",
+            HYPR_SIGNATURE,
+            "-j",
+            "getoption",
+            "misc.disable_autoreload",
+        ],
+        None,
+        None,
+    );
+    assert!(
+        instance_option.success && instance_option.stderr.is_empty(),
+        "--instance getoption failed: stdout={:?} stderr={:?}",
+        instance_option.stdout,
+        instance_option.stderr
+    );
+    assert_eq!(
+        instance_option.stdout.trim_end(),
+        "{\"option\":\"misc:disable_autoreload\",\"int\":0,\"bool\":false}"
+    );
     shell.assert_alive("hyprctl read queries");
     assert!(
         hypr_adapter.alive(),
         "hypr adapter alive after read queries"
     );
     lines.push(format!(
-        "scenario=hyprctl_read_queries result=PASS claim=pikes_only shim=private_path_hyprctl queries=activewindow,activeworkspace,cursorpos,cursorpos_-j activewindow_address_match=true workspace=1 tiledLayout=dwindle cursorpos_plain=(42,84) cursorpos_json_match=true adapter_match=true stock_script_actions=not_claimed ms={}",
+        "scenario=hyprctl_read_queries result=PASS claim=pikes_only shim=private_path_hyprctl queries=activewindow,activeworkspace,cursorpos,cursorpos_-j,layers,instances,plugin_list,getoption_extended activewindow_address_match=true workspace=1 tiledLayout=dwindle cursorpos_plain=(42,84) cursorpos_json_match=true layers_entries={} layers_bar_dock=true layers_jq_consumer=true instances_pid_socket_time=true instances_envless=true instance_zero=true instance_wrong_bounded=true plugin_empty=true plugin_jq_consumer=false options_bool_false=true instance_option_match=true adapter_match=true stock_script_actions=not_claimed ms={}",
+        layer_entries.len(),
         t_queries.elapsed().as_millis()
     ));
+    lines.push(
+        "scenario=reload_guard_script_side_effects result=SKIP reason=pinned omarchy-hyprland-reload-guard writes state under /run and invokes eval/reload outside the closed shim subset; its exact misc.disable_autoreload/debug.suppress_errors/instances query forms are proven through the real shim claim=pikes_only".to_string(),
+    );
+    lines.push(
+        "scenario=restart_theme_script_side_effects result=SKIP reason=pinned omarchy-restart-hyprctl/omarchy-restart-shell/omarchy-theme-set-herdr-machines mutate or restart a live session and their scripted side effects are not run; their instances/--instance query field usage is proven through the real shim claim=pikes_only".to_string(),
+    );
 
     // --- D5b: pinned Omarchy window scripts end-to-end (D194) ---
     let t_scripts = Instant::now();

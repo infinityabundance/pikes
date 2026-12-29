@@ -14988,3 +14988,71 @@ no host devices, no Python). Artifacts are fresh under `lab/artifacts/`.
   commands/eval in the authority, multi-output, physical GPU/DRM/seat/login,
   differential Hyprland reference and full certification remain unverified;
   no diagnose schema change (`field_count=76`).
+
+## D202 — closed hyprctl layers/instances/plugin-list/extended-options evidence
+
+- **Pinned evidence and implementation.** Pinned Omarchy consumers verified
+  in the locked fixture: `omarchy-hyprland-workspace-layout-toggle:102-103`
+  (`plugin list -j` + `jq -e 'any(.[]?; .name == "hyprbars")'`),
+  `omarchy-debug-idle:42-50` (`layers -j`, namespace/pid/x/y/w/h),
+  `omarchy-restart-hyprctl:30-31,45`, `omarchy-restart-shell:36-37`,
+  `omarchy-theme-set-herdr-machines:62` (`instances -j`: instance/pid/
+  wl_socket/time + `max_by(.time)`), and
+  `omarchy-hyprland-reload-guard:22-37,85-86` (`--instance <sig> -j
+  getoption` dotted `misc.disable_autoreload`/`debug.suppress_errors` +
+  `instances` pid). Implemented additive `omarchy-state` v=1
+  `pid`/`wl_socket`/`session_time` and bounded 10-field `layer=` lines
+  (sorted authority order, mapped+onscreen truth), strict shared state
+  parser layer validation, nested
+  `{"HEADLESS-1":{"levels":{"0".."3":[...]}}}` `j/layers` with
+  `pid:0` honest unknown and synthetic deterministic address, single truthful
+  `j/instances` entry, local `plugin list -j` -> `[]`, `--instance` bounded
+  match/discovery/`0` semantics with fail-closed wrong/missing/malformed
+  rejection, and four extended closed getoption booleans (plus pinned dot
+  aliases) all false. No new crate/protocol version/diagnose schema change
+  (`field_count=76`).
+- **Validation (sequential inside 16 GiB lab, all `oom_kill=0`).**
+  `doctor-1798583242` PASS `memory.max=17179869184`, swap 0, 2 CPUs, 256
+  PIDs; `fmt-fix-1798583670`/`-1798583726` PASS; `clippy-1798583679`/
+  `-1798583732` PASS; unit `pikes-compat-hypr` 27/0 and
+  `hypr_ipc_adapter` 10/0 (new real-layer-client + authority/instances/
+  plugin/options/instance test); `omarchy_commands` 6/0;
+  `lua-adapter-court-1798583877` PASS 2/0; `usability-court-1798583989`/
+  `-1798584002` PASS; `working-day-court-1798583736`/`-1798584015` PASS
+  **27 PASS / 12 SKIP / 6 BLOCKED / 0 FAIL across 45** (peaks
+  638,971,904 / 347,357,184 B; `hyprctl_read_queries` proves real
+  `layers_entries=5`, `layers_bar_dock=true`, `layers_jq_consumer=true`,
+  `instances_pid_socket_time=true`, `instances_envless=true`,
+  `instance_zero=true`, `instance_wrong_bounded=true`, `plugin_empty=true`,
+  `plugin_jq_consumer=false`, `options_bool_false=true`,
+  `instance_option_match=true`; honest SKIPs for reload-guard and restart/
+  theme script side effects); `omarchy-court-1798583889` 9/0;
+  `lock-court-1798583976` 4/0; `wm-court-1798583981` 2/0;
+  `capture-court-1798583985` 1/0; `test-1798584044` PASS **667 passed / 0
+  failed / 51 ignored** (peak 2,595,078,144 B); `budget-1798583859` PASS
+  (authority 46,171/47,050 SLOC in 49 files; `session/mod.rs` raw
+  6,788/6,920; renderer 2,032/2,075; nested 1,268/1,300; adapter Rust
+  8,476/8,650; Lua shim 1,797/1,835; client presentation 3,165/3,300;
+  deployment 61,112/62,000; stripped authority 4,386,520/4,470,000 B;
+  unstripped authority 37,376,408/38,100,000 B; deployment stripped
+  5,922,776/6,010,000 B; Lua adapter 4,474,296/4,510,000 B unstripped and
+  947,840/1,048,576 B stripped; Hyprland adapter 2,279,192/2,330,000 B
+  unstripped and 588,416/600,000 B stripped; ready RSS 4,976/6,144 KiB,
+  idle CPU 0 ns/0 ctx; informational pre-existing
+  `split_cpu_budget_5pct=FAIL` 20.8% unchanged) and `footprint-1798583874`
+  `budget_verdict=yes` (peak 88,621,056 B; baseline RSS 4,948/6,144 KiB;
+  deps 64/70/125; `prod_diagnose_bytes=1815`, schema `field_count=76`).
+  Documented deliberate measured revisions in `lab/budgets.env`:
+  `ADAPTER_RUST_SLOC_BUDGET` 8,350 -> 8,650, Hyprland adapter binary
+  unstripped 2,230,000 -> 2,330,000 B and stripped 580,000 -> 600,000 B;
+  all other ceilings unchanged/passing.
+- **Explicit SKIP / non-claims.** Destructive pinned
+  `omarchy-hyprland-reload-guard` state/eval/reload and reboot/restart/theme
+  scripts are not executed (`reload_guard_script_side_effects` and
+  `restart_theme_script_side_effects` SKIP; only their bounded query forms
+  are proven directly through the real shim); no Hyprland C++ plugin ABI or
+  loading; layer `pid:0` is honest unknown (no client pid tracking); no
+  multi-instance impersonation; no physical GPU/DRM/seat/login,
+  multi-output, arbitrary Lua/commands/eval in the authority, general
+  `hyprctl` parity or differential/full certification; no diagnose schema
+  change (`field_count=76`).

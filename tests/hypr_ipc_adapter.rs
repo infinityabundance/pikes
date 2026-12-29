@@ -17,7 +17,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use common::{parse_wm_layout, wait_until, LockFixtureClient, SessionProc, WmFixtureClient};
+use common::{
+    parse_wm_layout, wait_until, FixtureLayer, LayerFixtureClient, LockFixtureClient, SessionProc,
+    WmFixtureClient,
+};
+use pikes::core::control::JsonValue;
 
 const T: Duration = Duration::from_secs(10);
 const COL_A: [u8; 4] = [0x10, 0x20, 0x30, 0xFF];
@@ -1885,11 +1889,39 @@ fn hyprctl_shim_serves_closed_subset_and_forwards_adapter_requests() {
             ["-j", "getoption", "input:kb_variant"],
             "{\"option\":\"input:kb_variant\",\"int\":0,\"str\":\"\"}",
         ),
+        (
+            ["-j", "getoption", "misc:disable_autoreload"],
+            "{\"option\":\"misc:disable_autoreload\",\"int\":0,\"bool\":false}",
+        ),
+        (
+            ["-j", "getoption", "misc.disable_autoreload"],
+            "{\"option\":\"misc:disable_autoreload\",\"int\":0,\"bool\":false}",
+        ),
+        (
+            ["-j", "getoption", "debug.suppress_errors"],
+            "{\"option\":\"debug:suppress_errors\",\"int\":0,\"bool\":false}",
+        ),
+        (
+            ["-j", "getoption", "decoration:blur:enabled"],
+            "{\"option\":\"decoration:blur:enabled\",\"int\":0,\"bool\":false}",
+        ),
+        (
+            ["-j", "getoption", "decoration:shadow:enabled"],
+            "{\"option\":\"decoration:shadow:enabled\",\"int\":0,\"bool\":false}",
+        ),
     ] {
         let (ok, stdout, stderr) = run_shim(&link, &work, &args, None, None);
         assert!(ok, "getoption {args:?} failed: {stderr}");
         assert!(stderr.is_empty());
         assert_eq!(stdout.trim_end(), expected);
+    }
+
+    // Truthful no-Hyprland-plugin-ABI response, flag before or after.
+    for args in [["plugin", "list", "-j"], ["-j", "plugin", "list"]] {
+        let (ok, stdout, stderr) = run_shim(&link, &work, &args, None, None);
+        assert!(ok, "plugin list failed: {stderr}");
+        assert!(stderr.is_empty());
+        assert_eq!(stdout, "[]\n");
     }
 
     // Synthetic single fixed US keyboard seat (stub-backed, no physical claim).
@@ -1984,6 +2016,8 @@ fn hyprctl_shim_serves_closed_subset_and_forwards_adapter_requests() {
         (["activewindow", "-j"], "j/activewindow"),
         (["-j", "activeworkspace"], "j/activeworkspace"),
         (["activeworkspace", "-j"], "j/activeworkspace"),
+        (["-j", "layers"], "j/layers"),
+        (["-j", "instances"], "j/instances"),
         (["-j", "cursorpos"], "j/cursorpos"),
         (["cursorpos", "-j"], "j/cursorpos"),
     ] {
@@ -2049,7 +2083,17 @@ fn hyprctl_shim_serves_closed_subset_and_forwards_adapter_requests() {
         (vec!["-j", "activewindow", "extra"], "activewindow extra"),
         (vec!["cursorpos", "extra"], "cursorpos extra"),
         (vec!["-j", "cursorpos", "-j"], "duplicate json cursorpos"),
-        (vec!["-j", "layers"], "layers"),
+        (vec!["-j", "plugin"], "plugin missing list"),
+        (vec!["plugin", "list"], "plain plugin list"),
+        (
+            vec!["--instance", "other", "-j", "layers"],
+            "instance mismatch",
+        ),
+        (
+            vec!["--instance", "../bad", "-j", "layers"],
+            "invalid instance",
+        ),
+        (vec!["--instance"], "missing instance"),
         (vec!["-j", "monitors", "all"], "monitors all"),
         (vec!["-j", "getoption", "general:gaps_in"], "unknown option"),
         (
@@ -2911,4 +2955,272 @@ fn hyprctl_getprop_and_set_prop_opaque_follow_authority_state() {
     assert!(sess
         .ctl("omarchy-state")
         .contains(&format!("window_opacity={key},985,960,0")));
+}
+
+#[test]
+fn hyprctl_layers_instances_plugin_options_and_instance_match_authority() {
+    let sess = SessionProc::launch_wm(1000, 3000, None);
+    sess.wait_epoch_running(1, T);
+    let xdg = create_private_xdg(&sess);
+    let signature = format!("hypr-d202-{}", std::process::id());
+    let adapter = AdapterProc::spawn(&sess, &xdg, &signature);
+    let link = create_hyprctl_symlink(&xdg);
+    let work = create_shim_workdir(&xdg);
+
+    let state = sess.ctl("omarchy-state");
+    let wl_socket = sess
+        .socket_path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .expect("wayland socket name")
+        .to_string();
+    assert!(
+        state.contains(&format!("pid={}\n", sess.pid)),
+        "state missing authority pid: {state}"
+    );
+    assert!(state.contains(&format!("wl_socket={wl_socket}\n")));
+    let session_time = state
+        .lines()
+        .find_map(|line| line.strip_prefix("session_time="))
+        .and_then(|value| value.parse::<u64>().ok())
+        .expect("session_time line");
+    assert!(session_time > 0);
+
+    // Real layer-shell client with a predictable namespace, geometry and layer.
+    let mut layer = LayerFixtureClient::connect(
+        &sess.socket_path,
+        FixtureLayer::Overlay,
+        "org.omarchy.screensaver",
+        false,
+    )
+    .expect("connect real layer client");
+    layer.set_anchor(1 | 4);
+    layer.set_size(100, 40);
+    layer.set_exclusive_zone(0);
+    layer.set_keyboard_interactivity(0);
+    let configure = layer.handshake(T).expect("layer handshake");
+    assert_eq!((configure.width, configure.height), (100, 40));
+    layer
+        .commit_solid([0x20, 0x30, 0x40, 0xFF], 100, 40, T)
+        .expect("layer solid frame");
+    wait_until(
+        || {
+            let layers = adapter.request("j/layers", false);
+            layers.contains("\"namespace\":\"org.omarchy.screensaver\"")
+                && layers.contains("\"x\":0,\"y\":0,\"w\":100,\"h\":40")
+        },
+        T,
+        "adapter sees real layer geometry",
+    )
+    .expect("adapter sees real layer");
+    let state = sess.ctl("omarchy-state");
+    let ns_hex = "org.omarchy.screensaver"
+        .bytes()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
+    assert!(
+        state
+            .lines()
+            .any(|line| line.starts_with("layer=") && line.contains(&ns_hex)),
+        "state missing layer line: {state}"
+    );
+
+    let layers_raw = adapter.request("j/layers", false);
+    let layers =
+        pikes::core::control::parse_json(&layers_raw, 64 * 1024).expect("parse layers JSON");
+    let levels = layers
+        .field("HEADLESS-1")
+        .and_then(|monitor| monitor.field("levels"))
+        .and_then(|levels| levels.field("3"))
+        .and_then(JsonValue::as_array)
+        .expect("overlay level array");
+    assert_eq!(levels.len(), 1);
+    let entry = &levels[0];
+    assert_eq!(
+        entry.field("namespace").and_then(JsonValue::as_str),
+        Some("org.omarchy.screensaver")
+    );
+    assert_eq!(entry.field("pid").and_then(JsonValue::as_u64), Some(0));
+    assert_eq!(entry.field("x").and_then(JsonValue::as_i64), Some(0));
+    assert_eq!(entry.field("y").and_then(JsonValue::as_i64), Some(0));
+    assert_eq!(entry.field("w").and_then(JsonValue::as_u64), Some(100));
+    assert_eq!(entry.field("h").and_then(JsonValue::as_u64), Some(40));
+    assert_eq!(entry.field("monitor").and_then(JsonValue::as_u64), Some(0));
+    assert_eq!(
+        entry.field("monitorName").and_then(JsonValue::as_str),
+        Some("HEADLESS-1")
+    );
+    assert_eq!(
+        entry.field("mapped").and_then(JsonValue::as_bool),
+        Some(true)
+    );
+    assert_eq!(
+        entry.field("onscreen").and_then(JsonValue::as_bool),
+        Some(true)
+    );
+
+    let (ok, stdout, stderr) = run_shim(
+        &link,
+        &work,
+        &["-j", "layers"],
+        Some(&xdg),
+        Some(&signature),
+    );
+    assert!(
+        ok && stderr.is_empty(),
+        "layers shim: {stdout:?} {stderr:?}"
+    );
+    assert_eq!(stdout.trim_end(), adapter.request("j/layers", false));
+
+    // Instances carries the live authority pid/socket and adapter signature.
+    let instances_raw = adapter.request("j/instances", false);
+    let instances =
+        pikes::core::control::parse_json(&instances_raw, 64 * 1024).expect("parse instances JSON");
+    let entries = instances.as_array().expect("instances array");
+    assert_eq!(entries.len(), 1);
+    assert_eq!(
+        entries[0].field("instance").and_then(JsonValue::as_str),
+        Some(signature.as_str())
+    );
+    assert_eq!(
+        entries[0].field("pid").and_then(JsonValue::as_u64),
+        Some(u64::from(sess.pid))
+    );
+    assert_eq!(
+        entries[0].field("wl_socket").and_then(JsonValue::as_str),
+        Some(wl_socket.as_str())
+    );
+    assert_eq!(
+        entries[0].field("time").and_then(JsonValue::as_u64),
+        Some(session_time)
+    );
+    let (ok, stdout, stderr) = run_shim(
+        &link,
+        &work,
+        &["-j", "instances"],
+        Some(&xdg),
+        Some(&signature),
+    );
+    assert!(
+        ok && stderr.is_empty(),
+        "instances shim: {stdout:?} {stderr:?}"
+    );
+    assert_eq!(stdout.trim_end(), instances_raw);
+    // Instances discovery works outside the session (no signature env) and
+    // --instance 0 selects the single live authority instance.
+    let (ok, stdout, stderr) = run_shim(&link, &work, &["-j", "instances"], Some(&xdg), None);
+    assert!(
+        ok && stderr.is_empty(),
+        "env-less instances: {stdout:?} {stderr:?}"
+    );
+    assert_eq!(stdout.trim_end(), instances_raw);
+    let (ok, stdout, stderr) = run_shim(
+        &link,
+        &work,
+        &["--instance", "0", "-j", "instances"],
+        Some(&xdg),
+        None,
+    );
+    assert!(ok && stderr.is_empty(), "instance 0: {stdout:?} {stderr:?}");
+    assert_eq!(stdout.trim_end(), instances_raw);
+    let (ok, stdout, stderr) = run_shim(
+        &link,
+        &work,
+        &[
+            "--instance",
+            signature.as_str(),
+            "-j",
+            "getoption",
+            "misc.disable_autoreload",
+        ],
+        Some(&xdg),
+        None,
+    );
+    assert!(
+        ok && stderr.is_empty(),
+        "matching instance option: {stdout:?} {stderr:?}"
+    );
+    assert_eq!(
+        stdout.trim_end(),
+        "{\"option\":\"misc:disable_autoreload\",\"int\":0,\"bool\":false}"
+    );
+    let stderr = assert_shim_rejected(
+        &link,
+        &work,
+        &["--instance", "other", "-j", "layers"],
+        Some(&xdg),
+        None,
+        "wrong instance",
+    );
+    assert!(stderr.contains("instance_mismatch"), "stderr={stderr:?}");
+
+    // Plugin list is truthful [] and rejects other plugin arguments.
+    let (ok, stdout, stderr) = run_shim(&link, &work, &["plugin", "list", "-j"], None, None);
+    assert!(ok && stderr.is_empty());
+    assert_eq!(stdout, "[]\n");
+    assert_shim_rejected(
+        &link,
+        &work,
+        &["-j", "plugin", "load", "x"],
+        None,
+        None,
+        "plugin load",
+    );
+
+    // Locked layer truth: mapped registry geometry remains but onscreen is false.
+    let mut lock = LockFixtureClient::connect(&sess.lock_socket_path, true).expect("lock client");
+    lock.lock_and_commit(LOCK_COL, 320, 240, T)
+        .expect("lock commit");
+    lock.wait_locked(T).expect("locked");
+    wait_until(
+        || {
+            adapter
+                .request("j/layers", false)
+                .contains("\"onscreen\":false")
+        },
+        T,
+        "adapter locked layer onscreen false",
+    )
+    .expect("locked layer truth");
+    let locked_layers = adapter.request("j/layers", false);
+    assert!(locked_layers.contains("\"mapped\":true,\"onscreen\":false"));
+    assert!(locked_layers.contains("\"w\":100,\"h\":40"));
+    lock.unlock_and_destroy().expect("unlock");
+    wait_until(
+        || {
+            sess.status().get("lock_phase").map(String::as_str) == Some("unlocked")
+                && adapter
+                    .request("j/layers", false)
+                    .contains("\"onscreen\":true")
+        },
+        T,
+        "unlocked layer onscreen true",
+    )
+    .expect("unlocked layer truth");
+
+    // Unmapped layer remains in authority registry state but is not listed.
+    layer.unmap().expect("unmap layer");
+    wait_until(
+        || {
+            !adapter
+                .request("j/layers", false)
+                .contains("org.omarchy.screensaver")
+        },
+        T,
+        "unmapped layer removed from j/layers",
+    )
+    .expect("unmapped layer hidden");
+    let state = sess.ctl("omarchy-state");
+    let line = state
+        .lines()
+        .find(|line| line.starts_with("layer=") && line.contains(&ns_hex))
+        .expect("unmapped layer state line");
+    let fields: Vec<&str> = line
+        .strip_prefix("layer=")
+        .expect("layer prefix")
+        .split(',')
+        .collect();
+    assert_eq!(fields.len(), 10, "layer line fields: {line}");
+    assert_eq!(fields[2], "3");
+    assert_eq!(&fields[3..9], ["0", "0", "0", "0", "0", "0"]);
 }

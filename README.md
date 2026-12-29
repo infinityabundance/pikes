@@ -32,7 +32,16 @@ composition (dim/border/ARGB/damage/recompose) surviving worker SIGKILL and
 lock/unlock, bounded tag-triggered rule re-evaluation, and closed `getprop`
 opacity / `set_prop opaque` + real pinned
 `omarchy-hyprland-window-transparency-toggle` proof; blur/glassy effects remain
-unrendered and explicitly SKIPped. D199 closes the pinned stock `omarchy-hyprland-window-pop` workflow:
+unrendered and explicitly SKIPped. D202 closes the next pinned `hyprctl`
+consumer set through the external shim: truthful `layers -j` (nested
+monitor/levels JSON from authority `LayerRegistry`, `pid:0` honest unknown,
+geometry/onscreen/order, locked/unmap truth), single truthful `instances -j`
+(authority pid/wl_socket/session time + adapter signature), `plugin list -j`
+`[]`, bounded `--instance <name>`/`0` current-instance matching, four extended
+boolean getoptions (truthful false), and additive bounded `omarchy-state`
+layer/pid/socket/time lines, proven with a real layer client, real
+unmodified-shell pinned-jq queries and strict malformed/wrong-instance
+rejections (reload/restart/theme side effects honestly SKIPped). D199 closes the pinned stock `omarchy-hyprland-window-pop` workflow:
 floating-only authority pin state (visible on every workspace above regular
 layers, undimmed over active specials, preserved across worker SIGKILL/lock),
 checked/clamped absolute floating resize/move/center, floating `alter_zorder
@@ -131,32 +140,31 @@ network isolation are unchanged.
 
 | Metric | Latest measured value | Source |
 |---|---|---|
-| Authority binary, stripped | **4,382,224 B** (~4.18 MiB), ceiling 4,470,000 B | D201 `budget-1798582927` / `footprint-1798582963` |
-| Authority binary, unstripped | **37,340,720 B**, ceiling 38,100,000 B | D201 same |
-| Complete stripped deployment | **5,883,680 B** (~5.61 MiB), ceiling 6,010,000 B | D201 same |
-| Authority ready RSS (no clients) | **4,968 KiB** (`budget`, 0.1 s settle); **5,060 KiB** (`footprint`, immediate `phase=running` baseline); ceiling 6,144 KiB | D201 `budget-1798582927` / `footprint-1798582963` |
-| Idle CPU / context switches | **0 ns / 0** over the idle window | D201 `budget-1798582927` |
-| Production authority size | **46,129 / 47,050 SLOC** in 49 files | D201 `budget-1798582927` |
-| Adapter / renderer / deployment SLOC | **8,181/8,350** adapter Rust, **2,032/2,075** renderer, **60,775/62,000** deployment; Lua shim **1,797/1,835** lines (documented measured authority/renderer/adapter/shim/deployment/binary revisions) | D201 `budget-1798582927` |
-| Dependencies | **64 normal / 70 all / 125 lock** unique packages | D201 `footprint-1798582963` |
-| Default test suite | **665 passed / 0 failed / 51 ignored** (peak 441,483,264 B, oom 0) | D201 `test-1798582877` |
-| Scripted working-day court | **PASS 27/10/6/0** (27 PASS, 10 SKIP, 6 BLOCKED across 43 scenarios, two deterministic runs; peaks 355,524,608 B / 350,371,840 B, oom 0) | D201 `working-day-court-1798582997` / `-1798583024` |
+| Authority binary, stripped | **4,386,520 B** (~4.18 MiB), ceiling 4,470,000 B | D202 `budget-1798583859` / `footprint-1798583874` |
+| Authority binary, unstripped | **37,376,408 B**, ceiling 38,100,000 B | D202 same |
+| Complete stripped deployment | **5,922,776 B** (~5.65 MiB), ceiling 6,010,000 B | D202 same |
+| Authority ready RSS (no clients) | **4,976 KiB** (`budget`, 0.1 s settle); **4,948 KiB** (`footprint`, immediate `phase=running` baseline); ceiling 6,144 KiB | D202 `budget-1798583859` / `footprint-1798583874` |
+| Idle CPU / context switches | **0 ns / 0** over the idle window | D202 `budget-1798583859` |
+| Production authority size | **46,171 / 47,050 SLOC** in 49 files | D202 `budget-1798583859` |
+| Adapter / renderer / deployment SLOC | **8,476/8,650** adapter Rust, **2,032/2,075** renderer, **61,112/62,000** deployment; Lua shim **1,797/1,835** lines (documented measured adapter-Rust/Hyprland-adapter-binary revisions) | D202 `budget-1798583859` |
+| Dependencies | **64 normal / 70 all / 125 lock** unique packages | D202 `footprint-1798583874` |
+| Default test suite | **667 passed / 0 failed / 51 ignored** (peak 2,595,078,144 B, oom 0) | D202 `test-1798584044` |
+| Scripted working-day court | **PASS 27/12/6/0** (27 PASS, 12 SKIP, 6 BLOCKED across 45 scenarios, two deterministic runs; peaks 638,971,904 B / 347,357,184 B, oom 0) | D202 `working-day-court-1798583736` / `-1798584015` |
 | Extended 100,000-recovery campaign | **100,000 / 100,000**, zero forbidden frames/reconnects/stale accepts (4 × 25,000 shards) | D163 `primitives-campaign-1798512787`, `1798513146`, `1798513507`, `1798513865` |
-| Real unmodified Omarchy shell court | **PASS 9/0** (real shell + IPC/workspace/special/focus-grab/global-shortcut/toplevel-manager/clipboard; peak 390,995,968 B) | D201 `omarchy-court-1798582614` |
+| Real unmodified Omarchy shell court | **PASS 9/0** (real shell + IPC/workspace/special/focus-grab/global-shortcut/toplevel-manager/clipboard; peak 378,638,336 B) | D202 `omarchy-court-1798583889` |
 | Real Chromium court | **PASS 1/0**, Chromium 159 matrix **10/10** (optional browser layer; not built in primary image) | D159 `browser-court-1798510875` |
 | Real GTK3/Qt6 court | **PASS 2/0**, GTK3/Qt6 matrix **10/10** + layer-bar (historical) | D159 `real-apps-court-1798510866` |
 | Seeded faults court | **PASS**, 101 recoveries each for `copy` and `arena` (1.79 s) | D160 `faults-1798511259` |
-| Lab environment check | **PASS** (`memory.max=17179869184`, swap 0) | D201 `doctor-1798582048` |
+| Lab environment check | **PASS** (`memory.max=17179869184`, swap 0) | D202 `doctor-1798583242` |
 
 The two RSS figures are independent no-client ready-state samples under the
 same 6,144 KiB ceiling: `budget` waits 0.1 s after `phase=running` before
 reading `/proc/<pid>/status`, while `footprint` reads immediately after
 `phase=running`; the difference is measurement timing/variance, not a
-regression or a second baseline. D201 changed production authority,
-renderer and adapter code (per-window opacity/opaque rules, renderer alpha
-composition, IPC v9, tag-triggered bounded rule re-evaluation and closed
-`getprop`/`set_prop opaque`) and the table cites its fresh
-budget/footprint, working-day, omarchy-court and test artifacts; the
+regression or a second baseline. D202 changed authority state formatting
+and adapter/shim query/option/instance handling (no renderer/lock/input
+change) and the table cites its fresh budget/footprint, working-day,
+omarchy-court and test artifacts; the
 100,000-recovery campaign, real-apps and browser courts are cited from
 D163/D160/D159 because these increments did not alter the campaign schedule,
 browser layer or toolkit fixture paths. QEMU TCG guest DRM/seat experiments remain synthetic guest
@@ -176,8 +184,8 @@ run or test Pikes on the host or on a live desktop session.
   added swap / 2 CPUs / 256 PIDs limits (reduced automatically if needed to
   preserve host reserve). See `AGENTS.md` for the full lab safety contract.
 - **First check (always first):** `./lab/run doctor` verifies Docker, cgroup
-  limits, host reserve, image pin and isolation. Fresh D201 result:
-  **PASS** (`doctor-1798582048`, `memory.max=17179869184`).
+  limits, host reserve, image pin and isolation. Fresh D202 result:
+  **PASS** (`doctor-1798583242`, `memory.max=17179869184`).
 - **Build and default tests:**
 
   ```sh
@@ -199,16 +207,16 @@ run or test Pikes on the host or on a live desktop session.
   ./lab/run browser-court        # optional cached Chromium browser layer
   ./lab/run omarchy-court
   ./lab/run usability-court
-  ./lab/run working-day-court    # scripted real-consumer working day (D192-D201)
+  ./lab/run working-day-court    # scripted real-consumer working day (D192-D202)
   ```
 
   `browser-court` skips cleanly when the optional pinned browser layer has not
-  been built; no network phase is run unless explicitly authorized. Fresh D201
+  been built; no network phase is run unless explicitly authorized. Fresh D202
   `./lab/run omarchy-court` result: **PASS 9/0**
-  (`omarchy-court-1798582614`, peak 390,995,968 B). `./lab/run working-day-court`
-  (`D192-D201`) runs the scripted real-consumer working day offline, writes and
+  (`omarchy-court-1798583889`, peak 378,638,336 B). `./lab/run working-day-court`
+  (`D192-D202`) runs the scripted real-consumer working day offline, writes and
   prints `working-day-court-summary.txt` under `lab/artifacts/<run>/`, and
-  reports **PASS 27 / SKIP 10 / BLOCKED 6 / FAIL 0** across 43 scenarios: real
+  reports **PASS 27 / SKIP 12 / BLOCKED 6 / FAIL 0** across 45 scenarios: real
   foot/GTK3/Qt6 editing and terminal keys, DE/FR layouts, agent text input,
   universal clipboard (pinned SUPER+A/C/V/X callbacks with real GTK3/foot and
   `wl-clipboard`), real pinned `omarchy-clipboard-paste-text --universal`
@@ -226,7 +234,11 @@ run or test Pikes on the host or on a live desktop session.
   `omarchy-hyprland-window-transparency-toggle` with per-window opacity/opaque
   rules, exact active/inactive/opaque/dim/group/pin pixels, tag re-evaluation,
   worker-SIGKILL and lock/unlock exact frames (`window_transparency_toggle`
-  PASS; `window_blur`/`window_glassy_toggle` SKIP), renderer-worker SIGKILL recovery, lock input isolation,
+  PASS; `window_blur`/`window_glassy_toggle` SKIP), D202 closed `hyprctl`
+  `layers -j`/`instances -j`/`plugin list -j`/`--instance`/four boolean
+  getoptions with real 5-layer pinned-jq and instances/plugin/options/instance
+  evidence (`hyprctl_read_queries` extended; reload-guard/restart-theme side
+  effects honest SKIP), renderer-worker SIGKILL recovery, lock input isolation,
   unmodified pinned Quickshell shell baseline/events/global-shortcut menu/
   stock clipboard history, closed `hyprctl` reads and real Lua adapter
   reload. SKIP/BLOCKED lines honestly record absent capabilities (browser
@@ -240,7 +252,37 @@ run or test Pikes on the host or on a live desktop session.
   effect, `workspace_modes_callbacks` runtime-rule dependent workspace modes,
   multi-output/monitor/layer/startup events and runtime `hl.config`/
   `hl.exec_cmd`/`hl.animation` effects — no parity is claimed). See
-  `docs/evidence.md` D201 and `docs/contracts.md` §102.
+  `docs/evidence.md` D202 and `docs/contracts.md` §103.
+
+- **D202 closed hyprctl layers/instances/plugin-list/extended-options (fresh
+  lab evidence):** pinned `omarchy-hyprland-workspace-layout-toggle:102-103`
+  (`plugin list -j` + `jq -e 'any(.[]?; .name == "hyprbars")'`),
+  `omarchy-debug-idle:42-50` (`layers -j` namespace/pid/x/y/w/h),
+  `omarchy-restart-hyprctl`/`omarchy-restart-shell`/`omarchy-theme-set-herdr-
+  machines` (`instances -j` instance/pid/wl_socket/time + `--instance`), and
+  `omarchy-hyprland-reload-guard` / `omarchy-hyprland-software-rendering`
+  boolean getoptions + dotted aliases now have closed truthful support:
+  additive `omarchy-state` `pid`/`wl_socket`/`session_time`/10-field
+  `layer=` lines (strict shared parser, bounded 32 surfaces, 16 KiB cap
+  unchanged), nested monitor/levels `j/layers` from authority `LayerRegistry`
+  (mapped only, `pid:0` honest unknown, synthetic deterministic address,
+  geometry/onscreen/order, locked onscreen false/unmap filtered), single
+  truthful `j/instances` entry, local `plugin list -j` `[]`, bounded
+  `--instance <name>`/`0` current-instance matching with fail-closed mismatch/
+  malformed/unavailable, and four closed false boolean getoptions. Fresh
+  evidence: `working-day-court-1798583736`/`-1798584015` **27 PASS / 12 SKIP /
+  6 BLOCKED / 0 FAIL across 45** with real 5-layer JSON + pinned jq shape,
+  instances pid/socket/time/env-less/`--instance 0`/wrong reject, plugin `[]`
+  + pinned jq false, options false, matching `--instance` getoption and honest
+  reload-guard/restart-theme SKIPs; `hypr_ipc_adapter` 10/0 real layer-client +
+  authority/state test; `test-1798584044` 667/0/51; `budget-1798583859` PASS
+  (authority 46,171/47,050; adapter Rust 8,476/8,650; deployment 61,112/62,000;
+  Hyprland adapter 2,279,192/2,330,000 B unstripped and 588,416/600,000 B
+  stripped; documented measured revisions) and `footprint-1798583874`
+  `budget_verdict=yes`, all `oom_kill=0`. Non-claims: no Hyprland plugin ABI/
+  loading, no client layer pids, no destructive script side effects, no
+  multi-instance scope, no physical/differential/full certification. See
+  `docs/evidence.md` D202 and `docs/contracts.md` §103.
 
 - **D198 bounded window grouping (fresh lab evidence):** pinned stock group
   binds (`tiling.lua:88-106`: `group.toggle` 1, `window.move`
@@ -447,7 +489,7 @@ and `./lab/run help`.
 ## Documentation
 
 - `TODO.md` — concise remaining programme (P0/P1/P2) linked to the
-  Compatibility Atlas, contracts and gates (post-D201).
+  Compatibility Atlas, contracts and gates (post-D202).
 - `docs/Compatibility Atlas/Pikes-D186-Omarchy-Compatibility-Atlas.md` —
   source-derived Omarchy consumer matrix and phased roadmap.
 - `docs/positioning.md` — positioning, Arcan prior art, layer ownership and

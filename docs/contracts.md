@@ -12535,3 +12535,90 @@ accelerated paths.
   in the authority, multi-output, physical GPU/DRM/seat/login,
   differential/physical/full certification remain unverified; no diagnose
   schema change (`field_count=76`).
+
+## 103. Closed `hyprctl` layers, instances, plugin list and extended options (D202)
+
+- **Pinned consumer closure.** The locked Omarchy fixture's observed uses
+  are served through the existing external `pikes-compat-hypr` / `hyprctl`
+  shim without a new crate, daemon, protocol version or diagnose schema
+  field (`field_count=76`):
+  `omarchy-hyprland-workspace-layout-toggle:102-103` (`plugin list -j` +
+  pinned `jq -e 'any(.[]?; .name == "hyprbars")'`),
+  `omarchy-debug-idle:42-50` (`layers -j` recursive
+  `.. | objects | select(.namespace? == "org.omarchy.screensaver")` and
+  `[.pid,.namespace,.x,.y,.w,.h]`),
+  `omarchy-restart-hyprctl:30-31,45` (`-j instances` `.pid`/`.instance`,
+  `--instance <sig>` and `--instance 0`),
+  `omarchy-restart-shell:36-37` (`instances -j` `.instance`/`.wl_socket`),
+  `omarchy-theme-set-herdr-machines:62` (`max_by(.time)` +
+  `.instance`/`.wl_socket`), and
+  `omarchy-hyprland-reload-guard:22-37,85-86` (`--instance <sig> -j
+  getoption` with exact dotted `misc.disable_autoreload`/
+  `debug.suppress_errors`, plus `-j instances` `.instance`/`.pid`);
+  `omarchy-hyprland-software-rendering:50` reads boolean
+  `animations:enabled`/`decoration:blur:enabled`/`decoration:shadow:enabled`.
+- **Authority state (additive, v=1, 16 KiB cap unchanged).**
+  `src/session/mod.rs`/`status.rs` emit `pid=<authority pid>`,
+  `wl_socket=<socket name>`, `session_time=<unix epoch seconds at session
+  start>` and bounded `layer=<conn>:<surface>,<namespace_hex>,<layer>,<x>,
+  <y>,<w>,<h>,<mapped>,<onscreen>,<order>` lines sorted by registry
+  insertion order (at most 32 tracked layer surfaces; namespace <=64 bytes
+  hex; geometry from `compute_geometry`; `onscreen = mapped &&
+  core.visible.contains(key)`, so lock-hidden layers remain mapped with
+  onscreen `0`). The shared `src/compat_adapter/state.rs` parser requires
+  the new scalars, parses layer lines with strict field count/range/order,
+  rejects duplicate keys/onscreen-without-mapped/too many entries/malformed
+  or oversized values, and preserves existing window/opacity/special
+  parsing/diff behavior; native `src/omarchy.rs` remains forward-compatible
+  by ignoring bounded unknown keys.
+- **Closed adapter/shim responses.** `.socket.sock` `j/layers` returns
+  `{"HEADLESS-1":{"levels":{"0":[...],"1":[...],"2":[...],"3":[...]}}}`
+  listing only mapped surfaces in authority order with
+  `address` (deterministic synthetic `0x` id from connection/surface key),
+  `namespace`, `pid:0` (authority does not track client pids; explicit
+  honest unknown), `x`, `y`, `w`, `h`, `monitor:0`,
+  `monitorName:"HEADLESS-1"`, `mapped:true`, `onscreen` and `order`.
+  `j/instances` returns the single truthful entry
+  `[{"instance":"<adapter --signature>","pid":<authority pid>,
+  "wl_socket":"<authority socket>","time":<session time>}]`; no second
+  process/session is fabricated. `hyprctl plugin list -j` is a closed local
+  `[]` (no Hyprland C++ plugin ABI); plain `plugin list` and other plugin
+  actions are rejected. Closed getoption additions
+  `misc:disable_autoreload`, `debug:suppress_errors`,
+  `decoration:blur:enabled`, `decoration:shadow:enabled` (plus pinned dot
+  aliases for the first two) truthfully return
+  `{"option":"<canonical>","int":0,"bool":false}`; existing six options
+  and rejection of all other names remain unchanged.
+- **`--instance` and discovery bounds.** The shim accepts at most one
+  `--instance NAME` (1..=64 `[A-Za-z0-9._-]`, not `.`/`..`; missing/
+  duplicate/malformed/oversized rejected bounded, nonzero, empty stdout).
+  It resolves against the current live instance: env
+  `HYPRLAND_INSTANCE_SIGNATURE` when present (validated), otherwise a
+  bounded read of `$XDG_RUNTIME_DIR/hypr` (<=64 entries) requiring exactly
+  one regular directory with a non-symlink `.socket.sock`; `0` selects that
+  current single instance (pinned outside-session convention). Mismatch,
+  ambiguity, unavailable instance or socket fail closed (`instance_mismatch`
+  / `instance_unavailable` / `instance_ambiguous` / `socket_unavailable`).
+  No-flag behavior is unchanged except `-j instances` may use the same
+  single-instance discovery for outside-session pinned callers. All data
+  remain bounded ASCII/JSON-escaped; input dispatch/authority/lock paths are
+  untouched.
+- **Tests and evidence.** `src/compat_adapter/{hyprctl,hypr_ipc,state}.rs`
+  unit tests cover exact JSON shapes, empty/malformed/duplicate/overflow
+  state rejection, plugin/option parse/reject and `--instance`
+  accept/reject; `tests/hypr_ipc_adapter.rs` adds real SHM layer-client,
+  real authority pid/socket/time, lock onscreen false/unlock true, unmap
+  filtering, env-less discovery, `--instance 0`/matching/wrong cases, plugin
+  `[]` and extended options; `tests/omarchy_commands.rs` checks new state
+  fields; real pinned shell `working-day-court-1798583736`/`-1798584015`
+  PASS 27/12/6/0 across 45 (`hyprctl_read_queries` proves real 5-layer JSON
+  with pinned `jq` screensaver query, `omarchy-bar`/`omarchy-dock`, instances
+  fields/env-less/`--instance 0`, plugin `[]` with pinned `jq` `hyprbars`
+  expression false, extended options, matching `--instance` getoption;
+  `reload_guard_script_side_effects` and `restart_theme_script_side_effects`
+  are honest SKIPs). Full `test-1798584044` 667/0/51; `budget-1798583859`
+  PASS; `footprint-1798583874` `budget_verdict=yes`; all `oom_kill=0`,
+  `memory.max=17179869184`. No destructive reload/restart/theme side
+  effects are claimed; no Hyprland plugin ABI, client layer pid tracking,
+  multi-instance scope, physical GPU/DRM/seat/login or differential/full
+  certification is claimed.

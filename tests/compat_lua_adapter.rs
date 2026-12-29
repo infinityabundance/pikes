@@ -4856,6 +4856,9 @@ fn test_snapshot(
     let total = windows.len() as u32;
     state::Snapshot {
         session_id: "s1".to_string(),
+        pid: 1000,
+        wl_socket: "wayland-0".to_string(),
+        session_time: 1_700_000_000,
         output_name: "HEADLESS-1".to_string(),
         output_width: 320,
         output_height: 240,
@@ -4870,6 +4873,7 @@ fn test_snapshot(
         pointer_y: 0,
         locked: false,
         usable_area: (0, 0, 320, 240),
+        layers: Vec::new(),
         windows,
         windows_total: total,
         truncated: false,

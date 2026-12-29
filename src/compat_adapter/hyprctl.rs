@@ -92,6 +92,10 @@ pub enum OptionName {
     InputKbLayout,
     InputKbVariant,
     GeneralLayout,
+    MiscDisableAutoreload,
+    DebugSuppressErrors,
+    DecorationBlurEnabled,
+    DecorationShadowEnabled,
 }
 
 impl OptionName {
@@ -103,6 +107,18 @@ impl OptionName {
             "input:kb_layout" => Some(OptionName::InputKbLayout),
             "input:kb_variant" => Some(OptionName::InputKbVariant),
             "general:layout" => Some(OptionName::GeneralLayout),
+            "misc:disable_autoreload" | "misc.disable_autoreload" => {
+                Some(OptionName::MiscDisableAutoreload)
+            }
+            "debug:suppress_errors" | "debug.suppress_errors" => {
+                Some(OptionName::DebugSuppressErrors)
+            }
+            "decoration:blur:enabled" | "decoration.blur.enabled" => {
+                Some(OptionName::DecorationBlurEnabled)
+            }
+            "decoration:shadow:enabled" | "decoration.shadow.enabled" => {
+                Some(OptionName::DecorationShadowEnabled)
+            }
             _ => None,
         }
     }
@@ -125,6 +141,18 @@ impl OptionName {
             OptionName::GeneralLayout => {
                 "{\"option\":\"general:layout\",\"int\":0,\"str\":\"dwindle\"}"
             }
+            OptionName::MiscDisableAutoreload => {
+                "{\"option\":\"misc:disable_autoreload\",\"int\":0,\"bool\":false}"
+            }
+            OptionName::DebugSuppressErrors => {
+                "{\"option\":\"debug:suppress_errors\",\"int\":0,\"bool\":false}"
+            }
+            OptionName::DecorationBlurEnabled => {
+                "{\"option\":\"decoration:blur:enabled\",\"int\":0,\"bool\":false}"
+            }
+            OptionName::DecorationShadowEnabled => {
+                "{\"option\":\"decoration:shadow:enabled\",\"int\":0,\"bool\":false}"
+            }
         }
     }
 }
@@ -137,6 +165,8 @@ pub enum Query {
     Clients,
     ActiveWindow,
     ActiveWorkspace,
+    Layers,
+    Instances,
 }
 
 impl Query {
@@ -148,6 +178,8 @@ impl Query {
             Query::Clients => "j/clients",
             Query::ActiveWindow => "j/activewindow",
             Query::ActiveWorkspace => "j/activeworkspace",
+            Query::Layers => "j/layers",
+            Query::Instances => "j/instances",
         }
     }
 }
@@ -199,6 +231,7 @@ pub enum Command {
     BatchDispatch(Vec<String>),
     GetProp { window: String, prop: PropName },
     Devices,
+    PluginList,
 }
 
 fn parse_batch(spec: &str) -> Result<Vec<OptionName>, ShmError> {
@@ -322,7 +355,8 @@ pub fn parse_args(args: &[String]) -> Result<Command, ShmError> {
         return Err(ShmError::Empty);
     };
     match command {
-        "monitors" | "clients" | "workspaces" | "status" | "activewindow" | "activeworkspace" => {
+        "monitors" | "clients" | "workspaces" | "status" | "activewindow" | "activeworkspace"
+        | "layers" | "instances" => {
             if !json {
                 return Err(ShmError::MissingJson);
             }
@@ -335,9 +369,20 @@ pub fn parse_args(args: &[String]) -> Result<Command, ShmError> {
                 "workspaces" => Query::Workspaces,
                 "activewindow" => Query::ActiveWindow,
                 "activeworkspace" => Query::ActiveWorkspace,
+                "layers" => Query::Layers,
+                "instances" => Query::Instances,
                 _ => Query::Status,
             };
             Ok(Command::Query(query))
+        }
+        "plugin" => {
+            if !json {
+                return Err(ShmError::MissingJson);
+            }
+            if words.len() != 2 || words[1] != "list" {
+                return Err(ShmError::Unsupported);
+            }
+            Ok(Command::PluginList)
         }
         "cursorpos" if words.len() == 1 => Ok(Command::CursorPos { json }),
         "cursorpos" => Err(ShmError::Usage),
@@ -409,6 +454,48 @@ pub fn parse_args(args: &[String]) -> Result<Command, ShmError> {
         }
         _ => Err(ShmError::Unsupported),
     }
+}
+
+fn valid_instance_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && name != "."
+        && name != ".."
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+}
+
+/// Parse one bounded `hyprctl` argv including the optional closed
+/// `--instance <name>` flag. Runtime matching against the live instance is
+/// enforced by the binary before any response is produced.
+pub fn parse_invocation(args: &[String]) -> Result<(Option<String>, Command), ShmError> {
+    if args.len() > MAX_ARGS {
+        return Err(ShmError::TooManyArgs);
+    }
+    let mut instance = None;
+    let mut rest = Vec::with_capacity(args.len());
+    let mut i = 0usize;
+    while i < args.len() {
+        if args[i] == "--instance" {
+            if instance.is_some() {
+                return Err(ShmError::InvalidFlag);
+            }
+            let Some(name) = args.get(i + 1) else {
+                return Err(ShmError::Usage);
+            };
+            if !valid_instance_name(name) {
+                return Err(ShmError::InvalidFlag);
+            }
+            instance = Some(name.clone());
+            i += 2;
+        } else {
+            rest.push(args[i].clone());
+            i += 1;
+        }
+    }
+    let command = parse_args(&rest)?;
+    Ok((instance, command))
 }
 
 /// Blank-line separated JSON chunks (`\n\n` between commands, no trailing
@@ -559,6 +646,50 @@ mod tests {
             Ok(Command::Query(Query::ActiveWorkspace))
         );
         assert_eq!(
+            parse_args(&args(&["-j", "layers"])),
+            Ok(Command::Query(Query::Layers))
+        );
+        assert_eq!(
+            parse_args(&args(&["instances", "-j"])),
+            Ok(Command::Query(Query::Instances))
+        );
+        assert_eq!(
+            parse_args(&args(&["plugin", "list", "-j"])),
+            Ok(Command::PluginList)
+        );
+        assert_eq!(
+            parse_invocation(&args(&["--instance", "sig_1", "-j", "layers"])),
+            Ok((Some("sig_1".to_string()), Command::Query(Query::Layers)))
+        );
+        assert_eq!(
+            parse_invocation(&args(&[
+                "-j",
+                "getoption",
+                "misc.disable_autoreload",
+                "--instance",
+                "0"
+            ])),
+            Ok((
+                Some("0".to_string()),
+                Command::GetOption(OptionName::MiscDisableAutoreload)
+            ))
+        );
+        for bad in [
+            vec!["--instance"],
+            vec!["--instance", "", "-j", "layers"],
+            vec!["--instance", "../bad", "-j", "layers"],
+            vec!["--instance", "a", "--instance", "b", "-j", "layers"],
+            vec!["--instance", "sig", "-j", "plugin"],
+            vec!["-j", "plugin"],
+            vec!["plugin", "list"],
+            vec!["-j", "plugin", "load", "x"],
+        ] {
+            assert!(
+                parse_invocation(&args(&bad)).is_err(),
+                "must reject {bad:?}"
+            );
+        }
+        assert_eq!(
             parse_args(&args(&["cursorpos"])),
             Ok(Command::CursorPos { json: false })
         );
@@ -606,6 +737,15 @@ mod tests {
             ("input:kb_layout", OptionName::InputKbLayout),
             ("input:kb_variant", OptionName::InputKbVariant),
             ("general:layout", OptionName::GeneralLayout),
+            ("misc:disable_autoreload", OptionName::MiscDisableAutoreload),
+            ("misc.disable_autoreload", OptionName::MiscDisableAutoreload),
+            ("debug:suppress_errors", OptionName::DebugSuppressErrors),
+            ("debug.suppress_errors", OptionName::DebugSuppressErrors),
+            ("decoration:blur:enabled", OptionName::DecorationBlurEnabled),
+            (
+                "decoration:shadow:enabled",
+                OptionName::DecorationShadowEnabled,
+            ),
         ] {
             assert_eq!(
                 parse_args(&args(&["-j", "getoption", name])),
@@ -711,8 +851,6 @@ mod tests {
             vec!["-j", "cursorpos", "extra"],
             vec!["cursorpos", "extra"],
             vec!["cursorpos", "-j", "-j"],
-            vec!["-j", "layers"],
-            vec!["-j", "instances"],
             vec!["-j", "monitors", "all"],
             vec!["-j", "getoption", "general:gaps_in"],
             vec!["-j", "getoption", "input:kb_options"],
@@ -874,6 +1012,24 @@ mod tests {
             OptionName::InputKbVariant.json(),
             "{\"option\":\"input:kb_variant\",\"int\":0,\"str\":\"\"}"
         );
+        assert_eq!(
+            OptionName::MiscDisableAutoreload.json(),
+            "{\"option\":\"misc:disable_autoreload\",\"int\":0,\"bool\":false}"
+        );
+        assert_eq!(
+            OptionName::DebugSuppressErrors.json(),
+            "{\"option\":\"debug:suppress_errors\",\"int\":0,\"bool\":false}"
+        );
+        assert_eq!(
+            OptionName::DecorationBlurEnabled.json(),
+            "{\"option\":\"decoration:blur:enabled\",\"int\":0,\"bool\":false}"
+        );
+        assert_eq!(
+            OptionName::DecorationShadowEnabled.json(),
+            "{\"option\":\"decoration:shadow:enabled\",\"int\":0,\"bool\":false}"
+        );
+        assert_eq!(Query::Layers.socket_request(), "j/layers");
+        assert_eq!(Query::Instances.socket_request(), "j/instances");
     }
 
     #[test]
