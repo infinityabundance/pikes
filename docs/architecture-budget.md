@@ -2605,3 +2605,40 @@ D56/D58/D59/D61/D62/D63/D64/D65/D66/D67/D68/D73/D82/D83/D84/D85/D86/D87/D88/D89/
   oom_kill=0; perf/interference gates `budget_verdict=PASS`. No ceiling
   revisions. See `docs/decisions.md` D181, `docs/evidence.md` D181 and
   `docs/contracts.md` §85.
+
+### D182 measured addition (behavior-preserving consolidation and micro-optimization)
+
+- **Scope:** no behavior/contract change. `src/session/status.rs` field
+  formatting/helpers, `src/session/control_plane.rs` shared labels,
+  `src/session/input_source.rs` borrowed status labels,
+  `src/session/foreign_toplevel.rs` shared window labels,
+  `src/session/adapter_ipc.rs` shared bindings mode label,
+  `src/session/mod.rs` -> `src/session/snapshot.rs` snapshot helper relocation
+  (mod.rs raw -103), `src/core/input.rs` allocation-free bounded reconcile,
+  `src/cli/status.rs` shared field renderer, `src/cli/{mod,events,wait}.rs`
+  shared numeric parser, `src/control_cli.rs` shared JSON/human field helpers
+  and `src/omarchy.rs` shared CSS fallback. No crate, dependency, protocol
+  version, diagnose/status field, log format or wire change; no ceiling revision.
+- **Reduction (before -> after):** authority production **42,874 -> 42,642 /
+  43,100 SLOC** in 49 files (-232; headroom 458; top module 5,414/6,000);
+  `src/session/mod.rs` raw **6,822 -> 6,719/6,830** (-103; headroom 111);
+  adapter Rust 4,068/4,090 unchanged; Lua shim 794/800 unchanged; client
+  presentation **3,271 -> 3,215/3,300** (-56); renderer 1,936/1,980 and
+  nested presenter 1,266/1,300 unchanged; deployment **53,415 -> 53,127 /
+  53,800 SLOC** (-288; headroom 673). Authority unstripped 36,570,168 ->
+  **36,174,480/37,300,000 B** (-395,688 B); stripped 4,281,216 ->
+  **4,233,616/4,300,000 B** (-47,600 B; headroom 66,384 B); deployment
+  stripped 5,418,488 -> **5,370,888/5,430,000 B** (-47,600 B; headroom
+  59,112 B); adapter/Hyprland adapter binaries unchanged; deps 64/70/125
+  unchanged; ready RSS 5,580/6,144 KiB (budget) and baseline 5,620/6,144 KiB
+  (footprint), both PASS (no RSS claim); idle CPU 0 ns / 0 ctx.
+- **Fresh measurements (`doctor` PASS, `fmt-1798543027` PASS,
+  `clippy-1798543029` PASS, `test-1798543046` 602/0/47,
+  `shell-1798543244` input_source 11/0, `lua-adapter-court-1798543130` PASS,
+  `usability-court-1798543231`/`-1798543237` PASS 1/1 each,
+  `lock-court-1798543140` PASS 4/0, `wm-court-1798543142` PASS 2/0,
+  `omarchy-court-1798543146` PASS 7/0, `capture-court-1798543143` PASS 1/0,
+  `budget-1798543250` PASS, `footprint-1798543309` `budget_verdict=yes`):**
+  perf/interference gates PASS; container budget peak 1,070,784,512 B,
+  swap.max=0, oom_kill=0. See `docs/decisions.md` D182 and `docs/evidence.md`
+  D182.

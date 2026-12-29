@@ -759,12 +759,19 @@ impl InputState {
     }
 
     fn reconcile_serial_references(&mut self) {
-        let live: BTreeSet<u32> = self.serial_grants.iter().map(|g| g.serial).collect();
-        self.key_actions
-            .retain(|action| live.contains(&action.press_serial));
-        for grant in self.serial_grants.iter_mut() {
-            if grant.pair_serial.is_some_and(|pair| !live.contains(&pair)) {
-                grant.pair_serial = None;
+        {
+            let grants = &self.serial_grants;
+            self.key_actions.retain(|action| {
+                grants
+                    .iter()
+                    .any(|grant| grant.serial == action.press_serial)
+            });
+        }
+        for index in 0..self.serial_grants.len() {
+            if let Some(pair) = self.serial_grants[index].pair_serial {
+                if !self.serial_grants.iter().any(|grant| grant.serial == pair) {
+                    self.serial_grants[index].pair_serial = None;
+                }
             }
         }
     }

@@ -6,6 +6,7 @@
 //! envelope, and prints either the exact canonical JSON (`--json`) or a concise
 //! human summary. It never reshapes protocol fields for `--json`.
 
+use std::fmt::Write as _;
 use std::fs::OpenOptions;
 use std::io::{Read, Write};
 use std::os::fd::OwnedFd;
@@ -317,42 +318,78 @@ fn field_str<'a>(value: &'a JsonValue, name: &str) -> Option<&'a str> {
     value.field(name).and_then(JsonValue::as_str)
 }
 
+fn field_u64(value: &JsonValue, name: &str) -> u64 {
+    value.field(name).and_then(JsonValue::as_u64).unwrap_or(0)
+}
+
+fn field_i64(value: &JsonValue, name: &str) -> i64 {
+    value.field(name).and_then(JsonValue::as_i64).unwrap_or(0)
+}
+
+fn field_bool(value: &JsonValue, name: &str) -> bool {
+    value
+        .field(name)
+        .and_then(JsonValue::as_bool)
+        .unwrap_or(false)
+}
+
+fn field_opt_u64(value: &JsonValue, name: &str) -> Option<u64> {
+    value.field(name).and_then(JsonValue::as_u64)
+}
+
+fn field_opt_u64_text(value: &JsonValue, name: &str) -> String {
+    field_opt_u64(value, name)
+        .map(|v| v.to_string())
+        .unwrap_or_else(|| "-".to_string())
+}
+
+fn field_array_join(value: &JsonValue, name: &str) -> String {
+    value
+        .field(name)
+        .and_then(JsonValue::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| item.as_str())
+                .collect::<Vec<_>>()
+                .join(",")
+        })
+        .unwrap_or_default()
+}
+
+fn human_field(value: &JsonValue, name: &str) -> String {
+    match value.field(name) {
+        Some(JsonValue::Str(text)) => text.clone(),
+        Some(JsonValue::U64(number)) => number.to_string(),
+        Some(JsonValue::I64(number)) => number.to_string(),
+        Some(JsonValue::Bool(flag)) => flag.to_string(),
+        Some(JsonValue::Null) | None => "-".to_string(),
+        Some(other) => compact_json(other),
+    }
+}
+
 fn print_error_human(value: &JsonValue) -> String {
     let mut line = String::from("ok=false error=");
     line.push_str(field_str(value, "error").unwrap_or("unknown"));
-    if let Some(expected) = value
-        .field("expected_layout_generation")
-        .and_then(JsonValue::as_u64)
-    {
-        line.push_str(&format!(" expected_layout_generation={expected}"));
+    if let Some(expected) = field_opt_u64(value, "expected_layout_generation") {
+        let _ = write!(line, " expected_layout_generation={expected}");
     }
-    if let Some(current) = value
-        .field("current_layout_generation")
-        .and_then(JsonValue::as_u64)
-    {
-        line.push_str(&format!(" current_layout_generation={current}"));
+    if let Some(current) = field_opt_u64(value, "current_layout_generation") {
+        let _ = write!(line, " current_layout_generation={current}");
     }
-    if let Some(expected) = value
-        .field("expected_hierarchy_generation")
-        .and_then(JsonValue::as_u64)
-    {
-        line.push_str(&format!(" expected_hierarchy_generation={expected}"));
+    if let Some(expected) = field_opt_u64(value, "expected_hierarchy_generation") {
+        let _ = write!(line, " expected_hierarchy_generation={expected}");
     }
-    if let Some(current) = value
-        .field("current_hierarchy_generation")
-        .and_then(JsonValue::as_u64)
-    {
-        line.push_str(&format!(" current_hierarchy_generation={current}"));
+    if let Some(current) = field_opt_u64(value, "current_hierarchy_generation") {
+        let _ = write!(line, " current_hierarchy_generation={current}");
     }
-    if let Some(actions) = value
+    if value
         .field("supported_actions")
         .and_then(JsonValue::as_array)
+        .is_some()
     {
-        let names: Vec<String> = actions
-            .iter()
-            .filter_map(|item| item.as_str().map(str::to_string))
-            .collect();
-        line.push_str(&format!(" supported_actions={}", names.join(",")));
+        let names = field_array_join(value, "supported_actions");
+        let _ = write!(line, " supported_actions={names}");
     }
     line
 }
@@ -372,10 +409,7 @@ fn print_capabilities_human(value: &JsonValue) -> String {
     lines.push(format!(
         "protocol={} protocol_version={}",
         field_str(value, "protocol").unwrap_or("-"),
-        value
-            .field("protocol_version")
-            .and_then(JsonValue::as_u64)
-            .unwrap_or(0)
+        field_u64(value, "protocol_version"),
     ));
     if let Some(ops) = value.field("operations").and_then(JsonValue::as_array) {
         for op in ops {
@@ -383,13 +417,9 @@ fn print_capabilities_human(value: &JsonValue) -> String {
                 "operation name={} permission={} read_only={} requires_expected_layout_generation={} bound={}",
                 field_str(op, "name").unwrap_or("-"),
                 field_str(op, "permission").unwrap_or("-"),
-                op.field("read_only").and_then(JsonValue::as_bool).unwrap_or(false),
-                op.field("requires_expected_layout_generation")
-                    .and_then(JsonValue::as_bool)
-                    .unwrap_or(false),
-                op.field("response_bound_bytes")
-                    .and_then(JsonValue::as_u64)
-                    .unwrap_or(0),
+                field_bool(op, "read_only"),
+                field_bool(op, "requires_expected_layout_generation"),
+                field_u64(op, "response_bound_bytes"),
             ));
         }
     }
@@ -398,12 +428,12 @@ fn print_capabilities_human(value: &JsonValue) -> String {
             lines.push(format!(
                 "action name={} reversible={} requires_window_id={} target_workspace={}..={} requires_wm={} requires_unlocked={}",
                 field_str(action, "name").unwrap_or("-"),
-                action.field("reversible").and_then(JsonValue::as_bool).unwrap_or(false),
-                action.field("requires_window_id").and_then(JsonValue::as_bool).unwrap_or(false),
-                action.field("target_workspace_min").and_then(JsonValue::as_u64).unwrap_or(0),
-                action.field("target_workspace_max").and_then(JsonValue::as_u64).unwrap_or(0),
-                action.field("requires_wm").and_then(JsonValue::as_bool).unwrap_or(false),
-                action.field("requires_unlocked").and_then(JsonValue::as_bool).unwrap_or(false),
+                field_bool(action, "reversible"),
+                field_bool(action, "requires_window_id"),
+                field_u64(action, "target_workspace_min"),
+                field_u64(action, "target_workspace_max"),
+                field_bool(action, "requires_wm"),
+                field_bool(action, "requires_unlocked"),
             ));
         }
     }
@@ -423,23 +453,20 @@ fn print_capabilities_human(value: &JsonValue) -> String {
             lines.push(format!(
                 "confirmation_level name={} available={} source={}",
                 field_str(level, "name").unwrap_or("-"),
-                level
-                    .field("available")
-                    .and_then(JsonValue::as_bool)
-                    .unwrap_or(false),
+                field_bool(level, "available"),
                 field_str(level, "source").unwrap_or("-"),
             ));
         }
     }
-    if let Some(unsupported) = value
+    if value
         .field("unsupported_actions")
         .and_then(JsonValue::as_array)
+        .is_some()
     {
-        let names: Vec<String> = unsupported
-            .iter()
-            .filter_map(|item| item.as_str().map(str::to_string))
-            .collect();
-        lines.push(format!("unsupported_actions={}", names.join(",")));
+        lines.push(format!(
+            "unsupported_actions={}",
+            field_array_join(value, "unsupported_actions")
+        ));
     }
     if let Some(limits) = value.field("limits") {
         let mut pairs = Vec::new();
@@ -457,32 +484,23 @@ fn print_events_human(value: &JsonValue) -> String {
     let mut lines = Vec::new();
     lines.push(format!(
         "events since={} oldest_sequence={} newest_sequence={} returned={} missed={} dropped_total={} resync_required={} has_more={}",
-        value.field("since").and_then(JsonValue::as_u64).unwrap_or(0),
-        value.field("oldest_sequence").and_then(JsonValue::as_u64).unwrap_or(0),
-        value.field("newest_sequence").and_then(JsonValue::as_u64).unwrap_or(0),
-        value.field("returned").and_then(JsonValue::as_u64).unwrap_or(0),
-        value.field("missed").and_then(JsonValue::as_u64).unwrap_or(0),
-        value.field("dropped_total").and_then(JsonValue::as_u64).unwrap_or(0),
-        value.field("resync_required").and_then(JsonValue::as_bool).unwrap_or(false),
-        value.field("has_more").and_then(JsonValue::as_bool).unwrap_or(false),
+        field_u64(value, "since"),
+        field_u64(value, "oldest_sequence"),
+        field_u64(value, "newest_sequence"),
+        field_u64(value, "returned"),
+        field_u64(value, "missed"),
+        field_u64(value, "dropped_total"),
+        field_bool(value, "resync_required"),
+        field_bool(value, "has_more"),
     ));
     if let Some(events) = value.field("events").and_then(JsonValue::as_array) {
         for event in events {
             let mut line = format!(
                 "seq={} gen={} layout_gen={} epoch={} kind={}",
-                event.field("seq").and_then(JsonValue::as_u64).unwrap_or(0),
-                event
-                    .field("generation")
-                    .and_then(JsonValue::as_u64)
-                    .unwrap_or(0),
-                event
-                    .field("layout_generation")
-                    .and_then(JsonValue::as_u64)
-                    .unwrap_or(0),
-                event
-                    .field("epoch")
-                    .and_then(JsonValue::as_u64)
-                    .unwrap_or(0),
+                field_u64(event, "seq"),
+                field_u64(event, "generation"),
+                field_u64(event, "layout_generation"),
+                field_u64(event, "epoch"),
                 field_str(event, "kind").unwrap_or("-"),
             );
             for key in [
@@ -507,7 +525,7 @@ fn print_events_human(value: &JsonValue) -> String {
             ] {
                 if let Some(val) = event.field(key) {
                     if let Some(text) = scalar_text(val) {
-                        line.push_str(&format!(" {key}={text}"));
+                        let _ = write!(line, " {key}={text}");
                     }
                 }
             }
@@ -524,21 +542,21 @@ fn print_inspect_human(value: &JsonValue) -> String {
             let mut line = format!(
                 "window key={} window_id={} workspace={} index={} x={} y={} width={} height={} focused={} visible={}",
                 field_str(window, "key").unwrap_or("-"),
-                window.field("window_id").and_then(JsonValue::as_u64).unwrap_or(0),
-                window.field("workspace").and_then(JsonValue::as_u64).unwrap_or(0),
-                window.field("index").and_then(JsonValue::as_u64).unwrap_or(0),
-                window.field("x").and_then(JsonValue::as_i64).unwrap_or(0),
-                window.field("y").and_then(JsonValue::as_i64).unwrap_or(0),
-                window.field("width").and_then(JsonValue::as_u64).unwrap_or(0),
-                window.field("height").and_then(JsonValue::as_u64).unwrap_or(0),
-                window.field("focused").and_then(JsonValue::as_bool).unwrap_or(false),
-                window.field("visible").and_then(JsonValue::as_bool).unwrap_or(false),
+                field_u64(window, "window_id"),
+                field_u64(window, "workspace"),
+                field_u64(window, "index"),
+                field_i64(window, "x"),
+                field_i64(window, "y"),
+                field_u64(window, "width"),
+                field_u64(window, "height"),
+                field_bool(window, "focused"),
+                field_bool(window, "visible"),
             );
             if let Some(app_id) = field_str(window, "app_id") {
-                line.push_str(&format!(" app_id={app_id}"));
+                let _ = write!(line, " app_id={app_id}");
             }
             if let Some(title) = field_str(window, "title") {
-                line.push_str(&format!(" title={title}"));
+                let _ = write!(line, " title={title}");
             }
             lines.push(line);
         }
@@ -547,54 +565,28 @@ fn print_inspect_human(value: &JsonValue) -> String {
         for layer in layers {
             lines.push(format!(
                 "layer stack_index={} surface={} kind={} x={} y={} tile={}x{} src={}x{} generation={}",
-                layer.field("stack_index").and_then(JsonValue::as_u64).unwrap_or(0),
+                field_u64(layer, "stack_index"),
                 field_str(layer, "surface").unwrap_or("-"),
                 field_str(layer, "kind").unwrap_or("-"),
-                layer.field("x").and_then(JsonValue::as_i64).unwrap_or(0),
-                layer.field("y").and_then(JsonValue::as_i64).unwrap_or(0),
-                layer.field("tile_width").and_then(JsonValue::as_u64).unwrap_or(0),
-                layer.field("tile_height").and_then(JsonValue::as_u64).unwrap_or(0),
-                layer.field("src_width").and_then(JsonValue::as_u64).unwrap_or(0),
-                layer.field("src_height").and_then(JsonValue::as_u64).unwrap_or(0),
-                layer.field("generation").and_then(JsonValue::as_u64).unwrap_or(0),
+                field_i64(layer, "x"),
+                field_i64(layer, "y"),
+                field_u64(layer, "tile_width"),
+                field_u64(layer, "tile_height"),
+                field_u64(layer, "src_width"),
+                field_u64(layer, "src_height"),
+                field_u64(layer, "generation"),
             ));
         }
     }
     if let Some(explain) = value.field("explain") {
-        let codes = explain
-            .field("decision_codes")
-            .and_then(JsonValue::as_array)
-            .map(|items| {
-                items
-                    .iter()
-                    .filter_map(|item| item.as_str().map(str::to_string))
-                    .collect::<Vec<_>>()
-                    .join(",")
-            })
-            .unwrap_or_default();
-        let unavailable = explain
-            .field("unavailable")
-            .and_then(JsonValue::as_array)
-            .map(|items| {
-                items
-                    .iter()
-                    .filter_map(|item| item.as_str().map(str::to_string))
-                    .collect::<Vec<_>>()
-                    .join(",")
-            })
-            .unwrap_or_default();
+        let codes = field_array_join(explain, "decision_codes");
+        let unavailable = field_array_join(explain, "unavailable");
         lines.push(format!(
             "explain hidden_reason={} present_verified={} confirmation_level={} physical_presentation_confirmed={} decision_codes={} unavailable={}",
             field_str(explain, "hidden_reason").unwrap_or("-"),
-            explain
-                .field("present_verified")
-                .and_then(JsonValue::as_bool)
-                .unwrap_or(false),
+            field_bool(explain, "present_verified"),
             field_str(explain, "confirmation_level").unwrap_or("unavailable"),
-            explain
-                .field("physical_presentation_confirmed")
-                .and_then(JsonValue::as_bool)
-                .unwrap_or(false),
+            field_bool(explain, "physical_presentation_confirmed"),
             codes,
             unavailable,
         ));
@@ -607,52 +599,32 @@ fn print_mutation_human(value: &JsonValue, op: &str) -> String {
     if op == "validate" {
         lines.push(format!(
             "valid={} would_apply={} presentation_independent={} current_layout_generation={} predicted_layout_generation={} predicted_authority_state_generation={}",
-            value
-                .field("valid")
-                .and_then(JsonValue::as_bool)
-                .unwrap_or(false),
-            value
-                .field("would_apply")
-                .and_then(JsonValue::as_bool)
-                .unwrap_or(false),
-            value
-                .field("presentation_independent")
-                .and_then(JsonValue::as_bool)
-                .unwrap_or(false),
-            value
-                .field("current_layout_generation")
-                .and_then(JsonValue::as_u64)
-                .unwrap_or(0),
-            value
-                .field("predicted_layout_generation")
-                .and_then(JsonValue::as_u64)
-                .map(|v| v.to_string())
-                .unwrap_or_else(|| "-".to_string()),
-            value
-                .field("predicted_authority_state_generation")
-                .and_then(JsonValue::as_u64)
-                .map(|v| v.to_string())
-                .unwrap_or_else(|| "-".to_string()),
+            field_bool(value, "valid"),
+            field_bool(value, "would_apply"),
+            field_bool(value, "presentation_independent"),
+            field_u64(value, "current_layout_generation"),
+            field_opt_u64_text(value, "predicted_layout_generation"),
+            field_opt_u64_text(value, "predicted_authority_state_generation"),
         ));
         if let Some(action) = value.field("action") {
             lines.push(format!("action={}", compact_json(action)));
         }
-        if let Some(errors) = value
+        if value
             .field("validation_errors")
             .and_then(JsonValue::as_array)
+            .is_some()
         {
-            let codes: Vec<String> = errors
-                .iter()
-                .filter_map(|item| item.as_str().map(str::to_string))
-                .collect();
-            lines.push(format!("validation_errors={}", codes.join(",")));
+            lines.push(format!(
+                "validation_errors={}",
+                field_array_join(value, "validation_errors")
+            ));
         }
         if let Some(delta) = value.field("delta") {
             lines.push(format!(
                 "delta moved_window={} from_workspace={} to_workspace={} focus_before={} focus_after={}",
                 field_str(delta, "moved_window").unwrap_or("-"),
-                delta.field("from_workspace").and_then(JsonValue::as_u64).unwrap_or(0),
-                delta.field("to_workspace").and_then(JsonValue::as_u64).unwrap_or(0),
+                field_u64(delta, "from_workspace"),
+                field_u64(delta, "to_workspace"),
                 delta
                     .field("focus_before")
                     .and_then(JsonValue::as_str)
@@ -666,35 +638,17 @@ fn print_mutation_human(value: &JsonValue, op: &str) -> String {
     } else {
         lines.push(format!(
             "ok=true op={op} txn={} status={} committed_authority_state_generation={} committed_layout_generation={} scene_generation={} confirmation_level={} physical_presentation_confirmed={} presented_verified={} reversible={}",
-            value.field("txn").and_then(JsonValue::as_u64).unwrap_or(0),
+            field_u64(value, "txn"),
             field_str(value, "status").unwrap_or("-"),
-            value
-                .field("committed_authority_state_generation")
-                .and_then(JsonValue::as_u64)
-                .unwrap_or(0),
-            value
-                .field("committed_layout_generation")
-                .and_then(JsonValue::as_u64)
-                .unwrap_or(0),
-            value
-                .field("scene_generation")
-                .and_then(JsonValue::as_u64)
-                .unwrap_or(0),
+            field_u64(value, "committed_authority_state_generation"),
+            field_u64(value, "committed_layout_generation"),
+            field_u64(value, "scene_generation"),
             field_str(value, "confirmation_level").unwrap_or("accepted"),
-            value
-                .field("physical_presentation_confirmed")
-                .and_then(JsonValue::as_bool)
-                .unwrap_or(false),
-            value
-                .field("presented_verified")
-                .and_then(JsonValue::as_bool)
-                .unwrap_or(false),
-            value
-                .field("reversible")
-                .and_then(JsonValue::as_bool)
-                .unwrap_or(false),
+            field_bool(value, "physical_presentation_confirmed"),
+            field_bool(value, "presented_verified"),
+            field_bool(value, "reversible"),
         ));
-        if let Some(rolled) = value.field("rolled_back_txn").and_then(JsonValue::as_u64) {
+        if let Some(rolled) = field_opt_u64(value, "rolled_back_txn") {
             lines.push(format!("rolled_back_txn={rolled}"));
         }
     }
@@ -702,11 +656,7 @@ fn print_mutation_human(value: &JsonValue, op: &str) -> String {
 }
 
 fn format_human(value: &JsonValue, op: &str) -> String {
-    let ok = value
-        .field("ok")
-        .and_then(JsonValue::as_bool)
-        .unwrap_or(false);
-    if !ok {
+    if !field_bool(value, "ok") {
         return print_error_human(value);
     }
     match op {
@@ -721,35 +671,25 @@ fn format_human(value: &JsonValue, op: &str) -> String {
 }
 
 fn print_capture_human(value: &JsonValue) -> String {
-    let field = |name: &str| -> String {
-        match value.field(name) {
-            Some(JsonValue::Str(text)) => text.clone(),
-            Some(JsonValue::U64(number)) => number.to_string(),
-            Some(JsonValue::I64(number)) => number.to_string(),
-            Some(JsonValue::Bool(flag)) => flag.to_string(),
-            Some(JsonValue::Null) | None => "-".to_string(),
-            Some(other) => compact_json(other),
-        }
-    };
     format!(
         "ok=true op=capture window_id={} width={} height={} origin_x={} origin_y={} hierarchy_generation={} format={} freshness={} materializer={} layers={} image_bytes={} image_hash={} capture_seq={} content_generation={} geometry_generation={} worker_epoch={} fd_mode={}",
-        field("window_id"),
-        field("width"),
-        field("height"),
-        field("origin_x"),
-        field("origin_y"),
-        field("hierarchy_generation"),
-        field("format"),
-        field("freshness"),
-        field("materializer"),
-        field("layers"),
-        field("image_bytes"),
-        field("image_hash"),
-        field("capture_seq"),
-        field("content_generation"),
-        field("geometry_generation"),
-        field("worker_epoch"),
-        field("fd_mode"),
+        human_field(value, "window_id"),
+        human_field(value, "width"),
+        human_field(value, "height"),
+        human_field(value, "origin_x"),
+        human_field(value, "origin_y"),
+        human_field(value, "hierarchy_generation"),
+        human_field(value, "format"),
+        human_field(value, "freshness"),
+        human_field(value, "materializer"),
+        human_field(value, "layers"),
+        human_field(value, "image_bytes"),
+        human_field(value, "image_hash"),
+        human_field(value, "capture_seq"),
+        human_field(value, "content_generation"),
+        human_field(value, "geometry_generation"),
+        human_field(value, "worker_epoch"),
+        human_field(value, "fd_mode"),
     )
 }
 
@@ -801,27 +741,17 @@ fn save_capture_image(fd: OwnedFd, path: &Path, value: &JsonValue) -> Result<(),
 }
 
 fn print_input_human(value: &JsonValue) -> String {
-    let field = |name: &str| -> String {
-        match value.field(name) {
-            Some(JsonValue::Str(text)) => text.clone(),
-            Some(JsonValue::U64(number)) => number.to_string(),
-            Some(JsonValue::I64(number)) => number.to_string(),
-            Some(JsonValue::Bool(flag)) => flag.to_string(),
-            Some(JsonValue::Null) | None => "-".to_string(),
-            Some(other) => compact_json(other),
-        }
-    };
     format!(
         "ok=true op=input window_id={} action={} status={} dispatched={} dispatched_events={} input_seq={} content_generation={} geometry_generation={} hierarchy_generation={}",
-        field("window_id"),
-        field("input_action"),
-        field("status"),
-        field("dispatched"),
-        field("dispatched_events"),
-        field("input_seq"),
-        field("content_generation"),
-        field("geometry_generation"),
-        field("hierarchy_generation"),
+        human_field(value, "window_id"),
+        human_field(value, "input_action"),
+        human_field(value, "status"),
+        human_field(value, "dispatched"),
+        human_field(value, "dispatched_events"),
+        human_field(value, "input_seq"),
+        human_field(value, "content_generation"),
+        human_field(value, "geometry_generation"),
+        human_field(value, "hierarchy_generation"),
     )
 }
 

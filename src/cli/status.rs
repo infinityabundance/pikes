@@ -8,6 +8,7 @@
 //! or `null` (JSON); no value is fabricated.
 
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 
 use pikes::core::control::{push_json_string, push_json_u64};
 
@@ -158,70 +159,76 @@ pub fn render_plain(report: &StatusReport) -> String {
     render_plain_named(report, "status")
 }
 
+macro_rules! status_fields {
+    ($out:ident, $report:ident, $text:ident, $num:ident) => {
+        $text(&mut $out, "health", Some($report.health.label()));
+        $text(&mut $out, "phase", $report.phase.as_deref());
+        $text(&mut $out, "presenter", $report.presenter.as_deref());
+        $text(
+            &mut $out,
+            "worker_presenter",
+            $report.worker_presenter.as_deref(),
+        );
+        $text(
+            &mut $out,
+            "presenter_preferred",
+            $report.presenter_preferred.as_deref(),
+        );
+        $num(&mut $out, "worker_epoch", $report.worker_epoch);
+        $num(&mut $out, "workspace", $report.workspace);
+        $num(&mut $out, "workspace_count", $report.workspace_count);
+        $num(&mut $out, "wm_enabled", $report.wm_enabled);
+        $num(&mut $out, "wm_windows", $report.wm_windows);
+        $text(&mut $out, "lock_phase", $report.lock_phase.as_deref());
+        $num(&mut $out, "locked", $report.locked);
+        $text(
+            &mut $out,
+            "presentation_confirmation_level",
+            $report.presentation_confirmation_level.as_deref(),
+        );
+        $num(
+            &mut $out,
+            "presentation_worker_confirmed",
+            $report.presentation_worker_confirmed,
+        );
+        $num(
+            &mut $out,
+            "presentation_parent_acknowledged",
+            $report.presentation_parent_acknowledged,
+        );
+        $num(
+            &mut $out,
+            "presentation_physical_presentation_confirmed",
+            $report.presentation_physical_presentation_confirmed,
+        );
+        $num(&mut $out, "restarts", $report.restarts);
+        $num(&mut $out, "active_connections", $report.active_connections);
+        $num(
+            &mut $out,
+            "accepted_connections",
+            $report.accepted_connections,
+        );
+        $num(&mut $out, "restoring", $report.restoring);
+        $num(&mut $out, "last_detect_us", $report.last_detect_us);
+        $num(&mut $out, "last_recover_us", $report.last_recover_us);
+        $text(
+            &mut $out,
+            "authority_session_id",
+            $report.authority_session_id.as_deref(),
+        );
+        $num(&mut $out, "layout_generation", $report.layout_generation);
+        $num(&mut $out, "scene_generation", $report.scene_generation);
+        $num(
+            &mut $out,
+            "scene_acked_generation",
+            $report.scene_acked_generation,
+        );
+    };
+}
+
 pub fn render_plain_named(report: &StatusReport, name: &str) -> String {
     let mut out = format!("{name} ok=true");
-    push_text(&mut out, "health", Some(report.health.label()));
-    push_text(&mut out, "phase", report.phase.as_deref());
-    push_text(&mut out, "presenter", report.presenter.as_deref());
-    push_text(
-        &mut out,
-        "worker_presenter",
-        report.worker_presenter.as_deref(),
-    );
-    push_text(
-        &mut out,
-        "presenter_preferred",
-        report.presenter_preferred.as_deref(),
-    );
-    push_num(&mut out, "worker_epoch", report.worker_epoch);
-    push_num(&mut out, "workspace", report.workspace);
-    push_num(&mut out, "workspace_count", report.workspace_count);
-    push_num(&mut out, "wm_enabled", report.wm_enabled);
-    push_num(&mut out, "wm_windows", report.wm_windows);
-    push_text(&mut out, "lock_phase", report.lock_phase.as_deref());
-    push_num(&mut out, "locked", report.locked);
-    push_text(
-        &mut out,
-        "presentation_confirmation_level",
-        report.presentation_confirmation_level.as_deref(),
-    );
-    push_num(
-        &mut out,
-        "presentation_worker_confirmed",
-        report.presentation_worker_confirmed,
-    );
-    push_num(
-        &mut out,
-        "presentation_parent_acknowledged",
-        report.presentation_parent_acknowledged,
-    );
-    push_num(
-        &mut out,
-        "presentation_physical_presentation_confirmed",
-        report.presentation_physical_presentation_confirmed,
-    );
-    push_num(&mut out, "restarts", report.restarts);
-    push_num(&mut out, "active_connections", report.active_connections);
-    push_num(
-        &mut out,
-        "accepted_connections",
-        report.accepted_connections,
-    );
-    push_num(&mut out, "restoring", report.restoring);
-    push_num(&mut out, "last_detect_us", report.last_detect_us);
-    push_num(&mut out, "last_recover_us", report.last_recover_us);
-    push_text(
-        &mut out,
-        "authority_session_id",
-        report.authority_session_id.as_deref(),
-    );
-    push_num(&mut out, "layout_generation", report.layout_generation);
-    push_num(&mut out, "scene_generation", report.scene_generation);
-    push_num(
-        &mut out,
-        "scene_acked_generation",
-        report.scene_acked_generation,
-    );
+    status_fields!(out, report, push_text, push_num);
     out.push('\n');
     out
 }
@@ -238,7 +245,9 @@ fn push_num(out: &mut String, key: &str, value: Option<u64>) {
     out.push_str(key);
     out.push('=');
     match value {
-        Some(number) => out.push_str(&number.to_string()),
+        Some(number) => {
+            let _ = write!(out, "{number}");
+        }
         None => out.push('-'),
     }
 }
@@ -252,68 +261,7 @@ pub fn render_json_named(report: &StatusReport, op: &str, schema: &str) -> Strin
     push_json_string(&mut out, op);
     out.push_str(",\"schema\":");
     push_json_string(&mut out, schema);
-    push_json_text(&mut out, "health", Some(report.health.label()));
-    push_json_text(&mut out, "phase", report.phase.as_deref());
-    push_json_text(&mut out, "presenter", report.presenter.as_deref());
-    push_json_text(
-        &mut out,
-        "worker_presenter",
-        report.worker_presenter.as_deref(),
-    );
-    push_json_text(
-        &mut out,
-        "presenter_preferred",
-        report.presenter_preferred.as_deref(),
-    );
-    push_json_num(&mut out, "worker_epoch", report.worker_epoch);
-    push_json_num(&mut out, "workspace", report.workspace);
-    push_json_num(&mut out, "workspace_count", report.workspace_count);
-    push_json_num(&mut out, "wm_enabled", report.wm_enabled);
-    push_json_num(&mut out, "wm_windows", report.wm_windows);
-    push_json_text(&mut out, "lock_phase", report.lock_phase.as_deref());
-    push_json_num(&mut out, "locked", report.locked);
-    push_json_text(
-        &mut out,
-        "presentation_confirmation_level",
-        report.presentation_confirmation_level.as_deref(),
-    );
-    push_json_num(
-        &mut out,
-        "presentation_worker_confirmed",
-        report.presentation_worker_confirmed,
-    );
-    push_json_num(
-        &mut out,
-        "presentation_parent_acknowledged",
-        report.presentation_parent_acknowledged,
-    );
-    push_json_num(
-        &mut out,
-        "presentation_physical_presentation_confirmed",
-        report.presentation_physical_presentation_confirmed,
-    );
-    push_json_num(&mut out, "restarts", report.restarts);
-    push_json_num(&mut out, "active_connections", report.active_connections);
-    push_json_num(
-        &mut out,
-        "accepted_connections",
-        report.accepted_connections,
-    );
-    push_json_num(&mut out, "restoring", report.restoring);
-    push_json_num(&mut out, "last_detect_us", report.last_detect_us);
-    push_json_num(&mut out, "last_recover_us", report.last_recover_us);
-    push_json_text(
-        &mut out,
-        "authority_session_id",
-        report.authority_session_id.as_deref(),
-    );
-    push_json_num(&mut out, "layout_generation", report.layout_generation);
-    push_json_num(&mut out, "scene_generation", report.scene_generation);
-    push_json_num(
-        &mut out,
-        "scene_acked_generation",
-        report.scene_acked_generation,
-    );
+    status_fields!(out, report, push_json_text, push_json_num);
     out.push_str("}\n");
     out
 }

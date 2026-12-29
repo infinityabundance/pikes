@@ -106,12 +106,12 @@ impl InputSourceConnection {
         }
     }
 
-    fn caps_label(&self) -> String {
+    fn caps_label(&self) -> &'static str {
         match (self.caps_keyboard, self.caps_pointer) {
-            (true, true) => "keyboard,pointer".to_string(),
-            (true, false) => "keyboard".to_string(),
-            (false, true) => "pointer".to_string(),
-            _ => "-".to_string(),
+            (true, true) => "keyboard,pointer",
+            (true, false) => "keyboard",
+            (false, true) => "pointer",
+            _ => "-",
         }
     }
 
@@ -865,17 +865,17 @@ impl SessionState {
         }
     }
 
-    pub(super) fn input_source_status_name(&self) -> String {
+    pub(super) fn input_source_status_name(&self) -> &str {
         match self.input_source.as_ref() {
-            Some(source) if source.hello_done => source.name.clone(),
-            _ => "-".to_string(),
+            Some(source) if source.hello_done => &source.name,
+            _ => "-",
         }
     }
 
-    pub(super) fn input_source_status_caps(&self) -> String {
+    pub(super) fn input_source_status_caps(&self) -> &'static str {
         match self.input_source.as_ref() {
             Some(source) if source.hello_done => source.caps_label(),
-            _ => "-".to_string(),
+            _ => "-",
         }
     }
 

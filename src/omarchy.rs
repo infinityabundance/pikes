@@ -91,26 +91,24 @@ pub struct ThemeState {
     pub accent: Option<String>,
 }
 
+fn css_color(value: &Option<String>, default: &str) -> String {
+    value
+        .as_ref()
+        .map(|hex| format!("#{hex}"))
+        .unwrap_or_else(|| default.to_string())
+}
+
 impl ThemeState {
     fn background_css(&self) -> String {
-        self.background
-            .as_ref()
-            .map(|hex| format!("#{hex}"))
-            .unwrap_or_else(|| DEFAULT_BACKGROUND.to_string())
+        css_color(&self.background, DEFAULT_BACKGROUND)
     }
 
     fn foreground_css(&self) -> String {
-        self.foreground
-            .as_ref()
-            .map(|hex| format!("#{hex}"))
-            .unwrap_or_else(|| DEFAULT_FOREGROUND.to_string())
+        css_color(&self.foreground, DEFAULT_FOREGROUND)
     }
 
     fn accent_css(&self) -> String {
-        self.accent
-            .as_ref()
-            .map(|hex| format!("#{hex}"))
-            .unwrap_or_else(|| DEFAULT_ACCENT.to_string())
+        css_color(&self.accent, DEFAULT_ACCENT)
     }
 }
 

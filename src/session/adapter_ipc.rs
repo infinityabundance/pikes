@@ -236,6 +236,14 @@ impl AdapterBridge {
         self.bindings.is_installed()
     }
 
+    pub(super) fn bindings_mode_label(&self) -> &'static str {
+        if self.bindings.is_installed() {
+            "configured"
+        } else {
+            "default"
+        }
+    }
+
     pub(super) fn bindings_generation(&self) -> u64 {
         self.bindings.generation()
     }
@@ -634,15 +642,7 @@ impl AdapterBridge {
             "bindings_installed={}",
             u8::from(self.bindings.is_installed())
         );
-        let _ = writeln!(
-            out,
-            "bindings_mode={}",
-            if self.bindings.is_installed() {
-                "configured"
-            } else {
-                "default"
-            }
-        );
+        let _ = writeln!(out, "bindings_mode={}", self.bindings_mode_label());
         let _ = writeln!(
             out,
             "bindings_defaults_active={}",

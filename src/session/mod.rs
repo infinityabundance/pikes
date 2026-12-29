@@ -545,15 +545,6 @@ pub(super) fn bounded_label(input: &str, max_bytes: usize) -> String {
     out
 }
 
-fn hex_encode(input: &str) -> String {
-    use std::fmt::Write as _;
-    let mut out = String::with_capacity(input.len() * 2);
-    for byte in input.as_bytes() {
-        let _ = write!(out, "{byte:02x}");
-    }
-    out
-}
-
 /// Authority-owned layer-shell protocol surface state (minimal
 /// `zwlr_layer_shell_v1` v4 subset). Double-buffered client state is kept here
 /// as pending/applied; configure/ack tracking is per-surface with nonzero
@@ -2560,11 +2551,9 @@ impl SessionState {
             .arg("--output-fd")
             .arg(child_output_raw.to_string())
             .arg("--import-transport")
-            .arg(match self.config.snapshot_transport {
-                SnapshotTransport::Copy => "copy",
-                SnapshotTransport::Mapped => "mapped",
-                SnapshotTransport::Arena => "arena",
-            })
+            .arg(control_plane::snapshot_transport_label(
+                self.config.snapshot_transport,
+            ))
             .arg("--presenter")
             .arg(current_presenter.label())
             .arg("--background")
@@ -3895,7 +3884,7 @@ impl SessionState {
                     });
                 } else {
                     self.record_journal(JournalEvent::SnapshotRejected {
-                        reason: snapshot_reject_reason(&reason),
+                        reason: snapshot::snapshot_reject_reason(&reason),
                     });
                 }
                 self.set_last_error(format!("lock snapshot rejected: {reason}"));
@@ -4713,7 +4702,7 @@ impl SessionState {
                         });
                     } else {
                         self.record_journal(JournalEvent::SnapshotRejected {
-                            reason: snapshot_reject_reason(&reason),
+                            reason: snapshot::snapshot_reject_reason(&reason),
                         });
                     }
                     self.set_last_error(format!("snapshot rejected: {reason}"));
@@ -5150,7 +5139,7 @@ impl SessionState {
                             });
                         } else {
                             self.record_journal(JournalEvent::SnapshotRejected {
-                                reason: snapshot_reject_reason(&reason),
+                                reason: snapshot::snapshot_reject_reason(&reason),
                             });
                         }
                         self.set_last_error(format!("snapshot rejected: {reason}"));
@@ -5531,72 +5520,6 @@ impl SessionState {
     }
 }
 
-/// Copy `height` rows of `row` bytes from client shared memory into a private
-/// destination using volatile accesses, because the client may mutate its SHM
-/// concurrently and no Rust reference into client memory is permitted.
-///
-/// # Safety
-/// `src` must be valid for reads up to `offset + stride * height` bytes for the
-/// duration of the call; `dst` must be valid for writes of `row * height`
-/// bytes; the two regions must not overlap and must not contain references that
-/// promise immutability.
-unsafe fn copy_rows_volatile(
-    src: *const u8,
-    dst: *mut u8,
-    offset: usize,
-    stride: usize,
-    row: usize,
-    height: usize,
-) {
-    crate::arena::copy_rows_volatile(src.add(offset), dst, stride, row, height);
-}
-
-/// Build an immutable authority snapshot directly in a sealed memfd: map the
-/// fresh memfd writable, copy client rows into it, unmap, then apply seals.
-/// This avoids an intermediate authority `Vec` and a file write.
-fn build_sealed_snapshot(
-    src: *const u8,
-    offset: usize,
-    stride: usize,
-    row: usize,
-    height: usize,
-    snap_len: usize,
-) -> Result<File, &'static str> {
-    let fd = memfd_create(
-        "pikes-snapshot",
-        MemfdFlags::CLOEXEC | MemfdFlags::ALLOW_SEALING,
-    )
-    .map_err(|_| "snapshot memfd failed")?;
-    ftruncate(&fd, snap_len as u64).map_err(|_| "snapshot truncate failed")?;
-    // SAFETY: fresh memfd has snap_len bytes; mapping is owned by this call.
-    let map = unsafe {
-        mmap(
-            std::ptr::null_mut(),
-            snap_len,
-            ProtFlags::READ | ProtFlags::WRITE,
-            MapFlags::SHARED,
-            &fd,
-            0,
-        )
-    }
-    .map_err(|_| "snapshot mmap failed")?;
-    // SAFETY: validated source bounds; mapping is snap_len bytes; distinct
-    // regions; volatile row copy handles concurrent client mutation.
-    unsafe {
-        copy_rows_volatile(src, map.cast::<u8>(), offset, stride, row, height);
-    }
-    // F_SEAL_WRITE requires that no writable mapping exists.
-    // SAFETY: map is the pointer returned above for snap_len bytes.
-    unsafe { munmap(map, snap_len) }.map_err(|_| "snapshot munmap failed")?;
-    let file = File::from(fd);
-    fcntl_add_seals(
-        &file,
-        SealFlags::SHRINK | SealFlags::GROW | SealFlags::WRITE | SealFlags::SEAL,
-    )
-    .map_err(|_| "snapshot seal failed")?;
-    Ok(file)
-}
-
 fn input_outcome(result: InputResult) -> InputOutcome {
     match result {
         InputResult::Applied => InputOutcome::Applied,
@@ -5608,32 +5531,6 @@ fn input_outcome(result: InputResult) -> InputOutcome {
     }
 }
 
-fn snapshot_reject_reason(reason: &str) -> SnapshotRejectReason {
-    match reason {
-        "unsupported format" => SnapshotRejectReason::UnsupportedFormat,
-        "nonpositive dimension" | "dimension over limit" => SnapshotRejectReason::InvalidGeometry,
-        "row overflow" | "negative stride" | "stride smaller than row" => {
-            SnapshotRejectReason::Stride
-        }
-        "negative offset" | "size overflow" | "offset overflow" | "buffer exceeds pool" => {
-            SnapshotRejectReason::Bounds
-        }
-        "snapshot overflow" | "snapshot over limit" => SnapshotRejectReason::OverLimit,
-        "snapshot arena missing" => SnapshotRejectReason::ArenaMissing,
-        "snapshot arena exhausted" => SnapshotRejectReason::ArenaExhausted,
-        "snapshot memfd"
-        | "snapshot truncate"
-        | "snapshot write"
-        | "snapshot seal"
-        | "snapshot mmap failed"
-        | "snapshot munmap failed"
-        | "snapshot memfd failed"
-        | "snapshot truncate failed"
-        | "snapshot seal failed" => SnapshotRejectReason::OutputIo,
-        other if other.starts_with("shm access:") => SnapshotRejectReason::ShmAccess,
-        _ => SnapshotRejectReason::Other,
-    }
-}
 fn epoch_output_path(runtime_dir: &Path, epoch: u64) -> PathBuf {
     runtime_dir.join(format!("headless-0.epoch-{epoch}.frame"))
 }

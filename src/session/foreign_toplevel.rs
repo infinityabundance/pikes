@@ -117,16 +117,6 @@ impl SessionState {
         self.core.lock_active() || self.lock_phase != SessionLockPhase::Unlocked
     }
 
-    fn foreign_toplevel_window_labels(&self, key: SurfaceKey) -> (&str, &str) {
-        let Some(surface) = self.surfaces.get(&key) else {
-            return ("", "");
-        };
-        let Some(record) = self.xdg_records.get(&surface.id()) else {
-            return ("", "");
-        };
-        (record.title.as_str(), record.app_id.as_str())
-    }
-
     fn foreign_toplevel_handle_active(
         &self,
         handle_id: &ObjectId,
@@ -291,7 +281,7 @@ impl SessionState {
             for workspace in 0..WORKSPACE_COUNT {
                 let order = self.wm.workspace_windows(workspace);
                 for &key in order {
-                    let (title, app_id) = self.foreign_toplevel_window_labels(key);
+                    let (app_id, title) = self.window_labels(key);
                     let activated = !locked && self.wm.focused() == Some(key);
                     let include_fullscreen = manager.version >= FULLSCREEN_STATE_SINCE;
                     let fullscreen = include_fullscreen && self.wm.is_fullscreen(key);

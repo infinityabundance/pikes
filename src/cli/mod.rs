@@ -48,6 +48,12 @@ pub(super) fn take_value(args: &[String], index: &mut usize, flag: &str) -> Resu
         .ok_or_else(|| format!("missing value for {flag}"))
 }
 
+pub(super) fn parse_u64_value(flag: &str, value: &str) -> Result<u64, String> {
+    value
+        .parse::<u64>()
+        .map_err(|_| format!("invalid {flag}: expected unsigned integer"))
+}
+
 /// Shared option accumulator for commands that accept the common client
 /// presentation flags. Each command parses its own extra flags and rejects
 /// duplicates, unknown flags and positional arguments explicitly.

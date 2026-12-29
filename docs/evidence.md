@@ -12929,3 +12929,61 @@ no host devices, no Python). Artifacts are fresh under `lab/artifacts/`.
   1,848,240/1,925,000 B and 515,176/536,000 B; deps 64/70/125; ready RSS
   5,524/6,144 KiB (budget), baseline 5,648/6,144 KiB (footprint); idle CPU
   0 ns / 0 ctx. No ceiling revision.
+
+### D182 evidence — behavior-preserving consolidation and micro-optimization
+
+- **Scope.** Formatting/allocation consolidation only: `src/session/status.rs`
+  (borrowed `writeln!` field output, shared bounded/focus/hex helpers, direct
+  layout strings, borrowed window labels, shared label sources),
+  `src/session/control_plane.rs`, `src/session/input_source.rs`,
+  `src/session/foreign_toplevel.rs`, `src/session/adapter_ipc.rs`,
+  `src/session/mod.rs` -> `src/session/snapshot.rs` helper relocation,
+  `src/core/input.rs` bounded allocation removal, `src/cli/status.rs` shared
+  field renderer, `src/cli/{mod,events,wait}.rs` shared numeric parser,
+  `src/control_cli.rs` shared JSON field/human helpers and `src/omarchy.rs`
+  shared CSS fallback. No protocol/contract/diagnose/status/log/wire changes,
+  no new crate/dependency and no ceiling revision.
+- **Baseline (this run, before changes):** authority production **42,874 /
+  43,100 SLOC** in 49 files (`src/session/mod.rs` raw 6,822/6,830); adapter
+  Rust 4,068/4,090; Lua shim 794/800; client presentation 3,271/3,300;
+  renderer 1,936/1,980; nested presenter 1,266/1,300; deployment **53,415 /
+  53,800 SLOC**; authority unstripped 36,570,168/37,300,000 B and stripped
+  **4,281,216 / 4,300,000 B** (18,784 B headroom); deployment stripped
+  5,418,488/5,430,000 B (11,512 B headroom); adapter 2,096,352/622,096 B;
+  Hyprland adapter 1,848,240/515,176 B; deps 64/70/125; ready RSS
+  5,484/6,144 KiB (budget), baseline 5,488/6,144 KiB (footprint); idle CPU
+  0 ns / 0 ctx; `budget_verdict=PASS`, footprint `budget_verdict=yes`.
+- **After (fresh D182 validation):** authority production **42,642 / 43,100
+  SLOC** in 49 files (-232; headroom 458), `src/session/mod.rs` raw
+  **6,719/6,830** (-103; headroom 111), adapter Rust 4,068/4,090 unchanged,
+  Lua shim 794/800 unchanged, client presentation **3,215/3,300** (-56),
+  renderer 1,936/1,980 and nested presenter 1,266/1,300 unchanged,
+  deployment **53,127/53,800 SLOC** (-288; headroom 673); authority
+  unstripped **36,174,480/37,300,000 B** (-395,688 B) and stripped
+  **4,233,616/4,300,000 B** (-47,600 B; headroom 66,384 B); deployment
+  stripped **5,370,888/5,430,000 B** (-47,600 B; headroom 59,112 B); adapter
+  2,096,352/622,096 B and Hyprland adapter 1,848,240/515,176 B unchanged;
+  deps 64/70/125 unchanged; ready RSS 5,580/6,144 KiB (budget), baseline
+  5,620/6,144 KiB (footprint), both PASS (no RSS reduction claimed); idle
+  CPU 0 ns / 0 ctx.
+- **Commands actually run (bounded lab, `./lab/run` only):** `doctor` PASS;
+  `fmt-1798543027` PASS; `clippy-1798543029` PASS; `test-1798543046`
+  **602 passed / 0 failed / 47 ignored** (81 s, peak 2,662,273,024 B,
+  swap.max=0, oom_kill=0); `shell-1798543244` input_source 11/0 PASS;
+  `lua-adapter-court-1798543130` PASS (`records=190 native=51 aliases=88
+  globals=51 skipped=62`, `keys_unsupported:8`);
+  `usability-court-1798543231` and `-1798543237` PASS 1/1 each (pinned
+  install `190/51/88/51 skipped=62 rejected=0`); `lock-court-1798543140`
+  PASS 4/0; `wm-court-1798543142` PASS 2/0; `omarchy-court-1798543146`
+  PASS 7/0; `capture-court-1798543143` PASS 1/0 (`captured_hashes=3`);
+  `budget-1798543250` PASS (`budget_verdict=PASS`, 54 s, peak
+  1,070,784,512 B, swap.max=0, oom_kill=0, perf/interference gates PASS);
+  `footprint-1798543309` `budget_verdict=yes`. Separate `bench`: NOT RUN
+  (budget includes the same-backend benchmark/perf-court gates).
+- **Remaining unverified / SKIP.** Actual audio/brightness/media/screenshot
+  effects remain SKIP; physical GPU/seat/login, multi-monitor and real-shell
+  wheel injection remain unverified. No behavioral delta is expected:
+  status/diagnose/omarchy/journal/CLI byte output is asserted unchanged by the
+  full suite and courts.
+- **Reverse if:** any output byte/field count/order, pinned install count,
+  court result or measured budget regresses.

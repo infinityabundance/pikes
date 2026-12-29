@@ -12983,3 +12983,77 @@ integration or model is implemented.
   leaks to the client or changes workspace while locked, worker recovery or
   generation replacement loses wheel bindings, or pinned counts/budgets
   drift without evidence.
+
+## D182 — Behavior-preserving consolidation and micro-optimization pass
+
+- **Findings.** Budgets were nearly exhausted (authority 42,874/43,100 SLOC,
+  stripped 4,281,216/4,300,000 B, deployment stripped 5,418,488/5,430,000 B,
+  `src/session/mod.rs` raw 6,822/6,830 lines), leaving little headroom for the
+  next consumer feature. The authority status formatter and CLI human renderer
+  repeated identical label matches and per-field `push_str(&format!(...))`
+  temporaries; several formatting/validation helpers were duplicated and
+  consumed heap allocations per status/request and per layout entry.
+- **Implementation (no behavior/contract change; no ceiling revision).**
+  `src/session/status.rs`: replaced per-field `push_str(&format!(...))` with
+  `writeln!` into the existing buffer (shared `write_field!` helper), added one
+  bounded status truncation helper and one shared focus-field writer, wrote
+  layout entry text directly into the output string (no per-entry `Vec`/String
+  join), borrowed `window_labels` instead of cloning app_id/title, wrote hex
+  directly into the target buffer, and reused shared `reader_epoch_entries`,
+  `theme_source_label`, `trusted_locker_policy_label`, and
+  `control_plane` presentation/phase/fault/snapshot label helpers. Moved
+  `hex_encode` out of `src/session/mod.rs`. `src/session/control_plane.rs`
+  shares those label helpers and delegates reader-epoch/theme lookup.
+  `src/session/input_source.rs` returns borrowed/static labels for
+  status name/caps; `src/session/foreign_toplevel.rs` reuses `window_labels`;
+  `src/session/adapter_ipc.rs` shares `bindings_mode_label`.
+  `src/session/mod.rs` -> `src/session/snapshot.rs`: moved snapshot-specific
+  `copy_rows_volatile`, `build_sealed_snapshot` and `snapshot_reject_reason`
+  (total SLOC unchanged; mod.rs raw 6,822 -> 6,719 lines). `src/core/input.rs`
+  removed the bounded `BTreeSet` allocation from `reconcile_serial_references`.
+  `src/cli/status.rs`: one macro-driven field list drives plain and JSON
+  status output and numeric fields write directly without per-field
+  `to_string` allocations. `src/cli/{mod,events,wait}.rs` share one
+  `parse_u64_value`; `src/control_cli.rs` consolidates repeated JSON field
+  extraction and human-field closure helpers; `src/omarchy.rs` shares one
+  theme CSS fallback helper. No new crate, dependency, protocol version,
+  diagnose/status field, log format or wire change; no code moved out of a
+  measured boundary or excluded.
+- **Measured reduction (baseline -> after; same fresh bounded lab).**
+  Authority production 42,874/43,100 -> **42,642/43,100 SLOC** in 49 files
+  (-232; headroom 458); `src/session/mod.rs` raw 6,822/6,830 ->
+  **6,719/6,830** (-103; headroom 111; top module now 5,414 SLOC); adapter
+  Rust 4,068/4,090 unchanged; Lua shim 794/800 unchanged; client presentation
+  3,271/3,300 -> **3,215/3,300** (-56); renderer 1,936/1,980 and nested
+  presenter 1,266/1,300 unchanged; deployment 53,415/53,800 ->
+  **53,127/53,800 SLOC** (-288; headroom 673). Authority unstripped
+  36,570,168 -> **36,174,480 B** (-395,688 B); stripped 4,281,216 ->
+  **4,233,616 / 4,300,000 B** (-47,600 B; headroom 66,384 B); deployment
+  stripped 5,418,488 -> **5,370,888 / 5,430,000 B** (-47,600 B; headroom
+  59,112 B); adapter binaries unchanged (2,096,352 / 622,096 B and
+  1,848,240 / 515,176 B); deps 64/70/125 unchanged. Ready RSS measured
+  5,580/6,144 KiB (budget) and baseline 5,620/6,144 KiB (footprint); both
+  PASS and within normal run-to-run variation (no RSS reduction claimed).
+  Idle CPU 0 ns / 0 ctx.
+- **Tests/courts (fresh bounded lab, `./lab/run` only).** `doctor` PASS (uid
+  1000, 4 GiB/0 swap/2 CPU/256 PID); `fmt-1798543027` PASS;
+  `clippy-1798543029` PASS; `test-1798543046` **602 passed / 0 failed /
+  47 ignored**; focused `shell-1798543244` input_source 11/0 PASS;
+  `lua-adapter-court-1798543130` PASS (`records=190 native=51 aliases=88
+  globals=51 skipped=62`, `keys_unsupported:8`); `usability-court-1798543231`
+  and `-1798543237` PASS 1/1 each; `lock-court-1798543140` PASS 4/0;
+  `wm-court-1798543142` PASS 2/0; `omarchy-court-1798543146` PASS 7/0;
+  `capture-court-1798543143` PASS 1/0; `budget-1798543250` PASS
+  (`budget_verdict=PASS`, 54 s, peak 1,070,784,512 B, swap.max=0,
+  oom_kill=0, perf/interference gates PASS); `footprint-1798543309`
+  `budget_verdict=yes`. Separate `bench` suite: NOT RUN (budget includes the
+  same-backend benchmark/perf-court gates); platform/audio SKIPs unchanged.
+- **Non-claims / SKIPs.** No protocol, contract, diagnose field count/
+  schema, status/log format, locking, recovery, input or wire behavior change.
+  Actual audio/brightness/media/screenshot effects remain SKIP; physical
+  GPU/seat/login, multi-monitor and real-shell mouse wheel injection remain
+  unverified. No ceiling revision; performance claims limited to the bounded
+  lab guards.
+- **Reverse if:** any status/diagnose/omarchy/journal/CLI output byte or field
+  order changes, a pinned install count or court result changes, or the
+  measured SLOC/binary/RSS budgets regress.

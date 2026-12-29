@@ -32,7 +32,7 @@ use crate::core::journal::{
 };
 use crate::core::MAX_IN_FLIGHT;
 
-fn presentation_mode_label(in_process: bool) -> &'static str {
+pub(super) fn presentation_mode_label(in_process: bool) -> &'static str {
     if in_process {
         "in-process"
     } else {
@@ -40,7 +40,7 @@ fn presentation_mode_label(in_process: bool) -> &'static str {
     }
 }
 
-fn worker_phase_label(phase: WorkerPhase) -> &'static str {
+pub(super) fn worker_phase_label(phase: WorkerPhase) -> &'static str {
     match phase {
         WorkerPhase::Starting => "starting",
         WorkerPhase::Running => "running",
@@ -49,7 +49,7 @@ fn worker_phase_label(phase: WorkerPhase) -> &'static str {
     }
 }
 
-fn fault_last_class_label(reason: Option<FailureReason>) -> &'static str {
+pub(super) fn fault_last_class_label(reason: Option<FailureReason>) -> &'static str {
     match reason {
         None => "none",
         Some(FailureReason::Exit) => "exit",
@@ -61,7 +61,7 @@ fn fault_last_class_label(reason: Option<FailureReason>) -> &'static str {
     }
 }
 
-fn snapshot_transport_label(transport: SnapshotTransport) -> &'static str {
+pub(super) fn snapshot_transport_label(transport: SnapshotTransport) -> &'static str {
     match transport {
         SnapshotTransport::Copy => "copy",
         SnapshotTransport::Mapped => "mapped",
@@ -85,26 +85,6 @@ fn layer_kind_label(kind: LayerKind) -> &'static str {
 impl SessionState {
     fn control_locked(&self) -> bool {
         self.core.lock_active() || self.lock_phase != SessionLockPhase::Unlocked
-    }
-
-    fn control_reader_epoch_entries(&self) -> usize {
-        self.snapshots
-            .values()
-            .map(|entry| entry.sent_epochs.len())
-            .sum::<usize>()
-            + self
-                .arena_retire
-                .iter()
-                .map(|record| record.reader_epochs.len())
-                .sum::<usize>()
-    }
-
-    fn control_theme_source(&self) -> &'static str {
-        if self.theme_background.is_some() {
-            "file"
-        } else {
-            "default"
-        }
     }
 
     fn control_peer_is_same_uid(peer: Option<ControlPeer>) -> bool {
@@ -425,8 +405,8 @@ impl SessionState {
                 w.bool("visible", visible);
                 w.bool("scene_present", scene.is_some());
                 w.u64("scene_generation", scene_generation);
-                w.text("app_id", &app_id);
-                w.text("title", &title);
+                w.text("app_id", app_id);
+                w.text("title", title);
                 window_items.push(w.finish()?);
             }
         }
@@ -605,7 +585,7 @@ impl SessionState {
                 None => (0, 0, 0, 0),
             };
         let mut b = SchemaBuilder::new(&INSPECT_RESOURCES_SCHEMA);
-        let reader_epoch_entries = self.control_reader_epoch_entries();
+        let reader_epoch_entries = self.reader_epoch_entries();
         self.control_common(&mut b, "inspect");
         b.label("target", "resources");
         b.u64("snapshots", self.snapshots.len() as u64);
@@ -685,14 +665,7 @@ impl SessionState {
             self.lock_outputs_secure_verified() as u64,
         );
         b.u64("lock_required_generation", self.lock_required_generation);
-        b.label(
-            "trusted_locker_policy",
-            if self.config.trusted_lockers.is_empty() {
-                "none"
-            } else {
-                "configured"
-            },
-        );
+        b.label("trusted_locker_policy", self.trusted_locker_policy_label());
         b.u64("trusted_lockers", self.config.trusted_lockers.len() as u64);
         b.label("input_source_policy", self.input_source_policy_label());
         b.bool("input_source_enabled", self.config.input_source_enabled);
@@ -700,15 +673,8 @@ impl SessionState {
             "input_source_trusted_sources",
             self.config.trusted_input_sources.len() as u64,
         );
-        b.label("theme_source", self.control_theme_source());
-        b.label(
-            "bindings_mode",
-            if self.adapter.bindings_active() {
-                "configured"
-            } else {
-                "default"
-            },
-        );
+        b.label("theme_source", self.theme_source_label());
+        b.label("bindings_mode", self.adapter.bindings_mode_label());
         b.u64("bindings_generation", self.adapter.bindings_generation());
         b.u64("bindings_records", self.adapter.bindings_records() as u64);
         b.bool(
@@ -902,8 +868,8 @@ impl SessionState {
             if let Some(stack) = stack_index {
                 b.u64("stack_index", u64::from(stack));
             }
-            b.text("app_id", &app_id);
-            b.text("title", &title);
+            b.text("app_id", app_id);
+            b.text("title", title);
         }
         if explain {
             let explain_json = self.control_surface_explain(

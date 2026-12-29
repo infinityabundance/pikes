@@ -14,7 +14,8 @@ use pikes::core::control::{push_json_string, ControlCommand, JsonValue};
 
 use super::style::{display_text, ColorChoice, Style};
 use super::{
-    control_value, resolve_runtime_dir, resolve_style, take_value, CliOutput, CommonFlags,
+    control_value, parse_u64_value, resolve_runtime_dir, resolve_style, take_value, CliOutput,
+    CommonFlags,
 };
 
 const EVENTS_USAGE: &str = "usage: pikes events [--runtime-dir DIR] [--since N] [--follow] [--jsonl] [--json] [--interval-ms N] [--color auto|always|never] [--no-animation]\n\n--runtime-dir DIR selects a session explicitly; otherwise PIKES_RUNTIME_DIR or exactly one\nunambiguous live session under $XDG_RUNTIME_DIR/pikes is used.\n--jsonl emits one compact canonical event record per line (no wrapper, no ANSI); event records have no \"type\" field.\nAn explicit resync control line {\"type\":\"resync\",\"required\":true,...} is emitted when history is incomplete.\n--follow tails the bounded authority event journal from --since N or from the current newest sequence.\n--follow --json and --jsonl --json are rejected.\n--interval-ms N (20..=1000, default 100) is the poll interval when caught up.\n";
@@ -55,12 +56,6 @@ struct EventsOptions {
     color: ColorChoice,
     no_animation: bool,
     help: bool,
-}
-
-fn parse_u64_value(flag: &str, value: &str) -> Result<u64, String> {
-    value
-        .parse::<u64>()
-        .map_err(|_| format!("invalid {flag}: expected unsigned integer"))
 }
 
 fn parse_events_options(args: &[String]) -> Result<EventsOptions, String> {

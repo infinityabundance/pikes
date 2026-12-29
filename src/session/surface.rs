@@ -2436,7 +2436,7 @@ impl SessionState {
                     });
                 } else {
                     self.record_journal(JournalEvent::SnapshotRejected {
-                        reason: snapshot_reject_reason(&reason),
+                        reason: super::snapshot::snapshot_reject_reason(&reason),
                     });
                 }
                 self.set_last_error(format!("snapshot rejected: {reason}"));
