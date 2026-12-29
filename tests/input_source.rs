@@ -1791,16 +1791,25 @@ fn input_source_epoch_fencing_revokes_retired_worker_and_releases_held_state() {
     sess.quit();
 }
 
-fn send_keymap_chunks(broker: &mut FakeBroker, text: &[u8]) {
-    let mut hex = String::with_capacity(text.len() * 2);
+fn keymap_hex(bytes: &[u8]) -> String {
     const DIGITS: &[u8; 16] = b"0123456789abcdef";
-    for byte in text {
+    let mut hex = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
         hex.push(DIGITS[(byte >> 4) as usize] as char);
         hex.push(DIGITS[(byte & 15) as usize] as char);
     }
-    for chunk in hex.as_bytes().chunks(1800) {
-        let hex = std::str::from_utf8(chunk).expect("hex ascii");
-        broker.send(&format!("keymap {} {hex}", text.len()));
+    hex
+}
+
+fn send_keymap_chunk(broker: &mut FakeBroker, total: usize, offset: usize, chunk: &[u8]) {
+    broker.send(&format!("keymap {total} {offset} {}", keymap_hex(chunk)));
+}
+
+fn send_keymap_chunks(broker: &mut FakeBroker, text: &[u8]) {
+    let mut offset = 0;
+    for chunk in text.chunks(900) {
+        send_keymap_chunk(broker, text.len(), offset, chunk);
+        offset += chunk.len();
     }
 }
 
@@ -1856,7 +1865,7 @@ fn keymap_descriptor_install_is_atomic_bounded_retained_and_recovered() {
     let mut pointer_only = FakeBroker::connect(&sess);
     pointer_only.hello("pointer", "pointer-only");
     wait_source_connected(&sess);
-    pointer_only.send("keymap 1 00");
+    pointer_only.send("keymap 1 0 00");
     let st = wait_status(&sess, "pointer-only keymap rejected", |s| {
         s.get("input_source_connected").is_some_and(|v| v == "0")
             && s.get("input_source_rejected").is_some_and(|v| v == "1")
@@ -1905,7 +1914,7 @@ fn keymap_descriptor_install_is_atomic_bounded_retained_and_recovered() {
             && s.get("keymap_last_error")
                 .is_some_and(|v| v == "keymap_structure")
     });
-    broker.send(&format!("keymap {} 00", 256 * 1024 + 1));
+    broker.send(&format!("keymap {} 0 00", 256 * 1024 + 1));
     wait_status(&sess, "oversized keymap total rejected", |s| {
         s.get("keymap_rejected").is_some_and(|v| v == "2")
             && s.get("keymap_last_error")
@@ -1983,11 +1992,11 @@ fn keymap_chunks_are_fenced_across_worker_epochs() {
     );
     assert_eq!(st["keymap_generation"], "2");
     assert_eq!(st["keymap_installs"], "1");
-    let mut late = format!("keymap {} ", TINY.len());
-    for byte in TINY.as_bytes() {
-        late.push_str(&format!("{byte:02x}"));
-    }
-    old.send_allowing_closure(&late);
+    old.send_allowing_closure(&format!(
+        "keymap {} 0 {}",
+        TINY.len(),
+        keymap_hex(TINY.as_bytes())
+    ));
     client
         .pump(Duration::from_millis(50))
         .expect("pump fenced keymap");
@@ -2014,5 +2023,208 @@ fn keymap_chunks_are_fenced_across_worker_epochs() {
             && s.get("keymap_installs").is_some_and(|v| v == "2")
     });
     assert_eq!(st["keymap_rejected"], "0");
+    sess.quit();
+}
+
+#[test]
+fn interrupted_keymap_transfer_is_discarded_and_replacement_installs_exactly() {
+    const KEYMAP_A: &str = "xkb_keymap { xkb_keycodes \"t\" { <A> = 38; }; xkb_types \"t\" { type \"ONE_LEVEL\" { modifiers = None; map[None] = Level1; }; }; xkb_symbols \"t\" { key <A> { [ a ] }; modifier_map Shift { <A> }; }; };";
+    const KEYMAP_B: &str = "xkb_keymap { xkb_keycodes \"t\" { <A> = 38; }; xkb_types \"t\" { type \"ONE_LEVEL\" { modifiers = None; map[None] = Level1; }; }; xkb_symbols \"t\" { key <A> { [ b ] }; modifier_map Shift { <A> }; }; };";
+    assert_eq!(KEYMAP_A.len(), KEYMAP_B.len());
+    let a = KEYMAP_A.as_bytes();
+    let b = KEYMAP_B.as_bytes();
+    let total = a.len();
+    let part = total / 3;
+    let (a1, rest) = a.split_at(part);
+    let (a2, a3) = rest.split_at(part);
+    let (b1, rest) = b.split_at(part);
+    let (b2, b3) = rest.split_at(part);
+    let mut expected_a = a.to_vec();
+    expected_a.push(0);
+    let mut expected_b = b.to_vec();
+    expected_b.push(0);
+
+    let mut sess = SessionProc::launch_with_input_source_epoch_fence(1000, 3000);
+    sess.wait_epoch_running(1, T);
+    let mut client = connect_seat_client(&sess);
+    client.commit_frame(1, T).expect("commit frame");
+    client
+        .wait_keyboard_enter_count(1, T)
+        .expect("keyboard focus");
+    client.wait_keymap_count(1, T).expect("default keymap");
+    let default_bytes = client.keymaps()[0].bytes.clone();
+    assert_eq!(status_u64(&sess.status(), "keymap_generation"), 1);
+
+    let pid1 = sess.worker_pid();
+    let (epoch1, token1) = sess
+        .input_epoch_token_args(pid1)
+        .expect("epoch 1 input token");
+    let mut old = FakeBroker::connect(&sess);
+    old.hello_epoch("keyboard", "old-transfer", epoch1, &token1);
+    wait_source_connected(&sess);
+    let mut events = status_u64(&sess.status(), "input_source_events");
+
+    // Start a transfer of KEYMAP_A and stage only the first two chunks.
+    send_keymap_chunk(&mut old, total, 0, a1);
+    send_keymap_chunk(&mut old, total, part, a2);
+    events += 2;
+    wait_status(&sess, "partial transfer staged", |s| {
+        status_u64(s, "input_source_events") >= events
+    });
+    let st = sess.status();
+    assert_eq!(st["keymap_generation"], "1");
+    assert_eq!(st["keymap_installs"], "0");
+    assert_eq!(st["keymap_rejected"], "0");
+    assert_eq!(client.keymaps().len(), 1);
+
+    // Kill the worker mid-transfer: the incomplete staged bytes are discarded,
+    // the last-known-good descriptor is retained and the rejection is bounded.
+    sess.kill_worker(Signal::KILL);
+    let st = wait_status(&sess, "worker fence discards partial keymap", |s| {
+        s.get("phase").is_some_and(|v| v == "running")
+            && s.get("epoch")
+                .and_then(|v| v.parse::<u64>().ok())
+                .is_some_and(|v| v > epoch1)
+            && s.get("input_source_connected").is_some_and(|v| v == "0")
+            && s.get("keymap_rejected").is_some_and(|v| v == "1")
+    });
+    assert_eq!(st["keymap_generation"], "1");
+    assert_eq!(st["keymap_installs"], "0");
+    assert_eq!(st["keymap_last_error"], "keymap_interrupted");
+    let pid2: u32 = st["worker_pid"].parse().expect("replacement pid");
+    let (epoch2, token2) = sess
+        .input_epoch_token_args(pid2)
+        .expect("replacement input token");
+
+    // The retired connection cannot finish the old transfer.
+    old.send_allowing_closure(&format!("keymap {total} {} {}", part * 2, keymap_hex(a3)));
+    client
+        .pump(Duration::from_millis(50))
+        .expect("pump fenced keymap");
+    assert_eq!(client.keymaps().len(), 1);
+    assert_eq!(sess.status()["keymap_generation"], "1");
+
+    let mut replacement = FakeBroker::connect(&sess);
+    replacement.hello_epoch("keyboard", "replacement-transfer", epoch2, &token2);
+    wait_source_connected(&sess);
+    events = status_u64(&sess.status(), "input_source_events");
+
+    // A continuation for the same total with no active transfer is rejected;
+    // the replacement's transfer can never splice the old partial bytes.
+    send_keymap_chunk(&mut replacement, total, part * 2, a3);
+    events += 1;
+    let st = wait_status(&sess, "stale continuation rejected", |s| {
+        status_u64(s, "input_source_events") >= events
+    });
+    assert_eq!(st["keymap_rejected"], "2");
+    assert_eq!(st["keymap_last_error"], "keymap_interrupted");
+    assert_eq!(st["keymap_generation"], "1");
+    assert_eq!(st["keymap_installs"], "0");
+    assert_eq!(client.keymaps().len(), 1);
+
+    // Stage KEYMAP_B (same total as A) partially: last-known-good retained.
+    send_keymap_chunk(&mut replacement, total, 0, b1);
+    send_keymap_chunk(&mut replacement, total, part, b2);
+    events += 2;
+    let st = wait_status(&sess, "replacement partial staged", |s| {
+        status_u64(s, "input_source_events") >= events
+    });
+    assert_eq!(st["keymap_generation"], "1");
+    assert_eq!(st["keymap_installs"], "0");
+    assert_eq!(st["keymap_rejected"], "2");
+    assert_eq!(client.keymaps().len(), 1);
+    assert_eq!(client.keymaps()[0].bytes, default_bytes);
+
+    // Completing B installs exactly B, never mixed with A's staged prefix.
+    send_keymap_chunk(&mut replacement, total, part * 2, b3);
+    events += 1;
+    let st = wait_status(&sess, "replacement keymap installed", |s| {
+        status_u64(s, "input_source_events") >= events
+            && s.get("keymap_generation").is_some_and(|v| v == "2")
+    });
+    assert_eq!(st["keymap_installs"], "1");
+    assert_eq!(st["keymap_rejected"], "2");
+    assert_eq!(st["keymap_last_error"], "-");
+    client.wait_keymap_count(2, T).expect("replacement keymap");
+    assert_eq!(client.keymaps()[1].bytes, expected_b);
+    assert_eq!(client.keymaps()[1].size as usize, expected_b.len());
+
+    // Post-completion chunk cannot append to the completed transfer.
+    send_keymap_chunk(&mut replacement, total, part, b2);
+    events += 1;
+    let st = wait_status(&sess, "post-completion chunk rejected", |s| {
+        status_u64(s, "input_source_events") >= events
+    });
+    assert_eq!(st["keymap_rejected"], "3");
+    assert_eq!(st["keymap_last_error"], "keymap_interrupted");
+    assert_eq!(st["keymap_generation"], "2");
+    assert_eq!(st["keymap_installs"], "1");
+    assert_eq!(client.keymaps().len(), 2);
+
+    // Explicit offset semantics: wrong and duplicated offsets reject and
+    // abandon; offset 0 starts a fresh transfer discarding the partial.
+    send_keymap_chunk(&mut replacement, total, 0, a1);
+    events += 1;
+    wait_status(&sess, "offset start staged", |s| {
+        status_u64(s, "input_source_events") >= events
+    });
+    send_keymap_chunk(&mut replacement, total, part + 1, a2);
+    events += 1;
+    let st = wait_status(&sess, "wrong offset rejected", |s| {
+        status_u64(s, "input_source_events") >= events
+    });
+    assert_eq!(st["keymap_rejected"], "4");
+    assert_eq!(st["keymap_last_error"], "keymap_offset");
+    assert_eq!(st["keymap_generation"], "2");
+    send_keymap_chunk(&mut replacement, total, part, a2);
+    events += 1;
+    let st = wait_status(&sess, "continuation after abandon rejected", |s| {
+        status_u64(s, "input_source_events") >= events
+    });
+    assert_eq!(st["keymap_rejected"], "5");
+    assert_eq!(st["keymap_last_error"], "keymap_interrupted");
+    send_keymap_chunk(&mut replacement, total, 0, a1);
+    send_keymap_chunk(&mut replacement, total, part, a2);
+    send_keymap_chunk(&mut replacement, total, part, a2);
+    events += 3;
+    let st = wait_status(&sess, "duplicate offset rejected", |s| {
+        status_u64(s, "input_source_events") >= events
+    });
+    assert_eq!(st["keymap_rejected"], "6");
+    assert_eq!(st["keymap_last_error"], "keymap_offset");
+    assert_eq!(st["keymap_generation"], "2");
+    send_keymap_chunk(&mut replacement, total, part * 2, a3);
+    events += 1;
+    let st = wait_status(&sess, "post-duplicate continuation rejected", |s| {
+        status_u64(s, "input_source_events") >= events
+    });
+    assert_eq!(st["keymap_rejected"], "7");
+    assert_eq!(st["keymap_last_error"], "keymap_interrupted");
+
+    // Offset 0 after a staged partial resets and installs A exactly.
+    send_keymap_chunk(&mut replacement, total, 0, a1);
+    send_keymap_chunk(&mut replacement, total, 0, a);
+    events += 2;
+    let st = wait_status(&sess, "offset zero reset installs A", |s| {
+        status_u64(s, "input_source_events") >= events
+            && s.get("keymap_generation").is_some_and(|v| v == "3")
+    });
+    assert_eq!(st["keymap_installs"], "2");
+    assert_eq!(st["keymap_rejected"], "7");
+    assert_eq!(st["keymap_last_error"], "-");
+    client.wait_keymap_count(3, T).expect("reset keymap");
+    assert_eq!(client.keymaps()[2].bytes, expected_a);
+
+    // A chunk after completion still cannot append to the active keymap.
+    send_keymap_chunk(&mut replacement, total, 1, &a[1..]);
+    events += 1;
+    let st = wait_status(&sess, "final post-completion rejected", |s| {
+        status_u64(s, "input_source_events") >= events
+    });
+    assert_eq!(st["keymap_rejected"], "8");
+    assert_eq!(st["keymap_last_error"], "keymap_interrupted");
+    assert_eq!(st["keymap_generation"], "3");
+    assert_eq!(st["keymap_installs"], "2");
+    assert_eq!(client.keymaps().len(), 3);
     sess.quit();
 }

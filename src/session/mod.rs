@@ -5491,6 +5491,7 @@ impl SessionState {
         self.adapter.cleanup();
         self.input_source = None;
         self.input_source_pending.clear();
+        self.keymap.discard_pending();
         self.capture_drain_transport();
         let _ = fs::remove_file(self.runtime_dir.join(&self.config.socket_name));
         let _ = fs::remove_file(&lock_socket_path);

@@ -350,9 +350,9 @@ impl InputBroker {
 
     fn keymap(&mut self, text: &[u8]) {
         let hex = hex_bytes(text).replace(' ', "");
-        for chunk in hex.as_bytes().chunks(1800) {
+        for (index, chunk) in hex.as_bytes().chunks(1800).enumerate() {
             let chunk = std::str::from_utf8(chunk).expect("hex ascii");
-            self.send(&format!("keymap {} {chunk}", text.len()));
+            self.send(&format!("keymap {} {} {chunk}", text.len(), index * 900));
         }
     }
 }

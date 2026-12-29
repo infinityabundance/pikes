@@ -586,7 +586,7 @@ invariants are specified in §25 (not present at M0).
   active trusted source, replaceable only after broker identity and the bounded
   `hello` handshake succeed (§26/§29; default fail-closed without
   `--trusted-input-source PATH`). It accepts bounded normalized lines (`hello`,
-  `key`, `modifiers`, `keymap <total> <hex>`, `pointer-move`, `pointer-button`,
+  `key`, `modifiers`, `keymap <total> <offset> <hex>`, `pointer-move`, `pointer-button`,
   `pointer-axis`) and never opens device nodes; see §26 for the protocol,
   bounds, capability checks, keymap staging, held-state release and lock
   isolation. Status keys: `input_source_enabled`, `input_source_connected`,
@@ -1636,11 +1636,12 @@ full 100k campaign).
   keys; `ONE_LEVEL`/`TWO_LEVEL` and `modifier_map` for Shift/Lock/Control/
   Mod1/Mod2/Mod4), validated with `xkbcli compile-keymap` (rc=0). A trusted
   admitted input source with the keyboard capability and current epoch may
-  stage a keymap through bounded `keymap <total> <hex>` chunks (≤256 KiB,
-  ≤900 decoded bytes per chunk); only a complete valid text is atomically
-  installed, invalid/oversized/interrupted input retains the last-known-good
-  descriptor, and the descriptor/modifier map survive keyboards and worker
-  replacement. Modifier role masks are resolved from the installed keymap's
+  stage a keymap through bounded `keymap <total> <offset> <hex>` chunks
+  (≤256 KiB, ≤900 decoded bytes per chunk; offset 0 starts a transfer and
+  later chunks must match the exact next offset and total, per §88/D187);
+  only a complete valid text is atomically installed, invalid/oversized/
+  interrupted input retains the last-known-good descriptor, and the
+  descriptor/modifier map survive keyboards and worker replacement. Modifier role masks are resolved from the installed keymap's
   `modifier_map` declarations (`Shift`=1, `Control`=4, `Mod1`=8, `Mod4`=64;
   absent declarations yield no mask) and canonicalized for authority binding
   dispatch, so SUPER bindings continue to work with installed US/de keymaps.
@@ -3592,9 +3593,18 @@ no nested/physical session evidence.
   `hello caps=<keyboard,pointer subset> name=<1..=31 [A-Za-z0-9_.-]>`
   (capabilities required, duplicate/unknown caps rejected). Subsequent typed
   events: `key <u32> pressed|released`, `modifiers <u32> <u32> <u32> <u32>`,
-  `keymap <total> <hex>` (≤256 KiB decoded total, ≤900 decoded bytes per
-  chunk, even hex digits), `pointer-move <i32> <i32>`,
-  `pointer-button <u32> pressed|released`, `pointer-axis <axis_u32> <f64>`.
+  `keymap <total> <offset> <hex>` (≤256 KiB decoded total, ≤900 decoded bytes
+  per chunk, even hex digits, `0 <= offset < total`), `pointer-move <i32>
+  <i32>`, `pointer-button <u32> pressed|released`, `pointer-axis <axis_u32>
+  <f64>`. Offset 0 explicitly starts a new transfer and discards any prior
+  partial; nonzero chunks must match the staged total and exact next expected
+  offset. Out-of-order, duplicate, overlapping, wrong-total, out-of-range,
+  oversized, malformed and post-completion chunks are rejected with bounded
+  `keymap_chunk`/`keymap_offset`/`keymap_interrupted`/`keymap_overflow`/
+  `keymap_hex` diagnostics and abandon staging without altering the active
+  descriptor. Incomplete staged bytes are also discarded on input-source
+  retirement/replacement/disconnect/rejection, worker-epoch fence and session
+  reset while the last-known-good descriptor is retained (D187/§88).
   Events require the matching announced capability and current source epoch;
   `keymap` requires the keyboard capability, validates/stages outside any
   client-visible state, installs atomically only on a complete valid NUL-free
@@ -6297,7 +6307,7 @@ already-published frame (the presenter never owns protocol/scene state and
 **Real parent input bridge.** A dedicated parent Wayland queue thread receives
 `wl_seat` keyboard/pointer events and writes normalized bounded lines to the
 authority's private `input.sock` (`hello caps=keyboard,pointer name=pikes-nested`,
-`key <evdev> pressed|released`, `modifiers ...`, `keymap <total> <hex>`,
+`key <evdev> pressed|released`, `modifiers ...`, `keymap <total> <offset> <hex>`,
 `pointer-move x y`, `pointer-button <button> pressed|released`,
 `pointer-axis <0|1> value`). Parent `wl_keyboard.keymap` (`XKB_V1`) text is
 read bounded (≤256 KiB from a regular file descriptor), stripped of trailing
@@ -10553,24 +10563,28 @@ accelerated paths.
   keys), sealed NUL-terminated in a memfd. Each keyboard send opens a fresh
   independent file description of the retained memfd so SCM_RIGHTS clients do
   not share offsets. `ModifierMap` resolves role masks from the installed
+  `ModifierMap` resolves role masks from the installed
   keymap's `modifier_map` declarations; absent roles yield zero masks instead
-  of guessed bits. `KeymapState` stages sequential `keymap <total> <hex>`
-  chunks (≤256 KiB total, ≤900 decoded bytes/chunk, even hex, NUL-free valid
-  UTF-8 structure with `xkb_keymap`/`xkb_symbols` and at least one resolved
-  role), installs only a complete valid text atomically, retains the
+  of guessed bits. `KeymapState` stages offset-tagged `keymap <total> <offset>
+  <hex>` chunks (extended by D187 from the D175 `keymap <total> <hex>`
+  format; ≤256 KiB total, ≤900 decoded bytes/chunk, even hex, offset 0 starts
+  and resets a transfer, exact next offset required, NUL-free valid UTF-8
+  structure with `xkb_keymap`/`xkb_symbols` and at least one resolved role),
+  installs only a complete valid text atomically, retains the
   last-known-good descriptor on invalid/oversized/interrupted/overflow input,
-  and survives keyboards and worker replacement. Replacement resends the
-  descriptor and current modifiers to all live keyboards and bumps state
-  generation.
-- **Input-source security/bounds.** `keymap <total> <hex>` is accepted only
-  from the active trusted admitted source (same-uid + allowlisted executable
-  handshake) with announced keyboard capability and current worker epoch;
-  pointer-only sources, stale/retired epochs, malformed/odd/non-hex chunks and
-  oversized totals fail closed without installing or touching lock state (see
-  §26). `MAX_INPUT_LINE_BYTES` is 2048 bytes for 900-byte keymap chunks.
-  Status exposes bounded `keymap_generation`, `keymap_installs`,
-  `keymap_rejected`, `keymap_last_error` (static label or `-`) and never
-  keymap text.
+  discards incomplete staged bytes on input-source retirement/replacement/
+  disconnect/worker-epoch fence/reset (§88), and survives keyboards and worker
+  replacement. Replacement resends the descriptor and current modifiers to all
+  live keyboards and bumps state generation.
+- **Input-source security/bounds.** `keymap <total> <offset> <hex>` is accepted
+  only from the active trusted admitted source (same-uid + allowlisted
+  executable handshake) with announced keyboard capability and current worker
+  epoch; pointer-only sources, stale/retired epochs, malformed/odd/non-hex
+  chunks, wrong/duplicate offsets and oversized totals fail closed without
+  installing or touching lock state (see §26/§88). `MAX_INPUT_LINE_BYTES` is
+  2048 bytes for 900-byte keymap chunks. Status exposes bounded
+  `keymap_generation`, `keymap_installs`, `keymap_rejected`,
+  `keymap_last_error` (static label or `-`) and never keymap text.
 - **Bindings/adapter.** `core/bindings.rs` validates keycodes in
   `1..=MAX_KEYCODE` (0x3ff) and packs chords as `((modifiers & mask) << 10) |
   keycode` so high keycodes cannot collide with modifiers; wayland binding
@@ -10662,7 +10676,7 @@ accelerated paths.
   1b 5b 32 7e`.
 - **International layout and live switch contract.** Real `xkbcli
   compile-keymap --no-pretty --layout {us,de,fr}` text is installed in bounded
-  chunks through trusted input-source `keymap <total> <hex>` lines;
+  chunks through trusted input-source `keymap <total> <offset> <hex>` lines;
   `keymap_generation` 1→5, `keymap_installs` 0→4 and the retained raw
   SurfaceClient descriptor bytes are asserted at each install. German typing
   asserts `über`, `äöüß`, AltGr Mod5 (ISO_Level3_Shift) `@€`, and dead-key
@@ -11171,3 +11185,52 @@ accelerated paths.
   worker recovery loses resized geometry, adapter translate skips a pinned
   resize (or accepts an over-bound/optioned one), or pinned counts/budgets
   regress.
+
+## 88. Fenced and offset-tagged keymap transfer staging (D187)
+
+- **Problem/root cause.** Staged keymap bytes were held separately from the
+  active `KeymapDescriptor`. Input-source retirement/replacement/disconnect and
+  worker-epoch fences released held input and binding state but did not reset a
+  partially staged keymap transfer. A replacement source starting another
+  transfer with the same total length could therefore splice old partial bytes.
+  The completed sealed last-known-good descriptor was already retained
+  correctly and must remain retained.
+- **Trusted internal line protocol (no Wayland/public protocol change).**
+  `keymap <total> <offset> <hex>` replaces `keymap <total> <hex>`. `total` is
+  the decoded keymap byte count (`1..=MAX_KEYMAP_BYTES`, 256 KiB), `offset` is
+  the decoded byte offset of this chunk (`0 <= offset < total`), and `hex` is
+  even ASCII hex of at most 900 decoded bytes (line ≤2048 bytes). Offset `0`
+  always starts a new transfer and discards any previous partial. Every
+  nonzero chunk must match the staged total and the exact next expected offset
+  (`offset == staged_len`). Out-of-order, duplicate, overlapping, wrong-total,
+  out-of-range, oversized, odd/non-hex and post-completion chunks are rejected
+  with bounded `keymap_chunk`/`keymap_offset`/`keymap_interrupted`/
+  `keymap_overflow`/`keymap_hex` diagnostics, abandon that staged transfer and
+  never alter the active descriptor. Only a complete transfer is structurally
+  validated (UTF-8, NUL/control-free except whitespace, `xkb_keymap`/
+  `xkb_symbols`, at least one recognized `modifier_map` role) and installed
+  atomically, bumping `keymap_generation`/`keymap_installs` and clearing
+  `keymap_last_error`. Semantic XKB compilation/validation stays with the
+  external trusted producer; the authority contains no XKB engine/database.
+- **Lifecycle reset.** `KeymapState::discard_pending()` clears an incomplete
+  staged transfer and records one bounded `keymap_interrupted` only when a
+  transfer was in progress, always retaining the active sealed descriptor.
+  It is invoked on input-source retirement/replacement/disconnect/rejection
+  (`release_input_source_state`/`drop_input_source`), worker-epoch fence
+  (`fence_worker_input`) and session cleanup reset.
+- **Senders/tests.** `src/backend/nested_worker.rs` forwards the parent
+  keymap as 900-byte chunks with explicit offsets starting at 0; the usability
+  court broker and input-source helpers use the same format. `session::keymap`
+  unit tests cover offset start/reset, duplicate/out-of-order abandon,
+  overflow, post-completion rejection and lifecycle discard retaining the
+  descriptor. `tests/input_source.rs::interrupted_keymap_transfer_is_discarded_and_replacement_installs_exactly`
+  kills the worker mid-transfer (partial chunks staged), asserts discard with
+  bounded `keymap_rejected=1`/`keymap_last_error=keymap_interrupted`, rejects a
+  same-total stale continuation, verifies the replacement installs exactly its
+  own bytes via the real `SurfaceClient` keymap descriptor oracle, and covers
+  post-completion, wrong-offset, duplicate-offset, offset-0 reset and exact
+  completion; existing install/atomic/retention/recovery/fencing tests remain.
+- **Reverse if:** an incomplete staged keymap survives source retirement/
+  replacement/disconnect/worker-epoch reset, stale or out-of-order chunks can
+  splice into or append to a transfer, a rejected chunk alters the active
+  descriptor, or semantic XKB compilation is moved into the authority.

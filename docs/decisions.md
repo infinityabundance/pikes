@@ -12468,8 +12468,10 @@ integration or model is implemented.
   `KeymapDescriptor` and `ModifierMap`: a lazy self-contained expanded US
   fallback descriptor (letters/digits/punctuation, editing/navigation,
   F1..F12, Print/Pause/Menu, keypad, modifiers incl. Mod4/Super and common
-  media/brightness/touchpad/XF86 keys), bounded staged `keymap <total> <hex>`
-  installation (≤256 KiB total, ≤900 decoded bytes/chunk, even hex), atomic
+  media/brightness/touchpad/XF86 keys), bounded staged `keymap <total> <offset>
+  <hex>` installation (D187 extends the original D175 `keymap <total> <hex>`
+  format with explicit transfer start/offset; ≤256 KiB total, ≤900 decoded
+  bytes/chunk, even hex), atomic
   validation/install, last-known-good retention on invalid/oversized/
   interrupted input, generation/installed/rejected/last-error diagnostics,
   and `modifier_map` role resolution (absent declarations yield no mask).
@@ -12642,7 +12644,7 @@ integration or model is implemented.
   selection, Ctrl+A, exact `entry=`/`qt-entry=` lines); foot F1/F5/F12,
   arrows, Escape, Ctrl+C/Ctrl+D exact byte sequences; compiled `us` keymap
   keypad KP7..KP0/add/subtract/multiply/divide/decimal and Num Lock on/off;
-  real `de`/`fr` keymap installs via `keymap <total> <hex>` with
+  real `de`/`fr` keymap installs via `keymap <total> <offset> <hex>` with
   generation/installs/client bytes oracle, German `über`/`äöüß`, AltGr Mod5
   `@€`, dead-key `dead_acute+e` compose and French `éà`; live us→de switch
   with a held key, focus/keys_down/connection retention and switch back;
@@ -13496,3 +13498,92 @@ integration or model is implemented.
   (`records=206 native=67 aliases=88 globals=51 skipped=46`), wire/log/CLI
   output, worker-recovery/lock/WM/real-app behavior or a budget ceiling
   regresses, or any consolidation reduces readability.
+
+## D187 — Fence and reset incomplete keymap transfers across epochs
+
+- **Findings (P0 review).** `KeymapState` kept a partial staged buffer
+  (`pending`/`pending_total`) separate from the active sealed descriptor.
+  Input-source retirement/replacement/disconnect and worker-epoch fencing
+  released held physical input and cleared binding state but never cleared
+  staged keymap bytes. Chunks carried only total length, so a transfer
+  interrupted by worker death could not be distinguished from a continuation;
+  a replacement worker sending a keymap of the same total length could splice
+  its prefix with the old partial bytes. Existing keymap fencing tests only
+  killed the worker after a completed installation, so they missed this
+  ordering.
+- **Changes.**
+  - `src/session/keymap.rs`: added `discard_pending()`/`abandon_staging()`
+    and changed `accept_chunk(total, offset, hex)` to explicit offset
+    semantics: offset 0 starts/resets a transfer (discarding any prior partial);
+    nonzero chunks must match the staged total and exact expected next offset;
+    wrong/duplicate/out-of-order/wrong-total/post-completion/oversized chunks
+    reject with bounded diagnostics (`keymap_offset`, `keymap_interrupted`,
+    `keymap_overflow`, `keymap_chunk`, `keymap_hex`), abandon staging and keep
+    the last-known-good descriptor. Complete transfers still install atomically
+    after structural (not semantic XKB) validation.
+  - `src/session/input_source.rs`: trusted internal line protocol extended to
+    `keymap <total> <offset> <hex>` (documented in `docs/contracts.md` §26/§88;
+    no Wayland/public protocol change); `release_input_source_state` (all
+    input-source disconnect/replacement/rejection paths), `fence_worker_input`
+    and session cleanup now call `keymap.discard_pending()`, clearing any
+    incomplete transfer while retaining the active descriptor.
+  - `src/session/mod.rs`: cleanup reset discards staged keymap bytes.
+  - `src/backend/nested_worker.rs` and `tests/usability_court.rs`: senders
+    emit explicit offsets starting at 0 for sequential 900-byte chunks.
+  - Tests: `session::keymap::tests` extended for offset start/reset, duplicate/
+    out-of-order/abandon/overflow/post-completion and lifecycle discard;
+    `tests/input_source.rs` helpers updated to the offset protocol, existing
+    keymap tests retained, and new
+    `interrupted_keymap_transfer_is_discarded_and_replacement_installs_exactly`
+    stages partial chunks, kills the worker mid-transfer, asserts discard and
+    last-known-good retention, rejects stale same-total continuation, installs
+    a different same-total replacement keymap exactly (real client descriptor
+    bytes), and verifies post-completion/wrong/duplicate offset and offset-0
+    reset behavior with bounded `keymap_rejected`/`keymap_last_error`.
+  - Docs: `docs/contracts.md` §6/§26/§80/§82 wording updated and new §88;
+    D175 wording annotated with the D187 protocol extension; D187 evidence and
+    architecture-budget measurements recorded.
+- **Constraints preserved.** No new crate/dependency, no package addition, no
+  Wayland/protocol-version/CLI/status/diagnose schema change (diagnose field
+  count remains 76), no keymap semantic compiler/engine in the authority, no
+  code moved/excluded to game budgets, no ceiling revision. Available headroom
+  absorbed the change.
+- **Validation (fresh bounded lab, `./lab/run` only).** `doctor-1798557589`
+  PASS (4 GiB / 0 swap / 2 CPU / 256 PID enforced); `fmt-fix-1798557694` and
+  `fmt-fix-1798557732` PASS; final `fmt-1798558219` PASS; final
+  `clippy-1798558222` PASS; focused `shell-1798557736` PASS (keymap unit 2/2;
+  input_source keymap 3/3 including the new mid-transfer test); full
+  `test-1798557811` **614 passed / 0 failed / 49 ignored** (76 s, peak
+  2,429,841,408 B, swap.max=0, oom_kill=0); `nested-court-1798557892` PASS
+  (`keymap_events=1`, 271 s, peak 1,823,637,504 B); `usability-court-1798558165`
+  PASS 1/0 (4 expected system-effect SKIPs); `lock-court-1798558178` PASS 4/0;
+  `budget-1798557749` PASS (`budget_verdict=PASS`, 51 s, peak
+  1,071,607,808 B, swap.max=0, oom_kill=0, idle CPU 0 ns / 0 ctx);
+  `footprint-1798558182` `budget_verdict=yes`.
+- **Budget/footprint numbers (no ceiling revised).** Authority production
+  **42,992 -> 43,017 / 43,100 SLOC** (+25; 49 files; headroom 108 -> 83; top
+  module `src/session/mod.rs` 5,394 -> 5,395/6,000; its raw lines 6,701 ->
+  6,702/6,830); control.rs 3,135/3,180, control_presentation 487/500,
+  control_plane 1,916/2,050, control_cli 1,165/1,300 unchanged; adapter Rust
+  4,292/4,400 unchanged; Lua shim 798/800 unchanged; client presentation
+  3,160/3,300, renderer 1,936/1,980 unchanged; nested presenter **1,266 ->
+  1,268/1,300** (+2); deployment **53,646 -> 53,673 / 53,800 SLOC** (+27;
+  headroom 154 -> 127). Authority unstripped **36,261,928 -> 36,262,096 /
+  37,300,000 B** (+168 B); stripped **4,243,192/4,300,000 B** unchanged;
+  deployment stripped **5,400,160/5,430,000 B** unchanged; Lua adapter
+  2,115,144/2,500,000 B and 626,816/1,048,576 B unchanged; Hyprland adapter
+  1,966,496/2,050,000 B and 530,152/536,000 B unchanged; deps 64/70/125;
+  ready RSS 5,664/6,144 KiB (budget), baseline 5,524/6,144 KiB (footprint);
+  idle CPU 0 ns / 0 ctx. Small code deltas left stripped binary sizes
+  byte-identical and no ceiling revision was needed.
+- **Non-claims / SKIPs.** No physical GPU/DRM/input/seat/login. The real
+  nested-court exercised normal parent keymap forwarding (`keymap_events=1`);
+  the mid-transfer kill/partial-splice scenario is proven by the deterministic
+  fake-broker worker-epoch test, not by timing a real Hyprland parent kill
+  mid-keymap-write. Semantic XKB compilation/validation remains external by
+  design (no XKB engine/database in the authority).
+- **Reverse if:** an incomplete staged keymap survives retirement/replacement/
+  disconnect/worker-epoch reset, stale/duplicate/out-of-order chunks splice
+  into or append to a transfer, a rejected chunk alters the active descriptor,
+  the internal line protocol regresses without documentation, or any counted
+  budget regresses.

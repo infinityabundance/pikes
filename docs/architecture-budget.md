@@ -2801,3 +2801,38 @@ D56/D58/D59/D61/D62/D63/D64/D65/D66/D67/D68/D73/D82/D83/D84/D85/D86/D87/D88/D89/
   `split_cpu_budget_5pct=FAIL` line unchanged from baseline). See
   `docs/decisions.md` D186 and `docs/evidence.md` D186. No
   `docs/contracts.md` semantic change.
+
+### D187 measured addition (fenced and offset-tagged keymap transfer staging)
+
+- **Scope:** `src/session/keymap.rs` explicit transfer offset/start validation,
+  staging abandonment and `discard_pending()`; `src/session/input_source.rs`
+  `keymap <total> <offset> <hex>` parsing and lifecycle discard on
+  retirement/replacement/fence; `src/session/mod.rs` cleanup discard;
+  `src/backend/nested_worker.rs` offset-tagged sender; updated fixtures/tests
+  and docs (`docs/contracts.md` §88). No crate, dependency, protocol version,
+  diagnose schema or test-only count change; no code moved or excluded.
+- **Delta (before -> after):** authority production **42,992 -> 43,017 /
+  43,100 SLOC** (+25; 49 files; headroom 83; top module `src/session/mod.rs`
+  5,394 -> 5,395/6,000; raw lines 6,701 -> 6,702/6,830); control.rs
+  3,135/3,180, control_presentation 487/500, control_plane 1,916/2,050,
+  control_cli 1,165/1,300 unchanged; adapter Rust 4,292/4,400 unchanged; Lua
+  shim 798/800 unchanged; client presentation 3,160/3,300 and renderer
+  1,936/1,980 unchanged; nested presenter **1,266 -> 1,268/1,300**; deployment
+  **53,646 -> 53,673 / 53,800 SLOC** (+27; headroom 127). Authority unstripped
+  **36,261,928 -> 36,262,096/37,300,000 B** (+168 B); stripped **4,243,192 /
+  4,300,000 B** unchanged; deployment stripped **5,400,160/5,430,000 B**
+  unchanged; Lua adapter 2,115,144/626,816 B unchanged; Hyprland adapter
+  1,966,496/530,152 B unchanged; deps 64/70/125; ready RSS 5,664/6,144 KiB
+  (budget), baseline 5,524/6,144 KiB (footprint); idle CPU 0 ns / 0 ctx. No
+  ceiling revised; existing headroom absorbed the change.
+- **Fresh measurements (`doctor-1798557589` PASS, `fmt-1798558219` PASS,
+  `clippy-1798558222` PASS, focused `shell-1798557736` PASS,
+  `test-1798557811` 614/0/49, `nested-court-1798557892` PASS
+  `keymap_events=1`, `usability-court-1798558165` PASS 1/0,
+  `lock-court-1798558178` PASS 4/0, `budget-1798557749` PASS,
+  `footprint-1798558182` `budget_verdict=yes`):** budget peak
+  1,071,607,808 B, test peak 2,429,841,408 B, nested guest peak
+  1,823,637,504 B, swap.max=0, oom_kill=0; perf/interference gates pass
+  (pre-existing informational `split_cpu_budget_5pct=FAIL` unchanged). See
+  `docs/decisions.md` D187, `docs/evidence.md` D187 and
+  `docs/contracts.md` §88.

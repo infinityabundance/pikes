@@ -193,17 +193,20 @@ impl InputForwarder {
         let _ = self.flush();
     }
 
-    /// Forward a bounded parent keymap as sequential hex chunks to the
-    /// authority's trusted input-source keymap descriptor protocol.
+    /// Forward a bounded parent keymap as explicit offset-tagged hex chunks
+    /// to the authority's trusted input-source keymap descriptor protocol.
+    /// Each call starts with offset 0 so interrupted transfers are discarded.
     fn queue_keymap(&mut self, text: &[u8]) -> bool {
         if text.is_empty() || text.len() > MAX_PARENT_KEYMAP_BYTES {
             return false;
         }
         const HEX: &[u8; 16] = b"0123456789abcdef";
-        for chunk in text.chunks(KEYMAP_CHUNK_BYTES) {
-            let mut line = String::with_capacity(24 + chunk.len() * 2);
+        for (index, chunk) in text.chunks(KEYMAP_CHUNK_BYTES).enumerate() {
+            let mut line = String::with_capacity(32 + chunk.len() * 2);
             line.push_str("keymap ");
             line.push_str(&text.len().to_string());
+            line.push(' ');
+            line.push_str(&(index * KEYMAP_CHUNK_BYTES).to_string());
             line.push(' ');
             for byte in chunk {
                 line.push(HEX[(byte >> 4) as usize] as char);

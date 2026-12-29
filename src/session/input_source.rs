@@ -160,6 +160,7 @@ pub(super) enum InputSourceLine<'a> {
     Modifiers([u32; 4]),
     KeymapChunk {
         total: usize,
+        offset: usize,
         hex: &'a [u8],
     },
     PointerMove {
@@ -288,8 +289,11 @@ pub(super) fn parse_input_line(line: &[u8]) -> Result<Option<InputSourceLine<'_>
                 parse(group)?,
             ])
         }
-        ["keymap", total, hex] => {
+        ["keymap", total, offset, hex] => {
             let total = total
+                .parse::<usize>()
+                .map_err(|_| "malformed keymap chunk")?;
+            let offset = offset
                 .parse::<usize>()
                 .map_err(|_| "malformed keymap chunk")?;
             if hex.is_empty() || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -297,6 +301,7 @@ pub(super) fn parse_input_line(line: &[u8]) -> Result<Option<InputSourceLine<'_>
             }
             InputSourceLine::KeymapChunk {
                 total,
+                offset,
                 hex: hex.as_bytes(),
             }
         }
@@ -373,6 +378,7 @@ impl SessionState {
         if !self.worker_owns_input() {
             return;
         }
+        self.keymap.discard_pending();
         let had_token = self.input_epoch_token.take().is_some();
         let had_pending = !self.input_source_pending.is_empty();
         self.input_source_pending.clear();
@@ -462,6 +468,7 @@ impl SessionState {
             let _ = self.synthetic_modifiers(0, 0, 0, 0);
         }
         self.clear_binding_input_state();
+        self.keymap.discard_pending();
     }
 
     fn drop_input_source(&mut self, reason: &str) {
@@ -708,12 +715,12 @@ impl SessionState {
                 self.note_idle_activity();
                 self.synthetic_modifiers(values[0], values[1], values[2], values[3])
             }
-            InputSourceLine::KeymapChunk { total, hex } => {
+            InputSourceLine::KeymapChunk { total, offset, hex } => {
                 if !caps_keyboard {
                     self.reject_input_source("keyboard capability not announced");
                     return;
                 }
-                if self.keymap.accept_chunk(total, hex) {
+                if self.keymap.accept_chunk(total, offset, hex) {
                     self.sync_keymap_all();
                 }
                 InputResult::Applied

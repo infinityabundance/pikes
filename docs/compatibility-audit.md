@@ -1008,7 +1008,8 @@ values must be `verified:<outcome>[:<mechanism>]` in the differential gate.
   keycode range:** pinned `xkbcli` 1.13.3 US/de output resolves
   `Shift`/`Control`/`Mod1`/`Mod4` to masks 1/4/8/64; Pikes now retains a
   validated sealed-memfd keymap descriptor with an expanded self-contained US
-  fallback, bounded trusted-source staged `keymap <total> <hex>` install with
+  fallback, bounded trusted-source staged `keymap <total> <offset> <hex>`
+  install (D187 explicit start/offset and lifecycle discard) with
   atomic replacement/last-known-good/keyboard-capability/epoch fencing,
   per-send fresh file descriptions for clients, modifier-map canonicalization
   for binding dispatch, parent nested-worker keymap forwarding, bounded

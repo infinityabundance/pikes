@@ -196,16 +196,37 @@ impl KeymapState {
             .canonical(raw)
     }
 
-    /// Accept one sequential hex chunk. Returns true when a complete valid
-    /// keymap was atomically installed; invalid input retains the previous
-    /// descriptor and records a bounded rejection reason.
-    pub(super) fn accept_chunk(&mut self, total: usize, hex: &[u8]) -> bool {
+    /// Discard an incomplete staged transfer (if any) while retaining the
+    /// active sealed descriptor. Called on input-source retirement,
+    /// replacement, disconnect and reset so partial bytes can never splice
+    /// into a later transfer; records one bounded `keymap_interrupted`.
+    pub(super) fn discard_pending(&mut self) {
+        if !self.pending.is_empty() || self.pending_total != 0 {
+            self.abandon_staging();
+            self.note_rejected("keymap_interrupted");
+        }
+    }
+
+    fn abandon_staging(&mut self) {
+        self.pending.clear();
+        self.pending_total = 0;
+    }
+
+    /// Accept one offset-tagged hex chunk. Offset 0 explicitly starts a new
+    /// transfer and discards any previous partial; later chunks must match the
+    /// staged total and exact expected offset. Returns true when a complete
+    /// valid keymap was atomically installed; invalid input abandons the
+    /// partial transfer, retains the previous descriptor and records a
+    /// bounded rejection reason.
+    pub(super) fn accept_chunk(&mut self, total: usize, offset: usize, hex: &[u8]) -> bool {
         if total == 0
             || total > MAX_KEYMAP_BYTES
+            || offset >= total
             || hex.is_empty()
             || !hex.len().is_multiple_of(2)
             || hex.len() / 2 > MAX_KEYMAP_CHUNK_BYTES
         {
+            self.abandon_staging();
             self.note_rejected("keymap_chunk");
             return false;
         }
@@ -213,17 +234,22 @@ impl KeymapState {
             self.note_rejected("keymap_hex");
             return false;
         };
-        if self.pending_total != total {
-            if !self.pending.is_empty() {
-                self.note_rejected("keymap_interrupted");
-                self.pending.clear();
-            }
+        if offset == 0 {
+            self.pending.clear();
             self.pending_total = total;
+        } else if self.pending_total != total || offset != self.pending.len() {
+            let reason = if self.pending_total == total {
+                "keymap_offset"
+            } else {
+                "keymap_interrupted"
+            };
+            self.abandon_staging();
+            self.note_rejected(reason);
+            return false;
         }
         if self.pending.len().saturating_add(chunk.len()) > total {
+            self.abandon_staging();
             self.note_rejected("keymap_overflow");
-            self.pending.clear();
-            self.pending_total = 0;
             return false;
         }
         self.pending.extend_from_slice(&chunk);
@@ -337,9 +363,11 @@ mod tests {
 
     fn install_text(state: &mut KeymapState, text: &[u8]) -> bool {
         let mut installed = false;
+        let mut offset = 0;
         for chunk in text.chunks(MAX_KEYMAP_CHUNK_BYTES) {
             let hex = hex_encode(chunk);
-            installed = state.accept_chunk(text.len(), hex.as_bytes());
+            installed = state.accept_chunk(text.len(), offset, hex.as_bytes());
+            offset += chunk.len();
         }
         installed
     }
@@ -435,16 +463,57 @@ mod tests {
         assert_eq!(state.last_error(), "keymap_modifiers");
         assert_eq!(state.generation(), 1);
 
-        // Overflow and interrupted staging reject without replacing good state.
+        // Overflow and offset-tagged staging reject without replacing good state.
         let hex = hex_encode(b"abcd");
-        assert!(!state.accept_chunk(2, hex.as_bytes()));
+        assert!(!state.accept_chunk(2, 0, hex.as_bytes()));
         assert_eq!(state.last_error(), "keymap_overflow");
-        assert!(!state.accept_chunk(4, b"61"));
-        assert!(!state.accept_chunk(2, b"62"));
+        assert!(!state.accept_chunk(4, 2, b"6162"));
         assert_eq!(state.last_error(), "keymap_interrupted");
         assert_eq!(state.generation(), 1);
 
+        // Explicit offsets: offset 0 starts/resets, mismatches and duplicates
+        // reject and abandon, completion installs atomically and post-completion
+        // chunks cannot append.
+        let tiny = b"xkb_keymap { xkb_symbols \"t\" { }; modifier_map Shift { }; };";
+        let part = tiny.len() / 3;
+        let (first, rest) = tiny.split_at(part);
+        let (second, third) = rest.split_at(part);
+        assert!(!state.accept_chunk(tiny.len(), 0, hex_encode(first).as_bytes()));
+        assert!(!state.accept_chunk(tiny.len(), part, hex_encode(second).as_bytes()));
+        assert!(
+            !state.accept_chunk(tiny.len(), part, hex_encode(second).as_bytes()),
+            "duplicate offset rejected"
+        );
+        assert_eq!(state.last_error(), "keymap_offset");
+        assert!(!state.accept_chunk(tiny.len(), part * 2, hex_encode(third).as_bytes()));
+        assert_eq!(state.last_error(), "keymap_interrupted");
+        assert!(!state.accept_chunk(tiny.len(), 0, hex_encode(first).as_bytes()));
+        assert!(!state.accept_chunk(tiny.len(), part + 1, hex_encode(second).as_bytes()));
+        assert_eq!(state.last_error(), "keymap_offset");
+        assert!(install_text(&mut state, tiny));
+        assert_eq!(state.generation(), 2);
+        assert_eq!(state.installed_count(), 2);
+        assert_eq!(state.last_error(), "-");
+        assert!(!state.accept_chunk(tiny.len(), part, hex_encode(second).as_bytes()));
+        assert_eq!(state.last_error(), "keymap_interrupted");
+        assert_eq!(state.generation(), 2);
+
+        // Lifecycle discard clears an incomplete transfer but retains the
+        // active descriptor; stale continuation is then rejected.
+        let rejected = state.rejected_count();
+        assert!(!state.accept_chunk(tiny.len(), 0, hex_encode(first).as_bytes()));
+        state.discard_pending();
+        assert_eq!(state.rejected_count(), rejected + 1);
+        assert_eq!(state.last_error(), "keymap_interrupted");
+        assert_eq!(state.generation(), 2);
+        state.discard_pending();
+        assert_eq!(state.rejected_count(), rejected + 1);
+        assert!(!state.accept_chunk(tiny.len(), part, hex_encode(second).as_bytes()));
+        assert_eq!(state.last_error(), "keymap_interrupted");
+        assert_eq!(state.generation(), 2);
+
         // Each send gets an independent offset; one reader cannot starve another.
+        let good = state.descriptor().expect("descriptor").size() as usize;
         let descriptor = state.descriptor().expect("descriptor");
         let mut first = descriptor.fresh_fd().expect("first fresh fd");
         let mut drained = Vec::new();

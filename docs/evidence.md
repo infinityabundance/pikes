@@ -13339,3 +13339,68 @@ no host devices, no Python). Artifacts are fresh under `lab/artifacts/`.
 - **Reverse if:** any externally observed contract (status/diagnose fields or
   counts, installed binding counts, wire/log/CLI bytes), recovery/lock/WM
   behavior, or budget headroom regresses.
+
+### D187 evidence — fenced and offset-tagged keymap transfer staging
+
+- **Root cause and fix.** Partial staged keymap bytes were retained across
+  input-source retirement/replacement/disconnect/worker-epoch fences and
+  could mix with a later same-total transfer. `KeymapState` now exposes
+  `discard_pending()` (called from `release_input_source_state`,
+  `fence_worker_input` and session cleanup; retains the active sealed
+  descriptor, records one bounded `keymap_interrupted` only when staging was
+  non-empty) and `accept_chunk(total, offset, hex)` with explicit offset-0
+  start/reset and exact next-offset/total matching. Wrong, duplicate,
+  out-of-order, overlapping, wrong-total, post-completion, oversized and
+  malformed chunks reject with bounded `keymap_chunk`/`keymap_offset`/
+  `keymap_interrupted`/`keymap_overflow`/`keymap_hex` labels, abandon staging
+  and leave the active descriptor unchanged. Trusted internal input-source
+  line protocol is now `keymap <total> <offset> <hex>` (documented in
+  `docs/contracts.md` §26/§88; no other protocol/version/schema change;
+  diagnose schema still 76 fields; no XKB engine added).
+- **Senders/helpers.** `src/backend/nested_worker.rs` emits 900-byte chunks
+  with offsets `index * 900`; `tests/usability_court.rs` InputBroker and
+  `tests/input_source.rs` helpers updated. Existing keymap install, atomic
+  retention, bounds, recovery and epoch-fencing tests retained.
+- **New deterministic coverage.** `session::keymap::tests` cover offset-0
+  start/reset, wrong/duplicate offsets, abandonment, overflow, post-completion
+  rejection and `discard_pending` retaining the active descriptor.
+  `tests/input_source.rs::interrupted_keymap_transfer_is_discarded_and_replacement_installs_exactly`
+  stages two partial chunks of keymap A, kills the worker mid-transfer,
+  asserts `keymap_installs=0`, `keymap_rejected=1`,
+  `keymap_last_error=keymap_interrupted` and retained last-known-good client
+  keymap, rejects a stale same-total continuation, starts keymap B of the
+  identical total length, verifies partial B keeps the prior client bytes and
+  completes to exact B+NUL bytes via the real `SurfaceClient` descriptor, then
+  verifies post-completion rejection, wrong-offset rejection, continuation
+  after abandon, duplicate-offset rejection, offset-0 reset installing exact
+  A+NUL bytes and a final post-completion rejection with bounded counters.
+- **Commands actually run (bounded lab, `./lab/run` only).**
+  `doctor-1798557589` PASS; `fmt-fix-1798557694`/*`-1798557732` PASS; final
+  `fmt-1798558219` PASS; final `clippy-1798558222` PASS; focused
+  `shell-1798557736` PASS (keymap unit 2/2, input_source keymap 3/3); full
+  `test-1798557811` **614 passed / 0 failed / 49 ignored** (76 s, peak
+  2,429,841,408 B, swap.max=0, oom_kill=0); `nested-court-1798557892` PASS
+  (`keymap_events=1`, guest wall ~259 s, peak 1,823,637,504 B, swap.max=0,
+  oom_kill=0); `usability-court-1798558165` PASS 1/0 (4 expected
+  system-effect SKIPs); `lock-court-1798558178` PASS 4/0;
+  `budget-1798557749` PASS (`budget_verdict=PASS`, 51 s, peak
+  1,071,607,808 B, swap.max=0, oom_kill=0, idle CPU 0 ns / 0 ctx);
+  `footprint-1798558182` `budget_verdict=yes`.
+- **Budget/footprint (no ceiling revised).** Authority 42,992 -> **43,017 /
+  43,100 SLOC** (+25; 49 files; headroom 83); `src/session/mod.rs` raw
+  6,701 -> **6,702/6,830**; control.rs 3,135, control_presentation 487,
+  control_plane 1,916, control_cli 1,165; adapter Rust 4,292/4,400; Lua shim
+  798/800; client presentation 3,160/3,300; renderer 1,936/1,980; nested
+  presenter 1,266 -> **1,268/1,300**; deployment 53,646 -> **53,673 / 53,800
+  SLOC** (headroom 127). Authority unstripped 36,261,928 -> **36,262,096 /
+  37,300,000 B**; stripped **4,243,192/4,300,000 B** unchanged; deployment
+  stripped **5,400,160/5,430,000 B** unchanged; Lua adapter
+  2,115,144/626,816 B unchanged; Hyprland adapter 1,966,496/530,152 B
+  unchanged; deps 64/70/125; ready RSS 5,664/6,144 KiB (budget), baseline
+  5,524/6,144 KiB (footprint); idle CPU 0 ns / 0 ctx.
+- **Remaining unverified / SKIPs.** Physical GPU/DRM/input/seat/login remain
+  unverified. The real nested-court verified normal parent keymap forwarding;
+  killing a real Hyprland parent specifically mid-keymap-write was not timed
+  in the guest — the partial-transfer splice scenario is covered by the
+  deterministic worker-epoch fake-broker test. Semantic XKB compilation stays
+  external to the authority by design.
