@@ -745,7 +745,7 @@ impl Adapter {
         rejected: usize,
     ) {
         self.logger.log(&format!(
-            "event lua_loaded lua_version={} raw_binds={} bind_calls={} records={} mode={} io_popen={} io_popen_denied={} rules={} rules_rejected={} timers={}",
+            "event lua_loaded lua_version={} raw_binds={} bind_calls={} records={} mode={} io_popen={} io_popen_denied={} rules={} rules_rejected={} timers={} action_symbol={}",
             log_escape(&report.lua_version),
             report.raw_binds.len(),
             report.bind_calls,
@@ -755,7 +755,12 @@ impl Adapter {
             report.counts.get("io.popen_denied").copied().unwrap_or(0),
             rules,
             rejected,
-            report.timers.len()
+            report.timers.len(),
+            if report.universal_paste.is_some() {
+                "universal_paste"
+            } else {
+                "-"
+            }
         ));
     }
 
@@ -1227,12 +1232,13 @@ impl Adapter {
                 ));
                 ReplyDisposition::Inconsistent
             }
-            Ok(response) => match self.book.resolve_ok(
+            Ok(response) => match self.book.resolve_ok_with_action(
                 response.token,
                 response.generation,
                 response.records,
                 response.native,
                 response.aliases,
+                response.action,
             ) {
                 AckOutcome::Committed { generation } => {
                     if late {
@@ -1278,10 +1284,10 @@ impl Adapter {
 
     fn log_install_ok(&mut self, reload: bool, response: &InstallResponse, t: &Translation) {
         self.logger.log(&format!(
-            "event install_ok reload={} gen={} records={} native={} aliases={} skipped={} duplicate_shadows={} globals={} token={} defaults={}",
+            "event install_ok reload={} gen={} records={} native={} aliases={} skipped={} duplicate_shadows={} globals={} token={} defaults={} action={}",
             u8::from(reload), response.generation, response.records, response.native,
             response.aliases, t.skipped_total, t.duplicate_shadows, t.global_count,
-            response.token, u8::from(response.defaults_active)
+            response.token, u8::from(response.defaults_active), u8::from(response.action)
         ));
         if !t.skipped_reasons.is_empty() {
             let reasons = t
@@ -1309,11 +1315,12 @@ impl Adapter {
             runtime,
             rules,
         } = prepared;
-        self.book.mark_sent(
+        self.book.mark_sent_with_action(
             token,
             translation.bindings.len(),
             translation.native_count,
             &translation.aliases,
+            translation.action.clone(),
         );
         let request = encode_install(token, &translation);
         if let Err(e) = self.sock.write_all(request.as_bytes()) {
@@ -1426,8 +1433,9 @@ impl Adapter {
                         "status" => {
                             self.reap_children();
                             self.logger.log(&format!(
-                                "event status aliases={} generation={} uncertain={} children={} next_token={} dropped_uncertain={} dropped_unknown={} stale_acks={} duplicate_acks={}",
+                                "event status aliases={} action={} generation={} uncertain={} children={} next_token={} dropped_uncertain={} dropped_unknown={} stale_acks={} duplicate_acks={}",
                                 self.book.alias_count(),
+                                u8::from(self.book.action_present()),
                                 self.book.generation(),
                                 u8::from(self.book.is_uncertain()),
                                 self.children.len(),

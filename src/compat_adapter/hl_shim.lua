@@ -1062,6 +1062,21 @@ else
   ok, err = pcall(real_dofile, cfg_path)
 end
 
+-- Closed script dispatch symbol: only the pinned universal_paste closure is
+-- interned when the config leaves it as a function on the global `o` table.
+if ok then
+  local o_table = rawget(_G, "o")
+  if type(o_table) == "table" then
+    local universal_paste = rawget(o_table, "universal_paste")
+    if type(universal_paste) == "function" then
+      local symbol_id = alloc_callback(universal_paste)
+      if symbol_id then
+        add_line("symbol\tuniversal_paste\t" .. tostring(symbol_id))
+      end
+    end
+  end
+end
+
 local out = {}
 out[#out + 1] = "shim_version\t1"
 out[#out + 1] = "lua_version\t" .. esc(_VERSION)

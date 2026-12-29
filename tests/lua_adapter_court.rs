@@ -763,6 +763,7 @@ fn external_real_lua_adapter_and_native_bindings_vertical_slice() {
     assert_eq!(initial["adapter_installs_ok"], "1");
     assert_eq!(initial["adapter_installs_rejected"], "0");
     assert_eq!(initial["bindings_rejected"], "0");
+    assert_eq!(initial["adapter_action_installed"], "1");
     assert_eq!(initial["wm_layout_policy"], "dwindle");
     assert_eq!(initial["wm_gaps_in"], "5");
     assert_eq!(initial["wm_gaps_out"], "10");
@@ -1626,6 +1627,7 @@ fn external_real_lua_adapter_and_native_bindings_vertical_slice() {
     assert_eq!(idle_recovered["bindings_generation"], "1");
     assert_eq!(idle_recovered["bindings_records"], "213");
     assert_eq!(idle_recovered["adapter_connected"], "1");
+    assert_eq!(idle_recovered["adapter_action_installed"], "1");
     assert_eq!(idle_recovered["adapter_installs_ok"], "1");
     assert_eq!(
         log_count(&adapter_log, "event dispatch"),
@@ -1705,6 +1707,7 @@ fn external_real_lua_adapter_and_native_bindings_vertical_slice() {
     assert_eq!(active_recovered["bindings_generation"], "1");
     assert_eq!(active_recovered["bindings_records"], "213");
     assert_eq!(active_recovered["adapter_connected"], "1");
+    assert_eq!(active_recovered["adapter_action_installed"], "1");
     assert_eq!(
         log_count(&adapter_log, "event dispatch"),
         dispatch_log_before_kill
@@ -1821,6 +1824,7 @@ fn external_real_lua_adapter_and_native_bindings_vertical_slice() {
         "adapter disconnected while bindings remain",
     );
     assert!(dead["adapter_disconnects"].parse::<u64>().unwrap() >= 1);
+    assert_eq!(dead["adapter_action_installed"], "0");
     assert_eq!(dead["active_connection_ids"], connections_before_kill);
     // Existing terminal still accepts typing with the adapter dead.
     type_line(&sess, &[KEY_G]);
@@ -1863,6 +1867,11 @@ fn external_real_lua_adapter_and_native_bindings_vertical_slice() {
         log_count(&adapter_log, "event dispatch"),
         killed_dispatch_log
     );
+    assert_eq!(
+        sess.ctl("omarchy-adapter-action universal_paste")
+            .trim_end(),
+        "err adapter disconnected"
+    );
 
     // --- Adapter restart reconnects and reinstalls atomically ---
     let adapter2_log = base.join("adapter2.log");
@@ -1875,6 +1884,7 @@ fn external_real_lua_adapter_and_native_bindings_vertical_slice() {
     );
     assert_eq!(restarted["adapter_installs_ok"], "2");
     assert_eq!(restarted["bindings_records"], "213");
+    assert_eq!(restarted["adapter_action_installed"], "1");
     wait_log_contains(
         &adapter2_log,
         "event install_ok reload=0 gen=2 records=213 native=67 aliases=95 skipped=39 duplicate_shadows=0 globals=51",
@@ -1928,6 +1938,12 @@ fn external_real_lua_adapter_and_native_bindings_vertical_slice() {
                 && s.get("bindings_globals") == Some(&"0".to_string())
         },
         "valid config atomically installed",
+    );
+    assert_eq!(after_valid["adapter_action_installed"], "0");
+    assert_eq!(
+        sess.ctl("omarchy-adapter-action universal_paste")
+            .trim_end(),
+        "err adapter action unavailable"
     );
     let queued_before_reload_cmd = after_valid["adapter_dispatch_queued"].clone();
     shortcut(&sess, MOD_SUPER, KEY_RETURN);
@@ -2080,6 +2096,7 @@ fn external_real_lua_adapter_and_native_bindings_vertical_slice() {
         },
         "pinned config restored",
     );
+    assert_eq!(restored["adapter_action_installed"], "1");
     // Configured SUPER+W close requests xdg_toplevel.close on the focused foot;
     // the real terminal exits itself and the scene/layout re-tiles.
     shortcut(&sess, MOD_SUPER, KEY_W);

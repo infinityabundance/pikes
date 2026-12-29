@@ -165,7 +165,7 @@ fn install_wm_config(sess: &SessionProc, token: u64, config: &[&str], records: &
         .expect("write timeout");
     let mut writer = stream.try_clone().expect("clone adapter socket");
     let mut reader = BufReader::new(stream);
-    writer.write_all(b"hello 3\n").expect("hello");
+    writer.write_all(b"hello 4\n").expect("hello");
     writer.flush().expect("flush hello");
     let mut line = String::new();
     reader.read_line(&mut line).expect("hello response");

@@ -2186,6 +2186,7 @@ fn everyday_real_application_usability_court_summary() {
                 && status_u64(s, "bindings_aliases") == 95
                 && status_u64(s, "bindings_globals") == 51
                 && s.get("bindings_rejected").map(String::as_str) == Some("0")
+                && s.get("adapter_action_installed").map(String::as_str) == Some("1")
         },
         "pinned Omarchy config installed by real pikes-compat-lua",
     );
@@ -2197,7 +2198,7 @@ fn everyday_real_application_usability_court_summary() {
     assert_eq!(initial["adapter_installs_ok"], "1");
     assert_eq!(initial["adapter_installs_rejected"], "0");
     lines.push(
-        "scenario=omarchy_pinned_install result=PASS adapter=pikes-compat-lua+lua-5.5.1 records=213 native=67 aliases=95 globals=51 skipped=39 rejected=0".to_string(),
+        "scenario=omarchy_pinned_install result=PASS adapter=pikes-compat-lua+lua-5.5.1 records=213 native=67 aliases=95 globals=51 skipped=39 rejected=0 action_universal_paste=installed".to_string(),
     );
 
     let mut broker_b = InputBroker::connect(&sess_b);
@@ -2511,6 +2512,59 @@ fn everyday_real_application_usability_court_summary() {
     }
     assert!(key_state_log.contains("event callback_dispatch"));
     assert!(key_state_log.contains("status=ok"));
+    // The closed control action is refused while locked with no callback,
+    // no queued dispatch, no app change and no key leak to the lock client.
+    let action_callbacks_before = adapter_log_count(&adapter, "event callback_dispatch");
+    let action_queued_before = status_u64(&sess_b.status(), "adapter_dispatch_queued");
+    let gtk_log_before_action_lock = gtk_b.log_text();
+    let mut lock_action =
+        LockFixtureClient::connect(&sess_b.lock_socket_path, true).expect("lock fixture action");
+    lock_action
+        .lock_and_commit(LOCK_COL, 320, 240, T)
+        .expect("lock and commit action");
+    lock_action.wait_locked(T).expect("locked action event");
+    sess_b.wait_status(
+        |s| {
+            s.get("lock_phase").is_some_and(|v| v == "locked")
+                && s.get("locked").is_some_and(|v| v == "1")
+        },
+        T,
+        "locked for adapter action refusal",
+    );
+    let refused_action = sess_b.ctl("omarchy-adapter-action universal_paste");
+    assert_eq!(refused_action.trim_end(), "err locked");
+    thread::sleep(Duration::from_millis(60));
+    assert_eq!(
+        adapter_log_count(&adapter, "event callback_dispatch"),
+        action_callbacks_before,
+        "locked adapter action still ran callback"
+    );
+    assert_eq!(
+        status_u64(&sess_b.status(), "adapter_dispatch_queued"),
+        action_queued_before,
+        "locked adapter action queued a dispatch"
+    );
+    assert_eq!(
+        gtk_b.log_text(),
+        gtk_log_before_action_lock,
+        "locked adapter action changed GTK log"
+    );
+    lock_action
+        .pump(Duration::from_millis(40))
+        .expect("pump lock action");
+    assert!(
+        lock_action.key_events().is_empty(),
+        "locked adapter action leaked keys: {:?}",
+        lock_action.key_events()
+    );
+    lock_action.unlock_and_destroy().expect("unlock action");
+    sess_b.wait_status(
+        |s| s.get("lock_phase").is_some_and(|v| v == "unlocked"),
+        T,
+        "unlocked after adapter action refusal",
+    );
+    wait_focus(&sess_b, &foot_key, "foot focus after action lock");
+    wait_quiet(&sess_b, "post action lock unlock");
     clip_foot.terminate();
     wait_until(
         || {
@@ -2525,7 +2579,7 @@ fn everyday_real_application_usability_court_summary() {
     .expect("clipboard foot retired");
     wait_quiet(&sess_b, "post-clipboard foot retirement");
     lines.push(format!(
-        "scenario=omarchy_universal_clipboard result=PASS adapter=pikes-compat-lua+lua-5.5.1 bindings=SUPER+A/C/V/X gtk=gtk3-{gtk_version} gtk_copy_wl_paste=hello gtk_paste_entry=paste-sentinel gtk_timer_up=true terminal=foot-{foot_version} foot_paste_bytes=terminal-paste terminal_mods=CTRL+SHIFT key_state_ops=8 no_stuck_modifiers=true physical_typing_after=true"
+        "scenario=omarchy_universal_clipboard result=PASS adapter=pikes-compat-lua+lua-5.5.1 bindings=SUPER+A/C/V/X gtk=gtk3-{gtk_version} gtk_copy_wl_paste=hello gtk_paste_entry=paste-sentinel gtk_timer_up=true terminal=foot-{foot_version} foot_paste_bytes=terminal-paste terminal_mods=CTRL+SHIFT key_state_ops=8 no_stuck_modifiers=true physical_typing_after=true action_universal_paste=installed lock_refused_action=true"
     ));
 
     // Bare non-typing pinned tokens (media/brightness/PRINT) install with
@@ -2564,6 +2618,13 @@ fn everyday_real_application_usability_court_summary() {
         "proof bindings install status",
     );
     assert_eq!(proof_installed["bindings_globals"], "0");
+    assert_eq!(proof_installed["adapter_action_installed"], "0");
+    assert_eq!(
+        sess_b
+            .ctl("omarchy-adapter-action universal_paste")
+            .trim_end(),
+        "err adapter action unavailable"
+    );
     let queued_before = status_u64(&proof_installed, "adapter_dispatch_queued");
     broker_b.tap(KEY_BRIGHTNESSUP);
     wait_proof_line(
@@ -3067,6 +3128,13 @@ fn everyday_real_application_usability_court_summary() {
     );
     assert_eq!(st["keys_down"], "0");
     assert_eq!(st["modifiers_active"], "0");
+    assert_eq!(st["adapter_action_installed"], "0");
+    assert_eq!(
+        sess_b
+            .ctl("omarchy-adapter-action universal_paste")
+            .trim_end(),
+        "err adapter disconnected"
+    );
     broker_b.tap(KEY_O);
     wait_last_prefix(
         &mut gtk_b,

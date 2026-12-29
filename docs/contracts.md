@@ -6114,7 +6114,9 @@ no nested/physical session evidence.
   for new socket readiness; incomplete lines wait normally for more data. No
   busy spin (zero-timeout only while a complete buffered line exists), no
   blocking, and other events are dispatched between batches. Protocol:
-  `hello 3` → `ok hello` (v2 rejected); `install <token> <count>` then `<count>`
+  `hello 4` → `ok hello` (v3 rejected; D195 protocol v4 adds the bounded
+  closed `action universal_paste <alias>` install record and optional
+  `action=0|1` ack field, §96); `install <token> <count>` then `<count>`
   `rec <mods> <keycode> native <token>|alias <alias>` lines plus optional
   `cfg <key> <value>` lines (≤16; closed keys `general.layout` only
   `dwindle`, `general.gaps_in`/`general.gaps_out` ≤100,
@@ -6220,7 +6222,7 @@ no nested/physical session evidence.
   matching ack, old-alias unknown after reload, duplicate ack ignored,
   rejected reload retaining the previous map), plus D90
   `configured_binding_table_replaces_defaults_atomically_and_unbound_chords_pass_through`
-  and `native_move_follow_payloads_map_to_distinct_wire_tokens` (`hello 3`,
+  and `native_move_follow_payloads_map_to_distinct_wire_tokens` (`hello 4`,
   required `defaults=` ack field, defaults disabled when configured active,
   config `cfg` round-trip).
   `core::bindings` unit tests
@@ -11779,7 +11781,8 @@ accelerated paths.
 - **Explicit deferred non-claims.** `hl.on` event callback execution;
   workspace modes/`get_windows({tag})`; runtime `hl.config` effects;
   authority-owned window rules/tags/pin; `hyprctl dispatch
-  o.universal_paste` routing; `jis.lua` `KP_Add`/`asciicircum`; real
+  o.universal_paste` routing (closed by D195, §96); `jis.lua`
+  `KP_Add`/`asciicircum`; real
   IME/Fcitx; Hyprland C++ plugin ABI; XWayland; and physical
   GPU/DRM/seat/login. Bounded callback-table/timer limits and the closed
   key/mod set are cooperative external-adapter limits, not a general Lua
@@ -11882,3 +11885,94 @@ accelerated paths.
   state while no-WM or locked; worker SIGKILL loses fullscreen/geometry;
   notification failure is reported as success; or any deferred item is
   claimed without tests.
+
+## 96. Closed `o.universal_paste` dispatch through installed callback action (D195)
+
+- **Closed shim symbol and protocol v4.** The single external Lua shim
+  (`src/compat_adapter/hl_shim.lua`) inspects the global `o` table only after
+  successful pinned config load; when `o.universal_paste` is a function it
+  interns it with the existing `alloc_callback` and emits exactly one closed
+  record `symbol\tuniversal_paste\t<id>`. No other symbol name is emitted;
+  missing/non-function means the action is unavailable; candidate reload
+  replaces the shim report so old mappings clear; malformed/duplicate/zero/
+  out-of-range ids fail closed in the parser. Private adapter protocol
+  version is **4**: `hello 4` (v3 -> `err unsupported_protocol`);
+  `ShimReport.universal_paste: Option<u32>` is parsed strictly (exact three
+  tab fields, only `universal_paste`, nonzero u32 <= `MAX_CALLBACKS`,
+  duplicate/unknown/malformed rejected). Translation emits closed
+  `ActionAlias { alias: "<prefix>-u", command: encode_callback_target(id) }`
+  and `encode_install` writes `action universal_paste <alias>` before `end`;
+  the installed ack carries optional `action=0|1` (absent = false; mismatch
+  with the pending action is `Inconsistent`). `AliasBook` keeps the action
+  alias separate: matching success swaps it, rejected ack retains
+  last-known-good, accepted install without a symbol clears it, and
+  uncertainty blocks dispatch lookup. Adapter logs add
+  `action_symbol=universal_paste|-`, `install_ok ... action=0|1` and
+  `status ... action=0|1`.
+- **Authority storage, last-known-good and bounded dispatch.** The authority
+  adapter bridge stores at most one bounded installed alias
+  (`Option<String>`; no command strings) and only the closed enum
+  `AdapterAction::UniversalPaste` (`label()` = `universal_paste`). During a
+  staged install only, `action universal_paste <alias>` is accepted
+  (`no_install`, `duplicate_action`, `invalid_action`, `invalid_alias` for
+  length >64 or `validate_alias` failure); accepted install swaps the alias
+  and appends ` action=1` only when present; rejected installs keep the
+  previous mapping; disconnect and connection replacement clear it; `status`
+  exposes `adapter_action_installed=0|1`. `dispatch_action` returns
+  `adapter_disconnected` (counted in `adapter_dispatch_dropped`),
+  `action_unavailable` or `adapter_busy`, otherwise queues through the
+  existing bounded `dispatch_alias` (`dispatch <alias>\n`) path and updates
+  `adapter_dispatch_queued`/`dropped`; authority input never blocks.
+- **Closed control and Hyprland IPC mapping.** Authority control adds only
+  `omarchy-adapter-action universal_paste`: malformed usage -> `err usage:
+  omarchy-adapter-action universal_paste`; any other action -> `err invalid
+  adapter action`; then `wm_control_ready()` (`err wm disabled` / `err
+  locked`); success `ok adapter-action universal_paste\n`; bounded failures
+  `err adapter action unavailable`, `err adapter disconnected`, `err adapter
+  busy`. The Hyprland IPC adapter accepts only the exact trimmed expression
+  `o.universal_paste` -> authority line `omarchy-adapter-action
+  universal_paste`; `o.universal_paste()`, `o.universal_paste extra`,
+  `o.universal_paste2` and `hl.dsp.send_key_state(...)` remain rejected;
+  `hyprctl.rs` stays an unchanged single-expression forwarder so
+  `hyprctl dispatch 'o.universal_paste'` works through the private shim. No
+  arbitrary action, alias or name is accepted from control or IPC.
+- **Real pinned consumer evidence.** `working-day-court` scenario
+  `universal_paste_script` runs real unmodified
+  `/usr/share/omarchy/bin/omarchy-clipboard-paste-text --universal` against
+  production Pikes + `pikes-compat-lua` + `pikes-compat-hypr`:
+  `working-day-court-1798571887`/`-1798571907` PASS **21 PASS / 3 SKIP /
+  6 BLOCKED / 0 FAIL across 30 scenarios**. Real GTK3 entry receives exact
+  `script-gtk-text` (`event callback_dispatch`, `mods=4 keycode=47
+  state=up`, `adapter_key_pending=0`, `keys_down=0`, `modifiers_active=0`,
+  bindings 213/95); invoking the script locked exits 0 (swallowed hyprctl
+  refusal) with unchanged GTK log, no callback, no queued dispatch and no
+  lock-client keys, and unlock restores focus; presentation-worker SIGKILL
+  preserves `adapter_connected=1`, `adapter_action_installed=1`,
+  `bindings_generation=1`, records 213 and connections; real foot receives
+  exact `script-foot-text` via terminal-tag `mods=5 keycode=47 state=up`;
+  direct real Hyprland IPC request `dispatch o.universal_paste` returns `ok`
+  and delivers exact `ipc-foot-text`; physical `z` appends afterwards;
+  measured `key_state_ops=6`, no stuck modifiers. Default tests
+  `test-1798571930` 633/0/50; `lua-adapter-court-1798571435` PASS
+  (213/67/95/51 skipped 39); `usability-court-1798571476`/`-1798571696`
+  PASS; `omarchy-court-1798571595` 9/0; `lock-court-1798571689` 4/0;
+  `wm-court-1798571691` 2/0; `capture-court-1798571692` 1/0;
+  `budget-1798571535` PASS (authority 43,951/44,200; adapter Rust
+  5,834/5,950 with deliberate measured revision 5,750 -> 5,950; Lua shim
+  1,144/1,160; deployment 56,196/56,300) and `footprint-1798571811`
+  `budget_verdict=yes`, all oom_kill=0.
+- **Non-claims / reverse if.** Plain/`--shift-insert`
+  `omarchy-clipboard-paste-text` depend on absent `wtype` and remain
+  BLOCKED/SKIP; no other script symbol/action, no arbitrary alias/name, no
+  clipboard image/sweep/persist, no `jis.lua`/IME, no `hl.on` execution,
+  no workspace modes/runtime `hl.config`/authority rule-tag-pin effects, no
+  diagnose schema change (`field_count=76`) and no differential Hyprland/
+  physical/full-certification claim. Reverse if the shim emits any
+  arbitrary/duplicate symbol, protocol accepts malformed/unknown symbols or
+  failing to reject old hello 3, alias book fails to swap/clear/invalidate
+  correctly, authority
+  accepts action outside install or arbitrary alias/command or dispatches
+  locked/no-WM/uninstalled/disconnected or blocks input, IPC/control accepts
+  any other action name, pinned script `--universal` stops delivering exact
+  GTK/foot/IPC bytes or leaks locked keys, worker SIGKILL loses the mapping,
+  or any deferred item is claimed without tests.

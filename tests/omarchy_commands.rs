@@ -778,6 +778,7 @@ fn omarchy_window_commands_fail_closed_without_wm() {
         "omarchy-toggle-fullscreen 1",
         "omarchy-set-fullscreen 1 fullscreen",
         "omarchy-resize-window 1 -80 0",
+        "omarchy-adapter-action universal_paste",
     ] {
         let response = sess.ctl(command);
         assert_eq!(response.trim_end(), "err wm disabled", "ctl {command:?}");
@@ -831,6 +832,7 @@ fn omarchy_window_commands_reject_while_locked() {
         format!("omarchy-toggle-fullscreen {id}"),
         format!("omarchy-set-fullscreen {id} fullscreen"),
         format!("omarchy-resize-window {id} -80 0"),
+        "omarchy-adapter-action universal_paste".to_string(),
     ] {
         let response = sess.ctl(&command);
         assert_eq!(response.trim_end(), "err locked", "ctl {command:?}");

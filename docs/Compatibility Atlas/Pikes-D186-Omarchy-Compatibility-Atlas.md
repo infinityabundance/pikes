@@ -75,7 +75,7 @@ Rows group related consumer edges for readability. Each must become individual c
 | ID | Stock consumers / files | Required contract / owner | D186 / proof |
 |---|---|---|---|
 | I01 | Quickshell 0.3.2 connection.cpp; bin/omarchy-hyprland-monitor-watch:22; launch and restart callers | B R: $XDG_RUNTIME_DIR/hypr/$HYPRLAND_INSTANCE_SIGNATURE/{.socket.sock,.socket2.sock}; private session; framing, bounded backpressure, reconnect, truthful stable identity | P closed sockets; O complete lifecycle including direct stock calls |
-| I02 | omarchy-launch-or-focus:12–15; omarchy-capture-region:46–67; monitor scripts; dock | B/A R: clients / monitors (including all) / workspaces / status, field-level JSON; stable address joins with Wayland, current focus, geometry, monitor metadata | P four queries (D191 also closes `j/activeworkspace`/`cursorpos`; §92); D194 proves exact pinned `omarchy-hyprland-focus-app` `clients -j` join on `class`/`initialClass`/`initialTitle`/`focusHistoryID` driving `hl.dsp.focus({window=...})` through the private `hyprctl` shim (focus moved to `foot-two`, `focusHistoryID=0`); O `monitors all`/field parity, actual device/output state |
+| I02 | omarchy-launch-or-focus:12–15; omarchy-capture-region:46–67; monitor scripts; dock | B/A R: clients / monitors (including all) / workspaces / status, field-level JSON; stable address joins with Wayland, current focus, geometry, monitor metadata | P four queries (D191 also closes `j/activeworkspace`/`cursorpos`; §92); D194 proves exact pinned `omarchy-hyprland-focus-app` `clients -j` join on `class`/`initialClass`/`initialTitle`/`focusHistoryID` driving `hl.dsp.focus({window=...})` through the private `hyprctl` shim (focus moved to `foot-two`, `focusHistoryID=0`); D195 adds no query fields but closes exact `hyprctl dispatch o.universal_paste` routing through the installed callback action alias for pinned `omarchy-clipboard-paste-text --universal` (I15); O `monitors all`/field parity, actual device/output state |
 | I03 | omarchy-hyprland-window-minimize, window-pop, window-width, transparency-toggle; capture-region, tray-context-menu, debug-idle | B/A R: activewindow, activeworkspace, cursorpos, layers, getprop; text/JSON flags used; no approximated stale fields | P D191 `j/activewindow`/`j/activeworkspace`/`cursorpos`(+`-j`) and shim; D194 proves pinned `omarchy-hyprland-window-tile` (omitted/explicit float off), `omarchy-hyprland-window-tiled-fullscreen-toggle` (`fullscreen_state` 0/2 + worker-recovery geometry), `omarchy-hyprland-window-width` geometry path (real relative resize restore `141`, notification effect BLOCKED) and maximized `fullscreen_state` client 1; still O `layers`/`getprop`, plain forms, minimize/pop/transparency scripts, notification effect, absolute/floating/non-focused resize |
 | I04 | omarchy-menu-keybindings:715; shell/Commons/Style.qml:509; KeyboardLayout.qml; restart shell | B/A R: getoption keys and return types, devices, binds, instances, switchxkblayout; actual live data rather than synthetic keyboard and fixed values; mixed batch syntax | P bounded shim; O exact batch mix, actual device layout, every bind surfaced |
 | I05 | omarchy-hyprland-reload-guard:72,100–107; theme scripts; agent instructions | B R: reload, configerrors, constrained eval/keyword, atomic validated changes, errors, last-known-good; execution out of authority | O; implementing unrestricted Lua execution inside authority is prohibited |
@@ -88,7 +88,7 @@ Rows group related consumer edges for readability. Each must become individual c
 | I12 | default/hypr/workspace-modes.lua:387–404,419–433,479–548; external titlebars | B/A/W R: stock render titlebar configuration/visibility, minimize/maximize/tile/close, drag-to-restore, button actions, CSD exemptions; contain layout inside scene | O: no Hyprland plugin ABI; native titlebar metadata/renderer and bounded typed hit zones; install real consumer and prove |
 | I13 | default/hypr/looknfeel.lua:80–111; toggles; themed/hyprland.lua.tpl | W/B R: stock-visible rounding, animation curves/leaves, opacity, shadows/blur as actually used, startup hold, cursor; no authority animation clock | P gaps/borders; O stock appearance, theme switching and reduced-motion toggle |
 | I14 | default/hypr/gestures.lua:11–21; input.lua, disabled-input-device.lua; media bindings | A/B/W R/C: touchpad gestures / workspace and menu actions, device enable, layout, media/print, lid switches | P native editing/keymap, media/repeat/scroll; O complete gestures/lid and actual external effects |
-| I15 | omarchy-clipboard-paste-text, bindings/clipboard.lua; bindings/input-method.lua and jis.lua | B/A R: stock callback timers, send_key_state, focus restoration, universal paste, IME switch; input serial and lock semantics | P D193 universal `SUPER+A/C/V/X` callbacks through persistent external Lua + typed authority `key_state` (50 ms up timer, terminal-tag `CTRL+SHIFT+V`, real `wl-clipboard`/GTK3/foot proof, lock refusal, adapter-loss/deadline release); text copy and agent native input; O `hyprctl dispatch o.universal_paste` routing, `jis.lua` KP_Add/asciicircum, real IME/Fcitx, focus-restoration parity; current agent non-US text failure must reject/resolve exactly |
+| I15 | omarchy-clipboard-paste-text, bindings/clipboard.lua; bindings/input-method.lua and jis.lua | B/A R: stock callback timers, send_key_state, focus restoration, universal paste, IME switch; input serial and lock semantics | P D193 universal `SUPER+A/C/V/X` callbacks through persistent external Lua + typed authority `key_state` (50 ms up timer, terminal-tag `CTRL+SHIFT+V`, real `wl-clipboard`/GTK3/foot proof, lock refusal, adapter-loss/deadline release); text copy and agent native input; P D195 closes `hyprctl dispatch o.universal_paste` through the installed closed callback alias: shim emits only `symbol universal_paste <id>`, protocol v4 `hello 4` carries staged `action universal_paste <alias>` + `action=1` ack, authority `omarchy-adapter-action universal_paste` queues through bounded alias dispatch with last-known-good/clear/reject semantics; real pinned `omarchy-clipboard-paste-text --universal` delivers exact GTK3 `script-gtk-text`, foot `script-foot-text` and direct IPC `ipc-foot-text`, refuses while locked with no leak, preserves action/connection across worker SIGKILL (`working-day-court-1798571887`/`-1798571907` 21/3/6/0 across 30, `key_state_ops=6`); plain/`--shift-insert` require absent `wtype` (BLOCKED/SKIP); O `jis.lua` KP_Add/asciicircum, real IME/Fcitx, focus-restoration parity; current agent non-US text failure must reject/resolve exactly |
 | I16 | Quickshell event decoder; monitor watcher and shell remote-session service | A/B R: definitive event names, payload fields, ordering and reconnect; see §4 | P existing events and special events D183; O missing required lifecycle and urgency events |
 | I17 | Native control snapshot, watch, capture, input; stock shell queries | A/B R: single actual keyboard focus, separate remembered per-workspace focus; identical generation-stamped truth, no focus stealing | P native; O reviewer observed duplicate focused flags with special workspace; bound input/text and lock/capture races |
 
@@ -252,3 +252,30 @@ width `141` restore oracles; `window_width_notification` is an explicit
 BLOCKED line (no user D-Bus/notify-send). See `docs/decisions.md` D194,
 `docs/evidence.md` D194 and `docs/contracts.md` §95. This does not close any
 remaining atlas row or gate.
+
+**D195 closed universal-paste update:** the same court now reports **21 PASS /
+3 SKIP / 6 BLOCKED / 0 FAIL across 30 scenarios**
+(`working-day-court-1798571887`/`-1798571907`) with new
+`universal_paste_script` PASS: real unmodified pinned
+`bin/omarchy-clipboard-paste-text --universal` invokes the real private
+`hyprctl` shim `dispatch 'o.universal_paste'` -> exact closed Hyprland IPC
+mapping -> authority `omarchy-adapter-action universal_paste` -> installed
+Lua callback alias; exact GTK3 `script-gtk-text`, foot
+`script-foot-text`, direct Hyprland IPC `dispatch o.universal_paste`
+`ipc-foot-text`, locked refusal with unchanged GTK log/no callback/no queued
+dispatch/no lock-key leak, worker-SIGKILL action/connection preservation,
+physical typing afterwards and measured `key_state_ops=6` are proven. Shim
+symbols are closed (`symbol universal_paste <id>` only), adapter protocol is
+v4 (`hello 4`; v3 rejected), install carries one bounded `action
+universal_paste <alias>` with `action=0|1` ack, alias book/authority swap
+only on matching success, retain last-known-good on rejected installs, clear
+on accepted no-symbol install/disconnect/replacement and expose
+`adapter_action_installed=0|1`. Default `test-1798571930` 633/0/50;
+`budget-1798571535` PASS (authority 43,951/44,200; adapter Rust 5,834/5,950
+with documented measured revision 5,750 -> 5,950; Lua shim 1,144/1,160;
+deployment 56,196/56,300) and `footprint-1798571811` `budget_verdict=yes`.
+Plain/`--shift-insert` paths still need absent `wtype` (BLOCKED/SKIP); no
+arbitrary symbol/action, clipboard image/sweep/persist, `jis.lua`/IME,
+diagnose schema change (`field_count=76`) or differential/physical claim. See
+`docs/decisions.md` D195, `docs/evidence.md` D195 and `docs/contracts.md`
+§96. This does not close any remaining atlas row or gate.

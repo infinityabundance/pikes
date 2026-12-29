@@ -7,7 +7,7 @@ mod common;
 
 use std::collections::BTreeMap;
 use std::fs::{self, DirBuilder};
-use std::io::{ErrorKind, Read, Write};
+use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::net::Shutdown;
 use std::os::unix::fs::{symlink, DirBuilderExt, PermissionsExt};
 use std::os::unix::net::UnixStream;
@@ -148,6 +148,57 @@ fn create_shim_workdir(xdg: &Path) -> PathBuf {
     let dir = xdg.join("shim-work");
     fs::create_dir_all(&dir).expect("create shim work dir");
     dir
+}
+
+struct ScriptActionAdapter {
+    stream: UnixStream,
+    reader: BufReader<UnixStream>,
+}
+
+impl ScriptActionAdapter {
+    fn connect(sess: &SessionProc) -> Self {
+        let stream = UnixStream::connect(sess.runtime_dir.join("adapter.sock"))
+            .expect("connect adapter socket");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("read timeout");
+        stream
+            .set_write_timeout(Some(Duration::from_secs(5)))
+            .expect("write timeout");
+        let clone = stream.try_clone().expect("clone socket");
+        let mut adapter = Self {
+            stream,
+            reader: BufReader::new(clone),
+        };
+        adapter.send_line("hello 4");
+        assert_eq!(adapter.recv(), "ok hello\n");
+        adapter
+    }
+
+    fn send_line(&mut self, line: &str) {
+        self.stream
+            .write_all(line.as_bytes())
+            .and_then(|_| self.stream.write_all(b"\n"))
+            .expect("write adapter line");
+    }
+
+    fn recv(&mut self) -> String {
+        let mut line = String::new();
+        self.reader.read_line(&mut line).expect("read adapter line");
+        line
+    }
+
+    fn install_action(&mut self, token: u64, alias: &str) -> String {
+        self.send_line(&format!(
+            "install {token} 0\naction universal_paste {alias}\nend {token}"
+        ));
+        let reply = self.recv();
+        assert!(
+            reply.contains("action=1"),
+            "action install reply missing action=1: {reply:?}"
+        );
+        reply
+    }
 }
 
 fn assert_shim_rejected(
@@ -1894,7 +1945,105 @@ fn hypr_ipc_answers_reads_and_rejects_dispatch_while_locked() {
     assert!(stdout.is_empty());
     assert!(stderr.contains("err locked"), "locked stderr={stderr:?}");
     assert!(stderr.len() <= 300);
+    assert_eq!(adapter.dispatch("o.universal_paste"), "err locked");
+    let (ok, stdout, stderr) = run_shim(
+        &shim_link,
+        &shim_work,
+        &["dispatch", "o.universal_paste"],
+        Some(&xdg),
+        Some(&signature),
+    );
+    assert!(!ok, "locked universal_paste shim must fail closed");
+    assert!(stdout.is_empty());
+    assert!(stderr.contains("err locked"), "locked stderr={stderr:?}");
+    assert!(stderr.len() <= 300);
     assert_eq!(sess.ctl("omarchy-state"), baseline);
     assert_eq!(sess.status()["workspace"], "1");
     lock.unlock_and_destroy().expect("unlock");
+}
+
+#[test]
+fn hypr_ipc_universal_paste_maps_closed_symbol_to_installed_action() {
+    let sess = SessionProc::launch_wm(1000, 3000, None);
+    sess.wait_epoch_running(1, T);
+    let xdg = create_private_xdg(&sess);
+    let signature = format!("hypr-paste-{}", std::process::id());
+    let adapter = AdapterProc::spawn(&sess, &xdg, &signature);
+    let shim_link = create_hyprctl_symlink(&xdg);
+    let shim_work = create_shim_workdir(&xdg);
+    assert_eq!(
+        adapter.dispatch("o.universal_paste"),
+        "err adapter disconnected"
+    );
+    for bad in [
+        "o.universal_paste()",
+        "o.universal_paste extra",
+        "o.universal_paste2",
+        "hl.dsp.send_key_state({ mods = \"CTRL\", key = \"V\", state = \"down\" })",
+    ] {
+        assert_eq!(
+            adapter.dispatch(bad),
+            "unsupported request",
+            "bad universal paste form {bad:?}"
+        );
+    }
+    let mut script = ScriptActionAdapter::connect(&sess);
+    script.install_action(1, "c1-u");
+    assert_eq!(adapter.dispatch("o.universal_paste"), "ok");
+    assert_eq!(script.recv(), "dispatch c1-u\n");
+    let (ok, stdout, stderr) = run_shim(
+        &shim_link,
+        &shim_work,
+        &["dispatch", "o.universal_paste"],
+        Some(&xdg),
+        Some(&signature),
+    );
+    assert!(ok && stderr.is_empty(), "shim dispatch failed: {stderr:?}");
+    assert_eq!(stdout, "ok\n");
+    assert_eq!(script.recv(), "dispatch c1-u\n");
+    script.send_line("install 2 0\nend 2");
+    let reply = script.recv();
+    assert!(
+        reply.starts_with("ok install token=2 gen=2 records=0 native=0 aliases=0 defaults=0"),
+        "clear action install: {reply:?}"
+    );
+    assert_eq!(
+        adapter.dispatch("o.universal_paste"),
+        "err adapter action unavailable"
+    );
+    let stderr = assert_shim_rejected(
+        &shim_link,
+        &shim_work,
+        &["dispatch", "o.universal_paste"],
+        Some(&xdg),
+        Some(&signature),
+        "unavailable action shim",
+    );
+    assert!(
+        stderr.contains("err adapter action unavailable"),
+        "stderr={stderr:?}"
+    );
+    script.install_action(3, "c3-u");
+    assert_eq!(adapter.dispatch("o.universal_paste"), "ok");
+    assert_eq!(script.recv(), "dispatch c3-u\n");
+    drop(script);
+    sess.wait_status(
+        |s| s.get("adapter_connected") == Some(&"0".to_string()),
+        T,
+        "script adapter disconnect clears action",
+    );
+    assert_eq!(
+        adapter.dispatch("o.universal_paste"),
+        "err adapter disconnected"
+    );
+    assert_eq!(sess.status()["adapter_action_installed"], "0");
+    let mut lock =
+        LockFixtureClient::connect(&sess.lock_socket_path, true).expect("connect lock fixture");
+    lock.lock_and_commit(LOCK_COL, 320, 240, T)
+        .expect("lock and commit");
+    lock.wait_locked(T).expect("locked event");
+    thread::sleep(Duration::from_millis(100));
+    assert_eq!(adapter.dispatch("o.universal_paste"), "err locked");
+    lock.unlock_and_destroy().expect("unlock");
+    assert_eq!(sess.status()["workspace"], "1");
 }

@@ -60,6 +60,27 @@ pub(super) struct HeldAdapterKey {
     pub deadline: Instant,
 }
 
+/// Closed adapter-exposed script actions dispatchable from typed control.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum AdapterAction {
+    UniversalPaste,
+}
+
+impl AdapterAction {
+    pub(super) fn label(self) -> &'static str {
+        match self {
+            Self::UniversalPaste => "universal_paste",
+        }
+    }
+
+    fn from_symbol(name: &str) -> Option<Self> {
+        match name {
+            "universal_paste" => Some(Self::UniversalPaste),
+            _ => None,
+        }
+    }
+}
+
 fn parse_rec_options(raw: Option<&str>) -> Result<u8, &'static str> {
     let Some(raw) = raw else {
         return Ok(0);
@@ -113,6 +134,7 @@ struct PendingInstall {
     expected: usize,
     records: Vec<BindingRecord>,
     config: Vec<(String, String)>,
+    action: Option<String>,
     error: Option<&'static str>,
 }
 
@@ -120,6 +142,7 @@ struct ReadyInstall {
     token: u64,
     records: Vec<BindingRecord>,
     config: WmConfig,
+    action: Option<String>,
 }
 
 fn parse_color(value: &str) -> Result<u32, &'static str> {
@@ -196,6 +219,7 @@ pub(super) struct AdapterBridge {
     connection: Option<AdapterConnection>,
     bindings: BindingTable,
     config: WmConfig,
+    action: Option<String>,
     ready: Option<ReadyInstall>,
     accepted: u64,
     disconnects: u64,
@@ -224,6 +248,7 @@ impl AdapterBridge {
             connection: None,
             bindings: BindingTable::new(),
             config: WmConfig::default(),
+            action: None,
             ready: None,
             accepted: 0,
             disconnects: 0,
@@ -371,22 +396,27 @@ impl AdapterBridge {
     }
 
     fn commit_ready(&mut self, ready: ReadyInstall) {
+        let token = ready.token;
+        let action = ready.action.clone();
         match self.bindings.install(ready.records) {
             Ok(summary) => {
                 self.config = ready.config;
+                self.action = action;
                 self.installs_ok = self.installs_ok.saturating_add(1);
-                let response = format!(
-                    "ok install token={} gen={} records={} native={} aliases={} defaults={}\n",
-                    ready.token,
+                let response =
+                    format!(
+                    "ok install token={} gen={} records={} native={} aliases={} defaults={}{}\n",
+                    token,
                     summary.generation,
                     summary.records,
                     summary.native,
                     summary.aliases,
-                    u8::from(self.bindings_defaults_active())
+                    u8::from(self.bindings_defaults_active()),
+                    if self.action.is_some() { " action=1" } else { "" }
                 );
                 self.respond(&response);
             }
-            Err(err) => self.finish_rejected(ready.token, err.label()),
+            Err(err) => self.finish_rejected(token, err.label()),
         }
     }
 
@@ -398,10 +428,10 @@ impl AdapterBridge {
         self.installs_rejected
     }
 
-    pub(super) fn dispatch_alias(&mut self, alias: &str) {
+    pub(super) fn dispatch_alias(&mut self, alias: &str) -> bool {
         if validate_alias(alias).is_err() {
             self.dispatch_dropped = self.dispatch_dropped.saturating_add(1);
-            return;
+            return false;
         }
         let line = format!("dispatch {alias}\n");
         let queued = self
@@ -412,6 +442,24 @@ impl AdapterBridge {
             self.dispatch_queued = self.dispatch_queued.saturating_add(1);
         } else {
             self.dispatch_dropped = self.dispatch_dropped.saturating_add(1);
+        }
+        queued
+    }
+
+    pub(super) fn dispatch_action(&mut self, action: AdapterAction) -> Result<(), &'static str> {
+        if self.connection.is_none() {
+            self.dispatch_dropped = self.dispatch_dropped.saturating_add(1);
+            return Err("adapter_disconnected");
+        }
+        let alias = match action {
+            AdapterAction::UniversalPaste => {
+                self.action.as_ref().ok_or("action_unavailable")?.clone()
+            }
+        };
+        if self.dispatch_alias(&alias) {
+            Ok(())
+        } else {
+            Err("adapter_busy")
         }
     }
 
@@ -432,6 +480,7 @@ impl AdapterBridge {
         if self.connection.take().is_some() {
             self.disconnects = self.disconnects.saturating_add(1);
             self.clear_key_queue();
+            self.action = None;
         }
         self.accepted = self.accepted.saturating_add(1);
         self.connection = Some(AdapterConnection::new(stream));
@@ -511,6 +560,7 @@ impl AdapterBridge {
             let _ = conn.stream.shutdown(Shutdown::Both);
             self.disconnects = self.disconnects.saturating_add(1);
             self.clear_key_queue();
+            self.action = None;
         }
     }
 
@@ -542,7 +592,7 @@ impl AdapterBridge {
             self.note_key_rejected();
             return;
         }
-        if pending_open && !matches!(command, Some("rec" | "cfg" | "end" | "install")) {
+        if pending_open && !matches!(command, Some("rec" | "cfg" | "action" | "end" | "install")) {
             if let Some(pending) = self
                 .connection
                 .as_mut()
@@ -554,7 +604,7 @@ impl AdapterBridge {
         }
         match command {
             Some("hello") => {
-                if parts.len() == 2 && parts[1] == "3" {
+                if parts.len() == 2 && parts[1] == "4" {
                     self.respond("ok hello\n");
                 } else {
                     self.respond("err unsupported_protocol\n");
@@ -581,6 +631,7 @@ impl AdapterBridge {
                         expected,
                         records: Vec::with_capacity(expected.min(MAX_BINDINGS)),
                         config: Vec::new(),
+                        action: None,
                         error: if nested {
                             Some("nested_install")
                         } else if busy {
@@ -676,6 +727,32 @@ impl AdapterBridge {
                     .config
                     .push((parts[1].to_string(), parts[2].to_string()));
             }
+            Some("action") => {
+                let Some(pending) = self
+                    .connection
+                    .as_mut()
+                    .and_then(|conn| conn.pending.as_mut())
+                else {
+                    self.finish_rejected(0, "no_install");
+                    return;
+                };
+                if pending.error.is_some() {
+                    return;
+                }
+                if pending.action.is_some() {
+                    pending.error = Some("duplicate_action");
+                    return;
+                }
+                if parts.len() != 3 || AdapterAction::from_symbol(parts[1]).is_none() {
+                    pending.error = Some("invalid_action");
+                    return;
+                }
+                if parts[2].len() > MAX_ALIAS_BYTES || validate_alias(parts[2]).is_err() {
+                    pending.error = Some("invalid_alias");
+                    return;
+                }
+                pending.action = Some(parts[2].to_string());
+            }
             Some("key") => self.handle_key_line(&parts),
             Some("end") => {
                 let token = match parts.len() {
@@ -725,6 +802,7 @@ impl AdapterBridge {
                     token: pending.token,
                     records: pending.records,
                     config,
+                    action: pending.action,
                 });
             }
             _ => self.respond("err unknown_command\n"),
@@ -748,6 +826,11 @@ impl AdapterBridge {
         let _ = writeln!(out, "adapter_disconnects={}", self.disconnects);
         let _ = writeln!(out, "adapter_installs_ok={}", self.installs_ok);
         let _ = writeln!(out, "adapter_installs_rejected={}", self.installs_rejected);
+        let _ = writeln!(
+            out,
+            "adapter_action_installed={}",
+            u8::from(self.action.is_some())
+        );
         let _ = writeln!(out, "adapter_dispatch_queued={}", self.dispatch_queued);
         let _ = writeln!(out, "adapter_dispatch_dropped={}", self.dispatch_dropped);
         let _ = writeln!(out, "adapter_key_queued={}", self.key_queued);
@@ -789,7 +872,9 @@ impl SessionState {
     fn dispatch_adapter_action(&mut self, keycode: u32, action: BindingAction, allow_locked: bool) {
         match action {
             BindingAction::Native(command) => self.wm_handle_command(command),
-            BindingAction::DispatchAlias(alias) => self.adapter.dispatch_alias(&alias),
+            BindingAction::DispatchAlias(alias) => {
+                let _ = self.adapter.dispatch_alias(&alias);
+            }
             BindingAction::GlobalShortcut(target) => {
                 let fired = if allow_locked {
                     self.trigger_global_shortcut_locked(&target, true)

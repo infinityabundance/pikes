@@ -14500,3 +14500,176 @@ integration or model is implemented.
   unknown targets, new commands mutate state/no-WM/locked, worker SIGKILL
   loses fullscreen/geometry, notification failure is claimed as success, or
   any deferred item is claimed without tests.
+
+## D195 — Closed `o.universal_paste` script dispatch through installed callback action
+
+- **Observed pinned consumer and goal.** The pinned Omarchy script
+  `bin/omarchy-clipboard-paste-text:70-75` calls
+  `hyprctl dispatch 'o.universal_paste'` for the `--universal` path; plain and
+  `--shift-insert` paths use `wtype`, which is absent from the pinned lab
+  image (explicitly BLOCKED/SKIP, not claimed). Pinned
+  `default/hypr/bindings/clipboard.lua:47-49` defines `o.universal_paste` as
+  the same closure used by the `SUPER+V` binding, and D193 already interns
+  and executes callback closures through the persistent external Lua runtime
+  and authority `send_key_state`. D195 closes the remaining Hyprland
+  `dispatch o.universal_paste` route end-to-end through that same installed
+  callback alias path without adding arbitrary names, symbols or commands.
+- **Shim symbol interning (closed).** `src/compat_adapter/hl_shim.lua`
+  inspects the global `o` table only after successful config load; when
+  `o.universal_paste` is a function it allocates one normal callback id with
+  `alloc_callback` and emits exactly one bounded record
+  `symbol\tuniversal_paste\t<id>`. No other symbol name can be emitted;
+  missing/non-function means the action is simply unavailable. Candidate
+  reload replaces the runtime and report (old mappings clear); malformed,
+  duplicate, zero, non-numeric or out-of-range ids are rejected by the
+  parser. Callback table bounds/ids are unchanged.
+- **Protocol v4 and action alias.** `ADAPTER_PROTOCOL_VERSION=4` /
+  `HELLO_LINE="hello 4\n"`; authority `hello` accepts only `4` (v3 returns
+  `err unsupported_protocol`). `ShimReport.universal_paste: Option<u32>` is
+  parsed strictly (exactly three tab fields, only `universal_paste`, nonzero
+  u32 <= `MAX_CALLBACKS`, duplicate/unknown/malformed rejected). Translation
+  emits `ActionAlias { alias: "<prefix>-u", command:
+  encode_callback_target(id) }`; `encode_install` writes:
+  `action universal_paste <alias>` before `end`, and the install ack carries
+  optional `action=0|1` (absent treated as false; mismatch with the pending
+  action is `Inconsistent`). `AliasBook` keeps the action alias separate
+  from the bindings alias map: a matching successful ack swaps it, a
+  rejected ack retains last-known-good, an accepted install without a symbol
+  clears it, and uncertainty blocks all dispatch lookups; existing
+  `mark_sent`/`resolve_ok` remain backward-compatible wrappers. Adapter logs
+  add `action_symbol=universal_paste|-`, `install_ok ... action=0|1` and
+  `status ... action=0|1`.
+- **Authority storage and dispatch.** `src/session/adapter_ipc.rs` stores at
+  most one bounded installed alias (`Option<String>`) alongside bindings; no
+  authority command strings are stored. During a staged install only, a
+  closed `action universal_paste <alias>` record is accepted (rejections
+  `no_install`, `duplicate_action`, `invalid_action`, `invalid_alias` for
+  length >64 or `validate_alias` failure). Only the closed enum
+  `AdapterAction::UniversalPaste` exists (`label()` = `universal_paste`).
+  `commit_ready` swaps the alias only on accepted install and appends
+  ` action=1` only when present; rejected installs keep last-known-good;
+  disconnect and connection replacement clear the alias; `status` exposes
+  `adapter_action_installed=0|1`. `dispatch_action` fails with
+  `adapter_disconnected` (counted in `adapter_dispatch_dropped`),
+  `action_unavailable` or `adapter_busy`, otherwise queues through the
+  existing bounded `dispatch_alias` (`dispatch <alias>\n`) path and updates
+  `adapter_dispatch_queued`/`dropped`. No blocking on authority input.
+- **Control command and Hyprland IPC closure.** `src/session/control.rs` adds
+  the closed command `omarchy-adapter-action universal_paste`: malformed
+  usage -> `err usage: omarchy-adapter-action universal_paste`, other names
+  -> `err invalid adapter action`, then `wm_control_ready()` (no-WM ->
+  `err wm disabled`, locked -> `err locked`) before dispatch. Success replies
+  `ok adapter-action universal_paste\n`; failures map to bounded
+  `err adapter action unavailable`, `err adapter disconnected` or
+  `err adapter busy`. No action/alias/name is accepted from control.
+  `src/compat_adapter/hypr_ipc.rs` accepts only the exact trimmed expression
+  `o.universal_paste` -> `DispatchAction::UniversalPaste` -> authority line
+  `omarchy-adapter-action universal_paste`; `o.universal_paste()`,
+  `o.universal_paste extra`, `o.universal_paste2` and
+  `hl.dsp.send_key_state(...)` remain rejected. `hyprctl.rs` is unchanged
+  (its existing single-expression forwarder handles
+  `dispatch 'o.universal_paste'`).
+- **Real pinned-script proof.** New `working-day-court` scenario
+  `universal_paste_script` runs the real unmodified
+  `/usr/share/omarchy/bin/omarchy-clipboard-paste-text --universal` with the
+  private `hyprctl` shim against production Pikes + `pikes-compat-lua` +
+  `pikes-compat-hypr`: real GTK3 fixture entry saves an entry through the
+  script and receives exact `script-gtk-text` (log `event callback_dispatch`,
+  `mods=4 keycode=47 state=up`, `adapter_key_pending=0`, `keys_down=0`,
+  `modifiers_active=0`, bindings 213/95); lock refusal invokes the script while
+  locked and it still exits 0 (hyprctl refusal swallowed by `|| true`) but no
+  callback, queued dispatch, app-log change or lock-client key occurs, and
+  unlock restores focus; presentation-worker SIGKILL changes worker pid/epoch
+  while preserving `adapter_connected=1`, `adapter_action_installed=1`,
+  `bindings_generation=1`, records 213 and accepted/active connections; real
+  foot receives exact `script-foot-text` via terminal-tag
+  `mods=5 keycode=47 state=up`; direct real Hyprland IPC socket request
+  `dispatch o.universal_paste` returns `ok` and delivers exact
+  `ipc-foot-text`; physical `z` afterwards appends to the terminal; measured
+  `key_state_ops=6`, no stuck modifiers.
+- **Tests.** `tests/compat_lua_adapter.rs` updates `hello 4`, adds
+  `shim_symbol_translates_closed_universal_paste_action`,
+  `alias_book_swaps_and_clears_closed_action_alias_on_matching_ack`, strict
+  install-response parsing cases, and
+  `authority_adapter_action_installs_swaps_clears_and_survives_worker_recovery`
+  (install/swap/reject/invalid alias/duplicate/no-install/no-WM/locked/
+  disconnected/busy/replacement/worker-SIGKILL retention);
+  `tests/hypr_ipc_adapter.rs` updates `hello 4`, adds the locked
+  `o.universal_paste` refusal matrix and
+  `hypr_ipc_universal_paste_maps_closed_symbol_to_installed_action`;
+  `tests/omarchy_commands.rs` covers no-WM/locked refusal;
+  `tests/lua_adapter_court.rs` asserts `adapter_action_installed=1` across
+  worker recovery/restart/restore, clearing on accepted reload without a
+  symbol and after adapter kill, and ctl `err adapter action unavailable` /
+  `err adapter disconnected`; `tests/usability_court.rs` checks initial
+  `action_universal_paste=installed`, locked action refusal with no callback/
+  queued dispatch/GTK change/lock-key leak and unlock restore, and adapter-kill
+  clearing; `tests/working_day_court.rs` adds the real-script scenario and
+  PASS count 21 across 30 scenarios; all handshake courts/helpers updated to
+  `hello 4`.
+- **Budget (measured, deliberate one-ceiling revision).**
+  `budget-1798571535` PASS / `footprint-1798571811` `budget_verdict=yes`:
+  authority **43,951/44,200 SLOC** in 49 files (+103;
+  `src/session/mod.rs` raw 6,717/6,830 unchanged; `core/control.rs`
+  3,265/3,400, `control_presentation.rs` 493/500, `control_plane.rs`
+  1,918/2,050, `control_cli.rs` 1,111/1,300, max module 5,406/6,000); adapter
+  Rust **5,834/5,950** (+101; `pikes-compat-lua.rs` 1,460, `protocol.rs`
+  1,323, `hypr_ipc.rs` 1,053, `pikes-compat-hypr.rs` 812, `state.rs` 493,
+  `rule_match.rs` 356, `hyprctl.rs` 303, `ctl.rs` 34); Lua shim
+  **1,144/1,160** (+15, unchanged ceiling, 16 headroom); renderer
+  **1,979/1,980**; nested presenter **1,268/1,300**; client presentation
+  **3,164/3,300**; deployment **56,196/56,300 SLOC** (+204). Authority
+  unstripped **36,704,600/37,300,000 B** and stripped **4,283,752/4,300,000 B**
+  (+3,320); deployment stripped **5,597,816/5,700,000 B** (+8,248); Lua
+  adapter unstripped **3,128,584/3,250,000 B**, stripped **773,904/
+  1,048,576 B**; Hyprland adapter unstripped **2,002,680/2,050,000 B**,
+  stripped **540,160/550,000 B** unchanged ceiling. The adapter Rust ceiling
+  is deliberately revised **5,750 -> 5,950** (116 SLOC / ~1.9% headroom) in
+  `lab/budgets.env` with rationale: the required closed symbol record, action
+  alias translation/alias-book swap-clear, hello 4 action-count ack and
+  closed Hyprland `o.universal_paste` mapping are production adapter code
+  and cannot be moved out of the measured boundary; no code was excluded,
+  moved or minified. All other ceilings unchanged. Deps 64 normal/70 all/125
+  lock; ready RSS 4,692/6,144 KiB (budget) and baseline 4,716/6,144 KiB
+  (footprint); idle CPU 0 ns/0 ctx; `memory.swap.max=0`, `oom_kill=0`;
+  diagnose schema unchanged (`field_count=76`, prod diagnose bytes 1815).
+- **Fresh bounded-lab validation (sequential, 16 GiB, all oom_kill=0).**
+  `doctor-1798571873` PASS (`memory.max=17179869184`, swap 0);
+  `fmt-fix-1798571876`/`fmt-1798571880`/`clippy-1798571884` PASS; focused
+  `shell-1798571389` (compat_lua_adapter 33/0) and `shell-1798571395`
+  (hypr_ipc_adapter 6/0, omarchy_commands 4/0); `lua-adapter-court-1798571435`
+  PASS (213/67/95/51 skipped 39, peak 262,066,176 B);
+  `usability-court-1798571476`/`-1798571696` PASS (peaks 387,358,720 /
+  344,993,792 B); `working-day-court-1798571887`/`-1798571907` PASS
+  **21 PASS / 3 SKIP / 6 BLOCKED / 0 FAIL across 30 scenarios**
+  (elapsed_ms=17500/17550, peaks 390,852,608 / 347,975,680 B);
+  `omarchy-court-1798571595` PASS 9/0 (87.22 s, peak 378,806,272 B);
+  `lock-court-1798571689` PASS 4/0 (peak 257,863,680 B);
+  `wm-court-1798571691` PASS 2/0 (peak 242,352,128 B);
+  `capture-court-1798571692` PASS 1/0 (peak 267,743,232 B);
+  `test-1798571930` **633 passed / 0 failed / 50 ignored** (peak
+  294,195,200 B); `budget-1798571535` PASS (peak 987,262,976 B;
+  perf/interference/idle gates PASS, pre-existing informational
+  `split_cpu_budget_5pct=FAIL` unchanged); `footprint-1798571811`
+  `budget_verdict=yes` (peak 86,663,168 B). All container `oom_kill=0`,
+  `memory.swap.max=0`.
+- **Explicit non-claims / remaining open.** Plain/`--shift-insert`
+  `omarchy-clipboard-paste-text` still depends on absent `wtype` (BLOCKED/
+  SKIP, not claimed); no arbitrary symbol/alias/name injection and no other
+  script action is exposed; clipboard image/sweep/persist, `jis.lua`
+  `KP_Add`/`asciicircum`, real IME/Fcitx, `hl.on` event execution, workspace
+  modes/`get_windows({tag})`, runtime `hl.config`, authority-owned
+  window-rule/tag/pin effects, differential Hyprland parity, physical
+  GPU/DRM/seat/login and full stock Omarchy certification remain open;
+  no diagnose schema change.
+- **Reverse if:** the shim emits an arbitrary/unknown/duplicate symbol;
+  protocol parsing accepts malformed/oversized/unknown symbols or hello 3;
+  alias-book fails to swap on matching ack, fails to clear on an accepted
+  install without a symbol or on disconnect, or acknowledges an action/count
+  mismatch; authority accepts action records outside install, arbitrary
+  aliases or command strings, or dispatches while locked/no-WM/uninstalled/
+  disconnected or blocks authority input; control/Hyprland IPC accepts any
+  action name other than closed `universal_paste`; the pinned real script
+  stops delivering exact GTK/foot/IPC bytes, leaks keys while locked, or
+  worker SIGKILL loses the action mapping; or any deferred item is claimed
+  without tests.

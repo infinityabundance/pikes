@@ -1717,7 +1717,7 @@ impl AdapterWire {
     }
 
     fn hello(&mut self) {
-        self.send("hello 3\n");
+        self.send("hello 4\n");
         assert_eq!(self.recv(), "ok hello\n");
     }
 }

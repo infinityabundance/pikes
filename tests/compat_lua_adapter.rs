@@ -664,6 +664,7 @@ fn translation_rejects_more_than_max_bindings() {
         raw_binds,
         window_rules: Vec::new(),
         timers: Vec::new(),
+        universal_paste: None,
         bind_calls: MAX_BINDINGS + 1,
         records: MAX_BINDINGS + 1,
         counts: std::collections::BTreeMap::new(),
@@ -703,6 +704,15 @@ fn install_response_parser_is_strict() {
             .is_err()
     );
     assert!(parse_install_response("garbage").is_err());
+    let with_action = parse_install_response(
+        "ok install token=7 gen=3 records=73 native=15 aliases=58 defaults=0 action=1\n",
+    )
+    .expect("parse action ack");
+    assert!(with_action.action);
+    assert!(parse_install_response(
+        "ok install token=7 gen=3 records=73 native=15 aliases=58 defaults=0 action=2\n"
+    )
+    .is_err());
 }
 
 #[test]
@@ -2520,7 +2530,7 @@ printf 'shim_version\\t1\\nlua_version\\tLua 5.5.1 fake\\nconfig\\t%s\\nstatus\\
         .expect("write timeout");
     let mut writer = stream.try_clone().expect("clone socket");
     let mut reader = BufReader::new(stream);
-    assert_eq!(test_socket_read_line(&mut reader), "hello 3\n");
+    assert_eq!(test_socket_read_line(&mut reader), "hello 4\n");
     writer.write_all(b"ok hello\n").expect("hello ack");
     let alias1 = wait_install_request(&mut reader, 1);
     // Lost ack: dispatch must fail closed with an explicit reason and never
@@ -3212,6 +3222,208 @@ fn shim_callback_rules_timers_and_runtime_lines_parse_bounded() {
     }
 }
 
+#[test]
+fn shim_symbol_translates_closed_universal_paste_action() {
+    let text = shim_text(&[
+        "bind\tSUPER + A\tSelect all\tcallback\t7\t",
+        "symbol\tuniversal_paste\t7",
+    ]);
+    let report = parse_shim_output(&text).expect("parse symbol shim");
+    assert_eq!(report.universal_paste, Some(7));
+    let translation = translate(&report, "t1").expect("translate symbol action");
+    assert_eq!(translation.aliases.len(), 1);
+    assert_eq!(translation.alias_count, 1);
+    let action = translation.action.clone().expect("action present");
+    assert_eq!(action.alias, "t1-u");
+    assert_eq!(action.command, encode_callback_target(7));
+    assert_eq!(
+        encode_install(7, &translation),
+        "install 7 1\nrec 64 30 alias t1-0\naction universal_paste t1-u\nend 7\n"
+    );
+    let absent = parse_shim_output(&shim_text(&[])).expect("parse no symbol");
+    assert!(absent.universal_paste.is_none());
+    let translation = translate(&absent, "t1").expect("translate no symbol");
+    assert!(translation.action.is_none());
+    assert_eq!(encode_install(1, &translation), "install 1 0\nend 1\n");
+    let mut bad_report = parse_shim_output(&shim_text(&[])).expect("parse base");
+    bad_report.universal_paste = Some(0);
+    assert_eq!(
+        translate(&bad_report, "t1"),
+        Err("invalid_symbol".to_string())
+    );
+    for (bad, expected) in [
+        (
+            "symbol\tuniversal_paste\t0\n",
+            "symbol callback id out of range",
+        ),
+        (
+            "symbol\tuniversal_paste\t129\n",
+            "symbol callback id out of range",
+        ),
+        (
+            "symbol\tuniversal_paste\tabc\n",
+            "invalid symbol callback id",
+        ),
+        (
+            "symbol\tuniversal_paste\t7\textra\n",
+            "malformed shim symbol record",
+        ),
+        ("symbol\tuniversal_paste\n", "malformed shim symbol record"),
+        ("symbol\tother\t7\n", "unsupported shim symbol"),
+        (
+            "symbol\tuniversal_paste\t7\nsymbol\tuniversal_paste\t8\n",
+            "duplicate shim symbol",
+        ),
+    ] {
+        let mut malformed = shim_text(&[]);
+        malformed.push_str(bad);
+        assert_eq!(
+            parse_shim_output(&malformed).unwrap_err(),
+            expected,
+            "{bad:?}"
+        );
+    }
+    let oversized = format!("symbol\t{}\t7\n", "a".repeat(600));
+    let mut malformed = shim_text(&[]);
+    malformed.push_str(&oversized);
+    assert_eq!(
+        parse_shim_output(&malformed).unwrap_err(),
+        "unsupported shim symbol"
+    );
+}
+
+#[test]
+fn alias_book_swaps_and_clears_closed_action_alias_on_matching_ack() {
+    let with_action = parse_shim_output(&format!(
+        "{}symbol\tuniversal_paste\t9\n",
+        shim_text(&["bind\tSUPER + RETURN\tOne\texec\tcmd-one\tdescription"])
+    ))
+    .expect("parse action shim");
+    let without_action = parse_shim_output(&shim_text(&[
+        "bind\tSUPER + LEFT\tFocus\tnative\tfocus_prev\tdescription",
+    ]))
+    .expect("parse no action shim");
+    let mut book = AliasBook::new(0xabc);
+    let token1 = book.begin_attempt();
+    let tx1 = translate(&with_action, &book.alias_prefix(token1)).expect("tx1");
+    let action = tx1.action.clone().expect("tx1 action");
+    book.mark_sent_with_action(
+        token1,
+        tx1.bindings.len(),
+        tx1.native_count,
+        &tx1.aliases,
+        tx1.action.clone(),
+    );
+    assert_eq!(
+        book.lookup(&action.alias),
+        DispatchLookup::Dropped("uncertain_generation")
+    );
+    // An ack that omits the action is inconsistent and leaves uncertainty.
+    assert_eq!(
+        book.resolve_ok_with_action(
+            token1,
+            1,
+            tx1.bindings.len(),
+            tx1.native_count,
+            tx1.aliases.len(),
+            false,
+        ),
+        AckOutcome::Inconsistent
+    );
+    assert!(book.is_uncertain());
+    assert_eq!(
+        book.resolve_ok_with_action(
+            token1,
+            1,
+            tx1.bindings.len(),
+            tx1.native_count,
+            tx1.aliases.len(),
+            true,
+        ),
+        AckOutcome::Committed { generation: 1 }
+    );
+    assert_eq!(
+        book.lookup(&action.alias),
+        DispatchLookup::Ready(action.command.clone())
+    );
+    // A rejected replacement keeps the last-known-good action mapping.
+    let token2 = book.begin_attempt();
+    let tx2 = translate(&without_action, &book.alias_prefix(token2)).expect("tx2");
+    assert!(tx2.action.is_none());
+    book.mark_sent_with_action(
+        token2,
+        tx2.bindings.len(),
+        tx2.native_count,
+        &tx2.aliases,
+        tx2.action.clone(),
+    );
+    assert_eq!(book.resolve_err(token2), AckOutcome::Rejected);
+    assert_eq!(
+        book.lookup(&action.alias),
+        DispatchLookup::Ready(action.command.clone())
+    );
+    assert_eq!(
+        book.lookup(&tx1.aliases[0].0),
+        DispatchLookup::Ready("cmd-one".to_string())
+    );
+    // An accepted replacement without the symbol clears the old action.
+    let token3 = book.begin_attempt();
+    let tx3 = translate(&without_action, &book.alias_prefix(token3)).expect("tx3");
+    book.mark_sent_with_action(
+        token3,
+        tx3.bindings.len(),
+        tx3.native_count,
+        &tx3.aliases,
+        tx3.action.clone(),
+    );
+    assert_eq!(
+        book.resolve_ok_with_action(
+            token3,
+            3,
+            tx3.bindings.len(),
+            tx3.native_count,
+            tx3.aliases.len(),
+            false,
+        ),
+        AckOutcome::Committed { generation: 3 }
+    );
+    assert_eq!(
+        book.lookup(&action.alias),
+        DispatchLookup::Dropped("unknown_alias")
+    );
+    // Lost acknowledgement keeps both aliases fail-closed, including action.
+    let token4 = book.begin_attempt();
+    let tx4 = translate(&with_action, &book.alias_prefix(token4)).expect("tx4");
+    let action4 = tx4.action.clone().expect("tx4 action");
+    book.mark_sent_with_action(
+        token4,
+        tx4.bindings.len(),
+        tx4.native_count,
+        &tx4.aliases,
+        tx4.action.clone(),
+    );
+    book.timeout(token4);
+    assert_eq!(
+        book.lookup(&action4.alias),
+        DispatchLookup::Dropped("uncertain_generation")
+    );
+    let token5 = book.begin_attempt();
+    let tx5 = translate(&with_action, &book.alias_prefix(token5)).expect("tx5");
+    book.mark_sent_with_action(
+        token5,
+        tx5.bindings.len(),
+        tx5.native_count,
+        &tx5.aliases,
+        tx5.action.clone(),
+    );
+    assert_eq!(book.resolve_err(token5), AckOutcome::RejectedUncertain);
+    assert!(book.is_uncertain());
+    assert_eq!(
+        book.lookup(&action4.alias),
+        DispatchLookup::Dropped("uncertain_generation")
+    );
+}
+
 #[cfg(feature = "lab-hooks")]
 fn status_num(status: &std::collections::BTreeMap<String, String>, key: &str) -> u64 {
     status
@@ -3527,5 +3739,223 @@ fn authority_adapter_key_state_validates_tracks_and_auto_releases() {
     );
     assert_eq!(status["keys_down"], "0");
     assert_eq!(status["modifiers_active"], "0");
+    sess.quit();
+}
+
+#[cfg(feature = "lab-hooks")]
+#[test]
+fn authority_adapter_action_installs_swaps_clears_and_survives_worker_recovery() {
+    let mut sess = SessionProc::launch_wm(1000, 3000, None);
+    sess.wait_epoch_running(1, T);
+    assert_eq!(sess.status()["adapter_action_installed"], "0");
+    assert_eq!(
+        sess.ctl("omarchy-adapter-action universal_paste")
+            .trim_end(),
+        "err adapter disconnected"
+    );
+    for (command, expected) in [
+        (
+            "omarchy-adapter-action",
+            "err usage: omarchy-adapter-action universal_paste",
+        ),
+        (
+            "omarchy-adapter-action universal_paste extra",
+            "err usage: omarchy-adapter-action universal_paste",
+        ),
+        ("omarchy-adapter-action other", "err invalid adapter action"),
+        (
+            "omarchy-adapter-action UNIVERSAL_PASTE",
+            "err invalid adapter action",
+        ),
+    ] {
+        assert_eq!(sess.ctl(command).trim_end(), expected, "ctl {command:?}");
+    }
+    let mut client = AdapterClient::connect(&sess);
+    client.send("hello 3\n");
+    assert_eq!(client.recv(), "err unsupported_protocol\n");
+    client.send(HELLO_LINE);
+    assert_eq!(client.recv(), "ok hello\n");
+    assert_eq!(
+        sess.ctl("omarchy-adapter-action universal_paste")
+            .trim_end(),
+        "err adapter action unavailable"
+    );
+    for (wire, expected) in [
+        (
+            "install 1 0\naction other c1-u\nend 1\n",
+            "err install token=1 reason=invalid_action\n",
+        ),
+        (
+            "install 2 0\naction universal_paste bad/alias\nend 2\n",
+            "err install token=2 reason=invalid_alias\n",
+        ),
+        (
+            "install 3 0\naction universal_paste c3-u\naction universal_paste c3-v\nend 3\n",
+            "err install token=3 reason=duplicate_action\n",
+        ),
+        (
+            "install 4 0\naction universal_paste\nend 4\n",
+            "err install token=4 reason=invalid_action\n",
+        ),
+        (
+            "install 5 0\naction universal_paste c5-u extra\nend 5\n",
+            "err install token=5 reason=invalid_action\n",
+        ),
+    ] {
+        client.send(wire);
+        assert_eq!(client.recv(), expected, "wire {wire:?}");
+    }
+    client.send("action universal_paste c0-u\n");
+    assert_eq!(client.recv(), "err install token=0 reason=no_install\n");
+    let ok = install_records(
+        &mut client,
+        6,
+        &[
+            "rec 64 105 native focus_left",
+            "rec 64 106 alias c6-0",
+            "action universal_paste c6-u",
+        ],
+    );
+    assert!(
+        ok.starts_with("ok install token=6 gen=1 records=2 native=1 aliases=1 defaults=0 action=1"),
+        "action install: {ok}"
+    );
+    assert_eq!(sess.status()["adapter_action_installed"], "1");
+    assert_eq!(
+        sess.ctl("omarchy-adapter-action universal_paste"),
+        "ok adapter-action universal_paste\n"
+    );
+    assert_eq!(client.recv(), "dispatch c6-u\n");
+    assert_eq!(sess.status()["adapter_dispatch_queued"], "1");
+    // A rejected replacement preserves the last-known-good action alias.
+    client.send(
+        "install 7 2\nrec 64 105 native focus_left\nrec 64 105 native focus_left\n\
+         action universal_paste c7-u\nend 7\n",
+    );
+    assert_eq!(
+        client.recv(),
+        "err install token=7 reason=duplicate_chord\n"
+    );
+    assert_eq!(sess.status()["adapter_action_installed"], "1");
+    assert_eq!(
+        sess.ctl("omarchy-adapter-action universal_paste"),
+        "ok adapter-action universal_paste\n"
+    );
+    assert_eq!(client.recv(), "dispatch c6-u\n");
+    assert_eq!(sess.status()["adapter_dispatch_queued"], "2");
+    // An accepted replacement without the symbol clears the installed action.
+    client.send("install 8 1\nrec 64 107 native focus_right\nend 8\n");
+    let ok = client.recv();
+    assert!(
+        ok.starts_with("ok install token=8 gen=2 records=1 native=1 aliases=0 defaults=0"),
+        "replacement without action: {ok}"
+    );
+    assert!(!ok.contains("action=1"));
+    assert_eq!(sess.status()["adapter_action_installed"], "0");
+    assert_eq!(
+        sess.ctl("omarchy-adapter-action universal_paste")
+            .trim_end(),
+        "err adapter action unavailable"
+    );
+    // Reinstall an action and verify worker SIGKILL recovery preserves it and
+    // the authority/adapter connection.
+    client.send("install 9 0\naction universal_paste c9-u\nend 9\n");
+    let ok = client.recv();
+    assert!(
+        ok.starts_with("ok install token=9 gen=3 records=0 native=0 aliases=0 defaults=0 action=1"),
+        "action reinstall: {ok}"
+    );
+    let before = sess.wait_status(
+        |s| {
+            s.get("adapter_action_installed") == Some(&"1".to_string())
+                && s.get("bindings_generation") == Some(&"3".to_string())
+        },
+        T,
+        "action installed before worker kill",
+    );
+    let pre_epoch: u64 = before["epoch"].parse().expect("epoch");
+    sess.kill_worker(Signal::KILL);
+    let recovered = sess.wait_status(
+        |s| {
+            s.get("phase").is_some_and(|v| v == "running")
+                && s.get("restoring").is_some_and(|v| v == "0")
+                && s.get("in_flight").is_some_and(|v| v == "0")
+                && s.get("epoch")
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .is_some_and(|v| v > pre_epoch)
+        },
+        T,
+        "worker recovered with installed action",
+    );
+    assert_eq!(recovered["adapter_connected"], "1");
+    assert_eq!(recovered["adapter_action_installed"], "1");
+    assert_eq!(recovered["bindings_generation"], "3");
+    assert_eq!(
+        recovered["accepted_connections"],
+        before["accepted_connections"]
+    );
+    assert_eq!(
+        recovered["active_connection_ids"],
+        before["active_connection_ids"]
+    );
+    assert_eq!(
+        sess.ctl("omarchy-adapter-action universal_paste"),
+        "ok adapter-action universal_paste\n"
+    );
+    assert_eq!(client.recv(), "dispatch c9-u\n");
+    // Disconnect clears the action; a fresh connection must install before
+    // dispatch, and replacing a live connection clears its installed action.
+    client.stream.shutdown(Shutdown::Both).expect("shutdown");
+    let status = sess.wait_status(
+        |s| s.get("adapter_connected") == Some(&"0".to_string()),
+        T,
+        "adapter disconnect clears action",
+    );
+    assert_eq!(status["adapter_action_installed"], "0");
+    assert_eq!(
+        sess.ctl("omarchy-adapter-action universal_paste")
+            .trim_end(),
+        "err adapter disconnected"
+    );
+    let mut client2 = AdapterClient::connect(&sess);
+    client2.send(HELLO_LINE);
+    assert_eq!(client2.recv(), "ok hello\n");
+    assert_eq!(
+        sess.ctl("omarchy-adapter-action universal_paste")
+            .trim_end(),
+        "err adapter action unavailable"
+    );
+    client2.send("install 10 0\naction universal_paste c10-u\nend 10\n");
+    let ok = client2.recv();
+    assert!(
+        ok.starts_with("ok install token=10 gen=4"),
+        "reconnect install: {ok}"
+    );
+    assert_eq!(sess.status()["adapter_action_installed"], "1");
+    let mut client3 = AdapterClient::connect(&sess);
+    let status = sess.wait_status(
+        |s| s.get("adapter_action_installed") == Some(&"0".to_string()),
+        T,
+        "replacement connection clears action",
+    );
+    assert_eq!(status["adapter_connected"], "1");
+    client3.send(HELLO_LINE);
+    assert_eq!(client3.recv(), "ok hello\n");
+    assert_eq!(
+        sess.ctl("omarchy-adapter-action universal_paste")
+            .trim_end(),
+        "err adapter action unavailable"
+    );
+    client3.send("install 11 0\naction universal_paste c11-u\nend 11\n");
+    let ok = client3.recv();
+    assert!(
+        ok.starts_with("ok install token=11 gen=5"),
+        "third install: {ok}"
+    );
+    assert_eq!(
+        sess.ctl("omarchy-adapter-action universal_paste"),
+        "ok adapter-action universal_paste\n"
+    );
+    assert_eq!(client3.recv(), "dispatch c11-u\n");
     sess.quit();
 }

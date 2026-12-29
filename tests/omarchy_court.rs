@@ -7600,6 +7600,7 @@ fn unmodified_omarchy_shell_global_shortcut_opens_menu() {
     assert_eq!(configured_status["bindings_native"], "67");
     assert_eq!(configured_status["bindings_aliases"], "95");
     assert_eq!(configured_status["bindings_globals"], "51");
+    assert_eq!(configured_status["adapter_action_installed"], "1");
 
     let (mut shell, ctx) = spawn_real_omarchy_shell_with_signature(&sess, Some(HYPR_SIGNATURE));
     let (initial_status, initial_layout) =
@@ -8592,6 +8593,7 @@ fn unmodified_omarchy_shell_consumes_special_workspace_events() {
     assert_eq!(shell_status["bindings_rejected"], "0");
     assert_eq!(shell_status["adapter_installs_ok"], "1");
     assert_eq!(shell_status["adapter_installs_rejected"], "0");
+    assert_eq!(shell_status["adapter_action_installed"], "1");
     assert_eq!(
         parse_usable_area(&shell_status).unwrap(),
         REAL_SHELL_USABLE_AREA

@@ -1643,6 +1643,14 @@ impl Drop for LuaAdapterProc {
     }
 }
 
+fn lua_log_count(log: &Path, needle: &str) -> usize {
+    fs::read_to_string(log)
+        .unwrap_or_default()
+        .lines()
+        .filter(|line| line.contains(needle))
+        .count()
+}
+
 fn wait_log_contains(log: &Path, needle: &str, what: &str) {
     let result = wait_until(
         || {
@@ -5971,6 +5979,292 @@ fn run_shell_working_day(lines: &mut Vec<String>, lines_static: &mut Vec<String>
     .expect("second script foot retired");
     wait_quiet(&sess, "after pinned window scripts");
 
+    // --- D5c: real stock omarchy-clipboard-paste-text --universal (D195) ---
+    let t_paste_script = Instant::now();
+    let gtk_version = pkg_version("gtk+-3.0");
+    let foot_version = foot_version();
+    let paste_script = Path::new("/usr/share/omarchy/bin/omarchy-clipboard-paste-text");
+    assert!(
+        paste_script.is_file(),
+        "pinned Omarchy clipboard paste script missing: {}",
+        paste_script.display()
+    );
+    let gtk_bin = compile_fixture(
+        &fixture_dir,
+        "gtk_app.c",
+        GTK_APP_SRC,
+        "pikes-gtk-fixture",
+        "gcc",
+        Some("gtk+-3.0"),
+        &[],
+    );
+    let mut stock_gtk = spawn_app(&sess, &gtk_bin, "stock-gtk", AppKind::Gtk);
+    wait_log_line(&mut stock_gtk, "ready", APP_T);
+    let gtk_window = wait_window(&sess, GTK_APP_ID, APP_T);
+    let gtk_key = str_field(&gtk_window, "key").to_string();
+    focus_app(&sess, GTK_APP_ID);
+    wait_quiet(&sess, "stock GTK focus before script paste");
+    wait_focus(&sess, &gtk_key, "stock GTK keyboard focus");
+    let (gx, gy) = visible_window_origin(&sess, &gtk_key);
+    ctl_ok(
+        &sess,
+        &format!("synthetic-pointer-move {} {}", gx + 120, gy + 36),
+    );
+    ctl_ok(&sess, "synthetic-pointer-button 272 pressed");
+    ctl_ok(&sess, "synthetic-pointer-button 272 released");
+    wait_quiet(&sess, "stock GTK entry click");
+    wait_focus(&sess, &gtk_key, "stock GTK entry focused");
+    let gtk_script_text = "script-gtk-text";
+    let gtk_callbacks_before = lua_log_count(&lua_log, "event callback_dispatch");
+    let gtk_ctrl_v_before = lua_log_count(&lua_log, "mods=4 keycode=47 state=up");
+    let gtk_reply = run_ctx_tool(
+        &ctx,
+        paste_script,
+        &["--universal", gtk_script_text],
+        None,
+        Some(HYPR_SIGNATURE),
+    );
+    assert!(
+        gtk_reply.success && gtk_reply.stdout.is_empty() && gtk_reply.stderr.is_empty(),
+        "stock paste script GTK failed: stdout={:?} stderr={:?}",
+        bounded(&gtk_reply.stdout),
+        bounded(&gtk_reply.stderr)
+    );
+    wait_last_prefix(
+        &mut stock_gtk,
+        "entry=",
+        &format!("entry={gtk_script_text}"),
+        LOG_T,
+        "stock paste script exact GTK entry text",
+    );
+    wait_log_contains(
+        &lua_log,
+        "mods=4 keycode=47 state=up",
+        "stock paste script GTK Ctrl+V up",
+    );
+    wait_until(
+        || lua_log_count(&lua_log, "event callback_dispatch") > gtk_callbacks_before,
+        LOG_T,
+        "stock paste script callback dispatch",
+    )
+    .expect("stock paste script callback dispatch");
+    wait_until(
+        || lua_log_count(&lua_log, "mods=4 keycode=47 state=up") > gtk_ctrl_v_before,
+        LOG_T,
+        "stock paste script key_state up",
+    )
+    .expect("stock paste script key_state up");
+    let gtk_status = sess.wait_status(
+        |s| {
+            s.get("adapter_key_pending") == Some(&"0".to_string())
+                && s.get("keys_down") == Some(&"0".to_string())
+                && s.get("modifiers_active") == Some(&"0".to_string())
+                && s.get("adapter_action_installed") == Some(&"1".to_string())
+        },
+        T,
+        "stock paste script GTK state released",
+    );
+    assert_eq!(gtk_status["bindings_records"], "213");
+    assert_eq!(gtk_status["bindings_aliases"], "95");
+
+    // Locked refusal: the stock script still exits 0 (hyprctl error is
+    // swallowed by `|| true`) but no action runs, no app log changes and no
+    // key reaches the lock client.
+    let gtk_log_before_lock = stock_gtk.log_text();
+    let callbacks_before_lock = lua_log_count(&lua_log, "event callback_dispatch");
+    let queued_before_lock = sess.status()["adapter_dispatch_queued"].clone();
+    let mut lock_script =
+        LockFixtureClient::connect(&sess.lock_socket_path, true).expect("lock fixture script");
+    lock_script
+        .lock_and_commit(LOCK_COL, 320, 240, T)
+        .expect("lock and commit script");
+    lock_script.wait_locked(T).expect("locked script event");
+    sess.wait_status(
+        |s| {
+            s.get("lock_phase").is_some_and(|v| v == "locked")
+                && s.get("locked").is_some_and(|v| v == "1")
+        },
+        T,
+        "locked for stock paste script",
+    );
+    let locked_reply = run_ctx_tool(
+        &ctx,
+        paste_script,
+        &["--universal", "locked-script-text"],
+        None,
+        Some(HYPR_SIGNATURE),
+    );
+    assert!(
+        locked_reply.success,
+        "stock paste script must exit 0 when locked hyprctl is swallowed: stdout={:?} stderr={:?}",
+        bounded(&locked_reply.stdout),
+        bounded(&locked_reply.stderr)
+    );
+    thread::sleep(Duration::from_millis(80));
+    assert_eq!(
+        stock_gtk.log_text(),
+        gtk_log_before_lock,
+        "locked stock paste script changed GTK log"
+    );
+    assert_eq!(
+        lua_log_count(&lua_log, "event callback_dispatch"),
+        callbacks_before_lock,
+        "locked stock paste script ran callback"
+    );
+    assert_eq!(
+        sess.status()["adapter_dispatch_queued"],
+        queued_before_lock,
+        "locked stock paste script queued dispatch"
+    );
+    lock_script
+        .pump(Duration::from_millis(40))
+        .expect("pump lock script");
+    assert!(
+        lock_script.key_events().is_empty(),
+        "locked stock paste script leaked keys: {:?}",
+        lock_script.key_events()
+    );
+    lock_script.unlock_and_destroy().expect("unlock script");
+    sess.wait_status(
+        |s| s.get("lock_phase").is_some_and(|v| v == "unlocked"),
+        T,
+        "unlocked after stock paste script",
+    );
+    wait_focus(&sess, &gtk_key, "stock GTK focus after unlock");
+    wait_quiet(&sess, "post locked stock paste script");
+
+    // Worker SIGKILL recovery preserves the installed action mapping and
+    // adapter connection; the real script continues to work afterwards.
+    let pre_paste_kill = wait_quiet(&sess, "pre worker kill stock paste");
+    let pre_paste_epoch: u64 = pre_paste_kill["epoch"].parse().expect("epoch");
+    let pre_paste_worker: u32 = pre_paste_kill["worker_pid"].parse().expect("worker pid");
+    let pre_paste_connections = pre_paste_kill["active_connection_ids"].clone();
+    let pre_paste_accepted = pre_paste_kill["accepted_connections"].clone();
+    sess.kill_worker(Signal::KILL);
+    let paste_recovered = sess.wait_status(
+        |s| {
+            s.get("phase").is_some_and(|v| v == "running")
+                && s.get("restoring").is_some_and(|v| v == "0")
+                && s.get("in_flight").is_some_and(|v| v == "0")
+                && s.get("pending_callbacks").is_some_and(|v| v == "0")
+                && s.get("epoch")
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .is_some_and(|v| v > pre_paste_epoch)
+        },
+        STEP_BOUND,
+        "worker recovered with stock paste action",
+    );
+    assert_ne!(
+        paste_recovered["worker_pid"]
+            .parse::<u32>()
+            .expect("recovered worker pid"),
+        pre_paste_worker
+    );
+    assert_eq!(paste_recovered["adapter_connected"], "1");
+    assert_eq!(paste_recovered["adapter_action_installed"], "1");
+    assert_eq!(paste_recovered["bindings_generation"], "1");
+    assert_eq!(paste_recovered["bindings_records"], "213");
+    assert_eq!(
+        paste_recovered["active_connection_ids"],
+        pre_paste_connections
+    );
+    assert_eq!(paste_recovered["accepted_connections"], pre_paste_accepted);
+
+    // Real foot terminal receives the exact bytes via terminal tag
+    // Ctrl+Shift+V triggered by the same stock script.
+    focus_app(&sess, "foot");
+    wait_quiet(&sess, "stock foot focus before script paste");
+    wait_focus(&sess, &foot_key, "stock foot keyboard focus");
+    let foot_script_text = "script-foot-text";
+    let foot_paste_start = terminal_rx_bytes(&foot.proof).len();
+    let foot_ctrl_shift_v_before = lua_log_count(&lua_log, "mods=5 keycode=47 state=up");
+    let foot_reply = run_ctx_tool(
+        &ctx,
+        paste_script,
+        &["--universal", foot_script_text],
+        None,
+        Some(HYPR_SIGNATURE),
+    );
+    assert!(
+        foot_reply.success && foot_reply.stdout.is_empty() && foot_reply.stderr.is_empty(),
+        "stock paste script foot failed: stdout={:?} stderr={:?}",
+        bounded(&foot_reply.stdout),
+        bounded(&foot_reply.stderr)
+    );
+    wait_terminal_suffix(
+        &mut foot,
+        foot_paste_start,
+        foot_script_text.as_bytes(),
+        "stock paste script exact foot bytes",
+    );
+    wait_until(
+        || lua_log_count(&lua_log, "mods=5 keycode=47 state=up") > foot_ctrl_shift_v_before,
+        LOG_T,
+        "stock paste script terminal key_state up",
+    )
+    .expect("stock paste script terminal key_state up");
+
+    // The real pinned Hyprland IPC socket request `dispatch o.universal_paste`
+    // also runs the installed action alias.
+    let ipc_clip_text = "ipc-foot-text";
+    let ipc_copy = run_ctx_tool(&ctx, &wl_copy, &[], Some(ipc_clip_text.as_bytes()), None);
+    assert!(
+        ipc_copy.success,
+        "wl-copy before IPC dispatch failed: stdout={:?} stderr={:?}",
+        ipc_copy.stdout, ipc_copy.stderr
+    );
+    let ipc_paste_start = terminal_rx_bytes(&foot.proof).len();
+    let ipc_key_up_before = lua_log_count(&lua_log, "mods=5 keycode=47 state=up");
+    assert_eq!(
+        hypr_adapter.request("dispatch o.universal_paste"),
+        "ok",
+        "real Hyprland IPC dispatch o.universal_paste"
+    );
+    wait_terminal_suffix(
+        &mut foot,
+        ipc_paste_start,
+        ipc_clip_text.as_bytes(),
+        "IPC dispatch o.universal_paste exact foot bytes",
+    );
+    wait_until(
+        || lua_log_count(&lua_log, "mods=5 keycode=47 state=up") > ipc_key_up_before,
+        LOG_T,
+        "IPC dispatch terminal key_state up",
+    )
+    .expect("IPC dispatch terminal key_state up");
+    let paste_status = sess.wait_status(
+        |s| {
+            s.get("adapter_key_pending") == Some(&"0".to_string())
+                && s.get("keys_down") == Some(&"0".to_string())
+                && s.get("modifiers_active") == Some(&"0".to_string())
+                && s.get("adapter_action_installed") == Some(&"1".to_string())
+        },
+        T,
+        "stock paste final state released",
+    );
+    assert_eq!(paste_status["bindings_records"], "213");
+    assert_eq!(paste_status["bindings_aliases"], "95");
+    synth_key(&sess, KEY_Z);
+    wait_terminal_suffix(
+        &mut foot,
+        ipc_paste_start,
+        format!("{ipc_clip_text}z").as_bytes(),
+        "post-paste physical key reaches foot",
+    );
+    stock_gtk.terminate();
+    wait_until(
+        || find_window(&sess, GTK_APP_ID).is_none(),
+        T,
+        "stock GTK retired after paste script",
+    )
+    .expect("stock GTK retired after paste script");
+    wait_quiet(&sess, "after stock paste script");
+    let paste_key_state_ops = lua_log_count(&lua_log, "event key_state ");
+    lines.push(format!(
+        "scenario=universal_paste_script result=PASS claim=pikes_only script=omarchy-clipboard-paste-text flags=--universal hyprctl=private_path shim_dispatch=o.universal_paste gtk=gtk3-{gtk_version} gtk_paste={gtk_script_text} foot=foot-{foot_version} foot_paste={foot_script_text} ipc_dispatch=ok ipc_paste={ipc_clip_text} lock_refused=true worker_kill_preserved=true key_state_ops={paste_key_state_ops} no_stuck_modifiers=true post_paste_key=ok ms={}",
+        t_paste_script.elapsed().as_millis()
+    ));
+
     // --- D6: Lua adapter real reload + last-known-good ---
     let t_reload = Instant::now();
     let config_backup = fs::read(&lua_fx.config).expect("read pinned config copy");
@@ -6284,7 +6578,7 @@ fn omarchy_working_day_court_summary() {
         summary.push('\n');
     }
     write_text_artifact(&summary);
-    assert_eq!(pass, 20, "expected 20 PASS scenarios, got {pass}");
+    assert_eq!(pass, 21, "expected 21 PASS scenarios, got {pass}");
     assert!(skip >= 3, "expected honest SKIP lines");
     assert!(blocked >= 5, "expected honest BLOCKED lines");
     assert!(

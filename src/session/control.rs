@@ -9,6 +9,7 @@ use super::*;
 use crate::core::wm::{
     Direction, FullscreenMode, SpecialWorkspaceName, MAX_RESIZE_PIXELS, MAX_SPECIAL_WORKSPACES,
 };
+use adapter_ipc::AdapterAction;
 
 pub(super) enum ControlDispatch {
     Reply(String),
@@ -313,6 +314,28 @@ impl SessionState {
                     mode,
                 });
                 format!("ok wm-set-fullscreen {id} {label}\n")
+            }
+            Some("omarchy-adapter-action") => {
+                let action = parts.next();
+                let extra = parts.next();
+                let (Some(action), None) = (action, extra) else {
+                    return ControlDispatch::Reply(
+                        "err usage: omarchy-adapter-action universal_paste\n".to_string(),
+                    );
+                };
+                let action = match action {
+                    "universal_paste" => AdapterAction::UniversalPaste,
+                    _ => return ControlDispatch::Reply("err invalid adapter action\n".to_string()),
+                };
+                if let Some(err) = self.wm_control_ready() {
+                    return ControlDispatch::Reply(err.to_string());
+                }
+                match self.adapter.dispatch_action(action) {
+                    Ok(()) => format!("ok adapter-action {}\n", action.label()),
+                    Err("action_unavailable") => "err adapter action unavailable\n".to_string(),
+                    Err("adapter_disconnected") => "err adapter disconnected\n".to_string(),
+                    Err(_) => "err adapter busy\n".to_string(),
+                }
             }
             Some("omarchy-resize-window") => {
                 let id = parts.next();

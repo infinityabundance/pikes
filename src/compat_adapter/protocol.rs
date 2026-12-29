@@ -7,8 +7,8 @@
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
-pub const ADAPTER_PROTOCOL_VERSION: u32 = 3;
-pub const HELLO_LINE: &str = "hello 3\n";
+pub const ADAPTER_PROTOCOL_VERSION: u32 = 4;
+pub const HELLO_LINE: &str = "hello 4\n";
 pub const MAX_BINDINGS: usize = 1024;
 pub const MAX_ALIAS_BYTES: usize = 64;
 pub const MAX_GLOBAL_TARGET_BYTES: usize = MAX_GLOBAL_TARGET_PART_BYTES * 2 + 1;
@@ -272,6 +272,8 @@ pub struct ShimReport {
     pub raw_binds: Vec<RawBind>,
     pub window_rules: Vec<WindowRule>,
     pub timers: Vec<ShimTimer>,
+    /// Closed `o.universal_paste` callback id when pinned config exposes it.
+    pub universal_paste: Option<u32>,
     pub bind_calls: usize,
     pub records: usize,
     pub counts: BTreeMap<String, u64>,
@@ -304,9 +306,17 @@ pub enum RuntimeAction {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ActionAlias {
+    pub alias: String,
+    pub command: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Translation {
     pub bindings: Vec<WireBinding>,
     pub aliases: Vec<(String, String)>,
+    /// Closed `universal_paste` action alias -> callback target, when exposed.
+    pub action: Option<ActionAlias>,
     pub config_values: BTreeMap<String, String>,
     pub native_count: usize,
     pub alias_count: usize,
@@ -324,6 +334,7 @@ pub struct InstallResponse {
     pub records: usize,
     pub native: usize,
     pub aliases: usize,
+    pub action: bool,
     pub defaults_active: bool,
 }
 
@@ -349,6 +360,7 @@ struct PendingAliases {
     records: usize,
     native: usize,
     aliases: BTreeMap<String, String>,
+    action: Option<ActionAlias>,
 }
 
 /// Adapter-side alias mapping and installation transaction state. Alias tokens
@@ -361,6 +373,7 @@ pub struct AliasBook {
     next_token: u64,
     generation: u64,
     aliases: BTreeMap<String, String>,
+    action: Option<ActionAlias>,
     pending: Option<PendingAliases>,
     uncertain: bool,
     prior_ambiguous: bool,
@@ -378,6 +391,7 @@ impl AliasBook {
             next_token: 1,
             generation: 0,
             aliases: BTreeMap::new(),
+            action: None,
             pending: None,
             uncertain: false,
             prior_ambiguous: false,
@@ -409,6 +423,17 @@ impl AliasBook {
         native: usize,
         aliases: &[(String, String)],
     ) {
+        self.mark_sent_with_action(token, records, native, aliases, None);
+    }
+
+    pub fn mark_sent_with_action(
+        &mut self,
+        token: u64,
+        records: usize,
+        native: usize,
+        aliases: &[(String, String)],
+        action: Option<ActionAlias>,
+    ) {
         if self.pending.is_some() {
             self.prior_ambiguous = true;
         }
@@ -417,6 +442,7 @@ impl AliasBook {
             records,
             native,
             aliases: aliases.iter().cloned().collect(),
+            action,
         });
         self.uncertain = true;
     }
@@ -425,6 +451,11 @@ impl AliasBook {
         if self.uncertain || self.pending.is_some() {
             self.dropped_uncertain = self.dropped_uncertain.saturating_add(1);
             return DispatchLookup::Dropped("uncertain_generation");
+        }
+        if let Some(action) = &self.action {
+            if action.alias == alias {
+                return DispatchLookup::Ready(action.command.clone());
+            }
         }
         match self.aliases.get(alias) {
             Some(command) => DispatchLookup::Ready(command.clone()),
@@ -449,6 +480,18 @@ impl AliasBook {
         native: usize,
         aliases: usize,
     ) -> AckOutcome {
+        self.resolve_ok_with_action(token, generation, records, native, aliases, false)
+    }
+
+    pub fn resolve_ok_with_action(
+        &mut self,
+        token: u64,
+        generation: u64,
+        records: usize,
+        native: usize,
+        aliases: usize,
+        action: bool,
+    ) -> AckOutcome {
         let Some(pending) = self.pending.as_ref() else {
             return self.note_stale_or_duplicate(token);
         };
@@ -458,12 +501,14 @@ impl AliasBook {
         if pending.records != records
             || pending.native != native
             || pending.aliases.len() != aliases
+            || pending.action.is_some() != action
             || generation <= self.generation
         {
             return AckOutcome::Inconsistent;
         }
         let pending = self.pending.take().expect("pending checked");
         self.aliases = pending.aliases;
+        self.action = pending.action;
         self.generation = generation;
         self.last_committed_token = token;
         self.uncertain = false;
@@ -507,6 +552,10 @@ impl AliasBook {
 
     pub fn alias_count(&self) -> usize {
         self.aliases.len()
+    }
+
+    pub fn action_present(&self) -> bool {
+        self.action.is_some()
     }
 
     pub fn next_token(&self) -> u64 {
@@ -574,6 +623,7 @@ pub fn parse_shim_output(text: &str) -> Result<ShimReport, String> {
     let mut raw_binds = Vec::new();
     let mut window_rules = Vec::new();
     let mut timers = Vec::new();
+    let mut universal_paste = None;
     let mut bind_calls = 0usize;
     let mut records = 0usize;
     let mut counts = BTreeMap::new();
@@ -630,6 +680,24 @@ pub fn parse_shim_output(text: &str) -> Result<ShimReport, String> {
                     return Err("too many shim timers".to_string());
                 }
                 timers.push(timer);
+            }
+            "symbol" => {
+                if fields.len() != 3 {
+                    return Err("malformed shim symbol record".to_string());
+                }
+                if fields[1] != "universal_paste" {
+                    return Err("unsupported shim symbol".to_string());
+                }
+                if universal_paste.is_some() {
+                    return Err("duplicate shim symbol".to_string());
+                }
+                let id: u32 = fields[2]
+                    .parse()
+                    .map_err(|_| "invalid symbol callback id".to_string())?;
+                if id == 0 || id as usize > MAX_CALLBACKS {
+                    return Err("symbol callback id out of range".to_string());
+                }
+                universal_paste = Some(id);
             }
             "cfgval" => {
                 if fields.len() != 3 {
@@ -701,6 +769,7 @@ pub fn parse_shim_output(text: &str) -> Result<ShimReport, String> {
         raw_binds,
         window_rules,
         timers,
+        universal_paste,
         bind_calls,
         records,
         counts,
@@ -1219,10 +1288,27 @@ pub fn translate(report: &ShimReport, alias_prefix: &str) -> Result<Translation,
             options: candidate.options,
         });
     }
+    let action = match report.universal_paste {
+        None => None,
+        Some(id) if id == 0 || id as usize > MAX_CALLBACKS => {
+            return Err("invalid_symbol".to_string())
+        }
+        Some(id) => {
+            let alias = format!("{alias_prefix}-u");
+            if !validate_alias(&alias) {
+                return Err("invalid_alias".to_string());
+            }
+            Some(ActionAlias {
+                alias,
+                command: encode_callback_target(id),
+            })
+        }
+    };
     let alias_count = aliases.len();
     Ok(Translation {
         bindings,
         aliases,
+        action,
         config_values: report.config_values.clone(),
         native_count,
         alias_count,
@@ -1256,6 +1342,9 @@ pub fn encode_install(token: u64, translation: &Translation) -> String {
     for (key, value) in &translation.config_values {
         let _ = writeln!(out, "cfg {key} {value}");
     }
+    if let Some(action) = &translation.action {
+        let _ = writeln!(out, "action universal_paste {}", action.alias);
+    }
     let _ = writeln!(out, "end {token}");
     out
 }
@@ -1280,6 +1369,7 @@ pub fn parse_install_response(line: &str) -> Result<InstallResponse, String> {
     let mut records = None;
     let mut native = None;
     let mut aliases = None;
+    let mut action = None;
     let mut defaults = None;
     for field in rest.split_whitespace() {
         let Some((key, value)) = field.split_once('=') else {
@@ -1294,6 +1384,7 @@ pub fn parse_install_response(line: &str) -> Result<InstallResponse, String> {
             "records" => records = Some(parsed as usize),
             "native" => native = Some(parsed as usize),
             "aliases" => aliases = Some(parsed as usize),
+            "action" if parsed <= 1 => action = Some(parsed != 0),
             "defaults" if parsed <= 1 => defaults = Some(parsed != 0),
             _ => return Err("unknown install response field".to_string()),
         }
@@ -1304,6 +1395,7 @@ pub fn parse_install_response(line: &str) -> Result<InstallResponse, String> {
         records: records.ok_or_else(|| "missing install records".to_string())?,
         native: native.ok_or_else(|| "missing install native".to_string())?,
         aliases: aliases.ok_or_else(|| "missing install aliases".to_string())?,
+        action: action.unwrap_or(false),
         defaults_active: defaults.ok_or_else(|| "missing install defaults".to_string())?,
     })
 }

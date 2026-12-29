@@ -1320,8 +1320,9 @@ values must be `verified:<outcome>[:<mechanism>]` in the differential gate.
   (`universal_clipboard` PASS, 19/3/5/0 across 27 scenarios). Explicit
   deferred non-claims: `hl.on` event execution, workspace modes /
   `get_windows({tag})`, runtime `hl.config`, authority-owned tags/pin,
-  `hyprctl dispatch o.universal_paste`, `jis.lua` KP_Add/asciicircum, real
-  IME/Fcitx, plugin ABI and XWayland. See `docs/decisions.md` D193,
+  `hyprctl dispatch o.universal_paste` (closed by D195), `jis.lua`
+  KP_Add/asciicircum, real IME/Fcitx, plugin ABI and XWayland. See
+  `docs/decisions.md` D193,
   `docs/evidence.md` D193 and `docs/contracts.md` §94.
 - **D194 follow-up — pinned Omarchy window-script dispatch closure:**
   verified pinned consumers `bin/omarchy-hyprland-focus-app:21-34`,
@@ -1368,3 +1369,47 @@ values must be `verified:<outcome>[:<mechanism>]` in the differential gate.
   no differential Hyprland/physical/full-certification claim. See
   `docs/decisions.md` D194, `docs/evidence.md` D194 and `docs/contracts.md`
   §95.
+- **D195 follow-up — closed `o.universal_paste` dispatch through installed
+  callback action:** pinned `bin/omarchy-clipboard-paste-text:70-75` runs
+  `hyprctl dispatch 'o.universal_paste'` for `--universal` (plain/
+  `--shift-insert` use absent `wtype`, BLOCKED/SKIP); pinned
+  `default/hypr/bindings/clipboard.lua:47-49` defines the same closure used
+  by `SUPER+V`. The Lua shim now interns only `o.universal_paste` when it is
+  a function and emits one closed record `symbol\tuniversal_paste\t<id>`;
+  adapter protocol is v4 (`hello 4`, v3 rejected) with strict closed symbol
+  parsing, closed action alias `<prefix>-u` -> callback target, staged
+  install line `action universal_paste <alias>` and optional `action=0|1`
+  ack; alias book swaps on matching success, retains last-known-good on
+  rejected ack, clears on accepted install without symbol and blocks while
+  uncertain. Authority `adapter_ipc.rs` stores one bounded alias, swaps only
+  on accepted install, clears on disconnect/replacement, reports
+  `adapter_action_installed=0|1` and queues `dispatch <alias>` via the
+  existing bounded alias path (`adapter_disconnected`/`action_unavailable`/
+  `adapter_busy`, no blocking). Control command
+  `omarchy-adapter-action universal_paste` requires `wm_control_ready()`
+  (`err wm disabled`/`err locked`), rejects unknown/malformed actions and
+  returns `ok adapter-action universal_paste` or bounded errors; Hyprland IPC
+  accepts only exact trimmed `o.universal_paste` -> that line (rejects
+  `o.universal_paste()`, extra text, `o.universal_paste2`,
+  `hl.dsp.send_key_state(...)`); `hyprctl.rs` parser unchanged. Real pinned
+  script proof in `working-day-court` new `universal_paste_script` PASS:
+  `working-day-court-1798571887`/`-1798571907` **21 PASS / 3 SKIP / 6 BLOCKED
+  / 0 FAIL across 30 scenarios**; real GTK3 entry exact `script-gtk-text`,
+  lock refusal with no callback/queued dispatch/app change/lock-key leak and
+  unlock focus restore, presentation-worker SIGKILL preserving action and
+  connection, real foot exact `script-foot-text`, direct real Hyprland IPC
+  `dispatch o.universal_paste` -> `ok` exact `ipc-foot-text`, physical `z`
+  appends, measured `key_state_ops=6`, no stuck modifiers. Default
+  `test-1798571930` 633/0/50; `lua-adapter-court-1798571435`,
+  `usability-court-1798571476`/`-1798571696`, `omarchy-court-1798571595`
+  9/0, `lock-court-1798571689` 4/0, `wm-court-1798571691` 2/0,
+  `capture-court-1798571692` 1/0; `budget-1798571535` PASS (authority
+  43,951/44,200; adapter Rust 5,834/5,950 with documented revision
+  5,750 -> 5,950; Lua shim 1,144/1,160; deployment 56,196/56,300) and
+  `footprint-1798571811` `budget_verdict=yes`, all oom_kill=0. Non-claims:
+  no arbitrary symbol/action/alias/name, no other script action, plain/
+  `--shift-insert` `wtype` absent (BLOCKED/SKIP), no clipboard image/sweep/
+  persist, no `jis.lua`/IME, no diagnose schema change (`field_count=76`), no
+  differential Hyprland/physical/full-certification claim. See
+  `docs/decisions.md` D195, `docs/evidence.md` D195 and `docs/contracts.md`
+  §96.

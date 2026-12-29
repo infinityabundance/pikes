@@ -42,6 +42,9 @@
 //! * `hl.dsp.window.resize({ x = <int>, y = <int>, relative = true,
 //!   window = <window ref> })` (`relative` must be `true`, non-zero dx/dy
 //!   within +/-1024, `window` optional; only the focused tiled window)
+//! * `o.universal_paste` (closed script-dispatch symbol -> authority
+//!   `omarchy-adapter-action universal_paste` queued to the installed Lua
+//!   callback alias; no arbitrary symbol/name accepted)
 //!
 //! `<window ref>` is `"address:<hex>"` (optional `0x`, 1..=16 hex digits) or
 //! `hl.get_window("address:<hex>")`. Everything else is rejected explicitly:
@@ -153,6 +156,7 @@ pub enum DispatchAction {
         x: i32,
         y: i32,
     },
+    UniversalPaste,
 }
 
 impl DispatchAction {
@@ -190,6 +194,9 @@ impl DispatchAction {
             }
             DispatchAction::ResizeWindow { window, x, y } => {
                 Some(format!("omarchy-resize-window {window} {x} {y}"))
+            }
+            DispatchAction::UniversalPaste => {
+                Some("omarchy-adapter-action universal_paste".to_string())
             }
         }
     }
@@ -942,6 +949,9 @@ pub fn parse_dispatch(
     let trimmed = expression.trim_matches(' ');
     if trimmed.is_empty() {
         return Err(ERR_INVALID);
+    }
+    if trimmed == "o.universal_paste" {
+        return Ok(DispatchAction::UniversalPaste);
     }
     if let Some(rest) = trimmed.strip_prefix("fullscreenstate ") {
         let mut tokens = rest.split(' ');
@@ -1862,6 +1872,10 @@ mod tests {
                 "hl.dsp.window.resize({ window = hl.get_window(\"address:1a\"), x = 0, y = -25, relative = true })",
                 Some("omarchy-resize-window 26 0 -25"),
             ),
+            (
+                "o.universal_paste",
+                Some("omarchy-adapter-action universal_paste"),
+            ),
         ];
         for (expression, expected) in cases {
             let action = parse_dispatch(expression, &snapshot)
@@ -1969,6 +1983,10 @@ mod tests {
             "fullscreenstate 0 99999999999",
             "hl.dsp.window.resize({ x = 10, y = 0, relative = true, window = \"address:0xdeadbeef\" })",
             "resizeactive 10 0",
+            "o.universal_paste()",
+            "o.universal_paste extra",
+            "o.universal_paste2",
+            "hl.dsp.send_key_state({ mods = \"CTRL\", key = \"V\", state = \"down\" })",
         ];
         for expression in rejected {
             assert!(
