@@ -32,19 +32,27 @@
 //!   window = <window ref> })` (`follow` optional, default true)
 //! * `hl.dsp.window.close({ window = <window ref> })`
 //! * `hl.dsp.window.float({ action = "toggle"|"on"|"off",
-//!   window = <window ref> })`
+//!   window = <window ref> })` (`window` optional: focused snapshot window)
 //! * `hl.dsp.window.fullscreen({ mode = "fullscreen",
-//!   window = <window ref> })`
+//!   window = <window ref> })` (`window` optional: focused snapshot window)
+//! * `hl.dsp.window.fullscreen_state({ internal = 0, client = 0|1|2,
+//!   window = <window ref> })` and legacy `fullscreenstate 0 0|1|2`
+//!   (`internal` must be `0`; `window` optional; client 2/1/0 maps to
+//!   fullscreen/maximized/none)
+//! * `hl.dsp.window.resize({ x = <int>, y = <int>, relative = true,
+//!   window = <window ref> })` (`relative` must be `true`, non-zero dx/dy
+//!   within +/-1024, `window` optional; only the focused tiled window)
 //!
 //! `<window ref>` is `"address:<hex>"` (optional `0x`, 1..=16 hex digits) or
 //! `hl.get_window("address:<hex>")`. Everything else is rejected explicitly:
 //! relative/named workspaces (`special:<name>` is accepted only by the two
-//! commands above; `hl.dsp.focus` still rejects it), `maximized`,
-//! unknown/extra/duplicate fields, escapes, control characters, multiline Lua
-//! functions, `hl.dsp.layout`,
-//! `hl.dsp.global`, `hl.dsp.exec_cmd`, `alter_zorder`, `pin`, `tag`, `resize`,
-//! `center`, `hl.config`, `hl.window_rule`, `eval`, raw shell/hyprctl strings
-//! and arbitrary text. Strings have no escape syntax; backslashes are refused.
+//! commands above; `hl.dsp.focus` still rejects it), `maximized` as a
+//! `fullscreen` mode, unknown/extra/duplicate fields, malformed/overflowing
+//! integers, escapes, control characters, multiline Lua functions,
+//! `hl.dsp.layout`, `hl.dsp.global`, `hl.dsp.exec_cmd`, `alter_zorder`, `pin`,
+//! `tag`, absolute resize, `center`, `hl.config`, `hl.window_rule`, `eval`,
+//! raw shell/hyprctl strings and arbitrary text. Strings have no escape
+//! syntax; backslashes are refused.
 //!
 //! Event socket (`<event>>>data\n`, no initial replay)
 //! ------------------------------------------------
@@ -136,6 +144,15 @@ pub enum DispatchAction {
     CloseWindow(u64),
     ToggleFloat(u64),
     ToggleFullscreen(u64),
+    SetFullscreen {
+        window: u64,
+        mode: &'static str,
+    },
+    ResizeWindow {
+        window: u64,
+        x: i32,
+        y: i32,
+    },
 }
 
 impl DispatchAction {
@@ -168,6 +185,12 @@ impl DispatchAction {
             DispatchAction::CloseWindow(id) => Some(format!("omarchy-close-window {id}")),
             DispatchAction::ToggleFloat(id) => Some(format!("omarchy-toggle-float {id}")),
             DispatchAction::ToggleFullscreen(id) => Some(format!("omarchy-toggle-fullscreen {id}")),
+            DispatchAction::SetFullscreen { window, mode } => {
+                Some(format!("omarchy-set-fullscreen {window} {mode}"))
+            }
+            DispatchAction::ResizeWindow { window, x, y } => {
+                Some(format!("omarchy-resize-window {window} {x} {y}"))
+            }
         }
     }
 }
@@ -635,10 +658,13 @@ pub fn classify_request(bytes: &[u8]) -> Request {
     }
 }
 
+const MAX_RESIZE_DELTA: i32 = 1024;
+
 #[derive(Debug)]
 enum FieldValue {
     Str(String),
     Bool(bool),
+    Int(i32),
     WindowCall(String),
 }
 
@@ -749,6 +775,18 @@ impl<'a> ExprParser<'a> {
         if self.starts_with("true") || self.starts_with("false") {
             return Ok(FieldValue::Bool(self.parse_keyword_bool()?));
         }
+        if matches!(self.peek(), Some(b'-') | Some(b'0'..=b'9')) {
+            let start = self.pos;
+            if self.peek() == Some(b'-') {
+                self.pos += 1;
+            }
+            while self.peek().is_some_and(|byte| byte.is_ascii_digit()) {
+                self.pos += 1;
+            }
+            let raw =
+                std::str::from_utf8(&self.bytes[start..self.pos]).map_err(|_| ERR_UNSUPPORTED)?;
+            return Ok(FieldValue::Int(parse_int_token(raw)?));
+        }
         Err(ERR_UNSUPPORTED)
     }
 
@@ -845,13 +883,48 @@ fn expect_bool(value: &FieldValue) -> Result<bool, &'static str> {
     }
 }
 
+fn parse_int_token(raw: &str) -> Result<i32, &'static str> {
+    let digits = raw.strip_prefix('-').unwrap_or(raw);
+    if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(ERR_UNSUPPORTED);
+    }
+    raw.parse::<i32>().map_err(|_| ERR_UNSUPPORTED)
+}
+
+fn expect_int(value: &FieldValue) -> Result<i32, &'static str> {
+    match value {
+        FieldValue::Int(value) => Ok(*value),
+        _ => Err(ERR_UNSUPPORTED),
+    }
+}
+
 fn parse_window_field(value: &FieldValue, snapshot: &Snapshot) -> Result<u64, &'static str> {
     match value {
         FieldValue::Str(selector) | FieldValue::WindowCall(selector) => {
             parse_window_ref(selector, snapshot)
         }
-        FieldValue::Bool(_) => Err(ERR_UNSUPPORTED),
+        FieldValue::Bool(_) | FieldValue::Int(_) => Err(ERR_UNSUPPORTED),
     }
+}
+
+fn resolve_window_field(
+    fields: &BTreeMap<String, FieldValue>,
+    snapshot: &Snapshot,
+) -> Result<u64, &'static str> {
+    match fields.get("window") {
+        Some(value) => parse_window_field(value, snapshot),
+        None => focus_window_id(snapshot).ok_or(ERR_UNSUPPORTED),
+    }
+}
+
+fn fullscreen_state_action(window: u64, client: i32) -> Result<DispatchAction, &'static str> {
+    let mode = match client {
+        0 => "none",
+        1 => "maximized",
+        2 => "fullscreen",
+        _ => return Err(ERR_UNSUPPORTED),
+    };
+    Ok(DispatchAction::SetFullscreen { window, mode })
 }
 
 /// Parse one closed safe dispatch expression against the current snapshot.
@@ -869,6 +942,16 @@ pub fn parse_dispatch(
     let trimmed = expression.trim_matches(' ');
     if trimmed.is_empty() {
         return Err(ERR_INVALID);
+    }
+    if let Some(rest) = trimmed.strip_prefix("fullscreenstate ") {
+        let mut tokens = rest.split(' ');
+        let internal = parse_int_token(tokens.next().ok_or(ERR_UNSUPPORTED)?)?;
+        let client = parse_int_token(tokens.next().ok_or(ERR_UNSUPPORTED)?)?;
+        if tokens.next().is_some() || internal != 0 {
+            return Err(ERR_UNSUPPORTED);
+        }
+        let window = focus_window_id(snapshot).ok_or(ERR_UNSUPPORTED)?;
+        return fullscreen_state_action(window, client);
     }
     let mut parser = ExprParser::new(trimmed.as_bytes());
     if parser.starts_with("o.workspaces.focus") {
@@ -1022,12 +1105,16 @@ pub fn parse_dispatch(
             )?))
         }
         ["window", "float"] => {
-            if fields.len() != 2 || !fields.contains_key("action") || !fields.contains_key("window")
+            if fields.len() > 2
+                || !fields.contains_key("action")
+                || fields
+                    .keys()
+                    .any(|key| !matches!(key.as_str(), "action" | "window"))
             {
                 return Err(ERR_UNSUPPORTED);
             }
             let action = expect_str(&fields["action"])?;
-            let window = parse_window_field(&fields["window"], snapshot)?;
+            let window = resolve_window_field(&fields, snapshot)?;
             let floating = snapshot
                 .windows
                 .iter()
@@ -1043,16 +1130,67 @@ pub fn parse_dispatch(
             }
         }
         ["window", "fullscreen"] => {
-            if fields.len() != 2 || !fields.contains_key("mode") || !fields.contains_key("window") {
+            if fields.len() > 2
+                || !fields.contains_key("mode")
+                || fields
+                    .keys()
+                    .any(|key| !matches!(key.as_str(), "mode" | "window"))
+            {
                 return Err(ERR_UNSUPPORTED);
             }
             if expect_str(&fields["mode"])? != "fullscreen" {
                 return Err(ERR_UNSUPPORTED);
             }
-            Ok(DispatchAction::ToggleFullscreen(parse_window_field(
-                &fields["window"],
-                snapshot,
+            Ok(DispatchAction::ToggleFullscreen(resolve_window_field(
+                &fields, snapshot,
             )?))
+        }
+        ["window", "fullscreen_state"] => {
+            if fields.len() < 2
+                || fields.len() > 3
+                || !fields.contains_key("internal")
+                || !fields.contains_key("client")
+                || fields
+                    .keys()
+                    .any(|key| !matches!(key.as_str(), "internal" | "client" | "window"))
+            {
+                return Err(ERR_UNSUPPORTED);
+            }
+            if expect_int(&fields["internal"])? != 0 {
+                return Err(ERR_UNSUPPORTED);
+            }
+            let client = expect_int(&fields["client"])?;
+            let window = resolve_window_field(&fields, snapshot)?;
+            fullscreen_state_action(window, client)
+        }
+        ["window", "resize"] => {
+            if fields.len() < 3
+                || fields.len() > 4
+                || !fields.contains_key("x")
+                || !fields.contains_key("y")
+                || !fields.contains_key("relative")
+                || fields
+                    .keys()
+                    .any(|key| !matches!(key.as_str(), "x" | "y" | "relative" | "window"))
+            {
+                return Err(ERR_UNSUPPORTED);
+            }
+            if !expect_bool(&fields["relative"])? {
+                return Err(ERR_UNSUPPORTED);
+            }
+            let x = expect_int(&fields["x"])?;
+            let y = expect_int(&fields["y"])?;
+            if (x == 0 && y == 0)
+                || x.unsigned_abs() > MAX_RESIZE_DELTA as u32
+                || y.unsigned_abs() > MAX_RESIZE_DELTA as u32
+            {
+                return Err(ERR_UNSUPPORTED);
+            }
+            let window = resolve_window_field(&fields, snapshot)?;
+            if focus_window_id(snapshot) != Some(window) {
+                return Err(ERR_UNSUPPORTED);
+            }
+            Ok(DispatchAction::ResizeWindow { window, x, y })
         }
         _ => Err(ERR_UNSUPPORTED),
     }
@@ -1675,6 +1813,55 @@ mod tests {
                 "hl.dsp.window.fullscreen({ mode = \"fullscreen\", window = \"address:0x1a\" })",
                 Some("omarchy-toggle-fullscreen 26"),
             ),
+            (
+                "hl.dsp.window.float({ action = \"on\" })",
+                Some("omarchy-toggle-float 26"),
+            ),
+            ("hl.dsp.window.float({ action = \"off\" })", None),
+            (
+                "hl.dsp.window.fullscreen({ mode = \"fullscreen\" })",
+                Some("omarchy-toggle-fullscreen 26"),
+            ),
+            (
+                "hl.dsp.window.fullscreen_state({ internal = 0, client = 0 })",
+                Some("omarchy-set-fullscreen 26 none"),
+            ),
+            (
+                "hl.dsp.window.fullscreen_state({ internal = 0, client = 1 })",
+                Some("omarchy-set-fullscreen 26 maximized"),
+            ),
+            (
+                "hl.dsp.window.fullscreen_state({ internal = 0, client = 2 })",
+                Some("omarchy-set-fullscreen 26 fullscreen"),
+            ),
+            (
+                "hl.dsp.window.fullscreen_state({ internal = 0, client = 2, window = \"address:0x1a\" })",
+                Some("omarchy-set-fullscreen 26 fullscreen"),
+            ),
+            (
+                "fullscreenstate 0 0",
+                Some("omarchy-set-fullscreen 26 none"),
+            ),
+            (
+                "fullscreenstate 0 1",
+                Some("omarchy-set-fullscreen 26 maximized"),
+            ),
+            (
+                "fullscreenstate 0 2",
+                Some("omarchy-set-fullscreen 26 fullscreen"),
+            ),
+            (
+                "hl.dsp.window.resize({ x = -80, y = 0, relative = true })",
+                Some("omarchy-resize-window 26 -80 0"),
+            ),
+            (
+                "hl.dsp.window.resize({ window = \"address:0x1a\", x = 10, y = 0, relative = true })",
+                Some("omarchy-resize-window 26 10 0"),
+            ),
+            (
+                "hl.dsp.window.resize({ window = hl.get_window(\"address:1a\"), x = 0, y = -25, relative = true })",
+                Some("omarchy-resize-window 26 0 -25"),
+            ),
         ];
         for (expression, expected) in cases {
             let action = parse_dispatch(expression, &snapshot)
@@ -1700,6 +1887,95 @@ mod tests {
             .unwrap(),
             DispatchAction::ToggleFloat(0x1a)
         );
+    }
+
+    #[test]
+    fn dispatch_focused_omission_integer_bounds_and_target_rules() {
+        let mut alpha = win(0x1a, "1:10", 1, "pikes.alpha", "alpha", false, false);
+        alpha.focused = true;
+        let mut beta = win(0x1b, "1:11", 1, "pikes.beta", "beta", false, false);
+        beta.focused = false;
+        let snapshot = snap("s1", 1, Some("1:10"), vec![alpha.clone(), beta]);
+        for (expression, expected) in [
+            (
+                "hl.dsp.window.resize({ x = 1024, y = 0, relative = true })",
+                "omarchy-resize-window 26 1024 0",
+            ),
+            (
+                "hl.dsp.window.resize({ x = 0, y = -1024, relative = true })",
+                "omarchy-resize-window 26 0 -1024",
+            ),
+            (
+                "hl.dsp.window.fullscreen_state({ internal = 0, client = 2, window = \"address:0x1b\" })",
+                "omarchy-set-fullscreen 27 fullscreen",
+            ),
+            (
+                "hl.dsp.window.float({ action = \"on\", window = \"address:0x1b\" })",
+                "omarchy-toggle-float 27",
+            ),
+        ] {
+            let action = parse_dispatch(expression, &snapshot)
+                .unwrap_or_else(|err| panic!("{expression:?} rejected: {err}"));
+            assert_eq!(action.authority_line().as_deref(), Some(expected));
+        }
+        let no_focus = snap("s1", 1, None, vec![alpha.clone()]);
+        let rejected = [
+            "hl.dsp.window.float({ action = \"off\" })",
+            "hl.dsp.window.fullscreen({ mode = \"fullscreen\" })",
+            "hl.dsp.window.fullscreen_state({ internal = 0, client = 2 })",
+            "hl.dsp.window.resize({ x = 10, y = 0, relative = true })",
+            "fullscreenstate 0 2",
+        ];
+        for expression in rejected {
+            assert!(
+                parse_dispatch(expression, &no_focus).is_err(),
+                "no focused window must reject {expression:?}"
+            );
+        }
+        let rejected = [
+            "hl.dsp.window.resize({ x = 1025, y = 0, relative = true })",
+            "hl.dsp.window.resize({ x = -1025, y = 0, relative = true })",
+            "hl.dsp.window.resize({ x = 0, y = 1025, relative = true })",
+            "hl.dsp.window.resize({ x = 0, y = 0, relative = true })",
+            "hl.dsp.window.resize({ x = 1.5, y = 0, relative = true })",
+            "hl.dsp.window.resize({ x = \"10\", y = 0, relative = true })",
+            "hl.dsp.window.resize({ x = true, y = 0, relative = true })",
+            "hl.dsp.window.resize({ x = 2147483648, y = 0, relative = true })",
+            "hl.dsp.window.resize({ x = -2147483649, y = 0, relative = true })",
+            "hl.dsp.window.resize({ x = 10, y = 0, relative = false })",
+            "hl.dsp.window.resize({ x = 10, y = 0 })",
+            "hl.dsp.window.resize({ x = 10, relative = true })",
+            "hl.dsp.window.resize({ y = 10, relative = true })",
+            "hl.dsp.window.resize({ x = 10, y = 0, relative = true, extra = 1 })",
+            "hl.dsp.window.resize({ x = 10, y = 0, relative = true, window = \"address:0x1b\" })",
+            "hl.dsp.window.resize({ x = 10, y = 0, relative = true, window = true })",
+            "hl.dsp.window.fullscreen_state({ internal = 1, client = 2 })",
+            "hl.dsp.window.fullscreen_state({ internal = 0, client = -1 })",
+            "hl.dsp.window.fullscreen_state({ internal = 0, client = 3 })",
+            "hl.dsp.window.fullscreen_state({ internal = 0, client = \"2\" })",
+            "hl.dsp.window.fullscreen_state({ internal = 0, client = 2147483648 })",
+            "hl.dsp.window.fullscreen_state({ internal = \"0\", client = 2 })",
+            "hl.dsp.window.fullscreen_state({ client = 2 })",
+            "hl.dsp.window.fullscreen_state({ internal = 0 })",
+            "hl.dsp.window.fullscreen_state({ internal = 0, client = 2, extra = 1 })",
+            "hl.dsp.window.fullscreen_state({ internal = 0, client = 2, window = 1 })",
+            "fullscreenstate 0",
+            "fullscreenstate 0 2 0",
+            "fullscreenstate 1 2",
+            "fullscreenstate 0 3",
+            "fullscreenstate 0 -1",
+            "fullscreenstate  0 2",
+            "fullscreenstate 0 x",
+            "fullscreenstate 0 99999999999",
+            "hl.dsp.window.resize({ x = 10, y = 0, relative = true, window = \"address:0xdeadbeef\" })",
+            "resizeactive 10 0",
+        ];
+        for expression in rejected {
+            assert!(
+                parse_dispatch(expression, &snapshot).is_err(),
+                "expression must be rejected: {expression:?}"
+            );
+        }
     }
 
     #[test]

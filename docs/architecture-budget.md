@@ -3128,3 +3128,56 @@ D56/D58/D59/D61/D62/D63/D64/D65/D66/D67/D68/D73/D82/D83/D84/D85/D86/D87/D88/D89/
   `footprint-1798569429` `budget_verdict=yes` (peak 87,199,744 B,
   oom_kill=0). See `docs/decisions.md` D193, `docs/evidence.md` D193 and
   `docs/contracts.md` §94.
+
+## D194 measured addition — pinned Omarchy window-script dispatch closure
+
+- **Measured delta (D193 baseline -> D194; `budget-1798570616` PASS,
+  `footprint-1798570631` `budget_verdict=yes`, `doctor-1798569857` PASS,
+  `fmt-fix-1798570343`/`fmt-1798570641`/`clippy-1798570646` PASS,
+  `test-1798570531` 629/0/50):** authority production **43,755 -> 43,848 /
+  44,200 SLOC** (+93; 49 files; `src/session/mod.rs` raw 6,717/6,830
+  unchanged; core/wm 2,146; control.rs unchanged 3,265); adapter Rust
+  **5,608 -> 5,733 / 5,750 SLOC** (+125; `hypr_ipc.rs` 921 -> 1,046,
+  `hyprctl.rs` unchanged 303, Lua shim unchanged **1,129/1,160 lines**);
+  renderer **1,979/1,980**, nested presenter **1,268/1,300**, client
+  presentation **3,164/3,300** unchanged; deployment **55,774 -> 55,992 /
+  56,300 SLOC** (+218 = 43,848 authority + 1,979 renderer + 1,268 nested +
+  5,733 adapter + 3,164 client). Authority unstripped **36,677,512 /
+  37,300,000 B** (+11,920 B) and stripped **4,280,432 / 4,300,000 B**
+  (+3,448 B) unchanged ceilings; Lua adapter unstripped 3,108,784/3,250,000 B
+  and stripped 769,280/1,048,576 B unchanged; deployment stripped
+  **5,589,568 / 5,700,000 B** (+9,008 B) unchanged ceiling; Hyprland adapter
+  unstripped **2,001,568 / 2,050,000 B** (+32,632 B) and stripped
+  **539,856 B** (+5,560 B). The Hyprland adapter stripped ceiling is
+  deliberately revised **536,000 -> 550,000 B** (10,144 B / ~1.9% headroom;
+  initial `budget-1798570240` failed only this one gate at 539,856 B) in
+  `lab/budgets.env` with rationale: the focused-window omission, checked
+  integer parser, closed fullscreen_state/legacy and relative-resize
+  variants plus authority command lines are required production adapter code
+  and cannot be moved out of the measured boundary. No code was excluded,
+  moved or minified. Deps 64 normal/70 all/125 lock; ready RSS 4,804/6,144 KiB
+  (budget) and baseline 4,908/6,144 KiB (footprint); idle CPU 0 ns / 0 ctx;
+  `memory.swap.max=0`, `oom_kill=0`; diagnose schema unchanged
+  (`field_count=76`).
+- **Rationale and bounds.** Only a focused-window omission join, signed i32
+  parsing, the new closed dispatch variants and the two typed authority
+  commands were added; resize reuses the existing D185 split-ratio reducer
+  and requires the target to equal `wm.focused()`, while fullscreen reuses
+  existing `SetFullscreenMode`. No window-rule/tag/pin state, renderer/scene
+  semantics, dependency, Lua shim line or diagnose field was added.
+- **Fresh validation:** `doctor-1798569857` PASS (`memory.max=17179869184`);
+  focused `shell-1798570350` (hypr_ipc bin 20/0, core explicit resize 1/0,
+  hypr_ipc_adapter 5/0, omarchy_commands 4/0);
+  `usability-court-1798570353`/`-1798570364` PASS (peaks 387,411,968 /
+  345,784,320 B); `working-day-court-1798570375`/`-1798570394` PASS
+  20/3/6/0 across 29 scenarios (peaks 390,152,192 / 349,245,440 B);
+  `lua-adapter-court-1798570411` PASS (peak 261,578,752 B);
+  `omarchy-court-1798570419` PASS 9/0 (96.98 s, peak 383,610,880 B);
+  `lock-court-1798570520` 4/0; `wm-court-1798570524` 2/0;
+  `capture-court-1798570527` 1/0; full `test-1798570531` 629/0/50 (peak
+  2,535,071,744 B, oom_kill=0); `budget-1798570616` PASS (peak
+  432,865,280 B, oom_kill=0; perf/interference/idle gates PASS,
+  `split_cpu_budget_5pct=PASS` this run); `footprint-1798570631`
+  `budget_verdict=yes` (peak 86,626,304 B, oom_kill=0). See
+  `docs/decisions.md` D194, `docs/evidence.md` D194 and `docs/contracts.md`
+  §95.

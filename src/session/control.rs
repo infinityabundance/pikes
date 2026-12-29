@@ -6,7 +6,9 @@
 //! `hooks` module and are not compiled into production builds.
 
 use super::*;
-use crate::core::wm::{Direction, SpecialWorkspaceName, MAX_SPECIAL_WORKSPACES};
+use crate::core::wm::{
+    Direction, FullscreenMode, SpecialWorkspaceName, MAX_RESIZE_PIXELS, MAX_SPECIAL_WORKSPACES,
+};
 
 pub(super) enum ControlDispatch {
     Reply(String),
@@ -279,6 +281,77 @@ impl SessionState {
                 Ok(id) => format!("ok wm-toggle-fullscreen {id}\n"),
                 Err(err) => return ControlDispatch::Reply(err.to_string()),
             },
+            Some("omarchy-set-fullscreen") => {
+                let id = parts.next();
+                let mode = parts.next();
+                let extra = parts.next();
+                let (Some(id), Some(mode), None) = (id, mode, extra) else {
+                    return ControlDispatch::Reply(
+                        "err usage: omarchy-set-fullscreen WINDOW_ID none|maximized|fullscreen\n"
+                            .to_string(),
+                    );
+                };
+                let Ok(id) = id.parse::<u64>() else {
+                    return ControlDispatch::Reply("err invalid window id\n".to_string());
+                };
+                let (mode, label) = match mode {
+                    "none" => (FullscreenMode::None, "none"),
+                    "maximized" => (FullscreenMode::Maximized, "maximized"),
+                    "fullscreen" => (FullscreenMode::Fullscreen, "fullscreen"),
+                    _ => {
+                        return ControlDispatch::Reply("err invalid fullscreen mode\n".to_string())
+                    }
+                };
+                if let Some(err) = self.wm_control_ready() {
+                    return ControlDispatch::Reply(err.to_string());
+                }
+                let Some(key) = self.resolved_wm_window(id) else {
+                    return ControlDispatch::Reply("err unknown window\n".to_string());
+                };
+                self.wm_handle_command(WmCommand::SetFullscreenMode {
+                    window: Some(key),
+                    mode,
+                });
+                format!("ok wm-set-fullscreen {id} {label}\n")
+            }
+            Some("omarchy-resize-window") => {
+                let id = parts.next();
+                let dx = parts.next();
+                let dy = parts.next();
+                let extra = parts.next();
+                let (Some(id), Some(dx), Some(dy), None) = (id, dx, dy, extra) else {
+                    return ControlDispatch::Reply(
+                        "err usage: omarchy-resize-window WINDOW_ID DX DY\n".to_string(),
+                    );
+                };
+                let Ok(id) = id.parse::<u64>() else {
+                    return ControlDispatch::Reply("err invalid window id\n".to_string());
+                };
+                let (Ok(dx), Ok(dy)) = (dx.parse::<i32>(), dy.parse::<i32>()) else {
+                    return ControlDispatch::Reply("err invalid resize delta\n".to_string());
+                };
+                if (dx == 0 && dy == 0)
+                    || dx.unsigned_abs() > MAX_RESIZE_PIXELS as u32
+                    || dy.unsigned_abs() > MAX_RESIZE_PIXELS as u32
+                {
+                    return ControlDispatch::Reply("err invalid resize delta\n".to_string());
+                }
+                if let Some(err) = self.wm_control_ready() {
+                    return ControlDispatch::Reply(err.to_string());
+                }
+                let Some(key) = self.resolved_wm_window(id) else {
+                    return ControlDispatch::Reply("err unknown window\n".to_string());
+                };
+                if self.wm.focused() != Some(key) {
+                    return ControlDispatch::Reply("err window not focused\n".to_string());
+                }
+                self.wm_handle_command(WmCommand::ResizeWindow {
+                    window: key,
+                    x: dx,
+                    y: dy,
+                });
+                format!("ok wm-resize-window {id} {dx} {dy}\n")
+            }
             Some("journal") => {
                 if parts.next().is_some() {
                     "err usage: journal\n".to_string()

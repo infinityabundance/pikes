@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use common::{LockFixtureClient, SessionProc, WmFixtureClient};
+use common::{parse_wm_layout, LockFixtureClient, SessionProc, WmFixtureClient};
 
 const T: Duration = Duration::from_secs(10);
 const COL_A: [u8; 4] = [0x10, 0x20, 0x30, 0xFF];
@@ -1026,6 +1026,220 @@ fn hypr_ipc_serves_state_dispatch_events_and_refusals() {
 }
 
 #[test]
+fn hypr_ipc_dispatch_fullscreen_state_resize_and_focused_defaults() {
+    let sess = SessionProc::launch_wm(1000, 3000, None);
+    sess.wait_epoch_running(1, T);
+    let xdg = create_private_xdg(&sess);
+    let signature = format!("hypr-d194-{}", std::process::id());
+    let adapter = AdapterProc::spawn(&sess, &xdg, &signature);
+
+    let mut alpha = WmFixtureClient::connect(&sess.socket_path, true).expect("connect alpha");
+    alpha.set_title("alpha-title");
+    alpha.set_app_id("pikes.alpha");
+    alpha
+        .commit_solid(COL_A, 320, 240, T)
+        .expect("commit alpha");
+    let (_, wins) = wait_authority(
+        &sess,
+        |_, windows| windows.len() == 1 && windows[0].visible,
+        "alpha mapped",
+    );
+    let id_a = wins[0].id;
+    let mut beta = WmFixtureClient::connect(&sess.socket_path, true).expect("connect beta");
+    beta.set_title("beta-title");
+    beta.set_app_id("pikes.beta");
+    beta.commit_solid(COL_B, 320, 240, T).expect("commit beta");
+    let (map, wins) = wait_authority(
+        &sess,
+        |_, windows| windows.len() == 2 && windows.iter().all(|w| w.visible),
+        "two mapped windows",
+    );
+    let id_b = wins
+        .iter()
+        .find(|window| window.id != id_a)
+        .expect("beta id")
+        .id;
+    assert_eq!(focused_id(&map, &wins), Some(id_b));
+    wait_request_contains(
+        &adapter,
+        "j/activewindow",
+        &format!("\"address\":\"0x{id_b:x}\""),
+        "adapter focused beta",
+    );
+    let layout = parse_wm_layout(&sess.status()).expect("two window layout");
+    assert_eq!(layout.iter().filter(|entry| entry.visible).count(), 2);
+    assert!(layout
+        .iter()
+        .all(|entry| entry.tile_w == 160 && entry.tile_h == 240));
+
+    // Omitted window resolves to the focused snapshot window for float.
+    assert_eq!(
+        adapter.dispatch("hl.dsp.window.float({ action = \"on\" })"),
+        "ok"
+    );
+    wait_authority(
+        &sess,
+        |_, windows| {
+            windows
+                .iter()
+                .any(|window| window.id == id_b && window.floating)
+        },
+        "beta floating via omitted window",
+    );
+    assert_eq!(
+        adapter.dispatch("hl.dsp.window.float({ action = \"off\" })"),
+        "ok"
+    );
+    wait_authority(
+        &sess,
+        |_, windows| windows.iter().all(|window| !window.floating),
+        "beta tiled via omitted window",
+    );
+
+    // fullscreen_state maps omitted focused client 2/0 and legacy fallback.
+    assert_eq!(
+        adapter.dispatch("hl.dsp.window.fullscreen_state({ internal = 0, client = 2 })"),
+        "ok"
+    );
+    wait_authority(
+        &sess,
+        |_, windows| {
+            windows
+                .iter()
+                .any(|window| window.id == id_b && window.fullscreen)
+        },
+        "beta fullscreen via fullscreen_state",
+    );
+    wait_request_contains(
+        &adapter,
+        "j/activewindow",
+        "\"fullscreenClient\":2",
+        "activewindow fullscreenClient 2",
+    );
+    assert_eq!(adapter.dispatch("fullscreenstate 0 0"), "ok");
+    wait_authority(
+        &sess,
+        |_, windows| {
+            windows
+                .iter()
+                .any(|window| window.id == id_b && !window.fullscreen)
+        },
+        "beta fullscreen cleared via legacy fullscreenstate",
+    );
+    assert_eq!(
+        adapter.dispatch(&format!(
+            "hl.dsp.window.fullscreen_state({{ internal = 0, client = 1, window = \"address:0x{id_b:x}\" }})"
+        )),
+        "ok"
+    );
+    wait_authority(
+        &sess,
+        |_, windows| {
+            windows
+                .iter()
+                .any(|window| window.id == id_b && window.fullscreen)
+        },
+        "beta maximized mode flag",
+    );
+    assert_eq!(
+        adapter.dispatch("hl.dsp.window.fullscreen_state({ internal = 0, client = 0 })"),
+        "ok"
+    );
+    wait_authority(
+        &sess,
+        |_, windows| {
+            windows
+                .iter()
+                .any(|window| window.id == id_b && !window.fullscreen)
+        },
+        "beta none via fullscreen_state",
+    );
+    let layout_before = parse_wm_layout(&sess.status()).expect("layout before resize");
+    assert!(layout_before
+        .iter()
+        .all(|entry| entry.tile_w == 160 && entry.tile_h == 240));
+
+    // Relative resize of the focused window; omitted and explicit address.
+    assert_eq!(
+        adapter.dispatch("hl.dsp.window.resize({ x = -80, y = 0, relative = true })"),
+        "ok"
+    );
+    let resized = wait_layout(&sess, |layout| {
+        let visible: Vec<_> = layout.iter().filter(|entry| entry.visible).collect();
+        visible.len() == 2
+            && visible.iter().any(|entry| entry.tile_w == 80)
+            && visible.iter().any(|entry| entry.tile_w == 240)
+    });
+    let left = resized
+        .iter()
+        .filter(|entry| entry.visible)
+        .min_by_key(|entry| entry.x)
+        .expect("left tile");
+    let right = resized
+        .iter()
+        .filter(|entry| entry.visible)
+        .max_by_key(|entry| entry.x)
+        .expect("right tile");
+    assert_eq!(left.tile_w, 80);
+    assert_eq!(right.tile_w, 240);
+    assert_eq!(
+        adapter.dispatch(&format!(
+            "hl.dsp.window.resize({{ window = \"address:0x{id_b:x}\", x = 80, y = 0, relative = true }})"
+        )),
+        "ok"
+    );
+    wait_layout(&sess, |layout| {
+        layout
+            .iter()
+            .filter(|entry| entry.visible)
+            .all(|entry| entry.tile_w == 160 && entry.tile_h == 240)
+    });
+
+    // Non-focused explicit target and malformed/bounds are refused with no mutation.
+    let baseline = sess.ctl("omarchy-state");
+    for expression in [
+        format!(
+            "hl.dsp.window.resize({{ window = \"address:0x{id_a:x}\", x = 10, y = 0, relative = true }})"
+        ),
+        "hl.dsp.window.resize({ x = 10, y = 0, relative = false })".to_string(),
+        "hl.dsp.window.resize({ x = 1025, y = 0, relative = true })".to_string(),
+        "hl.dsp.window.resize({ x = 0, y = 0, relative = true })".to_string(),
+        "hl.dsp.window.resize({ x = 1.5, y = 0, relative = true })".to_string(),
+        "hl.dsp.window.resize({ x = 2147483648, y = 0, relative = true })".to_string(),
+        "hl.dsp.window.fullscreen_state({ internal = 1, client = 2 })".to_string(),
+        "hl.dsp.window.fullscreen_state({ internal = 0, client = 3 })".to_string(),
+        "fullscreenstate 1 2".to_string(),
+        "fullscreenstate 0 3".to_string(),
+        "resizeactive 10 0".to_string(),
+    ] {
+        let response = adapter.dispatch(&expression);
+        assert!(
+            response != "ok" && !response.starts_with("ok"),
+            "dispatch {expression:?} must be rejected, got {response:?}"
+        );
+        assert!(response.len() <= 160 && !response.contains('\n'));
+    }
+    assert_eq!(sess.ctl("omarchy-state"), baseline);
+    let log = fs::read_to_string(&adapter.log_path).expect("adapter log");
+    assert!(!log.contains("address:") && !log.contains("hl.dsp"));
+}
+
+fn wait_layout<F: FnMut(&[common::WmLayoutEntry]) -> bool>(
+    sess: &SessionProc,
+    mut pred: F,
+) -> Vec<common::WmLayoutEntry> {
+    let deadline = Instant::now() + T;
+    loop {
+        let layout = parse_wm_layout(&sess.status()).expect("parse wm_layout");
+        if pred(&layout) {
+            return layout;
+        }
+        assert!(Instant::now() < deadline, "timeout waiting for wm layout");
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
 fn hypr_ipc_reports_special_workspace_state_events_and_dispatch() {
     let sess = SessionProc::launch_wm(1000, 3000, None);
     sess.wait_epoch_running(1, T);
@@ -1647,6 +1861,10 @@ fn hypr_ipc_answers_reads_and_rejects_dispatch_while_locked() {
         format!(
             "hl.dsp.window.fullscreen({{ mode = \"fullscreen\", window = \"address:{addr}\" }})"
         ),
+        "hl.dsp.window.float({ action = \"off\" })".to_string(),
+        "hl.dsp.window.fullscreen_state({ internal = 0, client = 2 })".to_string(),
+        "hl.dsp.window.resize({ x = -10, y = 0, relative = true })".to_string(),
+        "fullscreenstate 0 2".to_string(),
         "hl.dsp.focus({ monitor = \"HEADLESS-1\" })".to_string(),
     ] {
         let response = adapter.dispatch(&expression);

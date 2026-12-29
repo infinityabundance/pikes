@@ -811,3 +811,43 @@ All container inspection commands were run from the repository root as `./lab/ru
 ## D192 working-day court snapshot
 
 `./lab/run working-day-court` (`tests/working_day_court.rs`) now records a bounded scripted working day against real unmodified consumers and writes `working-day-court-summary.txt`: 26 scenarios = **18 PASS / 3 SKIP / 5 BLOCKED / 0 FAIL** (`working-day-court-1798566851`/`-1798566874`, both `claim=pikes_only` PASS lines, software-headless 320x240). PASS lines cover foot PTY keys/numpad, GTK3/Qt6 editing, DE/FR keymaps, agent text, two-foot WM/resize/focus/special-workspace D190 dim/qconsole, worker SIGKILL recovery, lock input isolation, unmodified pinned Quickshell 0.3.2 shell baseline/events/`SUPER+SPACE` menu/stock clipboard history, `hyprctl` read queries (`activewindow`/`activeworkspace`/`cursorpos`), and real Lua adapter reload. SKIP: file manager, live theme apply, physical GPU/DRM/seat/login. BLOCKED: browser workflow, notifications/portal, screenshot/capture tools, idle inhibitors/logind, and `differential_vs_hyprland` (no live pinned Hyprland reference; no image build authorized; no parity claim). D192 also fixed a genuine renderer dim-background full-output damage defect (`src/backend/worker.rs::finish_scene`, regression `tests/renderer_dim_recompose.rs`). The lab memory ceiling is the maintainer-required `16g` (`memory.max=17179869184`). See `docs/decisions.md` D192, `docs/evidence.md` D192 and `docs/contracts.md` §93; remaining programme items are in `TODO.md`.
+
+## D194 pinned window-script dispatch snapshot
+
+The closed external Hyprland IPC adapter now executes the pinned Omarchy
+window-script dispatch paths observed in
+`bin/omarchy-hyprland-focus-app:21-34`,
+`bin/omarchy-hyprland-window-tile:8-12`,
+`bin/omarchy-hyprland-window-tiled-fullscreen-toggle:7-15` and
+`bin/omarchy-hyprland-window-width:16-18,53-70` without adding window-rule/tag
+state: omitted `window` resolves to the snapshot focused window;
+`hl.dsp.window.fullscreen_state({ internal = 0, client = 0|1|2[, window] })`
+and legacy `fullscreenstate 0 0|1|2` map to authority
+`omarchy-set-fullscreen <id> none|maximized|fullscreen`;
+`hl.dsp.window.resize({ x, y, relative = true[, window] })` accepts only
+nonzero ±1024 focused-target relative deltas with checked signed integer
+fields and maps to `omarchy-resize-window <id> dx dy`; resize rejects
+absolute/float/non-focused/unknown/bounds, and both commands reject no-WM,
+locked and invalid input without mutation. `WmCommand::ResizeWindow` reuses
+the D185 split-ratio reducer; fullscreen reuses `SetFullscreenMode`.
+`hyprctl.rs` remains a single-bound-expression forwarder (`-i`/`--instance`,
+`-j dispatch`, extra args and unquoted multiword legacy dispatch rejected).
+`working-day-court` real unmodified scripts prove focus-app moving focus to
+`foot-two` (`focusHistoryID=0`), window-tile omitted/explicit restoring exact
+tiled geometry, fullscreen toggle `0,0,320x240`/`fullscreenClient=2`
+surviving worker SIGKILL recovery and restoring geometry/pixels, maximized
+`10,36,300x194` via `fullscreen_state` client 1, and window-width save
+writing the `141` state file then failing only at unavailable
+notification/D-Bus while restore exits 0 and restores width/geometry `141`.
+Notification effects are recorded as an explicit BLOCKED
+`window_width_notification` line. Fresh `working-day-court-1798570375` /
+`-1798570394` report **20 PASS / 3 SKIP / 6 BLOCKED / 0 FAIL across 29
+scenarios**; default `test-1798570531` 629/0/50; `budget-1798570616` PASS
+(authority 43,848/44,200; adapter 5,733/5,750; deployment 55,992/56,300;
+Hyprland stripped 539,856/550,000 B with documented measured revision);
+`footprint-1798570631` `budget_verdict=yes`. No diagnose schema change
+(`field_count=76`), no legacy `resizeactive`/unquoted multiword hyprctl,
+no absolute/floating/fullscreen/maximized or non-focused resize, no
+notification effect and no differential Hyprland parity claim. See
+`docs/decisions.md` D194, `docs/evidence.md` D194 and `docs/contracts.md`
+§95.

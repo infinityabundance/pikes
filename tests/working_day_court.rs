@@ -1017,6 +1017,15 @@ impl Drop for TermProc {
 }
 
 fn spawn_terminal_keys(sess: &SessionProc, binary: &Path, name: &str) -> TermProc {
+    spawn_terminal_keys_app(sess, binary, name, None)
+}
+
+fn spawn_terminal_keys_app(
+    sess: &SessionProc,
+    binary: &Path,
+    name: &str,
+    app_id: Option<&str>,
+) -> TermProc {
     let runtime = &sess.runtime_dir;
     let term_dir = runtime.join(name);
     let home = term_dir.join("home");
@@ -1036,6 +1045,9 @@ fn spawn_terminal_keys(sess: &SessionProc, binary: &Path, name: &str) -> TermPro
     let out_file = File::create(&out_path).expect("create terminal stdout");
     let log_file = File::create(&log_path).expect("create terminal stderr");
     let mut cmd = Command::new("foot");
+    if let Some(app_id) = app_id {
+        cmd.arg("-a").arg(app_id);
+    }
     cmd.arg("-o")
         .arg("font=DejaVu Sans Mono:size=8")
         .arg("-o")
@@ -1777,6 +1789,13 @@ fn shortcut(sess: &SessionProc, depressed: u32, keycode: u32) {
     synth_modifiers(sess, 0);
 }
 
+fn layout_geom(layout: &[WmLayoutEntry], key: &str) -> Option<(i32, i32, u32, u32)> {
+    layout
+        .iter()
+        .find(|entry| entry.key() == key && entry.visible)
+        .map(|entry| (entry.x, entry.y, entry.tile_w, entry.tile_h))
+}
+
 fn visible_keys(layout: &[WmLayoutEntry]) -> Vec<String> {
     layout
         .iter()
@@ -2433,6 +2452,16 @@ impl HyprEvents {
         let got = self.wait_line(|line| line == expected_owned, expected);
         assert_eq!(got, expected);
     }
+}
+
+fn hypr_active_size_width(adapter: &HyprAdapterProc) -> u32 {
+    let response = adapter.request("j/activewindow");
+    let value = pikes::core::control::parse_json(response.trim_end(), 64 * 1024)
+        .expect("parse activewindow JSON");
+    array_field(&value, "size")
+        .first()
+        .and_then(JsonValue::as_u64)
+        .unwrap_or(0) as u32
 }
 
 fn wait_hypr_request_contains(
@@ -5484,6 +5513,464 @@ fn run_shell_working_day(lines: &mut Vec<String>, lines_static: &mut Vec<String>
         t_queries.elapsed().as_millis()
     ));
 
+    // --- D5b: pinned Omarchy window scripts end-to-end (D194) ---
+    let t_scripts = Instant::now();
+    let scripts_dir = Path::new(OMARCHY_PATH).join("bin");
+    let focus_script = scripts_dir.join("omarchy-hyprland-focus-app");
+    let tile_script = scripts_dir.join("omarchy-hyprland-window-tile");
+    let fullscreen_script = scripts_dir.join("omarchy-hyprland-window-tiled-fullscreen-toggle");
+    let width_script = scripts_dir.join("omarchy-hyprland-window-width");
+    for script in [
+        &focus_script,
+        &tile_script,
+        &fullscreen_script,
+        &width_script,
+    ] {
+        assert!(
+            script.is_file(),
+            "pinned Omarchy script missing: {}",
+            script.display()
+        );
+    }
+    let script_io = |reply: &QsReply| {
+        format!(
+            "{},{},{}",
+            reply.success,
+            hex_bytes(reply.stdout.as_bytes()),
+            hex_bytes(reply.stderr.as_bytes())
+        )
+    };
+    let mut foot_two =
+        spawn_terminal_keys_app(&sess, &terminal_bin, "shell-foot-two", Some("foot-two"));
+    wait_terminal_ready(&mut foot_two, APP_T);
+    wait_until(
+        || find_window(&sess, "foot-two").is_some(),
+        APP_T,
+        "second script foot window mapped",
+    )
+    .expect("second script foot window mapped");
+    let second = wait_window(&sess, "foot-two", APP_T);
+    let second_key = str_field(&second, "key").to_string();
+    let second_id = u64_field(&second, "window_id");
+    let second_addr = format!("0x{second_id:x}");
+    sess.wait_status(
+        |s| s.get("wm_focus") == Some(&second_key),
+        APP_T,
+        "second script foot focused after map",
+    );
+    wait_quiet(&sess, "two foot windows before pinned scripts");
+    let baseline = sess.wait_status(
+        |s| {
+            parse_wm_layout(s).is_ok_and(|layout| {
+                layout.iter().filter(|entry| entry.visible).count() == 2
+                    && layout_geom(&layout, &foot_key).is_some()
+                    && layout_geom(&layout, &second_key).is_some()
+            })
+        },
+        T,
+        "two tiled foot windows before scripts",
+    );
+    let baseline_layout = parse_wm_layout(&baseline).expect("baseline wm layout");
+    let foot_geom = layout_geom(&baseline_layout, &foot_key).expect("foot geometry");
+    let second_geom = layout_geom(&baseline_layout, &second_key).expect("second geometry");
+    assert!(
+        foot_geom.2 < 320 && second_geom.2 < 320,
+        "baseline must be two tiled columns"
+    );
+    let tiled_two = |s: &BTreeMap<String, String>| {
+        parse_wm_layout(s).is_ok_and(|layout| {
+            layout.iter().filter(|entry| entry.visible).count() == 2
+                && layout_geom(&layout, &foot_key) == Some(foot_geom)
+                && layout_geom(&layout, &second_key) == Some(second_geom)
+        })
+    };
+
+    // 1. focus-app: real script changes focus from foot to foot-two.
+    ctl_ok(&sess, &format!("omarchy-focus-window {foot_id}"));
+    wait_hypr_request_contains(
+        &hypr_adapter,
+        "j/activewindow",
+        &format!("\"address\":\"0x{foot_id:x}\""),
+        "adapter foot focused before focus-app script",
+    );
+    let focus_reply = run_ctx_tool(
+        &ctx,
+        &focus_script,
+        &["foot-two"],
+        None,
+        Some(HYPR_SIGNATURE),
+    );
+    assert!(
+        focus_reply.success,
+        "pinned focus-app script failed: stdout={:?} stderr={:?}",
+        bounded(&focus_reply.stdout),
+        bounded(&focus_reply.stderr)
+    );
+    let focus_status = sess.wait_status(
+        |s| s.get("wm_focus") == Some(&second_key),
+        T,
+        "pinned focus-app focuses foot-two",
+    );
+    assert_eq!(focus_status["wm_focus"], second_key);
+    wait_hypr_request_contains(
+        &hypr_adapter,
+        "j/activewindow",
+        &format!("\"address\":\"{second_addr}\""),
+        "adapter foot-two focused after focus-app script",
+    );
+    let clients_reply = run_ctx_tool(
+        &ctx,
+        &hyprctl,
+        &["clients", "-j"],
+        None,
+        Some(HYPR_SIGNATURE),
+    );
+    assert!(
+        clients_reply.success && clients_reply.stderr.is_empty(),
+        "pinned hyprctl clients -j failed: stdout={:?} stderr={:?}",
+        bounded(&clients_reply.stdout),
+        bounded(&clients_reply.stderr)
+    );
+    let clients_value =
+        pikes::core::control::parse_json(clients_reply.stdout.trim_end(), 64 * 1024)
+            .expect("parse hyprctl clients JSON");
+    let focus_entry = clients_value
+        .as_array()
+        .expect("clients array")
+        .iter()
+        .find(|entry| str_field(entry, "class") == "foot-two")
+        .expect("foot-two client entry");
+    assert_eq!(str_field(focus_entry, "address"), second_addr);
+    assert_eq!(u64_field(focus_entry, "focusHistoryID"), 0);
+
+    // 2. window-tile: omitted-window and explicit-address forms both tile.
+    ctl_ok(&sess, &format!("omarchy-toggle-float {second_id}"));
+    wait_hypr_request_contains(
+        &hypr_adapter,
+        "j/activewindow",
+        "\"floating\":true",
+        "foot-two floating before tile script",
+    );
+    let tile_reply = run_ctx_tool(&ctx, &tile_script, &[], None, Some(HYPR_SIGNATURE));
+    assert!(
+        tile_reply.success,
+        "pinned window-tile (omitted window) failed: stdout={:?} stderr={:?}",
+        bounded(&tile_reply.stdout),
+        bounded(&tile_reply.stderr)
+    );
+    sess.wait_status(tiled_two, T, "window-tile omitted restores tiled geometry");
+    wait_hypr_request_contains(
+        &hypr_adapter,
+        "j/activewindow",
+        "\"floating\":false",
+        "foot-two tiled after tile script",
+    );
+    ctl_ok(&sess, &format!("omarchy-toggle-float {second_id}"));
+    wait_hypr_request_contains(
+        &hypr_adapter,
+        "j/activewindow",
+        "\"floating\":true",
+        "foot-two floating before explicit tile script",
+    );
+    let tile_explicit_reply = run_ctx_tool(
+        &ctx,
+        &tile_script,
+        &[&second_addr],
+        None,
+        Some(HYPR_SIGNATURE),
+    );
+    assert!(
+        tile_explicit_reply.success,
+        "pinned window-tile (explicit address) failed: stdout={:?} stderr={:?}",
+        bounded(&tile_explicit_reply.stdout),
+        bounded(&tile_explicit_reply.stderr)
+    );
+    sess.wait_status(tiled_two, T, "window-tile explicit restores tiled geometry");
+    wait_hypr_request_contains(
+        &hypr_adapter,
+        "j/activewindow",
+        "\"floating\":false",
+        "foot-two tiled after explicit tile script",
+    );
+
+    // 3. window-tiled-fullscreen-toggle + worker SIGKILL recovery.
+    let gap_index = (120 * 320 + 160) * 4;
+    let pixel_at = |sess: &SessionProc, index: usize| -> Option<[u8; 4]> {
+        sess.read_output().map(|(_, pixels)| {
+            [
+                pixels[index],
+                pixels[index + 1],
+                pixels[index + 2],
+                pixels[index + 3],
+            ]
+        })
+    };
+    let tiled_pixel = pixel_at(&sess, gap_index).expect("tiled output pixel");
+    let fullscreen_reply = run_ctx_tool(&ctx, &fullscreen_script, &[], None, Some(HYPR_SIGNATURE));
+    assert!(
+        fullscreen_reply.success,
+        "pinned fullscreen toggle script failed: stdout={:?} stderr={:?}",
+        bounded(&fullscreen_reply.stdout),
+        bounded(&fullscreen_reply.stderr)
+    );
+    let fullscreen_status = sess.wait_status(
+        |s| {
+            parse_wm_layout(s)
+                .is_ok_and(|layout| layout_geom(&layout, &second_key) == Some((0, 0, 320, 240)))
+        },
+        T,
+        "fullscreen toggle script covers output",
+    );
+    let full_geom = layout_geom(
+        &parse_wm_layout(&fullscreen_status).expect("fullscreen layout"),
+        &second_key,
+    )
+    .expect("fullscreen geometry");
+    assert_eq!(full_geom, (0, 0, 320, 240));
+    wait_hypr_request_contains(
+        &hypr_adapter,
+        "j/activewindow",
+        "\"fullscreenClient\":2",
+        "fullscreenClient 2 after script",
+    );
+    let fs_state = sess.ctl("omarchy-state");
+    assert!(fs_state.lines().any(|line| {
+        line.starts_with(&format!("window_meta={second_key},")) && line.ends_with(",1")
+    }));
+    wait_until(
+        || pixel_at(&sess, gap_index).is_some_and(|pixel| pixel != tiled_pixel),
+        T,
+        "fullscreen output pixel changes",
+    )
+    .expect("fullscreen output pixel changes");
+    let pre_kill = wait_quiet(&sess, "pre worker kill fullscreen");
+    let pre_worker = sess.worker_pid();
+    let pre_epoch = sess.epoch();
+    let pre_kill_layout = parse_wm_layout(&pre_kill).expect("pre kill layout");
+    assert_eq!(layout_geom(&pre_kill_layout, &second_key), Some(full_geom));
+    sess.kill_worker(Signal::KILL);
+    let recovered = sess.wait_status(
+        |s| {
+            s.get("phase").is_some_and(|v| v == "running")
+                && s.get("restoring").is_some_and(|v| v == "0")
+                && s.get("in_flight").is_some_and(|v| v == "0")
+                && s.get("pending_callbacks").is_some_and(|v| v == "0")
+                && s.get("epoch")
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .is_some_and(|v| v > pre_epoch)
+        },
+        STEP_BOUND,
+        "worker SIGKILL recovery with fullscreen window",
+    );
+    let rec_worker: u32 = recovered["worker_pid"]
+        .parse()
+        .expect("recovery worker pid");
+    assert_ne!(rec_worker, pre_worker);
+    assert_eq!(recovered["wm_layout"], pre_kill["wm_layout"]);
+    assert_eq!(
+        layout_geom(
+            &parse_wm_layout(&recovered).expect("recovery layout"),
+            &second_key
+        ),
+        Some(full_geom)
+    );
+    let fs_state_after = sess.ctl("omarchy-state");
+    assert!(fs_state_after.lines().any(|line| {
+        line.starts_with(&format!("window_meta={second_key},")) && line.ends_with(",1")
+    }));
+    wait_hypr_request_contains(
+        &hypr_adapter,
+        "j/activewindow",
+        "\"fullscreenClient\":2",
+        "fullscreenClient 2 after worker recovery",
+    );
+    shell.assert_alive("worker recovery with fullscreen window");
+    let fullscreen_off_reply =
+        run_ctx_tool(&ctx, &fullscreen_script, &[], None, Some(HYPR_SIGNATURE));
+    assert!(
+        fullscreen_off_reply.success,
+        "pinned fullscreen toggle off script failed: stdout={:?} stderr={:?}",
+        bounded(&fullscreen_off_reply.stdout),
+        bounded(&fullscreen_off_reply.stderr)
+    );
+    sess.wait_status(
+        tiled_two,
+        T,
+        "fullscreen toggle off restores tiled geometry",
+    );
+    wait_hypr_request_contains(
+        &hypr_adapter,
+        "j/activewindow",
+        "\"fullscreenClient\":0",
+        "fullscreenClient 0 after toggle off",
+    );
+    wait_until(
+        || pixel_at(&sess, gap_index) == Some(tiled_pixel),
+        T,
+        "tiled output pixel restored",
+    )
+    .expect("tiled output pixel restored");
+
+    // 4. fullscreen_state client 1 maximizes to the work area via the shim.
+    let max_reply = run_ctx_tool(
+        &ctx,
+        &hyprctl,
+        &[
+            "dispatch",
+            "hl.dsp.window.fullscreen_state({ internal = 0, client = 1 })",
+        ],
+        None,
+        Some(HYPR_SIGNATURE),
+    );
+    assert!(
+        max_reply.success && max_reply.stderr.is_empty(),
+        "hyprctl maximized dispatch failed: stdout={:?} stderr={:?}",
+        bounded(&max_reply.stdout),
+        bounded(&max_reply.stderr)
+    );
+    assert_eq!(max_reply.stdout.trim(), "ok");
+    let max_status = sess.wait_status(
+        |s| {
+            parse_wm_layout(s)
+                .is_ok_and(|layout| layout_geom(&layout, &second_key) == Some((10, 36, 300, 194)))
+        },
+        T,
+        "maximized geometry fills work area",
+    );
+    let max_geom = layout_geom(
+        &parse_wm_layout(&max_status).expect("maximized layout"),
+        &second_key,
+    )
+    .expect("maximized geometry");
+    assert_eq!(max_geom, (10, 36, 300, 194));
+    let max_off_reply = run_ctx_tool(
+        &ctx,
+        &hyprctl,
+        &[
+            "dispatch",
+            "hl.dsp.window.fullscreen_state({ internal = 0, client = 0 })",
+        ],
+        None,
+        Some(HYPR_SIGNATURE),
+    );
+    assert!(
+        max_off_reply.success && max_off_reply.stderr.is_empty(),
+        "hyprctl fullscreen none dispatch failed: stdout={:?} stderr={:?}",
+        bounded(&max_off_reply.stdout),
+        bounded(&max_off_reply.stderr)
+    );
+    assert_eq!(max_off_reply.stdout.trim(), "ok");
+    sess.wait_status(tiled_two, T, "fullscreen none restores tiled geometry");
+    wait_hypr_request_contains(
+        &hypr_adapter,
+        "j/activewindow",
+        "\"fullscreenClient\":0",
+        "fullscreenClient 0 after none dispatch",
+    );
+
+    // 5. window-width: real save writes state but notification is blocked;
+    // real restore drives hyprctl resize and restores exact geometry.
+    wait_until(
+        || hypr_active_size_width(&hypr_adapter) == second_geom.2,
+        T,
+        "adapter active width baseline before width script",
+    )
+    .expect("adapter active width baseline");
+    let width_before = second_geom.2;
+    let width_state_file = ctx
+        .home
+        .join(".local/state/omarchy/windows/workspace-1-foot-two.width");
+    let _ = fs::remove_file(&width_state_file);
+    let width_save_reply = run_ctx_tool(&ctx, &width_script, &["save"], None, Some(HYPR_SIGNATURE));
+    assert!(
+        binary_in_path("notify-send").is_none(),
+        "pinned lab image unexpectedly provides notify-send"
+    );
+    assert!(
+        !width_save_reply.success,
+        "window-width save must fail only at unavailable notification: stdout={:?} stderr={:?}",
+        bounded(&width_save_reply.stdout),
+        bounded(&width_save_reply.stderr)
+    );
+    let saved_width = fs::read_to_string(&width_state_file)
+        .expect("window-width save writes width state before notification");
+    assert_eq!(saved_width.trim(), width_before.to_string());
+    let resize_reply = ctl_ok(&sess, &format!("omarchy-resize-window {second_id} -40 0"));
+    assert_eq!(
+        resize_reply.trim_end(),
+        format!("ok wm-resize-window {second_id} -40 0")
+    );
+    wait_until(
+        || hypr_active_size_width(&hypr_adapter) != width_before,
+        T,
+        "adapter active width changes before restore",
+    )
+    .expect("adapter active width changes before restore");
+    let width_restore_reply = run_ctx_tool(
+        &ctx,
+        &width_script,
+        &["restore"],
+        None,
+        Some(HYPR_SIGNATURE),
+    );
+    assert!(
+        width_restore_reply.success,
+        "pinned window-width restore failed: stdout={:?} stderr={:?}",
+        bounded(&width_restore_reply.stdout),
+        bounded(&width_restore_reply.stderr)
+    );
+    wait_until(
+        || hypr_active_size_width(&hypr_adapter) == width_before,
+        T,
+        "window-width restore adapter width",
+    )
+    .expect("window-width restore adapter width");
+    sess.wait_status(tiled_two, T, "window-width restore exact tiled geometry");
+    lines_static.push(
+        "scenario=window_width_notification result=BLOCKED reason=no session/user D-Bus and notify-send absent from pinned lab image; stock omarchy-hyprland-window-width save calls unguarded omarchy-notification-send (line 88) which fails with 'Failed to connect to user scope bus via local transport: No such file or directory' after writing the width state file; window-tile hint notification also unavailable; geometry dispatch restore separately proven in pinned_window_scripts claim=pikes_only"
+            .to_string(),
+    );
+    assert!(
+        lua.alive(),
+        "Lua adapter exited during pinned window scripts"
+    );
+    assert!(
+        hypr_adapter.alive(),
+        "Hyprland adapter exited during pinned window scripts"
+    );
+    shell.assert_alive("pinned window scripts");
+    lines.push(format!(
+        "scenario=pinned_window_scripts result=PASS claim=pikes_only scripts=focus-app,window-tile,window-tiled-fullscreen-toggle,window-width shim=private_path_hyprctl focus_target=foot-two focusHistoryID=0 tile_no_window=true tile_explicit_address=true fullscreen_geometry={},{},{}x{} worker_kill_preserved=true worker_pid_changed=true maximized_geometry={},{},{}x{} width_saved={} width_restored={} width_save_ok=false width_restore_ok=true notification=BLOCKED focus_io={} tile_no_window_io={} tile_explicit_io={} fullscreen_on_io={} fullscreen_off_io={} maximized_dispatch_io={} none_dispatch_io={} width_save_io={} width_restore_io={} ms={}",
+        full_geom.0,
+        full_geom.1,
+        full_geom.2,
+        full_geom.3,
+        max_geom.0,
+        max_geom.1,
+        max_geom.2,
+        max_geom.3,
+        width_before,
+        width_before,
+        script_io(&focus_reply),
+        script_io(&tile_reply),
+        script_io(&tile_explicit_reply),
+        script_io(&fullscreen_reply),
+        script_io(&fullscreen_off_reply),
+        script_io(&max_reply),
+        script_io(&max_off_reply),
+        script_io(&width_save_reply),
+        script_io(&width_restore_reply),
+        t_scripts.elapsed().as_millis()
+    ));
+    foot_two.terminate();
+    wait_until(
+        || find_window(&sess, "foot-two").is_none(),
+        T,
+        "second script foot retired",
+    )
+    .expect("second script foot retired");
+    wait_quiet(&sess, "after pinned window scripts");
+
     // --- D6: Lua adapter real reload + last-known-good ---
     let t_reload = Instant::now();
     let config_backup = fs::read(&lua_fx.config).expect("read pinned config copy");
@@ -5797,9 +6284,9 @@ fn omarchy_working_day_court_summary() {
         summary.push('\n');
     }
     write_text_artifact(&summary);
-    assert_eq!(pass, 19, "expected 19 PASS scenarios, got {pass}");
+    assert_eq!(pass, 20, "expected 20 PASS scenarios, got {pass}");
     assert!(skip >= 3, "expected honest SKIP lines");
-    assert!(blocked >= 4, "expected honest BLOCKED lines");
+    assert!(blocked >= 5, "expected honest BLOCKED lines");
     assert!(
         started.elapsed() < Duration::from_secs(900),
         "working-day court exceeded bounded duration: {:?}",

@@ -477,9 +477,145 @@ fn omarchy_window_commands_drive_wm_and_reject_invalid_input() {
         "window a leaves fullscreen",
     );
 
+    // Explicit fullscreen-state command (none/maximized/fullscreen) and resize.
+    ctl_ok(&sess, &format!("omarchy-focus-window {}", win_b.id));
+    wait_layout(
+        &sess,
+        |entries| {
+            entries
+                .iter()
+                .any(|entry| entry.key() == key_b && entry.focused)
+        },
+        "focus b before set-fullscreen",
+    );
+    let response = ctl_ok(
+        &sess,
+        &format!("omarchy-set-fullscreen {} fullscreen", win_b.id),
+    );
+    assert_eq!(
+        response.trim_end(),
+        format!("ok wm-set-fullscreen {} fullscreen", win_b.id)
+    );
+    wait_state(
+        &sess,
+        |state| {
+            parse_state_windows(state)
+                .iter()
+                .any(|window| window.key == key_b && window.fullscreen)
+        },
+        "window b set fullscreen",
+    );
+    wait_layout(
+        &sess,
+        |entries| {
+            entries.iter().any(|entry| {
+                entry.key() == key_b
+                    && entry.visible
+                    && entry.x == 0
+                    && entry.y == 0
+                    && entry.tile_w == 320
+                    && entry.tile_h == 240
+            })
+        },
+        "set-fullscreen b covers output",
+    );
+    let response = ctl_ok(
+        &sess,
+        &format!("omarchy-set-fullscreen {} maximized", win_b.id),
+    );
+    assert_eq!(
+        response.trim_end(),
+        format!("ok wm-set-fullscreen {} maximized", win_b.id)
+    );
+    wait_state(
+        &sess,
+        |state| {
+            parse_state_windows(state)
+                .iter()
+                .any(|window| window.key == key_b && window.fullscreen)
+        },
+        "window b set maximized flag",
+    );
+    let response = ctl_ok(&sess, &format!("omarchy-set-fullscreen {} none", win_b.id));
+    assert_eq!(
+        response.trim_end(),
+        format!("ok wm-set-fullscreen {} none", win_b.id)
+    );
+    wait_state(
+        &sess,
+        |state| {
+            parse_state_windows(state)
+                .iter()
+                .any(|window| window.key == key_b && !window.fullscreen)
+        },
+        "window b fullscreen none",
+    );
+    let layout_before = wait_layout(
+        &sess,
+        |entries| {
+            entries
+                .iter()
+                .filter(|entry| entry.visible)
+                .all(|entry| entry.tile_w == 160 && entry.tile_h == 240)
+                && entries.iter().filter(|entry| entry.visible).count() == 2
+        },
+        "two tiled columns before resize",
+    );
+    let left_key = layout_before
+        .iter()
+        .filter(|entry| entry.visible)
+        .min_by_key(|entry| entry.x)
+        .expect("left tile")
+        .key();
+    let right_key = layout_before
+        .iter()
+        .filter(|entry| entry.visible)
+        .max_by_key(|entry| entry.x)
+        .expect("right tile")
+        .key();
+    assert_ne!(left_key, right_key);
+    let response = ctl_ok(&sess, &format!("omarchy-resize-window {} -80 0", win_b.id));
+    assert_eq!(
+        response.trim_end(),
+        format!("ok wm-resize-window {} -80 0", win_b.id)
+    );
+    wait_layout(
+        &sess,
+        |entries| {
+            entries.iter().any(|entry| {
+                entry.key() == left_key
+                    && entry.visible
+                    && entry.tile_w == 80
+                    && entry.tile_h == 240
+            }) && entries.iter().any(|entry| {
+                entry.key() == right_key
+                    && entry.visible
+                    && entry.tile_w == 240
+                    && entry.tile_h == 240
+            })
+        },
+        "resize window b grows focused column",
+    );
+    let response = ctl_ok(&sess, &format!("omarchy-resize-window {} 80 0", win_b.id));
+    assert_eq!(
+        response.trim_end(),
+        format!("ok wm-resize-window {} 80 0", win_b.id)
+    );
+    wait_layout(
+        &sess,
+        |entries| {
+            entries
+                .iter()
+                .filter(|entry| entry.visible)
+                .all(|entry| entry.tile_w == 160 && entry.tile_h == 240)
+        },
+        "resize window b restores tiled columns",
+    );
+
     // Malformed, out-of-range and unknown-target commands fail without mutation.
     let baseline_state = sess.ctl("omarchy-state");
     let baseline_status = sess.status();
+    let non_focused_resize = format!("omarchy-resize-window {} 10 0", win_a.id);
     for (command, expected) in [
         (
             "omarchy-focus-window",
@@ -540,6 +676,57 @@ fn omarchy_window_commands_drive_wm_and_reject_invalid_input() {
             "err usage: omarchy-toggle-fullscreen WINDOW_ID",
         ),
         ("omarchy-toggle-fullscreen 999999", "err unknown window"),
+        (
+            "omarchy-set-fullscreen",
+            "err usage: omarchy-set-fullscreen WINDOW_ID none|maximized|fullscreen",
+        ),
+        (
+            "omarchy-set-fullscreen 1",
+            "err usage: omarchy-set-fullscreen WINDOW_ID none|maximized|fullscreen",
+        ),
+        (
+            "omarchy-set-fullscreen 1 fullscreen extra",
+            "err usage: omarchy-set-fullscreen WINDOW_ID none|maximized|fullscreen",
+        ),
+        (
+            "omarchy-set-fullscreen abc fullscreen",
+            "err invalid window id",
+        ),
+        (
+            "omarchy-set-fullscreen 1 sideways",
+            "err invalid fullscreen mode",
+        ),
+        (
+            "omarchy-set-fullscreen 999999 fullscreen",
+            "err unknown window",
+        ),
+        (
+            "omarchy-resize-window",
+            "err usage: omarchy-resize-window WINDOW_ID DX DY",
+        ),
+        (
+            "omarchy-resize-window 1 -80",
+            "err usage: omarchy-resize-window WINDOW_ID DX DY",
+        ),
+        (
+            "omarchy-resize-window 1 -80 0 extra",
+            "err usage: omarchy-resize-window WINDOW_ID DX DY",
+        ),
+        ("omarchy-resize-window abc -80 0", "err invalid window id"),
+        ("omarchy-resize-window 1 abc 0", "err invalid resize delta"),
+        ("omarchy-resize-window 1 10 abc", "err invalid resize delta"),
+        ("omarchy-resize-window 1 0 0", "err invalid resize delta"),
+        ("omarchy-resize-window 1 1025 0", "err invalid resize delta"),
+        (
+            "omarchy-resize-window 1 0 -1025",
+            "err invalid resize delta",
+        ),
+        (
+            "omarchy-resize-window 1 2147483648 0",
+            "err invalid resize delta",
+        ),
+        ("omarchy-resize-window 999999 10 0", "err unknown window"),
+        (non_focused_resize.as_str(), "err window not focused"),
     ] {
         let response = sess.ctl(command);
         assert_eq!(response.trim_end(), expected, "ctl {command:?}");
@@ -589,6 +776,8 @@ fn omarchy_window_commands_fail_closed_without_wm() {
         "omarchy-close-window 1",
         "omarchy-toggle-float 1",
         "omarchy-toggle-fullscreen 1",
+        "omarchy-set-fullscreen 1 fullscreen",
+        "omarchy-resize-window 1 -80 0",
     ] {
         let response = sess.ctl(command);
         assert_eq!(response.trim_end(), "err wm disabled", "ctl {command:?}");
@@ -640,6 +829,8 @@ fn omarchy_window_commands_reject_while_locked() {
         format!("omarchy-close-window {id}"),
         format!("omarchy-toggle-float {id}"),
         format!("omarchy-toggle-fullscreen {id}"),
+        format!("omarchy-set-fullscreen {id} fullscreen"),
+        format!("omarchy-resize-window {id} -80 0"),
     ] {
         let response = sess.ctl(&command);
         assert_eq!(response.trim_end(), "err locked", "ctl {command:?}");

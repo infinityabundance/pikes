@@ -650,6 +650,11 @@ pub enum WmCommand {
         x: i32,
         y: i32,
     },
+    ResizeWindow {
+        window: SurfaceKey,
+        x: i32,
+        y: i32,
+    },
 }
 
 /// Outcome of applying one shared native command to pure WM state.
@@ -2132,12 +2137,29 @@ impl Wm {
     /// split ratio to `0.1..=1.9`. Lone, floating, fullscreen/maximized and
     /// inactive-axis windows are unchanged.
     fn resize_focused_in(&mut self, dx: i32, dy: i32, area: TileRect) -> bool {
-        if (dx == 0 && dy == 0) || dx.abs() > MAX_RESIZE_PIXELS || dy.abs() > MAX_RESIZE_PIXELS {
-            return false;
-        }
         let Some(surface) = self.focused() else {
             return false;
         };
+        self.resize_target_in(surface, dx, dy, area)
+    }
+
+    /// Explicit-target relative resize: only the focused tiled window is
+    /// resized (matching the bounded dispatch surface); non-focused targets
+    /// and floating/fullscreen windows are unchanged.
+    fn resize_window_in(&mut self, surface: SurfaceKey, dx: i32, dy: i32, area: TileRect) -> bool {
+        if self.focused() != Some(surface) {
+            return false;
+        }
+        self.resize_target_in(surface, dx, dy, area)
+    }
+
+    fn resize_target_in(&mut self, surface: SurfaceKey, dx: i32, dy: i32, area: TileRect) -> bool {
+        if (dx == 0 && dy == 0)
+            || dx.unsigned_abs() > MAX_RESIZE_PIXELS as u32
+            || dy.unsigned_abs() > MAX_RESIZE_PIXELS as u32
+        {
+            return false;
+        }
         let Some(meta) = self.windows.get(&surface).copied() else {
             return false;
         };
@@ -2452,6 +2474,9 @@ impl Wm {
             }
             WmCommand::ToggleSplit => outcome(self.toggle_split_in()),
             WmCommand::Resize { x, y } => outcome(self.resize_focused_in(x, y, area)),
+            WmCommand::ResizeWindow { window, x, y } => {
+                outcome(self.resize_window_in(window, x, y, area))
+            }
         };
         if !matches!(result, CommandOutcome::Close(_))
             && self.enforce_focus_visibility(output, area)
@@ -4513,6 +4538,87 @@ mod tests {
             special_wm.layout_in_output(WORKSPACE_COUNT, output, output),
             resized_special
         );
+    }
+
+    #[test]
+    fn explicit_resize_window_targets_only_focused_tiled_window() {
+        let output = TileRect::new(0, 0, 320, 240);
+        let mut wm = Wm::new();
+        assert!(wm.map_window_in(key(1), output, output));
+        assert!(wm.map_window_in(key(2), output, output));
+        assert_eq!(wm.focused(), Some(key(2)));
+        assert_eq!(
+            wm.layout_in_output(0, output, output),
+            vec![
+                (key(1), TileRect::new(0, 0, 160, 240)),
+                (key(2), TileRect::new(160, 0, 160, 240)),
+            ]
+        );
+        let baseline = wm.clone();
+        assert!(!wm
+            .apply_command_in(
+                WmCommand::ResizeWindow {
+                    window: key(1),
+                    x: -80,
+                    y: 0,
+                },
+                output,
+                output,
+            )
+            .changed());
+        assert!(wm.layout_equal(&baseline));
+        assert!(!wm
+            .apply_command_in(
+                WmCommand::ResizeWindow {
+                    window: key(2),
+                    x: 0,
+                    y: 0,
+                },
+                output,
+                output,
+            )
+            .changed());
+        assert!(!wm
+            .apply_command_in(
+                WmCommand::ResizeWindow {
+                    window: key(2),
+                    x: 1025,
+                    y: 0,
+                },
+                output,
+                output,
+            )
+            .changed());
+        assert!(wm
+            .apply_command_in(
+                WmCommand::ResizeWindow {
+                    window: key(2),
+                    x: -80,
+                    y: 0,
+                },
+                output,
+                output,
+            )
+            .changed());
+        assert_eq!(
+            wm.layout_in_output(0, output, output),
+            vec![
+                (key(1), TileRect::new(0, 0, 80, 240)),
+                (key(2), TileRect::new(80, 0, 240, 240)),
+            ]
+        );
+        assert_eq!(wm.focused(), Some(key(2)));
+        assert!(!wm
+            .apply_command_in(
+                WmCommand::ResizeWindow {
+                    window: key(999),
+                    x: 10,
+                    y: 0
+                },
+                output,
+                output
+            )
+            .changed());
     }
 
     #[test]

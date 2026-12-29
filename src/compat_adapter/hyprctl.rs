@@ -391,6 +391,16 @@ mod tests {
                 "hl.dsp.focus({ workspace = \"2\" })".to_string()
             ))
         );
+        for expression in [
+            "hl.dsp.window.fullscreen_state({ internal = 0, client = 2 })",
+            "hl.dsp.window.resize({ window = \"address:0x1a\", x = -40, y = 0, relative = true })",
+            "hl.dsp.window.float({ action = \"off\" })",
+        ] {
+            assert_eq!(
+                parse_args(&args(&["dispatch", expression])),
+                Ok(Command::Dispatch(expression.to_string()))
+            );
+        }
         assert_eq!(parse_args(&args(&["-j", "devices"])), Ok(Command::Devices));
         assert_eq!(
             parse_args(&args(&["-j", "activewindow"])),
@@ -497,6 +507,7 @@ mod tests {
             vec!["dispatch", "hl.dsp.focus({ workspace = \"2\" })", "extra"],
             vec!["-j", "-j", "monitors"],
             vec!["-i", "other", "-j", "monitors"],
+            vec!["--instance", "0", "-j", "monitors"],
             vec!["--help"],
         ] {
             assert!(

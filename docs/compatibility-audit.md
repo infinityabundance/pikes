@@ -1323,3 +1323,48 @@ values must be `verified:<outcome>[:<mechanism>]` in the differential gate.
   `hyprctl dispatch o.universal_paste`, `jis.lua` KP_Add/asciicircum, real
   IME/Fcitx, plugin ABI and XWayland. See `docs/decisions.md` D193,
   `docs/evidence.md` D193 and `docs/contracts.md` §94.
+- **D194 follow-up — pinned Omarchy window-script dispatch closure:**
+  verified pinned consumers `bin/omarchy-hyprland-focus-app:21-34`,
+  `bin/omarchy-hyprland-window-tile:8-12`,
+  `bin/omarchy-hyprland-window-tiled-fullscreen-toggle:7-15` and
+  `bin/omarchy-hyprland-window-width:16-18,53-70` (pinned Omarchy
+  `470ba00c2fc246eaa5903863d9a81c48225687e1`). The external Hyprland adapter
+  closes the focused-window omission (snapshot `focus_key` join, reject with
+  no focused window), checked signed integer field parsing,
+  `hl.dsp.window.fullscreen_state({ internal = 0, client = 0|1|2[, window] })`
+  plus legacy closed `fullscreenstate 0 0|1|2` mapping to authority
+  `omarchy-set-fullscreen <id> none|maximized|fullscreen`, and
+  `hl.dsp.window.resize({ x, y, relative = true[, window] })` bounded to
+  non-zero ±1024 deltas and focused-target equality mapping to
+  `omarchy-resize-window <id> dx dy`. Authority commands reject no-WM,
+  locked, invalid id/mode/delta, unknown window and non-focused resize
+  before mutating; `WmCommand::ResizeWindow` reuses the D185 split-ratio
+  reducer and `SetFullscreenMode` is unchanged. `hyprctl.rs` production parser
+  is unchanged (one bounded quoted expression argument; `-i`/`--instance`
+  and unquoted multiword legacy argv still rejected). No window-rule/tag/pin
+  state or diagnose schema change was added. Real unmodified scripts execute
+  end-to-end in `working-day-court` (`pinned_window_scripts` PASS: focus-app
+  moves focus to `foot-two` with `focusHistoryID=0`; window-tile omitted and
+  explicit forms restore exact tiled geometry; fullscreen toggle enters
+  `0,0,320x240`/`fullscreenClient=2`, survives presentation-worker SIGKILL
+  recovery with layout/state preserved, and restores tiled geometry/pixels;
+  `fullscreen_state` client 1 maximizes to `10,36,300x194`; window-width save
+  writes the `141` state file then fails only at unavailable
+  notification/D-Bus, while real restore exits 0 and restores exact
+  width/geometry `141`). Notification effect is an explicit BLOCKED
+  `window_width_notification` line. Fresh runs: `usability-court-1798570353`/
+  `-1798570364`, `working-day-court-1798570375`/`-1798570394` (20/3/6/0 across
+  29 scenarios), `lua-adapter-court-1798570411`, `omarchy-court-1798570419`
+  9/0, `lock-court-1798570520` 4/0, `wm-court-1798570524` 2/0,
+  `capture-court-1798570527` 1/0, full `test-1798570531` 629/0/50,
+  `budget-1798570616` PASS (authority 43,848/44,200; adapter 5,733/5,750;
+  deployment 55,992/56,300; Hyprland stripped 539,856/550,000 B with
+  documented measured ceiling revision) and `footprint-1798570631`
+  `budget_verdict=yes`, all oom_kill=0. Deferred/non-claims remain: no
+  window-rule/tag/pin, no legacy `resizeactive` or unquoted multiword
+  hyprctl dispatch, no absolute/floating/fullscreen/maximized or non-focused
+  resize, no notification effect, `fullscreenClient` JSON boolean-derived
+  (`2` for any non-None mode; maximized verified by authority geometry), and
+  no differential Hyprland/physical/full-certification claim. See
+  `docs/decisions.md` D194, `docs/evidence.md` D194 and `docs/contracts.md`
+  §95.

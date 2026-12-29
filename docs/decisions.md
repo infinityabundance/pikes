@@ -14317,3 +14317,186 @@ integration or model is implemented.
   loses the last-known-good runtime; callback errors/titles/text leak into
   logs; looping callbacks block authority input or escape the bounded
   timeout; or any deferred item is claimed without tests.
+
+## D194 — Pinned Omarchy window-script dispatch closure (fullscreen_state and relative resize)
+
+- **Pinned consumer evidence (verified in `/usr/share/omarchy` at
+  `470ba00c2fc246eaa5903863d9a81c48225687e1`).**
+  `bin/omarchy-hyprland-focus-app:21-34` queries `hyprctl clients -j`
+  (`class`/`initialClass`/`initialTitle`/`focusHistoryID`), sorts by
+  `focusHistoryID`, takes `class` before the agent `initialClass` fallback and
+  dispatches `hl.dsp.focus({ window = "address:$address" })` (legacy
+  `focuswindow` fallback only if the primary fails).
+  `bin/omarchy-hyprland-window-tile:8-12` dispatches explicit
+  `hl.dsp.window.float({ action = "off", window = "address:$1" })` or, with no
+  argument (titlebar tile button), `hl.dsp.window.float({ action = "off" })`
+  with no `window` field; lines 16-20 gate a one-time hint notification on
+  `omarchy-notification-send`. `bin/omarchy-hyprland-window-tiled-fullscreen-toggle:7-15`
+  reads `hyprctl activewindow -j` `.fullscreenClient` then dispatches
+  `hl.dsp.window.fullscreen_state({ internal = 0, client = 0|2 })` (no
+  `window` field) with unquoted legacy
+  `hyprctl dispatch fullscreenstate 0 0|2` fallback.
+  `bin/omarchy-hyprland-window-width:16-18,53-70` reads
+  `activewindow -j`/`clients -j` `.size[0]`, and its `hypr_dispatch` sends
+  `hl.dsp.window.resize({ window = "address:$window", x = $delta, y = 0,
+  relative = true })` with legacy `resizeactive $delta 0 $window` fallback;
+  `save_width:81-90` writes the width state file then calls unguarded
+  `notify_saved_width` (line 88), and `restore_width:107-110` notifies only
+  when the state file is missing.
+- **Closed adapter dispatch additions (`src/compat_adapter/hypr_ipc.rs`).**
+  `DispatchAction` adds `SetFullscreen { window, mode: "none"|"maximized"|"fullscreen" }`
+  and `ResizeWindow { window, x, y }`; `authority_line` emits exactly
+  `omarchy-set-fullscreen <window_id> <mode>` and
+  `omarchy-resize-window <window_id> <dx> <dy>`. `FieldValue` gains a checked
+  signed `Int(i32)` parsed from optional `-` plus ASCII digits (overflow or
+  malformed numbers reject). Omitted `window` resolves to the snapshot focused
+  window's id via the existing `focus_window_id` (`focus_key` join) and is
+  rejected when no focused window exists; this applies to the closed
+  `hl.dsp.window.float`/`fullscreen`/`fullscreen_state`/`resize` forms. Closed
+  accepted surfaces are:
+  - `hl.dsp.window.float({ action = "toggle"|"on"|"off"[, window] })`
+    (`window` optional focused, explicit address still allowed; `on`/`off`
+    remain idempotent no-ops matching snapshot state);
+  - `hl.dsp.window.fullscreen({ mode = "fullscreen"[, window] })` preserves
+    the existing toggle mapping;
+  - `hl.dsp.window.fullscreen_state({ internal = 0, client = 0|1|2[, window] })`
+    and the closed legacy expression `fullscreenstate 0 0|1|2` (focused only)
+    map `client` 0/1/2 to `FullscreenMode::None`/`Maximized`/`Fullscreen`;
+    `internal` must be integer `0`, client integer range is enforced, and
+    `window` is optional (explicit tracked address or focused);
+  - `hl.dsp.window.resize({ x = <int>, y = <int>, relative = true[, window] })`
+    accepts only `relative = true` with nonzero bounded deltas `|dx|,|dy| <=
+    1024`, resolves/validates the target, and requires the target to equal the
+    snapshot focused window id (non-focused explicit targets are refused with
+    a bounded `unsupported request`). Absolute/float/relative=false/zero/
+    overflow/missing-field/extra-field forms are rejected; legacy unprefixed
+    `resizeactive` is rejected (pinned primary `hl.dsp` path succeeds).
+  Existing expressions remain unchanged, including `set_prop`, `move`,
+  `close`, directional/monitor/workspace focus, special workspaces and
+  `alter_zorder`/`pin`/`tag`/`center`/`layout`/`global`/`exec_cmd` rejection.
+  No arbitrary eval/Lua/shell is added.
+- **`hyprctl` shim (`src/compat_adapter/hyprctl.rs`).** Production parser is
+  unchanged: `dispatch` forwards exactly one bounded printable expression
+  argument to the adapter socket, so all pinned primary quoted expressions
+  work end-to-end (`hl.dsp.window.resize({...})`,
+  `hl.dsp.window.fullscreen_state({...})`, `hl.dsp.window.float({ action =
+  "off" })`). `-i`/`--instance`, `-j dispatch`, extra arguments and
+  unsupported commands still fail closed; the legacy unquoted multiword
+  fallback (`hyprctl dispatch fullscreenstate 0 2`, `resizeactive ...`) still
+  exits nonzero at argv parsing and is not used because the `hl.dsp` path
+  succeeds. Unit tests verify quoting/flag handling and `--instance`
+  rejection; `hyprctl` still never logs raw expressions/titles/addresses.
+- **Closed authority commands (`src/session/control.rs`).**
+  `omarchy-set-fullscreen WINDOW_ID none|maximized|fullscreen` validates
+  usage/id/mode, `wm_control_ready()` (rejects `--wm` disabled and locked),
+  resolves the tracked window id and dispatches existing
+  `WmCommand::SetFullscreenMode { window: Some(key), mode }` (explicit
+  tracked windows allowed like the existing toggle-fullscreen command); it
+  replies `ok wm-set-fullscreen <id> <mode>`. `omarchy-resize-window
+  WINDOW_ID DX DY` validates usage/id/i32 checked deltas, rejects zero or
+  `|delta| > MAX_RESIZE_PIXELS (1024)`, `wm_control_ready()`, unknown window,
+  and any target not equal to `wm.focused()` (`err window not focused`),
+  then dispatches `WmCommand::ResizeWindow { window: key, x: dx, y: dy }` and
+  replies `ok wm-resize-window <id> <dx> <dy>`. All failures preserve existing
+  bounded `err ...` human/JSON control semantics and mutate nothing.
+- **Pure WM reducer (`src/core/wm.rs`).** Adds
+  `WmCommand::ResizeWindow { window, x, y }` with focused-target-only
+  `resize_window_in` delegating to the shared D185 `resize_target_in`
+  (deepest matching dwindle split ratio, fixed-point 0.1..=1.9, ±1024 bounds,
+  unsigned absolute delta check, in-place deterministic layout/cache
+  invalidation, no gaps/overlaps, floating/fullscreen/maximized/lone windows
+  unchanged). Existing keyboard `WmCommand::Resize { x, y }` still targets
+  focused. Fullscreen state reuses existing `Wm::set_fullscreen_mode` and
+  `SetFullscreenMode`; mode/focus/visibility takeover, layout intent, special
+  workspaces, lock isolation and worker-epoch recovery semantics are
+  unchanged. `src/session/mod.rs` raw lines stay 6,717/6,830.
+- **Real pinned-script proof (`tests/working_day_court.rs` D5b).** A real
+  second `foot 1.29.0` with app-id `foot-two` runs on the real unmodified
+  pinned Quickshell shell session with private `hyprctl` symlink to
+  `pikes-compat-hypr`, pinned Omarchy `bin/` on PATH and isolated HOME/XDG
+  dirs. Actual unmodified scripts execute and are independently verified:
+  `omarchy-hyprland-focus-app foot-two` changes focus from `foot` to
+  `foot-two` (authority `wm_focus`, adapter `j/activewindow`, `clients -j`
+  `focusHistoryID=0`, exit 0, empty output);
+  `omarchy-hyprland-window-tile` with no address and with explicit address
+  both untile the focused floating window back to the exact baseline tiled
+  geometry (exit 0; stderr only the unavailable notification bus attempt);
+  `omarchy-hyprland-window-tiled-fullscreen-toggle` enters fullscreen
+  `0,0,320x240` / `fullscreenClient=2`, a worker `SIGKILL` replacement
+  preserves the fullscreen geometry/state and adapter reads, and the second
+  script run restores the exact tiled geometry/`fullscreenClient=0` and the
+  gap pixel oracle; a `hyprctl dispatch` of `fullscreen_state` client 1
+  produces maximized `10,36,300x194` (work area from pinned gaps 10/border 2)
+  and client 0 restores; `omarchy-hyprland-window-width save` writes the width
+  state file (`141`) then exits nonzero solely because
+  `omarchy-notification-send` cannot reach a user D-Bus/notify-send in the
+  bounded lab (recorded as BLOCKED `window_width_notification`, not claimed
+  as full script success), while real `omarchy-hyprland-window-width restore`
+  exits 0, drives real `hyprctl dispatch hl.dsp.window.resize(...)` calls and
+  restores exact geometry/width `141`.
+- **Tests and lock/recovery.** Added `hypr_ipc` unit tests for focused
+  omission, integer parsing/overflow/bounds, fullscreen_state modes/legacy
+  form/rejections and resize relative/absolute/target/bounds/rejections;
+  `tests/hypr_ipc_adapter.rs` adds end-to-end fullscreen_state/legacy/
+  resize/focused-default/rejection/geometry coverage and extends the locked
+  dispatch refusal matrix (float omitted, fullscreen_state, resize, legacy);
+  `tests/omarchy_commands.rs` covers valid state/layout geometry/resize and
+  invalid id/mode/delta/non-focused/unknown/no-WM/locked refusal for both new
+  commands; `src/core/wm.rs` adds focused-target-only `ResizeWindow` bounds/
+  geometry tests; `lua_adapter_court`, `usability_court`, `lock_court`,
+  `wm_court` and `capture_court` remain green.
+- **Budget (measured, deliberate one-ceiling revision).**
+  `budget-1798570616` PASS / `footprint-1798570631` `budget_verdict=yes`:
+  authority **43,848/44,200 SLOC** in 49 files (+93; core/wm 2,146,
+  session/mod raw 6,717/6,830 unchanged); adapter Rust **5,733/5,750** (+125;
+  `hypr_ipc.rs` 1,046, `hyprctl.rs` 303 unchanged; Lua shim **1,129/1,160**
+  untouched); client presentation **3,164/3,300**; renderer **1,979/1,980**;
+  nested presenter **1,268/1,300**; deployment **55,992/56,300 SLOC** (+218 =
+  43,848+1,979+1,268+5,733+3,164); authority unstripped **36,677,512/
+  37,300,000 B**, stripped **4,280,432/4,300,000 B**; deployment stripped
+  **5,589,568/5,700,000 B**; Lua adapter 3,108,784/769,280/1,048,576 B
+  unchanged; Hyprland adapter unstripped **2,001,568/2,050,000 B** and
+  stripped **539,856 B** -> deliberate measured ceiling revision
+  `536,000 -> 550,000 B` (10,144 B / ~1.9% headroom) in `lab/budgets.env`
+  with rationale (required closed variants/integer parsing/line emission; no
+  boundary moved or code excluded/minified); deps 64/70/125; ready RSS
+  4,804/6,144 KiB (budget) and 4,908/6,144 KiB (footprint); idle CPU 0 ns/0
+  ctx; diagnose schema unchanged (`field_count=76`).
+- **Fresh bounded-lab validation (sequential, 16 GiB).** `doctor-1798569857`
+  PASS (`memory.max=17179869184`, swap 0); `fmt-fix-1798570343`/
+  `fmt-1798570641`/`clippy-1798570646` PASS; focused
+  `shell-1798570350` (hypr_ipc bin 20/0, core explicit resize 1/0,
+  hypr_ipc_adapter 5/0, omarchy_commands 4/0); `usability-court-1798570353`/
+  `-1798570364` PASS (peaks 387,411,968 / 345,784,320 B);
+  `working-day-court-1798570375` PASS 20/3/6/0 across 29 scenarios
+  elapsed_ms=15948 peak 390,152,192 B and `-1798570394` PASS 20/3/6/0
+  elapsed_ms=15661 peak 349,245,440 B; `lua-adapter-court-1798570411` PASS
+  (213/67/95/51 skipped 39); `omarchy-court-1798570419` PASS 9/0 (96.98 s,
+  peak 383,610,880 B); `lock-court-1798570520` PASS 4/0; `wm-court-1798570524`
+  PASS 2/0; `capture-court-1798570527` PASS 1/0; full `test-1798570531`
+  **629 passed / 0 failed / 50 ignored** (peak 2,535,071,744 B, oom_kill=0);
+  `budget-1798570616` PASS (peak 432,865,280 B, oom_kill=0; perf/idle/
+  interference gates PASS, `split_cpu_budget_5pct=PASS` this run);
+  `footprint-1798570631` `budget_verdict=yes` (peak 86,626,304 B, oom_kill=0).
+  All container `oom_kill=0`, `memory.swap.max=0`.
+- **Explicit non-claims / remaining open.** No window-rule/tag/pin state is
+  added; `window-tile`/`window-width` notification effects are BLOCKED
+  (no user D-Bus/notify-send: `window_width_notification` line; tile's hint
+  `if` fails harmlessly while the tile dispatch still succeeds); legacy
+  unquoted multiword `hyprctl dispatch` forms (`fullscreenstate 0 2`,
+  `resizeactive ...`) remain rejected by the shim and `resizeactive` is not
+  accepted; absolute/floating/fullscreen/maximized resize and non-focused
+  resize remain rejected; `fullscreenClient` JSON continues to report `2`
+  for any non-None fullscreen state because the authority snapshot carries a
+  boolean fullscreen flag (maximized is verified by authority mode/geometry,
+  not distinguished in that JSON flag); no diagnose schema change; no
+  differential Hyprland parity, physical GPU/DRM/seat/login, browser,
+  portal/D-Bus, screenshot or full stock Omarchy certification is claimed.
+- **Reverse if:** pinned `focus-app`/`window-tile`/
+  `window-tiled-fullscreen-toggle`/`window-width` geometry dispatch stops
+  executing through the private shim, omitted-window resolution picks a
+  non-focused/no window or accepts non-focused resize, `fullscreen_state`
+  mis-maps 0/1/2 or accepts internal != 0, resize exceeds ±1024/zero/absolute/
+  unknown targets, new commands mutate state/no-WM/locked, worker SIGKILL
+  loses fullscreen/geometry, notification failure is claimed as success, or
+  any deferred item is claimed without tests.

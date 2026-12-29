@@ -14124,3 +14124,133 @@ no host devices, no Python). Artifacts are fresh under `lab/artifacts/`.
   layer target path exists but is NOT RUN with a real layer client and is
   contract-only); physical GPU/DRM/seat/login; drop-in Hyprland differential
   parity. No diagnose schema change (`field_count=76`).
+
+## D194 — Pinned Omarchy window-script dispatch closure
+
+- **Pinned consumer source (verified read-only inside the lab at
+  `/usr/share/omarchy`, commit
+  `470ba00c2fc246eaa5903863d9a81c48225687e1`).**
+  `bin/omarchy-hyprland-focus-app:21-34` (`clients -j` selecting
+  `class`/`initialClass`/`initialTitle`/`focusHistoryID`, dispatch
+  `hl.dsp.focus({ window = "address:$address" })`);
+  `bin/omarchy-hyprland-window-tile:8-12` (`hl.dsp.window.float({ action =
+  "off"[, window = "address:$1"] })`, omitted window in the no-argument
+  titlebar path; hint notification at :16-20);
+  `bin/omarchy-hyprland-window-tiled-fullscreen-toggle:7-15`
+  (`activewindow -j` `.fullscreenClient`, dispatch
+  `hl.dsp.window.fullscreen_state({ internal = 0, client = 0|2 })`, legacy
+  fallback `fullscreenstate 0 0|2`);
+  `bin/omarchy-hyprland-window-width:16-18,53-70`
+  (`activewindow -j`/`clients -j` `.size[0]`, dispatch
+  `hl.dsp.window.resize({ window = "address:$window", x = $delta, y = 0,
+  relative = true })`, legacy fallback `resizeactive`).
+- **Closed adapter and authority surface.** `src/compat_adapter/hypr_ipc.rs`
+  adds checked signed `FieldValue::Int(i32)`, focused-window omission via
+  `focus_window_id` for `hl.dsp.window.float`/`fullscreen`/
+  `fullscreen_state`/`resize`, closed
+  `hl.dsp.window.fullscreen_state({ internal = 0, client = 0|1|2[, window] })`
+  and legacy expression `fullscreenstate 0 0|1|2` -> `DispatchAction::SetFullscreen`
+  (`omarchy-set-fullscreen <id> none|maximized|fullscreen`), and closed
+  `hl.dsp.window.resize({ x, y, relative = true[, window] })` ->
+  `DispatchAction::ResizeWindow` (`omarchy-resize-window <id> dx dy`, non-zero
+  ±1024 bounds, target must equal snapshot focused id).
+  `src/session/control.rs` validates and dispatches the two new bounded
+  commands with existing `wm_control_ready`/lock/no-WM/unknown-window checks;
+  resize also requires `wm.focused() == Some(key)`. `src/core/wm.rs` adds
+  focused-target-only `WmCommand::ResizeWindow` over the D185 split-ratio
+  resize path; fullscreen reuses existing `SetFullscreenMode`. `hyprctl.rs`
+  production parser is unchanged (one bounded quoted expression argument;
+  `-i`/`--instance` and multiword legacy dispatch argv still rejected).
+- **Real pinned-script scenario (`working-day-court`, D5b `pinned_window_scripts
+  result=PASS claim=pikes_only`).** Two real unmodified `foot 1.29.0`
+  windows (`foot` and `foot-two`) on the real unmodified pinned Quickshell
+  0.3.2 shell session with private `hyprctl` -> `pikes-compat-hypr` symlink,
+  pinned Omarchy `bin/` on PATH and isolated HOME/XDG dirs. Exact script
+  outputs are recorded as hex-encoded stdin/stdout/stderr fields in the
+  artifact. Independent oracles and results:
+  - `omarchy-hyprland-focus-app foot-two`: exit 0, stdout/stderr empty
+    (`focus_io=true,,`); authority `wm_focus=foot-two` and adapter
+    `j/activewindow` address matches `0x<id>`; `hyprctl clients -j`
+    `class=foot-two` has `focusHistoryID=0` (focus actually moved from
+    `foot`).
+  - `omarchy-hyprland-window-tile` (no address) and with explicit
+    `0x<id>` address: both exit 0 (`tile_no_window_io=true,,<bus-error-hex>`,
+    `tile_explicit_io=true,,<bus-error-hex>`), focused window changes from
+    floating to tiled and both windows return to exact baseline authority
+    geometry. Stderr is solely the pinned script's hint
+    `omarchy-notification-send` attempting the unavailable user bus
+    (`Failed to connect to user scope bus via local transport: No such file
+    or directory\n`); no notification effect is claimed.
+  - `omarchy-hyprland-window-tiled-fullscreen-toggle`: first run exit 0
+    empty output, authority layout geometry `0,0,320x240`, adapter
+    `fullscreenClient=2` and `omarchy-state` fullscreen flag; presentation
+    worker `SIGKILL` replacement changes worker pid/epoch and preserves the
+    exact fullscreen layout, fullscreen state and adapter reads; second run
+    exit 0 empty output restores exact tiled baseline geometry,
+    `fullscreenClient=0` and the tiled gap pixel oracle.
+  - `hyprctl dispatch 'hl.dsp.window.fullscreen_state({ internal = 0, client =
+    1 })'` via the real shim: exit 0 stdout `ok\n`, authority layout
+    geometry `10,36,300x194` (maximized work area with pinned gaps 10/border
+    2); client 0 restores exact tiled baseline.
+  - `omarchy-hyprland-window-width save`: writes
+    `$HOME/.local/state/omarchy/windows/workspace-1-foot-two.width` containing
+    `141`, then exits nonzero solely at the unguarded notification call
+    (exact stderr hex `...Failed to connect to user scope bus via local
+    transport: No such file or directory\n`); recorded as a separate
+    `scenario=window_width_notification result=BLOCKED` line (no full script
+    success claimed). Width is changed to a different value, then real
+    `omarchy-hyprland-window-width restore` exits 0 with empty output
+    (`width_restore_io=true,,`), leaving adapter active width `141` and exact
+    baseline tiled geometry.
+- **Default-suite evidence.** `cargo test` focused (`shell-1798570350`):
+  `pikes-compat-hypr` unit tests 20/0 (new focused-omission/integer-bounds/
+  fullscreen_state/legacy/resize rejections), `core::wm::tests::
+  explicit_resize_window_targets_only_focused_tiled_window` 1/0,
+  `tests/hypr_ipc_adapter` 5/0 (new end-to-end dispatch/geometry/lock
+  refusal test plus extended locked matrix), `tests/omarchy_commands` 4/0
+  (new valid fullscreen_state/resize geometry/state and invalid id/mode/
+  delta/non-focused/unknown/no-WM/locked refusals). Full `test-1798570531`:
+  **629 passed / 0 failed / 50 ignored**, peak 2,535,071,744 B,
+  `memory.max=17179869184`, `memory.swap.max=0`, `oom_kill=0`.
+- **Fresh bounded-lab validation (sequential, 16 GiB, all oom_kill=0).**
+  `doctor-1798569857` PASS (`memory.max=17179869184`, swap 0, 2 CPUs,
+  256 PIDs); `fmt-fix-1798570343`/`fmt-1798570641`/`clippy-1798570646` PASS;
+  `usability-court-1798570353` PASS (peak 387,411,968 B) and
+  `-1798570364` PASS (peak 345,784,320 B);
+  `working-day-court-1798570375` PASS **20 PASS / 3 SKIP / 6 BLOCKED /
+  0 FAIL across 29 scenarios** elapsed_ms=15948 peak 390,152,192 B and
+  `-1798570394` PASS 20/3/6/0 elapsed_ms=15661 peak 349,245,440 B;
+  `lua-adapter-court-1798570411` PASS (213/67/95/51 skipped 39, peak
+  261,578,752 B); `omarchy-court-1798570419` PASS 9/0 (96.98 s, peak
+  383,610,880 B); `lock-court-1798570520` PASS 4/0 (peak 253,710,336 B);
+  `wm-court-1798570524` PASS 2/0 (peak 240,287,744 B);
+  `capture-court-1798570527` PASS 1/0 (peak 267,464,704 B);
+  `budget-1798570616` PASS (peak 432,865,280 B, oom_kill=0; perf/interference/
+  idle PASS, `split_cpu_budget_5pct=PASS` this run);
+  `footprint-1798570631` `budget_verdict=yes` (peak 86,626,304 B, oom_kill=0;
+  production hook strings absent, diagnose schema/export 76 fields, error IPC
+  hook rejected).
+- **Budget numbers and revision.** `budget-1798570616` PASS: authority
+  43,848/44,200 SLOC in 49 files (+93; core/wm 2,146; session/mod raw
+  6,717/6,830 unchanged); adapter Rust 5,733/5,750 (+125; `hypr_ipc.rs`
+  1,046, `hyprctl.rs` 303 unchanged; Lua shim 1,129/1,160 untouched);
+  client presentation 3,164/3,300; renderer 1,979/1,980; nested presenter
+  1,268/1,300; deployment 55,992/56,300 SLOC (+218); authority unstripped
+  36,677,512/37,300,000 B and stripped 4,280,432/4,300,000 B; deployment
+  stripped 5,589,568/5,700,000 B; Lua adapter unstripped 3,108,784/3,250,000
+  B and stripped 769,280/1,048,576 B; Hyprland adapter unstripped
+  2,001,568/2,050,000 B; Hyprland stripped 539,856 B exceeded the prior
+  536,000 B ceiling by 3,856 B, so `HYPR_ADAPTER_BINARY_STRIPPED_BYTES_BUDGET`
+  was deliberately revised `536,000 -> 550,000 B` (10,144 B / ~1.9% headroom)
+  with rationale in `lab/budgets.env`; deps 64 normal/70 all/125 lock; ready
+  RSS 4,804/6,144 KiB (budget) and baseline 4,908/6,144 KiB (footprint); idle
+  CPU 0 ns / 0 ctx; `memory.swap.max=0`, `oom_kill=0`.
+- **Remaining unverified / explicit SKIP-BLOCKED.** Notification hint/save
+  effects (`window_width_notification` BLOCKED: no user D-Bus/notify-send);
+  legacy unquoted multiword `hyprctl dispatch` forms and legacy
+  `resizeactive` remain rejected; absolute/floating/fullscreen/maximized
+  resize and non-focused resize remain rejected; `fullscreenClient` JSON
+  reports 2 for any non-None mode (boolean snapshot; maximized verified via
+  authority mode/geometry); no window rules/tags/pin; no differential
+  Hyprland parity or physical GPU/DRM/seat/login; no diagnose schema change
+  (`field_count=76`).
