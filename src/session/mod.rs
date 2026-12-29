@@ -13,6 +13,7 @@ mod global_shortcuts;
 #[cfg(feature = "lab-hooks")]
 mod hooks;
 mod hyprland_mapping;
+mod idle;
 mod in_process;
 mod input_source;
 mod lock_auth;
@@ -1086,6 +1087,7 @@ pub struct SessionState {
     pub(crate) positioners: std::collections::HashMap<ObjectId, crate::core::surface::Positioner>,
     pub(crate) decoration_records: std::collections::HashMap<ObjectId, DecorationRecord>,
     pub(crate) selection: selection::SelectionState,
+    pub(crate) idle: idle::IdleAuthority,
     pub(crate) focus_grab: focus_grab::FocusGrabState,
     pub(crate) foreign_toplevel: foreign_toplevel::ForeignToplevelState,
     pub(crate) global_shortcuts: global_shortcuts::GlobalShortcutState,
@@ -3138,6 +3140,7 @@ impl SessionState {
             self.forget_hyprland_mapping_connection(connection);
             self.forget_focus_grab_connection(connection);
             self.forget_global_shortcuts_connection(connection);
+            self.forget_idle_connection(connection);
             self.forget_client_input(connection);
             let keys: Vec<SurfaceKey> = self
                 .surfaces
@@ -5224,6 +5227,9 @@ impl SessionState {
         if let Some(deadline) = self.input_source_next_deadline() {
             consider(deadline);
         }
+        if let Some(deadline) = self.idle_next_deadline() {
+            consider(deadline);
+        }
         if self.admission_phase == AdmissionPhase::PreAdmission {
             consider(now + admission::ADMISSION_POLL_INTERVAL);
         }
@@ -5805,6 +5811,7 @@ pub fn run_session(mut config: SessionConfig) -> Result<(), String> {
     hyprland_mapping::create_global(&dh);
     focus_grab::create_global(&dh);
     global_shortcuts::create_global(&dh);
+    idle::create_global(&dh);
     let output_manager_state = OutputManagerState::new_with_xdg_output::<SessionState>(&dh);
 
     let output = Output::new(
@@ -5865,6 +5872,7 @@ pub fn run_session(mut config: SessionConfig) -> Result<(), String> {
         positioners: std::collections::HashMap::new(),
         decoration_records: std::collections::HashMap::new(),
         selection: selection::SelectionState::default(),
+        idle: idle::IdleAuthority::default(),
         focus_grab: focus_grab::FocusGrabState::default(),
         foreign_toplevel: foreign_toplevel::ForeignToplevelState::default(),
         global_shortcuts: global_shortcuts::GlobalShortcutState::default(),
@@ -6161,6 +6169,7 @@ pub fn run_session(mut config: SessionConfig) -> Result<(), String> {
             state.adapter_service();
             state.sync_foreign_toplevels();
             state.sync_focus_grab_state();
+            state.sync_idle(Instant::now());
             if let Err(e) = display.flush_clients() {
                 state.set_last_error(format!("flush: {e}"));
             }
@@ -6396,6 +6405,7 @@ mod tests {
             positioners: std::collections::HashMap::new(),
             decoration_records: std::collections::HashMap::new(),
             selection: selection::SelectionState::default(),
+            idle: idle::IdleAuthority::default(),
             focus_grab: focus_grab::FocusGrabState::default(),
             foreign_toplevel: foreign_toplevel::ForeignToplevelState::default(),
             global_shortcuts: global_shortcuts::GlobalShortcutState::default(),

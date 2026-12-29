@@ -1738,3 +1738,62 @@ D56/D58/D59/D61/D62/D63/D64/D65/D66/D67/D68/D73/D82/D83/D84/D85/D86/D87/D88/D89/
   capture, keyboard focus and stacking unchanged; no pointer constraints/
   cursor shape/touch; no physical GPU/DRM/input/seat/login; no full shell/
   desktop certification.
+
+### D154 measured addition (bounded `ext-idle-notify-v1` v2 authority support)
+
+- **Scope:** production new pure `src/core/idle.rs` (bounded 64 global/16
+  per-connection notification records, monotonic ms deadlines, idled/resumed
+  transitions, no protocol handles/clocks/unsafe) and new
+  `src/session/idle.rs` (global v2 manager/notification dispatch, manager
+  destroy keeping notifications valid, notification destroy/disconnect
+  cleanup, seat validation, once-per-loop bounded sync, `next_timeout()`
+  earliest deadline, activity/resumed flush), plus essential hooks in
+  `src/session/mod.rs` (module/field/two initializers, global creation,
+  disconnect cleanup, poll budget, loop sync), `src/session/hooks.rs` and
+  `src/session/input_source.rs` (genuine seat-input activity only; agent
+  target-bound input, layout/control/lock transitions and input-source
+  held-state release excluded). Uses the pinned
+  `wayland-protocols 0.32.8` staging types; no new crate, dependency, XML
+  copy or `Cargo.lock` change. No code was moved out of the trusted boundary
+  or excluded to game counters.
+- **SLOC (deliberate measured revision):** fresh bounded lab
+  `budget-1798503606`: authority **41,629/42,500 SLOC** in 48 files (was
+  41,192/41,200; +437; 871 headroom ~2.1%), `src/session/mod.rs` raw lines
+  **6,816/6,830** (unchanged ceiling), renderer **1,936/1,980**, nested
+  presenter **1,214/1,225**, adapter Rust **3,506/3,550**, Lua shim
+  **777/800**, client presentation **2,261/2,360** unchanged; complete
+  deployment **50,546/51,600 SLOC** (was 50,109/50,200; +437; 1,054 headroom
+  ~2.1%). Deliberate measured ceiling revisions: SOURCE_TOTAL_SLOC_BUDGET
+  41,200 -> 42,500 and DEPLOYMENT_SLOC_BUDGET 50,200 -> 51,600.
+- **Footprint (deliberate measured revision):** fresh
+  `footprint-1798503515` `budget_verdict=yes`: unstripped authority
+  **35,808,120/37,300,000 B** (was 35,650,000; measured +370,112 B,
+  +1.04% over D153 35,438,008), stripped authority
+  **4,097,256/4,220,000 B** (was 4,100,000; measured +50,856 B, +1.26%),
+  deployment stripped **5,206,880/5,340,000 B** (was 5,185,000; measured
+  +50,856 B), Lua adapter **2,074,896/2,500,000 B** and **616,920/1,048,576
+  B**, Hyprland adapter **1,708,896/1,760,000 B** and **492,704/512,000 B**
+  unchanged; ready RSS budget **4,740/6,144 KiB**, footprint baseline
+  **4,764/6,144 KiB**, idle CPU 0 ns/10,000,000, ctx 0/20; deps **64 normal /
+  70 all / 125 lock**, hook strings absent. Deliberate measured byte ceiling
+  revisions: BINARY_UNSTRIPPED_BYTES_BUDGET 35,650,000 -> 37,300,000,
+  BINARY_STRIPPED_BYTES_BUDGET 4,100,000 -> 4,220,000,
+  DEPLOYMENT_STRIPPED_BYTES_BUDGET 5,185,000 -> 5,340,000; all adapter binary,
+  focused module, dependency and RSS ceilings unchanged.
+- **Validation:** `doctor-1798502762` PASS; `fmt-1798503379` PASS;
+  `clippy-1798503385` PASS; feature clippy `shell-1798503406` PASS; focused
+  unit `shell-1798503700` 7 passed/0 failed; focused integration
+  `shell-1798503703` 9 passed/0 failed; `test-1798503519` **530 passed / 0
+  failed / 46 ignored**; `omarchy-court-1798503624` **PASS 7 passed / 0
+  failed** (all real-shell leaves `warn_idle_notify=0`; new real-shell idle
+  court idle/active/re-arm `elapsed_ms=2466`, test 64.95 s, container 71 s,
+  peak 597,700,608 B, oom 0); `budget-1798503606` PASS;
+  `footprint-1798503515` `budget_verdict=yes`. See `docs/decisions.md` D154,
+  `docs/evidence.md` D154 and `docs/contracts.md` §63.
+- **Non-claims:** bounded idle-notification subset only; no
+  `zwp_idle_inhibit_manager_v1` inhibitors, no presence sensor, no physical
+  GPU/DRM/input/seat/login; no PAM/screensaver/lock process or GUI
+  screensaver/lock integration claim; agent target-bound input is not
+  activity; the real-shell court observes structured `qs ipc call -- idle
+  status` because shell `console.log` idle lines are suppressed by
+  `QT_LOGGING_RULES=*.debug=false`; no full shell/desktop certification.

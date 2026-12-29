@@ -9,6 +9,7 @@ pub mod bindings;
 pub mod control;
 pub mod control_presentation;
 pub mod diagnose;
+pub mod idle;
 pub mod input;
 pub mod journal;
 pub mod layer;

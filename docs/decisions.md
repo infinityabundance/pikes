@@ -10731,3 +10731,119 @@ integration or model is implemented.
   GTK/Qt/shell/Chromium clients, not new D153-specific `set_input_region`
   assertions on toolkit toplevels and not physical GPU/DRM/input/seat/login
   evidence.
+
+## D154 Bounded `ext-idle-notify-v1` (v2) authority support
+
+- **Problem:** the real pinned Omarchy shell logs `WARN: Cannot create idle
+  monitor as ext-idle-notify-v1 is not supported by the current compositor.`
+  in every real-shell leaf (e.g.
+  `lab/artifacts/omarchy-court-1798502297/omarchy-court-hypr-ipc-qs.out:23`).
+  Its pinned idle service (`plugins/services/idle/Service.qml`) creates
+  `IdleMonitor { respectInhibitors: true }` for screensaver/lock timeouts, so
+  an unmodified-shell consumer was blocked on a missing authority protocol.
+- **Decision:** add bounded authority support for upstream
+  `ext-idle-notify-v1` v2 using the already-pinned
+  `wayland-protocols 0.32.8` `ext::idle_notify::v1` server types (no new
+  crate, XML copy or `Cargo.lock` package). Advertise `ext_idle_notifier_v1`
+  at version 2 and implement both `get_idle_notification` and the v2
+  `get_input_idle_notification`; Pikes does not advertise
+  `zwp_idle_inhibit_manager_v1`, so no inhibitor can exist and the two
+  requests have identical honest no-inhibitor semantics. New pure
+  `src/core/idle.rs` (`#![deny(unsafe_code)]`, no protocol handles/clocks/
+  threads) owns bounded notification records, monotonic ms deadlines,
+  `idled`/`resumed` transitions (no duplicate `idled`, no `resumed` before
+  `idled`), timeout restart on activity/after `resumed`, timeout 0 prompt
+  idle, per-record deadlines and `(deadline_ms, id)` ordering. Bounds are 16
+  managers global/4 per connection and 64 notifications global/16 per
+  connection; over-limit creation fails closed with a manager protocol error
+  and adds no state. New `src/session/idle.rs` wires global/manager/
+  notification dispatch, manager destroy keeping notification objects valid,
+  notification destroy, disconnect cleanup, seat liveness/same-connection
+  validation (foreign/invalid seat fails closed), once-per-iteration bounded
+  sync before flush, earliest active deadline in the existing `next_timeout()`
+  poll budget and zero work when no notifications exist; no thread, timer
+  source or busy poll is added. `src/session/mod.rs` adds only the module
+  field/two initializers, global creation, disconnect cleanup, poll deadline
+  and loop sync (raw lines 6,806 -> 6,816, still under 6,830). Genuine seat
+  input (lab synthetic keyboard/pointer/modifier/button/axis hooks and valid
+  normalized trusted input-source lines) updates activity; the agent
+  target-bound `input` primitive, layout/WM/control operations, lock
+  transitions and input-source held-state release cleanup do not. Lock state
+  neither pauses nor clears notifications (Omarchy idle drives lock; lock
+  screen seat input is activity). Worker SIGKILL/replacement preserves
+  authority-owned state on the original client connection.
+- **Tests:** new `src/core/idle.rs` 7 pure unit tests (zero timeout,
+  different timeout ordering, reset before idle, resume/re-arm, destroy/
+  connection removal, global/per-connection bounds, saturating deadline).
+  New default `tests/ext_idle_notify.rs` 9 real `wayland-client` tests: v2
+  discovery/bind with both requests and zero timeout, activity before
+  deadline restart and after-idle resume/re-arm, multiple timeout ordering,
+  manager destroy preserving notifications + notification destroy freeing
+  slots, per-connection 16/global 64 bounds + disconnect cleanup, foreign
+  seat fail-closed without affecting another client, lock timer
+  preservation/lock-screen activity, worker SIGKILL recovery preserving
+  state/connection, and agent target-bound input not resetting the seat idle
+  timer while seat input does. `tests/omarchy_court.rs` extends
+  `ShellLogSummary` with `idle_notify` (counts `cannot create idle monitor` /
+  `ext-idle-notify-v1 is not supported`) and asserts it is 0 in all real-shell
+  leaves (summaries emit `warn_idle_notify=0`), updates the old no-idle
+  non_claim, and adds the bounded ignored real-shell court
+  `unmodified_omarchy_shell_idle_monitor_tracks_idle_and_seat_activity` with
+  a private config copy (`idle.screensaver=1, idle.lock=0`): it observes real
+  Quickshell `IdleMonitor` `idle:true`/`inIdleCycle:true` via
+  `qs ipc call -- idle status`, sends synthetic seat input -> `idle:false`, and
+  observes re-armed `idle:true` on the same shell connection.
+- **Validation (fresh bounded lab, serial, `./lab/run` only):**
+  `./lab/run doctor` -> `doctor-1798502762` PASS; `./lab/run fmt` ->
+  `fmt-1798503379` PASS; `./lab/run clippy` -> `clippy-1798503385` PASS;
+  `./lab/run shell -- sh -c 'cargo clippy --locked --offline -j 2
+  --all-targets --features lab-hooks -- -D warnings'` -> `shell-1798503406`
+  PASS; focused pure unit `shell-1798503700` **7 passed / 0 failed**;
+  focused integration `shell-1798503703` **9 passed / 0 failed**; full
+  `./lab/run test` -> `test-1798503519` **530 passed / 0 failed / 46
+  ignored** (prior 514/0/45; +16 default tests +1 new ignored real-shell
+  court; duration 76 s, peak 2,497,056,768 B, oom 0); `./lab/run
+  omarchy-court` -> `omarchy-court-1798503624` **PASS 7 passed / 0 failed**
+  (test 64.95 s, container 71 s, peak 597,700,608 B, oom 0; all leaves
+  `warn_idle_notify=0`, new idle court `elapsed_ms=2466`); `./lab/run budget`
+  -> `budget-1798503606` **PASS** (ready RSS 4,740/6,144 KiB, idle CPU 0
+  ns/ctx 0, duration 11 s, peak 407,764,992 B, oom 0); `./lab/run footprint`
+  -> `footprint-1798503515` **`budget_verdict=yes`** (baseline RSS 4,764/
+  6,144 KiB). Historical pre-change warning preserved in
+  `omarchy-court-1798502297/omarchy-court-hypr-ipc-qs.out:23`; fresh leaves
+  record `warn_idle_notify=0`.
+- **Budget (deliberate measured revision, same commit):** authority
+  **41,629/42,500 SLOC** in 48 files (was 41,192/41,200; +437 for pure core
+  and session wiring; no code moved/excluded), `src/session/mod.rs` raw
+  **6,816/6,830**, deployment **50,546/51,600 SLOC** (+437; was 50,109/
+  50,200), renderer 1,936/1,980, nested presenter 1,214/1,225, adapter Rust
+  3,506/3,550, Lua shim 777/800, client presentation 2,261/2,360 unchanged.
+  Fresh `footprint-1798503515`: authority unstripped **35,808,120/37,300,000
+  B**, stripped **4,097,256/4,220,000 B**, deployment stripped
+  **5,206,880/5,340,000 B**, adapter binaries unchanged (Lua 2,074,896/
+  2,500,000 and 616,920/1,048,576 B; Hyprland 1,708,896/1,760,000 and
+  492,704/512,000 B), deps 64 normal/70 all/125 lock, hook strings absent.
+  Ceiling revisions and rationale are in `lab/budgets.env`,
+  `docs/architecture-budget.md` and this entry: SOURCE_TOTAL_SLOC 41,200 ->
+  42,500, DEPLOYMENT_SLOC 50,200 -> 51,600, BINARY_UNSTRIPPED_BYTES
+  35,650,000 -> 37,300,000, BINARY_STRIPPED_BYTES 4,100,000 -> 4,220,000,
+  DEPLOYMENT_STRIPPED_BYTES 5,185,000 -> 5,340,000; all focused module,
+  adapter binary, dependency and RSS ceilings unchanged.
+- **Non-claims:** idle notification semantics only; no
+  `zwp_idle_inhibit_manager_v1` inhibitors, no presence sensor, no physical
+  GPU/DRM/input/seat/login; no PAM/screensaver/lock process implementation or
+  GUI screensaver/lock integration claim (the minimal image lacks
+  `/usr/lib/omarchy-screensaver/omarchy-screensaver` and Python;
+  `omarchy-launch-screensaver`/`screensaver.py` remain unexecuted/absent); the
+  real-shell court uses structured `qs ipc call -- idle status` because shell
+  `console.log` idle lines are suppressed by `QT_LOGGING_RULES=*.debug=false`;
+  agent target-bound input is deliberately excluded from activity; pointer
+  motion with no focused surface still counts as seat activity; existing
+  notifications stay valid after manager destroy and bind to the single
+  authority seat; no full Omarchy shell/desktop certification.
+- **Reverse if:** duplicate/misordered idle events, timeout 0 not prompt,
+  activity before deadline not restarting, agent/layout/control/lock
+  transitions resetting the timer, over-bound panic/growth, manager destroy
+  invalidating notifications, disconnect leak, lock pausing/clearing idle,
+  worker replacement resetting state or connection, or the idle-notify
+  unsupported warning reappearing in any real-shell leaf.

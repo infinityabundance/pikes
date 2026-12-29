@@ -1992,11 +1992,50 @@ fn spawn_real_omarchy_shell_with_signature(
     sess: &SessionProc,
     hypr_signature: Option<&str>,
 ) -> (AppProc, RealShellCtx) {
+    spawn_real_omarchy_shell_prepared(sess, hypr_signature, |_| {})
+}
+
+fn write_idle_shell_config(ctx: &RealShellCtx, screensaver: u32, lock: u32) {
+    let defaults = fs::read_to_string(format!("{REAL_OMARCHY_PATH}/config/omarchy/shell.json"))
+        .expect("read pinned default shell.json");
+    assert!(defaults.contains("\"screensaver\": 150"));
+    assert!(defaults.contains("\"lock\": 300"));
+    let modified = defaults
+        .replace(
+            "\"screensaver\": 150",
+            &format!("\"screensaver\": {screensaver}"),
+        )
+        .replace("\"lock\": 300", &format!("\"lock\": {lock}"));
+    let dir = ctx.config_home.join("omarchy");
+    fs::create_dir_all(&dir).expect("create isolated omarchy config dir");
+    let path = dir.join("shell.json");
+    fs::write(&path, &modified).expect("write isolated idle shell.json");
+    let written = fs::read_to_string(&path).expect("read isolated idle shell.json");
+    assert!(written.contains(&format!("\"screensaver\": {screensaver}")));
+    assert!(written.contains(&format!("\"lock\": {lock}")));
+}
+
+fn spawn_real_omarchy_shell_with_idle_config(
+    sess: &SessionProc,
+    screensaver: u32,
+    lock: u32,
+) -> (AppProc, RealShellCtx) {
+    spawn_real_omarchy_shell_prepared(sess, None, |ctx| {
+        write_idle_shell_config(ctx, screensaver, lock)
+    })
+}
+
+fn spawn_real_omarchy_shell_prepared<F: FnOnce(&RealShellCtx)>(
+    sess: &SessionProc,
+    hypr_signature: Option<&str>,
+    prepare: F,
+) -> (AppProc, RealShellCtx) {
     assert!(
         Path::new(REAL_SHELL_QML).exists(),
         "pinned unmodified Omarchy shell QML missing: {REAL_SHELL_QML}"
     );
     let ctx = RealShellCtx::new(sess);
+    prepare(&ctx);
     let out_path = ctx.dir.join("qs.out");
     let log_path = ctx.dir.join("qs.err");
     let out_file = File::create(&out_path).expect("create real shell stdout");
@@ -2893,6 +2932,7 @@ struct ShellLogSummary {
     hyprland_toplevel_mapping: usize,
     hyprland_focus_grab: usize,
     global_shortcut_protocol: usize,
+    idle_notify: usize,
     hyprctl: usize,
     dbus: usize,
     pipewire: usize,
@@ -2947,6 +2987,13 @@ fn real_shell_log_summary(shell: &AppProc, what: &str) -> ShellLogSummary {
                 "hyprland_global_shortcuts_v1",
                 "globalshortcut",
                 "global shortcut",
+            ],
+        ),
+        idle_notify: log_line_count(
+            &log,
+            &[
+                "cannot create idle monitor",
+                "ext-idle-notify-v1 is not supported",
             ],
         ),
         hyprctl: log_line_count(&log, &["hyprctl"]),
@@ -3463,6 +3510,10 @@ fn unmodified_omarchy_shell_layer_ipc_menu_worker_recovery() {
         log_summary.global_shortcut_protocol, 0,
         "Quickshell must not warn that hyprland_global_shortcuts_v1 is unsupported"
     );
+    assert_eq!(
+        log_summary.idle_notify, 0,
+        "Quickshell must not warn that ext-idle-notify-v1 is unsupported"
+    );
     assert!(
         log_summary.hyprland_missing() > 0,
         "expected Hyprland IPC absence warnings in the shell log: hyprland_unset={} ipc_errors={}",
@@ -3617,6 +3668,7 @@ fn unmodified_omarchy_shell_layer_ipc_menu_worker_recovery() {
          warn_hyprland_instance_signature_unset={}\n\
          warn_hyprland_ipc_errors={}\n\
          warn_global_shortcut_protocol={}\n\
+         warn_idle_notify={}\n\
          warn_hyprctl_missing={}\n\
          warn_dbus_unavailable={}\n\
          warn_pipewire_unavailable={}\n\
@@ -3686,6 +3738,7 @@ fn unmodified_omarchy_shell_layer_ipc_menu_worker_recovery() {
         log_summary.hyprland_unset,
         log_summary.hyprland_ipc_errors,
         log_summary.global_shortcut_protocol,
+        log_summary.idle_notify,
         log_summary.hyprctl,
         log_summary.dbus,
         log_summary.pipewire,
@@ -5492,6 +5545,10 @@ fn unmodified_omarchy_shell_consumes_external_hyprland_ipc_adapter() {
         global_shortcut, 0,
         "Quickshell must not warn that hyprland_global_shortcuts_v1 is unsupported; log={full_log}"
     );
+    assert_eq!(
+        log_summary.idle_notify, 0,
+        "Quickshell must not warn that ext-idle-notify-v1 is unsupported; log={full_log}"
+    );
     assert!(
         log_summary.hyprctl > 0,
         "expected absent-hyprctl warnings to remain; log={full_log}"
@@ -5577,7 +5634,7 @@ fn unmodified_omarchy_shell_consumes_external_hyprland_ipc_adapter() {
          recovery_detect_us={detect_us} recovery_recover_us={recover_us}\n\
          post_recovery_adapter_requests=ok post_recovery_ping=ok post_recovery_menu_hide=ok post_recovery_workspace_2_dispatch=ok\n\
          post_recovery_workspace_2_bar_band_hash={:#018x} post_recovery_reopen_menu=ok post_recovery_hide_menu=ok\n\
-         shell_log_clean=true warn_hyprland_instance_signature_unset={} warn_hyprland_ipc_errors={} warn_hyprland_toplevel_mapping={} warn_hyprland_focus_grab={} missing_socket_warning=0\n\
+         shell_log_clean=true warn_hyprland_instance_signature_unset={} warn_hyprland_ipc_errors={} warn_hyprland_toplevel_mapping={} warn_hyprland_focus_grab={} warn_idle_notify={} missing_socket_warning=0\n\
          warn_hyprctl_missing={} warn_global_shortcut_protocol={global_shortcut} warn_dbus_unavailable={} warn_pipewire_unavailable={} warn_network_unavailable={} warn_python3_missing={} warn_inotifywait_missing={} warn_theme_state_missing={} warn_qt_abi_mismatch={}\n\
          events_seen={}\n\
          bar_pointer_click=NOT_RUN (no deterministic pointer click coordinate proof in this court; real shell consumed adapter dispatch and rendered bar changes)\n\
@@ -5617,6 +5674,7 @@ fn unmodified_omarchy_shell_consumes_external_hyprland_ipc_adapter() {
         log_summary.hyprland_ipc_errors,
         log_summary.hyprland_toplevel_mapping,
         log_summary.hyprland_focus_grab,
+        log_summary.idle_notify,
         log_summary.hyprctl,
         log_summary.dbus,
         log_summary.pipewire,
@@ -6440,6 +6498,10 @@ fn unmodified_omarchy_shell_toplevel_manager_tracks_active_window() {
         log_summary.global_shortcut_protocol, 0,
         "Quickshell must not warn that hyprland_global_shortcuts_v1 is unsupported; log={full_log}"
     );
+    assert_eq!(
+        log_summary.idle_notify, 0,
+        "Quickshell must not warn that ext-idle-notify-v1 is unsupported; log={full_log}"
+    );
     let foreign_toplevel_warnings = log_line_count(
         &full_log,
         &[
@@ -6510,7 +6572,7 @@ fn unmodified_omarchy_shell_toplevel_manager_tracks_active_window() {
          recovery_widget_item_width={} recovery_widget_matches_pre_geometry=true recovery_window_a_present=true recovery_stale_close_count=0\n\
          final_widget_hidden_geometry={final_hidden:?}\n\
          final_output_hash={:#018x} final_bar_band_hash={:#018x} final_bar_matches_baseline=true\n\
-         shell_log_clean=true warn_hyprland_instance_signature_unset={} warn_hyprland_ipc_errors={} warn_hyprland_toplevel_mapping={} warn_hyprland_focus_grab={} warn_global_shortcut_protocol={} warn_foreign_toplevel_toplevelmanager={foreign_toplevel_warnings}\n\
+         shell_log_clean=true warn_hyprland_instance_signature_unset={} warn_hyprland_ipc_errors={} warn_hyprland_toplevel_mapping={} warn_hyprland_focus_grab={} warn_idle_notify={} warn_global_shortcut_protocol={} warn_foreign_toplevel_toplevelmanager={foreign_toplevel_warnings}\n\
          warn_hyprctl_missing={} warn_dbus_unavailable={} warn_pipewire_unavailable={} warn_network_unavailable={} warn_python3_missing={} warn_inotifywait_missing={} warn_theme_state_missing={} warn_qt_abi_mismatch={}\n\
          toplevel_manager_binding_proof=omarchy.active-window widget enabled via real shell IPC tracked title/app_id/active focus/close/hide through Quickshell ToplevelManager; no internal protocol logs claimed\n\
          non_claim_protocols=bounded hyprland_global_shortcuts_v1 registration implemented (warning asserted 0); bounded hyprland_focus_grab_v1 implemented; hyprland-toplevel-mapping-v1 warning asserted 0; combined real-shell+Lua adapter live global-shortcut trigger not exercised (shell runs with hypr IPC adapter only); no full shell certification; only software-headless 320x240\n\
@@ -6571,6 +6633,7 @@ fn unmodified_omarchy_shell_toplevel_manager_tracks_active_window() {
         log_summary.hyprland_ipc_errors,
         log_summary.hyprland_toplevel_mapping,
         log_summary.hyprland_focus_grab,
+        log_summary.idle_notify,
         log_summary.global_shortcut_protocol,
         log_summary.hyprctl,
         log_summary.dbus,
@@ -6841,6 +6904,10 @@ fn unmodified_omarchy_shell_focus_grab_dock_menu_outside_click() {
         log_summary.global_shortcut_protocol, 0,
         "Quickshell must not warn that hyprland_global_shortcuts_v1 is unsupported; log={full_log}"
     );
+    assert_eq!(
+        log_summary.idle_notify, 0,
+        "Quickshell must not warn that ext-idle-notify-v1 is unsupported; log={full_log}"
+    );
 
     let shell_descendants = all_descendants(shell.pid);
     let descendant_count = shell_descendants.len();
@@ -6885,7 +6952,7 @@ fn unmodified_omarchy_shell_focus_grab_dock_menu_outside_click() {
          pre_kill_epoch={pre_kill_epoch} pre_kill_worker_pid={pre_kill_worker} recovery_epoch={} recovery_worker_pid={} recovery_epoch_advanced=true\n\
          focus_grab_active_after_recovery=1 recovery_output_hash={:#018x} recovery_matches_reopen={recovered_equal}\n\
          post_recovery_outside_press={recovered_outside} post_recovery_focus_grab_active=0 final_output_hash={:#018x} final_matches_baseline=true\n\
-         shell_log_clean=true warn_hyprland_instance_signature_unset={} warn_hyprland_ipc_errors={} warn_hyprland_toplevel_mapping={} warn_hyprland_focus_grab={} warn_global_shortcut_protocol={}\n\
+         shell_log_clean=true warn_hyprland_instance_signature_unset={} warn_hyprland_ipc_errors={} warn_hyprland_toplevel_mapping={} warn_hyprland_focus_grab={} warn_idle_notify={} warn_global_shortcut_protocol={}\n\
          warn_hyprctl_missing={} warn_dbus_unavailable={} warn_pipewire_unavailable={} warn_network_unavailable={} warn_python3_missing={} warn_inotifywait_missing={} warn_theme_state_missing={} warn_qt_abi_mismatch={}\n\
          popup_proof=dock settings menu opened by real shell synthetic right click; outside synthetic click consumed by authority focus grab and shell cleared closed menu without shell hide IPC\n\
          worker_recovery=grab active across worker SIGKILL epoch {pre_kill_epoch}->{}; outside click still closed menu\n\
@@ -6903,6 +6970,7 @@ fn unmodified_omarchy_shell_focus_grab_dock_menu_outside_click() {
         baseline_stats.hash,
         log_summary.hyprland_unset, log_summary.hyprland_ipc_errors,
         log_summary.hyprland_toplevel_mapping, log_summary.hyprland_focus_grab,
+        log_summary.idle_notify,
         log_summary.global_shortcut_protocol,
         log_summary.hyprctl, log_summary.dbus, log_summary.pipewire,
         log_summary.network, log_summary.python3, log_summary.inotifywait,
@@ -7795,6 +7863,10 @@ fn unmodified_omarchy_shell_global_shortcut_opens_menu() {
         log_summary.global_shortcut_protocol, 0,
         "Quickshell must not warn that hyprland_global_shortcuts_v1 is unsupported; log={full_log}"
     );
+    assert_eq!(
+        log_summary.idle_notify, 0,
+        "Quickshell must not warn that ext-idle-notify-v1 is unsupported; log={full_log}"
+    );
 
     // Clean teardown: Lua adapter, shell and its descendants, Hypr adapter,
     // authority and worker. No grandchildren or temp fixture processes remain.
@@ -7889,11 +7961,11 @@ fn unmodified_omarchy_shell_global_shortcut_opens_menu() {
          post_recovery_open_output_hash={post_open_hash:#018x} post_recovery_open_diff_pixels={post_open_diff_pixels}\n\
          post_recovery_close_path={second_close_method} post_recovery_close_escape_response={second_escape_response:?}\n\
          final_output_hash={final_hash:#018x} final_matches_baseline=true\n\
-         shell_log_clean=true warn_hyprland_instance_signature_unset={} warn_hyprland_ipc_errors={} warn_hyprland_toplevel_mapping={} warn_hyprland_focus_grab={} warn_global_shortcut_protocol={}\n\
+         shell_log_clean=true warn_hyprland_instance_signature_unset={} warn_hyprland_ipc_errors={} warn_hyprland_toplevel_mapping={} warn_hyprland_focus_grab={} warn_idle_notify={} warn_global_shortcut_protocol={}\n\
          warn_hyprctl_missing={} warn_dbus_unavailable={} warn_pipewire_unavailable={} warn_network_unavailable={} warn_python3_missing={} warn_inotifywait_missing={} warn_theme_state_missing={} warn_qt_abi_mismatch={}\n\
          shortcut_proof=real unmodified shell GlobalShortcut.pressed fired by authority from synthetic SUPER+SPACE installed through external pikes-compat-lua over pinned unmodified Omarchy Lua config; real menu overlay opened without qs ipc summon/hide IPC\n\
          worker_recovery=bindings configured and 46 global shortcuts preserved across presentation worker SIGKILL epoch {pre_epoch}->{}; post-recovery SUPER+SPACE reopened menu and close returned byte-exact baseline\n\
-         non_claim_protocols=second-press toggle while exclusive menu layer keyboard focus is active not claimed (authority suppresses adapter bindings under layer keyboard focus; close used observed path above); no general Hyprland dispatch/Lua, arbitrary commands, hyprctl or ext-idle-notify-v1; no physical GPU/DRM/input/seat/login; software-headless 320x240 only; no full Omarchy shell certification\n\
+         non_claim_protocols=second-press toggle while exclusive menu layer keyboard focus is active not claimed (authority suppresses adapter bindings under layer keyboard focus; close used observed path above); no general Hyprland dispatch/Lua, arbitrary commands or hyprctl; bounded ext-idle-notify-v1 v2 is implemented and the idle-monitor unsupported warning is asserted 0; no physical GPU/DRM/input/seat/login; software-headless 320x240 only; no full Omarchy shell certification\n\
          non_claim_services=no DBus/PipeWire/NetworkManager/UPower/PAM/polkit/network/audio/tray; no python collectors; no hyprctl; no full menu item functionality claim\n\
          lua_adapter_log_clean=true shell_descendant_count={shell_descendant_count} lua_descendant_count={lua_descendant_count} shell_children_reaped=true lua_children_reaped=true shell_gone=true hypr_adapter_gone=true lua_adapter_gone=true session_quit=true worker_gone=true\n\
          elapsed_ms={}\n",
@@ -7911,6 +7983,7 @@ fn unmodified_omarchy_shell_global_shortcut_opens_menu() {
         log_summary.hyprland_ipc_errors,
         log_summary.hyprland_toplevel_mapping,
         log_summary.hyprland_focus_grab,
+        log_summary.idle_notify,
         log_summary.global_shortcut_protocol,
         log_summary.hyprctl,
         log_summary.dbus,
@@ -7933,4 +8006,166 @@ fn unmodified_omarchy_shell_global_shortcut_opens_menu() {
     );
     copy_artifact_log("global-shortcut-lua-adapter.log", &lua_log);
     copy_artifact_log("global-shortcut-lua-adapter.err", &lua_adapter.err_path);
+}
+
+fn wait_idle_status<F: FnMut(&str) -> bool>(
+    ctx: &RealShellCtx,
+    shell: &mut AppProc,
+    timeout: Duration,
+    mut pred: F,
+    what: &str,
+) -> String {
+    let deadline = Instant::now() + timeout;
+    let mut last: String;
+    loop {
+        shell.assert_alive(what);
+        let reply = run_qs_ipc(ctx, &["idle", "status"]);
+        if reply.success {
+            last = reply.stdout.trim().to_string();
+            if pred(&last) {
+                return last;
+            }
+        } else {
+            last = format!("stdout={:?} stderr={:?}", reply.stdout, reply.stderr);
+        }
+        if Instant::now() >= deadline {
+            panic!(
+                "timeout waiting for real idle service status {what}; last={last}; log={:?}",
+                shell.log_text()
+            );
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+}
+
+#[ignore = "run via ./lab/run omarchy-court (requires quickshell 0.3.2 and the pinned unmodified Omarchy shell tree in the lab image)"]
+#[test]
+fn unmodified_omarchy_shell_idle_monitor_tracks_idle_and_seat_activity() {
+    let started = Instant::now();
+    let quickshell_version = quickshell_version_string();
+    assert!(
+        Path::new(REAL_SHELL_QML).exists(),
+        "pinned unmodified Omarchy shell QML missing: {REAL_SHELL_QML}"
+    );
+    let theme_path = Path::new(THEME_PATH);
+    assert!(
+        theme_path.exists(),
+        "pinned Omarchy theme file missing: {THEME_PATH}"
+    );
+
+    let mut sess = SessionProc::launch_wm_with_theme(theme_path);
+    sess.wait_epoch_running(1, T);
+    let (mut shell, ctx) = spawn_real_omarchy_shell_with_idle_config(&sess, 1, 0);
+    let (_initial_status, _initial_layout) = wait_real_shell_base(&sess, &mut shell, STEP_BOUND);
+    shell.assert_alive("initial unmodified Omarchy shell idle-notify court");
+    let config_path = ctx.config_home.join("omarchy").join("shell.json");
+    let config_text = fs::read_to_string(&config_path).expect("read isolated shell.json");
+    assert!(config_text.contains("\"screensaver\": 1"));
+    assert!(config_text.contains("\"lock\": 0"));
+
+    // The real unmodified Omarchy idle service creates Quickshell's IdleMonitor
+    // (ext_idle_notifier_v1) and reports idle after the short configured timeout.
+    let idle_status = wait_idle_status(
+        &ctx,
+        &mut shell,
+        STEP_BOUND,
+        |s| {
+            s.contains("\"enabled\":true")
+                && s.contains("\"idle\":true")
+                && s.contains("\"inIdleCycle\":true")
+                && s.contains("\"screensaver\":1")
+                && s.contains("\"lock\":0")
+        },
+        "real idle service idle transition",
+    );
+    let log_now = shell.log_text();
+    assert!(
+        !log_now.contains("Cannot create idle monitor"),
+        "real shell must create its idle monitor; log={log_now:?}"
+    );
+    assert!(
+        !log_now.contains("ext-idle-notify-v1 is not supported"),
+        "real shell must not report ext-idle-notify-v1 unsupported; log={log_now:?}"
+    );
+
+    // Genuine synthetic seat input resumes the idle monitor, and the timeout
+    // re-arms and idles again through the same original shell connection.
+    ctl_ok(&sess, "synthetic-pointer-move 24 24");
+    let active_status = wait_idle_status(
+        &ctx,
+        &mut shell,
+        T,
+        |s| s.contains("\"idle\":false"),
+        "real idle service active transition",
+    );
+    let rearmed_status = wait_idle_status(
+        &ctx,
+        &mut shell,
+        T,
+        |s| s.contains("\"idle\":true"),
+        "real idle service re-armed idle transition",
+    );
+    shell.assert_alive("post idle activity shell");
+
+    let log_summary =
+        real_shell_log_summary(&shell, "real unmodified Omarchy shell idle-notify court");
+    assert_eq!(
+        log_summary.idle_notify, 0,
+        "Quickshell must not warn that ext-idle-notify-v1 is unsupported"
+    );
+
+    let shell_descendants = all_descendants(shell.pid);
+    let descendant_count = shell_descendants.len();
+    let last_worker = sess.worker_pid();
+    shell.terminate();
+    wait_proc_gone(shell.pid, STEP_BOUND).expect("unmodified Omarchy shell reaped");
+    for pid in &shell_descendants {
+        if proc_alive(*pid) {
+            let _ = kill_process(Pid::from_raw(*pid as i32).expect("pid"), Signal::KILL);
+        }
+        wait_proc_gone(*pid, STEP_BOUND).expect("real shell descendant reaped");
+    }
+    sess.quit();
+    wait_proc_gone(sess.pid, STEP_BOUND).expect("authority reaped");
+    wait_proc_gone(last_worker, STEP_BOUND).expect("worker reaped");
+    assert!(
+        started.elapsed() < Duration::from_secs(180),
+        "real-shell idle-notify court exceeded bounded duration: {:?}",
+        started.elapsed()
+    );
+
+    let summary = format!(
+        "real-shell-idle-notify PASS backend=software-headless shell_path={REAL_SHELL_PATH} quickshell_version={quickshell_version}\n\
+         test=unmodified_omarchy_shell_idle_monitor_tracks_idle_and_seat_activity\n\
+         result=PASS\n\
+         backend=software-headless output=320x240 backend_scope=software-headless-only\n\
+         shell=unmodified-omarchy-shell shell_path={REAL_SHELL_PATH} shell_pid={}\n\
+         config_copy_isolated=true idle_screensaver_seconds=1 idle_lock_seconds=0\n\
+         idle_status_initial={}\n\
+         idle_status_active={}\n\
+         idle_status_rearmed={}\n\
+         warn_idle_notify={} warn_hyprland_ipc_errors={} warn_hyprctl_missing={} warn_dbus_unavailable={} warn_pipewire_unavailable={} warn_network_unavailable={} warn_python3_missing={} warn_inotifywait_missing={} warn_theme_state_missing={} warn_qt_abi_mismatch={}\n\
+         non_claim_protocols=bounded ext-idle-notify-v1 v2 authority support (idle notification semantics only, no zwp_idle_inhibit_manager_v1; requests advertise identical no-inhibitor behavior); real unmodified shell idle service idle/active/re-arm observed through Quickshell IdleMonitor status via qs ipc (shell console.log idle lines are suppressed by QT_LOGGING_RULES=*.debug=false); screensaver/lock process actions not implemented or claimed in minimal lab image\n\
+         non_claim_services=no DBus/PipeWire/NetworkManager/UPower/PAM/polkit/network/audio/tray; no python collectors; no physical GPU/DRM/input/seat/login; software-headless 320x240 only; no full Omarchy shell certification\n\
+         shell_descendant_count={descendant_count} shell_children_reaped=true shell_gone=true session_quit=true\n\
+         elapsed_ms={}\n",
+        shell.pid,
+        idle_status,
+        active_status,
+        rearmed_status,
+        log_summary.idle_notify,
+        log_summary.hyprland_ipc_errors,
+        log_summary.hyprctl,
+        log_summary.dbus,
+        log_summary.pipewire,
+        log_summary.network,
+        log_summary.python3,
+        log_summary.inotifywait,
+        log_summary.theme_state,
+        log_summary.qt_abi,
+        started.elapsed().as_millis(),
+    );
+    write_artifact("real-omarchy-shell-idle-notify", &summary);
+    copy_artifact_log("idle-qs.out", &shell.out_path);
+    copy_artifact_log("idle-qs.err", &shell.log_path);
 }

@@ -11436,3 +11436,69 @@ no host devices, no Python). Artifacts are fresh under `lab/artifacts/`.
   synthetic input/presentation at 320x240; no Chromium/Firefox/Electron
   nested, physical GPU/DRM/input/seat/login or full shell/desktop
   certification; original D153 and D147–D152 non-claims remain unchanged.
+
+### D154 evidence — bounded `ext-idle-notify-v1` (v2) authority support
+
+- **Change scope:** production new pure `src/core/idle.rs` (bounded
+  notification records/deadlines/idled/resumed transitions, bounds 64/16,
+  `#![deny(unsafe_code)]`) and new `src/session/idle.rs` (global v2,
+  manager/notification dispatch, manager destroy keeping notifications,
+  notification destroy/connection cleanup, seat validation, once-per-loop
+  bounded sync and `next_timeout()` earliest deadline, activity/resume flush),
+  plus minimal hooks in `src/session/mod.rs` (module/field/two initializers,
+  global creation, disconnect cleanup, poll deadline, loop sync),
+  `src/session/hooks.rs` and `src/session/input_source.rs` (seat-input
+  activity only). Uses existing pinned `wayland-protocols 0.32.8` staging
+  types; no new crate, XML copy, dependency or `Cargo.lock` change. Tests:
+  7 pure `core::idle` unit tests; new `tests/ext_idle_notify.rs` 9 real
+  `wayland-client` tests; `tests/omarchy_court.rs` `idle_notify` warning
+  counter asserted 0 in all real-shell leaves plus new ignored court
+  `unmodified_omarchy_shell_idle_monitor_tracks_idle_and_seat_activity`.
+  Budget/footprint ceilings deliberately revised in the same change (see
+  `lab/budgets.env` and `docs/architecture-budget.md` D154).
+- **Validation commands and results (bounded lab, sequential):**
+  `./lab/run doctor` -> `doctor-1798502762` PASS (4 GiB RAM, zero swap, 2
+  CPUs, 256 PIDs, network disabled, image matches `lab/image.lock`);
+  `./lab/run fmt` -> `fmt-1798503379` PASS; `./lab/run clippy` ->
+  `clippy-1798503385` PASS; extra feature clippy
+  `./lab/run shell -- sh -c 'cargo clippy --locked --offline -j 2
+  --all-targets --features lab-hooks -- -D warnings'` -> `shell-1798503406`
+  PASS; focused pure unit `./lab/run shell -- sh -c 'cargo test --locked
+  --offline --features lab-hooks --lib core::idle::tests -- --nocapture'` ->
+  `shell-1798503700` **7 passed / 0 failed**; focused integration
+  `./lab/run shell -- sh -c 'cargo test --locked --offline --features
+  lab-hooks --test ext_idle_notify -- --test-threads=1 --nocapture'` ->
+  `shell-1798503703` **9 passed / 0 failed** (6.91 s); full `./lab/run test`
+  -> `test-1798503519` **530 passed / 0 failed / 46 ignored** (prior
+  514/0/45; duration 76 s, peak 2,497,056,768 B, oom 0); `./lab/run
+  omarchy-court` -> `omarchy-court-1798503624` **PASS 7 passed / 0 failed**
+  (test 64.95 s, container 71 s, peak 597,700,608 B, oom 0; all leaves
+  `warn_idle_notify=0`; new leaf summary
+  `lab/artifacts/omarchy-court-1798503624/omarchy-court-real-omarchy-shell-idle-notify.txt`:
+  isolated `shell.json` `screensaver=1 lock=0`, `idle:true`/`inIdleCycle:true`
+  -> synthetic pointer seat input -> `idle:false` -> re-armed
+  `idle:true`, `elapsed_ms=2466`). `./lab/run budget` -> `budget-1798503606`
+  **PASS** (duration 11 s, peak 407,764,992 B, oom 0, ready RSS 4,740/6,144
+  KiB, idle CPU 0 ns/ctx 0); `./lab/run footprint` -> `footprint-1798503515`
+  **`budget_verdict=yes`** (baseline RSS 4,764/6,144 KiB). The pre-change
+  warning remains preserved at
+  `lab/artifacts/omarchy-court-1798502297/omarchy-court-hypr-ipc-qs.out:23`.
+- **Measured budgets/footprint (deliberate revision):** authority
+  **41,629/42,500 SLOC** in 48 files (+437; was 41,192/41,200; 871
+  headroom), `src/session/mod.rs` raw **6,816/6,830**, deployment
+  **50,546/51,600 SLOC** (+437; was 50,109/50,200; 1,054 headroom), renderer
+  1,936/1,980, nested presenter 1,214/1,225, adapter Rust 3,506/3,550, Lua
+  shim 777/800, client presentation 2,261/2,360; authority unstripped
+  **35,808,120/37,300,000 B**, stripped **4,097,256/4,220,000 B**,
+  deployment stripped **5,206,880/5,340,000 B**, Lua adapter 2,074,896/
+  2,500,000 and 616,920/1,048,576 B, Hyprland adapter 1,708,896/1,760,000
+  and 492,704/512,000 B; deps 64 normal/70 all/125 lock, hook strings absent.
+- **Non-claims:** bounded authority idle-notification subset only; no
+  `zwp_idle_inhibit_manager_v1`, presence sensor, physical GPU/DRM/input/seat/
+  login, PAM/screensaver/lock process implementation or GUI screensaver/lock
+  integration; `get_input_idle_notification` has identical no-inhibitor
+  semantics honestly because no inhibitors exist; agent target-bound input is
+  not activity; lock-screen input is activity and lock transitions are not;
+  real-shell evidence uses `qs ipc call -- idle status` because shell
+  `console.log` idle lines are suppressed by `QT_LOGGING_RULES=*.debug=false`;
+  no full Omarchy shell/desktop certification.

@@ -304,6 +304,7 @@ impl SessionState {
                     self.note_input_rejected(InputCommandKind::Key);
                     return Some("err usage: synthetic-key KEYCODE pressed|released\n".to_string());
                 };
+                self.note_idle_activity();
                 match self.synthetic_key(key, pressed) {
                     Ok(InputResult::Applied) => {
                         self.synthetic_input_events = self.synthetic_input_events.saturating_add(1);
@@ -338,6 +339,7 @@ impl SessionState {
                             .to_string(),
                     );
                 };
+                self.note_idle_activity();
                 let result = self.synthetic_modifiers(values[0], values[1], values[2], values[3]);
                 if result == InputResult::Applied {
                     self.synthetic_input_events = self.synthetic_input_events.saturating_add(1);
@@ -356,6 +358,7 @@ impl SessionState {
                     self.note_input_rejected(InputCommandKind::PointerMove);
                     return Some("err usage: synthetic-pointer-move X Y\n".to_string());
                 };
+                self.note_idle_activity();
                 match self.synthetic_pointer_move(x, y) {
                     Ok(()) => {
                         self.synthetic_input_events = self.synthetic_input_events.saturating_add(1);
@@ -384,6 +387,7 @@ impl SessionState {
                         "err usage: synthetic-pointer-button BUTTON pressed|released\n".to_string(),
                     );
                 };
+                self.note_idle_activity();
                 match self.synthetic_pointer_button(button, pressed) {
                     Ok(InputResult::Applied) => {
                         self.synthetic_input_events = self.synthetic_input_events.saturating_add(1);
@@ -418,6 +422,7 @@ impl SessionState {
                     self.note_input_rejected(InputCommandKind::PointerAxis);
                     return Some("err usage: synthetic-pointer-axis AXIS VALUE\n".to_string());
                 };
+                self.note_idle_activity();
                 match self.synthetic_pointer_axis(axis, value) {
                     Ok(InputResult::Applied) => {
                         self.synthetic_input_events = self.synthetic_input_events.saturating_add(1);

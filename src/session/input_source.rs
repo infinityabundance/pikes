@@ -673,6 +673,7 @@ impl SessionState {
                     self.reject_input_source("keyboard capability not announced");
                     return;
                 }
+                self.note_idle_activity();
                 match self.synthetic_key(code, pressed) {
                     Ok(result) => result,
                     Err(_) => {
@@ -686,6 +687,7 @@ impl SessionState {
                     self.reject_input_source("keyboard capability not announced");
                     return;
                 }
+                self.note_idle_activity();
                 self.synthetic_modifiers(values[0], values[1], values[2], values[3])
             }
             InputSourceLine::PointerMove { x, y } => {
@@ -693,6 +695,7 @@ impl SessionState {
                     self.reject_input_source("pointer capability not announced");
                     return;
                 }
+                self.note_idle_activity();
                 match self.synthetic_pointer_move(x, y) {
                     Ok(()) => InputResult::Applied,
                     Err(_) => {
@@ -706,6 +709,7 @@ impl SessionState {
                     self.reject_input_source("pointer capability not announced");
                     return;
                 }
+                self.note_idle_activity();
                 match self.synthetic_pointer_button(button, pressed) {
                     Ok(result) => result,
                     Err(_) => {
@@ -719,6 +723,7 @@ impl SessionState {
                     self.reject_input_source("pointer capability not announced");
                     return;
                 }
+                self.note_idle_activity();
                 match self.synthetic_pointer_axis(axis, value) {
                     Ok(result) => result,
                     Err(_) => {

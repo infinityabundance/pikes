@@ -259,7 +259,12 @@ Observed facts (source + Quickshell binary strings):
   (`plugins/lock/Service.qml:492,526`), PAM via `Quickshell.Services.Pam`
   (`:4`), `ext_session_lock_manager_v1`.
 - Idle: `IdleMonitor` in idle and lock services (`services/idle/Service.qml:273`,
-  `lock/Service.qml:889`) → `ext_idle_notifier_v1`; Pikes does not implement it.
+  `lock/Service.qml:889`) → `ext_idle_notifier_v1`; D154 implements the
+  bounded authority `ext-idle-notify-v1` v2 notification subset (no
+  `zwp_idle_inhibit_manager_v1`; real unmodified-shell `IdleMonitor`
+  idle/active/re-arm observed in `omarchy-court-1798503624` PASS 7/0 with
+  `warn_idle_notify=0`; `docs/contracts.md` §63). Screensaver/lock process
+  orchestration and `screensaver.py` inhibitors remain unimplemented.
 - Foreign toplevel: `Quickshell.Wayland ToplevelManager` in
   `services/AppLibrary.qml:279`, `bar/widgets/ActiveWindow.qml:12`,
   `plugins/agents/Panel.qml:1320`; Quickshell binary binds

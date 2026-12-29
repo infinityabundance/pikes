@@ -9263,3 +9263,95 @@ accelerated paths.
   Lua, arbitrary commands, `hyprctl` or `ext-idle-notify-v1`; foreign
   toplevel v3 only; focus-grab/global-shortcut/lock branches are bounded
   authority subsets.
+
+## 63. Bounded `ext-idle-notify-v1` (v2) authority support (D154)
+
+- **Global and versions.** The authority advertises `ext_idle_notifier_v1`
+  at version 2 using the pinned `wayland-protocols 0.32.8` staging server
+  types (no new crate, XML copy or `Cargo.lock` package). Implemented
+  requests are `destroy`, `get_idle_notification(timeout, seat)` and the v2
+  `get_input_idle_notification(timeout, seat)`; `ext_idle_notification_v1`
+  implements `destroy` and emits `idled`/`resumed`. Pikes does **not**
+  advertise `zwp_idle_inhibit_manager_v1`, so no idle inhibitor can exist;
+  both construction requests therefore have identical no-inhibitor semantics
+  honestly (documented rather than pretending an inhibitor implementation).
+- **Pure state machine.** `src/core/idle.rs` is pure deterministic state
+  (`#![deny(unsafe_code)]`, no protocol handles, clocks, threads, descriptors
+  or renderer access). A notification starts not idle with monotonic
+  millisecond deadline `creation_ms + timeout_ms`; a zero timeout is valid
+  and becomes idle on the next sync at the same timestamp. Genuine activity
+  emits exactly one `resumed` for each idle record and restarts every
+  active record's timeout from the activity timestamp. `sync(now_ms)` emits
+  exactly one `idled` for each active record whose deadline elapsed, ordered
+  by `(deadline_ms, id)`, and never emits a duplicate `idled` without an
+  intervening `resumed` or `resumed` before `idled`. Removing a notification
+  or a connection drops records without events.
+- **Bounds.** At most 16 managers globally / 4 per connection and at most 64
+  live notification records globally / 16 per connection (shared pure
+  constants). Over-limit manager bind or notification creation fails closed
+  with a protocol error on the manager (`0`, descriptive message) and adds
+  no state. A manager `destroy` removes only the manager record:
+  notification objects remain valid and continue emitting events. A
+  notification `destroy` removes its record; client disconnect drops the
+  connection's managers/notifications. All requests initialize their new
+  object before posting an error so the connection fails cleanly.
+- **Seat validation.** The request's `wl_seat` must be alive and bound to
+  the requesting accepted connection (`seat_bindings`). Invalid or foreign
+  seats fail closed with a manager protocol error and add no notification
+  state; wire object scoping additionally rejects unknown/foreign/non-seat
+  object ids before authority dispatch. Existing notifications belong to
+  the single authority seat and stay valid while the client lives.
+- **Activity definition.** Only genuine seat user input updates idle
+  activity: the lab synthetic keyboard/pointer/modifier/button/axis hooks
+  and valid normalized events from the trusted physical input source
+  (`input.sock`). The authorized agent target-bound `input` control
+  primitive, layout/WM/control operations, lock engagement/unlock
+  transitions and input-source held-state release cleanup do not count as
+  activity. Pointer motion counts; key/button press and release count. If
+  pointer motion has no focused client surface it is still seat activity.
+- **Event loop and timing.** `sync_idle()` runs once per event-loop iteration
+  immediately before `flush_clients()`; it returns immediately when no
+  notification objects exist, flushes at most the notification record bound
+  (64) events per call and adds no threads, timer sources or busy polling.
+  The earliest active deadline is folded into the existing `next_timeout()`
+  poll budget so `idled` wakes the loop at the deadline; activity and
+  creation are bounded work on existing input/control/display paths and do
+  not block frame or input dispatch. Lock state neither clears nor pauses
+  notifications: Omarchy's idle service drives its screensaver/lock cycle
+  from `idled`, and lock-screen seat input is activity. Worker SIGKILL and
+  replacement preserve notifications on the original client connection
+  because the state is authority-owned.
+- **Tests and real-shell evidence.** Default regression
+  `tests/ext_idle_notify.rs` (9 real `wayland-client` tests: v2 discovery,
+  `get_idle_notification` and `get_input_idle_notification`, zero timeout,
+  timeout restart before deadline, resumed/re-arm, multiple timeouts order,
+  manager destroy preserving notifications and notification destroy freeing
+  slots, per-connection 16/global 64 bounds and disconnect cleanup,
+  foreign-seat fail-closed isolation, lock timer preservation and lock-screen
+  activity, worker SIGKILL recovery preserving state/connection, and agent
+  target-bound input not resetting the seat idle timer) plus 7 pure
+  `core::idle` unit tests. The real unmodified Omarchy shell court
+  `unmodified_omarchy_shell_idle_monitor_tracks_idle_and_seat_activity`
+  (`omarchy-court-1798503624`) copies the pinned default `shell.json` into
+  the court private home with `idle.screensaver=1, idle.lock=0`, observes
+  Quickshell `IdleMonitor` idle (`inIdleCycle=true`) through `qs ipc
+  call -- idle status`, sends synthetic seat input and observes
+  `idle:false`, then observes re-armed `idle:true`; all real-shell leaves
+  count `warn_idle_notify=0`.
+- **Non-claims.** Bounded notification semantics only; no
+  `zwp_idle_inhibit_manager_v1` inhibitors, no presence sensor, no
+  GPU/DRM/physical input or seat manager, no PAM/screensaver/lock process
+  implementation in the authority, no claim that `omarchy-launch-screensaver`,
+  `omarchy-system-lock` or `screensaver.py` work in the minimal image (these
+  remain absent/not executed), no GUI screensaver or lock integration claim,
+  no claim that shell `console.log` idle lines are visible under the court's
+  `QT_LOGGING_RULES=*.debug=false` (structured `qs ipc idle status` is the
+  observable truth), and no general Omarchy shell/desktop certification.
+- **Reverse if:** an idle notification emits duplicate `idled`/`resumed` or
+  `resumed` before `idled`; timeout 0 fails to idle promptly; activity before
+  the deadline fails to restart; agent target-bound input or layout/control/
+  lock transitions reset the timer; over-bound creation panics or grows
+  state; manager destroy invalidates notifications; disconnect leaks records;
+  lock state pauses/clears notifications; worker replacement resets state/
+  connection; or the real unmodified shell logs the idle-notify unsupported
+  warning.
