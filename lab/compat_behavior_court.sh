@@ -101,14 +101,14 @@ printf 'tool\tquickshell=%s\n' "$QUICKSHELL" >> "$OUT/behavior.txt"
 #  - config acceptance / IPC: validated translated config produces equivalent
 #    observable behavior and observed shell IPC workflows complete.
 emit_open behavior.clipboard.transfer "real_wl_clipboard_utilities_proven_in_isolated_pikes_session_but_stock_omarchy_clipboard_plugin_and_quickshell_shell_not_executed;wl_paste=${WL_PASTE};wl_copy=${WL_COPY}"
-emit_open behavior.subsurface.composition "no_synchronized_subsurface_probe;pikes_presence_only_not_behavior"
-emit_open behavior.global_shortcuts.workflow "requires_unmodified_stock_omarchy_shell_with_hyprland_global_shortcuts_protocol"
-emit_open behavior.focus_grab.interaction "requires_unmodified_stock_omarchy_shell_dock_popup_focus_probe"
+emit_open behavior.subsurface.composition "deterministic_real_client_synchronized_subsurface_evidence_exists_but_full_toolkit_shell_behavioral_probe_not_run"
+emit_open behavior.global_shortcuts.workflow "unmodified_shell_registers_46_shortcuts_and_combined_real_shell_lua_super_space_trigger_proven_but_full_stock_shortcut_workflow_not_proven"
+emit_open behavior.focus_grab.interaction "unmodified_shell_dock_settings_outside_click_dismissal_proven_but_full_stock_popup_workflow_not_proven"
 emit_open behavior.night_light.color_adjust "requires_renderer_backend_color_transform_probe;hyprsunset=${HYPRSUNSET}"
-emit_open behavior.layer_shell.stock_shell "requires_stock_omarchy_shell_execution;waybar_real_panel_subset_lives_in_separate_layer-court;quickshell=${QUICKSHELL}"
-emit_open config.accepted "reference_guest_no_configerrors_observed_but_no_pikes_validated_translation_behavior_probe"
-emit_open ipc.surface "reference_hyprland_sockets_observed_but_no_observed_omarchy_shell_ipc_workflow_probe"
-emit_open ipc.hyprctl "reference_hyprctl_query_observed_but_pikes_semantic_workflow_probe_missing"
+emit_open behavior.layer_shell.stock_shell "unmodified_shell_base_layers_and_ipc_partial_proof_but_full_stock_shell_plugin_and_menu_workflow_not_proven;waybar_real_panel_subset_lives_in_separate_layer-court;quickshell=${QUICKSHELL}"
+emit_open config.accepted "real_pinned_lua_config_translated_and_installed_with_native_binding_effects_proven_but_full_config_acceptance_behavior_probe_not_run"
+emit_open ipc.surface "real_unmodified_shell_consumed_closed_hyprland_socket_adapter_but_full_observed_shell_ipc_workflow_not_proven"
+emit_open ipc.hyprctl "bounded_hyprctl_shim_claims_six_options_devices_j_queries_and_dispatch_but_general_observed_hyprctl_workflow_not_proven"
 
 # Cross-check that every required behavioral row in the manifest has a court line.
 MISSING="$(awk -F '\t' 'NR == FNR { if ($1 == "court") have[$2] = 1; next } /^#/ || /^schema=/ || /^[[:space:]]*$/ { next } $2 ~ /^required_/ && $3 == "yes" && $4 ~ /^behavioral:/ && !($1 in have) { print $1 }' "$OUT/behavior.txt" "$MANIFEST")"

@@ -12417,3 +12417,17 @@ no host devices, no Python). Artifacts are fresh under `lab/artifacts/`.
   deps 64/70/125; ready RSS 4,952/6,144 KiB (budget), baseline 4,668/6,144
   KiB (footprint); idle CPU 0 ns / 0 ctx. See `docs/decisions.md` D169 and
   `docs/contracts.md` §75.
+
+### D170 evidence — compatibility manifest and behavioural-court reconciliation
+
+- **Fresh D170 validation (bounded lab):** `compat-behavior-1798521681`
+  `result=OPEN open=9 pass=0 scope=behavioral-courts-open-not-fake-pass`
+  (exit 3 by design); `compat-gate-1798521686`
+  `mode=gate-self-test result=PASS`; `compat-court-1798521691`
+  `mode=self-test result=PASS`.
+- **Change.** `protocol.hyprland_toplevel_mapping_manager_v1` reclassified from
+  `intentional_exclusion` to `required_omarchy`/`required_for_gate=yes` with
+  pinned Quickshell consumer and D148/real-shell evidence; all nine required
+  behavioural rows remain OPEN with reasons updated to existing partial
+  unmodified-shell/Lua/adapter evidence. No production or budget change; D169
+  budget/footprint remain current.

@@ -12156,3 +12156,30 @@ integration or model is implemented.
   ancestors/child order incorrectly, fails exact tiled geometry, loses
   layout-intent invalidation/equality, or the unmodified pinned Lua court
   drops the binding or reports an adapter dispatch.
+
+## D170 — Compatibility manifest and behavioural-court reconciliation (C0)
+
+- **Problem.** The pinned compatibility manifest still classified
+  `protocol.hyprland_toplevel_mapping_manager_v1` as an `intentional_exclusion`
+  despite D148 implementing it for the observed unmodified pinned Quickshell
+  consumer, and the behavioural court's OPEN reasons no longer reflected
+  existing partial executable evidence (real unmodified shell/Lua courts),
+  risking an outdated denominator and misleading gap descriptions.
+- **Fix.** `lab/compat-requirements/requirements-v3.tsv` reclassifies
+  `protocol.hyprland_toplevel_mapping_manager_v1` as `required_omarchy` /
+  `required_for_gate=yes` with the observed `shell/plugins/dock/Dock.qml:100`
+  consumer, D148 bounded authority support and `warn_hyprland_toplevel_mapping=0`
+  real-shell court evidence. `lab/compat_behavior_court.sh` keeps all nine
+  required behavioural rows **OPEN / pass=0** (no inflated percentage) but
+  updates each reason to name the existing partial court evidence and the
+  still-missing end-to-end probe (stock clipboard plugin, full toolkit/shell
+  workflow, night-light renderer transform, full config acceptance, general
+  `hyprctl`/shell IPC). No production source, protocol, dependency or budget
+  change.
+- **Validation (fresh bounded lab):** `compat-behavior-1798521681` OPEN 9/0
+  (exit 3 as designed, not a fake pass); `compat-gate-1798521686`
+  `mode=gate-self-test result=PASS`; `compat-court-1798521691`
+  `mode=self-test result=PASS`.
+- **Reverse if:** the manifest drops/re-excludes the observed toplevel-mapping
+  consumer, a behavioural row becomes PASS without a real paired probe, or
+  `compat-behavior`/gate self-tests stop reporting fail-closed results.
