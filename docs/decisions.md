@@ -12741,3 +12741,74 @@ integration or model is implemented.
   selection movement and Return activation, the fixture no longer selects
   first on map, or the court relies on a keymap that hides GTK keybinding
   lookup failures instead of asserting real navigation.
+
+## D179 — Modifier-less non-typing key bindings (media/brightness/PRINT)
+
+- **Findings.** The D177 usability court observed that real pinned Omarchy
+  media/brightness/PRINT defaults are single-token (no-modifier) chords.
+  The adapter rejected every chord without a modifier (`parse_chord`
+  `chord needs a modifier and a key`) and the authority rejected
+  `modifiers == 0` (`invalid_modifiers`). In the unmodified pinned config
+  (`252` bind calls) the bare tokens are `PRINT`, `XF86Calculator`,
+  `XF86Display` and `XF86PowerOff` (4 records skipped at `keys_unsupported`;
+  the other 2 `keys_unsupported` are `SUPER+mouse_down/up`). The remaining
+  bare XF86 media/brightness/touchpad defaults carry `locked`/`repeating`
+  options and stay `option_unsupported:38`. The Lua shim and adapter binary
+  already pass bind tokens through unchanged, so no shim change was needed.
+- **Implementation.** `src/compat_adapter/protocol.rs` `parse_chord` accepts a
+  single bare token only for dedicated non-typing keys: recognized `XF86*`
+  tokens and `PRINT`/`PRINTSCREEN`/`SYSRQ`, `PAUSE`/`MENU`/`COMPOSE`. Bare
+  letters, digits, `RETURN`/`TAB`/`SPACE`/`ESCAPE`, navigation/arrows,
+  `F1`–`F12`, `code:N` and unknown tokens still fail with the unchanged
+  message; modified chords keep the existing modifier rule.
+  `src/core/bindings.rs` adds `supported_bare_keycode` for the matching
+  keycode set (99, 113–116, 119, 127, 140, 161, 163–166, 201, 224–225,
+  227–230, 248, 530–532) and `validate_chord` now rejects `modifiers == 0`
+  only when the keycode is not in that set (`invalid_modifiers`). Shift-10
+  `packed_key` already keeps `modifiers == 0` distinct from shifted chords;
+  lookup/dispatch works with `depressed == 0`, configured tables still
+  replace defaults, and lock/focus gating is unchanged. No protocol
+  version/field, crate, dependency or Lua shim change.
+- **Tests.** `tests/compat_lua_adapter.rs` adds bare media/PRINT parser
+  acceptance, rejection of bare typing/F-keys/`code:N`, shim translation/
+  encoding (`modifiers=0`) and an authority test installing bare alias/native/
+  global records, dispatching them without modifiers and rejecting bare
+  typing keycodes (`invalid_modifiers`). `tests/usability_court.rs` replaces
+  the D177 plain-single-token SKIP with a PASS: minimal config binds bare
+  `XF86AudioRaiseVolume`/`XF86MonBrightnessUp`/`PRINT` to safe proof commands
+  plus one `{ locked = true }` bind (skipped) and one native bind, installs
+  `records=4 native=1 aliases=3 skipped=1`, dispatches queued 0→3 and writes
+  exact proof lines `USABILITY_VOLUME_UP`, `USABILITY_BRIGHTNESS_UP`,
+  `USABILITY_SCREENSHOT`; system effects remain SKIP. Pinned install counts
+  updated in `tests/lua_adapter_court.rs`, `tests/omarchy_court.rs` and
+  `tests/usability_court.rs` to `records=158 native=49 aliases=69 globals=40
+  skipped=94` (`keys_unsupported:2`, `option_unsupported:38`).
+- **Validation (fresh bounded lab, `./lab/run` only):**
+  `doctor-1798539524` PASS (uid 1000; 4 GiB/0 swap/2 CPU/256 PID, no
+  network/host paths); `fmt-1798539795` PASS; `clippy-1798539798` PASS;
+  focused `shell-1798539697` compat_lua_adapter 21/0 PASS;
+  `lua-adapter-court-1798539714` PASS (158/49/69/40 skipped=94,
+  `keys_unsupported:2`); `omarchy-court-1798539877` **7/0 PASS** (first
+  attempt `omarchy-court-1798539728` 6/1 on a stale aliases `66` assertion in
+  the test, corrected with no production change);
+  `usability-court-1798539723`, `-1798540021`, `-1798540023` PASS 3/3
+  deterministic; focused `shell-1798539935` input_source 10/0 PASS;
+  `test-1798539940` **595 passed / 0 failed / 47 ignored** (73 s, peak
+  2,492,993,536 B, swap.max=0, oom_kill=0); `budget-1798539816` **PASS**
+  (53 s, peak 1,071,104,000 B, oom_kill=0); `footprint-1798540016`
+  `budget_verdict=yes`. Note `footprint`/`test` re-run after `omarchy-court`
+  assertion fix left production binaries unchanged.
+- **Budget / footprint.** Authority production **42,640 / 43,100 SLOC** in 49
+  files (`src/session/mod.rs` raw 6,817/6,830 unchanged); adapter Rust
+  4,019/4,030; Lua shim 790/800; client presentation 3,271/3,300; renderer
+  1,936/1,980; nested presenter 1,266/1,300; deployment **53,132 / 53,800
+  SLOC**; authority unstripped 36,562,984/37,300,000 B; stripped
+  4,273,832/4,300,000 B (26,168 B headroom); deployment stripped
+  5,410,176/5,430,000 B (19,824 B headroom); adapter 2,094,448/2,500,000 B
+  and 621,168/1,048,576 B; Hyprland adapter 1,848,240/1,925,000 B and
+  515,176/536,000 B; deps 64/70/125; ready RSS 5,492/6,144 KiB (budget),
+  baseline 5,420/6,144 KiB (footprint); idle CPU 0 ns / 0 ctx. No ceiling
+  revision.
+- **Reverse if:** bare typing keys install or dispatch, bare non-typing
+  records collide with modified chords, lock/focus isolation degrades,
+  pinned counts drift without evidence, or budget/footprint gates fail.

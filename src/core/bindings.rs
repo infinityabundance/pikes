@@ -96,6 +96,38 @@ pub fn supported_keycode(keycode: u32) -> bool {
     (1..=MAX_KEYCODE).contains(&keycode)
 }
 
+/// Dedicated non-typing keys (XF86 media/brightness/touchpad/calculator/
+/// display/eject/power, Print, Pause, Menu) may be bound without a modifier.
+/// Typing keys still require at least one modifier.
+pub fn supported_bare_keycode(keycode: u32) -> bool {
+    matches!(
+        keycode,
+        99 | 113
+            | 114
+            | 115
+            | 116
+            | 119
+            | 127
+            | 140
+            | 161
+            | 163
+            | 164
+            | 165
+            | 166
+            | 201
+            | 224
+            | 225
+            | 227
+            | 228
+            | 229
+            | 230
+            | 248
+            | 530
+            | 531
+            | 532
+    )
+}
+
 /// Precomputed lookup key for a validated chord (modifier mask and keycode).
 /// Keycodes occupy the low 10 bits so modifiers never collide with higher
 /// keycodes (up to `MAX_KEYCODE = 0x3ff`).
@@ -105,11 +137,14 @@ fn packed_key(keycode: u32, modifiers: u32) -> u32 {
 
 /// Validate a modifier mask and a keycode for a binding chord.
 pub fn validate_chord(keycode: u32, modifiers: u32) -> Result<(), BindError> {
-    if modifiers == 0 || modifiers & !MOD_ALLOWED_MASK != 0 {
+    if modifiers & !MOD_ALLOWED_MASK != 0 {
         return Err(BindError::InvalidModifiers);
     }
     if !supported_keycode(keycode) {
         return Err(BindError::InvalidKeycode);
+    }
+    if modifiers == 0 && !supported_bare_keycode(keycode) {
+        return Err(BindError::InvalidModifiers);
     }
     Ok(())
 }
@@ -551,6 +586,51 @@ mod tests {
             table.match_action(28, MOD_SUPER),
             Some(before.records()[0].action.clone())
         );
+    }
+
+    #[test]
+    fn bare_non_typing_chords_install_and_typing_keys_stay_rejected() {
+        let mut table = BindingTable::new();
+        let summary = table
+            .install(vec![
+                native(99, 0, WmCommand::FocusNext),
+                native(115, 0, WmCommand::FocusPrev),
+                BindingRecord {
+                    keycode: 116,
+                    modifiers: 0,
+                    action: BindingAction::DispatchAlias("c0".to_string()),
+                },
+            ])
+            .expect("bare non-typing install");
+        assert_eq!(summary.records, 3);
+        assert_eq!(
+            table.match_action(99, 0),
+            Some(BindingAction::Native(WmCommand::FocusNext))
+        );
+        assert_eq!(
+            table.match_action(115, 1 << 7),
+            Some(BindingAction::Native(WmCommand::FocusPrev))
+        );
+        assert_eq!(
+            table.match_action(116, 0),
+            Some(BindingAction::DispatchAlias("c0".to_string()))
+        );
+        assert_eq!(table.match_action(99, MOD_SHIFT), None);
+        for keycode in [1, 15, 28, 30, 57, 63, 105, 111, 125, 1023] {
+            assert_eq!(
+                table.install(vec![native(keycode, 0, WmCommand::FocusNext)]),
+                Err(BindError::InvalidModifiers),
+                "bare keycode {keycode}"
+            );
+        }
+        for keycode in [
+            99, 113, 114, 115, 116, 119, 127, 140, 161, 201, 225, 248, 530,
+        ] {
+            assert!(supported_bare_keycode(keycode), "bare {keycode}");
+        }
+        for keycode in [0, 1, 28, 30, 57, 63, 105, 111, 125, 1024] {
+            assert!(!supported_bare_keycode(keycode), "not bare {keycode}");
+        }
     }
 
     #[test]

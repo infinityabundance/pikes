@@ -12750,3 +12750,58 @@ no host devices, no Python). Artifacts are fresh under `lab/artifacts/`.
 - **Remaining unverified.** No physical GPU/presentation, Chromium/Firefox/
   Electron, nested or full Omarchy shell menu scope added by this change,
   unchanged from D177.
+
+### D179 evidence — modifier-less non-typing key bindings
+
+- **Fresh D179 validation (bounded lab, `./lab/run` only):**
+  `doctor-1798539524` PASS (cgroup v2 uid 1000, memory.max=4 GiB,
+  memory.swap.max=0, cpu.max=200000 100000, pids.max=256, no host
+  display/devices/network); `fmt-1798539795` PASS; `clippy-1798539798` PASS
+  (`--all-targets -D warnings`); focused `shell-1798539697`
+  compat_lua_adapter 21/0 PASS; `lua-adapter-court-1798539714` PASS
+  (`records=158 native=49 aliases=69 globals=40 skipped=94`,
+  `keys_unsupported:2`, `option_unsupported:38`, adapter log
+  `event install_ok reload=0 gen=1 records=158 native=49 aliases=69 skipped=94
+  duplicate_shadows=0 globals=40`); `omarchy-court-1798539877` **7/0 PASS**
+  (first attempt `omarchy-court-1798539728` failed 6/1 at a stale test
+  assertion expecting aliases 66; corrected assertion only);
+  `usability-court-1798539723`, `-1798540021`, `-1798540023` PASS 3/3
+  deterministic (matrix lines `omarchy_pinned_install PASS ... records=158
+  native=49 aliases=69 globals=40 skipped=94 rejected=0` and
+  `omarchy_plain_singlekey_chords PASS ... chords=[XF86AudioRaiseVolume,
+  XF86MonBrightnessUp,PRINT] records=4 native=1 aliases=3 skipped=1
+  adapter_dispatch_queued=0->3
+  proof=[USABILITY_VOLUME_UP,USABILITY_BRIGHTNESS_UP,USABILITY_SCREENSHOT]`);
+  focused `shell-1798539935` input_source 10/0 PASS; `test-1798539940`
+  **595 passed / 0 failed / 47 ignored** (73 s, peak 2,492,993,536 B,
+  swap.max=0, oom_kill=0); `budget-1798539816` **PASS** (53 s, peak
+  1,071,104,000 B, swap.max=0, oom_kill=0); `footprint-1798540016`
+  `budget_verdict=yes`.
+- **Behavior evidence.** Pinned install `keys_unsupported` dropped 6→2
+  (4 bare tokens `PRINT`/`XF86Calculator`/`XF86Display`/`XF86PowerOff` now
+  install; remaining 2 are `SUPER+mouse_down/up`). Bare proof config
+  installed 3 bare aliases + 1 native and skipped the locked-option bind
+  (`option_unsupported`); bare key taps with `depressed=0` queued 3 adapter
+  dispatches (`adapter_dispatch_queued=0->3`) and wrote exact proof lines
+  `USABILITY_VOLUME_UP`, `USABILITY_BRIGHTNESS_UP`, `USABILITY_SCREENSHOT`,
+  with adapter log commands `echo USABILITY_*`; `UNEXPECTED_MUTE` absent.
+  Authority focused tests reject bare RETURN/A/F5/arrow keycodes with
+  `invalid_modifiers` while bare alias/native/global records install and
+  dispatch; locked session gating and configured-table replacement tests
+  remain PASS.
+- **Budget / footprint (fresh).** Authority production **42,640/43,100 SLOC**
+  in 49 files (`src/session/mod.rs` raw 6,817/6,830 unchanged); adapter Rust
+  4,019/4,030; Lua shim 790/800; client presentation 3,271/3,300; renderer
+  1,936/1,980; nested presenter 1,266/1,300; deployment **53,132/53,800
+  SLOC**; authority unstripped 36,562,984/37,300,000 B; stripped
+  4,273,832/4,300,000 B; deployment stripped 5,410,176/5,430,000 B; adapter
+  2,094,448/2,500,000 B and 621,168/1,048,576 B; Hyprland adapter
+  1,848,240/1,925,000 B and 515,176/536,000 B; deps 64/70/125; ready RSS
+  5,492/6,144 KiB (budget), baseline 5,420/6,144 KiB (footprint); idle CPU
+  0 ns / 0 ctx. No ceiling revision.
+- **Remaining unverified / SKIP.** Pinned media defaults carrying
+  `locked`/`repeating` options remain skipped (`omarchy_locked_repeating_options
+  result=SKIP reason=...`); actual audio/brightness/screenshot system effects
+  remain SKIP (no audio/DBus/backlight/UPower/hyprsunset/omasnap/slurp; grim
+  only optional compat layer); mouse/switch binds remain unsupported; no
+  physical GPU/seat/login test.

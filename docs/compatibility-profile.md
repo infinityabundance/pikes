@@ -68,7 +68,15 @@
   compose, live layout switching, worker recovery, lock isolation and Omarchy
   media/PRINT token install/dispatch proof; actual audio/brightness/screenshot
   system effects and plain single-token media/PRINT chords remain explicitly
-  SKIPped with reasons.
+  SKIPped with reasons. D179 adds modifier-less non-typing bindings: bare
+  `XF86*`, PRINT/PRINTSCREEN/SYSRQ, PAUSE and MENU/COMPOSE are accepted by
+  the adapter and validated by the authority only for non-typing keycodes
+  (bare typing keys/F-keys/`code:N` still rejected); pinned install is
+  `158 records (49 native/69 aliases/40 globals), skipped=94
+  (keys_unsupported:2, option_unsupported:38)` and `usability-court` proves
+  bare media/brightness/PRINT dispatch to safe proof commands while
+  `locked`/`repeating` options and actual system effects remain SKIP
+  (`docs/contracts.md` §83).
 
 # Part A — Laboratory profile (`pikes-omarchy-lab-profile/1`, implemented today)
 

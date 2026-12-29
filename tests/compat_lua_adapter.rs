@@ -85,6 +85,19 @@ fn chord_parser_matches_supported_keymap_names_and_code_syntax() {
         parse_chord("RETURN"),
         Err("chord needs a modifier and a key".to_string())
     );
+    assert_eq!(parse_chord("PRINT"), Ok((0, 99)));
+    assert_eq!(parse_chord("PrintScreen"), Ok((0, 99)));
+    assert_eq!(parse_chord("xf86audioraisevolume"), Ok((0, 115)));
+    assert_eq!(parse_chord("XF86MonBrightnessUp"), Ok((0, 225)));
+    assert_eq!(parse_chord("PAUSE"), Ok((0, 119)));
+    assert_eq!(parse_chord("MENU"), Ok((0, 127)));
+    for rejected in ["A", "5", "RETURN", "F5", "SPACE", "code:38", "XF86Bogus"] {
+        assert_eq!(
+            parse_chord(rejected),
+            Err("chord needs a modifier and a key".to_string()),
+            "bare {rejected:?}"
+        );
+    }
     assert_eq!(parse_chord("SUPER + XF86AudioMute"), Ok((MOD_SUPER, 113)));
     assert_eq!(
         parse_chord("SHIFT + XF86MonBrightnessUp"),
@@ -114,6 +127,33 @@ fn chord_parser_matches_supported_keymap_names_and_code_syntax() {
     assert_eq!(
         parse_chord("SUPER + A +"),
         Err("chord needs a modifier and a key".to_string())
+    );
+}
+
+#[test]
+fn shim_translates_bare_non_typing_keys_and_skips_bare_typing() {
+    let text = shim_text(&[
+        "bind\tPRINT\tScreenshot\texec\tomarchy-capture-screenshot\tdescription",
+        "bind\tXF86AudioRaiseVolume\tVolume up\tglobal\tomarchy:audio.raise\tdescription",
+        "bind\tXF86MonBrightnessUp\tBrightness up\tnative\tfocus_next\tdescription",
+        "bind\tRETURN\tTerminal\texec\tcmd\tdescription",
+        "bind\tA\tLetter\texec\tcmd\tdescription",
+    ]);
+    let report = parse_shim_output(&text).expect("parse bare shim");
+    let translation = translate(&report, "t1").expect("translate bare");
+    assert_eq!(translation.raw_binds, 5);
+    assert_eq!(translation.bindings.len(), 3);
+    assert_eq!(translation.alias_count, 1);
+    assert_eq!(translation.global_count, 1);
+    assert_eq!(translation.native_count, 1);
+    assert_eq!(translation.skipped_total, 2);
+    let reasons: std::collections::BTreeMap<_, _> =
+        translation.skipped_reasons.iter().cloned().collect();
+    assert_eq!(reasons.get("keys_unsupported"), Some(&2));
+    assert!(translation.bindings.iter().all(|b| b.modifiers == 0));
+    assert_eq!(
+        encode_install(7, &translation),
+        "install 7 3\nrec 0 99 alias t1-0\nrec 0 115 global omarchy:audio.raise\nrec 0 225 native focus_next\nend 7\n"
     );
 }
 
@@ -597,6 +637,66 @@ fn send_fragmented(client: &mut AdapterClient, text: &str) {
             thread::sleep(Duration::from_millis(1));
         }
     }
+}
+
+#[cfg(feature = "lab-hooks")]
+#[test]
+fn authority_bare_media_and_print_bindings_dispatch_and_typing_stays_guarded() {
+    let sess = SessionProc::launch_wm(1000, 3000, None);
+    sess.wait_epoch_running(1, T);
+    let mut client = AdapterClient::connect(&sess);
+    client.send(HELLO_LINE);
+    assert_eq!(client.recv(), "ok hello\n");
+    for (token, record) in [
+        (1u64, "rec 0 28 native focus_next"),
+        (2, "rec 0 30 native focus_next"),
+        (3, "rec 0 63 native focus_next"),
+        (4, "rec 0 105 native focus_next"),
+    ] {
+        assert_eq!(
+            install_records(&mut client, token, &[record]),
+            format!("err install token={token} reason=invalid_modifiers\n")
+        );
+    }
+    assert_eq!(sess.status()["bindings_installed"], "0");
+    let ok = install_records(
+        &mut client,
+        5,
+        &[
+            "rec 0 99 alias bare-print",
+            "rec 0 116 native workspace:1",
+            "rec 0 225 global omarchy:brightness.raise",
+        ],
+    );
+    assert_eq!(
+        ok,
+        "ok install token=5 gen=1 records=3 native=1 aliases=1 defaults=0\n"
+    );
+    let status = sess.status();
+    assert_eq!(status["bindings_records"], "3");
+    assert_eq!(status["bindings_native"], "1");
+    assert_eq!(status["bindings_aliases"], "1");
+    assert_eq!(status["bindings_globals"], "1");
+    let (press, release) = shortcut(&sess, 0, 99);
+    assert!(press.contains("consumed") && release.contains("consumed"));
+    assert_eq!(client.recv(), "dispatch bare-print\n");
+    assert_eq!(sess.status()["adapter_dispatch_queued"], "1");
+    let (press, release) = shortcut(&sess, 0, 116);
+    assert!(press.contains("consumed") && release.contains("consumed"));
+    let status = sess.wait_status(
+        |s| s.get("workspace") == Some(&"2".to_string()),
+        T,
+        "bare native workspace switch",
+    );
+    assert_eq!(status["adapter_dispatch_queued"], "1");
+    let (press, release) = shortcut(&sess, 0, 225);
+    assert!(press.contains("consumed") && release.contains("consumed"));
+    let status = sess.wait_status(
+        |s| s.get("adapter_dispatch_queued") == Some(&"1".to_string()),
+        T,
+        "bare global dispatch not forwarded to adapter",
+    );
+    assert_eq!(status["bindings_generation"], "1");
 }
 
 #[cfg(feature = "lab-hooks")]

@@ -1031,3 +1031,20 @@ values must be `verified:<outcome>[:<mechanism>]` in the differential gate.
   `lua-adapter-court-1798538285` PASS, `omarchy-court-1798538414` PASS 7/0;
   see `docs/decisions.md` D177, `docs/evidence.md` D177 and
   `docs/contracts.md` §82.
+- **D179 follow-up — modifier-less non-typing bindings:** adapter
+  `parse_chord` now accepts bare dedicated non-typing keys (`XF86*`,
+  PRINT/PRINTSCREEN/SYSRQ, PAUSE, MENU/COMPOSE) while bare typing keys,
+  F-keys and `code:N` still fail; authority `validate_chord` allows
+  `modifiers == 0` only for the matching non-typing keycode set. Pinned
+  unmodified Omarchy config now installs `records=158 native=49 aliases=69
+  globals=40 skipped=94` (`keys_unsupported:2`, `option_unsupported:38`),
+  adding bare `PRINT`/`XF86Calculator`/`XF86Display`/`XF86PowerOff`;
+  `usability-court` proves bare `XF86AudioRaiseVolume`/`XF86MonBrightnessUp`/
+  `PRINT` dispatch to safe proof commands (`0->3` queued, exact proof lines).
+  Pinned media defaults with `locked`/`repeating` options remain SKIPped and
+  actual audio/brightness/screenshot effects remain unverified. Fresh
+  `lua-adapter-court-1798539714` PASS, `omarchy-court-1798539877` 7/0 PASS,
+  `usability-court-1798540023` PASS deterministic, `test-1798539940`
+  595/0/47, `budget-1798539816` PASS, `footprint-1798540016`
+  `budget_verdict=yes`; see `docs/decisions.md` D179, `docs/evidence.md`
+  D179 and `docs/contracts.md` §83.

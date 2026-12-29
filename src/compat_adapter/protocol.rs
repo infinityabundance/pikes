@@ -679,14 +679,29 @@ fn parse_key_token(token: &str) -> Option<u32> {
 }
 
 /// Parse a chord such as `SUPER + RETURN`, `SUPER + SHIFT + code:10` or
-/// `SUPER + LEFT` into `(modifiers, keycode)`. Requires at least one known
-/// modifier and a keycode present in the authority's static keymap.
+/// `SUPER + LEFT` into `(modifiers, keycode)`. Modified chords require at
+/// least one known modifier; a bare token (no modifier) is accepted only for
+/// dedicated non-typing keys (`XF86*`, PRINT, PAUSE, MENU/COMPOSE).
 pub fn parse_chord(keys: &str) -> Result<(u32, u32), String> {
     if keys.is_empty() || keys.len() > MAX_KEYS_BYTES {
         return Err("invalid chord length".to_string());
     }
     let parts: Vec<&str> = keys.split('+').map(str::trim).collect();
-    if parts.len() < 2 || parts.iter().any(|p| p.is_empty()) {
+    if parts.len() == 1 {
+        let upper = parts[0].to_ascii_uppercase();
+        let bare = upper.starts_with("XF86")
+            || matches!(
+                upper.as_str(),
+                "PRINT" | "PRINTSCREEN" | "SYSRQ" | "PAUSE" | "MENU" | "COMPOSE"
+            );
+        if bare {
+            if let Some(keycode) = parse_key_token(parts[0]) {
+                return Ok((0, keycode));
+            }
+        }
+        return Err("chord needs a modifier and a key".to_string());
+    }
+    if parts.iter().any(|p| p.is_empty()) {
         return Err("chord needs a modifier and a key".to_string());
     }
     let mut modifiers = 0u32;

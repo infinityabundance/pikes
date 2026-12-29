@@ -48,9 +48,7 @@ const PINNED_TERM_LIST: &str =
 const BTN_LEFT: u32 = 272;
 const MOD_SHIFT: u32 = 1;
 const MOD_CTRL: u32 = 4;
-const MOD_ALT: u32 = 8;
 const MOD_NUMLOCK: u32 = 16;
-const MOD_SUPER: u32 = 64;
 const MOD_ALTGR: u32 = 128;
 
 const KEY_ESC: u32 = 1;
@@ -81,8 +79,6 @@ const KEY_DE_A_UMLAUT: u32 = 40;
 const KEY_LEFTSHIFT: u32 = 42;
 const KEY_X: u32 = 45;
 const KEY_Z: u32 = 44;
-const KEY_LEFTALT: u32 = 56;
-const KEY_LEFTMETA: u32 = 125;
 const KEY_C: u32 = 46;
 const KEY_B: u32 = 48;
 const KEY_F1: u32 = 59;
@@ -1862,129 +1858,72 @@ fn everyday_real_application_usability_court_summary() {
             s.get("adapter_connected").map(String::as_str) == Some("1")
                 && s.get("bindings_installed").map(String::as_str) == Some("1")
                 && status_u64(s, "bindings_generation") == 1
-                && status_u64(s, "bindings_records") == 154
+                && status_u64(s, "bindings_records") == 158
                 && status_u64(s, "bindings_native") == 49
-                && status_u64(s, "bindings_aliases") == 66
-                && status_u64(s, "bindings_globals") == 39
+                && status_u64(s, "bindings_aliases") == 69
+                && status_u64(s, "bindings_globals") == 40
                 && s.get("bindings_rejected").map(String::as_str) == Some("0")
         },
         "pinned Omarchy config installed by real pikes-compat-lua",
     );
     wait_adapter_log(
         &mut adapter,
-        "event install_ok reload=0 gen=1 records=154 native=49 aliases=66 skipped=98 duplicate_shadows=0 globals=39",
+        "event install_ok reload=0 gen=1 records=158 native=49 aliases=69 skipped=94 duplicate_shadows=0 globals=40",
         "pinned Omarchy install summary",
     );
     assert_eq!(initial["adapter_installs_ok"], "1");
     assert_eq!(initial["adapter_installs_rejected"], "0");
     lines.push(
-        "scenario=omarchy_pinned_install result=PASS adapter=pikes-compat-lua+lua-5.5.1 records=154 native=49 aliases=66 globals=39 skipped=98 rejected=0".to_string(),
+        "scenario=omarchy_pinned_install result=PASS adapter=pikes-compat-lua+lua-5.5.1 records=158 native=49 aliases=69 globals=40 skipped=94 rejected=0".to_string(),
     );
 
     let mut broker_b = InputBroker::connect(&sess_b);
     broker_b.hello("usability-lua-broker");
     wait_source_connected(&sess_b);
 
-    // Pinned single-token/option-bearing media defaults are skipped by the
-    // chord policy; prove that explicitly with a minimal config containing the
-    // same token spellings plus one valid native binding.
-    let unsupported_config = format!(
-        "hl.bind(\"XF86AudioRaiseVolume\", hl.dsp.global(\"omarchy:audio.raise\"), {{ locked = true }})\n\
-         hl.bind(\"XF86MonBrightnessUp\", hl.dsp.global(\"omarchy:brightness.raise\"))\n\
-         hl.bind(\"PRINT\", hl.dsp.exec_cmd(\"echo UNEXPECTED >> {proof}\"))\n\
+    // Bare non-typing pinned tokens (media/brightness/PRINT) install and
+    // dispatch to safe proof commands without modifiers; a locked option still
+    // follows the existing description-only option policy and is skipped.
+    let proof_config = format!(
+        "hl.bind(\"XF86AudioRaiseVolume\", hl.dsp.exec_cmd(\"echo USABILITY_VOLUME_UP >> {proof}\"))\n\
+         hl.bind(\"XF86MonBrightnessUp\", hl.dsp.exec_cmd(\"echo USABILITY_BRIGHTNESS_UP >> {proof}\"))\n\
+         hl.bind(\"PRINT\", hl.dsp.exec_cmd(\"echo USABILITY_SCREENSHOT >> {proof}\"))\n\
+         hl.bind(\"XF86AudioMicMute\", hl.dsp.exec_cmd(\"echo UNEXPECTED_MUTE >> {proof}\"), {{ locked = true }})\n\
          hl.bind(\"SUPER + LEFT\", hl.dsp.focus({{ direction = \"l\" }}))\n",
         proof = sh_quote(&fx.proof)
     );
-    fs::write(&fx.config, unsupported_config).expect("write unsupported single-token config");
+    fs::write(&fx.config, proof_config).expect("write bare shortcut proof config");
     adapter.send_line("reload");
     wait_adapter_log(
         &mut adapter,
-        "event install_ok reload=1 gen=2 records=1 native=1 aliases=0 skipped=3 duplicate_shadows=0 globals=0",
-        "single-token XF86/PRINT skip policy",
-    );
-    let plain_skip = wait_adapter_status(
-        &sess_b,
-        &mut adapter,
-        |s| {
-            status_u64(s, "bindings_generation") == 2
-                && status_u64(s, "bindings_records") == 1
-                && status_u64(s, "bindings_native") == 1
-                && status_u64(s, "bindings_rejected") == 0
-        },
-        "single-token skip install status",
-    );
-    assert_eq!(plain_skip["bindings_aliases"], "0");
-    let queued_before_plain = status_u64(&plain_skip, "adapter_dispatch_queued");
-    for code in [KEY_VOLUMEUP, KEY_BRIGHTNESSUP, KEY_PRINT] {
-        broker_b.tap(code);
-    }
-    thread::sleep(Duration::from_millis(80));
-    assert_eq!(
-        proof_line_count(&fx.proof, "UNEXPECTED"),
-        0,
-        "unsupported plain PRINT dispatched a proof command"
-    );
-    assert_eq!(
-        status_u64(&sess_b.status(), "adapter_dispatch_queued"),
-        queued_before_plain,
-        "unsupported plain single-token chords queued dispatches"
-    );
-    lines.push(
-        "scenario=omarchy_plain_singlekey_chords result=SKIP reason=authority configured chords require a modifier and non-description options are skipped; minimal config with pinned single-token XF86AudioRaiseVolume(local), XF86MonBrightnessUp, PRINT + one valid native installed records=1 skipped=3 and dispatched no proof".to_string(),
-    );
-
-    // Minimal adapter config maps the safe modified pinned media/PRINT tokens
-    // to proof commands; real input-source dispatch must reach the proof.
-    let proof_config = format!(
-        "hl.bind(\"ALT + XF86AudioRaiseVolume\", hl.dsp.exec_cmd(\"echo USABILITY_VOLUME_UP >> {proof}\"))\n\
-         hl.bind(\"ALT + XF86MonBrightnessUp\", hl.dsp.exec_cmd(\"echo USABILITY_BRIGHTNESS_UP >> {proof}\"))\n\
-         hl.bind(\"SUPER + CTRL + PRINT\", hl.dsp.exec_cmd(\"echo USABILITY_SCREENSHOT >> {proof}\"))\n",
-        proof = sh_quote(&fx.proof)
-    );
-    fs::write(&fx.config, proof_config).expect("write minimal shortcut proof config");
-    adapter.send_line("reload");
-    wait_adapter_log(
-        &mut adapter,
-        "event install_ok reload=1 gen=3 records=3 native=0 aliases=3 skipped=0 duplicate_shadows=0 globals=0",
-        "minimal media/PRINT proof install",
+        "event install_ok reload=1 gen=2 records=4 native=1 aliases=3 skipped=1 duplicate_shadows=0 globals=0",
+        "bare media/PRINT proof install",
     );
     let proof_installed = wait_adapter_status(
         &sess_b,
         &mut adapter,
         |s| {
-            status_u64(s, "bindings_generation") == 3
-                && status_u64(s, "bindings_records") == 3
+            status_u64(s, "bindings_generation") == 2
+                && status_u64(s, "bindings_records") == 4
+                && status_u64(s, "bindings_native") == 1
                 && status_u64(s, "bindings_aliases") == 3
                 && status_u64(s, "bindings_rejected") == 0
         },
-        "minimal proof bindings install status",
+        "bare proof bindings install status",
     );
+    assert_eq!(proof_installed["bindings_globals"], "0");
     let queued_before = status_u64(&proof_installed, "adapter_dispatch_queued");
-    broker_b.key(KEY_LEFTALT, true);
-    broker_b.modifiers(MOD_ALT, 0, 0, 0);
     broker_b.tap(KEY_VOLUMEUP);
-    broker_b.key(KEY_LEFTALT, false);
-    broker_b.modifiers(0, 0, 0, 0);
-    wait_proof_line(&fx.proof, "USABILITY_VOLUME_UP", 1, "volume token dispatch");
-    broker_b.key(KEY_LEFTALT, true);
-    broker_b.modifiers(MOD_ALT, 0, 0, 0);
+    wait_proof_line(&fx.proof, "USABILITY_VOLUME_UP", 1, "volume key dispatch");
     broker_b.tap(KEY_BRIGHTNESSUP);
-    broker_b.key(KEY_LEFTALT, false);
-    broker_b.modifiers(0, 0, 0, 0);
     wait_proof_line(
         &fx.proof,
         "USABILITY_BRIGHTNESS_UP",
         1,
-        "brightness token dispatch",
+        "brightness key dispatch",
     );
-    broker_b.key(KEY_LEFTCTRL, true);
-    broker_b.key(KEY_LEFTMETA, true);
-    broker_b.modifiers(MOD_SUPER | MOD_CTRL, 0, 0, 0);
     broker_b.tap(KEY_PRINT);
-    broker_b.key(KEY_LEFTMETA, false);
-    broker_b.key(KEY_LEFTCTRL, false);
-    broker_b.modifiers(0, 0, 0, 0);
-    wait_proof_line(&fx.proof, "USABILITY_SCREENSHOT", 1, "PRINT token dispatch");
+    wait_proof_line(&fx.proof, "USABILITY_SCREENSHOT", 1, "PRINT key dispatch");
     let dispatched = wait_adapter_status(
         &sess_b,
         &mut adapter,
@@ -2001,6 +1940,11 @@ fn everyday_real_application_usability_court_summary() {
         ],
         "shortcut proof lines exact"
     );
+    assert_eq!(
+        proof_line_count(&fx.proof, "UNEXPECTED_MUTE"),
+        0,
+        "locked option binding dispatched despite option policy"
+    );
     for needle in [
         "command=echo USABILITY_VOLUME_UP",
         "command=echo USABILITY_BRIGHTNESS_UP",
@@ -2013,9 +1957,12 @@ fn everyday_real_application_usability_court_summary() {
         );
     }
     lines.push(format!(
-        "scenario=omarchy_shortcut_dispatch result=PASS adapter=pikes-compat-lua chords=[ALT+XF86AudioRaiseVolume,ALT+XF86MonBrightnessUp,SUPER+CTRL+PRINT] adapter_dispatch_queued={}->{} proof=[USABILITY_VOLUME_UP,USABILITY_BRIGHTNESS_UP,USABILITY_SCREENSHOT]",
+        "scenario=omarchy_plain_singlekey_chords result=PASS adapter=pikes-compat-lua chords=[XF86AudioRaiseVolume,XF86MonBrightnessUp,PRINT] records=4 native=1 aliases=3 skipped=1 adapter_dispatch_queued={}->{} proof=[USABILITY_VOLUME_UP,USABILITY_BRIGHTNESS_UP,USABILITY_SCREENSHOT]",
         queued_before, dispatched["adapter_dispatch_queued"]
     ));
+    lines.push(
+        "scenario=omarchy_locked_repeating_options result=SKIP reason=pinned media defaults carry locked/repeating options and the configured-binding option policy still accepts only description; bare non-typing chords dispatch via safe proof commands separately".to_string(),
+    );
 
     let tools = tool_probe();
     lines.push(format!(

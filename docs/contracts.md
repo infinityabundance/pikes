@@ -10657,19 +10657,19 @@ accelerated paths.
   and the GTK log stays byte-identical; unlock restores focus and typing
   reaches `entry=ok`.
 - **Omarchy media/PRINT and system-effect contract.** Real unmodified pinned
-  Omarchy config installed via `pikes-compat-lua` asserts existing counts
-  `records=154 native=49 aliases=66 globals=39 skipped=98 rejected=0`. Plain
-  single-token pinned `XF86AudioRaiseVolume`/`XF86MonBrightnessUp`/`PRINT`
-  chords are SKIPped with an explicit reason: configured authority chords
-  require a modifier and non-`description` options (`locked`/`repeating`) are
-  skipped; a minimal config with those exact tokens plus one valid native
-  binding installs `records=1 skipped=3` and dispatches no proof line. A
-  minimal safe adapter config binds the modified pinned tokens
-  `ALT+XF86AudioRaiseVolume`, `ALT+XF86MonBrightnessUp` and
-  `SUPER+CTRL+PRINT` to proof commands and asserts real dispatch queued 0→3
-  and exact proof lines `USABILITY_VOLUME_UP`, `USABILITY_BRIGHTNESS_UP`,
-  `USABILITY_SCREENSHOT`. Actual audio/brightness/screenshot system effects
-  are explicitly SKIPped with reasons (no audio/DBus server, no
+  Omarchy config installed via `pikes-compat-lua` asserts counts
+  `records=158 native=49 aliases=69 globals=40 skipped=94 rejected=0` (D179
+  installs the bare `PRINT`/`XF86Calculator`/`XF86Display`/`XF86PowerOff`
+  tokens; `keys_unsupported:2` are the mouse scroll binds and
+  `option_unsupported:38` include pinned `locked`/`repeating` binds). A
+  minimal config binds the bare pinned tokens `XF86AudioRaiseVolume`,
+  `XF86MonBrightnessUp` and `PRINT` to proof commands (plus one locked-option
+  bind that is skipped and one valid native bind) and asserts real dispatch
+  queued 0→3 and exact proof lines `USABILITY_VOLUME_UP`,
+  `USABILITY_BRIGHTNESS_UP`, `USABILITY_SCREENSHOT` with no locked-option
+  dispatch. Pinned `locked`/`repeating` options remain SKIPped with an
+  explicit reason. Actual audio/brightness/screenshot system effects are
+  explicitly SKIPped with reasons (no audio/DBus server, no
   backlight/UPower/hyprsunset, no omasnap/slurp; grim only in the optional
   compat layer) and observed tool probe evidence is recorded in the artifact.
 - **Artifact/limits.** The test writes a bounded `usability-court-matrix.txt`
@@ -10678,15 +10678,86 @@ accelerated paths.
   production code, crate, dependency, Cargo change or protocol change; test
   and fixture files are outside production SLOC budgets.
 - **Evidence (fresh):** `usability-court-1798538197`/`-1798538210`/
-  `-1798538227` PASS 3/3 deterministic; `test-1798538357` 592/0/47;
-  `budget-1798538403` PASS; `footprint-1798538410` `budget_verdict=yes`;
-  `lock-court-1798538281` PASS 4/0; `lua-adapter-court-1798538285` PASS;
+  `-1798538227` PASS 3/3 deterministic (D179 reruns `-1798540021`/
+  `-1798540023` PASS deterministic with bare-token proof);
+  `test-1798538357` 592/0/47 (D179 `test-1798539940` 595/0/47);
+  `budget-1798538403` PASS (D179 `budget-1798539816` PASS);
+  `footprint-1798538410` `budget_verdict=yes` (D179 `footprint-1798540016`
+  `budget_verdict=yes`); `lock-court-1798538281` PASS 4/0;
+  `lua-adapter-court-1798538285` PASS (D179 `-1798539714` PASS);
   `omarchy-court-1798538414` PASS 7/0 (earlier `-1798538293` 6/1 unrelated
-  connection-count flake); `real-apps-court` FAIL 1/1 at its existing
-  keyboard-popup assertion (`-1798538232`, `-1798538254`, no production code
-  changed); D178 fixed that test oracle (see §44 and `docs/decisions.md`
-  D178), and `real-apps-court-1798539294` now passes 2/2.
+  connection-count flake; D179 `-1798539877` 7/0 PASS); `real-apps-court`
+  FAIL 1/1 at its existing keyboard-popup assertion (`-1798538232`,
+  `-1798538254`, no production code changed); D178 fixed that test oracle
+  (see §44 and `docs/decisions.md` D178), and
+  `real-apps-court-1798539294` now passes 2/2.
 - **Reverse if:** the court loses independent real-app/PTY/keymap-byte
-  oracles, claims actual audio/brightness/screenshot effects or plain
-  single-token media/PRINT support without evidence, or budget/footprint
-  gates fail.
+  oracles, claims actual audio/brightness/screenshot effects or
+  locked/repeating option support without evidence, or budget/footprint gates
+  fail.
+
+## 83. Modifier-less non-typing key bindings (D179)
+
+- **Bare-key policy.** `src/compat_adapter/protocol.rs` `parse_chord` accepts
+  a single bare token (no modifier) only for dedicated non-typing keys:
+  recognized `XF86*` keys (media, brightness, touchpad, calculator, display,
+  eject, power) and `PRINT`/`PRINTSCREEN`/`SYSRQ`, `PAUSE`/`MENU`/`COMPOSE`.
+  Bare letters, digits, `RETURN`/`TAB`/`SPACE`/`ESCAPE`, arrows/navigation,
+  `F1`–`F12`, `code:N` and unknown tokens still return
+  `chord needs a modifier and a key`. Modified chords keep the existing
+  at-least-one-known-modifier rule. The Lua shim and adapter binary pass
+  bind tokens through unchanged; no shim change was needed.
+- **Authority validation and dispatch.** `src/core/bindings.rs` adds
+  `supported_bare_keycode` for the matching keycode set (99 Print, 119 Pause,
+  127 Menu, XF86 keycodes 113/114/115/116/140/161/163/164/165/166/201/
+  224/225/227/228/229/230/248/530/531/532). `validate_chord` rejects
+  out-of-mask modifiers and unsupported keycodes as before, rejects
+  `modifiers == 0` unless the keycode is a supported bare key
+  (`invalid_modifiers`), and accepts bare records for the rest. `packed_key`
+  shift-10 packing already keeps `modifiers == 0` distinct from shifted
+  chords, and exact lookup dispatches bare records with `depressed == 0`.
+  Existing lock suppression (`adapter_match_and_dispatch` returns false
+  while locked), keyboard-focus/layer gating, consumed press/release pairing
+  and configured-table-replaces-defaults behavior are unchanged. No protocol
+  version, wire field, crate or dependency change.
+- **Pinned install and tests.** Unmodified pinned Omarchy config installs
+  `records=158 native=49 aliases=69 globals=40 skipped=94` (`keys_unsupported`
+  drops 6→2 for the unsupported `SUPER+mouse_down/up` scroll binds; the 4
+  new records are bare `PRINT`/`XF86Calculator`/`XF86Display`/`XF86PowerOff`;
+  pinned media binds with `locked`/`repeating` remain `option_unsupported`).
+  `tests/compat_lua_adapter.rs` covers bare media/PRINT parsing, rejection of
+  bare typing/F-keys/`code:N`, translation/encoding with `modifiers=0`, and
+  authority install/dispatch plus rejection of bare typing keycodes.
+  `tests/usability_court.rs` replaces the D177 plain-single-token SKIP with a
+  PASS proof: bare `XF86AudioRaiseVolume`/`XF86MonBrightnessUp`/`PRINT` bind
+  to proof commands, dispatch without modifiers queues 0→3 and writes exact
+  proof lines, while a `{ locked = true }` bind stays skipped; system effects
+  remain SKIP. `tests/lua_adapter_court.rs`, `tests/omarchy_court.rs`,
+  `tests/usability_court.rs` assert the 158/49/69/40 skipped=94 counts.
+- **Evidence (fresh):** `doctor-1798539524` PASS; `fmt-1798539795` PASS;
+  `clippy-1798539798` PASS; `shell-1798539697` compat_lua_adapter 21/0 PASS;
+  `lua-adapter-court-1798539714` PASS (158/49/69/40 skipped=94,
+  `keys_unsupported:2`); `omarchy-court-1798539877` 7/0 PASS;
+  `usability-court-1798539723`/`-1798540021`/`-1798540023` PASS 3/3
+  deterministic; `shell-1798539935` input_source 10/0 PASS;
+  `test-1798539940` 595/0/47; `budget-1798539816` PASS;
+  `footprint-1798540016` `budget_verdict=yes`.
+- **Budget / footprint (fresh).** Authority production **42,640 / 43,100
+  SLOC** in 49 files (`src/session/mod.rs` raw 6,817/6,830 unchanged);
+  adapter Rust 4,019/4,030; Lua shim 790/800; client presentation
+  3,271/3,300; renderer 1,936/1,980; nested presenter 1,266/1,300;
+  deployment **53,132 / 53,800 SLOC**; authority unstripped
+  36,562,984/37,300,000 B; stripped 4,273,832/4,300,000 B; deployment
+  stripped 5,410,176/5,430,000 B; adapter 2,094,448/2,500,000 B and
+  621,168/1,048,576 B; Hyprland adapter 1,848,240/1,925,000 B and
+  515,176/536,000 B; deps 64/70/125; ready RSS 5,492/6,144 KiB (budget),
+  baseline 5,420/6,144 KiB (footprint); idle CPU 0 ns / 0 ctx. No ceiling
+  revision.
+- **Non-claims.** `locked`/`repeating` bind options and mouse/switch binds
+  remain unsupported; actual audio/brightness/screenshot system effects are
+  not verified in the bounded lab; bare typing keys intentionally remain
+  rejected; no protocol, crate or shim change.
+- **Reverse if:** bare typing keys install or dispatch, a bare non-typing
+  record collides with a modified chord, lock/focus gating weakens, pinned
+  install counts change without updated evidence, or budget/footprint gates
+  fail.

@@ -2517,3 +2517,28 @@ D56/D58/D59/D61/D62/D63/D64/D65/D66/D67/D68/D73/D82/D83/D84/D85/D86/D87/D88/D89/
   (footprint); idle CPU 0 ns / 0 ctx; container budget peak 1,138,573,312 B,
   swap.max=0, oom_kill=0. No ceiling revisions. See `docs/decisions.md` D178
   and `docs/evidence.md` D178.
+
+### D179 measured addition (modifier-less non-typing key bindings)
+
+- **Scope:** `src/compat_adapter/protocol.rs` bare non-typing token parsing
+  (`XF86*`, PRINT/PRINTSCREEN/SYSRQ, PAUSE, MENU/COMPOSE only; typing/F-keys/
+  `code:N` still rejected), `src/core/bindings.rs` `supported_bare_keycode`
+  and `validate_chord` `modifiers==0` restriction; tests and docs pointers.
+  No new crate, dependency, protocol version/field or Lua shim change.
+- **Fresh measurements (`budget-1798539816` PASS, `footprint-1798540016`
+  `budget_verdict=yes`, `test-1798539940` 595/0/47,
+  `lua-adapter-court-1798539714` PASS, `omarchy-court-1798539877` 7/0,
+  `usability-court-1798539723`/`-1798540021`/`-1798540023` PASS 3/3):**
+  authority production **42,640 / 43,100 SLOC** in 49 files
+  (`src/session/mod.rs` raw 6,817/6,830 unchanged); adapter Rust
+  **4,019/4,030** (+14); Lua shim 790/800; client presentation 3,271/3,300;
+  renderer 1,936/1,980; nested presenter 1,266/1,300; deployment **53,132 /
+  53,800 SLOC**; authority unstripped 36,562,984/37,300,000 B; stripped
+  **4,273,832/4,300,000 B** (26,168 B headroom); deployment stripped
+  5,410,176/5,430,000 B (19,824 B headroom); adapter 2,094,448/2,500,000 B
+  and 621,168/1,048,576 B; Hyprland adapter 1,848,240/1,925,000 B and
+  515,176/536,000 B; deps 64/70/125; ready RSS 5,492/6,144 KiB (budget),
+  baseline 5,420/6,144 KiB (footprint); idle CPU 0 ns / 0 ctx; perf/
+  interference gates `ok=yes`; container budget peak 1,071,104,000 B,
+  swap.max=0, oom_kill=0. No ceiling revisions. See `docs/decisions.md` D179,
+  `docs/evidence.md` D179 and `docs/contracts.md` §83.
