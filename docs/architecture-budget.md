@@ -1724,11 +1724,17 @@ D56/D58/D59/D61/D62/D63/D64/D65/D66/D67/D68/D73/D82/D83/D84/D85/D86/D87/D88/D89/
   `surface_hierarchy` 25, `wm` 21, `layer_shell` 5, `layer_popups` 13);
   `test-1798502023` **514 passed / 0 failed / 45 ignored** (6 new default
   tests: 1 unit + 5 integration; prior 508/0/45); `budget-1798502099` PASS;
-  `footprint-1798502153` `budget_verdict=yes`. Real-shell/GTK court for D153
-  NOT RUN (deterministic fixtures only; D147 shell court unchanged). See
-  `docs/decisions.md` D153, `docs/evidence.md` D153 and
-  `docs/contracts.md` §57.
-- **Non-claims:** deterministic fixture coverage only; no real-shell/GTK
-  rerun; lock surfaces, popup-grab capture, keyboard focus and stacking
-  unchanged; no pointer constraints/cursor shape/touch; no physical GPU/DRM/
-  input/seat/login; no full shell/desktop certification.
+  `footprint-1798502153` `budget_verdict=yes`. Post-commit D153 validation
+  addendum (docs-only, assertions unchanged, software-headless synthetic):
+  `doctor-1798502287` PASS; `real-apps-court-1798502290` PASS 2/0;
+  `omarchy-court-1798502297` PASS 6/0; `browser-court-1798502374` PASS 1/0
+  (existing real GTK3/Qt6, unmodified Omarchy shell and cached pinned
+  Chromium courts). See `docs/decisions.md` D153, `docs/evidence.md` D153
+  follow-up and `docs/contracts.md` §57.
+- **Non-claims:** D153 implementation validation used deterministic fixtures
+  only; post-commit addendum reruns existing real-app/shell/browser courts
+  unchanged (software-headless synthetic regression evidence, not new
+  D153-specific toolkit region assertions); lock surfaces, popup-grab
+  capture, keyboard focus and stacking unchanged; no pointer constraints/
+  cursor shape/touch; no physical GPU/DRM/input/seat/login; no full shell/
+  desktop certification.

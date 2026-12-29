@@ -11380,8 +11380,59 @@ no host devices, no Python). Artifacts are fresh under `lab/artifacts/`.
   1,708,896/1,760,000 and 492,704/512,000 B; ready RSS 4,616/6,144 KiB,
   footprint baseline 4,564/6,144 KiB, idle CPU 0 ns/10,000,000 and ctx
   0/20; deps 64 normal / 70 all / 125 lock packages.
-- **Non-claims:** deterministic fixture coverage only (no D153 real-shell/
-  GTK rerun); lock surfaces, popup-grab capture, keyboard focus, layer/toplevel
-  stacking unchanged; no pointer constraints/cursor-shape/touch; no physical
-  GPU/DRM/input/seat/login; no full shell/desktop certification; D147 layer
-  routing and D146–D152 non-claims remain unchanged.
+- **Non-claims:** deterministic fixture coverage only at D153 implementation
+  time (no D153 real-shell/GTK rerun; see the post-commit follow-up below);
+  lock surfaces, popup-grab capture, keyboard focus, layer/toplevel stacking
+  unchanged; no pointer constraints/cursor-shape/touch; no physical GPU/DRM/
+  input/seat/login; no full shell/desktop certification; D147 layer routing
+  and D146–D152 non-claims remain unchanged.
+
+### D153 follow-up evidence — real-application and real-shell validation (`f1049d4`)
+
+- **Change scope:** docs-only validation addendum on `f1049d4`; no production
+  source, test assertion, lab image, dependency, protocol or `Cargo.lock`
+  change. Existing courts rerun unchanged inside the bounded lab (serial,
+  `./lab/run` only). The original D153 evidence above remains the
+  implementation-time deterministic-fixture record; this addendum records
+  fresh real-client regression evidence.
+- **Validation commands and results (fresh bounded lab artifacts):**
+  `./lab/run doctor` -> `doctor-1798502287` PASS (4 GiB RAM, zero swap,
+  2 CPUs, 256 PIDs, network disabled, image matches `lab/image.lock`);
+  `./lab/run real-apps-court` -> `real-apps-court-1798502290` **PASS 2 passed
+  / 0 failed** (test 5.34 s, container 5 s, peak 345,841,664 B, oom 0, exit
+  0): `real_apps_court_matrix_summary` PASS 10/10 scenarios (GTK3 3.24.52 +
+  Qt6 6.12.1 form input, GTK popup capture/pointer/keyboard dismissal,
+  clipboard both directions, animation, worker SIGKILL recovery, stale
+  targets, lock mid-task, redaction; elapsed 3588 ms) and
+  `real_gtk_layer_shell_bar_menu_submenu_recovery` PASS (GTK3 3.24.52 +
+  gtk-layer-shell 0.10.1 bar 320x24 zone 24; 5 menu opens/closes, 2 submenu
+  maps/closes, item/Escape/outside-click dismissal; worker epoch 1->2, byte
+  exact pixels, connection preserved, `input_focus_after_close`
+  pointer/keyboard `1:3`; elapsed 1740 ms). `./lab/run omarchy-court` ->
+  `omarchy-court-1798502297` **PASS 6 passed / 0 failed** (test 58.98 s,
+  container 65 s, peak 588,115,968 B, oom 0, exit 0): all six ignored
+  `tests/omarchy_court.rs` tests passed — `real_quickshell_omarchy_slice_desktop_recovery_and_lock`,
+  `unmodified_omarchy_shell_consumes_external_hyprland_ipc_adapter`,
+  `unmodified_omarchy_shell_focus_grab_dock_menu_outside_click`,
+  `unmodified_omarchy_shell_global_shortcut_opens_menu`,
+  `unmodified_omarchy_shell_layer_ipc_menu_worker_recovery`, and
+  `unmodified_omarchy_shell_toplevel_manager_tracks_active_window` (5 base
+  layers, usable `0,26,320,214`; synthetic pointer `198,13` gives
+  `pointer_focus=1:2` equal to `bar_key=1:2` over empty-region panel `1:10`,
+  `close_click=PASS` via shell ToplevelManager middle-click; worker SIGKILL
+  recovery epoch 1->2 `diff_pixels=0`; dock focus-grab outside-click and
+  recovery; global-shortcut menu open/close baseline; relevant protocol
+  warnings asserted 0). `./lab/run browser-court` ->
+  `browser-court-1798502374` **PASS 1 passed / 0 failed** (test 6.53 s,
+  container 6 s, peak 162,752,752 B, oom 0, exit 0):
+  `browser_court_matrix_summary` PASS 10/10 scenarios on real Chromium
+  159.0.8154.112 (startup/map/capture, forms, native select popup, custom
+  menu, clipboard, animation, worker SIGKILL recovery, stale targets, lock,
+  redaction) using the cached pinned browser layer verified against
+  `lab/browser.lock`; no browser-image build or network phase was started.
+- **Non-claims:** existing courts with unchanged assertions are regression
+  evidence on real GTK/Qt/shell/Chromium clients, not new D153-specific
+  `set_input_region` assertions on toolkit toplevels; software-headless
+  synthetic input/presentation at 320x240; no Chromium/Firefox/Electron
+  nested, physical GPU/DRM/input/seat/login or full shell/desktop
+  certification; original D153 and D147–D152 non-claims remain unchanged.

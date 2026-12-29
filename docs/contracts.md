@@ -8814,14 +8814,23 @@ accelerated paths.
   `budget_verdict=yes` (authority 41,192/41,200 SLOC, `src/session/mod.rs`
   raw 6,806/6,830, deployment 50,109/50,200 SLOC, stripped authority
   4,046,400/4,100,000 B, deployment stripped 5,156,024/5,185,000 B; no
-  ceiling revisions).
+  ceiling revisions). Post-commit real-application validation addendum on
+  `f1049d4` (assertions unchanged, docs-only, software-headless synthetic):
+  `doctor-1798502287` PASS; `real-apps-court-1798502290` PASS 2/0 (GTK3/Qt6
+  matrix 10/10 + GTK3 layer-bar menus/submenu/recovery);
+  `omarchy-court-1798502297` PASS 6/0 (unmodified shell ToplevelManager
+  pointer focus/close/recovery, dock focus grab, global shortcut, IPC
+  adapter, slice/layer recovery); `browser-court-1798502374` PASS 1/0 (real
+  Chromium 159.0.8154.112 matrix 10/10 on the cached pinned browser layer).
 - **Non-claims.** No pointer-constraint, cursor-shape or touch support; lock
   surfaces, popup-grab pointer capture, keyboard focus and layer/toplevel
   stacking unchanged; D147 layer routing unchanged; no physical GPU/DRM/
   input/seat/login; no full shell certification; D146 non-claims (`parent`,
   maximize/minimize/geometry/icon/pinned properties, `hyprctl`) remain
-  unchanged. D153 has deterministic fixture coverage only and did not rerun
-  a real-shell/GTK court.
+  unchanged. D153 implementation validation used deterministic fixtures
+  only; the post-commit addendum reruns existing real-app/shell/browser
+  courts unchanged (software-headless synthetic regression evidence, not new
+  D153-specific toolkit region assertions).
 
 ## 58. Bounded `hyprland_toplevel_mapping_v1` (v1) authority support (D148)
 

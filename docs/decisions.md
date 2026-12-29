@@ -10695,11 +10695,12 @@ integration or model is implemented.
   4,564/6,144 KiB, idle CPU 0 ns/ctx 0, deps 64 normal / 70 all / 125 lock.
   All existing ceilings cover the growth; no ceiling revision, no code moved
   or excluded to game counters.
-- **Non-claims:** no real-shell/GTK court rerun for D153 (deterministic
-  fixtures only); no pointer constraints, cursor-shape or touch support; lock
-  surfaces, popup-grab capture and keyboard focus/stacking unchanged; D147
-  layer behavior unchanged; no physical GPU/DRM/input/seat/login; no full
-  shell/desktop certification.
+- **Non-claims:** D153 implementation validation used deterministic fixtures
+  only (existing real-app/shell/browser courts rerun in the post-commit
+  addendum below); no pointer constraints, cursor-shape or touch support;
+  lock surfaces, popup-grab capture and keyboard focus/stacking unchanged;
+  D147 layer behavior unchanged; no physical GPU/DRM/input/seat/login; no
+  full shell/desktop certification.
 - **Reverse if:** an empty toplevel region steals keyboard focus or bypasses
   lock/popup grabs; region coordinates ignore window-geometry, subsurface
   clip or popup origins; state-only or content-only region commits fail to
@@ -10707,3 +10708,26 @@ integration or model is implemented.
   full scene/layout recomputation; worker replacement loses committed
   regions; >64 rectangles panic or grow unboundedly; or keyboard/stacking/
   layer routing changes.
+- **Real-application validation addendum (fresh bounded lab on `f1049d4`,
+  docs-only, software-headless synthetic):** existing courts rerun with
+  assertions unchanged: `./lab/run doctor` -> `doctor-1798502287` PASS;
+  `./lab/run real-apps-court` -> `real-apps-court-1798502290` **PASS 2
+  passed / 0 failed** (test 5.34 s, container 5 s, peak 345,841,664 B, oom 0,
+  exit 0; GTK3 3.24.52 + Qt6 6.12.1 matrix 10/10 scenarios and GTK3 +
+  gtk-layer-shell 0.10.1 layer-bar menu/submenu/worker-recovery);
+  `./lab/run omarchy-court` -> `omarchy-court-1798502297` **PASS 6 passed /
+  0 failed** (test 58.98 s, container 65 s, peak 588,115,968 B, oom 0, exit
+  0; all six ignored real-shell/slice tests, including unmodified shell
+  ToplevelManager bar pointer focus `pointer_focus=1:2`/`bar_key=1:2` over
+  empty-region panel `1:10`, `close_click=PASS`, worker epoch 1->2, dock
+  focus-grab outside-click, global-shortcut menu and external Hyprland IPC
+  adapter); `./lab/run browser-court` -> `browser-court-1798502374` **PASS 1
+  passed / 0 failed** (test 6.53 s, container 6 s, peak 162,752,752 B, oom
+  0, exit 0; real Chromium 159.0.8154.112 matrix 10/10 on the cached pinned
+  browser layer, no image build or network phase). No court assertion,
+  production source, lab image or dependency changed. This supersedes the
+  implementation-time "no real-shell/GTK court rerun" non-claim for
+  post-commit validation: the courts are regression evidence on real
+  GTK/Qt/shell/Chromium clients, not new D153-specific `set_input_region`
+  assertions on toolkit toplevels and not physical GPU/DRM/input/seat/login
+  evidence.

@@ -10,8 +10,10 @@
 > and D147 adds bounded layer/layer-popup `wl_surface` input-region pointer
 > routing (`omarchy-court-1798493272` PASS 4/0; real bar middle-click PASS via
 > shell ToplevelManager, `pointer_focus=1:2`/`bar_key=1:2`, panel `1:8`), D153
-> extends bounded input-region routing to toplevels/xdg popups/subsurfaces with
-> deterministic fixtures only, D148
+> extends bounded input-region routing to toplevels/xdg popups/subsurfaces
+> (deterministic fixtures; post-commit existing real-app/shell/browser courts
+> PASS `real-apps-court-1798502290` 2/0, `omarchy-court-1798502297` 6/0,
+> `browser-court-1798502374` 1/0), D148
 > adds bounded authority `hyprland_toplevel_mapping_manager_v1` v1 and D149
 > adds bounded authority `hyprland_focus_grab_manager_v1` v1 with real-shell
 > dock-menu outside-click dismissal (`omarchy-court-1798495397` PASS 5/0,
