@@ -12445,3 +12445,106 @@ integration or model is implemented.
   omit a configure response, pre-map mode fails to apply on first map or leaks
   across remap, locked requests mutate retained WM state, unfullscreen clears
   maximized, or budget gates fail.
+
+## D175 — XKB keymap descriptor interoperability and binding keycode range
+
+- **Findings.** The authority previously created a fresh sealed memfd from a
+  static basic-US typing keymap on each keyboard send. That keymap omitted
+  navigation/editing, function, keypad, Print/Pause/Menu, Super/Mod4 and
+  common media/brightness/touchpad keys; it could not accept a layout/keymap
+  from the trusted input source; and binding validation/packed chords assumed
+  input keycodes `1..=127` with an 8-bit shift, rejecting media/touchpad/high
+  `code:N` bindings or risking collisions when widened. Reusing one retained
+  descriptor directly over SCM_RIGHTS would also share its file offset so one
+  client's read could leave the next client an empty keymap.
+- **Pinned reference semantics.** The pinned `xkbcli`/libxkbcommon 1.13.3 in
+  the lab compiles both `--layout us` and `--layout de` (52,098 B de output)
+  with real modifier declarations `Shift`/`Control`/`Mod1`/`Mod4` mapping to
+  real XKB masks 1/4/8/64. Wayland `wl_keyboard.keymap` (`XKB_V1`) carries
+  NUL-terminated keymap text over a descriptor, and clients may read or map
+  it. The parent Hyprland 0.57.2 nested court publishes a working `us`
+  keymap over the parent `wl_keyboard.keymap` event.
+- **Implementation.** New `src/session/keymap.rs` owns `KeymapState`,
+  `KeymapDescriptor` and `ModifierMap`: a lazy self-contained expanded US
+  fallback descriptor (letters/digits/punctuation, editing/navigation,
+  F1..F12, Print/Pause/Menu, keypad, modifiers incl. Mod4/Super and common
+  media/brightness/touchpad/XF86 keys), bounded staged `keymap <total> <hex>`
+  installation (≤256 KiB total, ≤900 decoded bytes/chunk, even hex), atomic
+  validation/install, last-known-good retention on invalid/oversized/
+  interrupted input, generation/installed/rejected/last-error diagnostics,
+  and `modifier_map` role resolution (absent declarations yield no mask).
+  `session/wayland.rs` sends the retained descriptor via a fresh independent
+  file description per send (opening `/proc/self/fd/<n>`), resends keymap and
+  modifiers to all live keyboards on replacement (`sync_keymap_all`), and
+  canonicalizes depressed modifiers through the installed map for binding
+  dispatch so SUPER chords keep working with US/de keymaps. `input_source.rs`
+  adds the bounded `keymap` line (line cap 256→2048 bytes) accepted only from
+  the trusted active source with announced keyboard capability and current
+  worker epoch; `nested_worker.rs` forwards the parent `wl_keyboard.keymap` as
+  900-byte hex chunks from a ≤256 KiB descriptor into a bounded 600 KiB
+  non-blocking buffer and counts `keymap_events`; `status.rs` exposes bounded
+  `keymap_generation`/`keymap_installs`/`keymap_rejected`/`keymap_last_error`.
+  `core/bindings.rs` widens validation to `1..=MAX_KEYCODE` (0x3ff) and packs
+  chords with `<< 10`; `compat_adapter/protocol.rs` matches the `0x3ff` bound
+  and adds Delete/Insert/Home/End/PgUp/PgDn/Print/Pause/Menu/NumLock/
+  ScrollLock/F1..F12 plus media/brightness/touchpad/XF86 symbolic tokens.
+  No new crate, dependency, protocol version, action or layout engine.
+- **Native-session path finding.** The only external seat adapter is the
+  guest-only `src/backend/seat_broker.rs` fixture; it owns virtual kernel
+  input devices and emits raw Linux evdev keycodes with shift/control/alt
+  masks only. It has no layout source or keymap file option and continues to
+  rely on the authority's default US fallback (the seat court's keys match
+  that layout). The existing trusted `keymap` line is ready for a future
+  native seat adapter to publish a layout without authority changes; adding
+  layout discovery or a config/keymap source to the guest fixture would be
+  out-of-scope fixture expansion, not done here. No system XKB database,
+  compose/dead-key handling, multi-layout groups, LEDs or layout engine was
+  added.
+- **Tests.** New `session::keymap::tests` verify `ModifierMap` against real
+  `xkbcli compile-keymap` US and de output plus the default fallback, safe
+  missing-modifier behavior and `SUPER` canonicalization, atomic staged
+  install/last-known-good/overflow/interruption rejection and independent
+  reader offsets; `tests/input_source.rs` adds
+  `keymap_descriptor_install_is_atomic_bounded_retained_and_recovered`
+  (default-keymap keys, real de keymap install, fresh descriptor reuse for a
+  second keyboard, high evdev keycode 111/248 delivery, invalid/oversized
+  rejection retaining bytes, worker replacement retention, pointer-only
+  keyboard-capability rejection) and
+  `keymap_chunks_are_fenced_across_worker_epochs`; `app_protocol` validates
+  the expanded default keymap with `xkbcli`; `core::bindings` covers
+  high-keycode/no-collision packing; adapter parser tests cover high `code:N`
+  and symbolic tokens and reject 1024. `nested-court` records
+  `keymap_events=1` with functional typing/shortcuts from the forwarded
+  parent `us` keymap.
+- **Validation (fresh bounded lab, `./lab/run` only):**
+  `doctor-1798534605` PASS (4 GiB/0 swap/2 CPU/256 PID ceilings verified);
+  `fmt-1798535038` PASS; `clippy-1798535038` PASS (default + explicit
+  `--features nested-presenter --all-targets -D warnings` PASS); focused
+  `shell-1798534937`/`shell-1798535165` keymap unit + input_source/authority
+  boundary tests PASS; `test-1798535258` **592 passed / 0 failed / 46
+  ignored**; `budget-1798535306` **PASS** (peak 1,263,030,272 B, OOM 0);
+  `footprint-1798535367` `budget_verdict=yes`;
+  `lua-adapter-court-1798535367` PASS (`records=154 native=49 aliases=66
+  globals=39 skipped=98`); `omarchy-court-1798535367` **7/0 PASS**;
+  `nested-court-1798535473` **PASS** (QEMU TCG guest, 260 s, `keymap_events=1`,
+  typing/shortcuts preserved across worker kills/lock).
+- **Budget / footprint.** Authority production **42,577 / 43,100 SLOC** in 49
+  files (`src/session/mod.rs` raw 6,817/6,830; `src/session/wayland.rs`
+  2,790/6,000; `src/core/bindings.rs` 327; `src/session/keymap.rs` 270);
+  adapter Rust 4,005/4,030; Lua shim 790/800; client presentation 3,271/3,300;
+  renderer 1,936/1,980; nested presenter 1,266/1,300; deployment
+  **53,055 / 53,800 SLOC**; authority unstripped 36,519,360/37,300,000 B;
+  stripped 4,269,024/4,300,000 B (30,976 B/0.7% headroom); deployment
+  stripped 5,405,200/5,430,000 B (24,800 B/0.46% headroom); adapter
+  2,090,704/621,000 B; Hyprland adapter 1,848,240/515,176 B; deps 64/70/125;
+  ready RSS 4,876/6,144 KiB (budget), baseline 4,764/6,144 KiB (footprint);
+  idle CPU 0 ns / 0 ctx. Deliberate measured SLOC ceiling revisions:
+  `SOURCE_TOTAL_SLOC_BUDGET` 42,500→43,100, `NESTED_PRESENTER_SLOC_BUDGET`
+  1,225→1,300, `DEPLOYMENT_SLOC_BUDGET` 52,900→53,800; no code moved out of a
+  measured boundary or excluded to game counters.
+- **Reverse if:** retained descriptors share file offsets, keymaps from a
+  non-keyboard/untrusted/stale source install, invalid/oversized/interrupted
+  chunks replace the last-known-good keymap, modifiers/bindings stop resolving
+  SUPER with US/de keymaps, high keycodes collide in packed chords or are
+  rejected by adapter/authority, keymap state is lost across keyboards/worker
+  replacement, or budget gates fail.

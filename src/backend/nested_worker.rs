@@ -70,7 +70,9 @@ const FRAME_BYTES: usize = (NESTED_WIDTH as usize) * (NESTED_HEIGHT as usize) * 
 /// keycodes (observed pinned guest probe); the authority's normalized input
 /// protocol also uses Linux input keycodes directly.
 const KEYCODE_OFFSET: u32 = 0;
-const MAX_INPUT_BUFFER: usize = 8192;
+const MAX_PARENT_KEYMAP_BYTES: usize = 256 * 1024;
+const KEYMAP_CHUNK_BYTES: usize = 900;
+const MAX_INPUT_BUFFER: usize = 600 * 1024;
 const SEAT_CAPABILITY_POINTER: u32 = 1;
 const SEAT_CAPABILITY_KEYBOARD: u32 = 2;
 const MOD_CONTROL: u32 = 1 << 2;
@@ -189,6 +191,30 @@ impl InputForwarder {
         self.out.extend_from_slice(line.as_bytes());
         self.out.push(b'\n');
         let _ = self.flush();
+    }
+
+    /// Forward a bounded parent keymap as sequential hex chunks to the
+    /// authority's trusted input-source keymap descriptor protocol.
+    fn queue_keymap(&mut self, text: &[u8]) -> bool {
+        if text.is_empty() || text.len() > MAX_PARENT_KEYMAP_BYTES {
+            return false;
+        }
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        for chunk in text.chunks(KEYMAP_CHUNK_BYTES) {
+            let mut line = String::with_capacity(24 + chunk.len() * 2);
+            line.push_str("keymap ");
+            line.push_str(&text.len().to_string());
+            line.push(' ');
+            for byte in chunk {
+                line.push(HEX[(byte >> 4) as usize] as char);
+                line.push(HEX[(byte & 15) as usize] as char);
+            }
+            self.queue(&line);
+            if self.failed.is_some() {
+                return false;
+            }
+        }
+        true
     }
 
     fn flush(&mut self) -> Result<(), String> {
@@ -324,6 +350,7 @@ struct InputCounts {
     axis_events: u64,
     released_events: u64,
     dropped_events: u64,
+    keymap_events: u64,
     inhibitor_active_events: u64,
     inhibitor_inactive_events: u64,
     inhibitor_releases: u64,
@@ -484,9 +511,9 @@ impl InputState {
         let _ = conn.flush();
         let c = self.counts;
         worker_note(&format!(
-            "input_summary key_events={} modifier_events={} motion_events={} button_events={} axis_events={} released={} dropped={} inhibitor_active_events={} inhibitor_inactive_events={} inhibitor_releases={} seat_capability_changes={}",
+            "input_summary key_events={} modifier_events={} motion_events={} button_events={} axis_events={} keymap_events={} released={} dropped={} inhibitor_active_events={} inhibitor_inactive_events={} inhibitor_releases={} seat_capability_changes={}",
             c.key_events, c.modifier_events, c.motion_events, c.button_events, c.axis_events,
-            c.released_events, c.dropped_events, c.inhibitor_active_events,
+            c.keymap_events, c.released_events, c.dropped_events, c.inhibitor_active_events,
             c.inhibitor_inactive_events, c.inhibitor_releases, c.seat_capability_changes
         ));
     }
@@ -532,8 +559,36 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for InputState {
             return;
         }
         match event {
-            wl_keyboard::Event::Keymap { fd, .. } => {
-                drop(fd);
+            wl_keyboard::Event::Keymap { format, fd, size } => {
+                if !matches!(format, WEnum::Value(wl_keyboard::KeymapFormat::XkbV1)) {
+                    drop(fd);
+                    return;
+                }
+                let file = File::from(fd);
+                let Ok(size) = usize::try_from(size) else {
+                    state.counts.dropped_events = state.counts.dropped_events.saturating_add(1);
+                    return;
+                };
+                if size == 0
+                    || size > MAX_PARENT_KEYMAP_BYTES
+                    || !file.metadata().is_ok_and(|meta| meta.is_file())
+                {
+                    state.counts.dropped_events = state.counts.dropped_events.saturating_add(1);
+                    return;
+                }
+                let mut text = vec![0u8; size];
+                if file.read_exact_at(&mut text, 0).is_err() {
+                    state.counts.dropped_events = state.counts.dropped_events.saturating_add(1);
+                    return;
+                }
+                while text.last() == Some(&0) {
+                    text.pop();
+                }
+                if state.input.queue_keymap(&text) {
+                    state.counts.keymap_events = state.counts.keymap_events.saturating_add(1);
+                } else {
+                    state.counts.dropped_events = state.counts.dropped_events.saturating_add(1);
+                }
             }
             wl_keyboard::Event::Enter { surface, .. } => {
                 let ours = surface.id() == state.surface.id();

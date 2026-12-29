@@ -586,17 +586,19 @@ invariants are specified in §25 (not present at M0).
   active trusted source, replaceable only after broker identity and the bounded
   `hello` handshake succeed (§26/§29; default fail-closed without
   `--trusted-input-source PATH`). It accepts bounded normalized lines (`hello`,
-  `key`, `modifiers`, `pointer-move`, `pointer-button`, `pointer-axis`) and
-  never opens device nodes; see §26 for the protocol, bounds, capability
-  checks, held-state release and lock isolation. Status keys:
-  `input_source_enabled`, `input_source_connected`, `input_source_name`,
-  `input_source_caps`, `input_source_accepted`, `input_source_events`,
-  `input_source_rejected`, `input_source_disconnects`,
+  `key`, `modifiers`, `keymap <total> <hex>`, `pointer-move`, `pointer-button`,
+  `pointer-axis`) and never opens device nodes; see §26 for the protocol,
+  bounds, capability checks, keymap staging, held-state release and lock
+  isolation. Status keys: `input_source_enabled`, `input_source_connected`,
+  `input_source_name`, `input_source_caps`, `input_source_accepted`,
+  `input_source_events`, `input_source_rejected`, `input_source_disconnects`,
   `input_source_policy` (`none|configured`), `input_source_trusted_sources`,
   `input_source_pending`, `input_source_token_epoch` (current worker-epoch
   single-use token generation or 0), `input_source_epoch` (attached connection
-  epoch or 0), `input_source_epoch_fenced`, `input_source_token_rejected`.
-  Status never exposes the token, keycodes, keysyms, raw modifier masks or
+  epoch or 0), `input_source_epoch_fenced`, `input_source_token_rejected`, plus
+  bounded keymap diagnostics `keymap_generation`, `keymap_installs`,
+  `keymap_rejected`, `keymap_last_error` (static label or `-`). Status never
+  exposes the token, keycodes, keysyms, keymap contents, raw modifier masks or
   pointer coordinates; nested input ownership is fenced per worker epoch.
   Presentation status keys: `presenter_closed` (intentional close without
   recovery), `presentation_accepted` (authoritative scene transaction
@@ -1623,19 +1625,29 @@ full 100k campaign).
     `enter`, `leave`, `motion`, `button`, `axis`, `frame` (v5). `axis_source`,
     `axis_stop`, `axis_discrete` and `warp` are not emitted; touch, grabs,
     data-device, relative-pointer and lock protocols are absent.
-- **Keymap (expanded in M1.1):** a static, self-contained basic-US alphanumeric
-  XKB text is written NUL-terminated into a sealed memfd and sent with
-  `wl_keyboard.keymap` (`XKB_V1`, size includes the NUL). It covers the fixed
-  evdev keycode subset (`evdev+8` XKB keycodes) for letters `a..z` (and shifted
-  `A..Z`), digits `0..9`, basic US punctuation, `Escape`, `Tab`, `Return`,
-  `BackSpace`, `Space`, `Caps_Lock`, `Shift_L`/`Shift_R`, `Control_L` and
-  `Alt_L`, with `ONE_LEVEL`/`TWO_LEVEL` types and `modifier_map` entries for
-  Shift/Lock/Control/Mod1. It was validated with `xkbcli compile-keymap` (rc=0)
-  and the pinned libxkbcommon base/shift key translation in the lab. Pikes links
-  no XKB library and ships no full XKB layout database, compose rules, dead
-  keys, multi-layout groups or LED state; keycodes are forwarded unchanged as
-  synthetic evdev codes. This remains a deliberately small static subset, not a
-  general keyboard layout implementation.
+- **Keymap (D175 keymap descriptor):** the authority owns a retained
+  validated XKB keymap descriptor (`src/session/keymap.rs`) written
+  NUL-terminated into a sealed memfd and sent with `wl_keyboard.keymap`
+  (`XKB_V1`, size includes the NUL). Each send opens an independent file
+  description of the sealed memfd so clients do not share file offsets. The
+  lazy fallback is a self-contained expanded US keymap (letters/digits/basic
+  punctuation, navigation/editing, F1..F12, Print/Pause/Menu, keypad,
+  Shift/Control/Alt/Mod4 including Super, and common media/brightness/touchpad
+  keys; `ONE_LEVEL`/`TWO_LEVEL` and `modifier_map` for Shift/Lock/Control/
+  Mod1/Mod2/Mod4), validated with `xkbcli compile-keymap` (rc=0). A trusted
+  admitted input source with the keyboard capability and current epoch may
+  stage a keymap through bounded `keymap <total> <hex>` chunks (≤256 KiB,
+  ≤900 decoded bytes per chunk); only a complete valid text is atomically
+  installed, invalid/oversized/interrupted input retains the last-known-good
+  descriptor, and the descriptor/modifier map survive keyboards and worker
+  replacement. Modifier role masks are resolved from the installed keymap's
+  `modifier_map` declarations (`Shift`=1, `Control`=4, `Mod1`=8, `Mod4`=64;
+  absent declarations yield no mask) and canonicalized for authority binding
+  dispatch, so SUPER bindings continue to work with installed US/de keymaps.
+  Pikes links no XKB library and ships no full system XKB layout database,
+  compose rules, dead keys, multi-layout groups or LED state; keycodes are
+  forwarded unchanged as synthetic evdev codes. This remains a deliberately
+  bounded keymap descriptor, not a general layout engine.
 - **Focus policy (authority-owned, deterministic):**
   - Keyboard focus is the most recently **mapped** xdg_toplevel, where mapped
     means a successful buffer commit while the surface holds `xdg_toplevel`.
@@ -2443,8 +2455,11 @@ full 100k campaign).
 - **Keyboard shortcuts (authority before client dispatch; D90 table
   replacement):** matched from authority-owned physical evdev keycode and
   `wl_keyboard.modifiers` depressed mask (`Shift=1`, `Control=4`, `Mod1/Alt=8`;
-  other latched/locked bits ignored; Control suppresses Alt shortcuts). Only
-  keys present in the static basic-US keymap are bound. When no configured
+  other latched/locked bits ignored; Control suppresses Alt shortcuts), with
+  modifier masks canonicalized through the installed keymap's resolved
+  `modifier_map` roles (`Shift=1`, `Control=4`, `Mod1=8`, `Mod4=64`). Binding
+  keycodes are validated against the connection's input range
+  `1..=MAX_KEYCODE` (`0x3ff`). When no configured
   table has ever been installed the fixed default table is active: `Alt+h`/
   `Alt+l` focus previous/next tile; `Alt+Shift+h`/`Alt+Shift+l` swap with
   previous/next; `Alt+Left/Right/Up/Down` focus directionally and with Shift
@@ -3572,16 +3587,23 @@ no nested/physical session evidence.
   attach the new one. Malformed, oversized, incomplete, stalled (2 s handshake
   timeout) or untrusted pending connections are rejected without touching the
   active source or its held state; a hostile client cannot displace or DoS the
-  active broker. Lines are ASCII, ≤ `MAX_INPUT_LINE_BYTES = 256` bytes, ≤6
+  active broker. Lines are ASCII, ≤ `MAX_INPUT_LINE_BYTES = 2048` bytes, ≤6
   whitespace tokens; first line must be
   `hello caps=<keyboard,pointer subset> name=<1..=31 [A-Za-z0-9_.-]>`
   (capabilities required, duplicate/unknown caps rejected). Subsequent typed
   events: `key <u32> pressed|released`, `modifiers <u32> <u32> <u32> <u32>`,
-  `pointer-move <i32> <i32>`, `pointer-button <u32> pressed|released`,
-  `pointer-axis <axis_u32> <f64>`. Events require the matching announced
-  capability; all values reuse the bounded `InputState` limits (keycode ≤
-  `0x3ff`, button ≤ `0xffff`, coords in `[-4096,4096]`, finite axis `|v| ≤
-  4096`, ≤32 keys/≤16 buttons). Malformed, unknown, out-of-range, oversized
+  `keymap <total> <hex>` (≤256 KiB decoded total, ≤900 decoded bytes per
+  chunk, even hex digits), `pointer-move <i32> <i32>`,
+  `pointer-button <u32> pressed|released`, `pointer-axis <axis_u32> <f64>`.
+  Events require the matching announced capability and current source epoch;
+  `keymap` requires the keyboard capability, validates/stages outside any
+  client-visible state, installs atomically only on a complete valid NUL-free
+  text, retains the last-known-good descriptor on rejection and increments
+  `keymap_generation`/`keymap_installs`/`keymap_rejected`/
+  `keymap_last_error` without exposing keymap text. All values reuse the
+  bounded `InputState` limits (keycode ≤ `0x3ff`, button ≤ `0xffff`, coords in
+  `[-4096,4096]`, finite axis `|v| ≤ 4096`, ≤32 keys/≤16 buttons). Malformed,
+  unknown, out-of-range, oversized
   or capability-unauthorized active lines close the active source fail-closed,
   increment `input_source_rejected`, clear held physical state and never
   deliver a partial event. Nonblocking service: max 2 accepts/4 read calls/
@@ -3589,9 +3611,10 @@ no nested/physical session evidence.
   within the 256-byte bound. Disconnect/EOF/replacement never blocks
   presentation/protocol/input dispatch; journal records closed `input_source`
   events (`Attached`/`Detached`/`Rejected`/`Delivered` + outcome, no
-  keycodes/buttons/coordinates/names) and status exposes the `input_source_*`
+  `keycodes/buttons/coordinates/names) and status exposes the `input_source_*`
   keys (§6) including `input_source_policy`, `input_source_trusted_sources`
-  and `input_source_pending`. Normalized events travel through the same
+  and `input_source_pending`, plus bounded `keymap_*` diagnostics.
+  Normalized events travel through the same
   authority focus/serial/WM/lock routing as other seat input; the lab-only
   `ctl.sock` synthetic hooks remain separate (compiled only with `lab-hooks`)
   and are not used as the guest production input path.
@@ -3629,10 +3652,12 @@ no nested/physical session evidence.
   checked: authority FD growth ≤48, RSS growth ≤128 MiB, broker/client FDs
   ≤64; clean teardown.
 - **Default-suite tests (no guest, `lab-hooks` enabled by `./lab/run test`):**
-  `tests/input_source.rs` (7 tests) uses a fake broker over the real socket:
+  `tests/input_source.rs` (10 tests) uses a fake broker over the real socket:
   capability announcement/translation (key/modifiers/pointer/button/axis,
   serials), same-uid/0600/0700 checks, replacement, malformed/oversized/
-  unauthorized rejection, partial-line/stall responsiveness, broker disconnect
+  unauthorized rejection, partial-line/stall responsiveness, keymap atomic
+  staged install/last-known-good/high-keycode delivery/fresh-fd reuse and
+  keyboard-capability/epoch fencing, broker disconnect
   releasing held state and preventing phantom keys on a later focus, lock
   isolation + broker loss/restart + worker kill staying locked,
   worker-stalled/replacement input delivery, default fail-closed policy and
@@ -5955,11 +5980,13 @@ no nested/physical session evidence.
     include `lua_loaded ... mode= io_popen= io_popen_denied=` and `install_ok
     ... defaults=`.
   - Validation/translation: chord parser requires at least one known modifier
-    (`SHIFT`/`CTRL`/`ALT`/`SUPER`) and a key token in the authority's static
-    keymap (`code:N` maps XKB keycode N to evdev N−8; accepted keycodes are
-    1..=127, which covers the static typing keymap and makes a 1024-chord table
-    representable; letters/digits/basic punctuation/Return/Escape/Tab/BackSpace/
-    Space/arrows). Actions are the closed enum `focus_prev`, `focus_next`,
+    (`SHIFT`/`CTRL`/`ALT`/`SUPER`) and a key token in the authority's input
+    keycode range (`code:N` maps XKB keycode N to evdev N−8; accepted evdev
+    keycodes are `1..=0x3ff`, matching `MAX_KEYCODE` and making a 1024-chord
+    table representable; letters/digits/basic punctuation/Return/Escape/Tab/
+    BackSpace/Space/arrows plus Delete/Insert/Home/End/PgUp/PgDn/Print/Pause/
+    Menu/NumLock/ScrollLock/F1..F12, keypad and common media/brightness/touchpad/
+    XF86 tokens). Actions are the closed enum `focus_prev`, `focus_next`,
     `focus_left|right|up|down`, `swap_prev`, `swap_next`,
     `swap_left|right|up|down`, `close`, `float`, `fullscreen`, `toggle_split`,
     `previous_workspace`, `workspace_rel:-9..-1|1..9`,
@@ -6025,10 +6052,11 @@ no nested/physical session evidence.
 - **Authority native binding table (`src/core/bindings.rs`, D83/D85):** pure,
   no-unsafe, `#![deny(unsafe_code)]` table with ≤1024 `BindingRecord { keycode,
   modifiers, action }`; modifiers restricted to `SHIFT|CONTROL|ALT|SUPER`
-  (nonzero), keycodes validated against the 1..=127 input keycode range;
-  workspace native actions <10 (slots 0..9); alias tokens validated. Installed records are
-  sorted at install by a precomputed packed chord key
-  `((modifiers & mask) << 8) | keycode`; lookup is a binary search over the
+  (nonzero), keycodes validated against the `1..=MAX_KEYCODE` (0x3ff)
+  input keycode range; workspace native actions <10 (slots 0..9); alias
+  tokens validated. Installed records are sorted at install by a precomputed
+  packed chord key `((modifiers & mask) << 10) | keycode` (10 low bits keep
+  higher keycodes from colliding with modifiers); lookup is a binary search over the
   sorted array (no linear scan, no allocation per lookup beyond the bounded
   ≤64-byte alias clone for alias actions). Table replacement is binary and
   atomic: before the first successful configured install the hardcoded
@@ -6269,17 +6297,22 @@ already-published frame (the presenter never owns protocol/scene state and
 **Real parent input bridge.** A dedicated parent Wayland queue thread receives
 `wl_seat` keyboard/pointer events and writes normalized bounded lines to the
 authority's private `input.sock` (`hello caps=keyboard,pointer name=pikes-nested`,
-`key <evdev> pressed|released`, `modifiers ...`, `pointer-move x y`,
-`pointer-button <button> pressed|released`, `pointer-axis <0|1> value`).
-Parent Hyprland 0.57.2 delivers Linux evdev keycodes in `wl_keyboard.key`
-(observed pinned guest probe; offset 0); pointer coordinates are finite and
-clamped to 0..1279/0..719 with deduplication, and held keys/buttons are
-releases on parent leave. Capability loss (`wl_seat.capabilities` keyboard or
-pointer removal) destroys the affected object and emits releases for all
-held keys/buttons/modifiers through the authority/D34 path; re-advertisement
+`key <evdev> pressed|released`, `modifiers ...`, `keymap <total> <hex>`,
+`pointer-move x y`, `pointer-button <button> pressed|released`,
+`pointer-axis <0|1> value`). Parent `wl_keyboard.keymap` (`XKB_V1`) text is
+read bounded (≤256 KiB from a regular file descriptor), stripped of trailing
+NULs and forwarded as sequential 900-byte hex chunks to the authority's
+stage/validate/install path; count `keymap_events` is logged. Parent Hyprland
+0.57.2 delivers Linux evdev keycodes in `wl_keyboard.key` (observed pinned
+guest probe; offset 0); pointer coordinates are finite and clamped to
+0..1279/0..719 with deduplication, and held keys/buttons are releases on
+parent leave. Capability loss (`wl_seat.capabilities` keyboard or pointer
+removal) destroys the affected object and emits releases for all held
+keys/buttons/modifiers through the authority/D34 path; re-advertisement
 creates fresh objects; seat name/version lifecycle is bounded. The forwarder
-uses a bounded 8 KiB non-blocking buffer; overflow, write failure or
-malformed lines fail closed rather than bypassing policy. Input-source
+uses a bounded 600 KiB non-blocking buffer (sized for a maximum keymap hex
+upload); overflow, write failure or malformed lines fail closed rather than
+bypassing policy. Input-source
 authentication remains identity+handshake fail-closed: the authority accepts
 only a same-uid peer whose `/proc/<pid>/exe` matches an existing
 `--trusted-input-source` allowlist entry and then requires the bounded
@@ -7346,7 +7379,7 @@ nested evidence.
   [--button left|right|middle|side|extra|forward|back|task|CODE] | axis X Y vertical|horizontal VALUE |
   key KEYCODE [tap] [--modifiers MASK] | text STRING)`. `text STRING` is a
   CLI-only convenience (1..=64 bytes; printable ASCII plus newline/tab) that
-  expands through the fixed US evdev keycodes matching `MINIMAL_KEYMAP_TEXT`,
+  expands through the fixed US evdev keycodes matching the default keymap descriptor,
   ORs the shift bit where needed, sends one canonical atomic `key` request per
   character and stops on first error; the protocol remains minimal. Invalid
   CLI arguments fail before the socket; exit 0 only when all responses are
@@ -10475,3 +10508,67 @@ accelerated paths.
   omits a configure response, pre-map mode fails to apply on first map or leaks
   across unmap/remap, locked requests mutate retained WM state, unfullscreen
   clears maximized or maximize overrides fullscreen, or budget gates fail.
+
+## 80. XKB keymap descriptor interoperability and binding keycode range (D175)
+
+- **Consumer/reference contract.** `wl_keyboard.keymap` (`XKB_V1`) carries
+  NUL-terminated XKB text in a descriptor; xkbcommon keeps `Shift`/`Control`/
+  `Mod1`/`Mod4` at real modifier bits 1/4/8/64. The pinned `xkbcli` 1.13.3
+  compiles US and de keymaps with those `modifier_map` declarations; the
+  parent Hyprland 0.57.2 nested court publishes a `us` keymap. Pikes remains a
+  descriptor owner, not a layout engine.
+- **Authority descriptor/state.** `src/session/keymap.rs` owns `KeymapState`,
+  `KeymapDescriptor` and `ModifierMap`. Before any external keymap the lazy
+  fallback is an expanded self-contained US keymap (letters/digits/basic
+  punctuation, editing/navigation, F1..F12, Print/Pause/Menu, keypad,
+  Shift/Control/Alt/Mod1/Mod2/Mod4 including Super, media/brightness/touchpad
+  keys), sealed NUL-terminated in a memfd. Each keyboard send opens a fresh
+  independent file description of the retained memfd so SCM_RIGHTS clients do
+  not share offsets. `ModifierMap` resolves role masks from the installed
+  keymap's `modifier_map` declarations; absent roles yield zero masks instead
+  of guessed bits. `KeymapState` stages sequential `keymap <total> <hex>`
+  chunks (≤256 KiB total, ≤900 decoded bytes/chunk, even hex, NUL-free valid
+  UTF-8 structure with `xkb_keymap`/`xkb_symbols` and at least one resolved
+  role), installs only a complete valid text atomically, retains the
+  last-known-good descriptor on invalid/oversized/interrupted/overflow input,
+  and survives keyboards and worker replacement. Replacement resends the
+  descriptor and current modifiers to all live keyboards and bumps state
+  generation.
+- **Input-source security/bounds.** `keymap <total> <hex>` is accepted only
+  from the active trusted admitted source (same-uid + allowlisted executable
+  handshake) with announced keyboard capability and current worker epoch;
+  pointer-only sources, stale/retired epochs, malformed/odd/non-hex chunks and
+  oversized totals fail closed without installing or touching lock state (see
+  §26). `MAX_INPUT_LINE_BYTES` is 2048 bytes for 900-byte keymap chunks.
+  Status exposes bounded `keymap_generation`, `keymap_installs`,
+  `keymap_rejected`, `keymap_last_error` (static label or `-`) and never
+  keymap text.
+- **Bindings/adapter.** `core/bindings.rs` validates keycodes in
+  `1..=MAX_KEYCODE` (0x3ff) and packs chords as `((modifiers & mask) << 10) |
+  keycode` so high keycodes cannot collide with modifiers; wayland binding
+  dispatch canonicalizes depressed modifiers through the installed keymap's
+  `ModifierMap` so SUPER bindings work with installed US/de keymaps. The
+  external adapter validates the same `0x3ff` bound (symbolic Delete/Insert/
+  Home/End/PgUp/PgDn/Print/Pause/Menu/NumLock/ScrollLock/F1..F12 and media/
+  brightness/touchpad/XF86 tokens; `code:N` remains XKB N to evdev N−8).
+- **Nested/native paths.** The nested presenter forwards parent
+  `wl_keyboard.keymap` text as bounded hex chunks into a 600 KiB non-blocking
+  input buffer and counts `keymap_events`. The guest-only native seat broker
+  has no layout source and continues using the default US fallback; it can
+  later publish the same `keymap` line without authority changes.
+- **Tests/evidence (fresh):** `session::keymap::tests` (real xkbcli US/de
+  modifier resolution, default fallback, atomic retention/fresh fds);
+  `input_source` keymap install/reuse/high-keycode/rejection and epoch-fencing
+  tests; `app_protocol` xkbcli validation; `core::bindings` high-keycode
+  packing; adapter chord tests; `test-1798535258` 592/0/46;
+  `budget-1798535306` PASS; `footprint-1798535367` `budget_verdict=yes`;
+  `lua-adapter-court-1798535367` PASS (154/49/66/39, skipped 98);
+  `omarchy-court-1798535367` 7/0 PASS; `nested-court-1798535473` PASS
+  (`keymap_events=1`). Budget: authority 42,577/43,100 SLOC in 49 files,
+  nested 1,266/1,300, deployment 53,055/53,800, authority stripped
+  4,269,024/4,300,000 B, deployment stripped 5,405,200/5,430,000 B.
+- **Reverse if:** retained descriptors share file offsets, non-keyboard/
+  untrusted/stale keymap chunks install, invalid input replaces last-known-
+  good, SUPER modifiers stop resolving with installed US/de maps, high
+  keycodes collide/reject inconsistently, or keymap state is lost across
+  keyboards/worker replacement.

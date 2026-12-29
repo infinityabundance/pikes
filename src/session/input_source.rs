@@ -25,7 +25,7 @@
 use super::trust::peer_matches_trusted_executable;
 use super::*;
 
-pub(super) const MAX_INPUT_LINE_BYTES: usize = 256;
+pub(super) const MAX_INPUT_LINE_BYTES: usize = 2048;
 pub(super) const MAX_INPUT_READ_CALLS_PER_ITERATION: usize = 4;
 pub(super) const MAX_INPUT_EVENTS_PER_ITERATION: usize = 32;
 pub(super) const MAX_INPUT_BYTES_PER_ITERATION: usize = 2048;
@@ -39,7 +39,8 @@ pub(super) const MAX_TRUSTED_INPUT_SOURCES: usize = 8;
 pub(super) const MAX_INPUT_PENDING: usize = 2;
 
 /// One private input-source connection (active or pending handshake). Neutral
-/// normalized events only; no device paths, keymap or driver state live here.
+/// normalized events and bounded keymap descriptor chunks only; no device
+/// paths or driver state live here.
 /// Per-epoch worker input ownership token. Only issued while a replaceable
 /// presentation worker owns the nested input bridge; single-use and never
 /// reused across epochs. The token is a secret capability for the current
@@ -157,6 +158,10 @@ pub(super) enum InputSourceLine<'a> {
         pressed: bool,
     },
     Modifiers([u32; 4]),
+    KeymapChunk {
+        total: usize,
+        hex: &'a [u8],
+    },
     PointerMove {
         x: i32,
         y: i32,
@@ -282,6 +287,18 @@ pub(super) fn parse_input_line(line: &[u8]) -> Result<Option<InputSourceLine<'_>
                 parse(locked)?,
                 parse(group)?,
             ])
+        }
+        ["keymap", total, hex] => {
+            let total = total
+                .parse::<usize>()
+                .map_err(|_| "malformed keymap chunk")?;
+            if hex.is_empty() || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err("malformed keymap chunk");
+            }
+            InputSourceLine::KeymapChunk {
+                total,
+                hex: hex.as_bytes(),
+            }
         }
         ["pointer-move", x, y] => InputSourceLine::PointerMove {
             x: x.parse::<i32>().map_err(|_| "malformed pointer move")?,
@@ -689,6 +706,16 @@ impl SessionState {
                 }
                 self.note_idle_activity();
                 self.synthetic_modifiers(values[0], values[1], values[2], values[3])
+            }
+            InputSourceLine::KeymapChunk { total, hex } => {
+                if !caps_keyboard {
+                    self.reject_input_source("keyboard capability not announced");
+                    return;
+                }
+                if self.keymap.accept_chunk(total, hex) {
+                    self.sync_keymap_all();
+                }
+                InputResult::Applied
             }
             InputSourceLine::PointerMove { x, y } => {
                 if !caps_pointer {

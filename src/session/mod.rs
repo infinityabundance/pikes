@@ -16,6 +16,7 @@ mod hyprland_mapping;
 mod idle;
 mod in_process;
 mod input_source;
+mod keymap;
 mod lock_auth;
 mod selection;
 mod snapshot;
@@ -1138,6 +1139,8 @@ pub struct SessionState {
     pub(crate) committed_surfaces: BTreeSet<SurfaceKey>,
     /// Authority-owned seat/input state (headless synthetic M1 milestone).
     pub(crate) input: InputState,
+    /// Retained validated XKB keymap descriptor, generation and staged install.
+    keymap: keymap::KeymapState,
     /// Authority-owned minimal layer-shell registry (protocol layer state,
     /// stable insertion order, geometry, struts and usable-area derivation).
     pub(crate) layer_stack: LayerRegistry,
@@ -5904,6 +5907,7 @@ pub fn run_session(mut config: SessionConfig) -> Result<(), String> {
         lock_surface_commits: 0,
         committed_surfaces: BTreeSet::new(),
         input: InputState::new().with_output_size(config.output_width, config.output_height),
+        keymap: keymap::KeymapState::new(),
         layer_stack: LayerRegistry::new(),
         wm: Wm::new(),
         adapter: adapter_ipc::AdapterBridge::new(&config.runtime_dir),
@@ -6437,6 +6441,7 @@ mod tests {
             lock_surface_commits: 0,
             committed_surfaces: BTreeSet::new(),
             input: InputState::new().with_output_size(config.output_width, config.output_height),
+            keymap: keymap::KeymapState::new(),
             layer_stack: LayerRegistry::new(),
             wm: Wm::new(),
             adapter: adapter_ipc::AdapterBridge::new(&runtime_dir),

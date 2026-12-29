@@ -39,7 +39,7 @@ use protocol::HELLO_LINE;
 use protocol::{
     encode_install, parse_chord, parse_hello_response, parse_install_error, parse_install_response,
     parse_shim_output, translate, AckOutcome, AliasBook, DispatchLookup, NativeAction, RawBind,
-    ShimReport, WireAction, MAX_BINDINGS, MAX_SHIM_OUTPUT_BYTES,
+    ShimReport, WireAction, MAX_BINDINGS, MAX_SHIM_OUTPUT_BYTES, MOD_CONTROL, MOD_SHIFT,
 };
 #[cfg(feature = "lab-hooks")]
 use rustix::process::Signal;
@@ -47,7 +47,6 @@ use rustix::process::Signal;
 #[cfg(feature = "lab-hooks")]
 const T: Duration = Duration::from_secs(10);
 const MOD_SUPER: u32 = 64;
-#[cfg(feature = "lab-hooks")]
 const MOD_ALT: u32 = 8;
 
 fn shim_text(binds: &[&str]) -> String {
@@ -80,22 +79,32 @@ fn chord_parser_matches_supported_keymap_names_and_code_syntax() {
     assert_eq!(parse_chord("SUPER + comma"), Ok((MOD_SUPER, 51)));
     assert_eq!(
         parse_chord("CTRL + ALT + DELETE"),
-        Err("unsupported key".to_string())
+        Ok((MOD_CONTROL | MOD_ALT, 111))
     );
     assert_eq!(
         parse_chord("RETURN"),
         Err("chord needs a modifier and a key".to_string())
     );
+    assert_eq!(parse_chord("SUPER + XF86AudioMute"), Ok((MOD_SUPER, 113)));
     assert_eq!(
-        parse_chord("SUPER + XF86AudioMute"),
-        Err("unsupported key".to_string())
+        parse_chord("SHIFT + XF86MonBrightnessUp"),
+        Ok((MOD_SHIFT, 225))
     );
+    assert_eq!(
+        parse_chord("SUPER + SHIFT + code:201"),
+        Ok((MOD_SUPER | MOD_SHIFT, 193))
+    );
+    assert_eq!(parse_chord("SUPER + code:1031"), Ok((MOD_SUPER, 1023)));
     assert_eq!(
         parse_chord("META + A"),
         Err("unsupported modifier".to_string())
     );
     assert_eq!(
         parse_chord("SUPER + code:7"),
+        Err("unsupported key".to_string())
+    );
+    assert_eq!(
+        parse_chord("SUPER + code:1032"),
         Err("unsupported key".to_string())
     );
     assert_eq!(
@@ -761,7 +770,7 @@ fn authority_rejects_malformed_install_transactions_and_keeps_last_known_good() 
     );
     expect(
         &mut client,
-        "install 31 1\nrec 64 128 native focus_next\nend 31\n",
+        "install 31 1\nrec 64 1024 native focus_next\nend 31\n",
         "err install token=31 reason=invalid_keycode\n",
     );
     expect(

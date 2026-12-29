@@ -12568,3 +12568,46 @@ no host devices, no Python). Artifacts are fresh under `lab/artifacts/`.
   Hyprland adapter 1,848,240/515,176 B; deps 64/70/125; ready RSS 4,644/6,144
   KiB (budget), baseline 4,700/6,144 KiB (footprint); idle CPU 0 ns / 0 ctx.
   See `docs/decisions.md` D174 and `docs/contracts.md` §79.
+
+### D175 evidence — XKB keymap descriptor interoperability and binding keycode range
+
+- **Fresh D175 validation (bounded lab, `./lab/run` only):**
+  `doctor-1798534605` PASS (cgroup v2 verified: memory.max=4 GiB,
+  memory.swap.max=0, cpu.max=200000 100000, pids.max=256, no host
+  display/devices/network); `fmt-1798535038` PASS; `clippy-1798535038` PASS
+  (all targets, `-D warnings`; `shell-1798534952` nested-presenter feature
+  clippy PASS); focused `shell-1798534937` keymap unit + input tests PASS,
+  `shell-1798535160` authority_boundary 15/0 PASS, `shell-1798535165` keymap
+  unit 2/0 PASS; `test-1798535258` **592 passed / 0 failed / 46 ignored**;
+  `budget-1798535306` **PASS** (52 s, memory peak 1,263,030,272 B, swap.max=0,
+  oom_kill=0, perf_court 25/25 trials PASS); `footprint-1798535367`
+  `budget_verdict=yes`; `lua-adapter-court-1798535367` PASS
+  (`records=154 native=49 aliases=66 globals=39 skipped=98`);
+  `omarchy-court-1798535367` **7/0 PASS**; `nested-court-1798535473` **PASS**
+  (QEMU TCG guest, 260 s, parent Hyprland `us` keymap forwarded with
+  `keymap_events=1`, typing/shortcuts and lock isolation preserved across
+  worker kills).
+- **Coverage.** `session::keymap::tests` compiles real US and de keymaps with
+  the lab `xkbcli` 1.13.3 and verifies resolved `modifier_map` masks
+  (`Shift=1`, `Control=4`, `Mod1=8`, `Mod4=64`), `SUPER` canonicalization,
+  missing-modifier fail-safe and independent descriptor reader offsets;
+  `input_source` `keymap_descriptor_install_is_atomic_bounded_retained_and_recovered`
+  and `keymap_chunks_are_fenced_across_worker_epochs` cover default-keymap
+  keys, real de install, last-known-good rejection, second-keyboard reuse,
+  high keycodes 111/248, pointer-only rejection, worker replacement retention
+  and stale-token rejection; `app_protocol` validates default keymap with
+  `xkbcli`; adapter/binding tests cover `1..=0x3ff` and shift-10 packing.
+- **Budget / footprint (fresh).** Authority production 42,577/43,100 SLOC in
+  49 files (`src/session/mod.rs` raw 6,817/6,830; `src/session/wayland.rs`
+  2,790; `src/session/keymap.rs` 270; `src/core/bindings.rs` 327); adapter
+  Rust 4,005/4,030; Lua shim 790/800; client presentation 3,271/3,300;
+  renderer 1,936/1,980; nested presenter 1,266/1,300; deployment
+  53,055/53,800 SLOC; authority unstripped 36,519,360/37,300,000 B; stripped
+  4,269,024/4,300,000 B; deployment stripped 5,405,200/5,430,000 B; adapter
+  2,090,704/621,000 B; Hyprland adapter 1,848,240/515,176 B; deps 64/70/125;
+  ready RSS 4,876/6,144 KiB (budget), baseline 4,764/6,144 KiB (footprint);
+  idle CPU 0 ns / 0 ctx. Deliberate measured SLOC revisions:
+  `SOURCE_TOTAL_SLOC_BUDGET` 42,500→43,100, `NESTED_PRESENTER_SLOC_BUDGET`
+  1,225→1,300, `DEPLOYMENT_SLOC_BUDGET` 52,900→53,800; binary ceilings
+  unchanged (stripped authority headroom 30,976 B, deployment 24,800 B).
+  See `docs/decisions.md` D175 and `docs/contracts.md` §80.

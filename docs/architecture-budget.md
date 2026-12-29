@@ -2404,3 +2404,37 @@ D56/D58/D59/D61/D62/D63/D64/D65/D66/D67/D68/D73/D82/D83/D84/D85/D86/D87/D88/D89/
   4,644/6,144 KiB (budget), baseline 4,700/6,144 KiB (footprint); idle CPU
   0 ns / 0 ctx; perf/interference gates `ok=yes`. See
   `docs/decisions.md` D174 and `docs/evidence.md` D174.
+
+### D175 measured addition (XKB keymap descriptor interoperability and binding keycode range)
+
+- **Scope:** new `src/session/keymap.rs` (bounded sealed-memfd staged keymap
+  descriptor, self-contained expanded US fallback, modifier_map role
+  resolution, atomic replacement/last-known-good, fresh per-send file
+  descriptions); `src/session/wayland.rs` retained keymap sync and canonical
+  modifier dispatch; `src/session/input_source.rs` keymap chunk line and
+  2048-byte line bound; `src/session/status.rs` keymap diagnostics;
+  `src/core/bindings.rs` `1..=0x3ff` keycode range and shift-10 packed chords;
+  `src/compat_adapter/protocol.rs` matching range and symbolic key tokens;
+  `src/backend/nested_worker.rs` parent keymap hex-chunk forwarding plus
+  bounded 600 KiB input buffer. No new crate, dependency, protocol version,
+  action, layout engine or measured-boundary code move.
+- **Fresh measurements (`budget-1798535306` PASS,
+  `footprint-1798535367` `budget_verdict=yes`, `test-1798535258` 592/0/46,
+  `lua-adapter-court-1798535367` PASS, `omarchy-court-1798535367` 7/0,
+  `nested-court-1798535473` PASS):** authority production **42,577 / 43,100
+  SLOC** in 49 files (`src/session/mod.rs` 5,492 SLOC / 6,817 raw;
+  `src/session/wayland.rs` 2,790; `src/session/keymap.rs` 270;
+  `src/core/bindings.rs` 327); adapter Rust 4,005/4,030; Lua shim 790/800;
+  client presentation 3,271/3,300 unchanged; deployment **53,055 / 53,800
+  SLOC**; renderer 1,936/1,980; nested presenter 1,266/1,300; authority
+  unstripped 36,519,360 / 37,300,000 B; stripped **4,269,024 / 4,300,000 B**
+  (30,976 B headroom); deployment stripped 5,405,200 / 5,430,000 B (24,800 B
+  headroom); adapter 2,090,704/621,000 B; Hyprland adapter 1,848,240/515,176 B;
+  deps 64/70/125; ready RSS 4,876/6,144 KiB (budget), baseline 4,764/6,144
+  KiB (footprint); idle CPU 0 ns / 0 ctx; perf/interference gates `ok=yes`;
+  container peak 1,263,030,272 B, swap.max=0, oom_kill=0. Deliberate measured
+  SLOC ceiling revisions: `SOURCE_TOTAL_SLOC_BUDGET` 42,500→43,100 (523
+  headroom ~1.2%), `NESTED_PRESENTER_SLOC_BUDGET` 1,225→1,300 (34 headroom
+  ~2.7%), `DEPLOYMENT_SLOC_BUDGET` 52,900→53,800 (745 headroom ~1.4%); all
+  focused/module/binary/RSS ceilings unchanged and passing. See
+  `docs/decisions.md` D175 and `docs/evidence.md` D175.

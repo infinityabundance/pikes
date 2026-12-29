@@ -19,6 +19,7 @@
 //! installed). Duplicate chords inside one installation are rejected.
 #![deny(unsafe_code)]
 
+use super::input::MAX_KEYCODE;
 use super::wm::{Direction, WmCommand, MOD_ALT, MOD_CONTROL, MOD_SHIFT, WORKSPACE_COUNT};
 
 /// XKB `Mod4` (Super/Logo) modifier bit as delivered in depressed modifiers.
@@ -89,16 +90,17 @@ pub struct InstallSummary {
 }
 
 /// Whether a Linux input keycode is accepted by configured binding validation.
-/// The range covers the static typing keymap plus the remaining standard
-/// input codes up to 127 so a bounded 1024-chord table is representable; the
-/// XKB keymap sent to clients remains the smaller typing subset.
+/// The range matches the seat input path's Linux input keycode bound (10 bits)
+/// so keys such as media, touchpad and high `code:N` bindings are representable.
 pub fn supported_keycode(keycode: u32) -> bool {
-    (1..=127).contains(&keycode)
+    (1..=MAX_KEYCODE).contains(&keycode)
 }
 
 /// Precomputed lookup key for a validated chord (modifier mask and keycode).
+/// Keycodes occupy the low 10 bits so modifiers never collide with higher
+/// keycodes (up to `MAX_KEYCODE = 0x3ff`).
 fn packed_key(keycode: u32, modifiers: u32) -> u32 {
-    ((modifiers & MOD_ALLOWED_MASK) << 8) | keycode
+    ((modifiers & MOD_ALLOWED_MASK) << 10) | keycode
 }
 
 /// Validate a modifier mask and a keycode for a binding chord.
@@ -728,12 +730,30 @@ mod tests {
     }
 
     #[test]
-    fn keycode_support_matches_static_keymap_subset() {
-        for key in [1, 2, 28, 30, 42, 54, 56, 57, 58, 103, 105, 106, 108, 127] {
+    fn keycode_support_matches_seat_input_bound() {
+        for key in [
+            1, 2, 28, 30, 42, 54, 56, 57, 58, 103, 105, 106, 108, 111, 127, 128, 193, 248, 530,
+            1023,
+        ] {
             assert!(supported_keycode(key), "keycode {key} should be supported");
         }
-        for key in [0, 128, 255, 1000] {
+        for key in [0, 1024, 4095] {
             assert!(!supported_keycode(key), "keycode {key} should be rejected");
+        }
+    }
+
+    #[test]
+    fn high_keycodes_and_modifiers_never_collide_in_packed_chords() {
+        let mut keys = Vec::new();
+        for modifiers in [MOD_SHIFT, MOD_CONTROL, MOD_ALT, MOD_SUPER, MOD_ALLOWED_MASK] {
+            for keycode in [1, 127, 128, 255, 256, 530, 1023] {
+                let packed = packed_key(keycode, modifiers);
+                assert!(
+                    !keys.contains(&packed),
+                    "packed collision for keycode {keycode} modifiers {modifiers}"
+                );
+                keys.push(packed);
+            }
         }
     }
 
@@ -786,6 +806,29 @@ mod tests {
                 Some(record.action.clone())
             );
         }
+        let mut high = BindingTable::new();
+        let high_records = vec![
+            BindingRecord {
+                keycode: 193,
+                modifiers: MOD_SUPER,
+                action: BindingAction::Native(WmCommand::FocusPrev),
+            },
+            BindingRecord {
+                keycode: 1023,
+                modifiers: MOD_ALLOWED_MASK,
+                action: BindingAction::Native(WmCommand::FocusNext),
+            },
+        ];
+        high.install(high_records).expect("high keycode install");
+        assert_eq!(
+            high.match_action(193, MOD_SUPER),
+            Some(BindingAction::Native(WmCommand::FocusPrev))
+        );
+        assert_eq!(
+            high.match_action(1023, MOD_ALLOWED_MASK),
+            Some(BindingAction::Native(WmCommand::FocusNext))
+        );
+        assert_eq!(high.match_action(1024, MOD_SUPER), None);
         assert_eq!(table.match_action(128, MOD_SUPER), None);
         let over: Vec<BindingRecord> = (0..=MAX_BINDINGS)
             .map(|i| BindingRecord {

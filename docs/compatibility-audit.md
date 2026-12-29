@@ -987,3 +987,21 @@ values must be `verified:<outcome>[:<mechanism>]` in the differential gate.
   `omarchy-court-1798527531` 7/0 PASS; `native-commands-court-1798527511` PASS;
   `budget-1798527446` PASS; `footprint-1798527505` `budget_verdict=yes`.
   Remaining observable and behavioural gaps stay open.
+- **D175 follow-up — XKB keymap descriptor interoperability and binding
+  keycode range:** pinned `xkbcli` 1.13.3 US/de output resolves
+  `Shift`/`Control`/`Mod1`/`Mod4` to masks 1/4/8/64; Pikes now retains a
+  validated sealed-memfd keymap descriptor with an expanded self-contained US
+  fallback, bounded trusted-source staged `keymap <total> <hex>` install with
+  atomic replacement/last-known-good/keyboard-capability/epoch fencing,
+  per-send fresh file descriptions for clients, modifier-map canonicalization
+  for binding dispatch, parent nested-worker keymap forwarding, bounded
+  status diagnostics, and binding/adapter keycode range `1..=0x3ff` with
+  shift-10 packed chords plus Delete/Home/End/PgUp/PgDn/F-key/keypad/media/
+  XF86 tokens. Fresh `test-1798535258` 592/0/46;
+  `lua-adapter-court-1798535367` PASS (154/49/66/39, skipped 98);
+  `omarchy-court-1798535367` 7/0 PASS; `nested-court-1798535473` PASS
+  (guest `keymap_events=1`); `budget-1798535306` PASS;
+  `footprint-1798535367` `budget_verdict=yes`. Native guest seat broker has
+  no layout source and uses the default US fallback; no system XKB database,
+  compose/dead keys, multi-layout groups or layout engine is claimed.
+  Remaining observable and behavioural gaps stay open.

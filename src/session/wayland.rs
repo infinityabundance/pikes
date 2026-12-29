@@ -7,11 +7,8 @@
 //! wayland-server types; input focus, serials and event delivery are owned by
 //! the session authority and survive presentation-worker replacement.
 
-use std::fs::File;
 use std::os::fd::AsFd;
-use std::os::unix::fs::FileExt;
 
-use rustix::fs::{fcntl_add_seals, ftruncate, memfd_create, MemfdFlags, SealFlags};
 use smithay::output::Output;
 use smithay::reexports::wayland_protocols_wlr::layer_shell::v1::server::zwlr_layer_shell_v1::{
     self, ZwlrLayerShellV1,
@@ -99,169 +96,6 @@ const SEAT_REPEAT_RATE: i32 = 25;
 const SEAT_REPEAT_DELAY: i32 = 600;
 /// Bound on tracked keyboard/pointer protocol objects per client connection.
 const MAX_SEAT_OBJECTS_PER_CONNECTION: usize = 16;
-
-/// Static, self-contained US basic alphanumeric XKB keymap text. It covers the
-/// fixed Linux input keycode subset needed for real typing through a terminal: letters
-/// `a..z`, digits `0..9`, basic US punctuation, `Escape`, `Tab`, `Return`,
-/// `BackSpace`, `Space`, `Caps_Lock`, `Shift`/`Control`/`Alt` modifiers and
-/// their modifier map. It does NOT load any system XKB layout database and
-/// implements no compose rules, dead keys, multi-layout groups, LEDs or full
-/// keyboard geometry. It is sent as `XKB_V1` (NUL terminated) over a sealed
-/// memfd. No client-side XKB library is linked by Pikes.
-const MINIMAL_KEYMAP_TEXT: &str = "\
-xkb_keymap {
-xkb_keycodes \"pikes\" {
-    minimum = 8;
-    maximum = 255;
-    <ESC> = 9;
-    <AE01> = 10;
-    <AE02> = 11;
-    <AE03> = 12;
-    <AE04> = 13;
-    <AE05> = 14;
-    <AE06> = 15;
-    <AE07> = 16;
-    <AE08> = 17;
-    <AE09> = 18;
-    <AE10> = 19;
-    <AE11> = 20;
-    <AE12> = 21;
-    <BKSP> = 22;
-    <TAB> = 23;
-    <AD01> = 24;
-    <AD02> = 25;
-    <AD03> = 26;
-    <AD04> = 27;
-    <AD05> = 28;
-    <AD06> = 29;
-    <AD07> = 30;
-    <AD08> = 31;
-    <AD09> = 32;
-    <AD10> = 33;
-    <AD11> = 34;
-    <AD12> = 35;
-    <RTRN> = 36;
-    <LCTL> = 37;
-    <AC01> = 38;
-    <AC02> = 39;
-    <AC03> = 40;
-    <AC04> = 41;
-    <AC05> = 42;
-    <AC06> = 43;
-    <AC07> = 44;
-    <AC08> = 45;
-    <AC09> = 46;
-    <AC10> = 47;
-    <AC11> = 48;
-    <TLDE> = 49;
-    <LFSH> = 50;
-    <BKSL> = 51;
-    <AB10> = 52;
-    <AB01> = 53;
-    <AB02> = 54;
-    <AB03> = 55;
-    <AB04> = 56;
-    <AB05> = 57;
-    <AB06> = 58;
-    <AB07> = 59;
-    <AB08> = 60;
-    <AB09> = 61;
-    <RTSH> = 62;
-    <LALT> = 64;
-    <SPCE> = 65;
-    <CAPS> = 66;
-    <UP> = 111;
-    <LEFT> = 113;
-    <RIGHT> = 114;
-    <DOWN> = 116;
-};
-xkb_types \"pikes\" {
-    type \"ONE_LEVEL\" {
-        modifiers = None;
-        map[None] = Level1;
-        level_name[Level1] = \"Any\";
-    };
-    type \"TWO_LEVEL\" {
-        modifiers = Shift;
-        map[Shift] = Level2;
-        level_name[Level1] = \"Base\";
-        level_name[Level2] = \"Shift\";
-    };
-};
-xkb_compatibility \"pikes\" {
-    interpret Any + Any {
-        action = NoAction();
-    };
-};
-xkb_symbols \"pikes\" {
-    key <ESC> { type[Group1] = \"ONE_LEVEL\", [ Escape ] };
-    key <AE01> { type[Group1] = \"TWO_LEVEL\", [ 1, exclam ] };
-    key <AE02> { type[Group1] = \"TWO_LEVEL\", [ 2, at ] };
-    key <AE03> { type[Group1] = \"TWO_LEVEL\", [ 3, numbersign ] };
-    key <AE04> { type[Group1] = \"TWO_LEVEL\", [ 4, dollar ] };
-    key <AE05> { type[Group1] = \"TWO_LEVEL\", [ 5, percent ] };
-    key <AE06> { type[Group1] = \"TWO_LEVEL\", [ 6, asciicircum ] };
-    key <AE07> { type[Group1] = \"TWO_LEVEL\", [ 7, ampersand ] };
-    key <AE08> { type[Group1] = \"TWO_LEVEL\", [ 8, asterisk ] };
-    key <AE09> { type[Group1] = \"TWO_LEVEL\", [ 9, parenleft ] };
-    key <AE10> { type[Group1] = \"TWO_LEVEL\", [ 0, parenright ] };
-    key <AE11> { type[Group1] = \"TWO_LEVEL\", [ minus, underscore ] };
-    key <AE12> { type[Group1] = \"TWO_LEVEL\", [ equal, plus ] };
-    key <BKSP> { type[Group1] = \"ONE_LEVEL\", [ BackSpace ] };
-    key <TAB> { type[Group1] = \"ONE_LEVEL\", [ Tab ] };
-    key <AD01> { type[Group1] = \"TWO_LEVEL\", [ q, Q ] };
-    key <AD02> { type[Group1] = \"TWO_LEVEL\", [ w, W ] };
-    key <AD03> { type[Group1] = \"TWO_LEVEL\", [ e, E ] };
-    key <AD04> { type[Group1] = \"TWO_LEVEL\", [ r, R ] };
-    key <AD05> { type[Group1] = \"TWO_LEVEL\", [ t, T ] };
-    key <AD06> { type[Group1] = \"TWO_LEVEL\", [ y, Y ] };
-    key <AD07> { type[Group1] = \"TWO_LEVEL\", [ u, U ] };
-    key <AD08> { type[Group1] = \"TWO_LEVEL\", [ i, I ] };
-    key <AD09> { type[Group1] = \"TWO_LEVEL\", [ o, O ] };
-    key <AD10> { type[Group1] = \"TWO_LEVEL\", [ p, P ] };
-    key <AD11> { type[Group1] = \"TWO_LEVEL\", [ bracketleft, braceleft ] };
-    key <AD12> { type[Group1] = \"TWO_LEVEL\", [ bracketright, braceright ] };
-    key <RTRN> { type[Group1] = \"ONE_LEVEL\", [ Return ] };
-    key <LCTL> { type[Group1] = \"ONE_LEVEL\", [ Control_L ] };
-    key <AC01> { type[Group1] = \"TWO_LEVEL\", [ a, A ] };
-    key <AC02> { type[Group1] = \"TWO_LEVEL\", [ s, S ] };
-    key <AC03> { type[Group1] = \"TWO_LEVEL\", [ d, D ] };
-    key <AC04> { type[Group1] = \"TWO_LEVEL\", [ f, F ] };
-    key <AC05> { type[Group1] = \"TWO_LEVEL\", [ g, G ] };
-    key <AC06> { type[Group1] = \"TWO_LEVEL\", [ h, H ] };
-    key <AC07> { type[Group1] = \"TWO_LEVEL\", [ j, J ] };
-    key <AC08> { type[Group1] = \"TWO_LEVEL\", [ k, K ] };
-    key <AC09> { type[Group1] = \"TWO_LEVEL\", [ l, L ] };
-    key <AC10> { type[Group1] = \"TWO_LEVEL\", [ semicolon, colon ] };
-    key <AC11> { type[Group1] = \"TWO_LEVEL\", [ apostrophe, quotedbl ] };
-    key <TLDE> { type[Group1] = \"TWO_LEVEL\", [ grave, asciitilde ] };
-    key <LFSH> { type[Group1] = \"ONE_LEVEL\", [ Shift_L ] };
-    key <BKSL> { type[Group1] = \"TWO_LEVEL\", [ backslash, bar ] };
-    key <AB10> { type[Group1] = \"TWO_LEVEL\", [ z, Z ] };
-    key <AB01> { type[Group1] = \"TWO_LEVEL\", [ x, X ] };
-    key <AB02> { type[Group1] = \"TWO_LEVEL\", [ c, C ] };
-    key <AB03> { type[Group1] = \"TWO_LEVEL\", [ v, V ] };
-    key <AB04> { type[Group1] = \"TWO_LEVEL\", [ b, B ] };
-    key <AB05> { type[Group1] = \"TWO_LEVEL\", [ n, N ] };
-    key <AB06> { type[Group1] = \"TWO_LEVEL\", [ m, M ] };
-    key <AB07> { type[Group1] = \"TWO_LEVEL\", [ comma, less ] };
-    key <AB08> { type[Group1] = \"TWO_LEVEL\", [ period, greater ] };
-    key <AB09> { type[Group1] = \"TWO_LEVEL\", [ slash, question ] };
-    key <RTSH> { type[Group1] = \"ONE_LEVEL\", [ Shift_R ] };
-    key <LALT> { type[Group1] = \"ONE_LEVEL\", [ Alt_L ] };
-    key <SPCE> { type[Group1] = \"ONE_LEVEL\", [ space ] };
-    key <CAPS> { type[Group1] = \"ONE_LEVEL\", [ Caps_Lock ] };
-    key <UP> { type[Group1] = \"ONE_LEVEL\", [ Up ] };
-    key <LEFT> { type[Group1] = \"ONE_LEVEL\", [ Left ] };
-    key <RIGHT> { type[Group1] = \"ONE_LEVEL\", [ Right ] };
-    key <DOWN> { type[Group1] = \"ONE_LEVEL\", [ Down ] };
-    modifier_map Shift { <LFSH>, <RTSH> };
-    modifier_map Lock { <CAPS> };
-    modifier_map Control { <LCTL> };
-    modifier_map Mod1 { <LALT> };
-};
-};
-";
 
 /// Authority-owned keyboard protocol object metadata.
 pub(crate) struct KeyboardRecord {
@@ -770,12 +604,32 @@ impl SessionState {
     }
 
     fn send_keymap(&mut self, keyboard: &wl_keyboard::WlKeyboard) {
-        match keymap_memfd() {
-            Ok((file, size)) => {
+        let Some(descriptor) = self.keymap.descriptor() else {
+            self.set_last_error("keymap descriptor unavailable".to_string());
+            return;
+        };
+        let size = descriptor.size();
+        match descriptor.fresh_fd() {
+            Ok(file) => {
                 keyboard.keymap(wl_keyboard::KeymapFormat::XkbV1, file.as_fd(), size);
             }
-            Err(e) => self.set_last_error(format!("keymap memfd: {e}")),
+            Err(e) => self.set_last_error(format!("keymap descriptor open: {e}")),
         }
+    }
+
+    /// Re-send the retained keymap descriptor and current modifiers to every
+    /// live keyboard after an atomic keymap replacement.
+    pub(super) fn sync_keymap_all(&mut self) {
+        let targets: Vec<wl_keyboard::WlKeyboard> = self
+            .keyboards
+            .iter()
+            .map(|record| record.keyboard.clone())
+            .collect();
+        for keyboard in targets {
+            self.send_keymap(&keyboard);
+            self.send_keyboard_modifiers(&keyboard);
+        }
+        self.bump_state_generation();
     }
 
     fn send_keyboard_modifiers(&mut self, keyboard: &wl_keyboard::WlKeyboard) {
@@ -1104,7 +958,9 @@ impl SessionState {
             self.bump_state_generation();
             if pressed {
                 if !self.input.keyboard_focus_is_layer() {
-                    let depressed = self.input.modifiers().depressed;
+                    let depressed = self
+                        .keymap
+                        .canonical_modifiers(self.input.modifiers().depressed);
                     if self.adapter.bindings_active() {
                         // A validated configured table REPLACES the defaults
                         // entirely: only configured chords are consumed and an
@@ -1455,31 +1311,6 @@ impl SessionState {
             Err(err) => Err(err.to_string()),
         }
     }
-}
-
-/// Create a sealed memfd containing the NUL-terminated static XKB keymap.
-fn keymap_memfd() -> std::io::Result<(File, u32)> {
-    let mut bytes = Vec::with_capacity(MINIMAL_KEYMAP_TEXT.len() + 1);
-    bytes.extend_from_slice(MINIMAL_KEYMAP_TEXT.as_bytes());
-    bytes.push(0);
-    let size =
-        u32::try_from(bytes.len()).map_err(|_| std::io::Error::other("keymap exceeds u32 size"))?;
-    let fd = memfd_create(
-        "pikes-keymap",
-        MemfdFlags::CLOEXEC | MemfdFlags::ALLOW_SEALING,
-    )
-    .map_err(|err| std::io::Error::other(format!("keymap memfd: {err}")))?;
-    ftruncate(&fd, u64::from(size))
-        .map_err(|err| std::io::Error::other(format!("keymap truncate: {err}")))?;
-    let file = File::from(fd);
-    file.write_all_at(&bytes, 0)
-        .map_err(|err| std::io::Error::other(format!("keymap write: {err}")))?;
-    fcntl_add_seals(
-        &file,
-        SealFlags::SHRINK | SealFlags::GROW | SealFlags::WRITE | SealFlags::SEAL,
-    )
-    .map_err(|err| std::io::Error::other(format!("keymap seal: {err}")))?;
-    Ok((file, size))
 }
 
 /*

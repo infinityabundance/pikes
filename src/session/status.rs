@@ -1173,6 +1173,16 @@ impl SessionState {
             "input_source_token_rejected={}\n",
             self.input_source_token_rejected
         ));
+        out.push_str(&format!("keymap_generation={}\n", self.keymap.generation()));
+        out.push_str(&format!(
+            "keymap_installs={}\n",
+            self.keymap.installed_count()
+        ));
+        out.push_str(&format!(
+            "keymap_rejected={}\n",
+            self.keymap.rejected_count()
+        ));
+        out.push_str(&format!("keymap_last_error={}\n", self.keymap.last_error()));
         out.push_str(&format!("journal_capacity={}\n", self.journal.capacity()));
         out.push_str(&format!(
             "journal_total={}\n",

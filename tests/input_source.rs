@@ -1199,3 +1199,229 @@ fn input_source_epoch_fencing_revokes_retired_worker_and_releases_held_state() {
     assert_eq!(st["locked"], "1");
     sess.quit();
 }
+
+fn send_keymap_chunks(broker: &mut FakeBroker, text: &[u8]) {
+    let mut hex = String::with_capacity(text.len() * 2);
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    for byte in text {
+        hex.push(DIGITS[(byte >> 4) as usize] as char);
+        hex.push(DIGITS[(byte & 15) as usize] as char);
+    }
+    for chunk in hex.as_bytes().chunks(1800) {
+        let hex = std::str::from_utf8(chunk).expect("hex ascii");
+        broker.send(&format!("keymap {} {hex}", text.len()));
+    }
+}
+
+#[test]
+fn keymap_descriptor_install_is_atomic_bounded_retained_and_recovered() {
+    let de = Command::new("xkbcli")
+        .args(["compile-keymap", "--no-pretty", "--layout", "de"])
+        .output()
+        .expect("run xkbcli compile-keymap");
+    assert!(
+        de.status.success(),
+        "xkbcli compile-keymap failed: {}",
+        String::from_utf8_lossy(&de.stderr)
+    );
+    let mut de_text = de.stdout;
+    while de_text.last() == Some(&0) {
+        de_text.pop();
+    }
+    assert!(de_text.len() > 1000, "compiled German keymap size");
+    let mut expected = de_text.clone();
+    expected.push(0);
+
+    let mut sess = SessionProc::launch_with_input_source(1000, 3000);
+    sess.wait_epoch_running(1, T);
+    let mut client = connect_seat_client(&sess);
+    client.commit_frame(1, T).expect("commit frame");
+    client
+        .wait_keyboard_enter_count(1, T)
+        .expect("keyboard focus");
+    let default_bytes = client.keymaps()[0].bytes.clone();
+    let default_text = std::str::from_utf8(&default_bytes[..default_bytes.len() - 1])
+        .expect("default keymap utf8");
+    for needed in [
+        "[ Delete ]",
+        "[ Home ]",
+        "[ End ]",
+        "[ Prior ]",
+        "[ Next ]",
+        "[ F5 ]",
+        "[ Print ]",
+        "[ Super_L ]",
+        "[ KP_7 ]",
+    ] {
+        assert!(
+            default_text.contains(needed),
+            "default keymap missing {needed}"
+        );
+    }
+    assert_eq!(status_u64(&sess.status(), "keymap_generation"), 1);
+
+    // Keymap chunks require the announced keyboard capability; a pointer-only
+    // source is rejected fail-closed without touching the retained keymap.
+    let mut pointer_only = FakeBroker::connect(&sess);
+    pointer_only.hello("pointer", "pointer-only");
+    wait_source_connected(&sess);
+    pointer_only.send("keymap 1 00");
+    let st = wait_status(&sess, "pointer-only keymap rejected", |s| {
+        s.get("input_source_connected").is_some_and(|v| v == "0")
+            && s.get("input_source_rejected").is_some_and(|v| v == "1")
+    });
+    assert_eq!(st["keymap_generation"], "1");
+    assert_eq!(st["keymap_rejected"], "0");
+    assert_eq!(st["keymap_installs"], "0");
+
+    let mut broker = FakeBroker::connect(&sess);
+    broker.hello("keyboard", "keymap-broker");
+    wait_source_connected(&sess);
+
+    // Bounded staged replacement: only a complete valid descriptor commits.
+    send_keymap_chunks(&mut broker, &de_text);
+    let st = wait_status(&sess, "valid keymap installed", |s| {
+        s.get("keymap_generation").is_some_and(|v| v == "2")
+            && s.get("keymap_installs").is_some_and(|v| v == "1")
+            && s.get("keymap_rejected").is_some_and(|v| v == "0")
+    });
+    assert_eq!(st["keymap_last_error"], "-");
+    client.wait_keymap_count(2, T).expect("replacement keymap");
+    assert_eq!(client.keymaps()[1].bytes, expected);
+    assert_eq!(client.keymaps()[1].size as usize, expected.len());
+
+    // A new keyboard reuses the retained sealed descriptor.
+    let mut second = connect_seat_client(&sess);
+    second.commit_frame(1, T).expect("second commit");
+    assert_eq!(second.keymaps()[0].bytes, expected);
+
+    // High evdev keycodes are delivered unchanged through the seat path.
+    broker.send("modifiers 0 0 0 0");
+    broker.send("key 111 pressed");
+    broker.send("key 111 released");
+    broker.send("key 248 pressed");
+    broker.send("key 248 released");
+    second.wait_key_count(4, T).expect("high keycode delivery");
+    assert_eq!(second.key_events()[0].key, 111);
+    assert_eq!(second.key_events()[2].key, 248);
+
+    // Invalid text, oversized declarations and malformed hex reject while
+    // retaining the last-known-good descriptor.
+    send_keymap_chunks(&mut broker, b"not an xkb keymap\n");
+    wait_status(&sess, "invalid keymap rejected", |s| {
+        s.get("keymap_generation").is_some_and(|v| v == "2")
+            && s.get("keymap_rejected").is_some_and(|v| v == "1")
+            && s.get("keymap_last_error")
+                .is_some_and(|v| v == "keymap_structure")
+    });
+    broker.send(&format!("keymap {} 00", 256 * 1024 + 1));
+    wait_status(&sess, "oversized keymap total rejected", |s| {
+        s.get("keymap_rejected").is_some_and(|v| v == "2")
+            && s.get("keymap_last_error")
+                .is_some_and(|v| v == "keymap_chunk")
+    });
+    client
+        .pump(Duration::from_millis(50))
+        .expect("pump rejects");
+    assert_eq!(client.keymaps().len(), 2);
+    let mut third = connect_seat_client(&sess);
+    third.commit_frame(1, T).expect("third commit");
+    assert_eq!(third.keymaps()[0].bytes, expected);
+
+    // Worker replacement retains the authority keymap descriptor.
+    let epoch = sess.epoch();
+    sess.kill_worker(Signal::KILL);
+    sess.wait_status(
+        |s| {
+            s.get("phase").is_some_and(|v| v == "running")
+                && s.get("epoch")
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .is_some_and(|v| v > epoch)
+                && s.get("restoring").is_some_and(|v| v == "0")
+        },
+        T,
+        "worker recovery with keymap",
+    );
+    let st = sess.status();
+    assert_eq!(st["keymap_generation"], "2");
+    assert_eq!(st["keymap_rejected"], "2");
+    let mut recovered = connect_seat_client(&sess);
+    recovered.commit_frame(1, T).expect("recovered commit");
+    assert_eq!(recovered.keymaps()[0].bytes, expected);
+    assert_eq!(recovered.keymaps().len(), 1);
+    assert_eq!(client.keymaps().len(), 2);
+    sess.quit();
+}
+
+#[test]
+fn keymap_chunks_are_fenced_across_worker_epochs() {
+    const TINY: &str = "xkb_keymap { xkb_keycodes \"t\" { <A> = 38; }; xkb_types \"t\" { type \"ONE_LEVEL\" { modifiers = None; map[None] = Level1; }; }; xkb_symbols \"t\" { key <A> { [ a ] }; modifier_map Shift { <A> }; }; };";
+    const TINY_MOD4: &str = "xkb_keymap { xkb_keycodes \"t\" { <A> = 38; }; xkb_types \"t\" { type \"ONE_LEVEL\" { modifiers = None; map[None] = Level1; }; }; xkb_symbols \"t\" { key <A> { [ a ] }; modifier_map Shift { <A> }; modifier_map Mod4 { <A> }; }; };";
+    let mut sess = SessionProc::launch_with_input_source_epoch_fence(1000, 3000);
+    sess.wait_epoch_running(1, T);
+    let mut client = connect_seat_client(&sess);
+    client.commit_frame(1, T).expect("commit frame");
+    client
+        .wait_keyboard_enter_count(1, T)
+        .expect("keyboard focus");
+    assert_eq!(status_u64(&sess.status(), "keymap_generation"), 1);
+    let pid1 = sess.worker_pid();
+    let (epoch1, token1) = sess
+        .input_epoch_token_args(pid1)
+        .expect("epoch 1 input token");
+    let mut old = FakeBroker::connect(&sess);
+    old.hello_epoch("keyboard", "epoch-one", epoch1, &token1);
+    wait_source_connected(&sess);
+    send_keymap_chunks(&mut old, TINY.as_bytes());
+    wait_status(&sess, "epoch keymap install", |s| {
+        s.get("keymap_generation").is_some_and(|v| v == "2")
+            && s.get("keymap_installs").is_some_and(|v| v == "1")
+            && s.get("keymap_rejected").is_some_and(|v| v == "0")
+    });
+    sess.kill_worker(Signal::KILL);
+    let st = sess.wait_status(
+        |s| {
+            s.get("phase").is_some_and(|v| v == "running")
+                && s.get("epoch")
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .is_some_and(|v| v > epoch1)
+                && s.get("input_source_connected").is_some_and(|v| v == "0")
+        },
+        T,
+        "worker fence clears keymap source",
+    );
+    assert_eq!(st["keymap_generation"], "2");
+    assert_eq!(st["keymap_installs"], "1");
+    let mut late = format!("keymap {} ", TINY.len());
+    for byte in TINY.as_bytes() {
+        late.push_str(&format!("{byte:02x}"));
+    }
+    old.send_allowing_closure(&late);
+    client
+        .pump(Duration::from_millis(50))
+        .expect("pump fenced keymap");
+    let st = sess.status();
+    assert_eq!(st["keymap_generation"], "2");
+    assert_eq!(st["keymap_installs"], "1");
+    let mut stale = FakeBroker::connect(&sess);
+    stale.hello_epoch_allowing_closure("keyboard", "stale-keymap", epoch1, &token1);
+    let st = wait_status(&sess, "stale keymap token rejected", |s| {
+        s.get("input_source_connected").is_some_and(|v| v == "0")
+            && status_u64(s, "input_source_token_rejected") >= 1
+    });
+    assert_eq!(st["keymap_generation"], "2");
+    let pid2: u32 = st["worker_pid"].parse().expect("replacement pid");
+    let (epoch2, token2) = sess
+        .input_epoch_token_args(pid2)
+        .expect("replacement input token");
+    let mut replacement = FakeBroker::connect(&sess);
+    replacement.hello_epoch("keyboard", "epoch-two", epoch2, &token2);
+    wait_source_connected(&sess);
+    send_keymap_chunks(&mut replacement, TINY_MOD4.as_bytes());
+    let st = wait_status(&sess, "replacement keymap install", |s| {
+        s.get("keymap_generation").is_some_and(|v| v == "3")
+            && s.get("keymap_installs").is_some_and(|v| v == "2")
+    });
+    assert_eq!(st["keymap_rejected"], "0");
+    sess.quit();
+}

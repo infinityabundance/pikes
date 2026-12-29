@@ -537,8 +537,10 @@ fn truncate(value: &str, max: usize) -> String {
     value[..end].to_string()
 }
 
+const MAX_EVDEV_KEYCODE: u32 = 0x3ff;
+
 fn supported_keycode(keycode: u32) -> bool {
-    (1..=127).contains(&keycode)
+    (1..=MAX_EVDEV_KEYCODE).contains(&keycode)
 }
 
 fn parse_modifier(token: &str) -> Option<u32> {
@@ -627,9 +629,53 @@ fn parse_key_token(token: &str) -> Option<u32> {
         "BACKSLASH" => 43,
         "SEMICOLON" => 39,
         "APOSTROPHE" => 40,
+        "DELETE" | "DEL" => 111,
+        "INSERT" | "INS" => 110,
+        "HOME" => 102,
+        "END" => 107,
+        "PAGEUP" | "PAGE_UP" | "PRIOR" => 104,
+        "PAGEDOWN" | "PAGE_DOWN" | "NEXT" => 109,
+        "PRINT" | "PRINTSCREEN" | "SYSRQ" => 99,
+        "PAUSE" => 119,
+        "MENU" | "COMPOSE" => 127,
+        "NUMLOCK" | "NUM_LOCK" => 69,
+        "SCROLLLOCK" | "SCROLL_LOCK" => 70,
+        "F1" => 59,
+        "F2" => 60,
+        "F3" => 61,
+        "F4" => 62,
+        "F5" => 63,
+        "F6" => 64,
+        "F7" => 65,
+        "F8" => 66,
+        "F9" => 67,
+        "F10" => 68,
+        "F11" => 87,
+        "F12" => 88,
+        "XF86AUDIORAISEVOLUME" => 115,
+        "XF86AUDIOLOWERVOLUME" => 114,
+        "XF86AUDIOMUTE" => 113,
+        "XF86AUDIOMICMUTE" => 248,
+        "XF86AUDIOPLAY" => 164,
+        "XF86AUDIOPAUSE" => 201,
+        "XF86AUDIONEXT" => 163,
+        "XF86AUDIOPREV" => 165,
+        "XF86AUDIOSTOP" => 166,
+        "XF86MONBRIGHTNESSUP" => 225,
+        "XF86MONBRIGHTNESSDOWN" => 224,
+        "XF86KBDBRIGHTNESSUP" => 230,
+        "XF86KBDBRIGHTNESSDOWN" => 229,
+        "XF86KBDLIGHTONOFF" => 228,
+        "XF86TOUCHPADTOGGLE" => 530,
+        "XF86TOUCHPADON" => 531,
+        "XF86TOUCHPADOFF" => 532,
+        "XF86CALCULATOR" => 140,
+        "XF86DISPLAY" => 227,
+        "XF86EJECT" => 161,
+        "XF86POWEROFF" => 116,
         _ => return None,
     };
-    Some(keycode)
+    supported_keycode(keycode).then_some(keycode)
 }
 
 /// Parse a chord such as `SUPER + RETURN`, `SUPER + SHIFT + code:10` or
