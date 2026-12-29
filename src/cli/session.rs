@@ -208,6 +208,12 @@ mod tests {
 
     #[test]
     fn unconnectable_session_is_uncertain_and_never_makes_another_session_look_unique() {
+        if geteuid().as_raw() == 0 {
+            eprintln!(
+                "SKIP: unconnectable_session_is_uncertain_and_never_makes_another_session_look_unique requires unprivileged euid; root bypasses 0o000 socket DAC permissions (lab runs uid 1000)"
+            );
+            return;
+        }
         let tree = TempTree::new("unconnectable");
         let xdg = tree.path().join("xdg");
         let root = xdg.join("pikes");

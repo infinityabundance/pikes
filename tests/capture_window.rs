@@ -20,8 +20,8 @@ use common::capture::{
 };
 use common::surface::{pattern_pixels, PositionerSpec, SurfaceClient};
 use common::{
-    expected_empty_output, FixtureLayer, FixtureRegionRect, LayerFixtureClient, LockFixtureClient,
-    SessionProc,
+    diagnostic_events, diagnostic_status, expected_empty_output, FixtureLayer, FixtureRegionRect,
+    LayerFixtureClient, LockFixtureClient, SessionProc,
 };
 use pikes::core::control::{
     validate_response_envelope, ControlAction, ControlCommand, InputAction, InspectTarget,
@@ -35,6 +35,46 @@ const GREEN: [u8; 4] = [0x10, 0xC0, 0x20, 0xFF];
 const YELLOW: [u8; 4] = [0x20, 0xD0, 0xD0, 0xFF];
 const PANEL: [u8; 4] = [0x55, 0xAA, 0x33, 0xFF];
 const LOCK_COL: [u8; 4] = [0x12, 0x34, 0x56, 0xFF];
+
+fn diagnostic_journal(sess: &SessionProc) -> String {
+    let raw = match pikes::ctl::ctl_request(&sess.runtime_dir, "journal") {
+        Ok(raw) => raw,
+        Err(error) => return format!("<journal unavailable: {error}>"),
+    };
+    let mut lines: Vec<&str> = raw
+        .lines()
+        .filter(|line| line.contains(" kind=capture ") || line.contains(" kind=session_lock "))
+        .collect();
+    if lines.len() > 24 {
+        lines.drain(..lines.len() - 24);
+    }
+    let mut text = lines.join("\n");
+    if text.len() > 4096 {
+        let mut cut = 4096;
+        while cut > 0 && !text.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        text.truncate(cut);
+        text.push_str("\n...");
+    }
+    if text.is_empty() {
+        "-".to_string()
+    } else {
+        text
+    }
+}
+
+fn failure_diagnostics(sess: &SessionProc, context: &str) -> String {
+    let status = match pikes::ctl::status(&sess.runtime_dir) {
+        Ok(status) => diagnostic_status(&status),
+        Err(error) => format!("<status unavailable: {error}>"),
+    };
+    format!(
+        "{context}\nstatus: {status}\nevents:\n{}\njournal:\n{}",
+        diagnostic_events(sess),
+        diagnostic_journal(sess)
+    )
+}
 
 fn wait_quiet(sess: &SessionProc, what: &str) -> BTreeMap<String, String> {
     sess.wait_status(
@@ -1480,7 +1520,8 @@ fn capture_pending_lock_engagement_fails_closed_without_pixels() {
         }
         assert!(
             Instant::now() < deadline,
-            "capture request never became pending"
+            "{}",
+            failure_diagnostics(&sess, "capture request never became pending")
         );
         std::thread::sleep(Duration::from_millis(5));
     }
@@ -1489,15 +1530,33 @@ fn capture_pending_lock_engagement_fails_closed_without_pixels() {
     // worker pixels are delivered after the lock transition.
     let mut lock = LockFixtureClient::connect(&sess.lock_socket_path, false).expect("lock client");
     lock.request_lock().expect("request lock");
-    sess.wait_status(
-        |s| s.get("lock_phase").is_some_and(|v| v == "engaging"),
-        T,
-        "lock engaging",
-    );
-    let (raw, has_fd) = capture_thread
-        .join()
-        .expect("capture thread")
-        .expect("capture control response");
+    let lock_deadline = Instant::now() + T;
+    loop {
+        if sess
+            .status()
+            .get("lock_phase")
+            .is_some_and(|v| v == "engaging")
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < lock_deadline,
+            "{}",
+            failure_diagnostics(&sess, "timeout waiting for lock engaging")
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let (raw, has_fd) = match capture_thread.join() {
+        Ok(Ok(reply)) => reply,
+        Ok(Err(error)) => panic!(
+            "{}",
+            failure_diagnostics(&sess, &format!("capture control response failed: {error}"))
+        ),
+        Err(_) => panic!(
+            "capture thread panicked; {}",
+            failure_diagnostics(&sess, "capture thread panicked")
+        ),
+    };
     assert!(
         !has_fd,
         "locked pending capture must not deliver a descriptor"

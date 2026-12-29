@@ -12611,3 +12611,45 @@ no host devices, no Python). Artifacts are fresh under `lab/artifacts/`.
   1,225→1,300, `DEPLOYMENT_SLOC_BUDGET` 52,900→53,800; binary ceilings
   unchanged (stripped authority headroom 30,976 B, deployment 24,800 B).
   See `docs/decisions.md` D175 and `docs/contracts.md` §80.
+
+### D176 evidence — bounded capture/lock failure diagnostics and unprivileged socket test guard
+
+- **Fresh D176 validation (bounded lab, `./lab/run` only):**
+  `doctor-1798537170` PASS (cgroup v2 uid 1000, memory.max=4 GiB,
+  memory.swap.max=0, cpu.max=200000 100000, pids.max=256, no host
+  display/devices/network); `fmt-1798537516` PASS; `clippy-1798537519` PASS
+  (`--all-targets -D warnings`); focused
+  `shell-1798537535` `capture_pending_lock_engagement_fails_closed_without_pixels`
+  PASS; bounded repeat `shell-1798537543` **25/25** focused PASS in one
+  container (exit 0, 25 `1 passed; 0 failed` results); focused unprivileged
+  socket test `shell-1798537263` 1/0 PASS at uid 1000; `test-1798537547`
+  **592 passed / 0 failed / 46 ignored**; `capture-court-1798537544` PASS
+  (`no_pixel_log=status+diagnose+journal+events`); `budget-1798537455` **PASS**
+  (52 s, peak 1,084,956,672 B, swap.max=0, oom_kill=0, perf_court 25/25
+  trials PASS); `footprint-1798537510` `budget_verdict=yes`. Runtime probe
+  `shell-1798537651` emits `capture_pending=0`, `capture_done=0`,
+  `capture_next_seq=1`, `capture_pending_ids=-`, `capture_done_ids=-` beside
+  existing `control_pending=0`/`lock_phase=unlocked`.
+- **Coverage/failure evidence.** Allowlisted status keeps lock transition
+  state (`lock_phase`, `locked`, `lock_owner`, `lock_surfaces`,
+  `lock_outputs*`, `lock_rejected_*`, takeovers/unlocks/commits), capture
+  request/completion identifiers and counts, worker epoch, generations,
+  keymap/input counters and existing `last_worker_error`; event diagnostics
+  keep capture/session_lock seq/epoch/kind/outcome/event/window_id/width/
+  height/a..d; journal diagnostics keep bounded capture/session_lock records
+  only. Pixels, hashes, titles/app ids, focus labels, keycodes and raw input
+  are excluded. The root-dependent socket DAC test prints an explicit `SKIP:`
+  reason and returns early if `geteuid() == 0` (unverified as root by design;
+  lab runs uid 1000).
+- **Budget / footprint (fresh).** Authority production **42,609/43,100 SLOC**
+  in 49 files (`src/session/mod.rs` raw 6,817/6,830 unchanged); adapter Rust
+  4,005/4,030; Lua shim 790/800; client presentation 3,271/3,300; renderer
+  1,936/1,980; nested presenter 1,266/1,300; deployment **53,087/53,800
+  SLOC**; authority unstripped 36,563,120/37,300,000 B; stripped
+  4,273,104/4,300,000 B; deployment stripped 5,409,280/5,430,000 B; adapter
+  2,090,704/621,000 B; Hyprland adapter 1,848,240/515,176 B; deps 64/70/125;
+  ready RSS 5,264/6,144 KiB (budget), baseline 5,692/6,144 KiB (footprint);
+  idle CPU 0 ns / 0 ctx. The first D176 status implementation failed
+  `budget_deployment_stripped_bytes` at 5,432,376 B; allocation-free id
+  rendering brought it to 5,409,280 B with no ceiling change. See
+  `docs/decisions.md` D176 and `docs/contracts.md` §81.

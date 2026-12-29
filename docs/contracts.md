@@ -10572,3 +10572,37 @@ accelerated paths.
   good, SUPER modifiers stop resolving with installed US/de maps, high
   keycodes collide/reject inconsistently, or keymap state is lost across
   keyboards/worker replacement.
+
+## 81. Derived bounded capture/lock diagnostics and unprivileged socket guard (D176)
+
+- **Plain status additions (derived, read-only).** `status` emits bounded
+  authority-derived `capture_pending`, `capture_done`, `capture_next_seq`,
+  `capture_pending_ids` and `capture_done_ids` (first ≤8 sorted opaque capture
+  ids joined by `,`, or `-` when empty) alongside existing `control_pending`.
+  Values are counters and opaque ids only; no new state is stored and
+  `diagnose`/`DIAGNOSE_FIELDS` remains `field_count=76`. Never emitted:
+  pixels, image hashes/metadata, app ids/titles, focus labels, keycodes or raw
+  input.
+- **Failure evidence contract (tests).** `diagnostic_status` is a bounded
+  allowlist of non-sensitive status fields (phase/epoch/restarts/restoring/
+  in-flight callbacks/WM pending/generations/lock state and counters/capture
+  counters and ids/control pending/keymap and input counters) with
+  `input_source_name` excluded as client-supplied. `diagnostic_events` reads
+  existing control `events` and emits a bounded tail of capture/session_lock
+  records with seq, epoch, kind, outcome/event, window_id, width, height and
+  a..d only. Capture failure paths add bounded journal capture/session_lock
+  lines; no protocol change or pixel/raw-input log.
+- **Root-dependent test.** The `0o000` socket DAC discovery test prints an
+  explicit `SKIP:` reason and returns early when `geteuid() == 0`; it executes
+  normally at unprivileged uid (lab uid 1000).
+- **Tests/evidence (fresh):** `shell-1798537535` focused PASS;
+  `shell-1798537543` 25/25 repeat PASS; `shell-1798537263` socket test 1/0
+  PASS; `test-1798537547` 592/0/46; `capture-court-1798537544` PASS;
+  `budget-1798537455` PASS; `footprint-1798537510` `budget_verdict=yes`.
+  Budget: authority 42,609/43,100 SLOC in 49 files, nested 1,266/1,300,
+  deployment 53,087/53,800, authority stripped 4,273,104/4,300,000 B,
+  deployment stripped 5,409,280/5,430,000 B.
+- **Reverse if:** capture ids are unbounded/alter existing status semantics,
+  failure diagnostics leak pixels/hashes/titles/app ids/focus labels/
+  keycodes/raw input, diagnose field count changes, the socket test fails
+  misleadingly as root instead of skipping, or budget gates fail.

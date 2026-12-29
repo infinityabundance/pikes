@@ -12548,3 +12548,66 @@ integration or model is implemented.
   SUPER with US/de keymaps, high keycodes collide in packed chords or are
   rejected by adapter/authority, keymap state is lost across keyboards/worker
   replacement, or budget gates fail.
+
+## D176 — Bounded capture/lock failure diagnostics and unprivileged socket test guard
+
+- **Findings.** The intermittent
+  `capture_pending_lock_engagement_fails_closed_without_pixels` failure only
+  reported a bare "capture request never became pending" assert or a generic
+  timeout/join, without the lock transition state, capture request/completion
+  identifiers, worker epoch, authorization evidence, descriptor delivery
+  outcome or event/journal ordering. Status also had no bounded derived
+  capture counters. The `cli::session` socket-DAC test fails misleadingly
+  under root because uid 0 bypasses `0o000` socket permissions, although the
+  lab runs uid 1000.
+- **Implementation.** `src/session/status.rs` `status_text()` derives
+  `capture_pending`, `capture_done`, `capture_next_seq`,
+  `capture_pending_ids`/`capture_done_ids` (first ≤8 sorted opaque capture ids
+  or `-`, allocation-free) from authority-owned maps with no new state and no
+  change to `diagnose_text`/`DIAGNOSE_FIELDS` (`field_count=76` unchanged);
+  existing `control_pending` already reports pending/in-service control
+  connections. `tests/common/mod.rs` adds `diagnostic_status` (bounded
+  allowlist of closed labels/counters/opaque ids; excludes pixels/hashes/app
+  ids/titles/focus labels/keycodes/raw input and client-supplied
+  `input_source_name`) and `diagnostic_events` (bounded capture/session_lock
+  event tail via existing control `events` with seq/epoch/kind/outcome/event/
+  window_id/width/height/a..d only). `wait_status` timeouts emit the
+  allowlisted status bundle. `tests/capture_window.rs` includes the same
+  status/events plus bounded filtered capture/session_lock journal lines on
+  capture-pending, lock-engagement and capture-thread errors without changing
+  assertions. `src/cli/session.rs` adds an explicit unprivileged-euid guard
+  with a `SKIP:` reason line for the root-dependent socket-permissions test.
+  No protocol/version/action change, no new dependency, no log of pixels or
+  raw input.
+- **Tests.** Focused `capture_pending_lock_engagement_fails_closed_without_pixels`
+  PASS plus 25/25 bounded repetitions PASS; focused
+  `cli::session::tests::unconnectable_session_is_uncertain_and_never_makes_another_session_look_unique`
+  PASS at uid 1000; full `./lab/run test` 592 passed / 0 failed / 46 ignored;
+  `./lab/run capture-court` PASS (`no_pixel_log=status+diagnose+journal+events`);
+  runtime status probe emits the five derived keys bounded (`capture_pending=0`,
+  `capture_done=0`, `capture_next_seq=1`, `capture_pending_ids=-`,
+  `capture_done_ids=-`).
+- **Validation (fresh bounded lab, `./lab/run` only):**
+  `doctor-1798537170` PASS (uid 1000; 4 GiB/0 swap/2 CPU/256 PID verified,
+  no network/host paths); `fmt-1798537516` PASS; `clippy-1798537519` PASS;
+  focused shells `shell-1798537535`/`shell-1798537543`/`shell-1798537263` PASS;
+  `test-1798537547` **592 passed / 0 failed / 46 ignored**;
+  `capture-court-1798537544` PASS; `budget-1798537455` **PASS** (52 s, peak
+  1,084,956,672 B, OOM 0); `footprint-1798537510` `budget_verdict=yes`.
+  An initial status implementation expanded release formatting code enough to
+  put deployment stripped bytes at 5,432,376 > 5,430,000; rewriting the id
+  rendering allocation-free fixed the gate (final 5,409,280 B).
+- **Budget / footprint.** Authority production **42,609 / 43,100 SLOC** in 49
+  files (`src/session/mod.rs` raw 6,817/6,830 unchanged); adapter Rust
+  4,005/4,030; Lua shim 790/800; client presentation 3,271/3,300; renderer
+  1,936/1,980; nested presenter 1,266/1,300; deployment **53,087 / 53,800
+  SLOC**; authority unstripped 36,563,120/37,300,000 B; stripped
+  4,273,104/4,300,000 B (26,896 B headroom); deployment stripped
+  5,409,280/5,430,000 B (20,720 B headroom); adapter 2,090,704/621,000 B;
+  Hyprland adapter 1,848,240/515,176 B; deps 64/70/125; ready RSS
+  5,264/6,144 KiB (budget), baseline 5,692/6,144 KiB (footprint); idle CPU
+  0 ns / 0 ctx. No ceiling revision.
+- **Reverse if:** status omits or unbounds capture ids, failure diagnostics
+  include pixels/hashes/titles/app ids/focus labels/keycodes/raw input, the
+  diagnose schema changes, the root-dependent socket test fails or hangs under
+  uid 0 instead of skipping with reason, or budget gates fail.

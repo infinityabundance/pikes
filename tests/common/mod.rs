@@ -13,6 +13,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+use pikes::core::control::JsonValue;
 use pikes::core::{OUTPUT_HEIGHT, OUTPUT_WIDTH};
 use pikes::ctl;
 use pikes::output::{read_frame, OutputHeader};
@@ -1146,11 +1147,8 @@ impl SessionProc {
             }
             if Instant::now() >= deadline {
                 panic!(
-                    "timeout waiting for {what}; last status: phase={:?} epoch={:?} restarts={:?} last_error={:?}",
-                    status.get("phase"),
-                    status.get("epoch"),
-                    status.get("restarts"),
-                    status.get("last_worker_error")
+                    "timeout waiting for {what}; diagnostic status: {}",
+                    diagnostic_status(&status)
                 );
             }
             std::thread::sleep(Duration::from_millis(2));
@@ -1334,6 +1332,150 @@ impl Drop for SessionProc {
             }
         }
         let _ = fs::remove_dir_all(&self.runtime_dir);
+    }
+}
+
+/// Bounded allowlist of non-sensitive authority status fields for failure
+/// evidence: counters, closed labels and opaque ids only. Pixels, hashes,
+/// app ids/titles, focus labels, keycodes and raw input are never included.
+/// `input_source_name` is excluded because it is a client-supplied label.
+pub fn diagnostic_status(status: &BTreeMap<String, String>) -> String {
+    const KEYS: &[&str] = &[
+        "phase",
+        "epoch",
+        "restarts",
+        "last_worker_error",
+        "restoring",
+        "in_flight",
+        "pending_callbacks",
+        "wm_tx_pending",
+        "authority_state_generation",
+        "layout_generation",
+        "lock_phase",
+        "locked",
+        "lock_owner",
+        "lock_surfaces",
+        "lock_surface_keys",
+        "lock_content_layers",
+        "lock_required_generation",
+        "lock_rejected_requests",
+        "lock_rejected_unauthorized",
+        "lock_rejected_quarantine",
+        "lock_takeover_challenges",
+        "lock_takeover_authorized",
+        "lock_takeover_rejected_auth",
+        "lock_takeovers",
+        "lock_unlocks",
+        "lock_surface_commits",
+        "capture_pending",
+        "capture_done",
+        "capture_next_seq",
+        "capture_pending_ids",
+        "capture_done_ids",
+        "control_pending",
+        "keymap_generation",
+        "keymap_installs",
+        "keymap_rejected",
+        "keymap_last_error",
+        "input_source_enabled",
+        "input_source_connected",
+        "input_source_caps",
+        "input_source_accepted",
+        "input_source_events",
+        "input_source_rejected",
+        "input_source_disconnects",
+        "input_source_policy",
+        "input_source_trusted_sources",
+        "input_source_pending",
+        "input_source_token_epoch",
+        "input_source_epoch",
+        "input_source_epoch_fenced",
+        "input_source_token_rejected",
+    ];
+    let mut parts = Vec::new();
+    for key in KEYS {
+        if let Some(value) = status.get(*key) {
+            parts.push(format!("{key}={value}"));
+        }
+    }
+    for (key, value) in status {
+        if !KEYS.contains(&key.as_str())
+            && (key.starts_with("lock_outputs") || key.starts_with("lock_rejected_"))
+        {
+            parts.push(format!("{key}={value}"));
+        }
+    }
+    let mut text = parts.join(" ");
+    if text.len() > 4096 {
+        let mut cut = 4096;
+        while cut > 0 && !text.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        text.truncate(cut);
+        text.push_str("...");
+    }
+    text
+}
+
+/// Bounded capture/session-lock event tail from the existing control events
+/// command. Emits only seq, epoch, kind, outcome/event, window_id, width,
+/// height and record codes a..d; never pixels, hashes or raw input.
+pub fn diagnostic_events(sess: &SessionProc) -> String {
+    let request = pikes::core::control::ControlCommand::Events { since: 0 }.render_request_json();
+    let raw = match ctl::ctl_request(&sess.runtime_dir, &format!("control {request}")) {
+        Ok(raw) => raw,
+        Err(error) => return format!("<events unavailable: {error}>"),
+    };
+    let response = match pikes::core::control::parse_json(&raw, 32 * 1024) {
+        Ok(value) => value,
+        Err(error) => return format!("<events invalid: {error}>"),
+    };
+    let mut lines = Vec::new();
+    for event in capture::array_field(&response, "events") {
+        let kind = event
+            .field("kind")
+            .and_then(JsonValue::as_str)
+            .unwrap_or("-");
+        if kind != "capture" && kind != "session_lock" {
+            continue;
+        }
+        let mut line = format!(
+            "seq={} epoch={} kind={kind}",
+            event.field("seq").and_then(JsonValue::as_u64).unwrap_or(0),
+            event
+                .field("epoch")
+                .and_then(JsonValue::as_u64)
+                .unwrap_or(0),
+        );
+        if let Some(outcome) = event.field("outcome").and_then(JsonValue::as_str) {
+            line.push_str(&format!(" outcome={outcome}"));
+        }
+        if let Some(name) = event.field("event").and_then(JsonValue::as_str) {
+            line.push_str(&format!(" event={name}"));
+        }
+        for key in ["window_id", "width", "height", "a", "b", "c", "d"] {
+            if let Some(value) = event.field(key).and_then(JsonValue::as_u64) {
+                line.push_str(&format!(" {key}={value}"));
+            }
+        }
+        lines.push(line);
+    }
+    if lines.len() > 32 {
+        lines.drain(..lines.len() - 32);
+    }
+    let mut text = lines.join("\n");
+    if text.len() > 4096 {
+        let mut cut = 4096;
+        while cut > 0 && !text.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        text.truncate(cut);
+        text.push_str("\n...");
+    }
+    if text.is_empty() {
+        "-".to_string()
+    } else {
+        text
     }
 }
 

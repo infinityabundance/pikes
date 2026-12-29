@@ -26,6 +26,23 @@ pub(super) fn is_recovery_journal_kind(kind: crate::core::journal::JournalKind) 
     )
 }
 
+fn push_bounded_ids<I: Iterator<Item = u64>>(out: &mut String, name: &str, ids: I) {
+    out.push_str(name);
+    out.push('=');
+    let mut any = false;
+    for id in ids.take(8) {
+        if any {
+            out.push(',');
+        }
+        any = true;
+        let _ = std::fmt::Write::write_fmt(out, format_args!("{id}"));
+    }
+    if !any {
+        out.push('-');
+    }
+    out.push('\n');
+}
+
 impl SessionState {
     pub(super) fn wm_layout_status(&self) -> String {
         let current = self.wm.current_workspace();
@@ -1107,6 +1124,22 @@ impl SessionState {
             "control_pending={}\n",
             self.control_pending.len() + self.control_in_service
         ));
+        out.push_str(&format!(
+            "capture_pending={}\ncapture_done={}\ncapture_next_seq={}\n",
+            self.capture_pending.len(),
+            self.capture_done.len(),
+            self.next_capture_seq
+        ));
+        push_bounded_ids(
+            &mut out,
+            "capture_pending_ids",
+            self.capture_pending.keys().copied(),
+        );
+        push_bounded_ids(
+            &mut out,
+            "capture_done_ids",
+            self.capture_done.keys().copied(),
+        );
         out.push_str(&format!("control_accepted={}\n", self.control_accepted));
         out.push_str(&format!("control_reaped={}\n", self.control_reaped));
         out.push_str(&format!(
