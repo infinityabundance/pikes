@@ -1804,6 +1804,28 @@ fn layout_geom(layout: &[WmLayoutEntry], key: &str) -> Option<(i32, i32, u32, u3
         .map(|entry| (entry.x, entry.y, entry.tile_w, entry.tile_h))
 }
 
+fn state_window_tags(state: &str, key: &str) -> Vec<String> {
+    for line in state.lines() {
+        if let Some(rest) = line.strip_prefix("window_tags=") {
+            let mut parts = rest.split(',');
+            if parts.next() == Some(key) {
+                return parts.map(str::to_string).collect();
+            }
+        }
+    }
+    Vec::new()
+}
+
+fn state_window_meta(state: &str, key: &str) -> Vec<String> {
+    let prefix = format!("window_meta={key},");
+    for line in state.lines() {
+        if let Some(rest) = line.strip_prefix(&prefix) {
+            return rest.split(',').map(str::to_string).collect();
+        }
+    }
+    Vec::new()
+}
+
 fn visible_keys(layout: &[WmLayoutEntry]) -> Vec<String> {
     layout
         .iter()
@@ -4939,6 +4961,355 @@ fn run_main_working_day(lines: &mut Vec<String>) {
 
     foot_b.terminate();
     foot_a.terminate();
+    wait_until(
+        || {
+            inspect_workspace(&sess)
+                .field("windows")
+                .and_then(JsonValue::as_array)
+                .is_some_and(|w| w.is_empty())
+        },
+        T,
+        "rule scenario clean workspace",
+    )
+    .expect("rule scenario clean workspace");
+    wait_quiet(&sess, "pre-rule scenario quiet");
+
+    // --- D7: authority pre-map window-rule placement policy (D196) ---
+    let t_rules = Instant::now();
+    let rules_append = "\n\
+hl.window_rule({ match = { class = \"pikes-gtk-fixture\" }, float = true, center = true, size = { 200, 120 }, border_size = 0, tag = \"+rule-float\" })\n\
+hl.window_rule({ match = { class = \"foot-two\" }, float = true, move = { 20, 30 }, size = { 180, 100 }, border_size = 0, tag = \"+rule-move\" })\n\
+hl.window_rule({ match = { class = \"rule-tile\" }, float = true, tag = \"+rule-tile-tag\" })\n\
+hl.window_rule({ match = { class = \"rule-tile\" }, tile = true })\n\
+hl.window_rule({ match = { class = \"rule-full\" }, fullscreen = true, tag = \"+rule-full-tag\" })\n\
+hl.window_rule({ match = { class = \"rule-max\" }, maximize = true, tag = \"+rule-max-tag\" })\n\
+hl.window_rule({ match = { class = \"rule-unsupported\" }, size = { \"(monitor_h*0.5)\", \"(monitor_w*0.5)\" }, move = { \"(monitor_w-window_w-40)\", \"40\" }, pin = true, idle_inhibit = \"always\", no_anim = true, tag = \"+rule-unsupported-tag\" })\n";
+    let pinned_rules_config = fs::read_to_string(&lua_fx.config).expect("read pinned config copy");
+    fs::write(
+        &lua_fx.config,
+        format!("{pinned_rules_config}{rules_append}"),
+    )
+    .expect("write rule config");
+    lua.send_line("reload");
+    wait_log_contains(
+        &lua_log,
+        "event install_ok reload=1 gen=2 records=213 native=67 aliases=95 skipped=39 duplicate_shadows=0 globals=51",
+        "rule config install",
+    );
+    sess.wait_status(
+        |s| {
+            s.get("bindings_generation") == Some(&"2".to_string())
+                && s.get("adapter_rules") == Some(&"81".to_string())
+        },
+        T,
+        "rule policy adapter ready",
+    );
+    let unsupported_line = lua
+        .log_text()
+        .lines()
+        .rev()
+        .find(|line| line.starts_with("event rule_unsupported"))
+        .unwrap_or("event rule_unsupported total=0")
+        .to_string();
+    assert!(
+        unsupported_line.contains("total=56") && unsupported_line.contains("pin:4"),
+        "unsupported rule property report: {unsupported_line}"
+    );
+    let unsupported_total = unsupported_line
+        .split_whitespace()
+        .find_map(|token| token.strip_prefix("total="))
+        .unwrap_or("0")
+        .to_string();
+
+    let background = pikes::backend::software::BACKGROUND;
+    let pixel_is_bg = |pixels: &[u8], x: usize, y: usize| {
+        let i = (y * OUTPUT_WIDTH as usize + x) * 4;
+        pixels[i..i + 4] == background[..]
+    };
+    let mut rule_gtk = spawn_app(&sess, &gtk_bin, "rule-gtk", AppKind::Gtk);
+    wait_log_line(&mut rule_gtk, "ready", APP_T);
+    let gtk_rule_entry = wait_window(&sess, GTK_APP_ID, APP_T);
+    let gtk_rule_key = str_field(&gtk_rule_entry, "key").to_string();
+    sess.wait_status(
+        |s| {
+            parse_wm_layout(s).is_ok_and(|l| {
+                l.iter().any(|e| {
+                    e.key() == gtk_rule_key
+                        && e.visible
+                        && e.x == 60
+                        && e.y == 60
+                        && e.tile_w == 200
+                        && e.tile_h == 120
+                        && e.configured_w == 200
+                        && e.configured_h == 120
+                })
+            })
+        },
+        T,
+        "GTK float/center/size/border0 geometry",
+    );
+    let state = sess.ctl("omarchy-state");
+    assert!(
+        state_window_tags(&state, &gtk_rule_key).contains(&"rule-float*".to_string()),
+        "GTK rule tag missing: {state}"
+    );
+    wait_until(
+        || {
+            sess.read_output().is_some_and(|(_, pixels)| {
+                !pixel_is_bg(&pixels, 100, 100) && pixel_is_bg(&pixels, 59, 100)
+            })
+        },
+        APP_T,
+        "GTK floating pixel oracle",
+    )
+    .expect("GTK floating pixel oracle");
+
+    let mut foot_move =
+        spawn_terminal_keys_app(&sess, &terminal_bin, "rule-foot-move", Some("foot-two"));
+    wait_terminal_ready(&mut foot_move, APP_T);
+    wait_until(
+        || {
+            inspect_workspace(&sess)
+                .field("windows")
+                .and_then(JsonValue::as_array)
+                .is_some_and(|ws| {
+                    ws.iter()
+                        .any(|w| w.field("app_id").and_then(JsonValue::as_str) == Some("foot-two"))
+                })
+        },
+        APP_T,
+        "foot-two mapped",
+    )
+    .expect("foot-two mapped");
+    let foot_move_entry = wait_window(&sess, "foot-two", APP_T);
+    let foot_move_key = str_field(&foot_move_entry, "key").to_string();
+    sess.wait_status(
+        |s| {
+            parse_wm_layout(s).is_ok_and(|l| {
+                l.iter().any(|e| {
+                    e.key() == foot_move_key
+                        && e.visible
+                        && e.x == 20
+                        && e.y == 30
+                        && e.tile_w == 180
+                        && e.tile_h == 100
+                        && e.configured_w == 180
+                        && e.configured_h == 100
+                })
+            })
+        },
+        T,
+        "foot move/size/border0 geometry",
+    );
+    assert!(
+        state_window_tags(&sess.ctl("omarchy-state"), &foot_move_key)
+            .contains(&"rule-move*".to_string())
+    );
+    wait_until(
+        || {
+            sess.read_output().is_some_and(|(_, pixels)| {
+                !pixel_is_bg(&pixels, 30, 40) && pixel_is_bg(&pixels, 19, 40)
+            })
+        },
+        APP_T,
+        "foot move pixel oracle",
+    )
+    .expect("foot move pixel oracle");
+
+    let mut foot_tile =
+        spawn_terminal_keys_app(&sess, &terminal_bin, "rule-foot-tile", Some("rule-tile"));
+    wait_terminal_ready(&mut foot_tile, APP_T);
+    wait_until(
+        || {
+            inspect_workspace(&sess)
+                .field("windows")
+                .and_then(JsonValue::as_array)
+                .is_some_and(|ws| {
+                    ws.iter()
+                        .any(|w| w.field("app_id").and_then(JsonValue::as_str) == Some("rule-tile"))
+                })
+        },
+        APP_T,
+        "rule-tile mapped",
+    )
+    .expect("rule-tile mapped");
+    let tile_entry = wait_window(&sess, "rule-tile", APP_T);
+    let tile_key = str_field(&tile_entry, "key").to_string();
+    sess.wait_status(
+        |s| {
+            parse_wm_layout(s).is_ok_and(|l| {
+                l.iter().any(|e| {
+                    e.key() == tile_key
+                        && e.visible
+                        && e.x == 12
+                        && e.y == 12
+                        && e.tile_w == 296
+                        && e.tile_h == 216
+                })
+            })
+        },
+        T,
+        "tile=true forces tiled geometry",
+    );
+    let state = sess.ctl("omarchy-state");
+    let tile_meta = state_window_meta(&state, &tile_key);
+    assert_eq!(
+        tile_meta.get(1).map(String::as_str),
+        Some("0"),
+        "tile=true not floating"
+    );
+    assert!(state_window_tags(&state, &tile_key).contains(&"rule-tile-tag*".to_string()));
+
+    let mut foot_max =
+        spawn_terminal_keys_app(&sess, &terminal_bin, "rule-foot-max", Some("rule-max"));
+    wait_terminal_ready(&mut foot_max, APP_T);
+    wait_until(
+        || {
+            inspect_workspace(&sess)
+                .field("windows")
+                .and_then(JsonValue::as_array)
+                .is_some_and(|ws| {
+                    ws.iter()
+                        .any(|w| w.field("app_id").and_then(JsonValue::as_str) == Some("rule-max"))
+                })
+        },
+        APP_T,
+        "rule-max mapped",
+    )
+    .expect("rule-max mapped");
+    let max_entry = wait_window(&sess, "rule-max", APP_T);
+    let max_key = str_field(&max_entry, "key").to_string();
+    sess.wait_status(
+        |s| {
+            parse_wm_layout(s).is_ok_and(|l| {
+                l.iter().any(|e| {
+                    e.key() == max_key
+                        && e.visible
+                        && e.focused
+                        && e.x == 10
+                        && e.y == 10
+                        && e.tile_w == OUTPUT_WIDTH - 20
+                        && e.tile_h == OUTPUT_HEIGHT - 20
+                })
+            })
+        },
+        T,
+        "maximize rule initial map",
+    );
+    let state = sess.ctl("omarchy-state");
+    assert_eq!(
+        state_window_meta(&state, &max_key)
+            .get(2)
+            .map(String::as_str),
+        Some("1")
+    );
+    assert!(state_window_tags(&state, &max_key).contains(&"rule-max-tag*".to_string()));
+
+    let mut foot_full =
+        spawn_terminal_keys_app(&sess, &terminal_bin, "rule-foot-full", Some("rule-full"));
+    wait_terminal_ready(&mut foot_full, APP_T);
+    wait_until(
+        || {
+            inspect_workspace(&sess)
+                .field("windows")
+                .and_then(JsonValue::as_array)
+                .is_some_and(|ws| {
+                    ws.iter()
+                        .any(|w| w.field("app_id").and_then(JsonValue::as_str) == Some("rule-full"))
+                })
+        },
+        APP_T,
+        "rule-full mapped",
+    )
+    .expect("rule-full mapped");
+    let full_entry = wait_window(&sess, "rule-full", APP_T);
+    let full_key = str_field(&full_entry, "key").to_string();
+    sess.wait_status(
+        |s| {
+            parse_wm_layout(s).is_ok_and(|l| {
+                l.iter().any(|e| {
+                    e.key() == full_key
+                        && e.visible
+                        && e.focused
+                        && e.x == 0
+                        && e.y == 0
+                        && e.tile_w == OUTPUT_WIDTH
+                        && e.tile_h == OUTPUT_HEIGHT
+                })
+            })
+        },
+        T,
+        "fullscreen rule initial map",
+    );
+    let state = sess.ctl("omarchy-state");
+    assert_eq!(
+        state_window_meta(&state, &full_key)
+            .get(2)
+            .map(String::as_str),
+        Some("1")
+    );
+    assert!(state_window_tags(&state, &full_key).contains(&"rule-full-tag*".to_string()));
+    assert_eq!(
+        state_window_meta(&state, &max_key)
+            .get(2)
+            .map(String::as_str),
+        Some("0"),
+        "new fullscreen rule demotes earlier maximized window to tiled"
+    );
+    assert_focus_invariants(&sess, "after rule policy windows");
+
+    wait_quiet(&sess, "rule scene quiet");
+    let pre_rule_layout = parse_wm_layout(&sess.status()).unwrap();
+    let (_, pre_rule_pixels) =
+        wait_stable_pixels(&sess, 1, STEP_BOUND, |_| true, "pre-kill rule scene");
+    let pre_rule_epoch = sess.epoch();
+    sess.kill_worker(Signal::KILL);
+    let rule_recovered = sess.wait_status(
+        |s| {
+            s.get("phase").is_some_and(|v| v == "running")
+                && s.get("epoch")
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .is_some_and(|v| v > pre_rule_epoch)
+                && s.get("restoring").is_some_and(|v| v == "0")
+                && s.get("in_flight").is_some_and(|v| v == "0")
+                && s.get("pending_callbacks").is_some_and(|v| v == "0")
+        },
+        STEP_BOUND,
+        "worker recovery with rule windows",
+    );
+    assert_eq!(parse_wm_layout(&rule_recovered).unwrap(), pre_rule_layout);
+    let state = sess.ctl("omarchy-state");
+    assert!(state_window_tags(&state, &gtk_rule_key).contains(&"rule-float*".to_string()));
+    assert!(state_window_tags(&state, &foot_move_key).contains(&"rule-move*".to_string()));
+    assert_eq!(
+        state_window_meta(&state, &full_key)
+            .get(2)
+            .map(String::as_str),
+        Some("1")
+    );
+    assert!(state_window_tags(&state, &max_key).contains(&"rule-max-tag*".to_string()));
+    let new_epoch = sess.epoch();
+    let (_, recovered_rule_pixels) = wait_stable_pixels(
+        &sess,
+        new_epoch,
+        STEP_BOUND,
+        |_| true,
+        "recovered rule scene",
+    );
+    assert_eq!(recovered_rule_pixels, pre_rule_pixels);
+    rule_gtk.terminate();
+    foot_move.terminate();
+    foot_tile.terminate();
+    foot_full.terminate();
+    foot_max.terminate();
+    lines.push(format!(
+        "scenario=window_rule_policy result=PASS claim=pikes_only adapter=pikes-compat-lua+lua-5.5.1 rules=81 real=gtk3-{gtk_version},foot-{foot_version} float_center_size_border0=60,60,200x120 move_size_border0=20,30,180x100 tile_forces_tiled=12,12,296x216 fullscreen_initial=0,0,320x240 maximize_initial=10,10,300x220 tags_authority=true border0_pixel_oracle=true worker_kill_preserved=true worker_pid_changed=true frame_exact=true rule_unsupported_total={} ms={}",
+        unsupported_total,
+        t_rules.elapsed().as_millis()
+    ));
+    lines.push(
+        "scenario=window_rule_unsupported result=SKIP reason=monitor-relative size/move expressions (webcam-overlay/PiP), pin, idle_inhibit, opacity/rounding/no_shadow/no_anim/keep_aspect_ratio/no_screen_share/no_focus, xwayland/content matches and workspace/titlebar/hyprbars fields are omitted and counted by the adapter (never approximated); no claim=pikes_only".to_string(),
+    );
     lua.terminate();
     sess.quit();
 }
@@ -5457,6 +5828,42 @@ fn run_shell_working_day(lines: &mut Vec<String>, lines_static: &mut Vec<String>
         foot_layout.tile_w,
         "activewindow width matches authority layout geometry"
     );
+    let aw_tags: Vec<String> = array_field(&aw_value, "tags")
+        .iter()
+        .filter_map(|tag| tag.as_str().map(str::to_string))
+        .collect();
+    assert!(
+        aw_tags.iter().any(|tag| tag == "terminal*"),
+        "activewindow must carry authority terminal tag: {:?}",
+        aw_tags
+    );
+    assert_eq!(
+        aw_value.field("pinned").and_then(JsonValue::as_bool),
+        Some(false),
+        "pinned is truthful false (pin unsupported)"
+    );
+    let clients_json = hypr_adapter.request("j/clients");
+    let clients_value = pikes::core::control::parse_json(clients_json.trim_end(), 64 * 1024)
+        .expect("parse clients JSON");
+    let client_entry = clients_value
+        .as_array()
+        .unwrap_or_else(|| panic!("clients JSON must be an array: {clients_json}"))
+        .iter()
+        .find(|entry| str_field(entry, "address") == addr)
+        .unwrap_or_else(|| panic!("clients missing {addr}: {clients_json}"));
+    let client_tags: Vec<String> = array_field(client_entry, "tags")
+        .iter()
+        .filter_map(|tag| tag.as_str().map(str::to_string))
+        .collect();
+    assert!(
+        client_tags.iter().any(|tag| tag == "terminal*"),
+        "clients JSON must carry authority terminal tag: {:?}",
+        client_tags
+    );
+    assert_eq!(
+        client_entry.field("pinned").and_then(JsonValue::as_bool),
+        Some(false)
+    );
     let aws = run_ctx_tool(
         &ctx,
         &hyprctl,
@@ -5600,6 +6007,12 @@ fn run_shell_working_day(lines: &mut Vec<String>, lines_static: &mut Vec<String>
         "j/activewindow",
         &format!("\"address\":\"0x{foot_id:x}\""),
         "adapter foot focused before focus-app script",
+    );
+    wait_hypr_request_contains(
+        &hypr_adapter,
+        "j/clients",
+        &format!("\"address\":\"{second_addr}\""),
+        "adapter observed foot-two before focus-app script",
     );
     let focus_reply = run_ctx_tool(
         &ctx,
@@ -6578,8 +6991,8 @@ fn omarchy_working_day_court_summary() {
         summary.push('\n');
     }
     write_text_artifact(&summary);
-    assert_eq!(pass, 21, "expected 21 PASS scenarios, got {pass}");
-    assert!(skip >= 3, "expected honest SKIP lines");
+    assert_eq!(pass, 22, "expected 22 PASS scenarios, got {pass}");
+    assert!(skip >= 4, "expected honest SKIP lines");
     assert!(blocked >= 5, "expected honest BLOCKED lines");
     assert!(
         started.elapsed() < Duration::from_secs(900),

@@ -415,7 +415,7 @@ fn push_window_json(
     out.push('}');
     let _ = write!(
         out,
-        ",\"monitor\":0,\"at\":[{},{}],\"size\":[{},{}],\"floating\":{},\"fullscreen\":{},\"fullscreenClient\":{},\"pinned\":false,\"tags\":[],\"hidden\":false,\"mapped\":true,\"focusHistoryID\":{focus_history_id},\"stableId\":\"{}\"",
+        ",\"monitor\":0,\"at\":[{},{}],\"size\":[{},{}],\"floating\":{},\"fullscreen\":{},\"fullscreenClient\":{},\"pinned\":false,\"tags\":[",
             window.x,
             window.y,
             window.width,
@@ -423,9 +423,18 @@ fn push_window_json(
             window.floating,
             if window.fullscreen { 2 } else { 0 },
             if window.fullscreen { 2 } else { 0 },
-            window.id
     );
-    out.push('}');
+    for (index, tag) in window.tags.iter().enumerate() {
+        if index > 0 {
+            out.push(',');
+        }
+        push_json_string(out, tag);
+    }
+    let _ = write!(
+        out,
+        "],\"hidden\":false,\"mapped\":true,\"focusHistoryID\":{focus_history_id},\"stableId\":\"{}\"}}",
+        window.id
+    );
 }
 
 /// `j/clients` response for current WM windows with synthetic stable addresses.
@@ -1317,6 +1326,7 @@ mod tests {
             title: title.to_string(),
             floating,
             fullscreen,
+            tags: Vec::new(),
         }
     }
 
@@ -1413,6 +1423,55 @@ mod tests {
         assert!(snapshot.windows[1].fullscreen);
         assert_eq!(snapshot.workspaces[0].windows, 1);
         assert_eq!(snapshot.workspaces[1].windows, 1);
+    }
+
+    #[test]
+    fn parses_and_reports_authority_window_tags_truthfully() {
+        let base = state_text(
+            "0123456789abcdef",
+            1,
+            Some("1:10"),
+            false,
+            (0, 0, 320, 240),
+            &[StateWin {
+                key: "1:10",
+                id: 7,
+                ws: 1,
+                focused: true,
+                visible: true,
+                app: "foot",
+                title: "foot",
+                floating: false,
+                fullscreen: false,
+            }],
+        );
+        let tagged = base.replace(
+            "window_meta=1:10,7,0,0\n",
+            "window_meta=1:10,7,0,0\nwindow_tags=1:10,terminal*,rule-float*\n",
+        );
+        let snapshot = parse_ok(&tagged);
+        assert_eq!(
+            snapshot.windows[0].tags,
+            vec!["terminal*".to_string(), "rule-float*".to_string()]
+        );
+        let clients = clients_json(&snapshot);
+        assert!(
+            clients.contains(
+                "\"pinned\":false,\"tags\":[\"terminal*\",\"rule-float*\"],\"hidden\":false"
+            ),
+            "clients={clients}"
+        );
+        let active = active_window_json(&snapshot);
+        assert!(active.contains("\"tags\":[\"terminal*\",\"rule-float*\"]"));
+        assert!(active.contains("\"pinned\":false"));
+        for bad in [
+            tagged.replace("window_tags=1:10", "window_tags=1:11"),
+            tagged.replace("rule-float*", "bad/tag"),
+            tagged.replace("rule-float*", "bad tag"),
+            base.replace("window=", "window_tags=1:10,terminal*\nwindow="),
+        ] {
+            assert!(parse_state_response(&bad).is_err(), "accepted {bad:?}");
+        }
     }
 
     #[test]

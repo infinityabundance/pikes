@@ -30,8 +30,11 @@ use crate::core::bindings::{
 };
 use crate::core::input::MAX_KEYS_DOWN;
 use crate::core::journal::{BindingTableOutcome, JournalEvent};
-use crate::core::wm::WmConfig;
-use crate::core::SurfaceKey;
+use crate::core::wm::{
+    valid_window_tag, FullscreenMode, WindowPolicy, WmConfig, MAX_TOTAL_TAG_BYTES,
+    MAX_WINDOW_BORDER, MAX_WINDOW_TAGS,
+};
+use crate::core::{SurfaceKey, MAX_SURFACE_DIM};
 
 const SOCKET_NAME: &str = "adapter.sock";
 const MAX_ADAPTER_LINE_BYTES: usize = 512;
@@ -41,7 +44,65 @@ const BINDING_REPEAT_DELAY_MS: u64 = SEAT_REPEAT_DELAY as u64;
 const BINDING_REPEAT_INTERVAL_MS: u64 = (1000 / SEAT_REPEAT_RATE) as u64;
 pub(super) const MAX_ADAPTER_KEYS_HELD: usize = 8;
 pub(super) const ADAPTER_KEY_DEADLINE_MS: u64 = 1000;
+pub(super) const POLICY_DEADLINE_MS: u64 = 200;
 const MAX_ADAPTER_KEY_QUEUE: usize = 16;
+const MAX_RULE_CAPABILITY: usize = 512;
+const MAX_POLICY_REPLIES: usize = 8;
+const MAX_POLICY_COORD: i32 = 16384;
+const MAX_POLICY_WORKSPACE: u32 = 32;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct PolicyReply {
+    pub token: u64,
+    pub generation: u64,
+    pub policy: WindowPolicy,
+    pub unsupported: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PolicyFallback {
+    Timeout,
+    Disconnected,
+    Malformed,
+    Stale,
+    Reload,
+    Full,
+    Locked,
+    Client,
+    QueueFull,
+}
+
+impl PolicyFallback {
+    pub(super) const ALL: [Self; 9] = [
+        Self::Timeout,
+        Self::Disconnected,
+        Self::Malformed,
+        Self::Stale,
+        Self::Reload,
+        Self::Full,
+        Self::Locked,
+        Self::Client,
+        Self::QueueFull,
+    ];
+
+    pub(super) fn label(self) -> &'static str {
+        match self {
+            Self::Timeout => "timeout",
+            Self::Disconnected => "disconnected",
+            Self::Malformed => "malformed",
+            Self::Stale => "stale",
+            Self::Reload => "reload",
+            Self::Full => "full",
+            Self::Locked => "locked",
+            Self::Client => "client",
+            Self::QueueFull => "queue_full",
+        }
+    }
+
+    fn index(self) -> usize {
+        Self::ALL.iter().position(|item| *item == self).unwrap_or(0)
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct AdapterKeyRequest {
@@ -135,6 +196,7 @@ struct PendingInstall {
     records: Vec<BindingRecord>,
     config: Vec<(String, String)>,
     action: Option<String>,
+    rule_count: Option<usize>,
     error: Option<&'static str>,
 }
 
@@ -143,6 +205,7 @@ struct ReadyInstall {
     records: Vec<BindingRecord>,
     config: WmConfig,
     action: Option<String>,
+    rule_count: Option<usize>,
 }
 
 fn parse_color(value: &str) -> Result<u32, &'static str> {
@@ -180,6 +243,174 @@ fn parse_adapter_config(entries: &[(String, String)]) -> Result<WmConfig, &'stat
         }
     }
     Ok(cfg)
+}
+
+fn hex_text(value: &str, max_bytes: usize) -> Option<String> {
+    if value.len() > max_bytes || value.chars().any(char::is_control) {
+        return None;
+    }
+    if value.is_empty() {
+        return Some("-".to_string());
+    }
+    let mut out = String::with_capacity(value.len() * 2);
+    for byte in value.as_bytes() {
+        let _ = write!(out, "{byte:02x}");
+    }
+    Some(out)
+}
+
+fn hex_val(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn decode_hex_text(value: &str, max_bytes: usize, dash_empty: bool) -> Option<String> {
+    if dash_empty && value == "-" {
+        return Some(String::new());
+    }
+    if value.is_empty() || !value.len().is_multiple_of(2) || value.len() > max_bytes * 2 {
+        return None;
+    }
+    let raw = value.as_bytes();
+    let mut bytes = Vec::with_capacity(raw.len() / 2);
+    let mut i = 0;
+    while i < raw.len() {
+        let hi = hex_val(raw[i])?;
+        let lo = hex_val(raw[i + 1])?;
+        bytes.push((hi << 4) | lo);
+        i += 2;
+    }
+    let text = String::from_utf8(bytes).ok()?;
+    (!text.chars().any(char::is_control)).then_some(text)
+}
+
+fn parse_positive(raw: &str) -> Option<u64> {
+    if raw.is_empty() || raw.len() > 20 || !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let value: u64 = raw.parse().ok()?;
+    (value != 0).then_some(value)
+}
+
+fn parse_policy_size(raw: &str) -> Option<(u32, u32)> {
+    let (w, h) = raw.split_once('x')?;
+    let parse = |part: &str| -> Option<u32> {
+        if part.is_empty() || part.len() > 5 || !part.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let n: u32 = part.parse().ok()?;
+        (n > 0 && n <= MAX_SURFACE_DIM).then_some(n)
+    };
+    Some((parse(w)?, parse(h)?))
+}
+
+fn parse_policy_move(raw: &str) -> Option<(i32, i32)> {
+    let (x, y) = raw.split_once('x')?;
+    let parse = |part: &str| -> Option<i32> {
+        let digits = part.strip_prefix('-').unwrap_or(part);
+        if digits.is_empty()
+            || digits.len() > 5
+            || !digits.bytes().all(|b| b.is_ascii_digit())
+            || (digits.len() > 1 && digits.starts_with('0'))
+        {
+            return None;
+        }
+        let n: i32 = part.parse().ok()?;
+        (n.unsigned_abs() <= MAX_POLICY_COORD as u32).then_some(n)
+    };
+    Some((parse(x)?, parse(y)?))
+}
+
+fn parse_policy_reply_line(line: &str) -> Option<PolicyReply> {
+    let fields: Vec<&str> = line.split_whitespace().collect();
+    if fields.len() != 12 || fields[0] != "policy" {
+        return None;
+    }
+    let token = parse_positive(fields[1])?;
+    let generation = parse_positive(fields[2])?;
+    let tag_text = decode_hex_text(fields[3], MAX_TOTAL_TAG_BYTES, true)?;
+    let mut tags = Vec::new();
+    if !tag_text.is_empty() {
+        let mut total = 0usize;
+        for tag in tag_text.split(',') {
+            if !valid_window_tag(tag)
+                || tags.len() >= MAX_WINDOW_TAGS
+                || total.saturating_add(tag.len()) > MAX_TOTAL_TAG_BYTES
+            {
+                return None;
+            }
+            if !tags.iter().any(|existing| existing == tag) {
+                tags.push(tag.to_string());
+                total += tag.len();
+            }
+        }
+    }
+    let flag = |raw: &str| -> Option<bool> {
+        match raw {
+            "0" => Some(false),
+            "1" => Some(true),
+            _ => None,
+        }
+    };
+    let floating = flag(fields[4])?;
+    let center = flag(fields[5])?;
+    let size = match fields[6] {
+        "-" => None,
+        raw => Some(parse_policy_size(raw)?),
+    };
+    let move_to = match fields[7] {
+        "-" => None,
+        raw => Some(parse_policy_move(raw)?),
+    };
+    let fullscreen = match fields[8] {
+        "0" => FullscreenMode::None,
+        "1" => FullscreenMode::Maximized,
+        "2" => FullscreenMode::Fullscreen,
+        _ => return None,
+    };
+    let border_size = match fields[9] {
+        "-" => None,
+        raw => {
+            if raw.len() > 3 || !raw.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            let n: u32 = raw.parse().ok()?;
+            if n > MAX_WINDOW_BORDER {
+                return None;
+            }
+            Some(n)
+        }
+    };
+    let no_initial_focus = flag(fields[10])?;
+    if fields[11].is_empty()
+        || fields[11].len() > 5
+        || !fields[11].bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let unsupported: u32 = fields[11].parse().ok()?;
+    if unsupported > 4096 {
+        return None;
+    }
+    Some(PolicyReply {
+        token,
+        generation,
+        policy: WindowPolicy {
+            tags,
+            floating,
+            center,
+            size,
+            move_to,
+            fullscreen,
+            border_size,
+            no_initial_focus,
+        },
+        unsupported,
+    })
 }
 
 struct AdapterConnection {
@@ -232,6 +463,17 @@ pub(super) struct AdapterBridge {
     key_queued: u64,
     key_dropped: u64,
     key_rejected: u64,
+    rule_count: usize,
+    policy_requests: u64,
+    policy_ok: u64,
+    policy_coalesced: u64,
+    policy_malformed: u64,
+    policy_stale: u64,
+    policy_unsupported: u64,
+    policy_replies_dropped: u64,
+    policy_fallbacks: [u64; 9],
+    policy_replies: VecDeque<PolicyReply>,
+    malformed_policy_tokens: Vec<u64>,
 }
 
 impl AdapterBridge {
@@ -261,6 +503,105 @@ impl AdapterBridge {
             key_queued: 0,
             key_dropped: 0,
             key_rejected: 0,
+            rule_count: 0,
+            policy_requests: 0,
+            policy_ok: 0,
+            policy_coalesced: 0,
+            policy_malformed: 0,
+            policy_stale: 0,
+            policy_unsupported: 0,
+            policy_replies_dropped: 0,
+            policy_fallbacks: [0; 9],
+            policy_replies: VecDeque::new(),
+            malformed_policy_tokens: Vec::new(),
+        }
+    }
+
+    pub(super) fn rules_active(&self) -> bool {
+        self.connection.is_some() && self.rule_count > 0
+    }
+
+    pub(super) fn note_policy_request(&mut self) {
+        self.policy_requests = self.policy_requests.saturating_add(1);
+    }
+
+    pub(super) fn note_policy_ok(&mut self) {
+        self.policy_ok = self.policy_ok.saturating_add(1);
+    }
+
+    pub(super) fn note_policy_coalesced(&mut self) {
+        self.policy_coalesced = self.policy_coalesced.saturating_add(1);
+    }
+
+    pub(super) fn note_policy_unsupported(&mut self, count: u32) {
+        self.policy_unsupported = self.policy_unsupported.saturating_add(u64::from(count));
+    }
+
+    pub(super) fn note_policy_stale(&mut self) {
+        self.policy_stale = self.policy_stale.saturating_add(1);
+    }
+
+    pub(super) fn note_policy_fallback(&mut self, kind: PolicyFallback) {
+        let index = kind.index();
+        if let Some(slot) = self.policy_fallbacks.get_mut(index) {
+            *slot = slot.saturating_add(1);
+        }
+    }
+
+    pub(super) fn take_policy_replies(&mut self) -> Vec<PolicyReply> {
+        self.policy_replies.drain(..).collect()
+    }
+
+    pub(super) fn take_malformed_policy_tokens(&mut self) -> Vec<u64> {
+        std::mem::take(&mut self.malformed_policy_tokens)
+    }
+
+    pub(super) fn queue_policy_request(
+        &mut self,
+        token: u64,
+        generation: u64,
+        workspace: u32,
+        class: &str,
+        title: &str,
+    ) -> bool {
+        if generation == 0 || workspace == 0 || workspace > MAX_POLICY_WORKSPACE {
+            return false;
+        }
+        let (Some(class_hex), Some(title_hex)) = (hex_text(class, 64), hex_text(title, 128)) else {
+            return false;
+        };
+        let line = format!("policy? {token} {generation} {workspace} {class_hex} {title_hex}\n");
+        if line.len() > MAX_ADAPTER_LINE_BYTES {
+            return false;
+        }
+        self.connection
+            .as_mut()
+            .is_some_and(|conn| conn.queue(line.as_bytes()))
+    }
+
+    fn clear_connection_policy_state(&mut self) {
+        self.rule_count = 0;
+        self.policy_replies.clear();
+        self.malformed_policy_tokens.clear();
+    }
+
+    fn handle_policy_reply(&mut self, line: &str) {
+        match parse_policy_reply_line(line) {
+            Some(reply) => {
+                if self.policy_replies.len() >= MAX_POLICY_REPLIES {
+                    self.policy_replies_dropped = self.policy_replies_dropped.saturating_add(1);
+                } else {
+                    self.policy_replies.push_back(reply);
+                }
+            }
+            None => {
+                self.policy_malformed = self.policy_malformed.saturating_add(1);
+                if let Some(token) = line.split_whitespace().nth(1).and_then(parse_positive) {
+                    if self.malformed_policy_tokens.len() < MAX_POLICY_REPLIES {
+                        self.malformed_policy_tokens.push(token);
+                    }
+                }
+            }
         }
     }
 
@@ -402,6 +743,7 @@ impl AdapterBridge {
             Ok(summary) => {
                 self.config = ready.config;
                 self.action = action;
+                self.rule_count = ready.rule_count.unwrap_or(0);
                 self.installs_ok = self.installs_ok.saturating_add(1);
                 let response =
                     format!(
@@ -481,6 +823,7 @@ impl AdapterBridge {
             self.disconnects = self.disconnects.saturating_add(1);
             self.clear_key_queue();
             self.action = None;
+            self.clear_connection_policy_state();
         }
         self.accepted = self.accepted.saturating_add(1);
         self.connection = Some(AdapterConnection::new(stream));
@@ -561,6 +904,7 @@ impl AdapterBridge {
             self.disconnects = self.disconnects.saturating_add(1);
             self.clear_key_queue();
             self.action = None;
+            self.clear_connection_policy_state();
         }
     }
 
@@ -592,7 +936,12 @@ impl AdapterBridge {
             self.note_key_rejected();
             return;
         }
-        if pending_open && !matches!(command, Some("rec" | "cfg" | "action" | "end" | "install")) {
+        if pending_open
+            && !matches!(
+                command,
+                Some("rec" | "cfg" | "action" | "end" | "install" | "policy")
+            )
+        {
             if let Some(pending) = self
                 .connection
                 .as_mut()
@@ -632,6 +981,7 @@ impl AdapterBridge {
                         records: Vec::with_capacity(expected.min(MAX_BINDINGS)),
                         config: Vec::new(),
                         action: None,
+                        rule_count: None,
                         error: if nested {
                             Some("nested_install")
                         } else if busy {
@@ -723,6 +1073,26 @@ impl AdapterBridge {
                     pending.error = Some("invalid_config");
                     return;
                 }
+                if parts[1] == "window.rules" {
+                    let raw = parts[2];
+                    if pending.rule_count.is_some()
+                        || raw.is_empty()
+                        || raw.len() > 4
+                        || !raw.bytes().all(|b| b.is_ascii_digit())
+                    {
+                        pending.error = Some("invalid_config");
+                        return;
+                    }
+                    let count: usize = match raw.parse() {
+                        Ok(count) if count <= MAX_RULE_CAPABILITY => count,
+                        _ => {
+                            pending.error = Some("invalid_config");
+                            return;
+                        }
+                    };
+                    pending.rule_count = Some(count);
+                    return;
+                }
                 pending
                     .config
                     .push((parts[1].to_string(), parts[2].to_string()));
@@ -754,6 +1124,7 @@ impl AdapterBridge {
                 pending.action = Some(parts[2].to_string());
             }
             Some("key") => self.handle_key_line(&parts),
+            Some("policy") => self.handle_policy_reply(line),
             Some("end") => {
                 let token = match parts.len() {
                     2 => parts[1].parse::<u64>().ok(),
@@ -803,6 +1174,7 @@ impl AdapterBridge {
                     records: pending.records,
                     config,
                     action: pending.action,
+                    rule_count: pending.rule_count,
                 });
             }
             _ => self.respond("err unknown_command\n"),
@@ -836,6 +1208,30 @@ impl AdapterBridge {
         let _ = writeln!(out, "adapter_key_queued={}", self.key_queued);
         let _ = writeln!(out, "adapter_key_dropped={}", self.key_dropped);
         let _ = writeln!(out, "adapter_key_rejected={}", self.key_rejected);
+        let _ = writeln!(out, "adapter_rules={}", self.rule_count);
+        let _ = writeln!(out, "adapter_policy_requests={}", self.policy_requests);
+        let _ = writeln!(out, "adapter_policy_ok={}", self.policy_ok);
+        let _ = writeln!(out, "adapter_policy_coalesced={}", self.policy_coalesced);
+        let _ = writeln!(out, "adapter_policy_malformed={}", self.policy_malformed);
+        let _ = writeln!(out, "adapter_policy_stale={}", self.policy_stale);
+        let _ = writeln!(
+            out,
+            "adapter_policy_unsupported={}",
+            self.policy_unsupported
+        );
+        let _ = writeln!(
+            out,
+            "adapter_policy_replies_dropped={}",
+            self.policy_replies_dropped
+        );
+        for kind in PolicyFallback::ALL {
+            let _ = writeln!(
+                out,
+                "adapter_policy_fallback_{}={}",
+                kind.label(),
+                self.policy_fallbacks[kind.index()]
+            );
+        }
         let _ = writeln!(
             out,
             "bindings_installed={}",
@@ -1054,6 +1450,7 @@ impl SessionState {
         self.adapter.service();
         if self.adapter.disconnect_count() > before_disconnects && was_connected {
             self.release_all_adapter_keys();
+            self.fallback_all_pending_maps(PolicyFallback::Disconnected);
         }
         let now = Instant::now();
         let requests = self.adapter.take_key_requests();
@@ -1067,6 +1464,13 @@ impl SessionState {
         let ok_delta = self.adapter.installs_ok().saturating_sub(before_ok);
         if ok_delta > 0 {
             self.clear_binding_input_state();
+            self.fallback_all_pending_maps(PolicyFallback::Reload);
+        }
+        for token in self.adapter.take_malformed_policy_tokens() {
+            self.fallback_pending_policy_token(token, PolicyFallback::Malformed);
+        }
+        for reply in self.adapter.take_policy_replies() {
+            self.apply_policy_reply(reply);
         }
         let rejected_delta = self
             .adapter

@@ -7,6 +7,8 @@
 #[cfg(feature = "lab-hooks")]
 mod common;
 
+#[path = "../src/compat_adapter/policy.rs"]
+mod policy;
 #[path = "../src/compat_adapter/protocol.rs"]
 mod protocol;
 #[path = "../src/compat_adapter/rule_match.rs"]
@@ -39,12 +41,14 @@ use common::{
 #[cfg(feature = "lab-hooks")]
 use protocol::HELLO_LINE;
 use protocol::{
-    decode_callback_target, encode_callback_target, encode_install, parse_chord,
-    parse_hello_response, parse_install_error, parse_install_response, parse_runtime_action,
+    decode_callback_target, encode_callback_target, encode_install, encode_policy_request,
+    encode_policy_result, parse_chord, parse_hello_response, parse_install_error,
+    parse_install_response, parse_policy_request, parse_policy_result, parse_runtime_action,
     parse_runtime_timer, parse_shim_output, translate, AckOutcome, AliasBook, DispatchLookup,
-    NativeAction, RawBind, RuntimeAction, ShimReport, ShimTimer, WindowRule, WireAction,
-    KEYCODE_MOUSE_DOWN, KEYCODE_MOUSE_UP, MAX_BINDINGS, MAX_SHIM_OUTPUT_BYTES, MOD_CONTROL,
-    MOD_SHIFT, OPTION_LOCKED, OPTION_NON_CONSUMING, OPTION_REPEATING,
+    NativeAction, PolicyMode, PolicyResult, RawBind, RuleProps, RuntimeAction, ShimReport,
+    ShimTimer, WindowRule, WireAction, KEYCODE_MOUSE_DOWN, KEYCODE_MOUSE_UP, MAX_BINDINGS,
+    MAX_SHIM_OUTPUT_BYTES, MOD_CONTROL, MOD_SHIFT, OPTION_LOCKED, OPTION_NON_CONSUMING,
+    OPTION_REPEATING,
 };
 #[cfg(feature = "lab-hooks")]
 use rustix::process::Signal;
@@ -3065,6 +3069,7 @@ fn shim_callback_rules_timers_and_runtime_lines_parse_bounded() {
                 match_initial_title: String::new(),
                 match_tag: "+".to_string(),
                 tag: "+terminal".to_string(),
+                props: RuleProps::default(),
             },
             WindowRule {
                 match_class: String::new(),
@@ -3072,6 +3077,7 @@ fn shim_callback_rules_timers_and_runtime_lines_parse_bounded() {
                 match_initial_title: String::new(),
                 match_tag: String::new(),
                 tag: "-tagged".to_string(),
+                props: RuleProps::default(),
             },
         ]
     );
@@ -3957,5 +3963,645 @@ fn authority_adapter_action_installs_swaps_clears_and_survives_worker_recovery()
         "ok adapter-action universal_paste\n"
     );
     assert_eq!(client3.recv(), "dispatch c11-u\n");
+    sess.quit();
+}
+
+#[test]
+fn shim_rule_properties_and_policy_wire_are_closed_and_bounded() {
+    let mut text = shim_text(&[]);
+    text.push_str("rule\torg.omarchy.about\t\t\t\t\t1\t1\t920x480\t10x20\t\t\t0\t\t\t3\n");
+    text.push_str("rule\tfoot\t\t\tterminal\t+terminal\t0\t\t\t\t\t\t\t\t0\t0\n");
+    let report = parse_shim_output(&text).expect("parse property rule shim");
+    assert_eq!(report.window_rules.len(), 2);
+    let about = &report.window_rules[0];
+    assert_eq!(about.match_class, "org.omarchy.about");
+    assert_eq!(about.props.float, Some(true));
+    assert_eq!(about.props.center, Some(true));
+    assert_eq!(about.props.size, Some((920, 480)));
+    assert_eq!(about.props.move_to, Some((10, 20)));
+    assert_eq!(about.props.border_size, Some(0));
+    assert_eq!(about.props.unsupported, 3);
+    let foot = &report.window_rules[1];
+    assert_eq!(foot.props.float, Some(false));
+    assert!(!foot.props.tile);
+    assert_eq!(foot.props.unsupported, 0);
+
+    for bad in [
+        "rule\ta\t\t\t\t\t2\t\t\t\t\t\t\t\t\t0\n",
+        "rule\ta\t\t\t\t\t\t\t0x10\t\t\t\t\t\t\t0\n",
+        "rule\ta\t\t\t\t\t\t\t99999x10\t\t\t\t\t\t\t0\n",
+        "rule\ta\t\t\t\t\t\t\t\t20000x0\t\t\t\t\t\t0\n",
+        "rule\ta\t\t\t\t\t\t\t\t\t\t\t21\t\t\t0\n",
+        "rule\ta\t\t\t\t\t\t\t\t\t\t\t\t\t\t99999\n",
+        "rule\ta\t\t\t\t\t\t\t\t\t\t\t\t\t\t-1\n",
+    ] {
+        let mut malformed = shim_text(&[]);
+        malformed.push_str(bad);
+        assert!(parse_shim_output(&malformed).is_err(), "accepted {bad:?}");
+    }
+    let request = encode_policy_request(7, 2, 3, "org.omarchy.about", "About 1").unwrap();
+    let parsed = parse_policy_request(&request).unwrap();
+    assert_eq!(parsed.token, 7);
+    assert_eq!(parsed.generation, 2);
+    assert_eq!(parsed.workspace, 3);
+    assert_eq!(parsed.class, "org.omarchy.about");
+    assert_eq!(parsed.title, "About 1");
+    assert!(parse_policy_request(&request.replace("policy?", "policy")).is_err());
+    assert!(parse_policy_request(&request.replace(" 7 ", " 0 ")).is_err());
+    assert!(parse_policy_request(&request.replace(" 3 ", " 33 ")).is_err());
+    assert!(encode_policy_request(1, 1, 0, "a", "b").is_err());
+    assert!(encode_policy_request(1, 1, 1, "a\u{1}", "b").is_err());
+    let result = PolicyResult {
+        tags: vec!["floating-window*".to_string(), "terminal*".to_string()],
+        floating: true,
+        center: true,
+        size: Some((875, 600)),
+        move_to: Some((-40, 20)),
+        mode: PolicyMode::Maximized,
+        border_size: Some(0),
+        no_initial_focus: false,
+        unsupported: 2,
+    };
+    let line = encode_policy_result(9, 4, &result).unwrap();
+    assert_eq!(parse_policy_result(&line).unwrap(), (9, 4, result.clone()));
+    for bad in [
+        line.replace("policy 9", "policy 0"),
+        line.replace(" 4 ", " 0 "),
+        line.replace(" 1 1 875x600", " 2 1 875x600"),
+        line.replace("-40x20", "0x0x0"),
+        line.replace("-40x20 1 0 0 2", "-40x20 9 0 0 2"),
+        line.replace(" 1 0 0 2", " 1 0 0 99999"),
+    ] {
+        assert!(parse_policy_result(&bad).is_err(), "accepted {bad:?}");
+    }
+    let too_many = PolicyResult {
+        tags: (0..9).map(|i| format!("tag{i}*")).collect(),
+        ..PolicyResult::default()
+    };
+    assert!(encode_policy_result(1, 1, &too_many).is_err());
+    let oversized = PolicyResult {
+        size: Some((5000, 10)),
+        ..PolicyResult::default()
+    };
+    assert!(encode_policy_result(1, 1, &oversized).is_err());
+}
+
+#[test]
+fn ordered_rule_policy_matches_pinned_semantics_and_counts_unsupported() {
+    let rule = |class: &str, match_tag: &str, tag: &str, props: RuleProps| WindowRule {
+        match_class: class.to_string(),
+        match_title: String::new(),
+        match_initial_title: String::new(),
+        match_tag: match_tag.to_string(),
+        tag: tag.to_string(),
+        props,
+    };
+    let float_props = RuleProps {
+        float: Some(true),
+        center: Some(true),
+        size: Some((875, 600)),
+        ..RuleProps::default()
+    };
+    let override_props = RuleProps {
+        tile: true,
+        border_size: Some(0),
+        no_initial_focus: Some(true),
+        ..RuleProps::default()
+    };
+    let invalidate = RuleProps {
+        float: Some(false),
+        ..RuleProps::default()
+    };
+    let mode_props = RuleProps {
+        fullscreen: Some(true),
+        unsupported: 2,
+        ..RuleProps::default()
+    };
+    let rules = [
+        rule("org.omarchy.about", "", "+floating-window", float_props),
+        rule("", "floating-window", "-floating-window", override_props),
+        rule("org.omarchy.about", "", "+about", invalidate),
+        rule("org.omarchy.about", "", "+dup", RuleProps::default()),
+        rule("org.omarchy.about", "", "+dup", RuleProps::default()),
+        rule("org.omarchy.about", "", "-about", RuleProps::default()),
+        rule("org.omarchy.about", "", "+about", mode_props),
+    ];
+    let (compiled, rejected) = policy::compile_rules(&rules);
+    assert_eq!((compiled.len(), rejected), (7, 0));
+    let result = policy::evaluate(&compiled, "org.omarchy.about", "About");
+    assert_eq!(result.tags, vec!["dup*".to_string(), "about*".to_string()]);
+    assert!(!result.floating, "tile=true and later float=false win");
+    assert!(result.center);
+    assert_eq!(result.size, Some((875, 600)));
+    assert_eq!(result.border_size, Some(0));
+    assert!(result.no_initial_focus);
+    assert_eq!(result.mode, PolicyMode::Fullscreen);
+    assert_eq!(result.unsupported, 2);
+    let bad = RuleProps {
+        size: Some((100, 100)),
+        ..RuleProps::default()
+    };
+    let (compiled, rejected) = policy::compile_rules(&[rule("x", "", "bad", bad)]);
+    assert_eq!((compiled.len(), rejected), (0, 1));
+    let (compiled, rejected) = policy::compile_rules(&[rule("x", "", "+ok", RuleProps::default())]);
+    assert_eq!(rejected, 0);
+    let result = policy::evaluate(&compiled, "other", "");
+    assert!(result.tags.is_empty());
+}
+
+#[cfg(feature = "lab-hooks")]
+#[test]
+fn authority_pre_map_policy_applies_and_falls_back_bounded() {
+    let mut sess = SessionProc::launch_wm(1000, 3000, None);
+    sess.wait_epoch_running(1, T);
+    let mut adapter = AdapterClient::connect(&sess);
+    adapter.send(HELLO_LINE);
+    assert_eq!(adapter.recv(), "ok hello\n");
+    let ok = install_records(&mut adapter, 1, &["cfg window.rules 1"]);
+    assert_eq!(
+        ok,
+        "ok install token=1 gen=1 records=0 native=0 aliases=0 defaults=0\n"
+    );
+    let status = sess.wait_status(
+        |s| s.get("adapter_rules") == Some(&"1".to_string()),
+        T,
+        "rule capability accepted",
+    );
+    assert_eq!(status["adapter_policy_pending"], "0");
+
+    let mut a = WmFixtureClient::connect(&sess.socket_path, false).expect("connect a");
+    a.set_app_id("org.omarchy.about");
+    a.set_title("About");
+    let (seq_a, released_a) = a.begin_solid([0x10, 0x20, 0x30, 0xFF], 160, 120).unwrap();
+    let request = parse_policy_request(adapter.recv().trim()).expect("policy request a");
+    assert_eq!(request.class, "org.omarchy.about");
+    assert_eq!(request.title, "About");
+    assert_eq!(request.generation, 1);
+    assert_eq!(request.workspace, 1);
+    assert_eq!(sess.status()["adapter_policy_pending"], "1");
+    let result = PolicyResult {
+        tags: vec!["floating-window*".to_string(), "terminal*".to_string()],
+        floating: true,
+        center: true,
+        size: Some((200, 100)),
+        move_to: Some((10, 20)),
+        mode: PolicyMode::None,
+        border_size: Some(0),
+        no_initial_focus: false,
+        unsupported: 2,
+    };
+    let reply = encode_policy_result(request.token, request.generation, &result).unwrap();
+    adapter.send(&format!("{reply}\n"));
+    a.wait_callback(seq_a, T).expect("a frame callback");
+    a.wait_released(released_a + 1, T).expect("a release");
+    let status = sess.wait_status(
+        |s| {
+            s.get("adapter_policy_ok") == Some(&"1".to_string())
+                && parse_wm_layout(s).is_ok_and(|l| {
+                    l.len() == 1
+                        && l[0].visible
+                        && l[0].x == 10
+                        && l[0].y == 20
+                        && l[0].tile_w == 200
+                        && l[0].tile_h == 100
+                        && l[0].configured_w == 200
+                        && l[0].configured_h == 100
+                })
+        },
+        T,
+        "policy geometry applied",
+    );
+    assert_eq!(status["adapter_policy_unsupported"], "2");
+    assert_eq!(status["adapter_policy_pending"], "0");
+    let lay = parse_wm_layout(&status).unwrap();
+    let key_a = lay[0].key();
+    let state = sess.ctl("omarchy-state");
+    assert!(
+        state.contains(&format!("window_tags={key_a},floating-window*,terminal*\n")),
+        "state missing authority tags: {state}"
+    );
+    // Malformed reply for the matching token falls back to default tiled.
+    let mut b = WmFixtureClient::connect(&sess.socket_path, false).expect("connect b");
+    b.set_app_id("pikes.beta");
+    b.set_title("Beta");
+    let (seq_b, released_b) = b.begin_solid([0x40, 0x50, 0x60, 0xFF], 160, 120).unwrap();
+    let request_b = parse_policy_request(adapter.recv().trim()).expect("policy request b");
+    adapter.send(&format!("policy {} 1broken\n", request_b.token));
+    b.wait_callback(seq_b, T).expect("b fallback callback");
+    b.wait_released(released_b + 1, T)
+        .expect("b fallback release");
+    let status = sess.wait_status(
+        |s| s.get("adapter_policy_fallback_malformed") == Some(&"1".to_string()),
+        T,
+        "malformed fallback",
+    );
+    assert!(parse_wm_layout(&status).is_ok_and(|l| l.len() == 2 && !l[1].x.eq(&200)));
+
+    // Stale generation reply falls back to default tiled.
+    let mut c = WmFixtureClient::connect(&sess.socket_path, false).expect("connect c");
+    c.set_app_id("pikes.gamma");
+    c.set_title("Gamma");
+    let (seq_c, released_c) = c.begin_solid([0x70, 0x80, 0x90, 0xFF], 160, 120).unwrap();
+    let request_c = parse_policy_request(adapter.recv().trim()).expect("policy request c");
+    let stale = encode_policy_result(request_c.token, 99, &PolicyResult::default()).unwrap();
+    adapter.send(&format!("{stale}\n"));
+    c.wait_callback(seq_c, T).expect("c stale callback");
+    c.wait_released(released_c + 1, T).expect("c stale release");
+    sess.wait_status(
+        |s| s.get("adapter_policy_fallback_stale") == Some(&"1".to_string()),
+        T,
+        "stale fallback",
+    );
+
+    // Missing reply expires at the bounded deadline and maps default tiled.
+    let mut d = WmFixtureClient::connect(&sess.socket_path, false).expect("connect d");
+    d.set_app_id("pikes.delta");
+    d.set_title("Delta");
+    let (seq_d, released_d) = d.begin_solid([0xA0, 0xB0, 0xC0, 0xFF], 160, 120).unwrap();
+    let _request_d = parse_policy_request(adapter.recv().trim()).expect("policy request d");
+    d.wait_callback(seq_d, T).expect("d timeout callback");
+    d.wait_released(released_d + 1, T)
+        .expect("d timeout release");
+    sess.wait_status(
+        |s| s.get("adapter_policy_fallback_timeout") == Some(&"1".to_string()),
+        T,
+        "timeout fallback",
+    );
+
+    // Adapter disconnect while pending maps default immediately.
+    let mut e = WmFixtureClient::connect(&sess.socket_path, false).expect("connect e");
+    e.set_app_id("pikes.epsilon");
+    e.set_title("Epsilon");
+    let (seq_e, released_e) = e.begin_solid([0xD0, 0xE0, 0xF0, 0xFF], 160, 120).unwrap();
+    let _request_e = parse_policy_request(adapter.recv().trim()).expect("policy request e");
+    adapter
+        .stream
+        .shutdown(Shutdown::Both)
+        .expect("shutdown adapter");
+    e.wait_callback(seq_e, T)
+        .expect("e disconnect fallback callback");
+    e.wait_released(released_e + 1, T)
+        .expect("e disconnect fallback release");
+    let status = sess.wait_status(
+        |s| s.get("adapter_policy_fallback_disconnected") == Some(&"1".to_string()),
+        T,
+        "disconnect fallback",
+    );
+    let layout = parse_wm_layout(&status).unwrap();
+    assert_eq!(layout.len(), 5);
+    assert!(layout.iter().all(|entry| entry.visible));
+    assert_eq!(
+        layout.iter().filter(|entry| entry.focused).count(),
+        1,
+        "exactly one focused window"
+    );
+    sess.quit();
+}
+
+#[cfg(feature = "lab-hooks")]
+#[test]
+fn authority_policy_border_fullscreen_maximize_worker_and_lock() {
+    let mut sess = SessionProc::launch_wm(1000, 3000, None);
+    sess.wait_epoch_running(1, T);
+    let mut adapter = AdapterClient::connect(&sess);
+    adapter.send(HELLO_LINE);
+    assert_eq!(adapter.recv(), "ok hello\n");
+    let ok = install_records(
+        &mut adapter,
+        1,
+        &[
+            "cfg window.rules 1",
+            "cfg general.layout dwindle",
+            "cfg general.gaps_in 5",
+            "cfg general.gaps_out 10",
+            "cfg general.border_size 2",
+        ],
+    );
+    assert!(ok.starts_with("ok install token=1 gen=1 records=0"), "{ok}");
+
+    // Border override 0 on a tiled window: content reaches the work-area edge
+    // and no border ring is drawn (pixel oracle).
+    let col_a = [0x10, 0x20, 0x30, 0xFF];
+    let mut a = WmFixtureClient::connect(&sess.socket_path, false).expect("connect a");
+    a.set_app_id("pikes.border-zero");
+    a.set_title("A");
+    let (seq_a, released_a) = a.begin_solid(col_a, 160, 120).unwrap();
+    let req_a = parse_policy_request(adapter.recv().trim()).expect("policy a");
+    let res_a = PolicyResult {
+        tags: vec!["border-zero*".to_string()],
+        border_size: Some(0),
+        ..PolicyResult::default()
+    };
+    adapter.send(&format!(
+        "{}\n",
+        encode_policy_result(req_a.token, req_a.generation, &res_a).unwrap()
+    ));
+    a.wait_callback(seq_a, T).expect("a callback");
+    a.wait_released(released_a + 1, T).expect("a release");
+    let status = sess.wait_status(
+        |s| {
+            parse_wm_layout(s).is_ok_and(|l| {
+                l.len() == 1
+                    && l[0].x == 10
+                    && l[0].y == 10
+                    && l[0].tile_w == 300
+                    && l[0].tile_h == 220
+                    && l[0].configured_w == 300
+                    && l[0].configured_h == 220
+            })
+        },
+        T,
+        "border override geometry",
+    );
+    let key_a = parse_wm_layout(&status).unwrap()[0].key();
+    a.wait_toplevel_configure_states(300, 220, &[5, 6, 7, 8, 4], T)
+        .expect("initial configure exact geometry");
+    let expected_a = expected_solid_scene_with_borders(&[(
+        SolidLayer {
+            x: 10,
+            y: 10,
+            tile_w: 300,
+            tile_h: 220,
+            src_w: 160,
+            src_h: 120,
+            color: col_a,
+        },
+        None,
+    )]);
+    sess.wait_output_raw(1, &expected_a, T, "border_size=0 pixel oracle");
+    assert!(sess
+        .ctl("omarchy-state")
+        .contains(&format!("window_tags={key_a},border-zero*\n")));
+
+    // Worker SIGKILL preserves authority-owned tags and exact geometry/pixels.
+    let pre_epoch = sess.epoch();
+    sess.kill_worker(Signal::KILL);
+    let recovered = sess.wait_status(
+        |s| {
+            s.get("phase").is_some_and(|v| v == "running")
+                && s.get("epoch")
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .is_some_and(|v| v > pre_epoch)
+                && s.get("restoring").is_some_and(|v| v == "0")
+                && s.get("in_flight").is_some_and(|v| v == "0")
+        },
+        T,
+        "worker recovery after policy map",
+    );
+    assert_eq!(parse_wm_layout(&recovered).unwrap()[0].key(), key_a);
+    assert_eq!(parse_wm_layout(&recovered).unwrap()[0].tile_w, 300);
+    assert!(sess
+        .ctl("omarchy-state")
+        .contains(&format!("window_tags={key_a},border-zero*\n")));
+    let new_epoch = sess.epoch();
+    sess.wait_output_raw(new_epoch, &expected_a, T, "recovered exact frame");
+
+    // Initial fullscreen and maximized policy modes with exact configures.
+    let col_b = [0x40, 0x50, 0x60, 0xFF];
+    let mut b = WmFixtureClient::connect(&sess.socket_path, false).expect("connect b");
+    b.set_app_id("pikes.full");
+    b.set_title("B");
+    let (seq_b, released_b) = b.begin_solid(col_b, 160, 120).unwrap();
+    let req_b = parse_policy_request(adapter.recv().trim()).expect("policy b");
+    let res_b = PolicyResult {
+        mode: PolicyMode::Fullscreen,
+        ..PolicyResult::default()
+    };
+    adapter.send(&format!(
+        "{}\n",
+        encode_policy_result(req_b.token, req_b.generation, &res_b).unwrap()
+    ));
+    b.wait_callback(seq_b, T).expect("b callback");
+    b.wait_released(released_b + 1, T).expect("b release");
+    b.wait_toplevel_configure_states(320, 240, &[2, 4], T)
+        .expect("fullscreen initial configure");
+    let status = sess.wait_status(
+        |s| {
+            parse_wm_layout(s).is_ok_and(|l| {
+                l.iter().any(|e| {
+                    e.key() != key_a
+                        && e.visible
+                        && e.x == 0
+                        && e.y == 0
+                        && e.tile_w == 320
+                        && e.tile_h == 240
+                }) && s.get("wm_focus").is_some_and(|k| k != key_a.as_str())
+            })
+        },
+        T,
+        "fullscreen policy geometry",
+    );
+    let key_b = status["wm_focus"].clone();
+    assert!(sess
+        .ctl("omarchy-state")
+        .contains(&format!("window_meta={key_b},")));
+
+    let mut c = WmFixtureClient::connect(&sess.socket_path, false).expect("connect c");
+    c.set_app_id("pikes.max");
+    c.set_title("C");
+    let (seq_c, released_c) = c.begin_solid([0x70, 0x80, 0x90, 0xFF], 160, 120).unwrap();
+    let req_c = parse_policy_request(adapter.recv().trim()).expect("policy c");
+    let res_c = PolicyResult {
+        mode: PolicyMode::Maximized,
+        ..PolicyResult::default()
+    };
+    adapter.send(&format!(
+        "{}\n",
+        encode_policy_result(req_c.token, req_c.generation, &res_c).unwrap()
+    ));
+    c.wait_callback(seq_c, T).expect("c callback");
+    c.wait_released(released_c + 1, T).expect("c release");
+    c.wait_toplevel_configure_states(300, 220, &[1, 4], T)
+        .expect("maximized initial configure");
+    let status = sess.wait_status(
+        |s| {
+            parse_wm_layout(s).is_ok_and(|l| {
+                l.iter().any(|e| {
+                    e.visible
+                        && e.focused
+                        && e.x == 10
+                        && e.y == 10
+                        && e.tile_w == 300
+                        && e.tile_h == 220
+                })
+            })
+        },
+        T,
+        "maximize policy geometry",
+    );
+    assert_eq!(status["adapter_policy_ok"], "3");
+
+    // Lock engagement cancels a pending policy without mapping; lock frame is
+    // exact and afterwards no stale policy maps the window.
+    let mut d = WmFixtureClient::connect(&sess.socket_path, false).expect("connect d");
+    d.set_app_id("pikes.pending-lock");
+    d.set_title("D");
+    let (_seq_d, _released_d) = d.begin_solid([0xA0, 0xB0, 0xC0, 0xFF], 160, 120).unwrap();
+    let _req_d = parse_policy_request(adapter.recv().trim()).expect("policy d");
+    assert_eq!(sess.status()["adapter_policy_pending"], "1");
+    let mut lock = LockFixtureClient::connect(&sess.lock_socket_path, true).expect("lock fixture");
+    lock.lock_and_commit([0x12, 0x34, 0x56, 0xFF], 320, 240, T)
+        .expect("lock and commit");
+    lock.wait_locked(T).expect("locked event");
+    let locked = sess.wait_status(
+        |s| {
+            s.get("lock_phase").is_some_and(|v| v == "locked")
+                && s.get("adapter_policy_pending") == Some(&"0".to_string())
+                && s.get("adapter_policy_fallback_locked") == Some(&"1".to_string())
+        },
+        T,
+        "lock cancels pending policy",
+    );
+    let locked_layout = parse_wm_layout(&locked).unwrap();
+    assert_eq!(locked_layout.len(), 3, "pending window must not map");
+    let lock_color = [0x12, 0x34, 0x56, 0xFF];
+    let expected_lock = expected_solid_scene_with_borders(&[(
+        SolidLayer {
+            x: 0,
+            y: 0,
+            tile_w: 320,
+            tile_h: 240,
+            src_w: 320,
+            src_h: 240,
+            color: lock_color,
+        },
+        None,
+    )]);
+    sess.wait_output_raw(sess.epoch(), &expected_lock, T, "lock frame exact");
+    drop(d);
+    lock.unlock_and_destroy().expect("unlock");
+    sess.wait_status(
+        |s| s.get("lock_phase").is_some_and(|v| v == "unlocked"),
+        T,
+        "unlocked",
+    );
+    assert_eq!(parse_wm_layout(&sess.status()).unwrap().len(), 3);
+    sess.quit();
+}
+
+#[cfg(feature = "lab-hooks")]
+#[test]
+fn authority_policy_reload_disconnect_full_capacity_and_client_cancel() {
+    let mut sess = SessionProc::launch_wm(1000, 3000, None);
+    sess.wait_epoch_running(1, T);
+    let mut adapter = AdapterClient::connect(&sess);
+    adapter.send(HELLO_LINE);
+    assert_eq!(adapter.recv(), "ok hello\n");
+    let ok = install_records(&mut adapter, 1, &["cfg window.rules 1"]);
+    assert!(ok.starts_with("ok install token=1 gen=1 records=0"), "{ok}");
+    let mut clients = Vec::new();
+    let mut seqs = Vec::new();
+    for _ in 0..4 {
+        let mut client =
+            WmFixtureClient::connect(&sess.socket_path, false).expect("pending client");
+        client.set_app_id("pikes.pending");
+        client.set_title("Pending");
+        seqs.push(
+            client
+                .begin_solid([0x11, 0x22, 0x33, 0xFF], 160, 120)
+                .unwrap(),
+        );
+        clients.push(client);
+    }
+    for _ in 0..4 {
+        let _ = parse_policy_request(adapter.recv().trim()).expect("policy request");
+    }
+    assert_eq!(sess.status()["adapter_policy_pending"], "4");
+    let mut fifth = WmFixtureClient::connect(&sess.socket_path, false).expect("fifth client");
+    fifth.set_app_id("pikes.overflow");
+    fifth.set_title("Fifth");
+    let (seq_f, released_f) = fifth
+        .begin_solid([0x22, 0x33, 0x44, 0xFF], 160, 120)
+        .unwrap();
+    fifth
+        .wait_callback(seq_f, T)
+        .expect("overflow default map callback");
+    fifth
+        .wait_released(released_f + 1, T)
+        .expect("overflow release");
+    let status = sess.wait_status(
+        |s| s.get("adapter_policy_fallback_full") == Some(&"1".to_string()),
+        T,
+        "pending capacity fallback",
+    );
+    assert_eq!(parse_wm_layout(&status).unwrap().len(), 1);
+
+    // Accepted adapter reload cancels all pending maps to default tiled.
+    let reload = install_records(&mut adapter, 2, &["cfg window.rules 1"]);
+    assert!(
+        reload.starts_with("ok install token=2 gen=2 records=0"),
+        "{reload}"
+    );
+    for (index, client) in clients.iter_mut().enumerate() {
+        let (seq, released) = seqs[index];
+        client
+            .wait_callback(seq, T)
+            .expect("reload fallback callback");
+        client
+            .wait_released(released + 1, T)
+            .expect("reload fallback release");
+    }
+    let status = sess.wait_status(
+        |s| {
+            s.get("adapter_policy_fallback_reload") == Some(&"4".to_string())
+                && parse_wm_layout(s).is_ok_and(|l| l.len() == 5)
+        },
+        T,
+        "reload fallback maps pending windows",
+    );
+    assert_eq!(status["adapter_policy_pending"], "0");
+
+    // Adapter disconnect maps a pending window default immediately.
+    let mut sixth = WmFixtureClient::connect(&sess.socket_path, false).expect("sixth client");
+    sixth.set_app_id("pikes.disconnect");
+    sixth.set_title("Sixth");
+    let (seq_s, released_s) = sixth
+        .begin_solid([0x33, 0x44, 0x55, 0xFF], 160, 120)
+        .unwrap();
+    let _ = parse_policy_request(adapter.recv().trim()).expect("policy request");
+    adapter.stream.shutdown(Shutdown::Both).expect("shutdown");
+    sixth
+        .wait_callback(seq_s, T)
+        .expect("disconnect fallback callback");
+    sixth
+        .wait_released(released_s + 1, T)
+        .expect("disconnect fallback release");
+    sess.wait_status(
+        |s| {
+            s.get("adapter_policy_fallback_disconnected") == Some(&"1".to_string())
+                && parse_wm_layout(s).is_ok_and(|l| l.len() == 6)
+        },
+        T,
+        "disconnect fallback",
+    );
+
+    // Client disconnect cancels its pending policy and releases the snapshot.
+    let mut adapter2 = AdapterClient::connect(&sess);
+    adapter2.send(HELLO_LINE);
+    assert_eq!(adapter2.recv(), "ok hello\n");
+    let ok2 = install_records(&mut adapter2, 3, &["cfg window.rules 1"]);
+    assert!(
+        ok2.starts_with("ok install token=3 gen=3 records=0"),
+        "{ok2}"
+    );
+    let mut seventh = WmFixtureClient::connect(&sess.socket_path, false).expect("seventh client");
+    seventh.set_app_id("pikes.client-cancel");
+    seventh.set_title("Seventh");
+    let _ = seventh
+        .begin_solid([0x44, 0x55, 0x66, 0xFF], 160, 120)
+        .unwrap();
+    let _ = parse_policy_request(adapter2.recv().trim()).expect("policy request");
+    let snapshot_before: u64 = sess.status()["snapshots"].parse().unwrap();
+    drop(seventh);
+    let status = sess.wait_status(
+        |s| {
+            s.get("adapter_policy_fallback_client") == Some(&"1".to_string())
+                && s.get("adapter_policy_pending") == Some(&"0".to_string())
+        },
+        T,
+        "client disconnect cancels pending",
+    );
+    assert!(status["snapshots"].parse::<u64>().unwrap() < snapshot_before);
+    assert_eq!(parse_wm_layout(&status).unwrap().len(), 6);
     sess.quit();
 }

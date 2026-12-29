@@ -672,11 +672,19 @@ function hl.window_rule(spec)
     return
   end
   local match = type(spec.match) == "table" and spec.match or {}
+  local function prop_reason(name)
+    bump("window_rule_unsupported")
+    bump("window_rule_unsupported_" .. name)
+  end
+  local bad_match = false
   for key in pairs(match) do
     if key ~= "class" and key ~= "title" and key ~= "initial_title" and key ~= "tag" then
-      bump("window_rule_unsupported")
-      return
+      prop_reason("match_" .. tostring(key):gsub("[^%w_]", "_"))
+      bad_match = true
     end
+  end
+  if bad_match then
+    return
   end
   local function text(value)
     if type(value) == "string" and #value <= 1024 then
@@ -684,13 +692,98 @@ function hl.window_rule(spec)
     end
     return ""
   end
+  local unsupported = 0
+  local function reject(detail)
+    unsupported = unsupported + 1
+    prop_reason(detail)
+  end
+  local function bool_value(value, name)
+    if type(value) == "boolean" then
+      return value and "1" or "0"
+    end
+    reject(name)
+    return ""
+  end
+  local function int_value(value, min, max)
+    local n = type(value) == "number" and math.tointeger(value) or nil
+    if n ~= nil and n >= min and n <= max then
+      return n
+    end
+    return nil
+  end
+  local float_v, center_v, full_v, max_v, nofocus_v = "", "", "", "", ""
+  local size_v, move_v, border_v, tile_v = "", "", "", ""
+  local tag_v = text(spec.tag)
+  if spec.tag ~= nil and type(spec.tag) ~= "string" then
+    reject("tag")
+  end
+  for key, value in pairs(spec) do
+    if key ~= "match" and key ~= "tag" then
+      if key == "float" then
+        float_v = bool_value(value, "float")
+      elseif key == "center" then
+        center_v = bool_value(value, "center")
+      elseif key == "fullscreen" then
+        full_v = bool_value(value, "fullscreen")
+      elseif key == "maximize" then
+        max_v = bool_value(value, "maximize")
+      elseif key == "no_initial_focus" then
+        nofocus_v = bool_value(value, "no_initial_focus")
+      elseif key == "tile" then
+        if value == true then
+          tile_v = "1"
+        else
+          reject("tile")
+        end
+      elseif key == "border_size" then
+        local n = int_value(value, 0, 20)
+        if n ~= nil then
+          border_v = string.format("%d", n)
+        else
+          reject("border_size")
+        end
+      elseif key == "size" or key == "move" then
+        local is_size = key == "size"
+        local lo, hi = is_size and 1 or -16384, is_size and 4096 or 16384
+        if type(value) == "table" and #value == 2 then
+          local a, b = int_value(value[1], lo, hi), int_value(value[2], lo, hi)
+          if a ~= nil and b ~= nil then
+            local field = string.format("%dx%d", a, b)
+            if is_size then
+              size_v = field
+            else
+              move_v = field
+            end
+          elseif type(value[1]) == "string" or type(value[2]) == "string" then
+            reject(key .. "_expression")
+          else
+            reject(key .. "_invalid")
+          end
+        else
+          reject(key .. "_invalid")
+        end
+      else
+        reject(tostring(key):gsub("[^%w_]", "_"))
+      end
+    end
+  end
   add_line(table.concat({
     "rule",
     esc(text(match.class)),
     esc(text(match.title)),
     esc(text(match.initial_title)),
     esc(text(match.tag)),
-    esc(text(spec.tag)),
+    esc(tag_v),
+    float_v,
+    center_v,
+    size_v,
+    move_v,
+    full_v,
+    max_v,
+    border_v,
+    nofocus_v,
+    tile_v,
+    tostring(unsupported),
   }, "\t"))
 end
 

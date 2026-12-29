@@ -635,6 +635,23 @@ struct PendingTarget {
     commit: Option<PendingLayerCommit>,
 }
 
+const MAX_PENDING_MAPS: usize = 4;
+
+/// One bounded first-commit map staged while the external Lua adapter evaluates
+/// the ordered pre-map placement policy. The committed snapshot and frame
+/// callbacks stay authority-owned until the policy arrives or the bounded
+/// deadline/fallback maps the window default.
+struct PendingMap {
+    key: SurfaceKey,
+    connection: ConnectionId,
+    layer: Layer,
+    callbacks: Vec<wl_callback::WlCallback>,
+    token: u64,
+    generation: u64,
+    deadline: Instant,
+    hierarchy: bool,
+}
+
 /// Lifecycle state of one bounded control-plane transaction record.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ControlTransactionStatus {
@@ -1151,6 +1168,8 @@ pub struct SessionState {
     /// removals, layer state changes and same-surface layer commits coalesce
     /// into it instead of queueing.
     pending_target: Option<PendingTarget>,
+    pending_maps: Vec<PendingMap>,
+    next_policy_token: u64,
     /// Theme colors configured from a pinned Omarchy colors.toml, or `None`
     /// when the default background is in use. Only the three bounded hex
     /// values parsed by `core::theme` are retained.
@@ -3144,6 +3163,7 @@ impl SessionState {
     }
 
     pub(crate) fn remove_surface_key(&mut self, key: SurfaceKey) {
+        self.cancel_pending_map_for_key(key);
         self.on_surface_forgotten(key);
         self.forget_focus_grab_surface(key);
         let child_keys = if self.hierarchy.nodes.contains_key(&key) && !self.is_layer_key(key) {
@@ -3252,6 +3272,7 @@ impl SessionState {
     /// buffer. Configure serial monotonicity and the consumed-ack watermark are
     /// preserved across the unmap so old serials remain invalid.
     pub(crate) fn unmap_surface_key(&mut self, key: SurfaceKey) {
+        self.cancel_pending_map_for_key(key);
         self.forget_focus_grab_surface(key);
         if let Some(node) = self.hierarchy.nodes.get_mut(&key) {
             node.mapped = false;
@@ -3320,6 +3341,7 @@ impl SessionState {
     /// wl_surface/xdg_surface identities are retired by their own destroy
     /// requests or client disconnect (`remove_surface_key`).
     pub(super) fn on_xdg_toplevel_destroy(&mut self, key: SurfaceKey) {
+        self.cancel_pending_map_for_key(key);
         self.forget_focus_grab_surface(key);
         let child_keys = if self.hierarchy.nodes.contains_key(&key) {
             self.retire_hierarchy_nodes(key, true)
@@ -3617,6 +3639,7 @@ impl SessionState {
         self.lock_surface_records.clear();
         self.pre_lock_wm_focus = self.wm.focused();
         self.cancel_pending_target_for_lock();
+        self.cancel_pending_maps_for_lock();
         self.capture_fail_on_lock();
         let _ = self.dismiss_all_popups();
         // Immediately suppress ordinary input routing and emit leave events.
@@ -5230,6 +5253,9 @@ impl SessionState {
         if let Some(deadline) = self.adapter_key_next_deadline() {
             consider(deadline);
         }
+        for pending in &self.pending_maps {
+            consider(pending.deadline);
+        }
         best.map(|b| b.saturating_duration_since(now))
     }
 
@@ -5267,6 +5293,7 @@ impl SessionState {
         self.expire_input_source_handshake(now);
         self.process_binding_repeat(now);
         self.process_adapter_keys(now);
+        self.expire_pending_maps(now);
         if let Some((epoch, deadline)) = self.worker.pending_spawn {
             if now >= deadline {
                 self.worker.pending_spawn = None;
@@ -5810,6 +5837,8 @@ pub fn run_session(mut config: SessionConfig) -> Result<(), String> {
         adapter: adapter_ipc::AdapterBridge::new(&config.runtime_dir),
         adapter_key_held: Vec::new(),
         pending_target: None,
+        pending_maps: Vec::new(),
+        next_policy_token: 1,
         theme_background,
         theme_foreground,
         theme_accent,
@@ -6345,6 +6374,8 @@ mod tests {
             adapter: adapter_ipc::AdapterBridge::new(&runtime_dir),
             adapter_key_held: Vec::new(),
             pending_target: None,
+            pending_maps: Vec::new(),
+            next_policy_token: 1,
             theme_background: None,
             theme_foreground: None,
             theme_accent: None,

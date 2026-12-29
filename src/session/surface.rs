@@ -978,11 +978,12 @@ impl SessionState {
                         return None;
                     }
                     let cfg = wm.config();
-                    let border = if wm.is_fullscreen(key) || cfg.border_size == 0 {
+                    let border_size = wm.window_border_size(key);
+                    let border = if wm.is_fullscreen(key) || border_size == 0 {
                         BorderStyle::default()
                     } else {
                         BorderStyle {
-                            width: cfg.border_size,
+                            width: border_size,
                             rgb: if wm.focused() == Some(key) {
                                 cfg.active_border
                             } else {
@@ -3123,6 +3124,29 @@ impl SessionState {
                 self.complete_callbacks_now(callbacks);
                 self.complete_callbacks_now(complete_now);
                 return;
+            }
+            if matches!(root_node.role, NodeRole::Toplevel)
+                && !self.wm.contains(root_key)
+                && commits.len() == 1
+                && commits[0].surface == root_key
+                && remove_keys.is_empty()
+                && !root_unmapped
+            {
+                match self.wm_try_stage_hierarchy_policy(
+                    root_key,
+                    connection,
+                    commits[0],
+                    callbacks,
+                    geometry_changed,
+                ) {
+                    Ok(()) => {
+                        self.hierarchy = candidate;
+                        self.commit_hierarchy_geometry(&root_sid, committed_geometry);
+                        self.complete_callbacks_now(complete_now);
+                        return;
+                    }
+                    Err(returned) => callbacks = returned,
+                }
             }
             if matches!(root_node.role, NodeRole::Toplevel) && !self.wm.contains(root_key) {
                 let output = self.wm_output_rect();

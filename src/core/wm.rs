@@ -136,6 +136,34 @@ pub enum FullscreenMode {
 }
 /// Deterministic floating-window cascade offset per floating index (pixels).
 pub const FLOATING_CASCADE: i32 = 16;
+/// Bounded rule-derived window tag limits (count, per-tag bytes, total bytes).
+pub const MAX_WINDOW_TAGS: usize = 8;
+pub const MAX_TAG_BYTES: usize = 32;
+pub const MAX_TOTAL_TAG_BYTES: usize = 120;
+/// Largest accepted rule-driven border override (matches config bound).
+pub const MAX_WINDOW_BORDER: u32 = 20;
+
+/// Validated authority-owned pre-map placement policy for one new toplevel.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WindowPolicy {
+    pub tags: Vec<String>,
+    pub floating: bool,
+    pub center: bool,
+    pub size: Option<(u32, u32)>,
+    pub move_to: Option<(i32, i32)>,
+    pub fullscreen: FullscreenMode,
+    pub border_size: Option<u32>,
+    pub no_initial_focus: bool,
+}
+
+/// Closed tag-name validation shared by authority acceptance and snapshots.
+pub fn valid_window_tag(tag: &str) -> bool {
+    !tag.is_empty()
+        && tag.len() <= MAX_TAG_BYTES
+        && tag
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'*'))
+}
 
 /// XKB modifier masks as delivered by `wl_keyboard.modifiers` depressed state.
 pub const MOD_SHIFT: u32 = 1 << 0;
@@ -740,11 +768,31 @@ fn digit_workspace(keycode: u32) -> Option<usize> {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct WindowMeta {
     workspace: usize,
     floating: bool,
     fullscreen: FullscreenMode,
+    tags: Vec<String>,
+    float_size: Option<(u32, u32)>,
+    float_move: Option<(i32, i32)>,
+    float_center: bool,
+    border_size: Option<u32>,
+}
+
+impl WindowMeta {
+    fn plain(workspace: usize) -> Self {
+        Self {
+            workspace,
+            floating: false,
+            fullscreen: FullscreenMode::None,
+            tags: Vec::new(),
+            float_size: None,
+            float_move: None,
+            float_center: false,
+            border_size: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -979,6 +1027,25 @@ impl Wm {
         }
     }
 
+    /// Effective border size for one tracked window: explicit rule override
+    /// else the workspace/global style. Fullscreen/maximized remains borderless
+    /// at the layer-style call sites.
+    pub fn window_border_size(&self, surface: SurfaceKey) -> u32 {
+        let Some(meta) = self.windows.get(&surface) else {
+            return 0;
+        };
+        meta.border_size
+            .unwrap_or_else(|| self.workspace_border_size(meta.workspace))
+    }
+
+    /// Authority-owned rule tags for one window (empty when none).
+    pub fn window_tags(&self, surface: SurfaceKey) -> &[String] {
+        self.windows
+            .get(&surface)
+            .map(|meta| meta.tags.as_slice())
+            .unwrap_or(&[])
+    }
+
     fn ensure_special_workspace(&mut self, name: SpecialWorkspaceName) -> Option<usize> {
         if let Some(index) = self.specials.iter().position(|entry| *entry == name) {
             return Some(WORKSPACE_COUNT + index);
@@ -1011,6 +1078,37 @@ impl Wm {
 
     pub fn is_floating(&self, surface: SurfaceKey) -> bool {
         self.windows.get(&surface).is_some_and(|meta| meta.floating)
+    }
+
+    fn managed_floating_rect(meta: &WindowMeta, area: TileRect, index: usize) -> TileRect {
+        if area.width == 0 || area.height == 0 {
+            return TileRect::default();
+        }
+        let base = floating_rect(area, index);
+        let (w, h) = match meta.float_size {
+            Some((w, h)) => (w.clamp(1, area.width), h.clamp(1, area.height)),
+            None => (base.width, base.height),
+        };
+        let (mut x, mut y) = if let Some((mx, my)) = meta.float_move {
+            (area.x.saturating_add(mx), area.y.saturating_add(my))
+        } else if meta.float_center {
+            (
+                area.x + (area.width - w) as i32 / 2,
+                area.y + (area.height - h) as i32 / 2,
+            )
+        } else if meta.float_size.is_some() {
+            (
+                base.x + (base.width as i32 - w as i32) / 2,
+                base.y + (base.height as i32 - h as i32) / 2,
+            )
+        } else {
+            (base.x, base.y)
+        };
+        let max_x = i64::from(area.x) + i64::from(area.width - w);
+        let max_y = i64::from(area.y) + i64::from(area.height - h);
+        x = i64::from(x).min(max_x).max(i64::from(area.x)) as i32;
+        y = i64::from(y).min(max_y).max(i64::from(area.y)) as i32;
+        TileRect::new(x, y, w, h)
     }
 
     pub fn is_fullscreen(&self, surface: SurfaceKey) -> bool {
@@ -1132,7 +1230,6 @@ impl Wm {
         let qconsole = self.is_qconsole_special(workspace);
         let work = self.workspace_work_area(workspace, area);
         let gaps_in = if qconsole { 0 } else { config.gaps_in };
-        let b = self.workspace_border_size(workspace);
         let mut tiled_rects: BTreeMap<SurfaceKey, TileRect> = BTreeMap::new();
         if !work.is_empty() {
             if let Some(tree) = self.workspaces.get(workspace).and_then(|w| w.tree.as_ref()) {
@@ -1146,7 +1243,8 @@ impl Wm {
                 );
                 for (key, node) in boxes {
                     let visual = tiled_gaps_box(node, work, gaps_in);
-                    tiled_rects.insert(key, inset_rect(visual, b, b, b, b));
+                    let bw = self.window_border_size(key);
+                    tiled_rects.insert(key, inset_rect(visual, bw, bw, bw, bw));
                 }
             }
         }
@@ -1161,9 +1259,10 @@ impl Wm {
             } else if meta.fullscreen == FullscreenMode::Maximized {
                 work
             } else if meta.floating {
-                let rect = inset_rect(floating_rect(area, floating_index), b, b, b, b);
+                let outer = Self::managed_floating_rect(meta, area, floating_index);
+                let wb = self.window_border_size(*key);
                 floating_index += 1;
-                rect
+                inset_rect(outer, wb, wb, wb, wb)
             } else {
                 tiled_rects.get(key).copied().unwrap_or_default()
             };
@@ -1577,13 +1676,9 @@ impl Wm {
                 return false;
             }
         }
-        self.windows.iter().all(|(key, meta)| {
-            other.windows.get(key).is_some_and(|other_meta| {
-                other_meta.workspace == meta.workspace
-                    && other_meta.floating == meta.floating
-                    && other_meta.fullscreen == meta.fullscreen
-            })
-        })
+        self.windows
+            .iter()
+            .all(|(key, meta)| other.windows.get(key) == Some(meta))
     }
 
     fn ensure_workspace_focus(&mut self, workspace: usize, output: TileRect, area: TileRect) {
@@ -1611,14 +1706,7 @@ impl Wm {
         ws.insert_tiled(surface, previous_focus, work);
         ws.order.push(surface);
         ws.focused = Some(surface);
-        self.windows.insert(
-            surface,
-            WindowMeta {
-                workspace,
-                floating: false,
-                fullscreen: FullscreenMode::None,
-            },
-        );
+        self.windows.insert(surface, WindowMeta::plain(workspace));
         self.note_layout_intent();
         let takeover = if self.take_over_fullscreen_for_map(surface, workspace, output, area) {
             Some(true)
@@ -1627,6 +1715,77 @@ impl Wm {
         };
         if takeover.is_none() {
             self.enforce_focus_visibility(output, area);
+        }
+        true
+    }
+
+    /// Track a newly mapped toplevel with a validated pre-map placement policy.
+    /// Tags/geometry/border/focus/mode live in authority WM state so they are
+    /// preserved across worker replacement; explicit floating rectangles are
+    /// clamped to the current usable area.
+    pub fn map_window_with_policy_in(
+        &mut self,
+        surface: SurfaceKey,
+        output: TileRect,
+        area: TileRect,
+        policy: &WindowPolicy,
+    ) -> bool {
+        if self.windows.contains_key(&surface) || self.is_full() {
+            return false;
+        }
+        let workspace = self.effective_workspace();
+        let previous_focus = self.focused_in(workspace);
+        let work = self.workspace_work_area(workspace, area);
+        let Some(ws) = self.workspaces.get_mut(workspace) else {
+            return false;
+        };
+        if !policy.floating {
+            ws.insert_tiled(surface, previous_focus, work);
+        }
+        ws.order.push(surface);
+        if !(policy.no_initial_focus && previous_focus.is_some()) {
+            ws.focused = Some(surface);
+        }
+        let tags = policy.tags.clone();
+        self.windows.insert(
+            surface,
+            WindowMeta {
+                workspace,
+                floating: policy.floating,
+                fullscreen: FullscreenMode::None,
+                tags,
+                float_size: policy.size,
+                float_move: policy.move_to,
+                float_center: policy.center,
+                border_size: policy.border_size,
+            },
+        );
+        self.note_layout_intent();
+        self.invalidate_layout_cache();
+        if policy.fullscreen != FullscreenMode::None {
+            for key in self.workspace_windows(workspace).to_vec() {
+                if key != surface {
+                    if let Some(meta) = self.windows.get_mut(&key) {
+                        meta.fullscreen = FullscreenMode::None;
+                    }
+                }
+            }
+            if let Some(meta) = self.windows.get_mut(&surface) {
+                meta.fullscreen = policy.fullscreen;
+            }
+            self.invalidate_layout_cache();
+        } else {
+            let takeover = if self.take_over_fullscreen_for_map(surface, workspace, output, area) {
+                Some(true)
+            } else {
+                self.take_over_focus_in(surface, workspace, output, area)
+            };
+            if takeover.is_none() {
+                self.enforce_focus_visibility(output, area);
+            }
+        }
+        if self.enforce_focus_visibility(output, area) {
+            self.invalidate_layout_cache();
         }
         true
     }
@@ -1840,7 +1999,7 @@ impl Wm {
             return false;
         }
         let (Some(a_meta), Some(b_meta)) =
-            (self.windows.get(&a).copied(), self.windows.get(&b).copied())
+            (self.windows.get(&a).cloned(), self.windows.get(&b).cloned())
         else {
             return false;
         };
@@ -2026,7 +2185,7 @@ impl Wm {
     }
 
     fn focus_window_in(&mut self, surface: SurfaceKey, output: TileRect, area: TileRect) -> bool {
-        let Some(meta) = self.windows.get(&surface).copied() else {
+        let Some(meta) = self.windows.get(&surface).cloned() else {
             return false;
         };
         let workspace = meta.workspace;
@@ -2081,7 +2240,7 @@ impl Wm {
         let Some(surface) = self.resolve_target(window) else {
             return false;
         };
-        let Some(meta) = self.windows.get(&surface).copied() else {
+        let Some(meta) = self.windows.get(&surface).cloned() else {
             return false;
         };
         let workspace = meta.workspace;
@@ -2101,6 +2260,7 @@ impl Wm {
             meta.floating = now_floating;
         }
         self.note_layout_intent();
+        self.invalidate_layout_cache();
         true
     }
 
@@ -2111,7 +2271,7 @@ impl Wm {
         let Some(surface) = self.focused() else {
             return false;
         };
-        let Some(meta) = self.windows.get(&surface).copied() else {
+        let Some(meta) = self.windows.get(&surface).cloned() else {
             return false;
         };
         if meta.floating || meta.fullscreen != FullscreenMode::None {
@@ -2160,7 +2320,7 @@ impl Wm {
         {
             return false;
         }
-        let Some(meta) = self.windows.get(&surface).copied() else {
+        let Some(meta) = self.windows.get(&surface).cloned() else {
             return false;
         };
         if meta.floating || meta.fullscreen != FullscreenMode::None {
@@ -2288,7 +2448,7 @@ impl Wm {
         output: TileRect,
         area: TileRect,
     ) -> bool {
-        let Some(meta) = self.windows.get(&surface).copied() else {
+        let Some(meta) = self.windows.get(&surface).cloned() else {
             return false;
         };
         let source = meta.workspace;

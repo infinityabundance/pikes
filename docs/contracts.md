@@ -6114,9 +6114,13 @@ no nested/physical session evidence.
   for new socket readiness; incomplete lines wait normally for more data. No
   busy spin (zero-timeout only while a complete buffered line exists), no
   blocking, and other events are dispatched between batches. Protocol:
-  `hello 4` → `ok hello` (v3 rejected; D195 protocol v4 adds the bounded
+  `hello 4` → `ok hello` (v3 rejected; protocol v4 includes D195 bounded
   closed `action universal_paste <alias>` install record and optional
-  `action=0|1` ack field, §96); `install <token> <count>` then `<count>`
+  `action=0|1` ack field, §96, and D196 optional staged `cfg window.rules <n>`
+  (0..512, parsed outside the ≤16 WmConfig `cfg` entries and never mutating
+  `WmConfig`) plus closed bounded `policy?`/`policy` pre-map lines, §97; an
+  adapter that omits `cfg window.rules` keeps v4 compatibility and maps
+  default without policy queries); `install <token> <count>` then `<count>`
   `rec <mods> <keycode> native <token>|alias <alias>` lines plus optional
   `cfg <key> <value>` lines (≤16; closed keys `general.layout` only
   `dwindle`, `general.gaps_in`/`general.gaps_out` ≤100,
@@ -11976,3 +11980,116 @@ accelerated paths.
   any other action name, pinned script `--universal` stops delivering exact
   GTK/foot/IPC bytes or leaks locked keys, worker SIGKILL loses the mapping,
   or any deferred item is claimed without tests.
+
+## 97. Authority-owned window tags and bounded pre-map placement policy (D196)
+
+- **Closed shim rule allowlist.** `src/compat_adapter/hl_shim.lua` emits one
+  16-field tab record per `hl.window_rule`/`o.window` rule:
+  `rule\tclass\ttitle\tinitial_title\ttag\t<tagprop>\tfloat\tcenter\tsize\tmove\tfullscreen\tmaximize\tborder\tno_initial_focus\ttile\tunsupported`.
+  Match keys are closed to `class`, `title`, `initial_title`, `tag`; any other
+  match key increments `window_rule_unsupported` +
+  `window_rule_unsupported_match_<key>` and drops the rule. Properties are
+  closed to `tag` (single `+name` or `-name`), `float`, `center`, literal
+  `size={w,h}`, literal `move={x,y}`, `fullscreen`, `maximize`,
+  `border_size=0..20`, `no_initial_focus` and `tile=true`. String expressions
+  in size/move are counted `size_expression`/`move_expression`; every other
+  property is counted by closed reason (`pin`, `idle_inhibit`, `opacity`,
+  `rounding`, `no_shadow`, `no_anim`, `keep_aspect_ratio`, `no_screen_share`,
+  `no_focus`, ...) and never approximated. Limits: `MAX_WINDOW_RULES=512`,
+  `MAX_RULE_FIELD_BYTES=1024`, tags <=8/32/120 bytes, size 1..4096, move
+  +-16384, border 0..20, unsupported <=4096; malformed/control/out-of-range
+  fields fail closed. Load log lines: `event lua_loaded ... rules=N
+  rules_rejected=N` and `event rule_unsupported total=N reasons=...`.
+- **Ordered adapter evaluation.** `src/compat_adapter/policy.rs` compiles
+  rules through the existing closed whole-string `rule_match.rs` matcher and
+  evaluates synchronously against the first-commit class/title (no generic
+  regex engine or expression evaluation in the authority). Rules apply in load
+  order: tags accumulate (`+name` adds/dedups, `-name` removes; stored with
+  trailing `*`), `match.tag` matches tags accumulated by earlier matching
+  rules, `tile=true` forces tiled, and each other property (float, center,
+  size, move, fullscreen/maximize mode, border_size, no_initial_focus) is
+  last-matching-rule-wins; unsupported counts from matching rules sum. Invalid
+  tag specs/matcher failures reject the rule and count `rules_rejected`.
+- **Private adapter policy wire (v4 extension).** The existing bounded
+  adapter socket keeps handshake v4 (`hello 4`); an adapter without the new
+  optional `cfg window.rules <n>` capability never receives policy queries and
+  maps default immediately. D196 adds closed bounded lines:
+  `policy? <token> <generation> <workspace> <class-hex> <title-hex>`
+  (authority -> adapter) and `policy <token> <generation> <tags-hex> <float>
+  <center> <size> <move> <mode> <border> <focus> <unsupported>` (adapter ->
+  authority, exactly 12 whitespace fields). Tokens/generations are nonzero
+  u64 decimal <=20 digits; workspace 1..32; class/title are UTF-8 hex without
+  control chars and <=64/<=128 bytes (`-` empty); tags are comma-joined hex
+  with <=8 valid tags and <=120 bytes; size `WxH` 1..4096, move `XxY`
+  +-16384, mode 0/1/2, border 0..20 or `-`, focus 0/1, unsupported <=4096.
+  `cfg window.rules <n>` (0..512) is accepted only inside a staged install,
+  rejected as `invalid_config` otherwise, and never mutates `WmConfig`.
+  Adapter logs `event policy token=... gen=... tags=... unsupported=...` and
+  `event policy_request_rejected`/`policy_result_rejected`/
+  `policy_result_write_failed`; authority counts `adapter_rules`,
+  `adapter_policy_requests/ok/coalesced/malformed/stale/unsupported/
+  replies_dropped`, `adapter_policy_pending` and
+  `adapter_policy_fallback_<timeout|disconnected|malformed|stale|reload|full|
+  locked|client|queue_full>`.
+- **Pending-map contract and fallback.** A new toplevel's first commit is
+  staged as one bounded `PendingMap` (surface key, connection, layer/snapshot,
+  frame callbacks, token, bindings generation, 200 ms deadline, hierarchy
+  flag) only when WM is enabled, unlocked, no lock active and the adapter has
+  active rules (`connection && rule_count > 0`); it is not mapped, presented or
+  configured until a validated reply or cancellation. Max 4 pending maps; a
+  same-key commit coalesces (completes old callbacks/releases old snapshot,
+  counts `coalesced`); capacity/queue/encode failure maps default immediately
+  (`Full`/`QueueFull`). No adapter/rules/locked maps default tiled+focused
+  immediately. A reply applies only if token matches a pending map, generation
+  matches both pending and live adapter generation, the session is unlocked
+  with no lock active and the adapter connection is active; otherwise
+  `Stale` fallback maps default. Malformed lines (`Malformed`), 200 ms deadline
+  expiry (`Timeout`, integrated in `next_timeout`/`process_timers`), lock
+  engagement (`Locked`, cancels without mapping, completes callbacks/releases
+  snapshots, exact lock frame preserved), client unmap/destroy/remove (`Client`,
+  snapshot released), accepted adapter install/reload (`Reload`) and adapter
+  disconnect (`Disconnected`) cancel/fall back deterministically. The event
+  loop never blocks on adapter delays; input/lock/responses/frame callbacks
+  remain responsive.
+- **Atomic policy application and authority state.** On accepted reply the
+  authority maps inside a WM candidate transaction via
+  `Wm::map_window_with_policy_in`: authority-owned tags,
+  floating/tiled placement, explicit floating rect (`size` clamped to usable
+  area; `move` relative to area origin then clamped inside; `center` centered
+  in area), border override (per-window inset and border ring; fullscreen
+  suppresses ring), `no_initial_focus` only when another focused window
+  exists, and initial `FullscreenMode` via the existing
+  `WmCommand::SetFullscreenMode` reducer (explicit fullscreen clears other
+  fullscreen windows on the workspace). `WindowMeta` stores tags/size/move/
+  center/border/mode so layout determinism, split weights, D188 focus/visible/
+  remembered truth, D190 special overlay, capture policy, foreign-toplevel/dock
+  identity, lock isolation and worker-SIGKILL recovery are preserved. Layout
+  equality compares the full metadata; float toggle invalidates layout cache.
+- **State/status/JSON contract.** `omarchy-state` emits optional
+  `window_tags=<conn>:<surf>,tag...` immediately after `window_meta` only when
+  tags are non-empty; the strict 4-field `window_meta` parser is unchanged.
+  Adapter state parses optional `window_tags` strictly (must follow matching
+  `window_meta`, <=8 tags/<=120 bytes, valid charset, dedup) and uses authority
+  tags (no adapter-side duplicate derivation). Hyprland `j/clients` and
+  `j/activewindow` JSON include a truthful `tags` array from authority state
+  and `pinned:false` (pin unsupported). `status` exposes `adapter_rules`,
+  `adapter_policy_pending` and the policy counters/fallbacks above.
+- **Evidence / non-claims.** `test-1798573611` 639/0/50;
+  `working-day-court-1798573302`/`-1798573711` PASS **22/4/6/0 across 32
+  scenarios** with real GTK3/foot geometry+tag+border pixel oracles, real
+  pinned config + closed test rules (`rules=81`, `rule_unsupported total=56`),
+  worker-SIGKILL preservation and honest SKIP for expressions/pin/idle/opacity/
+  titlebar fields; `lua-adapter-court-1798573481` PASS (`adapter_rules=74`,
+  pinned 213/67/95/51 skipped 39); `usability-court-1798573598`/
+  `-1798573701`, `omarchy-court-1798573494` 9/0, `lock-court-1798573583` 4/0,
+  `wm-court-1798573587` 2/0, `capture-court-1798573596` 1/0; budget/footprint
+  PASS with documented measured revisions. Explicit SKIPs: monitor-relative
+  expressions, pin, idle_inhibit, no_screen_share/no_focus, opacity/rounding/
+  no_shadow/no_anim/keep_aspect_ratio, xwayland/content/float/fullscreen/pin
+  match keys, dynamic workspace modes, `get_windows({tag})`, plugin/titlebar
+  fields, distinct initial-title tracking; no diagnose schema change
+  (`field_count=76`). Reverse if any unsupported rule is approximated, any
+  bound/token/generation/session/lock validation is bypassed, the event loop
+  blocks on the adapter, pending maps map before validation/lock cancellation,
+  callbacks/snapshots leak on cancel, authority tags/geometry do not survive
+  worker SIGKILL, or JSON/state reporting is not truthful.

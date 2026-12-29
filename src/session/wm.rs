@@ -4,7 +4,7 @@
 
 use super::*;
 use crate::core::input::LayerPopupInputSurface;
-use crate::core::wm::CommandOutcome;
+use crate::core::wm::{CommandOutcome, WindowPolicy};
 
 impl SessionState {
     pub(super) fn output_width(&self) -> u32 {
@@ -71,7 +71,7 @@ impl SessionState {
         layer.tile_width = tile.width;
         layer.tile_height = tile.height;
         let cfg = wm.config();
-        let border_size = wm.workspace_border_size(wm.workspace_of(key)?);
+        let border_size = wm.window_border_size(key);
         layer.border = if wm.is_fullscreen(key) || border_size == 0 {
             BorderStyle::default()
         } else {
@@ -699,7 +699,7 @@ impl SessionState {
         &mut self,
         key: SurfaceKey,
         connection: ConnectionId,
-        mut layer: Layer,
+        layer: Layer,
         callbacks: Vec<wl_callback::WlCallback>,
     ) {
         if self.pending_target.is_some() {
@@ -716,11 +716,203 @@ impl SessionState {
             return;
         }
         let was_new = !self.wm.contains(key);
+        if let Some(index) = self
+            .pending_maps
+            .iter()
+            .position(|pending| pending.key == key)
+        {
+            let (token, generation, deadline) = {
+                let pending = &self.pending_maps[index];
+                (pending.token, pending.generation, pending.deadline)
+            };
+            let old = std::mem::replace(
+                &mut self.pending_maps[index],
+                PendingMap {
+                    key,
+                    connection,
+                    layer,
+                    callbacks,
+                    token,
+                    generation,
+                    deadline,
+                    hierarchy: false,
+                },
+            );
+            self.complete_callbacks_now(old.callbacks);
+            self.release_snapshot(old.layer.snapshot);
+            self.adapter.note_policy_coalesced();
+            self.bump_state_generation();
+            return;
+        }
+        if was_new
+            && self.config.wm_enabled
+            && self.lock_phase == SessionLockPhase::Unlocked
+            && !self.core.lock_active()
+            && self.adapter.rules_active()
+        {
+            if self.pending_maps.len() >= MAX_PENDING_MAPS {
+                self.adapter
+                    .note_policy_fallback(adapter_ipc::PolicyFallback::Full);
+            } else {
+                let token = self.next_policy_token.max(1);
+                self.next_policy_token = token.saturating_add(1).max(1);
+                let generation = self.adapter.bindings_generation();
+                let workspace = (self.wm.effective_workspace() + 1) as u32;
+                let (class, title) = {
+                    let (class, title) = self.window_labels(key);
+                    (class.to_string(), title.to_string())
+                };
+                if self
+                    .adapter
+                    .queue_policy_request(token, generation, workspace, &class, &title)
+                {
+                    self.pending_maps.push(PendingMap {
+                        key,
+                        connection,
+                        layer,
+                        callbacks,
+                        token,
+                        generation,
+                        deadline: Instant::now()
+                            + Duration::from_millis(adapter_ipc::POLICY_DEADLINE_MS),
+                        hierarchy: false,
+                    });
+                    self.adapter.note_policy_request();
+                    self.bump_state_generation();
+                    return;
+                }
+                self.adapter
+                    .note_policy_fallback(adapter_ipc::PolicyFallback::QueueFull);
+            }
+        }
+        self.wm_apply_commit_with_policy(key, connection, layer, callbacks, None);
+    }
+
+    /// Stage one single-toplevel hierarchy first-commit map under the same
+    /// bounded policy query. Returns callbacks on the non-staged path so the
+    /// caller can continue the normal hierarchy transaction unchanged.
+    pub(super) fn wm_try_stage_hierarchy_policy(
+        &mut self,
+        key: SurfaceKey,
+        connection: ConnectionId,
+        layer: Layer,
+        callbacks: Vec<wl_callback::WlCallback>,
+        geometry_changed: bool,
+    ) -> Result<(), Vec<wl_callback::WlCallback>> {
+        if let Some(index) = self
+            .pending_maps
+            .iter()
+            .position(|pending| pending.key == key)
+        {
+            let (token, generation, deadline) = {
+                let pending = &self.pending_maps[index];
+                (pending.token, pending.generation, pending.deadline)
+            };
+            let old = std::mem::replace(
+                &mut self.pending_maps[index],
+                PendingMap {
+                    key,
+                    connection,
+                    layer,
+                    callbacks,
+                    token,
+                    generation,
+                    deadline,
+                    hierarchy: true,
+                },
+            );
+            self.complete_callbacks_now(old.callbacks);
+            self.release_snapshot(old.layer.snapshot);
+            self.adapter.note_policy_coalesced();
+            self.bump_state_generation();
+            if geometry_changed {
+                self.bump_layout_generation();
+            }
+            return Ok(());
+        }
+        if !(self.config.wm_enabled
+            && self.lock_phase == SessionLockPhase::Unlocked
+            && !self.core.lock_active()
+            && self.adapter.rules_active())
+        {
+            return Err(callbacks);
+        }
+        if self.pending_maps.len() >= MAX_PENDING_MAPS {
+            self.adapter
+                .note_policy_fallback(adapter_ipc::PolicyFallback::Full);
+            return Err(callbacks);
+        }
+        let token = self.next_policy_token.max(1);
+        self.next_policy_token = token.saturating_add(1).max(1);
+        let generation = self.adapter.bindings_generation();
+        let workspace = (self.wm.effective_workspace() + 1) as u32;
+        let (class, title) = {
+            let (class, title) = self.window_labels(key);
+            (class.to_string(), title.to_string())
+        };
+        if !self
+            .adapter
+            .queue_policy_request(token, generation, workspace, &class, &title)
+        {
+            self.adapter
+                .note_policy_fallback(adapter_ipc::PolicyFallback::QueueFull);
+            return Err(callbacks);
+        }
+        self.pending_maps.push(PendingMap {
+            key,
+            connection,
+            layer,
+            callbacks,
+            token,
+            generation,
+            deadline: Instant::now() + Duration::from_millis(adapter_ipc::POLICY_DEADLINE_MS),
+            hierarchy: true,
+        });
+        self.adapter.note_policy_request();
+        self.bump_state_generation();
+        if geometry_changed {
+            self.bump_layout_generation();
+        }
+        Ok(())
+    }
+
+    fn wm_finish_pending_map(&mut self, pending: PendingMap, policy: Option<&WindowPolicy>) {
+        let hierarchy = pending.hierarchy;
+        self.wm_apply_commit_with_policy(
+            pending.key,
+            pending.connection,
+            pending.layer,
+            pending.callbacks,
+            policy,
+        );
+        if hierarchy {
+            self.sync_layer_input();
+            self.sync_hierarchy_pointer_input();
+            self.send_deferred_popup_configures();
+            self.reconstrain_reactive_popups();
+        }
+    }
+
+    /// Commit one already-authorized new/updated toplevel layer using the
+    /// optional validated pre-map placement policy.
+    fn wm_apply_commit_with_policy(
+        &mut self,
+        key: SurfaceKey,
+        connection: ConnectionId,
+        mut layer: Layer,
+        callbacks: Vec<wl_callback::WlCallback>,
+        policy: Option<&WindowPolicy>,
+    ) {
+        let was_new = !self.wm.contains(key);
         let output = self.wm_output_rect();
         let area = self.usable_area_for(&self.layer_stack);
         let mut candidate = was_new.then(|| self.wm.clone());
         if let Some(candidate) = candidate.as_mut() {
-            if !candidate.map_window_in(key, output, area) {
+            let mapped = match policy {
+                Some(policy) => candidate.map_window_with_policy_in(key, output, area, policy),
+                None => candidate.map_window_in(key, output, area),
+            };
+            if !mapped {
                 self.rejected_commits = self.rejected_commits.saturating_add(1);
                 self.record_journal(JournalEvent::CommitRejected {
                     reason: state_error_code(&StateError::LayerLimit),
@@ -731,6 +923,18 @@ impl SessionState {
                 return;
             }
             self.wm_apply_pending_mode(key, candidate, output, area);
+            if let Some(policy) = policy {
+                if policy.fullscreen != FullscreenMode::None {
+                    let _ = candidate.apply_command_in(
+                        WmCommand::SetFullscreenMode {
+                            window: Some(key),
+                            mode: policy.fullscreen,
+                        },
+                        output,
+                        area,
+                    );
+                }
+            }
         }
         let wm_ref = candidate.as_ref().unwrap_or(&self.wm);
         let tile = wm_ref.rect_for(key, output, area);
@@ -809,6 +1013,105 @@ impl SessionState {
                 self.release_snapshot(layer.snapshot);
             }
         }
+    }
+
+    pub(super) fn apply_policy_reply(&mut self, reply: adapter_ipc::PolicyReply) {
+        let Some(index) = self
+            .pending_maps
+            .iter()
+            .position(|pending| pending.token == reply.token)
+        else {
+            self.adapter.note_policy_stale();
+            return;
+        };
+        let generation_matches = reply.generation == self.pending_maps[index].generation
+            && reply.generation == self.adapter.bindings_generation();
+        let unlocked = self.lock_phase == SessionLockPhase::Unlocked && !self.core.lock_active();
+        if !generation_matches || !unlocked || !self.adapter.connection_active() {
+            self.adapter.note_policy_stale();
+            let pending = self.pending_maps.remove(index);
+            self.adapter
+                .note_policy_fallback(adapter_ipc::PolicyFallback::Stale);
+            self.wm_finish_pending_map(pending, None);
+            return;
+        }
+        let pending = self.pending_maps.remove(index);
+        self.adapter.note_policy_ok();
+        self.adapter.note_policy_unsupported(reply.unsupported);
+        self.bump_state_generation();
+        self.wm_finish_pending_map(pending, Some(&reply.policy));
+    }
+
+    pub(super) fn fallback_pending_policy_token(
+        &mut self,
+        token: u64,
+        fallback: adapter_ipc::PolicyFallback,
+    ) {
+        if let Some(index) = self
+            .pending_maps
+            .iter()
+            .position(|pending| pending.token == token)
+        {
+            let pending = self.pending_maps.remove(index);
+            self.adapter.note_policy_fallback(fallback);
+            self.wm_finish_pending_map(pending, None);
+        }
+    }
+
+    pub(super) fn fallback_all_pending_maps(&mut self, fallback: adapter_ipc::PolicyFallback) {
+        if self.pending_maps.is_empty() {
+            return;
+        }
+        let pending = std::mem::take(&mut self.pending_maps);
+        for pending in pending {
+            self.adapter.note_policy_fallback(fallback);
+            self.wm_finish_pending_map(pending, None);
+        }
+    }
+
+    pub(super) fn expire_pending_maps(&mut self, now: Instant) {
+        while let Some(index) = self
+            .pending_maps
+            .iter()
+            .position(|pending| now >= pending.deadline)
+        {
+            let pending = self.pending_maps.remove(index);
+            self.adapter
+                .note_policy_fallback(adapter_ipc::PolicyFallback::Timeout);
+            self.wm_finish_pending_map(pending, None);
+        }
+    }
+
+    pub(super) fn cancel_pending_maps_for_lock(&mut self) {
+        if self.pending_maps.is_empty() {
+            return;
+        }
+        let pending = std::mem::take(&mut self.pending_maps);
+        for pending in pending {
+            self.adapter
+                .note_policy_fallback(adapter_ipc::PolicyFallback::Locked);
+            if !pending.callbacks.is_empty() {
+                self.complete_callbacks_now(pending.callbacks);
+            }
+            self.release_snapshot(pending.layer.snapshot);
+        }
+    }
+
+    pub(super) fn cancel_pending_map_for_key(&mut self, key: SurfaceKey) {
+        let Some(index) = self
+            .pending_maps
+            .iter()
+            .position(|pending| pending.key == key)
+        else {
+            return;
+        };
+        let pending = self.pending_maps.remove(index);
+        self.adapter
+            .note_policy_fallback(adapter_ipc::PolicyFallback::Client);
+        if !pending.callbacks.is_empty() {
+            self.complete_callbacks_now(pending.callbacks);
+        }
+        self.release_snapshot(pending.layer.snapshot);
     }
 
     fn wm_pending_mode(&self, key: SurfaceKey) -> FullscreenMode {

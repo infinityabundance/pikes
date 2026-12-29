@@ -762,6 +762,7 @@ fn external_real_lua_adapter_and_native_bindings_vertical_slice() {
     assert_eq!(initial["bindings_globals"], "51");
     assert_eq!(initial["adapter_installs_ok"], "1");
     assert_eq!(initial["adapter_installs_rejected"], "0");
+    assert_eq!(initial["adapter_rules"], "74");
     assert_eq!(initial["bindings_rejected"], "0");
     assert_eq!(initial["adapter_action_installed"], "1");
     assert_eq!(initial["wm_layout_policy"], "dwindle");

@@ -3241,3 +3241,67 @@ D56/D58/D59/D61/D62/D63/D64/D65/D66/D67/D68/D73/D82/D83/D84/D85/D86/D87/D88/D89/
   `budget_verdict=yes` (peak 86,663,168 B, oom_kill=0). See
   `docs/decisions.md` D195, `docs/evidence.md` D195 and `docs/contracts.md`
   §96.
+
+## D196 measured addition — authority window tags and bounded pre-map placement policy
+
+- **Measured delta (D195 baseline -> D196; `budget-1798573380` pre-revision
+  measured 44,817 authority / 6,430 adapter, `budget-1798573445` PASS,
+  `footprint-1798573479` `budget_verdict=yes`, `doctor-1798573155` PASS,
+  `fmt-fix-1798573335`/`fmt-1798573338`/`clippy-1798573376` PASS,
+  `test-1798573611` 639/0/50):** authority production **43,951 -> 44,817 /
+  45,700 SLOC** (+866; 49 files; `src/session/mod.rs` raw **6,748/6,830**;
+  `core/control.rs` 3,265/3,400, `control_presentation.rs` 493/500,
+  `session/control_plane.rs` 1,918/2,050, `control_cli.rs` 1,111/1,300, top
+  module 5,429/6,000); adapter Rust **5,834 -> 6,430 / 6,560 SLOC** (+596;
+  `protocol.rs` 1,744, `pikes-compat-lua.rs` 1,434, `hypr_ipc.rs` 1,062,
+  `pikes-compat-hypr.rs` 812, `state.rs` 531, `rule_match.rs` 356,
+  `hyprctl.rs` 303, `policy.rs` 154, `ctl.rs` 34); Lua shim **1,144 -> 1,237 /
+  1,270 lines** (+93, single file); renderer **1,979/1,980**, nested presenter
+  **1,268/1,300**, client presentation **3,164/3,300** unchanged; deployment
+  **56,196 -> 57,658 / 58,900 SLOC** (+1,462 = 44,817 authority + 1,979
+  renderer + 1,268 nested + 6,430 adapter + 3,164 client). Authority
+  unstripped **36,981,344 / 37,300,000 B** (+276,744 B) and stripped
+  **4,328,560 / 4,420,000 B** (+44,808 B); deployment stripped **5,684,888 /
+  5,700,000 B** (+87,072 B, 15,112 B headroom, unchanged ceiling); Lua adapter
+  unstripped **3,347,664 / 3,420,000 B** (+219,080 B) and stripped **810,168 /
+  1,048,576 B** (+36,264 B); Hyprland adapter unstripped **2,031,936 /
+  2,050,000 B** (+29,256 B) and stripped **546,160 / 550,000 B** (+6,000 B)
+  unchanged ceiling. Deliberate measured ceiling revisions in `lab/budgets.env`
+  with rationale: `SOURCE_TOTAL_SLOC_BUDGET` **44,200 -> 45,700** (883 SLOC /
+  ~2.0% headroom), `ADAPTER_RUST_SLOC_BUDGET` **5,950 -> 6,560** (130 SLOC /
+  ~2.0%), `ADAPTER_LUA_SHIM_LINES_BUDGET` **1,160 -> 1,270** (33 lines /
+  ~2.6%), `DEPLOYMENT_SLOC_BUDGET` **56,300 -> 58,900** (1,242 SLOC /
+  ~2.1%), `BINARY_STRIPPED_BYTES_BUDGET` **4,300,000 -> 4,420,000** (91,440
+  B / ~2.1%), `ADAPTER_BINARY_UNSTRIPPED_BYTES_BUDGET` **3,250,000 ->
+  3,420,000** (72,336 B / ~2.2%). No code was excluded, moved or minified and
+  the Lua shim remains one file. Deps 64 normal/70 all/125 lock; ready RSS
+  4,956/6,144 KiB (budget) and baseline 4,952/6,144 KiB (footprint); idle CPU
+  0 ns / 0 ctx; `memory.swap.max=0`, `oom_kill=0`; diagnose schema unchanged
+  (`field_count=76`, prod diagnose bytes 1815).
+- **Rationale and bounds.** D196 adds closed typed rule-property parsing and
+  policy request/result encoding/validation on both sides of the adapter
+  socket, ordered adapter evaluation with the existing bounded rule matcher,
+  authority-owned tags/explicit floating geometry/border/mode state, bounded
+  pending-map staging with deadline/cancel/fallback and truthful Hyprland JSON
+  tags. No new crate, dependency, renderer/scene semantics, generic regex/
+  expression engine, arbitrary command/eval, pin/idle/opacity semantics or
+  diagnose schema field was added.
+- **Fresh validation:** `doctor-1798573155` PASS
+  (`memory.max=17179869184`, swap 0); `fmt-fix-1798573335`/
+  `fmt-1798573338`/`clippy-1798573376` PASS; focused `shell-1798573326` PASS
+  (compat_lua_adapter 38/0, hypr_ipc_adapter 6/0, omarchy_commands 4/0);
+  `lua-adapter-court-1798573481` PASS (213/67/95/51 skipped 39,
+  `adapter_rules=74`, peak 625,930,240 B); `usability-court-1798573598`/
+  `-1798573701` PASS (peaks 387,231,744 / 345,391,104 B);
+  `working-day-court-1798573302`/`-1798573711` PASS 22/4/6/0 across 32
+  scenarios (peaks 391,294,976 / 390,373,376 B); `omarchy-court-1798573494`
+  PASS 9/0 (peak 389,009,408 B); `lock-court-1798573583` 4/0 (peak
+  255,799,296 B); `wm-court-1798573587` 2/0 (peak 624,021,504 B);
+  `capture-court-1798573596` 1/0 (peak 265,998,336 B); full
+  `test-1798573611` 639/0/50 (peak 2,497,908,736 B, oom_kill=0);
+  `budget-1798573445` PASS (peak 951,533,568 B, oom_kill=0;
+  perf/interference/idle gates PASS, pre-existing informational
+  `split_cpu_budget_5pct=FAIL` unchanged); `footprint-1798573479`
+  `budget_verdict=yes` (peak 87,482,368 B, oom_kill=0). See
+  `docs/decisions.md` D196, `docs/evidence.md` D196 and `docs/contracts.md`
+  §97.

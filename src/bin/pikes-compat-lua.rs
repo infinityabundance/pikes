@@ -17,6 +17,8 @@
 
 #[path = "../compat_adapter/ctl.rs"]
 mod ctl;
+#[path = "../compat_adapter/policy.rs"]
+mod policy;
 #[path = "../compat_adapter/protocol.rs"]
 mod protocol;
 #[path = "../compat_adapter/rule_match.rs"]
@@ -39,10 +41,11 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use protocol::{
-    decode_callback_target, encode_install, parse_hello_response, parse_install_error,
-    parse_install_response, parse_runtime_action, parse_runtime_timer, parse_shim_output,
-    translate, AckOutcome, AliasBook, DispatchLookup, InstallResponse, RuntimeAction, ShimTimer,
-    Translation, WindowRule, HELLO_LINE, MAX_CONFIG_BYTES, MAX_SHIM_OUTPUT_BYTES, MAX_TIMERS,
+    decode_callback_target, encode_install_with_rules, encode_policy_result, parse_hello_response,
+    parse_install_error, parse_install_response, parse_policy_request, parse_runtime_action,
+    parse_runtime_timer, parse_shim_output, translate, AckOutcome, AliasBook, DispatchLookup,
+    InstallResponse, RuntimeAction, ShimTimer, Translation, HELLO_LINE, MAX_CONFIG_BYTES,
+    MAX_SHIM_OUTPUT_BYTES, MAX_TIMERS,
 };
 
 const HL_SHIM: &str = include_str!("../compat_adapter/hl_shim.lua");
@@ -61,7 +64,6 @@ const CALLBACK_TIMEOUT: Duration = Duration::from_millis(250);
 const STATE_CTL_TIMEOUT: Duration = Duration::from_millis(250);
 const MAX_STATE_LINE_BYTES: usize = 48 * 1024;
 const RUNTIME_CHANNEL_DEPTH: usize = 64;
-const MAX_STATE_TAGS: usize = 16;
 
 struct Options {
     runtime_dir: PathBuf,
@@ -328,52 +330,6 @@ fn process_nonce() -> u64 {
     (nanos ^ ((std::process::id() as u64) << 32) ^ 0x9e37_79b9_7f4a_7c15).max(1)
 }
 
-struct CompiledRule {
-    class: Option<rule_match::Matcher>,
-    title: Option<rule_match::Matcher>,
-    initial_title: Option<rule_match::Matcher>,
-    match_tag: String,
-    tag: String,
-}
-
-fn compile_rules(rules: &[WindowRule]) -> (Vec<CompiledRule>, usize) {
-    let mut out = Vec::with_capacity(rules.len());
-    let mut rejected = 0usize;
-    for rule in rules {
-        let compile = |text: &str| -> Result<Option<rule_match::Matcher>, &'static str> {
-            if text.is_empty() {
-                Ok(None)
-            } else {
-                rule_match::Matcher::compile(text).map(Some)
-            }
-        };
-        let Ok(class) = compile(&rule.match_class) else {
-            rejected += 1;
-            continue;
-        };
-        let Ok(title) = compile(&rule.match_title) else {
-            rejected += 1;
-            continue;
-        };
-        let Ok(initial_title) = compile(&rule.match_initial_title) else {
-            rejected += 1;
-            continue;
-        };
-        if !rule.tag.is_empty() && !(rule.tag.starts_with('+') || rule.tag.starts_with('-')) {
-            rejected += 1;
-            continue;
-        }
-        out.push(CompiledRule {
-            class,
-            title,
-            initial_title,
-            match_tag: rule.match_tag.clone(),
-            tag: rule.tag.clone(),
-        });
-    }
-    (out, rejected)
-}
-
 fn bounded_utf8(value: &str, max_bytes: usize) -> &str {
     if value.len() <= max_bytes {
         return value;
@@ -515,7 +471,7 @@ fn spawn_runtime_reader(stdout: std::process::ChildStdout, tx: SyncSender<Runtim
 struct PreparedInstall {
     translation: Translation,
     runtime: LuaRuntime,
-    rules: Vec<CompiledRule>,
+    rules: Vec<policy::CompiledRule>,
 }
 
 struct Adapter {
@@ -529,7 +485,7 @@ struct Adapter {
     children: Vec<Child>,
     lua_path: String,
     runtime: Option<LuaRuntime>,
-    rules: Vec<CompiledRule>,
+    rules: Vec<policy::CompiledRule>,
     next_key_token: u64,
     key_token_map: HashMap<u32, u64>,
 }
@@ -696,7 +652,7 @@ impl Adapter {
             kill_process_group(pid);
             let report = self.read_shim_report()?;
             let translation = translate(&report, alias_prefix)?;
-            let (rules, rejected) = compile_rules(&report.window_rules);
+            let (rules, rejected) = policy::compile_rules(&report.window_rules);
             self.log_lua_loaded(&report, mode, rules.len(), rejected);
             self.logger.log("event lua_runtime_unavailable");
             return Ok(PreparedInstall {
@@ -714,7 +670,7 @@ impl Adapter {
         }
         let report = self.read_shim_report()?;
         let translation = translate(&report, alias_prefix)?;
-        let (rules, rejected) = compile_rules(&report.window_rules);
+        let (rules, rejected) = policy::compile_rules(&report.window_rules);
         self.log_lua_loaded(&report, mode, rules.len(), rejected);
         let mut runtime = LuaRuntime {
             child,
@@ -762,46 +718,24 @@ impl Adapter {
                 "-"
             }
         ));
-    }
-
-    fn tags_for_window(&self, class: &str, title: &str) -> Vec<String> {
-        let mut tags: Vec<String> = Vec::new();
-        for rule in &self.rules {
-            if let Some(matcher) = &rule.class {
-                if !matcher.is_full_match(class).unwrap_or(false) {
-                    continue;
-                }
-            }
-            if let Some(matcher) = &rule.title {
-                if !matcher.is_full_match(title).unwrap_or(false) {
-                    continue;
-                }
-            }
-            if let Some(matcher) = &rule.initial_title {
-                if !matcher.is_full_match(title).unwrap_or(false) {
-                    continue;
-                }
-            }
-            if !rule.match_tag.is_empty()
-                && !tags.iter().any(|tag| {
-                    tag == &rule.match_tag || tag.trim_end_matches('*') == rule.match_tag
-                })
-            {
-                continue;
-            }
-            if let Some(name) = rule.tag.strip_prefix('+') {
-                if !name.is_empty()
-                    && name.len() <= 64
-                    && tags.len() < MAX_STATE_TAGS
-                    && !tags.iter().any(|tag| tag.trim_end_matches('*') == name)
-                {
-                    tags.push(format!("{name}*"));
-                }
-            } else if let Some(name) = rule.tag.strip_prefix('-') {
-                tags.retain(|tag| tag.trim_end_matches('*') != name);
-            }
+        let unsupported = report
+            .counts
+            .get("window_rule_unsupported")
+            .copied()
+            .unwrap_or(0);
+        if unsupported > 0 {
+            let reasons = report
+                .counts
+                .iter()
+                .filter(|(key, _)| key.starts_with("window_rule_unsupported_"))
+                .map(|(key, count)| format!("{}:{count}", &key["window_rule_unsupported_".len()..]))
+                .collect::<Vec<_>>()
+                .join(",");
+            let bounded = bounded_utf8(&reasons, 320);
+            self.logger.log(&format!(
+                "event rule_unsupported total={unsupported} reasons={bounded}"
+            ));
         }
-        tags
     }
 
     fn build_state_line(&self) -> String {
@@ -816,7 +750,7 @@ impl Adapter {
         let mut active_id: Option<u64> = None;
         let mut total = 0usize;
         for window in &snapshot.windows {
-            let tags = self.tags_for_window(&window.app_id, &window.title);
+            let tags = &window.tags;
             let (wsid, wsname) = snapshot
                 .specials
                 .iter()
@@ -1094,6 +1028,38 @@ impl Adapter {
         }
     }
 
+    fn handle_policy_line(&mut self, line: &str) {
+        let request = match parse_policy_request(line) {
+            Ok(request) => request,
+            Err(_) => {
+                self.logger.log("event policy_request_rejected");
+                return;
+            }
+        };
+        let result = policy::evaluate(&self.rules, &request.class, &request.title);
+        let response = match encode_policy_result(request.token, request.generation, &result) {
+            Ok(response) => response,
+            Err(_) => {
+                self.logger.log("event policy_result_rejected");
+                return;
+            }
+        };
+        if let Err(e) = self.sock.write_all(format!("{response}\n").as_bytes()) {
+            self.logger.log(&format!(
+                "event policy_result_write_failed reason={}",
+                log_escape(&e)
+            ));
+            return;
+        }
+        self.logger.log(&format!(
+            "event policy token={} gen={} tags={} unsupported={}",
+            request.token,
+            request.generation,
+            result.tags.len(),
+            result.unsupported
+        ));
+    }
+
     fn handle_dispatch_line(&mut self, line: &str) {
         let mut parts = line.split_whitespace();
         let Some(command) = parts.next() else {
@@ -1322,7 +1288,7 @@ impl Adapter {
             &translation.aliases,
             translation.action.clone(),
         );
-        let request = encode_install(token, &translation);
+        let request = encode_install_with_rules(token, &translation, rules.len());
         if let Err(e) = self.sock.write_all(request.as_bytes()) {
             self.book.timeout(token);
             drop(runtime);
@@ -1341,6 +1307,10 @@ impl Adapter {
                 Some(line) => {
                     if line.starts_with("dispatch ") {
                         self.handle_dispatch_line(&line);
+                        continue;
+                    }
+                    if line.starts_with("policy?") {
+                        self.handle_policy_line(&line);
                         continue;
                     }
                     if line.starts_with("ok install ") || line.starts_with("err install ") {
@@ -1468,6 +1438,8 @@ impl Adapter {
                 Ok(Some(line)) => {
                     if line.starts_with("dispatch ") {
                         self.handle_dispatch_line(&line);
+                    } else if line.starts_with("policy?") {
+                        self.handle_policy_line(&line);
                     } else if line.starts_with("ok install ") || line.starts_with("err install ") {
                         let _ = self.apply_install_reply(&line, 0, true);
                     } else if !line.is_empty() {

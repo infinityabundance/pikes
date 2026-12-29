@@ -475,7 +475,8 @@ and D95 bounded subprocess completion status):
   and closed `send_key_state` actions (including the 7 formerly skipped
   `callback_lua` binds), but `hl.on` event callbacks remain recorded-only and
   never executed, and workspace modes/`get_windows({tag})`, runtime
-  `hl.config`, authority-owned window-rule/tag/pin effects and arbitrary Lua
+  `hl.config`, authority-owned window-rule/tag/pin effects (D196 later closes
+  the bounded rule placement/tag slice; expressions/pin remain deferred) and arbitrary Lua
   function closures beyond the bounded callback table remain deferred.
   General special/group/layout/monitor/shell dispatch constructors (D183
   implements only the bounded named special-workspace
@@ -1413,3 +1414,56 @@ values must be `verified:<outcome>[:<mechanism>]` in the differential gate.
   differential Hyprland/physical/full-certification claim. See
   `docs/decisions.md` D195, `docs/evidence.md` D195 and `docs/contracts.md`
   §96.
+- **D196 follow-up — authority-owned window tags and bounded pre-map
+  placement policy:** pinned Omarchy v4.6.3 rules load through
+  `default/hypr/helpers.lua:366-406` (`o.window` -> `hl.window_rule`) from
+  `default/hypr/apps/*.lua`, `windows.lua` and `qconsole.lua`; verified
+  `system.lua:2-4,26-28`, `terminals.lua:5-8`, `pip.lua:2-10`,
+  `games.lua:8-17`, `1password.lua:1`, `bitwarden.lua:1`, `localsend.lua:3-4`,
+  `captive-portal.lua:4-5`, `webcam-overlay.lua:3-14,18-22`, `browser.lua:4`,
+  `omarchy-shell.lua:27`, `moonlight.lua:1`, `retroarch.lua:1-4` and
+  `windows.lua:3-16`. The Lua shim emits only a closed 16-field rule record
+  (match keys `class`/`title`/`initial_title`/`tag`; properties `+/-tag`,
+  `float`, `center`, literal `size`/`move`, `fullscreen`, `maximize`,
+  `border_size=0..20`, `no_initial_focus`, `tile=true`), counts every
+  unsupported match/property by closed reason (base pinned: 74 rule records;
+  51 unsupported counted, including `match_xwayland:1`/`match_content:1` rule
+  drops and `move_expression:5`/`size_expression:3`), and never approximates
+  expressions. `policy.rs` evaluates ordered rules with the existing bounded
+  `rule_match.rs` whole-string matcher (tags accumulate, `tile=true` forces
+  tiled, per-property last match wins, matching unsupported counts sum). The
+  existing private adapter socket (protocol v4, optional `cfg window.rules`)
+  gains closed bounded `policy?`/`policy` lines; the authority stages at most 4
+  bounded pre-map `PendingMap`s (200 ms deadline, 4 pending, coalescing) only
+  when WM is unlocked and adapter rules are active, validates token/generation/
+  unlocked/connected, applies tags/floating rect (size clamped to usable area,
+  move clamped inside, center), per-window border override/ring and initial
+  fullscreen/maximized mode atomically, and falls back deterministically to
+  default tiled/focused on no adapter/rules, malformed/stale/timeout/disconnect/
+  reload/full/queue-full/client-cancel/lock. `omarchy-state` adds optional
+  `window_tags` (4-field `window_meta` unchanged); adapter state parses it
+  strictly and uses authority tags; Hyprland clients/activewindow JSON emits
+  truthful authority `tags` with `pinned:false`. Real evidence:
+  `working-day-court-1798573302`/`-1798573711` **22 PASS / 4 SKIP / 6 BLOCKED
+  / 0 FAIL across 32 scenarios** (`window_rule_policy` PASS: real GTK3
+  float+center+size `200x120`+border0 -> `60,60,200x120`, foot
+  move+size `20,30,180x100`, `tile=true` -> `12,12,296x216`, fullscreen
+  `0,0,320x240`, maximize `10,10,300x220`, exact configures/tags/pixels,
+  worker-SIGKILL preservation; `rules=81`, `rule_unsupported total=56`;
+  honest `window_rule_unsupported` SKIP line); default `test-1798573611`
+  639/0/50; `lua-adapter-court-1798573481` PASS (`adapter_rules=74`,
+  213/67/95/51 skipped 39); `usability-court-1798573598`/`-1798573701`,
+  `omarchy-court-1798573494` 9/0, `lock-court-1798573583` 4/0,
+  `wm-court-1798573587` 2/0, `capture-court-1798573596` 1/0;
+  `budget-1798573445` PASS and `footprint-1798573479` `budget_verdict=yes`
+  with documented measured revisions (authority 44,817/45,700; adapter Rust
+  6,430/6,560; Lua shim 1,237/1,270; deployment 57,658/58,900; stripped
+  authority 4,328,560/4,420,000 B; Lua adapter unstripped
+  3,347,664/3,420,000 B), all oom_kill=0. Non-claims: monitor-relative
+  expressions, pin, idle_inhibit, no_screen_share/no_focus, opacity/rounding/
+  no_shadow/no_anim/keep_aspect_ratio, xwayland/content/float/fullscreen/pin
+  matches, dynamic workspace modes, `get_windows({tag})`, plugin/titlebar
+  fields, distinct initial-title tracking; no diagnose schema change
+  (`field_count=76`) and no differential Hyprland/physical/full-certification
+  claim. See `docs/decisions.md` D196, `docs/evidence.md` D196 and
+  `docs/contracts.md` §97.

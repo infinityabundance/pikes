@@ -44,6 +44,15 @@ pub struct WindowEntry {
     pub title: String,
     pub floating: bool,
     pub fullscreen: bool,
+    pub tags: Vec<String>,
+}
+
+pub fn valid_window_tag(tag: &str) -> bool {
+    !tag.is_empty()
+        && tag.len() <= 32
+        && tag
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'*'))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -197,6 +206,7 @@ pub fn parse_state_response(response: &str) -> Result<Snapshot, String> {
     let mut usable_area: Option<(i32, i32, u32, u32)> = None;
     let mut windows: Vec<WindowEntry> = Vec::new();
     let mut pending_meta: Option<(String, usize)> = None;
+    let mut post_meta: Option<usize> = None;
     let mut windows_total: Option<u32> = None;
     let mut windows_emitted: Option<u32> = None;
     let mut truncated: Option<bool> = None;
@@ -232,6 +242,9 @@ pub fn parse_state_response(response: &str) -> Result<Snapshot, String> {
         }
         if key != "window_meta" && pending_meta.is_some() {
             return Err("window missing window_meta".to_string());
+        }
+        if key != "window_tags" {
+            post_meta = None;
         }
         match key {
             "v" => version = Some(parse_u32_digits(value, 16, "version")?),
@@ -381,6 +394,7 @@ pub fn parse_state_response(response: &str) -> Result<Snapshot, String> {
                     title,
                     floating: false,
                     fullscreen: false,
+                    tags: Vec::new(),
                 });
                 pending_meta = Some((fields[0].to_string(), windows.len() - 1));
             }
@@ -414,6 +428,31 @@ pub fn parse_state_response(response: &str) -> Result<Snapshot, String> {
                 window.id = id;
                 window.floating = parse_bool01(fields[2], "window floating")?;
                 window.fullscreen = parse_bool01(fields[3], "window fullscreen")?;
+                post_meta = Some(index);
+            }
+            "window_tags" => {
+                let Some(index) = post_meta.take() else {
+                    return Err("window_tags without window_meta".to_string());
+                };
+                let fields: Vec<&str> = value.split(',').collect();
+                if fields.first().copied() != Some(windows[index].key.as_str()) {
+                    return Err("window_tags key mismatch".to_string());
+                }
+                let mut tags = Vec::new();
+                let mut total = 0usize;
+                for tag in fields.iter().skip(1) {
+                    if !valid_window_tag(tag) {
+                        return Err("invalid window tag".to_string());
+                    }
+                    if tags.len() >= 8 || total.saturating_add(tag.len()) > 120 {
+                        return Err("window tags out of range".to_string());
+                    }
+                    if !tags.iter().any(|existing| existing == tag) {
+                        tags.push(tag.to_string());
+                        total += tag.len();
+                    }
+                }
+                windows[index].tags = tags;
             }
             "windows_total" => {
                 windows_total = Some(parse_u32_digits(

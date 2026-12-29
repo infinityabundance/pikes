@@ -14673,3 +14673,252 @@ integration or model is implemented.
   stops delivering exact GTK/foot/IPC bytes, leaks keys while locked, or
   worker SIGKILL loses the action mapping; or any deferred item is claimed
   without tests.
+
+## D196 — Authority-owned window tags and bounded pre-map placement policy
+
+- **Observed pinned consumer and goal.** Pinned Omarchy v4.6.3
+  (`470ba00c2fc246eaa5903863d9a81c48225687e1`) loads window rules through
+  `default/hypr/helpers.lua:366-406` (`o.window` -> `hl.window_rule`) and
+  `default/hypr/apps/*.lua`/`windows.lua`/`qconsole.lua`. Observed property
+  breadth across the pinned load: `tag=34, float=18, size=10, no_anim=8,
+  center=7, idle_inhibit=6, fullscreen=6, move=5, pin=4, workspace=3,
+  border_size=3, tile=2, keep_aspect_ratio=2, rounding=1, no_shadow=1,
+  no_initial_focus=1, no_focus=1, maximize=1`. Concrete pinned rules verified:
+  `apps/system.lua:2-4` (`floating-window` float+center+size `875x600`),
+  `:26-28` (`org.omarchy.about` float+center+size `920x480`),
+  `apps/terminals.lua:5-8` (`+terminal` for foot and TUIs, already used by
+  clipboard), `apps/pip.lua:2-10` (`+pip` then float+pin+size `600x338`+
+  keep_aspect_ratio+border_size=0+move expression),
+  `apps/games.lua:8-17` (`content="game"` dropped + `+game` tags and
+  `idle_inhibit="fullscreen"`), `apps/1password.lua`/`bitwarden.lua`
+  (`no_screen_share` + `+floating-window`), `apps/localsend.lua:3-4`
+  (float+center+size `1100x700`), `apps/captive-portal.lua:4-5`
+  (`-chromium-based-browser`, float+center+size `900x760`),
+  `apps/webcam-overlay.lua:3-14,18-22` (monitor-relative expressions and
+  pin/no_initial_focus/no_dim), `apps/browser.lua:4` (`tile=true`),
+  `apps/omarchy-shell.lua:27` (`maximize=true`), `apps/moonlight.lua`/
+  `retroarch.lua` (`fullscreen=true`), `windows.lua:3-16` (suppress_event and
+  xwayland drop). The adapter shim emits 74 bounded rule records from the base
+  pinned load (2 dropped explicitly by the closed match allowlist:
+  `match_xwayland:1`, `match_content:1`) and counts 51 unsupported properties
+  with reasons (`decorate:1,focus_on_activate:1,idle_inhibit:6,
+  keep_aspect_ratio:2,match_content:1,match_float:1,match_fullscreen:1,
+  match_pin:1,match_xwayland:1,move_expression:5,no_anim:1,no_blur:1,
+  no_dim:1,no_follow_mouse:2,no_screen_share:3,no_shadow:1,opacity:4,pin:3,
+  rounding:1,scroll_touchpad:6,size_expression:3,stay_focused:2,
+  suppress_event:2,workspace:1`). D196 closes the highest-breadth stock
+  placement/tag surface inside the authority without putting a Lua runtime,
+  arbitrary expressions or generic regex engine in the authority.
+- **Closed shim rule properties.** `src/compat_adapter/hl_shim.lua`
+  `hl.window_rule` keeps the closed match allowlist `class`, `title`,
+  `initial_title`, `tag`; any other match key increments
+  `window_rule_unsupported` and `window_rule_unsupported_match_<key>` and drops
+  the rule (never approximated). Supported properties are `tag` (`+name` or
+  `-name` single spec), `float=true|false`, `center=true|false`, literal
+  `size={w,h}`, literal `move={x,y}`, `fullscreen=true|false`,
+  `maximize=true|false`, `border_size=0..20`, `no_initial_focus=true|false`
+  and `tile=true`. String expressions in `size`/`move` are counted
+  `size_expression`/`move_expression`; all other fields are counted by closed
+  reason (`pin`, `idle_inhibit`, `opacity`, `rounding`, `no_shadow`, `no_anim`,
+  `keep_aspect_ratio`, `no_screen_share`, `no_focus`, ...). Each rule emits one
+  16-field tab record `rule\tclass\ttitle\tinitial_title\ttag\t<tagprop>\tfloat\n  \tcenter\tsize\tmove\tfullscreen\tmaximize\tborder\tno_initial_focus\ttile\n  \tunsupported`; the parser accepts the 16-field form (legacy 6-field test
+  records remain compatible), validates every bound, rejects malformed/
+  control/out-of-range fields and exposes `event rule_unsupported total=N
+  reasons=...` and `event lua_loaded ... rules=N rules_rejected=N`.
+- **Ordered adapter evaluation and closed policy wire.** New
+  `src/compat_adapter/policy.rs` compiles the bounded rules with the existing
+  `rule_match.rs` closed whole-string matcher and evaluates them synchronously
+  against the first-commit `class`/`title`. Semantics: rules are evaluated in
+  load order; `tag` properties accumulate (`+name` adds and deduplicates,
+  `-name` removes; stored with trailing `*` as in D193 state); `match.tag`
+  matches tags accumulated by earlier matching rules; `tile=true` forces
+  tiled; per-property last matching rule wins (`float`, `center`, literal
+  `size`, literal `move`, mode from `fullscreen`/`maximize`, `border_size`,
+  `no_initial_focus`); unsupported counts from matching rules are summed into
+  the result. Invalid tag specs or matcher compilation failures reject the rule
+  and increment `rules_rejected`. Bounds: `MAX_WINDOW_RULES=512`,
+  `MAX_RULE_FIELD_BYTES=1024`, tags <=8/32/120 bytes, size 1..4096, move
+  +-16384, border 0..20, unsupported <=4096. The existing private adapter
+  socket protocol stays v4 (old v4 adapters omit `cfg window.rules` and simply
+  map immediately); D196 adds closed bounded lines:
+  `policy? <token> <generation> <workspace> <class-hex> <title-hex>`
+  authority -> adapter and
+  `policy <token> <generation> <tags-hex> <float> <center> <size> <move> <mode>
+  <border> <focus> <unsupported>` adapter -> authority (12 whitespace fields;
+  `-` for empty tags/size/move/border; workspace 1..32; class/title UTF-8 hex
+  without control characters, <=64/<=128 bytes; mode 0 none/1 maximized/2
+  fullscreen). `cfg window.rules <n>` (0..512) is accepted only inside a staged
+  install and never enters `WmConfig`; adapter log adds `event policy
+  token=... gen=... tags=... unsupported=...`; authority counts
+  `adapter_policy_requests/ok/coalesced/malformed/stale/unsupported/
+  replies_dropped` and `adapter_policy_fallback_<kind>`.
+- **Bounded pre-map staging in the authority.** `src/session/wm.rs` stages one
+  `PendingMap` on the first commit of a new toplevel once class/title labels are
+  known and only when WM is enabled, unlocked, no lock is active and the
+  adapter has active rules (`connection && rule_count > 0`). The pending entry
+  keeps surface key, connection, prepared layer snapshot, frame callbacks,
+  token, bindings generation, 200 ms deadline and hierarchy flag; it is not
+  mapped/presented/configured while pending. At most 4 pending maps
+  (`MAX_PENDING_MAPS=4`); a repeat commit for the same key coalesces (completes
+  the old callbacks, releases the old snapshot, counts `coalesced`); capacity
+  or queue/encode failure maps default immediately with `Full`/`QueueFull`.
+  With no adapter/rules/while locked the commit maps default tiled/focused
+  immediately (fail-safe, no fabricated policy).
+- **Validation and deterministic fallback.** A reply applies only if its token
+  matches a pending entry, its generation matches both the staged pending
+  generation and the live adapter bindings generation, the session is
+  unlocked with no lock active and the adapter connection is active. Otherwise
+  it is counted stale (`adapter_policy_stale` + fallback `Stale`) and the
+  window maps default. Malformed policy lines/tokens fall back `Malformed`;
+  deadline expiry in `expire_pending_maps` (integrated with `next_timeout` and
+  `process_timers`) falls back `Timeout`; lock engagement
+  (`begin_session_lock`) cancels all pending maps without mapping and completes
+  their callbacks/releases snapshots (`Locked`); client unmap/destroy/removal
+  cancels that key (`Client`); accepted adapter install/reload cancels pending
+  maps (`Reload`); adapter disconnect (`Disconnected`). The event loop never
+  blocks on the adapter; input/lock/responses/frame callbacks stay responsive.
+  On accepted reply the authority maps atomically through
+  `Wm::map_window_with_policy_in` inside a WM candidate transaction: tags,
+  floating flag, explicit floating rect (`size` clamped to the usable area,
+  `move` relative to area origin then clamped inside it, `center` centered in
+  the area), `no_initial_focus` only when another window is already focused,
+  explicit `border_size` override used for tiling/floating inset and the
+  border ring (fullscreen suppresses the ring), and explicit initial
+  `FullscreenMode` via the existing `WmCommand::SetFullscreenMode` path (explicit
+  fullscreen clears other fullscreen windows on the workspace; a later
+  fullscreen/maximized new window follows existing takeover semantics).
+- **Authority state, snapshots and truthful reporting.** `src/core/wm.rs` adds
+  bounded `WindowPolicy`, `WindowMeta` tags/size/move/center/border fields,
+  `MAX_WINDOW_TAGS=8`, `MAX_TAG_BYTES=32`, `MAX_TOTAL_TAG_BYTES=120`,
+  `MAX_WINDOW_BORDER=20`, `valid_window_tag`, `window_tags`,
+  `window_border_size`, `managed_floating_rect`; layout uses per-window border
+  and managed floating rect, layout equality compares full metadata and
+  toggling float invalidates the cache. `src/session/status.rs` adds canonical
+  `window_tags=<conn>:<surf>,tag...` lines only when tags are non-empty (the
+  strict 4-field `window_meta` parser is unchanged) and
+  `adapter_policy_pending`; `src/compat_adapter/state.rs` parses optional
+  `window_tags` strictly after `window_meta` (key match, <=8 tags/<=120 bytes,
+  valid charset, dedup). `hypr_ipc.rs` clients/activewindow JSON now carry a
+  truthful `tags` array from authority state and `pinned:false` (pin is
+  unsupported, never faked). The Lua adapter state uses authority-provided
+  tags; the earlier adapter-only tag derivation is removed, keeping worker
+  SIGKILL/adapter-loss tag truth in authority WM state.
+- **Tests and independent oracles.** `tests/compat_lua_adapter.rs` adds
+  `shim_rule_properties_and_policy_wire_are_closed_and_bounded` (16-field
+  serialization/closed allowlist, parser rejects bounds/control/out-of-range,
+  policy request/result encode/parse/reject), `ordered_rule_policy_matches_
+  pinned_semantics_and_counts_unsupported` (ordered tags/removals, tile vs
+  float, per-property last-wins, unsupported counts, rejected invalid tag),
+  `authority_pre_map_policy_applies_and_falls_back_bounded` (policy applied
+  geometry/tags/configures, malformed/stale/timeout/disconnect fallbacks,
+  exactly one focused window, all visible), `authority_policy_border_
+  fullscreen_maximize_worker_and_lock` (border_size=0 geometry/pixel/configure
+  oracle, worker SIGKILL preserves tags/geometry/frame, fullscreen and
+  maximized initial configures/geometry, lock cancels pending without mapping
+  and exact lock frame/no stale map) and `authority_policy_reload_
+  disconnect_full_capacity_and_client_cancel` (capacity 4/5th full fallback,
+  reload cancels all pending, disconnect fallback, client disconnect cancels
+  and releases snapshot); `hypr_ipc.rs` unit test asserts truthfully parsed
+  authority tags; `tests/lua_adapter_court.rs` asserts pinned `adapter_rules=74`.
+- **Real-app and working-day evidence.** New working-day scenario
+  `window_rule_policy` reloads the real pinned config plus 7 closed test rules
+  (81 rule records, `rule_unsupported total=56` includes `pin:4`) through the
+  real external Lua adapter and proves: real GTK3 `pikes-gtk-fixture` float+
+  center+size `200x120`+border 0 -> exact `60,60,200x120`, `window_tags`
+  `rule-float*`, pixel oracle inside non-background/border pixel background;
+  real foot `foot-two` float+move `20,30`+size `180x100`+border 0 -> exact
+  `20,30,180x100`, tag `rule-move*`, pixel oracle; `float=true` then
+  `tile=true` -> tiled `12,12,296x216`, floating meta 0, tag `rule-tile-tag*`;
+  `maximize=true` initial map -> `10,10,300x220` focused, fullscreen meta 1,
+  tag `rule-max-tag*`; `fullscreen=true` initial map -> `0,0,320x240` focused,
+  fullscreen meta 1, tag `rule-full-tag*` (demoting the earlier maximized
+  window to tiled per existing takeover semantics); presentation-worker SIGKILL
+  preserves the exact layout, tags, fullscreen meta and frame; an honest
+  `window_rule_unsupported` SKIP line lists the deferred expressions/pin/idle/
+  opacity/no_shadow/no_anim/keep_aspect_ratio/no_screen_share/no_focus/
+  xwayland/content/workspace/titlebar fields. Real-app courts additionally
+  cover GTK3/foot/Qt6 with the pinned `terminal` and `transparent-window` tags.
+- **Explicit SKIPs / deferred.** Monitor-relative size/move expressions
+  (`webcam-overlay`, PiP, Meet), `pin` semantics (JSON `pinned` stays truthful
+  `false`), `idle_inhibit` (no authority idle-inhibit predicate/protocol),
+  `no_screen_share`/`no_focus`, `opacity`/`rounding`/`no_shadow`/`no_anim`/
+  `keep_aspect_ratio`, `decorate`/`no_blur`/`no_dim`/`no_follow_mouse`/`stay_
+  focused`/`suppress_event`/`scroll_touchpad`/`focus_on_activate`/`workspace`
+  properties, `xwayland`/`content`/`float`/`fullscreen`/`pin` match keys,
+  dynamic `workspace-modes.lua` rules, `get_windows({tag})`, plugin/titlebar
+  (`hyprbars`) fields and `initial_title` distinct from first-commit title
+  tracking (first-commit title is used; later title changes do not re-run
+  rules). Unsupported fields are counted per rule/on match and never
+  approximated.
+- **Budget (measured, deliberate revisions).** Pre-revision
+  `budget-1798573380` failed the measured SLOC ceilings now justified here
+  (authority/dep/Adapter Rust/Lua shim/deployment) and pre-revision
+  `footprint-1798573396` failed authority stripped and Lua adapter unstripped
+  bytes; fresh post-revision `budget-1798573445` PASS and `footprint-1798573479`
+  `budget_verdict=yes` measure: authority **44,817/45,700 SLOC** in 49 files
+  (+866 from 43,951; `src/session/mod.rs` raw 6,748/6,830; `core/control.rs`
+  3,265/3,400; `control_presentation.rs` 493/500; `session/control_plane.rs`
+  1,918/2,050; `control_cli.rs` 1,111/1,300; max module 5,429/6,000); adapter
+  Rust **6,430/6,560 SLOC** (+596 from 5,834; `protocol.rs` 1,744,
+  `pikes-compat-lua.rs` 1,434, `hypr_ipc.rs` 1,062, `pikes-compat-hypr.rs`
+  812, `state.rs` 531, `rule_match.rs` 356, `hyprctl.rs` 303, `policy.rs` 154,
+  `ctl.rs` 34); Lua shim **1,237/1,270 lines** (+93 from 1,144, single shim
+  file); renderer **1,979/1,980** unchanged; nested presenter **1,268/1,300**;
+  client presentation **3,164/3,300** unchanged; deployment **57,658/58,900
+  SLOC** (+1,462 = 44,817+1,979+1,268+6,430+3,164). Authority unstripped
+  **36,981,344/37,300,000 B** and stripped **4,328,560/4,420,000 B** (+44,808 B
+  from 4,283,752); deployment stripped **5,684,888/5,700,000 B** (+87,072 B,
+  unchanged ceiling, 15,112 B headroom); Lua adapter unstripped
+  **3,347,664/3,420,000 B** (+219,080 B) and stripped **810,168/1,048,576 B**;
+  Hyprland adapter unstripped **2,031,936/2,050,000 B** and stripped
+  **546,160/550,000 B**. Deliberate measured ceiling revisions in
+  `lab/budgets.env` with rationale: `SOURCE_TOTAL_SLOC_BUDGET` 44,200 -> 45,700
+  (883 headroom ~2.0%), `ADAPTER_RUST_SLOC_BUDGET` 5,950 -> 6,560 (130 headroom
+  ~2.0%), `ADAPTER_LUA_SHIM_LINES_BUDGET` 1,160 -> 1,270 (33 headroom ~2.6%),
+  `DEPLOYMENT_SLOC_BUDGET` 56,300 -> 58,900 (1,242 headroom ~2.1%),
+  `BINARY_STRIPPED_BYTES_BUDGET` 4,300,000 -> 4,420,000 (91,440 B ~2.1%
+  headroom), `ADAPTER_BINARY_UNSTRIPPED_BYTES_BUDGET` 3,250,000 -> 3,420,000
+  (72,336 B ~2.2% headroom). Rationale: closed typed policy wire/parsing/
+  validation on both trust boundaries, authority pending-map staging/fallback,
+  authority-owned tags/geometry/border/mode state and the closed shim property
+  allowlist are required consumer-contract production code that cannot be
+  moved out of a measured boundary or excluded; shared rule matcher/state
+  parsing were reused, no Lua file was split and no code was minified or
+  obfuscated. Deps 64 normal/70 all/125 lock; ready RSS 4,956/6,144 KiB
+  (budget) and baseline 4,952/6,144 KiB (footprint); idle CPU 0 ns/0 ctx;
+  `memory.swap.max=0`, `oom_kill=0`; diagnose schema unchanged
+  (`field_count=76`, prod diagnose bytes 1815).
+- **Fresh bounded-lab validation (sequential, 16 GiB, all oom_kill=0).**
+  `doctor-1798573155` PASS (`memory.max=17179869184`, swap 0);
+  `fmt-fix-1798573335`/`fmt-1798573338` PASS; `clippy-1798573376` PASS after
+  fixing dev-only `while_let_loop` and test bool/reassign lints (earlier
+  `clippy-1798573344`/`-1798573351` failed those lints); focused
+  `shell-1798573326` PASS (`compat_lua_adapter` 38/0, `hypr_ipc_adapter` 6/0,
+  `omarchy_commands` 4/0); `lua-adapter-court-1798573481` PASS (pinned
+  213/67/95/51 skipped 39, `adapter_rules=74`, peak 625,930,240 B);
+  `usability-court-1798573598`/`-1798573701` PASS (peaks 387,231,744 /
+  345,391,104 B); `working-day-court-1798573302`/`-1798573711` PASS **22 PASS /
+  4 SKIP / 6 BLOCKED / 0 FAIL across 32 scenarios** (elapsed_ms=20130/18202,
+  peaks 391,294,976 / 390,373,376 B); `omarchy-court-1798573494` PASS 9/0
+  (peak 389,009,408 B); `lock-court-1798573583` PASS 4/0 (peak 255,799,296 B);
+  `wm-court-1798573587` PASS 2/0 (peak 624,021,504 B);
+  `capture-court-1798573596` PASS 1/0 (peak 265,998,336 B);
+  `test-1798573611` **639 passed / 0 failed / 50 ignored** (peak
+  2,497,908,736 B); `budget-1798573445` PASS (peak 951,533,568 B;
+  `budget_verdict=PASS`; perf/interference/idle gates PASS, pre-existing
+  informational `split_cpu_budget_5pct=FAIL` unchanged);
+  `footprint-1798573479` `budget_verdict=yes` (peak 87,482,368 B). All
+  containers `memory.max=17179869184`, `memory.swap.max=0`, `oom_kill=0`.
+- **Reverse if:** the shim emits any unsupported property/match without
+  counting or approximates an expression; the parser/authority accepts
+  malformed/out-of-range/duplicate/unknown rule or policy fields; adapter rule
+  order/tag accumulation/tile vs float/per-property precedence diverges from
+  pinned semantics; the authority blocks input/lock/presentation on adapter
+  delay, maps a pending window before validation/lock engagement, accepts a
+  stale/wrong-token/wrong-generation/wrong-session reply, fabricates rules
+  without an adapter, or fails to release callbacks/snapshots on cancel/
+  disconnect/timeout/lock; tags/geometry/border/fullscreen do not survive
+  worker SIGKILL or leak into the 4-field `window_meta` parser; Hyprland JSON
+  `pinned`/`tags` is not truthful from authority state; the pinned real-app
+  geometry/pixel/configure oracles change; or any deferred item is claimed
+  without tests.

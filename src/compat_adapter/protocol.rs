@@ -23,6 +23,16 @@ pub const MAX_RAW_BINDS: usize = 1024;
 pub const MAX_CALLBACKS: usize = 128;
 pub const MAX_WINDOW_RULES: usize = 512;
 pub const MAX_RULE_FIELD_BYTES: usize = 1024;
+pub const MAX_RULE_TAGS: usize = 8;
+pub const MAX_RULE_TAG_BYTES: usize = 32;
+pub const MAX_RULE_TAG_TOTAL_BYTES: usize = 120;
+pub const MAX_RULE_SIZE: u32 = 4096;
+pub const MAX_RULE_COORD: i32 = 16384;
+pub const MAX_RULE_BORDER: u32 = 20;
+pub const MAX_RULE_UNSUPPORTED: u32 = 4096;
+pub const MAX_POLICY_CLASS_BYTES: usize = 64;
+pub const MAX_POLICY_TITLE_BYTES: usize = 128;
+pub const MAX_POLICY_WORKSPACE: u32 = 32;
 pub const MAX_TIMERS: usize = 32;
 pub const MAX_TIMER_MS: u32 = 60_000;
 pub const MAX_ACTION_TOKEN: u32 = 0x7fff_ffff;
@@ -279,6 +289,23 @@ pub struct ShimReport {
     pub counts: BTreeMap<String, u64>,
 }
 
+/// Closed literal rule properties supported by the pre-map policy slice.
+/// Expressions/unsupported properties are counted in `unsupported` at load
+/// time and on each matching rule rather than being approximated.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RuleProps {
+    pub float: Option<bool>,
+    pub center: Option<bool>,
+    pub size: Option<(u32, u32)>,
+    pub move_to: Option<(i32, i32)>,
+    pub fullscreen: Option<bool>,
+    pub maximize: Option<bool>,
+    pub border_size: Option<u32>,
+    pub no_initial_focus: Option<bool>,
+    pub tile: bool,
+    pub unsupported: u32,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WindowRule {
     pub match_class: String,
@@ -286,6 +313,7 @@ pub struct WindowRule {
     pub match_initial_title: String,
     pub match_tag: String,
     pub tag: String,
+    pub props: RuleProps,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -647,32 +675,10 @@ pub fn parse_shim_output(text: &str) -> Result<ShimReport, String> {
                 }
             }
             "rule" => {
-                if fields.len() != 6 {
-                    return Err("malformed shim rule record".to_string());
-                }
                 if window_rules.len() >= MAX_WINDOW_RULES {
                     return Err("too many shim rule records".to_string());
                 }
-                let field = |i: usize| unescape(fields[i], MAX_RULE_FIELD_BYTES);
-                let rule = WindowRule {
-                    match_class: field(1)?,
-                    match_title: field(2)?,
-                    match_initial_title: field(3)?,
-                    match_tag: field(4)?,
-                    tag: field(5)?,
-                };
-                for text in [
-                    &rule.match_class,
-                    &rule.match_title,
-                    &rule.match_initial_title,
-                    &rule.match_tag,
-                    &rule.tag,
-                ] {
-                    if text.chars().any(char::is_control) {
-                        return Err("rule field contains control characters".to_string());
-                    }
-                }
-                window_rules.push(rule);
+                window_rules.push(parse_rule_fields(&fields)?);
             }
             "timer" => {
                 let timer = parse_timer_fields(fields.get(1..).unwrap_or(&[]))?;
@@ -774,6 +780,443 @@ pub fn parse_shim_output(text: &str) -> Result<ShimReport, String> {
         records,
         counts,
     })
+}
+
+fn parse_rule_bool(value: &str) -> Result<Option<bool>, String> {
+    match value {
+        "" => Ok(None),
+        "0" => Ok(Some(false)),
+        "1" => Ok(Some(true)),
+        _ => Err("invalid rule bool".to_string()),
+    }
+}
+
+fn parse_rule_size(value: &str) -> Result<Option<(u32, u32)>, String> {
+    if value.is_empty() {
+        return Ok(None);
+    }
+    let (w, h) = value
+        .split_once('x')
+        .ok_or_else(|| "invalid rule size".to_string())?;
+    let parse = |part: &str| -> Result<u32, String> {
+        if part.is_empty() || part.len() > 5 || !part.bytes().all(|b| b.is_ascii_digit()) {
+            return Err("invalid rule size".to_string());
+        }
+        let n: u32 = part.parse().map_err(|_| "invalid rule size".to_string())?;
+        if n == 0 || n > MAX_RULE_SIZE {
+            return Err("rule size out of range".to_string());
+        }
+        Ok(n)
+    };
+    Ok(Some((parse(w)?, parse(h)?)))
+}
+
+fn parse_rule_move(value: &str) -> Result<Option<(i32, i32)>, String> {
+    if value.is_empty() {
+        return Ok(None);
+    }
+    let (x, y) = value
+        .split_once('x')
+        .ok_or_else(|| "invalid rule move".to_string())?;
+    let parse = |part: &str| -> Result<i32, String> {
+        let digits = part.strip_prefix('-').unwrap_or(part);
+        if digits.is_empty()
+            || digits.len() > 5
+            || !digits.bytes().all(|b| b.is_ascii_digit())
+            || (digits.len() > 1 && digits.starts_with('0'))
+        {
+            return Err("invalid rule move".to_string());
+        }
+        let n: i32 = part.parse().map_err(|_| "invalid rule move".to_string())?;
+        if n.unsigned_abs() > MAX_RULE_COORD as u32 {
+            return Err("rule move out of range".to_string());
+        }
+        Ok(n)
+    };
+    Ok(Some((parse(x)?, parse(y)?)))
+}
+
+fn parse_rule_fields(fields: &[&str]) -> Result<WindowRule, String> {
+    if fields.len() != 6 && fields.len() != 16 {
+        return Err("malformed shim rule record".to_string());
+    }
+    let field = |i: usize| unescape(fields[i], MAX_RULE_FIELD_BYTES);
+    let rule = WindowRule {
+        match_class: field(1)?,
+        match_title: field(2)?,
+        match_initial_title: field(3)?,
+        match_tag: field(4)?,
+        tag: field(5)?,
+        props: RuleProps::default(),
+    };
+    for text in [
+        &rule.match_class,
+        &rule.match_title,
+        &rule.match_initial_title,
+        &rule.match_tag,
+        &rule.tag,
+    ] {
+        if text.chars().any(char::is_control) {
+            return Err("rule field contains control characters".to_string());
+        }
+    }
+    if fields.len() == 6 {
+        return Ok(rule);
+    }
+    let text = |i: usize| unescape(fields[i], 64);
+    let props = RuleProps {
+        float: parse_rule_bool(&text(6)?)?,
+        center: parse_rule_bool(&text(7)?)?,
+        size: parse_rule_size(&text(8)?)?,
+        move_to: parse_rule_move(&text(9)?)?,
+        fullscreen: parse_rule_bool(&text(10)?)?,
+        maximize: parse_rule_bool(&text(11)?)?,
+        border_size: match text(12)?.as_str() {
+            "" => None,
+            raw => {
+                if raw.len() > 3 || !raw.bytes().all(|b| b.is_ascii_digit()) {
+                    return Err("invalid rule border".to_string());
+                }
+                let n: u32 = raw.parse().map_err(|_| "invalid rule border".to_string())?;
+                (n <= MAX_RULE_BORDER)
+                    .then_some(Some(n))
+                    .ok_or_else(|| "rule border out of range".to_string())?
+            }
+        },
+        no_initial_focus: parse_rule_bool(&text(13)?)?,
+        tile: match text(14)?.as_str() {
+            "" | "0" => false,
+            "1" => true,
+            _ => return Err("invalid rule tile".to_string()),
+        },
+        unsupported: {
+            let raw = text(15)?;
+            if raw.is_empty() || raw.len() > 5 || !raw.bytes().all(|b| b.is_ascii_digit()) {
+                return Err("invalid rule unsupported count".to_string());
+            }
+            let n: u32 = raw
+                .parse()
+                .map_err(|_| "invalid rule unsupported count".to_string())?;
+            if n > MAX_RULE_UNSUPPORTED {
+                return Err("rule unsupported count out of range".to_string());
+            }
+            n
+        },
+    };
+    Ok(WindowRule { props, ..rule })
+}
+
+/// Closed placement mode returned by a rule policy evaluation.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PolicyMode {
+    #[default]
+    None,
+    Maximized,
+    Fullscreen,
+}
+
+impl PolicyMode {
+    pub fn as_u8(self) -> u8 {
+        match self {
+            Self::None => 0,
+            Self::Maximized => 1,
+            Self::Fullscreen => 2,
+        }
+    }
+
+    pub fn from_u8(value: &str) -> Option<Self> {
+        match value {
+            "0" => Some(Self::None),
+            "1" => Some(Self::Maximized),
+            "2" => Some(Self::Fullscreen),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PolicyResult {
+    pub tags: Vec<String>,
+    pub floating: bool,
+    pub center: bool,
+    pub size: Option<(u32, u32)>,
+    pub move_to: Option<(i32, i32)>,
+    pub mode: PolicyMode,
+    pub border_size: Option<u32>,
+    pub no_initial_focus: bool,
+    pub unsupported: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PolicyRequest {
+    pub token: u64,
+    pub generation: u64,
+    pub workspace: u32,
+    pub class: String,
+    pub title: String,
+}
+
+pub fn valid_rule_tag(tag: &str) -> bool {
+    !tag.is_empty()
+        && tag.len() <= MAX_RULE_TAG_BYTES
+        && tag
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'*'))
+}
+
+pub fn encode_hex_field(value: &str, max_bytes: usize) -> Result<String, String> {
+    if value.len() > max_bytes || value.chars().any(char::is_control) {
+        return Err("invalid policy text".to_string());
+    }
+    if value.is_empty() {
+        return Ok("-".to_string());
+    }
+    let mut out = String::with_capacity(value.len() * 2);
+    for byte in value.as_bytes() {
+        let _ = write!(out, "{byte:02x}");
+    }
+    Ok(out)
+}
+
+fn hex_digit(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+pub fn decode_hex_field(
+    value: &str,
+    max_bytes: usize,
+    allow_empty_dash: bool,
+) -> Result<String, String> {
+    if allow_empty_dash && value == "-" {
+        return Ok(String::new());
+    }
+    if value.is_empty() || !value.len().is_multiple_of(2) || value.len() > max_bytes * 2 {
+        return Err("invalid policy hex".to_string());
+    }
+    let raw = value.as_bytes();
+    let mut bytes = Vec::with_capacity(raw.len() / 2);
+    let mut i = 0;
+    while i < raw.len() {
+        let hi = hex_digit(raw[i]).ok_or_else(|| "invalid policy hex".to_string())?;
+        let lo = hex_digit(raw[i + 1]).ok_or_else(|| "invalid policy hex".to_string())?;
+        bytes.push((hi << 4) | lo);
+        i += 2;
+    }
+    let text = String::from_utf8(bytes).map_err(|_| "policy hex is not utf-8".to_string())?;
+    if text.chars().any(char::is_control) {
+        return Err("policy hex contains control characters".to_string());
+    }
+    Ok(text)
+}
+
+fn parse_positive_u64(raw: &str, what: &str) -> Result<u64, String> {
+    if raw.is_empty() || raw.len() > 20 || !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(format!("invalid policy {what}"));
+    }
+    let value: u64 = raw.parse().map_err(|_| format!("invalid policy {what}"))?;
+    if value == 0 {
+        return Err(format!("policy {what} must be non-zero"));
+    }
+    Ok(value)
+}
+
+/// Encode one bounded authority -> adapter pre-map policy query:
+/// `policy? <token> <generation> <workspace> <class-hex> <title-hex>`.
+pub fn encode_policy_request(
+    token: u64,
+    generation: u64,
+    workspace: u32,
+    class: &str,
+    title: &str,
+) -> Result<String, String> {
+    if token == 0 || generation == 0 {
+        return Err("invalid policy token".to_string());
+    }
+    if workspace == 0 || workspace > MAX_POLICY_WORKSPACE {
+        return Err("invalid policy workspace".to_string());
+    }
+    let class_hex = encode_hex_field(class, MAX_POLICY_CLASS_BYTES)?;
+    let title_hex = encode_hex_field(title, MAX_POLICY_TITLE_BYTES)?;
+    Ok(format!(
+        "policy? {token} {generation} {workspace} {class_hex} {title_hex}"
+    ))
+}
+
+pub fn parse_policy_request(line: &str) -> Result<PolicyRequest, String> {
+    let fields: Vec<&str> = line.split_whitespace().collect();
+    if fields.len() != 6 || fields[0] != "policy?" {
+        return Err("malformed policy request".to_string());
+    }
+    let token = parse_positive_u64(fields[1], "token")?;
+    let generation = parse_positive_u64(fields[2], "generation")?;
+    if fields[3].is_empty() || fields[3].len() > 2 || !fields[3].bytes().all(|b| b.is_ascii_digit())
+    {
+        return Err("invalid policy workspace".to_string());
+    }
+    let workspace: u32 = fields[3]
+        .parse()
+        .map_err(|_| "invalid policy workspace".to_string())?;
+    if workspace == 0 || workspace > MAX_POLICY_WORKSPACE {
+        return Err("policy workspace out of range".to_string());
+    }
+    Ok(PolicyRequest {
+        token,
+        generation,
+        workspace,
+        class: decode_hex_field(fields[4], MAX_POLICY_CLASS_BYTES, true)?,
+        title: decode_hex_field(fields[5], MAX_POLICY_TITLE_BYTES, true)?,
+    })
+}
+
+pub fn validate_policy_result(result: &PolicyResult) -> Result<(), String> {
+    if result.tags.len() > MAX_RULE_TAGS {
+        return Err("too many policy tags".to_string());
+    }
+    let mut total = 0usize;
+    for tag in &result.tags {
+        if !valid_rule_tag(tag) {
+            return Err("invalid policy tag".to_string());
+        }
+        total += tag.len();
+    }
+    if total > MAX_RULE_TAG_TOTAL_BYTES {
+        return Err("policy tags too large".to_string());
+    }
+    if let Some((w, h)) = result.size {
+        if w == 0 || h == 0 || w > MAX_RULE_SIZE || h > MAX_RULE_SIZE {
+            return Err("policy size out of range".to_string());
+        }
+    }
+    if let Some((x, y)) = result.move_to {
+        if x.unsigned_abs() > MAX_RULE_COORD as u32 || y.unsigned_abs() > MAX_RULE_COORD as u32 {
+            return Err("policy move out of range".to_string());
+        }
+    }
+    if result.border_size.is_some_and(|n| n > MAX_RULE_BORDER) {
+        return Err("policy border out of range".to_string());
+    }
+    if result.unsupported > MAX_RULE_UNSUPPORTED {
+        return Err("policy unsupported count out of range".to_string());
+    }
+    Ok(())
+}
+
+/// Encode one closed adapter -> authority policy result:
+/// `policy <token> <generation> <tags-hex> <float> <center> <size> <move> <mode> <border> <focus> <unsupported>`.
+pub fn encode_policy_result(
+    token: u64,
+    generation: u64,
+    result: &PolicyResult,
+) -> Result<String, String> {
+    if token == 0 || generation == 0 {
+        return Err("invalid policy token".to_string());
+    }
+    validate_policy_result(result)?;
+    let tags = encode_hex_field(&result.tags.join(","), MAX_RULE_TAG_TOTAL_BYTES)?;
+    let size = match result.size {
+        Some((w, h)) => format!("{w}x{h}"),
+        None => "-".to_string(),
+    };
+    let move_to = match result.move_to {
+        Some((x, y)) => format!("{x}x{y}"),
+        None => "-".to_string(),
+    };
+    let border = match result.border_size {
+        Some(n) => n.to_string(),
+        None => "-".to_string(),
+    };
+    Ok(format!(
+        "policy {token} {generation} {tags} {} {} {size} {move_to} {} {border} {} {}",
+        u8::from(result.floating),
+        u8::from(result.center),
+        result.mode.as_u8(),
+        u8::from(result.no_initial_focus),
+        result.unsupported,
+    ))
+}
+
+pub fn parse_policy_result(line: &str) -> Result<(u64, u64, PolicyResult), String> {
+    let fields: Vec<&str> = line.split_whitespace().collect();
+    if fields.len() != 12 || fields[0] != "policy" {
+        return Err("malformed policy result".to_string());
+    }
+    let token = parse_positive_u64(fields[1], "token")?;
+    let generation = parse_positive_u64(fields[2], "generation")?;
+    let tags_text = decode_hex_field(fields[3], MAX_RULE_TAG_TOTAL_BYTES, true)?;
+    let mut tags = Vec::new();
+    if !tags_text.is_empty() {
+        for tag in tags_text.split(',') {
+            if !valid_rule_tag(tag) {
+                return Err("invalid policy tag".to_string());
+            }
+            if !tags.iter().any(|existing| existing == tag) {
+                tags.push(tag.to_string());
+            }
+        }
+    }
+    let bool01 = |raw: &str, what: &str| -> Result<bool, String> {
+        match raw {
+            "0" => Ok(false),
+            "1" => Ok(true),
+            _ => Err(format!("invalid policy {what}")),
+        }
+    };
+    let size = match fields[6] {
+        "-" => None,
+        raw => parse_rule_size(raw)?,
+    };
+    let move_to = match fields[7] {
+        "-" => None,
+        raw => parse_rule_move(raw)?,
+    };
+    let mode = PolicyMode::from_u8(fields[8]).ok_or_else(|| "invalid policy mode".to_string())?;
+    let border_size = match fields[9] {
+        "-" => None,
+        raw => {
+            if raw.len() > 3 || !raw.bytes().all(|b| b.is_ascii_digit()) {
+                return Err("invalid policy border".to_string());
+            }
+            let n: u32 = raw
+                .parse()
+                .map_err(|_| "invalid policy border".to_string())?;
+            if n > MAX_RULE_BORDER {
+                return Err("policy border out of range".to_string());
+            }
+            Some(n)
+        }
+    };
+    let unsupported: u32 = if fields[11].is_empty()
+        || fields[11].len() > 5
+        || !fields[11].bytes().all(|b| b.is_ascii_digit())
+    {
+        return Err("invalid policy unsupported count".to_string());
+    } else {
+        let n: u32 = fields[11]
+            .parse()
+            .map_err(|_| "invalid policy unsupported count".to_string())?;
+        if n > MAX_RULE_UNSUPPORTED {
+            return Err("policy unsupported count out of range".to_string());
+        }
+        n
+    };
+    let result = PolicyResult {
+        tags,
+        floating: bool01(fields[4], "floating")?,
+        center: bool01(fields[5], "center")?,
+        size,
+        move_to,
+        mode,
+        border_size,
+        no_initial_focus: bool01(fields[10], "focus")?,
+        unsupported,
+    };
+    validate_policy_result(&result)?;
+    Ok((token, generation, result))
 }
 
 fn parse_timer_fields(fields: &[&str]) -> Result<ShimTimer, String> {
@@ -1322,6 +1765,10 @@ pub fn translate(report: &ShimReport, alias_prefix: &str) -> Result<Translation,
 
 /// Encode an atomic install request for the authority's private adapter socket.
 pub fn encode_install(token: u64, translation: &Translation) -> String {
+    encode_install_with_rules(token, translation, 0)
+}
+
+pub fn encode_install_with_rules(token: u64, translation: &Translation, rules: usize) -> String {
     let mut out = String::new();
     let _ = writeln!(out, "install {token} {}", translation.bindings.len());
     for binding in &translation.bindings {
@@ -1341,6 +1788,9 @@ pub fn encode_install(token: u64, translation: &Translation) -> String {
     }
     for (key, value) in &translation.config_values {
         let _ = writeln!(out, "cfg {key} {value}");
+    }
+    if rules > 0 {
+        let _ = writeln!(out, "cfg window.rules {}", rules.min(MAX_WINDOW_RULES));
     }
     if let Some(action) = &translation.action {
         let _ = writeln!(out, "action universal_paste {}", action.alias);
