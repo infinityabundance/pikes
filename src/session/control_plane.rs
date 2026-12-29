@@ -324,7 +324,7 @@ impl SessionState {
         }
     }
 
-    fn control_window_configure(&self, key: SurfaceKey) -> (u32, u32, bool) {
+    pub(super) fn control_window_configure(&self, key: SurfaceKey) -> (u32, u32, bool) {
         let record = self
             .surfaces
             .get(&key)

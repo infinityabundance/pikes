@@ -371,17 +371,15 @@ fn human_field(value: &JsonValue, name: &str) -> String {
 fn print_error_human(value: &JsonValue) -> String {
     let mut line = String::from("ok=false error=");
     line.push_str(field_str(value, "error").unwrap_or("unknown"));
-    if let Some(expected) = field_opt_u64(value, "expected_layout_generation") {
-        let _ = write!(line, " expected_layout_generation={expected}");
-    }
-    if let Some(current) = field_opt_u64(value, "current_layout_generation") {
-        let _ = write!(line, " current_layout_generation={current}");
-    }
-    if let Some(expected) = field_opt_u64(value, "expected_hierarchy_generation") {
-        let _ = write!(line, " expected_hierarchy_generation={expected}");
-    }
-    if let Some(current) = field_opt_u64(value, "current_hierarchy_generation") {
-        let _ = write!(line, " current_hierarchy_generation={current}");
+    for key in [
+        "expected_layout_generation",
+        "current_layout_generation",
+        "expected_hierarchy_generation",
+        "current_hierarchy_generation",
+    ] {
+        if let Some(number) = field_opt_u64(value, key) {
+            let _ = write!(line, " {key}={number}");
+        }
     }
     if value
         .field("supported_actions")
@@ -480,6 +478,12 @@ fn print_capabilities_human(value: &JsonValue) -> String {
     lines.join("\n")
 }
 
+const EVENT_HUMAN_FIELDS: &str = concat!(
+    "action outcome txn new_txn target_txn scene_generation acked_scene_generation ",
+    "layout_generation presentation_seq event from to reason session_id confirmation_level ",
+    "window_id width height",
+);
+
 fn print_events_human(value: &JsonValue) -> String {
     let mut lines = Vec::new();
     lines.push(format!(
@@ -503,26 +507,7 @@ fn print_events_human(value: &JsonValue) -> String {
                 field_u64(event, "epoch"),
                 field_str(event, "kind").unwrap_or("-"),
             );
-            for key in [
-                "action",
-                "outcome",
-                "txn",
-                "new_txn",
-                "target_txn",
-                "scene_generation",
-                "acked_scene_generation",
-                "layout_generation",
-                "presentation_seq",
-                "event",
-                "from",
-                "to",
-                "reason",
-                "session_id",
-                "confirmation_level",
-                "window_id",
-                "width",
-                "height",
-            ] {
+            for key in EVENT_HUMAN_FIELDS.split_whitespace() {
                 if let Some(val) = event.field(key) {
                     if let Some(text) = scalar_text(val) {
                         let _ = write!(line, " {key}={text}");
@@ -670,27 +655,19 @@ fn format_human(value: &JsonValue, op: &str) -> String {
     }
 }
 
+const CAPTURE_HUMAN_FIELDS: &str = concat!(
+    "window_id width height origin_x origin_y hierarchy_generation format freshness ",
+    "materializer layers image_bytes image_hash capture_seq content_generation ",
+    "geometry_generation worker_epoch fd_mode",
+);
+
 fn print_capture_human(value: &JsonValue) -> String {
-    format!(
-        "ok=true op=capture window_id={} width={} height={} origin_x={} origin_y={} hierarchy_generation={} format={} freshness={} materializer={} layers={} image_bytes={} image_hash={} capture_seq={} content_generation={} geometry_generation={} worker_epoch={} fd_mode={}",
-        human_field(value, "window_id"),
-        human_field(value, "width"),
-        human_field(value, "height"),
-        human_field(value, "origin_x"),
-        human_field(value, "origin_y"),
-        human_field(value, "hierarchy_generation"),
-        human_field(value, "format"),
-        human_field(value, "freshness"),
-        human_field(value, "materializer"),
-        human_field(value, "layers"),
-        human_field(value, "image_bytes"),
-        human_field(value, "image_hash"),
-        human_field(value, "capture_seq"),
-        human_field(value, "content_generation"),
-        human_field(value, "geometry_generation"),
-        human_field(value, "worker_epoch"),
-        human_field(value, "fd_mode"),
-    )
+    let mut line = String::from("ok=true op=capture");
+    for key in CAPTURE_HUMAN_FIELDS.split_whitespace() {
+        let text = human_field(value, key);
+        let _ = write!(line, " {key}={text}");
+    }
+    line
 }
 
 fn save_capture_image(fd: OwnedFd, path: &Path, value: &JsonValue) -> Result<(), String> {

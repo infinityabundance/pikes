@@ -66,6 +66,7 @@
 //! nonzero ghost address).
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
 
 pub const STATUS_JSON: &str = "{\"configProvider\":\"lua\"}";
 pub const MAX_STATE_RESPONSE_BYTES: usize = 64 * 1024;
@@ -701,49 +702,35 @@ pub fn monitors_json(snapshot: &Snapshot) -> String {
     push_json_string(&mut out, &snapshot.output_name);
     out.push_str(",\"description\":\"Pikes Software Headless\",\"make\":\"Pikes\",\"model\":\"Software Headless\",\"serial\":\"\"");
     out.push_str(",\"x\":0,\"y\":0");
-    let _ = std::fmt::Write::write_fmt(
-        &mut out,
-        format_args!(
-            ",\"width\":{},\"height\":{},\"physicalWidth\":{},\"physicalHeight\":{}",
-            snapshot.output_width, snapshot.output_height, physical_width, physical_height
-        ),
+    let _ = write!(
+        out,
+        ",\"width\":{},\"height\":{},\"physicalWidth\":{},\"physicalHeight\":{}",
+        snapshot.output_width, snapshot.output_height, physical_width, physical_height
     );
-    let _ = std::fmt::Write::write_fmt(
-        &mut out,
-        format_args!(
-            ",\"refreshRate\":60.0,\"scale\":{}.0,\"transform\":0,\"focused\":true,\"disabled\":false,\"mirrorOf\":\"none\"",
-            snapshot.output_scale
-        ),
+    let _ = write!(
+        out,
+        ",\"refreshRate\":60.0,\"scale\":{}.0,\"transform\":0,\"focused\":true,\"disabled\":false,\"mirrorOf\":\"none\"",
+        snapshot.output_scale
     );
-    let _ = std::fmt::Write::write_fmt(
-        &mut out,
-        format_args!(
-            ",\"activeWorkspace\":{{\"id\":{},\"name\":\"{}\"}}",
-            snapshot.workspace, snapshot.workspace
-        ),
+    let _ = write!(
+        out,
+        ",\"activeWorkspace\":{{\"id\":{},\"name\":\"{}\"}}",
+        snapshot.workspace, snapshot.workspace
     );
     out.push_str(",\"specialWorkspace\":");
     match snapshot.specials.iter().find(|special| special.active) {
         Some(special) => {
-            let _ = std::fmt::Write::write_fmt(
-                &mut out,
-                format_args!("{{\"id\":{},\"name\":", special.id),
-            );
+            let _ = write!(out, "{{\"id\":{},\"name\":", special.id);
             push_json_string(&mut out, &special.name);
             out.push('}');
         }
         None => out.push_str("{\"id\":0,\"name\":\"\"}"),
     }
-    let _ = std::fmt::Write::write_fmt(
-        &mut out,
-        format_args!(",\"reserved\":[{left},{top},{right},{bottom}]"),
-    );
-    let _ = std::fmt::Write::write_fmt(
-        &mut out,
-        format_args!(
-            ",\"availableModes\":[\"{}x{}@60.00Hz\"],\"dpmsStatus\":true,\"vrr\":false}}]",
-            snapshot.output_width, snapshot.output_height
-        ),
+    let _ = write!(out, ",\"reserved\":[{left},{top},{right},{bottom}]");
+    let _ = write!(
+        out,
+        ",\"availableModes\":[\"{}x{}@60.00Hz\"],\"dpmsStatus\":true,\"vrr\":false}}]",
+        snapshot.output_width, snapshot.output_height
     );
     out
 }
@@ -759,21 +746,34 @@ fn workspace_ids(snapshot: &Snapshot) -> BTreeSet<u32> {
     ids
 }
 
-fn workspace_identity(snapshot: &Snapshot, workspace: u32) -> (i32, String) {
-    match snapshot
+fn workspace_id(snapshot: &Snapshot, workspace: u32) -> i32 {
+    snapshot
         .specials
         .iter()
         .find(|special| special.workspace == workspace)
-    {
-        Some(special) => (special.id, special.name.clone()),
-        None => (workspace as i32, workspace.to_string()),
+        .map_or(workspace as i32, |special| special.id)
+}
+
+fn push_workspace_name_plain(out: &mut String, snapshot: &Snapshot, workspace: u32) {
+    if let Some(special) = snapshot.specials.iter().find(|s| s.workspace == workspace) {
+        out.push_str(&special.name);
+    } else {
+        let _ = write!(out, "{workspace}");
+    }
+}
+
+fn push_workspace_name_json(out: &mut String, snapshot: &Snapshot, workspace: u32) {
+    if let Some(special) = snapshot.specials.iter().find(|s| s.workspace == workspace) {
+        push_json_string(out, &special.name);
+    } else {
+        let _ = write!(out, "\"{workspace}\"");
     }
 }
 
 /// `j/workspaces` response: active workspace plus occupied workspaces and
 /// occupied/active named special workspaces (negative id, `special:<name>`).
 pub fn workspaces_json(snapshot: &Snapshot) -> String {
-    let mut entries: Vec<(i32, String, u32, bool)> = workspace_ids(snapshot)
+    let mut entries: Vec<(i32, u32, u32, bool)> = workspace_ids(snapshot)
         .into_iter()
         .map(|id| {
             let windows = snapshot
@@ -786,7 +786,7 @@ pub fn workspaces_json(snapshot: &Snapshot) -> String {
                 .windows
                 .iter()
                 .any(|window| window.workspace == id && window.fullscreen);
-            (id as i32, id.to_string(), windows, hasfullscreen)
+            (id as i32, id, windows, hasfullscreen)
         })
         .collect();
     for special in &snapshot.specials {
@@ -799,26 +799,24 @@ pub fn workspaces_json(snapshot: &Snapshot) -> String {
             .any(|window| window.workspace == special.workspace && window.fullscreen);
         entries.push((
             special.id,
-            special.name.clone(),
+            special.workspace,
             special.windows,
             hasfullscreen,
         ));
     }
     entries.sort_by_key(|entry| entry.0);
     let mut out = String::from("[");
-    for (index, (id, name, windows, hasfullscreen)) in entries.iter().enumerate() {
+    for (index, (id, workspace, windows, hasfullscreen)) in entries.iter().enumerate() {
         if index > 0 {
             out.push(',');
         }
-        let _ = std::fmt::Write::write_fmt(&mut out, format_args!("{{\"id\":{id},\"name\":"));
-        push_json_string(&mut out, name);
+        let _ = write!(out, "{{\"id\":{id},\"name\":");
+        push_workspace_name_json(&mut out, snapshot, *workspace);
         out.push_str(",\"monitor\":");
         push_json_string(&mut out, &snapshot.output_name);
-        let _ = std::fmt::Write::write_fmt(
-            &mut out,
-            format_args!(
-                ",\"monitorID\":0,\"windows\":{windows},\"hasfullscreen\":{hasfullscreen},\"tiledLayout\":\"dwindle\"}}"
-            ),
+        let _ = write!(
+            out,
+            ",\"monitorID\":0,\"windows\":{windows},\"hasfullscreen\":{hasfullscreen},\"tiledLayout\":\"dwindle\"}}"
         );
     }
     out.push(']');
@@ -846,10 +844,7 @@ pub fn clients_json(snapshot: &Snapshot) -> String {
             history += 1;
             history
         };
-        let _ = std::fmt::Write::write_fmt(
-            &mut out,
-            format_args!("{{\"address\":\"0x{:x}\"", window.id),
-        );
+        let _ = write!(out, "{{\"address\":\"0x{:x}\"", window.id);
         out.push_str(",\"title\":");
         push_json_string(&mut out, &window.title);
         out.push_str(",\"class\":");
@@ -859,14 +854,13 @@ pub fn clients_json(snapshot: &Snapshot) -> String {
         out.push_str(",\"initialTitle\":");
         push_json_string(&mut out, &window.title);
         out.push_str(",\"pid\":0,\"workspace\":");
-        let (ws_id, ws_name) = workspace_identity(snapshot, window.workspace);
-        let _ = std::fmt::Write::write_fmt(&mut out, format_args!("{{\"id\":{ws_id},\"name\":"));
-        push_json_string(&mut out, &ws_name);
+        let ws_id = workspace_id(snapshot, window.workspace);
+        let _ = write!(out, "{{\"id\":{ws_id},\"name\":");
+        push_workspace_name_json(&mut out, snapshot, window.workspace);
         out.push('}');
-        let _ = std::fmt::Write::write_fmt(
-            &mut out,
-            format_args!(
-                ",\"monitor\":0,\"at\":[{},{}],\"size\":[{},{}],\"floating\":{},\"fullscreen\":{},\"fullscreenClient\":{},\"pinned\":false,\"tags\":[],\"hidden\":false,\"mapped\":true,\"focusHistoryID\":{focus_history_id},\"stableId\":\"{}\"",
+        let _ = write!(
+            out,
+            ",\"monitor\":0,\"at\":[{},{}],\"size\":[{},{}],\"floating\":{},\"fullscreen\":{},\"fullscreenClient\":{},\"pinned\":false,\"tags\":[],\"hidden\":false,\"mapped\":true,\"focusHistoryID\":{focus_history_id},\"stableId\":\"{}\"",
                 window.x,
                 window.y,
                 window.width,
@@ -875,7 +869,6 @@ pub fn clients_json(snapshot: &Snapshot) -> String {
                 if window.fullscreen { 2 } else { 0 },
                 if window.fullscreen { 2 } else { 0 },
                 window.id
-            ),
         );
         out.push('}');
     }
@@ -973,15 +966,12 @@ pub fn diff_events(previous: &Snapshot, next: &Snapshot) -> Vec<String> {
     if previous_special.map(|special| special.name.as_str())
         != next_special.map(|special| special.name.as_str())
     {
-        let (name, id_text) = match next_special {
-            Some(special) => (special.name.as_str(), special.id.to_string()),
-            None => ("", "0".to_string()),
+        let (name, id) = match next_special {
+            Some(special) => (special.name.as_str(), special.id),
+            None => ("", 0),
         };
         events.push(format!("activespecial>>{name},{}", next.output_name));
-        events.push(format!(
-            "activespecialv2>>{name},{id_text},{}",
-            next.output_name
-        ));
+        events.push(format!("activespecialv2>>{name},{id},{}", next.output_name));
     }
     let previous_windows = window_map(previous);
     let next_windows = window_map(next);
@@ -993,8 +983,10 @@ pub fn diff_events(previous: &Snapshot, next: &Snapshot) -> Vec<String> {
     for (id, window) in &next_windows {
         if let Some(old) = previous_windows.get(id) {
             if old.workspace != window.workspace {
-                let (ws_id, ws_name) = workspace_identity(next, window.workspace);
-                events.push(format!("movewindowv2>>0x{id:x},{ws_id},{ws_name}"));
+                let ws_id = workspace_id(next, window.workspace);
+                let mut event = format!("movewindowv2>>0x{id:x},{ws_id},");
+                push_workspace_name_plain(&mut event, next, window.workspace);
+                events.push(event);
             }
         }
     }
@@ -1020,12 +1012,15 @@ pub fn diff_events(previous: &Snapshot, next: &Snapshot) -> Vec<String> {
     }
     for (id, window) in &next_windows {
         if !previous_windows.contains_key(id) {
-            let (_, ws_name) = workspace_identity(next, window.workspace);
-            events.push(format!(
-                "openwindow>>0x{id:x},{ws_name},{},{}",
+            let mut event = format!("openwindow>>0x{id:x},");
+            push_workspace_name_plain(&mut event, next, window.workspace);
+            let _ = write!(
+                event,
+                ",{},{}",
                 sanitize_event_text(&window.app_id, true),
                 sanitize_event_text(&window.title, false)
-            ));
+            );
+            events.push(event);
         }
     }
     let previous_focus = focus_window_id(previous);

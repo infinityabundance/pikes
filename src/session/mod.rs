@@ -829,6 +829,13 @@ struct QueuedSend {
 /// protocol obligations for one epoch fit comfortably below this cap.
 const MAX_OUTBOUND_WORKER_MESSAGES: usize = 256;
 
+fn clone_snapshot_fds(files: &[&File]) -> std::io::Result<Vec<OwnedFd>> {
+    files
+        .iter()
+        .map(|file| file.try_clone().map(OwnedFd::from))
+        .collect()
+}
+
 fn send_borrowed(
     ipc: Option<&OwnedFd>,
     buf: &mut Vec<u8>,
@@ -1879,6 +1886,11 @@ impl SessionState {
         }
     }
 
+    fn snapshot_clone_failed(&mut self, error: std::io::Error, what: &str) -> bool {
+        self.set_last_error(format!("{what} snapshot clone: {error}"));
+        false
+    }
+
     fn send_present(&mut self, seq: u64, layer: Layer) -> bool {
         let epoch = self.core.epoch.0;
         if !self.snapshots.contains_key(&layer.snapshot) {
@@ -1939,14 +1951,11 @@ impl SessionState {
             layer: meta,
         };
         if !self.worker_outbound.is_empty() {
-            let owned = match file.try_clone() {
-                Ok(f) => OwnedFd::from(f),
-                Err(e) => {
-                    self.set_last_error(format!("present snapshot clone: {e}"));
-                    return false;
-                }
+            let owned = match clone_snapshot_fds(&[file]) {
+                Ok(owned) => owned,
+                Err(e) => return self.snapshot_clone_failed(e, "present"),
             };
-            return self.enqueue_worker_message(message, vec![owned], WorkerStateEffect::None);
+            return self.enqueue_worker_message(message, owned, WorkerStateEffect::None);
         }
         let result = send_borrowed(
             self.worker.ipc.as_ref(),
@@ -1960,14 +1969,11 @@ impl SessionState {
                 true
             }
             Err(IpcError::WouldBlock) => {
-                let owned = match file.try_clone() {
-                    Ok(f) => OwnedFd::from(f),
-                    Err(e) => {
-                        self.set_last_error(format!("present snapshot clone: {e}"));
-                        return false;
-                    }
+                let owned = match clone_snapshot_fds(&[file]) {
+                    Ok(owned) => owned,
+                    Err(e) => return self.snapshot_clone_failed(e, "present"),
                 };
-                self.enqueue_worker_message(message, vec![owned], WorkerStateEffect::None)
+                self.enqueue_worker_message(message, owned, WorkerStateEffect::None)
             }
             Err(e) => {
                 self.set_last_error(format!("send present: {e}"));
@@ -2048,16 +2054,10 @@ impl SessionState {
             layers: metas,
         };
         if !self.worker_outbound.is_empty() {
-            let mut owned = Vec::with_capacity(files.len());
-            for file in &files {
-                match file.try_clone() {
-                    Ok(f) => owned.push(OwnedFd::from(f)),
-                    Err(e) => {
-                        self.set_last_error(format!("hello snapshot clone: {e}"));
-                        return false;
-                    }
-                }
-            }
+            let owned = match clone_snapshot_fds(&files) {
+                Ok(owned) => owned,
+                Err(e) => return self.snapshot_clone_failed(e, "hello"),
+            };
             return self.enqueue_worker_message(message, owned, WorkerStateEffect::None);
         }
         let fds: Vec<BorrowedFd<'_>> = files.iter().map(|f| f.as_fd()).collect();
@@ -2073,16 +2073,10 @@ impl SessionState {
                 true
             }
             Err(IpcError::WouldBlock) => {
-                let mut owned = Vec::with_capacity(files.len());
-                for file in &files {
-                    match file.try_clone() {
-                        Ok(f) => owned.push(OwnedFd::from(f)),
-                        Err(e) => {
-                            self.set_last_error(format!("hello snapshot clone: {e}"));
-                            return false;
-                        }
-                    }
-                }
+                let owned = match clone_snapshot_fds(&files) {
+                    Ok(owned) => owned,
+                    Err(e) => return self.snapshot_clone_failed(e, "hello"),
+                };
                 self.enqueue_worker_message(message, owned, WorkerStateEffect::None)
             }
             Err(e) => {
@@ -2133,16 +2127,10 @@ impl SessionState {
             layers: metas,
         };
         if !self.worker_outbound.is_empty() {
-            let mut owned = Vec::with_capacity(files.len());
-            for file in &files {
-                match file.try_clone() {
-                    Ok(f) => owned.push(OwnedFd::from(f)),
-                    Err(e) => {
-                        self.set_last_error(format!("scene snapshot clone: {e}"));
-                        return false;
-                    }
-                }
-            }
+            let owned = match clone_snapshot_fds(&files) {
+                Ok(owned) => owned,
+                Err(e) => return self.snapshot_clone_failed(e, "scene"),
+            };
             return self.enqueue_worker_message(message, owned, WorkerStateEffect::None);
         }
         let fds: Vec<BorrowedFd<'_>> = files.iter().map(|f| f.as_fd()).collect();
@@ -2157,16 +2145,10 @@ impl SessionState {
                 true
             }
             Err(IpcError::WouldBlock) => {
-                let mut owned = Vec::with_capacity(files.len());
-                for file in &files {
-                    match file.try_clone() {
-                        Ok(f) => owned.push(OwnedFd::from(f)),
-                        Err(e) => {
-                            self.set_last_error(format!("scene snapshot clone: {e}"));
-                            return false;
-                        }
-                    }
-                }
+                let owned = match clone_snapshot_fds(&files) {
+                    Ok(owned) => owned,
+                    Err(e) => return self.snapshot_clone_failed(e, "scene"),
+                };
                 self.enqueue_worker_message(message, owned, WorkerStateEffect::None)
             }
             Err(e) => {

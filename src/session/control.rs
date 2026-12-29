@@ -29,6 +29,11 @@ impl SessionState {
             .filter(|key| self.wm.contains(*key))
     }
 
+    fn wm_special_capacity_ok(&self, special: SpecialWorkspaceName) -> bool {
+        self.wm.special_workspace_slot(special.as_str()).is_some()
+            || self.wm.special_names().len() < MAX_SPECIAL_WORKSPACES
+    }
+
     fn dispatch_window_command(
         &mut self,
         mut parts: std::str::SplitWhitespace<'_>,
@@ -106,11 +111,8 @@ impl SessionState {
                 if workspace == 0 || workspace > WORKSPACE_COUNT {
                     return ControlDispatch::Reply("err workspace out of range\n".to_string());
                 }
-                if !self.config.wm_enabled {
-                    return ControlDispatch::Reply("err wm disabled\n".to_string());
-                }
-                if self.core.lock_active() || self.lock_phase != SessionLockPhase::Unlocked {
-                    return ControlDispatch::Reply("err locked\n".to_string());
+                if let Some(err) = self.wm_control_ready() {
+                    return ControlDispatch::Reply(err.to_string());
                 }
                 self.wm_handle_command(WmCommand::SwitchWorkspace(workspace - 1));
                 format!("ok wm-workspace {workspace}\n")
@@ -130,11 +132,8 @@ impl SessionState {
                         return ControlDispatch::Reply("err invalid focus direction\n".to_string())
                     }
                 };
-                if !self.config.wm_enabled {
-                    return ControlDispatch::Reply("err wm disabled\n".to_string());
-                }
-                if self.core.lock_active() || self.lock_phase != SessionLockPhase::Unlocked {
-                    return ControlDispatch::Reply("err locked\n".to_string());
+                if let Some(err) = self.wm_control_ready() {
+                    return ControlDispatch::Reply(err.to_string());
                 }
                 self.wm_handle_command(command);
                 format!("ok wm-focus {direction}\n")
@@ -213,9 +212,7 @@ impl SessionState {
                     return ControlDispatch::Reply("err unknown window\n".to_string());
                 };
                 if let Some(target) = special {
-                    if self.wm.special_workspace_slot(target.as_str()).is_none()
-                        && self.wm.special_names().len() >= MAX_SPECIAL_WORKSPACES
-                    {
+                    if !self.wm_special_capacity_ok(target) {
                         return ControlDispatch::Reply("err special workspace limit\n".to_string());
                     }
                 }
@@ -252,9 +249,7 @@ impl SessionState {
                 if let Some(err) = self.wm_control_ready() {
                     return ControlDispatch::Reply(err.to_string());
                 }
-                if self.wm.special_workspace_slot(special.as_str()).is_none()
-                    && self.wm.special_names().len() >= MAX_SPECIAL_WORKSPACES
-                {
+                if !self.wm_special_capacity_ok(special) {
                     return ControlDispatch::Reply("err special workspace limit\n".to_string());
                 }
                 self.wm_handle_command(WmCommand::ToggleSpecial(special));

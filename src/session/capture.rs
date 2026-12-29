@@ -223,6 +223,25 @@ impl SessionState {
         )
     }
 
+    fn capture_common_fields(
+        &self,
+        b: &mut SchemaBuilder,
+        ok: bool,
+        error: Option<ControlErrorCode>,
+    ) {
+        b.bool("ok", ok);
+        b.label("protocol", CONTROL_PROTOCOL);
+        b.u64("protocol_version", u64::from(CONTROL_PROTOCOL_VERSION));
+        b.label("op", "capture");
+        if let Some(code) = error {
+            b.label("error", code.code());
+        }
+        b.label("authority_session_id", &self.authority_session_id);
+        b.u64("authority_state_generation", self.state_generation);
+        b.u64("layout_generation", self.layout_generation);
+        b.u64("presentation_seq", self.core.presented_seq);
+    }
+
     pub(super) fn capture_error_json(
         &self,
         code: ControlErrorCode,
@@ -231,15 +250,7 @@ impl SessionState {
         current_hierarchy_generation: Option<u64>,
     ) -> String {
         let mut b = SchemaBuilder::new(&ERROR_SCHEMA);
-        b.bool("ok", false);
-        b.label("protocol", CONTROL_PROTOCOL);
-        b.u64("protocol_version", u64::from(CONTROL_PROTOCOL_VERSION));
-        b.label("op", "capture");
-        b.label("error", code.code());
-        b.label("authority_session_id", &self.authority_session_id);
-        b.u64("authority_state_generation", self.state_generation);
-        b.u64("layout_generation", self.layout_generation);
-        b.u64("presentation_seq", self.core.presented_seq);
+        self.capture_common_fields(&mut b, false, Some(code));
         if let Some(expected) = expected_hierarchy_generation {
             b.u64("expected_hierarchy_generation", expected);
         }
@@ -268,14 +279,7 @@ impl SessionState {
         byte_len: u64,
     ) -> String {
         let mut b = SchemaBuilder::new(&CAPTURE_SCHEMA);
-        b.bool("ok", true);
-        b.label("protocol", CONTROL_PROTOCOL);
-        b.u64("protocol_version", u64::from(CONTROL_PROTOCOL_VERSION));
-        b.label("op", "capture");
-        b.label("authority_session_id", &self.authority_session_id);
-        b.u64("authority_state_generation", self.state_generation);
-        b.u64("layout_generation", self.layout_generation);
-        b.u64("presentation_seq", self.core.presented_seq);
+        self.capture_common_fields(&mut b, true, None);
         b.u64("window_id", pending.window_id);
         b.u64("width", u64::from(pending.width));
         b.u64("height", u64::from(pending.height));

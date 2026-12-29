@@ -184,67 +184,25 @@ pub(super) fn control_value(
 }
 
 fn parse_options(args: &[String]) -> Result<CliOptions, String> {
-    let mut runtime_dir: Option<PathBuf> = None;
-    let mut json = false;
-    let mut color: Option<ColorChoice> = None;
-    let mut no_animation = false;
-    let mut help = false;
+    let mut common = CommonFlags::new();
     let mut index = 0usize;
     while index < args.len() {
-        match args[index].as_str() {
-            "-h" | "--help" => {
-                if help {
-                    return Err("duplicate flag: --help".to_string());
-                }
-                help = true;
-            }
-            "--json" => {
-                if json {
-                    return Err("duplicate flag: --json".to_string());
-                }
-                json = true;
-            }
-            "--no-animation" => {
-                if no_animation {
-                    return Err("duplicate flag: --no-animation".to_string());
-                }
-                no_animation = true;
-            }
-            "--runtime-dir" => {
-                if runtime_dir.is_some() {
-                    return Err("duplicate flag: --runtime-dir".to_string());
-                }
-                let value = take_value(args, &mut index, "--runtime-dir")?;
-                if value.is_empty() {
-                    return Err("invalid --runtime-dir: empty path".to_string());
-                }
-                runtime_dir = Some(PathBuf::from(value));
-            }
-            "--color" => {
-                if color.is_some() {
-                    return Err("duplicate flag: --color".to_string());
-                }
-                let value = take_value(args, &mut index, "--color")?;
-                color =
-                    Some(ColorChoice::parse(&value).ok_or_else(|| {
-                        "invalid --color: expected auto|always|never".to_string()
-                    })?);
-            }
-            other if other.starts_with('-') => {
-                return Err(format!("unknown argument: {other}"));
-            }
-            other => {
-                return Err(format!("unexpected positional argument: {other}"));
-            }
+        if !common.try_consume(args, &mut index)? {
+            let other = args[index].as_str();
+            return Err(if other.starts_with('-') {
+                format!("unknown argument: {other}")
+            } else {
+                format!("unexpected positional argument: {other}")
+            });
         }
         index += 1;
     }
     Ok(CliOptions {
-        runtime_dir,
-        json,
-        color: color.unwrap_or(ColorChoice::Auto),
-        no_animation,
-        help,
+        runtime_dir: common.runtime_dir().map(Path::to_path_buf),
+        json: common.json(),
+        color: common.color(),
+        no_animation: common.no_animation(),
+        help: common.help(),
     })
 }
 

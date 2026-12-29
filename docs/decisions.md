@@ -13404,3 +13404,95 @@ integration or model is implemented.
   or leaks, worker recovery loses resized geometry, adapter translation
   skips a pinned resize or accepts an over-bound/optioned resize, or pinned
   counts/budgets regress.
+
+## D186 — Behavior-preserving consolidation and allocation cleanup
+
+- **Findings.** After D185 the permanent budgets were effectively full:
+  authority production 43,068/43,100 SLOC (32 headroom), complete deployment
+  53,790/53,800 SLOC (10 headroom), Hyprland adapter stripped 531,328/536,000
+  B (4.7 KiB headroom), and Lua shim 798/800 lines. The remaining duplication
+  was routine and local: a duplicated status option parser beside
+  `CommonFlags`, array-of-strings field tables formatted one item per line,
+  repeated `format!`/`format_args!` buffer construction in the external
+  adapters, duplicated snapshot descriptor clone loops in `session/mod.rs`,
+  repeated WM readiness/special-capacity checks in `session/control.rs`,
+  duplicated configured-window extraction in `session/status.rs`, and
+  repeated `io::Error::new` constructors in `output.rs`/`ctl.rs`.
+- **Changes (behavior-preserving only).**
+  - `src/cli/mod.rs`: status option parsing now reuses `CommonFlags`
+    (duplicate/unknown/empty-path/invalid-color messages and ordering kept).
+  - `src/cli/events.rs` and `src/control_cli.rs`: event human field lists are
+    whitespace-delimited `concat!` strings consumed in the same order;
+    capture human output and generation error fields render through loops
+    with identical key order/spacing.
+  - `src/compat_adapter/hypr_ipc.rs`: JSON/event writers use direct `write!`
+    into the owned buffers; workspace/special identity helpers borrow names
+    instead of cloning/formatting them; active-special ids format as
+    integers; output bytes unchanged.
+  - `src/compat_adapter/protocol.rs`: `encode_install` writes each line with
+    `writeln!`/`write!` instead of per-record `format!` strings; the wire
+    text is byte-identical.
+  - `src/output.rs` and `src/ctl.rs`: shared `invalid_input`/`io_error`
+    constructors replace repeated `io::Error::new` blocks with the same
+    kinds/messages.
+  - `src/session/mod.rs`: one `clone_snapshot_fds` free helper and
+    `snapshot_clone_failed` method replace six duplicated descriptor clone
+    loops (raw 6,719 -> 6,701; exact `what snapshot clone: error` text and
+    first-error stop order preserved).
+  - `src/session/control.rs`: one `wm_special_capacity_ok` helper and the
+    existing `wm_control_ready` check replace duplicated WM-disabled,
+    locked and special-capacity guards (same messages/order).
+  - `src/session/control_plane.rs`/`src/session/status.rs`: existing
+    `control_window_configure` is `pub(super)` and reused by status layout
+    formatting for the identical `(configured width, height, active)` tuple.
+  - `src/session/capture.rs`: one `capture_common_fields` schema prefix helper
+    emits the identical ordered capture/error fields including `error` on
+    the error schema.
+  - Lua shim was intentionally left at 798/800 lines: remaining lines are
+    real validation/classification logic and no behavior-identical
+    consolidation was safe/readable.
+- **Constraints preserved.** No new crate/dependency, no package addition, no
+  protocol/wire/CLI/status/diagnose field/count or log format change, no
+  test edits, no move/exclusion of production code, no ceiling revision, and
+  no WM/lock/recovery semantics change.
+- **Validation (fresh bounded lab, `./lab/run` only).** `doctor-1798549375`
+  PASS; `fmt-1798550033` PASS; `clippy-1798550036` PASS; full
+  `test-1798549949` **613 passed / 0 failed / 49 ignored** (81 s, peak
+  2,723,745,792 B, swap.max=0, oom_kill=0);
+  `usability-court-1798550055`/`-1798550168` PASS 1/0 each;
+  `lua-adapter-court-1798550068` PASS (`records=206 native=67 aliases=88
+  globals=51 skipped=46`); `omarchy-court-1798550076` PASS 9/0;
+  `lock-court-1798550157` PASS 4/0; `wm-court-1798550161` PASS 2/0;
+  `capture-court-1798550165` PASS 1/0; `budget-1798550176` PASS
+  (`budget_verdict=PASS`, 51 s, peak 1,121,812,480 B, swap.max=0,
+  oom_kill=0); `footprint-1798550230` `budget_verdict=yes`.
+- **Budget/footprint numbers (no ceiling revised).** Authority production
+  **43,068 -> 42,992 / 43,100 SLOC** (-76; headroom 108; top module
+  5,414 -> 5,394/6,000); `src/session/mod.rs` raw **6,719 -> 6,701/6,830**
+  (-18; headroom 129); control.rs 3,135/3,180 unchanged; control_presentation
+  487/500 unchanged; control_plane 1,916/2,050 unchanged; control_cli
+  **1,190 -> 1,165/1,300** (-25); adapter Rust **4,303 -> 4,292 / 4,400**
+  (-11: `hypr_ipc.rs` 1,360 -> 1,353, `protocol.rs` 1,057 -> 1,053); Lua
+  shim **798/800** unchanged; client presentation **3,217 -> 3,160 / 3,300**
+  (-57: `events.rs` 376 -> 361, `mod.rs` 256 -> 214); renderer 1,936/1,980
+  unchanged; nested presenter 1,266/1,300 unchanged; deployment
+  **53,790 -> 53,646 / 53,800 SLOC** (-144; headroom 154). Authority
+  unstripped **36,306,456 -> 36,261,928/37,300,000 B** (-44,528 B); stripped
+  **4,249,088 -> 4,243,192/4,300,000 B** (-5,896 B; headroom 56,808 B);
+  deployment stripped **5,407,464 -> 5,400,160/5,430,000 B** (-7,304 B;
+  headroom 29,840 B); Lua adapter **2,118,432 -> 2,115,144/2,500,000 B** and
+  **627,048 -> 626,816/1,048,576 B**; Hyprland adapter **1,973,984 ->
+  1,966,496/2,050,000 B** and **531,328 -> 530,152/536,000 B** (-1,176 B;
+  headroom 5,848 B); deps 64/70/125; ready RSS 5,572/6,144 KiB (budget),
+  baseline 5,584/6,144 KiB (footprint) — RSS varies run to run and no
+  improvement claim is made; idle CPU 0 ns / 0 ctx.
+- **Non-claims / SKIPs.** This is a source/binary-size consolidation, not a
+  performance claim. The informational `split_cpu_budget_5pct=FAIL` bench
+  line (software SHM overhead comparison, not a gate) was already present in
+  the baseline and is unchanged; budget/perf/interference gates pass.
+  Physical GPU/DRM/input/seat/login and all existing D185 non-claims remain
+  unverified.
+- **Reverse if:** any status/diagnose field or count, installed binding count
+  (`records=206 native=67 aliases=88 globals=51 skipped=46`), wire/log/CLI
+  output, worker-recovery/lock/WM/real-app behavior or a budget ceiling
+  regresses, or any consolidation reduces readability.

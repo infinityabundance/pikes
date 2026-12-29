@@ -102,17 +102,7 @@ impl SessionState {
                 let scene = self.core.scene.get(key);
                 let src_w = scene.map(|layer| layer.width).unwrap_or(0);
                 let src_h = scene.map(|layer| layer.height).unwrap_or(0);
-                let record = self
-                    .surfaces
-                    .get(key)
-                    .and_then(|surface| self.xdg_records.get(&surface.id()));
-                let (cfg_w, cfg_h, cfg_active) = match record {
-                    Some(record) => {
-                        let (w, h) = record.configured_size.unwrap_or((0, 0));
-                        (w, h, record.configured_active)
-                    }
-                    None => (0, 0, false),
-                };
+                let (cfg_w, cfg_h, cfg_active) = self.control_window_configure(*key);
                 let focused = self.wm.focused_in(workspace) == Some(*key);
                 let visible = workspace == displayed && !tile.is_empty();
                 if !text.is_empty() {

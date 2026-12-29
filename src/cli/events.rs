@@ -25,26 +25,11 @@ const MIN_INTERVAL_MS: u64 = 20;
 const MAX_INTERVAL_MS: u64 = 1_000;
 const MAX_PAGES_PER_CYCLE: usize = 16;
 
-const EVENT_HUMAN_FIELDS: [&str; 18] = [
-    "action",
-    "outcome",
-    "txn",
-    "new_txn",
-    "target_txn",
-    "scene_generation",
-    "acked_scene_generation",
-    "layout_generation",
-    "presentation_seq",
-    "event",
-    "from",
-    "to",
-    "reason",
-    "session_id",
-    "confirmation_level",
-    "window_id",
-    "width",
-    "height",
-];
+const EVENT_HUMAN_FIELDS: &str = concat!(
+    "action outcome txn new_txn target_txn scene_generation acked_scene_generation ",
+    "layout_generation presentation_seq event from to reason session_id confirmation_level ",
+    "window_id width height",
+);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct EventsOptions {
@@ -222,7 +207,7 @@ pub(super) fn format_event_human(event: &JsonValue, style: Option<&Style>) -> St
     let mut line = format!(
         "{seq_rendered} epoch={epoch} gen={generation} layout_gen={layout_generation} {kind_rendered}"
     );
-    for key in EVENT_HUMAN_FIELDS {
+    for key in EVENT_HUMAN_FIELDS.split_whitespace() {
         if let Some(value) = event.field(key) {
             if let Some(text) = scalar_display(value) {
                 line.push(' ');

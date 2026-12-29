@@ -43,6 +43,10 @@ const CHECKSUM_OFFSET: usize = 40;
 const CHECKSUM_LEN: usize = 8;
 const READ_RETRIES: usize = 64;
 
+fn invalid_input(message: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, message)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct OutputHeader {
     pub version: u16,
@@ -179,9 +183,8 @@ pub fn create_output_file(path: &Path, width: u32, height: u32) -> io::Result<Fi
     let header = OutputHeader::invalid(0, width, height);
     let pixels = header
         .pixel_bytes()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid output geometry"))?;
-    let total = file_len_for_pixels(pixels)
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "output size overflow"))?;
+        .ok_or_else(|| invalid_input("invalid output geometry"))?;
+    let total = file_len_for_pixels(pixels).ok_or_else(|| invalid_input("output size overflow"))?;
     file.set_len(total as u64)?;
     file.write_all_at(&header.encode_record(0), 0)?;
     Ok(file)
@@ -201,28 +204,21 @@ fn write_frame_with_hook<F: FnOnce()>(
     between: F,
 ) -> io::Result<()> {
     if header.seq == 0 {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
+        return Err(invalid_input(
             "frame sequence 0 is reserved for invalid output",
         ));
     }
     let slot_bytes = header
         .pixel_bytes()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid output geometry"))?;
+        .ok_or_else(|| invalid_input("invalid output geometry"))?;
     if pixels.len() != slot_bytes {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "pixel buffer length mismatch",
-        ));
+        return Err(invalid_input("pixel buffer length mismatch"));
     }
-    let expected_len = file_len_for_pixels(slot_bytes)
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "output size overflow"))?;
+    let expected_len =
+        file_len_for_pixels(slot_bytes).ok_or_else(|| invalid_input("output size overflow"))?;
     let actual_len = file.metadata()?.len();
     if actual_len < expected_len as u64 {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "output file shorter than declared geometry",
-        ));
+        return Err(invalid_input("output file shorter than declared geometry"));
     }
 
     // Select the slot not referenced by the currently published header so the
@@ -233,10 +229,7 @@ fn write_frame_with_hook<F: FnOnce()>(
                 || current.height != header.height
                 || current.format != header.format
             {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "frame geometry does not match output file",
-                ));
+                return Err(invalid_input("frame geometry does not match output file"));
             }
             if slot == 0 {
                 1
@@ -246,8 +239,8 @@ fn write_frame_with_hook<F: FnOnce()>(
         }
         None => (header.seq & 1) as u8,
     };
-    let offset = slot_offset(new_slot, slot_bytes)
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "slot offset overflow"))?;
+    let offset =
+        slot_offset(new_slot, slot_bytes).ok_or_else(|| invalid_input("slot offset overflow"))?;
     file.write_all_at(pixels, offset as u64)?;
     between();
     file.write_all_at(&header.encode_record(new_slot), 0)
@@ -280,25 +273,19 @@ impl FrameWriterState {
     /// than the declared geometry or has mismatched geometry.
     pub fn new(file: &File, width: u32, height: u32) -> io::Result<Self> {
         let header = OutputHeader::invalid(0, width, height);
-        let slot_bytes = header.pixel_bytes().ok_or_else(|| {
-            io::Error::new(io::ErrorKind::InvalidInput, "invalid output geometry")
-        })?;
-        let expected_len = file_len_for_pixels(slot_bytes)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "output size overflow"))?;
+        let slot_bytes = header
+            .pixel_bytes()
+            .ok_or_else(|| invalid_input("invalid output geometry"))?;
+        let expected_len =
+            file_len_for_pixels(slot_bytes).ok_or_else(|| invalid_input("output size overflow"))?;
         let actual_len = file.metadata()?.len();
         if actual_len < expected_len as u64 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "output file shorter than declared geometry",
-            ));
+            return Err(invalid_input("output file shorter than declared geometry"));
         }
         let last_slot = match read_record(file)? {
             Some((current, slot)) => {
                 if current.width != width || current.height != height {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        "frame geometry does not match output file",
-                    ));
+                    return Err(invalid_input("frame geometry does not match output file"));
                 }
                 slot
             }
@@ -321,8 +308,7 @@ impl FrameWriterState {
         pixels: &[u8],
     ) -> io::Result<()> {
         if header.seq == 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
+            return Err(invalid_input(
                 "frame sequence 0 is reserved for invalid output",
             ));
         }
@@ -330,20 +316,14 @@ impl FrameWriterState {
             || header.height != self.height
             || header.format != self.format
         {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "frame geometry does not match output file",
-            ));
+            return Err(invalid_input("frame geometry does not match output file"));
         }
         if pixels.len() != self.slot_bytes {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "pixel buffer length mismatch",
-            ));
+            return Err(invalid_input("pixel buffer length mismatch"));
         }
         let new_slot = if self.last_slot == 0 { 1 } else { 0 };
         let offset = slot_offset(new_slot, self.slot_bytes)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "slot offset overflow"))?;
+            .ok_or_else(|| invalid_input("slot offset overflow"))?;
         file.write_all_at(pixels, offset as u64)?;
         file.write_all_at(&header.encode_record(new_slot), 0)?;
         self.last_slot = new_slot;

@@ -16,6 +16,10 @@ pub const MAX_CTL_RESPONSE_BYTES: usize = 64 * 1024;
 /// Client-side hard cap specifically for the bounded `diagnose` response.
 pub const MAX_DIAGNOSE_RESPONSE_BYTES: usize = 8 * 1024;
 
+fn io_error(kind: io::ErrorKind, message: &'static str) -> io::Error {
+    io::Error::new(kind, message)
+}
+
 pub fn ctl_request(runtime_dir: &Path, command: &str) -> io::Result<String> {
     ctl_request_bounded(runtime_dir, command, MAX_CTL_RESPONSE_BYTES)
 }
@@ -38,7 +42,7 @@ pub fn ctl_request_bounded(
     let mut limited = stream.take((max_bytes as u64).saturating_add(1));
     limited.read_to_string(&mut out)?;
     if out.len() > max_bytes {
-        return Err(io::Error::new(
+        return Err(io_error(
             io::ErrorKind::InvalidData,
             "ctl response exceeds bound",
         ));
@@ -83,7 +87,7 @@ fn validate_control_request(request_json: &str) -> io::Result<()> {
         .any(|b| b == b'\n' || b == b'\r' || b == 0)
         || request_json.len() > 400
     {
-        return Err(io::Error::new(
+        return Err(io_error(
             io::ErrorKind::InvalidInput,
             "control request exceeds bound or contains a newline",
         ));
@@ -125,7 +129,7 @@ pub fn control_request_with_fd(
         }
         if result.bytes > 0 {
             if out.len() + result.bytes > MAX_CTL_RESPONSE_BYTES {
-                return Err(io::Error::new(
+                return Err(io_error(
                     io::ErrorKind::InvalidData,
                     "ctl response exceeds bound",
                 ));
@@ -137,7 +141,7 @@ pub fn control_request_with_fd(
         }
     }
     let text = String::from_utf8(out)
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "ctl response not utf8"))?;
+        .map_err(|_| io_error(io::ErrorKind::InvalidData, "ctl response not utf8"))?;
     Ok((text, received_fd))
 }
 

@@ -5,6 +5,7 @@
 #![allow(dead_code)]
 
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 
 pub const ADAPTER_PROTOCOL_VERSION: u32 = 3;
 pub const HELLO_LINE: &str = "hello 3\n";
@@ -1037,31 +1038,26 @@ pub fn translate(report: &ShimReport, alias_prefix: &str) -> Result<Translation,
 /// Encode an atomic install request for the authority's private adapter socket.
 pub fn encode_install(token: u64, translation: &Translation) -> String {
     let mut out = String::new();
-    out.push_str(&format!("install {token} {}\n", translation.bindings.len()));
+    let _ = writeln!(out, "install {token} {}", translation.bindings.len());
     for binding in &translation.bindings {
-        let opts = encode_options(binding.options);
+        let _ = write!(out, "rec {} {} ", binding.modifiers, binding.keycode);
         match &binding.action {
-            WireAction::Native(native) => out.push_str(&format!(
-                "rec {} {} native {}{}\n",
-                binding.modifiers,
-                binding.keycode,
-                native.wire_token(),
-                opts
-            )),
-            WireAction::Alias(alias) => out.push_str(&format!(
-                "rec {} {} alias {}{}\n",
-                binding.modifiers, binding.keycode, alias, opts
-            )),
-            WireAction::Global(target) => out.push_str(&format!(
-                "rec {} {} global {}{}\n",
-                binding.modifiers, binding.keycode, target, opts
-            )),
+            WireAction::Native(native) => {
+                let _ = write!(out, "native {}", native.wire_token());
+            }
+            WireAction::Alias(alias) => {
+                let _ = write!(out, "alias {alias}");
+            }
+            WireAction::Global(target) => {
+                let _ = write!(out, "global {target}");
+            }
         }
+        let _ = writeln!(out, "{}", encode_options(binding.options));
     }
     for (key, value) in &translation.config_values {
-        out.push_str(&format!("cfg {key} {value}\n"));
+        let _ = writeln!(out, "cfg {key} {value}");
     }
-    out.push_str(&format!("end {token}\n"));
+    let _ = writeln!(out, "end {token}");
     out
 }
 

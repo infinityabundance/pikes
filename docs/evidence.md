@@ -13271,3 +13271,71 @@ no host devices, no Python). Artifacts are fresh under `lab/artifacts/`.
   focus or mutates floating/fullscreen/locked state, fails to survive worker
   replacement, skips a pinned record or accepts an over-bound/optioned one,
   or pinned install counts/budgets drift.
+
+### D186 evidence — behavior-preserving consolidation and allocation cleanup
+
+- **Scope / behavior.** No contract or behavior change; tests and courts were
+  run unchanged. Production edits only: `src/cli/mod.rs` reuses `CommonFlags`
+  for status option parsing; `src/cli/events.rs` and `src/control_cli.rs`
+  compact identical ordered event/capture/error field rendering into
+  whitespace-delimited field lists and loops; `src/compat_adapter/hypr_ipc.rs`
+  writes JSON/events with `write!` and borrows workspace/special names
+  instead of cloning; `src/compat_adapter/protocol.rs` `encode_install`
+  writes directly without per-record `format!`; `src/output.rs`/`src/ctl.rs`
+  share `io::Error` constructors; `src/session/mod.rs` consolidates six
+  snapshot descriptor clone loops; `src/session/control.rs` reuses
+  `wm_control_ready` and adds `wm_special_capacity_ok`;
+  `src/session/status.rs` reuses `control_window_configure`;
+  `src/session/capture.rs` shares `capture_common_fields`. Lua shim stays
+  798/800 lines (remaining logic left untouched). No crate, dependency,
+  protocol version, diagnose schema (still 76 fields), status fields,
+  installed counts, log formats or protocol wire text changed.
+- **Baseline -> after production SLOC.** Authority **43,068 -> 42,992 /
+  43,100** (-76; 49 files; headroom 32 -> 108; top module 5,414 -> 5,394);
+  `src/session/mod.rs` raw **6,719 -> 6,701/6,830** (-18); control.rs
+  3,135/3,180 unchanged; control_presentation 487/500 unchanged;
+  control_plane 1,916/2,050 unchanged; control_cli **1,190 -> 1,165/1,300**;
+  adapter Rust **4,303 -> 4,292/4,400** (`hypr_ipc.rs` 1,360 -> 1,353,
+  `protocol.rs` 1,057 -> 1,053); Lua shim **798/800** unchanged; client
+  presentation **3,217 -> 3,160/3,300** (`events.rs` 376 -> 361, `mod.rs`
+  256 -> 214); renderer 1,936/1,980 and nested presenter 1,266/1,300
+  unchanged; complete deployment **53,790 -> 53,646 / 53,800** (-144;
+  headroom 10 -> 154).
+- **Baseline -> after binaries / RSS.** Authority unstripped **36,306,456 ->
+  36,261,928 / 37,300,000 B** (-44,528 B), stripped **4,249,088 ->
+  4,243,192 / 4,300,000 B** (-5,896 B; headroom 50,912 -> 56,808 B);
+  deployment stripped **5,407,464 -> 5,400,160 / 5,430,000 B** (-7,304 B;
+  headroom 22,536 -> 29,840 B); Lua adapter **2,118,432 -> 2,115,144 /
+  2,500,000 B** and **627,048 -> 626,816 / 1,048,576 B**; Hyprland adapter
+  **1,973,984 -> 1,966,496 / 2,050,000 B** and **531,328 -> 530,152 /
+  536,000 B** (-1,176 B; headroom 4,672 -> 5,848 B); deps 64/70/125
+  unchanged; ready RSS **5,300 -> 5,572/6,144 KiB** (budget) and baseline
+  **5,432 -> 5,584/6,144 KiB** (footprint). RSS varies between runs; all
+  values stay under the unchanged ceiling and no RSS improvement is claimed.
+  Idle CPU 0 ns / 0 ctx switches in both.
+- **Commands actually run (bounded lab, `./lab/run` only).** `doctor`
+  `doctor-1798549375` PASS; baseline `budget-1798549383` PASS and
+  `footprint-1798549390` `budget_verdict=yes`; final `fmt` `fmt-1798550033`
+  PASS; `clippy` `clippy-1798550036` PASS; full `test-1798549949` **613
+  passed / 0 failed / 49 ignored** (81 s, peak 2,723,745,792 B, swap.max=0,
+  oom_kill=0); `usability-court-1798550055` PASS 1/0 and
+  `usability-court-1798550168` PASS 1/0 (system-effect scenarios SKIP for
+  absent audio/brightness/screenshot services as before);
+  `lua-adapter-court-1798550068` PASS (real Lua 5.5.1, 206 records = 67
+  native + 88 aliases + 51 globals, 46 skipped; scratchpad and keyboard
+  resize proofs preserved); `omarchy-court-1798550076` PASS 9/0;
+  `lock-court-1798550157` PASS 4/0; `wm-court-1798550161` PASS 2/0;
+  `capture-court-1798550165` PASS 1/0; final `budget-1798550176` PASS
+  (`budget_verdict=PASS`, 51 s, peak 1,121,812,480 B, swap.max=0,
+  oom_kill=0, idle CPU 0 ns / 0 ctx); final `footprint-1798550230`
+  `budget_verdict=yes`. The benchmark's informational
+  `split_cpu_budget_5pct=FAIL` line was also emitted by the baseline run
+  (software SHM overhead comparison, not a gate); the budget/perf/
+  interference tests pass.
+- **Remaining unverified / SKIPs.** No new behavior was introduced to verify;
+  full equivalence beyond the default suite and listed courts is not proven
+  by construction. Lua shim remains at 798/800 lines and was not modified.
+  Physical GPU/DRM/input/seat/login and D185 non-claims remain unverified.
+- **Reverse if:** any externally observed contract (status/diagnose fields or
+  counts, installed binding counts, wire/log/CLI bytes), recovery/lock/WM
+  behavior, or budget headroom regresses.
