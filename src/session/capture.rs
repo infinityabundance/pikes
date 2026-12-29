@@ -46,12 +46,39 @@ pub(super) struct PendingCapture {
     window_id: u64,
     width: u32,
     height: u32,
+    origin_x: i32,
+    origin_y: i32,
     layers: u32,
     content_generation: u64,
     geometry_generation: u64,
+    hierarchy_generation: u64,
     worker_epoch: u64,
     output_fd: OwnedFd,
     started: Instant,
+}
+
+pub(super) struct CaptureStartError {
+    pub code: ControlErrorCode,
+    pub expected_hierarchy_generation: Option<u64>,
+    pub current_hierarchy_generation: Option<u64>,
+}
+
+impl CaptureStartError {
+    fn code(code: ControlErrorCode) -> Self {
+        Self {
+            code,
+            expected_hierarchy_generation: None,
+            current_hierarchy_generation: None,
+        }
+    }
+
+    fn stale_hierarchy(expected: u64, current: u64) -> Self {
+        Self {
+            code: ControlErrorCode::StaleHierarchyGeneration,
+            expected_hierarchy_generation: Some(expected),
+            current_hierarchy_generation: Some(current),
+        }
+    }
 }
 
 pub(super) struct CaptureDone {
@@ -196,11 +223,24 @@ impl SessionState {
         &self,
         code: ControlErrorCode,
         freshness: Option<&str>,
+        expected_hierarchy_generation: Option<u64>,
+        current_hierarchy_generation: Option<u64>,
     ) -> String {
-        self.capture_error_json(code, freshness)
+        self.capture_error_json(
+            code,
+            freshness,
+            expected_hierarchy_generation,
+            current_hierarchy_generation,
+        )
     }
 
-    fn capture_error_json(&self, code: ControlErrorCode, freshness: Option<&str>) -> String {
+    fn capture_error_json(
+        &self,
+        code: ControlErrorCode,
+        freshness: Option<&str>,
+        expected_hierarchy_generation: Option<u64>,
+        current_hierarchy_generation: Option<u64>,
+    ) -> String {
         let mut b = SchemaBuilder::new(&ERROR_SCHEMA);
         b.bool("ok", false);
         b.label("protocol", CONTROL_PROTOCOL);
@@ -211,6 +251,12 @@ impl SessionState {
         b.u64("authority_state_generation", self.state_generation);
         b.u64("layout_generation", self.layout_generation);
         b.u64("presentation_seq", self.core.presented_seq);
+        if let Some(expected) = expected_hierarchy_generation {
+            b.u64("expected_hierarchy_generation", expected);
+        }
+        if let Some(current) = current_hierarchy_generation {
+            b.u64("current_hierarchy_generation", current);
+        }
         if let Some(freshness) = freshness {
             b.label("freshness", freshness);
         }
@@ -244,6 +290,9 @@ impl SessionState {
         b.u64("window_id", pending.window_id);
         b.u64("width", u64::from(pending.width));
         b.u64("height", u64::from(pending.height));
+        b.i64("origin_x", i64::from(pending.origin_x));
+        b.i64("origin_y", i64::from(pending.origin_y));
+        b.u64("hierarchy_generation", pending.hierarchy_generation);
         b.label("format", CAPTURE_FORMAT);
         b.label("hash_algorithm", CAPTURE_HASH_ALGORITHM);
         b.label("image_hash", &format!("{hash:016x}"));
@@ -256,8 +305,9 @@ impl SessionState {
         b.label("materializer", "presentation_worker");
         b.u64("layers", u64::from(pending.layers));
         b.label("fd_mode", "scm_rights");
-        b.finish()
-            .unwrap_or_else(|_| self.capture_error_json(ControlErrorCode::InternalError, None))
+        b.finish().unwrap_or_else(|_| {
+            self.capture_error_json(ControlErrorCode::InternalError, None, None, None)
+        })
     }
 
     fn capture_journal(
@@ -281,6 +331,8 @@ impl SessionState {
             response: self.capture_error_json(
                 ControlErrorCode::CaptureUnavailable,
                 Some(CAPTURE_FRESHNESS_UNAVAILABLE),
+                None,
+                None,
             ),
             fd: None,
         }
@@ -407,9 +459,10 @@ impl SessionState {
         &mut self,
         window_id: u64,
         expected_layout_generation: Option<u64>,
+        expected_hierarchy_generation: Option<u64>,
         expected_session_id: Option<&str>,
         peer: Option<ControlPeer>,
-    ) -> Result<u64, ControlErrorCode> {
+    ) -> Result<u64, CaptureStartError> {
         let reject = |state: &mut SessionState, code: ControlErrorCode| {
             let outcome = if code == ControlErrorCode::CaptureUnavailable {
                 CaptureOutcome::Unavailable
@@ -417,7 +470,7 @@ impl SessionState {
                 CaptureOutcome::Rejected
             };
             state.capture_journal(outcome, window_id, 0, 0);
-            code
+            CaptureStartError::code(code)
         };
         if !peer.is_some_and(|peer| peer.capture) {
             return Err(reject(self, ControlErrorCode::Unauthorized));
@@ -447,9 +500,22 @@ impl SessionState {
         if !self.core.scene.contains_key(&key) {
             return Err(reject(self, ControlErrorCode::WindowGone));
         }
-        let Some((layers, width, height)) = self.capture_hierarchy_layers(key) else {
+        let Some(hierarchy) = self.capture_hierarchy_layers(key) else {
             return Err(reject(self, ControlErrorCode::WindowGone));
         };
+        if let Some(expected) = expected_hierarchy_generation {
+            if expected != hierarchy.hierarchy_generation {
+                let outcome = CaptureOutcome::Rejected;
+                self.capture_journal(outcome, window_id, 0, 0);
+                return Err(CaptureStartError::stale_hierarchy(
+                    expected,
+                    hierarchy.hierarchy_generation,
+                ));
+            }
+        }
+        let layers = hierarchy.layers;
+        let width = hierarchy.width;
+        let height = hierarchy.height;
         let content_generation = capture_content_generation(&layers);
         if !capture_geometry_fits(width, height) {
             return Err(reject(self, ControlErrorCode::CaptureTooLarge));
@@ -490,15 +556,20 @@ impl SessionState {
             self.worker.shadow.remove_capture(capture_id);
             self.flush_arena_retire();
             self.capture_journal(CaptureOutcome::Unavailable, window_id, width, height);
-            return Err(ControlErrorCode::CaptureUnavailable);
+            return Err(CaptureStartError::code(
+                ControlErrorCode::CaptureUnavailable,
+            ));
         }
         let pending = PendingCapture {
             window_id,
             width,
             height,
+            origin_x: hierarchy.origin_x,
+            origin_y: hierarchy.origin_y,
             layers: layers.len() as u32,
             content_generation,
             geometry_generation: self.layout_generation,
+            hierarchy_generation: hierarchy.hierarchy_generation,
             worker_epoch: self.core.epoch.0,
             output_fd,
             started: Instant::now(),

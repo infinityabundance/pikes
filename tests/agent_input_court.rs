@@ -76,6 +76,7 @@ fn input(
     let command = ControlCommand::Input {
         window_id,
         expected_layout_generation: layout,
+        expected_hierarchy_generation: None,
         expected_session_id: session.to_string(),
         action,
     };
@@ -449,7 +450,7 @@ fn agent_input_court_matrix_summary() {
     );
     assert!(client.protocol_error().is_none());
     println!(
-        "agent-input-court: PASS backend=software-headless protocol_version=5 \
+        "agent-input-court: PASS backend=software-headless protocol_version=6 \
 authorization=default_deny+input_capability window_local_click=dispatched \
 key_tap=delivered modifiers=temporary_restored content_generation=changed_on_commit \
 geometry_generation=layout_generation lock=engaging/locked/unlocked_rejected \

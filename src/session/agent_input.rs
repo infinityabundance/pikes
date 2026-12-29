@@ -66,9 +66,36 @@ impl SessionState {
             self.layout_generation,
             self.core.presented_seq,
             expected_layout_generation,
+            None,
+            None,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn input_reject_hierarchy(
+        &mut self,
+        code: ControlErrorCode,
+        action: InputAction,
+        window_id: u64,
+        expected_layout_generation: Option<u64>,
+        expected_hierarchy_generation: Option<u64>,
+        current_hierarchy_generation: Option<u64>,
+    ) -> String {
+        self.input_journal(AgentInputOutcome::Rejected, action.kind(), window_id);
+        render_error_json(
+            "input",
+            code,
+            &self.authority_session_id,
+            self.state_generation,
+            self.layout_generation,
+            self.core.presented_seq,
+            expected_layout_generation,
+            expected_hierarchy_generation,
+            current_hierarchy_generation,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn input_success(
         &mut self,
         window_id: u64,
@@ -77,6 +104,7 @@ impl SessionState {
         dispatched_events: u64,
         content_generation: u64,
         geometry_generation: u64,
+        hierarchy_generation: u64,
     ) -> String {
         let outcome = match status {
             INPUT_STATUS_DISPATCHED => AgentInputOutcome::Dispatched,
@@ -103,6 +131,7 @@ impl SessionState {
         b.u64("input_seq", input_seq);
         b.u64("content_generation", content_generation);
         b.u64("geometry_generation", geometry_generation);
+        b.u64("hierarchy_generation", hierarchy_generation);
         match b.finish() {
             Ok(json) => json,
             Err(_) => render_error_json(
@@ -112,6 +141,8 @@ impl SessionState {
                 self.state_generation,
                 self.layout_generation,
                 self.core.presented_seq,
+                None,
+                None,
                 None,
             ),
         }
@@ -158,6 +189,7 @@ impl SessionState {
         &mut self,
         window_id: u64,
         expected_layout_generation: Option<u64>,
+        expected_hierarchy_generation: Option<u64>,
         expected_session_id: &str,
         action: InputAction,
         peer: Option<ControlPeer>,
@@ -220,8 +252,7 @@ impl SessionState {
                 expected_layout_generation,
             );
         }
-        let Some((layers, content_width, content_height)) = self.capture_hierarchy_layers(root)
-        else {
+        let Some(hierarchy) = self.capture_hierarchy_layers(root) else {
             return self.input_reject(
                 ControlErrorCode::WindowGone,
                 action,
@@ -229,8 +260,21 @@ impl SessionState {
                 expected_layout_generation,
             );
         };
-        let content_generation = capture_content_generation(&layers);
+        let content_generation = capture_content_generation(&hierarchy.layers);
         let geometry_generation = self.layout_generation;
+        let hierarchy_generation = hierarchy.hierarchy_generation;
+        if let Some(expected) = expected_hierarchy_generation {
+            if expected != hierarchy_generation {
+                return self.input_reject_hierarchy(
+                    ControlErrorCode::StaleHierarchyGeneration,
+                    action,
+                    window_id,
+                    expected_layout_generation,
+                    Some(expected),
+                    Some(hierarchy_generation),
+                );
+            }
+        }
         match action {
             InputAction::Key { keycode, modifiers } => {
                 let Some(focus) = self.input.keyboard_focus() else {
@@ -279,6 +323,7 @@ impl SessionState {
                             count,
                             content_generation,
                             geometry_generation,
+                            hierarchy_generation,
                         )
                     }
                     Err(_) => self.input_reject(
@@ -292,7 +337,7 @@ impl SessionState {
             InputAction::PointerMove { x, y }
             | InputAction::PointerClick { x, y, .. }
             | InputAction::PointerAxis { x, y, .. } => {
-                let Some((origin_x, origin_y, _, _)) = self.placed_toplevel_rect(root) else {
+                let Some((placed_x, placed_y, _, _)) = self.placed_toplevel_rect(root) else {
                     return self.input_reject(
                         ControlErrorCode::WindowGone,
                         action,
@@ -308,9 +353,27 @@ impl SessionState {
                         expected_layout_generation,
                     );
                 }
-                if u64::from(x) >= u64::from(content_width)
-                    || u64::from(y) >= u64::from(content_height)
-                {
+                let min_x = i64::from(hierarchy.origin_x);
+                let min_y = i64::from(hierarchy.origin_y);
+                let Some(max_x) = min_x.checked_add(i64::from(hierarchy.width)) else {
+                    return self.input_reject(
+                        ControlErrorCode::InvalidTarget,
+                        action,
+                        window_id,
+                        expected_layout_generation,
+                    );
+                };
+                let Some(max_y) = min_y.checked_add(i64::from(hierarchy.height)) else {
+                    return self.input_reject(
+                        ControlErrorCode::InvalidTarget,
+                        action,
+                        window_id,
+                        expected_layout_generation,
+                    );
+                };
+                let x64 = i64::from(x);
+                let y64 = i64::from(y);
+                if x64 < min_x || x64 >= max_x || y64 < min_y || y64 >= max_y {
                     return self.input_reject(
                         ControlErrorCode::InvalidTarget,
                         action,
@@ -318,8 +381,17 @@ impl SessionState {
                         expected_layout_generation,
                     );
                 }
-                let dx = i64::from(origin_x).saturating_add(i64::from(x));
-                let dy = i64::from(origin_y).saturating_add(i64::from(y));
+                let (Some(dx), Some(dy)) = (
+                    i64::from(placed_x).checked_add(x64),
+                    i64::from(placed_y).checked_add(y64),
+                ) else {
+                    return self.input_reject(
+                        ControlErrorCode::InvalidTarget,
+                        action,
+                        window_id,
+                        expected_layout_generation,
+                    );
+                };
                 let bound = i64::from(MAX_POINTER_COORD);
                 let (Ok(dx), Ok(dy)) = (i32::try_from(dx), i32::try_from(dy)) else {
                     return self.input_reject(
@@ -377,6 +449,7 @@ impl SessionState {
                             move_count,
                             content_generation,
                             geometry_generation,
+                            hierarchy_generation,
                         )
                     }
                     InputAction::PointerClick { button, .. } => {
@@ -404,6 +477,7 @@ impl SessionState {
                                     total,
                                     content_generation,
                                     geometry_generation,
+                                    hierarchy_generation,
                                 )
                             }
                             InputResult::Applied | InputResult::NoFocus => {
@@ -435,6 +509,7 @@ impl SessionState {
                                     total,
                                     content_generation,
                                     geometry_generation,
+                                    hierarchy_generation,
                                 )
                             }
                             _ => {
@@ -487,6 +562,7 @@ impl SessionState {
                             total,
                             content_generation,
                             geometry_generation,
+                            hierarchy_generation,
                         )
                     }
                     InputAction::Key { .. } => unreachable!(),

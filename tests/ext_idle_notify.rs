@@ -931,6 +931,7 @@ fn idle_notify_agent_target_bound_input_does_not_reset_seat_idle_timer() {
     let command = ControlCommand::Input {
         window_id,
         expected_layout_generation: Some(layout_generation),
+        expected_hierarchy_generation: None,
         expected_session_id: session_id,
         action: InputAction::Key {
             keycode: KEY_A,

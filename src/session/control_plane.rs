@@ -139,6 +139,8 @@ impl SessionState {
             self.layout_generation,
             self.core.presented_seq,
             expected_layout_generation,
+            None,
+            None,
         )
     }
 
@@ -168,6 +170,8 @@ impl SessionState {
                     self.layout_generation,
                     self.core.presented_seq,
                     None,
+                    None,
+                    None,
                 );
                 return ControlDispatch::Reply(format!("{err}\n"));
             }
@@ -182,26 +186,37 @@ impl SessionState {
         if let crate::core::control::ControlCommand::Capture {
             window_id,
             expected_layout_generation,
+            expected_hierarchy_generation,
             expected_session_id,
         } = &command
         {
             return match self.capture_start(
                 *window_id,
                 *expected_layout_generation,
+                *expected_hierarchy_generation,
                 expected_session_id.as_deref(),
                 peer,
             ) {
                 Ok(capture_id) => ControlDispatch::CapturePending(capture_id),
-                Err(code) => {
-                    let freshness =
-                        (code == ControlErrorCode::CaptureUnavailable).then_some("unavailable");
-                    ControlDispatch::Reply(format!("{}\n", self.capture_error_for(code, freshness)))
+                Err(error) => {
+                    let freshness = (error.code == ControlErrorCode::CaptureUnavailable)
+                        .then_some("unavailable");
+                    ControlDispatch::Reply(format!(
+                        "{}\n",
+                        self.capture_error_for(
+                            error.code,
+                            freshness,
+                            error.expected_hierarchy_generation,
+                            error.current_hierarchy_generation,
+                        )
+                    ))
                 }
             };
         }
         if let crate::core::control::ControlCommand::Input {
             window_id,
             expected_layout_generation,
+            expected_hierarchy_generation,
             expected_session_id,
             action,
         } = &command
@@ -209,6 +224,7 @@ impl SessionState {
             let response = self.input_dispatch(
                 *window_id,
                 *expected_layout_generation,
+                *expected_hierarchy_generation,
                 expected_session_id,
                 *action,
                 peer,

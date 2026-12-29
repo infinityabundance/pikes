@@ -12,7 +12,10 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use common::capture::{array_field, bool_field, str_field, u64_field};
+use common::capture::{
+    array_field, assert_capture_error, bool_field, capture_raw, capture_request_json, i64_field,
+    str_field, u64_field,
+};
 use common::surface::{PositionerSpec, SurfaceClient};
 use common::{FixtureLayer, FixtureRegionRect, LayerFixtureClient, LockFixtureClient, SessionProc};
 use pikes::core::control::{
@@ -104,6 +107,29 @@ fn input_cmd(
     let command = ControlCommand::Input {
         window_id,
         expected_layout_generation: layout_gen,
+        expected_hierarchy_generation: None,
+        expected_session_id: session.to_string(),
+        action,
+    };
+    let raw = sess.control(&command.render_request_json());
+    let value = validate_response_envelope(raw.trim())
+        .unwrap_or_else(|e| panic!("non-canonical input response {raw:?}: {e}"));
+    (raw, value)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn input_with_hierarchy(
+    sess: &SessionProc,
+    window_id: u64,
+    session: &str,
+    layout_gen: Option<u64>,
+    hierarchy_gen: Option<u64>,
+    action: InputAction,
+) -> (String, JsonValue) {
+    let command = ControlCommand::Input {
+        window_id,
+        expected_layout_generation: layout_gen,
+        expected_hierarchy_generation: hierarchy_gen,
         expected_session_id: session.to_string(),
         action,
     };
@@ -288,7 +314,7 @@ fn agent_input_authorization_default_deny_capabilities_and_unauthorized() {
     denied_client.pump(Duration::from_millis(50)).expect("pump");
     assert!(denied_client.pointer_buttons().is_empty());
     assert!(denied_client.pointer_enters().is_empty());
-    assert!(raw.contains("\"protocol_version\":5"));
+    assert!(raw.contains("\"protocol_version\":6"));
     // Denied attempts are journaled with action kind/outcome/window_id only.
     let events = agent_input_events(&denied);
     assert!(events.iter().any(|event| {
@@ -370,7 +396,7 @@ fn agent_input_authorization_default_deny_capabilities_and_unauthorized() {
     allowed.wait_epoch_running(1, T);
     let capabilities = allowed.control_cmd(&ControlCommand::Capabilities);
     assert_eq!(str_field(&capabilities, "protocol"), "pikes-control");
-    assert_eq!(u64_field(&capabilities, "protocol_version"), 5);
+    assert_eq!(u64_field(&capabilities, "protocol_version"), 6);
     let operations = array_field(&capabilities, "operations");
     assert_eq!(operations.len(), 8);
     let input_op = operations
@@ -1051,7 +1077,7 @@ fn agent_input_rejects_invalid_bounds_sessions_versions_destroyed_unmapped_and_n
     let (_, missing_session) = input_raw_json(
         &sess,
         &format!(
-            r#"{{"protocol_version":5,"op":"input","window_id":{id},"action":{{"action":"pointer_move","x":1,"y":1}}}}"#
+            r#"{{"protocol_version":6,"op":"input","window_id":{id},"action":{{"action":"pointer_move","x":1,"y":1}}}}"#
         ),
     );
     assert_error(&missing_session, "invalid_request");
@@ -1069,7 +1095,7 @@ fn agent_input_rejects_invalid_bounds_sessions_versions_destroyed_unmapped_and_n
     let (_, zero_window) = input_raw_json(
         &sess,
         &format!(
-            r#"{{"protocol_version":5,"op":"input","window_id":0,"expected_session_id":"{session}","action":{{"action":"pointer_move","x":1,"y":1}}}}"#
+            r#"{{"protocol_version":6,"op":"input","window_id":0,"expected_session_id":"{session}","action":{{"action":"pointer_move","x":1,"y":1}}}}"#
         ),
     );
     assert_error(&zero_window, "invalid_target");
@@ -1080,14 +1106,14 @@ fn agent_input_rejects_invalid_bounds_sessions_versions_destroyed_unmapped_and_n
     let (_, negative_x) = input_raw_json(
         &sess,
         &format!(
-            r#"{{"protocol_version":5,"op":"input","window_id":{id},"expected_session_id":"{session}","action":{{"action":"pointer_move","x":-1,"y":1}}}}"#
+            r#"{{"protocol_version":6,"op":"input","window_id":{id},"expected_session_id":"{session}","action":{{"action":"pointer_move","x":-1,"y":1}}}}"#
         ),
     );
-    assert_error(&negative_x, "invalid_action");
+    assert_error(&negative_x, "invalid_target");
     let (_, oversized_x) = input_raw_json(
         &sess,
         &format!(
-            r#"{{"protocol_version":5,"op":"input","window_id":{id},"expected_session_id":"{session}","action":{{"action":"pointer_move","x":5000,"y":1}}}}"#
+            r#"{{"protocol_version":6,"op":"input","window_id":{id},"expected_session_id":"{session}","action":{{"action":"pointer_move","x":5000,"y":1}}}}"#
         ),
     );
     assert_error(&oversized_x, "invalid_action");
@@ -1107,7 +1133,7 @@ fn agent_input_rejects_invalid_bounds_sessions_versions_destroyed_unmapped_and_n
     let (_, bad_button) = input_raw_json(
         &sess,
         &format!(
-            r#"{{"protocol_version":5,"op":"input","window_id":{id},"expected_session_id":"{session}","action":{{"action":"pointer_click","x":1,"y":1,"button":70000}}}}"#
+            r#"{{"protocol_version":6,"op":"input","window_id":{id},"expected_session_id":"{session}","action":{{"action":"pointer_click","x":1,"y":1,"button":70000}}}}"#
         ),
     );
     assert_error(&bad_button, "invalid_action");
@@ -1125,7 +1151,7 @@ fn agent_input_rejects_invalid_bounds_sessions_versions_destroyed_unmapped_and_n
     let (_, bad_modifiers) = input_raw_json(
         &sess,
         &format!(
-            r#"{{"protocol_version":5,"op":"input","window_id":{id},"expected_session_id":"{session}","action":{{"action":"key","keycode":30,"modifiers":256}}}}"#
+            r#"{{"protocol_version":6,"op":"input","window_id":{id},"expected_session_id":"{session}","action":{{"action":"key","keycode":30,"modifiers":256}}}}"#
         ),
     );
     assert_error(&bad_modifiers, "invalid_action");
@@ -1548,6 +1574,455 @@ fn agent_input_worker_recovery_preserves_identity_delivery_and_truthful_journal(
     sess.quit();
 }
 
+#[test]
+fn agent_input_popup_outside_parent_signed_target_and_hierarchy_generation() {
+    let exe = canonical_exe();
+    let spec = format!("{},capture,input", exe.display());
+    let mut sess = SessionProc::launch_wm_with_controller_spec(1000, 3000, &spec);
+    sess.wait_epoch_running(1, T);
+
+    // A top panel with an exclusive zone shifts the tiled target below y=0 and
+    // click-through input region keeps the signed popup target hittable.
+    let mut bar = LayerFixtureClient::connect(
+        &sess.socket_path,
+        FixtureLayer::Top,
+        "pikes.agent.popup.bar",
+        false,
+    )
+    .expect("connect bar");
+    bar.set_anchor(13);
+    bar.set_size(0, 20);
+    bar.set_exclusive_zone(20);
+    let _ = bar.handshake(T).expect("bar handshake");
+    bar.set_input_region(&[]).expect("bar click-through");
+    bar.commit_solid(PANEL, 320, 20, T).expect("bar frame");
+    wait_quiet(&sess, "top panel mapped");
+
+    // Map the unrelated window first so the target occupies the right tile
+    // with positive desktop x and y placement.
+    let mut other = SurfaceClient::connect(&sess.socket_path, true).expect("connect other");
+    create_toplevel_pattern(
+        &mut other,
+        1,
+        "pikes.agent.popup.other",
+        Some((0, 0, 120, 90)),
+        11,
+        120,
+        90,
+    )
+    .expect("map other");
+    wait_quiet(&sess, "other mapped");
+    let mut target = SurfaceClient::connect(&sess.socket_path, true).expect("connect target");
+    create_toplevel_pattern(
+        &mut target,
+        1,
+        "pikes.agent.popup.target",
+        Some((0, 0, 120, 90)),
+        21,
+        120,
+        90,
+    )
+    .expect("map target");
+    wait_quiet(&sess, "target mapped");
+    let target_id = window_id_for_app(&sess, "pikes.agent.popup.target");
+    let entry = window_entry_for_app(&sess, "pikes.agent.popup.target");
+    let placed_x = entry
+        .field("x")
+        .and_then(JsonValue::as_i64)
+        .expect("target x");
+    let placed_y = entry
+        .field("y")
+        .and_then(JsonValue::as_i64)
+        .expect("target y");
+    assert!(
+        placed_x > 0,
+        "target must be on a positive x tile: {placed_x}"
+    );
+    assert!(placed_y > 0, "target must be below the panel: {placed_y}");
+
+    let left_up = PositionerSpec {
+        width: 40,
+        height: 30,
+        anchor_x: 30,
+        anchor_y: 25,
+        anchor_w: 10,
+        anchor_h: 10,
+        anchor: 5,
+        gravity: 5,
+        adjustment: 0,
+        offset_x: 0,
+        offset_y: 0,
+        reactive: false,
+    };
+    let configure = open_popup(&mut target, 2, 1, &left_up).expect("left/up popup");
+    assert_eq!(configure, (-10, -5, 40, 30));
+    target.commit_solid(2, GREEN, 40, 30).expect("popup frame");
+    target.commit_empty(1).expect("parent commit");
+    wait_quiet(&sess, "popup mapped");
+    let popup_surface = target.surface_id(2).expect("popup surface id");
+    let (session, layout) = session_and_layout(&sess);
+
+    // Negative signed window-relative coordinates route to the popup surface
+    // with popup-local coordinates (x - applied_x, y - applied_y).
+    let (_, click) = input_cmd(
+        &sess,
+        target_id,
+        &session,
+        Some(layout),
+        InputAction::PointerClick {
+            x: -5,
+            y: -2,
+            button: BTN_LEFT,
+        },
+    );
+    let click_events = assert_ok_dispatched(&click, "pointer_click");
+    assert!(click_events >= 3);
+    let hierarchy_gen = u64_field(&click, "hierarchy_generation");
+    assert!(hierarchy_gen > 0);
+    assert_eq!(u64_field(&click, "geometry_generation"), layout);
+    target
+        .wait_until(
+            |s| {
+                s.pointer_enters
+                    .iter()
+                    .any(|(surface, x, y)| *surface == popup_surface && *x == 5.0 && *y == 3.0)
+                    || s.pointer_motions.last().copied() == Some((5.0, 3.0))
+            },
+            T,
+            "popup receives signed local coordinates",
+        )
+        .expect("popup local coords");
+    target
+        .wait_until(|s| s.pointer_buttons.len() >= 2, T, "popup click buttons")
+        .expect("popup click delivery");
+    assert!(placed_x > 0 && placed_y > 0);
+
+    // Content-only animation keeps hierarchy_generation and accepts a pinned
+    // expected hierarchy precondition.
+    let content_before = u64_field(&click, "content_generation");
+    target
+        .commit_pattern(2, 44, 40, 30)
+        .expect("popup animation commit");
+    wait_quiet(&sess, "popup animation presented");
+    let buttons_before = target.pointer_buttons().len();
+    let (_, animated) = input_with_hierarchy(
+        &sess,
+        target_id,
+        &session,
+        None,
+        Some(hierarchy_gen),
+        InputAction::PointerClick {
+            x: -4,
+            y: -2,
+            button: BTN_LEFT,
+        },
+    );
+    assert_ok_dispatched(&animated, "pointer_click");
+    assert_eq!(
+        u64_field(&animated, "hierarchy_generation"),
+        hierarchy_gen,
+        "content-only animation keeps hierarchy generation"
+    );
+    assert_ne!(u64_field(&animated, "content_generation"), content_before);
+    target
+        .wait_until(
+            |s| s.pointer_buttons.len() >= buttons_before + 2,
+            T,
+            "popup animation click",
+        )
+        .expect("animation click");
+    target
+        .wait_until(
+            |s| s.pointer_motions.last().copied() == Some((6.0, 3.0)),
+            T,
+            "popup animation local motion",
+        )
+        .expect("animation local coords");
+
+    // Popup reposition invalidates the old expected hierarchy generation.
+    let moved = PositionerSpec {
+        width: 40,
+        height: 30,
+        anchor_x: 20,
+        anchor_y: 15,
+        anchor_w: 10,
+        anchor_h: 10,
+        anchor: 5,
+        gravity: 5,
+        adjustment: 0,
+        offset_x: 0,
+        offset_y: 0,
+        reactive: true,
+    };
+    let positioner = target.create_positioner(&moved);
+    target
+        .popup_reposition(2, &positioner, 88)
+        .expect("popup reposition");
+    target
+        .wait_repositioned(2, 88, T)
+        .expect("repositioned token");
+    target
+        .wait_popup_configure(2, 2, T)
+        .expect("popup reconfigure");
+    target.wait_configure(2, 2, T).expect("xdg reconfigure");
+    assert_eq!(
+        target.popup_configures(2).last().copied(),
+        Some((-20, -15, 40, 30))
+    );
+    target.ack_latest_configure(2).expect("ack reposition");
+    wait_quiet(&sess, "popup repositioned");
+    let buttons_before_stale = target.pointer_buttons().len();
+    let (_, stale) = input_with_hierarchy(
+        &sess,
+        target_id,
+        &session,
+        None,
+        Some(hierarchy_gen),
+        InputAction::PointerClick {
+            x: -10,
+            y: -5,
+            button: BTN_LEFT,
+        },
+    );
+    assert_error(&stale, "stale_hierarchy_generation");
+    assert_eq!(
+        u64_field(&stale, "expected_hierarchy_generation"),
+        hierarchy_gen
+    );
+    let new_hierarchy_gen = u64_field(&stale, "current_hierarchy_generation");
+    assert_ne!(new_hierarchy_gen, hierarchy_gen);
+    target
+        .pump(Duration::from_millis(30))
+        .expect("pump stale input");
+    assert_eq!(target.pointer_buttons().len(), buttons_before_stale);
+
+    let (_, fresh) = input_with_hierarchy(
+        &sess,
+        target_id,
+        &session,
+        None,
+        Some(new_hierarchy_gen),
+        InputAction::PointerClick {
+            x: -10,
+            y: -5,
+            button: BTN_LEFT,
+        },
+    );
+    assert_ok_dispatched(&fresh, "pointer_click");
+    assert_eq!(u64_field(&fresh, "hierarchy_generation"), new_hierarchy_gen);
+    target
+        .wait_until(
+            |s| s.pointer_buttons.len() >= buttons_before_stale + 2,
+            T,
+            "popup repositioned click",
+        )
+        .expect("repositioned click");
+    target
+        .wait_until(
+            |s| {
+                s.pointer_enters
+                    .iter()
+                    .any(|(surface, x, y)| *surface == popup_surface && *x == 10.0 && *y == 10.0)
+                    || s.pointer_motions.last().copied() == Some((10.0, 10.0))
+            },
+            T,
+            "popup repositioned local coords",
+        )
+        .expect("repositioned local coords");
+
+    // Capture exposes the same signed hierarchy bounds and generation.
+    let capture = capture_raw(
+        &sess.runtime_dir,
+        &capture_request_json(target_id, None, None),
+    );
+    assert!(bool_field(&capture.value, "ok"), "capture: {}", capture.raw);
+    assert_eq!(i64_field(&capture.value, "origin_x"), -20);
+    assert_eq!(i64_field(&capture.value, "origin_y"), -15);
+    assert_eq!(u64_field(&capture.value, "width"), 140);
+    assert_eq!(u64_field(&capture.value, "height"), 105);
+    assert_eq!(
+        u64_field(&capture.value, "hierarchy_generation"),
+        new_hierarchy_gen
+    );
+
+    // Coordinates outside the signed hierarchy bounds reject invalid_target.
+    for (x, y) in [(-25, 0), (-10, 90), (120, 20)] {
+        let (_, outside) = input_with_hierarchy(
+            &sess,
+            target_id,
+            &session,
+            None,
+            None,
+            InputAction::PointerMove { x, y },
+        );
+        assert_error(&outside, "invalid_target");
+    }
+
+    // An unrelated top layer occluding the popup point rejects no_target
+    // rather than redirecting input; removing it restores delivery.
+    let mut cover = LayerFixtureClient::connect(
+        &sess.socket_path,
+        FixtureLayer::Top,
+        "pikes.agent.popup.cover",
+        false,
+    )
+    .expect("connect cover");
+    cover.set_anchor(13);
+    cover.set_size(0, 20);
+    cover.set_exclusive_zone(-1);
+    let _ = cover.handshake(T).expect("cover handshake");
+    cover.commit_solid(PANEL, 320, 20, T).expect("cover frame");
+    wait_quiet(&sess, "cover mapped");
+    let buttons_before_cover = target.pointer_buttons().len();
+    let (_, occluded) = input_with_hierarchy(
+        &sess,
+        target_id,
+        &session,
+        None,
+        None,
+        InputAction::PointerClick {
+            x: -10,
+            y: -5,
+            button: BTN_LEFT,
+        },
+    );
+    assert_error(&occluded, "no_target");
+    target
+        .pump(Duration::from_millis(30))
+        .expect("pump occluded");
+    assert_eq!(target.pointer_buttons().len(), buttons_before_cover);
+    cover.destroy_surface().expect("destroy cover");
+    wait_quiet(&sess, "cover destroyed");
+    let (_, restored) = input_with_hierarchy(
+        &sess,
+        target_id,
+        &session,
+        None,
+        Some(new_hierarchy_gen),
+        InputAction::PointerClick {
+            x: -10,
+            y: -5,
+            button: BTN_LEFT,
+        },
+    );
+    assert_ok_dispatched(&restored, "pointer_click");
+    target
+        .wait_until(
+            |s| s.pointer_buttons.len() >= buttons_before_cover + 2,
+            T,
+            "popup restored after cover",
+        )
+        .expect("restored click");
+
+    // Worker recovery keeps the hierarchy generation and delivers signed input.
+    let epoch_before = sess.epoch();
+    sess.kill_worker(Signal::KILL);
+    sess.wait_epoch_running(epoch_before + 1, T);
+    wait_quiet(&sess, "recovered worker");
+    let buttons_before_recovery = target.pointer_buttons().len();
+    let (_, recovered) = input_with_hierarchy(
+        &sess,
+        target_id,
+        &session,
+        None,
+        Some(new_hierarchy_gen),
+        InputAction::PointerClick {
+            x: -10,
+            y: -5,
+            button: BTN_LEFT,
+        },
+    );
+    assert_ok_dispatched(&recovered, "pointer_click");
+    assert_eq!(
+        u64_field(&recovered, "hierarchy_generation"),
+        new_hierarchy_gen,
+        "worker recovery preserves hierarchy generation"
+    );
+    target
+        .wait_until(
+            |s| s.pointer_buttons.len() >= buttons_before_recovery + 2,
+            T,
+            "delivery after recovery",
+        )
+        .expect("recovery delivery");
+    let recovered_capture = capture_raw(
+        &sess.runtime_dir,
+        &capture_request_json(target_id, None, None),
+    );
+    assert!(bool_field(&recovered_capture.value, "ok"));
+    assert_eq!(i64_field(&recovered_capture.value, "origin_x"), -20);
+    assert_eq!(i64_field(&recovered_capture.value, "origin_y"), -15);
+    assert_eq!(
+        u64_field(&recovered_capture.value, "hierarchy_generation"),
+        new_hierarchy_gen
+    );
+
+    // Lock rejects both injection and capture while the outer hierarchy is mapped.
+    let mut lock = LockFixtureClient::connect(&sess.lock_socket_path, false).expect("lock client");
+    lock.request_lock().expect("request lock");
+    sess.wait_status(
+        |s| s.get("lock_phase").is_some_and(|v| v == "engaging"),
+        T,
+        "lock engaging",
+    );
+    let (_, locked_input) = input_with_hierarchy(
+        &sess,
+        target_id,
+        &session,
+        None,
+        None,
+        InputAction::PointerClick {
+            x: -10,
+            y: -5,
+            button: BTN_LEFT,
+        },
+    );
+    assert_error(&locked_input, "locked");
+    let locked_capture = capture_raw(
+        &sess.runtime_dir,
+        &capture_request_json(target_id, None, None),
+    );
+    assert_capture_error(&locked_capture, "locked");
+    lock.get_lock_surface().expect("create lock surface");
+    let configure = lock.wait_lock_configure(T).expect("lock configure");
+    lock.ack_configure(configure.serial)
+        .expect("ack lock configure");
+    lock.commit_lock_solid(LOCK_COL, 320, 240, T)
+        .expect("commit lock surface");
+    lock.wait_locked(T).expect("lock locked");
+    let (_, locked_input) = input_cmd(
+        &sess,
+        target_id,
+        &session,
+        None,
+        InputAction::PointerClick {
+            x: -10,
+            y: -5,
+            button: BTN_LEFT,
+        },
+    );
+    assert_error(&locked_input, "locked");
+    let locked_capture = capture_raw(
+        &sess.runtime_dir,
+        &capture_request_json(target_id, None, None),
+    );
+    assert_capture_error(&locked_capture, "locked");
+    lock.unlock_and_destroy().expect("unlock");
+    sess.wait_status(
+        |s| {
+            s.get("lock_phase").is_some_and(|v| v == "unlocked")
+                && s.get("locked").is_some_and(|v| v == "0")
+        },
+        T,
+        "unlocked",
+    );
+    wait_quiet(&sess, "post-unlock quiet");
+    bar.destroy_surface().expect("destroy bar");
+    assert!(target.protocol_error().is_none());
+    assert!(other.protocol_error().is_none());
+    sess.quit();
+}
+
 fn run_pikes(socket_dir: &Path, args: &[&str]) -> (bool, String, String) {
     let output = std::process::Command::new(env!("CARGO_BIN_EXE_pikes"))
         .args(args)
@@ -1619,10 +2094,91 @@ fn agent_input_cli_json_human_text_convenience_and_argument_bounds() {
     assert_eq!(str_field(&value, "input_action"), "pointer_click");
     assert_eq!(u64_field(&value, "window_id"), id);
     assert_ok_dispatched(&value, "pointer_click");
+    let hierarchy_gen = u64_field(&value, "hierarchy_generation");
+    assert!(hierarchy_gen > 0);
     client
         .wait_until(|s| s.pointer_buttons.len() >= 2, T, "CLI click")
         .expect("CLI click delivered");
     assert_eq!(client.pointer_buttons()[0].1, BTN_LEFT);
+
+    // CLI --if-hierarchy-gen: stale rejects, current succeeds; omitted
+    // --button defaults to left 272 and symbolic aliases map to closed codes.
+    let wrong_gen = (hierarchy_gen + 1).to_string();
+    let (ok, stdout, _stderr) = run_pikes(
+        &sess.runtime_dir,
+        &[
+            "input",
+            "--window",
+            &id_text,
+            "--session",
+            &session,
+            "--if-hierarchy-gen",
+            &wrong_gen,
+            "--json",
+            "click",
+            "10",
+            "20",
+        ],
+    );
+    assert!(!ok, "stale hierarchy CLI request must fail");
+    let stale_value = validate_response_envelope(stdout.trim()).expect("stale canonical JSON");
+    assert_eq!(
+        str_field(&stale_value, "error"),
+        "stale_hierarchy_generation"
+    );
+    let current_gen = u64_field(&stale_value, "current_hierarchy_generation");
+    assert_eq!(current_gen, hierarchy_gen);
+    let current_gen_text = current_gen.to_string();
+    let (ok, stdout, stderr) = run_pikes(
+        &sess.runtime_dir,
+        &[
+            "input",
+            "--window",
+            &id_text,
+            "--session",
+            &session,
+            "--if-hierarchy-gen",
+            &current_gen_text,
+            "--json",
+            "click",
+            "12",
+            "22",
+        ],
+    );
+    assert!(ok, "current hierarchy CLI click failed: {stdout} {stderr}");
+    let default_click = validate_response_envelope(stdout.trim()).expect("default click JSON");
+    assert_ok_dispatched(&default_click, "pointer_click");
+    assert_eq!(
+        u64_field(&default_click, "hierarchy_generation"),
+        current_gen
+    );
+    client
+        .wait_until(|s| s.pointer_buttons.len() >= 4, T, "default button click")
+        .expect("default click delivered");
+    assert_eq!(client.pointer_buttons()[2].1, BTN_LEFT);
+    let (ok, stdout, stderr) = run_pikes(
+        &sess.runtime_dir,
+        &[
+            "input",
+            "--window",
+            &id_text,
+            "--session",
+            &session,
+            "--json",
+            "click",
+            "14",
+            "24",
+            "--button",
+            "side",
+        ],
+    );
+    assert!(ok, "symbolic button CLI click failed: {stdout} {stderr}");
+    let side_click = validate_response_envelope(stdout.trim()).expect("side click JSON");
+    assert_ok_dispatched(&side_click, "pointer_click");
+    client
+        .wait_until(|s| s.pointer_buttons.len() >= 6, T, "side button click")
+        .expect("side click delivered");
+    assert_eq!(client.pointer_buttons()[4].1, 275);
 
     // Human summary shape.
     let (ok, stdout, stderr) = run_pikes(
@@ -1723,7 +2279,7 @@ fn agent_input_cli_json_human_text_convenience_and_argument_bounds() {
             "--session",
             &session,
             "click",
-            "-1",
+            "5000",
             "1",
         ],
         vec![
@@ -1780,6 +2336,54 @@ fn agent_input_cli_json_human_text_convenience_and_argument_bounds() {
         .expect("pump invalid CLI");
     assert_eq!(client.pointer_buttons().len(), buttons_before);
     assert_eq!(client.keyboard_keys().len(), keys_before);
+
+    // Signed coordinate parsing accepts negative values and forwards them to
+    // the authority, which rejects this out-of-window point as invalid_target.
+    let (ok, stdout, stderr) = run_pikes(
+        &sess.runtime_dir,
+        &[
+            "input",
+            "--window",
+            &id_text,
+            "--session",
+            &session,
+            "--json",
+            "move",
+            "-5",
+            "5",
+        ],
+    );
+    assert!(!ok, "out-of-window signed coordinate must reject");
+    assert!(
+        stderr.is_empty(),
+        "signed coordinate reached authority: {stderr}"
+    );
+    let signed = validate_response_envelope(stdout.trim()).expect("signed response JSON");
+    assert_eq!(str_field(&signed, "error"), "invalid_target");
+    client
+        .pump(Duration::from_millis(30))
+        .expect("pump signed reject");
+    assert_eq!(client.pointer_buttons().len(), buttons_before);
+    assert_eq!(client.keyboard_keys().len(), keys_before);
+
+    // Fixed help text/default and closed symbolic button aliases.
+    for command in ["input", "capture"] {
+        let help = std::process::Command::new(&pikes_bin)
+            .args([command, "--help"])
+            .output()
+            .expect("run help");
+        assert!(help.status.success());
+        let text = String::from_utf8_lossy(&help.stdout);
+        assert!(
+            text.contains("--if-hierarchy-gen"),
+            "{command} help: {text}"
+        );
+        if command == "input" {
+            assert!(text.contains("default left 272"), "{text}");
+            assert!(!text.contains("default middle 272"), "{text}");
+            assert!(text.contains("left|right|middle|side|extra|forward|back|task|CODE"));
+        }
+    }
     assert!(client.protocol_error().is_none());
     sess.quit();
 }

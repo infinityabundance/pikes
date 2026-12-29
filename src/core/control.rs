@@ -21,7 +21,7 @@ use super::{SurfaceKey, MAX_SURFACE_DIM};
 /// Canonical protocol identifier.
 pub const CONTROL_PROTOCOL: &str = "pikes-control";
 /// Version of the request/response protocol and action schema.
-pub const CONTROL_PROTOCOL_VERSION: u32 = 5;
+pub const CONTROL_PROTOCOL_VERSION: u32 = 6;
 /// Hard bound on one control request JSON line (fits the existing 512-byte
 /// control line buffer with the `control ` prefix and newline).
 pub const MAX_CONTROL_REQUEST_BYTES: usize = 400;
@@ -203,17 +203,17 @@ impl InputAxis {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum InputAction {
     PointerMove {
-        x: u32,
-        y: u32,
+        x: i32,
+        y: i32,
     },
     PointerClick {
-        x: u32,
-        y: u32,
+        x: i32,
+        y: i32,
         button: u32,
     },
     PointerAxis {
-        x: u32,
-        y: u32,
+        x: i32,
+        y: i32,
         axis: InputAxis,
         value: i32,
     },
@@ -368,6 +368,7 @@ pub enum ControlErrorCode {
     Busy,
     Deferred,
     StaleLayoutGeneration,
+    StaleHierarchyGeneration,
     StaleSession,
     UnknownWindow,
     SameWorkspace,
@@ -400,6 +401,7 @@ impl ControlErrorCode {
             Self::Busy => "busy",
             Self::Deferred => "deferred",
             Self::StaleLayoutGeneration => "stale_layout_generation",
+            Self::StaleHierarchyGeneration => "stale_hierarchy_generation",
             Self::StaleSession => "stale_session",
             Self::UnknownWindow => "unknown_window",
             Self::SameWorkspace => "same_workspace",
@@ -431,6 +433,7 @@ impl ControlErrorCode {
         Self::Busy,
         Self::Deferred,
         Self::StaleLayoutGeneration,
+        Self::StaleHierarchyGeneration,
         Self::StaleSession,
         Self::UnknownWindow,
         Self::SameWorkspace,
@@ -780,11 +783,13 @@ pub enum ControlCommand {
     Capture {
         window_id: u64,
         expected_layout_generation: Option<u64>,
+        expected_hierarchy_generation: Option<u64>,
         expected_session_id: Option<String>,
     },
     Input {
         window_id: u64,
         expected_layout_generation: Option<u64>,
+        expected_hierarchy_generation: Option<u64>,
         expected_session_id: String,
         action: InputAction,
     },
@@ -879,11 +884,15 @@ impl ControlCommand {
             Self::Capture {
                 window_id,
                 expected_layout_generation,
+                expected_hierarchy_generation,
                 expected_session_id,
             } => {
                 let _ = write!(out, ",\"window_id\":{window_id}");
                 if let Some(expected) = expected_layout_generation {
                     let _ = write!(out, ",\"expected_layout_generation\":{expected}");
+                }
+                if let Some(expected) = expected_hierarchy_generation {
+                    let _ = write!(out, ",\"expected_hierarchy_generation\":{expected}");
                 }
                 if let Some(session) = expected_session_id {
                     out.push_str(",\"expected_session_id\":");
@@ -893,12 +902,16 @@ impl ControlCommand {
             Self::Input {
                 window_id,
                 expected_layout_generation,
+                expected_hierarchy_generation,
                 expected_session_id,
                 action,
             } => {
                 let _ = write!(out, ",\"window_id\":{window_id}");
                 if let Some(expected) = expected_layout_generation {
                     let _ = write!(out, ",\"expected_layout_generation\":{expected}");
+                }
+                if let Some(expected) = expected_hierarchy_generation {
+                    let _ = write!(out, ",\"expected_hierarchy_generation\":{expected}");
                 }
                 out.push_str(",\"expected_session_id\":");
                 push_json_string(&mut out, expected_session_id);
@@ -1043,6 +1056,10 @@ pub const CAPABILITY_GENERATION_SCHEMA: SchemaDef = SchemaDef {
         f("window_identity", "label"),
         f("presentation_binding", "label"),
         f("presentation_outcomes", "label"),
+        f("hierarchy_generation", "label"),
+        f("hierarchy_generation_advances_on", "label"),
+        f("hierarchy_generation_excluded", "label"),
+        f("hierarchy_precondition", "label"),
         f("input_generation", "label"),
     ],
 };
@@ -1720,6 +1737,9 @@ pub const CAPTURE_SCHEMA: SchemaDef = SchemaDef {
         f("window_id", "u64"),
         f("width", "u64"),
         f("height", "u64"),
+        f("origin_x", "i64"),
+        f("origin_y", "i64"),
+        f("hierarchy_generation", "u64"),
         f("format", "label"),
         f("hash_algorithm", "label"),
         f("image_hash", "label"),
@@ -1754,6 +1774,7 @@ pub const INPUT_SCHEMA: SchemaDef = SchemaDef {
         f("input_seq", "u64"),
         f("content_generation", "u64"),
         f("geometry_generation", "u64"),
+        f("hierarchy_generation", "u64"),
     ],
 };
 
@@ -1771,6 +1792,8 @@ pub const ERROR_SCHEMA: SchemaDef = SchemaDef {
         f("presentation_seq", "u64"),
         fo("expected_layout_generation", "u64"),
         fo("current_layout_generation", "u64"),
+        fo("expected_hierarchy_generation", "u64"),
+        fo("current_hierarchy_generation", "u64"),
         fo("supported_actions", "array"),
         fo("freshness", "label"),
     ],
@@ -2027,6 +2050,7 @@ impl SchemaBuilder {
 }
 
 /// Canonical bounded error response.
+#[allow(clippy::too_many_arguments)]
 pub fn render_error_json(
     op: &str,
     code: ControlErrorCode,
@@ -2035,6 +2059,8 @@ pub fn render_error_json(
     layout_generation: u64,
     presentation_seq: u64,
     expected_layout_generation: Option<u64>,
+    expected_hierarchy_generation: Option<u64>,
+    current_hierarchy_generation: Option<u64>,
 ) -> String {
     let mut b = SchemaBuilder::new(&ERROR_SCHEMA);
     b.bool("ok", false);
@@ -2051,6 +2077,12 @@ pub fn render_error_json(
         b.u64("expected_layout_generation", expected);
     }
     b.u64("current_layout_generation", layout_generation);
+    if let Some(expected) = expected_hierarchy_generation {
+        b.u64("expected_hierarchy_generation", expected);
+    }
+    if let Some(current) = current_hierarchy_generation {
+        b.u64("current_hierarchy_generation", current);
+    }
     if code == ControlErrorCode::UnsupportedAction {
         let supported: Vec<&str> = ACTIONS.iter().map(|action| action.name).collect();
         b.array_labels("supported_actions", &supported);
@@ -2580,12 +2612,12 @@ pub fn parse_action_json(input: &str) -> Result<ControlAction, ControlErrorCode>
     parse_action_value(&value)
 }
 
-fn parse_input_coord(value: &JsonValue) -> Result<u32, ControlErrorCode> {
-    let coord = value.as_u64().ok_or(ControlErrorCode::InvalidAction)?;
-    if coord > u64::from(MAX_SURFACE_DIM) {
+fn parse_input_coord(value: &JsonValue) -> Result<i32, ControlErrorCode> {
+    let coord = value.as_i64().ok_or(ControlErrorCode::InvalidAction)?;
+    if coord.unsigned_abs() > u64::from(MAX_SURFACE_DIM) {
         return Err(ControlErrorCode::InvalidAction);
     }
-    Ok(coord as u32)
+    i32::try_from(coord).map_err(|_| ControlErrorCode::InvalidAction)
 }
 
 fn parse_input_action_value(value: &JsonValue) -> Result<InputAction, ControlErrorCode> {
@@ -2593,8 +2625,8 @@ fn parse_input_action_value(value: &JsonValue) -> Result<InputAction, ControlErr
         return Err(ControlErrorCode::InvalidAction);
     };
     let mut name: Option<&str> = None;
-    let mut x: Option<u32> = None;
-    let mut y: Option<u32> = None;
+    let mut x: Option<i32> = None;
+    let mut y: Option<i32> = None;
     let mut button: Option<u32> = None;
     let mut axis: Option<InputAxis> = None;
     let mut axis_value: Option<i32> = None;
@@ -2950,6 +2982,7 @@ pub fn parse_request_json(input: &str) -> Result<ControlCommand, RequestError> {
                     "op",
                     "window_id",
                     "expected_layout_generation",
+                    "expected_hierarchy_generation",
                     "expected_session_id",
                 ],
             )
@@ -2971,6 +3004,13 @@ pub fn parse_request_json(input: &str) -> Result<ControlCommand, RequestError> {
                 ),
                 None => None,
             };
+            let expected_hierarchy_generation = match value.field("expected_hierarchy_generation") {
+                Some(v) => Some(
+                    v.as_u64()
+                        .ok_or_else(|| err(ControlErrorCode::InvalidRequest))?,
+                ),
+                None => None,
+            };
             let expected_session_id = match value.field("expected_session_id") {
                 Some(v) => Some(parse_session_id_value(v).map_err(&err)?),
                 None => None,
@@ -2978,6 +3018,7 @@ pub fn parse_request_json(input: &str) -> Result<ControlCommand, RequestError> {
             Ok(ControlCommand::Capture {
                 window_id,
                 expected_layout_generation,
+                expected_hierarchy_generation,
                 expected_session_id,
             })
         }
@@ -2989,6 +3030,7 @@ pub fn parse_request_json(input: &str) -> Result<ControlCommand, RequestError> {
                     "op",
                     "window_id",
                     "expected_layout_generation",
+                    "expected_hierarchy_generation",
                     "expected_session_id",
                     "action",
                 ],
@@ -3017,6 +3059,13 @@ pub fn parse_request_json(input: &str) -> Result<ControlCommand, RequestError> {
                 ),
                 None => None,
             };
+            let expected_hierarchy_generation = match value.field("expected_hierarchy_generation") {
+                Some(v) => Some(
+                    v.as_u64()
+                        .ok_or_else(|| err(ControlErrorCode::InvalidRequest))?,
+                ),
+                None => None,
+            };
             let action = value
                 .field("action")
                 .ok_or_else(|| err(ControlErrorCode::InvalidAction))?;
@@ -3024,6 +3073,7 @@ pub fn parse_request_json(input: &str) -> Result<ControlCommand, RequestError> {
             Ok(ControlCommand::Input {
                 window_id,
                 expected_layout_generation,
+                expected_hierarchy_generation,
                 expected_session_id,
                 action,
             })
@@ -3282,7 +3332,11 @@ mod tests {
     #[test]
     fn capabilities_are_bounded_canonical_and_closed() {
         let caps = render_capabilities();
-        assert!(caps.len() <= MAX_CAPABILITIES_BYTES);
+        assert!(
+            caps.len() <= MAX_CAPABILITIES_BYTES,
+            "capabilities length {} exceeds bound {MAX_CAPABILITIES_BYTES}",
+            caps.len()
+        );
         let value = validate_response_envelope(&caps).expect("valid capabilities envelope");
         assert_eq!(
             value.field("op").and_then(JsonValue::as_str),
@@ -3605,6 +3659,7 @@ mod tests {
             let command = ControlCommand::Input {
                 window_id: 9,
                 expected_layout_generation: Some(7),
+                expected_hierarchy_generation: Some(11),
                 expected_session_id: session.clone(),
                 action,
             };
@@ -3622,6 +3677,12 @@ mod tests {
         );
         assert_eq!(
             parse(r#"{"action":"pointer_move","x":-1,"y":2}"#)
+                .unwrap()
+                .op_label(),
+            "input"
+        );
+        assert_eq!(
+            parse(r#"{"action":"pointer_move","x":-5000,"y":2}"#)
                 .unwrap_err()
                 .code,
             ControlErrorCode::InvalidAction
@@ -3654,7 +3715,7 @@ mod tests {
                 .code,
             ControlErrorCode::InvalidAction
         );
-        let missing_session = r#"{"protocol_version":5,"op":"input","window_id":9,"action":{"action":"key","keycode":30}}"#;
+        let missing_session = r#"{"protocol_version":6,"op":"input","window_id":9,"action":{"action":"key","keycode":30}}"#;
         assert_eq!(
             parse_request_json(missing_session).unwrap_err().code,
             ControlErrorCode::InvalidRequest
@@ -3769,12 +3830,12 @@ mod tests {
         .is_err());
         assert!(validate_response_envelope(r#"{"ok":true,"protocol":"pikes-control"}"#).is_err());
         let huge = format!(
-            "{{\"ok\":true,\"protocol\":\"pikes-control\",\"protocol_version\":5,\"x\":\"{}\"}}",
+            "{{\"ok\":true,\"protocol\":\"pikes-control\",\"protocol_version\":6,\"x\":\"{}\"}}",
             "a".repeat(MAX_CONTROL_RESPONSE_BYTES)
         );
         assert!(validate_response_envelope(&huge).is_err());
         assert!(validate_response_envelope(
-            r#"{"ok":true,"protocol":"pikes-control","protocol_version":5,"extra":[1,2,3]}"#
+            r#"{"ok":true,"protocol":"pikes-control","protocol_version":6,"extra":[1,2,3]}"#
         )
         .is_ok());
     }

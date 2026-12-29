@@ -1764,6 +1764,7 @@ fn completions_are_deterministic_bounded_and_shell_specific() {
             "text",
             "follow",
             "jsonl",
+            "if-hierarchy-gen",
         ] {
             assert!(
                 stdout.contains(needle),

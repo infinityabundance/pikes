@@ -1349,6 +1349,7 @@ fn input_cmd(
     let command = ControlCommand::Input {
         window_id,
         expected_layout_generation: layout,
+        expected_hierarchy_generation: None,
         expected_session_id: session.to_string(),
         action,
     };
@@ -1719,7 +1720,11 @@ fn click_and_verify(
         target_id,
         session,
         Some(layout),
-        InputAction::PointerClick { x, y, button },
+        InputAction::PointerClick {
+            x: x as i32,
+            y: y as i32,
+            button,
+        },
     );
     let events = assert_input_ok(&reply, "pointer_click", target_id, layout);
     assert!(
@@ -1858,7 +1863,10 @@ fn move_and_verify(
         target_id,
         session,
         Some(layout),
-        InputAction::PointerMove { x, y },
+        InputAction::PointerMove {
+            x: x as i32,
+            y: y as i32,
+        },
     );
     let events = assert_input_ok(&reply, "pointer_move", target_id, layout);
     assert!(
@@ -1914,7 +1922,12 @@ fn axis_and_verify(
         target_id,
         session,
         Some(layout),
-        InputAction::PointerAxis { x, y, axis, value },
+        InputAction::PointerAxis {
+            x: x as i32,
+            y: y as i32,
+            axis,
+            value,
+        },
     );
     let events = assert_input_ok(&reply, "pointer_axis", target_id, layout);
     assert!(
@@ -1998,8 +2011,8 @@ fn input_pointer_serial(
         session,
         Some(layout),
         InputAction::PointerClick {
-            x,
-            y,
+            x: x as i32,
+            y: y as i32,
             button: BTN_LEFT,
         },
     );
@@ -2407,8 +2420,13 @@ fn run_primitive_input(range: Range<u64>, deadline: &Deadline, court: &mut Primi
                     reply
                 }
                 3 => {
-                    let (_, reply) =
-                        input_cmd(&sess, target_id, &session, Some(layout), click(IN_W, 5));
+                    let (_, reply) = input_cmd(
+                        &sess,
+                        target_id,
+                        &session,
+                        Some(layout),
+                        click(IN_W as i32, 5),
+                    );
                     assert_input_error(&reply, "invalid_target");
                     counts.input_rejects_invalid_target += 1;
                     reply
@@ -2417,7 +2435,7 @@ fn run_primitive_input(range: Range<u64>, deadline: &Deadline, court: &mut Primi
                     let (_, reply) = input_raw_json(
                         &sess,
                         &format!(
-                            r#"{{"protocol_version":5,"op":"input","window_id":0,"expected_session_id":"{session}","action":{{"action":"pointer_move","x":1,"y":1}}}}"#
+                            r#"{{"protocol_version":6,"op":"input","window_id":0,"expected_session_id":"{session}","action":{{"action":"pointer_move","x":1,"y":1}}}}"#
                         ),
                     );
                     assert_input_error(&reply, "invalid_target");
@@ -2473,7 +2491,7 @@ fn run_primitive_input(range: Range<u64>, deadline: &Deadline, court: &mut Primi
                     let (_, reply) = input_raw_json(
                         &sess,
                         &format!(
-                            r#"{{"protocol_version":5,"op":"input","window_id":{target_id},"expected_session_id":"{session}","action":{{"action":"bogus"}}}}"#
+                            r#"{{"protocol_version":6,"op":"input","window_id":{target_id},"expected_session_id":"{session}","action":{{"action":"bogus"}}}}"#
                         ),
                     );
                     assert_input_error(&reply, "invalid_action");
@@ -2484,7 +2502,7 @@ fn run_primitive_input(range: Range<u64>, deadline: &Deadline, court: &mut Primi
                     let (_, reply) = input_raw_json(
                         &sess,
                         &format!(
-                            r#"{{"protocol_version":5,"op":"input","window_id":{target_id},"action":{{"action":"pointer_move","x":1,"y":1}}}}"#
+                            r#"{{"protocol_version":6,"op":"input","window_id":{target_id},"action":{{"action":"pointer_move","x":1,"y":1}}}}"#
                         ),
                     );
                     assert_input_error(&reply, "invalid_request");
@@ -2952,7 +2970,7 @@ fn run_primitive_capture(range: Range<u64>, deadline: &Deadline, court: &mut Pri
                 3 => {
                     let r = capture_raw(
                         &sess.runtime_dir,
-                        r#"{"protocol_version":5,"op":"capture","window_id":0}"#,
+                        r#"{"protocol_version":6,"op":"capture","window_id":0}"#,
                     );
                     assert_capture_error(&r, "invalid_target");
                     counts.capture_rejects_invalid_target += 1;
@@ -2961,7 +2979,7 @@ fn run_primitive_capture(range: Range<u64>, deadline: &Deadline, court: &mut Pri
                     let r = capture_raw(
                         &sess.runtime_dir,
                         &format!(
-                            r#"{{"protocol_version":5,"op":"capture","window_id":{window_id},"unexpected":1}}"#
+                            r#"{{"protocol_version":6,"op":"capture","window_id":{window_id},"unexpected":1}}"#
                         ),
                     );
                     assert_capture_error(&r, "invalid_request");

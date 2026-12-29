@@ -34,6 +34,7 @@ struct Flags {
     explain: bool,
     since: Option<u64>,
     if_layout_gen: Option<u64>,
+    if_hierarchy_gen: Option<u64>,
     session: Option<String>,
     workspace: Option<u64>,
     direction: Option<Direction>,
@@ -83,6 +84,7 @@ fn parse_flags(
         explain: false,
         since: None,
         if_layout_gen: None,
+        if_hierarchy_gen: None,
         session: None,
         workspace: None,
         direction: None,
@@ -112,6 +114,10 @@ fn parse_flags(
             {
                 let value = take_value(args, &mut i, arg)?;
                 flags.if_layout_gen = Some(parse_u64_arg(arg, &value)?);
+            }
+            "--if-hierarchy-gen" if allow_capture || allow_input => {
+                let value = take_value(args, &mut i, "--if-hierarchy-gen")?;
+                flags.if_hierarchy_gen = Some(parse_u64_arg("--if-hierarchy-gen", &value)?);
             }
             "--session" if allow_expected => {
                 let value = take_value(args, &mut i, "--session")?;
@@ -325,6 +331,18 @@ fn print_error_human(value: &JsonValue) -> String {
         .and_then(JsonValue::as_u64)
     {
         line.push_str(&format!(" current_layout_generation={current}"));
+    }
+    if let Some(expected) = value
+        .field("expected_hierarchy_generation")
+        .and_then(JsonValue::as_u64)
+    {
+        line.push_str(&format!(" expected_hierarchy_generation={expected}"));
+    }
+    if let Some(current) = value
+        .field("current_hierarchy_generation")
+        .and_then(JsonValue::as_u64)
+    {
+        line.push_str(&format!(" current_hierarchy_generation={current}"));
     }
     if let Some(actions) = value
         .field("supported_actions")
@@ -714,10 +732,13 @@ fn print_capture_human(value: &JsonValue) -> String {
         }
     };
     format!(
-        "ok=true op=capture window_id={} width={} height={} format={} freshness={} materializer={} layers={} image_bytes={} image_hash={} capture_seq={} content_generation={} geometry_generation={} worker_epoch={} fd_mode={}",
+        "ok=true op=capture window_id={} width={} height={} origin_x={} origin_y={} hierarchy_generation={} format={} freshness={} materializer={} layers={} image_bytes={} image_hash={} capture_seq={} content_generation={} geometry_generation={} worker_epoch={} fd_mode={}",
         field("window_id"),
         field("width"),
         field("height"),
+        field("origin_x"),
+        field("origin_y"),
+        field("hierarchy_generation"),
         field("format"),
         field("freshness"),
         field("materializer"),
@@ -791,7 +812,7 @@ fn print_input_human(value: &JsonValue) -> String {
         }
     };
     format!(
-        "ok=true op=input window_id={} action={} status={} dispatched={} dispatched_events={} input_seq={} content_generation={} geometry_generation={}",
+        "ok=true op=input window_id={} action={} status={} dispatched={} dispatched_events={} input_seq={} content_generation={} geometry_generation={} hierarchy_generation={}",
         field("window_id"),
         field("input_action"),
         field("status"),
@@ -800,6 +821,7 @@ fn print_input_human(value: &JsonValue) -> String {
         field("input_seq"),
         field("content_generation"),
         field("geometry_generation"),
+        field("hierarchy_generation"),
     )
 }
 
@@ -808,10 +830,16 @@ fn parse_button_code(value: &str) -> Result<u32, String> {
         "left" => Ok(272),
         "right" => Ok(273),
         "middle" => Ok(274),
+        "side" => Ok(275),
+        "extra" => Ok(276),
+        "forward" => Ok(277),
+        "back" => Ok(278),
+        "task" => Ok(279),
         other => {
-            let code = other
-                .parse::<u32>()
-                .map_err(|_| "invalid --button: expected left|middle|right|CODE".to_string())?;
+            let code = other.parse::<u32>().map_err(|_| {
+                "invalid --button: expected left|right|middle|side|extra|forward|back|task|CODE"
+                    .to_string()
+            })?;
             if code > MAX_BUTTON_CODE {
                 return Err("invalid --button: code out of range".to_string());
             }
@@ -914,14 +942,14 @@ fn parse_input_actions(flags: &Flags) -> Result<Vec<InputAction>, String> {
     if flags.modifiers.is_some() && first != "key" && first != "text" {
         return Err("--modifiers is only valid for key/text".to_string());
     }
-    let parse_coord = |value: &str, name: &str| -> Result<u32, String> {
+    let parse_coord = |value: &str, name: &str| -> Result<i32, String> {
         let parsed = value
-            .parse::<u32>()
-            .map_err(|_| format!("invalid {name}: expected non-negative integer"))?;
-        if parsed > MAX_SURFACE_DIM {
+            .parse::<i64>()
+            .map_err(|_| format!("invalid {name}: expected signed integer"))?;
+        if parsed.unsigned_abs() > u64::from(MAX_SURFACE_DIM) {
             return Err(format!("invalid {name}: out of range"));
         }
-        Ok(parsed)
+        i32::try_from(parsed).map_err(|_| format!("invalid {name}: out of range"))
     };
     let action = match first.as_str() {
         "move" => {
@@ -1030,6 +1058,7 @@ fn run_input_command(args: &[String]) -> Result<CliOutput, String> {
         let command = ControlCommand::Input {
             window_id,
             expected_layout_generation: flags.if_layout_gen,
+            expected_hierarchy_generation: flags.if_hierarchy_gen,
             expected_session_id: session.clone(),
             action,
         };
@@ -1221,6 +1250,7 @@ pub fn run_command(name: &str, args: &[String]) -> Result<CliOutput, String> {
                 ControlCommand::Capture {
                     window_id,
                     expected_layout_generation: flags.if_layout_gen,
+                    expected_hierarchy_generation: flags.if_hierarchy_gen,
                     expected_session_id: flags.session.clone(),
                 },
                 flags,

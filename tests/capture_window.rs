@@ -15,8 +15,8 @@ use std::time::{Duration, Instant};
 
 use common::capture::{
     array_field, assert_capture_error, bool_field, capture_oracle_rgb, capture_raw,
-    capture_request_json, fnv1a64, parse_ppm_p6, str_field, u64_field, verify_capture_image,
-    CaptureLayer,
+    capture_request_json, capture_request_json_with_hierarchy, fnv1a64, i64_field, parse_ppm_p6,
+    str_field, u64_field, verify_capture_image, CaptureLayer,
 };
 use common::surface::{pattern_pixels, PositionerSpec, SurfaceClient};
 use common::{
@@ -349,6 +349,10 @@ fn capture_authorized_hierarchy_local_oracle_generations_and_no_pixel_logging() 
     let first = capture_ok(&sess, window_id);
     verify_capture_image(&first, 120, 90, &expected_rgb);
     assert_eq!(u64_field(&first.value, "window_id"), window_id);
+    assert_eq!(i64_field(&first.value, "origin_x"), 0);
+    assert_eq!(i64_field(&first.value, "origin_y"), 0);
+    let hierarchy_gen_1 = u64_field(&first.value, "hierarchy_generation");
+    assert!(hierarchy_gen_1 > 0);
     assert_eq!(str_field(&first.value, "freshness"), "fresh_worker");
     assert_eq!(
         str_field(&first.value, "materializer"),
@@ -416,6 +420,13 @@ fn capture_authorized_hierarchy_local_oracle_generations_and_no_pixel_logging() 
         "content-only commit must not advance geometry generation"
     );
     assert_eq!(
+        u64_field(&second.value, "hierarchy_generation"),
+        hierarchy_gen_1,
+        "content-only commit must not change hierarchy generation"
+    );
+    assert_eq!(i64_field(&second.value, "origin_x"), 0);
+    assert_eq!(i64_field(&second.value, "origin_y"), 0);
+    assert_eq!(
         u64_field(&second.value, "worker_epoch"),
         u64_field(&first.value, "worker_epoch")
     );
@@ -470,6 +481,9 @@ fn capture_geometry_offsets_style_borders_and_fullscreen_content_oracle() {
     verify_capture_image(&first, 120, 80, &expected_rgb);
     let content_before = u64_field(&first.value, "content_generation");
     let geometry_before = u64_field(&first.value, "geometry_generation");
+    let hierarchy_before = u64_field(&first.value, "hierarchy_generation");
+    assert_eq!(i64_field(&first.value, "origin_x"), 0);
+    assert_eq!(i64_field(&first.value, "origin_y"), 0);
 
     let workspace = inspect_workspace(&sess);
     let session_id = str_field(&workspace, "authority_session_id").to_string();
@@ -495,6 +509,11 @@ fn capture_geometry_offsets_style_borders_and_fullscreen_content_oracle() {
         u64_field(&second.value, "content_generation"),
         content_before,
         "layout-only change keeps content generation"
+    );
+    assert_eq!(
+        u64_field(&second.value, "hierarchy_generation"),
+        hierarchy_before,
+        "layout-only move keeps window-relative hierarchy generation"
     );
     assert!(client.protocol_error().is_none());
     sess.quit();
@@ -591,8 +610,12 @@ fn capture_content_pixel_and_pointer_local_coordinates_correspond() {
     let response = sess.control_cmd(&ControlCommand::Input {
         window_id,
         expected_layout_generation: None,
+        expected_hierarchy_generation: None,
         expected_session_id: session_id,
-        action: InputAction::PointerMove { x: u2, y: v2 },
+        action: InputAction::PointerMove {
+            x: u2 as i32,
+            y: v2 as i32,
+        },
     });
     assert!(
         bool_field(&response, "ok"),
@@ -653,7 +676,9 @@ fn capture_hidden_workspace_hierarchy_and_stale_metadata_rejection() {
     verify_capture_image(&visible, 120, 90, &expected_rgb);
     let content_gen = u64_field(&visible.value, "content_generation");
     let geometry_gen = u64_field(&visible.value, "geometry_generation");
+    let hierarchy_gen = u64_field(&visible.value, "hierarchy_generation");
     let worker_epoch = u64_field(&visible.value, "worker_epoch");
+    assert!(hierarchy_gen > 0);
 
     let workspace = inspect_workspace(&sess);
     let session_id = str_field(&workspace, "authority_session_id").to_string();
@@ -688,6 +713,13 @@ fn capture_hidden_workspace_hierarchy_and_stale_metadata_rejection() {
         content_gen,
         "hidden workspace capture keeps retained content generation"
     );
+    assert_eq!(
+        u64_field(&hidden.value, "hierarchy_generation"),
+        hierarchy_gen,
+        "whole-window desktop placement must not change hierarchy generation"
+    );
+    assert_eq!(i64_field(&hidden.value, "origin_x"), 0);
+    assert_eq!(i64_field(&hidden.value, "origin_y"), 0);
     let new_geometry = u64_field(&hidden.value, "geometry_generation");
     assert!(
         new_geometry > geometry_gen,
@@ -811,7 +843,7 @@ fn capture_authorization_capabilities_cli_and_default_deny() {
     allowed.wait_epoch_running(1, T);
     let capabilities = allowed.control_cmd(&ControlCommand::Capabilities);
     assert_eq!(str_field(&capabilities, "protocol"), "pikes-control");
-    assert_eq!(u64_field(&capabilities, "protocol_version"), 5);
+    assert_eq!(u64_field(&capabilities, "protocol_version"), 6);
     let operations = array_field(&capabilities, "operations");
     assert_eq!(operations.len(), 8);
     assert!(operations
@@ -1012,7 +1044,7 @@ fn capture_rejects_unknown_destroyed_unmapped_and_oversized_targets() {
     assert_capture_error(&unknown, "unknown_window");
     let zero = capture_raw(
         &sess.runtime_dir,
-        r#"{"protocol_version":5,"op":"capture","window_id":0}"#,
+        r#"{"protocol_version":6,"op":"capture","window_id":0}"#,
     );
     assert_capture_error(&zero, "invalid_target");
     assert!(client.protocol_error().is_none());
@@ -1487,6 +1519,349 @@ fn capture_pending_lock_engagement_fails_closed_without_pixels() {
     }));
     assert_no_pixel_leak(&sess, &baseline_hash);
     assert!(client.protocol_error().is_none());
+    sess.quit();
+}
+
+#[test]
+fn capture_popup_outside_parent_signed_bounds_generation_lock_and_recovery() {
+    let exe = canonical_exe();
+    let mut sess = SessionProc::launch_wm_with_capture_controller(1000, 3000, &exe);
+    sess.wait_epoch_running(1, T);
+    let mut target = SurfaceClient::connect(&sess.socket_path, true).expect("connect target");
+    create_toplevel_pattern(
+        &mut target,
+        1,
+        "pikes.capture.popup",
+        Some((0, 0, 120, 90)),
+        21,
+        120,
+        90,
+    )
+    .expect("map popup target");
+    wait_quiet(&sess, "popup target mapped");
+
+    let left_up = PositionerSpec {
+        width: 40,
+        height: 30,
+        anchor_x: 30,
+        anchor_y: 25,
+        anchor_w: 10,
+        anchor_h: 10,
+        anchor: 5,  // top_left
+        gravity: 5, // top_left
+        adjustment: 0,
+        offset_x: 0,
+        offset_y: 0,
+        reactive: false,
+    };
+    let left_cfg = open_popup(&mut target, 2, 1, &left_up).expect("left/up popup");
+    assert_eq!(left_cfg, (-10, -5, 40, 30));
+    target
+        .commit_solid(2, BLUE, 40, 30)
+        .expect("left/up popup frame");
+
+    let right_down = PositionerSpec {
+        width: 40,
+        height: 30,
+        anchor_x: 100,
+        anchor_y: 70,
+        anchor_w: 10,
+        anchor_h: 10,
+        anchor: 8,  // bottom_right
+        gravity: 8, // bottom_right
+        adjustment: 0,
+        offset_x: 0,
+        offset_y: 0,
+        reactive: false,
+    };
+    let right_cfg = open_popup(&mut target, 3, 1, &right_down).expect("right/down popup");
+    assert_eq!(right_cfg, (110, 80, 40, 30));
+    target
+        .commit_solid(3, YELLOW, 40, 30)
+        .expect("right/down popup frame");
+    target.commit_empty(1).expect("parent hierarchy commit");
+    wait_quiet(&sess, "outside popups mapped");
+
+    // Unrelated overlapping floating window and top panel stay excluded.
+    let mut other = SurfaceClient::connect(&sess.socket_path, true).expect("connect other");
+    create_toplevel_pattern(
+        &mut other,
+        1,
+        "pikes.capture.popup.other",
+        Some((0, 0, 120, 90)),
+        22,
+        120,
+        90,
+    )
+    .expect("map other");
+    wait_quiet(&sess, "other mapped");
+    let workspace = inspect_workspace(&sess);
+    let session_id = str_field(&workspace, "authority_session_id").to_string();
+    let layout_generation = u64_field(&workspace, "layout_generation");
+    let other_id = window_id_for_app(&sess, "pikes.capture.popup.other");
+    apply_action(
+        &sess,
+        ControlAction::ToggleFloat {
+            window_id: other_id,
+        },
+        layout_generation,
+        &session_id,
+    );
+    wait_quiet(&sess, "other floating");
+    let mut panel = LayerFixtureClient::connect(
+        &sess.socket_path,
+        FixtureLayer::Top,
+        "pikes.capture.popup.panel",
+        false,
+    )
+    .expect("connect panel");
+    panel.set_anchor(13);
+    panel.set_size(0, 20);
+    panel.set_exclusive_zone(-1);
+    let _ = panel.handshake(T).expect("panel handshake");
+    panel.commit_solid(PANEL, 320, 20, T).expect("panel frame");
+    wait_quiet(&sess, "panel mapped");
+
+    let window_id = window_id_for_app(&sess, "pikes.capture.popup");
+    let root_pattern = pattern_pixels(21, 120, 90);
+    // Bounds union: root (0..120, 0..90), left/up popup (-10..30, -5..25),
+    // right/down popup (110..150, 80..110) -> origin (-10,-5), 160x115.
+    let expected_layers = vec![
+        CaptureLayer::pattern(10, 5, 120, 90, 0, 0, 120, 90, root_pattern.clone()),
+        CaptureLayer::solid(0, 0, 40, 30, BLUE),
+        CaptureLayer::solid(120, 85, 40, 30, YELLOW),
+    ];
+    let expected_rgb = capture_oracle_rgb(160, 115, &expected_layers);
+    let first = capture_ok(&sess, window_id);
+    verify_capture_image(&first, 160, 115, &expected_rgb);
+    assert_eq!(i64_field(&first.value, "origin_x"), -10);
+    assert_eq!(i64_field(&first.value, "origin_y"), -5);
+    assert_eq!(u64_field(&first.value, "layers"), 3);
+    let hierarchy_gen = u64_field(&first.value, "hierarchy_generation");
+    assert!(hierarchy_gen > 0);
+    let content_gen = u64_field(&first.value, "content_generation");
+    let layers = &first.image.as_ref().expect("image");
+    let (_, _, rgb) = parse_ppm_p6(layers).expect("parse popup capture");
+    let pixel = |x: usize, y: usize| -> [u8; 3] {
+        let i = (y * 160 + x) * 3;
+        [rgb[i], rgb[i + 1], rgb[i + 2]]
+    };
+    // Popup pixels outside the old parent window bounds are present.
+    assert_eq!(pixel(5, 2), [BLUE[2], BLUE[1], BLUE[0]]);
+    assert_eq!(pixel(140, 100), [YELLOW[2], YELLOW[1], YELLOW[0]]);
+    // Root content origin maps to image pixel (-origin_x, -origin_y).
+    let root_i = (50 * 120 + 50) * 4;
+    assert_eq!(
+        pixel(10 + 50, 5 + 50),
+        [
+            root_pattern[root_i + 2],
+            root_pattern[root_i + 1],
+            root_pattern[root_i]
+        ]
+    );
+
+    // Content-only popup commit changes content_generation, not hierarchy.
+    target
+        .commit_pattern(2, 55, 40, 30)
+        .expect("popup content update");
+    wait_quiet(&sess, "popup content update presented");
+    let popup_pattern = pattern_pixels(55, 40, 30);
+    let expected_layers = vec![
+        CaptureLayer::pattern(10, 5, 120, 90, 0, 0, 120, 90, root_pattern.clone()),
+        CaptureLayer::pattern(0, 0, 40, 30, 0, 0, 40, 30, popup_pattern.clone()),
+        CaptureLayer::solid(120, 85, 40, 30, YELLOW),
+    ];
+    let expected_rgb = capture_oracle_rgb(160, 115, &expected_layers);
+    let content_only = capture_ok(&sess, window_id);
+    verify_capture_image(&content_only, 160, 115, &expected_rgb);
+    assert_ne!(
+        u64_field(&content_only.value, "content_generation"),
+        content_gen,
+        "content-only popup commit changes content generation"
+    );
+    assert_eq!(
+        u64_field(&content_only.value, "hierarchy_generation"),
+        hierarchy_gen,
+        "content-only popup commit keeps hierarchy generation"
+    );
+    assert_eq!(i64_field(&content_only.value, "origin_x"), -10);
+    assert_eq!(i64_field(&content_only.value, "origin_y"), -5);
+
+    // Popup reposition changes hierarchy geometry/generation and invalidates
+    // an old expected_hierarchy_generation precondition.
+    let moved = PositionerSpec {
+        width: 40,
+        height: 30,
+        anchor_x: 20,
+        anchor_y: 15,
+        anchor_w: 10,
+        anchor_h: 10,
+        anchor: 5,
+        gravity: 5,
+        adjustment: 0,
+        offset_x: 0,
+        offset_y: 0,
+        reactive: true,
+    };
+    let positioner = target.create_positioner(&moved);
+    target
+        .popup_reposition(2, &positioner, 77)
+        .expect("popup reposition");
+    target
+        .wait_repositioned(2, 77, T)
+        .expect("repositioned token");
+    target
+        .wait_popup_configure(2, 2, T)
+        .expect("popup reconfigure");
+    target.wait_configure(2, 2, T).expect("xdg reconfigure");
+    assert_eq!(
+        target.popup_configures(2).last().copied(),
+        Some((-20, -15, 40, 30))
+    );
+    target.ack_latest_configure(2).expect("ack reposition");
+    wait_quiet(&sess, "popup reposition applied");
+    let expected_layers = vec![
+        CaptureLayer::pattern(20, 15, 120, 90, 0, 0, 120, 90, root_pattern.clone()),
+        CaptureLayer::pattern(0, 0, 40, 30, 0, 0, 40, 30, popup_pattern.clone()),
+        CaptureLayer::solid(130, 95, 40, 30, YELLOW),
+    ];
+    let expected_rgb = capture_oracle_rgb(170, 125, &expected_layers);
+    let repositioned = capture_ok(&sess, window_id);
+    verify_capture_image(&repositioned, 170, 125, &expected_rgb);
+    assert_eq!(i64_field(&repositioned.value, "origin_x"), -20);
+    assert_eq!(i64_field(&repositioned.value, "origin_y"), -15);
+    let new_hierarchy_gen = u64_field(&repositioned.value, "hierarchy_generation");
+    assert_ne!(new_hierarchy_gen, hierarchy_gen);
+    let stale = capture_raw(
+        &sess.runtime_dir,
+        &capture_request_json_with_hierarchy(window_id, None, Some(hierarchy_gen), None),
+    );
+    assert_capture_error(&stale, "stale_hierarchy_generation");
+    assert_eq!(
+        u64_field(&stale.value, "expected_hierarchy_generation"),
+        hierarchy_gen
+    );
+    assert_eq!(
+        u64_field(&stale.value, "current_hierarchy_generation"),
+        new_hierarchy_gen
+    );
+    let exact = capture_raw(
+        &sess.runtime_dir,
+        &capture_request_json_with_hierarchy(window_id, None, Some(new_hierarchy_gen), None),
+    );
+    assert!(
+        bool_field(&exact.value, "ok"),
+        "exact hierarchy: {}",
+        exact.raw
+    );
+    verify_capture_image(&exact, 170, 125, &expected_rgb);
+
+    // Popup unmap/destroy changes hierarchy generation and bounds.
+    target.destroy_popup(3).expect("unmap right/down popup");
+    wait_quiet(&sess, "right/down popup unmapped");
+    let expected_layers = vec![
+        CaptureLayer::pattern(20, 15, 120, 90, 0, 0, 120, 90, root_pattern.clone()),
+        CaptureLayer::pattern(0, 0, 40, 30, 0, 0, 40, 30, popup_pattern.clone()),
+    ];
+    let expected_rgb = capture_oracle_rgb(140, 105, &expected_layers);
+    let unmapped = capture_ok(&sess, window_id);
+    verify_capture_image(&unmapped, 140, 105, &expected_rgb);
+    assert_eq!(i64_field(&unmapped.value, "origin_x"), -20);
+    assert_eq!(i64_field(&unmapped.value, "origin_y"), -15);
+    assert_eq!(u64_field(&unmapped.value, "layers"), 2);
+    let unmapped_gen = u64_field(&unmapped.value, "hierarchy_generation");
+    assert_ne!(unmapped_gen, new_hierarchy_gen);
+
+    // A popup whose mapped hierarchy exceeds capture bounds rejects
+    // capture_too_large instead of panicking or returning window_gone.
+    let overflow = PositionerSpec {
+        width: 4096,
+        height: 1,
+        anchor_x: 100,
+        anchor_y: 10,
+        anchor_w: 10,
+        anchor_h: 10,
+        anchor: 8,
+        gravity: 8,
+        adjustment: 0,
+        offset_x: 0,
+        offset_y: 0,
+        reactive: false,
+    };
+    let overflow_cfg = open_popup(&mut target, 4, 1, &overflow).expect("overflow popup");
+    assert_eq!(overflow_cfg, (110, 20, 4096, 1));
+    target
+        .commit_solid(4, GREEN, 4096, 1)
+        .expect("overflow popup frame");
+    target.commit_empty(1).expect("overflow parent commit");
+    wait_quiet(&sess, "overflow popup mapped");
+    let too_large = capture_raw(
+        &sess.runtime_dir,
+        &capture_request_json(window_id, None, None),
+    );
+    assert_capture_error(&too_large, "capture_too_large");
+    target.destroy_popup(4).expect("destroy overflow popup");
+    wait_quiet(&sess, "overflow popup unmapped");
+
+    // Worker SIGKILL recovery preserves signed geometry and hierarchy capture.
+    let epoch_before = sess.epoch();
+    sess.kill_worker(Signal::KILL);
+    sess.wait_epoch_running(epoch_before + 1, T);
+    wait_quiet(&sess, "recovered after kill");
+    let expected_layers = vec![
+        CaptureLayer::pattern(20, 15, 120, 90, 0, 0, 120, 90, root_pattern.clone()),
+        CaptureLayer::pattern(0, 0, 40, 30, 0, 0, 40, 30, popup_pattern.clone()),
+    ];
+    let expected_rgb = capture_oracle_rgb(140, 105, &expected_layers);
+    let recovered = capture_ok(&sess, window_id);
+    verify_capture_image(&recovered, 140, 105, &expected_rgb);
+    assert_eq!(i64_field(&recovered.value, "origin_x"), -20);
+    assert_eq!(i64_field(&recovered.value, "origin_y"), -15);
+    assert_eq!(
+        u64_field(&recovered.value, "hierarchy_generation"),
+        unmapped_gen,
+        "worker recovery keeps hierarchy generation"
+    );
+    assert!(u64_field(&recovered.value, "worker_epoch") > epoch_before);
+
+    // Lock phases reject capture while the outer popup hierarchy stays mapped.
+    let mut lock = LockFixtureClient::connect(&sess.lock_socket_path, false).expect("lock client");
+    lock.request_lock().expect("request lock");
+    sess.wait_status(
+        |s| s.get("lock_phase").is_some_and(|v| v == "engaging"),
+        T,
+        "lock engaging",
+    );
+    let engaging = capture_raw(
+        &sess.runtime_dir,
+        &capture_request_json(window_id, None, None),
+    );
+    assert_capture_error(&engaging, "locked");
+    lock.get_lock_surface().expect("create lock surface");
+    let configure = lock.wait_lock_configure(T).expect("lock configure");
+    lock.ack_configure(configure.serial)
+        .expect("ack lock configure");
+    lock.commit_lock_solid(LOCK_COL, 320, 240, T)
+        .expect("commit lock surface");
+    lock.wait_locked(T).expect("lock locked");
+    let locked = capture_raw(
+        &sess.runtime_dir,
+        &capture_request_json(window_id, None, None),
+    );
+    assert_capture_error(&locked, "locked");
+    lock.unlock_and_destroy().expect("unlock");
+    sess.wait_status(
+        |s| {
+            s.get("lock_phase").is_some_and(|v| v == "unlocked")
+                && s.get("locked").is_some_and(|v| v == "0")
+        },
+        T,
+        "unlocked",
+    );
+    wait_quiet(&sess, "post-unlock quiet");
+    panel.destroy_surface().expect("destroy panel");
+    assert!(target.protocol_error().is_none());
+    assert!(other.protocol_error().is_none());
     sess.quit();
 }
 

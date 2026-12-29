@@ -7067,7 +7067,7 @@ nested evidence.
 
 - **Scope and non-claims:** explicit, on-demand, authorized capture of one
   regular toplevel window's own committed surface hierarchy through the
-  canonical control protocol (`pikes-control` v5, operation `capture`). This
+  canonical control protocol (`pikes-control` v6, operation `capture`). This
   is a bounded agent primitive, **not a continuous screenshot service**, not a
   graphics engine, not screen recording/streaming, not image encoding/cropping
   in the authority, and not a clipboard/history feature. The authority selects
@@ -7103,29 +7103,34 @@ nested evidence.
   and policy are validated before any capture dispatch. The `input` bit is
   implemented by the explicit target-bound input primitive (§43), not by a
   general input-injection op.
-- **Protocol, CLI and bounds:** `pikes-control` protocol version **5**
+- **Protocol, CLI and bounds:** `pikes-control` protocol version **6**
   advertises the eight operations (six frozen plus explicit `capture` and
   `input`; the `capture` `OperationDef` is `read_only:true`, permission
   `authorize_capture`, optional `expected_layout_generation`/
-  `expected_session_id`; `input` is `read_only:false`, permission
-  `authorize_input`, required `expected_session_id`, optional
-  `expected_layout_generation`). Request: `{"protocol_version":5,"op":"capture",
-  "window_id":N,"expected_layout_generation":G?,"expected_session_id":S?}`
+  `expected_hierarchy_generation`/`expected_session_id`; `input` is
+  `read_only:false`, permission `authorize_input`, required
+  `expected_session_id`, optional `expected_layout_generation`/
+  `expected_hierarchy_generation`). Request: `{"protocol_version":6,"op":"capture",
+  "window_id":N,"expected_layout_generation":G?,"expected_hierarchy_generation":H?,"expected_session_id":S?}`
   (`window_id` > 0; unknown/duplicate/wrong-type fields and over-400-byte
   requests rejected `invalid_request`). CLI: `pikes capture --window
-  WINDOW_ID [--output PATH] [--session ID] [--if-layout-gen G] [--json]
-  --runtime-dir DIR`. Success response is bounded ≤4 KiB
+  WINDOW_ID [--output PATH] [--session ID] [--if-layout-gen G]
+  [--if-hierarchy-gen G] [--json] --runtime-dir DIR`. Success response is bounded ≤4 KiB
   (`MAX_CAPTURE_RESPONSE_BYTES`) canonical metadata: `ok=true`, protocol/
   version, `op=capture`, `authority_session_id`, `authority_state_generation`,
   `layout_generation`, `presentation_seq`, `window_id`, `width`, `height`,
+  `origin_x` (signed i64), `origin_y` (signed i64), `hierarchy_generation` (u64),
   `format=ppm_p6`, `hash_algorithm=fnv1a64`, `image_hash` (16 lowercase hex
   FNV-1a64 of the complete PPM file), `image_bytes`, `capture_seq` (monotonic
   authority counter), `content_generation`, `geometry_generation`,
   `worker_epoch`, `freshness`, `materializer=presentation_worker`, `layers`,
   `fd_mode=scm_rights`. Errors are canonical `ok=false` responses with
   `error` in `unauthorized`, `locked`, `busy`, `stale_session`,
-  `stale_layout_generation`, `unknown_window`, `invalid_target`, `window_gone`,
-  `capture_too_large`, `capture_unavailable`, `invalid_request`; failed
+  `stale_layout_generation`, `stale_hierarchy_generation`, `unknown_window`,
+  `invalid_target`, `window_gone`,
+  `capture_too_large`, `capture_unavailable`, `invalid_request`; stale
+  hierarchy errors carry optional `expected_hierarchy_generation`/
+  `current_hierarchy_generation`; failed
   captures carry no image/fd/hash (`capture_unavailable` includes optional
   `freshness=unavailable`). Bounds (D140/§50): output window dimensions
   ≤4096 per axis and ≤8,388,608 pixels (`capture_too_large`), PPM file
@@ -7148,7 +7153,15 @@ nested evidence.
   tree (each mapped popup and its own subsurfaces in parent-relative
   stacking). Every layer is shifted into **window-local content coordinates**
   by subtracting the placed root origin and clipped to the placed window
-  geometry region (non-intersecting child layers are omitted). Unrelated
+  geometry region. D159/§68 supersedes that clipping: bounds cover the union
+  of visible rects of the root toplevel and every mapped popup/subsurface in
+  the hierarchy (placed tile intersected with existing layer clip when
+  non-NONE; subsurfaces remain parent-clipped; popups may extend outside the
+  parent window). `origin_x/origin_y` are signed window-relative offsets from
+  the root placed content origin (negative when popups extend left/up), image
+  pixel `(u,v)` maps to window-relative `(origin_x+u, origin_y+v)`, layers are
+  shifted by the union minimum for worker materialization, and the full mapped
+  hierarchy flattens once through the shared hierarchy helpers. Unrelated
   windows (including overlapping/floating ones), layer-shell panels, other
   surfaces, lock surfaces and compositor-drawn borders/gaps are **excluded**
   (content-only capture; border style cleared). Hidden workspaces are
@@ -7156,7 +7169,14 @@ nested evidence.
   retained snapshots. `geometry_generation` equals `layout_generation` at
   request time; fullscreen/move/resize advances geometry generation without
   changing content generation; content-only commits change
-  `content_generation` while layout-only changes preserve it. Existing lock
+  `content_generation` while layout-only changes preserve it.
+  `hierarchy_generation` (D159/§68) is a deterministic nonzero FNV-1a64
+  fingerprint over signed bounds origin/size and ordered layer identities/geometry
+  (image-local x/y, tile dimensions, src offsets/clip, source dimensions); it
+  changes on popup map/unmap/reposition, subsurface move/size, root
+  geometry/resize/layout geometry or surface replacement and stays stable across
+  content-only commits, snapshot/generation changes, worker recovery and
+  whole-window desktop placement. Existing lock
   semantics dismiss attached popups on lock engagement, so post-unlock
   captures reflect the remaining toplevel/subsurface hierarchy.
 - **Materialization and delivery:** the authority selects the ordered layers
@@ -7219,6 +7239,11 @@ nested evidence.
   fd/pixels/healthy connection) and adding the 1920×1080 full PPM oracle with
   bounded idle RSS; plus
   `#[cfg(feature="accelerated-gl")] capture_accelerated_gpu_worker_reports_unavailable_honestly`.
+  D159/§68 adds `capture_popup_outside_parent_signed_bounds_generation_lock_and_recovery`
+  (left/up and right/down popups, signed bounds/origin, exact PPM oracle,
+  unrelated window/panel exclusion, content-only vs hierarchy generation,
+  popup reposition/map-unmap, stale hierarchy rejection, overflow
+  `capture_too_large`, lock rejection, worker SIGKILL recovery).
   Ignored `tests/capture_court.rs` via `./lab/run capture-court` runs the
   deterministic matrix (fresh `capture-court-1798456908` PASS:
   `backend=software-headless protocol_version=4 format=ppm_p6 hash=fnv1a64
@@ -7249,7 +7274,7 @@ nested evidence.
 - **Scope and non-claims:** the second explicit agent primitive: one bounded,
   atomic, authorized pointer or keyboard action bound to an explicit stable
   `window_id`, exact authority session and optional layout/geometry
-  generation through the canonical control protocol (`pikes-control` v5,
+  generation through the canonical control protocol (`pikes-control` v6,
   operation `input`) and CLI (`pikes input`). It is **not** a general input
   stream, workflow engine, text/IME engine, drag/gesture system, global focus
   controller or remote-execution channel; there is no new IPC stack, socket,
@@ -7268,37 +7293,41 @@ nested evidence.
   and no lock-active input (engaging/locked/lost/recovering all reject
   `locked` at the authority dispatch root), and (5) optionally exact
   `expected_layout_generation` (`stale_layout_generation` with expected/
-  current stamps). `ControlPeer.input` is derived at accept time and
+  current stamps) and/or exact `expected_hierarchy_generation`
+  (`stale_hierarchy_generation` with expected/current hierarchy stamps).
+  `ControlPeer.input` is derived at accept time and
   `peer_is_input_controller` uses the same trust helper as capture. Executable
   allowlisting among same-UID processes is not hostile same-UID isolation and
   is not a delegated/per-agent/role permission model; it is not reused
   unmodified as a general permission system. Capability bits and policy are
   validated before dispatch; the authority input path (not the CLI) enforces
   target/session/lock/generation checks.
-- **Protocol, CLI and bounds:** `pikes-control` protocol version **5**
+- **Protocol, CLI and bounds:** `pikes-control` protocol version **6**
   advertises eight operations (six frozen plus `capture` and `input`). The
   `input` `OperationDef` is `read_only:false`, permission `authorize_input`,
   `requires_expected_layout_generation:false`, `requires_expected_session:true`,
   response bound `MAX_INPUT_RESPONSE_BYTES=4096`. Request: `{"protocol_version":
-  5,"op":"input","window_id":N,"expected_session_id":S,
-  "expected_layout_generation":G?,"action":{...}}` where `window_id > 0`,
+  6,"op":"input","window_id":N,"expected_session_id":S,
+  "expected_layout_generation":G?,"expected_hierarchy_generation":H?,"action":{...}}` where `window_id > 0`,
   `expected_session_id` is required 1..=64 alphanumeric bytes, and `action` is
   a closed object with no unknown/duplicate keys or wrong types:
-  - `{"action":"pointer_move","x":u32,"y":u32}` — window-local content
-    coordinates (`<= MAX_SURFACE_DIM` parse bound; must be strictly inside the
-    target window's current content bounds `0..width`/`0..height` at dispatch)
-  - `{"action":"pointer_click","x":u32,"y":u32,"button":u32}` — window-local
-    coordinates; atomic press+release; explicit valid evdev button code
-    `<= MAX_BUTTON_CODE` (CLI default left=272; aliases left/right/middle)
-  - `{"action":"pointer_axis","x":u32,"y":u32,"axis":"vertical"|"horizontal",
-    "value":i32}` — nonzero bounded integer value (`|value| <= MAX_AXIS_VALUE`)
+  - `{"action":"pointer_move","x":i32,"y":i32}` — signed window-relative
+    coordinates (`|coord| <= MAX_SURFACE_DIM` parse bound; must be inside the
+    target hierarchy's signed bounds `[origin_x, origin_x+width)` /
+    `[origin_y, origin_y+height)` at dispatch)
+  - `{"action":"pointer_click","x":i32,"y":i32,"button":u32}` — signed
+    window-relative coordinates; atomic press+release; explicit valid evdev button code
+    `<= MAX_BUTTON_CODE` (CLI default left=272; aliases left/right/middle/side/extra/forward/back/task)
+  - `{"action":"pointer_axis","x":i32,"y":i32,"axis":"vertical"|"horizontal",
+    "value":i32}` — signed window-relative coordinates, nonzero bounded integer value (`|value| <= MAX_AXIS_VALUE`)
     converted to `f64` and validated by `InputState::validate_axis`
   - `{"action":"key","keycode":u32,"modifiers":u32}` — keycode
     `1..=MAX_KEYCODE`, optional depressed modifier mask `0..=0xff` (default 0);
     atomic key tap only (press+release), never raw text in the protocol.
   CLI: `pikes input --window WINDOW_ID --session ID [--if-geometry-gen G |
-  --if-layout-gen G] [--runtime-dir DIR] [--json] (move X Y | click X Y
-  [--button left|middle|right|CODE] | axis X Y vertical|horizontal VALUE |
+  --if-layout-gen G] [--if-hierarchy-gen G] [--runtime-dir DIR] [--json]
+  (move X Y | click X Y
+  [--button left|right|middle|side|extra|forward|back|task|CODE] | axis X Y vertical|horizontal VALUE |
   key KEYCODE [tap] [--modifiers MASK] | text STRING)`. `text STRING` is a
   CLI-only convenience (1..=64 bytes; printable ASCII plus newline/tab) that
   expands through the fixed US evdev keycodes matching `MINIMAL_KEYMAP_TEXT`,
@@ -7306,30 +7335,39 @@ nested evidence.
   character and stops on first error; the protocol remains minimal. Invalid
   CLI arguments fail before the socket; exit 0 only when all responses are
   `ok:true`. A success response is bounded ≤4 KiB canonical metadata:
-  `ok`, protocol/version 5, `op=input`, `authority_session_id`,
+  `ok`, protocol/version 6, `op=input`, `authority_session_id`,
   `authority_state_generation`, `layout_generation`, `presentation_seq`,
   `window_id`, `input_action` (closed kind label), `status`, `dispatched`,
   `dispatched_events`, `input_seq` (monotonic bounded authority counter),
   `content_generation` (pre-dispatch target hierarchy content fingerprint using
   the shared capture helper), `geometry_generation` (authoritative
-  `layout_generation` at acceptance). Errors use the canonical error envelope
+  `layout_generation` at acceptance), `hierarchy_generation` (pre-dispatch
+  window-relative hierarchy geometry fingerprint from the same
+  `capture_hierarchy_layers` result as capture). Errors use the canonical error envelope
   with `op=input` and existing closed codes: `unauthorized`, `stale_session`,
-  `locked`, `stale_layout_generation`, `unknown_window`, `invalid_target`,
+  `locked`, `stale_layout_generation`, `stale_hierarchy_generation`,
+  `unknown_window`, `invalid_target`,
   `window_gone`, `not_focused`, `no_target`, `invalid_action`,
-  `invalid_request`, `unsupported_version`, `state_rejected`.
+  `invalid_request`, `unsupported_version`, `state_rejected`; stale hierarchy
+  errors include optional `expected_hierarchy_generation`/
+  `current_hierarchy_generation`.
 - **Target identity and pointer semantics:** `window_id` resolves only through
   the authority's stable monotonic never-reused identity table; unknown/
   retired/destroyed targets reject `unknown_window`, unmapped targets or
   missing placed geometry `window_gone`, non-toplevel ids `invalid_target`
   (popups/subsurfaces are members of the owning toplevel hierarchy, not
   separately addressable ids). The target must be a mapped regular toplevel
-  present in the committed scene with a live hierarchy. Window-local `(x,y)`
-  is validated inside the target's current placed content bounds and mapped to
-  output coordinates from the **current authoritative placement** (recomputed
-  from `placed_node` every request, so a window that moved on the desktop —
+  present in the committed scene with a live hierarchy. Signed window-relative
+  `(x,y)` is validated inside the target hierarchy's signed capture bounds
+  (`origin_x <= x < origin_x+width`, `origin_y <= y < origin_y+height`) and
+  mapped to output `(placed.x + x, placed.y + y)` with checked arithmetic and
+  `MAX_POINTER_COORD` bounds from the **current authoritative placement**
+  (recomputed from `placed_node` every request, so a window that moved on the desktop —
   swap/workspace/layout — still receives a window-local click at its new
   position while a request pinned to the old layout generation rejects
-  `stale_layout_generation`). Before any pointer state mutation a read-only
+  `stale_layout_generation`; negative coordinates route to popups extending
+  left/up with popup-local coordinates while points outside hierarchy bounds
+  reject `invalid_target`). Before any pointer state mutation a read-only
   authority hit test at the mapped desktop point must resolve to a surface in
   the same target hierarchy root (and same target client connection); a
   higher window, fullscreen window, layer-shell panel/overlay, hidden workspace
@@ -7346,8 +7384,11 @@ nested evidence.
   hovered other window necessarily emits the normal pointer-leave notification
   to that window; no button/key input is ever redirected to it. Content-only
   redraws/animation (including through a recoverable worker cycle) do not
-  bump layout/geometry generation and therefore do not invalidate a
-  generation-pinned window-local click; target placement changes do.
+  bump layout/geometry generation and keep `hierarchy_generation`, so they do
+  not invalidate a generation-pinned window-local click; target placement
+  changes do, while popup map/unmap/reposition and subsurface move/size change
+  `hierarchy_generation` and invalidate an old `expected_hierarchy_generation`
+  (`stale_hierarchy_generation`).
 - **Keyboard semantics:** a key tap verifies the target client has live
   keyboard resources and that the authority's effective keyboard focus
   belongs to the target window hierarchy root (including a grabbing popup of
@@ -7412,7 +7453,14 @@ nested evidence.
   unmapped/no-seat rejections; lock engaging/locked/unlocked/lost with stale
   generation after unlock; worker recovery identity/content/geometry and
   redacted journal/events; CLI JSON/human/text convenience and argument
-  bounds. Ignored `tests/agent_input_court.rs` runs via
+  bounds. D159/§68 adds
+  `agent_input_popup_outside_parent_signed_target_and_hierarchy_generation`
+  (negative signed popup click with popup-local coordinates, content-only
+  animation preserving hierarchy_generation, popup reposition stale/current
+  hierarchy precondition, out-of-bounds `invalid_target`, unrelated layer
+  occlusion `no_target`, lock capture/injection rejection and worker recovery
+  preservation) plus CLI `--if-hierarchy-gen`, signed coordinate, default
+  left=272 and symbolic button alias coverage. Ignored `tests/agent_input_court.rs` runs via
   `./lab/run agent-input-court`. These are software-headless lab contracts,
   not physical input-device or production-session evidence.
 - **Reverse if:** unauthorized/cross-session/stale/unknown/destroyed/locked/
@@ -9734,3 +9782,135 @@ accelerated paths.
   overflow status is missing or a client is disconnected/protocol-errored for
   bounded ops; non-positive ops count/overflow; a `wl_region` accumulates more
   than 65 rectangles; real clients/shell regress; or budgets are exceeded.
+
+## 68. Signed hierarchy-aware capture bounds, hierarchy generation and signed target-bound input (D159)
+
+- **Scope / boundary.** Reviewer P0 correction to the explicit `capture`
+  (§42) and target-bound `input` (§43) agent primitives: capture bounds now
+  encompass the complete mapped authorized hierarchy instead of the parent
+  window geometry, capture/input expose a deterministic geometry-only
+  `hierarchy_generation` precondition/error, and input accepts signed
+  window-relative coordinates validated against the same hierarchy bounds.
+  `CONTROL_PROTOCOL_VERSION` moves 5 -> 6. No new crate, dependency,
+  `Cargo.lock` package, UI protocol/global or lab image/manifest/lock change.
+  `src/core/**` stays pure/unsafe-free; `src/main.rs` control dispatch is
+  unchanged except the synced usage text; client presentation (`src/cli/**`)
+  remains free of `unsafe` and authority hot-path logic.
+- **Capture bounds contract.** One `CaptureHierarchy { layers, origin_x,
+  origin_y, width, height, hierarchy_generation }` is produced by the shared
+  `capture_hierarchy_layers`/`placed_node`/`placed_layer`/`push_*` machinery
+  (no second scene graph). Every raw hierarchy layer's visible rect is its
+  placed `(x, y, tile_width, tile_height)` intersected with its existing
+  `clip` when non-NONE; subsurfaces stay parent-clipped, popups inherit parent
+  clip but are not clipped to parent window geometry, and empty intersections
+  are skipped. Bounds are the union in checked i64 arithmetic:
+  `origin_x = min_x - placed.x`, `origin_y = min_y - placed.y` (signed i32,
+  <= 0 when popups extend left/up), `width = max_x - min_x`,
+  `height = max_y - min_y`. Image pixel `(u,v)` corresponds to window-relative
+  `(origin_x + u, origin_y + v)`; root content origin maps to pixel
+  `(-origin_x, -origin_y)`. Layers are shifted by `min_x/min_y` for worker
+  materialization (root-only hierarchies keep origin `0,0` and identical
+  bounds/pixels). Oversize/unrepresentable spans saturate to a >
+  `capture_geometry_fits` value and reject `capture_too_large` (never panic or
+  `window_gone` for merely-large); worker capture request/layers remain
+  geometry-only with shifted coordinates and no worker code change. Unrelated
+  toplevels, layer-shell panels and lock surfaces remain excluded.
+- **Capture response/error fields.** `CAPTURE_SCHEMA` adds after
+  `width`/`height`: `origin_x` (i64), `origin_y` (i64), `hierarchy_generation`
+  (u64); `capture_success_json` and human CLI output emit them.
+  `ERROR_SCHEMA` adds optional `expected_hierarchy_generation` and
+  `current_hierarchy_generation`; `capture` and `input` accept optional
+  `expected_hierarchy_generation`, and mismatch returns closed
+  `stale_hierarchy_generation` with expected/current stamps where applicable,
+  without changing state. Existing `expected_layout_generation` and
+  `geometry_generation == layout_generation` semantics are preserved
+  (`geometry_generation` is not redefined).
+- **Hierarchy generation.** Deterministic nonzero FNV-1a64 over signed bounds
+  origin/size and ordered layer membership/geometry: surface connection+surface
+  identity, image-local x/y, tile width/height, source `src_x`/`src_y`, source
+  dimensions and clip (with explicit NONE marker). It excludes content
+  generations, snapshots, worker epoch/recovery and whole-window desktop
+  placement; it changes on popup map/unmap/reposition, subsurface move/size,
+  root content-geometry/resize/layout geometry changes or surface identity
+  replacement. `capture` and `input` responses expose the same value at
+  request/dispatch for the same committed hierarchy.
+- **Signed input contract.** `InputAction` pointer `x`/`y` are signed `i32`
+  (JSON signed integer, `|coord| <= MAX_SURFACE_DIM`; CLI `parse_coord` accepts
+  signed integers with the same bound). Dispatch validates
+  `x in [origin_x, origin_x+width)` and `y in [origin_y, origin_y+height)`
+  against the same `capture_hierarchy_layers` signed bounds, maps to output
+  `(placed.x + x, placed.y + y)` with checked arithmetic and `MAX_POINTER_COORD`
+  bounds, then keeps existing read-only hit-test/root/layer/occlusion/popup-grab
+  semantics. A click at negative window-relative coordinates on a popup
+  extending left/up routes to the popup with popup-local coordinates; points
+  outside hierarchy bounds reject `invalid_target`; unrelated windows/layers
+  still reject `no_target`. Keyboard behavior is unchanged. `INPUT_SCHEMA` and
+  `input_success` add `hierarchy_generation`; `content_generation` and
+  `geometry_generation` remain. Lock rejection (`locked`) for capture and
+  injection is unchanged.
+- **CLI corrections.** Input help and usage now state the accurate default
+  `left=272` (not middle), document signed window-relative coordinates and
+  `--if-hierarchy-gen G`; `--button` keeps left=272/right=273/middle=274 and
+  adds closed evdev aliases side=275, extra=276, forward=277, back=278,
+  task=279 with matching help/completions/tests. Capture/input help,
+  completions and JSON request rendering include `--if-hierarchy-gen`.
+- **Tests.** Default `tests/capture_window.rs` adds
+  `capture_popup_outside_parent_signed_bounds_generation_lock_and_recovery`
+  (left/up + right/down popups, exact 160x115 and repositioned 170x125 PPM
+  oracles with popup pixels outside old parent bounds and root shifted by
+  `-origin`, unrelated floating window/panel exclusion, content-only commit
+  keeps hierarchy generation, popup reposition/destroy changes it and bounds,
+  stale hierarchy error/current success, overflow popup `capture_too_large`,
+  lock rejection, worker SIGKILL recovery preserves signed geometry/capture)
+  and updates existing tests for new response fields while keeping exact pixel
+  oracles (11 default tests). Default `tests/agent_input.rs` adds
+  `agent_input_popup_outside_parent_signed_target_and_hierarchy_generation`
+  (negative signed popup click gives popup-local `(5,3)`/`(6,3)`/`(10,10)`,
+  content-only animation preserves generation and expected input, popup
+  reposition rejects old/accepts new expected hierarchy, outside-hierarchy
+  `invalid_target`, top-layer occlusion `no_target` then restore, lock rejects
+  both injection and capture, worker recovery preserves generation/delivery)
+  plus CLI `--if-hierarchy-gen`, signed coordinate, fixed default-left and
+  symbolic button alias checks (10 default tests). Courts
+  `capture-court`/`agent-input-court` print `protocol_version=6`; campaign
+  request versions/fields are current 6 (schedule unchanged 100,000, not run).
+- **Validation (fresh bounded lab, serial).** `doctor-1798510069` PASS;
+  `fmt-1798510911` PASS; `clippy-1798510627` PASS; feature clippy
+  `shell-1798510843` PASS; focused pure `core::control::tests`
+  `shell-1798510919` 6/0; focused `capture_window` `shell-1798510927` 11/0;
+  focused `agent_input` `shell-1798510932` 10/0; full `test-1798510727`
+  **558 passed / 0 failed / 46 ignored** (41 s, peak 433,238,016 B, oom 0);
+  `capture-court-1798510939` PASS 1/0; `agent-input-court-1798510943` PASS
+  1/0; `real-apps-court-1798510866` PASS 2/0; `browser-court-1798510875` PASS
+  1/0 (Chromium 10/10); `budget-1798510772` PASS; `footprint-1798510837`
+  `budget_verdict=yes`.
+- **Budget / footprint.** Authority **42,020/42,500 SLOC** in 48 files (+344),
+  `src/session/mod.rs` raw **6,816/6,830** unchanged, focused measured
+  revisions: `control.rs` 3,063/3,120 (was 3,060), `control_presentation.rs`
+  479/500 (was 475), `control_cli.rs` 1,273/1,300 (was 1,260),
+  `control_plane.rs` 2,037/2,050; renderer 1,936/1,980, nested presenter
+  1,214/1,225, adapter Rust 3,935/4,030, Lua shim 777/800, client presentation
+  3,126/3,250; deployment **52,231/52,900 SLOC**. Authority unstripped
+  **36,160,080/37,300,000 B**, stripped **4,215,368/4,220,000 B** (4,632 B
+  ~0.11% headroom); Lua adapter 2,074,896/2,500,000 and 616,920/1,048,576 B,
+  Hyprland adapter 1,848,240/1,925,000 and 515,176/536,000 B unchanged;
+  deployment stripped **5,347,464/5,430,000 B** (82,536 B ~1.5% headroom);
+  deps 64 normal / 70 all / 125 lock; ready RSS 4,664/6,144 KiB, baseline
+  4,912/6,144 KiB, idle CPU 0 ns/ctx 0. Focused ceiling revisions are
+  deliberate measured revisions documented with rationale in
+  `lab/budgets.env`, `docs/decisions.md` D159 and
+  `docs/architecture-budget.md` D159; no code moved or excluded.
+- **Non-claims.** No arbitrary/multi-output capture, GPU/DRM physical
+  presentation, full Omarchy/Hyprland shell compatibility, new protocol/global,
+  new dependency, synthetic general input stream/text/IME/drag, popup-relative
+  capture coordinate re-origin beyond signed window-relative bounds, or
+  real-hardware/physical-input claim; campaign schedule unchanged and not run.
+- **Reverse if:** capture clips a mapped popup/subsurface outside parent
+  geometry, includes unrelated windows/panels/lock surfaces, or returns signed
+  origin/bounds that do not match the exact PPM oracle; hierarchy generation
+  changes on content-only commits/snapshot/worker recovery/desktop placement or
+  stays unchanged across popup/subsurface/root geometry changes or surface
+  replacement; stale expected hierarchy is accepted or current rejected;
+  signed negative popup coordinates reject/redirect instead of delivering
+  popup-local input; out-of-hierarchy coordinates are accepted; lock allows
+  capture/injection; or any budget/footprint ceiling is exceeded.

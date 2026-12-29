@@ -1609,6 +1609,7 @@ impl Bench {
             &ControlCommand::Input {
                 window_id,
                 expected_layout_generation: None,
+                expected_hierarchy_generation: None,
                 expected_session_id: session.to_string(),
                 action: InputAction::Key {
                     keycode,

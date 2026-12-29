@@ -16,6 +16,13 @@ pub fn u64_field(value: &JsonValue, name: &str) -> u64 {
         .unwrap_or_else(|| panic!("missing/non-u64 field {name}: {value:?}"))
 }
 
+pub fn i64_field(value: &JsonValue, name: &str) -> i64 {
+    value
+        .field(name)
+        .and_then(JsonValue::as_i64)
+        .unwrap_or_else(|| panic!("missing/non-i64 field {name}: {value:?}"))
+}
+
 pub fn opt_u64_field(value: &JsonValue, name: &str) -> Option<u64> {
     value.field(name).and_then(JsonValue::as_u64)
 }
@@ -75,9 +82,24 @@ pub fn capture_request_json(
     expected_layout_generation: Option<u64>,
     expected_session_id: Option<&str>,
 ) -> String {
+    capture_request_json_with_hierarchy(
+        window_id,
+        expected_layout_generation,
+        None,
+        expected_session_id,
+    )
+}
+
+pub fn capture_request_json_with_hierarchy(
+    window_id: u64,
+    expected_layout_generation: Option<u64>,
+    expected_hierarchy_generation: Option<u64>,
+    expected_session_id: Option<&str>,
+) -> String {
     pikes::core::control::ControlCommand::Capture {
         window_id,
         expected_layout_generation,
+        expected_hierarchy_generation,
         expected_session_id: expected_session_id.map(str::to_string),
     }
     .render_request_json()

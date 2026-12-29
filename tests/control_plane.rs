@@ -333,7 +333,7 @@ fn control_plane_reversible_layout_slice_inspect_events_apply_rollback() {
     let caps_response = sess.control(&ControlCommand::Capabilities.render_request_json());
     assert!(caps_response.len() <= 30 * 1024);
     assert_eq!(str_field(&caps, "protocol"), "pikes-control");
-    assert_eq!(u64_field(&caps, "protocol_version"), 5);
+    assert_eq!(u64_field(&caps, "protocol_version"), 6);
     let ops: Vec<&str> = array_field(&caps, "operations")
         .iter()
         .filter_map(|op| op.field("name").and_then(JsonValue::as_str))
@@ -1286,7 +1286,7 @@ fn control_plane_reversible_layout_slice_inspect_events_apply_rollback() {
         .any(|item| item.as_str() == Some("layout.move_window")));
     // Request over the canonical request bound is rejected as invalid_request.
     let oversized_request = format!(
-        "{{\"protocol_version\":5,\"op\":\"events\",\"since\":0,\"padding\":\"{}\"}}",
+        "{{\"protocol_version\":6,\"op\":\"events\",\"since\":0,\"padding\":\"{}\"}}",
         "x".repeat(420)
     );
     let oversized_response = sess.control(&oversized_request);

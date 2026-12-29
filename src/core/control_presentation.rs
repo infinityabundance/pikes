@@ -76,8 +76,10 @@ pub const CONSTRAINTS: &[&str] = &[
     "untrusted_desktop_metadata_is_bounded_json_escaped_and_not_journaled",
     "no_pixels_clipboard_keys_credentials_environment_or_paths_in_status_journal_or_control_metadata",
     "capture_is_worker_materialized_fd_delivery_only_no_authority_pixel_logging_or_continuous_service",
+    "capture_bounds_cover_signed_mapped_hierarchy_including_popups",
+    "capture_hierarchy_generation_is_geometry_only",
     "input_requires_explicit_trusted_controller_input_capability_same_uid_unlocked_and_expected_session_id",
-    "input_is_target_bound_window_local_atomic_dispatched_or_rejected_never_redirected_or_replayed",
+    "input_signed_window_relative_target_bound_atomic",
     "input_does_not_imply_content_commit_application_success_or_presentation",
     "input_journal_records_action_kind_outcome_and_window_id_only_no_coordinates_keys_buttons_or_text",
     "input_works_during_worker_recovery_and_is_rejected_while_lock_phase_not_unlocked",
@@ -159,6 +161,19 @@ pub const GENERATION_SEMANTICS: &[(&str, &str)] = &[
         "presentation_outcomes",
         "presented_or_presentation_superseded",
     ),
+    ("hierarchy_generation", "window_relative_geometry_fingerprint"),
+    (
+        "hierarchy_generation_advances_on",
+        "popup_subsurface_root_geometry_or_surface_identity_change",
+    ),
+    (
+        "hierarchy_generation_excluded",
+        "content_snapshot_worker_recovery_desktop_placement",
+    ),
+    (
+        "hierarchy_precondition",
+        "expected_hierarchy_generation_else_stale_hierarchy_generation",
+    ),
     (
         "input_generation",
         "input_response_stamps_pre_dispatch_content_generation_and_layout_generation_without_claiming_commit_or_presentation",
@@ -192,11 +207,11 @@ const OPERATION_DESCRIPTIONS: &[(&str, &str)] = &[
     ),
     (
         "capture",
-        "authorized unlocked window-hierarchy capture materialized by the replaceable worker; metadata/generation/freshness JSON plus out-of-band image fd",
+        "authorized unlocked signed hierarchy capture materialized by the replaceable worker",
     ),
     (
         "input",
-        "authorized unlocked target-bound atomic pointer/key input with explicit window/session/generation preconditions and truthful dispatched-event counts",
+        "authorized unlocked target-bound signed window-relative input with preconditions and dispatched counts",
     ),
 ];
 

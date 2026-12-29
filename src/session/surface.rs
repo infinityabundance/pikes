@@ -579,6 +579,76 @@ impl SurfaceHierarchy {
 
 type PointerRegions = (Vec<HierarchyInputSurface>, Option<HierarchyInputSurface>);
 
+/// One authorized target hierarchy with signed window-relative capture bounds.
+/// `origin_x/origin_y` locate the union image origin relative to the root
+/// toplevel's visible placed content origin (negative when mapped popups extend
+/// left/up of the root). Layer coordinates are image-local (`raw - min`).
+#[derive(Clone, Debug)]
+pub(super) struct CaptureHierarchy {
+    pub layers: Vec<Layer>,
+    pub origin_x: i32,
+    pub origin_y: i32,
+    pub width: u32,
+    pub height: u32,
+    pub hierarchy_generation: u64,
+}
+
+fn capture_shift(value: i64) -> i32 {
+    i32::try_from(value).unwrap_or(if value < 0 { i32::MIN } else { i32::MAX })
+}
+
+fn capture_hash_u64(hash: &mut u64, value: u64) {
+    for byte in value.to_le_bytes() {
+        *hash ^= u64::from(byte);
+        *hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+}
+
+fn capture_hash_i64(hash: &mut u64, value: i64) {
+    capture_hash_u64(hash, value as u64);
+}
+
+/// Deterministic nonzero fingerprint over the mapped hierarchy's window-relative
+/// geometry: signed bounds origin/size plus ordered layer identities, image-local
+/// positions/sizes, source origins and clips. Excludes content/snapshot/generation
+/// state and whole-window desktop placement.
+fn capture_hierarchy_generation(
+    origin_x: i32,
+    origin_y: i32,
+    width: u32,
+    height: u32,
+    layers: &[Layer],
+) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    capture_hash_i64(&mut hash, i64::from(origin_x));
+    capture_hash_i64(&mut hash, i64::from(origin_y));
+    capture_hash_u64(&mut hash, u64::from(width));
+    capture_hash_u64(&mut hash, u64::from(height));
+    capture_hash_u64(&mut hash, layers.len() as u64);
+    for layer in layers {
+        capture_hash_u64(&mut hash, layer.surface.connection.0);
+        capture_hash_u64(&mut hash, layer.surface.surface);
+        capture_hash_i64(&mut hash, i64::from(layer.x));
+        capture_hash_i64(&mut hash, i64::from(layer.y));
+        capture_hash_u64(&mut hash, u64::from(layer.tile_width));
+        capture_hash_u64(&mut hash, u64::from(layer.tile_height));
+        capture_hash_i64(&mut hash, i64::from(layer.src_x));
+        capture_hash_i64(&mut hash, i64::from(layer.src_y));
+        capture_hash_u64(&mut hash, u64::from(layer.width));
+        capture_hash_u64(&mut hash, u64::from(layer.height));
+        if layer.clip.is_none() {
+            capture_hash_u64(&mut hash, 0);
+        } else {
+            capture_hash_u64(&mut hash, 1);
+            capture_hash_i64(&mut hash, i64::from(layer.clip.x));
+            capture_hash_i64(&mut hash, i64::from(layer.clip.y));
+            capture_hash_u64(&mut hash, u64::from(layer.clip.width));
+            capture_hash_u64(&mut hash, u64::from(layer.clip.height));
+        }
+    }
+    hash.max(1)
+}
+
 #[derive(Clone, Copy, Debug)]
 struct PlacedNode {
     x: i32,
@@ -1108,16 +1178,15 @@ impl SessionState {
         Some((placed.x, placed.y, placed.width, placed.height))
     }
 
-    /// Build the target toplevel's own hierarchy layers (toplevel, attached
-    /// popups and subsurfaces) in window-local content coordinates clipped to
-    /// the target window geometry. Unrelated windows, layer-shell panels and
-    /// lock surfaces are never included. Compositor borders/gaps are excluded
-    /// (content-only capture). Works for hidden workspaces because placement
-    /// uses each workspace's authoritative layout and retained snapshots.
-    pub(super) fn capture_hierarchy_layers(
-        &self,
-        root: SurfaceKey,
-    ) -> Option<(Vec<Layer>, u32, u32)> {
+    /// Build the target toplevel's own mapped hierarchy layers (toplevel,
+    /// attached mapped popups and mapped subsurfaces) with bounds covering the
+    /// union of their visible rects. Popups are not clipped to the parent
+    /// window (menus may extend left/up/right/down), while subsurfaces remain
+    /// clipped to their parent. Unrelated windows, layer-shell panels and lock
+    /// surfaces are never included and compositor borders/gaps are excluded.
+    /// Layer coordinates are shifted to the union image origin; `origin_x/y`
+    /// are signed window-relative offsets from the root's placed content origin.
+    pub(super) fn capture_hierarchy_layers(&self, root: SurfaceKey) -> Option<CaptureHierarchy> {
         if !self.hierarchy.is_toplevel(root) {
             return None;
         }
@@ -1155,36 +1224,75 @@ impl SessionState {
             &[],
             &mut raw,
         );
-        let region = ClipRect {
-            x: 0,
-            y: 0,
-            width: placed.width,
-            height: placed.height,
-        };
-        let mut out = Vec::with_capacity(raw.len());
+        // Visible output-space rect per layer: placed tile intersected with its
+        // existing clip (subsurfaces are parent-clipped; popups inherit parent
+        // clip but not parent window geometry). Skip empty intersections.
+        let mut visible: Vec<(Layer, i64, i64, i64, i64)> = Vec::with_capacity(raw.len());
+        let mut min_x = i64::MAX;
+        let mut min_y = i64::MAX;
+        let mut max_x = i64::MIN;
+        let mut max_y = i64::MIN;
         for layer in raw {
-            let clip = if layer.clip.is_none() {
-                region
-            } else {
-                let shifted = ClipRect {
-                    x: layer.clip.x.saturating_sub(placed.x),
-                    y: layer.clip.y.saturating_sub(placed.y),
-                    width: layer.clip.width,
-                    height: layer.clip.height,
-                };
-                match intersect_clip_rect(shifted, region) {
-                    Some(clip) => clip,
-                    None => continue,
-                }
-            };
+            let x0 = i64::from(layer.x);
+            let y0 = i64::from(layer.y);
+            let x1 = x0.checked_add(i64::from(layer.tile_width))?;
+            let y1 = y0.checked_add(i64::from(layer.tile_height))?;
+            let (mut vx0, mut vy0, mut vx1, mut vy1) = (x0, y0, x1, y1);
+            if !layer.clip.is_none() {
+                let cx0 = i64::from(layer.clip.x);
+                let cy0 = i64::from(layer.clip.y);
+                let cx1 = cx0.checked_add(i64::from(layer.clip.width))?;
+                let cy1 = cy0.checked_add(i64::from(layer.clip.height))?;
+                vx0 = vx0.max(cx0);
+                vy0 = vy0.max(cy0);
+                vx1 = vx1.min(cx1);
+                vy1 = vy1.min(cy1);
+            }
+            if vx1 <= vx0 || vy1 <= vy0 {
+                continue;
+            }
+            min_x = min_x.min(vx0);
+            min_y = min_y.min(vy0);
+            max_x = max_x.max(vx1);
+            max_y = max_y.max(vy1);
+            visible.push((layer, vx0, vy0, vx1, vy1));
+        }
+        if visible.is_empty() {
+            return None;
+        }
+        let origin_x_i64 = min_x.checked_sub(i64::from(placed.x))?;
+        let origin_y_i64 = min_y.checked_sub(i64::from(placed.y))?;
+        let width_i64 = max_x.checked_sub(min_x)?;
+        let height_i64 = max_y.checked_sub(min_y)?;
+        if width_i64 <= 0 || height_i64 <= 0 {
+            return None;
+        }
+        let origin_x = capture_shift(origin_x_i64);
+        let origin_y = capture_shift(origin_y_i64);
+        let width = u32::try_from(width_i64).unwrap_or(u32::MAX);
+        let height = u32::try_from(height_i64).unwrap_or(u32::MAX);
+        let mut out = Vec::with_capacity(visible.len());
+        for (layer, ..) in visible {
             let mut local = layer;
-            local.x = layer.x.saturating_sub(placed.x);
-            local.y = layer.y.saturating_sub(placed.y);
+            local.x = capture_shift(i64::from(layer.x).saturating_sub(min_x));
+            local.y = capture_shift(i64::from(layer.y).saturating_sub(min_y));
+            if !layer.clip.is_none() {
+                local.clip.x = capture_shift(i64::from(layer.clip.x).saturating_sub(min_x));
+                local.clip.y = capture_shift(i64::from(layer.clip.y).saturating_sub(min_y));
+            }
             local.border = BorderStyle::default();
-            local.clip = clip;
             out.push(local);
         }
-        Some((out, placed.width, placed.height))
+        let hierarchy_generation =
+            capture_hierarchy_generation(origin_x, origin_y, width, height, &out);
+        Some(CaptureHierarchy {
+            layers: out,
+            origin_x,
+            origin_y,
+            width,
+            height,
+            hierarchy_generation,
+        })
     }
 
     /// Build the complete ordered visible layer set for the given tentative

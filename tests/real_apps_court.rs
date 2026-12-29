@@ -210,6 +210,7 @@ fn input_raw(
     let command = ControlCommand::Input {
         window_id,
         expected_layout_generation: layout,
+        expected_hierarchy_generation: None,
         expected_session_id: session.to_string(),
         action,
     };
@@ -267,8 +268,8 @@ fn click_at(
         session,
         layout,
         InputAction::PointerClick {
-            x,
-            y,
+            x: x as i32,
+            y: y as i32,
             button: BTN_LEFT,
         },
     )
@@ -287,7 +288,10 @@ fn move_at(
         window_id,
         session,
         layout,
-        InputAction::PointerMove { x, y },
+        InputAction::PointerMove {
+            x: x as i32,
+            y: y as i32,
+        },
     )
 }
 
@@ -2247,8 +2251,8 @@ fn real_apps_court_matrix_summary() {
         &session,
         Some(layout),
         InputAction::PointerClick {
-            x: SUBMIT_POINT.0,
-            y: SUBMIT_POINT.1,
+            x: SUBMIT_POINT.0 as i32,
+            y: SUBMIT_POINT.1 as i32,
             button: BTN_LEFT,
         },
     );

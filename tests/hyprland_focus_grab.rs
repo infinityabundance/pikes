@@ -966,6 +966,7 @@ fn focus_grab_agent_target_bound_input_consumes_outside_click() {
     let command = ControlCommand::Input {
         window_id: win_id,
         expected_layout_generation: None,
+        expected_hierarchy_generation: None,
         expected_session_id: session,
         action: InputAction::PointerClick {
             x: 150,

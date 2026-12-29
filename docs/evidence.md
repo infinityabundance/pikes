@@ -11929,3 +11929,99 @@ no host devices, no Python). Artifacts are fresh under `lab/artifacts/`.
   the cap; a `wl_region` exceeds 65 rectangles; real clients/shell regress or
   receive protocol errors/disconnects from the custom dispatch; or any
   budget/footprint ceiling is exceeded.
+
+### D159 evidence — signed hierarchy-aware capture bounds, hierarchy generation and signed target-bound input
+
+- **Delivered contract:** `capture_hierarchy_layers` now returns one
+  `CaptureHierarchy { layers, origin_x, origin_y, width, height,
+  hierarchy_generation }` over the shared hierarchy helpers. Bounds are the
+  checked i64 union of each raw layer's placed tile intersected with existing
+  clip when non-NONE (subsurfaces parent-clipped; popups may extend
+  left/up/right/down of parent). Signed `origin_x = min_x - placed.x`,
+  `origin_y = min_y - placed.y`; image `(u,v)` <-> window-relative
+  `(origin_x+u, origin_y+v)`; layers shift by `min_x/min_y` for unchanged
+  geometry-only worker materialization; oversize rejects `capture_too_large`.
+  Capture response adds `origin_x`/`origin_y` (i64) and
+  `hierarchy_generation` (u64) after width/height; input response adds
+  `hierarchy_generation`. Deterministic nonzero hierarchy generation hashes
+  signed bounds plus ordered surface identity/image-local geometry/src/clip/
+  dimensions, excluding content/snapshot/generation/worker/desktop-placement
+  changes. `capture` and `input` accept optional
+  `expected_hierarchy_generation`; mismatch returns closed
+  `stale_hierarchy_generation` with expected/current stamps. `InputAction`
+  pointer x/y are signed i32 checked against signed hierarchy bounds,
+  mapped to output with checked arithmetic/`MAX_POINTER_COORD`; negative
+  popup-outside coordinates deliver popup-local events; outside-hierarchy is
+  `invalid_target`, unrelated window/layer occlusion remains `no_target`.
+  Protocol version 5 -> 6. CLI input help fixed to default left=272; closed
+  aliases side/extra/forward/back/task (275..279) plus `--if-hierarchy-gen`
+  added to capture/input help/completions/parsing.
+- **Tests:** `tests/capture_window.rs` adds
+  `capture_popup_outside_parent_signed_bounds_generation_lock_and_recovery`
+  (left/up popup at -10,-5 and right/down popup at 110,80 -> signed origin
+  -10,-5, 160x115 exact PPM; reposition to -20,-15 -> 170x125; popup destroy ->
+  140x105; content-only commit keeps hierarchy generation; stale/current
+  expected hierarchy; overflow popup -> `capture_too_large`; lock rejection;
+  worker SIGKILL recovery preserves geometry/capture) and existing tests keep
+  exact pixel oracles while asserting new fields. `tests/agent_input.rs` adds
+  `agent_input_popup_outside_parent_signed_target_and_hierarchy_generation`
+  (negative signed click `(-5,-2)` -> popup local `(5,3)`, animation expected
+  input accepted with same generation, reposition old stale/new accepted local
+  `(10,10)`, outside `invalid_target`, top-layer cover `no_target` then
+  restored, lock rejects injection/capture, worker recovery preserves
+  generation/delivery) and CLI `--if-hierarchy-gen`/signed/default-left/
+  symbolic-button checks. Courts `capture_court`/`agent_input_court` update to
+  `protocol_version=6`; campaign request versions/fields updated without
+  schedule change.
+- **Validation (fresh bounded lab, serial, `./lab/run` only):**
+  `./lab/run doctor` -> `doctor-1798510069` **PASS**; `./lab/run fmt` ->
+  `fmt-1798510911` **PASS**; `./lab/run clippy` -> `clippy-1798510627` **PASS**;
+  feature clippy `cargo clippy --locked --offline -j 2 --all-targets --features
+  lab-hooks -- -D warnings` -> `shell-1798510843` **PASS**; focused pure
+  `cargo test --locked --offline -j 2 --lib core::control::tests` ->
+  `shell-1798510919` **6 passed / 0 failed**; focused `capture_window` ->
+  `shell-1798510927` **11 passed / 0 failed**; focused `agent_input` ->
+  `shell-1798510932` **10 passed / 0 failed**; full `./lab/run test` ->
+  `test-1798510727` **558 passed / 0 failed / 46 ignored** (41 s, peak
+  433,238,016 B, oom 0); `./lab/run capture-court` ->
+  `capture-court-1798510939` **PASS 1/0** (`protocol_version=6`);
+  `./lab/run agent-input-court` -> `agent-input-court-1798510943` **PASS 1/0**
+  (`protocol_version=6`); `./lab/run real-apps-court` ->
+  `real-apps-court-1798510866` **PASS 2/0** (GTK3/Qt6 matrix 10/10 +
+  GTK3 layer-bar menus/recovery); `./lab/run browser-court` ->
+  `browser-court-1798510875` **PASS 1/0** (Chromium 159 10/10);
+  `./lab/run budget` -> `budget-1798510772` **PASS** (55 s, peak
+  1,302,052,864 B, oom 0, ready RSS 4,664/6,144 KiB, idle CPU 0 ns/0 ctx);
+  `./lab/run footprint` -> `footprint-1798510837` **`budget_verdict=yes`**
+  (baseline RSS 4,912/6,144 KiB, deps 64/70, hook strings absent).
+  `./lab/run omarchy-court` **NOT RUN** (not requested this task). Campaign
+  100,000 **NOT RUN** (not requested; schedule unchanged).
+- **Budget / footprint (deliberate measured focused revisions):** authority
+  **42,020/42,500 SLOC** in 48 files (+344), `src/session/mod.rs` raw
+  **6,816/6,830** unchanged; focused `control.rs` 3,063/3,120 (was 3,060),
+  `control_presentation.rs` 479/500 (was 475), `control_plane.rs` 2,037/2,050,
+  `control_cli.rs` 1,273/1,300 (was 1,260); renderer 1,936/1,980, nested
+  presenter 1,214/1,225, adapter Rust 3,935/4,030, Lua shim 777/800, client
+  presentation 3,126/3,250; deployment **52,231/52,900 SLOC** (+354). Authority
+  unstripped **36,160,080/37,300,000 B** (+50,528), stripped
+  **4,215,368/4,220,000 B** (+15,520; 4,632 B ~0.11% headroom); Lua adapter
+  2,074,896/2,500,000 and 616,920/1,048,576 B, Hyprland adapter 1,848,240/
+  1,925,000 and 515,176/536,000 B unchanged; combined deployment stripped
+  **5,347,464/5,430,000 B** (+15,520; 82,536 B ~1.5% headroom). Focused
+  ceiling revisions are deliberate measured revisions with rationale in
+  `lab/budgets.env`, `docs/decisions.md` D159 and `docs/architecture-budget.md`
+  D159; all other ceilings unchanged and no code moved/excluded.
+- **Non-claims:** no arbitrary/multi-output capture, GPU/DRM physical
+  presentation, new protocol/global/crate/dependency, general synthetic input
+  streams/text/IME/drag, popup-local capture coordinate re-origin, or
+  physical/seat/login/full-shell claim; campaign schedule unchanged and not
+  run; stripped authority binary headroom is tight (4,632 B) and must be
+  measured fresh on the next change.
+- **Reverse if:** capture clips mapped popups/subsurfaces outside parent
+  geometry or includes unrelated windows/panels/lock surfaces, signed
+  origin/bounds diverge from exact PPM oracle, hierarchy generation changes on
+  content-only/snapshot/worker-recovery/desktop-placement or fails on
+  popup/subsurface/root geometry/surface replacement, stale hierarchy is
+  accepted/current rejected, negative popup coordinates fail/redirect, outside
+  coordinates are accepted, lock allows capture/injection, or any budget/
+  footprint ceiling is exceeded.
