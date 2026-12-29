@@ -4154,6 +4154,68 @@ fn wait_court_windows<F: FnMut(&[CourtWindow]) -> bool>(
     }
 }
 
+fn wait_shell_startup_reloads(sess: &SessionProc) -> BTreeMap<String, String> {
+    // The unmodified shell's bar/dock sync-glass startup invokes the pinned
+    // omarchy-restart-hyprctl. Those scripts can overlap, so the bounded
+    // single-flight authority transaction accepts one and rejects the other as
+    // busy; wait for a settled baseline of one initial install plus one or
+    // more accepted reloads.
+    let deadline = Instant::now() + T;
+    let mut last_key: Option<(String, String)> = None;
+    let mut stable_since: Option<Instant> = None;
+    loop {
+        let status = sess.status();
+        let connected = status.get("adapter_connected").map(String::as_str) == Some("1");
+        let idle = status.get("adapter_reload_pending").map(String::as_str) == Some("0");
+        let rejected = status.get("adapter_installs_rejected").map(String::as_str) == Some("0");
+        let installs = status
+            .get("adapter_installs_ok")
+            .and_then(|v| v.parse::<u64>().ok());
+        let reloads = status
+            .get("adapter_reloads_ok")
+            .and_then(|v| v.parse::<u64>().ok());
+        let generation = status
+            .get("bindings_generation")
+            .and_then(|v| v.parse::<u64>().ok());
+        let consistent = connected
+            && idle
+            && rejected
+            && installs.is_some_and(|n| n >= 2)
+            && reloads.is_some_and(|r| r >= 1)
+            && installs
+                .zip(reloads)
+                .is_some_and(|(installed, reloaded)| installed == reloaded + 1)
+            && generation == installs;
+        let key = (
+            status
+                .get("adapter_installs_ok")
+                .cloned()
+                .unwrap_or_default(),
+            status
+                .get("bindings_generation")
+                .cloned()
+                .unwrap_or_default(),
+        );
+        if consistent {
+            if last_key.as_ref() == Some(&key) {
+                if stable_since.is_some_and(|since| since.elapsed() >= Duration::from_millis(300)) {
+                    return status;
+                }
+            } else {
+                last_key = Some(key);
+                stable_since = Some(Instant::now());
+            }
+        } else {
+            last_key = None;
+            stable_since = None;
+        }
+        if Instant::now() >= deadline {
+            panic!("timeout waiting for shell startup reload baseline; status={status:?}");
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
 fn wait_real_shell_base_hypr(
     sess: &SessionProc,
     shell: &mut AppProc,
@@ -5100,6 +5162,18 @@ fn unmodified_omarchy_shell_consumes_external_hyprland_ipc_adapter() {
     );
     events.wait_exact("fullscreen>>0");
 
+    // The shell must first consume the fullscreen-off event and remap its
+    // notifications surface, otherwise a shell-owned layer can appear between
+    // the before/after authority snapshots.
+    sess.wait_status(
+        |s| {
+            s.get("layer_count").map(String::as_str) == Some("5")
+                && s.get("layer_mapped").map(String::as_str) == Some("5")
+                && s.get("layer_configured").map(String::as_str) == Some("5")
+        },
+        STEP_BOUND,
+        "shell notifications surface remapped after fullscreen-off",
+    );
     let baseline_before_refusal = omarchy_state_ignoring_shell_layers(&sess.ctl("omarchy-state"));
     for expression in [
         "hl.dsp.exec_cmd(\"touch /tmp/pikes-hypr-ipc-court-pwned\")".to_string(),
@@ -7603,8 +7677,9 @@ fn unmodified_omarchy_shell_global_shortcut_opens_menu() {
     assert_eq!(configured_status["adapter_action_installed"], "1");
 
     let (mut shell, ctx) = spawn_real_omarchy_shell_with_signature(&sess, Some(HYPR_SIGNATURE));
-    let (initial_status, initial_layout) =
+    let (_initial_status, initial_layout) =
         wait_real_shell_base_hypr(&sess, &mut shell, 5, STEP_BOUND);
+    let initial_status = wait_shell_startup_reloads(&sess);
     shell.assert_alive("initial unmodified Omarchy shell for global shortcut court");
     let shell_pid = shell.pid;
     assert_eq!(shell.pid, shell_pid);
@@ -7631,7 +7706,18 @@ fn unmodified_omarchy_shell_global_shortcut_opens_menu() {
     assert_eq!(initial_status["bindings_aliases"], "95");
     assert_eq!(initial_status["bindings_globals"], "51");
     assert_eq!(initial_status["bindings_rejected"], "0");
-    assert_eq!(initial_status["adapter_installs_ok"], "1");
+    let base_installs: u64 = initial_status["adapter_installs_ok"]
+        .parse()
+        .expect("base installs");
+    let base_reloads: u64 = initial_status["adapter_reloads_ok"]
+        .parse()
+        .expect("base reloads");
+    let base_generation: u64 = initial_status["bindings_generation"]
+        .parse()
+        .expect("base generation");
+    assert!(base_installs >= 2, "expected startup reload(s)");
+    assert_eq!(base_reloads, base_installs - 1);
+    assert_eq!(base_generation, base_installs);
     assert_eq!(initial_status["adapter_installs_rejected"], "0");
     assert!(
         initial_layout
@@ -7815,8 +7901,19 @@ fn unmodified_omarchy_shell_global_shortcut_opens_menu() {
     assert_eq!(recovered_status["bindings_rejected"], "0");
     assert_eq!(recovered_status["global_shortcuts"], "46");
     assert_eq!(recovered_status["adapter_connected"], "1");
-    assert_eq!(recovered_status["adapter_installs_ok"], "1");
+    assert_eq!(
+        recovered_status["adapter_installs_ok"],
+        initial_status["adapter_installs_ok"]
+    );
     assert_eq!(recovered_status["adapter_installs_rejected"], "0");
+    assert_eq!(
+        recovered_status["adapter_reloads_ok"],
+        initial_status["adapter_reloads_ok"]
+    );
+    assert_eq!(
+        recovered_status["bindings_generation"],
+        initial_status["bindings_generation"]
+    );
     assert_eq!(shell.pid, shell_pid);
     assert_eq!(hypr_adapter.proc.pid, hypr_adapter_pid);
     assert_eq!(lua_adapter.pid, lua_adapter_pid);
@@ -8031,6 +8128,9 @@ fn unmodified_omarchy_shell_global_shortcut_opens_menu() {
         "{},{},{},{}",
         post_overlay.x, post_overlay.y, post_overlay.width, post_overlay.height
     );
+    let base_gen = initial_status["bindings_generation"].clone();
+    let base_installs = initial_status["adapter_installs_ok"].clone();
+    let base_reloads = initial_status["adapter_reloads_ok"].clone();
     let summary = format!(
         "real-shell-global-shortcut PASS backend=software-headless shell_path={REAL_SHELL_PATH} quickshell_version={quickshell_version}\n\
          test=unmodified_omarchy_shell_global_shortcut_opens_menu\n\
@@ -8041,7 +8141,7 @@ fn unmodified_omarchy_shell_global_shortcut_opens_menu() {
          lua_adapter=external-pikes-compat-lua lua_adapter_pid={lua_adapter_pid} lua_version={lua_version}\n\
          config_source={LUA_PINNED_CONFIG}/hyprland.lua config_copy_verified=true config_unmodified=yes config_files={} config_bytes={} config_fnv1a64={:016x}\n\
          adapter_install_ok=event install_ok reload=0 gen=1 records=230 native=84 aliases=95 skipped=22 duplicate_shadows=0 globals=51\n\
-         bindings_mode=configured bindings_installed=1 bindings_generation=1 bindings_records=230 bindings_native=84 bindings_aliases=95 bindings_globals=51 bindings_rejected=0 adapter_installs_ok=1 adapter_installs_rejected=0\n\
+         bindings_mode=configured bindings_installed=1 bindings_generation={base_gen} bindings_records=230 bindings_native=84 bindings_aliases=95 bindings_globals=51 bindings_rejected=0 adapter_installs_ok={base_installs} adapter_reloads_ok={base_reloads} adapter_installs_rejected=0\n\
          theme={THEME_PATH} base_layer_count={base_layer_count} usable_area=0,26,320,214\n\
          base_layer_keys={base_layer_keys}\n\
          menu_overlay_absent_at_baseline=true global_shortcuts=46 global_shortcut_managers={global_shortcut_managers}\n\
@@ -8581,7 +8681,8 @@ fn unmodified_omarchy_shell_consumes_special_workspace_events() {
     assert_eq!(initial_status["bindings_mode"], "configured");
 
     let (mut shell, ctx) = spawn_real_omarchy_shell_with_signature(&sess, Some(HYPR_SIGNATURE));
-    let (shell_status, base_layout) = wait_real_shell_base_hypr(&sess, &mut shell, 5, STEP_BOUND);
+    let (_shell_status, base_layout) = wait_real_shell_base_hypr(&sess, &mut shell, 5, STEP_BOUND);
+    let shell_status = wait_shell_startup_reloads(&sess);
     shell.assert_alive("initial unmodified Omarchy shell for special workspace court");
     let shell_pid = shell.pid;
     assert_eq!(shell_status["global_shortcuts"], "46");
@@ -8591,7 +8692,18 @@ fn unmodified_omarchy_shell_consumes_special_workspace_events() {
     assert_eq!(shell_status["bindings_aliases"], "95");
     assert_eq!(shell_status["bindings_globals"], "51");
     assert_eq!(shell_status["bindings_rejected"], "0");
-    assert_eq!(shell_status["adapter_installs_ok"], "1");
+    let base_installs: u64 = shell_status["adapter_installs_ok"]
+        .parse()
+        .expect("base installs");
+    let base_reloads: u64 = shell_status["adapter_reloads_ok"]
+        .parse()
+        .expect("base reloads");
+    let base_generation: u64 = shell_status["bindings_generation"]
+        .parse()
+        .expect("base generation");
+    assert!(base_installs >= 2, "expected startup reload(s)");
+    assert_eq!(base_reloads, base_installs - 1);
+    assert_eq!(base_generation, base_installs);
     assert_eq!(shell_status["adapter_installs_rejected"], "0");
     assert_eq!(shell_status["adapter_action_installed"], "1");
     assert_eq!(
@@ -8880,6 +8992,9 @@ fn unmodified_omarchy_shell_consumes_special_workspace_events() {
 
     let events_seen = events.seen.join("|");
     let final_stats_hash = final_stats.hash;
+    let base_gen = shell_status["bindings_generation"].clone();
+    let base_installs = shell_status["adapter_installs_ok"].clone();
+    let base_reloads = shell_status["adapter_reloads_ok"].clone();
     let summary = format!(
         "real-shell-special-workspace PASS backend=software-headless shell_path={REAL_SHELL_PATH} quickshell_version={quickshell_version}\n\
          test=unmodified_omarchy_shell_consumes_special_workspace_events\n\
@@ -8890,7 +9005,7 @@ fn unmodified_omarchy_shell_consumes_special_workspace_events() {
          lua_adapter=external-pikes-compat-lua lua_adapter_pid={lua_adapter_pid} lua_version={lua_version}\n\
          config_source={LUA_PINNED_CONFIG}/hyprland.lua config_copy_verified=true config_unmodified=yes config_files={} config_bytes={} config_fnv1a64={:016x}\n\
          adapter_install_ok=event install_ok reload=0 gen=1 records=230 native=84 aliases=95 skipped=22 duplicate_shadows=0 globals=51\n\
-         bindings_mode=configured bindings_records=230 bindings_native=84 bindings_aliases=95 bindings_globals=51 bindings_rejected=0 adapter_installs_ok=1 adapter_installs_rejected=0\n\
+         bindings_mode=configured bindings_generation={base_gen} bindings_records=230 bindings_native=84 bindings_aliases=95 bindings_globals=51 bindings_rejected=0 adapter_installs_ok={base_installs} adapter_reloads_ok={base_reloads} adapter_installs_rejected=0\n\
          base_layer_count={base_layer_count} base_layer_keys={base_layer_keys} usable_area=0,26,320,214\n\
          workspaces_plugin=omarchy.workspaces workspaces_plugin_enabled=true\n\
          qconsole_status active={} count={} workspace={} visible={}\n\
@@ -9017,7 +9132,8 @@ fn unmodified_omarchy_shell_stock_clipboard_plugin_end_to_end() {
     assert_eq!(initial_status["bindings_mode"], "configured");
 
     let (mut shell, ctx) = spawn_real_omarchy_shell_with_signature(&sess, Some(HYPR_SIGNATURE));
-    let (shell_status, base_layout) = wait_clipboard_base_hypr(&sess, &mut shell, 5, STEP_BOUND);
+    let (_shell_status, base_layout) = wait_clipboard_base_hypr(&sess, &mut shell, 5, STEP_BOUND);
+    let shell_status = wait_shell_startup_reloads(&sess);
     shell.assert_alive("initial unmodified Omarchy shell for stock clipboard court");
     let shell_pid = shell.pid;
     assert_eq!(shell_status["global_shortcuts"], "46");
@@ -9026,7 +9142,18 @@ fn unmodified_omarchy_shell_stock_clipboard_plugin_end_to_end() {
     assert_eq!(shell_status["bindings_native"], "84");
     assert_eq!(shell_status["bindings_aliases"], "95");
     assert_eq!(shell_status["bindings_globals"], "51");
-    assert_eq!(shell_status["adapter_installs_ok"], "1");
+    let base_installs: u64 = shell_status["adapter_installs_ok"]
+        .parse()
+        .expect("base installs");
+    let base_reloads: u64 = shell_status["adapter_reloads_ok"]
+        .parse()
+        .expect("base reloads");
+    let base_generation: u64 = shell_status["bindings_generation"]
+        .parse()
+        .expect("base generation");
+    assert!(base_installs >= 2, "expected startup reload(s)");
+    assert_eq!(base_reloads, base_installs - 1);
+    assert_eq!(base_generation, base_installs);
     assert_eq!(shell_status["adapter_installs_rejected"], "0");
     assert_eq!(
         parse_usable_area(&shell_status).unwrap(),
@@ -9314,6 +9441,9 @@ fn unmodified_omarchy_shell_stock_clipboard_plugin_end_to_end() {
         started.elapsed()
     );
 
+    let base_gen = shell_status["bindings_generation"].clone();
+    let base_installs = shell_status["adapter_installs_ok"].clone();
+    let base_reloads = shell_status["adapter_reloads_ok"].clone();
     let summary = format!(
         "real-shell-stock-clipboard PASS backend=software-headless shell_path={REAL_SHELL_PATH} quickshell_version={quickshell_version}\n\
          test=unmodified_omarchy_shell_stock_clipboard_plugin_end_to_end\n\
@@ -9323,7 +9453,7 @@ fn unmodified_omarchy_shell_stock_clipboard_plugin_end_to_end() {
          hypr_signature={HYPR_SIGNATURE} hypr_adapter_pid={hypr_adapter_pid}\n\
          lua_adapter=external-pikes-compat-lua lua_adapter_pid={lua_adapter_pid} lua_version={lua_version}\n\
          config_source={LUA_PINNED_CONFIG}/hyprland.lua config_copy_verified=true config_unmodified=yes config_files={} config_bytes={} config_fnv1a64={:016x}\n\
-         bindings_mode=configured bindings_records=230 bindings_native=84 bindings_aliases=95 bindings_globals=51 adapter_installs_ok=1 adapter_installs_rejected=0\n\
+         bindings_mode=configured bindings_generation={base_gen} bindings_records=230 bindings_native=84 bindings_aliases=95 bindings_globals=51 adapter_installs_ok={base_installs} adapter_reloads_ok={base_reloads} adapter_installs_rejected=0\n\
          base_layer_count={base_layer_count} base_layer_keys={base_layer_keys} usable_area=0,26,320,214\n\
          plugin_id=omarchy.clipboard plugin_enabled=true plugin_kinds_overlay=true plugin_count={}\n\
          data_control_allowlist={allowlist_text} data_control_allowlist_count={} data_control_watcher_ready={watcher_ready} history_file_initialized=true\n\

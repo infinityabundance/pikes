@@ -39,6 +39,8 @@ const MAX_INTERVAL_MS: u64 = 1000;
 const REQUEST_READ_TIMEOUT: Duration = Duration::from_millis(10);
 const REQUEST_WRITE_TIMEOUT: Duration = Duration::from_millis(500);
 const CTL_TIMEOUT: Duration = Duration::from_secs(2);
+const RELOAD_CTL_TIMEOUT: Duration = Duration::from_secs(5);
+const RELOAD_SHIM_TIMEOUT: Duration = Duration::from_secs(6);
 
 const INITIAL_ATTEMPTS: u32 = 100;
 const INITIAL_RETRY: Duration = Duration::from_millis(20);
@@ -285,6 +287,8 @@ fn request_complete(buf: &[u8]) -> bool {
             | b"j/instances"
             | b"j/cursorpos"
             | b"cursorpos"
+            | b"reload"
+            | b"configerrors"
     ) {
         return true;
     }
@@ -423,6 +427,43 @@ fn handle_request(
                         "authority unavailable".to_string()
                     }
                 },
+            }
+        }
+        Request::Reload => {
+            match ctl::ctl_request_bounded(&opts.runtime_dir, "omarchy-reload", RELOAD_CTL_TIMEOUT)
+            {
+                Ok(response) if response.starts_with("ok") => {
+                    *immediate_poll = true;
+                    logger.log("event reload_ok");
+                    "ok".to_string()
+                }
+                Ok(response) => {
+                    logger.log("event reload_rejected");
+                    safe_authority_error(&response)
+                }
+                Err(_) => {
+                    logger.log("event authority_error");
+                    "authority unavailable".to_string()
+                }
+            }
+        }
+        Request::ConfigErrors => {
+            match ctl::ctl_request_bounded(&opts.runtime_dir, "omarchy-configerrors", CTL_TIMEOUT) {
+                Ok(response) => match hypr::parse_config_errors_response(&response) {
+                    Ok(Some(text)) => {
+                        logger.log("event configerrors_reported");
+                        text
+                    }
+                    Ok(None) => String::new(),
+                    Err(_) => {
+                        logger.log("event configerrors_invalid");
+                        "err configerrors invalid".to_string()
+                    }
+                },
+                Err(_) => {
+                    logger.log("event authority_error");
+                    "err configerrors unavailable".to_string()
+                }
             }
         }
         Request::Unknown => {
@@ -757,13 +798,18 @@ fn shim_socket_path(instance: Option<&str>, discover: bool) -> Result<PathBuf, &
     Ok(socket)
 }
 
-fn shim_request(path: &Path, request: &str) -> Result<String, &'static str> {
+fn shim_request_bounded(
+    path: &Path,
+    request: &str,
+    timeout: Duration,
+    text: bool,
+) -> Result<String, &'static str> {
     let mut stream = UnixStream::connect(path).map_err(|_| "socket_unavailable")?;
     stream
-        .set_read_timeout(Some(CTL_TIMEOUT))
+        .set_read_timeout(Some(timeout))
         .map_err(|_| "socket_timeout_setup_failed")?;
     stream
-        .set_write_timeout(Some(CTL_TIMEOUT))
+        .set_write_timeout(Some(timeout))
         .map_err(|_| "socket_timeout_setup_failed")?;
     stream
         .write_all(request.as_bytes())
@@ -782,13 +828,28 @@ fn shim_request(path: &Path, request: &str) -> Result<String, &'static str> {
     if out.len() > hyprctl::MAX_RESPONSE_BYTES {
         return Err("response_too_large");
     }
-    if out.is_empty() {
-        return Err("response_empty");
-    }
-    if out.iter().any(|byte| *byte < 0x20 || *byte == 0x7f) {
+    if !text {
+        if out.is_empty() {
+            return Err("response_empty");
+        }
+        if out.iter().any(|byte| *byte < 0x20 || *byte == 0x7f) {
+            return Err("response_invalid");
+        }
+    } else if out
+        .iter()
+        .any(|byte| *byte != b'\n' && (*byte < 0x20 || *byte == 0x7f))
+    {
         return Err("response_invalid");
     }
     String::from_utf8(out).map_err(|_| "response_invalid")
+}
+
+fn shim_request(path: &Path, request: &str) -> Result<String, &'static str> {
+    shim_request_bounded(path, request, CTL_TIMEOUT, false)
+}
+
+fn shim_request_text(path: &Path, request: &str) -> Result<String, &'static str> {
+    shim_request_bounded(path, request, CTL_TIMEOUT, true)
 }
 
 fn execute_shim(command: hyprctl::Command, instance: Option<&str>) -> Result<String, String> {
@@ -892,6 +953,36 @@ fn execute_shim(command: hyprctl::Command, instance: Option<&str>) -> Result<Str
                 ))
             }
         }
+        hyprctl::Command::Reload => {
+            let path = resolve(false)?;
+            let response = shim_request_bounded(&path, "reload", RELOAD_SHIM_TIMEOUT, false)
+                .map_err(|code| code.to_string())?;
+            if response == "ok" {
+                Ok(response)
+            } else {
+                let reason = response
+                    .strip_prefix("err reload ")
+                    .or_else(|| response.strip_prefix("err "))
+                    .unwrap_or(&response);
+                Err(format!(
+                    "reload rejected: {}",
+                    hyprctl::bounded_text(reason, 160)
+                ))
+            }
+        }
+        hyprctl::Command::ConfigErrors => {
+            let path = resolve(false)?;
+            let response =
+                shim_request_text(&path, "configerrors").map_err(|code| code.to_string())?;
+            if let Some(rest) = response.strip_prefix("err ") {
+                Err(format!(
+                    "configerrors rejected: {}",
+                    hyprctl::bounded_text(rest, 160)
+                ))
+            } else {
+                Ok(response)
+            }
+        }
     }
 }
 
@@ -909,6 +1000,7 @@ fn run_hyprctl_shim() -> i32 {
         Err(err) => return shim_error(err.message(), 2),
     };
     match execute_shim(command, instance.as_deref()) {
+        Ok(output) if output.is_empty() => 0,
         Ok(output) => match shim_write_stdout(&output) {
             Ok(()) => 0,
             Err(err) => shim_error(err, 1),

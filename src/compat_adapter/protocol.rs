@@ -2361,6 +2361,18 @@ pub fn parse_install_response(line: &str) -> Result<InstallResponse, String> {
     })
 }
 
+/// Parse one bounded authority reload request `reload <token>` (token > 0,
+/// exact two fields, no trailing payload).
+pub fn parse_reload_request(line: &str) -> Option<u64> {
+    if line.len() > 64 {
+        return None;
+    }
+    let mut parts = line.split_whitespace();
+    (parts.next()? == "reload").then_some(())?;
+    let token: u64 = parts.next()?.parse().ok()?;
+    (token > 0 && parts.next().is_none()).then_some(token)
+}
+
 /// Parse a matched transaction error response `err install token=T reason=R`.
 pub fn parse_install_error(line: &str) -> Result<(u64, String), String> {
     let trimmed = line.trim();

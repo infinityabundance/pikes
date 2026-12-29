@@ -161,6 +161,8 @@ pub enum Request {
     CursorPosPlain,
     GetProp { window: String, prop: GetPropKind },
     Dispatch(String),
+    Reload,
+    ConfigErrors,
     Unknown,
     Invalid,
 }
@@ -332,6 +334,47 @@ fn synthetic_physical_mm(pixels: u32) -> u64 {
 /// `j/status` response (Quickshell treats `configProvider=lua` as Lua mode).
 pub fn status_json() -> String {
     STATUS_JSON.to_string()
+}
+
+/// Parse the bounded authority `omarchy-configerrors` reply (`ok`,
+/// `config_error=<code|->`, `end`). Returns `Ok(None)` for a clean load and a
+/// bounded truthful error line for a rejected load; malformed replies fail.
+pub fn parse_config_errors_response(response: &str) -> Result<Option<String>, &'static str> {
+    let mut lines = response.lines();
+    if lines.next() != Some("ok") {
+        return Err(ERR_UNSUPPORTED);
+    }
+    let mut code: Option<String> = None;
+    let mut ended = false;
+    for line in lines {
+        if line == "end" {
+            ended = true;
+            break;
+        }
+        if code.is_some() {
+            return Err(ERR_UNSUPPORTED);
+        }
+        let value = line.strip_prefix("config_error=").ok_or(ERR_UNSUPPORTED)?;
+        if value == "-" {
+            code = Some(String::new());
+        } else if !value.is_empty()
+            && value.len() <= 32
+            && value
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+        {
+            code = Some(value.to_string());
+        } else {
+            return Err(ERR_UNSUPPORTED);
+        }
+    }
+    if !ended {
+        return Err(ERR_UNSUPPORTED);
+    }
+    match code.ok_or(ERR_UNSUPPORTED)? {
+        code if code.is_empty() => Ok(None),
+        code => Ok(Some(format!("config error: {code}"))),
+    }
 }
 
 /// `j/instances` response: the single truthful Pikes authority session as the
@@ -843,6 +886,8 @@ pub fn classify_request(bytes: &[u8]) -> Request {
         "j/instances" => Request::Instances,
         "j/cursorpos" => Request::CursorPosJson,
         "cursorpos" => Request::CursorPosPlain,
+        "reload" => Request::Reload,
+        "configerrors" => Request::ConfigErrors,
         _ => match text.strip_prefix("dispatch ") {
             Some(expression) => Request::Dispatch(expression.to_string()),
             None => match text.strip_prefix("getprop ") {
@@ -2787,6 +2832,10 @@ mod tests {
         assert_eq!(classify_request(b"j/instances"), Request::Instances);
         assert_eq!(classify_request(b"j/cursorpos"), Request::CursorPosJson);
         assert_eq!(classify_request(b"cursorpos"), Request::CursorPosPlain);
+        assert_eq!(classify_request(b"reload"), Request::Reload);
+        assert_eq!(classify_request(b"configerrors"), Request::ConfigErrors);
+        assert_eq!(classify_request(b"reload extra"), Request::Unknown);
+        assert_eq!(classify_request(b"configerrors extra"), Request::Unknown);
         assert_eq!(classify_request(b"activewindow"), Request::Unknown);
         assert_eq!(classify_request(b"activeworkspace"), Request::Unknown);
         assert_eq!(
@@ -2803,6 +2852,29 @@ mod tests {
         assert_eq!(classify_request(&[0xff, 0xfe]), Request::Invalid);
         let oversized = vec![b'a'; MAX_REQUEST_BYTES + 1];
         assert_eq!(classify_request(&oversized), Request::Invalid);
+        assert_eq!(
+            parse_config_errors_response("ok\nconfig_error=-\nend\n"),
+            Ok(None)
+        );
+        assert_eq!(
+            parse_config_errors_response("ok\nconfig_error=lua_error\nend\n"),
+            Ok(Some("config error: lua_error".to_string()))
+        );
+        for bad in [
+            "",
+            "ok\nend\n",
+            "err x\n",
+            "ok\nconfig_error=Bad\nend\n",
+            "ok\nconfig_error=\nend\n",
+            "ok\nconfig_error=lua_error\nconfig_error=locked\nend\n",
+            "ok\nconfig_error=lua_error\n",
+            "ok\nconfig_error=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\nend\n",
+        ] {
+            assert!(
+                parse_config_errors_response(bad).is_err(),
+                "accepted {bad:?}"
+            );
+        }
     }
 
     #[test]

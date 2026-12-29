@@ -15624,3 +15624,139 @@ integration or model is implemented.
   oversized state lines, layer entries or `--instance` arguments cause
   mutation/panic/unbounded output; or any of these surfaces claims Hyprland
   parity/destructive script effects beyond the bounded tests.
+
+## D203 — bounded `hyprctl reload` transaction and truthful `configerrors`
+
+- **Pinned consumers verified in the locked Omarchy fixture.**
+  `bin/omarchy-restart-hyprctl:20-28,45` selects `--instance 0` outside a
+  session (otherwise no explicit flag) and runs
+  `hyprctl "${instance[@]}" reload >/dev/null 2>&1 || true`;
+  `bin/omarchy-bar:286-299` (`sync_glass`) invokes `omarchy-restart-hyprctl`
+  when the bar look changes; `bin/omarchy-dock:131-148,164,171` does the same
+  with `OMARCHY_RELOAD_SKIP_REPLACED=1`; pinned shell
+  `shell/plugins/bar/Bar.qml:857-867` and
+  `shell/plugins/dock/Dock.qml:32,404` invoke those sync scripts at startup
+  and on changes. `bin/omarchy-hyprland-reload-guard:22-37,43-60,72-107`
+  pauses via `--instance <sig> eval 'hl.config(...)'` and resumes with
+  `eval` + `reload`; its exact `instances`/`getoption` queries are D202, its
+  `eval`-based pause/resume side effects remain outside the closed subset and
+  are honestly SKIPped. `configerrors` is referenced by the Python helper
+  `default/input-methods/typing_setup.py:198,202` (Python is prohibited and
+  never run) and by `default/agents/skills/omarchy/hyprland.md:24-25` /
+  `SKILL.md:213` (`hyprctl reload` then `hyprctl configerrors` until
+  clean); no pinned `-j configerrors` consumer exists in the fixture, so
+  only plain bounded output is implemented.
+- **Closed reload transaction.** No new crate, daemon, protocol version
+  (adapter protocol remains v4) or diagnose schema field (`field_count=76`).
+  The external Hyprland adapter accepts only exact `reload` (Request::Reload)
+  and `configerrors` (Request::ConfigErrors) on `.socket.sock`; the `hyprctl`
+  shim accepts exactly one `reload` command (no extra args; plain or with a
+  D202 `--instance` resolved/matched against the live instance) and exact
+  `configerrors` (no `-j`/extra args). The adapter forwards them through the
+  existing bounded ctl channel as typed `omarchy-reload` (5 s ctl timeout,
+  6 s shim timeout) and `omarchy-configerrors` (2 s ctl timeout), returning
+  `ok`/bounded `reload rejected: <reason>` or empty stdout exit 0 on clean /
+  one bounded `config error: <code>` line on rejected configuration. The
+  authority validates session-level reload asynchronously in the adapter
+  bridge: it rejects while locked or in a non-Unlocked lock phase without
+  changing lock state/isolation (`err reload locked`, truthful
+  `config_error=locked`), requires a connected adapter with installed
+  bindings (`adapter_disconnected`/`adapter_unavailable`/`adapter_busy`),
+  allows at most one in-flight reload (duplicates `err reload busy`), sends
+  exactly one bounded `reload <token>` line (token > 0, closed parser) and
+  tracks it with a 4000 ms deadline (control waiter deadline 5000 ms)
+  without blocking input, presentation, lock or control handling. Worker
+  failure cancels the pending reload (`worker_recovering`), adapter
+  disconnect/replacement fails it (`adapter_disconnected`) and cancels a
+  pending install (`reload_cancelled`); stale/malformed/late outcomes are
+  rejected and counted, at most four bounded outcomes are retained, and
+  the adapter/authority never expose raw config text, paths or secrets in
+  errors. The external real-Lua adapter runs the existing bounded
+  `prepare_install` candidate-runtime/config validation and atomic
+  `install_and_swap` on `reload <token>`, returning exactly one closed
+  `reload_ok <token>` or `reload_error <token> <reason>` (`config_too_large`,
+  `lua_timeout`, `lua_error`, `config_unavailable`, `shim_overflow`,
+  `shim_error`, `adapter_error`, `inconsistent_ack`, `install_timeout`,
+  `reload_failed`; a second pending request is `busy`, malformed requests
+  are logged invalid). Accepted installs atomically swap the candidate,
+  increment bindings generation, update installed counts, cancel old
+  timers/callbacks and fire `config.reloaded` exactly once; rejected,
+  timed-out, malformed or hostile candidates leave the last-known-good
+  runtime/bindings/config running with no partial install. `configerrors`
+  reports the bounded last outcome code (`-` clean, closed reason code on
+  rejection/cancel/timeout) with no config contents; `omarchy-configerrors`
+  returns `ok\nconfig_error=<code|->\nend\n`. No unrestricted
+  eval/keyword/Lua execution is added to the authority.
+- **Tests, evidence and non-claims.** Fresh sequential validation in the
+  16 GiB lab (`memory.max=17179869184`, all `oom_kill=0`):
+  `doctor-1798585306` PASS; final `fmt-fix-1798585941`/`fmt-1798585945`/
+  `clippy-1798585949` PASS; new default feature tests
+  `authority_reload_transaction_bounded_single_flight_and_truthful_errors`
+  (compat_lua_adapter 47/0 total) and
+  `hyprctl_reload_and_configerrors_forward_typed_transaction`
+  (hypr_ipc_adapter 11/0 total) with unit coverage in
+  `hyprctl.rs`/`hypr_ipc.rs`/`pikes-compat-hypr` (27/0);
+  `lua-adapter-court-1798585357` PASS 3/0 including real Lua 5.5.1 + real
+  pinned config + real private-PATH `hyprctl` shim scenario
+  `external_real_lua_hyprctl_reload_transaction_configerrors_and_isolation`
+  (valid reload gen 2 records 3 rules 1 foot `40,50,200x120` tag
+  `reload-rule` input `LINE:abc` new bind `HYPR_RELOAD_CMD`,
+  `config_reloaded_once`, clean `configerrors`; malformed `lua_error`
+  nonzero/bounded/last-known-good/old-runtime-alive; hostile infinite loop
+  `lua_timeout` nonzero/bounded/authority input 2 ms/last-known-good;
+  restore gen 3 records 230 rules 74 cancels old timer/callback; worker
+  SIGKILL preserves adapter/generation/bindings/input; locked reload
+  rejected with exact lock frame/input isolation/unchanged bindings;
+  post-unlock gen 4 clean);
+  `working-day-court-1798585952`/`-1798585991` PASS **28 PASS / 12 SKIP /
+  6 BLOCKED / 0 FAIL across 46** (new `hyprctl_reload` PASS through real
+  pinned shim: valid gen 6 records 3 alias executed, malformed `lua_error`
+  bounded nonzero + last-known-good, `configerrors` clean then
+  `config error: lua_error`, restore gen 7 records 230/84/95/51,
+  `--instance 0`/matching/wrong-instance bounded reject; real unmodified
+  shell startup `sync-glass`/`omarchy-restart-hyprctl` invokes the real
+  reload transaction and advances generation 1->3 with two accepted reloads
+  when sequential or one accepted + busy when concurrent, verified
+  dynamically; `reload_guard_script_side_effects` remains honest SKIP for
+  its eval/state side effects; `typing_setup.py` blocked/not run);
+  `omarchy-court-1798586019` 9/0 (real shell startup reloads dynamically
+  verified in all three Lua-enabled shell tests);
+  `usability-court-1798585407`/`-1798585419` PASS;
+  `lock-court-1798585836` 4/0; `wm-court-1798585841` 2/0;
+  `capture-court-1798585844` 1/0; full `test-1798586121` **669 passed /
+  0 failed / 52 ignored**; `budget-1798586206` PASS (authority
+  46,480/47,050 SLOC in 49 files (+309 from 46,171); `session/mod.rs` raw
+  6,805/6,920; renderer 2,032/2,075; nested 1,268/1,300; adapter Rust
+  8,710/8,890 after deliberate measured revision; Lua shim 1,797/1,835;
+  client presentation 3,165/3,300; deployment 61,655/62,000; authority
+  unstripped 37,372,296/38,100,000 B, stripped 4,399,560/4,470,000 B;
+  deployment stripped 5,947,136/6,010,000 B; Lua adapter 4,515,168/
+  4,610,000 B unstripped after deliberate measured revision and 954,888/
+  1,048,576 B stripped; Hyprland adapter 2,308,088/2,330,000 B unstripped
+  and 592,688/600,000 B stripped; ready RSS 4,852/6,144 KiB, idle CPU
+  0 ns/0 ctx) and `footprint-1798586242` `budget_verdict=yes` (baseline
+  RSS 4,944/6,144 KiB, deps 64/70/125, `prod_diagnose_bytes=1815`,
+  `field_count=76`). Deliberate measured ceiling revisions in
+  `lab/budgets.env`: `ADAPTER_RUST_SLOC_BUDGET` 8,650 -> 8,890 (180
+  headroom ~2.1%) and `ADAPTER_BINARY_UNSTRIPPED_BYTES_BUDGET` 4,510,000 ->
+  4,610,000 B (94,832 B ~2.1%) for the required closed reload/outcome
+  protocol and authority transaction; all other ceilings unchanged and
+  passing. Explicit non-claims: no `hyprctl eval`/`keyword`/general reload
+  or arbitrary Lua/commands in authority; reload-guard pause/resume eval
+  side effects and `typing_setup.py` remain not run; no physical
+  GPU/DRM/seat/login, no multi-instance/multi-output, no Hyprland
+  differential/full certification. Diagnose schema unchanged
+  (`field_count=76`).
+- **Reverse if:** reload success is reported without a real accepted
+  adapter install, `config.reloaded` fires twice/on rejection, old timers or
+  callbacks survive an accepted swap, or rejected/timeout/malformed/hostile
+  config replaces or partially mutates last-known-good bindings/runtime;
+  a waiting ctl client or slow/stalled adapter blocks authority input,
+  presentation, lock or control handling; duplicate concurrent reloads are
+  not rejected bounded; worker recovery or adapter disconnect/replacement
+  fails to cancel/fail the pending reload or lets a late/stale outcome
+  retire current state; reload weakens lock isolation or mutates lock
+  state; `configerrors` fabricates clean/error results or leaks raw config
+  content/secrets; `--instance` mismatch/malformed/extra args are accepted;
+  or any evidence claims destructive reload-guard scripts, Python helper or
+  general `hyprctl` parity.

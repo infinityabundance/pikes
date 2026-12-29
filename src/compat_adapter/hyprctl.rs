@@ -232,6 +232,8 @@ pub enum Command {
     GetProp { window: String, prop: PropName },
     Devices,
     PluginList,
+    Reload,
+    ConfigErrors,
 }
 
 fn parse_batch(spec: &str) -> Result<Vec<OptionName>, ShmError> {
@@ -430,6 +432,24 @@ pub fn parse_args(args: &[String]) -> Result<Command, ShmError> {
                 return Err(ShmError::Usage);
             }
             Ok(Command::Devices)
+        }
+        "reload" => {
+            if json {
+                return Err(ShmError::UnexpectedJson);
+            }
+            if words.len() != 1 {
+                return Err(ShmError::Usage);
+            }
+            Ok(Command::Reload)
+        }
+        "configerrors" => {
+            if json {
+                return Err(ShmError::UnexpectedJson);
+            }
+            if words.len() != 1 {
+                return Err(ShmError::Usage);
+            }
+            Ok(Command::ConfigErrors)
         }
         "dispatch" => {
             if json {
@@ -657,6 +677,15 @@ mod tests {
             parse_args(&args(&["plugin", "list", "-j"])),
             Ok(Command::PluginList)
         );
+        assert_eq!(parse_args(&args(&["reload"])), Ok(Command::Reload));
+        assert_eq!(
+            parse_args(&args(&["configerrors"])),
+            Ok(Command::ConfigErrors)
+        );
+        assert_eq!(
+            parse_invocation(&args(&["--instance", "0", "reload"])),
+            Ok((Some("0".to_string()), Command::Reload))
+        );
         assert_eq!(
             parse_invocation(&args(&["--instance", "sig_1", "-j", "layers"])),
             Ok((Some("sig_1".to_string()), Command::Query(Query::Layers)))
@@ -856,7 +885,10 @@ mod tests {
             vec!["-j", "getoption", "input:kb_options"],
             vec!["-j", "switchxkblayout", "all", "0"],
             vec!["keyword", "cursor:invisible", "false"],
-            vec!["reload"],
+            vec!["reload", "extra"],
+            vec!["-j", "reload"],
+            vec!["configerrors", "extra"],
+            vec!["-j", "configerrors"],
             vec!["eval", "hl.config({})"],
             vec!["monitors"],
             vec!["getoption", "decoration:rounding"],

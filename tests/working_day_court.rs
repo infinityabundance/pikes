@@ -3122,6 +3122,68 @@ fn wait_real_shell_base_hypr(
     }
 }
 
+fn wait_shell_startup_reload_baseline(sess: &SessionProc) -> BTreeMap<String, String> {
+    // The unmodified shell's bar/dock sync-glass startup scripts invoke the
+    // pinned omarchy-restart-hyprctl. Those scripts can overlap, so the bounded
+    // single-flight authority transaction accepts one and rejects the other as
+    // busy; wait for a stable baseline of the initial install plus one or more
+    // accepted reloads.
+    let deadline = Instant::now() + T;
+    let mut last_key: Option<(String, String)> = None;
+    let mut stable_since: Option<Instant> = None;
+    loop {
+        let status = sess.status();
+        let connected = status.get("adapter_connected").map(String::as_str) == Some("1");
+        let idle = status.get("adapter_reload_pending").map(String::as_str) == Some("0");
+        let rejected = status.get("adapter_installs_rejected").map(String::as_str) == Some("0");
+        let installs = status
+            .get("adapter_installs_ok")
+            .and_then(|v| v.parse::<u64>().ok());
+        let reloads = status
+            .get("adapter_reloads_ok")
+            .and_then(|v| v.parse::<u64>().ok());
+        let generation = status
+            .get("bindings_generation")
+            .and_then(|v| v.parse::<u64>().ok());
+        let consistent = connected
+            && idle
+            && rejected
+            && installs.is_some_and(|n| n >= 2)
+            && reloads.is_some_and(|r| r >= 1)
+            && installs
+                .zip(reloads)
+                .is_some_and(|(installed, reloaded)| installed == reloaded + 1)
+            && generation == installs;
+        let key = (
+            status
+                .get("adapter_installs_ok")
+                .cloned()
+                .unwrap_or_default(),
+            status
+                .get("bindings_generation")
+                .cloned()
+                .unwrap_or_default(),
+        );
+        if consistent {
+            if last_key.as_ref() == Some(&key) {
+                if stable_since.is_some_and(|since| since.elapsed() >= Duration::from_millis(300)) {
+                    return status;
+                }
+            } else {
+                last_key = Some(key);
+                stable_since = Some(Instant::now());
+            }
+        } else {
+            last_key = None;
+            stable_since = None;
+        }
+        if Instant::now() >= deadline {
+            panic!("timeout waiting for shell startup reload baseline; status={status:?}");
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
 fn menu_overlay_fields_ok(entry: &LayerLayoutEntry) -> bool {
     entry.connection == 1
         && entry.layer == 3
@@ -7051,7 +7113,25 @@ fn run_shell_working_day(lines: &mut Vec<String>, lines_static: &mut Vec<String>
     );
 
     let (mut shell, ctx) = spawn_real_omarchy_shell_with_signature(&sess, Some(HYPR_SIGNATURE));
-    let (shell_status, base_layout) = wait_real_shell_base_hypr(&sess, &mut shell, 5, STEP_BOUND);
+    let (_initial_shell_status, base_layout) =
+        wait_real_shell_base_hypr(&sess, &mut shell, 5, STEP_BOUND);
+    // The unmodified shell's bar/dock sync-glass startup scripts invoke the
+    // pinned omarchy-restart-hyprctl, which completes one or more real bounded
+    // reloads through the authority/Lua adapter transaction.
+    let shell_status = wait_shell_startup_reload_baseline(&sess);
+    let base_gen: u64 = shell_status["bindings_generation"]
+        .parse()
+        .expect("baseline generation");
+    let base_installs: u64 = shell_status["adapter_installs_ok"]
+        .parse()
+        .expect("baseline installs");
+    let base_reloads: u64 = shell_status["adapter_reloads_ok"]
+        .parse()
+        .expect("baseline reloads");
+    let gen_d6_valid = base_gen + 1;
+    let gen_d6_restore = base_gen + 2;
+    let gen_d6b_valid = base_gen + 3;
+    let gen_d6b_restore = base_gen + 4;
     shell.assert_alive("initial unmodified Omarchy shell for working day");
     let shell_pid = shell.pid;
     assert_eq!(shell_status["global_shortcuts"], "46");
@@ -7061,7 +7141,12 @@ fn run_shell_working_day(lines: &mut Vec<String>, lines_static: &mut Vec<String>
     assert_eq!(shell_status["bindings_aliases"], "95");
     assert_eq!(shell_status["bindings_globals"], "51");
     assert_eq!(shell_status["bindings_rejected"], "0");
-    assert_eq!(shell_status["adapter_installs_ok"], "1");
+    assert!(
+        base_installs >= 2,
+        "expected pinned omarchy-restart-hyprctl startup reload(s)"
+    );
+    assert_eq!(base_reloads, base_installs - 1);
+    assert_eq!(base_gen, base_installs);
     assert_eq!(shell_status["adapter_installs_rejected"], "0");
     assert_eq!(shell_status["theme_background"], theme.bg_hex);
     assert_eq!(shell_status["theme_foreground"], theme.fg_hex);
@@ -7845,7 +7930,7 @@ fn run_shell_working_day(lines: &mut Vec<String>, lines_static: &mut Vec<String>
         t_queries.elapsed().as_millis()
     ));
     lines.push(
-        "scenario=reload_guard_script_side_effects result=SKIP reason=pinned omarchy-hyprland-reload-guard writes state under /run and invokes eval/reload outside the closed shim subset; its exact misc.disable_autoreload/debug.suppress_errors/instances query forms are proven through the real shim claim=pikes_only".to_string(),
+        "scenario=reload_guard_script_side_effects result=SKIP reason=pinned omarchy-hyprland-reload-guard writes state under /run and invokes eval config mutation outside the closed shim subset; its exact misc.disable_autoreload/debug.suppress_errors/instances query forms are proven through the real shim and bounded reload/configerrors transaction is proven by scenario hyprctl_reload claim=pikes_only".to_string(),
     );
     lines.push(
         "scenario=restart_theme_script_side_effects result=SKIP reason=pinned omarchy-restart-hyprctl/omarchy-restart-shell/omarchy-theme-set-herdr-machines mutate or restart a live session and their scripted side effects are not run; their instances/--instance query field usage is proven through the real shim claim=pikes_only".to_string(),
@@ -8498,7 +8583,7 @@ fn run_shell_working_day(lines: &mut Vec<String>, lines_static: &mut Vec<String>
     );
     assert_eq!(paste_recovered["adapter_connected"], "1");
     assert_eq!(paste_recovered["adapter_action_installed"], "1");
-    assert_eq!(paste_recovered["bindings_generation"], "1");
+    assert_eq!(paste_recovered["bindings_generation"], base_gen.to_string());
     assert_eq!(paste_recovered["bindings_records"], "230");
     assert_eq!(
         paste_recovered["active_connection_ids"],
@@ -9782,12 +9867,14 @@ fn run_shell_working_day(lines: &mut Vec<String>, lines_static: &mut Vec<String>
     lua.send_line("reload");
     wait_log_contains(
         &lua_log,
-        "event install_ok reload=1 gen=2 records=3 native=2 aliases=1 skipped=0 duplicate_shadows=0 globals=0",
+        &format!(
+            "event install_ok reload=1 gen={gen_d6_valid} records=3 native=2 aliases=1 skipped=0 duplicate_shadows=0 globals=0"
+        ),
         "valid Lua reload install",
     );
     let after_valid = sess.wait_status(
         |s| {
-            s.get("bindings_generation") == Some(&"2".to_string())
+            s.get("bindings_generation") == Some(&gen_d6_valid.to_string())
                 && s.get("bindings_records") == Some(&"3".to_string())
                 && s.get("bindings_native") == Some(&"2".to_string())
                 && s.get("bindings_aliases") == Some(&"1".to_string())
@@ -9809,7 +9896,7 @@ fn run_shell_working_day(lines: &mut Vec<String>, lines_static: &mut Vec<String>
         T,
         "reloaded alias dispatched",
     );
-    assert_eq!(after_cmd["bindings_generation"], "2");
+    assert_eq!(after_cmd["bindings_generation"], gen_d6_valid.to_string());
     assert_eq!(after_cmd["bindings_records"], "3");
     assert_eq!(after_cmd["wm_windows"], "1");
 
@@ -9823,7 +9910,7 @@ fn run_shell_working_day(lines: &mut Vec<String>, lines_static: &mut Vec<String>
     );
     let after_bad = sess.wait_status(
         |s| {
-            s.get("bindings_generation") == Some(&"2".to_string())
+            s.get("bindings_generation") == Some(&gen_d6_valid.to_string())
                 && s.get("bindings_records") == Some(&"3".to_string())
         },
         T,
@@ -9859,12 +9946,14 @@ fn run_shell_working_day(lines: &mut Vec<String>, lines_static: &mut Vec<String>
     lua.send_line("reload");
     wait_log_contains(
         &lua_log,
-        "event install_ok reload=1 gen=3 records=230 native=84 aliases=95 skipped=22 duplicate_shadows=0 globals=51",
+        &format!(
+            "event install_ok reload=1 gen={gen_d6_restore} records=230 native=84 aliases=95 skipped=22 duplicate_shadows=0 globals=51"
+        ),
         "restored pinned config install",
     );
     let restored = sess.wait_status(
         |s| {
-            s.get("bindings_generation") == Some(&"3".to_string())
+            s.get("bindings_generation") == Some(&gen_d6_restore.to_string())
                 && s.get("bindings_records") == Some(&"230".to_string())
                 && s.get("bindings_native") == Some(&"84".to_string())
                 && s.get("bindings_aliases") == Some(&"95".to_string())
@@ -9878,8 +9967,201 @@ fn run_shell_working_day(lines: &mut Vec<String>, lines_static: &mut Vec<String>
     assert_eq!(ping_after.stdout.trim(), "ok");
     shell.assert_alive("lua adapter reload");
     lines.push(format!(
-        "scenario=lua_adapter_reload result=PASS claim=pikes_only adapter=pikes-compat-lua+lua-5.5.1 valid_reload_gen=2 records=3 native=2 aliases=1 alias_executed=true malformed_lua_error=true last_known_good_retained=true restore_gen=3 records=230 native=84 aliases=95 globals=51 shell_alive=true ms={}",
+        "scenario=lua_adapter_reload result=PASS claim=pikes_only adapter=pikes-compat-lua+lua-5.5.1 valid_reload_gen={gen_d6_valid} records=3 native=2 aliases=1 alias_executed=true malformed_lua_error=true last_known_good_retained=true restore_gen={gen_d6_restore} records=230 native=84 aliases=95 globals=51 shell_alive=true ms={}",
         t_reload.elapsed().as_millis()
+    ));
+
+    // --- D6b: bounded real hyprctl reload/configerrors transaction (D203) ---
+    let t_hypr_reload = Instant::now();
+    let config_clean = run_ctx_tool(
+        &ctx,
+        &hyprctl,
+        &["configerrors"],
+        None,
+        Some(HYPR_SIGNATURE),
+    );
+    assert!(
+        config_clean.success && config_clean.stdout.is_empty() && config_clean.stderr.is_empty(),
+        "hyprctl configerrors clean: stdout={:?} stderr={:?}",
+        bounded(&config_clean.stdout),
+        bounded(&config_clean.stderr)
+    );
+    let wrong_instance = run_ctx_tool(
+        &ctx,
+        &hyprctl,
+        &["--instance", "other-instance", "reload"],
+        None,
+        Some(HYPR_SIGNATURE),
+    );
+    assert!(
+        !wrong_instance.success
+            && wrong_instance.stdout.is_empty()
+            && wrong_instance.stderr.contains("instance_mismatch")
+            && wrong_instance.stderr.len() <= 300,
+        "hyprctl reload wrong instance: stdout={:?} stderr={:?}",
+        bounded(&wrong_instance.stdout),
+        bounded(&wrong_instance.stderr)
+    );
+    let malformed_invocation = run_ctx_tool(&ctx, &hyprctl, &["reload", "extra"], None, None);
+    assert!(
+        !malformed_invocation.success
+            && malformed_invocation.stdout.is_empty()
+            && !malformed_invocation.stderr.is_empty()
+            && malformed_invocation.stderr.len() <= 300,
+        "hyprctl reload extra arg: stdout={:?} stderr={:?}",
+        bounded(&malformed_invocation.stdout),
+        bounded(&malformed_invocation.stderr)
+    );
+    fs::write(&lua_fx.config, &valid_reload).expect("write valid hyprctl reload config");
+    let hypr_reload = run_ctx_tool(
+        &ctx,
+        &hyprctl,
+        &["--instance", "0", "reload"],
+        None,
+        Some(HYPR_SIGNATURE),
+    );
+    assert!(
+        hypr_reload.success && hypr_reload.stdout == "ok\n" && hypr_reload.stderr.is_empty(),
+        "hyprctl reload valid: stdout={:?} stderr={:?}",
+        bounded(&hypr_reload.stdout),
+        bounded(&hypr_reload.stderr)
+    );
+    wait_log_contains(
+        &lua_log,
+        &format!(
+            "event install_ok reload=1 gen={gen_d6b_valid} records=3 native=2 aliases=1 skipped=0 duplicate_shadows=0 globals=0"
+        ),
+        "hyprctl valid reload install",
+    );
+    sess.wait_status(
+        |s| {
+            s.get("bindings_generation") == Some(&gen_d6b_valid.to_string())
+                && s.get("bindings_records") == Some(&"3".to_string())
+                && s.get("adapter_reloads_ok") == Some(&(base_reloads + 1).to_string())
+                && s.get("adapter_config_error") == Some(&"-".to_string())
+        },
+        T,
+        "hyprctl valid reload atomically installed",
+    );
+    shortcut(&sess, MOD_SUPER, KEY_RETURN);
+    wait_proof_count(
+        &proof,
+        "WORKING_DAY_RELOAD_CMD",
+        3,
+        "hyprctl reloaded alias executed",
+    );
+    let config_clean = run_ctx_tool(
+        &ctx,
+        &hyprctl,
+        &["configerrors"],
+        None,
+        Some(HYPR_SIGNATURE),
+    );
+    assert!(
+        config_clean.success && config_clean.stdout.is_empty() && config_clean.stderr.is_empty(),
+        "hyprctl configerrors after valid reload: stdout={:?} stderr={:?}",
+        bounded(&config_clean.stdout),
+        bounded(&config_clean.stderr)
+    );
+    fs::write(&lua_fx.config, "hl.bind(\n").expect("write malformed hyprctl config");
+    let hypr_malformed = run_ctx_tool(&ctx, &hyprctl, &["reload"], None, Some(HYPR_SIGNATURE));
+    assert!(
+        !hypr_malformed.success
+            && hypr_malformed.stdout.is_empty()
+            && hypr_malformed
+                .stderr
+                .starts_with("pikes-compat-hypr: reload rejected: ")
+            && hypr_malformed.stderr.contains("lua_error")
+            && hypr_malformed.stderr.len() <= 300
+            && hypr_malformed.stderr.ends_with('\n'),
+        "hyprctl malformed reload: stdout={:?} stderr={:?}",
+        bounded(&hypr_malformed.stdout),
+        bounded(&hypr_malformed.stderr)
+    );
+    let config_error = run_ctx_tool(
+        &ctx,
+        &hyprctl,
+        &["configerrors"],
+        None,
+        Some(HYPR_SIGNATURE),
+    );
+    assert!(
+        config_error.success
+            && config_error.stderr.is_empty()
+            && config_error.stdout == "config error: lua_error\n",
+        "hyprctl malformed configerrors: stdout={:?} stderr={:?}",
+        bounded(&config_error.stdout),
+        bounded(&config_error.stderr)
+    );
+    sess.wait_status(
+        |s| {
+            s.get("bindings_generation") == Some(&gen_d6b_valid.to_string())
+                && s.get("bindings_records") == Some(&"3".to_string())
+                && s.get("adapter_config_error") == Some(&"lua_error".to_string())
+        },
+        T,
+        "hyprctl malformed keeps last-known-good",
+    );
+    shortcut(&sess, MOD_SUPER, KEY_RETURN);
+    wait_proof_count(
+        &proof,
+        "WORKING_DAY_RELOAD_CMD",
+        4,
+        "last-known-good alias after hyprctl malformed reload",
+    );
+    fs::write(&lua_fx.config, &config_backup).expect("restore pinned hyprctl config copy");
+    let hypr_restore = run_ctx_tool(
+        &ctx,
+        &hyprctl,
+        &["--instance", HYPR_SIGNATURE, "reload"],
+        None,
+        Some(HYPR_SIGNATURE),
+    );
+    assert!(
+        hypr_restore.success && hypr_restore.stdout == "ok\n" && hypr_restore.stderr.is_empty(),
+        "hyprctl restore reload: stdout={:?} stderr={:?}",
+        bounded(&hypr_restore.stdout),
+        bounded(&hypr_restore.stderr)
+    );
+    wait_log_contains(
+        &lua_log,
+        &format!(
+            "event install_ok reload=1 gen={gen_d6b_restore} records=230 native=84 aliases=95 skipped=22 duplicate_shadows=0 globals=51"
+        ),
+        "hyprctl restored pinned install",
+    );
+    sess.wait_status(
+        |s| {
+            s.get("bindings_generation") == Some(&gen_d6b_restore.to_string())
+                && s.get("bindings_records") == Some(&"230".to_string())
+                && s.get("adapter_reloads_ok") == Some(&(base_reloads + 2).to_string())
+                && s.get("adapter_config_error") == Some(&"-".to_string())
+        },
+        T,
+        "hyprctl restored pinned status",
+    );
+    let config_clean = run_ctx_tool(
+        &ctx,
+        &hyprctl,
+        &["configerrors"],
+        None,
+        Some(HYPR_SIGNATURE),
+    );
+    assert!(
+        config_clean.success && config_clean.stdout.is_empty() && config_clean.stderr.is_empty(),
+        "hyprctl configerrors after restore: stdout={:?} stderr={:?}",
+        bounded(&config_clean.stdout),
+        bounded(&config_clean.stderr)
+    );
+    assert!(lua.alive(), "Lua adapter alive after hyprctl reloads");
+    assert!(
+        hypr_adapter.alive(),
+        "hypr adapter alive after hyprctl reloads"
+    );
+    shell.assert_alive("hyprctl reload transaction");
+    lines.push(format!(
+        "scenario=hyprctl_reload result=PASS claim=pikes_only shim=private_path_hyprctl adapter=pikes-compat-lua+lua-5.5.1 valid_reload_gen={gen_d6b_valid} records=3 native=2 aliases=1 alias_executed=true malformed_lua_error=true last_known_good_retained=true configerrors_clean=true malformed_configerrors=lua_error restore_gen={gen_d6b_restore} records=230 native=84 aliases=95 globals=51 instance_zero=true instance_match=true instance_wrong_bounded=true shell_alive=true ms={}",
+        t_hypr_reload.elapsed().as_millis()
     ));
 
     // Final shell hygiene.
@@ -10081,7 +10363,7 @@ fn omarchy_working_day_court_summary() {
         summary.push('\n');
     }
     write_text_artifact(&summary);
-    assert_eq!(pass, 27, "expected 27 PASS scenarios, got {pass}");
+    assert_eq!(pass, 28, "expected 28 PASS scenarios, got {pass}");
     assert!(skip >= 4, "expected honest SKIP lines");
     assert!(blocked >= 5, "expected honest BLOCKED lines");
     assert!(

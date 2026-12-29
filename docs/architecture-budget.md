@@ -3636,3 +3636,59 @@ D56/D58/D59/D61/D62/D63/D64/D65/D66/D67/D68/D73/D82/D83/D84/D85/D86/D87/D88/D89/
   `test-1798584044` 667/0/51; `budget-1798583859` PASS;
   `footprint-1798583874` `budget_verdict=yes`. See `docs/decisions.md`
   D202, `docs/evidence.md` D202 and `docs/contracts.md` §103.
+
+## D203 measured addition — bounded reload transaction and truthful configerrors
+
+- **Measured delta (D202 baseline -> D203; `budget-1798586206` PASS,
+  `footprint-1798586242` `budget_verdict=yes`, `doctor-1798585306` PASS
+  `memory.max=17179869184`, `fmt-fix-1798585941`/`fmt-1798585945`/
+  `clippy-1798585949` PASS, `test-1798586121` 669/0/52):** authority
+  production **46,171 -> 46,480 / 47,050 SLOC** (+309; 49 files;
+  `src/session/adapter_ipc.rs` 1,741, bounded reload state/outcome/deadline
+  in `src/session/mod.rs`/`control.rs`); `src/session/mod.rs` raw
+  **6,788 -> 6,805 / 6,920 lines** (+17); renderer **2,032/2,075** and
+  nested **1,268/1,300** unchanged; adapter Rust **8,476 -> 8,710 / 8,890
+  SLOC** (+234; `protocol.rs` 2,249, `pikes-compat-lua.rs` 2,053,
+  `hypr_ipc.rs` 1,398, `pikes-compat-hypr.rs` 1,026, `hyprctl.rs` 533,
+  `state.rs` 859, `rule_match.rs` 356, `policy.rs` 202); Lua shim
+  **1,797/1,835 lines** and client presentation **3,165/3,300** unchanged;
+  deployment **61,112 -> 61,655 / 62,000 SLOC** (+543). Authority unstripped
+  **37,376,408 -> 37,372,296 / 38,100,000 B** (-4,112 B) and stripped
+  **4,386,520 -> 4,399,560 / 4,470,000 B** (+13,040 B); deployment stripped
+  **5,922,776 -> 5,947,136 / 6,010,000 B** (+24,360 B); Lua adapter
+  **4,474,296 -> 4,515,168 / 4,610,000 B** unstripped (+40,872 B) after
+  revision and **947,840 -> 954,888 / 1,048,576 B** stripped (+7,048 B);
+  Hyprland adapter **2,279,192 -> 2,308,088 / 2,330,000 B** unstripped
+  (+28,896 B) and **588,416 -> 592,688 / 600,000 B** stripped (+4,272 B).
+  Deps 64 normal/70 all/125 lock; ready RSS **4,852/6,144 KiB** (budget,
+  peak 993,751,040 B) and baseline **4,944/6,144 KiB** (footprint, peak
+  88,551,424 B); idle CPU 0 ns / 0 ctx; `memory.swap.max=0`, `oom_kill=0`;
+  diagnose schema unchanged (`field_count=76`, prod diagnose bytes 1815).
+- **Documented deliberate measured revisions (minimal, measured).**
+  `ADAPTER_RUST_SLOC_BUDGET` 8,650 -> 8,890 (180 headroom ~2.1%) and
+  `ADAPTER_BINARY_UNSTRIPPED_BYTES_BUDGET` 4,510,000 -> 4,610,000 B
+  (94,832 B ~2.1% headroom) for the closed authority/adapter reload
+  protocol/outcome lines and truthful configerrors surface across
+  `protocol.rs`, `pikes-compat-lua.rs`, `hypr_ipc.rs`, `hyprctl.rs` and
+  `pikes-compat-hypr.rs`. Authority SLOC/binary ceilings, deployment
+  ceilings and all other focused ceilings are unchanged and passing; no
+  code was moved out of a measured boundary/excluded, no Lua file was
+  added/split, and no diagnose schema change (`field_count=76`).
+- **Rationale and bounds.** Pinned `omarchy-restart-hyprctl` (used by
+  shell bar/dock startup `sync-glass`) and pinned agent instructions require
+  bounded `hyprctl reload` + truthful `configerrors`. The authority owns
+  single-flight transaction state/deadline/cancellation so reload cannot
+  block input/presentation/lock and last-known-good semantics survive worker
+  recovery/disconnect; the external Lua adapter owns candidate build/swap
+  within bounded time/memory and closed outcome reporting; no arbitrary
+  eval/Lua/commands are added to the authority.
+- **Fresh validation:** `doctor-1798585306` PASS;
+  `fmt-fix-1798585941`/`fmt-1798585945`/`clippy-1798585949` PASS;
+  `lua-adapter-court-1798585357` PASS 3/0;
+  `usability-court-1798585407`/`-1798585419` PASS;
+  `working-day-court-1798585952`/`-1798585991` PASS 28/12/6/0 across 46;
+  `omarchy-court-1798586019` 9/0; `lock-court-1798585836` 4/0;
+  `wm-court-1798585841` 2/0; `capture-court-1798585844` 1/0;
+  `test-1798586121` 669/0/52; `budget-1798586206` PASS;
+  `footprint-1798586242` `budget_verdict=yes`. See `docs/decisions.md`
+  D203, `docs/evidence.md` D203 and `docs/contracts.md` §104.

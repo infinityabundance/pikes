@@ -15056,3 +15056,105 @@ no host devices, no Python). Artifacts are fresh under `lab/artifacts/`.
   multi-output, arbitrary Lua/commands/eval in the authority, general
   `hyprctl` parity or differential/full certification; no diagnose schema
   change (`field_count=76`).
+
+## D203 — bounded `hyprctl reload` transaction and truthful `configerrors` evidence
+
+- **Pinned evidence and implementation.** Verified in the locked fixture:
+  `bin/omarchy-restart-hyprctl:20-28,45` (`--instance 0` without env
+  signature, `hyprctl "${instance[@]}" reload >/dev/null 2>&1 || true`),
+  `bin/omarchy-bar:286-299` and `bin/omarchy-dock:131-148,164,171`
+  `sync_glass` callers (shell startup via `Bar.qml:857-867` and
+  `Dock.qml:32,404`), `bin/omarchy-hyprland-reload-guard:22-37,43-60,
+  72-107` (eval pause/resume remains outside closed subset and SKIP),
+  `default/input-methods/typing_setup.py:198,202` (Python blocked/not run)
+  and pinned agent docs (`hyprland.md:24-25`, `SKILL.md:213`) expecting
+  plain `hyprctl reload` + `hyprctl configerrors`; no `-j configerrors`
+  consumer exists. Implemented closed authority/adapter/shim transaction:
+  exact `reload`/`--instance` and `configerrors` commands, `omarchy-reload`
+  (5 s ctl / 6 s shim) and `omarchy-configerrors` (2 s) ctl, locked reject
+  preserving lock isolation, connected/installed requirement, single
+  in-flight reload with 4000 ms deadline and 5000 ms waiter, strict
+  `reload <token>` / `reload_ok` / `reload_error <closed reason>` protocol,
+  busy/stale/malformed/timeout/disconnect/worker-recovery cancellation,
+  atomic candidate install with last-known-good retention on rejection,
+  once-only `config.reloaded`, old timer/callback cancellation, generation/
+  count updates, plain clean-empty vs bounded `config error: <code>`
+  `configerrors`. No new crate/daemon/protocol version (v4)/diagnose schema
+  field (`field_count=76`).
+- **Real Lua adapter/hyprctl court (real Lua 5.5.1, real pinned config,
+  private-PATH real `hyprctl` shim).**
+  `lua-adapter-court-1798585357` PASS 3/0 (peak 274,690,048 B, oom 0):
+  `external_real_lua_hyprctl_reload_transaction_configerrors_and_isolation`
+  PASS: valid reload `gen2 records=3 native=2 aliases=1 rules=1`,
+  `config_reloaded_once=yes`, `configerrors_clean=yes`, real foot geometry
+  `40,50,200x120`, tag `reload-rule`, input `LINE:abc`, new bind executed
+  `HYPR_RELOAD_CMD`; malformed config `lua_error`, `exit_nonzero`,
+  `bounded=yes`, `last_known_good=yes`, `old_runtime_alive=yes`,
+  `configerrors=lua_error`; hostile loop `lua_timeout`, `exit_nonzero`,
+  `bounded=yes`, `authority_input_ms=2`, `last_known_good=yes`,
+  `old_runtime_alive=yes`, `configerrors=lua_timeout`; restore `gen3
+  records=230 rules=74`, `old_timer_cancelled=yes`,
+  `old_callback_cancelled=yes`, clean `configerrors`; worker SIGKILL
+  preserves `adapter_connected=yes`, `generation=3`, bindings, no reload
+  re-eval and input; locked reload `rejected_locked` with exact lock frame,
+  input isolation and unchanged bindings; post-unlock `gen4 records=230`
+  clean/input ok; `--instance 0`/signature match and wrong-instance reject
+  proven. Focused tests: compat_lua_adapter
+  `authority_reload_transaction_bounded_single_flight_and_truthful_errors`
+  PASS (full default file 47/0; busy, rejected/malformed/stale outcomes,
+  timeout bounded, locked+configerrors, worker-kill cancel, disconnect
+  cancel) and hypr_ipc_adapter
+  `hyprctl_reload_and_configerrors_forward_typed_transaction` PASS (full
+  file 11/0); `pikes-compat-hypr` unit 27/0 in full suite.
+- **Real scripted working day / shell.**
+  `working-day-court-1798585952`/`-1798585991` PASS **28 PASS / 12 SKIP /
+  6 BLOCKED / 0 FAIL across 46** (peaks 395,591,680 / 351,215,616 B, oom
+  0): new `hyprctl_reload` scenario PASS through real pinned private-PATH
+  shim + real Lua 5.5.1: `valid_reload_gen=6 records=3 native=2 aliases=1`
+  alias executed, malformed bounded nonzero `lua_error` + last-known-good
+  retained, `configerrors_clean=true` then `malformed_configerrors=
+  lua_error`, restore `gen=7 records=230 native=84 aliases=95 globals=51`,
+  `instance_zero=true instance_match=true instance_wrong_bounded=true`,
+  shell alive. Real unmodified shell startup `sync-glass` invoked pinned
+  `omarchy-restart-hyprctl` and the real reload transaction advanced
+  generation 1->3 with two accepted reloads (or one accepted plus one
+  bounded `busy` when concurrent; baselines wait for stable
+  `installs=reloads+1` / generation=installs); `lua_adapter_reload` PASS
+  retained (`valid_reload_gen=4`, `restore_gen=5`);
+  `reload_guard_script_side_effects` remains honest SKIP (its eval/state
+  mutation is outside closed subset); `typing_setup.py` blocked/not run.
+  `omarchy-court-1798586019` 9/0 (all three real-shell+Lua tests verify
+  startup reload baseline dynamically).
+- **Validation (sequential inside 16 GiB lab, all `oom_kill=0`).**
+  `doctor-1798585306` PASS `memory.max=17179869184`, swap 0, 2 CPUs, 256
+  PIDs; `fmt-fix-1798585941`/`fmt-1798585945`/`clippy-1798585949` PASS;
+  `usability-court-1798585407`/`-1798585419` PASS (peaks 386,793,472 /
+  345,845,760 B); `lock-court-1798585836` 4/0 (peak 251,850,752 B);
+  `wm-court-1798585841` 2/0 (peak 245,002,240 B);
+  `capture-court-1798585844` 1/0 (peak 272,355,328 B);
+  `test-1798586121` PASS **669 passed / 0 failed / 52 ignored** (peak
+  2,590,687,232 B); `budget-1798586206` PASS (peak 993,751,040 B;
+  authority 46,480/47,050 SLOC in 49 files (+309 from 46,171);
+  `session/mod.rs` raw 6,805/6,920; renderer 2,032/2,075; nested 1,268/1,300;
+  adapter Rust 8,710/8,890 after deliberate measured revision; Lua shim
+  1,797/1,835; client presentation 3,165/3,300; deployment 61,655/62,000;
+  authority unstripped 37,372,296/38,100,000 B and stripped 4,399,560/
+  4,470,000 B; deployment stripped 5,947,136/6,010,000 B; Lua adapter
+  4,515,168/4,610,000 B unstripped after deliberate measured revision and
+  954,888/1,048,576 B stripped; Hyprland adapter 2,308,088/2,330,000 B
+  unstripped and 592,688/600,000 B stripped; ready RSS 4,852/6,144 KiB,
+  idle CPU 0 ns/0 ctx) and `footprint-1798586242` `budget_verdict=yes`
+  (peak 88,551,424 B; baseline RSS 4,944/6,144 KiB; deps 64/70/125;
+  `prod_diagnose_bytes=1815`, schema `field_count=76`). Documented
+  deliberate measured revisions: `ADAPTER_RUST_SLOC_BUDGET` 8,650 -> 8,890
+  (180 headroom ~2.1%) and `ADAPTER_BINARY_UNSTRIPPED_BYTES_BUDGET`
+  4,510,000 -> 4,610,000 B (94,832 B ~2.1%); all other ceilings unchanged/
+  passing.
+- **Explicit SKIP / non-claims.** `reload_guard_script_side_effects` SKIP
+  (eval/state pause-resume side effects not run; exact option/instance
+  query forms proven directly through the real shim); `restart_theme_script_
+  side_effects` SKIP retained; `typing_setup.py` blocked (Python not run);
+  no `hyprctl eval`/`keyword`/arbitrary Lua/commands in authority; no
+  destructive script side effects; no multi-instance/multi-output, no
+  physical GPU/DRM/seat/login, no differential Hyprland/full certification;
+  diagnose schema unchanged (`field_count=76`).

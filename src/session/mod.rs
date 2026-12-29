@@ -209,6 +209,8 @@ struct ControlConnection {
     response_fd: Option<OwnedFd>,
     fd_sent: bool,
     capture: Option<u64>,
+    /// Pending authority reload token awaiting an asynchronous adapter outcome.
+    reload: Option<u64>,
     /// Withheld success journal metadata for a prepared capture response; the
     /// success record is emitted only once the response/descriptor is released.
     capture_pending_journal: Option<(u64, u32, u32)>,
@@ -229,6 +231,7 @@ impl ControlConnection {
             response_fd: None,
             fd_sent: false,
             capture: None,
+            reload: None,
             capture_pending_journal: None,
             responded: false,
             accepted_at: now,
@@ -242,6 +245,12 @@ impl ControlConnection {
 
     fn note_progress(&mut self, now: Instant) {
         self.deadline = Self::deadline_after(self.accepted_at, now);
+    }
+
+    /// A pending reload is bounded by the authority transaction deadline; keep
+    /// the waiting client connection alive until that outcome/timeout lands.
+    fn await_reload(&mut self, now: Instant) {
+        self.deadline = now + Duration::from_millis(adapter_ipc::RELOAD_DEADLINE_MS + 1000);
     }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2872,6 +2881,7 @@ impl SessionState {
         self.worker.pending_spawn = None;
         self.retire_or_kill_current(reason);
         self.capture_fail_pending();
+        self.adapter.cancel_reload("worker_recovering");
         if let Some(next_epoch) = self.core.epoch.0.checked_add(1) {
             if let PresenterOutcome::Fallback {
                 from,
@@ -5277,6 +5287,9 @@ impl SessionState {
         if let Some(deadline) = self.adapter_key_next_deadline() {
             consider(deadline);
         }
+        if let Some(deadline) = self.adapter.reload_next_deadline() {
+            consider(deadline);
+        }
         for pending in &self.pending_maps {
             consider(pending.deadline);
         }
@@ -5453,7 +5466,7 @@ impl SessionState {
             }
             serviced += 1;
             let mut done = false;
-            if !conn.responded && conn.capture.is_none() {
+            if !conn.responded && conn.capture.is_none() && conn.reload.is_none() {
                 let mut command: Option<String> = None;
                 let mut too_long = false;
                 for _ in 0..MAX_CONTROL_READ_CALLS_PER_CONNECTION {
@@ -5505,6 +5518,10 @@ impl SessionState {
                         }
                         control::ControlDispatch::CapturePending(capture_id) => {
                             conn.capture = Some(capture_id);
+                        }
+                        control::ControlDispatch::ReloadPending(token) => {
+                            conn.reload = Some(token);
+                            conn.await_reload(now);
                         }
                     }
                 }

@@ -3224,3 +3224,144 @@ fn hyprctl_layers_instances_plugin_options_and_instance_match_authority() {
     assert_eq!(fields[2], "3");
     assert_eq!(&fields[3..9], ["0", "0", "0", "0", "0", "0"]);
 }
+
+#[test]
+fn hyprctl_reload_and_configerrors_forward_typed_transaction() {
+    let mut sess = SessionProc::launch_wm(1000, 3000, None);
+    sess.wait_epoch_running(1, T);
+    let xdg = create_private_xdg(&sess);
+    let signature = format!("hypr-d203-{}", std::process::id());
+    let _adapter = AdapterProc::spawn(&sess, &xdg, &signature);
+    let link = create_hyprctl_symlink(&xdg);
+    let work = create_shim_workdir(&xdg);
+    let mut script = ScriptActionAdapter::connect(&sess);
+    let initial = script.install_action(1, "c1-u");
+    assert!(
+        initial.starts_with("ok install token=1 gen=1"),
+        "initial install: {initial:?}"
+    );
+    let (ok, out, err) = run_shim(
+        &link,
+        &work,
+        &["configerrors"],
+        Some(&xdg),
+        Some(&signature),
+    );
+    assert!(
+        ok && out.is_empty() && err.is_empty(),
+        "clean configerrors: out={out:?} err={err:?}"
+    );
+    let spawn_reload =
+        |args: Vec<&'static str>, link: &Path, work: &Path, xdg: &Path, signature: &str| {
+            let link = link.to_path_buf();
+            let work = work.to_path_buf();
+            let xdg = xdg.to_path_buf();
+            let signature = signature.to_string();
+            thread::spawn(move || {
+                let (ok, out, err) = run_shim(&link, &work, &args, Some(&xdg), Some(&signature));
+                (ok, out, err)
+            })
+        };
+    let reload = spawn_reload(vec!["reload"], &link, &work, &xdg, &signature);
+    assert_eq!(script.recv(), "reload 1\n");
+    assert_eq!(sess.ctl("omarchy-reload").trim_end(), "err reload busy");
+    script.send_line("install 2 1\nrec 64 105 native focus_left\nend 2");
+    let ack = script.recv();
+    assert!(ack.starts_with("ok install token=2 gen=2"), "{ack:?}");
+    script.send_line("reload_ok 1");
+    let (ok, out, err) = reload.join().unwrap();
+    assert!(
+        ok && out == "ok\n" && err.is_empty(),
+        "reload shim: out={out:?} err={err:?}"
+    );
+    let (ok, out, err) = run_shim(
+        &link,
+        &work,
+        &["configerrors"],
+        Some(&xdg),
+        Some(&signature),
+    );
+    assert!(
+        ok && out.is_empty() && err.is_empty(),
+        "configerrors after success: out={out:?} err={err:?}"
+    );
+    // Rejected reload reports a bounded nonzero error and keeps last-good.
+    let reload = spawn_reload(vec!["reload"], &link, &work, &xdg, &signature);
+    assert_eq!(script.recv(), "reload 2\n");
+    script.send_line("reload_error 2 lua_error");
+    let (ok, out, err) = reload.join().unwrap();
+    assert!(
+        !ok && out.is_empty()
+            && err == "pikes-compat-hypr: reload rejected: lua_error\n"
+            && err.len() <= 300,
+        "rejected reload: out={out:?} err={err:?}"
+    );
+    let (ok, out, err) = run_shim(
+        &link,
+        &work,
+        &["configerrors"],
+        Some(&xdg),
+        Some(&signature),
+    );
+    assert!(
+        ok && out == "config error: lua_error\n" && err.is_empty(),
+        "configerrors after reject: out={out:?} err={err:?}"
+    );
+    assert_eq!(sess.status()["bindings_generation"], "2");
+    let stderr = assert_shim_rejected(
+        &link,
+        &work,
+        &["--instance", "other", "reload"],
+        Some(&xdg),
+        Some(&signature),
+        "wrong instance reload",
+    );
+    assert!(stderr.contains("instance_mismatch"), "stderr={stderr:?}");
+    let stderr = assert_shim_rejected(
+        &link,
+        &work,
+        &["reload", "extra"],
+        None,
+        None,
+        "reload extra arg",
+    );
+    assert!(
+        stderr.contains("invalid command arguments"),
+        "stderr={stderr:?}"
+    );
+    // --instance 0 selects the single live instance for reload.
+    let reload = spawn_reload(
+        vec!["--instance", "0", "reload"],
+        &link,
+        &work,
+        &xdg,
+        &signature,
+    );
+    assert_eq!(script.recv(), "reload 3\n");
+    script.send_line("install 3 0\nend 3");
+    let ack = script.recv();
+    assert!(ack.starts_with("ok install token=3 gen=3"), "{ack:?}");
+    script.send_line("reload_ok 3");
+    let (ok, out, err) = reload.join().unwrap();
+    assert!(
+        ok && out == "ok\n" && err.is_empty(),
+        "instance 0 reload: out={out:?} err={err:?}"
+    );
+    // Adapter disconnect mid-reload resolves with a bounded error.
+    let reload = spawn_reload(vec!["reload"], &link, &work, &xdg, &signature);
+    assert_eq!(script.recv(), "reload 4\n");
+    script
+        .stream
+        .shutdown(Shutdown::Both)
+        .expect("shutdown adapter");
+    let (ok, out, err) = reload.join().unwrap();
+    assert!(
+        !ok && out.is_empty()
+            && err == "pikes-compat-hypr: reload rejected: adapter_disconnected\n"
+            && err.len() <= 300,
+        "disconnect reload: out={out:?} err={err:?}"
+    );
+    assert_eq!(sess.status()["adapter_connected"], "0");
+    assert_eq!(sess.status()["bindings_generation"], "3");
+    sess.quit();
+}

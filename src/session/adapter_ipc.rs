@@ -45,6 +45,11 @@ const BINDING_REPEAT_INTERVAL_MS: u64 = (1000 / SEAT_REPEAT_RATE) as u64;
 pub(super) const MAX_ADAPTER_KEYS_HELD: usize = 8;
 pub(super) const ADAPTER_KEY_DEADLINE_MS: u64 = 1000;
 pub(super) const POLICY_DEADLINE_MS: u64 = 200;
+/// Bounded authority deadline for one config reload transaction. It exceeds
+/// the adapter's default 3000 ms Lua evaluation bound so normal timeouts report
+/// a precise `lua_timeout`, while a stalled/hung adapter is still bounded.
+pub(super) const RELOAD_DEADLINE_MS: u64 = 4000;
+const MAX_RELOAD_OUTCOMES: usize = 4;
 const MAX_ADAPTER_KEY_QUEUE: usize = 16;
 const MAX_RULE_CAPABILITY: usize = 512;
 const MAX_POLICY_REPLIES: usize = 8;
@@ -206,6 +211,39 @@ struct ReadyInstall {
     config: WmConfig,
     action: Option<String>,
     rule_count: Option<usize>,
+}
+
+struct PendingReload {
+    token: u64,
+    deadline: Instant,
+}
+
+pub(super) struct ReloadOutcome {
+    pub token: u64,
+    pub ok: bool,
+    pub reason: Option<String>,
+}
+
+/// Strict closed `reload_ok <token>` / `reload_error <token> <reason>` parser.
+fn parse_reload_outcome(line: &str) -> Option<(u64, bool, Option<String>)> {
+    let parts: Vec<&str> = line.split_whitespace().collect();
+    match parts.as_slice() {
+        ["reload_ok", raw] => {
+            let token: u64 = raw.parse().ok()?;
+            (token > 0).then_some((token, true, None))
+        }
+        ["reload_error", raw, reason] => {
+            let token: u64 = raw.parse().ok()?;
+            (token > 0
+                && !reason.is_empty()
+                && reason.len() <= 32
+                && reason
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_'))
+            .then(|| (token, false, Some((*reason).to_string())))
+        }
+        _ => None,
+    }
 }
 
 fn parse_color(value: &str) -> Result<u32, &'static str> {
@@ -503,6 +541,16 @@ pub(super) struct AdapterBridge {
     policy_fallbacks: [u64; 9],
     policy_replies: VecDeque<PolicyReply>,
     malformed_policy_tokens: Vec<u64>,
+    reload_pending: Option<PendingReload>,
+    reload_cancelled: Option<u64>,
+    reload_next_token: u64,
+    reloads_requested: u64,
+    reloads_ok: u64,
+    reloads_rejected: u64,
+    reload_stale: u64,
+    reload_malformed: u64,
+    config_error: Option<String>,
+    reload_outcomes: VecDeque<ReloadOutcome>,
 }
 
 impl AdapterBridge {
@@ -545,6 +593,16 @@ impl AdapterBridge {
             policy_fallbacks: [0; 9],
             policy_replies: VecDeque::new(),
             malformed_policy_tokens: Vec::new(),
+            reload_pending: None,
+            reload_cancelled: None,
+            reload_next_token: 1,
+            reloads_requested: 0,
+            reloads_ok: 0,
+            reloads_rejected: 0,
+            reload_stale: 0,
+            reload_malformed: 0,
+            config_error: None,
+            reload_outcomes: VecDeque::new(),
         }
     }
 
@@ -831,6 +889,7 @@ impl AdapterBridge {
                 self.action = action;
                 self.rule_count = ready.rule_count.unwrap_or(0);
                 self.installs_ok = self.installs_ok.saturating_add(1);
+                self.config_error = None;
                 let response =
                     format!(
                     "ok install token={} gen={} records={} native={} aliases={} defaults={}{}\n",
@@ -891,6 +950,165 @@ impl AdapterBridge {
         }
     }
 
+    pub(super) fn reload_pending(&self) -> bool {
+        self.reload_pending.is_some() || self.reload_cancelled.is_some()
+    }
+
+    pub(super) fn reload_next_deadline(&self) -> Option<Instant> {
+        self.reload_pending.as_ref().map(|pending| pending.deadline)
+    }
+
+    pub(super) fn config_error(&self) -> Option<&str> {
+        self.config_error.as_deref()
+    }
+
+    pub(super) fn take_reload_outcomes(&mut self) -> Vec<ReloadOutcome> {
+        self.reload_outcomes.drain(..).collect()
+    }
+
+    fn push_reload_outcome(&mut self, outcome: ReloadOutcome) {
+        if self.reload_outcomes.len() >= MAX_RELOAD_OUTCOMES {
+            let _ = self.reload_outcomes.pop_front();
+        }
+        self.reload_outcomes.push_back(outcome);
+    }
+
+    pub(super) fn note_reload_rejected(&mut self, reason: &'static str) {
+        self.reloads_requested = self.reloads_requested.saturating_add(1);
+        self.reloads_rejected = self.reloads_rejected.saturating_add(1);
+        self.config_error = Some(reason.to_string());
+    }
+
+    /// Queue one bounded `reload <token>` request to the installed adapter. At
+    /// most one reload transaction is in flight; duplicate attempts are busy.
+    pub(super) fn begin_reload(&mut self, now: Instant) -> Result<u64, &'static str> {
+        if self.reload_pending.is_some() || self.reload_cancelled.is_some() {
+            return Err("busy");
+        }
+        if self.connection.is_none() {
+            self.note_reload_rejected("adapter_disconnected");
+            return Err("adapter_disconnected");
+        }
+        if !self.bindings.is_installed() {
+            self.note_reload_rejected("adapter_unavailable");
+            return Err("adapter_unavailable");
+        }
+        if self.ready.is_some()
+            || self
+                .connection
+                .as_ref()
+                .is_some_and(|conn| conn.pending.is_some())
+        {
+            return Err("busy");
+        }
+        let token = self.reload_next_token.max(1);
+        let line = format!("reload {token}\n");
+        if !self
+            .connection
+            .as_mut()
+            .is_some_and(|conn| conn.queue(line.as_bytes()))
+        {
+            return Err("adapter_busy");
+        }
+        self.reload_next_token = token.saturating_add(1).max(1);
+        self.reloads_requested = self.reloads_requested.saturating_add(1);
+        self.reload_pending = Some(PendingReload {
+            token,
+            deadline: now + Duration::from_millis(RELOAD_DEADLINE_MS),
+        });
+        Ok(token)
+    }
+
+    pub(super) fn expire_reload(&mut self, now: Instant) {
+        if !self
+            .reload_pending
+            .as_ref()
+            .is_some_and(|pending| now >= pending.deadline)
+        {
+            return;
+        }
+        let Some(pending) = self.reload_pending.take() else {
+            return;
+        };
+        self.reload_cancelled = Some(pending.token);
+        self.reloads_rejected = self.reloads_rejected.saturating_add(1);
+        self.config_error = Some("reload_timeout".to_string());
+        self.push_reload_outcome(ReloadOutcome {
+            token: pending.token,
+            ok: false,
+            reason: Some("reload_timeout".to_string()),
+        });
+    }
+
+    /// Cancel one pending transaction (worker recovery / adapter replacement),
+    /// keeping last-known-good state and remembering the token so a late
+    /// completion cannot commit afterward.
+    pub(super) fn cancel_reload(&mut self, reason: &'static str) {
+        let Some(pending) = self.reload_pending.take() else {
+            return;
+        };
+        self.reload_cancelled = Some(pending.token);
+        self.reloads_rejected = self.reloads_rejected.saturating_add(1);
+        self.config_error = Some(reason.to_string());
+        self.push_reload_outcome(ReloadOutcome {
+            token: pending.token,
+            ok: false,
+            reason: Some(reason.to_string()),
+        });
+    }
+
+    fn fail_pending_reload(&mut self, reason: &'static str) {
+        if let Some(pending) = self.reload_pending.take() {
+            self.reloads_rejected = self.reloads_rejected.saturating_add(1);
+            self.config_error = Some(reason.to_string());
+            self.push_reload_outcome(ReloadOutcome {
+                token: pending.token,
+                ok: false,
+                reason: Some(reason.to_string()),
+            });
+        }
+        self.reload_cancelled = None;
+    }
+
+    fn finish_reload_outcome(&mut self, token: u64, ok: bool, reason: Option<String>) {
+        if self
+            .reload_pending
+            .as_ref()
+            .is_some_and(|p| p.token == token)
+        {
+            self.reload_pending = None;
+            if ok {
+                self.reloads_ok = self.reloads_ok.saturating_add(1);
+                self.config_error = None;
+                self.push_reload_outcome(ReloadOutcome {
+                    token,
+                    ok: true,
+                    reason: None,
+                });
+            } else {
+                let reason = reason.unwrap_or_else(|| "reload_failed".to_string());
+                if reason != "reload_cancelled" {
+                    self.config_error = Some(reason.clone());
+                }
+                self.reloads_rejected = self.reloads_rejected.saturating_add(1);
+                self.push_reload_outcome(ReloadOutcome {
+                    token,
+                    ok: false,
+                    reason: Some(reason),
+                });
+            }
+        } else if self.reload_cancelled == Some(token) {
+            self.reload_cancelled = None;
+            if let Some(reason) = reason {
+                if reason != "reload_cancelled" {
+                    self.config_error = Some(reason);
+                }
+            }
+        } else {
+            self.reload_stale = self.reload_stale.saturating_add(1);
+        }
+    }
+
     pub(super) fn accept(&mut self) {
         let Some(listener) = self.listener.as_ref() else {
             return;
@@ -911,6 +1129,7 @@ impl AdapterBridge {
             self.action = None;
             self.clear_connection_policy_state();
         }
+        self.fail_pending_reload("adapter_disconnected");
         self.accepted = self.accepted.saturating_add(1);
         self.connection = Some(AdapterConnection::new(stream));
     }
@@ -992,6 +1211,7 @@ impl AdapterBridge {
             self.action = None;
             self.clear_connection_policy_state();
         }
+        self.fail_pending_reload("adapter_disconnected");
     }
 
     fn respond(&mut self, line: &str) {
@@ -1004,6 +1224,9 @@ impl AdapterBridge {
 
     fn finish_rejected(&mut self, token: u64, reason: &str) {
         self.installs_rejected = self.installs_rejected.saturating_add(1);
+        if reason != "reload_cancelled" {
+            self.config_error = Some(reason.to_string());
+        }
         let response = format!("err install token={token} reason={reason}\n");
         self.respond(&response);
     }
@@ -1025,7 +1248,16 @@ impl AdapterBridge {
         if pending_open
             && !matches!(
                 command,
-                Some("rec" | "cfg" | "action" | "end" | "install" | "policy")
+                Some(
+                    "rec"
+                        | "cfg"
+                        | "action"
+                        | "end"
+                        | "install"
+                        | "policy"
+                        | "reload_ok"
+                        | "reload_error"
+                )
             )
         {
             if let Some(pending) = self
@@ -1060,6 +1292,7 @@ impl AdapterBridge {
                     .and_then(|conn| conn.pending.take())
                     .is_some();
                 let busy = self.ready.is_some();
+                let cancelled = self.reload_cancelled.is_some();
                 if let Some(conn) = self.connection.as_mut() {
                     conn.pending = Some(PendingInstall {
                         token,
@@ -1070,6 +1303,8 @@ impl AdapterBridge {
                         rule_count: None,
                         error: if nested {
                             Some("nested_install")
+                        } else if cancelled {
+                            Some("reload_cancelled")
                         } else if busy {
                             Some("busy")
                         } else {
@@ -1211,6 +1446,13 @@ impl AdapterBridge {
             }
             Some("key") => self.handle_key_line(&parts),
             Some("policy") => self.handle_policy_reply(line),
+            Some("reload_ok") | Some("reload_error") => {
+                if let Some((token, ok, reason)) = parse_reload_outcome(line) {
+                    self.finish_reload_outcome(token, ok, reason);
+                } else {
+                    self.reload_malformed = self.reload_malformed.saturating_add(1);
+                }
+            }
             Some("end") => {
                 let token = match parts.len() {
                     2 => parts[1].parse::<u64>().ok(),
@@ -1324,6 +1566,26 @@ impl AdapterBridge {
                 self.policy_fallbacks[kind.index()]
             );
         }
+        let _ = writeln!(
+            out,
+            "adapter_reload_pending={}",
+            u8::from(self.reload_pending.is_some())
+        );
+        let _ = writeln!(
+            out,
+            "adapter_reload_cancelled={}",
+            u8::from(self.reload_cancelled.is_some())
+        );
+        let _ = writeln!(out, "adapter_reloads_requested={}", self.reloads_requested);
+        let _ = writeln!(out, "adapter_reloads_ok={}", self.reloads_ok);
+        let _ = writeln!(out, "adapter_reloads_rejected={}", self.reloads_rejected);
+        let _ = writeln!(out, "adapter_reload_stale={}", self.reload_stale);
+        let _ = writeln!(out, "adapter_reload_malformed={}", self.reload_malformed);
+        let _ = writeln!(
+            out,
+            "adapter_config_error={}",
+            self.config_error.as_deref().unwrap_or("-")
+        );
         let _ = writeln!(
             out,
             "bindings_installed={}",
@@ -1496,6 +1758,12 @@ impl SessionState {
     /// table and style remain); bindings-only installs touch no scene.
     fn admit_adapter_install(&mut self, ready: ReadyInstall) {
         let config = ready.config;
+        if self.adapter.reload_pending()
+            && (self.core.lock_active() || self.lock_phase != SessionLockPhase::Unlocked)
+        {
+            self.adapter.reject_ready(ready.token, "locked");
+            return;
+        }
         if self.wm.config() != config {
             if self.core.lock_active()
                 || self.lock_phase != SessionLockPhase::Unlocked
@@ -1533,6 +1801,32 @@ impl SessionState {
         self.adapter.commit_ready(ready);
     }
 
+    /// Deliver finished reload outcomes to waiting private control clients.
+    /// Missing/timed-out clients are ignored without disturbing the transaction.
+    pub(super) fn deliver_reload_outcomes(&mut self) {
+        let outcomes = self.adapter.take_reload_outcomes();
+        for outcome in outcomes {
+            let Some(conn) = self
+                .control_pending
+                .iter_mut()
+                .find(|conn| conn.reload == Some(outcome.token))
+            else {
+                continue;
+            };
+            conn.reload = None;
+            conn.response = if outcome.ok {
+                b"ok\n".to_vec()
+            } else {
+                format!(
+                    "err reload {}\n",
+                    outcome.reason.as_deref().unwrap_or("reload_failed")
+                )
+                .into_bytes()
+            };
+            conn.responded = true;
+        }
+    }
+
     pub(super) fn adapter_service(&mut self) {
         let before_ok = self.adapter.installs_ok();
         let before_rejected = self.adapter.installs_rejected();
@@ -1545,6 +1839,7 @@ impl SessionState {
             self.fallback_all_pending_maps(PolicyFallback::Disconnected);
         }
         let now = Instant::now();
+        self.adapter.expire_reload(now);
         let requests = self.adapter.take_key_requests();
         for request in requests {
             self.handle_adapter_key_request(request, now);
@@ -1588,5 +1883,6 @@ impl SessionState {
                 defaults_active: self.adapter.bindings_defaults_active(),
             });
         }
+        self.deliver_reload_outcomes();
     }
 }

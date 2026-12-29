@@ -1,4 +1,4 @@
-# Pikes × Omarchy remaining programme (post-D202)
+# Pikes × Omarchy remaining programme (post-D203)
 
 This is the concise, honest remaining-work tracker for the pinned Omarchy
 Quattro programme. It does **not** replace the source-derived consumer matrix:
@@ -8,13 +8,13 @@ with contracts in [`docs/contracts.md`](docs/contracts.md) and the
 Laboratory/Target profiles and gates in
 [`docs/compatibility-profile.md`](docs/compatibility-profile.md).
 
-**Status today (D202):** bounded software-headless laboratory implementation
+**Status today (D203):** bounded software-headless laboratory implementation
 only; drop-in compatibility is a target and all Target gates remain
 **OPEN / NOT MET**. The working-day court
 (`./lab/run working-day-court`, `tests/working_day_court.rs`) records
-**27 PASS / 12 SKIP / 6 BLOCKED / 0 FAIL** across 45 scenarios, all PASS lines
+**28 PASS / 12 SKIP / 6 BLOCKED / 0 FAIL** across 46 scenarios, all PASS lines
 labeled `claim=pikes_only` software-headless 320x240. Evidence:
-[`docs/evidence.md` D202](docs/evidence.md), contracts §103, decisions D202.
+[`docs/evidence.md` D203](docs/evidence.md), contracts §104, decisions D203.
 No claim of differential Hyprland parity, stock Omarchy certification, physical
 GPU/DRM/seat/login, or browser/portal/service compatibility.
 
@@ -72,16 +72,22 @@ GPU/DRM/seat/login, or browser/portal/service compatibility.
   D200 allowlisted single-output `hl.on`/live-query/closed callback
   window dispatch subset, D201 closed opacity rule/opaque/getprop subset
   and D202 closed `layers -j`/`instances -j`/`plugin list -j`/`--instance`/
-  four extended boolean getoptions subset and closed Lua binding subset are
-  served;
+  four extended boolean getoptions subset and D203 bounded `reload`
+  transaction (single-flight 4000 ms deadline, atomic candidate swap,
+  last-known-good retention, old timer/callback cancellation, once-only
+  `config.reloaded`, lock reject/isolation, worker/disconnect cancellation,
+  `--instance` matching) + truthful plain `configerrors`
+  (clean empty or bounded `config error: <code>`, no contents) and closed
+  Lua binding subset are served;
   generalized `eval`/Lua/expressions remain rejected outside the closed
   template; D193 adds the persistent external Lua runtime with bounded
   callbacks, timers, live window query/tag-derived state, closed
   `send_key_state` actions and pinned universal clipboard `SUPER+A/C/V/X`.
   Remaining consumer-validated forms: `binds`,
   `monitors all`, plain `activewindow`/`activeworkspace`,
-  `switchxkblayout`, `reload`, `eval`/`keyword`/`configerrors`/other plugin
-  actions (fail-closed, bounded, out of authority), actual live device/layout data,
+  `switchxkblayout`, `eval`/`keyword`/other plugin
+  actions (fail-closed, bounded, out of authority), destructive reload-guard
+  eval pause/resume side effects and Python typing helper, actual live device/layout data,
   workspace modes/runtime `workspace_rule`, runtime
   `hl.config`/`exec_cmd`/`animation`, multi-output/monitor/layer/startup
   events, remaining window-rule monitor-relative expressions/pin/idle/
@@ -89,7 +95,7 @@ GPU/DRM/seat/login, or browser/portal/service compatibility.
   animations, gestures, autostart, arbitrary user callbacks, legacy
   unquoted multiword hyprctl dispatch and other pinned script action
   symbols. Links: Atlas I01–I06/I15, Q01–Q15;
-  `docs/contracts.md` §64/§92/§94/§95/§96/§97/§98/§101; audit Part 5.1.
+  `docs/contracts.md` §64/§92/§94/§95/§96/§97/§98/§101/§104; audit Part 5.1.
   D200 closes allowlisted single-output `hl.on` execution, live
   window/workspace/monitor queries and closed callback window/focus dispatch;
   multi-output/monitor/layer/startup events, workspace-mode callbacks needing
@@ -102,7 +108,12 @@ GPU/DRM/seat/login, or browser/portal/service compatibility.
   signature), local `plugin list -j` `[]`, bounded `--instance <name>`/`0`
   matching, four closed false boolean getoptions and additive bounded
   `omarchy-state` pid/wl_socket/session_time/layer lines with strict parsing;
-  destructive reload/restart/theme script side effects remain SKIPped.
+  D203 closes bounded `hyprctl reload` (and `--instance` matching) as a
+  single-flight authority/Lua-adapter transaction with 4000 ms deadline,
+  atomic last-known-good swap, old timer/callback cancellation, once-only
+  `config.reloaded`, lock reject/isolation and worker/disconnect cancellation,
+  plus truthful plain `configerrors`; destructive reload-guard/restart/theme
+  script side effects and the Python typing helper remain SKIPped/blocked.
 - [x] **Stock minimize-to-dock and dock restore (D197; I02/I03/I09).**
   Real unmodified pinned `omarchy-hyprland-window-minimize` and
   `omarchy-dock visibility off`/`restore_minimized` now execute end-to-end:
@@ -296,19 +307,20 @@ authority `WmCommand` reducer and stay inside budgets.
   paired runs on an authorized combined image, whole compositor group
   PSS/RSS/USS incl adapter/worker/supervisor, shell/services separately; no
   equivalence between renderer-kill and physical GPU reset.
-- [ ] **Budget hygiene:** D202 measured authority 46,171/47,050,
-  session/mod.rs raw 6,788/6,920, adapter Rust 8,476/8,650, Lua shim
+- [ ] **Budget hygiene:** D203 measured authority 46,480/47,050,
+  session/mod.rs raw 6,805/6,920, adapter Rust 8,710/8,890, Lua shim
   1,797/1,835 lines in the single shim, renderer 2,032/2,075, nested
-  1,268/1,300, client presentation 3,165/3,300, deployment 61,112/62,000;
-  authority unstripped 37,376,408/38,100,000 B, stripped 4,386,520/
-  4,470,000 B; deployment stripped 5,922,776/6,010,000 B; Lua adapter
-  unstripped 4,474,296/4,510,000 B, stripped 947,840/1,048,576 B; Hyprland
-  adapter unstripped 2,279,192/2,330,000 B and stripped 588,416/600,000 B;
-  deps 64/70/125; ready RSS 4,976/6,144 KiB. D202 deliberately revised only
-  adapter-Rust 8,350 -> 8,650 and Hyprland-adapter binary ceilings 2,230,000
-  -> 2,330,000 B / 580,000 -> 600,000 B with documented measured rationale
-  for required closed layers/instances/plugin/instance/options compatibility;
-  authority/session-raw/renderer/Lua-shim/deployment ceilings unchanged.
+  1,268/1,300, client presentation 3,165/3,300, deployment 61,655/62,000;
+  authority unstripped 37,372,296/38,100,000 B, stripped 4,399,560/
+  4,470,000 B; deployment stripped 5,947,136/6,010,000 B; Lua adapter
+  unstripped 4,515,168/4,610,000 B, stripped 954,888/1,048,576 B; Hyprland
+  adapter unstripped 2,308,088/2,330,000 B and stripped 592,688/600,000 B;
+  deps 64/70/125; ready RSS 4,852/6,144 KiB. D203 deliberately revised only
+  adapter-Rust 8,650 -> 8,890 and Lua-adapter unstripped binary ceiling
+  4,510,000 -> 4,610,000 B with documented measured rationale for the
+  required closed reload/configerrors protocol and authority transaction;
+  authority/session-raw/renderer/Lua-shim/deployment/Hyprland ceilings
+  unchanged.
   Consolidate before further
   growth and never exclude test code, split the Lua shim to evade its line
   metric, minify, or move code to game counters. Lab memory ceiling is `16g`
@@ -333,30 +345,38 @@ authority `WmCommand` reducer and stay inside budgets.
   representative workflows pass. Current D192 artifact runs at least twice
   deterministically in the bounded lab and records peak memory/oom_kill.
 
-## Verification snapshot (D202, bounded lab)
+## Verification snapshot (D203, bounded lab)
 
-- `doctor-1798583242` PASS: `memory.max=17179869184`, swap 0, 2 CPUs, 256 PIDs.
-- `lua-adapter-court-1798583877` PASS 2/2; `usability-court-1798583989` /
-  `-1798584002` PASS; `working-day-court-1798583736` / `-1798584015` PASS
-  27/12/6/0 across 45 scenarios (D202 `hyprctl_read_queries` proves real
-  5-layer JSON + pinned jq shape, instances pid/socket/time/env-less/
-  `--instance 0`/wrong bounded reject, plugin `[]` + pinned jq false, four
-  extended options false, matching `--instance` getoption; honest SKIPs for
-  reload-guard and restart/theme script side effects; D201
-  `window_transparency_toggle` PASS and D200 `lua_event_callbacks` PASS
-  retained); `omarchy-court-1798583889` 9/0; `lock-court-1798583976` 4/0;
-  `wm-court-1798583981` 2/0; `capture-court-1798583985` 1/0; all oom_kill=0.
-- `test-1798584044`: 667 passed / 0 failed / 51 ignored (peak 2,595,078,144 B,
-  oom 0); `budget-1798583859` PASS (authority 46,171/47,050 SLOC in 49 files,
-  session/mod.rs raw 6,788/6,920, renderer 2,032/2,075, nested 1,268/1,300,
-  adapter Rust 8,476/8,650, Lua shim 1,797/1,835, client presentation
-  3,165/3,300, deployment 61,112/62,000; authority unstripped 37,376,408/
-  38,100,000 B, stripped 4,386,520/4,470,000 B; deployment stripped
-  5,922,776/6,010,000 B; Lua adapter 4,474,296/4,510,000 B unstripped and
-  947,840/1,048,576 B stripped; Hyprland adapter 2,279,192/2,330,000 B
-  unstripped and 588,416/600,000 B stripped; ready RSS 4,976/6,144 KiB;
-  documented measured ceiling revisions); `footprint-1798583874`
-  `budget_verdict=yes` (baseline RSS 4,948/6,144 KiB; deps 64/70/125;
+- `doctor-1798585306` PASS: `memory.max=17179869184`, swap 0, 2 CPUs, 256 PIDs.
+- `lua-adapter-court-1798585357` PASS 3/3 (real Lua 5.5.1 + real pinned
+  config + real private-PATH `hyprctl` shim/foot D203 reload transaction:
+  valid gen2/rules1/rule-tag-input/alias, `config.reloaded` once, clean
+  `configerrors`, malformed `lua_error`, hostile `lua_timeout` with 2 ms
+  authority input, timer/callback cancellation on swap, worker SIGKILL
+  preservation, locked reload reject/exact lock/input isolation, post-unlock
+  gen4); `usability-court-1798585407` / `-1798585419` PASS;
+  `working-day-court-1798585952` / `-1798585991` PASS **28/12/6/0 across
+  46** (D203 `hyprctl_reload` proves real pinned shim `--instance 0`/match/
+  wrong bounded reject, valid gen 6 records 3 alias executed, malformed
+  bounded nonzero + last-known-good, `configerrors` clean/`lua_error`,
+  restore gen 7 records 230/84/95/51; real unmodified shell startup
+  `omarchy-restart-hyprctl` triggers the real reload transaction; honest
+  reload-guard/restart-theme SKIPs; `typing_setup.py` blocked/not run; D202
+  `hyprctl_read_queries`, D201 `window_transparency_toggle`, D200
+  `lua_event_callbacks` PASS retained); `omarchy-court-1798586019` 9/0;
+  `lock-court-1798585836` 4/0; `wm-court-1798585841` 2/0;
+  `capture-court-1798585844` 1/0; all oom_kill=0.
+- `test-1798586121`: 669 passed / 0 failed / 52 ignored (peak 2,590,687,232 B,
+  oom 0); `budget-1798586206` PASS (authority 46,480/47,050 SLOC in 49 files,
+  session/mod.rs raw 6,805/6,920, renderer 2,032/2,075, nested 1,268/1,300,
+  adapter Rust 8,710/8,890, Lua shim 1,797/1,835, client presentation
+  3,165/3,300, deployment 61,655/62,000; authority unstripped 37,372,296/
+  38,100,000 B, stripped 4,399,560/4,470,000 B; deployment stripped
+  5,947,136/6,010,000 B; Lua adapter 4,515,168/4,610,000 B unstripped and
+  954,888/1,048,576 B stripped; Hyprland adapter 2,308,088/2,330,000 B
+  unstripped and 592,688/600,000 B stripped; ready RSS 4,852/6,144 KiB;
+  documented measured ceiling revisions); `footprint-1798586242`
+  `budget_verdict=yes` (baseline RSS 4,944/6,144 KiB; deps 64/70/125;
   `prod_diagnose_bytes=1815`, `field_count=76`).
 - Real-consumer PASS slice: foot/GTK3/Qt6 editing and terminal, DE/FR layouts,
   agent text, pinned universal clipboard (`SUPER+A/C/V/X` with real
@@ -391,7 +411,11 @@ authority `WmCommand` reducer and stay inside budgets.
   `window_blur`/`window_glassy_toggle` SKIP), D202 closed `hyprctl`
   `layers -j`/`instances -j`/`plugin list -j`/`--instance`/four boolean
   getoptions with real layer-client + real-shell pinned-jq proof (honest
-  reload-guard/restart-theme side-effect SKIPs), D190 special workspace/qconsole pixels, worker SIGKILL recovery, lock input
+  reload-guard/restart-theme side-effect SKIPs), D203 bounded real pinned
+  `hyprctl reload`/`configerrors` transaction with real Lua 5.5.1/pinned
+  shim/foot rule/tag/input, malformed/hostile last-known-good, timer/callback
+  cancellation, worker-SIGKILL/lock/post-unlock isolation and real shell
+  startup `omarchy-restart-hyprctl` reloads, D190 special workspace/qconsole pixels, worker SIGKILL recovery, lock input
   isolation and synthetic `send_key_state` lock refusal, unmodified
   Quickshell baseline/workspace/special events/global-shortcut menu/stock
   clipboard text, `hyprctl` closed reads, real Lua reload/last-known-good

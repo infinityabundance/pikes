@@ -46,12 +46,12 @@ use protocol::{
     decode_callback_target, encode_callback_target, encode_install, encode_policy_request,
     encode_policy_request_with_tags, encode_policy_result, parse_chord, parse_hello_response,
     parse_install_error, parse_install_response, parse_policy_request, parse_policy_result,
-    parse_rule_opacity, parse_runtime_action, parse_runtime_timer, parse_shim_output, translate,
-    AckOutcome, AliasBook, DispatchLookup, NativeAction, PolicyMode, PolicyResult, RawBind,
-    RuleOpacity, RuleProps, RuntimeAction, ShimEvent, ShimReport, ShimTimer, WindowRule,
-    WireAction, KEYCODE_MOUSE_DOWN, KEYCODE_MOUSE_UP, MAX_BINDINGS, MAX_EVENT_REGISTRATIONS,
-    MAX_SHIM_OUTPUT_BYTES, MOD_CONTROL, MOD_SHIFT, OPTION_LOCKED, OPTION_NON_CONSUMING,
-    OPTION_REPEATING,
+    parse_reload_request, parse_rule_opacity, parse_runtime_action, parse_runtime_timer,
+    parse_shim_output, translate, AckOutcome, AliasBook, DispatchLookup, NativeAction, PolicyMode,
+    PolicyResult, RawBind, RuleOpacity, RuleProps, RuntimeAction, ShimEvent, ShimReport, ShimTimer,
+    WindowRule, WireAction, KEYCODE_MOUSE_DOWN, KEYCODE_MOUSE_UP, MAX_BINDINGS,
+    MAX_EVENT_REGISTRATIONS, MAX_SHIM_OUTPUT_BYTES, MOD_CONTROL, MOD_SHIFT, OPTION_LOCKED,
+    OPTION_NON_CONSUMING, OPTION_REPEATING,
 };
 #[cfg(feature = "lab-hooks")]
 use rustix::process::Signal;
@@ -739,6 +739,20 @@ fn install_response_parser_is_strict() {
             .is_err()
     );
     assert!(parse_install_response("garbage").is_err());
+    assert_eq!(parse_reload_request("reload 1"), Some(1));
+    assert_eq!(parse_reload_request("reload 42"), Some(42));
+    for bad in [
+        "",
+        "reload",
+        "reload 0",
+        "reload -1",
+        "reload x",
+        "reload 1 extra",
+        " reload1",
+        "reload 18446744073709551616",
+    ] {
+        assert_eq!(parse_reload_request(bad), None, "accepted {bad:?}");
+    }
     let with_action = parse_install_response(
         "ok install token=7 gen=3 records=73 native=15 aliases=58 defaults=0 action=1\n",
     )
@@ -3994,6 +4008,246 @@ fn authority_adapter_action_installs_swaps_clears_and_survives_worker_recovery()
         "ok adapter-action universal_paste\n"
     );
     assert_eq!(client3.recv(), "dispatch c11-u\n");
+    sess.quit();
+}
+
+#[cfg(feature = "lab-hooks")]
+#[test]
+fn authority_reload_transaction_bounded_single_flight_and_truthful_errors() {
+    let mut sess = SessionProc::launch_wm(1000, 3000, None);
+    sess.wait_epoch_running(1, T);
+    let mut adapter = AdapterClient::connect(&sess);
+    adapter.send(HELLO_LINE);
+    assert_eq!(adapter.recv(), "ok hello\n");
+    assert_eq!(
+        sess.ctl("omarchy-reload").trim_end(),
+        "err reload adapter_unavailable"
+    );
+    let ok = install_records(
+        &mut adapter,
+        1,
+        &["cfg general.gaps_in 5", "rec 64 105 native focus_left"],
+    );
+    assert!(ok.starts_with("ok install token=1 gen=1"), "{ok}");
+    assert_eq!(
+        sess.ctl("omarchy-configerrors"),
+        "ok\nconfig_error=-\nend\n"
+    );
+    assert_eq!(
+        sess.ctl("omarchy-reload extra").trim_end(),
+        "err usage: omarchy-reload"
+    );
+    assert_eq!(
+        sess.ctl("omarchy-configerrors extra").trim_end(),
+        "err usage: omarchy-configerrors"
+    );
+    let runtime = sess.runtime_dir.clone();
+    // Accepted reload: one request in flight, duplicate busy, atomic install.
+    let reload = {
+        let runtime = runtime.clone();
+        thread::spawn(move || pikes::ctl::ctl_request(&runtime, "omarchy-reload"))
+    };
+    assert_eq!(adapter.recv(), "reload 1\n");
+    assert_eq!(sess.ctl("omarchy-reload").trim_end(), "err reload busy");
+    let ack = install_records(
+        &mut adapter,
+        2,
+        &["cfg general.gaps_in 7", "rec 64 105 native focus_left"],
+    );
+    assert!(ack.starts_with("ok install token=2 gen=2"), "{ack}");
+    adapter.send("reload_ok 1\n");
+    assert_eq!(reload.join().unwrap().unwrap(), "ok\n");
+    let status = sess.status();
+    assert_eq!(status["bindings_generation"], "2");
+    assert_eq!(status["adapter_reloads_ok"], "1");
+    assert_eq!(status["adapter_reload_pending"], "0");
+    assert_eq!(status["adapter_config_error"], "-");
+    assert_eq!(
+        sess.ctl("omarchy-configerrors"),
+        "ok\nconfig_error=-\nend\n"
+    );
+    // Rejected install keeps last-known-good and reports a closed reason.
+    let reload = {
+        let runtime = runtime.clone();
+        thread::spawn(move || pikes::ctl::ctl_request(&runtime, "omarchy-reload"))
+    };
+    assert_eq!(adapter.recv(), "reload 2\n");
+    let ack = install_records(
+        &mut adapter,
+        3,
+        &[
+            "rec 64 105 native focus_left",
+            "rec 64 105 native focus_left",
+        ],
+    );
+    assert_eq!(ack, "err install token=3 reason=duplicate_chord\n");
+    adapter.send("reload_error 2 duplicate_chord\n");
+    assert_eq!(
+        reload.join().unwrap().unwrap(),
+        "err reload duplicate_chord\n"
+    );
+    let status = sess.status();
+    assert_eq!(status["bindings_generation"], "2");
+    assert_eq!(status["wm_gaps_in"], "7");
+    assert_eq!(status["adapter_config_error"], "duplicate_chord");
+    assert_eq!(
+        sess.ctl("omarchy-configerrors"),
+        "ok\nconfig_error=duplicate_chord\nend\n"
+    );
+    // Malformed outcome lines are ignored and never resolve the transaction.
+    let reload = {
+        let runtime = runtime.clone();
+        thread::spawn(move || pikes::ctl::ctl_request(&runtime, "omarchy-reload"))
+    };
+    assert_eq!(adapter.recv(), "reload 3\n");
+    adapter.send("reload_error 3 Bad Reason\n");
+    adapter.send("reload_ok 3 extra\n");
+    sess.wait_status(
+        |s| s.get("adapter_reload_malformed").map(String::as_str) == Some("2"),
+        T,
+        "malformed reload outcomes counted",
+    );
+    adapter.send("reload_error 3 lua_error\n");
+    assert_eq!(reload.join().unwrap().unwrap(), "err reload lua_error\n");
+    assert_eq!(sess.status()["adapter_config_error"], "lua_error");
+    // A clean accepted reload clears configerrors again. Stale outcomes from
+    // unknown tokens are ignored without retiring current state.
+    let reload = {
+        let runtime = runtime.clone();
+        thread::spawn(move || pikes::ctl::ctl_request(&runtime, "omarchy-reload"))
+    };
+    assert_eq!(adapter.recv(), "reload 4\n");
+    let ack = install_records(
+        &mut adapter,
+        4,
+        &["cfg general.gaps_in 9", "rec 64 105 native focus_left"],
+    );
+    assert!(ack.starts_with("ok install token=4 gen=3"), "{ack}");
+    adapter.send("reload_ok 4\n");
+    assert_eq!(reload.join().unwrap().unwrap(), "ok\n");
+    adapter.send("reload_ok 99\n");
+    let status = sess.wait_status(
+        |s| s.get("adapter_reload_stale").map(String::as_str) == Some("1"),
+        T,
+        "stale reload outcome ignored",
+    );
+    assert_eq!(status["bindings_generation"], "3");
+    assert_eq!(status["adapter_config_error"], "-");
+    // Stalled adapter: bounded deadline resolves with reload_timeout; the
+    // late outcome cannot commit and only clears the cancellation fence.
+    let reload = {
+        let runtime = runtime.clone();
+        thread::spawn(move || pikes::ctl::ctl_request(&runtime, "omarchy-reload"))
+    };
+    assert_eq!(adapter.recv(), "reload 5\n");
+    let started = Instant::now();
+    assert_eq!(
+        reload.join().unwrap().unwrap(),
+        "err reload reload_timeout\n"
+    );
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed >= Duration::from_secs(3) && elapsed < Duration::from_secs(6),
+        "reload deadline not bounded: {elapsed:?}"
+    );
+    let status = sess.status();
+    assert_eq!(status["bindings_generation"], "3");
+    assert_eq!(status["adapter_reload_cancelled"], "1");
+    assert_eq!(status["adapter_config_error"], "reload_timeout");
+    assert_eq!(
+        sess.ctl("omarchy-configerrors"),
+        "ok\nconfig_error=reload_timeout\nend\n"
+    );
+    adapter.send("reload_error 5 lua_timeout\n");
+    let status = sess.wait_status(
+        |s| s.get("adapter_reload_cancelled").map(String::as_str) == Some("0"),
+        T,
+        "late outcome clears cancellation fence",
+    );
+    assert_eq!(status["adapter_config_error"], "lua_timeout");
+    // Locked reload is rejected before any adapter request is sent; lock state
+    // and last-known-good bindings remain untouched.
+    let mut lock = LockFixtureClient::connect(&sess.lock_socket_path, true).expect("lock");
+    lock.lock_and_commit([0x12, 0x34, 0x56, 0xFF], 320, 240, T)
+        .expect("lock commit");
+    lock.wait_locked(T).expect("locked");
+    let before = sess.status();
+    assert_eq!(sess.ctl("omarchy-reload").trim_end(), "err reload locked");
+    assert_eq!(
+        sess.ctl("omarchy-configerrors"),
+        "ok\nconfig_error=locked\nend\n"
+    );
+    let locked = sess.status();
+    assert_eq!(locked["bindings_generation"], before["bindings_generation"]);
+    assert_eq!(locked["bindings_records"], before["bindings_records"]);
+    assert_eq!(locked["locked"], "1");
+    assert_eq!(locked["adapter_reload_pending"], "0");
+    lock.unlock_and_destroy().expect("unlock");
+    sess.wait_status(
+        |s| s.get("lock_phase").map(String::as_str) == Some("unlocked"),
+        T,
+        "unlocked after reload rejection",
+    );
+    // Worker recovery cancels a pending reload; a late install from that
+    // cancelled transaction is rejected and cannot mutate bindings.
+    let reload = {
+        let runtime = runtime.clone();
+        thread::spawn(move || pikes::ctl::ctl_request(&runtime, "omarchy-reload"))
+    };
+    assert_eq!(adapter.recv(), "reload 6\n");
+    let pre_epoch: u64 = sess.status()["epoch"].parse().expect("epoch");
+    sess.kill_worker(Signal::KILL);
+    assert_eq!(
+        reload.join().unwrap().unwrap(),
+        "err reload worker_recovering\n"
+    );
+    let cancelled = sess.wait_status(
+        |s| s.get("adapter_reload_cancelled").map(String::as_str) == Some("1"),
+        T,
+        "worker recovery cancels reload",
+    );
+    assert_eq!(cancelled["adapter_config_error"], "worker_recovering");
+    adapter.send("install 5 1\nrec 64 106 native focus_right\nend 5\n");
+    assert_eq!(
+        adapter.recv(),
+        "err install token=5 reason=reload_cancelled\n"
+    );
+    adapter.send("reload_error 6 reload_cancelled\n");
+    let status = sess.wait_status(
+        |s| {
+            s.get("adapter_reload_cancelled").map(String::as_str) == Some("0")
+                && s.get("adapter_config_error").map(String::as_str) == Some("worker_recovering")
+                && s.get("epoch")
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .is_some_and(|v| v > pre_epoch)
+        },
+        T,
+        "worker recovered after cancelled reload",
+    );
+    assert_eq!(status["bindings_generation"], "3");
+    assert_eq!(status["bindings_records"], "1");
+    // Adapter disconnect cancels a pending reload with a bounded error.
+    let reload = {
+        let runtime = runtime.clone();
+        thread::spawn(move || pikes::ctl::ctl_request(&runtime, "omarchy-reload"))
+    };
+    assert_eq!(adapter.recv(), "reload 7\n");
+    adapter
+        .stream
+        .shutdown(Shutdown::Both)
+        .expect("adapter shutdown");
+    assert_eq!(
+        reload.join().unwrap().unwrap(),
+        "err reload adapter_disconnected\n"
+    );
+    let status = sess.wait_status(
+        |s| s.get("adapter_connected").map(String::as_str) == Some("0"),
+        T,
+        "adapter disconnected status",
+    );
+    assert_eq!(status["adapter_reload_pending"], "0");
+    assert_eq!(status["bindings_generation"], "3");
+    assert_eq!(status["adapter_config_error"], "adapter_disconnected");
     sess.quit();
 }
 

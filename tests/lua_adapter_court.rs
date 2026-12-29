@@ -14,8 +14,9 @@ mod common;
 
 use std::collections::BTreeMap;
 use std::fs::{self, DirBuilder, File};
-use std::io::Write;
-use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::io::{Read, Write};
+use std::os::unix::fs::{symlink, DirBuilderExt, PermissionsExt};
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::thread;
@@ -3083,5 +3084,674 @@ hl.on("window.destroy", function() error("d200-secret-boom") end)
     write_artifact("d200-summary", &summary);
     copy_artifact("d200-adapter.log", &adapter_log);
     adapter.kill();
+    kill_fixture_leftovers(&base);
+}
+
+const HYPR_SIG: &str = "pikes-lua-reload";
+const HYPR_STATUS_JSON: &str = "{\"configProvider\":\"lua\"}";
+
+fn try_hypr_request(path: &Path, request: &str) -> Result<String, String> {
+    let mut stream = UnixStream::connect(path).map_err(|e| e.to_string())?;
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .map_err(|e| e.to_string())?;
+    stream
+        .set_write_timeout(Some(Duration::from_secs(5)))
+        .map_err(|e| e.to_string())?;
+    stream
+        .write_all(request.as_bytes())
+        .map_err(|e| e.to_string())?;
+    stream.flush().map_err(|e| e.to_string())?;
+    let mut out = Vec::new();
+    stream.read_to_end(&mut out).map_err(|e| e.to_string())?;
+    String::from_utf8(out).map_err(|e| e.to_string())
+}
+
+struct HyprProc {
+    child: Child,
+    request_socket: PathBuf,
+}
+
+impl HyprProc {
+    fn spawn(sess: &SessionProc, signature: &str) -> Self {
+        let log = sess.runtime_dir.join(format!("hypr-{signature}.log"));
+        let err = log.with_extension("stderr");
+        let err_file = File::create(&err).expect("create hypr stderr");
+        let child = Command::new(env!("CARGO_BIN_EXE_pikes-compat-hypr"))
+            .env("XDG_RUNTIME_DIR", &sess.runtime_dir)
+            .arg("--runtime-dir")
+            .arg(&sess.runtime_dir)
+            .arg("--signature")
+            .arg(signature)
+            .arg("--interval-ms")
+            .arg("20")
+            .arg("--log")
+            .arg(&log)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::from(err_file))
+            .spawn()
+            .expect("spawn pikes-compat-hypr");
+        let request_socket = sess
+            .runtime_dir
+            .join("hypr")
+            .join(signature)
+            .join(".socket.sock");
+        let deadline = Instant::now() + T;
+        while try_hypr_request(&request_socket, "j/status").as_deref() != Ok(HYPR_STATUS_JSON) {
+            assert!(
+                Instant::now() < deadline,
+                "timeout waiting for hypr adapter socket {}",
+                request_socket.display()
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+        Self {
+            child,
+            request_socket,
+        }
+    }
+
+    fn alive(&mut self) -> bool {
+        matches!(self.child.try_wait(), Ok(None))
+    }
+}
+
+impl Drop for HyprProc {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn hyprctl_command(sess: &SessionProc, fx: &Fixture, args: &[&str]) -> Command {
+    let link = fx.bin_dir.join("hyprctl");
+    if !link.exists() {
+        symlink(env!("CARGO_BIN_EXE_pikes-compat-hypr"), &link).expect("symlink hyprctl shim");
+    }
+    let mut cmd = Command::new(&link);
+    cmd.args(args);
+    apply_adapter_env(&mut cmd, sess, fx);
+    cmd.env("HYPRLAND_INSTANCE_SIGNATURE", HYPR_SIG);
+    cmd
+}
+
+fn run_hyprctl(sess: &SessionProc, fx: &Fixture, args: &[&str]) -> (bool, String, String) {
+    let out = hyprctl_command(sess, fx, args)
+        .stdin(Stdio::null())
+        .output()
+        .expect("run hyprctl shim");
+    (
+        out.status.success(),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+#[ignore = "run via ./lab/run lua-adapter-court (requires pinned lua 5.5.1, foot, lua/hypr adapters and lock fixture)"]
+#[test]
+fn external_real_lua_hyprctl_reload_transaction_configerrors_and_isolation() {
+    let court_start = Instant::now();
+    let sess = SessionProc::launch_wm(1000, 3000, None);
+    sess.wait_epoch_running(1, T);
+    let base = sess.runtime_dir.join("lua-d203");
+    fs::create_dir_all(&base).expect("create D203 base dir");
+    let fx = setup_fixture(&sess);
+    let adapter_log = base.join("adapter.log");
+    let mut adapter = AdapterProc::spawn(&sess, &fx, &adapter_log, 3000, "trusted");
+    wait_adapter_ready(&sess, &mut adapter, (1, 230, 84, 95, 51), "pinned D203");
+    let mut hypr = HyprProc::spawn(&sess, HYPR_SIG);
+    assert!(hypr.alive(), "hypr adapter alive");
+    assert!(
+        try_hypr_request(&hypr.request_socket, "j/status").unwrap_or_default() == HYPR_STATUS_JSON
+    );
+
+    // Clean initial install has empty truthful configerrors.
+    let (ok, out, err) = run_hyprctl(&sess, &fx, &["configerrors"]);
+    assert!(
+        ok && out.is_empty() && err.is_empty(),
+        "D203 clean configerrors: ok={ok} out={out:?} err={err:?}"
+    );
+    // Wrong instance fails closed before contacting the authority.
+    let (ok, out, err) = run_hyprctl(&sess, &fx, &["--instance", "other", "reload"]);
+    assert!(
+        !ok && out.is_empty() && err.contains("instance_mismatch") && err.len() <= 300,
+        "D203 wrong instance: ok={ok} out={out:?} err={err:?}"
+    );
+    // Malformed reload invocations are bounded and fail closed.
+    for args in [
+        vec!["reload", "extra"],
+        vec!["-j", "reload"],
+        vec!["configerrors", "extra"],
+        vec!["-j", "configerrors"],
+    ] {
+        let (ok, out, err) = run_hyprctl(&sess, &fx, &args);
+        assert!(
+            !ok && out.is_empty() && !err.is_empty() && err.len() <= 300,
+            "D203 malformed {args:?}: ok={ok} out={out:?} err={err:?}"
+        );
+    }
+
+    let config_backup = fs::read(&fx.config).expect("read pinned config copy");
+    let valid = format!(
+        "hl.config({{ general = {{ gaps_in = 5, gaps_out = 10, border_size = 0 }} }})\n\
+         hl.on(\"config.reloaded\", function()\n\
+           hl.timer(function() end, {{ timeout = 30000, type = \"oneshot\" }})\n\
+         end)\n\
+         hl.on(\"window.open\", function(window)\n\
+           if window then hl.dispatch(hl.dsp.window.tag({{ tag = \"+old-cb\", window = window }})) end\n\
+         end)\n\
+         hl.bind(\"SUPER + RETURN\", hl.dsp.exec_cmd(\"echo HYPR_RELOAD_CMD >> {}\"))\n\
+         hl.bind(\"SUPER + LEFT\", hl.dsp.focus({{ direction = \"l\" }}))\n\
+         hl.bind(\"SUPER + RIGHT\", hl.dsp.focus({{ direction = \"r\" }}))\n\
+         hl.window_rule({{ match = {{ class = \"foot\" }}, float = true, move = {{ 40, 50 }}, size = {{ 200, 120 }}, border_size = 0, tag = \"+reload-rule\" }})\n",
+        sh_quote(&fx.proof)
+    );
+    let reloaded_before = log_count(&adapter_log, "status=ok event=config.reloaded");
+    fs::write(&fx.config, &valid).expect("write valid D203 reload config");
+    let (ok, out, err) = run_hyprctl(&sess, &fx, &["--instance", "0", "reload"]);
+    assert!(
+        ok && out == "ok\n" && err.is_empty(),
+        "D203 hyprctl reload valid: ok={ok} out={out:?} err={err:?}"
+    );
+    wait_log_contains(
+        &adapter_log,
+        "event install_ok reload=1 gen=2 records=3 native=2 aliases=1 skipped=0 duplicate_shadows=0 globals=0",
+        "D203 valid Lua reload install",
+    );
+    wait_status(
+        &sess,
+        |s| {
+            s.get("bindings_generation") == Some(&"2".to_string())
+                && s.get("bindings_records") == Some(&"3".to_string())
+                && s.get("adapter_rules") == Some(&"1".to_string())
+                && s.get("adapter_reloads_ok") == Some(&"1".to_string())
+                && s.get("adapter_config_error") == Some(&"-".to_string())
+        },
+        "D203 valid reload status",
+    );
+    wait_until(
+        || log_count(&adapter_log, "status=ok event=config.reloaded") == reloaded_before + 1,
+        STEP_BOUND,
+        "D203 config.reloaded once",
+    )
+    .unwrap_or_else(|e| panic!("{e}; log={}", adapter.log_text()));
+    thread::sleep(Duration::from_millis(80));
+    assert_eq!(
+        log_count(&adapter_log, "status=ok event=config.reloaded"),
+        reloaded_before + 1,
+        "config.reloaded must fire exactly once on accepted reload"
+    );
+    let (ok, out, err) = run_hyprctl(&sess, &fx, &["configerrors"]);
+    assert!(
+        ok && out.is_empty() && err.is_empty(),
+        "D203 clean configerrors after valid reload: ok={ok} out={out:?} err={err:?}"
+    );
+
+    // New bind and window rule take effect on a real foot window/input.
+    let mut foot = spawn_foot_fixture(&sess, &fx);
+    wait_proof_count(&fx.proof, "READY", 1, "D203 first foot ready");
+    let (_, head) = wait_wm(
+        &sess,
+        |l| {
+            l.len() == 1
+                && l[0].visible
+                && l[0].x == 40
+                && l[0].y == 50
+                && l[0].tile_w == 200
+                && l[0].tile_h == 120
+                && l[0].configured_w == 200
+                && l[0].configured_h == 120
+        },
+        "D203 foot rule geometry 40,50 200x120",
+    );
+    let foot_key = head[0].key();
+    wait_status(
+        &sess,
+        |s| s.get("wm_focus") == Some(&foot_key),
+        "D203 foot focused",
+    );
+    let state = sess.ctl("omarchy-state");
+    let wins = state_windows(&state);
+    assert_eq!(wins.len(), 1, "D203 single foot window: {state}");
+    let foot_id = *wins.keys().next().expect("foot window id");
+    let win = wins[&foot_id].clone();
+    assert!(win.floating, "D203 rule makes foot floating: {state}");
+    assert!(
+        win.tags.iter().any(|tag| tag.starts_with("reload-rule")),
+        "D203 rule tag applied: {state}"
+    );
+    type_line(&sess, &[KEY_A, KEY_B, KEY_C]);
+    wait_proof_count(
+        &fx.proof,
+        "LINE:abc",
+        1,
+        "D203 real foot input after reload",
+    );
+    let queued_before = sess.status()["adapter_dispatch_queued"].clone();
+    shortcut(&sess, MOD_SUPER, KEY_RETURN);
+    wait_proof_count(
+        &fx.proof,
+        "HYPR_RELOAD_CMD",
+        1,
+        "D203 new bind alias executed",
+    );
+    wait_status(
+        &sess,
+        |s| s.get("adapter_dispatch_queued") != Some(&queued_before),
+        "D203 new bind dispatched",
+    );
+    wait_log_contains(
+        &adapter_log,
+        "status=ok event=window.open",
+        "D203 valid config window.open callback",
+    );
+
+    // Malformed config: bounded nonzero error, last-known-good retained,
+    // configerrors reports bounded reason, old runtime stays alive.
+    fs::write(&fx.config, "hl.bind(\n").expect("write malformed D203 config");
+    let (ok, out, err) = run_hyprctl(&sess, &fx, &["reload"]);
+    assert!(
+        !ok && out.is_empty()
+            && err.starts_with("pikes-compat-hypr: reload rejected: ")
+            && err.contains("lua_error")
+            && err.len() <= 300
+            && err.ends_with('\n'),
+        "D203 malformed reload stderr: ok={ok} out={out:?} err={err:?}"
+    );
+    wait_log_contains(
+        &adapter_log,
+        "event reload_error reason=lua error:",
+        "D203 malformed Lua error",
+    );
+    wait_status(
+        &sess,
+        |s| {
+            s.get("bindings_generation") == Some(&"2".to_string())
+                && s.get("bindings_records") == Some(&"3".to_string())
+                && s.get("adapter_connected") == Some(&"1".to_string())
+                && s.get("adapter_config_error") == Some(&"lua_error".to_string())
+        },
+        "D203 malformed keeps last-known-good",
+    );
+    let (ok, out, err) = run_hyprctl(&sess, &fx, &["configerrors"]);
+    assert!(
+        ok && err.is_empty() && out == "config error: lua_error\n",
+        "D203 malformed configerrors: ok={ok} out={out:?} err={err:?}"
+    );
+    shortcut(&sess, MOD_SUPER, KEY_RETURN);
+    wait_proof_count(
+        &fx.proof,
+        "HYPR_RELOAD_CMD",
+        2,
+        "D203 last-known-good bind after malformed",
+    );
+    let open_before = log_count(&adapter_log, "event=window.open");
+    let mut foot2 = spawn_foot_fixture(&sess, &fx);
+    wait_proof_count(&fx.proof, "READY", 2, "D203 second foot after malformed");
+    wait_until(
+        || log_count(&adapter_log, "event=window.open") > open_before,
+        STEP_BOUND,
+        "D203 old runtime callback after malformed",
+    )
+    .unwrap_or_else(|e| panic!("{e}; log={}", adapter.log_text()));
+    stop_child(&mut foot2);
+    wait_status(
+        &sess,
+        |s| s.get("wm_windows") == Some(&"1".to_string()),
+        "D203 second foot closed",
+    );
+    wait_until(
+        || sess.status().get("wm_focus") == Some(&foot_key),
+        T,
+        "D203 focus restored after malformed foot",
+    )
+    .expect("D203 focus restored after malformed foot");
+
+    // Hostile config: bounded lua_timeout while authority input stays responsive.
+    fs::write(&fx.config, "while true do end\n").expect("write hostile D203 config");
+    let requests_before = log_count(&adapter_log, "event reload_request token=");
+    let hostile_child = hyprctl_command(&sess, &fx, &["reload"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn hostile hyprctl reload");
+    wait_until(
+        || log_count(&adapter_log, "event reload_request token=") > requests_before,
+        T,
+        "D203 hostile reload request started",
+    )
+    .expect("D203 hostile reload request started");
+    let input_started = Instant::now();
+    type_line(&sess, &[KEY_D, KEY_E, KEY_F]);
+    wait_proof_count(
+        &fx.proof,
+        "LINE:def",
+        1,
+        "D203 authority input during hostile reload",
+    );
+    let input_elapsed = input_started.elapsed();
+    assert!(
+        input_elapsed < Duration::from_secs(1),
+        "D203 authority input blocked by reload: {input_elapsed:?}"
+    );
+    let hostile = hostile_child
+        .wait_with_output()
+        .expect("wait hostile reload");
+    let h_ok = hostile.status.success();
+    let h_out = String::from_utf8_lossy(&hostile.stdout).into_owned();
+    let h_err = String::from_utf8_lossy(&hostile.stderr).into_owned();
+    assert!(
+        !h_ok
+            && h_out.is_empty()
+            && h_err.starts_with("pikes-compat-hypr: reload rejected: ")
+            && h_err.contains("lua_timeout")
+            && h_err.len() <= 300
+            && h_err.ends_with('\n'),
+        "D203 hostile reload stderr: ok={h_ok} out={h_out:?} err={h_err:?}"
+    );
+    wait_log_contains(
+        &adapter_log,
+        "event reload_error reason=lua config evaluation timed out",
+        "D203 hostile Lua timeout",
+    );
+    wait_status(
+        &sess,
+        |s| {
+            s.get("bindings_generation") == Some(&"2".to_string())
+                && s.get("bindings_records") == Some(&"3".to_string())
+                && s.get("adapter_connected") == Some(&"1".to_string())
+                && s.get("adapter_config_error") == Some(&"lua_timeout".to_string())
+        },
+        "D203 hostile keeps last-known-good",
+    );
+    let (ok, out, err) = run_hyprctl(&sess, &fx, &["configerrors"]);
+    assert!(
+        ok && err.is_empty() && out == "config error: lua_timeout\n",
+        "D203 hostile configerrors: ok={ok} out={out:?} err={err:?}"
+    );
+    shortcut(&sess, MOD_SUPER, KEY_RETURN);
+    wait_proof_count(
+        &fx.proof,
+        "HYPR_RELOAD_CMD",
+        3,
+        "D203 last-known-good bind after hostile",
+    );
+    let open_before = log_count(&adapter_log, "event=window.open");
+    let mut foot3 = spawn_foot_fixture(&sess, &fx);
+    wait_proof_count(&fx.proof, "READY", 3, "D203 third foot after hostile");
+    wait_until(
+        || log_count(&adapter_log, "event=window.open") > open_before,
+        STEP_BOUND,
+        "D203 old runtime callback after hostile",
+    )
+    .unwrap_or_else(|e| panic!("{e}; log={}", adapter.log_text()));
+    stop_child(&mut foot3);
+    wait_status(
+        &sess,
+        |s| s.get("wm_windows") == Some(&"1".to_string()),
+        "D203 third foot closed",
+    );
+    wait_until(
+        || sess.status().get("wm_focus") == Some(&foot_key),
+        T,
+        "D203 focus restored after hostile foot",
+    )
+    .expect("D203 focus restored after hostile foot");
+
+    // Restore unmodified pinned config: accepted reload, clean configerrors,
+    // old timer/callback replaced and old callback tag never applied to a new
+    // window. Pinned cleanup: records 230, rules 74.
+    let loads_before_restore = log_count(&adapter_log, "event lua_loaded");
+    fs::write(&fx.config, &config_backup).expect("restore pinned config copy");
+    let (ok, out, err) = run_hyprctl(&sess, &fx, &["--instance", HYPR_SIG, "reload"]);
+    assert!(
+        ok && out == "ok\n" && err.is_empty(),
+        "D203 restore reload: ok={ok} out={out:?} err={err:?}"
+    );
+    wait_log_contains(
+        &adapter_log,
+        "event install_ok reload=1 gen=3 records=230 native=84 aliases=95 skipped=22 duplicate_shadows=0 globals=51",
+        "D203 restored pinned install",
+    );
+    wait_status(
+        &sess,
+        |s| {
+            s.get("bindings_generation") == Some(&"3".to_string())
+                && s.get("bindings_records") == Some(&"230".to_string())
+                && s.get("adapter_reloads_ok") == Some(&"2".to_string())
+                && s.get("adapter_config_error") == Some(&"-".to_string())
+        },
+        "D203 restored pinned status",
+    );
+    wait_log_contains(
+        &adapter_log,
+        "event runtime_swap old_timers=1",
+        "D203 restore cancels old timer",
+    );
+    assert_eq!(
+        log_count(&adapter_log, "event lua_loaded"),
+        loads_before_restore + 1,
+        "D203 restore evaluates config once"
+    );
+    let (ok, out, err) = run_hyprctl(&sess, &fx, &["configerrors"]);
+    assert!(
+        ok && out.is_empty() && err.is_empty(),
+        "D203 clean configerrors after restore: ok={ok} out={out:?} err={err:?}"
+    );
+    // Let the restored runtime establish its first state snapshot baseline so a
+    // subsequently opened real foot window produces a genuine window.open.
+    thread::sleep(Duration::from_millis(260));
+    let known: Vec<u64> = state_windows(&sess.ctl("omarchy-state"))
+        .keys()
+        .copied()
+        .collect();
+    let open_before_restore = log_count(&adapter_log, "event=window.open");
+    let mut foot4 = spawn_foot_fixture(&sess, &fx);
+    let foot4_id = wait_new_window(&sess, &known, "D203 fourth foot after restore");
+    wait_proof_count(&fx.proof, "READY", 4, "D203 fourth foot ready");
+    wait_until(
+        || log_count(&adapter_log, "event=window.open") > open_before_restore,
+        STEP_BOUND,
+        "D203 pinned window.open callback after restore",
+    )
+    .unwrap_or_else(|e| panic!("{e}; log={}", adapter.log_text()));
+    thread::sleep(Duration::from_millis(150));
+    assert!(
+        !state_windows(&sess.ctl("omarchy-state"))[&foot4_id]
+            .tags
+            .contains(&"old-cb".to_string()),
+        "D203 old callback tag must not be applied after restore"
+    );
+    stop_child(&mut foot4);
+    wait_status(
+        &sess,
+        |s| s.get("wm_windows") == Some(&"1".to_string()),
+        "D203 fourth foot closed",
+    );
+    wait_until(
+        || sess.status().get("wm_focus") == Some(&foot_key),
+        T,
+        "D203 focus restored after restore foot",
+    )
+    .expect("D203 focus restored after restore foot");
+
+    // Worker SIGKILL recovery preserves adapter/runtime/bindings and input.
+    let loads_before_kill = log_count(&adapter_log, "event lua_loaded");
+    let installs_before_kill = log_count(&adapter_log, "event install_ok");
+    let pre = wait_quiet(&sess, "D203 pre worker kill quiet");
+    let pre_epoch: u64 = pre["epoch"].parse().expect("epoch");
+    sess.kill_worker(Signal::KILL);
+    let recovered = wait_status(
+        &sess,
+        |s| {
+            s.get("phase").is_some_and(|v| v == "running")
+                && s.get("epoch")
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .is_some_and(|v| v > pre_epoch)
+                && s.get("restoring").is_some_and(|v| v == "0")
+                && s.get("in_flight").is_some_and(|v| v == "0")
+                && s.get("adapter_connected") == Some(&"1".to_string())
+                && s.get("bindings_generation") == Some(&"3".to_string())
+                && s.get("bindings_records") == Some(&"230".to_string())
+        },
+        "D203 worker recovery preserves adapter and bindings",
+    );
+    assert_eq!(recovered["wm_windows"], "1");
+    assert!(adapter.alive(), "D203 adapter alive after worker recovery");
+    assert_eq!(
+        log_count(&adapter_log, "event lua_loaded"),
+        loads_before_kill,
+        "worker recovery must not re-evaluate config"
+    );
+    assert_eq!(
+        log_count(&adapter_log, "event install_ok"),
+        installs_before_kill,
+        "worker recovery must not reinstall bindings"
+    );
+    wait_until(
+        || sess.status().get("wm_focus") == Some(&foot_key),
+        T,
+        "D203 focus after worker recovery",
+    )
+    .expect("D203 focus after worker recovery");
+    type_line(&sess, &[KEY_G]);
+    wait_proof_count(&fx.proof, "LINE:g", 1, "D203 input after worker recovery");
+
+    // Reload while locked is rejected bounded, preserves the lock frame and
+    // input isolation, and does not mutate the last-known-good bindings.
+    let mut lock =
+        LockFixtureClient::connect(&sess.lock_socket_path, true).expect("D203 lock connect");
+    lock.lock_and_commit(LOCK_COL, OUTPUT_WIDTH, OUTPUT_HEIGHT, T)
+        .expect("D203 lock commit");
+    lock.wait_locked(T).expect("D203 locked");
+    let locked_pixels = wait_stable_output(&sess, "D203 locked frame");
+    assert!(
+        locked_pixels
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .all(|p| p == &LOCK_COL),
+        "D203 lock frame must be solid lock color"
+    );
+    let proof_before_lock = fs::read_to_string(&fx.proof).unwrap_or_default();
+    let locked_queued = sess.status()["adapter_dispatch_queued"].clone();
+    let (ok, out, err) = run_hyprctl(&sess, &fx, &["reload"]);
+    assert!(
+        !ok && out.is_empty()
+            && err.starts_with("pikes-compat-hypr: reload rejected: ")
+            && err.contains("locked")
+            && err.len() <= 300
+            && err.ends_with('\n'),
+        "D203 locked reload stderr: ok={ok} out={out:?} err={err:?}"
+    );
+    let (ok, out, err) = run_hyprctl(&sess, &fx, &["configerrors"]);
+    assert!(
+        ok && err.is_empty() && out == "config error: locked\n",
+        "D203 locked configerrors: ok={ok} out={out:?} err={err:?}"
+    );
+    let locked_status = sess.status();
+    assert_eq!(locked_status["lock_phase"], "locked");
+    assert_eq!(locked_status["locked"], "1");
+    assert_eq!(locked_status["bindings_generation"], "3");
+    assert_eq!(locked_status["bindings_records"], "230");
+    assert_eq!(locked_status["adapter_reload_pending"], "0");
+    synth_modifiers(&sess, 0);
+    let press = sess.ctl("synthetic-key 30 pressed");
+    let release = sess.ctl("synthetic-key 30 released");
+    assert!(
+        !press.contains("consumed"),
+        "D203 locked key must not fire binding: {press:?}"
+    );
+    assert!(release.starts_with("ok"));
+    lock.wait_key_count(1, T)
+        .expect("D203 lock surface receives keyboard input");
+    thread::sleep(Duration::from_millis(40));
+    assert_eq!(
+        fs::read_to_string(&fx.proof).unwrap_or_default(),
+        proof_before_lock,
+        "D203 locked input must not reach foot"
+    );
+    let after_pixels = wait_stable_output(&sess, "D203 locked frame after reload rejection");
+    assert_eq!(
+        after_pixels, locked_pixels,
+        "D203 lock frame must not change across rejected reload"
+    );
+    assert_eq!(
+        sess.status()["adapter_dispatch_queued"],
+        locked_queued,
+        "D203 locked reload must not dispatch aliases"
+    );
+    lock.unlock_and_destroy().expect("D203 unlock");
+    wait_status(
+        &sess,
+        |s| {
+            s.get("locked") == Some(&"0".to_string())
+                && s.get("lock_phase") == Some(&"unlocked".to_string())
+        },
+        "D203 unlocked",
+    );
+    drop(lock);
+    // Pinned reload after unlock succeeds and clears the locked configerror.
+    let (ok, out, err) = run_hyprctl(&sess, &fx, &["reload"]);
+    assert!(
+        ok && out == "ok\n" && err.is_empty(),
+        "D203 post-unlock reload: ok={ok} out={out:?} err={err:?}"
+    );
+    wait_log_contains(
+        &adapter_log,
+        "event install_ok reload=1 gen=4 records=230 native=84 aliases=95 skipped=22 duplicate_shadows=0 globals=51",
+        "D203 post-unlock pinned install",
+    );
+    wait_status(
+        &sess,
+        |s| {
+            s.get("bindings_generation") == Some(&"4".to_string())
+                && s.get("bindings_records") == Some(&"230".to_string())
+                && s.get("adapter_reloads_ok") == Some(&"3".to_string())
+                && s.get("adapter_config_error") == Some(&"-".to_string())
+        },
+        "D203 post-unlock reload status",
+    );
+    let (ok, out, err) = run_hyprctl(&sess, &fx, &["configerrors"]);
+    assert!(
+        ok && out.is_empty() && err.is_empty(),
+        "D203 clean configerrors after unlock: ok={ok} out={out:?} err={err:?}"
+    );
+    wait_until(
+        || sess.status().get("wm_focus") == Some(&foot_key),
+        T,
+        "D203 focus after unlock",
+    )
+    .expect("D203 focus after unlock");
+    type_line(&sess, &[KEY_G]);
+    wait_proof_count(&fx.proof, "LINE:g", 2, "D203 input after unlock");
+    assert!(adapter.alive(), "D203 adapter alive at end");
+    assert!(hypr.alive(), "D203 hypr adapter alive at end");
+
+    let summary = format!(
+        "court=lua-adapter-d203\n\
+         result=PASS\n\
+         backend=software-headless\n\
+         adapter=pikes-compat-lua+lua-5.5.1 shim=private_path_hyprctl instance=--instance_0,sig,wrong_reject\n\
+         valid_reload=gen2 records=3 native=2 aliases=1 rules=1 config_reloaded_once=yes configerrors_clean=yes\n\
+         foot_rule=40,50,200x120 tag=reload-rule input=LINE:abc new_bind=HYPR_RELOAD_CMD\n\
+         malformed=lua_error exit_nonzero bounded=yes last_known_good=yes old_runtime_alive=yes configerrors=lua_error\n\
+         hostile=lua_timeout exit_nonzero bounded=yes authority_input_ms={} last_known_good=yes old_runtime_alive=yes configerrors=lua_timeout\n\
+         restore=gen3 records=230 rules=74 old_timer_cancelled=yes old_callback_cancelled=yes configerrors_clean=yes\n\
+         worker_sigkill=adapter_connected=yes generation=3 bindings_preserved=yes no_reload_reeval=yes input=ok\n\
+         locked_reload=rejected_locked lock_frame_exact=yes input_isolated=yes bindings_unchanged=yes\n\
+         post_unlock=gen4 records=230 configerrors_clean=yes input=ok\n\
+         duration_ms={}\n",
+        input_elapsed.as_millis(),
+        court_start.elapsed().as_millis()
+    );
+    write_artifact("d203-summary", &summary);
+    copy_artifact("d203-adapter.log", &adapter_log);
+    stop_child(&mut foot);
+    adapter.kill();
+    hypr.child.kill().ok();
+    let _ = hypr.child.wait();
     kill_fixture_leftovers(&base);
 }

@@ -15,6 +15,7 @@ use adapter_ipc::AdapterAction;
 pub(super) enum ControlDispatch {
     Reply(String),
     CapturePending(u64),
+    ReloadPending(u64),
 }
 
 impl SessionState {
@@ -111,6 +112,31 @@ impl SessionState {
                     "err usage: omarchy-state\n".to_string()
                 } else {
                     format!("ok\n{}end\n", self.omarchy_state_text())
+                }
+            }
+            Some("omarchy-reload") => {
+                if parts.next().is_some() {
+                    return ControlDispatch::Reply("err usage: omarchy-reload\n".to_string());
+                }
+                if self.core.lock_active() || self.lock_phase != SessionLockPhase::Unlocked {
+                    self.adapter.note_reload_rejected("locked");
+                    return ControlDispatch::Reply("err reload locked\n".to_string());
+                }
+                match self.adapter.begin_reload(std::time::Instant::now()) {
+                    Ok(token) => return ControlDispatch::ReloadPending(token),
+                    Err(reason) => {
+                        return ControlDispatch::Reply(format!("err reload {reason}\n"));
+                    }
+                }
+            }
+            Some("omarchy-configerrors") => {
+                if parts.next().is_some() {
+                    "err usage: omarchy-configerrors\n".to_string()
+                } else {
+                    format!(
+                        "ok\nconfig_error={}\nend\n",
+                        self.adapter.config_error().unwrap_or("-")
+                    )
                 }
             }
             Some("omarchy-workspace") => {

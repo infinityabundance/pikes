@@ -42,10 +42,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use protocol::{
     decode_callback_target, encode_install_with_rules, encode_policy_result, parse_hello_response,
-    parse_install_error, parse_install_response, parse_policy_request, parse_runtime_action,
-    parse_runtime_timer, parse_shim_output, translate, AckOutcome, AliasBook, DispatchLookup,
-    InstallResponse, RuntimeAction, ShimTimer, Translation, HELLO_LINE, MAX_CONFIG_BYTES,
-    MAX_SHIM_OUTPUT_BYTES, MAX_TIMERS,
+    parse_install_error, parse_install_response, parse_policy_request, parse_reload_request,
+    parse_runtime_action, parse_runtime_timer, parse_shim_output, translate, AckOutcome, AliasBook,
+    DispatchLookup, InstallResponse, RuntimeAction, ShimTimer, Translation, HELLO_LINE,
+    MAX_CONFIG_BYTES, MAX_SHIM_OUTPUT_BYTES, MAX_TIMERS,
 };
 
 const HL_SHIM: &str = include_str!("../compat_adapter/hl_shim.lua");
@@ -208,6 +208,37 @@ fn runtime_reason(raw: &str) -> String {
     } else {
         label
     }
+}
+
+/// Map an internal reload failure string to a closed, bounded wire token. No
+/// raw config content, path or Lua error text crosses the authority boundary.
+fn wire_reload_reason(error: &str) -> String {
+    for (needle, code) in [
+        ("config file too large", "config_too_large"),
+        ("timed out", "lua_timeout"),
+        ("lua error", "lua_error"),
+        ("config metadata", "config_unavailable"),
+        ("not a regular file", "config_unavailable"),
+        ("shim output overflow", "shim_overflow"),
+        ("read shim result", "shim_error"),
+        ("shim", "shim_error"),
+        ("adapter socket", "adapter_error"),
+        ("inconsistent install", "inconsistent_ack"),
+        ("install response timeout", "install_timeout"),
+    ] {
+        if error.contains(needle) {
+            return code.to_string();
+        }
+    }
+    if !error.is_empty()
+        && error.len() <= 32
+        && error
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+    {
+        return error.to_string();
+    }
+    "reload_failed".to_string()
 }
 
 struct Logger {
@@ -1862,6 +1893,17 @@ impl Adapter {
                         self.handle_policy_line(&line);
                         continue;
                     }
+                    if let Some(rel) = parse_reload_request(&line) {
+                        self.logger.log(&format!("event reload_busy token={rel}"));
+                        let _ = self
+                            .sock
+                            .write_all(format!("reload_error {rel} busy\n").as_bytes());
+                        continue;
+                    }
+                    if line == "reload" || line.starts_with("reload ") {
+                        self.logger.log("event reload_request_invalid");
+                        continue;
+                    }
                     if line.starts_with("ok install ") || line.starts_with("err install ") {
                         match self.apply_install_reply(&line, token, false) {
                             ReplyDisposition::Committed(response) => {
@@ -1913,12 +1955,48 @@ impl Adapter {
     }
 
     fn reload(&mut self) {
+        self.reload_tx(None);
+    }
+
+    /// Run one atomic reload candidate; an authority-initiated reload reports
+    /// exactly one bounded outcome line after commit/rejection/timeout so the
+    /// authority can resolve its pending transaction without blocking.
+    fn reload_tx(&mut self, authority: Option<u64>) {
+        if let Some(token) = authority {
+            self.logger
+                .log(&format!("event reload_request token={token}"));
+        }
         let result = self
             .prepare_install()
             .and_then(|(token, prepared)| self.install_and_swap(token, prepared, true));
-        if let Err(e) = result {
-            self.logger
-                .log(&format!("event reload_error reason={}", log_escape(&e)));
+        match result {
+            Ok(()) => {
+                if let Some(token) = authority {
+                    self.report_reload(token, None);
+                }
+            }
+            Err(e) => {
+                self.logger
+                    .log(&format!("event reload_error reason={}", log_escape(&e)));
+                if let Some(token) = authority {
+                    self.report_reload(token, Some(wire_reload_reason(&e)));
+                }
+            }
+        }
+    }
+
+    fn report_reload(&mut self, token: u64, error: Option<String>) {
+        let line = match &error {
+            Some(reason) => format!("reload_error {token} {reason}\n"),
+            None => format!("reload_ok {token}\n"),
+        };
+        if let Err(e) = self.sock.write_all(line.as_bytes()) {
+            self.logger.log(&format!(
+                "event reload_report_failed reason={}",
+                log_escape(&e)
+            ));
+        } else if error.is_none() {
+            self.logger.log(&format!("event reload_ok token={token}"));
         }
     }
 
@@ -1998,6 +2076,10 @@ impl Adapter {
                         self.handle_dispatch_line(&line);
                     } else if line.starts_with("policy?") {
                         self.handle_policy_line(&line);
+                    } else if let Some(token) = parse_reload_request(&line) {
+                        self.reload_tx(Some(token));
+                    } else if line == "reload" || line.starts_with("reload ") {
+                        self.logger.log("event reload_request_invalid");
                     } else if line.starts_with("ok install ") || line.starts_with("err install ") {
                         let _ = self.apply_install_reply(&line, 0, true);
                     } else if !line.is_empty() {

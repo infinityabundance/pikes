@@ -12622,3 +12622,86 @@ accelerated paths.
   effects are claimed; no Hyprland plugin ABI, client layer pid tracking,
   multi-instance scope, physical GPU/DRM/seat/login or differential/full
   certification is claimed.
+
+## 104. Bounded `hyprctl reload` transaction and truthful `configerrors` (D203)
+
+- **Pinned consumers and scope.** Pinned `bin/omarchy-restart-hyprctl:20-28,
+  45` runs `hyprctl "${instance[@]}" reload >/dev/null 2>&1 || true`
+  (`--instance 0` only outside a session); `bin/omarchy-bar:286-299` and
+  `bin/omarchy-dock:131-148,164,171` (`OMARCHY_RELOAD_SKIP_REPLACED=1`) call
+  it from `sync_glass`, invoked at startup by
+  `shell/plugins/bar/Bar.qml:857-867` and
+  `shell/plugins/dock/Dock.qml:32,404`. `bin/omarchy-hyprland-reload-guard`
+  keeps using `eval` for pause/resume (outside the closed subset; side
+  effects remain SKIP); `default/input-methods/typing_setup.py:198,202`
+  (Python, never run) and `default/agents/skills/omarchy/hyprland.md:24-25` /
+  `SKILL.md:213` expect plain `hyprctl reload` followed by `hyprctl
+  configerrors`; no pinned `-j configerrors` consumer exists. No new crate,
+  daemon, protocol version (v4) or diagnose schema field (`field_count=76`).
+- **Shim and adapter surface.** The external `pikes-compat-hypr` adapter
+  accepts only exact socket requests `reload` and `configerrors`; the
+  `hyprctl` shim accepts exact `reload` and `configerrors` commands (no
+  extra args, no `-j`, `reload` may carry one D202 `--instance` resolved and
+  matched against the live instance; mismatch/malformed/extra rejected
+  bounded nonzero with empty stdout). It forwards through existing ctl:
+  `omarchy-reload` with 5 s ctl / 6 s shim timeout and
+  `omarchy-configerrors` with 2 s timeout. `reload` prints `ok\n` on an
+  accepted atomic install or bounded `pikes-compat-hypr: reload rejected:
+  <reason>\n` on rejects/timeouts/unavailable/disconnected/busy/locked;
+  `configerrors` prints empty stdout exit 0 when clean or one bounded
+  `config error: <code>\n` line when the last reload/install failed, with
+  no raw config contents, paths or secrets.
+- **Authority reload transaction.** `session/control.rs` `omarchy-reload`
+  rejects extra args (`err usage`), rejects while locked or lock phase is
+  not Unlocked without changing lock state/isolation (`err reload locked`,
+  truthful `config_error=locked`), else calls `adapter.begin_reload(now)`:
+  requires connected adapter with installed bindings
+  (`adapter_disconnected`/`adapter_unavailable`/`adapter_busy`), allows at
+  most one in flight (duplicates `err reload busy`), sends exactly one
+  bounded `reload <token>` line (strict positive token parser) and records
+  a 4000 ms deadline (`RELOAD_DEADLINE_MS`), with the waiting control
+  connection bounded at 5000 ms and skipped reads while pending; the async
+  bridge never blocks input, presentation, lock or other control handling.
+  Worker failure cancels with `worker_recovering`, adapter disconnect fails
+  pending with `adapter_disconnected`, and a pending install after
+  cancel/replace is rejected `reload_cancelled`; stale/malformed/late
+  outcomes are rejected/counted, at most 4 bounded outcomes are retained,
+  and pending/requested/ok/rejected/stale/malformed/config_error counters
+  appear in status. `omarchy-configerrors` rejects extra args and returns
+  `ok\nconfig_error=<closed code|->\nend\n` from the last outcome/install
+  commit (accepted install clears it).
+- **External Lua adapter transaction.** `pikes-compat-lua` accepts a
+  strict `reload <token>` line, logs `reload_request token=...`, runs the
+  existing bounded `prepare_install` candidate build/validation and atomic
+  `install_and_swap` timeout/error path, and replies exactly one
+  `reload_ok <token>` or `reload_error <token> <reason>` with closed reason
+  set `config_too_large`, `lua_timeout`, `lua_error`, `config_unavailable`,
+  `shim_overflow`, `shim_error`, `adapter_error`, `inconsistent_ack`,
+  `install_timeout`, `reload_failed` (second pending request `busy`;
+  malformed line logged `reload_request_invalid`). Accepted installs
+  atomically swap the candidate runtime/config, increment bindings
+  generation, update installed counts, cancel old timers/callbacks and
+  fire `config.reloaded` once; rejected/timed-out/malformed/hostile
+  candidates keep the old runtime and last-known-good bindings with no
+  partial install. Existing external stdin `reload`/`status`/`quit` control
+  and last-known-good semantics are preserved.
+- **Lock, recovery and non-claims.** Reload is a session-level config
+  transaction: lock state, lock surface/key routing and input isolation are
+  preserved and reload while locked is refused; worker SIGKILL recovery
+  preserves the adapter connection/runtime/bindings and cancels only an
+  in-flight reload; adapter disconnect/replacement cancels safely and never
+  retires current state from stale outcomes. Reload does not execute
+  arbitrary Lua/commands/eval in the authority, does not run destructive
+  reload-guard eval/state side effects or the Python helper, and claims no
+  general `hyprctl`/multi-instance/physical/differential/full compatibility.
+  Real evidence is in `working-day-court-1798585952`/`-1798585991`
+  (`hyprctl_reload` PASS, 28/12/6/0 across 46 with real pinned shim,
+  startup `omarchy-restart-hyprctl` reloads, last-known-good/configerrors/
+  instance/isolation checks), `lua-adapter-court-1798585357` PASS 3/0
+  (real Lua 5.5.1 + real pinned config + real foot rule/tag/input, malformed
+  `lua_error`, hostile `lua_timeout` with 2 ms authority input, old timer/
+  callback cancellation on swap, worker recovery, locked rejection,
+  post-unlock reload), `compat_lua_adapter` 47/0, `hypr_ipc_adapter` 11/0,
+  `omarchy-court-1798586019` 9/0, full `test-1798586121` 669/0/52,
+  `budget-1798586206` PASS and `footprint-1798586242`
+  `budget_verdict=yes`, all `oom_kill=0`, `memory.max=17179869184`.
