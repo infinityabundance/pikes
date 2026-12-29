@@ -976,3 +976,14 @@ values must be `verified:<outcome>[:<mechanism>]` in the differential gate.
   post-optimization five runs 2854.02–3163.56 (~+42%) with control throughput
   ~25.6–29.1k vs ~15.7–16.8k req/s; thresholds unchanged and earlier transient
   failure recorded. Remaining observable and behavioural gaps stay open.
+- **D174 follow-up — xdg-shell configure responses and pre-map modes:**
+  xdg-shell requires a configure response for maximize/unmaximize and
+  fullscreen/unfullscreen requests even when state is unchanged or maximize is
+  ignored in fullscreen; pinned Hyprland 0.57.2 ignores pre-map maximize and
+  deduplicates same-state application. Pikes now answers every state request
+  with a configure of authoritative state, retains one bounded pre-map mode
+  applied on first map, and keeps locked requests from mutating state. Fresh
+  `test-1798527326` 587/0/46; `lua-adapter-court-1798527521` PASS;
+  `omarchy-court-1798527531` 7/0 PASS; `native-commands-court-1798527511` PASS;
+  `budget-1798527446` PASS; `footprint-1798527505` `budget_verdict=yes`.
+  Remaining observable and behavioural gaps stay open.

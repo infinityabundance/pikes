@@ -2010,3 +2010,61 @@ fn session_lock_recovering_worker_rejects_adapter_config_reload_until_unlock() {
     );
     sess.quit();
 }
+
+#[test]
+fn session_lock_rejects_client_state_requests_and_keeps_configure_ack() {
+    let mut sess = SessionProc::launch_wm(1000, 3000, None);
+    sess.wait_epoch_running(1, T);
+    let mut a = WmFixtureClient::connect(&sess.socket_path, false).expect("connect a");
+    let mut b = WmFixtureClient::connect(&sess.socket_path, false).expect("connect b");
+    a.commit_solid(WIN_A, 320, 240, T).expect("a map");
+    b.commit_solid(WIN_B, 320, 240, T).expect("b map");
+    sess.wait_status(
+        |s| {
+            parse_wm_layout(s)
+                .is_ok_and(|l| l.len() == 2 && l.iter().all(|e| e.visible && e.tile_w == 160))
+        },
+        T,
+        "two tiled windows before lock",
+    );
+
+    let mut lock = LockFixtureClient::connect(&sess.lock_socket_path, false).expect("lock client");
+    let _ = lock
+        .lock_and_commit(LOCK_COL, 320, 240, T)
+        .expect("lock and commit");
+    lock.wait_locked(T).expect("locked");
+
+    // A state request while locked is acknowledged with the current tiled
+    // configured state but must not mutate retained WM state.
+    let before = a.toplevel_configures().len();
+    a.set_maximized_request();
+    a.wait_toplevel_configure_count(before + 1, T)
+        .expect("locked state request configure ack");
+    let last = a.toplevel_configures().last().expect("configure record");
+    assert_eq!((last.width, last.height), (160, 240));
+    assert_eq!(last.states, vec![5, 6, 7, 8]);
+    sess.wait_status(
+        |s| {
+            s.get("lock_phase").is_some_and(|v| v == "locked")
+                && parse_wm_layout(s)
+                    .is_ok_and(|l| l.len() == 2 && l.iter().all(|e| e.visible && e.tile_w == 160))
+        },
+        T,
+        "locked layout unchanged",
+    );
+
+    lock.unlock_and_destroy().expect("unlock");
+    wait_lock_phase(&sess, "unlocked", "unlocked phase");
+    sess.wait_status(
+        |s| {
+            s.get("locked").is_some_and(|v| v == "0")
+                && parse_wm_layout(s)
+                    .is_ok_and(|l| l.len() == 2 && l.iter().all(|e| e.visible && e.tile_w == 160))
+        },
+        T,
+        "unlocked layout preserves rejected state",
+    );
+    assert_eq!(a.toplevel_configures().len(), before + 1);
+    assert!(b.toplevel_configures().len() >= 2);
+    sess.quit();
+}

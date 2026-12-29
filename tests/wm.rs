@@ -4595,6 +4595,82 @@ fn wm_xdg_tiled_states_follow_tiling_float_fullscreen_and_client_version() {
 }
 
 #[test]
+fn wm_xdg_state_requests_always_configure_and_pre_map_modes_apply() {
+    let mut sess = SessionProc::launch_wm(1000, 3000, None);
+    sess.wait_epoch_running(1, T);
+    let mut a = WmFixtureClient::connect(&sess.socket_path, false).expect("connect a");
+    assert_eq!(a.toplevel_configures().len(), 1);
+
+    // xdg-shell: set_maximized before the first mapped buffer is acknowledged
+    // by a configure and applies to the first map.
+    a.set_maximized_request();
+    a.wait_toplevel_configure_states(0, 0, &[1], T)
+        .expect("pre-map maximize configure");
+    a.commit_solid(COL_A, 320, 240, T).expect("map maximized");
+    wait_layout(
+        &sess,
+        |l| l.len() == 1 && l[0].visible && l[0].focused && l[0].tile_w == 320,
+        "pre-map maximize mapped",
+    );
+    a.wait_toplevel_configure_states(320, 240, &[1, 4], T)
+        .expect("mapped maximize configure");
+
+    // Repeated and same-state requests still receive a configure with the
+    // current configured state (including policy-rejected requests).
+    let cases: &[(&str, &[u32])] = &[
+        ("maximize repeat", &[1, 4]),
+        ("unmaximize", &[5, 6, 7, 8, 4]),
+        ("unmaximize repeat", &[5, 6, 7, 8, 4]),
+        ("fullscreen", &[2, 4]),
+        ("fullscreen repeat", &[2, 4]),
+        ("maximize while fullscreen", &[2, 4]),
+        ("unmaximize while fullscreen", &[2, 4]),
+        ("unfullscreen", &[5, 6, 7, 8, 4]),
+        ("unfullscreen repeat", &[5, 6, 7, 8, 4]),
+        ("maximize", &[1, 4]),
+        ("unfullscreen while maximized", &[1, 4]),
+        ("unmaximize after fullscreen request", &[5, 6, 7, 8, 4]),
+    ];
+    for (label, states) in cases {
+        let before = a.toplevel_configures().len();
+        match *label {
+            "maximize repeat" | "maximize" | "maximize while fullscreen" => {
+                a.set_maximized_request()
+            }
+            "unmaximize"
+            | "unmaximize repeat"
+            | "unmaximize while fullscreen"
+            | "unmaximize after fullscreen request" => a.unset_maximized_request(),
+            "fullscreen" | "fullscreen repeat" => a.set_fullscreen_request(),
+            "unfullscreen" | "unfullscreen repeat" | "unfullscreen while maximized" => {
+                a.unset_fullscreen_request()
+            }
+            other => panic!("unknown case {other}"),
+        }
+        a.wait_toplevel_configure_count(before + 1, T)
+            .unwrap_or_else(|e| panic!("{label}: {e}"));
+        let last = a.toplevel_configures().last().expect("configure record");
+        assert_eq!((last.width, last.height), (320, 240), "{label}");
+        assert_eq!(last.states, *states, "{label}");
+    }
+
+    // Pre-map fullscreen on a second client also applies on first map.
+    let mut b = WmFixtureClient::connect(&sess.socket_path, false).expect("connect b");
+    b.set_fullscreen_request();
+    b.wait_toplevel_configure_states(0, 0, &[2], T)
+        .expect("pre-map fullscreen configure");
+    b.commit_solid(COL_B, 320, 240, T).expect("map fullscreen");
+    wait_layout(
+        &sess,
+        |l| l.len() == 2 && l.iter().any(|e| e.focused && e.tile_w == 320),
+        "pre-map fullscreen mapped",
+    );
+    b.wait_toplevel_configure_states(320, 240, &[2, 4], T)
+        .expect("mapped fullscreen configure");
+    sess.quit();
+}
+
+#[test]
 fn output_geometry_validation_resize_plan_and_layer_scaling_are_bounded() {
     use pikes::core::layer::{
         compute_geometry, Anchor, LayerKind, LayerRect, LayerRegistry, LayerState,

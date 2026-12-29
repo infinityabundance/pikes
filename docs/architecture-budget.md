@@ -2379,3 +2379,28 @@ D56/D58/D59/D61/D62/D63/D64/D65/D66/D67/D68/D73/D82/D83/D84/D85/D86/D87/D88/D89/
   `large_response/frames_per_s_min` 2085.92–2188.36 and ~15.7–16.8k control
   req/s; five post-optimization runs all PASS with 2854.02–3163.56 and
   ~25.6–29.1k req/s. See `docs/decisions.md` D173 and `docs/evidence.md` D173.
+
+### D174 measured addition (xdg-shell configure responses and pre-map modes)
+
+- **Scope:** `src/session/wm.rs` factors shared configure emission and
+  guarantees xdg-shell configure responses for repeated, policy-rejected,
+  pre-map and locked state requests; `XdgSurfaceRecord` gains bounded
+  `pending_mode` and consolidated `reset_configure()` in `session/surface.rs`;
+  `session/wayland.rs` initializes the field; no crate, dependency,
+  protocol/action change or new module.
+- **Fresh measurements (`budget-1798527446` PASS,
+  `footprint-1798527505` `budget_verdict=yes`, `test-1798527326` 587/0/46,
+  `lua-adapter-court-1798527521` PASS, `omarchy-court-1798527531` 7/0,
+  `native-commands-court-1798527511` PASS):** authority production **42,428 /
+  42,500 SLOC** in 48 files (`src/session/mod.rs` 5,489 SLOC / 6,812 raw;
+  `src/session/wm.rs` 850 SLOC / 958 raw; `src/core/wm.rs` 1,758/3,387 raw;
+  `src/session/control_plane.rs` 1,944/2,024 raw; `src/core/control.rs`
+  3,135/3,180; `src/core/control_presentation.rs` 487/500); adapter Rust
+  3,960/4,030; Lua shim 790/800; client presentation 3,271/3,300 unchanged;
+  deployment **52,809 / 52,900 SLOC**; renderer 1,936/1,980; nested
+  1,214/1,225; authority unstripped 36,410,800 / 37,300,000 B; stripped
+  **4,253,440 / 4,300,000 B**; deployment stripped 5,387,008 / 5,430,000 B;
+  adapter 2,082,304/618,392 and 1,848,240/515,176 B; deps 64/70/125; ready RSS
+  4,644/6,144 KiB (budget), baseline 4,700/6,144 KiB (footprint); idle CPU
+  0 ns / 0 ctx; perf/interference gates `ok=yes`. See
+  `docs/decisions.md` D174 and `docs/evidence.md` D174.

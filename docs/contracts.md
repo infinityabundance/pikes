@@ -10419,3 +10419,59 @@ accelerated paths.
   bypasses the shared reducer or emits wrong xdg state, in-place split toggling
   changes geometry/focus, cached capabilities differ/bounds regress, or budget
   gates fail.
+
+## 79. xdg-shell configure responses for state requests and pre-map modes (D174)
+
+- **Consumer/reference contract.** xdg-shell `xdg_toplevel.set_maximized` /
+  `unset_maximized` require a configure response even when the client is
+  already maximized/not maximized; `set_fullscreen` / `unset_fullscreen` also
+  respond with a configure. Maximize while fullscreen has no direct effect.
+  The pinned Hyprland 0.57.2 `src/protocols/XDGShell.cpp`
+  (`shouldIgnoreInitialMaximizeds`, `setMaximized`/`setFullscreen`,
+  `scheduleConfigure`) ignores pre-map maximize and deduplicates same-state
+  state application. Pikes follows the xdg-shell configure obligation and
+  retains one bounded pre-map requested mode per xdg surface, applied on first
+  map.
+- **Authority state.** `XdgSurfaceRecord` gains a bounded `pending_mode`
+  (0 none, 1 maximized, 2 fullscreen) and a single `reset_configure()` helper
+  replacing three repeated reset blocks (implemented in `session/surface.rs` to
+  preserve `session/mod.rs` raw-line headroom). `session/wm.rs` factors
+  `wm_send_configure` (shared by layout sync and protocol acknowledgements) and
+  `wm_configure_for_key`; `wm_client_set_mode` applies `WmCommand::
+  SetFullscreenMode` only when the authoritative mode differs, then emits a
+  configure if no layout transaction already sent one. Unset-fullscreen
+  preserves an active maximized mode; maximize is ignored while fullscreen;
+  unset-maximize clears only maximized. Locked state requests never mutate WM
+  state or pending mode and still receive a configure reflecting current
+  configured state. Pre-map pending mode is consumed atomically on map in
+  `wm_commit_toplevel`, `wm_commit_locked_toplevel` and both
+  `apply_hierarchy_commit` map paths, and reset on unmap/remap. No new crate,
+  dependency, protocol version, action or module.
+- **Bounded deviations.** Initial configure remains `0 0 []`; Pikes retains a
+  bounded pre-map maximize/fullscreen request and applies it on first map
+  (documented difference from pinned Hyprland's ignore-initial-maximize);
+  no separate internal/client fullscreen restore stack; `xdg_wm_base` remains
+  v3 (no v5 `wm_capabilities`); hidden-workspace configure responses use that
+  workspace's authoritative tile/state.
+- **Tests/evidence (fresh):**
+  `wm_xdg_state_requests_always_configure_and_pre_map_modes_apply` covers
+  pre-map maximize/fullscreen configure and first-map geometry plus twelve
+  repeated/same-state/policy-rejected fullscreen/maximized cases;
+  `session_lock_rejects_client_state_requests_and_keeps_configure_ack` covers
+  locked acknowledgement without state mutation and unlock restoration;
+  `test-1798527326` **587 passed / 0 failed / 46 ignored**;
+  `budget-1798527446` PASS; `footprint-1798527505` `budget_verdict=yes`;
+  `lua-adapter-court-1798527521` PASS (`records=145 native=49 aliases=58
+  globals=38 skipped=107`); `omarchy-court-1798527531` 7/0 PASS;
+  `native-commands-court-1798527511` PASS.
+- **Budget / footprint.** Authority 42,428/42,500 SLOC in 48 files
+  (`src/session/mod.rs` 5,489 SLOC / 6,812 raw lines; `src/session/wm.rs`
+  850 SLOC / 958 raw; `src/core/wm.rs` 1,758/3,387 raw); adapter Rust
+  3,960/4,030; Lua shim 790/800; client presentation 3,271/3,300; deployment
+  52,809/52,900 SLOC; stripped authority 4,253,440/4,300,000 B; deployment
+  stripped 5,387,008/5,430,000 B; deps 64/70/125; ready RSS 4,644/6,144 KiB
+  (budget), baseline 4,700/6,144 KiB (footprint); idle CPU 0 ns / 0 ctx.
+- **Reverse if:** a repeated, policy-rejected, pre-map or locked state request
+  omits a configure response, pre-map mode fails to apply on first map or leaks
+  across unmap/remap, locked requests mutate retained WM state, unfullscreen
+  clears maximized or maximize overrides fullscreen, or budget gates fail.

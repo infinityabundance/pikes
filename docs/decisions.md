@@ -12384,3 +12384,64 @@ integration or model is implemented.
   unmaximize bypasses the shared reducer or emits the wrong xdg state, in-place
   split toggling changes geometry/focus, cached capabilities bytes or bounds
   differ or include dynamic state, perf runs regress, or budget gates fail.
+
+## D174 — xdg-shell state-request configure responses and pre-map modes
+
+- **Findings.** Review of D173 identified that repeated or policy-rejected
+  `xdg_toplevel.set_maximized`/`unset_maximized` (and same-state fullscreen
+  requests) returned early without a configure event, although xdg-shell
+  requires a configure response even when already maximized/unmaximized or
+  when maximize is ignored in fullscreen. Pre-map maximize/fullscreen requests
+  were also unverified: the reducer only tracked mapped WM windows.
+- **Pinned reference semantics.** xdg-shell requires a configure response for
+  `set_maximized`, `unset_maximized`, `set_fullscreen` and `unset_fullscreen`;
+  maximize while fullscreen has no direct effect. Pinned Hyprland 0.57.2
+  `src/protocols/XDGShell.cpp` ignores pre-map maximize
+  (`shouldIgnoreInitialMaximizeds`) and early-returns `setMaximized`/
+  `setFullscreen` when state is unchanged. Pikes follows the xdg-shell
+  configure obligation and retains one bounded pre-map requested mode,
+  applied atomically on first map (documented deviation from Hyprland's
+  ignore-initial-maximize).
+- **Implementation.** `XdgSurfaceRecord` gains bounded `pending_mode`
+  (0 none, 1 maximized, 2 fullscreen) and one `reset_configure()` helper
+  replacing three repeated reset blocks; the impl lives in `session/surface.rs`
+  to preserve `session/mod.rs` raw-line headroom. `session/wm.rs` factors
+  `wm_send_configure` (used by layout sync and protocol acknowledgements) and
+  `wm_configure_for_key`; `wm_client_set_mode` applies
+  `WmCommand::SetFullscreenMode` only when the authoritative mode differs and
+  emits a configure when no layout transaction already did. `unset_fullscreen`
+  preserves maximized state, maximize is ignored in fullscreen, and
+  `unset_maximized` clears only maximized; all repeated/policy-rejected/locked
+  requests still receive a configure reflecting current state. Locked requests
+  never mutate WM state or pending mode. Pre-map mode is consumed when a new
+  toplevel maps in `wm_commit_toplevel`, `wm_commit_locked_toplevel` and both
+  `apply_hierarchy_commit` map paths, and reset on unmap/remap. `wm_sync_configures`
+  reuses dedup; no new crate, dependency, protocol version, action or module.
+  Bounded deviations: initial configure remains `0 0 []`; no v5
+  `wm_capabilities`; no separate internal/client restore stack.
+- **Tests.** New `wm_xdg_state_requests_always_configure_and_pre_map_modes_apply`
+  (pre-map maximize/fullscreen configure + first-map geometry, twelve
+  repeated/same-state/policy-rejected cases) and
+  `session_lock_rejects_client_state_requests_and_keeps_configure_ack`
+  (locked acknowledgement without state mutation, unlock recovery).
+- **Validation (fresh bounded serial `./lab/run` only):**
+  `doctor-1798526998` PASS; `shell-1798527237` fmt/clippy PASS;
+  `shell-1798527313` focused tests PASS; `test-1798527326` **587 passed /
+  0 failed / 46 ignored**; `budget-1798527446` **PASS**;
+  `footprint-1798527505` `budget_verdict=yes`;
+  `native-commands-court-1798527511` PASS;
+  `lua-adapter-court-1798527521` PASS (`records=145 native=49 aliases=58
+  globals=38 skipped=107`); `omarchy-court-1798527531` **7/0 PASS**.
+- **Budget / footprint.** Authority production **42,428 / 42,500 SLOC** in 48
+  files (`src/session/mod.rs` 5,489 SLOC / 6,812 raw; `src/session/wm.rs`
+  850 SLOC / 958 raw; `src/core/wm.rs` 1,758/3,387 raw); adapter Rust
+  3,960/4,030; Lua shim 790/800; client presentation 3,271/3,300;
+  deployment 52,809/52,900 SLOC; authority unstripped
+  36,410,800/37,300,000 B; stripped 4,253,440/4,300,000 B; deployment
+  stripped 5,387,008/5,430,000 B; adapter 2,082,304/618,392 and
+  1,848,240/515,176 B; deps 64/70/125; ready RSS 4,644/6,144 KiB (budget),
+  baseline 4,700/6,144 KiB (footprint); idle CPU 0 ns / 0 ctx.
+- **Reverse if:** repeated, policy-rejected, pre-map or locked state requests
+  omit a configure response, pre-map mode fails to apply on first map or leaks
+  across remap, locked requests mutate retained WM state, unfullscreen clears
+  maximized, or budget gates fail.

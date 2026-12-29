@@ -2894,12 +2894,7 @@ impl SessionState {
                 let mut layout_changed = false;
                 if was_toplevel {
                     if let Some(record) = self.xdg_records.get_mut(&root_sid) {
-                        record.initial_configure_sent = false;
-                        record.configured = false;
-                        record.configured_size = None;
-                        record.configured_active = false;
-                        record.configured_fullscreen = 0;
-                        record.configured_tiled = false;
+                        record.reset_configure();
                     }
                     self.record_window_unmap(root_key, self.config.wm_enabled);
                     if self.config.wm_enabled {
@@ -2940,12 +2935,7 @@ impl SessionState {
             }
             if was_toplevel {
                 if let Some(record) = self.xdg_records.get_mut(&root_sid) {
-                    record.initial_configure_sent = false;
-                    record.configured = false;
-                    record.configured_size = None;
-                    record.configured_active = false;
-                    record.configured_fullscreen = 0;
-                    record.configured_tiled = false;
+                    record.reset_configure();
                 }
                 self.record_window_unmap(root_key, self.config.wm_enabled);
             }
@@ -3048,6 +3038,7 @@ impl SessionState {
                     self.complete_callbacks_now(complete_now);
                     return;
                 }
+                self.wm_apply_pending_mode(root_key, &mut candidate_wm, output, area);
                 new_toplevel = true;
             }
             match self.core.reduce(Event::RetainCommits {
@@ -3134,6 +3125,7 @@ impl SessionState {
                     self.complete_callbacks_now(complete_now);
                     return;
                 }
+                self.wm_apply_pending_mode(root_key, &mut wm_candidate, output, area);
                 candidate_wm = Some(wm_candidate);
                 new_toplevel = true;
             }
@@ -3277,7 +3269,21 @@ impl SessionState {
     }
 }
 
-fn next_config_serial(current: u32) -> u32 {
+impl XdgSurfaceRecord {
+    /// Reset the xdg-shell configured state and pre-map request on unmap or
+    /// remap, preserving serial monotonicity and the consumed-ack watermark.
+    pub(crate) fn reset_configure(&mut self) {
+        self.initial_configure_sent = false;
+        self.configured = false;
+        self.configured_size = None;
+        self.configured_active = false;
+        self.configured_fullscreen = 0;
+        self.configured_tiled = false;
+        self.pending_mode = 0;
+    }
+}
+
+pub(super) fn next_config_serial(current: u32) -> u32 {
     let next = current.wrapping_add(1);
     if next == 0 {
         1

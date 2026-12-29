@@ -12534,3 +12534,37 @@ no host devices, no Python). Artifacts are fresh under `lab/artifacts/`.
   deps 64/70/125; ready RSS 4,844/6,144 KiB (budget), baseline 4,760/6,144
   KiB (footprint); idle CPU 0 ns / 0 ctx. See `docs/decisions.md` D173 and
   `docs/contracts.md` §78.
+
+### D174 evidence — xdg-shell configure responses and pre-map modes
+
+- **Fresh D174 validation (bounded lab, serial, `./lab/run` only):**
+  `doctor-1798526998` PASS; `shell-1798527237` fmt + clippy `--lib --tests
+  --features lab-hooks -- -D warnings` PASS; `shell-1798527313` focused
+  `wm_xdg_state_requests_always_configure_and_pre_map_modes_apply` and
+  `session_lock_rejects_client_state_requests_and_keeps_configure_ack` PASS;
+  `test-1798527326` **587 passed / 0 failed / 46 ignored**;
+  `budget-1798527446` PASS; `footprint-1798527505` `budget_verdict=yes`;
+  `native-commands-court-1798527511` PASS;
+  `lua-adapter-court-1798527521` PASS (`records=145 native=49 aliases=58
+  globals=38 skipped=107`); `omarchy-court-1798527531` **7/0 PASS**.
+- **Coverage.** The new real-client WM test verifies pre-map maximize
+  (`0x0 [1]`) and pre-map fullscreen (`0x0 [2]`) acknowledgements and first-map
+  geometry/state (`[1,4]`, `[2,4]`), plus repeated/same-state fullscreen and
+  maximized requests, maximize/unmaximize while fullscreen, and
+  unfullscreen-while-maximized preserving maximized state; the lock test proves
+  a locked `set_maximized` emits a configure with the current inactive tiled
+  state `[5,6,7,8]` without changing the retained two-column layout across
+  unlock. Existing fullscreen/maximized geometry, exact-pixel and recovery
+  tests remain green in the default suite and native-commands court.
+- **Budget / footprint (fresh).** Authority production 42,428/42,500 SLOC in
+  48 files (`src/session/mod.rs` 5,489 SLOC / 6,812 raw; `src/session/wm.rs`
+  850 SLOC / 958 raw; `src/core/wm.rs` 1,758/3,387 raw);
+  `src/session/control_plane.rs` 1,944/2,024 raw; `src/core/control.rs`
+  3,135/3,180; `src/core/control_presentation.rs` 487/500; adapter Rust
+  3,960/4,030; Lua shim 790/800; client presentation 3,271/3,300; deployment
+  52,809/52,900 SLOC; renderer 1,936/1,980; nested 1,214/1,225; authority
+  unstripped 36,410,800/37,300,000 B; stripped 4,253,440/4,300,000 B;
+  deployment stripped 5,387,008/5,430,000 B; adapter 2,082,304/618,392 and
+  Hyprland adapter 1,848,240/515,176 B; deps 64/70/125; ready RSS 4,644/6,144
+  KiB (budget), baseline 4,700/6,144 KiB (footprint); idle CPU 0 ns / 0 ctx.
+  See `docs/decisions.md` D174 and `docs/contracts.md` §79.

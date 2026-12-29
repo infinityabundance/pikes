@@ -394,58 +394,76 @@ impl SessionState {
             }
         }
         for (key, width, height, active, fullscreen, tiled) in desired {
-            let Some(surface) = self.surfaces.get(&key) else {
-                continue;
-            };
-            let id = surface.id();
-            let Some(record) = self.xdg_records.get_mut(&id) else {
-                continue;
-            };
-            let Some(toplevel) = record.toplevel.clone() else {
-                continue;
-            };
-            if record.configured_size == Some((width, height))
-                && record.configured_active == active
-                && record.configured_fullscreen == fullscreen as u8
-                && record.configured_tiled == tiled
-            {
-                continue;
+            let up_to_date = self
+                .surfaces
+                .get(&key)
+                .and_then(|surface| self.xdg_records.get(&surface.id()))
+                .is_some_and(|record| {
+                    record.toplevel.is_some()
+                        && record.configured_size == Some((width, height))
+                        && record.configured_active == active
+                        && record.configured_fullscreen == fullscreen as u8
+                        && record.configured_tiled == tiled
+                });
+            if !up_to_date {
+                self.wm_send_configure(key, width, height, active, fullscreen, tiled);
             }
-            // xdg-shell configure states are an array of native-endian u32
-            // values; wayland-rs exposes the raw array bytes.
-            let mut states = Vec::with_capacity(24);
-            let mut push_state = |state: u8| {
-                states.extend_from_slice(&u32::from(state).to_ne_bytes());
-            };
-            if tiled && record.wm_base_version >= 2 {
-                for state in [
-                    XDG_TOPLEVEL_STATE_TILED_LEFT,
-                    XDG_TOPLEVEL_STATE_TILED_RIGHT,
-                    XDG_TOPLEVEL_STATE_TILED_TOP,
-                    XDG_TOPLEVEL_STATE_TILED_BOTTOM,
-                ] {
-                    push_state(state);
-                }
-            }
-            if fullscreen == FullscreenMode::Fullscreen {
-                push_state(XDG_TOPLEVEL_STATE_FULLSCREEN);
-            } else if fullscreen == FullscreenMode::Maximized {
-                push_state(XDG_TOPLEVEL_STATE_MAXIMIZED);
-            }
-            if active {
-                push_state(XDG_TOPLEVEL_STATE_ACTIVATED);
-            }
-            toplevel.configure(width as i32, height as i32, states);
-            record.serial = record.serial.wrapping_add(1);
-            if record.serial == 0 {
-                record.serial = 1;
-            }
-            record.xdg_surface.configure(record.serial);
-            record.configured_size = Some((width, height));
-            record.configured_active = active;
-            record.configured_fullscreen = fullscreen as u8;
-            record.configured_tiled = tiled;
         }
+    }
+
+    /// Send one xdg_toplevel configure sequence for `key` and record the
+    /// configured state. Shared by layout-driven sync and protocol-mandated
+    /// acknowledgements for repeated, policy-rejected or pre-map requests.
+    fn wm_send_configure(
+        &mut self,
+        key: SurfaceKey,
+        width: u32,
+        height: u32,
+        active: bool,
+        fullscreen: FullscreenMode,
+        tiled: bool,
+    ) -> bool {
+        let Some(id) = self.surfaces.get(&key).map(|surface| surface.id()) else {
+            return false;
+        };
+        let Some(record) = self.xdg_records.get_mut(&id) else {
+            return false;
+        };
+        let Some(toplevel) = record.toplevel.clone() else {
+            return false;
+        };
+        // xdg-shell configure states are an array of native-endian u32 values;
+        // wayland-rs exposes the raw array bytes.
+        let mut states = Vec::with_capacity(24);
+        let mut push_state = |state: u8| {
+            states.extend_from_slice(&u32::from(state).to_ne_bytes());
+        };
+        if tiled && record.wm_base_version >= 2 {
+            for state in [
+                XDG_TOPLEVEL_STATE_TILED_LEFT,
+                XDG_TOPLEVEL_STATE_TILED_RIGHT,
+                XDG_TOPLEVEL_STATE_TILED_TOP,
+                XDG_TOPLEVEL_STATE_TILED_BOTTOM,
+            ] {
+                push_state(state);
+            }
+        }
+        if fullscreen == FullscreenMode::Fullscreen {
+            push_state(XDG_TOPLEVEL_STATE_FULLSCREEN);
+        } else if fullscreen == FullscreenMode::Maximized {
+            push_state(XDG_TOPLEVEL_STATE_MAXIMIZED);
+        }
+        if active {
+            push_state(XDG_TOPLEVEL_STATE_ACTIVATED);
+        }
+        toplevel.configure(width as i32, height as i32, states);
+        record.serial = super::surface::next_config_serial(record.serial);
+        record.xdg_surface.configure(record.serial);
+        record.configured_size = Some((width, height));
+        record.configured_active = active;
+        record.configured_fullscreen = fullscreen as u8;
+        record.configured_tiled = tiled;
+        true
     }
 
     /// Remove a tracked WM window atomically: the retained scene retirement and
@@ -613,6 +631,7 @@ impl SessionState {
                 self.release_snapshot(layer.snapshot);
                 return;
             }
+            self.wm_apply_pending_mode(key, candidate, output, area);
         }
         let wm_ref = candidate.as_ref().unwrap_or(&self.wm);
         let tile = wm_ref.rect_for(key, output, area);
@@ -697,6 +716,7 @@ impl SessionState {
                 self.release_snapshot(layer.snapshot);
                 return;
             }
+            self.wm_apply_pending_mode(key, candidate, output, area);
         }
         let wm_ref = candidate.as_ref().unwrap_or(&self.wm);
         let tile = wm_ref.rect_for(key, output, area);
@@ -777,35 +797,140 @@ impl SessionState {
         }
     }
 
-    /// Effective pending-or-committed fullscreen mode for client requests.
-    fn wm_client_mode(&self, key: SurfaceKey) -> FullscreenMode {
-        self.pending_target
-            .as_ref()
-            .map(|pending| pending.wm.fullscreen_mode(key))
-            .unwrap_or_else(|| self.wm.fullscreen_mode(key))
+    fn wm_pending_mode(&self, key: SurfaceKey) -> FullscreenMode {
+        let Some(id) = self.surfaces.get(&key).map(|surface| surface.id()) else {
+            return FullscreenMode::None;
+        };
+        match self.xdg_records.get(&id).map(|record| record.pending_mode) {
+            Some(1) => FullscreenMode::Maximized,
+            Some(2) => FullscreenMode::Fullscreen,
+            _ => FullscreenMode::None,
+        }
     }
 
-    /// Apply a client-requested mode through the shared reducer transaction.
+    fn wm_take_pending_mode(&mut self, key: SurfaceKey) -> FullscreenMode {
+        let Some(id) = self.surfaces.get(&key).map(|surface| surface.id()) else {
+            return FullscreenMode::None;
+        };
+        let Some(record) = self.xdg_records.get_mut(&id) else {
+            return FullscreenMode::None;
+        };
+        let mode = match record.pending_mode {
+            1 => FullscreenMode::Maximized,
+            2 => FullscreenMode::Fullscreen,
+            _ => FullscreenMode::None,
+        };
+        record.pending_mode = 0;
+        mode
+    }
+
+    pub(super) fn wm_apply_pending_mode(
+        &mut self,
+        key: SurfaceKey,
+        wm: &mut Wm,
+        output: TileRect,
+        area: TileRect,
+    ) {
+        let mode = self.wm_take_pending_mode(key);
+        if mode != FullscreenMode::None {
+            let _ = wm.apply_command_in(
+                WmCommand::SetFullscreenMode {
+                    window: Some(key),
+                    mode,
+                },
+                output,
+                area,
+            );
+        }
+    }
+
+    /// Effective pending-or-committed fullscreen mode for client requests,
+    /// falling back to the bounded pre-map request for unmapped toplevels.
+    fn wm_client_mode(&self, key: SurfaceKey) -> FullscreenMode {
+        if let Some(pending) = self.pending_target.as_ref() {
+            if pending.wm.contains(key) {
+                return pending.wm.fullscreen_mode(key);
+            }
+        }
+        if self.wm.contains(key) {
+            return self.wm.fullscreen_mode(key);
+        }
+        self.wm_pending_mode(key)
+    }
+
+    fn wm_configure_serial(&self, key: SurfaceKey) -> Option<u32> {
+        let id = self.surfaces.get(&key)?.id();
+        Some(self.xdg_records.get(&id)?.serial)
+    }
+
+    /// Emit a configure reflecting authoritative state for one toplevel, or
+    /// the bounded pre-map requested state before its first map.
+    fn wm_configure_for_key(&mut self, key: SurfaceKey) -> bool {
+        if self.wm.contains(key) {
+            let output = self.wm_output_rect();
+            let area = self.usable_area_for(&self.layer_stack);
+            let fullscreen = self.wm.fullscreen_mode(key);
+            let (width, height, tiled) = match self.wm.rect_for(key, output, area) {
+                Some(rect) if !rect.is_empty() => (
+                    rect.width,
+                    rect.height,
+                    fullscreen == FullscreenMode::None && !self.wm.is_floating(key),
+                ),
+                _ => (0, 0, false),
+            };
+            let active = self.wm.focused() == Some(key);
+            return self.wm_send_configure(key, width, height, active, fullscreen, tiled);
+        }
+        let pending = self.wm_pending_mode(key);
+        self.wm_send_configure(key, 0, 0, false, pending, false)
+    }
+
+    /// Apply a client-requested mode through the shared reducer when it changes
+    /// authoritative state, then guarantee the xdg-shell configure response
+    /// for repeated, policy-rejected, pre-map and locked requests without
+    /// bypassing lock isolation.
     fn wm_client_set_mode(&mut self, key: SurfaceKey, mode: FullscreenMode) {
-        if !self.config.wm_enabled || self.wm_client_mode(key) == mode {
+        let tracked = self.wm.contains(key)
+            || self
+                .pending_target
+                .as_ref()
+                .is_some_and(|pending| pending.wm.contains(key));
+        let locked = self.core.lock_active();
+        if !tracked {
+            if self.config.wm_enabled && !locked {
+                let Some(id) = self.surfaces.get(&key).map(|surface| surface.id()) else {
+                    return;
+                };
+                if let Some(record) = self.xdg_records.get_mut(&id) {
+                    record.pending_mode = mode as u8;
+                }
+            }
+            self.wm_configure_for_key(key);
             return;
         }
-        self.wm_handle_command(WmCommand::SetFullscreenMode {
-            window: Some(key),
-            mode,
-        });
+        let before = self.wm_configure_serial(key);
+        if self.config.wm_enabled && !locked && self.wm_client_mode(key) != mode {
+            self.wm_handle_command(WmCommand::SetFullscreenMode {
+                window: Some(key),
+                mode,
+            });
+        }
+        if self.wm_configure_serial(key) == before {
+            self.wm_configure_for_key(key);
+        }
     }
 
     /// Client-requested `xdg_toplevel.set_fullscreen`/`unset_fullscreen` mapped
-    /// onto the shared reducer when state differs.
+    /// onto the shared reducer; unfullscreen preserves a maximized mode and
+    /// every request still receives an xdg-shell configure response.
     pub(super) fn wm_client_set_fullscreen(&mut self, key: SurfaceKey, fullscreen: bool) {
-        if (self.wm_client_mode(key) == FullscreenMode::Fullscreen) == fullscreen {
-            return;
-        }
+        let current = self.wm_client_mode(key);
         let mode = if fullscreen {
             FullscreenMode::Fullscreen
-        } else {
+        } else if current == FullscreenMode::Fullscreen {
             FullscreenMode::None
+        } else {
+            current
         };
         self.wm_client_set_mode(key, mode);
     }
@@ -813,19 +938,20 @@ impl SessionState {
     /// Client-requested `xdg_toplevel.set_maximized`/`unset_maximized` mapped
     /// onto the shared reducer: maximize is ignored while fullscreen and
     /// unmaximize clears only an active maximized mode (pinned Hyprland
-    /// `CWindow::requestClientFullscreen`).
+    /// `CWindow::requestClientFullscreen`); every request still receives a
+    /// configure response.
     pub(super) fn wm_client_set_maximized(&mut self, key: SurfaceKey, maximized: bool) {
         let current = self.wm_client_mode(key);
         let mode = if maximized {
-            if current != FullscreenMode::None {
-                return;
+            if current == FullscreenMode::None {
+                FullscreenMode::Maximized
+            } else {
+                current
             }
-            FullscreenMode::Maximized
-        } else {
-            if current != FullscreenMode::Maximized {
-                return;
-            }
+        } else if current == FullscreenMode::Maximized {
             FullscreenMode::None
+        } else {
+            current
         };
         self.wm_client_set_mode(key, mode);
     }

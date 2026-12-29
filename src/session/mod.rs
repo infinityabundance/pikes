@@ -516,6 +516,9 @@ pub(crate) struct XdgSurfaceRecord {
     pub configured_fullscreen: u8,
     /// Last configured tiled state sent by the minimal WM path.
     pub configured_tiled: bool,
+    /// Bounded pre-map requested fullscreen mode (0 none, 1 maximized,
+    /// 2 fullscreen); applied when the toplevel first maps.
+    pub pending_mode: u8,
     /// Bound xdg_wm_base version of this surface's client.
     pub wm_base_version: u32,
     /// Bounded, control-free xdg_toplevel title (M1.5 adapter display).
@@ -3284,12 +3287,7 @@ impl SessionState {
         let surface_id = self.surfaces.get(&key).map(|surface| surface.id());
         if let Some(id) = surface_id {
             if let Some(record) = self.xdg_records.get_mut(&id) {
-                record.initial_configure_sent = false;
-                record.configured = false;
-                record.configured_size = None;
-                record.configured_active = false;
-                record.configured_fullscreen = 0;
-                record.configured_tiled = false;
+                record.reset_configure();
             }
         }
         self.record_window_unmap(key, self.config.wm_enabled);
