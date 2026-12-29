@@ -42,6 +42,9 @@ fn main() -> ExitCode {
         }
     };
     let rest: Vec<String> = args.collect();
+    if let Some(code) = cli::run_early(&command, &rest) {
+        return code;
+    }
     match command.as_str() {
         "session-supervisor" => match pikes::supervisor::run_cli(&rest) {
             Ok(code) => ExitCode::from(code),
@@ -285,10 +288,6 @@ fn main() -> ExitCode {
                 ExitCode::from(1)
             }
         },
-        "-h" | "--help" | "help" => {
-            eprintln!("pikes M0 development slice");
-            usage();
-        }
         _ => usage(),
     }
 }

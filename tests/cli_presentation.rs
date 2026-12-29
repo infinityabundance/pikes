@@ -538,6 +538,14 @@ impl Drop for ChildProc {
     }
 }
 
+fn run_raw_pikes(args: &[&str]) -> Output {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_pikes"));
+    command.args(args);
+    command.env("TERM", "xterm-256color");
+    command.env_remove("NO_COLOR");
+    command.output().expect("run pikes")
+}
+
 fn pikes_command(name: &str, runtime: Option<&Path>, extra: &[&str]) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_pikes"));
     command.arg(name);
@@ -1602,4 +1610,209 @@ fn watch_help_and_arg_errors() {
     assert!(stderr.contains("watch failed"));
     assert!(!stderr.contains("panicked"));
     assert!(stdout_of(&transport).is_empty());
+}
+
+const REGISTERED_COMMANDS: [&str; 19] = [
+    "status",
+    "wait",
+    "watch",
+    "events",
+    "capabilities",
+    "inspect",
+    "validate",
+    "apply",
+    "rollback",
+    "capture",
+    "input",
+    "diagnose",
+    "ctl",
+    "session",
+    "session-supervisor",
+    "worker",
+    "omarchy-adapter",
+    "help",
+    "completions",
+];
+
+#[test]
+fn top_level_help_prints_to_stdout_and_exits_zero() {
+    for args in [
+        &["--help"][..],
+        &["-h"][..],
+        &["help"][..],
+        &["--help", "--json"][..],
+    ] {
+        let output = run_raw_pikes(args);
+        assert_eq!(output.status.code(), Some(0), "args {args:?}");
+        let stdout = stdout_of(&output);
+        assert!(
+            stdout.starts_with("usage: pikes"),
+            "args {args:?}: {stdout:?}"
+        );
+        assert!(!stdout.contains('\x1b'), "args {args:?} contained ANSI");
+        assert!(
+            stderr_of(&output).is_empty(),
+            "args {args:?} wrote stderr: {:?}",
+            stderr_of(&output)
+        );
+        for command in REGISTERED_COMMANDS {
+            assert!(
+                stdout.contains(command),
+                "top-level help missing command {command}"
+            );
+        }
+        assert!(stdout.contains("pikes help COMMAND"));
+    }
+}
+
+#[test]
+fn help_and_per_command_help_cover_every_registered_command() {
+    for command in REGISTERED_COMMANDS {
+        for args in [
+            vec!["help", command],
+            vec![command, "--help"],
+            vec![command, "-h"],
+        ] {
+            let output = run_raw_pikes(&args);
+            assert_eq!(
+                output.status.code(),
+                Some(0),
+                "args {args:?} stderr={}",
+                stderr_of(&output)
+            );
+            let stdout = stdout_of(&output);
+            assert!(
+                stdout.contains(&format!("usage: pikes {command}")),
+                "args {args:?} missing usage: {stdout:?}"
+            );
+            assert!(!stdout.contains('\x1b'), "args {args:?} contained ANSI");
+            assert!(
+                stderr_of(&output).is_empty(),
+                "args {args:?} wrote stderr: {:?}",
+                stderr_of(&output)
+            );
+        }
+    }
+    let help_with_json = run_raw_pikes(&["status", "--help", "--json"]);
+    assert_eq!(help_with_json.status.code(), Some(0));
+    let stdout = stdout_of(&help_with_json);
+    assert!(stdout.contains("usage: pikes status"));
+    assert!(stdout.contains("--color auto|always|never"));
+    assert!(!stdout.contains("status ok=true"));
+    assert!(!stdout.contains('\x1b'));
+    assert!(stderr_of(&help_with_json).is_empty());
+}
+
+#[test]
+fn help_rejects_unknown_commands_on_stderr() {
+    let output = run_raw_pikes(&["help", "bogus"]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(stdout_of(&output).is_empty());
+    let stderr = stderr_of(&output);
+    assert!(stderr.contains("unknown command") && stderr.contains("bogus"));
+    assert!(!stderr.contains("panicked"));
+
+    let extra = run_raw_pikes(&["help", "status", "extra"]);
+    assert_eq!(extra.status.code(), Some(1));
+    assert!(stdout_of(&extra).is_empty());
+    let stderr = stderr_of(&extra);
+    assert!(stderr.contains("at most one COMMAND"));
+    assert!(!stderr.contains("panicked"));
+}
+
+#[test]
+fn completions_are_deterministic_bounded_and_shell_specific() {
+    for (shell, marker) in [
+        ("bash", "complete -F _pikes pikes"),
+        ("zsh", "#compdef pikes"),
+        ("fish", "complete -c pikes"),
+    ] {
+        let first = run_raw_pikes(&["completions", shell]);
+        assert_eq!(
+            first.status.code(),
+            Some(0),
+            "{shell} stderr={}",
+            stderr_of(&first)
+        );
+        assert!(stderr_of(&first).is_empty());
+        let stdout = stdout_of(&first);
+        assert!(stdout.contains(marker), "{shell} missing marker {marker}");
+        assert!(!stdout.contains('\x1b'), "{shell} contained ANSI");
+        assert!(stdout.len() < 64 * 1024, "{shell} script is unbounded");
+        assert!(
+            stdout.ends_with('\n'),
+            "{shell} script must end with newline"
+        );
+        for command in REGISTERED_COMMANDS {
+            assert!(
+                stdout.contains(command),
+                "{shell} completion missing command {command}"
+            );
+        }
+        for needle in [
+            "color",
+            "auto always never",
+            "worker-confirmed",
+            "renderer-running",
+            "content-changed",
+            "workspace",
+            "surface",
+            "move",
+            "click",
+            "axis",
+            "key",
+            "text",
+            "follow",
+            "jsonl",
+        ] {
+            assert!(
+                stdout.contains(needle),
+                "{shell} completion missing {needle}"
+            );
+        }
+        match shell {
+            "bash" => assert!(stdout.contains("_pikes()") && stdout.contains("compgen")),
+            "zsh" => assert!(
+                stdout.starts_with("#compdef pikes")
+                    && stdout.contains("_arguments")
+                    && stdout.contains("compadd")
+            ),
+            "fish" => {
+                assert!(stdout.contains("__fish_use_subcommand") && stdout.contains("-l color"))
+            }
+            _ => unreachable!(),
+        }
+        let second = run_raw_pikes(&["completions", shell]);
+        assert_eq!(
+            stdout,
+            stdout_of(&second),
+            "{shell} completion not deterministic"
+        );
+    }
+}
+
+#[test]
+fn completions_reject_missing_unknown_and_extra_arguments() {
+    for (args, needle) in [
+        (&["completions"][..], "bash|zsh|fish"),
+        (
+            &["completions", "powershell"][..],
+            "invalid completions shell",
+        ),
+        (&["completions", "bash", "extra"][..], "exactly one shell"),
+    ] {
+        let output = run_raw_pikes(args);
+        assert_eq!(output.status.code(), Some(1), "args {args:?}");
+        assert!(
+            stdout_of(&output).is_empty(),
+            "args {args:?} wrote stdout: {:?}",
+            stdout_of(&output)
+        );
+        let stderr = stderr_of(&output);
+        assert!(
+            stderr.contains(needle),
+            "args {args:?}: stderr {stderr:?} missing {needle:?}"
+        );
+        assert!(!stderr.contains("panicked"));
+    }
 }

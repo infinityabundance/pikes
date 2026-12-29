@@ -1889,3 +1889,61 @@ D56/D58/D59/D61/D62/D63/D64/D65/D66/D67/D68/D73/D82/D83/D84/D85/D86/D87/D88/D89/
   device-loss, authority-crash or `zwp_idle_inhibit_manager_v1` inhibitor
   claim; D153 toplevel region and D154 idle branches are bounded authority
   subsets.
+
+### D157 measured addition (client-side CLI help registry and static shell completions)
+
+- **Scope:** binary-only `src/cli/help.rs` (644 SLOC closed 19-command help/
+  completion metadata registry plus `run_early` central intercept) and
+  `src/cli/completions.rs` (208 SLOC static deterministic bash/zsh/fish script
+  rendering plus POSIX/Fish quote helpers); `src/cli/mod.rs` +3 SLOC for the
+  two module declarations and re-export; `src/main.rs` replaces the old
+  `-h|--help|help` arm with a 3-SLOC early hook (net -1 authority SLOC). No
+  authority library/hot-path, worker, protocol, `control_cli.rs` (unchanged
+  1,243/1,260), dependency, `Cargo.lock`, lab image/manifest/lock or existing
+  runtime behavior change; `src/lib.rs` does not reference `src/cli/**` and
+  client sources contain no `unsafe` token and one trailing inline test block.
+  `tests/cli_presentation.rs` adds 5 binary tests; pure unit tests add 4 in
+  `src/cli/help.rs` and 4 in `src/cli/completions.rs`; architecture test
+  requires the two new client files.
+- **SLOC (deliberate measured revision):** fresh bounded lab
+  `budget-1798507096` / `test-1798507144`: client presentation
+  **3,116/3,250 SLOC** (`wait.rs` 856, `help.rs` 644, `status.rs` 430,
+  `events.rs` 381, `mod.rs` 252, `completions.rs` 208, `style.rs` 206,
+  `watch.rs` 139; was 2,261/2,360; +855; ceiling 2,360 -> 3,250, 134 headroom
+  ~4.3%). Authority **41,628/42,500 SLOC** in 48 files (ceiling unchanged;
+  baseline 41,629, -1 main wiring; no authority hot-path source change),
+  `src/session/mod.rs` raw **6,816/6,830**, focused `control.rs` 3,013/3,060,
+  `control_presentation.rs` 464/475, `control_plane.rs` 2,021/2,050,
+  `control_cli.rs` 1,243/1,260 unchanged. Renderer 1,936/1,980, nested
+  presenter 1,214/1,225, adapter Rust 3,935/4,030, Lua shim 777/800
+  unchanged. Complete deployment **51,829/52,900 SLOC** (authority 41,628 +
+  renderer 1,936 + nested presenter 1,214 + adapter 3,935 + client
+  presentation 3,116; was 50,975/51,600; ceiling 51,600 -> 52,900, 1,071
+  headroom ~2.1%; client code stays included in deployment accounting).
+- **Footprint (deliberate measured deployment-byte revision):** fresh
+  `footprint-1798507195` `budget_verdict=yes`: authority unstripped
+  **36,049,208/37,300,000 B** and stripped **4,192,168/4,220,000 B** (ceiling
+  unchanged; 27,832 B ~0.66% headroom); Lua adapter 2,074,896/2,500,000 and
+  616,920/1,048,576 B unchanged; Hyprland adapter 1,848,240/1,925,000 and
+  515,176/536,000 B unchanged; combined deployment stripped
+  **5,324,264/5,430,000 B** (was 5,229,352/5,340,000 B; ceiling 5,340,000 ->
+  5,430,000 B, 105,736 B ~2.0% headroom); ready RSS 4,720/6,144 KiB budget and
+  baseline 4,624/6,144 KiB; idle CPU 0 ns/10,000,000 and ctx 0/20; deps 64
+  normal / 70 all / 125 lock; hook strings absent. Pre-revision measurements
+  preserved honestly: architecture `shell-1798507064` FAIL (client 3,116 >
+  2,360; deployment 51,829 > 51,600) and `footprint-1798507072`
+  `budget_verdict=yes` with only 15,736 B deployment headroom.
+- **Validation:** `doctor-1798507034` PASS; `fmt-1798507037` / final
+  `fmt-1798507121` PASS; `clippy-1798507049` PASS; feature clippy
+  `shell-1798507127` PASS; focused integration `shell-1798507053` 20 passed/0
+  failed; focused bin unit `shell-1798507059` 36 passed/0 failed; full
+  `test-1798507144` **551 passed / 0 failed / 46 ignored** (duration 41 s,
+  peak 431,435,776 B, oom 0); `budget-1798507096` PASS (duration 11 s, peak
+  484,798,464 B, oom 0); final `footprint-1798507195` `budget_verdict=yes`.
+  See `docs/decisions.md` D157, `docs/evidence.md` D157 and
+  `docs/contracts.md` §66.
+- **Non-claims:** client-only CLI presentation; no session discovery, dynamic
+  completion calls/execution, file writes or config autodetection, no shell
+  script execution in an interactive shell, no authority/hot-path/protocol/
+  canonical-output change, no new dependency, and internal lab-only commands
+  remain outside the 19-command user-facing help registry.

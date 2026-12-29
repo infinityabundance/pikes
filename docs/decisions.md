@@ -11106,3 +11106,141 @@ integration or model is implemented.
   across recovery or activity, the idle connection changes accepted/base
   identity, any zero-invariant counter becomes nonzero, or post-warmup FD/RSS
   growth becomes unbounded.
+
+## D157 — Complete client-side CLI help registry and static shell completions
+
+- **Problem:** `pikes --help`, `pikes -h` and `pikes help` called `usage()` which
+  printed the full usage block to stderr and exited 2; most user-facing
+  commands (including every control command routed through `control_cli`)
+  rejected `--help`/`-h` as unknown arguments; there was no focused per-command
+  help registry, and shell completions did not exist. Help/usage text lived in
+  `src/main.rs` and command modules without one shared metadata source, so
+  additions could drift.
+- **Decision (client-only):** add binary-only `src/cli/help.rs` with one closed
+  registry of the 19 user-facing commands (`status`, `wait`, `watch`, `events`,
+  `capabilities`, `inspect`, `validate`, `apply`, `rollback`, `capture`, `input`,
+  `diagnose`, `ctl`, `session`, `session-supervisor`, `worker`,
+  `omarchy-adapter`, `help`, `completions`). Each entry carries name, one-line
+  summary, exact usage line, option/subcommand lines, completion flags,
+  value-taking flags with closed value lists where applicable, and positional
+  completion values. Top-level help, per-command help and both completion
+  backends render from this one table. `src/cli/help.rs` also exposes
+  `cli::run_early`, called at the top of `main` after command extraction and
+  before all normal dispatch: `pikes --help`/`-h`/`help` prints concise
+  top-level help to stdout and exits 0; `pikes help COMMAND` prints focused
+  help to stdout and exits 0 (unknown command or extra argument exits 1 with
+  bounded sanitized stderr and empty stdout); `pikes COMMAND --help`/`-h`
+  prints focused help to stdout and exits 0 for every registered command,
+  including pre-existing control commands routed through `control_cli`, and
+  help wins when mixed with other flags (for example `events --follow --help`,
+  `status --help --json` returns plain help, not JSON). Help is plain ASCII,
+  bounded, contains no ANSI and performs no environment/filesystem lookup.
+  `--runtime-dir DIR is currently required (no session discovery yet)` is
+  documented for runtime-directory commands; no session discovery is invented.
+  Normal non-help parsing, plain/JSON runtime output and error messages are
+  unchanged; `src/control_cli.rs` is unchanged (1,243/1,260 SLOC); `src/main.rs`
+  replaces the old `-h|--help|help` arm with the single early-intercept hook
+  (net -1 authority SLOC) and no authority library, protocol, policy, worker or
+  hot-path code changes. Existing `status`/`wait`/`watch`/`events` help tests
+  still pass unchanged (`usage: pikes <cmd>`, `--color auto|always|never`,
+  `--for worker-confirmed --transaction TXN`, empty stderr, `--follow --help`).
+- **Completions:** add binary-only `src/cli/completions.rs` rendering static,
+  deterministic bash, zsh and fish scripts from the same registry:
+  `pikes completions bash|zsh|fish` writes the script to stdout and exits 0;
+  missing, unknown or extra arguments exit 1 with clear bounded stderr and
+  empty stdout. Bash emits a `_pikes` function plus
+  `complete -F _pikes pikes`; zsh starts with `#compdef pikes` and uses static
+  `_arguments`/`compadd` definitions; fish emits static `complete -c pikes ...`
+  lines. Scripts complete top-level commands, per-command flags, closed values
+  (inspect targets, wait conditions, input actions/buttons, colors, events
+  flags, validate/apply action forms, diagnostic/ctl/session/worker values),
+  and are generated only by quoting closed metadata with POSIX/Fish quoting
+  helpers. They contain no environment/user data, timestamp, ANSI, external
+  commands, file writes, config autodetection or generated shell execution;
+  each script is bounded well below 64 KiB.
+- **Tests:** `tests/cli_presentation.rs` adds five binary-level tests:
+  `top_level_help_prints_to_stdout_and_exits_zero`,
+  `help_and_per_command_help_cover_every_registered_command` (all 19 via
+  `help COMMAND`, `COMMAND --help` and `COMMAND -h`, plus
+  `status --help --json`),
+  `help_rejects_unknown_commands_on_stderr`,
+  `completions_are_deterministic_bounded_and_shell_specific` (markers, command
+  and value coverage, no ANSI, repeated-run equality) and
+  `completions_reject_missing_unknown_and_extra_arguments`. Pure unit tests in
+  `src/cli/help.rs` (4: registry uniqueness/completeness/plainness, runtime-dir
+  discovery note, bounded plain help/unknown lookup, sanitized bounded unknown
+  error) and `src/cli/completions.rs` (4: deterministic bounded scripts with
+  markers/coverage, POSIX/Fish quote escaping, argument validation, sanitized
+  bounded invalid-shell error) cover metadata and escaping without running
+  shells. `tests/architecture_budget.rs` requires the two new client files
+  (all `src/cli/**` files are already scanned for no `unsafe` token and one
+  trailing `#[cfg(test)]`). Historical tests are unchanged.
+- **Validation (fresh bounded lab, serial, `./lab/run` only):**
+  `./lab/run doctor` -> `doctor-1798507034` PASS; `./lab/run fmt` ->
+  `fmt-1798507037` PASS and final `fmt-1798507121` PASS; `./lab/run clippy` ->
+  `clippy-1798507049` PASS; feature clippy
+  `./lab/run shell -- sh -c 'cargo clippy --locked --offline -j 2 --all-targets
+  --features lab-hooks -- -D warnings'` -> `shell-1798507127` PASS; focused
+  client integration `./lab/run shell -- sh -c 'cargo test --locked --offline
+  -j 2 --features lab-hooks --test cli_presentation -- --test-threads=1'` ->
+  `shell-1798507053` **20 passed / 0 failed** (prior 15 + 5 new); focused bin
+  unit `./lab/run shell -- sh -c 'cargo test --locked --offline -j 2 --features
+  lab-hooks --bin pikes -- --test-threads=1'` -> `shell-1798507059` **36
+  passed / 0 failed** (prior 28 + 8 new); pre-revision architecture test
+  `shell-1798507064` honestly **FAIL** (client 3,116 > old 2,360; deployment
+  51,829 > old 51,600); pre-revision `./lab/run footprint` ->
+  `footprint-1798507072` `budget_verdict=yes` (5,324,264/5,340,000 B, only
+  15,736 B headroom); after deliberate measured revisions `./lab/run budget`
+  -> `budget-1798507096` **PASS** (`budget_verdict=PASS`, duration 11 s, peak
+  484,798,464 B, oom 0; ready RSS 4,720/6,144 KiB; idle CPU 0 ns/ctx 0); full
+  `./lab/run test` -> `test-1798507144` **551 passed / 0 failed / 46 ignored**
+  (prior 538/0/46; +13 default tests = 5 integration + 8 unit; duration 41 s,
+  peak 431,435,776 B, oom 0); final `./lab/run footprint` ->
+  `footprint-1798507195` **`budget_verdict=yes`** (baseline RSS 4,624/6,144
+  KiB).
+- **Budget (deliberate measured revisions, same commit):** client presentation
+  **3,116/3,250 SLOC** (`wait.rs` 856, `help.rs` 644, `status.rs` 430,
+  `events.rs` 381, `mod.rs` 252, `completions.rs` 208, `style.rs` 206,
+  `watch.rs` 139; was 2,261/2,360; +855 for the shared help/completion slice;
+  ceiling deliberately revised 2,360 -> 3,250, 134 headroom ~4.3%). Authority
+  **41,628/42,500 SLOC** in 48 files (ceiling unchanged; baseline 41,629, -1
+  from replacing the old main help arm with the 3-SLOC early hook; no authority
+  library/hot-path source changed), `src/session/mod.rs` raw **6,816/6,830**,
+  focused `control.rs` 3,013/3,060, `control_presentation.rs` 464/475,
+  `control_plane.rs` 2,021/2,050, `control_cli.rs` **1,243/1,260** unchanged;
+  renderer 1,936/1,980, nested presenter 1,214/1,225, adapter Rust 3,935/4,030,
+  Lua shim 777/800. Deployment **51,829/52,900 SLOC** (authority 41,628 +
+  renderer 1,936 + nested 1,214 + adapter 3,935 + client 3,116; was
+  50,975/51,600; ceiling deliberately revised 51,600 -> 52,900, 1,071 headroom
+  ~2.1%; client code remains included in deployment accounting). Fresh
+  `footprint-1798507195`/`budget-1798507096`: authority unstripped
+  **36,049,208/37,300,000 B**, stripped **4,192,168/4,220,000 B** (27,832 B
+  ~0.66% headroom; authority binary byte ceilings unchanged), Lua adapter
+  2,074,896/2,500,000 and 616,920/1,048,576 B, Hyprland adapter
+  1,848,240/1,925,000 and 515,176/536,000 B unchanged, combined deployment
+  stripped **5,324,264/5,430,000 B** (was 5,229,352/5,340,000 B; ceiling
+  deliberately revised 5,340,000 -> 5,430,000, 105,736 B ~2.0% headroom); deps
+  64 normal / 70 all / 125 lock, hook strings absent. Rationale and ceiling
+  revisions are in `lab/budgets.env`, `docs/architecture-budget.md` and this
+  entry; no code was moved out of the trusted boundary or excluded to game
+  counters.
+- **Non-claims:** no session discovery (`--runtime-dir` still required for
+  authority queries and documented in help); no dynamic completion calls,
+  command execution, file writes, config autodetection, environment/user data,
+  timestamps or ANSI in scripts; no shell completion script was sourced or
+  executed in an interactive bash/zsh/fish session (static syntax/markers,
+  metadata coverage and quote helpers are unit/integration tested); completions
+  are static token hints, not a full option parser; no canonical protocol,
+  authority hot path, worker, policy, control-plane or plain/JSON runtime
+  output change; no new crate/dependency/Cargo.lock/lab image change; the new
+  registry covers the 19 user-facing commands, not internal lab-only commands
+  (`egl-caps`, `drm-*`, `seat-*`, `nested-*`, `lock-client`, `input-source-probe`);
+  no-argument or unknown-command `pikes` still prints usage to stderr and exits
+  2.
+- **Reverse if:** a registered command's `--help`/`-h`, `help COMMAND` or
+  top-level help exits nonzero, writes stderr or emits ANSI/JSON; unknown
+  `help` exits 0; help text drifts from actual syntax or omits the
+  runtime-directory/discovery note; completions fail to be deterministic or
+  static, write files, invoke external commands, include environment data or
+  ANSI, or reject valid shells/missing/unknown/extra arguments incorrectly;
+  `control_cli` grows beyond budget or non-help CLI behavior/error tests change.

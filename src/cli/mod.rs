@@ -6,11 +6,15 @@
 //! the session authority never links it; its source is measured separately from
 //! trusted authority SLOC.
 
+mod completions;
 mod events;
+mod help;
 mod status;
 mod style;
 mod wait;
 mod watch;
+
+pub use help::run_early;
 
 use std::io::IsTerminal;
 use std::path::{Path, PathBuf};

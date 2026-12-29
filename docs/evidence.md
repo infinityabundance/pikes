@@ -11734,3 +11734,87 @@ no host devices, no Python). Artifacts are fresh under `lab/artifacts/`.
   budgets; D153/D154/D155 production ceilings remain current baseline). See
   `docs/decisions.md` D156, `docs/contracts.md` §65 and
   `docs/architecture-budget.md` D156.
+
+### D157 evidence — client-side CLI help registry and static shell completions
+
+- **Scope (client-only):** new `src/cli/help.rs` (19-command closed registry +
+  `run_early` central help intercept) and `src/cli/completions.rs` (static
+  deterministic bash/zsh/fish scripts and POSIX/Fish quoting helpers), wired by
+  `src/cli/mod.rs` (`mod completions; mod help; pub use help::run_early;`) and
+  one 3-SLOC early hook in `src/main.rs` replacing the old `-h|--help|help`
+  arm. `src/lib.rs` unchanged/does not reference `src/cli/**`;
+  `src/control_cli.rs` unchanged (1,243/1,260 SLOC); no authority library,
+  hot path, protocol, worker or policy change; no new crate/dependency/
+  `Cargo.lock`/lab image change. Help is plain ASCII, bounded, no ANSI/env/
+  filesystem lookup; `--runtime-dir DIR is currently required (no session
+  discovery yet)` is documented for runtime-directory commands. `pikes
+  --help`/`-h`/`help` exit 0 on stdout; `help COMMAND` and `COMMAND --help`/
+  `-h` work for all 19 registered commands including pre-existing control
+  commands; help wins over other flags; unknown/extra help exits 1 on bounded
+  stderr. `pikes completions <bash|zsh|fish>` writes static scripts (<64 KiB,
+  no writes/exec/autodetection/env/ANSI) to stdout exit 0 and rejects missing/
+  unknown/extra arguments exit 1 on stderr. Tests: five new
+  `tests/cli_presentation.rs` binary tests (top-level help, all-command help,
+  unknown/extra help, deterministic shell-specific completions, completion arg
+  errors), four new pure `src/cli/help.rs` unit tests (registry uniqueness/
+  plainness, runtime-dir note, bounded plain rendering/unknown lookup,
+  sanitized bounded unknown error) and four new pure `src/cli/completions.rs`
+  unit tests (deterministic bounded scripts/markers/coverage, quote escaping,
+  argument validation, sanitized bounded invalid-shell error);
+  `tests/architecture_budget.rs` requires both new files.
+- **Validation (fresh bounded lab, serial, `./lab/run` only):**
+  `./lab/run doctor` -> `doctor-1798507034` **PASS**; `./lab/run fmt` ->
+  `fmt-1798507037` **PASS** and final `fmt-1798507121` **PASS**;
+  `./lab/run clippy` -> `clippy-1798507049` **PASS**; feature clippy
+  `./lab/run shell -- sh -c 'cargo clippy --locked --offline -j 2 --all-targets
+  --features lab-hooks -- -D warnings'` -> `shell-1798507127` **PASS**; focused
+  client integration `shell-1798507053` **20 passed / 0 failed** (prior 15 +
+  5); focused bin unit `shell-1798507059` **36 passed / 0 failed** (prior 28
+  + 8); pre-revision architecture measurement `shell-1798507064` **FAIL**
+  (client 3,116 > old 2,360; deployment 51,829 > old 51,600) preserved
+  honestly; pre-revision `./lab/run footprint` -> `footprint-1798507072`
+  `budget_verdict=yes` (5,324,264/5,340,000 B, 15,736 B headroom); after
+  deliberate measured revisions `./lab/run budget` -> `budget-1798507096`
+  **PASS** (`budget_verdict=PASS`, duration 11 s, peak 484,798,464 B, oom 0;
+  ready RSS 4,720/6,144 KiB; idle CPU 0 ns/ctx 0; architecture 6/6); full
+  `./lab/run test` -> `test-1798507144` **551 passed / 0 failed / 46 ignored**
+  (prior 538/0/46; +13 default tests; duration 41 s, peak 431,435,776 B, oom 0);
+  final `./lab/run footprint` -> `footprint-1798507195`
+  **`budget_verdict=yes`** (baseline RSS 4,624/6,144 KiB).
+- **Budget/footprint (deliberate measured revisions, same commit):** client
+  presentation **3,116/3,250 SLOC** (`wait.rs` 856, `help.rs` 644, `status.rs`
+  430, `events.rs` 381, `mod.rs` 252, `completions.rs` 208, `style.rs` 206,
+  `watch.rs` 139; was 2,261/2,360; ceiling 2,360 -> 3,250, 134 headroom ~4.3%);
+  authority **41,628/42,500 SLOC** in 48 files (ceiling unchanged; baseline
+  41,629, net -1 main wiring; no authority hot-path source change),
+  `src/session/mod.rs` raw **6,816/6,830**, focused `control.rs` 3,013/3,060,
+  `control_presentation.rs` 464/475, `control_plane.rs` 2,021/2,050,
+  `control_cli.rs` 1,243/1,260 unchanged; renderer 1,936/1,980, nested
+  presenter 1,214/1,225, adapter Rust 3,935/4,030, Lua shim 777/800;
+  deployment **51,829/52,900 SLOC** (authority 41,628 + renderer 1,936 + nested
+  1,214 + adapter 3,935 + client 3,116; was 50,975/51,600; ceiling 51,600 ->
+  52,900, 1,071 headroom ~2.1%). Binary footprint: authority unstripped
+  **36,049,208/37,300,000 B**, stripped **4,192,168/4,220,000 B** (27,832 B
+  ~0.66% headroom; authority binary ceilings unchanged), Lua adapter
+  2,074,896/2,500,000 and 616,920/1,048,576 B, Hyprland adapter
+  1,848,240/1,925,000 and 515,176/536,000 B unchanged, combined deployment
+  stripped **5,324,264/5,430,000 B** (was 5,229,352/5,340,000; ceiling
+  5,340,000 -> 5,430,000, 105,736 B ~2.0% headroom); deps 64 normal / 70 all /
+  125 lock; hook strings absent. Ceiling revisions/rationale are in
+  `lab/budgets.env`, `docs/architecture-budget.md`, `docs/decisions.md` D157
+  and `docs/contracts.md` §66.
+- **Non-claims:** no session discovery; no shell completion execution in an
+  interactive bash/zsh/fish session, no dynamic completion calls/command
+  execution/file writes/config autodetection/environment data/timestamps/ANSI
+  in scripts; static token hints only; no canonical protocol, authority hot
+  path, worker, policy, control-plane or plain/JSON runtime output change; no
+  new crate/dependency/`Cargo.lock`/lab image change; internal lab-only
+  commands are not in the user-facing registry; no-argument/unknown-command
+  `pikes` still prints usage on stderr and exits 2.
+- **Reverse if:** any registered help invocation exits nonzero, writes stderr,
+  emits ANSI or returns JSON; unknown `help` exits 0; help/completion metadata
+  drifts from actual syntax or omits the runtime-directory discovery note;
+  completion scripts become non-deterministic, write files, invoke external
+  commands, embed environment/time data or ANSI, or reject valid shells/
+  missing/unknown/extra arguments incorrectly; `control_cli` grows beyond
+  budget or non-help CLI behavior/error tests change.

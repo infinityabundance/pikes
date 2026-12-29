@@ -127,11 +127,12 @@ and 1 for `ok:false`/transport failure; `validate` reports `valid:false` with
 
 ### Client-only presentation commands (binary-only, not authority protocol)
 
-`pikes wait`, `pikes events --follow/--jsonl` and `pikes watch` live only in
-the `pikes` binary (`src/cli/**`, excluded from trusted authority SLOC and
-absent from `pikes::*`). They poll the existing read-only `events`, `inspect`
-and `status` endpoints; they add no authority protocol, watcher, thread,
-queue or policy behavior. Client-derived schemas (`pikes-wait/1`,
+`pikes wait`, `pikes events --follow/--jsonl`, `pikes watch`, the shared help
+registry and static shell completions live only in the `pikes` binary
+(`src/cli/**`, excluded from trusted authority SLOC and absent from `pikes::*`).
+They poll the existing read-only `events`, `inspect` and `status` endpoints or
+render static client metadata; they add no authority protocol, watcher,
+thread, queue or policy behavior. Client-derived schemas (`pikes-wait/1`,
 `pikes-watch/1`, `pikes-status/1`) are convenience envelopes, not canonical
 authority control schemas.
 
@@ -185,6 +186,29 @@ authority control schemas.
   uses the styled status block; `--json` is one compact `pikes-watch/1` line
   per changed frame with no ANSI. No spinner, clear screen or alternate
   screen; transport/parse errors exit 1.
+- **Help and completions (D157, client-only):** `src/cli/help.rs` is one closed
+  registry for the 19 user-facing commands (`status`, `wait`, `watch`, `events`,
+  `capabilities`, `inspect`, `validate`, `apply`, `rollback`, `capture`,
+  `input`, `diagnose`, `ctl`, `session`, `session-supervisor`, `worker`,
+  `omarchy-adapter`, `help`, `completions`) used by top-level help,
+  per-command help and completions. `pikes --help`/`-h`/`help` prints concise
+  top-level help to stdout and exits 0; `pikes help COMMAND` and
+  `pikes COMMAND --help`/`-h` print focused plain help (including
+  `usage: pikes <cmd>`) to stdout and exit 0 for every registered command,
+  with help winning over other flags (`events --follow --help`,
+  `status --help --json` stays plain help). Unknown help exits 1 with bounded
+  sanitized stderr and empty stdout; normal plain/JSON runtime output and error
+  parsing are unchanged and `src/control_cli.rs` is untouched. Commands taking
+  `--runtime-dir DIR` document that it is currently required because there is
+  still no session discovery. `src/cli/completions.rs` renders static,
+  deterministic, bounded (below 64 KiB) bash (`_pikes` +
+  `complete -F _pikes pikes`), zsh (`#compdef pikes`, `_arguments`/`compadd`)
+  and fish (`complete -c pikes ...`) scripts from the same registry: `pikes
+  completions bash|zsh|fish` writes to stdout and exits 0; missing, unknown or
+  extra arguments exit 1 with clear stderr and empty stdout. Scripts contain no
+  environment/user data, timestamps, ANSI, file writes, config autodetection or
+  command execution; no completion is executed by the service and no new crate
+  or authority behavior is added.
 
 ### `capabilities`
 

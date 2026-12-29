@@ -646,6 +646,8 @@ fn client_presentation_is_separate_and_bounded() {
         "src/cli/wait.rs",
         "src/cli/events.rs",
         "src/cli/watch.rs",
+        "src/cli/help.rs",
+        "src/cli/completions.rs",
     ] {
         assert!(
             manifest.join(required).is_file(),
