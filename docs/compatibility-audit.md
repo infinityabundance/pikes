@@ -1234,3 +1234,36 @@ values must be `verified:<outcome>[:<mechanism>]` in the differential gate.
   parity, physical GPU/DRM/seat/login not verified/implemented. See
   `docs/decisions.md` D190, `docs/evidence.md` D190 and `docs/contracts.md`
   §91.
+- **D192 follow-up — scripted Omarchy working-day acceptance court:**
+  `tests/working_day_court.rs` (`./lab/run working-day-court`) runs a bounded
+  software-headless working day against real unmodified consumers and emits
+  `working-day-court-summary.txt`: 26 scenario lines = **18 PASS / 3 SKIP /
+  5 BLOCKED / 0 FAIL**, two deterministic runs (`working-day-court-
+  1798566851`/`-1798566874`, 18/3/5/0, peaks 604,532,736 B and 346,263,552 B,
+  oom_kill=0). PASS (`claim=pikes_only`): foot PTY key/numpad bytes, GTK3/Qt6
+  editing logs, DE/FR keymaps and Unicode/AltGr restore, `pikes control input
+  text` under US/DE/FR, two-foot tiling/split/swap/maximize/fullscreen/
+  workspace/D185 resize pixel oracle/D188 focus-remembered-visible truth,
+  `SUPER+S` scratchpad + D190 qconsole dim 153/panel `40,0,240x120`/hide
+  byte-exact, worker SIGKILL recovery with retained real app connection/
+  window/keymap/frame and 4 ms detect / 4 ms recover wall, lock input
+  isolation/text refusal/unlock resume, unmodified Quickshell 0.3.2 shell
+  baseline/workspace and special events/`SUPER+SPACE` menu/stock clipboard
+  history, private `hyprctl` read queries (`activewindow`/`activeworkspace`/
+  `cursorpos` plain+JSON), Lua adapter reload (valid gen2, malformed keeps
+  last-known-good). SKIP `file_manager`, `theme_live_apply`,
+  `physical_gpu_drm_seat_login`; BLOCKED `browser_workflow`,
+  `notifications_and_portal`, `screenshot_and_capture_tools`,
+  `idle_inhibitors_and_logind`, `differential_vs_hyprland` (no pinned
+  Hyprland reference container/guest in primary image; no new image build
+  authorized; no parity claimed). A genuine renderer defect was fixed:
+  `src/backend/worker.rs::finish_scene` now marks full-output damage when the
+  max layer dim changes (empty special show/hide stale background), with
+  default regression `tests/renderer_dim_recompose.rs`; software dim-background
+  calculation consolidated. Lab memory ceiling is now `16g`
+  (`memory.max=17179869184` in all fresh runs); authority 43,428/43,600,
+  renderer 1,979/1,980, adapter 4,397/4,400, deployment 54,236/54,400 SLOC;
+  full `test-1798566754` 623/0/50. No full stock Omarchy, browser, portal,
+  physical or differential Hyprland certification claim. See
+  `docs/decisions.md` D192, `docs/evidence.md` D192 and `docs/contracts.md`
+  §93.

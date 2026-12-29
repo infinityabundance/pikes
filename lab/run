@@ -980,6 +980,14 @@ cmd_usability_court() {
         cargo test --locked --offline --features lock-fixture,lab-hooks -j "$PIKES_CARGO_JOBS" --test usability_court -- --ignored --test-threads=1 --nocapture
 }
 
+cmd_working_day_court() {
+    require_image; compute_budget; refuse_budget; check_disk
+    [ -f "$ROOT/Cargo.toml" ] || die "no Cargo.toml in repository yet"
+    _out="$(artifact_dir working-day-court)"
+    run_bounded "working-day-court" "$PIKES_IMAGE_TAG" "1000:1000" "none" "$PIKES_WORKING_DAY_COURT_TIMEOUT" "$_out" "ro" -- \
+        cargo test --locked --offline --features lock-fixture,lab-hooks -j "$PIKES_CARGO_JOBS" --test working_day_court -- --ignored --test-threads=1 --nocapture
+}
+
 cmd_layer_court() {
     require_image; compute_budget; refuse_budget; check_disk
     [ -f "$ROOT/Cargo.toml" ] || die "no Cargo.toml in repository yet"
@@ -2852,6 +2860,7 @@ case "$cmd" in
     agent-input-court) cmd_agent_input_court "$@" ;;
     real-apps-court) cmd_real_apps_court "$@" ;;
     usability-court) cmd_usability_court "$@" ;;
+    working-day-court) cmd_working_day_court "$@" ;;
     layer-court) cmd_layer_court "$@" ;;
     lock-court) cmd_lock_court "$@" ;;
     fallback-court) cmd_fallback_court "$@" ;;
@@ -2940,6 +2949,13 @@ commands:
               installs with AltGr and dead-key probe, live layout switch,
               Omarchy media/brightness/PRINT token install + dispatch proof,
               worker-kill recovery and lock input isolation with exact app logs
+  working-day-court  run the scripted Omarchy working-day acceptance court
+              offline in the pinned image: real GTK3/Qt6/foot editor, terminal,
+              layout, window-management, lock and recovery scenarios; pinned
+              unmodified Quickshell shell launcher/bar/dock/workspace/special
+              events and stock clipboard history; real Lua adapter reload;
+              bounded SKIP/BLOCKED lines for absent browser/file manager/
+              notifications/screenshot/theme-live/Hyprland reference paths
   layer-court run the M1.3 real unmodified layer-shell panel (waybar) + real
               terminal (foot) court: exclusive zones, stacking, Omarchy theme
               pixel checks and worker-kill preservation inside the bounded container

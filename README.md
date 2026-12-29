@@ -73,38 +73,45 @@ accelerated-recovery proof. Detailed recovery contracts and limits are in
 ## Measured performance and footprint
 
 All measurements below were taken in the bounded Docker lab (software-headless
-unless labeled guest QEMU TCG synthetic), under 4 GiB RAM / zero swap / 2 CPUs
-/ 256 PIDs. They are bounded lab regression readings, not general performance
-superiority, hardware/native SLOs or physical validation.
+unless labeled guest QEMU TCG synthetic), under the maintainer-required
+**16 GiB RAM ceiling** (`PIKES_MEMORY_CEILING=16g`, `memory.max=17179869184`) /
+zero swap / 2 CPUs / 256 PIDs. They are bounded lab regression readings, not
+general performance superiority, hardware/native SLOs or physical validation.
+The 16 GiB ceiling is an OOM-headroom override only; CPU, PIDs, Cargo jobs and
+network isolation are unchanged.
 
 | Metric | Latest measured value | Source |
 |---|---|---|
-| Authority binary, stripped | **4,239,896 B** (~4.04 MiB), ceiling 4,300,000 B | D166 `budget-1798519703` / `footprint-1798519712` |
-| Authority binary, unstripped | **36,329,440 B**, ceiling 37,300,000 B | D166 same |
-| Complete stripped deployment | **5,371,992 B** (~5.12 MiB), ceiling 5,430,000 B | D166 same |
-| Authority ready RSS (no clients) | **4,824 KiB** (`budget`, 0.1 s settle); **4,820 KiB** (`footprint`, immediate `phase=running` sample); ceiling 6,144 KiB | D166 `budget-1798519703` / `footprint-1798519712` |
-| Idle CPU / context switches | **0 ns / 0** over the idle window | D166 `budget-1798519703` |
-| Production authority size | **42,081 / 42,500 SLOC** in 48 files | D166 `budget-1798519703` |
-| Dependencies | **64 normal / 70 all / 125 lock** unique packages | D166 `footprint-1798519712` |
-| Default test suite | **580 passed / 0 failed / 46 ignored** (40 s) | D166 `test-1798519659` |
+| Authority binary, stripped | **4,288,576 B** (~4.09 MiB), ceiling 4,300,000 B | D192 `budget-1798566686` / `footprint-1798566751` |
+| Authority binary, unstripped | **36,598,872 B**, ceiling 37,300,000 B | D192 same |
+| Complete stripped deployment | **5,450,488 B** (~5.20 MiB), ceiling 5,500,000 B | D192 same |
+| Authority ready RSS (no clients) | **4,664 KiB** (`budget`, 0.1 s settle); **4,668 KiB** (`footprint`, immediate `phase=running` sample); ceiling 6,144 KiB | D192 `budget-1798566686` / `footprint-1798566751` |
+| Idle CPU / context switches | **0 ns / 0** over the idle window | D192 `budget-1798566686` |
+| Production authority size | **43,428 / 43,600 SLOC** in 49 files | D192 `budget-1798566686` |
+| Adapter / renderer / deployment SLOC | **4,397/4,400** adapter Rust, **1,979/1,980** renderer, **54,236/54,400** deployment | D192 `budget-1798566686` |
+| Dependencies | **64 normal / 70 all / 125 lock** unique packages | D192 `footprint-1798566751` |
+| Default test suite | **623 passed / 0 failed / 50 ignored** (86 s, peak 2,910,429,184 B, oom 0) | D192 `test-1798566754` |
+| Scripted working-day court | **PASS 18/0** (3 SKIP, 5 BLOCKED; 26 scenarios, two deterministic runs; peaks 604,532,736 B / 346,263,552 B, oom 0) | D192 `working-day-court-1798566851` / `-1798566874` |
 | Extended 100,000-recovery campaign | **100,000 / 100,000**, zero forbidden frames/reconnects/stale accepts (4 × 25,000 shards) | D163 `primitives-campaign-1798512787`, `1798513146`, `1798513507`, `1798513865` |
-| Real unmodified Omarchy shell court | **PASS 7/0** (slice + real shell + IPC/focus-grab/global-shortcut/toplevel-manager; 63.87 s) | D160 `omarchy-court-1798511177` |
-| Real Chromium court | **PASS 1/0**, Chromium 159 matrix **10/10** | D159 `browser-court-1798510875` |
-| Real GTK3/Qt6 court | **PASS 2/0**, GTK3/Qt6 matrix **10/10** + layer-bar | D159 `real-apps-court-1798510866` |
+| Real unmodified Omarchy shell court | **PASS 9/0** (real shell + IPC/workspace/special/focus-grab/global-shortcut/toplevel-manager/clipboard; 79 s, peak 388,448,256 B) | D192 `omarchy-court-1798566900` |
+| Real Chromium court | **PASS 1/0**, Chromium 159 matrix **10/10** (optional browser layer; not built in primary image) | D159 `browser-court-1798510875` |
+| Real GTK3/Qt6 court | **PASS 2/0**, GTK3/Qt6 matrix **10/10** + layer-bar (historical) | D159 `real-apps-court-1798510866` |
 | Seeded faults court | **PASS**, 101 recoveries each for `copy` and `arena` (1.79 s) | D160 `faults-1798511259` |
-| Lab environment check | **PASS** | D160 `doctor-1798511139` |
+| Lab environment check | **PASS** (`memory.max=17179869184`, swap 0) | D192 `doctor-1798565658` |
 
 The two RSS figures are independent no-client ready-state samples under the
 same 6,144 KiB ceiling: `budget` waits 0.1 s after `phase=running` before
 reading `/proc/<pid>/status`, while `footprint` reads immediately after
 `phase=running`; the difference is measurement timing/variance, not a
-regression or a second baseline. D164/D165/D166 changed production code and
-the table cites their fresh artifacts; the 100,000-recovery campaign above and
-the real-shell/real-apps/browser courts are cited from D163/D160/D159 because
-these increments did not alter the campaign schedule, shell or toolkit paths.
-QEMU TCG guest DRM/seat experiments remain synthetic guest evidence, not
-physical GPU/DRM/seat/login validation. See `docs/architecture-budget.md` for
-ceilings, historical measurements and non-claims.
+regression or a second baseline. D192 changed production code (a renderer
+dim-background damage fix) and the table cites its fresh budget/footprint,
+working-day, omarchy-court and test artifacts; the 100,000-recovery campaign,
+real-apps and browser courts are cited from D163/D160/D159 because these
+increments did not alter the campaign schedule, browser layer or toolkit
+fixture paths. QEMU TCG guest DRM/seat experiments remain synthetic guest
+evidence, not physical GPU/DRM/seat/login validation. See
+`docs/architecture-budget.md` for ceilings, historical measurements and
+non-claims; the remaining programme is in `TODO.md`.
 
 ## Installation and trial (bounded lab only)
 
@@ -114,12 +121,12 @@ run or test Pikes on the host or on a live desktop session.
 - **Prerequisites:** Docker on the host and the pinned lab image lock
   `lab/image.lock` (plus `lab/manifest.env` toolchain/pins). The lab container
   is unprivileged and network-disabled, has no host display/input/bus/device
-  or Docker-socket access, and enforces the memory/CPU/PID limits (reduced
-  automatically if needed to preserve host reserve). See `AGENTS.md` for the
-  full lab safety contract.
+  or Docker-socket access, and enforces the 16 GiB memory ceiling / zero
+  added swap / 2 CPUs / 256 PIDs limits (reduced automatically if needed to
+  preserve host reserve). See `AGENTS.md` for the full lab safety contract.
 - **First check (always first):** `./lab/run doctor` verifies Docker, cgroup
-  limits, host reserve, image pin and isolation. Fresh D160 result:
-  **PASS** (`doctor-1798511139`).
+  limits, host reserve, image pin and isolation. Fresh D192 result:
+  **PASS** (`doctor-1798565658`, `memory.max=17179869184`).
 - **Build and default tests:**
 
   ```sh
@@ -138,14 +145,29 @@ run or test Pikes on the host or on a live desktop session.
 
   ```sh
   ./lab/run real-apps-court
-  ./lab/run browser-court   # optional cached Chromium browser layer
+  ./lab/run browser-court        # optional cached Chromium browser layer
   ./lab/run omarchy-court
+  ./lab/run usability-court
+  ./lab/run working-day-court    # scripted real-consumer working day (D192)
   ```
 
   `browser-court` skips cleanly when the optional pinned browser layer has not
-  been built; no network phase is run unless explicitly authorized. Fresh D160
-  `./lab/run omarchy-court` result: **PASS 7/0**
-  (`omarchy-court-1798511177`).
+  been built; no network phase is run unless explicitly authorized. Fresh D192
+  `./lab/run omarchy-court` result: **PASS 9/0**
+  (`omarchy-court-1798566900`). `./lab/run working-day-court`
+  (`D192`) runs the scripted real-consumer working day offline, writes and
+  prints `working-day-court-summary.txt` under `lab/artifacts/<run>/`, and
+  reports **PASS 18 / SKIP 3 / BLOCKED 5 / FAIL 0** across 26 scenarios: real
+  foot/GTK3/Qt6 editing and terminal keys, DE/FR layouts, agent text input,
+  window management/keyboard resize/special workspace/qconsole pixels (D190),
+  renderer-worker SIGKILL recovery, lock input isolation, unmodified pinned
+  Quickshell shell baseline/events/global-shortcut menu/stock clipboard
+  history, closed `hyprctl` reads and real Lua adapter reload. SKIP/BLOCKED
+  lines honestly record absent capabilities (browser layer not built,
+  file manager, notifications/portal, screenshot tools, logind/idle
+  inhibitors, live theme apply, physical GPU/DRM/seat/login, and live
+  differential Hyprland reference — no parity is claimed). See
+  `docs/evidence.md` D192 and `docs/contracts.md` §93.
 
 - **Explicit network phases are separate:** `image`, `fetch`, `browser-image`
   and `compat-image` build/fetch pinned artifacts or dependencies and require
@@ -189,6 +211,10 @@ and `./lab/run help`.
 
 ## Documentation
 
+- `TODO.md` — concise remaining programme (P0/P1/P2) linked to the
+  Compatibility Atlas, contracts and gates (post-D192).
+- `docs/Compatibility Atlas/Pikes-D186-Omarchy-Compatibility-Atlas.md` —
+  source-derived Omarchy consumer matrix and phased roadmap.
 - `docs/positioning.md` — positioning, Arcan prior art, layer ownership and
   non-claims.
 - `docs/compatibility-profile.md` — Laboratory vs Target compatibility

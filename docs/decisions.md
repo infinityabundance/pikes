@@ -14066,3 +14066,102 @@ integration or model is implemented.
   the shim accepts malformed/out-of-range/control responses or
   unmodeled plain forms, locked reads mutate state, or any existing
   query/event/lock/recovery behavior regresses.
+
+## D192 — Scripted Omarchy working-day acceptance court
+
+- **Scope: test-only acceptance court plus one renderer damage fix.**
+  `tests/working_day_court.rs` is a single bounded `#[ignore = "run via
+  ./lab/run working-day-court ..."]` summary test (`omarchy_working_day_court_summary`)
+  that runs a normal working-day slice against the production
+  software-headless authority inside the pinned offline lab image and emits
+  `working-day-court-summary.txt` with `PASS`/`SKIP(reason)`/`BLOCKED(reason)`
+  lines, `claim=pikes_only|differential_reference` labels and independent
+  oracles. No new crate, dependency, image, protocol, command or diagnose
+  field; no production behavior change beyond the renderer fix below.
+- **Court scenarios (26 lines: 18 PASS, 3 SKIP, 5 BLOCKED, 0 FAIL at D192).**
+  Real consumers: foot 1.29.0 PTY exact bytes for function keys/control
+  sequences/numeric keypad; GTK3 3.24.52 and Qt6 6.12.1 fixture log oracles
+  for typing/Delete/Home/End/selection/arrows; DE/FR keymaps installed and
+  restored with exact Unicode/AltGr typing; `pikes control input text` under
+  US/DE/FR across GTK3/Qt6/foot with physical layout probes; two real foot
+  terminals for tile/split/focus/swap/maximize/fullscreen/workspace
+  navigation/move, D185 keyboard resize with exact geometry and boundary
+  pixel oracle, D188 remembered/focused/visible truth; pinned `SUPER+S`
+  scratchpad and `special:qconsole` D190 dimmed underlay `153`, panel
+  `40,0,240x120`, byte-exact hide restore; renderer worker SIGKILL recovery
+  during active foot with retained connections/window state/keymap/frame
+  exactness and detection vs recovery timings; lock input isolation/text
+  refusal/unlock resume; unmodified pinned Quickshell 0.3.2 shell with
+  `pikes-compat-hypr` + `pikes-compat-lua` (5 layers, usable
+  `0,26,320,214`, workspace and special-workspace events, `SUPER+SPACE`
+  global-shortcut menu geometry/pixels, stock clipboard history text,
+  `wl-paste` roundtrip); private `hyprctl` shim read queries
+  (`activewindow`/`activeworkspace`/`cursorpos` plain+JSON); real Lua adapter
+  reload (valid generation, alias execution, malformed keeps last-known-good,
+  restore). Honest bounded lines: SKIP `file_manager`, `theme_live_apply`,
+  `physical_gpu_drm_seat_login`; BLOCKED `browser_workflow`,
+  `notifications_and_portal`, `screenshot_and_capture_tools`,
+  `idle_inhibitors_and_logind`, `differential_vs_hyprland` (no pinned
+  Hyprland reference container; no image build authorized; no parity claim).
+- **Genuine bug found and fixed: stale dimmed background on special show/hide.**
+  In `src/backend/worker.rs::finish_scene`, showing/hiding an empty special
+  workspace changes the global max `LayerMeta.dim` but can leave layer order
+  and per-layer rects unchanged, so damage computed only from layer diffs
+  skipped the full-screen dim overlay reduction and left background pixels
+  outside layer rects undimmed/stale. `finish_scene` now marks full-output
+  damage when `old_metas` max dim differs from `next` max dim; the software
+  background dim calculation is consolidated in `src/backend/software.rs` to
+  stay within renderer SLOC budget. New default regression
+  `tests/renderer_dim_recompose.rs::special_dim_background_damage_recomposes_full_frame`
+  fixes the contract (`docs/contracts.md` §93).
+- **Changes.** `tests/working_day_court.rs`,
+  `tests/renderer_dim_recompose.rs`, `src/backend/worker.rs` (+3 SLOC),
+  `src/backend/software.rs` (consolidation), `lab/manifest.env`,
+  `lab/run`, docs (`docs/decisions.md` D192, `docs/evidence.md` D192,
+  `docs/contracts.md` §93, `docs/architecture-budget.md`,
+  `docs/compatibility-audit.md`, `docs/compatibility-profile.md`,
+  `docs/compatibility.md`, Compatibility Atlas, `README.md`, `TODO.md`).
+  The pre-existing uncommitted lab scaffold (`cmd_working_day_court`,
+  dispatch, help, `PIKES_WORKING_DAY_COURT_TIMEOUT=1200`) is included, as is
+  the maintainer-required `PIKES_MEMORY_CEILING=16g` override; doctor confirms
+  `memory.max=17179869184` for every fresh run.
+- **Tests/evidence.** Fresh bounded lab: `doctor-1798565658` PASS
+  (`memory.max=17179869184`, swap 0); `fmt-fix-1798566663`/`clippy-1798566668`
+  PASS and final-tree `fmt-fix-1798567134`/`fmt-1798567138`/
+  `clippy-1798567141` PASS; `./lab/run working-day-court` PASS twice on the
+  final tree (`working-day-court-1798566851` 18/3/5/0 elapsed_ms=14988 peak
+  604,532,736 B oom_kill=0; `working-day-court-1798566874` 18/3/5/0
+  elapsed_ms=15102 peak 346,263,552 B oom_kill=0) plus post-fmt
+  `working-day-court-1798567144` PASS (18/3/5/0, elapsed_ms=15129, peak
+  348,237,824 B, oom_kill=0); `renderer_dim_recompose`
+  (`shell-1798566641`, 1/0); full `test-1798566754` **623 passed / 0 failed /
+  50 ignored** (86 s, peak 2,910,429,184 B, oom 0); `budget-1798566686` PASS
+  (`budget_verdict=PASS`, peak 1,300,348,928 B, oom 0);
+  `footprint-1798566751` PASS (`budget_verdict=yes`, baseline RSS 4,668/6,144
+  KiB); affected courts `usability-court-1798566892` PASS,
+  `omarchy-court-1798566900` PASS 9/0, `lua-adapter-court-1798566983` PASS,
+  `lock-court-1798566991` PASS 4/0, `wm-court-1798566995` PASS 2/0,
+  `capture-court-1798566998` PASS 1/0. Exact artifacts in `docs/evidence.md`
+  D192.
+- **Budgets.** No ceiling revised: authority 43,428/43,600; adapter Rust
+  4,397/4,400; Lua shim 798/800; renderer **1,978 -> 1,979/1,980**;
+  nested presenter 1,268/1,300; client presentation 3,164/3,300;
+  deployment 54,235 -> **54,236/54,400 SLOC**; authority stripped 4,287,904 ->
+  **4,288,576/4,300,000 B**; deployment stripped 5,449,816 ->
+  **5,450,488/5,500,000 B**; API/test-only court files are not counted in
+  production SLOC.
+- **Remaining unverified / SKIPs.** No Chromium/browser layer (no build
+  authorized), no file manager, notifications/portal/DBus, screenshot tools,
+  logind/idle inhibitors, theme live apply, physical GPU/DRM/seat/login, and
+  no live pinned Hyprland differential reference. `differential_vs_hyprland`
+  is BLOCKED with that exact reason; all PASS lines are `claim=pikes_only`
+  software-headless 320x240 slice evidence, not full stock Omarchy or
+  drop-in certification. Some stock scripts/actions remain unmodeled.
+- **Reverse if:** the court stops emitting a bounded artifact with honest
+  result/claim lines, any scenario oracle becomes non-independent or depends
+  on a fabricated success log, the dim-background regression test fails or
+  special show/hide leaves stale background pixels, worker recovery during a
+  real app loses connections/window state/keymap/frame exactness, lock leaks
+  input, the unmodified shell/adapter/Lua reload/clipboard/hyprctl lines
+  regress, or absent capabilities are reported as PASS instead of
+  SKIP/BLOCKED.

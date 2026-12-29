@@ -1,0 +1,5538 @@
+//! Bounded scripted Omarchy working-day acceptance court (ignored; run via
+//! `./lab/run working-day-court`).
+//!
+//! Exercises a normal working-day slice inside the pinned offline lab image
+//! against the production Pikes software-headless authority, and records an
+//! honest artifact with PASS / SKIP(reason) / BLOCKED(reason) lines and
+//! independent oracles (real application logs, PTY byte proof, authority
+//! layout/focus truth, exact output pixels, real pinned Quickshell shell and
+//! external compatibility adapters).
+//!
+//! Scope: software-headless 320x240, synthetic trusted input source, pinned
+//! sparse Omarchy v4.6.3 fixture at /usr/share/omarchy, Quickshell 0.3.2,
+//! foot 1.29.0, GTK3, Qt6, wayland/wl-clipboard and Lua 5.5.1. This is NOT
+//! physical GPU/DRM/seat/login or full stock Omarchy certification; absent
+//! capabilities are reported as bounded SKIP/BLOCKED lines.
+
+#![allow(dead_code)]
+
+mod common;
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::{self, DirBuilder, File};
+use std::io::{ErrorKind, Read, Write};
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use common::capture::{array_field, bool_field, str_field, u64_field};
+use common::{
+    dim_color, expected_empty_output, parse_layer_layout, parse_usable_area, parse_wm_layout,
+    wait_until, FixtureClient, LayerLayoutEntry, LockFixtureClient, SessionProc, WmLayoutEntry,
+};
+use pikes::core::control::{
+    validate_response_envelope, ControlAction, ControlCommand, InspectTarget, JsonValue,
+};
+use pikes::core::theme::{parse_omarchy_colors, rgb_to_xrgb_bytes, xrgb_bytes_to_hex};
+use pikes::core::{OUTPUT_HEIGHT, OUTPUT_WIDTH};
+use pikes::output::OutputHeader;
+use rustix::process::{kill_process, Pid, Signal};
+
+const T: Duration = Duration::from_secs(10);
+const APP_T: Duration = Duration::from_secs(20);
+const LOG_T: Duration = Duration::from_secs(10);
+const STEP_BOUND: Duration = Duration::from_secs(20);
+
+const OMARCHY_PATH: &str = "/usr/share/omarchy";
+const PINNED_CONFIG: &str = "/usr/share/omarchy/config/hypr";
+const PINNED_TERM_LIST: &str =
+    "/usr/share/omarchy/default/xdg-terminal-exec/hyprland-xdg-terminals.list";
+const THEME_PATH: &str = "/usr/share/omarchy/themes/tokyo-night/colors.toml";
+const REAL_SHELL_PATH: &str = "/usr/share/omarchy/shell";
+const REAL_SHELL_QML: &str = "/usr/share/omarchy/shell/shell.qml";
+
+const GTK_APP_ID: &str = "pikes-gtk-fixture";
+const QT_APP_ID: &str = "pikes-qt-fixture";
+const GTK_APP_SRC: &str = include_str!("fixtures/gtk_app.c");
+const QT_APP_SRC: &str = include_str!("fixtures/qt_app.cpp");
+const TERMINAL_KEYS_SRC: &str = include_str!("fixtures/terminal_keys.c");
+
+const BTN_LEFT: u32 = 272;
+const MOD_SHIFT: u32 = 1;
+const MOD_CTRL: u32 = 4;
+const MOD_ALT: u32 = 8;
+const MOD_NUMLOCK: u32 = 16;
+const MOD_SUPER: u32 = 64;
+const MOD_SUPER_SHIFT: u32 = MOD_SUPER | MOD_SHIFT;
+const MOD_SUPER_CTRL: u32 = MOD_SUPER | MOD_CTRL;
+const MOD_SUPER_ALT: u32 = MOD_SUPER | MOD_ALT;
+const MOD_ALTGR: u32 = 128;
+
+const KEY_ESC: u32 = 1;
+const KEY_ESCAPE: u32 = 1;
+const KEY_1: u32 = 2;
+const KEY_2: u32 = 3;
+const KEY_FR_2: u32 = 3;
+const KEY_FR_0: u32 = 11;
+const KEY_MINUS: u32 = 12;
+const KEY_EQUAL: u32 = 13;
+const KEY_DE_SS: u32 = 12;
+const KEY_BACKSPACE: u32 = 14;
+const KEY_TAB: u32 = 15;
+const KEY_Q: u32 = 16;
+const KEY_W: u32 = 17;
+const KEY_E: u32 = 18;
+const KEY_R: u32 = 19;
+const KEY_T: u32 = 20;
+const KEY_Y: u32 = 21;
+const KEY_I: u32 = 23;
+const KEY_O: u32 = 24;
+const KEY_P: u32 = 25;
+const KEY_DE_U_UMLAUT: u32 = 26;
+const KEY_RETURN: u32 = 28;
+const KEY_LEFTCTRL: u32 = 29;
+const KEY_A: u32 = 30;
+const KEY_S: u32 = 31;
+const KEY_D: u32 = 32;
+const KEY_F: u32 = 33;
+const KEY_H: u32 = 35;
+const KEY_J: u32 = 36;
+const KEY_K: u32 = 37;
+const KEY_L: u32 = 38;
+const KEY_DE_O_UMLAUT: u32 = 39;
+const KEY_DE_A_UMLAUT: u32 = 40;
+const KEY_CODE49: u32 = 41;
+const KEY_LEFTSHIFT: u32 = 42;
+const KEY_Z: u32 = 44;
+const KEY_X: u32 = 45;
+const KEY_C: u32 = 46;
+const KEY_V: u32 = 47;
+const KEY_B: u32 = 48;
+const KEY_KPMULTIPLY: u32 = 55;
+const KEY_SPACE: u32 = 57;
+const KEY_F1: u32 = 59;
+const KEY_F5: u32 = 63;
+const KEY_NUMLOCK: u32 = 69;
+const KEY_KP7: u32 = 71;
+const KEY_KP8: u32 = 72;
+const KEY_KP9: u32 = 73;
+const KEY_KPSUBTRACT: u32 = 74;
+const KEY_KP4: u32 = 75;
+const KEY_KP5: u32 = 76;
+const KEY_KP6: u32 = 77;
+const KEY_KPADD: u32 = 78;
+const KEY_KP1: u32 = 79;
+const KEY_KP2: u32 = 80;
+const KEY_KP3: u32 = 81;
+const KEY_KP0: u32 = 82;
+const KEY_KPDECIMAL: u32 = 83;
+const KEY_F12: u32 = 88;
+const KEY_KPDIVIDE: u32 = 98;
+const KEY_RIGHTALT: u32 = 100;
+const KEY_HOME: u32 = 102;
+const KEY_UP: u32 = 103;
+const KEY_LEFT: u32 = 105;
+const KEY_RIGHT: u32 = 106;
+const KEY_END: u32 = 107;
+const KEY_DOWN: u32 = 108;
+const KEY_DELETE: u32 = 111;
+
+const LOCK_COL: [u8; 4] = [0x12, 0x34, 0x56, 0xFF];
+
+const HYPR_SIGNATURE: &str = "pikes-working-day";
+const HYPR_STATUS_JSON: &str = "{\"configProvider\":\"lua\"}";
+
+const REAL_SHELL_BAR_ROWS: usize = 26;
+const REAL_SHELL_BAR_NAME_LEN: usize = 11; // "omarchy-bar"
+const REAL_SHELL_BOTTOM_NAME_LEN: usize = 16;
+const REAL_SHELL_BACKGROUND_NAME_LEN: usize = 18;
+const REAL_SHELL_PANEL_NAME_LEN: usize = 21;
+const REAL_SHELL_MENU_NAME_LEN: usize = 12; // "omarchy-menu"
+const REAL_SHELL_DOCK_NAME_LEN: usize = 12; // "omarchy-dock"
+const REAL_SHELL_ANCHOR_TOP_SIDES: u32 = 1 | 4 | 8;
+const REAL_SHELL_ANCHOR_ALL: u32 = 1 | 2 | 4 | 8;
+const REAL_SHELL_ANCHOR_PANEL: u32 = 1 | 2 | 8;
+const REAL_SHELL_BAR_HEIGHT: u32 = 26;
+const REAL_SHELL_BAR_ZONE: i32 = 26;
+const REAL_SHELL_BOTTOM_HEIGHT: u32 = 39;
+const REAL_SHELL_PANEL_REQ_W: u32 = 394;
+const REAL_SHELL_PANEL_X: i32 = -74;
+const REAL_SHELL_USABLE_AREA: (i32, i32, u32, u32) = (0, 26, 320, 214);
+const REAL_SHELL_GLOBAL_SHORTCUT_COUNT: usize = 46;
+const REAL_SHELL_MIN_BAR_PIXELS: usize = 64;
+const REAL_SHELL_MIN_NON_BG_PIXELS: usize = 64;
+const REAL_SHELL_MENU_MIN_EXTRA_PIXELS: usize = 1024;
+
+static NEXT_QS_IPC: AtomicU64 = AtomicU64::new(0);
+
+fn hex_bytes(bytes: &[u8]) -> String {
+    let mut out = String::new();
+    for (index, byte) in bytes.iter().enumerate() {
+        if index > 0 {
+            out.push(' ');
+        }
+        out.push_str(&format!("{byte:02x}"));
+    }
+    out
+}
+
+fn bounded(text: &str) -> String {
+    let trimmed = text.trim();
+    if trimmed.len() <= 1200 {
+        return trimmed.to_string();
+    }
+    let start = trimmed.len() - 1200;
+    let start = (start..trimmed.len())
+        .find(|&i| trimmed.is_char_boundary(i))
+        .unwrap_or(trimmed.len());
+    format!("…{}", &trimmed[start..])
+}
+
+fn sh_quote(path: &Path) -> String {
+    let s = path.to_string_lossy();
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+fn fnv1a64(bytes: &[u8]) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for &b in bytes {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
+fn escaped_log(text: &str) -> String {
+    let mut out = Vec::new();
+    for &byte in text.as_bytes() {
+        match byte {
+            b'\n' => out.extend_from_slice(b"\\n"),
+            b'\r' => out.extend_from_slice(b"\\r"),
+            b'\\' => out.extend_from_slice(b"\\\\"),
+            0x00..=0x1f | 0x7f => out.extend_from_slice(format!("\\x{byte:02x}").as_bytes()),
+            other => out.push(other),
+        }
+    }
+    String::from_utf8(out).expect("utf8 escaped log")
+}
+
+fn write_text_artifact(summary: &str) {
+    for line in summary.lines() {
+        println!("working-day-court: {line}");
+    }
+    if let Some(dir) = std::env::var_os("PIKES_ARTIFACT_DIR") {
+        let dir = PathBuf::from(dir);
+        fs::create_dir_all(&dir).expect("create artifact dir");
+        let path = dir.join("working-day-court-summary.txt");
+        fs::write(&path, summary).expect("write working day court artifact");
+        println!("working-day-court artifact: {}", path.display());
+    }
+}
+
+fn foot_version() -> String {
+    let output = Command::new("foot")
+        .arg("--version")
+        .output()
+        .expect("run foot --version");
+    let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
+    text.push_str(&String::from_utf8_lossy(&output.stderr));
+    text.lines()
+        .find_map(|line| line.split_once("foot version:"))
+        .and_then(|(_, rest)| rest.split_whitespace().next())
+        .unwrap_or("unknown")
+        .to_string()
+}
+
+fn pkg_version(package: &str) -> String {
+    let output = Command::new("pkg-config")
+        .arg("--modversion")
+        .arg(package)
+        .output()
+        .unwrap_or_else(|e| panic!("run pkg-config --modversion {package}: {e}"));
+    assert!(
+        output.status.success(),
+        "pkg-config --modversion {package} failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect::<Vec<_>>()
+        .join("+")
+}
+
+fn pkg_args(package: &str, mode: &str) -> Vec<String> {
+    let mut args = vec![mode.to_string()];
+    args.extend(package.split_whitespace().map(str::to_string));
+    let output = Command::new("pkg-config")
+        .args(&args)
+        .output()
+        .unwrap_or_else(|e| panic!("run pkg-config {mode} {package}: {e}"));
+    assert!(
+        output.status.success(),
+        "pkg-config {mode} {package} failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8_lossy(&output.stdout)
+        .split_whitespace()
+        .map(str::to_string)
+        .collect()
+}
+
+fn compiler(name: &str) -> String {
+    let sbin = format!("/usr/sbin/{name}");
+    if Path::new(&sbin).exists() {
+        sbin
+    } else {
+        name.to_string()
+    }
+}
+
+fn compile_fixture(
+    dir: &Path,
+    source_name: &str,
+    source: &str,
+    binary_name: &str,
+    compiler_name: &str,
+    package: Option<&str>,
+    extra_flags: &[&str],
+) -> PathBuf {
+    fs::create_dir_all(dir).expect("create fixture build dir");
+    let source_path = dir.join(source_name);
+    fs::write(&source_path, source).expect("write fixture source");
+    let binary_path = dir.join(binary_name);
+    let mut args = vec![
+        "-O2".to_string(),
+        "-Wall".to_string(),
+        "-Wextra".to_string(),
+    ];
+    args.extend(extra_flags.iter().map(|flag| flag.to_string()));
+    args.push("-o".to_string());
+    args.push(binary_path.to_string_lossy().into_owned());
+    args.push(source_path.to_string_lossy().into_owned());
+    if let Some(package) = package {
+        args.extend(pkg_args(package, "--cflags"));
+        args.extend(pkg_args(package, "--libs"));
+    }
+    let output = Command::new(compiler(compiler_name))
+        .args(&args)
+        .env("TMPDIR", dir)
+        .output()
+        .unwrap_or_else(|e| panic!("spawn {compiler_name}: {e}"));
+    assert!(
+        output.status.success(),
+        "{compiler_name} fixture compile failed for {package:?}:\nargs={args:?}\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let mode = fs::metadata(&binary_path)
+        .expect("fixture binary metadata")
+        .permissions()
+        .mode();
+    assert!(
+        mode & 0o111 != 0,
+        "fixture binary not executable: mode={mode:o}"
+    );
+    binary_path
+}
+
+fn compile_keymap(layout: &str) -> Vec<u8> {
+    let output = Command::new("xkbcli")
+        .args(["compile-keymap", "--no-pretty", "--layout", layout])
+        .output()
+        .expect("run xkbcli compile-keymap");
+    assert!(
+        output.status.success(),
+        "xkbcli compile-keymap {layout} failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let mut text = output.stdout;
+    while text.last() == Some(&0) {
+        text.pop();
+    }
+    assert!(
+        text.len() > 1000,
+        "compiled {layout} keymap unexpectedly small: {} bytes",
+        text.len()
+    );
+    text
+}
+
+fn expected_descriptor(text: &[u8]) -> Vec<u8> {
+    let mut bytes = text.to_vec();
+    bytes.push(0);
+    bytes
+}
+
+fn lua_version_string() -> String {
+    let output = Command::new("lua")
+        .arg("-v")
+        .output()
+        .expect("run lua -v (pinned lab image must include Lua 5.5.1)");
+    let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
+    text.push_str(&String::from_utf8_lossy(&output.stderr));
+    text.lines()
+        .find(|line| line.contains("Lua"))
+        .unwrap_or("Lua version: unknown")
+        .trim()
+        .to_string()
+}
+
+fn quickshell_version_string() -> String {
+    let output = Command::new("quickshell")
+        .arg("--version")
+        .output()
+        .expect("run quickshell --version (pinned lab image must include quickshell)");
+    let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
+    text.push_str(&String::from_utf8_lossy(&output.stderr));
+    text.lines()
+        .find(|line| line.contains("Quickshell"))
+        .unwrap_or("Quickshell version: unknown")
+        .trim()
+        .to_string()
+}
+
+// ---------------------------------------------------------------------------
+// Trusted input-source broker (test process is the authority-trusted source).
+// ---------------------------------------------------------------------------
+
+struct InputBroker {
+    stream: UnixStream,
+}
+
+impl InputBroker {
+    fn connect(sess: &SessionProc) -> Self {
+        let stream = UnixStream::connect(sess.input_socket_path()).expect("connect input.sock");
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+        Self { stream }
+    }
+
+    fn send(&mut self, line: &str) {
+        self.stream
+            .write_all(line.as_bytes())
+            .and_then(|_| self.stream.write_all(b"\n"))
+            .and_then(|_| self.stream.flush())
+            .unwrap_or_else(|e| panic!("send input source line {line:?}: {e}"));
+    }
+
+    fn hello(&mut self, name: &str) {
+        self.send(&format!("hello caps=keyboard,pointer name={name}"));
+    }
+
+    fn modifiers(&mut self, depressed: u32, latched: u32, locked: u32, group: u32) {
+        self.send(&format!("modifiers {depressed} {latched} {locked} {group}"));
+    }
+
+    fn key(&mut self, code: u32, pressed: bool) {
+        self.send(&format!(
+            "key {code} {}",
+            if pressed { "pressed" } else { "released" }
+        ));
+    }
+
+    fn tap(&mut self, code: u32) {
+        self.key(code, true);
+        self.key(code, false);
+    }
+
+    fn with_modifiers(&mut self, modkey: u32, mask: u32, taps: &[u32]) {
+        self.key(modkey, true);
+        self.modifiers(mask, 0, 0, 0);
+        for code in taps {
+            self.tap(*code);
+        }
+        self.key(modkey, false);
+        self.modifiers(0, 0, 0, 0);
+    }
+
+    fn pointer_move(&mut self, x: i32, y: i32) {
+        self.send(&format!("pointer-move {x} {y}"));
+    }
+
+    fn pointer_click(&mut self, x: i32, y: i32) {
+        self.pointer_move(x, y);
+        self.send(&format!("pointer-button {BTN_LEFT} pressed"));
+        self.send(&format!("pointer-button {BTN_LEFT} released"));
+    }
+
+    fn keymap(&mut self, text: &[u8]) {
+        let hex = hex_bytes(text).replace(' ', "");
+        for (index, chunk) in hex.as_bytes().chunks(1800).enumerate() {
+            let chunk = std::str::from_utf8(chunk).expect("hex ascii");
+            self.send(&format!("keymap {} {} {chunk}", text.len(), index * 900));
+        }
+    }
+}
+
+fn status_u64(status: &BTreeMap<String, String>, key: &str) -> u64 {
+    status
+        .get(key)
+        .and_then(|value| value.parse::<u64>().ok())
+        .unwrap_or_else(|| {
+            panic!(
+                "missing numeric status {key}: {}",
+                bounded(&format!("{status:?}"))
+            )
+        })
+}
+
+fn wait_source_connected(sess: &SessionProc) {
+    sess.wait_status(
+        |s| s.get("input_source_connected").is_some_and(|v| v == "1"),
+        T,
+        "input source connected",
+    );
+}
+
+fn wait_quiet(sess: &SessionProc, what: &str) -> BTreeMap<String, String> {
+    sess.wait_status(
+        |s| {
+            s.get("phase").is_some_and(|v| v == "running")
+                && s.get("restoring").is_some_and(|v| v == "0")
+                && s.get("in_flight").is_some_and(|v| v == "0")
+                && s.get("pending_callbacks").is_some_and(|v| v == "0")
+        },
+        T,
+        what,
+    )
+}
+
+fn inspect_workspace(sess: &SessionProc) -> JsonValue {
+    sess.control_cmd(&ControlCommand::Inspect {
+        target: InspectTarget::Workspace,
+    })
+}
+
+fn find_window(sess: &SessionProc, app_id: &str) -> Option<JsonValue> {
+    let workspace = inspect_workspace(sess);
+    array_field(&workspace, "windows")
+        .iter()
+        .find(|window| window.field("app_id").and_then(JsonValue::as_str) == Some(app_id))
+        .cloned()
+}
+
+fn wait_window(sess: &SessionProc, app_id: &str, timeout: Duration) -> JsonValue {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Some(entry) = find_window(sess, app_id) {
+            return entry;
+        }
+        if Instant::now() >= deadline {
+            panic!(
+                "timeout waiting for window {app_id}: {:?}",
+                inspect_workspace(sess)
+            );
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn window_by_app<'a>(workspace: &'a JsonValue, app_id: &str) -> &'a JsonValue {
+    array_field(workspace, "windows")
+        .iter()
+        .find(|window| window.field("app_id").and_then(JsonValue::as_str) == Some(app_id))
+        .unwrap_or_else(|| panic!("window {app_id} missing from inspect workspace"))
+}
+
+fn window_by_key<'a>(workspace: &'a JsonValue, key: &str) -> &'a JsonValue {
+    array_field(workspace, "windows")
+        .iter()
+        .find(|window| window.field("key").and_then(JsonValue::as_str) == Some(key))
+        .unwrap_or_else(|| panic!("window {key} missing from inspect workspace"))
+}
+
+fn session_and_layout(sess: &SessionProc) -> (String, u64) {
+    let workspace = inspect_workspace(sess);
+    (
+        str_field(&workspace, "authority_session_id").to_string(),
+        u64_field(&workspace, "layout_generation"),
+    )
+}
+
+fn apply_action(
+    sess: &SessionProc,
+    action: ControlAction,
+    layout_generation: u64,
+    session_id: &str,
+) -> JsonValue {
+    let response = sess.control_cmd(&ControlCommand::Apply {
+        action,
+        expected_layout_generation: layout_generation,
+        expected_session_id: session_id.to_string(),
+    });
+    assert!(
+        bool_field(&response, "ok"),
+        "apply action failed: {response:?}"
+    );
+    response
+}
+
+fn focus_window_key(sess: &SessionProc, key: &str) -> String {
+    let workspace = inspect_workspace(sess);
+    let entry = window_by_key(&workspace, key);
+    let window_id = u64_field(entry, "window_id");
+    let entry_workspace = u64_field(entry, "workspace");
+    let current_workspace = u64_field(&workspace, "workspace");
+    let focus = workspace
+        .field("focus")
+        .and_then(JsonValue::as_str)
+        .unwrap_or("-");
+    let visible = bool_field(entry, "visible");
+    if focus != key || entry_workspace != current_workspace || !visible {
+        let session = str_field(&workspace, "authority_session_id").to_string();
+        let layout = u64_field(&workspace, "layout_generation");
+        apply_action(
+            sess,
+            ControlAction::FocusWindow { window_id },
+            layout,
+            &session,
+        );
+        wait_quiet(sess, "focus window key");
+    }
+    key.to_string()
+}
+
+fn focus_app(sess: &SessionProc, app_id: &str) -> String {
+    let workspace = inspect_workspace(sess);
+    let entry = array_field(&workspace, "windows")
+        .iter()
+        .find(|window| window.field("app_id").and_then(JsonValue::as_str) == Some(app_id))
+        .cloned()
+        .unwrap_or_else(|| panic!("window {app_id} missing while focusing"));
+    let window_id = u64_field(&entry, "window_id");
+    let key = str_field(&entry, "key").to_string();
+    let entry_workspace = u64_field(&entry, "workspace");
+    let current_workspace = u64_field(&workspace, "workspace");
+    let focus = workspace
+        .field("focus")
+        .and_then(JsonValue::as_str)
+        .unwrap_or("-");
+    let visible = bool_field(&entry, "visible");
+    if focus != key || entry_workspace != current_workspace || !visible {
+        let session = str_field(&workspace, "authority_session_id").to_string();
+        let layout = u64_field(&workspace, "layout_generation");
+        apply_action(
+            sess,
+            ControlAction::FocusWindow { window_id },
+            layout,
+            &session,
+        );
+        wait_quiet(sess, "focus app window");
+    }
+    key
+}
+
+fn move_window_to_workspace(sess: &SessionProc, app_id: &str, target: u64) {
+    let entry = find_window(sess, app_id).unwrap_or_else(|| panic!("missing window {app_id}"));
+    let window_id = u64_field(&entry, "window_id");
+    let (session, layout) = session_and_layout(sess);
+    apply_action(
+        sess,
+        ControlAction::MoveWindow {
+            window_id,
+            target_workspace: target,
+            follow: false,
+        },
+        layout,
+        &session,
+    );
+    wait_quiet(sess, "move window to workspace");
+}
+
+fn visible_window_origin(sess: &SessionProc, key: &str) -> (i32, i32) {
+    let status = sess.status();
+    let layout = parse_wm_layout(&status).expect("parse wm_layout");
+    let entry = layout
+        .iter()
+        .find(|entry| entry.key() == key && entry.visible)
+        .unwrap_or_else(|| panic!("visible window {key} missing from wm_layout"));
+    (entry.x, entry.y)
+}
+
+fn click_entry(broker: &mut InputBroker, sess: &SessionProc, app_id: &str) -> String {
+    let key = focus_app(sess, app_id);
+    wait_quiet(sess, "focus app before click");
+    let (x, y) = visible_window_origin(sess, &key);
+    broker.pointer_click(x + 120, y + 36);
+    sess.wait_status(
+        |s| s.get("pointer_focus").is_some_and(|v| v == &key),
+        T,
+        "pointer focus app entry",
+    );
+    key
+}
+
+/// Assert D188 derived focus/remembered/visible truth across inspect, status
+/// and omarchy-state (independent authority reporting oracle).
+fn assert_focus_invariants(sess: &SessionProc, what: &str) -> JsonValue {
+    let workspace = inspect_workspace(sess);
+    let windows = array_field(&workspace, "windows");
+    let focused: Vec<&JsonValue> = windows
+        .iter()
+        .filter(|window| bool_field(window, "focused"))
+        .collect();
+    assert!(
+        focused.len() <= 1,
+        "{what}: more than one focused window reported"
+    );
+    let top_focus = workspace.field("focus").and_then(JsonValue::as_str);
+    match top_focus {
+        Some(key) => {
+            assert_eq!(
+                focused.len(),
+                1,
+                "{what}: top-level focus {key} without focused window"
+            );
+            assert_eq!(str_field(focused[0], "key"), key, "{what}: focus key");
+            assert!(
+                bool_field(focused[0], "visible"),
+                "{what}: focused window must be visible"
+            );
+            assert_eq!(
+                u64_field(focused[0], "workspace"),
+                u64_field(&workspace, "workspace"),
+                "{what}: focused window must be on the displayed workspace"
+            );
+        }
+        None => assert!(
+            focused.is_empty(),
+            "{what}: focused window without top-level focus"
+        ),
+    }
+    for window in windows {
+        if bool_field(window, "focused") {
+            assert!(
+                bool_field(window, "visible"),
+                "{what}: hidden window reported focused"
+            );
+        }
+    }
+    for ws in array_field(&workspace, "workspaces") {
+        let id = u64_field(ws, "id");
+        let remembered: Vec<&JsonValue> = windows
+            .iter()
+            .filter(|w| u64_field(w, "workspace") == id && bool_field(w, "remembered_focus"))
+            .collect();
+        assert!(
+            remembered.len() <= 1,
+            "{what}: multiple remembered_focus windows on workspace {id}"
+        );
+        let label = ws.field("remembered_focus").and_then(JsonValue::as_str);
+        assert_eq!(
+            label,
+            remembered.first().map(|w| str_field(w, "key")),
+            "{what}: workspace {id} remembered_focus mismatch"
+        );
+    }
+    let status = sess.status();
+    let layout = parse_wm_layout(&status).expect("parse wm_layout");
+    let layout_focused: Vec<_> = layout.iter().filter(|entry| entry.focused).collect();
+    assert!(
+        layout_focused.len() <= 1,
+        "{what}: wm_layout reports multiple focused windows"
+    );
+    let layout_focus_key = layout_focused
+        .first()
+        .map(|entry| format!("{}:{}", entry.connection, entry.surface));
+    assert_eq!(
+        layout_focus_key.as_deref(),
+        top_focus,
+        "{what}: wm_layout focus disagrees with inspect workspace"
+    );
+    assert_eq!(
+        layout.len(),
+        windows.len(),
+        "{what}: wm_layout/window count mismatch"
+    );
+    for entry in &layout {
+        let key = format!("{}:{}", entry.connection, entry.surface);
+        let window = window_by_key(&workspace, &key);
+        assert_eq!(
+            entry.visible,
+            bool_field(window, "visible"),
+            "{what}: wm_layout visible mismatch for {key}"
+        );
+        assert_eq!(
+            entry.focused,
+            bool_field(window, "focused"),
+            "{what}: wm_layout focused mismatch for {key}"
+        );
+    }
+    let omarchy = sess.ctl("omarchy-state");
+    let mut om_focus = None;
+    let mut om_focused = Vec::new();
+    let mut om_windows = Vec::new();
+    for line in omarchy.lines() {
+        if let Some(rest) = line.strip_prefix("focus_key=") {
+            om_focus = if rest == "-" {
+                None
+            } else {
+                Some(rest.to_string())
+            };
+        }
+        if let Some(rest) = line.strip_prefix("window=") {
+            let fields: Vec<&str> = rest.split(',').collect();
+            assert_eq!(fields.len(), 10, "omarchy window fields: {rest:?}");
+            let key = fields[0].to_string();
+            let focused_bit = fields[6] == "1";
+            let visible_bit = fields[7] == "1";
+            if focused_bit {
+                om_focused.push(key.clone());
+            }
+            om_windows.push((key, focused_bit, visible_bit));
+        }
+    }
+    assert!(
+        om_focused.len() <= 1,
+        "{what}: omarchy-state reports multiple focused windows"
+    );
+    assert_eq!(
+        om_focus.as_deref(),
+        top_focus,
+        "{what}: omarchy-state focus_key disagrees"
+    );
+    assert_eq!(
+        om_focused.len(),
+        focused.len(),
+        "{what}: omarchy focus count"
+    );
+    assert_eq!(
+        om_windows.len(),
+        windows.len(),
+        "{what}: omarchy window count"
+    );
+    for (key, focused_bit, visible_bit) in om_windows {
+        let window = window_by_key(&workspace, &key);
+        assert_eq!(focused_bit, bool_field(window, "focused"), "{what}: {key}");
+        assert_eq!(visible_bit, bool_field(window, "visible"), "{what}: {key}");
+    }
+    workspace
+}
+
+// ---------------------------------------------------------------------------
+// Real GTK3 / Qt6 / foot fixtures.
+// ---------------------------------------------------------------------------
+
+enum AppKind {
+    Gtk,
+    Qt,
+}
+
+struct AppProc {
+    child: Child,
+    pid: u32,
+    log_path: PathBuf,
+    out_path: PathBuf,
+    err_path: PathBuf,
+    reaped: bool,
+}
+
+impl AppProc {
+    fn alive(&mut self) -> bool {
+        if self.reaped {
+            return false;
+        }
+        matches!(self.child.try_wait(), Ok(None))
+    }
+
+    fn assert_alive(&mut self, context: &str) {
+        assert!(
+            self.alive(),
+            "process {} exited during {context}; log={:?} err={:?} out={:?}",
+            self.pid,
+            bounded(&self.log_text()),
+            bounded(&self.err_text()),
+            bounded(&self.out_text())
+        );
+    }
+
+    fn log_text(&self) -> String {
+        fs::read_to_string(&self.log_path).unwrap_or_default()
+    }
+
+    fn out_text(&self) -> String {
+        fs::read_to_string(&self.out_path).unwrap_or_default()
+    }
+
+    fn err_text(&self) -> String {
+        fs::read_to_string(&self.err_path).unwrap_or_default()
+    }
+
+    fn terminate(&mut self) {
+        terminate_child_tree(&mut self.child, self.pid, &mut self.reaped);
+    }
+}
+
+impl Drop for AppProc {
+    fn drop(&mut self) {
+        if !self.reaped {
+            if matches!(self.child.try_wait(), Ok(None)) {
+                let _ = self.child.kill();
+            }
+            let _ = self.child.wait();
+            self.reaped = true;
+        }
+    }
+}
+
+fn terminate_child_tree(child: &mut Child, pid: u32, reaped: &mut bool) {
+    if *reaped {
+        return;
+    }
+    let descendants = all_descendants(pid);
+    if matches!(child.try_wait(), Ok(None)) {
+        let _ = child.kill();
+    }
+    let _ = child.wait();
+    *reaped = true;
+    for dpid in &descendants {
+        if proc_alive(*dpid) {
+            if let Some(pid) = Pid::from_raw(*dpid as i32) {
+                let _ = kill_process(pid, Signal::KILL);
+            }
+        }
+    }
+    for dpid in &descendants {
+        let _ = wait_proc_gone(*dpid, STEP_BOUND);
+    }
+    let _ = wait_proc_gone(pid, STEP_BOUND);
+}
+
+fn spawn_app(sess: &SessionProc, binary: &Path, name: &str, kind: AppKind) -> AppProc {
+    let runtime = &sess.runtime_dir;
+    let home = runtime.join(format!("{name}-home"));
+    let config = home.join("config");
+    let cache = home.join("cache");
+    let data = home.join("data");
+    fs::create_dir_all(&config).expect("create app config dir");
+    fs::create_dir_all(&cache).expect("create app cache dir");
+    fs::create_dir_all(&data).expect("create app data dir");
+    let log_path = runtime.join(format!("{name}.log"));
+    let out_path = runtime.join(format!("{name}.out"));
+    let err_path = runtime.join(format!("{name}.err"));
+    let out_file = File::create(&out_path).expect("create app stdout");
+    let err_file = File::create(&err_path).expect("create app stderr");
+    let wayland_display = sess
+        .socket_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("wayland-0")
+        .to_string();
+    let mut cmd = Command::new(binary);
+    cmd.arg("--log").arg(&log_path);
+    cmd.env_clear()
+        .env(
+            "PATH",
+            "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+        )
+        .env("HOME", &home)
+        .env("XDG_RUNTIME_DIR", runtime)
+        .env("XDG_CONFIG_HOME", &config)
+        .env("XDG_CACHE_HOME", &cache)
+        .env("XDG_DATA_HOME", &data)
+        .env("WAYLAND_DISPLAY", &wayland_display)
+        .env("LANG", "C.UTF-8")
+        .env("LC_ALL", "C.UTF-8")
+        .env("TMPDIR", "/tmp")
+        .env("XDG_SESSION_TYPE", "wayland")
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(out_file))
+        .stderr(Stdio::from(err_file));
+    match kind {
+        AppKind::Gtk => {
+            cmd.env("GDK_BACKEND", "wayland")
+                .env("GDK_GL", "disable")
+                .env("GDK_SCALE", "1")
+                .env("NO_AT_BRIDGE", "1");
+        }
+        AppKind::Qt => {
+            cmd.env("QT_QPA_PLATFORM", "wayland")
+                .env("QT_WAYLAND_DISABLE_WINDOWDECORATION", "1")
+                .env("QT_QUICK_BACKEND", "software")
+                .env("QT_OPENGL", "software")
+                .env("QT_SCALE_FACTOR", "1")
+                .env("QT_LOGGING_RULES", "*.debug=false");
+        }
+    }
+    let child = cmd
+        .spawn()
+        .unwrap_or_else(|e| panic!("spawn fixture {}: {e}", binary.display()));
+    let pid = child.id();
+    AppProc {
+        child,
+        pid,
+        log_path,
+        out_path,
+        err_path,
+        reaped: false,
+    }
+}
+
+struct TermProc {
+    child: Child,
+    pid: u32,
+    proof: PathBuf,
+    log_path: PathBuf,
+    reaped: bool,
+}
+
+impl TermProc {
+    fn alive(&mut self) -> bool {
+        if self.reaped {
+            return false;
+        }
+        matches!(self.child.try_wait(), Ok(None))
+    }
+
+    fn assert_alive(&mut self, context: &str) {
+        assert!(
+            self.alive(),
+            "terminal process {} exited during {context}; log={:?}",
+            self.pid,
+            bounded(&fs::read_to_string(&self.log_path).unwrap_or_default())
+        );
+    }
+
+    fn terminate(&mut self) {
+        terminate_child_tree(&mut self.child, self.pid, &mut self.reaped);
+    }
+}
+
+impl Drop for TermProc {
+    fn drop(&mut self) {
+        if !self.reaped {
+            if matches!(self.child.try_wait(), Ok(None)) {
+                let _ = self.child.kill();
+            }
+            let _ = self.child.wait();
+            self.reaped = true;
+        }
+    }
+}
+
+fn spawn_terminal_keys(sess: &SessionProc, binary: &Path, name: &str) -> TermProc {
+    let runtime = &sess.runtime_dir;
+    let term_dir = runtime.join(name);
+    let home = term_dir.join("home");
+    let config = home.join("config");
+    let cache = home.join("cache");
+    fs::create_dir_all(&config).expect("create terminal config dir");
+    fs::create_dir_all(&cache).expect("create terminal cache dir");
+    let proof = term_dir.join("proof.txt");
+    let log_path = term_dir.join("foot.log");
+    let out_path = term_dir.join("foot.out");
+    let wayland_display = sess
+        .socket_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("wayland-0")
+        .to_string();
+    let out_file = File::create(&out_path).expect("create terminal stdout");
+    let log_file = File::create(&log_path).expect("create terminal stderr");
+    let mut cmd = Command::new("foot");
+    cmd.arg("-o")
+        .arg("font=DejaVu Sans Mono:size=8")
+        .arg("-o")
+        .arg("pad=0x0")
+        .arg("-o")
+        .arg("csd.preferred=none")
+        .arg("-w")
+        .arg("320x240")
+        .arg("-D")
+        .arg(runtime)
+        .arg(binary)
+        .arg("--log")
+        .arg(&proof);
+    cmd.env_clear()
+        .env(
+            "PATH",
+            "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+        )
+        .env("HOME", &home)
+        .env("XDG_RUNTIME_DIR", runtime)
+        .env("XDG_CONFIG_HOME", &config)
+        .env("XDG_CACHE_HOME", &cache)
+        .env("XDG_DATA_HOME", home.join("data"))
+        .env("WAYLAND_DISPLAY", &wayland_display)
+        .env("LANG", "C.UTF-8")
+        .env("LC_ALL", "C.UTF-8")
+        .env("TMPDIR", "/tmp")
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(out_file))
+        .stderr(Stdio::from(log_file));
+    let child = cmd.spawn().expect("spawn unmodified foot terminal");
+    let pid = child.id();
+    TermProc {
+        child,
+        pid,
+        proof,
+        log_path,
+        reaped: false,
+    }
+}
+
+fn log_count(app: &AppProc, line: &str) -> usize {
+    app.log_text()
+        .lines()
+        .filter(|entry| *entry == line)
+        .count()
+}
+
+fn log_prefix_count(app: &AppProc, prefix: &str) -> usize {
+    app.log_text()
+        .lines()
+        .filter(|entry| entry.starts_with(prefix))
+        .count()
+}
+
+fn last_prefix_line(app: &AppProc, prefix: &str) -> Option<String> {
+    app.log_text()
+        .lines()
+        .rev()
+        .find(|entry| entry.starts_with(prefix))
+        .map(str::to_string)
+}
+
+fn wait_last_prefix(
+    app: &mut AppProc,
+    prefix: &str,
+    expected: &str,
+    timeout: Duration,
+    what: &str,
+) {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Some(last) = last_prefix_line(app, prefix) {
+            if last == expected {
+                return;
+            }
+        }
+        if !app.alive() {
+            panic!(
+                "app {} exited waiting for {what} ({expected:?}); log={:?} err={:?}",
+                app.pid,
+                bounded(&app.log_text()),
+                bounded(&app.err_text())
+            );
+        }
+        if Instant::now() >= deadline {
+            panic!(
+                "timeout waiting for {what} ({expected:?}); last={:?} log={:?}",
+                last_prefix_line(app, prefix),
+                bounded(&app.log_text())
+            );
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn wait_log_line(app: &mut AppProc, line: &str, timeout: Duration) -> usize {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let count = log_count(app, line);
+        if count > 0 {
+            return count;
+        }
+        if !app.alive() {
+            panic!(
+                "app {} exited waiting for log line {line:?}; log={:?} err={:?}",
+                app.pid,
+                bounded(&app.log_text()),
+                bounded(&app.err_text())
+            );
+        }
+        if Instant::now() >= deadline {
+            panic!(
+                "timeout waiting for log line {line:?}; log={:?}",
+                bounded(&app.log_text())
+            );
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn terminal_rx_bytes(proof: &Path) -> Vec<u8> {
+    let text = fs::read_to_string(proof).unwrap_or_default();
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let Some(rest) = line.strip_prefix("RX") else {
+            continue;
+        };
+        for token in rest.split_whitespace() {
+            if token.len() == 2 {
+                if let Ok(byte) = u8::from_str_radix(token, 16) {
+                    out.push(byte);
+                }
+            }
+        }
+    }
+    out
+}
+
+fn wait_terminal_ready(term: &mut TermProc, timeout: Duration) {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let text = fs::read_to_string(&term.proof).unwrap_or_default();
+        if text.lines().any(|line| line == "READY") {
+            return;
+        }
+        term.assert_alive("terminal fixture ready");
+        if Instant::now() >= deadline {
+            panic!(
+                "timeout waiting for terminal fixture READY; proof={:?}",
+                bounded(&text)
+            );
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn wait_terminal_bytes(term: &mut TermProc, expected: &[u8], what: &str) {
+    let deadline = Instant::now() + LOG_T;
+    loop {
+        let bytes = terminal_rx_bytes(&term.proof);
+        if bytes.len() >= expected.len() {
+            assert_eq!(
+                bytes,
+                expected,
+                "{what}: observed terminal bytes [{}] != expected [{}] proof={:?}",
+                hex_bytes(&bytes),
+                hex_bytes(expected),
+                bounded(&fs::read_to_string(&term.proof).unwrap_or_default())
+            );
+            return;
+        }
+        term.assert_alive(what);
+        if Instant::now() >= deadline {
+            panic!(
+                "{what}: timeout waiting for terminal bytes [{}], got [{}] proof={:?}",
+                hex_bytes(expected),
+                hex_bytes(&bytes),
+                bounded(&fs::read_to_string(&term.proof).unwrap_or_default())
+            );
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn wait_terminal_suffix(term: &mut TermProc, start: usize, expected: &[u8], what: &str) {
+    let deadline = Instant::now() + LOG_T;
+    loop {
+        let bytes = terminal_rx_bytes(&term.proof);
+        if bytes.len() >= start + expected.len() {
+            assert_eq!(
+                &bytes[start..start + expected.len()],
+                expected,
+                "{what}: observed terminal suffix [{}] != expected [{}] proof={:?}",
+                hex_bytes(&bytes[start..]),
+                hex_bytes(expected),
+                bounded(&fs::read_to_string(&term.proof).unwrap_or_default())
+            );
+            return;
+        }
+        term.assert_alive(what);
+        if Instant::now() >= deadline {
+            panic!(
+                "{what}: timeout waiting for terminal suffix [{}], got [{}] proof={:?}",
+                hex_bytes(expected),
+                hex_bytes(&bytes[start..]),
+                bounded(&fs::read_to_string(&term.proof).unwrap_or_default())
+            );
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn install_keymap(
+    broker: &mut InputBroker,
+    sess: &SessionProc,
+    text: &[u8],
+    generation: u64,
+    installs: u64,
+    what: &str,
+) -> BTreeMap<String, String> {
+    broker.keymap(text);
+    sess.wait_status(
+        |s| {
+            status_u64(s, "keymap_generation") == generation
+                && status_u64(s, "keymap_installs") == installs
+                && s.get("keymap_rejected").map(String::as_str) == Some("0")
+        },
+        T,
+        what,
+    )
+}
+
+fn wait_oracle_keymap(oracle: &mut FixtureClient, expected_count: usize, text: &[u8], what: &str) {
+    oracle
+        .wait_keymap_count(expected_count, T)
+        .unwrap_or_else(|e| panic!("{what}: {e}"));
+    assert_eq!(
+        oracle.keymaps()[expected_count - 1].bytes,
+        expected_descriptor(text),
+        "{what}: oracle keymap bytes mismatch"
+    );
+}
+
+fn clear_entry_with(
+    broker: &mut InputBroker,
+    app: &mut AppProc,
+    prefix: &str,
+    select_key: u32,
+    what: &str,
+) {
+    broker.with_modifiers(KEY_LEFTCTRL, MOD_CTRL, &[select_key]);
+    broker.tap(KEY_BACKSPACE);
+    wait_last_prefix(app, prefix, prefix, LOG_T, what);
+}
+
+fn clear_entry(broker: &mut InputBroker, app: &mut AppProc, prefix: &str, what: &str) {
+    clear_entry_with(broker, app, prefix, KEY_A, what);
+}
+
+fn run_pikes_input(sess: &SessionProc, args: &[&str]) -> (bool, String, String) {
+    let output = Command::new(env!("CARGO_BIN_EXE_pikes"))
+        .args(args)
+        .args([
+            "--runtime-dir",
+            sess.runtime_dir.to_str().expect("runtime dir"),
+        ])
+        .output()
+        .expect("run pikes input CLI");
+    (
+        output.status.success(),
+        String::from_utf8_lossy(&output.stdout).into_owned(),
+        String::from_utf8_lossy(&output.stderr).into_owned(),
+    )
+}
+
+fn cli_text_json(
+    sess: &SessionProc,
+    window_id: u64,
+    session: &str,
+    text: &str,
+) -> (bool, String, String, JsonValue) {
+    let window = window_id.to_string();
+    let (ok, stdout, stderr) = run_pikes_input(
+        sess,
+        &[
+            "input",
+            "--window",
+            &window,
+            "--session",
+            session,
+            "--json",
+            "text",
+            text,
+        ],
+    );
+    let value = validate_response_envelope(stdout.trim()).unwrap_or_else(|e| {
+        panic!("non-canonical text response {stdout:?} stderr={stderr:?}: {e}")
+    });
+    (ok, stdout, stderr, value)
+}
+
+fn inject_text_ok(sess: &SessionProc, window_id: u64, session: &str, text: &str) -> JsonValue {
+    let (ok, stdout, stderr, value) = cli_text_json(sess, window_id, session, text);
+    assert!(ok, "CLI text failed: stdout={stdout} stderr={stderr}");
+    assert!(bool_field(&value, "ok"), "text failed: {value:?}");
+    assert_eq!(str_field(&value, "input_action"), "text");
+    assert_eq!(str_field(&value, "status"), "dispatched");
+    assert_eq!(str_field(&value, "delivery"), "dispatched");
+    assert_eq!(str_field(&value, "acceptance"), "unconfirmed");
+    assert_eq!(u64_field(&value, "text_chars"), text.chars().count() as u64);
+    value
+}
+
+fn cli_text_locked(sess: &SessionProc, window_id: u64, session: &str, text: &str) {
+    let (ok, stdout, stderr, value) = cli_text_json(sess, window_id, session, text);
+    assert!(!ok, "locked text must fail: stdout={stdout}");
+    assert!(stderr.is_empty(), "locked text stderr={stderr}");
+    assert_eq!(str_field(&value, "error"), "locked");
+}
+
+fn wait_focus(sess: &SessionProc, expected_key: &str, what: &str) {
+    sess.wait_status(
+        |s| {
+            s.get("keyboard_focus")
+                .is_some_and(|value| value == expected_key)
+        },
+        T,
+        what,
+    );
+}
+
+fn wait_stable_pixels(
+    sess: &SessionProc,
+    min_epoch: u64,
+    timeout: Duration,
+    mut accept: impl FnMut(&[u8]) -> bool,
+    what: &str,
+) -> (OutputHeader, Vec<u8>) {
+    let deadline = Instant::now() + timeout;
+    let mut last: Option<(OutputHeader, Vec<u8>)> = None;
+    let mut stable_since = Instant::now();
+    loop {
+        let status = sess.status();
+        let quiet = status.get("phase").is_some_and(|v| v == "running")
+            && status.get("restoring").is_some_and(|v| v == "0")
+            && status.get("in_flight").is_some_and(|v| v == "0")
+            && status.get("pending_callbacks").is_some_and(|v| v == "0");
+        if quiet {
+            if let Some((hdr, pixels)) = sess.read_output() {
+                if hdr.epoch >= min_epoch && hdr.seq > 0 && accept(&pixels) {
+                    if let Some((last_hdr, last_pixels)) = last.as_ref() {
+                        if last_pixels == &pixels
+                            && last_hdr.pid == hdr.pid
+                            && last_hdr.epoch == hdr.epoch
+                        {
+                            if stable_since.elapsed() >= Duration::from_millis(80) {
+                                return (*last_hdr, last_pixels.clone());
+                            }
+                        } else {
+                            last = Some((hdr, pixels));
+                            stable_since = Instant::now();
+                        }
+                    } else {
+                        last = Some((hdr, pixels));
+                        stable_since = Instant::now();
+                    }
+                } else {
+                    last = None;
+                }
+            }
+        } else {
+            last = None;
+        }
+        if Instant::now() >= deadline {
+            panic!("timeout waiting for stable output {what}; status={status:?}");
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// External Lua adapter fixture + reload control.
+// ---------------------------------------------------------------------------
+
+fn write_executable(path: &Path, text: &str) {
+    fs::write(path, text).expect("write executable fixture");
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).expect("chmod fixture");
+}
+
+fn copy_tree(src: &Path, dst: &Path) -> usize {
+    fs::create_dir_all(dst).expect("create fixture config dir");
+    let mut count = 0usize;
+    for entry in fs::read_dir(src).expect("read pinned config dir") {
+        let entry = entry.expect("pinned config entry");
+        let path = entry.path();
+        let target = dst.join(entry.file_name());
+        if path.is_dir() {
+            count += copy_tree(&path, &target);
+        } else {
+            fs::copy(&path, &target).expect("copy pinned config file");
+            assert_eq!(
+                fs::read(&path).expect("read pinned source"),
+                fs::read(&target).expect("read copied config"),
+                "copied config must be byte-identical to pinned source: {path:?}"
+            );
+            count += 1;
+        }
+    }
+    count
+}
+
+struct LuaFixture {
+    home: PathBuf,
+    config: PathBuf,
+    proof: PathBuf,
+    shell: PathBuf,
+    bin_dir: PathBuf,
+}
+
+fn setup_lua_fixture(sess: &SessionProc) -> LuaFixture {
+    let base = sess.runtime_dir.join("working-lua-fixture");
+    let home = base.join("home");
+    let bin_dir = home.join("bin");
+    for dir in [
+        home.join(".config"),
+        home.join(".local/state"),
+        home.join(".local/share"),
+        home.join(".cache"),
+        bin_dir.clone(),
+    ] {
+        DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&dir)
+            .expect("create fixture dir");
+    }
+    let config_dir = home.join(".config/hypr");
+    let copied = copy_tree(Path::new(PINNED_CONFIG), &config_dir);
+    assert!(copied > 0, "pinned Omarchy config copy empty");
+    fs::copy(PINNED_TERM_LIST, home.join(".config/xdg-terminals.list"))
+        .expect("copy pinned terminal preference list");
+    assert_eq!(
+        fs::read(PINNED_TERM_LIST).expect("read pinned terminal list"),
+        fs::read(home.join(".config/xdg-terminals.list")).expect("read copied terminal list")
+    );
+    write_executable(
+        &bin_dir.join("uwsm-app"),
+        "#!/bin/sh\n\
+         while [ $# -gt 0 ]; do\n\
+           case \"$1\" in\n\
+             -p) shift 2 ;;\n\
+             --) shift; break ;;\n\
+             -*) shift ;;\n\
+             *) break ;;\n\
+           esac\n\
+         done\n\
+         exec \"$@\"\n",
+    );
+    let proof = base.join("proof.txt");
+    let shell = home.join("fixture-shell");
+    write_executable(
+        &shell,
+        &format!(
+            "#!/bin/sh\n\
+             printf 'READY\\n' >> {proof}\n\
+             while IFS= read -r line; do\n\
+               printf 'LINE:%s\\n' \"$line\" >> {proof}\n\
+               printf 'MARKER:%s\\n' \"$line\"\n\
+             done\n",
+            proof = sh_quote(&proof)
+        ),
+    );
+    LuaFixture {
+        home,
+        config: config_dir.join("hyprland.lua"),
+        proof,
+        shell,
+        bin_dir,
+    }
+}
+
+struct LuaAdapterProc {
+    child: Child,
+    pid: u32,
+    stdin: Option<ChildStdin>,
+    log_path: PathBuf,
+    err_path: PathBuf,
+    reaped: bool,
+}
+
+impl LuaAdapterProc {
+    fn spawn(
+        sess: &SessionProc,
+        fx: &LuaFixture,
+        log: &Path,
+        lua_timeout_ms: u64,
+        config_mode: &str,
+    ) -> Self {
+        let out = log.with_extension("stdout");
+        let err = log.with_extension("stderr");
+        let out_file = File::create(&out).expect("create Lua adapter stdout");
+        let err_file = File::create(&err).expect("create Lua adapter stderr");
+        let display = sess
+            .socket_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("wayland-0")
+            .to_string();
+        let path = format!(
+            "{}:{OMARCHY_PATH}/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+            fx.bin_dir.display()
+        );
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_pikes-compat-lua"));
+        cmd.arg("--runtime-dir")
+            .arg(&sess.runtime_dir)
+            .arg("--config")
+            .arg(&fx.config)
+            .arg("--home")
+            .arg(&fx.home)
+            .arg("--omarchy-path")
+            .arg(OMARCHY_PATH)
+            .arg("--log")
+            .arg(log)
+            .arg("--lua-timeout-ms")
+            .arg(lua_timeout_ms.to_string())
+            .arg("--config-mode")
+            .arg(config_mode)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::from(out_file))
+            .stderr(Stdio::from(err_file));
+        cmd.env_clear()
+            .env("PATH", path)
+            .env("HOME", &fx.home)
+            .env("XDG_CONFIG_HOME", fx.home.join(".config"))
+            .env("XDG_STATE_HOME", fx.home.join(".local/state"))
+            .env("XDG_CACHE_HOME", fx.home.join(".cache"))
+            .env("XDG_DATA_HOME", fx.home.join(".local/share"))
+            .env("XDG_RUNTIME_DIR", &sess.runtime_dir)
+            .env("WAYLAND_DISPLAY", display)
+            .env("XDG_CURRENT_DESKTOP", "Hyprland")
+            .env("OMARCHY_PATH", OMARCHY_PATH)
+            .env("SHELL", &fx.shell)
+            .env("LANG", "C.UTF-8")
+            .env("LC_ALL", "C.UTF-8")
+            .env("TMPDIR", "/tmp");
+        let mut child = cmd.spawn().expect("spawn pikes-compat-lua");
+        let pid = child.id();
+        let stdin = child.stdin.take();
+        Self {
+            child,
+            pid,
+            stdin,
+            log_path: log.to_path_buf(),
+            err_path: err,
+            reaped: false,
+        }
+    }
+
+    fn send_line(&mut self, line: &str) {
+        let stdin = self.stdin.as_mut().expect("adapter stdin open");
+        stdin
+            .write_all(line.as_bytes())
+            .and_then(|_| stdin.write_all(b"\n"))
+            .and_then(|_| stdin.flush())
+            .expect("write adapter control");
+    }
+
+    fn log_text(&self) -> String {
+        fs::read_to_string(&self.log_path).unwrap_or_default()
+    }
+
+    fn stderr_text(&self) -> String {
+        fs::read_to_string(&self.err_path).unwrap_or_default()
+    }
+
+    fn alive(&mut self) -> bool {
+        !self.reaped && matches!(self.child.try_wait(), Ok(None))
+    }
+
+    fn terminate(&mut self) {
+        terminate_child_tree(&mut self.child, self.pid, &mut self.reaped);
+    }
+}
+
+impl Drop for LuaAdapterProc {
+    fn drop(&mut self) {
+        if !self.reaped {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+            self.reaped = true;
+        }
+    }
+}
+
+fn wait_log_contains(log: &Path, needle: &str, what: &str) {
+    let result = wait_until(
+        || {
+            fs::read_to_string(log)
+                .map(|text| text.lines().any(|line| line.contains(needle)))
+                .unwrap_or(false)
+        },
+        STEP_BOUND,
+        what,
+    );
+    if let Err(e) = result {
+        panic!(
+            "{e}; log={:?}",
+            bounded(&fs::read_to_string(log).unwrap_or_default())
+        );
+    }
+}
+
+fn wait_lua_configured(
+    sess: &SessionProc,
+    adapter: &mut LuaAdapterProc,
+    expected: (u64, usize, usize, usize, usize),
+    what: &str,
+) -> BTreeMap<String, String> {
+    let (generation, records, native, aliases, globals) = expected;
+    let deadline = Instant::now() + STEP_BOUND;
+    loop {
+        if !adapter.alive() {
+            panic!(
+                "pikes-compat-lua exited before configured ({what}); log={:?} stderr={:?}",
+                bounded(&adapter.log_text()),
+                bounded(&adapter.stderr_text())
+            );
+        }
+        let status = sess.status();
+        let ok = status.get("adapter_connected").map(String::as_str) == Some("1")
+            && status.get("adapter_installs_ok").map(String::as_str) == Some("1")
+            && status.get("adapter_installs_rejected").map(String::as_str) == Some("0")
+            && status.get("bindings_installed").map(String::as_str) == Some("1")
+            && status.get("bindings_mode").map(String::as_str) == Some("configured")
+            && status.get("bindings_defaults_active").map(String::as_str) == Some("0")
+            && status
+                .get("bindings_generation")
+                .and_then(|v| v.parse::<u64>().ok())
+                == Some(generation)
+            && status
+                .get("bindings_records")
+                .and_then(|v| v.parse::<usize>().ok())
+                == Some(records)
+            && status
+                .get("bindings_native")
+                .and_then(|v| v.parse::<usize>().ok())
+                == Some(native)
+            && status
+                .get("bindings_aliases")
+                .and_then(|v| v.parse::<usize>().ok())
+                == Some(aliases)
+            && status
+                .get("bindings_globals")
+                .and_then(|v| v.parse::<usize>().ok())
+                == Some(globals)
+            && status.get("bindings_rejected").map(String::as_str) == Some("0");
+        if ok {
+            return status;
+        }
+        if Instant::now() >= deadline {
+            panic!(
+                "timeout waiting for configured Lua adapter ({what}); status={:?}; log={:?}",
+                bounded(&format!("{status:?}")),
+                bounded(&adapter.log_text())
+            );
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn proof_count(proof: &Path, expected: &str) -> usize {
+    fs::read_to_string(proof)
+        .unwrap_or_default()
+        .lines()
+        .filter(|line| *line == expected)
+        .count()
+}
+
+fn wait_proof_count(proof: &Path, expected: &str, count: usize, what: &str) {
+    let result = wait_until(|| proof_count(proof, expected) >= count, STEP_BOUND, what);
+    if let Err(e) = result {
+        panic!(
+            "{e}; proof={:?}",
+            bounded(&fs::read_to_string(proof).unwrap_or_default())
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Synthetic hotkeys (authority lab hooks) for pinned WM/global shortcuts.
+// ---------------------------------------------------------------------------
+
+fn ctl_ok(sess: &SessionProc, command: &str) -> String {
+    let response = sess.ctl(command);
+    assert!(
+        response.starts_with("ok"),
+        "ctl {command:?} failed: {response}"
+    );
+    response
+}
+
+fn synth_modifiers(sess: &SessionProc, depressed: u32) {
+    let response = ctl_ok(sess, &format!("synthetic-modifiers {depressed} 0 0 0"));
+    assert!(
+        response.contains("applied") || response.contains("no-focus"),
+        "modifiers {depressed} unexpected: {response}"
+    );
+    thread::sleep(Duration::from_millis(5));
+}
+
+fn synth_key(sess: &SessionProc, keycode: u32) -> String {
+    let press = ctl_ok(sess, &format!("synthetic-key {keycode} pressed"));
+    assert!(
+        press.contains("applied") || press.contains("consumed") || press.contains("no-focus"),
+        "key press {keycode} unexpected: {press}"
+    );
+    let release = ctl_ok(sess, &format!("synthetic-key {keycode} released"));
+    assert!(
+        release.contains("applied") || release.contains("consumed") || release.contains("no-focus"),
+        "key release {keycode} unexpected: {release}"
+    );
+    thread::sleep(Duration::from_millis(5));
+    press
+}
+
+fn shortcut(sess: &SessionProc, depressed: u32, keycode: u32) {
+    synth_modifiers(sess, depressed);
+    let press = ctl_ok(sess, &format!("synthetic-key {keycode} pressed"));
+    assert!(
+        press.contains("consumed"),
+        "bound key {keycode} mods {depressed} not consumed: {press}"
+    );
+    let release = ctl_ok(sess, &format!("synthetic-key {keycode} released"));
+    assert!(
+        release.contains("consumed"),
+        "bound key release {keycode} mods {depressed} not consumed: {release}"
+    );
+    synth_modifiers(sess, 0);
+}
+
+fn visible_keys(layout: &[WmLayoutEntry]) -> Vec<String> {
+    layout
+        .iter()
+        .filter(|entry| entry.visible)
+        .map(WmLayoutEntry::key)
+        .collect()
+}
+
+fn all_keys_for_workspace(layout: &[WmLayoutEntry], workspace: usize) -> Vec<String> {
+    layout
+        .iter()
+        .filter(|entry| entry.workspace == workspace)
+        .map(WmLayoutEntry::key)
+        .collect()
+}
+
+// ---------------------------------------------------------------------------
+// Process helpers.
+// ---------------------------------------------------------------------------
+
+fn proc_alive(pid: u32) -> bool {
+    let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat")) else {
+        return false;
+    };
+    let state = stat
+        .rfind(") ")
+        .and_then(|idx| stat[idx + 2..].chars().next());
+    matches!(state, Some(c) if c != 'Z')
+}
+
+fn proc_children(pid: u32) -> Vec<u32> {
+    let path = format!("/proc/{pid}/task/{pid}/children");
+    fs::read_to_string(path)
+        .unwrap_or_default()
+        .split_whitespace()
+        .filter_map(|s| s.parse::<u32>().ok())
+        .collect()
+}
+
+fn all_descendants(root: u32) -> Vec<u32> {
+    let mut seen = BTreeSet::new();
+    let mut found = Vec::new();
+    let mut frontier = vec![root];
+    for _ in 0..16 {
+        let mut next = Vec::new();
+        for pid in frontier {
+            for child in proc_children(pid) {
+                if seen.insert(child) {
+                    found.push(child);
+                    next.push(child);
+                }
+            }
+        }
+        if next.is_empty() {
+            break;
+        }
+        frontier = next;
+    }
+    found
+}
+
+fn find_descendant(root: u32, parts: &[&str]) -> Option<u32> {
+    let mut frontier = vec![root];
+    for _ in 0..12 {
+        let mut next = Vec::new();
+        for pid in frontier {
+            for child in proc_children(pid) {
+                let Ok(raw) = fs::read(format!("/proc/{child}/cmdline")) else {
+                    continue;
+                };
+                let text = String::from_utf8_lossy(&raw);
+                if parts.iter().all(|part| text.contains(part)) {
+                    return Some(child);
+                }
+                next.push(child);
+            }
+        }
+        if next.is_empty() {
+            break;
+        }
+        frontier = next;
+    }
+    None
+}
+
+fn wait_proc_gone(pid: u32, timeout: Duration) -> Result<(), String> {
+    if pid == 0 {
+        return Ok(());
+    }
+    wait_until(
+        || !Path::new(&format!("/proc/{pid}")).exists(),
+        timeout,
+        &format!("process {pid} gone"),
+    )
+}
+
+fn binary_in_path(name: &str) -> Option<PathBuf> {
+    let paths = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&paths) {
+        let candidate = dir.join(name);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+// ---------------------------------------------------------------------------
+// Real shell / Hyprland IPC adapter helpers.
+// ---------------------------------------------------------------------------
+
+struct RealShellCtx {
+    runtime: PathBuf,
+    dir: PathBuf,
+    bin_dir: PathBuf,
+    home: PathBuf,
+    config_home: PathBuf,
+    cache_home: PathBuf,
+    data_home: PathBuf,
+    state_home: PathBuf,
+    wayland_display: String,
+}
+
+impl RealShellCtx {
+    fn new(sess: &SessionProc) -> Self {
+        let runtime = sess.runtime_dir.clone();
+        let dir = runtime.join("real-shell");
+        let bin_dir = dir.join("bin");
+        let home = dir.join("home");
+        let config_home = home.join(".config");
+        let cache_home = home.join(".cache");
+        let data_home = home.join(".local/share");
+        let state_home = home.join(".local/state");
+        for path in [
+            &dir,
+            &bin_dir,
+            &home,
+            &config_home,
+            &cache_home,
+            &data_home,
+            &state_home,
+        ] {
+            fs::create_dir_all(path).expect("create real shell isolated runtime directory");
+        }
+        let hyprctl_link = bin_dir.join("hyprctl");
+        let _ = fs::remove_file(&hyprctl_link);
+        let shim_bin = Path::new(env!("CARGO_BIN_EXE_pikes-compat-hypr"));
+        assert!(
+            shim_bin.is_file(),
+            "pikes-compat-hypr binary missing for real-shell hyprctl shim: {}",
+            shim_bin.display()
+        );
+        std::os::unix::fs::symlink(shim_bin, &hyprctl_link)
+            .expect("create real-shell private hyprctl symlink");
+        let wayland_display = sess
+            .socket_path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("wayland-0")
+            .to_string();
+        Self {
+            runtime,
+            dir,
+            bin_dir,
+            home,
+            config_home,
+            cache_home,
+            data_home,
+            state_home,
+            wayland_display,
+        }
+    }
+
+    fn configure(&self, cmd: &mut Command) {
+        cmd.env_clear()
+            .env(
+                "PATH",
+                format!(
+                    "{}:{OMARCHY_PATH}/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+                    self.bin_dir.display()
+                ),
+            )
+            .env("HOME", &self.home)
+            .env("XDG_RUNTIME_DIR", &self.runtime)
+            .env("XDG_CONFIG_HOME", &self.config_home)
+            .env("XDG_CACHE_HOME", &self.cache_home)
+            .env("XDG_DATA_HOME", &self.data_home)
+            .env("XDG_STATE_HOME", &self.state_home)
+            .env("XDG_DATA_DIRS", "/usr/local/share:/usr/share")
+            .env("WAYLAND_DISPLAY", &self.wayland_display)
+            .env("OMARCHY_PATH", OMARCHY_PATH)
+            .env("QT_QPA_PLATFORM", "wayland")
+            .env("QT_QUICK_BACKEND", "software")
+            .env("QT_LOGGING_RULES", "*.debug=false")
+            .env("NO_AT_BRIDGE", "1")
+            .env("LANG", "C.UTF-8")
+            .env("LC_ALL", "C.UTF-8")
+            .env("TMPDIR", "/tmp");
+    }
+}
+
+struct QsReply {
+    success: bool,
+    stdout: String,
+    stderr: String,
+}
+
+fn run_ctx_tool(
+    ctx: &RealShellCtx,
+    bin: &Path,
+    args: &[&str],
+    stdin: Option<&[u8]>,
+    signature: Option<&str>,
+) -> QsReply {
+    let seq = NEXT_QS_IPC.fetch_add(1, Ordering::Relaxed);
+    let out_path = ctx
+        .dir
+        .join(format!("tool-{}-{seq}.out", std::process::id()));
+    let err_path = ctx
+        .dir
+        .join(format!("tool-{}-{seq}.err", std::process::id()));
+    let out_file = File::create(&out_path).expect("create tool stdout");
+    let err_file = File::create(&err_path).expect("create tool stderr");
+    let mut cmd = Command::new(bin);
+    cmd.args(args);
+    ctx.configure(&mut cmd);
+    if let Some(signature) = signature {
+        cmd.env("HYPRLAND_INSTANCE_SIGNATURE", signature);
+    }
+    cmd.stdin(if stdin.is_some() {
+        Stdio::piped()
+    } else {
+        Stdio::null()
+    })
+    .stdout(Stdio::from(out_file))
+    .stderr(Stdio::from(err_file));
+    let mut child = cmd
+        .spawn()
+        .unwrap_or_else(|e| panic!("spawn {}: {e}", bin.display()));
+    if let Some(data) = stdin {
+        let mut pipe = child.stdin.take().expect("tool stdin pipe");
+        pipe.write_all(data).expect("write tool stdin");
+    }
+    let deadline = Instant::now() + T;
+    loop {
+        match child.try_wait().expect("wait tool child") {
+            Some(_) => break,
+            None if Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("tool {} {:?} timed out after {T:?}", bin.display(), args);
+            }
+            None => thread::sleep(Duration::from_millis(5)),
+        }
+    }
+    let status = child.wait().expect("reap tool child");
+    let stdout = fs::read_to_string(&out_path).unwrap_or_default();
+    let stderr = fs::read_to_string(&err_path).unwrap_or_default();
+    let _ = fs::remove_file(&out_path);
+    let _ = fs::remove_file(&err_path);
+    QsReply {
+        success: status.success(),
+        stdout,
+        stderr,
+    }
+}
+
+fn run_qs_ipc(ctx: &RealShellCtx, call_args: &[&str]) -> QsReply {
+    let seq = NEXT_QS_IPC.fetch_add(1, Ordering::Relaxed);
+    let out_path = ctx
+        .dir
+        .join(format!("ipc-{}-{seq}.out", std::process::id()));
+    let err_path = ctx
+        .dir
+        .join(format!("ipc-{}-{seq}.err", std::process::id()));
+    let out_file = File::create(&out_path).expect("create qs ipc stdout");
+    let err_file = File::create(&err_path).expect("create qs ipc stderr");
+    let mut cmd = Command::new("qs");
+    cmd.arg("ipc")
+        .arg("-n")
+        .arg("-p")
+        .arg(REAL_SHELL_PATH)
+        .arg("call")
+        .arg("--")
+        .args(call_args);
+    ctx.configure(&mut cmd);
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::from(out_file))
+        .stderr(Stdio::from(err_file));
+    let mut child = cmd.spawn().expect("spawn qs ipc client");
+    let deadline = Instant::now() + T;
+    loop {
+        match child.try_wait().expect("wait qs ipc client") {
+            Some(_) => break,
+            None if Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let stdout = fs::read_to_string(&out_path).unwrap_or_default();
+                let stderr = fs::read_to_string(&err_path).unwrap_or_default();
+                let _ = fs::remove_file(&out_path);
+                let _ = fs::remove_file(&err_path);
+                panic!(
+                    "qs ipc {call_args:?} timed out after {T:?}; stdout={stdout:?} stderr={stderr:?}"
+                );
+            }
+            None => thread::sleep(Duration::from_millis(5)),
+        }
+    }
+    let status = child.wait().expect("reap qs ipc client");
+    let stdout = fs::read_to_string(&out_path).unwrap_or_default();
+    let stderr = fs::read_to_string(&err_path).unwrap_or_default();
+    let _ = fs::remove_file(&out_path);
+    let _ = fs::remove_file(&err_path);
+    QsReply {
+        success: status.success(),
+        stdout,
+        stderr,
+    }
+}
+
+fn qs_ipc_ok(ctx: &RealShellCtx, call_args: &[&str], what: &str) -> QsReply {
+    let reply = run_qs_ipc(ctx, call_args);
+    assert!(
+        reply.success,
+        "qs ipc {call_args:?} ({what}) failed; stdout={:?} stderr={:?}",
+        reply.stdout, reply.stderr
+    );
+    reply
+}
+
+fn pinned_clipboard_tool_paths() -> (PathBuf, PathBuf, Vec<PathBuf>) {
+    let mut wl_copy: Option<PathBuf> = None;
+    let mut wl_paste: Option<PathBuf> = None;
+    let mut allowlist: Vec<PathBuf> = Vec::new();
+    for candidate in [
+        "/usr/bin/wl-copy",
+        "/usr/sbin/wl-copy",
+        "/usr/bin/wl-paste",
+        "/usr/sbin/wl-paste",
+    ] {
+        let path = Path::new(candidate);
+        if !path.is_file() {
+            continue;
+        }
+        let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        if !allowlist.contains(&canonical) {
+            allowlist.push(canonical.clone());
+        }
+        if candidate.ends_with("wl-copy") && wl_copy.is_none() {
+            wl_copy = Some(canonical.clone());
+        }
+        if candidate.ends_with("wl-paste") && wl_paste.is_none() {
+            wl_paste = Some(canonical);
+        }
+    }
+    (
+        wl_copy.expect("pinned wl-copy missing from lab image"),
+        wl_paste.expect("pinned wl-paste missing from lab image"),
+        allowlist,
+    )
+}
+
+struct HyprAdapterProc {
+    child: Child,
+    pid: u32,
+    socket_dir: PathBuf,
+    request_socket: PathBuf,
+    event_socket: PathBuf,
+    log_path: PathBuf,
+    err_path: PathBuf,
+    reaped: bool,
+}
+
+impl HyprAdapterProc {
+    fn spawn(sess: &SessionProc, signature: &str) -> Self {
+        let runtime = &sess.runtime_dir;
+        let log_path = runtime.join("compat-hypr.log");
+        let err_path = runtime.join("compat-hypr.err");
+        let err_file = File::create(&err_path).expect("create compat-hypr stderr");
+        let child = Command::new(env!("CARGO_BIN_EXE_pikes-compat-hypr"))
+            .env("XDG_RUNTIME_DIR", runtime)
+            .arg("--runtime-dir")
+            .arg(runtime)
+            .arg("--signature")
+            .arg(signature)
+            .arg("--interval-ms")
+            .arg("20")
+            .arg("--log")
+            .arg(&log_path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::from(err_file))
+            .spawn()
+            .expect("spawn pikes-compat-hypr");
+        let pid = child.id();
+        let socket_dir = runtime.join("hypr").join(signature);
+        let request_socket = socket_dir.join(".socket.sock");
+        let event_socket = socket_dir.join(".socket2.sock");
+        let deadline = Instant::now() + T;
+        loop {
+            if request_socket.exists()
+                && event_socket.exists()
+                && UnixStream::connect(&event_socket).is_ok()
+                && try_raw_request(&request_socket, b"j/status").as_deref() == Ok(HYPR_STATUS_JSON)
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timeout waiting for compat-hypr sockets under {}",
+                socket_dir.display()
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+        Self {
+            child,
+            pid,
+            socket_dir,
+            request_socket,
+            event_socket,
+            log_path,
+            err_path,
+            reaped: false,
+        }
+    }
+
+    fn request(&self, request: &str) -> String {
+        raw_request(&self.request_socket, request.as_bytes())
+    }
+
+    fn dispatch(&self, expression: &str) -> String {
+        self.request(&format!("dispatch {expression}"))
+    }
+
+    fn log_text(&self) -> String {
+        fs::read_to_string(&self.log_path).unwrap_or_default()
+    }
+
+    fn alive(&mut self) -> bool {
+        !self.reaped && matches!(self.child.try_wait(), Ok(None))
+    }
+
+    fn terminate(&mut self) {
+        terminate_child_tree(&mut self.child, self.pid, &mut self.reaped);
+    }
+}
+
+impl Drop for HyprAdapterProc {
+    fn drop(&mut self) {
+        if !self.reaped {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+            self.reaped = true;
+        }
+    }
+}
+
+fn try_raw_request(path: &Path, bytes: &[u8]) -> Result<String, String> {
+    let mut stream = UnixStream::connect(path).map_err(|e| e.to_string())?;
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .map_err(|e| e.to_string())?;
+    stream
+        .set_write_timeout(Some(Duration::from_secs(5)))
+        .map_err(|e| e.to_string())?;
+    stream.write_all(bytes).map_err(|e| e.to_string())?;
+    let _ = stream.flush();
+    let mut out = Vec::new();
+    stream.read_to_end(&mut out).map_err(|e| e.to_string())?;
+    String::from_utf8(out).map_err(|e| e.to_string())
+}
+
+fn raw_request(path: &Path, bytes: &[u8]) -> String {
+    try_raw_request(path, bytes)
+        .unwrap_or_else(|e| panic!("request to {} failed: {e}", path.display()))
+}
+
+fn wait_adapter_event_client_count(log_path: &Path, min_count: usize) {
+    let deadline = Instant::now() + T;
+    loop {
+        let log = fs::read_to_string(log_path).unwrap_or_default();
+        let max_count = log
+            .lines()
+            .filter_map(|line| line.strip_prefix("event event_client count="))
+            .filter_map(|value| value.trim().parse::<usize>().ok())
+            .max()
+            .unwrap_or(0);
+        if max_count >= min_count {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timeout waiting for compat-hypr event client count >= {min_count}; log={log:?}"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+struct HyprEvents {
+    stream: UnixStream,
+    buf: String,
+    lines: Vec<String>,
+    seen: Vec<String>,
+}
+
+impl HyprEvents {
+    fn connect(path: &Path) -> Self {
+        let stream = UnixStream::connect(path)
+            .unwrap_or_else(|e| panic!("connect hypr event socket {}: {e}", path.display()));
+        stream
+            .set_nonblocking(true)
+            .expect("nonblocking hypr event socket");
+        Self {
+            stream,
+            buf: String::new(),
+            lines: Vec::new(),
+            seen: Vec::new(),
+        }
+    }
+
+    fn pump(&mut self) {
+        let mut chunk = [0u8; 4096];
+        loop {
+            match self.stream.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    self.buf.push_str(&String::from_utf8_lossy(&chunk[..n]));
+                    while let Some(pos) = self.buf.find('\n') {
+                        let line = self.buf[..pos].to_string();
+                        self.buf.drain(..=pos);
+                        self.seen.push(line.clone());
+                        self.lines.push(line);
+                    }
+                }
+                Err(err) if err.kind() == ErrorKind::WouldBlock => break,
+                Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
+        }
+    }
+
+    fn wait_line<F: FnMut(&str) -> bool>(&mut self, mut pred: F, what: &str) -> String {
+        let deadline = Instant::now() + T;
+        loop {
+            self.pump();
+            if let Some(pos) = self.lines.iter().position(|line| pred(line)) {
+                return self.lines.remove(pos);
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timeout waiting for hypr event {what}; pending={:?} seen={:?}",
+                self.lines,
+                self.seen
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn wait_exact(&mut self, expected: &str) {
+        let expected_owned = expected.to_string();
+        let got = self.wait_line(|line| line == expected_owned, expected);
+        assert_eq!(got, expected);
+    }
+}
+
+fn wait_hypr_request_contains(
+    adapter: &HyprAdapterProc,
+    request: &str,
+    needle: &str,
+    what: &str,
+) -> String {
+    let deadline = Instant::now() + T;
+    let needle_owned = needle.to_string();
+    loop {
+        let response = adapter.request(request);
+        if response.contains(&needle_owned) {
+            return response;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timeout waiting for compat-hypr {what}; response={response}"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn spawn_real_omarchy_shell_with_signature(
+    sess: &SessionProc,
+    hypr_signature: Option<&str>,
+) -> (AppProc, RealShellCtx) {
+    assert!(
+        Path::new(REAL_SHELL_QML).exists(),
+        "pinned unmodified Omarchy shell QML missing: {REAL_SHELL_QML}"
+    );
+    let ctx = RealShellCtx::new(sess);
+    let out_path = ctx.dir.join("qs.out");
+    let log_path = ctx.dir.join("qs.err");
+    let out_file = File::create(&out_path).expect("create real shell stdout");
+    let log_file = File::create(&log_path).expect("create real shell stderr");
+    let mut cmd = Command::new("quickshell");
+    cmd.arg("-n").arg("-p").arg(REAL_SHELL_PATH);
+    ctx.configure(&mut cmd);
+    if let Some(signature) = hypr_signature {
+        cmd.env("HYPRLAND_INSTANCE_SIGNATURE", signature);
+    }
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::from(out_file))
+        .stderr(Stdio::from(log_file));
+    let child = cmd.spawn().expect("spawn unmodified Omarchy shell");
+    let pid = child.id();
+    (
+        AppProc {
+            child,
+            pid,
+            log_path,
+            out_path,
+            err_path: ctx.dir.join("qs.err"),
+            reaped: false,
+        },
+        ctx,
+    )
+}
+
+fn assert_base_layer_common(entry: &LayerLayoutEntry, what: &str) {
+    assert_eq!(entry.connection, 1, "{what}: shell connection id");
+    assert!(entry.mapped, "{what}: mapped");
+    assert!(entry.initial_configured, "{what}: initial configure");
+    assert!(entry.configured, "{what}: configured");
+    assert_eq!(entry.acked_serial, Some(entry.serial), "{what}: ack serial");
+}
+
+fn find_unique_layer<'a>(
+    layout: &'a [LayerLayoutEntry],
+    layer: u32,
+    namespace_len: usize,
+    what: &str,
+) -> &'a LayerLayoutEntry {
+    let mut matches = layout
+        .iter()
+        .filter(|entry| entry.layer == layer && entry.namespace_len == namespace_len);
+    let first = matches.next().unwrap_or_else(|| {
+        panic!("{what}: missing layer={layer} namespace_len={namespace_len}; layout={layout:?}")
+    });
+    assert!(
+        matches.next().is_none(),
+        "{what}: duplicate layer={layer} namespace_len={namespace_len}; layout={layout:?}"
+    );
+    first
+}
+
+#[derive(Clone, Debug)]
+struct RealShellIpcBaseInfo {
+    bar: LayerLayoutEntry,
+    bottom: LayerLayoutEntry,
+    background: LayerLayoutEntry,
+    panel: LayerLayoutEntry,
+    dock: LayerLayoutEntry,
+}
+
+fn assert_base_layers_with_ipc(layout: &[LayerLayoutEntry], what: &str) -> RealShellIpcBaseInfo {
+    assert_eq!(
+        layout.len(),
+        5,
+        "{what}: expected 4 base layers plus the dock layer: {layout:?}"
+    );
+    for entry in layout {
+        assert_base_layer_common(entry, what);
+    }
+    let orders: BTreeSet<u64> = layout.iter().map(|entry| entry.order).collect();
+    assert_eq!(
+        orders.len(),
+        layout.len(),
+        "{what}: duplicate layer insertion orders in {layout:?}"
+    );
+
+    let bar = find_unique_layer(layout, 2, REAL_SHELL_BAR_NAME_LEN, what).clone();
+    assert_eq!(bar.order, 0, "{what}: bar order");
+    assert_eq!(
+        bar.anchors, REAL_SHELL_ANCHOR_TOP_SIDES,
+        "{what}: bar anchors"
+    );
+    assert_eq!((bar.req_w, bar.req_h), (0, REAL_SHELL_BAR_HEIGHT));
+    assert_eq!(bar.exclusive_zone, REAL_SHELL_BAR_ZONE);
+    assert_eq!(
+        (
+            bar.margin_top,
+            bar.margin_right,
+            bar.margin_bottom,
+            bar.margin_left
+        ),
+        (0, 0, 0, 0)
+    );
+    assert_eq!(bar.keyboard, 0);
+    assert_eq!((bar.x, bar.y), (0, 0));
+    assert_eq!(
+        (bar.width, bar.height),
+        (OUTPUT_WIDTH, REAL_SHELL_BAR_HEIGHT)
+    );
+
+    let bottom = find_unique_layer(layout, 1, REAL_SHELL_BOTTOM_NAME_LEN, what).clone();
+    assert_eq!(bottom.order, 1, "{what}: bottom order");
+    assert_eq!(
+        bottom.anchors, REAL_SHELL_ANCHOR_TOP_SIDES,
+        "{what}: bottom anchors"
+    );
+    assert_eq!((bottom.req_w, bottom.req_h), (0, REAL_SHELL_BOTTOM_HEIGHT));
+    assert_eq!(bottom.exclusive_zone, -1);
+    assert_eq!(
+        (
+            bottom.margin_top,
+            bottom.margin_right,
+            bottom.margin_bottom,
+            bottom.margin_left
+        ),
+        (0, 0, 0, 0)
+    );
+    assert_eq!(bottom.keyboard, 0);
+    assert_eq!((bottom.x, bottom.y), (0, 0));
+    assert_eq!(
+        (bottom.width, bottom.height),
+        (OUTPUT_WIDTH, REAL_SHELL_BOTTOM_HEIGHT)
+    );
+
+    let background = find_unique_layer(layout, 0, REAL_SHELL_BACKGROUND_NAME_LEN, what).clone();
+    assert_eq!(background.order, 2, "{what}: background order");
+    assert_eq!(background.anchors, REAL_SHELL_ANCHOR_ALL);
+    assert_eq!((background.req_w, background.req_h), (0, 0));
+    assert_eq!(background.exclusive_zone, -1);
+    assert_eq!(
+        (
+            background.margin_top,
+            background.margin_right,
+            background.margin_bottom,
+            background.margin_left
+        ),
+        (0, 0, 0, 0)
+    );
+    assert_eq!(background.keyboard, 0);
+    assert_eq!((background.x, background.y), (0, 0));
+    assert_eq!(
+        (background.width, background.height),
+        (OUTPUT_WIDTH, OUTPUT_HEIGHT)
+    );
+
+    let panel = find_unique_layer(layout, 3, REAL_SHELL_PANEL_NAME_LEN, what).clone();
+    assert!(
+        panel.order > background.order,
+        "{what}: panel order {} must follow initial base layers",
+        panel.order
+    );
+    assert_eq!(panel.anchors, REAL_SHELL_ANCHOR_PANEL);
+    assert_eq!((panel.req_w, panel.req_h), (REAL_SHELL_PANEL_REQ_W, 0));
+    assert_eq!(panel.exclusive_zone, -1);
+    assert_eq!(
+        (
+            panel.margin_top,
+            panel.margin_right,
+            panel.margin_bottom,
+            panel.margin_left
+        ),
+        (0, 0, 0, 0)
+    );
+    assert_eq!(panel.keyboard, 0);
+    assert_eq!((panel.x, panel.y), (REAL_SHELL_PANEL_X, 0));
+    assert_eq!(
+        (panel.width, panel.height),
+        (REAL_SHELL_PANEL_REQ_W, OUTPUT_HEIGHT)
+    );
+
+    let dock = find_unique_layer(layout, 2, REAL_SHELL_DOCK_NAME_LEN, what).clone();
+    assert!(
+        dock.order > background.order,
+        "{what}: dock order {} must follow initial base layers",
+        dock.order
+    );
+    assert_ne!(
+        panel.order, dock.order,
+        "{what}: panel and dock must occupy distinct top-layer insertion slots"
+    );
+    assert_eq!(dock.anchors, 2 | 4 | 8, "{what}: dock anchors");
+    assert_eq!(
+        (dock.req_w, dock.req_h),
+        (0, 207),
+        "{what}: dock request size"
+    );
+    assert_eq!(dock.exclusive_zone, 0, "{what}: dock exclusive zone");
+    assert_eq!(
+        (
+            dock.margin_top,
+            dock.margin_right,
+            dock.margin_bottom,
+            dock.margin_left
+        ),
+        (0, 0, 0, 0),
+        "{what}: dock margins"
+    );
+    assert_eq!(dock.keyboard, 0, "{what}: dock keyboard interactivity");
+    assert_eq!((dock.x, dock.y), (0, 33), "{what}: dock position");
+    assert_eq!(
+        (dock.width, dock.height),
+        (OUTPUT_WIDTH, 207),
+        "{what}: dock geometry"
+    );
+
+    RealShellIpcBaseInfo {
+        bar,
+        bottom,
+        background,
+        panel,
+        dock,
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct RealSceneLayer {
+    stack_index: u64,
+    surface: String,
+    kind: String,
+    x: i64,
+    y: i64,
+    tile_w: u64,
+    tile_h: u64,
+    src_w: u64,
+    src_h: u64,
+}
+
+fn real_scene_layers(sess: &SessionProc) -> Vec<RealSceneLayer> {
+    let scene = sess.control_cmd(&ControlCommand::Inspect {
+        target: InspectTarget::Scene,
+    });
+    array_field(&scene, "layers")
+        .iter()
+        .map(|layer| RealSceneLayer {
+            stack_index: layer
+                .field("stack_index")
+                .and_then(JsonValue::as_u64)
+                .expect("scene stack_index"),
+            surface: layer
+                .field("surface")
+                .and_then(JsonValue::as_str)
+                .expect("scene surface")
+                .to_string(),
+            kind: layer
+                .field("kind")
+                .and_then(JsonValue::as_str)
+                .expect("scene kind")
+                .to_string(),
+            x: layer
+                .field("x")
+                .and_then(JsonValue::as_i64)
+                .expect("scene x"),
+            y: layer
+                .field("y")
+                .and_then(JsonValue::as_i64)
+                .expect("scene y"),
+            tile_w: layer
+                .field("tile_width")
+                .and_then(JsonValue::as_u64)
+                .expect("scene tile_width"),
+            tile_h: layer
+                .field("tile_height")
+                .and_then(JsonValue::as_u64)
+                .expect("scene tile_height"),
+            src_w: layer
+                .field("src_width")
+                .and_then(JsonValue::as_u64)
+                .expect("scene src_width"),
+            src_h: layer
+                .field("src_height")
+                .and_then(JsonValue::as_u64)
+                .expect("scene src_height"),
+        })
+        .collect()
+}
+
+fn scene_summary(layers: &[RealSceneLayer]) -> String {
+    layers
+        .iter()
+        .map(|layer| {
+            format!(
+                "stack={}:surface={}:kind={}:rect={},{}:{}x{}:src={}x{}",
+                layer.stack_index,
+                layer.surface,
+                layer.kind,
+                layer.x,
+                layer.y,
+                layer.tile_w,
+                layer.tile_h,
+                layer.src_w,
+                layer.src_h
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("|")
+}
+
+fn wait_real_scene_layers<F: FnMut(&[RealSceneLayer]) -> bool>(
+    sess: &SessionProc,
+    mut pred: F,
+    timeout: Duration,
+    what: &str,
+) -> Vec<RealSceneLayer> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let layers = real_scene_layers(sess);
+        if pred(&layers) {
+            return layers;
+        }
+        if Instant::now() >= deadline {
+            panic!(
+                "timeout waiting for real-shell scene {what}; scene={}",
+                scene_summary(&layers)
+            );
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn scene_kind_for_layer(layer: u32) -> &'static str {
+    match layer {
+        0 => "background",
+        1 => "bottom",
+        2 => "top",
+        _ => "overlay",
+    }
+}
+
+fn expected_ipc_base_scene(base: &RealShellIpcBaseInfo) -> Vec<RealSceneLayer> {
+    let mut entries: Vec<(u32, u64, RealSceneLayer)> = vec![
+        (
+            base.background.layer,
+            base.background.order,
+            RealSceneLayer {
+                stack_index: 0,
+                surface: base.background.key(),
+                kind: scene_kind_for_layer(base.background.layer).to_string(),
+                x: 0,
+                y: 0,
+                tile_w: u64::from(OUTPUT_WIDTH),
+                tile_h: u64::from(OUTPUT_HEIGHT),
+                src_w: u64::from(OUTPUT_WIDTH),
+                src_h: u64::from(OUTPUT_HEIGHT),
+            },
+        ),
+        (
+            base.bottom.layer,
+            base.bottom.order,
+            RealSceneLayer {
+                stack_index: 0,
+                surface: base.bottom.key(),
+                kind: scene_kind_for_layer(base.bottom.layer).to_string(),
+                x: 0,
+                y: 0,
+                tile_w: u64::from(OUTPUT_WIDTH),
+                tile_h: u64::from(REAL_SHELL_BOTTOM_HEIGHT),
+                src_w: u64::from(OUTPUT_WIDTH),
+                src_h: u64::from(REAL_SHELL_BOTTOM_HEIGHT),
+            },
+        ),
+        (
+            base.bar.layer,
+            base.bar.order,
+            RealSceneLayer {
+                stack_index: 0,
+                surface: base.bar.key(),
+                kind: scene_kind_for_layer(base.bar.layer).to_string(),
+                x: 0,
+                y: 0,
+                tile_w: u64::from(OUTPUT_WIDTH),
+                tile_h: u64::from(REAL_SHELL_BAR_HEIGHT),
+                src_w: u64::from(OUTPUT_WIDTH),
+                src_h: u64::from(REAL_SHELL_BAR_HEIGHT),
+            },
+        ),
+        (
+            base.panel.layer,
+            base.panel.order,
+            RealSceneLayer {
+                stack_index: 0,
+                surface: base.panel.key(),
+                kind: scene_kind_for_layer(base.panel.layer).to_string(),
+                x: i64::from(REAL_SHELL_PANEL_X),
+                y: 0,
+                tile_w: u64::from(REAL_SHELL_PANEL_REQ_W),
+                tile_h: u64::from(OUTPUT_HEIGHT),
+                src_w: u64::from(REAL_SHELL_PANEL_REQ_W),
+                src_h: u64::from(OUTPUT_HEIGHT),
+            },
+        ),
+        (
+            base.dock.layer,
+            base.dock.order,
+            RealSceneLayer {
+                stack_index: 0,
+                surface: base.dock.key(),
+                kind: scene_kind_for_layer(base.dock.layer).to_string(),
+                x: 0,
+                y: 33,
+                tile_w: u64::from(OUTPUT_WIDTH),
+                tile_h: 207,
+                src_w: u64::from(OUTPUT_WIDTH),
+                src_h: 207,
+            },
+        ),
+    ];
+    entries.sort_by_key(|(layer, order, _)| (*layer, *order));
+    entries
+        .into_iter()
+        .enumerate()
+        .map(|(index, (_, _, mut layer))| {
+            layer.stack_index = index as u64;
+            layer
+        })
+        .collect()
+}
+
+fn shell_connection_active(status: &BTreeMap<String, String>) -> bool {
+    status
+        .get("active_connection_ids")
+        .is_some_and(|ids| ids.split(',').any(|id| id.trim() == "1"))
+        && status
+            .get("active_connections")
+            .and_then(|value| value.parse::<u64>().ok())
+            .is_some_and(|count| count >= 1)
+}
+
+fn wait_real_shell_base_hypr(
+    sess: &SessionProc,
+    shell: &mut AppProc,
+    expected_layers: usize,
+    timeout: Duration,
+) -> (BTreeMap<String, String>, Vec<LayerLayoutEntry>) {
+    let deadline = Instant::now() + timeout;
+    let expected_text = expected_layers.to_string();
+    loop {
+        shell.assert_alive("unmodified Omarchy shell startup with Hyprland IPC");
+        let status = sess.status();
+        let quiet = status.get("phase").is_some_and(|v| v == "running")
+            && status.get("restoring").is_some_and(|v| v == "0")
+            && status.get("in_flight").is_some_and(|v| v == "0")
+            && status.get("pending_callbacks").is_some_and(|v| v == "0");
+        let connections_ok = shell_connection_active(&status)
+            && status
+                .get("accepted_connections")
+                .is_some_and(|value| value.parse::<u64>().is_ok_and(|count| count >= 1));
+        let layers_ok = status.get("layer_count") == Some(&expected_text)
+            && status.get("layer_mapped") == Some(&expected_text)
+            && status.get("layer_configured") == Some(&expected_text);
+        let shortcuts_ok = status
+            .get("global_shortcuts")
+            .and_then(|value| value.parse::<usize>().ok())
+            == Some(REAL_SHELL_GLOBAL_SHORTCUT_COUNT);
+        if quiet
+            && connections_ok
+            && layers_ok
+            && shortcuts_ok
+            && parse_usable_area(&status).ok() == Some(REAL_SHELL_USABLE_AREA)
+        {
+            if let Ok(layout) = parse_layer_layout(&status) {
+                let panel_settled = layout.len() == expected_layers
+                    && layout.iter().any(|entry| {
+                        entry.layer == 3 && entry.namespace_len == REAL_SHELL_PANEL_NAME_LEN
+                    });
+                if panel_settled
+                    && layout.iter().all(|entry| {
+                        entry.connection == 1
+                            && entry.mapped
+                            && entry.initial_configured
+                            && entry.configured
+                            && entry.acked_serial == Some(entry.serial)
+                    })
+                {
+                    return (status, layout);
+                }
+            }
+        }
+        if Instant::now() >= deadline {
+            panic!(
+                "timeout waiting for unmodified Omarchy shell base layers with IPC; expected={expected_layers}; layer_count={:?} layer_mapped={:?} layer_configured={:?} global_shortcuts={:?} active_connections={:?} active_connection_ids={:?} usable_area={:?} bindings_mode={:?} bindings_records={:?}; log={:?}",
+                status.get("layer_count"),
+                status.get("layer_mapped"),
+                status.get("layer_configured"),
+                status.get("global_shortcuts"),
+                status.get("active_connections"),
+                status.get("active_connection_ids"),
+                status.get("usable_area"),
+                status.get("bindings_mode"),
+                status.get("bindings_records"),
+                bounded(&shell.log_text())
+            );
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn menu_overlay_fields_ok(entry: &LayerLayoutEntry) -> bool {
+    entry.connection == 1
+        && entry.layer == 3
+        && entry.anchors == REAL_SHELL_ANCHOR_ALL
+        && entry.req_w == 0
+        && entry.req_h == 0
+        && entry.exclusive_zone == -1
+        && entry.margin_top == 0
+        && entry.margin_right == 0
+        && entry.margin_bottom == 0
+        && entry.margin_left == 0
+        && entry.keyboard == 1
+        && entry.x == 0
+        && entry.y == 0
+        && entry.width == OUTPUT_WIDTH
+        && entry.height == OUTPUT_HEIGHT
+        && entry.mapped
+        && entry.initial_configured
+        && entry.configured
+        && entry.acked_serial == Some(entry.serial)
+        && entry.namespace_len == REAL_SHELL_MENU_NAME_LEN
+}
+
+fn wait_menu_open_hypr(
+    sess: &SessionProc,
+    shell: &mut AppProc,
+    base_layout: &[LayerLayoutEntry],
+    timeout: Duration,
+) -> (
+    BTreeMap<String, String>,
+    Vec<LayerLayoutEntry>,
+    LayerLayoutEntry,
+) {
+    let deadline = Instant::now() + timeout;
+    let expected_layers = base_layout.len() + 1;
+    let expected_text = expected_layers.to_string();
+    let max_base_order = base_layout
+        .iter()
+        .map(|entry| entry.order)
+        .max()
+        .unwrap_or(0);
+    loop {
+        shell.assert_alive("unmodified Omarchy menu open with Hyprland IPC");
+        let status = sess.status();
+        let quiet = status.get("phase").is_some_and(|v| v == "running")
+            && status.get("restoring").is_some_and(|v| v == "0")
+            && status.get("in_flight").is_some_and(|v| v == "0")
+            && status.get("pending_callbacks").is_some_and(|v| v == "0");
+        let connections_ok = shell_connection_active(&status);
+        let layers_ok = status.get("layer_count") == Some(&expected_text)
+            && status.get("layer_mapped") == Some(&expected_text)
+            && status.get("layer_configured") == Some(&expected_text);
+        if quiet
+            && connections_ok
+            && layers_ok
+            && parse_usable_area(&status).ok() == Some(REAL_SHELL_USABLE_AREA)
+        {
+            if let Ok(layout) = parse_layer_layout(&status) {
+                if layout.len() == expected_layers {
+                    let base_present = base_layout
+                        .iter()
+                        .all(|base_entry| layout.contains(base_entry));
+                    let extras: Vec<&LayerLayoutEntry> = layout
+                        .iter()
+                        .filter(|entry| !base_layout.contains(entry))
+                        .collect();
+                    if base_present && extras.len() == 1 {
+                        let overlay = (*extras[0]).clone();
+                        if menu_overlay_fields_ok(&overlay) && overlay.order > max_base_order {
+                            return (status, layout.clone(), overlay);
+                        }
+                    }
+                }
+            }
+        }
+        if Instant::now() >= deadline {
+            panic!(
+                "timeout waiting for unmodified Omarchy menu overlay with IPC; status={:?}; log={:?}",
+                bounded(&format!("{status:?}")),
+                bounded(&shell.log_text())
+            );
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn wait_menu_hidden_hypr_try(
+    sess: &SessionProc,
+    shell: &mut AppProc,
+    base_layout: &[LayerLayoutEntry],
+    timeout: Duration,
+) -> Option<BTreeMap<String, String>> {
+    let deadline = Instant::now() + timeout;
+    let expected_text = base_layout.len().to_string();
+    loop {
+        shell.assert_alive("unmodified Omarchy menu hide with Hyprland IPC");
+        let status = sess.status();
+        let quiet = status.get("phase").is_some_and(|v| v == "running")
+            && status.get("restoring").is_some_and(|v| v == "0")
+            && status.get("in_flight").is_some_and(|v| v == "0")
+            && status.get("pending_callbacks").is_some_and(|v| v == "0");
+        let connections_ok = shell_connection_active(&status);
+        let layers_ok = status.get("layer_count") == Some(&expected_text)
+            && status.get("layer_mapped") == Some(&expected_text)
+            && status.get("layer_configured") == Some(&expected_text);
+        if quiet
+            && connections_ok
+            && layers_ok
+            && parse_usable_area(&status).ok() == Some(REAL_SHELL_USABLE_AREA)
+        {
+            if let Ok(layout) = parse_layer_layout(&status) {
+                if layout.as_slice() == base_layout {
+                    return Some(status);
+                }
+            }
+        }
+        if Instant::now() >= deadline {
+            return None;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn wait_menu_hidden_hypr(
+    sess: &SessionProc,
+    shell: &mut AppProc,
+    base_layout: &[LayerLayoutEntry],
+    timeout: Duration,
+) -> BTreeMap<String, String> {
+    wait_menu_hidden_hypr_try(sess, shell, base_layout, timeout).unwrap_or_else(|| {
+        panic!(
+            "timeout waiting for unmodified Omarchy menu to hide with IPC; log={:?}",
+            bounded(&shell.log_text())
+        )
+    })
+}
+
+#[derive(Clone, Debug)]
+struct PixelStats {
+    hash: u64,
+    bar_band_hash: u64,
+    dominant: [u8; 4],
+    non_bg_total: usize,
+    bar_non_bg: usize,
+    distinct: usize,
+}
+
+fn real_shell_pixel_stats(pixels: &[u8]) -> PixelStats {
+    let expected_len = OUTPUT_WIDTH as usize * OUTPUT_HEIGHT as usize * 4;
+    assert_eq!(pixels.len(), expected_len, "real-shell output frame length");
+    let mut counts: BTreeMap<[u8; 4], usize> = BTreeMap::new();
+    let chunks = pixels.as_chunks::<4>().0;
+    for color in chunks {
+        *counts.entry(*color).or_insert(0) += 1;
+    }
+    let dominant = counts
+        .iter()
+        .max_by_key(|(_, count)| **count)
+        .map(|(color, _)| *color)
+        .expect("non-empty output framebuffer");
+    let non_bg_total = chunks.iter().filter(|color| **color != dominant).count();
+    let bar_len = OUTPUT_WIDTH as usize * REAL_SHELL_BAR_ROWS * 4;
+    let bar_pixels = &pixels[..bar_len];
+    let bar = bar_pixels.as_chunks::<4>().0;
+    let bar_non_bg = bar.iter().filter(|color| **color != dominant).count();
+    PixelStats {
+        hash: fnv1a64(pixels),
+        bar_band_hash: fnv1a64(bar_pixels),
+        dominant,
+        non_bg_total,
+        bar_non_bg,
+        distinct: counts.len(),
+    }
+}
+
+fn render_with_bar_ok(pixels: &[u8], empty: &[u8]) -> bool {
+    let expected_len = OUTPUT_WIDTH as usize * OUTPUT_HEIGHT as usize * 4;
+    if pixels.len() != expected_len || pixels == empty {
+        return false;
+    }
+    let stats = real_shell_pixel_stats(pixels);
+    stats.non_bg_total >= REAL_SHELL_MIN_NON_BG_PIXELS
+        && stats.distinct >= 2
+        && stats.bar_non_bg >= REAL_SHELL_MIN_BAR_PIXELS
+}
+
+fn menu_overlay_render_ok(pixels: &[u8], empty: &[u8], base_non_bg: usize) -> bool {
+    let expected_len = OUTPUT_WIDTH as usize * OUTPUT_HEIGHT as usize * 4;
+    if pixels.len() != expected_len || pixels == empty {
+        return false;
+    }
+    let stats = real_shell_pixel_stats(pixels);
+    stats.non_bg_total >= REAL_SHELL_MIN_NON_BG_PIXELS
+        && stats.distinct >= 2
+        && stats.non_bg_total >= base_non_bg.saturating_add(REAL_SHELL_MENU_MIN_EXTRA_PIXELS)
+}
+
+fn diff_pixels_between(a: &[u8], b: &[u8]) -> usize {
+    assert_eq!(a.len(), b.len(), "pixel buffer length");
+    a.as_chunks::<4>()
+        .0
+        .iter()
+        .zip(b.as_chunks::<4>().0.iter())
+        .filter(|(before, after)| before != after)
+        .count()
+}
+
+fn diff_bar_pixels_between(a: &[u8], b: &[u8]) -> usize {
+    let bar_len = OUTPUT_WIDTH as usize * REAL_SHELL_BAR_ROWS * 4;
+    assert!(a.len() >= bar_len && b.len() >= bar_len, "bar band length");
+    a[..bar_len]
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(b[..bar_len].as_chunks::<4>().0.iter())
+        .filter(|(before, after)| before != after)
+        .count()
+}
+
+fn align_away_from_minute_rollover() {
+    let sec = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+        % 60;
+    if sec >= 50 {
+        thread::sleep(Duration::from_secs(61 - sec));
+    }
+}
+
+struct ShellLogSummary {
+    hyprland_unset: usize,
+    hyprland_ipc_errors: usize,
+    hyprland_toplevel_mapping: usize,
+    hyprland_focus_grab: usize,
+    global_shortcut_protocol: usize,
+    idle_notify: usize,
+    hyprctl: usize,
+}
+
+fn log_line_count(log: &str, needles: &[&str]) -> usize {
+    log.lines()
+        .filter(|line| {
+            let lower = line.to_ascii_lowercase();
+            needles.iter().any(|needle| lower.contains(needle))
+        })
+        .count()
+}
+
+fn real_shell_log_summary(shell: &AppProc, what: &str) -> ShellLogSummary {
+    let mut log = fs::read_to_string(&shell.log_path).unwrap_or_default();
+    if !log.ends_with('\n') {
+        log.push('\n');
+    }
+    log.push_str(&fs::read_to_string(&shell.out_path).unwrap_or_default());
+    let lower = log.to_ascii_lowercase();
+    for fatal in [
+        "protocol error",
+        "lost connection",
+        "fatal",
+        "segfault",
+        "segmentation fault",
+        "core dumped",
+        "aborted",
+    ] {
+        assert!(
+            !lower.contains(fatal),
+            "real shell log contains fatal message {fatal:?} during {what}: {}",
+            bounded(&log)
+        );
+    }
+    ShellLogSummary {
+        hyprland_unset: log_line_count(&log, &["hyprland_instance_signature is unset"]),
+        hyprland_ipc_errors: log_line_count(&log, &["quickshell.hyprland.ipc"]),
+        hyprland_toplevel_mapping: log_line_count(
+            &log,
+            &["compositor does not support hyprland-toplevel-mapping-v1"],
+        ),
+        hyprland_focus_grab: log_line_count(
+            &log,
+            &["compositor does not support the hyprland_focus_grab_v1"],
+        ),
+        global_shortcut_protocol: log_line_count(
+            &log,
+            &[
+                "hyprland_global_shortcuts_v1",
+                "globalshortcut",
+                "global shortcut",
+            ],
+        ),
+        idle_notify: log_line_count(
+            &log,
+            &[
+                "ext-idle-notify-v1 is not supported",
+                "cannot create idle monitor",
+            ],
+        ),
+        hyprctl: log_line_count(&log, &["hyprctl not found", "hyprctl: not found"]),
+    }
+}
+
+struct ThemeExpect {
+    bg: [u8; 4],
+    fg: [u8; 4],
+    accent: [u8; 4],
+    bg_hex: String,
+    fg_hex: String,
+    accent_hex: String,
+}
+
+fn load_theme(path: &Path) -> ThemeExpect {
+    let text = fs::read_to_string(path).expect("pinned Omarchy colors.toml readable");
+    let colors = parse_omarchy_colors(&text).expect("parse pinned Omarchy colors.toml");
+    assert_eq!(colors.background, [0x1a, 0x1b, 0x26]);
+    assert_eq!(colors.foreground, [0xa9, 0xb1, 0xd6]);
+    assert_eq!(colors.accent, [0x7a, 0xa2, 0xf7]);
+    let bg = rgb_to_xrgb_bytes(colors.background);
+    let fg = rgb_to_xrgb_bytes(colors.foreground);
+    let accent = rgb_to_xrgb_bytes(colors.accent);
+    ThemeExpect {
+        bg,
+        fg,
+        accent,
+        bg_hex: xrgb_bytes_to_hex(bg),
+        fg_hex: xrgb_bytes_to_hex(fg),
+        accent_hex: xrgb_bytes_to_hex(accent),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Scenario: main working day (real apps + WM + lock + recovery).
+// ---------------------------------------------------------------------------
+
+fn run_main_working_day(lines: &mut Vec<String>) {
+    let gtk_version = pkg_version("gtk+-3.0");
+    let qt_version = pkg_version("Qt6Widgets");
+    let foot_version = foot_version();
+
+    let pikes_bin = std::fs::canonicalize(std::path::PathBuf::from(env!("CARGO_BIN_EXE_pikes")))
+        .expect("canonical pikes binary");
+    let controllers = vec![format!("{},input", pikes_bin.display())];
+    let mut sess =
+        SessionProc::launch_with_input_source_wm_and_controllers(1000, 3000, &controllers);
+    sess.wait_epoch_running(1, T);
+
+    // Install the real pinned Omarchy Lua config first (style + native bindings).
+    let lua_fx = setup_lua_fixture(&sess);
+    let lua_log = sess.runtime_dir.join("working-lua.log");
+    let mut lua = LuaAdapterProc::spawn(&sess, &lua_fx, &lua_log, 3000, "trusted");
+    wait_lua_configured(
+        &sess,
+        &mut lua,
+        (1, 206, 67, 88, 51),
+        "pinned Omarchy Lua config for working day",
+    );
+    wait_log_contains(
+        &lua_log,
+        "event install_ok reload=0 gen=1 records=206 native=67 aliases=88 skipped=46 duplicate_shadows=0 globals=51",
+        "pinned Omarchy install summary",
+    );
+
+    let fixture_dir = sess.runtime_dir.join("working-day-fixtures");
+    let gtk_bin = compile_fixture(
+        &fixture_dir,
+        "gtk_app.c",
+        GTK_APP_SRC,
+        "pikes-gtk-fixture",
+        "gcc",
+        Some("gtk+-3.0"),
+        &[],
+    );
+    let qt_bin = compile_fixture(
+        &fixture_dir,
+        "qt_app.cpp",
+        QT_APP_SRC,
+        "pikes-qt-fixture",
+        "g++",
+        Some("Qt6Widgets"),
+        &["-fPIC", "-pie"],
+    );
+    let terminal_bin = compile_fixture(
+        &fixture_dir,
+        "terminal_keys.c",
+        TERMINAL_KEYS_SRC,
+        "terminal_keys",
+        "gcc",
+        None,
+        &[],
+    );
+
+    let mut broker = InputBroker::connect(&sess);
+    broker.hello("working-day-broker");
+    wait_source_connected(&sess);
+
+    let mut oracle =
+        FixtureClient::connect_with_seat(&sess.socket_path, 5).expect("keymap oracle client");
+    oracle
+        .wait_seat_capabilities(T)
+        .expect("oracle seat capabilities");
+    oracle
+        .wait_keymap_count(1, T)
+        .expect("oracle default keymap");
+    let default_bytes = oracle.keymaps()[0].bytes.clone();
+    assert_eq!(default_bytes.last(), Some(&0u8));
+    let default_text = default_bytes[..default_bytes.len() - 1].to_vec();
+    assert!(default_text.len() > 1000);
+
+    let us_text = compile_keymap("us");
+    let de_text = compile_keymap("de");
+    let fr_text = compile_keymap("fr");
+
+    // --- A1: real GTK3/Qt6 editing + foot terminal keys/keypad + layouts ---
+    let t_apps = Instant::now();
+    let mut gtk = spawn_app(&sess, &gtk_bin, "gtk", AppKind::Gtk);
+    wait_log_line(&mut gtk, "ready", APP_T);
+    let gtk_entry = wait_window(&sess, GTK_APP_ID, APP_T);
+    let gtk_key = str_field(&gtk_entry, "key").to_string();
+    let gtk_id = u64_field(&gtk_entry, "window_id");
+    let mut qt = spawn_app(&sess, &qt_bin, "qt", AppKind::Qt);
+    wait_log_line(&mut qt, "qt-ready", APP_T);
+    let qt_entry = wait_window(&sess, QT_APP_ID, APP_T);
+    let qt_id = u64_field(&qt_entry, "window_id");
+    let mut term = spawn_terminal_keys(&sess, &terminal_bin, "work-term");
+    wait_terminal_ready(&mut term, APP_T);
+    let term_entry = wait_window(&sess, "foot", APP_T);
+    let term_key = str_field(&term_entry, "key").to_string();
+    let term_id = u64_field(&term_entry, "window_id");
+    move_window_to_workspace(&sess, QT_APP_ID, 2);
+    move_window_to_workspace(&sess, "foot", 3);
+    wait_quiet(&sess, "three apps mapped");
+
+    // GTK text editing
+    click_entry(&mut broker, &sess, GTK_APP_ID);
+    for code in [KEY_H, KEY_E, KEY_L, KEY_L, KEY_O] {
+        broker.tap(code);
+    }
+    wait_last_prefix(&mut gtk, "entry=", "entry=hello", LOG_T, "GTK typing hello");
+    broker.tap(KEY_HOME);
+    broker.tap(KEY_RIGHT);
+    broker.tap(KEY_RIGHT);
+    broker.tap(KEY_DELETE);
+    wait_last_prefix(&mut gtk, "entry=", "entry=helo", LOG_T, "GTK Delete");
+    broker.tap(KEY_END);
+    broker.tap(KEY_BACKSPACE);
+    wait_last_prefix(&mut gtk, "entry=", "entry=hel", LOG_T, "GTK Backspace");
+    broker.tap(KEY_HOME);
+    broker.with_modifiers(KEY_LEFTSHIFT, MOD_SHIFT, &[KEY_RIGHT, KEY_RIGHT]);
+    broker.tap(KEY_X);
+    wait_last_prefix(
+        &mut gtk,
+        "entry=",
+        "entry=xl",
+        LOG_T,
+        "GTK Shift+Right selection",
+    );
+    broker.with_modifiers(KEY_LEFTCTRL, MOD_CTRL, &[KEY_A]);
+    broker.tap(KEY_A);
+    broker.tap(KEY_B);
+    wait_last_prefix(
+        &mut gtk,
+        "entry=",
+        "entry=ab",
+        LOG_T,
+        "GTK Ctrl+A selection replace",
+    );
+    gtk.assert_alive("GTK text editing");
+    clear_entry(&mut broker, &mut gtk, "entry=", "GTK clear entry");
+
+    // Qt text editing
+    click_entry(&mut broker, &sess, QT_APP_ID);
+    for code in [KEY_H, KEY_E, KEY_L, KEY_L, KEY_O] {
+        broker.tap(code);
+    }
+    wait_last_prefix(
+        &mut qt,
+        "qt-entry=",
+        "qt-entry=hello",
+        LOG_T,
+        "Qt typing hello",
+    );
+    broker.tap(KEY_HOME);
+    broker.tap(KEY_DELETE);
+    wait_last_prefix(&mut qt, "qt-entry=", "qt-entry=ello", LOG_T, "Qt Delete");
+    broker.tap(KEY_END);
+    broker.tap(KEY_BACKSPACE);
+    wait_last_prefix(&mut qt, "qt-entry=", "qt-entry=ell", LOG_T, "Qt Backspace");
+    broker.tap(KEY_END);
+    broker.with_modifiers(KEY_LEFTSHIFT, MOD_SHIFT, &[KEY_LEFT, KEY_LEFT]);
+    broker.tap(KEY_L);
+    wait_last_prefix(
+        &mut qt,
+        "qt-entry=",
+        "qt-entry=el",
+        LOG_T,
+        "Qt Shift+Left selection",
+    );
+    broker.with_modifiers(KEY_LEFTCTRL, MOD_CTRL, &[KEY_A]);
+    broker.tap(KEY_Q);
+    broker.tap(KEY_T);
+    wait_last_prefix(
+        &mut qt,
+        "qt-entry=",
+        "qt-entry=qt",
+        LOG_T,
+        "Qt Ctrl+A selection replace",
+    );
+    qt.assert_alive("Qt text editing");
+    clear_entry_with(&mut broker, &mut qt, "qt-entry=", KEY_A, "Qt clear entry");
+
+    // foot terminal keys/control bytes
+    focus_app(&sess, "foot");
+    wait_quiet(&sess, "focus foot terminal");
+    wait_focus(&sess, &term_key, "foot keyboard focus");
+    assert!(terminal_rx_bytes(&term.proof).is_empty());
+    for code in [
+        KEY_F1, KEY_F5, KEY_F12, KEY_UP, KEY_DOWN, KEY_LEFT, KEY_RIGHT, KEY_ESC,
+    ] {
+        broker.tap(code);
+    }
+    broker.with_modifiers(KEY_LEFTCTRL, MOD_CTRL, &[KEY_C]);
+    broker.with_modifiers(KEY_LEFTCTRL, MOD_CTRL, &[KEY_D]);
+    let expected_term: Vec<u8> = [
+        b"\x1bOP".as_slice(),
+        b"\x1b[15~",
+        b"\x1b[24~",
+        b"\x1b[A",
+        b"\x1b[B",
+        b"\x1b[D",
+        b"\x1b[C",
+        b"\x1b",
+        b"\x03",
+        b"\x04",
+    ]
+    .concat();
+    wait_terminal_bytes(&mut term, &expected_term, "foot function/control bytes");
+    term.assert_alive("foot terminal keys");
+    lines.push(format!(
+        "scenario=terminal_keys result=PASS claim=pikes_only app=foot-{foot_version} bytes_hex=[{}] oracle=pty_exact_bytes ms={}",
+        hex_bytes(&expected_term),
+        t_apps.elapsed().as_millis()
+    ));
+    lines.push(format!(
+        "scenario=text_editing_gtk result=PASS claim=pikes_only app=gtk3-{gtk_version} sequence=hello,helo,hel,xl,ab oracle=gtk_log_exact ms={}",
+        t_apps.elapsed().as_millis()
+    ));
+    lines.push(format!(
+        "scenario=text_editing_qt result=PASS claim=pikes_only app=qt6-{qt_version} sequence=hello,ello,ell,el,qt oracle=qt_log_exact ms={}",
+        t_apps.elapsed().as_millis()
+    ));
+
+    // Numeric keypad (US layout + Num Lock)
+    let st = install_keymap(
+        &mut broker,
+        &sess,
+        &us_text,
+        2,
+        1,
+        "install compiled us keymap for keypad",
+    );
+    assert_eq!(st["keymap_generation"], "2");
+    wait_oracle_keymap(&mut oracle, 2, &us_text, "oracle us keymap");
+    focus_app(&sess, "foot");
+    wait_quiet(&sess, "focus foot keypad");
+    broker.key(KEY_NUMLOCK, true);
+    broker.key(KEY_NUMLOCK, false);
+    broker.modifiers(0, 0, MOD_NUMLOCK, 0);
+    let before_keypad = terminal_rx_bytes(&term.proof).len();
+    for code in [
+        KEY_KP7,
+        KEY_KP8,
+        KEY_KP9,
+        KEY_KP4,
+        KEY_KP5,
+        KEY_KP6,
+        KEY_KP1,
+        KEY_KP2,
+        KEY_KP3,
+        KEY_KP0,
+        KEY_KPADD,
+        KEY_KPSUBTRACT,
+        KEY_KPMULTIPLY,
+        KEY_KPDIVIDE,
+        KEY_KPDECIMAL,
+    ] {
+        broker.tap(code);
+    }
+    let expected_keypad_on = b"7894561230+-*/.".to_vec();
+    wait_terminal_suffix(
+        &mut term,
+        before_keypad,
+        &expected_keypad_on,
+        "keypad NumLock-on bytes",
+    );
+    broker.modifiers(0, 0, 0, 0);
+    let before_nav = terminal_rx_bytes(&term.proof).len();
+    for code in [
+        KEY_KP7, KEY_KP8, KEY_KP4, KEY_KP6, KEY_KP1, KEY_KP2, KEY_KP0,
+    ] {
+        broker.tap(code);
+    }
+    let expected_keypad_nav = [
+        b"\x1b[H".as_slice(),
+        b"\x1b[A",
+        b"\x1b[D",
+        b"\x1b[C",
+        b"\x1b[F",
+        b"\x1b[B",
+        b"\x1b[2~",
+    ]
+    .concat();
+    wait_terminal_suffix(
+        &mut term,
+        before_nav,
+        &expected_keypad_nav,
+        "keypad NumLock-off navigation bytes",
+    );
+    lines.push(format!(
+        "scenario=numeric_keypad result=PASS claim=pikes_only app=foot-{foot_version} numlock_on_hex=[{}] numlock_off_nav_hex=[{}] oracle=pty_exact_bytes ms={}",
+        hex_bytes(&expected_keypad_on),
+        hex_bytes(&expected_keypad_nav),
+        t_apps.elapsed().as_millis()
+    ));
+
+    // International layouts: de/fr install, exact Unicode, restore US.
+    let t_layout = Instant::now();
+    focus_app(&sess, GTK_APP_ID);
+    wait_quiet(&sess, "focus GTK layout");
+    wait_focus(&sess, &gtk_key, "GTK focus before de");
+    let st = install_keymap(
+        &mut broker,
+        &sess,
+        &de_text,
+        3,
+        2,
+        "install compiled de keymap",
+    );
+    assert_eq!(st["keyboard_focus"], gtk_key, "de switch lost focus");
+    wait_oracle_keymap(&mut oracle, 3, &de_text, "oracle de keymap");
+    clear_entry(&mut broker, &mut gtk, "entry=", "GTK clear on de");
+    for code in [KEY_DE_U_UMLAUT, KEY_B, KEY_E, KEY_R] {
+        broker.tap(code);
+    }
+    wait_last_prefix(
+        &mut gtk,
+        "entry=",
+        "entry=über",
+        LOG_T,
+        "German umlaut typing",
+    );
+    clear_entry(&mut broker, &mut gtk, "entry=", "GTK clear before umlauts");
+    for code in [KEY_DE_A_UMLAUT, KEY_DE_O_UMLAUT, KEY_DE_U_UMLAUT, KEY_DE_SS] {
+        broker.tap(code);
+    }
+    wait_last_prefix(
+        &mut gtk,
+        "entry=",
+        "entry=äöüß",
+        LOG_T,
+        "German UTF-8 typing",
+    );
+    clear_entry(&mut broker, &mut gtk, "entry=", "GTK clear before AltGr");
+    broker.with_modifiers(KEY_RIGHTALT, MOD_ALTGR, &[KEY_Q]);
+    broker.with_modifiers(KEY_RIGHTALT, MOD_ALTGR, &[KEY_E]);
+    wait_last_prefix(&mut gtk, "entry=", "entry=@€", LOG_T, "AltGr @ and €");
+    clear_entry(&mut broker, &mut gtk, "entry=", "GTK clear after de");
+
+    let st = install_keymap(
+        &mut broker,
+        &sess,
+        &fr_text,
+        4,
+        3,
+        "install compiled fr keymap",
+    );
+    assert_eq!(st["keyboard_focus"], gtk_key, "fr switch lost focus");
+    wait_oracle_keymap(&mut oracle, 4, &fr_text, "oracle fr keymap");
+    clear_entry_with(&mut broker, &mut gtk, "entry=", KEY_Q, "GTK clear on fr");
+    broker.tap(KEY_FR_2);
+    broker.tap(KEY_FR_0);
+    wait_last_prefix(
+        &mut gtk,
+        "entry=",
+        "entry=éà",
+        LOG_T,
+        "French accented typing",
+    );
+    clear_entry_with(&mut broker, &mut gtk, "entry=", KEY_Q, "GTK clear after fr");
+
+    let st = install_keymap(
+        &mut broker,
+        &sess,
+        &default_text,
+        5,
+        4,
+        "restore default US keymap",
+    );
+    assert_eq!(st["keyboard_focus"], gtk_key, "restore lost focus");
+    wait_oracle_keymap(&mut oracle, 5, &default_text, "oracle restored keymap");
+    assert_eq!(
+        oracle.keymaps()[4].bytes,
+        default_bytes,
+        "restored default descriptor bytes"
+    );
+    clear_entry(&mut broker, &mut gtk, "entry=", "GTK clear on restored US");
+    broker.tap(KEY_Y);
+    wait_last_prefix(
+        &mut gtk,
+        "entry=",
+        "entry=y",
+        LOG_T,
+        "US typing after restore",
+    );
+    clear_entry(&mut broker, &mut gtk, "entry=", "GTK clear after restore");
+    gtk.assert_alive("layout international");
+    lines.push(format!(
+        "scenario=layout_international result=PASS claim=pikes_only de=typed_umlauts_ss_AltGr_at_euro fr=typed_eacute_agrave us_restored=typed_y keymap_generation=1->5 oracle_bytes_match=true focus_retained=true ms={}",
+        t_layout.elapsed().as_millis()
+    ));
+
+    // Agent text input via real `pikes control input text` under US/de/fr.
+    let t_text = Instant::now();
+    let (text_session, _) = session_and_layout(&sess);
+    let text_payloads = ["yz r@example.com {a}/b-c", "ß ü @ €", "a\"b\\c{}/[]<>@€😀"];
+    let mut text_generation = status_u64(&sess.status(), "keymap_generation");
+    let mut text_installs = status_u64(&sess.status(), "keymap_installs");
+    let mut oracle_count = 5usize;
+    for (layout, keymap_text, select_key, probe_key, probe_char) in [
+        ("us", &us_text, KEY_A, KEY_A, "a"),
+        ("de", &de_text, KEY_A, KEY_DE_U_UMLAUT, "ü"),
+        ("fr", &fr_text, KEY_Q, KEY_FR_2, "é"),
+    ] {
+        text_generation += 1;
+        text_installs += 1;
+        oracle_count += 1;
+        let st = install_keymap(
+            &mut broker,
+            &sess,
+            keymap_text,
+            text_generation,
+            text_installs,
+            &format!("install {layout} keymap for text injection"),
+        );
+        let text_keymap_generation = st["keymap_generation"].clone();
+        wait_oracle_keymap(
+            &mut oracle,
+            oracle_count,
+            keymap_text,
+            &format!("oracle {layout} keymap for text"),
+        );
+        let oracle_keymap_count = oracle.keymaps().len();
+
+        click_entry(&mut broker, &sess, GTK_APP_ID);
+        wait_quiet(&sess, "focus GTK text injection");
+        clear_entry_with(
+            &mut broker,
+            &mut gtk,
+            "entry=",
+            select_key,
+            &format!("GTK clear before {layout} text"),
+        );
+        for payload in text_payloads {
+            inject_text_ok(&sess, gtk_id, &text_session, payload);
+            let expected = format!("entry={}", escaped_log(payload));
+            wait_last_prefix(
+                &mut gtk,
+                "entry=",
+                &expected,
+                LOG_T,
+                &format!("GTK {layout} text"),
+            );
+            clear_entry_with(
+                &mut broker,
+                &mut gtk,
+                "entry=",
+                select_key,
+                &format!("GTK clear after {layout} text"),
+            );
+        }
+        broker.tap(probe_key);
+        wait_last_prefix(
+            &mut gtk,
+            "entry=",
+            &format!("entry={probe_char}"),
+            LOG_T,
+            &format!("GTK {layout} physical layout probe"),
+        );
+        clear_entry_with(
+            &mut broker,
+            &mut gtk,
+            "entry=",
+            select_key,
+            &format!("GTK clear {layout} probe"),
+        );
+
+        click_entry(&mut broker, &sess, QT_APP_ID);
+        wait_quiet(&sess, "focus Qt text injection");
+        clear_entry_with(
+            &mut broker,
+            &mut qt,
+            "qt-entry=",
+            select_key,
+            &format!("Qt clear before {layout} text"),
+        );
+        let qt_payload = "ß ü @ €";
+        inject_text_ok(&sess, qt_id, &text_session, qt_payload);
+        wait_last_prefix(
+            &mut qt,
+            "qt-entry=",
+            &format!("qt-entry={}", escaped_log(qt_payload)),
+            LOG_T,
+            &format!("Qt {layout} text"),
+        );
+        clear_entry_with(
+            &mut broker,
+            &mut qt,
+            "qt-entry=",
+            select_key,
+            &format!("Qt clear after {layout} text"),
+        );
+        broker.tap(probe_key);
+        wait_last_prefix(
+            &mut qt,
+            "qt-entry=",
+            &format!("qt-entry={probe_char}"),
+            LOG_T,
+            &format!("Qt {layout} physical layout probe"),
+        );
+        clear_entry_with(
+            &mut broker,
+            &mut qt,
+            "qt-entry=",
+            select_key,
+            &format!("Qt clear {layout} probe"),
+        );
+
+        focus_app(&sess, "foot");
+        wait_quiet(&sess, "focus foot text injection");
+        wait_focus(&sess, &term_key, "foot text focus");
+        let before = terminal_rx_bytes(&term.proof).len();
+        let foot_payload = "ß ü @ €";
+        inject_text_ok(&sess, term_id, &text_session, foot_payload);
+        wait_terminal_suffix(
+            &mut term,
+            before,
+            foot_payload.as_bytes(),
+            &format!("foot {layout} text injection"),
+        );
+        assert_eq!(sess.status()["keys_down"], "0");
+        assert_eq!(sess.status()["modifiers_active"], "0");
+        assert_eq!(sess.status()["keymap_generation"], text_keymap_generation);
+        assert_eq!(
+            oracle.keymaps().len(),
+            oracle_keymap_count,
+            "temporary text keymap must be scoped to focused client"
+        );
+        gtk.assert_alive("layout-independent GTK text");
+        qt.assert_alive("layout-independent Qt text");
+        term.assert_alive("layout-independent foot text");
+    }
+    // Restore default US keymap for physical input after injection.
+    text_generation += 1;
+    text_installs += 1;
+    oracle_count += 1;
+    install_keymap(
+        &mut broker,
+        &sess,
+        &default_text,
+        text_generation,
+        text_installs,
+        "restore default keymap after agent text",
+    );
+    wait_oracle_keymap(
+        &mut oracle,
+        oracle_count,
+        &default_text,
+        "oracle default keymap after agent text",
+    );
+    lines.push(format!(
+        "scenario=agent_text_input result=PASS claim=pikes_only layouts=us,de,fr payloads=3 apps=gtk3-{gtk_version},qt6-{qt_version},foot-{foot_version} keymap_restored=true physical_layout_probe=true oracle_scope=true ms={}",
+        t_text.elapsed().as_millis()
+    ));
+
+    // Terminate editing apps; keep Session A for WM/lock/recovery.
+    term.terminate();
+    qt.terminate();
+    gtk.terminate();
+    wait_until(
+        || {
+            let ws = inspect_workspace(&sess);
+            array_field(&ws, "windows").is_empty()
+        },
+        T,
+        "editing apps retired",
+    )
+    .expect("editing apps retired");
+    wait_quiet(&sess, "post-editing quiet");
+    ctl_ok(&sess, "omarchy-workspace 1");
+    sess.wait_status(
+        |s| s.get("workspace") == Some(&"1".to_string()),
+        T,
+        "workspace 1 before WM working day",
+    );
+
+    // --- A2: window-management working day with two real foot terminals ---
+    let t_wm = Instant::now();
+    let mut foot_a = spawn_terminal_keys(&sess, &terminal_bin, "wm-foot-a");
+    wait_terminal_ready(&mut foot_a, APP_T);
+    wait_until(
+        || {
+            let ws = inspect_workspace(&sess);
+            array_field(&ws, "windows")
+                .iter()
+                .filter(|w| w.field("app_id").and_then(JsonValue::as_str) == Some("foot"))
+                .count()
+                == 1
+        },
+        APP_T,
+        "first wm foot mapped",
+    )
+    .expect("first wm foot mapped");
+    let first_key = {
+        let ws = inspect_workspace(&sess);
+        array_field(&ws, "windows")
+            .iter()
+            .find(|w| w.field("app_id").and_then(JsonValue::as_str) == Some("foot"))
+            .map(|w| str_field(w, "key").to_string())
+            .expect("first foot key")
+    };
+    let mut foot_b = spawn_terminal_keys(&sess, &terminal_bin, "wm-foot-b");
+    wait_terminal_ready(&mut foot_b, APP_T);
+    wait_until(
+        || {
+            let ws = inspect_workspace(&sess);
+            array_field(&ws, "windows")
+                .iter()
+                .filter(|w| w.field("app_id").and_then(JsonValue::as_str) == Some("foot"))
+                .count()
+                == 2
+        },
+        APP_T,
+        "two wm foot windows",
+    )
+    .expect("two wm foot windows mapped");
+    let geometry = |s: &BTreeMap<String, String>| {
+        parse_wm_layout(s).ok().is_some_and(|l| {
+            l.iter().filter(|e| e.visible).count() == 2
+                && l.iter().any(|e| {
+                    e.x == 12 && e.y == 12 && e.tile_w == 141 && e.tile_h == 216 && !e.focused
+                })
+                && l.iter().any(|e| {
+                    e.x == 167 && e.y == 12 && e.tile_w == 141 && e.tile_h == 216 && e.focused
+                })
+        })
+    };
+    sess.wait_status(geometry, T, "two foot tiled layout");
+    let layout = parse_wm_layout(&sess.status()).unwrap();
+    let keys = visible_keys(&layout);
+    assert_eq!(keys.len(), 2);
+    assert_eq!(keys[0], first_key, "first spawned foot must be first tiled");
+    let second_key = keys[1].clone();
+    assert_eq!(layout.iter().find(|e| e.focused).unwrap().key(), second_key);
+    assert_focus_invariants(&sess, "two tiled foot windows");
+
+    let background = pikes::backend::software::BACKGROUND;
+    let pixel_is_bg = |pixels: &[u8], x: usize, y: usize| {
+        let i = (y * 320 + x) * 4;
+        pixels[i..i + 4] == background[..]
+    };
+    wait_until(
+        || {
+            sess.read_output().is_some_and(|(_, pixels)| {
+                !pixel_is_bg(&pixels, 60, 120) && pixel_is_bg(&pixels, 160, 120)
+            })
+        },
+        APP_T,
+        "initial foot paint under pinned geometry",
+    )
+    .expect("initial foot paint oracle");
+
+    // Tile/split/focus/swap/move/fullscreen/maximize/keyboard-resize.
+    shortcut(&sess, MOD_SUPER, KEY_LEFT);
+    sess.wait_status(
+        |s| s.get("wm_focus") == Some(&first_key),
+        T,
+        "SUPER+LEFT focus previous",
+    );
+    assert_focus_invariants(&sess, "focus previous");
+    shortcut(&sess, MOD_SUPER, KEY_RIGHT);
+    sess.wait_status(
+        |s| s.get("wm_focus") == Some(&second_key),
+        T,
+        "SUPER+RIGHT focus next",
+    );
+    shortcut(&sess, MOD_SUPER_SHIFT, KEY_LEFT);
+    sess.wait_status(
+        |s| {
+            parse_wm_layout(s)
+                .is_ok_and(|l| visible_keys(&l) == vec![second_key.clone(), first_key.clone()])
+        },
+        T,
+        "SUPER+SHIFT+LEFT swap previous",
+    );
+    shortcut(&sess, MOD_SUPER_SHIFT, KEY_RIGHT);
+    sess.wait_status(
+        |s| {
+            parse_wm_layout(s)
+                .is_ok_and(|l| visible_keys(&l) == vec![first_key.clone(), second_key.clone()])
+        },
+        T,
+        "SUPER+SHIFT+RIGHT swap next",
+    );
+    shortcut(&sess, MOD_SUPER, KEY_J);
+    sess.wait_status(
+        |s| {
+            parse_wm_layout(s).is_ok_and(|l| {
+                visible_keys(&l) == vec![first_key.clone(), second_key.clone()]
+                    && l.iter().any(|e| {
+                        e.key() == first_key
+                            && e.x == 12
+                            && e.y == 12
+                            && e.tile_w == 296
+                            && e.tile_h == 101
+                    })
+                    && l.iter().any(|e| {
+                        e.key() == second_key
+                            && e.x == 12
+                            && e.y == 127
+                            && e.tile_w == 296
+                            && e.tile_h == 101
+                    })
+            })
+        },
+        T,
+        "SUPER+J toggle split",
+    );
+    shortcut(&sess, MOD_SUPER, KEY_J);
+    sess.wait_status(
+        |s| {
+            parse_wm_layout(s).is_ok_and(|l| {
+                visible_keys(&l) == vec![first_key.clone(), second_key.clone()]
+                    && l.iter().all(|e| e.tile_w == 141 && e.tile_h == 216)
+            })
+        },
+        T,
+        "SUPER+J toggle split back",
+    );
+    shortcut(&sess, MOD_SUPER, KEY_F);
+    sess.wait_status(
+        |s| {
+            parse_wm_layout(s).is_ok_and(|l| {
+                l.iter().filter(|e| e.visible).count() == 2
+                    && l.iter().any(|e| {
+                        e.key() == second_key
+                            && e.x == 0
+                            && e.y == 0
+                            && e.tile_w == 320
+                            && e.tile_h == 240
+                    })
+            })
+        },
+        T,
+        "SUPER+F fullscreen",
+    );
+    shortcut(&sess, MOD_SUPER, KEY_F);
+    sess.wait_status(
+        |s| {
+            parse_wm_layout(s).is_ok_and(|l| {
+                visible_keys(&l) == vec![first_key.clone(), second_key.clone()]
+                    && l.iter().all(|e| e.tile_w == 141 && e.tile_h == 216)
+            })
+        },
+        T,
+        "SUPER+F toggle back",
+    );
+    shortcut(&sess, MOD_SUPER_ALT, KEY_F);
+    sess.wait_status(
+        |s| {
+            parse_wm_layout(s).is_ok_and(|l| {
+                l.iter().filter(|e| e.visible).count() == 2
+                    && l.iter().any(|e| {
+                        e.key() == second_key
+                            && e.x == 10
+                            && e.y == 10
+                            && e.tile_w == 300
+                            && e.tile_h == 220
+                    })
+                    && l.iter()
+                        .any(|e| e.key() == first_key && e.tile_w == 141 && e.tile_h == 216)
+            })
+        },
+        T,
+        "SUPER+ALT+F maximized",
+    );
+    shortcut(&sess, MOD_SUPER_ALT, KEY_F);
+    sess.wait_status(
+        |s| {
+            parse_wm_layout(s).is_ok_and(|l| {
+                visible_keys(&l) == vec![first_key.clone(), second_key.clone()]
+                    && l.iter().all(|e| e.tile_w == 141 && e.tile_h == 216)
+            })
+        },
+        T,
+        "SUPER+ALT+F toggle back",
+    );
+    // D185 keyboard resize with exact geometry and pixel boundary oracle.
+    shortcut(&sess, MOD_SUPER, KEY_MINUS);
+    sess.wait_status(
+        |s| {
+            parse_wm_layout(s).is_ok_and(|l| {
+                l.iter().filter(|e| e.visible).count() == 2
+                    && l.iter().any(|e| {
+                        e.key() == first_key
+                            && e.x == 12
+                            && e.y == 12
+                            && e.tile_w == 41
+                            && e.tile_h == 216
+                            && !e.focused
+                    })
+                    && l.iter().any(|e| {
+                        e.key() == second_key
+                            && e.x == 67
+                            && e.y == 12
+                            && e.tile_w == 241
+                            && e.tile_h == 216
+                            && e.focused
+                    })
+            })
+        },
+        T,
+        "SUPER+minus keyboard resize",
+    );
+    wait_until(
+        || {
+            sess.read_output().is_some_and(|(_, pixels)| {
+                pixel_is_bg(&pixels, 60, 120) && !pixel_is_bg(&pixels, 160, 120)
+            })
+        },
+        APP_T,
+        "resized foot boundary pixel oracle",
+    )
+    .expect("resized foot pixel boundary oracle");
+    let resize_status = sess.status();
+    assert_eq!(resize_status["bindings_generation"], "1");
+    assert_eq!(resize_status["bindings_records"], "206");
+    assert_eq!(resize_status["bindings_native"], "67");
+    shortcut(&sess, MOD_SUPER, KEY_EQUAL);
+    let after_resize = sess.wait_status(
+        |s| {
+            parse_wm_layout(s).is_ok_and(|l| {
+                visible_keys(&l) == vec![first_key.clone(), second_key.clone()]
+                    && l.iter().all(|e| e.tile_w == 141 && e.tile_h == 216)
+            })
+        },
+        T,
+        "SUPER+equal keyboard resize restore",
+    );
+    assert_eq!(
+        after_resize.get("wm_focus"),
+        Some(&second_key),
+        "keyboard resize restore must keep focused window; status={:?}",
+        after_resize.get("wm_focus")
+    );
+    wait_until(
+        || {
+            sess.read_output().is_some_and(|(_, pixels)| {
+                !pixel_is_bg(&pixels, 60, 120) && pixel_is_bg(&pixels, 160, 120)
+            })
+        },
+        APP_T,
+        "restored foot boundary pixel oracle",
+    )
+    .expect("restored foot pixel boundary oracle");
+
+    // Workspace navigation + D188 empty-workspace focus memory.
+    shortcut(&sess, MOD_SUPER, KEY_2);
+    sess.wait_status(
+        |s| {
+            s.get("workspace") == Some(&"2".to_string())
+                && s.get("wm_visible") == Some(&"0".to_string())
+        },
+        T,
+        "SUPER+2 empty workspace",
+    );
+    assert_focus_invariants(&sess, "empty workspace 2");
+    let ws2 = inspect_workspace(&sess);
+    assert!(
+        ws2.field("focus").and_then(JsonValue::as_str).is_none(),
+        "empty workspace must report zero focused window"
+    );
+    assert!(bool_field(
+        window_by_key(&ws2, &second_key),
+        "remembered_focus"
+    ));
+    shortcut(&sess, MOD_SUPER, KEY_1);
+    let restored_ws = sess.wait_status(
+        |s| s.get("workspace") == Some(&"1".to_string()),
+        T,
+        "SUPER+1 restore workspace",
+    );
+    assert_eq!(
+        restored_ws.get("wm_visible"),
+        Some(&"2".to_string()),
+        "SUPER+1 restore must show both windows; workspace={:?} wm_windows={:?} wm_visible={:?} wm_focus={:?} wm_layout={:?} inspect={:?}",
+        restored_ws.get("workspace"),
+        restored_ws.get("wm_windows"),
+        restored_ws.get("wm_visible"),
+        restored_ws.get("wm_focus"),
+        restored_ws.get("wm_layout"),
+        inspect_workspace(&sess)
+    );
+    assert_eq!(
+        restored_ws.get("wm_focus"),
+        Some(&second_key),
+        "SUPER+1 must restore remembered focus; wm_focus={:?} wm_visible={:?} layout={:?} inspect={:?}",
+        restored_ws.get("wm_focus"),
+        restored_ws.get("wm_visible"),
+        restored_ws.get("wm_layout"),
+        inspect_workspace(&sess)
+    );
+    assert_focus_invariants(&sess, "workspace 1 restored");
+    shortcut(&sess, MOD_SUPER, KEY_TAB);
+    sess.wait_status(
+        |s| {
+            s.get("workspace") == Some(&"2".to_string())
+                && s.get("wm_visible") == Some(&"0".to_string())
+        },
+        T,
+        "SUPER+TAB relative workspace",
+    );
+    shortcut(&sess, MOD_SUPER_SHIFT, KEY_TAB);
+    sess.wait_status(
+        |s| {
+            s.get("workspace") == Some(&"1".to_string())
+                && s.get("wm_visible") == Some(&"2".to_string())
+        },
+        T,
+        "SUPER+SHIFT+TAB relative back",
+    );
+    shortcut(&sess, MOD_SUPER_SHIFT, KEY_2);
+    sess.wait_status(
+        |s| {
+            s.get("workspace") == Some(&"2".to_string())
+                && s.get("wm_visible") == Some(&"1".to_string())
+                && s.get("wm_windows") == Some(&"2".to_string())
+                && s.get("wm_focus") == Some(&second_key)
+        },
+        T,
+        "SUPER+SHIFT+2 follow move",
+    );
+    let moved_ws = inspect_workspace(&sess);
+    assert_eq!(
+        array_field(&moved_ws, "windows")
+            .iter()
+            .filter(|w| bool_field(w, "visible"))
+            .count(),
+        1
+    );
+    assert_focus_invariants(&sess, "moved window on ws2");
+    shortcut(&sess, MOD_SUPER_SHIFT, KEY_1);
+    sess.wait_status(
+        |s| {
+            s.get("workspace") == Some(&"1".to_string())
+                && s.get("wm_visible") == Some(&"2".to_string())
+                && s.get("wm_focus") == Some(&second_key)
+                && parse_wm_layout(s).is_ok_and(|l| {
+                    visible_keys(&l) == vec![first_key.clone(), second_key.clone()]
+                        && l.iter().all(|e| e.tile_w == 141 && e.tile_h == 216)
+                })
+        },
+        T,
+        "SUPER+SHIFT+1 move back",
+    );
+    assert_focus_invariants(&sess, "window moved back to ws1");
+    lines.push(format!(
+        "scenario=window_management_day result=PASS claim=pikes_only clients=2 real=foot-{foot_version} tile_split_focus_swap=true maximize_fullscreen=true workspace_nav_and_move=true keyboard_resize=12+41,67+241->12+141,167+141 pixel_oracle=background_gap_swap focus_remembered_visible=true bindings_generation=1 records=206 native=67 ms={}",
+        t_wm.elapsed().as_millis()
+    ));
+
+    // --- A3: special workspace scratchpad + qconsole (D190) ---
+    let t_special = Instant::now();
+    shortcut(&sess, MOD_SUPER_ALT, KEY_S);
+    sess.wait_status(
+        |s| {
+            s.get("wm_special_active") == Some(&"-".to_string())
+                && s.get("wm_special_count") == Some(&"1".to_string())
+                && s.get("workspace") == Some(&"1".to_string())
+                && s.get("wm_visible") == Some(&"1".to_string())
+                && s.get("wm_focus") == Some(&first_key)
+        },
+        T,
+        "SUPER+ALT+S moves foot to hidden scratchpad",
+    );
+    let hidden_layout = parse_wm_layout(&sess.status()).unwrap();
+    assert!(hidden_layout.iter().any(|e| {
+        e.key() == second_key
+            && e.workspace == 11
+            && !e.visible
+            && e.tile_w == OUTPUT_WIDTH - 24
+            && e.tile_h == OUTPUT_HEIGHT - 24
+    }));
+    assert_focus_invariants(&sess, "hidden scratchpad move");
+    shortcut(&sess, MOD_SUPER, KEY_S);
+    sess.wait_status(
+        |s| {
+            s.get("wm_special_active") == Some(&"scratchpad".to_string())
+                && s.get("wm_special_count") == Some(&"1".to_string())
+                && s.get("wm_visible") == Some(&"2".to_string())
+                && s.get("wm_focus") == Some(&second_key)
+        },
+        T,
+        "SUPER+S shows scratchpad foot",
+    );
+    let shown_layout = parse_wm_layout(&sess.status()).unwrap();
+    assert!(shown_layout.iter().any(|e| {
+        e.key() == second_key
+            && e.workspace == 11
+            && e.visible
+            && e.focused
+            && e.x == 12
+            && e.y == 12
+            && e.tile_w == OUTPUT_WIDTH - 24
+            && e.tile_h == OUTPUT_HEIGHT - 24
+    }));
+    assert!(shown_layout.iter().any(|e| {
+        e.key() == first_key
+            && e.workspace == 1
+            && e.visible
+            && !e.focused
+            && e.x == 12
+            && e.y == 12
+            && e.tile_w == OUTPUT_WIDTH - 24
+            && e.tile_h == OUTPUT_HEIGHT - 24
+    }));
+    assert_focus_invariants(&sess, "scratchpad shown");
+    shortcut(&sess, MOD_SUPER, KEY_S);
+    sess.wait_status(
+        |s| {
+            s.get("wm_special_active") == Some(&"-".to_string())
+                && s.get("wm_focus") == Some(&first_key)
+        },
+        T,
+        "SUPER+S hides scratchpad",
+    );
+    shortcut(&sess, MOD_SUPER, KEY_S);
+    sess.wait_status(
+        |s| {
+            s.get("wm_special_active") == Some(&"scratchpad".to_string())
+                && s.get("wm_focus") == Some(&second_key)
+        },
+        T,
+        "SUPER+S re-shows scratchpad for return",
+    );
+    shortcut(&sess, MOD_SUPER_SHIFT, KEY_1);
+    sess.wait_status(
+        |s| {
+            s.get("workspace") == Some(&"1".to_string())
+                && s.get("wm_special_active") == Some(&"-".to_string())
+                && s.get("wm_focus") == Some(&second_key)
+                && parse_wm_layout(s).is_ok_and(|l| {
+                    visible_keys(&l) == vec![first_key.clone(), second_key.clone()]
+                        && all_keys_for_workspace(&l, 11).is_empty()
+                        && l.iter().all(|e| e.tile_w == 141 && e.tile_h == 216)
+                })
+        },
+        T,
+        "SUPER+SHIFT+1 returns scratchpad foot",
+    );
+    assert_focus_invariants(&sess, "scratchpad foot returned");
+    let deadline = Instant::now() + APP_T;
+    loop {
+        let last_pixel = sess
+            .read_output()
+            .map(|(_, pixels)| pixels[0..4].try_into().expect("pixel"));
+        if last_pixel == Some(background) {
+            break;
+        }
+        if Instant::now() >= deadline {
+            let status = sess.status();
+            panic!(
+                "timeout waiting normal undimmed scene after scratchpad return; pixel={last_pixel:?} background={background:?} workspace={:?} special={:?} wm_visible={:?} scene_pending={:?} in_flight={:?} restoring={:?}",
+                status.get("workspace"),
+                status.get("wm_special_active"),
+                status.get("wm_visible"),
+                status.get("scene_pending"),
+                status.get("in_flight"),
+                status.get("restoring")
+            );
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    lines.push(format!(
+        "scenario=special_workspace_scratchpad result=PASS claim=pikes_only pinned_super_s=true super_alt_s_move_follow_false=true geometry=12,12,296x216 hide_restore_focus=true focus_remembered_visible=true ms={}",
+        t_special.elapsed().as_millis()
+    ));
+
+    let t_qconsole = Instant::now();
+    wait_quiet(&sess, "qconsole baseline quiet");
+    let (_, two_pixels) = wait_stable_pixels(
+        &sess,
+        1,
+        STEP_BOUND,
+        |_| true,
+        "two foot baseline for qconsole",
+    );
+    let idx_old_special = (218 * OUTPUT_WIDTH as usize + 298) * 4;
+    let special_px: [u8; 4] = two_pixels[idx_old_special..idx_old_special + 4]
+        .try_into()
+        .expect("special foot pixel");
+    shortcut(&sess, MOD_SUPER_SHIFT, KEY_CODE49);
+    sess.wait_status(
+        |s| {
+            s.get("wm_special_active") == Some(&"-".to_string())
+                && s.get("wm_special_count") == Some(&"2".to_string())
+                && s.get("wm_visible") == Some(&"1".to_string())
+                && s.get("wm_focus") == Some(&first_key)
+                && parse_wm_layout(s).is_ok_and(|l| {
+                    visible_keys(&l) == vec![first_key.clone()]
+                        && all_keys_for_workspace(&l, 12) == vec![second_key.clone()]
+                        && l.iter().any(|e| {
+                            e.key() == first_key
+                                && e.x == 12
+                                && e.y == 12
+                                && e.tile_w == OUTPUT_WIDTH - 24
+                                && e.tile_h == OUTPUT_HEIGHT - 24
+                        })
+                })
+        },
+        T,
+        "SUPER+SHIFT+code49 moves foot to hidden qconsole",
+    );
+    assert_focus_invariants(&sess, "hidden qconsole move");
+    wait_quiet(&sess, "qconsole hidden-underlay quiet");
+    let (_, under_pixels) =
+        wait_stable_pixels(&sess, 1, STEP_BOUND, |_| true, "underlying foot baseline");
+    let idx_under = (180 * OUTPUT_WIDTH as usize + 20) * 4;
+    let under_px: [u8; 4] = under_pixels[idx_under..idx_under + 4]
+        .try_into()
+        .expect("underlying foot pixel");
+    let expected_dim = dim_color(under_px, 153);
+    shortcut(&sess, MOD_SUPER, KEY_CODE49);
+    sess.wait_status(
+        |s| {
+            s.get("wm_special_active") == Some(&"qconsole".to_string())
+                && s.get("wm_special_count") == Some(&"2".to_string())
+                && s.get("wm_visible") == Some(&"2".to_string())
+                && s.get("wm_focus") == Some(&second_key)
+                && parse_wm_layout(s).is_ok_and(|l| {
+                    visible_keys(&l) == vec![first_key.clone(), second_key.clone()]
+                        && l.iter().any(|e| {
+                            e.key() == second_key
+                                && e.workspace == 12
+                                && e.visible
+                                && e.focused
+                                && e.x == 40
+                                && e.y == 0
+                                && e.tile_w == 240
+                                && e.tile_h == 120
+                        })
+                        && l.iter().any(|e| {
+                            e.key() == first_key
+                                && e.workspace == 1
+                                && e.visible
+                                && !e.focused
+                                && e.x == 12
+                                && e.y == 12
+                                && e.tile_w == OUTPUT_WIDTH - 24
+                                && e.tile_h == OUTPUT_HEIGHT - 24
+                        })
+                })
+        },
+        T,
+        "qconsole real foot panel geometry over dimmed normal foot",
+    );
+    assert_focus_invariants(&sess, "qconsole shown");
+    wait_quiet(&sess, "qconsole shown quiet");
+    wait_until(
+        || {
+            sess.read_output()
+                .is_some_and(|(_, pixels)| pixels[idx_under..idx_under + 4] == expected_dim[..])
+        },
+        STEP_BOUND,
+        "real foot underlying pixels dimmed by pinned 0.6 factor",
+    )
+    .expect("qconsole dimmed underlying pixel oracle");
+    let (_, qconsole_pixels) = wait_stable_pixels(
+        &sess,
+        1,
+        STEP_BOUND,
+        |_| true,
+        "qconsole real foot composed",
+    );
+    assert_eq!(
+        qconsole_pixels[idx_under..idx_under + 4],
+        expected_dim[..],
+        "underlying foot pixels must be dimmed by exact 0.6 factor"
+    );
+    let idx_panel = (110 * OUTPUT_WIDTH as usize + 270) * 4;
+    assert_eq!(
+        qconsole_pixels[idx_panel..idx_panel + 4],
+        special_px[..],
+        "qconsole panel pixels must be drawn undimmed above the dimmed workspace"
+    );
+    shortcut(&sess, MOD_SUPER, KEY_CODE49);
+    sess.wait_status(
+        |s| {
+            s.get("wm_special_active") == Some(&"-".to_string())
+                && s.get("wm_focus") == Some(&first_key)
+        },
+        T,
+        "qconsole hide restores underlying",
+    );
+    sess.wait_output_raw(
+        1,
+        &under_pixels,
+        STEP_BOUND,
+        "qconsole hide restores underlay",
+    );
+    shortcut(&sess, MOD_SUPER, KEY_CODE49);
+    sess.wait_status(
+        |s| {
+            s.get("wm_special_active") == Some(&"qconsole".to_string())
+                && s.get("wm_focus") == Some(&second_key)
+        },
+        T,
+        "qconsole re-shown for return",
+    );
+    shortcut(&sess, MOD_SUPER_SHIFT, KEY_1);
+    sess.wait_status(
+        |s| {
+            s.get("wm_special_active") == Some(&"-".to_string())
+                && s.get("wm_focus") == Some(&second_key)
+                && parse_wm_layout(s).is_ok_and(|l| {
+                    visible_keys(&l) == vec![first_key.clone(), second_key.clone()]
+                        && all_keys_for_workspace(&l, 12).is_empty()
+                        && l.iter().all(|e| e.tile_w == 141 && e.tile_h == 216)
+                })
+        },
+        T,
+        "qconsole foot returned to normal workspace",
+    );
+    assert_focus_invariants(&sess, "qconsole foot returned");
+    wait_until(
+        || {
+            sess.read_output()
+                .is_some_and(|(_, pixels)| pixels[0..4] == background[..])
+        },
+        APP_T,
+        "normal undimmed scene after qconsole return",
+    )
+    .expect("normal undimmed scene after qconsole return");
+    wait_quiet(&sess, "qconsole return settled");
+    lines.push(format!(
+        "scenario=special_workspace_qconsole_d190 result=PASS claim=pikes_only geometry=40,0,240x120 underlay=12,12,296x216 dim=153 dimmed_underlay_exact=true panel_undimmed=true hide_restore_byte_exact=true focus_remembered_visible=true ms={}",
+        t_qconsole.elapsed().as_millis()
+    ));
+
+    // --- A4: worker SIGKILL recovery during active real app ---
+    let t_recovery = Instant::now();
+    focus_window_key(&sess, &second_key);
+    wait_quiet(&sess, "focus before recovery");
+    wait_focus(&sess, &second_key, "second foot keyboard focus");
+    let before_recovery_bytes = terminal_rx_bytes(&foot_b.proof).len();
+    broker.tap(KEY_A);
+    broker.tap(KEY_B);
+    wait_terminal_suffix(
+        &mut foot_b,
+        before_recovery_bytes,
+        b"ab",
+        "pre-kill foot bytes",
+    );
+    wait_quiet(&sess, "pre-kill quiet");
+    let pre_status = sess.status();
+    let pre_epoch = status_u64(&pre_status, "epoch");
+    let pre_worker = pre_status["worker_pid"].clone();
+    let pre_accepted = pre_status["accepted_connections"].clone();
+    let pre_active_ids = pre_status["active_connection_ids"].clone();
+    let pre_keymap_generation = pre_status["keymap_generation"].clone();
+    let pre_layout = parse_wm_layout(&pre_status).unwrap();
+    let (_, pre_pixels) = wait_stable_pixels(&sess, 1, STEP_BOUND, |_| true, "pre-kill frame");
+    let detect_started = Instant::now();
+    sess.kill_worker(Signal::KILL);
+    let recover_started = Instant::now();
+    let recovered = sess.wait_status(
+        |s| {
+            s.get("phase").is_some_and(|v| v == "running")
+                && s.get("epoch")
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .is_some_and(|v| v > pre_epoch)
+                && s.get("restoring").is_some_and(|v| v == "0")
+                && s.get("in_flight").is_some_and(|v| v == "0")
+                && s.get("pending_callbacks").is_some_and(|v| v == "0")
+                && s.get("scene_pending").is_some_and(|v| v == "0")
+                && s.get("keyboard_focus") == Some(&second_key)
+        },
+        STEP_BOUND,
+        "worker recovery during active foot",
+    );
+    let recovery_wall_ms = recover_started.elapsed().as_millis();
+    let detect_ms = detect_started.elapsed().as_millis();
+    let recovered_epoch = status_u64(&recovered, "epoch");
+    assert_ne!(
+        recovered["worker_pid"], pre_worker,
+        "worker pid must change"
+    );
+    assert_eq!(recovered["accepted_connections"], pre_accepted);
+    assert_eq!(recovered["active_connection_ids"], pre_active_ids);
+    assert_eq!(recovered["keymap_generation"], pre_keymap_generation);
+    assert_eq!(recovered["workspace"], "1");
+    assert_eq!(recovered["wm_windows"], "2");
+    assert_eq!(recovered["wm_focus"], second_key);
+    assert_eq!(parse_wm_layout(&recovered).unwrap(), pre_layout);
+    assert_eq!(
+        oracle.keymaps().last().expect("oracle keymap").bytes,
+        default_bytes
+    );
+    let (recovered_hdr, recovered_pixels) = sess.wait_output_raw(
+        recovered_epoch,
+        &pre_pixels,
+        STEP_BOUND,
+        "recovered exact active frame",
+    );
+    assert!(recovered_hdr.epoch >= recovered_epoch);
+    assert_eq!(recovered_pixels, pre_pixels, "frame exactness after kill");
+    assert_eq!(
+        terminal_rx_bytes(&foot_b.proof).len(),
+        before_recovery_bytes + 2,
+        "no duplicate terminal bytes across recovery"
+    );
+    broker.tap(KEY_C);
+    broker.tap(KEY_D);
+    wait_terminal_suffix(
+        &mut foot_b,
+        before_recovery_bytes + 2,
+        b"cd",
+        "post-recovery foot bytes",
+    );
+    foot_a.assert_alive("worker recovery foot a");
+    foot_b.assert_alive("worker recovery foot b");
+    assert_focus_invariants(&sess, "post worker recovery");
+    let detect_us = recovered
+        .get("last_detect_us")
+        .cloned()
+        .unwrap_or_else(|| "0".to_string());
+    let recover_us = recovered
+        .get("last_recover_us")
+        .cloned()
+        .unwrap_or_else(|| "0".to_string());
+    lines.push(format!(
+        "scenario=worker_recovery result=PASS claim=pikes_only app=foot-{foot_version} epoch={pre_epoch}->{recovered_epoch} worker_pid_changed=true connections_retained=true keymap_generation_retained={pre_keymap_generation} window_state_preserved=true frame_exact=true post_recovery_bytes_hex=63 64 detect_ms={detect_ms} recover_wall_ms={recovery_wall_ms} last_detect_us={detect_us} last_recover_us={recover_us} ms={}",
+        t_recovery.elapsed().as_millis()
+    ));
+
+    // --- A5: lock input isolation + text refusal + unlock resume ---
+    let t_lock = Instant::now();
+    let lock_before_bytes = terminal_rx_bytes(&foot_b.proof).len();
+    let keymap_gen_before_lock = sess.status()["keymap_generation"].clone();
+    let lock_ws = inspect_workspace(&sess);
+    let lock_session = str_field(&lock_ws, "authority_session_id").to_string();
+    let second_window_id = u64_field(window_by_key(&lock_ws, &second_key), "window_id");
+    let mut lock =
+        LockFixtureClient::connect(&sess.lock_socket_path, true).expect("lock fixture connect");
+    lock.request_lock().expect("request lock");
+    sess.wait_status(
+        |s| s.get("lock_phase").is_some_and(|v| v == "engaging"),
+        T,
+        "lock engaging",
+    );
+    cli_text_locked(
+        &sess,
+        second_window_id,
+        &lock_session,
+        "pikes locked refusal",
+    );
+    thread::sleep(Duration::from_millis(40));
+    assert_eq!(
+        terminal_rx_bytes(&foot_b.proof).len(),
+        lock_before_bytes,
+        "app bytes changed during engaging text refusal"
+    );
+    assert_eq!(sess.status()["keymap_generation"], keymap_gen_before_lock);
+    lock.get_lock_surface().expect("create lock surface");
+    let configure = lock.wait_lock_configure(T).expect("lock configure");
+    lock.ack_configure(configure.serial)
+        .expect("ack lock configure");
+    lock.commit_lock_solid(LOCK_COL, OUTPUT_WIDTH, OUTPUT_HEIGHT, T)
+        .expect("commit lock surface");
+    lock.wait_locked(T).expect("locked event");
+    cli_text_locked(&sess, second_window_id, &lock_session, "ß ü @ €");
+    thread::sleep(Duration::from_millis(40));
+    assert_eq!(
+        terminal_rx_bytes(&foot_b.proof).len(),
+        lock_before_bytes,
+        "app bytes changed during locked text refusal"
+    );
+    assert_eq!(sess.status()["keymap_generation"], keymap_gen_before_lock);
+    let locked = sess.wait_status(
+        |s| {
+            s.get("lock_phase").is_some_and(|v| v == "locked")
+                && s.get("locked").is_some_and(|v| v == "1")
+                && s.get("keyboard_focus") == s.get("lock_surface_keys")
+        },
+        T,
+        "locked evidence and lock keyboard focus",
+    );
+    let lock_keys_label = locked["lock_surface_keys"].clone();
+    assert_ne!(locked["keyboard_focus"], second_key);
+    for code in [KEY_Z, KEY_Z, KEY_DELETE, KEY_RETURN] {
+        broker.tap(code);
+    }
+    lock.wait_key_count(8, T).expect("lock client key proof");
+    assert_eq!(
+        lock.key_events()
+            .iter()
+            .map(|event| (event.key, event.state))
+            .collect::<Vec<_>>(),
+        vec![
+            (KEY_Z, 1),
+            (KEY_Z, 0),
+            (KEY_Z, 1),
+            (KEY_Z, 0),
+            (KEY_DELETE, 1),
+            (KEY_DELETE, 0),
+            (KEY_RETURN, 1),
+            (KEY_RETURN, 0),
+        ]
+    );
+    thread::sleep(Duration::from_millis(40));
+    assert_eq!(
+        terminal_rx_bytes(&foot_b.proof).len(),
+        lock_before_bytes,
+        "ordinary app received keys during lock"
+    );
+    assert_eq!(sess.status()["keyboard_focus"], lock_keys_label);
+    foot_a.assert_alive("locked input isolation a");
+    foot_b.assert_alive("locked input isolation b");
+    lock.unlock_and_destroy().expect("unlock");
+    sess.wait_status(
+        |s| s.get("lock_phase").is_some_and(|v| v == "unlocked"),
+        T,
+        "unlocked phase",
+    );
+    wait_focus(&sess, &second_key, "foot focus restored after unlock");
+    wait_quiet(&sess, "post-unlock quiet");
+    broker.tap(KEY_E);
+    broker.tap(KEY_F);
+    wait_terminal_suffix(
+        &mut foot_b,
+        lock_before_bytes,
+        b"ef",
+        "typing resumes after unlock",
+    );
+    assert_eq!(sess.status()["keys_down"], "0");
+    assert_eq!(sess.status()["modifiers_active"], "0");
+    assert_focus_invariants(&sess, "post unlock");
+    lines.push(format!(
+        "scenario=lock_input_isolation result=PASS claim=pikes_only lock_client_received=8 locked_text_refused=true app_bytes_unchanged=true post_unlock_bytes_hex=65 66 keyboard_focus=lock_surface_then_restored focus_restored=true ms={}",
+        t_lock.elapsed().as_millis()
+    ));
+
+    foot_b.terminate();
+    foot_a.terminate();
+    lua.terminate();
+    sess.quit();
+}
+
+// ---------------------------------------------------------------------------
+// Scenario: real unmodified Quickshell shell working-day slice.
+// ---------------------------------------------------------------------------
+
+fn run_shell_working_day(lines: &mut Vec<String>, lines_static: &mut Vec<String>) {
+    let t_shell_start = Instant::now();
+    let quickshell_version = quickshell_version_string();
+    let theme_path = Path::new(THEME_PATH);
+    let theme = load_theme(theme_path);
+    let empty = expected_empty_output();
+    let (wl_copy, wl_paste, allowlist) = pinned_clipboard_tool_paths();
+
+    let mut sess =
+        SessionProc::launch_wm_with_theme_and_data_control_allowlist(theme_path, &allowlist);
+    sess.wait_epoch_running(1, T);
+
+    let mut hypr_adapter = HyprAdapterProc::spawn(&sess, HYPR_SIGNATURE);
+    assert_eq!(hypr_adapter.request("j/status"), HYPR_STATUS_JSON);
+    let mut events = HyprEvents::connect(&hypr_adapter.event_socket);
+    wait_adapter_event_client_count(&hypr_adapter.log_path, 1);
+
+    let lua_fx = setup_lua_fixture(&sess);
+    let lua_log = sess.runtime_dir.join("working-lua.log");
+    let mut lua = LuaAdapterProc::spawn(&sess, &lua_fx, &lua_log, 3000, "trusted");
+    wait_lua_configured(
+        &sess,
+        &mut lua,
+        (1, 206, 67, 88, 51),
+        "pinned Omarchy Lua config for shell working day",
+    );
+    wait_log_contains(&lua_log, "event ready", "Lua adapter ready");
+    assert_eq!(
+        lua.log_text()
+            .lines()
+            .filter(|line| line.contains("event install_ok reload=0 gen=1 records=206 native=67 aliases=88 skipped=46 duplicate_shadows=0 globals=51"))
+            .count(),
+        1
+    );
+
+    let (mut shell, ctx) = spawn_real_omarchy_shell_with_signature(&sess, Some(HYPR_SIGNATURE));
+    let (shell_status, base_layout) = wait_real_shell_base_hypr(&sess, &mut shell, 5, STEP_BOUND);
+    shell.assert_alive("initial unmodified Omarchy shell for working day");
+    let shell_pid = shell.pid;
+    assert_eq!(shell_status["global_shortcuts"], "46");
+    assert_eq!(shell_status["bindings_mode"], "configured");
+    assert_eq!(shell_status["bindings_records"], "206");
+    assert_eq!(shell_status["bindings_native"], "67");
+    assert_eq!(shell_status["bindings_aliases"], "88");
+    assert_eq!(shell_status["bindings_globals"], "51");
+    assert_eq!(shell_status["bindings_rejected"], "0");
+    assert_eq!(shell_status["adapter_installs_ok"], "1");
+    assert_eq!(shell_status["adapter_installs_rejected"], "0");
+    assert_eq!(shell_status["theme_background"], theme.bg_hex);
+    assert_eq!(shell_status["theme_foreground"], theme.fg_hex);
+    assert_eq!(shell_status["theme_accent"], theme.accent_hex);
+    assert_eq!(
+        parse_usable_area(&shell_status).unwrap(),
+        REAL_SHELL_USABLE_AREA
+    );
+    let base_info = assert_base_layers_with_ipc(&base_layout, "working-day shell base");
+    let expected_base_scene = expected_ipc_base_scene(&base_info);
+    let base_scene = wait_real_scene_layers(
+        &sess,
+        |layers| layers == expected_base_scene.as_slice(),
+        STEP_BOUND,
+        "base layer stack for working day shell",
+    );
+    assert_eq!(base_scene, expected_base_scene);
+    let base_layer_count = base_layout.len();
+    assert_eq!(base_layer_count, 5);
+
+    let ping = qs_ipc_ok(&ctx, &["shell", "ping"], "shell ping baseline");
+    assert_eq!(ping.stdout.trim(), "ok");
+    let plugins_reply = qs_ipc_ok(
+        &ctx,
+        &["shell", "listPlugins"],
+        "shell listPlugins baseline",
+    );
+    let plugins_value = pikes::core::control::parse_json(&plugins_reply.stdout, 64 * 1024)
+        .expect("parse real shell listPlugins JSON");
+    let plugin_entries = plugins_value.as_array().expect("listPlugins array");
+    assert!(plugin_entries.len() > 20, "expected >20 shell plugins");
+    for (id, require_active) in [
+        ("omarchy.bar", true),
+        ("omarchy.dock", false),
+        ("omarchy.workspaces", false),
+        ("omarchy.clipboard", false),
+    ] {
+        let plugin = plugin_entries
+            .iter()
+            .find(|plugin| plugin.field("id").and_then(JsonValue::as_str) == Some(id))
+            .unwrap_or_else(|| panic!("plugin {id} missing from real shell listPlugins"));
+        assert_eq!(
+            plugin.field("enabled").and_then(JsonValue::as_bool),
+            Some(true),
+            "{id} must be enabled"
+        );
+        if require_active {
+            assert_eq!(
+                plugin.field("active").and_then(JsonValue::as_bool),
+                Some(true),
+                "{id} must be active"
+            );
+        }
+    }
+    let clipboard_plugin = plugin_entries
+        .iter()
+        .find(|plugin| plugin.field("id").and_then(JsonValue::as_str) == Some("omarchy.clipboard"))
+        .expect("omarchy.clipboard plugin present");
+    assert!(clipboard_plugin
+        .field("kinds")
+        .and_then(JsonValue::as_array)
+        .is_some_and(|kinds| kinds.iter().any(|kind| kind.as_str() == Some("overlay"))));
+
+    lines.push(format!(
+        "scenario=shell_baseline result=PASS claim=pikes_only shell=unmodified-omarchy-shell path={REAL_SHELL_PATH} quickshell={quickshell_version} layers=5 bar_dock_panel_geometry_exact=true usable_area=0,26,320,214 theme={} plugins={} ping=ok global_shortcuts=46 bindings=206/67/88/51 ms={}",
+        theme.bg_hex,
+        plugin_entries.len(),
+        t_shell_start.elapsed().as_millis()
+    ));
+
+    let refresh_baseline =
+        |shell: &mut AppProc, sess: &SessionProc, what: &str| -> (Vec<u8>, PixelStats) {
+            align_away_from_minute_rollover();
+            let (_, pixels) = wait_stable_pixels(
+                sess,
+                1,
+                STEP_BOUND,
+                |pixels| render_with_bar_ok(pixels, &empty),
+                what,
+            );
+            let stats = real_shell_pixel_stats(&pixels);
+            assert!(
+                stats.non_bg_total >= REAL_SHELL_MIN_NON_BG_PIXELS && stats.distinct >= 2,
+                "{what}: non-trivial shell render"
+            );
+            assert!(
+                stats.bar_non_bg >= REAL_SHELL_MIN_BAR_PIXELS,
+                "{what}: bar band non-trivial"
+            );
+            shell.assert_alive(what);
+            (pixels, stats)
+        };
+
+    // --- D1: workspace events + bar reaction ---
+    let t_workspace = Instant::now();
+    let (baseline_pixels, baseline_stats) =
+        refresh_baseline(&mut shell, &sess, "shell baseline render");
+    shortcut(&sess, MOD_SUPER, KEY_2);
+    sess.wait_status(
+        |s| {
+            s.get("workspace") == Some(&"2".to_string())
+                && s.get("wm_visible") == Some(&"0".to_string())
+        },
+        T,
+        "SUPER+2 workspace 2",
+    );
+    events.wait_exact("createworkspacev2>>2,2");
+    events.wait_exact("focusedmon>>HEADLESS-1,2");
+    events.wait_exact("workspacev2>>2,2");
+    let ws2_pixels = wait_stable_pixels(
+        &sess,
+        1,
+        STEP_BOUND,
+        |pixels| {
+            let stats = real_shell_pixel_stats(pixels);
+            stats.bar_band_hash != baseline_stats.bar_band_hash
+                && render_with_bar_ok(pixels, &empty)
+        },
+        "shell bar reaction to workspace 2",
+    )
+    .1;
+    let ws2_stats = real_shell_pixel_stats(&ws2_pixels);
+    assert_ne!(ws2_stats.bar_band_hash, baseline_stats.bar_band_hash);
+    assert_ne!(ws2_stats.hash, baseline_stats.hash);
+    shortcut(&sess, MOD_SUPER, KEY_1);
+    sess.wait_status(
+        |s| s.get("workspace") == Some(&"1".to_string()),
+        T,
+        "SUPER+1 workspace 1",
+    );
+    events.wait_exact("focusedmon>>HEADLESS-1,1");
+    events.wait_exact("workspacev2>>1,1");
+    events.wait_exact("destroyworkspacev2>>2,2");
+    let (_, return_pixels) = wait_stable_pixels(
+        &sess,
+        1,
+        STEP_BOUND,
+        |pixels| pixels == baseline_pixels.as_slice(),
+        "shell output returns baseline after workspace 1",
+    );
+    assert_eq!(return_pixels, baseline_pixels);
+    shell.assert_alive("workspace events");
+    lines.push(format!(
+        "scenario=shell_workspace_events result=PASS claim=pikes_only events=createworkspacev2,focusedmon,workspacev2,destroyworkspacev2 bar_reacted=true return_baseline_byte_exact=true ms={}",
+        t_workspace.elapsed().as_millis()
+    ));
+
+    // --- D2: special workspace events + D190 dimmed shell layers ---
+    let t_special = Instant::now();
+    let (baseline_pixels, baseline_stats) =
+        refresh_baseline(&mut shell, &sess, "shell baseline before special");
+    shortcut(&sess, MOD_SUPER, KEY_CODE49);
+    sess.wait_status(
+        |s| {
+            s.get("wm_special_active")
+                .is_some_and(|value| value == "qconsole")
+                && s.get("wm_special_count").is_some_and(|v| v == "1")
+                && s.get("workspace").is_some_and(|v| v == "1")
+                && s.get("wm_visible").is_some_and(|v| v == "0")
+        },
+        T,
+        "SUPER+code49 shows shell qconsole special",
+    );
+    events.wait_exact("activespecial>>special:qconsole,HEADLESS-1");
+    events.wait_exact("activespecialv2>>special:qconsole,-1,HEADLESS-1");
+    wait_hypr_request_contains(
+        &hypr_adapter,
+        "j/monitors",
+        "\"specialWorkspace\":{\"id\":-1,\"name\":\"special:qconsole\"}",
+        "monitor active qconsole",
+    );
+    let qconsole_pixels = wait_stable_pixels(
+        &sess,
+        1,
+        STEP_BOUND,
+        |pixels| {
+            let stats = real_shell_pixel_stats(pixels);
+            stats.bar_band_hash != baseline_stats.bar_band_hash
+                && render_with_bar_ok(pixels, &empty)
+        },
+        "shell bar reaction to qconsole",
+    )
+    .1;
+    let qconsole_stats = real_shell_pixel_stats(&qconsole_pixels);
+    assert_ne!(qconsole_stats.hash, baseline_stats.hash);
+    let qconsole_diff_pixels = diff_pixels_between(&baseline_pixels, &qconsole_pixels);
+    let qconsole_bar_diff = diff_bar_pixels_between(&baseline_pixels, &qconsole_pixels);
+    assert!(
+        qconsole_bar_diff >= REAL_SHELL_MIN_BAR_PIXELS,
+        "shell bar must repaint for qconsole: bar_diff={qconsole_bar_diff}"
+    );
+    assert!(
+        qconsole_diff_pixels > qconsole_bar_diff,
+        "qconsole must dim underlying shell layers outside bar: full_diff={qconsole_diff_pixels} bar_diff={qconsole_bar_diff}"
+    );
+    let ping_special = qs_ipc_ok(&ctx, &["shell", "ping"], "shell ping with qconsole");
+    assert_eq!(ping_special.stdout.trim(), "ok");
+    shortcut(&sess, MOD_SUPER, KEY_CODE49);
+    sess.wait_status(
+        |s| {
+            s.get("wm_special_active").is_some_and(|value| value == "-")
+                && s.get("workspace").is_some_and(|v| v == "1")
+        },
+        T,
+        "SUPER+code49 hides shell qconsole special",
+    );
+    events.wait_exact("activespecial>>,HEADLESS-1");
+    events.wait_exact("activespecialv2>>,0,HEADLESS-1");
+    let (_, closed_pixels) = wait_stable_pixels(
+        &sess,
+        1,
+        STEP_BOUND,
+        |pixels| pixels == baseline_pixels.as_slice(),
+        "shell output returns baseline after qconsole hide",
+    );
+    assert_eq!(closed_pixels, baseline_pixels);
+    shell.assert_alive("special workspace events");
+    lines.push(format!(
+        "scenario=shell_special_workspace_events result=PASS claim=pikes_only events=activespecial,activespecialv2 qconsole_bar_diff={qconsole_bar_diff} outside_bar_diff={} dimmed_underlay=true hide_restore_byte_exact=true ms={}",
+        qconsole_diff_pixels - qconsole_bar_diff,
+        t_special.elapsed().as_millis()
+    ));
+
+    // --- D3: global shortcut opens/closes real menu overlay ---
+    let t_menu = Instant::now();
+    let (baseline_pixels, baseline_stats) =
+        refresh_baseline(&mut shell, &sess, "shell baseline before menu");
+    shortcut(&sess, MOD_SUPER, KEY_SPACE);
+    let (open_status, open_layout, open_overlay) =
+        wait_menu_open_hypr(&sess, &mut shell, &base_layout, STEP_BOUND);
+    assert_eq!(open_layout.len(), base_layer_count + 1);
+    assert_eq!(open_overlay.layer, 3);
+    assert_eq!(open_overlay.namespace_len, REAL_SHELL_MENU_NAME_LEN);
+    assert_eq!(open_overlay.keyboard, 1);
+    assert_eq!(
+        (open_overlay.x, open_overlay.y),
+        (0, 0),
+        "menu overlay position"
+    );
+    assert_eq!(
+        (open_overlay.width, open_overlay.height),
+        (OUTPUT_WIDTH, OUTPUT_HEIGHT)
+    );
+    assert_eq!(open_status["global_shortcuts"], "46");
+    assert_eq!(open_status["bindings_records"], "206");
+    let open_pixels = wait_stable_pixels(
+        &sess,
+        1,
+        STEP_BOUND,
+        |pixels| menu_overlay_render_ok(pixels, &empty, baseline_stats.non_bg_total),
+        "menu overlay render",
+    )
+    .1;
+    let open_stats = real_shell_pixel_stats(&open_pixels);
+    assert!(
+        open_stats.non_bg_total >= baseline_stats.non_bg_total + REAL_SHELL_MENU_MIN_EXTRA_PIXELS
+    );
+    assert_ne!(open_stats.hash, baseline_stats.hash);
+    shell.assert_alive("menu open");
+    let _ = synth_key(&sess, KEY_ESCAPE);
+    let (close_method, hidden_status) =
+        if let Some(status) = wait_menu_hidden_hypr_try(&sess, &mut shell, &base_layout, T) {
+            ("synthetic_escape".to_string(), status)
+        } else {
+            let _ = qs_ipc_ok(
+                &ctx,
+                &["shell", "hide", "omarchy.menu"],
+                "menu hide fallback",
+            );
+            (
+                "qs_ipc_hide_fallback".to_string(),
+                wait_menu_hidden_hypr(&sess, &mut shell, &base_layout, STEP_BOUND),
+            )
+        };
+    assert_eq!(
+        parse_layer_layout(&hidden_status).expect("hidden layout"),
+        base_layout
+    );
+    let (_, closed_pixels) = wait_stable_pixels(
+        &sess,
+        1,
+        STEP_BOUND,
+        |pixels| pixels == baseline_pixels.as_slice(),
+        "menu hide returns baseline",
+    );
+    assert_eq!(closed_pixels, baseline_pixels);
+    shell.assert_alive("menu closed");
+    lines.push(format!(
+        "scenario=shell_global_shortcut_menu result=PASS claim=pikes_only shortcut=SUPER+SPACE close_method={close_method} overlay_layer=3 overlay_geometry=0,0,320x240 overlay_extra_pixels={} return_baseline_byte_exact=true ms={}",
+        open_stats.non_bg_total - baseline_stats.non_bg_total,
+        t_menu.elapsed().as_millis()
+    ));
+
+    // --- D4: stock clipboard history text transfer ---
+    let t_clipboard = Instant::now();
+    let history_path = ctx.home.join(".local/state/omarchy/clipboard-history.json");
+    wait_until(
+        || {
+            fs::read_to_string(&history_path)
+                .map(|text| text.contains("[]"))
+                .unwrap_or(false)
+        },
+        STEP_BOUND,
+        "stock clipboard plugin initializes history file",
+    )
+    .unwrap_or_else(|e| panic!("{e}; shell_log={:?}", bounded(&shell.log_text())));
+    wait_until(
+        || find_descendant(shell.pid, &["wl-paste", "--watch", "capture.sh"]).is_some(),
+        STEP_BOUND,
+        "stock clipboard plugin wl-paste watcher running",
+    )
+    .unwrap_or_else(|e| panic!("{e}; shell_log={:?}", bounded(&shell.log_text())));
+    let clip_text = "pikes-working-day-clipboard-2026";
+    let copy = run_ctx_tool(
+        &ctx,
+        &wl_copy,
+        &["--type", "text/plain"],
+        Some(clip_text.as_bytes()),
+        None,
+    );
+    assert!(
+        copy.success,
+        "real wl-copy failed: stdout={:?} stderr={:?}",
+        copy.stdout, copy.stderr
+    );
+    wait_until(
+        || {
+            fs::read_to_string(&history_path)
+                .map(|text| text.contains(clip_text))
+                .unwrap_or(false)
+        },
+        STEP_BOUND,
+        "stock clipboard plugin captures copied text",
+    )
+    .unwrap_or_else(|e| {
+        panic!(
+            "{e}; history={:?}; shell_log={:?}",
+            bounded(&fs::read_to_string(&history_path).unwrap_or_default()),
+            bounded(&shell.log_text())
+        )
+    });
+    let history_text = fs::read_to_string(&history_path).expect("read clipboard history");
+    let history_value =
+        pikes::core::control::parse_json(&history_text, 64 * 1024).expect("parse history JSON");
+    let history_entries = history_value.as_array().expect("history array");
+    let recorded_index = history_entries
+        .iter()
+        .position(|entry| {
+            entry.field("type").and_then(JsonValue::as_str) == Some("text")
+                && entry.field("text").and_then(JsonValue::as_str) == Some(clip_text)
+        })
+        .unwrap_or_else(|| panic!("copied text missing from clipboard history"));
+    let paste_script = Path::new("/usr/share/omarchy/bin/omarchy-clipboard-paste-text");
+    let index_text = recorded_index.to_string();
+    let paste_reply = run_ctx_tool(
+        &ctx,
+        paste_script,
+        &["--copy-only", "--history-index", &index_text],
+        None,
+        None,
+    );
+    assert!(
+        paste_reply.success,
+        "stock clipboard paste helper failed: stdout={:?} stderr={:?}",
+        paste_reply.stdout, paste_reply.stderr
+    );
+    let pasted = run_ctx_tool(&ctx, &wl_paste, &["--no-newline"], None, None);
+    assert!(
+        pasted.success,
+        "real wl-paste after stock helper failed: stdout={:?} stderr={:?}",
+        pasted.stdout, pasted.stderr
+    );
+    assert_eq!(pasted.stdout, clip_text, "stock clipboard paste roundtrip");
+    shell.assert_alive("clipboard history");
+    lines.push(format!(
+        "scenario=shell_clipboard_history result=PASS claim=pikes_only plugin=omarchy.clipboard watcher=wl-paste_capture.sh history_entries={} recorded_index={} chars={} stock_paste_helper=ok wl_paste_roundtrip_match=true ms={}",
+        history_entries.len(),
+        recorded_index,
+        clip_text.len(),
+        t_clipboard.elapsed().as_millis()
+    ));
+
+    // --- D5: hyprctl read queries used by stock scripts through real shim ---
+    let t_queries = Instant::now();
+    let fixture_dir = sess.runtime_dir.join("working-day-fixtures");
+    let terminal_bin = compile_fixture(
+        &fixture_dir,
+        "terminal_keys.c",
+        TERMINAL_KEYS_SRC,
+        "terminal_keys",
+        "gcc",
+        None,
+        &[],
+    );
+    let mut foot = spawn_terminal_keys(&sess, &terminal_bin, "shell-foot");
+    wait_terminal_ready(&mut foot, APP_T);
+    let foot_window = wait_window(&sess, "foot", APP_T);
+    let foot_key = str_field(&foot_window, "key").to_string();
+    let foot_id = u64_field(&foot_window, "window_id");
+    wait_quiet(&sess, "shell foot mapped");
+    sess.wait_status(
+        |s| {
+            s.get("wm_focus").is_some_and(|value| value == &foot_key)
+                || s.get("keyboard_focus")
+                    .is_some_and(|value| value == &foot_key)
+        },
+        APP_T,
+        "shell foot focused",
+    );
+    let layout_after_foot = parse_wm_layout(&sess.status()).unwrap();
+    let foot_layout = layout_after_foot
+        .iter()
+        .find(|entry| entry.key() == foot_key)
+        .expect("foot layout entry");
+    let addr = format!("0x{foot_id:x}");
+    ctl_ok(&sess, "synthetic-pointer-move 42 84");
+    let pointer_deadline = Instant::now() + T;
+    while hypr_adapter.request("cursorpos") != "42, 84" {
+        assert!(
+            Instant::now() < pointer_deadline,
+            "timeout waiting for adapter cursorpos 42, 84; got {}",
+            hypr_adapter.request("cursorpos")
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+    let hyprctl = ctx.bin_dir.join("hyprctl");
+    let aw = run_ctx_tool(
+        &ctx,
+        &hyprctl,
+        &["-j", "activewindow"],
+        None,
+        Some(HYPR_SIGNATURE),
+    );
+    assert!(
+        aw.success && aw.stderr.is_empty(),
+        "hyprctl activewindow failed: stdout={:?} stderr={:?}",
+        aw.stdout,
+        aw.stderr
+    );
+    assert_eq!(
+        aw.stdout.trim_end(),
+        hypr_adapter.request("j/activewindow"),
+        "hyprctl activewindow must match adapter query"
+    );
+    let aw_value = pikes::core::control::parse_json(aw.stdout.trim_end(), 64 * 1024)
+        .expect("parse activewindow JSON");
+    assert_eq!(str_field(&aw_value, "address"), addr);
+    assert_eq!(str_field(&aw_value, "class"), "foot");
+    assert_eq!(u64_field(&aw_value, "focusHistoryID"), 0);
+    assert_eq!(
+        aw_value
+            .field("workspace")
+            .and_then(|w| w.field("id"))
+            .and_then(JsonValue::as_u64),
+        Some(1)
+    );
+    let aw_size = array_field(&aw_value, "size");
+    assert_eq!(aw_size.len(), 2, "activewindow size array");
+    assert_eq!(
+        aw_size[0].as_u64().unwrap_or(0) as u32,
+        foot_layout.tile_w,
+        "activewindow width matches authority layout geometry"
+    );
+    let aws = run_ctx_tool(
+        &ctx,
+        &hyprctl,
+        &["activeworkspace", "-j"],
+        None,
+        Some(HYPR_SIGNATURE),
+    );
+    assert!(
+        aws.success && aws.stderr.is_empty(),
+        "hyprctl activeworkspace failed: stdout={:?} stderr={:?}",
+        aws.stdout,
+        aws.stderr
+    );
+    assert_eq!(
+        aws.stdout.trim_end(),
+        hypr_adapter.request("j/activeworkspace")
+    );
+    let aws_value = pikes::core::control::parse_json(aws.stdout.trim_end(), 64 * 1024)
+        .expect("parse activeworkspace JSON");
+    assert_eq!(u64_field(&aws_value, "id"), 1);
+    assert_eq!(str_field(&aws_value, "name"), "1");
+    assert_eq!(str_field(&aws_value, "tiledLayout"), "dwindle");
+    let cursor_plain = run_ctx_tool(&ctx, &hyprctl, &["cursorpos"], None, Some(HYPR_SIGNATURE));
+    assert!(
+        cursor_plain.success && cursor_plain.stderr.is_empty(),
+        "hyprctl cursorpos failed: stdout={:?} stderr={:?}",
+        cursor_plain.stdout,
+        cursor_plain.stderr
+    );
+    assert_eq!(cursor_plain.stdout, "42, 84\n");
+    let trimmed = cursor_plain.stdout.trim();
+    let (x_part, y_part) = trimmed
+        .split_once(", ")
+        .expect("plain cursorpos pinned parser split");
+    assert_eq!(x_part.parse::<i32>().expect("x parse"), 42);
+    assert_eq!(y_part.parse::<i32>().expect("y parse"), 84);
+    let cursor_json = run_ctx_tool(
+        &ctx,
+        &hyprctl,
+        &["-j", "cursorpos"],
+        None,
+        Some(HYPR_SIGNATURE),
+    );
+    assert!(
+        cursor_json.success && cursor_json.stderr.is_empty(),
+        "hyprctl -j cursorpos failed: stdout={:?} stderr={:?}",
+        cursor_json.stdout,
+        cursor_json.stderr
+    );
+    assert_eq!(
+        cursor_json.stdout.trim_end(),
+        hypr_adapter.request("j/cursorpos")
+    );
+    assert_eq!(cursor_json.stdout.trim_end(), "{\"x\":42,\"y\":84}");
+    shell.assert_alive("hyprctl read queries");
+    assert!(
+        hypr_adapter.alive(),
+        "hypr adapter alive after read queries"
+    );
+    lines.push(format!(
+        "scenario=hyprctl_read_queries result=PASS claim=pikes_only shim=private_path_hyprctl queries=activewindow,activeworkspace,cursorpos,cursorpos_-j activewindow_address_match=true workspace=1 tiledLayout=dwindle cursorpos_plain=(42,84) cursorpos_json_match=true adapter_match=true stock_script_actions=not_claimed ms={}",
+        t_queries.elapsed().as_millis()
+    ));
+
+    // --- D6: Lua adapter real reload + last-known-good ---
+    let t_reload = Instant::now();
+    let config_backup = fs::read(&lua_fx.config).expect("read pinned config copy");
+    let proof = lua_fx.proof.clone();
+    let valid_reload = format!(
+        "hl.bind(\"SUPER + RETURN\", hl.dsp.exec_cmd(\"echo WORKING_DAY_RELOAD_CMD >> {}\"))\n\
+         hl.bind(\"SUPER + LEFT\", hl.dsp.focus({{ direction = \"l\" }}))\n\
+         hl.bind(\"SUPER + RIGHT\", hl.dsp.focus({{ direction = \"r\" }}))\n",
+        sh_quote(&proof)
+    );
+    fs::write(&lua_fx.config, &valid_reload).expect("write valid reload config");
+    lua.send_line("reload");
+    wait_log_contains(
+        &lua_log,
+        "event install_ok reload=1 gen=2 records=3 native=2 aliases=1 skipped=0 duplicate_shadows=0 globals=0",
+        "valid Lua reload install",
+    );
+    let after_valid = sess.wait_status(
+        |s| {
+            s.get("bindings_generation") == Some(&"2".to_string())
+                && s.get("bindings_records") == Some(&"3".to_string())
+                && s.get("bindings_native") == Some(&"2".to_string())
+                && s.get("bindings_aliases") == Some(&"1".to_string())
+                && s.get("bindings_globals") == Some(&"0".to_string())
+        },
+        T,
+        "valid reload installed atomically",
+    );
+    let queued_before = after_valid["adapter_dispatch_queued"].clone();
+    shortcut(&sess, MOD_SUPER, KEY_RETURN);
+    wait_proof_count(
+        &proof,
+        "WORKING_DAY_RELOAD_CMD",
+        1,
+        "reloaded alias command executed",
+    );
+    let after_cmd = sess.wait_status(
+        |s| s.get("adapter_dispatch_queued") != Some(&queued_before),
+        T,
+        "reloaded alias dispatched",
+    );
+    assert_eq!(after_cmd["bindings_generation"], "2");
+    assert_eq!(after_cmd["bindings_records"], "3");
+    assert_eq!(after_cmd["wm_windows"], "1");
+
+    let before_bad = sess.status();
+    fs::write(&lua_fx.config, "hl.bind(\n").expect("write malformed config");
+    lua.send_line("reload");
+    wait_log_contains(
+        &lua_log,
+        "event reload_error reason=lua error:",
+        "malformed Lua reload explicit error",
+    );
+    let after_bad = sess.wait_status(
+        |s| {
+            s.get("bindings_generation") == Some(&"2".to_string())
+                && s.get("bindings_records") == Some(&"3".to_string())
+        },
+        T,
+        "malformed config keeps last-known-good",
+    );
+    assert_eq!(
+        after_bad["bindings_generation"],
+        before_bad["bindings_generation"]
+    );
+    assert_eq!(after_bad["bindings_native"], "2");
+    assert_eq!(after_bad["bindings_aliases"], "1");
+    assert_eq!(
+        after_bad["adapter_installs_ok"],
+        before_bad["adapter_installs_ok"]
+    );
+    assert_eq!(
+        after_bad["adapter_installs_rejected"],
+        before_bad["adapter_installs_rejected"]
+    );
+    shortcut(&sess, MOD_SUPER, KEY_RETURN);
+    wait_proof_count(
+        &proof,
+        "WORKING_DAY_RELOAD_CMD",
+        2,
+        "last-known-good alias survives malformed Lua",
+    );
+
+    fs::write(&lua_fx.config, &config_backup).expect("restore pinned config copy");
+    assert_eq!(
+        fs::read(&lua_fx.config).expect("read restored config"),
+        fs::read(format!("{PINNED_CONFIG}/hyprland.lua")).expect("read pinned config")
+    );
+    lua.send_line("reload");
+    wait_log_contains(
+        &lua_log,
+        "event install_ok reload=1 gen=3 records=206 native=67 aliases=88 skipped=46 duplicate_shadows=0 globals=51",
+        "restored pinned config install",
+    );
+    let restored = sess.wait_status(
+        |s| {
+            s.get("bindings_generation") == Some(&"3".to_string())
+                && s.get("bindings_records") == Some(&"206".to_string())
+                && s.get("bindings_native") == Some(&"67".to_string())
+                && s.get("bindings_aliases") == Some(&"88".to_string())
+                && s.get("bindings_globals") == Some(&"51".to_string())
+        },
+        T,
+        "pinned config restored after reload",
+    );
+    assert_eq!(restored["global_shortcuts"], "46");
+    let ping_after = qs_ipc_ok(&ctx, &["shell", "ping"], "shell ping after reload");
+    assert_eq!(ping_after.stdout.trim(), "ok");
+    shell.assert_alive("lua adapter reload");
+    lines.push(format!(
+        "scenario=lua_adapter_reload result=PASS claim=pikes_only adapter=pikes-compat-lua+lua-5.5.1 valid_reload_gen=2 records=3 native=2 aliases=1 alias_executed=true malformed_lua_error=true last_known_good_retained=true restore_gen=3 records=206 native=67 aliases=88 globals=51 shell_alive=true ms={}",
+        t_reload.elapsed().as_millis()
+    ));
+
+    // Final shell hygiene.
+    let log_summary = real_shell_log_summary(&shell, "working-day shell slice");
+    let mut full_log = fs::read_to_string(&shell.log_path).unwrap_or_default();
+    if !full_log.ends_with('\n') {
+        full_log.push('\n');
+    }
+    full_log.push_str(&fs::read_to_string(&shell.out_path).unwrap_or_default());
+    assert_eq!(
+        log_summary.hyprland_unset, 0,
+        "HYPRLAND_INSTANCE_SIGNATURE set"
+    );
+    assert_eq!(
+        log_summary.hyprland_ipc_errors,
+        0,
+        "Quickshell.Hyprland IPC requests must not error; log={}",
+        bounded(&full_log)
+    );
+    assert_eq!(
+        log_summary.hyprland_toplevel_mapping, 0,
+        "toplevel mapping protocol warning"
+    );
+    assert_eq!(
+        log_summary.hyprland_focus_grab, 0,
+        "focus grab protocol warning"
+    );
+    assert_eq!(
+        log_summary.global_shortcut_protocol, 0,
+        "global shortcut protocol warning"
+    );
+    assert_eq!(log_summary.idle_notify, 0, "idle notify protocol warning");
+    assert_eq!(log_summary.hyprctl, 0, "hyprctl shim warning");
+    assert!(
+        !lua.log_text().contains("install_rejected")
+            && !lua.log_text().contains("config_error")
+            && !lua.log_text().contains("socket_error"),
+        "Lua adapter log must report clean installs: {:?}",
+        bounded(&lua.log_text())
+    );
+
+    foot.terminate();
+    lua.terminate();
+    shell.terminate();
+    hypr_adapter.terminate();
+    let last_worker = sess.worker_pid();
+    sess.quit();
+    let _ = wait_proc_gone(sess.pid, STEP_BOUND);
+    let _ = wait_proc_gone(last_worker, STEP_BOUND);
+    let _ = shell_pid;
+
+    // --- Honest bounded differential/absent-capability lines ---
+    let probe = Command::new("sh")
+        .arg("-c")
+        .arg(
+            "for c in chromium chromium-browser google-chrome chrome nautilus dolphin thunar nemo notify-send xdg-desktop-portal grim slurp omasnap hyprpicker Hyprland; do \
+             if command -v \"$c\" >/dev/null 2>&1; then printf '%s=present\\n' \"$c\"; else printf '%s=absent\\n' \"$c\"; fi; done; \
+             printf 'dbus_session=%s\\n' \"${DBUS_SESSION_BUS_ADDRESS-unset}\"; \
+             printf 'drm_dev=%s\\n' \"$( [ -d /dev/dri ] && echo present || echo absent )\"; \
+             printf 'seatd_sock=%s\\n' \"$( [ -S /run/seatd.sock ] && echo present || echo absent )\"; \
+             printf 'system_bus=%s\\n' \"$( [ -S /run/dbus/system_bus_socket ] && echo present || echo absent )\"",
+        )
+        .output()
+        .expect("probe absent capabilities");
+    let probe_text = String::from_utf8_lossy(&probe.stdout).into_owned();
+    let mut probe_map: BTreeMap<String, String> = BTreeMap::new();
+    for line in probe_text.lines() {
+        if let Some((k, v)) = line.split_once('=') {
+            probe_map.insert(k.to_string(), v.to_string());
+        }
+    }
+    let probe_val = |key: &str| {
+        probe_map
+            .get(key)
+            .cloned()
+            .unwrap_or_else(|| "unknown".to_string())
+    };
+    let any_present = |keys: &[&str]| {
+        keys.iter()
+            .find(|key| probe_val(key) == "present")
+            .map(|key| key.to_string())
+    };
+    if let Some(name) = any_present(&["chromium", "chromium-browser", "google-chrome", "chrome"]) {
+        lines_static.push(format!(
+            "scenario=browser_workflow result=SKIP reason=browser binary present ({name}) but optional browser court not invoked by working-day court claim=pikes_only"
+        ));
+    } else {
+        lines_static.push(
+            "scenario=browser_workflow result=BLOCKED reason=Chromium/Chrome absent from primary lab image (no browser layer build authorized) observed=chromium/chromium-browser/google-chrome/chrome:absent claim=pikes_only"
+                .to_string(),
+        );
+    }
+    if let Some(name) = any_present(&["nautilus", "dolphin", "thunar", "nemo"]) {
+        lines_static.push(format!(
+            "scenario=file_manager result=SKIP reason=file manager binary present ({name}) but not exercised by working-day court claim=pikes_only"
+        ));
+    } else {
+        lines_static.push(
+            "scenario=file_manager result=SKIP reason=no file manager binary in pinned sparse lab image (nautilus/dolphin/thunar/nemo absent) claim=pikes_only".to_string(),
+        );
+    }
+    let dbus = probe_val("dbus_session");
+    let system_bus = probe_val("system_bus");
+    if dbus != "unset" || system_bus == "present" {
+        lines_static.push(format!(
+            "scenario=notifications_and_portal result=SKIP reason=session/system bus observed (dbus_session={dbus} system_bus={system_bus}) but stock notification/portal services not exercised claim=pikes_only"
+        ));
+    } else {
+        lines_static.push(format!(
+            "scenario=notifications_and_portal result=BLOCKED reason=no session D-Bus and no system bus in bounded lab container (dbus_session={dbus} system_bus={system_bus}, notify-send={}, xdg-desktop-portal={}); stock notification/portal services unavailable claim=pikes_only",
+            probe_val("notify-send"),
+            probe_val("xdg-desktop-portal")
+        ));
+    }
+    let theme_files = fs::read_dir("/usr/share/omarchy/themes/tokyo-night")
+        .map(|rd| rd.flatten().count())
+        .unwrap_or(0);
+    lines_static.push(format!(
+        "scenario=theme_live_apply result=SKIP reason=pinned sparse Omarchy fixture ships {theme_files} theme file(s) (no wallpaper/font assets) and live theme apply/applyTheme is not implemented (D186 Q15 open) claim=pikes_only"
+    ));
+    let screenshot_tools = ["grim", "slurp", "omasnap", "hyprpicker"];
+    let screenshot_absent = screenshot_tools
+        .iter()
+        .all(|tool| probe_val(tool) == "absent");
+    if screenshot_absent {
+        lines_static.push(
+            "scenario=screenshot_and_capture_tools result=BLOCKED reason=grim/slurp/omasnap/hyprpicker absent from pinned primary lab image; stock screenshot/region/annotation scripts unavailable (native Pikes capture courts are separate) claim=pikes_only"
+                .to_string(),
+        );
+    } else {
+        lines_static.push(
+            "scenario=screenshot_and_capture_tools result=SKIP reason=some screenshot tool present but stock capture workflow not exercised claim=pikes_only"
+                .to_string(),
+        );
+    }
+    lines_static.push(format!(
+        "scenario=idle_inhibitors_and_logind result=BLOCKED reason=no system bus/logind/PAM session in bounded headless container (system_bus={system_bus} seatd_sock={} drm_dev={}); inhibitor/sleep/lock authentication semantics unavailable claim=pikes_only",
+        probe_val("seatd_sock"),
+        probe_val("drm_dev")
+    ));
+    lines_static.push(format!(
+        "scenario=physical_gpu_drm_seat_login result=SKIP reason=bounded container has no physical GPU/DRM/seat/logind/PAM/login (drm_dev={} seatd_sock={} dbus_session={dbus}); software-headless 320x240 only; guest DRM/seat courts are separate claim=pikes_only",
+        probe_val("drm_dev"),
+        probe_val("seatd_sock")
+    ));
+    if probe_val("Hyprland") == "present" {
+        lines_static.push(
+            "scenario=differential_vs_hyprland result=SKIP reason=Hyprland binary observed in image but no live pinned reference session started by this court claim=differential_reference"
+                .to_string(),
+        );
+    } else {
+        lines_static.push(
+            "scenario=differential_vs_hyprland result=BLOCKED reason=pinned Hyprland 0.57.2 reference container/guest not present in primary lab image and no image build authorized; only bounded pikes-compat-hypr query/event/dim subset is exercised; no Hyprland parity claimed claim=differential_reference"
+                .to_string(),
+        );
+    }
+}
+
+#[ignore = "run via ./lab/run working-day-court (bounded scripted Omarchy working-day acceptance court)"]
+#[test]
+fn omarchy_working_day_court_summary() {
+    let started = Instant::now();
+    let mut lines: Vec<String> = Vec::new();
+    let mut static_lines: Vec<String> = Vec::new();
+    let gtk_version = pkg_version("gtk+-3.0");
+    let qt_version = pkg_version("Qt6Widgets");
+    let foot_version = foot_version();
+    let lua_version = lua_version_string();
+    run_main_working_day(&mut lines);
+    run_shell_working_day(&mut lines, &mut static_lines);
+    lines.extend(static_lines);
+
+    let count = |result: &str| {
+        lines
+            .iter()
+            .filter(|line| line.contains(&format!("result={result}")))
+            .count()
+    };
+    let pass = count("PASS");
+    let skip = count("SKIP");
+    let blocked = count("BLOCKED");
+    let fail = count("FAIL");
+    assert_eq!(fail, 0, "no failed scenario lines expected");
+    let total = lines.len();
+    let elapsed_ms = started.elapsed().as_millis();
+    let run_id = std::env::var("PIKES_RUN_ID").unwrap_or_else(|_| "unknown".to_string());
+
+    let mut summary = String::new();
+    summary.push_str(&format!(
+        "working-day-court-summary version=1 run_id={run_id}\n\
+         backend=software-headless output=320x240 scope=software-headless-only lab_memory_ceiling=16g\n\
+         claim_labels=pikes_only|differential_reference\n\
+         versions=pikes-gtk3:{gtk_version} qt6:{qt_version} foot:{foot_version} lua:{lua_version} quickshell:{}\n\
+         scenarios_total={total} scenarios_pass={pass} scenarios_skip={skip} scenarios_blocked={blocked} scenarios_fail={fail} elapsed_ms={elapsed_ms}\n",
+        quickshell_version_string()
+    ));
+    for line in &lines {
+        summary.push_str(line);
+        summary.push('\n');
+    }
+    write_text_artifact(&summary);
+    assert_eq!(pass, 18, "expected 18 PASS scenarios, got {pass}");
+    assert!(skip >= 3, "expected honest SKIP lines");
+    assert!(blocked >= 4, "expected honest BLOCKED lines");
+    assert!(
+        started.elapsed() < Duration::from_secs(900),
+        "working-day court exceeded bounded duration: {:?}",
+        started.elapsed()
+    );
+}

@@ -664,6 +664,30 @@ contracts only (not Hyprland/Omarchy evidence); no claim of inventing compositor
 (Arcan 2017 prior art); no automotive/safety-critical certification.**
 Drop-in compatibility is a target until achieved.
 
+**D192 working-day court status update:** bounded scripted working-day court
+`./lab/run working-day-court` (`tests/working_day_court.rs`,
+`working-day-court-1798566851`/`-1798566874`) exercises real foot 1.29.0,
+GTK3 3.24.52, Qt6 6.12.1, DE/FR keymaps, agent text input, two real terminals
+for WM/resize/focus/special-workspace D190 dim/qconsole, worker SIGKILL
+recovery, lock input isolation, the unmodified pinned Quickshell 0.3.2 shell
+with `pikes-compat-hypr`/`pikes-compat-lua` (baseline, workspace/special
+`activespecial` events, `SUPER+SPACE` menu geometry, stock clipboard history),
+`hyprctl` closed read queries and real Lua reload. Artifact totals: 26
+scenarios = **18 PASS / 3 SKIP / 5 BLOCKED / 0 FAIL**, all PASS lines labeled
+`claim=pikes_only` software-headless 320x240 slice evidence. SKIP: file
+manager, live theme apply, physical GPU/DRM/seat/login. BLOCKED: browser
+workflow (Chromium/Chrome absent, no browser layer build authorized),
+notifications/portal (no D-Bus/portal services), screenshot/capture tools
+(grim/slurp/omasnap/hyprpicker absent), idle inhibitors/logind, and
+`differential_vs_hyprland` (no live pinned Hyprland reference; only the
+closed compat subset is exercised; no parity claim). A genuine renderer bug
+was fixed (full-output damage when max layer `dim` changes; regression
+`tests/renderer_dim_recompose.rs`). This does **not** promote any gate above:
+drop-in compatibility and all listed open gates remain OPEN/NOT MET. Lab
+memory ceiling is the maintainer-required `16g` (`memory.max=17179869184`).
+See `docs/decisions.md` D192, `docs/evidence.md` D192 and `docs/contracts.md`
+§93.
+
 ## B.5 Profile change policy
 
 - Both contracts are closed and versioned. Adding a supported surface,

@@ -11613,3 +11613,61 @@ accelerated paths.
   disagree with authority pointer state or fail the pinned plain parser, the
   shim accepts malformed/control/oversize responses or unmodeled plain forms,
   lock reads mutate state, or existing queries/events/lock/recovery regress.
+
+## 93. Scripted Omarchy working-day acceptance court and renderer dim-background damage (D192)
+
+- **Court contract (`tests/working_day_court.rs`).** One bounded `#[ignore]`
+  summary test `omarchy_working_day_court_summary`, invoked only via
+  `./lab/run working-day-court` (offline pinned image,
+  `--test-threads=1`, timeout 1200 s). It exercises real unmodified
+  consumers against the production software-headless authority and writes and
+  prints a bounded `working-day-court-summary.txt` containing header fields
+  (`version=1`, `backend=software-headless`, `output=320x240`,
+  `scope=software-headless-only`, `lab_memory_ceiling=16g`, version and claim
+  labels), totals (`scenarios_total/pass/skip/blocked/fail`, `elapsed_ms`) and
+  one line per scenario with `scenario=... result=PASS|SKIP|BLOCKED
+  claim=pikes_only|differential_reference`, independent oracle names, and no
+  raw pixels or secrets. The test asserts zero FAIL and the expected PASS /
+  SKIP / BLOCKED counts; absent capabilities must emit SKIP/BLOCKED with an
+  observed reason, never PASS.
+- **Scenario oracles.** Real consumer proof: foot PTY exact byte streams
+  (function keys/control sequences/numeric keypad), GTK3/Qt6 fixture logs
+  (typing/Delete/Home/End/selection/arrows), DE/FR keymap exact Unicode/AltGr
+  bytes and restoration, `pikes control input text` under US/DE/FR with
+  physical layout probes, two real foot terminals with D185 geometry and
+  boundary pixel oracle plus D188 focus/remembered/visible truth;
+  pinned `SUPER+S` scratchpad and `special:qconsole` D190 dimmed underlay
+  (exact `dim_color(153)`), panel geometry `40,0,240x120` and byte-exact hide
+  restore; worker SIGKILL during active foot preserving connections, window
+  state, keymap generation and exact frame with detection/recovery timings;
+  lock input isolation/text refusal/unlock resume; unmodified pinned
+  Quickshell 0.3.2 shell with `pikes-compat-hypr` + `pikes-compat-lua`
+  (5 layers, usable `0,26,320,214`, workspace/special events, `SUPER+SPACE`
+  overlay geometry and pixel diff, stock clipboard history text plus
+  `wl-paste` roundtrip), private `hyprctl` shim read queries
+  (`activewindow`/`activeworkspace`/`cursorpos` plain+JSON), and real Lua
+  adapter reload (valid generation/alias execution, malformed keeps
+  last-known-good, restore).
+- **Renderer dim-background damage contract.** When a scene transition changes
+  the maximum `LayerMeta.dim` across layers (e.g. showing or hiding an empty
+  special workspace) even if layer order/per-layer damage rects are otherwise
+  unchanged, the presentation worker must treat the full output as damaged and
+  recompose background pixels outside layer rects with the new dim state
+  (`src/backend/worker.rs::finish_scene`; background dim stays the maximum
+  layer dim as consolidated in `src/backend/software.rs`). Showing an empty
+  special must dim the background to `dim_color(BACKGROUND, 153)`; hiding must
+  restore the exact undimmed frame. Regression:
+  `tests/renderer_dim_recompose.rs::special_dim_background_damage_recomposes_full_frame`.
+- **Evidence / non-claims.** Fresh D192 artifacts, 18/3/5/0 scenario counts,
+  two deterministic runs, budget/footprint and affected courts are in
+  `docs/evidence.md` D192. All PASS lines are `claim=pikes_only`
+  software-headless 320x240 slice evidence. Browser, file manager,
+  notifications/portal, screenshot tools, logind/idle inhibitors, theme live
+  apply, physical GPU/DRM/seat/login and a live paired Hyprland reference are
+  SKIP/BLOCKED with exact reasons; `differential_vs_hyprland` is BLOCKED and no
+  Hyprland parity is claimed.
+- **Reverse if:** the court artifact omits or mislabels any scenario, an
+  oracle stops being independent, max-dim changes stop damaging/recomposing
+  background pixels, special hide leaves stale dimmed pixels, or any listed
+  real-consumer, recovery, lock, shell, clipboard, hyprctl or Lua-reload
+  contract regresses.

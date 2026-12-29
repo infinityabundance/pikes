@@ -13842,4 +13842,132 @@ no host devices, no Python). Artifacts are fresh under `lab/artifacts/`.
   `j/workspaces` entry, cursorpos plain/JSON disagree with authority state or
   break the pinned plain parser, the shim accepts malformed/control/oversize
   responses or unmodeled plain `activewindow`/`activeworkspace`, lock reads
-  mutate state, or existing query/event/lock/recovery behavior regresses.
+  state, or existing query/event/lock/recovery behavior regresses.
+
+## D192 — Scripted Omarchy working-day acceptance court
+
+- **Scope and lab override.** Test-only `tests/working_day_court.rs` (single
+  ignored summary test run through `./lab/run working-day-court`) plus a
+  minimal renderer dim-background damage fix. `lab/manifest.env` sets
+  `PIKES_MEMORY_CEILING=16g` per maintainer override;
+  `./lab/run doctor` (`doctor-1798565658`) reports `memory.max=17179869184`
+  (16 GiB), `memory.swap.max=0`, CPU 2, PIDs 256, `memory.events` oom 0 /
+  oom_kill 0. The pre-existing uncommitted lab scaffold
+  (`cmd_working_day_court`, dispatch case, help text,
+  `PIKES_WORKING_DAY_COURT_TIMEOUT=1200`) is preserved and committed with this
+  increment.
+- **Genuine bug fixed.** `src/backend/worker.rs::finish_scene` did not damage
+  the full output when the maximum `LayerMeta.dim` changed without layer
+  order/rect changes (empty special workspace show/hide), leaving stale
+  dimmed/undimmed background pixels outside layer rects. It now marks
+  full-output damage on max-dim change; `src/backend/software.rs` dim
+  background calc is consolidated (`dim_color(background, dim)`). New default
+  `tests/renderer_dim_recompose.rs::special_dim_background_damage_recomposes_full_frame`
+  passes (`shell-1798566641`, 1/0). Contract: `docs/contracts.md` §93.
+- **Court artifact and scenario counts.** Each run writes
+  `working-day-court-summary.txt` in `lab/artifacts/<run>/` and prints it.
+  Final-tree runs, both PASS: `working-day-court-1798566851` and
+  `working-day-court-1798566874`. Both report
+  `version=1 backend=software-headless output=320x240 scope=software-headless-only
+  lab_memory_ceiling=16g`, `versions=pikes-gtk3:3.24.52 qt6:6.12.1
+  foot:1.29.0 lua:Lua 5.5.1 quickshell:Quickshell 0.3.2`,
+  `scenarios_total=26 scenarios_pass=18 scenarios_skip=3
+  scenarios_blocked=5 scenarios_fail=0`. Timings/peaks:
+  `-1798566851` elapsed_ms=14988, container 21 s, `memory.peak=604532736 B`,
+  oom_kill=0; `-1798566874` elapsed_ms=15102, container 15 s,
+  `memory.peak=346263552 B`, oom_kill=0. (Earlier post-fix run
+  `working-day-court-1798566567` also PASS, peak ~389 MB.)
+- **PASS lines (18, each `claim=pikes_only`).**
+  `terminal_keys` (foot 1.29.0 PTY exact bytes `1b 4f 50 ... 1b 03 04`);
+  `text_editing_gtk` (GTK3 3.24.52 log `hello,helo,hel,xl,ab`);
+  `text_editing_qt` (Qt6 6.12.1 log `hello,ello,ell,el,qt`);
+  `numeric_keypad` (foot NumLock on/off exact bytes);
+  `layout_international` (de/fr Unicode+AltGr exact bytes, US restored
+  `typed_y`, keymap generation 1->5, focus retained); `agent_text_input`
+  (`pikes control input text` under us,de,fr in GTK3/Qt6/foot, keymap
+  restored, physical layout probe, oracle scope); `window_management_day`
+  (2 real foot, tile/split/focus/swap, maximize/fullscreen, workspace nav and
+  move, D185 resize 12+41,67+241 -> 12+141,167+141 with background-gap pixel
+  oracle, D188 focus/remembered/visible, bindings generation 1 206/67);
+  `special_workspace_scratchpad` (`SUPER+S`, `SUPER+ALT+S` move-follow-false,
+  geometry 12,12,296x216, hide restore focus, focus/remembered/visible);
+  `special_workspace_qconsole_d190` (geometry 40,0,240x120 over underlay
+  12,12,296x216, dim 153 exact, panel undimmed, hide byte-exact);
+  `worker_recovery` (foot epoch 1->2, worker PID changed, connections
+  retained, keymap generation 9 retained, window state preserved, frame exact,
+  post-recovery bytes `63 64`, detect_ms=4 recover_wall_ms=4,
+  last_recover_us=2399); `lock_input_isolation` (lock client received 8,
+  locked text refused, app bytes unchanged, post-unlock `65 66`, keyboard
+  focus lock surface then restored); `shell_baseline` (unmodified pinned
+  `/usr/share/omarchy/shell`, Quickshell 0.3.2, 5 layers, bar/dock/panel
+  geometry exact, usable 0,26,320,214, theme 1a1b26, 44 plugins, ping ok,
+  46 global shortcuts, bindings 206/67/88/51); `shell_workspace_events`
+  (createworkspacev2,focusedmon,workspacev2,destroyworkspacev2, bar reacted,
+  return baseline byte-exact); `shell_special_workspace_events`
+  (activespecial,activespecialv2, qconsole bar diff 8276, outside-bar diff
+  68075, dimmed underlay, hide byte-exact); `shell_global_shortcut_menu`
+  (SUPER+SPACE, synthetic Escape close, overlay layer 3 geometry
+  0,0,320x240, overlay extra pixels 28533, return baseline byte-exact);
+  `shell_clipboard_history` (stock `omarchy.clipboard` watcher capture.sh,
+  1 history entry, recorded index 0, 32 chars, stock paste helper ok,
+  wl-paste roundtrip match); `hyprctl_read_queries` (private PATH shim,
+  activewindow/activeworkspace/cursorpos/cursorpos -j, address match,
+  workspace 1, tiledLayout dwindle, plain `(42,84)`, JSON match, adapter
+  match, stock script actions not claimed); `lua_adapter_reload`
+  (pikes-compat-lua+Lua 5.5.1, valid reload gen 2, 3 records 2 native/1
+  alias, alias executed, malformed Lua error, last-known-good retained,
+  restore gen 3 records 206 native 67 aliases 88 globals 51, shell alive).
+- **SKIP lines (3).** `file_manager` (no file manager binary in pinned
+  sparse image: nautilus/dolphin/thunar/nemo absent); `theme_live_apply`
+  (sparse fixture ships 1 theme file, no wallpaper/font assets; live
+  apply/applyTheme not implemented, D186 Q15 open);
+  `physical_gpu_drm_seat_login` (no physical GPU/DRM/seat/logind/PAM/login;
+  `drm_dev=absent seatd_sock=absent dbus_session=unset`; software-headless
+  320x240 only; guest DRM/seat courts are separate).
+- **BLOCKED lines (5).** `browser_workflow` (Chromium/Chrome absent from
+  primary image; no browser layer build authorized);
+  `notifications_and_portal` (no session D-Bus/system bus; notify-send and
+  xdg-desktop-portal absent); `screenshot_and_capture_tools`
+  (grim/slurp/omasnap/hyprpicker absent; native Pikes capture courts are
+  separate); `idle_inhibitors_and_logind` (no system bus/logind/PAM session;
+  inhibitor/sleep/lock authentication unavailable);
+  `differential_vs_hyprland` (`claim=differential_reference`: pinned
+  Hyprland 0.57.2 reference container/guest not present in primary lab image
+  and no image build authorized; only the bounded pikes-compat-hypr
+  query/event/dim subset is exercised; no Hyprland parity claimed).
+- **Validation (bounded lab, sequential).** `doctor-1798565658` PASS
+  (memory.max=17179869184); `fmt-fix-1798566663` PASS and final-tree
+  `fmt-fix-1798567134`/`fmt-1798567138`/`clippy-1798567141` PASS (all EXIT 0,
+  oom_kill=0); two `working-day-court` runs PASS as above plus final post-fmt
+  `working-day-court-1798567144` PASS (18/3/5/0, elapsed_ms=15129, container
+  15 s, peak 348,237,824 B, oom_kill=0);
+  `test-1798566754` **623 passed / 0 failed / 50 ignored** (86 s, peak
+  2,910,429,184 B, oom 0); `budget-1798566686` PASS (`budget_verdict=PASS`,
+  duration 54 s, peak 1,300,348,928 B, oom_kill=0; pre-existing informational
+  `split_cpu_budget_5pct=FAIL` unchanged); `footprint-1798566751` PASS
+  (`budget_verdict=yes`, baseline RSS 4,668/6,144 KiB, peak 87,052,288 B,
+  oom_kill=0); affected existing courts `usability-court-1798566892` PASS
+  (1/0 test, 6 s, peak 388,251,648 B), `omarchy-court-1798566900` PASS 9/0
+  (79 s, peak 388,448,256 B), `lua-adapter-court-1798566983` PASS
+  (6 s, peak 263,880,704 B), `lock-court-1798566991` PASS 4/0 (2 s, peak
+  251,723,776 B), `wm-court-1798566995` PASS 2/0 (1 s, peak 38,715,392 B),
+  `capture-court-1798566998` PASS 1/0 (peak 26,152,960 B); all oom_kill=0.
+- **Budget/footprint (no ceiling revised).** Authority production 43,428 /
+  43,600 SLOC unchanged; adapter Rust 4,397/4,400; Lua shim 798/800;
+  renderer **1,978 -> 1,979/1,980**; nested presenter 1,268/1,300; client
+  presentation 3,164/3,300; deployment **54,235 -> 54,236/54,400 SLOC**.
+  Authority unstripped **36,598,872/37,300,000 B**; stripped **4,287,904 ->
+  4,288,576/4,300,000 B**; deployment stripped **5,449,816 -> 5,450,488 /
+  5,500,000 B**; Lua adapter 2,115,144/626,816 B unchanged; Hyprland adapter
+  1,995,160/535,096 B unchanged; deps 64/70/125; ready RSS 4,664/6,144 KiB
+  (budget), baseline 4,668/6,144 KiB (footprint); idle CPU 0 ns / 0 ctx;
+  swap.max=0, oom_kill=0. New test files are outside production SLOC counts.
+- **Remaining unverified / SKIPs.** All PASS lines are bounded
+  software-headless 320x240 `pikes_only` evidence; no Chromium/browser,
+  file manager, notification/portal/DBus, screenshot/capture tools,
+  logind/idle inhibitors, live theme apply, physical GPU/DRM/seat/login and
+  no live paired Hyprland reference. No drop-in parity claim.
+- **Reverse if:** artifact lines stop reflecting executed scenarios, the
+  dim-background regression test fails, special show/hide leaves stale
+  background pixels, worker recovery loses real app state, lock leaks input,
+  or the shell/clipboard/hyprctl/Lua-reload lines regress.

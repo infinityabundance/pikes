@@ -3020,3 +3020,54 @@ D56/D58/D59/D61/D62/D63/D64/D65/D66/D67/D68/D73/D82/D83/D84/D85/D86/D87/D88/D89/
   `footprint-1798563848` `budget_verdict=yes`; `compat-behavior-1798563852`
   expected OPEN 9/0 exit 3 intentional. See `docs/decisions.md` D191,
   `docs/evidence.md` D191 and `docs/contracts.md` §92.
+
+## D192 measured addition — scripted Omarchy working-day court and dim-background damage
+
+- **Measured delta (D191 baseline -> D192; `budget-1798566686` PASS,
+  `footprint-1798566751` PASS, `doctor-1798565658` PASS, fmt/clippy PASS,
+  `test-1798566754` 623/0/50):** authority production **43,428 / 43,600
+  SLOC** unchanged (49 files; headroom 172); top modules unchanged
+  (`src/session/mod.rs` raw 6,708/6,830); adapter Rust 4,397/4,400, Lua shim
+  798/800, nested presenter 1,268/1,300 and client presentation 3,164/3,300
+  unchanged; renderer **1,978 -> 1,979 / 1,980 SLOC** (+1; headroom 1 SLOC,
+  ceiling unchanged; `src/backend/worker.rs` max-dim full-output damage +
+  `src/backend/software.rs` dim-background consolidation); deployment **54,235 -> 54,236 /
+  54,400 SLOC** (+1; headroom 164). Authority unstripped **36,598,872 /
+  37,300,000 B** (D191 36,596,120 -> +2,752 B); stripped **4,287,904 ->
+  4,288,576 / 4,300,000 B** (+672 B; headroom 11,424 B); deployment stripped
+  **5,449,816 -> 5,450,488 / 5,500,000 B** (+672 B; headroom 49,512 B); Lua
+  adapter 2,115,144/626,816 B and Hyprland adapter 1,995,160/535,096 B
+  unchanged; deps 64/70/125; ready RSS 4,664/6,144 KiB (budget), baseline
+  4,668/6,144 KiB (footprint); idle CPU 0 ns / 0 ctx; swap.max=0,
+  oom_kill=0. `tests/working_day_court.rs` and
+  `tests/renderer_dim_recompose.rs` are test code outside the production SLOC
+  boundaries; the new `renderer_dim_recompose.rs` is part of the default
+  suite and the court remains `#[ignore]`/lab-invoked.
+- **No ceiling revised.** The one-line-equivalent max-dim full-output damage
+  fix and software dim-background consolidation fit the existing ceilings.
+  Renderer now has **1 SLOC headroom (`1,979/1,980`)** and adapter Rust has 3
+  (`4,397/4,400`): further production edits need consolidation or a
+  deliberate measured revision. No code was moved out of measured boundaries
+  or excluded to game counters.
+- **Lab memory ceiling override.** Per the maintainer instruction,
+  `lab/manifest.env` sets `PIKES_MEMORY_CEILING=16g`; every fresh run's
+  `metrics.txt`/`container-metrics.txt` records `memory.max=17179869184`
+  (`doctor-1798565658`, working-day-court runs, `budget-1798566686`,
+  `footprint-1798566751`, `test-1798566754`) with `memory.swap.max=0` and
+  `oom_kill=0`. This relaxes only the lab OOM ceiling; CPU (2), PIDs (256),
+  Cargo jobs (2), network isolation and host-reserve policy are unchanged.
+- **Fresh validation:** `doctor-1798565658` PASS;
+  `fmt-fix-1798566663`/`clippy-1798566668` PASS; `working-day-court` PASS
+  twice (`working-day-court-1798566851` 18/3/5/0 elapsed_ms=14988 peak
+  604,532,736 B; `working-day-court-1798566874` 18/3/5/0 elapsed_ms=15102 peak
+  346,263,552 B; oom_kill=0); `renderer_dim_recompose` `shell-1798566641`
+  1/0; full `test-1798566754` 623/0/50 (86 s, peak 2,910,429,184 B,
+  swap.max=0, oom_kill=0); `budget-1798566686` PASS (54 s, peak
+  1,300,348,928 B, oom_kill=0, pre-existing informational
+  `split_cpu_budget_5pct=FAIL` unchanged); `footprint-1798566751` PASS
+  (`budget_verdict=yes`, peak 87,052,288 B, oom_kill=0); affected courts
+  `usability-court-1798566892`, `omarchy-court-1798566900` (9/0),
+  `lua-adapter-court-1798566983`, `lock-court-1798566991` (4/0),
+  `wm-court-1798566995` (2/0), `capture-court-1798566998` (1/0) all PASS with
+  oom_kill=0. See `docs/decisions.md` D192, `docs/evidence.md` D192 and
+  `docs/contracts.md` §93.

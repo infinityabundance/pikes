@@ -651,6 +651,9 @@ impl Worker {
             return self.report_presentation(seq, stats);
         }
         let mut damage = Rect::EMPTY;
+        if old_metas.iter().map(|m| m.dim).max() != next.iter().map(|l| l.meta.dim).max() {
+            damage = Rect::from_xywh(0, 0, i64::from(self.width), i64::from(self.height));
+        }
         for old in old_metas {
             let same = next
                 .iter()

@@ -482,10 +482,8 @@ pub fn compose_damage_into_with_background(
     if region.is_empty() {
         return true;
     }
-    let background = match layers.iter().map(|layer| layer.meta.dim).max().unwrap_or(0) {
-        0 => background,
-        dim => dim_color(background, dim),
-    };
+    let dim = layers.iter().map(|l| l.meta.dim).max().unwrap_or(0);
+    let background = dim_color(background, dim);
     // The background is unobservable when a valid opaque XRGB layer covers
     // the entire clipped damage region: that layer (or a higher one) writes
     // every pixel in the region regardless of what is underneath it.
