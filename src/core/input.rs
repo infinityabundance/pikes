@@ -1057,6 +1057,13 @@ impl InputState {
     /// exclusive layer surfaces win (topmost first), then an authority-focused
     /// `on_demand` layer surface, then the regular toplevel focus.
     fn effective_keyboard_focus(&self) -> Option<SurfaceKey> {
+        self.effective_keyboard_focus_with(self.toplevel_keyboard_focus)
+    }
+
+    fn effective_keyboard_focus_with(
+        &self,
+        toplevel_focus: Option<SurfaceKey>,
+    ) -> Option<SurfaceKey> {
         if self.lock_active {
             return self.lock_surfaces.first().map(|lock| lock.surface);
         }
@@ -1080,7 +1087,16 @@ impl InputState {
                 return Some(focus);
             }
         }
-        self.toplevel_keyboard_focus
+        toplevel_focus
+    }
+
+    /// Ordinary window that owns effective keyboard input for a given WM
+    /// focused window under the current input ownership (lock, focus grab,
+    /// grabbing popup and layer precedence yield `None` unless they resolve to
+    /// that same window).
+    pub fn focused_window_for(&self, window: Option<SurfaceKey>) -> Option<SurfaceKey> {
+        self.effective_keyboard_focus_with(window)
+            .filter(|focus| Some(*focus) == window)
     }
 
     /// True when the effective keyboard focus is a layer-shell surface, a
@@ -1799,6 +1815,56 @@ mod tests {
             rect,
             input_region: None,
         }
+    }
+
+    #[test]
+    fn focused_window_for_derives_actual_ordinary_recipient() {
+        let mut input = InputState::new();
+        let window = skey(1, 1);
+        let layer = skey(2, 1);
+        let lock = skey(3, 1);
+        input.map_toplevel(window, rect(320, 240), None).unwrap();
+        assert_eq!(input.focused_window_for(Some(window)), Some(window));
+        assert_eq!(input.focused_window_for(None), None);
+
+        // Exclusive top layer owns keyboard focus: zero ordinary windows.
+        let layer_surface = LayerInputSurface {
+            surface: layer,
+            rect: rect(320, 240),
+            input_region: None,
+            layer: LayerKind::Top,
+            keyboard: KeyboardInteractivity::Exclusive,
+            order: 0,
+        };
+        input.sync_layer_surfaces(vec![layer_surface], Vec::new());
+        assert_eq!(input.keyboard_focus(), Some(layer));
+        assert_eq!(input.focused_window_for(Some(window)), None);
+        input.sync_layer_surfaces(Vec::new(), Vec::new());
+        assert_eq!(input.focused_window_for(Some(window)), Some(window));
+
+        // Lock surface routing: lock owns focus; unlock restores the window.
+        input.sync_lock_surfaces(vec![LockInputSurface {
+            surface: lock,
+            rect: rect(320, 240),
+            output: 0,
+            order: 0,
+        }]);
+        input.set_lock_active(true);
+        assert_eq!(input.keyboard_focus(), Some(lock));
+        assert_eq!(input.focused_window_for(Some(window)), None);
+        input.set_lock_active(false);
+        assert_eq!(input.focused_window_for(Some(window)), Some(window));
+
+        // A grabbing popup owns keyboard input: parent window is not the
+        // ordinary recipient.
+        let popup = skey(4, 1);
+        input.sync_hierarchy_surfaces(
+            vec![hsurf(window, rect(320, 240)), hsurf(popup, rect(20, 20))],
+            None,
+            Some(popup),
+        );
+        assert_eq!(input.keyboard_focus(), Some(popup));
+        assert_eq!(input.focused_window_for(Some(window)), None);
     }
 
     #[test]

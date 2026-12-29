@@ -2836,3 +2836,46 @@ D56/D58/D59/D61/D62/D63/D64/D65/D66/D67/D68/D73/D82/D83/D84/D85/D86/D87/D88/D89/
   (pre-existing informational `split_cpu_budget_5pct=FAIL` unchanged). See
   `docs/decisions.md` D187, `docs/evidence.md` D187 and
   `docs/contracts.md` §88.
+
+### D188 measured addition (derived focused, remembered-focus and visible state)
+
+- **Scope:** `src/core/input.rs` `effective_keyboard_focus_with` +
+  `focused_window_for` derived precedence helper; `src/session/wm.rs` derived
+  `focused_window()`; `src/session/control_plane.rs` inspect workspace/surface
+  and validate delta use actual focus, distinct remembered focus and
+  `core.visible` visibility; `src/session/status.rs` `wm_layout`/
+  `omarchy-state` derived focus/visibility; `src/core/control.rs` bounded
+  schema field updates (window/workspace `remembered_focus`, delta workspace
+  remembered names); `src/control_cli.rs` human `remembered_focus=`; tests and
+  docs (`docs/contracts.md` §89). No crate, dependency, protocol version
+  (v7), diagnose schema/field count (76), new command or ceiling revision; no
+  code moved or excluded.
+- **Delta (before -> after):** authority production **43,017 -> 43,040 /
+  43,100 SLOC** (+23; 49 files; headroom 83 -> 60; top module
+  `src/session/mod.rs` 5,395/6,000 and raw 6,702/6,830 unchanged);
+  `core/control.rs` **3,135 -> 3,136/3,180**; `core/control_presentation.rs`
+  487/500; `session/control_plane.rs` **1,916 -> 1,919/2,050**;
+  `control_cli.rs` **1,165 -> 1,166/1,300**; `core/input.rs` 1,429; adapter
+  Rust 4,292/4,400, Lua shim 798/800, client presentation 3,160/3,300,
+  renderer 1,936/1,980, nested presenter 1,268/1,300 unchanged; deployment
+  **53,673 -> 53,696 / 53,800 SLOC** (+23; headroom 127 -> 104). Authority
+  unstripped **36,262,096 -> 36,270,240/37,300,000 B** (+8,144 B); stripped
+  **4,243,192 -> 4,245,312/4,300,000 B** (+2,120 B; headroom 54,688 B);
+  deployment stripped **5,400,160 -> 5,402,280/5,430,000 B** (+2,120 B;
+  headroom 27,720 B); Lua adapter 2,115,144/626,816 B and Hyprland adapter
+  1,966,496/530,152 B unchanged; deps 64/70/125; ready RSS 5,176/6,144 KiB
+  (budget), baseline 5,472/6,144 KiB (footprint); idle CPU 0 ns / 0 ctx. No
+  ceiling revised; existing headroom absorbed the change.
+- **Fresh measurements (`doctor-1798558292` PASS, final
+  `fmt-fix-1798559100`/`fmt-1798559104`/`clippy-1798559108` PASS,
+  focused `shell-1798558711` 2/0, `shell-1798558749` 23/0,
+  `shell-1798558763` 17/0, `test-1798559139` 617/0/49,
+  `wm-court-1798558916` 2/0, `lock-court-1798558921` 4/0,
+  `lua-adapter-court-1798558931` PASS, `omarchy-court-1798558940` 9/0,
+  `usability-court-1798559031`/`-1798559040` PASS 1/0 each,
+  `budget-1798559191` PASS, `footprint-1798559199`
+  `budget_verdict=yes`):** budget peak 87,064,576 B, test peak
+  131,284,992 B, swap.max=0, oom_kill=0; perf/interference gates pass
+  (pre-existing informational `split_cpu_budget_5pct=FAIL` unchanged). See
+  `docs/decisions.md` D188, `docs/evidence.md` D188 and
+  `docs/contracts.md` §89.

@@ -83,7 +83,7 @@ fn layer_kind_label(kind: LayerKind) -> &'static str {
 }
 
 impl SessionState {
-    fn control_locked(&self) -> bool {
+    pub(super) fn control_locked(&self) -> bool {
         self.core.lock_active() || self.lock_phase != SessionLockPhase::Unlocked
     }
 
@@ -341,6 +341,7 @@ impl SessionState {
     fn control_render_inspect_workspace(&self) -> Result<String, String> {
         let displayed = self.wm.effective_workspace();
         let area = self.usable_area_for(&self.layer_stack);
+        let actual_focus = self.focused_window();
         let mut workspace_items = Vec::new();
         let mut window_items = Vec::new();
         let mut total = 0usize;
@@ -350,21 +351,21 @@ impl SessionState {
             let layout = self
                 .wm
                 .layout_in_output(workspace, self.wm_output_rect(), area);
-            let visible_count = if workspace == displayed {
-                layout.iter().filter(|(_, tile)| !tile.is_empty()).count()
-            } else {
-                0
-            };
+            let visible_count = order
+                .iter()
+                .filter(|key| self.core.visible.contains(key))
+                .count();
             let mut order_labels = Vec::new();
             for key in order {
                 order_labels.push(surface_key_label(*key));
             }
             let order_refs: Vec<&str> = order_labels.iter().map(String::as_str).collect();
-            let focus = self.wm.focused_in(workspace).map(surface_key_label);
+            let remembered = self.wm.focused_in(workspace);
+            let focus = remembered.map(surface_key_label);
             let mut entry = SchemaBuilder::new(&WORKSPACE_ENTRY_SCHEMA);
             entry.u64("id", workspace as u64 + 1);
             entry.bool("active", workspace == displayed);
-            entry.null_label("focus", focus.as_deref());
+            entry.null_label("remembered_focus", focus.as_deref());
             entry.u64("window_count", order.len() as u64);
             entry.u64("visible_count", visible_count as u64);
             entry.array_labels("order", &order_refs);
@@ -383,8 +384,8 @@ impl SessionState {
                 };
                 let (cfg_w, cfg_h, cfg_active) = self.control_window_configure(*key);
                 let (app_id, title) = self.window_labels(*key);
-                let focused = self.wm.focused_in(workspace) == Some(*key);
-                let visible = workspace == displayed && !tile.is_empty();
+                let focused = actual_focus == Some(*key);
+                let visible = self.core.visible.contains(key);
                 let mut w = SchemaBuilder::new(&WINDOW_ENTRY_SCHEMA);
                 w.label("key", &surface_key_label(*key));
                 w.u64("window_id", self.window_id_for(*key).unwrap_or(0));
@@ -400,6 +401,7 @@ impl SessionState {
                 w.u64("configured_height", u64::from(cfg_h));
                 w.bool("configured_active", cfg_active);
                 w.bool("focused", focused);
+                w.bool("remembered_focus", remembered == Some(*key));
                 w.bool("floating", self.wm.is_floating(*key));
                 w.bool("fullscreen", self.wm.is_fullscreen(*key));
                 w.bool("visible", visible);
@@ -416,7 +418,7 @@ impl SessionState {
         rect.u64("width", u64::from(area.width));
         rect.u64("height", u64::from(area.height));
         let rect_json = rect.finish()?;
-        let focus = self.wm.focused().map(surface_key_label);
+        let focus = actual_focus.map(surface_key_label);
         let mut b = SchemaBuilder::new(&INSPECT_WORKSPACE_SCHEMA);
         self.control_common(&mut b, "inspect");
         b.label("target", "workspace");
@@ -827,7 +829,7 @@ impl SessionState {
         };
         let (cfg_w, cfg_h, cfg_active) = self.control_window_configure(key);
         let (app_id, title) = self.window_labels(key);
-        let focused = self.wm.focused() == Some(key);
+        let focused = self.focused_window() == Some(key);
         let visible = self.core.visible.contains(&key);
         let stack_index = self.core.visible_stack_index(key);
         let mut b = SchemaBuilder::new(&INSPECT_SURFACE_SCHEMA);
@@ -1222,10 +1224,11 @@ impl SessionState {
     fn control_delta_json(&self, simulation: &ActionSimulation) -> Result<String, String> {
         let area = self.usable_area_for(&self.layer_stack);
         let output = self.wm_output_rect();
-        let focus_before = simulation.before.focused();
-        let focus_after = simulation.after.focused();
-        let before_focus = focus_before.map(surface_key_label);
-        let after_focus = focus_after.map(surface_key_label);
+        let actual_after = (!self.control_locked())
+            .then(|| self.input.focused_window_for(simulation.after.focused()))
+            .flatten();
+        let before_focus = self.focused_window().map(surface_key_label);
+        let after_focus = actual_after.map(surface_key_label);
         let mut workspace_items = Vec::new();
         let slots = simulation
             .before
@@ -1255,7 +1258,7 @@ impl SessionState {
                     .map(|(_, tile)| *tile)
                     .unwrap_or_default();
                 let visible = ws_visible && !tile.is_empty();
-                let focused = simulation.after.focused_in(workspace) == Some(*key);
+                let focused = actual_after == Some(*key);
                 let (cur_w, cur_h, cur_active) = self.control_window_configure(*key);
                 let (cfg_w, cfg_h, cfg_active) = if visible {
                     (tile.width, tile.height, focused)
@@ -1291,8 +1294,8 @@ impl SessionState {
             ws.u64("id", workspace as u64 + 1);
             ws.array_labels("order_before", &before_refs);
             ws.array_labels("order_after", &after_refs);
-            ws.null_label("focus_before", ws_focus_before.as_deref());
-            ws.null_label("focus_after", ws_focus_after.as_deref());
+            ws.null_label("remembered_focus_before", ws_focus_before.as_deref());
+            ws.null_label("remembered_focus_after", ws_focus_after.as_deref());
             ws.array_objects("layout_after", &layout_items);
             workspace_items.push(ws.finish()?);
         }

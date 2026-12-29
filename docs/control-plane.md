@@ -321,11 +321,18 @@ All targets are read atomically in one authority dispatch and stamped with the
 same `authority_session_id`, `authority_state_generation`,
 `layout_generation` and `presentation_seq`:
 
-- `workspace`/`workspaces`: 10 workspaces, active workspace, focus, usable
-  area, ordered windows with opaque key (`connection:surface`), stable
-  authority-assigned `window_id`, index, tile/float/fullscreen rect,
-  source/configured geometry, configured-active/focused/floating/fullscreen/
-  visible flags, scene presence/generation, bounded app_id/title metadata.
+- `workspace`/`workspaces`: 10 workspaces, active workspace, top-level
+  `focus` = actual ordinary keyboard recipient or null, usable area, ordered
+  windows with opaque key (`connection:surface`), stable authority-assigned
+  `window_id`, index, tile/float/fullscreen rect, source/configured geometry,
+  configured-active/focused/remembered_focus/floating/fullscreen/visible
+  flags, scene presence/generation, bounded app_id/title metadata. D188/§89:
+  `focused` is actual ordinary keyboard focus (at most one window, zero while
+  locked or when a layer/panel/popup owns input); per-workspace
+  `remembered_focus` is distinct workspace focus memory (renamed from the
+  former workspace `focus` field and also exposed as a window boolean);
+  `visible` is accepted composed-scene membership (hidden workspace/special
+  and locked ordinary windows false).
   Floating windows use deterministic bounded 2/3 usable-area rects,
   fullscreen uses the full output rect, and the D172 native maximized mode
   uses the workspace work area (usable area minus `gaps_out`); all are

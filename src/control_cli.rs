@@ -525,7 +525,7 @@ fn print_inspect_human(value: &JsonValue) -> String {
     if let Some(windows) = value.field("windows").and_then(JsonValue::as_array) {
         for window in windows {
             let mut line = format!(
-                "window key={} window_id={} workspace={} index={} x={} y={} width={} height={} focused={} visible={}",
+                "window key={} window_id={} workspace={} index={} x={} y={} width={} height={} focused={} remembered_focus={} visible={}",
                 field_str(window, "key").unwrap_or("-"),
                 field_u64(window, "window_id"),
                 field_u64(window, "workspace"),
@@ -535,6 +535,7 @@ fn print_inspect_human(value: &JsonValue) -> String {
                 field_u64(window, "width"),
                 field_u64(window, "height"),
                 field_bool(window, "focused"),
+                field_bool(window, "remembered_focus"),
                 field_bool(window, "visible"),
             );
             if let Some(app_id) = field_str(window, "app_id") {

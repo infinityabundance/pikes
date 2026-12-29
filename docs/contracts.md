@@ -2630,7 +2630,13 @@ full 100k campaign).
   (one line of `;`-separated entries ordered by workspace then window order;
   each entry is
   `conn:surface:ws:x:y:tile_w:tile_h:src_w:src_h:cfg_w:cfg_h:cfg_active:focus:visible`,
-  `-` when empty, bounded ≤4096 bytes). The explicit scene stacking order is
+  `-` when empty, bounded ≤4096 bytes). `focus` is the actual ordinary
+  keyboard recipient (at most one entry, zero while locked or when a
+  layer/panel/popup/focus-grab owns input); `visible` is composed-scene
+  membership (hidden workspace/special and locked ordinary windows are
+  false). `wm_focus` remains the WM remembered focus of the effective
+  workspace; `keyboard_focus` is the actual seat recipient (including layer or
+  lock surfaces). The explicit scene stacking order is
   WM window order (bottom→top) and the worker preserves it end-to-end; unchanged
   layers are reused without reimport and single-window content updates damage
   only the affected tile union (full recompose on ordering/membership change or
@@ -3927,7 +3933,11 @@ no nested/physical session evidence.
     count, per-window bounded records
     `window=key,workspace,x,y,width,height,focused,visible,app_hex,title_hex`
     (at most `MAX_LAYERS`), and `windows_total`/`windows_emitted`/`truncated`.
-    All untrusted strings are hex-encoded; all numbers/keys are validated.
+    `focus_key`/`focus_app_hex`/`focus_title_hex` name the actual ordinary
+    keyboard recipient (zero/none while locked or when a layer/panel owns
+    input); `focused` is actual ordinary focus (at most one window) and
+    `visible` is composed-scene membership (D188/§89). All untrusted strings
+    are hex-encoded; all numbers/keys are validated.
 - **Native adapter process (`src/omarchy.rs`, `pikes omarchy-adapter`):**
   separate production-neutral process (`authority_boundary` 11/11 asserts no
   renderer/DRM/EGL/GBM/seat tokens, no `Command`/process spawn, no `unsafe` in
@@ -5079,11 +5089,15 @@ no nested/physical session evidence.
 - **`inspect <target>`:** one atomic authority dispatch snapshot stamped with
   the same `authority_session_id`, `authority_state_generation`,
   `layout_generation` and `presentation_seq` for every target. Targets:
-  `workspace`/`workspaces` (10 workspaces, active, focus, usable area, ordered
-  windows with opaque `connection:surface` keys, stable `window_id`,
-  tile/floating/fullscreen rect, source/configure geometry,
-  configured-active/focused/floating/fullscreen/visible, scene
-  presence/generation, bounded JSON-escaped untrusted app_id/title metadata);
+  `workspace`/`workspaces` (10 workspaces, active, top-level `focus` = actual
+  ordinary keyboard recipient or null, per-workspace `remembered_focus`,
+  usable area, ordered windows with opaque `connection:surface` keys, stable
+  `window_id`, tile/floating/fullscreen rect, source/configure geometry,
+  configured-active/focused/remembered_focus/floating/fullscreen/visible,
+  scene presence/generation, bounded JSON-escaped untrusted app_id/title
+  metadata; D188/§89: `focused` is actual ordinary focus at most one, `visible`
+  is composed-scene membership, `remembered_focus` is distinct workspace
+  focus memory);
   `scene` (visible layers bottom→top with stack index, optional `window_id` for
   window layers, kind, rects, content generation, opaque snapshot id,
   scene/acked generations, `confirmation_level` (`accepted`,
@@ -11234,3 +11248,85 @@ accelerated paths.
   replacement/disconnect/worker-epoch reset, stale or out-of-order chunks can
   splice into or append to a transfer, a rejected chunk alters the active
   descriptor, or semantic XKB compilation is moved into the authority.
+
+## 89. Derived authoritative focused, remembered-focus and visible state (D188)
+
+- **Problem/root cause.** `inspect workspace` (and status layout/omarchy-state)
+  reported `focused` from `Wm::focused_in(workspace)`, which is per-workspace
+  *remembered* focus. Two workspaces could therefore each report a
+  `focused: true` ordinary window (hidden workspaces included), and a locked
+  session or exclusive/on-demand layer panel could still report a focused
+  window even though seat keyboard input belonged to the lock/layer surface.
+  Visibility was derived from `workspace == effective_workspace && !tile.empty`
+  rather than accepted composed-scene membership, so lock-hidden ordinary
+  windows still reported `visible: true` in control/status/omarchy state.
+- **Single derived truth (no independent mutable flags).**
+  `SessionState::focused_window()` derives the actual ordinary keyboard
+  recipient from existing authority state: session unlocked (`control_locked`
+  false and `input.lock_active` false), displayed effective-workspace WM
+  focused window (`Wm::focused()`), effective seat keyboard focus equal to
+  that window (`InputState::keyboard_focus()`), and effective workspace
+  visible. It is `Option<SurfaceKey>`, hence at most one ordinary window is
+  focused and zero is valid (locked, exclusive/on-demand layer or panel
+  keyboard focus, Hyprland focus-grab/layer-popup/popup keyboard grab, empty
+  workspace, hidden/unmapped window). `InputState::focused_window_for(window)`
+  mirrors lock/focus-grab/popup/layer precedence for the pure validate delta
+  preview. Visibility is `SessionCore::visible` membership (accepted composed
+  scene: hidden workspace/special windows false, shown windows true, ordinary
+  windows false under lock) and `visible_count` counts that membership.
+- **Control JSON schema (`pikes-control` v7 unchanged; bounded additive
+  fields).** `inspect workspace`: top-level `focus` is the actual focused window
+  key or null; workspace entry field `focus` is renamed `remembered_focus`
+  (per-workspace remembered focus or null); window entry `focused` is actual
+  ordinary keyboard focus (at most one, zero allowed) and gains bounded
+  boolean `remembered_focus` (at most one per workspace); window `visible` is
+  composed-scene visibility; `visible_count` counts composed-visible windows.
+  `inspect surface` `focused` is actual ordinary focus (visible already used
+  `core.visible`). Validate delta: window `focused` is predicted actual focus,
+  top-level `focus_before`/`focus_after` are current/predicted actual focus,
+  and workspace `focus_before`/`focus_after` are renamed
+  `remembered_focus_before`/`remembered_focus_after`. `status` `wm_layout`
+  `focus`/`visible` bits use actual focus/composed visibility; `wm_focus`
+  remains WM remembered effective-workspace focus and `keyboard_focus` remains
+  actual seat focus. `omarchy-state` `focus_key`/`focus_app_hex`/
+  `focus_title_hex` and window `focused` bits use actual focus; window `visible`
+  uses composed visibility. `pikes inspect workspace` human output prints
+  `remembered_focus=`. No protocol version, diagnose schema, new command or
+  crate change.
+- **Lock, layer/panel, specials and recovery.** Lock keeps its input isolation
+  and now reports zero ordinary focused windows and false ordinary visibility
+  while retaining remembered focus; unlock restores actual focus/visibility.
+  Exclusive/on-demand layer/panel keyboard focus yields zero focused windows
+  with remembered focus preserved; removing the layer restores actual focus.
+  Showing a named special reports actual focus only for the shown special's
+  focused window and `visible: false` for hidden normal workspaces; hiding
+  restores normal visible/focused state while special remembered focus stays
+  coherent. Worker SIGKILL/replacement preserves focus/visible/remembered
+  reporting because all are derived from authority-owned WM, input and
+  accepted scene state.
+- **Compatibility.** The external Hyprland IPC adapter continues to use
+  `omarchy-state` `focus_key` for `activewindowv2`/`j/clients`
+  `focusHistoryID` (now actual single-window truth; focus clear emits empty
+  `activewindowv2>>` as documented). `pikes omarchy-adapter` parser
+  requirements (focus key names a focused visible window unless truncated)
+  remain satisfied by the same derived truth.
+- **Tests/evidence.** Unit `core::input::tests::focused_window_for_derives_actual_ordinary_recipient`
+  (window, exclusive layer, lock/unlock, popup grab); new default integration
+  `tests/focus_reporting.rs` (2 tests) covering empty/zero focus, two
+  workspaces with remembered focus (at most one `focused: true` across all
+  windows), hidden/special visibility and focus, exclusive layer zero focus,
+  lock zero focus/false visibility, unlock restore, worker SIGKILL exact
+  reporting signature, close/fallback/empty, with cross-surface invariants
+  asserting `inspect workspace`, `wm_layout` and `omarchy-state` agree and no
+  scenario emits two focused windows; updated
+  `tests/control_plane.rs` (actual vs remembered, workspace
+  `remembered_focus`, delta focused/remembered), `tests/session_lock.rs`
+  (locked ordinary layout retained but `visible=false`). Fresh results in
+  `docs/evidence.md` D188.
+- **Non-claims / reverse if.** No physical GPU/DRM/input/seat/login.
+  `wm_focus` and `keyboard_focus` status fields retain their existing distinct
+  meanings; no new independent focus/visibility flag was added. Reverse if
+  any surface emits two ordinary `focused: true` windows, reports a hidden/
+  locked/layer-overridden window as focused, conflates remembered focus with
+  actual focus, loses focus/visibility across worker recovery/lock restore,
+  or breaks the pinned Hyprland IPC active-window/client semantics.

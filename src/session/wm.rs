@@ -26,6 +26,19 @@ impl SessionState {
         TileRect::new(0, 0, self.output_width(), self.output_height())
     }
 
+    /// Actual ordinary keyboard-focus recipient: the WM-focused window of the
+    /// displayed effective workspace only when it also owns effective seat
+    /// keyboard focus (unlocked; no layer, panel, popup or focus-grab override).
+    pub(super) fn focused_window(&self) -> Option<SurfaceKey> {
+        if self.control_locked() || self.input.lock_active() {
+            return None;
+        }
+        let key = self.wm.focused()?;
+        (self.input.keyboard_focus() == Some(key)
+            && self.wm.workspace_is_visible(self.wm.workspace_of(key)?))
+        .then_some(key)
+    }
+
     /// Re-check WM focus against the current output/usable-area geometry after
     /// a lock-path layer change that bypasses scene target enforcement.
     pub(super) fn wm_enforce_focus_geometry(&mut self) {

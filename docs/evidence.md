@@ -13404,3 +13404,104 @@ no host devices, no Python). Artifacts are fresh under `lab/artifacts/`.
   in the guest — the partial-transfer splice scenario is covered by the
   deterministic worker-epoch fake-broker test. Semantic XKB compilation stays
   external to the authority by design.
+
+### D188 evidence — derived authoritative focused, remembered-focus and visible state
+
+- **Root cause and derived truth.** Control/status/omarchy reporting used
+  `Wm::focused_in(workspace)` (remembered focus) for `focused`, allowing one
+  focused window per nonempty workspace (hidden ones included) and a focused
+  window while locked or layer/panel-owned; `visible` ignored lock hiding.
+  Implemented `SessionState::focused_window()` (unlocked + lock-inactive +
+  displayed effective-workspace `Wm::focused()` == actual
+  `InputState::keyboard_focus()` + effective workspace visible) and pure
+  `InputState::focused_window_for(window)` for validate preview. Visibility
+  comes from `SessionCore::visible`. No independent mutable flag was added.
+- **Fields before -> after.** `inspect workspace`: top-level `focus` moved
+  from remembered effective-workspace focus to actual focused window key/null;
+  workspace entry `focus` renamed `remembered_focus`; window `focused` moved
+  from per-workspace remembered to actual ordinary keyboard recipient (at most
+  one, zero allowed) and window gains boolean `remembered_focus`; window
+  `visible`/`visible_count` use composed-scene membership. `inspect surface`
+  `focused` uses actual focus. Validate delta window `focused` and top-level
+  `focus_before`/`focus_after` use actual/predicted actual focus; workspace
+  `focus_before`/`focus_after` renamed `remembered_focus_before`/
+  `remembered_focus_after`. `status` `wm_layout` focused/visible bits use
+  actual/composed truth (`wm_focus` remains remembered effective WM focus and
+  `keyboard_focus` remains actual seat focus). `omarchy-state` focus_key/focus
+  app+title/window focused use actual focus and window visible uses composed
+  visibility. `pikes inspect workspace` human output prints `remembered_focus=`.
+- **Real-scenario proof (`tests/focus_reporting.rs` 2/2,
+  `core::input` unit 1/1).** Assertion helper checks every scenario across
+  `inspect workspace`, status `wm_layout` and `omarchy-state`: at most one
+  ordinary window `focused: true`; top-level focus matches that window and is
+  null iff zero focused; focused implies visible and displayed workspace;
+  per-workspace `remembered_focus` matches exactly one window's
+  `remembered_focus` flag; status/omarchy focused and visible agree. Scenarios:
+  empty session zero focused/no remembered; two windows on workspace 1 (B
+  actual/remembered, A visible not focused); workspace 2 empty (zero focused,
+  hidden A/B not visible, workspace 1 remembered B retained); C on workspace 2
+  (only C focused; B remembered on ws1 and C on ws2); back to workspace 1
+  (only B focused, C hidden remembered); named
+  special shown with C (only C focused/visible, normal windows hidden/
+  unfocused, special visible_count 1, workspace remembered C); special hidden
+  (B restored, C hidden remembered); all clients disconnected (empty/zero
+  focused/no remembered). Second test: base A+B, exclusive top layer owns
+  keyboard focus (zero ordinary focused, A/B visible, remembered B), layer
+  destroyed (B actual focus restored), lock (zero focused, all ordinary
+  visible false, visible_count 0, remembered retained), unlock (B actual
+  focus and visibility restored), worker SIGKILL recovery (exact reporting
+  signature across inspect/status layout/omarchy-state preserved), B closed
+  (A fallback focus), A closed (empty zero focused). Unit test covers window,
+  exclusive layer, lock/unlock and keyboard-grabbing popup precedence.
+- **Compatibility.** `omarchy-state` strict parser still succeeds (focus_key
+  names a focused visible window unless truncated; zero focus allowed when
+  none). Hyprland IPC adapter `j/clients` focusHistoryID/`activewindowv2`
+  continue to use `focus_key` (now actual single truth; clear emits empty
+  `activewindowv2>>`). Default `tests/hypr_ipc_adapter.rs` 4/4 and real-shell
+  `omarchy-court-1798558940` 9/0 pass; no `./lab/run hyprland-court` command
+  exists (reported NOT RUN with reason).
+- **Commands actually run (bounded lab, `./lab/run` only).**
+  `doctor-1798558292` PASS; final `fmt-fix-1798559100`, `fmt-1798559104`,
+  `clippy-1798559108` PASS; focused `shell-1798558711` (focus_reporting 2/0),
+  `shell-1798558749` (wm 23/0), `shell-1798558755` (control capabilities
+  unit 1/0), `shell-1798558763` (session_lock 17/0), plus focused batch
+  `shell-1798558719` for control_plane 12/0, hypr_ipc_adapter 4/0, input 7/0,
+  layer_shell 5/0, omarchy_adapter 3/0, omarchy_commands 4/0 (the same run
+  initially caught the pre-D188 locked-layout-visible assertion, updated then
+  re-run green); final full `test-1798559139` **617 passed / 0 failed / 49
+  ignored** (63 binaries, 48 s, peak 131,284,992 B, swap.max=0, oom_kill=0);
+  `wm-court-1798558916` 2/0 (foot, elapsed 290/228 ms);
+  `lock-court-1798558921` 4/0; `lua-adapter-court-1798558931` PASS
+  (`records=206 native=67 aliases=88 globals=51 skipped=46`, duration 4,791
+  ms); `omarchy-court-1798558940` 9/0 (83 s); `usability-court-1798559031` and
+  `-1798559040` PASS 1/0 each (4 expected audio/brightness/screenshot SKIPs;
+  duration 4,647/4,665 ms); `budget-1798559191` PASS
+  (`budget_verdict=PASS`, 5 s, peak 87,064,576 B, swap.max=0, oom_kill=0,
+  ready RSS 5,176/6,144 KiB, idle CPU 0 ns / 0 ctx);
+  `footprint-1798559199` `budget_verdict=yes` (baseline RSS 5,472/6,144
+  KiB). Pre-existing informational `split_cpu_budget_5pct=FAIL` line
+  unchanged; perf/interference gates pass.
+- **Budget/footprint (no ceiling revised).** Authority 43,017 -> **43,040 /
+  43,100 SLOC** (+23; 49 files; headroom 60); `src/session/mod.rs` raw
+  6,702/6,830 and SLOC 5,395/6,000 unchanged; `core/control.rs` 3,135 ->
+  **3,136/3,180**; `core/control_presentation.rs` 487/500; `session/
+  control_plane.rs` 1,916 -> **1,919/2,050**; `control_cli.rs` 1,165 ->
+  **1,166/1,300**; `core/input.rs` 1,429; adapter Rust 4,292/4,400; Lua shim
+  798/800; client presentation 3,160/3,300; renderer 1,936/1,980; nested
+  presenter 1,268/1,300; deployment 53,673 -> **53,696 / 53,800 SLOC**
+  (headroom 104). Authority unstripped 36,262,096 -> **36,270,240 /
+  37,300,000 B**; stripped 4,243,192 -> **4,245,312/4,300,000 B** (headroom
+  54,688 B); deployment stripped 5,400,160 -> **5,402,280/5,430,000 B**
+  (headroom 27,720 B); Lua adapter 2,115,144/626,816 B and Hyprland adapter
+  1,966,496/530,152 B unchanged; deps 64/70/125; ready RSS 5,176/6,144 KiB
+  (budget), baseline 5,472/6,144 KiB (footprint); idle CPU 0 ns / 0 ctx.
+- **Remaining unverified / SKIPs.** Software-headless synthetic SHM clients
+  and existing foot/waybar/Quickshell/lock courts only; physical GPU/DRM/
+  input/seat/login not run. No standalone Hyprland court command exists;
+  external adapter semantics were verified by default `hypr_ipc_adapter` tests
+  and real-shell `omarchy-court` IPC leaves. No performance claim.
+- **Reverse if:** two ordinary windows report `focused: true`, locked/hidden/
+  layer-overridden windows report focused or visible, remembered focus is
+  conflated with actual focus, reporting changes across worker recovery/lock/
+  special/close transitions, or pinned Hyprland IPC active-window/client
+  behavior regresses.

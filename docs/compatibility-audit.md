@@ -1147,3 +1147,27 @@ values must be `verified:<outcome>[:<mechanism>]` in the differential gate.
   `docs/evidence.md` D185 and `docs/contracts.md` §87. Mouse drag/resize,
   floating/fullscreen/maximized keyboard resize, grouping, multi-monitor and
   live Hyprland differential resize remain open.
+- **D188 follow-up — derived focused/remembered-focus/visible truth:**
+  `inspect workspace`/`inspect surface`/validate delta, status `wm_layout` and
+  `omarchy-state` now report `focused` from the actual ordinary keyboard
+  recipient (`SessionState::focused_window`, at most one, zero while locked or
+  when a layer/panel/popup/focus-grab owns input), per-workspace
+  `remembered_focus` distinctly (workspace field renamed and window boolean
+  added), and `visible` from accepted composed-scene membership
+  (`core.visible`). Status `wm_focus` remains remembered effective WM focus;
+  `keyboard_focus` remains actual seat focus. Hyprland IPC
+  `activewindowv2`/`j/clients` and `pikes omarchy-adapter` consume the same
+  single `focus_key` truth (strict parser and real-shell court remain green).
+  New `tests/focus_reporting.rs` 2/2 plus `core::input` unit 1/1 prove empty/
+  two-workspace at-most-one focused, special show/hide, exclusive layer zero
+  focus, lock zero focus/false visibility, unlock restore, worker SIGKILL
+  exact reporting and close/fallback/empty across inspect/status/omarchy-state.
+  Fresh `test-1798559139` 617/0/49, `wm-court-1798558916` 2/0,
+  `lock-court-1798558921` 4/0, `lua-adapter-court-1798558931` PASS,
+  `omarchy-court-1798558940` 9/0, `usability-court-1798559031`/
+  `-1798559040` PASS 1/0 each, `budget-1798559191` PASS,
+  `footprint-1798559199` `budget_verdict=yes`; `./lab/run hyprland-court` does
+  not exist (default `hypr_ipc_adapter` 4/4 + real-shell IPC leaves cover the
+  closed adapter). No protocol/version/diagnose-schema change; see
+  `docs/decisions.md` D188, `docs/evidence.md` D188 and
+  `docs/contracts.md` §89.

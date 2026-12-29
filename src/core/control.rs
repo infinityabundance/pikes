@@ -1161,7 +1161,7 @@ pub const WORKSPACE_ENTRY_SCHEMA: SchemaDef = SchemaDef {
     fields: &[
         f("id", "u64"),
         f("active", "bool"),
-        f("focus", "null_label"),
+        f("remembered_focus", "null_label"),
         f("window_count", "u64"),
         f("visible_count", "u64"),
         f("order", "array"),
@@ -1185,6 +1185,7 @@ pub const WINDOW_ENTRY_SCHEMA: SchemaDef = SchemaDef {
         f("configured_height", "u64"),
         f("configured_active", "bool"),
         f("focused", "bool"),
+        f("remembered_focus", "bool"),
         f("floating", "bool"),
         f("fullscreen", "bool"),
         f("visible", "bool"),
@@ -1648,8 +1649,8 @@ pub const DELTA_WORKSPACE_SCHEMA: SchemaDef = SchemaDef {
         f("id", "u64"),
         f("order_before", "array"),
         f("order_after", "array"),
-        f("focus_before", "null_label"),
-        f("focus_after", "null_label"),
+        f("remembered_focus_before", "null_label"),
+        f("remembered_focus_after", "null_label"),
         f("layout_after", "array"),
     ],
 };

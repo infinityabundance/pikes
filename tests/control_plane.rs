@@ -889,12 +889,15 @@ fn control_plane_reversible_layout_slice_inspect_events_apply_rollback() {
     let moved_b = window_by_key(&workspace_moved, &key_b);
     assert_eq!(u64_field(moved_b, "workspace"), 2);
     assert!(!bool_field(moved_b, "visible"));
-    // Workspace-remembered focus on the hidden workspace is retained.
-    assert!(bool_field(moved_b, "focused"));
+    // Workspace-remembered focus on the hidden workspace is retained, but
+    // actual keyboard focus is the displayed workspace window only.
+    assert!(!bool_field(moved_b, "focused"));
+    assert!(bool_field(moved_b, "remembered_focus"));
     let moved_a = window_by_key(&workspace_moved, &key_a);
     assert_eq!(u64_field(moved_a, "workspace"), 1);
     assert!(bool_field(moved_a, "visible"));
     assert!(bool_field(moved_a, "focused"));
+    assert!(bool_field(moved_a, "remembered_focus"));
     assert_eq!(u64_field(moved_a, "width"), 320);
     // Source workspace layout/order/focus and target workspace order/focus.
     let workspaces = array_field(&workspace_moved, "workspaces");
@@ -920,8 +923,8 @@ fn control_plane_reversible_layout_slice_inspect_events_apply_rollback() {
             .collect::<Vec<_>>(),
         vec![key_b.as_str()]
     );
-    assert_eq!(str_field(ws1, "focus"), key_a);
-    assert_eq!(str_field(ws2, "focus"), key_b);
+    assert_eq!(str_field(ws1, "remembered_focus"), key_a);
+    assert_eq!(str_field(ws2, "remembered_focus"), key_b);
     // Output shows only A full-tile; hidden B is retained but not presented.
     sess.wait_output_raw(1, &expected_single_a(), T, "moved window output");
     let scene_moved = sess.control_cmd(&ControlCommand::Inspect {

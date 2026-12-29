@@ -89,7 +89,7 @@ fn push_bounded_ids<I: Iterator<Item = u64>>(out: &mut String, name: &str, ids: 
 
 impl SessionState {
     pub(super) fn wm_layout_status(&self) -> String {
-        let displayed = self.wm.effective_workspace();
+        let actual_focus = self.focused_window();
         let mut text = String::new();
         for workspace in 0..self.wm.workspace_slots() {
             let order = self.wm.workspace_windows(workspace);
@@ -103,8 +103,8 @@ impl SessionState {
                 let src_w = scene.map(|layer| layer.width).unwrap_or(0);
                 let src_h = scene.map(|layer| layer.height).unwrap_or(0);
                 let (cfg_w, cfg_h, cfg_active) = self.control_window_configure(*key);
-                let focused = self.wm.focused_in(workspace) == Some(*key);
-                let visible = workspace == displayed && !tile.is_empty();
+                let focused = actual_focus == Some(*key);
+                let visible = self.core.visible.contains(key);
                 if !text.is_empty() {
                     text.push(';');
                 }
@@ -170,7 +170,7 @@ impl SessionState {
                 self.wm.workspace_windows(workspace).len()
             );
         }
-        let focus = self.wm.focused();
+        let focus = self.focused_window();
         match focus {
             Some(key) => {
                 let _ = writeln!(out, "focus_key={}:{}", key.connection.0, key.surface);
@@ -217,7 +217,6 @@ impl SessionState {
         let mut emitted = 0usize;
         let mut truncated = false;
         let mut scratch = String::new();
-        let displayed = self.wm.effective_workspace();
         for workspace in 0..self.wm.workspace_slots() {
             let order = self.wm.workspace_windows(workspace);
             let layout = self
@@ -231,8 +230,8 @@ impl SessionState {
                 }
                 let tile = layout.get(index).map(|(_, tile)| *tile).unwrap_or_default();
                 let (app_id, title) = self.window_labels(*key);
-                let focused = self.wm.focused_in(workspace) == Some(*key);
-                let visible = workspace == displayed && !tile.is_empty();
+                let focused = focus == Some(*key);
+                let visible = self.core.visible.contains(key);
                 scratch.clear();
                 let _ = write!(scratch, "window={}:{}", key.connection.0, key.surface);
                 let _ = write!(scratch, ",{}", workspace + 1);

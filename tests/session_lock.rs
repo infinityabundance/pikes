@@ -2047,10 +2047,10 @@ fn session_lock_rejects_client_state_requests_and_keeps_configure_ack() {
         |s| {
             s.get("lock_phase").is_some_and(|v| v == "locked")
                 && parse_wm_layout(s)
-                    .is_ok_and(|l| l.len() == 2 && l.iter().all(|e| e.visible && e.tile_w == 160))
+                    .is_ok_and(|l| l.len() == 2 && l.iter().all(|e| !e.visible && e.tile_w == 160))
         },
         T,
-        "locked layout unchanged",
+        "locked retained layout hidden from composed scene",
     );
 
     lock.unlock_and_destroy().expect("unlock");
