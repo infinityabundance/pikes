@@ -103,7 +103,7 @@ const ERROR_CAPACITY: u32 = 2;
 pub(crate) struct GlobalShortcutState {
     managers: Vec<GlobalManagerRecord>,
     shortcuts: Vec<GlobalShortcutRecord>,
-    releases: Vec<(u32, String)>,
+    releases: Vec<(u32, String, bool)>,
 }
 
 struct GlobalManagerRecord {
@@ -212,7 +212,7 @@ impl SessionState {
             return;
         };
         let removed = self.global_shortcuts.shortcuts.remove(index);
-        self.global_shortcuts.releases.retain(|(_, target)| {
+        self.global_shortcuts.releases.retain(|(_, target, _)| {
             !matches!(
                 global_target_parts(target),
                 Some((app_id, name))
@@ -235,7 +235,7 @@ impl SessionState {
             .shortcuts
             .retain(|shortcut| shortcut.connection != connection);
         if !removed.is_empty() {
-            self.global_shortcuts.releases.retain(|(_, target)| {
+            self.global_shortcuts.releases.retain(|(_, target, _)| {
                 !matches!(
                     global_target_parts(target),
                     Some((app_id, name))
@@ -254,6 +254,16 @@ impl SessionState {
         if self.input.lock_active() || self.lock_phase != SessionLockPhase::Unlocked {
             return false;
         }
+        self.emit_global_shortcut(target, pressed)
+    }
+
+    /// Explicit configured locked-binding path: emits while locked only for
+    /// records that carried the validated `locked` option.
+    pub(super) fn trigger_global_shortcut_locked(&mut self, target: &str, pressed: bool) -> bool {
+        self.emit_global_shortcut(target, pressed)
+    }
+
+    fn emit_global_shortcut(&mut self, target: &str, pressed: bool) -> bool {
         let Some((app_id, name)) = global_target_parts(target) else {
             return false;
         };
@@ -277,7 +287,12 @@ impl SessionState {
     }
 
     /// Remember a bounded pressed-key -> global target pair for release pairing.
-    pub(super) fn remember_global_shortcut_release(&mut self, keycode: u32, target: &str) {
+    pub(super) fn remember_global_shortcut_release(
+        &mut self,
+        keycode: u32,
+        target: &str,
+        locked: bool,
+    ) {
         if global_target_parts(target).is_none() {
             return;
         }
@@ -285,10 +300,11 @@ impl SessionState {
             .global_shortcuts
             .releases
             .iter_mut()
-            .find(|(key, _)| *key == keycode)
+            .find(|(key, _, _)| *key == keycode)
         {
             entry.1.clear();
             entry.1.push_str(target);
+            entry.2 = locked;
             return;
         }
         if self.global_shortcuts.releases.len() >= MAX_GLOBAL_SHORTCUT_RELEASES {
@@ -296,7 +312,7 @@ impl SessionState {
         }
         self.global_shortcuts
             .releases
-            .push((keycode, target.to_string()));
+            .push((keycode, target.to_string(), locked));
     }
 
     /// Emit `released` for the remembered target of `keycode` (if any) and
@@ -306,12 +322,16 @@ impl SessionState {
             .global_shortcuts
             .releases
             .iter()
-            .position(|(key, _)| *key == keycode)
+            .position(|(key, _, _)| *key == keycode)
         else {
             return false;
         };
-        let (_, target) = self.global_shortcuts.releases.remove(index);
-        let _ = self.trigger_global_shortcut(&target, false);
+        let (_, target, locked) = self.global_shortcuts.releases.remove(index);
+        let _ = if locked {
+            self.trigger_global_shortcut_locked(&target, false)
+        } else {
+            self.trigger_global_shortcut(&target, false)
+        };
         true
     }
 

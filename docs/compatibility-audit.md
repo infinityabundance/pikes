@@ -465,7 +465,8 @@ and D95 bounded subprocess completion status):
   failed reload/adapter loss keeps last-known-good).
 - **Unsupported/live gaps still open:** arbitrary Lua function callbacks
   (closures with runtime state), special/group/layout/monitor/shell dispatch
-  constructors, mouse/device/locked/repeating bind options, workspaces beyond
+  constructors, mouse/device bind options (`locked`/`repeating` accepted for
+    exec/global per D180 §84), workspaces beyond
   10, window rules/monitors/layers/animations/curves/gestures/env effects
   (recorded by the shim, not applied by the authority), autostart/timer
   callbacks, `hyprctl`/`.socket*`/`omarchy-shell` IPC, Quickshell, arbitrary
@@ -1042,9 +1043,38 @@ values must be `verified:<outcome>[:<mechanism>]` in the differential gate.
   `usability-court` proves bare `XF86AudioRaiseVolume`/`XF86MonBrightnessUp`/
   `PRINT` dispatch to safe proof commands (`0->3` queued, exact proof lines).
   Pinned media defaults with `locked`/`repeating` options remain SKIPped and
-  actual audio/brightness/screenshot effects remain unverified. Fresh
+  actual audio/brightness/screenshot effects remain unverified. (D180
+  supersedes the option SKIP: configured `locked`/`repeating` exec/global
+  records are now accepted; pinned install is `188/49/88/51 skipped=64` with
+  `keys_unsupported:10`, and the usability court proves locked/repeating
+  dispatch and lock isolation.) Fresh
   `lua-adapter-court-1798539714` PASS, `omarchy-court-1798539877` 7/0 PASS,
   `usability-court-1798540023` PASS deterministic, `test-1798539940`
   595/0/47, `budget-1798539816` PASS, `footprint-1798540016`
   `budget_verdict=yes`; see `docs/decisions.md` D179, `docs/evidence.md`
   D179 and `docs/contracts.md` §83.
+- **D180 follow-up — configured locked/repeating binding options:** adapter
+  shim distinguishes truthy/false `locked`/`repeating` values; protocol
+  accepts `description`/`locked`/`repeating` (unknown still
+  `option_unsupported`, native options rejected/skipped) and encodes an
+  optional sixth bounded `rec` field while preserving five-field records;
+  authority validates option bits only on alias/global records, dispatches
+  locked-flagged bindings while locked without key-event leakage to ordinary
+  or lock clients, runs a bounded `MAX_KEYS_DOWN` repeat timer reusing the
+  seat 600 ms/25 Hz constants with re-resolution on each tick, clears repeat/
+  consumed state on release/generation/lock/input reset, and lets only the
+  explicit locked-flagged global path emit while locked with bounded release
+  pairing. Pinned unmodified Omarchy install is now `records=188 native=49
+  aliases=88 globals=51 skipped=64` (`keys_unsupported:10`, no
+  `option_unsupported`: 8 `switch:*` lid binds remain unsupported, mouse
+  options remain unsupported). `usability-court` proves locked+repeating hold
+  repeats/stops, locked dispatch with real GTK log and lock-client key events
+  unchanged, non-locked/locked=false/unbound keys lock-client-only, and
+  unlock resumes with no key leak; actual audio/brightness/media/screenshot
+  effects remain SKIP. Fresh `lua-adapter-court-1798540908` PASS,
+  `omarchy-court-1798540929` 7/0 PASS, `lock-court-1798540989` 4/0 PASS,
+  `usability-court-1798540919`/`-1798541053` PASS 1/1 each, `test-1798541061`
+  599/0/47, `budget-1798541003` PASS (`ADAPTER_RUST_SLOC_BUDGET` measured
+  revision 4,030→4,090), `footprint-1798541140` `budget_verdict=yes`; see
+  `docs/decisions.md` D180, `docs/evidence.md` D180 and `docs/contracts.md`
+  §84.

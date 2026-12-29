@@ -25,6 +25,9 @@ pub const MOD_CONTROL: u32 = 1 << 2;
 pub const MOD_ALT: u32 = 1 << 3;
 pub const MOD_SUPER: u32 = 1 << 6;
 pub const MOD_ALLOWED_MASK: u32 = MOD_SHIFT | MOD_CONTROL | MOD_ALT | MOD_SUPER;
+/// Binding option bits shared with the authority wire `rec` option field.
+pub const OPTION_LOCKED: u8 = 1;
+pub const OPTION_REPEATING: u8 = 2;
 /// Closed native WM action vocabulary accepted from the adapter.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NativeAction {
@@ -142,6 +145,7 @@ pub struct WireBinding {
     pub modifiers: u32,
     pub keycode: u32,
     pub action: WireAction,
+    pub options: u8,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -761,6 +765,30 @@ struct Candidate {
     keycode: u32,
     modifiers: u32,
     action: CandidateAction,
+    options: u8,
+}
+
+fn parse_options(raw: &str) -> Result<u8, ()> {
+    let mut options = 0u8;
+    for opt in raw.split(',') {
+        match opt {
+            "" | "description" => {}
+            "locked" | "locked=1" => options |= OPTION_LOCKED,
+            "repeating" | "repeating=1" => options |= OPTION_REPEATING,
+            "locked=0" | "repeating=0" => {}
+            _ => return Err(()),
+        }
+    }
+    Ok(options)
+}
+
+fn encode_options(options: u8) -> &'static str {
+    match options & (OPTION_LOCKED | OPTION_REPEATING) {
+        OPTION_LOCKED => " locked",
+        OPTION_REPEATING => " repeating",
+        3 => " locked,repeating",
+        _ => "",
+    }
 }
 
 enum CandidateAction {
@@ -797,21 +825,22 @@ pub fn translate(report: &ShimReport, alias_prefix: &str) -> Result<Translation,
             skipped_total += 1;
             continue;
         }
-        if raw
-            .options
-            .split(',')
-            .any(|opt| !opt.is_empty() && opt != "description")
-        {
+        let Ok(options) = parse_options(&raw.options) else {
             skip("option_unsupported");
             skipped_total += 1;
             continue;
-        }
+        };
         let Ok((modifiers, keycode)) = parse_chord(&raw.keys) else {
             skip("keys_unsupported");
             skipped_total += 1;
             continue;
         };
         let action = if raw.class == "native" {
+            if options != 0 {
+                skip("option_unsupported");
+                skipped_total += 1;
+                continue;
+            }
             let Some(native) = NativeAction::from_shim_payload(&raw.payload) else {
                 skip("action_unsupported");
                 skipped_total += 1;
@@ -839,6 +868,7 @@ pub fn translate(report: &ShimReport, alias_prefix: &str) -> Result<Translation,
                 keycode,
                 modifiers,
                 action,
+                options,
             };
             duplicate_shadows += 1;
         } else {
@@ -847,6 +877,7 @@ pub fn translate(report: &ShimReport, alias_prefix: &str) -> Result<Translation,
                 keycode,
                 modifiers,
                 action,
+                options,
             });
         }
     }
@@ -880,6 +911,7 @@ pub fn translate(report: &ShimReport, alias_prefix: &str) -> Result<Translation,
             modifiers: candidate.modifiers,
             keycode: candidate.keycode,
             action,
+            options: candidate.options,
         });
     }
     let alias_count = aliases.len();
@@ -902,20 +934,22 @@ pub fn encode_install(token: u64, translation: &Translation) -> String {
     let mut out = String::new();
     out.push_str(&format!("install {token} {}\n", translation.bindings.len()));
     for binding in &translation.bindings {
+        let opts = encode_options(binding.options);
         match &binding.action {
             WireAction::Native(native) => out.push_str(&format!(
-                "rec {} {} native {}\n",
+                "rec {} {} native {}{}\n",
                 binding.modifiers,
                 binding.keycode,
-                native.wire_token()
+                native.wire_token(),
+                opts
             )),
             WireAction::Alias(alias) => out.push_str(&format!(
-                "rec {} {} alias {}\n",
-                binding.modifiers, binding.keycode, alias
+                "rec {} {} alias {}{}\n",
+                binding.modifiers, binding.keycode, alias, opts
             )),
             WireAction::Global(target) => out.push_str(&format!(
-                "rec {} {} global {}\n",
-                binding.modifiers, binding.keycode, target
+                "rec {} {} global {}{}\n",
+                binding.modifiers, binding.keycode, target, opts
             )),
         }
     }

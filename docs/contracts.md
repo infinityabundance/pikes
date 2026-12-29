@@ -10667,8 +10667,11 @@ accelerated paths.
   bind that is skipped and one valid native bind) and asserts real dispatch
   queued 0→3 and exact proof lines `USABILITY_VOLUME_UP`,
   `USABILITY_BRIGHTNESS_UP`, `USABILITY_SCREENSHOT` with no locked-option
-  dispatch. Pinned `locked`/`repeating` options remain SKIPped with an
-  explicit reason. Actual audio/brightness/screenshot system effects are
+  dispatch. (D180 later accepts `locked`/`repeating` for exec/global
+  records: pinned install becomes `188/49/88/51 skipped=64` with
+  `keys_unsupported:10`, and the locked/repeating SKIP is replaced by a PASS
+  proof in §84; actual system effects remain SKIP.) Actual
+  audio/brightness/screenshot system effects are
   explicitly SKIPped with reasons (no audio/DBus server, no
   backlight/UPower/hyprsunset, no omasnap/slurp; grim only in the optional
   compat layer) and observed tool probe evidence is recorded in the artifact.
@@ -10731,9 +10734,11 @@ accelerated paths.
   `tests/usability_court.rs` replaces the D177 plain-single-token SKIP with a
   PASS proof: bare `XF86AudioRaiseVolume`/`XF86MonBrightnessUp`/`PRINT` bind
   to proof commands, dispatch without modifiers queues 0→3 and writes exact
-  proof lines, while a `{ locked = true }` bind stays skipped; system effects
+  proof lines, while a `{ locked = true }` bind stays skipped (D180 §84 later
+  accepts that bind and replaces the SKIP with a PASS proof); system effects
   remain SKIP. `tests/lua_adapter_court.rs`, `tests/omarchy_court.rs`,
-  `tests/usability_court.rs` assert the 158/49/69/40 skipped=94 counts.
+  `tests/usability_court.rs` assert the 158/49/69/40 skipped=94 D179 baseline
+  counts (D180 updates pinned assertions to 188/49/88/51 skipped=64).
 - **Evidence (fresh):** `doctor-1798539524` PASS; `fmt-1798539795` PASS;
   `clippy-1798539798` PASS; `shell-1798539697` compat_lua_adapter 21/0 PASS;
   `lua-adapter-court-1798539714` PASS (158/49/69/40 skipped=94,
@@ -10753,11 +10758,106 @@ accelerated paths.
   515,176/536,000 B; deps 64/70/125; ready RSS 5,492/6,144 KiB (budget),
   baseline 5,420/6,144 KiB (footprint); idle CPU 0 ns / 0 ctx. No ceiling
   revision.
-- **Non-claims.** `locked`/`repeating` bind options and mouse/switch binds
-  remain unsupported; actual audio/brightness/screenshot system effects are
-  not verified in the bounded lab; bare typing keys intentionally remain
-  rejected; no protocol, crate or shim change.
+- **Non-claims.** `locked`/`repeating` bind options are specified by D180
+  §84; mouse/switch binds remain unsupported; actual audio/brightness/
+  screenshot system effects are not verified in the bounded lab; bare typing
+  keys intentionally remain rejected; no protocol, crate or shim change in
+  D179 itself.
 - **Reverse if:** bare typing keys install or dispatch, a bare non-typing
   record collides with a modified chord, lock/focus gating weakens, pinned
   install counts change without updated evidence, or budget/footprint gates
   fail.
+
+## 84. Configured `locked` and `repeating` binding options (D180)
+
+- **Accepted option policy.** `src/compat_adapter/hl_shim.lua` emits
+  `locked=1`/`locked=0` and `repeating=1`/`repeating=0` for option values so
+  only truthy Lua values enable a flag; the option list remains sorted and
+  bounded (shim 794/800 lines).
+  `src/compat_adapter/protocol.rs` accepts only `description`, `locked` and
+  `repeating` (bare, `=1` or `=0`); any other option still skips the bind with
+  `option_unsupported`. `WireBinding.options` carries bounded
+  `OPTION_LOCKED`/`OPTION_REPEATING` bits; `translate` skips `locked`/
+  `repeating` on native/wm records with `option_unsupported`; `encode_install`
+  emits an optional sixth `rec` field only when flags are non-zero
+  (`locked`, `repeating`, `locked,repeating`) and keeps the existing five-field
+  `rec` accepted. No protocol version bump.
+- **Authority validation.** `src/core/bindings.rs` adds
+  `BindingRecord.options` with `BINDING_OPTION_LOCKED`/`BINDING_OPTION_REPEATING`
+  and a closed mask. Unknown bits and any option on `BindingAction::Native`
+  are rejected atomically with `invalid_options` (last-known-good preserved).
+  Shift-10 packed chord keys are unchanged; `match_action` keeps its existing
+  behavior and new `match_record` returns the option bits for dispatch.
+  `src/session/adapter_ipc.rs` decodes the optional bounded sixth field,
+  rejecting invalid tokens with `invalid_options` and 7+ fields with
+  `invalid_record`.
+- **Locked dispatch.** While unlocked, configured records dispatch exactly as
+  before (flags are additive). While the session is locked and WM mode is
+  enabled, only records with `BINDING_OPTION_LOCKED` are eligible: press is
+  consumed by the authority, aliases are queued through the existing bounded
+  adapter dispatch, globals emit through the explicit locked-authorised
+  `trigger_global_shortcut_locked` path (registered shortcut resources only),
+  and the matching release is consumed through the existing `consumed_keys`
+  pairing. No `wl_keyboard` key event is sent to ordinary clients or the lock
+  client for those key codes; lock scene/phase/connections/focus/workspace/WM
+  state are untouched. Non-locked, `locked=false` and unbound keys keep going
+  to the lock client only. A locked native record is rejected at both adapter
+  translation and authority install.
+- **Repeat timer.** `AdapterBridge` keeps a bounded per-key repeat table
+  (`MAX_KEYS_DOWN`) of `(keycode, depressed, next_deadline)`, reusing
+  `SEAT_REPEAT_DELAY` (600 ms) and `SEAT_REPEAT_RATE` (25 Hz) and the existing
+  `next_timeout`/`process_timers` hooks. Each tick re-resolves the current
+  installed record (no command-string copies) and dispatches only if the
+  record still exists, still carries `repeating`, and is allowed in the current
+  lock state. Repeat stops on release and clears on binding generation change,
+  lock state change and input-source reset; lock deactivation retains consumed
+  press markers so a later release is still consumed rather than leaking a
+  stray key release. Global shortcut release pairing is bounded to 32 entries
+  and records whether the remembered press was locked-authorised, so a
+  locked-flagged global emits `pressed`/`released` while locked and unflagged/
+  direct triggers stay suppressed.
+- **Pinned install and tests.** Unmodified pinned Omarchy config installs
+  `records=188 native=49 aliases=88 globals=51 skipped=64` with
+  `keys_unsupported:10` (2 mouse scroll + 8 `switch:*` lid binds) and no
+  `option_unsupported`. `tests/compat_lua_adapter.rs` covers option
+  translation/encoding (truthy/false), unknown-option skip, native rejection,
+  5-field compatibility, authority install/dispatch while locked, and repeat
+  start/stop across release, lock/unlock and generation change.
+  `tests/hyprland_global_shortcuts.rs` covers locked-flagged configured global
+  shortcut emission while locked with unflagged suppression and no stray
+  post-unlock release. `tests/usability_court.rs` replaces the D177/D179 SKIP
+  with PASS: minimal config `records=5 native=1 aliases=4 skipped=1` proves
+  unlocked hold repeats then stops on release (`repeating_count` bounded), a
+  locked+repeating key repeats while locked with GTK log and lock-client key
+  events for that key unchanged, non-locked/`locked=false`/unbound keys go
+  only to the lock client, lock state/focus/connections/bindings stay
+  unchanged, and unlock restores typing (`entry=ok`) with `keys_down=0`.
+  `tests/lua_adapter_court.rs`, `tests/omarchy_court.rs` and
+  `tests/usability_court.rs` assert the 188/49/88/51 skipped=64 counts.
+- **Evidence (fresh):** `doctor-1798540494` PASS; `fmt-1798541144` PASS;
+  `clippy-1798541147` PASS; `shell-1798540897` compat_lua_adapter 24/0 PASS;
+  `shell-1798541165` hyprland_global_shortcuts 2/0 PASS;
+  `lua-adapter-court-1798540908` PASS; `usability-court-1798540919`/
+  `-1798541053` PASS 1/1 each; `lock-court-1798540989` PASS 4/0;
+  `omarchy-court-1798540929` PASS 7/0; `test-1798541061` 599/0/47;
+  `budget-1798541003` PASS; `footprint-1798541140` `budget_verdict=yes`.
+- **Budget / footprint (fresh).** Authority production **42,821/43,100 SLOC**
+  in 49 files (`src/session/mod.rs` raw 6,822/6,830); adapter Rust
+  **4,050/4,090** (deliberate measured revision 4,030→4,090, 40 headroom);
+  Lua shim 794/800; client presentation 3,271/3,300; renderer 1,936/1,980;
+  nested presenter 1,266/1,300; deployment **53,344/53,800 SLOC**; authority
+  unstripped 36,562,800/37,300,000 B; stripped 4,279,952/4,300,000 B;
+  deployment stripped 5,417,096/5,430,000 B; adapter 2,095,728/2,500,000 B
+  and 621,968/1,048,576 B; Hyprland adapter 1,848,240/1,925,000 B and
+  515,176/536,000 B; deps 64/70/125; ready RSS 5,564/6,144 KiB (budget),
+  baseline 5,376/6,144 KiB (footprint); idle CPU 0 ns / 0 ctx.
+- **Non-claims / SKIPs.** Actual audio/brightness/media/screenshot effects are
+  not verified in the bounded lab; the 8 `switch:*` lid binds remain
+  unsupported (`keys_unsupported`, no switch input source); mouse/device/
+  release/long_press/drag/click/non_consuming options remain unsupported;
+  multi-monitor, physical GPU/seat/login and live real-shell global-shortcut
+  triggering remain unverified.
+- **Reverse if:** options load on native records, locked-flagged dispatch
+  leaks key events to ordinary or lock clients, non-locked bindings fire while
+  locked, repeat continues after release/lock/generation reset, unlocked
+  behavior changes, or pinned counts/budgets drift without evidence.

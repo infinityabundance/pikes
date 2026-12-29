@@ -40,6 +40,7 @@ use protocol::{
     encode_install, parse_chord, parse_hello_response, parse_install_error, parse_install_response,
     parse_shim_output, translate, AckOutcome, AliasBook, DispatchLookup, NativeAction, RawBind,
     ShimReport, WireAction, MAX_BINDINGS, MAX_SHIM_OUTPUT_BYTES, MOD_CONTROL, MOD_SHIFT,
+    OPTION_LOCKED, OPTION_REPEATING,
 };
 #[cfg(feature = "lab-hooks")]
 use rustix::process::Signal;
@@ -221,7 +222,7 @@ fn shim_output_translates_supported_subset_and_counts_explicit_gaps() {
         "bind\tSUPER + RETURN\tTerminal\texec\tomarchy-launch-terminal\tdescription",
         "bind\tSUPER + RETURN\tTerminal2\texec\tsecond-command\tdescription",
         "bind\tSUPER + W\tClose\tunsupported\tdispatch:window.close\tdescription",
-        "bind\tSUPER + XF86AudioMute\tMute\texec\tomarchy-audio-input-mute\tdescription,repeating",
+        "bind\tSUPER + XF86AudioMute\tMute\texec\tomarchy-audio-input-mute\tdescription,mystery",
         "bind\tXF86AudioRaise\tVolume\texec\tvolume\tdescription",
         "bind\tSUPER + G\tBad action\tnative\tunknown_action\tdescription",
         "bind\tSUPER + K\tBad cmd\texec\tbad\\ncommand\tdescription",
@@ -265,6 +266,43 @@ fn shim_output_translates_supported_subset_and_counts_explicit_gaps() {
     assert_eq!(
         translate(&report, &"a".repeat(60)),
         Err("invalid_alias".to_string())
+    );
+}
+
+#[test]
+fn shim_translates_locked_and_repeating_options_and_rejects_native() {
+    let text = shim_text(&[
+        "bind\tXF86AudioRaiseVolume\tVolume up\texec\tvolume-up\tdescription,locked=1,repeating=1",
+        "bind\tSUPER + M\tMenu\tglobal\tomarchy:menu.root\tdescription,locked=1",
+        "bind\tSUPER + G\tPlain\texec\tplain-cmd\tdescription,locked=0,repeating=0",
+        "bind\tSUPER + LEFT\tFocus left\tnative\tfocus_prev\tdescription,locked=1",
+        "bind\tSUPER + R\tRepeat\texec\trepeat-cmd\tdescription,repeating",
+        "bind\tSUPER + U\tUnknown\texec\tunknown-cmd\tdescription,locked=1,mystery",
+        "bind\tXF86AudioMute\tMute\texec\tmute-cmd\tdescription,locked",
+    ]);
+    let report = parse_shim_output(&text).expect("parse option shim");
+    let translation = translate(&report, "t1").expect("translate options");
+    assert_eq!(translation.raw_binds, 7);
+    assert_eq!(translation.bindings.len(), 5);
+    assert_eq!(translation.native_count, 0);
+    assert_eq!(translation.alias_count, 4);
+    assert_eq!(translation.global_count, 1);
+    assert_eq!(translation.skipped_total, 2);
+    let reasons: std::collections::BTreeMap<_, _> =
+        translation.skipped_reasons.iter().cloned().collect();
+    assert_eq!(reasons.get("option_unsupported"), Some(&2));
+    assert_eq!(reasons.len(), 1);
+    assert_eq!(
+        translation.bindings[0].options,
+        OPTION_LOCKED | OPTION_REPEATING
+    );
+    assert_eq!(translation.bindings[1].options, OPTION_LOCKED);
+    assert_eq!(translation.bindings[2].options, 0);
+    assert_eq!(translation.bindings[3].options, OPTION_REPEATING);
+    assert_eq!(translation.bindings[4].options, OPTION_LOCKED);
+    assert_eq!(
+        encode_install(7, &translation),
+        "install 7 5\nrec 0 115 alias t1-0 locked,repeating\nrec 64 50 global omarchy:menu.root locked\nrec 64 34 alias t1-2\nrec 64 19 alias t1-3 repeating\nrec 0 113 alias t1-4 locked\nend 7\n"
     );
 }
 
@@ -697,6 +735,246 @@ fn authority_bare_media_and_print_bindings_dispatch_and_typing_stays_guarded() {
         "bare global dispatch not forwarded to adapter",
     );
     assert_eq!(status["bindings_generation"], "1");
+}
+
+#[cfg(feature = "lab-hooks")]
+#[test]
+fn authority_locked_option_validates_and_dispatches_while_locked() {
+    let sess = SessionProc::launch_wm(1000, 3000, None);
+    sess.wait_epoch_running(1, T);
+    let mut client = AdapterClient::connect(&sess);
+    client.send(HELLO_LINE);
+    assert_eq!(client.recv(), "ok hello\n");
+    for (token, record) in [
+        (1u64, "rec 64 30 native focus_next locked"),
+        (2, "rec 0 99 alias x bogus"),
+        (3, "rec 0 99 alias x locked extra"),
+        (4, "rec 64 30 native focus_next repeating"),
+    ] {
+        let expected = if token == 3 {
+            format!("err install token={token} reason=invalid_record\n")
+        } else {
+            format!("err install token={token} reason=invalid_options\n")
+        };
+        assert_eq!(install_records(&mut client, token, &[record]), expected);
+    }
+    assert_eq!(sess.status()["bindings_installed"], "0");
+    let ok = install_records(
+        &mut client,
+        5,
+        &[
+            "rec 0 115 alias c-locked locked",
+            "rec 0 99 alias c-plain",
+            "rec 0 225 global omarchy:brightness.raise locked",
+        ],
+    );
+    assert_eq!(
+        ok,
+        "ok install token=5 gen=1 records=3 native=0 aliases=2 defaults=0\n"
+    );
+    let (press, release) = shortcut(&sess, 0, 99);
+    assert!(press.contains("consumed") && release.contains("consumed"));
+    assert_eq!(client.recv(), "dispatch c-plain\n");
+    assert_eq!(sess.status()["adapter_dispatch_queued"], "1");
+
+    let mut lock =
+        LockFixtureClient::connect(&sess.lock_socket_path, true).expect("lock fixture connect");
+    lock.lock_and_commit([0x12, 0x34, 0x56, 0xFF], 320, 240, T)
+        .expect("lock and commit");
+    lock.wait_locked(T).expect("locked event");
+    let locked = sess.wait_status(
+        |s| {
+            s.get("locked") == Some(&"1".to_string())
+                && s.get("lock_phase") == Some(&"locked".to_string())
+                && s.get("keyboard_focus") == s.get("lock_surface_keys")
+        },
+        T,
+        "session locked",
+    );
+    let lock_keys = locked["lock_surface_keys"].clone();
+    let locked_press = sess.ctl("synthetic-key 115 pressed");
+    let locked_release = sess.ctl("synthetic-key 115 released");
+    assert!(
+        locked_press.contains("consumed") && locked_release.contains("consumed"),
+        "locked option binding must consume while locked: {locked_press:?} {locked_release:?}"
+    );
+    assert_eq!(client.recv(), "dispatch c-locked\n");
+    lock.pump(Duration::from_millis(40)).expect("pump locked");
+    assert!(
+        lock.key_events().is_empty(),
+        "locked binding leaked to lock client: {:?}",
+        lock.key_events()
+    );
+    // Unflagged and locked-flagged global records: unflagged key 99 routes to
+    // the lock client; global record 225 is consumed without an alias dispatch.
+    let plain_press = sess.ctl("synthetic-key 99 pressed");
+    let plain_release = sess.ctl("synthetic-key 99 released");
+    assert!(
+        !plain_press.contains("consumed") && !plain_release.contains("consumed"),
+        "unflagged binding must not consume while locked: {plain_press:?} {plain_release:?}"
+    );
+    lock.wait_key_count(2, T)
+        .expect("unflagged key routed to lock client");
+    assert_eq!(
+        lock.key_events()
+            .iter()
+            .map(|event| (event.key, event.state))
+            .collect::<Vec<_>>(),
+        vec![(99, 1), (99, 0)]
+    );
+    let global_press = sess.ctl("synthetic-key 225 pressed");
+    let global_release = sess.ctl("synthetic-key 225 released");
+    assert!(
+        global_press.contains("consumed") && global_release.contains("consumed"),
+        "locked global record must consume while locked: {global_press:?} {global_release:?}"
+    );
+    let status = sess.status();
+    assert_eq!(status["adapter_dispatch_queued"], "2");
+    assert_eq!(status["locked"], "1");
+    assert_eq!(status["keyboard_focus"], lock_keys);
+    assert_eq!(status["bindings_generation"], "1");
+    assert_eq!(status["bindings_records"], "3");
+    assert_eq!(status["wm_windows"], "0");
+    assert_eq!(status["workspace"], "1");
+    lock.unlock_and_destroy().expect("unlock");
+    sess.wait_status(
+        |s| {
+            s.get("locked") == Some(&"0".to_string())
+                && s.get("lock_phase") == Some(&"unlocked".to_string())
+        },
+        T,
+        "unlocked",
+    );
+    let (press, release) = shortcut(&sess, 0, 115);
+    assert!(press.contains("consumed") && release.contains("consumed"));
+    assert_eq!(client.recv(), "dispatch c-locked\n");
+    assert_eq!(sess.status()["adapter_dispatch_queued"], "3");
+}
+
+#[cfg(feature = "lab-hooks")]
+#[test]
+fn authority_repeating_bindings_stop_on_release_lock_and_generation() {
+    let sess = SessionProc::launch_wm(1000, 3000, None);
+    sess.wait_epoch_running(1, T);
+    let mut client = AdapterClient::connect(&sess);
+    client.send(HELLO_LINE);
+    assert_eq!(client.recv(), "ok hello\n");
+    let ok = install_records(
+        &mut client,
+        1,
+        &[
+            "rec 0 115 alias c-rep locked,repeating",
+            "rec 0 113 alias c-plain locked",
+        ],
+    );
+    assert_eq!(
+        ok,
+        "ok install token=1 gen=1 records=2 native=0 aliases=2 defaults=0\n"
+    );
+    let queued = |sess: &SessionProc| -> u64 {
+        sess.status()
+            .get("adapter_dispatch_queued")
+            .and_then(|value| value.parse::<u64>().ok())
+            .unwrap_or(0)
+    };
+    let wait_repeat = |sess: &SessionProc, target: u64, what: &str| {
+        sess.wait_status(
+            |s| {
+                s.get("adapter_dispatch_queued")
+                    .and_then(|value| value.parse::<u64>().ok())
+                    .is_some_and(|value| value >= target)
+            },
+            Duration::from_secs(3),
+            what,
+        );
+    };
+    // Unlocked repeating starts after the delay, repeats, and stops on release.
+    let base = queued(&sess);
+    let started = Instant::now();
+    assert!(sess.ctl("synthetic-key 115 pressed").contains("consumed"));
+    wait_repeat(&sess, base + 2, "unlocked repeat dispatches");
+    assert!(
+        started.elapsed() >= Duration::from_millis(500),
+        "repeat ignored delay: {:?}",
+        started.elapsed()
+    );
+    assert!(sess.ctl("synthetic-key 115 released").contains("consumed"));
+    let stopped = queued(&sess);
+    assert!(stopped >= base + 2 && stopped <= base + 60);
+    thread::sleep(Duration::from_millis(160));
+    assert_eq!(queued(&sess), stopped, "repeat did not stop on release");
+
+    // Locked repeating starts while locked; unlocking while held stops repeat
+    // and the later release stays consumed (no stray trigger or key leak).
+    let mut lock =
+        LockFixtureClient::connect(&sess.lock_socket_path, true).expect("lock fixture connect");
+    lock.lock_and_commit([0x12, 0x34, 0x56, 0xFF], 320, 240, T)
+        .expect("lock and commit");
+    lock.wait_locked(T).expect("locked event");
+    sess.wait_status(
+        |s| s.get("lock_phase").is_some_and(|v| v == "locked"),
+        T,
+        "session locked",
+    );
+    let locked_base = queued(&sess);
+    assert!(sess.ctl("synthetic-key 115 pressed").contains("consumed"));
+    wait_repeat(&sess, locked_base + 2, "locked repeat dispatches");
+    lock.unlock_and_destroy().expect("unlock while held");
+    sess.wait_status(
+        |s| s.get("lock_phase").is_some_and(|v| v == "unlocked"),
+        T,
+        "unlocked while held",
+    );
+    thread::sleep(Duration::from_millis(80));
+    let after_unlock = queued(&sess);
+    thread::sleep(Duration::from_millis(160));
+    assert_eq!(
+        queued(&sess),
+        after_unlock,
+        "repeat continued across unlock"
+    );
+    let held_release = sess.ctl("synthetic-key 115 released");
+    assert!(
+        held_release.contains("consumed"),
+        "locked-key release after unlock leaked: {held_release:?}"
+    );
+
+    // Plain locked-flagged alias still dispatches once when unlocked.
+    let plain_base = queued(&sess);
+    let (press, release) = shortcut(&sess, 0, 113);
+    assert!(press.contains("consumed") && release.contains("consumed"));
+    assert_eq!(queued(&sess), plain_base + 1);
+
+    // Binding generation replacement clears repeat and consumed state; the new
+    // table re-resolves the chord on its own dispatch.
+    let gen_base = queued(&sess);
+    assert!(sess.ctl("synthetic-key 115 pressed").contains("consumed"));
+    wait_repeat(&sess, gen_base + 2, "repeat before generation change");
+    let mut client2 = AdapterClient::connect(&sess);
+    client2.send(HELLO_LINE);
+    assert_eq!(client2.recv(), "ok hello\n");
+    let ok2 = install_records(&mut client2, 2, &["rec 0 115 alias c-new locked,repeating"]);
+    assert_eq!(
+        ok2,
+        "ok install token=2 gen=2 records=1 native=0 aliases=1 defaults=0\n"
+    );
+    thread::sleep(Duration::from_millis(80));
+    let after_gen = queued(&sess);
+    thread::sleep(Duration::from_millis(160));
+    assert_eq!(
+        queued(&sess),
+        after_gen,
+        "repeat continued across binding generation change"
+    );
+    let generation_release = sess.ctl("synthetic-key 115 released");
+    assert!(generation_release.starts_with("ok"));
+    let new_base = queued(&sess);
+    assert!(sess.ctl("synthetic-key 115 pressed").contains("consumed"));
+    wait_repeat(&sess, new_base + 2, "new table repeat dispatches");
+    assert!(sess.ctl("synthetic-key 115 released").contains("consumed"));
+    let final_stop = queued(&sess);
+    thread::sleep(Duration::from_millis(160));
+    assert_eq!(queued(&sess), final_stop);
 }
 
 #[cfg(feature = "lab-hooks")]

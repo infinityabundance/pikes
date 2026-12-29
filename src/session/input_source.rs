@@ -461,6 +461,7 @@ impl SessionState {
         {
             let _ = self.synthetic_modifiers(0, 0, 0, 0);
         }
+        self.clear_binding_input_state();
     }
 
     fn drop_input_source(&mut self, reason: &str) {

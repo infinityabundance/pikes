@@ -12799,9 +12799,79 @@ no host devices, no Python). Artifacts are fresh under `lab/artifacts/`.
   1,848,240/1,925,000 B and 515,176/536,000 B; deps 64/70/125; ready RSS
   5,492/6,144 KiB (budget), baseline 5,420/6,144 KiB (footprint); idle CPU
   0 ns / 0 ctx. No ceiling revision.
-- **Remaining unverified / SKIP.** Pinned media defaults carrying
+- **Remaining unverified / SKIP.** (D180 supersedes the locked/repeating
+  option SKIP below: pinned media options now install and the usability court
+  proves locked/repeating dispatch; 8 `switch:*` binds remain
+  `keys_unsupported:10`.) Pinned media defaults carrying
   `locked`/`repeating` options remain skipped (`omarchy_locked_repeating_options
   result=SKIP reason=...`); actual audio/brightness/screenshot system effects
   remain SKIP (no audio/DBus/backlight/UPower/hyprsunset/omasnap/slurp; grim
   only optional compat layer); mouse/switch binds remain unsupported; no
   physical GPU/seat/login test.
+
+### D180 evidence — configured `locked`/`repeating` binding options
+
+- **Fresh D180 validation (bounded lab, `./lab/run` only):**
+  `doctor-1798540494` PASS (uid 1000; memory.max=4 GiB, memory.swap.max=0,
+  cpu.max=200000 100000, pids.max=256, no host display/devices/network);
+  `fmt-1798541144` PASS; `clippy-1798541147` PASS; focused
+  `shell-1798540897` compat_lua_adapter 24/0 PASS and `shell-1798541165`
+  hyprland_global_shortcuts 2/0 PASS;
+  `lua-adapter-court-1798540908` PASS (`records=188 native=49 aliases=88
+  globals=51 skipped=64`, `keys_unsupported:10`, adapter log
+  `event install_ok reload=0 gen=1 records=188 native=49 aliases=88
+  skipped=64 duplicate_shadows=0 globals=51`, no `option_unsupported`);
+  `usability-court-1798540919` and `-1798541053` PASS 1/1 each (deterministic);
+  `lock-court-1798540989` PASS 4/0; `omarchy-court-1798540929` PASS 7/0;
+  `test-1798541061` **599 passed / 0 failed / 47 ignored** (77 s, peak
+  2,418,122,752 B, swap.max=0, oom_kill=0); `budget-1798541003` **PASS**
+  (`budget_verdict=PASS`, 48 s, peak 962,265,088 B, swap.max=0, oom_kill=0,
+  perf_court 25/25 trials PASS); `footprint-1798541140`
+  `budget_verdict=yes`.
+- **Pinned install evidence.** Unmodified pinned Omarchy config now installs
+  `188 records = 49 native + 88 aliases + 51 globals`, `skipped=64`;
+  `keys_unsupported` 2→10 (the 8 `switch:*` lid binds now reach chord
+  validation after options are accepted) and `option_unsupported` 38→absent.
+  The 30 newly accepted media/brightness/touchpad exec/global binds keep
+  their locked/repeating options and the 14 repeating binds carry
+  `locked,repeating` on the wire.
+- **Behavior/security evidence (usability court artifact lines).** Minimal
+  config installed `records=5 native=1 aliases=4 skipped=1` (locked native
+  `SUPER+RIGHT` skipped as `option_unsupported:1`); unlocked proof lines
+  `USABILITY_BRIGHTNESS_UP`, `USABILITY_SCREENSHOT`, `USABILITY_MIC_UNLOCKED`
+  (the `{ locked = false }` bind) dispatched once; holding
+  `XF86AudioRaiseVolume` repeated `USABILITY_VOLUME_UP` to a stable
+  `repeating_count=4` after the ≥500 ms delay and stopped on release. With a
+  real GTK app focused and locked: the same locked+repeating key was consumed
+  and incremented proof `4->7` while lock-client key events for it stayed 0
+  and the GTK log stayed byte-identical; non-locked `XF86MonBrightnessUp`,
+  `locked=false` `XF86AudioMicMute` and unbound `KEY_Z` produced exact lock
+  client events `(225,1/0),(248,1/0),(44,1/0)` and zero proof increments;
+  locked phase, lock focus, accepted connections, workspace and binding
+  generation/records stayed unchanged; unlock restored focus, non-locked
+  dispatch, and GTK typing reached `entry=ok` with `keys_down=0` and no leaked
+  key events. Focused authority tests additionally prove 6-field wire decode,
+  5-field compatibility, `invalid_options` rejection of native/unknown
+  option records, locked-only matching while locked, repeat stops on release,
+  unlock-while-held and binding generation replacement, and
+  `hyprland_global_shortcuts` proves a locked-flagged configured global
+  shortcut emits pressed/released while locked while the unflagged one remains
+  suppressed with no stray post-unlock release.
+- **Budget / footprint (fresh).** Authority production **42,821/43,100 SLOC**
+  in 49 files (`src/session/mod.rs` raw 6,822/6,830); adapter Rust
+  **4,050/4,090** (deliberate measured revision 4,030→4,090; protocol.rs
+  964); Lua shim 794/800; client presentation 3,271/3,300; renderer
+  1,936/1,980; nested presenter 1,266/1,300; deployment **53,344/53,800
+  SLOC**; authority unstripped 36,562,800/37,300,000 B; stripped
+  4,279,952/4,300,000 B (20,048 B headroom); deployment stripped
+  5,417,096/5,430,000 B (12,904 B headroom); adapter 2,095,728/2,500,000 B
+  and 621,968/1,048,576 B; Hyprland adapter 1,848,240/1,925,000 B and
+  515,176/536,000 B; deps 64/70/125; ready RSS 5,564/6,144 KiB (budget),
+  baseline 5,376/6,144 KiB (footprint); idle CPU 0 ns / 0 ctx.
+- **Remaining unverified / SKIP.** Actual audio/brightness/media/screenshot
+  effects remain SKIP (no audio server/session bus/backlight/UPower/
+  hyprsunset/omasnap/slurp; grim only optional compat layer); the 8 `switch:*`
+  lid binds remain `keys_unsupported` (no switch input source);
+  mouse/device/release/long_press/drag/click/non_consuming options remain
+  unsupported; multi-monitor, physical GPU/seat/login and live real-shell
+  global-shortcut triggering remain unverified.

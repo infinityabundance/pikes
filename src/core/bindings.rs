@@ -34,6 +34,10 @@ pub const MAX_ALIAS_BYTES: usize = 64;
 /// Bounded global-shortcut target (`app_id:name`) length and part limits.
 pub const MAX_GLOBAL_TARGET_BYTES: usize = MAX_GLOBAL_TARGET_PART_BYTES * 2 + 1;
 pub const MAX_GLOBAL_TARGET_PART_BYTES: usize = 128;
+/// Bounded binding option bits. Only alias/global actions may carry them.
+pub const BINDING_OPTION_LOCKED: u8 = 1;
+pub const BINDING_OPTION_REPEATING: u8 = 2;
+pub const BINDING_OPTIONS_MASK: u8 = BINDING_OPTION_LOCKED | BINDING_OPTION_REPEATING;
 
 /// Closed native action plus adapter alias and global-shortcut actions.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -49,6 +53,7 @@ pub struct BindingRecord {
     pub keycode: u32,
     pub modifiers: u32,
     pub action: BindingAction,
+    pub options: u8,
 }
 
 /// Validation/installation failure reasons (bounded labels for IPC/status).
@@ -62,6 +67,7 @@ pub enum BindError {
     InvalidAlias,
     InvalidGlobal,
     InvalidWorkspace,
+    InvalidOptions,
 }
 
 impl BindError {
@@ -75,6 +81,7 @@ impl BindError {
             Self::InvalidAlias => "invalid_alias",
             Self::InvalidGlobal => "invalid_global",
             Self::InvalidWorkspace => "invalid_workspace",
+            Self::InvalidOptions => "invalid_options",
         }
     }
 }
@@ -386,6 +393,11 @@ impl BindingTable {
         let mut keys = Vec::with_capacity(records.len());
         for record in records {
             validate_chord(record.keycode, record.modifiers)?;
+            if record.options & !BINDING_OPTIONS_MASK != 0
+                || (record.options != 0 && matches!(record.action, BindingAction::Native(_)))
+            {
+                return Err(BindError::InvalidOptions);
+            }
             keys.push(packed_key(record.keycode, record.modifiers));
             match &record.action {
                 BindingAction::Native(command) => validate_native_command(*command)?,
@@ -402,7 +414,7 @@ impl BindingTable {
 
     /// Match an exact configured chord; extra modifier bits outside the
     /// supported mask (e.g. CapsLock/NumLock) are ignored.
-    pub fn match_action(&self, keycode: u32, depressed: u32) -> Option<BindingAction> {
+    pub fn match_record(&self, keycode: u32, depressed: u32) -> Option<&BindingRecord> {
         if !self.installed || !supported_keycode(keycode) {
             return None;
         }
@@ -410,7 +422,12 @@ impl BindingTable {
         self.records
             .binary_search_by_key(&key, |record| packed_key(record.keycode, record.modifiers))
             .ok()
-            .map(|index| self.records[index].action.clone())
+            .map(|index| &self.records[index])
+    }
+
+    pub fn match_action(&self, keycode: u32, depressed: u32) -> Option<BindingAction> {
+        self.match_record(keycode, depressed)
+            .map(|record| record.action.clone())
     }
 
     pub fn is_installed(&self) -> bool {
@@ -459,6 +476,7 @@ mod tests {
             keycode,
             modifiers,
             action: BindingAction::Native(command),
+            options: 0,
         }
     }
 
@@ -476,6 +494,7 @@ mod tests {
                     keycode: 57,
                     modifiers: MOD_SUPER,
                     action: BindingAction::DispatchAlias("c0".to_string()),
+                    options: 0,
                 },
             ])
             .expect("valid install");
@@ -577,6 +596,7 @@ mod tests {
                     keycode: 28,
                     modifiers: MOD_SUPER,
                     action: BindingAction::DispatchAlias(alias.to_string()),
+                    options: 0,
                 }]),
                 Err(BindError::InvalidAlias)
             );
@@ -599,6 +619,7 @@ mod tests {
                     keycode: 116,
                     modifiers: 0,
                     action: BindingAction::DispatchAlias("c0".to_string()),
+                    options: 0,
                 },
             ])
             .expect("bare non-typing install");
@@ -787,11 +808,13 @@ mod tests {
                     keycode: 50,
                     modifiers: MOD_SUPER,
                     action: BindingAction::GlobalShortcut("omarchy:menu.root".to_string()),
+                    options: 0,
                 },
                 BindingRecord {
                     keycode: 51,
                     modifiers: MOD_SUPER,
                     action: BindingAction::DispatchAlias("c0".to_string()),
+                    options: 0,
                 },
                 native(52, MOD_SUPER, WmCommand::FocusNext),
             ])
@@ -871,6 +894,7 @@ mod tests {
                     keycode,
                     modifiers,
                     action,
+                    options: 0,
                 });
             }
         }
@@ -892,11 +916,13 @@ mod tests {
                 keycode: 193,
                 modifiers: MOD_SUPER,
                 action: BindingAction::Native(WmCommand::FocusPrev),
+                options: 0,
             },
             BindingRecord {
                 keycode: 1023,
                 modifiers: MOD_ALLOWED_MASK,
                 action: BindingAction::Native(WmCommand::FocusNext),
+                options: 0,
             },
         ];
         high.install(high_records).expect("high keycode install");
@@ -915,8 +941,77 @@ mod tests {
                 keycode: (i % 127) as u32 + 1,
                 modifiers: (i / 127) as u32 + MOD_SHIFT,
                 action: BindingAction::Native(WmCommand::FocusNext),
+                options: 0,
             })
             .collect();
         assert_eq!(table.install(over), Err(BindError::TooManyBindings));
+    }
+
+    #[test]
+    fn locked_and_repeating_options_are_bounded_to_alias_and_global() {
+        let mut table = BindingTable::new();
+        let summary = table
+            .install(vec![
+                BindingRecord {
+                    keycode: 115,
+                    modifiers: 0,
+                    action: BindingAction::DispatchAlias("c-rep".to_string()),
+                    options: BINDING_OPTION_LOCKED | BINDING_OPTION_REPEATING,
+                },
+                BindingRecord {
+                    keycode: 50,
+                    modifiers: MOD_SUPER,
+                    action: BindingAction::GlobalShortcut("omarchy:menu.root".to_string()),
+                    options: BINDING_OPTION_LOCKED,
+                },
+            ])
+            .expect("optioned alias/global install");
+        assert_eq!(summary.records, 2);
+        assert_eq!(summary.aliases, 1);
+        assert_eq!(summary.globals, 1);
+        let record = table.match_record(115, 0).expect("optioned match");
+        assert_eq!(
+            record.options,
+            BINDING_OPTION_LOCKED | BINDING_OPTION_REPEATING
+        );
+        assert_eq!(
+            table
+                .match_record(50, MOD_SUPER)
+                .map(|record| record.options),
+            Some(BINDING_OPTION_LOCKED)
+        );
+        assert_eq!(
+            table
+                .match_action(115, 0)
+                .map(|action| matches!(action, BindingAction::DispatchAlias(_))),
+            Some(true)
+        );
+        for bad in [
+            native_with_options(115, 0, WmCommand::FocusNext, BINDING_OPTION_LOCKED),
+            native_with_options(115, 0, WmCommand::FocusNext, BINDING_OPTION_REPEATING),
+            BindingRecord {
+                keycode: 115,
+                modifiers: 0,
+                action: BindingAction::DispatchAlias("c-bad".to_string()),
+                options: 1 << 7,
+            },
+        ] {
+            assert_eq!(table.install(vec![bad]), Err(BindError::InvalidOptions));
+        }
+        assert_eq!(table.records().len(), 2);
+    }
+
+    fn native_with_options(
+        keycode: u32,
+        modifiers: u32,
+        command: WmCommand,
+        options: u8,
+    ) -> BindingRecord {
+        BindingRecord {
+            keycode,
+            modifiers,
+            action: BindingAction::Native(command),
+            options,
+        }
     }
 }

@@ -3550,6 +3550,7 @@ impl SessionState {
         self.input.clear_serial_grants();
         let delta = self.input.set_lock_active(active);
         self.apply_input_delta(delta);
+        self.adapter.clear_repeat();
         if active {
             self.clear_active_focus_grab();
             self.clear_global_shortcut_releases();
@@ -5244,6 +5245,9 @@ impl SessionState {
         if self.adapter.has_pending_lines() {
             consider(now);
         }
+        if let Some(deadline) = self.binding_repeat_next_deadline() {
+            consider(deadline);
+        }
         best.map(|b| b.saturating_duration_since(now))
     }
 
@@ -5279,6 +5283,7 @@ impl SessionState {
         self.reap_expired_control(now);
         self.capture_expire(now);
         self.expire_input_source_handshake(now);
+        self.process_binding_repeat(now);
         if let Some((epoch, deadline)) = self.worker.pending_spawn {
             if now >= deadline {
                 self.worker.pending_spawn = None;

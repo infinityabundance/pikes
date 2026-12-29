@@ -110,6 +110,7 @@ const KEY_DOWN: u32 = 108;
 const KEY_DELETE: u32 = 111;
 const KEY_VOLUMEUP: u32 = 115;
 const KEY_BRIGHTNESSUP: u32 = 225;
+const KEY_MICMUTE: u32 = 248;
 
 const LOCK_COL: [u8; 4] = [0x12, 0x34, 0x56, 0xFF];
 const KEY_KPMULTIPLY: u32 = 55;
@@ -1224,6 +1225,25 @@ fn proof_line_count(proof: &Path, expected: &str) -> usize {
         .count()
 }
 
+fn wait_proof_stable(proof: &Path, expected: &str, max_wait: Duration) -> usize {
+    let deadline = Instant::now() + max_wait;
+    let mut last = proof_line_count(proof, expected);
+    let mut stable_since = Instant::now();
+    loop {
+        thread::sleep(Duration::from_millis(20));
+        let count = proof_line_count(proof, expected);
+        if count != last {
+            last = count;
+            stable_since = Instant::now();
+        } else if stable_since.elapsed() >= Duration::from_millis(150) {
+            return last;
+        }
+        if Instant::now() >= deadline {
+            return last;
+        }
+    }
+}
+
 fn tool_probe() -> String {
     let output = Command::new("sh")
         .arg("-c")
@@ -1858,63 +1878,66 @@ fn everyday_real_application_usability_court_summary() {
             s.get("adapter_connected").map(String::as_str) == Some("1")
                 && s.get("bindings_installed").map(String::as_str) == Some("1")
                 && status_u64(s, "bindings_generation") == 1
-                && status_u64(s, "bindings_records") == 158
+                && status_u64(s, "bindings_records") == 188
                 && status_u64(s, "bindings_native") == 49
-                && status_u64(s, "bindings_aliases") == 69
-                && status_u64(s, "bindings_globals") == 40
+                && status_u64(s, "bindings_aliases") == 88
+                && status_u64(s, "bindings_globals") == 51
                 && s.get("bindings_rejected").map(String::as_str) == Some("0")
         },
         "pinned Omarchy config installed by real pikes-compat-lua",
     );
     wait_adapter_log(
         &mut adapter,
-        "event install_ok reload=0 gen=1 records=158 native=49 aliases=69 skipped=94 duplicate_shadows=0 globals=40",
+        "event install_ok reload=0 gen=1 records=188 native=49 aliases=88 skipped=64 duplicate_shadows=0 globals=51",
         "pinned Omarchy install summary",
     );
     assert_eq!(initial["adapter_installs_ok"], "1");
     assert_eq!(initial["adapter_installs_rejected"], "0");
     lines.push(
-        "scenario=omarchy_pinned_install result=PASS adapter=pikes-compat-lua+lua-5.5.1 records=158 native=49 aliases=69 globals=40 skipped=94 rejected=0".to_string(),
+        "scenario=omarchy_pinned_install result=PASS adapter=pikes-compat-lua+lua-5.5.1 records=188 native=49 aliases=88 globals=51 skipped=64 rejected=0".to_string(),
     );
 
     let mut broker_b = InputBroker::connect(&sess_b);
     broker_b.hello("usability-lua-broker");
     wait_source_connected(&sess_b);
 
-    // Bare non-typing pinned tokens (media/brightness/PRINT) install and
-    // dispatch to safe proof commands without modifiers; a locked option still
-    // follows the existing description-only option policy and is skipped.
+    // Bare non-typing pinned tokens (media/brightness/PRINT) install with
+    // configured locked/repeating options; a locked native record is skipped.
     let proof_config = format!(
-        "hl.bind(\"XF86AudioRaiseVolume\", hl.dsp.exec_cmd(\"echo USABILITY_VOLUME_UP >> {proof}\"))\n\
+        "hl.bind(\"XF86AudioRaiseVolume\", hl.dsp.exec_cmd(\"echo USABILITY_VOLUME_UP >> {proof}\"), {{ locked = true, repeating = true }})\n\
          hl.bind(\"XF86MonBrightnessUp\", hl.dsp.exec_cmd(\"echo USABILITY_BRIGHTNESS_UP >> {proof}\"))\n\
          hl.bind(\"PRINT\", hl.dsp.exec_cmd(\"echo USABILITY_SCREENSHOT >> {proof}\"))\n\
-         hl.bind(\"XF86AudioMicMute\", hl.dsp.exec_cmd(\"echo UNEXPECTED_MUTE >> {proof}\"), {{ locked = true }})\n\
-         hl.bind(\"SUPER + LEFT\", hl.dsp.focus({{ direction = \"l\" }}))\n",
+         hl.bind(\"XF86AudioMicMute\", hl.dsp.exec_cmd(\"echo USABILITY_MIC_UNLOCKED >> {proof}\"), {{ locked = false }})\n\
+         hl.bind(\"SUPER + LEFT\", hl.dsp.focus({{ direction = \"l\" }}))\n\
+         hl.bind(\"SUPER + RIGHT\", hl.dsp.focus({{ direction = \"r\" }}), {{ locked = true }})\n",
         proof = sh_quote(&fx.proof)
     );
-    fs::write(&fx.config, proof_config).expect("write bare shortcut proof config");
+    fs::write(&fx.config, proof_config).expect("write locked/repeating proof config");
     adapter.send_line("reload");
     wait_adapter_log(
         &mut adapter,
-        "event install_ok reload=1 gen=2 records=4 native=1 aliases=3 skipped=1 duplicate_shadows=0 globals=0",
-        "bare media/PRINT proof install",
+        "event install_ok reload=1 gen=2 records=5 native=1 aliases=4 skipped=1 duplicate_shadows=0 globals=0",
+        "locked/repeating proof install",
+    );
+    wait_adapter_log(
+        &mut adapter,
+        "event install_skipped total=1 reasons=option_unsupported:1",
+        "locked native record skipped",
     );
     let proof_installed = wait_adapter_status(
         &sess_b,
         &mut adapter,
         |s| {
             status_u64(s, "bindings_generation") == 2
-                && status_u64(s, "bindings_records") == 4
+                && status_u64(s, "bindings_records") == 5
                 && status_u64(s, "bindings_native") == 1
-                && status_u64(s, "bindings_aliases") == 3
-                && status_u64(s, "bindings_rejected") == 0
+                && status_u64(s, "bindings_aliases") == 4
+                && s.get("bindings_rejected").map(String::as_str) == Some("0")
         },
-        "bare proof bindings install status",
+        "proof bindings install status",
     );
     assert_eq!(proof_installed["bindings_globals"], "0");
     let queued_before = status_u64(&proof_installed, "adapter_dispatch_queued");
-    broker_b.tap(KEY_VOLUMEUP);
-    wait_proof_line(&fx.proof, "USABILITY_VOLUME_UP", 1, "volume key dispatch");
     broker_b.tap(KEY_BRIGHTNESSUP);
     wait_proof_line(
         &fx.proof,
@@ -1924,31 +1947,43 @@ fn everyday_real_application_usability_court_summary() {
     );
     broker_b.tap(KEY_PRINT);
     wait_proof_line(&fx.proof, "USABILITY_SCREENSHOT", 1, "PRINT key dispatch");
-    let dispatched = wait_adapter_status(
-        &sess_b,
-        &mut adapter,
-        |s| status_u64(s, "adapter_dispatch_queued") >= queued_before + 3,
-        "three adapter dispatches queued",
+    broker_b.tap(KEY_MICMUTE);
+    wait_proof_line(
+        &fx.proof,
+        "USABILITY_MIC_UNLOCKED",
+        1,
+        "locked=false key dispatch unlocked",
     );
-    let proof_text = fs::read_to_string(&fx.proof).unwrap_or_default();
-    assert_eq!(
-        proof_text.lines().collect::<Vec<_>>(),
-        vec![
-            "USABILITY_VOLUME_UP",
-            "USABILITY_BRIGHTNESS_UP",
-            "USABILITY_SCREENSHOT",
-        ],
-        "shortcut proof lines exact"
+    let hold_started = Instant::now();
+    broker_b.key(KEY_VOLUMEUP, true);
+    wait_proof_line(
+        &fx.proof,
+        "USABILITY_VOLUME_UP",
+        4,
+        "unlocked repeating volume hold",
     );
+    assert!(
+        hold_started.elapsed() >= Duration::from_millis(500),
+        "repeating dispatch ignored repeat delay: {:?}",
+        hold_started.elapsed()
+    );
+    broker_b.key(KEY_VOLUMEUP, false);
+    let volume_stopped = wait_proof_stable(&fx.proof, "USABILITY_VOLUME_UP", STEP);
+    assert!(
+        (4..=60).contains(&volume_stopped),
+        "unbounded repeating proof count {volume_stopped}"
+    );
+    thread::sleep(Duration::from_millis(160));
     assert_eq!(
-        proof_line_count(&fx.proof, "UNEXPECTED_MUTE"),
-        0,
-        "locked option binding dispatched despite option policy"
+        proof_line_count(&fx.proof, "USABILITY_VOLUME_UP"),
+        volume_stopped,
+        "repeating binding did not stop on release"
     );
     for needle in [
         "command=echo USABILITY_VOLUME_UP",
         "command=echo USABILITY_BRIGHTNESS_UP",
         "command=echo USABILITY_SCREENSHOT",
+        "command=echo USABILITY_MIC_UNLOCKED",
     ] {
         assert!(
             adapter.log_text().lines().any(|line| line.contains(needle)),
@@ -1957,12 +1992,181 @@ fn everyday_real_application_usability_court_summary() {
         );
     }
     lines.push(format!(
-        "scenario=omarchy_plain_singlekey_chords result=PASS adapter=pikes-compat-lua chords=[XF86AudioRaiseVolume,XF86MonBrightnessUp,PRINT] records=4 native=1 aliases=3 skipped=1 adapter_dispatch_queued={}->{} proof=[USABILITY_VOLUME_UP,USABILITY_BRIGHTNESS_UP,USABILITY_SCREENSHOT]",
-        queued_before, dispatched["adapter_dispatch_queued"]
+        "scenario=omarchy_plain_singlekey_chords result=PASS adapter=pikes-compat-lua chords=[XF86AudioRaiseVolume,XF86MonBrightnessUp,PRINT,XF86AudioMicMute] records=5 native=1 aliases=4 skipped=1 adapter_dispatch_queued={}->{} proof=[USABILITY_VOLUME_UP,USABILITY_BRIGHTNESS_UP,USABILITY_SCREENSHOT,USABILITY_MIC_UNLOCKED] repeating_count={volume_stopped}",
+        queued_before,
+        status_u64(&sess_b.status(), "adapter_dispatch_queued")
     ));
-    lines.push(
-        "scenario=omarchy_locked_repeating_options result=SKIP reason=pinned media defaults carry locked/repeating options and the configured-binding option policy still accepts only description; bare non-typing chords dispatch via safe proof commands separately".to_string(),
+
+    // --- Locked/repeating options with a real GTK app focused ---
+    let fixture_dir_b = sess_b.runtime_dir.join("fixtures");
+    let gtk_bin_b = compile_fixture(
+        &fixture_dir_b,
+        "gtk_app.c",
+        GTK_APP_SRC,
+        "pikes-gtk-fixture",
+        "gcc",
+        Some("gtk+-3.0"),
+        &[],
     );
+    let mut gtk_b = spawn_app(&sess_b, &gtk_bin_b, "gtk", AppKind::Gtk);
+    wait_log_line(&mut gtk_b, "ready", APP_T);
+    let gtk_entry_b = wait_window(&sess_b, GTK_APP_ID, APP_T);
+    let gtk_key_b = str_field(&gtk_entry_b, "key").to_string();
+    click_entry(&mut broker_b, &sess_b, GTK_APP_ID);
+    wait_quiet(&sess_b, "GTK focused before lock");
+    wait_focus(&sess_b, &gtk_key_b, "GTK focus before lock");
+    let gtk_log_before_lock = gtk_b.log_text();
+    let bright_before = proof_line_count(&fx.proof, "USABILITY_BRIGHTNESS_UP");
+    let mic_before = proof_line_count(&fx.proof, "USABILITY_MIC_UNLOCKED");
+    let volume_before_lock = proof_line_count(&fx.proof, "USABILITY_VOLUME_UP");
+    let mut lock_b =
+        LockFixtureClient::connect(&sess_b.lock_socket_path, true).expect("lock fixture client b");
+    lock_b
+        .lock_and_commit(LOCK_COL, 320, 240, T)
+        .expect("lock and commit b");
+    lock_b.wait_locked(T).expect("locked event b");
+    let locked_b = sess_b.wait_status(
+        |s| {
+            s.get("lock_phase").is_some_and(|v| v == "locked")
+                && s.get("locked").is_some_and(|v| v == "1")
+                && s.get("keyboard_focus") == s.get("lock_surface_keys")
+        },
+        T,
+        "locked evidence b",
+    );
+    let lock_keys_label_b = locked_b["lock_surface_keys"].clone();
+    assert_ne!(locked_b["keyboard_focus"], gtk_key_b);
+    let conns_locked_b = locked_b["active_connection_ids"].clone();
+    let queued_locked_start = status_u64(&locked_b, "adapter_dispatch_queued");
+    // Locked+repeating binding fires and repeats while locked; it is consumed
+    // by the authority and emits no key event to the lock client or GTK.
+    broker_b.key(KEY_VOLUMEUP, true);
+    wait_proof_line(
+        &fx.proof,
+        "USABILITY_VOLUME_UP",
+        volume_before_lock + 1,
+        "locked volume dispatch",
+    );
+    wait_proof_line(
+        &fx.proof,
+        "USABILITY_VOLUME_UP",
+        volume_before_lock + 3,
+        "locked repeating volume",
+    );
+    broker_b.key(KEY_VOLUMEUP, false);
+    let locked_volume = wait_proof_stable(&fx.proof, "USABILITY_VOLUME_UP", STEP);
+    assert!(
+        locked_volume >= volume_before_lock + 3 && locked_volume <= volume_before_lock + 60,
+        "locked repeating count {locked_volume} from {volume_before_lock}"
+    );
+    thread::sleep(Duration::from_millis(160));
+    assert_eq!(
+        proof_line_count(&fx.proof, "USABILITY_VOLUME_UP"),
+        locked_volume,
+        "locked repeating binding did not stop on release"
+    );
+    lock_b
+        .pump(Duration::from_millis(40))
+        .expect("pump lock keys b");
+    assert!(
+        lock_b.key_events().is_empty(),
+        "locked binding leaked key events to lock client: {:?}",
+        lock_b.key_events()
+    );
+    assert_eq!(
+        gtk_b.log_text(),
+        gtk_log_before_lock,
+        "GTK log changed during locked binding"
+    );
+    // Non-locked bound, locked=false bound and unbound keys go only to the
+    // lock client and trigger no configured binding.
+    broker_b.tap(KEY_BRIGHTNESSUP);
+    broker_b.tap(KEY_MICMUTE);
+    broker_b.tap(KEY_Z);
+    lock_b
+        .wait_key_count(6, T)
+        .expect("lock client key proof b");
+    assert_eq!(
+        lock_b
+            .key_events()
+            .iter()
+            .map(|event| (event.key, event.state))
+            .collect::<Vec<_>>(),
+        vec![
+            (KEY_BRIGHTNESSUP, 1),
+            (KEY_BRIGHTNESSUP, 0),
+            (KEY_MICMUTE, 1),
+            (KEY_MICMUTE, 0),
+            (KEY_Z, 1),
+            (KEY_Z, 0),
+        ]
+    );
+    thread::sleep(Duration::from_millis(60));
+    assert_eq!(
+        proof_line_count(&fx.proof, "USABILITY_BRIGHTNESS_UP"),
+        bright_before,
+        "non-locked binding dispatched while locked"
+    );
+    assert_eq!(
+        proof_line_count(&fx.proof, "USABILITY_MIC_UNLOCKED"),
+        mic_before,
+        "locked=false binding dispatched while locked"
+    );
+    assert_eq!(
+        gtk_b.log_text(),
+        gtk_log_before_lock,
+        "GTK log changed during lock"
+    );
+    let locked_after = sess_b.status();
+    assert_eq!(locked_after["lock_phase"], "locked");
+    assert_eq!(locked_after["locked"], "1");
+    assert_eq!(locked_after["keyboard_focus"], lock_keys_label_b);
+    assert_eq!(locked_after["active_connection_ids"], conns_locked_b);
+    assert_eq!(locked_after["bindings_generation"], "2");
+    assert_eq!(locked_after["bindings_records"], "5");
+    assert_eq!(locked_after["wm_windows"], "1");
+    assert_eq!(locked_after["workspace"], "1");
+    assert!(
+        status_u64(&locked_after, "adapter_dispatch_queued") >= queued_locked_start + 3,
+        "locked alias dispatches missing"
+    );
+    lock_b.unlock_and_destroy().expect("unlock b");
+    sess_b.wait_status(
+        |s| s.get("lock_phase").is_some_and(|v| v == "unlocked"),
+        T,
+        "unlocked phase b",
+    );
+    wait_focus(&sess_b, &gtk_key_b, "GTK focus restored after unlock b");
+    wait_quiet(&sess_b, "post-unlock quiet b");
+    thread::sleep(Duration::from_millis(60));
+    assert_eq!(
+        gtk_b.log_text(),
+        gtk_log_before_lock,
+        "GTK log changed across lock/unlock"
+    );
+    assert_eq!(sess_b.status()["keys_down"], "0");
+    broker_b.tap(KEY_BRIGHTNESSUP);
+    wait_proof_line(
+        &fx.proof,
+        "USABILITY_BRIGHTNESS_UP",
+        bright_before + 1,
+        "non-locked binding resumes after unlock",
+    );
+    broker_b.tap(KEY_O);
+    broker_b.tap(KEY_K);
+    wait_last_prefix(
+        &mut gtk_b,
+        "entry=",
+        "entry=ok",
+        LOG_T,
+        "GTK typing resumes after unlock b",
+    );
+    assert_eq!(sess_b.status()["keys_down"], "0");
+    gtk_b.assert_alive("locked/repeating option test");
+    lines.push(format!(
+        "scenario=omarchy_locked_repeating_options result=PASS adapter=pikes-compat-lua locked_repeating_key=consumed_and_repeated locked_proof={}->{} non_locked_key=lock_client_only locked_false_key=lock_client_only unbound_key=lock_client_only lock_key_events_for_locked_key=0 gtk_log_unchanged=true lock_phase_retained=true unlock_resumed_entry=ok no_key_leak=true",
+        volume_before_lock, locked_volume
+    ));
 
     let tools = tool_probe();
     lines.push(format!(
@@ -1981,6 +2185,7 @@ fn everyday_real_application_usability_court_summary() {
             .to_string(),
     );
 
+    gtk_b.terminate();
     sess_b.quit();
     drop(adapter);
 

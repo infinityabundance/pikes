@@ -15,14 +15,17 @@ use std::net::Shutdown;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use rustix::net::sockopt::socket_peercred;
 
+use super::wayland::{SEAT_REPEAT_DELAY, SEAT_REPEAT_RATE};
 use super::{SessionLockPhase, SessionState, StateError};
 use crate::core::bindings::{
     parse_action_token, validate_alias, validate_global_target, BindingAction, BindingRecord,
-    BindingTable, MAX_ALIAS_BYTES, MAX_BINDINGS,
+    BindingTable, BINDING_OPTION_LOCKED, BINDING_OPTION_REPEATING, MAX_ALIAS_BYTES, MAX_BINDINGS,
 };
+use crate::core::input::MAX_KEYS_DOWN;
 use crate::core::journal::{BindingTableOutcome, JournalEvent};
 use crate::core::wm::WmConfig;
 
@@ -30,6 +33,18 @@ const SOCKET_NAME: &str = "adapter.sock";
 const MAX_ADAPTER_LINE_BYTES: usize = 512;
 const MAX_ADAPTER_WRITE_BUF: usize = 8192;
 const MAX_ADAPTER_LINES_PER_SERVICE: usize = 16;
+const BINDING_REPEAT_DELAY_MS: u64 = SEAT_REPEAT_DELAY as u64;
+const BINDING_REPEAT_INTERVAL_MS: u64 = (1000 / SEAT_REPEAT_RATE) as u64;
+
+fn parse_rec_options(raw: Option<&str>) -> Result<u8, &'static str> {
+    match raw {
+        None => Ok(0),
+        Some("locked") => Ok(BINDING_OPTION_LOCKED),
+        Some("repeating") => Ok(BINDING_OPTION_REPEATING),
+        Some("locked,repeating") => Ok(BINDING_OPTION_LOCKED | BINDING_OPTION_REPEATING),
+        Some(_) => Err("invalid_options"),
+    }
+}
 
 struct PendingInstall {
     token: u64,
@@ -126,6 +141,7 @@ pub(super) struct AdapterBridge {
     installs_rejected: u64,
     dispatch_queued: u64,
     dispatch_dropped: u64,
+    repeat: Vec<(u32, u32, Instant)>,
 }
 
 impl AdapterBridge {
@@ -149,6 +165,7 @@ impl AdapterBridge {
             installs_rejected: 0,
             dispatch_queued: 0,
             dispatch_dropped: 0,
+            repeat: Vec::new(),
         }
     }
 
@@ -173,8 +190,40 @@ impl AdapterBridge {
             .is_some_and(|conn| conn.read_buf[..conn.read_len].contains(&b'\n'))
     }
 
-    pub(super) fn match_action(&self, keycode: u32, depressed: u32) -> Option<BindingAction> {
-        self.bindings.match_action(keycode, depressed)
+    fn match_binding(&self, keycode: u32, depressed: u32) -> Option<(BindingAction, u8)> {
+        self.bindings
+            .match_record(keycode, depressed)
+            .map(|record| (record.action.clone(), record.options))
+    }
+
+    pub(super) fn stop_repeat(&mut self, keycode: u32) {
+        self.repeat.retain(|entry| entry.0 != keycode);
+    }
+
+    pub(super) fn clear_repeat(&mut self) {
+        self.repeat.clear();
+    }
+
+    fn repeat_deadline(&self) -> Option<Instant> {
+        self.repeat.iter().map(|entry| entry.2).min()
+    }
+
+    fn start_repeat(&mut self, keycode: u32, depressed: u32, now: Instant) {
+        if self
+            .repeat
+            .iter()
+            .any(|entry| entry.0 == keycode && entry.1 == depressed)
+        {
+            return;
+        }
+        if self.repeat.len() >= MAX_KEYS_DOWN {
+            self.repeat.remove(0);
+        }
+        self.repeat.push((
+            keycode,
+            depressed,
+            now + Duration::from_millis(BINDING_REPEAT_DELAY_MS),
+        ));
     }
 
     pub(super) fn bindings_active(&self) -> bool {
@@ -429,8 +478,12 @@ impl AdapterBridge {
                     return;
                 }
                 let parsed = match parts.len() {
-                    5 => match (parts[1].parse::<u32>(), parts[2].parse::<u32>()) {
-                        (Ok(modifiers), Ok(keycode)) => {
+                    5 | 6 => match (
+                        parts[1].parse::<u32>(),
+                        parts[2].parse::<u32>(),
+                        parse_rec_options(parts.get(5).copied()),
+                    ) {
+                        (Ok(modifiers), Ok(keycode), Ok(options)) => {
                             let action = match parts[3] {
                                 "native" => match parse_action_token(parts[4]) {
                                     Ok(action) => Ok(action),
@@ -457,8 +510,10 @@ impl AdapterBridge {
                                 keycode,
                                 modifiers,
                                 action,
+                                options,
                             })
                         }
+                        (_, _, Err(reason)) => Err(reason),
                         _ => Err("invalid_record"),
                     },
                     _ => Err("invalid_record"),
@@ -609,24 +664,103 @@ impl AdapterBridge {
 }
 
 impl SessionState {
-    pub(super) fn adapter_match_and_dispatch(&mut self, keycode: u32, depressed: u32) -> bool {
-        if !self.config.wm_enabled || self.core.lock_active() {
-            return false;
-        }
-        let Some(action) = self.adapter.match_action(keycode, depressed) else {
-            return false;
-        };
-        self.wm.consume_key(keycode);
+    fn dispatch_adapter_action(&mut self, keycode: u32, action: BindingAction, allow_locked: bool) {
         match action {
             BindingAction::Native(command) => self.wm_handle_command(command),
             BindingAction::DispatchAlias(alias) => self.adapter.dispatch_alias(&alias),
             BindingAction::GlobalShortcut(target) => {
-                if self.trigger_global_shortcut(&target, true) {
-                    self.remember_global_shortcut_release(keycode, &target);
+                let fired = if allow_locked {
+                    self.trigger_global_shortcut_locked(&target, true)
+                } else {
+                    self.trigger_global_shortcut(&target, true)
+                };
+                if fired {
+                    self.remember_global_shortcut_release(keycode, &target, allow_locked);
                 }
             }
         }
+    }
+
+    pub(super) fn adapter_match_and_dispatch(&mut self, keycode: u32, depressed: u32) -> bool {
+        if !self.config.wm_enabled || self.core.lock_active() {
+            return false;
+        }
+        let Some((action, options)) = self.adapter.match_binding(keycode, depressed) else {
+            return false;
+        };
+        self.wm.consume_key(keycode);
+        if options & BINDING_OPTION_REPEATING != 0 {
+            self.adapter
+                .start_repeat(keycode, depressed, Instant::now());
+        }
+        self.dispatch_adapter_action(keycode, action, false);
         true
+    }
+
+    pub(super) fn adapter_match_and_dispatch_locked(
+        &mut self,
+        keycode: u32,
+        depressed: u32,
+    ) -> bool {
+        if !self.config.wm_enabled || !self.input.lock_active() {
+            return false;
+        }
+        let Some((action, options)) = self.adapter.match_binding(keycode, depressed) else {
+            return false;
+        };
+        if options & BINDING_OPTION_LOCKED == 0 || matches!(action, BindingAction::Native(_)) {
+            return false;
+        }
+        self.wm.consume_key(keycode);
+        if options & BINDING_OPTION_REPEATING != 0 {
+            self.adapter
+                .start_repeat(keycode, depressed, Instant::now());
+        }
+        self.dispatch_adapter_action(keycode, action, true);
+        true
+    }
+
+    pub(super) fn binding_repeat_next_deadline(&self) -> Option<Instant> {
+        self.adapter.repeat_deadline()
+    }
+
+    pub(super) fn process_binding_repeat(&mut self, now: Instant) {
+        if !self.config.wm_enabled || self.adapter.repeat.is_empty() {
+            return;
+        }
+        let interval = Duration::from_millis(BINDING_REPEAT_INTERVAL_MS);
+        let locked = self.input.lock_active();
+        let mut due: Vec<(u32, u32)> = Vec::new();
+        for entry in &mut self.adapter.repeat {
+            if now >= entry.2 {
+                due.push((entry.0, entry.1));
+                entry.2 = now + interval;
+            }
+        }
+        for (keycode, depressed) in due {
+            if !self.input.keys_down().contains(&keycode) {
+                self.adapter.stop_repeat(keycode);
+                continue;
+            }
+            let Some((action, options)) = self.adapter.match_binding(keycode, depressed) else {
+                self.adapter.stop_repeat(keycode);
+                continue;
+            };
+            if options & BINDING_OPTION_REPEATING == 0
+                || (locked && options & BINDING_OPTION_LOCKED == 0)
+                || matches!(action, BindingAction::Native(_))
+            {
+                self.adapter.stop_repeat(keycode);
+                continue;
+            }
+            self.dispatch_adapter_action(keycode, action, locked);
+        }
+    }
+
+    pub(super) fn clear_binding_input_state(&mut self) {
+        self.adapter.clear_repeat();
+        self.wm.clear_consumed();
+        self.clear_global_shortcut_releases();
     }
 
     pub(super) fn adapter_accept(&mut self) {
@@ -686,6 +820,9 @@ impl SessionState {
             self.admit_adapter_install(ready);
         }
         let ok_delta = self.adapter.installs_ok().saturating_sub(before_ok);
+        if ok_delta > 0 {
+            self.clear_binding_input_state();
+        }
         let rejected_delta = self
             .adapter
             .installs_rejected()

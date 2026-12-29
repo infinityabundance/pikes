@@ -92,8 +92,8 @@ pub(super) const DECORATION_MODE_SERVER_SIDE: u32 = 2;
 
 /// Synthetic single-seat identifier, not backed by a physical device.
 const SEAT_NAME: &str = "pikes-seat0";
-const SEAT_REPEAT_RATE: i32 = 25;
-const SEAT_REPEAT_DELAY: i32 = 600;
+pub(super) const SEAT_REPEAT_RATE: i32 = 25;
+pub(super) const SEAT_REPEAT_DELAY: i32 = 600;
 /// Bound on tracked keyboard/pointer protocol objects per client connection.
 const MAX_SEAT_OBJECTS_PER_CONNECTION: usize = 16;
 
@@ -975,6 +975,7 @@ impl SessionState {
                     }
                 }
             } else {
+                self.adapter.stop_repeat(keycode);
                 let global_release = self.release_global_shortcut_for_key(keycode);
                 if self.wm.release_consumed(keycode) || global_release {
                     return Ok(InputResult::Consumed);
@@ -1004,6 +1005,22 @@ impl SessionState {
         .map_err(|err| err.to_string())?;
         if matches!(result, InputResult::Applied | InputResult::NoFocus) {
             self.bump_state_generation();
+            if self.config.wm_enabled && self.input.lock_active() {
+                if pressed {
+                    let depressed = self
+                        .keymap
+                        .canonical_modifiers(self.input.modifiers().depressed);
+                    if self.adapter_match_and_dispatch_locked(keycode, depressed) {
+                        return Ok(InputResult::Consumed);
+                    }
+                } else {
+                    self.adapter.stop_repeat(keycode);
+                    let global_release = self.release_global_shortcut_for_key(keycode);
+                    if self.wm.release_consumed(keycode) || global_release {
+                        return Ok(InputResult::Consumed);
+                    }
+                }
+            }
             if let Some(focus) = self.input.keyboard_focus() {
                 let time = self.now_ms();
                 let targets = self.keyboard_targets(focus.connection);

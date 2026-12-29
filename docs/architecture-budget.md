@@ -2542,3 +2542,38 @@ D56/D58/D59/D61/D62/D63/D64/D65/D66/D67/D68/D73/D82/D83/D84/D85/D86/D87/D88/D89/
   interference gates `ok=yes`; container budget peak 1,071,104,000 B,
   swap.max=0, oom_kill=0. No ceiling revisions. See `docs/decisions.md` D179,
   `docs/evidence.md` D179 and `docs/contracts.md` §83.
+
+### D180 measured addition (configured `locked`/`repeating` binding options)
+
+- **Scope:** `src/compat_adapter/hl_shim.lua` truthiness encoding
+  (`locked=1/0`, `repeating=1/0`; 794/800 lines); `src/compat_adapter/protocol.rs`
+  bounded option parsing/encoding and optional sixth `rec` field;
+  `src/core/bindings.rs` `BindingRecord.options` validation/match_record;
+  `src/session/adapter_ipc.rs` locked dispatch, bounded repeat table and reset
+  hooks; `src/session/wayland.rs` locked binding routing/repeat stop;
+  `src/session/global_shortcuts.rs` locked-authorised emit/release pairing;
+  `src/session/mod.rs` two timer helper lines + lock repeat clear raw
+  6,822/6,830; `src/session/input_source.rs` reset hook; tests/courts and docs.
+  No new crate, dependency, protocol version, diagnose schema or Lua shim
+  change beyond truthiness encoding.
+- **Deliberate measured revision:** `ADAPTER_RUST_SLOC_BUDGET` 4,030→4,090
+  (measured 4,050; 40 SLOC ~1.0% headroom) for the required bounded option
+  parser/encoder in `protocol.rs` (964 SLOC). No code was moved out of a
+  measured boundary or excluded to game counters; all other ceilings unchanged.
+- **Fresh measurements (`budget-1798541003` PASS, `footprint-1798541140`
+  `budget_verdict=yes`, `test-1798541061` 599/0/47,
+  `lua-adapter-court-1798540908` PASS, `omarchy-court-1798540929` 7/0,
+  `lock-court-1798540989` 4/0, `usability-court-1798540919`/`-1798541053`
+  PASS 1/1 each):** authority production **42,821/43,100 SLOC** in 49 files
+  (`src/session/mod.rs` raw 6,822/6,830); adapter Rust **4,050/4,090**; Lua
+  shim 794/800; client presentation 3,271/3,300; renderer 1,936/1,980;
+  nested presenter 1,266/1,300; deployment **53,344/53,800 SLOC**; authority
+  unstripped 36,562,800/37,300,000 B; stripped **4,279,952/4,300,000 B**
+  (20,048 B headroom); deployment stripped 5,417,096/5,430,000 B (12,904 B
+  headroom); adapter 2,095,728/2,500,000 B and 621,968/1,048,576 B;
+  Hyprland adapter 1,848,240/1,925,000 B and 515,176/536,000 B; deps
+  64/70/125; ready RSS 5,564/6,144 KiB (budget), baseline 5,376/6,144 KiB
+  (footprint); idle CPU 0 ns / 0 ctx; container budget peak 962,265,088 B,
+  swap.max=0, oom_kill=0; perf/interference gates `budget_verdict=PASS`. See
+  `docs/decisions.md` D180, `docs/evidence.md` D180 and `docs/contracts.md`
+  §84.

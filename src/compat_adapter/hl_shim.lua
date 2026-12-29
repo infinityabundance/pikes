@@ -393,7 +393,11 @@ function hl.bind(keys, dispatcher, options)
   if type(options) == "table" then
     local opt_keys = {}
     for key, value in pairs(options) do
-      opt_keys[#opt_keys + 1] = tostring(key)
+      if key == "locked" or key == "repeating" then
+        opt_keys[#opt_keys + 1] = tostring(key) .. (value and "=1" or "=0")
+      else
+        opt_keys[#opt_keys + 1] = tostring(key)
+      end
       if key == "description" then
         desc = tostring(value)
       elseif key == "mouse" or key == "device" or key == "release" or key == "long_press"

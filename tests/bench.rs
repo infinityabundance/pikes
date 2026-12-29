@@ -4823,6 +4823,7 @@ fn configured_binding_lookup_with_1024_records_is_bounded() {
                 } else {
                     BindingAction::Native(WmCommand::FocusNext)
                 },
+                options: 0,
             });
             probes.push((keycode, mask));
         }

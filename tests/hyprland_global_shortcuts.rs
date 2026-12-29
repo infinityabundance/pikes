@@ -57,6 +57,7 @@ const KEY_COMMA: u32 = 51;
 const KEY_SLASH: u32 = 53;
 const KEY_G: u32 = 34;
 const KEY_M: u32 = 50;
+const KEY_PERIOD: u32 = 52;
 const LOCK_COL: [u8; 4] = [0x12, 0x34, 0x56, 0xFF];
 const MAX_MANAGERS: usize = 16;
 const MAX_MANAGERS_PER_CONNECTION: usize = 4;
@@ -566,17 +567,18 @@ fn hyprland_global_shortcuts_protocol_metadata_bounds_duplicate_and_trigger_pair
             "rec 64 50 global omarchy:menu.root",
             "rec 64 34 global omarchy:panelAt.right:1",
             "rec 64 51 global omarchy:absent",
+            "rec 64 52 global omarchy:panelAt.right:1 locked",
         ],
     );
     assert_eq!(
         installed,
-        "ok install token=2 gen=1 records=3 native=0 aliases=0 defaults=0\n"
+        "ok install token=2 gen=1 records=4 native=0 aliases=0 defaults=0\n"
     );
     let status = sess.status();
-    assert_eq!(status["bindings_records"], "3");
+    assert_eq!(status["bindings_records"], "4");
     assert_eq!(status["bindings_native"], "0");
     assert_eq!(status["bindings_aliases"], "0");
-    assert_eq!(status["bindings_globals"], "3");
+    assert_eq!(status["bindings_globals"], "4");
 
     // Press/release pairing: exactly one pressed then one released with valid
     // realtime split timestamps and consumed key semantics.
@@ -710,17 +712,24 @@ fn hyprland_global_shortcuts_protocol_metadata_bounds_duplicate_and_trigger_pair
     synth_modifiers(&sess, MOD_SUPER);
     let locked_press = sess.ctl(&format!("synthetic-key {KEY_G} pressed"));
     let locked_release = sess.ctl(&format!("synthetic-key {KEY_G} released"));
-    synth_modifiers(&sess, 0);
     assert!(
         !locked_press.contains("consumed"),
-        "global shortcut must be suppressed while locked: {locked_press}"
+        "unflagged global shortcut must be suppressed while locked: {locked_press}"
     );
     assert!(locked_release.starts_with("ok"));
+    let locked_flagged_press = sess.ctl(&format!("synthetic-key {KEY_PERIOD} pressed"));
+    let locked_flagged_release = sess.ctl(&format!("synthetic-key {KEY_PERIOD} released"));
+    synth_modifiers(&sess, 0);
+    assert!(
+        locked_flagged_press.contains("consumed")
+            && locked_flagged_release.contains("consumed"),
+        "locked-flagged global shortcut must consume while locked: {locked_flagged_press:?} {locked_flagged_release:?}"
+    );
     client
-        .pump_for(Duration::from_millis(40))
-        .expect("pump locked");
-    assert_eq!(client.state.pressed_count(panel), 3);
-    assert_eq!(client.state.released_count(panel), 2);
+        .wait_events(panel, 4, 3, "locked flagged global shortcut")
+        .expect("locked flagged global shortcut emits pressed/released");
+    assert_eq!(client.state.pressed_count(panel), 4);
+    assert_eq!(client.state.released_count(panel), 3);
     lock.unlock_and_destroy().expect("unlock");
     sess.wait_status(
         |s| {
@@ -737,20 +746,20 @@ fn hyprland_global_shortcuts_protocol_metadata_bounds_duplicate_and_trigger_pair
     client
         .pump_for(Duration::from_millis(40))
         .expect("pump stray");
-    assert_eq!(client.state.released_count(panel), 2);
+    assert_eq!(client.state.released_count(panel), 3);
     let stray_release = sess.ctl(&format!("synthetic-key {KEY_G} released"));
     assert!(stray_release.starts_with("ok"));
     client
         .pump_for(Duration::from_millis(40))
         .expect("pump stray2");
-    assert_eq!(client.state.released_count(panel), 2);
+    assert_eq!(client.state.released_count(panel), 3);
 
     // Fresh pairing works after unlock, and registration survives worker
     // SIGKILL/replacement.
     let (press, release) = shortcut(&sess, MOD_SUPER, KEY_G);
     assert!(press.contains("consumed") && release.contains("consumed"));
     client
-        .wait_events(panel, 4, 3, "panel after unlock")
+        .wait_events(panel, 5, 4, "panel after unlock")
         .expect("post-unlock trigger");
     let epoch_before = sess.epoch();
     sess.kill_worker(Signal::KILL);
@@ -759,7 +768,7 @@ fn hyprland_global_shortcuts_protocol_metadata_bounds_duplicate_and_trigger_pair
     let (press, release) = shortcut(&sess, MOD_SUPER, KEY_G);
     assert!(press.contains("consumed") && release.contains("consumed"));
     client
-        .wait_events(panel, 5, 4, "panel after worker recovery")
+        .wait_events(panel, 6, 5, "panel after worker recovery")
         .expect("post-recovery trigger");
     wait_shortcut_counts(&sess, 0, 1, "recovery preserves registration");
 
