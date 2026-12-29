@@ -13,9 +13,10 @@ use std::process::Command;
 use std::time::Duration;
 
 use common::{
-    expected_empty_output, expected_solid_scene, expected_solid_scene_sized, parse_usable_area,
-    parse_wm_layout, wait_until, FixtureLayer, LayerFixtureClient, LockFixtureClient, SessionProc,
-    SolidLayer, SolidPipelinedClient, WmFixtureClient, WmLayoutEntry,
+    dim_color, expected_empty_output, expected_solid_scene, expected_solid_scene_dims,
+    expected_solid_scene_sized, parse_usable_area, parse_wm_layout, wait_until, FixtureLayer,
+    LayerFixtureClient, LockFixtureClient, SessionProc, SolidLayer, SolidPipelinedClient,
+    WmFixtureClient, WmLayoutEntry,
 };
 use pikes::core::control::JsonValue;
 use rustix::process::Signal;
@@ -4890,27 +4891,28 @@ fn wm_special_workspace_scratchpad_toggle_move_visibility_recovery_and_lock() {
     assert!(!json_bool(win_b_view, "visible"));
     assert_eq!(json_u64(win_b_view, "workspace"), 11);
 
-    // Toggle scratchpad on: B overlays the normal workspace with exact pixels
-    // and focus, while A is hidden.
+    // Toggle scratchpad on: B overlays the dimmed normal workspace (still
+    // visible underneath) with exact pixels and focus.
     assert!(ctl_ok(&sess, "omarchy-toggle-special scratchpad")
         .starts_with("ok wm-toggle-special scratchpad"));
     let (status, _layout) = wait_layout(
         &sess,
         |l| {
-            l.iter().any(|entry| entry.workspace == 1 && !entry.visible)
+            l.iter()
+                .any(|entry| entry.workspace == 1 && entry.visible && !entry.focused)
                 && l.iter()
                     .any(|entry| entry.workspace == 11 && entry.visible && entry.focused)
         },
-        "scratchpad shown over normal workspace",
+        "scratchpad shown over dimmed normal workspace",
     );
     assert_eq!(status["wm_special_active"], "scratchpad");
     assert_eq!(status["wm_focus"], key_b);
     assert_eq!(status["workspace"], "1");
-    assert_eq!(status["wm_visible"], "1");
+    assert_eq!(status["wm_visible"], "2");
     wait_output(
         &sess,
         &solid_full(COL_B, 320, 240),
-        "scratchpad B presented over hidden A",
+        "scratchpad B presented over dimmed A",
     );
     let workspace = inspect_workspace(&sess);
     assert_eq!(json_u64(&workspace, "workspace"), 11);
@@ -4922,7 +4924,7 @@ fn wm_special_workspace_scratchpad_toggle_move_visibility_recovery_and_lock() {
         .find(|w| json_u64(w, "id") == 1)
         .expect("workspace 1 entry");
     assert!(!json_bool(normal1, "active"));
-    assert_eq!(json_u64(normal1, "visible_count"), 0);
+    assert_eq!(json_u64(normal1, "visible_count"), 1);
     let special11 = workspaces
         .iter()
         .find(|w| json_u64(w, "id") == 11)
@@ -4930,7 +4932,7 @@ fn wm_special_workspace_scratchpad_toggle_move_visibility_recovery_and_lock() {
     assert!(json_bool(special11, "active"));
     assert_eq!(json_u64(special11, "visible_count"), 1);
     let windows = json_array(&workspace, "windows");
-    assert!(!json_bool(
+    assert!(json_bool(
         windows
             .iter()
             .find(|w| json_str(w, "key") == key_a)
@@ -4946,20 +4948,36 @@ fn wm_special_workspace_scratchpad_toggle_move_visibility_recovery_and_lock() {
     ));
 
     // A second named special workspace is independent and switches the
-    // overlay; an empty qconsole shows the background.
+    // overlay; an empty qconsole still shows the dimmed normal workspace.
+    let dimmed_a = expected_solid_scene_dims(&[(
+        SolidLayer {
+            x: 0,
+            y: 0,
+            tile_w: 320,
+            tile_h: 240,
+            src_w: 320,
+            src_h: 240,
+            color: COL_A,
+        },
+        153,
+    )]);
+    assert_eq!(&dimmed_a[..4], &dim_color(COL_A, 153)[..]);
     assert!(ctl_ok(&sess, "omarchy-toggle-special qconsole")
         .starts_with("ok wm-toggle-special qconsole"));
     wait_layout(
         &sess,
-        |l| l.iter().filter(|entry| entry.visible).count() == 0,
-        "empty qconsole overlay hides scratchpad",
+        |l| {
+            l.iter().any(|entry| entry.workspace == 1 && entry.visible)
+                && l.iter().filter(|entry| entry.visible).count() == 1
+        },
+        "empty qconsole overlay keeps dimmed normal workspace",
     );
     assert_eq!(sess.status()["wm_special_active"], "qconsole");
     assert_eq!(sess.status()["wm_special_count"], "2");
     wait_output(
         &sess,
-        &expected_empty_output(),
-        "empty qconsole overlay shows background",
+        &dimmed_a,
+        "empty qconsole overlay shows dimmed normal workspace",
     );
     // Toggling qconsole off hides the overlay and shows the normal workspace.
     assert!(ctl_ok(&sess, "omarchy-toggle-special qconsole")
@@ -4983,7 +5001,7 @@ fn wm_special_workspace_scratchpad_toggle_move_visibility_recovery_and_lock() {
     assert_eq!(sess.status()["wm_special_active"], "qconsole");
     wait_output(
         &sess,
-        &expected_empty_output(),
+        &dimmed_a,
         "qconsole switches overlay from scratchpad",
     );
     assert!(ctl_ok(&sess, "omarchy-toggle-special scratchpad")
@@ -5077,4 +5095,197 @@ fn wm_special_workspace_scratchpad_toggle_move_visibility_recovery_and_lock() {
     assert_eq!(sess.status()["wm_special_active"], "-");
     assert_eq!(sess.status()["wm_special_count"], "2");
     assert_eq!(sess.status()["wm_focus"], key_a);
+}
+
+fn qconsole_scene(under: [u8; 4], top: [u8; 4]) -> Vec<u8> {
+    expected_solid_scene_dims(&[
+        (
+            SolidLayer {
+                x: 0,
+                y: 0,
+                tile_w: 320,
+                tile_h: 240,
+                src_w: 320,
+                src_h: 240,
+                color: under,
+            },
+            153,
+        ),
+        (
+            SolidLayer {
+                x: 40,
+                y: 0,
+                tile_w: 240,
+                tile_h: 120,
+                src_w: 320,
+                src_h: 240,
+                color: top,
+            },
+            0,
+        ),
+    ])
+}
+
+#[test]
+fn wm_qconsole_dimmed_underlying_composition_geometry_recovery_and_lock() {
+    let sess = SessionProc::launch_wm(1000, 3000, None);
+    sess.wait_epoch_running(1, T);
+    let mut a = WmFixtureClient::connect(&sess.socket_path, true).expect("connect a");
+    a.commit_solid(COL_A, 320, 240, T).expect("a commit");
+    let mut b = WmFixtureClient::connect(&sess.socket_path, true).expect("connect b");
+    b.commit_solid(COL_B, 320, 240, T).expect("b commit");
+    wait_layout(
+        &sess,
+        |l| l.iter().filter(|e| e.visible && e.tile_w == 160).count() == 2,
+        "two normal tiles before qconsole move",
+    );
+    let layout = parse_wm_layout(&sess.status()).expect("layout");
+    let key_a = layout
+        .iter()
+        .find(|e| e.workspace == 1 && !e.focused)
+        .expect("a normal")
+        .key();
+    let key_b = layout
+        .iter()
+        .find(|e| e.workspace == 1 && e.focused)
+        .expect("b focused")
+        .key();
+    let id_b = window_id_for_key(&sess, &key_b);
+    assert!(ctl_ok(
+        &sess,
+        &format!("omarchy-move-window {id_b} special:qconsole follow")
+    )
+    .starts_with("ok wm-move-window"));
+    let (status, layout) = wait_layout(
+        &sess,
+        |l| {
+            l.iter().any(|e| {
+                e.workspace == 1 && e.visible && !e.focused && e.tile_w == 320 && e.tile_h == 240
+            }) && l.iter().any(|e| {
+                e.workspace == 11
+                    && e.visible
+                    && e.focused
+                    && e.x == 40
+                    && e.y == 0
+                    && e.tile_w == 240
+                    && e.tile_h == 120
+            })
+        },
+        "qconsole panel over dimmed underlying window",
+    );
+    assert_eq!(status["wm_special_active"], "qconsole");
+    assert_eq!(status["wm_special_count"], "1");
+    assert_eq!(status["wm_focus"], key_b);
+    assert_eq!(status["wm_visible"], "2");
+    let a_row = layout.iter().find(|e| e.key() == key_a).expect("a layout");
+    assert!(a_row.visible && !a_row.focused && !a_row.configured_active);
+    let b_row = layout.iter().find(|e| e.key() == key_b).expect("b layout");
+    assert!(b_row.visible && b_row.focused && b_row.configured_active);
+    assert_eq!((b_row.configured_w, b_row.configured_h), (240, 120));
+    wait_output(
+        &sess,
+        &qconsole_scene(COL_A, COL_B),
+        "qconsole exact pixels with dimmed underlying",
+    );
+    let workspace = inspect_workspace(&sess);
+    assert_eq!(json_u64(&workspace, "workspace"), 11);
+    assert_eq!(json_str(&workspace, "focus"), key_b);
+    let workspaces = json_array(&workspace, "workspaces");
+    let normal1 = workspaces
+        .iter()
+        .find(|w| json_u64(w, "id") == 1)
+        .expect("workspace 1");
+    assert!(!json_bool(normal1, "active"));
+    assert_eq!(json_u64(normal1, "visible_count"), 1);
+    assert_eq!(json_str(normal1, "remembered_focus"), key_a);
+    let special11 = workspaces
+        .iter()
+        .find(|w| json_u64(w, "id") == 11)
+        .expect("workspace 11");
+    assert!(json_bool(special11, "active"));
+    assert_eq!(json_u64(special11, "visible_count"), 1);
+    assert_eq!(json_str(special11, "remembered_focus"), key_b);
+    let windows = json_array(&workspace, "windows");
+    assert!(json_bool(
+        windows
+            .iter()
+            .find(|w| json_str(w, "key") == key_a)
+            .expect("a view"),
+        "visible"
+    ));
+    assert!(json_bool(
+        windows
+            .iter()
+            .find(|w| json_str(w, "key") == key_b)
+            .expect("b view"),
+        "visible"
+    ));
+
+    // Hiding qconsole restores the exact undimmed underlying frame and focus.
+    assert!(ctl_ok(&sess, "omarchy-toggle-special qconsole").starts_with("ok"));
+    wait_layout(
+        &sess,
+        |l| {
+            l.iter().any(|e| {
+                e.workspace == 1 && e.visible && e.focused && e.tile_w == 320 && e.tile_h == 240
+            }) && l.iter().filter(|e| e.visible).count() == 1
+        },
+        "qconsole hidden restores normal focus",
+    );
+    assert_eq!(sess.status()["wm_visible"], "1");
+    wait_output(
+        &sess,
+        &solid_full(COL_A, 320, 240),
+        "qconsole hidden restores exact underlying",
+    );
+
+    // Re-show qconsole, then SIGKILL the worker: recovered pixels remain the
+    // exact dimmed composition and the original connection can commit B/C.
+    assert!(ctl_ok(&sess, "omarchy-toggle-special qconsole").starts_with("ok"));
+    wait_output(&sess, &qconsole_scene(COL_A, COL_B), "qconsole re-shown");
+    let epoch = sess.epoch();
+    sess.kill_worker(Signal::KILL);
+    sess.wait_epoch_running(epoch + 1, T);
+    wait_output(
+        &sess,
+        &qconsole_scene(COL_A, COL_B),
+        "worker recovery preserves dimmed composition",
+    );
+    b.commit_solid(COL_C, 320, 240, T)
+        .expect("b commit after recovery");
+    wait_output(
+        &sess,
+        &qconsole_scene(COL_A, COL_C),
+        "recovered qconsole client frame C",
+    );
+    a.commit_solid(COL_D, 320, 240, T)
+        .expect("a commit under qconsole");
+    wait_output(
+        &sess,
+        &qconsole_scene(COL_D, COL_C),
+        "underlying update while qconsole shown",
+    );
+    assert_eq!(sess.status()["wm_special_active"], "qconsole");
+    assert_eq!(sess.status()["wm_focus"], key_b);
+
+    // Lock replaces every ordinary/dimmed pixel; unlock restores the exact
+    // dimmed composition and special focus state.
+    let mut lock = LockFixtureClient::connect(&sess.lock_socket_path, true).expect("lock fixture");
+    lock.lock_and_commit(LOCK_COL, 320, 240, T)
+        .expect("lock commit");
+    lock.wait_locked(T).expect("locked");
+    sess.wait_output_raw(1, &solid_full(LOCK_COL, 320, 240), T, "lock frame");
+    lock.unlock_and_destroy().expect("unlock");
+    sess.wait_status(
+        |s| s.get("lock_phase").is_some_and(|v| v == "unlocked"),
+        T,
+        "unlocked",
+    );
+    wait_output(
+        &sess,
+        &qconsole_scene(COL_D, COL_C),
+        "unlock restores dimmed composition",
+    );
+    assert_eq!(sess.status()["wm_special_active"], "qconsole");
+    assert_eq!(sess.status()["wm_focus"], key_b);
 }

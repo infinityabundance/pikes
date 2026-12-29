@@ -66,6 +66,7 @@ fn meta_content_eq(a: &LayerMeta, b: &LayerMeta) -> bool {
         && a.src_x == b.src_x
         && a.src_y == b.src_y
         && a.clip == b.clip
+        && a.dim == b.dim
 }
 
 /// A GL texture imported from an authority snapshot plus its placement
@@ -233,6 +234,20 @@ impl GlesCompositor {
         let fourcc = match meta.format {
             PixelFormat::Xrgb8888 => Fourcc::Xrgb8888,
             PixelFormat::Argb8888 => Fourcc::Argb8888,
+        };
+        let dimmed: Vec<u8>;
+        let pixels = if meta.dim == 0 {
+            pixels
+        } else {
+            let keep = 255 - u32::from(meta.dim);
+            let mut copy = pixels.to_vec();
+            for pixel in copy.chunks_exact_mut(4) {
+                for channel in &mut pixel[..3] {
+                    *channel = ((u32::from(*channel) * keep + 127) / 255) as u8;
+                }
+            }
+            dimmed = copy;
+            &dimmed
         };
         let texture = self
             .renderer
@@ -1140,6 +1155,7 @@ mod tests {
             src_x: 0,
             src_y: 0,
             clip: crate::core::ClipRect::NONE,
+            dim: 0,
         };
         let meta2 = LayerMeta {
             surface: SurfaceKey {
@@ -1160,6 +1176,7 @@ mod tests {
             src_x: 0,
             src_y: 0,
             clip: crate::core::ClipRect::NONE,
+            dim: 0,
         };
         let px1 = xrgb_pattern(160, 120, 1);
         let px2 = xrgb_pattern(40, 30, 9);

@@ -466,6 +466,7 @@ fn layer_meta_of(layer: &Layer, stack: u32) -> LayerMeta {
         src_x: layer.src_x,
         src_y: layer.src_y,
         clip: layer.clip,
+        dim: layer.dim,
     }
 }
 
@@ -3456,6 +3457,7 @@ impl SessionState {
                     src_x: 0,
                     src_y: 0,
                     clip: ClipRect::NONE,
+                    dim: 0,
                 };
                 self.secure_blank_layer = Some(layer);
                 Some(layer)
@@ -3895,6 +3897,7 @@ impl SessionState {
             src_x: 0,
             src_y: 0,
             clip: ClipRect::NONE,
+            dim: 0,
         };
         let visible = self.lock_visible_layers(Some(layer));
         let callback_pending = !callbacks.is_empty();
@@ -4773,6 +4776,7 @@ impl SessionState {
                     src_x: 0,
                     src_y: 0,
                     clip: ClipRect::NONE,
+                    dim: 0,
                 };
                 self.layer_commit_transaction(key, layer, pending_state, key.connection, callbacks);
             }
@@ -4949,6 +4953,7 @@ impl SessionState {
                             src_x: 0,
                             src_y: 0,
                             clip: ClipRect::NONE,
+                            dim: 0,
                         };
                         self.snapshots.insert(snapshot_id, entry);
                         let (layer_w, layer_h) = (layer.width, layer.height);
@@ -6454,6 +6459,7 @@ mod tests {
             src_x: 0,
             src_y: 0,
             clip: ClipRect::NONE,
+            dim: 0,
         }
     }
 

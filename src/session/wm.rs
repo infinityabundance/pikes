@@ -71,11 +71,12 @@ impl SessionState {
         layer.tile_width = tile.width;
         layer.tile_height = tile.height;
         let cfg = wm.config();
-        layer.border = if wm.is_fullscreen(key) || cfg.border_size == 0 {
+        let border_size = wm.workspace_border_size(wm.workspace_of(key)?);
+        layer.border = if wm.is_fullscreen(key) || border_size == 0 {
             BorderStyle::default()
         } else {
             BorderStyle {
-                width: cfg.border_size,
+                width: border_size,
                 rgb: if wm.focused() == Some(key) {
                     cfg.active_border
                 } else {
@@ -368,7 +369,7 @@ impl SessionState {
             let area = self.usable_area_for(&self.layer_stack);
             let output = self.wm_output_rect();
             let mut visible = Vec::new();
-            for key in self.wm.visible_windows() {
+            for key in self.wm.displayed_windows() {
                 if let Some(rect) = self.wm.rect_for(key, output, area) {
                     let mapping = self.wm_toplevel_input_mapping(key, rect);
                     if !mapping.is_empty() {

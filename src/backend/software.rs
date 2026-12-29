@@ -239,6 +239,20 @@ pub fn opaque_layer_rect(layer: &LayerView<'_>) -> Option<Rect> {
     }
 }
 
+fn dim_channel(value: u8, keep: u32) -> u8 {
+    ((u32::from(value) * keep + 127) / 255) as u8
+}
+
+fn dim_color(color: [u8; 4], dim: u8) -> [u8; 4] {
+    let keep = 255 - u32::from(dim);
+    [
+        dim_channel(color[0], keep),
+        dim_channel(color[1], keep),
+        dim_channel(color[2], keep),
+        color[3],
+    ]
+}
+
 fn composite_border_in_region(
     out: &mut [u8],
     width: u32,
@@ -252,12 +266,15 @@ fn composite_border_in_region(
     }
     let clip = meta_clip(meta);
     let rgb = meta.border.rgb;
-    let color = [
-        (rgb & 0xFF) as u8,
-        ((rgb >> 8) & 0xFF) as u8,
-        ((rgb >> 16) & 0xFF) as u8,
-        0xFF,
-    ];
+    let color = dim_color(
+        [
+            (rgb & 0xFF) as u8,
+            ((rgb >> 8) & 0xFF) as u8,
+            ((rgb >> 16) & 0xFF) as u8,
+            0xFF,
+        ],
+        meta.dim,
+    );
     let x0 = i64::from(meta.x);
     let y0 = i64::from(meta.y);
     let x1 = x0 + i64::from(meta.tile_width);
@@ -399,11 +416,20 @@ fn fill_background_rect(out: &mut [u8], width: u32, region: Rect, background: [u
     }
 }
 
-/// Copy one XRGB8888 row, forcing every output alpha byte to `0xFF` in the
-/// same pass. `row_len` is always a multiple of 4 bytes (one pixel).
-fn copy_xrgb_row_masked(out: &mut [u8], src: &[u8]) {
+/// Copy one XRGB8888 row, forcing every output alpha byte to `0xFF` and
+/// applying the layer's optional black-overlay dim in the same pass.
+fn copy_xrgb_row_masked(out: &mut [u8], src: &[u8], dim: u8) {
     debug_assert_eq!(out.len(), src.len());
     debug_assert_eq!(out.len() % 4, 0);
+    if dim != 0 {
+        let keep = 255 - u32::from(dim);
+        let chunks = out.as_chunks_mut::<4>().0.iter_mut();
+        for (d, s) in chunks.zip(src.as_chunks::<4>().0) {
+            (0..3).for_each(|i| d[i] = dim_channel(s[i], keep));
+            d[3] = 0xFF;
+        }
+        return;
+    }
     const ALPHA_16: u128 = 0xFF00_0000_FF00_0000_FF00_0000_FF00_0000;
     const ALPHA_4: u32 = 0xFF00_0000;
     let len = out.len();
@@ -456,6 +482,10 @@ pub fn compose_damage_into_with_background(
     if region.is_empty() {
         return true;
     }
+    let background = match layers.iter().map(|layer| layer.meta.dim).max().unwrap_or(0) {
+        0 => background,
+        dim => dim_color(background, dim),
+    };
     // The background is unobservable when a valid opaque XRGB layer covers
     // the entire clipped damage region: that layer (or a higher one) writes
     // every pixel in the region regardless of what is underneath it.
@@ -509,6 +539,7 @@ fn composite_layer_in_region(
                 copy_xrgb_row_masked(
                     &mut out[dst..dst + row_bytes],
                     &layer.pixels[src..src + row_bytes],
+                    layer.meta.dim,
                 );
             }
         }
@@ -519,7 +550,19 @@ fn composite_layer_in_region(
                     let sx = (ox - start_x) as usize;
                     let src = (sy * (lw as usize) + sx) * 4;
                     let dst = ((oy as usize) * (width as usize) + ox as usize) * 4;
-                    let s = &layer.pixels[src..src + 4];
+                    let mut s = [
+                        layer.pixels[src],
+                        layer.pixels[src + 1],
+                        layer.pixels[src + 2],
+                        layer.pixels[src + 3],
+                    ];
+                    if layer.meta.dim != 0 {
+                        let keep = 255 - u32::from(layer.meta.dim);
+                        for channel in &mut s[..3] {
+                            *channel = dim_channel(*channel, keep);
+                        }
+                    }
+                    let s = &s;
                     let a = s[3] as u32;
                     if a == 0 {
                         continue;
@@ -602,6 +645,7 @@ pub(crate) mod tests {
             src_x: 0,
             src_y: 0,
             clip: ClipRect::NONE,
+            dim: 0,
         }
     }
 
@@ -736,6 +780,7 @@ pub(crate) mod tests {
             src_x: 0,
             src_y: 0,
             clip: ClipRect::NONE,
+            dim: 0,
         }
     }
 

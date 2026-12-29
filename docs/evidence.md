@@ -12992,8 +12992,10 @@ no host devices, no Python). Artifacts are fresh under `lab/artifacts/`.
 
 - **Scope / behavior.** Pure WM named special workspaces (max 8, names
   1..=32 ASCII alphanumeric/`_`/`-`, slots 10..17, one active overlay) with
-  `ToggleSpecial`/`MoveToSpecial`, hidden-unless-active effective workspace,
-  per-special order/dwindle tree/layout/focus, focus-step/swap/directional/
+  `ToggleSpecial`/`MoveToSpecial`, hidden-unless-active effective workspace
+  (D190 later changed composition/visibility so the underlying normal
+  workspace stays composed/visible dimmed while a special is shown), per-special
+  order/dwindle tree/layout/focus, focus-step/swap/directional/
   focus-surface/scene/map using the effective workspace, normal-workspace
   switch clearing the overlay, empty-active-special auto-hide, and
   layout/equality/cache inclusion. Authority exposes `wm_special_active`,
@@ -13442,8 +13444,9 @@ no host devices, no Python). Artifacts are fresh under `lab/artifacts/`.
   hidden A/B not visible, workspace 1 remembered B retained); C on workspace 2
   (only C focused; B remembered on ws1 and C on ws2); back to workspace 1
   (only B focused, C hidden remembered); named
-  special shown with C (only C focused/visible, normal windows hidden/
-  unfocused, special visible_count 1, workspace remembered C); special hidden
+  special shown with C (D190 updated: underlying normal workspace A/B are
+  composed visible dimmed alongside special C; only C focused, ws1
+  visible_count 2, ws11 visible_count 1, special remembered C); special hidden
   (B restored, C hidden remembered); all clients disconnected (empty/zero
   focused/no remembered). Second test: base A+B, exclusive top layer owns
   keyboard focus (zero ordinary focused, A/B visible, remembered B), layer
@@ -13631,3 +13634,129 @@ no host devices, no Python). Artifacts are fresh under `lab/artifacts/`.
   state changes, unsupported/oversized payloads are accepted/substituted/
   partially delivered, lock engaging/locked or non-focused/exclusive-layer
   targets receive events, or application acceptance is claimed.
+
+### D190 evidence — dimmed underlying workspace beneath active special workspace
+
+- **Pinned config evidence (lab image fixture, read-only).**
+  `/usr/share/omarchy` v4.6.3 commit
+  `470ba00c2fc246eaa5903863d9a81c48225687e1`:
+  `default/hypr/qconsole.lua:1-4` "The Quake console: a dimmed overlay that
+  drops down over whatever workspace you are on"; `:7` `local share = 0.5`;
+  `:13` `local box = 2`; `:35-39` `hl.config({ decoration = { dim_special =
+  0.6 } })`; `:56-65` `hl.workspace_rule({ workspace = "special:qconsole",
+  gaps_in = 0, gaps_out = { top = 0, right = side, bottom = bottom, left =
+  side }, no_border = true })`; `:74-82` `alone()` counts non-floating windows
+  `<= 1`; `:112-118` `tall = math.floor(height * share)`, `wide =
+  math.min(width, tall * box)` when alone else `width`, `side =
+  math.floor((width - wide) / 2)`, `bottom = math.floor(height - tall)`;
+  `:147` `cover(0, 0)` fallback; `:200-201` slide animation (SKIP).
+  `default/hypr/looknfeel.lua:160` `hide_special_on_workspace_change = true`
+  (general gaps 5/10, border 2, active `33ccff`, inactive `595959`);
+  `default/hypr/bindings/tiling.lua:32-36` the four pinned binds. Pinned
+  Hyprland source (`src/render/Renderer.cpp` commit `11cbc6c5...`) renders
+  normal windows -> full-screen black rect alpha `dim_special` -> special
+  windows -> Top/Overlay layers; `Monitor.cpp` sets dim active/0 and keeps
+  special + normal visible with focus transfer.
+- **Semantics implemented.** `SPECIAL_DIM_ALPHA = 153` = `round(0.6 * 255)`
+  as bounded per-layer `LayerMeta.dim` (internal worker IPC v7 -> v8).
+  Composite regular-layer z-order: current-normal tiled < current-normal
+  floating < active-special tiled < active-special floating, then Top/Overlay
+  layers. Current-normal windows and Background/Bottom layers carry dim 153;
+  active-special windows, Top/Overlay layers, lock and unmanaged/capture paths
+  carry 0. Software renderer dims per channel `round(c*(255-dim)/255)` (XRGB
+  output alpha forced `FF`; premultiplied ARGB dimmed before blend; border and
+  background dimmed); GL worker dims imported pixels and includes `dim` in
+  scene-content equality. Visibility truth: `visible_with_dim`/
+  `visible_windows` include the dimmed underlying normal workspace plus special
+  windows; `displayed_windows` (effective workspace only) drives input routing
+  and validate preview; `focused` stays at most one window on the effective
+  special workspace; hidden normal windows retain remembered focus and receive
+  no input; empty special auto-hide, hide focus restoration, workspace
+  navigation, lock frame replacement and Quickshell `activespecial` events are
+  unchanged. qconsole geometry for `special:qconsole`:
+  `tall = area.height/2`, `wide = min(area.width, tall*2)` when tiled windows
+  `<= 1` else `area.width`, `side = (area.width-wide)/2`, top-anchored at
+  `(area.x+side, area.y)`, `gaps_in=0`, no border; floating qconsole uses the
+  existing floating rect with 0 border; scratchpad/normal keep global gaps and
+  border.
+- **Independent pixel/geometry/recovery/lock evidence.**
+  `core::wm` unit (`shell-1798561708`, 23/0): visible_with_dim ordering/dims
+  `[(A,153),(B,153)]` hidden normal vs shown special `[(A,153),(B,0)]`,
+  `displayed_windows` only special, qconsole `40,0,240x120` single tiled /
+  full-width two windows, pinned-style scratchpad `12,12,296x216`, floating
+  qconsole `53,40,213x160`, floating scratchpad `55,42,209x156` preserved
+  across hide. Real-SHM `tests/wm.rs`
+  `wm_qconsole_dimmed_underlying_composition_geometry_recovery_and_lock`
+  (`shell-1798561715`, 1/0): independent oracle verifies underlying normal
+  client pixels present but exactly `dim_color(153)` while qconsole client
+  pixels are exact undimmed on top; qconsole geometry asserted; hide restores
+  underlying pixels exact; worker SIGKILL recovery preserves the exact dimmed
+  composition and the original connection commits a distinct frame; an
+  underlying update while qconsole is shown composes dimmed; lock replaces all
+  ordinary/special pixels (lock frame) and unlock restores the dimmed scene.
+  Updated `wm_special_workspace_scratchpad_toggle_move_visibility_recovery_and_lock`
+  (`shell-1798561714`, 1/0) covers dimmed underlying scratchpad + empty
+  special toggle + focus + recovery + lock. `tests/focus_reporting.rs`
+  (`shell-1798561706`, 2/0): special shown reports underlying A/B visible
+  unfocused, ws1 `visible_count` 2, ws11 `visible_count` 1, only special
+  window `focused: true`, at-most-one invariants across inspect/status/
+  omarchy-state preserved; lock zero focused/false visibility; worker recovery
+  exact signature. `tests/control_plane.rs` (`shell-1798561713`, 12/0).
+- **Real-app court evidence.** `lua-adapter-court-1798561719` PASS (real foot
+  1.29.0 + unmodified pinned Omarchy Lua, 206 records = 67 native + 88 aliases
+  + 51 globals, 46 skipped): two normal feet then `SUPER+SHIFT+code:49` moves
+  one into `special:qconsole`; `SUPER+code:49` shows qconsole panel geometry
+  `40,0,240x120` over the dimmed normal foot (`12,12,296x216`, both visible,
+  focus qconsole); independent exact pixel oracle verifies normal-workspace
+  pixel at `20,180` equals `dim_color(153)` of the prior undimmed pixel and
+  panel pixel at `270,110` matches the prior special foot pixel undimmed; hide
+  restores underlying frame byte-exact; re-show then `SUPER+SHIFT+1` returns
+  both feet to workspace 1 at `141x216`. `omarchy-court-1798561858` PASS 9/0
+  (real pinned shell + adapter: qconsole overlay produces outside-bar diff
+  68,075 px vs bar diff 8,285 px, proving shell workspace/background layers
+  are dimmed under the special; scratchpad show yields non-bar scene change;
+  all other real-shell cases unchanged). `usability-court-1798562116` and
+  `-1798562357` PASS 1/0 each (4 expected system-effect SKIPs); `wm-court-
+  1798562041` 2/0; `lock-court-1798562042` 4/0; `capture-court-1798562058`
+  1/0; `test-1798562264` **621 passed / 0 failed / 49 ignored** (86 s, peak
+  2,745,475,072 B, swap.max=0, oom_kill=0); `doctor-1798562261` PASS;
+  `fmt-fix-1798562092`/`fmt-1798562087`/`clippy-1798562095` PASS;
+  `architecture_budget` (`shell-1798561707`, 6/0).
+- **Reference court — SKIP (BLOCKED).** `./lab/run compat-court --mode
+  reference` (`compat-court-1798562132`) observed `PIKES-COMPAT:
+  mode=reference-container result=BLOCKED exit_code=134 wayland_socket=no
+  dev_dri=absent seatd_sock=absent reason=terminate called after throwing an
+  instance of 'std::runtime_error'; what(): CBackend::create() failed!`. No
+  cached reference guest could create a headless backend; no new image was
+  built (no authorized package/image additions). Pinned static config/source
+  above was used as the reference; live paired geometry/visibility/dim probe
+  is SKIP.
+- **Budget/footprint (fresh, `budget-1798562152` PASS, `footprint-1798562211`
+  PASS).** Authority production **43,425 / 43,600 SLOC** (+100; 49 files; 175
+  headroom; top `src/session/mod.rs` sloc 5,400 raw **6,708/6,830**;
+  `core/wm.rs` **2,126**; `ipc.rs` **1,302**; `session/surface.rs` **3,076**;
+  `core/mod.rs` **1,695**; `session/control_plane.rs` **1,918**); renderer
+  **1,978/1,980** (+42; 2 SLOC headroom, ceiling unchanged); nested presenter
+  1,268/1,300; adapter Rust 4,292/4,400; Lua shim 798/800; client presentation
+  3,164/3,300; deployment **54,127 / 54,400 SLOC** (+142); authority
+  unstripped **36,595,536/37,300,000 B** (+45,112 B); stripped **4,287,568 /
+  4,300,000 B** (+6,848 B; 12,432 B headroom); deployment stripped
+  **5,444,536 / 5,500,000 B** (+6,848 B; ceiling unchanged); Lua adapter
+  2,115,144/626,816 B and Hyprland adapter 1,966,496/530,152 B unchanged;
+  deps 64/70/125; ready RSS 5,496/6,144 KiB (budget), baseline 5,508/6,144
+  KiB (footprint); idle CPU 0 ns / 0 ctx; swap.max=0, oom_kill=0; pre-existing
+  informational `split_cpu_budget_5pct=FAIL` unchanged; perf/interference
+  gates pass. No budget ceiling revised.
+- **Remaining unverified / SKIPs.** Paired Hyprland reference probe BLOCKED as
+  above; qconsole slide animations (`qconsole.lua:200-201`),
+  `workspace.created` agent seeding (`:26-30`), general window rules/Lua
+  callbacks, multi-monitor scale/transform/reserved areas, physical
+  GPU/DRM/seat/login and semi-transparent ARGB compositing-order parity are
+  NOT implemented/unverified. qconsole geometry verified on the single
+  320x240 headless output with pinned style, not arbitrary resolutions/DPIs.
+- **Reverse if:** underlying normal workspace omitted/undimmed, dim != 153 or
+  leaks onto special/Top/Overlay/lock, qconsole geometry/border diverges from
+  the pinned rule, hidden normal windows focus/input or two `focused: true`
+  windows, lock leaks pixels, worker recovery loses dimmed composition or
+  original connection, or empty toggle/hide focus restoration/navigation/
+  Quickshell `activespecial` events regress.

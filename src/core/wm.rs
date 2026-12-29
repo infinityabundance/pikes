@@ -89,6 +89,10 @@ pub const WORKSPACE_COUNT: usize = 10;
 pub const MAX_SPECIAL_WORKSPACES: usize = 8;
 /// Bounded special workspace name length.
 pub const MAX_SPECIAL_NAME_BYTES: usize = 32;
+/// Pinned Omarchy `default/hypr/qconsole.lua` `decoration.dim_special = 0.6`
+/// rendered by Hyprland as a full-screen black overlay (alpha `round(0.6*255)`)
+/// between the normal workspace and the active special workspace.
+pub const SPECIAL_DIM_ALPHA: u8 = 153;
 
 /// Validated bounded inline name for a named special workspace. `Copy` so the
 /// shared `WmCommand` vocabulary stays value-typed.
@@ -920,6 +924,54 @@ impl Wm {
 
     pub fn workspace_is_visible(&self, workspace: usize) -> bool {
         workspace == self.effective_workspace()
+            || (self.active_special.is_some() && workspace == self.current)
+    }
+
+    pub fn special_dim(&self) -> u8 {
+        if self.active_special.is_some() {
+            SPECIAL_DIM_ALPHA
+        } else {
+            0
+        }
+    }
+
+    fn is_qconsole_special(&self, workspace: usize) -> bool {
+        self.special_name_for(workspace) == Some("qconsole")
+    }
+
+    fn qconsole_panel(&self, workspace: usize, area: TileRect) -> TileRect {
+        if area.is_empty() {
+            return TileRect::default();
+        }
+        let tall = area.height / 2;
+        let tiled = self
+            .workspace_windows(workspace)
+            .iter()
+            .filter(|key| self.windows.get(key).is_some_and(|meta| !meta.floating))
+            .count();
+        let wide = if tiled <= 1 {
+            area.width.min(tall.saturating_mul(2))
+        } else {
+            area.width
+        };
+        let side = (area.width - wide) / 2;
+        TileRect::new(area.x.saturating_add(side as i32), area.y, wide, tall)
+    }
+
+    fn workspace_work_area(&self, workspace: usize, area: TileRect) -> TileRect {
+        if self.is_qconsole_special(workspace) {
+            self.qconsole_panel(workspace, area)
+        } else {
+            work_area(area, self.config.gaps_out)
+        }
+    }
+
+    pub fn workspace_border_size(&self, workspace: usize) -> u32 {
+        if self.is_qconsole_special(workspace) {
+            0
+        } else {
+            self.config.border_size
+        }
     }
 
     fn ensure_special_workspace(&mut self, name: SpecialWorkspaceName) -> Option<usize> {
@@ -1001,9 +1053,49 @@ impl Wm {
         out
     }
 
-    /// Windows on the displayed workspace in regular-layer stacking order.
+    /// Composed-scene windows in regular-layer stacking order: the active
+    /// special workspace overlays the current normal workspace, which stays
+    /// visible underneath dimmed by `SPECIAL_DIM_ALPHA`.
+    pub fn visible_with_dim(&self) -> Vec<(SurfaceKey, u8)> {
+        if let Some(special) = self.active_special_workspace() {
+            let mut out: Vec<(SurfaceKey, u8)> = self
+                .stacked_windows(self.current)
+                .into_iter()
+                .map(|key| (key, SPECIAL_DIM_ALPHA))
+                .collect();
+            out.extend(
+                self.stacked_windows(special)
+                    .into_iter()
+                    .map(|key| (key, 0)),
+            );
+            out
+        } else {
+            self.stacked_windows(self.current)
+                .into_iter()
+                .map(|key| (key, 0))
+                .collect()
+        }
+    }
+
+    /// Windows on the composed scene in regular-layer stacking order.
     pub fn visible_windows(&self) -> Vec<SurfaceKey> {
+        self.visible_with_dim()
+            .into_iter()
+            .map(|(key, _)| key)
+            .collect()
+    }
+
+    /// Windows of the effective (displayed/focusable) workspace only.
+    pub fn displayed_windows(&self) -> Vec<SurfaceKey> {
         self.stacked_windows(self.effective_workspace())
+    }
+
+    pub fn window_dim(&self, surface: SurfaceKey) -> u8 {
+        if self.active_special.is_some() && self.workspace_of(surface) == Some(self.current) {
+            SPECIAL_DIM_ALPHA
+        } else {
+            0
+        }
     }
 
     fn covers(outer: TileRect, inner: TileRect) -> bool {
@@ -1032,7 +1124,10 @@ impl Wm {
     ) -> Vec<(SurfaceKey, TileRect)> {
         let order = self.workspace_windows(workspace);
         let config = self.config;
-        let work = work_area(area, config.gaps_out);
+        let qconsole = self.is_qconsole_special(workspace);
+        let work = self.workspace_work_area(workspace, area);
+        let gaps_in = if qconsole { 0 } else { config.gaps_in };
+        let b = self.workspace_border_size(workspace);
         let mut tiled_rects: BTreeMap<SurfaceKey, TileRect> = BTreeMap::new();
         if !work.is_empty() {
             if let Some(tree) = self.workspaces.get(workspace).and_then(|w| w.tree.as_ref()) {
@@ -1044,9 +1139,8 @@ impl Wm {
                     f64::from(work.height),
                     &mut boxes,
                 );
-                let b = config.border_size;
                 for (key, node) in boxes {
-                    let visual = tiled_gaps_box(node, work, config.gaps_in);
+                    let visual = tiled_gaps_box(node, work, gaps_in);
                     tiled_rects.insert(key, inset_rect(visual, b, b, b, b));
                 }
             }
@@ -1062,13 +1156,7 @@ impl Wm {
             } else if meta.fullscreen == FullscreenMode::Maximized {
                 work
             } else if meta.floating {
-                let rect = inset_rect(
-                    floating_rect(area, floating_index),
-                    config.border_size,
-                    config.border_size,
-                    config.border_size,
-                    config.border_size,
-                );
+                let rect = inset_rect(floating_rect(area, floating_index), b, b, b, b);
                 floating_index += 1;
                 rect
             } else {
@@ -1455,11 +1543,12 @@ impl Wm {
         self.with_layout(workspace, output, area, |layout| layout.to_vec())
     }
 
-    /// Whether a window is part of the displayed workspace's presented scene.
+    /// Whether a window is part of the composed scene (current normal
+    /// workspace plus the active special workspace when shown).
     pub fn is_visible(&self, surface: SurfaceKey) -> bool {
         self.windows
             .get(&surface)
-            .is_some_and(|meta| meta.workspace == self.effective_workspace())
+            .is_some_and(|meta| self.workspace_is_visible(meta.workspace))
     }
 
     /// Structural layout equality (workspace orders/focus/current workspace and
@@ -1510,7 +1599,7 @@ impl Wm {
         }
         let workspace = self.effective_workspace();
         let previous_focus = self.focused_in(workspace);
-        let work = work_area(area, self.config.gaps_out);
+        let work = self.workspace_work_area(workspace, area);
         let Some(ws) = self.workspaces.get_mut(workspace) else {
             return false;
         };
@@ -1992,7 +2081,7 @@ impl Wm {
         };
         let workspace = meta.workspace;
         let now_floating = !meta.floating;
-        let work = work_area(area, self.config.gaps_out);
+        let work = self.workspace_work_area(workspace, area);
         if now_floating {
             if let Some(ws) = self.workspaces.get_mut(workspace) {
                 ws.remove_tiled(surface);
@@ -2055,7 +2144,7 @@ impl Wm {
         if meta.floating || meta.fullscreen != FullscreenMode::None {
             return false;
         }
-        let work = work_area(area, self.config.gaps_out);
+        let work = self.workspace_work_area(meta.workspace, area);
         if work.is_empty() {
             return false;
         }
@@ -2195,7 +2284,7 @@ impl Wm {
         else {
             return false;
         };
-        let work = work_area(area, self.config.gaps_out);
+        let work = self.workspace_work_area(target, area);
         let target_hint = self.focused_in(target);
         {
             let Some(src) = self.workspaces.get_mut(source) else {
@@ -3739,8 +3828,8 @@ mod tests {
         assert_eq!(wm.visible_windows(), vec![key(1), key(2)]);
         assert_eq!(wm.focused(), Some(key(2)));
 
-        // Toggling an empty scratchpad overlays an empty special workspace and
-        // hides the normal scene without losing its order/focus.
+        // Toggling an empty scratchpad keeps the underlying normal workspace
+        // visible (dimmed) without losing its order/focus.
         assert!(wm
             .apply_command_in(
                 WmCommand::ToggleSpecial(special("scratchpad")),
@@ -3752,10 +3841,15 @@ mod tests {
         assert_eq!(wm.active_special_workspace(), Some(WORKSPACE_COUNT));
         assert_eq!(wm.effective_workspace(), WORKSPACE_COUNT);
         assert_eq!(wm.workspace_slots(), WORKSPACE_COUNT + 1);
-        assert!(wm.visible_windows().is_empty());
+        assert_eq!(wm.visible_windows(), vec![key(1), key(2)]);
+        assert_eq!(
+            wm.visible_with_dim(),
+            vec![(key(1), SPECIAL_DIM_ALPHA), (key(2), SPECIAL_DIM_ALPHA)]
+        );
         assert_eq!(wm.focused(), None);
-        assert!(!wm.is_visible(key(1)) && !wm.workspace_is_visible(0));
+        assert!(wm.is_visible(key(1)) && wm.workspace_is_visible(0));
         assert!(wm.workspace_is_visible(WORKSPACE_COUNT));
+        assert!(wm.displayed_windows().is_empty());
         assert_eq!(wm.current_workspace(), 0);
 
         // Toggling it off restores the normal scene and remembered focus.
@@ -3796,7 +3890,8 @@ mod tests {
         let normal_layout = wm.layout_in_output(0, output, area);
         assert_eq!(normal_layout, vec![(key(1), TileRect::new(0, 0, 320, 240))]);
 
-        // Showing scratchpad swaps the visible scene/layout/focus.
+        // Showing scratchpad composes the dimmed normal window below the
+        // undimmed special window, with focus on the special window.
         assert!(wm
             .apply_command_in(
                 WmCommand::ToggleSpecial(special("scratchpad")),
@@ -3804,9 +3899,14 @@ mod tests {
                 area
             )
             .changed());
-        assert_eq!(wm.visible_windows(), vec![key(2)]);
+        assert_eq!(wm.visible_windows(), vec![key(1), key(2)]);
+        assert_eq!(
+            wm.visible_with_dim(),
+            vec![(key(1), SPECIAL_DIM_ALPHA), (key(2), 0)]
+        );
         assert_eq!(wm.focused(), Some(key(2)));
-        assert!(wm.is_visible(key(2)) && !wm.is_visible(key(1)));
+        assert!(wm.is_visible(key(2)) && wm.is_visible(key(1)));
+        assert_eq!(wm.displayed_windows(), vec![key(2)]);
         assert_eq!(wm.layout_in_output(0, output, area), normal_layout);
 
         // Structural layout equality reflects active/membership changes.
@@ -3842,7 +3942,11 @@ mod tests {
             )
             .changed());
         assert_eq!(renamed.active_special(), Some("scratchpad"));
-        assert_eq!(renamed.visible_windows(), vec![key(2)]);
+        assert_eq!(renamed.visible_windows(), vec![key(1), key(2)]);
+        assert_eq!(
+            renamed.visible_with_dim(),
+            vec![(key(1), SPECIAL_DIM_ALPHA), (key(2), 0)]
+        );
 
         // Focus cycling/swap operate on the displayed special workspace.
         let mut two = Wm::new();
@@ -3913,6 +4017,95 @@ mod tests {
             .changed());
         assert_eq!(two.visible_windows(), vec![key(2), key(1)]);
         assert_eq!(two.focused(), Some(key(1)));
+    }
+
+    #[test]
+    fn special_workspace_qconsole_geometry_matches_pinned_rule() {
+        let (output, area) = wm_area();
+        let style = WmConfig {
+            gaps_in: 5,
+            gaps_out: 10,
+            border_size: 2,
+            active_border: 0x33ccff,
+            inactive_border: 0x595959,
+        };
+        let mut wm = Wm::new();
+        wm.set_config(style);
+        assert!(wm
+            .apply_command_in(WmCommand::ToggleSpecial(special("qconsole")), output, area)
+            .changed());
+        let qconsole = WORKSPACE_COUNT;
+        assert_eq!(wm.workspace_border_size(qconsole), 0);
+        assert!(wm.map_window_in(key(1), output, area));
+        assert_eq!(
+            wm.layout_in_output(qconsole, output, area),
+            vec![(key(1), TileRect::new(40, 0, 240, 120))]
+        );
+        assert!(wm.map_window_in(key(2), output, area));
+        assert_eq!(
+            wm.layout_in_output(qconsole, output, area),
+            vec![
+                (key(1), TileRect::new(0, 0, 160, 120)),
+                (key(2), TileRect::new(160, 0, 160, 120)),
+            ]
+        );
+        // Scratchpad uses the global gaps/border, not the qconsole panel.
+        let mut scratch = Wm::new();
+        scratch.set_config(style);
+        assert!(scratch
+            .apply_command_in(
+                WmCommand::ToggleSpecial(special("scratchpad")),
+                output,
+                area
+            )
+            .changed());
+        assert!(scratch.map_window_in(key(1), output, area));
+        assert_eq!(
+            scratch.layout_in_output(WORKSPACE_COUNT, output, area),
+            vec![(key(1), TileRect::new(12, 12, 296, 216))]
+        );
+        // Floating qconsole window keeps the bounded floating rect and no border.
+        assert!(wm.toggle_floating(Some(key(2))));
+        let rect = wm
+            .rect_for(key(2), output, area)
+            .expect("floating qconsole rect");
+        assert_eq!(rect, TileRect::new(53, 40, 213, 160));
+        // Floating scratchpad windows retain floating geometry across show/hide.
+        let mut floating = Wm::new();
+        floating.set_config(style);
+        assert!(floating.map_window_in(key(1), output, area));
+        assert!(floating.toggle_floating(Some(key(1))));
+        assert!(floating.is_floating(key(1)));
+        assert!(floating
+            .apply_command_in(
+                WmCommand::MoveToSpecial {
+                    window: Some(key(1)),
+                    target: special("scratchpad"),
+                    follow: true,
+                },
+                output,
+                area,
+            )
+            .changed());
+        assert_eq!(floating.active_special(), Some("scratchpad"));
+        assert!(floating.is_floating(key(1)));
+        assert_eq!(
+            floating.rect_for(key(1), output, area),
+            Some(TileRect::new(55, 42, 209, 156))
+        );
+        assert!(floating
+            .apply_command_in(
+                WmCommand::ToggleSpecial(special("scratchpad")),
+                output,
+                area
+            )
+            .changed());
+        assert_eq!(floating.active_special(), None);
+        assert!(floating.is_floating(key(1)));
+        assert_eq!(
+            floating.rect_for(key(1), output, area),
+            Some(TileRect::new(55, 42, 209, 156))
+        );
     }
 
     #[test]

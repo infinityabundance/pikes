@@ -445,8 +445,8 @@ fn derived_focus_remembered_visible_workspaces_special_and_empty() {
     );
     assert_focus_invariants(&sess, "back to workspace 1");
 
-    // Special workspace shown with C: only C is focused and visible; normal
-    // workspace windows remain remembered but hidden and unfocused.
+    // Special workspace shown with C: C is focused, while the underlying
+    // normal workspace windows stay composed/visible but unfocused.
     ctl_ok(
         &sess,
         &format!("omarchy-move-window {id_c} special:scratchpad follow"),
@@ -469,9 +469,14 @@ fn derived_focus_remembered_visible_workspaces_special_and_empty() {
     ));
     let a = window_by_app(&special, "pikes.focus.a");
     let b = window_by_app(&special, "pikes.focus.b");
-    assert!(!bool_field(a, "visible") && !bool_field(a, "focused"));
-    assert!(!bool_field(b, "visible") && !bool_field(b, "focused"));
+    assert!(bool_field(a, "visible") && !bool_field(a, "focused"));
+    assert!(bool_field(b, "visible") && !bool_field(b, "focused"));
     assert!(bool_field(b, "remembered_focus"));
+    let normal1 = array_field(&special, "workspaces")
+        .iter()
+        .find(|ws| u64_field(ws, "id") == 1)
+        .expect("workspace 1 entry");
+    assert_eq!(u64_field(normal1, "visible_count"), 2);
     let special11 = array_field(&special, "workspaces")
         .iter()
         .find(|ws| u64_field(ws, "id") == 11)

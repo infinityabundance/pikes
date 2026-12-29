@@ -303,6 +303,9 @@ pub struct Layer {
     pub src_x: i32,
     pub src_y: i32,
     pub clip: ClipRect,
+    /// Black overlay alpha applied to this layer only (`0` normal, `153`
+    /// pinned Omarchy `decoration:dim_special = 0.6`). Bounded `u8`.
+    pub dim: u8,
 }
 
 impl Layer {
@@ -1967,6 +1970,7 @@ mod tests {
             src_x: 0,
             src_y: 0,
             clip: ClipRect::NONE,
+            dim: 0,
         }
     }
 
@@ -2742,6 +2746,7 @@ mod tests {
                                 src_x: 0,
                                 src_y: 0,
                                 clip: ClipRect::NONE,
+                                dim: 0,
                             },
                         }
                     }

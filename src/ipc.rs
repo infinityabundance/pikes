@@ -23,12 +23,12 @@ use crate::core::{
 };
 
 pub const IPC_MAGIC: u32 = 0x5049_4B53; // "PIKS" little endian
-pub const IPC_VERSION: u16 = 7;
+pub const IPC_VERSION: u16 = 8;
 pub const IPC_HEADER_LEN: usize = 64;
-const LAYER_RECORD_LEN: usize = 96;
-const ARENA_LAYER_RECORD_LEN: usize = 112;
-const PRESENT_PAYLOAD_LEN: usize = 72;
-const PRESENT_ARENA_PAYLOAD_LEN: usize = 88;
+const LAYER_RECORD_LEN: usize = 100;
+const ARENA_LAYER_RECORD_LEN: usize = 116;
+const PRESENT_PAYLOAD_LEN: usize = 76;
+const PRESENT_ARENA_PAYLOAD_LEN: usize = 92;
 const PRESENTED_PAYLOAD_LEN: usize = 16;
 const MAX_ERROR_TEXT: usize = 512;
 
@@ -77,6 +77,8 @@ pub struct LayerMeta {
     pub src_y: i32,
     /// Optional destination clip (zero width/height = unclipped).
     pub clip: ClipRect,
+    /// Per-layer black overlay alpha (`0` normal, `153` = 0.6 dim).
+    pub dim: u8,
 }
 
 /// Presentation-path work counters reported with `Presented`. They are
@@ -478,6 +480,7 @@ fn encode_layer_meta(out: &mut Vec<u8>, meta: &LayerMeta) {
     put_i32(out, meta.clip.y);
     put_u32(out, meta.clip.width);
     put_u32(out, meta.clip.height);
+    put_u32(out, u32::from(meta.dim));
 }
 
 fn decode_border(cur: &mut Cursor<'_>) -> Result<BorderStyle, IpcError> {
@@ -509,6 +512,7 @@ fn decode_layer_meta(cur: &mut Cursor<'_>) -> Result<LayerMeta, IpcError> {
         width: cur.u32()?,
         height: cur.u32()?,
     };
+    let dim = u8::try_from(cur.u32()?).map_err(|_| IpcError::Protocol("invalid dim"))?;
     let format =
         PixelFormat::from_wl(format_raw).ok_or(IpcError::Protocol("unsupported pixel format"))?;
     let meta = LayerMeta {
@@ -530,6 +534,7 @@ fn decode_layer_meta(cur: &mut Cursor<'_>) -> Result<LayerMeta, IpcError> {
         src_x,
         src_y,
         clip,
+        dim,
     };
     validate_layer_meta(&meta)?;
     Ok(meta)
@@ -581,6 +586,7 @@ pub fn encode_message_into(msg: &Message, out: &mut Vec<u8>) -> Result<(), IpcEr
             put_i32(out, layer.clip.y);
             put_u32(out, layer.clip.width);
             put_u32(out, layer.clip.height);
+            put_u32(out, u32::from(layer.dim));
             (
                 KIND_PRESENT,
                 *epoch,
@@ -754,6 +760,7 @@ pub fn encode_message_into(msg: &Message, out: &mut Vec<u8>) -> Result<(), IpcEr
             put_i32(out, layer.clip.y);
             put_u32(out, layer.clip.width);
             put_u32(out, layer.clip.height);
+            put_u32(out, u32::from(layer.dim));
             put_u64(out, *offset);
             put_u64(out, *len);
             (
@@ -920,6 +927,8 @@ pub fn decode_message(
                 width: payload.u32()?,
                 height: payload.u32()?,
             };
+            let dim =
+                u8::try_from(payload.u32()?).map_err(|_| IpcError::Protocol("invalid dim"))?;
             let format = PixelFormat::from_wl(format_raw)
                 .ok_or(IpcError::Protocol("unsupported pixel format"))?;
             let layer = LayerMeta {
@@ -941,6 +950,7 @@ pub fn decode_message(
                 src_x,
                 src_y,
                 clip,
+                dim,
             };
             validate_layer_meta(&layer)?;
             Message::Present { epoch, seq, layer }
@@ -1048,6 +1058,8 @@ pub fn decode_message(
                 width: payload.u32()?,
                 height: payload.u32()?,
             };
+            let dim =
+                u8::try_from(payload.u32()?).map_err(|_| IpcError::Protocol("invalid dim"))?;
             let offset = payload.u64()?;
             let len = payload.u64()?;
             let format = PixelFormat::from_wl(format_raw)
@@ -1071,6 +1083,7 @@ pub fn decode_message(
                 src_x,
                 src_y,
                 clip,
+                dim,
             };
             validate_arena_slice(&layer, offset, len)?;
             Message::PresentArena {
@@ -1394,6 +1407,7 @@ mod tests {
             src_x: 0,
             src_y: 0,
             clip: ClipRect::NONE,
+            dim: 0,
         }
     }
 

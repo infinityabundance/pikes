@@ -2934,3 +2934,45 @@ D56/D58/D59/D61/D62/D63/D64/D65/D66/D67/D68/D73/D82/D83/D84/D85/D86/D87/D88/D89/
   perf/interference gates pass (pre-existing informational
   `split_cpu_budget_5pct=FAIL` unchanged). See `docs/decisions.md` D189,
   `docs/evidence.md` D189 and `docs/contracts.md` §90.
+
+## D190 measured addition — dimmed underlying workspace beneath active special workspace
+
+- **Measured delta (D189 baseline -> D190; `budget-1798562152` PASS,
+  `footprint-1798562211` PASS, `doctor-1798562261` PASS, fmt/clippy PASS,
+  `test-1798562264` 621/0/49):** authority production **43,325 -> 43,425 /
+  43,600 SLOC** (+100; 49 files; headroom 275 -> 175); top module
+  `src/session/mod.rs` sloc 5,400 and raw **6,702 -> 6,708 / 6,830**;
+  `core/wm.rs` 2,126, `ipc.rs` 1,302, `session/surface.rs` 3,076,
+  `core/mod.rs` 1,695, `session/control_plane.rs` 1,918; renderer **1,936 ->
+  1,978 / 1,980 SLOC** (+42; headroom 2 SLOC, ceiling unchanged); nested
+  presenter 1,268/1,300; adapter Rust 4,292/4,400; Lua shim 798/800; client
+  presentation 3,164/3,300; deployment **53,985 -> 54,127 / 54,400 SLOC**
+  (+142; headroom 415 -> 273). Authority unstripped **36,550,424 ->
+  36,595,536 / 37,300,000 B** (+45,112 B); stripped **4,280,720 -> 4,287,568 /
+  4,300,000 B** (+6,848 B; headroom 12,432 B; ceiling unchanged); deployment
+  stripped **5,437,688 -> 5,444,536 / 5,500,000 B** (+6,848 B; headroom
+  55,464 B); Lua adapter 2,115,144/626,816 B and Hyprland adapter
+  1,966,496/530,152 B unchanged; deps 64/70/125; ready RSS 5,496/6,144 KiB
+  (budget), baseline 5,508/6,144 KiB (footprint); idle CPU 0 ns / 0 ctx;
+  swap.max=0, oom_kill=0.
+- **No ceiling revised.** The bounded `LayerMeta.dim: u8` field, software/GL
+  dim composition, qconsole work-area/border rule and special overlay
+  visibility fit all existing ceilings. Renderer now has only 2 SLOC headroom
+  (`1,978/1,980`): further renderer edits require consolidation or a
+  deliberate measured revision; no code was moved/excluded.
+- **Fresh validation:** `doctor-1798562261` PASS; `fmt-fix-1798562092`/
+  `fmt-1798562087`/`clippy-1798562095` PASS; focused `shell-1798561708`
+  core::wm 23/0, `-1798561706` focus_reporting 2/0, `-1798561707`
+  architecture_budget 6/0, `-1798561714` wm special 1/0, `-1798561715` wm
+  qconsole 1/0, `-1798561713` control_plane 12/0; `wm-court-1798562041` 2/0;
+  `lock-court-1798562042` 4/0; `capture-court-1798562058` 1/0;
+  `lua-adapter-court-1798561719` PASS; `omarchy-court-1798561858` 9/0;
+  `usability-court-1798562116`/`-1798562357` PASS 1/0 each; full
+  `test-1798562264` 621/0/49 (peak 2,745,475,072 B, swap.max=0, oom_kill=0);
+  `budget-1798562152` PASS (peak 1,130,868,736 B, swap.max=0, oom_kill=0,
+  perf/interference gates PASS, pre-existing informational
+  `split_cpu_budget_5pct=FAIL` unchanged); `footprint-1798562211`
+  `budget_verdict=yes`. Reference court `compat-court-1798562132` BLOCKED
+  (`CBackend::create() failed!`; no authorized new image build). See
+  `docs/decisions.md` D190, `docs/evidence.md` D190 and `docs/contracts.md`
+  §91.

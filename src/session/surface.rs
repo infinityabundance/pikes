@@ -1105,6 +1105,8 @@ impl SessionState {
         layer.src_y = placed.src_y;
         layer.border = placed.border;
         layer.clip = placed.clip;
+        let root = hierarchy.root_of(key).unwrap_or(key);
+        layer.dim = wm.window_dim(root);
         Some(layer)
     }
 
@@ -1337,7 +1339,8 @@ impl SessionState {
         removals: &BTreeSet<SurfaceKey>,
     ) -> Vec<Layer> {
         let mut out = Vec::new();
-        let push_layer_surface = |key: SurfaceKey, out: &mut Vec<Layer>| {
+        let special_dim = wm.special_dim();
+        let push_layer_surface = |key: SurfaceKey, dim: u8, out: &mut Vec<Layer>| {
             let base = match commits.iter().rev().find(|layer| layer.surface == key) {
                 Some(layer) => *layer,
                 None => match self.core.scene.get(&key) {
@@ -1345,14 +1348,15 @@ impl SessionState {
                     None => return,
                 },
             };
-            if let Some(layer) = self.layer_layer_for_in(layers, key, base) {
+            if let Some(mut layer) = self.layer_layer_for_in(layers, key, base) {
+                layer.dim = dim;
                 out.push(layer);
                 self.push_popup_tree(hierarchy, key, wm, layers, commits, out);
             }
         };
         for kind in [LayerKind::Background, LayerKind::Bottom] {
             for key in layers.mapped_in_layer(kind) {
-                push_layer_surface(key, &mut out);
+                push_layer_surface(key, special_dim, &mut out);
             }
         }
         let push_root = |key: SurfaceKey, out: &mut Vec<Layer>| {
@@ -1378,11 +1382,14 @@ impl SessionState {
                 },
             };
             if self.config.wm_enabled {
-                if let Some(layer) = self.wm_layer_for_in(wm, layers, key, base) {
+                if let Some(mut layer) = self.wm_layer_for_in(wm, layers, key, base) {
+                    layer.dim = wm.window_dim(key);
                     out.push(layer);
                 }
             } else {
-                out.push(base);
+                let mut layer = base;
+                layer.dim = 0;
+                out.push(layer);
             }
         };
         if self.config.wm_enabled {
@@ -1423,7 +1430,7 @@ impl SessionState {
         }
         for kind in [LayerKind::Top, LayerKind::Overlay] {
             for key in layers.mapped_in_layer(kind) {
-                push_layer_surface(key, &mut out);
+                push_layer_surface(key, 0, &mut out);
             }
         }
         out
@@ -2426,6 +2433,7 @@ impl SessionState {
                     src_x: 0,
                     src_y: 0,
                     clip: ClipRect::NONE,
+                    dim: 0,
                 })
             }
             Err(reason) => {

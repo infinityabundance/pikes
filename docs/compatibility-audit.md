@@ -1197,3 +1197,40 @@ values must be `verified:<outcome>[:<mechanism>]` in the differential gate.
   31,182 B) for the required text contract/schema metadata; see
   `docs/decisions.md` D189, `docs/evidence.md` D189 and
   `docs/contracts.md` §90.
+- **D190 follow-up — dimmed underlying workspace beneath active special
+  workspace:** pinned `/usr/share/omarchy/default/hypr/qconsole.lua` (v4.6.3
+  `470ba00c...`) defines qconsole as a dimmed overlay with `dim_special=0.6`
+  (L35-39), `special:qconsole` `gaps_in=0`/per-side `gaps_out`/`no_border=true`
+  (L56-65), `share=0.5`/`box=2`/`alone()=tiled<=1` sizing (L7,13,74-82,112-118);
+  pinned Hyprland `Renderer.cpp` draws normal windows, a full-screen black
+  `dim_special` rect, special windows, then undimmed Top/Overlay layers, and
+  keeps both special+normal visible with focus transfer. D190 implements this
+  as a minimal scene-composition extension: bounded per-layer `LayerMeta.dim`
+  (internal worker IPC v8), `SPECIAL_DIM_ALPHA=153=round(0.6*255)` on current
+  normal-workspace windows and Background/Bottom layers, `0` on active special
+  windows/Top/Overlay/lock, overlay z-order normal tiled < normal floating <
+  special tiled < special floating; qconsole work area is the pinned
+  top-centered half-height panel (`wide=min(width,2*tall)` for <=1 tiled
+  window else full width, side `(width-wide)/2`, border 0, gaps_in 0) with
+  existing floating-rect fallback for floating windows; scratchpad/normal keep
+  global gaps/border. Visibility truth stays coherent: underlying normal
+  workspace windows are now composed `visible: true`/counted while special is
+  shown (they remain unfocused and receive no input; `displayed_windows` is
+  effective-workspace-only), actual `focused` remains at most the special's
+  window, remembered focus/hide restoration/empty auto-hide/workspace
+  navigation/Quickshell `activespecial` events/lock frame replacement/worker
+  SIGKILL recovery unchanged. Independent real-client/recovery/lock pixel
+  oracles (`tests/wm.rs`), real-foot Omarchy Lua court
+  `lua-adapter-court-1798561719` (panel `40,0,240x120` over dimmed
+  `12,12,296x216`, exact `dim_color(153)` pixel, byte-exact hide restore),
+  real-shell `omarchy-court-1798561858` 9/0 (outside-bar dim diff 68,075 px),
+  full test `test-1798562264` 621/0/49, `budget-1798562152`/`footprint-1798562211`
+  PASS with no ceiling revision. Paired Hyprland reference probe **SKIP**:
+  `compat-court-1798562132` reference-container BLOCKED exit 134
+  `CBackend::create() failed!` (no authorized new image build); static pinned
+  config/source used instead. Non-claims: qconsole slide animations,
+  `workspace.created` agent seeding, general window rules/callbacks,
+  multi-monitor scale/reserved areas, semi-transparent ARGB compositing-order
+  parity, physical GPU/DRM/seat/login not verified/implemented. See
+  `docs/decisions.md` D190, `docs/evidence.md` D190 and `docs/contracts.md`
+  §91.

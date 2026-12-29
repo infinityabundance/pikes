@@ -911,7 +911,6 @@ impl SessionState {
         visible: bool,
         stack_index: Option<u32>,
     ) -> Result<String, String> {
-        let current = self.wm.effective_workspace();
         let wm_tracked = self.wm.contains(key);
         let hidden_reason = if self.control_locked() {
             "locked_override"
@@ -919,7 +918,7 @@ impl SessionState {
             "not_mapped"
         } else if wm_tracked {
             match workspace {
-                Some(ws) if ws != current => "hidden_workspace",
+                Some(ws) if !self.wm.workspace_is_visible(ws) => "hidden_workspace",
                 Some(_) if tile.is_none_or(|t| t.is_empty()) => "tile_rect_empty",
                 Some(_) if visible => "visible",
                 _ => "not_mapped",
@@ -953,7 +952,7 @@ impl SessionState {
             "wm_focus"
         } else if wm_tracked {
             match workspace {
-                Some(ws) if ws != current => "workspace_hidden",
+                Some(ws) if !self.wm.workspace_is_visible(ws) => "workspace_hidden",
                 _ => "not_focused",
             }
         } else {
@@ -1250,7 +1249,7 @@ impl SessionState {
             let before_refs: Vec<&str> = order_before.iter().map(String::as_str).collect();
             let after_refs: Vec<&str> = order_after.iter().map(String::as_str).collect();
             let layout_after = simulation.after.layout_in_output(workspace, output, area);
-            let ws_visible = workspace == simulation.after.effective_workspace();
+            let ws_visible = simulation.after.workspace_is_visible(workspace);
             let mut layout_items = Vec::new();
             for (index, key) in order_after_keys.iter().enumerate() {
                 let tile = layout_after
@@ -1380,7 +1379,7 @@ impl SessionState {
             scene_changed = before_layers != after_layers;
             layout_bump = !simulation.before.layout_equal(&simulation.after);
             let mut visible_input = Vec::new();
-            for key in simulation.after.visible_windows() {
+            for key in simulation.after.displayed_windows() {
                 if let Some(tile) = simulation.after.rect_for(key, output, area) {
                     let mapping = self.wm_toplevel_input_mapping(key, tile);
                     if !mapping.is_empty() {

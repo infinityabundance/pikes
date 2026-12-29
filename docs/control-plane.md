@@ -332,7 +332,9 @@ same `authority_session_id`, `authority_state_generation`,
   `remembered_focus` is distinct workspace focus memory (renamed from the
   former workspace `focus` field and also exposed as a window boolean);
   `visible` is accepted composed-scene membership (hidden workspace/special
-  and locked ordinary windows false).
+  and locked ordinary windows false; D190/§91: while a named special is shown,
+  the current normal workspace remains composed dimmed beneath it, so its
+  windows are `visible: true`/counted but receive no input and stay unfocused).
   Floating windows use deterministic bounded 2/3 usable-area rects,
   fullscreen uses the full output rect, and the D172 native maximized mode
   uses the workspace work area (usable area minus `gaps_out`); all are

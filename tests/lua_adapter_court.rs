@@ -21,7 +21,9 @@ use std::process::{Child, ChildStdin, Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use common::{parse_wm_layout, wait_until, LockFixtureClient, SessionProc, WmLayoutEntry};
+use common::{
+    dim_color, parse_wm_layout, wait_until, LockFixtureClient, SessionProc, WmLayoutEntry,
+};
 use pikes::core::{OUTPUT_HEIGHT, OUTPUT_WIDTH};
 use rustix::process::{kill_process, Pid, Signal};
 
@@ -484,6 +486,28 @@ fn wait_quiet(sess: &SessionProc, what: &str) -> BTreeMap<String, String> {
         },
         what,
     )
+}
+
+fn wait_stable_output(sess: &SessionProc, what: &str) -> Vec<u8> {
+    let deadline = Instant::now() + STEP_BOUND;
+    let mut last: Option<Vec<u8>> = None;
+    let mut since = Instant::now();
+    loop {
+        if let Some((_, pixels)) = sess.read_output() {
+            if last.as_ref() == Some(&pixels) {
+                if since.elapsed() >= Duration::from_millis(120) {
+                    return pixels;
+                }
+            } else {
+                last = Some(pixels);
+                since = Instant::now();
+            }
+        }
+        if Instant::now() >= deadline {
+            panic!("timeout waiting for stable output {what}");
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
 }
 
 fn synth_modifiers(sess: &SessionProc, depressed: u32) {
@@ -1256,12 +1280,13 @@ fn external_real_lua_adapter_and_native_bindings_vertical_slice() {
         Some(first_key.clone())
     );
     // SUPER+S toggles scratchpad on: the moved foot window fills the overlay
-    // with exact tile geometry and focus; normal workspace entries hide.
+    // with exact tile geometry and focus while the dimmed normal window stays
+    // visible underneath.
     shortcut(&sess, MOD_SUPER, KEY_S);
     let (shown_special, shown_layout) = wait_wm(
         &sess,
         |l| {
-            visible_keys(l) == vec![second_key.clone()]
+            visible_keys(l) == vec![first_key.clone(), second_key.clone()]
                 && all_keys_for_workspace(l, 11) == vec![second_key.clone()]
                 && all_keys_for_workspace(l, 1) == vec![first_key.clone()]
                 && l.iter().any(|e| {
@@ -1274,14 +1299,22 @@ fn external_real_lua_adapter_and_native_bindings_vertical_slice() {
                         && e.tile_w == OUTPUT_WIDTH - 24
                         && e.tile_h == OUTPUT_HEIGHT - 24
                 })
-                && l.iter()
-                    .any(|e| e.key() == first_key && e.workspace == 1 && !e.visible)
+                && l.iter().any(|e| {
+                    e.key() == first_key
+                        && e.workspace == 1
+                        && e.visible
+                        && !e.focused
+                        && e.x == 12
+                        && e.y == 12
+                        && e.tile_w == OUTPUT_WIDTH - 24
+                        && e.tile_h == OUTPUT_HEIGHT - 24
+                })
         },
         "pinned SUPER+S shows scratchpad foot window",
     );
     assert_eq!(shown_special["wm_special_active"], "scratchpad");
     assert_eq!(shown_special["wm_special_count"], "1");
-    assert_eq!(shown_special["wm_visible"], "1");
+    assert_eq!(shown_special["wm_visible"], "2");
     assert_eq!(shown_special["wm_focus"], second_key);
     assert_eq!(shown_special["workspace"], "1");
     assert_eq!(shown_special["adapter_dispatch_queued"], special_queued);
@@ -1349,7 +1382,10 @@ fn external_real_lua_adapter_and_native_bindings_vertical_slice() {
     assert_eq!(special_recovered["wm_special_count"], "1");
     assert_eq!(special_recovered["wm_focus"], second_key);
     let recovered_layout = parse_wm_layout(&special_recovered).unwrap();
-    assert_eq!(visible_keys(&recovered_layout), vec![second_key.clone()]);
+    assert_eq!(
+        visible_keys(&recovered_layout),
+        vec![first_key.clone(), second_key.clone()]
+    );
     assert!(recovered_layout.iter().any(|e| {
         e.key() == second_key
             && e.workspace == 11
@@ -1362,7 +1398,7 @@ fn external_real_lua_adapter_and_native_bindings_vertical_slice() {
     }));
     assert!(recovered_layout
         .iter()
-        .any(|e| e.key() == first_key && e.workspace == 1 && !e.visible));
+        .any(|e| e.key() == first_key && e.workspace == 1 && e.visible && !e.focused));
     type_line(&sess, &[KEY_A, KEY_B, KEY_G]);
     wait_proof_count(
         &fx.proof,
@@ -1396,14 +1432,14 @@ fn external_real_lua_adapter_and_native_bindings_vertical_slice() {
         Some(second_key.clone())
     );
     // Pinned SUPER+code:49 toggles the separate empty qconsole overlay and
-    // back, hiding/restoring the normal workspace without losing focus.
+    // back, keeping the dimmed normal workspace composed without losing focus.
     shortcut(&sess, MOD_SUPER, KEY_CODE49);
     wait_status(
         &sess,
         |s| {
             s.get("wm_special_active") == Some(&"qconsole".to_string())
                 && s.get("wm_special_count") == Some(&"2".to_string())
-                && s.get("wm_visible") == Some(&"0".to_string())
+                && s.get("wm_visible") == Some(&"2".to_string())
         },
         "pinned SUPER+code:49 shows qconsole overlay",
     );
@@ -1418,7 +1454,144 @@ fn external_real_lua_adapter_and_native_bindings_vertical_slice() {
         },
         "pinned SUPER+code:49 hides qconsole overlay",
     );
-    let scratchpad_evidence = "pinned_super_s_scratchpad=yes,super_alt_s_move_follow_false=yes,super_s_restore=yes,special_kill_recovery=yes,super_shift_1_return=yes,pinned_code49_qconsole=yes";
+    // --- Pinned qconsole overlay with real foot windows: dimmed underlying
+    // workspace + top-half centered panel geometry from qconsole.lua. ---
+    wait_quiet(&sess, "qconsole real-foot baseline quiet");
+    let two_pixels = wait_stable_output(&sess, "two foot windows before qconsole");
+    let idx_old_special = (218 * OUTPUT_WIDTH as usize + 298) * 4;
+    let special_px: [u8; 4] = two_pixels[idx_old_special..idx_old_special + 4]
+        .try_into()
+        .expect("special foot pixel");
+    shortcut(&sess, MOD_SUPER_SHIFT, KEY_CODE49);
+    let (moved_status, moved_layout) = wait_wm(
+        &sess,
+        |l| {
+            visible_keys(l) == vec![first_key.clone()]
+                && all_keys_for_workspace(l, 12) == vec![second_key.clone()]
+                && l.iter().any(|e| {
+                    e.key() == first_key
+                        && e.workspace == 1
+                        && e.visible
+                        && e.focused
+                        && e.x == 12
+                        && e.y == 12
+                        && e.tile_w == OUTPUT_WIDTH - 24
+                        && e.tile_h == OUTPUT_HEIGHT - 24
+                })
+        },
+        "pinned SUPER+SHIFT+code:49 moves foot to hidden qconsole",
+    );
+    assert_eq!(moved_status["wm_special_active"], "-");
+    assert_eq!(moved_status["wm_special_count"], "2");
+    assert_eq!(moved_status["wm_visible"], "1");
+    assert_eq!(moved_status["wm_focus"], first_key);
+    assert_eq!(moved_status["adapter_dispatch_queued"], special_queued);
+    assert!(moved_layout
+        .iter()
+        .any(|e| e.key() == second_key && e.workspace == 12 && !e.visible));
+    wait_quiet(&sess, "qconsole hidden-underlay quiet");
+    let under_pixels = wait_stable_output(&sess, "underlying foot baseline");
+    let idx_under = (180 * OUTPUT_WIDTH as usize + 20) * 4;
+    let under_px: [u8; 4] = under_pixels[idx_under..idx_under + 4]
+        .try_into()
+        .expect("underlying foot pixel");
+    let expected_dim = dim_color(under_px, 153);
+    shortcut(&sess, MOD_SUPER, KEY_CODE49);
+    let (qconsole_foot_status, qconsole_foot_layout) = wait_wm(
+        &sess,
+        |l| {
+            visible_keys(l) == vec![first_key.clone(), second_key.clone()]
+                && l.iter().any(|e| {
+                    e.key() == second_key
+                        && e.workspace == 12
+                        && e.visible
+                        && e.focused
+                        && e.x == 40
+                        && e.y == 0
+                        && e.tile_w == 240
+                        && e.tile_h == 120
+                })
+                && l.iter().any(|e| {
+                    e.key() == first_key
+                        && e.workspace == 1
+                        && e.visible
+                        && !e.focused
+                        && e.x == 12
+                        && e.y == 12
+                        && e.tile_w == OUTPUT_WIDTH - 24
+                        && e.tile_h == OUTPUT_HEIGHT - 24
+                })
+        },
+        "qconsole real foot panel geometry over dimmed normal foot",
+    );
+    assert_eq!(qconsole_foot_status["wm_special_active"], "qconsole");
+    assert_eq!(qconsole_foot_status["wm_special_count"], "2");
+    assert_eq!(qconsole_foot_status["wm_visible"], "2");
+    assert_eq!(qconsole_foot_status["wm_focus"], second_key);
+    assert_eq!(
+        qconsole_foot_status["adapter_dispatch_queued"],
+        special_queued
+    );
+    let _ = qconsole_foot_layout;
+    wait_quiet(&sess, "qconsole shown quiet");
+    wait_until(
+        || {
+            sess.read_output()
+                .is_some_and(|(_, pixels)| pixels[idx_under..idx_under + 4] == expected_dim[..])
+        },
+        STEP_BOUND,
+        "real foot underlying pixels dimmed by pinned 0.6 factor",
+    )
+    .expect("qconsole dimmed underlying pixel oracle");
+    let qconsole_foot_pixels = wait_stable_output(&sess, "qconsole real foot composed");
+    assert_eq!(
+        qconsole_foot_pixels[idx_under..idx_under + 4],
+        expected_dim[..],
+        "underlying foot pixels must be dimmed by exact 0.6 factor"
+    );
+    let idx_panel = (110 * OUTPUT_WIDTH as usize + 270) * 4;
+    assert_eq!(
+        qconsole_foot_pixels[idx_panel..idx_panel + 4],
+        special_px[..],
+        "qconsole panel pixels must be drawn undimmed above the dimmed workspace"
+    );
+    // Hide qconsole: exact underlying frame returns; then show and move the
+    // foot back to workspace 1 with the pinned return binding.
+    shortcut(&sess, MOD_SUPER, KEY_CODE49);
+    wait_status(
+        &sess,
+        |s| {
+            s.get("wm_special_active") == Some(&"-".to_string())
+                && s.get("wm_focus") == Some(&first_key)
+        },
+        "qconsole real foot hide restores underlying",
+    );
+    sess.wait_output_raw(
+        1,
+        &under_pixels,
+        STEP_BOUND,
+        "qconsole hide restores underlay",
+    );
+    shortcut(&sess, MOD_SUPER, KEY_CODE49);
+    wait_status(
+        &sess,
+        |s| {
+            s.get("wm_special_active") == Some(&"qconsole".to_string())
+                && s.get("wm_focus") == Some(&second_key)
+        },
+        "qconsole real foot re-shown for return",
+    );
+    shortcut(&sess, MOD_SUPER_SHIFT, KEY_1);
+    wait_wm(
+        &sess,
+        |l| {
+            visible_keys(l) == vec![first_key.clone(), second_key.clone()]
+                && all_keys_for_workspace(l, 12).is_empty()
+                && l.iter().all(|e| e.tile_w == 141 && e.tile_h == 216)
+        },
+        "qconsole foot returned to normal workspace",
+    );
+    let scratchpad_evidence = "pinned_super_s_scratchpad=yes,super_alt_s_move_follow_false=yes,super_s_restore=yes,special_kill_recovery=yes,super_shift_1_return=yes,pinned_code49_qconsole=yes,real_foot_qconsole_dim=dimmed_underlay_exact_153_panel_40_0_240_120";
     let connections_before_kill = sess.status()["active_connection_ids"].clone();
     let accepted_before_kill = sess.status()["accepted_connections"].clone();
     let dispatch_log_before_kill = log_count(&adapter_log, "event dispatch");

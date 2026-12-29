@@ -112,6 +112,52 @@ pub struct SolidLayer {
 /// order clipped to the output and to its destination tile rect; the effective
 /// drawn size is `min(source, tile)` at the tile origin, matching the software
 /// composer and GL worker contract.
+pub fn dim_color(color: [u8; 4], dim: u8) -> [u8; 4] {
+    let keep = 255 - u32::from(dim);
+    let channel = |v: u8| ((u32::from(v) * keep + 127) / 255) as u8;
+    [
+        channel(color[0]),
+        channel(color[1]),
+        channel(color[2]),
+        color[3],
+    ]
+}
+
+/// Independent prediction of a solid scene with per-layer black-overlay dim
+/// (`0` normal, `153` = 0.6) and a background dimmed by the maximum layer dim.
+pub fn expected_solid_scene_dims(layers: &[(SolidLayer, u8)]) -> Vec<u8> {
+    let max_dim = layers.iter().map(|(_, dim)| *dim).max().unwrap_or(0);
+    let mut out = expected_empty_output();
+    if max_dim != 0 {
+        let bg = dim_color(pikes::backend::software::BACKGROUND, max_dim);
+        for chunk in out.as_chunks_mut::<4>().0 {
+            chunk.copy_from_slice(&bg);
+        }
+    }
+    for (layer, dim) in layers {
+        let color = if *dim == 0 {
+            layer.color
+        } else {
+            dim_color(layer.color, *dim)
+        };
+        let w = layer.tile_w.min(layer.src_w) as i32;
+        let h = layer.tile_h.min(layer.src_h) as i32;
+        for oy in layer.y..layer.y.saturating_add(h) {
+            if oy < 0 || oy >= OUTPUT_HEIGHT as i32 {
+                continue;
+            }
+            for ox in layer.x..layer.x.saturating_add(w) {
+                if ox < 0 || ox >= OUTPUT_WIDTH as i32 {
+                    continue;
+                }
+                let i = ((oy as usize) * OUTPUT_WIDTH as usize + ox as usize) * 4;
+                out[i..i + 4].copy_from_slice(&[color[0], color[1], color[2], 0xFF]);
+            }
+        }
+    }
+    out
+}
+
 pub fn expected_solid_scene(layers: &[SolidLayer]) -> Vec<u8> {
     expected_solid_scene_sized(layers, OUTPUT_WIDTH, OUTPUT_HEIGHT)
 }

@@ -11019,9 +11019,15 @@ accelerated paths.
   with `follow=false` keeping the normal/focused workspace and `follow=true`
   showing the target special. Each special has independent order, dwindle tree,
   layout/focus memory; hidden specials are not visible, do not present pixels
-  or receive focus; `visible_windows`/`is_visible`/`focused`/`map_window` and
+  or receive focus; `focused`/`map_window` and
   focus-step/swap/directional/focus-surface paths operate on the effective
-  workspace. Normal workspace switch (including relative/previous) clears the
+  workspace. D190 supersedes composition/visibility while a special is shown:
+  `visible_windows`/`visible_with_dim` include the underlying normal
+  workspace's windows dimmed below the undimmed active special windows and
+  `is_visible`/`workspace_is_visible` report both current normal and active
+  special workspace visible; `displayed_windows` remains the effective
+  special-only set used for input routing and validate previews.
+  Normal workspace switch (including relative/previous) clears the
   special overlay and is otherwise unaffected; hiding a special restores the
   normal workspace and its remembered focus. Removing/moving the last window
   out of the active special auto-hides it (no blank overlay). `layout_equal`
@@ -11307,9 +11313,10 @@ accelerated paths.
   Exclusive/on-demand layer/panel keyboard focus yields zero focused windows
   with remembered focus preserved; removing the layer restores actual focus.
   Showing a named special reports actual focus only for the shown special's
-  focused window and `visible: false` for hidden normal workspaces; hiding
-  restores normal visible/focused state while special remembered focus stays
-  coherent. Worker SIGKILL/replacement preserves focus/visible/remembered
+  focused window; D190 composes the current normal workspace underneath dimmed
+  so its windows are `visible: true` while the special overlays it, and
+  non-current normal workspaces stay hidden. Hiding restores normal
+  visible/focused state while special remembered focus stays coherent. Worker SIGKILL/replacement preserves focus/visible/remembered
   reporting because all are derived from authority-owned WM, input and
   accepted scene state.
 - **Compatibility.** The external Hyprland IPC adapter continues to use
@@ -11429,3 +11436,105 @@ accelerated paths.
   state is mutated, unsupported/oversized payloads are substituted or
   partially delivered, lock engaging/locked or non-focused/exclusive-layer
   targets receive delivery, or application acceptance is claimed.
+
+## 91. Dimmed underlying workspace beneath active special workspace (D190)
+
+- **Consumer contract / pinned evidence.** Pinned Omarchy
+  `default/hypr/qconsole.lua` (v4.6.3, commit
+  `470ba00c2fc246eaa5903863d9a81c48225687e1`) describes qconsole as a "dimmed
+  overlay that drops down over whatever workspace you are on" (L1-4), sets
+  `decoration.dim_special = 0.6` (L35-39), workspace rule
+  `special:qconsole` with `gaps_in = 0`, `gaps_out = { top = 0, right = side,
+  bottom = below, left = side }`, `no_border = true` (L56-65), single-window
+  box rule `share = 0.5`, `box = 2`, `alone() = tiled <= 1` (L7,13,74-82),
+  `tall = floor(height * share)`, `wide = min(width, tall * box)` if alone
+  else `width`, `side = floor((width - wide) / 2)`, `bottom = floor(height -
+  tall)` (L112-118) and fallback `cover(0, 0)` (L147). Pinned
+  `default/hypr/looknfeel.lua:160` sets
+  `hide_special_on_workspace_change = true` with general gaps 5/10, border 2,
+  active `33ccff`, inactive `595959`. Pinned Hyprland
+  `src/render/Renderer.cpp` (commit `11cbc6c5...`) renders normal-workspace
+  windows, then a full-screen black rect with alpha `decoration:dim_special`,
+  then special-workspace windows, then Top/Overlay layers (layer 0/1
+  Background/Bottom dimmed, Top/Overlay not dimmed); `Monitor.cpp` sets
+  dim to `dim_special` while active and `0` otherwise, keeps both special and
+  normal workspace visible, and focuses the last focused special window on
+  show / last focused normal window on hide. `bindings/tiling.lua:32-36`
+  binds `SUPER+S`/`SUPER+ALT+S` (scratchpad) and `SUPER+code:49`/
+  `SUPER+SHIFT+code:49` (qconsole) unchanged.
+- **Pure WM model (`src/core/wm.rs`).** `SPECIAL_DIM_ALPHA: u8 = 153`
+  (`round(0.6 * 255)`) is the bounded dim alpha for a displayed special.
+  `visible_with_dim()` returns normal-workspace windows (current workspace,
+  tiled then floating, dim `153`) followed by active-special windows (tiled
+  then floating, dim `0`) — regular-layer overlay z-order; `visible_windows()`
+  is the composed regular-layer scene membership and `window_dim()` returns
+  `153` only for current-normal-workspace windows while a special is active
+  (else `0`). `special_dim()` returns `153` while any special is active for
+  Background/Bottom scene layers (Top/Overlay stay `0`). `displayed_windows()`
+  is the effective-workspace-only set used for input routing/hit-testing and
+  validate previews; `focused()`, `is_obscured_in`, `is_focusable_in`,
+  `fallback_focus_in`, layout/tree/focus-step/swap/directional paths remain on
+  the effective workspace, so focus stays on the special's actual window and
+  hidden normal windows never receive focus/input. `workspace_is_visible(ws)`
+  is true for the effective workspace and, while a special is active, also for
+  `current`; `is_visible` follows workspace visibility. Hidden specials stay
+  not visible/presented/unfocused; empty-active-special auto-hide, hide focus
+  restoration, normal workspace navigation and layout/equality/cache inclusion
+  are unchanged.
+- **qconsole geometry/border (`src/core/wm.rs`).** For the
+  `special:qconsole` workspace, `workspace_work_area` returns the pinned
+  panel: `tall = area.height / 2`, `tiled <= 1 ? wide = min(area.width,
+  tall * 2) : wide = area.width`, `side = (area.width - wide) / 2`, rect
+  `(area.x + side, area.y, wide, tall)` (top-anchored, `gaps_in = 0`);
+  `workspace_border_size` is `0` (no border). Scratchpad and normal workspaces
+  keep global `gaps_in`/`gaps_out`/border. Floating qconsole windows use the
+  existing bounded floating rect with 0 border; floating scratchpad windows
+  keep their floating geometry across show/hide. Multi-monitor scale/transform,
+  reserved strips beyond the single usable area, slide animations
+  (`qconsole.lua:200-201`), `workspace.created` agent seeding (L26-30) and a
+  general window-rule engine are NOT implemented.
+- **Scene/renderer contract.** `LayerMeta`/`Layer` gain bounded `dim: u8`
+  (0..=255) computed by the authority from `Wm::window_dim` for placed WM
+  layers and `Wm::special_dim` for Background/Bottom layers (`0` for special
+  windows, Top/Overlay layers, lock/unmanaged/capture paths). The software
+  renderer darkens each layer pixel by `round(c * (255 - dim) / 255)` per RGB
+  channel with output alpha forced `FF` for XRGB, dims premultiplied ARGB
+  pixels before blending, dims border colors and dims the empty background by
+  the maximum layer dim; the GL worker dims imported pixels when
+  `LayerMeta.dim != 0`, and layer-content equality includes `dim` so a dim
+  change recomposes. This per-layer dim matches the pinned full-screen black
+  overlay for opaque normal/special windows, backgrounds and Top/Overlay
+  layers; semi-transparent ARGB compositing order is a bounded deviation from
+  a single post-composite black rect (unverified for Omarchy clients). No new
+  diagnose schema field (76 unchanged); internal worker IPC version v7 -> v8
+  (`LAYER_RECORD_LEN` 96->100, `ARENA_LAYER_RECORD_LEN` 112->116,
+  `PRESENT_PAYLOAD_LEN` 72->76, `PRESENT_ARENA_PAYLOAD_LEN` 88->92; `dim`
+  encoded as u32 and decoded with `u8::try_from`, rejecting >255 as
+  `invalid dim`).
+- **Visibility/focus/lock/recovery truth.** While a special is shown,
+  `visible`/`visible_count` include the dimmed underlying normal workspace
+  windows and the special windows; `focused` remains at most one window (the
+  special's actual focused window), normal windows keep remembered focus and
+  become actually focused again on hide. Lock replaces the composed scene with
+  the lock frame (`dim = 0`), so no ordinary/special pixels leak; unlock
+  restores the dimmed composition. Worker SIGKILL/replacement restores the
+  exact dimmed composition (pixel-exact dimmed underlying + undimmed special)
+  and the original client connection can commit subsequent frames; Quickshell
+  `activespecial`/`activespecialv2` events and adapter state are unchanged.
+- **Tests/evidence.** Unit `special_workspace_toggle_visibility_move_and_layout_equality`,
+  `special_workspace_qconsole_geometry_matches_pinned_rule` and
+  `special_workspace_names_bounds_cleanup_and_empty_auto_hide`; real-SHM
+  `tests/wm.rs::wm_qconsole_dimmed_underlying_composition_geometry_recovery_and_lock`
+  and updated `wm_special_workspace_scratchpad_toggle_move_visibility_recovery_and_lock`;
+  `tests/focus_reporting.rs` updated for composed visibility; real-foot
+  `tests/lua_adapter_court.rs` (dimmed pixel oracle, qconsole geometry,
+  hide-restore byte-exact, move back); real-shell `tests/omarchy_court.rs`
+  (qconsole dimmed underlay/outside-bar diff); fresh results in
+  `docs/evidence.md` D190.
+- **Reverse if:** the underlying normal workspace is absent or undimmed while a
+  special is shown, dim differs from `153` (`0.6`) or leaks onto special/Top/
+  Overlay/lock layers, qconsole geometry/border diverges from the pinned rule,
+  underlying normal windows receive focus/input or a second `focused: true`
+  window appears, lock leaks ordinary/special pixels, worker recovery loses
+  the dimmed composition or original connection, or empty toggle/hide focus
+  restoration/navigation/Quickshell events regress.
