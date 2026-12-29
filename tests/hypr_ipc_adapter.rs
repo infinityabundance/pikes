@@ -9,10 +9,11 @@ use std::collections::BTreeMap;
 use std::fs::{self, DirBuilder};
 use std::io::{ErrorKind, Read, Write};
 use std::net::Shutdown;
-use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::os::unix::fs::{symlink, DirBuilderExt, PermissionsExt};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -129,6 +130,100 @@ impl Drop for AdapterProc {
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
+}
+
+static NEXT_SHIM_RUN: AtomicU64 = AtomicU64::new(0);
+
+fn create_hyprctl_symlink(xdg: &Path) -> PathBuf {
+    let bin_dir = xdg.join("hyprctl-bin");
+    fs::create_dir_all(&bin_dir).expect("create hyprctl bin dir");
+    let link = bin_dir.join("hyprctl");
+    let _ = fs::remove_file(&link);
+    symlink(env!("CARGO_BIN_EXE_pikes-compat-hypr"), &link)
+        .expect("symlink pikes-compat-hypr as hyprctl");
+    link
+}
+
+fn create_shim_workdir(xdg: &Path) -> PathBuf {
+    let dir = xdg.join("shim-work");
+    fs::create_dir_all(&dir).expect("create shim work dir");
+    dir
+}
+
+fn assert_shim_rejected(
+    program: &Path,
+    work: &Path,
+    args: &[&str],
+    xdg: Option<&Path>,
+    signature: Option<&str>,
+    what: &str,
+) -> String {
+    let (ok, stdout, stderr) = run_shim(program, work, args, xdg, signature);
+    assert!(!ok, "{what}: shim command {args:?} must fail closed");
+    assert!(
+        stdout.is_empty(),
+        "{what}: rejected shim command {args:?} must not write stdout: {stdout:?}"
+    );
+    assert!(
+        !stderr.is_empty(),
+        "{what}: rejected shim command {args:?} needs bounded stderr"
+    );
+    assert!(
+        stderr.len() <= 300 && stderr.ends_with('\n'),
+        "{what}: stderr must stay bounded: {stderr:?}"
+    );
+    assert!(
+        stderr.starts_with("pikes-compat-hypr: "),
+        "{what}: unexpected stderr prefix: {stderr:?}"
+    );
+    stderr
+}
+
+fn run_shim(
+    program: &Path,
+    work: &Path,
+    args: &[&str],
+    xdg: Option<&Path>,
+    signature: Option<&str>,
+) -> (bool, String, String) {
+    let seq = NEXT_SHIM_RUN.fetch_add(1, Ordering::Relaxed);
+    let out_path = work.join(format!("shim-{}-{seq}.out", std::process::id()));
+    let err_path = work.join(format!("shim-{}-{seq}.err", std::process::id()));
+    let out_file = fs::File::create(&out_path).expect("create shim stdout");
+    let err_file = fs::File::create(&err_path).expect("create shim stderr");
+    let mut cmd = Command::new(program);
+    cmd.args(args).env_clear();
+    if let Some(xdg) = xdg {
+        cmd.env("XDG_RUNTIME_DIR", xdg);
+    }
+    if let Some(signature) = signature {
+        cmd.env("HYPRLAND_INSTANCE_SIGNATURE", signature);
+    }
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::from(out_file))
+        .stderr(Stdio::from(err_file));
+    let mut child = cmd.spawn().expect("spawn hyprctl shim");
+    let deadline = Instant::now() + T;
+    let status = loop {
+        match child.try_wait().expect("wait hyprctl shim") {
+            Some(status) => break status,
+            None if Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let stdout = fs::read_to_string(&out_path).unwrap_or_default();
+                let stderr = fs::read_to_string(&err_path).unwrap_or_default();
+                let _ = fs::remove_file(&out_path);
+                let _ = fs::remove_file(&err_path);
+                panic!("hyprctl shim {args:?} timed out; stdout={stdout:?} stderr={stderr:?}");
+            }
+            None => thread::sleep(Duration::from_millis(5)),
+        }
+    };
+    let stdout = fs::read_to_string(&out_path).unwrap_or_default();
+    let stderr = fs::read_to_string(&err_path).unwrap_or_default();
+    let _ = fs::remove_file(&out_path);
+    let _ = fs::remove_file(&err_path);
+    (status.success(), stdout, stderr)
 }
 
 struct EventReader {
@@ -871,12 +966,284 @@ fn hypr_ipc_serves_state_dispatch_events_and_refusals() {
 }
 
 #[test]
+fn hyprctl_shim_serves_closed_subset_and_forwards_adapter_requests() {
+    let mut sess = SessionProc::launch_wm(1000, 3000, None);
+    sess.wait_epoch_running(1, T);
+    let xdg = create_private_xdg(&sess);
+    let signature = format!("hypr-shim-{}", std::process::id());
+    let mut adapter = AdapterProc::spawn(&sess, &xdg, &signature);
+    let link = create_hyprctl_symlink(&xdg);
+    let work = create_shim_workdir(&xdg);
+
+    // Multi-call argv[0] dispatch: the binary's normal name stays the adapter
+    // server; the private symlink named `hyprctl` runs shim mode.
+    let direct = Path::new(env!("CARGO_BIN_EXE_pikes-compat-hypr"));
+    let (ok, stdout, stderr) = run_shim(direct, &work, &["--help"], None, None);
+    assert!(!ok);
+    assert!(stdout.is_empty());
+    assert!(
+        stderr.contains("usage: pikes-compat-hypr"),
+        "direct argv[0] must keep adapter mode: {stderr:?}"
+    );
+    let stderr = assert_shim_rejected(&link, &work, &["--help"], None, None, "shim help");
+    assert!(
+        !stderr.contains("usage: pikes-compat-hypr") && stderr.contains("unsupported"),
+        "argv[0]=hyprctl must select shim mode: {stderr:?}"
+    );
+
+    // Observed Quickshell Style.qml startup batch: blank-line separated JSON
+    // chunks with exact Pikes policy values; local queries need no env.
+    let batch_spec =
+        "getoption decoration:rounding ; getoption general:gaps_out ; getoption animations:enabled";
+    let (ok, stdout, stderr) = run_shim(&link, &work, &["-j", "--batch", batch_spec], None, None);
+    assert!(ok, "batch getoption failed: {stderr}");
+    assert!(stderr.is_empty());
+    let expected_batch = "{\"option\":\"decoration:rounding\",\"int\":0}\n\n{\"option\":\"general:gaps_out\",\"int\":0,\"css\":\"0 0 0 0\"}\n\n{\"option\":\"animations:enabled\",\"int\":0,\"bool\":false}\n";
+    assert_eq!(stdout, expected_batch);
+    let chunks: Vec<&str> = stdout.trim().split("\n\n").collect();
+    assert_eq!(chunks.len(), 3);
+    assert!(chunks
+        .iter()
+        .all(|chunk| chunk.starts_with('{') && chunk.ends_with('}')));
+    assert_eq!(chunks[0], "{\"option\":\"decoration:rounding\",\"int\":0}");
+    assert_eq!(
+        chunks[1],
+        "{\"option\":\"general:gaps_out\",\"int\":0,\"css\":\"0 0 0 0\"}"
+    );
+    assert_eq!(
+        chunks[2],
+        "{\"option\":\"animations:enabled\",\"int\":0,\"bool\":false}"
+    );
+
+    // Single closed getoption, with the JSON flag before or after the command.
+    for (args, expected) in [
+        (
+            ["-j", "getoption", "general:layout"],
+            "{\"option\":\"general:layout\",\"int\":0,\"str\":\"dwindle\"}",
+        ),
+        (
+            ["getoption", "input:kb_layout", "-j"],
+            "{\"option\":\"input:kb_layout\",\"int\":0,\"str\":\"us\"}",
+        ),
+        (
+            ["-j", "getoption", "input:kb_variant"],
+            "{\"option\":\"input:kb_variant\",\"int\":0,\"str\":\"\"}",
+        ),
+    ] {
+        let (ok, stdout, stderr) = run_shim(&link, &work, &args, None, None);
+        assert!(ok, "getoption {args:?} failed: {stderr}");
+        assert!(stderr.is_empty());
+        assert_eq!(stdout.trim_end(), expected);
+    }
+
+    // Synthetic single fixed US keyboard seat (stub-backed, no physical claim).
+    let (ok, stdout, stderr) = run_shim(&link, &work, &["-j", "devices"], None, None);
+    assert!(ok, "devices failed: {stderr}");
+    assert!(stderr.is_empty());
+    assert!(stdout.starts_with("{\"pikesSynthetic\":true,\"mice\":[],\"keyboards\":[{"));
+    assert!(stdout.ends_with("\"switches\":[]}\n"));
+    for needle in [
+        "\"name\":\"pikes-seat0\"",
+        "\"layout\":\"us\"",
+        "\"variant\":\"\"",
+        "\"options\":\"\"",
+        "\"active_keymap\":\"English (US)\"",
+        "\"active_layout_index\":0",
+        "\"main\":true",
+        "\"tablets\":[]",
+        "\"touch\":[]",
+    ] {
+        assert!(
+            stdout.contains(needle),
+            "devices JSON missing {needle}: {stdout:?}"
+        );
+    }
+    assert!(!stdout.contains("\"keyboards\":[]"));
+    assert_eq!(stdout.matches("\"name\":\"pikes-seat0\"").count(), 1);
+
+    // hyprsunset is absent/honestly rejected nonzero with no stdout.
+    for args in [
+        vec!["hyprsunset", "temperature"],
+        vec!["hyprsunset", "temperature", "4000"],
+        vec!["hyprsunset", "identity"],
+    ] {
+        let stderr = assert_shim_rejected(&link, &work, &args, None, None, "hyprsunset");
+        assert!(
+            stderr.contains("unsupported"),
+            "hyprsunset stderr={stderr:?}"
+        );
+    }
+
+    // Socket-forwarded commands validate runtime dir/signature and never fall
+    // back to /tmp or a host Hyprland socket.
+    let stderr = assert_shim_rejected(&link, &work, &["-j", "monitors"], None, None, "missing env");
+    assert!(stderr.contains("missing_xdg_runtime_dir"));
+    let stderr = assert_shim_rejected(
+        &link,
+        &work,
+        &["-j", "monitors"],
+        Some(&xdg),
+        None,
+        "missing signature",
+    );
+    assert!(stderr.contains("missing_hyprland_signature"));
+    let stderr = assert_shim_rejected(
+        &link,
+        &work,
+        &["-j", "monitors"],
+        Some(Path::new("relative/xdg")),
+        Some(&signature),
+        "relative runtime dir",
+    );
+    assert!(stderr.contains("invalid_xdg_runtime_dir"));
+    let stderr = assert_shim_rejected(
+        &link,
+        &work,
+        &["-j", "monitors"],
+        Some(&xdg),
+        Some("../bad"),
+        "invalid signature",
+    );
+    assert!(stderr.contains("invalid_hyprland_signature"));
+    let stderr = assert_shim_rejected(
+        &link,
+        &work,
+        &["dispatch", "hl.dsp.focus({ workspace = \"2\" })"],
+        Some(&xdg),
+        Some("no-such-adapter"),
+        "missing socket",
+    );
+    assert!(stderr.contains("socket_unavailable"));
+
+    // Forwarded closed queries match the adapter socket bytes exactly.
+    for (args, request) in [
+        (["-j", "status"], "j/status"),
+        (["-j", "monitors"], "j/monitors"),
+        (["monitors", "-j"], "j/monitors"),
+        (["-j", "clients"], "j/clients"),
+        (["workspaces", "-j"], "j/workspaces"),
+    ] {
+        let (ok, stdout, stderr) = run_shim(&link, &work, &args, Some(&xdg), Some(&signature));
+        assert!(ok, "forwarded {args:?} failed: {stderr}");
+        assert!(stderr.is_empty());
+        assert!(stdout.ends_with('\n'));
+        assert_eq!(
+            stdout.trim_end(),
+            adapter.request(request, false),
+            "forwarded {request} must match socket response"
+        );
+    }
+
+    // Dispatch forwards to the existing closed mapping and lock/authority path.
+    let (ok, stdout, stderr) = run_shim(
+        &link,
+        &work,
+        &["dispatch", "hl.dsp.focus({ workspace = \"2\" })"],
+        Some(&xdg),
+        Some(&signature),
+    );
+    assert!(ok, "shim dispatch failed: {stderr}");
+    assert!(stderr.is_empty());
+    assert_eq!(stdout, "ok\n");
+    wait_workspace(&sess, "2", "shim workspace 2 dispatch");
+    let baseline = sess.ctl("omarchy-state");
+    let stderr = assert_shim_rejected(
+        &link,
+        &work,
+        &[
+            "dispatch",
+            "hl.dsp.exec_cmd(\"touch /tmp/pikes-hypr-pwned\")",
+        ],
+        Some(&xdg),
+        Some(&signature),
+        "shim rejected dispatch",
+    );
+    assert!(stderr.contains("dispatch rejected"), "stderr={stderr:?}");
+    assert!(!Path::new("/tmp/pikes-hypr-pwned").exists());
+    assert_eq!(sess.ctl("omarchy-state"), baseline);
+    let (ok, stdout, stderr) = run_shim(
+        &link,
+        &work,
+        &["dispatch", "o.workspaces.focus(1, \"HEADLESS-1\")"],
+        Some(&xdg),
+        Some(&signature),
+    );
+    assert!(ok, "shim workspace 1 dispatch failed: {stderr}");
+    assert_eq!(stdout, "ok\n");
+    wait_workspace(&sess, "1", "shim workspace 1 dispatch");
+
+    // Unsupported/malformed/control/oversized invocations fail closed.
+    let oversized = "a".repeat(3000);
+    for (args, what) in [
+        (vec!["-j", "binds"], "binds"),
+        (vec!["-j", "activeworkspace"], "activeworkspace"),
+        (vec!["-j", "activewindow"], "activewindow"),
+        (vec!["-j", "layers"], "layers"),
+        (vec!["-j", "monitors", "all"], "monitors all"),
+        (vec!["-j", "getoption", "general:gaps_in"], "unknown option"),
+        (
+            vec!["-j", "--batch", "getoption decoration:rounding ; binds"],
+            "batch binds",
+        ),
+        (
+            vec!["-j", "--batch", "j/getoption input:kb_layout ; devices"],
+            "batch j/getoption",
+        ),
+        (
+            vec!["-j", "switchxkblayout", "--", "pikes-seat0", "1"],
+            "switchxkblayout",
+        ),
+        (
+            vec!["-j", "getoption", "decoration:rounding", "extra"],
+            "extra arg",
+        ),
+        (vec!["-j", "monitors\n"], "control char"),
+        (vec!["-j", "getoption", oversized.as_str()], "oversized arg"),
+        (vec!["dispatch"], "missing dispatch expression"),
+        (
+            vec!["-j", "dispatch", "hl.dsp.focus({ workspace = \"1\" })"],
+            "json dispatch",
+        ),
+    ] {
+        assert_shim_rejected(&link, &work, &args, Some(&xdg), Some(&signature), what);
+    }
+
+    // An unavailable authority yields a bounded nonzero dispatch error while
+    // the adapter still serves cached reads.
+    sess.quit();
+    let stderr = assert_shim_rejected(
+        &link,
+        &work,
+        &["dispatch", "hl.dsp.focus({ workspace = \"2\" })"],
+        Some(&xdg),
+        Some(&signature),
+        "authority unavailable",
+    );
+    assert!(
+        stderr.contains("authority unavailable"),
+        "authority-unavailable stderr={stderr:?}"
+    );
+    let (ok, stdout, stderr) = run_shim(
+        &link,
+        &work,
+        &["-j", "monitors"],
+        Some(&xdg),
+        Some(&signature),
+    );
+    assert!(ok, "cached read after authority quit failed: {stderr}");
+    assert_eq!(stdout.trim_end(), adapter.request("j/monitors", false));
+    adapter.kill();
+}
+
+#[test]
 fn hypr_ipc_answers_reads_and_rejects_dispatch_while_locked() {
     let sess = SessionProc::launch_wm(1000, 3000, None);
     sess.wait_epoch_running(1, T);
     let xdg = create_private_xdg(&sess);
     let signature = format!("hypr-lock-{}", std::process::id());
     let adapter = AdapterProc::spawn(&sess, &xdg, &signature);
+    let shim_link = create_hyprctl_symlink(&xdg);
+    let shim_work = create_shim_workdir(&xdg);
 
     let mut client = WmFixtureClient::connect(&sess.socket_path, true).expect("connect client");
     client.set_title("locked-title");
@@ -939,6 +1306,27 @@ fn hypr_ipc_answers_reads_and_rejects_dispatch_while_locked() {
             "locked dispatch {expression:?} must fail closed"
         );
     }
+    let (ok, stdout, stderr) = run_shim(
+        &shim_link,
+        &shim_work,
+        &["-j", "monitors"],
+        Some(&xdg),
+        Some(&signature),
+    );
+    assert!(ok, "locked shim monitors failed: {stderr}");
+    assert!(stderr.is_empty());
+    assert_eq!(stdout.trim_end(), adapter.request("j/monitors", false));
+    let (ok, stdout, stderr) = run_shim(
+        &shim_link,
+        &shim_work,
+        &["dispatch", "hl.dsp.focus({ workspace = \"2\" })"],
+        Some(&xdg),
+        Some(&signature),
+    );
+    assert!(!ok, "locked shim dispatch must fail closed");
+    assert!(stdout.is_empty());
+    assert!(stderr.contains("err locked"), "locked stderr={stderr:?}");
+    assert!(stderr.len() <= 300);
     assert_eq!(sess.ctl("omarchy-state"), baseline);
     assert_eq!(sess.status()["workspace"], "1");
     lock.unlock_and_destroy().expect("unlock");

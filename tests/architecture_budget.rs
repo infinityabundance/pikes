@@ -327,6 +327,8 @@ fn external_hyprland_adapter_is_separate_and_bounded() {
         .expect("read Hyprland adapter binary");
     let module = fs::read_to_string(manifest.join("src/compat_adapter/hypr_ipc.rs"))
         .expect("read Hyprland adapter module");
+    let hyprctl = fs::read_to_string(manifest.join("src/compat_adapter/hyprctl.rs"))
+        .expect("read hyprctl shim module");
     assert!(
         bin.contains("pikes-compat-hypr"),
         "Hyprland adapter binary target present"
@@ -334,6 +336,10 @@ fn external_hyprland_adapter_is_separate_and_bounded() {
     assert!(
         bin.contains("#[path = \"../compat_adapter/hypr_ipc.rs\"]"),
         "Hyprland adapter must include the standalone pure module by path"
+    );
+    assert!(
+        bin.contains("#[path = \"../compat_adapter/hyprctl.rs\"]"),
+        "Hyprland adapter must include the standalone pure hyprctl module by path"
     );
     for needle in [
         "pub fn parse_state_response",
@@ -348,7 +354,22 @@ fn external_hyprland_adapter_is_separate_and_bounded() {
             "Hyprland adapter module must own {needle:?}"
         );
     }
-    for (name, source) in [("hypr binary", &bin), ("hypr module", &module)] {
+    for needle in [
+        "pub fn parse_args",
+        "pub fn batch_json",
+        "pub fn devices_json",
+        "pub fn bounded_text",
+    ] {
+        assert!(
+            hyprctl.contains(needle),
+            "hyprctl shim module must own {needle:?}"
+        );
+    }
+    for (name, source) in [
+        ("hypr binary", &bin),
+        ("hypr module", &module),
+        ("hyprctl module", &hyprctl),
+    ] {
         for token in [
             "pikes::",
             "Command::new",
@@ -363,18 +384,23 @@ fn external_hyprland_adapter_is_separate_and_bounded() {
             );
         }
     }
-    for token in [
-        "std::fs",
-        "std::net",
-        "std::process",
-        "std::os::unix::net",
-        "UnixStream",
-        "UnixListener",
-    ] {
-        assert!(
-            !module.contains(token),
-            "pure hypr protocol module must not contain I/O token {token:?}"
-        );
+    for (name, source) in [("hypr protocol", &module), ("hyprctl shim", &hyprctl)] {
+        for token in [
+            "std::fs",
+            "std::net",
+            "std::process",
+            "std::env",
+            "std::io",
+            "std::thread",
+            "std::os::unix::net",
+            "UnixStream",
+            "UnixListener",
+        ] {
+            assert!(
+                !source.contains(token),
+                "pure {name} module must not contain I/O token {token:?}"
+            );
+        }
     }
     let lib = fs::read_to_string(manifest.join("src/lib.rs")).expect("read lib.rs");
     for token in ["compat_adapter", "hypr_ipc", "pikes-compat-hypr"] {

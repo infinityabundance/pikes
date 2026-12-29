@@ -11502,3 +11502,89 @@ no host devices, no Python). Artifacts are fresh under `lab/artifacts/`.
   real-shell evidence uses `qs ipc call -- idle status` because shell
   `console.log` idle lines are suppressed by `QT_LOGGING_RULES=*.debug=false`;
   no full Omarchy shell/desktop certification.
+
+### D155 evidence — bounded external `hyprctl` multi-call shim in `pikes-compat-hypr`
+
+- **Change scope:** new pure `src/compat_adapter/hyprctl.rs` (std-only,
+  no I/O/process/Lua/shell/unsafe; bounded argument parsing, blank-line batch
+  JSON formatting, synthetic devices JSON, JSON escaping and bounded error
+  sanitization) and thin multi-call wiring in `src/bin/pikes-compat-hypr.rs`
+  (argv[0] basename `hyprctl` selects shim mode; otherwise existing adapter
+  server mode unchanged; validated runtime/signature env, bounded `.socket.sock`
+  forwarding, bounded timeouts/reads/stderr; authority untouched). Tests:
+  7 new pure unit tests; new `tests/hypr_ipc_adapter.rs` shim test plus lock
+  court extension; `tests/architecture_budget.rs` pure-module/path checks;
+  `tests/omarchy_court.rs` private temp bin `hyprctl` symlink for all real-shell
+  leaves, old `warn_hyprctl_missing > 0` strengthened to `== 0`, updated
+  non-claims, and notification panel expected geometry updated for the shim's
+  zero `general:gaps_out` (`-74,0,394,240`). No new crate/dependency/protocol/
+  `Cargo.lock` change, no lab image/manifest/lock change; deliberate measured
+  adapter SLOC/Hypr binary ceiling revisions recorded in `lab/budgets.env`,
+  `docs/architecture-budget.md` and `docs/decisions.md` D155.
+- **Closed subset implemented:** `-j status|monitors|workspaces|clients`
+  (flag before/after) forwarded as existing closed socket requests;
+  `dispatch <expr>` forwarded to existing closed mapping/lock/validation
+  (nonzero unless exact `ok`); local `-j getoption NAME` and `-j --batch` of
+  semicolon-separated `getoption` only for six closed policy options
+  (`decoration:rounding`, `general:gaps_out`, `animations:enabled`,
+  `input:kb_layout`, `input:kb_variant`, `general:layout`) with blank-line
+  separated JSON chunks for `Style.qml`; `-j devices` synthetic
+  `pikesSynthetic:true` single `pikes-seat0` fixed static-US keyboard and
+  empty mice/tablets/touch/switches. `hyprsunset ...`, mutating commands,
+  `keyword`/`reload`/`eval`/`switchxkblayout`/`binds`/`instances`/`layers`/
+  `activeworkspace`/`activewindow`/`monitors all`, unknown options, malformed/
+  control/oversize inputs fail closed nonzero with bounded stderr and no stdout.
+- **Validation commands and results (fresh bounded lab, serial, `./lab/run`
+  only):** `./lab/run doctor` -> `doctor-1798503958` PASS;
+  `./lab/run fmt` -> `fmt-1798504253` PASS and final `fmt-1798504464` PASS;
+  `./lab/run clippy` -> `clippy-1798504292` PASS and final `clippy-1798504470`
+  PASS; feature clippy
+  `./lab/run shell -- sh -c 'cargo clippy --locked --offline -j 2
+  --all-targets --features lab-hooks -- -D warnings'` -> `shell-1798504296`
+  PASS; focused pure unit
+  `./lab/run shell -- sh -c 'cargo test --locked --offline --features lab-hooks
+  -j 2 --bin pikes-compat-hypr -- --nocapture'` -> `shell-1798504260`
+  **17 passed / 0 failed** (7 new `hyprctl` + 10 existing `hypr` unit tests);
+  focused adapter integration `./lab/run shell -- sh -c 'cargo test --locked
+  --offline --features lab-hooks -j 2 --test hypr_ipc_adapter -- --nocapture
+  --test-threads=1'` -> `shell-1798504264` **3 passed / 0 failed** (includes
+  lock refusal through shim); full `./lab/run test` -> `test-1798504376`
+  **538 passed / 0 failed / 46 ignored** (prior 530/0/46; +8 default tests =
+  7 unit + 1 integration; duration 43 s, peak 537,362,432 B, oom 0);
+  `./lab/run omarchy-court` -> `omarchy-court-1798504301` **PASS 7 passed /
+  0 failed** (test 62.24 s, container 64 s, peak 359,391,232 B, pids peak 64,
+  oom 0); all six real-shell leaves record `warn_hyprctl_missing=0` (before
+  `omarchy-court-1798503624`: 4/7/6/7/4/7 respectively); real observable shim
+  effect: zero `general:gaps_out` changed shell notification panel geometry
+  from `-79,0,399,240` to `-74,0,394,240` (real shell render/recovery/lock
+  assertions all PASS); `./lab/run budget` -> `budget-1798504428` **PASS**
+  (`budget_verdict=PASS`, duration 10 s, peak 412,352,512 B, oom 0; ready RSS
+  4,528/6,144 KiB, idle CPU 0 ns/ctx 0); `./lab/run footprint` ->
+  `footprint-1798504459` **`budget_verdict=yes`** (baseline RSS 4,636/6,144
+  KiB). Pre-revision measurement `shell-1798504268` failed the old adapter
+  3,550 SLOC ceiling at 3,935; pre-revision `footprint-1798504274` had
+  `budget_verdict=no` on old Hypr binary ceilings; both preserved historically.
+- **Measured budgets/footprint (deliberate revision):** authority
+  **41,629/42,500 SLOC** in 48 files (unchanged), `src/session/mod.rs` raw
+  6,816/6,830, renderer 1,936/1,980, nested presenter 1,214/1,225, adapter
+  Rust **3,935/4,030 SLOC** (`hyprctl.rs` 279 + `pikes-compat-hypr.rs` 817 +
+  existing 2,839; was 3,506/3,550; +429; 95 headroom ~2.4%), Lua shim
+  777/800, client presentation 2,261/2,360; deployment **50,975/51,600 SLOC**
+  (+429; unchanged ceiling; 625 headroom). Fresh `footprint-1798504459`:
+  authority unstripped **35,808,120/37,300,000 B**, stripped **4,097,256/
+  4,220,000 B** unchanged; deployment stripped **5,229,352/5,340,000 B**
+  (+22,472 B; unchanged ceiling); Lua adapter 2,074,896/2,500,000 and
+  616,920/1,048,576 B unchanged; Hyprland adapter unstripped **1,848,240/
+  1,925,000 B** (+139,344 B; was 1,760,000; 76,760 headroom ~4.2%) and
+  stripped **515,176/536,000 B** (+22,472 B; was 512,000; 20,824 headroom
+  ~4.0%); deps 64 normal/70 all/125 lock; hook strings absent. Deliberate
+  measured ceiling revisions: `ADAPTER_RUST_SLOC_BUDGET` 3,550 -> 4,030,
+  `HYPR_ADAPTER_BINARY_UNSTRIPPED_BYTES_BUDGET` 1,760,000 -> 1,925,000,
+  `HYPR_ADAPTER_BINARY_STRIPPED_BYTES_BUDGET` 512,000 -> 536,000.
+- **Non-claims:** bounded external shim only; no general `hyprctl`/Hyprland
+  emulation or drop-in shell/desktop certification; no `keyword`/`reload`/
+  `setcursor`/`eval`/`output`/`switchxkblayout`/`hyprsunset` mutation or
+  layout switching; no physical devices (`pikes-seat0` synthetic stub only);
+  no host Hyprland/`/tmp` fallback, no process spawn/Lua/shell, no raw
+  arg/title logging; `devices`/`getoption` values are Pikes policy stubs, not
+  hardware probes; unsupported pinned scripts still fail closed.

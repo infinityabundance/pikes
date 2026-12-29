@@ -1,0 +1,557 @@
+//! Pure external `hyprctl` compatibility shim parsing/formatting (std only).
+//!
+//! This module is compiled directly into the standalone `pikes-compat-hypr`
+//! multi-call binary via `#[path = "../compat_adapter/hyprctl.rs"]`. It never
+//! links the `pikes` crate, spawns processes, touches the filesystem, opens
+//! sockets or evaluates Lua/shell; all I/O lives in the thin binary target.
+//!
+//! Closed compatibility subset
+//! ---------------------------
+//! Only observed pinned Omarchy shell startup/query uses are supported:
+//! * `-j monitors|clients|workspaces|status` (flag before or after the command)
+//!   forwarded unchanged over the existing `.socket.sock` requests.
+//! * `dispatch <expr>` forwarded as `dispatch <expr>` to the existing closed
+//!   dispatch mapping and authority lock/validation semantics.
+//! * `-j getoption NAME` for the closed Pikes policy option set below.
+//! * `-j --batch "getoption A ; getoption B ; ..."` for semicolon-separated
+//!   `getoption NAME` commands only (blank-line separated JSON chunks).
+//! * `-j devices` synthetic single fixed static-US keyboard seat (stub-backed;
+//!   Pikes has no physical devices or layout switching).
+//! * `hyprctl hyprsunset ...`, `keyword`, `reload`, `eval`, `binds`,
+//!   `instances`, `switchxkblayout`, `activeworkspace`, `activewindow`,
+//!   `layers`, `monitors all`, arbitrary option names and malformed/oversized
+//!   arguments are rejected explicitly (nonzero exit, bounded stderr, no
+//!   stdout, no fabricated success).
+//!
+//! Arguments are bounded in count/length/total bytes and restricted to
+//! printable ASCII without control characters. Output JSON bytes are stable.
+
+use std::fmt::Write as _;
+
+pub const MAX_ARGS: usize = 16;
+pub const MAX_ARG_BYTES: usize = 2048;
+pub const MAX_TOTAL_ARG_BYTES: usize = 4096;
+pub const MAX_BATCH_OPTIONS: usize = 8;
+pub const MAX_RESPONSE_BYTES: usize = 64 * 1024;
+pub const MAX_ERROR_BYTES: usize = 240;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShmError {
+    Empty,
+    TooManyArgs,
+    ArgTooLong,
+    TotalTooLong,
+    InvalidChar,
+    InvalidFlag,
+    MissingJson,
+    UnexpectedJson,
+    Usage,
+    InvalidBatch,
+    BatchTooLarge,
+    Unsupported,
+}
+
+impl ShmError {
+    pub fn message(self) -> &'static str {
+        match self {
+            ShmError::Empty => "missing command or empty argument",
+            ShmError::TooManyArgs => "too many arguments",
+            ShmError::ArgTooLong => "argument too long",
+            ShmError::TotalTooLong => "arguments too large",
+            ShmError::InvalidChar => "invalid argument character",
+            ShmError::InvalidFlag => "invalid flag",
+            ShmError::MissingJson => "json flag required",
+            ShmError::UnexpectedJson => "json flag not supported for command",
+            ShmError::Usage => "invalid command arguments",
+            ShmError::InvalidBatch => "invalid batch command",
+            ShmError::BatchTooLarge => "too many batch options",
+            ShmError::Unsupported => "unsupported command or option",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OptionName {
+    DecorationRounding,
+    GeneralGapsOut,
+    AnimationsEnabled,
+    InputKbLayout,
+    InputKbVariant,
+    GeneralLayout,
+}
+
+impl OptionName {
+    pub fn parse(name: &str) -> Option<Self> {
+        match name {
+            "decoration:rounding" => Some(OptionName::DecorationRounding),
+            "general:gaps_out" => Some(OptionName::GeneralGapsOut),
+            "animations:enabled" => Some(OptionName::AnimationsEnabled),
+            "input:kb_layout" => Some(OptionName::InputKbLayout),
+            "input:kb_variant" => Some(OptionName::InputKbVariant),
+            "general:layout" => Some(OptionName::GeneralLayout),
+            _ => None,
+        }
+    }
+
+    pub fn json(self) -> &'static str {
+        match self {
+            OptionName::DecorationRounding => "{\"option\":\"decoration:rounding\",\"int\":0}",
+            OptionName::GeneralGapsOut => {
+                "{\"option\":\"general:gaps_out\",\"int\":0,\"css\":\"0 0 0 0\"}"
+            }
+            OptionName::AnimationsEnabled => {
+                "{\"option\":\"animations:enabled\",\"int\":0,\"bool\":false}"
+            }
+            OptionName::InputKbLayout => {
+                "{\"option\":\"input:kb_layout\",\"int\":0,\"str\":\"us\"}"
+            }
+            OptionName::InputKbVariant => {
+                "{\"option\":\"input:kb_variant\",\"int\":0,\"str\":\"\"}"
+            }
+            OptionName::GeneralLayout => {
+                "{\"option\":\"general:layout\",\"int\":0,\"str\":\"dwindle\"}"
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Query {
+    Status,
+    Monitors,
+    Workspaces,
+    Clients,
+}
+
+impl Query {
+    pub fn socket_request(self) -> &'static str {
+        match self {
+            Query::Status => "j/status",
+            Query::Monitors => "j/monitors",
+            Query::Workspaces => "j/workspaces",
+            Query::Clients => "j/clients",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Command {
+    Query(Query),
+    Dispatch(String),
+    GetOption(OptionName),
+    Batch(Vec<OptionName>),
+    Devices,
+}
+
+fn parse_batch(spec: &str) -> Result<Vec<OptionName>, ShmError> {
+    let mut options = Vec::new();
+    for raw in spec.split(';') {
+        let chunk = raw.trim_matches(' ');
+        if chunk.is_empty() {
+            return Err(ShmError::InvalidBatch);
+        }
+        let name = chunk
+            .strip_prefix("getoption ")
+            .ok_or(ShmError::InvalidBatch)?;
+        let name = name.trim_matches(' ');
+        if name.is_empty() || name.contains(' ') {
+            return Err(ShmError::InvalidBatch);
+        }
+        let option = OptionName::parse(name).ok_or(ShmError::Unsupported)?;
+        if options.len() >= MAX_BATCH_OPTIONS {
+            return Err(ShmError::BatchTooLarge);
+        }
+        options.push(option);
+    }
+    if options.is_empty() {
+        return Err(ShmError::InvalidBatch);
+    }
+    Ok(options)
+}
+
+/// Parse one bounded `hyprctl` argv (without argv[0]).
+pub fn parse_args(args: &[String]) -> Result<Command, ShmError> {
+    if args.is_empty() {
+        return Err(ShmError::Empty);
+    }
+    if args.len() > MAX_ARGS {
+        return Err(ShmError::TooManyArgs);
+    }
+    let mut total = 0usize;
+    for arg in args {
+        if arg.is_empty() {
+            return Err(ShmError::Empty);
+        }
+        if arg.len() > MAX_ARG_BYTES {
+            return Err(ShmError::ArgTooLong);
+        }
+        total = total.checked_add(arg.len()).ok_or(ShmError::TotalTooLong)?;
+        if total > MAX_TOTAL_ARG_BYTES {
+            return Err(ShmError::TotalTooLong);
+        }
+        if !arg.bytes().all(|byte| (0x20..=0x7e).contains(&byte)) {
+            return Err(ShmError::InvalidChar);
+        }
+    }
+    let mut json = false;
+    let mut words: Vec<&str> = Vec::with_capacity(args.len());
+    for arg in args {
+        if arg == "-j" {
+            if json {
+                return Err(ShmError::InvalidFlag);
+            }
+            json = true;
+        } else {
+            words.push(arg.as_str());
+        }
+    }
+    let Some(&command) = words.first() else {
+        return Err(ShmError::Empty);
+    };
+    match command {
+        "monitors" | "clients" | "workspaces" | "status" => {
+            if !json {
+                return Err(ShmError::MissingJson);
+            }
+            if words.len() != 1 {
+                return Err(ShmError::Usage);
+            }
+            let query = match command {
+                "monitors" => Query::Monitors,
+                "clients" => Query::Clients,
+                "workspaces" => Query::Workspaces,
+                _ => Query::Status,
+            };
+            Ok(Command::Query(query))
+        }
+        "getoption" => {
+            if !json {
+                return Err(ShmError::MissingJson);
+            }
+            if words.len() != 2 {
+                return Err(ShmError::Usage);
+            }
+            let option = OptionName::parse(words[1]).ok_or(ShmError::Unsupported)?;
+            Ok(Command::GetOption(option))
+        }
+        "--batch" => {
+            if !json {
+                return Err(ShmError::MissingJson);
+            }
+            if words.len() != 2 {
+                return Err(ShmError::Usage);
+            }
+            Ok(Command::Batch(parse_batch(words[1])?))
+        }
+        "devices" => {
+            if !json {
+                return Err(ShmError::MissingJson);
+            }
+            if words.len() != 1 {
+                return Err(ShmError::Usage);
+            }
+            Ok(Command::Devices)
+        }
+        "dispatch" => {
+            if json {
+                return Err(ShmError::UnexpectedJson);
+            }
+            if words.len() != 2 {
+                return Err(ShmError::Usage);
+            }
+            Ok(Command::Dispatch(words[1].to_string()))
+        }
+        _ => Err(ShmError::Unsupported),
+    }
+}
+
+/// Blank-line separated JSON chunks (`\n\n` between commands, no trailing
+/// newline; the binary writes one CLI newline).
+pub fn batch_json(options: &[OptionName]) -> String {
+    let mut out = String::new();
+    for (index, option) in options.iter().enumerate() {
+        if index > 0 {
+            out.push_str("\n\n");
+        }
+        out.push_str(option.json());
+    }
+    out
+}
+
+pub fn json_string(value: &str) -> String {
+    let mut out = String::with_capacity(value.len() + 2);
+    out.push('"');
+    for ch in value.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c.is_control() => {
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// Deterministic synthetic `-j devices` JSON. Pikes has one fixed static US
+/// keymap seat and no physical input devices or layout switching; the
+/// `pikesSynthetic` marker and `pikes-seat0` name are explicit stub labels.
+pub fn devices_json() -> String {
+    format!(
+        "{{\"pikesSynthetic\":true,\"mice\":[],\"keyboards\":[{{\"address\":\"0x0000000000000001\",\"name\":{},\"rules\":\"\",\"model\":\"\",\"layout\":{},\"variant\":{},\"options\":{},\"active_keymap\":{},\"active_layout_index\":0,\"active_layout_name\":{},\"caps_lock\":false,\"num_lock\":false,\"main\":true}}],\"tablets\":[],\"touch\":[],\"switches\":[]}}",
+        json_string("pikes-seat0"),
+        json_string("us"),
+        json_string(""),
+        json_string(""),
+        json_string("English (US)"),
+        json_string("us")
+    )
+}
+
+/// Replace control characters with spaces and truncate on a char boundary.
+pub fn bounded_text(value: &str, max: usize) -> String {
+    let mut out = String::new();
+    for ch in value.chars() {
+        let mapped = if ch.is_control() { ' ' } else { ch };
+        let mut buf = [0u8; 4];
+        let encoded = mapped.encode_utf8(&mut buf);
+        if out.len().saturating_add(encoded.len()) > max {
+            break;
+        }
+        out.push(mapped);
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(values: &[&str]) -> Vec<String> {
+        values.iter().map(|value| (*value).to_string()).collect()
+    }
+
+    #[test]
+    fn parses_closed_queries_dispatch_and_flag_order() {
+        assert_eq!(
+            parse_args(&args(&["-j", "status"])),
+            Ok(Command::Query(Query::Status))
+        );
+        assert_eq!(
+            parse_args(&args(&["monitors", "-j"])),
+            Ok(Command::Query(Query::Monitors))
+        );
+        assert_eq!(
+            parse_args(&args(&["-j", "clients"])),
+            Ok(Command::Query(Query::Clients))
+        );
+        assert_eq!(
+            parse_args(&args(&["workspaces", "-j"])),
+            Ok(Command::Query(Query::Workspaces))
+        );
+        assert_eq!(
+            parse_args(&args(&["dispatch", "hl.dsp.focus({ workspace = \"2\" })"])),
+            Ok(Command::Dispatch(
+                "hl.dsp.focus({ workspace = \"2\" })".to_string()
+            ))
+        );
+        assert_eq!(parse_args(&args(&["-j", "devices"])), Ok(Command::Devices));
+    }
+
+    #[test]
+    fn parses_closed_options_and_blank_line_batch() {
+        for (name, expected) in [
+            ("decoration:rounding", OptionName::DecorationRounding),
+            ("general:gaps_out", OptionName::GeneralGapsOut),
+            ("animations:enabled", OptionName::AnimationsEnabled),
+            ("input:kb_layout", OptionName::InputKbLayout),
+            ("input:kb_variant", OptionName::InputKbVariant),
+            ("general:layout", OptionName::GeneralLayout),
+        ] {
+            assert_eq!(
+                parse_args(&args(&["-j", "getoption", name])),
+                Ok(Command::GetOption(expected))
+            );
+            assert_eq!(
+                parse_args(&args(&["getoption", name, "-j"])),
+                Ok(Command::GetOption(expected))
+            );
+        }
+        let spec = "getoption decoration:rounding ; getoption general:gaps_out ; getoption animations:enabled";
+        let parsed = parse_args(&args(&["-j", "--batch", spec])).expect("batch parse");
+        assert_eq!(
+            parsed,
+            Command::Batch(vec![
+                OptionName::DecorationRounding,
+                OptionName::GeneralGapsOut,
+                OptionName::AnimationsEnabled,
+            ])
+        );
+        assert_eq!(
+            parse_args(&args(&["--batch", spec, "-j"])),
+            Ok(parsed.clone())
+        );
+        let Command::Batch(options) = parsed else {
+            panic!("expected batch");
+        };
+        let output = format!("{}\n", batch_json(&options));
+        let chunks: Vec<&str> = output.trim().split("\n\n").collect();
+        assert_eq!(chunks.len(), 3);
+        assert_eq!(chunks[0], "{\"option\":\"decoration:rounding\",\"int\":0}");
+        assert_eq!(
+            chunks[1],
+            "{\"option\":\"general:gaps_out\",\"int\":0,\"css\":\"0 0 0 0\"}"
+        );
+        assert_eq!(
+            chunks[2],
+            "{\"option\":\"animations:enabled\",\"int\":0,\"bool\":false}"
+        );
+    }
+
+    #[test]
+    fn rejects_unsupported_commands_and_flags() {
+        for raw in [
+            vec!["hyprsunset", "temperature"],
+            vec!["hyprsunset", "temperature", "4000"],
+            vec!["hyprsunset", "identity"],
+            vec!["-j", "binds"],
+            vec!["-j", "activeworkspace"],
+            vec!["-j", "activewindow"],
+            vec!["-j", "layers"],
+            vec!["-j", "instances"],
+            vec!["-j", "monitors", "all"],
+            vec!["-j", "getoption", "general:gaps_in"],
+            vec!["-j", "getoption", "input:kb_options"],
+            vec!["-j", "switchxkblayout", "all", "0"],
+            vec!["keyword", "cursor:invisible", "false"],
+            vec!["reload"],
+            vec!["eval", "hl.config({})"],
+            vec!["monitors"],
+            vec!["getoption", "decoration:rounding"],
+            vec!["devices"],
+            vec!["--batch", "getoption decoration:rounding"],
+            vec!["-j", "dispatch", "hl.dsp.focus({ workspace = \"2\" })"],
+            vec!["dispatch", "hl.dsp.focus({ workspace = \"2\" })", "extra"],
+            vec!["-j", "-j", "monitors"],
+            vec!["-i", "other", "-j", "monitors"],
+            vec!["--help"],
+        ] {
+            assert!(
+                parse_args(&args(&raw)).is_err(),
+                "must reject unsupported invocation {raw:?}"
+            );
+        }
+        assert_eq!(
+            parse_args(&args(&["-j", "-j", "monitors"])),
+            Err(ShmError::InvalidFlag)
+        );
+    }
+
+    #[test]
+    fn rejects_malformed_batch_and_option_names() {
+        for spec in [
+            "",
+            "getoption decoration:rounding ;",
+            "; getoption decoration:rounding",
+            "getoption decoration:rounding ;; getoption general:gaps_out",
+            "getoption decoration:rounding ; binds",
+            "j/getoption input:kb_layout ; devices",
+            "getoption",
+            "getoption decoration:rounding extra",
+            "getoption general:gaps_in",
+        ] {
+            assert!(
+                parse_args(&args(&["-j", "--batch", spec])).is_err(),
+                "must reject malformed batch {spec:?}"
+            );
+        }
+        let many = (0..=MAX_BATCH_OPTIONS)
+            .map(|_| "getoption decoration:rounding")
+            .collect::<Vec<_>>()
+            .join(" ; ");
+        assert_eq!(
+            parse_args(&args(&["-j", "--batch", many.as_str()])),
+            Err(ShmError::BatchTooLarge)
+        );
+        assert_eq!(
+            parse_args(&args(&["-j", "getoption", "decoration:rounding", "extra"])),
+            Err(ShmError::Usage)
+        );
+    }
+
+    #[test]
+    fn rejects_control_characters_and_oversized_arguments() {
+        let control_cases: Vec<Vec<String>> = vec![
+            args(&["-j", "monitors\n"]),
+            args(&["-j", "monitors\r"]),
+            args(&["-j", "monitors\0"]),
+            args(&["-j", "getoption", "decoration:rounding\t"]),
+            args(&["-j", "devices\u{7f}"]),
+            vec!["dispatch\n".to_string(), "x".to_string()],
+        ];
+        for raw in control_cases {
+            assert!(
+                parse_args(&raw).is_err(),
+                "must reject control character invocation {raw:?}"
+            );
+        }
+        let long = "a".repeat(MAX_ARG_BYTES + 1);
+        let long_args = vec![long];
+        assert_eq!(parse_args(&long_args), Err(ShmError::ArgTooLong));
+        let over_total: Vec<String> = vec!["a".repeat(MAX_ARG_BYTES); 3];
+        assert_eq!(parse_args(&over_total), Err(ShmError::TotalTooLong));
+        let many: Vec<String> = (0..=MAX_ARGS).map(|_| "x".to_string()).collect();
+        assert_eq!(parse_args(&many), Err(ShmError::TooManyArgs));
+        assert_eq!(parse_args(&args(&[])), Err(ShmError::Empty));
+        assert_eq!(parse_args(&args(&[""])), Err(ShmError::Empty));
+        assert_eq!(
+            parse_args(&args(&["-j", "monit\u{00e9}rs"])),
+            Err(ShmError::InvalidChar)
+        );
+    }
+
+    #[test]
+    fn json_values_and_devices_shape_are_exact_and_stable() {
+        let devices = devices_json();
+        assert_eq!(devices, devices_json());
+        assert_eq!(
+            devices,
+            "{\"pikesSynthetic\":true,\"mice\":[],\"keyboards\":[{\"address\":\"0x0000000000000001\",\"name\":\"pikes-seat0\",\"rules\":\"\",\"model\":\"\",\"layout\":\"us\",\"variant\":\"\",\"options\":\"\",\"active_keymap\":\"English (US)\",\"active_layout_index\":0,\"active_layout_name\":\"us\",\"caps_lock\":false,\"num_lock\":false,\"main\":true}],\"tablets\":[],\"touch\":[],\"switches\":[]}"
+        );
+        assert!(devices.contains("\"mice\":[]"));
+        assert!(devices.contains("\"tablets\":[]"));
+        assert!(devices.contains("\"touch\":[]"));
+        assert!(devices.contains("\"switches\":[]"));
+        assert_eq!(
+            OptionName::GeneralLayout.json(),
+            "{\"option\":\"general:layout\",\"int\":0,\"str\":\"dwindle\"}"
+        );
+        assert_eq!(
+            OptionName::InputKbLayout.json(),
+            "{\"option\":\"input:kb_layout\",\"int\":0,\"str\":\"us\"}"
+        );
+        assert_eq!(
+            OptionName::InputKbVariant.json(),
+            "{\"option\":\"input:kb_variant\",\"int\":0,\"str\":\"\"}"
+        );
+    }
+
+    #[test]
+    fn json_escaping_and_bounded_text_sanitize() {
+        assert_eq!(json_string("plain"), "\"plain\"");
+        assert_eq!(
+            json_string("a\"b\\c\n\r\t\u{1}"),
+            "\"a\\\"b\\\\c\\n\\r\\t\\u0001\""
+        );
+        assert_eq!(bounded_text("ok\nnext\u{1}", MAX_ERROR_BYTES), "ok next ");
+        let long = "x".repeat(MAX_ERROR_BYTES + 20);
+        assert_eq!(bounded_text(&long, MAX_ERROR_BYTES).len(), MAX_ERROR_BYTES);
+        assert_eq!(bounded_text("abc", 2), "ab");
+        assert_eq!(bounded_text("a\u{00e9}", 2), "a");
+    }
+}

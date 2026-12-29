@@ -1797,3 +1797,61 @@ D56/D58/D59/D61/D62/D63/D64/D65/D66/D67/D68/D73/D82/D83/D84/D85/D86/D87/D88/D89/
   activity; the real-shell court observes structured `qs ipc call -- idle
   status` because shell `console.log` idle lines are suppressed by
   `QT_LOGGING_RULES=*.debug=false`; no full shell/desktop certification.
+
+### D155 measured addition (bounded external `hyprctl` multi-call shim in `pikes-compat-hypr`)
+
+- **Scope:** new pure `src/compat_adapter/hyprctl.rs` (279 SLOC; std-only,
+  no I/O/process/Lua/shell/unsafe) plus thin multi-call wiring in
+  `src/bin/pikes-compat-hypr.rs` (+150 SLOC production; argv[0] basename
+  `hyprctl` selects shim mode, otherwise adapter server unchanged) and
+  test-only coverage in `tests/hypr_ipc_adapter.rs`, `tests/omarchy_court.rs`
+  and `tests/architecture_budget.rs`. Authority untouched; no new
+  crate/dependency/protocol/`Cargo.lock`/image change; no code moved or
+  excluded to game counters.
+- **SLOC (deliberate measured revision):** fresh bounded lab
+  `budget-1798504428` / `test-1798504376`: adapter Rust **3,935/4,030 SLOC**
+  (`hyprctl.rs` 279 + `pikes-compat-hypr.rs` 817 + `hypr_ipc.rs` 1,200 +
+  `protocol.rs` 849 + `pikes-compat-lua.rs` 790; was 3,506/3,550; +429; 95
+  headroom ~2.4%), authority **41,629/42,500 SLOC** in 48 files unchanged,
+  `src/session/mod.rs` raw **6,816/6,830**, renderer **1,936/1,980**, nested
+  presenter **1,214/1,225**, Lua shim **777/800**, client presentation
+  **2,261/2,360** unchanged; complete deployment **50,975/51,600 SLOC**
+  (authority 41,629 + renderer 1,936 + nested presenter 1,214 + adapter
+  3,935 + client presentation 2,261; was 50,546; +429; 625 headroom, ceiling
+  unchanged). Deliberate measured ceiling revision:
+  `ADAPTER_RUST_SLOC_BUDGET` 3,550 -> 4,030; all other SLOC ceilings
+  unchanged.
+- **Footprint (deliberate measured revision):** fresh
+  `footprint-1798504459` `budget_verdict=yes`: unstripped authority
+  **35,808,120/37,300,000 B** and stripped authority **4,097,256/4,220,000 B**
+  unchanged; combined deployment stripped **5,229,352/5,340,000 B**
+  (+22,472 B; unchanged ceiling, 110,648 B headroom); Lua adapter
+  2,074,896/2,500,000 and 616,920/1,048,576 B unchanged; Hyprland adapter
+  unstripped **1,848,240/1,925,000 B** (was 1,708,896/1,760,000; +139,344 B;
+  76,760 B ~4.2% headroom) and stripped **515,176/536,000 B** (was
+  492,704/512,000; +22,472 B; 20,824 B ~4.0% headroom); ready RSS budget
+  **4,528/6,144 KiB**, footprint baseline **4,636/6,144 KiB**, idle CPU
+  0 ns/10,000,000, ctx 0/20; deps **64 normal / 70 all / 125 lock**, hook
+  strings absent. Deliberate measured byte ceiling revisions:
+  `HYPR_ADAPTER_BINARY_UNSTRIPPED_BYTES_BUDGET` 1,760,000 -> 1,925,000,
+  `HYPR_ADAPTER_BINARY_STRIPPED_BYTES_BUDGET` 512,000 -> 536,000; deployment
+  and authority byte ceilings unchanged. Pre-revision failed measurement
+  `shell-1798504268` (3,935 > 3,550) and `footprint-1798504274`
+  (`budget_verdict=no`) preserved historically.
+- **Validation:** `doctor-1798503958` PASS; `fmt-1798504253` PASS (final
+  `fmt-1798504464` PASS); `clippy-1798504292` PASS (final `clippy-1798504470`
+  PASS); feature clippy `shell-1798504296` PASS; focused unit
+  `shell-1798504260` **17 passed/0 failed**; focused integration
+  `shell-1798504264` **3 passed/0 failed**; `test-1798504376` **538 passed /
+  0 failed / 46 ignored**; `omarchy-court-1798504301` **PASS 7 passed / 0
+  failed** (all six real-shell leaves `warn_hyprctl_missing=0`, was 4–7;
+  notification panel geometry `-74,0,394,240` from shim gaps_out=0);
+  `budget-1798504428` PASS; `footprint-1798504459` `budget_verdict=yes`.
+  See `docs/decisions.md` D155, `docs/evidence.md` D155 and
+  `docs/contracts.md` §64.
+- **Non-claims:** bounded external shim only; no general `hyprctl`/Hyprland
+  emulation, no mutating keyword/reload/eval/hyprsunset/output/switchxkblayout,
+  no physical devices/layout switching, no host Hyprland/`/tmp` fallback, no
+  new crate/dependency/authority change; stub-backed `devices`/`getoption`
+  values reflect Pikes fixed static US keymap/zero gaps/zero rounding/no
+  animations.

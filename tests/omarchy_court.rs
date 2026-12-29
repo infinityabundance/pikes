@@ -1832,8 +1832,10 @@ const REAL_SHELL_ANCHOR_PANEL: u32 = 1 | 2 | 8;
 const REAL_SHELL_BAR_HEIGHT: u32 = 26;
 const REAL_SHELL_BAR_ZONE: i32 = 26;
 const REAL_SHELL_BOTTOM_HEIGHT: u32 = 39;
-const REAL_SHELL_PANEL_REQ_W: u32 = 399;
-const REAL_SHELL_PANEL_X: i32 = -79;
+// The bounded shim reports Pikes' zero general:gaps_out, so the shell's
+// right-edge notification panel margin shrinks from 5 to 0 (394 px / x -74).
+const REAL_SHELL_PANEL_REQ_W: u32 = 394;
+const REAL_SHELL_PANEL_X: i32 = -74;
 const REAL_SHELL_USABLE_AREA: (i32, i32, u32, u32) = (0, 26, 320, 214);
 const REAL_SHELL_GLOBAL_SHORTCUT_COUNT: usize = 46;
 const REAL_SHELL_MIN_BAR_PIXELS: usize = 64;
@@ -1845,6 +1847,7 @@ static NEXT_QS_IPC: AtomicU64 = AtomicU64::new(1);
 struct RealShellCtx {
     runtime: PathBuf,
     dir: PathBuf,
+    bin_dir: PathBuf,
     home: PathBuf,
     config_home: PathBuf,
     cache_home: PathBuf,
@@ -1857,6 +1860,7 @@ impl RealShellCtx {
     fn new(sess: &SessionProc) -> Self {
         let runtime = sess.runtime_dir.clone();
         let dir = runtime.join("real-shell");
+        let bin_dir = dir.join("bin");
         let home = dir.join("home");
         let config_home = home.join(".config");
         let cache_home = home.join(".cache");
@@ -1864,6 +1868,7 @@ impl RealShellCtx {
         let state_home = home.join(".local/state");
         for path in [
             &dir,
+            &bin_dir,
             &home,
             &config_home,
             &cache_home,
@@ -1872,6 +1877,20 @@ impl RealShellCtx {
         ] {
             fs::create_dir_all(path).expect("create real shell isolated runtime directory");
         }
+        // Private temp bin dir symlink reaped with the test runtime dir. An
+        // installation would create the same symlink/alias for the multi-call
+        // pikes-compat-hypr binary so `hyprctl` invocations resolve to the
+        // bounded external shim without placing anything in the host PATH.
+        let hyprctl_link = bin_dir.join("hyprctl");
+        let _ = fs::remove_file(&hyprctl_link);
+        let shim_bin = Path::new(env!("CARGO_BIN_EXE_pikes-compat-hypr"));
+        assert!(
+            shim_bin.is_file(),
+            "pikes-compat-hypr binary missing for real-shell hyprctl shim: {}",
+            shim_bin.display()
+        );
+        std::os::unix::fs::symlink(shim_bin, &hyprctl_link)
+            .expect("create real-shell private hyprctl symlink");
         let wayland_display = sess
             .socket_path
             .file_name()
@@ -1881,6 +1900,7 @@ impl RealShellCtx {
         Self {
             runtime,
             dir,
+            bin_dir,
             home,
             config_home,
             cache_home,
@@ -1894,7 +1914,10 @@ impl RealShellCtx {
         cmd.env_clear()
             .env(
                 "PATH",
-                format!("{REAL_OMARCHY_PATH}/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"),
+                format!(
+                    "{}:{REAL_OMARCHY_PATH}/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+                    self.bin_dir.display()
+                ),
             )
             .env("HOME", &self.home)
             .env("XDG_RUNTIME_DIR", &self.runtime)
@@ -3520,9 +3543,9 @@ fn unmodified_omarchy_shell_layer_ipc_menu_worker_recovery() {
         log_summary.hyprland_unset,
         log_summary.hyprland_ipc_errors
     );
-    assert!(
-        log_summary.hyprctl > 0,
-        "expected absent-hyprctl warnings in the shell log"
+    assert_eq!(
+        log_summary.hyprctl, 0,
+        "private-path bounded hyprctl shim must remove missing-hyprctl warnings"
     );
     assert!(
         log_summary.dbus > 0,
@@ -3589,7 +3612,7 @@ fn unmodified_omarchy_shell_layer_ipc_menu_worker_recovery() {
          bar_key={} bar_layer=2 bar_anchors=13 bar_req=0x26 bar_exclusive_zone=26 bar_geometry=0,0,320,26 bar_keyboard=0 bar_namespace_len=11\n\
          bottom_key={} bottom_layer=1 bottom_anchors=13 bottom_req=0x39 bottom_exclusive_zone=-1 bottom_geometry=0,0,320,39 bottom_namespace_len=16\n\
          background_key={} background_layer=0 background_anchors=15 background_req=0x0 background_exclusive_zone=-1 background_geometry=0,0,320,240 background_namespace_len=18\n\
-         panel_key={} panel_layer=2 panel_anchors=11 panel_req=399x0 panel_exclusive_zone=-1 panel_geometry=-79,0,399,240 panel_namespace_len=21\n\
+         panel_key={} panel_layer=2 panel_anchors=11 panel_req=394x0 panel_exclusive_zone=-1 panel_geometry=-74,0,394,240 panel_namespace_len=21\n\
          scene_initial={}\n\
          empty_output_hash={:#018x}\n\
          initial_output_hash={:#018x}\n\
@@ -3680,7 +3703,7 @@ fn unmodified_omarchy_shell_layer_ipc_menu_worker_recovery() {
          socat_present={socat_present}\n\
          omarchy_shell_cli_used=false\n\
          synthetic_input=NOT RUN (menu key handling not verified in minimal lab image)\n\
-         non_claim_hyprland_ipc=NOT RUN: HYPRLAND_INSTANCE_SIGNATURE unset and hyprctl absent; Quickshell.Hyprland IPC (monitors/workspaces/toplevels/active-window), dock, global shortcut triggering, dispatch and hyprctl commands are not exercised; unmodified shell global shortcut registration via hyprland_global_shortcuts_v1 is warning-free\n\
+         non_claim_hyprland_ipc=NOT RUN: HYPRLAND_INSTANCE_SIGNATURE unset; bounded external hyprctl shim (local closed getoption batch/single, synthetic single-US-keyboard devices, hyprsunset rejected nonzero) is available via a private PATH symlink and startup missing-hyprctl warnings are 0; Quickshell.Hyprland IPC (monitors/workspaces/toplevels/active-window), dock, global shortcut triggering and socket-forwarded hyprctl queries/dispatch are not exercised; unmodified shell global shortcut registration via hyprland_global_shortcuts_v1 is warning-free\n\
          non_claim_cli=omarchy-shell CLI not used because the pinned primary image lacks socat; direct Quickshell qs ipc used\n\
          non_claim_services=no DBus/PipeWire/NetworkManager/UPower/PAM/polkit/network/audio/tray functionality in minimal lab container; no python3/agent collectors; no physical GPU/DRM/input/seat/login; synthetic software-headless only; unmodified pinned Omarchy shell 4.6.3 tree, 320x240\n\
          non_claim_menu=menu overlay layer/scene/output observed; full menu item functionality NOT verified because Hyprland IPC is absent\n\
@@ -5549,9 +5572,9 @@ fn unmodified_omarchy_shell_consumes_external_hyprland_ipc_adapter() {
         log_summary.idle_notify, 0,
         "Quickshell must not warn that ext-idle-notify-v1 is unsupported; log={full_log}"
     );
-    assert!(
-        log_summary.hyprctl > 0,
-        "expected absent-hyprctl warnings to remain; log={full_log}"
+    assert_eq!(
+        log_summary.hyprctl, 0,
+        "private-path bounded hyprctl shim must remove missing-hyprctl warnings; log={full_log}"
     );
     assert!(
         log_summary.dbus > 0,
@@ -5639,7 +5662,7 @@ fn unmodified_omarchy_shell_consumes_external_hyprland_ipc_adapter() {
          events_seen={}\n\
          bar_pointer_click=NOT_RUN (no deterministic pointer click coordinate proof in this court; real shell consumed adapter dispatch and rendered bar changes)\n\
          session_lock_with_real_shell=PASS (LockFixtureClient locked the real shell session; adapter reads answered, dispatch returned err locked, state stayed unchanged; unlock restored the shell scene; shell and adapter PIDs unchanged)\n\
-         non_claim_hyprctl=no hyprctl binary in pinned primary image; hyprctl commands are not implemented or exercised\n\
+         non_claim_hyprctl=bounded external multi-call hyprctl shim via private PATH symlink: local closed getoption batch/single, synthetic single-US-keyboard devices, hyprsunset rejected nonzero/no stdout, socket-forwarded closed status/monitors/clients/workspaces and dispatch; no general hyprctl, keyword/reload/eval/hyprsunset/output/switchxkblayout, physical devices or layout switching; startup missing-hyprctl warnings asserted 0\n\
          non_claim_protocols=bounded hyprland_global_shortcuts_v1 registration implemented (warning asserted 0); bounded hyprland_focus_grab_v1 implemented; hyprland-toplevel-mapping-v1 warning asserted 0; combined real-shell+Lua adapter live global-shortcut trigger not exercised (shell runs with hypr IPC adapter only); other expected Quickshell warnings remain\n\
          non_claim_startup_cover=adapter serves only .socket.sock/.socket2.sock; shell startup-cover.sock is absent and the shell logs its bounded QLocalSocket ServerNotFoundError retries\n\
          non_claim_services=no DBus/PipeWire/NetworkManager/UPower/PAM/polkit/network/audio/tray functionality in minimal lab container; no python collectors; no physical GPU/DRM/input/seat/login; software-headless only\n\
@@ -6502,6 +6525,10 @@ fn unmodified_omarchy_shell_toplevel_manager_tracks_active_window() {
         log_summary.idle_notify, 0,
         "Quickshell must not warn that ext-idle-notify-v1 is unsupported; log={full_log}"
     );
+    assert_eq!(
+        log_summary.hyprctl, 0,
+        "private-path bounded hyprctl shim must remove missing-hyprctl warnings; log={full_log}"
+    );
     let foreign_toplevel_warnings = log_line_count(
         &full_log,
         &[
@@ -6576,7 +6603,7 @@ fn unmodified_omarchy_shell_toplevel_manager_tracks_active_window() {
          warn_hyprctl_missing={} warn_dbus_unavailable={} warn_pipewire_unavailable={} warn_network_unavailable={} warn_python3_missing={} warn_inotifywait_missing={} warn_theme_state_missing={} warn_qt_abi_mismatch={}\n\
          toplevel_manager_binding_proof=omarchy.active-window widget enabled via real shell IPC tracked title/app_id/active focus/close/hide through Quickshell ToplevelManager; no internal protocol logs claimed\n\
          non_claim_protocols=bounded hyprland_global_shortcuts_v1 registration implemented (warning asserted 0); bounded hyprland_focus_grab_v1 implemented; hyprland-toplevel-mapping-v1 warning asserted 0; combined real-shell+Lua adapter live global-shortcut trigger not exercised (shell runs with hypr IPC adapter only); no full shell certification; only software-headless 320x240\n\
-         non_claim_services=no DBus/PipeWire/NetworkManager/UPower/PAM/polkit/network/audio/tray; no python collectors; no physical GPU/DRM/input/seat/login; no hyprctl\n\
+         non_claim_services=no DBus/PipeWire/NetworkManager/UPower/PAM/polkit/network/audio/tray; no python collectors; no physical GPU/DRM/input/seat/login; bounded external hyprctl shim via private PATH symlink (no general hyprctl or physical devices)\n\
          non_claim_menu=menu not exercised in this focused ToplevelManager court\n\
          shell_descendant_count={descendant_count} shell_children_reaped=true shell_gone=true adapter_gone=true session_quit=true\n\
          elapsed_ms={}\n",
@@ -6907,6 +6934,10 @@ fn unmodified_omarchy_shell_focus_grab_dock_menu_outside_click() {
     assert_eq!(
         log_summary.idle_notify, 0,
         "Quickshell must not warn that ext-idle-notify-v1 is unsupported; log={full_log}"
+    );
+    assert_eq!(
+        log_summary.hyprctl, 0,
+        "private-path bounded hyprctl shim must remove missing-hyprctl warnings; log={full_log}"
     );
 
     let shell_descendants = all_descendants(shell.pid);
@@ -7867,6 +7898,10 @@ fn unmodified_omarchy_shell_global_shortcut_opens_menu() {
         log_summary.idle_notify, 0,
         "Quickshell must not warn that ext-idle-notify-v1 is unsupported; log={full_log}"
     );
+    assert_eq!(
+        log_summary.hyprctl, 0,
+        "private-path bounded hyprctl shim must remove missing-hyprctl warnings; log={full_log}"
+    );
 
     // Clean teardown: Lua adapter, shell and its descendants, Hypr adapter,
     // authority and worker. No grandchildren or temp fixture processes remain.
@@ -7965,8 +8000,8 @@ fn unmodified_omarchy_shell_global_shortcut_opens_menu() {
          warn_hyprctl_missing={} warn_dbus_unavailable={} warn_pipewire_unavailable={} warn_network_unavailable={} warn_python3_missing={} warn_inotifywait_missing={} warn_theme_state_missing={} warn_qt_abi_mismatch={}\n\
          shortcut_proof=real unmodified shell GlobalShortcut.pressed fired by authority from synthetic SUPER+SPACE installed through external pikes-compat-lua over pinned unmodified Omarchy Lua config; real menu overlay opened without qs ipc summon/hide IPC\n\
          worker_recovery=bindings configured and 46 global shortcuts preserved across presentation worker SIGKILL epoch {pre_epoch}->{}; post-recovery SUPER+SPACE reopened menu and close returned byte-exact baseline\n\
-         non_claim_protocols=second-press toggle while exclusive menu layer keyboard focus is active not claimed (authority suppresses adapter bindings under layer keyboard focus; close used observed path above); no general Hyprland dispatch/Lua, arbitrary commands or hyprctl; bounded ext-idle-notify-v1 v2 is implemented and the idle-monitor unsupported warning is asserted 0; no physical GPU/DRM/input/seat/login; software-headless 320x240 only; no full Omarchy shell certification\n\
-         non_claim_services=no DBus/PipeWire/NetworkManager/UPower/PAM/polkit/network/audio/tray; no python collectors; no hyprctl; no full menu item functionality claim\n\
+         non_claim_protocols=second-press toggle while exclusive menu layer keyboard focus is active not claimed (authority suppresses adapter bindings under layer keyboard focus; close used observed path above); no general Hyprland dispatch/Lua, arbitrary commands or general hyprctl (bounded external hyprctl shim present); bounded ext-idle-notify-v1 v2 is implemented and the idle-monitor unsupported warning is asserted 0; no physical GPU/DRM/input/seat/login; software-headless 320x240 only; no full Omarchy shell certification\n\
+         non_claim_services=no DBus/PipeWire/NetworkManager/UPower/PAM/polkit/network/audio/tray; no python collectors; bounded external hyprctl shim present (no general hyprctl); no full menu item functionality claim\n\
          lua_adapter_log_clean=true shell_descendant_count={shell_descendant_count} lua_descendant_count={lua_descendant_count} shell_children_reaped=true lua_children_reaped=true shell_gone=true hypr_adapter_gone=true lua_adapter_gone=true session_quit=true worker_gone=true\n\
          elapsed_ms={}\n",
         fx.config_files,
@@ -8112,6 +8147,10 @@ fn unmodified_omarchy_shell_idle_monitor_tracks_idle_and_seat_activity() {
     assert_eq!(
         log_summary.idle_notify, 0,
         "Quickshell must not warn that ext-idle-notify-v1 is unsupported"
+    );
+    assert_eq!(
+        log_summary.hyprctl, 0,
+        "private-path bounded hyprctl shim must remove missing-hyprctl warnings"
     );
 
     let shell_descendants = all_descendants(shell.pid);

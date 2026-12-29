@@ -855,3 +855,45 @@ values must be `verified:<outcome>[:<mechanism>]` in the differential gate.
   physical GPU/DRM/input/seat/login; software-headless 320x240 only; no full
   Omarchy shell/desktop or general compatibility certification; full
   `behavior.global_shortcuts.workflow` remains OPEN.
+
+### D155 audit update — bounded external `hyprctl` multi-call shim in `pikes-compat-hypr`
+
+- **Observed source facts:** pinned unmodified shell startup invokes exactly
+  `hyprctl -j --batch "getoption decoration:rounding ; getoption general:gaps_out ; getoption animations:enabled"`
+  (`shell/Commons/Style.qml:509`), `hyprctl hyprsunset temperature`
+  (`shell/plugins/services/nightlight/Service.qml:60`) and
+  `hyprctl -j devices` (`shell/plugins/bar/widgets/KeyboardLayout.qml:134`).
+  Historical real-shell logs (`omarchy-court-1798503624`) recorded missing-
+  binary warnings 4–7 per leaf (`warn_hyprctl_missing`). Other pinned scripts
+  use `hyprctl -j monitors`/`clients`/`workspaces`/`status`, `dispatch`,
+  `switchxkblayout`, `binds`, `instances`, `eval`, `reload`, `keyword`,
+  `output`, etc.; these remain outside the bounded subset unless previously
+  mapped.
+- **Implementation:** new pure `src/compat_adapter/hyprctl.rs` (std-only, no
+  I/O/process/Lua/shell/unsafe) + multi-call argv[0] `hyprctl` wiring in
+  `src/bin/pikes-compat-hypr.rs`; existing adapter server mode unchanged.
+  Closed subset: forwarded `-j status|monitors|workspaces|clients`,
+  `dispatch <expr>` to existing closed mapping/lock semantics, local
+  `-j getoption NAME` / `-j --batch` for six closed options, `-j devices`
+  synthetic single fixed static-US `pikes-seat0` keyboard
+  (`pikesSynthetic:true`, empty mice/tablets/touch/switches), all else
+  explicit nonzero rejection incl `hyprsunset` nonzero/no stdout. Env
+  (`XDG_RUNTIME_DIR` absolute + valid `HYPRLAND_INSTANCE_SIGNATURE`) only for
+  socket-forwarded commands; no `/tmp`/host fallback; bounded args/timeouts/
+  reads/stderr; no spawn/Lua/shell/logging. `docs/contracts.md` §64.
+- **Measured evidence:** default `tests/hypr_ipc_adapter.rs` 3 tests PASS
+  (`shell-1798504264`); pure unit `shell-1798504260` 17/0; default suite
+  `test-1798504376` 538 passed/0 failed/46 ignored; real-shell
+  `omarchy-court-1798504301` PASS 7/0 with `warn_hyprctl_missing=0` in all
+  six leaves (was 4/7/6/7/4/7 in `omarchy-court-1798503624`), and real effect
+  of zero `general:gaps_out` changing notification panel geometry from
+  `-79,0,399,240` to `-74,0,394,240`; `budget-1798504428` PASS,
+  `footprint-1798504459` `budget_verdict=yes` (adapter Rust 3,935/4,030
+  SLOC; Hypr adapter 1,848,240/1,925,000 B and 515,176/536,000 B; deployment
+  stripped 5,229,352/5,340,000 B; authority unchanged 41,629/42,500 SLOC).
+- **Non-claims:** bounded closed shim only; no general `hyprctl`/Hyprland
+  emulation; no `keyword`/`reload`/`setcursor`/`eval`/`output`/
+  `switchxkblayout`/`hyprsunset` mutation or layout switching; no physical
+  devices; no host Hyprland/`/tmp` fallback, no Lua/shell/process spawn; no
+  full Omarchy shell/desktop certification; remaining pinned script uses fail
+  closed.

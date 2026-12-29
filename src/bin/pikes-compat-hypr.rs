@@ -15,6 +15,8 @@
 
 #[path = "../compat_adapter/hypr_ipc.rs"]
 mod hypr;
+#[path = "../compat_adapter/hyprctl.rs"]
+mod hyprctl;
 
 use std::env;
 use std::fs::{self, File, OpenOptions};
@@ -642,8 +644,164 @@ fn poll_authority(
     }
 }
 
+fn invoked_as_hyprctl() -> bool {
+    env::args_os().next().is_some_and(|arg| {
+        Path::new(&arg).file_name().and_then(|name| name.to_str()) == Some("hyprctl")
+    })
+}
+
+fn shim_error(message: &str, code: i32) -> i32 {
+    let mut text = hyprctl::bounded_text(
+        &format!("pikes-compat-hypr: {message}"),
+        hyprctl::MAX_ERROR_BYTES,
+    );
+    text.push('\n');
+    let _ = std::io::stderr().write_all(text.as_bytes());
+    code
+}
+
+fn shim_write_stdout(text: &str) -> Result<(), &'static str> {
+    let mut out = std::io::stdout();
+    out.write_all(text.as_bytes())
+        .map_err(|_| "stdout_write_failed")?;
+    if !text.ends_with('\n') {
+        out.write_all(b"\n").map_err(|_| "stdout_write_failed")?;
+    }
+    out.flush().map_err(|_| "stdout_write_failed")
+}
+
+fn shim_dir(path: &Path) -> Result<(), &'static str> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => Err("socket_dir_collision"),
+        Ok(_) => Ok(()),
+        Err(err) if err.kind() == ErrorKind::NotFound => Err("socket_unavailable"),
+        Err(_) => Err("socket_dir_inspect_failed"),
+    }
+}
+
+fn shim_socket_path() -> Result<PathBuf, &'static str> {
+    let xdg = env::var_os("XDG_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .ok_or("missing_xdg_runtime_dir")?;
+    if xdg.as_os_str().is_empty() || !xdg.is_absolute() {
+        return Err("invalid_xdg_runtime_dir");
+    }
+    let signature =
+        env::var("HYPRLAND_INSTANCE_SIGNATURE").map_err(|_| "missing_hyprland_signature")?;
+    validate_signature(&signature).map_err(|_| "invalid_hyprland_signature")?;
+    let hypr_dir = xdg.join("hypr");
+    shim_dir(&hypr_dir)?;
+    let signature_dir = hypr_dir.join(&signature);
+    shim_dir(&signature_dir)?;
+    let socket = signature_dir.join(".socket.sock");
+    match fs::symlink_metadata(&socket) {
+        Ok(meta) if meta.file_type().is_symlink() || meta.is_dir() => {
+            return Err("socket_path_collision")
+        }
+        Ok(_) => {}
+        Err(err) if err.kind() == ErrorKind::NotFound => return Err("socket_unavailable"),
+        Err(_) => return Err("socket_path_inspect_failed"),
+    }
+    Ok(socket)
+}
+
+fn shim_request(path: &Path, request: &str) -> Result<String, &'static str> {
+    let mut stream = UnixStream::connect(path).map_err(|_| "socket_unavailable")?;
+    stream
+        .set_read_timeout(Some(CTL_TIMEOUT))
+        .map_err(|_| "socket_timeout_setup_failed")?;
+    stream
+        .set_write_timeout(Some(CTL_TIMEOUT))
+        .map_err(|_| "socket_timeout_setup_failed")?;
+    stream
+        .write_all(request.as_bytes())
+        .map_err(|_| "socket_write_failed")?;
+    stream
+        .shutdown(Shutdown::Write)
+        .map_err(|_| "socket_shutdown_failed")?;
+    let mut out = Vec::new();
+    let mut limited = Read::take(
+        &mut stream,
+        (hyprctl::MAX_RESPONSE_BYTES as u64).saturating_add(1),
+    );
+    limited
+        .read_to_end(&mut out)
+        .map_err(|_| "socket_read_failed")?;
+    if out.len() > hyprctl::MAX_RESPONSE_BYTES {
+        return Err("response_too_large");
+    }
+    if out.is_empty() {
+        return Err("response_empty");
+    }
+    if out.iter().any(|byte| *byte < 0x20 || *byte == 0x7f) {
+        return Err("response_invalid");
+    }
+    String::from_utf8(out).map_err(|_| "response_invalid")
+}
+
+fn execute_shim(command: hyprctl::Command) -> Result<String, String> {
+    match command {
+        hyprctl::Command::GetOption(option) => Ok(option.json().to_string()),
+        hyprctl::Command::Batch(options) => Ok(hyprctl::batch_json(&options)),
+        hyprctl::Command::Devices => Ok(hyprctl::devices_json()),
+        hyprctl::Command::Query(query) => {
+            let path = shim_socket_path().map_err(|code| code.to_string())?;
+            let response =
+                shim_request(&path, query.socket_request()).map_err(|code| code.to_string())?;
+            if response.starts_with('{') || response.starts_with('[') {
+                Ok(response)
+            } else {
+                Err(format!(
+                    "query rejected: {}",
+                    hyprctl::bounded_text(&response, 160)
+                ))
+            }
+        }
+        hyprctl::Command::Dispatch(expression) => {
+            let path = shim_socket_path().map_err(|code| code.to_string())?;
+            let request = format!("dispatch {expression}");
+            let response = shim_request(&path, &request).map_err(|code| code.to_string())?;
+            if response == "ok" {
+                Ok(response)
+            } else {
+                Err(format!(
+                    "dispatch rejected: {}",
+                    hyprctl::bounded_text(&response, 160)
+                ))
+            }
+        }
+    }
+}
+
+fn run_hyprctl_shim() -> i32 {
+    let args = match env::args_os()
+        .skip(1)
+        .map(|arg| arg.into_string().map_err(|_| ()))
+        .collect::<Result<Vec<_>, _>>()
+    {
+        Ok(args) => args,
+        Err(_) => return shim_error("invalid argument encoding", 2),
+    };
+    let command = match hyprctl::parse_args(&args) {
+        Ok(command) => command,
+        Err(err) => return shim_error(err.message(), 2),
+    };
+    match execute_shim(command) {
+        Ok(output) => match shim_write_stdout(&output) {
+            Ok(()) => 0,
+            Err(err) => shim_error(err, 1),
+        },
+        Err(message) => shim_error(&message, 1),
+    }
+}
+
 fn main() {
-    std::process::exit(run_main());
+    let code = if invoked_as_hyprctl() {
+        run_hyprctl_shim()
+    } else {
+        run_main()
+    };
+    std::process::exit(code);
 }
 
 fn run_main() -> i32 {
