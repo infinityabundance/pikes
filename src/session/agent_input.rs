@@ -128,6 +128,18 @@ impl SessionState {
         b.u64("content_generation", content_generation);
         b.u64("geometry_generation", geometry_generation);
         b.u64("hierarchy_generation", hierarchy_generation);
+        b.label(
+            "delivery",
+            if dispatched_events > 0 {
+                "dispatched"
+            } else {
+                "none"
+            },
+        );
+        b.label("acceptance", "unconfirmed");
+        if let InputAction::Text(input) = action {
+            b.u64("text_chars", input.char_count() as u64);
+        }
         match b.finish() {
             Ok(json) => json,
             Err(_) => render_error_json(
@@ -272,6 +284,61 @@ impl SessionState {
             }
         }
         match action {
+            InputAction::Text(input) => {
+                if self.focused_window() != Some(root) {
+                    return self.input_reject(
+                        ControlErrorCode::NotFocused,
+                        action,
+                        window_id,
+                        expected_layout_generation,
+                    );
+                }
+                if !self.connection_has_keyboard(root.connection) {
+                    return self.input_reject(
+                        ControlErrorCode::NoTarget,
+                        action,
+                        window_id,
+                        expected_layout_generation,
+                    );
+                }
+                let keycodes: Vec<u32> = input
+                    .sequence()
+                    .iter()
+                    .map(|&index| super::keymap::TEXT_KEYCODE_BASE + u32::from(index))
+                    .collect();
+                let descriptor = match super::keymap::text_keymap(input.keys(), input.sequence()) {
+                    Ok(descriptor) => descriptor,
+                    Err(_) => {
+                        return self.input_reject(
+                            ControlErrorCode::StateRejected,
+                            action,
+                            window_id,
+                            expected_layout_generation,
+                        )
+                    }
+                };
+                match self.agent_text_inject(root, &descriptor, &keycodes) {
+                    Ok(count) => {
+                        self.bump_state_generation();
+                        let status = Self::input_status(count, false);
+                        self.input_success(
+                            window_id,
+                            action,
+                            status,
+                            count,
+                            content_generation,
+                            geometry_generation,
+                            hierarchy_generation,
+                        )
+                    }
+                    Err(_) => self.input_reject(
+                        ControlErrorCode::StateRejected,
+                        action,
+                        window_id,
+                        expected_layout_generation,
+                    ),
+                }
+            }
             InputAction::Key { keycode, modifiers } => {
                 let Some(focus) = self.input.keyboard_focus() else {
                     return self.input_reject(
@@ -561,7 +628,7 @@ impl SessionState {
                             hierarchy_generation,
                         )
                     }
-                    InputAction::Key { .. } => unreachable!(),
+                    InputAction::Key { .. } | InputAction::Text(_) => unreachable!(),
                 }
             }
         }

@@ -17,7 +17,7 @@ transport or arbitrary command execution** anywhere in the control plane.
 | **Apply + Verify** | Session-and-layout-generation-checked atomic apply of an explicit window/workspace target through the shared native command reducer and WM transaction path, bounded outcome record, separate accepted / worker-confirmed / parent-acknowledged / parent-presentation-confirmed / physical-presentation-confirmed milestones | **IMPLEMENTED (closed action set):** `control {"op":"apply",...}` / `pikes apply` supports the eight closed actions below (`layout.move_window`, `layout.swap_window`, `focus.window`, `focus.direction`, `workspace.switch`, `window.toggle_float`, `window.toggle_fullscreen`, `window.close`) with explicit `window_id`/`target_workspace` where applicable, requiring `--wm`, unlocked session, exact `expected_session_id`, exact `expected_layout_generation` and no pending WM target/backpressure. Control-plane actions validate/apply through the same pure `WmCommand` reducer used by physical bindings and the Lua adapter. Responses/events distinguish `accepted` from `worker_confirmed` (exact worker scene-ack watermark >= transaction scene generation with unchanged layout intent), `parent_acknowledged` (only when the nested parent-Wayland presenter actually received a parent frame callback/buffer release; available only with the non-default `nested-presenter` feature; parent-side progress, not display proof), `parent_presentation_confirmed` (only actual parent presentation feedback protocol evidence; unavailable and never emitted because this checkout binds none) and `physical_presentation_confirmed` (never emitted/claimed on software, nested or synthetic guest paths). `window.close` returns `status:"close_requested"` and is irreversible. |
 | **Rollback** | Session-and-layout-generation-checked atomic inverse of a bounded reversible transaction | **IMPLEMENTED (bounded history):** `control {"op":"rollback",...}` / `pikes rollback TXN` requires the current `expected_session_id` and `expected_layout_generation`, and reverts a committed reversible transaction (`layout.move_window`, `layout.swap_window`, `focus.window`, `focus.direction`, `workspace.switch`, `window.toggle_float`, `window.toggle_fullscreen`) when target windows are still live/non-reused, current layout intent (WM/layer) matches the after-state, and the session is unlocked. `window.close` transactions and rollback records are irreversible and rejected with `irreversible_transaction` (no fake undo). History is bounded (16 records), NOT portable across authority sessions, and rollback itself is recorded as a transaction/event. |
 | **Capture (agent primitive)** | Explicit authorized on-demand capture of one regular toplevel window's complete mapped hierarchy (toplevel + mapped popups + mapped subsurfaces) with signed window-relative bounds, hierarchy generation/freshness and out-of-band image fd | **IMPLEMENTED (explicit default-deny capability, D129/§42; D159/§68; D168/§74):** `control {"op":"capture","window_id":N,"expected_hierarchy_generation":H?,"expected_layout_generation":G?,"expected_session_id":S?}` / `pikes capture --window ID [--output PATH] [--if-hierarchy-gen H]`; requires same-UID peer + configured `--trusted-agent-capture PATH`/`--trusted-controller PATH,caps` capture capability + unlocked running session; rejects unauthorized/locked/busy/stale-session/stale-layout/stale-hierarchy/unknown/destroyed/unmapped/oversized targets; bounds cover the union of root and mapped popup/subsurface visible rects with signed `origin_x/origin_y` (popups may extend left/up/right/down of the parent; subsurfaces stay parent-clipped; unrelated windows/panels/lock surfaces excluded); response carries `origin_x`, `origin_y`, `width`, `height`, `hierarchy_generation` (deterministic nonzero window-relative geometry plus committed input-routing fingerprint stable across content-only commits, snapshot/generation, worker recovery and whole-window desktop placement, changing on popup map/unmap/reposition, subsurface move/size, root geometry/resize/layout geometry, surface replacement or ordered input-region presence/overflow/rectangle change) plus `content_generation`/`geometry_generation=layout_generation`; stale hierarchy errors include expected/current hierarchy stamps; software/nested worker materializes over existing snapshots/IPC into an authority memfd as PPM P6 and hashes it; GPU/guest/in-process report `capture_unavailable` honestly; metadata ≤4 KiB + `SCM_RIGHTS` fd, max 4096 per axis / 8,388,608 px / PPM ≤25,165,888 B (~24 MiB) / worker working ≤~56 MiB, 4 pending / 64 MiB aggregate pending payload metadata / 2 s (D140/§50; capabilities limits expose the six new capture fields); hidden workspaces supported; no pixel/hash in status/journal/diagnose/events/logs and no continuous screenshot service or authority encoder. |
-| **Target-bound input (agent primitive)** | Explicit authorized atomic pointer/key input bound to one stable `window_id`, exact authority session and optional layout/geometry/hierarchy generation | **IMPLEMENTED (explicit default-deny capability, D131/§43; D159/§68; D168/§74):** `control {"op":"input","window_id":N,"expected_session_id":S,"expected_layout_generation":G?,"expected_hierarchy_generation":H?,"action":{...}}` / `pikes input`; requires same-UID peer + configured `--trusted-controller PATH,input` capability + unlocked session; pointer actions use **signed window-relative hierarchy coordinates** (`x: i32`, `y: i32`; `|coord| <= MAX_SURFACE_DIM`) validated against the same `capture_hierarchy_layers` signed bounds and mapped to output `(placed.x + x, placed.y + y)`, so negative coordinates on a popup extending left/up route to the popup with popup-local coordinates while points outside the hierarchy reject `invalid_target`; unrelated windows/layers/grabs reject `no_target` instead of redirecting; keyboard taps require target hierarchy effective focus, bypass WM shortcut consumption, temporarily apply/restore modifiers and preserve popup-grab focus; works while worker recovers; truthful `dispatched`/`accepted`/`consumed` status + event counts + pre-dispatch content/geometry/hierarchy generation; journal records only action kind/outcome/`window_id` (never raw input content); CLI default button left=272 with closed aliases left/right/middle/side/extra/forward/back/task. |
+| **Target-bound input (agent primitive)** | Explicit authorized atomic pointer/key/text input bound to one stable `window_id`, exact authority session and optional layout/geometry/hierarchy generation | **IMPLEMENTED (explicit default-deny capability, D131/§43; D159/§68; D168/§74; D189/§90):** `control {"op":"input","window_id":N,"expected_session_id":S,"expected_layout_generation":G?,"expected_hierarchy_generation":H?,"action":{...}}` / `pikes input`; requires same-UID peer + configured `--trusted-controller PATH,input` capability + unlocked session; pointer actions use **signed window-relative hierarchy coordinates** (`x: i32`, `y: i32`; `|coord| <= MAX_SURFACE_DIM`) validated against the same `capture_hierarchy_layers` signed bounds and mapped to output `(placed.x + x, placed.y + y)`, so negative coordinates on a popup extending left/up route to the popup with popup-local coordinates while points outside the hierarchy reject `invalid_target`; unrelated windows/layers/grabs reject `no_target` instead of redirecting; keyboard taps require target hierarchy effective focus, bypass WM shortcut consumption, temporarily apply/restore modifiers and preserve popup-grab focus; D189 `text` is one atomic layout-independent request: CLI resolves 1..=64 UTF-8 bytes outside the authority into a distinct character table + bounded index sequence (rejecting controls except newline/tab, empty/oversized and `--modifiers`; newline→Return, tab→Tab), authority requires unlocked D188 actual ordinary focused target + keyboard object, synthesizes/structurally validates a ONE_LEVEL temporary keymap on reserved input keycodes `0x300+index`, sends it plus zero modifiers only to the focused client connection's keyboards, delivers ordered press/release pairs and restores the active human keymap and real modifiers/held state without mutating authority input state; responses add `delivery` (`dispatched`/`none`), `acceptance=unconfirmed` and `text_chars`; works while worker recovers; truthful `dispatched`/`accepted`/`consumed` status + event counts + pre-dispatch content/geometry/hierarchy generation; journal records only action kind/outcome/`window_id` (never raw input/keymap text); CLI default button left=272 with closed aliases left/right/middle/side/extra/forward/back/task. |
 | **Propose** | Optional external diagnostic process/model reads bounded redacted evidence and returns a typed proposal | **NOT IMPLEMENTED — open gate.** No diagnostic/model process, proposal schema, LLM/model runtime or provider integration exists. |
 
 All stages are **model-optional**: deterministic recovery, lock/unlock,
@@ -50,7 +50,7 @@ local adapters:
   newline-delimited `ctl.sock` command (`control <json>`). Requests are limited
   to 400 bytes JSON (within the existing 512-byte control line bound);
   responses are capped at 32 KiB globally (`MAX_CONTROL_RESPONSE_BYTES`) with
-  per-operation bounds (capabilities ≤30 KiB, inspect ≤32 KiB, events ≤32 KiB,
+  per-operation bounds (capabilities ≤32 KiB, inspect ≤32 KiB, events ≤32 KiB,
   validate/apply/rollback ≤16 KiB, capture metadata ≤4 KiB with pixels only
   out-of-band, input metadata ≤4 KiB).
 - **Canonical definitions:** `src/core/control.rs` is the single source of
@@ -291,7 +291,7 @@ target-workspace range, preconditions and reverse action; explicit `unsupported_
 `agent_identity=not_supported_local_same_uid_only`; no general per-agent/role/
 scoped model), constraints, limits
 (request/response/inspect/events/mutation/event-record/history/scene/window
-cap plus `max_capture_response_bytes`, `max_capture_dim`, `max_capture_pixels`, `max_capture_file_bytes`, `max_capture_working_bytes`, `max_pending_captures`, `max_pending_capture_bytes` and `max_input_response_bytes`),
+cap plus `max_capture_response_bytes`, `max_capture_dim`, `max_capture_pixels`, `max_capture_file_bytes`, `max_capture_working_bytes`, `max_pending_captures`, `max_pending_capture_bytes`, `max_input_response_bytes` and `max_input_text_bytes=64`),
 three-counter generation/session semantics (authority state, layout intent,
 presentation sequence; window identity scheme; `presentation_binding` and
 closed `presentation_outcomes=presented_or_presentation_superseded`),
@@ -531,9 +531,10 @@ were dropped); `missed` reports gap + records omitted by the read bound;
   (`dispatched` when input protocol events were enqueued to the target client's
   resources, `accepted` for authority acceptance with zero client events,
   `consumed` for popup-dismiss consumption without button delivery),
-  `dispatched` bool and `dispatched_events` count. They never claim the client
-  committed content, application success or presentation; callers check later
-  with `capture`/`inspect`/`events`.
+  `dispatched` bool and `dispatched_events` count, plus explicit `delivery`
+  (`dispatched`/`none`) and `acceptance=unconfirmed` (and `text_chars` for
+  `text`). They never claim the client committed content, application success
+  or presentation; callers check later with `capture`/`inspect`/`events`.
 
 Worked rule: a conditional layout transaction is invalidated by user layout/
 window/focus/workspace changes or lock/unlock, but NOT by a video/animation
@@ -800,7 +801,7 @@ cleared) → optional `rollback` (session + layout generation/precondition check
 `authority_session_id`, `authority_state_generation`, `layout_generation`,
 `presentation_seq`; events include per-record `session_id`, `layout_generation`,
 `presentation_seq` and optional `acked_scene_generation`.
-Response/record bounds: request 400 B, response 32 KiB, capabilities 30 KiB,
+Response/record bounds: request 400 B, response 32 KiB, capabilities 32 KiB,
 inspect 32 KiB, events 32 KiB/64 records, mutation 16 KiB, capture metadata
 4 KiB (+ image descriptor out-of-band; max 4096 per axis / 8,388,608 px, PPM
 file ≤25,165,888 B (~24 MiB), worker working ≤~56 MiB, max 4 pending captures
@@ -855,8 +856,8 @@ compromised same-UID process.
   authorized controller; pixels/hashes never enter status, diagnose, journal,
   events or authority logs, and no continuous screenshot service exists.
   Target-bound `input` is the bounded explicit-capability input path: closed
-  atomic pointer/key actions only, no arbitrary commands, no raw keycodes/
-  coordinates/buttons/text in journal/status/diagnose/events, no blind replay,
+  atomic pointer/key/text actions only, no arbitrary commands, no raw keycodes/
+  keymap bytes/coordinates/buttons/text in journal/status/diagnose/events, no blind replay,
   no focus changes to other windows and no reliance on the presentation
   worker.
 
@@ -883,8 +884,9 @@ encoder. The software headless worker has no kernel scanout/fence evidence, so
 Authorization is local same-UID private-socket CLI trust only plus the narrow
 explicit capture/input controller capabilities; permissions and confirmation
 levels are lab contracts, not hardware security or real-time guarantees.
-Target-bound input covers only four closed atomic actions (pointer move,
-click, axis, key tap), not general synthetic input streams, text/IME, drag or
+Target-bound input covers only five closed atomic actions (pointer move,
+click, axis, key tap, bounded layout-independent text), not general synthetic
+input streams, IME/composition, drag or
 application-level delivery confirmation. The external `lab/journal_export.sh` remains an offline lab
 fixture. Additional actions require a versioned canonical schema change with
 focused tests/courts; general config transactions and optional external

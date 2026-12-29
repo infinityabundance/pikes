@@ -19,11 +19,12 @@ use super::control::{
     INSPECT_RECOVERY_SCHEMA, INSPECT_RENDERER_SCHEMA, INSPECT_RESOURCES_SCHEMA,
     INSPECT_SCENE_SCHEMA, INSPECT_SURFACE_SCHEMA, INSPECT_WORKSPACE_SCHEMA, MAX_CAPABILITIES_BYTES,
     MAX_CAPTURE_RESPONSE_BYTES, MAX_CONTROL_REQUEST_BYTES, MAX_CONTROL_RESPONSE_BYTES,
-    MAX_EVENTS_BYTES, MAX_EVENT_RECORDS, MAX_INPUT_RESPONSE_BYTES, MAX_INSPECT_BYTES,
-    MAX_MUTATION_RESPONSE_BYTES, MAX_SCENE_LAYERS_REPORTED, MAX_TRANSACTION_HISTORY,
-    MAX_WINDOWS_REPORTED, OPERATIONS, PARENT_PRESENTATION_EVIDENCE_AVAILABLE,
-    PHYSICAL_PRESENTATION_EVIDENCE_AVAILABLE, RECT_SCHEMA, ROLLBACK_SCHEMA, SCENE_LAYER_SCHEMA,
-    SURFACE_EXPLAIN_SCHEMA, VALIDATE_SCHEMA, WINDOW_ENTRY_SCHEMA, WORKSPACE_ENTRY_SCHEMA,
+    MAX_EVENTS_BYTES, MAX_EVENT_RECORDS, MAX_INPUT_RESPONSE_BYTES, MAX_INPUT_TEXT_BYTES,
+    MAX_INSPECT_BYTES, MAX_MUTATION_RESPONSE_BYTES, MAX_SCENE_LAYERS_REPORTED,
+    MAX_TRANSACTION_HISTORY, MAX_WINDOWS_REPORTED, OPERATIONS,
+    PARENT_PRESENTATION_EVIDENCE_AVAILABLE, PHYSICAL_PRESENTATION_EVIDENCE_AVAILABLE, RECT_SCHEMA,
+    ROLLBACK_SCHEMA, SCENE_LAYER_SCHEMA, SURFACE_EXPLAIN_SCHEMA, VALIDATE_SCHEMA,
+    WINDOW_ENTRY_SCHEMA, WORKSPACE_ENTRY_SCHEMA,
 };
 use super::{
     MAX_CAPTURE_DIM, MAX_CAPTURE_FILE_BYTES, MAX_CAPTURE_PIXELS, MAX_CAPTURE_WORKING_BYTES,
@@ -84,6 +85,10 @@ pub const CONSTRAINTS: &[&str] = &[
     "input_does_not_imply_content_commit_application_success_or_presentation",
     "input_journal_records_action_kind_outcome_and_window_id_only_no_coordinates_keys_buttons_or_text",
     "input_works_during_worker_recovery_and_is_rejected_while_lock_phase_not_unlocked",
+    "input_text_is_bounded_layout_independent_and_resolved_outside_the_authority",
+    "input_text_requires_unlocked_actual_focused_ordinary_window_and_keyboard_object",
+    "input_text_uses_one_atomic_scoped_temporary_keymap_restoring_human_keymap_modifiers_and_held_state",
+    "input_reports_delivery_only_and_never_confirms_application_acceptance",
 ];
 
 pub const UNSUPPORTED: &[&str] = &[
@@ -215,7 +220,7 @@ const OPERATION_DESCRIPTIONS: &[(&str, &str)] = &[
     ),
     (
         "input",
-        "authorized unlocked target-bound signed window-relative input with preconditions and dispatched counts",
+        "authorized unlocked target-bound signed window-relative input, bounded layout-independent atomic text, delivery-only reporting",
     ),
 ];
 
@@ -435,6 +440,7 @@ fn build_capabilities() -> String {
         MAX_PENDING_CAPTURE_BYTES as u64,
     );
     limits.u64("max_input_response_bytes", MAX_INPUT_RESPONSE_BYTES as u64);
+    limits.u64("max_input_text_bytes", MAX_INPUT_TEXT_BYTES as u64);
     limits.u64("max_event_records", MAX_EVENT_RECORDS as u64);
     limits.u64("max_transaction_history", MAX_TRANSACTION_HISTORY as u64);
     limits.u64("max_scene_layers", MAX_SCENE_LAYERS_REPORTED as u64);

@@ -58,8 +58,10 @@ pub const MAX_CONTROL_REQUEST_BYTES: usize = 400;
 /// Hard bound on any control response (matches the authority response cap).
 pub const MAX_CONTROL_RESPONSE_BYTES: usize = 32 * 1024;
 /// Bound for the self-describing capabilities response (schema descriptors,
-/// authorization/confirmation vocabulary and documentation tables).
-pub const MAX_CAPABILITIES_BYTES: usize = 30 * 1024;
+/// authorization/confirmation vocabulary and documentation tables). D189
+/// deliberately revised 30 -> 32 KiB (same as the global response cap) for
+/// the required bounded text-input contract/schema fields (measures ~31 KiB).
+pub const MAX_CAPABILITIES_BYTES: usize = 32 * 1024;
 /// Bound for any bounded inspect snapshot.
 pub const MAX_INSPECT_BYTES: usize = 32 * 1024;
 /// Bound for the bounded event history response.
@@ -73,6 +75,11 @@ pub const MAX_CAPTURE_RESPONSE_BYTES: usize = 4 * 1024;
 pub const MAX_INPUT_RESPONSE_BYTES: usize = 4 * 1024;
 /// Maximum depressed modifier bitmask accepted by an authorized key tap.
 pub const MAX_INPUT_MODIFIERS: u32 = 0xff;
+/// Maximum UTF-8 bytes in one layout-independent text input payload.
+pub const MAX_INPUT_TEXT_BYTES: usize = 64;
+/// Bounded alphabet encoding a text input's keysym-index sequence.
+pub const INPUT_TEXT_ALPHABET: &[u8; 64] =
+    b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
 /// Maximum event records returned by one `events` read.
 pub const MAX_EVENT_RECORDS: usize = 64;
 /// Maximum stored reversible/rollback transaction history records.
@@ -183,6 +190,7 @@ pub enum InputActionKind {
     PointerClick = 2,
     PointerAxis = 3,
     Key = 4,
+    Text = 5,
 }
 
 impl InputActionKind {
@@ -192,6 +200,7 @@ impl InputActionKind {
             Self::PointerClick => "pointer_click",
             Self::PointerAxis => "pointer_axis",
             Self::Key => "key",
+            Self::Text => "text",
         }
     }
 
@@ -201,6 +210,7 @@ impl InputActionKind {
             2 => Some(Self::PointerClick),
             3 => Some(Self::PointerAxis),
             4 => Some(Self::Key),
+            5 => Some(Self::Text),
             _ => None,
         }
     }
@@ -229,6 +239,93 @@ impl InputAxis {
     }
 }
 
+/// Bounded layout-independent text payload resolved outside the authority:
+/// distinct allowed characters in first-occurrence order plus an ordered
+/// sequence of indices into that table. The authority assigns fixed reserved
+/// keycodes and synthesizes one deterministic ONE_LEVEL XKB keymap; it never
+/// interprets a human keyboard layout.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TextInput {
+    keys: [u8; MAX_INPUT_TEXT_BYTES],
+    keys_len: u8,
+    sequence: [u8; MAX_INPUT_TEXT_BYTES],
+    sequence_len: u8,
+}
+
+impl TextInput {
+    pub fn parse(keys: &str, sequence: &str) -> Result<Self, ControlErrorCode> {
+        if keys.is_empty()
+            || keys.len() > MAX_INPUT_TEXT_BYTES
+            || sequence.is_empty()
+            || sequence.len() > MAX_INPUT_TEXT_BYTES
+        {
+            return Err(ControlErrorCode::InvalidAction);
+        }
+        let mut chars = [' '; MAX_INPUT_TEXT_BYTES];
+        let mut symbol_count = 0usize;
+        for ch in keys.chars() {
+            if symbol_count >= MAX_INPUT_TEXT_BYTES
+                || (ch.is_control() && ch != '\n' && ch != '\t')
+                || chars[..symbol_count].contains(&ch)
+            {
+                return Err(ControlErrorCode::InvalidAction);
+            }
+            chars[symbol_count] = ch;
+            symbol_count += 1;
+        }
+        let mut sequence_out = [0u8; MAX_INPUT_TEXT_BYTES];
+        let mut sequence_len = 0usize;
+        let mut total = 0usize;
+        for byte in sequence.bytes() {
+            let index = INPUT_TEXT_ALPHABET
+                .iter()
+                .position(|&symbol| symbol == byte)
+                .ok_or(ControlErrorCode::InvalidAction)?;
+            if index >= symbol_count || sequence_len >= MAX_INPUT_TEXT_BYTES {
+                return Err(ControlErrorCode::InvalidAction);
+            }
+            total = total
+                .checked_add(chars[index].len_utf8())
+                .ok_or(ControlErrorCode::InvalidAction)?;
+            if total > MAX_INPUT_TEXT_BYTES {
+                return Err(ControlErrorCode::InvalidAction);
+            }
+            sequence_out[sequence_len] = index as u8;
+            sequence_len += 1;
+        }
+        let mut out = Self {
+            keys: [0u8; MAX_INPUT_TEXT_BYTES],
+            keys_len: keys.len() as u8,
+            sequence: sequence_out,
+            sequence_len: sequence_len as u8,
+        };
+        out.keys[..keys.len()].copy_from_slice(keys.as_bytes());
+        Ok(out)
+    }
+
+    pub fn keys(&self) -> &str {
+        std::str::from_utf8(&self.keys[..self.keys_len as usize]).unwrap_or("")
+    }
+
+    pub fn sequence(&self) -> &[u8] {
+        &self.sequence[..self.sequence_len as usize]
+    }
+
+    pub fn char_count(&self) -> usize {
+        self.sequence_len as usize
+    }
+
+    fn render_json(&self, out: &mut String) {
+        out.push_str(",\"keys\":");
+        push_json_string(out, self.keys());
+        out.push_str(",\"sequence\":\"");
+        for &index in self.sequence() {
+            out.push(INPUT_TEXT_ALPHABET[index as usize] as char);
+        }
+        out.push('"');
+    }
+}
+
 /// Closed, bounded action payload for one atomic authorized input request.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum InputAction {
@@ -251,6 +348,7 @@ pub enum InputAction {
         keycode: u32,
         modifiers: u32,
     },
+    Text(TextInput),
 }
 
 impl InputAction {
@@ -260,6 +358,7 @@ impl InputAction {
             Self::PointerClick { .. } => InputActionKind::PointerClick,
             Self::PointerAxis { .. } => InputActionKind::PointerAxis,
             Self::Key { .. } => InputActionKind::Key,
+            Self::Text(_) => InputActionKind::Text,
         }
     }
 
@@ -286,6 +385,7 @@ impl InputAction {
             Self::Key { keycode, modifiers } => {
                 let _ = write!(out, ",\"keycode\":{keycode},\"modifiers\":{modifiers}");
             }
+            Self::Text(input) => input.render_json(&mut out),
         }
         out.push('}');
         out
@@ -1061,6 +1161,7 @@ pub const CAPABILITY_LIMITS_SCHEMA: SchemaDef = SchemaDef {
         f("max_pending_captures", "u64"),
         f("max_pending_capture_bytes", "u64"),
         f("max_input_response_bytes", "u64"),
+        f("max_input_text_bytes", "u64"),
         f("max_event_records", "u64"),
         f("max_transaction_history", "u64"),
         f("max_scene_layers", "u64"),
@@ -1809,6 +1910,9 @@ pub const INPUT_SCHEMA: SchemaDef = SchemaDef {
         f("content_generation", "u64"),
         f("geometry_generation", "u64"),
         f("hierarchy_generation", "u64"),
+        fo("delivery", "label"),
+        fo("acceptance", "label"),
+        fo("text_chars", "u64"),
     ],
 };
 
@@ -2725,6 +2829,8 @@ fn parse_input_action_value(value: &JsonValue) -> Result<InputAction, ControlErr
     let mut axis_value: Option<i32> = None;
     let mut keycode: Option<u32> = None;
     let mut modifiers: Option<u32> = None;
+    let mut keys: Option<&str> = None;
+    let mut sequence: Option<&str> = None;
     for (key, val) in entries {
         match key.as_str() {
             "action" => {
@@ -2767,6 +2873,12 @@ fn parse_input_action_value(value: &JsonValue) -> Result<InputAction, ControlErr
                 }
                 modifiers = Some(mask as u32);
             }
+            "keys" => {
+                keys = Some(val.as_str().ok_or(ControlErrorCode::InvalidAction)?);
+            }
+            "sequence" => {
+                sequence = Some(val.as_str().ok_or(ControlErrorCode::InvalidAction)?);
+            }
             _ => return Err(ControlErrorCode::InvalidAction),
         }
     }
@@ -2780,6 +2892,8 @@ fn parse_input_action_value(value: &JsonValue) -> Result<InputAction, ControlErr
                 || axis_value.is_some()
                 || keycode.is_some()
                 || modifiers.is_some()
+                || keys.is_some()
+                || sequence.is_some()
             {
                 return Err(ControlErrorCode::InvalidAction);
             }
@@ -2789,7 +2903,13 @@ fn parse_input_action_value(value: &JsonValue) -> Result<InputAction, ControlErr
             })
         }
         "pointer_click" => {
-            if axis.is_some() || axis_value.is_some() || keycode.is_some() || modifiers.is_some() {
+            if axis.is_some()
+                || axis_value.is_some()
+                || keycode.is_some()
+                || modifiers.is_some()
+                || keys.is_some()
+                || sequence.is_some()
+            {
                 return Err(ControlErrorCode::InvalidAction);
             }
             let button = button.ok_or(ControlErrorCode::InvalidAction)?;
@@ -2800,7 +2920,12 @@ fn parse_input_action_value(value: &JsonValue) -> Result<InputAction, ControlErr
             })
         }
         "pointer_axis" => {
-            if button.is_some() || keycode.is_some() || modifiers.is_some() {
+            if button.is_some()
+                || keycode.is_some()
+                || modifiers.is_some()
+                || keys.is_some()
+                || sequence.is_some()
+            {
                 return Err(ControlErrorCode::InvalidAction);
             }
             let axis = axis.ok_or(ControlErrorCode::InvalidAction)?;
@@ -2818,6 +2943,8 @@ fn parse_input_action_value(value: &JsonValue) -> Result<InputAction, ControlErr
                 || button.is_some()
                 || axis.is_some()
                 || axis_value.is_some()
+                || keys.is_some()
+                || sequence.is_some()
             {
                 return Err(ControlErrorCode::InvalidAction);
             }
@@ -2825,6 +2952,23 @@ fn parse_input_action_value(value: &JsonValue) -> Result<InputAction, ControlErr
                 keycode: keycode.ok_or(ControlErrorCode::InvalidAction)?,
                 modifiers: modifiers.unwrap_or(0),
             })
+        }
+        "text" => {
+            if x.is_some()
+                || y.is_some()
+                || button.is_some()
+                || axis.is_some()
+                || axis_value.is_some()
+                || keycode.is_some()
+                || modifiers.is_some()
+            {
+                return Err(ControlErrorCode::InvalidAction);
+            }
+            let input = TextInput::parse(
+                keys.ok_or(ControlErrorCode::InvalidAction)?,
+                sequence.ok_or(ControlErrorCode::InvalidAction)?,
+            )?;
+            Ok(InputAction::Text(input))
         }
         _ => Err(ControlErrorCode::InvalidAction),
     }
@@ -3748,6 +3892,7 @@ mod tests {
                 keycode: 30,
                 modifiers: 1,
             },
+            InputAction::Text(TextInput::parse("Hi {a}", "AABBCCCDD").expect("valid text input")),
         ] {
             let command = ControlCommand::Input {
                 window_id: 9,
@@ -3760,6 +3905,18 @@ mod tests {
             assert!(rendered.len() <= MAX_CONTROL_REQUEST_BYTES);
             assert_eq!(parse_request_json(&rendered), Ok(command));
         }
+        let unicode = ControlCommand::Input {
+            window_id: 9,
+            expected_layout_generation: None,
+            expected_hierarchy_generation: None,
+            expected_session_id: session.clone(),
+            action: InputAction::Text(
+                TextInput::parse("ß ü@€", "ABCBDBE").expect("unicode text input"),
+            ),
+        };
+        let rendered = unicode.render_request_json();
+        assert!(rendered.len() <= MAX_CONTROL_REQUEST_BYTES, "{rendered}");
+        assert_eq!(parse_request_json(&rendered), Ok(unicode));
         let base = r#"{"op":"input","window_id":9,"expected_session_id":"s","action":"#;
         let parse = |action: &str| parse_request_json(&format!("{base}{action}}}"));
         assert_eq!(
@@ -3818,6 +3975,22 @@ mod tests {
             parse_request_json(wrong_version).unwrap_err().code,
             ControlErrorCode::UnsupportedVersion
         );
+        for bad in [
+            r#"{"action":"text","keys":"aa","sequence":"AA"}"#,
+            r#"{"action":"text","keys":"a","sequence":"B"}"#,
+            r#"{"action":"text","keys":"a\u0001","sequence":"AA"}"#,
+            r#"{"action":"text","keys":"","sequence":"A"}"#,
+            r#"{"action":"text","keys":"a","sequence":"!"}"#,
+            r#"{"action":"text","keys":"a","sequence":"A","x":1}"#,
+            r#"{"action":"text","keys":"abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijkl","sequence":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"}"#,
+            r#"{"action":"key","keycode":30,"keys":"a","sequence":"A"}"#,
+        ] {
+            assert_eq!(
+                parse(bad).unwrap_err().code,
+                ControlErrorCode::InvalidAction,
+                "must reject malformed text action {bad}"
+            );
+        }
     }
 
     #[test]

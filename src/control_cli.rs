@@ -16,7 +16,8 @@ use std::path::{Path, PathBuf};
 use pikes::core::control::{
     parse_action_json, parse_surface_ref, validate_response_envelope, ControlAction,
     ControlCommand, ControlErrorCode, InputAction, InputAxis, InspectTarget, JsonValue, SurfaceRef,
-    MAX_CONTROL_REQUEST_BYTES, MAX_INPUT_MODIFIERS,
+    TextInput, INPUT_TEXT_ALPHABET, MAX_CONTROL_REQUEST_BYTES, MAX_INPUT_MODIFIERS,
+    MAX_INPUT_TEXT_BYTES,
 };
 use pikes::core::control_presentation::render_capabilities;
 use pikes::core::input::{MAX_AXIS_VALUE, MAX_BUTTON_CODE, MAX_KEYCODE};
@@ -719,8 +720,8 @@ fn save_capture_image(fd: OwnedFd, path: &Path, value: &JsonValue) -> Result<(),
 }
 
 fn print_input_human(value: &JsonValue) -> String {
-    format!(
-        "ok=true op=input window_id={} action={} status={} dispatched={} dispatched_events={} input_seq={} content_generation={} geometry_generation={} hierarchy_generation={}",
+    let mut line = format!(
+        "ok=true op=input window_id={} action={} status={} dispatched={} dispatched_events={} input_seq={} content_generation={} geometry_generation={} hierarchy_generation={} delivery={} acceptance={}",
         human_field(value, "window_id"),
         human_field(value, "input_action"),
         human_field(value, "status"),
@@ -730,7 +731,17 @@ fn print_input_human(value: &JsonValue) -> String {
         human_field(value, "content_generation"),
         human_field(value, "geometry_generation"),
         human_field(value, "hierarchy_generation"),
-    )
+        human_field(value, "delivery"),
+        human_field(value, "acceptance"),
+    );
+    if let Some(chars) = value.field("text_chars") {
+        let _ = write!(
+            line,
+            " text_chars={}",
+            scalar_text(chars).unwrap_or_else(|| "-".to_string())
+        );
+    }
+    line
 }
 
 fn parse_button_code(value: &str) -> Result<u32, String> {
@@ -756,88 +767,35 @@ fn parse_button_code(value: &str) -> Result<u32, String> {
     }
 }
 
-fn us_key_for_char(ch: char) -> Option<(u32, bool)> {
-    let letter = match ch.to_ascii_lowercase() {
-        'q' => Some(16),
-        'w' => Some(17),
-        'e' => Some(18),
-        'r' => Some(19),
-        't' => Some(20),
-        'y' => Some(21),
-        'u' => Some(22),
-        'i' => Some(23),
-        'o' => Some(24),
-        'p' => Some(25),
-        'a' => Some(30),
-        's' => Some(31),
-        'd' => Some(32),
-        'f' => Some(33),
-        'g' => Some(34),
-        'h' => Some(35),
-        'j' => Some(36),
-        'k' => Some(37),
-        'l' => Some(38),
-        'z' => Some(44),
-        'x' => Some(45),
-        'c' => Some(46),
-        'v' => Some(47),
-        'b' => Some(48),
-        'n' => Some(49),
-        'm' => Some(50),
-        _ => None,
-    };
-    if let Some(code) = letter {
-        return Some((code, ch.is_ascii_uppercase()));
+fn encode_input_text(text: &str) -> Result<InputAction, String> {
+    if text.is_empty() || text.len() > MAX_INPUT_TEXT_BYTES {
+        return Err(format!(
+            "invalid text: expected 1..={MAX_INPUT_TEXT_BYTES} bytes"
+        ));
     }
-    let (code, shift) = match ch {
-        '1' => (2, false),
-        '2' => (3, false),
-        '3' => (4, false),
-        '4' => (5, false),
-        '5' => (6, false),
-        '6' => (7, false),
-        '7' => (8, false),
-        '8' => (9, false),
-        '9' => (10, false),
-        '0' => (11, false),
-        '!' => (2, true),
-        '@' => (3, true),
-        '#' => (4, true),
-        '$' => (5, true),
-        '%' => (6, true),
-        '^' => (7, true),
-        '&' => (8, true),
-        '*' => (9, true),
-        '(' => (10, true),
-        ')' => (11, true),
-        '-' => (12, false),
-        '_' => (12, true),
-        '=' => (13, false),
-        '+' => (13, true),
-        '[' => (26, false),
-        '{' => (26, true),
-        ']' => (27, false),
-        '}' => (27, true),
-        '\\' => (43, false),
-        '|' => (43, true),
-        ';' => (39, false),
-        ':' => (39, true),
-        '\'' => (40, false),
-        '"' => (40, true),
-        '`' => (41, false),
-        '~' => (41, true),
-        ',' => (51, false),
-        '<' => (51, true),
-        '.' => (52, false),
-        '>' => (52, true),
-        '/' => (53, false),
-        '?' => (53, true),
-        ' ' => (57, false),
-        '\n' => (28, false),
-        '\t' => (15, false),
-        _ => return None,
-    };
-    Some((code, shift))
+    let mut keys = String::new();
+    let mut symbols: Vec<char> = Vec::new();
+    let mut sequence = String::new();
+    for ch in text.chars() {
+        if ch.is_control() && ch != '\n' && ch != '\t' {
+            return Err("invalid text: unsupported control character".to_string());
+        }
+        let index = match symbols.iter().position(|&symbol| symbol == ch) {
+            Some(index) => index,
+            None => {
+                symbols.push(ch);
+                keys.push(ch);
+                symbols.len() - 1
+            }
+        };
+        let Some(symbol) = INPUT_TEXT_ALPHABET.get(index).copied() else {
+            return Err("invalid text: too many distinct characters".to_string());
+        };
+        sequence.push(symbol as char);
+    }
+    let input = TextInput::parse(&keys, &sequence)
+        .map_err(|_| "invalid text: unsupported payload".to_string())?;
+    Ok(InputAction::Text(input))
 }
 
 fn parse_input_actions(flags: &Flags) -> Result<Vec<InputAction>, String> {
@@ -847,8 +805,8 @@ fn parse_input_actions(flags: &Flags) -> Result<Vec<InputAction>, String> {
     if flags.button.is_some() && first != "click" {
         return Err("--button is only valid for click".to_string());
     }
-    if flags.modifiers.is_some() && first != "key" && first != "text" {
-        return Err("--modifiers is only valid for key/text".to_string());
+    if flags.modifiers.is_some() && first != "key" {
+        return Err("--modifiers is only valid for key".to_string());
     }
     let parse_coord = |value: &str, name: &str| -> Result<i32, String> {
         let parsed = value
@@ -923,20 +881,7 @@ fn parse_input_actions(flags: &Flags) -> Result<Vec<InputAction>, String> {
             if flags.positionals.len() != 2 {
                 return Err("text requires one STRING argument".to_string());
             }
-            let text = flags.positionals[1].as_str();
-            if text.is_empty() || text.len() > 64 {
-                return Err("invalid text: expected 1..=64 bytes".to_string());
-            }
-            let mut actions = Vec::with_capacity(text.len());
-            for ch in text.chars() {
-                let Some((keycode, shift)) = us_key_for_char(ch) else {
-                    return Err("invalid text: printable ASCII plus newline/tab only".to_string());
-                };
-                let base = flags.modifiers.unwrap_or(0);
-                let modifiers = if shift { base | 1 } else { base };
-                actions.push(InputAction::Key { keycode, modifiers });
-            }
-            return Ok(actions);
+            return Ok(vec![encode_input_text(&flags.positionals[1])?]);
         }
         other => return Err(format!("invalid_action: {other}")),
     };

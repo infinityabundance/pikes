@@ -13707,3 +13707,114 @@ integration or model is implemented.
   visible, loses focus/visible/remembered reporting across worker recovery,
   lock restore, special show/hide or close/empty transitions, or breaks the
   pinned Hyprland IPC active-window/client behavior.
+
+## D189 — Layout-independent bounded agent text input
+
+- **Findings (P0 review).** `src/control_cli.rs::us_key_for_char` mapped
+  characters to fixed US keyboard positions and `input text` expanded each
+  character into a separate `InputAction::Key` with US keycodes/shift. On a
+  German or French layout the same positions type different characters; input
+  was not atomic, only printable ASCII plus newline/tab was accepted, and
+  unsupported characters were silently wrong rather than rejected.
+- **Design chosen.** Resolve text entirely in the CLI before any socket
+  request: accept 1..=64 UTF-8 bytes, reject empty/oversized payloads and
+  unsupported controls explicitly (all controls except `\n` and `\t`; `\r`
+  is rejected), reject `--modifiers` with text, build a distinct allowed
+  character table in first-occurrence order plus an ordered index sequence in
+  the closed alphabet `A-Za-z0-9-_`, and send ONE atomic `InputAction::Text`
+  (`{"action":"text","keys":"...","sequence":"..."}`). `\n` maps to
+  XKB `Return`, `\t` to `Tab`, other scalars to `UXXXX` Unicode keysym names
+  (no US layout mapping). The authority parser independently validates the
+  bounded table/sequence (unique chars, allowed chars, alphabet indices,
+  reconstructed text ≤64 bytes) and rejects malformed actions as
+  `invalid_action` before dispatch. This keeps the canonical 400-byte control
+  request bound and avoids adding protocol version 8; the CLI never sends a
+  whole XKB keymap in JSON, and the authority contains no layout engine.
+- **Authority transaction semantics.** `text` requires the explicit `input`
+  capability, exact session, unlocked lock phase (`engaging`/`locked`/`lost`
+  reject `locked` at the dispatch root), the D188 derived actual ordinary
+  focused window equal to the target root (`focused_window()`; exclusive/
+  on-demand layer/panel/popup/hidden/remembered reject `not_focused`) and a
+  live keyboard object on the target connection (`no_target` otherwise). In
+  one synchronous event-loop dispatch it synthesizes the deterministic compact
+  ONE_LEVEL XKB keymap (`type "ONE_LEVEL" modifiers=None`; dedicated
+  never-pressed modifier key for structural `modifier_map`) on reserved input
+  keycodes `0x300..=0x33f` (XKB keycodes `0x308..`, below pseudo-keycodes
+  `0x3fd/0x3fe`), validates/seals it with existing `KeymapDescriptor::new`
+  structural bounds without changing active `KeymapState`, sends the temporary
+  descriptor and deterministic modifiers `(0,0,0,0)` only to the focused
+  client connection's `wl_keyboard` objects, delivers press/release pairs for
+  the ordered sequence, then restores the active human keymap descriptor and
+  real current modifiers to those same keyboards. It never mutates authority
+  `InputState` modifiers/keys_down/buttons, so held physical state survives;
+  other clients/windows of other connections are untouched and same-connection
+  keyboards are restored before the next event-loop iteration, so lock/physical
+  input cannot interleave mid-payload. A partial send failure triggers
+  best-effort restoration and returns `state_rejected` without claiming
+  success. No raw text, keymap bytes or keycodes are journaled/logged.
+- **Delivery vs acceptance.** All input success responses now include
+  `delivery` (`dispatched` when protocol events were enqueued, else `none`) and
+  `acceptance=unconfirmed`; text adds `text_chars`. CLI human output prints
+  both and `text_chars`; JSON is the unchanged canonical envelope plus the
+  bounded optional schema fields. An agent receives success only for
+  accepted/dispatched requests, never for locally rejected/unsupported or
+  lock/focus-rejected payloads, and never as a claim that the application
+  accepted/committed the text.
+- **Changes.** `src/core/control.rs`: `InputActionKind::Text` (journal code 5),
+  bounded `TextInput` wire representation + `MAX_INPUT_TEXT_BYTES=64` +
+  alphabet, closed action parse/render/roundtrip validation, INPUT_SCHEMA
+  optional `delivery`/`acceptance`/`text_chars`, capabilities limit
+  `max_input_text_bytes`, deliberate `MAX_CAPABILITIES_BYTES` 30→32 KiB
+  (measured 31,182 B under 32 KiB response cap). `src/core/control_presentation.rs`:
+  text/atomic/scoped/delivery-only constraints, operation description, limit.
+  `src/session/keymap.rs`: deterministic ONE_LEVEL text keymap synthesis +
+  structural descriptor validation and xkbcommon compile unit test.
+  `src/session/wayland.rs`: scoped temporary keymap/modifiers/ordered key
+  events and human keymap/modifier restore (best-effort on failure) without
+  touching authority input state. `src/session/agent_input.rs`: D188 focus/
+  keyboard prechecks, atomic text dispatch, `delivery`/`acceptance`/`text_chars`
+  response fields, redaction unchanged. `src/session/control_plane.rs` uses
+  existing action kind labels. `src/control_cli.rs`: removed US key mapping,
+  added bounded layout-independent CLI encoder/rejection, one atomic request,
+  human output fields. `src/cli/help.rs`: text bounds/semantics/acceptance
+  help. Tests: new default `tests/text_input.rs`; updated `tests/agent_input.rs`
+  text CLI expectations; extended `tests/usability_court.rs` real GTK3/Qt6/foot
+  under compiled us/de/fr + lock refusal; `tests/common` SurfaceClient keymap
+  oracle + input-source+controller launcher. Docs: `docs/contracts.md` §90,
+  `docs/control-plane.md`, `docs/compatibility-audit.md`,
+  `docs/compatibility-profile.md`, `docs/architecture-budget.md`,
+  `lab/budgets.env` (deliberate measured revisions), `docs/evidence.md` D189.
+- **Constraints preserved.** No new crate/dependency, no package addition, no
+  protocol version bump (v7), no diagnose schema/field-count change (76), no
+  new ctl command, no authority layout engine/XKB compiler, no raw text/
+  keymap logging, no code moved out of trusted boundaries. Budgets deliberately
+  revised with measured justification for the new required action/contract:
+  authority production 43,100→43,600 SLOC (measured 43,325), core/control
+  3,180→3,400 (3,265), deployment 53,800→54,400 (53,985), deployment stripped
+  5,430,000→5,500,000 B (5,437,688); authority stripped 4,280,720/4,300,000 B,
+  authority unstripped 36,550,424/37,300,000 B, capabilities 32/32 KiB fit.
+- **Validation (fresh bounded lab, `./lab/run` only).** `doctor-1798559327`
+  PASS; `fmt-fix-1798560592`, `fmt-1798560597`, `clippy-1798560598` PASS;
+  focused `shell-1798560830` PASS (`core::control::tests` 7/7,
+  `session::keymap::tests` 3/3, `agent_input` 11/11, `text_input` 1/1);
+  `usability-court-1798560617` and `-1798560631` PASS 1/0 each (the new
+  `layout_independent_text` scenario passes us/de/fr on GTK3 3.24.52, Qt6
+  6.12.1 and foot 1.29.0 with exact payload logs/PTY bytes, restored keymap,
+  physical layout probes, lock engaging/locked refusal unchanged);
+  `lock-court-1798560638` PASS 4/0; `omarchy-court-1798560642` PASS 9/0; full
+  `test-1798560744` PASS 619/0/49 (64 suites); `budget-1798560795` PASS
+  (authority 43,325/43,600 SLOC, stripped 4,280,720/4,300,000 B, deployment
+  stripped 5,437,688/5,500,000 B, ready RSS 5,268/6,144 KiB);
+  `footprint-1798560803` `budget_verdict=yes` (baseline RSS 5,572/6,144 KiB).
+  Chromium: SKIP — observed absent (`command -v chromium/
+  chromium-browser/google-chrome` absent, `pacman -Q chromium` not found;
+  probe `shell-1798560142`) in the pinned primary image and optional browser
+  layer not built (no packages). GtkEntry/QLineEdit are single-line; foot
+  receives exact raw UTF-8 (Return/Tab delivered as terminal keys); no
+  physical GPU/DRM/input/seat/login claim.
+- **Reverse if:** text differs by human layout, is sent per-character, a
+  temporary keymap/modifier state leaks or fails to restore (including on
+  failure/lock), authority held input state changes, unsupported/oversized
+  payloads are accepted/substituted/partially delivered, lock engaging/locked
+  or non-focused/exclusive-layer targets receive events, or application
+  acceptance is claimed.

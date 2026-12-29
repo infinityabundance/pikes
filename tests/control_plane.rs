@@ -331,7 +331,7 @@ fn control_plane_reversible_layout_slice_inspect_events_apply_rollback() {
     // --- Capabilities: canonical self-description shared by CLI and API ---
     let caps = sess.control_cmd(&ControlCommand::Capabilities);
     let caps_response = sess.control(&ControlCommand::Capabilities.render_request_json());
-    assert!(caps_response.len() <= 30 * 1024);
+    assert!(caps_response.len() <= pikes::core::control::MAX_CAPABILITIES_BYTES);
     assert_eq!(str_field(&caps, "protocol"), "pikes-control");
     assert_eq!(u64_field(&caps, "protocol_version"), 7);
     let ops: Vec<&str> = array_field(&caps, "operations")

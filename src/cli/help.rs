@@ -354,7 +354,11 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
             "  actions: move X Y | click X Y [--button left|right|middle|side|extra|forward|back|task|CODE] |",
             "           axis X Y vertical|horizontal VALUE | key KEYCODE [tap] [--modifiers MASK] | text STRING",
             "  --button left|right|middle|side|extra|forward|back|task|CODE  Click button (default left 272).",
-            "  --modifiers MASK  Modifier bitmask for key/text (0..=255).",
+            "  --modifiers MASK  Modifier bitmask for key (0..=255).",
+            "  text STRING  Layout-independent atomic text (1..=64 bytes; newline/tab map to Return/Tab;",
+            "               unsupported control characters are rejected explicitly, never substituted).",
+            "  Responses distinguish delivery (delivery=dispatched/none) from application acceptance",
+            "  (acceptance=unconfirmed); text also reports bounded text_chars.",
             "  --json  Emit the canonical response envelope per action.",
         ],
         flags: &[

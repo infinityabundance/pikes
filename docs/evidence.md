@@ -13505,3 +13505,129 @@ no host devices, no Python). Artifacts are fresh under `lab/artifacts/`.
   conflated with actual focus, reporting changes across worker recovery/lock/
   special/close transitions, or pinned Hyprland IPC active-window/client
   behavior regresses.
+
+### D189 evidence — layout-independent bounded agent text input
+
+- **Root cause and design.** `src/control_cli.rs::us_key_for_char` mapped
+  characters to fixed US keyboard positions and `input text` expanded each
+  character into a separate `InputAction::Key` with US keycodes/shift; on a
+  German/French layout those positions typed different characters, input was
+  non-atomic, only printable ASCII plus newline/tab was accepted and
+  unsupported characters were silently wrong. Resolved the payload entirely
+  in the CLI before any socket request: 1..=64 UTF-8 bytes; explicit rejection
+  of empty/oversized payloads, `--modifiers`, and every control except `\n`
+  and `\t` (`\r` rejected); distinct allowed characters in first-occurrence
+  order plus an ordered alphabet-index sequence (`A-Za-z0-9-_`) sent as ONE
+  atomic `{"action":"text","keys":"...","sequence":"..."}` request. The
+  authority parser independently validates the bounded/unique table, allowed
+  characters/alphabet indices and reconstructed ≤64-byte UTF-8 text, rejecting
+  malformed/out-of-range actions as `invalid_action` before dispatch. Protocol
+  remains v7 (no new command/version/diagnose change; 76 diagnose fields);
+  requests stay ≤400 B. `MAX_CAPABILITIES_BYTES` deliberately revised
+  30→32 KiB after the new required schema/contract metadata measured 31,182 B
+  (`shell-1798560112`; under the 32 KiB response cap).
+- **Authority transaction and safety.** `text` requires the explicit `input`
+  capability, exact session, unlocked lock phase and D188
+  `focused_window() == Some(root)` plus a live keyboard object on that
+  connection (`not_focused`/`no_target` otherwise). In one synchronous
+  event-loop dispatch it synthesizes a deterministic ONE_LEVEL XKB keymap
+  (`keys` → reserved input keycodes `0x300+index`, `\n`→Return, `\t`→Tab,
+  other scalars→`UXXXX`, `modifiers=None`, dedicated never-pressed `<M>`
+  Shift_L only for structural `modifier_map`) and validates/seals it with
+  existing `KeymapDescriptor::new` bounds — no XKB compiler/layout engine and
+  no change to active `KeymapState` generation/descriptor. It sends the
+  temporary keymap descriptor and deterministic modifiers `(0,0,0,0)` only to
+  the focused client connection's `wl_keyboard` objects, delivers ordered
+  press/release pairs with increasing nonzero serials, then restores the
+  active human keymap descriptor and real current modifiers to those same
+  keyboards. Authority `InputState` modifiers/keys_down/buttons are untouched;
+  unrelated clients/keyboards are never sent the temporary keymap. A partial
+  protocol-send failure triggers best-effort restoration and returns
+  `state_rejected`; lock cannot interleave mid-payload.
+- **Delivery vs acceptance and redaction.** Every input success response adds
+  `delivery=dispatched|none` and `acceptance=unconfirmed`; text adds
+  `text_chars=N`. Human CLI prints `delivery=`, `acceptance=` and `text_chars=`;
+  capabilities advertises `max_input_text_bytes=64`. Journal records only
+  action kind `text`, outcome and `window_id`; status/diagnose/journal/events
+  never contain raw text, keymap bytes or injected keycodes (asserted).
+- **Deterministic evidence.** New default `tests/text_input.rs` (1/1) drives
+  the real `pikes input ... text` CLI/control path under compiled `xkbcli`
+  `us`/`de`/`fr` keymaps with a real SHM client keymap/modifier/key oracle:
+  payloads `yz r@example.com {a}/b-c`, `ß ü @ €`, `a"b\c{}/[]<>@€😀`; exact
+  reserved keycodes `0x300+index`, temporary `pikes_text` ONE_LEVEL contents
+  with `UXXXX`/Return/Tab, exact restored human descriptor bytes, exact
+  restored modifiers and `keymap_generation`, held physical Shift preservation
+  (`keys_down`/`modifiers_active` unchanged), physical key under restored
+  layout, CLI local rejection (`a\rb`, DEL, 65 bytes, `--modifiers`) and
+  malformed authority actions (`invalid_action`) with zero keymap/key/modifier
+  events, exclusive top layer (`not_focused`), lock engaging and locked
+  (`locked`, zero events/state change), unlock, worker SIGKILL recovery
+  (keymap generation/descriptor and injection preserved), headless connection
+  without keyboard (`no_target`), and no raw payload leak into
+  status/diagnose/journal/events. `session::keymap::tests` (3/3) compiles the
+  synthesized per-payload keymap with real `xkbcli compile-keymap --test`;
+  `core::control::tests` (7/7) covers Unicode/roundtrip and malformed action
+  rejection; `tests/agent_input.rs` (11/11) covers the updated atomic CLI text
+  response and existing input contracts.
+- **Real applications + real layouts (`usability-court`).** Scenario
+  `layout_independent_text` PASS in both
+  `usability-court-1798560617` and `-1798560631` (1/0 each, 5.20/5.23 s):
+  `layouts=us,de,fr payloads=3 apps=gtk3-3.24.52,qt6-6.12.1,foot-1.29.0
+  keymap_restored=true physical_layout_probe=true oracle_scope=true`.
+  Under each compiled layout the court installs the human keymap, sends all
+  three payloads through the real `pikes input ... text` CLI/control path into
+  GTK3 and Qt6 fixture entries and real foot terminal, asserts exact observed
+  log/PTY bytes (`yz r@example.com {a}/b-c`, `ß ü @ €`, mixed punctuation and
+  `😀`), physical probes (`a`/`ü`/`é` under us/de/fr), restored keymap
+  generation/oracle and no temporary keymap on the independent oracle client.
+  Lock engaging and locked text requests refuse `locked` with unchanged app
+  log/entry count/keymap generation; existing `lock_input_isolation` remains
+  PASS. GtkEntry/QLineEdit are single-line (newline mapping exercised at
+  keymap/Return level; terminal receives raw UTF-8 and Return/Tab bytes).
+  Chromium **SKIP**: primary image probe `shell-1798560142` observed
+  `chromium=absent`, `chromium-browser=absent`, `google-chrome=absent`,
+  `pacman -Q chromium` "package not found"; optional browser layer not built
+  and no packages added.
+- **Commands actually run (bounded lab, `./lab/run` only).**
+  `doctor-1798559327` PASS; `fmt-fix-1798560592`, `fmt-1798560597`,
+  `clippy-1798560598` PASS; focused `shell-1798560830` PASS
+  (`core::control::tests` 7/7, `session::keymap::tests` 3/3, `agent_input`
+  11/11, `text_input` 1/1; run with `--features lab-hooks`); full
+  `test-1798560744` **619 passed / 0 failed / 49 ignored** (64 suites, 43 s,
+  peak 131,858,432 B, swap.max=0, oom_kill=0); `usability-court-1798560617`
+  and `-1798560631` PASS 1/0 each (4 expected system-effect SKIPs);
+  `lock-court-1798560638` PASS 4/0; `omarchy-court-1798560642` PASS 9/0
+  (93.99 s); `budget-1798560795` PASS (`budget_verdict=PASS`, 4 s, peak
+  88,023,040 B, swap.max=0, oom_kill=0, ready RSS 5,268/6,144 KiB, idle CPU
+  0 ns / 0 ctx); `footprint-1798560803` `budget_verdict=yes` (baseline RSS
+  5,572/6,144 KiB). Pre-existing informational `split_cpu_budget_5pct=FAIL`
+  line unchanged; perf/interference gates pass.
+- **Budget/footprint (deliberate measured ceilings).** Authority 43,040 →
+  **43,325 / 43,600 SLOC** (+285; 49 files; headroom 275; top module
+  `src/session/mod.rs` 5,395/6,000 and raw 6,702/6,830 unchanged);
+  `core/control.rs` 3,136 → **3,265/3,400** (ceiling 3,180→3,400);
+  `core/control_presentation.rs` 487 → **493/500**; `session/control_plane.rs`
+  1,919/2,050; `control_cli.rs` 1,166 → **1,111/1,300**; adapter Rust
+  4,292/4,400; Lua shim 798/800; client presentation 3,160 → **3,164/3,300**;
+  renderer 1,936/1,980; nested presenter 1,268/1,300; deployment 53,696 →
+  **53,985 / 54,400 SLOC** (ceiling 53,800→54,400). Authority unstripped
+  36,270,240 → **36,550,424/37,300,000 B** (+280,184 B); stripped 4,245,312 →
+  **4,280,720/4,300,000 B** (+35,408 B; headroom 19,280 B; ceiling unchanged);
+  deployment stripped 5,402,280 → **5,437,688/5,500,000 B** (+35,408 B; ceiling
+  5,430,000→5,500,000); Lua adapter 2,115,144/626,816 B and Hyprland adapter
+  1,966,496/530,152 B unchanged; deps 64/70/125. Deliberate revisions are the
+  required new bounded text action/keymap synthesis/contract/schema growth and
+  measured 31,182 B capabilities; no code moved out of a measured boundary or
+  excluded.
+- **Remaining unverified / SKIPs.** Chromium SKIP as above; physical
+  GPU/DRM/real input/seat/login not run; software-headless synthetic input
+  source, SHM clients and real GTK3/Qt6/foot/Quickshell apps only. Single-line
+  entries do not retain newline text; real IME/composition, drag or
+  application-level acceptance confirmation are not implemented/claimed. No
+  performance claim beyond the existing bounded gates.
+- **Reverse if:** delivered text differs by human layout, text is expanded
+  into per-character requests, temporary keymap/modifiers leak to other
+  clients or fail to restore (including failure/lock), authority held input
+  state changes, unsupported/oversized payloads are accepted/substituted/
+  partially delivered, lock engaging/locked or non-focused/exclusive-layer
+  targets receive events, or application acceptance is claimed.

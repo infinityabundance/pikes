@@ -9,6 +9,13 @@
 #![deny(unsafe_code)]
 
 use super::*;
+use std::fmt::Write as _;
+
+/// Reserved Wayland/input keycode base for temporary layout-independent text
+/// injection. Sits above Linux input KEY_MAX (0x2ff) and below the reserved
+/// mouse binding pseudo-keycodes (0x3fd/0x3fe); XKB keycodes are +8.
+pub(super) const TEXT_KEYCODE_BASE: u32 = 0x300;
+const TEXT_XKB_KEYCODE_BASE: u32 = TEXT_KEYCODE_BASE + 8;
 
 /// Maximum keymap text accepted from the trusted input source (NUL excluded).
 pub(super) const MAX_KEYMAP_BYTES: usize = 256 * 1024;
@@ -309,6 +316,57 @@ fn decode_hex(hex: &[u8]) -> Option<Vec<u8>> {
     Some(out)
 }
 
+/// Build the deterministic temporary ONE_LEVEL keymap for a CLI-resolved
+/// bounded text payload. Reserved keycodes map one-to-one to distinct
+/// characters; `\n`/`\t` map to Return/Tab and every other scalar uses the
+/// XKB Unicode keysym name `UXXXX`. A separate never-pressed modifier key
+/// satisfies the structural modifier_map check without making text keys
+/// modifiers. The result is validated/sealed by `KeymapDescriptor::new`.
+pub(super) fn text_keymap(keys: &str, sequence: &[u8]) -> Result<KeymapDescriptor, &'static str> {
+    let symbols: Vec<char> = keys.chars().collect();
+    if symbols.is_empty()
+        || symbols.len() > crate::core::control::MAX_INPUT_TEXT_BYTES
+        || sequence.is_empty()
+        || sequence.len() > crate::core::control::MAX_INPUT_TEXT_BYTES
+    {
+        return Err("text_keymap_bounds");
+    }
+    for (index, ch) in symbols.iter().enumerate() {
+        if (ch.is_control() && *ch != '\n' && *ch != '\t') || symbols[..index].contains(ch) {
+            return Err("text_keymap_symbols");
+        }
+    }
+    if sequence
+        .iter()
+        .any(|&index| usize::from(index) >= symbols.len())
+    {
+        return Err("text_keymap_sequence");
+    }
+    let dummy = TEXT_XKB_KEYCODE_BASE + symbols.len() as u32;
+    let mut text = String::with_capacity(256 + symbols.len() * 48);
+    text.push_str("xkb_keymap{xkb_keycodes \"pikes_text\" {minimum=8;maximum=");
+    let _ = write!(text, "{dummy};");
+    for index in 0..symbols.len() {
+        let _ = write!(text, "<K{index}>={};", TEXT_XKB_KEYCODE_BASE + index as u32);
+    }
+    let _ = write!(text, "<M>={dummy};}};");
+    text.push_str(
+        "xkb_types \"pikes_text\" {type \"ONE_LEVEL\" {modifiers=None;map[None]=Level1;};};",
+    );
+    text.push_str("xkb_compatibility \"pikes_text\" {interpret Any+Any {action=NoAction();};};");
+    text.push_str("xkb_symbols \"pikes_text\" {");
+    for (index, ch) in symbols.iter().enumerate() {
+        let symbol = match ch {
+            '\n' => "Return".to_string(),
+            '\t' => "Tab".to_string(),
+            other => format!("U{:04X}", *other as u32),
+        };
+        let _ = write!(text, "key <K{index}> {{type=\"ONE_LEVEL\",[{}]}};", symbol);
+    }
+    text.push_str("key <M> {type=\"ONE_LEVEL\",[Shift_L]};modifier_map Shift {<M>};};};");
+    KeymapDescriptor::new(text.as_bytes())
+}
+
 /// Compact self-contained US fallback keymap with everyday typing keys:
 /// letters/digits/punctuation, editing/navigation, F1..F12, Print/Pause/Menu,
 /// keypad, modifiers (including Mod4/Super) and common media keys.
@@ -348,7 +406,7 @@ modifier_map Shift { <LFSH>, <RTSH> }; modifier_map Lock { <CAPS> }; modifier_ma
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Read;
+    use std::io::{Read, Write as _};
     use std::process::{Command, Stdio};
 
     fn hex_encode(bytes: &[u8]) -> String {
@@ -523,5 +581,55 @@ mod tests {
         let mut reused = vec![0u8; good];
         second.read_exact(&mut reused).expect("read second fd");
         assert_eq!(reused, drained);
+    }
+
+    #[test]
+    fn text_keymap_is_bounded_one_level_and_real_xkbcommon_valid() {
+        let keys = "aß @€\n\t";
+        let sequence = [0u8, 1, 2, 3, 3, 2, 4, 5, 6];
+        let descriptor = text_keymap(keys, &sequence).expect("text keymap descriptor");
+        let mut file = descriptor.fresh_fd().expect("fresh fd");
+        let mut text = String::new();
+        file.read_to_string(&mut text).expect("read keymap text");
+        assert_eq!(text.pop(), Some('\0'), "descriptor must be NUL-terminated");
+        assert!(text.contains("minimum=8;maximum=783;<"), "{text}");
+        assert!(text.contains("<K0>=776"), "{text}");
+        assert!(text.contains("<K6>=782"), "{text}");
+        assert!(text.contains("<M>=783"), "{text}");
+        assert!(text.contains("type \"ONE_LEVEL\""), "{text}");
+        for expected in [
+            "[U0061]", "[U00DF]", "[U0020]", "[U0040]", "[U20AC]", "[Return]", "[Tab]",
+        ] {
+            assert!(text.contains(expected), "missing {expected}: {text}");
+        }
+        assert!(text.contains("modifier_map Shift {<M>};"), "{text}");
+        assert!(!text.contains("key <K0> {type=\"ONE_LEVEL\",[U0061]};;"));
+        let mut child = Command::new("xkbcli")
+            .args(["compile-keymap", "--from-xkb", "-", "--test"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn xkbcli compile-keymap");
+        child
+            .stdin
+            .take()
+            .expect("xkbcli stdin")
+            .write_all(text.as_bytes())
+            .expect("write text keymap");
+        let output = child.wait_with_output().expect("wait xkbcli");
+        assert!(
+            output.status.success(),
+            "text keymap failed xkbcommon: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(text_keymap("aa", &[0]).err(), Some("text_keymap_symbols"));
+        assert_eq!(
+            text_keymap("a\u{1}", &[0]).err(),
+            Some("text_keymap_symbols")
+        );
+        assert_eq!(text_keymap("a", &[1]).err(), Some("text_keymap_sequence"));
+        assert_eq!(text_keymap("", &[0]).err(), Some("text_keymap_bounds"));
+        assert_eq!(text_keymap("a", &[]).err(), Some("text_keymap_bounds"));
     }
 }

@@ -28,8 +28,6 @@ const T: Duration = Duration::from_secs(10);
 const BTN_LEFT: u32 = 272;
 const BTN_DISTINCT: u32 = 60013;
 const KEY_A: u32 = 30;
-const KEY_H: u32 = 35;
-const KEY_I: u32 = 23;
 const KEY_Q: u32 = 16;
 const KEY_DISTINCT: u32 = 917;
 const MOD_SHIFT: u32 = 1;
@@ -2450,10 +2448,18 @@ fn agent_input_cli_json_human_text_convenience_and_argument_bounds() {
         .wait_until(|s| !s.pointer_motions.is_empty(), T, "CLI move")
         .expect("CLI move delivered");
 
-    // `text "Hi"` expands to atomic key requests: Shift+h then i, with each
-    // request restoring authority modifiers.
+    // `text "Hi"` is one atomic layout-independent request: a scoped
+    // ONE_LEVEL temporary keymap, reserved keycodes, and restored human keymap
+    // and modifiers. Delivery is reported; application acceptance is not.
     let keys_before = client.keyboard_keys().len();
     let mods_before = client.keyboard_modifiers().len();
+    let keymaps_before = client.keymaps().len();
+    let human_keymap = client
+        .keymaps()
+        .last()
+        .expect("initial human keymap")
+        .bytes
+        .clone();
     let (ok, stdout, stderr) = run_pikes(
         &sess.runtime_dir,
         &[
@@ -2469,15 +2475,12 @@ fn agent_input_cli_json_human_text_convenience_and_argument_bounds() {
     );
     assert!(ok, "CLI text failed: stdout={stdout} stderr={stderr}");
     let lines: Vec<&str> = stdout.lines().filter(|line| !line.is_empty()).collect();
-    assert_eq!(
-        lines.len(),
-        2,
-        "one canonical request per character: {stdout}"
-    );
-    for line in &lines {
-        let value = validate_response_envelope(line).expect("text line canonical JSON");
-        assert_ok_dispatched(&value, "key");
-    }
+    assert_eq!(lines.len(), 1, "one atomic text request: {stdout}");
+    let text_reply = validate_response_envelope(lines[0]).expect("text line canonical JSON");
+    assert_ok_dispatched(&text_reply, "text");
+    assert_eq!(str_field(&text_reply, "delivery"), "dispatched");
+    assert_eq!(str_field(&text_reply, "acceptance"), "unconfirmed");
+    assert_eq!(u64_field(&text_reply, "text_chars"), 2);
     client
         .wait_until(
             |s| s.keyboard_keys.len() >= keys_before + 4,
@@ -2486,25 +2489,39 @@ fn agent_input_cli_json_human_text_convenience_and_argument_bounds() {
         )
         .expect("CLI text keys delivered");
     let keys = &client.keyboard_keys()[keys_before..];
-    assert_eq!((keys[0].1, keys[0].2), (KEY_H, true));
-    assert_eq!(keys[1].1, KEY_H);
-    assert!(!keys[1].2);
-    assert_eq!((keys[2].1, keys[2].2), (KEY_I, true));
-    assert_eq!(keys[3].1, KEY_I);
-    assert!(!keys[3].2);
+    assert_eq!((keys[0].1, keys[0].2), (0x300, true));
+    assert_eq!((keys[1].1, keys[1].2), (0x300, false));
+    assert_eq!((keys[2].1, keys[2].2), (0x301, true));
+    assert_eq!((keys[3].1, keys[3].2), (0x301, false));
     client
         .wait_until(
-            |s| s.keyboard_modifiers.len() >= mods_before + 4,
+            |s| s.keyboard_modifiers.len() >= mods_before + 2,
             T,
             "CLI text modifiers",
         )
         .expect("CLI text modifiers");
     let mods = &client.keyboard_modifiers()[mods_before..];
-    assert_eq!(mods[0].1, MOD_SHIFT);
-    assert_eq!(mods[1].1, 0);
-    assert_eq!(mods.last().map(|m| m.1), Some(0));
+    assert!(mods.iter().all(|m| m.1 == 0), "text modifiers: {mods:?}");
+    client
+        .wait_until(
+            |s| s.keymaps.len() >= keymaps_before + 2,
+            T,
+            "CLI text temporary/restored keymaps",
+        )
+        .expect("CLI text keymaps");
+    let text_keymaps = &client.keymaps()[keymaps_before..];
+    let temporary = String::from_utf8_lossy(&text_keymaps[0].bytes);
+    assert!(temporary.contains("pikes_text"), "{temporary}");
+    assert!(temporary.contains("[U0048]"), "{temporary}");
+    assert!(temporary.contains("[U0069]"), "{temporary}");
+    assert_eq!(
+        text_keymaps.last().expect("restored keymap").bytes,
+        human_keymap,
+        "focused client's human keymap descriptor must be restored"
+    );
     assert_eq!(sess.status()["modifiers_active"], "0");
     assert_eq!(sess.status()["keys_down"], "0");
+    assert_eq!(sess.status()["keymap_generation"], "1");
 
     // Invalid CLI arguments fail before the socket and do not deliver input.
     let buttons_before = client.pointer_buttons().len();
@@ -2560,6 +2577,26 @@ fn agent_input_cli_json_human_text_convenience_and_argument_bounds() {
             &session,
             "text",
             "012345678901234567890123456789012345678901234567890123456789012345",
+        ],
+        vec![
+            "input",
+            "--window",
+            &id_text,
+            "--session",
+            &session,
+            "text",
+            "a\rb",
+        ],
+        vec![
+            "input",
+            "--window",
+            &id_text,
+            "--session",
+            &session,
+            "--modifiers",
+            "1",
+            "text",
+            "a",
         ],
         vec![
             "input",

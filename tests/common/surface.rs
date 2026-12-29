@@ -4,7 +4,7 @@
 //! ordering explicitly, and it tracks pointer/keyboard events for input tests.
 #![allow(dead_code)]
 
-use super::{make_memfd, FixtureRegionOp, FixtureRegionRect};
+use super::{make_memfd, FixtureRegionOp, FixtureRegionRect, KeymapRecord};
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{Read, Write};
@@ -288,6 +288,7 @@ pub struct SurfaceState {
     pub keyboard_enter_serials: Vec<u32>,
     pub keyboard_leaves: Vec<u32>,
     pub keyboard_enter_keys: Vec<(u32, Vec<u8>)>,
+    pub keymaps: Vec<KeymapRecord>,
     pub keyboard_keys: Vec<(u32, u32, bool)>,
     pub keyboard_modifiers: Vec<(u32, u32)>,
     pub keyboard_repeat: Option<(i32, i32)>,
@@ -579,6 +580,20 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for SurfaceState {
         _qh: &QueueHandle<Self>,
     ) {
         match event {
+            wl_keyboard::Event::Keymap { format, fd, size } => {
+                let format = match format {
+                    WEnum::Value(value) => value as u32,
+                    WEnum::Unknown(value) => value,
+                };
+                let mut bytes = Vec::new();
+                let mut file = File::from(fd);
+                let _ = (&mut file).take(65_536).read_to_end(&mut bytes);
+                state.keymaps.push(KeymapRecord {
+                    format,
+                    size,
+                    bytes,
+                });
+            }
             wl_keyboard::Event::Enter {
                 serial,
                 surface,
@@ -2207,6 +2222,10 @@ impl SurfaceClient {
 
     pub fn keyboard_enter_keys(&self) -> &[(u32, Vec<u8>)] {
         &self.state.keyboard_enter_keys
+    }
+
+    pub fn keymaps(&self) -> &[KeymapRecord] {
+        &self.state.keymaps
     }
 
     pub fn keyboard_keys(&self) -> &[(u32, u32, bool)] {

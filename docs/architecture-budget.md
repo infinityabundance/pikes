@@ -2879,3 +2879,58 @@ D56/D58/D59/D61/D62/D63/D64/D65/D66/D67/D68/D73/D82/D83/D84/D85/D86/D87/D88/D89/
   (pre-existing informational `split_cpu_budget_5pct=FAIL` unchanged). See
   `docs/decisions.md` D188, `docs/evidence.md` D188 and
   `docs/contracts.md` §89.
+
+### D189 measured addition (layout-independent bounded agent text input)
+
+- **Scope:** `src/core/control.rs` closed `text` action + bounded
+  `TextInput` wire shape/alphabet/limits + input response
+  `delivery`/`acceptance`/`text_chars` schema fields + `max_input_text_bytes`
+  + deliberate `MAX_CAPABILITIES_BYTES` 30→32 KiB (measured 31,182 B);
+  `src/core/control_presentation.rs` text constraints/description/limit;
+  `src/session/keymap.rs` deterministic ONE_LEVEL reserved-keycode keymap
+  synthesis + structural validation/xkbcommon unit test;
+  `src/session/wayland.rs` scoped temporary keymap/zero modifiers/ordered key
+  events + human keymap/modifier restore without mutating input state;
+  `src/session/agent_input.rs` unlock/focus/keyboard prechecks, atomic text
+  transaction, response fields; `src/control_cli.rs` bounded CLI-side
+  layout-independent resolver (US key mapping removed), one atomic request,
+  human delivery/acceptance output; `src/cli/help.rs`; tests/docs
+  (`docs/contracts.md` §90). No crate, dependency, protocol version (v7),
+  diagnose schema/field count (76) or new command; no code moved or excluded.
+- **Delta (before -> after):** authority production **43,040 -> 43,325 /
+  43,600 SLOC** (+285; 49 files; headroom 60 -> 275; top module
+  `src/session/mod.rs` 5,395/6,000 and raw 6,702/6,830 unchanged);
+  `core/control.rs` **3,136 -> 3,265/3,400**; `core/control_presentation.rs`
+  **487 -> 493/500**; `session/control_plane.rs` 1,919/2,050 unchanged;
+  `control_cli.rs` **1,166 -> 1,111/1,300**; adapter Rust 4,292/4,400 and Lua
+  shim 798/800 unchanged; client presentation **3,160 -> 3,164/3,300**;
+  renderer 1,936/1,980 and nested presenter 1,268/1,300 unchanged;
+  deployment **53,696 -> 53,985 / 54,400 SLOC** (+289; headroom 104 -> 415).
+  Authority unstripped **36,270,240 -> 36,550,424/37,300,000 B** (+280,184 B);
+  stripped **4,245,312 -> 4,280,720/4,300,000 B** (+35,408 B; headroom 19,280
+  B; ceiling unchanged); deployment stripped **5,402,280 -> 5,437,688 /
+  5,500,000 B** (+35,408 B; ceiling revised 5,430,000 -> 5,500,000, headroom
+  62,312 B); Lua adapter 2,115,144/626,816 B and Hyprland adapter
+  1,966,496/530,152 B unchanged; deps 64/70/125; ready RSS 5,268/6,144 KiB
+  (budget), baseline 5,572/6,144 KiB (footprint); idle CPU 0 ns / 0 ctx.
+- **Deliberate measured ceiling revisions:** `SOURCE_TOTAL_SLOC_BUDGET`
+  43,100 -> 43,600 (measured 43,325, 275 headroom);
+  `SOURCE_CONTROL_SLOC_BUDGET` 3,180 -> 3,400 (measured 3,265, 135
+  headroom); `DEPLOYMENT_SLOC_BUDGET` 53,800 -> 54,400 (measured 53,985, 415
+  headroom); `DEPLOYMENT_STRIPPED_BYTES_BUDGET` 5,430,000 -> 5,500,000
+  (measured 5,437,688, 62,312 B headroom); `MAX_CAPABILITIES_BYTES` 30 ->
+  32 KiB (measured 31,182 B, under the existing 32 KiB response cap).
+  Rationale: the required closed atomic layout-independent text contract,
+  bounded keymap synthesis/validation, scoped restore path, CLI resolver and
+  schema/capability metadata could not be added or moved elsewhere without
+  breaking the authority boundary or duplicating the canonical protocol; no
+  code was moved/excluded and all other ceilings are unchanged and passing.
+- **Fresh measurements (`doctor-1798559327` PASS, `fmt-fix-1798560592`/
+  `fmt-1798560597`/`clippy-1798560598` PASS, focused `shell-1798560830` PASS,
+  `test-1798560744` 619/0/49, `usability-court-1798560617`/`-1798560631` PASS
+  1/0 each, `lock-court-1798560638` 4/0, `omarchy-court-1798560642` 9/0,
+  `budget-1798560795` PASS, `footprint-1798560803` `budget_verdict=yes`):**
+  budget peak 88,023,040 B, test peak 131,858,432 B, swap.max=0, oom_kill=0;
+  perf/interference gates pass (pre-existing informational
+  `split_cpu_budget_5pct=FAIL` unchanged). See `docs/decisions.md` D189,
+  `docs/evidence.md` D189 and `docs/contracts.md` §90.

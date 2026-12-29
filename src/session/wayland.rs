@@ -603,17 +603,43 @@ impl SessionState {
             .collect()
     }
 
-    fn send_keymap(&mut self, keyboard: &wl_keyboard::WlKeyboard) {
-        let Some(descriptor) = self.keymap.descriptor() else {
-            self.set_last_error("keymap descriptor unavailable".to_string());
-            return;
-        };
+    fn post_keymap(
+        keyboard: &wl_keyboard::WlKeyboard,
+        descriptor: &super::keymap::KeymapDescriptor,
+    ) -> Result<(), String> {
         let size = descriptor.size();
-        match descriptor.fresh_fd() {
-            Ok(file) => {
-                keyboard.keymap(wl_keyboard::KeymapFormat::XkbV1, file.as_fd(), size);
+        let file = descriptor
+            .fresh_fd()
+            .map_err(|e| format!("keymap descriptor open: {e}"))?;
+        keyboard.keymap(wl_keyboard::KeymapFormat::XkbV1, file.as_fd(), size);
+        Ok(())
+    }
+
+    fn send_keymap_descriptor(
+        &mut self,
+        keyboard: &wl_keyboard::WlKeyboard,
+        descriptor: &super::keymap::KeymapDescriptor,
+    ) -> bool {
+        match Self::post_keymap(keyboard, descriptor) {
+            Ok(()) => true,
+            Err(error) => {
+                self.set_last_error(error);
+                false
             }
-            Err(e) => self.set_last_error(format!("keymap descriptor open: {e}")),
+        }
+    }
+
+    fn send_keymap(&mut self, keyboard: &wl_keyboard::WlKeyboard) -> bool {
+        let result = match self.keymap.descriptor() {
+            Some(descriptor) => Self::post_keymap(keyboard, descriptor),
+            None => Err("keymap descriptor unavailable".to_string()),
+        };
+        match result {
+            Ok(()) => true,
+            Err(error) => {
+                self.set_last_error(error);
+                false
+            }
         }
     }
 
@@ -1337,6 +1363,81 @@ impl SessionState {
             Ok(InputResult::Ignored) => Err("key not down".to_string()),
             Err(err) => Err(err.to_string()),
         }
+    }
+
+    /// Atomic authorized layout-independent text transaction scoped to the
+    /// focused ordinary client connection: send the temporary ONE_LEVEL keymap
+    /// and deterministic zero modifier state, deliver every resolved keycode as
+    /// press+release, then restore the authority's active keymap descriptor and
+    /// the real physical modifier state to those same keyboards. Authority
+    /// InputState modifiers/keys_down are never mutated; restoration is
+    /// best-effort if a protocol send fails partway. Returns dispatched events.
+    pub(super) fn agent_text_inject(
+        &mut self,
+        focus: SurfaceKey,
+        temporary: &super::keymap::KeymapDescriptor,
+        keycodes: &[u32],
+    ) -> Result<u64, String> {
+        if keycodes.is_empty() {
+            return Err("empty text sequence".to_string());
+        }
+        if self.keymap.descriptor().is_none() {
+            return Err("keymap descriptor unavailable".to_string());
+        }
+        let targets = self.keyboard_targets(focus.connection);
+        if targets.is_empty() {
+            return Err("no keyboard target".to_string());
+        }
+        let restore = self.input.modifiers();
+        let zero = Modifiers {
+            depressed: 0,
+            latched: 0,
+            locked: 0,
+            group: 0,
+        };
+        let mut count = 0u64;
+        let mut failed: Option<String> = None;
+        for (_, _, keyboard) in &targets {
+            if !self.send_keymap_descriptor(keyboard, temporary) {
+                failed = Some("temporary keymap send failed".to_string());
+                break;
+            }
+            count = count.saturating_add(1);
+            self.send_keyboard_modifiers_values(keyboard, zero);
+            count = count.saturating_add(1);
+        }
+        if failed.is_none() {
+            let time = self.now_ms();
+            for &keycode in keycodes {
+                for (_, _, keyboard) in &targets {
+                    let serial = self.input.next_serial();
+                    keyboard.key(serial, time, keycode, wl_keyboard::KeyState::Pressed);
+                    count = count.saturating_add(1);
+                }
+                for (_, _, keyboard) in &targets {
+                    let serial = self.input.next_serial();
+                    keyboard.key(serial, time, keycode, wl_keyboard::KeyState::Released);
+                    count = count.saturating_add(1);
+                }
+            }
+        }
+        let mut restored = true;
+        for (_, _, keyboard) in &targets {
+            if self.send_keymap(keyboard) {
+                count = count.saturating_add(1);
+            } else {
+                restored = false;
+            }
+            self.send_keyboard_modifiers_values(keyboard, restore);
+            count = count.saturating_add(1);
+        }
+        if let Some(error) = failed {
+            return Err(error);
+        }
+        if !restored {
+            return Err("keymap restore failed".to_string());
+        }
+        Ok(count)
     }
 }
 

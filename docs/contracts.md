@@ -7408,19 +7408,24 @@ nested evidence.
     converted to `f64` and validated by `InputState::validate_axis`
   - `{"action":"key","keycode":u32,"modifiers":u32}` — keycode
     `1..=MAX_KEYCODE`, optional depressed modifier mask `0..=0xff` (default 0);
-    atomic key tap only (press+release), never raw text in the protocol.
+    atomic key tap only (press+release), never raw text in a `key` action.
+  - `{"action":"text","keys":"...","sequence":"..."}` — D189/§90 bounded
+    layout-independent text resolved outside the authority: `keys` is the
+    distinct allowed character table in first-occurrence order and `sequence`
+    is the ordered alphabet-index sequence (`A-Za-z0-9-_`) into that table;
+    total reconstructed UTF-8 bytes ≤64, unsupported controls rejected.
   CLI: `pikes input --window WINDOW_ID --session ID [--if-geometry-gen G |
   --if-layout-gen G] [--if-hierarchy-gen G] [--runtime-dir DIR] [--json]
   (move X Y | click X Y
   [--button left|right|middle|side|extra|forward|back|task|CODE] | axis X Y vertical|horizontal VALUE |
   key KEYCODE [tap] [--modifiers MASK] | text STRING)`. `text STRING` is a
-  CLI-only convenience (1..=64 bytes; printable ASCII plus newline/tab) that
-  expands through the fixed US evdev keycodes matching the default keymap descriptor,
-  ORs the shift bit where needed, sends one canonical atomic `key` request per
-  character and stops on first error; the protocol remains minimal. Invalid
-  CLI arguments fail before the socket; exit 0 only when all responses are
-  `ok:true`. A success response is bounded ≤4 KiB canonical metadata:
-  `ok`, protocol/version 6, `op=input`, `authority_session_id`,
+  CLI-side resolver (1..=64 UTF-8 bytes; newline/tab map to Return/Tab;
+  unsupported control characters, empty/oversized payloads and `--modifiers`
+  are rejected before the socket), sends one atomic `text` request independent
+  of the human keyboard layout and stops on first error; invalid CLI arguments
+  fail before the socket, and exit 0 only when all responses are `ok:true`. A
+  success response is bounded ≤4 KiB canonical metadata:
+  `ok`, protocol/version 7, `op=input`, `authority_session_id`,
   `authority_state_generation`, `layout_generation`, `presentation_seq`,
   `window_id`, `input_action` (closed kind label), `status`, `dispatched`,
   `dispatched_events`, `input_seq` (monotonic bounded authority counter),
@@ -7428,7 +7433,10 @@ nested evidence.
   the shared capture helper), `geometry_generation` (authoritative
   `layout_generation` at acceptance), `hierarchy_generation` (pre-dispatch
   window-relative hierarchy geometry and committed input-routing fingerprint
-  from the same `capture_hierarchy_layers` result as capture; D168/§74). Errors use the canonical error envelope
+  from the same `capture_hierarchy_layers` result as capture; D168/§74),
+  `delivery` (`dispatched` when events were enqueued, else `none`), `acceptance`
+  (`unconfirmed`; application acceptance is never claimed) and, for `text`,
+  `text_chars` (bounded character count). Errors use the canonical error envelope
   with `op=input` and existing closed codes: `unauthorized`, `stale_session`,
   `locked`, `stale_layout_generation`, `stale_hierarchy_generation`,
   `unknown_window`, `invalid_target`,
@@ -11330,3 +11338,94 @@ accelerated paths.
   locked/layer-overridden window as focused, conflates remembered focus with
   actual focus, loses focus/visibility across worker recovery/lock restore,
   or breaks the pinned Hyprland IPC active-window/client semantics.
+
+## 90. Layout-independent bounded agent text input (D189)
+
+- **Problem/root cause.** `src/control_cli.rs::us_key_for_char` translated
+  characters into fixed US keyboard positions and `input text` expanded each
+  character into a separate `key` action with US keycodes/shift. On a German or
+  French layout those positions produce different characters, typing was not
+  atomic, only printable ASCII plus newline/tab was accepted, and unsupported
+  characters were silently substituted by the US layout.
+- **Resolution outside the authority and bounded wire shape.** `pikes input
+  ... text STRING` resolves the payload before any socket request: it accepts
+  1..=64 UTF-8 bytes, rejects empty/oversized payloads, rejects unsupported
+  control characters explicitly (all controls except `\n` and `\t`; `\r` is
+  rejected), rejects `--modifiers`, builds a distinct allowed character table
+  in first-occurrence order plus an ordered sequence of indices encoded with
+  the closed 64-symbol alphabet `A-Za-z0-9-_`, and sends **one** atomic
+  `input` action `{"action":"text","keys":"...","sequence":"..."}`.
+  `\n` maps to XKB `Return`, `\t` to `Tab`, and every other scalar to its XKB
+  Unicode keysym name `UXXXX` (no US layout mapping and no layout engine in
+  the authority). `TextInput::parse` independently validates the supplied
+  wire shape: non-empty bounded table/sequence, unique characters, no
+  unsupported controls, valid alphabet indices, and reconstructed UTF-8 text
+  bytes ≤64; malformed/oversized/out-of-range requests reject `invalid_action`
+  before dispatch/no partial delivery. The CLI also rejects empty/oversized,
+  unsupported control characters and `--modifiers` locally with stderr and no
+  socket request. Protocol version stays **v7** (additive closed action, new
+  optional input response fields `delivery`/`acceptance`/`text_chars`, new
+  `capabilities.limits.max_input_text_bytes=64`) and requests stay ≤400 bytes;
+  `MAX_CAPABILITIES_BYTES` was deliberately revised 30 → 32 KiB (measured
+  31,182 B, under the 32 KiB response cap) for the required schema/contract
+  metadata.
+- **Atomic authority transaction and safety.** The authority accepts `text`
+  only with the explicit `input` capability, exact session, unlocked lock
+  phase (engaging/locked/lost reject `locked` at the dispatch root), and the
+  D188-derived actual ordinary focused window (`SessionState::focused_window()`
+  must equal the resolved target root; exclusive/on-demand layer or panel
+  focus, popup grabs, hidden/locked/remembered focus reject `not_focused`),
+  plus a live keyboard object on that connection (`no_target` otherwise). In
+  one synchronous event-loop dispatch it synthesizes a deterministic compact
+  ONE_LEVEL XKB keymap for the resolved character table on reserved input
+  keycodes `0x300..=0x33f` (XKB keycodes `0x308..`, below the reserved
+  pseudo-keycodes `0x3fd/0x3fe`), with `type="ONE_LEVEL"` (`modifiers=None`)
+  and a dedicated never-pressed modifier key for the structural `modifier_map`
+  check; it validates/seals the descriptor with existing
+  `KeymapDescriptor::new` structural bounds (no XKB compiler/layout engine and
+  no change to the active `KeymapState` generations/descriptor). It sends the
+  temporary keymap descriptor and deterministic modifiers `(0,0,0,0)` only to
+  the focused client connection's `wl_keyboard` objects (never global keymap
+  replacement; other clients are untouched), delivers every sequence keycode
+  as press+release with increasing nonzero serials, then restores the active
+  human keymap descriptor and the real current authority modifier state to
+  those same keyboards before returning. Authority `InputState`
+  modifiers/keys_down/buttons are never mutated: held physical keys and
+  modifiers survive, physical typing after injection uses the human layout,
+  and lock cannot interleave mid-payload because the transaction is one
+  synchronous authority dispatch. A partial protocol-send failure triggers
+  best-effort keymap/modifier restoration to all target keyboards and returns
+  `state_rejected`; no success is reported without completed dispatch.
+- **Delivery vs acceptance and redaction.** Responses keep `input_action=text`,
+  `status=dispatched`, `dispatched=true`, counted `dispatched_events` and the
+  pre-dispatch content/geometry/hierarchy generations, and explicitly add
+  `delivery=dispatched|none`, `acceptance=unconfirmed` (all input responses) and
+  `text_chars=N`. The journal records only action kind `text`, outcome and
+  `window_id`; status/diagnose/journal/events never contain raw text,
+  keymap bytes or keycodes. Human CLI output prints `delivery=`,
+  `acceptance=` and `text_chars=`.
+- **Tests/evidence.** Default `tests/text_input.rs` drives the real CLI/control
+  path under compiled `xkbcli` `us`/`de`/`fr` keymaps with a real SHM client
+  keymap/modifier/key oracle for `yz r@example.com {a}/b-c`, `ß ü @ €` and
+  mixed punctuation/Unicode `a"b\\c{}/[]<>@€😀` (plus reserved keycodes
+  `0x300+index`, ONE_LEVEL temporary keymap contents, restored human descriptor
+  bytes, held-shift preservation, physical typing, malformed/oversized/control
+  rejection with zero delivery, lock engaging/locked `locked` refusal,
+  exclusive-layer `not_focused`, worker SIGKILL recovery and headless
+  `no_target`); `session::keymap` unit compiles the generated payload keymap
+  with real `xkbcli compile-keymap`; `core::control` unit covers Unicode
+  encode/roundtrip and malformed actions; `tests/agent_input.rs` covers the
+  updated atomic CLI text response; `usability_court` proves exact real GTK3
+  3.24.52, Qt6 6.12.1 and foot 1.29.0 observed logs/PTY bytes under all three
+  layouts plus physical-layout probes, lock refusal unchanged app log and
+  scoped oracle keymaps. Chromium is explicitly **SKIP**: the pinned primary
+  image has no chromium binary/package and the optional browser layer was not
+  built (no package additions). GtkEntry/QLineEdit are single-line (newline
+  mapping is exercised at keymap/Return level; terminals receive raw UTF-8 and
+  Return/Tab as terminal keys). No physical GPU/DRM/input/seat/login claim.
+- **Reverse if:** any human layout changes delivered text, text is expanded
+  into per-character requests, temporary keymap/modifiers leak to other
+  clients or are not restored (including on failure/lock), held physical
+  state is mutated, unsupported/oversized payloads are substituted or
+  partially delivered, lock engaging/locked or non-focused/exclusive-layer
+  targets receive delivery, or application acceptance is claimed.

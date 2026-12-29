@@ -27,7 +27,9 @@ use std::time::{Duration, Instant};
 
 use common::capture::{array_field, bool_field, str_field, u64_field};
 use common::{parse_wm_layout, wait_until, FixtureClient, LockFixtureClient, SessionProc};
-use pikes::core::control::{ControlAction, ControlCommand, InspectTarget, JsonValue};
+use pikes::core::control::{
+    validate_response_envelope, ControlAction, ControlCommand, InspectTarget, JsonValue,
+};
 use rustix::process::Signal;
 
 const T: Duration = Duration::from_secs(10);
@@ -965,6 +967,81 @@ fn clear_entry(broker: &mut InputBroker, app: &mut AppProc, prefix: &str, what: 
     clear_entry_with(broker, app, prefix, KEY_A, what);
 }
 
+fn run_pikes_input(sess: &SessionProc, args: &[&str]) -> (bool, String, String) {
+    let output = Command::new(env!("CARGO_BIN_EXE_pikes"))
+        .args(args)
+        .args([
+            "--runtime-dir",
+            sess.runtime_dir.to_str().expect("runtime dir"),
+        ])
+        .output()
+        .expect("run pikes input CLI");
+    (
+        output.status.success(),
+        String::from_utf8_lossy(&output.stdout).into_owned(),
+        String::from_utf8_lossy(&output.stderr).into_owned(),
+    )
+}
+
+fn cli_text_json(
+    sess: &SessionProc,
+    window_id: u64,
+    session: &str,
+    text: &str,
+) -> (bool, String, String, JsonValue) {
+    let window = window_id.to_string();
+    let (ok, stdout, stderr) = run_pikes_input(
+        sess,
+        &[
+            "input",
+            "--window",
+            &window,
+            "--session",
+            session,
+            "--json",
+            "text",
+            text,
+        ],
+    );
+    let value = validate_response_envelope(stdout.trim()).unwrap_or_else(|e| {
+        panic!("non-canonical text response {stdout:?} stderr={stderr:?}: {e}")
+    });
+    (ok, stdout, stderr, value)
+}
+
+fn inject_text_ok(sess: &SessionProc, window_id: u64, session: &str, text: &str) -> JsonValue {
+    let (ok, stdout, stderr, value) = cli_text_json(sess, window_id, session, text);
+    assert!(ok, "CLI text failed: stdout={stdout} stderr={stderr}");
+    assert!(bool_field(&value, "ok"), "text failed: {value:?}");
+    assert_eq!(str_field(&value, "input_action"), "text");
+    assert_eq!(str_field(&value, "status"), "dispatched");
+    assert_eq!(str_field(&value, "delivery"), "dispatched");
+    assert_eq!(str_field(&value, "acceptance"), "unconfirmed");
+    assert_eq!(u64_field(&value, "text_chars"), text.chars().count() as u64);
+    value
+}
+
+fn cli_text_locked(sess: &SessionProc, window_id: u64, session: &str, text: &str) {
+    let (ok, stdout, stderr, value) = cli_text_json(sess, window_id, session, text);
+    assert!(!ok, "locked text must fail: stdout={stdout}");
+    assert!(stderr.is_empty(), "locked text stderr={stderr}");
+    assert_eq!(str_field(&value, "error"), "locked");
+}
+
+fn escaped_log(text: &str) -> String {
+    let mut out = Vec::new();
+    for &byte in text.as_bytes() {
+        match byte {
+            b'\n' => out.extend_from_slice(b"\\n"),
+            b'\r' => out.extend_from_slice(b"\\r"),
+            b'\\' => out.extend_from_slice(b"\\\\"),
+            0x00..=0x1f | 0x7f => out.extend_from_slice(format!("\\x{byte:02x}").as_bytes()),
+            other => out.push(other),
+        }
+    }
+    String::from_utf8(out).expect("utf8 escaped log")
+}
+
 fn wait_focus(sess: &SessionProc, expected_key: &str, what: &str) {
     sess.wait_status(
         |s| {
@@ -1273,7 +1350,11 @@ fn everyday_real_application_usability_court_summary() {
     let foot_version = foot_version();
 
     // ===================== Session A: everyday desktop work ================
-    let mut sess = SessionProc::launch_with_input_source_wm(1000, 3000);
+    let pikes_bin = std::fs::canonicalize(std::path::PathBuf::from(env!("CARGO_BIN_EXE_pikes")))
+        .expect("canonical pikes binary");
+    let controllers = vec![format!("{},input", pikes_bin.display())];
+    let mut sess =
+        SessionProc::launch_with_input_source_wm_and_controllers(1000, 3000, &controllers);
     sess.wait_epoch_running(1, T);
     let fixture_dir = sess.runtime_dir.join("fixtures");
     let gtk_bin = compile_fixture(
@@ -1334,16 +1415,17 @@ fn everyday_real_application_usability_court_summary() {
     wait_log_line(&mut gtk, "ready", APP_T);
     let gtk_entry = wait_window(&sess, GTK_APP_ID, APP_T);
     let gtk_key = str_field(&gtk_entry, "key").to_string();
-    let _gtk_id = u64_field(&gtk_entry, "window_id");
+    let gtk_id = u64_field(&gtk_entry, "window_id");
     let mut qt = spawn_app(&sess, &qt_bin, "qt", AppKind::Qt);
     wait_log_line(&mut qt, "qt-ready", APP_T);
     let qt_entry = wait_window(&sess, QT_APP_ID, APP_T);
     let _qt_key = str_field(&qt_entry, "key").to_string();
-    let _qt_id = u64_field(&qt_entry, "window_id");
+    let qt_id = u64_field(&qt_entry, "window_id");
     let mut term = spawn_terminal_keys(&sess, &terminal_bin, "term");
     wait_terminal_ready(&mut term, APP_T);
     let term_entry = wait_window(&sess, "foot", APP_T);
     let term_key = str_field(&term_entry, "key").to_string();
+    let term_id = u64_field(&term_entry, "window_id");
     move_window_to_workspace(&sess, QT_APP_ID, 2);
     move_window_to_workspace(&sess, "foot", 3);
     wait_quiet(&sess, "three apps mapped");
@@ -1792,10 +1874,42 @@ fn everyday_real_application_usability_court_summary() {
 
     // --- (h) Lock input isolation with a real app focused ---
     assert_eq!(sess.status()["phase"], "running");
+    let (lock_session, _) = session_and_layout(&sess);
+    let gtk_log_before_lock = gtk.log_text();
+    let gtk_entry_before_lock = log_prefix_count(&gtk, "entry=");
+    let keymap_gen_before_lock = sess.status()["keymap_generation"].clone();
     let mut lock = LockFixtureClient::connect(&sess.lock_socket_path, true).expect("lock client");
-    lock.lock_and_commit(LOCK_COL, 320, 240, T)
-        .expect("lock and commit");
+    lock.request_lock().expect("request lock");
+    sess.wait_status(
+        |s| s.get("lock_phase").is_some_and(|v| v == "engaging"),
+        T,
+        "lock engaging",
+    );
+    cli_text_locked(&sess, gtk_id, &lock_session, "yz r@example.com {a}/b-c");
+    thread::sleep(Duration::from_millis(40));
+    assert_eq!(
+        gtk.log_text(),
+        gtk_log_before_lock,
+        "app log changed during engaging text refusal"
+    );
+    assert_eq!(log_prefix_count(&gtk, "entry="), gtk_entry_before_lock);
+    assert_eq!(sess.status()["keymap_generation"], keymap_gen_before_lock);
+    lock.get_lock_surface().expect("create lock surface");
+    let configure = lock.wait_lock_configure(T).expect("lock configure");
+    lock.ack_configure(configure.serial)
+        .expect("ack lock configure");
+    lock.commit_lock_solid(LOCK_COL, 320, 240, T)
+        .expect("commit lock surface");
     lock.wait_locked(T).expect("locked event");
+    cli_text_locked(&sess, gtk_id, &lock_session, "ß ü @ €");
+    thread::sleep(Duration::from_millis(40));
+    assert_eq!(
+        gtk.log_text(),
+        gtk_log_before_lock,
+        "app log changed during locked text refusal"
+    );
+    assert_eq!(log_prefix_count(&gtk, "entry="), gtk_entry_before_lock);
+    assert_eq!(sess.status()["keymap_generation"], keymap_gen_before_lock);
     let locked = sess.wait_status(
         |s| {
             s.get("lock_phase").is_some_and(|v| v == "locked")
@@ -1807,8 +1921,6 @@ fn everyday_real_application_usability_court_summary() {
     );
     let lock_keys_label = locked["lock_surface_keys"].clone();
     assert_ne!(locked["keyboard_focus"], gtk_key);
-    let gtk_log_before_lock = gtk.log_text();
-    let gtk_entry_before_lock = log_prefix_count(&gtk, "entry=");
     // Keys sent through the real input source go to the lock client only.
     for code in [KEY_Z, KEY_Z, KEY_DELETE, KEY_RETURN] {
         broker.tap(code);
@@ -1862,6 +1974,177 @@ fn everyday_real_application_usability_court_summary() {
     lines.push(
         "scenario=lock_input_isolation result=PASS lock_client_received=8 app_log_unchanged=true post_unlock_entry=ok keyboard_focus=lock_surface_then_restored".to_string(),
     );
+
+    // --- (i) Layout-independent bounded agent text into real apps ---
+    let (text_session, _) = session_and_layout(&sess);
+    let text_payloads = ["yz r@example.com {a}/b-c", "ß ü @ €", "a\"b\\c{}/[]<>@€😀"];
+    let mut text_generation = status_u64(&sess.status(), "keymap_generation");
+    let mut text_installs = status_u64(&sess.status(), "keymap_installs");
+    for (layout, keymap_text, select_key, probe_key, probe_char) in [
+        ("us", &us_text, KEY_A, KEY_A, "a"),
+        ("de", &de_text, KEY_A, KEY_DE_U_UMLAUT, "ü"),
+        ("fr", &fr_text, KEY_Q, KEY_FR_2, "é"),
+    ] {
+        text_generation += 1;
+        text_installs += 1;
+        let st = install_keymap(
+            &mut broker,
+            &sess,
+            keymap_text,
+            text_generation,
+            text_installs,
+            &format!("install {layout} keymap for text injection"),
+        );
+        let text_keymap_generation = st["keymap_generation"].clone();
+        oracle
+            .wait_keymap_count(text_generation as usize, T)
+            .expect("oracle text layout keymap");
+        assert_eq!(
+            oracle.keymaps().last().expect("oracle keymap").bytes,
+            expected_descriptor(keymap_text)
+        );
+        let oracle_keymap_count = oracle.keymaps().len();
+
+        click_entry(&mut broker, &sess, GTK_APP_ID);
+        wait_quiet(&sess, "focus GTK text injection");
+        clear_entry_with(
+            &mut broker,
+            &mut gtk,
+            "entry=",
+            select_key,
+            &format!("GTK clear before {layout} text"),
+        );
+        for payload in text_payloads {
+            inject_text_ok(&sess, gtk_id, &text_session, payload);
+            let expected = format!("entry={}", escaped_log(payload));
+            wait_last_prefix(
+                &mut gtk,
+                "entry=",
+                &expected,
+                LOG_T,
+                &format!("GTK {layout} text {payload:?}"),
+            );
+            clear_entry_with(
+                &mut broker,
+                &mut gtk,
+                "entry=",
+                select_key,
+                &format!("GTK clear after {layout} text"),
+            );
+        }
+        broker.tap(probe_key);
+        wait_last_prefix(
+            &mut gtk,
+            "entry=",
+            &format!("entry={probe_char}"),
+            LOG_T,
+            &format!("GTK {layout} physical layout probe"),
+        );
+        clear_entry_with(
+            &mut broker,
+            &mut gtk,
+            "entry=",
+            select_key,
+            &format!("GTK clear {layout} probe"),
+        );
+
+        click_entry(&mut broker, &sess, QT_APP_ID);
+        wait_quiet(&sess, "focus Qt text injection");
+        clear_entry_with(
+            &mut broker,
+            &mut qt,
+            "qt-entry=",
+            select_key,
+            &format!("Qt clear before {layout} text"),
+        );
+        for payload in text_payloads {
+            inject_text_ok(&sess, qt_id, &text_session, payload);
+            let expected = format!("qt-entry={}", escaped_log(payload));
+            wait_last_prefix(
+                &mut qt,
+                "qt-entry=",
+                &expected,
+                LOG_T,
+                &format!("Qt {layout} text {payload:?}"),
+            );
+            clear_entry_with(
+                &mut broker,
+                &mut qt,
+                "qt-entry=",
+                select_key,
+                &format!("Qt clear after {layout} text"),
+            );
+        }
+        broker.tap(probe_key);
+        wait_last_prefix(
+            &mut qt,
+            "qt-entry=",
+            &format!("qt-entry={probe_char}"),
+            LOG_T,
+            &format!("Qt {layout} physical layout probe"),
+        );
+        clear_entry_with(
+            &mut broker,
+            &mut qt,
+            "qt-entry=",
+            select_key,
+            &format!("Qt clear {layout} probe"),
+        );
+
+        focus_app(&sess, "foot");
+        wait_quiet(&sess, "focus foot text injection");
+        wait_focus(&sess, &term_key, "foot text focus");
+        let before = terminal_rx_bytes(&term.proof).len();
+        let expected_bytes: Vec<u8> = text_payloads
+            .iter()
+            .flat_map(|payload| payload.as_bytes().iter().copied())
+            .collect();
+        for payload in text_payloads {
+            inject_text_ok(&sess, term_id, &text_session, payload);
+        }
+        let deadline = Instant::now() + LOG_T;
+        loop {
+            let bytes = terminal_rx_bytes(&term.proof);
+            if bytes.len() >= before + expected_bytes.len() {
+                assert_eq!(
+                    &bytes[before..before + expected_bytes.len()],
+                    expected_bytes.as_slice(),
+                    "foot {layout} text bytes: got [{}] expected [{}]",
+                    hex_bytes(&bytes[before..]),
+                    hex_bytes(&expected_bytes)
+                );
+                break;
+            }
+            term.assert_alive("foot text injection");
+            assert!(
+                Instant::now() < deadline,
+                "timeout waiting foot {layout} text bytes: got [{}] expected [{}]",
+                hex_bytes(&bytes[before..]),
+                hex_bytes(&expected_bytes)
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+        thread::sleep(Duration::from_millis(20));
+        assert_eq!(
+            &terminal_rx_bytes(&term.proof)[before..],
+            expected_bytes.as_slice(),
+            "foot {layout} exact text bytes"
+        );
+        assert_eq!(sess.status()["keys_down"], "0");
+        assert_eq!(sess.status()["modifiers_active"], "0");
+        assert_eq!(sess.status()["keymap_generation"], text_keymap_generation);
+        assert_eq!(
+            oracle.keymaps().len(),
+            oracle_keymap_count,
+            "temporary text keymap must be scoped to the focused client"
+        );
+        gtk.assert_alive("layout-independent GTK text");
+        qt.assert_alive("layout-independent Qt text");
+        term.assert_alive("layout-independent foot text");
+    }
+    lines.push(format!(
+        "scenario=layout_independent_text result=PASS layouts=us,de,fr payloads=3 apps=gtk3-{gtk_version},qt6-{qt_version},foot-{foot_version} keymap_restored=true physical_layout_probe=true oracle_scope=true"
+    ));
 
     term.terminate();
     qt.terminate();

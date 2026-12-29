@@ -1171,3 +1171,29 @@ values must be `verified:<outcome>[:<mechanism>]` in the differential gate.
   closed adapter). No protocol/version/diagnose-schema change; see
   `docs/decisions.md` D188, `docs/evidence.md` D188 and
   `docs/contracts.md` §89.
+- **D189 follow-up — layout-independent bounded agent text:** `pikes input
+  ... text STRING` now resolves 1..=64 UTF-8 bytes outside the authority into
+  a bounded distinct-character table + alphabet-index sequence and sends one
+  atomic `text` action; unsupported controls (except newline/tab), empty/
+  oversized payloads and `--modifiers` are rejected explicitly (never silently
+  substituted). The authority requires unlocked D188 actual ordinary focused
+  target + keyboard object, synthesizes/structurally validates a deterministic
+  ONE_LEVEL temporary keymap on reserved input keycodes `0x300..=0x33f`, sends
+  it and zero modifiers only to the focused client connection's keyboards,
+  delivers ordered press/release pairs and restores the active human keymap
+  and real modifiers/held state without mutating authority input state. Input
+  responses add `delivery=dispatched|none`, `acceptance=unconfirmed` and
+  `text_chars`; journal/status/diagnose/events remain redacted. New default
+  `tests/text_input.rs` and `session::keymap`/`core::control` unit tests plus
+  real-app `usability-court` scenarios prove exact `yz r@example.com {a}/b-c`,
+  `ß ü @ €` and mixed punctuation/Unicode under real compiled `us`/`de`/`fr`
+  layouts in GTK3 3.24.52, Qt6 6.12.1 and foot 1.29.0 (physical layout
+  probes, scoped oracle keymaps, lock engaging/locked zero delivery, exclusive
+  layer, worker SIGKILL recovery). Chromium SKIP: no chromium binary/package in
+  the pinned primary image and optional browser layer not built (no package
+  additions). GtkEntry/QLineEdit are single-line; terminal raw UTF-8 bytes are
+  exact; no physical GPU/DRM/input/seat/login claim. Protocol v7 unchanged;
+  `MAX_CAPABILITIES_BYTES` deliberately revised 30 → 32 KiB (measured
+  31,182 B) for the required text contract/schema metadata; see
+  `docs/decisions.md` D189, `docs/evidence.md` D189 and
+  `docs/contracts.md` §90.
