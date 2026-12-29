@@ -12100,3 +12100,59 @@ integration or model is implemented.
   content/snapshot/worker-recovery/desktop placement advances it,
   `layout_generation` advances from input-region state, or any cited artifact
   or budget gate fails.
+
+## D169 — Dwindle split-orientation toggle for Omarchy `SUPER+J`
+
+- **Problem.** Pinned Omarchy `default/hypr/bindings/tiling.lua` binds
+  `SUPER + J` to `hl.dsp.layout("togglesplit")`, but Pikes had no split
+  orientation operation; the external Lua shim classified every `hl.dsp.layout`
+  dispatch as unsupported (`dispatch` skip), leaving a stock user-visible tiling
+  shortcut inert.
+- **Reference semantics.** Pinned Hyprland 0.57.2 dwindle `toggleSplit` flips
+  the focused node's immediate parent `splitTop` and rejects a lone node or a
+  focused fullscreen window. Floating windows have no dwindle node and are
+  therefore a no-op.
+- **Implementation.** `DwindleNode::toggle_split_for` flips only the focused
+  leaf's immediate parent split, preserving child order, ancestors and all
+  other splits (no second tree or state model). `WmCommand::ToggleSplit` calls
+  `Wm::toggle_split_in`, which requires a focused tiled non-floating
+  non-fullscreen window, updates the existing `split_top` bit, records layout
+  intent and invalidates the layout cache; a lone tiled window is `Unchanged`.
+  `parse_action_token` accepts `toggle_split`; `NativeAction::ToggleSplit`
+  encodes/decodes that wire token; `hl_shim.lua` classifies only
+  `hl.dsp.layout("togglesplit")` as native `toggle_split` (other layout
+  strings remain explicitly unsupported). No protocol version, crate,
+  dependency, image/lock or new state change; `hl.dsp.layout` over the Hyprland
+  `hyprctl` dispatch shim remains explicitly unsupported.
+- **Tests.** `core::wm::tests::toggle_split_toggles_focused_parent_split_and_rejects_non_tiled`
+  covers exact two/three-window geometry, immediate-parent-only toggling,
+  root-split toggling, `layout_equal`/layout version changes and fullscreen/
+  floating/lone-window rejection; `bindings` action-token test covers
+  `toggle_split`; `compat_lua_adapter` covers shim payload/wire mapping and a
+  configured `SUPER+J` authority dispatch with exact geometry. The real
+  unmodified pinned Omarchy Lua court (`lua-adapter-court-1798521323`)
+  installs `records=141 native=45 aliases=58 globals=38 skipped=111`
+  (`dispatch:30`), triggers real `SUPER+J` over two real foot terminals with
+  pinned style (296x101 at y=12/127, then restored 141x216) with zero adapter
+  dispatches, and passes worker-kill/config-reload/ownership checks. The real
+  unmodified shell court (`omarchy-court-1798521337`) passes 7/0 with updated
+  binding counts.
+- **Validation (fresh bounded serial `./lab/run` only):**
+  `doctor-1798521576` PASS; `shell-1798521263` fmt + clippy
+  `--lib --tests -D warnings` + focused unit/protocol tests; `shell-1798521318`
+  focused configured native vocabulary test 1/0;
+  `lua-adapter-court-1798521323` PASS; `omarchy-court-1798521337` 7/0 PASS;
+  `test-1798521418` **582 passed / 0 failed / 46 ignored**;
+  `budget-1798521498` **PASS**; `footprint-1798521560` `budget_verdict=yes`.
+- **Budget / footprint.** Authority production **42,193 / 42,500 SLOC** in 48
+  files (+81; `src/core/wm.rs` 1,701/3,121 raw); adapter Rust 3,937/4,030;
+  Lua shim 780/800; client presentation 3,271/3,300 unchanged; deployment
+  52,551/52,900 SLOC; authority unstripped 36,340,432/37,300,000 B; stripped
+  4,243,744/4,300,000 B; deployment stripped 5,376,064/5,430,000 B; deps
+  64/70/125; ready RSS 4,952/6,144 KiB (budget), baseline 4,668/6,144 KiB
+  (footprint); idle CPU 0 ns / 0 ctx.
+- **Reverse if:** `SUPER+J`/`toggle_split` fails to flip only the focused
+  leaf's immediate parent split, changes lone/fullscreen/floating windows or
+  ancestors/child order incorrectly, fails exact tiled geometry, loses
+  layout-intent invalidation/equality, or the unmodified pinned Lua court
+  drops the binding or reports an adapter dispatch.

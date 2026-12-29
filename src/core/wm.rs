@@ -391,6 +391,62 @@ impl DwindleNode {
             },
         }
     }
+
+    /// Toggle the split orientation of `key`'s immediate parent split. Returns
+    /// the tree and whether a parent split existed (a lone leaf is unchanged).
+    fn toggle_split_for(self, key: SurfaceKey) -> (Self, bool) {
+        match self {
+            Self::Leaf(_) => (self, false),
+            Self::Split {
+                split_top,
+                first,
+                second,
+            } => {
+                let direct = matches!(first.as_ref(), Self::Leaf(k) if *k == key)
+                    || matches!(second.as_ref(), Self::Leaf(k) if *k == key);
+                if direct {
+                    return (
+                        Self::Split {
+                            split_top: !split_top,
+                            first,
+                            second,
+                        },
+                        true,
+                    );
+                }
+                if first.contains(key) {
+                    let (new_first, changed) = (*first).toggle_split_for(key);
+                    (
+                        Self::Split {
+                            split_top,
+                            first: Box::new(new_first),
+                            second,
+                        },
+                        changed,
+                    )
+                } else if second.contains(key) {
+                    let (new_second, changed) = (*second).toggle_split_for(key);
+                    (
+                        Self::Split {
+                            split_top,
+                            first,
+                            second: Box::new(new_second),
+                        },
+                        changed,
+                    )
+                } else {
+                    (
+                        Self::Split {
+                            split_top,
+                            first,
+                            second,
+                        },
+                        false,
+                    )
+                }
+            }
+        }
+    }
 }
 
 /// Deterministic bounded floating rectangle for floating index `index`:
@@ -473,6 +529,7 @@ pub enum WmCommand {
     Close(Option<SurfaceKey>),
     ToggleFloat(Option<SurfaceKey>),
     ToggleFullscreen(Option<SurfaceKey>),
+    ToggleSplit,
 }
 
 /// Outcome of applying one shared native command to pure WM state.
@@ -1680,6 +1737,35 @@ impl Wm {
         true
     }
 
+    /// Toggle the split orientation of the focused tiled window's immediate
+    /// parent split (pinned Hyprland dwindle `togglesplit`). A lone tiled
+    /// window, floating window or fullscreen window is unchanged.
+    fn toggle_split_in(&mut self) -> bool {
+        let Some(surface) = self.focused() else {
+            return false;
+        };
+        let Some(meta) = self.windows.get(&surface).copied() else {
+            return false;
+        };
+        if meta.floating || meta.fullscreen {
+            return false;
+        }
+        let Some(ws) = self.workspaces.get_mut(meta.workspace) else {
+            return false;
+        };
+        let Some(tree) = ws.tree.take() else {
+            return false;
+        };
+        let (tree, changed) = tree.toggle_split_for(surface);
+        ws.tree = Some(tree);
+        if !changed {
+            return false;
+        }
+        self.note_layout_intent();
+        self.invalidate_layout_cache();
+        true
+    }
+
     /// Toggle fullscreen state of an explicit or focused window.
     pub fn toggle_fullscreen(&mut self, window: Option<SurfaceKey>) -> bool {
         let Some(surface) = self.resolve_target(window) else {
@@ -1869,6 +1955,7 @@ impl Wm {
                 outcome(self.toggle_floating_in(target, output, area))
             }
             WmCommand::ToggleFullscreen(target) => outcome(self.toggle_fullscreen(target)),
+            WmCommand::ToggleSplit => outcome(self.toggle_split_in()),
         };
         if !matches!(result, CommandOutcome::Close(_))
             && self.enforce_focus_visibility(output, area)
@@ -2430,6 +2517,113 @@ mod tests {
         assert!(third.remove_window(key(3)));
         assert!(!third.is_floating(key(3)));
         assert_eq!(third.workspace_of(key(3)), None);
+    }
+
+    #[test]
+    fn toggle_split_toggles_focused_parent_split_and_rejects_non_tiled() {
+        let mut empty = Wm::new();
+        assert!(!empty.apply_command(WmCommand::ToggleSplit).changed());
+        let mut single = Wm::new();
+        single.map_window(key(1), 320, 240);
+        assert!(!single.apply_command(WmCommand::ToggleSplit).changed());
+
+        let mut wm = Wm::new();
+        wm.map_window(key(1), 320, 240);
+        wm.map_window(key(2), 320, 240);
+        assert_eq!(wm.focused(), Some(key(2)));
+        assert_eq!(
+            wm.tile_for(key(1), 320, 240),
+            Some(TileRect::new(0, 0, 160, 240))
+        );
+        assert_eq!(
+            wm.tile_for(key(2), 320, 240),
+            Some(TileRect::new(160, 0, 160, 240))
+        );
+        let version = wm.layout_version();
+        assert!(wm.apply_command(WmCommand::ToggleSplit).changed());
+        assert_eq!(wm.layout_version(), version + 1);
+        assert_eq!(
+            wm.tile_for(key(1), 320, 240),
+            Some(TileRect::new(0, 0, 320, 120))
+        );
+        assert_eq!(
+            wm.tile_for(key(2), 320, 240),
+            Some(TileRect::new(0, 120, 320, 120))
+        );
+        assert!(wm.apply_command(WmCommand::ToggleSplit).changed());
+        assert_eq!(
+            wm.tile_for(key(1), 320, 240),
+            Some(TileRect::new(0, 0, 160, 240))
+        );
+        assert_eq!(
+            wm.tile_for(key(2), 320, 240),
+            Some(TileRect::new(160, 0, 160, 240))
+        );
+
+        // Only the focused leaf's immediate parent split flips; ancestors and
+        // the other split stay intact. Layout equality sees the change.
+        let mut nested = Wm::new();
+        nested.map_window(key(1), 320, 240);
+        nested.map_window(key(2), 320, 240);
+        nested.map_window(key(3), 320, 240);
+        assert_eq!(nested.focused(), Some(key(3)));
+        let before_toggle = nested.clone();
+        assert!(nested.apply_command(WmCommand::ToggleSplit).changed());
+        assert!(!nested.layout_equal(&before_toggle));
+        assert_eq!(
+            nested.tile_for(key(1), 320, 240),
+            Some(TileRect::new(0, 0, 160, 240))
+        );
+        assert_eq!(
+            nested.tile_for(key(2), 320, 240),
+            Some(TileRect::new(160, 0, 80, 240))
+        );
+        assert_eq!(
+            nested.tile_for(key(3), 320, 240),
+            Some(TileRect::new(240, 0, 80, 240))
+        );
+        assert!(nested.apply_command(WmCommand::ToggleSplit).changed());
+        assert!(nested.layout_equal(&before_toggle));
+        assert_eq!(
+            nested.tile_for(key(2), 320, 240),
+            Some(TileRect::new(160, 0, 160, 120))
+        );
+        assert_eq!(
+            nested.tile_for(key(3), 320, 240),
+            Some(TileRect::new(160, 120, 160, 120))
+        );
+
+        // Focusing a direct child of the root split toggles the root split.
+        assert!(nested.focus_window(key(1)));
+        assert!(nested.apply_command(WmCommand::ToggleSplit).changed());
+        assert_eq!(
+            nested.tile_for(key(1), 320, 240),
+            Some(TileRect::new(0, 0, 320, 120))
+        );
+        assert_eq!(
+            nested.tile_for(key(2), 320, 240),
+            Some(TileRect::new(0, 120, 320, 60))
+        );
+        assert_eq!(
+            nested.tile_for(key(3), 320, 240),
+            Some(TileRect::new(0, 180, 320, 60))
+        );
+
+        // Fullscreen and floating focused windows have no tiled split parent.
+        let mut blocked = Wm::new();
+        blocked.map_window(key(1), 320, 240);
+        blocked.map_window(key(2), 320, 240);
+        assert!(blocked.toggle_fullscreen(Some(key(2))));
+        let fullscreen_state = blocked.clone();
+        assert!(!blocked.apply_command(WmCommand::ToggleSplit).changed());
+        assert!(blocked.layout_equal(&fullscreen_state));
+        assert!(blocked.toggle_fullscreen(Some(key(2))));
+        assert!(blocked.toggle_floating(Some(key(2))));
+        let floating_state = blocked.clone();
+        assert!(!blocked.apply_command(WmCommand::ToggleSplit).changed());
+        assert!(blocked.layout_equal(&floating_state));
+        assert!(blocked.toggle_floating(Some(key(2))));
+        assert!(blocked.apply_command(WmCommand::ToggleSplit).changed());
     }
 
     #[test]

@@ -549,7 +549,7 @@ tokens, the control plane and the future Hyprland IPC path. Commands are
 `FocusPrev`/`FocusNext`/`FocusDirection(Left|Right|Up|Down)`/`FocusWindow`,
 `SwapPrev`/`SwapNext`/`SwapDirection`,
 `SwitchWorkspace(0..10)`/`MoveToWorkspace { window, target, follow }`, `Close`,
-`ToggleFloat`, `ToggleFullscreen` (D90 atomic follow; D91 focus-visibility
+`ToggleFloat`, `ToggleFullscreen`, `ToggleSplit` (D90 atomic follow; D91 focus-visibility
 invariant rejects/skips obscured targets so keyboard input never reaches a
 completely covered window). Semantics are shared; permissions are not:
 physical/Lua shortcuts may resolve an implicit focused/current target at

@@ -12388,3 +12388,32 @@ no host devices, no Python). Artifacts are fresh under `lab/artifacts/`.
   deps 64/70/125; ready RSS 4,792/6,144 KiB (budget), baseline 4,816/6,144
   KiB (footprint); idle CPU 0 ns / 0 ctx. See `docs/decisions.md` D168 and
   `docs/contracts.md` §74.
+
+### D169 evidence — dwindle split-orientation toggle for Omarchy `SUPER+J`
+
+- **Fresh D169 validation (bounded lab, serial, `./lab/run` only):**
+  `doctor-1798521576` PASS; `shell-1798521263` fmt + clippy
+  `--lib --tests -D warnings` + focused wm/protocol tests; `shell-1798521318`
+  configured native vocabulary test 1/0;
+  `lua-adapter-court-1798521323` PASS (unmodified pinned Omarchy Lua config:
+  `records=141 native=45 aliases=58 globals=38 skipped=111`, `dispatch:30`,
+  real `SUPER+J` geometry 296x101 at y=12/127 then 141x216 restored, zero
+  adapter dispatches); `omarchy-court-1798521337` **7/0 PASS**;
+  `test-1798521418` **582 passed / 0 failed / 46 ignored**;
+  `budget-1798521498` PASS; `footprint-1798521560` `budget_verdict=yes`.
+- **Coverage.** `toggle_split_toggles_focused_parent_split_and_rejects_non_tiled`
+  proves exact two/three-window dwindle geometry, immediate-parent-only and
+  root-split toggling, `layout_equal`/layout version changes, and rejection of
+  lone, fullscreen and floating windows; bindings/protocol tests cover the
+  closed `toggle_split` token and shim wire mapping; configured and real
+  adapter courts dispatch `SUPER+J` directly in Rust with exact pinned-style
+  geometry and no adapter alias dispatch.
+- **Budget / footprint (fresh).** Authority production 42,193/42,500 SLOC in
+  48 files (`src/core/wm.rs` 1,701/3,121 raw); adapter Rust 3,937/4,030;
+  Lua shim 780/800; client presentation 3,271/3,300; deployment 52,551/52,900
+  SLOC; renderer 1,936/1,980; nested 1,214/1,225; authority unstripped
+  36,340,432/37,300,000 B; stripped 4,243,744/4,300,000 B; deployment stripped
+  5,376,064/5,430,000 B; adapter 2,075,184/617,144 and 1,848,240/515,176 B;
+  deps 64/70/125; ready RSS 4,952/6,144 KiB (budget), baseline 4,668/6,144
+  KiB (footprint); idle CPU 0 ns / 0 ctx. See `docs/decisions.md` D169 and
+  `docs/contracts.md` §75.

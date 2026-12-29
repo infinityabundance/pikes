@@ -158,8 +158,9 @@ pub fn validate_global_target(target: &str) -> Result<(), BindError> {
 /// Parse an authority-side action token into the closed shared command enum.
 /// Native tokens: `focus_prev`, `focus_next`, `focus_left|right|up|down`,
 /// `swap_prev`, `swap_next`, `swap_left|right|up|down`, `close`, `float`,
-/// `fullscreen`, `workspace:<0-based N>`, `move_workspace:<0-based N>`
-/// (no-follow) and `move_workspace_follow:<0-based N>` (follow).
+/// `fullscreen`, `toggle_split`, `workspace:<0-based N>`,
+/// `move_workspace:<0-based N>` (no-follow) and
+/// `move_workspace_follow:<0-based N>` (follow).
 pub fn parse_action_token(token: &str) -> Result<BindingAction, BindError> {
     let command = match token {
         "focus_prev" => WmCommand::FocusPrev,
@@ -189,6 +190,7 @@ pub fn parse_action_token(token: &str) -> Result<BindingAction, BindError> {
         "close" => WmCommand::Close(None),
         "float" => WmCommand::ToggleFloat(None),
         "fullscreen" => WmCommand::ToggleFullscreen(None),
+        "toggle_split" => WmCommand::ToggleSplit,
         other => {
             if let Some(raw) = other.strip_prefix("workspace:") {
                 let n = parse_workspace(raw)?;
@@ -588,6 +590,10 @@ mod tests {
         assert_eq!(
             parse_action_token("fullscreen"),
             Ok(BindingAction::Native(WmCommand::ToggleFullscreen(None)))
+        );
+        assert_eq!(
+            parse_action_token("toggle_split"),
+            Ok(BindingAction::Native(WmCommand::ToggleSplit))
         );
         assert_eq!(
             parse_action_token("workspace:9"),

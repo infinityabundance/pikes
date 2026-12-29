@@ -2276,3 +2276,28 @@ D56/D58/D59/D61/D62/D63/D64/D65/D66/D67/D68/D73/D82/D83/D84/D85/D86/D87/D88/D89/
   `ok=yes`. New tests: `agent_input_hierarchy_generation_tracks_input_region_changes`
   and the popup input-region extension in `capture_window`. See
   `docs/decisions.md` D168 and `docs/evidence.md` D168.
+
+### D169 measured addition (dwindle `togglesplit` / Omarchy `SUPER+J`)
+
+- **Scope:** `src/core/wm.rs` adds `WmCommand::ToggleSplit` and an immediate-
+  parent-only `DwindleNode::toggle_split_for` over the existing tree;
+  `src/core/bindings.rs` accepts `toggle_split`; external adapter
+  `protocol.rs`/`hl_shim.lua` map `hl.dsp.layout("togglesplit")` to the same
+  native command; tests/docs. No protocol version, crate, dependency, image,
+  manifest/lock or new state model change.
+- **Fresh measurements (`budget-1798521498` PASS, `footprint-1798521560`
+  `budget_verdict=yes`, `test-1798521418` 582/0/46,
+  `lua-adapter-court-1798521323` PASS, `omarchy-court-1798521337` 7/0 PASS):**
+  authority production **42,193 / 42,500 SLOC** in 48 files (+81;
+  `src/core/wm.rs` 1,701/3,121 raw; `src/session/mod.rs` raw 6,811/6,830
+  unchanged); adapter Rust 3,937/4,030; Lua shim 780/800; client presentation
+  3,271/3,300 unchanged; deployment **52,551 / 52,900 SLOC**; renderer
+  1,936/1,980; nested 1,214/1,225; authority unstripped 36,340,432 /
+  37,300,000 B; stripped **4,243,744 / 4,300,000 B**; deployment stripped
+  5,376,064 / 5,430,000 B; adapter 2,075,184/617,144 and 1,848,240/515,176 B;
+  deps 64/70/125; ready RSS 4,952/6,144 KiB (budget), baseline 4,668/6,144
+  KiB (footprint); idle CPU 0 ns / 0 ctx; all perf/interference gates
+  `ok=yes`. The real pinned Omarchy Lua adapter court records
+  `records=141 native=45 aliases=58 globals=38 skipped=111` and real
+  `SUPER+J` geometry transitions. See `docs/decisions.md` D169 and
+  `docs/evidence.md` D169.

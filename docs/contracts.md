@@ -2256,7 +2256,8 @@ full 100k campaign).
     with their order/focus/layout membership. All mutations flow through the
     single pure `WmCommand` reducer (`FocusPrev/Next/Direction/Window`,
     `SwapPrev/Next/Direction`, `SwitchWorkspace`, `MoveToWorkspace { window,
-    target, follow }`, `Close`, `ToggleFloat`, `ToggleFullscreen`) returning
+    target, follow }`, `Close`, `ToggleFloat`, `ToggleFullscreen`,
+    `ToggleSplit`) returning
     `Changed`/`Unchanged` or
     `Close(surface)`; control-plane explicit targets resolve to `Some(surface)`
     while physical/Lua shortcuts resolve the focused/current target at dispatch
@@ -2365,8 +2366,11 @@ full 100k campaign).
     Hyprland/Omarchy `movetoworkspace`); the Lua shim classifies
     `o.workspaces.move_window(slot)`/`hl.dsp.window.move({ follow = ... })` with
     default `follow=true` and explicit `follow=false` as no-follow
-    (`move_workspace_follow:<slot>` / `move_workspace:<slot>` wire tokens);
-    control-plane/CLI `move` defaults to `follow=false` and accepts explicit
+    `move_workspace_follow:<slot>` / `move_workspace:<slot>` wire tokens);
+    `SUPER + J` / `hl.dsp.layout("togglesplit")` maps to native
+    `toggle_split`, flipping only the focused tiled window's immediate parent
+    dwindle split and rejecting lone/floating/fullscreen focused windows
+    (D169/§75); control-plane/CLI `move` defaults to `follow=false` and accepts explicit
     JSON `follow` or `--follow`/`--no-follow`. There is no two-command
     composition: one reducer transition, one layout-generation advance and one
     atomic scene/configure transaction. `focus_direction` picks the nearest
@@ -5949,7 +5953,7 @@ no nested/physical session evidence.
     representable; letters/digits/basic punctuation/Return/Escape/Tab/BackSpace/
     Space/arrows). Actions are the closed enum `focus_prev`, `focus_next`,
     `focus_left|right|up|down`, `swap_prev`, `swap_next`,
-    `swap_left|right|up|down`, `close`, `float`, `fullscreen`,
+    `swap_left|right|up|down`, `close`, `float`, `fullscreen`, `toggle_split`,
     `workspace:0..9`, `move_workspace:0..9` (no-follow),
     `move_workspace_follow:0..9` (follow) or an opaque adapter alias token
     `[A-Za-z0-9_.-]{1,64}`; these wire tokens map onto the shared authority
@@ -10210,3 +10214,45 @@ accelerated paths.
   overflow is ignored, a stale precondition passes after routing changes, or
   content/snapshot/worker-recovery/desktop placement changes the generation or
   layout generation advances.
+
+## 75. Dwindle split-orientation toggle for Omarchy `SUPER+J` (D169)
+
+- **Consumer contract.** Pinned Omarchy `default/hypr/bindings/tiling.lua`
+  binds `SUPER + J` to `hl.dsp.layout("togglesplit")`. With two tiled windows
+  the reference dwindle layout flips the focused leaf's immediate parent split
+  from side-by-side to top/bottom (and back), preserving siblings, ancestors
+  and focus; a lone tiled window, floating window or focused fullscreen window
+  is unchanged.
+- **Authority reducer.** `WmCommand::ToggleSplit` mutates only the existing
+  dwindle tree's `split_top` bit at the focused leaf's immediate parent
+  (`DwindleNode::toggle_split_for`), advances layout intent and invalidates
+  the layout cache. No new state, tree, scene graph, crate or protocol version
+  is introduced. Control-plane apply actions remain the existing eight; this
+  command is exposed through physical/Lua native bindings.
+- **Adapter classification.** `hl_shim.lua` maps only
+  `hl.dsp.layout("togglesplit")` to native payload `toggle_split`; other
+  `hl.dsp.layout` strings remain explicitly unsupported. The authority
+  action-token parser accepts `toggle_split`, and the external adapter protocol
+  encodes/decodes `NativeAction::ToggleSplit` as the same wire token. The
+  Hyprland `hyprctl` shim's `hl.dsp.layout` dispatch path remains explicitly
+  unsupported.
+- **Tests/evidence (fresh):** `core::wm::tests::toggle_split_toggles_focused_parent_split_and_rejects_non_tiled`;
+  bindings token test; `compat_lua_adapter` shim/wire and configured authority
+  dispatch tests; `shell-1798521263` fmt/clippy/focused tests;
+  `shell-1798521318` configured native token test 1/0;
+  `lua-adapter-court-1798521323` PASS (unmodified pinned Omarchy Lua config:
+  `records=141 native=45 aliases=58 globals=38 skipped=111`, `dispatch:30`,
+  real foot `SUPER+J` geometry 296x101 at y=12/127 then 141x216 restored, zero
+  adapter dispatches); `omarchy-court-1798521337` 7/0 PASS;
+  `test-1798521418` **582 passed / 0 failed / 46 ignored**;
+  `budget-1798521498` PASS; `footprint-1798521560` `budget_verdict=yes`.
+- **Budget / footprint.** Authority 42,193/42,500 SLOC in 48 files
+  (`src/core/wm.rs` 1,701/3,121 raw); adapter Rust 3,937/4,030; Lua shim
+  780/800; client presentation 3,271/3,300; deployment 52,551/52,900 SLOC;
+  stripped authority 4,243,744/4,300,000 B; deployment stripped
+  5,376,064/5,430,000 B; deps 64/70/125; ready RSS 4,952/6,144 KiB (budget),
+  baseline 4,668/6,144 KiB (footprint); idle CPU 0 ns / 0 ctx.
+- **Reverse if:** toggling changes a lone/floating/fullscreen window or an
+  ancestor/other split/child order, fails pinned-style geometry, the unmodified
+  pinned Lua config omits the binding, or the binding is satisfied through an
+  adapter dispatch instead of the shared native reducer.

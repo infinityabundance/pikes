@@ -902,3 +902,35 @@ values must be `verified:<outcome>[:<mechanism>]` in the differential gate.
   devices; no host Hyprland/`/tmp` fallback, no Lua/shell/process spawn; no
   full Omarchy shell/desktop certification; remaining pinned script uses fail
   closed.
+
+### D168/D169 audit update — hierarchy interaction routing and Omarchy `SUPER+J`
+
+- **D168 source-backed contract:** reviewer refinement found that
+  `hierarchy_generation` (capture/input precondition) fingerprinted geometry
+  only, so a committed input-region change without geometry movement could let
+  a stale precondition resolve to a different surface inside the same
+  authorized hierarchy. `capture_hierarchy_layers` now reuses each visible
+  layer's existing `committed_input_region` and hashes presence/overflow/
+  ordered add-subtract rectangles into the same generation; content, snapshot,
+  worker recovery and desktop placement remain excluded and layout generation
+  is unchanged. Evidence: `test-1798520075` 581/0/46,
+  `capture-court-1798520225` PASS, `agent-input-court-1798520229` PASS.
+- **D169 source-backed contract:** pinned
+  `default/hypr/bindings/tiling.lua` binds `SUPER + J` to
+  `hl.dsp.layout("togglesplit")`. Pinned Hyprland 0.57.2
+  `CDwindleAlgorithm::toggleSplit` flips the focused node's immediate parent
+  `splitTop` and rejects a lone node or focused fullscreen window; floating
+  windows have no dwindle node. Pikes adds `WmCommand::ToggleSplit` over the
+  existing dwindle tree (immediate parent only), accepts `toggle_split` in the
+  closed binding vocabulary, and maps only
+  `hl.dsp.layout("togglesplit")` in the external Lua shim. Real unmodified
+  pinned Lua court `lua-adapter-court-1798521323` PASS reports
+  `records=141 native=45 aliases=58 globals=38 skipped=111` (`dispatch:30`) and
+  real `SUPER+J` pinned-style two-window geometry 296x101 at y=12/127 then
+  restored 141x216 with zero adapter dispatches; real unmodified shell court
+  `omarchy-court-1798521337` 7/0 PASS; default suite
+  `test-1798521418` 582/0/46; `budget-1798521498` PASS;
+  `footprint-1798521560` `budget_verdict=yes`. `hl.dsp.layout` through the
+  Hyprland `hyprctl` dispatch shim remains explicitly unsupported; remaining
+  observable bindings (`scratchpad`, minimize, groups, workspace layout cycle,
+  mouse resize/drag, window rules and multi-output) remain open.

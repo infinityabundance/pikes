@@ -130,6 +130,11 @@ fn native_move_follow_payloads_map_to_distinct_wire_tokens() {
         NativeAction::from_shim_payload("move_focused_to_workspace_follow:10"),
         None
     );
+    assert_eq!(
+        NativeAction::from_shim_payload("toggle_split"),
+        Some(NativeAction::ToggleSplit)
+    );
+    assert_eq!(NativeAction::ToggleSplit.wire_token(), "toggle_split");
 }
 
 #[test]
@@ -1134,10 +1139,11 @@ fn authority_dispatches_shared_native_command_vocabulary_tokens() {
             "rec 64 28 native fullscreen",
             "rec 64 16 native close",
             "rec 64 3 native workspace:9",
+            "rec 64 36 native toggle_split",
         ],
     );
     assert!(
-        ok.starts_with("ok install token=1 gen=1 records=5 native=5 aliases=0"),
+        ok.starts_with("ok install token=1 gen=1 records=6 native=6 aliases=0"),
         "install shared vocabulary: {ok}"
     );
 
@@ -1204,6 +1210,49 @@ fn authority_dispatches_shared_native_command_vocabulary_tokens() {
         },
         T,
         "configured float toggle back to tiled",
+    );
+
+    // Configured toggle_split flips the focused window's immediate parent
+    // split and back without changing focus or workspace order.
+    let (press, release) = shortcut(&sess, MOD_SUPER, 36);
+    assert!(press.contains("consumed") && release.contains("consumed"));
+    sess.wait_status(
+        |s| {
+            parse_wm_layout(s).is_ok_and(|l| {
+                l.len() == 2
+                    && l.iter().any(|e| {
+                        e.key() == b_key
+                            && e.x == 0
+                            && e.y == 0
+                            && e.tile_w == 320
+                            && e.tile_h == 120
+                    })
+                    && l.iter().any(|e| {
+                        e.key() == a_key
+                            && e.x == 0
+                            && e.y == 120
+                            && e.tile_w == 320
+                            && e.tile_h == 120
+                    })
+            })
+        },
+        T,
+        "configured toggle_split",
+    );
+    let (press, _) = shortcut(&sess, MOD_SUPER, 36);
+    assert!(press.contains("consumed"));
+    sess.wait_status(
+        |s| {
+            parse_wm_layout(s).is_ok_and(|l| {
+                l.len() == 2
+                    && l.iter()
+                        .any(|e| e.key() == a_key && e.tile_w == 160 && e.tile_h == 240)
+                    && l.iter()
+                        .any(|e| e.key() == b_key && e.tile_w == 160 && e.tile_h == 240)
+            })
+        },
+        T,
+        "configured toggle_split back",
     );
 
     // Lua native workspace slot 9 targets workspace 10; the configured table

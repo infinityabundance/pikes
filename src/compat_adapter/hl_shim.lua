@@ -309,6 +309,9 @@ local function classify_dispatch(dispatcher)
     end
     return "unsupported", "focus_args"
   end
+  if kind == "layout" and arg == "togglesplit" then
+    return "native", "toggle_split"
+  end
   if kind == "window.swap" and type(arg) == "table" then
     if directions[arg.direction] then
       return "native", "swap_" .. directions[arg.direction]
