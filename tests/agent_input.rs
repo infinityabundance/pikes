@@ -13,8 +13,8 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use common::capture::{
-    array_field, assert_capture_error, bool_field, capture_raw, capture_request_json, i64_field,
-    str_field, u64_field,
+    array_field, assert_capture_error, bool_field, capture_raw, capture_request_json,
+    capture_request_json_with_hierarchy, i64_field, str_field, u64_field,
 };
 use common::surface::{PositionerSpec, SurfaceClient};
 use common::{FixtureLayer, FixtureRegionRect, LayerFixtureClient, LockFixtureClient, SessionProc};
@@ -2020,6 +2020,253 @@ fn agent_input_popup_outside_parent_signed_target_and_hierarchy_generation() {
     bar.destroy_surface().expect("destroy bar");
     assert!(target.protocol_error().is_none());
     assert!(other.protocol_error().is_none());
+    sess.quit();
+}
+
+fn wait_stale_hierarchy_gen(sess: &SessionProc, window_id: u64, old_gen: u64) -> u64 {
+    let deadline = std::time::Instant::now() + T;
+    loop {
+        let reply = capture_raw(
+            &sess.runtime_dir,
+            &capture_request_json_with_hierarchy(window_id, None, Some(old_gen), None),
+        );
+        if reply.value.field("error").and_then(JsonValue::as_str)
+            == Some("stale_hierarchy_generation")
+        {
+            assert_eq!(
+                u64_field(&reply.value, "expected_hierarchy_generation"),
+                old_gen
+            );
+            return u64_field(&reply.value, "current_hierarchy_generation");
+        }
+        assert!(
+            bool_field(&reply.value, "ok"),
+            "unexpected capture reply: {}",
+            reply.raw
+        );
+        if std::time::Instant::now() >= deadline {
+            panic!("timeout waiting for hierarchy generation to advance from {old_gen}");
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn agent_input_hierarchy_generation_tracks_input_region_changes() {
+    let exe = canonical_exe();
+    let spec = format!("{},capture,input", exe.display());
+    let mut sess = SessionProc::launch_wm_with_controller_spec(1000, 3000, &spec);
+    sess.wait_epoch_running(1, T);
+    let mut target = SurfaceClient::connect(&sess.socket_path, true).expect("connect target");
+    create_toplevel_pattern(
+        &mut target,
+        1,
+        "pikes.agent.region",
+        Some((0, 0, 120, 90)),
+        31,
+        120,
+        90,
+    )
+    .expect("map target");
+    wait_quiet(&sess, "target mapped");
+    let target_id = window_id_for_app(&sess, "pikes.agent.region");
+    let (session, layout) = session_and_layout(&sess);
+
+    let (_, initial) = input_with_hierarchy(
+        &sess,
+        target_id,
+        &session,
+        Some(layout),
+        None,
+        InputAction::PointerClick {
+            x: 10,
+            y: 10,
+            button: BTN_LEFT,
+        },
+    );
+    assert_ok_dispatched(&initial, "pointer_click");
+    let initial_gen = u64_field(&initial, "hierarchy_generation");
+    assert!(initial_gen > 0);
+    assert_eq!(u64_field(&initial, "geometry_generation"), layout);
+    target
+        .wait_until(|s| s.pointer_buttons.len() >= 2, T, "initial click")
+        .expect("initial click delivery");
+
+    // Changing only the committed input region (state-only commit, unchanged
+    // geometry) advances hierarchy_generation and rejects the old precondition.
+    target
+        .set_input_region(1, &[FixtureRegionRect::add(20, 20, 60, 40)])
+        .expect("narrow region");
+    target.commit_empty(1).expect("state-only region commit");
+    let region_gen = wait_stale_hierarchy_gen(&sess, target_id, initial_gen);
+    assert_ne!(region_gen, initial_gen);
+    target.pump(Duration::from_millis(30)).expect("pump click");
+    let buttons_before_stale = target.pointer_buttons().len();
+    let (_, stale) = input_with_hierarchy(
+        &sess,
+        target_id,
+        &session,
+        Some(layout),
+        Some(initial_gen),
+        InputAction::PointerClick {
+            x: 30,
+            y: 30,
+            button: BTN_LEFT,
+        },
+    );
+    assert_error(&stale, "stale_hierarchy_generation");
+    assert_eq!(
+        u64_field(&stale, "expected_hierarchy_generation"),
+        initial_gen
+    );
+    assert_eq!(
+        u64_field(&stale, "current_hierarchy_generation"),
+        region_gen
+    );
+    target.pump(Duration::from_millis(30)).expect("pump stale");
+    assert_eq!(target.pointer_buttons().len(), buttons_before_stale);
+    let (_, current) = input_with_hierarchy(
+        &sess,
+        target_id,
+        &session,
+        Some(layout),
+        Some(region_gen),
+        InputAction::PointerClick {
+            x: 30,
+            y: 30,
+            button: BTN_LEFT,
+        },
+    );
+    assert_ok_dispatched(&current, "pointer_click");
+    assert_eq!(u64_field(&current, "hierarchy_generation"), region_gen);
+    assert_eq!(u64_field(&current, "geometry_generation"), layout);
+    target
+        .wait_until(
+            |s| s.pointer_buttons.len() >= buttons_before_stale + 2,
+            T,
+            "region click",
+        )
+        .expect("region click delivery");
+
+    // Content-only redraw with unchanged region keeps hierarchy_generation.
+    target
+        .commit_solid_callback(1, GREEN, 120, 90, 1)
+        .expect("content-only commit");
+    target.wait_callback(1, T).expect("content callback");
+    wait_quiet(&sess, "content-only presented");
+    let buttons_before_content = target.pointer_buttons().len();
+    let (_, content) = input_with_hierarchy(
+        &sess,
+        target_id,
+        &session,
+        Some(layout),
+        Some(region_gen),
+        InputAction::PointerClick {
+            x: 30,
+            y: 30,
+            button: BTN_LEFT,
+        },
+    );
+    assert_ok_dispatched(&content, "pointer_click");
+    assert_eq!(
+        u64_field(&content, "hierarchy_generation"),
+        region_gen,
+        "content-only commit keeps hierarchy generation"
+    );
+    target
+        .wait_until(
+            |s| s.pointer_buttons.len() >= buttons_before_content + 2,
+            T,
+            "content click",
+        )
+        .expect("content click delivery");
+
+    // Ordered add/subtract operations contribute to the fingerprint: adding a
+    // hole then restoring the same coverage changes generation, and swapping
+    // operation order changes it again despite identical geometry/bounds.
+    target
+        .set_input_region(
+            1,
+            &[
+                FixtureRegionRect::add(20, 20, 60, 40),
+                FixtureRegionRect::subtract(30, 30, 10, 10),
+            ],
+        )
+        .expect("add then subtract region");
+    target.commit_empty(1).expect("state-only hole commit");
+    let hole_gen = wait_stale_hierarchy_gen(&sess, target_id, region_gen);
+    assert_ne!(hole_gen, region_gen);
+    target
+        .set_input_region(
+            1,
+            &[
+                FixtureRegionRect::subtract(30, 30, 10, 10),
+                FixtureRegionRect::add(20, 20, 60, 40),
+            ],
+        )
+        .expect("subtract then add region");
+    target.commit_empty(1).expect("state-only reorder commit");
+    let reorder_gen = wait_stale_hierarchy_gen(&sess, target_id, hole_gen);
+    assert_ne!(reorder_gen, hole_gen);
+
+    // Clearing the region returns to the deterministic whole-surface state.
+    target.clear_input_region(1).expect("clear region");
+    target.commit_empty(1).expect("state-only clear commit");
+    let cleared_gen = wait_stale_hierarchy_gen(&sess, target_id, reorder_gen);
+    assert_eq!(
+        cleared_gen, initial_gen,
+        "clearing to the whole-surface default restores the original fingerprint"
+    );
+
+    // An explicit empty region is distinct from the whole-surface default and
+    // makes the same geometry click-through (no_target).
+    target
+        .set_input_region(1, &[])
+        .expect("explicit empty region");
+    target.commit_empty(1).expect("state-only empty commit");
+    let empty_gen = wait_stale_hierarchy_gen(&sess, target_id, cleared_gen);
+    assert_ne!(empty_gen, cleared_gen);
+    let (_, click_through) = input_with_hierarchy(
+        &sess,
+        target_id,
+        &session,
+        Some(layout),
+        Some(empty_gen),
+        InputAction::PointerClick {
+            x: 30,
+            y: 30,
+            button: BTN_LEFT,
+        },
+    );
+    assert_error(&click_through, "no_target");
+
+    // An overflowed region fails closed click-through and is fingerprinted
+    // distinctly from the explicit empty region.
+    let many: Vec<FixtureRegionRect> = (0..65)
+        .map(|i| FixtureRegionRect::add(i % 120, 0, 1, 1))
+        .collect();
+    target.set_input_region(1, &many).expect("overflow region");
+    target.commit_empty(1).expect("state-only overflow commit");
+    let overflow_gen = wait_stale_hierarchy_gen(&sess, target_id, empty_gen);
+    assert_ne!(overflow_gen, empty_gen);
+    let (_, overflowed) = input_with_hierarchy(
+        &sess,
+        target_id,
+        &session,
+        Some(layout),
+        Some(overflow_gen),
+        InputAction::PointerClick {
+            x: 30,
+            y: 30,
+            button: BTN_LEFT,
+        },
+    );
+    assert_error(&overflowed, "no_target");
+
+    // Input-region state does not advance the layout generation.
+    let (_, layout_after) = session_and_layout(&sess);
+    assert_eq!(layout_after, layout);
+    assert!(target.protocol_error().is_none());
     sess.quit();
 }
 

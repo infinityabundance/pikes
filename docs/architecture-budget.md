@@ -2253,3 +2253,26 @@ D56/D58/D59/D61/D62/D63/D64/D65/D66/D67/D68/D73/D82/D83/D84/D85/D86/D87/D88/D89/
   `test-1798519659` **580 passed / 0 failed / 46 ignored**;
   `session-fallback-court-1798519721` 13/0 PASS. See `docs/decisions.md`
   D166/D167 and `docs/evidence.md` D166/D167.
+
+### D168 measured addition (hierarchy generation includes input routing)
+
+- **Scope:** `src/session/surface.rs` hashes each visible hierarchy layer's
+  existing committed input-region representation into
+  `hierarchy_generation`; `src/core/control_presentation.rs` capability strings
+  updated net-shorter; tests/docs. No protocol version, dependency, image,
+  manifest/lock or new module change.
+- **Fresh measurements (`budget-1798520155` PASS, `footprint-1798520213`
+  `budget_verdict=yes`, `test-1798520075` 581/0/46):** authority production
+  **42,112 / 42,500 SLOC** in 48 files (+31; `src/session/surface.rs`
+  3,065/3,346 raw, `src/core/control_presentation.rs` 482/500,
+  `src/core/control.rs` 3,135/3,180 unchanged; `src/session/mod.rs` raw
+  6,811/6,830 unchanged); client presentation 3,271/3,300 unchanged;
+  deployment **52,468 / 52,900 SLOC**; renderer 1,936/1,980; nested
+  1,214/1,225; adapter Rust 3,935/4,030; authority unstripped 36,339,744 /
+  37,300,000 B; stripped **4,243,512 / 4,300,000 B**; deployment stripped
+  5,375,608 / 5,430,000 B; adapter 2,074,896/616,920 and 1,848,240/515,176 B;
+  deps 64/70/125; ready RSS 4,792/6,144 KiB (budget), baseline 4,816/6,144
+  KiB (footprint); idle CPU 0 ns / 0 ctx; all perf/interference gates
+  `ok=yes`. New tests: `agent_input_hierarchy_generation_tracks_input_region_changes`
+  and the popup input-region extension in `capture_window`. See
+  `docs/decisions.md` D168 and `docs/evidence.md` D168.

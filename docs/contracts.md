@@ -7170,11 +7170,14 @@ nested evidence.
   request time; fullscreen/move/resize advances geometry generation without
   changing content generation; content-only commits change
   `content_generation` while layout-only changes preserve it.
-  `hierarchy_generation` (D159/§68) is a deterministic nonzero FNV-1a64
-  fingerprint over signed bounds origin/size and ordered layer identities/geometry
-  (image-local x/y, tile dimensions, src offsets/clip, source dimensions); it
+  `hierarchy_generation` (D159/§68; D168/§74) is a deterministic nonzero
+  FNV-1a64 fingerprint over signed bounds origin/size, ordered layer
+  identities/geometry (image-local x/y, tile dimensions, src offsets/clip,
+  source dimensions) and each layer's committed input-region
+  presence/overflow/ordered rectangles; it
   changes on popup map/unmap/reposition, subsurface move/size, root
-  geometry/resize/layout geometry or surface replacement and stays stable across
+  geometry/resize/layout geometry, surface replacement or ordered input-region
+  presence/overflow/rectangle change and stays stable across
   content-only commits, snapshot/generation changes, worker recovery and
   whole-window desktop placement. Existing lock
   semantics dismiss attached popups on lock engagement, so post-unlock
@@ -7342,8 +7345,8 @@ nested evidence.
   `content_generation` (pre-dispatch target hierarchy content fingerprint using
   the shared capture helper), `geometry_generation` (authoritative
   `layout_generation` at acceptance), `hierarchy_generation` (pre-dispatch
-  window-relative hierarchy geometry fingerprint from the same
-  `capture_hierarchy_layers` result as capture). Errors use the canonical error envelope
+  window-relative hierarchy geometry and committed input-routing fingerprint
+  from the same `capture_hierarchy_layers` result as capture; D168/§74). Errors use the canonical error envelope
   with `op=input` and existing closed codes: `unauthorized`, `stale_session`,
   `locked`, `stale_layout_generation`, `stale_hierarchy_generation`,
   `unknown_window`, `invalid_target`,
@@ -9849,8 +9852,10 @@ accelerated paths.
 - **Scope / boundary.** Reviewer P0 correction to the explicit `capture`
   (§42) and target-bound `input` (§43) agent primitives: capture bounds now
   encompass the complete mapped authorized hierarchy instead of the parent
-  window geometry, capture/input expose a deterministic geometry-only
-  `hierarchy_generation` precondition/error, and input accepts signed
+  window geometry, capture/input expose a deterministic
+  `hierarchy_generation` precondition/error (geometry-only as of D159;
+  **superseded in part by §74/D168**, which also fingerprints committed input
+  routing), and input accepts signed
   window-relative coordinates validated against the same hierarchy bounds.
   `CONTROL_PROTOCOL_VERSION` moves 5 -> 6. No new crate, dependency,
   `Cargo.lock` package, UI protocol/global or lab image/manifest/lock change.
@@ -9889,7 +9894,8 @@ accelerated paths.
 - **Hierarchy generation.** Deterministic nonzero FNV-1a64 over signed bounds
   origin/size and ordered layer membership/geometry: surface connection+surface
   identity, image-local x/y, tile width/height, source `src_x`/`src_y`, source
-  dimensions and clip (with explicit NONE marker). It excludes content
+  dimensions and clip (with explicit NONE marker). D168/§74 extends each layer
+  with its committed input-region presence/overflow/ordered rectangles. It excludes content
   generations, snapshots, worker epoch/recovery and whole-window desktop
   placement; it changes on popup map/unmap/reposition, subsurface move/size,
   root content-geometry/resize/layout geometry changes or surface identity
@@ -10154,3 +10160,53 @@ accelerated paths.
   `unconnectable_session_is_uncertain_and_never_makes_another_session_look_unique`
   (real live candidate plus real unconnectable `ctl.sock` mode 000); both green
   in `test-1798519659`. See `docs/decisions.md` D167.
+
+## 74. Hierarchy generation includes committed input routing (D168)
+
+- **Invariant.** `hierarchy_generation` (capture/input precondition and
+  response field) covers interaction routing within the authorized window
+  hierarchy, not only geometry and surface identity. A committed input-region
+  change that transfers or disables hit-testing on a toplevel, popup or
+  subsurface without moving geometry advances `hierarchy_generation` and
+  invalidates an old `expected_hierarchy_generation` (`stale_hierarchy_generation`
+  with expected/current stamps, no dispatch or state change). Content-only
+  redraws, snapshots, worker recovery and whole-window desktop placement remain
+  excluded; input-region state never advances `layout_generation`.
+- **Implementation.** `capture_hierarchy_layers` collects the existing
+  bounded `committed_input_region` for each visible layer in order and
+  `capture_hierarchy_generation` appends per layer: presence (`0` = no region /
+  whole surface, `1` = explicit region), overflow flag, rectangle count, then
+  each ordered rectangle operation (`Add`/`Subtract`) and signed `x`/`y`/
+  `width`/`height`. The existing `SurfaceInputRegion` fail-closed overflow and
+  ordered add/subtract representation is reused unchanged. Protocol version
+  stays 7; capability `CONSTRAINTS`/`GENERATION_SEMANTICS` strings were updated
+  net-shorter (`hierarchy_generation_includes_input_routing`,
+  `popup_subsurface_root_geometry_or_input_region_change`,
+  `geometry_and_input_routing_fingerprint`).
+- **Deterministic tests.** `tests/agent_input.rs`
+  `agent_input_hierarchy_generation_tracks_input_region_changes` covers
+  state-only region changes with unchanged geometry, stale input rejection and
+  current delivery, content-only preservation, ordered add/subtract and
+  reorder fingerprints, deterministic clear round-trip, explicit-empty versus
+  whole-surface distinction, overflow fail-closed `no_target`, and unchanged
+  layout generation. `tests/capture_window.rs` popup capture test adds a
+  popup input-region-only commit with identical pixels/bounds, advanced
+  generation, stale capture rejection and current capture success.
+- **Validation (fresh bounded lab, serial):** `doctor-1798520022` PASS;
+  `shell-1798520040` 1/0; `shell-1798520047` 1/0; `shell-1798520051` clippy +
+  capabilities unit 1/0; `test-1798520075` **581 passed / 0 failed / 46
+  ignored**; `capture-court-1798520225` PASS; `agent-input-court-1798520229`
+  PASS; `budget-1798520155` PASS; `footprint-1798520213`
+  `budget_verdict=yes`.
+- **Budget / footprint.** Authority 42,112/42,500 SLOC in 48 files
+  (`src/session/surface.rs` 3,065/3,346 raw; `src/core/control_presentation.rs`
+  482/500; `src/core/control.rs` 3,135/3,180; `src/session/mod.rs` raw
+  6,811/6,830); client presentation 3,271/3,300; deployment 52,468/52,900
+  SLOC; stripped authority 4,243,512/4,300,000 B; deployment stripped
+  5,375,608/5,430,000 B; deps 64/70/125; ready RSS 4,792/6,144 KiB (budget),
+  baseline 4,816/6,144 KiB (footprint); idle CPU 0 ns / 0 ctx.
+- **Reverse if:** an input-region-only change leaves the generation unchanged,
+  an explicit empty region equals the whole-surface default, operation order or
+  overflow is ignored, a stale precondition passes after routing changes, or
+  content/snapshot/worker-recovery/desktop placement changes the generation or
+  layout generation advances.

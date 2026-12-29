@@ -20,7 +20,8 @@ use common::capture::{
 };
 use common::surface::{pattern_pixels, PositionerSpec, SurfaceClient};
 use common::{
-    expected_empty_output, FixtureLayer, LayerFixtureClient, LockFixtureClient, SessionProc,
+    expected_empty_output, FixtureLayer, FixtureRegionRect, LayerFixtureClient, LockFixtureClient,
+    SessionProc,
 };
 use pikes::core::control::{
     validate_response_envelope, ControlAction, ControlCommand, InputAction, InspectTarget,
@@ -1637,7 +1638,7 @@ fn capture_popup_outside_parent_signed_bounds_generation_lock_and_recovery() {
     assert_eq!(i64_field(&first.value, "origin_x"), -10);
     assert_eq!(i64_field(&first.value, "origin_y"), -5);
     assert_eq!(u64_field(&first.value, "layers"), 3);
-    let hierarchy_gen = u64_field(&first.value, "hierarchy_generation");
+    let mut hierarchy_gen = u64_field(&first.value, "hierarchy_generation");
     assert!(hierarchy_gen > 0);
     let content_gen = u64_field(&first.value, "content_generation");
     let layers = &first.image.as_ref().expect("image");
@@ -1686,6 +1687,42 @@ fn capture_popup_outside_parent_signed_bounds_generation_lock_and_recovery() {
     );
     assert_eq!(i64_field(&content_only.value, "origin_x"), -10);
     assert_eq!(i64_field(&content_only.value, "origin_y"), -5);
+
+    // A popup input-region change without geometry movement advances the
+    // hierarchy generation while pixels/bounds stay identical.
+    target
+        .set_input_region(2, &[FixtureRegionRect::add(4, 4, 10, 10)])
+        .expect("popup input region");
+    target
+        .commit_empty(2)
+        .expect("popup state-only region commit");
+    wait_quiet(&sess, "popup input region committed");
+    let expected_rgb = capture_oracle_rgb(160, 115, &expected_layers);
+    let region_only = capture_ok(&sess, window_id);
+    verify_capture_image(&region_only, 160, 115, &expected_rgb);
+    let region_hierarchy_gen = u64_field(&region_only.value, "hierarchy_generation");
+    assert_ne!(
+        region_hierarchy_gen, hierarchy_gen,
+        "popup input-region-only commit advances hierarchy generation"
+    );
+    assert_eq!(i64_field(&region_only.value, "origin_x"), -10);
+    assert_eq!(i64_field(&region_only.value, "origin_y"), -5);
+    let region_stale = capture_raw(
+        &sess.runtime_dir,
+        &capture_request_json_with_hierarchy(window_id, None, Some(hierarchy_gen), None),
+    );
+    assert_capture_error(&region_stale, "stale_hierarchy_generation");
+    assert_eq!(
+        u64_field(&region_stale.value, "current_hierarchy_generation"),
+        region_hierarchy_gen
+    );
+    let region_exact = capture_raw(
+        &sess.runtime_dir,
+        &capture_request_json_with_hierarchy(window_id, None, Some(region_hierarchy_gen), None),
+    );
+    assert!(bool_field(&region_exact.value, "ok"));
+    verify_capture_image(&region_exact, 160, 115, &expected_rgb);
+    hierarchy_gen = region_hierarchy_gen;
 
     // Popup reposition changes hierarchy geometry/generation and invalidates
     // an old expected_hierarchy_generation precondition.

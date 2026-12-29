@@ -608,9 +608,34 @@ fn capture_hash_i64(hash: &mut u64, value: i64) {
     capture_hash_u64(hash, value as u64);
 }
 
+fn capture_hash_input_region(hash: &mut u64, region: Option<&SurfaceInputRegion>) {
+    let Some(region) = region else {
+        capture_hash_u64(hash, 0);
+        return;
+    };
+    capture_hash_u64(hash, 1);
+    capture_hash_u64(hash, u64::from(region.is_overflow()));
+    capture_hash_u64(hash, region.rects().len() as u64);
+    for rect in region.rects() {
+        capture_hash_u64(
+            hash,
+            match rect.op {
+                InputRegionOp::Add => 0,
+                InputRegionOp::Subtract => 1,
+            },
+        );
+        capture_hash_i64(hash, i64::from(rect.x));
+        capture_hash_i64(hash, i64::from(rect.y));
+        capture_hash_i64(hash, i64::from(rect.width));
+        capture_hash_i64(hash, i64::from(rect.height));
+    }
+}
+
 /// Deterministic nonzero fingerprint over the mapped hierarchy's window-relative
-/// geometry: signed bounds origin/size plus ordered layer identities, image-local
-/// positions/sizes, source origins and clips. Excludes content/snapshot/generation
+/// geometry and input routing: signed bounds origin/size plus ordered layer
+/// identities, image-local positions/sizes, source origins and clips, followed
+/// by each layer surface's committed input-region presence/overflow/ordered
+/// rectangles (absent means whole surface). Excludes content/snapshot/generation
 /// state and whole-window desktop placement.
 fn capture_hierarchy_generation(
     origin_x: i32,
@@ -618,6 +643,7 @@ fn capture_hierarchy_generation(
     width: u32,
     height: u32,
     layers: &[Layer],
+    regions: &[Option<SurfaceInputRegion>],
 ) -> u64 {
     let mut hash = 0xcbf2_9ce4_8422_2325u64;
     capture_hash_i64(&mut hash, i64::from(origin_x));
@@ -625,7 +651,7 @@ fn capture_hierarchy_generation(
     capture_hash_u64(&mut hash, u64::from(width));
     capture_hash_u64(&mut hash, u64::from(height));
     capture_hash_u64(&mut hash, layers.len() as u64);
-    for layer in layers {
+    for (index, layer) in layers.iter().enumerate() {
         capture_hash_u64(&mut hash, layer.surface.connection.0);
         capture_hash_u64(&mut hash, layer.surface.surface);
         capture_hash_i64(&mut hash, i64::from(layer.x));
@@ -645,6 +671,7 @@ fn capture_hierarchy_generation(
             capture_hash_u64(&mut hash, u64::from(layer.clip.width));
             capture_hash_u64(&mut hash, u64::from(layer.clip.height));
         }
+        capture_hash_input_region(&mut hash, regions.get(index).and_then(Option::as_ref));
     }
     hash.max(1)
 }
@@ -1283,8 +1310,12 @@ impl SessionState {
             local.border = BorderStyle::default();
             out.push(local);
         }
+        let regions: Vec<Option<SurfaceInputRegion>> = out
+            .iter()
+            .map(|layer| self.committed_input_region(layer.surface))
+            .collect();
         let hierarchy_generation =
-            capture_hierarchy_generation(origin_x, origin_y, width, height, &out);
+            capture_hierarchy_generation(origin_x, origin_y, width, height, &out, &regions);
         Some(CaptureHierarchy {
             layers: out,
             origin_x,

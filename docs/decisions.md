@@ -12039,3 +12039,64 @@ integration or model is implemented.
 - **Reverse if:** a timeout, `EINTR`, `EACCES`/other connect failure or poll
   error is treated as absent, discovery selects a candidate while another is
   uncertain, or explicit/env precedence changes.
+
+## D168 — Hierarchy generation includes committed input routing
+
+- **Problem.** Reviewer refinement: `hierarchy_generation` was a deterministic
+  fingerprint of surface identities, order and geometry only. A popup,
+  subsurface or toplevel could change its committed `wl_surface` input region
+  without changing geometry, so an old `expected_hierarchy_generation`
+  precondition could pass while hit-testing resolved to a different surface
+  within the same authorized window hierarchy (correct window, wrong surface).
+- **Fix.** `capture_hierarchy_layers` now collects the existing
+  `committed_input_region` for every visible mapped hierarchy layer in the same
+  layer order and passes it to `capture_hierarchy_generation` (no second scene
+  graph, no new state or subsystem). The fingerprint appends, per layer: region
+  presence (`0` absent/whole surface, `1` explicit), overflow flag, rectangle
+  count, then each ordered rectangle's operation (`Add`/`Subtract`) and
+  `x`/`y`/`width`/`height`. Absent versus explicit-empty regions remain
+  distinct, overflow remains fail-closed distinct, and add/subtract order is
+  preserved. Content generations, snapshots, worker recovery and whole-window
+  desktop placement remain excluded; input-region state does not advance
+  `layout_generation`. Capability strings changed net-shorter
+  (`hierarchy_generation_includes_input_routing`,
+  `popup_subsurface_root_geometry_or_input_region_change`,
+  `geometry_and_input_routing_fingerprint`); protocol version remains 7.
+- **Deterministic tests.** Default `tests/agent_input.rs` adds
+  `agent_input_hierarchy_generation_tracks_input_region_changes`: on a real
+  tiled SHM client, a state-only input-region commit with unchanged geometry
+  advances `hierarchy_generation` while `geometry_generation ==
+  layout_generation` and layout generation stay fixed; the old input
+  precondition returns `stale_hierarchy_generation` with expected/current and
+  dispatches no click; the current generation delivers; a content-only redraw
+  with the same region preserves it; ordered add-hole versus subtract/add
+  regions change it; clearing to the default restores the original
+  deterministic fingerprint; explicit-empty and overflow regions are distinct
+  fail-closed click-through (`no_target`). Default
+  `tests/capture_window.rs::capture_popup_outside_parent_signed_bounds_generation_lock_and_recovery`
+  now also commits a popup input-region-only change without geometry movement
+  and verifies identical pixels/bounds, advanced `hierarchy_generation`, stale
+  capture rejection with expected/current stamps and current-generation
+  capture success.
+- **Validation (fresh bounded serial `./lab/run` only):**
+  `doctor-1798520022` PASS; `shell-1798520040` new agent-input test 1/0;
+  `shell-1798520047` popup capture test 1/0; `shell-1798520051` clippy
+  `--lib --tests -D warnings` + `capabilities_are_bounded_canonical_and_closed`
+  1/0; `test-1798520075` **581 passed / 0 failed / 46 ignored**;
+  `capture-court-1798520225` PASS; `agent-input-court-1798520229` PASS;
+  `budget-1798520155` **PASS**; `footprint-1798520213` `budget_verdict=yes`.
+- **Budget / footprint.** Authority production **42,112 / 42,500 SLOC** in 48
+  files (+31; `src/session/surface.rs` 3,065/3,346 raw,
+  `src/core/control_presentation.rs` 482/500 with no ceiling revision,
+  `src/core/control.rs` 3,135/3,180 unchanged; `src/session/mod.rs` raw
+  6,811/6,830 unchanged); client presentation 3,271/3,300 unchanged;
+  deployment 52,468/52,900 SLOC; authority unstripped 36,339,744/37,300,000 B;
+  stripped 4,243,512/4,300,000 B; deployment stripped 5,375,608/5,430,000 B;
+  deps 64/70/125; ready RSS 4,792/6,144 KiB (budget), baseline 4,816/6,144 KiB
+  (footprint); idle CPU 0 ns / 0 ctx.
+- **Reverse if:** an input-region-only commit leaves `hierarchy_generation`
+  unchanged, explicit-empty collapses to whole surface, ordered add/subtract
+  distinctions are ignored, stale preconditions pass after routing changes,
+  content/snapshot/worker-recovery/desktop placement advances it,
+  `layout_generation` advances from input-region state, or any cited artifact
+  or budget gate fails.

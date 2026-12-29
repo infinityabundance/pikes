@@ -12360,3 +12360,31 @@ no host devices, no Python). Artifacts are fresh under `lab/artifacts/`.
   1,848,240/515,176 B; deps 64/70/125; ready RSS 4,824/6,144 KiB (budget),
   baseline 4,820/6,144 KiB (footprint); idle CPU 0 ns / ctx 0. See
   `docs/decisions.md` D166/D167 and `docs/contracts.md` §72/§73.
+
+### D168 evidence — hierarchy generation includes committed input routing
+
+- **Fresh D168 validation (bounded lab, serial, `./lab/run` only):**
+  `doctor-1798520022` PASS; `shell-1798520040` new
+  `agent_input_hierarchy_generation_tracks_input_region_changes` 1/0;
+  `shell-1798520047` extended popup capture test 1/0; `shell-1798520051`
+  clippy `--lib --tests -D warnings` and capabilities bound unit 1/0;
+  `test-1798520075` **581 passed / 0 failed / 46 ignored**;
+  `capture-court-1798520225` PASS; `agent-input-court-1798520229` PASS;
+  `budget-1798520155` PASS; `footprint-1798520213` `budget_verdict=yes`.
+- **Coverage.** State-only input-region commits with unchanged geometry
+  advance `hierarchy_generation` for both toplevel input and popup capture,
+  reject the old precondition with expected/current stamps and no dispatch,
+  accept the current generation, preserve the fingerprint across content-only
+  commits and worker recovery, distinguish absent/whole-surface, explicit
+  empty, ordered add/subtract operations and overflow, restore the original
+  fingerprint on clear, and leave `layout_generation` unchanged.
+- **Budget / footprint (fresh).** Authority production 42,112/42,500 SLOC in
+  48 files (`src/session/surface.rs` 3,065; `src/core/control_presentation.rs`
+  482/500); client presentation 3,271/3,300; `src/session/mod.rs` raw
+  6,811/6,830; deployment 52,468/52,900 SLOC; renderer 1,936/1,980; nested
+  1,214/1,225; adapter Rust 3,935/4,030; authority unstripped
+  36,339,744/37,300,000 B; stripped 4,243,512/4,300,000 B; deployment stripped
+  5,375,608/5,430,000 B; adapter 2,074,896/616,920 and 1,848,240/515,176 B;
+  deps 64/70/125; ready RSS 4,792/6,144 KiB (budget), baseline 4,816/6,144
+  KiB (footprint); idle CPU 0 ns / 0 ctx. See `docs/decisions.md` D168 and
+  `docs/contracts.md` §74.

@@ -77,7 +77,7 @@ pub const CONSTRAINTS: &[&str] = &[
     "no_pixels_clipboard_keys_credentials_environment_or_paths_in_status_journal_or_control_metadata",
     "capture_is_worker_materialized_fd_delivery_only_no_authority_pixel_logging_or_continuous_service",
     "capture_bounds_cover_signed_mapped_hierarchy_including_popups",
-    "capture_hierarchy_generation_is_geometry_only",
+    "hierarchy_generation_includes_input_routing",
     "input_requires_explicit_trusted_controller_input_capability_same_uid_unlocked_and_expected_session_id",
     "input_signed_window_relative_target_bound_atomic",
     "input_does_not_imply_content_commit_application_success_or_presentation",
@@ -161,10 +161,13 @@ pub const GENERATION_SEMANTICS: &[(&str, &str)] = &[
         "presentation_outcomes",
         "presented_or_presentation_superseded",
     ),
-    ("hierarchy_generation", "window_relative_geometry_fingerprint"),
+    (
+        "hierarchy_generation",
+        "geometry_and_input_routing_fingerprint",
+    ),
     (
         "hierarchy_generation_advances_on",
-        "popup_subsurface_root_geometry_or_surface_identity_change",
+        "popup_subsurface_root_geometry_or_input_region_change",
     ),
     (
         "hierarchy_generation_excluded",
