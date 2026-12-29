@@ -10861,3 +10861,73 @@ accelerated paths.
   leaks key events to ordinary or lock clients, non-locked bindings fire while
   locked, repeat continues after release/lock/generation reset, unlocked
   behavior changes, or pinned counts/budgets drift without evidence.
+
+## 85. Pointer-wheel workspace bindings (`SUPER+mouse_down/up`, D181)
+
+- **Closed tokens and reserved pseudo-keycodes.** The external adapter
+  accepts case-insensitive `mouse_down`/`mouse_up` chord key tokens (bare or
+  with known modifiers). They map to two reserved pseudo-keycodes above Linux
+  input `KEY_MAX` (0x2ff) inside the validated 10-bit range:
+  `KEYCODE_MOUSE_DOWN=0x3fd` (1021) and `KEYCODE_MOUSE_UP=0x3fe` (1022), shared
+  numerically by `compat_adapter/protocol.rs` and `core/bindings.rs`.
+  `code:N` syntax mapping into this reserved range is rejected (only the
+  closed tokens produce them). The authority's `BindingTable::match_record`
+  rejects pseudo-keycodes so physical `/input key` events cannot trigger
+  them; `match_axis_record` accepts only pseudo-keycodes. Pseudo-keycodes are
+  allowed bare and reject `locked`/`repeating` options (`invalid_options`).
+  No Lua shim, protocol version, diagnose field, crate or dependency change.
+- **Authority axis dispatch.** On a non-target-bound vertical pointer axis
+  (`value > 0` -> `mouse_down`, `value < 0` -> `mouse_up`), when `--wm` is
+  enabled, the adapter table is installed and the session is unlocked,
+  `SessionState` canonicalizes the depressed modifier mask and matches the
+  configured pseudo-key record. A match consumes the axis (`Consumed`, no
+  `wl_pointer.axis` to the focused client) and dispatches the existing
+  native/alias/global action; the pinned config's `workspace_rel:1`/`-1`
+  reuses D171. Unmatched axis, horizontal axis, wrong modifiers/button,
+  absent bindings/table or non-WM mode falls through to existing pointer
+  delivery unchanged. While locked the axis reaches only the lock client
+  (no workspace change, no ordinary-client axis, no adapter dispatch).
+  Target-bound authorized agent axes remain targeted and are not
+  intercepted. Configured bindings are retained across worker recovery;
+  generation replacement re-resolves them atomically.
+- **Pinned install and tests.** Unmodified pinned Omarchy config installs
+  `records=190 native=51 aliases=88 globals=51 skipped=62` with
+  `keys_unsupported:8` (8 `switch:*` lid binds remain) and no
+  `option_unsupported`. `tests/compat_lua_adapter.rs` covers bare/`SUPER+`
+  parse, native encode and rejection of bad variants/`code:1029`/
+  `code:1030`; `src/core/bindings.rs` covers axis-only matching and option
+  rejection; `tests/input_source.rs` covers alias dispatch, workspace
+  forward/back, physical pseudo-key pass-through, wrong-modifier/horizontal/
+  wrong-button pass-through, lock-client-only routing, worker recovery and
+  generation replacement. `tests/lua_adapter_court.rs`,
+  `tests/omarchy_court.rs` and `tests/usability_court.rs` assert the
+  190/51/88/51 skipped=62 counts.
+- **Evidence (fresh):** `doctor-1798541238` PASS; `fmt-1798541872` PASS;
+  `clippy-1798541875` PASS; `shell-1798541552` input_source 11/0 +
+  bindings unit 10/0 PASS; `shell-1798541898` compat_lua_adapter 25/0 PASS;
+  `shell-1798541711` authority_boundary 15/0 PASS;
+  `lua-adapter-court-1798541563` PASS; `usability-court-1798541579`/
+  `-1798541585` PASS 1/1 each; `lock-court-1798541592` PASS 4/0;
+  `wm-court-1798541594` PASS 2/0; `omarchy-court-1798541596` PASS 7/0;
+  `test-1798541786` 602/0/47; `budget-1798541718` PASS;
+  `footprint-1798541779` `budget_verdict=yes`.
+- **Budget / footprint (fresh).** Authority production **42,874/43,100 SLOC**
+  in 49 files (`src/session/mod.rs` raw 6,822/6,830); adapter Rust
+  **4,068/4,090**; Lua shim 794/800; client presentation 3,271/3,300;
+  renderer 1,936/1,980; nested presenter 1,266/1,300; deployment
+  **53,415/53,800 SLOC**; authority unstripped 36,570,168/37,300,000 B;
+  stripped 4,281,216/4,300,000 B; deployment stripped 5,418,488/5,430,000 B;
+  adapter 2,096,352/2,500,000 B and 622,096/1,048,576 B; Hyprland adapter
+  1,848,240/1,925,000 B and 515,176/536,000 B; deps 64/70/125; ready RSS
+  5,524/6,144 KiB (budget), baseline 5,648/6,144 KiB (footprint); idle CPU
+  0 ns / 0 ctx.
+- **Non-claims / SKIPs.** Actual audio/brightness/media/screenshot effects are
+  not verified; the 8 `switch:*` lid binds remain unsupported; other mouse
+  buttons, horizontal wheel binds, mouse options/gestures, multi-monitor,
+  physical GPU/seat/login and live real-shell wheel injection remain
+  unverified.
+- **Reverse if:** a physical key triggers a wheel binding, a matched axis
+  leaks to the client, a locked axis leaks to ordinary clients or changes
+  workspace, unmatched/horizontal/wrong-modifier/wrong-button axes stop
+  passing through, or worker recovery/generation replacement loses wheel
+  bindings.

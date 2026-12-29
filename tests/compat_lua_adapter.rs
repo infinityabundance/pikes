@@ -39,8 +39,8 @@ use protocol::HELLO_LINE;
 use protocol::{
     encode_install, parse_chord, parse_hello_response, parse_install_error, parse_install_response,
     parse_shim_output, translate, AckOutcome, AliasBook, DispatchLookup, NativeAction, RawBind,
-    ShimReport, WireAction, MAX_BINDINGS, MAX_SHIM_OUTPUT_BYTES, MOD_CONTROL, MOD_SHIFT,
-    OPTION_LOCKED, OPTION_REPEATING,
+    ShimReport, WireAction, KEYCODE_MOUSE_DOWN, KEYCODE_MOUSE_UP, MAX_BINDINGS,
+    MAX_SHIM_OUTPUT_BYTES, MOD_CONTROL, MOD_SHIFT, OPTION_LOCKED, OPTION_REPEATING,
 };
 #[cfg(feature = "lab-hooks")]
 use rustix::process::Signal;
@@ -128,6 +128,54 @@ fn chord_parser_matches_supported_keymap_names_and_code_syntax() {
     assert_eq!(
         parse_chord("SUPER + A +"),
         Err("chord needs a modifier and a key".to_string())
+    );
+}
+
+#[test]
+fn wheel_chords_parse_encode_and_reject_reserved_variants() {
+    assert_eq!(KEYCODE_MOUSE_DOWN, 0x3fd);
+    assert_eq!(KEYCODE_MOUSE_UP, 0x3fe);
+    assert_eq!(
+        parse_chord("SUPER + mouse_down"),
+        Ok((MOD_SUPER, KEYCODE_MOUSE_DOWN))
+    );
+    assert_eq!(
+        parse_chord("SUPER + MOUSE_UP"),
+        Ok((MOD_SUPER, KEYCODE_MOUSE_UP))
+    );
+    assert_eq!(parse_chord("mouse_down"), Ok((0, KEYCODE_MOUSE_DOWN)));
+    assert_eq!(parse_chord("MOUSE_UP"), Ok((0, KEYCODE_MOUSE_UP)));
+    assert_eq!(
+        parse_chord("super+shift+mouse_up"),
+        Ok((MOD_SUPER | 1, KEYCODE_MOUSE_UP))
+    );
+    for (chord, expected) in [
+        ("SUPER + MOUSE_LEFT", "unsupported key"),
+        ("SUPER + mouse_side", "unsupported key"),
+        ("MOUSE_DOWN + A", "unsupported modifier"),
+        ("SUPER + MOUSE_DOWN + MOUSE_UP", "unsupported modifier"),
+        ("SUPER + code:1029", "unsupported key"),
+        ("SUPER + code:1030", "unsupported key"),
+    ] {
+        assert_eq!(
+            parse_chord(chord),
+            Err(expected.to_string()),
+            "chord {chord:?}"
+        );
+    }
+    let text = shim_text(&[
+        "bind\tSUPER + mouse_down\tScroll forward\tnative\tworkspace_rel:1\tdescription",
+        "bind\tSUPER + mouse_up\tScroll backward\tnative\tworkspace_rel:-1\tdescription",
+        "bind\tmouse_down\tWheel alias\texec\tcmd\tdescription",
+    ]);
+    let report = parse_shim_output(&text).expect("parse wheel shim");
+    let translation = translate(&report, "t1").expect("translate wheel");
+    assert_eq!(translation.bindings.len(), 3);
+    assert_eq!(translation.native_count, 2);
+    assert_eq!(translation.alias_count, 1);
+    assert_eq!(
+        encode_install(9, &translation),
+        "install 9 3\nrec 64 1021 native workspace_rel:1\nrec 64 1022 native workspace_rel:-1\nrec 0 1021 alias t1-2\nend 9\n"
     );
 }
 

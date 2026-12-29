@@ -12903,3 +12903,83 @@ integration or model is implemented.
   dispatch leaks key events to ordinary or lock clients, non-locked bindings
   fire while locked, repeating fails to stop on release/lock/generation reset,
   unlocked behavior changes, or pinned counts/budgets drift without evidence.
+
+## D181 — Pointer-wheel bindings for Omarchy workspace scrolling
+
+- **Findings.** The pinned unmodified Omarchy config binds
+  `SUPER + mouse_down`/`SUPER + mouse_up` to `workspace_rel:1`/`-1`
+  (`default/hypr/bindings/tiling.lua:82-83`). The Lua shim already
+  classified both as native workspace-relative dispatches; only
+  `parse_chord`/`parse_key_token` rejected the mouse tokens, leaving 2 of
+  the 10 `keys_unsupported` binds (the other 8 are `switch:*` lid binds).
+- **Implementation.** `src/compat_adapter/protocol.rs` adds closed
+  case-insensitive `mouse_down`/`mouse_up` tokens mapped to two reserved
+  pseudo-keycodes above Linux input `KEY_MAX` (0x2ff) inside the validated
+  10-bit range: `KEYCODE_MOUSE_DOWN=0x3fd` (1021) and
+  `KEYCODE_MOUSE_UP=0x3fe` (1022). Bare and modified chords are accepted;
+  `code:N` syntax mapping into the reserved pseudo range is rejected so only
+  the closed tokens produce them. `src/core/bindings.rs` defines the same
+  reserved constants, allows them as bare non-typing keys, rejects option
+  bits on them (`invalid_options`), and separates matching:
+  `match_record` excludes pseudo-keycodes so physical `/input key` lines
+  cannot trigger wheel bindings, while `match_axis_record` accepts only
+  pseudo-keycodes. `src/session/wayland.rs` intercepts non-target-bound
+  vertical pointer axis (`value > 0` -> `mouse_down`, `value < 0` ->
+  `mouse_up`); `src/session/adapter_ipc.rs` matches the configured table
+  with canonical depressed modifiers and dispatches the existing native,
+  alias or global action, returning `Consumed` with no client axis event.
+  Unmatched axis, horizontal axis, wrong modifiers/button, no configured
+  table, no WM mode and locked sessions fall through unchanged; while
+  locked the axis reaches only the lock client. Target-bound authorized
+  agent axes remain targeted and are not intercepted. No Lua shim change
+  (794/800), protocol version, diagnose field, crate or dependency change.
+- **Tests/courts.** `tests/compat_lua_adapter.rs` adds wheel chord
+  parse/encode and bad-variant (`MOUSE_LEFT`, `mouse_side`, modifier-position
+  mouse token, reserved `code:1029`/`code:1030`) rejection tests.
+  `src/core/bindings.rs` adds a unit test for pseudo-key axis-only matching
+  and option rejection. `tests/input_source.rs` adds a real input-source
+  authority test proving bare wheel alias dispatch, `SUPER+` vertical
+  down/up workspace switching with no client axis, physical key 1021
+  pass-through, wrong-modifier/horizontal/wrong-button pass-through, locked
+  lock-client-only axis routing with unchanged workspace/ordinary client,
+  worker-recovery retention and generation-2 replacement pass-through.
+  Pinned install counts updated in `tests/lua_adapter_court.rs`,
+  `tests/omarchy_court.rs` and `tests/usability_court.rs` to
+  `records=190 native=51 aliases=88 globals=51 skipped=62` with
+  `keys_unsupported:8`.
+- **Validation (fresh bounded lab, `./lab/run` only):** `doctor-1798541238`
+  PASS (uid 1000, 4 GiB/0 swap/2 CPU/256 PID); `fmt-1798541872` PASS;
+  `clippy-1798541875` PASS; focused `shell-1798541552` input_source 11/0 and
+  bindings unit 10/0 PASS, `shell-1798541898` compat_lua_adapter 25/0 PASS,
+  `shell-1798541711` authority_boundary 15/0 PASS;
+  `lua-adapter-court-1798541563` PASS (`190/51/88/51 skipped=62`,
+  `keys_unsupported:8`); `usability-court-1798541579` and `-1798541585`
+  PASS 1/1 each (deterministic); `lock-court-1798541592` PASS 4/0;
+  `wm-court-1798541594` PASS 2/0; `omarchy-court-1798541596` PASS 7/0;
+  `test-1798541786` **602 passed / 0 failed / 47 ignored** (79 s, peak
+  2,490,273,792 B, swap.max=0, oom_kill=0); `budget-1798541718` PASS
+  (`budget_verdict=PASS`, 54 s, peak 1,085,943,808 B, swap.max=0,
+  oom_kill=0); `footprint-1798541779` `budget_verdict=yes`.
+- **Budget / footprint.** Authority production **42,874 / 43,100 SLOC** in 49
+  files (`src/session/mod.rs` raw 6,822/6,830 unchanged); adapter Rust
+  **4,068 / 4,090**; Lua shim 794/800; client presentation 3,271/3,300;
+  renderer 1,936/1,980; nested presenter 1,266/1,300; deployment
+  **53,415 / 53,800 SLOC**; authority unstripped 36,570,168/37,300,000 B;
+  stripped 4,281,216/4,300,000 B (18,784 B headroom); deployment stripped
+  5,418,488/5,430,000 B (11,512 B headroom); adapter
+  2,096,352/2,500,000 B and 622,096/1,048,576 B; Hyprland adapter
+  1,848,240/1,925,000 B and 515,176/536,000 B; deps 64/70/125; ready RSS
+  5,524/6,144 KiB (budget), baseline 5,648/6,144 KiB (footprint); idle CPU
+  0 ns / 0 ctx. No ceiling revision.
+- **Non-claims / SKIPs.** Actual audio/brightness/media/screenshot system
+  effects remain SKIP; the 8 `switch:*` lid binds remain `keys_unsupported`
+  (no switch input source); other mouse buttons, horizontal wheel binds,
+  mouse/device/release/long_press/drag/click/non_consuming options, gestures,
+  multi-monitor, physical GPU/seat/login and live real-shell mouse wheel
+  injection remain unverified. Horizontal axis, wrong modifiers/button and
+  unbound axes pass through to the focused client.
+- **Reverse if:** a physical key triggers a wheel binding, an unmatched or
+  locked axis no longer reaches the focused/lock client, a matched axis
+  leaks to the client or changes workspace while locked, worker recovery or
+  generation replacement loses wheel bindings, or pinned counts/budgets
+  drift without evidence.

@@ -12875,3 +12875,57 @@ no host devices, no Python). Artifacts are fresh under `lab/artifacts/`.
   mouse/device/release/long_press/drag/click/non_consuming options remain
   unsupported; multi-monitor, physical GPU/seat/login and live real-shell
   global-shortcut triggering remain unverified.
+
+### D181 evidence — pointer-wheel workspace bindings (`SUPER+mouse_down/up`)
+
+- **Fresh D181 validation (bounded lab, `./lab/run` only):**
+  `doctor-1798541238` PASS (uid 1000; memory.max=4 GiB, memory.swap.max=0,
+  cpu.max=200000 100000, pids.max=256, no host display/devices/network);
+  `fmt-1798541872` PASS; `clippy-1798541875` PASS; focused
+  `shell-1798541552` input_source 11/0 and `core::bindings` unit 10/0 PASS,
+  `shell-1798541898` compat_lua_adapter 25/0 PASS, `shell-1798541711`
+  authority_boundary 15/0 PASS; `lua-adapter-court-1798541563` PASS
+  (`records=190 native=51 aliases=88 globals=51 skipped=62`,
+  `keys_unsupported:8`, explicit skipped
+  `callback_expression:8,callback_lua:7,dispatch:30,focus_monitor:2,keys_unsupported:8,window_move:5,window_move_workspace:2`);
+  `usability-court-1798541579` and `-1798541585` PASS 1/1 each
+  (deterministic; matrix `records=190 native=51 aliases=88 globals=51
+  skipped=62 rejected=0`); `lock-court-1798541592` PASS 4/0;
+  `wm-court-1798541594` PASS 2/0; `omarchy-court-1798541596` PASS 7/0;
+  `test-1798541786` **602 passed / 0 failed / 47 ignored** (79 s, peak
+  2,490,273,792 B, swap.max=0, oom_kill=0); `budget-1798541718` **PASS**
+  (`budget_verdict=PASS`, 54 s, peak 1,085,943,808 B, swap.max=0,
+  oom_kill=0, perf/interference gates PASS); `footprint-1798541779`
+  `budget_verdict=yes`.
+- **Behavior evidence.** `tests/input_source.rs` proves with the real
+  `input.sock` broker and configured adapter records: bare wheel down
+  dispatches alias `wheel-forward` without workspace change or client axis;
+  `SUPER`+vertical positive/negative switches workspace 1→2→1 with zero
+  client axis events; a physical `/input key 1021` remains a keyboard key
+  and never dispatches the wheel binding; ALT+vertical, SUPER+horizontal and
+  SUPER+left-button pass through unchanged; locked session routes the axis
+  only to the lock client with workspace/ordinary client unchanged; worker
+  SIGKILL recovery retains generation 1/records 3 and wheel routing; a
+  generation-2 table without wheel records lets `SUPER+vertical` pass
+  through to the focused client. `tests/compat_lua_adapter.rs` proves
+  `mouse_down`/`mouse_up` bare and `SUPER+` parse to reserved pseudo-keycodes
+  0x3fd/0x3fe, encode native workspace tokens, and reject bad variants and
+  `code:1029`/`code:1030`; `src/core/bindings.rs` proves axis-only matching
+  and option rejection; `tests/common/mod.rs` adds test-fixture pointer-axis
+  observation only.
+- **Remaining unverified / SKIP.** Actual audio/brightness/media/screenshot
+  effects remain SKIP; the 8 `switch:*` lid binds remain `keys_unsupported`;
+  other mouse buttons, horizontal wheel binds, mouse options/gestures,
+  multi-monitor and physical GPU/seat/login remain unverified. Authorized
+  target-bound agent axes remain targeted and are not intercepted.
+- **Budget / footprint (fresh).** Authority production **42,874 / 43,100
+  SLOC** in 49 files (`src/session/mod.rs` raw 6,822/6,830 unchanged); adapter
+  Rust **4,068 / 4,090**; Lua shim 794/800; client presentation 3,271/3,300;
+  renderer 1,936/1,980; nested presenter 1,266/1,300; deployment
+  **53,415 / 53,800 SLOC**; authority unstripped 36,570,168/37,300,000 B;
+  stripped **4,281,216 / 4,300,000 B** (18,784 B headroom); deployment
+  stripped 5,418,488/5,430,000 B (11,512 B headroom); adapter
+  2,096,352/2,500,000 B and 622,096/1,048,576 B; Hyprland adapter
+  1,848,240/1,925,000 B and 515,176/536,000 B; deps 64/70/125; ready RSS
+  5,524/6,144 KiB (budget), baseline 5,648/6,144 KiB (footprint); idle CPU
+  0 ns / 0 ctx. No ceiling revision.

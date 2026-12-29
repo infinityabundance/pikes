@@ -1078,3 +1078,23 @@ values must be `verified:<outcome>[:<mechanism>]` in the differential gate.
   revision 4,030→4,090), `footprint-1798541140` `budget_verdict=yes`; see
   `docs/decisions.md` D180, `docs/evidence.md` D180 and `docs/contracts.md`
   §84.
+- **D181 follow-up — pointer-wheel workspace bindings:** adapter accepts
+  closed `mouse_down`/`mouse_up` chord tokens mapped to reserved
+  pseudo-keycodes 0x3fd/0x3fe (above Linux input `KEY_MAX`, inside the 10-bit
+  range; `code:N` collisions rejected). Authority excludes pseudo-keycodes
+  from physical key matching, matches only vertical pointer axis events with
+  canonical depressed modifiers when WM/configured table active and unlocked,
+  consumes matched axes and dispatches the existing native/alias/global
+  action (pinned `workspace_rel:±1` reuses D171); unmatched/horizontal/
+  wrong-modifier/wrong-button/no-table/locked axes keep existing delivery
+  (locked only to the lock client); target-bound agent axes stay targeted;
+  bindings survive worker recovery and generation replacement. Pinned
+  unmodified Omarchy install is now `records=190 native=51 aliases=88
+  globals=51 skipped=62` (`keys_unsupported:8`, only the 8 `switch:*` lid
+  binds; no `option_unsupported`). Fresh `lua-adapter-court-1798541563` PASS,
+  `omarchy-court-1798541596` 7/0 PASS, `lock-court-1798541592` 4/0 PASS,
+  `wm-court-1798541594` 2/0 PASS,
+  `usability-court-1798541579`/`-1798541585` PASS 1/1 each,
+  `test-1798541786` 602/0/47, `budget-1798541718` PASS,
+  `footprint-1798541779` `budget_verdict=yes`; see `docs/decisions.md` D181,
+  `docs/evidence.md` D181 and `docs/contracts.md` §85.

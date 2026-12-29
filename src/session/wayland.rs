@@ -1207,6 +1207,16 @@ impl SessionState {
         target: Option<ConnectionId>,
     ) -> Result<(InputResult, u64), String> {
         InputState::validate_axis(axis, value).map_err(|err| err.to_string())?;
+        if target.is_none() && axis == crate::core::input::AXIS_VERTICAL && value != 0.0 {
+            let keycode = if value > 0.0 {
+                crate::core::bindings::KEYCODE_MOUSE_DOWN
+            } else {
+                crate::core::bindings::KEYCODE_MOUSE_UP
+            };
+            if self.adapter_match_axis_and_dispatch(keycode) {
+                return Ok((InputResult::Consumed, 0));
+            }
+        }
         let Some(focus) = self.input.pointer_focus() else {
             return Ok((InputResult::NoFocus, 0));
         };

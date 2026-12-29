@@ -28,6 +28,12 @@ pub const MOD_ALLOWED_MASK: u32 = MOD_SHIFT | MOD_CONTROL | MOD_ALT | MOD_SUPER;
 /// Binding option bits shared with the authority wire `rec` option field.
 pub const OPTION_LOCKED: u8 = 1;
 pub const OPTION_REPEATING: u8 = 2;
+/// Reserved pseudo-keycodes shared with the authority for pointer-wheel bind
+/// chords (`mouse_down`/`mouse_up`). They sit above Linux input `KEY_MAX`
+/// (0x2ff) inside the validated 10-bit keycode range and are matched by the
+/// authority only on vertical pointer axis events.
+pub const KEYCODE_MOUSE_DOWN: u32 = 0x3fd;
+pub const KEYCODE_MOUSE_UP: u32 = 0x3fe;
 /// Closed native WM action vocabulary accepted from the adapter.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NativeAction {
@@ -568,9 +574,18 @@ fn parse_key_token(token: &str) -> Option<u32> {
             return None;
         }
         let keycode = xkb - 8;
+        if matches!(keycode, KEYCODE_MOUSE_DOWN | KEYCODE_MOUSE_UP) {
+            return None;
+        }
         return supported_keycode(keycode).then_some(keycode);
     }
     let upper = token.to_ascii_uppercase();
+    if upper == "MOUSE_DOWN" {
+        return Some(KEYCODE_MOUSE_DOWN);
+    }
+    if upper == "MOUSE_UP" {
+        return Some(KEYCODE_MOUSE_UP);
+    }
     if upper.len() == 1 {
         let ch = upper.as_bytes()[0];
         let keycode = match ch {
@@ -685,7 +700,8 @@ fn parse_key_token(token: &str) -> Option<u32> {
 /// Parse a chord such as `SUPER + RETURN`, `SUPER + SHIFT + code:10` or
 /// `SUPER + LEFT` into `(modifiers, keycode)`. Modified chords require at
 /// least one known modifier; a bare token (no modifier) is accepted only for
-/// dedicated non-typing keys (`XF86*`, PRINT, PAUSE, MENU/COMPOSE).
+/// dedicated non-typing keys (`XF86*`, PRINT, PAUSE, MENU/COMPOSE,
+/// `mouse_down`/`mouse_up`).
 pub fn parse_chord(keys: &str) -> Result<(u32, u32), String> {
     if keys.is_empty() || keys.len() > MAX_KEYS_BYTES {
         return Err("invalid chord length".to_string());
@@ -696,7 +712,14 @@ pub fn parse_chord(keys: &str) -> Result<(u32, u32), String> {
         let bare = upper.starts_with("XF86")
             || matches!(
                 upper.as_str(),
-                "PRINT" | "PRINTSCREEN" | "SYSRQ" | "PAUSE" | "MENU" | "COMPOSE"
+                "PRINT"
+                    | "PRINTSCREEN"
+                    | "SYSRQ"
+                    | "PAUSE"
+                    | "MENU"
+                    | "COMPOSE"
+                    | "MOUSE_DOWN"
+                    | "MOUSE_UP"
             );
         if bare {
             if let Some(keycode) = parse_key_token(parts[0]) {

@@ -2577,3 +2577,31 @@ D56/D58/D59/D61/D62/D63/D64/D65/D66/D67/D68/D73/D82/D83/D84/D85/D86/D87/D88/D89/
   swap.max=0, oom_kill=0; perf/interference gates `budget_verdict=PASS`. See
   `docs/decisions.md` D180, `docs/evidence.md` D180 and `docs/contracts.md`
   §84.
+
+### D181 measured addition (pointer-wheel workspace bindings)
+
+- **Scope:** `src/compat_adapter/protocol.rs` closed `mouse_down`/`mouse_up`
+  tokens + reserved pseudo-keycode constants and `code:N` reservation;
+  `src/core/bindings.rs` reserved pseudo-keycodes, axis-only matching,
+  bare/option validation; `src/session/adapter_ipc.rs` axis match/dispatch;
+  `src/session/wayland.rs` vertical pointer-axis interception; tests/courts
+  and docs pointers. No Lua shim, crate, dependency, protocol version or
+  diagnose schema change; no code moved or excluded.
+- **Fresh measurements (`budget-1798541718` PASS, `footprint-1798541779`
+  `budget_verdict=yes`, `test-1798541786` 602/0/47,
+  `lua-adapter-court-1798541563` PASS, `omarchy-court-1798541596` 7/0,
+  `lock-court-1798541592` 4/0, `wm-court-1798541594` 2/0,
+  `usability-court-1798541579`/`-1798541585` PASS 1/1 each):** authority
+  production **42,874 / 43,100 SLOC** in 49 files (`src/session/mod.rs` raw
+  6,822/6,830 unchanged); adapter Rust **4,068/4,090** (+18); Lua shim
+  794/800; client presentation 3,271/3,300; renderer 1,936/1,980; nested
+  presenter 1,266/1,300; deployment **53,415 / 53,800 SLOC**; authority
+  unstripped 36,570,168/37,300,000 B; stripped **4,281,216/4,300,000 B**
+  (18,784 B headroom); deployment stripped 5,418,488/5,430,000 B (11,512 B
+  headroom); adapter 2,096,352/2,500,000 B and 622,096/1,048,576 B; Hyprland
+  adapter 1,848,240/1,925,000 B and 515,176/536,000 B; deps 64/70/125; ready
+  RSS 5,524/6,144 KiB (budget), baseline 5,648/6,144 KiB (footprint); idle
+  CPU 0 ns / 0 ctx; container budget peak 1,085,943,808 B, swap.max=0,
+  oom_kill=0; perf/interference gates `budget_verdict=PASS`. No ceiling
+  revisions. See `docs/decisions.md` D181, `docs/evidence.md` D181 and
+  `docs/contracts.md` §85.

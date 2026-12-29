@@ -1878,8 +1878,8 @@ fn everyday_real_application_usability_court_summary() {
             s.get("adapter_connected").map(String::as_str) == Some("1")
                 && s.get("bindings_installed").map(String::as_str) == Some("1")
                 && status_u64(s, "bindings_generation") == 1
-                && status_u64(s, "bindings_records") == 188
-                && status_u64(s, "bindings_native") == 49
+                && status_u64(s, "bindings_records") == 190
+                && status_u64(s, "bindings_native") == 51
                 && status_u64(s, "bindings_aliases") == 88
                 && status_u64(s, "bindings_globals") == 51
                 && s.get("bindings_rejected").map(String::as_str) == Some("0")
@@ -1888,13 +1888,13 @@ fn everyday_real_application_usability_court_summary() {
     );
     wait_adapter_log(
         &mut adapter,
-        "event install_ok reload=0 gen=1 records=188 native=49 aliases=88 skipped=64 duplicate_shadows=0 globals=51",
+        "event install_ok reload=0 gen=1 records=190 native=51 aliases=88 skipped=62 duplicate_shadows=0 globals=51",
         "pinned Omarchy install summary",
     );
     assert_eq!(initial["adapter_installs_ok"], "1");
     assert_eq!(initial["adapter_installs_rejected"], "0");
     lines.push(
-        "scenario=omarchy_pinned_install result=PASS adapter=pikes-compat-lua+lua-5.5.1 records=188 native=49 aliases=88 globals=51 skipped=64 rejected=0".to_string(),
+        "scenario=omarchy_pinned_install result=PASS adapter=pikes-compat-lua+lua-5.5.1 records=190 native=51 aliases=88 globals=51 skipped=62 rejected=0".to_string(),
     );
 
     let mut broker_b = InputBroker::connect(&sess_b);

@@ -196,6 +196,12 @@ impl AdapterBridge {
             .map(|record| (record.action.clone(), record.options))
     }
 
+    fn match_axis_binding(&self, keycode: u32, depressed: u32) -> Option<(BindingAction, u8)> {
+        self.bindings
+            .match_axis_record(keycode, depressed)
+            .map(|record| (record.action.clone(), record.options))
+    }
+
     pub(super) fn stop_repeat(&mut self, keycode: u32) {
         self.repeat.retain(|entry| entry.0 != keycode);
     }
@@ -693,6 +699,27 @@ impl SessionState {
             self.adapter
                 .start_repeat(keycode, depressed, Instant::now());
         }
+        self.dispatch_adapter_action(keycode, action, false);
+        true
+    }
+
+    /// Match a vertical pointer-wheel pseudo-key chord against the configured
+    /// table using canonical depressed modifiers and dispatch it once. Axis
+    /// impulses have no release, and locked sessions never match.
+    pub(super) fn adapter_match_axis_and_dispatch(&mut self, keycode: u32) -> bool {
+        if !self.config.wm_enabled
+            || self.core.lock_active()
+            || self.input.lock_active()
+            || !self.adapter.bindings_active()
+        {
+            return false;
+        }
+        let depressed = self
+            .keymap
+            .canonical_modifiers(self.input.modifiers().depressed);
+        let Some((action, _options)) = self.adapter.match_axis_binding(keycode, depressed) else {
+            return false;
+        };
         self.dispatch_adapter_action(keycode, action, false);
         true
     }

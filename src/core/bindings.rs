@@ -27,6 +27,13 @@ pub const MOD_SUPER: u32 = 1 << 6;
 /// Modifier bits accepted in validated binding chords.
 pub const MOD_ALLOWED_MASK: u32 = MOD_SHIFT | MOD_CONTROL | MOD_ALT | MOD_SUPER;
 
+/// Reserved pseudo-keycodes for vertical pointer-wheel binding chords. They
+/// sit above the Linux input `KEY_MAX` (0x2ff) inside the validated 10-bit
+/// keycode range. Physical key events never match these codes; only vertical
+/// pointer axis events do.
+pub const KEYCODE_MOUSE_DOWN: u32 = 0x3fd;
+pub const KEYCODE_MOUSE_UP: u32 = 0x3fe;
+
 /// Bounded number of installed configured binding records.
 pub const MAX_BINDINGS: usize = 1024;
 /// Bounded opaque adapter dispatch alias length (ASCII token).
@@ -103,13 +110,22 @@ pub fn supported_keycode(keycode: u32) -> bool {
     (1..=MAX_KEYCODE).contains(&keycode)
 }
 
+/// Whether a keycode is one of the reserved pointer-wheel pseudo-keycodes.
+pub fn is_axis_keycode(keycode: u32) -> bool {
+    matches!(keycode, KEYCODE_MOUSE_DOWN | KEYCODE_MOUSE_UP)
+}
+
 /// Dedicated non-typing keys (XF86 media/brightness/touchpad/calculator/
-/// display/eject/power, Print, Pause, Menu) may be bound without a modifier.
-/// Typing keys still require at least one modifier.
+/// display/eject/power, Print, Pause, Menu and the reserved pointer-wheel
+/// pseudo-keycodes) may be bound without a modifier. Typing keys still require
+/// at least one modifier.
 pub fn supported_bare_keycode(keycode: u32) -> bool {
     matches!(
         keycode,
-        99 | 113
+        KEYCODE_MOUSE_DOWN
+            | KEYCODE_MOUSE_UP
+            | 99
+            | 113
             | 114
             | 115
             | 116
@@ -393,7 +409,8 @@ impl BindingTable {
         let mut keys = Vec::with_capacity(records.len());
         for record in records {
             validate_chord(record.keycode, record.modifiers)?;
-            if record.options & !BINDING_OPTIONS_MASK != 0
+            if (is_axis_keycode(record.keycode) && record.options != 0)
+                || record.options & !BINDING_OPTIONS_MASK != 0
                 || (record.options != 0 && matches!(record.action, BindingAction::Native(_)))
             {
                 return Err(BindError::InvalidOptions);
@@ -412,9 +429,7 @@ impl BindingTable {
         Ok(())
     }
 
-    /// Match an exact configured chord; extra modifier bits outside the
-    /// supported mask (e.g. CapsLock/NumLock) are ignored.
-    pub fn match_record(&self, keycode: u32, depressed: u32) -> Option<&BindingRecord> {
+    fn lookup_record(&self, keycode: u32, depressed: u32) -> Option<&BindingRecord> {
         if !self.installed || !supported_keycode(keycode) {
             return None;
         }
@@ -423,6 +438,25 @@ impl BindingTable {
             .binary_search_by_key(&key, |record| packed_key(record.keycode, record.modifiers))
             .ok()
             .map(|index| &self.records[index])
+    }
+
+    /// Match an exact configured chord; extra modifier bits outside the
+    /// supported mask (e.g. CapsLock/NumLock) are ignored. Reserved
+    /// pointer-wheel pseudo-keycodes are excluded from physical key matching.
+    pub fn match_record(&self, keycode: u32, depressed: u32) -> Option<&BindingRecord> {
+        if is_axis_keycode(keycode) {
+            return None;
+        }
+        self.lookup_record(keycode, depressed)
+    }
+
+    /// Match an exact configured vertical pointer-wheel chord. Only the
+    /// reserved pseudo-keycodes are accepted here.
+    pub fn match_axis_record(&self, keycode: u32, depressed: u32) -> Option<&BindingRecord> {
+        if !is_axis_keycode(keycode) {
+            return None;
+        }
+        self.lookup_record(keycode, depressed)
     }
 
     pub fn match_action(&self, keycode: u32, depressed: u32) -> Option<BindingAction> {
@@ -945,6 +979,52 @@ mod tests {
             })
             .collect();
         assert_eq!(table.install(over), Err(BindError::TooManyBindings));
+    }
+
+    #[test]
+    fn mouse_wheel_pseudo_keycodes_match_only_on_axis_and_reject_options() {
+        let mut table = BindingTable::new();
+        let summary = table
+            .install(vec![
+                BindingRecord {
+                    keycode: KEYCODE_MOUSE_DOWN,
+                    modifiers: MOD_SUPER,
+                    action: BindingAction::Native(WmCommand::SwitchWorkspaceRelative(1)),
+                    options: 0,
+                },
+                BindingRecord {
+                    keycode: KEYCODE_MOUSE_UP,
+                    modifiers: 0,
+                    action: BindingAction::Native(WmCommand::SwitchWorkspaceRelative(-1)),
+                    options: 0,
+                },
+            ])
+            .expect("wheel pseudo-key install");
+        assert_eq!(summary.records, 2);
+        assert_eq!(
+            table
+                .match_axis_record(KEYCODE_MOUSE_DOWN, MOD_SUPER)
+                .map(|record| record.action.clone()),
+            Some(BindingAction::Native(WmCommand::SwitchWorkspaceRelative(1)))
+        );
+        assert_eq!(
+            table
+                .match_axis_record(KEYCODE_MOUSE_UP, 0)
+                .map(|record| record.action.clone()),
+            Some(BindingAction::Native(WmCommand::SwitchWorkspaceRelative(
+                -1
+            )))
+        );
+        assert_eq!(table.match_axis_record(30, MOD_SUPER), None);
+        assert_eq!(table.match_record(KEYCODE_MOUSE_DOWN, MOD_SUPER), None);
+        assert_eq!(table.match_action(KEYCODE_MOUSE_UP, 0), None);
+        let bad = BindingRecord {
+            keycode: KEYCODE_MOUSE_DOWN,
+            modifiers: MOD_SUPER,
+            action: BindingAction::DispatchAlias("c-wheel".to_string()),
+            options: BINDING_OPTION_LOCKED,
+        };
+        assert_eq!(table.install(vec![bad]), Err(BindError::InvalidOptions));
     }
 
     #[test]

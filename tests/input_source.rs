@@ -9,7 +9,7 @@ mod common;
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::Write;
+use std::io::{BufRead, BufReader, Write};
 use std::net::Shutdown;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 
 use common::{
     expected_output, expected_solid_scene, FixtureClient, LockFixtureClient, SessionProc,
-    SolidLayer,
+    SolidLayer, WmFixtureClient,
 };
 use rustix::process::Signal;
 
@@ -29,6 +29,8 @@ const KEY_A: u32 = 30;
 const KEY_B: u32 = 48;
 const KEY_LEFTSHIFT: u32 = 42;
 const BTN_LEFT: u32 = 272;
+const MOD_SUPER: u32 = 64;
+const KEYCODE_MOUSE_DOWN: u32 = 0x3fd;
 
 fn full_scene(color: [u8; 4]) -> Vec<u8> {
     expected_solid_scene(&[SolidLayer {
@@ -140,6 +142,54 @@ fn wait_source_connected(sess: &SessionProc) {
     wait_status(sess, "input source connected", |s| {
         s.get("input_source_connected").is_some_and(|v| v == "1")
     });
+}
+
+struct TestAdapter {
+    stream: UnixStream,
+    reader: BufReader<UnixStream>,
+}
+
+impl TestAdapter {
+    fn connect(sess: &SessionProc) -> Self {
+        let stream = UnixStream::connect(sess.runtime_dir.join("adapter.sock"))
+            .expect("connect adapter.sock");
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
+        let clone = stream.try_clone().expect("clone adapter socket");
+        Self {
+            stream,
+            reader: BufReader::new(clone),
+        }
+    }
+
+    fn send(&mut self, text: &str) {
+        self.stream
+            .write_all(text.as_bytes())
+            .expect("write adapter socket");
+    }
+
+    fn recv(&mut self) -> String {
+        let mut line = String::new();
+        self.reader.read_line(&mut line).expect("read adapter line");
+        line
+    }
+
+    fn install(&mut self, token: u64, records: &[&str]) -> String {
+        let mut text = format!("install {token} {}\n", records.len());
+        for record in records {
+            text.push_str(record);
+            text.push('\n');
+        }
+        text.push_str(&format!("end {token}\n"));
+        self.send(&text);
+        self.recv()
+    }
+}
+
+fn wheel(broker: &mut FakeBroker, modifiers: u32, axis: u32, value: f64) {
+    broker.send(&format!("modifiers {modifiers} 0 0 0"));
+    broker.send(&format!("pointer-axis {axis} {value:.3}"));
+    broker.send("modifiers 0 0 0 0");
 }
 
 fn connect_seat_client(sess: &SessionProc) -> FixtureClient {
@@ -514,6 +564,212 @@ fn input_source_disconnect_releases_held_physical_state_and_partial_lines_are_bo
         .expect("reconnected source input");
     let st = sess.status();
     assert_eq!(st["accepted_connections"], "2");
+    sess.quit();
+}
+
+#[test]
+fn configured_wheel_bindings_switch_workspaces_and_respect_lock_and_recovery() {
+    let mut sess = SessionProc::launch_with_input_source_wm(1000, 3000);
+    sess.wait_epoch_running(1, T);
+    let mut a = WmFixtureClient::connect(&sess.socket_path, true).expect("connect window");
+    a.commit_solid([0x10, 0x20, 0x30, 0xFF], 320, 240, T)
+        .expect("commit window");
+    sess.wait_status(
+        |s| s.get("wm_windows") == Some(&"1".to_string()),
+        T,
+        "window mapped",
+    );
+    let mut broker = FakeBroker::connect(&sess);
+    broker.hello("keyboard,pointer", "wheel-seat");
+    wait_source_connected(&sess);
+    broker.send("pointer-move 100 100");
+    a.wait_pointer_enter_count(1, T).expect("pointer focus");
+
+    let mut adapter = TestAdapter::connect(&sess);
+    adapter.send("hello 3\n");
+    assert_eq!(adapter.recv(), "ok hello\n");
+    let ok = adapter.install(
+        1,
+        &[
+            "rec 64 1021 native workspace_rel:1",
+            "rec 64 1022 native workspace_rel:-1",
+            "rec 0 1021 alias wheel-forward",
+        ],
+    );
+    assert_eq!(
+        ok,
+        "ok install token=1 gen=1 records=3 native=2 aliases=1 defaults=0\n"
+    );
+    assert_eq!(sess.status()["bindings_generation"], "1");
+    assert_eq!(sess.status()["bindings_records"], "3");
+
+    // Bare wheel down dispatches the configured alias without a workspace change.
+    broker.send("pointer-axis 0 15.0");
+    assert_eq!(adapter.recv(), "dispatch wheel-forward\n");
+    let st = sess.wait_status(
+        |s| s.get("adapter_dispatch_queued") == Some(&"1".to_string()),
+        T,
+        "wheel alias dispatch",
+    );
+    assert_eq!(st["workspace"], "1");
+    a.pump(Duration::from_millis(60)).expect("pump alias");
+    assert!(
+        a.pointer_axes().is_empty(),
+        "matched alias axis leaked to client: {:?}",
+        a.pointer_axes()
+    );
+
+    // SUPER+wheel down/up switches workspaces and delivers no axis to the client.
+    wheel(&mut broker, MOD_SUPER, 0, 15.0);
+    let st = sess.wait_status(
+        |s| s.get("workspace") == Some(&"2".to_string()),
+        T,
+        "scroll forward workspace",
+    );
+    assert_eq!(st["adapter_dispatch_queued"], "1");
+    a.pump(Duration::from_millis(60))
+        .expect("pump matched down");
+    assert!(
+        a.pointer_axes().is_empty(),
+        "matched vertical down leaked to client"
+    );
+    wheel(&mut broker, MOD_SUPER, 0, -15.0);
+    let st = sess.wait_status(
+        |s| s.get("workspace") == Some(&"1".to_string()),
+        T,
+        "scroll backward workspace",
+    );
+    assert_eq!(st["bindings_generation"], "1");
+    a.pump(Duration::from_millis(60)).expect("pump matched up");
+    assert!(
+        a.pointer_axes().is_empty(),
+        "matched vertical up leaked to client"
+    );
+
+    // A physical /input key line with a reserved pseudo-keycode stays a key
+    // event and never triggers the wheel binding.
+    broker.send(&format!("modifiers {MOD_SUPER} 0 0 0"));
+    broker.send(&format!("key {KEYCODE_MOUSE_DOWN} pressed"));
+    broker.send(&format!("key {KEYCODE_MOUSE_DOWN} released"));
+    broker.send("modifiers 0 0 0 0");
+    a.wait_key_count(2, T)
+        .expect("physical pseudo-key passthrough");
+    assert_eq!(sess.status()["workspace"], "1");
+    assert_eq!(sess.status()["adapter_dispatch_queued"], "1");
+
+    // Wrong modifiers, horizontal axis and wrong pointer button pass through.
+    wheel(&mut broker, 8, 0, 15.0);
+    a.wait_pointer_axis_count(1, T)
+        .expect("wrong modifier axis passthrough");
+    let axes = a.pointer_axes();
+    assert_eq!((axes[0].axis, axes[0].value), (0, 15.0));
+    wheel(&mut broker, MOD_SUPER, 1, -7.5);
+    a.wait_pointer_axis_count(2, T)
+        .expect("horizontal axis passthrough");
+    let axes = a.pointer_axes();
+    assert_eq!((axes[1].axis, axes[1].value), (1, -7.5));
+    broker.send(&format!("modifiers {MOD_SUPER} 0 0 0"));
+    broker.send(&format!("pointer-button {BTN_LEFT} pressed"));
+    broker.send(&format!("pointer-button {BTN_LEFT} released"));
+    broker.send("modifiers 0 0 0 0");
+    a.wait_pointer_button_count(2, T)
+        .expect("wrong button passthrough");
+    assert_eq!(sess.status()["workspace"], "1");
+
+    // While locked the axis goes only to the lock client: no workspace change,
+    // no ordinary-client axis and no adapter dispatch.
+    let mut lock = LockFixtureClient::connect(&sess.lock_socket_path, true).expect("lock client");
+    lock.lock_and_commit(LOCK_COL, 320, 240, T)
+        .expect("lock flow");
+    lock.wait_locked(T).expect("locked event");
+    sess.wait_status(
+        |s| s.get("lock_phase").is_some_and(|v| v == "locked"),
+        T,
+        "locked status",
+    );
+    broker.send("pointer-move 40 50");
+    lock.wait_pointer_enter_count(1, T)
+        .expect("lock pointer enter");
+    broker.send(&format!("modifiers {MOD_SUPER} 0 0 0"));
+    broker.send("pointer-axis 0 15.0");
+    lock.wait_pointer_axis_count(1, T).expect("lock axis");
+    assert_eq!(
+        (lock.pointer_axes()[0].axis, lock.pointer_axes()[0].value),
+        (0, 15.0)
+    );
+    broker.send("modifiers 0 0 0 0");
+    let st = sess.status();
+    assert_eq!(st["workspace"], "1");
+    assert_eq!(st["adapter_dispatch_queued"], "1");
+    a.pump(Duration::from_millis(60))
+        .expect("ordinary pump locked");
+    assert_eq!(
+        a.pointer_axes().len(),
+        2,
+        "locked axis leaked to ordinary client"
+    );
+    lock.unlock_and_destroy().expect("unlock");
+    sess.wait_status(
+        |s| s.get("lock_phase").is_some_and(|v| v == "unlocked"),
+        T,
+        "unlocked",
+    );
+
+    // Worker replacement retains the configured bindings and continues routing.
+    let pre = sess.status();
+    let old_pid = sess.worker_pid();
+    sess.kill_worker(Signal::KILL);
+    let st = sess.wait_status(
+        |s| {
+            s.get("worker_pid")
+                .and_then(|v| v.parse::<u32>().ok())
+                .is_some_and(|pid| pid != 0 && pid != old_pid)
+                && s.get("phase").is_some_and(|v| v == "running")
+                && s.get("restoring").is_some_and(|v| v == "0")
+        },
+        T,
+        "worker recovered",
+    );
+    assert_eq!(st["bindings_generation"], "1");
+    assert_eq!(st["bindings_records"], "3");
+    assert_eq!(st["input_source_connected"], "1");
+    assert_eq!(st["accepted_connections"], pre["accepted_connections"]);
+    assert_eq!(st["active_connection_ids"], pre["active_connection_ids"]);
+    wheel(&mut broker, MOD_SUPER, 0, 15.0);
+    sess.wait_status(
+        |s| s.get("workspace") == Some(&"2".to_string()),
+        T,
+        "scroll after worker recovery",
+    );
+    a.pump(Duration::from_millis(60)).expect("pump recovered");
+    assert_eq!(a.pointer_axes().len(), 2, "recovered axis leaked");
+    wheel(&mut broker, MOD_SUPER, 0, -15.0);
+    sess.wait_status(
+        |s| s.get("workspace") == Some(&"1".to_string()),
+        T,
+        "scroll back after worker recovery",
+    );
+
+    // A replacement table without wheel records lets SUPER+vertical pass through.
+    let ok2 = adapter.install(2, &["rec 64 28 native focus_next"]);
+    assert_eq!(
+        ok2,
+        "ok install token=2 gen=2 records=1 native=1 aliases=0 defaults=0\n"
+    );
+    let st = sess.wait_status(
+        |s| s.get("bindings_generation") == Some(&"2".to_string()),
+        T,
+        "generation 2",
+    );
+    assert_eq!(st["bindings_records"], "1");
+    broker.send("pointer-move 100 100");
+    a.pump(Duration::from_millis(40)).expect("pointer restore");
+    wheel(&mut broker, MOD_SUPER, 0, 15.0);
+    a.wait_pointer_axis_count(3, T)
+        .expect("unbound axis passthrough");
+    let axes = a.pointer_axes();
+    assert_eq!((axes[2].axis, axes[2].value), (0, 15.0));
+    assert_eq!(sess.status()["workspace"], "1");
     sess.quit();
 }
 

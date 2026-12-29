@@ -2852,6 +2852,25 @@ impl WmFixtureClient {
         &self.state.pointer_buttons
     }
 
+    pub fn pointer_axes(&self) -> &[PointerAxisRecord] {
+        &self.state.pointer_axes
+    }
+
+    pub fn wait_pointer_axis_count(
+        &mut self,
+        count: usize,
+        timeout: Duration,
+    ) -> Result<(), String> {
+        pump_until(
+            &self.conn,
+            &mut self.event_queue,
+            &mut self.state,
+            |s| s.pointer_axes.len() >= count,
+            timeout,
+            &format!("pointer axis count {count}"),
+        )
+    }
+
     pub fn pump(&mut self, timeout: Duration) -> Result<(), String> {
         let deadline = Instant::now() + timeout;
         while Instant::now() < deadline {
