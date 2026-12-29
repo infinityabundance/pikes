@@ -1,5 +1,10 @@
 # Pikes decisions (M0)
 
+> **Archive pointer (D160):** Historical references below to `README.md` refer
+> to the former detailed README, now preserved unchanged as
+> `docs/evidence-ledger.md`; the current concise overview is the root
+> `README.md`.
+
 Short, numbered decisions. Each has alternatives, risk, the test that accepts
 it, and the condition to reverse it. Keep this current rather than adding a
 design novel.
@@ -11480,3 +11485,73 @@ integration or model is implemented.
   or current rejected; negative popup coordinates fail/redirect instead of
   popup-local delivery; out-of-hierarchy coordinates accepted; lock allows
   capture/injection; or any budget/footprint ceiling is exceeded.
+
+## D160 — Concise README overview, preserved evidence ledger and recovery demonstration
+
+- **Context:** reviewer documentation restructuring: keep the detailed
+  former README as the historical evidence ledger while giving the repository
+  root a concise overview with a reproducible recovery demonstration, measured
+  footprint/performance provenance and honest limitations. Documentation-only
+  change; no production `src/`, test, lab launcher/image/manifest/lock,
+  Cargo manifest/lock or dependency change.
+- **Decision:** move the existing detailed `README.md` unchanged to
+  `docs/evidence-ledger.md` (git rename) with a short top archive note that it
+  preserves the former detailed README/evidence ledger through D159 and that
+  the current overview is the root `README.md`. Preserve every receipt, table
+  and historical entry. Add a new concise root `README.md` (209 lines) with
+  positioning/status, a short recovery demonstration, measured performance and
+  footprint with cited artifact IDs, bounded-lab installation/trial commands,
+  current compatibility limitations and deeper documentation links. Add a
+  short pointer note in `docs/decisions.md` and `docs/evidence.md` explaining
+  historical `README.md` references now point to the preserved ledger.
+- **Recovery demonstration content:** real Wayland client frame A observed,
+  worker `SIGKILL`/replacement, replacement restores committed scene A over the
+  unchanged client connection, client commits B on the same connection and an
+  independent oracle verifies B, and the authority rejects stale completions.
+  Concrete bounded smoke command `./lab/run primitives-campaign --shards 100
+  --shard 0 --timeout 300` (1,000 seeded recoveries, 200 each of input,
+  capture, clipboard, lock/hidden and boundary shell-protocol recovery) with
+  fresh artifact `primitives-campaign-1798511144` **PASS** (1,000/1,000,
+  `wall_ms=16622`, zero forbidden frames/reconnects/raw leaks/wrong targets/
+  stale accepts); `./lab/run faults` fresh `faults-1798511259` **PASS**
+  (101 recoveries each for `copy` and `arena`, 1.79 s). Labeled
+  software-headless synthetic lab evidence, not physical GPU/DRM/input/seat/
+  login or accelerated recovery.
+- **Measured numbers cited (D159 latest, labeled):** authority stripped
+  4,215,368 B (~4.02 MiB)/4,220,000 B, unstripped 36,160,080 B, deployment
+  stripped 5,347,464 B (~5.10 MiB), ready RSS 4,664 KiB (`budget-1798510772`)
+  vs footprint baseline 4,912 KiB (`footprint-1798510837`), explained as two
+  no-client samples with different settle timing (0.1 s vs immediate after
+  `phase=running`), not a regression; idle CPU 0 ns / 0 context switches;
+  authority 42,020/42,500 SLOC in 48 files; deps 64 normal / 70 all / 125
+  lock; default tests 558 passed / 0 failed / 46 ignored
+  (`test-1798510727`); D156 100,000/100,000 campaign
+  (`primitives-campaign-1798505102`, `1798505454`, `1798505805`,
+  `1798506162`); real unmodified Omarchy shell court fresh D160
+  `omarchy-court-1798511177` **PASS 7/0** (63.87 s); D159 real Chromium
+  `browser-court-1798510875` **PASS 1/0** (10/10) and GTK3/Qt6
+  `real-apps-court-1798510866` **PASS 2/0** (10/10 + layer-bar). All labeled
+  bounded Docker software-headless (guest QEMU TCG where applicable), not
+  general performance superiority or physical validation.
+- **Validation (fresh bounded lab, serial, `./lab/run` only):**
+  `./lab/run doctor` -> `doctor-1798511139` **PASS**;
+  `./lab/run primitives-campaign --shards 100 --shard 0 --timeout 300` ->
+  `primitives-campaign-1798511144` **PASS** (1,000/1,000, `wall_ms=16622`,
+  release, oom 0); `./lab/run omarchy-court` -> `omarchy-court-1798511177`
+  **PASS 7/0** (63.87 s, all real-shell leaves including focus grab,
+  global shortcut and ToplevelManager); `./lab/run faults` ->
+  `faults-1798511259` **PASS** (101 recoveries each `copy`/`arena`, 1.79 s).
+  Docs-only change: `./lab/run build`, `fmt`, `clippy`, `test`, `budget`,
+  `footprint`, `real-apps-court`, `browser-court` and the full 100,000
+  campaign **NOT RUN** for D160; D159 artifacts above are cited with labels,
+  not re-run. No production code changed.
+- **Non-claims:** README restructure does not implement any compositor,
+  protocol, compatibility, recovery, physical hardware, visual effect or model
+  feature; the cited lab results remain bounded software-headless/QEMU TCG
+  synthetic evidence, drop-in compatibility remains OPEN, and the root README
+  is not a production or certification claim.
+- **Reverse if:** historical evidence/receipts/tables in
+  `docs/evidence-ledger.md` are lost or rewritten; the concise README omits a
+  material limitation/non-claim, mislabels an artifact/scope or invents a
+  result; or any future change relies on the README as evidence without the
+  underlying artifact/contract record.

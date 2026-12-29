@@ -1,5 +1,10 @@
 # Evidence ledger (M0 + post-review iterations)
 
+> **Archive pointer (D160):** Historical references below to `README.md` refer
+> to the former detailed README, now preserved unchanged as
+> `docs/evidence-ledger.md`; the current concise overview is the root
+> `README.md`.
+
 Machine-readable per-run artifacts are generated locally under
 `/mnt/1tb_kingston/pikes/lab/artifacts/<name>-<epoch>/` (`console.log`,
 `metrics.txt`, `container-metrics.txt`) and are gitignored. This file records
@@ -12025,3 +12030,50 @@ no host devices, no Python). Artifacts are fresh under `lab/artifacts/`.
   accepted/current rejected, negative popup coordinates fail/redirect, outside
   coordinates are accepted, lock allows capture/injection, or any budget/
   footprint ceiling is exceeded.
+
+### D160 evidence — concise README overview, preserved evidence ledger and recovery demonstration
+
+- **Delivered documentation:** moved the existing detailed `README.md`
+  unchanged to `docs/evidence-ledger.md` (git rename, 3,074 preserved lines
+  plus top archive note) preserving all receipts/tables/history through D159;
+  added concise root `README.md` (209 lines) with positioning/status, short
+  recovery demonstration, measured performance/footprint table with cited
+  artifact IDs, bounded-lab installation/trial instructions, current
+  compatibility limitations and documentation links. Added archive pointer
+  notes to `docs/decisions.md` and this ledger header; historical entries were
+  not rewritten. No production `src/`, test, lab launcher/image/manifest/lock,
+  Cargo manifest/lock or dependency change.
+- **Fresh D160 validation (bounded lab, serial, `./lab/run` only):**
+  `./lab/run doctor` -> `doctor-1798511139` **PASS** (all resource,
+  isolation, image-pin and tool checks);
+  `./lab/run primitives-campaign --shards 100 --shard 0 --timeout 300` ->
+  `primitives-campaign-1798511144` **PASS** (release, `expected=1000
+  completed=1000 remaining=0`, `wall_ms=16622`, peak 604,344,320 B, oom 0,
+  `forbidden_frames=0`, `reconnect_events=0`, `raw_leak_events=0`,
+  `wrong_target_events=0`, `stale_completion_accepts=0`; receipt
+  `primitives-campaign-shard-0-of-100.json`); `./lab/run omarchy-court` ->
+  `omarchy-court-1798511177` **PASS 7/0** (63.87 s; all real-shell leaves
+  including real shell IPC, focus grab, global shortcut and
+  ToplevelManager; software-headless 320x240); `./lab/run faults` ->
+  `faults-1798511259` **PASS** (`copy` and `arena` transports each 101 seeded
+  recoveries, 1.79 s test, 2 s container, oom 0).
+- **Cited historical measurements (labeled, not re-run for D160):**
+  D159 `budget-1798510772`/`footprint-1798510837` authority stripped
+  4,215,368 B (~4.02 MiB), unstripped 36,160,080 B, complete stripped
+  deployment 5,347,464 B (~5.10 MiB), ready RSS 4,664 KiB (`budget`) vs
+  baseline 4,912 KiB (`footprint`; no-client samples with different settle
+  timing), idle CPU 0 ns/0 context switches, authority 42,020/42,500 SLOC in
+  48 files, deps 64 normal / 70 all / 125 lock; D159 `test-1798510727`
+  558 passed / 0 failed / 46 ignored; D156
+  `primitives-campaign-1798505102`/`1798505454`/`1798505805`/`1798506162`
+  100,000/100,000; D159 `real-apps-court-1798510866` **PASS 2/0** (GTK3/Qt6
+  10/10 + layer-bar); D159 `browser-court-1798510875` **PASS 1/0**
+  (Chromium 159 10/10). README labels all as bounded Docker
+  software-headless (guest QEMU TCG where applicable) synthetic lab evidence,
+  not physical/accelerated validation or general performance superiority.
+- **NOT RUN (docs-only D160):** `./lab/run build`, `fmt`, `clippy`, `test`,
+  `budget`, `footprint`, `real-apps-court`, `browser-court` and the full
+  100,000 campaign; no budget/footprint rerun because production is unchanged.
+- **Non-claims:** no production behavior, protocol, compatibility, recovery,
+  physical, visual-effects or model-runtime change; drop-in compatibility
+  remains OPEN; citations preserve artifact/scope labels.
