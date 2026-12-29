@@ -12,7 +12,7 @@ transport or arbitrary command execution** anywhere in the control plane.
 | Stage | Purpose | Current status in this checkout |
 |---|---|---|
 | **Observe** | Read bounded authority-owned state and counters without side effects | **IMPLEMENTED (read-only):** private `ctl.sock` commands `status`, `diagnose`, `journal`, `omarchy-state` plus the canonical control protocol `control {"op":"capabilities"\|"inspect"\|"events"}` and the `pikes capabilities`/`inspect`/`events` CLI. Every inspect snapshot is atomically stamped with one `authority_session_id`, `authority_state_generation`, `layout_generation` and `presentation_seq`; windows carry a stable authority-assigned `window_id`. |
-| **Diagnose** | Produce bounded structured fault/recovery records from existing counters/journal; external export fixture off the presentation path | **IMPLEMENTED (read-only):** `ctl diagnose` / `pikes diagnose --runtime-dir DIR` returns the fixed canonical 76-field closed schema (`src/core/diagnose.rs`, D59/D62); `pikes diagnose --schema` emits the machine-readable schema; `lab/journal_export.sh` is a schema-consuming offline lab fixture. |
+| **Diagnose** | Produce bounded structured fault/recovery records from existing counters/journal; external export fixture off the presentation path | **IMPLEMENTED (read-only):** `ctl diagnose` / `pikes diagnose [--runtime-dir DIR]` returns the fixed canonical 76-field closed schema (`src/core/diagnose.rs`, D59/D62); `pikes diagnose --schema` emits the machine-readable schema; `lab/journal_export.sh` is a schema-consuming offline lab fixture. |
 | **Validate** | Authority checks a closed typed action, preconditions and optional expected session/layout generation against current state without mutating | **IMPLEMENTED (dry-run):** `control {"op":"validate",...}` / `pikes validate` returns predicted workspace/order/focus/visibility/configure/layout delta + predicted layout/authority/scene generations (`presentation_independent=true`), or explicit validation errors (`stale_session`/`stale_layout_generation`/`unknown_window` when applicable). Pure WM simulation; no side effects. |
 | **Apply + Verify** | Session-and-layout-generation-checked atomic apply of an explicit window/workspace target through the shared native command reducer and WM transaction path, bounded outcome record, separate accepted / worker-confirmed / parent-acknowledged / parent-presentation-confirmed / physical-presentation-confirmed milestones | **IMPLEMENTED (closed action set):** `control {"op":"apply",...}` / `pikes apply` supports the eight closed actions below (`layout.move_window`, `layout.swap_window`, `focus.window`, `focus.direction`, `workspace.switch`, `window.toggle_float`, `window.toggle_fullscreen`, `window.close`) with explicit `window_id`/`target_workspace` where applicable, requiring `--wm`, unlocked session, exact `expected_session_id`, exact `expected_layout_generation` and no pending WM target/backpressure. Control-plane actions validate/apply through the same pure `WmCommand` reducer used by physical bindings and the Lua adapter. Responses/events distinguish `accepted` from `worker_confirmed` (exact worker scene-ack watermark >= transaction scene generation with unchanged layout intent), `parent_acknowledged` (only when the nested parent-Wayland presenter actually received a parent frame callback/buffer release; available only with the non-default `nested-presenter` feature; parent-side progress, not display proof), `parent_presentation_confirmed` (only actual parent presentation feedback protocol evidence; unavailable and never emitted because this checkout binds none) and `physical_presentation_confirmed` (never emitted/claimed on software, nested or synthetic guest paths). `window.close` returns `status:"close_requested"` and is irreversible. |
 | **Rollback** | Session-and-layout-generation-checked atomic inverse of a bounded reversible transaction | **IMPLEMENTED (bounded history):** `control {"op":"rollback",...}` / `pikes rollback TXN` requires the current `expected_session_id` and `expected_layout_generation`, and reverts a committed reversible transaction (`layout.move_window`, `layout.swap_window`, `focus.window`, `focus.direction`, `workspace.switch`, `window.toggle_float`, `window.toggle_fullscreen`) when target windows are still live/non-reused, current layout intent (WM/layer) matches the after-state, and the session is unlocked. `window.close` transactions and rollback records are irreversible and rejected with `irreversible_transaction` (no fake undo). History is bounded (16 records), NOT portable across authority sessions, and rollback itself is recorded as a transaction/event. |
@@ -101,26 +101,47 @@ local adapters:
 ```sh
 pikes capabilities [--runtime-dir DIR] [--json]
 pikes inspect <workspace|scene|renderer|resources|policies|recovery|metrics|surface KEY> \
-    --runtime-dir DIR [--explain] [--json]
+    [--runtime-dir DIR] [--explain] [--json]
 pikes status [--runtime-dir DIR] [--json] [--color auto|always|never] [--no-animation]
-pikes events --runtime-dir DIR [--since N] [--json] [--follow] [--jsonl] [--interval-ms N]
-pikes wait --runtime-dir DIR --for CONDITION [CONDITION FLAGS] [--timeout DURATION] [--json] [--color auto|always|never] [--no-animation]
-pikes watch --runtime-dir DIR [--interval-ms N] [--once] [--json] [--color auto|always|never] [--no-animation]
+pikes events [--runtime-dir DIR] [--since N] [--json] [--follow] [--jsonl] [--interval-ms N]
+pikes wait [--runtime-dir DIR] --for CONDITION [CONDITION FLAGS] [--timeout DURATION] [--json] [--color auto|always|never] [--no-animation]
+pikes watch [--runtime-dir DIR] [--interval-ms N] [--once] [--json] [--color auto|always|never] [--no-animation]
 pikes validate (move WINDOW_ID --workspace N | swap WINDOW_ID --direction D |
     focus WINDOW_ID | focus-direction WINDOW_ID --direction D |
     workspace N | float WINDOW_ID | fullscreen WINDOW_ID | close WINDOW_ID |
     layout.move_window WINDOW_ID --workspace N | ACTION_JSON | --action-json JSON) \
-    [--session ID] [--if-layout-gen G] --runtime-dir DIR [--json]
-pikes apply (same action forms) --session ID --if-layout-gen G --runtime-dir DIR [--json]
-pikes rollback TXN --session ID --if-layout-gen G --runtime-dir DIR [--json]
+    [--session ID] [--if-layout-gen G] [--runtime-dir DIR] [--json]
+pikes apply (same action forms) --session ID --if-layout-gen G [--runtime-dir DIR] [--json]
+pikes rollback TXN --session ID --if-layout-gen G [--runtime-dir DIR] [--json]
 pikes capture --window WINDOW_ID [--output PATH] [--session ID] [--if-layout-gen G] \
-    [--if-hierarchy-gen G] --runtime-dir DIR [--json]
+    [--if-hierarchy-gen G] [--runtime-dir DIR] [--json]
 pikes input --window WINDOW_ID --session ID [--if-geometry-gen G|--if-layout-gen G] \
-    [--if-hierarchy-gen G] --runtime-dir DIR [--json] (move X Y | click X Y \
+    [--if-hierarchy-gen G] [--runtime-dir DIR] [--json] (move X Y | click X Y \
     [--button left|right|middle|side|extra|forward|back|task|CODE] |
     axis X Y vertical|horizontal VALUE | key KEYCODE [tap] [--modifiers MASK] |
     text STRING)
+pikes diagnose [--runtime-dir DIR] | pikes diagnose --schema
+pikes ctl [--runtime-dir DIR] <status|diagnose|journal|omarchy-state|...|quit>
 ```
+
+**Runtime-directory selection (D162, client-only):** these client/control
+commands resolve the authority runtime directory in strict order: explicit
+`--runtime-dir DIR` (always wins; existing duplicate/invalid semantics and no
+privacy checks), else `PIKES_RUNTIME_DIR` (must be a non-empty absolute path;
+invalid values are rejected clearly), else bounded discovery under
+`$XDG_RUNTIME_DIR/pikes/` (requires non-empty absolute `XDG_RUNTIME_DIR`;
+immediate children only, bounded to 64 entries, no recursion; candidate must be
+a real non-symlink private directory owned by the current euid containing a
+real non-symlink `ctl.sock` Unix socket; liveness uses a bounded non-blocking
+connect/poll under a 250 ms total deadline; exactly one live candidate is used,
+zero returns a clear error with `--runtime-dir`/`PIKES_RUNTIME_DIR` guidance,
+and more than one returns the live count and requires explicit selection,
+never guessing). A launcher/user must place sessions under
+`$XDG_RUNTIME_DIR/pikes/<id>` or pass an explicit path/env. `capabilities`
+without `--runtime-dir` still renders the local canonical definitions,
+`diagnose --schema` remains runtime-free, and `session`/`session-supervisor`/
+`worker`/`omarchy-adapter` keep their existing explicit runtime behavior (no
+authority/session producer change).
 
 Without `--json`, the CLI prints a concise human summary derived from the
 canonical response; `--json` emits the canonical authority JSON unchanged
@@ -132,15 +153,18 @@ and 1 for `ok:false`/transport failure; `validate` reports `valid:false` with
 ### Client-only presentation commands (binary-only, not authority protocol)
 
 `pikes wait`, `pikes events --follow/--jsonl`, `pikes watch`, the shared help
-registry and static shell completions live only in the `pikes` binary
-(`src/cli/**`, excluded from trusted authority SLOC and absent from `pikes::*`).
-They poll the existing read-only `events`, `inspect` and `status` endpoints or
-render static client metadata; they add no authority protocol, watcher,
-thread, queue or policy behavior. Client-derived schemas (`pikes-wait/1`,
-`pikes-watch/1`, `pikes-status/1`) are convenience envelopes, not canonical
-authority control schemas.
+registry, static shell completions and bounded session discovery live only in
+the `pikes` binary (`src/cli/**`, excluded from trusted authority SLOC and
+absent from `pikes::*`). They poll the existing read-only `events`, `inspect`
+and `status` endpoints or render static client metadata; they add no authority
+protocol, watcher, thread, queue or policy behavior. Client-derived schemas
+(`pikes-wait/1`, `pikes-watch/1`, `pikes-status/1`) are convenience envelopes,
+not canonical authority control schemas. Session discovery (D162) resolves
+explicit `--runtime-dir`, then `PIKES_RUNTIME_DIR`, then exactly one unambiguous
+live private session under `$XDG_RUNTIME_DIR/pikes/`; zero/multiple candidates
+fail clearly and are never guessed.
 
-- `pikes wait --runtime-dir DIR --for worker-confirmed --transaction TXN |
+- `pikes wait [--runtime-dir DIR] --for worker-confirmed --transaction TXN |
   renderer-running [--epoch N] | locked | unlocked | content-changed --window ID
   --after GEN [--timeout DURATION] [--json] [--color auto|always|never]
   [--no-animation]`: polls at ~50 ms with a monotonic deadline (strict
@@ -160,7 +184,7 @@ authority control schemas.
   at ~8 Hz, cleared with carriage-return/spaces (never percentages or delay of
   fast completion); non-TTY, `--json`, `--no-animation` and `TERM=dumb` emit no
   spinner.
-- `pikes events --runtime-dir DIR [--since N] [--follow] [--jsonl] [--json]
+- `pikes events [--runtime-dir DIR] [--since N] [--follow] [--jsonl] [--json]
   [--interval-ms N] [--color ...] [--no-animation]`: without
   `--follow/--jsonl`, existing canonical behavior is unchanged. One-shot
   `--jsonl` sends one `events` request from `--since` (default 0) and prints
@@ -180,7 +204,7 @@ authority control schemas.
   closed fields in fixed order and `display_text` sanitization. Transport or
   parse errors go to stderr with exit 1; JSONL never emits ANSI/spinner even
   with `--color always`.
-- `pikes watch --runtime-dir DIR [--interval-ms N] [--once] [--json]
+- `pikes watch [--runtime-dir DIR] [--interval-ms N] [--once] [--json]
   [--color ...] [--no-animation]`: client polling of `ctl status` only (no
   authority watcher). `--once` renders exactly the `status` plain/pretty output
   (or compact `pikes-watch/1` JSON with `--json`); continuous mode prints the
@@ -202,9 +226,12 @@ authority control schemas.
   with help winning over other flags (`events --follow --help`,
   `status --help --json` stays plain help). Unknown help exits 1 with bounded
   sanitized stderr and empty stdout; normal plain/JSON runtime output and error
-  parsing are unchanged and `src/control_cli.rs` is untouched. Commands taking
-  `--runtime-dir DIR` document that it is currently required because there is
-  still no session discovery. `src/cli/completions.rs` renders static,
+  parsing are unchanged and `src/control_cli.rs` changes only two resolver call
+  sites (D162). Commands taking `--runtime-dir DIR` document accurate session
+  selection: explicit/env/one-unambiguous-live-discovery for `status`,
+  `wait`, `watch`, `events`, `inspect`, `validate`, `apply`, `rollback`,
+  `capture`, `input`, `diagnose` and `ctl`; explicit-only for `session` and
+  `omarchy-adapter`; explicit-query-only for `capabilities`. `src/cli/completions.rs` renders static,
   deterministic, bounded (below 64 KiB) bash (`_pikes` +
   `complete -F _pikes pikes`), zsh (`#compdef pikes`, `_arguments`/`compadd`)
   and fish (`complete -c pikes ...`) scripts from the same registry: `pikes

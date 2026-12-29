@@ -1048,10 +1048,7 @@ fn run_input_command(args: &[String]) -> Result<CliOutput, String> {
         .clone()
         .ok_or_else(|| "--session ID required for input".to_string())?;
     let actions = parse_input_actions(&flags)?;
-    let runtime_dir = flags
-        .runtime_dir
-        .as_deref()
-        .ok_or_else(|| "--runtime-dir DIR required".to_string())?;
+    let runtime_dir = crate::cli::resolve_runtime_dir(flags.runtime_dir.as_deref())?;
     let mut text = String::new();
     let mut exit_code = 0u8;
     for action in actions {
@@ -1066,7 +1063,7 @@ fn run_input_command(args: &[String]) -> Result<CliOutput, String> {
         if request.len() > MAX_CONTROL_REQUEST_BYTES {
             return Err("control request exceeds canonical bound".to_string());
         }
-        let response = ctl::control_request(runtime_dir, &request).map_err(|e| e.to_string())?;
+        let response = ctl::control_request(&runtime_dir, &request).map_err(|e| e.to_string())?;
         let value = validate_response_envelope(&response)
             .map_err(|e| format!("invalid control response: {e}"))?;
         let ok = value
@@ -1262,21 +1259,18 @@ pub fn run_command(name: &str, args: &[String]) -> Result<CliOutput, String> {
     let response = if name == "capabilities" && flags.runtime_dir.is_none() {
         format!("{}\n", render_capabilities())
     } else {
-        let runtime_dir = flags
-            .runtime_dir
-            .as_deref()
-            .ok_or_else(|| "--runtime-dir DIR required".to_string())?;
+        let runtime_dir = crate::cli::resolve_runtime_dir(flags.runtime_dir.as_deref())?;
         let request = command.render_request_json();
         if request.len() > MAX_CONTROL_REQUEST_BYTES {
             return Err("control request exceeds canonical bound".to_string());
         }
         if name == "capture" {
             let (text, fd) =
-                ctl::control_request_with_fd(runtime_dir, &request).map_err(|e| e.to_string())?;
+                ctl::control_request_with_fd(&runtime_dir, &request).map_err(|e| e.to_string())?;
             response_fd = fd;
             text
         } else {
-            ctl::control_request(runtime_dir, &request).map_err(|e| e.to_string())?
+            ctl::control_request(&runtime_dir, &request).map_err(|e| e.to_string())?
         }
     };
     let value = validate_response_envelope(&response)

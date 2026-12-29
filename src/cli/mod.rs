@@ -9,12 +9,14 @@
 mod completions;
 mod events;
 mod help;
+mod session;
 mod status;
 mod style;
 mod wait;
 mod watch;
 
 pub use help::run_early;
+pub(crate) use session::resolve_runtime_dir;
 
 use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
@@ -28,7 +30,7 @@ pub struct CliOutput {
     pub exit_code: u8,
 }
 
-const STATUS_USAGE: &str = "usage: pikes status [--runtime-dir DIR] [--json] [--color auto|always|never] [--no-animation]\n\nQueries the authority status endpoint and prints a client-derived report.\n--runtime-dir DIR is currently required (no session discovery yet).\n--color auto|always|never (default auto); --no-animation disables animation.\n";
+const STATUS_USAGE: &str = "usage: pikes status [--runtime-dir DIR] [--json] [--color auto|always|never] [--no-animation]\n\nQueries the authority status endpoint and prints a client-derived report.\n--runtime-dir DIR selects a session explicitly; otherwise PIKES_RUNTIME_DIR or exactly one\nunambiguous live session under $XDG_RUNTIME_DIR/pikes is used.\n--color auto|always|never (default auto); --no-animation disables animation.\n";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct CliOptions {
@@ -248,11 +250,8 @@ fn run_status(args: &[String]) -> Result<CliOutput, String> {
             exit_code: 0,
         });
     }
-    let runtime_dir = options
-        .runtime_dir
-        .as_deref()
-        .ok_or_else(|| "--runtime-dir DIR required".to_string())?;
-    let raw_status = pikes::ctl::status(runtime_dir).map_err(|error| error.to_string())?;
+    let runtime_dir = resolve_runtime_dir(options.runtime_dir.as_deref())?;
+    let raw_status = pikes::ctl::status(&runtime_dir).map_err(|error| error.to_string())?;
     let report = status::StatusReport::from_status(&raw_status);
     let text = if options.json {
         status::render_json(&report)

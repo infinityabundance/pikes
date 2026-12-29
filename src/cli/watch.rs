@@ -11,9 +11,9 @@ use std::time::Duration;
 
 use super::status::{self, StatusReport};
 use super::style::ColorChoice;
-use super::{resolve_style, take_value, CliOutput, CommonFlags};
+use super::{resolve_runtime_dir, resolve_style, take_value, CliOutput, CommonFlags};
 
-const WATCH_USAGE: &str = "usage: pikes watch --runtime-dir DIR [--interval-ms N] [--once] [--json] [--color auto|always|never] [--no-animation]\n\nPolls the authority status endpoint and prints the client-derived status report.\n--once prints one frame and exits; --interval-ms N (50..=5000, default 500) sets the poll interval.\nContinuous mode prints the first frame immediately, then only changed frames.\n--json emits one compact pikes-watch/1 line per frame with no ANSI.\n";
+const WATCH_USAGE: &str = "usage: pikes watch [--runtime-dir DIR] [--interval-ms N] [--once] [--json] [--color auto|always|never] [--no-animation]\n\nPolls the authority status endpoint and prints the client-derived status report.\n--runtime-dir DIR selects a session explicitly; otherwise PIKES_RUNTIME_DIR or exactly one\nunambiguous live session under $XDG_RUNTIME_DIR/pikes is used.\n--once prints one frame and exits; --interval-ms N (50..=5000, default 500) sets the poll interval.\nContinuous mode prints the first frame immediately, then only changed frames.\n--json emits one compact pikes-watch/1 line per frame with no ANSI.\n";
 
 const WATCH_SCHEMA: &str = "pikes-watch/1";
 const DEFAULT_INTERVAL_MS: u64 = 500;
@@ -131,10 +131,7 @@ pub(super) fn run_watch(args: &[String]) -> Result<CliOutput, String> {
             exit_code: 0,
         });
     }
-    let runtime_dir = options
-        .runtime_dir
-        .clone()
-        .ok_or_else(|| "--runtime-dir DIR required".to_string())?;
+    let runtime_dir = resolve_runtime_dir(options.runtime_dir.as_deref())?;
     if options.once {
         let raw = pikes::ctl::status(&runtime_dir).map_err(|error| error.to_string())?;
         let report = StatusReport::from_status(&raw);

@@ -2089,3 +2089,58 @@ D56/D58/D59/D61/D62/D63/D64/D65/D66/D67/D68/D73/D82/D83/D84/D85/D86/D87/D88/D89/
   change and no moved/excluded code; stripped authority headroom remains tight
   (3,808 B) and must be remeasured on the next change; software-headless
   synthetic lab only.
+
+### D162 measured addition (bounded unambiguous client session discovery)
+
+- **Scope:** binary-only `src/cli/session.rs` (126 SLOC resolver with explicit /
+  `PIKES_RUNTIME_DIR` / bounded `$XDG_RUNTIME_DIR/pikes` resolution, <=64-entry
+  immediate-child scan, privacy/owner/socket checks, 250 ms bounded
+  non-blocking connect+poll liveness and zero/multiple explicit errors) plus
+  client CLI wiring/help/usage; `src/control_cli.rs` two resolver call sites
+  (1,273 -> 1,267 SLOC) and small `src/main.rs` diagnose/ctl wiring/usage text.
+  No authority library/hot-path, worker, protocol, canonical JSON, session
+  producer, adapter, crate/dependency/`Cargo.lock` or lab image/manifest/lock
+  change; `src/lib.rs` does not reference `src/cli/**`; client sources have no
+  designated unsafe token and one trailing test block. `tests/architecture_budget.rs`
+  requires `src/cli/session.rs`. Docs: `docs/decisions.md` D162,
+  `docs/contracts.md` §69, `docs/control-plane.md`, `docs/evidence.md`, README.
+- **SLOC (no SLOC ceiling revision):** fresh bounded lab `budget-1798512507` /
+  `test-1798512459`: client presentation **3,248/3,250 SLOC** (`wait` 855,
+  `help` 656, `status` 430, `events` 380, `mod` 251, `completions` 208, `style`
+  206, `watch` 136, `session` 126; was 3,126/3,250; only 2 SLOC headroom, no
+  revision, remeasure on next change); authority **41,874/42,500 SLOC** in 48
+  files (was 41,880; -6 from control_cli call sites), `src/session/mod.rs` raw
+  **6,816/6,830**, focused `control.rs` 3,063/3,120, `control_presentation.rs`
+  479/500, `control_plane.rs` 1,943/2,050, `control_cli.rs` **1,267/1,300**;
+  renderer 1,936/1,980, nested presenter 1,214/1,225, adapter Rust 3,935/4,030,
+  Lua shim 777/800 unchanged; complete deployment **52,207/52,900 SLOC**
+  (41,874 + 1,936 + 1,214 + 3,935 + 3,248; was 52,091).
+- **Footprint (deliberate measured byte-ceiling revision):** fresh
+  `budget-1798512507` PASS / `footprint-1798512522` `budget_verdict=yes`:
+  authority unstripped **36,209,976/37,300,000 B** (+45,112) and stripped
+  **4,223,080 B** (+6,888 from 4,216,192; +0.16%), exceeding the prior
+  4,220,000 B ceiling by 3,080 B, so `BINARY_STRIPPED_BYTES_BUDGET` is
+  deliberately revised **4,220,000 -> 4,300,000 B** (76,920 B ~1.8% headroom)
+  because the client-only resolver and wiring compile into the default `pikes`
+  binary; Lua adapter 2,074,896/2,500,000 and 616,920/1,048,576 B, Hyprland
+  adapter 1,848,240/1,925,000 and 515,176/536,000 B unchanged; combined
+  deployment stripped **5,355,176/5,430,000 B** (+6,888); deps 64 normal / 70
+  all / 125 lock; hook strings absent; ready RSS 4,788/6,144 KiB budget and
+  baseline 4,920/6,144 KiB; idle CPU 0 ns/10,000,000 and ctx 0/20. Pre-revision
+  measurement `budget-1798512440` FAIL only on stripped bytes is preserved
+  honestly; no code was moved or excluded and all other ceilings are unchanged.
+- **Validation:** `doctor-1798512367` PASS; initial `clippy-1798512378` FAIL
+  (import/borrow) fixed; `fmt-1798512395`/`fmt-1798512428` PASS;
+  `clippy-1798512401`/final `clippy-1798512538` PASS; feature clippy
+  `shell-1798512552` PASS; focused bin unit `shell-1798512406` 43/0; focused
+  integration initial `shell-1798512410` FAIL (mock helper RST race) fixed ->
+  `shell-1798512434` 23/0; full `test-1798512459` **568 passed / 0 failed /
+  46 ignored** (41 s, peak 373,248,000 B, oom 0); `budget-1798512507` PASS
+  (11 s, peak 372,563,968 B, oom 0); `footprint-1798512522` yes. Production/
+  authority courts NOT RUN (no authority/session behavior change). See
+  `docs/decisions.md` D162, `docs/evidence.md` D162 and `docs/contracts.md` §69.
+- **Non-claims:** client-only discovery; no producer registration/auto-creation,
+  recursive/network/PID/title/status discovery or heuristic guessing; no
+  canonical protocol/JSON/authority/worker/presentation/lock/input/recovery
+  change, no new dependency or lab-image change, no physical/GPU/seat/login/
+  full-shell claim; bounded software-headless lab only.

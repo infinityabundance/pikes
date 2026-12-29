@@ -13,9 +13,11 @@ use std::time::Duration;
 use pikes::core::control::{push_json_string, ControlCommand, JsonValue};
 
 use super::style::{display_text, ColorChoice, Style};
-use super::{control_value, resolve_style, take_value, CliOutput, CommonFlags};
+use super::{
+    control_value, resolve_runtime_dir, resolve_style, take_value, CliOutput, CommonFlags,
+};
 
-const EVENTS_USAGE: &str = "usage: pikes events --runtime-dir DIR [--since N] [--follow] [--jsonl] [--json] [--interval-ms N] [--color auto|always|never] [--no-animation]\n\n--jsonl emits one compact canonical event record per line (no wrapper, no ANSI); event records have no \"type\" field.\nAn explicit resync control line {\"type\":\"resync\",\"required\":true,...} is emitted when history is incomplete.\n--follow tails the bounded authority event journal from --since N or from the current newest sequence.\n--follow --json and --jsonl --json are rejected.\n--interval-ms N (20..=1000, default 100) is the poll interval when caught up.\n";
+const EVENTS_USAGE: &str = "usage: pikes events [--runtime-dir DIR] [--since N] [--follow] [--jsonl] [--json] [--interval-ms N] [--color auto|always|never] [--no-animation]\n\n--runtime-dir DIR selects a session explicitly; otherwise PIKES_RUNTIME_DIR or exactly one\nunambiguous live session under $XDG_RUNTIME_DIR/pikes is used.\n--jsonl emits one compact canonical event record per line (no wrapper, no ANSI); event records have no \"type\" field.\nAn explicit resync control line {\"type\":\"resync\",\"required\":true,...} is emitted when history is incomplete.\n--follow tails the bounded authority event journal from --since N or from the current newest sequence.\n--follow --json and --jsonl --json are rejected.\n--interval-ms N (20..=1000, default 100) is the poll interval when caught up.\n";
 
 const DEFAULT_INTERVAL_MS: u64 = 100;
 const MIN_INTERVAL_MS: u64 = 20;
@@ -401,10 +403,7 @@ pub(super) fn run_events_command(args: &[String]) -> Result<CliOutput, String> {
             exit_code: 0,
         });
     }
-    let runtime_dir = options
-        .runtime_dir
-        .clone()
-        .ok_or_else(|| "--runtime-dir DIR required".to_string())?;
+    let runtime_dir = resolve_runtime_dir(options.runtime_dir.as_deref())?;
     if options.follow {
         return run_follow(&runtime_dir, &options);
     }

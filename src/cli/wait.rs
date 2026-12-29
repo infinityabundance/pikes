@@ -14,9 +14,11 @@ use std::time::{Duration, Instant};
 use pikes::core::control::{push_json_string, ControlCommand, InspectTarget, JsonValue};
 
 use super::style::{display_text, parse_duration, ColorChoice, Spinner, Style};
-use super::{control_value, resolve_style, take_value, CliOutput, CommonFlags};
+use super::{
+    control_value, resolve_runtime_dir, resolve_style, take_value, CliOutput, CommonFlags,
+};
 
-const WAIT_USAGE: &str = "usage: pikes wait --runtime-dir DIR --for CONDITION [CONDITION FLAGS] [--timeout DURATION] [--json] [--color auto|always|never] [--no-animation]\n\nConditions:\n  --for worker-confirmed --transaction TXN\n  --for renderer-running [--epoch N]\n  --for locked | --for unlocked\n  --for content-changed --window ID --after GEN\n--timeout DURATION (default 5s, max 300s; strict ms|s|m)\nExit codes: 0 satisfied, 1 error/rejected/unsupported/resync_required, 2 superseded, 124 timeout.\nOutput is structured on stdout for success, superseded, resync_required and timeout.\n";
+const WAIT_USAGE: &str = "usage: pikes wait [--runtime-dir DIR] --for CONDITION [CONDITION FLAGS] [--timeout DURATION] [--json] [--color auto|always|never] [--no-animation]\n\n--runtime-dir DIR selects a session explicitly; otherwise PIKES_RUNTIME_DIR or exactly one\nunambiguous live session under $XDG_RUNTIME_DIR/pikes is used.\nConditions:\n  --for worker-confirmed --transaction TXN\n  --for renderer-running [--epoch N]\n  --for locked | --for unlocked\n  --for content-changed --window ID --after GEN\n--timeout DURATION (default 5s, max 300s; strict ms|s|m)\nExit codes: 0 satisfied, 1 error/rejected/unsupported/resync_required, 2 superseded, 124 timeout.\nOutput is structured on stdout for success, superseded, resync_required and timeout.\n";
 
 const WAIT_SCHEMA: &str = "pikes-wait/1";
 const DEFAULT_TIMEOUT_MS: u64 = 5_000;
@@ -868,10 +870,7 @@ pub(super) fn run_wait(args: &[String]) -> Result<CliOutput, String> {
             exit_code: 0,
         });
     }
-    let runtime_dir = raw
-        .runtime_dir
-        .clone()
-        .ok_or_else(|| "--runtime-dir DIR required".to_string())?;
+    let runtime_dir = resolve_runtime_dir(raw.runtime_dir.as_deref())?;
     let condition = build_condition(&raw)?;
     let (style, stdout_is_tty) = resolve_style(raw.color, raw.no_animation);
     let spinner_enabled = !raw.json && stdout_is_tty && style.animation;

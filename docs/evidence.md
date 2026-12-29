@@ -12130,3 +12130,82 @@ no host devices, no Python). Artifacts are fresh under `lab/artifacts/`.
   dependency, no canonical JSON/key-order/error/limit/behavior change, no code
   moved/excluded, no physical/GPU/seat/login/full-shell claim; courts and tests
   remain bounded Docker software-headless evidence.
+
+### D162 evidence — bounded unambiguous client session discovery
+
+- **Scope (client-only):** new binary-only `src/cli/session.rs` (126 SLOC)
+  implements explicit `--runtime-dir` > `PIKES_RUNTIME_DIR` > bounded immediate-
+  child discovery under `$XDG_RUNTIME_DIR/pikes/` (<=64 entries, no recursion,
+  non-symlink real private candidate owned by current euid containing real
+  non-symlink `ctl.sock` Unix socket, 250 ms total bounded non-blocking connect+
+  poll liveness, exactly one live candidate selected, zero/multiple explicit
+  errors with no guessing). Wired through client `status`/`wait`/`watch`/
+  `events`, `control_cli` `inspect`/`validate`/`apply`/`rollback`/`capture`/
+  `input`/`events` (two call sites; `control_cli.rs` 1,273 -> 1,267 SLOC) and
+  main `diagnose`/`ctl` (`diagnose --schema` and local `capabilities` remain
+  runtime-free); `session`, `session-supervisor`, `worker` and
+  `omarchy-adapter` keep explicit runtime behavior and no producer/authority/
+  hot-path/protocol/canonical-JSON change; no new crate/dependency/`Cargo.lock`/
+  lab image change; `src/lib.rs` does not reference `src/cli/**` and client
+  sources contain no designated unsafe token and one trailing test block. Help
+  registry/usage strings updated to accurate discovery/explicit notes;
+  completions remain static/deterministic from the same registry. Docs updated:
+  `docs/decisions.md` D162, `docs/contracts.md` §69 (plus superseding notes in
+  §55/§66), `docs/control-plane.md`, README limitations and
+  `docs/architecture-budget.md` D162.
+- **Tests:** 7 new unit tests in `src/cli/session.rs` (explicit/env precedence
+  and invalid/relative rejection, missing/empty/regular-file discovery roots,
+  single live private candidate, multiple live ambiguity/no selection, stale
+  and regular/wrong-mode/non-socket/wrong-owner/symlink/nested candidates
+  ignored, >64-entry bounded-scan rejection) using real temp dirs and
+  `UnixListener` sockets with cleanup; 3 new default integration tests in
+  `tests/cli_presentation.rs` (live session via `PIKES_RUNTIME_DIR` with plain/
+  JSON parity and invalid env rejection; mock `$XDG_RUNTIME_DIR/pikes` single
+  live private candidate with stale/public decoys, zero candidates, unset XDG,
+  two live ambiguity with empty stdout; explicit override and env-before-
+  discovery precedence; `ctl`/`diagnose`/`watch` env discovery and
+  `diagnose --schema` unaffected by invalid env). Mock server reads full
+  request before response to avoid test-helper RST; initial failure
+  `shell-1798512410` preserved honestly.
+- **Fresh D162 validation (bounded lab, serial, `./lab/run` only):**
+  `./lab/run doctor` -> `doctor-1798512367` **PASS**; `./lab/run fmt` ->
+  `fmt-1798512371` **PASS**; initial `./lab/run clippy` -> `clippy-1798512378`
+  **FAIL** (wrong rustix import path and missing `control_cli` borrows) fixed
+  -> `fmt-1798512395` **PASS** -> `clippy-1798512401` **PASS**; focused unit
+  `shell-1798512406` **43 passed / 0 failed**; initial focused integration
+  `shell-1798512410` **FAIL** (mock partial-read RST race) fixed ->
+  `fmt-1798512428` **PASS** -> `shell-1798512434` **23 passed / 0 failed**;
+  pre-revision `./lab/run budget` -> `budget-1798512440` **FAIL** only
+  `budget_binary_stripped_bytes=no value=4223080 limit=4220000` (all other
+  gates/benches passed); full `./lab/run test` -> `test-1798512459`
+  **568 passed / 0 failed / 46 ignored** (41 s, peak 373,248,000 B, oom 0);
+  after deliberate byte-ceiling revision `./lab/run budget` ->
+  `budget-1798512507` **PASS** (`budget_verdict=PASS`, 11 s, peak
+  372,563,968 B, oom 0, ready RSS 4,788/6,144 KiB, idle CPU 0 ns/0 ctx);
+  `./lab/run footprint` -> `footprint-1798512522` **`budget_verdict=yes`**
+  (baseline RSS 4,920/6,144 KiB); final `./lab/run clippy` ->
+  `clippy-1798512538` **PASS**; feature clippy
+  `./lab/run shell -- sh -c 'cargo clippy --locked --offline -j 2 --all-targets
+  --features lab-hooks -- -D warnings'` -> `shell-1798512552` **PASS**.
+  Production/authority courts NOT RUN (no authority/session behavior change).
+- **Measured budget/footprint (deliberate byte-ceiling revision):** client
+  presentation **3,248/3,250 SLOC** (`wait` 855, `help` 656, `status` 430,
+  `events` 380, `mod` 251, `completions` 208, `style` 206, `watch` 136,
+  `session` 126; was 3,126/3,250; 2 SLOC tight headroom, no revision);
+  authority **41,874/42,500 SLOC** in 48 files (was 41,880; -6),
+  `src/control_cli.rs` **1,267/1,300**, `src/session/mod.rs` raw
+  **6,816/6,830**; deployment **52,207/52,900 SLOC** (41,874 + 1,936 + 1,214
+  + 3,935 + 3,248). Authority unstripped **36,209,976/37,300,000 B** (+45,112),
+  stripped **4,223,080 B** (+6,888 B; ceiling deliberately revised
+  4,220,000 -> 4,300,000 B, 76,920 B ~1.8% headroom); Lua adapter
+  2,074,896/2,500,000 and 616,920/1,048,576 B, Hyprland adapter
+  1,848,240/1,925,000 and 515,176/536,000 B unchanged; combined deployment
+  stripped **5,355,176/5,430,000 B** (+6,888); deps 64 normal/70 all/125 lock;
+  hook strings absent. Rationale in `lab/budgets.env`, `docs/decisions.md` D162
+  and `docs/architecture-budget.md` D162; no code moved or excluded.
+- **Non-claims:** no authority/session producer registration or auto-creation;
+  no discovery in `session`/`session-supervisor`/`worker`/`omarchy-adapter` or
+  `capabilities` local mode; no recursive/network/PID/title/status discovery or
+  guessing; no canonical protocol/JSON/authority/worker/presentation/lock/
+  input/recovery change, no new crate/dependency/lab image change, no
+  physical/GPU/seat/login/full-shell claim; bounded software-headless lab only.

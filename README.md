@@ -160,9 +160,8 @@ and `./lab/run help`.
 
 - **Drop-in compatibility is OPEN / NOT MET** and the current checkout is a
   bounded, headless software-only laboratory implementation.
-- No physical GPU/DRM/KMS/scanout, physical input/seat/logind/VT/PAM/login or
-  session discovery; guest DRM/seat courts are synthetic QEMU TCG evidence
-  only.
+- No physical GPU/DRM/KMS/scanout, physical input/seat/logind/VT/PAM/login;
+  guest DRM/seat courts are synthetic QEMU TCG evidence only.
 - No full Hyprland config/window-rule/monitor/multi-output/fractional-scaling/
   IME/Xwayland support. Only a bounded external real-Lua
   adapter and a closed Hyprland IPC/`hyprctl` subset exist, and the Hyprland
@@ -174,6 +173,12 @@ and `./lab/run help`.
   pinned optional layer for the bounded court. Mousepad is absent / NOT RUN.
 - No visual effects implementation (animations/rounding/blur are renderer-owned
   and not implemented).
+- **CLI session discovery is bounded and local only:** client commands use an
+  explicit `--runtime-dir DIR`, then `PIKES_RUNTIME_DIR`, then exactly one
+  unambiguous live private session under `$XDG_RUNTIME_DIR/pikes/<id>` (zero
+  or multiple live sessions return a clear error and are never guessed). The
+  launcher/user must place sessions there or pass a path; there is no
+  automatic session registration, recursive/network discovery or daemon.
 - No model runtime or LLM inference; the optional local Propose/diagnostic
   stage and general config transactions are NOT IMPLEMENTED.
 - No physical, accelerated or hardware recovery claim; only software-headless

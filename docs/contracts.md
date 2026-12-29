@@ -8657,8 +8657,9 @@ accelerated paths.
   ~120ms, ASCII ~8Hz, stops immediately and never displays fake percentages
   or delays fast completion. `--help` exits 0 for the new commands; errors
   exit 1 with no partial stdout/JSON.
-- **`pikes status`.** Required `--runtime-dir DIR`; selects only existing
-  `ctl status` fields and applies fail-closed health precedence: locked
+- **`pikes status`.** Runtime directory via explicit `--runtime-dir DIR`,
+  `PIKES_RUNTIME_DIR`, or D162 bounded unambiguous discovery (§69); selects
+  only existing `ctl status` fields and applies fail-closed health precedence: locked
   (`locked=1` or missing/non-unlocked `lock_phase`) -> degraded
   (`phase=degraded`/`presenter_closed=1`) -> starting -> recovering
   (`phase=recovering`/`restoring=1`) -> operational (`phase=running`) ->
@@ -8667,7 +8668,7 @@ accelerated paths.
   `status ok=true health=...` (no ANSI); TTY uses a bounded styled block;
   `--json` is one compact line
   `{"ok":true,"op":"status","schema":"pikes-status/1",...}`.
-- **`pikes wait`.** `--runtime-dir DIR --for CONDITION [flags] [--timeout
+- **`pikes wait`.** `[--runtime-dir DIR] --for CONDITION [flags] [--timeout
   DURATION] [--json] [--color ...] [--no-animation]`. Conditions:
   `worker-confirmed --transaction TXN` (scans retained journal from
   `oldest_sequence-1`, bounded 16 pages/2048 events, matches
@@ -8700,7 +8701,7 @@ accelerated paths.
   `resync_required ...` on stderr for human output) before continuing from
   `oldest_sequence.saturating_sub(1)`. `--follow --json` and `--jsonl --json`
   are rejected. JSONL never contains ANSI/spinner; errors stderr/exit 1.
-- **`pikes watch`.** `--runtime-dir DIR [--interval-ms N] [--once] [--json]
+- **`pikes watch`.** `[--runtime-dir DIR] [--interval-ms N] [--once] [--json]
   [--color ...] [--no-animation]`; polls `ctl status` only. `--once` matches
   `status` plain/pretty or emits compact `pikes-watch/1` JSON; continuous
   prints the first frame immediately then only changed selected reports
@@ -8710,7 +8711,8 @@ accelerated paths.
   spinner, screen clear or alternate screen; errors stderr/exit 1.
 - **Non-claims / bounds.** No PTY-based interactive TTY test (policy/spinner
   unit-tested, `--color always`/non-TTY integration tested); no full-screen
-  TTY dashboard; no session discovery (`--runtime-dir` required); pre-existing
+  TTY dashboard; D145 shipped no session discovery (D162 later adds bounded
+  unambiguous client discovery, §69); pre-existing
   control commands keep original plain/TTY output; no shell completions or
   per-command help for pre-existing commands; Ctrl+C uses default signal
   termination (no explicit handler, no raw mode/cursor hide/alternate
@@ -9635,8 +9637,9 @@ accelerated paths.
   contains `usage: pikes <command>` plus that command's summary, options,
   subcommands and `-h, --help`; it is plain ASCII/UTF-8, bounded, has no ANSI
   and performs no environment/filesystem lookup. Commands with `--runtime-dir`
-  include the honest note `--runtime-dir DIR is currently required (no
-  session discovery yet)`; no session discovery is claimed or implemented.
+  include accurate notes: explicit/env/one-unambiguous-live-discovery for
+  discovery commands (D162/§69), explicit-only for `session`/`omarchy-adapter`,
+  and explicit-query-only for `capabilities`.
 - **Completion contract.** `pikes completions <bash|zsh|fish>` writes a
   deterministic static script to stdout and exits 0 (empty stderr); missing,
   unknown or extra arguments exit 1 with clear bounded stderr and empty stdout.
@@ -9682,7 +9685,8 @@ accelerated paths.
   1,848,240/1,925,000 and 515,176/536,000 B unchanged; deps 64 normal/70 all/
   125 lock; ready RSS 4,720/6,144 KiB budget and baseline 4,624/6,144 KiB;
   idle CPU 0 ns/ctx 0; hook strings absent.
-- **Non-claims.** No session discovery; no completion execution in an
+- **Non-claims.** D157 shipped no session discovery (D162 later adds bounded
+  unambiguous client discovery, §69); no completion execution in an
   interactive shell, no dynamic completion functions/calls, no command
   execution, file writes, config autodetection, environment/user data or ANSI
   in scripts; static token hints only (not a full option parser); no canonical
@@ -9914,3 +9918,81 @@ accelerated paths.
   signed negative popup coordinates reject/redirect instead of delivering
   popup-local input; out-of-hierarchy coordinates are accepted; lock allows
   capture/injection; or any budget/footprint ceiling is exceeded.
+
+## 69. Bounded unambiguous client session discovery (D162)
+
+- **Scope / boundary.** Binary-only `src/cli/session.rs` plus client CLI
+  wiring/help/usage; it is included by `src/main.rs` via `mod cli;`, never by
+  `src/lib.rs`, and contains neither the designated unsafe token nor more than
+  one trailing inline test block. No authority library, hot path, control
+  protocol, canonical JSON/plain runtime output, session producer or worker
+  behavior changes; no new crate/dependency/`Cargo.lock` package or lab
+  image/manifest/lock change. `src/control_cli.rs` changes only two resolver
+  call sites; `src/main.rs` changes diagnose/ctl runtime resolution and usage
+  text. `capabilities` without `--runtime-dir` keeps its local canonical-
+  definitions output; `diagnose --schema` stays valid without runtime; the
+  `session`, `session-supervisor`, `worker` and `omarchy-adapter` commands keep
+  their existing explicit runtime behavior. A launcher or user places sessions
+  under `$XDG_RUNTIME_DIR/pikes/<id>` or passes an explicit path/environment
+  variable; discovery never creates/registers sessions.
+- **Resolution order.** (1) Explicit `--runtime-dir DIR` always wins with
+  existing duplicate/invalid semantics and without discovery privacy checks.
+  (2) Else `PIKES_RUNTIME_DIR` must be a non-empty absolute path; invalid
+  (empty/relative) values are rejected clearly without silent fallback, and
+  valid values are used directly (no discovery-root privacy/liveness checks).
+  (3) Else `XDG_RUNTIME_DIR` must be set to a non-empty absolute path; invalid/
+  unset values return an explicit error instructing to pass `--runtime-dir DIR`
+  or set `PIKES_RUNTIME_DIR`. Discovery scans only immediate children of
+  `$XDG_RUNTIME_DIR/pikes/`, bounded to at most 64 entries with no recursion;
+  a missing, inaccessible, symlink or non-directory root is treated as zero
+  candidates with a clear error (no fallback guessing), and entry overflow
+  fails closed. Each candidate must be a real non-symlink directory owned by
+  the current effective UID with private mode (`mode & 0o077 == 0`) containing
+  `ctl.sock` as a real non-symlink Unix socket. Liveness uses a bounded
+  non-blocking Unix-socket connect with bounded `poll` under a 250 ms total
+  discovery deadline; only live sockets count and no response/title data is
+  parsed or printed. Exactly one live candidate is returned. Zero live
+  candidates return `no live Pikes session found under
+  $XDG_RUNTIME_DIR/pikes; --runtime-dir DIR required: pass --runtime-dir DIR or
+  set PIKES_RUNTIME_DIR` (exit 1, no stdout). More than one returns a clear
+  error containing the live count and requiring explicit `--runtime-dir DIR`
+  or `PIKES_RUNTIME_DIR` (never guesses).
+- **Applied commands.** `status`, `wait`, `watch`, `events` (both client
+  presentation and control fallback), `inspect`, `validate`, `apply`,
+  `rollback`, `capture`, `input`, `diagnose` and `ctl` use the resolver when
+  `--runtime-dir` is omitted; explicit paths are unchanged. Help/completions
+  accurately document discovery for those commands, explicit-only selection
+  for `session`/`omarchy-adapter`, and explicit-only behavior for
+  `capabilities` authority queries; completions remain static/deterministic.
+- **Tests and evidence.** `src/cli/session.rs` has seven unit tests with real
+  temp directories and `UnixListener` sockets covering explicit/env
+  precedence/validation, missing/empty/zero roots, single live private
+  candidate selection, multiple live ambiguity/no selection,
+  stale/regular-file/wrong-mode/non-socket/symlink/wrong-owner/nested candidates
+  ignored, >64-entry bound and invalid XDG/env errors. `tests/cli_presentation.rs`
+  adds three default integration tests covering live session discovery via
+  `PIKES_RUNTIME_DIR` (plain/JSON parity, invalid env), live mock discovery
+  under `$XDG_RUNTIME_DIR/pikes` (single live private candidate with decoys,
+  zero candidates, unset XDG, two live ambiguity with no stdout), explicit
+  override over invalid env/ambiguous discovery, and `ctl`/`diagnose`/`watch`
+  env discovery with `diagnose --schema` unaffected. Fresh bounded lab:
+  `test-1798512459` 568 passed/0 failed/46 ignored; `budget-1798512507` PASS;
+  `footprint-1798512522` `budget_verdict=yes`; see D162 and `docs/evidence.md`.
+- **Budget / footprint.** Client presentation **3,248/3,250 SLOC** (2 SLOC
+  headroom; no client revision), authority **41,874/42,500 SLOC** in 48 files,
+  `control_cli.rs` 1,267/1,300, deployment **52,207/52,900 SLOC**; authority
+  unstripped 36,209,976/37,300,000 B; stripped 4,223,080 B with deliberate
+  measured ceiling revision `BINARY_STRIPPED_BYTES_BUDGET` 4,220,000 ->
+  4,300,000 B (76,920 B ~1.8% headroom); deployment stripped 5,355,176/
+  5,430,000 B; adapter binaries unchanged; deps 64/70/125; ready RSS 4,788/
+  6,144 KiB, baseline 4,920/6,144 KiB, idle CPU 0 ns/ctx 0.
+- **Non-claims / reverse-if.** No discovery/registration in session
+  producers, no recursive/network/process/PID/title discovery, no heuristic
+  selection or guessing, no canonical protocol/JSON/authority/worker/
+  presentation/lock/input/recovery change, no physical/GPU/seat/login/full-
+  shell claim. Reverse if discovery selects an invalid/stale/non-private/
+  non-symlink-safe/wrong-owner candidate, exceeds the bounded immediate-child
+  scan, guesses among multiple live sessions, silently falls back on invalid
+  env/XDG values, loses explicit/env precedence, applies discovery checks to
+  explicit paths, breaks `capabilities` local mode or `diagnose --schema`, or
+  exceeds any budget/footprint ceiling.

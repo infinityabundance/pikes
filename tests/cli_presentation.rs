@@ -7,10 +7,15 @@ mod common;
 
 use std::collections::BTreeMap;
 use std::fs::File;
-use std::io::Read;
+use std::io::{Read, Write};
+use std::net::Shutdown;
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use common::{wait_until, LockFixtureClient, SessionProc, WmFixtureClient};
@@ -538,12 +543,136 @@ impl Drop for ChildProc {
     }
 }
 
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(name: &str) -> Self {
+        let path = std::env::temp_dir().join(format!(
+            "pikes-cli-{name}-{}-{}",
+            std::process::id(),
+            NEXT_TEMP.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&path);
+        std::fs::create_dir_all(&path).expect("create temp dir");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700))
+            .expect("private temp dir");
+        Self(path)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+
+    fn session_dir(&self, id: &str, mode: u32) -> PathBuf {
+        let dir = self.0.join("pikes").join(id);
+        std::fs::create_dir_all(&dir).expect("create mock session dir");
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(mode))
+            .expect("set mock session mode");
+        dir
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+const MOCK_STATUS_RESPONSE: &str = "ok\nphase=running\npresenter=worker\nworker_presenter=software\npresenter_preferred=software\nepoch=3\nworkspace=7\nworkspace_count=10\nwm_enabled=1\nwm_windows=2\nlock_phase=unlocked\nlocked=0\nrestarts=0\nrestoring=0\nlayout_generation=4\nscene_generation=5\nscene_acked_generation=5\n";
+
+struct MockStatusServer {
+    socket: PathBuf,
+    stop: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl MockStatusServer {
+    fn start(dir: &Path) -> Self {
+        let socket = dir.join("ctl.sock");
+        let listener = UnixListener::bind(&socket).expect("bind mock ctl.sock");
+        let stop = Arc::new(AtomicBool::new(false));
+        let thread_stop = Arc::clone(&stop);
+        let thread = std::thread::spawn(move || {
+            while !thread_stop.load(Ordering::SeqCst) {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                if thread_stop.load(Ordering::SeqCst) {
+                    break;
+                }
+                let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
+                let mut buf = [0u8; 256];
+                let mut count = 0usize;
+                loop {
+                    match stream.read(&mut buf[count..]) {
+                        Ok(0) => break,
+                        Ok(read) => {
+                            count += read;
+                            if buf[..count].contains(&b'\n') || count == buf.len() {
+                                break;
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
+                if buf[..count].starts_with(b"status") {
+                    let _ = stream.write_all(MOCK_STATUS_RESPONSE.as_bytes());
+                    let _ = stream.flush();
+                }
+                let _ = stream.shutdown(Shutdown::Write);
+            }
+        });
+        Self {
+            socket,
+            stop,
+            thread: Some(thread),
+        }
+    }
+}
+
+impl Drop for MockStatusServer {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        let _ = UnixStream::connect(&self.socket);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
 fn run_raw_pikes(args: &[&str]) -> Output {
     let mut command = Command::new(env!("CARGO_BIN_EXE_pikes"));
     command.args(args);
     command.env("TERM", "xterm-256color");
     command.env_remove("NO_COLOR");
     command.output().expect("run pikes")
+}
+
+fn env_pikes(
+    name: &str,
+    runtime: Option<&Path>,
+    extra: &[&str],
+    xdg: Option<&Path>,
+    pikes_env: Option<&str>,
+) -> Command {
+    let mut command = pikes_command(name, runtime, extra);
+    match xdg {
+        Some(path) => {
+            command.env("XDG_RUNTIME_DIR", path);
+        }
+        None => {
+            command.env_remove("XDG_RUNTIME_DIR");
+        }
+    }
+    match pikes_env {
+        Some(value) => {
+            command.env("PIKES_RUNTIME_DIR", value);
+        }
+        None => {
+            command.env_remove("PIKES_RUNTIME_DIR");
+        }
+    }
+    command
 }
 
 fn pikes_command(name: &str, runtime: Option<&Path>, extra: &[&str]) -> Command {
@@ -1816,4 +1945,263 @@ fn completions_reject_missing_unknown_and_extra_arguments() {
         );
         assert!(!stderr.contains("panicked"));
     }
+}
+
+#[test]
+fn status_env_and_explicit_selection_precedence() {
+    let sess = SessionProc::launch_wm(1000, 3000, None);
+    sess.wait_epoch_running(1, T);
+    let direct = success_fields(&sess.runtime_dir, &[]);
+    let runtime_text = sess.runtime_dir.to_str().expect("runtime path utf8");
+
+    let env_output = env_pikes("status", None, &[], None, Some(runtime_text))
+        .output()
+        .expect("run status with PIKES_RUNTIME_DIR");
+    assert!(
+        env_output.status.success(),
+        "env status failed: {}",
+        stderr_of(&env_output)
+    );
+    assert!(stderr_of(&env_output).is_empty());
+    let env_fields = parse_plain_fields(&stdout_of(&env_output));
+    for key in [
+        "health",
+        "phase",
+        "presenter",
+        "worker_presenter",
+        "worker_epoch",
+        "workspace",
+        "lock_phase",
+        "locked",
+        "authority_session_id",
+        "layout_generation",
+        "scene_generation",
+    ] {
+        assert_eq!(field(&env_fields, key), field(&direct, key), "field {key}");
+    }
+
+    let env_json = env_pikes("status", None, &["--json"], None, Some(runtime_text))
+        .output()
+        .expect("run status --json with PIKES_RUNTIME_DIR");
+    assert!(env_json.status.success());
+    assert!(stderr_of(&env_json).is_empty());
+    let value = parse_json_line(&stdout_of(&env_json));
+    assert_eq!(
+        value.field("op").and_then(JsonValue::as_str),
+        Some("status")
+    );
+    assert_eq!(
+        value.field("schema").and_then(JsonValue::as_str),
+        Some("pikes-status/1")
+    );
+    assert_eq!(
+        value.field("workspace").and_then(JsonValue::as_u64),
+        field(&direct, "workspace").parse::<u64>().ok()
+    );
+    assert_eq!(
+        value.field("phase").and_then(JsonValue::as_str),
+        Some(field(&direct, "phase"))
+    );
+
+    for bad in ["", "relative/path"] {
+        let invalid = env_pikes("status", None, &[], None, Some(bad))
+            .output()
+            .expect("run status with invalid PIKES_RUNTIME_DIR");
+        assert_eq!(invalid.status.code(), Some(1), "bad env {bad:?}");
+        assert!(stdout_of(&invalid).is_empty());
+        let stderr = stderr_of(&invalid);
+        assert!(stderr.contains("invalid PIKES_RUNTIME_DIR"), "{stderr}");
+        assert!(stderr.contains("absolute"), "{stderr}");
+        assert!(!stderr.contains("panicked"));
+    }
+
+    let explicit = env_pikes(
+        "status",
+        Some(&sess.runtime_dir),
+        &[],
+        Some(Path::new("/nonexistent/xdg-for-explicit")),
+        Some("relative/invalid"),
+    )
+    .output()
+    .expect("run explicit status with invalid env");
+    assert!(
+        explicit.status.success(),
+        "explicit runtime dir must win: {}",
+        stderr_of(&explicit)
+    );
+    assert!(stderr_of(&explicit).is_empty());
+    let explicit_fields = parse_plain_fields(&stdout_of(&explicit));
+    assert_eq!(field(&explicit_fields, "phase"), field(&direct, "phase"));
+    assert_eq!(
+        field(&explicit_fields, "workspace"),
+        field(&direct, "workspace")
+    );
+
+    let ambiguous_tree = TempDir::new("env-discovery-precedence");
+    let one = ambiguous_tree.session_dir("one", 0o700);
+    let _one_server = MockStatusServer::start(&one);
+    let two = ambiguous_tree.session_dir("two", 0o700);
+    let _two_server = MockStatusServer::start(&two);
+    let env_beats_discovery = env_pikes(
+        "status",
+        None,
+        &[],
+        Some(ambiguous_tree.path()),
+        Some(runtime_text),
+    )
+    .output()
+    .expect("run status with env before discovery");
+    assert!(env_beats_discovery.status.success());
+    assert!(stderr_of(&env_beats_discovery).is_empty());
+    let precedence_fields = parse_plain_fields(&stdout_of(&env_beats_discovery));
+    assert_eq!(field(&precedence_fields, "workspace"), "1");
+}
+
+#[test]
+fn status_bounded_discovery_selects_one_live_private_candidate_and_rejects_zero_or_many() {
+    let tree = TempDir::new("discovery-single");
+    let live = tree.session_dir("live", 0o700);
+    let _live_server = MockStatusServer::start(&live);
+    let stale = tree.session_dir("stale", 0o700);
+    {
+        let _listener = UnixListener::bind(stale.join("ctl.sock")).expect("stale socket");
+    }
+    let public = tree.session_dir("public", 0o755);
+    let _public_server = MockStatusServer::start(&public);
+
+    let plain = env_pikes("status", None, &[], Some(tree.path()), None)
+        .output()
+        .expect("run status with discovery");
+    assert!(
+        plain.status.success(),
+        "discovered status failed: {}",
+        stderr_of(&plain)
+    );
+    assert!(stderr_of(&plain).is_empty());
+    let fields = parse_plain_fields(&stdout_of(&plain));
+    assert_eq!(field(&fields, "health"), "operational");
+    assert_eq!(field(&fields, "phase"), "running");
+    assert_eq!(field(&fields, "presenter"), "worker");
+    assert_eq!(field(&fields, "worker_presenter"), "software");
+    assert_eq!(field(&fields, "worker_epoch"), "3");
+    assert_eq!(field(&fields, "workspace"), "7");
+    assert_eq!(field(&fields, "lock_phase"), "unlocked");
+    assert_eq!(field(&fields, "locked"), "0");
+
+    let json = env_pikes("status", None, &["--json"], Some(tree.path()), None)
+        .output()
+        .expect("run discovered status --json");
+    assert!(json.status.success());
+    assert!(stderr_of(&json).is_empty());
+    let value = parse_json_line(&stdout_of(&json));
+    assert_eq!(
+        value.field("schema").and_then(JsonValue::as_str),
+        Some("pikes-status/1")
+    );
+    assert_eq!(
+        value.field("workspace").and_then(JsonValue::as_u64),
+        Some(7)
+    );
+    assert_eq!(
+        value.field("phase").and_then(JsonValue::as_str),
+        Some("running")
+    );
+
+    let zero_tree = TempDir::new("discovery-zero");
+    std::fs::create_dir_all(zero_tree.path().join("pikes")).expect("empty discovery root");
+    let zero = env_pikes("status", None, &[], Some(zero_tree.path()), None)
+        .output()
+        .expect("run status with zero candidates");
+    assert_eq!(zero.status.code(), Some(1));
+    assert!(stdout_of(&zero).is_empty());
+    let stderr = stderr_of(&zero);
+    assert!(
+        stderr.contains("no live Pikes session found under $XDG_RUNTIME_DIR/pikes"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("pass --runtime-dir DIR or set PIKES_RUNTIME_DIR"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("panicked"));
+
+    let no_xdg = env_pikes("status", None, &[], None, None)
+        .output()
+        .expect("run status without XDG_RUNTIME_DIR");
+    assert_eq!(no_xdg.status.code(), Some(1));
+    assert!(stdout_of(&no_xdg).is_empty());
+    let stderr = stderr_of(&no_xdg);
+    assert!(stderr.contains("XDG_RUNTIME_DIR"), "{stderr}");
+    assert!(stderr.contains("--runtime-dir DIR required"), "{stderr}");
+    assert!(!stderr.contains("panicked"));
+
+    let ambiguous = TempDir::new("discovery-many");
+    let first = ambiguous.session_dir("alpha", 0o700);
+    let _first_server = MockStatusServer::start(&first);
+    let second = ambiguous.session_dir("beta", 0o700);
+    let _second_server = MockStatusServer::start(&second);
+    let many = env_pikes("status", None, &[], Some(ambiguous.path()), None)
+        .output()
+        .expect("run status with two live candidates");
+    assert_eq!(many.status.code(), Some(1));
+    assert!(stdout_of(&many).is_empty());
+    let stderr = stderr_of(&many);
+    assert!(stderr.contains("2 live Pikes sessions"), "{stderr}");
+    assert!(stderr.contains("ambiguous"), "{stderr}");
+    assert!(stderr.contains("--runtime-dir DIR"), "{stderr}");
+    assert!(stderr.contains("PIKES_RUNTIME_DIR"), "{stderr}");
+    assert!(!stderr.contains("panicked"));
+}
+
+#[test]
+fn diagnose_ctl_and_watch_discover_session_from_env() {
+    let sess = SessionProc::launch_wm(1000, 3000, None);
+    sess.wait_epoch_running(1, T);
+    let runtime_text = sess.runtime_dir.to_str().expect("runtime path utf8");
+
+    let ctl = env_pikes("ctl", None, &["status"], None, Some(runtime_text))
+        .output()
+        .expect("run ctl status with PIKES_RUNTIME_DIR");
+    assert!(
+        ctl.status.success(),
+        "discovered ctl failed: {}",
+        stderr_of(&ctl)
+    );
+    assert!(stderr_of(&ctl).is_empty());
+    let ctl_stdout = stdout_of(&ctl);
+    assert!(ctl_stdout.starts_with("ok"), "{ctl_stdout}");
+    assert!(ctl_stdout.contains("phase=running"), "{ctl_stdout}");
+
+    let diagnose = env_pikes("diagnose", None, &[], None, Some(runtime_text))
+        .output()
+        .expect("run diagnose with PIKES_RUNTIME_DIR");
+    assert!(diagnose.status.success());
+    assert!(stderr_of(&diagnose).is_empty());
+    let diagnose_stdout = stdout_of(&diagnose);
+    assert!(diagnose_stdout.starts_with("ok"), "{diagnose_stdout}");
+    assert!(diagnose_stdout.contains("diagnose_version=1"));
+
+    let schema = env_pikes(
+        "diagnose",
+        None,
+        &["--schema"],
+        None,
+        Some("relative/invalid"),
+    )
+    .output()
+    .expect("run diagnose --schema with invalid env");
+    assert!(schema.status.success());
+    assert!(stderr_of(&schema).is_empty());
+    let schema_stdout = stdout_of(&schema);
+    assert!(schema_stdout.contains("schema_version=1"));
+    assert!(schema_stdout.contains("field_count=76"));
+
+    let watch = env_pikes("watch", None, &["--once"], None, Some(runtime_text))
+        .output()
+        .expect("run watch --once with PIKES_RUNTIME_DIR");
+    assert!(watch.status.success());
+    assert!(stderr_of(&watch).is_empty());
+    let watch_fields = parse_plain_fields(&stdout_of(&watch));
+    assert_eq!(field(&watch_fields, "workspace"), "1");
+    assert_eq!(field(&watch_fields, "phase"), "running");
 }

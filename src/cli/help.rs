@@ -3,8 +3,8 @@
 //! One closed metadata table drives top-level help, per-command help and the
 //! static shell completion scripts so they cannot drift. Help text is plain
 //! ASCII/UTF-8 with no ANSI and no environment or filesystem lookup, and it
-//! reflects only syntax parsed by this checkout. There is no session discovery:
-//! commands that query an authority still require an explicit runtime directory.
+//! reflects only syntax parsed by this checkout. Runtime-directory selection is
+//! documented as explicit, environment, or bounded unambiguous discovery.
 
 use std::fmt::Write as _;
 use std::process::ExitCode;
@@ -12,7 +12,9 @@ use std::process::ExitCode;
 use super::completions;
 use super::style::display_text;
 
-const RUNTIME_NOTE: &str = "  --runtime-dir DIR is currently required (no session discovery yet).";
+const RUNTIME_NOTE: &str = "  --runtime-dir DIR selects a session explicitly; without it, PIKES_RUNTIME_DIR or exactly one unambiguous live private session under $XDG_RUNTIME_DIR/pikes is used (never guessed).";
+const EXPLICIT_RUNTIME_NOTE: &str =
+    "  --runtime-dir DIR is required explicitly (this command does not auto-discover sessions).";
 const COLOR_VALUES: &[&str] = &["auto", "always", "never"];
 const WAIT_CONDITIONS: &[&str] = &[
     "worker-confirmed",
@@ -103,7 +105,7 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
     CommandSpec {
         name: "wait",
         summary: "Wait for one observed session condition with a monotonic timeout.",
-        usage: "usage: pikes wait --runtime-dir DIR --for CONDITION [CONDITION FLAGS] [--timeout DURATION] [--json] [--color auto|always|never] [--no-animation]",
+        usage: "usage: pikes wait [--runtime-dir DIR] --for CONDITION [CONDITION FLAGS] [--timeout DURATION] [--json] [--color auto|always|never] [--no-animation]",
         options: &[
             RUNTIME_NOTE,
             "  --for CONDITION  Condition to observe (required).",
@@ -140,7 +142,7 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
     CommandSpec {
         name: "watch",
         summary: "Poll the authority status endpoint and render only changed frames.",
-        usage: "usage: pikes watch --runtime-dir DIR [--interval-ms N] [--once] [--json] [--color auto|always|never] [--no-animation]",
+        usage: "usage: pikes watch [--runtime-dir DIR] [--interval-ms N] [--once] [--json] [--color auto|always|never] [--no-animation]",
         options: &[
             RUNTIME_NOTE,
             "  --interval-ms N  Poll interval 50..=5000 (default 500).",
@@ -160,7 +162,7 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
     CommandSpec {
         name: "events",
         summary: "Read the bounded event journal; optionally follow or emit JSONL.",
-        usage: "usage: pikes events --runtime-dir DIR [--since N] [--follow] [--jsonl] [--json] [--interval-ms N] [--color auto|always|never] [--no-animation]",
+        usage: "usage: pikes events [--runtime-dir DIR] [--since N] [--follow] [--jsonl] [--json] [--interval-ms N] [--color auto|always|never] [--no-animation]",
         options: &[
             RUNTIME_NOTE,
             "  --since N  Read from sequence N (default 0; follow defaults to newest).",
@@ -188,8 +190,8 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
         summary: "Render the canonical control capabilities document.",
         usage: "usage: pikes capabilities [--runtime-dir DIR] [--json]",
         options: &[
-            "  --runtime-dir DIR  Optional authority query target; omit for local rendering.",
-            "  --runtime-dir DIR is currently required (no session discovery yet) for authority queries.",
+            "  --runtime-dir DIR  Optional explicit authority query target; omit for local canonical definitions.",
+            "  --runtime-dir DIR is required explicitly for authority queries (capabilities does not auto-discover).",
             "  --json  Emit the exact canonical capabilities JSON.",
         ],
         flags: &["--runtime-dir", "--json"],
@@ -199,7 +201,7 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
     CommandSpec {
         name: "inspect",
         summary: "Inspect one authoritative observation target.",
-        usage: "usage: pikes inspect <workspace|scene|renderer|resources|policies|recovery|metrics|surface KEY> --runtime-dir DIR [--explain] [--json]",
+        usage: "usage: pikes inspect <workspace|scene|renderer|resources|policies|recovery|metrics|surface KEY> [--runtime-dir DIR] [--explain] [--json]",
         options: &[
             RUNTIME_NOTE,
             "  workspace|scene|renderer|resources|policies|recovery|metrics  Snapshot target.",
@@ -214,7 +216,7 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
     CommandSpec {
         name: "validate",
         summary: "Dry-run a closed layout or window action without mutating state.",
-        usage: "usage: pikes validate (move WINDOW_ID --workspace N | ACTION_JSON | --action-json JSON) [--session ID] [--if-layout-gen G] --runtime-dir DIR [--json]",
+        usage: "usage: pikes validate (move WINDOW_ID --workspace N | ACTION_JSON | --action-json JSON) [--session ID] [--if-layout-gen G] [--runtime-dir DIR] [--json]",
         options: &[
             RUNTIME_NOTE,
             "  actions: move swap focus focus-direction workspace float fullscreen close",
@@ -250,7 +252,7 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
     CommandSpec {
         name: "apply",
         summary: "Validate and atomically apply a closed action with session/layout checks.",
-        usage: "usage: pikes apply (move WINDOW_ID --workspace N | ACTION_JSON | --action-json JSON) --session ID --if-layout-gen G --runtime-dir DIR [--json]",
+        usage: "usage: pikes apply (move WINDOW_ID --workspace N | ACTION_JSON | --action-json JSON) --session ID --if-layout-gen G [--runtime-dir DIR] [--json]",
         options: &[
             RUNTIME_NOTE,
             "  actions: move swap focus focus-direction workspace float fullscreen close",
@@ -285,7 +287,7 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
     CommandSpec {
         name: "rollback",
         summary: "Roll back one reversible committed transaction with generation/session checks.",
-        usage: "usage: pikes rollback TXN --session ID --if-layout-gen G --runtime-dir DIR [--json]",
+        usage: "usage: pikes rollback TXN --session ID --if-layout-gen G [--runtime-dir DIR] [--json]",
         options: &[
             RUNTIME_NOTE,
             "  TXN  Reversible transaction id (positional).",
@@ -309,7 +311,7 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
     CommandSpec {
         name: "capture",
         summary: "Capture one authorized toplevel window as a PPM P6 image descriptor.",
-        usage: "usage: pikes capture --window WINDOW_ID [--output PATH] [--session ID] [--if-layout-gen G] [--if-hierarchy-gen G] --runtime-dir DIR [--json]",
+        usage: "usage: pikes capture --window WINDOW_ID [--output PATH] [--session ID] [--if-layout-gen G] [--if-hierarchy-gen G] [--runtime-dir DIR] [--json]",
         options: &[
             RUNTIME_NOTE,
             "  --window WINDOW_ID  Target window (nonzero; positional WINDOW_ID also accepted).",
@@ -339,7 +341,7 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
     CommandSpec {
         name: "input",
         summary: "Send one authorized atomic target-bound pointer, key or text action.",
-        usage: "usage: pikes input --window WINDOW_ID --session ID [--if-geometry-gen G|--if-layout-gen G] [--if-hierarchy-gen G] --runtime-dir DIR [--json] (move X Y | click X Y [--button left|right|middle|side|extra|forward|back|task|CODE] | axis X Y vertical|horizontal VALUE | key KEYCODE [tap] [--modifiers MASK] | text STRING)",
+        usage: "usage: pikes input --window WINDOW_ID --session ID [--if-geometry-gen G|--if-layout-gen G] [--if-hierarchy-gen G] [--runtime-dir DIR] [--json] (move X Y | click X Y [--button left|right|middle|side|extra|forward|back|task|CODE] | axis X Y vertical|horizontal VALUE | key KEYCODE [tap] [--modifiers MASK] | text STRING)",
         options: &[
             RUNTIME_NOTE,
             "  --window WINDOW_ID required (nonzero).",
@@ -377,7 +379,7 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
     CommandSpec {
         name: "diagnose",
         summary: "Read the canonical bounded diagnostic snapshot or print its schema.",
-        usage: "usage: pikes diagnose --runtime-dir DIR | pikes diagnose --schema",
+        usage: "usage: pikes diagnose [--runtime-dir DIR] | pikes diagnose --schema",
         options: &[
             RUNTIME_NOTE,
             "  --schema  Print the canonical diagnostics schema and exit (cannot combine with --runtime-dir).",
@@ -389,7 +391,7 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
     CommandSpec {
         name: "ctl",
         summary: "Send one closed newline-delimited authority control command.",
-        usage: "usage: pikes ctl --runtime-dir DIR <status|diagnose|journal|omarchy-state|omarchy-workspace N|omarchy-focus next|prev|omarchy-focus-window ID|omarchy-focus-direction left|right|up|down|omarchy-move-window ID N [follow|nofollow]|omarchy-close-window ID|omarchy-toggle-float ID|omarchy-toggle-fullscreen ID|lock-takeover-challenge|lock-takeover-authorize NONCE|restart-presenter|quit>",
+        usage: "usage: pikes ctl [--runtime-dir DIR] <status|diagnose|journal|omarchy-state|omarchy-workspace N|omarchy-focus next|prev|omarchy-focus-window ID|omarchy-focus-direction left|right|up|down|omarchy-move-window ID N [follow|nofollow]|omarchy-close-window ID|omarchy-toggle-float ID|omarchy-toggle-fullscreen ID|lock-takeover-challenge|lock-takeover-authorize NONCE|restart-presenter|quit>",
         options: &[
             RUNTIME_NOTE,
             "  commands: status | diagnose | journal | omarchy-state | quit | restart-presenter",
@@ -408,7 +410,7 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
         summary: "Run the session authority with Wayland server, control socket and worker.",
         usage: "usage: pikes session --runtime-dir DIR [--output-size WxH] [--socket NAME] [--worker-stall-ms N] [--worker-retire-grace-ms N] [--snapshot-budget-bytes N] [--snapshot-transport copy|mapped|arena] [--presenter software|accelerated|auto|guest|nested] [--theme PATH] [--trusted-locker PATH]... [--trusted-input-source PATH]... [--trusted-data-control PATH]... [--trusted-agent-capture PATH]... [--trusted-controller PATH,caps]... [--input-source] [--bench-in-process-presenter] [--wm]",
         options: &[
-            RUNTIME_NOTE,
+            EXPLICIT_RUNTIME_NOTE,
             "  --output-size WxH  Output geometry.",
             "  --socket NAME  Wayland socket name (default wayland-0).",
             "  --worker-stall-ms N  Worker stall detection threshold.",
@@ -528,7 +530,7 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
         summary: "Translate Pikes authority state for the Omarchy shell slice.",
         usage: "usage: pikes omarchy-adapter --runtime-dir DIR (--once | --watch [--interval-ms N] [--log PATH] | --workspace N | --focus next|prev)",
         options: &[
-            RUNTIME_NOTE,
+            EXPLICIT_RUNTIME_NOTE,
             "  --once  Print one snapshot and exit.",
             "  --watch  Stream snapshot and event lines.",
             "  --interval-ms N  Watch poll interval 20..=1000 (default 100).",
@@ -677,8 +679,10 @@ pub fn run_early(name: &str, args: &[String]) -> Option<ExitCode> {
 mod tests {
     use super::*;
 
-    const RUNTIME_NOTE_SUBSTRING: &str =
-        "--runtime-dir DIR is currently required (no session discovery yet)";
+    const DISCOVERY_NOTE_SUBSTRING: &str =
+        "selects a session explicitly; without it, PIKES_RUNTIME_DIR or exactly one unambiguous live private session";
+    const EXPLICIT_NOTE_SUBSTRING: &str =
+        "--runtime-dir DIR is required explicitly (this command does not auto-discover sessions)";
 
     #[test]
     fn registry_metadata_is_unique_complete_and_plain() {
@@ -766,17 +770,30 @@ mod tests {
     }
 
     #[test]
-    fn runtime_dir_commands_document_required_runtime_dir() {
+    fn runtime_dir_commands_document_runtime_dir_selection() {
         for spec in COMMANDS {
-            if spec.flags.contains(&"--runtime-dir") {
+            if !spec.flags.contains(&"--runtime-dir") {
+                continue;
+            }
+            if spec.name == "capabilities" {
                 assert!(
                     spec.options
                         .iter()
-                        .any(|line| line.contains(RUNTIME_NOTE_SUBSTRING)),
-                    "command {} advertises --runtime-dir without the discovery note",
-                    spec.name
+                        .any(|line| line.contains("does not auto-discover")),
+                    "capabilities must document explicit-only runtime selection"
                 );
+                continue;
             }
+            let expected = if spec.name == "session" || spec.name == "omarchy-adapter" {
+                EXPLICIT_NOTE_SUBSTRING
+            } else {
+                DISCOVERY_NOTE_SUBSTRING
+            };
+            assert!(
+                spec.options.iter().any(|line| line.contains(expected)),
+                "command {} advertises --runtime-dir without accurate selection notes",
+                spec.name
+            );
         }
     }
 

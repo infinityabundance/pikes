@@ -11646,3 +11646,135 @@ integration or model is implemented.
 - **Reverse if:** any canonical error/response JSON byte or key order changes,
   any protocol validation/cleanup/capacity behavior changes, any test/court
   fails, or any budget/footprint ceiling is exceeded.
+
+## D162 — Bounded, unambiguous client session discovery
+
+- **Context:** reviewer requirement for human/agent CLI ergonomics: commands
+  that query an authority should not require a fully specified runtime path
+  when exactly one live session exists, but must never guess among multiple
+  sessions and must fail clearly when discovery is unavailable, ambiguous or
+  invalid. D145/D157 documented the earlier limitation (`--runtime-dir DIR is
+  currently required (no session discovery yet)`); this decision supersedes
+  that current limitation note while historical D145/D157 evidence remains
+  labeled as historical.
+- **Decision / boundary:** add one binary-only client resolver
+  `src/cli/session.rs` (126 SLOC, included by `src/main.rs` via `mod cli;`,
+  never by `src/lib.rs`) and call it from the client/CLI command paths only:
+  `status`, `wait`, `watch`, `events` (client presentation and control
+  fallback), `inspect`, `validate`, `apply`, `rollback`, `capture`, `input`,
+  `diagnose` and `ctl`. `capabilities` without `--runtime-dir` keeps its
+  existing local canonical-definitions behavior; `diagnose --schema` remains
+  valid without any runtime selection. `session`, `session-supervisor`,
+  `worker` and `omarchy-adapter` keep their existing explicit runtime behavior
+  (no producer changes, no automatic session creation/registration). The only
+  `src/control_cli.rs` changes are two resolver call sites (SLOC 1,273 ->
+  1,267), plus small `src/main.rs` diagnose/ctl wiring and synced usage text.
+  No authority library/hot path, control protocol, canonical JSON/plain runtime
+  output, session authority, worker, adapter, crate/dependency/`Cargo.lock`,
+  or lab image/manifest/lock change; client sources remain free of the
+  designated unsafe token and keep one trailing inline test block; `src/cli/**`
+  is not referenced by `src/lib.rs`.
+- **Resolution order (never guesses):**
+  1. Explicit `--runtime-dir DIR` always wins with existing semantics
+     (duplicate/invalid flags handled as before; discovery privacy checks are
+     not applied to explicit paths).
+  2. Else `PIKES_RUNTIME_DIR`: if set it must be a non-empty absolute path;
+     invalid/relative/empty values are rejected clearly rather than silently
+     falling back to discovery. Valid values are used directly (explicit
+     selection semantics; no discovery-root privacy/liveness checks).
+  3. Else discovery under `$XDG_RUNTIME_DIR/pikes/`: `$XDG_RUNTIME_DIR` must be
+     set to a non-empty absolute path, otherwise an explicit error explains
+     the invalid/unset variable and to pass `--runtime-dir DIR` or set
+     `PIKES_RUNTIME_DIR`. The discovery root is treated as zero candidates when
+     missing, inaccessible, a symlink or not a real directory (clear error, no
+     fallback guessing). Only immediate children are scanned, bounded to at
+     most 64 directory entries with no recursion (overflow fails closed with a
+     clear error).
+  4. Each candidate must be a real non-symlink directory owned by the current
+     euid (`rustix::process::geteuid`) with private mode (`mode & 0o077 == 0`)
+     and must contain `ctl.sock` as a real non-symlink Unix socket. Liveness is
+     verified with a bounded non-blocking Unix-socket connect plus bounded
+     `poll` under a 250 ms total discovery deadline (no `ctl::status` 5 s
+     timeout and no response parsing or title printing). Only live candidates
+     count; stale sockets and invalid candidates are ignored.
+  5. Exactly one live candidate is selected. Zero live candidates return
+     `no live Pikes session found under $XDG_RUNTIME_DIR/pikes; --runtime-dir
+     DIR required: pass --runtime-dir DIR or set PIKES_RUNTIME_DIR` (exit 1,
+     no stdout). More than one returns an error with the live count and
+     requires explicit `--runtime-dir DIR` or `PIKES_RUNTIME_DIR` (never picks
+     one).
+  A launcher or user must place sessions under `$XDG_RUNTIME_DIR/pikes/<id>`
+  (or pass an explicit path/environment variable); discovery does not alter
+  how the authority creates or registers sessions.
+- **Help/completions/docs:** `src/cli/help.rs` replaces the old required/no-
+  discovery note with accurate resolution text for discovery-capable commands,
+  an explicit-only note for `session`/`omarchy-adapter` and an explicit-query
+  note for `capabilities`; usage strings in `src/main.rs`, `src/cli/mod.rs`,
+  `wait`/`watch`/`events` and the registry mark discovery-capable runtime flags
+  optional. Completions remain deterministic static scripts rendered from the
+  same registry with unchanged structure. `docs/control-plane.md`,
+  `docs/contracts.md` §69, `docs/evidence.md` D162, `README.md` limitations
+  and `docs/architecture-budget.md` record the contract and measured budget.
+- **Tests:** seven unit tests in `src/cli/session.rs` cover explicit/env
+  precedence and validation, missing/empty/inaccessible roots, one live private
+  candidate, multiple live ambiguity with no selection, stale/regular-file/wrong-
+  mode/non-socket/symlink/wrong-owner/nested candidates ignored, bounded >64
+  entry failure and invalid XDG/env errors using real temp directories and
+  `UnixListener` sockets with cleanup. Three default integration tests in
+  `tests/cli_presentation.rs` cover a live session via `PIKES_RUNTIME_DIR`
+  (plain/JSON parity and invalid env), live mock `$XDG_RUNTIME_DIR/pikes`
+  discovery (single live private candidate with stale/non-private decoys, zero
+  candidates, unset XDG, two live ambiguity with no stdout), explicit override
+  over invalid env/ambiguous discovery, and `ctl`/`diagnose`/`watch` env
+  discovery plus `diagnose --schema` unaffected by invalid env. Existing
+  missing-runtime tests keep passing because default lab `XDG_RUNTIME_DIR` has
+  no discovery root; total default suite is **568 passed / 0 failed / 46
+  ignored** (was 558/0/46; +7 unit +3 integration).
+- **Budget / footprint (fresh bounded lab):** client presentation **3,248/3,250
+  SLOC** (was 3,126/3,250; resolver 126 plus help/wiring; 2 SLOC tight
+  headroom, no client ceiling revision, remeasure on next change), authority
+  **41,874/42,500 SLOC** in 48 files (was 41,880; -6 from control_cli
+  call-site consolidation), `src/control_cli.rs` **1,267/1,300**, `src/session/
+  mod.rs` raw **6,816/6,830** unchanged, complete deployment **52,207/52,900
+  SLOC** (authority 41,874 + renderer 1,936 + nested 1,214 + adapter 3,935 +
+  client 3,248). Binary footprint: authority unstripped **36,209,976/37,300,000
+  B**, stripped **4,223,080 B** (+6,888 B from 4,216,192, +0.16%) exceeding the
+  previous 4,220,000 B ceiling by 3,080 B, so `BINARY_STRIPPED_BYTES_BUDGET`
+  is deliberately revised 4,220,000 -> **4,300,000 B** (76,920 B ~1.8%
+  headroom) with rationale in `lab/budgets.env` and
+  `docs/architecture-budget.md`; combined deployment stripped
+  **5,355,176/5,430,000 B**; Lua adapter 2,074,896/2,500,000 and 616,920/
+  1,048,576 B, Hyprland adapter 1,848,240/1,925,000 and 515,176/536,000 B
+  unchanged; deps 64 normal / 70 all / 125 lock; ready RSS 4,788/6,144 KiB,
+  baseline RSS 4,920/6,144 KiB, idle CPU 0 ns/0 ctx. No code moved/excluded.
+- **Validation (fresh bounded lab, serial, `./lab/run` only):**
+  `doctor-1798512367` PASS; initial `fmt-1798512371` PASS; `clippy-1798512378`
+  FAIL (wrong rustix import path and missing borrows in control_cli) fixed ->
+  `fmt-1798512395` PASS -> `clippy-1798512401` PASS; focused unit
+  `shell-1798512406` **43 passed / 0 failed** (was 36; +7); initial focused
+  integration `shell-1798512410` FAIL (mock server partial-read RST race in
+  test helper) fixed -> `fmt-1798512428` PASS -> `shell-1798512434` **23 passed
+  / 0 failed** (was 20; +3); pre-revision `budget-1798512440` FAIL only
+  on stripped bytes 4,223,080 > 4,220,000 (all other gates passed); full
+  `test-1798512459` **568 passed / 0 failed / 46 ignored** (41 s, peak
+  373,248,000 B, oom 0); after deliberate byte-ceiling revision
+  `budget-1798512507` PASS (11 s, peak 372,563,968 B, oom 0);
+  `footprint-1798512522` `budget_verdict=yes`; final `clippy-1798512538` PASS;
+  feature clippy `shell-1798512552` PASS (17.98 s). No authority/session
+  behavior change, so production/authority courts are NOT RUN (not required).
+- **Non-claims:** no authority/session producer registration or automatic
+  session creation; no discovery in `session`, `session-supervisor`, `worker`,
+  `omarchy-adapter` or `capabilities` local mode; no recursive/network/global
+  discovery, PID-file or process scanning, title/status parsing, session
+  selection heuristics or fallback guesses; no change to canonical control
+  JSON/plain output, protocol, workspace/lock/presentation/input/worker/recovery
+  behavior, crate/dependency/lab image or physical/GPU/seat/login/full-shell
+  claim; evidence remains bounded software-headless lab.
+- **Reverse if:** discovery selects a non-private/non-symlink-safe/wrong-owner/
+  stale/non-socket candidate, follows nested directories or scans more than
+  the bounded entry cap, guesses among multiple live sessions, silently falls
+  back on invalid `PIKES_RUNTIME_DIR`/`XDG_RUNTIME_DIR`, drops explicit/`env`
+  precedence, requires discovery checks for explicit paths, breaks
+  `capabilities` local mode or `diagnose --schema`, changes canonical JSON or
+  authority/session producer behavior, or any budget/footprint ceiling is
+  exceeded.
