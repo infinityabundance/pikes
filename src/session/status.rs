@@ -184,6 +184,9 @@ impl SessionState {
         out.push_str("focus_title_hex=");
         push_hex(&mut out, focus_title);
         out.push('\n');
+        let (pointer_x, pointer_y) = self.input.pointer_position();
+        write_field!(out, "pointer_x", pointer_x);
+        write_field!(out, "pointer_y", pointer_y);
         write_field!(
             out,
             "locked",

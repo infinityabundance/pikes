@@ -13963,3 +13963,106 @@ integration or model is implemented.
   loses the dimmed composition or original connection, or empty toggle/hide
   focus restoration/workspace navigation/Quickshell `activespecial` events
   regress.
+
+## D191 — Closed `activewindow`, `activeworkspace` and `cursorpos` queries
+
+- **Findings (pinned Omarchy v4.6.3 consumers).** Read-only inspection of the
+  pinned `/usr/share/omarchy` fixture (`470ba00c2fc246eaa5903863d9a81c48225687e1`)
+  found: `bin/omarchy-hyprland-window-transparency-toggle:7` (`activewindow -j`,
+  `.address`), `window-minimize:12` (`.address`, `.workspace.id`),
+  `window-width:17,21,25,81,115` (`.class`, `.initialClass`, `.title`,
+  `.workspace.id`, `.size[0]`, `.address`), `window-pop:11` (`.pinned`,
+  `.address`), `window-tiled-fullscreen-toggle:7-8` (`.fullscreenClient`),
+  `workspace-layout-toggle:23` (`activeworkspace -j`, `.id`),
+  `workspace-layout-current:10` (`.id`, `.tiledLayout`),
+  `omarchy-capture-region:128,162` (`hyprctl cursorpos`, parsed as `${pos%,*}`
+  / `${pos#*, }`) and `omarchy-tray-context-menu:77` (`cursorpos -j`, `.x`,
+  `.y`). Plain `activewindow`/`activeworkspace`, `binds`, `layers`, `getprop`,
+  `instances`, `switchxkblayout`, `reload`, `eval`, `configerrors`, `plugin`,
+  `--instance` and other unmodeled forms remain unmodeled.
+- **Authority minimal additive state.** `src/session/status.rs::omarchy_state_text`
+  now emits the already authority-owned pointer coordinates
+  (`self.input.pointer_position()`) as bounded signed `pointer_x`/`pointer_y`
+  lines immediately after `focus_title_hex`; no new state, no new command, no
+  status/diagnose change, diagnose field count stays 76, and `v=1` remains
+  additive for existing parsers. Strict parsers require both keys, accept only
+  optional `-` plus digits and reject out-of-range values (`MAX_POINTER=4096`,
+  matching the input coordinate bound).
+- **Closed adapter query additions (`src/compat_adapter/hypr_ipc.rs`).** The
+  request socket now also serves `j/activewindow`, `j/activeworkspace`,
+  `j/cursorpos` and plain `cursorpos` using the existing snapshot:
+  `j/activewindow` returns the focused client object (the same object shape as
+  a `j/clients` entry, `focusHistoryID: 0`) or `{}` when none is focused;
+  `j/activeworkspace` returns the active normal workspace entry in the exact
+  `j/workspaces` shape (`id`, `name`, monitor `HEADLESS-1`, `monitorID:0`,
+  `windows`, `hasfullscreen`, `tiledLayout:"dwindle"`); `j/cursorpos` returns
+  `{"x":<i32>,"y":<i32>}` and plain `cursorpos` returns `"<x>, <y>"`. The
+  shared `push_window_json`, `push_workspace_entry` and `workspace_stats`
+  helpers keep `j/clients`, `j/workspaces` and the new responses identical.
+  `classify_request` preserves UTF-8/control/length rejection; unknown forms
+  still return `unknown request`/`invalid request`.
+- **Shim (`src/compat_adapter/hyprctl.rs`, `src/bin/pikes-compat-hypr.rs`).**
+  `hyprctl -j activewindow|activeworkspace` forward `j/activewindow`/
+  `j/activeworkspace` with the existing `-j`-required, single-word, bounded
+  flag ordering rules. `hyprctl cursorpos` accepts optional `-j` before or
+  after exactly one command word, forwards `cursorpos`/`j/cursorpos`, and
+  validates the bounded response (`{...}` object for `-j`; strict signed
+  `"{x}, {y}"` numeric form for plain; control chars rejected by
+  `shim_request` and `cursorpos_response_ok`) before printing, otherwise
+  failing nonzero with bounded stderr and no stdout. `request_complete`
+  recognizes the four new exact request strings for split writes. Plain
+  `activewindow`/`activeworkspace` and all previous unsupported forms remain
+  explicitly rejected.
+- **Changes.** `src/session/status.rs`; `src/compat_adapter/hypr_ipc.rs`,
+  `src/compat_adapter/hyprctl.rs`, `src/bin/pikes-compat-hypr.rs`;
+  `tests/hypr_ipc_adapter.rs`, `tests/omarchy_commands.rs`,
+  `tests/omarchy_court.rs` non-claim string; `lab/compat_behavior_court.sh`
+  `ipc.hyprctl` OPEN reason; docs (`docs/decisions.md` D191, `docs/evidence.md`
+  D191, `docs/contracts.md` §54/§64/§92, `docs/architecture-budget.md`,
+  `docs/compatibility-audit.md`, `docs/compatibility-profile.md`,
+  `docs/compatibility.md`, Compatibility Atlas I02/I03). No new crate,
+  dependency, image pin, protocol/control version, mutation path or diagnose
+  field.
+- **Tests/evidence.** `pikes-compat-hypr` unit 19/0; default
+  `tests/hypr_ipc_adapter.rs` 4/0 (new activewindow/activeworkspace exact
+  objects, `{}` when none, workspace switch, initial `-1, -1` and synthetic
+  pointer `42 84` -> plain `42, 84`/JSON `{"x":42,"y":84}`, shim forwarding
+  and cached-read after authority quit, lock reads, rejections);
+  `tests/omarchy_commands.rs` 4/0 and `tests/focus_reporting.rs` 2/0 (new
+  pointer lines tolerated and stable equality preserved); `omarchy-court`
+  9/0; `lock-court` 4/0; `lua-adapter-court` PASS; `usability-court` 1/0
+  twice; full `test` 622/0/49; `budget` PASS; `footprint`
+  `budget_verdict=yes`; `compat-behavior` OPEN 9/0 exit 3 intentional. Exact
+  artifact IDs are in `docs/evidence.md` D191.
+- **Constraints preserved / budgets.** No ceiling revised: authority
+  production 43,425 -> **43,428/43,600 SLOC** (+3; `src/session/mod.rs` raw
+  6,708/6,830 unchanged); adapter Rust 4,292 -> **4,397/4,400** (+105; 3 SLOC
+  headroom; `hypr_ipc.rs` 1,410, `hyprctl.rs` 303, `pikes-compat-hypr.rs`
+  841, `protocol.rs` 1,053, `pikes-compat-lua.rs` 790); Lua shim 798/800
+  unchanged; client presentation 3,164/3,300; renderer 1,978/1,980; nested
+  presenter 1,268/1,300; deployment 54,127 -> **54,235/54,400 SLOC** (+108).
+  Authority unstripped 36,596,120/37,300,000 B, stripped 4,287,568 ->
+  **4,287,904/4,300,000 B** (+336 B); deployment stripped 5,444,536 ->
+  **5,449,816/5,500,000 B** (+5,280 B); Lua adapter 2,115,144/626,816 B
+  unchanged; Hyprland adapter unstripped 1,966,496 -> **1,995,160/2,050,000 B**
+  (+28,664 B), stripped 530,152 -> **535,096/536,000 B** (+4,944 B; 904 B
+  headroom); deps 64/70/125; ready RSS 5,332/6,144 KiB (budget), baseline RSS
+  5,408/6,144 KiB (footprint); idle CPU 0 ns / 0 ctx; swap.max=0, oom_kill=0.
+  No code moved out of measured boundaries or excluded.
+- **Remaining unverified / SKIPs.** These are closed query serializations only:
+  full pinned scripts still depend on unmodeled mutations/queries
+  (`getprop`, `eval`, `plugin`, `layers`, plain activewindow/activeworkspace,
+  etc.) and are not end-to-end executed. `compat-behavior` rows stay OPEN
+  (9 OPEN/0 PASS, exit 3 intentional). Pointer coordinates are authority
+  input state (synthetic in the lab; no physical pointer/seat claim). Desktop
+  capture/screenshot/annotation/clipboard actions remain outside this change;
+  no physical GPU/DRM/input/seat/login, no general `hyprctl`, no full shell
+  certification.
+- **Reverse if:** `j/activewindow` diverges from the focused client object or
+  emits a ghost object when unfocused, `j/activeworkspace` diverges from the
+  active `j/workspaces` entry (including special workspace handling), cursor
+  coordinates differ between authoritative state/plain/JSON forms or plain
+  output cannot be parsed by the pinned `${pos%,*}`/`${pos#*, }` consumer
+  the shim accepts malformed/out-of-range/control responses or
+  unmodeled plain forms, locked reads mutate state, or any existing
+  query/event/lock/recovery behavior regresses.

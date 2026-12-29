@@ -8,9 +8,14 @@
 //! Closed compatibility subset
 //! ---------------------------
 //! Request socket (`j/status`, `j/monitors`, `j/workspaces`, `j/clients`,
+//! `j/activewindow`, `j/activeworkspace`, `j/cursorpos`, `cursorpos`,
 //! `dispatch <expr>`) is served from the last authority `omarchy-state`
-//! snapshot. Only the following closed dispatch expressions are accepted and
-//! each maps to exactly one typed authority control command:
+//! snapshot. `j/activewindow` returns the focused client object or `{}`,
+//! `j/activeworkspace` the active normal workspace entry, `j/cursorpos`
+//! `{"x":<i32>,"y":<i32>}` and plain `cursorpos` the Hyprland `"x, y"`
+//! form from authority-owned pointer coordinates. Only the following closed
+//! dispatch expressions are accepted and each maps to exactly one typed
+//! authority control command:
 //! * `o.workspaces.focus(<slot>, "<monitor>")`
 //! * `hl.dsp.focus({ workspace = "<N>" })`
 //! * `hl.dsp.focus({ monitor = "<name>" })` (single output: matching name is ok)
@@ -78,6 +83,7 @@ pub const MAX_WINDOWS: usize = 32;
 pub const MAX_WORKSPACES: u32 = 32;
 pub const MAX_WORKSPACE_WINDOWS: u32 = 4096;
 pub const MAX_DIM: u32 = 16384;
+pub const MAX_POINTER: u32 = 4096;
 pub const MAX_TOKEN_BYTES: usize = 64;
 pub const MAX_REQUEST_BYTES: usize = 4096;
 pub const MAX_DISPATCH_BYTES: usize = 2048;
@@ -153,6 +159,8 @@ pub struct Snapshot {
     pub workspaces: Vec<WorkspaceEntry>,
     pub specials: Vec<SpecialWorkspace>,
     pub focus: Option<String>,
+    pub pointer_x: i32,
+    pub pointer_y: i32,
     pub locked: bool,
     pub usable_area: (i32, i32, u32, u32),
     pub windows: Vec<WindowEntry>,
@@ -166,6 +174,10 @@ pub enum Request {
     Monitors,
     Workspaces,
     Clients,
+    ActiveWindow,
+    ActiveWorkspace,
+    CursorPosJson,
+    CursorPosPlain,
     Dispatch(String),
     Unknown,
     Invalid,
@@ -236,6 +248,12 @@ fn parse_u32_digits(value: &str, max: u32, what: &str) -> Result<u32, String> {
         return Err(format!("{what} out of range"));
     }
     Ok(parsed)
+}
+
+fn parse_i32_signed(value: &str, max: u32, what: &str) -> Result<i32, String> {
+    let magnitude = parse_u32_digits(value.strip_prefix('-').unwrap_or(value), max, what)? as i32;
+    let sign = if value.starts_with('-') { -1 } else { 1 };
+    Ok(sign * magnitude)
 }
 
 fn parse_bool01(value: &str, what: &str) -> Result<bool, String> {
@@ -335,6 +353,8 @@ pub fn parse_state_response(response: &str) -> Result<Snapshot, String> {
     let mut workspaces: Vec<WorkspaceEntry> = Vec::new();
     let mut specials: Vec<SpecialWorkspace> = Vec::new();
     let mut focus: Option<Option<String>> = None;
+    let mut pointer_x: Option<i32> = None;
+    let mut pointer_y: Option<i32> = None;
     let mut locked: Option<bool> = None;
     let mut usable_area: Option<(i32, i32, u32, u32)> = None;
     let mut windows: Vec<WindowEntry> = Vec::new();
@@ -474,6 +494,8 @@ pub fn parse_state_response(response: &str) -> Result<Snapshot, String> {
             "focus_app_hex" | "focus_title_hex" => {
                 let _ = decode_hex_text(value, MAX_LABEL_BYTES)?;
             }
+            "pointer_x" => pointer_x = Some(parse_i32_signed(value, MAX_POINTER, "pointer x")?),
+            "pointer_y" => pointer_y = Some(parse_i32_signed(value, MAX_POINTER, "pointer y")?),
             "locked" => locked = Some(parse_bool01(value, "locked")?),
             "usable_area" => {
                 let fields: Vec<&str> = value.split(',').collect();
@@ -645,6 +667,8 @@ pub fn parse_state_response(response: &str) -> Result<Snapshot, String> {
         workspaces,
         specials,
         focus: focus.ok_or_else(|| "missing focus_key".to_string())?,
+        pointer_x: pointer_x.ok_or_else(|| "missing pointer_x".to_string())?,
+        pointer_y: pointer_y.ok_or_else(|| "missing pointer_y".to_string())?,
         locked: locked.ok_or_else(|| "missing locked".to_string())?,
         usable_area: usable_area.ok_or_else(|| "missing usable_area".to_string())?,
         windows,
@@ -770,22 +794,38 @@ fn push_workspace_name_json(out: &mut String, snapshot: &Snapshot, workspace: u3
     }
 }
 
+fn workspace_stats(snapshot: &Snapshot, id: u32) -> (u32, bool) {
+    let windows = snapshot
+        .workspaces
+        .iter()
+        .find(|entry| entry.id == id)
+        .map_or(0, |entry| entry.windows);
+    let fullscreen = snapshot
+        .windows
+        .iter()
+        .any(|window| window.workspace == id && window.fullscreen);
+    (windows, fullscreen)
+}
+
+fn push_workspace_entry(out: &mut String, snapshot: &Snapshot, entry: (i32, u32, u32, bool)) {
+    let (id, workspace, windows, hasfullscreen) = entry;
+    let _ = write!(out, "{{\"id\":{id},\"name\":");
+    push_workspace_name_json(out, snapshot, workspace);
+    out.push_str(",\"monitor\":");
+    push_json_string(out, &snapshot.output_name);
+    let _ = write!(
+        out,
+        ",\"monitorID\":0,\"windows\":{windows},\"hasfullscreen\":{hasfullscreen},\"tiledLayout\":\"dwindle\"}}"
+    );
+}
+
 /// `j/workspaces` response: active workspace plus occupied workspaces and
 /// occupied/active named special workspaces (negative id, `special:<name>`).
 pub fn workspaces_json(snapshot: &Snapshot) -> String {
     let mut entries: Vec<(i32, u32, u32, bool)> = workspace_ids(snapshot)
         .into_iter()
         .map(|id| {
-            let windows = snapshot
-                .workspaces
-                .iter()
-                .find(|entry| entry.id == id)
-                .map(|entry| entry.windows)
-                .unwrap_or(0);
-            let hasfullscreen = snapshot
-                .windows
-                .iter()
-                .any(|window| window.workspace == id && window.fullscreen);
+            let (windows, hasfullscreen) = workspace_stats(snapshot, id);
             (id as i32, id, windows, hasfullscreen)
         })
         .collect();
@@ -793,10 +833,7 @@ pub fn workspaces_json(snapshot: &Snapshot) -> String {
         if special.windows == 0 && !special.active {
             continue;
         }
-        let hasfullscreen = snapshot
-            .windows
-            .iter()
-            .any(|window| window.workspace == special.workspace && window.fullscreen);
+        let (_, hasfullscreen) = workspace_stats(snapshot, special.workspace);
         entries.push((
             special.id,
             special.workspace,
@@ -806,20 +843,22 @@ pub fn workspaces_json(snapshot: &Snapshot) -> String {
     }
     entries.sort_by_key(|entry| entry.0);
     let mut out = String::from("[");
-    for (index, (id, workspace, windows, hasfullscreen)) in entries.iter().enumerate() {
+    for (index, entry) in entries.into_iter().enumerate() {
         if index > 0 {
             out.push(',');
         }
-        let _ = write!(out, "{{\"id\":{id},\"name\":");
-        push_workspace_name_json(&mut out, snapshot, *workspace);
-        out.push_str(",\"monitor\":");
-        push_json_string(&mut out, &snapshot.output_name);
-        let _ = write!(
-            out,
-            ",\"monitorID\":0,\"windows\":{windows},\"hasfullscreen\":{hasfullscreen},\"tiledLayout\":\"dwindle\"}}"
-        );
+        push_workspace_entry(&mut out, snapshot, entry);
     }
     out.push(']');
+    out
+}
+
+/// `j/activeworkspace` response for the active normal workspace.
+pub fn active_workspace_json(snapshot: &Snapshot) -> String {
+    let ws = snapshot.workspace;
+    let (windows, hasfullscreen) = workspace_stats(snapshot, ws);
+    let mut out = String::new();
+    push_workspace_entry(&mut out, snapshot, (ws as i32, ws, windows, hasfullscreen));
     out
 }
 
@@ -827,6 +866,41 @@ fn sorted_windows(snapshot: &Snapshot) -> Vec<&WindowEntry> {
     let mut windows: Vec<&WindowEntry> = snapshot.windows.iter().collect();
     windows.sort_by_key(|window| (window.workspace, window.id, window.key.clone()));
     windows
+}
+
+fn push_window_json(
+    out: &mut String,
+    snapshot: &Snapshot,
+    window: &WindowEntry,
+    focus_history_id: u32,
+) {
+    let _ = write!(out, "{{\"address\":\"0x{:x}\"", window.id);
+    out.push_str(",\"title\":");
+    push_json_string(out, &window.title);
+    out.push_str(",\"class\":");
+    push_json_string(out, &window.app_id);
+    out.push_str(",\"initialClass\":");
+    push_json_string(out, &window.app_id);
+    out.push_str(",\"initialTitle\":");
+    push_json_string(out, &window.title);
+    out.push_str(",\"pid\":0,\"workspace\":");
+    let ws_id = workspace_id(snapshot, window.workspace);
+    let _ = write!(out, "{{\"id\":{ws_id},\"name\":");
+    push_workspace_name_json(out, snapshot, window.workspace);
+    out.push('}');
+    let _ = write!(
+        out,
+        ",\"monitor\":0,\"at\":[{},{}],\"size\":[{},{}],\"floating\":{},\"fullscreen\":{},\"fullscreenClient\":{},\"pinned\":false,\"tags\":[],\"hidden\":false,\"mapped\":true,\"focusHistoryID\":{focus_history_id},\"stableId\":\"{}\"",
+            window.x,
+            window.y,
+            window.width,
+            window.height,
+            window.floating,
+            if window.fullscreen { 2 } else { 0 },
+            if window.fullscreen { 2 } else { 0 },
+            window.id
+    );
+    out.push('}');
 }
 
 /// `j/clients` response for current WM windows with synthetic stable addresses.
@@ -837,43 +911,39 @@ pub fn clients_json(snapshot: &Snapshot) -> String {
         if index > 0 {
             out.push(',');
         }
-        let is_focused = snapshot.focus.as_deref() == Some(window.key.as_str());
-        let focus_history_id = if is_focused {
+        let focus_history_id = if snapshot.focus.as_deref() == Some(window.key.as_str()) {
             0
         } else {
             history += 1;
             history
         };
-        let _ = write!(out, "{{\"address\":\"0x{:x}\"", window.id);
-        out.push_str(",\"title\":");
-        push_json_string(&mut out, &window.title);
-        out.push_str(",\"class\":");
-        push_json_string(&mut out, &window.app_id);
-        out.push_str(",\"initialClass\":");
-        push_json_string(&mut out, &window.app_id);
-        out.push_str(",\"initialTitle\":");
-        push_json_string(&mut out, &window.title);
-        out.push_str(",\"pid\":0,\"workspace\":");
-        let ws_id = workspace_id(snapshot, window.workspace);
-        let _ = write!(out, "{{\"id\":{ws_id},\"name\":");
-        push_workspace_name_json(&mut out, snapshot, window.workspace);
-        out.push('}');
-        let _ = write!(
-            out,
-            ",\"monitor\":0,\"at\":[{},{}],\"size\":[{},{}],\"floating\":{},\"fullscreen\":{},\"fullscreenClient\":{},\"pinned\":false,\"tags\":[],\"hidden\":false,\"mapped\":true,\"focusHistoryID\":{focus_history_id},\"stableId\":\"{}\"",
-                window.x,
-                window.y,
-                window.width,
-                window.height,
-                window.floating,
-                if window.fullscreen { 2 } else { 0 },
-                if window.fullscreen { 2 } else { 0 },
-                window.id
-        );
-        out.push('}');
+        push_window_json(&mut out, snapshot, window, focus_history_id);
     }
     out.push(']');
     out
+}
+
+/// `j/activewindow` response: focused client object, or `{}` when none.
+pub fn active_window_json(snapshot: &Snapshot) -> String {
+    let key = snapshot.focus.as_deref();
+    let window = key.and_then(|key| snapshot.windows.iter().find(|window| window.key == key));
+    let Some(window) = window else {
+        return "{}".to_string();
+    };
+    let mut out = String::new();
+    push_window_json(&mut out, snapshot, window, 0);
+    out
+}
+
+/// `j/cursorpos` response from authority-owned pointer coordinates.
+pub fn cursorpos_json(snapshot: &Snapshot) -> String {
+    let (x, y) = (snapshot.pointer_x, snapshot.pointer_y);
+    format!("{{\"x\":{x},\"y\":{y}}}")
+}
+
+/// Plain `cursorpos` response in Hyprland's `"x, y"` form.
+pub fn cursorpos_plain(snapshot: &Snapshot) -> String {
+    format!("{}, {}", snapshot.pointer_x, snapshot.pointer_y)
 }
 
 fn sanitize_event_text(value: &str, for_class: bool) -> String {
@@ -1059,6 +1129,10 @@ pub fn classify_request(bytes: &[u8]) -> Request {
         "j/monitors" => Request::Monitors,
         "j/workspaces" => Request::Workspaces,
         "j/clients" => Request::Clients,
+        "j/activewindow" => Request::ActiveWindow,
+        "j/activeworkspace" => Request::ActiveWorkspace,
+        "j/cursorpos" => Request::CursorPosJson,
+        "cursorpos" => Request::CursorPosPlain,
         _ => match text.strip_prefix("dispatch ") {
             Some(expression) => Request::Dispatch(expression.to_string()),
             None => Request::Unknown,
@@ -1538,6 +1612,7 @@ mod tests {
         }
         out.push_str(&format!("focus_key={}\n", focus.unwrap_or("-")));
         out.push_str("focus_app_hex=\nfocus_title_hex=\n");
+        out.push_str("pointer_x=-1\npointer_y=-1\n");
         out.push_str(&format!(
             "locked={}\nlock_phase={}\n",
             u8::from(locked),
@@ -1628,6 +1703,8 @@ mod tests {
             workspaces,
             specials: Vec::new(),
             focus: focus.map(str::to_string),
+            pointer_x: -1,
+            pointer_y: -1,
             locked: false,
             usable_area: (0, 0, 320, 240),
             windows,
@@ -1683,6 +1760,7 @@ mod tests {
         assert_eq!(snapshot.focus.as_deref(), Some("1:10"));
         assert!(!snapshot.locked);
         assert_eq!(snapshot.usable_area, (0, 24, 320, 216));
+        assert_eq!((snapshot.pointer_x, snapshot.pointer_y), (-1, -1));
         assert_eq!(snapshot.windows.len(), 2);
         assert_eq!(snapshot.windows[0].id, 7);
         assert_eq!(snapshot.windows[0].app_id, "pikes.alpha");
@@ -1733,6 +1811,12 @@ mod tests {
             parse_state_response(&base.replace("window_meta=1:10,1,", "window_meta=1:10,0,"))
                 .is_err()
         );
+        // Pointer coordinates are required, signed, bounded and digits-only.
+        assert!(parse_state_response(&base.replace("pointer_x=-1\n", "")).is_err());
+        assert!(parse_state_response(&base.replace("pointer_y=-1\n", "")).is_err());
+        assert!(parse_state_response(&base.replace("pointer_x=-1", "pointer_x=+1")).is_err());
+        assert!(parse_state_response(&base.replace("pointer_x=-1", "pointer_x=1x")).is_err());
+        assert!(parse_state_response(&base.replace("pointer_y=-1", "pointer_y=99999")).is_err());
         // Oversized response is rejected.
         let huge = format!("{base}{}", "x".repeat(MAX_STATE_RESPONSE_BYTES));
         assert!(parse_state_response(&huge).is_err());
@@ -1796,6 +1880,29 @@ mod tests {
         let pos2 = clients.find("\"address\":\"0x2\"").unwrap();
         let pos3 = clients.find("\"address\":\"0x3\"").unwrap();
         assert!(pos1 < pos2 && pos2 < pos3);
+
+        // activewindow is the exact focused client object, or `{}`.
+        let active = active_window_json(&snapshot);
+        assert!(active.starts_with("{\"address\":\"0x2\""));
+        assert!(active.contains("\"focusHistoryID\":0"));
+        assert_eq!(active_window_json(&snap("s1", 1, None, Vec::new())), "{}");
+
+        // activeworkspace is the active workspace entry matching j/workspaces.
+        assert_eq!(
+            active_workspace_json(&snapshot),
+            "{\"id\":1,\"name\":\"1\",\"monitor\":\"HEADLESS-1\",\"monitorID\":0,\"windows\":2,\"hasfullscreen\":true,\"tiledLayout\":\"dwindle\"}"
+        );
+        snapshot.workspace = 3;
+        assert_eq!(
+            active_workspace_json(&snapshot),
+            "{\"id\":3,\"name\":\"3\",\"monitor\":\"HEADLESS-1\",\"monitorID\":0,\"windows\":1,\"hasfullscreen\":false,\"tiledLayout\":\"dwindle\"}"
+        );
+
+        // cursorpos JSON and plain forms carry signed authority coordinates.
+        snapshot.pointer_x = -12;
+        snapshot.pointer_y = 84;
+        assert_eq!(cursorpos_json(&snapshot), "{\"x\":-12,\"y\":84}");
+        assert_eq!(cursorpos_plain(&snapshot), "-12, 84");
     }
 
     #[test]
@@ -2317,6 +2424,15 @@ mod tests {
         assert_eq!(classify_request(b"j/monitors"), Request::Monitors);
         assert_eq!(classify_request(b"j/workspaces"), Request::Workspaces);
         assert_eq!(classify_request(b"j/clients"), Request::Clients);
+        assert_eq!(classify_request(b"j/activewindow"), Request::ActiveWindow);
+        assert_eq!(
+            classify_request(b"j/activeworkspace"),
+            Request::ActiveWorkspace
+        );
+        assert_eq!(classify_request(b"j/cursorpos"), Request::CursorPosJson);
+        assert_eq!(classify_request(b"cursorpos"), Request::CursorPosPlain);
+        assert_eq!(classify_request(b"activewindow"), Request::Unknown);
+        assert_eq!(classify_request(b"activeworkspace"), Request::Unknown);
         assert_eq!(
             classify_request(b"dispatch hl.dsp.focus({ workspace = \"1\" })"),
             Request::Dispatch("hl.dsp.focus({ workspace = \"1\" })".to_string())
@@ -2324,6 +2440,7 @@ mod tests {
         assert_eq!(classify_request(b"j/unknown"), Request::Unknown);
         assert_eq!(classify_request(b"workspace 2"), Request::Unknown);
         assert_eq!(classify_request(b"j/status\n"), Request::Invalid);
+        assert_eq!(classify_request(b"cursorpos\n"), Request::Invalid);
         assert_eq!(classify_request(b"j/status\r"), Request::Invalid);
         assert_eq!(classify_request(b"j/status\0"), Request::Invalid);
         assert_eq!(classify_request(b""), Request::Invalid);

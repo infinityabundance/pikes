@@ -471,6 +471,27 @@ fn hypr_ipc_serves_state_dispatch_events_and_refusals() {
     assert!(workspaces.contains("\"windows\":0"));
     assert!(!workspaces.contains("address"));
     assert_eq!(adapter.request("j/clients", false), "[]");
+    assert_eq!(adapter.request("j/activewindow", false), "{}");
+    assert_eq!(
+        adapter.request("j/activeworkspace", false),
+        "{\"id\":1,\"name\":\"1\",\"monitor\":\"HEADLESS-1\",\"monitorID\":0,\"windows\":0,\"hasfullscreen\":false,\"tiledLayout\":\"dwindle\"}"
+    );
+    assert_eq!(adapter.request("cursorpos", false), "-1, -1");
+    assert_eq!(adapter.request("j/cursorpos", false), "{\"x\":-1,\"y\":-1}");
+
+    // Authority-owned pointer coordinates flow into both cursorpos forms.
+    let moved = sess.ctl("synthetic-pointer-move 42 84");
+    assert!(moved.starts_with("ok"), "pointer move failed: {moved}");
+    assert_eq!(
+        wait_request(
+            &adapter,
+            "cursorpos",
+            |response| response == "42, 84",
+            "cursorpos plain"
+        ),
+        "42, 84"
+    );
+    assert_eq!(adapter.request("j/cursorpos", false), "{\"x\":42,\"y\":84}");
 
     let mut events = EventReader::connect(&adapter.event_socket);
     let _slow_events = EventReader::connect(&adapter.event_socket);
@@ -510,6 +531,19 @@ fn hypr_ipc_serves_state_dispatch_events_and_refusals() {
     assert!(clients.contains("\"pinned\":false,\"tags\":[],\"hidden\":false,\"mapped\":true"));
     assert!(clients.contains("\"focusHistoryID\":0"));
     assert!(clients.contains(&format!("\"stableId\":\"{id_a}\"")));
+    let active = wait_request_contains(
+        &adapter,
+        "j/activewindow",
+        &format!("\"address\":\"{addr_a}\""),
+        "activewindow alpha",
+    );
+    assert!(active.contains("\"title\":\"alpha-title\""));
+    assert!(active.contains("\"class\":\"pikes.alpha\",\"initialClass\":\"pikes.alpha\""));
+    assert!(active.contains("\"workspace\":{\"id\":1,\"name\":\"1\"}"));
+    assert!(active.contains("\"size\":["));
+    assert!(active.contains("\"pinned\":false"));
+    assert!(active.contains("\"fullscreenClient\":0"));
+    assert!(active.contains("\"focusHistoryID\":0"));
 
     wait_request_contains(
         &adapter,
@@ -548,6 +582,15 @@ fn hypr_ipc_serves_state_dispatch_events_and_refusals() {
     assert!(clients.contains("\"title\":\"beta-title\""));
     assert!(clients.contains("\"class\":\"pikes.beta\""));
     assert_eq!(clients.matches("\"address\":\"0x").count(), 2);
+    let active = wait_request_contains(
+        &adapter,
+        "j/activewindow",
+        &format!("\"address\":\"{addr_b}\""),
+        "activewindow beta",
+    );
+    assert!(active.contains("\"title\":\"beta-title\""));
+    assert!(active.contains("\"class\":\"pikes.beta\",\"initialClass\":\"pikes.beta\""));
+    assert!(active.contains("\"focusHistoryID\":0"));
     wait_request_contains(
         &adapter,
         "j/workspaces",
@@ -561,6 +604,8 @@ fn hypr_ipc_serves_state_dispatch_events_and_refusals() {
     // command execution from client text.
     let baseline_state = sess.ctl("omarchy-state");
     assert_eq!(adapter.request("j/unknown", false), "unknown request");
+    assert_eq!(adapter.request("activewindow", false), "unknown request");
+    assert_eq!(adapter.request("activeworkspace", false), "unknown request");
     assert_eq!(adapter.request("j/status\n", false), "invalid request");
     let oversized = "a".repeat(4097);
     assert_eq!(adapter.request(&oversized, false), "invalid request");
@@ -632,6 +677,15 @@ fn hypr_ipc_serves_state_dispatch_events_and_refusals() {
     events.wait_exact("createworkspacev2>>2,2");
     events.wait_exact("focusedmon>>HEADLESS-1,2");
     events.wait_exact("workspacev2>>2,2");
+    assert_eq!(
+        wait_request(
+            &adapter,
+            "j/activeworkspace",
+            |response| response.contains("\"id\":2"),
+            "activeworkspace 2"
+        ),
+        "{\"id\":2,\"name\":\"2\",\"monitor\":\"HEADLESS-1\",\"monitorID\":0,\"windows\":0,\"hasfullscreen\":false,\"tiledLayout\":\"dwindle\"}"
+    );
     let monitors = wait_request_contains(
         &adapter,
         "j/monitors",
@@ -1383,6 +1437,8 @@ fn hyprctl_shim_serves_closed_subset_and_forwards_adapter_requests() {
     );
     assert!(stderr.contains("socket_unavailable"));
 
+    let moved = sess.ctl("synthetic-pointer-move 42 84");
+    assert!(moved.starts_with("ok"), "pointer move failed: {moved}");
     // Forwarded closed queries match the adapter socket bytes exactly.
     for (args, request) in [
         (["-j", "status"], "j/status"),
@@ -1390,6 +1446,12 @@ fn hyprctl_shim_serves_closed_subset_and_forwards_adapter_requests() {
         (["monitors", "-j"], "j/monitors"),
         (["-j", "clients"], "j/clients"),
         (["workspaces", "-j"], "j/workspaces"),
+        (["-j", "activewindow"], "j/activewindow"),
+        (["activewindow", "-j"], "j/activewindow"),
+        (["-j", "activeworkspace"], "j/activeworkspace"),
+        (["activeworkspace", "-j"], "j/activeworkspace"),
+        (["-j", "cursorpos"], "j/cursorpos"),
+        (["cursorpos", "-j"], "j/cursorpos"),
     ] {
         let (ok, stdout, stderr) = run_shim(&link, &work, &args, Some(&xdg), Some(&signature));
         assert!(ok, "forwarded {args:?} failed: {stderr}");
@@ -1401,6 +1463,10 @@ fn hyprctl_shim_serves_closed_subset_and_forwards_adapter_requests() {
             "forwarded {request} must match socket response"
         );
     }
+    let (ok, stdout, stderr) = run_shim(&link, &work, &["cursorpos"], Some(&xdg), Some(&signature));
+    assert!(ok, "forwarded plain cursorpos failed: {stderr}");
+    assert!(stderr.is_empty());
+    assert_eq!(stdout, "42, 84\n");
 
     // Dispatch forwards to the existing closed mapping and lock/authority path.
     let (ok, stdout, stderr) = run_shim(
@@ -1444,8 +1510,11 @@ fn hyprctl_shim_serves_closed_subset_and_forwards_adapter_requests() {
     let oversized = "a".repeat(3000);
     for (args, what) in [
         (vec!["-j", "binds"], "binds"),
-        (vec!["-j", "activeworkspace"], "activeworkspace"),
-        (vec!["-j", "activewindow"], "activewindow"),
+        (vec!["activeworkspace"], "plain activeworkspace"),
+        (vec!["activewindow"], "plain activewindow"),
+        (vec!["-j", "activewindow", "extra"], "activewindow extra"),
+        (vec!["cursorpos", "extra"], "cursorpos extra"),
+        (vec!["-j", "cursorpos", "-j"], "duplicate json cursorpos"),
         (vec!["-j", "layers"], "layers"),
         (vec!["-j", "monitors", "all"], "monitors all"),
         (vec!["-j", "getoption", "general:gaps_in"], "unknown option"),
@@ -1500,6 +1569,9 @@ fn hyprctl_shim_serves_closed_subset_and_forwards_adapter_requests() {
     );
     assert!(ok, "cached read after authority quit failed: {stderr}");
     assert_eq!(stdout.trim_end(), adapter.request("j/monitors", false));
+    let (ok, stdout, stderr) = run_shim(&link, &work, &["cursorpos"], Some(&xdg), Some(&signature));
+    assert!(ok, "cached cursorpos after authority quit failed: {stderr}");
+    assert_eq!(stdout, "42, 84\n");
     adapter.kill();
 }
 
@@ -1555,6 +1627,13 @@ fn hypr_ipc_answers_reads_and_rejects_dispatch_while_locked() {
     let clients = adapter.request("j/clients", false);
     assert!(clients.starts_with('[') && clients.ends_with(']'));
     assert!(clients.len() <= 64 * 1024);
+    let active = adapter.request("j/activewindow", false);
+    assert!(active.starts_with('{') && active.ends_with('}'));
+    assert!(adapter
+        .request("j/activeworkspace", false)
+        .contains("\"id\":1"));
+    assert_eq!(adapter.request("cursorpos", false), "-1, -1");
+    assert_eq!(adapter.request("j/cursorpos", false), "{\"x\":-1,\"y\":-1}");
 
     let baseline = sess.ctl("omarchy-state");
     for expression in [

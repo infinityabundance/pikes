@@ -13760,3 +13760,86 @@ no host devices, no Python). Artifacts are fresh under `lab/artifacts/`.
   windows, lock leaks pixels, worker recovery loses dimmed composition or
   original connection, or empty toggle/hide focus restoration/navigation/
   Quickshell `activespecial` events regress.
+
+## D191 — Closed `activewindow`, `activeworkspace` and `cursorpos` queries
+
+- **Scope: authority pointer projection + external Hyprland IPC queries.**
+  `src/session/status.rs::omarchy_state_text` emits `pointer_x`/`pointer_y`
+  from the existing authority `InputState::pointer_position()` (bounded signed
+  `-4096..=4096`, default outside-output `-1`/`-1`). No new state, command,
+  status/diagnose field or schema change (diagnose remains 76 fields).
+  `src/compat_adapter/hypr_ipc.rs` parses both required signed coordinates and
+  serves closed request-socket queries `j/activewindow` (focused client object
+  in the exact `j/clients` shape with `focusHistoryID:0`, or `{}` when none),
+  `j/activeworkspace` (active normal workspace entry in the exact `j/workspaces`
+  shape, including `id`, `name`, `monitor:"HEADLESS-1"`, `monitorID:0`,
+  `windows`, `hasfullscreen`, `tiledLayout:"dwindle"`), `j/cursorpos`
+  (`{"x":<i32>,"y":<i32>}`) and plain `cursorpos` (`"<x>, <y>"`, matching
+  pinned `omarchy-capture-region` `${pos%,*}`/`${pos#*, }` parsing).
+  `src/compat_adapter/hyprctl.rs` adds closed `-j activewindow|activeworkspace`
+  queries and `cursorpos` with optional `-j` before/after exactly one word;
+  `src/bin/pikes-compat-hypr.rs` forwards those requests and validates
+  cursorpos responses (JSON object for `-j`, strict signed `"x, y"` plain,
+  no control characters, 64 KiB cap via `shim_request`). Plain
+  `activewindow`/`activeworkspace` and previously rejected forms (binds,
+  layers, getprop, instances, switchxkblayout, reload, eval, configerrors,
+  plugin, hyprctl extra flags/args, etc.) still fail closed.
+- **Default/unit evidence.** `shell-1798563607`: `pikes-compat-hypr` unit
+  **19/0** (new `cursorpos_response_validation_is_strict`, activewindow/
+  activeworkspace/cursorpos parse accept/reject and strict malformed pointer
+  state checks), `tests/hypr_ipc_adapter.rs` **4/0**,
+  `tests/omarchy_commands.rs` **4/0**, `tests/focus_reporting.rs` **2/0**.
+  `tests/hypr_ipc_adapter.rs` verifies initial cursorpos `-1, -1` /
+  `{"x":-1,"y":-1}` and `sess.ctl("synthetic-pointer-move 42 84")` ->
+  plain `42, 84` / JSON `{"x":42,"y":84}` (real authority pointer state,
+  synthetic input path); `j/activewindow` empty `{}` then exact alpha/beta
+  focused objects (`address`, `title`, `class`/`initialClass`, `workspace.id`,
+  `size`, `pinned`, `fullscreenClient`, `focusHistoryID:0`);
+  `j/activeworkspace` exact workspace-1/2 entries after switch; hyprctl shim
+  forwarding for all three queries with flag before/after, plain cursorpos
+  `42, 84\n`, rejected `activewindow extra`/`cursorpos extra`/duplicate `-j`/
+  plain activewindow/activeworkspace, and cached `cursorpos` after authority
+  quit; lock reads answer while dispatch remains `err locked`.
+- **Courts and gates (fresh bounded lab, `./lab/run` only).**
+  `doctor-1798563000` PASS; `fmt-fix-1798563482`/`fmt-1798563485`/
+  `clippy-1798563488` PASS (0 warnings; final tree `fmt-1798563965`/
+  `clippy-1798563969` PASS); `omarchy-court-1798563612` PASS 9/0;
+  `lock-court-1798563713` PASS 4/0; `lua-adapter-court-1798563718` PASS (real
+  foot 1.29.0 + pinned Omarchy Lua config unchanged);
+  `usability-court-1798563727` and `-1798563738` PASS 1/0 each (4 expected
+  system-effect SKIPs); full `test-1798563748` **622 passed / 0 failed / 49
+  ignored** (84 s, peak 2,438,651,904 B, swap.max=0, oom_kill=0);
+  `budget-1798563488` PASS (`budget_verdict=PASS`; pre-existing informational
+  `split_cpu_budget_5pct=FAIL` unchanged; ready RSS 5,332/6,144 KiB, idle CPU
+  0 ns / 0 ctx, swap.max=0, oom_kill=0); `footprint-1798563848` PASS
+  (`budget_verdict=yes`, baseline RSS 5,408/6,144 KiB). `compat-behavior`
+  `compat-behavior-1798563852` expected **OPEN** `open=9 pass=0`, exit 3
+  intentional; `ipc.hyprctl` reason updated to name the bounded added queries,
+  no row/status changed.
+- **Budget/footprint (fresh, no ceiling revised).** Authority production
+  **43,428 / 43,600 SLOC** (+3; 49 files; 175 -> 172 headroom;
+  `src/session/mod.rs` raw 6,708/6,830 unchanged); adapter Rust
+  **4,292 -> 4,397 / 4,400** (+105; 3 SLOC headroom; `hypr_ipc.rs` 1,410,
+  `hyprctl.rs` 303, `pikes-compat-hypr.rs` 841, `protocol.rs` 1,053,
+  `pikes-compat-lua.rs` 790); Lua shim 798/800; client presentation
+  3,164/3,300; renderer 1,978/1,980; nested presenter 1,268/1,300;
+  deployment **54,127 -> 54,235 / 54,400 SLOC** (+108; 165 headroom).
+  Authority unstripped 36,596,120/37,300,000 B; stripped **4,287,568 ->
+  4,287,904 / 4,300,000 B** (+336 B; 12,096 B headroom); deployment stripped
+  **5,444,536 -> 5,449,816 / 5,500,000 B** (+5,280 B); Lua adapter
+  2,115,144/626,816 B unchanged; Hyprland adapter unstripped **1,966,496 ->
+  1,995,160 / 2,050,000 B** (+28,664 B), stripped **530,152 -> 535,096 /
+  536,000 B** (+4,944 B; 904 B headroom); deps 64/70/125. No code was moved
+  out of measured boundaries or excluded to game counters.
+- **Remaining unverified / SKIPs.** Query serialization only: pinned scripts
+  still require unmodeled `getprop`/`eval`/`plugin`/`layers` and plain forms,
+  so no end-to-end stock script action claim. `compat-behavior` all 9 rows
+  remain OPEN by design. Pointer values are authority input state exercised
+  synthetically (`-1,-1` and `42,84`); no physical pointer/seat/login claim,
+  no general `hyprctl`, no new image build, no full shell/desktop certification.
+- **Reverse if:** activewindow differs from the focused client entry or emits
+  a non-empty object when unfocused, activeworkspace differs from the active
+  `j/workspaces` entry, cursorpos plain/JSON disagree with authority state or
+  break the pinned plain parser, the shim accepts malformed/control/oversize
+  responses or unmodeled plain `activewindow`/`activeworkspace`, lock reads
+  mutate state, or existing query/event/lock/recovery behavior regresses.

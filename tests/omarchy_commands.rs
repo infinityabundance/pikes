@@ -178,6 +178,8 @@ fn omarchy_state_reports_session_output_and_window_meta() {
     assert_eq!(state_value(&initial, "output_width"), Some("320"));
     assert_eq!(state_value(&initial, "output_height"), Some("240"));
     assert_eq!(state_value(&initial, "output_scale"), Some("1"));
+    assert_eq!(state_value(&initial, "pointer_x"), Some("-1"));
+    assert_eq!(state_value(&initial, "pointer_y"), Some("-1"));
 
     let mut client = WmFixtureClient::connect(&sess.socket_path, true).expect("connect client");
     client.set_title("alpha-title");

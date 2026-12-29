@@ -3,8 +3,10 @@
 //! Thin std-only process around `src/compat_adapter/hypr_ipc.rs`. It binds
 //! `$XDG_RUNTIME_DIR/hypr/<signature>/.socket.sock` (request) and
 //! `.socket2.sock` (persistent events), polls the authority's bounded
-//! `omarchy-state` control response, answers the closed `j/*` queries and maps
-//! the closed dispatch subset onto typed authority control commands. It never
+//! `omarchy-state` control response, answers the closed `j/*` queries
+//! (`status`, `monitors`, `workspaces`, `clients`, `activewindow`,
+//! `activeworkspace`, `cursorpos`) plus plain `cursorpos`, and maps the closed
+//! dispatch subset onto typed authority control commands. It never
 //! links the authority or Lua adapter, never evaluates Lua or shell, never
 //! spawns processes, and never logs raw titles, app ids or dispatch
 //! expressions. Socket directory paths follow Quickshell 0.3.2:
@@ -303,7 +305,14 @@ fn request_complete(buf: &[u8]) -> bool {
     }
     if matches!(
         buf,
-        b"j/status" | b"j/monitors" | b"j/workspaces" | b"j/clients"
+        b"j/status"
+            | b"j/monitors"
+            | b"j/workspaces"
+            | b"j/clients"
+            | b"j/activewindow"
+            | b"j/activeworkspace"
+            | b"j/cursorpos"
+            | b"cursorpos"
     ) {
         return true;
     }
@@ -397,6 +406,10 @@ fn handle_request(
         Request::Monitors => hypr::monitors_json(snapshot),
         Request::Workspaces => hypr::workspaces_json(snapshot),
         Request::Clients => hypr::clients_json(snapshot),
+        Request::ActiveWindow => hypr::active_window_json(snapshot),
+        Request::ActiveWorkspace => hypr::active_workspace_json(snapshot),
+        Request::CursorPosJson => hypr::cursorpos_json(snapshot),
+        Request::CursorPosPlain => hypr::cursorpos_plain(snapshot),
         Request::Dispatch(expression) => {
             if snapshot.locked {
                 logger.log("event dispatch_locked");
@@ -753,6 +766,19 @@ fn execute_shim(command: hyprctl::Command) -> Result<String, String> {
             } else {
                 Err(format!(
                     "query rejected: {}",
+                    hyprctl::bounded_text(&response, 160)
+                ))
+            }
+        }
+        hyprctl::Command::CursorPos { json } => {
+            let path = shim_socket_path().map_err(|code| code.to_string())?;
+            let request = if json { "j/cursorpos" } else { "cursorpos" };
+            let response = shim_request(&path, request).map_err(|code| code.to_string())?;
+            if hyprctl::cursorpos_response_ok(&response, json) {
+                Ok(response)
+            } else {
+                Err(format!(
+                    "cursorpos rejected: {}",
                     hyprctl::bounded_text(&response, 160)
                 ))
             }

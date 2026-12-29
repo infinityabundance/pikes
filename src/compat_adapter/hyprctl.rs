@@ -8,8 +8,12 @@
 //! Closed compatibility subset
 //! ---------------------------
 //! Only observed pinned Omarchy shell startup/query uses are supported:
-//! * `-j monitors|clients|workspaces|status` (flag before or after the command)
-//!   forwarded unchanged over the existing `.socket.sock` requests.
+//! * `-j monitors|clients|workspaces|status|activewindow|activeworkspace`
+//!   (flag before or after the command) forwarded unchanged over the existing
+//!   `.socket.sock` requests.
+//! * `cursorpos [-j]` forwarding `cursorpos`/`j/cursorpos` (optional flag
+//!   before or after, exactly one command word) and validating the exact
+//!   bounded plain `"x, y"` or JSON object response before printing it.
 //! * `dispatch <expr>` forwarded as `dispatch <expr>` to the existing closed
 //!   dispatch mapping and authority lock/validation semantics.
 //! * `-j getoption NAME` for the closed Pikes policy option set below.
@@ -18,7 +22,7 @@
 //! * `-j devices` synthetic single fixed static-US keyboard seat (stub-backed;
 //!   Pikes has no physical devices or layout switching).
 //! * `hyprctl hyprsunset ...`, `keyword`, `reload`, `eval`, `binds`,
-//!   `instances`, `switchxkblayout`, `activeworkspace`, `activewindow`,
+//!   `instances`, `switchxkblayout`, plain `activeworkspace`/`activewindow`,
 //!   `layers`, `monitors all`, arbitrary option names and malformed/oversized
 //!   arguments are rejected explicitly (nonzero exit, bounded stderr, no
 //!   stdout, no fabricated success).
@@ -121,6 +125,8 @@ pub enum Query {
     Monitors,
     Workspaces,
     Clients,
+    ActiveWindow,
+    ActiveWorkspace,
 }
 
 impl Query {
@@ -130,6 +136,8 @@ impl Query {
             Query::Monitors => "j/monitors",
             Query::Workspaces => "j/workspaces",
             Query::Clients => "j/clients",
+            Query::ActiveWindow => "j/activewindow",
+            Query::ActiveWorkspace => "j/activeworkspace",
         }
     }
 }
@@ -137,6 +145,7 @@ impl Query {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Command {
     Query(Query),
+    CursorPos { json: bool },
     Dispatch(String),
     GetOption(OptionName),
     Batch(Vec<OptionName>),
@@ -209,7 +218,7 @@ pub fn parse_args(args: &[String]) -> Result<Command, ShmError> {
         return Err(ShmError::Empty);
     };
     match command {
-        "monitors" | "clients" | "workspaces" | "status" => {
+        "monitors" | "clients" | "workspaces" | "status" | "activewindow" | "activeworkspace" => {
             if !json {
                 return Err(ShmError::MissingJson);
             }
@@ -220,10 +229,14 @@ pub fn parse_args(args: &[String]) -> Result<Command, ShmError> {
                 "monitors" => Query::Monitors,
                 "clients" => Query::Clients,
                 "workspaces" => Query::Workspaces,
+                "activewindow" => Query::ActiveWindow,
+                "activeworkspace" => Query::ActiveWorkspace,
                 _ => Query::Status,
             };
             Ok(Command::Query(query))
         }
+        "cursorpos" if words.len() == 1 => Ok(Command::CursorPos { json }),
+        "cursorpos" => Err(ShmError::Usage),
         "getoption" => {
             if !json {
                 return Err(ShmError::MissingJson);
@@ -313,6 +326,24 @@ pub fn devices_json() -> String {
     )
 }
 
+/// Validate a caller-bounded `cursorpos` socket response: JSON object for
+/// `-j`, else exact signed `"{x}, {y}"` plain text; no control characters.
+pub fn cursorpos_response_ok(response: &str, json: bool) -> bool {
+    if response.is_empty() || response.chars().any(char::is_control) {
+        return false;
+    }
+    if json {
+        return response.starts_with('{') && response.ends_with('}');
+    }
+    let Some((x, y)) = response.split_once(", ") else {
+        return false;
+    };
+    [x, y].iter().all(|part| {
+        let d = part.strip_prefix('-').unwrap_or(part);
+        !d.is_empty() && d.len() <= 5 && d.bytes().all(|b| b.is_ascii_digit())
+    })
+}
+
 /// Replace control characters with spaces and truncate on a char boundary.
 pub fn bounded_text(value: &str, max: usize) -> String {
     let mut out = String::new();
@@ -361,6 +392,28 @@ mod tests {
             ))
         );
         assert_eq!(parse_args(&args(&["-j", "devices"])), Ok(Command::Devices));
+        assert_eq!(
+            parse_args(&args(&["-j", "activewindow"])),
+            Ok(Command::Query(Query::ActiveWindow))
+        );
+        assert_eq!(
+            parse_args(&args(&["activeworkspace", "-j"])),
+            Ok(Command::Query(Query::ActiveWorkspace))
+        );
+        assert_eq!(
+            parse_args(&args(&["cursorpos"])),
+            Ok(Command::CursorPos { json: false })
+        );
+        assert_eq!(
+            parse_args(&args(&["-j", "cursorpos"])),
+            Ok(Command::CursorPos { json: true })
+        );
+        assert_eq!(
+            parse_args(&args(&["cursorpos", "-j"])),
+            Ok(Command::CursorPos { json: true })
+        );
+        assert_eq!(Query::ActiveWindow.socket_request(), "j/activewindow");
+        assert_eq!(Query::ActiveWorkspace.socket_request(), "j/activeworkspace");
     }
 
     #[test]
@@ -420,8 +473,13 @@ mod tests {
             vec!["hyprsunset", "temperature", "4000"],
             vec!["hyprsunset", "identity"],
             vec!["-j", "binds"],
-            vec!["-j", "activeworkspace"],
-            vec!["-j", "activewindow"],
+            vec!["activeworkspace"],
+            vec!["activewindow"],
+            vec!["-j", "activewindow", "extra"],
+            vec!["-j", "activeworkspace", "extra"],
+            vec!["-j", "cursorpos", "extra"],
+            vec!["cursorpos", "extra"],
+            vec!["cursorpos", "-j", "-j"],
             vec!["-j", "layers"],
             vec!["-j", "instances"],
             vec!["-j", "monitors", "all"],
@@ -539,6 +597,31 @@ mod tests {
             OptionName::InputKbVariant.json(),
             "{\"option\":\"input:kb_variant\",\"int\":0,\"str\":\"\"}"
         );
+    }
+
+    #[test]
+    fn cursorpos_response_validation_is_strict() {
+        assert!(cursorpos_response_ok("{\"x\":-12,\"y\":84}", true));
+        assert!(!cursorpos_response_ok("[]", true));
+        assert!(!cursorpos_response_ok("unknown request", true));
+        assert!(cursorpos_response_ok("-12, 84", false));
+        assert!(cursorpos_response_ok("0, 0", false));
+        for bad in [
+            "",
+            "12,84",
+            "12, 84x",
+            "+1, 2",
+            "1, -2, 3",
+            "123456, 1",
+            "1, 2\n",
+            "1,  2",
+            "{\"x\":1,\"y\":2}",
+        ] {
+            assert!(
+                !cursorpos_response_ok(bad, false),
+                "must reject plain cursorpos response {bad:?}"
+            );
+        }
     }
 
     #[test]

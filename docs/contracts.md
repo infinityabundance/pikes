@@ -8587,8 +8587,10 @@ accelerated paths.
   Lua/shell engine and executes no Lua or shell.
 - **Authority contract:** `omarchy-state` remains v=1 and additively exposes
   `session_id`, `output_name=HEADLESS-1`, `output_width`, `output_height`,
-  `output_scale=1`, and `window_meta=<conn:surf>,<window_id>,<floating>,<fullscreen>`
-  immediately after each `window=` line. Truncation accounting includes both
+  `output_scale=1`, D191 bounded signed `pointer_x`/`pointer_y` from the
+  existing authority pointer position, and
+  `window_meta=<conn:surf>,<window_id>,<floating>,<fullscreen>` immediately
+  after each `window=` line. Truncation accounting includes both
   lines atomically so a window line without meta is never emitted; the old
   `pikes omarchy-adapter` parser ignores additive keys. Closed typed ctl
   commands `omarchy-focus-window ID`,
@@ -8628,7 +8630,10 @@ accelerated paths.
   synthetic negative ids `-1`, `-2`, ... and `special:<name>`), monitor 0, at/size, floating,
   fullscreen/fullscreenClient 2 if fullscreen else 0, pinned false, tags [],
   hidden false, mapped true, focusHistoryID 0 for focused else deterministic,
-  stableId. Unknown -> `unknown request`; malformed/oversized -> `invalid
+  stableId. D191 adds `j/activewindow` (focused client object or `{}`),
+  `j/activeworkspace` (active workspace entry in the `j/workspaces` shape),
+  `j/cursorpos` (`{"x":<i32>,"y":<i32>}`) and plain `cursorpos`
+  (`"<x>, <y>"`); see §92. Unknown -> `unknown request`; malformed/oversized -> `invalid
   request`; dispatch returns exact `ok` only when the authority response
   starts with `ok`, otherwise bounded safe `err ...`, `unsupported request` or
   `authority unavailable`.
@@ -9547,7 +9552,8 @@ accelerated paths.
 
   | Invocation | Behavior |
   |---|---|
-  | `hyprctl -j status\|monitors\|workspaces\|clients` (`-j` before or after, no extra args) | Forward the existing closed `.socket.sock` request (`j/status`, `j/monitors`, `j/workspaces`, `j/clients`) with the adapter's 2 s read/write timeout and 64 KiB response cap; write the adapter response bytes plus one CLI newline, exit 0. Non-JSON/error responses, socket/unavailable/timeout and env failures exit nonzero with sanitized bounded stderr and empty stdout. |
+  | `hyprctl -j status\|monitors\|workspaces\|clients` (`-j` before or after, no extra args) | Forward the existing closed `.socket.sock` request (`j/status`, `j/monitors`, `j/workspaces`, `j/clients`) with the adapter's 2 s read/write timeout and 64 KiB response cap; write the adapter response bytes plus one CLI newline, exit 0. Non-JSON/error responses, socket/unavailable/timeout and env failures exit nonzero with sanitized bounded stderr and empty stdout. D191 adds the closed `-j activewindow\|activeworkspace` queries (§92). |
+  | `hyprctl cursorpos` (`-j` optional before/after, exactly one command word) | D191 forwards plain `cursorpos`/`j/cursorpos`, validates strict signed `"{x}, {y}"` plain or JSON object response (no control chars, 64 KiB cap), writes response plus CLI newline, exit 0; malformed/rejected responses exit nonzero with bounded stderr and empty stdout (§92). |
   | `hyprctl dispatch <expr>` (exactly one arg, no `-j`) | Forward `dispatch <expr>` to the existing closed dispatch mapping and authority lock/validation semantics (`§54`). Exit 0 and print `ok` only when the adapter returns exact `ok`; adapter errors (`err locked`, `unsupported request`, `authority unavailable`, etc.) exit nonzero with bounded stderr and empty stdout. |
   | `hyprctl -j getoption NAME` (`-j` before/after) | Closed local policy options: `decoration:rounding` -> `{"option":"decoration:rounding","int":0}`; `general:gaps_out` -> `{"option":"general:gaps_out","int":0,"css":"0 0 0 0"}`; `animations:enabled` -> `{"option":"animations:enabled","int":0,"bool":false}`; `input:kb_layout` -> `{"option":"input:kb_layout","int":0,"str":"us"}`; `input:kb_variant` -> `{"option":"input:kb_variant","int":0,"str":""}`; `general:layout` -> `{"option":"general:layout","int":0,"str":"dwindle"}`. |
   | `hyprctl -j --batch "getoption A ; getoption B ; ..."` | Semicolon-separated `getoption NAME` commands only (max 8, closed option names). Output is exact JSON chunks separated by blank lines (`\n\n`) as Quickshell `Style.qml` splits on `trim().split(/\n\s*\n/)`. |
@@ -9557,13 +9563,14 @@ accelerated paths.
   `hyprsunset temperature N`, `hyprsunset identity` and all `hyprsunset`
   forms exit nonzero with no stdout (bounded stderr) so the shell nightlight
   service sets its temperature to null honestly. `keyword`, `reload`,
-  `setcursor`, `eval`, `binds`, `instances`, `layers`, `activeworkspace`,
-  `activewindow`, `cursorpos`, `monitors all`, `switchxkblayout`, unknown
+  `setcursor`, `eval`, `binds`, `instances`, `layers`, plain `activeworkspace`/
+  `activewindow`, `monitors all`, `switchxkblayout`, unknown
   option names, batch `j/getoption`/`devices`/`binds`, non-`-j`/plain-text
   queries, `-j dispatch`, missing/extra args, duplicate/unknown flags,
-  control characters, non-ASCII args and oversize args all fail closed:
-  nonzero exit, bounded sanitized stderr, empty stdout, no state change and
-  no fabricated success.
+  control characters, non-ASCII args and oversize args all fail closed
+  (D191 closes only `-j activewindow`/`-j activeworkspace` and `cursorpos`;
+  see §92): nonzero exit, bounded sanitized stderr, empty stdout, no state
+  change and no fabricated success.
 - **Bounds and security.** Local commands need no environment. Socket-
   forwarded commands require non-empty absolute `XDG_RUNTIME_DIR` and
   `HYPRLAND_INSTANCE_SIGNATURE` matching the adapter's 1..=64
@@ -11538,3 +11545,71 @@ accelerated paths.
   window appears, lock leaks ordinary/special pixels, worker recovery loses
   the dimmed composition or original connection, or empty toggle/hide focus
   restoration/navigation/Quickshell events regress.
+
+## 92. Closed `activewindow`, `activeworkspace` and `cursorpos` queries (D191)
+
+- **Consumer contract / pinned evidence.** Pinned Omarchy v4.6.3
+  (`/usr/share/omarchy`, commit `470ba00c2fc246eaa5903863d9a81c48225687e1`)
+  scripts query: `bin/omarchy-hyprland-window-transparency-toggle:7`
+  `activewindow -j` `.address`; `window-minimize:12` `.address`/`.workspace.id`;
+  `window-width:17,21,25,81,115` `.class`/`.initialClass`/`.title`/
+  `.workspace.id`/`.size[0]`/`.address`; `window-pop:11` `.pinned`/`.address`;
+  `window-tiled-fullscreen-toggle:7-8` `.fullscreenClient`;
+  `workspace-layout-toggle:23` `activeworkspace -j` `.id`;
+  `workspace-layout-current:10` `.id`/`.tiledLayout`;
+  `omarchy-capture-region:128,162` plain `hyprctl cursorpos` parsed as
+  `${pos%,*}` and `${pos#*, }` (Hyprland `"x, y"`); and
+  `omarchy-tray-context-menu:77` `cursorpos -j` `.x`/`.y`. Unmodeled forms
+  remain rejected.
+- **Authority additive state.** `src/session/status.rs::omarchy_state_text`
+  emits authority-owned `InputState::pointer_position()` as bounded signed
+  `pointer_x`/`pointer_y` after `focus_title_hex` (`v=1` additive; no new
+  state/command/status/diagnose field; diagnose field_count remains 76). The
+  external adapter requires both keys, accepts only optional `-` plus digits,
+  range-checks `MAX_POINTER=4096`, and rejects malformed/missing values.
+- **Adapter request socket (`j/activewindow`, `j/activeworkspace`,
+  `j/cursorpos`, `cursorpos`).** `j/activewindow` returns the focused client
+  object using the shared `push_window_json` shape (`address:"0x<window_id>"`,
+  `title`, `class`, `initialClass`, `initialTitle`, `pid:0`, `workspace:{id,name}`,
+  `monitor:0`, `at`, `size`, `floating`, `fullscreen`, `fullscreenClient`,
+  `pinned:false`, `tags:[]`, `hidden:false`, `mapped:true`,
+  `focusHistoryID:0`, `stableId`), or `{}` when no window is focused.
+  `j/activeworkspace` returns the active normal workspace using the shared
+  `push_workspace_entry`/`workspace_stats` shape identical to the matching
+  `j/workspaces` entry (`id`, `name`, `monitor:"HEADLESS-1"`, `monitorID:0`,
+  `windows`, `hasfullscreen`, `tiledLayout:"dwindle"`). `j/cursorpos` returns
+  `{"x":<i32>,"y":<i32>}`; plain `cursorpos` returns `"<x>, <y>"` with
+  exactly one comma and space. Unknown/malformed/control/oversized requests
+  retain `unknown request`/`invalid request`.
+- **`hyprctl` shim (`src/compat_adapter/hyprctl.rs`,
+  `src/bin/pikes-compat-hypr.rs`).** `-j activewindow`/
+  `-j activeworkspace` require `-j` (before or after, single command word)
+  and forward the closed socket requests. `cursorpos` accepts optional `-j`
+  before or after exactly one word and forwards `cursorpos`/`j/cursorpos`.
+  Responses are bounded by `shim_request` (64 KiB, control chars rejected) and
+  validated again: JSON object shape for `-j`, strict signed `"{x}, {y}"`
+  numeric plain form; invalid responses/extra args/duplicate flags/unknown
+  forms exit nonzero with bounded stderr and empty stdout. Plain
+  `activewindow`/`activeworkspace` remain rejected; `binds`, `layers`,
+  `getprop`, `instances`, `switchxkblayout`, `reload`, `eval`, `configerrors`,
+  `plugin`, `--instance`, `monitors all`, and other unmodeled forms remain
+  rejected. `request_complete` recognizes all four new exact request strings.
+- **Tests/evidence.** Unit `pikes-compat-hypr` 19/0 (exact activewindow
+  object/`{}`, activeworkspace shape, cursorpos JSON/plain, malformed pointer
+  state/requests, response validation); `tests/hypr_ipc_adapter.rs` 4/0
+  (real authority pointer `synthetic-pointer-move 42 84` -> plain `42, 84` and
+  JSON `{"x":42,"y":84}`, initial `-1, -1`, activewindow alpha/beta and
+  empty, activeworkspace after switch, shim forwarding/refusals/cached reads,
+  lock reads); `tests/omarchy_commands.rs` 4/0; `tests/focus_reporting.rs`
+  2/0; real-shell `omarchy-court` 9/0; full `test` 622/0/49; `budget` PASS;
+  `footprint` PASS; `compat-behavior` OPEN 9/0 exit 3 intentional. Fresh IDs
+  in `docs/evidence.md` D191.
+- **Non-claims / reverse if.** Closed query serialization only: no general
+  `hyprctl`, no plain activewindow/activeworkspace, no `getprop`/`eval`/
+  `plugin`/`layers` or end-to-end stock script action claim, no physical
+  pointer/seat/login, no full shell/drop-in certification. Reverse if
+  activewindow diverges from the focused client entry or emits an object when
+  unfocused, activeworkspace diverges from `j/workspaces`, cursorpos forms
+  disagree with authority pointer state or fail the pinned plain parser, the
+  shim accepts malformed/control/oversize responses or unmodeled plain forms,
+  lock reads mutate state, or existing queries/events/lock/recovery regress.

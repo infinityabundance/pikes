@@ -110,7 +110,7 @@ emit_open behavior.night_light.color_adjust "requires_renderer_backend_color_tra
 emit_open behavior.layer_shell.stock_shell "unmodified_shell_base_layers_and_ipc_partial_proof_but_full_stock_shell_plugin_and_menu_workflow_not_proven;waybar_real_panel_subset_lives_in_separate_layer-court;quickshell=${QUICKSHELL}"
 emit_open config.accepted "real_pinned_lua_config_translated_and_installed_with_native_binding_effects_proven_but_full_config_acceptance_behavior_probe_not_run"
 emit_open ipc.surface "real_unmodified_shell_consumed_closed_hyprland_socket_adapter_but_full_observed_shell_ipc_workflow_not_proven"
-emit_open ipc.hyprctl "bounded_hyprctl_shim_claims_six_options_devices_j_queries_and_dispatch_but_general_observed_hyprctl_workflow_not_proven"
+emit_open ipc.hyprctl "bounded_hyprctl_shim_claims_six_options_devices_j_queries_activewindow_activeworkspace_cursorpos_and_dispatch_but_general_observed_hyprctl_workflow_not_proven"
 
 # Cross-check that every required behavioral row in the manifest has a court line.
 MISSING="$(awk -F '\t' 'NR == FNR { if ($1 == "court") have[$2] = 1; next } /^#/ || /^schema=/ || /^[[:space:]]*$/ { next } $2 ~ /^required_/ && $3 == "yes" && $4 ~ /^behavioral:/ && !($1 in have) { print $1 }' "$OUT/behavior.txt" "$MANIFEST")"
