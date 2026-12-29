@@ -10119,3 +10119,38 @@ accelerated paths.
   max-value coverage. Node.js/Python runtime consumers are SKIP (absent in the
   pinned image; Python prohibited). See `docs/decisions.md` D165,
   `docs/evidence.md` D165 and `docs/control-plane.md`.
+
+## 72. Automatic secure `pikes session` namespace creation (D166)
+
+- **Contract.** `pikes session` with no explicit `--runtime-dir` resolves:
+  explicit `--runtime-dir DIR` (unchanged) > `PIKES_RUNTIME_DIR` (non-empty
+  absolute, used directly/user-managed) > a new unique private 0700 namespace
+  `$XDG_RUNTIME_DIR/pikes/l-<12hex>` created via `supervisor::create_auto_session_runtime_dir`
+  using the supervisor's atomic per-launch namespace helper. Both
+  `XDG_RUNTIME_DIR` and the `pikes` root must be real non-symlink 0700
+  directories owned by the current euid (root created 0700 if absent);
+  namespace creation occurs only after option validation; the auto path is
+  reported once on stderr and removed on `run_session` return; explicit/env
+  paths are never removed. `pikes status`/`inspect`/`watch` discover the single
+  auto-created session unambiguously; concurrent sessions remain unique and
+  discovery rejects ambiguity.
+- **Evidence:** `tests/session_auto.rs` 4/0; `test-1798519659` 580/0/46;
+  `session-fallback-court-1798519721` 13/0; `budget-1798519703` PASS;
+  `footprint-1798519712` `budget_verdict=yes`. Authority 42,081/42,500 SLOC;
+  client presentation 3,271/3,300 (deliberate revision 3,250 -> 3,300);
+  stripped 4,239,896/4,300,000 B; deployment 5,371,992/5,430,000 B. See
+  `docs/decisions.md` D166 and `docs/evidence.md` D166/D167.
+
+## 73. Discovery uncertainty is fail-closed (D167)
+
+- **Contract.** Discovery treats only clear `ECONNREFUSED`/`ENOENT` connect
+  results as absence. Poll timeout, interrupted poll, socket-creation failure,
+  any other connect error (`EACCES`/transient/unknown) and non-refusal
+  `socket_error` results are uncertainty and return a clear error requiring
+  explicit `--runtime-dir`/`PIKES_RUNTIME_DIR`; uncertainty never allows another
+  live candidate to be selected as unique. Explicit/env precedence unchanged.
+- **Tests/evidence:** `uncertain_candidate_blocks_unique_selection` (injected
+  timeout/transient + expired deadline), and
+  `unconnectable_session_is_uncertain_and_never_makes_another_session_look_unique`
+  (real live candidate plus real unconnectable `ctl.sock` mode 000); both green
+  in `test-1798519659`. See `docs/decisions.md` D167.

@@ -12333,3 +12333,30 @@ no host devices, no Python). Artifacts are fresh under `lab/artifacts/`.
   1,848,240/515,176 B; deps 64/70/125; ready RSS baseline 4,696/6,144 KiB;
   idle CPU 0 ns / ctx 0. See `docs/decisions.md` D165 and
   `docs/contracts.md` §71.
+
+### D166/D167 evidence — automatic secure session creation and fail-closed discovery uncertainty
+
+- **Fresh D166/D167 validation (bounded lab, serial, `./lab/run` only):**
+  `doctor-1798517387` PASS; `test-1798519659` **580 passed / 0 failed / 46
+  ignored**; `session-fallback-court-1798519721` **13/0 PASS**;
+  `budget-1798519703` **PASS** (ready RSS 4,824 KiB, idle CPU 0 ns / 0 ctx);
+  `footprint-1798519712` `budget_verdict=yes` (stripped authority
+  4,239,896/4,300,000 B, deployment 5,371,992/5,430,000 B, baseline RSS
+  4,820/6,144 KiB, deps 64/70).
+- **Coverage.** `tests/session_auto.rs` 4/0 covers unique 0700 auto namespace,
+  discovery by `status`/`inspect`/`watch` without `--runtime-dir`, cleanup on
+  quit, concurrent-session uniqueness/ambiguity, `PIKES_RUNTIME_DIR` explicit
+  precedence with no auto namespace, and fail-closed invalid/unset/public
+  environments. `cli::session` unit tests cover injected timeout/transient
+  uncertainty, expired-deadline uncertainty, and a real unconnectable socket
+  beside a live candidate; existing explicit/env/discovery tests remain green.
+- **Budget / footprint (fresh).** Authority production 42,081/42,500 SLOC in
+  48 files (`src/supervisor.rs` 1,431); client presentation 3,271/3,300 SLOC
+  (deliberate revision `CLIENT_PRESENTATION_SLOC_BUDGET` 3,250 -> 3,300);
+  `src/session/mod.rs` raw 6,811/6,830; deployment 52,437/52,900 SLOC;
+  renderer 1,936/1,980; nested 1,214/1,225; adapter Rust 3,935/4,030;
+  authority unstripped 36,329,440/37,300,000 B; stripped 4,239,896/4,300,000 B;
+  deployment stripped 5,371,992/5,430,000 B; adapter 2,074,896/616,920 and
+  1,848,240/515,176 B; deps 64/70/125; ready RSS 4,824/6,144 KiB (budget),
+  baseline 4,820/6,144 KiB (footprint); idle CPU 0 ns / ctx 0. See
+  `docs/decisions.md` D166/D167 and `docs/contracts.md` §72/§73.

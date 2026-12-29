@@ -56,7 +56,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
-use rustix::process::{kill_process_group, Pid, Signal};
+use rustix::process::{geteuid, kill_process_group, Pid, Signal};
 
 use crate::core::session_supervisor::{
     AdmissionState, AuthReason, AuthoritativeLockState, CompletionReason, ObservedAdmission,
@@ -366,6 +366,41 @@ fn create_launch_dir(root: &Path) -> Result<PathBuf, String> {
         }
     }
     Err("could not create unique per-launch runtime directory".to_string())
+}
+
+/// Create a unique private 0700 runtime namespace for an automatically
+/// started `pikes session` under the user runtime directory's `pikes` root.
+/// Reuses the supervisor's atomic per-launch namespace machinery; only creates
+/// one new immediate child and never reuses or deletes existing entries. The
+/// user runtime directory and Pikes root must already be real private (0700)
+/// directories owned by the current user (the Pikes root is created 0700 when
+/// absent, without following symlinks).
+pub fn create_auto_session_runtime_dir(xdg_runtime_dir: &Path) -> Result<PathBuf, String> {
+    let owner = geteuid().as_raw();
+    let private_owner_dir = |path: &Path| -> Result<(), String> {
+        let meta =
+            fs::symlink_metadata(path).map_err(|e| format!("stat {}: {e}", path.display()))?;
+        if meta.file_type().is_symlink()
+            || !meta.is_dir()
+            || meta.uid() != owner
+            || meta.mode() & 0o077 != 0
+        {
+            return Err(format!(
+                "{} must be a private (0700) directory owned by the current user",
+                path.display()
+            ));
+        }
+        Ok(())
+    };
+    private_owner_dir(xdg_runtime_dir)?;
+    let root = xdg_runtime_dir.join("pikes");
+    match fs::DirBuilder::new().mode(0o700).create(&root) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(format!("create {}: {e}", root.display())),
+    }
+    private_owner_dir(&root)?;
+    create_launch_dir(&root)
 }
 
 /// Fresh private generation runtime dir/log inside the unique per-launch

@@ -2229,3 +2229,27 @@ D56/D58/D59/D61/D62/D63/D64/D65/D66/D67/D68/D73/D82/D83/D84/D85/D86/D87/D88/D89/
   `control-plane-court-1798519058` 4/0 PASS. JS/Python runtime consumer checks
   are SKIP (absent runtime / Python prohibited). See `docs/decisions.md` D165
   and `docs/evidence.md` D165.
+
+### D166/D167 measured addition (automatic session namespace and discovery uncertainty)
+
+- **Scope:** `src/supervisor.rs` public auto-session namespace helper reusing
+  `create_launch_dir`; `src/main.rs` session runtime precedence/auto creation/
+  cleanup; `src/cli/help.rs` session auto note; `src/cli/session.rs` fail-closed
+  liveness uncertainty; tests. No protocol/dependency/image/manifest/lock
+  change.
+- **Fresh measurements (`budget-1798519703` PASS, `footprint-1798519712`
+  `budget_verdict=yes`):** authority production **42,081 / 42,500 SLOC** in
+  48 files (`src/supervisor.rs` 1,431); client presentation **3,271 / 3,300
+  SLOC** with deliberate measured `CLIENT_PRESENTATION_SLOC_BUDGET` revision
+  `3,250 -> 3,300` (29 headroom); `src/session/mod.rs` raw 6,811/6,830;
+  deployment **52,437 / 52,900 SLOC**; renderer 1,936/1,980; nested
+  1,214/1,225; adapter Rust 3,935/4,030; authority unstripped 36,329,440 /
+  37,300,000 B; stripped **4,239,896 / 4,300,000 B**; deployment stripped
+  5,371,992 / 5,430,000 B; adapter 2,074,896/616,920 and 1,848,240/515,176 B;
+  deps 64/70/125; ready RSS 4,824/6,144 KiB (budget), baseline
+  4,820/6,144 KiB (footprint); idle CPU 0 ns / 0 ctx; all perf/interference
+  gates `ok=yes`.
+- **Non-claims:** bounded software-headless/synthetic-client lab only. Fresh
+  `test-1798519659` **580 passed / 0 failed / 46 ignored**;
+  `session-fallback-court-1798519721` 13/0 PASS. See `docs/decisions.md`
+  D166/D167 and `docs/evidence.md` D166/D167.

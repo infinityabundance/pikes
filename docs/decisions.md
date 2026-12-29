@@ -11966,3 +11966,76 @@ integration or model is implemented.
   strings or accepts non-canonical hostile spellings, request rendering emits
   a lossy form, a consumer test regresses, or any cited artifact does not match
   its receipt.
+
+## D166 — Automatic secure `pikes session` runtime namespace creation
+
+- **Problem.** `pikes session` required an explicit `--runtime-dir`, forcing
+  every launch to know the private namespace convention before `pikes status`,
+  `inspect` or `watch` could discover it. That made the CLI feel like an
+  internal harness rather than a product.
+- **Fix (reusing supervisor machinery).** `src/supervisor.rs` adds
+  `create_auto_session_runtime_dir`: it validates that the user
+  `XDG_RUNTIME_DIR` and its `pikes` root are real non-symlink private (0700)
+  directories owned by the current euid (creating the root 0700 when absent) and
+  then calls the supervisor's existing atomic `create_launch_dir` nonce/
+  collision-retry namespace helper, yielding `$XDG_RUNTIME_DIR/pikes/l-<12hex>`.
+  `src/main.rs` resolves session runtime selection strictly: explicit
+  `--runtime-dir DIR` (unchanged), else `PIKES_RUNTIME_DIR` (non-empty absolute
+  path, used directly/user-managed), else a fresh unique namespace under
+  `$XDG_RUNTIME_DIR/pikes` created only after option validation; the created
+  path is reported once on stderr and that auto-created directory is removed
+  when `run_session` returns (normal exit or error). Explicit/env directories
+  are never removed. Help/usage/completions document `[--runtime-dir DIR]` and
+  the auto note for `session`; `omarchy-adapter` and `capabilities` remain
+  explicit-only. No new crate, dependency, protocol or authority hot-path
+  behavior.
+- **Tests.** New `tests/session_auto.rs` (4 tests): auto session creates one
+  `l-*` 0700 dir with `ctl.sock`, `pikes status`/`inspect workspace`/`watch
+  --once` discover it without `--runtime-dir`, `ctl quit` exits and removes
+  the auto dir; concurrent auto sessions are unique and discovery rejects
+  ambiguity while explicit selection works; `PIKES_RUNTIME_DIR` uses the named
+  path without an auto namespace and leaves it user-managed; unset XDG,
+  relative env, public XDG (0755) and public `pikes` root fail closed.
+- **Validation (fresh bounded serial `./lab/run` only):**
+  `test-1798519659` **580 passed / 0 failed / 46 ignored**;
+  `session-fallback-court-1798519721` **13/0 PASS**;
+  `budget-1798519703` **PASS**; `footprint-1798519712` `budget_verdict=yes`.
+- **Budget / footprint.** Authority production **42,081 / 42,500 SLOC** in 48
+  files (`src/supervisor.rs` 1,431); client presentation **3,271 / 3,300 SLOC**
+  with deliberate measured `CLIENT_PRESENTATION_SLOC_BUDGET` revision
+  `3,250 -> 3,300` (29 headroom) for auto-session/discovery help and fail-closed
+  uncertainty handling; `src/session/mod.rs` raw 6,811/6,830; deployment
+  52,437/52,900 SLOC; authority unstripped 36,329,440/37,300,000 B; stripped
+  4,239,896/4,300,000 B; deployment stripped 5,371,992/5,430,000 B; deps
+  64/70/125; ready RSS 4,824/6,144 KiB (budget), baseline 4,820/6,144 KiB
+  (footprint), idle CPU 0 ns / 0 ctx.
+- **Reverse if:** an auto-created namespace is non-private/world-accessible,
+  collides/reuses an existing entry, follows symlinks, survives normal exit,
+  is created before option validation, an explicit/env path is modified or
+  removed, discovery guesses among concurrent sessions, or any cited artifact
+  does not match its receipt.
+
+## D167 — Discovery uncertainty fails closed (never mistaken for absence)
+
+- **Problem.** Discovery treated connection timeouts/transients in some paths
+  as `false` (absent). An unresponsive or saturated candidate could therefore
+  make another live session look like the unique unambiguous target.
+- **Fix.** `is_live_socket` now distinguishes live (`Ok(true)`), definite
+  absence (`Ok(false)` only for `ECONNREFUSED`/`ENOENT`, including after poll),
+  and uncertainty (`TIMEOUT_ERROR`/`UNCERTAIN_ERROR` for poll timeout,
+  interrupted poll, socket-creation failure, or any connect/socket_error other
+  than clear refusal). `discover_with_probe` propagates any uncertainty as a
+  clear error requiring explicit `--runtime-dir`/`PIKES_RUNTIME_DIR`; it never
+  falls through to a unique live candidate. Explicit/env selection unchanged.
+- **Tests.** `cli::session::tests::uncertain_candidate_blocks_unique_selection`
+  (two candidate dirs, injected timeout and transient errors, expired deadline
+  is `TIMEOUT_ERROR`);
+  `unconnectable_session_is_uncertain_and_never_makes_another_session_look_unique`
+  (real live candidate plus a real `ctl.sock` made unconnectable via mode 000; a
+  discovery error is returned rather than selecting the live candidate).
+- **Validation / budgets.** Covered by `test-1798519659` and the fresh D166
+  `budget-1798519703`/`footprint-1798519712` runs; the client budget revision is
+  recorded in D166 and `lab/budgets.env`.
+- **Reverse if:** a timeout, `EINTR`, `EACCES`/other connect failure or poll
+  error is treated as absent, discovery selects a candidate while another is
+  uncertain, or explicit/env precedence changes.

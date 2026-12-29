@@ -13,6 +13,7 @@ use super::completions;
 use super::style::display_text;
 
 const RUNTIME_NOTE: &str = "  --runtime-dir DIR selects a session explicitly; without it, PIKES_RUNTIME_DIR or exactly one unambiguous live private session under $XDG_RUNTIME_DIR/pikes is used (never guessed).";
+const SESSION_RUNTIME_NOTE: &str = "  --runtime-dir DIR selects a session runtime explicitly; without it, PIKES_RUNTIME_DIR or a new unique private namespace under $XDG_RUNTIME_DIR/pikes is created automatically.";
 const EXPLICIT_RUNTIME_NOTE: &str =
     "  --runtime-dir DIR is required explicitly (this command does not auto-discover sessions).";
 const COLOR_VALUES: &[&str] = &["auto", "always", "never"];
@@ -408,9 +409,9 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
     CommandSpec {
         name: "session",
         summary: "Run the session authority with Wayland server, control socket and worker.",
-        usage: "usage: pikes session --runtime-dir DIR [--output-size WxH] [--socket NAME] [--worker-stall-ms N] [--worker-retire-grace-ms N] [--snapshot-budget-bytes N] [--snapshot-transport copy|mapped|arena] [--presenter software|accelerated|auto|guest|nested] [--theme PATH] [--trusted-locker PATH]... [--trusted-input-source PATH]... [--trusted-data-control PATH]... [--trusted-agent-capture PATH]... [--trusted-controller PATH,caps]... [--input-source] [--bench-in-process-presenter] [--wm]",
+        usage: "usage: pikes session [--runtime-dir DIR] [--output-size WxH] [--socket NAME] [--worker-stall-ms N] [--worker-retire-grace-ms N] [--snapshot-budget-bytes N] [--snapshot-transport copy|mapped|arena] [--presenter software|accelerated|auto|guest|nested] [--theme PATH] [--trusted-locker PATH]... [--trusted-input-source PATH]... [--trusted-data-control PATH]... [--trusted-agent-capture PATH]... [--trusted-controller PATH,caps]... [--input-source] [--bench-in-process-presenter] [--wm]",
         options: &[
-            EXPLICIT_RUNTIME_NOTE,
+            SESSION_RUNTIME_NOTE,
             "  --output-size WxH  Output geometry.",
             "  --socket NAME  Wayland socket name (default wayland-0).",
             "  --worker-stall-ms N  Worker stall detection threshold.",
@@ -683,6 +684,8 @@ mod tests {
         "selects a session explicitly; without it, PIKES_RUNTIME_DIR or exactly one unambiguous live private session";
     const EXPLICIT_NOTE_SUBSTRING: &str =
         "--runtime-dir DIR is required explicitly (this command does not auto-discover sessions)";
+    const SESSION_NOTE_SUBSTRING: &str =
+        "without it, PIKES_RUNTIME_DIR or a new unique private namespace under $XDG_RUNTIME_DIR/pikes is created automatically";
 
     #[test]
     fn registry_metadata_is_unique_complete_and_plain() {
@@ -784,8 +787,10 @@ mod tests {
                 );
                 continue;
             }
-            let expected = if spec.name == "session" || spec.name == "omarchy-adapter" {
+            let expected = if spec.name == "omarchy-adapter" {
                 EXPLICIT_NOTE_SUBSTRING
+            } else if spec.name == "session" {
+                SESSION_NOTE_SUBSTRING
             } else {
                 DISCOVERY_NOTE_SUBSTRING
             };

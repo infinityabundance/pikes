@@ -17,7 +17,7 @@ mod lock_fixture;
 
 fn usage() -> ! {
     eprintln!(
-        "usage:\n  pikes session --runtime-dir DIR [--output-size WxH] [--socket NAME] [--worker-stall-ms N] [--worker-retire-grace-ms N] [--snapshot-budget-bytes N] [--snapshot-transport copy|mapped|arena] [--presenter software|accelerated|auto|guest|nested] [--trusted-locker PATH]... [--trusted-input-source PATH]... [--trusted-data-control PATH]... [--trusted-agent-capture PATH]... [--trusted-controller PATH,caps]... [--input-source] [--bench-in-process-presenter] [--wm]\n  pikes session-supervisor --runtime-root DIR [--freshly-authenticated-startup] [--authority PATH] [--authority-arg ARG]... [--fallback PATH] [--fallback-arg ARG]... [--fallback-ready-file NAME] [--authorized-terminate-unresponsive-ms N] [--isolated-test-env]\n  pikes worker --ipc-fd FD --epoch N --output-fd FD [--output-size WxH] [--import-transport copy|mapped|arena] [--arena-fd FD] [--presenter software|accelerated|guest|nested] [--input-socket PATH]\n  pikes omarchy-adapter --runtime-dir DIR (--once | --watch [--interval-ms N] [--log PATH] | --workspace N | --focus next|prev)\n  pikes ctl [--runtime-dir DIR] <status|diagnose|journal|omarchy-state|omarchy-workspace N|omarchy-focus next|prev|lock-takeover-challenge|lock-takeover-authorize NONCE|quit>\n  pikes status [--runtime-dir DIR] [--json] [--color auto|always|never] [--no-animation]\n  pikes diagnose [--runtime-dir DIR] | pikes diagnose --schema\n  pikes capabilities [--runtime-dir DIR] [--json]\n  pikes inspect <workspace|scene|renderer|resources|policies|recovery|metrics|surface KEY> [--runtime-dir DIR] [--explain] [--json]\n  pikes events [--runtime-dir DIR] [--since N] [--json] [--follow] [--jsonl] [--interval-ms N]\n  pikes wait [--runtime-dir DIR] --for CONDITION [CONDITION FLAGS] [--timeout DURATION] [--json] [--color auto|always|never] [--no-animation]\n  pikes watch [--runtime-dir DIR] [--interval-ms N] [--once] [--json] [--color auto|always|never] [--no-animation]\n  pikes validate (move WINDOW_ID --workspace N | ACTION_JSON | --action-json JSON) [--session ID] [--if-layout-gen G] [--runtime-dir DIR] [--json]\n  pikes apply (move WINDOW_ID --workspace N | ACTION_JSON | --action-json JSON) --session ID --if-layout-gen G [--runtime-dir DIR] [--json]\n  pikes rollback TXN --session ID --if-layout-gen G [--runtime-dir DIR] [--json]\n  pikes capture --window WINDOW_ID [--output PATH] [--session ID] [--if-layout-gen G] [--if-hierarchy-gen G] [--runtime-dir DIR] [--json]\n  pikes input --window WINDOW_ID --session ID [--if-geometry-gen G|--if-layout-gen G] [--if-hierarchy-gen G] [--runtime-dir DIR] [--json] (move X Y | click X Y [--button left|right|middle|side|extra|forward|back|task|CODE] | axis X Y vertical|horizontal VALUE | key KEYCODE [tap] [--modifiers MASK] | text STRING)\nRuntime directory selection: explicit --runtime-dir DIR, else PIKES_RUNTIME_DIR, else exactly one unambiguous live private session under $XDG_RUNTIME_DIR/pikes (never guessed)."
+        "usage:\n  pikes session [--runtime-dir DIR] [--output-size WxH] [--socket NAME] [--worker-stall-ms N] [--worker-retire-grace-ms N] [--snapshot-budget-bytes N] [--snapshot-transport copy|mapped|arena] [--presenter software|accelerated|auto|guest|nested] [--trusted-locker PATH]... [--trusted-input-source PATH]... [--trusted-data-control PATH]... [--trusted-agent-capture PATH]... [--trusted-controller PATH,caps]... [--input-source] [--bench-in-process-presenter] [--wm]\n  pikes session-supervisor --runtime-root DIR [--freshly-authenticated-startup] [--authority PATH] [--authority-arg ARG]... [--fallback PATH] [--fallback-arg ARG]... [--fallback-ready-file NAME] [--authorized-terminate-unresponsive-ms N] [--isolated-test-env]\n  pikes worker --ipc-fd FD --epoch N --output-fd FD [--output-size WxH] [--import-transport copy|mapped|arena] [--arena-fd FD] [--presenter software|accelerated|guest|nested] [--input-socket PATH]\n  pikes omarchy-adapter --runtime-dir DIR (--once | --watch [--interval-ms N] [--log PATH] | --workspace N | --focus next|prev)\n  pikes ctl [--runtime-dir DIR] <status|diagnose|journal|omarchy-state|omarchy-workspace N|omarchy-focus next|prev|lock-takeover-challenge|lock-takeover-authorize NONCE|quit>\n  pikes status [--runtime-dir DIR] [--json] [--color auto|always|never] [--no-animation]\n  pikes diagnose [--runtime-dir DIR] | pikes diagnose --schema\n  pikes capabilities [--runtime-dir DIR] [--json]\n  pikes inspect <workspace|scene|renderer|resources|policies|recovery|metrics|surface KEY> [--runtime-dir DIR] [--explain] [--json]\n  pikes events [--runtime-dir DIR] [--since N] [--json] [--follow] [--jsonl] [--interval-ms N]\n  pikes wait [--runtime-dir DIR] --for CONDITION [CONDITION FLAGS] [--timeout DURATION] [--json] [--color auto|always|never] [--no-animation]\n  pikes watch [--runtime-dir DIR] [--interval-ms N] [--once] [--json] [--color auto|always|never] [--no-animation]\n  pikes validate (move WINDOW_ID --workspace N | ACTION_JSON | --action-json JSON) [--session ID] [--if-layout-gen G] [--runtime-dir DIR] [--json]\n  pikes apply (move WINDOW_ID --workspace N | ACTION_JSON | --action-json JSON) --session ID --if-layout-gen G [--runtime-dir DIR] [--json]\n  pikes rollback TXN --session ID --if-layout-gen G [--runtime-dir DIR] [--json]\n  pikes capture --window WINDOW_ID [--output PATH] [--session ID] [--if-layout-gen G] [--if-hierarchy-gen G] [--runtime-dir DIR] [--json]\n  pikes input --window WINDOW_ID --session ID [--if-geometry-gen G|--if-layout-gen G] [--if-hierarchy-gen G] [--runtime-dir DIR] [--json] (move X Y | click X Y [--button left|right|middle|side|extra|forward|back|task|CODE] | axis X Y vertical|horizontal VALUE | key KEYCODE [tap] [--modifiers MASK] | text STRING)\nRuntime directory selection: explicit --runtime-dir DIR, else PIKES_RUNTIME_DIR, else exactly one unambiguous live private session under $XDG_RUNTIME_DIR/pikes (never guessed). For pikes session, omitting both explicit and PIKES_RUNTIME_DIR creates a new unique private namespace under $XDG_RUNTIME_DIR/pikes (never guessed)."
     );
     #[cfg(feature = "lab-hooks")]
     eprintln!(
@@ -309,6 +309,40 @@ fn take_value(args: &[String], i: &mut usize, flag: &str) -> Result<String, Stri
         .ok_or_else(|| format!("missing value for {flag}"))
 }
 
+fn resolve_session_runtime_dir(
+    explicit: Option<PathBuf>,
+) -> Result<(PathBuf, Option<PathBuf>), String> {
+    if let Some(path) = explicit {
+        return Ok((path, None));
+    }
+    if let Some(value) = std::env::var_os("PIKES_RUNTIME_DIR") {
+        let path = PathBuf::from(value);
+        if path.as_os_str().is_empty() || !path.is_absolute() {
+            return Err("invalid PIKES_RUNTIME_DIR: must be a non-empty absolute path".to_string());
+        }
+        return Ok((path, None));
+    }
+    let xdg = std::env::var_os("XDG_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_default();
+    if xdg.as_os_str().is_empty() || !xdg.is_absolute() {
+        return Err(
+            "cannot create a session runtime directory: XDG_RUNTIME_DIR must be a non-empty absolute path; pass --runtime-dir DIR or set PIKES_RUNTIME_DIR"
+                .to_string(),
+        );
+    }
+    let dir = pikes::supervisor::create_auto_session_runtime_dir(&xdg)?;
+    Ok((dir.clone(), Some(dir)))
+}
+
+fn cleanup_auto_session_runtime_dir(path: &std::path::Path) {
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        if meta.is_dir() && !meta.file_type().is_symlink() {
+            let _ = std::fs::remove_dir_all(path);
+        }
+    }
+}
+
 fn run_session_command(args: &[String]) -> Result<(), String> {
     let mut runtime_dir: Option<PathBuf> = None;
     let mut socket_name = "wayland-0".to_string();
@@ -514,8 +548,7 @@ fn run_session_command(args: &[String]) -> Result<(), String> {
         }
         i += 1;
     }
-    let runtime_dir = runtime_dir.ok_or_else(|| "--runtime-dir required".to_string())?;
-    let mut config = SessionConfig::new(runtime_dir);
+    let mut config = SessionConfig::new(runtime_dir.clone().unwrap_or_default());
     config.socket_name = socket_name;
     config.worker_stall_ms = stall_ms;
     config.worker_retire_grace_ms = retire_ms;
@@ -579,7 +612,16 @@ fn run_session_command(args: &[String]) -> Result<(), String> {
             config.admission_gate_dir = Some(PathBuf::from(dir));
         }
     }
-    run_session(config)
+    let (resolved_runtime_dir, auto_runtime_dir) = resolve_session_runtime_dir(runtime_dir)?;
+    config.runtime_dir = resolved_runtime_dir;
+    if let Some(dir) = auto_runtime_dir.as_deref() {
+        eprintln!("pikes session: runtime_dir={}", dir.display());
+    }
+    let result = run_session(config);
+    if let Some(dir) = auto_runtime_dir {
+        cleanup_auto_session_runtime_dir(&dir);
+    }
+    result
 }
 
 #[cfg(feature = "lab-hooks")]

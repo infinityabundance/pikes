@@ -79,14 +79,14 @@ superiority, hardware/native SLOs or physical validation.
 
 | Metric | Latest measured value | Source |
 |---|---|---|
-| Authority binary, stripped | **4,215,368 B** (~4.02 MiB), ceiling 4,220,000 B | D159 `budget-1798510772` / `footprint-1798510837` |
-| Authority binary, unstripped | **36,160,080 B**, ceiling 37,300,000 B | D159 same |
-| Complete stripped deployment | **5,347,464 B** (~5.10 MiB), ceiling 5,430,000 B | D159 same |
-| Authority ready RSS (no clients) | **4,664 KiB** (`budget`, 0.1 s settle); **4,912 KiB** (`footprint`, immediate `phase=running` sample); ceiling 6,144 KiB | D159 `budget-1798510772` / `footprint-1798510837` |
-| Idle CPU / context switches | **0 ns / 0** over the idle window | D159 `budget-1798510772` |
-| Production authority size | **42,020 / 42,500 SLOC** in 48 files | D159 `budget-1798510772` |
-| Dependencies | **64 normal / 70 all / 125 lock** unique packages | D159 `footprint-1798510837` |
-| Default test suite | **558 passed / 0 failed / 46 ignored** (41 s) | D159 `test-1798510727` |
+| Authority binary, stripped | **4,239,896 B** (~4.04 MiB), ceiling 4,300,000 B | D166 `budget-1798519703` / `footprint-1798519712` |
+| Authority binary, unstripped | **36,329,440 B**, ceiling 37,300,000 B | D166 same |
+| Complete stripped deployment | **5,371,992 B** (~5.12 MiB), ceiling 5,430,000 B | D166 same |
+| Authority ready RSS (no clients) | **4,824 KiB** (`budget`, 0.1 s settle); **4,820 KiB** (`footprint`, immediate `phase=running` sample); ceiling 6,144 KiB | D166 `budget-1798519703` / `footprint-1798519712` |
+| Idle CPU / context switches | **0 ns / 0** over the idle window | D166 `budget-1798519703` |
+| Production authority size | **42,081 / 42,500 SLOC** in 48 files | D166 `budget-1798519703` |
+| Dependencies | **64 normal / 70 all / 125 lock** unique packages | D166 `footprint-1798519712` |
+| Default test suite | **580 passed / 0 failed / 46 ignored** (40 s) | D166 `test-1798519659` |
 | Extended 100,000-recovery campaign | **100,000 / 100,000**, zero forbidden frames/reconnects/stale accepts (4 × 25,000 shards) | D163 `primitives-campaign-1798512787`, `1798513146`, `1798513507`, `1798513865` |
 | Real unmodified Omarchy shell court | **PASS 7/0** (slice + real shell + IPC/focus-grab/global-shortcut/toplevel-manager; 63.87 s) | D160 `omarchy-court-1798511177` |
 | Real Chromium court | **PASS 1/0**, Chromium 159 matrix **10/10** | D159 `browser-court-1798510875` |
@@ -98,14 +98,13 @@ The two RSS figures are independent no-client ready-state samples under the
 same 6,144 KiB ceiling: `budget` waits 0.1 s after `phase=running` before
 reading `/proc/<pid>/status`, while `footprint` reads immediately after
 `phase=running`; the difference is measurement timing/variance, not a
-regression or a second baseline. D160 changed documentation only, so no new
-budget/footprint/test run was required; D159 numbers are cited with their
-artifacts and the fresh D160 runs above cover recovery and the real shell.
-Browser and real-apps courts are cited from D159 because this docs-only change
-did not alter them; QEMU TCG guest DRM/seat experiments remain synthetic guest
-evidence, not physical GPU/DRM/seat/login validation. See
-`docs/architecture-budget.md` for ceilings, historical measurements and
-non-claims.
+regression or a second baseline. D164/D165/D166 changed production code and
+the table cites their fresh artifacts; the 100,000-recovery campaign above and
+the real-shell/real-apps/browser courts are cited from D163/D160/D159 because
+these increments did not alter the campaign schedule, shell or toolkit paths.
+QEMU TCG guest DRM/seat experiments remain synthetic guest evidence, not
+physical GPU/DRM/seat/login validation. See `docs/architecture-budget.md` for
+ceilings, historical measurements and non-claims.
 
 ## Installation and trial (bounded lab only)
 
@@ -177,9 +176,12 @@ and `./lab/run help`.
 - **CLI session discovery is bounded and local only:** client commands use an
   explicit `--runtime-dir DIR`, then `PIKES_RUNTIME_DIR`, then exactly one
   unambiguous live private session under `$XDG_RUNTIME_DIR/pikes/<id>` (zero
-  or multiple live sessions return a clear error and are never guessed). The
-  launcher/user must place sessions there or pass a path; there is no
-  automatic session registration, recursive/network discovery or daemon.
+  or multiple live sessions return a clear error and are never guessed;
+  transient/timeout liveness uncertainty fails closed rather than treating a
+  session as absent). `pikes session` without `--runtime-dir`/
+  `PIKES_RUNTIME_DIR` automatically creates a unique private 0700 namespace
+  under `$XDG_RUNTIME_DIR/pikes/` (with cleanup on exit); there is no
+  recursive/network discovery or daemon.
 - No model runtime or LLM inference; the optional local Propose/diagnostic
   stage and general config transactions are NOT IMPLEMENTED.
 - No physical, accelerated or hardware recovery claim; only software-headless

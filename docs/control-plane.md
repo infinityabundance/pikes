@@ -146,8 +146,8 @@ pikes diagnose [--runtime-dir DIR] | pikes diagnose --schema
 pikes ctl [--runtime-dir DIR] <status|diagnose|journal|omarchy-state|...|quit>
 ```
 
-**Runtime-directory selection (D162, client-only):** these client/control
-commands resolve the authority runtime directory in strict order: explicit
+**Runtime-directory selection (D162/D166/D167, client-only):** these
+client/control commands resolve the authority runtime directory in strict order: explicit
 `--runtime-dir DIR` (always wins; existing duplicate/invalid semantics and no
 privacy checks), else `PIKES_RUNTIME_DIR` (must be a non-empty absolute path;
 invalid values are rejected clearly), else bounded discovery under
@@ -158,12 +158,19 @@ real non-symlink `ctl.sock` Unix socket; liveness uses a bounded non-blocking
 connect/poll under a 250 ms total deadline; exactly one live candidate is used,
 zero returns a clear error with `--runtime-dir`/`PIKES_RUNTIME_DIR` guidance,
 and more than one returns the live count and requires explicit selection,
-never guessing). A launcher/user must place sessions under
-`$XDG_RUNTIME_DIR/pikes/<id>` or pass an explicit path/env. `capabilities`
+never guessing). A liveness probe that times out or fails transiently (not a
+clear `ECONNREFUSED`/`ENOENT` absence) fails closed as uncertainty and is never
+treated as an absent session that would make another session look unique.
+`pikes session` without `--runtime-dir`/`PIKES_RUNTIME_DIR` automatically
+creates a unique private 0700 namespace under `$XDG_RUNTIME_DIR/pikes/l-<id>`
+using the supervisor's atomic per-launch namespace machinery (validating that
+both `XDG_RUNTIME_DIR` and the `pikes` root are real private directories owned
+by the current user), prints the created runtime path on stderr, and removes
+that auto-created namespace when the session exits. `PIKES_RUNTIME_DIR`
+selected runtime directories are user-managed and never removed. `capabilities`
 without `--runtime-dir` still renders the local canonical definitions,
-`diagnose --schema` remains runtime-free, and `session`/`session-supervisor`/
-`worker`/`omarchy-adapter` keep their existing explicit runtime behavior (no
-authority/session producer change).
+`diagnose --schema` remains runtime-free, and `session-supervisor`/`worker`/
+`omarchy-adapter` keep their existing explicit runtime behavior.
 
 Without `--json`, the CLI prints a concise human summary derived from the
 canonical response; `--json` emits the canonical authority JSON unchanged
@@ -181,10 +188,14 @@ absent from `pikes::*`). They poll the existing read-only `events`, `inspect`
 and `status` endpoints or render static client metadata; they add no authority
 protocol, watcher, thread, queue or policy behavior. Client-derived schemas
 (`pikes-wait/1`, `pikes-watch/1`, `pikes-status/1`) are convenience envelopes,
-not canonical authority control schemas. Session discovery (D162) resolves
+not canonical authority control schemas. Session discovery (D162/D167) resolves
 explicit `--runtime-dir`, then `PIKES_RUNTIME_DIR`, then exactly one unambiguous
 live private session under `$XDG_RUNTIME_DIR/pikes/`; zero/multiple candidates
-fail clearly and are never guessed.
+fail clearly and are never guessed, and transient/timeout liveness uncertainty
+fails closed instead of treating that candidate as absent. Automatic `pikes
+session` namespace creation (D166) is an `src/main.rs` + `src/supervisor.rs`
+helper reusing the same private per-launch namespace machinery; it adds no
+authority protocol change.
 
 - `pikes wait [--runtime-dir DIR] --for worker-confirmed --transaction TXN |
   renderer-running [--epoch N] | locked | unlocked | content-changed --window ID

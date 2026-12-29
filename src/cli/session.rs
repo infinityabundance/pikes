@@ -21,6 +21,7 @@ const DISCOVERY_HINT: &str =
     "--runtime-dir DIR required: pass --runtime-dir DIR or set PIKES_RUNTIME_DIR";
 const NO_SESSION_ERROR: &str = "no live Pikes session found under $XDG_RUNTIME_DIR/pikes; --runtime-dir DIR required: pass --runtime-dir DIR or set PIKES_RUNTIME_DIR";
 const TIMEOUT_ERROR: &str = "session discovery timed out under $XDG_RUNTIME_DIR/pikes; --runtime-dir DIR required: pass --runtime-dir DIR or set PIKES_RUNTIME_DIR";
+const UNCERTAIN_ERROR: &str = "could not determine whether a Pikes session under $XDG_RUNTIME_DIR/pikes is live; --runtime-dir DIR required: pass --runtime-dir DIR or set PIKES_RUNTIME_DIR";
 
 pub(crate) fn resolve_runtime_dir(explicit: Option<&Path>) -> Result<PathBuf, String> {
     resolve_with(
@@ -57,6 +58,13 @@ fn resolve_with(
 }
 
 fn discover(root: &Path, owner: u32) -> Result<PathBuf, String> {
+    discover_with_probe(root, owner, is_live_socket)
+}
+
+fn discover_with_probe<F>(root: &Path, owner: u32, mut probe: F) -> Result<PathBuf, String>
+where
+    F: FnMut(&Path, Instant) -> Result<bool, String>,
+{
     let root_meta = fs::symlink_metadata(root).map_err(|_| NO_SESSION_ERROR.to_string())?;
     if root_meta.file_type().is_symlink() || !root_meta.is_dir() {
         return Err(NO_SESSION_ERROR.to_string());
@@ -89,7 +97,7 @@ fn discover(root: &Path, owner: u32) -> Result<PathBuf, String> {
         if socket_meta.file_type().is_symlink() || !socket_meta.file_type().is_socket() {
             continue;
         }
-        if is_live_socket(&socket, deadline)? {
+        if probe(&socket, deadline)? {
             live.push(path);
         }
     }
@@ -115,10 +123,15 @@ fn is_live_socket(socket: &Path, deadline: Instant) -> Result<bool, String> {
         SocketFlags::NONBLOCK | SocketFlags::CLOEXEC,
         None,
     ) else {
-        return Ok(false);
+        return Err(UNCERTAIN_ERROR.to_string());
     };
     match connect(&fd, &address) {
         Ok(()) => Ok(true),
+        Err(errno)
+            if errno == rustix::io::Errno::CONNREFUSED || errno == rustix::io::Errno::NOENT =>
+        {
+            Ok(false)
+        }
         Err(errno)
             if errno == rustix::io::Errno::INPROGRESS
                 || errno == rustix::io::Errno::AGAIN
@@ -128,12 +141,22 @@ fn is_live_socket(socket: &Path, deadline: Instant) -> Result<bool, String> {
             let mut fds = [PollFd::new(&fd, PollFlags::OUT)];
             match poll(&mut fds, Some(&timeout)) {
                 Ok(0) => Err(TIMEOUT_ERROR.to_string()),
-                Ok(_) => Ok(matches!(socket_error(&fd), Ok(Ok(())))),
-                Err(errno) if errno == rustix::io::Errno::INTR => Ok(false),
-                Err(_) => Ok(false),
+                Ok(_) => match socket_error(&fd) {
+                    Ok(Ok(())) => Ok(true),
+                    Ok(Err(errno))
+                        if errno == rustix::io::Errno::CONNREFUSED
+                            || errno == rustix::io::Errno::NOENT =>
+                    {
+                        Ok(false)
+                    }
+                    _ => Err(UNCERTAIN_ERROR.to_string()),
+                },
+                Err(_) => Err(UNCERTAIN_ERROR.to_string()),
             }
         }
-        Err(_) => Ok(false),
+        // Transient/unknown connect failures must never be mistaken for an
+        // absent session (which could make another live session look unique).
+        Err(_) => Err(UNCERTAIN_ERROR.to_string()),
     }
 }
 
@@ -181,6 +204,27 @@ mod tests {
 
     fn bind_socket(dir: &Path) -> UnixListener {
         UnixListener::bind(dir.join("ctl.sock")).expect("bind mock ctl socket")
+    }
+
+    #[test]
+    fn unconnectable_session_is_uncertain_and_never_makes_another_session_look_unique() {
+        let tree = TempTree::new("unconnectable");
+        let xdg = tree.path().join("xdg");
+        let root = xdg.join("pikes");
+        fs::create_dir_all(&root).expect("create root");
+        let live = make_dir(&root, "live", 0o700);
+        let _live_listener = bind_socket(&live);
+        let blocked = make_dir(&root, "blocked", 0o700);
+        let _blocked_listener = bind_socket(&blocked);
+        fs::set_permissions(blocked.join("ctl.sock"), fs::Permissions::from_mode(0o000))
+            .expect("make ctl socket unconnectable");
+        let error = resolve_with(None, None, xdg_from(&xdg), geteuid().as_raw())
+            .expect_err("unconnectable candidate must not be treated as absent");
+        assert!(
+            error.contains("timed out") || error.contains("could not determine"),
+            "{error}"
+        );
+        assert!(error.contains("--runtime-dir DIR"), "{error}");
     }
 
     fn xdg_from(xdg: &Path) -> Option<OsString> {
@@ -321,6 +365,44 @@ mod tests {
         let error =
             resolve_with(None, None, xdg_from(&xdg), wrong_owner).expect_err("wrong owner ignored");
         assert!(error.contains("no live Pikes session found"), "{error}");
+    }
+
+    #[test]
+    fn uncertain_candidate_blocks_unique_selection() {
+        let tree = TempTree::new("uncertain");
+        let xdg = tree.path().join("xdg");
+        let root = xdg.join("pikes");
+        fs::create_dir_all(&root).expect("create root");
+        let slow = make_dir(&root, "slow", 0o700);
+        let _slow = bind_socket(&slow);
+        let fast = make_dir(&root, "fast", 0o700);
+        let _fast = bind_socket(&fast);
+        let error = discover_with_probe(&root, geteuid().as_raw(), |socket, _| {
+            if socket.parent() == Some(slow.as_path()) {
+                Err(TIMEOUT_ERROR.to_string())
+            } else {
+                Ok(true)
+            }
+        })
+        .expect_err("uncertain candidate must block selection");
+        assert!(error.contains("timed out"), "{error}");
+        assert!(error.contains("--runtime-dir DIR"), "{error}");
+        let error = discover_with_probe(&root, geteuid().as_raw(), |socket, _| {
+            if socket.parent() == Some(slow.as_path()) {
+                Err(UNCERTAIN_ERROR.to_string())
+            } else {
+                Ok(true)
+            }
+        })
+        .expect_err("transient candidate must block selection");
+        assert!(error.contains("could not determine"), "{error}");
+        // Expired discovery deadline is uncertainty, never absence.
+        let socket = slow.join("ctl.sock");
+        let expired = Instant::now() - Duration::from_millis(1);
+        assert_eq!(
+            is_live_socket(&socket, expired).expect_err("expired deadline"),
+            TIMEOUT_ERROR
+        );
     }
 
     #[test]
