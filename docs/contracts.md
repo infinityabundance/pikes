@@ -7560,8 +7560,12 @@ nested evidence.
   `min-width:140px`; `menuitem` min-height 30px/padding zero); inspected
   scene layer for the popup gives window-local rect x=160,y=98,w=141,h=60
   (captured surface `153x72`; items at y offsets 0 and 30, 141×30 each); on
-  map it calls `gtk_menu_shell_select_first(menu, TRUE)` so keyboard
-  Down/Return deterministically activates Option Alpha. Qt: `QWidget` with
+  map it calls `gtk_menu_shell_select_first(menu, TRUE)`; a delivered Down
+  deterministically moves selection from Option Alpha to Option Beta and
+  Return activates Option Beta (D178 corrected the D133/D177 assertion that
+  expected Option Alpha after Down; that only passed accidentally under the
+  old minimal keymap, whose highest keycode 116 made GTK's keybinding
+  reverse lookup skip Down). Qt: `QWidget` with
   `Qt::FramelessWindowHint`, Fusion style, `QLineEdit` (20,20,220,32), Submit
   (20,64,120,32), Animate (20,120,120,32), color swatch (160,120,120,60)
   with a 50 ms `QTimer` toggle; `setDesktopFileName("pikes-qt-fixture")`
@@ -7579,7 +7583,8 @@ nested evidence.
   GTK `GtkMenu` popup capture layers 1→2, deterministic pointer click on
   Option Alpha, second popup grabbing keyboard focus (verified
   `keyboard_focus == pointer_focus ==` popup surface key) with targeted
-  Down/Return activation, and outside-click dismissal reporting
+  Down moving the select-first item Alpha to Beta and Return activating
+  Option Beta, and outside-click dismissal reporting
   `status=consumed` with zero dispatched events; (3) real Qt6 form fill/
   click plus real toolkit clipboard interoperability GTK→Qt and Qt→GTK via
   targeted Ctrl+A/C/V key taps and real `wl_data_device` selection; (4)
@@ -10679,7 +10684,8 @@ accelerated paths.
   `omarchy-court-1798538414` PASS 7/0 (earlier `-1798538293` 6/1 unrelated
   connection-count flake); `real-apps-court` FAIL 1/1 at its existing
   keyboard-popup assertion (`-1798538232`, `-1798538254`, no production code
-  changed).
+  changed); D178 fixed that test oracle (see §44 and `docs/decisions.md`
+  D178), and `real-apps-court-1798539294` now passes 2/2.
 - **Reverse if:** the court loses independent real-app/PTY/keymap-byte
   oracles, claims actual audio/brightness/screenshot effects or plain
   single-token media/PRINT support without evidence, or budget/footprint

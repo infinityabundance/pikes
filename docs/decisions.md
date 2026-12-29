@@ -12689,3 +12689,55 @@ integration or model is implemented.
   actual system effects are claimed without evidence, plain single-token
   media/PRINT policy or dispatch proof is overstated, keymap/live-switch/
   worker/lock evidence regresses, or budget/footprint gates fail.
+
+## D178 — Real-apps keyboard popup oracle correction (test-only)
+
+- **Findings.** `./lab/run real-apps-court` failed 1/1 at
+  `tests/real_apps_court.rs:1708`: the GTK popup test expected
+  `menu-activated=Option Alpha` after Down/Return, while GTK activated
+  `Option Beta`. Reproduced unchanged at HEAD (`real-apps-court-1798538620`),
+  and the same test passed at parent D174 `61bb649`
+  (`real-apps-court-1798538646`) with the old minimal keymap, so D175 changed
+  the outcome despite changing no input/popup delivery code. Temporary
+  fixture diagnostics (reverted) showed Pikes delivered one correct
+  `Down` event (`hardware_keycode=116`, keyval 65364) in both cases. The
+  root cause is a GTK 3.24.52 Wayland keymap quirk plus a pre-existing wrong
+  test expectation: the fixture calls `gtk_menu_shell_select_first(menu,
+  TRUE)` on map, so a handled Down must move selection to Option Beta. Under
+  the old minimal keymap, xkbcommon narrowed `xkb_keymap_max_keycode` to
+  116 (Down was its highest named keycode), and GTK's
+  `gdk_wayland_keymap_get_entries_for_keyval` iterates
+  `keycode < max_keycode`, excluding 116; `gdk_keymap_get_entries_for_keyval`
+  therefore returned zero entries for Down and GtkMenu's keybinding failed,
+  leaving Down a no-op so Return activated the still-selected Option Alpha.
+  D175's expanded fallback keymap raises max keycode to 540, so 116 is
+  indexed (`down_entries=116:0:0`), GtkMenu handles Down normally and selects
+  `Option Beta` (`menu-selected=Option Beta` then
+  `menu-activated=Option Beta`). No production bug or D174/D175 regression:
+  D175 exposed an invalid test assertion by making GTK behave correctly.
+- **Implementation.** Test-only oracle correction in
+  `tests/real_apps_court.rs`: after targeted Down wait for
+  `menu-selected=Option Beta` (min count 1); after Return wait for
+  `menu-activated=Option Beta` (min count 1); updated the scenario comment
+  and `docs/contracts.md` §44/§82 wording. No production source, crate,
+  dependency, protocol, fixture, lab image or budget change.
+- **Validation (fresh bounded lab, `./lab/run` only):** `doctor-1798538570`
+  PASS (uid 1000, 4 GiB/0 swap/2 CPU/256 PID); `real-apps-court-1798539294`
+  **PASS 2/2** (matrix 10/10, elapsed 3438 ms, layer-bar PASS 1726 ms);
+  `fmt-1798539315` PASS; `clippy-1798539319` PASS; `test-1798539337` **592
+  passed / 0 failed / 47 ignored** (peak 2,518,982,656 B, oom_kill 0);
+  `budget-1798539418` **PASS** (peak 1,138,573,312 B, oom 0,
+  `budget_verdict=PASS`); `footprint-1798539472` `budget_verdict=yes`.
+- **Budget / footprint (unchanged production).** Authority production
+  **42,609 / 43,100 SLOC** in 49 files (`src/session/mod.rs` raw 6,817/6,830);
+  adapter Rust 4,005/4,030; Lua shim 790/800; client presentation 3,271/3,300;
+  renderer 1,936/1,980; nested presenter 1,266/1,300; deployment **53,087 /
+  53,800 SLOC**; authority unstripped 36,563,120/37,300,000 B; stripped
+  4,273,104/4,300,000 B; deployment stripped 5,409,280/5,430,000 B; adapter
+  2,090,704/621,000 B; Hyprland adapter 1,848,240/515,176 B; deps 64/70/125;
+  ready RSS 5,768/6,144 KiB (budget), baseline 5,744/6,144 KiB (footprint);
+  idle CPU 0 ns / 0 ctx. No ceiling revision.
+- **Reverse if:** the keyboard popup scenario stops asserting delivered Down
+  selection movement and Return activation, the fixture no longer selects
+  first on map, or the court relies on a keymap that hides GTK keybinding
+  lookup failures instead of asserting real navigation.

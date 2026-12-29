@@ -12708,3 +12708,45 @@ no host devices, no Python). Artifacts are fresh under `lab/artifacts/`.
   ready RSS 5,488/6,144 KiB (budget), baseline 5,512/6,144 KiB (footprint);
   idle CPU 0 ns / 0 ctx. See `docs/decisions.md` D177 and
   `docs/contracts.md` §82.
+
+### D178 evidence — real-apps keyboard popup oracle correction (test-only)
+
+- **Diagnosis evidence.** Reproduced `./lab/run real-apps-court` FAIL 1/1 at
+  `tests/real_apps_court.rs:1708` at HEAD `1839069`
+  (`real-apps-court-1798538620`): GTK log `menu-selected=Option Alpha` on map,
+  then `menu-selected=Option Beta`, `menu-activated=Option Beta`. Temporarily
+  checking out parent D174 `61bb649` (restored cleanly to `main`) passed 2/2
+  (`real-apps-court-1798538646`). Replacing only `DEFAULT_KEYMAP_TEXT` with
+  D174's minimal keymap at HEAD reproduced the pass, isolating D175's keymap.
+  In-lab xkbcommon/libxkbcommon query of both keymap texts showed keycode 116
+  maps to `Down` in both, but old keymap `min=9 max=116` vs expanded keymap
+  `min=9 max=540`. Temporary fixture instrumentation (reverted) showed GTK
+  received one `Down` event with `hardware_keycode=116`/keyval 65364 in both;
+  `gdk_keymap_get_entries_for_keyval(GDK_KEY_Down)` returned empty under the
+  old keymap and `116:0:0` under the expanded keymap. Cause: GTK 3.24.52
+  Wayland `gdk_wayland_keymap_get_entries_for_keyval` scans
+  `keycode < max_keycode`, while the old keymap's highest keycode 116 is Down,
+  so Down never entered GtkKeyHash and GtkMenu ignored Down. With D175's
+  expanded keymap, keycode 116 is indexed and GTK correctly moves from the
+  fixture's select-first `Option Alpha` to `Option Beta`. No Pikes input or
+  popup defect; the test oracle was wrong.
+- **Change.** `tests/real_apps_court.rs` now waits for
+  `menu-selected=Option Beta` after Down and `menu-activated=Option Beta`
+  after Return, with updated comments; contract wording updated (§44/§82). No
+  production code, fixture, crate, protocol or lab change.
+- **Fresh validation (bounded lab, `./lab/run` only):**
+  `doctor-1798538570` PASS; `real-apps-court-1798539294` **PASS 2/2**
+  (matrix 10/10, `agent_input_events=14`, elapsed 3438 ms; layer-bar PASS
+  1726 ms); `fmt-1798539315` PASS; `clippy-1798539319` PASS;
+  `test-1798539337` **592 passed / 0 failed / 47 ignored** (75 s, peak
+  2,518,982,656 B, swap.max=0, oom_kill=0); `budget-1798539418` **PASS**
+  (peak 1,138,573,312 B, oom 0, `budget_verdict=PASS`);
+  `footprint-1798539472` `budget_verdict=yes`.
+- **Budget / footprint (unchanged production).** Authority 42,609/43,100 SLOC
+  in 49 files (`src/session/mod.rs` raw 6,817/6,830); deployment
+  53,087/53,800 SLOC; authority stripped 4,273,104/4,300,000 B; deployment
+  stripped 5,409,280/5,430,000 B; ready RSS 5,768/6,144 KiB budget and
+  baseline 5,744/6,144 KiB footprint; deps 64/70/125. No ceiling revision.
+- **Remaining unverified.** No physical GPU/presentation, Chromium/Firefox/
+  Electron, nested or full Omarchy shell menu scope added by this change,
+  unchanged from D177.

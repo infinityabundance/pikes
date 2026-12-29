@@ -1676,7 +1676,9 @@ fn real_apps_court_matrix_summary() {
         "popup click leaked into Qt log"
     );
 
-    // Second popup: keyboard focus on grabbing popup; Down/Return activates.
+    // Second popup: keyboard focus on grabbing popup; the fixture selects the
+    // first item on map, so Down moves selection to Option Beta and Return
+    // activates it.
     let (session, layout) = focus_app(&sess, GTK_APP_ID);
     let open_menu = click_at(
         &sess,
@@ -1702,10 +1704,11 @@ fn real_apps_court_matrix_summary() {
     let (raw_down, down) = key_tap(&sess, gtk_id, &session, Some(layout), KEY_DOWN, 0);
     assert!(!raw_down.contains("Option"));
     assert_dispatched(&down, "key");
+    wait_log_line_count(&mut gtk, "menu-selected=Option Beta", 1, LOG_T);
     thread::sleep(Duration::from_millis(80));
     let (_, ret) = key_tap(&sess, gtk_id, &session, Some(layout), KEY_RETURN, 0);
     assert_dispatched(&ret, "key");
-    wait_log_line_count(&mut gtk, "menu-activated=Option Alpha", 2, LOG_T);
+    wait_log_line_count(&mut gtk, "menu-activated=Option Beta", 1, LOG_T);
     wait_popup_gone(&sess, gtk_id, T);
     wait_quiet(&sess, "GTK popup keyboard activated");
     assert_eq!(sess.status()["keys_down"], "0");

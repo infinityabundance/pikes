@@ -2495,3 +2495,25 @@ D56/D58/D59/D61/D62/D63/D64/D65/D66/D67/D68/D73/D82/D83/D84/D85/D86/D87/D88/D89/
   assertion expects Option Alpha) was observed twice; no production code was
   changed by D177. See `docs/decisions.md` D177, `docs/evidence.md` D177 and
   `docs/contracts.md` §82.
+
+### D178 measured addition (real-apps keyboard popup oracle correction, test/docs only)
+
+- **Scope:** `tests/real_apps_court.rs` test-oracle correction (Down now
+  asserts GTK's real selection movement from select-first `Option Alpha` to
+  `Option Beta` and Return activation of `Option Beta`) plus contract/decision/
+  evidence wording. No production, fixture, crate, dependency, protocol or
+  measured-boundary code change; tests are outside production SLOC.
+- **Fresh measurements (`budget-1798539418` PASS, `footprint-1798539472`
+  `budget_verdict=yes`, `test-1798539337` 592/0/47,
+  `real-apps-court-1798539294` PASS 2/2):** authority production
+  **42,609 / 43,100 SLOC** in 49 files (`src/session/mod.rs` raw 6,817/6,830
+  unchanged); adapter Rust 4,005/4,030; Lua shim 790/800; client presentation
+  3,271/3,300; renderer 1,936/1,980; nested presenter 1,266/1,300;
+  deployment **53,087 / 53,800 SLOC**; authority unstripped
+  36,563,120 / 37,300,000 B; stripped **4,273,104 / 4,300,000 B** (26,896 B
+  headroom); deployment stripped 5,409,280 / 5,430,000 B (20,720 B headroom);
+  adapter 2,090,704/621,000 B; Hyprland adapter 1,848,240/515,176 B; deps
+  64/70/125; ready RSS 5,768/6,144 KiB (budget), baseline 5,744/6,144 KiB
+  (footprint); idle CPU 0 ns / 0 ctx; container budget peak 1,138,573,312 B,
+  swap.max=0, oom_kill=0. No ceiling revisions. See `docs/decisions.md` D178
+  and `docs/evidence.md` D178.
