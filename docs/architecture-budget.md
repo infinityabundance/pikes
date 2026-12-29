@@ -2144,3 +2144,40 @@ D56/D58/D59/D61/D62/D63/D64/D65/D66/D67/D68/D73/D82/D83/D84/D85/D86/D87/D88/D89/
   canonical protocol/JSON/authority/worker/presentation/lock/input/recovery
   change, no new dependency or lab-image change, no physical/GPU/seat/login/
   full-shell claim; bounded software-headless lab only.
+
+### D163 campaign rerun (protocol v6 tree; test/docs only; budgets NOT RUN)
+
+- **Scope:** test/docs-only full rerun of the unchanged five-sub-court
+  100,000-recovery `tests/primitives_campaign.rs` schedule on current HEAD
+  `ed15f7b` after D158 fail-closed input-region overflow, D159 protocol v6
+  signed hierarchy capture/input fields, D161 helper consolidation and D162
+  CLI discovery. No production `src/`, test source, dependency,
+  `Cargo.lock`, lab image/manifest/lock or budget ceiling change; D156
+  artifacts remain historical.
+- **Budget/footprint:** **NOT RUN** (test/docs-only; production `src/` and
+  binaries/RSS/SLOC unchanged; tests excluded from production budgets).
+  D159/D161/D162 measured ceilings remain current baseline (authority
+  41,874/42,500 SLOC in 48 files, `src/session/mod.rs` raw 6,816/6,830,
+  deployment 52,207/52,900 SLOC, renderer 1,936/1,980, nested presenter
+  1,214/1,225, adapter Rust 3,935/4,030, Lua shim 777/800, client presentation
+  3,248/3,250; deps 64 normal / 70 all / 125 lock; stripped authority
+  4,223,080/4,300,000 B, deployment stripped 5,355,176/5,430,000 B).
+- **Validation:** `doctor-1798512722` PASS; smoke
+  `primitives-campaign-1798512732` **PASS 1,000/1,000** (wall 13,941 ms,
+  container 23 s, peak 600,965,120 B, pids peak 29, oom_kill 0, timed_out=no,
+  266 frame checks); full 100,000 PASS across four serial release shards
+  `primitives-campaign-1798512787` (S0), `-1798513146` (S1),
+  `-1798513507` (S2), `-1798513865` (S3), each 25,000/25,000 (5,000 per
+  sub-court, remaining 0, oom_kill 0, timed_out=no), 6,532/6,514/6,476/6,563
+  frame checks, total receipt wall 1,423,818 ms, 26,085 frame checks; all zero
+  invariants 0; boundary court FD 28–28 and RSS span/growth ≤952/≤660 KiB per
+  shard; all branch counters nonzero (toplevel empty/restored 2,500 each,
+  recovery 625; idle created/idled/recovery/resumed/destroyed 625 each,
+  input-variant 313). The launcher rejects `--release` (release is default).
+  See `docs/decisions.md` D163, `docs/evidence.md` D163 and
+  `docs/contracts.md` §62/§65.
+- **Non-claims:** same software-headless/synthetic-Wayland-client/software
+  worker scope as D152/D156; no physical GPU/DRM/input/seat/login/real
+  toolkit/browser/accelerated/device-loss/authority-crash/diagnostic claim;
+  D158/D159 new boundaries remain default-test evidence rather than new
+  campaign schedule branches.

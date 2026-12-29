@@ -9215,6 +9215,13 @@ accelerated paths.
 > toplevel `wl_surface.set_input_region` pointer-routing boundary and the D154
 > bounded `ext-idle-notify-v1` v2 idle-notification boundary. D152 artifacts
 > and historical non-claims below remain unchanged.
+>
+> **D163 rerun note:** the unchanged five-sub-court 100,000 schedule was
+> re-run on current protocol v6 HEAD `ed15f7b` after D158/D159/D161/D162
+> (four serial release shards `primitives-campaign-1798512787`,
+> `-1798513146`, `-1798513507`, `-1798513865`, **100,000/100,000 PASS**);
+> D156 artifacts remain historical. Details are in the D163 block in §65 and
+> `docs/decisions.md` D163.
 
 - **Scope / dependency boundary.** Test/docs-only revision of
   `tests/primitives_campaign.rs`, `tests/common/surface.rs` (reset stale
@@ -9609,6 +9616,56 @@ accelerated paths.
   events across recovery or activity, idle connection identity changes, any
   zero-invariant counter becomes nonzero, or post-warmup FD/RSS growth becomes
   unbounded.
+- **D163 full campaign rerun on protocol v6 tree (current full-pass
+  artifacts).** Test/docs-only rerun of the unchanged five 20,000 sub-court
+  union on current HEAD `ed15f7b` after D158 fail-closed input-region
+  overflow, D159 protocol v6 signed hierarchy capture/input fields, D161
+  authority helper consolidation and D162 CLI session discovery. No
+  production/test source, dependency, `Cargo.lock`, lab image/manifest/lock or
+  schedule change; D156 artifacts remain historical. Current campaign requests
+  use protocol version 6 including optional `expected_hierarchy_generation`
+  and signed i32 pointer coordinates; D158/D159 new boundaries remain covered
+  by default `tests/input_region.rs` (10), `tests/capture_window.rs` (11) and
+  `tests/agent_input.rs` (10). Fresh bounded lab: `doctor-1798512722` PASS;
+  smoke `./lab/run primitives-campaign --shards 100 --shard 0 --timeout 300`
+  -> `primitives-campaign-1798512732` **PASS 1,000/1,000** (wall 13,941 ms,
+  container 23 s, peak 600,965,120 B, pids peak 29, oom_kill 0,
+  timed_out=no, 266 frame checks). Four serial release shards
+  `./lab/run primitives-campaign --shards 4 --shard S --timeout 1200`
+  (`S=0..3`) all **PASS**, each 25,000/25,000 (5,000 per sub-court, remaining
+  0, `oom_kill=0`, `timed_out=no`): S0 `primitives-campaign-1798512787`
+  (receipt wall 355,541 ms, container 356 s, peak 66,682,880 B, pids peak
+  10, 6,532 frame checks), S1 `primitives-campaign-1798513146` (357,804 ms,
+  358 s, 66,985,984 B, pids 10, 6,514), S2 `primitives-campaign-1798513507`
+  (354,544 ms, 355 s, 66,052,096 B, pids 10, 6,476), S3
+  `primitives-campaign-1798513865` (355,929 ms, 356 s, 66,514,944 B, pids 10,
+  6,563). Union **100,000/100,000**, total receipt wall 1,423,818 ms, 26,085
+  frame checks; all zero invariants 0 (`forbidden_frames`, `reconnect_events`,
+  `raw_leak_events`, `wrong_target_events`, `stale_completion_accepts`).
+  Aggregate counters nonzero for every branch: toplevel region empty 2,500 /
+  restored 2,500 / recovery 625; idle created 625 / idled 625 / recovery 625
+  / resumed 625 / destroyed 625 / input-variant 313 (per-shard toplevel
+  625/625/156–157, idle 156–157 each, input variant 78–79). FD constant per
+  court: input 18–18, capture 15–15, clipboard 18–18, lock_hidden 18–18,
+  boundary 28–28; post-warmup RSS span/growth maxima (KiB): input
+  1,880/1,396, capture 1,144/800, clipboard 1,940/1,244, lock_hidden
+  1,124/756, boundary 952/660 over 128 samples/court/shard. Aggregate court
+  walls: input 373,249 ms, capture 51,794 ms, clipboard 145,212 ms,
+  lock_hidden 720,579 ms, boundary 132,976 ms; boundary latency S0 detect
+  417/1,066/1,147/1,425, recover 1,403/2,481/2,658/2,963, verify
+  983/1,428/1,615/2,203; S3 detect 418/1,065/1,149/1,598, recover
+  1,407/2,475/2,676/3,681, verify 986/1,425/1,656/3,280. No shard failed and
+  no minimal reproducer was needed. Budget/footprint **NOT RUN** (test/docs
+  only; production `src/`/binaries unchanged and tests excluded from budgets;
+  D159/D161/D162 production ceilings remain current baseline). The launcher's
+  `primitives-campaign` has no `--release` option (release default; `--release`
+  rejected before launch), so release runs used the documented `--shards`
+  form. Non-claims: same headless software-worker/synthetic-Wayland-client/
+  real authority path as §46/§62; no physical GPU/DRM/KMS/scanout/input/seat/
+  login, real toolkit/browser, nested parent-hidden placement, accelerated/
+  device-loss/authority-crash or diagnostic/model claim; D158/D159 new
+  boundaries remain default-test evidence, not new campaign schedule branches.
+  See `docs/decisions.md` D163 and `docs/evidence.md` D163.
 
 ## 66. Client-side CLI help registry and static shell completions (D157)
 

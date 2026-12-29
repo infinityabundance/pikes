@@ -54,14 +54,15 @@ A concrete reproducible lab command (bounded, offline, software-headless):
 Each shard runs 1,000 seeded `SIGKILL` recoveries from the deterministic
 100-shard / 100,000-recovery schedule (200 each of authorized input, capture,
 clipboard, lock/hidden-workspace and boundary shell-protocol recovery). Fresh
-D160 run `primitives-campaign-1798511144` **PASS**: `expected=1000
-completed=1000 remaining=0`, `wall_ms=16622`, `forbidden_frames=0`,
+D163 run `primitives-campaign-1798512732` **PASS**: `expected=1000
+completed=1000 remaining=0`, `wall_ms=13941`, `forbidden_frames=0`,
 `reconnect_events=0`, `raw_leak_events=0`, `wrong_target_events=0`,
 `stale_completion_accepts=0`. `./lab/run faults` fresh D160 run
 `faults-1798511259` **PASS** for both `copy` and `arena` transports (101
-seeded recoveries each, 1.79 s test). The full D156 100,000/100,000 campaign is
-recorded in `docs/evidence.md` (`primitives-campaign-1798505102`,
-`1798505454`, `1798505805`, `1798506162`).
+seeded recoveries each, 1.79 s test). The full D163 100,000/100,000 campaign
+on the protocol v6 tree is recorded in `docs/evidence.md`
+(`primitives-campaign-1798512787`, `1798513146`, `1798513507`,
+`1798513865`); D156 artifacts remain historical.
 
 This is **software-headless synthetic lab evidence** with synthetic Wayland
 clients and software workers, not physical GPU/DRM/input/seat/login or
@@ -86,7 +87,7 @@ superiority, hardware/native SLOs or physical validation.
 | Production authority size | **42,020 / 42,500 SLOC** in 48 files | D159 `budget-1798510772` |
 | Dependencies | **64 normal / 70 all / 125 lock** unique packages | D159 `footprint-1798510837` |
 | Default test suite | **558 passed / 0 failed / 46 ignored** (41 s) | D159 `test-1798510727` |
-| Extended 100,000-recovery campaign | **100,000 / 100,000**, zero forbidden frames/reconnects/stale accepts (4 × 25,000 shards) | D156 `primitives-campaign-1798505102`, `1798505454`, `1798505805`, `1798506162` |
+| Extended 100,000-recovery campaign | **100,000 / 100,000**, zero forbidden frames/reconnects/stale accepts (4 × 25,000 shards) | D163 `primitives-campaign-1798512787`, `1798513146`, `1798513507`, `1798513865` |
 | Real unmodified Omarchy shell court | **PASS 7/0** (slice + real shell + IPC/focus-grab/global-shortcut/toplevel-manager; 63.87 s) | D160 `omarchy-court-1798511177` |
 | Real Chromium court | **PASS 1/0**, Chromium 159 matrix **10/10** | D159 `browser-court-1798510875` |
 | Real GTK3/Qt6 court | **PASS 2/0**, GTK3/Qt6 matrix **10/10** + layer-bar | D159 `real-apps-court-1798510866` |

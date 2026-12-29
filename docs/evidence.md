@@ -12209,3 +12209,67 @@ no host devices, no Python). Artifacts are fresh under `lab/artifacts/`.
   guessing; no canonical protocol/JSON/authority/worker/presentation/lock/
   input/recovery change, no new crate/dependency/lab image change, no
   physical/GPU/seat/login/full-shell claim; bounded software-headless lab only.
+
+### D163 evidence — full 100,000-recovery campaign rerun on the protocol v6 tree
+
+- **Scope (test/docs only):** re-ran the unchanged five-sub-court 100,000
+  schedule in `tests/primitives_campaign.rs` on current HEAD `ed15f7b`, after
+  D158 fail-closed input-region overflow, D159 protocol v6 signed capture/input
+  fields and hierarchy generation, D161 authority helper consolidation and
+  D162 CLI session discovery. No production `src/`, test source, dependency,
+  `Cargo.lock`, lab image/manifest/lock or budget ceiling change; D156
+  artifacts and evidence remain historical. Current campaign requests use
+  control protocol 6 with optional `expected_hierarchy_generation` and signed
+  i32 pointer coordinates; D158 overflow and D159 signed-popup/hierarchy
+  boundaries remain covered by default `tests/input_region.rs` (10),
+  `tests/capture_window.rs` (11) and `tests/agent_input.rs` (10). The lab
+  launcher has no `--release` flag for `primitives-campaign` (release is the
+  default; `--release` is rejected before container launch), so the runs used
+  `./lab/run primitives-campaign --shards ...`.
+- **Fresh D163 validation (bounded lab, serial, `./lab/run` only):**
+  `./lab/run doctor` -> `doctor-1798512722` **PASS**. Bounded smoke
+  `./lab/run primitives-campaign --shards 100 --shard 0 --timeout 300` ->
+  `primitives-campaign-1798512732` **PASS 1,000/1,000** (200 per sub-court,
+  remaining 0, `oom_kill=0`, `timed_out=no`; wall 13,941 ms, container 23 s,
+  peak 600,965,120 B, pids peak 29, 266 frame checks; zero invariants all 0;
+  boundary new counters toplevel region empty 25/restored 25/recovery 6, idle
+  created 6/idled 6/recovery 6/resumed 6/destroyed 6/input-variant 3).
+- **Full 100,000-recovery run: PASS** (`ed15f7b`), four serial release shards
+  `./lab/run primitives-campaign --shards 4 --shard S --timeout 1200`
+  (`S=0..3`), each 25,000/25,000 (5,000 per sub-court, remaining 0,
+  `timed_out=no`, `oom_kill=0`, receipt `status=PASS`): S0
+  `primitives-campaign-1798512787` (receipt wall 355,541 ms, container 356 s,
+  peak 66,682,880 B, pids peak 10, 6,532 frame checks), S1
+  `primitives-campaign-1798513146` (357,804 ms, 358 s, 66,985,984 B, pids 10,
+  6,514), S2 `primitives-campaign-1798513507` (354,544 ms, 355 s,
+  66,052,096 B, pids 10, 6,476), S3 `primitives-campaign-1798513865`
+  (355,929 ms, 356 s, 66,514,944 B, pids 10, 6,563). Union
+  **100,000/100,000**, total receipt wall 1,423,818 ms, 26,085 frame checks;
+  every shard `forbidden_frames_total=0`, `reconnect_events_total=0`,
+  `raw_leak_events_total=0`, `wrong_target_events_total=0`,
+  `stale_completion_accepts_total=0`. Aggregate branch counters remain nonzero
+  (existing D152/D156 aggregates unchanged plus D156 new aggregates): toplevel
+  region empty 2,500 / restored 2,500 / recovery 625; idle created 625 /
+  idled 625 / recovery 625 / resumed 625 / destroyed 625 / input-variant 313
+  (per-shard toplevel 625/625/156–157, idle 156–157 each, input variant
+  78–79). FD constant per court: input 18–18, capture 15–15, clipboard 18–18,
+  lock_hidden 18–18, boundary 28–28; post-warmup RSS span/growth maxima (KiB):
+  input 1,880/1,396, capture 1,144/800, clipboard 1,940/1,244, lock_hidden
+  1,124/756, boundary 952/660 over 128 samples/court/shard. Aggregate court
+  walls: input 373,249 ms, capture 51,794 ms, clipboard 145,212 ms,
+  lock_hidden 720,579 ms, boundary 132,976 ms; boundary latency S0 detect
+  417/1,066/1,147/1,425, recover 1,403/2,481/2,658/2,963, verify
+  983/1,428/1,615/2,203; S3 detect 418/1,065/1,149/1,598, recover
+  1,407/2,475/2,676/3,681, verify 986/1,425/1,656/3,280. No shard failed and
+  no minimal reproducer was needed. Budget/footprint **NOT RUN** (test/docs
+  only; production `src/`/binaries unchanged and tests excluded from budgets;
+  D159/D161/D162 production ceilings remain current baseline). See
+  `docs/decisions.md` D163, `docs/contracts.md` §62/§65 and
+  `docs/architecture-budget.md` D163.
+- **Non-claims:** same headless software-worker/synthetic-Wayland-client/real
+  authority path scope as D136/D152/D156; no physical GPU/DRM/KMS/scanout/
+  present/input/seat/login, no real toolkit/browser, no nested parent-hidden
+  placement, no accelerated/device-loss/authority-crash claim; paused-restore
+  latencies include harness hold; campaign does not add new D158/D159 schedule
+  branches (covered by dedicated default tests); D156 remains historical;
+  diagnostic/model interface not exercised.
