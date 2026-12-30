@@ -70,13 +70,17 @@ pub(super) fn valid_env_value(value: &str) -> bool {
         })
 }
 
-/// Parse `session-exec <hex-command> [startup <index>]`. The authority
-/// independently revalidates the printable, non-control 1..=1024 byte command
-/// envelope; the adapter is outside the trusted boundary.
-pub(super) fn parse_exec_args(tokens: &[&str]) -> Result<(String, Option<u32>), &'static str> {
-    let (hex, startup_raw) = match tokens {
-        [hex] => (*hex, None),
-        [hex, "startup", raw] => (*hex, Some(*raw)),
+/// Parse `session-exec <hex-command> [startup <index>] [role locker-launcher]`.
+/// The authority independently revalidates the printable, non-control 1..=1024
+/// byte command envelope; the adapter is outside the trusted boundary.
+pub(super) fn parse_exec_args(
+    tokens: &[&str],
+) -> Result<(String, Option<u32>, bool), &'static str> {
+    let (hex, startup_raw, locker_launcher) = match tokens {
+        [hex] => (*hex, None, false),
+        [hex, "startup", raw] => (*hex, Some(*raw), false),
+        [hex, "role", "locker-launcher"] => (*hex, None, true),
+        [hex, "startup", raw, "role", "locker-launcher"] => (*hex, Some(*raw), true),
         _ => return Err("usage"),
     };
     if hex.is_empty() || hex.len() > MAX_COMMAND_BYTES * 2 {
@@ -103,7 +107,7 @@ pub(super) fn parse_exec_args(tokens: &[&str]) -> Result<(String, Option<u32>), 
             Some(index)
         }
     };
-    Ok((command.to_string(), startup))
+    Ok((command.to_string(), startup, locker_launcher))
 }
 
 /// Parse `session-env <name> <hex-value> [runtime]` (`-` is the empty value).
@@ -136,12 +140,14 @@ pub(super) enum ExecStatus {
     Spawned(u32),
     Skipped(u32),
     Full,
+    RoleBusy,
     SpawnFailed,
 }
 
 struct SessionChild {
     child: Child,
     pgid: u32,
+    locker_launcher: bool,
 }
 
 fn signal_group(pgid: u32, signal: Signal) {
@@ -194,6 +200,22 @@ impl SessionExec {
 
     pub(super) fn has_live_children(&self) -> bool {
         !self.children.is_empty()
+    }
+
+    /// Process group of the single live marked locker-launcher session child,
+    /// if any. Cleared as soon as the child exits and is reaped.
+    pub(super) fn locker_launcher_group(&self) -> Option<u32> {
+        self.children
+            .iter()
+            .find(|child| child.locker_launcher)
+            .map(|child| child.pgid)
+    }
+
+    /// True only while a live session child explicitly marked as the
+    /// locker-launcher role owns `pgid`. Rejected/dead/stale groups never
+    /// match.
+    pub(super) fn has_live_locker_group(&self, pgid: u32) -> bool {
+        self.locker_launcher_group() == Some(pgid)
     }
 
     pub(super) fn spawned_total(&self) -> u64 {
@@ -270,7 +292,12 @@ impl SessionExec {
         }
     }
 
-    pub(super) fn exec(&mut self, command: &str, startup: Option<u32>) -> ExecStatus {
+    pub(super) fn exec(
+        &mut self,
+        command: &str,
+        startup: Option<u32>,
+        locker_launcher: bool,
+    ) -> ExecStatus {
         self.reap();
         if let Some(index) = startup {
             if self.startup_done.contains(&index) {
@@ -281,6 +308,10 @@ impl SessionExec {
         if self.children.len() >= MAX_SESSION_CHILDREN {
             self.rejected_total = self.rejected_total.saturating_add(1);
             return ExecStatus::Full;
+        }
+        if locker_launcher && self.locker_launcher_group().is_some() {
+            self.rejected_total = self.rejected_total.saturating_add(1);
+            return ExecStatus::RoleBusy;
         }
         let mut cmd = Command::new("sh");
         cmd.arg("-c")
@@ -294,7 +325,11 @@ impl SessionExec {
         match cmd.spawn() {
             Ok(child) => {
                 let pid = child.id();
-                self.children.push(SessionChild { child, pgid: pid });
+                self.children.push(SessionChild {
+                    child,
+                    pgid: pid,
+                    locker_launcher,
+                });
                 if let Some(index) = startup {
                     self.startup_done.insert(index);
                 }
@@ -418,10 +453,21 @@ mod tests {
     #[test]
     fn command_and_env_lines_validate_closed_and_bounded() {
         let cmd = hex("echo hi");
-        assert_eq!(parse_exec_args(&[&cmd]), Ok(("echo hi".to_string(), None)));
+        assert_eq!(
+            parse_exec_args(&[&cmd]),
+            Ok(("echo hi".to_string(), None, false))
+        );
         assert_eq!(
             parse_exec_args(&[&cmd, "startup", "3"]),
-            Ok(("echo hi".to_string(), Some(3)))
+            Ok(("echo hi".to_string(), Some(3), false))
+        );
+        assert_eq!(
+            parse_exec_args(&[&cmd, "role", "locker-launcher"]),
+            Ok(("echo hi".to_string(), None, true))
+        );
+        assert_eq!(
+            parse_exec_args(&[&cmd, "startup", "3", "role", "locker-launcher"]),
+            Ok(("echo hi".to_string(), Some(3), true))
         );
         for bad in [
             vec![],
@@ -432,6 +478,8 @@ mod tests {
             vec![&hex("cmd"), "startup", "0"],
             vec![&hex("cmd"), "startup", "4097"],
             vec![&hex("cmd"), "extra"],
+            vec![&hex("cmd"), "role", "other"],
+            vec![&hex("cmd"), "role", "locker-launcher", "extra"],
         ] {
             assert!(parse_exec_args(&bad).is_err(), "{bad:?}");
         }
@@ -492,5 +540,40 @@ mod tests {
         assert!(exec
             .set_env_var("BIG", &"x".repeat(MAX_ENV_VALUE_BYTES + 1), false)
             .is_err());
+    }
+
+    #[test]
+    fn locker_launcher_role_is_bounded_and_clears_when_dead() {
+        let mut exec = SessionExec::new();
+        let ExecStatus::Spawned(pgid) = exec.exec("sleep 5", None, true) else {
+            panic!("marked child spawn");
+        };
+        assert_eq!(exec.locker_launcher_group(), Some(pgid));
+        assert!(exec.has_live_locker_group(pgid));
+        assert!(matches!(
+            exec.exec("sleep 5", None, true),
+            ExecStatus::RoleBusy
+        ));
+        exec.shutdown();
+        assert_eq!(exec.locker_launcher_group(), None);
+        assert!(!exec.has_live_locker_group(pgid));
+        assert!(matches!(
+            exec.exec("true", None, true),
+            ExecStatus::Spawned(_)
+        ));
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            exec.reap();
+            if exec.locker_launcher_group().is_none() {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "dead marked child must clear"
+            );
+            std::thread::yield_now();
+        }
+        let stale = pgid;
+        assert!(!exec.has_live_locker_group(stale));
     }
 }

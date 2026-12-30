@@ -65,7 +65,7 @@ use protocol::{
     OPTION_NON_CONSUMING, OPTION_REPEATING,
 };
 #[cfg(feature = "lab-hooks")]
-use rustix::process::Signal;
+use rustix::process::{kill_process_group, Pid, Signal};
 
 #[cfg(feature = "lab-hooks")]
 const T: Duration = Duration::from_secs(10);
@@ -7852,6 +7852,78 @@ fn external_adapter_session_owned_exec_survives_adapter_restart_and_shuts_down()
     adapter3.kill();
     sess2.quit();
     wait_proc_gone(pid2, "new session child reaped on shutdown");
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[cfg(feature = "lab-hooks")]
+#[test]
+fn external_adapter_marks_exact_shell_launcher_as_locker_launcher_role() {
+    let mut sess = SessionProc::launch_wm(1000, 3000, None);
+    sess.wait_epoch_running(1, T);
+    let base = sess
+        .runtime_dir
+        .join(format!("d226-role-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    let stub_dir = base.join("bin");
+    fs::create_dir_all(&stub_dir).expect("create launcher stub dir");
+    let stub = stub_dir.join("omarchy-launch-shell");
+    fs::write(&stub, "#!/bin/sh\nexec sleep 30\n").expect("write launcher stub");
+    fs::set_permissions(&stub, fs::Permissions::from_mode(0o755)).expect("chmod stub");
+    let path = format!(
+        "{}:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+        stub_dir.display()
+    );
+    assert!(sess.session_env("PATH", &path).starts_with("ok env"));
+    let config = "hl.bind(\"SUPER + RETURN\", hl.dsp.exec_cmd(\"omarchy-launch-shell\"))\n\
+                  hl.on(\"hyprland.start\", function()\n\
+                    hl.exec_cmd(\"omarchy-launch-shell\")\n\
+                  end)\n";
+    let mut adapter = EvalAdapter::spawn(&sess, "d226role", config);
+    let locker_group = |status: &BTreeMap<String, String>| -> Option<u32> {
+        status
+            .get("session_locker_group")
+            .and_then(|value| value.parse::<u32>().ok())
+    };
+    let status = sess.wait_status(
+        |s| locker_group(s).is_some() && status_u64(s, "session_exec_live") >= 1,
+        T,
+        "startup exact shell launcher marked as locker-launcher",
+    );
+    let group1 = locker_group(&status).expect("startup marked group");
+    assert_eq!(
+        sess.session_exec("sleep 5", None, true).trim(),
+        "err exec role_busy",
+        "only one live marked locker-launcher group is admitted"
+    );
+    kill_process_group(Pid::from_raw(group1 as i32).expect("group1"), Signal::KILL)
+        .expect("kill marked group1");
+    sess.wait_status(
+        |s| locker_group(s).is_none() && status_u64(s, "session_exec_live") == 0,
+        T,
+        "dead startup marked group cleared",
+    );
+    let (press, _) = shortcut(&sess, MOD_SUPER, 28);
+    assert!(press.contains("consumed"), "alias shortcut: {press}");
+    let status = sess.wait_status(
+        |s| {
+            locker_group(s).is_some_and(|group| group != group1)
+                && status_u64(s, "session_exec_live") >= 1
+        },
+        T,
+        "runtime dispatched exact shell launcher marked as locker-launcher",
+    );
+    let group2 = locker_group(&status).expect("runtime marked group");
+    adapter.wait_log_contains("event dispatch alias=", "runtime dispatched launcher alias");
+    assert_ne!(group1, group2);
+    kill_process_group(Pid::from_raw(group2 as i32).expect("group2"), Signal::KILL)
+        .expect("kill marked group2");
+    sess.wait_status(
+        |s| locker_group(s).is_none(),
+        T,
+        "runtime marked group cleared",
+    );
+    adapter.kill();
+    sess.quit();
     let _ = fs::remove_dir_all(&base);
 }
 

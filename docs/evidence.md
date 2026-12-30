@@ -16986,3 +16986,119 @@ no host devices, no Python). Artifacts are fresh under `lab/artifacts/`.
   64 normal / 70 all / 125 lock; no Docker image build; stock Omarchy files
   untouched. See `docs/contracts.md` §121, `docs/decisions.md` D225 and
   `docs/architecture-budget.md` D225.
+
+## D226 — Scoped unmodified Omarchy lock-screen admission evidence
+
+- **Scope and ownership.** D222 §D item 5 implemented in the session
+  authority (`src/session/{exec,trust,lock_auth,control,status}.rs`) with
+  adapter translation only for the exact stock shell launcher
+  (`src/bin/pikes-compat-lua.rs`, `src/compat_adapter/hypr_ipc.rs`,
+  `src/bin/pikes-compat-hypr.rs`). No renderer, worker, dependency, image,
+  diagnose-schema (`field_count=76`), stock Omarchy file or PAM configuration
+  change; no new daemon or crate. Private trusted-locker socket behavior and
+  default empty-allowlist fail-closed are unchanged.
+- **Behavioral proofs added.** `src/session/trust.rs` unit test parses
+  `/proc/<pid>/stat` field 5 after the last `)` with spaces/`)` in comm and
+  rejects malformed input; `src/session/lock_auth.rs` unit test covers the
+  full admission matrix (ordinary socket trust only with executable allowlist
+  plus marked session group; private channel keeps channel+allowlist; marked
+  group alone, allowlisted executable alone, wrong uid, empty allowlist and
+  stale/dead group all fail closed); `src/session/exec.rs` unit test proves the
+  exclusive marked role (`role_busy`), status visibility and clearing on
+  shutdown/reap. `tests/session_lock.rs`
+  `session_lock_ordinary_socket_requires_marked_session_group_and_trusted_executable`
+  uses a self-contained helper process (default-feature test binary) to prove:
+  empty allowlist marked child rejected with no state/frame/input change;
+  marked child with non-allowlisted executable rejected; allowlisted
+  executable on the ordinary socket outside the marked group rejected; the
+  same executable in a live marked session child group locks with
+  configure/ack/commit exact frame, `lock_outputs_secure_verified=1` and
+  keyboard/pointer focus on the lock surface, then unlocks and restores the
+  exact prior frame/input; stale/dead marked group rejected; private lock
+  channel + allowlist still locks/unlocks without group provenance.
+  `tests/compat_lua_adapter.rs` and `tests/hypr_ipc_adapter.rs` prove exact
+  `omarchy-launch-shell` marking for startup/runtime dispatch, arbitrary
+  `exec_cmd` refusal, `role_busy` on a second live marked group and clearance
+  after group kill. `tests/omarchy_court.rs`
+  `unmodified_omarchy_lock_screen_session_locker_provenance`: (1) the actual
+  unmodified pinned Omarchy shell (`/usr/share/omarchy/shell` lock plugin) runs
+  as a marked session child; `qs ipc lock status` reports
+  `passwordPam:false` and `qs ipc lock lock` returns `missing-pam` with
+  `lock_phase=unlocked` because the pinned image lacks
+  `/etc/pam.d/omarchy-lock-password` (no PAM/stock file created or modified);
+  (2) a minimal real Quickshell `WlSessionLock`/`WlSessionLockSurface`
+  harness (same `/usr/bin/quickshell` binary and protocol, explicitly
+  labeled harness, not stock QML) launched as a marked session child with
+  `/usr/bin/quickshell` allowlisted proves over the ordinary Wayland socket:
+  lock surface configure/ack/commit, exact lock frame, `lock_phase=locked`,
+  `lock_outputs_secure_verified=1`, input only to the lock surface, ordinary
+  app alive; capture/agent-input denial; renderer SIGKILL restores the lock
+  on the new epoch with locker connection/input intact; adapter termination
+  and replacement while locked preserve lock/apps and denial; unlock restores
+  the exact prior frame/focus/input; locker termination while locked yields
+  Lost with retained lock and no ordinary frame leak across worker recovery;
+  a separate allowlisted Quickshell outside the marked group is rejected
+  during Lost with no state/frame change; authenticated takeover from a new
+  marked Quickshell succeeds and unlock restores the exact prior frame/focus.
+- **Validation commands and results (bounded lab, sequential, all oom_kill=0,
+  swap 0, 2 CPUs, 256 PIDs, `memory.max=17179869184`).**
+  `./lab/run doctor` -> `doctor-1798666869` PASS;
+  `./lab/run fmt-fix` / `fmt` / `clippy` -> `fmt-fix-1798667953`,
+  `fmt-1798667956`, `clippy-1798667960` PASS;
+  focused `./lab/run shell -- cargo test --locked --offline --features
+  lab-hooks -j 2 --test session_lock -- --test-threads=2 ...` ->
+  `shell-1798667153` **2 passed / 0 failed** and five consecutive
+  single-test passes `shell-1798667226..1798667230`;
+  `./lab/run test` -> `test-1798667313` **903 passed / 0 failed / 59 ignored
+  executions** across 67 result blocks (60 s, peak 141,635,584 B);
+  `./lab/run working-day-court` twice -> `working-day-court-1798667379` /
+  `-1798667408` **34 PASS / 12 SKIP / 6 BLOCKED / 0 FAIL across 52**
+  (`classification_counts=verified_parity=0 implemented=34 partial=4
+  missing=7 environment_blocked=5 unverified=2 not_applicable=0`; 29 s / 26 s,
+  peaks 461,492,224 / 350,482,432 B); `./lab/run omarchy-court` ->
+  `omarchy-court-1798667437` **FAILED 9/1** on the pre-existing shell-owned
+  notifications-layer remap race at `tests/omarchy_court.rs:5660` (D226
+  scenario passed), `omarchy-court-1798667721` externally SIGTERM'd after 6 s
+  (exit 143, `timed_out=no`, D226 scenario passed), then three consecutive
+  **10/0** passes `omarchy-court-1798667535` / `-1798667627` /
+  `-1798667743` (90 / 91 / 95 s, peaks 199,835,648 / 225,320,960 /
+  213,544,960 B); `./lab/run usability-court` -> `usability-court-1798667841`
+  PASS (10 s, peak 390,189,056 B); `./lab/run lock-court` ->
+  `lock-court-1798667851` 4/0 (2 s, peak 279,322,624 B);
+  `./lab/run lua-adapter-court` -> `lua-adapter-court-1798667853` 7/0
+  (17 s, peak 316,121,088 B); `./lab/run budget` -> `budget-1798667873`
+  `budget_verdict=PASS` (69 s, peak 1,310,228,480 B); `./lab/run footprint`
+  -> `footprint-1798667949` `budget_verdict=yes` (baseline RSS
+  5,084/6,144 KiB, same binaries, deps 64 normal / 70 all / 125 lock,
+  `prod_diagnose_bytes=1815`, `prod_diagnose_schema=yes`, `field_count=76`).
+- **Measured budget values.** Authority **48,185/48,500** SLOC in 50 files
+  (`session/mod.rs` 5,567 SLOC / raw **6,920/6,920**); adapter Rust
+  **12,492/12,650**; Lua shim 2,129/2,200; renderer 2,032/2,075; nested
+  1,268/1,300; client presentation 3,166/3,300; deployment
+  **67,143/67,800**; authority unstripped 38,274,800 B (diagnostic reference
+  **39,000,000**) / stripped **4,525,592/4,610,000 B**; Lua adapter
+  unstripped 6,535,056 B (reference 6,680,000) / stripped
+  **1,162,360/1,185,000 B**; Hyprland adapter unstripped 3,884,352 B
+  (reference 3,960,000) / stripped 682,632/695,800 B; deployment stripped
+  **6,370,584/6,388,800 B**; ready RSS **5,028/6,144 KiB**; idle CPU
+  **0 ns / 0 ctx**; lock packages 125/130. No ceiling revision required; no
+  code moved/minified/obfuscated, no Lua split, no new crate/dependency/
+  package.
+- **Remaining limitations/open.** Full stock PAM password authentication
+  (`/etc/pam.d/omarchy-lock-password` absent from the pinned image) remains
+  environment-blocked; `missing-pam` is reported honestly and no PAM is
+  faked; that gate stays open. The Quickshell lock/unlock integration scenario
+  uses a labeled real-Quickshell harness, not stock QML. The pre-existing
+  Omarchy-court notifications-layer remap race was observed once (then three
+  passes) and remains a separate test flake. Same-uid allowlisted executable
+  trust keeps the existing D49 model (no sandbox against a compromised
+  same-uid allowlisted binary). No physical GPU/DRM/seat/login claim and
+  paired pinned Hyprland differential oracle remains BLOCKED. Claim scope
+  remains `pikes_only`, software-headless 320x240.
+- **No regressions/unchanged invariants.** Default diagnose schema
+  `field_count=76` (`prod_diagnose_bytes=1815`); dependencies unchanged
+  64 normal / 70 all / 125 lock; no Docker image build; stock Omarchy files
+  untouched; private trusted-locker channel and empty-allowlist fail-closed
+  preserved; existing security/lock tests not weakened. See
+  `docs/contracts.md` §122, `docs/decisions.md` D226 and
+  `docs/architecture-budget.md` D226.

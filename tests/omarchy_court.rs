@@ -20,17 +20,19 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use common::capture::array_field;
+use common::capture::{
+    array_field, assert_capture_error, bool_field, capture_raw, capture_request_json, str_field,
+};
 use common::{
     expected_empty_output, expected_solid_scene, parse_layer_layout, parse_usable_area,
     parse_wm_layout, wait_until, LayerLayoutEntry, LockFixtureClient, SessionProc, SolidLayer,
     WmFixtureClient, WmLayoutEntry,
 };
-use pikes::core::control::{ControlCommand, InspectTarget, JsonValue};
+use pikes::core::control::{ControlCommand, InputAction, InspectTarget, JsonValue};
 use pikes::core::theme::{parse_omarchy_colors, rgb_to_xrgb_bytes, xrgb_bytes_to_hex};
 use pikes::core::{OUTPUT_HEIGHT, OUTPUT_WIDTH};
 use pikes::output::OutputHeader;
-use rustix::process::{kill_process, Pid, Signal};
+use rustix::process::{kill_process, kill_process_group, Pid, Signal};
 
 const T: Duration = Duration::from_secs(10);
 const STEP_BOUND: Duration = Duration::from_secs(20);
@@ -10045,4 +10047,1051 @@ fn unmodified_omarchy_shell_stock_clipboard_plugin_end_to_end() {
     copy_artifact_log("clipboard-lua-adapter.log", &lua_log);
     copy_artifact_log("clipboard-lua-adapter.err", &lua_adapter.err_path);
     let _ = (&ctx, &mut shell, &mut hypr_adapter);
+}
+
+// ---------------------------------------------------------------------------
+// D226: unmodified Omarchy lock-screen / Quickshell session-locker provenance
+// ---------------------------------------------------------------------------
+
+const D226_ORD_COL: [u8; 4] = [0x20, 0x30, 0x40, 0xFF];
+const D226_LOCK1: [u8; 4] = [0x33, 0x22, 0x11, 0xFF];
+const D226_LOCK2: [u8; 4] = [0x66, 0x55, 0x44, 0xFF];
+const D226_LOCK3: [u8; 4] = [0x99, 0x88, 0x77, 0xFF];
+
+fn qml_quote_path(path: &Path) -> String {
+    format!("\"{}\"", path.display())
+}
+
+fn write_lock_harness_qml(
+    path: &Path,
+    color: &str,
+    unlock_file: &Path,
+    ctl_socket: Option<&Path>,
+    takeover: bool,
+) {
+    let template = r#"import QtQuick
+import Quickshell
+import Quickshell.Io
+import Quickshell.Wayland
+
+ShellRoot {
+  id: root
+  property bool lockedNow: false
+  property bool challengeSent: false
+  property string pendingNonce: ""
+  property bool authorizeRequested: false
+  property bool authorizeSent: false
+  property bool authorized: false
+  readonly property string unlockPath: __UNLOCK__
+  readonly property string ctlPath: __CTL__
+  readonly property bool requireTakeover: __TAKEOVER__
+  readonly property string lockColor: "__COLOR__"
+
+  function maybeUnlock() {
+    if (String(unlockView.text() || "").trim() === "unlock" && root.lockedNow) {
+      root.lockedNow = false
+      console.log("PIKES_LOCK_HARNESS unlock")
+    }
+  }
+  function sendChallenge() {
+    if (!root.requireTakeover || root.challengeSent) return
+    root.challengeSent = true
+    challengeSocket.write("lock-takeover-challenge\n")
+    challengeSocket.flush()
+    console.log("PIKES_LOCK_HARNESS challenge")
+  }
+  function handleChallenge(data) {
+    var lines = String(data || "").split("\n")
+    for (var i = 0; i < lines.length; i++) {
+      var match = lines[i].trim().match(/nonce=([0-9]+)/)
+      if (match) {
+        root.pendingNonce = match[1]
+        root.authorizeRequested = true
+        authorizeSocket.connected = true
+      }
+    }
+  }
+  function sendAuthorize() {
+    if (!root.authorizeRequested || root.authorizeSent) return
+    root.authorizeSent = true
+    authorizeSocket.write("lock-takeover-authorize " + root.pendingNonce + "\n")
+    authorizeSocket.flush()
+    console.log("PIKES_LOCK_HARNESS authorize " + root.pendingNonce)
+  }
+  function handleAuthorize(data) {
+    var lines = String(data || "").split("\n")
+    for (var i = 0; i < lines.length; i++) {
+      if (lines[i].trim() === "ok authorized" && !root.authorized) {
+        root.authorized = true
+        root.lockedNow = true
+        console.log("PIKES_LOCK_HARNESS authorized")
+      }
+    }
+  }
+
+  WlSessionLock {
+    id: sessionLock
+    locked: root.lockedNow
+    onSecureStateChanged: console.log("PIKES_LOCK_HARNESS secure=" + secure)
+    onLockStateChanged: console.log("PIKES_LOCK_HARNESS locked=" + locked)
+    WlSessionLockSurface {
+      color: root.lockColor
+      Rectangle { anchors.fill: parent; color: root.lockColor }
+    }
+  }
+  FileView {
+    id: unlockView
+    path: root.unlockPath
+    watchChanges: true
+    printErrors: false
+    onLoaded: root.maybeUnlock()
+    onFileChanged: reload()
+  }
+  Socket {
+    id: challengeSocket
+    path: root.ctlPath
+    parser: SplitParser {
+      splitMarker: "\n"
+      onRead: function(data) { root.handleChallenge(data) }
+    }
+    onConnectionStateChanged: {
+      if (connected) root.sendChallenge()
+    }
+  }
+  Socket {
+    id: authorizeSocket
+    path: root.ctlPath
+    parser: SplitParser {
+      splitMarker: "\n"
+      onRead: function(data) { root.handleAuthorize(data) }
+    }
+    onConnectionStateChanged: {
+      if (connected) root.sendAuthorize()
+    }
+  }
+  Component.onCompleted: {
+    console.log("PIKES_LOCK_HARNESS start")
+    if (root.requireTakeover) {
+      challengeSocket.connected = true
+    } else {
+      root.lockedNow = true
+    }
+  }
+}
+"#;
+    let ctl = ctl_socket
+        .map(qml_quote_path)
+        .unwrap_or_else(|| "\"\"".to_string());
+    let qml = template
+        .replace("__UNLOCK__", &qml_quote_path(unlock_file))
+        .replace("__CTL__", &ctl)
+        .replace("__TAKEOVER__", if takeover { "true" } else { "false" })
+        .replace("__COLOR__", color);
+    fs::write(path, qml).expect("write lock harness QML");
+}
+
+fn configure_lock_session_env(sess: &SessionProc, ctx: &RealShellCtx) {
+    common::configure_session_env(
+        sess,
+        &ctx.home,
+        &ctx.bin_dir,
+        Path::new(REAL_OMARCHY_PATH),
+        Path::new("/bin/sh"),
+    );
+    for (name, value) in [
+        ("XDG_DATA_DIRS", "/usr/local/share:/usr/share"),
+        ("QT_QPA_PLATFORM", "wayland"),
+        ("QT_QUICK_BACKEND", "software"),
+        ("QT_LOGGING_RULES", "*.debug=false"),
+        ("NO_AT_BRIDGE", "1"),
+    ] {
+        let response = sess.session_env(name, value);
+        assert!(
+            response.starts_with("ok env"),
+            "session-env {name}: {response}"
+        );
+    }
+}
+
+fn lock_harness_log_path(config_path: &Path) -> PathBuf {
+    config_path.with_extension("qs.log")
+}
+
+fn lock_harness_out_path(config_path: &Path) -> PathBuf {
+    config_path.with_extension("qs.out")
+}
+
+fn spawn_lock_session_child(
+    sess: &SessionProc,
+    quickshell: &Path,
+    config_path: &Path,
+    what: &str,
+) -> u32 {
+    let mut command = format!(
+        "exec {} -n -p {}",
+        sh_quote(quickshell),
+        sh_quote(config_path)
+    );
+    if config_path.is_file() {
+        command.push_str(&format!(
+            " > {} 2> {}",
+            sh_quote(&lock_harness_out_path(config_path)),
+            sh_quote(&lock_harness_log_path(config_path))
+        ));
+    }
+    let response = sess.session_exec(&command, None, true);
+    let pid: u32 = response
+        .trim()
+        .strip_prefix("ok exec pid=")
+        .and_then(|raw| raw.split_whitespace().next())
+        .and_then(|raw| raw.parse().ok())
+        .unwrap_or_else(|| panic!("{what}: session-exec failed: {response:?}"));
+    let st = sess.wait_status(
+        |s| s.get("session_locker_group") == Some(&pid.to_string()),
+        T,
+        what,
+    );
+    assert_eq!(st["session_locker_group"], pid.to_string());
+    pid
+}
+
+fn wait_lock_harness_locked(
+    sess: &SessionProc,
+    epoch: u64,
+    color: [u8; 4],
+    what: &str,
+) -> BTreeMap<String, String> {
+    let expected = expected_solid_scene(&[SolidLayer {
+        x: 0,
+        y: 0,
+        tile_w: 320,
+        tile_h: 240,
+        src_w: 320,
+        src_h: 240,
+        color,
+    }]);
+    let status = sess.wait_status(
+        |s| {
+            s.get("lock_phase").is_some_and(|v| v == "locked")
+                && s.get("locked").is_some_and(|v| v == "1")
+                && s.get("lock_outputs_secure_verified")
+                    .is_some_and(|v| v == "1")
+                && s.get("lock_surfaces").is_some_and(|v| v == "1")
+                && s.get("lock_surface_keys")
+                    .is_some_and(|keys| !keys.is_empty() && keys != "-")
+                && s.get("keyboard_focus") == s.get("lock_surface_keys")
+        },
+        STEP_BOUND,
+        what,
+    );
+    sess.wait_output_raw(epoch, &expected, STEP_BOUND, what);
+    status
+}
+
+fn wait_lock_harness_locked_with_log(
+    sess: &SessionProc,
+    epoch: u64,
+    color: [u8; 4],
+    what: &str,
+    config_path: &Path,
+) -> BTreeMap<String, String> {
+    let expected = expected_solid_scene(&[SolidLayer {
+        x: 0,
+        y: 0,
+        tile_w: 320,
+        tile_h: 240,
+        src_w: 320,
+        src_h: 240,
+        color,
+    }]);
+    let deadline = Instant::now() + STEP_BOUND;
+    loop {
+        let status = sess.status();
+        let locked = status.get("lock_phase").is_some_and(|v| v == "locked")
+            && status.get("locked").is_some_and(|v| v == "1")
+            && status
+                .get("lock_outputs_secure_verified")
+                .is_some_and(|v| v == "1")
+            && status.get("lock_surfaces").is_some_and(|v| v == "1")
+            && status
+                .get("lock_surface_keys")
+                .is_some_and(|keys| !keys.is_empty() && keys != "-")
+            && status.get("keyboard_focus") == status.get("lock_surface_keys");
+        if locked {
+            if let Some((header, pixels)) = sess.read_output() {
+                if header.epoch >= epoch && pixels == expected {
+                    return status;
+                }
+            }
+        }
+        if Instant::now() >= deadline {
+            panic!(
+                "timeout waiting for {what}; status={status:?}; qs_out={:?}; qs_log={:?}",
+                fs::read_to_string(lock_harness_out_path(config_path)).unwrap_or_default(),
+                fs::read_to_string(lock_harness_log_path(config_path)).unwrap_or_default()
+            );
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn ordinary_window_info(sess: &SessionProc, app_id: &str) -> (u64, String) {
+    let workspace = sess.control_cmd(&ControlCommand::Inspect {
+        target: InspectTarget::Workspace,
+    });
+    let window_id = array_field(&workspace, "windows")
+        .iter()
+        .find(|window| window.field("app_id").and_then(JsonValue::as_str) == Some(app_id))
+        .and_then(|window| window.field("window_id").and_then(JsonValue::as_u64))
+        .unwrap_or_else(|| panic!("window {app_id} missing from inspect workspace"));
+    (
+        window_id,
+        str_field(&workspace, "authority_session_id").to_string(),
+    )
+}
+
+fn assert_lock_capture_and_agent_input_denied(
+    sess: &SessionProc,
+    ordinary: &mut WmFixtureClient,
+    window_id: u64,
+    session_id: &str,
+    what: &str,
+) {
+    let capture = capture_raw(
+        &sess.runtime_dir,
+        &capture_request_json(window_id, None, None),
+    );
+    assert_capture_error(&capture, "locked");
+    let keys_before = ordinary.key_count();
+    let response = sess.control_cmd(&ControlCommand::Input {
+        window_id,
+        expected_layout_generation: None,
+        expected_hierarchy_generation: None,
+        expected_session_id: session_id.to_string(),
+        action: InputAction::Key {
+            keycode: KEY_A,
+            modifiers: 0,
+        },
+    });
+    assert!(
+        !bool_field(&response, "ok"),
+        "{what}: agent input accepted while locked: {response:?}"
+    );
+    assert_eq!(str_field(&response, "error"), "locked", "{what}");
+    ordinary
+        .pump(Duration::from_millis(25))
+        .expect("ordinary pump");
+    assert_eq!(
+        ordinary.key_count(),
+        keys_before,
+        "{what}: ordinary agent input leaked"
+    );
+}
+
+fn assert_capture_ok_after_unlock(sess: &SessionProc, window_id: u64, what: &str) {
+    let reply = capture_raw(
+        &sess.runtime_dir,
+        &capture_request_json(window_id, None, None),
+    );
+    assert!(
+        bool_field(&reply.value, "ok"),
+        "{what}: capture after unlock failed: {}",
+        reply.raw
+    );
+    assert!(
+        reply.image.is_some(),
+        "{what}: successful capture missing image descriptor"
+    );
+}
+
+struct LockLuaAdapter {
+    child: Child,
+    pid: u32,
+    log: PathBuf,
+    base: PathBuf,
+    reaped: bool,
+}
+
+impl LockLuaAdapter {
+    fn spawn(sess: &SessionProc, tag: &str, root: &Path) -> Self {
+        let base = root.join(format!("lua-{tag}"));
+        let home = base.join("home");
+        for dir in [
+            home.join(".config"),
+            home.join(".local/state"),
+            home.join(".local/share"),
+            home.join(".cache"),
+        ] {
+            DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(&dir)
+                .expect("create lock Lua adapter home dir");
+        }
+        let config_path = home.join(".config/lock-provenance.lua");
+        fs::write(
+            &config_path,
+            "hl.bind(\"SUPER + X\", hl.dsp.exec_cmd(\"true\"))\n",
+        )
+        .expect("write lock Lua adapter config");
+        let log = base.join("adapter.log");
+        let display = sess
+            .socket_path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("wayland-0")
+            .to_string();
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_pikes-compat-lua"));
+        cmd.arg("--runtime-dir")
+            .arg(&sess.runtime_dir)
+            .arg("--config")
+            .arg(&config_path)
+            .arg("--home")
+            .arg(&home)
+            .arg("--omarchy-path")
+            .arg(REAL_OMARCHY_PATH)
+            .arg("--log")
+            .arg(&log)
+            .arg("--lua-timeout-ms")
+            .arg("3000")
+            .arg("--config-mode")
+            .arg("trusted")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        cmd.env_clear()
+            .env(
+                "PATH",
+                "/usr/share/omarchy/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+            )
+            .env("HOME", &home)
+            .env("XDG_CONFIG_HOME", home.join(".config"))
+            .env("XDG_STATE_HOME", home.join(".local/state"))
+            .env("XDG_CACHE_HOME", home.join(".cache"))
+            .env("XDG_DATA_HOME", home.join(".local/share"))
+            .env("XDG_RUNTIME_DIR", &sess.runtime_dir)
+            .env("WAYLAND_DISPLAY", display)
+            .env("XDG_CURRENT_DESKTOP", "Hyprland")
+            .env("OMARCHY_PATH", REAL_OMARCHY_PATH)
+            .env("LANG", "C.UTF-8")
+            .env("LC_ALL", "C.UTF-8")
+            .env("TMPDIR", "/tmp");
+        let child = cmd.spawn().expect("spawn pikes-compat-lua lock fixture");
+        let pid = child.id();
+        Self {
+            child,
+            pid,
+            log,
+            base,
+            reaped: false,
+        }
+    }
+
+    fn kill(&mut self) {
+        if self.reaped {
+            return;
+        }
+        if matches!(self.child.try_wait(), Ok(None)) {
+            let _ = self.child.kill();
+        }
+        let _ = self.child.wait();
+        self.reaped = true;
+    }
+}
+
+impl Drop for LockLuaAdapter {
+    fn drop(&mut self) {
+        if !self.reaped {
+            if matches!(self.child.try_wait(), Ok(None)) {
+                let _ = self.child.kill();
+            }
+            let _ = self.child.wait();
+            self.reaped = true;
+        }
+        let _ = fs::remove_dir_all(&self.base);
+    }
+}
+
+fn wait_lock_lua_adapter(
+    sess: &SessionProc,
+    connected: bool,
+    what: &str,
+) -> BTreeMap<String, String> {
+    let expected = if connected { "1" } else { "0" };
+    sess.wait_status(
+        |s| {
+            s.get("adapter_connected").map(String::as_str) == Some(expected)
+                && (!connected || s.get("bindings_installed").map(String::as_str) == Some("1"))
+        },
+        STEP_BOUND,
+        what,
+    )
+}
+
+#[ignore = "run via ./lab/run omarchy-court (D226 real Quickshell session-locker provenance and unmodified stock lock plugin environment check)"]
+#[test]
+fn unmodified_omarchy_lock_screen_session_locker_provenance() {
+    let started = Instant::now();
+    let quickshell_version = quickshell_version_string();
+    let quickshell = fs::canonicalize("/usr/bin/quickshell")
+        .expect("canonical /usr/bin/quickshell in pinned lab image");
+    let theme_path = Path::new(THEME_PATH);
+    assert!(theme_path.exists(), "pinned theme missing: {THEME_PATH}");
+    assert!(
+        Path::new(REAL_SHELL_QML).exists(),
+        "pinned unmodified Omarchy shell QML missing: {REAL_SHELL_QML}"
+    );
+    let test_exe = fs::canonicalize(std::env::current_exe().expect("current exe"))
+        .expect("canonical test exe");
+
+    // --- Actual unmodified pinned Omarchy shell lock plugin (stock files) ---
+    // The primary lab image has no /etc/pam.d/omarchy-lock-password; the
+    // unmodified lock plugin must truthfully answer missing-pam without
+    // requesting the compositor lock. No PAM file or stock file is created or
+    // modified.
+    let stock_missing_pam = {
+        let mut sess = SessionProc::launch_wm_with_theme_lockers_and_controllers(
+            theme_path,
+            std::slice::from_ref(&quickshell),
+            &[],
+        );
+        sess.wait_epoch_running(1, T);
+        let ctx = RealShellCtx::new(&sess);
+        configure_lock_session_env(&sess, &ctx);
+        let stock_pid = spawn_lock_session_child(
+            &sess,
+            &quickshell,
+            Path::new(REAL_SHELL_PATH),
+            "unmodified Omarchy shell marked session child",
+        );
+        wait_until(
+            || {
+                let reply = run_qs_ipc(&ctx, &["shell", "ping"]);
+                reply.success && reply.stdout.trim() == "ok"
+            },
+            STEP_BOUND,
+            "unmodified Omarchy shell ready",
+        )
+        .expect("unmodified Omarchy shell ready");
+        let status_reply = run_qs_ipc(&ctx, &["lock", "status"]);
+        assert!(
+            status_reply.success,
+            "stock lock status failed: stdout={:?} stderr={:?}",
+            status_reply.stdout, status_reply.stderr
+        );
+        assert!(
+            status_reply.stdout.contains("\"passwordPam\":false"),
+            "stock lock status must report missing PAM configuration: {:?}",
+            status_reply.stdout
+        );
+        let lock_reply = run_qs_ipc(&ctx, &["lock", "lock"]);
+        assert!(
+            lock_reply.success,
+            "stock lock lock failed: stdout={:?} stderr={:?}",
+            lock_reply.stdout, lock_reply.stderr
+        );
+        assert_eq!(
+            lock_reply.stdout.trim(),
+            "missing-pam",
+            "unmodified stock lock plugin must return missing-pam without PAM"
+        );
+        let st = sess.status();
+        assert_eq!(st["lock_phase"], "unlocked");
+        assert_eq!(st["locked"], "0");
+        assert_eq!(st["lock_surfaces"], "0");
+        assert_eq!(st["session_locker_group"], stock_pid.to_string());
+        let descendants = all_descendants(stock_pid);
+        sess.quit();
+        wait_proc_gone(stock_pid, STEP_BOUND).expect("stock shell reaped");
+        for pid in descendants {
+            if proc_alive(pid) {
+                let _ = kill_process(Pid::from_raw(pid as i32).expect("pid"), Signal::KILL);
+            }
+            wait_proc_gone(pid, STEP_BOUND).expect("stock shell descendant reaped");
+        }
+        true
+    };
+    assert!(stock_missing_pam);
+
+    // --- Real Quickshell WlSessionLock harness (same binary/protocol) ---
+    let mut sess = SessionProc::launch_wm_with_theme_lockers_and_controllers(
+        theme_path,
+        std::slice::from_ref(&quickshell),
+        &[format!("{},capture,input", test_exe.display())],
+    );
+    sess.wait_epoch_running(1, T);
+    let ctx = RealShellCtx::new(&sess);
+    configure_lock_session_env(&sess, &ctx);
+    let harness_dir = sess.runtime_dir.join("d226-lock-harness");
+    DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&harness_dir)
+        .expect("create D226 lock harness dir");
+
+    let mut ordinary = WmFixtureClient::connect(&sess.socket_path, true).expect("ordinary app");
+    ordinary.set_title("pikes-d226");
+    ordinary.set_app_id("pikes.d226");
+    ordinary
+        .commit_solid(D226_ORD_COL, 320, 240, T)
+        .expect("ordinary app solid frame");
+    let (_, ordinary_layout) = wait_wm(
+        &sess,
+        |layout| {
+            layout.len() == 1
+                && layout[0].visible
+                && layout[0].focused
+                && layout[0].tile_w == 320
+                && layout[0].tile_h == 240
+        },
+        "ordinary tiled app",
+    );
+    let ordinary_key = ordinary_layout[0].key();
+    let ordinary_st = sess.wait_status(
+        |s| {
+            s.get("keyboard_focus").is_some_and(|v| v == &ordinary_key)
+                && s.get("wm_focus").is_some_and(|v| v == &ordinary_key)
+        },
+        T,
+        "ordinary app focus",
+    );
+    let ordinary_connection = ordinary_st["active_connection_ids"].clone();
+    ordinary
+        .wait_keyboard_enter_count(1, T)
+        .expect("ordinary keyboard enter");
+    let ordinary_expected = expected_solid_scene(&[SolidLayer {
+        x: 0,
+        y: 0,
+        tile_w: 320,
+        tile_h: 240,
+        src_w: 320,
+        src_h: 240,
+        color: D226_ORD_COL,
+    }]);
+    sess.wait_output_raw(1, &ordinary_expected, STEP_BOUND, "ordinary baseline frame");
+    let (window_id, session_id) = ordinary_window_info(&sess, "pikes.d226");
+
+    let mut adapter = LockLuaAdapter::spawn(&sess, "a", &harness_dir);
+    wait_lock_lua_adapter(&sess, true, "initial Lua adapter connected");
+    let adapter_pid = adapter.pid;
+
+    // 1. Real Quickshell acquires the session lock from a marked session child
+    // process group on the ordinary Wayland socket.
+    let unlock1 = harness_dir.join("unlock1.txt");
+    let qml1 = harness_dir.join("harness1.qml");
+    write_lock_harness_qml(&qml1, "#112233", &unlock1, None, false);
+    let harness1 = spawn_lock_session_child(
+        &sess,
+        &quickshell,
+        &qml1,
+        "Quickshell lock harness session child",
+    );
+    let locked1 =
+        wait_lock_harness_locked_with_log(&sess, 1, D226_LOCK1, "Quickshell session lock", &qml1);
+    assert_eq!(locked1["session_locker_group"], harness1.to_string());
+    assert_eq!(locked1["lock_outputs_committed"], "1");
+    assert!(locked1["lock_surface_commits"].parse::<u64>().unwrap() >= 1);
+    let lock_owner = locked1["lock_owner"].clone();
+    let lock_keys = locked1["lock_surface_keys"].clone();
+    assert_ne!(lock_owner, "-");
+    assert!(proc_alive(harness1));
+    assert!(locked1["active_connection_ids"]
+        .split(',')
+        .any(|id| id == ordinary_connection));
+    ctl_ok(&sess, "synthetic-pointer-move 100 100");
+    let input_st = sess.wait_status(
+        |s| s.get("pointer_focus") == s.get("lock_surface_keys"),
+        T,
+        "lock pointer focus",
+    );
+    assert_eq!(input_st["keyboard_focus"], lock_keys);
+    let ordinary_keys_before = ordinary.key_count();
+    synth_key(&sess, KEY_A);
+    ordinary
+        .pump(Duration::from_millis(25))
+        .expect("ordinary pump");
+    assert_eq!(ordinary.key_count(), ordinary_keys_before);
+    assert_eq!(sess.status()["keyboard_focus"], lock_keys);
+    assert_lock_capture_and_agent_input_denied(
+        &sess,
+        &mut ordinary,
+        window_id,
+        &session_id,
+        "locked Quickshell",
+    );
+
+    // 2. Renderer SIGKILL while locked: new epoch restores the exact lock frame
+    // with the locker connection/input intact and no ordinary frame leak.
+    let epoch_locked = sess.epoch();
+    let locked_worker = sess.worker_pid();
+    sess.kill_worker(Signal::KILL);
+    sess.wait_epoch_running(epoch_locked + 1, T);
+    let restored = wait_lock_harness_locked(
+        &sess,
+        epoch_locked + 1,
+        D226_LOCK1,
+        "lock restored after renderer SIGKILL",
+    );
+    assert_ne!(restored["worker_pid"], locked_worker.to_string());
+    assert_eq!(restored["lock_owner"], lock_owner);
+    assert_eq!(restored["keyboard_focus"], lock_keys);
+    assert_eq!(restored["session_locker_group"], harness1.to_string());
+    assert!(proc_alive(harness1));
+    assert_lock_capture_and_agent_input_denied(
+        &sess,
+        &mut ordinary,
+        window_id,
+        &session_id,
+        "locked after renderer SIGKILL",
+    );
+
+    // 3. Adapter termination/replacement while locked: lock and ordinary app
+    // survive; capture/agent input remain rejected.
+    adapter.kill();
+    wait_lock_lua_adapter(&sess, false, "Lua adapter terminated while locked");
+    let after_adapter_kill = wait_lock_harness_locked(
+        &sess,
+        epoch_locked + 1,
+        D226_LOCK1,
+        "lock survives adapter termination",
+    );
+    assert_eq!(after_adapter_kill["lock_owner"], lock_owner);
+    assert!(proc_alive(harness1));
+    assert_lock_capture_and_agent_input_denied(
+        &sess,
+        &mut ordinary,
+        window_id,
+        &session_id,
+        "adapter terminated while locked",
+    );
+    let mut adapter2 = LockLuaAdapter::spawn(&sess, "b", &harness_dir);
+    wait_lock_lua_adapter(
+        &sess,
+        true,
+        "replacement Lua adapter connected while locked",
+    );
+    let adapter2_pid = adapter2.pid;
+    assert_ne!(adapter2_pid, adapter_pid);
+    let after_adapter_replace = wait_lock_harness_locked(
+        &sess,
+        epoch_locked + 1,
+        D226_LOCK1,
+        "lock survives adapter replacement",
+    );
+    assert_eq!(after_adapter_replace["lock_owner"], lock_owner);
+    assert!(proc_alive(harness1));
+    assert_lock_capture_and_agent_input_denied(
+        &sess,
+        &mut ordinary,
+        window_id,
+        &session_id,
+        "adapter replaced while locked",
+    );
+
+    // 4. Unlock through the authorized Quickshell locker restores the exact
+    // prior frame and focus/input routing.
+    fs::write(&unlock1, b"unlock\n").expect("write harness1 unlock");
+    sess.wait_status(
+        |s| {
+            s.get("lock_phase").is_some_and(|v| v == "unlocked")
+                && s.get("locked").is_some_and(|v| v == "0")
+                && s.get("lock_surfaces").is_some_and(|v| v == "0")
+                && s.get("lock_content_layers").is_some_and(|v| v == "0")
+        },
+        STEP_BOUND,
+        "unlocked by authorized Quickshell locker",
+    );
+    sess.wait_output_raw(
+        epoch_locked + 1,
+        &ordinary_expected,
+        STEP_BOUND,
+        "ordinary frame restored after Quickshell unlock",
+    );
+    let unlocked = wait_quiet(&sess, "post Quickshell unlock quiet");
+    assert_eq!(unlocked["keyboard_focus"], ordinary_key);
+    assert_eq!(unlocked["wm_focus"], ordinary_key);
+    let ordinary_keys_before = ordinary.key_count();
+    synth_key(&sess, KEY_A);
+    ordinary
+        .wait_key_count(ordinary_keys_before + 2, T)
+        .expect("ordinary input restored after unlock");
+    assert_capture_ok_after_unlock(&sess, window_id, "after Quickshell unlock");
+
+    // Release the marked role group for the next locker phase.
+    kill_process_group(
+        Pid::from_raw(harness1 as i32).expect("harness1"),
+        Signal::KILL,
+    )
+    .expect("kill harness1 group");
+    sess.wait_status(
+        |s| {
+            s.get("session_locker_group").is_some_and(|v| v == "-")
+                && s.get("session_exec_live").is_some_and(|v| v == "0")
+        },
+        STEP_BOUND,
+        "unlocked harness group reaped",
+    );
+    wait_proc_gone(harness1, STEP_BOUND).expect("harness1 gone");
+
+    // 5. Locker termination while locked -> Lost with retained lock, worker
+    // recovery retains the lock and never leaks an ordinary frame.
+    let unlock2 = harness_dir.join("unlock2.txt");
+    let qml2 = harness_dir.join("harness2.qml");
+    write_lock_harness_qml(&qml2, "#445566", &unlock2, None, false);
+    let harness2 = spawn_lock_session_child(
+        &sess,
+        &quickshell,
+        &qml2,
+        "second Quickshell lock harness session child",
+    );
+    let locked2 = wait_lock_harness_locked(
+        &sess,
+        epoch_locked + 1,
+        D226_LOCK2,
+        "second Quickshell lock",
+    );
+    assert_eq!(locked2["session_locker_group"], harness2.to_string());
+    kill_process_group(
+        Pid::from_raw(harness2 as i32).expect("harness2"),
+        Signal::KILL,
+    )
+    .expect("kill locker harness2 while locked");
+    wait_proc_gone(harness2, STEP_BOUND).expect("harness2 terminated reaped");
+    let lost = sess.wait_status(
+        |s| {
+            s.get("lock_phase").is_some_and(|v| v == "lost")
+                && s.get("locked").is_some_and(|v| v == "1")
+                && s.get("lock_owner").is_some_and(|v| v == "-")
+                && s.get("lock_retain_on_loss").is_some_and(|v| v == "1")
+                && s.get("lock_surfaces").is_some_and(|v| v == "0")
+                && s.get("lock_content_layers").is_some_and(|v| v == "1")
+                && s.get("keyboard_focus").is_some_and(|v| v == "-")
+                && s.get("pointer_focus").is_some_and(|v| v == "-")
+        },
+        STEP_BOUND,
+        "locker termination lost retained lock",
+    );
+    assert_eq!(lost["session_locker_group"], "-");
+    let lock2_expected = expected_solid_scene(&[SolidLayer {
+        x: 0,
+        y: 0,
+        tile_w: 320,
+        tile_h: 240,
+        src_w: 320,
+        src_h: 240,
+        color: D226_LOCK2,
+    }]);
+    sess.wait_output_raw(
+        epoch_locked + 1,
+        &lock2_expected,
+        STEP_BOUND,
+        "retained lock frame after locker termination",
+    );
+    assert!(sess.status()["active_connection_ids"]
+        .split(',')
+        .any(|id| id == ordinary_connection));
+    ordinary
+        .pump(Duration::from_millis(25))
+        .expect("ordinary pump lost");
+    assert_lock_capture_and_agent_input_denied(
+        &sess,
+        &mut ordinary,
+        window_id,
+        &session_id,
+        "lost lock after locker termination",
+    );
+
+    let epoch_lost = sess.epoch();
+    let lost_worker = sess.worker_pid();
+    sess.kill_worker(Signal::KILL);
+    sess.wait_epoch_running(epoch_lost + 1, T);
+    sess.wait_output_raw(
+        epoch_lost + 1,
+        &lock2_expected,
+        STEP_BOUND,
+        "retained lock frame after worker SIGKILL during loss",
+    );
+    let recovered_lost = sess.wait_status(
+        |s| {
+            s.get("lock_phase").is_some_and(|v| v == "lost")
+                && s.get("locked").is_some_and(|v| v == "1")
+                && s.get("lock_owner").is_some_and(|v| v == "-")
+                && s.get("lock_content_layers").is_some_and(|v| v == "1")
+                && s.get("lock_surfaces").is_some_and(|v| v == "0")
+        },
+        STEP_BOUND,
+        "lost retained lock after worker recovery",
+    );
+    assert_ne!(recovered_lost["worker_pid"], lost_worker.to_string());
+    assert!(recovered_lost["active_connection_ids"]
+        .split(',')
+        .any(|id| id == ordinary_connection));
+    assert_lock_capture_and_agent_input_denied(
+        &sess,
+        &mut ordinary,
+        window_id,
+        &session_id,
+        "lost lock after worker recovery",
+    );
+
+    // Stale/dead marked group: a separate allowlisted Quickshell outside any
+    // live marked session group is rejected while Lost, with no state change.
+    let rejected_before = sess.status()["lock_rejected_unauthorized"]
+        .parse::<u64>()
+        .unwrap();
+    let qml_outside = harness_dir.join("outside.qml");
+    let unlock_outside = harness_dir.join("outside-unlock.txt");
+    write_lock_harness_qml(&qml_outside, "#eeeeee", &unlock_outside, None, false);
+    let out_path = harness_dir.join("outside.out");
+    let err_path = harness_dir.join("outside.err");
+    let mut outside_cmd = Command::new(&quickshell);
+    outside_cmd.arg("-n").arg("-p").arg(&qml_outside);
+    ctx.configure(&mut outside_cmd);
+    outside_cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(
+            File::create(&out_path).expect("outside stdout"),
+        ))
+        .stderr(Stdio::from(
+            File::create(&err_path).expect("outside stderr"),
+        ));
+    let mut outside = outside_cmd.spawn().expect("spawn outside Quickshell");
+    let outside_pid = outside.id();
+    sess.wait_status(
+        |s| {
+            s.get("lock_phase").is_some_and(|v| v == "lost")
+                && s.get("locked").is_some_and(|v| v == "1")
+                && s.get("lock_rejected_unauthorized")
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .is_some_and(|v| v > rejected_before)
+        },
+        STEP_BOUND,
+        "allowlisted Quickshell outside marked group rejected during loss",
+    );
+    sess.wait_output_raw(
+        epoch_lost + 1,
+        &lock2_expected,
+        STEP_BOUND,
+        "lock unchanged after outside Quickshell rejection",
+    );
+    let _ = outside.kill();
+    let _ = outside.wait();
+    wait_proc_gone(outside_pid, STEP_BOUND).expect("outside Quickshell reaped");
+
+    // 6. Authenticated recovery: a new marked Quickshell performs the trusted
+    // locker challenge/authorize handshake from its own process, takes over
+    // the Lost lock on the ordinary socket, then unlocks to the exact prior
+    // ordinary frame and focus.
+    let unlock3 = harness_dir.join("unlock3.txt");
+    let qml3 = harness_dir.join("harness3.qml");
+    let ctl_socket = sess.runtime_dir.join("ctl.sock");
+    write_lock_harness_qml(&qml3, "#778899", &unlock3, Some(&ctl_socket), true);
+    let harness3 = spawn_lock_session_child(
+        &sess,
+        &quickshell,
+        &qml3,
+        "authenticated takeover Quickshell session child",
+    );
+    let takeover = wait_lock_harness_locked_with_log(
+        &sess,
+        epoch_lost + 1,
+        D226_LOCK3,
+        "authenticated Quickshell takeover lock",
+        &qml3,
+    );
+    assert_eq!(takeover["lock_takeovers"], "1");
+    assert_eq!(takeover["lock_takeover_authorized"], "1");
+    assert_eq!(takeover["session_locker_group"], harness3.to_string());
+    assert_ne!(takeover["lock_owner"], "-");
+    assert!(proc_alive(harness3));
+    assert!(takeover["active_connection_ids"]
+        .split(',')
+        .any(|id| id == ordinary_connection));
+    assert_lock_capture_and_agent_input_denied(
+        &sess,
+        &mut ordinary,
+        window_id,
+        &session_id,
+        "takeover lock",
+    );
+    fs::write(&unlock3, b"unlock\n").expect("write harness3 unlock");
+    sess.wait_status(
+        |s| {
+            s.get("lock_phase").is_some_and(|v| v == "unlocked")
+                && s.get("locked").is_some_and(|v| v == "0")
+                && s.get("lock_surfaces").is_some_and(|v| v == "0")
+                && s.get("lock_content_layers").is_some_and(|v| v == "0")
+        },
+        STEP_BOUND,
+        "unlocked after authenticated takeover",
+    );
+    sess.wait_output_raw(
+        epoch_lost + 1,
+        &ordinary_expected,
+        STEP_BOUND,
+        "exact prior ordinary frame restored after takeover unlock",
+    );
+    let final_unlocked = wait_quiet(&sess, "post takeover unlock quiet");
+    assert_eq!(final_unlocked["keyboard_focus"], ordinary_key);
+    assert_eq!(final_unlocked["wm_focus"], ordinary_key);
+    assert_eq!(final_unlocked["lock_takeovers"], "1");
+    assert!(final_unlocked["lock_unlocks"].parse::<u64>().unwrap() >= 1);
+    let ordinary_keys_before = ordinary.key_count();
+    synth_key(&sess, KEY_A);
+    ordinary
+        .wait_key_count(ordinary_keys_before + 2, T)
+        .expect("ordinary input restored after takeover unlock");
+    assert_capture_ok_after_unlock(&sess, window_id, "after takeover unlock");
+
+    // Clean teardown: harnesses, adapters, authority/worker.
+    kill_process_group(
+        Pid::from_raw(harness3 as i32).expect("harness3"),
+        Signal::KILL,
+    )
+    .expect("kill harness3 group");
+    sess.wait_status(
+        |s| s.get("session_locker_group").is_some_and(|v| v == "-"),
+        STEP_BOUND,
+        "harness3 marked group cleared",
+    );
+    wait_proc_gone(harness3, STEP_BOUND).expect("harness3 gone");
+    adapter2.kill();
+    let last_worker = sess.worker_pid();
+    sess.quit();
+    wait_proc_gone(sess.pid, STEP_BOUND).expect("authority reaped");
+    wait_proc_gone(last_worker, STEP_BOUND).expect("worker reaped");
+    assert!(
+        started.elapsed() < Duration::from_secs(180),
+        "D226 lock-screen court exceeded bounded duration: {:?}",
+        started.elapsed()
+    );
+
+    let summary = format!(
+        "test=unmodified_omarchy_lock_screen_session_locker_provenance\n\
+         result=PASS\n\
+         backend=software-headless output=320x240\n\
+         quickshell_version={quickshell_version}\n\
+         quickshell={}\n\
+         unmodified_stock_shell={REAL_SHELL_PATH}\n\
+         stock_lock_lock=missing-pam stock_pam_configured=false stock_lock_environment_blocked=true (no /etc/pam.d/omarchy-lock-password in pinned image; stock files unmodified; no PAM faked)\n\
+         lock_harness=minimal_quickshell_WlSessionLock_WlSessionLockSurface (real Quickshell binary/protocol; labeled harness, not stock)\n\
+         ordinary_app_connection={ordinary_connection} focus={ordinary_key}\n\
+         lock1_surface_configured_acked_committed=true lock1_frame_exact=true lock1_secure_verified=1 lock1_input_focus={lock_keys}\n\
+         lock1_locker_pid={harness1} lock1_lock_owner={lock_owner}\n\
+         renderer_sigkill_while_locked_lock_restored=true locker_connection_intact=true ordinary_app_alive=true\n\
+         adapter_terminated_and_replaced_while_locked=true adapter_pids={adapter_pid}->{adapter2_pid} lock_survived=true ordinary_app_survived=true\n\
+         capture_and_agent_input_denied_while_locked=true\n\
+         unlock_restored_exact_prior_frame=true unlock_restored_focus=true ordinary_input_after_unlock=true\n\
+         locker_termination_while_locked=lost_retained=true lock2_frame_retained=true worker_sigkill_during_loss_retained=true no_ordinary_frame_leak=true\n\
+         outside_allowlisted_quickshell_rejected=true stale_marked_group_rejected=true\n\
+         authenticated_takeover_from_marked_quickshell=true lock_takeovers={} lock_takeover_authorized={} takeover_unlock_exact_restore=true\n\
+         elapsed_ms={}\n",
+        quickshell.display(),
+        takeover["lock_takeovers"],
+        takeover["lock_takeover_authorized"],
+        started.elapsed().as_millis(),
+    );
+    write_artifact("lock-screen-provenance", &summary);
+    copy_artifact_log("lock-lua-adapter-b.log", &adapter2.log);
+    let _ = (&ctx, &mut ordinary);
 }

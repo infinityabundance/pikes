@@ -5,9 +5,33 @@
 use super::trust::peer_matches_trusted_executable;
 use super::*;
 
+/// Lock-request peer admission policy: the explicit trusted-locker executable
+/// allowlist (and same-uid `/proc/<pid>/exe` check) is always required. The
+/// private lock channel satisfies channel admission alone; the ordinary
+/// Wayland socket additionally requires the peer to belong to the live marked
+/// session-exec locker-launcher process group.
+fn lock_peer_admitted(
+    channel_trusted: bool,
+    executable_trusted: bool,
+    in_marked_session_group: bool,
+) -> bool {
+    executable_trusted && (channel_trusted || in_marked_session_group)
+}
+
 impl SessionState {
     pub(super) fn peer_is_trusted_locker(&self, pid_raw: i32, uid: u32) -> bool {
         peer_matches_trusted_executable(&self.config.trusted_lockers, pid_raw, uid)
+    }
+
+    /// True only when the peer PID's process group (`/proc/<pid>/stat` field 5)
+    /// equals the live session-exec child explicitly marked as the
+    /// locker-launcher role. Any `/proc`/parse error, dead/stale role group or
+    /// absent mark fails closed.
+    fn peer_in_locker_launcher_group(&self, pid_raw: i32) -> bool {
+        let Some(pgrp) = super::trust::peer_process_group(pid_raw) else {
+            return false;
+        };
+        self.session_exec.has_live_locker_group(pgrp)
     }
 
     pub(super) fn quarantine_blocks_lock_acceptance(&self) -> bool {
@@ -77,7 +101,12 @@ impl SessionState {
         let now = Instant::now();
         self.prune_takeover_state(now);
         let phase = self.lock_phase;
-        let trusted = channel_trusted && self.peer_is_trusted_locker(pid_raw, uid);
+        self.session_exec.reap();
+        let executable_trusted = self.peer_is_trusted_locker(pid_raw, uid);
+        let in_marked_session_group =
+            !channel_trusted && self.peer_in_locker_launcher_group(pid_raw);
+        let trusted =
+            lock_peer_admitted(channel_trusted, executable_trusted, in_marked_session_group);
         if !trusted {
             // Untrusted/bad-policy requests never change state or counters that
             // imply authorization; rejection accounting is recorded by caller.
@@ -257,5 +286,28 @@ impl SessionState {
         });
         self.bump_state_generation();
         "ok authorized\n".to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::lock_peer_admitted;
+
+    #[test]
+    fn lock_peer_admission_policy_matrix() {
+        // Ordinary socket: allowlisted executable outside the marked group is
+        // rejected; a marked group with a non-allowlisted executable is
+        // rejected; empty/default-deny allowlists arrive here as
+        // executable_trusted=false; wrong-uid and stale/dead marked groups
+        // arrive as false factors from the /proc and session-role helpers.
+        assert!(!lock_peer_admitted(false, false, false));
+        assert!(!lock_peer_admitted(false, true, false));
+        assert!(!lock_peer_admitted(false, false, true));
+        assert!(lock_peer_admitted(false, true, true));
+        // Private trusted-locker channel keeps existing channel+allowlist
+        // behavior (no session-group requirement).
+        assert!(lock_peer_admitted(true, true, false));
+        assert!(!lock_peer_admitted(true, false, false));
+        assert!(!lock_peer_admitted(true, false, true));
     }
 }

@@ -5704,3 +5704,62 @@ fn hypr_ipc_event_subscriber_ceiling_and_queue_saturation_recover() {
     );
     sess.quit();
 }
+
+#[test]
+fn hypr_ipc_exact_stock_shell_launcher_dispatch_marks_locker_launcher_role() {
+    let mut sess = SessionProc::launch_wm(1000, 3000, None);
+    sess.wait_epoch_running(1, T);
+    let xdg = create_private_xdg(&sess);
+    let stub_dir = xdg.join("stub-bin");
+    fs::create_dir_all(&stub_dir).expect("create launcher stub dir");
+    let stub = stub_dir.join("omarchy-launch-shell");
+    fs::write(&stub, "#!/bin/sh\nexec sleep 30\n").expect("write launcher stub");
+    fs::set_permissions(&stub, fs::Permissions::from_mode(0o755)).expect("chmod launcher stub");
+    let path = format!(
+        "{}:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+        stub_dir.display()
+    );
+    assert!(sess.session_env("PATH", &path).starts_with("ok env"));
+    let signature = format!("hypr-d226-{}", std::process::id());
+    let mut adapter = AdapterProc::spawn(&sess, &xdg, &signature);
+    let rejected = adapter.dispatch("hl.dsp.exec_cmd(\"touch /tmp/pikes-hypr-pwned\")");
+    assert!(
+        rejected != "ok" && !rejected.starts_with("ok"),
+        "arbitrary exec_cmd must stay refused: {rejected:?}"
+    );
+    assert!(!Path::new("/tmp/pikes-hypr-pwned").exists());
+    assert_eq!(
+        adapter.dispatch("hl.dsp.exec_cmd(\"omarchy-launch-shell\")"),
+        "ok"
+    );
+    let st = sess.wait_status(
+        |s| {
+            s.get("session_locker_group")
+                .is_some_and(|group| group.parse::<u32>().is_ok())
+                && s.get("session_exec_live") == Some(&"1".to_string())
+        },
+        T,
+        "hypr exact launcher dispatch marks locker-launcher role",
+    );
+    let group: u32 = st["session_locker_group"]
+        .parse()
+        .expect("marked group pid");
+    assert!(group > 1);
+    let busy = adapter.dispatch("hl.dsp.exec_cmd(\"omarchy-launch-shell\")");
+    assert!(
+        busy != "ok" && !busy.starts_with("ok"),
+        "second live marked launcher must be refused: {busy:?}"
+    );
+    assert!(
+        busy.contains("role_busy"),
+        "unexpected busy error: {busy:?}"
+    );
+    adapter.kill();
+    sess.quit();
+    wait_until(
+        || !Path::new(&format!("/proc/{group}")).exists(),
+        T,
+        "hypr marked launcher child reaped",
+    )
+    .expect("hypr marked launcher child reaped");
+}

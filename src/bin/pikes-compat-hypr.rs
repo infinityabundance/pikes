@@ -523,17 +523,24 @@ fn handle_request(
             hypr::getprop_response(snapshot, &window, prop).unwrap_or_else(|code| code.to_string())
         }
         Request::Dispatch(expression) => {
-            if snapshot.locked {
-                logger.log("event dispatch_locked");
-                return Some("err locked".to_string());
-            }
             let action = match hypr::parse_dispatch(&expression, snapshot) {
                 Ok(action) => action,
+                Err(_) if snapshot.locked => {
+                    logger.log("event dispatch_locked");
+                    return Some("err locked".to_string());
+                }
                 Err(code) => {
                     logger.log("event dispatch_invalid");
                     return Some(code.to_string());
                 }
             };
+            // Only the exact stock shell-launcher dispatch may reach the
+            // authority while locked; the authority permits it solely for
+            // Lost-lock recovery and still requires authenticated takeover.
+            if snapshot.locked && action != hypr::DispatchAction::LaunchShellLauncher {
+                logger.log("event dispatch_locked");
+                return Some("err locked".to_string());
+            }
             match action.authority_line() {
                 None => {
                     logger.log("event dispatch_noop");

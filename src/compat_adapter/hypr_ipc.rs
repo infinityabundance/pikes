@@ -227,7 +227,12 @@ pub enum DispatchAction {
         top: bool,
     },
     UniversalPaste,
+    LaunchShellLauncher,
 }
+
+/// Hex of the exact stock Omarchy shell launcher command the Hyprland
+/// compatibility adapter may dispatch as a bounded locker-launcher role.
+const LAUNCH_SHELL_LAUNCHER_HEX: &str = "6f6d61726368792d6c61756e63682d7368656c6c";
 
 impl DispatchAction {
     /// Exact typed authority control line, or `None` for an ok no-op.
@@ -301,6 +306,9 @@ impl DispatchAction {
             DispatchAction::UniversalPaste => {
                 Some("omarchy-adapter-action universal_paste".to_string())
             }
+            DispatchAction::LaunchShellLauncher => Some(format!(
+                "session-exec {LAUNCH_SHELL_LAUNCHER_HEX} role locker-launcher"
+            )),
         }
     }
 }
@@ -1283,6 +1291,12 @@ pub fn parse_dispatch(
     }
     if trimmed == "o.universal_paste" {
         return Ok(DispatchAction::UniversalPaste);
+    }
+    if matches!(
+        trimmed,
+        "hl.dsp.exec_cmd(\"omarchy-launch-shell\")" | "hl.dsp.exec_cmd('omarchy-launch-shell')"
+    ) {
+        return Ok(DispatchAction::LaunchShellLauncher);
     }
     if let Some(rest) = trimmed.strip_prefix("fullscreenstate ") {
         let mut tokens = rest.split(' ');
@@ -2793,6 +2807,22 @@ mod tests {
                 "expression must be rejected: {expression:?}"
             );
         }
+        // Only the exact stock shell launcher expression maps to the bounded
+        // authority locker-launcher session role; all other exec_cmd forms
+        // remain rejected above.
+        let launcher = parse_dispatch("hl.dsp.exec_cmd(\"omarchy-launch-shell\")", &snapshot)
+            .expect("exact stock shell launcher dispatch");
+        assert_eq!(launcher, DispatchAction::LaunchShellLauncher);
+        assert_eq!(
+            launcher.authority_line().as_deref(),
+            Some(
+                format!(
+                    "session-exec {} role locker-launcher",
+                    hex_encode("omarchy-launch-shell")
+                )
+                .as_str()
+            )
+        );
         // Backslash escapes anywhere are refused as invalid input.
         assert_eq!(
             parse_dispatch("hl.dsp.focus({ workspace = \"1\\\"\" })", &snapshot),

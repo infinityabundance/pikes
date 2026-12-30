@@ -1027,3 +1027,44 @@ diagnostic unstripped); `footprint-1798665066` `budget_verdict=yes`; all
 oom_kill=0, `field_count=76`, deps 64/70/125, no new crate/image/daemon. See
 `docs/contracts.md` §121, `docs/decisions.md` D225 and `docs/evidence.md`
 D225.
+
+**D226 scoped lock-screen provenance update:** the unmodified stock Omarchy
+shell lock plugin (`plugins/lock/Service.qml`, Quickshell `WlSessionLock`/
+`WlSessionLockSurface` over the ordinary Wayland socket) can be admitted
+without broadly trusting arbitrary Quickshell processes. Authority adds a
+generic bounded `role locker-launcher` on session-exec children (at most one
+live marked process group, cleared on reap/shutdown, `session_locker_group`
+status) and accepts an ordinary-socket lock request only when same uid,
+allowlisted `/proc/<pid>/exe` (explicit `--trusted-locker`), and peer process
+group (`/proc/<pid>/stat` field 5) matching that live marked session child
+group all hold; `/proc`/parse errors/stale groups fail closed, the private
+trusted-locker channel is unchanged, default empty allowlist remains
+fail-closed. Adapters mark only exact trimmed `omarchy-launch-shell` (Lua,
+startup+runtime) and exact `hl.dsp.exec_cmd("omarchy-launch-shell")`
+(Hyprland IPC; locked dispatch allowed only for that exact action for Lost
+recovery); arbitrary exec_cmd remains refused. Takeover challenge/authorize
+still requires the explicit allowlist + private control socket. Bounded lab
+`omarchy-court` runs the unmodified stock shell as a marked session child
+(`qs ipc lock status` -> `passwordPam:false`, `qs ipc lock lock` ->
+`missing-pam` because the pinned image lacks `/etc/pam.d/omarchy-lock-password`;
+no PAM/stock file modified) and a labeled minimal real Quickshell
+`WlSessionLock` harness (same binary/protocol) proving ordinary-socket lock,
+exact frame/secure verification, input isolation, capture/agent-input denial,
+renderer/locker/adapter failure behavior, Lost retention with no ordinary
+frame leak, rejection of a separate allowlisted Quickshell outside the marked
+group, and authenticated takeover/unlock restore. `tests/session_lock.rs`
+proves the admission policy matrix; `tests/compat_lua_adapter.rs` and
+`tests/hypr_ipc_adapter.rs` prove exact launcher marking and `role_busy`.
+Validation: `doctor-1798666869` PASS; `fmt-fix-1798667953`/
+`fmt-1798667956`/`clippy-1798667960` PASS; `test-1798667313` 903/0/59 across
+67 blocks; `working-day-court-1798667379`/`-1798667408` 34/12/6/0 across 52;
+`omarchy-court` 10/0 on `-1798667535`/`-1798667627`/`-1798667743` after one
+pre-existing shell-layer remap flake (`-1798667437`) and one externally
+SIGTERM'd run (`-1798667721`, exit 143, D226 scenario passed);
+`usability-court-1798667841` PASS; `lock-court-1798667851` 4/0;
+`lua-adapter-court-1798667853` 7/0; `budget-1798667873` PASS (authority
+48,185/48,500 SLOC, no ceiling revision); `footprint-1798667949`
+`budget_verdict=yes` (`field_count=76`, deps 64/70/125); all oom_kill=0.
+Full stock PAM password authentication remains environment-blocked and its
+gate stays open. See `docs/contracts.md` §122, `docs/decisions.md` D226 and
+`docs/evidence.md` D226.

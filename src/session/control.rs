@@ -98,23 +98,33 @@ impl SessionState {
             Some("session-exec") => {
                 let tokens: Vec<&str> = parts.collect();
                 let response = match exec::parse_exec_args(&tokens) {
-                    Ok((command, startup)) => {
+                    Ok((command, startup, locker_launcher)) => {
                         let locked = self.core.lock_active()
                             || self.lock_phase != SessionLockPhase::Unlocked;
+                        // A Lost lock has no live owner; the session shell
+                        // launcher may be (re)started in its bounded marked
+                        // role so the session can regain a locker. The new
+                        // lock request still requires authenticated takeover
+                        // and is never accepted from an unmarked peer.
+                        let locker_recovery =
+                            locker_launcher && self.lock_phase == SessionLockPhase::Lost;
                         let authorized = self.config.wm_enabled
-                            && (!locked || self.session_exec.take_locked_grant());
+                            && (!locked
+                                || locker_recovery
+                                || self.session_exec.take_locked_grant());
                         if !authorized {
                             "err exec locked\n".to_string()
                         } else {
                             if !locked {
                                 self.session_exec.clear_locked_grants();
                             }
-                            match self.session_exec.exec(&command, startup) {
+                            match self.session_exec.exec(&command, startup, locker_launcher) {
                                 ExecStatus::Spawned(pid) => format!("ok exec pid={pid}\n"),
                                 ExecStatus::Skipped(index) => {
                                     format!("ok exec skipped startup={index}\n")
                                 }
                                 ExecStatus::Full => "err exec full\n".to_string(),
+                                ExecStatus::RoleBusy => "err exec role_busy\n".to_string(),
                                 ExecStatus::SpawnFailed => "err exec spawn_failed\n".to_string(),
                             }
                         }

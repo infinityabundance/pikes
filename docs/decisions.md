@@ -17780,6 +17780,176 @@ integration or model is implemented.
   physical GPU/DRM/seat/login/input-to-photon claim and paired Hyprland
   differential oracle remains BLOCKED. Claim scope remains `pikes_only`,
   software-headless 320x240.
+
+## D226 — Scoped unmodified Omarchy lock-screen admission via session locker provenance
+
+- **Decision.** Complete D222 §D item 5 with a scoped authorization model
+  that lets the unmodified stock Omarchy shell lock plugin lock over the
+  ordinary Wayland socket without trusting every process under a
+  general-purpose executable such as Quickshell. The existing private
+  trusted-locker channel + explicit executable allowlist remains, default
+  empty allowlist stays fail-closed, and no blanket Quickshell trust is
+  added. Authority owns one generic admission decision; adapters only
+  translate compatibility intent into a bounded role flag.
+- **Implementation.**
+  - `src/session/exec.rs`: `parse_exec_args` accepts the closed
+    `role locker-launcher` suffix (with/without `startup <index>`);
+    `SessionChild` records `locker_launcher`; at most one live marked group
+    is admitted (`ExecStatus::RoleBusy` -> `err exec role_busy`); status
+    helper `locker_launcher_group()` / `has_live_locker_group(pgid)`;
+    role clears when the child is reaped or on shutdown; `exec` takes the
+    role flag. Added bounded role lifecycle unit test.
+  - `src/session/trust.rs`: new `proc_stat_pgrp` parses `/proc/<pid>/stat`
+    field 5 after the last `)` (safe comm with spaces/parentheses), skipping
+    state+ppid; `peer_process_group` reads `/proc/<pid>/stat` and fails closed
+    on any error; unit test covers safe comm and malformed input.
+  - `src/session/lock_auth.rs`: pure policy
+    `lock_peer_admitted(channel_trusted, executable_trusted,
+    in_marked_session_group) = executable_trusted && (channel_trusted ||
+    in_marked_session_group)`; `lock_request_decision` reaps, re-reads peer
+    executable/uid at decision time, requires the marked live session child
+    process group only on the ordinary socket, and preserves private
+    channel+allowlist semantics. Policy-matrix, empty-allowlist and wrong-uid
+    fail-closed unit tests cover the required matrix.
+  - `src/session/control.rs`: `session-exec ... role locker-launcher` is
+    permitted while `lock_phase=Lost` (locker recovery) and still refused
+    otherwise while locked except the existing one-shot locked-dispatch
+    grant; `err exec role_busy` is propagated.
+  - `src/session/status.rs`: exposes `session_locker_group=<pid>|-`.
+  - `src/bin/pikes-compat-lua.rs`: tags only the exact trimmed
+    `omarchy-launch-shell` command with `role locker-launcher` (startup and
+    runtime, covering pinned `omarchy-restart-shell` dispatch).
+  - `src/compat_adapter/hypr_ipc.rs` / `src/bin/pikes-compat-hypr.rs`: the
+    exact `hl.dsp.exec_cmd("omarchy-launch-shell")` (single/double quotes)
+    maps to `DispatchAction::LaunchShellLauncher` ->
+    `session-exec <hex> role locker-launcher`; while locked only that exact
+    action may reach authority (Lost recovery), all other dispatch/exec_cmd
+    forms remain rejected and arbitrary exec_cmd stays refused.
+- **Takeover authorization.** Unchanged: `lock-takeover-challenge` /
+  `lock-takeover-authorize` still require the private control socket and
+  explicit trusted-locker allowlist identity (`ControlPeer.trusted_locker`
+  from `peer_is_trusted_locker`, same-uid `/proc/<pid>/exe`). An allowlisted
+  Quickshell in the marked session child group can complete the handshake and
+  take over a Lost lock over the ordinary socket; the ordinary lock request
+  still requires the marked group. No allowlist or channel broadening.
+- **Evidence and regression coverage.**
+  `tests/session_lock.rs::session_lock_ordinary_socket_requires_marked_session_group_and_trusted_executable`
+  (default-feature self-contained lock-client helper process) proves empty
+  allowlist rejection, marked-group/non-allowlisted rejection, allowlisted
+  executable outside the marked group rejected on the ordinary socket,
+  allowlisted executable inside a live marked session child group locks
+  (configure/ack/commit exact frame, `lock_outputs_secure_verified=1`,
+  keyboard/pointer focus on lock surface) and unlocks to the exact prior
+  frame/input, stale/dead marked group rejection, and private lock
+  channel+allowlist still locks/unlocks; no display/state/input change on
+  rejection. `tests/compat_lua_adapter.rs` and `tests/hypr_ipc_adapter.rs`
+  prove exact launcher marking (startup+runtime), arbitrary exec_cmd refusal,
+  `role_busy` on a second marked group and clearing after group kill.
+  `tests/omarchy_court.rs::unmodified_omarchy_lock_screen_session_locker_provenance`:
+  (1) runs the actual unmodified pinned Omarchy shell (`/usr/share/omarchy/shell`
+  lock plugin) as a marked session child; `qs ipc lock status` reports
+  `passwordPam:false` and `qs ipc lock lock` truthfully returns `missing-pam`
+  with no lock state change because the pinned image lacks
+  `/etc/pam.d/omarchy-lock-password` (no PAM/stock file created or modified);
+  (2) runs a minimal Quickshell `WlSessionLock`/`WlSessionLockSurface` harness
+  (same real `/usr/bin/quickshell` binary and ordinary Wayland protocol,
+  explicitly labeled harness, not stock QML) in a marked session child with
+  `/usr/bin/quickshell` allowlisted and proves lock surface
+  configure/ack/commit, exact lock frame, `lock_phase=locked`,
+  `lock_outputs_secure_verified=1`, input only to lock surface,
+  capture/agent-input denial and ordinary app alive; renderer SIGKILL
+  restores lock on the new epoch with locker connection/input intact; adapter
+  termination and replacement while locked preserve lock/apps and denial;
+  unlock restores exact prior frame/focus/input; locker termination while
+  locked yields Lost retained lock, no ordinary frame leak across worker
+  SIGKILL; a separate allowlisted Quickshell outside the marked group is
+  rejected during Lost with no state/frame change; authenticated takeover
+  from the new marked Quickshell succeeds and restores the prior frame/focus.
+  Full stock PAM password authentication is environment-blocked until the
+  distribution image provisions pinned Omarchy PAM config; that sub-gate
+  remains open and no PAM is faked.
+- **Validation (bounded lab, sequential, all oom_kill=0, swap 0, 2 CPUs, 256
+  PIDs, `memory.max=17179869184`).** `./lab/run doctor` ->
+  `doctor-1798666869` PASS; `./lab/run fmt-fix` / `fmt` / `clippy` ->
+  `fmt-fix-1798667953` / `fmt-1798667956` / `clippy-1798667960` PASS; focused
+  session_lock `./lab/run shell -- cargo test --locked --offline --features
+  lab-hooks -j 2 --test session_lock -- --test-threads=2 ...` ->
+  `shell-1798667153` 2/0 (and five consecutive single-test passes
+  `shell-1798667226..1798667230`); `./lab/run test` -> `test-1798667313`
+  **903 passed / 0 failed / 59 ignored across 67 result blocks** (60 s, peak
+  141,635,584 B); `./lab/run working-day-court` twice ->
+  `working-day-court-1798667379` / `-1798667408` **34 PASS / 12 SKIP / 6
+  BLOCKED / 0 FAIL across 52** (`classification_counts=verified_parity=0
+  implemented=34 partial=4 missing=7 environment_blocked=5 unverified=2
+  not_applicable=0`; 29 s / 26 s, peaks 461,492,224 / 350,482,432 B);
+  `./lab/run omarchy-court` -> `omarchy-court-1798667437` failed 9/1 on the
+  pre-existing shell-owned notifications-layer remap race at
+  `tests/omarchy_court.rs:5660` (D226 scenario passed), `omarchy-court-1798667721`
+  was externally SIGTERM'd after 6 s (exit 143, `timed_out=no`, D226 scenario
+  passed; not a test failure), then three consecutive **10/0** passes
+  `omarchy-court-1798667535` / `-1798667627` / `-1798667743` (90 / 91 / 95 s,
+  peaks 199,835,648 / 225,320,960 / 213,544,960 B); `./lab/run
+  usability-court` -> `usability-court-1798667841` PASS (10 s, peak
+  390,189,056 B); `./lab/run lock-court` -> `lock-court-1798667851` 4/0 (2 s,
+  peak 279,322,624 B); `./lab/run lua-adapter-court` ->
+  `lua-adapter-court-1798667853` 7/0 (17 s, peak 316,121,088 B);
+  `./lab/run budget` -> `budget-1798667873` `budget_verdict=PASS` (69 s, peak
+  1,310,228,480 B; authority **48,185/48,500** SLOC in 50 files,
+  `session/mod.rs` 5,567 SLOC / raw 6,920/6,920, adapter Rust
+  **12,492/12,650**, Lua shim 2,129/2,200, renderer 2,032/2,075, nested
+  1,268/1,300, client presentation 3,166/3,300, deployment **67,143/67,800**;
+  authority unstripped 38,274,800 reference 39,000,000 / stripped
+  **4,525,592/4,610,000 B**; Lua adapter unstripped 6,535,056 reference
+  6,680,000 / stripped **1,162,360/1,185,000 B**; Hyprland adapter
+  unstripped 3,884,352 reference 3,960,000 / stripped 682,632/695,800 B;
+  deployment stripped **6,370,584/6,388,800 B**; ready RSS 5,028/6,144 KiB;
+  idle 0 ns/0 ctx; lock packages 125/130); `./lab/run footprint` ->
+  `footprint-1798667949` `budget_verdict=yes` (baseline RSS 5,084/6,144 KiB,
+  same binaries, deps 64 normal / 70 all / 125 lock,
+  `prod_diagnose_bytes=1815`, `prod_diagnose_schema=yes`, `field_count=76`).
+- **Budget outcome.** No ceiling revision was required: authority SLOC
+  +72 (48,113 -> 48,185/48,500, 315 headroom), adapter Rust +18 (12,474 ->
+  12,492/12,650), deployment +90 (67,053 -> 67,143/67,800); authority
+  stripped binary +16,592 B (4,525,592/4,610,000), adapter/Lua/Hyprland and
+  deployment binaries grew modestly within unchanged ceilings; all other
+  ceilings unchanged and passing. No code moved/excluded/minified/obfuscated,
+  no lib split, no new crate/dependency/package/image and no diagnose schema
+  field (`field_count=76`).
+- **Increment-value criterion.** D226 advances **recovery/security
+  correctness** and observable compatibility: an unmodified stock lock-screen
+  client gains the ordinary Wayland lock path
+  under an explicit executable allowlist plus bounded session-launcher
+  provenance, while unauthorized clients, stale/dead groups, non-allowlisted
+  executables, wrong uid and unmarked Quickshell processes remain rejected
+  and locked capture/agent-input isolation is preserved across renderer,
+  locker, adapter and worker failures. No visual-quality or performance
+  claim is changed; paired Hyprland differential comparison remains
+  BLOCKED.
+- **Scope.** `src/session/{exec,trust,lock_auth,control,status}.rs`,
+  `src/bin/pikes-compat-lua.rs`, `src/compat_adapter/hypr_ipc.rs`,
+  `src/bin/pikes-compat-hypr.rs`, `tests/common/mod.rs`,
+  `tests/session_lock.rs`, `tests/compat_lua_adapter.rs`,
+  `tests/hypr_ipc_adapter.rs`, `tests/omarchy_court.rs`, TODO/decisions/
+  contracts/evidence/performance-atlas/architecture-budget and Compatibility
+  Atlas/profile. No renderer, worker, dependency, image or diagnose-schema
+  change; no stock Omarchy file modified.
+- **Remaining blockers / limits.** Full stock Omarchy PAM password
+  authentication (`/etc/pam.d/omarchy-lock-password`) is environment-blocked
+  in the pinned image; the unmodified stock shell truthfully answers
+  `missing-pam` and the real Quickshell `WlSessionLock` harness (labeled
+  harness, same binary/protocol, no faked PAM) proves lock/unlock. That PAM
+  gate stays open. The pre-existing Omarchy-court notifications-layer remap
+  race remains an observed test flake (one failure this increment, then three
+  passes) and is separate. Same-uid allowlisted executable trust retains the
+  existing D49 model; a compromised same-uid allowlisted binary is not
+  sandboxed. No physical GPU/DRM/seat/login claim and paired pinned Hyprland
+  differential oracle remains BLOCKED.
+- **Reverse-if.** An allowlisted executable outside a live marked session
+  child group can lock on the ordinary socket; a non-allowlisted executable
+  or wrong-uid/stale/dead group peer can lock; the private lock channel
+  regresses; an arbitrary Quickshell process is trusted without the explicit
+  allowlist and marked session group; stock files or PAM config are modified;
+  or locked capture/agent-input leaks an ordinary frame or event.
 - **Reverse if:** adapter exit, replacement or reload kills a session child or
   repeats a completed startup launch; a rejected/staged config changes the
   session env; locked direct launch succeeds; more than 16 legitimate launches

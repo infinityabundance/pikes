@@ -15,6 +15,28 @@ use std::path::PathBuf;
 
 use rustix::process::geteuid;
 
+/// Parse field 5 (process group) from a `/proc/<pid>/stat` record. The comm
+/// field is parenthesized and may itself contain spaces or `)`, so parsing
+/// starts after the last `)` and skips state/ppid. Malformed input fails
+/// closed.
+pub(super) fn proc_stat_pgrp(stat: &str) -> Option<u32> {
+    let rest = &stat[stat.rfind(')')? + 1..];
+    let mut fields = rest.split_whitespace();
+    let _state = fields.next()?;
+    let _ppid = fields.next()?;
+    fields.next()?.parse::<u32>().ok()
+}
+
+/// Resolve a peer's process group from `/proc/<pid>/stat`; any error fails
+/// closed as `None`.
+pub(super) fn peer_process_group(pid_raw: i32) -> Option<u32> {
+    if pid_raw <= 0 {
+        return None;
+    }
+    let stat = fs::read_to_string(format!("/proc/{pid_raw}/stat")).ok()?;
+    proc_stat_pgrp(&stat)
+}
+
 /// Canonicalize configured trusted executable paths once at startup. An
 /// unresolved path stays as-is (and therefore never matches `/proc/<pid>/exe`).
 pub(super) fn canonicalize_allowlist(paths: &[PathBuf]) -> Vec<PathBuf> {
@@ -47,6 +69,30 @@ pub(super) fn peer_matches_trusted_executable(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn proc_stat_pgrp_parses_comm_safely() {
+        assert_eq!(proc_stat_pgrp("1234 (bash) S 1 1234 1234 0 -1"), Some(1234));
+        assert_eq!(
+            proc_stat_pgrp("77 (weird ) name (x)) R 1 42 77 0 -1"),
+            Some(42)
+        );
+        for bad in [
+            "",
+            "1234",
+            "1234 (bash) S",
+            "1234 (bash) S 1 x",
+            "(x) S 1 -2",
+        ] {
+            assert_eq!(proc_stat_pgrp(bad), None, "{bad:?}");
+        }
+        assert_eq!(peer_process_group(0), None);
+        assert_eq!(peer_process_group(-1), None);
+        assert_eq!(peer_process_group(i32::MAX), None);
+        let self_stat =
+            fs::read_to_string(format!("/proc/{}/stat", std::process::id())).expect("self stat");
+        assert!(proc_stat_pgrp(&self_stat).is_some());
+    }
 
     #[test]
     fn empty_or_invalid_identity_fails_closed() {

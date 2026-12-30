@@ -629,3 +629,27 @@ socket1 source inventory is 38 builtins (10 answered / 4 partial / 24 not
 answered). No latency, throughput or memory comparison against Hyprland is
 created or strengthened by this increment; paired pinned Hyprland comparison
 remains BLOCKED.
+
+## 12. D226 scoped lock-screen provenance
+
+D226 makes no performance claim change and changes no production rendering or
+presentation path. It adds one bounded `/proc/<pid>/stat` process-group read
+and one allowlisted-executable re-check at lock-request admission (no steady-
+frame cost) and a single exclusive session role bit. D223 statistics remain
+the current diagnostic baseline (8 baseline / 5 contention samples, p95=max,
+assertion worst <150 ms, median-to-median ~1,399x); no latency, throughput or
+memory comparison against pinned Hyprland is created or strengthened and the
+paired pinned Hyprland comparison remains BLOCKED.
+
+Fresh D226 bounded-lab budgets confirm unchanged ceilings hold:
+`budget-1798667873` PASS (authority **48,185/48,500** SLOC in 50 files,
+`session/mod.rs` raw 6,920/6,920, adapter Rust 12,492/12,650, deployment
+67,143/67,800, authority stripped 4,525,592/4,610,000 B, unstripped
+38,274,800 diagnostic reference 39,000,000 B, Lua adapter stripped
+1,162,360/1,185,000 B, Hyprland adapter stripped 682,632/695,800 B,
+deployment stripped 6,370,584/6,388,800 B, ready RSS 5,028/6,144 KiB, idle
+0 ns/0 ctx, lock packages 125/130, peak 1,310,228,480 B, oom_kill=0) and
+`footprint-1798667949` `budget_verdict=yes` (baseline RSS 5,084/6,144 KiB,
+deps 64 normal / 70 all / 125 lock, `prod_diagnose_bytes=1815`,
+`prod_diagnose_schema=yes`, `field_count=76`). No ceiling was revised and no
+code was moved, excluded, minified or obfuscated.

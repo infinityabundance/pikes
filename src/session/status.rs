@@ -1025,6 +1025,13 @@ impl SessionState {
             self.session_exec.startup_skipped()
         );
         write_field!(out, "session_env_entries", self.session_exec.env_count());
+        out.push_str("session_locker_group=");
+        match self.session_exec.locker_launcher_group() {
+            Some(pgid) => {
+                let _ = writeln!(out, "{pgid}");
+            }
+            None => out.push_str("-\n"),
+        }
         write_field!(out, "adapter_policy_pending", self.pending_maps.len());
         write_field!(out, "adapter_policy_eval_pending", self.pending_evals.len());
         write_field!(out, "adapter_key_pending", self.adapter_key_held.len());

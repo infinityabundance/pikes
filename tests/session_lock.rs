@@ -8,14 +8,15 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io::{BufRead, BufReader, Write as _};
 use std::os::unix::net::UnixStream;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use common::{
     expected_output, expected_solid_scene, expected_solid_scene_with_borders, parse_layer_layout,
-    parse_usable_area, parse_wm_layout, FixtureClient, FixtureLayer, LayerFixtureClient,
-    LockFixtureClient, SessionProc, SolidLayer, WmFixtureClient,
+    parse_usable_area, parse_wm_layout, wait_until, FixtureClient, FixtureLayer,
+    LayerFixtureClient, LockFixtureClient, SessionProc, SolidLayer, WmFixtureClient,
 };
 use rustix::process::Signal;
 
@@ -1241,6 +1242,376 @@ fn session_lock_trusted_locker_policy_rejects_untrusted_without_state_change() {
         let (_, pixels) = sess.read_output().expect("output readable");
         assert_eq!(pixels, expected);
         drop(client);
+        sess.quit();
+    }
+}
+
+fn sh_quote(path: &Path) -> String {
+    format!("\"{}\"", path.display())
+}
+
+const D226_LOCK_HELPER: &str = "d226_lock_client_process_helper";
+
+fn lock_client_status(path: &Path) -> String {
+    fs::read_to_string(path).unwrap_or_default()
+}
+
+fn wait_lock_client_status(path: &Path, needle: &str, what: &str) {
+    wait_until(
+        || lock_client_status(path).lines().any(|line| line == needle),
+        T,
+        what,
+    )
+    .unwrap_or_else(|e| panic!("{e}: status={:?}", lock_client_status(path)));
+}
+
+fn d226_record_status(path: &Path, line: &str) {
+    if let Ok(mut file) = fs::OpenOptions::new().create(true).append(true).open(path) {
+        let _ = writeln!(file, "{line}");
+        let _ = file.flush();
+    }
+}
+
+/// Internal lock-client process used by the D226 ordinary-socket provenance
+/// test. It runs as a separate process (so `/proc/<pid>/exe` and process-group
+/// admission are real) using the default-suite Wayland fixture client, without
+/// depending on the non-default `lock-fixture` binary feature.
+#[test]
+#[ignore = "internal D226 lock-client helper; spawned as a subprocess with PIKES_D226_LOCK_SOCKET set"]
+fn d226_lock_client_process_helper() {
+    let Ok(socket) = std::env::var("PIKES_D226_LOCK_SOCKET") else {
+        return;
+    };
+    let color = std::env::var("PIKES_D226_LOCK_COLOR").expect("helper color");
+    let rgb = pikes::core::theme::parse_hex_rgb(&color).expect("helper hex color");
+    let color = pikes::core::theme::rgb_to_xrgb_bytes(rgb);
+    let status_path =
+        PathBuf::from(std::env::var("PIKES_D226_LOCK_STATUS").expect("helper status"));
+    let unlock = std::env::var("PIKES_D226_LOCK_UNLOCK")
+        .ok()
+        .map(PathBuf::from);
+    let mut client = LockFixtureClient::connect(Path::new(&socket), false).expect("helper connect");
+    client.request_lock().expect("helper request_lock");
+    d226_record_status(&status_path, "requested");
+    // A denied lock request receives `finished` immediately; wait briefly so
+    // the helper never creates a surface for an already-finished lock.
+    let reject_deadline = Instant::now() + Duration::from_millis(150);
+    while client.lock_finished_count() == 0 && Instant::now() < reject_deadline {
+        let _ = client.pump(Duration::from_millis(10));
+    }
+    if client.lock_finished_count() > 0 {
+        d226_record_status(&status_path, "rejected");
+        return;
+    }
+    client.get_lock_surface().expect("helper get_lock_surface");
+    let deadline = Instant::now() + T;
+    loop {
+        if client.lock_finished_count() > 0 {
+            d226_record_status(&status_path, "rejected");
+            return;
+        }
+        if client.last_configure().is_some() {
+            break;
+        }
+        if Instant::now() >= deadline {
+            d226_record_status(&status_path, "configure_timeout");
+            return;
+        }
+        let _ = client.pump(Duration::from_millis(10));
+    }
+    let configure = client.last_configure().expect("helper configure");
+    client
+        .ack_configure(configure.serial)
+        .expect("helper ack_configure");
+    client
+        .commit_lock_solid(color, 320, 240, T)
+        .expect("helper commit_lock_solid");
+    d226_record_status(&status_path, "committed");
+    let deadline = Instant::now() + T;
+    while client.lock_locked_count() == 0 && Instant::now() < deadline {
+        let _ = client.pump(Duration::from_millis(10));
+    }
+    if client.lock_locked_count() == 0 {
+        d226_record_status(&status_path, "locked_timeout");
+        return;
+    }
+    d226_record_status(&status_path, "locked");
+    let exit_deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        if let Some(path) = &unlock {
+            if fs::read_to_string(path).is_ok_and(|text| text.contains("unlock")) {
+                client
+                    .unlock_and_destroy()
+                    .expect("helper unlock_and_destroy");
+                let _ = client.pump(Duration::from_millis(50));
+                d226_record_status(&status_path, "unlocked");
+                return;
+            }
+        }
+        if Instant::now() >= exit_deadline {
+            d226_record_status(&status_path, "helper_expired");
+            return;
+        }
+        if client.pump(Duration::from_millis(10)).is_err() {
+            d226_record_status(&status_path, "connection_closed");
+            return;
+        }
+    }
+}
+
+fn lock_client_session_command(
+    exe: &Path,
+    socket: &Path,
+    color: &str,
+    status: &Path,
+    unlock: Option<&Path>,
+) -> String {
+    let mut command = format!(
+        "exec env PIKES_D226_LOCK_SOCKET={} PIKES_D226_LOCK_COLOR={} PIKES_D226_LOCK_STATUS={}",
+        sh_quote(socket),
+        sh_quote(Path::new(color)),
+        sh_quote(status)
+    );
+    if let Some(unlock) = unlock {
+        command.push_str(&format!(" PIKES_D226_LOCK_UNLOCK={}", sh_quote(unlock)));
+    }
+    command.push_str(&format!(
+        " {} --ignored --exact {D226_LOCK_HELPER} --nocapture",
+        sh_quote(exe)
+    ));
+    command
+}
+
+fn lock_client_direct_command(
+    exe: &Path,
+    socket: &Path,
+    color: &str,
+    status: &Path,
+    unlock: Option<&Path>,
+) -> Command {
+    let mut command = Command::new(exe);
+    command
+        .arg("--ignored")
+        .arg("--exact")
+        .arg(D226_LOCK_HELPER)
+        .arg("--nocapture")
+        .env("PIKES_D226_LOCK_SOCKET", socket)
+        .env("PIKES_D226_LOCK_COLOR", color)
+        .env("PIKES_D226_LOCK_STATUS", status)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    if let Some(unlock) = unlock {
+        command.env("PIKES_D226_LOCK_UNLOCK", unlock);
+    }
+    command
+}
+
+fn start_wm_session_with_ordinary(trusted_lockers: &[PathBuf]) -> (SessionProc, FixtureClient) {
+    let sess = SessionProc::launch_wm_with_trusted_lockers(1000, 3000, trusted_lockers);
+    sess.wait_epoch_running(1, T);
+    let mut ordinary =
+        FixtureClient::connect_with_seat(&sess.socket_path, 5).expect("ordinary seat client");
+    ordinary.wait_seat_capabilities(T).expect("seat caps");
+    ordinary.wait_keymap_count(1, T).expect("keymap");
+    ordinary.commit_frame(1, T).expect("ordinary frame 1");
+    sess.wait_output(1, 1, T);
+    ordinary
+        .wait_keyboard_enter_count(1, T)
+        .expect("ordinary enter");
+    (sess, ordinary)
+}
+
+#[test]
+fn session_lock_ordinary_socket_requires_marked_session_group_and_trusted_executable() {
+    let test_exe = fs::canonicalize(std::env::current_exe().expect("current exe"))
+        .expect("canonical test exe");
+    let expected_ordinary = expected_output(1);
+
+    // (a) Default empty trusted-locker allowlist: even a marked session-exec
+    // child running an allowlisted-by-nothing executable is rejected.
+    {
+        let (mut sess, mut ordinary) = start_wm_session_with_ordinary(&[]);
+        let before = sess.status();
+        let keys_before = ordinary.key_events().len();
+        let status = sess.runtime_dir.join("d226-empty-status.txt");
+        let command =
+            lock_client_session_command(&test_exe, &sess.socket_path, "#563412", &status, None);
+        let response = sess.session_exec(&command, None, true);
+        assert!(response.starts_with("ok exec pid="), "{response}");
+        wait_lock_client_status(&status, "rejected", "empty allowlist rejected");
+        let st = sess.wait_status(
+            |s| s.get("session_locker_group").is_some_and(|v| v == "-"),
+            T,
+            "rejected marked helper reaped (empty allowlist)",
+        );
+        assert_eq!(st["lock_phase"], "unlocked");
+        assert!(
+            st["lock_rejected_unauthorized"].parse::<u64>().unwrap()
+                > before["lock_rejected_unauthorized"].parse::<u64>().unwrap()
+        );
+        assert_eq!(sess.read_output().expect("output").1, expected_ordinary);
+        synth_key(&sess, KEY_A);
+        ordinary
+            .wait_key_count(keys_before + 2, T)
+            .expect("ordinary input after rejected marked lock");
+        sess.quit();
+    }
+
+    // (b) Marked session group but non-allowlisted executable: rejected.
+    {
+        let (mut sess, _ordinary) =
+            start_wm_session_with_ordinary(&[PathBuf::from("/nonexistent/pikes-not-trusted")]);
+        let status = sess.runtime_dir.join("d226-unlisted-status.txt");
+        let command =
+            lock_client_session_command(&test_exe, &sess.socket_path, "#563412", &status, None);
+        let response = sess.session_exec(&command, None, true);
+        assert!(response.starts_with("ok exec pid="), "{response}");
+        wait_lock_client_status(&status, "rejected", "non-allowlisted marked rejected");
+        let st = sess.wait_status(
+            |s| s.get("session_locker_group").is_some_and(|v| v == "-"),
+            T,
+            "rejected marked helper reaped (non-allowlisted)",
+        );
+        assert_eq!(st["lock_phase"], "unlocked");
+        assert!(st["lock_rejected_unauthorized"].parse::<u64>().unwrap() >= 1);
+        assert_eq!(sess.read_output().expect("output").1, expected_ordinary);
+        sess.quit();
+    }
+
+    // (c) Explicit allowlist [test exe]: trusted executable is still rejected on
+    // the ordinary socket outside the marked session group; accepted inside a
+    // live marked session child group; private lock channel remains accepted.
+    {
+        let (mut sess, mut ordinary) =
+            start_wm_session_with_ordinary(std::slice::from_ref(&test_exe));
+        let rejected_before = sess.status()["lock_rejected_unauthorized"]
+            .parse::<u64>()
+            .unwrap();
+        let direct_status = sess.runtime_dir.join("d226-direct-status.txt");
+        let direct = lock_client_direct_command(
+            &test_exe,
+            &sess.socket_path,
+            "#563412",
+            &direct_status,
+            None,
+        )
+        .output()
+        .expect("direct allowlisted ordinary lock-client");
+        assert!(direct.status.success(), "{direct:?}");
+        wait_lock_client_status(
+            &direct_status,
+            "rejected",
+            "trusted exe outside marked group",
+        );
+        let st = sess.status();
+        assert_eq!(st["lock_phase"], "unlocked");
+        assert_eq!(st["session_locker_group"], "-");
+        assert!(st["lock_rejected_unauthorized"].parse::<u64>().unwrap() > rejected_before);
+        assert_eq!(sess.read_output().expect("output").1, expected_ordinary);
+
+        let status = sess.runtime_dir.join("d226-marked-status.txt");
+        let unlock = sess.runtime_dir.join("d226-marked-unlock.txt");
+        let command = lock_client_session_command(
+            &test_exe,
+            &sess.socket_path,
+            "#563412",
+            &status,
+            Some(&unlock),
+        );
+        let response = sess.session_exec(&command, None, true);
+        assert!(response.starts_with("ok exec pid="), "{response}");
+        let group = response
+            .trim()
+            .strip_prefix("ok exec pid=")
+            .expect("pid")
+            .to_string();
+        wait_lock_client_status(&status, "locked", "marked trusted locker locked");
+        let locked = sess.wait_status(
+            |s| {
+                s.get("lock_phase").is_some_and(|v| v == "locked")
+                    && s.get("lock_outputs_secure_verified")
+                        .is_some_and(|v| v == "1")
+                    && s.get("keyboard_focus") == s.get("lock_surface_keys")
+            },
+            T,
+            "marked trusted ordinary lock confirmed",
+        );
+        assert_eq!(locked["session_locker_group"], group);
+        sess.wait_output_raw(1, &full_scene(LOCK_COL), T, "marked lock frame");
+        fs::write(&unlock, b"unlock\n").expect("write marked unlock");
+        wait_lock_client_status(&status, "unlocked", "marked trusted locker unlocked");
+        wait_lock_phase(&sess, "unlocked", "unlocked after marked locker");
+        let reaped = sess.wait_status(
+            |s| s.get("session_locker_group").is_some_and(|v| v == "-"),
+            T,
+            "marked group reaped",
+        );
+        assert_eq!(reaped["lock_phase"], "unlocked");
+        sess.wait_output_raw(
+            1,
+            &expected_ordinary,
+            T,
+            "ordinary restored after marked lock",
+        );
+
+        // Stale/dead marked group never authorizes a later ordinary request.
+        let stale_status = sess.runtime_dir.join("d226-stale-status.txt");
+        let stale = lock_client_direct_command(
+            &test_exe,
+            &sess.socket_path,
+            "#563412",
+            &stale_status,
+            None,
+        )
+        .output()
+        .expect("stale group direct ordinary lock-client");
+        assert!(stale.status.success(), "{stale:?}");
+        wait_lock_client_status(&stale_status, "rejected", "stale marked group rejected");
+        assert_eq!(sess.status()["lock_phase"], "unlocked");
+
+        // Private lock channel + trusted executable remains accepted without
+        // any session-group provenance.
+        let private_status = sess.runtime_dir.join("d226-private-status.txt");
+        let private_unlock = sess.runtime_dir.join("d226-private-unlock.txt");
+        let mut private = lock_client_direct_command(
+            &test_exe,
+            &sess.lock_socket_path,
+            "#563412",
+            &private_status,
+            Some(&private_unlock),
+        )
+        .spawn()
+        .expect("private trusted lock-client");
+        wait_lock_client_status(&private_status, "locked", "private trusted locker locked");
+        wait_lock_phase(&sess, "locked", "private channel locked");
+        assert_eq!(sess.status()["session_locker_group"], "-");
+        fs::write(&private_unlock, b"unlock\n").expect("write private unlock");
+        wait_lock_client_status(
+            &private_status,
+            "unlocked",
+            "private trusted locker unlocked",
+        );
+        wait_lock_phase(&sess, "unlocked", "private channel unlocked");
+        let deadline = Instant::now() + T;
+        loop {
+            if private.try_wait().expect("wait private").is_some() {
+                break;
+            }
+            assert!(Instant::now() < deadline, "private lock-client exit");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        sess.wait_output_raw(
+            1,
+            &expected_ordinary,
+            T,
+            "ordinary restored after private lock",
+        );
+        let keys_before = ordinary.key_events().len();
+        synth_key(&sess, KEY_A);
+        ordinary
+            .wait_key_count(keys_before + 2, T)
+            .expect("ordinary input after private unlock");
         sess.quit();
     }
 }

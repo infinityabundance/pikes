@@ -785,7 +785,34 @@ impl SessionProc {
         Self::launch_internal(spec)
     }
 
-    /// Launch with the M1.2 authority-owned minimal tiling/focus/workspace WM.
+    /// Launch the WM with an explicit trusted-locker executable allowlist.
+    pub fn launch_wm_with_trusted_lockers(
+        stall_ms: u64,
+        retire_ms: u64,
+        trusted_lockers: &[PathBuf],
+    ) -> Self {
+        let mut spec = LaunchSpec::new(stall_ms, retire_ms);
+        spec.wm = true;
+        spec.trusted_lockers = trusted_lockers.to_vec();
+        Self::launch_internal(spec)
+    }
+
+    /// Launch the WM/theme with explicit trusted-locker and controller
+    /// allowlists (D226 session-locker provenance tests).
+    pub fn launch_wm_with_theme_lockers_and_controllers(
+        theme_path: &Path,
+        trusted_lockers: &[PathBuf],
+        controller_specs: &[String],
+    ) -> Self {
+        let mut spec = LaunchSpec::new(1000, 3000);
+        spec.wm = true;
+        spec.theme_path = Some(theme_path);
+        spec.trusted_lockers = trusted_lockers.to_vec();
+        spec.controller_specs = controller_specs.to_vec();
+        Self::launch_internal(spec)
+    }
+
+    /// Launch the M1.2 authority-owned minimal tiling/focus/workspace WM.
     pub fn launch_wm(stall_ms: u64, retire_ms: u64, worker_fault: Option<&str>) -> Self {
         let mut spec = LaunchSpec::new(stall_ms, retire_ms);
         spec.worker_fault = worker_fault;
@@ -1317,6 +1344,34 @@ impl SessionProc {
 
     pub fn ctl(&self, command: &str) -> String {
         ctl::ctl_request(&self.runtime_dir, command).expect("ctl request")
+    }
+
+    /// Forward one generic authority `session-exec` control request.
+    pub fn session_exec(
+        &self,
+        command: &str,
+        startup: Option<u32>,
+        locker_launcher: bool,
+    ) -> String {
+        let hex: String = command.bytes().map(|byte| format!("{byte:02x}")).collect();
+        let mut request = format!("session-exec {hex}");
+        if let Some(index) = startup {
+            request.push_str(&format!(" startup {index}"));
+        }
+        if locker_launcher {
+            request.push_str(" role locker-launcher");
+        }
+        self.ctl(&request)
+    }
+
+    /// Set one session base environment value for future session-exec children.
+    pub fn session_env(&self, name: &str, value: &str) -> String {
+        let hex: String = if value.is_empty() {
+            "-".to_string()
+        } else {
+            value.bytes().map(|byte| format!("{byte:02x}")).collect()
+        };
+        self.ctl(&format!("session-env {name} {hex}"))
     }
 
     /// Send one canonical `control <json>` request over the private socket.

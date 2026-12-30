@@ -2490,6 +2490,11 @@ impl Adapter {
         if let Some(index) = startup {
             request.push_str(&format!(" startup {index}"));
         }
+        // The exact stock Omarchy shell launcher is the only command tagged
+        // with the authority's bounded locker-launcher provenance role.
+        if command.trim() == "omarchy-launch-shell" {
+            request.push_str(" role locker-launcher");
+        }
         ctl::ctl_request_bounded(&self.opts.runtime_dir, &request, ACTION_CTL_TIMEOUT)
             .map(|response| response.trim().to_string())
     }

@@ -4425,3 +4425,45 @@ D56/D58/D59/D61/D62/D63/D64/D65/D66/D67/D68/D73/D82/D83/D84/D85/D86/D87/D88/D89/
   `budget-1798664994` PASS; `footprint-1798665066` `budget_verdict=yes`; all
   oom_kill=0. Details in `docs/decisions.md` D225, `docs/evidence.md` D225 and
   `docs/contracts.md` §121.
+
+## D226 measured addition — scoped session-locker provenance
+
+- **Scope.** Authority session-locker admission/provenance
+  (`src/session/{exec,trust,lock_auth,control,status}.rs`) and exact-config
+  translation only (`src/bin/pikes-compat-lua.rs`,
+  `src/compat_adapter/hypr_ipc.rs`, `src/bin/pikes-compat-hypr.rs`) plus
+  tests/docs. No renderer, worker, dependency, image, diagnose-schema
+  (`field_count=76`) or security-test weakening; no new crate or daemon.
+  `src/session/mod.rs` raw lines remain exactly **6,920/6,920**.
+- **Measured fresh bounded lab (`budget-1798667873` PASS, 69 s, memory.peak
+  1,310,228,480 B, oom_kill=0; `footprint-1798667949` `budget_verdict=yes`,
+  baseline RSS 5,084/6,144 KiB, deps 64 normal / 70 all / 125 lock,
+  `prod_diagnose_bytes=1815`, `field_count=76`).** Authority **48,185/48,500**
+  SLOC in 50 files (+72; `session/mod.rs` 5,567 SLOC / raw 6,920/6,920);
+  adapter Rust **12,492/12,650** (+18); Lua shim 2,129/2,200; renderer
+  2,032/2,075; nested 1,268/1,300; client presentation 3,166/3,300;
+  deployment **67,143/67,800** (+90). Authority unstripped **38,274,800 B**
+  (diagnostic reference 39,000,000) and stripped **4,525,592/4,610,000 B**
+  (+16,592 B); Lua adapter unstripped 6,535,056 B (reference 6,680,000) and
+  stripped **1,162,360/1,185,000 B**; Hyprland adapter unstripped 3,884,352 B
+  (reference 3,960,000) and stripped 682,632/695,800 B; deployment stripped
+  **6,370,584/6,388,800 B**; ready RSS 5,028/6,144 KiB; idle 0 ns/0 ctx.
+- **No ceiling revision.** Every ceiling above, including authority SLOC
+  (315 headroom), `session/mod.rs` raw lines, adapter Rust (158 headroom),
+  deployment (657 headroom), all binary byte limits, ready RSS, idle CPU,
+  dependencies and lock packages, is unchanged and passing. No code was
+  moved/excluded/minified/compressed/obfuscated, no Lua file was split, no
+  new crate/dependency/package was added and no diagnose schema field exists.
+- **Validation summary.** `doctor-1798666869` PASS;
+  `fmt-fix-1798667953`/`fmt-1798667956`/`clippy-1798667960` PASS; focused
+  session_lock `shell-1798667153` 2/0 and five consecutive single-test passes
+  (`shell-1798667226..1798667230`); `test-1798667313` **903 passed / 0 failed
+  / 59 ignored** across 67 blocks; `working-day-court-1798667379` /
+  `-1798667408` 34/12/6/0 across 52; `omarchy-court-1798667437` failed 9/1 on
+  the pre-existing shell-layer remap race, then three consecutive passes
+  `-1798667535`/`-1798667627`/`-1798667743` 10/0 (one intervening run was
+  externally SIGTERM'd, exit 143, `timed_out=no`); `usability-court-1798667841`
+  PASS; `lock-court-1798667851` 4/0; `lua-adapter-court-1798667853` 7/0;
+  `budget-1798667873` PASS; `footprint-1798667949` `budget_verdict=yes`; all
+  oom_kill=0. Details in `docs/decisions.md` D226, `docs/evidence.md` D226 and
+  `docs/contracts.md` §122.
