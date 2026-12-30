@@ -68,8 +68,19 @@ local MAX_RUNTIME_ACTIONS = 64
 local EVENT_ALLOW = {
   ["window.open"] = true, ["window.destroy"] = true, ["window.move_to_workspace"] = true,
   ["window.update_rules"] = true, ["window.active"] = true, ["window.fullscreen"] = true,
-  ["workspace.special_active"] = true, ["workspace.created"] = true, ["config.reloaded"] = true,
+  ["workspace.special_active"] = true, ["workspace.created"] = true,
+  ["workspace.move_to_monitor"] = true, ["config.reloaded"] = true,
+  ["hyprland.start"] = true, ["layer.opened"] = true, ["layer.closed"] = true,
+  ["monitor.added"] = true, ["monitor.removed"] = true,
+  ["monitor.layout_changed"] = true, ["monitor.focused"] = true,
 }
+local MAX_ENV_ENTRIES = 64
+local MAX_ENV_NAME = 64
+local MAX_ENV_VALUE = 512
+local MAX_ENV_TOTAL = 4096
+local env_values = {}
+local env_count = 0
+local env_bytes = 0
 local callbacks = {}
 local callback_count = 0
 local callback_timer = {}
@@ -152,6 +163,30 @@ end
 
 local function bump(key)
   counts[key] = (counts[key] or 0) + 1
+end
+
+local function to_hex(text)
+  return (tostring(text):gsub(".", function(c)
+    return string.format("%02x", string.byte(c))
+  end))
+end
+
+local function valid_env_name(name)
+  return type(name) == "string" and #name >= 1 and #name <= MAX_ENV_NAME
+    and name:match("^[A-Za-z_][A-Za-z0-9_]*$") ~= nil
+end
+
+local function printable_text(value, max_bytes)
+  if type(value) ~= "string" or #value > max_bytes then
+    return false
+  end
+  for i = 1, #value do
+    local b = value:byte(i)
+    if b < 32 or b == 127 then
+      return false
+    end
+  end
+  return true
 end
 
 local function alloc_callback(fn)
@@ -796,12 +831,29 @@ local function dispatch_focus(arg)
     runtime_reject("dispatch_kind")
   end
 end
+local function emit_exec_command(command, options)
+  if options ~= nil and (type(options) ~= "table" or next(options) ~= nil) then
+    runtime_reject("exec_cmd_options")
+    return
+  end
+  if type(command) ~= "string" or #command == 0 or #command > 1024
+      or not printable_text(command, 1024) then
+    runtime_reject("exec_cmd_invalid")
+    return
+  end
+  bump("runtime_exec_cmd")
+  emit_action("exec_cmd", to_hex(command))
+end
+
 function hl.dispatch(obj)
   bump("hl.dispatch")
   local kind = type(obj) == "table" and obj._kind or type(obj)
   if serve_mode and in_callback then
     if kind == "send_key_state" then
       dispatch_key_state(obj)
+    elseif kind == "exec_cmd" then
+      local args = obj._args or {}
+      emit_exec_command(args[1], args[2])
     elseif kind == "focus" then
       dispatch_focus(obj._args and obj._args[1])
     elseif kind == "window.tag" or kind == "window.center" or kind == "window.move"
@@ -855,9 +907,47 @@ function hl.get_config(path)
   return config_values[path]
 end
 
+local function record_env(name, value)
+  if not valid_env_name(name) then
+    bump("env_rejected")
+    bump("env_rejected_name")
+    return
+  end
+  if type(value) ~= "string" or not printable_text(value, MAX_ENV_VALUE) then
+    bump("env_rejected")
+    bump("env_rejected_value")
+    return
+  end
+  local old = env_values[name]
+  if old == nil and env_count >= MAX_ENV_ENTRIES then
+    bump("env_rejected")
+    bump("env_rejected_limit")
+    return
+  end
+  local total = env_bytes - (old and #old or 0) + #name + #value
+  if total > MAX_ENV_TOTAL then
+    bump("env_rejected")
+    bump("env_rejected_limit")
+    return
+  end
+  if old == nil then
+    env_count = env_count + 1
+  end
+  env_values[name] = value
+  env_bytes = total
+  bump("env_applied")
+  local line = "env\t" .. name .. "\t" .. to_hex(value)
+  if serve_mode and (in_callback or loaded) then
+    emit_runtime(line)
+  else
+    add_line(line)
+  end
+end
+
 function hl.env(name, value)
   bump("hl.env")
   rec("env", name, value)
+  record_env(name, value)
 end
 
 function hl.on(event, callback)
@@ -915,11 +1005,10 @@ function hl.on(event, callback)
   rec("on", event, type(callback))
 end
 
-function hl.exec_cmd(command)
+function hl.exec_cmd(command, options)
   bump("hl.exec_cmd")
   if serve_mode and (in_callback or loaded) then
-    bump("runtime_exec_ignored")
-    emit_runtime("runtime_ignored kind=exec_cmd")
+    emit_exec_command(command, options)
     return
   end
   rec("exec_cmd", command)
@@ -1701,7 +1790,7 @@ local function set_state(payload)
     monitor = {
       id = 0, name = name, description = name, x = 0, y = 0,
       width = width, height = height, scale = scale, transform = 0,
-      refreshRate = 60, focused = true, is_mirror = false,
+      refreshRate = 60, refresh_rate = 60, focused = true, is_mirror = false,
       reserved = {
         top = uy, left = ux,
         right = math.max(0, width - (ux + uw)),
@@ -1832,7 +1921,25 @@ local function event_args(event, payload)
     return nil, nil
   end
   local f = payload_fields(payload)
-  if event == "window.move_to_workspace" then
+  if event == "hyprland.start" or event == "monitor.layout_changed" then
+    return nil, nil
+  elseif event == "layer.opened" or event == "layer.closed" then
+    local namespace = from_hex(f.ns or "")
+    if namespace == "" then
+      return nil, nil
+    end
+    return { namespace = namespace, key = from_hex(f.key or "") }, nil
+  elseif event == "monitor.added" or event == "monitor.focused" then
+    return monitor, nil
+  elseif event == "monitor.removed" then
+    local name = from_hex(f.name or "")
+    if name ~= "" then
+      return { name = name, description = name }, nil
+    end
+    return monitor, nil
+  elseif event == "workspace.move_to_monitor" then
+    return workspace_from_payload(f), (f.mon == "1" and monitor or nil)
+  elseif event == "window.move_to_workspace" then
     local id = tonumber(f.win or "")
     return (id and (window_by_id[id] or known_windows[id])) or nil, workspace_from_payload(f)
   elseif event == "workspace.created" then

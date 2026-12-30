@@ -13649,3 +13649,108 @@ accelerated paths.
   `hl.config`/shadow/opacity/titlebars, scrolling/non-dwindle layouts,
   differential Hyprland rounding reference, multi-output and physical/
   drop-in scope remain open.
+
+## 115. Startup hooks, bounded monitor/layer events, applied `hl.env` and runtime `exec_cmd` (D215)
+
+- **Event allowlist and truthful event arguments.** The external Lua shim
+  allowlist now includes `hyprland.start`, `layer.opened`, `layer.closed`,
+  `monitor.added`, `monitor.removed`, `monitor.layout_changed`,
+  `monitor.focused` and `workspace.move_to_monitor`; load-time and runtime
+  `hl.on` registrations use the same closed `EVENT_ALLOW` set and the D210
+  runtime rule (`serve_mode`/callback/invoke only, emitted as
+  `on <event> <id>`). Shim argument construction is bounded and truthful:
+  `hyprland.start` and `monitor.layout_changed` receive no arguments
+  (`nil`); `layer.opened`/`layer.closed` receive `{ namespace, key }` parsed
+  from bounded hex fields in the authority diff (no fabricated pointer
+  address); `monitor.added`/`monitor.focused` receive the live snapshot
+  monitor object (`name`, `description`, `x`/`y`, `width`/`height`, `scale`,
+  `transform`, `refreshRate` and `refresh_rate`, `reserved` edges,
+  `active_workspace`, `special_workspace`, `focused`, `is_mirror`);
+  `monitor.removed` receives `{ name, description }` from the payload (or the
+  live monitor when absent); `workspace.move_to_monitor` receives the
+  existing workspace object and monitor. `protocol::EVENT_NAMES` and
+  `parse_runtime_on` accept the same closed names. Lock/no-WM suppression and
+  the bounded 64-entry ordered event queue with drop accounting are unchanged.
+- **Diff-based layer/monitor events.** Pure `state::diff_state_events` emits
+  `layer.opened` for newly mapped `(key, namespace)` layers and
+  `layer.closed` for unmapped/removed or namespace-changed mapped layers,
+  with bounded hex payload `ns=<hex> key=<hex>`; `monitor.layout_changed` when
+  output geometry/scale, usable area or the mapped layer signature changes;
+  `monitor.removed` + `monitor.added` when `output_name` changes; and
+  `layer.closed` for mapped layers on authority-session change before
+  `config.reloaded`. Existing `config.reloaded` conditions are preserved for
+  backward compatibility. In the single-output lab `monitor.focused` has no
+  real focus transition and `workspace.move_to_monitor` has no real workspace
+  transition, so neither is synthesized; both are supported in protocol/shim
+  for future/multi-output use. `monitor.removed` is not faked on authority
+  end (the adapter socket closes and the adapter exits).
+- **Initial startup ordering and reload semantics.** On the first successful
+  adapter install only (never on reload), once the generation-stamped watch
+  returns a valid snapshot, the adapter enqueues `monitor.added` callbacks
+  first and then `hyprland.start` callbacks, preserving each event's
+  registration order and the bounded queue semantics. `hyprland.start` fires
+  exactly once per initial successful install; accepted/rejected reloads fire
+  only `config.reloaded` and never replay startup hooks. A reconnecting
+  adapter process is a fresh config load and therefore fires its own initial
+  `monitor.added`/`hyprland.start` once, documented semantics; existing
+  authority session state is read from the snapshot, and adapter-only env
+  state/bindings exist only while that adapter process is connected.
+- **Bounded `hl.env` reporting and application.** `hl.env(name, value)` is
+  reported at load and from runtime callbacks through bounded `env` records
+  (`env\t<name>\t<hex-value>`; protocol also accepts runtime lines). Names
+  must match `[A-Za-z_][A-Za-z0-9_]*` and be <=64 bytes; values are <=512
+  bytes with no control/DEL characters; at most 64 distinct entries and
+  4,096 total name+value bytes; duplicates replace the previous value.
+  Invalid/oversize/limit calls bump bounded `env_rejected`/reason counters
+  without failing config install. The adapter stores the last accepted env
+  map with the installed runtime/config: initial and reload commits swap it
+  atomically; rejected/failed installs or reloads keep the last-known-good
+  map; runtime `env` lines update it for subsequent children; process exit
+  clears it. Every adapter-spawned process (dispatch alias shell children and
+  runtime `exec_cmd` children) receives the map through explicit
+  `Command::envs(...)`; the adapter's own environment, authority and worker
+  environment are never mutated. Only env names (never values) are logged.
+- **Runtime `hl.exec_cmd` and `hl.dispatch(hl.dsp.exec_cmd(...))`.** At config
+  load `hl.exec_cmd` retains its recorded-only behaviour and never spawns. In
+  `serve_mode` callbacks/invokes it accepts a closed printable non-control
+  command string of 1..=1,024 bytes (pinned `;`, `&&`, spaces allowed) and
+  emits the bounded runtime action `action exec_cmd <hex-command>` (counted
+  under the existing 64-action/callback bound); `hl.dispatch(hl.dsp.exec_cmd(cmd))`
+  maps to the same action. Non-empty options tables (for example qconsole's
+  `workspace =` placement option) and invalid/oversize/control commands are
+  rejected and counted (`action_rejected reason=exec_cmd_options|exec_cmd_invalid`),
+  never approximated. The adapter validates the decoded command behind the
+  existing closed protocol bound, refuses/counts while authority state is
+  unavailable or locked, enforces `MAX_CHILDREN=16` (17th logs
+  `event exec_cmd result=full`), spawns via `/bin/sh -c` with stdin/stdout/stderr
+  null, process group 0 and the installed env map, logs bounded outcomes
+  (`event exec_cmd result=spawned pid=... bytes=... source=runtime`, or
+  `rejected`/`full`/`spawn_failed`) without logging command contents, and
+  records accepted/rejected action classes for D213 truthful invoke results.
+  Failed/rejected actions are rejected; spawn failures are rejected. All
+  adapter children (alias and runtime exec) are reaped in the loop and their
+  process groups are killed on graceful adapter exit and `Drop`, preventing
+  background/sleep commands from accumulating or lingering.
+- **Lab isolation and proof.** Real pinned-config court fixtures use a private
+  Omarchy root mirror with symlinks for all stock entries and recording stubs
+  (exit 0) only for the pinned autostart command names (`dbus-update-activation-environment`,
+  `omarchy-launch-shell`, `omarchy-provision-first-run`,
+  `omarchy-provision-next-boot`, `systemctl`, `omarchy-powerprofiles-init`,
+  `omarchy-hyprland-software-rendering`, `omarchy-hyprland-monitor-watch`,
+  `omarchy-drive-automount`, `omarchy-hook`, and `sleep` only for the exact
+  `sleep 2` autostart argument; other `sleep` calls execute the real binary).
+  Stock Omarchy files are never modified. Composite working-day scenarios
+  assert the stub set ran once and no duplicate real shell/layer/geometry/
+  pixel oracle changed; a dedicated pinned-config court asserts the exact
+  nine-command autostart emission order (byte lengths), the 14 stub
+  invocations as a multiset, 19 applied pinned envs with zero rejections,
+  no values logged, and no startup replay after an accepted reload. Separate
+  custom-config tests prove real command execution and env propagation to
+  alias and startup-hook commands, dispatch `exec_cmd`, invalid/control/
+  options/lock/child-limit refusals, reload env swap and last-known-good
+  retention after a rejected reload, real initial `monitor.added` and
+  `layer.opened`/`layer.closed`/`monitor.layout_changed` through a real
+  layer-shell client, and process-group cleanup of 16 live children on
+  graceful quit. Remaining: multi-output monitor focus/removed transitions,
+  runtime workspace-rule/config/animation effects, placements for
+  `exec_cmd` options, and physical/drop-in scope stay open/not claimed.

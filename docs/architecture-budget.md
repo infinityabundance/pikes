@@ -4174,3 +4174,66 @@ D56/D58/D59/D61/D62/D63/D64/D65/D66/D67/D68/D73/D82/D83/D84/D85/D86/D87/D88/D89/
   minification, no new crate/dependency/package and no diagnose schema field.
   Details in `docs/decisions.md` D214, `docs/evidence.md` D214 and
   `docs/contracts.md` §114.
+
+## D215 measured addition — startup hooks, bounded monitor/layer events, applied `hl.env` and runtime `exec_cmd`
+
+- **Scope.** External adapter only: `protocol.rs` extended event names,
+  bounded env record/validation and `RuntimeAction::ExecCmd` hex parsing;
+  `state.rs` layer opened/closed and monitor layout/removed/added diff events
+  with bounded payloads; `hl_shim.lua` extended `EVENT_ALLOW`/event args,
+  bounded env reporting (load/runtime), runtime `exec_cmd`/dispatch and
+  `hyprland.start` callback support; `pikes-compat-lua.rs` installed env map,
+  initial `monitor.added`+`hyprland.start` sequencing, runtime exec child path
+  with lock/limit/env/process-group/bounded logging and child cleanup on
+  exit/`Drop`. No authority, renderer, worker or presentation change, no new
+  crate/dependency/package, image build or diagnose schema change
+  (`field_count=76`).
+- **Consolidation before measurement.** Reused the existing bounded child
+  spawn/reap path, single closed env parser/validator, single action encoding
+  and existing event queue/action accounting; no Lua shim split or code
+  movement. One `hl_shim.lua` file (2,129 lines).
+- **Measured fresh bounded lab (`doctor-1798633687` PASS
+  `memory.max=17179869184`; `budget-1798633944` PASS `budget_verdict=PASS`,
+  peak 90,456,064 B, 5 s, oom_kill=0; `footprint-1798633949`
+  `budget_verdict=yes`, peak 89,280,512 B, baseline RSS 4,852 KiB;
+  `test-1798633697` **706/0/56**, peak 879,562,752 B, 64 s;
+  `working-day-court-1798633781` / `-1798633811` **34/12/6/0 across 52**,
+  peaks 403,296,256 / 351,010,816 B; `lua-adapter-court-1798633763` **7/0**
+  (`d215-startup`: envs=19 env_rejected=0, 9 autostart commands, 14 stub
+  invocations, order verified, reload_replay=no);
+  `usability-court-1798633840` PASS, peak 346,370,048 B;
+  `omarchy-court-1798633851` 9/0, peak 172,396,544 B;
+  `lock-court-1798633940` 4/0, peak 43,712,512 B; all oom_kill=0, swap 0,
+  2 CPUs, 256 PIDs).** Authority **47,621/48,500 SLOC** unchanged in 49
+  files (`session/mod.rs` raw 6,911/6,920); adapter Rust **11,827/12,200**
+  (`pikes-compat-lua.rs` 3,070, `protocol.rs` 2,835, `hypr_ipc.rs` 1,459,
+  `pikes-compat-hypr.rs` 1,440, `state.rs` 1,144, `hyprctl.rs` 580,
+  `policy.rs` 424, `rule_match.rs` 393, `rule_expr.rs` 366, `ctl.rs` 116);
+  Lua shim **2,129/2,200** lines in the single file; renderer 2,032/2,075;
+  nested 1,268/1,300; client presentation 3,166/3,300; deployment
+  **65,914/67,500** SLOC (47,621+2,032+1,268+11,827+3,166). Authority
+  unstripped **37,712,792/38,100,000 B** and stripped **4,446,904/4,470,000 B**;
+  deployment stripped **6,254,224/6,390,000 B**; Lua adapter unstripped
+  **6,533,376/6,680,000 B** and stripped **1,158,296/1,185,000 B**; Hyprland
+  adapter 2,627,304/2,650,000 B and 649,024/660,000 B; ready RSS 5,000/6,144
+  KiB (budget) and baseline 4,852/6,144 KiB (footprint); idle CPU 0 ns / 0
+  ctx; deps 64 normal / 70 all / 125 lock; `prod_diagnose_bytes=1815`;
+  `field_count=76`.
+- **Deliberate measured ceiling revisions (~2.2-3.3% headroom).**
+  `ADAPTER_RUST_SLOC_BUDGET` 11,800 -> **12,200** (11,827 measured, 373
+  headroom ~3.2%), `ADAPTER_LUA_SHIM_LINES_BUDGET` 2,100 -> **2,200**
+  (2,129 measured, 71 headroom ~3.3%), `DEPLOYMENT_SLOC_BUDGET` 66,000 ->
+  **67,500** (65,914 measured, 1,586 headroom ~2.4%),
+  `ADAPTER_BINARY_UNSTRIPPED_BYTES_BUDGET` 6,080,000 -> **6,680,000**
+  (6,533,376 measured, 146,624 B ~2.2% headroom),
+  `ADAPTER_BINARY_STRIPPED_BYTES_BUDGET` 1,100,000 -> **1,185,000**
+  (1,158,296 measured, 26,704 B ~2.3% headroom) and
+  `DEPLOYMENT_STRIPPED_BYTES_BUDGET` 6,210,000 -> **6,390,000**
+  (6,254,224 measured, 135,776 B ~2.2% headroom) for the new bounded event
+  args/diff, env reporting/application and runtime exec child path in the
+  adapter and single shim. Every other ceiling (authority/session/control/
+  renderer/nested/client SLOC, authority and Hyprland binaries, RSS, idle CPU,
+  dependencies) remains unchanged and passing; no code moved/excluded, no Lua
+  split/minification, no new crate/dependency/package and no diagnose schema
+  field. Details in `docs/decisions.md` D215, `docs/evidence.md` D215 and
+  `docs/contracts.md` §115.

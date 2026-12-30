@@ -145,6 +145,14 @@ pub enum EventKind {
     WindowFullscreen,
     WorkspaceCreated,
     WorkspaceSpecialActive,
+    WorkspaceMoveToMonitor,
+    LayerOpened,
+    LayerClosed,
+    MonitorAdded,
+    MonitorRemoved,
+    MonitorLayoutChanged,
+    MonitorFocused,
+    HyprlandStart,
 }
 
 impl EventKind {
@@ -159,8 +167,25 @@ impl EventKind {
             Self::WindowFullscreen => "window.fullscreen",
             Self::WorkspaceCreated => "workspace.created",
             Self::WorkspaceSpecialActive => "workspace.special_active",
+            Self::WorkspaceMoveToMonitor => "workspace.move_to_monitor",
+            Self::LayerOpened => "layer.opened",
+            Self::LayerClosed => "layer.closed",
+            Self::MonitorAdded => "monitor.added",
+            Self::MonitorRemoved => "monitor.removed",
+            Self::MonitorLayoutChanged => "monitor.layout_changed",
+            Self::MonitorFocused => "monitor.focused",
+            Self::HyprlandStart => "hyprland.start",
         }
     }
+}
+
+fn hex_text(value: &str) -> String {
+    let mut out = String::with_capacity(value.len() * 2);
+    for byte in value.bytes() {
+        use std::fmt::Write as _;
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -169,6 +194,10 @@ pub struct StateEvent {
     pub window: Option<u64>,
     pub workspace: Option<i32>,
     pub monitor: bool,
+    /// `(namespace, layer key)` for layer opened/closed events.
+    pub layer: Option<(String, String)>,
+    /// Output name for monitor added/removed events.
+    pub monitor_name: Option<String>,
 }
 
 impl StateEvent {
@@ -192,13 +221,32 @@ impl StateEvent {
                     .map(|id| id.to_string())
                     .unwrap_or_else(|| "-".to_string())
             ),
-            EventKind::WorkspaceSpecialActive => format!(
+            EventKind::WorkspaceSpecialActive | EventKind::WorkspaceMoveToMonitor => format!(
                 "ws={} mon={}",
                 self.workspace
                     .map(|id| id.to_string())
                     .unwrap_or_else(|| "-".to_string()),
                 u8::from(self.monitor)
             ),
+            EventKind::LayerOpened | EventKind::LayerClosed => match &self.layer {
+                Some((namespace, key)) => {
+                    format!("ns={} key={}", hex_text(namespace), hex_text(key))
+                }
+                None => "ns=- key=-".to_string(),
+            },
+            EventKind::MonitorRemoved => format!(
+                "name={}",
+                self.monitor_name
+                    .as_deref()
+                    .map(hex_text)
+                    .unwrap_or_else(|| "-".to_string())
+            ),
+            EventKind::MonitorAdded
+            | EventKind::MonitorFocused
+            | EventKind::MonitorLayoutChanged => {
+                format!("mon={}", u8::from(self.monitor))
+            }
+            EventKind::HyprlandStart => "-".to_string(),
             _ => format!("win={}", self.window.unwrap_or(0)),
         }
     }
@@ -240,6 +288,30 @@ pub fn window_map(snapshot: &Snapshot) -> BTreeMap<u64, &WindowEntry> {
         .collect()
 }
 
+type LayerSignature = (String, String, u8, i32, i32, u32, u32, u64);
+
+fn layer_signature(snapshot: &Snapshot) -> Vec<LayerSignature> {
+    let mut out: Vec<_> = snapshot
+        .layers
+        .iter()
+        .filter(|layer| layer.mapped)
+        .map(|layer| {
+            (
+                layer.key.clone(),
+                layer.namespace.clone(),
+                layer.layer,
+                layer.x,
+                layer.y,
+                layer.width,
+                layer.height,
+                layer.order,
+            )
+        })
+        .collect();
+    out.sort();
+    out
+}
+
 pub fn diff_state_events(previous: &Snapshot, next: &Snapshot) -> Vec<StateEvent> {
     let event =
         |kind: EventKind, window: Option<u64>, workspace: Option<i32>, monitor: bool| StateEvent {
@@ -247,6 +319,8 @@ pub fn diff_state_events(previous: &Snapshot, next: &Snapshot) -> Vec<StateEvent
             window,
             workspace,
             monitor,
+            layer: None,
+            monitor_name: None,
         };
     if previous.session_id != next.session_id {
         let mut ids: Vec<u64> = previous.windows.iter().map(|window| window.id).collect();
@@ -256,17 +330,72 @@ pub fn diff_state_events(previous: &Snapshot, next: &Snapshot) -> Vec<StateEvent
             .into_iter()
             .map(|id| event(EventKind::WindowDestroy, Some(id), None, true))
             .collect();
+        let mut layers: Vec<(String, String)> = previous
+            .layers
+            .iter()
+            .filter(|layer| layer.mapped)
+            .map(|layer| (layer.namespace.clone(), layer.key.clone()))
+            .collect();
+        layers.sort();
+        for (namespace, key) in layers {
+            let mut closed = event(EventKind::LayerClosed, None, None, true);
+            closed.layer = Some((namespace, key));
+            events.push(closed);
+        }
         events.push(event(EventKind::ConfigReloaded, None, None, true));
         return events;
     }
     let mut events = Vec::new();
-    if previous.output_name != next.output_name
-        || previous.output_width != next.output_width
+    let output_changed = previous.output_name != next.output_name;
+    let layout_changed = previous.output_width != next.output_width
         || previous.output_height != next.output_height
         || previous.output_scale != next.output_scale
         || previous.usable_area != next.usable_area
-    {
+        || layer_signature(previous) != layer_signature(next);
+    if output_changed {
+        let mut removed = event(EventKind::MonitorRemoved, None, None, true);
+        removed.monitor_name = Some(previous.output_name.clone());
+        events.push(removed);
+        let mut added = event(EventKind::MonitorAdded, None, None, true);
+        added.monitor_name = Some(next.output_name.clone());
+        events.push(added);
+    } else if layout_changed {
+        events.push(event(EventKind::MonitorLayoutChanged, None, None, true));
+    }
+    if output_changed || layout_changed {
         events.push(event(EventKind::ConfigReloaded, None, None, true));
+    }
+    let previous_layers: BTreeMap<&str, &LayerEntry> = previous
+        .layers
+        .iter()
+        .filter(|layer| layer.mapped)
+        .map(|layer| (layer.key.as_str(), layer))
+        .collect();
+    let next_layers: BTreeMap<&str, &LayerEntry> = next
+        .layers
+        .iter()
+        .filter(|layer| layer.mapped)
+        .map(|layer| (layer.key.as_str(), layer))
+        .collect();
+    for (key, old) in &previous_layers {
+        if next_layers
+            .get(key)
+            .is_none_or(|new| new.namespace != old.namespace)
+        {
+            let mut closed = event(EventKind::LayerClosed, None, None, true);
+            closed.layer = Some((old.namespace.clone(), old.key.clone()));
+            events.push(closed);
+        }
+    }
+    for (key, new) in &next_layers {
+        if previous_layers
+            .get(key)
+            .is_none_or(|old| old.namespace != new.namespace)
+        {
+            let mut opened = event(EventKind::LayerOpened, None, None, true);
+            opened.layer = Some((new.namespace.clone(), new.key.clone()));
+            events.push(opened);
+        }
     }
     let previous_workspaces = workspace_ids(previous);
     let next_workspaces = workspace_ids(next);

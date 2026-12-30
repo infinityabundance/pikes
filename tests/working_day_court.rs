@@ -1485,6 +1485,8 @@ struct LuaFixture {
     proof: PathBuf,
     shell: PathBuf,
     bin_dir: PathBuf,
+    omarchy_path: PathBuf,
+    stub_log: PathBuf,
 }
 
 fn setup_lua_fixture(sess: &SessionProc) -> LuaFixture {
@@ -1540,13 +1542,55 @@ fn setup_lua_fixture(sess: &SessionProc) -> LuaFixture {
             proof = sh_quote(&proof)
         ),
     );
+    let stubs = common::setup_omarchy_stubs(&base);
     LuaFixture {
         home,
         config: config_dir.join("hyprland.lua"),
         proof,
         shell,
         bin_dir,
+        omarchy_path: stubs.root,
+        stub_log: stubs.record,
     }
+}
+
+fn wait_startup_stubs(fx: &LuaFixture) {
+    wait_until(
+        || {
+            fs::read_to_string(&fx.stub_log)
+                .map(|text| {
+                    text.contains("CMD:omarchy-hook post-boot")
+                        && text
+                            .contains("CMD:systemctl --user start omarchy-browser-prewarm.service")
+                        && text.contains("CMD:omarchy-launch-shell")
+                })
+                .unwrap_or(false)
+        },
+        T,
+        "pinned autostart stub commands",
+    )
+    .expect("pinned autostart stub commands");
+    let log = fs::read_to_string(&fx.stub_log).unwrap_or_default();
+    for needle in [
+        "CMD:dbus-update-activation-environment --systemd --all",
+        "CMD:omarchy-launch-shell",
+        "CMD:omarchy-provision-first-run",
+        "CMD:omarchy-provision-next-boot",
+        "CMD:sleep 2",
+        "CMD:systemctl --user start omarchy-browser-prewarm.service",
+        "CMD:omarchy-powerprofiles-init",
+        "CMD:omarchy-hyprland-software-rendering",
+        "CMD:omarchy-hyprland-monitor-watch",
+        "CMD:omarchy-drive-automount",
+        "CMD:omarchy-hook post-boot",
+    ] {
+        assert!(log.contains(needle), "missing startup stub {needle}: {log}");
+    }
+    assert_eq!(
+        log.matches("CMD:omarchy-launch-shell").count(),
+        1,
+        "autostart must launch the shell stub once"
+    );
 }
 
 struct LuaAdapterProc {
@@ -1577,8 +1621,9 @@ impl LuaAdapterProc {
             .unwrap_or("wayland-0")
             .to_string();
         let path = format!(
-            "{}:{OMARCHY_PATH}/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
-            fx.bin_dir.display()
+            "{}:{}/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+            fx.bin_dir.display(),
+            fx.omarchy_path.display()
         );
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_pikes-compat-lua"));
         cmd.arg("--runtime-dir")
@@ -1588,7 +1633,7 @@ impl LuaAdapterProc {
             .arg("--home")
             .arg(&fx.home)
             .arg("--omarchy-path")
-            .arg(OMARCHY_PATH)
+            .arg(&fx.omarchy_path)
             .arg("--log")
             .arg(log)
             .arg("--lua-timeout-ms")
@@ -1608,7 +1653,7 @@ impl LuaAdapterProc {
             .env("XDG_RUNTIME_DIR", &sess.runtime_dir)
             .env("WAYLAND_DISPLAY", display)
             .env("XDG_CURRENT_DESKTOP", "Hyprland")
-            .env("OMARCHY_PATH", OMARCHY_PATH)
+            .env("OMARCHY_PATH", &fx.omarchy_path)
             .env("SHELL", &fx.shell)
             .env("LANG", "C.UTF-8")
             .env("LC_ALL", "C.UTF-8")
@@ -3573,6 +3618,7 @@ fn run_main_working_day(lines: &mut Vec<String>) {
         "event install_ok reload=0 gen=1 records=230 native=84 aliases=95 skipped=22 duplicate_shadows=0 globals=51",
         "pinned Omarchy install summary",
     );
+    wait_startup_stubs(&lua_fx);
 
     let fixture_dir = sess.runtime_dir.join("working-day-fixtures");
     let gtk_bin = compile_fixture(
@@ -8751,6 +8797,7 @@ fn run_shell_working_day(lines: &mut Vec<String>, lines_static: &mut Vec<String>
         "pinned Omarchy Lua config for shell working day",
     );
     wait_log_contains(&lua_log, "event ready", "Lua adapter ready");
+    wait_startup_stubs(&lua_fx);
     assert_eq!(
         lua.log_text()
             .lines()

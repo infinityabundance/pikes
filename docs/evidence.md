@@ -16141,3 +16141,98 @@ no host devices, no Python). Artifacts are fresh under `lab/artifacts/`.
   physical GPU/DRM/seat/login/drop-in certification remain open. No atomic
   rollback of runtime rule updates or external Lua filesystem effects is
   claimed.
+
+## D215 — startup hooks, bounded monitor/layer events, applied `hl.env` and runtime `exec_cmd` evidence
+
+- **Implemented surface.** The external Lua shim and protocol allow and
+  register `hyprland.start`, `layer.opened`, `layer.closed`,
+  `monitor.added`, `monitor.removed`, `monitor.layout_changed`,
+  `monitor.focused` and `workspace.move_to_monitor`; `state.rs` emits bounded
+  layer opened/closed and monitor layout/removed/added events with hex
+  payloads; the adapter enqueues initial `monitor.added` then
+  `hyprland.start` once after the first successful install and available
+  snapshot (never on reload), reports bounded `hl.env` at load/runtime and
+  applies the installed map via explicit `Command::envs(...)` to dispatch
+  aliases and runtime `exec_cmd` children (atomic reload swap, last-known-good
+  retention, values never logged), and executes bounded printable 1..=1024
+  runtime `exec_cmd` / `hl.dispatch(hl.dsp.exec_cmd(...))` commands through
+  one `/bin/sh -c` child path with lock refusal, `MAX_CHILDREN=16`, process
+  groups, installed env, null stdio, bounded outcome logging and kill-on-exit/
+  `Drop`. Load-time `hl.exec_cmd` remains recorded-only; non-empty options
+  (qconsole workspace placement) are rejected/counted; no authority/renderer/
+  worker change, no new crate/dependency/package/image, no Lua split or
+  minification, no diagnose schema change (`field_count=76`).
+- **Tests added/updated.** Default suite `tests/compat_lua_adapter.rs`:
+  runtime env/exec protocol parsing and bounds; shim startup/layer/monitor
+  argument and runtime env/exec/dispatch/on action test; adapted existing
+  callback test to expect the truthful `action exec_cmd` line; custom-config
+  env + alias + startup hook + reload env swap + rejected-reload retention
+  with no value logging; runtime exec invalid/control/options/lock refusals
+  with accepted=0/rejected=4 and no spawn; 16-child limit, 17th `full`, and
+  graceful-quit process-group cleanup verified by written pids; real
+  LayerFixtureClient `selection` layer proving initial `monitor.added`,
+  `layer.opened`, `monitor.layout_changed` and `layer.closed`. Shared
+  `tests/common/mod.rs` Omarchy root stub mirror and assertions in the four
+  real-config courts. `tests/lua_adapter_court.rs` new
+  `external_real_lua_startup_hooks_env_and_autostart_contract` and updated
+  D200 registration summary (`events=16 event_registrations=23
+  events_deferred=0`, qconsole option rejection).
+- **Pinned startup contract evidence.** `lua-adapter-court-1798633763`
+  (`court=lua-adapter-d215-startup`, PASS): pinned unmodified config load
+  reports `events=16 event_registrations=23 events_deferred=0 envs=19
+  env_rejected=0`; autostart `hyprland.start` callback id=1 executes 9
+  bounded exec commands accepted=9/rejected=0 in exact expected order
+  (verified by per-command byte lengths); stub record contains exactly the
+  14 expected invocations across the 11 stubbed names (including three exact
+  `sleep 2` autostart stubs; real `sleep` remains symlinked through the
+  mirror and exercised by the trusted `io.popen` timeout test); accepted
+  pinned reload installs generation 2, fires `config.reloaded`, and neither
+  replays `hyprland.start`/commands nor changes the stub record; env values
+  are absent from the adapter log.
+- **Composite working-day isolation evidence.** Both real-config working-day
+  paths (`run_main_working_day`, `run_shell_working_day`) start with the
+  private Omarchy mirror and assert the startup stub command set ran once
+  (`CMD:omarchy-launch-shell` count 1, all autostart stubs present), with no
+  duplicate real shell/layer/geometry/pixel oracle change.
+  `working-day-court-1798633781`/`-1798633811` PASS **34/12/6/0 across 52**
+  (peaks 403,296,256/351,010,816 B).
+- **Fresh sequential bounded-lab validation (all `oom_kill=0`, swap 0, 2 CPUs,
+  256 PIDs).** `doctor-1798633687` PASS `memory.max=17179869184`;
+  `fmt-fix-1798633688` / `fmt-1798633691` / `clippy-1798633695` PASS;
+  `test-1798633697` **706 passed / 0 failed / 56 ignored** (peak
+  879,562,752 B, 64 s); `lua-adapter-court-1798633763` **7/0**;
+  `usability-court-1798633840` PASS (peak 346,370,048 B);
+  `omarchy-court-1798633851` 9/0 (peak 172,396,544 B);
+  `lock-court-1798633940` 4/0 (peak 43,712,512 B);
+  `budget-1798633944` `budget_verdict=PASS` (peak 90,456,064 B, 5 s);
+  `footprint-1798633949` `budget_verdict=yes` (peak 89,280,512 B, baseline
+  RSS 4,852 KiB).
+- **Measured budgets and disposition.** Authority **47,621/48,500 SLOC**
+  unchanged in 49 files (`session/mod.rs` raw 6,911/6,920; `core/wm.rs`
+  3,044); adapter Rust **11,827/12,200** (`pikes-compat-lua.rs` 3,070,
+  `protocol.rs` 2,835, `hypr_ipc.rs` 1,459, `pikes-compat-hypr.rs` 1,440,
+  `state.rs` 1,144, `hyprctl.rs` 580, `policy.rs` 424, `rule_match.rs` 393,
+  `rule_expr.rs` 366, `ctl.rs` 116); Lua shim **2,129/2,200** lines in the
+  single file; renderer 2,032/2,075; nested 1,268/1,300; client presentation
+  3,166/3,300; deployment **65,914/67,500** SLOC. Authority unstripped
+  37,712,792/38,100,000 B and stripped 4,446,904/4,470,000 B unchanged;
+  deployment stripped **6,254,224/6,390,000 B**; Lua adapter unstripped
+  **6,533,376/6,680,000 B** and stripped **1,158,296/1,185,000 B**; Hyprland
+  adapter 2,627,304/2,650,000 B and 649,024/660,000 B; ready RSS 5,000/6,144
+  KiB (budget) and baseline 4,852/6,144 KiB (footprint); idle CPU 0 ns/0
+  ctx; deps 64 normal/70 all/125 lock; `prod_diagnose_bytes=1815`;
+  `field_count=76`. Deliberate measured ceiling revisions after consolidation:
+  `ADAPTER_RUST_SLOC_BUDGET` 11,800 -> 12,200, `ADAPTER_LUA_SHIM_LINES_BUDGET`
+  2,100 -> 2,200, `DEPLOYMENT_SLOC_BUDGET` 66,000 -> 67,500,
+  `ADAPTER_BINARY_UNSTRIPPED_BYTES_BUDGET` 6,080,000 -> 6,680,000,
+  `ADAPTER_BINARY_STRIPPED_BYTES_BUDGET` 1,100,000 -> 1,185,000,
+  `DEPLOYMENT_STRIPPED_BYTES_BUDGET` 6,210,000 -> 6,390,000. Authority/
+  Hyprland/DEPLOYMENT SLOC and all other ceilings remain unchanged and
+  passing; no code moved/excluded, no Lua split/minification, no new crate/
+  dependency/package and no diagnose schema field.
+- **Remaining unverified/open.** Multi-output `monitor.focused`/`monitor.removed`
+  transitions and `workspace.move_to_monitor` emission are supported in the
+  wire/shim but not synthesized in single-output; runtime
+  `workspace_rule`/config/animation effects, `exec_cmd` placement options,
+  physical GPU/DRM/seat/login/drop-in certification and differential
+  Hyprland comparison remain open/not claimed.

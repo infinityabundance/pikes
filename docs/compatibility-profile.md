@@ -1256,6 +1256,40 @@ differential Hyprland rounding reference, multi-output and physical/drop-in
 claims remain OPEN/not made. See `docs/contracts.md` §114,
 `docs/decisions.md` D214 and `docs/evidence.md` D214.
 
+**D215 startup/event/env/exec update:** the external Lua adapter allowlist and
+shim now cover `hyprland.start`, `layer.opened`/`layer.closed`,
+`monitor.added`/`monitor.removed`/`monitor.layout_changed`/`monitor.focused`
+and `workspace.move_to_monitor` with truthful bounded arguments (layer
+namespace/key, live monitor object or removed name, empty startup/layout
+arguments); the pure state diff emits bounded layer opened/closed and monitor
+layout/output-change removed/added events; initial `monitor.added` is
+enqueued before `hyprland.start` exactly once after the first successful
+install and snapshot (reload only `config.reloaded`; reconnecting adapter is
+fresh load); bounded `hl.env` entries are applied at load/runtime via
+`Command::envs` to dispatch-alias and runtime `exec_cmd` children with atomic
+reload swap/last-known-good retention and no value logging; and bounded
+runtime `hl.exec_cmd`/`hl.dispatch(hl.dsp.exec_cmd(...))` commands spawn
+through one `/bin/sh -c` path with lock refusal, `MAX_CHILDREN=16`, process
+groups, null stdio and kill-on-exit/`Drop`, while load-time `hl.exec_cmd`
+remains recorded-only and non-empty placement options are rejected/counted.
+Real pinned autostart is isolated in court fixtures by a private Omarchy
+mirror with recording stubs for the pinned command names (stock files
+untouched); pinned proof verifies 9 commands in order, 14 stub invocations,
+19 applied envs, zero rejections, no reload replay and no duplicate shell in
+working-day/omarchy/usability scenarios. Fresh bounded lab:
+`doctor-1798633687`, `test-1798633697` 706/0/56,
+`lua-adapter-court-1798633763` 7/0, `working-day-court-1798633781`/
+`-1798633811` 34/12/6/0 across 52, `usability-court-1798633840` PASS,
+`omarchy-court-1798633851` 9/0, `lock-court-1798633940` 4/0,
+`budget-1798633944` PASS, `footprint-1798633949` `budget_verdict=yes`;
+deliberate measured adapter Rust 11,827/12,200, Lua shim 2,129/2,200,
+deployment 65,914/67,500 and Lua adapter/deployment binary ceilings only.
+Multi-output monitor focus/removed and workspace.move_to_monitor emission,
+authority-end removal, `exec_cmd` placement options, runtime workspace_rule/
+config/animation effects and physical/drop-in claim remain OPEN. See
+`docs/contracts.md` §115, `docs/decisions.md` D215 and `docs/evidence.md`
+D215.
+
 ## B.5 Profile change policy
 
 - Both contracts are closed and versioned. Adding a supported surface,

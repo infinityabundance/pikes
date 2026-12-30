@@ -129,15 +129,35 @@ better execution. Razor-thin is the implementation, not the experience.
   external keymap provider/resolver; keep authority free of a keyboard-layout
   database; correct `devices` metadata extraction (German/US reporting); real
   layout switching/`switchxkblayout`.
-- [ ] **P1 startup hooks and events:** `hyprland.start` once, autostart/session-start
-  hooks, `layer.opened`/`layer.closed`, `monitor.added`/`monitor.removed`,
-  `monitor.layout_changed`, `monitor.focused`, `workspace.move_to_monitor`, and
-  plugin/titlebar/timer/device-config/unbind runtime API support.
-- [ ] **P1 `hl.env` applied:** apply all stock environment settings (GDK_SCALE,
-  XCURSOR_SIZE, HYPRCURSOR_SIZE, GDK_BACKEND, QT_QPA_PLATFORM,
-  QT_QPA_PLATFORMTHEME, MOZ_ENABLE_WAYLAND, ELECTRON_OZONE_PLATFORM_HINT,
-  OZONE_PLATFORM, XDG_SESSION_TYPE, XDG_CURRENT_DESKTOP, XDG_SESSION_DESKTOP,
-  XCOMPOSEFILE, OMARCHY_PATH, PATH) rather than only recording them.
+- [x] **P1 startup hooks and events (D215).** `hyprland.start` fires exactly
+  once per initial successful adapter install after state is available
+  (initial `monitor.added` precedes it; never on reload; reconnecting adapter
+  is a fresh config load), autostart/session-start hooks execute bounded
+  runtime `exec_cmd`, `layer.opened`/`layer.closed` carry truthful
+  namespace/key objects from the bounded state diff,
+  `monitor.added`/`monitor.layout_changed`/`monitor.removed`(output change)
+  and `monitor.focused`/`workspace.move_to_monitor` are accepted in
+  protocol/shim with real layer-shell/client and pinned config proof. Lab
+  real-config courts use a private Omarchy mirror with recording stubs for
+  the pinned autostart command names, never modifying stock files.
+  Remaining open: multi-output `monitor.focused`/`workspace.move_to_monitor`
+  emission (single-output has no real transition, never synthesized),
+  authority-end `monitor.removed`, plugin/titlebar/device-config/unbind
+  runtime API support, and `exec_cmd` placement options (qconsole workspace
+  option rejected/counted).
+- [x] **P1 `hl.env` applied (D215).** Bounded validated `hl.env` entries
+  (stock XCURSOR_SIZE/HYPRCURSOR_SIZE/GDK_BACKEND/QT_QPA_PLATFORM/
+  QT_QPA_PLATFORMTHEME/MOZ_ENABLE_WAYLAND/ELECTRON_OZONE_PLATFORM_HINT/
+  OZONE_PLATFORM/XDG_SESSION_TYPE/XDG_CURRENT_DESKTOP/XDG_SESSION_DESKTOP/
+  XCOMPOSEFILE/OMARCHY_PATH/PATH/GDK_SCALE and optional NVIDIA entries;
+  names <=64 bytes, values <=512 printable bytes, <=64 entries/4096 bytes)
+  are reported at load/runtime and applied via explicit `Command::envs` to
+  every adapter-spawned dispatch-alias and runtime `exec_cmd` child with
+  atomic reload swap and last-known-good retention; values are never logged,
+  invalid entries are counted without failing install, and adapter/authority/
+  worker environments are not mutated. Custom-config tests prove real env
+  propagation and reload/rejected retention; pinned config reports 19 applied
+  envs with zero rejections.
 - [x] **P1 Lua action acknowledgement and bounded execution (D213).**
   Per-invocation `ActionCounts` (`accepted`/`rejected`/`uncertain`) now
   classify authority ctl `ok`/no-op, bounded non-`ok`/local/shim rejections,
@@ -554,8 +574,10 @@ better execution. Razor-thin is the implementation, not the experience.
   rules (D210 closes persistent-Lua floating/dwindle workspace modes,
   runtime allowlisted `hl.on` and closed dwindle rule acceptance; D214 closes
   runtime named window rules/open rules and cascade), runtime
-  `hl.config`/`exec_cmd`/`animation`, multi-output/monitor/layer/startup
-  events, remaining window-rule monitor-relative expressions for browser/
+  `hl.config`/`animation` and `exec_cmd` placement options, multi-output
+  `monitor.focused`/`workspace.move_to_monitor` transitions (single-output
+  layer/monitor/startup events and runtime `exec_cmd` are closed by D215),
+  remaining window-rule monitor-relative expressions for browser/
   other keys, idle_inhibit/keep_aspect_ratio/no_dim/no_* metadata,
   xwayland/content matches, titlebar/plugin fields (D201
   supports opacity/opaque and getprop; D209 closes the pinned webcam/pip
@@ -639,10 +661,14 @@ better execution. Razor-thin is the implementation, not the experience.
   `lua-adapter-court-1798579868` PASS 2/2 and
   `working-day-court-1798579825`/`-1798580033` (`lua_event_callbacks` PASS,
   **26/8/6/0 across 40**, `workspace_modes_callbacks` SKIP), contracts §101.
-  Remaining open/deferred: monitor/layer/startup/multi-output events,
+  D215 closes monitor/layer/startup events (bounded truthful args, initial
+  `monitor.added`+`hyprland.start` once, `layer.opened`/`closed`,
+  `monitor.layout_changed`/output-change removed), bounded applied `hl.env`
+  and runtime `hl.exec_cmd`/dispatch execution. Remaining open/deferred:
+  multi-output `monitor.focused`/`workspace.move_to_monitor` transitions,
   workspace-mode callbacks requiring runtime `workspace_rule`, runtime
-  `hl.config`/`hl.exec_cmd`/`hl.animation` effects, arbitrary Lua/commands in
-  authority.
+  `hl.config`/`hl.animation` effects and `exec_cmd` placement options,
+  arbitrary Lua/commands in authority.
 - [x] **Per-window opacity rules, opaque override and stock transparency toggle
   (D201; I03/I11/I13).** Pinned `o.transparent_window` opacity forms
   (`0.985 0.96`, `1 1`, `0.75 0.75`, `1.0 override 1.0 override`; override

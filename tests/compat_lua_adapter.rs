@@ -41,8 +41,8 @@ use std::time::{Duration, Instant};
 
 #[cfg(feature = "lab-hooks")]
 use common::{
-    expected_solid_scene_with_borders, parse_wm_layout, wait_until, LockFixtureClient, SessionProc,
-    SolidLayer, WmFixtureClient,
+    expected_solid_scene_with_borders, parse_wm_layout, wait_until, FixtureLayer,
+    LayerFixtureClient, LockFixtureClient, SessionProc, SolidLayer, WmFixtureClient,
 };
 #[cfg(feature = "lab-hooks")]
 use protocol::HELLO_LINE;
@@ -52,7 +52,7 @@ use protocol::{
     encode_policy_request_with_window, encode_policy_result, parse_chord, parse_eval_request,
     parse_hello_response, parse_install_error, parse_install_response, parse_policy_request,
     parse_policy_result, parse_reload_request, parse_rule_opacity, parse_runtime_action,
-    parse_runtime_invoked, parse_runtime_on, parse_runtime_timer,
+    parse_runtime_env, parse_runtime_invoked, parse_runtime_on, parse_runtime_timer,
     parse_runtime_workspace_rule_dwindle, parse_shim_output, translate, AckOutcome, AliasBook,
     DispatchLookup, EvalRequest, InvokedStatus, NativeAction, PolicyMode, PolicyResult, RawBind,
     RuleOpacity, RuleProps, RuntimeAction, ShimEvent, ShimReport, ShimTimer, WindowRule,
@@ -706,6 +706,7 @@ fn translation_rejects_more_than_max_bindings() {
         window_rules: Vec::new(),
         timers: Vec::new(),
         events: Vec::new(),
+        envs: std::collections::BTreeMap::new(),
         universal_paste: None,
         bind_calls: MAX_BINDINGS + 1,
         records: MAX_BINDINGS + 1,
@@ -6732,6 +6733,82 @@ fn test_snapshot(
 }
 
 #[test]
+fn runtime_exec_cmd_and_env_lines_parse_closed_and_bounded() {
+    assert_eq!(
+        parse_runtime_action("action exec_cmd 6563686f206869"),
+        Ok(RuntimeAction::ExecCmd {
+            command: "echo hi".to_string(),
+        })
+    );
+    for bad in [
+        "action exec_cmd ",
+        "action exec_cmd zz",
+        "action exec_cmd 610a62",
+        "action exec_cmd 20",
+        "action exec_cmd 6563686f206869 extra",
+        &format!("action exec_cmd {}", "61".repeat(1025)),
+        "action exec_cmd ff",
+    ] {
+        assert!(parse_runtime_action(bad).is_err(), "{bad:?}");
+    }
+    assert_eq!(
+        parse_runtime_env("env\tPIKES_D215_ENV\t76616c7565"),
+        Ok(("PIKES_D215_ENV".to_string(), "value".to_string()))
+    );
+    assert_eq!(
+        parse_runtime_env("env\tEMPTY_VALUE\t"),
+        Ok(("EMPTY_VALUE".to_string(), String::new()))
+    );
+    for bad in [
+        "env\tbad-name\t61",
+        "env\t1BAD\t61",
+        "env\tGOOD\tzz",
+        "env\tGOOD\t610a62",
+        "env\tGOOD\t61\textra",
+        "env\tGOOD",
+        &format!("env\tGOOD\t{}", "61".repeat(513)),
+    ] {
+        assert!(parse_runtime_env(bad).is_err(), "{bad:?}");
+    }
+    let mut text = shim_text(&[]);
+    text.push_str("env\tXCURSOR_SIZE\t3234\n");
+    text.push_str("env\tPATH\t2f62696e3a2f7573722f62696e\n");
+    text.push_str("env\tDUP\t61\nenv\tDUP\t62\n");
+    text.push_str("env\tEMPTY\t\n");
+    let report = parse_shim_output(&text).expect("parse env shim");
+    assert_eq!(
+        report.envs.get("XCURSOR_SIZE").map(String::as_str),
+        Some("24")
+    );
+    assert_eq!(
+        report.envs.get("PATH").map(String::as_str),
+        Some("/bin:/usr/bin")
+    );
+    assert_eq!(report.envs.get("DUP").map(String::as_str), Some("b"));
+    assert_eq!(report.envs.get("EMPTY").map(String::as_str), Some(""));
+    for bad in [
+        "env\tbad-name\t61\n",
+        "env\tGOOD\tzz\n",
+        "env\tGOOD\t610a62\n",
+        "env\tGOOD\n",
+    ] {
+        let mut malformed = shim_text(&[]);
+        malformed.push_str(bad);
+        assert!(parse_shim_output(&malformed).is_err(), "{bad:?}");
+    }
+    let mut too_many = shim_text(&[]);
+    for index in 0..65 {
+        too_many.push_str(&format!("env\tVAR_{index}\t61\n"));
+    }
+    assert!(parse_shim_output(&too_many).is_err());
+    let mut too_large = shim_text(&[]);
+    for index in 0..8 {
+        too_large.push_str(&format!("env\tVAR_{index}\t{}\n", "61".repeat(512)));
+    }
+    assert!(parse_shim_output(&too_large).is_err());
+}
+
+#[test]
 fn shim_event_registrations_parse_closed_allowlist_and_bounds() {
     let mut text = shim_text(&[]);
     text.push_str("on\twindow.open\t7\n");
@@ -6755,9 +6832,24 @@ fn shim_event_registrations_parse_closed_allowlist_and_bounds() {
             },
         ]
     );
+    for event in [
+        "hyprland.start",
+        "layer.opened",
+        "layer.closed",
+        "monitor.added",
+        "monitor.removed",
+        "monitor.layout_changed",
+        "monitor.focused",
+        "workspace.move_to_monitor",
+    ] {
+        let mut extra = shim_text(&[]);
+        extra.push_str(&format!("on\t{event}\t7\n"));
+        let report = parse_shim_output(&extra).expect("parse extended event");
+        assert_eq!(report.events[0].event, event);
+    }
     for bad in [
         "on\twindow.open\n",
-        "on\tmonitor.added\t7\n",
+        "on\tunknown.event\t7\n",
         "on\twindow.open\t0\n",
         "on\twindow.open\t129\n",
         "on\twindow.open\tabc\n",
@@ -6781,7 +6873,15 @@ fn shim_event_registrations_parse_closed_allowlist_and_bounds() {
         "window.fullscreen",
         "workspace.special_active",
         "workspace.created",
+        "workspace.move_to_monitor",
         "config.reloaded",
+        "hyprland.start",
+        "layer.opened",
+        "layer.closed",
+        "monitor.added",
+        "monitor.removed",
+        "monitor.layout_changed",
+        "monitor.focused",
     ];
     let mut limit = shim_text(&[]);
     for index in 0..MAX_EVENT_REGISTRATIONS {
@@ -6979,6 +7079,59 @@ fn state_diff_emits_ordered_bounded_lua_events() {
             .collect::<Vec<_>>(),
         vec!["window.destroy", "config.reloaded"]
     );
+
+    let mut layered = test_snapshot(1, None, Vec::new());
+    layered.layers = vec![state::LayerEntry {
+        key: "1:2".to_string(),
+        namespace: "selection".to_string(),
+        layer: 1,
+        x: 0,
+        y: 0,
+        width: 320,
+        height: 240,
+        mapped: true,
+        onscreen: true,
+        order: 7,
+        pid: 0,
+    }];
+    layered.usable_area = (0, 24, 320, 216);
+    let opened_events = state::diff_state_events(&empty, &layered);
+    assert_eq!(
+        opened_events
+            .iter()
+            .map(|event| event.kind.name())
+            .collect::<Vec<_>>(),
+        vec!["monitor.layout_changed", "config.reloaded", "layer.opened"]
+    );
+    assert_eq!(
+        opened_events[2].payload(),
+        "ns=73656c656374696f6e key=313a32"
+    );
+    let closed_events = state::diff_state_events(&layered, &empty);
+    assert_eq!(
+        closed_events
+            .iter()
+            .map(|event| event.kind.name())
+            .collect::<Vec<_>>(),
+        vec!["monitor.layout_changed", "config.reloaded", "layer.closed"]
+    );
+    assert_eq!(
+        closed_events[2].payload(),
+        "ns=73656c656374696f6e key=313a32"
+    );
+    let mut renamed = layered.clone();
+    renamed.output_name = "HEADLESS-2".to_string();
+    let renamed_events = state::diff_state_events(&layered, &renamed);
+    assert_eq!(
+        renamed_events
+            .iter()
+            .map(|event| event.kind.name())
+            .collect::<Vec<_>>(),
+        vec!["monitor.removed", "monitor.added", "config.reloaded"]
+    );
+    assert!(renamed_events[0]
+        .payload()
+        .starts_with("name=484541444c455353"));
 }
 
 #[test]
@@ -7199,6 +7352,264 @@ fn eval_invoke_on_and_dwindle_rule_lines_parse_closed_set_and_bounds() {
             "{bad:?}"
         );
     }
+}
+
+#[cfg(feature = "lab-hooks")]
+fn shell_quote_path(path: &Path) -> String {
+    format!("'{}'", path.to_string_lossy().replace('\'', "'\\''"))
+}
+
+#[cfg(feature = "lab-hooks")]
+#[test]
+fn external_adapter_env_startup_hook_reload_and_alias_apply() {
+    let mut sess = SessionProc::launch_wm(1000, 3000, None);
+    sess.wait_epoch_running(1, T);
+    let base = sess
+        .runtime_dir
+        .join(format!("d215-env-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    fs::create_dir_all(&base).expect("create D215 env dir");
+    let start = base.join("start.txt");
+    let alias = base.join("alias.txt");
+    let reload = base.join("reload.txt");
+    let config = format!(
+        "hl.env(\"PIKES_D215_ENV\", \"d215-secret-value\")\n\
+         hl.bind(\"SUPER + RETURN\", hl.dsp.exec_cmd(\"printf '%s' \\\"$PIKES_D215_ENV\\\" > {alias}\"))\n\
+         hl.on(\"hyprland.start\", function()\n\
+           hl.exec_cmd(\"printf 'start-%s\\\\n' \\\"$PIKES_D215_ENV\\\" >> {start}\")\n\
+         end)\n\
+         hl.on(\"config.reloaded\", function()\n\
+           hl.dispatch(hl.dsp.exec_cmd(\"printf '%s' \\\"$PIKES_D215_ENV\\\" > {reload}\"))\n\
+         end)\n",
+        alias = shell_quote_path(&alias),
+        start = shell_quote_path(&start),
+        reload = shell_quote_path(&reload)
+    );
+    let mut adapter = EvalAdapter::spawn(&sess, "d215env", &config);
+    adapter.wait_log_contains("envs=1 env_rejected=0", "loaded applied env count");
+    wait_file_contains(
+        &start,
+        "start-d215-secret-value",
+        "startup hook env applied",
+    );
+    let (press, _) = shortcut(&sess, MOD_SUPER, 28);
+    assert!(
+        press.contains("consumed"),
+        "configured alias chord: {press}"
+    );
+    wait_file_contains(&alias, "d215-secret-value", "alias env applied");
+    assert!(!adapter.log_text().contains("d215-secret-value"));
+    assert!(!adapter.log_text().contains("d215-second-value"));
+
+    let config2 = config.replace("d215-secret-value", "d215-second-value");
+    adapter.reload("d215env2", &config2);
+    wait_file_contains(&reload, "d215-second-value", "reloaded env applied");
+    thread::sleep(Duration::from_millis(150));
+    let start_text = fs::read_to_string(&start).expect("read start proof");
+    assert_eq!(
+        start_text.matches("start-").count(),
+        1,
+        "hyprland.start must not fire again on reload: {start_text:?}"
+    );
+
+    let config_path = adapter.base.join("home/.config/lua-eval-contract.lua");
+    let errors = adapter.log_count("event reload_error");
+    fs::write(
+        &config_path,
+        "hl.env(\"PIKES_D215_ENV\", \"rejected-value\")\nerror('boom')\n",
+    )
+    .expect("write rejected env config");
+    adapter.send_stdin("reload");
+    adapter.wait_log_count("event reload_error", errors + 1, "rejected reload");
+    fs::remove_file(&alias).expect("remove alias proof");
+    let (press, _) = shortcut(&sess, MOD_SUPER, 28);
+    assert!(
+        press.contains("consumed"),
+        "alias chord after reject: {press}"
+    );
+    wait_file_contains(&alias, "d215-second-value", "last-known-good env retained");
+    assert!(!adapter.log_text().contains("rejected-value"));
+    sess.quit();
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[cfg(feature = "lab-hooks")]
+#[test]
+fn external_adapter_runtime_exec_rejects_invalid_and_locked_without_spawning() {
+    let mut sess = SessionProc::launch_wm(1000, 3000, None);
+    sess.wait_epoch_running(1, T);
+    let invalid_config = r#"
+hl.on("hyprland.start", function()
+  hl.exec_cmd(string.rep("x", 1025))
+  hl.exec_cmd("bad\ncmd")
+  hl.exec_cmd("echo hi", { workspace = "2" })
+  hl.dispatch(hl.dsp.exec_cmd(string.rep("y", 1025)))
+end)
+"#;
+    let adapter = EvalAdapter::spawn(&sess, "d215invalid", invalid_config);
+    adapter.wait_log_contains(
+        "event callback_actions id=1 accepted=0 rejected=4 uncertain=0 status=ok",
+        "bounded invalid exec rejections",
+    );
+    assert_eq!(adapter.log_count("event exec_cmd result=spawned"), 0);
+    assert!(adapter
+        .log_text()
+        .contains("event action_rejected reason=exec_cmd_invalid"));
+    assert!(adapter
+        .log_text()
+        .contains("event action_rejected reason=exec_cmd_options"));
+    sess.quit();
+
+    let mut sess = SessionProc::launch_wm(1000, 3000, None);
+    sess.wait_epoch_running(1, T);
+    let locked_path = sess.runtime_dir.join("d215-locked-proof.txt");
+    let locked_config = format!(
+        "hl.timer(function() hl.exec_cmd(\"printf x > {}\") end, {{ timeout = 1200, type = \"oneshot\" }})\n",
+        shell_quote_path(&locked_path)
+    );
+    let adapter = EvalAdapter::spawn(&sess, "d215locked", &locked_config);
+    let mut lock = LockFixtureClient::connect(&sess.lock_socket_path, true).expect("d215 lock");
+    lock.lock_and_commit([0x12, 0x34, 0x56, 0xFF], 320, 240, T)
+        .expect("lock commit");
+    lock.wait_locked(T).expect("locked event");
+    adapter.wait_log_contains(
+        "event exec_cmd result=rejected reason=locked",
+        "locked runtime exec refused",
+    );
+    assert!(!locked_path.exists(), "locked exec must not run");
+    lock.unlock_and_destroy().expect("unlock");
+    sess.quit();
+}
+
+#[cfg(feature = "lab-hooks")]
+#[test]
+fn external_adapter_runtime_exec_enforces_child_limit_and_kills_on_exit() {
+    let mut sess = SessionProc::launch_wm(1000, 3000, None);
+    sess.wait_epoch_running(1, T);
+    let pids_dir = sess.runtime_dir.join("d215-child-pids");
+    let _ = fs::remove_dir_all(&pids_dir);
+    fs::create_dir_all(&pids_dir).expect("create child pid dir");
+    let dir = pids_dir.to_string_lossy().replace('\'', "'\\''");
+    let config = format!(
+        "hl.on(\"config.reloaded\", function()\n\
+           for i = 1, 17 do\n\
+             hl.exec_cmd(\"echo $$ > '{dir}/child-\" .. i .. \"'; exec sleep 30\")\n\
+           end\n\
+         end)\n"
+    );
+    let mut adapter = EvalAdapter::spawn(&sess, "d215limit", "-- no events yet\n");
+    adapter.reload("d215limit2", &config);
+    adapter.wait_log_contains("event exec_cmd result=full", "child limit reached");
+    adapter.wait_log_count(
+        "event exec_cmd result=spawned",
+        16,
+        "sixteen children spawned",
+    );
+    let mut pids = Vec::new();
+    for index in 1..=16 {
+        let path = pids_dir.join(format!("child-{index}"));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let pid = loop {
+            if let Ok(text) = fs::read_to_string(&path) {
+                if let Ok(pid) = text.trim().parse::<u32>() {
+                    break pid;
+                }
+            }
+            assert!(Instant::now() < deadline, "child pid {index} not written");
+            thread::sleep(Duration::from_millis(5));
+        };
+        pids.push(pid);
+    }
+    assert!(
+        !pids_dir.join("child-17").exists(),
+        "17th child must not spawn"
+    );
+    adapter.send_stdin("quit");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        match adapter.child.try_wait() {
+            Ok(Some(status)) => {
+                assert!(status.success(), "adapter graceful exit failed: {status:?}");
+                break;
+            }
+            Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(5)),
+            _ => {
+                let _ = adapter.child.kill();
+                let _ = adapter.child.wait();
+                panic!("adapter did not exit on quit");
+            }
+        }
+    }
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while pids
+        .iter()
+        .any(|pid| Path::new(&format!("/proc/{pid}")).exists())
+    {
+        assert!(
+            Instant::now() < deadline,
+            "child processes leaked after exit"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+    sess.quit();
+    let _ = fs::remove_dir_all(&pids_dir);
+}
+
+#[cfg(feature = "lab-hooks")]
+#[test]
+fn external_adapter_monitor_and_layer_events_are_truthful() {
+    let mut sess = SessionProc::launch_wm(1000, 3000, None);
+    sess.wait_epoch_running(1, T);
+    let base = sess
+        .runtime_dir
+        .join(format!("d215-events-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    fs::create_dir_all(&base).expect("create D215 event dir");
+    let mon = base.join("mon.txt");
+    let opened = base.join("opened.txt");
+    let closed = base.join("closed.txt");
+    let layout = base.join("layout.txt");
+    let config = format!(
+        "hl.on(\"monitor.added\", function(mon)\n\
+           assert(mon and mon.name == \"HEADLESS-1\" and mon.width == 320 and mon.height == 240)\n\
+           hl.exec_cmd(\"printf mon > {mon}\")\n\
+         end)\n\
+         hl.on(\"layer.opened\", function(layer)\n\
+           assert(layer and layer.namespace == \"selection\" and layer.key ~= \"\")\n\
+           hl.exec_cmd(\"printf open > {opened}\")\n\
+         end)\n\
+         hl.on(\"layer.closed\", function(layer)\n\
+           assert(layer and layer.namespace == \"selection\")\n\
+           hl.exec_cmd(\"printf close > {closed}\")\n\
+         end)\n\
+         hl.on(\"monitor.layout_changed\", function(arg)\n\
+           assert(arg == nil)\n\
+           hl.exec_cmd(\"printf layout >> {layout}\")\n\
+         end)\n",
+        mon = shell_quote_path(&mon),
+        opened = shell_quote_path(&opened),
+        closed = shell_quote_path(&closed),
+        layout = shell_quote_path(&layout)
+    );
+    let adapter = EvalAdapter::spawn(&sess, "d215events", &config);
+    wait_file_contains(&mon, "mon", "initial monitor.added callback");
+    let mut layer =
+        LayerFixtureClient::connect(&sess.socket_path, FixtureLayer::Overlay, "selection", false)
+            .expect("connect selection layer");
+    layer.set_anchor(1 | 4 | 8);
+    layer.set_size(0, 40);
+    layer.set_exclusive_zone(40);
+    let _ = layer.handshake(T).expect("selection layer handshake");
+    layer
+        .commit_solid([0x33, 0x44, 0x55, 0xFF], 320, 40, T)
+        .expect("selection layer commit");
+    wait_file_contains(&opened, "open", "layer.opened callback");
+    wait_file_contains(&layout, "layout", "monitor.layout_changed callback");
+    drop(layer);
+    wait_file_contains(&closed, "close", "layer.closed callback");
+    assert_eq!(adapter.log_count("event callback_error"), 0);
+    sess.quit();
+    let _ = fs::remove_dir_all(&base);
 }
 
 #[cfg(feature = "lab-hooks")]
@@ -7551,7 +7962,7 @@ end)
         "action focus_workspace 3",
         "action focus_window address:0x1",
         "runtime_config_ignored",
-        "runtime_ignored kind=exec_cmd",
+        "action exec_cmd 746f756368202f746d702f70696b65732d7368696d2d6e65766572",
         "runtime_ignored kind=workspace_rule",
         "workspace_rule_dwindle 1",
         "runtime_ignored kind=animation",
@@ -7574,6 +7985,87 @@ end)
             < index("action focus_workspace 3")
     );
     assert!(!stdout.contains("done 1 error"));
+}
+
+#[cfg(feature = "lab-hooks")]
+#[test]
+fn shim_startup_layer_monitor_env_and_runtime_exec_actions_are_truthful() {
+    let config = r#"
+hl.env("PIKES_D215_ENV", "value")
+hl.env("bad-name", "x")
+hl.env("CTRL_VALUE", "bad\nvalue")
+hl.env("NIL_VALUE")
+hl.env("NUMBER_VALUE", 5)
+hl.on("hyprland.start", function(a, b)
+  assert(a == nil and b == nil)
+  hl.env("RUNTIME_VAR", "on")
+  hl.exec_cmd("echo hi")
+end)
+hl.on("layer.opened", function(layer)
+  assert(layer and layer.namespace == "selection" and layer.key == "1:2")
+end)
+hl.on("layer.closed", function(layer)
+  assert(layer and layer.namespace == "selection" and layer.key == "1:2")
+end)
+hl.on("monitor.added", function(mon)
+  assert(mon and mon.name == "HEADLESS-1" and mon.width == 320 and mon.height == 240)
+  assert(mon.scale == 1 and mon.x == 0 and mon.y == 0 and mon.refresh_rate == 60)
+  assert(mon.active_workspace and mon.active_workspace.id == 2)
+  assert(mon.reserved and mon.reserved.top == 0 and mon.reserved.right == 0)
+end)
+hl.on("monitor.layout_changed", function(arg)
+  assert(arg == nil)
+end)
+hl.on("monitor.focused", function(mon)
+  assert(mon and mon.name == "HEADLESS-1")
+end)
+hl.on("monitor.removed", function(mon)
+  assert(mon and mon.name == "HEADLESS-1")
+end)
+hl.on("workspace.move_to_monitor", function(ws, mon)
+  assert(ws and ws.id == 2 and mon and mon.name == "HEADLESS-1")
+end)
+hl.on("window.open", function(w)
+  assert(w and w.id == 1)
+  hl.exec_cmd("bad\ncmd")
+  hl.exec_cmd("echo hi", { workspace = "special:qconsole" })
+  hl.dispatch(hl.dsp.exec_cmd("echo dispatch"))
+  hl.exec_cmd("\1")
+  hl.on("layer.opened", function() end)
+end)
+"#;
+    let hex_layer = format!("ns={} key={}", shim_hex("selection"), shim_hex("1:2"));
+    let input = format!(
+        "{}call hyprland.start 1\ncall layer.opened 2 {hex_layer}\ncall layer.closed 3 {hex_layer}\ncall monitor.added 4 mon=1\ncall monitor.layout_changed 5 -\ncall monitor.focused 6 mon=1\ncall monitor.removed 7 name={}\ncall workspace.move_to_monitor 8 ws=2 mon=1\ncall window.open 9 win=1\nquit\n",
+        shim_state_line(0, 0),
+        shim_hex("HEADLESS-1")
+    );
+    let stdout = run_shim(config, &input);
+    let lines: Vec<&str> = stdout.lines().collect();
+    for expected in [
+        "env\tRUNTIME_VAR\t6f6e",
+        "action exec_cmd 6563686f206869",
+        "action exec_cmd 6563686f206469737061746368",
+        "action_rejected reason=exec_cmd_invalid",
+        "action_rejected reason=exec_cmd_options",
+        "on layer.opened 10",
+        "done 1 ok",
+        "done 2 ok",
+        "done 3 ok",
+        "done 4 ok",
+        "done 5 ok",
+        "done 6 ok",
+        "done 7 ok",
+        "done 8 ok",
+        "done 9 ok",
+    ] {
+        assert!(
+            lines.contains(&expected),
+            "missing {expected:?} in {stdout:?}"
+        );
+    }
+    assert!(!stdout.contains("done 1 error"));
+    assert!(!stdout.contains("done 9 error"));
 }
 
 #[cfg(feature = "lab-hooks")]

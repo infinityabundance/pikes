@@ -45,6 +45,10 @@ pub const MAX_POLICY_TITLE_BYTES: usize = 128;
 pub const MAX_POLICY_WORKSPACE: u32 = 32;
 pub const MAX_TIMERS: usize = 32;
 pub const MAX_TIMER_MS: u32 = 60_000;
+pub const MAX_ENV_ENTRIES: usize = 64;
+pub const MAX_ENV_NAME_BYTES: usize = 64;
+pub const MAX_ENV_VALUE_BYTES: usize = 512;
+pub const MAX_ENV_TOTAL_BYTES: usize = 4096;
 pub const MAX_ACTION_TOKEN: u32 = 0x7fff_ffff;
 
 pub const MOD_SHIFT: u32 = 1 << 0;
@@ -329,7 +333,15 @@ const EVENT_NAMES: &[&str] = &[
     "window.fullscreen",
     "workspace.special_active",
     "workspace.created",
+    "workspace.move_to_monitor",
     "config.reloaded",
+    "hyprland.start",
+    "layer.opened",
+    "layer.closed",
+    "monitor.added",
+    "monitor.removed",
+    "monitor.layout_changed",
+    "monitor.focused",
 ];
 
 pub fn event_allowed(event: &str) -> bool {
@@ -345,6 +357,8 @@ pub struct ShimReport {
     pub window_rules: Vec<WindowRule>,
     pub timers: Vec<ShimTimer>,
     pub events: Vec<ShimEvent>,
+    /// Installed `hl.env(name, value)` pairs (validated, last value wins).
+    pub envs: BTreeMap<String, String>,
     /// Closed `o.universal_paste` callback id when pinned config exposes it.
     pub universal_paste: Option<u32>,
     pub bind_calls: usize,
@@ -496,6 +510,9 @@ pub enum RuntimeAction {
     },
     FocusWorkspace {
         workspace: u32,
+    },
+    ExecCmd {
+        command: String,
     },
 }
 
@@ -818,6 +835,7 @@ pub fn parse_shim_output(text: &str) -> Result<ShimReport, String> {
     let mut window_rules = Vec::new();
     let mut timers = Vec::new();
     let mut events = Vec::new();
+    let mut envs: BTreeMap<String, String> = BTreeMap::new();
     let mut universal_paste = None;
     let mut bind_calls = 0usize;
     let mut records = 0usize;
@@ -877,6 +895,35 @@ pub fn parse_shim_output(text: &str) -> Result<ShimReport, String> {
                     return Err("duplicate shim event registration".to_string());
                 }
                 events.push(ShimEvent { event, callback_id });
+            }
+            "env" => {
+                if fields.len() != 3 {
+                    return Err("malformed shim env record".to_string());
+                }
+                let name = unescape(fields[1], MAX_ENV_NAME_BYTES)?;
+                if !valid_env_name(&name) {
+                    return Err("invalid shim env name".to_string());
+                }
+                let value = if fields[2].is_empty() {
+                    String::new()
+                } else {
+                    decode_hex_field(fields[2], MAX_ENV_VALUE_BYTES, true)?
+                };
+                if !valid_env_value(&value) {
+                    return Err("invalid shim env value".to_string());
+                }
+                if !envs.contains_key(&name) && envs.len() >= MAX_ENV_ENTRIES {
+                    return Err("too many shim env entries".to_string());
+                }
+                let total: usize = envs
+                    .iter()
+                    .map(|(key, value)| key.len() + value.len())
+                    .sum();
+                let previous = envs.get(&name).map_or(0, String::len);
+                if total - previous + name.len() + value.len() > MAX_ENV_TOTAL_BYTES {
+                    return Err("shim env budget exceeded".to_string());
+                }
+                envs.insert(name, value);
             }
             "symbol" => {
                 if fields.len() != 3 {
@@ -967,6 +1014,7 @@ pub fn parse_shim_output(text: &str) -> Result<ShimReport, String> {
         window_rules,
         timers,
         events,
+        envs,
         universal_paste,
         bind_calls,
         records,
@@ -1346,6 +1394,24 @@ pub struct PolicyRequest {
     /// Actual logical window dimensions when known; `None` is explicit unknown
     /// (legacy requests without the field are also unknown, never invented).
     pub window: Option<(u32, u32)>,
+}
+
+/// Closed env variable name/value envelope reported by `hl.env`.
+pub fn valid_env_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= MAX_ENV_NAME_BYTES
+        && name
+            .as_bytes()
+            .first()
+            .is_some_and(|b| *b == b'_' || b.is_ascii_alphabetic())
+        && name.bytes().all(|b| b == b'_' || b.is_ascii_alphanumeric())
+}
+
+pub fn valid_env_value(value: &str) -> bool {
+    value.len() <= MAX_ENV_VALUE_BYTES
+        && value
+            .bytes()
+            .all(|b| (!b.is_ascii_control() && b != 0x7f) && b != b'\n' && b != b'\r')
 }
 
 pub fn valid_rule_tag(tag: &str) -> bool {
@@ -1963,6 +2029,15 @@ fn parse_action_workspace(raw: &str) -> Result<String, String> {
 /// `action key_state <token> <mods-mask> <keycode> <down|up>` or a closed
 /// `action window <op> ...` / `action focus_*` window operation.
 pub fn parse_runtime_action(line: &str) -> Result<RuntimeAction, String> {
+    if let Some(hex) = line.strip_prefix("action exec_cmd ") {
+        if line.len() > 16 + MAX_COMMAND_BYTES * 2 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err("malformed runtime action".to_string());
+        }
+        let command = decode_hex_field(hex, MAX_COMMAND_BYTES, false)
+            .map_err(|_| "invalid action command".to_string())?;
+        let command = validate_command(&command)?;
+        return Ok(RuntimeAction::ExecCmd { command });
+    }
     if line.len() > MAX_RUNTIME_ACTION_BYTES || line.chars().any(char::is_control) {
         return Err("malformed runtime action".to_string());
     }
@@ -2147,6 +2222,28 @@ pub fn parse_runtime_action(line: &str) -> Result<RuntimeAction, String> {
         }
         _ => Err("unsupported runtime action".to_string()),
     }
+}
+
+/// Parse one bounded runtime env update line: `env\t<name>\t<hex-value>`.
+pub fn parse_runtime_env(line: &str) -> Result<(String, String), String> {
+    if line.len() > 2 + MAX_ENV_NAME_BYTES + 1 + MAX_ENV_VALUE_BYTES * 2
+        || line.chars().any(|ch| ch.is_control() && ch != '\t')
+    {
+        return Err("malformed runtime env".to_string());
+    }
+    let fields: Vec<&str> = line.split('\t').collect();
+    if fields.len() != 3 || fields[0] != "env" || !valid_env_name(fields[1]) {
+        return Err("malformed runtime env".to_string());
+    }
+    let value = if fields[2].is_empty() {
+        String::new()
+    } else {
+        decode_hex_field(fields[2], MAX_ENV_VALUE_BYTES, true)?
+    };
+    if !valid_env_value(&value) {
+        return Err("invalid runtime env value".to_string());
+    }
+    Ok((fields[1].to_string(), value))
 }
 
 /// Parse one bounded runtime timer registration line:

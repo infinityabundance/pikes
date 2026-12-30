@@ -45,7 +45,7 @@ const GTK_APP_SRC: &str = include_str!("fixtures/gtk_app.c");
 const GTK_MULTILINE_SRC: &str = include_str!("fixtures/gtk_multiline.c");
 const QT_APP_SRC: &str = include_str!("fixtures/qt_app.cpp");
 const TERMINAL_KEYS_SRC: &str = include_str!("fixtures/terminal_keys.c");
-const OMARCHY_PATH: &str = "/usr/share/omarchy";
+
 const PINNED_CONFIG: &str = "/usr/share/omarchy/config/hypr";
 const PINNED_TERM_LIST: &str =
     "/usr/share/omarchy/default/xdg-terminal-exec/hyprland-xdg-terminals.list";
@@ -1195,6 +1195,8 @@ struct AdapterFixture {
     config: PathBuf,
     proof: PathBuf,
     bin_dir: PathBuf,
+    omarchy_path: PathBuf,
+    stub_log: PathBuf,
 }
 
 fn setup_adapter_fixture(sess: &SessionProc) -> AdapterFixture {
@@ -1229,12 +1231,37 @@ fn setup_adapter_fixture(sess: &SessionProc) -> AdapterFixture {
          exec \"$@\"\n",
     );
     let proof = base.join("proof.txt");
+    let stubs = common::setup_omarchy_stubs(&base);
     AdapterFixture {
         home,
         config: config_dir.join("hyprland.lua"),
         proof,
         bin_dir,
+        omarchy_path: stubs.root,
+        stub_log: stubs.record,
     }
+}
+
+fn assert_startup_stubs(fx: &AdapterFixture) {
+    wait_until(
+        || {
+            fs::read_to_string(&fx.stub_log)
+                .map(|text| {
+                    text.contains("CMD:omarchy-hook post-boot")
+                        && text
+                            .contains("CMD:systemctl --user start omarchy-browser-prewarm.service")
+                        && text.contains("CMD:omarchy-launch-shell")
+                })
+                .unwrap_or(false)
+        },
+        T,
+        "pinned autostart stub commands",
+    )
+    .expect("pinned autostart stub commands");
+    let log = fs::read_to_string(&fx.stub_log).unwrap_or_default();
+    assert!(log.contains("CMD:omarchy-launch-shell"));
+    assert!(log.contains("CMD:omarchy-provision-first-run"));
+    assert_eq!(log.matches("CMD:omarchy-launch-shell").count(), 1);
 }
 
 struct AdapterProc {
@@ -1258,8 +1285,9 @@ impl AdapterProc {
             .unwrap_or("wayland-0")
             .to_string();
         let path = format!(
-            "{}:{OMARCHY_PATH}/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
-            fx.bin_dir.display()
+            "{}:{}/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+            fx.bin_dir.display(),
+            fx.omarchy_path.display()
         );
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_pikes-compat-lua"));
         cmd.arg("--runtime-dir")
@@ -1269,7 +1297,7 @@ impl AdapterProc {
             .arg("--home")
             .arg(&fx.home)
             .arg("--omarchy-path")
-            .arg(OMARCHY_PATH)
+            .arg(&fx.omarchy_path)
             .arg("--log")
             .arg(log)
             .arg("--lua-timeout-ms")
@@ -1289,7 +1317,7 @@ impl AdapterProc {
             .env("XDG_RUNTIME_DIR", &sess.runtime_dir)
             .env("WAYLAND_DISPLAY", display)
             .env("XDG_CURRENT_DESKTOP", "Hyprland")
-            .env("OMARCHY_PATH", OMARCHY_PATH)
+            .env("OMARCHY_PATH", &fx.omarchy_path)
             .env("SHELL", "/bin/sh")
             .env("LANG", "C.UTF-8")
             .env("LC_ALL", "C.UTF-8")
@@ -2552,6 +2580,7 @@ fn everyday_real_application_usability_court_summary() {
         "event install_ok reload=0 gen=1 records=230 native=84 aliases=95 skipped=22 duplicate_shadows=0 globals=51",
         "pinned Omarchy install summary",
     );
+    assert_startup_stubs(&fx);
     assert_eq!(initial["adapter_installs_ok"], "1");
     assert_eq!(initial["adapter_installs_rejected"], "0");
     lines.push(

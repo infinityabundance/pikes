@@ -16822,3 +16822,104 @@ integration or model is implemented.
   deviate from deterministic rounding/bounds or legacy lines stop parsing;
   open rules apply after dwindle disable or fail first-frame geometry/tag/
   cascade; or budgets are gamed by moving/excluding code.
+
+## D215 — startup hooks, bounded monitor/layer events, applied `hl.env` and runtime `exec_cmd`
+
+- **Decision.** Deliver the reviewer P1 startup/session-hook and event slice
+  entirely in the external Lua adapter (authority remains free of Lua and
+  arbitrary commands): extend the closed event allowlist and shim argument
+  construction for `hyprland.start`, `layer.opened`/`layer.closed`,
+  `monitor.added`/`monitor.removed`/`monitor.layout_changed`/`monitor.focused`
+  and `workspace.move_to_monitor`; extend the pure snapshot diff for bounded
+  layer opened/closed and monitor layout/removed/added events; enqueue one
+  initial `monitor.added` followed by `hyprland.start` after the first
+  successful install and snapshot availability (never on reload); report
+  bounded `hl.env` entries at load and runtime and apply them to every
+  adapter-spawned child via `Command::envs` with atomic reload swap and
+  last-known-good retention; and execute bounded runtime `hl.exec_cmd` /
+  `hl.dispatch(hl.dsp.exec_cmd(...))` commands through one shell-child path
+  with lock/child-limit/process-group/env/bounded-log handling. Load-time
+  `hl.exec_cmd` stays recorded-only; non-empty options (qconsole workspace
+  placement) are explicitly rejected/counted rather than approximated.
+- **Model and why.** Pinned `autostart.lua`, `monitor-workspaces.lua`,
+  `monitor-settings.lua`, `wide-gamut.lua`, `qconsole.lua`, `bindings/utilities.lua`
+  and `helpers.lua` consume exactly these events/env/exec calls. The adapter
+  is the correct boundary because it already owns external config evaluation,
+  the persistent Lua runtime, aliases and child processes; the authority
+  continues to own accepted connections, scene state, lock and worker epochs.
+  Truthful shapes avoid inventing fields: layer objects carry the authority
+  layer namespace/key, monitor objects come from the live snapshot, absent
+  single-output focus/move transitions are never synthesized, and
+  `monitor.removed` is emitted only for a real output-name change. Env
+  reporting is bounded (64 entries/4,096 total/64-byte names/512-byte
+  printable values, no controls), invalid entries are counted without
+  failing install, and values are never logged. Child lifecycle uses the
+  existing bounded `MAX_CHILDREN=16`, process groups, reaping and kill-on-
+  exit/`Drop` so autostart `sleep 2 &&` and background commands cannot
+  accumulate or linger. For real pinned-config court fixtures, a private
+  Omarchy root mirror with stock symlinks and recording stubs only for the
+  pinned autostart command names isolates side effects without modifying
+  stock Omarchy files; `sleep` intercepts only the exact `sleep 2` autostart
+  argument so the trusted `io.popen` timeout test still exercises a real
+  hung process. Real command execution is proven separately by custom config
+  tests. A reconnecting adapter is a fresh config load and therefore fires
+  startup once, documented; adapter env/bindings exist only while connected.
+- **Scope.** Production: `src/compat_adapter/protocol.rs`, `state.rs`,
+  `hl_shim.lua`, `src/bin/pikes-compat-lua.rs` only; no authority, renderer,
+  worker or presentation change, no new crate/dependency/package, no image
+  build/network, no diagnose schema change (`field_count=76`), no Lua split
+  or minification. Tests: `tests/compat_lua_adapter.rs` (protocol env/exec
+  parsing/bounds, shim event args/startup/env/exec runtime actions, adapted
+  callback expectation, custom-config env+alias+startup+reload/rejected
+  retention, runtime exec invalid/lock refusal, child-limit/kill-on-exit,
+  real initial monitor and layer events), `tests/common/mod.rs` shared
+  Omarchy stub mirror, `tests/lua_adapter_court.rs` new pinned startup-hook/
+  env/autostart contract and updated D200 event summary, and real-config
+  court fixtures in `tests/working_day_court.rs`, `tests/omarchy_court.rs`,
+  `tests/usability_court.rs`.
+- **Evidence.** Fresh bounded lab sequential (`memory.max=17179869184`,
+  swap 0, oom_kill 0): `doctor-1798633687` PASS;
+  `fmt-fix-1798633688` / `fmt-1798633691` / `clippy-1798633695` PASS;
+  `test-1798633697` **706/0/56** (peak 879,562,752 B, 64 s);
+  `lua-adapter-court-1798633763` **7/0** (`d215-startup`: envs=19,
+  env_rejected=0, 9 autostart commands, 14 stub invocations, order verified,
+  reload_replay=no); `working-day-court-1798633781`/`-1798633811`
+  **34/12/6/0 across 52** (peaks 403,296,256/351,010,816 B; startup stubs
+  asserted once in both real-config paths); `usability-court-1798633840`
+  PASS; `omarchy-court-1798633851` 9/0; `lock-court-1798633940` 4/0;
+  `budget-1798633944` PASS; `footprint-1798633949` `budget_verdict=yes`.
+- **Budget disposition.** Consolidation first: reuse the existing bounded
+  child spawn/reap path, single closed env record/validation path, single
+  action encoding and existing event queue/action accounting; no Lua file
+  split or code movement. Measured: authority 47,621/48,500 SLOC unchanged in
+  49 files (`session/mod.rs` raw 6,911/6,920); adapter Rust
+  **11,827/12,200** (`pikes-compat-lua.rs` 3,070, `protocol.rs` 2,835,
+  `hypr_ipc.rs` 1,459, `pikes-compat-hypr.rs` 1,440, `state.rs` 1,144,
+  `hyprctl.rs` 580, `policy.rs` 424, `rule_match.rs` 393, `rule_expr.rs`
+  366, `ctl.rs` 116), Lua shim **2,129/2,200** lines in the single file,
+  renderer 2,032/2,075, nested 1,268/1,300, client presentation 3,166/3,300,
+  deployment **65,914/67,500** SLOC. Binary/RSS: authority unstripped
+  37,712,792/38,100,000 B and stripped 4,446,904/4,470,000 B unchanged;
+  deployment stripped **6,254,224/6,390,000 B**; Lua adapter unstripped
+  **6,533,376/6,680,000 B** and stripped **1,158,296/1,185,000 B**; Hyprland
+  adapter 2,627,304/2,650,000 B and 649,024/660,000 B; ready RSS 5,000 KiB /
+  baseline 4,852 KiB (ceiling 6,144); idle CPU 0 ns/0 ctx; deps 64/70/125;
+  `prod_diagnose_bytes=1815`; `field_count=76`. Deliberate measured revisions:
+  `ADAPTER_RUST_SLOC_BUDGET` 11,800 -> 12,200, `ADAPTER_LUA_SHIM_LINES_BUDGET`
+  2,100 -> 2,200, `DEPLOYMENT_SLOC_BUDGET` 66,000 -> 67,500,
+  `ADAPTER_BINARY_UNSTRIPPED_BYTES_BUDGET` 6,080,000 -> 6,680,000,
+  `ADAPTER_BINARY_STRIPPED_BYTES_BUDGET` 1,100,000 -> 1,185,000 and
+  `DEPLOYMENT_STRIPPED_BYTES_BUDGET` 6,210,000 -> 6,390,000 (~2.2-3.3%
+  measured headroom). All authority/Hyprland/renderer/nested/client/RSS/
+  dependency ceilings remain unchanged and passing; no code moved/excluded,
+  no Lua split/minification, no new crate/dependency/package/image and no
+  diagnose schema field.
+- **Reverse if:** `hyprland.start` fires more than once on an initial install
+  or replays on reload; initial `monitor.added` order/duplication is wrong;
+  layer/monitor event arguments or diffs are fabricated or drop bounded
+  accounting/lock suppression; `hl.env` values are logged, mutate adapter/
+  authority/worker env, corrupt installs/reloads or are not applied to alias/
+  runtime exec children; runtime `exec_cmd` spawns at config load, bypasses
+  lock/child/command bounds, leaks a child process after graceful exit, logs
+  command contents, or fake-accepts a rejected action; or budgets are gamed
+  by moving/excluding code.

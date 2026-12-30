@@ -7304,6 +7304,8 @@ struct LuaFixture {
     config: PathBuf,
     shell: PathBuf,
     bin_dir: PathBuf,
+    omarchy_path: PathBuf,
+    stub_log: PathBuf,
     config_files: usize,
     config_bytes: usize,
     config_hash: u64,
@@ -7373,15 +7375,53 @@ fn setup_lua_fixture(sess: &SessionProc) -> LuaFixture {
             proof = sh_quote(&proof)
         ),
     );
+    let stubs = common::setup_omarchy_stubs(&base);
     LuaFixture {
         home,
         config: config_dir.join("hyprland.lua"),
         shell,
         bin_dir,
+        omarchy_path: stubs.root,
+        stub_log: stubs.record,
         config_files: files,
         config_bytes: bytes,
         config_hash: hash,
     }
+}
+
+fn assert_startup_stubs(fx: &LuaFixture) {
+    wait_until(
+        || {
+            fs::read_to_string(&fx.stub_log)
+                .map(|text| {
+                    text.contains("CMD:omarchy-hook post-boot")
+                        && text
+                            .contains("CMD:systemctl --user start omarchy-browser-prewarm.service")
+                        && text.contains("CMD:omarchy-launch-shell")
+                })
+                .unwrap_or(false)
+        },
+        T,
+        "pinned autostart stub commands",
+    )
+    .expect("pinned autostart stub commands");
+    let log = fs::read_to_string(&fx.stub_log).unwrap_or_default();
+    for needle in [
+        "CMD:omarchy-launch-shell",
+        "CMD:omarchy-provision-first-run",
+        "CMD:omarchy-powerprofiles-init",
+        "CMD:omarchy-hyprland-software-rendering",
+        "CMD:omarchy-hyprland-monitor-watch",
+        "CMD:omarchy-drive-automount",
+        "CMD:omarchy-hook post-boot",
+    ] {
+        assert!(log.contains(needle), "missing startup stub {needle}: {log}");
+    }
+    assert_eq!(
+        log.matches("CMD:omarchy-launch-shell").count(),
+        1,
+        "autostart must launch the shell stub once"
+    );
 }
 
 fn apply_lua_adapter_env(cmd: &mut Command, sess: &SessionProc, fx: &LuaFixture) {
@@ -7392,8 +7432,9 @@ fn apply_lua_adapter_env(cmd: &mut Command, sess: &SessionProc, fx: &LuaFixture)
         .unwrap_or("wayland-0")
         .to_string();
     let path = format!(
-        "{}:{REAL_OMARCHY_PATH}/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
-        fx.bin_dir.display()
+        "{}:{}/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+        fx.bin_dir.display(),
+        fx.omarchy_path.display()
     );
     cmd.env_clear()
         .env("PATH", path)
@@ -7405,7 +7446,7 @@ fn apply_lua_adapter_env(cmd: &mut Command, sess: &SessionProc, fx: &LuaFixture)
         .env("XDG_RUNTIME_DIR", &sess.runtime_dir)
         .env("WAYLAND_DISPLAY", display)
         .env("XDG_CURRENT_DESKTOP", "Hyprland")
-        .env("OMARCHY_PATH", REAL_OMARCHY_PATH)
+        .env("OMARCHY_PATH", &fx.omarchy_path)
         .env("SHELL", &fx.shell)
         .env("LANG", "C.UTF-8")
         .env("LC_ALL", "C.UTF-8")
@@ -7454,7 +7495,7 @@ impl LuaAdapterProc {
             .arg("--home")
             .arg(&fx.home)
             .arg("--omarchy-path")
-            .arg(REAL_OMARCHY_PATH)
+            .arg(&fx.omarchy_path)
             .arg("--log")
             .arg(log)
             .arg("--lua-timeout-ms")
@@ -7747,6 +7788,7 @@ fn unmodified_omarchy_shell_global_shortcut_opens_menu() {
         "initial install_ok with pinned config globals",
     );
     wait_lua_log_contains(&lua_log, "event ready", "Lua adapter ready");
+    assert_startup_stubs(&fx);
     assert_eq!(configured_status["bindings_mode"], "configured");
     assert_eq!(configured_status["bindings_records"], "230");
     assert_eq!(configured_status["bindings_native"], "84");
@@ -8767,6 +8809,7 @@ fn unmodified_omarchy_shell_consumes_special_workspace_events() {
         "pinned special bindings install_ok",
     );
     wait_lua_log_contains(&lua_log, "event ready", "Lua adapter ready");
+    assert_startup_stubs(&fx);
     assert_eq!(initial_status["bindings_mode"], "configured");
 
     let (mut shell, ctx) = spawn_real_omarchy_shell_with_signature(&sess, Some(HYPR_SIGNATURE));
@@ -9218,6 +9261,7 @@ fn unmodified_omarchy_shell_stock_clipboard_plugin_end_to_end() {
         "pinned clipboard shortcut bindings install_ok",
     );
     wait_lua_log_contains(&lua_log, "event ready", "Lua adapter ready");
+    assert_startup_stubs(&fx);
     assert_eq!(initial_status["bindings_mode"], "configured");
 
     let (mut shell, ctx) = spawn_real_omarchy_shell_with_signature(&sess, Some(HYPR_SIGNATURE));

@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use std::fs::{self, DirBuilder, File};
 use std::io::Read;
 use std::os::fd::AsFd;
-use std::os::unix::fs::{DirBuilderExt, FileExt};
+use std::os::unix::fs::{symlink, DirBuilderExt, FileExt, PermissionsExt};
 
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -40,6 +40,82 @@ use wayland_protocols_wlr::layer_shell::v1::client::{zwlr_layer_shell_v1, zwlr_l
 pub mod capture;
 pub mod data_control;
 pub mod surface;
+
+/// Startup commands executed by the pinned Omarchy `default/hypr/autostart.lua`
+/// plus the generic shell helpers used by its deferred lines. The bounded lab
+/// fixtures replace these names in a private Omarchy root mirror with logging
+/// stubs; every other pinned script stays reachable by its real name/absolute
+/// path through symlinks. Stock Omarchy files are never modified.
+pub const OMARCHY_AUTOSTART_STUB_COMMANDS: &[&str] = &[
+    "dbus-update-activation-environment",
+    "omarchy-launch-shell",
+    "omarchy-provision-first-run",
+    "omarchy-provision-next-boot",
+    "systemctl",
+    "omarchy-powerprofiles-init",
+    "omarchy-hyprland-software-rendering",
+    "omarchy-hyprland-monitor-watch",
+    "omarchy-drive-automount",
+    "omarchy-hook",
+    "sleep",
+];
+
+pub struct OmarchyStubs {
+    pub root: PathBuf,
+    pub record: PathBuf,
+}
+
+/// Build a private Omarchy root mirror under `base`: every top-level entry of
+/// `/usr/share/omarchy` is symlinked except `bin`, whose non-stubbed entries
+/// are symlinked individually and whose startup command names are replaced by
+/// recording stubs that exit 0. The record file only receives command name and
+/// argv, never environment contents.
+pub fn setup_omarchy_stubs(base: &Path) -> OmarchyStubs {
+    let source = Path::new("/usr/share/omarchy");
+    let root = base.join("omarchy-stub");
+    let bin = root.join("bin");
+    let record = base.join("autostart-stub-calls.txt");
+    fs::create_dir_all(&bin).expect("create stub omarchy bin");
+    for entry in fs::read_dir(source).expect("read pinned omarchy root") {
+        let entry = entry.expect("pinned omarchy entry");
+        if entry.file_name() == "bin" {
+            continue;
+        }
+        let link = root.join(entry.file_name());
+        if !link.exists() {
+            symlink(entry.path(), &link).expect("symlink pinned omarchy entry");
+        }
+    }
+    if let Ok(entries) = fs::read_dir(source.join("bin")) {
+        for entry in entries {
+            let entry = entry.expect("pinned omarchy bin entry");
+            let name = entry.file_name();
+            let name = name.to_string_lossy().to_string();
+            if OMARCHY_AUTOSTART_STUB_COMMANDS.contains(&name.as_str()) {
+                continue;
+            }
+            symlink(entry.path(), bin.join(&name)).expect("symlink pinned omarchy script");
+        }
+    }
+    let quoted_record = record.to_string_lossy().replace('\'', "'\\''");
+    for name in OMARCHY_AUTOSTART_STUB_COMMANDS {
+        let path = bin.join(name);
+        let _ = fs::remove_file(&path);
+        let script = if *name == "sleep" {
+            format!(
+                "#!/bin/sh\nif [ \"$#\" -eq 1 ] && [ \"$1\" = \"2\" ]; then\n  printf '%s\\n' 'CMD:sleep 2' >> '{quoted_record}'\n  exit 0\nfi\nexec /usr/bin/sleep \"$@\"\n"
+            )
+        } else {
+            format!(
+                "#!/bin/sh\nline='CMD:{name}'\nfor a in \"$@\"; do line=\"$line $a\"; done\nprintf '%s\\n' \"$line\" >> '{quoted_record}'\nexit 0\n"
+            )
+        };
+        fs::write(&path, script).expect("write autostart stub");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755))
+            .expect("chmod autostart stub");
+    }
+    OmarchyStubs { root, record }
+}
 
 pub const FIXTURE_WIDTH: u32 = 160;
 pub const FIXTURE_HEIGHT: u32 = 120;

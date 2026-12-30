@@ -137,6 +137,8 @@ struct Fixture {
     proof: PathBuf,
     shell: PathBuf,
     bin_dir: PathBuf,
+    omarchy_path: PathBuf,
+    stub_log: PathBuf,
     config_files: usize,
     config_bytes: usize,
     config_hash: u64,
@@ -203,12 +205,15 @@ fn setup_fixture(sess: &SessionProc) -> Fixture {
             proof = sh_quote(&proof)
         ),
     );
+    let stubs = common::setup_omarchy_stubs(&base);
     Fixture {
         home,
         config: config_dir.join("hyprland.lua"),
         proof,
         shell,
         bin_dir,
+        omarchy_path: stubs.root,
+        stub_log: stubs.record,
         config_files: files,
         config_bytes: bytes,
         config_hash: hash,
@@ -223,8 +228,9 @@ fn apply_adapter_env(cmd: &mut Command, sess: &SessionProc, fx: &Fixture) {
         .unwrap_or("wayland-0")
         .to_string();
     let path = format!(
-        "{}:{OMARCHY_PATH}/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
-        fx.bin_dir.display()
+        "{}:{}/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+        fx.bin_dir.display(),
+        fx.omarchy_path.display()
     );
     cmd.env_clear()
         .env("PATH", path)
@@ -236,7 +242,7 @@ fn apply_adapter_env(cmd: &mut Command, sess: &SessionProc, fx: &Fixture) {
         .env("XDG_RUNTIME_DIR", &sess.runtime_dir)
         .env("WAYLAND_DISPLAY", display)
         .env("XDG_CURRENT_DESKTOP", "Hyprland")
-        .env("OMARCHY_PATH", OMARCHY_PATH)
+        .env("OMARCHY_PATH", &fx.omarchy_path)
         .env("SHELL", &fx.shell)
         .env("LANG", "C.UTF-8")
         .env("LC_ALL", "C.UTF-8")
@@ -272,7 +278,7 @@ impl AdapterProc {
             .arg("--home")
             .arg(&fx.home)
             .arg("--omarchy-path")
-            .arg(OMARCHY_PATH)
+            .arg(&fx.omarchy_path)
             .arg("--log")
             .arg(log)
             .arg("--lua-timeout-ms")
@@ -2779,13 +2785,13 @@ fn external_real_lua_event_callbacks_live_queries_and_closed_dispatch() {
     assert_eq!(initial["adapter_action_installed"], "1");
     wait_log_contains(
         &adapter_log,
-        "events=8 event_registrations=12 events_deferred=11",
+        "events=16 event_registrations=23 events_deferred=0",
         "pinned event registration summary",
     );
-    wait_log_contains(
-        &adapter_log,
-        "event event_deferred total=11 reasons=hyprland_start:3,layer_closed:1,layer_opened:1,monitor_added:2,monitor_focused:1,monitor_layout_changed:1,monitor_removed:1,workspace_move_to_monitor:1",
-        "pinned deferred event names",
+    assert_eq!(
+        task_count(&adapter_log, "event event_deferred"),
+        0,
+        "pinned events must no longer be deferred"
     );
 
     // Pinned Omarchy config callbacks execute against real foot and qconsole.
@@ -2823,8 +2829,8 @@ fn external_real_lua_event_callbacks_live_queries_and_closed_dispatch() {
     );
     wait_log_contains(
         &adapter_log,
-        "event runtime_ignored kind=exec_cmd",
-        "pinned qconsole runtime exec_cmd ignored",
+        "event action_rejected reason=exec_cmd_options",
+        "pinned qconsole runtime exec_cmd options rejected",
     );
     wait_log_contains(
         &adapter_log,
@@ -3257,9 +3263,9 @@ hl.on("window.destroy", function() error("d200-secret-boom") end)
          result=PASS\n\
          backend=software-headless\n\
          pinned_install=records=230 native=84 aliases=95 globals=51 skipped=22\n\
-         pinned_events=unique_events=8 registrations=12 deferred=11 reasons=hyprland_start:3,layer_closed:1,layer_opened:1,monitor_added:2,monitor_focused:1,monitor_layout_changed:1,monitor_removed:1,workspace_move_to_monitor:1\n\
+         pinned_events=unique_events=16 registrations=23 deferred=0\n\
          pinned_callbacks=window.open,window.active,workspace.created,workspace.special_active,window.destroy ok no_errors=yes\n\
-         runtime_ignored=exec_cmd,workspace_rule\n\
+         runtime_ignored=workspace_rule runtime_rejected=exec_cmd_options\n\
          custom_reload=gen2 records=0 config_reloaded_fired=yes old_callbacks_cancelled=yes\n\
          live_queries=active_window,get_window,get_windows_filter_tag_class,get_workspace,get_workspace_windows,get_workspaces,get_active_monitor,get_monitors,get_monitor,get_active_workspace,get_config\n\
          closed_dispatch=tag,float,resize_abs,move_xy,center,special_follow,fullscreen_tag,fullscreen_unfull\n\
@@ -3272,6 +3278,163 @@ hl.on("window.destroy", function() error("d200-secret-boom") end)
     );
     write_artifact("d200-summary", &summary);
     copy_artifact("d200-adapter.log", &adapter_log);
+    adapter.kill();
+    kill_fixture_leftovers(&base);
+}
+
+#[ignore = "run via ./lab/run lua-adapter-court (requires pinned lua 5.5.1, the pinned Omarchy config and stubbed autostart mirror in the lab image)"]
+#[test]
+fn external_real_lua_startup_hooks_env_and_autostart_contract() {
+    let court_start = Instant::now();
+    let sess = SessionProc::launch_wm(1000, 3000, None);
+    sess.wait_epoch_running(1, T);
+    let base = sess.runtime_dir.join("lua-d215-startup");
+    fs::create_dir_all(&base).expect("create startup base");
+    let fx = setup_fixture(&sess);
+    let adapter_log = base.join("adapter.log");
+    let mut adapter = AdapterProc::spawn(&sess, &fx, &adapter_log, 3000, "trusted");
+    wait_adapter_ready(
+        &sess,
+        &mut adapter,
+        (1, 230, 84, 95, 51),
+        "pinned D215 startup",
+    );
+    wait_log_contains(
+        &adapter_log,
+        "events=16 event_registrations=23 events_deferred=0 envs=",
+        "pinned event/env registration summary",
+    );
+    wait_log_contains(
+        &adapter_log,
+        "event callback_done id=1 status=ok event=hyprland.start",
+        "pinned autostart hyprland.start callback",
+    );
+    wait_log_contains(
+        &adapter_log,
+        "event callback_actions id=1 accepted=9 rejected=0 uncertain=0 status=ok",
+        "pinned autostart nine bounded exec commands",
+    );
+    let loaded = fs::read_to_string(&adapter_log)
+        .expect("read adapter log")
+        .lines()
+        .find(|line| line.contains("event lua_loaded"))
+        .unwrap_or("")
+        .to_string();
+    let envs: usize = loaded
+        .split_whitespace()
+        .find_map(|field| field.strip_prefix("envs="))
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(0);
+    assert!(
+        (15..=19).contains(&envs),
+        "pinned applied env count: {envs}"
+    );
+    assert!(loaded.contains("env_rejected=0"));
+    let expected_commands = [
+        "dbus-update-activation-environment --systemd --all",
+        "omarchy-launch-shell",
+        "omarchy-provision-first-run",
+        "dbus-update-activation-environment --systemd --all; omarchy-provision-next-boot; sleep 2; systemctl --user start omarchy-browser-prewarm.service",
+        "omarchy-powerprofiles-init",
+        "omarchy-hyprland-software-rendering",
+        "uwsm-app -- omarchy-hyprland-monitor-watch",
+        "sleep 2 && uwsm-app -- omarchy-drive-automount",
+        "sleep 2 && uwsm-app -- omarchy-hook post-boot",
+    ];
+    let expected_bytes: Vec<usize> = expected_commands.iter().map(|cmd| cmd.len()).collect();
+    wait_until(
+        || log_count(&adapter_log, "event exec_cmd result=spawned") >= 9,
+        STEP_BOUND,
+        "pinned autostart spawned commands",
+    )
+    .expect("pinned autostart spawned commands");
+    let spawned_bytes: Vec<usize> = fs::read_to_string(&adapter_log)
+        .expect("read adapter log")
+        .lines()
+        .filter_map(|line| {
+            let rest = line.strip_prefix("event exec_cmd result=spawned ")?;
+            rest.split_whitespace()
+                .find_map(|field| field.strip_prefix("bytes="))
+                .and_then(|value| value.parse().ok())
+        })
+        .take(9)
+        .collect();
+    assert_eq!(spawned_bytes, expected_bytes, "autostart emission order");
+    let mut expected_stub_lines = vec![
+        "CMD:dbus-update-activation-environment --systemd --all",
+        "CMD:dbus-update-activation-environment --systemd --all",
+        "CMD:omarchy-launch-shell",
+        "CMD:omarchy-provision-first-run",
+        "CMD:omarchy-provision-next-boot",
+        "CMD:sleep 2",
+        "CMD:sleep 2",
+        "CMD:sleep 2",
+        "CMD:systemctl --user start omarchy-browser-prewarm.service",
+        "CMD:omarchy-powerprofiles-init",
+        "CMD:omarchy-hyprland-software-rendering",
+        "CMD:omarchy-hyprland-monitor-watch",
+        "CMD:omarchy-drive-automount",
+        "CMD:omarchy-hook post-boot",
+    ];
+    expected_stub_lines.sort_unstable();
+    wait_until(
+        || {
+            fs::read_to_string(&fx.stub_log)
+                .map(|text| text.lines().count() >= expected_stub_lines.len())
+                .unwrap_or(false)
+        },
+        STEP_BOUND,
+        "autostart stub record",
+    )
+    .expect("autostart stub record");
+    let mut recorded: Vec<String> = fs::read_to_string(&fx.stub_log)
+        .expect("read stub log")
+        .lines()
+        .map(str::to_string)
+        .collect();
+    recorded.sort_unstable();
+    assert_eq!(recorded, expected_stub_lines);
+    let starts_before = log_count(&adapter_log, "event=hyprland.start");
+    let spawns_before = log_count(&adapter_log, "event exec_cmd result=spawned");
+    let stub_before = fs::read_to_string(&fx.stub_log).expect("read stub log before reload");
+    let reloaded_before = log_count(&adapter_log, "event=config.reloaded");
+    adapter.send_line("reload");
+    wait_log_contains(
+        &adapter_log,
+        "event install_ok reload=1 gen=2 records=230 native=84 aliases=95 skipped=22 duplicate_shadows=0 globals=51",
+        "pinned startup reload install",
+    );
+    wait_until(
+        || log_count(&adapter_log, "event=config.reloaded") > reloaded_before,
+        STEP_BOUND,
+        "pinned config.reloaded callback",
+    )
+    .expect("pinned config.reloaded callback");
+    thread::sleep(Duration::from_millis(200));
+    assert_eq!(
+        log_count(&adapter_log, "event=hyprland.start"),
+        starts_before,
+        "reload must not replay hyprland.start"
+    );
+    assert_eq!(
+        log_count(&adapter_log, "event exec_cmd result=spawned"),
+        spawns_before,
+        "reload must not replay autostart commands"
+    );
+    assert_eq!(
+        fs::read_to_string(&fx.stub_log).expect("read stub log after reload"),
+        stub_before,
+        "reload must not invoke autostart stubs"
+    );
+    let log_text = fs::read_to_string(&adapter_log).expect("read final adapter log");
+    assert!(!log_text.contains("wayland,x11,*"));
+    assert!(!log_text.contains("XCOMPOSEFILE"));
+    let summary = format!(
+        "court=lua-adapter-d215-startup\nresult=PASS\nbackend=software-headless\nenvs={envs} env_applied=yes\nautostart_commands=9 stubbed_commands=14 order=verified_once\nreload_replay=no\nstub_commands=dbus-update-activation-environment,omarchy-launch-shell,omarchy-provision-first-run,omarchy-provision-next-boot,sleep,systemctl,omarchy-powerprofiles-init,omarchy-hyprland-software-rendering,omarchy-hyprland-monitor-watch,omarchy-drive-automount,omarchy-hook\nduration_ms={}\n",
+        court_start.elapsed().as_millis()
+    );
+    write_artifact("d215-startup-summary", &summary);
+    copy_artifact("d215-startup-adapter.log", &adapter_log);
     adapter.kill();
     kill_fixture_leftovers(&base);
 }
