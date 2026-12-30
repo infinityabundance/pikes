@@ -39,23 +39,30 @@ use std::time::{Duration, Instant};
 
 use hypr::{classify_request, Request, Snapshot};
 use rustix::event::{poll, PollFd, PollFlags, Timespec};
+use rustix::net::listen;
 use rustix::net::sockopt::{set_socket_send_buffer_size, socket_peercred};
 
 const DEFAULT_INTERVAL_MS: u64 = 100;
 const MIN_INTERVAL_MS: u64 = 20;
 const MAX_INTERVAL_MS: u64 = 1000;
 // Bounded admission/receive/settle deadlines for request clients. These are
-// deliberately short: a stalled or fragmented client cannot occupy a slot or
-// delay a healthy client indefinitely.
+// deliberately short: a stalled client cannot occupy a slot or delay a
+// healthy client indefinitely. Request framing matches Hyprland's
+// `CUnixPeer::readRequest()`: readable bytes are drained to EAGAIN/EOF and
+// the accumulated bytes are the request, with no command-boundary guessing.
 const REQUEST_RECEIVE_TIMEOUT: Duration = Duration::from_millis(500);
-const REQUEST_SETTLE_TIMEOUT: Duration = Duration::from_millis(40);
 const RESPONSE_WRITE_TIMEOUT: Duration = Duration::from_millis(1000);
 const RESPONSE_DRAIN_TIMEOUT: Duration = Duration::from_millis(250);
 // Narrow, per-peer-pid bounded consistency hold for the Quickshell phantom
 // toplevel ordering race. It is never extended by overlapping requests and
 // never delays an event subscriber belonging to a different process.
 const CONSISTENCY_HOLD_TIMEOUT: Duration = Duration::from_millis(250);
-const MAX_REQUEST_CLIENTS: usize = 16;
+// Active request/event connection ceilings, backed by an explicit kernel
+// listen backlog so a legitimate connect burst waits in the kernel instead
+// of being rejected by a tiny fixed accept ceiling.
+const REQUEST_LISTEN_BACKLOG: i32 = 256;
+const EVENT_LISTEN_BACKLOG: i32 = 32;
+const MAX_REQUEST_CLIENTS: usize = 128;
 const MAX_REQUEST_READ_BYTES_PER_ITERATION: usize = 1024;
 const MAX_REQUEST_WRITE_BYTES_PER_ITERATION: usize = 16 * 1024;
 const MAX_REQUEST_HANDLERS_PER_ITERATION: usize = 4;
@@ -271,7 +278,7 @@ fn setup_socket_dir(signature: &str) -> Result<PathBuf, &'static str> {
     Ok(signature_dir)
 }
 
-fn bind_listener(path: &Path) -> Result<UnixListener, &'static str> {
+fn bind_listener(path: &Path, backlog: i32) -> Result<UnixListener, &'static str> {
     match fs::symlink_metadata(path) {
         Ok(meta) => {
             if meta.file_type().is_symlink() || meta.is_dir() {
@@ -283,226 +290,19 @@ fn bind_listener(path: &Path) -> Result<UnixListener, &'static str> {
         Err(_) => return Err("socket_path_inspect_failed"),
     }
     let listener = UnixListener::bind(path).map_err(|_| "socket_bind_failed")?;
-    let setup = fs::set_permissions(path, fs::Permissions::from_mode(0o600)).and_then(|()| {
-        listener
-            .set_nonblocking(true)
-            .map_err(std::io::Error::other)
-    });
+    let setup = listen(&listener, backlog)
+        .map_err(std::io::Error::other)
+        .and_then(|()| fs::set_permissions(path, fs::Permissions::from_mode(0o600)))
+        .and_then(|()| {
+            listener
+                .set_nonblocking(true)
+                .map_err(std::io::Error::other)
+        });
     if setup.is_err() {
         let _ = fs::remove_file(path);
         return Err("socket_setup_failed");
     }
     Ok(listener)
-}
-
-const KNOWN_EXACT_REQUESTS: &[&str] = &[
-    "j/status",
-    "j/monitors",
-    "j/workspaces",
-    "j/clients",
-    "j/activewindow",
-    "j/activeworkspace",
-    "j/layers",
-    "j/instances",
-    "j/cursorpos",
-    "cursorpos",
-    "j/devices",
-    "reload",
-    "configerrors",
-];
-const KNOWN_OPTION_NAMES: &[&str] = &[
-    "decoration:rounding",
-    "general:gaps_out",
-    "animations:enabled",
-    "input:kb_layout",
-    "input:kb_variant",
-    "general:layout",
-    "misc:disable_autoreload",
-    "debug:suppress_errors",
-    "decoration:blur:enabled",
-    "decoration:shadow:enabled",
-];
-const DISPATCH_COMMAND_PREFIXES: &[&str] = &[
-    "o.workspaces.focus",
-    "o.universal_paste",
-    "fullscreenstate ",
-    "hl.dsp.",
-];
-
-fn dispatch_expression_complete(expression: &str) -> bool {
-    let trimmed = expression.trim_matches(' ');
-    if trimmed.is_empty() {
-        return false;
-    }
-    if trimmed == "o.universal_paste" {
-        return true;
-    }
-    if let Some(rest) = trimmed.strip_prefix("fullscreenstate ") {
-        return rest.split_whitespace().count() >= 2;
-    }
-    if !trimmed.contains('(') || !trimmed.ends_with(')') {
-        return false;
-    }
-    let mut depth = 0i32;
-    let mut in_string = false;
-    for &byte in trimmed.as_bytes() {
-        if in_string {
-            if byte == b'\\' {
-                return false;
-            }
-            if byte == b'"' {
-                in_string = false;
-            }
-            continue;
-        }
-        match byte {
-            b'"' => in_string = true,
-            b'(' => depth += 1,
-            b')' => {
-                depth -= 1;
-                if depth < 0 {
-                    return false;
-                }
-            }
-            _ => {}
-        }
-    }
-    !in_string && depth == 0
-}
-
-fn dispatch_expression_might_extend(expression: &str) -> bool {
-    let trimmed = expression.trim_matches(' ');
-    if trimmed.is_empty() {
-        return true;
-    }
-    if "o.universal_paste".starts_with(trimmed) || "fullscreenstate".starts_with(trimmed) {
-        return true;
-    }
-    if let Some(rest) = trimmed.strip_prefix("fullscreenstate ") {
-        return rest.split_whitespace().count() < 2;
-    }
-    if !trimmed.contains('(') {
-        if trimmed.contains(' ') {
-            return false;
-        }
-        if trimmed.starts_with("o.universal_paste") {
-            return trimmed.len() < "o.universal_paste".len();
-        }
-        if trimmed.starts_with("o.workspaces.focus") {
-            return trimmed.len() <= "o.workspaces.focus".len();
-        }
-        if trimmed.starts_with("hl.dsp.") {
-            return true;
-        }
-        return DISPATCH_COMMAND_PREFIXES
-            .iter()
-            .any(|prefix| prefix.starts_with(trimmed));
-    }
-    if !trimmed.contains(')') {
-        return true;
-    }
-    let mut depth = 0i32;
-    let mut in_string = false;
-    for &byte in trimmed.as_bytes() {
-        if in_string {
-            if byte == b'\\' {
-                return false;
-            }
-            if byte == b'"' {
-                in_string = false;
-            }
-            continue;
-        }
-        match byte {
-            b'"' => in_string = true,
-            b'(' => depth += 1,
-            b')' => {
-                depth -= 1;
-                if depth < 0 {
-                    return false;
-                }
-            }
-            _ => {}
-        }
-    }
-    in_string || depth != 0
-}
-
-/// True when `buf` is a complete supported request shape (or invalid bytes
-/// that should be refused immediately). Unknown literal requests are completed
-/// by the bounded settle timer in the reactor instead of waiting for the hard
-/// receive deadline.
-fn request_complete(buf: &[u8]) -> bool {
-    if buf.is_empty() {
-        return false;
-    }
-    if buf.iter().any(|byte| *byte < 0x20 || *byte == 0x7f) {
-        return true;
-    }
-    let Ok(text) = std::str::from_utf8(buf) else {
-        return true;
-    };
-    if KNOWN_EXACT_REQUESTS.contains(&text) {
-        return true;
-    }
-    if let Some(name) = text.strip_prefix("j/getoption ") {
-        if name.is_empty() {
-            return false;
-        }
-        if KNOWN_OPTION_NAMES.contains(&name) {
-            return true;
-        }
-        return !KNOWN_OPTION_NAMES
-            .iter()
-            .any(|option| option.starts_with(name));
-    }
-    if let Some(rest) = text.strip_prefix("getprop ") {
-        return rest.split_whitespace().count() >= 3;
-    }
-    if let Some(expression) = text.strip_prefix("dispatch ") {
-        return dispatch_expression_complete(expression);
-    }
-    false
-}
-
-fn request_potentially_incomplete(buf: &[u8]) -> bool {
-    if buf.is_empty() {
-        return true;
-    }
-    if buf.iter().any(|byte| *byte < 0x20 || *byte == 0x7f) {
-        return false;
-    }
-    let Ok(text) = std::str::from_utf8(buf) else {
-        return false;
-    };
-    if KNOWN_EXACT_REQUESTS
-        .iter()
-        .any(|known| known.starts_with(text))
-    {
-        return true;
-    }
-    if "j/getoption ".starts_with(text) {
-        return true;
-    }
-    if let Some(name) = text.strip_prefix("j/getoption ") {
-        return name.is_empty()
-            || KNOWN_OPTION_NAMES
-                .iter()
-                .any(|option| option.starts_with(name));
-    }
-    if "getprop ".starts_with(text) {
-        return true;
-    }
-    if let Some(rest) = text.strip_prefix("getprop ") {
-        return rest.split_whitespace().count() < 3;
-    }
-    if "dispatch ".starts_with(text) {
-        return true;
-    }
-    if let Some(expression) = text.strip_prefix("dispatch ") {
-        return dispatch_expression_might_extend(expression);
-    }
-    false
 }
 
 fn stream_peer_pid(stream: &UnixStream) -> Option<u32> {
@@ -514,6 +314,25 @@ fn stream_peer_pid(stream: &UnixStream) -> Option<u32> {
 
 fn bound_socket_send_buffer(stream: &UnixStream) {
     let _ = set_socket_send_buffer_size(stream, SOCKET_SEND_BUFFER_BYTES);
+}
+
+/// Check whether a nonblocking request socket still has readable bytes. This
+/// distinguishes a request that exhausted the per-iteration read budget from
+/// a socket drained to EAGAIN (the Hyprland request boundary).
+fn socket_has_pending_bytes(stream: &UnixStream) -> bool {
+    let mut fds = [PollFd::new(stream, PollFlags::IN)];
+    loop {
+        match poll(&mut fds, Some(&Timespec::default())) {
+            Ok(n) if n > 0 => {
+                return fds[0]
+                    .revents()
+                    .intersects(PollFlags::IN | PollFlags::HUP | PollFlags::ERR | PollFlags::NVAL)
+            }
+            Ok(_) => return false,
+            Err(rustix::io::Errno::INTR) => continue,
+            Err(_) => return false,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -578,7 +397,6 @@ struct RequestClient {
     phase: RequestPhase,
     buf: Vec<u8>,
     accepted_at: Instant,
-    last_byte_at: Instant,
     read_closed: bool,
     response: Vec<u8>,
     write_offset: usize,
@@ -596,7 +414,6 @@ impl RequestClient {
             phase: RequestPhase::Reading,
             buf: Vec::new(),
             accepted_at: now,
-            last_byte_at: now,
             read_closed: false,
             response: Vec::new(),
             write_offset: 0,
@@ -608,13 +425,7 @@ impl RequestClient {
 
     fn next_deadline(&self, now: Instant) -> Instant {
         match self.phase {
-            RequestPhase::Reading => {
-                let mut deadline = self.accepted_at + REQUEST_RECEIVE_TIMEOUT;
-                if !self.buf.is_empty() && !request_potentially_incomplete(&self.buf) {
-                    deadline = deadline.min(self.last_byte_at + REQUEST_SETTLE_TIMEOUT);
-                }
-                deadline
-            }
+            RequestPhase::Reading => self.accepted_at + REQUEST_RECEIVE_TIMEOUT,
             RequestPhase::Ready => now,
             RequestPhase::Writing => self.response_deadline,
             RequestPhase::Draining => self.drain_deadline,
@@ -899,7 +710,9 @@ fn reject_request_overload(mut stream: UnixStream, logger: &mut Logger) {
 fn evict_victim_index(clients: &[RequestClient]) -> Option<usize> {
     let mut victim: Option<(usize, Instant)> = None;
     for (index, client) in clients.iter().enumerate() {
+        let silent = client.buf.is_empty() && !socket_has_pending_bytes(&client.stream);
         if client.phase == RequestPhase::Reading
+            && silent
             && victim.is_none_or(|(_, at)| client.accepted_at < at)
         {
             victim = Some((index, client.accepted_at));
@@ -1028,18 +841,26 @@ fn service_request_reads(
         }
         let mut oversized = false;
         let mut read_error = false;
-        let mut complete = false;
+        let mut drained = false;
         if readable {
             let mut read_total = 0usize;
             let mut chunk = [0u8; 512];
             loop {
                 if read_total >= MAX_REQUEST_READ_BYTES_PER_ITERATION {
+                    // Fairness budget spent: if the socket is already empty the
+                    // request is complete (EAGAIN); otherwise finish on the next
+                    // iteration without guessing any command boundary.
+                    if socket_has_pending_bytes(&clients[index].stream) {
+                        break;
+                    }
+                    drained = true;
                     break;
                 }
                 let max_read = (MAX_REQUEST_READ_BYTES_PER_ITERATION - read_total).min(chunk.len());
                 match clients[index].stream.read(&mut chunk[..max_read]) {
                     Ok(0) => {
                         clients[index].read_closed = true;
+                        drained = true;
                         break;
                     }
                     Ok(n) => {
@@ -1049,14 +870,12 @@ fn service_request_reads(
                             break;
                         }
                         clients[index].buf.extend_from_slice(&chunk[..n]);
-                        clients[index].last_byte_at = now;
-                        if request_complete(&clients[index].buf) {
-                            complete = true;
-                            break;
-                        }
                     }
                     Err(err) if err.kind() == ErrorKind::Interrupted => continue,
-                    Err(err) if err.kind() == ErrorKind::WouldBlock => break,
+                    Err(err) if err.kind() == ErrorKind::WouldBlock => {
+                        drained = true;
+                        break;
+                    }
                     Err(_) => {
                         read_error = true;
                         break;
@@ -1078,23 +897,21 @@ fn service_request_reads(
             index += 1;
             continue;
         }
-        if clients[index].read_closed {
+        if drained {
             if clients[index].buf.is_empty() {
-                let client = clients.swap_remove(index);
-                if client.hold_registered {
-                    release_consistency_hold(holds, client.peer_pid);
+                if clients[index].read_closed {
+                    let client = clients.swap_remove(index);
+                    if client.hold_registered {
+                        release_consistency_hold(holds, client.peer_pid);
+                    }
+                    logger.log("event request_empty");
+                    continue;
                 }
-                logger.log("event request_empty");
+            } else {
+                clients[index].phase = RequestPhase::Ready;
+                index += 1;
                 continue;
             }
-            complete = true;
-        } else if !complete && request_complete(&clients[index].buf) {
-            complete = true;
-        }
-        if complete {
-            clients[index].phase = RequestPhase::Ready;
-            index += 1;
-            continue;
         }
         if now >= clients[index].accepted_at + REQUEST_RECEIVE_TIMEOUT {
             let empty = clients[index].buf.is_empty();
@@ -1107,14 +924,6 @@ fn service_request_reads(
             } else {
                 logger.log("event request_stalled_disconnected reason=receive_timeout");
             }
-            continue;
-        }
-        if !clients[index].buf.is_empty()
-            && !request_potentially_incomplete(&clients[index].buf)
-            && now >= clients[index].last_byte_at + REQUEST_SETTLE_TIMEOUT
-        {
-            clients[index].phase = RequestPhase::Ready;
-            index += 1;
             continue;
         }
         index += 1;
@@ -2109,20 +1918,22 @@ fn run_main() -> i32 {
             return 1;
         }
     };
-    let request_listener = match bind_listener(&socket_dir.join(".socket.sock")) {
-        Ok(listener) => listener,
-        Err(code) => {
-            logger.log(&format!("event request_socket_error code={code}"));
-            return 1;
-        }
-    };
-    let event_listener = match bind_listener(&socket_dir.join(".socket2.sock")) {
-        Ok(listener) => listener,
-        Err(code) => {
-            logger.log(&format!("event event_socket_error code={code}"));
-            return 1;
-        }
-    };
+    let request_listener =
+        match bind_listener(&socket_dir.join(".socket.sock"), REQUEST_LISTEN_BACKLOG) {
+            Ok(listener) => listener,
+            Err(code) => {
+                logger.log(&format!("event request_socket_error code={code}"));
+                return 1;
+            }
+        };
+    let event_listener =
+        match bind_listener(&socket_dir.join(".socket2.sock"), EVENT_LISTEN_BACKLOG) {
+            Ok(listener) => listener,
+            Err(code) => {
+                logger.log(&format!("event event_socket_error code={code}"));
+                return 1;
+            }
+        };
     let mut clients: Vec<EventClient> = Vec::new();
     let mut pending_requests: Vec<RequestClient> = Vec::new();
     let mut holds: BTreeMap<u32, ConsistencyHold> = BTreeMap::new();

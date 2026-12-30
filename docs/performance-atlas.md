@@ -498,15 +498,19 @@ measures one title event from client commit to child receipt:
 | D221 reactor, baseline (`test-1798658295`) | 8 | 117 us | 161 us | 161 us |
 | D221 reactor, 2 slow readers (`test-1798658295`) | 5 | 243 us | 395 us | 395 us |
 
-All five D221 stress events were delivered while the slow readers were still
-active; the pre-fix events were gated behind the 420 ms storm (~3,435x baseline;
-340.025 ms worst). The D221 stress median is 243 us (1,399x lower than the
-pre-fix median) and worst 395 us. Earlier D221 iterations recorded stress
-medians/worsts 355/377 us (`shell-1798657361`) and 372/469 us
-(`shell-1798657648`). The D219 reviewer's >6,000 ms overlapping-reader case is
-not reproduced by this shorter bounded storm, but the removed global barrier
-was its cause; unrelated-subscriber delivery is now independent of slow
-readers.
+Sample definitions: 8 baseline samples and 5 contention (2 slow readers)
+samples; p95 equals the maximum at n=5; the assertion is worst observed
+latency < 150 ms (a diagnostic distribution, not p99 certification). All five
+D221 stress events were delivered while the slow readers were still active;
+the pre-fix events were gated behind the 420 ms storm (~3,435x baseline;
+340.025 ms worst). The corrected D221 comparison is median-to-median: 243 us
+is approximately 1,399x lower than the 340,002 us pre-fix median (the historical
+861x figure was median-to-maximum and is not the improvement); worst stress
+latency was 395 us. Earlier D221 iterations recorded stress medians/worsts
+355/377 us (`shell-1798657361`) and 372/469 us (`shell-1798657648`). The D219
+reviewer's >6,000 ms overlapping-reader case is not reproduced by this shorter
+bounded storm, but the removed global barrier was its cause;
+unrelated-subscriber delivery is now independent of slow readers.
 
 Additional adapter stress/regression tests all PASS in `test-1798658295`
 (27 tests in `tests/hypr_ipc_adapter.rs`): 16 silent connections plus an
@@ -536,3 +540,69 @@ exact limits are documented in `docs/contracts.md` §118.
 measurement, physical GPU/DRM/seat/login/display/input-to-photon evidence,
 damage-proportional publication, idle-wakeup redesign and long-running stability
 remain open.
+
+## 10. D223 Hyprland-faithful framing, burst admission and synchronous authority stall
+
+D223 deletes the speculative request-completeness machinery in
+`src/bin/pikes-compat-hypr.rs` and drains request bytes to `EAGAIN`/EOF before
+classifying the accumulated request (pinned Hyprland `CUnixPeer::readRequest()`
+semantics). The 16-request fixed rejection regression is replaced by explicit
+kernel listener backlogs (`REQUEST_LISTEN_BACKLOG=256`, event `32`) with 128
+active request slots and fair `<=8` accepts/`<=4` handlers per iteration.
+
+Measured request-burst admission (`hypr_ipc_burst_of_80_requests_all_served_within_backlog`,
+80 legitimate connections opened before writes; artifact
+`d223-burst-admission.txt` in `test-1798660649`):
+
+| Condition | Samples | Requests served | Elapsed |
+|---|---:|---:|---:|
+| Idle | 1 | 80/80 | 857 us |
+| 2-thread CPU contention | 1 | 80/80 | 809 us |
+
+Silent-client admission deadline under the same 2-thread CPU contention was
+measured at 500 ms (`d223-stalled-eviction.txt`): empty silent clients are
+disconnected at the fixed 500 ms accept-to-receive deadline; at the active
+ceiling only the oldest silently empty `Reading` (no buffered/readable bytes)
+or oldest `Draining` connection is evicted, and explicit `err overloaded` is
+reserved for genuine active-slot exhaustion. There is no guessed 50 ms grace.
+
+Consistency-hold regression (`d223-hold-overlap.txt`): two overlapping
+same-process large unread requests plus the same process's event subscription
+and an independent-process subscriber. Unrelated delivery was 674 us; the
+same-peer event stayed held and was delivered after the fixed 250 ms deadline
+at ~230,029 us while both request slots remained open/unread (queued event not
+dropped, hold not extended by overlap).
+
+Residual synchronous authority stall (explicit limitation, artifact
+`d223-authority-stall.txt`): while the authority was `SIGSTOP`ed, a
+`j/monitors` request blocked the adapter loop until its synchronous
+`ctl_request_bounded` deadline; the request returned `err monitors unavailable`
+at 2,050 ms (`CTL_TIMEOUT=2 s`) and an unrelated cached `j/status` was
+observably delayed 1,750 ms before responding; `SIGCONT` restored live
+`j/monitors`. The adapter external socket path is nonblocking, but handlers are
+not fully nonblocking: a delayed authority response can still stall the loop up
+to 2 s. Serving reads from a generation-stamped watch snapshot and submitting
+mutations as asynchronous ordered authority transactions remains required end
+state.
+
+Fresh D223 latency run (`test-1798660649`, same bounded 2-slow-reader storm):
+8 baseline samples median 147 us / p95 166 / worst 166 us; 5 contention samples
+median 382 / p95 486 / worst 486 us; p95 equals max at n=5, assertion worst
+observed <150 ms, 5/5 events delivered during the storm. This is a diagnostic
+software-headless 320x240 distribution, not p99 certification. D221 historical
+rows remain in §9 with corrected definitions (8 baseline / 5 contention samples,
+p95=max, worst<150 ms, median-to-median ~1,399x, not 861x median-to-max).
+
+Budgets after deletion (`budget-1798661089` PASS, `footprint-1798661102`
+`budget_verdict=yes`): adapter Rust 12,401/12,650 SLOC (`pikes-compat-hypr.rs`
+2,014), deployment 66,488/67,800, authority 47,621/48,500 unchanged, Hyprland
+adapter stripped 682,168/695,800 B (unstripped 3,883,224 diagnostic reference
+3,960,000), deployment stripped 6,287,368/6,388,800 B, ready RSS 5,008/6,144 KiB
+(budget) / 5,004 KiB baseline (footprint), idle 0 ns/0 ctx, deps 64/70/125,
+match/test artifacts `doctor-1798660623`, `fmt-1798660623`,
+`fmt-1798660627`, `clippy-1798660631`, focused `shell-1798660635` 32/0,
+`test-1798660649` 892/0/57, `working-day-court-1798660719`/`-1798660746`
+34/12/6/0 across 52, `omarchy-court-1798660780`/`-1798660879`/`-1798660966`
+9/0 each, `usability-court-1798661063` PASS, `lock-court-1798661072` 4/0,
+`lua-adapter-court-1798661073` 7/0, all oom_kill=0, claim=pikes_only,
+software-headless 320x240. Paired pinned Hyprland comparison remains BLOCKED.

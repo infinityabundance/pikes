@@ -16478,6 +16478,13 @@ no host devices, no Python). Artifacts are fresh under `lab/artifacts/`.
 
 ## D221 — bounded fair nonblocking IPC reactor, seven-way manifest and accounting evidence
 
+> D223 supersedes the D221 request-framing machinery (known-request tables,
+> completeness helpers, 40 ms settle timer) and the fixed 16-request ceiling
+> with Hyprland read-until-EAGAIN/EOF framing and explicit kernel listen backlog
+> plus 128 active slots; see the D223 section below. D221 latency statistics
+> below are corrected to 8 baseline / 5 contention samples, p95=max, assertion
+> worst<150 ms, median-to-median ~1,399x (not 861x median-to-max).
+
 - **IPC starvation fix and measurements (external Hyprland adapter only).**
   The D219 global 250 ms response-drain event barrier, blocking 500 ms
   response writes, 2 s completeness timeout and socket-closure consumption
@@ -16526,11 +16533,16 @@ no host devices, no Python). Artifacts are fresh under `lab/artifacts/`.
   0/5 stress events; the summary header `result=PASS` was written before the
   assertion and does not negate the failing test outcome), intermediates
   `shell-1798657361`/`shell-1798657648`, final `test-1798658295`
-  (`d221-ipc-latency-summary.txt`). The D221 stress worst case (395 us) is
-  861x lower than the pre-fix stress worst (340,025 us) and event delivery is
-  no longer gated behind unrelated slow response readers. The reviewer's
-  >6,000 ms overlapping-reader case is not reproduced by this bounded storm,
-  but its cause (the global response-drain barrier) is removed.
+  (`d221-ipc-latency-summary.txt`). Sample definitions: 8 baseline and 5
+  contention (2 slow readers) samples; at 5 samples p95 equals the maximum.
+  The assertion is worst observed stress latency below 150 ms (diagnostic
+  distribution, not p99 certification). The corrected comparison is
+  median-to-median: 340,002 us -> 243 us = approximately 1,399x lower; the
+  earlier 861x was an invalid median-to-maximum (340,025 us / 395 us) figure
+  and is not the improvement. Event delivery is no longer gated behind
+  unrelated slow response readers. The reviewer's >6,000 ms overlapping-reader
+  case is not reproduced by this bounded storm, but its cause (the global
+  response-drain barrier) is removed.
 - **Adapter regression/stress tests (all PASS in `test-1798658295`,
   `tests/hypr_ipc_adapter.rs` 27/0).** New deterministic cases:
   16 silent connections plus an incomplete fragmented dispatch do not block
@@ -16661,3 +16673,121 @@ no host devices, no Python). Artifacts are fresh under `lab/artifacts/`.
   idle-wakeup redesign, complete functional/visual/ecosystem parity, Docker
   Compose distribution, and the D. architecture qualification items (also
   the long-term entirely green manifest target).
+
+## D223 — Hyprland-faithful request framing and bounded burst admission (D222 §A)
+
+- **Source/behaviour change (external Hyprland adapter only).** Deleted the
+  speculative framing machinery in `src/bin/pikes-compat-hypr.rs` (about 204
+  lines: `request_complete`, `request_potentially_incomplete`,
+  `KNOWN_EXACT_REQUESTS`, `KNOWN_OPTION_NAMES`, `DISPATCH_COMMAND_PREFIXES`,
+  `dispatch_expression_complete`, `dispatch_expression_might_extend`,
+  `REQUEST_SETTLE_TIMEOUT`, `last_byte_at`). Request reads now match pinned
+  Hyprland 0.57.2 `CUnixPeer::readRequest()`: drain available nonblocking bytes
+  to `EAGAIN`/EOF (bounded `<=1 KiB` per connection per iteration with a
+  zero-timeout pending-byte check at the budget boundary) and treat the
+  accumulated bytes as the request. A write followed by a pause is classified
+  as-is at `EAGAIN`; complete payloads need no newline/half-close; half-closed
+  and oversized (`>4096` bytes -> `invalid request`) payloads stay bounded.
+  Listeners use explicit kernel backlogs via existing `rustix::net::listen`
+  (`REQUEST_LISTEN_BACKLOG=256`, `EVENT_LISTEN_BACKLOG=32`); active request
+  capacity is 128 (was 16), fair accepts `<=8`/iteration and handlers `<=4`/
+  iteration unchanged. At capacity only the oldest silently empty `Reading`
+  (no buffered/readable bytes) then oldest `Draining` is evicted; otherwise a
+  new request gets explicit `err overloaded`/`request_overload_rejected`.
+  Silent empty clients are disconnected at the fixed 500 ms admission deadline.
+  No authority/renderer/worker/Lua-adapter/dependency/image/wire/diagnose-schema
+  change (`field_count=76`); `pikes-compat-hypr.rs` 2,014 SLOC (was 2,206).
+- **New/updated regression tests (`tests/hypr_ipc_adapter.rs` 32/0).**
+  Reference framing (`hypr_ipc_fragmented_half_closed_and_unknown_requests_are_prompt`):
+  paused partial query `j/sta` -> `unknown request` promptly, paused partial
+  dispatch refused, complete/half-closed requests prompt, 3,011-byte request
+  accumulates across the 1 KiB budget to `unsupported request`, 5,000-byte
+  request -> `invalid request`. Burst/backlog
+  (`hypr_ipc_burst_of_80_requests_all_served_within_backlog`): 80 legitimate
+  requests served with no overload/eviction, idle 857 us and two-thread CPU
+  contention 809 us. Admission/saturation
+  (`hypr_ipc_stalled_client_admission_deadline_measured_under_cpu_contention`:
+  measured 500 ms under contention; artifact policy=empty_silent_client_
+  admission_deadline_500ms, eviction_grace=measured_not_fixed_50ms;
+  `hypr_ipc_stalled_request_clients_do_not_block_healthy_requests_or_events`:
+  160 silent connections + healthy requests/events + admission disconnects;
+  `hypr_ipc_request_connection_saturation_rejects_overload_and_recovers`: 128
+  slow Writing readers -> explicit overload, recovery and 80-request burst).
+  Overlap/hold (`hypr_ipc_overlapping_requests_and_own_event_subscription_hold_is_bounded`):
+  two overlapping same-peer large unread requests + own event subscription +
+  separate-process subscriber; unrelated receives in 674 us, own event held
+  ~230,029 us and delivered at the fixed hold expiry while both request slots
+  remain open/unread (queued event not dropped, hold not extended). Authority
+  stall (`hypr_ipc_synchronous_authority_stall_is_observable_and_bounded`):
+  authority SIGSTOP; `j/monitors` completes `err monitors unavailable` in
+  2,050 ms bounded by `CTL_TIMEOUT=2 s`, unrelated cached `j/status` is
+  observably delayed 1,750 ms (documented limitation, not fully nonblocking),
+  and `SIGCONT` restores live monitors. Artifacts in `shell-1798660635` and
+  `test-1798660649`: `d223-burst-admission.txt`, `d223-stalled-eviction.txt`,
+  `d223-hold-overlap.txt`, `d223-authority-stall.txt`,
+  `d221-ipc-latency-summary.txt`.
+- **Latency distribution and D221 statistics correction.** D221 evidence is
+  restated with its true definitions: 8 baseline / 5 contention samples; at
+  n=5 p95 equals the maximum; assertion worst observed <150 ms (diagnostic,
+  not p99). The correct D221 improvement is median-to-median ~1,399x
+  (340,002 us -> 243 us); the prior 861x median-to-maximum comparison is
+  corrected in decisions/evidence/performance/TODO. Fresh D223 run
+  (`test-1798660649`): baseline 8 samples median 147 us / p95 166 / worst
+  166 us vs two overlapping slow readers 5 samples median 382 us / p95 486 /
+  worst 486 us, p95=max, 5/5 events delivered during the 420 ms storm and
+  worst <150 ms. This is the same bounded diagnostic test, not p99
+  certification.
+- **Measured validation (all bounded lab, sequential, all oom_kill=0, swap 0,
+  2 CPUs, 256 PIDs).** `doctor-1798660623` PASS
+  (`memory.max=17179869184`); `fmt-fix-1798660623` /
+  `fmt-1798660627` / `clippy-1798660631` PASS; focused adapter target via
+  `./lab/run shell -- cargo test --locked --offline --features lab-hooks -j 2
+  --test hypr_ipc_adapter -- --test-threads=2` `shell-1798660635` **32
+  passed / 0 failed** (8.24 s; `/lab/run` has no filtered `test` argument, so
+  the focused target uses the bounded shell entry point);
+  `test-1798660649` **892 passed / 0 failed / 57 ignored executions** across
+  67 result blocks (62 s, memory.peak 521,469,952 B);
+  `working-day-court-1798660719` and `-1798660746` **34 PASS / 12 SKIP / 6
+  BLOCKED / 0 FAIL across 52** under unchanged manifest v2 counts
+  (`verified_parity=0 implemented=34 partial=3 missing=5 environment_blocked=8
+  unverified=2 not_applicable=0`; 26.390/26.377 s; peaks 354,988,032 /
+  349,806,592 B); `omarchy-court-1798660780`, `-1798660879`, `-1798660966`
+  three consecutive **9 passed / 0 failed** (98.95/87.09/91.94 s; peaks
+  208,699,392 / 207,925,248 / 220,057,600 B);
+  `usability-court-1798661063` PASS (test 1/0, 8.90 s, peak 346,726,400 B);
+  `lock-court-1798661072` 4/0 (1.04 s); `lua-adapter-court-1798661073` 7/0
+  (15.39 s, peak 52,981,760 B); `budget-1798661089` `budget_verdict=PASS`
+  (13 s, memory.peak 460,967,936 B); `footprint-1798661102`
+  `budget_verdict=yes` (baseline RSS 5,004/6,144 KiB, same binaries, deps
+  64 normal / 70 all / 125 lock, `prod_diagnose_bytes=1815`,
+  `prod_diagnose_schema=yes`).
+- **Budgets tightened after deletion.** Authority **47,621/48,500** SLOC
+  unchanged in 49 files (`session/mod.rs` raw 6,911/6,920); adapter Rust
+  **12,401/12,650** (`pikes-compat-hypr.rs` 2,014, `pikes-compat-lua.rs`
+  3,070, `protocol.rs` 2,835, `hypr_ipc.rs` 1,459, `state.rs` 1,144,
+  `hyprctl.rs` 580, `policy.rs` 424, `rule_match.rs` 393); renderer
+  2,032/2,075; nested 1,268/1,300; client presentation 3,166/3,300; deployment
+  **66,488/67,800** SLOC. Authority stripped **4,446,904/4,470,000 B**
+  unchanged and unstripped 37,712,792 diagnostic; Lua adapter stripped
+  **1,158,296/1,185,000 B** unchanged and unstripped 6,533,376 diagnostic;
+  Hyprland adapter stripped **682,168/695,800 B** (was 683,368) and unstripped
+  3,883,224 diagnostic reference 3,960,000; deployment stripped
+  **6,287,368/6,388,800 B** (was 6,288,568); ready RSS budget 5,008/6,144 KiB
+  (footprint baseline 5,004/6,144 KiB); idle CPU 0 ns / 0 ctx. Deliberate
+  measured ceiling tightening (~2% headroom; unchanged absolute deployment
+  byte headroom): `ADAPTER_RUST_SLOC_BUDGET` 12,850 -> **12,650**,
+  `DEPLOYMENT_SLOC_BUDGET` 68,000 -> **67,800**,
+  `HYPR_ADAPTER_BINARY_STRIPPED_BYTES_BUDGET` 697,000 -> **695,800**,
+  `HYPR_ADAPTER_BINARY_UNSTRIPPED_BYTES_BUDGET` 3,035,000 -> **3,960,000**
+  (diagnostic reference), `DEPLOYMENT_STRIPPED_BYTES_BUDGET` 6,390,000 ->
+  **6,388,800**. No code moved/excluded/minified/obfuscated, no Lua file
+  split, no new crate/dependency/package.
+- **Remaining limitations/open.** Synchronous authority calls in request
+  handlers can still block the adapter loop up to `CTL_TIMEOUT=2 s` (explicitly
+  documented/tested, no fully nonblocking claim); the consistency hold is a
+  bounded same-pid proxy, not a response-application acknowledgement; D222 §B
+  (lock-test serial synchronisation, Atlas protocol classifications) and §D
+  subsequent programme items are not part of this increment; paired pinned
+  Hyprland differential oracle remains BLOCKED (no image-build authorization);
+  no physical GPU/DRM/seat/login/display/input-to-photon claim. Claim scope
+  remains `pikes_only`, software-headless 320x240.

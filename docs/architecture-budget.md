@@ -4325,3 +4325,49 @@ D56/D58/D59/D61/D62/D63/D64/D65/D66/D67/D68/D73/D82/D83/D84/D85/D86/D87/D88/D89/
   PASS; `lock-court-1798658271` 4/0; `lua-adapter-court-1798658276` 7/0;
   all oom_kill=0. Details in `docs/decisions.md` D221, `docs/evidence.md`
   D221 and `docs/contracts.md` §118.
+
+## D223 measured tightening — deleted speculative request framing and burst admission
+
+- **Scope.** External Hyprland adapter only (`src/bin/pikes-compat-hypr.rs`) plus
+  tests/docs; no authority, renderer, worker, Lua adapter, dependency, image or
+  diagnose-schema change. Deleted the speculative request framing machinery
+  (~204 lines) and adopted Hyprland `CUnixPeer::readRequest()` drain-to-EAGAIN/
+  EOF semantics with explicit kernel listener backlogs and 128 active request
+  slots.
+- **Measured fresh bounded lab (`budget-1798661089` PASS, 13 s,
+  memory.peak 460,967,936 B, oom_kill=0; `footprint-1798661102`
+  `budget_verdict=yes`, baseline RSS 5,004/6,144 KiB, deps 64/70/125,
+  `prod_diagnose_bytes=1815`).** Authority **47,621/48,500** SLOC unchanged in
+  49 files (`session/mod.rs` raw 6,911/6,920); adapter Rust **12,401/12,650**
+  (`pikes-compat-hypr.rs` 2,014, was 2,206; `pikes-compat-lua.rs` 3,070,
+  `protocol.rs` 2,835, `hypr_ipc.rs` 1,459, `state.rs` 1,144, `hyprctl.rs` 580,
+  `policy.rs` 424, `rule_match.rs` 393); Lua shim 2,129/2,200; renderer
+  2,032/2,075; nested 1,268/1,300; client presentation 3,166/3,300; deployment
+  **66,488/67,800** SLOC. Authority unstripped 37,712,792 diagnostic / stripped
+  **4,446,904/4,470,000 B** unchanged; Lua adapter unstripped 6,533,376
+  diagnostic / stripped **1,158,296/1,185,000 B** unchanged; Hyprland adapter
+  unstripped 3,883,224 diagnostic reference 3,960,000 / stripped
+  **682,168/695,800 B** (was 683,368/697,000); deployment stripped
+  **6,287,368/6,388,800 B** (was 6,288,568/6,390,000); ready RSS 5,008/6,144
+  KiB (budget) and 5,004/6,144 KiB baseline (footprint); idle 0 ns/0 ctx.
+- **Deliberate measured ceiling tightening (~2% headroom; unstripped reference
+  diagnostic only, unchanged absolute deployment-byte headroom).**
+  `ADAPTER_RUST_SLOC_BUDGET` 12,850 -> **12,650** (12,401 measured, 249
+  headroom), `DEPLOYMENT_SLOC_BUDGET` 68,000 -> **67,800** (66,488 measured,
+  1,312 headroom), `HYPR_ADAPTER_BINARY_STRIPPED_BYTES_BUDGET` 697,000 ->
+  **695,800** (682,168 measured, 13,632 B headroom),
+  `HYPR_ADAPTER_BINARY_UNSTRIPPED_BYTES_BUDGET` 3,035,000 -> **3,960,000**
+  (3,883,224 measured; diagnostic), `DEPLOYMENT_STRIPPED_BYTES_BUDGET`
+  6,390,000 -> **6,388,800** (6,287,368 measured, 101,432 B headroom). No code
+  moved/excluded/minified/obfuscated, no Lua file split, no new
+  crate/dependency/package. Other ceilings unchanged and passing.
+- **Validation summary.** `doctor-1798660623` PASS;
+  `fmt-fix-1798660623`/`fmt-1798660627`/`clippy-1798660631` PASS; focused
+  adapter `shell-1798660635` 32/0; `test-1798660649` 892 passed/0 failed/57
+  ignored; `working-day-court-1798660719`/`-1798660746` 34/12/6/0 across 52;
+  `omarchy-court-1798660780`/`-1798660879`/`-1798660966` 9/0 each;
+  `usability-court-1798661063` PASS; `lock-court-1798661072` 4/0;
+  `lua-adapter-court-1798661073` 7/0; `budget-1798661089` PASS;
+  `footprint-1798661102` `budget_verdict=yes`; all oom_kill=0. Details in
+  `docs/decisions.md` D223, `docs/evidence.md` D223 and `docs/contracts.md`
+  §119.

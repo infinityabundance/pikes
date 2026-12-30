@@ -1394,3 +1394,38 @@ and `docs/evidence.md` D221.
 - Part A describes the bounded lab only; Part B is a release requirement and
   is not a production-readiness, Hyprland-emulation or security-certification
   claim until its gates have fresh evidence.
+
+**D223 Hyprland-faithful request framing and bounded burst admission (D222 §A)
+update:** the external Hyprland adapter now drains request bytes to `EAGAIN`/EOF
+and treats the accumulated bytes as the request (pinned `CUnixPeer::readRequest()`
+semantics), deleting speculative completeness/known-request/settle machinery
+(~204 lines) around unchanged bounded nonblocking reads (1 KiB/iteration),
+4096-byte request cap, 500 ms admission deadline, 1000 ms write and 250 ms drain
+deadlines, and 4 KiB `SO_SNDBUF`. Paused partial writes are handled at drained
+`EAGAIN`; half-closed/large/oversized payloads remain bounded. Explicit kernel
+listen backlogs (256 request / 32 event) back 128 active request slots with
+fair `<=8` accepts / `<=4` handlers: 80 legitimate requests are served idle and
+under CPU contention (857/809 us), silent clients disconnect at the measured
+500 ms admission deadline under contention (not a guessed 50 ms), and explicit
+`err overloaded` occurs only at genuine active-slot exhaustion with recovery.
+Overlapping same-peer requests plus own event subscription regression proves
+unrelated subscriber delivery (674 us), fixed 250 ms hold not extended by
+overlap, and queued event delivery (~230,029 us) while both request slots stay
+open. Residual synchronous authority handlers (`fetch_snapshot` /
+`ctl_request_bounded`, `CTL_TIMEOUT=2 s`) remain an explicitly tested limitation
+(authority SIGSTOP: `j/monitors` 2,050 ms bounded, unrelated cached `j/status`
+1,750 ms, recovery after SIGCONT); no fully nonblocking claim. D221 statistics
+corrected to 8 baseline / 5 contention samples, p95=max at n=5, assertion
+worst<150 ms, median-to-median ~1,399x (not 861x median-to-max). Fresh
+bounded lab: `test-1798660649` 892/0/57, focused `shell-1798660635` 32/0,
+`working-day-court-1798660719`/`-1798660746` 34/12/6/0 across 52,
+`omarchy-court-1798660780`/`-1798660879`/`-1798660966` 9/0 each,
+`usability-court-1798661063` PASS, `lock-court-1798661072` 4/0,
+`lua-adapter-court-1798661073` 7/0, `budget-1798661089` PASS,
+`footprint-1798661102` `budget_verdict=yes`; budgets tightened after deletion
+(adapter Rust 12,401/12,650, deployment 66,488/67,800, Hyprland stripped
+682,168/695,800 B, deployment stripped 6,287,368/6,388,800 B, authority
+47,621/48,500 unchanged), all oom_kill=0, `field_count=76`, deps 64/70/125. No
+authority/renderer/worker/Lua-adapter/dependency/image/wire/schema change; D222
+§B remains open; paired Hyprland comparison remains BLOCKED. See
+`docs/contracts.md` §119 and `docs/decisions.md` D223.

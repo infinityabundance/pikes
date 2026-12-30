@@ -74,7 +74,7 @@ Rows group related consumer edges for readability. Each must become individual c
 
 | ID | Stock consumers / files | Required contract / owner | D186 / proof |
 |---|---|---|---|
-| I01 | Quickshell 0.3.2 connection.cpp; bin/omarchy-hyprland-monitor-watch:22; launch and restart callers | B R: $XDG_RUNTIME_DIR/hypr/$HYPRLAND_INSTANCE_SIGNATURE/{.socket.sock,.socket2.sock}; private session; framing, bounded backpressure, reconnect, truthful stable identity | P closed sockets; P D208 bounded generation-stamped `omarchy-watch` long-poll on the private ctl socket with event-driven adapter reconnect/backoff (no periodic ctl polling; full-close cancel/timeout bounded); O complete lifecycle including direct stock calls |
+| I01 | Quickshell 0.3.2 connection.cpp; bin/omarchy-hyprland-monitor-watch:22; launch and restart callers | B R: $XDG_RUNTIME_DIR/hypr/$HYPRLAND_INSTANCE_SIGNATURE/{.socket.sock,.socket2.sock}; private session; framing, bounded backpressure, reconnect, truthful stable identity | P closed sockets; P D208 bounded generation-stamped `omarchy-watch` long-poll on the private ctl socket with event-driven adapter reconnect/backoff (no periodic ctl polling; full-close cancel/timeout bounded); P D223 Hyprland-faithful read-until-EAGAIN/EOF request framing (speculative completeness/settle machinery removed, bounded 1 KiB/iteration reads and 4096-byte cap), explicit kernel listen backlog 256/128 active request slots with 80-request burst admission and explicit overload only at genuine active capacity; O complete lifecycle including direct stock calls |
 | I02 | omarchy-launch-or-focus:12–15; omarchy-capture-region:46–67; monitor scripts; dock | B/A R: clients / monitors (including all) / workspaces / status, field-level JSON; stable address joins with Wayland, current focus, geometry, monitor metadata | P four queries (D191 also closes `j/activeworkspace`/`cursorpos`; §92); D194 proves exact pinned `omarchy-hyprland-focus-app` `clients -j` join on `class`/`initialClass`/`initialTitle`/`focusHistoryID` driving `hl.dsp.focus({window=...})` through the private `hyprctl` shim (focus moved to `foot-two`, `focusHistoryID=0`); D195 adds no query fields but closes exact `hyprctl dispatch o.universal_paste` routing through the installed callback action alias for pinned `omarchy-clipboard-paste-text --universal` (I15); D197 proves real pinned `omarchy-hyprland-window-minimize`/`omarchy-dock` `clients -j` joins on `address`/`workspace.id`/`workspace.name`/`tags` for `special:minimized` hide/restore and truthful tag truth; D198 keeps `activewindow`/JSON focus truth on the active group member only (inactive members hidden/not active, no extra query fields); D199 makes `activewindow`/`clients` JSON `pinned:true|false` and `at`/`size` geometry truthful for the real `omarchy-hyprland-window-pop` address join; D202 adds truthful `j/layers` nested monitor/levels JSON from authority `LayerRegistry` (mapped surfaces, namespace/pid:0/x/y/w/h/monitor/monitorName/mapped/onscreen/order, synthetic deterministic address, locked onscreen false/unmap filtered) proven with a real SHM layer client and pinned `omarchy-debug-idle` jq shape; D205 makes `monitors -j` carry live authority `locked`/`lockPhase` (bounded `err monitors unavailable` instead of stale cache), `clients`/`activewindow`/`layers` carry verified accept-peer pids (mock/unverifiable honest 0), and fullscreen preserves exact 0=None/1=Maximized/2=Fullscreen; O `monitors all`/field parity, actual device/output state, physical device layout switching |
 | I03 | omarchy-hyprland-window-minimize, window-pop, window-width, transparency-toggle; capture-region, tray-context-menu, debug-idle | B/A R: activewindow, activeworkspace, cursorpos, layers, getprop; text/JSON flags used; no approximated stale fields | P D191 `j/activewindow`/`j/activeworkspace`/`cursorpos`(+`-j`) and shim; D194 proves pinned `omarchy-hyprland-window-tile` (omitted/explicit float off), `omarchy-hyprland-window-tiled-fullscreen-toggle` (`fullscreen_state` 0/2 + worker-recovery geometry), `omarchy-hyprland-window-width` geometry path (real relative resize restore `141`, notification effect BLOCKED) and maximized `fullscreen_state` client 1; D201/D202 close `getprop` closed subset and `layers -j`; D197 closes real pinned `omarchy-hyprland-window-minimize` (closed `hl.dsp.window.tag` -> authority `omarchy-tag-window` bounded D196 tags/idempotent remove/overflow; explicit-address `special:minimized` move `follow=false`; exact pinned `hyprctl eval` focus-template translation to closed `hl.dsp.focus({workspace})`, no Lua/pointer warp; hidden/restored pixel/geometry/focus/worker-SIGKILL proof); D199 closes the real pinned `omarchy-hyprland-window-pop` path through private `hyprctl` (`--batch` <=16 closed dispatch chunks producing one `ok`/bounded error line per command, closed pin/absolute resize/absolute move/center/alter_zorder/tag forms, exact `pinned`/`floating`/`at`/`size`/tags truth and lock/malformed refusal); D205 maps exact authority fullscreen mode 0/1/2 to both `fullscreen`/`fullscreenClient` and keeps live monitors lock truth; O plain forms, notification effect, non-focused/relative-vs-absolute legacy fallback dispatch (D201 closes getprop/set_prop opaque, D202 closes layers -j) |
 | I04 | omarchy-menu-keybindings:715; shell/Commons/Style.qml:509; KeyboardLayout.qml; restart shell; omarchy-restart-hyprctl:30-31; omarchy-restart-shell:36-37; omarchy-theme-set-herdr-machines:62; omarchy-hyprland-reload-guard:85-86 | B/A R: getoption keys and return types, devices, binds, instances, switchxkblayout; actual live data rather than synthetic keyboard and fixed values; mixed batch syntax | P bounded shim; D202 adds truthful single-entry `instances -j` (authority pid/wl_socket/session time + adapter signature), bounded `--instance <name>`/`0` current-instance matching (env or single-live discovery; wrong/malformed/mismatch fail closed), local `plugin list -j` `[]` for `omarchy-hyprland-workspace-layout-toggle:102-103`, and four closed boolean getoptions (`misc:disable_autoreload`/`debug:suppress_errors` dotted aliases, `decoration:blur:enabled`, `decoration:shadow:enabled`, truthful false) over additive bounded `omarchy-state` pid/wl_socket/session_time; D203 closes `omarchy-restart-hyprctl`'s `hyprctl --instance ... reload` through the bounded reload transaction with `--instance` matching; real-layer/instances/options tests and real-shell pinned jq/reload proof; D205 makes closed `getoption` values reflect live authority config/booleans/rounding/layout/keymap and refuses unknown option/layout/variant, and `devices -j` reports the installed keymap layout/variant/active_keymap truthfully (default us=`English (US)`, real input-source de(nodeadkeys)/fr; unknown keymap honest empty, never fabricated US); O exact batch mix, physical device enumeration/layout switching/IME, every bind surfaced, destructive restart/theme and reload-guard eval side effects |
@@ -887,3 +887,46 @@ diagnose-schema change; H07 remains partial/open (paired Hyprland reference
 BLOCKED, installed full stack/physical/long-running measurements absent). See
 `docs/contracts.md` §118, `docs/decisions.md` D221, `docs/evidence.md` D221
 and `docs/performance-atlas.md` §9.
+
+**D223 Hyprland-faithful request framing and bounded burst admission (D222 §A)
+update:** the external Hyprland adapter (`src/bin/pikes-compat-hypr.rs` only)
+now frames requests exactly as pinned Hyprland 0.57.2 `CUnixPeer::readRequest()`:
+drain readable bytes to `EAGAIN`/EOF and treat the accumulated bytes as the
+request. Deleted the speculative `request_complete`,
+`request_potentially_incomplete`, known-request/option/dispatch tables,
+completeness helpers and 40 ms settle timer (~204 lines). Bounded nonblocking
+reads (`<=1 KiB`/connection/iteration with pending-byte check at budget),
+4096-byte request cap, 500 ms admission deadline, 1000 ms write and 250 ms
+drain deadlines remain; paused partial writes are processed at drained `EAGAIN`
+(not guessed command boundaries), and half-closed/large/oversized payloads stay
+bounded. Burst admission uses explicit kernel listen backlogs
+(`REQUEST_LISTEN_BACKLOG=256`, event 32) and 128 active request slots with fair
+`<=8` accepts/`<=4` handlers per iteration; 80 legitimate requests are served
+idle/under CPU contention (857/809 us), silent clients disconnect at the
+measured 500 ms admission deadline under contention (not a guessed 50 ms), and
+explicit `err overloaded` occurs only when active slots are genuinely
+exhausted (128 slow Writing readers) with recovery. Overlapping-request plus
+own-event-subscription regression proves unrelated delivery (674 us), fixed
+250 ms same-peer hold not extended by overlap, and queued event delivery
+(~230,029 us) while both request slots remain open. The residual synchronous
+authority stall is explicitly tested (SIGSTOP authority: `j/monitors` 2,050 ms
+bounded, unrelated cached `j/status` delayed 1,750 ms, recovery after SIGCONT)
+and not claimed fully nonblocking. D221 statistics are corrected everywhere: 8
+baseline / 5 contention samples, p95=max at n=5, assertion worst<150 ms,
+median-to-median ~1,399x (not 861x median-to-max); fresh D223 run baseline
+147/166/166 us vs stress 382/486/486 us with 5/5 delivered. Budgets tightened
+after deletion: adapter Rust 12,401/12,650 (`pikes-compat-hypr.rs` 2,014),
+deployment 66,488/67,800, Hyprland stripped 682,168/695,800 B, deployment
+stripped 6,287,368/6,388,800 B, authority 47,621/48,500 unchanged. Fresh
+bounded lab: `doctor-1798660623` PASS, `fmt-fix-1798660623`/`fmt-1798660627`/
+`clippy-1798660631` PASS, focused `shell-1798660635` 32/0, `test-1798660649`
+892/0/57, `working-day-court-1798660719`/`-1798660746` 34/12/6/0 across 52,
+`omarchy-court-1798660780`/`-1798660879`/`-1798660966` 9/0 each,
+`usability-court-1798661063` PASS, `lock-court-1798661072` 4/0,
+`lua-adapter-court-1798661073` 7/0, `budget-1798661089` PASS,
+`footprint-1798661102` `budget_verdict=yes`, all oom_kill=0, `field_count=76`,
+deps 64/70/125. No authority/renderer/worker/Lua-adapter/dependency/image/
+wire/diagnose-schema change; D222 §B lock synchronisation/Atlas classifications
+remain open; paired pinned Hyprland differential oracle remains BLOCKED. See
+`docs/contracts.md` §119, `docs/decisions.md` D223, `docs/evidence.md` D223
+and `docs/performance-atlas.md` §10.

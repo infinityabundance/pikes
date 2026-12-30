@@ -13931,10 +13931,14 @@ three-boundary deployment accounting (D219)
   `src/bin/pikes-compat-hypr.rs`.
 
 ## 118. Bounded fair nonblocking IPC reactor, seven-way acceptance manifest and
-accounting refinements (D221)
+accounting refinements (D221; framing/admission superseded by D223 §119)
 
 - **External Hyprland IPC reactor contract (`src/bin/pikes-compat-hypr.rs`
-only).** Every accepted request and event connection is a bounded nonblocking
+only).** The D223 contract in §119 supersedes the request-completeness/settle
+machinery and the fixed 16-request ceiling described below with Hyprland
+read-until-EAGAIN/EOF framing and explicit kernel listen backlog plus 128
+active request slots; the remaining D221 reactor, event-queue, consistency-hold
+and accounting terms stay in force. Every accepted request and event connection is a bounded nonblocking
 state machine; no blocking client response write or 500 ms write-timeout stall
 remains. Request connections (ceiling 16) move through `Reading -> Ready ->
 Writing -> Draining` with nonblocking reads and writes driven by `poll(2)`
@@ -14042,3 +14046,103 @@ headroom, documented in `lab/budgets.env`): `ADAPTER_RUST_SLOC_BUDGET
 measured); unstripped reference 3,035,000 B (2,972,032 measured, diagnostic
 only). No code was minified/compressed/obfuscated, no authority/renderer/
 dependency/diagnose-schema change (field_count=76, deps 64/70/125).
+
+## 119. Hyprland-faithful request framing, bounded burst admission and residual
+synchronous authority stall (D223)
+
+- **Request framing contract (`src/bin/pikes-compat-hypr.rs` only).** Request
+  framing now matches pinned Hyprland 0.57.2 `CUnixPeer::readRequest()`: readable
+  bytes are drained until the nonblocking socket reaches `EAGAIN` or EOF, and
+  the accumulated bytes are the request. The speculative frame machinery is
+  deleted: `request_complete`, `request_potentially_incomplete`,
+  `KNOWN_EXACT_REQUESTS`, `KNOWN_OPTION_NAMES`, `DISPATCH_COMMAND_PREFIXES`,
+  `dispatch_expression_complete`, `dispatch_expression_might_extend` and the
+  40 ms `REQUEST_SETTLE_TIMEOUT`. A write followed by a pause is processed as
+  the request once the available bytes are drained to `EAGAIN` (not combined
+  with later bytes and not delayed to a guessed command boundary); a partial
+  paused query such as `j/sta` is answered as unknown, and a partial paused
+  dispatch is refused promptly. Bounded nonblocking reads/fairness remain
+  (`<=1 KiB` per connection per iteration with a zero-timeout pending-byte
+  check so an exact-budget boundary is still classified at `EAGAIN`), request
+  bytes are capped at `hypr::MAX_REQUEST_BYTES` (4096) with oversized payloads
+  answered `invalid request`, and the 500 ms accept-to-receive deadline remains
+  for empty/non-draining clients. Complete payloads require no newline or
+  half-close; half-closed complete/incomplete payloads still receive bounded
+  responses. One request per connection and bounded writes are unchanged
+  (large responses remain the D221 nonblocking POLLOUT path).
+- **Burst admission and kernel backlog contract.** Request and event listeners
+  are bound with explicit kernel listen backlogs (`REQUEST_LISTEN_BACKLOG=256`,
+  `EVENT_LISTEN_BACKLOG=32`, via existing `rustix::net::listen`) and the active
+  request ceiling is `MAX_REQUEST_CLIENTS=128` (was 16); fair per-iteration
+  budgets remain `<=8` accepts and `<=4` handlers. A burst of 80 legitimate
+  connections opened before their requests is accepted and served (idle and
+  under two-thread CPU contention) with no overload/eviction marker. At the
+  active ceiling, only the oldest silently empty `Reading` connection (empty
+  buffer and no readable bytes) or oldest `Draining` connection is evicted; a
+  live `Reading`/`Ready`/`Writing` slot is not treated as stalled, and when no
+  evictable slot exists the new request receives explicit `err overloaded` +
+  `event request_overload_rejected` (genuine active capacity exhaustion; 128
+  slow `Writing` readers are rejected and recovered after release). Silent
+  empty clients are disconnected at the fixed 500 ms admission deadline, not a
+  guessed 50 ms grace: measured under CPU contention as ~500 ms
+  (`hypr_ipc_stalled_client_admission_deadline_measured_under_cpu_contention`,
+  artifact `d223-stalled-eviction.txt`). Response write 1000 ms, post-write
+  drain 250 ms, event ceiling 8, 64 KiB event queues, 4 KiB `SO_SNDBUF` and
+  the D208 watch feed are unchanged.
+- **Overlapping requests plus own event subscription.** A regression test
+  drives two overlapping same-process `j/clients` requests (large unread
+  responses keeping both request slots active) while the same process also has
+  an event subscriber and a separate-process subscriber: the unrelated
+  subscriber receives the title event promptly (`unrelated_latency_us=674`),
+  the same-peer subscriber stays held during the active hold and receives the
+  queued event after the fixed 250 ms deadline even though both requests remain
+  open/unread (`own_held_latency_us=230029`, `d223-hold-overlap.txt`). The hold
+  is still keyed by `SO_PEERCRED` pid, anchored at first response, never
+  extended by overlapping requests, and cleared only when queued events flush;
+  closure remains a bounded proxy, not proof of response application.
+- **Residual synchronous authority stall (explicit limitation).** Request
+  handlers still call synchronous `fetch_snapshot(&opts.runtime_dir)`
+  (`ctl_request_bounded("omarchy-state", CTL_TIMEOUT)`) and
+  `ctl_request_bounded(..., CTL_TIMEOUT)` for dispatch/configerrors with
+  `CTL_TIMEOUT=2 s`; the external socket path is nonblocking but a delayed
+  authority response stalls the adapter event loop up to that deadline. This
+  increment does **not** claim fully nonblocking operation. A regression test
+  (`hypr_ipc_synchronous_authority_stall_is_observable_and_bounded`) stops the
+  authority with `SIGSTOP`, sends `j/monitors`, and proves an unrelated cached
+  `j/status` is observably delayed (`unrelated_status_elapsed_ms=1750`) while
+  the stalled request finishes bounded (`monitors_request_elapsed_ms=2050`),
+  both respond truthfully (`err monitors unavailable`/cached status), and
+  recovery works after `SIGCONT` (`d223-authority-stall.txt`). Required end
+  state remains: serve read queries from a generation-stamped watch snapshot,
+  submit mutations as asynchronous authority transactions with per-client
+  association/order/security checks, and keep unrelated sockets serviced
+  without adding another IPC subsystem.
+- **Statistics precision correction.** Every D221 contention report uses 8
+  baseline and 5 contention samples; at n=5 p95 equals the maximum; the
+  assertion is worst observed latency <150 ms (diagnostic, not p99
+  certification). The correct improvement is median-to-median ~1,399x
+  (340,002 us -> 243 us); 861x was a median-to-maximum comparison and is not
+  reported as the improvement. Fresh D223 run (`test-1798660649`) measured
+  baseline median 147 us / p95 166 / worst 166 us vs stress median 382 us /
+  p95 486 / worst 486 us with 5/5 events delivered during the storm, p95=max,
+  worst<150 ms.
+- **Measured budgets after deletion.** `ADAPTER_RUST_SLOC_BUDGET 12,650`
+  (12,401 measured; `pikes-compat-hypr.rs` 2,014, was 2,206),
+  `DEPLOYMENT_SLOC_BUDGET 67,800` (66,488 measured),
+  `HYPR_ADAPTER_BINARY_STRIPPED_BYTES_BUDGET 695,800` (682,168 measured),
+  `HYPR_ADAPTER_BINARY_UNSTRIPPED_BYTES_BUDGET 3,960,000` (diagnostic reference;
+  3,883,224 measured) and `DEPLOYMENT_STRIPPED_BYTES_BUDGET 6,388,800`
+  (6,287,368 measured); authority 47,621/48,500 SLOC and 4,446,904/4,470,000 B
+  stripped are unchanged. Fresh bounded lab: `doctor-1798660623` PASS;
+  `fmt-fix-1798660623`/`fmt-1798660627`/`clippy-1798660631` PASS;
+  focused adapter `shell-1798660635` 32/0; `test-1798660649` **892 passed /
+  0 failed / 57 ignored executions**; `working-day-court-1798660719` /
+  `-1798660746` **34/12/6/0 across 52**; `omarchy-court-1798660780` /
+  `-1798660879` / `-1798660966` three consecutive **9/0**;
+  `usability-court-1798661063` PASS; `lock-court-1798661072` 4/0;
+  `lua-adapter-court-1798661073` 7/0; `budget-1798661089` PASS
+  (`budget_verdict=PASS`, peak 460,967,936 B, 13 s, oom_kill=0);
+  `footprint-1798661102` `budget_verdict=yes` (baseline RSS 5,004/6,144 KiB,
+  deps 64/70/125, `prod_diagnose_bytes=1815`), all oom_kill=0. No authority,
+  renderer, Lua adapter, dependency, image, protocol wire or diagnose schema
+  change. D222 §B lock synchronisation/Atlas classifications remain open.

@@ -13,8 +13,9 @@ use std::os::unix::fs::{symlink, DirBuilderExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc;
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -24,8 +25,13 @@ use common::{
 };
 use pikes::core::control::JsonValue;
 use rustix::net::sockopt::set_socket_recv_buffer_size;
+use rustix::process::{kill_process, Pid, Signal};
 
 const T: Duration = Duration::from_secs(10);
+// Mirrors the bounded review/reference capacity documented in D223; bursts up
+// to this capacity are served directly while the kernel backlog absorbs the
+// connect burst.
+const REQUEST_CLIENT_CAPACITY: usize = 128;
 const COL_A: [u8; 4] = [0x10, 0x20, 0x30, 0xFF];
 const COL_B: [u8; 4] = [0x40, 0x50, 0x60, 0xFF];
 const LOCK_COL: [u8; 4] = [0x12, 0x34, 0x56, 0xFF];
@@ -4768,7 +4774,7 @@ fn hypr_ipc_slow_request_readers_do_not_delay_unrelated_event_subscriber() {
     let baseline = summarize_latency_us(&baseline_us);
     let stress = summarize_latency_us(&stress_us);
     let summary = format!(
-        "court=hypr-ipc-reactor-d221\nresult=PASS\nbackend=software-headless\ninterval_ms=20\nbaseline_samples={} baseline_median_us={} baseline_p95_us={} baseline_worst_us={}\nstress_samples={} stress_median_us={} stress_p95_us={} stress_worst_us={}\nslow_readers=2 storm_duration_ms=420 stagger_ms=60\n",
+        "court=hypr-ipc-reactor-d221\nresult=PASS\nbackend=software-headless\ninterval_ms=20\nbaseline_samples={} baseline_median_us={} baseline_p95_us={} baseline_worst_us={}\nstress_samples={} stress_median_us={} stress_p95_us={} stress_worst_us={}\np95_equals_max={} assertion=stress_worst_us_lt_150000\nslow_readers=2 storm_duration_ms=420 stagger_ms=60\n",
         baseline.samples,
         baseline.median_us,
         baseline.p95_us,
@@ -4776,10 +4782,9 @@ fn hypr_ipc_slow_request_readers_do_not_delay_unrelated_event_subscriber() {
         stress.samples,
         stress.median_us,
         stress.p95_us,
-        stress.worst_us
+        stress.worst_us,
+        stress.p95_us == stress.worst_us
     );
-    write_test_artifact("d221-ipc-latency-summary.txt", &summary);
-    println!("d221_ipc_latency {summary}");
     drop(events);
     sess.quit();
     assert_eq!(
@@ -4792,6 +4797,8 @@ fn hypr_ipc_slow_request_readers_do_not_delay_unrelated_event_subscriber() {
         stress.worst_us,
         baseline.median_us
     );
+    write_test_artifact("d221-ipc-latency-summary.txt", &summary);
+    println!("d221_ipc_latency {summary}");
 }
 
 fn fragmented_request(
@@ -4822,51 +4829,163 @@ fn fragmented_request(
     Ok((String::from_utf8(out).map_err(|e| e.to_string())?, elapsed))
 }
 
+fn stopped_request(
+    path: &Path,
+    bytes: &[u8],
+    pause: Duration,
+    timeout: Duration,
+) -> Result<(String, Duration), String> {
+    let mut stream = UnixStream::connect(path).map_err(|e| e.to_string())?;
+    stream
+        .set_read_timeout(Some(timeout))
+        .map_err(|e| e.to_string())?;
+    stream
+        .set_write_timeout(Some(timeout))
+        .map_err(|e| e.to_string())?;
+    let started = Instant::now();
+    stream.write_all(bytes).map_err(|e| e.to_string())?;
+    stream.flush().map_err(|e| e.to_string())?;
+    thread::sleep(pause);
+    let mut out = Vec::new();
+    stream.read_to_end(&mut out).map_err(|e| e.to_string())?;
+    let elapsed = started.elapsed();
+    Ok((String::from_utf8(out).map_err(|e| e.to_string())?, elapsed))
+}
+
+fn timed_raw_request(
+    path: &Path,
+    bytes: &[u8],
+    timeout: Duration,
+) -> Result<(String, Duration), String> {
+    let mut stream = UnixStream::connect(path).map_err(|e| e.to_string())?;
+    stream
+        .set_read_timeout(Some(timeout))
+        .map_err(|e| e.to_string())?;
+    stream
+        .set_write_timeout(Some(timeout))
+        .map_err(|e| e.to_string())?;
+    let started = Instant::now();
+    stream.write_all(bytes).map_err(|e| e.to_string())?;
+    stream.flush().map_err(|e| e.to_string())?;
+    let mut out = Vec::new();
+    stream.read_to_end(&mut out).map_err(|e| e.to_string())?;
+    let elapsed = started.elapsed();
+    Ok((String::from_utf8(out).map_err(|e| e.to_string())?, elapsed))
+}
+
+struct CpuContention {
+    stop: Arc<AtomicBool>,
+    handles: Vec<thread::JoinHandle<()>>,
+}
+
+impl CpuContention {
+    fn start() -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        let handles = (0..2)
+            .map(|_| {
+                let stop = Arc::clone(&stop);
+                thread::spawn(move || {
+                    while !stop.load(Ordering::Relaxed) {
+                        std::hint::spin_loop();
+                    }
+                })
+            })
+            .collect();
+        Self { stop, handles }
+    }
+}
+
+impl Drop for CpuContention {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        for handle in self.handles.drain(..) {
+            let _ = handle.join();
+        }
+    }
+}
+
+struct StoppedAuthority {
+    pid: Pid,
+}
+
+impl StoppedAuthority {
+    fn stop(sess: &SessionProc) -> Self {
+        let pid = Pid::from_raw(sess.pid as i32).expect("authority pid");
+        kill_process(pid, Signal::STOP).expect("stop authority");
+        let guard = Self { pid };
+        wait_until(
+            || {
+                fs::read_to_string(format!("/proc/{}/status", sess.pid))
+                    .map(|status| {
+                        status.lines().any(|line| {
+                            line.strip_prefix("State:")
+                                .is_some_and(|state| state.trim_start().starts_with('T'))
+                        })
+                    })
+                    .unwrap_or(false)
+            },
+            T,
+            "authority stopped",
+        )
+        .expect("authority entered stopped state");
+        guard
+    }
+}
+
+impl Drop for StoppedAuthority {
+    fn drop(&mut self) {
+        let _ = kill_process(self.pid, Signal::CONT);
+    }
+}
+
 #[test]
 fn hypr_ipc_stalled_request_clients_do_not_block_healthy_requests_or_events() {
     let mut sess = SessionProc::launch_wm(1000, 3000, None);
     sess.wait_epoch_running(1, T);
     let xdg = create_private_xdg(&sess);
-    let signature = format!("hypr-d221-stalled-{}", std::process::id());
+    let signature = format!("hypr-d223-stalled-{}", std::process::id());
     let adapter = AdapterProc::spawn_with_interval(&sess, &xdg, &signature, Some(20));
     let mut events = EventReader::connect(&adapter.event_socket);
     let mut client = WmFixtureClient::connect(&sess.socket_path, true).expect("connect client");
-    client.set_title("d221-stalled-base");
-    client.set_app_id("d221.stalled");
+    client.set_title("d223-stalled-base");
+    client.set_app_id("d223.stalled");
     client
         .commit_solid(COL_A, 320, 240, T)
         .expect("commit client");
     events.wait_line(|line| line.starts_with("openwindow>>"), "openwindow");
     events.clear();
 
-    let silent: Vec<UnixStream> = (0..16)
+    // Exceed the active ceiling so kernel backlog plus oldest-silent eviction
+    // keeps a slot available for healthy requests.
+    let mut silent: Vec<UnixStream> = (0..REQUEST_CLIENT_CAPACITY + 32)
         .map(|_| UnixStream::connect(&adapter.request_socket).expect("connect silent request"))
         .collect();
-    thread::sleep(Duration::from_millis(60));
+    thread::sleep(Duration::from_millis(120));
 
     let started = Instant::now();
     let response = adapter.request("j/status", false);
     assert_eq!(response, STATUS_JSON);
     assert!(
         started.elapsed() < Duration::from_millis(250),
-        "healthy request blocked by 16 silent connections: {:?}",
+        "healthy request blocked by silent connections: {:?}",
         started.elapsed()
     );
     let started = Instant::now();
-    client.set_title("d221-stalled-title-1");
+    client.set_title("d223-stalled-title-1");
     events.wait_line(
-        |line| {
-            line == "windowtitlev2>>0x1,d221-stalled-title-1" || line.starts_with("windowtitlev2>>")
-        },
+        |line| line.starts_with("windowtitlev2>>"),
         "title event with silent connections",
     );
     assert!(
         started.elapsed() < Duration::from_millis(300),
-        "event blocked by 16 silent connections: {:?}",
+        "event blocked by silent connections: {:?}",
         started.elapsed()
     );
     events.clear();
 
+    // Reference framing: available bytes are drained to EAGAIN and treated as
+    // the request; a paused partial write is answered immediately rather than
+    // remaining stalled until a receive deadline.
     let mut partial =
         UnixStream::connect(&adapter.request_socket).expect("connect partial request");
     partial
@@ -4876,45 +4995,39 @@ fn hypr_ipc_stalled_request_clients_do_not_block_healthy_requests_or_events() {
         .write_all(b"dispatch o.workspaces.focus(2, \"HEADLESS-1")
         .expect("write partial request");
     partial.flush().expect("flush partial request");
-    thread::sleep(Duration::from_millis(40));
+    let started = Instant::now();
+    let mut partial_out = Vec::new();
+    partial
+        .read_to_end(&mut partial_out)
+        .expect("read partial response");
+    let partial_text = String::from_utf8(partial_out).expect("partial response utf8");
+    assert!(
+        !partial_text.is_empty()
+            && partial_text != "ok"
+            && started.elapsed() < Duration::from_millis(300),
+        "paused partial request response={partial_text:?} elapsed={:?}",
+        started.elapsed()
+    );
 
     let started = Instant::now();
     assert_eq!(adapter.request("j/status", false), STATUS_JSON);
     assert!(
         started.elapsed() < Duration::from_millis(250),
-        "healthy request blocked by incomplete request: {:?}",
+        "healthy request blocked by paused partial request: {:?}",
         started.elapsed()
     );
     let started = Instant::now();
-    client.set_title("d221-stalled-title-2");
+    client.set_title("d223-stalled-title-2");
     events.wait_line(
-        |line| {
-            line == "windowtitlev2>>0x1,d221-stalled-title-2" || line.starts_with("windowtitlev2>>")
-        },
-        "title event with incomplete request",
+        |line| line.starts_with("windowtitlev2>>"),
+        "title event after partial request",
     );
     assert!(
         started.elapsed() < Duration::from_millis(300),
-        "event blocked by incomplete request: {:?}",
+        "event blocked by partial request: {:?}",
         started.elapsed()
     );
 
-    wait_until(
-        || {
-            fs::read_to_string(&adapter.log_path)
-                .unwrap_or_default()
-                .contains("event request_stalled_disconnected reason=receive_timeout")
-        },
-        T,
-        "partial stalled request disconnected at bounded receive deadline",
-    )
-    .expect("partial request deadline");
-    let mut probe = [0u8; 16];
-    match partial.read(&mut probe) {
-        Ok(0) => {}
-        Err(_) => {}
-        Ok(n) => panic!("stalled partial connection remained open and sent {n} bytes"),
-    }
     wait_until(
         || {
             fs::read_to_string(&adapter.log_path)
@@ -4925,6 +5038,27 @@ fn hypr_ipc_stalled_request_clients_do_not_block_healthy_requests_or_events() {
         "silent connections beyond the ceiling evicted for healthy requests",
     )
     .expect("ceiling eviction");
+    wait_until(
+        || {
+            fs::read_to_string(&adapter.log_path)
+                .unwrap_or_default()
+                .matches("event request_stalled_disconnected reason=admission_timeout")
+                .count()
+                >= REQUEST_CLIENT_CAPACITY - 16
+        },
+        T,
+        "silent clients disconnected at bounded admission deadline",
+    )
+    .expect("admission deadline");
+    let mut probe = [0u8; 16];
+    silent[0]
+        .set_read_timeout(Some(Duration::from_millis(500)))
+        .expect("stalled probe timeout");
+    match silent[0].read(&mut probe) {
+        Ok(0) => {}
+        Err(_) => {}
+        Ok(n) => panic!("stalled silent connection remained open and sent {n} bytes"),
+    }
     drop(silent);
     sess.quit();
 }
@@ -4934,43 +5068,56 @@ fn hypr_ipc_fragmented_half_closed_and_unknown_requests_are_prompt() {
     let mut sess = SessionProc::launch_wm(1000, 3000, None);
     sess.wait_epoch_running(1, T);
     let xdg = create_private_xdg(&sess);
-    let signature = format!("hypr-d221-frag-{}", std::process::id());
+    let signature = format!("hypr-d223-frag-{}", std::process::id());
     let adapter = AdapterProc::spawn_with_interval(&sess, &xdg, &signature, Some(20));
 
-    let cases: Vec<(Vec<&[u8]>, bool, &str)> = vec![
-        (vec![b"j/sta", b"tus"], false, STATUS_JSON),
-        (vec![b"j/acti", b"vewindow"], true, "{}"),
-        (
-            vec![b"j/getoption ", b"general:ga", b"ps_out"],
-            false,
-            "\"option\":\"general:gaps_out\"",
-        ),
-        (
-            vec![b"dispatch o.workspaces.focus(", b"1, \"HEADLESS", b"-1\")"],
-            false,
-            "ok",
-        ),
-        (vec![b"j/cli", b"ents"], true, "[]"),
-    ];
-    for (fragments, shutdown_write, expected) in cases {
-        let (response, elapsed) = fragmented_request(
-            &adapter.request_socket,
-            &fragments,
-            shutdown_write,
-            Duration::from_secs(5),
-        )
-        .unwrap_or_else(|e| panic!("fragmented request {fragments:?}: {e}"));
+    // A write followed by a pause is one request at EAGAIN: available bytes
+    // are classified as-is, not combined with bytes written later.
+    let (response, elapsed) = stopped_request(
+        &adapter.request_socket,
+        b"j/sta",
+        Duration::from_millis(80),
+        Duration::from_secs(5),
+    )
+    .expect("paused partial query");
+    assert_eq!(response, "unknown request");
+    assert!(elapsed < Duration::from_millis(300));
+    let (response, elapsed) = stopped_request(
+        &adapter.request_socket,
+        b"dispatch o.workspaces.focus(2, \"HEADLESS-1",
+        Duration::from_millis(80),
+        Duration::from_secs(5),
+    )
+    .expect("paused partial dispatch");
+    assert!(!response.is_empty() && response != "ok");
+    assert!(elapsed < Duration::from_millis(300));
+
+    // Complete payloads need neither a newline nor a half-close.
+    for request in ["j/status", "j/activewindow", "j/clients"] {
+        let started = Instant::now();
+        let response = adapter.request(request, false);
+        let elapsed = started.elapsed();
         assert!(
-            response.contains(expected),
-            "fragmented request {fragments:?} response={response:?} expected {expected:?}"
+            !response.is_empty(),
+            "empty response for complete request {request}"
         );
         assert!(
-            elapsed < Duration::from_millis(300),
-            "fragmented request {fragments:?} delayed: {elapsed:?}"
+            elapsed < Duration::from_millis(250),
+            "complete request {request} delayed: {elapsed:?}"
         );
     }
 
-    // Half-closing an incomplete request yields a bounded response promptly.
+    // Half-closing complete and incomplete payloads yields bounded responses
+    // promptly.
+    let (response, elapsed) = fragmented_request(
+        &adapter.request_socket,
+        &[b"j/status"],
+        true,
+        Duration::from_secs(5),
+    )
+    .expect("half-closed complete request");
+    assert_eq!(response, STATUS_JSON);
+    assert!(elapsed < Duration::from_millis(300));
     let (response, elapsed) = fragmented_request(
         &adapter.request_socket,
         &[b"j/cli"],
@@ -4978,13 +5125,27 @@ fn hypr_ipc_fragmented_half_closed_and_unknown_requests_are_prompt() {
         Duration::from_secs(5),
     )
     .expect("half-closed incomplete request");
-    assert!(
-        !response.is_empty() && elapsed < Duration::from_millis(300),
-        "half-closed incomplete request response={response:?} elapsed={elapsed:?}"
-    );
+    assert!(!response.is_empty() && response != "[]");
+    assert!(elapsed < Duration::from_millis(300));
 
-    // Unknown query and malformed dispatch are answered by the bounded settle
-    // timer instead of waiting for a multi-second completeness timeout.
+    // Requests larger than the per-iteration read budget accumulate until
+    // EAGAIN and remain bounded.
+    let long = format!("j/getoption {}", "a".repeat(3000));
+    let (response, elapsed) = timed_raw_request(
+        &adapter.request_socket,
+        long.as_bytes(),
+        Duration::from_secs(5),
+    )
+    .expect("large request");
+    assert_eq!(response, "unsupported request");
+    assert!(elapsed < Duration::from_millis(500));
+    let oversized = vec![b'a'; 5000];
+    let (response, elapsed) =
+        timed_raw_request(&adapter.request_socket, &oversized, Duration::from_secs(5))
+            .expect("oversized request");
+    assert_eq!(response, "invalid request");
+    assert!(elapsed < Duration::from_millis(500));
+
     for request in ["j/bogus", "dispatch o.universal_paste extra"] {
         let started = Instant::now();
         let response = adapter.request(request, false);
@@ -4995,14 +5156,6 @@ fn hypr_ipc_fragmented_half_closed_and_unknown_requests_are_prompt() {
             "unrecognized request {request} delayed: {elapsed:?}"
         );
     }
-    let (response, elapsed) = fragmented_request(
-        &adapter.request_socket,
-        &[b"j/bo", b"gus"],
-        false,
-        Duration::from_secs(5),
-    )
-    .expect("fragmented unknown query");
-    assert!(!response.is_empty() && elapsed < Duration::from_millis(300));
     sess.quit();
 }
 
@@ -5092,9 +5245,9 @@ fn hypr_ipc_request_connection_saturation_rejects_overload_and_recovers() {
     let mut sess = SessionProc::launch_wm(1000, 3000, None);
     sess.wait_epoch_running(1, T);
     let xdg = create_private_xdg(&sess);
-    let signature = format!("hypr-d221-overload-{}", std::process::id());
+    let signature = format!("hypr-d223-overload-{}", std::process::id());
     let adapter = AdapterProc::spawn_with_interval(&sess, &xdg, &signature, Some(20));
-    let windows = spawn_plain_windows(&sess, 16, "d221-overload");
+    let windows = spawn_plain_windows(&sess, 32, "d223-overload");
     let full = wait_request(
         &adapter,
         "j/clients",
@@ -5108,7 +5261,7 @@ fn hypr_ipc_request_connection_saturation_rejects_overload_and_recovers() {
     );
 
     let mut slow = Vec::new();
-    for _ in 0..16 {
+    for _ in 0..REQUEST_CLIENT_CAPACITY {
         let mut stream =
             UnixStream::connect(&adapter.request_socket).expect("connect saturated reader");
         set_socket_recv_buffer_size(&stream, 2048).expect("small saturated buffer");
@@ -5119,7 +5272,15 @@ fn hypr_ipc_request_connection_saturation_rejects_overload_and_recovers() {
         stream.flush().expect("saturated flush");
         slow.push(stream);
     }
-    thread::sleep(Duration::from_millis(200));
+    // Read one byte from each response to synchronise on all active slots
+    // being genuine slow Writing clients (the response is far larger than the
+    // bounded kernel buffers, so none can finish).
+    for stream in &mut slow {
+        let mut byte = [0u8; 1];
+        stream
+            .read_exact(&mut byte)
+            .expect("saturated response started");
+    }
     let started = Instant::now();
     let mut extra = UnixStream::connect(&adapter.request_socket).expect("connect extra request");
     extra
@@ -5146,8 +5307,296 @@ fn hypr_ipc_request_connection_saturation_rejects_overload_and_recovers() {
     .expect("overload rejection log");
 
     drop(slow);
-    thread::sleep(Duration::from_millis(60));
+    thread::sleep(Duration::from_millis(80));
     assert_eq!(adapter.request("j/status", false), STATUS_JSON);
+    // Recovery under sustained contention: the same adapter serves a full
+    // legitimate burst after the stalled clients release their slots.
+    let (burst, _) = request_burst(&adapter.request_socket, 80);
+    assert_eq!(burst, 80);
+    sess.quit();
+}
+
+fn request_burst(socket: &Path, count: usize) -> (usize, Duration) {
+    let mut streams = Vec::with_capacity(count);
+    for _ in 0..count {
+        let stream = UnixStream::connect(socket).expect("connect burst request");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .expect("burst read timeout");
+        stream
+            .set_write_timeout(Some(Duration::from_secs(10)))
+            .expect("burst write timeout");
+        streams.push(stream);
+    }
+    let started = Instant::now();
+    for stream in &mut streams {
+        stream.write_all(b"j/status").expect("burst write");
+        stream.flush().expect("burst flush");
+    }
+    let mut ok = 0usize;
+    for stream in &mut streams {
+        let mut out = String::new();
+        stream.read_to_string(&mut out).expect("burst read");
+        if out == STATUS_JSON {
+            ok += 1;
+        } else {
+            eprintln!("burst request returned unexpected response: {out:?}");
+        }
+    }
+    (ok, started.elapsed())
+}
+
+#[test]
+fn hypr_ipc_burst_of_80_requests_all_served_within_backlog() {
+    let mut sess = SessionProc::launch_wm(1000, 3000, None);
+    sess.wait_epoch_running(1, T);
+    let xdg = create_private_xdg(&sess);
+    let signature = format!("hypr-d223-burst-{}", std::process::id());
+    let adapter = AdapterProc::spawn_with_interval(&sess, &xdg, &signature, Some(20));
+
+    // 80 legitimate connections are opened before their requests are written,
+    // so the kernel listen backlog absorbs the connect burst while the
+    // adapter accepts fairly at its bounded per-iteration budget.
+    let (ok, elapsed) = request_burst(&adapter.request_socket, 80);
+    assert_eq!(ok, 80, "all 80 legitimate burst requests must be served");
+    assert!(
+        elapsed < Duration::from_secs(3),
+        "80-request burst delayed: {elapsed:?}"
+    );
+    let log = fs::read_to_string(&adapter.log_path).unwrap_or_default();
+    assert!(
+        !log.contains("event request_overload_rejected") && !log.contains("event request_evicted"),
+        "legitimate 80-request burst must not hit overload or eviction:\n{log}"
+    );
+
+    let contention = CpuContention::start();
+    let (ok, contended_elapsed) = request_burst(&adapter.request_socket, 80);
+    drop(contention);
+    assert_eq!(ok, 80, "all 80 contended burst requests must be served");
+    assert!(
+        contended_elapsed < Duration::from_secs(5),
+        "contended burst delayed: {contended_elapsed:?}"
+    );
+    let summary = format!(
+        "court=hypr-ipc-burst-d223\nresult=PASS\nbackend=software-headless\nburst=80\nidle_elapsed_us={}\ncontended_elapsed_us={}\nbacklog=256\nactive_ceiling=128\n",
+        elapsed.as_micros(),
+        contended_elapsed.as_micros()
+    );
+    write_test_artifact("d223-burst-admission.txt", &summary);
+    println!("d223_burst {summary}");
+    assert_eq!(adapter.request("j/status", false), STATUS_JSON);
+    sess.quit();
+}
+
+#[test]
+fn hypr_ipc_stalled_client_admission_deadline_measured_under_cpu_contention() {
+    let mut sess = SessionProc::launch_wm(1000, 3000, None);
+    sess.wait_epoch_running(1, T);
+    let xdg = create_private_xdg(&sess);
+    let signature = format!("hypr-d223-evict-{}", std::process::id());
+    let adapter = AdapterProc::spawn_with_interval(&sess, &xdg, &signature, Some(20));
+
+    let contention = CpuContention::start();
+    let mut silent = UnixStream::connect(&adapter.request_socket).expect("connect silent client");
+    silent
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .expect("silent read timeout");
+    let started = Instant::now();
+    let mut probe = [0u8; 16];
+    let closed = match silent.read(&mut probe) {
+        Ok(0) => true,
+        Err(_) => true,
+        Ok(n) => panic!("silent client stayed open and sent {n} bytes"),
+    };
+    let elapsed = started.elapsed();
+    drop(contention);
+    assert!(closed);
+    assert!(
+        elapsed >= Duration::from_millis(300),
+        "silent client evicted before the measured admission deadline: {elapsed:?}"
+    );
+    assert!(
+        elapsed <= Duration::from_millis(2000),
+        "silent client eviction not bounded under CPU contention: {elapsed:?}"
+    );
+    let log = fs::read_to_string(&adapter.log_path).unwrap_or_default();
+    assert!(
+        log.contains("event request_stalled_disconnected reason=admission_timeout"),
+        "admission timeout marker missing:\n{log}"
+    );
+    let summary = format!(
+        "court=hypr-ipc-eviction-d223\nresult=PASS\nbackend=software-headless\npolicy=empty_silent_client_admission_deadline_500ms\nceiling_policy=oldest_empty_reading_then_oldest_draining\neviction_grace=measured_not_fixed_50ms\nmeasured_contended_ms={}\n",
+        elapsed.as_millis()
+    );
+    write_test_artifact("d223-stalled-eviction.txt", &summary);
+    println!("d223_eviction {summary}");
+    assert_eq!(adapter.request("j/status", false), STATUS_JSON);
+    sess.quit();
+}
+
+#[test]
+fn hypr_ipc_overlapping_requests_and_own_event_subscription_hold_is_bounded() {
+    let mut sess = SessionProc::launch_wm(1000, 3000, None);
+    sess.wait_epoch_running(1, T);
+    let xdg = create_private_xdg(&sess);
+    let signature = format!("hypr-d223-hold-{}", std::process::id());
+    let adapter = AdapterProc::spawn_with_interval(&sess, &xdg, &signature, Some(20));
+    let mut windows = spawn_plain_windows(&sess, 32, "d223-hold");
+    let full = wait_request(
+        &adapter,
+        "j/clients",
+        |response| response.matches("\"address\":\"0x").count() == windows.len(),
+        "hold windows visible",
+    );
+    assert!(full.len() > 8_000);
+    let mut title_client = windows.remove(0);
+
+    let mut own = EventReader::connect(&adapter.event_socket);
+    let mut unrelated =
+        EventStreamChild::spawn(&xdg.join("d223-hold-helper"), &adapter.event_socket);
+    unrelated.wait_line(|line| line == "EVENT_READY", "EVENT_READY", T);
+    title_client.set_title("d223-hold-base");
+    own.wait_line(|line| line.starts_with("windowtitlev2>>"), "own base title");
+    unrelated.wait_line(
+        |line| line.starts_with("windowtitlev2>>"),
+        "unrelated base title",
+        T,
+    );
+    own.clear();
+
+    // First overlapping request from this process (large response, unread).
+    let mut req1 = UnixStream::connect(&adapter.request_socket).expect("connect request 1");
+    set_socket_recv_buffer_size(&req1, 2048).expect("request 1 small buffer");
+    req1.set_read_timeout(Some(T)).expect("request 1 timeout");
+    req1.set_write_timeout(Some(T))
+        .expect("request 1 write timeout");
+    req1.write_all(b"j/clients").expect("request 1 write");
+    req1.flush().expect("request 1 flush");
+    let mut first = [0u8; 1];
+    req1.read_exact(&mut first).expect("request 1 response");
+    let hold_started = Instant::now();
+
+    thread::sleep(Duration::from_millis(20));
+    let event_started = Instant::now();
+    title_client.set_title("d223-hold-during");
+    let (line, unrelated_received) = unrelated.wait_line(
+        |line| line.starts_with("windowtitlev2>>") && line.ends_with(",d223-hold-during"),
+        "unrelated title during hold",
+        T,
+    );
+    assert!(line.ends_with(",d223-hold-during"));
+    let unrelated_latency = unrelated_received.saturating_duration_since(event_started);
+    assert!(
+        unrelated_latency < Duration::from_millis(150),
+        "unrelated event subscriber delayed during same-peer hold: {unrelated_latency:?}"
+    );
+
+    // Second overlapping request before the fixed 250 ms hold deadline.
+    let target = hold_started + Duration::from_millis(150);
+    let now = Instant::now();
+    if target > now {
+        thread::sleep(target - now);
+    }
+    let mut req2 = UnixStream::connect(&adapter.request_socket).expect("connect request 2");
+    set_socket_recv_buffer_size(&req2, 2048).expect("request 2 small buffer");
+    req2.set_read_timeout(Some(T)).expect("request 2 timeout");
+    req2.set_write_timeout(Some(T))
+        .expect("request 2 write timeout");
+    req2.write_all(b"j/clients").expect("request 2 write");
+    req2.flush().expect("request 2 flush");
+    let mut second = [0u8; 1];
+    req2.read_exact(&mut second).expect("request 2 response");
+
+    let own_line = own.wait_line(
+        |line| line.starts_with("windowtitlev2>>") && line.ends_with(",d223-hold-during"),
+        "own title after bounded hold",
+    );
+    assert!(own_line.ends_with(",d223-hold-during"));
+    let own_latency = event_started.elapsed();
+    assert!(
+        own_latency >= Duration::from_millis(80),
+        "own event bypassed the active consistency hold: {own_latency:?}"
+    );
+    assert!(
+        own_latency < Duration::from_millis(330),
+        "overlapping request extended the fixed consistency hold: {own_latency:?}"
+    );
+    // Both request responses remain unread/open, so delivery at the fixed
+    // deadline was not cleared by consuming a request socket.
+    assert!(
+        req1.take_error().expect("req1 error").is_none()
+            && req2.take_error().expect("req2 error").is_none()
+    );
+    let summary = format!(
+        "court=hypr-ipc-hold-d223\nresult=PASS\nbackend=software-headless\noverlapping_requests=2\nunrelated_latency_us={}\nown_held_latency_us={}\nhold_deadline_ms=250\n",
+        unrelated_latency.as_micros(),
+        own_latency.as_micros()
+    );
+    write_test_artifact("d223-hold-overlap.txt", &summary);
+    println!("d223_hold {summary}");
+    drop(unrelated);
+    sess.quit();
+}
+
+#[test]
+fn hypr_ipc_synchronous_authority_stall_is_observable_and_bounded() {
+    let mut sess = SessionProc::launch_wm(1000, 3000, None);
+    sess.wait_epoch_running(1, T);
+    let xdg = create_private_xdg(&sess);
+    let signature = format!("hypr-d223-syncstall-{}", std::process::id());
+    let adapter = AdapterProc::spawn_with_interval(&sess, &xdg, &signature, Some(20));
+
+    let stopped = StoppedAuthority::stop(&sess);
+    let mut stalled = UnixStream::connect(&adapter.request_socket).expect("connect monitors");
+    stalled
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .expect("monitors timeout");
+    stalled
+        .set_write_timeout(Some(Duration::from_secs(5)))
+        .expect("monitors write timeout");
+    let monitors_started = Instant::now();
+    stalled.write_all(b"j/monitors").expect("write j/monitors");
+    stalled.flush().expect("flush j/monitors");
+    thread::sleep(Duration::from_millis(300));
+
+    let started = Instant::now();
+    let response = adapter.request("j/status", false);
+    let unrelated_elapsed = started.elapsed();
+    assert_eq!(response, STATUS_JSON);
+    assert!(
+        unrelated_elapsed >= Duration::from_millis(500),
+        "synchronous authority stall must remain observable (not claimed nonblocking): {unrelated_elapsed:?}"
+    );
+    assert!(
+        unrelated_elapsed < Duration::from_millis(3500),
+        "synchronous authority stall must stay bounded by CTL_TIMEOUT: {unrelated_elapsed:?}"
+    );
+    let mut out = Vec::new();
+    stalled
+        .read_to_end(&mut out)
+        .expect("read monitors response");
+    let monitors_text = String::from_utf8(out).expect("monitors utf8");
+    assert_eq!(monitors_text, "err monitors unavailable");
+    let monitors_elapsed = monitors_started.elapsed();
+    assert!(
+        monitors_elapsed < Duration::from_millis(4000),
+        "stalled authority request not bounded: {monitors_elapsed:?}"
+    );
+    drop(stopped);
+    let recovered = wait_request(
+        &adapter,
+        "j/monitors",
+        |response| response.contains("HEADLESS-1"),
+        "monitors recovered after authority resume",
+    );
+    assert!(recovered.starts_with('['));
+    let summary = format!(
+        "court=hypr-ipc-sync-authority-stall-d223\nresult=PASS\nbackend=software-headless\nctl_timeout_ms=2000\nmonitors_request_elapsed_ms={}\nunrelated_status_elapsed_ms={}\nlimitation=synchronous_fetch_snapshot_and_ctl_request_bounded\n",
+        monitors_elapsed.as_millis(),
+        unrelated_elapsed.as_millis()
+    );
+    write_test_artifact("d223-authority-stall.txt", &summary);
+    println!("d223_authority_stall {summary}");
     sess.quit();
 }
 

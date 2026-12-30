@@ -2074,4 +2074,12 @@ movement/latency remain strict (adapter Rust 12,593/12,850, deployment
 all oom_kill=0. No authority/renderer/worker/Lua-adapter/dependency/image/
 schema change; paired Hyprland comparison remains BLOCKED. See
 `docs/contracts.md` §118, `docs/decisions.md` D221 and `docs/evidence.md`
-D221.
+D221. D223 subsequently deletes the speculative framing machinery in favour of
+Hyprland `readRequest()` drain-to-EAGAIN/EOF semantics, replaces the 16-request
+fixed rejection ceiling with explicit kernel listen backlogs plus 128 active
+slots and bounded eviction/overload, adds the overlapping-request/own-event
+hold regression, and explicitly tests/documents the residual synchronous
+authority stall; D221 statistics are corrected to 8 baseline / 5 contention
+samples, p95=max, assertion worst<150 ms, median-to-median ~1,399x (not 861x
+median-to-max). See `docs/contracts.md` §119, `docs/decisions.md` D223 and
+`docs/evidence.md` D223.
