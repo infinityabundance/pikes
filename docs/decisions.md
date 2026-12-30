@@ -15760,3 +15760,110 @@ integration or model is implemented.
   content/secrets; `--instance` mismatch/malformed/extra args are accepted;
   or any evidence claims destructive reload-guard scripts, Python helper or
   general `hyprctl` parity.
+
+## D204 — Ordinary keycode pool and multi-phase bounded agent text injection
+
+- **Root cause found in review (P0).** D189 assigned characters to input
+  keycodes starting at `0x300` (768; XKB `0x308`+), outside the conventional
+  XKB keycode range ≤255 accepted by constrained clients such as Chromium, so
+  those clients treated the codes specially or rejected them; the single
+  temporary keymap also capped payloads at 64 bytes/distinct characters, and
+  structural keys were never explicitly reserved. Changing only the `0x300`
+  constant to `2` would collide with structural/modifier keys and is not a
+  fix.
+- **Ordinary keycode pool and reserved keys.** Wayland `wl_keyboard.key`
+  carries Linux input keycodes; XKB keycodes are input keycodes + 8. The
+  bounded pool is restricted to the ordinary main typing block: input codes
+  `2..=13`, `16..=27`, `30..=41`, `43`, `44..=53`, `57` = **48 ordinary
+  keycodes** (XKB `10..=65`, far below 255). Structural/modifier/navigation/
+  editing/function/keypad/media codes are excluded (including Backspace 14,
+  Tab 15, Return 28, LCtrl 29, LShift 42, RShift 54, LAlt 56, RCtrl 58/97,
+  RAlt 100). Dedicated reserved keycodes are used for real keysyms: input 28
+  (XKB 36 `<RTRN>`) for `\n` and input 15 (XKB 23 `<TAB>`) for `\t`; every
+  phase keymap includes `Return`/`Tab`, `minimum=8;maximum=127;`, a
+  never-pressed `<M>=8` Shift_L with `modifier_map Shift`, and
+  `TYPE ONE_LEVEL modifiers=None`; each phase is validated/sealed with
+  existing `KeymapDescriptor::new`.
+- **Bounded phases and wire bounds.** Up to **9** ONE_LEVEL phase keymaps of
+  48 keycodes each = **432** distinct characters; `\n`/`\t` do not consume a
+  pool slot. `text_keymap_plan(keys, sequence)` validates all bounds,
+  uniqueness, controls and sequence indices before building descriptors or
+  sending any protocol event, so overflow rejects `text_keymap_phases`
+  explicitly with no partial delivery. `MAX_INPUT_TEXT_BYTES` deliberately
+  revised 64 -> **1024** (bounded multiline), `MAX_INPUT_TEXT_UNIQUE=432`,
+  `MAX_CONTROL_REQUEST_BYTES` 400 -> **4096** (control line bound 4112). The
+  sequence alphabet keeps legacy single chars for indices 0..63 and uses
+  `~` + two alphabet chars for indices ≥64 (max sequence bytes `1024*3`);
+  only `\n`/`\t` controls are accepted, all others and >432 distinct or
+  oversized payloads reject in CLI/core parsing before any authority dispatch.
+  Protocol stays **v7**; capabilities advertises `max_request_bytes=4096`,
+  `max_input_text_bytes=1024`; diagnose schema is unchanged
+  (`field_count=76`).
+- **Restore, bypass, lock and recovery.** The authority still requires the
+  explicit `input` capability, unlocked lock phase, exact session, D188 actual
+  ordinary focused target and a live keyboard object; exclusive/layer/popup/
+  hidden/remembered focus rejects `not_focused` and missing keyboard rejects
+  `no_target`. For each phase change it sends that phase descriptor and zero
+  modifiers only to the target connection's keyboards, delivers ordered
+  press/release directly through `keyboard.key` (bypassing configured
+  binding/global-shortcut/adapter/WM dispatch paths) without mutating
+  authority `InputState` keys_down/modifiers, and always attempts to restore
+  the real active human keymap descriptor and current modifier state on
+  success/failure. Held physical keys/modifiers, physical layout and other
+  clients are preserved; the transaction is one synchronous dispatch so lock
+  cannot interleave; worker SIGKILL recovery is unaffected (authority retains
+  the human descriptor). Responses keep `delivery=dispatched|none`,
+  `acceptance=unconfirmed` and `text_chars`; no application acceptance is
+  claimed. Journal/diagnose/events remain redacted (action kind/outcome/
+  `window_id` only).
+- **Changes.** `src/session/keymap.rs` ordinary pool/reserved Return+Tab/
+  multi-phase `TextKeymapPlan`; `src/session/wayland.rs` phase-keyed scoped
+  injection bypass and restore; `src/session/agent_input.rs` plan validation
+  before dispatch; `src/core/control.rs` bounds, `~` sequence encoding and
+  boxed `TextInput`; `src/session/mod.rs` line bound; `src/ctl.rs`;
+  `src/control_cli.rs` encoder/bounds; `src/cli/help.rs`;
+  `src/core/control_presentation.rs` constraint string; tests
+  `tests/text_input.rs`, `tests/agent_input.rs`, `tests/common/surface.rs`
+  wire-order keymap/key/modifier oracle, `tests/browser_court.rs` real
+  Chromium Scenario 9, `tests/usability_court.rs` + new real GTK3 multiline
+  TextView fixture `tests/fixtures/gtk_multiline.c`, `tests/working_day_court.rs`,
+  `tests/journal.rs`, `tests/control_plane_court.rs`; docs D204.
+- **Tests/evidence.** Fresh sequential 16 GiB lab validation
+  (`doctor-1798589766`, `memory.max=17179869184`, all `oom_kill=0`):
+  `fmt-fix-1798590027`/`fmt-1798590030`/`clippy-1798590034` PASS;
+  `test-1798590055` **670 passed / 0 failed / 52 ignored**;
+  `usability-court-1798590010` PASS; `working-day-court-1798589973` PASS
+  **28 PASS / 12 SKIP / 6 BLOCKED / 0 FAIL across 46**; `browser-court-
+  1798589917` PASS **11/11** with real unmodified Chromium 159.0.8154.112
+  `agent_text_layouts=us,de,fr`, `agent_text_multi_phase=130` and explicit
+  `agent_text_non_bmp_emoji=SKIP(chromium_159_key_event_converter_U1F600_mismatch_recorded)`;
+  `lua-adapter-court-1798589777` 3/0; `omarchy-court-1798589798` 9/0;
+  `lock-court-1798589901` 4/0; `wm-court-1798589905` 2/0;
+  `capture-court-1798589914` 1/0; `budget-1798590143` PASS (authority
+  46,600/47,050; deployment 61,776/62,000; no ceiling revisions) and
+  `footprint-1798590205` `budget_verdict=yes` (`field_count=76`). GTK3,
+  GTK3 multiline TextView, Qt6 and foot read-back proves exact payloads
+  `yz r@example.com {a}/b-c`, `ß ü @ €`, mixed punctuation/Unicode and
+  multiline `line1 ß ü @ €\nline2\t{a}/b-c\nend 😀` plus 130-character
+  multi-phase text under compiled `us`/`de`/`fr`, with keymap restoration,
+  physical layout probes, lock refusal, worker SIGKILL and shortcut-bypass
+  (`tests/text_input.rs` configured bare/pseudo/shifted binding colliding
+  with a pool keycode dispatches nothing while held Shift remains pressed and
+  the app receives exact text). Chromium non-BMP emoji is a real Chromium 159
+  host key-event converter limitation observed in the test (`U1F600` check
+  failure, inserts U+FE00) and is NOT claimed for Chromium; GTK3/foot/GTK
+  TextView/SHM-stream oracles cover it exactly. One transient
+  `working-day-court-1798589927` failed only the unrelated pre-existing
+  pinned-window exact-pixel wait (10 s timeout); immediate rerun
+  `-1798589973` PASS. No new crate/dependency/package, no protocol bump, no
+  diagnose schema change. No budget ceilings were revised.
+- **Reverse if:** any phase keymap assigns a non-pool/structural/modifier
+  keycode or exceeds conventional XKB ≤255; `\n`/`\t` produce wrong keysyms or
+  non-reserved codes; >48 distinct characters corrupt/fail to swap phases or
+  partially deliver on rejection; a payload that should reject delivers any
+  event; injected keys trigger configured bindings/global shortcuts/workspace
+  actions or mutate InputState keys_down/modifiers; the human keymap or real
+  modifiers/held state are not restored byte-exactly after success/failure or
+  lock/worker-SIGKILL; responses claim application acceptance; raw text or
+  keymap contents leak; or evidence claims Chromium non-BMP emoji verification
+  without a real read-back.

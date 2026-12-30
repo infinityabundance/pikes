@@ -16,8 +16,8 @@ use std::path::{Path, PathBuf};
 use pikes::core::control::{
     parse_action_json, parse_surface_ref, validate_response_envelope, ControlAction,
     ControlCommand, ControlErrorCode, InputAction, InputAxis, InspectTarget, JsonValue, SurfaceRef,
-    TextInput, INPUT_TEXT_ALPHABET, MAX_CONTROL_REQUEST_BYTES, MAX_INPUT_MODIFIERS,
-    MAX_INPUT_TEXT_BYTES,
+    TextInput, INPUT_TEXT_ALPHABET, INPUT_TEXT_SEQUENCE_ESCAPE, MAX_CONTROL_REQUEST_BYTES,
+    MAX_INPUT_MODIFIERS, MAX_INPUT_TEXT_BYTES, MAX_INPUT_TEXT_UNIQUE,
 };
 use pikes::core::control_presentation::render_capabilities;
 use pikes::core::input::{MAX_AXIS_VALUE, MAX_BUTTON_CODE, MAX_KEYCODE};
@@ -783,15 +783,21 @@ fn encode_input_text(text: &str) -> Result<InputAction, String> {
         let index = match symbols.iter().position(|&symbol| symbol == ch) {
             Some(index) => index,
             None => {
+                if symbols.len() >= MAX_INPUT_TEXT_UNIQUE {
+                    return Err("invalid text: too many distinct characters".to_string());
+                }
                 symbols.push(ch);
                 keys.push(ch);
                 symbols.len() - 1
             }
         };
-        let Some(symbol) = INPUT_TEXT_ALPHABET.get(index).copied() else {
-            return Err("invalid text: too many distinct characters".to_string());
-        };
-        sequence.push(symbol as char);
+        if index < INPUT_TEXT_ALPHABET.len() {
+            sequence.push(INPUT_TEXT_ALPHABET[index] as char);
+        } else {
+            sequence.push(INPUT_TEXT_SEQUENCE_ESCAPE as char);
+            sequence.push(INPUT_TEXT_ALPHABET[index >> 6] as char);
+            sequence.push(INPUT_TEXT_ALPHABET[index & 63] as char);
+        }
     }
     let input = TextInput::parse(&keys, &sequence)
         .map_err(|_| "invalid text: unsupported payload".to_string())?;

@@ -56,8 +56,10 @@ const REAL_SHELL_PATH: &str = "/usr/share/omarchy/shell";
 const REAL_SHELL_QML: &str = "/usr/share/omarchy/shell/shell.qml";
 
 const GTK_APP_ID: &str = "pikes-gtk-fixture";
+const GTK_MULTILINE_APP_ID: &str = "pikes-gtk-multiline";
 const QT_APP_ID: &str = "pikes-qt-fixture";
 const GTK_APP_SRC: &str = include_str!("fixtures/gtk_app.c");
+const GTK_MULTILINE_SRC: &str = include_str!("fixtures/gtk_multiline.c");
 const QT_APP_SRC: &str = include_str!("fixtures/qt_app.cpp");
 const TERMINAL_KEYS_SRC: &str = include_str!("fixtures/terminal_keys.c");
 
@@ -3560,6 +3562,15 @@ fn run_main_working_day(lines: &mut Vec<String>) {
         Some("gtk+-3.0"),
         &[],
     );
+    let gtk_multi_bin = compile_fixture(
+        &fixture_dir,
+        "gtk_multiline.c",
+        GTK_MULTILINE_SRC,
+        "pikes-gtk-multiline",
+        "gcc",
+        Some("gtk+-3.0"),
+        &[],
+    );
     let qt_bin = compile_fixture(
         &fixture_dir,
         "qt_app.cpp",
@@ -3616,9 +3627,14 @@ fn run_main_working_day(lines: &mut Vec<String>) {
     let term_entry = wait_window(&sess, "foot", APP_T);
     let term_key = str_field(&term_entry, "key").to_string();
     let term_id = u64_field(&term_entry, "window_id");
+    let mut gtk_multi = spawn_app(&sess, &gtk_multi_bin, "gtk-multi", AppKind::Gtk);
+    wait_log_line(&mut gtk_multi, "ready", APP_T);
+    let multi_entry = wait_window(&sess, GTK_MULTILINE_APP_ID, APP_T);
+    let multi_id = u64_field(&multi_entry, "window_id");
     move_window_to_workspace(&sess, QT_APP_ID, 2);
     move_window_to_workspace(&sess, "foot", 3);
-    wait_quiet(&sess, "three apps mapped");
+    move_window_to_workspace(&sess, GTK_MULTILINE_APP_ID, 4);
+    wait_quiet(&sess, "apps mapped");
 
     // GTK text editing
     click_entry(&mut broker, &sess, GTK_APP_ID);
@@ -4047,7 +4063,48 @@ fn run_main_working_day(lines: &mut Vec<String>) {
         gtk.assert_alive("layout-independent GTK text");
         qt.assert_alive("layout-independent Qt text");
         term.assert_alive("layout-independent foot text");
+
+        click_entry(&mut broker, &sess, GTK_MULTILINE_APP_ID);
+        wait_quiet(&sess, "focus GTK multiline text injection");
+        let multiline_payload = "line1 ß ü @ €\nline2\t{a}/b-c\nend 😀";
+        inject_text_ok(&sess, multi_id, &text_session, multiline_payload);
+        wait_last_prefix(
+            &mut gtk_multi,
+            "ml=",
+            &format!("ml={}", escaped_log(multiline_payload)),
+            LOG_T,
+            &format!("GTK multiline {layout} text"),
+        );
+        clear_entry_with(
+            &mut broker,
+            &mut gtk_multi,
+            "ml=",
+            select_key,
+            &format!("GTK multiline clear after {layout}"),
+        );
+        let wide_payload: String = (0..130u32)
+            .map(|index| char::from_u32(0x0400 + index).expect("multi-phase symbol"))
+            .collect();
+        inject_text_ok(&sess, multi_id, &text_session, &wide_payload);
+        wait_last_prefix(
+            &mut gtk_multi,
+            "ml=",
+            &format!("ml={}", escaped_log(&wide_payload)),
+            LOG_T,
+            &format!("GTK multi-phase {layout} text"),
+        );
+        clear_entry_with(
+            &mut broker,
+            &mut gtk_multi,
+            "ml=",
+            select_key,
+            &format!("GTK multi-phase clear {layout}"),
+        );
+        assert_eq!(sess.status()["keys_down"], "0");
+        assert_eq!(sess.status()["modifiers_active"], "0");
+        gtk_multi.assert_alive("layout-independent GTK multiline text");
     }
+    gtk_multi.terminate();
     // Restore default US keymap for physical input after injection.
     text_generation += 1;
     text_installs += 1;
@@ -4067,7 +4124,7 @@ fn run_main_working_day(lines: &mut Vec<String>) {
         "oracle default keymap after agent text",
     );
     lines.push(format!(
-        "scenario=agent_text_input result=PASS claim=pikes_only layouts=us,de,fr payloads=3 apps=gtk3-{gtk_version},qt6-{qt_version},foot-{foot_version} keymap_restored=true physical_layout_probe=true oracle_scope=true ms={}",
+        "scenario=agent_text_input result=PASS claim=pikes_only layouts=us,de,fr payloads=3 multiline=true multi_phase=130 apps=gtk3-{gtk_version},gtk3-multiline-{gtk_version},qt6-{qt_version},foot-{foot_version} keymap_restored=true physical_layout_probe=true oracle_scope=true ms={}",
         t_text.elapsed().as_millis()
     ));
 

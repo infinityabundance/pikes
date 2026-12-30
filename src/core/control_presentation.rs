@@ -87,7 +87,7 @@ pub const CONSTRAINTS: &[&str] = &[
     "input_works_during_worker_recovery_and_is_rejected_while_lock_phase_not_unlocked",
     "input_text_is_bounded_layout_independent_and_resolved_outside_the_authority",
     "input_text_requires_unlocked_actual_focused_ordinary_window_and_keyboard_object",
-    "input_text_uses_one_atomic_scoped_temporary_keymap_restoring_human_keymap_modifiers_and_held_state",
+    "input_text_uses_atomic_scoped_ordinary_keycode_phase_keymaps_restoring_human_keymap_modifiers_and_held_state",
     "input_reports_delivery_only_and_never_confirms_application_acceptance",
 ];
 

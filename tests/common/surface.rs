@@ -269,6 +269,13 @@ fn client_adjustment(bits: u32) -> xdg_positioner::ConstraintAdjustment {
     out
 }
 
+#[derive(Clone, Debug)]
+pub enum KeyboardStreamEvent {
+    Keymap(Vec<u8>),
+    Key { key: u32, pressed: bool },
+    Modifiers { depressed: u32 },
+}
+
 #[derive(Default)]
 pub struct SurfaceState {
     pub configure_serials: BTreeMap<usize, Vec<u32>>,
@@ -291,6 +298,7 @@ pub struct SurfaceState {
     pub keymaps: Vec<KeymapRecord>,
     pub keyboard_keys: Vec<(u32, u32, bool)>,
     pub keyboard_modifiers: Vec<(u32, u32)>,
+    pub keyboard_stream: Vec<KeyboardStreamEvent>,
     pub keyboard_repeat: Option<(i32, i32)>,
     pub released: u64,
     pub callbacks_done: Vec<u64>,
@@ -588,6 +596,9 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for SurfaceState {
                 let mut bytes = Vec::new();
                 let mut file = File::from(fd);
                 let _ = (&mut file).take(65_536).read_to_end(&mut bytes);
+                state
+                    .keyboard_stream
+                    .push(KeyboardStreamEvent::Keymap(bytes.clone()));
                 state.keymaps.push(KeymapRecord {
                     format,
                     size,
@@ -613,16 +624,23 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for SurfaceState {
                 key,
                 state: key_state,
                 ..
-            } => state.keyboard_keys.push((
-                serial,
-                key,
-                matches!(key_state, WEnum::Value(wl_keyboard::KeyState::Pressed)),
-            )),
+            } => {
+                let pressed = matches!(key_state, WEnum::Value(wl_keyboard::KeyState::Pressed));
+                state
+                    .keyboard_stream
+                    .push(KeyboardStreamEvent::Key { key, pressed });
+                state.keyboard_keys.push((serial, key, pressed));
+            }
             wl_keyboard::Event::Modifiers {
                 serial,
                 mods_depressed,
                 ..
-            } => state.keyboard_modifiers.push((serial, mods_depressed)),
+            } => {
+                state.keyboard_stream.push(KeyboardStreamEvent::Modifiers {
+                    depressed: mods_depressed,
+                });
+                state.keyboard_modifiers.push((serial, mods_depressed));
+            }
             wl_keyboard::Event::RepeatInfo { rate, delay } => {
                 state.keyboard_repeat = Some((rate, delay));
             }
@@ -2234,6 +2252,10 @@ impl SurfaceClient {
 
     pub fn keyboard_modifiers(&self) -> &[(u32, u32)] {
         &self.state.keyboard_modifiers
+    }
+
+    pub fn keyboard_stream(&self) -> &[KeyboardStreamEvent] {
+        &self.state.keyboard_stream
     }
 
     pub fn keyboard_repeat(&self) -> Option<(i32, i32)> {

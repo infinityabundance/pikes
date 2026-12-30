@@ -85,7 +85,7 @@ fn validate_control_request(request_json: &str) -> io::Result<()> {
     if request_json
         .bytes()
         .any(|b| b == b'\n' || b == b'\r' || b == 0)
-        || request_json.len() > 400
+        || request_json.len() > crate::core::control::MAX_CONTROL_REQUEST_BYTES
     {
         return Err(io_error(
             io::ErrorKind::InvalidInput,

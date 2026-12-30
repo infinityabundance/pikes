@@ -527,7 +527,7 @@ fn journal_snapshot_and_hostile_ctl_input_do_not_stall_authority() {
     // Oversized control line is rejected without executing it or panicking.
     let mut oversized = UnixStream::connect(&ctl_path).expect("connect oversized ctl");
     oversized
-        .write_all(&[b'A'; 512])
+        .write_all(&[b'A'; 8192])
         .expect("write oversized line");
     oversized.flush().expect("flush oversized");
     let _ = oversized.shutdown(std::net::Shutdown::Write);

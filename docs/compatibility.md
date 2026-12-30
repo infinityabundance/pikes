@@ -1202,3 +1202,37 @@ commands in authority; reload-guard eval pause/resume side effects and
 Python typing helper not run; no physical GPU/DRM/seat/login, multi-instance,
 multi-output or differential/full certification. See `docs/decisions.md`
 D203, `docs/evidence.md` D203 and `docs/contracts.md` §104.
+
+### D204 — ordinary keycode pool and multi-phase agent text injection
+
+Review found D189's temporary text keymap used input keycodes `0x300+index`
+(XKB `0x308`+, above the conventional ≤255 range accepted by constrained
+clients such as Chromium) with one 64-character phase and no explicit
+structural-key reservation. D204 allocates from a **48-key ordinary typing
+pool** (`2..=13`,`16..=27`,`30..=41`,`43`,`44..=53`,`57`; XKB `10..=65`),
+reserves Return input 28/XKB 36 (`<RTRN>`) and Tab input 15/XKB 23 (`<TAB>`)
+with real Return/Tab keysyms in every phase keymap, and uses up to **9**
+ONE_LEVEL phases (48 × 9 = 432 distinct) inside one atomic authority
+operation. `MAX_INPUT_TEXT_BYTES` 64 -> 1024, `MAX_CONTROL_REQUEST_BYTES`
+400 -> 4096 (line 4112), sequence indices ≥64 use `~` + two alphabet chars;
+unsupported controls/oversize/>432-unique reject explicitly before any
+delivery. Injection sends per-phase keymap + zero modifiers only to the
+focused connection's keyboards, delivers ordered press/release directly
+through `keyboard.key` (bypassing configured binding/global-shortcut/adapter/
+WM dispatch without mutating authority `InputState`), and restores the human
+keymap descriptor and real modifiers/held state after success/failure;
+lock/focus/no-target checks, worker-SIGKILL recovery and redaction are
+preserved, and responses keep `delivery=dispatched|none`,
+`acceptance=unconfirmed`, `text_chars` without claiming application
+acceptance. Real read-back: `usability-court-1798590010` PASS
+(`layouts=us,de,fr multiline=true multi_phase=130`) with real GTK3 3.24.52,
+real GTK3 multiline `GtkTextView` (`tests/fixtures/gtk_multiline.c`), Qt6
+6.12.1 and foot 1.29.0; `working-day-court-1798589973` PASS 28/12/6/0 across
+46; real unmodified Chromium 159.0.8154.112 `browser-court-1798589917` PASS
+11/11 (`agent_text_layouts=us,de,fr`, `agent_text_multi_phase=130`), with
+Chromium non-BMP emoji explicit SKIP (Chromium 159 host key-event converter
+`U1F600` mismatch; not claimed). `test-1798590055` 670/0/52,
+`budget-1798590143` PASS, `footprint-1798590205` `budget_verdict=yes`; no
+new crate/dependency/package, no protocol v7 or diagnose-schema change
+(`field_count=76`), and no budget ceiling revision. See `docs/decisions.md`
+D204, `docs/evidence.md` D204 and `docs/contracts.md` §105.

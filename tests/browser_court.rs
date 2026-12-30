@@ -20,6 +20,7 @@ mod common;
 
 use std::fs::{self, File};
 use std::io::Write;
+use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -99,6 +100,126 @@ fn inspect_scene(sess: &SessionProc) -> JsonValue {
     sess.control_cmd(&ControlCommand::Inspect {
         target: InspectTarget::Scene,
     })
+}
+
+struct InputBroker {
+    stream: UnixStream,
+}
+
+impl InputBroker {
+    fn connect(sess: &SessionProc) -> Self {
+        let stream = UnixStream::connect(sess.input_socket_path()).expect("connect input.sock");
+        stream
+            .set_write_timeout(Some(Duration::from_secs(2)))
+            .expect("input write timeout");
+        Self { stream }
+    }
+
+    fn send(&mut self, line: &str) {
+        self.stream
+            .write_all(line.as_bytes())
+            .and_then(|_| self.stream.write_all(b"\n"))
+            .and_then(|_| self.stream.flush())
+            .unwrap_or_else(|e| panic!("send input source line {line:?}: {e}"));
+    }
+
+    fn hello(&mut self, name: &str) {
+        self.send(&format!("hello caps=keyboard,pointer name={name}"));
+    }
+
+    fn keymap(&mut self, text: &[u8]) {
+        let mut hex = String::with_capacity(text.len() * 2);
+        for byte in text {
+            hex.push_str(&format!("{byte:02x}"));
+        }
+        for (index, chunk) in hex.as_bytes().chunks(1800).enumerate() {
+            let chunk = std::str::from_utf8(chunk).expect("hex ascii");
+            self.send(&format!("keymap {} {} {chunk}", text.len(), index * 900));
+        }
+    }
+}
+
+fn compile_keymap(layout: &str) -> Vec<u8> {
+    let output = Command::new("xkbcli")
+        .args(["compile-keymap", "--no-pretty", "--layout", layout])
+        .output()
+        .expect("run xkbcli compile-keymap");
+    assert!(
+        output.status.success(),
+        "xkbcli compile-keymap {layout} failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let mut text = output.stdout;
+    while text.last() == Some(&0) {
+        text.pop();
+    }
+    assert!(text.len() > 1000, "compiled {layout} keymap too small");
+    text
+}
+
+fn js_encode_component(text: &str) -> String {
+    let mut out = String::new();
+    for byte in text.as_bytes() {
+        if byte.is_ascii_alphanumeric() || b"-_.!~*'()".contains(byte) {
+            out.push(*byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
+fn cli_agent_text(
+    sess: &SessionProc,
+    window_id: u64,
+    session: &str,
+    text: &str,
+) -> (bool, String, String) {
+    let window = window_id.to_string();
+    let output = Command::new(env!("CARGO_BIN_EXE_pikes"))
+        .args([
+            "input",
+            "--window",
+            &window,
+            "--session",
+            session,
+            "--json",
+            "text",
+            text,
+        ])
+        .args([
+            "--runtime-dir",
+            sess.runtime_dir.to_str().expect("runtime dir"),
+        ])
+        .output()
+        .expect("run pikes input text CLI");
+    (
+        output.status.success(),
+        String::from_utf8_lossy(&output.stdout).into_owned(),
+        String::from_utf8_lossy(&output.stderr).into_owned(),
+    )
+}
+
+fn wait_console_field(
+    chromium: &ChromiumProc,
+    key: &str,
+    expected: &str,
+    timeout: Duration,
+) -> bool {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if chromium
+            .console_states()
+            .iter()
+            .any(|state| title_field(state, key) == Some(expected))
+        {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
 }
 
 fn find_window_by_title(sess: &SessionProc) -> Option<JsonValue> {
@@ -1433,8 +1554,14 @@ fn browser_court_matrix_summary() {
     let chrome_version = chromium_version();
     let exe = std::fs::canonicalize(std::env::current_exe().expect("test exe"))
         .expect("canonical test exe");
-    let spec = format!("{},capture,input", exe.display());
-    let mut sess = SessionProc::launch_wm_with_controller_spec(1000, 3000, &spec);
+    let pikes_bin = std::fs::canonicalize(PathBuf::from(env!("CARGO_BIN_EXE_pikes")))
+        .expect("canonical pikes binary");
+    let controllers = vec![
+        format!("{},capture,input", exe.display()),
+        format!("{},input", pikes_bin.display()),
+    ];
+    let mut sess =
+        SessionProc::launch_with_input_source_wm_and_controllers(1000, 3000, &controllers);
     sess.wait_epoch_running(1, T);
 
     // The repository is mounted read-only at /pikes inside the bounded court
@@ -2162,7 +2289,131 @@ fn browser_court_matrix_summary() {
     assert_eq!(sess.status()["keys_down"], "0");
     assert_eq!(sess.status()["modifiers_active"], "0");
 
-    // --- Scenario 9: truthful/redacted evidence ---
+    // --- Scenario 9: D204 ordinary-keycode-pool agent text under us/de/fr ---
+    let mut text_broker = InputBroker::connect(&sess);
+    text_broker.hello("browser-text-broker");
+    sess.wait_status(
+        |s| s.get("input_source_connected").is_some_and(|v| v == "1"),
+        T,
+        "browser text input source connected",
+    );
+    let mut text_generation = sess
+        .status()
+        .get("keymap_generation")
+        .and_then(|v| v.parse::<u64>().ok())
+        .expect("browser initial keymap generation");
+    let mut text_installs = sess
+        .status()
+        .get("keymap_installs")
+        .and_then(|v| v.parse::<u64>().ok())
+        .expect("browser initial keymap installs");
+    let us_keymap = compile_keymap("us");
+    let de_keymap = compile_keymap("de");
+    let fr_keymap = compile_keymap("fr");
+    let text_a = "yz r@example.com {a}/b-c";
+    let text_b = "ß ü @ €";
+    // BMP mixed punctuation/Unicode; Chromium 159's key-event converter
+    // rejects non-BMP keysyms (observed Check failed 0xF600 vs 0x1F600), so
+    // the emoji payload is covered by GTK3/Qt6/foot and recorded as SKIP here.
+    let text_c = "a\"b\\c{}/[]<>@€é";
+    let text_wide: String = (0..130u32)
+        .map(|index| char::from_u32(0x0400 + index).expect("multi-phase symbol"))
+        .collect();
+    for (layout, keymap_text) in [("us", &us_keymap), ("de", &de_keymap), ("fr", &fr_keymap)] {
+        text_generation += 1;
+        text_installs += 1;
+        text_broker.keymap(keymap_text);
+        let generation = text_generation;
+        let installs = text_installs;
+        sess.wait_status(
+            |s| {
+                s.get("keymap_generation")
+                    .and_then(|v| v.parse::<u64>().ok())
+                    == Some(generation)
+                    && s.get("keymap_installs").and_then(|v| v.parse::<u64>().ok())
+                        == Some(installs)
+            },
+            T,
+            &format!("install browser layout {layout}"),
+        );
+        let (session, layout_gen) = focus_chromium(&sess, window_id);
+        let _ = click_at(&sess, window_id, &session, Some(layout_gen), INPUT_POINT);
+        wait_quiet(&sess, "browser text input focus");
+        let mut payloads = vec![text_a, text_b, text_c];
+        if layout == "de" {
+            payloads.push(text_wide.as_str());
+        }
+        for payload in payloads {
+            shortcut(&sess, window_id, &session, Some(layout_gen), KEY_A);
+            let (ok, stdout, stderr) = cli_agent_text(&sess, window_id, &session, payload);
+            assert!(
+                ok,
+                "browser {layout} CLI text failed for {payload:?}: stdout={stdout} stderr={stderr}"
+            );
+            let reply =
+                validate_response_envelope(stdout.trim()).expect("canonical browser text response");
+            assert!(bool_field(&reply, "ok"), "browser text: {reply:?}");
+            assert_eq!(str_field(&reply, "input_action"), "text");
+            assert_eq!(str_field(&reply, "status"), "dispatched");
+            assert_eq!(str_field(&reply, "delivery"), "dispatched");
+            assert_eq!(str_field(&reply, "acceptance"), "unconfirmed");
+            assert_eq!(
+                u64_field(&reply, "text_chars"),
+                payload.chars().count() as u64
+            );
+            assert!(
+                !stdout.contains(payload),
+                "browser text response leaked payload"
+            );
+            let expected_name = js_encode_component(payload);
+            let matched = if console_oracle_present {
+                wait_console_field(&chromium, "name", &expected_name, ACT_T)
+            } else {
+                let ok = try_wait_title_field(&sess, window_id, "name", &expected_name, ACT_T);
+                if !ok {
+                    panic!(
+                        "browser {layout} read-back mismatch; last title={:?} err={}",
+                        window_title(&sess, window_id),
+                        chromium.err_tail()
+                    );
+                }
+                true
+            };
+            assert!(
+                matched,
+                "browser {layout} {payload:?} read-back missing; last title={:?} err={}",
+                window_title(&sess, window_id),
+                chromium.err_tail()
+            );
+            chromium.assert_alive("agent text injection");
+        }
+        assert_eq!(sess.status()["keys_down"], "0");
+        assert_eq!(sess.status()["modifiers_active"], "0");
+    }
+    // Restore a US human keymap for the remaining physical-key scenarios.
+    text_generation += 1;
+    text_installs += 1;
+    text_broker.keymap(&us_keymap);
+    let generation = text_generation;
+    let installs = text_installs;
+    sess.wait_status(
+        |s| {
+            s.get("keymap_generation")
+                .and_then(|v| v.parse::<u64>().ok())
+                == Some(generation)
+                && s.get("keymap_installs").and_then(|v| v.parse::<u64>().ok()) == Some(installs)
+        },
+        T,
+        "restore browser us layout",
+    );
+    println!(
+        "browser-court: agent_text_layouts=us,de,fr payloads={} multi_phase={} readback=chromium-console title-bound={} non_bmp_emoji=SKIP(chromium_159_key_event_converter) keymaps_restored=true",
+        if console_oracle_present { "A,B,C(BMP)" } else { "A,B,C(BMP,title)" },
+        if console_oracle_present { "130" } else { "SKIP(console-absent)" },
+        console_oracle_present
+    );
+
+    // --- Scenario 10: truthful/redacted evidence ---
     let (session, layout) = focus_chromium(&sess, window_id);
     let _ = click_at(&sess, window_id, &session, Some(layout), INPUT_POINT);
     shortcut(&sess, window_id, &session, Some(layout), KEY_A);
@@ -2197,6 +2448,10 @@ fn browser_court_matrix_summary() {
             "AnimKey",
             capture_sentinel,
             secret,
+            text_a,
+            text_b,
+            text_c,
+            text_wide.as_str(),
         ],
     );
     let ws_final = inspect_workspace(&sess);
@@ -2252,6 +2507,10 @@ fn browser_court_matrix_summary() {
          scenario_worker_kill_recovery=PASS\n\
          scenario_stale_target_lifecycle=PASS\n\
          scenario_lock_mid_task=PASS\n\
+         scenario_agent_text_layout_independent=PASS\n\
+         agent_text_layouts=us,de,fr\n\
+         agent_text_multi_phase={}\n\
+         agent_text_non_bmp_emoji=SKIP(chromium_159_key_event_converter_U1F600_mismatch_recorded)\n\
          scenario_redaction_no_raw_text=PASS\n\
          agent_input_events={event_count}\n\
          typed_key_events={typed_events}\n\
@@ -2270,6 +2529,11 @@ fn browser_court_matrix_summary() {
             "absent"
         },
         native.status,
+        if console_oracle_present {
+            "130"
+        } else {
+            "SKIP"
+        },
     );
     write_artifact("summary", &summary);
     if native.status != "PASS" {
@@ -2279,7 +2543,7 @@ fn browser_court_matrix_summary() {
         );
     }
     println!(
-        "browser-court: PASS backend=software-headless chromium={} app_id={} native_select={} firefox=NOT_RUN electron=NOT_RUN nested=NOT_RUN physical=NOT_RUN scenarios=10/10 elapsed_ms={}",
+        "browser-court: PASS backend=software-headless chromium={} app_id={} native_select={} agent_text=PASS layouts=us,de,fr firefox=NOT_RUN electron=NOT_RUN nested=NOT_RUN physical=NOT_RUN scenarios=11/11 elapsed_ms={}",
         chrome_version, app_id, native.status, elapsed_ms
     );
     chromium.terminate();

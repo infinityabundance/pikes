@@ -12705,3 +12705,59 @@ accelerated paths.
   `omarchy-court-1798586019` 9/0, full `test-1798586121` 669/0/52,
   `budget-1798586206` PASS and `footprint-1798586242`
   `budget_verdict=yes`, all `oom_kill=0`, `memory.max=17179869184`.
+
+## 105. Ordinary-keycode-pool multi-phase agent text input (D204)
+
+- **Supersedes the D189 keycode/phase/byte-limit parts of §90.** `pikes input
+  ... text STRING` still resolves text outside the authority into a distinct
+  first-occurrence character table plus an ordered index sequence and sends
+  one atomic `{"action":"text","keys":"...","sequence":"..."}` request, with
+  controls rejected except `\n`/`\t`, `--modifiers` rejected and malformed
+  actions rejected `invalid_action` before dispatch. Bounds are now 1..=1024
+  UTF-8 bytes (was 64), ≤432 distinct characters, sequence ≤`1024*3` bytes
+  encoded with the 64-symbol `A-Za-z0-9-_` alphabet where indices 0..63 remain
+  one character and indices ≥64 use `~` plus two alphabet characters.
+  `MAX_CONTROL_REQUEST_BYTES` is 4096 (control line 4112), capabilities
+  advertises `max_request_bytes=4096` and `max_input_text_bytes=1024`; protocol
+  stays v7 and diagnose schema stays 76 fields. Overflow/invalid/unsupported
+  controls reject explicitly with no partial delivery.
+- **Ordinary keycode pool and reserved Return/Tab.** Temporary phase keymaps
+  allocate from 48 ordinary typing-block Linux input keycodes (`2..=13`,
+  `16..=27`, `30..=41`, `43`, `44..=53`, `57`; XKB `10..=65`, far below the
+  conventional ≤255 accepted by constrained clients like Chromium), excluding
+  structural/modifier/navigation/editing/function/keypad/media codes. `\n`
+  maps to reserved input 28 (XKB 36 `<RTRN>` with `Return`) and `\t` to input
+  15 (XKB 23 `<TAB>` with `Tab`); every phase keymap has
+  `minimum=8;maximum=127;`, `<RTRN>=36;<TAB>=23;<M>=8;`, a never-pressed
+  Shift_L `<M>` and `modifier_map Shift`, ONE_LEVEL with `modifiers=None`, and
+  is validated/sealed by `KeymapDescriptor::new`.
+- **Bounded multi-phase transaction.** Up to 9 phases of 48 characters = 432
+  distinct; `text_keymap_plan(keys, sequence)` validates bounds, uniqueness,
+  allowed controls and sequence indices before building any descriptor or
+  sending any event (overflow `text_keymap_phases`). The authority requires the
+  explicit `input` capability, exact session, unlocked lock phase, D188 actual
+  ordinary focused target and a live keyboard object (`not_focused`/`no_target`
+  /`locked` otherwise). Per phase it sends that keymap descriptor plus zero
+  modifiers only to the target connection's keyboards, delivers ordered
+  press/release pairs directly through `keyboard.key` (never through configured
+  binding/global-shortcut/adapter/WM dispatch), and always attempts to restore
+  the active human keymap descriptor and real current modifiers on success or
+  failure. Authority `InputState` keys_down/modifiers/buttons are not mutated;
+  held physical keys, other clients and physical typing layout survive; the
+  transaction is one synchronous dispatch so lock cannot interleave; worker
+  SIGKILL recovery is unaffected. Responses keep `delivery=dispatched|none`,
+  `acceptance=unconfirmed` and `text_chars`; no application acceptance is
+  claimed and journal/status/diagnose/events remain redacted.
+- **Evidence/non-claims.** Default `tests/text_input.rs` 2/2 (US/DE/FR
+  wire-order oracle, multiline/multi-phase/emoji/punctuation, shortcut bypass
+  with held Shift, lock/focus/no-target, worker SIGKILL, redaction),
+  `tests/agent_input.rs` 11/11, `session::keymap` xkbcommon compile unit,
+  `core::control` unit; real apps `usability-court-1798590010` PASS
+  (`layouts=us,de,fr multiline=true multi_phase=130` keymap restored,
+  physical layout probes, GTK3/GTK3-multiline/Qt6/foot),
+  `working-day-court-1798589973` 28/12/6/0 across 46, real Chromium
+  `browser-court-1798589917` 11/11 (`agent_text=PASS layouts=us,de,fr`,
+  `multi_phase=130`); Chromium non-BMP emoji is explicit SKIP due to an
+  observed Chromium 159 host converter limitation and is not claimed. No new
+  crate/dependency/protocol bump/budget revision; `test-1798590055` 670/0/52,
+  `budget-1798590143` PASS, `footprint-1798590205` `budget_verdict=yes`.

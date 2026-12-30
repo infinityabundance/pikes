@@ -252,7 +252,7 @@ impl SessionState {
                 *expected_layout_generation,
                 *expected_hierarchy_generation,
                 expected_session_id,
-                *action,
+                action.clone(),
                 peer,
             );
             return ControlDispatch::Reply(format!("{}\n", response));

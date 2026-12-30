@@ -11,11 +11,51 @@
 use super::*;
 use std::fmt::Write as _;
 
-/// Reserved Wayland/input keycode base for temporary layout-independent text
-/// injection. Sits above Linux input KEY_MAX (0x2ff) and below the reserved
-/// mouse binding pseudo-keycodes (0x3fd/0x3fe); XKB keycodes are +8.
-pub(super) const TEXT_KEYCODE_BASE: u32 = 0x300;
-const TEXT_XKB_KEYCODE_BASE: u32 = TEXT_KEYCODE_BASE + 8;
+/// Bounded ordinary typing-key keycode pool for temporary layout-independent
+/// text injection. Wayland `wl_keyboard.key` carries Linux input keycodes; XKB
+/// keycodes are input keycode + 8. Conventional clients (including Chromium) accept
+/// the classic XKB 8..=255 range; this pool uses only the ordinary main
+/// typing block (digits/letters/punctuation/space, XKB 10..65), avoiding
+/// structural keys such as Enter/Tab/Backspace/Escape, modifiers, navigation,
+/// editing, function, keypad and media keys that clients may handle by code.
+pub(super) const TEXT_KEYCODE_MIN: u32 = 2;
+pub(super) const TEXT_KEYCODE_MAX: u32 = 57;
+const TEXT_XKB_KEYCODE_OFFSET: u32 = 8;
+const TEXT_KEYMAP_MAX_XKB: u32 = 127;
+pub(super) const TEXT_RETURN_KEYCODE: u32 = 28;
+pub(super) const TEXT_TAB_KEYCODE: u32 = 15;
+pub(super) const TEXT_MAX_PHASES: usize = 9;
+const _: () = assert!(TEXT_KEYCODE_MIN >= 2);
+const _: () = assert!(TEXT_KEYCODE_MAX + TEXT_XKB_KEYCODE_OFFSET <= 255);
+const TEXT_POOL_RANGES: [(u32, u32); 6] =
+    [(2, 13), (16, 27), (30, 41), (43, 43), (44, 53), (57, 57)];
+
+const fn text_pool_size() -> usize {
+    let mut count = 0usize;
+    let mut range = 0usize;
+    while range < TEXT_POOL_RANGES.len() {
+        let (start, end) = TEXT_POOL_RANGES[range];
+        count += (end - start + 1) as usize;
+        range += 1;
+    }
+    count
+}
+
+pub(super) const TEXT_KEYCODE_POOL_SIZE: usize = text_pool_size();
+
+fn text_pool_keycode(slot: usize) -> Option<u32> {
+    let mut remaining = slot;
+    for (start, end) in TEXT_POOL_RANGES {
+        let count = (end - start + 1) as usize;
+        if remaining < count {
+            let code = start + remaining as u32;
+            debug_assert!((TEXT_KEYCODE_MIN..=TEXT_KEYCODE_MAX).contains(&code));
+            return Some(code);
+        }
+        remaining -= count;
+    }
+    None
+}
 
 /// Maximum keymap text accepted from the trusted input source (NUL excluded).
 pub(super) const MAX_KEYMAP_BYTES: usize = 256 * 1024;
@@ -316,25 +356,49 @@ fn decode_hex(hex: &[u8]) -> Option<Vec<u8>> {
     Some(out)
 }
 
-/// Build the deterministic temporary ONE_LEVEL keymap for a CLI-resolved
-/// bounded text payload. Reserved keycodes map one-to-one to distinct
-/// characters; `\n`/`\t` map to Return/Tab and every other scalar uses the
-/// XKB Unicode keysym name `UXXXX`. A separate never-pressed modifier key
-/// satisfies the structural modifier_map check without making text keys
-/// modifiers. The result is validated/sealed by `KeymapDescriptor::new`.
-pub(super) fn text_keymap(keys: &str, sequence: &[u8]) -> Result<KeymapDescriptor, &'static str> {
-    let symbols: Vec<char> = keys.chars().collect();
-    if symbols.is_empty()
-        || symbols.len() > crate::core::control::MAX_INPUT_TEXT_BYTES
+/// One bounded temporary text transaction: up to nine deterministic ONE_LEVEL
+/// phase keymaps over the ordinary keycode pool plus the ordered phase/keycode
+/// events. `\n`/`\t` always use the reserved Return/Tab keycodes and every
+/// phase keymap includes them.
+pub(super) struct TextKeymapPlan {
+    descriptors: Vec<KeymapDescriptor>,
+    events: Vec<(u8, u32)>,
+}
+
+impl TextKeymapPlan {
+    pub(super) fn descriptors(&self) -> &[KeymapDescriptor] {
+        &self.descriptors
+    }
+
+    pub(super) fn events(&self) -> &[(u8, u32)] {
+        &self.events
+    }
+}
+
+/// Build the bounded deterministic phase keymaps and event plan for a
+/// CLI-resolved text payload. More distinct characters than one pool phase are
+/// split across at most `TEXT_MAX_PHASES` keymaps inside one atomic authority
+/// transaction; all bounds are validated before any protocol event is sent.
+pub(super) fn text_keymap_plan(
+    keys: &str,
+    sequence: &[u16],
+) -> Result<TextKeymapPlan, &'static str> {
+    if keys.is_empty()
+        || keys.len() > crate::core::control::MAX_INPUT_TEXT_BYTES
         || sequence.is_empty()
         || sequence.len() > crate::core::control::MAX_INPUT_TEXT_BYTES
     {
         return Err("text_keymap_bounds");
     }
-    for (index, ch) in symbols.iter().enumerate() {
-        if (ch.is_control() && *ch != '\n' && *ch != '\t') || symbols[..index].contains(ch) {
+    let mut symbols: Vec<char> = Vec::new();
+    for ch in keys.chars() {
+        if (ch.is_control() && ch != '\n' && ch != '\t') || symbols.contains(&ch) {
             return Err("text_keymap_symbols");
         }
+        symbols.push(ch);
+    }
+    if symbols.len() > crate::core::control::MAX_INPUT_TEXT_UNIQUE {
+        return Err("text_keymap_phases");
     }
     if sequence
         .iter()
@@ -342,26 +406,66 @@ pub(super) fn text_keymap(keys: &str, sequence: &[u8]) -> Result<KeymapDescripto
     {
         return Err("text_keymap_sequence");
     }
-    let dummy = TEXT_XKB_KEYCODE_BASE + symbols.len() as u32;
-    let mut text = String::with_capacity(256 + symbols.len() * 48);
-    text.push_str("xkb_keymap{xkb_keycodes \"pikes_text\" {minimum=8;maximum=");
-    let _ = write!(text, "{dummy};");
-    for index in 0..symbols.len() {
-        let _ = write!(text, "<K{index}>={};", TEXT_XKB_KEYCODE_BASE + index as u32);
+    let mut slots: Vec<(u8, u32)> = Vec::with_capacity(symbols.len());
+    let mut phase_entries: Vec<Vec<(u32, char)>> =
+        (0..TEXT_MAX_PHASES).map(|_| Vec::new()).collect();
+    let mut normal = 0usize;
+    for &ch in &symbols {
+        match ch {
+            '\n' => slots.push((0, TEXT_RETURN_KEYCODE)),
+            '\t' => slots.push((0, TEXT_TAB_KEYCODE)),
+            _ => {
+                let phase = normal / TEXT_KEYCODE_POOL_SIZE;
+                if phase >= TEXT_MAX_PHASES {
+                    return Err("text_keymap_phases");
+                }
+                let code = text_pool_keycode(normal % TEXT_KEYCODE_POOL_SIZE)
+                    .ok_or("text_keymap_bounds")?;
+                phase_entries[phase].push((code, ch));
+                slots.push((phase as u8, code));
+                normal += 1;
+            }
+        }
     }
-    let _ = write!(text, "<M>={dummy};}};");
+    let phases = if normal == 0 {
+        1
+    } else {
+        (normal - 1) / TEXT_KEYCODE_POOL_SIZE + 1
+    };
+    phase_entries.truncate(phases);
+    let mut descriptors = Vec::with_capacity(phases);
+    for entries in &phase_entries {
+        descriptors.push(text_phase_keymap(entries)?);
+    }
+    let events = sequence
+        .iter()
+        .map(|&index| slots[usize::from(index)])
+        .collect();
+    Ok(TextKeymapPlan {
+        descriptors,
+        events,
+    })
+}
+
+fn text_phase_keymap(entries: &[(u32, char)]) -> Result<KeymapDescriptor, &'static str> {
+    let mut text = String::with_capacity(256 + entries.len() * 48);
+    text.push_str("xkb_keymap{xkb_keycodes \"pikes_text\" {minimum=8;maximum=");
+    let _ = write!(text, "{};", TEXT_KEYMAP_MAX_XKB);
+    text.push_str("<RTRN>=36;<TAB>=23;<M>=8;");
+    for (index, &(code, _)) in entries.iter().enumerate() {
+        let _ = write!(text, "<K{index}>={};", code + TEXT_XKB_KEYCODE_OFFSET);
+    }
     text.push_str(
-        "xkb_types \"pikes_text\" {type \"ONE_LEVEL\" {modifiers=None;map[None]=Level1;};};",
+        "};xkb_types \"pikes_text\" {type \"ONE_LEVEL\" {modifiers=None;map[None]=Level1;};};",
     );
     text.push_str("xkb_compatibility \"pikes_text\" {interpret Any+Any {action=NoAction();};};");
-    text.push_str("xkb_symbols \"pikes_text\" {");
-    for (index, ch) in symbols.iter().enumerate() {
-        let symbol = match ch {
-            '\n' => "Return".to_string(),
-            '\t' => "Tab".to_string(),
-            other => format!("U{:04X}", *other as u32),
-        };
-        let _ = write!(text, "key <K{index}> {{type=\"ONE_LEVEL\",[{}]}};", symbol);
+    text.push_str("xkb_symbols \"pikes_text\" {key <RTRN> {type=\"ONE_LEVEL\",[Return]};key <TAB> {type=\"ONE_LEVEL\",[Tab]};");
+    for (index, &(_, ch)) in entries.iter().enumerate() {
+        let _ = write!(
+            text,
+            "key <K{index}> {{type=\"ONE_LEVEL\",[U{:04X}]}};",
+            ch as u32
+        );
     }
     text.push_str("key <M> {type=\"ONE_LEVEL\",[Shift_L]};modifier_map Shift {<M>};};};");
     KeymapDescriptor::new(text.as_bytes())
@@ -583,27 +687,15 @@ mod tests {
         assert_eq!(reused, drained);
     }
 
-    #[test]
-    fn text_keymap_is_bounded_one_level_and_real_xkbcommon_valid() {
-        let keys = "aß @€\n\t";
-        let sequence = [0u8, 1, 2, 3, 3, 2, 4, 5, 6];
-        let descriptor = text_keymap(keys, &sequence).expect("text keymap descriptor");
+    fn descriptor_text(descriptor: &KeymapDescriptor) -> String {
         let mut file = descriptor.fresh_fd().expect("fresh fd");
         let mut text = String::new();
         file.read_to_string(&mut text).expect("read keymap text");
         assert_eq!(text.pop(), Some('\0'), "descriptor must be NUL-terminated");
-        assert!(text.contains("minimum=8;maximum=783;<"), "{text}");
-        assert!(text.contains("<K0>=776"), "{text}");
-        assert!(text.contains("<K6>=782"), "{text}");
-        assert!(text.contains("<M>=783"), "{text}");
-        assert!(text.contains("type \"ONE_LEVEL\""), "{text}");
-        for expected in [
-            "[U0061]", "[U00DF]", "[U0020]", "[U0040]", "[U20AC]", "[Return]", "[Tab]",
-        ] {
-            assert!(text.contains(expected), "missing {expected}: {text}");
-        }
-        assert!(text.contains("modifier_map Shift {<M>};"), "{text}");
-        assert!(!text.contains("key <K0> {type=\"ONE_LEVEL\",[U0061]};;"));
+        text
+    }
+
+    fn assert_xkbcommon_compiles(text: &str) {
         let mut child = Command::new("xkbcli")
             .args(["compile-keymap", "--from-xkb", "-", "--test"])
             .stdin(Stdio::piped())
@@ -620,16 +712,132 @@ mod tests {
         let output = child.wait_with_output().expect("wait xkbcli");
         assert!(
             output.status.success(),
-            "text keymap failed xkbcommon: {}",
+            "text keymap failed xkbcommon: {}\n{text}",
             String::from_utf8_lossy(&output.stderr)
         );
-        assert_eq!(text_keymap("aa", &[0]).err(), Some("text_keymap_symbols"));
+    }
+
+    #[test]
+    fn text_keycode_pool_is_ordinary_reserved_and_phase_keymaps_compile() {
         assert_eq!(
-            text_keymap("a\u{1}", &[0]).err(),
+            TEXT_KEYCODE_POOL_SIZE * TEXT_MAX_PHASES,
+            crate::core::control::MAX_INPUT_TEXT_UNIQUE
+        );
+        assert_eq!(TEXT_KEYCODE_POOL_SIZE, 48);
+        let mut previous = 0u32;
+        for slot in 0..TEXT_KEYCODE_POOL_SIZE {
+            let code = text_pool_keycode(slot).expect("pool slot");
+            assert!(code > previous && (TEXT_KEYCODE_MIN..=TEXT_KEYCODE_MAX).contains(&code));
+            assert!(!matches!(
+                code,
+                14 | 15 | 28 | 29 | 42 | 54 | 56 | 58 | 97 | 100
+            ));
+            assert_ne!(code, TEXT_RETURN_KEYCODE);
+            assert_ne!(code, TEXT_TAB_KEYCODE);
+            assert!(
+                !crate::core::bindings::supported_bare_keycode(code),
+                "pool keycode {code} overlaps a bare-bindable keycode"
+            );
+            assert!(
+                !matches!(
+                    code,
+                    crate::core::bindings::KEYCODE_MOUSE_DOWN
+                        | crate::core::bindings::KEYCODE_MOUSE_UP
+                ),
+                "pool keycode {code} overlaps a binding pseudo-keycode"
+            );
+            previous = code;
+        }
+        assert_eq!(text_pool_keycode(TEXT_KEYCODE_POOL_SIZE), None);
+
+        let keys = "aß @€\n\t";
+        let sequence: Vec<u16> = vec![0, 1, 2, 3, 3, 2, 4, 5, 6];
+        let plan = text_keymap_plan(keys, &sequence).expect("text keymap plan");
+        assert_eq!(plan.descriptors().len(), 1);
+        let text = descriptor_text(&plan.descriptors()[0]);
+        assert!(text.contains("minimum=8;maximum=127;"), "{text}");
+        assert!(text.contains("<RTRN>=36;<TAB>=23;<M>=8;"), "{text}");
+        assert!(text.contains(&format!("<K0>={};", 2 + 8)), "{text}");
+        assert!(
+            text.contains("key <RTRN> {type=\"ONE_LEVEL\",[Return]};"),
+            "{text}"
+        );
+        assert!(
+            text.contains("key <TAB> {type=\"ONE_LEVEL\",[Tab]};"),
+            "{text}"
+        );
+        for expected in ["[U0061]", "[U00DF]", "[U0020]", "[U0040]", "[U20AC]"] {
+            assert!(text.contains(expected), "missing {expected}: {text}");
+        }
+        assert!(text.contains("type \"ONE_LEVEL\""), "{text}");
+        assert!(text.contains("modifier_map Shift {<M>};"), "{text}");
+        assert_xkbcommon_compiles(&text);
+        assert_eq!(plan.events()[0], (0, 2));
+        assert_eq!(plan.events()[7], (0, TEXT_RETURN_KEYCODE));
+        assert_eq!(plan.events()[8], (0, TEXT_TAB_KEYCODE));
+
+        // More unique symbols than one ordinary pool phase: bounded multi-phase
+        // keymaps reuse the same ordinary keycodes in distinct phases.
+        let wide: String = (0..TEXT_KEYCODE_POOL_SIZE + 12)
+            .map(|index| char::from_u32(0x0100 + index as u32).expect("unicode symbol"))
+            .collect();
+        let wide_sequence: Vec<u16> = (0..wide.chars().count() as u16).collect();
+        let wide_plan = text_keymap_plan(&wide, &wide_sequence).expect("multi-phase plan");
+        assert_eq!(wide_plan.descriptors().len(), 2);
+        for (phase, descriptor) in wide_plan.descriptors().iter().enumerate() {
+            let phase_text = descriptor_text(descriptor);
+            assert!(
+                phase_text.contains("minimum=8;maximum=127;"),
+                "{phase_text}"
+            );
+            assert!(phase_text.contains("<RTRN>=36;<TAB>=23;"), "{phase_text}");
+            assert!(
+                phase_text.contains(&format!("<K0>={};", 2 + 8)),
+                "{phase_text}"
+            );
+            assert_xkbcommon_compiles(&phase_text);
+            let phase_events: Vec<_> = wide_plan
+                .events()
+                .iter()
+                .filter(|event| event.0 == phase as u8)
+                .collect();
+            assert!(!phase_events.is_empty(), "phase {phase} unused");
+        }
+        assert_eq!(wide_plan.events()[TEXT_KEYCODE_POOL_SIZE - 1].0, 0);
+        assert_eq!(wide_plan.events()[TEXT_KEYCODE_POOL_SIZE].0, 1);
+        assert_eq!(
+            wide_plan.events()[TEXT_KEYCODE_POOL_SIZE].1,
+            wide_plan.events()[0].1
+        );
+
+        assert_eq!(
+            text_keymap_plan("aa", &[0]).err(),
             Some("text_keymap_symbols")
         );
-        assert_eq!(text_keymap("a", &[1]).err(), Some("text_keymap_sequence"));
-        assert_eq!(text_keymap("", &[0]).err(), Some("text_keymap_bounds"));
-        assert_eq!(text_keymap("a", &[]).err(), Some("text_keymap_bounds"));
+        assert_eq!(
+            text_keymap_plan("a\u{1}", &[0]).err(),
+            Some("text_keymap_symbols")
+        );
+        assert_eq!(
+            text_keymap_plan("a", &[1]).err(),
+            Some("text_keymap_sequence")
+        );
+        assert_eq!(text_keymap_plan("", &[0]).err(), Some("text_keymap_bounds"));
+        assert_eq!(text_keymap_plan("a", &[]).err(), Some("text_keymap_bounds"));
+        let mut too_many = String::new();
+        for ch in (0x20u8..=0x7e).map(char::from) {
+            too_many.push(ch);
+        }
+        too_many.push('\n');
+        too_many.push('\t');
+        for index in 0..336u32 {
+            too_many.push(char::from_u32(0x00a1 + index).expect("unicode"));
+        }
+        assert_eq!(too_many.chars().count(), 433);
+        assert!(too_many.len() <= crate::core::control::MAX_INPUT_TEXT_BYTES);
+        assert_eq!(
+            text_keymap_plan(&too_many, &[0]).err(),
+            Some("text_keymap_phases")
+        );
     }
 }

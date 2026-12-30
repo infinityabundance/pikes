@@ -3692,3 +3692,51 @@ D56/D58/D59/D61/D62/D63/D64/D65/D66/D67/D68/D73/D82/D83/D84/D85/D86/D87/D88/D89/
   `test-1798586121` 669/0/52; `budget-1798586206` PASS;
   `footprint-1798586242` `budget_verdict=yes`. See `docs/decisions.md`
   D203, `docs/evidence.md` D203 and `docs/contracts.md` §104.
+
+## D204 measured addition — ordinary keycode pool and multi-phase agent text injection
+
+- **Measured delta (D203 baseline -> D204; `budget-1798590143` PASS,
+  `footprint-1798590205` `budget_verdict=yes`, `doctor-1798589766` PASS
+  `memory.max=17179869184`, `fmt-fix-1798590027`/`fmt-1798590030`/
+  `clippy-1798590034` PASS, `test-1798590055` 670/0/52):** authority
+  production **46,480 -> 46,600 / 47,050 SLOC** (+120; 49 files;
+  `src/session/keymap.rs` ordinary pool/phase plan, `wayland.rs` phase
+  injection/restore, `core/control.rs` bounds/sequence, `agent_input.rs`
+  validation); `src/session/mod.rs` raw **6,805 -> 6,806 / 6,920 lines** (+1);
+  `core/control.rs` **3,283/3,400**, `control_presentation.rs` **493/500**,
+  `session/control_plane.rs` **1,918/2,050**, `control_cli.rs`
+  **1,117/1,300**; renderer **2,032/2,075** and nested **1,268/1,300**
+  unchanged; adapter Rust **8,710/8,890**, Lua shim **1,797/1,835** and client
+  presentation **3,166/3,300** unchanged; deployment **61,655 -> 61,776 /
+  62,000 SLOC** (+121). Authority unstripped **37,372,296 -> 37,450,664 /
+  38,100,000 B** (+78,368 B) and stripped **4,399,560 -> 4,406,384 /
+  4,470,000 B** (+6,824 B); deployment stripped **5,947,136 -> 5,953,960 /
+  6,010,000 B** (+6,824 B); Lua adapter **4,515,168/4,610,000 B** unstripped
+  and **954,888/1,048,576 B** stripped; Hyprland adapter
+  **2,308,088/2,330,000 B** unstripped and **592,688/600,000 B** stripped.
+  Deps 64 normal/70 all/125 lock; ready RSS **4,872/6,144 KiB** (budget, peak
+  1,160,462,336 B) and baseline **4,928/6,144 KiB** (footprint, peak
+  88,522,752 B); idle CPU 0 ns / 0 ctx; `memory.swap.max=0`, `oom_kill=0`;
+  diagnose schema unchanged (`field_count=76`, prod diagnose bytes 1815).
+- **No ceiling revisions.** All D204 growth stays inside existing
+  `lab/budgets.env` ceilings (authority 450 SLOC headroom, deployment 224
+  SLOC headroom, stripped authority 63,616 B headroom, deployment 56,040 B
+  headroom); no code was moved out of a measured boundary, no crate/dependency
+  was added and no file was split.
+- **Rationale and bounds.** The D189 `0x300+` keycode scheme failed
+  constrained clients and was limited to one 64-character keymap. A 48-key
+  ordinary typing pool (XKB 10..=65), reserved Return/Tab and up to 9 bounded
+  phases support 1024-byte/432-distinct multiline payloads without adding a
+  layout engine, crate or protocol version; validation happens before any
+  dispatch so rejection never partially delivers, and injection bypasses
+  configured bindings while restoring the human keymap/modifiers/held state.
+- **Fresh validation:** `doctor-1798589766` PASS;
+  `fmt-fix-1798590027`/`fmt-1798590030`/`clippy-1798590034` PASS;
+  `lua-adapter-court-1798589777` 3/0; `omarchy-court-1798589798` 9/0;
+  `lock-court-1798589901` 4/0; `wm-court-1798589905` 2/0;
+  `capture-court-1798589914` 1/0; `browser-court-1798589917` PASS 11/11;
+  `working-day-court-1798589973` PASS 28/12/6/0 across 46;
+  `usability-court-1798590010` PASS; `test-1798590055` 670/0/52;
+  `budget-1798590143` PASS; `footprint-1798590205`
+  `budget_verdict=yes`. See `docs/decisions.md` D204, `docs/evidence.md`
+  D204 and `docs/contracts.md` §105.

@@ -15158,3 +15158,103 @@ no host devices, no Python). Artifacts are fresh under `lab/artifacts/`.
   destructive script side effects; no multi-instance/multi-output, no
   physical GPU/DRM/seat/login, no differential Hyprland/full certification;
   diagnose schema unchanged (`field_count=76`).
+
+## D204 — ordinary keycode pool and multi-phase agent text injection evidence
+
+- **Root cause and fix.** Review (P0) found D189's temporary keymap used
+  input keycodes starting at `0x300` (XKB `0x308`+), outside the ordinary
+  ≤255 XKB range accepted by constrained clients (Chromium handled them
+  specially), with one 64-character phase and no explicit structural-key
+  reservation. D204 allocates from a **48-key ordinary input pool**
+  (`2..=13`,`16..=27`,`30..=41`,`43`,`44..=53`,`57`; XKB `10..=65`), reserves
+  Return input 28 (XKB 36 `<RTRN>`) and Tab input 15 (XKB 23 `<TAB>`) with
+  real `Return`/`Tab` keysyms in every phase keymap, and uses up to **9**
+  ONE_LEVEL phase keymaps (48 × 9 = **432** distinct) inside one atomic
+  authority operation. `text_keymap_plan` validates all bounds/uniqueness/
+  controls/sequence before sending anything; `MAX_INPUT_TEXT_BYTES` is
+  deliberately 64 -> **1024**, `MAX_CONTROL_REQUEST_BYTES` 400 -> **4096**
+  (line 4112), with `~`-escaped indices ≥64; only `\n`/`\t` controls are
+  accepted and rejection is explicit with zero delivery. Injection sends each
+  phase descriptor + zero modifiers only to the focused connection's
+  keyboards, delivers press/release directly through `keyboard.key` bypassing
+  configured binding/global-shortcut/adapter/WM dispatch and without mutating
+  authority `InputState`, then restores the active human keymap descriptor and
+  real modifier state; lock/focus/no-target checks and redaction remain.
+  Responses keep `delivery=dispatched|none`, `acceptance=unconfirmed`,
+  `text_chars`; protocol v7 and diagnose schema (`field_count=76`) unchanged.
+- **Focused/default tests.** New/extended `tests/text_input.rs` 2/2 (ordinary
+  pool/reserved/phase XML parsed and compiled, client-style wire-order stream
+  decode exact for US/DE/FR, payloads `yz r@example.com {a}/b-c`,
+  `ß ü @ €`, mixed punctuation/Unicode, multiline with `\n`/`\t`, 130-char
+  Cyrillic multi-phase, oversized 1025-byte and 433-unique rejection, lock
+  engaging/locked zero delivery, exclusive layer `not_focused`, headless
+  `no_target`, worker SIGKILL recovery, redaction, and a configured bare/
+  pseudo/shifted binding collision proving shortcut bypass + held Shift
+  preservation); `tests/agent_input.rs` 11/11; `session::keymap` unit compiles
+  single/multi-phase keymaps with real `xkbcli compile-keymap` and rejects
+  phase overflow; `core::control` unit covers escaped sequence/1024-byte/
+  433-unique parse. Full `test-1798590055` **670 passed / 0 failed / 52
+  ignored** (peak 2,520,195,072 B, oom 0).
+- **Real application read-back (software-headless, compiled us/de/fr).**
+  `usability-court-1798590010` PASS (peak 387,821,568 B):
+  `layout_independent_text result=PASS layouts=us,de,fr payloads=3
+  multiline=true multi_phase=130 apps=gtk3-3.24.52,gtk3-multiline-3.24.52,
+  qt6-6.12.1,foot-1.29.0 keymap_restored=true physical_layout_probe=true
+  oracle_scope=true`; real GTK3 multiline `GtkTextView` reads back exact
+  `line1 ß ü @ €\nline2\t{a}/b-c\nend 😀`, GTK3/Qt6 entries and foot PTY
+  bytes read back exact single-line/mixed payloads and emoji, and physical
+  typing before/after uses the human layout. `working-day-court-1798589973`
+  PASS **28 PASS / 12 SKIP / 6 BLOCKED / 0 FAIL across 46** (peak
+  347,910,144 B): `agent_text_input result=PASS claim=pikes_only layouts=
+  us,de,fr payloads=3 multiline=true multi_phase=130 apps=gtk3-3.24.52,
+  gtk3-multiline-3.24.52,qt6-6.12.1,foot-1.29.0 keymap_restored=true
+  physical_layout_probe=true oracle_scope=true ms=671` (a prior run
+  `working-day-court-1798589927` failed only the unrelated pre-existing
+  pinned-window exact-pixel 10 s wait; immediate rerun passed; earlier
+  `-1798589341` also PASS).
+- **Real Chromium read-back and honest SKIP.** `browser-court-1798589917`
+  PASS **11/11** (peer container `container_memory_peak=247734272`,
+  `chromium_rss_kib=124660`, oom 0) with real unmodified Chromium
+  159.0.8154.112 and page console/title-bound oracle:
+  `scenario_agent_text_layout_independent=PASS`,
+  `agent_text_layouts=us,de,fr`, `agent_text_multi_phase=130`,
+  `agent_text=PASS layouts=us,de,fr`. Payloads `yz r@example.com {a}/b-c`,
+  `ß ü @ €`, BMP mixed punctuation/Unicode `a"b\c{}/[]<>@€é` and 130-char
+  Cyrillic multi-phase are exact; human keymap restored. **SKIP:**
+  `agent_text_non_bmp_emoji=SKIP(chromium_159_key_event_converter_U1F600_mismatch_recorded)` —
+  Chromium 159's host key-event converter fails its own U+1F600 check
+  (`ui/events/event.cc:1081`) and inserts U+FE00 instead; no non-BMP emoji
+  read-back is claimed for Chromium (GTK3/foot/GTK TextView/SHM stream cover
+  emoji). No browser image was built/downloaded and no package was added.
+- **Recovery, lock and state preservation.** `lock-court-1798589901` 4/0
+  (lock input isolation/worker recovery); `wm-court-1798589905` 2/0;
+  `capture-court-1798589914` 1/0; `lua-adapter-court-1798589777` 3/0;
+  `omarchy-court-1798589798` 9/0; `tests/text_input.rs` proves lock
+  engaging/locked zero delivery, held Shift/pool-key bypass, keymap restored
+  exact, worker SIGKILL recovery and no stuck keys. Lock refusal is explicit
+  and atomic (no events/keymap change).
+- **Validation (sequential inside 16 GiB lab, all `oom_kill=0`).**
+  `doctor-1798589766` PASS `memory.max=17179869184`, swap 0, 2 CPUs, 256
+  PIDs; `fmt-fix-1798590027`/`fmt-1798590030`/`clippy-1798590034` PASS;
+  `test-1798590055` **670 passed / 0 failed / 52 ignored** (peak
+  2,520,195,072 B); `budget-1798590143` PASS (peak 1,160,462,336 B;
+  authority 46,600/47,050 SLOC in 49 files, `session/mod.rs` raw 6,806/6,920,
+  `core/control.rs` 3,283/3,400, `control_presentation.rs` 493/500,
+  `control_plane.rs` 1,918/2,050, `control_cli.rs` 1,117/1,300, renderer
+  2,032/2,075, nested 1,268/1,300, adapter Rust 8,710/8,890, Lua shim
+  1,797/1,835, client presentation 3,166/3,300, deployment 61,776/62,000;
+  authority unstripped 37,450,664/38,100,000 B, stripped 4,406,384/4,470,000
+  B; deployment stripped 5,953,960/6,010,000 B; Lua adapter 4,515,168/
+  4,610,000 B and 954,888/1,048,576 B; Hyprland adapter 2,308,088/2,330,000
+  B and 592,688/600,000 B; ready RSS 4,872/6,144 KiB, idle CPU 0 ns/0 ctx)
+  and `footprint-1798590205` `budget_verdict=yes` (peak 88,522,752 B;
+  baseline RSS 4,928/6,144 KiB; deps 64/70/125;
+  `prod_diagnose_bytes=1815`, `field_count=76`). No `lab/budgets.env` ceiling
+  was revised (authority/deployment SLOC grew +120/+121 within existing
+  ceilings; no code moved/excluded).
+- **Explicit SKIP / non-claims.** Chromium non-BMP emoji SKIP as above; Qt6
+  `QLineEdit`/GTK `GtkEntry` are single-line so multiline read-back is proven
+  in the real GTK3 `GtkTextView` and foot PTY; no Firefox/Electron/general
+  browser, physical GPU/DRM/seat/login or full compatibility claim; no
+  application acceptance claim (`acceptance=unconfirmed`); diagnose schema
+  unchanged (`field_count=76`).

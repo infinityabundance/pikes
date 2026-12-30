@@ -2489,10 +2489,11 @@ fn agent_input_cli_json_human_text_convenience_and_argument_bounds() {
         )
         .expect("CLI text keys delivered");
     let keys = &client.keyboard_keys()[keys_before..];
-    assert_eq!((keys[0].1, keys[0].2), (0x300, true));
-    assert_eq!((keys[1].1, keys[1].2), (0x300, false));
-    assert_eq!((keys[2].1, keys[2].2), (0x301, true));
-    assert_eq!((keys[3].1, keys[3].2), (0x301, false));
+    // Ordinary evdev pool keycodes 2,3 (XKB 10,11) — not reserved high codes.
+    assert_eq!((keys[0].1, keys[0].2), (2, true));
+    assert_eq!((keys[1].1, keys[1].2), (2, false));
+    assert_eq!((keys[2].1, keys[2].2), (3, true));
+    assert_eq!((keys[3].1, keys[3].2), (3, false));
     client
         .wait_until(
             |s| s.keyboard_modifiers.len() >= mods_before + 2,
@@ -2512,6 +2513,10 @@ fn agent_input_cli_json_human_text_convenience_and_argument_bounds() {
     let text_keymaps = &client.keymaps()[keymaps_before..];
     let temporary = String::from_utf8_lossy(&text_keymaps[0].bytes);
     assert!(temporary.contains("pikes_text"), "{temporary}");
+    assert!(temporary.contains("minimum=8;maximum=127;"), "{temporary}");
+    assert!(temporary.contains("<RTRN>=36;<TAB>=23;"), "{temporary}");
+    assert!(temporary.contains("<K0>=10;"), "{temporary}");
+    assert!(temporary.contains("<K1>=11;"), "{temporary}");
     assert!(temporary.contains("[U0048]"), "{temporary}");
     assert!(temporary.contains("[U0069]"), "{temporary}");
     assert_eq!(
@@ -2526,6 +2531,7 @@ fn agent_input_cli_json_human_text_convenience_and_argument_bounds() {
     // Invalid CLI arguments fail before the socket and do not deliver input.
     let buttons_before = client.pointer_buttons().len();
     let keys_before = client.keyboard_keys().len();
+    let oversized_text = "x".repeat(1025);
     for args in [
         vec![
             "input",
@@ -2576,7 +2582,7 @@ fn agent_input_cli_json_human_text_convenience_and_argument_bounds() {
             "--session",
             &session,
             "text",
-            "012345678901234567890123456789012345678901234567890123456789012345",
+            oversized_text.as_str(),
         ],
         vec![
             "input",

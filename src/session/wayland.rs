@@ -1565,8 +1565,8 @@ impl SessionState {
     }
 
     /// Atomic authorized layout-independent text transaction scoped to the
-    /// focused ordinary client connection: send the temporary ONE_LEVEL keymap
-    /// and deterministic zero modifier state, deliver every resolved keycode as
+    /// focused ordinary client connection: send each bounded ONE_LEVEL phase
+    /// keymap and deterministic zero modifier state, deliver every resolved
     /// press+release, then restore the authority's active keymap descriptor and
     /// the real physical modifier state to those same keyboards. Authority
     /// InputState modifiers/keys_down are never mutated; restoration is
@@ -1574,10 +1574,9 @@ impl SessionState {
     pub(super) fn agent_text_inject(
         &mut self,
         focus: SurfaceKey,
-        temporary: &super::keymap::KeymapDescriptor,
-        keycodes: &[u32],
+        plan: &super::keymap::TextKeymapPlan,
     ) -> Result<u64, String> {
-        if keycodes.is_empty() {
+        if plan.events().is_empty() || plan.descriptors().is_empty() {
             return Err("empty text sequence".to_string());
         }
         if self.keymap.descriptor().is_none() {
@@ -1596,28 +1595,37 @@ impl SessionState {
         };
         let mut count = 0u64;
         let mut failed: Option<String> = None;
-        for (_, _, keyboard) in &targets {
-            if !self.send_keymap_descriptor(keyboard, temporary) {
-                failed = Some("temporary keymap send failed".to_string());
-                break;
+        let mut current_phase: Option<u8> = None;
+        for &(phase, keycode) in plan.events() {
+            if current_phase != Some(phase) {
+                let Some(descriptor) = plan.descriptors().get(usize::from(phase)) else {
+                    failed = Some("text phase missing".to_string());
+                    break;
+                };
+                for (_, _, keyboard) in &targets {
+                    if !self.send_keymap_descriptor(keyboard, descriptor) {
+                        failed = Some("temporary keymap send failed".to_string());
+                        break;
+                    }
+                    count = count.saturating_add(1);
+                    self.send_keyboard_modifiers_values(keyboard, zero);
+                    count = count.saturating_add(1);
+                }
+                if failed.is_some() {
+                    break;
+                }
+                current_phase = Some(phase);
             }
-            count = count.saturating_add(1);
-            self.send_keyboard_modifiers_values(keyboard, zero);
-            count = count.saturating_add(1);
-        }
-        if failed.is_none() {
             let time = self.now_ms();
-            for &keycode in keycodes {
-                for (_, _, keyboard) in &targets {
-                    let serial = self.input.next_serial();
-                    keyboard.key(serial, time, keycode, wl_keyboard::KeyState::Pressed);
-                    count = count.saturating_add(1);
-                }
-                for (_, _, keyboard) in &targets {
-                    let serial = self.input.next_serial();
-                    keyboard.key(serial, time, keycode, wl_keyboard::KeyState::Released);
-                    count = count.saturating_add(1);
-                }
+            for (_, _, keyboard) in &targets {
+                let serial = self.input.next_serial();
+                keyboard.key(serial, time, keycode, wl_keyboard::KeyState::Pressed);
+                count = count.saturating_add(1);
+            }
+            for (_, _, keyboard) in &targets {
+                let serial = self.input.next_serial();
+                keyboard.key(serial, time, keycode, wl_keyboard::KeyState::Released);
+                count = count.saturating_add(1);
             }
         }
         let mut restored = true;

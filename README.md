@@ -41,7 +41,7 @@ geometry/onscreen/order, locked/unmap truth), single truthful `instances -j`
 boolean getoptions (truthful false), and additive bounded `omarchy-state`
 layer/pid/socket/time lines, proven with a real layer client, real
 unmodified-shell pinned-jq queries and strict malformed/wrong-instance
-rejections (reload/restart/theme side effects honestly SKIPped). D203 closes bounded `hyprctl reload` (and `--instance` matching) as a single-flight authority/Lua-adapter transaction with a 4000 ms deadline, atomic candidate swap, last-known-good retention on rejection/timeout/malformed/hostile config, old timer/callback cancellation, once-only `config.reloaded`, lock reject/isolation and worker-recovery/disconnect cancellation, plus truthful plain `configerrors` (clean empty or bounded `config error: <code>`, no config contents/secrets), proven through the real Lua 5.5.1 adapter, real pinned config, private-PATH `hyprctl` shim, real foot rule/tag/input, real unmodified shell startup `omarchy-restart-hyprctl` reloads, lock/worker-SIGKILL/hostile-loop evidence; reload-guard eval side effects and the Python typing helper remain honestly SKIP/blocked. D199 closes the pinned stock `omarchy-hyprland-window-pop` workflow:
+rejections (reload/restart/theme side effects honestly SKIPped). D203 closes bounded `hyprctl reload` (and `--instance` matching) as a single-flight authority/Lua-adapter transaction with a 4000 ms deadline, atomic candidate swap, last-known-good retention on rejection/timeout/malformed/hostile config, old timer/callback cancellation, once-only `config.reloaded`, lock reject/isolation and worker-recovery/disconnect cancellation, plus truthful plain `configerrors` (clean empty or bounded `config error: <code>`, no config contents/secrets), proven through the real Lua 5.5.1 adapter, real pinned config, private-PATH `hyprctl` shim, real foot rule/tag/input, real unmodified shell startup `omarchy-restart-hyprctl` reloads, lock/worker-SIGKILL/hostile-loop evidence; reload-guard eval side effects and the Python typing helper remain honestly SKIP/blocked. D204 replaces the D189 temporary text keycode scheme with a bounded 48-key ordinary input pool (XKB 10..=65, excluding structural/modifier keys), reserved Return/Tab keycodes with real keysyms, and up to 9 ONE_LEVEL keymap phases inside one atomic authority transaction (≤1024 UTF-8 bytes, ≤432 distinct, explicit rejection before any delivery), delivering ordered press/release pairs directly through `keyboard.key` so configured bindings/global shortcuts never fire, then restoring the human keymap and real modifiers/held state without mutating authority input state. Real read-back proves exact multiline/Unicode/punctuation payloads under compiled `us`/`de`/`fr` in GTK3, GTK3 multiline TextView, Qt6, foot and unmodified Chromium 159 (Chromium non-BMP emoji honestly SKIP due to an observed Chromium host converter limitation); lock/focus/no-target refusal, worker-SIGKILL recovery, redaction and `delivery=dispatched`/`acceptance=unconfirmed` are preserved. D199 closes the pinned stock `omarchy-hyprland-window-pop` workflow:
 floating-only authority pin state (visible on every workspace above regular
 layers, undimmed over active specials, preserved across worker SIGKILL/lock),
 checked/clamped absolute floating resize/move/center, floating `alter_zorder
@@ -140,34 +140,34 @@ network isolation are unchanged.
 
 | Metric | Latest measured value | Source |
 |---|---|---|
-| Authority binary, stripped | **4,399,560 B** (~4.20 MiB), ceiling 4,470,000 B | D203 `budget-1798586206` / `footprint-1798586242` |
-| Authority binary, unstripped | **37,372,296 B**, ceiling 38,100,000 B | D203 same |
-| Complete stripped deployment | **5,947,136 B** (~5.67 MiB), ceiling 6,010,000 B | D203 same |
-| Authority ready RSS (no clients) | **4,852 KiB** (`budget`, 0.1 s settle); **4,944 KiB** (`footprint`, immediate `phase=running` baseline); ceiling 6,144 KiB | D203 `budget-1798586206` / `footprint-1798586242` |
-| Idle CPU / context switches | **0 ns / 0** over the idle window | D203 `budget-1798586206` |
-| Production authority size | **46,480 / 47,050 SLOC** in 49 files | D203 `budget-1798586206` |
-| Adapter / renderer / deployment SLOC | **8,710/8,890** adapter Rust, **2,032/2,075** renderer, **61,655/62,000** deployment; Lua shim **1,797/1,835** lines (documented measured adapter-Rust/Lua-adapter-binary revisions) | D203 `budget-1798586206` |
-| Dependencies | **64 normal / 70 all / 125 lock** unique packages | D203 `footprint-1798586242` |
-| Default test suite | **669 passed / 0 failed / 52 ignored** (peak 2,590,687,232 B, oom 0) | D203 `test-1798586121` |
-| Scripted working-day court | **PASS 28/12/6/0** (28 PASS, 12 SKIP, 6 BLOCKED across 46 scenarios, two deterministic runs; peaks 395,591,680 B / 351,215,616 B, oom 0) | D203 `working-day-court-1798585952` / `-1798585991` |
+| Authority binary, stripped | **4,406,384 B** (~4.20 MiB), ceiling 4,470,000 B | D204 `budget-1798590143` / `footprint-1798590205` |
+| Authority binary, unstripped | **37,450,664 B**, ceiling 38,100,000 B | D204 same |
+| Complete stripped deployment | **5,953,960 B** (~5.68 MiB), ceiling 6,010,000 B | D204 same |
+| Authority ready RSS (no clients) | **4,872 KiB** (`budget`, 0.1 s settle); **4,928 KiB** (`footprint`, immediate `phase=running` baseline); ceiling 6,144 KiB | D204 `budget-1798590143` / `footprint-1798590205` |
+| Idle CPU / context switches | **0 ns / 0** over the idle window | D204 `budget-1798590143` |
+| Production authority size | **46,600 / 47,050 SLOC** in 49 files | D204 `budget-1798590143` |
+| Adapter / renderer / deployment SLOC | **8,710/8,890** adapter Rust, **2,032/2,075** renderer, **61,776/62,000** deployment; Lua shim **1,797/1,835** lines (no D204 ceiling revisions) | D204 `budget-1798590143` |
+| Dependencies | **64 normal / 70 all / 125 lock** unique packages | D204 `footprint-1798590205` |
+| Default test suite | **670 passed / 0 failed / 52 ignored** (peak 2,520,195,072 B, oom 0) | D204 `test-1798590055` |
+| Scripted working-day court | **PASS 28/12/6/0** (28 PASS, 12 SKIP, 6 BLOCKED across 46 scenarios; latest peak 347,910,144 B, oom 0; one earlier unrelated pinned-window pixel-wait timeout then immediate PASS) | D204 `working-day-court-1798589973` / `-1798589341` |
 | Extended 100,000-recovery campaign | **100,000 / 100,000**, zero forbidden frames/reconnects/stale accepts (4 × 25,000 shards) | D163 `primitives-campaign-1798512787`, `1798513146`, `1798513507`, `1798513865` |
-| Real unmodified Omarchy shell court | **PASS 9/0** (real shell + IPC/workspace/special/focus-grab/global-shortcut/toplevel-manager/clipboard; peak 378,093,568 B) | D203 `omarchy-court-1798586019` |
-| Real Chromium court | **PASS 1/0**, Chromium 159 matrix **10/10** (optional browser layer; not built in primary image) | D159 `browser-court-1798510875` |
-| Real GTK3/Qt6 court | **PASS 2/0**, GTK3/Qt6 matrix **10/10** + layer-bar (historical) | D159 `real-apps-court-1798510866` |
+| Real unmodified Omarchy shell court | **PASS 9/0** (real shell + IPC/workspace/special/focus-grab/global-shortcut/toplevel-manager/clipboard; peak 388,591,616 B) | D204 `omarchy-court-1798589798` |
+| Real Chromium court | **PASS 11/11 scenarios**, Chromium 159.0.8154.112 agent text `us,de,fr` + 130-char multi-phase exact; non-BMP emoji explicit SKIP (optional browser layer; peak 247,734,272 B) | D204 `browser-court-1798589917` |
+| Real GTK3/Qt6/foot courts | **PASS** usability court with `us,de,fr` multiline/multi-phase text (`gtk3`, `gtk3-multiline`, `qt6`, `foot`); GTK3/Qt6 matrix historical 10/10 | D204 `usability-court-1798590010`, D159 `real-apps-court-1798510866` |
 | Seeded faults court | **PASS**, 101 recoveries each for `copy` and `arena` (1.79 s) | D160 `faults-1798511259` |
-| Lab environment check | **PASS** (`memory.max=17179869184`, swap 0) | D203 `doctor-1798585306` |
+| Lab environment check | **PASS** (`memory.max=17179869184`, swap 0) | D204 `doctor-1798589766` |
 
 The two RSS figures are independent no-client ready-state samples under the
 same 6,144 KiB ceiling: `budget` waits 0.1 s after `phase=running` before
 reading `/proc/<pid>/status`, while `footprint` reads immediately after
 `phase=running`; the difference is measurement timing/variance, not a
-regression or a second baseline. D203 changed the bounded authority/adapter
-reload transaction and truthful `configerrors` handling (no renderer/lock/
-input change) and the table cites its fresh budget/footprint, working-day,
-omarchy-court and test artifacts; the
-100,000-recovery campaign, real-apps and browser courts are cited from
-D163/D160/D159 because these increments did not alter the campaign schedule,
-browser layer or toolkit fixture paths. QEMU TCG guest DRM/seat experiments remain synthetic guest
+regression or a second baseline. D204 changed the bounded agent text keycode
+pool/phase/keymap transaction (core control, session keymap/wayland/agent
+input, CLI) with no renderer/lock change, and the table cites its fresh
+budget/footprint, working-day, omarchy-court, browser-court, usability-court
+and test artifacts; the 100,000-recovery campaign and GTK3/Qt6 matrix row are
+cited from D163/D160/D159 because this increment did not alter the campaign
+schedule or those historical fixture paths. QEMU TCG guest DRM/seat experiments remain synthetic guest
 evidence, not physical GPU/DRM/seat/login validation. See
 `docs/architecture-budget.md` for ceilings, historical measurements and
 non-claims; the remaining programme is in `TODO.md`.
@@ -185,7 +185,7 @@ run or test Pikes on the host or on a live desktop session.
   preserve host reserve). See `AGENTS.md` for the full lab safety contract.
 - **First check (always first):** `./lab/run doctor` verifies Docker, cgroup
   limits, host reserve, image pin and isolation. Fresh D202 result:
-  **PASS** (`doctor-1798583242`, `memory.max=17179869184`).
+  **PASS** (`doctor-1798589766`, `memory.max=17179869184`).
 - **Build and default tests:**
 
   ```sh
@@ -207,14 +207,14 @@ run or test Pikes on the host or on a live desktop session.
   ./lab/run browser-court        # optional cached Chromium browser layer
   ./lab/run omarchy-court
   ./lab/run usability-court
-  ./lab/run working-day-court    # scripted real-consumer working day (D192-D203)
+  ./lab/run working-day-court    # scripted real-consumer working day (D192-D204)
   ```
 
   `browser-court` skips cleanly when the optional pinned browser layer has not
-  been built; no network phase is run unless explicitly authorized. Fresh D203
+  been built; no network phase is run unless explicitly authorized. Fresh D204
   `./lab/run omarchy-court` result: **PASS 9/0**
-  (`omarchy-court-1798586019`, peak 378,093,568 B). `./lab/run working-day-court`
-  (`D192-D203`) runs the scripted real-consumer working day offline, writes and
+  (`omarchy-court-1798589798`, peak 388,591,616 B). `./lab/run working-day-court`
+  (`D192-D204`) runs the scripted real-consumer working day offline, writes and
   prints `working-day-court-summary.txt` under `lab/artifacts/<run>/`, and
   reports **PASS 28 / SKIP 12 / BLOCKED 6 / FAIL 0** across 46 scenarios: real
   foot/GTK3/Qt6 editing and terminal keys, DE/FR layouts, agent text input,
@@ -527,7 +527,7 @@ and `./lab/run help`.
 ## Documentation
 
 - `TODO.md` — concise remaining programme (P0/P1/P2) linked to the
-  Compatibility Atlas, contracts and gates (post-D203).
+  Compatibility Atlas, contracts and gates (post-D204).
 - `docs/Compatibility Atlas/Pikes-D186-Omarchy-Compatibility-Atlas.md` —
   source-derived Omarchy consumer matrix and phased roadmap.
 - `docs/positioning.md` — positioning, Arcan prior art, layer ownership and

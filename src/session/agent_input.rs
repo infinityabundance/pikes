@@ -53,7 +53,7 @@ impl SessionState {
     fn input_reject(
         &mut self,
         code: ControlErrorCode,
-        action: InputAction,
+        action: &InputAction,
         window_id: u64,
         expected_layout_generation: Option<u64>,
     ) -> String {
@@ -71,7 +71,7 @@ impl SessionState {
     fn input_reject_hierarchy(
         &mut self,
         code: ControlErrorCode,
-        action: InputAction,
+        action: &InputAction,
         window_id: u64,
         expected_layout_generation: Option<u64>,
         expected_hierarchy_generation: Option<u64>,
@@ -95,7 +95,7 @@ impl SessionState {
     fn input_success(
         &mut self,
         window_id: u64,
-        action: InputAction,
+        action: &InputAction,
         status: &str,
         dispatched_events: u64,
         content_generation: u64,
@@ -202,6 +202,7 @@ impl SessionState {
         action: InputAction,
         peer: Option<ControlPeer>,
     ) -> String {
+        let action = &action;
         if !peer.is_some_and(|peer| peer.input) {
             return self.input_reject(
                 ControlErrorCode::Unauthorized,
@@ -301,13 +302,8 @@ impl SessionState {
                         expected_layout_generation,
                     );
                 }
-                let keycodes: Vec<u32> = input
-                    .sequence()
-                    .iter()
-                    .map(|&index| super::keymap::TEXT_KEYCODE_BASE + u32::from(index))
-                    .collect();
-                let descriptor = match super::keymap::text_keymap(input.keys(), input.sequence()) {
-                    Ok(descriptor) => descriptor,
+                let plan = match super::keymap::text_keymap_plan(input.keys(), input.sequence()) {
+                    Ok(plan) => plan,
                     Err(_) => {
                         return self.input_reject(
                             ControlErrorCode::StateRejected,
@@ -317,7 +313,7 @@ impl SessionState {
                         )
                     }
                 };
-                match self.agent_text_inject(root, &descriptor, &keycodes) {
+                match self.agent_text_inject(root, &plan) {
                     Ok(count) => {
                         self.bump_state_generation();
                         let status = Self::input_status(count, false);
@@ -340,6 +336,7 @@ impl SessionState {
                 }
             }
             InputAction::Key { keycode, modifiers } => {
+                let (keycode, modifiers) = (*keycode, *modifiers);
                 let Some(focus) = self.input.keyboard_focus() else {
                     return self.input_reject(
                         ControlErrorCode::NotFocused,
@@ -400,6 +397,7 @@ impl SessionState {
             InputAction::PointerMove { x, y }
             | InputAction::PointerClick { x, y, .. }
             | InputAction::PointerAxis { x, y, .. } => {
+                let (x, y) = (*x, *y);
                 let Some((placed_x, placed_y, _, _)) = self.placed_toplevel_rect(root) else {
                     return self.input_reject(
                         ControlErrorCode::WindowGone,
@@ -516,6 +514,7 @@ impl SessionState {
                         )
                     }
                     InputAction::PointerClick { button, .. } => {
+                        let button = *button;
                         let (result, press_count) =
                             match self.agent_pointer_button(button, true, root.connection) {
                                 Ok(value) => value,
@@ -587,26 +586,24 @@ impl SessionState {
                         }
                     }
                     InputAction::PointerAxis { axis, value, .. } => {
-                        let axis = match axis {
+                        let axis = match *axis {
                             InputAxis::Vertical => AXIS_VERTICAL,
                             InputAxis::Horizontal => AXIS_HORIZONTAL,
                         };
-                        let (result, axis_count) = match self.agent_pointer_axis(
-                            axis,
-                            f64::from(value),
-                            root.connection,
-                        ) {
-                            Ok(value) => value,
-                            Err(_) => {
-                                self.agent_restore_pointer(previous, root.connection);
-                                return self.input_reject(
-                                    ControlErrorCode::StateRejected,
-                                    action,
-                                    window_id,
-                                    expected_layout_generation,
-                                );
-                            }
-                        };
+                        let (result, axis_count) =
+                            match self.agent_pointer_axis(axis, f64::from(*value), root.connection)
+                            {
+                                Ok(value) => value,
+                                Err(_) => {
+                                    self.agent_restore_pointer(previous, root.connection);
+                                    return self.input_reject(
+                                        ControlErrorCode::StateRejected,
+                                        action,
+                                        window_id,
+                                        expected_layout_generation,
+                                    );
+                                }
+                            };
                         if !matches!(result, InputResult::Applied | InputResult::NoFocus) {
                             self.agent_restore_pointer(previous, root.connection);
                             return self.input_reject(

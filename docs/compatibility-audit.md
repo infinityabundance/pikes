@@ -1714,3 +1714,42 @@ values must be `verified:<outcome>[:<mechanism>]` in the differential gate.
   not promote any gate above; drop-in compatibility remains OPEN/NOT MET. See
   `docs/decisions.md` D203, `docs/evidence.md` D203 and `docs/contracts.md`
   §104.
+- **D204 follow-up — ordinary keycode pool and multi-phase agent text
+  injection (supersedes D189 keycode/size details):** review found D189's
+  temporary keymap used input keycodes `0x300+index` (XKB `0x308`+, above the
+  conventional ≤255 range accepted by constrained clients such as Chromium),
+  with one 64-character phase and no explicit structural-key reservation.
+  D204 allocates from a **48-key ordinary typing pool** (`2..=13`,`16..=27`,
+  `30..=41`,`43`,`44..=53`,`57`; XKB `10..=65`), reserves input 28/15 (XKB
+  36 `<RTRN>`/23 `<TAB>`) with real Return/Tab keysyms in every phase keymap,
+  and uses up to **9** ONE_LEVEL keymaps (432 distinct) inside one atomic
+  authority operation; `\n`/`\t` map to reserved codes. `MAX_INPUT_TEXT_BYTES`
+  64 -> 1024, `MAX_CONTROL_REQUEST_BYTES` 400 -> 4096 (line 4112), sequence
+  indices ≥64 use `~`+two alphabet chars; unsupported controls/oversize/
+  >432-unique reject explicitly before any delivery. Injection sends per-phase
+  keymap + zero modifiers only to the focused connection's keyboards, delivers
+  ordered press/release directly through `keyboard.key` (bypassing configured
+  binding/global-shortcut/adapter/WM dispatch without mutating authority
+  `InputState`), and restores the human keymap descriptor and real
+  modifiers/held state on success/failure; lock/focus/no-target checks,
+  worker-SIGKILL recovery and redaction are preserved. Responses keep
+  `delivery`/`acceptance=unconfirmed`/`text_chars`, never application
+  acceptance. Real read-back evidence: `usability-court-1798590010` PASS
+  (`layouts=us,de,fr multiline=true multi_phase=130`) with real GTK3 3.24.52,
+  new real GTK3 multiline `GtkTextView` fixture (`tests/fixtures/gtk_multiline.c`),
+  Qt6 6.12.1 and foot 1.29.0 exact logs/PTY bytes incl. emoji and multiline;
+  `working-day-court-1798589973` PASS 28/12/6/0 across 46; real unmodified
+  Chromium 159.0.8154.112 `browser-court-1798589917` PASS 11/11
+  (`agent_text_layouts=us,de,fr`, `agent_text_multi_phase=130`, BMP payloads
+  exact); Chromium non-BMP emoji explicit
+  **SKIP** (`U1F600` Chromium 159 host converter check failure inserts U+FE00;
+  not claimed). Default `tests/text_input.rs` covers ordinary pool/phase
+  boundaries, shortcut bypass with held Shift, lock/focus/no-target, worker
+  recovery and redaction; `test-1798590055` 670/0/52,
+  `budget-1798590143` PASS (authority 46,600/47,050; deployment 61,776/62,000;
+  no budget ceiling revisions) and `footprint-1798590205`
+  `budget_verdict=yes`. Protocol v7 and diagnose schema (`field_count=76`)
+  unchanged; no new crate/dependency/package/browser image. This does not
+  promote any gate above; drop-in compatibility remains OPEN/NOT MET. See
+  `docs/decisions.md` D204, `docs/evidence.md` D204 and `docs/contracts.md`
+  §105.

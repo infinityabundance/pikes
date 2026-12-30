@@ -52,9 +52,10 @@ pub fn is_lossless_u64_token_field(name: &str) -> bool {
         .any(|field| field == name)
 }
 
-/// Hard bound on one control request JSON line (fits the existing 512-byte
-/// control line buffer with the `control ` prefix and newline).
-pub const MAX_CONTROL_REQUEST_BYTES: usize = 400;
+/// Hard bound on one control request JSON line (fits the authority's 4112-byte
+/// control line buffer with the `control ` prefix and newline). D204
+/// deliberately revised 400 -> 4096 for bounded multiline/multi-phase text.
+pub const MAX_CONTROL_REQUEST_BYTES: usize = 4096;
 /// Hard bound on any control response (matches the authority response cap).
 pub const MAX_CONTROL_RESPONSE_BYTES: usize = 32 * 1024;
 /// Bound for the self-describing capabilities response (schema descriptors,
@@ -75,11 +76,18 @@ pub const MAX_CAPTURE_RESPONSE_BYTES: usize = 4 * 1024;
 pub const MAX_INPUT_RESPONSE_BYTES: usize = 4 * 1024;
 /// Maximum depressed modifier bitmask accepted by an authorized key tap.
 pub const MAX_INPUT_MODIFIERS: u32 = 0xff;
-/// Maximum UTF-8 bytes in one layout-independent text input payload.
-pub const MAX_INPUT_TEXT_BYTES: usize = 64;
+/// Maximum UTF-8 bytes in one layout-independent text input payload. D204
+/// deliberately revised 64 -> 1024 for bounded multiline payloads.
+pub const MAX_INPUT_TEXT_BYTES: usize = 1024;
+/// Maximum distinct characters in one text input payload (nine bounded
+/// ordinary-keycode keymap phases of 48 keycodes each).
+pub const MAX_INPUT_TEXT_UNIQUE: usize = 432;
 /// Bounded alphabet encoding a text input's keysym-index sequence.
 pub const INPUT_TEXT_ALPHABET: &[u8; 64] =
     b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+/// Reserve character introducing a two-alphabet-character index (indices
+/// >=64) so legacy single-character sequence entries stay valid.
+pub const INPUT_TEXT_SEQUENCE_ESCAPE: u8 = b'~';
 /// Maximum event records returned by one `events` read.
 pub const MAX_EVENT_RECORDS: usize = 64;
 /// Maximum stored reversible/rollback transaction history records.
@@ -241,15 +249,20 @@ impl InputAxis {
 
 /// Bounded layout-independent text payload resolved outside the authority:
 /// distinct allowed characters in first-occurrence order plus an ordered
-/// sequence of indices into that table. The authority assigns fixed reserved
-/// keycodes and synthesizes one deterministic ONE_LEVEL XKB keymap; it never
-/// interprets a human keyboard layout.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// sequence of indices into that table. The authority assigns bounded ordinary
+/// keycodes across at most nine deterministic ONE_LEVEL XKB keymap phases; it
+/// never interprets a human keyboard layout.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TextInput {
-    keys: [u8; MAX_INPUT_TEXT_BYTES],
-    keys_len: u8,
-    sequence: [u8; MAX_INPUT_TEXT_BYTES],
-    sequence_len: u8,
+    keys: Box<str>,
+    sequence: Box<[u16]>,
+}
+
+fn input_alphabet_index(byte: u8) -> Result<usize, ControlErrorCode> {
+    INPUT_TEXT_ALPHABET
+        .iter()
+        .position(|&symbol| symbol == byte)
+        .ok_or(ControlErrorCode::InvalidAction)
 }
 
 impl TextInput {
@@ -257,30 +270,40 @@ impl TextInput {
         if keys.is_empty()
             || keys.len() > MAX_INPUT_TEXT_BYTES
             || sequence.is_empty()
-            || sequence.len() > MAX_INPUT_TEXT_BYTES
+            || sequence.len() > MAX_INPUT_TEXT_BYTES * 3
         {
             return Err(ControlErrorCode::InvalidAction);
         }
-        let mut chars = [' '; MAX_INPUT_TEXT_BYTES];
-        let mut symbol_count = 0usize;
+        let mut chars: Vec<char> = Vec::new();
         for ch in keys.chars() {
-            if symbol_count >= MAX_INPUT_TEXT_BYTES
+            if chars.len() >= MAX_INPUT_TEXT_UNIQUE
                 || (ch.is_control() && ch != '\n' && ch != '\t')
-                || chars[..symbol_count].contains(&ch)
+                || chars.contains(&ch)
             {
                 return Err(ControlErrorCode::InvalidAction);
             }
-            chars[symbol_count] = ch;
-            symbol_count += 1;
+            chars.push(ch);
         }
-        let mut sequence_out = [0u8; MAX_INPUT_TEXT_BYTES];
+        let symbol_count = chars.len();
+        let mut sequence_out = [0u16; MAX_INPUT_TEXT_BYTES];
         let mut sequence_len = 0usize;
         let mut total = 0usize;
-        for byte in sequence.bytes() {
-            let index = INPUT_TEXT_ALPHABET
-                .iter()
-                .position(|&symbol| symbol == byte)
-                .ok_or(ControlErrorCode::InvalidAction)?;
+        let bytes = sequence.as_bytes();
+        let mut pos = 0usize;
+        while pos < bytes.len() {
+            let byte = bytes[pos];
+            let index = if byte == INPUT_TEXT_SEQUENCE_ESCAPE {
+                if pos + 2 >= bytes.len() {
+                    return Err(ControlErrorCode::InvalidAction);
+                }
+                let high = input_alphabet_index(bytes[pos + 1])?;
+                let low = input_alphabet_index(bytes[pos + 2])?;
+                pos += 3;
+                high * 64 + low
+            } else {
+                pos += 1;
+                input_alphabet_index(byte)?
+            };
             if index >= symbol_count || sequence_len >= MAX_INPUT_TEXT_BYTES {
                 return Err(ControlErrorCode::InvalidAction);
             }
@@ -290,29 +313,25 @@ impl TextInput {
             if total > MAX_INPUT_TEXT_BYTES {
                 return Err(ControlErrorCode::InvalidAction);
             }
-            sequence_out[sequence_len] = index as u8;
+            sequence_out[sequence_len] = index as u16;
             sequence_len += 1;
         }
-        let mut out = Self {
-            keys: [0u8; MAX_INPUT_TEXT_BYTES],
-            keys_len: keys.len() as u8,
-            sequence: sequence_out,
-            sequence_len: sequence_len as u8,
-        };
-        out.keys[..keys.len()].copy_from_slice(keys.as_bytes());
-        Ok(out)
+        Ok(Self {
+            keys: keys.to_owned().into_boxed_str(),
+            sequence: sequence_out[..sequence_len].to_vec().into_boxed_slice(),
+        })
     }
 
     pub fn keys(&self) -> &str {
-        std::str::from_utf8(&self.keys[..self.keys_len as usize]).unwrap_or("")
+        &self.keys
     }
 
-    pub fn sequence(&self) -> &[u8] {
-        &self.sequence[..self.sequence_len as usize]
+    pub fn sequence(&self) -> &[u16] {
+        &self.sequence
     }
 
     pub fn char_count(&self) -> usize {
-        self.sequence_len as usize
+        self.sequence.len()
     }
 
     fn render_json(&self, out: &mut String) {
@@ -320,14 +339,20 @@ impl TextInput {
         push_json_string(out, self.keys());
         out.push_str(",\"sequence\":\"");
         for &index in self.sequence() {
-            out.push(INPUT_TEXT_ALPHABET[index as usize] as char);
+            if (index as usize) < INPUT_TEXT_ALPHABET.len() {
+                out.push(INPUT_TEXT_ALPHABET[index as usize] as char);
+            } else {
+                out.push(INPUT_TEXT_SEQUENCE_ESCAPE as char);
+                out.push(INPUT_TEXT_ALPHABET[(index >> 6) as usize] as char);
+                out.push(INPUT_TEXT_ALPHABET[(index & 63) as usize] as char);
+            }
         }
         out.push('"');
     }
 }
 
 /// Closed, bounded action payload for one atomic authorized input request.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum InputAction {
     PointerMove {
         x: i32,
@@ -352,7 +377,7 @@ pub enum InputAction {
 }
 
 impl InputAction {
-    pub fn kind(self) -> InputActionKind {
+    pub fn kind(&self) -> InputActionKind {
         match self {
             Self::PointerMove { .. } => InputActionKind::PointerMove,
             Self::PointerClick { .. } => InputActionKind::PointerClick,
@@ -362,12 +387,12 @@ impl InputAction {
         }
     }
 
-    pub fn label(self) -> &'static str {
+    pub fn label(&self) -> &'static str {
         self.kind().label()
     }
 
     /// Canonical request action object (also used by the CLI).
-    pub fn render_json(self) -> String {
+    pub fn render_json(&self) -> String {
         let mut out = String::from("{\"action\":");
         push_json_string(&mut out, self.label());
         match self {
@@ -2260,7 +2285,7 @@ pub fn render_error_json(
 
 const MAX_JSON_DEPTH: usize = 12;
 const MAX_JSON_ITEMS: usize = 4096;
-const MAX_JSON_STRING_BYTES: usize = 2048;
+const MAX_JSON_STRING_BYTES: usize = MAX_CONTROL_REQUEST_BYTES;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum JsonValue {
@@ -3917,6 +3942,55 @@ mod tests {
         let rendered = unicode.render_request_json();
         assert!(rendered.len() <= MAX_CONTROL_REQUEST_BYTES, "{rendered}");
         assert_eq!(parse_request_json(&rendered), Ok(unicode));
+
+        // D204: 1..=1024-byte payloads and >64 distinct symbols use the
+        // backwards-compatible escape encoding for indices >=64.
+        let wide_keys: String = (0..70u32)
+            .map(|index| char::from_u32(0x0100 + index).expect("symbol"))
+            .collect();
+        let mut wide_sequence = String::from("A~");
+        wide_sequence.push(INPUT_TEXT_ALPHABET[1] as char);
+        wide_sequence.push(INPUT_TEXT_ALPHABET[5] as char);
+        let wide = TextInput::parse(&wide_keys, &wide_sequence).expect("escaped sequence");
+        assert_eq!(wide.sequence(), &[0, 69]);
+        let wide_action = ControlCommand::Input {
+            window_id: 9,
+            expected_layout_generation: None,
+            expected_hierarchy_generation: None,
+            expected_session_id: session.clone(),
+            action: InputAction::Text(wide),
+        };
+        let wide_rendered = wide_action.render_request_json();
+        assert!(
+            wide_rendered.contains("\"sequence\":\"A~BF\""),
+            "{wide_rendered}"
+        );
+        assert!(wide_rendered.len() <= MAX_CONTROL_REQUEST_BYTES);
+        assert_eq!(parse_request_json(&wide_rendered), Ok(wide_action));
+        let max_text =
+            TextInput::parse("x", &"A".repeat(MAX_INPUT_TEXT_BYTES)).expect("1024-byte payload");
+        assert_eq!(max_text.char_count(), MAX_INPUT_TEXT_BYTES);
+        let max_command = ControlCommand::Input {
+            window_id: 9,
+            expected_layout_generation: None,
+            expected_hierarchy_generation: None,
+            expected_session_id: session.clone(),
+            action: InputAction::Text(max_text),
+        };
+        let max_rendered = max_command.render_request_json();
+        assert!(max_rendered.len() <= MAX_CONTROL_REQUEST_BYTES);
+        assert_eq!(parse_request_json(&max_rendered), Ok(max_command));
+        let too_many_keys: String = (0..(MAX_INPUT_TEXT_UNIQUE as u32 + 1))
+            .map(|index| char::from_u32(0x00a1 + index).expect("unique symbol"))
+            .collect();
+        assert_eq!(
+            TextInput::parse(&too_many_keys, "A"),
+            Err(ControlErrorCode::InvalidAction)
+        );
+        assert_eq!(
+            TextInput::parse("ab", "A~"),
+            Err(ControlErrorCode::InvalidAction)
+        );
         let base = r#"{"op":"input","window_id":9,"expected_session_id":"s","action":"#;
         let parse = |action: &str| parse_request_json(&format!("{base}{action}}}"));
         assert_eq!(

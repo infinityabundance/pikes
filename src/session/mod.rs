@@ -169,7 +169,8 @@ pub(crate) const MAX_APP_ID_BYTES: usize = 64;
 /// served incrementally from the event loop; a slow or stalled control reader
 /// never blocks input dispatch or presentation.
 const MAX_CONTROL_CONNECTIONS: usize = 8;
-const MAX_CONTROL_LINE_BYTES: usize = 512;
+/// Fits `control ` + `MAX_CONTROL_REQUEST_BYTES` + newline (D204: 4096).
+const MAX_CONTROL_LINE_BYTES: usize = 4112;
 const MAX_CONTROL_RESPONSE_BYTES: usize = 32 * 1024;
 /// Per-iteration work budgets for the control plane. Sustained connection
 /// churn is accepted and serviced incrementally across event-loop iterations

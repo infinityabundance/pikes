@@ -1,24 +1,30 @@
-//! D189 layout-independent bounded agent text input court (default suite).
+//! D204 ordinary-keycode-pool and multi-phase bounded agent text input court
+//! (default suite).
 //!
 //! Drives the real `pikes input ... text` CLI/control path against a real SHM
 //! client under compiled `us`, `de` and `fr` XKB keymaps from the trusted
-//! input-source IPC. Verifies reserved-keycode ONE_LEVEL temporary keymaps,
-//! ordered key delivery, exact human keymap/modifier/held-state restoration,
-//! explicit unsupported/oversized/malformed rejection, lock engaging/locked
-//! refusal with zero delivery, exclusive layer refusal, no-focus/no-keyboard
-//! refusal, worker SIGKILL recovery and redacted diagnostics.
+//! input-source IPC. Verifies ordinary bounded keycodes (XKB <=255, reserved
+//! Return/Tab, no structural collisions), multi-phase keymap transactions,
+//! client-style keymap/key stream decoding, ordered key delivery, exact human
+//! keymap/modifier/held-state restoration, explicit unsupported/oversized/
+//! malformed rejection, lock engaging/locked refusal with zero delivery,
+//! exclusive layer refusal, no-focus/no-keyboard refusal, worker SIGKILL
+//! recovery and redacted diagnostics.
 
 mod common;
 
-use std::io::Write;
+use std::collections::BTreeMap;
+use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::process::Command;
 use std::time::Duration;
 
 use common::capture::{array_field, bool_field, str_field, u64_field};
-use common::surface::SurfaceClient;
+use common::surface::{KeyboardStreamEvent, SurfaceClient};
 use common::{FixtureLayer, LayerFixtureClient, LockFixtureClient, SessionProc};
-use pikes::core::control::{validate_response_envelope, ControlCommand, InspectTarget, JsonValue};
+use pikes::core::control::{
+    validate_response_envelope, ControlCommand, InspectTarget, JsonValue, MAX_INPUT_TEXT_BYTES,
+};
 use rustix::process::Signal;
 
 const T: Duration = Duration::from_secs(10);
@@ -29,6 +35,8 @@ const LOCK_COL: [u8; 4] = [0x12, 0x34, 0x56, 0xFF];
 const PAYLOAD_A: &str = "yz r@example.com {a}/b-c";
 const PAYLOAD_B: &str = "ß ü @ €";
 const PAYLOAD_C: &str = "a\"b\\c{}/[]<>@€😀";
+const PAYLOAD_MULTILINE: &str = "line1 ß\nline2\tü @ €\nend";
+const RESERVED_KEYCODES: [u32; 10] = [14, 15, 28, 29, 42, 54, 56, 58, 97, 100];
 
 fn canonical_exe() -> std::path::PathBuf {
     std::fs::canonicalize(std::env::current_exe().expect("current exe"))
@@ -209,25 +217,75 @@ fn cli_text(
     run_cli(sess, &args)
 }
 
-fn expected_sequence(text: &str) -> (Vec<char>, Vec<u8>) {
-    let mut keys = Vec::new();
-    let mut sequence = Vec::new();
-    for ch in text.chars() {
-        let index = keys.iter().position(|&key| key == ch).unwrap_or_else(|| {
-            keys.push(ch);
-            keys.len() - 1
-        });
-        sequence.push(index as u8);
+fn parse_temp_keymap(bytes: &[u8]) -> BTreeMap<u32, char> {
+    let text = String::from_utf8_lossy(bytes);
+    assert!(text.contains("xkb_keycodes \"pikes_text\""), "{text}");
+    assert!(text.contains("xkb_symbols \"pikes_text\""), "{text}");
+    assert!(text.contains("minimum=8;maximum=127;"), "{text}");
+    assert!(text.contains("type \"ONE_LEVEL\""), "{text}");
+    assert!(text.contains("<RTRN>=36;<TAB>=23;<M>=8;"), "{text}");
+    let codes_start = text.find("xkb_keycodes").expect("keycodes section");
+    let codes_end = codes_start + text[codes_start..].find("};").expect("keycodes end");
+    let mut codes: BTreeMap<String, u32> = BTreeMap::new();
+    for part in text[codes_start..codes_end].split(';') {
+        let part = part.trim();
+        let Some(rest) = part.strip_prefix('<') else {
+            continue;
+        };
+        let Some((name, value)) = rest.split_once(">=") else {
+            continue;
+        };
+        let code: u32 = value.trim().parse().expect("keycode integer");
+        assert!(code <= 255, "XKB keycode {code} outside conventional range");
+        assert!(codes.insert(name.to_string(), code).is_none());
     }
-    (keys, sequence)
-}
-
-fn symbol_name(ch: char) -> String {
-    match ch {
-        '\n' => "Return".to_string(),
-        '\t' => "Tab".to_string(),
-        other => format!("U{:04X}", other as u32),
+    let mut map = BTreeMap::new();
+    let mut rest = text.as_ref();
+    while let Some(at) = rest.find("key <") {
+        rest = &rest[at + 5..];
+        let Some(close) = rest.find('>') else {
+            break;
+        };
+        let name = &rest[..close];
+        let after = &rest[close + 1..];
+        let Some(open) = after.find('[') else {
+            break;
+        };
+        let Some(end) = after[open + 1..].find(']') else {
+            break;
+        };
+        let symbol = &after[open + 1..open + 1 + end];
+        rest = &after[open + 1 + end..];
+        let Some(&xkb) = codes.get(name) else {
+            continue;
+        };
+        let ch = match symbol {
+            "Return" => '\n',
+            "Tab" => '\t',
+            _ if symbol.starts_with('U') => {
+                char::from_u32(u32::from_str_radix(&symbol[1..], 16).expect("unicode keysym"))
+                    .expect("unicode scalar")
+            }
+            _ => continue,
+        };
+        assert!((8..=255).contains(&xkb), "XKB keycode {xkb} out of range");
+        let evdev = xkb - 8;
+        if ch == '\n' {
+            assert_eq!((xkb, evdev), (36, 28), "Return reserved keycode");
+        } else if ch == '\t' {
+            assert_eq!((xkb, evdev), (23, 15), "Tab reserved keycode");
+        } else {
+            assert!(
+                (2..=247).contains(&evdev) && !RESERVED_KEYCODES.contains(&evdev),
+                "ordinary pool keycode {evdev} (xkb {xkb}) collided with structural code"
+            );
+            assert!(!ch.is_control(), "unsupported control in temporary keymap");
+        }
+        assert!(map.insert(evdev, ch).is_none(), "duplicate keycode {evdev}");
     }
+    assert_eq!(map.get(&28), Some(&'\n'), "Return keycode 28 missing");
+    assert_eq!(map.get(&15), Some(&'\t'), "Tab keycode 15 missing");
+    map
 }
 
 fn inject_ok(
@@ -245,6 +303,7 @@ fn inject_ok(
     let keys_before = client.keyboard_keys().len();
     let mods_before = client.keyboard_modifiers().len();
     let keymaps_before = client.keymaps().len();
+    let stream_before = client.keyboard_stream().len();
     let pre_modifier = client
         .keyboard_modifiers()
         .last()
@@ -265,12 +324,15 @@ fn inject_ok(
     assert_eq!(u64_field(&reply, "window_id"), window_id);
     assert_eq!(u64_field(&reply, "text_chars"), text.chars().count() as u64);
     assert!(u64_field(&reply, "dispatched_events") > 0);
-    let (distinct, sequence) = expected_sequence(text);
-    let key_events = 2 * sequence.len();
+    let key_events = 2 * text.chars().count();
     client
         .wait_until(
             |state| {
                 state.keymaps.len() >= keymaps_before + 2
+                    && state
+                        .keymaps
+                        .last()
+                        .is_some_and(|entry| entry.bytes == human_keymap)
                     && state.keyboard_keys.len() >= keys_before + key_events
                     && state.keyboard_modifiers.len() >= mods_before + 2
             },
@@ -278,36 +340,80 @@ fn inject_ok(
             "text injection events",
         )
         .expect("text injection events");
-    let keymap_pair = &client.keymaps()[keymaps_before..];
-    assert_eq!(keymap_pair.len(), 2, "temporary + restored keymap events");
-    let temporary = String::from_utf8_lossy(&keymap_pair[0].bytes);
-    assert!(temporary.contains("pikes_text"), "{temporary}");
-    assert!(temporary.contains("ONE_LEVEL"), "{temporary}");
-    for &ch in &distinct {
-        let symbol = symbol_name(ch);
-        assert!(
-            temporary.contains(&format!("[{symbol}]")),
-            "temporary keymap missing {symbol} for {ch:?}: {temporary}"
-        );
-    }
+    let keymaps = &client.keymaps()[keymaps_before..];
+    let temp_count = keymaps.len() - 1;
+    assert!(temp_count >= 1, "temporary keymap events required");
     assert_eq!(
-        keymap_pair[1].bytes, human_keymap,
+        keymaps.last().expect("restored keymap").bytes,
+        human_keymap,
         "restored focused-client keymap descriptor must exactly match human keymap"
     );
+    for keymap in &keymaps[..temp_count] {
+        let _ = parse_temp_keymap(&keymap.bytes);
+    }
     let keys = &client.keyboard_keys()[keys_before..];
     assert_eq!(keys.len(), key_events, "press/release per character");
-    for (index, &symbol_index) in sequence.iter().enumerate() {
-        let code = 0x300 + u32::from(symbol_index);
-        assert_eq!((keys[2 * index].1, keys[2 * index].2), (code, true));
-        assert_eq!(
-            (keys[2 * index + 1].1, keys[2 * index + 1].2),
-            (code, false)
-        );
-    }
     let mods = &client.keyboard_modifiers()[mods_before..];
-    assert_eq!(mods.len(), 2, "zero state + restored state");
-    assert_eq!(mods[0].1, 0);
-    assert_eq!(mods[1].1, pre_modifier);
+    assert_eq!(mods.len(), temp_count + 1, "zero state per phase + restore");
+    assert!(mods[..temp_count].iter().all(|m| m.1 == 0));
+    assert_eq!(mods[temp_count].1, pre_modifier);
+
+    // Client-side decode: follow keymap swaps and key events in wire order.
+    let stream = &client.keyboard_stream()[stream_before..];
+    let mut current: Option<BTreeMap<u32, char>> = None;
+    let mut decoded = String::new();
+    let mut pressed: Option<u32> = None;
+    let mut restored = false;
+    let mut seen_temp = 0usize;
+    let mut zero_mods = 0usize;
+    for event in stream {
+        match event {
+            KeyboardStreamEvent::Keymap(bytes) => {
+                if bytes == human_keymap {
+                    assert!(!restored, "human keymap restored twice");
+                    restored = true;
+                    current = None;
+                } else {
+                    assert!(!restored, "temporary keymap after restore");
+                    current = Some(parse_temp_keymap(bytes));
+                    seen_temp += 1;
+                }
+            }
+            KeyboardStreamEvent::Key { key, pressed: down } => {
+                assert!(!restored, "key event after human keymap restore");
+                if *down {
+                    assert!(pressed.is_none(), "duplicate key press");
+                    let map = current
+                        .as_ref()
+                        .expect("key before active temporary keymap");
+                    let ch = *map
+                        .get(key)
+                        .unwrap_or_else(|| panic!("key {key} unmapped in active keymap"));
+                    decoded.push(ch);
+                    pressed = Some(*key);
+                } else {
+                    assert_eq!(pressed, Some(*key), "matching release");
+                    pressed = None;
+                }
+            }
+            KeyboardStreamEvent::Modifiers { depressed } => {
+                if restored {
+                    assert_eq!(*depressed, pre_modifier);
+                } else {
+                    assert_eq!(*depressed, 0, "injected keys use zero modifiers");
+                    zero_mods += 1;
+                }
+            }
+        }
+    }
+    assert_eq!(
+        decoded, text,
+        "client-decoded text must match payload exactly"
+    );
+    assert_eq!(seen_temp, temp_count);
+    assert_eq!(zero_mods, temp_count);
+    assert!(restored, "human keymap not restored on keyboard stream");
+    assert!(pressed.is_none(), "stuck key after text injection");
     let post_status = sess.status();
     assert_eq!(post_status["keys_down"], pre_status["keys_down"]);
     assert_eq!(
@@ -423,9 +529,23 @@ fn layout_independent_text_input_restores_keymap_state_and_rejects_locked_or_unf
                 &format!("client received {name} keymap"),
             )
             .expect("client human keymap");
-        for payload in [PAYLOAD_A, PAYLOAD_B, PAYLOAD_C] {
+        for payload in [PAYLOAD_A, PAYLOAD_B, PAYLOAD_C, PAYLOAD_MULTILINE] {
             inject_ok(&sess, &mut client, id, &session, payload, &expected);
         }
+        // More unique symbols than one ordinary keycode pool phase: multiple
+        // phase keymaps inside one atomic transaction still decode exactly.
+        let multi_phase: String = (0..130u32)
+            .map(|index| char::from_u32(0x0400 + index).expect("cyrillic symbol"))
+            .collect();
+        inject_ok(&sess, &mut client, id, &session, &multi_phase, &expected);
+        let mut interleaved: String = (0..60u32)
+            .map(|index| char::from_u32(0x0500 + index).expect("interleaved symbol"))
+            .collect();
+        interleaved.push(char::from_u32(0x0500).expect("repeat phase 0 symbol"));
+        interleaved.push(char::from_u32(0x0501).expect("repeat phase 0 symbol"));
+        interleaved.push(char::from_u32(0x0540).expect("phase 1 symbol"));
+        interleaved.push(char::from_u32(0x0500).expect("repeat phase 0 symbol"));
+        inject_ok(&sess, &mut client, id, &session, &interleaved, &expected);
         // Physical input still reaches the client under the restored layout.
         let keys_before = client.keyboard_keys().len();
         let keymaps_before = client.keymaps().len();
@@ -500,10 +620,16 @@ fn layout_independent_text_input_restores_keymap_state_and_rejects_locked_or_unf
         assert!(stdout.is_empty());
         assert!(stderr.contains("invalid text"), "{stderr}");
     }
-    let oversized = "x".repeat(65);
+    let oversized = "x".repeat(MAX_INPUT_TEXT_BYTES + 1);
     let (ok, _stdout, stderr) = cli_text(&sess, id, &session, &oversized, &[]);
     assert!(!ok);
     assert!(stderr.contains("invalid text"), "{stderr}");
+    let too_many_unique: String = (0..433u32)
+        .map(|index| char::from_u32(0x00a1 + index).expect("unique symbol"))
+        .collect();
+    let (ok, _stdout, stderr) = cli_text(&sess, id, &session, &too_many_unique, &[]);
+    assert!(!ok, "unique-character overflow must reject locally");
+    assert!(stderr.contains("too many distinct characters"), "{stderr}");
     let (ok, stdout, stderr) = cli_text(&sess, id, &session, "a", &["--modifiers", "1"]);
     assert!(!ok, "modifiers not valid for text: {stdout}");
     assert!(stderr.contains("--modifiers"), "{stderr}");
@@ -529,8 +655,12 @@ fn layout_independent_text_input_restores_keymap_state_and_rejects_locked_or_unf
         ),
         format!(
             r#"{{"protocol_version":7,"op":"input","window_id":{id},"expected_session_id":"{session}","action":{{"action":"text","keys":"{}","sequence":"{}"}}}}"#,
-            "x".repeat(65),
-            "A".repeat(65)
+            "x".repeat(MAX_INPUT_TEXT_BYTES + 1),
+            "A"
+        ),
+        format!(
+            r#"{{"protocol_version":7,"op":"input","window_id":{id},"expected_session_id":"{session}","action":{{"action":"text","keys":"{}","sequence":"A"}}}}"#,
+            too_many_unique
         ),
     ];
     for request in malformed {
@@ -593,7 +723,7 @@ fn layout_independent_text_input_restores_keymap_state_and_rejects_locked_or_unf
         &mut client,
         id,
         &session,
-        PAYLOAD_A,
+        PAYLOAD_MULTILINE,
         &human_after_layer,
     );
 
@@ -721,5 +851,149 @@ fn layout_independent_text_input_restores_keymap_state_and_rejects_locked_or_unf
     }
     assert!(client.protocol_error().is_none());
     assert!(headless.protocol_error().is_none());
+    sess.quit();
+}
+
+struct AdapterBroker {
+    stream: UnixStream,
+    reader: BufReader<UnixStream>,
+}
+
+impl AdapterBroker {
+    fn connect(sess: &SessionProc) -> Self {
+        let stream = UnixStream::connect(sess.runtime_dir.join("adapter.sock"))
+            .expect("connect adapter.sock");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .expect("adapter read timeout");
+        stream
+            .set_write_timeout(Some(Duration::from_secs(3)))
+            .expect("adapter write timeout");
+        let reader = BufReader::new(stream.try_clone().expect("clone adapter socket"));
+        Self { stream, reader }
+    }
+
+    fn send(&mut self, line: &str) {
+        self.stream
+            .write_all(line.as_bytes())
+            .expect("write adapter line");
+    }
+
+    fn recv(&mut self) -> String {
+        let mut line = String::new();
+        self.reader.read_line(&mut line).expect("read adapter line");
+        line
+    }
+}
+
+#[test]
+fn agent_text_bypasses_configured_bare_binding_on_pool_keycode() {
+    let pikes_bin = std::fs::canonicalize(std::env::var_os("CARGO_BIN_EXE_pikes").expect("pikes"))
+        .expect("canonical pikes");
+    let test_exe = canonical_exe();
+    let controllers = vec![
+        format!("{},input", pikes_bin.display()),
+        format!("{},input", test_exe.display()),
+    ];
+    let mut sess =
+        SessionProc::launch_with_input_source_wm_and_controllers(1000, 3000, &controllers);
+    sess.wait_epoch_running(1, T);
+    let mut client = SurfaceClient::connect(&sess.socket_path, true).expect("connect target");
+    map_toplevel(&mut client, "pikes.text.bypass", 29);
+    wait_quiet(&sess, "bypass target mapped");
+    client
+        .wait_until(
+            |state| {
+                !state.keymaps.is_empty()
+                    && !state.keyboard_enters.is_empty()
+                    && !state.keyboard_modifiers.is_empty()
+            },
+            T,
+            "initial bypass focus/keymap",
+        )
+        .expect("initial bypass focus");
+    let id = window_id_for_app(&sess, "pikes.text.bypass");
+    let (session, _) = session_and_layout(&sess);
+    let human = client.keymaps().last().expect("human keymap").bytes.clone();
+    let mut broker = InputBroker::connect(&sess);
+    broker.hello("text-bypass-broker");
+    sess.wait_status(
+        |s| s.get("input_source_connected").is_some_and(|v| v == "1"),
+        T,
+        "bypass input source connected",
+    );
+    let mut adapter = AdapterBroker::connect(&sess);
+    adapter.send("hello 4\n");
+    assert_eq!(adapter.recv(), "ok hello\n");
+    // A configured bare binding on non-typing keycode 99 and a binding pseudo
+    // keycode, plus a Shift+pool-keycode binding that would match a physical
+    // Shift held during injection if text events went through shortcut dispatch.
+    adapter.send(
+        "install 1 3\nrec 0 99 alias bare-pool\nrec 0 1021 alias wheel-pool\nrec 1 30 alias shifted-pool\nend 1\n",
+    );
+    assert_eq!(
+        adapter.recv(),
+        "ok install token=1 gen=1 records=3 native=0 aliases=3 defaults=0\n"
+    );
+
+    // The configured bare binding is live for a physical non-typing keycode.
+    let keys_before = client.keyboard_keys().len();
+    broker.tap(99);
+    let status = sess.wait_status(
+        |s| {
+            s.get("adapter_dispatch_queued").is_some_and(|v| v == "1")
+                && s.get("bindings_mode").is_some_and(|v| v == "configured")
+        },
+        T,
+        "physical bare binding dispatch",
+    );
+    assert_eq!(status["workspace"], "1");
+    assert_eq!(adapter.recv(), "dispatch bare-pool\n");
+    client
+        .pump(Duration::from_millis(20))
+        .expect("pump consumed");
+    assert_eq!(client.keyboard_keys().len(), keys_before);
+
+    // Hold physical Shift: a 89-symbol multi-phase payload uses pool keycode
+    // 30 (slot 24) for one symbol. Direct injected text must reach the app
+    // with zero modifiers and must not trigger Shift+30 or any bare binding.
+    broker.key(42, true);
+    broker.modifiers(1, 0, 0, 0);
+    sess.wait_status(
+        |s| {
+            s.get("keys_down").is_some_and(|v| v == "1")
+                && s.get("modifiers_active").is_some_and(|v| v == "1")
+        },
+        T,
+        "held physical shift for text bypass",
+    );
+    let payload: String = (0..89u32)
+        .map(|index| char::from_u32(0x0100 + index).expect("symbol"))
+        .collect();
+    let reply = inject_ok(&sess, &mut client, id, &session, &payload, &human);
+    assert_eq!(u64_field(&reply, "text_chars"), 89);
+    let keys = &client.keyboard_keys()[keys_before..];
+    assert!(
+        keys.iter().any(|entry| entry.1 == 30 && entry.2),
+        "expected pool keycode 30 press in {keys:?}"
+    );
+    let status = sess.status();
+    assert_eq!(status["adapter_dispatch_queued"], "1");
+    assert_eq!(status["workspace"], "1");
+    assert_eq!(status["bindings_generation"], "1");
+    assert_eq!(status["keys_down"], "1");
+    assert_eq!(status["modifiers_active"], "1");
+    broker.key(42, false);
+    broker.modifiers(0, 0, 0, 0);
+    sess.wait_status(
+        |s| {
+            s.get("keys_down").is_some_and(|v| v == "0")
+                && s.get("modifiers_active").is_some_and(|v| v == "0")
+        },
+        T,
+        "released shift after text bypass",
+    );
+    client.pump(Duration::from_millis(20)).expect("pump text");
+    assert!(client.protocol_error().is_none());
     sess.quit();
 }

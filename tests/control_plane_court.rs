@@ -832,7 +832,7 @@ fn control_plane_court_deterministic_fixtures_recovery_supersession_and_bounds()
     let mut oversized = UnixStream::connect(sess.runtime_dir.join("ctl.sock"))
         .expect("connect oversized control reader");
     oversized
-        .write_all(&[b'A'; 512])
+        .write_all(&[b'A'; 8192])
         .expect("write oversized control line");
     oversized.flush().expect("flush oversized control line");
     let _ = oversized.shutdown(std::net::Shutdown::Write);
