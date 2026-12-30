@@ -493,7 +493,7 @@ fn window_meta_by_title(sess: &SessionProc, title: &str) -> (u64, bool) {
         let id = meta_fields[1]
             .parse::<u64>()
             .unwrap_or_else(|_| panic!("bad window id in {meta:?}"));
-        return (id, meta_fields[3] == "1");
+        return (id, meta_fields[3] != "0");
     }
     panic!("window title {title:?} not found in omarchy-state:\n{response}");
 }

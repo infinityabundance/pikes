@@ -1859,6 +1859,15 @@ fn keymap_descriptor_install_is_atomic_bounded_retained_and_recovered() {
         );
     }
     assert_eq!(status_u64(&sess.status(), "keymap_generation"), 1);
+    let state = sess.ctl("omarchy-state");
+    assert!(
+        state.contains("keymap_layout=us\n"),
+        "default layout: {state}"
+    );
+    assert!(
+        state.contains("keymap_variant=\n"),
+        "default variant: {state}"
+    );
 
     // Keymap chunks require the announced keyboard capability; a pointer-only
     // source is rejected fail-closed without touching the retained keymap.
@@ -1886,6 +1895,8 @@ fn keymap_descriptor_install_is_atomic_bounded_retained_and_recovered() {
             && s.get("keymap_rejected").is_some_and(|v| v == "0")
     });
     assert_eq!(st["keymap_last_error"], "-");
+    let state = sess.ctl("omarchy-state");
+    assert!(state.contains("keymap_layout=de\n"), "de layout: {state}");
     client.wait_keymap_count(2, T).expect("replacement keymap");
     assert_eq!(client.keymaps()[1].bytes, expected);
     assert_eq!(client.keymaps()[1].size as usize, expected.len());
@@ -1978,6 +1989,15 @@ fn keymap_chunks_are_fenced_across_worker_epochs() {
             && s.get("keymap_installs").is_some_and(|v| v == "1")
             && s.get("keymap_rejected").is_some_and(|v| v == "0")
     });
+    let state = sess.ctl("omarchy-state");
+    assert!(
+        state.contains("keymap_layout=-\n"),
+        "unknown layout: {state}"
+    );
+    assert!(
+        state.contains("keymap_variant=-\n"),
+        "unknown variant: {state}"
+    );
     sess.kill_worker(Signal::KILL);
     let st = sess.wait_status(
         |s| {

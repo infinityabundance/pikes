@@ -458,6 +458,79 @@ fn apply_action(
     response
 }
 
+struct HyprProbe {
+    child: Child,
+    socket: PathBuf,
+}
+
+impl HyprProbe {
+    fn spawn(sess: &SessionProc, signature: &str) -> Self {
+        let xdg = sess.runtime_dir.join("hypr-probe-xdg");
+        fs::create_dir_all(&xdg).expect("create hypr probe xdg");
+        fs::set_permissions(&xdg, fs::Permissions::from_mode(0o700)).expect("hypr probe xdg perms");
+        let child = Command::new(env!("CARGO_BIN_EXE_pikes-compat-hypr"))
+            .env("XDG_RUNTIME_DIR", &xdg)
+            .arg("--runtime-dir")
+            .arg(&sess.runtime_dir)
+            .arg("--signature")
+            .arg(signature)
+            .arg("--interval-ms")
+            .arg("20")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn hypr probe adapter");
+        let socket = xdg.join("hypr").join(signature).join(".socket.sock");
+        wait_until(
+            || socket.exists() && UnixStream::connect(&socket).is_ok(),
+            T,
+            "hypr probe socket",
+        )
+        .expect("hypr probe socket");
+        Self { child, socket }
+    }
+
+    fn request(&self, request: &str) -> String {
+        use std::io::Read as _;
+        let mut stream = UnixStream::connect(&self.socket).expect("connect hypr probe");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("read timeout");
+        stream
+            .write_all(request.as_bytes())
+            .expect("write hypr probe request");
+        let _ = stream.shutdown(std::net::Shutdown::Write);
+        let mut out = Vec::new();
+        stream
+            .read_to_end(&mut out)
+            .expect("read hypr probe response");
+        String::from_utf8(out).expect("hypr probe utf8")
+    }
+
+    fn wait_contains(&self, request: &str, needle: &str, what: &str) -> String {
+        let deadline = Instant::now() + T;
+        loop {
+            let response = self.request(request);
+            if response.contains(needle) {
+                return response;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timeout waiting for {what}; request={request} response={response}"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+}
+
+impl Drop for HyprProbe {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
 fn focus_app(sess: &SessionProc, app_id: &str) -> String {
     let workspace = inspect_workspace(sess);
     let entry = array_field(&workspace, "windows")
@@ -1486,6 +1559,65 @@ fn everyday_real_application_usability_court_summary() {
     move_window_to_workspace(&sess, "foot", 3);
     move_window_to_workspace(&sess, GTK_MULTILINE_APP_ID, 4);
     wait_quiet(&sess, "apps mapped");
+    let hypr_probe = HyprProbe::spawn(&sess, "usability-d205");
+    let expected_clients = [
+        (GTK_APP_ID, u64::from(gtk.pid)),
+        (QT_APP_ID, u64::from(qt.pid)),
+        ("foot", u64::from(term.pid)),
+    ];
+    let clients_raw = {
+        let deadline = Instant::now() + T;
+        loop {
+            let raw = hypr_probe.request("j/clients");
+            let ready = pikes::core::control::parse_json(raw.trim_end(), 64 * 1024)
+                .ok()
+                .and_then(|value| value.as_array().map(<[JsonValue]>::to_vec))
+                .is_some_and(|entries| {
+                    expected_clients.iter().all(|(class, pid)| {
+                        entries.iter().any(|entry| {
+                            entry.field("class").and_then(JsonValue::as_str) == Some(*class)
+                                && entry.field("pid").and_then(JsonValue::as_u64) == Some(*pid)
+                        })
+                    })
+                });
+            if ready {
+                break raw;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timeout waiting for usable clients: {raw}"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+    };
+    let clients = pikes::core::control::parse_json(clients_raw.trim_end(), 64 * 1024)
+        .expect("parse usability clients");
+    let clients = clients.as_array().expect("usability clients array");
+    let find_client = |class: &str| -> &JsonValue {
+        clients
+            .iter()
+            .find(|entry| entry.field("class").and_then(JsonValue::as_str) == Some(class))
+            .unwrap_or_else(|| panic!("clients missing {class}: {clients_raw}"))
+    };
+    assert_eq!(
+        find_client(GTK_APP_ID)
+            .field("pid")
+            .and_then(JsonValue::as_u64),
+        Some(u64::from(gtk.pid))
+    );
+    assert_eq!(
+        find_client(QT_APP_ID)
+            .field("pid")
+            .and_then(JsonValue::as_u64),
+        Some(u64::from(qt.pid))
+    );
+    assert_eq!(
+        find_client("foot").field("pid").and_then(JsonValue::as_u64),
+        Some(u64::from(term.pid))
+    );
+    assert!(hypr_probe
+        .request("j/monitors")
+        .contains("\"locked\":false,\"lockPhase\":\"unlocked\""));
 
     // --- (a) Real GTK3 text editing with exact app log lines ---
     click_entry(&mut broker, &sess, GTK_APP_ID);
@@ -1756,6 +1888,14 @@ fn everyday_real_application_usability_court_summary() {
     assert_eq!(st["active_connection_ids"], conns_before);
     oracle.wait_keymap_count(3, T).expect("oracle de keymap");
     assert_eq!(oracle.keymaps()[2].bytes, expected_descriptor(&de_text));
+    assert!(sess.ctl("omarchy-state").contains("keymap_layout=de\n"));
+    assert!(hypr_probe
+        .request("j/devices")
+        .contains("\"layout\":\"de\""));
+    assert_eq!(
+        hypr_probe.request("j/getoption input:kb_layout"),
+        "{\"option\":\"input:kb_layout\",\"int\":0,\"str\":\"de\"}"
+    );
     broker.key(KEY_A, false);
     sess.wait_status(
         |s| s.get("keys_down").is_some_and(|v| v == "0"),
@@ -1820,6 +1960,10 @@ fn everyday_real_application_usability_court_summary() {
     assert_eq!(st["keyboard_focus"], focus_before, "fr switch lost focus");
     oracle.wait_keymap_count(4, T).expect("oracle fr keymap");
     assert_eq!(oracle.keymaps()[3].bytes, expected_descriptor(&fr_text));
+    assert!(sess.ctl("omarchy-state").contains("keymap_layout=fr\n"));
+    assert!(hypr_probe
+        .request("j/devices")
+        .contains("\"layout\":\"fr\""));
     clear_entry_with(&mut broker, &mut gtk, "entry=", KEY_Q, "GTK clear on fr");
     broker.tap(KEY_FR_2);
     broker.tap(KEY_FR_0);
@@ -1855,6 +1999,26 @@ fn everyday_real_application_usability_court_summary() {
         "US typing after switch back",
     );
     gtk.assert_alive("layout switching");
+    assert!(sess.ctl("omarchy-state").contains("keymap_layout=us\n"));
+    assert!(hypr_probe
+        .request("j/devices")
+        .contains("\"layout\":\"us\""));
+    // Exact fullscreen mode mapping 1/2/0 on a real GTK3 window via the
+    // authority-backed adapter dispatch and activewindow JSON.
+    let gtk_addr = format!("0x{gtk_id:x}");
+    for (client_mode, expected) in [(1, 1), (2, 2), (0, 0)] {
+        assert_eq!(
+            hypr_probe.request(&format!(
+                "dispatch hl.dsp.window.fullscreen_state({{ internal = 0, client = {client_mode}, window = \"address:{gtk_addr}\" }})"
+            )),
+            "ok"
+        );
+        hypr_probe.wait_contains(
+            "j/activewindow",
+            &format!("\"fullscreen\":{expected},\"fullscreenClient\":{expected}"),
+            "real GTK fullscreen mode",
+        );
+    }
     lines.push(
         "scenario=layout_international result=PASS de=typed_über/äöüß/AltGr_@€ fr=typed_éà us_typed=y keymap_generation=1->5 installs=0->4 oracle_bytes_match=true focus_retained=true".to_string(),
     );
@@ -1978,6 +2142,11 @@ fn everyday_real_application_usability_court_summary() {
     );
     let lock_keys_label = locked["lock_surface_keys"].clone();
     assert_ne!(locked["keyboard_focus"], gtk_key);
+    let locked_monitors = hypr_probe.request("j/monitors");
+    assert!(
+        locked_monitors.contains("\"locked\":true,\"lockPhase\":\"locked\""),
+        "locked monitor state: {locked_monitors}"
+    );
     // Keys sent through the real input source go to the lock client only.
     for code in [KEY_Z, KEY_Z, KEY_DELETE, KEY_RETURN] {
         broker.tap(code);
@@ -2016,6 +2185,11 @@ fn everyday_real_application_usability_court_summary() {
     );
     wait_focus(&sess, &gtk_key, "GTK focus restored after unlock");
     wait_quiet(&sess, "post-unlock quiet");
+    hypr_probe.wait_contains(
+        "j/monitors",
+        "\"locked\":false,\"lockPhase\":\"unlocked\"",
+        "unlocked real-app monitor state",
+    );
     broker.tap(KEY_O);
     broker.tap(KEY_K);
     wait_last_prefix(

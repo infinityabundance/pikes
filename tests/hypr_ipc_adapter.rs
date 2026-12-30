@@ -357,7 +357,7 @@ struct StateWin {
     x: i32,
     visible: bool,
     floating: bool,
-    fullscreen: bool,
+    fullscreen: u8,
 }
 
 fn parse_state(response: &str) -> (BTreeMap<String, String>, Vec<StateWin>) {
@@ -398,7 +398,7 @@ fn parse_state(response: &str) -> (BTreeMap<String, String>, Vec<StateWin>) {
                 x,
                 visible,
                 floating: meta_fields[2] == "1",
-                fullscreen: meta_fields[3] == "1",
+                fullscreen: meta_fields[3].parse().expect("fullscreen mode"),
             });
             index += 2;
             continue;
@@ -516,6 +516,7 @@ fn hypr_ipc_serves_state_dispatch_events_and_refusals() {
     assert!(monitors.contains("\"name\":\"HEADLESS-1\""));
     assert!(monitors.contains("\"width\":320,\"height\":240"));
     assert!(monitors.contains("\"focused\":true"));
+    assert!(monitors.contains("\"locked\":false,\"lockPhase\":\"unlocked\""));
     assert!(monitors.contains("\"activeWorkspace\":{\"id\":1,\"name\":\"1\"}"));
     assert!(monitors.contains("\"reserved\":[0,0,0,0]"));
     assert!(!monitors.contains("\"address\""));
@@ -577,7 +578,10 @@ fn hypr_ipc_serves_state_dispatch_events_and_refusals() {
     assert!(clients.contains("\"title\":\"alpha-title\""));
     assert!(clients.contains("\"class\":\"pikes.alpha\",\"initialClass\":\"pikes.alpha\""));
     assert!(clients.contains("\"initialTitle\":\"alpha-title\""));
-    assert!(clients.contains("\"pid\":0"));
+    assert!(
+        clients.contains(&format!("\"pid\":{}", std::process::id())),
+        "clients must report the verified peer pid: {clients}"
+    );
     assert!(clients.contains("\"workspace\":{\"id\":1,\"name\":\"1\"}"));
     assert!(clients.contains("\"monitor\":0"));
     assert!(clients.contains("\"at\":["));
@@ -944,11 +948,17 @@ fn hypr_ipc_serves_state_dispatch_events_and_refusals() {
         |_, windows| {
             windows
                 .iter()
-                .any(|window| window.id == id_a && window.fullscreen)
+                .any(|window| window.id == id_a && window.fullscreen == 2)
         },
         "alpha fullscreen",
     );
     events.wait_exact("fullscreen>>1");
+    wait_request_contains(
+        &adapter,
+        "j/activewindow",
+        "\"fullscreen\":2,\"fullscreenClient\":2",
+        "activewindow fullscreen mode 2",
+    );
     wait_request_contains(
         &adapter,
         "j/workspaces",
@@ -966,7 +976,7 @@ fn hypr_ipc_serves_state_dispatch_events_and_refusals() {
         |_, windows| {
             windows
                 .iter()
-                .any(|window| window.id == id_a && !window.fullscreen)
+                .any(|window| window.id == id_a && window.fullscreen == 0)
         },
         "alpha leaves fullscreen",
     );
@@ -1168,14 +1178,14 @@ fn hypr_ipc_dispatch_fullscreen_state_resize_and_focused_defaults() {
         |_, windows| {
             windows
                 .iter()
-                .any(|window| window.id == id_b && window.fullscreen)
+                .any(|window| window.id == id_b && window.fullscreen == 2)
         },
         "beta fullscreen via fullscreen_state",
     );
     wait_request_contains(
         &adapter,
         "j/activewindow",
-        "\"fullscreenClient\":2",
+        "\"fullscreen\":2,\"fullscreenClient\":2",
         "activewindow fullscreenClient 2",
     );
     assert_eq!(adapter.dispatch("fullscreenstate 0 0"), "ok");
@@ -1184,7 +1194,7 @@ fn hypr_ipc_dispatch_fullscreen_state_resize_and_focused_defaults() {
         |_, windows| {
             windows
                 .iter()
-                .any(|window| window.id == id_b && !window.fullscreen)
+                .any(|window| window.id == id_b && window.fullscreen == 0)
         },
         "beta fullscreen cleared via legacy fullscreenstate",
     );
@@ -1199,9 +1209,15 @@ fn hypr_ipc_dispatch_fullscreen_state_resize_and_focused_defaults() {
         |_, windows| {
             windows
                 .iter()
-                .any(|window| window.id == id_b && window.fullscreen)
+                .any(|window| window.id == id_b && window.fullscreen == 1)
         },
         "beta maximized mode flag",
+    );
+    wait_request_contains(
+        &adapter,
+        "j/activewindow",
+        "\"fullscreen\":1,\"fullscreenClient\":1",
+        "activewindow maximized mode 1",
     );
     assert_eq!(
         adapter.dispatch("hl.dsp.window.fullscreen_state({ internal = 0, client = 0 })"),
@@ -1212,7 +1228,7 @@ fn hypr_ipc_dispatch_fullscreen_state_resize_and_focused_defaults() {
         |_, windows| {
             windows
                 .iter()
-                .any(|window| window.id == id_b && !window.fullscreen)
+                .any(|window| window.id == id_b && window.fullscreen == 0)
         },
         "beta none via fullscreen_state",
     );
@@ -1852,10 +1868,16 @@ fn hyprctl_shim_serves_closed_subset_and_forwards_adapter_requests() {
     );
 
     // Observed Quickshell Style.qml startup batch: blank-line separated JSON
-    // chunks with exact Pikes policy values; local queries need no env.
+    // chunks sourced live from the authority snapshot.
     let batch_spec =
         "getoption decoration:rounding ; getoption general:gaps_out ; getoption animations:enabled";
-    let (ok, stdout, stderr) = run_shim(&link, &work, &["-j", "--batch", batch_spec], None, None);
+    let (ok, stdout, stderr) = run_shim(
+        &link,
+        &work,
+        &["-j", "--batch", batch_spec],
+        Some(&xdg),
+        Some(&signature),
+    );
     assert!(ok, "batch getoption failed: {stderr}");
     assert!(stderr.is_empty());
     let expected_batch = "{\"option\":\"decoration:rounding\",\"int\":0}\n\n{\"option\":\"general:gaps_out\",\"int\":0,\"css\":\"0 0 0 0\"}\n\n{\"option\":\"animations:enabled\",\"int\":0,\"bool\":false}\n";
@@ -1891,11 +1913,11 @@ fn hyprctl_shim_serves_closed_subset_and_forwards_adapter_requests() {
         ),
         (
             ["-j", "getoption", "misc:disable_autoreload"],
-            "{\"option\":\"misc:disable_autoreload\",\"int\":0,\"bool\":false}",
+            "{\"option\":\"misc:disable_autoreload\",\"int\":0,\"bool\":true}",
         ),
         (
             ["-j", "getoption", "misc.disable_autoreload"],
-            "{\"option\":\"misc:disable_autoreload\",\"int\":0,\"bool\":false}",
+            "{\"option\":\"misc:disable_autoreload\",\"int\":0,\"bool\":true}",
         ),
         (
             ["-j", "getoption", "debug.suppress_errors"],
@@ -1910,7 +1932,7 @@ fn hyprctl_shim_serves_closed_subset_and_forwards_adapter_requests() {
             "{\"option\":\"decoration:shadow:enabled\",\"int\":0,\"bool\":false}",
         ),
     ] {
-        let (ok, stdout, stderr) = run_shim(&link, &work, &args, None, None);
+        let (ok, stdout, stderr) = run_shim(&link, &work, &args, Some(&xdg), Some(&signature));
         assert!(ok, "getoption {args:?} failed: {stderr}");
         assert!(stderr.is_empty());
         assert_eq!(stdout.trim_end(), expected);
@@ -1924,8 +1946,14 @@ fn hyprctl_shim_serves_closed_subset_and_forwards_adapter_requests() {
         assert_eq!(stdout, "[]\n");
     }
 
-    // Synthetic single fixed US keyboard seat (stub-backed, no physical claim).
-    let (ok, stdout, stderr) = run_shim(&link, &work, &["-j", "devices"], None, None);
+    // Single seat with authority-backed default US layout (stub-backed seat).
+    let (ok, stdout, stderr) = run_shim(
+        &link,
+        &work,
+        &["-j", "devices"],
+        Some(&xdg),
+        Some(&signature),
+    );
     assert!(ok, "devices failed: {stderr}");
     assert!(stderr.is_empty());
     assert!(stdout.starts_with("{\"pikesSynthetic\":true,\"mice\":[],\"keyboards\":[{"));
@@ -2138,15 +2166,28 @@ fn hyprctl_shim_serves_closed_subset_and_forwards_adapter_requests() {
         stderr.contains("authority unavailable"),
         "authority-unavailable stderr={stderr:?}"
     );
-    let (ok, stdout, stderr) = run_shim(
+    // Lock-sensitive monitor state must never be answered from a stale cache.
+    assert_eq!(
+        adapter.request("j/monitors", false),
+        "err monitors unavailable"
+    );
+    let stderr = assert_shim_rejected(
         &link,
         &work,
         &["-j", "monitors"],
         Some(&xdg),
         Some(&signature),
+        "monitors unavailable",
     );
-    assert!(ok, "cached read after authority quit failed: {stderr}");
-    assert_eq!(stdout.trim_end(), adapter.request("j/monitors", false));
+    assert!(stderr.contains("monitors unavailable"), "stderr={stderr:?}");
+    assert_eq!(
+        adapter.request("j/getoption input:kb_layout", false),
+        "err option unavailable"
+    );
+    assert_eq!(
+        adapter.request("j/devices", false),
+        "err devices unavailable"
+    );
     let (ok, stdout, stderr) = run_shim(&link, &work, &["cursorpos"], Some(&xdg), Some(&signature));
     assert!(ok, "cached cursorpos after authority quit failed: {stderr}");
     assert_eq!(stdout, "42, 84\n");
@@ -2194,10 +2235,15 @@ fn hypr_ipc_answers_reads_and_rejects_dispatch_while_locked() {
     // Allow the adapter's 20 ms state poll to observe locked=1.
     thread::sleep(Duration::from_millis(100));
 
-    // Reads still answer while locked.
+    // Reads still answer while locked and monitor lock state is authoritative
+    // (queried live rather than from the adapter's cached snapshot).
     assert_eq!(adapter.request("j/status", false), STATUS_JSON);
     let monitors = adapter.request("j/monitors", false);
     assert!(monitors.contains("\"name\":\"HEADLESS-1\""));
+    assert!(
+        monitors.contains("\"locked\":true,\"lockPhase\":\"locked\""),
+        "locked monitor state: {monitors}"
+    );
     assert!(monitors.contains("\"activeWorkspace\":{\"id\":1,\"name\":\"1\"}"));
     let workspaces = adapter.request("j/workspaces", false);
     assert!(workspaces.starts_with('[') && workspaces.ends_with(']'));
@@ -2287,6 +2333,22 @@ fn hypr_ipc_answers_reads_and_rejects_dispatch_while_locked() {
     assert_eq!(sess.ctl("omarchy-state"), baseline);
     assert_eq!(sess.status()["workspace"], "1");
     lock.unlock_and_destroy().expect("unlock");
+    sess.wait_status(
+        |status| {
+            status
+                .get("lock_phase")
+                .is_some_and(|value| value == "unlocked")
+        },
+        T,
+        "session unlocked",
+    );
+    let monitors = wait_request_contains(
+        &adapter,
+        "j/monitors",
+        "\"locked\":false,\"lockPhase\":\"unlocked\"",
+        "unlocked monitor state",
+    );
+    assert!(monitors.contains("\"name\":\"HEADLESS-1\""));
 }
 
 #[test]
@@ -3040,7 +3102,10 @@ fn hyprctl_layers_instances_plugin_options_and_instance_match_authority() {
         entry.field("namespace").and_then(JsonValue::as_str),
         Some("org.omarchy.screensaver")
     );
-    assert_eq!(entry.field("pid").and_then(JsonValue::as_u64), Some(0));
+    assert_eq!(
+        entry.field("pid").and_then(JsonValue::as_u64),
+        Some(u64::from(std::process::id()))
+    );
     assert_eq!(entry.field("x").and_then(JsonValue::as_i64), Some(0));
     assert_eq!(entry.field("y").and_then(JsonValue::as_i64), Some(0));
     assert_eq!(entry.field("w").and_then(JsonValue::as_u64), Some(100));
@@ -3142,7 +3207,7 @@ fn hyprctl_layers_instances_plugin_options_and_instance_match_authority() {
     );
     assert_eq!(
         stdout.trim_end(),
-        "{\"option\":\"misc:disable_autoreload\",\"int\":0,\"bool\":false}"
+        "{\"option\":\"misc:disable_autoreload\",\"int\":0,\"bool\":true}"
     );
     let stderr = assert_shim_rejected(
         &link,
@@ -3363,5 +3428,281 @@ fn hyprctl_reload_and_configerrors_forward_typed_transaction() {
     );
     assert_eq!(sess.status()["adapter_connected"], "0");
     assert_eq!(sess.status()["bindings_generation"], "3");
+    sess.quit();
+}
+
+fn hex_lower(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        out.push_str(&format!("{byte:02x}"));
+    }
+    out
+}
+
+fn compile_keymap_for_test(layout: &str, variant: &str) -> Vec<u8> {
+    let mut cmd = Command::new("xkbcli");
+    cmd.args(["compile-keymap", "--no-pretty", "--layout", layout]);
+    if !variant.is_empty() {
+        cmd.args(["--variant", variant]);
+    }
+    let output = cmd.output().expect("run xkbcli compile-keymap");
+    assert!(
+        output.status.success(),
+        "xkbcli compile-keymap {layout}/{variant} failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let mut text = output.stdout;
+    while text.last() == Some(&0) {
+        text.pop();
+    }
+    text
+}
+
+fn input_source_connect(sess: &SessionProc) -> UnixStream {
+    let mut stream =
+        UnixStream::connect(sess.input_socket_path()).expect("connect input source socket");
+    stream
+        .set_write_timeout(Some(Duration::from_secs(2)))
+        .expect("write timeout");
+    stream
+        .write_all(b"hello caps=keyboard,pointer name=hypr-d205\n")
+        .expect("hello input source");
+    stream.flush().expect("flush hello");
+    sess.wait_status(
+        |s| s.get("input_source_connected").is_some_and(|v| v == "1"),
+        T,
+        "input source connected",
+    );
+    stream
+}
+
+fn input_source_keymap(stream: &mut UnixStream, text: &[u8]) {
+    let hex = hex_lower(text);
+    for (index, chunk) in hex.as_bytes().chunks(1800).enumerate() {
+        let chunk = std::str::from_utf8(chunk).expect("hex ascii");
+        writeln!(stream, "keymap {} {} {chunk}", text.len(), index * 900)
+            .expect("send keymap chunk");
+    }
+    stream.flush().expect("flush keymap");
+}
+
+fn wait_state_keymap(sess: &SessionProc, expected_layout: &str, what: &str) {
+    let deadline = Instant::now() + T;
+    loop {
+        let state = sess.ctl("omarchy-state");
+        if state.contains(&format!("keymap_layout={expected_layout}\n")) {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timeout waiting for {what}; state={state}"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn hyprctl_reports_authority_pids_config_keymap_devices_and_fullscreen_modes() {
+    let mut sess = SessionProc::launch_with_input_source_wm(1000, 3000);
+    sess.wait_epoch_running(1, T);
+    let xdg = create_private_xdg(&sess);
+    let signature = format!("hypr-d205-{}", std::process::id());
+    let adapter = AdapterProc::spawn(&sess, &xdg, &signature);
+    let link = create_hyprctl_symlink(&xdg);
+    let work = create_shim_workdir(&xdg);
+
+    // Default fallback keymap is truthfully the compact US layout.
+    let (ok, stdout, stderr) = run_shim(
+        &link,
+        &work,
+        &["-j", "devices"],
+        Some(&xdg),
+        Some(&signature),
+    );
+    assert!(ok && stderr.is_empty(), "devices: {stdout:?} {stderr:?}");
+    assert!(stdout.contains("\"layout\":\"us\""), "{stdout}");
+    assert!(
+        stdout.contains("\"active_keymap\":\"English (US)\""),
+        "{stdout}"
+    );
+    let (ok, stdout, stderr) = run_shim(
+        &link,
+        &work,
+        &["-j", "getoption", "input:kb_layout"],
+        Some(&xdg),
+        Some(&signature),
+    );
+    assert!(ok && stderr.is_empty(), "{stdout:?} {stderr:?}");
+    assert_eq!(
+        stdout.trim_end(),
+        "{\"option\":\"input:kb_layout\",\"int\":0,\"str\":\"us\"}"
+    );
+
+    // Effective gaps come from authority WM config installed by the adapter.
+    let mut config_adapter = ScriptActionAdapter::connect(&sess);
+    config_adapter.send_line("install 1 0\ncfg general.gaps_out 10\nend 1");
+    let ack = config_adapter.recv();
+    assert!(ack.starts_with("ok install token=1"), "config ack: {ack:?}");
+    let deadline = Instant::now() + T;
+    while sess.status().get("wm_gaps_out").map(String::as_str) != Some("10") {
+        assert!(Instant::now() < deadline, "timeout waiting wm_gaps_out=10");
+        thread::sleep(Duration::from_millis(5));
+    }
+    let (ok, stdout, stderr) = run_shim(
+        &link,
+        &work,
+        &["-j", "getoption", "general:gaps_out"],
+        Some(&xdg),
+        Some(&signature),
+    );
+    assert!(ok && stderr.is_empty(), "{stdout:?} {stderr:?}");
+    assert_eq!(
+        stdout.trim_end(),
+        "{\"option\":\"general:gaps_out\",\"int\":10,\"css\":\"10 10 10 10\"}"
+    );
+
+    // Installed de variant and fr keymaps drive devices/getoption truthfully.
+    let mut input = input_source_connect(&sess);
+    let de = compile_keymap_for_test("de", "nodeadkeys");
+    input_source_keymap(&mut input, &de);
+    wait_state_keymap(&sess, "de", "de keymap layout");
+    let state = sess.ctl("omarchy-state");
+    assert!(state.contains("keymap_variant=nodeadkeys\n"), "{state}");
+    let (ok, stdout, stderr) = run_shim(
+        &link,
+        &work,
+        &["-j", "devices"],
+        Some(&xdg),
+        Some(&signature),
+    );
+    assert!(ok && stderr.is_empty(), "de devices: {stdout:?} {stderr:?}");
+    assert!(stdout.contains("\"layout\":\"de\""), "{stdout}");
+    assert!(stdout.contains("\"variant\":\"nodeadkeys\""), "{stdout}");
+    assert!(
+        stdout.contains("\"active_keymap\":\"German (nodeadkeys)\""),
+        "{stdout}"
+    );
+    let (ok, stdout, stderr) = run_shim(
+        &link,
+        &work,
+        &["-j", "getoption", "input:kb_variant"],
+        Some(&xdg),
+        Some(&signature),
+    );
+    assert!(ok && stderr.is_empty(), "{stdout:?} {stderr:?}");
+    assert_eq!(
+        stdout.trim_end(),
+        "{\"option\":\"input:kb_variant\",\"int\":0,\"str\":\"nodeadkeys\"}"
+    );
+    let fr = compile_keymap_for_test("fr", "");
+    input_source_keymap(&mut input, &fr);
+    wait_state_keymap(&sess, "fr", "fr keymap layout");
+    let (ok, stdout, stderr) = run_shim(
+        &link,
+        &work,
+        &["-j", "devices"],
+        Some(&xdg),
+        Some(&signature),
+    );
+    assert!(ok && stderr.is_empty(), "fr devices: {stdout:?} {stderr:?}");
+    assert!(stdout.contains("\"layout\":\"fr\""), "{stdout}");
+    assert!(stdout.contains("\"active_keymap\":\"French\""), "{stdout}");
+
+    // Unrecognized keymap text reports honest empty layout and refuses layout
+    // getoption instead of fabricating US.
+    let unknown = b"xkb_keymap { xkb_keycodes \"t\" { <A> = 38; }; xkb_types \"t\" { type \"ONE_LEVEL\" { modifiers = None; map[None] = Level1; }; }; xkb_symbols \"t\" { key <A> { [ a ] }; modifier_map Shift { <A> }; }; };";
+    input_source_keymap(&mut input, unknown);
+    wait_state_keymap(&sess, "-", "unknown keymap layout");
+    let (ok, stdout, stderr) = run_shim(
+        &link,
+        &work,
+        &["-j", "devices"],
+        Some(&xdg),
+        Some(&signature),
+    );
+    assert!(
+        ok && stderr.is_empty(),
+        "unknown devices: {stdout:?} {stderr:?}"
+    );
+    assert!(stdout.contains("\"layout\":\"\""), "{stdout}");
+    assert!(stdout.contains("\"active_keymap\":\"\""), "{stdout}");
+    assert!(!stdout.contains("English (US)"), "{stdout}");
+    let stderr = assert_shim_rejected(
+        &link,
+        &work,
+        &["-j", "getoption", "input:kb_layout"],
+        Some(&xdg),
+        Some(&signature),
+        "unknown layout getoption",
+    );
+    assert!(stderr.contains("getoption rejected"), "stderr={stderr:?}");
+
+    // Real client pid and exact fullscreen modes 0/1/2 in clients/activewindow.
+    let mut client = WmFixtureClient::connect(&sess.socket_path, true).expect("connect client");
+    client.set_title("d205-client");
+    client.set_app_id("pikes.d205");
+    client
+        .commit_solid(COL_A, 320, 240, T)
+        .expect("commit d205 window");
+    let (_, wins) = wait_authority(
+        &sess,
+        |map, windows| {
+            windows.len() == 1
+                && windows[0].visible
+                && map
+                    .get("focus_key")
+                    .is_some_and(|key| *key == windows[0].key)
+        },
+        "d205 client focused",
+    );
+    let addr = format!("0x{:x}", wins[0].id);
+    let test_pid = std::process::id();
+    let clients = wait_request_contains(
+        &adapter,
+        "j/clients",
+        &format!("\"address\":\"{addr}\""),
+        "clients d205 window",
+    );
+    assert!(
+        clients.contains(&format!("\"pid\":{test_pid}")),
+        "clients pid: {clients}"
+    );
+    let active = wait_request_contains(
+        &adapter,
+        "j/activewindow",
+        &format!("\"address\":\"{addr}\""),
+        "activewindow d205 window",
+    );
+    assert!(
+        active.contains(&format!("\"pid\":{test_pid}")),
+        "activewindow pid: {active}"
+    );
+    for (client_mode, expected) in [(1, 1), (2, 2), (0, 0)] {
+        assert_eq!(
+            adapter.dispatch(&format!(
+                "hl.dsp.window.fullscreen_state({{ internal = 0, client = {client_mode}, window = \"address:{addr}\" }})"
+            )),
+            "ok"
+        );
+        wait_authority(
+            &sess,
+            |_, windows| windows[0].fullscreen == expected as u8,
+            "fullscreen mode applied",
+        );
+        let active = wait_request_contains(
+            &adapter,
+            "j/activewindow",
+            &format!("\"fullscreen\":{expected},\"fullscreenClient\":{expected}"),
+            "activewindow fullscreen mode",
+        );
+        assert!(active.contains(&format!("\"pid\":{test_pid}")), "{active}");
+        let clients = adapter.request("j/clients", false);
+        assert!(
+            clients.contains(&format!(
+                "\"fullscreen\":{expected},\"fullscreenClient\":{expected}"
+            )),
+            "clients fullscreen mode {expected}: {clients}"
+        );
+    }
     sess.quit();
 }

@@ -164,8 +164,10 @@ const REAL_SHELL_ANCHOR_PANEL: u32 = 1 | 2 | 8;
 const REAL_SHELL_BAR_HEIGHT: u32 = 26;
 const REAL_SHELL_BAR_ZONE: i32 = 26;
 const REAL_SHELL_BOTTOM_HEIGHT: u32 = 39;
-const REAL_SHELL_PANEL_REQ_W: u32 = 394;
-const REAL_SHELL_PANEL_X: i32 = -74;
+// The pinned Omarchy Lua config sets general.gaps_out = 10; the shell halves
+// it to a 5 px notification-panel edge margin (394 + 5 = 399, x = 320 - 399).
+const REAL_SHELL_PANEL_REQ_W: u32 = 399;
+const REAL_SHELL_PANEL_X: i32 = -79;
 const REAL_SHELL_USABLE_AREA: (i32, i32, u32, u32) = (0, 26, 320, 214);
 const REAL_SHELL_GLOBAL_SHORTCUT_COUNT: usize = 46;
 const REAL_SHELL_MIN_BAR_PIXELS: usize = 64;
@@ -3090,7 +3092,9 @@ fn wait_real_shell_base_hypr(
             if let Ok(layout) = parse_layer_layout(&status) {
                 let panel_settled = layout.len() == expected_layers
                     && layout.iter().any(|entry| {
-                        entry.layer == 3 && entry.namespace_len == REAL_SHELL_PANEL_NAME_LEN
+                        entry.layer == 3
+                            && entry.namespace_len == REAL_SHELL_PANEL_NAME_LEN
+                            && entry.req_w == REAL_SHELL_PANEL_REQ_W
                     });
                 if panel_settled
                     && layout.iter().all(|entry| {
@@ -3107,7 +3111,8 @@ fn wait_real_shell_base_hypr(
         }
         if Instant::now() >= deadline {
             panic!(
-                "timeout waiting for unmodified Omarchy shell base layers with IPC; expected={expected_layers}; layer_count={:?} layer_mapped={:?} layer_configured={:?} global_shortcuts={:?} active_connections={:?} active_connection_ids={:?} usable_area={:?} bindings_mode={:?} bindings_records={:?}; log={:?}",
+                "timeout waiting for unmodified Omarchy shell base layers with IPC; expected={expected_layers}; layout={:?} layer_count={:?} layer_mapped={:?} layer_configured={:?} global_shortcuts={:?} active_connections={:?} active_connection_ids={:?} usable_area={:?} bindings_mode={:?} bindings_records={:?}; log={:?}",
+                parse_layer_layout(&status).ok(),
                 status.get("layer_count"),
                 status.get("layer_mapped"),
                 status.get("layer_configured"),
@@ -3843,6 +3848,7 @@ fn run_main_working_day(lines: &mut Vec<String>) {
     );
     assert_eq!(st["keyboard_focus"], gtk_key, "de switch lost focus");
     wait_oracle_keymap(&mut oracle, 3, &de_text, "oracle de keymap");
+    assert!(sess.ctl("omarchy-state").contains("keymap_layout=de\n"));
     clear_entry(&mut broker, &mut gtk, "entry=", "GTK clear on de");
     for code in [KEY_DE_U_UMLAUT, KEY_B, KEY_E, KEY_R] {
         broker.tap(code);
@@ -3881,6 +3887,7 @@ fn run_main_working_day(lines: &mut Vec<String>) {
     );
     assert_eq!(st["keyboard_focus"], gtk_key, "fr switch lost focus");
     wait_oracle_keymap(&mut oracle, 4, &fr_text, "oracle fr keymap");
+    assert!(sess.ctl("omarchy-state").contains("keymap_layout=fr\n"));
     clear_entry_with(&mut broker, &mut gtk, "entry=", KEY_Q, "GTK clear on fr");
     broker.tap(KEY_FR_2);
     broker.tap(KEY_FR_0);
@@ -3903,6 +3910,7 @@ fn run_main_working_day(lines: &mut Vec<String>) {
     );
     assert_eq!(st["keyboard_focus"], gtk_key, "restore lost focus");
     wait_oracle_keymap(&mut oracle, 5, &default_text, "oracle restored keymap");
+    assert!(sess.ctl("omarchy-state").contains("keymap_layout=us\n"));
     assert_eq!(
         oracle.keymaps()[4].bytes,
         default_bytes,
@@ -5629,7 +5637,7 @@ hl.window_rule({ match = { class = \"rule-unsupported\" }, size = { \"(monitor_h
         state_window_meta(&state, &full_key)
             .get(2)
             .map(String::as_str),
-        Some("1")
+        Some("2")
     );
     assert!(state_window_tags(&state, &full_key).contains(&"rule-full-tag*".to_string()));
     assert_eq!(
@@ -5683,7 +5691,7 @@ hl.window_rule({ match = { class = \"rule-unsupported\" }, size = { \"(monitor_h
         state_window_meta(&state, &full_key)
             .get(2)
             .map(String::as_str),
-        Some("1")
+        Some("2")
     );
     assert!(state_window_tags(&state, &max_key).contains(&"rule-max-tag*".to_string()));
     let new_epoch = sess.epoch();
@@ -5922,7 +5930,7 @@ hl.on("window.destroy", function(window) end)
             state_window_tags(&state, &foot_ev_key).contains(&"fullscreen".to_string())
                 && state_window_meta(&state, &foot_ev_key)
                     .get(2)
-                    .is_some_and(|v| v == "1")
+                    .is_some_and(|v| v == "2")
         },
         APP_T,
         "real foot fullscreen callback",
@@ -7652,6 +7660,7 @@ fn run_shell_working_day(lines: &mut Vec<String>, lines_static: &mut Vec<String>
         .expect("parse activewindow JSON");
     assert_eq!(str_field(&aw_value, "address"), addr);
     assert_eq!(str_field(&aw_value, "class"), "foot");
+    assert_eq!(u64_field(&aw_value, "pid"), u64::from(foot.pid));
     assert_eq!(u64_field(&aw_value, "focusHistoryID"), 0);
     assert_eq!(
         aw_value
@@ -7702,6 +7711,11 @@ fn run_shell_working_day(lines: &mut Vec<String>, lines_static: &mut Vec<String>
     assert_eq!(
         client_entry.field("pinned").and_then(JsonValue::as_bool),
         Some(false)
+    );
+    assert_eq!(
+        client_entry.field("pid").and_then(JsonValue::as_u64),
+        Some(u64::from(foot.pid)),
+        "clients pid must match the real foot process"
     );
     let aws = run_ctx_tool(
         &ctx,
@@ -7785,7 +7799,11 @@ fn run_shell_working_day(lines: &mut Vec<String>, lines_static: &mut Vec<String>
     for (level, value) in levels {
         assert!(matches!(level.as_str(), "0" | "1" | "2" | "3"));
         for entry in value.as_array().expect("layers level array") {
-            assert_eq!(entry.field("pid").and_then(JsonValue::as_u64), Some(0));
+            assert_eq!(
+                entry.field("pid").and_then(JsonValue::as_u64),
+                Some(u64::from(shell_pid)),
+                "layer pid must match the real Quickshell process"
+            );
             assert_eq!(entry.field("monitor").and_then(JsonValue::as_u64), Some(0));
             assert_eq!(
                 entry.field("monitorName").and_then(JsonValue::as_str),
@@ -7929,7 +7947,7 @@ fn run_shell_working_day(lines: &mut Vec<String>, lines_static: &mut Vec<String>
     for (name, expected) in [
         (
             "misc:disable_autoreload",
-            "{\"option\":\"misc:disable_autoreload\",\"int\":0,\"bool\":false}",
+            "{\"option\":\"misc:disable_autoreload\",\"int\":0,\"bool\":true}",
         ),
         (
             "debug:suppress_errors",
@@ -7944,7 +7962,13 @@ fn run_shell_working_day(lines: &mut Vec<String>, lines_static: &mut Vec<String>
             "{\"option\":\"decoration:shadow:enabled\",\"int\":0,\"bool\":false}",
         ),
     ] {
-        let option_reply = run_ctx_tool(&ctx, &hyprctl, &["-j", "getoption", name], None, None);
+        let option_reply = run_ctx_tool(
+            &ctx,
+            &hyprctl,
+            &["-j", "getoption", name],
+            None,
+            Some(HYPR_SIGNATURE),
+        );
         assert!(
             option_reply.success && option_reply.stderr.is_empty(),
             "hyprctl getoption {name}: stdout={:?} stderr={:?}",
@@ -7953,6 +7977,24 @@ fn run_shell_working_day(lines: &mut Vec<String>, lines_static: &mut Vec<String>
         );
         assert_eq!(option_reply.stdout.trim_end(), expected);
     }
+    let gaps_out = sess.status()["wm_gaps_out"].clone();
+    let gaps_reply = run_ctx_tool(
+        &ctx,
+        &hyprctl,
+        &["-j", "getoption", "general:gaps_out"],
+        None,
+        Some(HYPR_SIGNATURE),
+    );
+    assert!(
+        gaps_reply.success && gaps_reply.stderr.is_empty(),
+        "getoption gaps_out: {:?} {:?}",
+        gaps_reply.stdout,
+        gaps_reply.stderr
+    );
+    assert_eq!(
+        gaps_reply.stdout.trim_end(),
+        format!("{{\"option\":\"general:gaps_out\",\"int\":{gaps_out},\"css\":\"{gaps_out} {gaps_out} {gaps_out} {gaps_out}\"}}")
+    );
     let instance_option = run_ctx_tool(
         &ctx,
         &hyprctl,
@@ -7974,7 +8016,7 @@ fn run_shell_working_day(lines: &mut Vec<String>, lines_static: &mut Vec<String>
     );
     assert_eq!(
         instance_option.stdout.trim_end(),
-        "{\"option\":\"misc:disable_autoreload\",\"int\":0,\"bool\":false}"
+        "{\"option\":\"misc:disable_autoreload\",\"int\":0,\"bool\":true}"
     );
     shell.assert_alive("hyprctl read queries");
     assert!(
@@ -7982,7 +8024,7 @@ fn run_shell_working_day(lines: &mut Vec<String>, lines_static: &mut Vec<String>
         "hypr adapter alive after read queries"
     );
     lines.push(format!(
-        "scenario=hyprctl_read_queries result=PASS claim=pikes_only shim=private_path_hyprctl queries=activewindow,activeworkspace,cursorpos,cursorpos_-j,layers,instances,plugin_list,getoption_extended activewindow_address_match=true workspace=1 tiledLayout=dwindle cursorpos_plain=(42,84) cursorpos_json_match=true layers_entries={} layers_bar_dock=true layers_jq_consumer=true instances_pid_socket_time=true instances_envless=true instance_zero=true instance_wrong_bounded=true plugin_empty=true plugin_jq_consumer=false options_bool_false=true instance_option_match=true adapter_match=true stock_script_actions=not_claimed ms={}",
+        "scenario=hyprctl_read_queries result=PASS claim=pikes_only shim=private_path_hyprctl queries=activewindow,activeworkspace,cursorpos,cursorpos_-j,layers,instances,plugin_list,getoption_extended activewindow_address_match=true workspace=1 tiledLayout=dwindle cursorpos_plain=(42,84) cursorpos_json_match=true layers_entries={} layers_bar_dock=true layers_jq_consumer=true instances_pid_socket_time=true instances_envless=true instance_zero=true instance_wrong_bounded=true plugin_empty=true plugin_jq_consumer=false options_bool_truthful=true instance_option_match=true adapter_match=true stock_script_actions=not_claimed ms={}",
         layer_entries.len(),
         t_queries.elapsed().as_millis()
     ));
@@ -8127,6 +8169,7 @@ fn run_shell_working_day(lines: &mut Vec<String>, lines_static: &mut Vec<String>
         .find(|entry| str_field(entry, "class") == "foot-two")
         .expect("foot-two client entry");
     assert_eq!(str_field(focus_entry, "address"), second_addr);
+    assert_eq!(u64_field(focus_entry, "pid"), u64::from(foot_two.pid));
     assert_eq!(u64_field(focus_entry, "focusHistoryID"), 0);
 
     // 2. window-tile: omitted-window and explicit-address forms both tile.
@@ -8216,12 +8259,12 @@ fn run_shell_working_day(lines: &mut Vec<String>, lines_static: &mut Vec<String>
     wait_hypr_request_contains(
         &hypr_adapter,
         "j/activewindow",
-        "\"fullscreenClient\":2",
-        "fullscreenClient 2 after script",
+        "\"fullscreen\":2,\"fullscreenClient\":2",
+        "fullscreen mode 2 after script",
     );
     let fs_state = sess.ctl("omarchy-state");
     assert!(fs_state.lines().any(|line| {
-        line.starts_with(&format!("window_meta={second_key},")) && line.ends_with(",1")
+        line.starts_with(&format!("window_meta={second_key},")) && line.ends_with(",2")
     }));
     wait_until(
         || pixel_at(&sess, gap_index).is_some_and(|pixel| pixel != tiled_pixel),
@@ -8262,13 +8305,13 @@ fn run_shell_working_day(lines: &mut Vec<String>, lines_static: &mut Vec<String>
     );
     let fs_state_after = sess.ctl("omarchy-state");
     assert!(fs_state_after.lines().any(|line| {
-        line.starts_with(&format!("window_meta={second_key},")) && line.ends_with(",1")
+        line.starts_with(&format!("window_meta={second_key},")) && line.ends_with(",2")
     }));
     wait_hypr_request_contains(
         &hypr_adapter,
         "j/activewindow",
-        "\"fullscreenClient\":2",
-        "fullscreenClient 2 after worker recovery",
+        "\"fullscreen\":2,\"fullscreenClient\":2",
+        "fullscreen mode 2 after worker recovery",
     );
     shell.assert_alive("worker recovery with fullscreen window");
     let fullscreen_off_reply =
@@ -8287,8 +8330,8 @@ fn run_shell_working_day(lines: &mut Vec<String>, lines_static: &mut Vec<String>
     wait_hypr_request_contains(
         &hypr_adapter,
         "j/activewindow",
-        "\"fullscreenClient\":0",
-        "fullscreenClient 0 after toggle off",
+        "\"fullscreen\":0,\"fullscreenClient\":0",
+        "fullscreen mode 0 after toggle off",
     );
     wait_until(
         || pixel_at(&sess, gap_index) == Some(tiled_pixel),
@@ -8329,6 +8372,15 @@ fn run_shell_working_day(lines: &mut Vec<String>, lines_static: &mut Vec<String>
     )
     .expect("maximized geometry");
     assert_eq!(max_geom, (10, 36, 300, 194));
+    wait_hypr_request_contains(
+        &hypr_adapter,
+        "j/activewindow",
+        "\"fullscreen\":1,\"fullscreenClient\":1",
+        "maximized mode 1 after script",
+    );
+    assert!(sess.ctl("omarchy-state").lines().any(|line| {
+        line.starts_with(&format!("window_meta={second_key},")) && line.ends_with(",1")
+    }));
     let max_off_reply = run_ctx_tool(
         &ctx,
         &hyprctl,
@@ -8350,8 +8402,8 @@ fn run_shell_working_day(lines: &mut Vec<String>, lines_static: &mut Vec<String>
     wait_hypr_request_contains(
         &hypr_adapter,
         "j/activewindow",
-        "\"fullscreenClient\":0",
-        "fullscreenClient 0 after none dispatch",
+        "\"fullscreen\":0,\"fullscreenClient\":0",
+        "fullscreen mode 0 after none dispatch",
     );
 
     // 5. window-width: real save writes state but notification is blocked;
@@ -8893,6 +8945,7 @@ fn run_shell_working_day(lines: &mut Vec<String>, lines_static: &mut Vec<String>
     assert_ne!(min_status.get("wm_focus"), Some(&foot_key));
     let min_clients = hypr_clients();
     let min_entry = client_entry(&min_clients, &foot_addr);
+    assert_eq!(u64_field(&min_entry, "pid"), u64::from(foot.pid));
     let min_ws = min_entry.field("workspace").expect("client workspace");
     assert_eq!(str_field(min_ws, "name"), "special:minimized");
     assert!(client_tags(&min_entry).contains(&"omarchy-minimized-from-1".to_string()));
@@ -9538,7 +9591,15 @@ fn run_shell_working_day(lines: &mut Vec<String>, lines_static: &mut Vec<String>
         T,
         "pinned window visible with exact pixels on workspace 2",
     )
-    .expect("pinned window visible with exact pixels on workspace 2");
+    .unwrap_or_else(|e| {
+        let status = sess.status();
+        let layout = parse_wm_layout(&status).ok();
+        let pixel = sess.read_output().map(|(_, pixels)| pop_pixel_at(&pixels, 6, 32));
+        panic!(
+            "{e}; foot_key={foot_key} workspace={:?} layout={layout:?} pixel={pixel:?} pop_interior_pixel={pop_interior_pixel:?}",
+            status.get("workspace")
+        )
+    });
     wait_hypr_request_contains(
         &hypr_adapter,
         "j/clients",

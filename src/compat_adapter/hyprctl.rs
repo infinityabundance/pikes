@@ -123,36 +123,18 @@ impl OptionName {
         }
     }
 
-    pub fn json(self) -> &'static str {
+    pub fn canonical(self) -> &'static str {
         match self {
-            OptionName::DecorationRounding => "{\"option\":\"decoration:rounding\",\"int\":0}",
-            OptionName::GeneralGapsOut => {
-                "{\"option\":\"general:gaps_out\",\"int\":0,\"css\":\"0 0 0 0\"}"
-            }
-            OptionName::AnimationsEnabled => {
-                "{\"option\":\"animations:enabled\",\"int\":0,\"bool\":false}"
-            }
-            OptionName::InputKbLayout => {
-                "{\"option\":\"input:kb_layout\",\"int\":0,\"str\":\"us\"}"
-            }
-            OptionName::InputKbVariant => {
-                "{\"option\":\"input:kb_variant\",\"int\":0,\"str\":\"\"}"
-            }
-            OptionName::GeneralLayout => {
-                "{\"option\":\"general:layout\",\"int\":0,\"str\":\"dwindle\"}"
-            }
-            OptionName::MiscDisableAutoreload => {
-                "{\"option\":\"misc:disable_autoreload\",\"int\":0,\"bool\":false}"
-            }
-            OptionName::DebugSuppressErrors => {
-                "{\"option\":\"debug:suppress_errors\",\"int\":0,\"bool\":false}"
-            }
-            OptionName::DecorationBlurEnabled => {
-                "{\"option\":\"decoration:blur:enabled\",\"int\":0,\"bool\":false}"
-            }
-            OptionName::DecorationShadowEnabled => {
-                "{\"option\":\"decoration:shadow:enabled\",\"int\":0,\"bool\":false}"
-            }
+            OptionName::DecorationRounding => "decoration:rounding",
+            OptionName::GeneralGapsOut => "general:gaps_out",
+            OptionName::AnimationsEnabled => "animations:enabled",
+            OptionName::InputKbLayout => "input:kb_layout",
+            OptionName::InputKbVariant => "input:kb_variant",
+            OptionName::GeneralLayout => "general:layout",
+            OptionName::MiscDisableAutoreload => "misc:disable_autoreload",
+            OptionName::DebugSuppressErrors => "debug:suppress_errors",
+            OptionName::DecorationBlurEnabled => "decoration:blur:enabled",
+            OptionName::DecorationShadowEnabled => "decoration:shadow:enabled",
         }
     }
 }
@@ -520,15 +502,8 @@ pub fn parse_invocation(args: &[String]) -> Result<(Option<String>, Command), Sh
 
 /// Blank-line separated JSON chunks (`\n\n` between commands, no trailing
 /// newline; the binary writes one CLI newline).
-pub fn batch_json(options: &[OptionName]) -> String {
-    let mut out = String::new();
-    for (index, option) in options.iter().enumerate() {
-        if index > 0 {
-            out.push_str("\n\n");
-        }
-        out.push_str(option.json());
-    }
-    out
+pub fn batch_json(chunks: &[String]) -> String {
+    chunks.join("\n\n")
 }
 
 pub fn json_string(value: &str) -> String {
@@ -551,18 +526,41 @@ pub fn json_string(value: &str) -> String {
     out
 }
 
-/// Deterministic synthetic `-j devices` JSON. Pikes has one fixed static US
-/// keymap seat and no physical input devices or layout switching; the
-/// `pikesSynthetic` marker and `pikes-seat0` name are explicit stub labels.
-pub fn devices_json() -> String {
+fn layout_description(layout: &str, variant: &str) -> String {
+    let base = match layout {
+        "us" => "English (US)",
+        "de" => "German",
+        "fr" => "French",
+        "gb" => "English (UK)",
+        other => other,
+    };
+    if variant.is_empty() {
+        base.to_string()
+    } else {
+        format!("{base} ({variant})")
+    }
+}
+
+/// Bounded `-j devices` JSON for Pikes' single seat. The `pikesSynthetic`
+/// marker and `pikes-seat0` name remain explicit stub labels; `layout`,
+/// `variant` and `active_keymap` come from the authority's installed keymap
+/// metadata and stay empty/unresolved when the keymap is unrecognized.
+pub fn devices_json(layout: Option<&str>, variant: Option<&str>) -> String {
+    let (layout, variant, active_keymap) = match layout {
+        Some(layout) => {
+            let variant = variant.unwrap_or("");
+            (layout, variant, layout_description(layout, variant))
+        }
+        None => ("", "", String::new()),
+    };
     format!(
         "{{\"pikesSynthetic\":true,\"mice\":[],\"keyboards\":[{{\"address\":\"0x0000000000000001\",\"name\":{},\"rules\":\"\",\"model\":\"\",\"layout\":{},\"variant\":{},\"options\":{},\"active_keymap\":{},\"active_layout_index\":0,\"active_layout_name\":{},\"caps_lock\":false,\"num_lock\":false,\"main\":true}}],\"tablets\":[],\"touch\":[],\"switches\":[]}}",
         json_string("pikes-seat0"),
-        json_string("us"),
+        json_string(layout),
+        json_string(variant),
         json_string(""),
-        json_string(""),
-        json_string("English (US)"),
-        json_string("us")
+        json_string(&active_keymap),
+        json_string(layout)
     )
 }
 
@@ -802,18 +800,20 @@ mod tests {
         let Command::Batch(options) = parsed else {
             panic!("expected batch");
         };
-        let output = format!("{}\n", batch_json(&options));
-        let chunks: Vec<&str> = output.trim().split("\n\n").collect();
-        assert_eq!(chunks.len(), 3);
-        assert_eq!(chunks[0], "{\"option\":\"decoration:rounding\",\"int\":0}");
+        let names: Vec<&str> = options.iter().map(|option| option.canonical()).collect();
         assert_eq!(
-            chunks[1],
-            "{\"option\":\"general:gaps_out\",\"int\":0,\"css\":\"0 0 0 0\"}"
+            names,
+            [
+                "decoration:rounding",
+                "general:gaps_out",
+                "animations:enabled"
+            ]
         );
-        assert_eq!(
-            chunks[2],
-            "{\"option\":\"animations:enabled\",\"int\":0,\"bool\":false}"
+        let output = format!(
+            "{}\n",
+            batch_json(&["{\"a\":1}".to_string(), "{\"b\":2}".to_string()])
         );
+        assert_eq!(output, "{\"a\":1}\n\n{\"b\":2}\n");
     }
 
     fn eval_template(workspace: &str) -> String {
@@ -1022,44 +1022,38 @@ mod tests {
 
     #[test]
     fn json_values_and_devices_shape_are_exact_and_stable() {
-        let devices = devices_json();
-        assert_eq!(devices, devices_json());
+        let devices = devices_json(Some("us"), Some(""));
+        assert_eq!(devices, devices_json(Some("us"), Some("")));
         assert_eq!(
             devices,
             "{\"pikesSynthetic\":true,\"mice\":[],\"keyboards\":[{\"address\":\"0x0000000000000001\",\"name\":\"pikes-seat0\",\"rules\":\"\",\"model\":\"\",\"layout\":\"us\",\"variant\":\"\",\"options\":\"\",\"active_keymap\":\"English (US)\",\"active_layout_index\":0,\"active_layout_name\":\"us\",\"caps_lock\":false,\"num_lock\":false,\"main\":true}],\"tablets\":[],\"touch\":[],\"switches\":[]}"
         );
+        let german = devices_json(Some("de"), Some("nodeadkeys"));
+        assert!(german.contains("\"layout\":\"de\""));
+        assert!(german.contains("\"variant\":\"nodeadkeys\""));
+        assert!(german.contains("\"active_keymap\":\"German (nodeadkeys)\""));
+        let unknown = devices_json(None, None);
+        assert!(unknown.contains("\"layout\":\"\""));
+        assert!(unknown.contains("\"active_keymap\":\"\""));
+        assert!(!unknown.contains("English (US)"));
         assert!(devices.contains("\"mice\":[]"));
         assert!(devices.contains("\"tablets\":[]"));
         assert!(devices.contains("\"touch\":[]"));
         assert!(devices.contains("\"switches\":[]"));
-        assert_eq!(
-            OptionName::GeneralLayout.json(),
-            "{\"option\":\"general:layout\",\"int\":0,\"str\":\"dwindle\"}"
-        );
-        assert_eq!(
-            OptionName::InputKbLayout.json(),
-            "{\"option\":\"input:kb_layout\",\"int\":0,\"str\":\"us\"}"
-        );
-        assert_eq!(
-            OptionName::InputKbVariant.json(),
-            "{\"option\":\"input:kb_variant\",\"int\":0,\"str\":\"\"}"
-        );
-        assert_eq!(
-            OptionName::MiscDisableAutoreload.json(),
-            "{\"option\":\"misc:disable_autoreload\",\"int\":0,\"bool\":false}"
-        );
-        assert_eq!(
-            OptionName::DebugSuppressErrors.json(),
-            "{\"option\":\"debug:suppress_errors\",\"int\":0,\"bool\":false}"
-        );
-        assert_eq!(
-            OptionName::DecorationBlurEnabled.json(),
-            "{\"option\":\"decoration:blur:enabled\",\"int\":0,\"bool\":false}"
-        );
-        assert_eq!(
-            OptionName::DecorationShadowEnabled.json(),
-            "{\"option\":\"decoration:shadow:enabled\",\"int\":0,\"bool\":false}"
-        );
+        for (option, canonical) in [
+            (OptionName::GeneralLayout, "general:layout"),
+            (OptionName::InputKbLayout, "input:kb_layout"),
+            (OptionName::InputKbVariant, "input:kb_variant"),
+            (OptionName::MiscDisableAutoreload, "misc:disable_autoreload"),
+            (OptionName::DebugSuppressErrors, "debug:suppress_errors"),
+            (OptionName::DecorationBlurEnabled, "decoration:blur:enabled"),
+            (
+                OptionName::DecorationShadowEnabled,
+                "decoration:shadow:enabled",
+            ),
+        ] {
+            assert_eq!(option.canonical(), canonical);
+        }
         assert_eq!(Query::Layers.socket_request(), "j/layers");
         assert_eq!(Query::Instances.socket_request(), "j/instances");
     }

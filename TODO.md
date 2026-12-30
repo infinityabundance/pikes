@@ -1,4 +1,4 @@
-# Pikes × Omarchy remaining programme (post-D204)
+# Pikes × Omarchy remaining programme (post-D205)
 
 This is the concise, honest remaining-work tracker for the pinned Omarchy
 Quattro programme. It does **not** replace the source-derived consumer matrix:
@@ -8,13 +8,13 @@ with contracts in [`docs/contracts.md`](docs/contracts.md) and the
 Laboratory/Target profiles and gates in
 [`docs/compatibility-profile.md`](docs/compatibility-profile.md).
 
-**Status today (D204):** bounded software-headless laboratory implementation
+**Status today (D205):** bounded software-headless laboratory implementation
 only; drop-in compatibility is a target and all Target gates remain
 **OPEN / NOT MET**. The working-day court
 (`./lab/run working-day-court`, `tests/working_day_court.rs`) records
 **28 PASS / 12 SKIP / 6 BLOCKED / 0 FAIL** across 46 scenarios, all PASS lines
 labeled `claim=pikes_only` software-headless 320x240. Evidence:
-[`docs/evidence.md` D204](docs/evidence.md), contracts §105, decisions D204.
+[`docs/evidence.md` D205](docs/evidence.md), contracts §106, decisions D205.
 No claim of differential Hyprland parity, stock Omarchy certification, physical
 GPU/DRM/seat/login, or browser/portal/service compatibility.
 
@@ -311,18 +311,19 @@ authority `WmCommand` reducer and stay inside budgets.
   paired runs on an authorized combined image, whole compositor group
   PSS/RSS/USS incl adapter/worker/supervisor, shell/services separately; no
   equivalence between renderer-kill and physical GPU reset.
-- [ ] **Budget hygiene:** D204 measured authority 46,600/47,050,
-  session/mod.rs raw 6,806/6,920, adapter Rust 8,710/8,890, Lua shim
+- [ ] **Budget hygiene:** D205 measured authority 46,681/47,050,
+  session/mod.rs raw 6,827/6,920, adapter Rust 9,003/9,190, Lua shim
   1,797/1,835 lines in the single shim, renderer 2,032/2,075, nested
-  1,268/1,300, client presentation 3,166/3,300, deployment 61,776/62,000;
-  authority unstripped 37,450,664/38,100,000 B, stripped 4,406,384/
-  4,470,000 B; deployment stripped 5,953,960/6,010,000 B; Lua adapter
-  unstripped 4,515,168/4,610,000 B, stripped 954,888/1,048,576 B; Hyprland
-  adapter unstripped 2,308,088/2,330,000 B and stripped 592,688/600,000 B;
-  deps 64/70/125; ready RSS 4,872/6,144 KiB. D204 revised no budget ceiling
-  (all growth stays inside existing ceilings; no code moved/excluded);
-  prior D203 deliberate revisions remain adapter-Rust 8,650 -> 8,890 and
-  Lua-adapter unstripped 4,510,000 -> 4,610,000 B.
+  1,268/1,300, client presentation 3,166/3,300, deployment 62,150/63,400;
+  authority unstripped 37,557,224/38,100,000 B, stripped 4,399,432/
+  4,470,000 B; deployment stripped 6,017,664/6,140,000 B; Lua adapter
+  unstripped 4,655,344/4,750,000 B, stripped 984,712/1,048,576 B; Hyprland
+  adapter unstripped 2,523,896/2,575,000 B and stripped 633,520/647,000 B;
+  deps 64/70/125; ready RSS 5,024/6,144 KiB. D205 deliberate measured ~2%
+  ceiling revisions: adapter Rust 8,890 -> 9,190, deployment SLOC 62,000 ->
+  63,400, adapter unstripped 4,610,000 -> 4,750,000 B, Hyprland unstripped
+  2,330,000 -> 2,575,000 B, Hyprland stripped 600,000 -> 647,000 B,
+  deployment stripped 6,010,000 -> 6,140,000 B (no code moved/excluded).
   Consolidate before further
   growth and never exclude test code, split the Lua shim to evade its line
   metric, minify, or move code to game counters. Lab memory ceiling is `16g`
@@ -347,33 +348,38 @@ authority `WmCommand` reducer and stay inside budgets.
   representative workflows pass. Current D192 artifact runs at least twice
   deterministically in the bounded lab and records peak memory/oom_kill.
 
-## Verification snapshot (D204, bounded lab)
+## Verification snapshot (D205, bounded lab)
 
-- `doctor-1798589766` PASS: `memory.max=17179869184`, swap 0, 2 CPUs, 256 PIDs.
-- `lua-adapter-court-1798589777` 3/0; `omarchy-court-1798589798` 9/0;
-  `lock-court-1798589901` 4/0; `wm-court-1798589905` 2/0;
-  `capture-court-1798589914` 1/0; `usability-court-1798590010` PASS;
-  `browser-court-1798589917` PASS **11/11** real unmodified Chromium
-  159.0.8154.112 agent text `us,de,fr` + 130-char multi-phase exact,
-  non-BMP emoji explicit SKIP; `working-day-court-1798589973` PASS
-  **28/12/6/0 across 46** (D204 `agent_text_input` PASS layouts us/de/fr
-  multiline=true multi_phase=130 apps gtk3/gtk3-multiline/qt6/foot;
-  prior `-1798589341` PASS; `-1798589927` failed only the unrelated
-  pre-existing pinned-window exact-pixel wait then immediate rerun passed);
-  all oom_kill=0.
-- `fmt-fix-1798590027`/`fmt-1798590030`/`clippy-1798590034` PASS;
-  `test-1798590055`: 670 passed / 0 failed / 52 ignored (peak 2,520,195,072 B,
-  oom 0); `budget-1798590143` PASS (authority 46,600/47,050 SLOC in 49 files,
-  session/mod.rs raw 6,806/6,920, renderer 2,032/2,075, nested 1,268/1,300,
-  adapter Rust 8,710/8,890, Lua shim 1,797/1,835, client presentation
-  3,166/3,300, deployment 61,776/62,000; authority unstripped 37,450,664/
-  38,100,000 B, stripped 4,406,384/4,470,000 B; deployment stripped
-  5,953,960/6,010,000 B; Lua adapter 4,515,168/4,610,000 B unstripped and
-  954,888/1,048,576 B stripped; Hyprland adapter 2,308,088/2,330,000 B
-  unstripped and 592,688/600,000 B stripped; ready RSS 4,872/6,144 KiB; no
-  D204 ceiling revisions); `footprint-1798590205`
-  `budget_verdict=yes` (baseline RSS 4,928/6,144 KiB; deps 64/70/125;
+- `doctor-1798591200` PASS: `memory.max=17179869184`, swap 0, 2 CPUs, 256 PIDs.
+- D205 truthful external hyprctl state: `hypr_ipc_adapter` 12/12 (real
+  input-source compiled de(nodeadkeys)/fr devices/getoption, gaps=10 value,
+  verified real pids/fullscreen 0/1/2, cached-after-quit bounded errors);
+  `usability-court-1798591244`/`-1798591262`/`-1798591271` PASS (real
+  GTK3/Qt6/foot pids, monitors lock/unlock, de/fr devices/getoption,
+  maximize/fullscreen 1/2/0); `working-day-court-1798591712`/`-1798592325`
+  PASS **28/12/6/0 across 46** (real foot pids, exact fullscreen JSON/state,
+  authority gaps, de/fr/us layout, shell layer pid; transient pinned-window
+  pixel-wait timeout `-1798592225`/`-1798592267` then PASS);
+  `omarchy-court-1798592113` 9/0 (live monitor lock, real shell layer pid,
+  pinned-config panel 399/-79); `lock-court-1798592213` 4/0 (no lock failure
+  reproduced); `wm-court-1798592217` 2/0; `capture-court-1798592221` 1/0;
+  `lua-adapter-court-1798592196` 3/0; all oom_kill=0.
+- `fmt-fix-1798592581`/`fmt-1798592584`/`clippy-1798592587` PASS;
+  `test-1798592628` 672 passed / 0 failed / 52 ignored (peak 2,840,514,560 B,
+  oom 0); `budget-1798592486` PASS (authority 46,681/47,050 SLOC in 49 files,
+  session/mod.rs raw 6,827/6,920, renderer 2,032/2,075, nested 1,268/1,300,
+  adapter Rust 9,003/9,190, Lua shim 1,797/1,835, client presentation
+  3,166/3,300, deployment 62,150/63,400; authority unstripped 37,557,224/
+  38,100,000 B, stripped 4,399,432/4,470,000 B; deployment stripped
+  6,017,664/6,140,000 B; Hyprland adapter 2,523,896/2,575,000 B unstripped
+  and 633,520/647,000 B stripped; ready RSS 5,024/6,144 KiB);
+  `footprint-1798592522` `budget_verdict=yes` (deps 64/70/125;
   `prod_diagnose_bytes=1815`, `field_count=76`).
+- D204 carried evidence: `omarchy-court-1798589798` 9/0;
+  `usability-court-1798590010`; `browser-court-1798589917` PASS 11/11
+  (Chromium non-BMP emoji SKIP); `working-day-court-1798589973` 28/12/6/0
+  across 46; historical cells stay valid for paths D205 did not touch.
+
 - Real-consumer PASS slice: foot/GTK3/Qt6 editing and terminal, DE/FR layouts,
   agent text, pinned universal clipboard (`SUPER+A/C/V/X` with real
   `wl-copy`/`wl-paste`, GTK3, foot `Ctrl+Shift+V`), real pinned
@@ -420,5 +426,7 @@ authority `WmCommand` reducer and stay inside budgets.
   isolation and synthetic `send_key_state` lock refusal, unmodified
   Quickshell baseline/workspace/special events/global-shortcut menu/stock
   clipboard text, `hyprctl` closed reads, real Lua reload/last-known-good
-  runtime, hostile callback redaction/timeout and adapter-loss auto-release.
-  Everything beyond this is open/skipped/blocked as listed above.
+  runtime, hostile callback redaction/timeout and adapter-loss auto-release,
+  D205 truthful external `hyprctl` lock/pid/config/installed-keymap devices/
+  exact fullscreen 0/1/2 with live authority refusal and real shell gaps
+  geometry. Everything beyond this is open/skipped/blocked as listed above.

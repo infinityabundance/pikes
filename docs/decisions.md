@@ -15867,3 +15867,132 @@ integration or model is implemented.
   lock/worker-SIGKILL; responses claim application acceptance; raw text or
   keymap contents leak; or evidence claims Chromium non-BMP emoji verification
   without a real read-back.
+
+## D205 — Truthful lock, pid, config, devices and fullscreen state in the external Hyprland adapter
+
+- **Root cause found in review (P0).** D191–D203 closed a useful `hyprctl`
+  subset but still reported unverified/stale values: `monitors -j` omitted
+  authoritative lock state and lock-sensitive reads could answer from the
+  adapter's cached poll snapshot after the authority disappeared; `clients`
+  and `activewindow` hardcoded `pid:0`; `getoption` values were fixed
+  constants (`general:gaps_out` always zero even when the installed pinned
+  Omarchy config sets 10); `devices` always described a synthetic fixed-US
+  keyboard regardless of the installed keymap; and `fullscreen` flattened the
+  authority's `FullscreenMode` boolean to 0/2, losing maximized=1.
+- **Authority additive state (no diagnose schema change).** `omarchy-state`
+  remains v1/additive within 16 KiB and now emits the live lock phase
+  (`lock_phase=engaging|locked|unlocked|lost`), effective WM config
+  (`wm_layout`, `wm_gaps_in`, `wm_gaps_out`, `wm_border_size`), closed policy
+  facts (`decoration_rounding=0`, `animations_enabled=0`, `decoration_blur=0`,
+  `decoration_shadow=0`, `misc_disable_autoreload=1`,
+  `debug_suppress_errors=0`), installed keymap metadata (`keymap_layout`,
+  `keymap_variant`), verified `layer_pid=<conn:surface>,<pid>` and
+  `window_pid=<conn:surface>,<pid>` lines, and exact `window_meta` fullscreen
+  mode 0/1/2. `KeymapState::layout_variant()` derives bounded
+  layout/variant tokens from the installed XKB keymap marker
+  (`xkb_symbols "pc_<layout>(<variant>)_inet(...)"`; the Pikes default
+  expanded keymap is `us`/empty) without adding an XKB engine to the
+  authority; unknown custom keymaps report `-`/`-`. Client process identity
+  is captured at accept time from `SO_PEERCRED` and stored per connection
+  (nonzero bounded pid; synthetic/mock or unverifiable peers remain honest
+  0, never invented). The strict adapter state parser accepts/validates the
+  new fields and remains bounded.
+- **Live lock and fresh authority reads.** `j/monitors` is no longer served
+  from the adapter's cached poll snapshot: each request performs one bounded
+  live `omarchy-state` read and emits additive `"locked":<bool>` and
+  `"lockPhase":"<phase>"` per monitor. If the authority is unreachable or
+  the state is invalid the adapter returns `err monitors unavailable` rather
+  than cached lock state; cached-read tests were updated to this truthful
+  behavior (other cached queries remain explicitly cached, not lock claims).
+  `j/getoption <closed option>` and `j/devices` are also live-authority reads;
+  the private-PATH shim resolves them through the adapter when
+  `HYPRLAND_INSTANCE_SIGNATURE`/`--instance` is present, or through the same
+  bounded private `ctl.sock` `omarchy-state` read at `XDG_RUNTIME_DIR` when no
+  Hyprland signature is present; unreachable authority/unknown values fail
+  bounded nonzero (`getoption rejected`/`devices rejected`), never a fabricated
+  success. The shell's asynchronous `Style.qml` `hyprctl -j --batch
+  getoption ...` now reflects real authority gaps (pinned Omarchy config
+  `gaps_out=10` -> notification panel 399 px/x=-79; default 0 -> 394/-74)
+  instead of the old static zero.
+- **Truthful config, devices and fullscreen.** Closed `getoption` values come
+  from live authority state: `decoration:rounding` int, `general:gaps_out`
+  int with `css:"n n n n"`, `animations:enabled` bool,
+  `misc:disable_autoreload` true (automatic config reload is disabled),
+  `debug:suppress_errors` false, `decoration:blur:enabled`/
+  `decoration:shadow:enabled` false, `general:layout` from the effective WM
+  layout, `input:kb_layout` from the installed keymap layout, and
+  `input:kb_variant` only when layout+variant are known; unknown layout,
+  unresolved variant or any other option is refused (`unsupported`), keeping
+  the existing `{"option","int","str"|"bool"|"css"}` shape consumed by
+  pinned scripts. `devices -j` keeps the `pikesSynthetic:true` stub marker and
+  `pikes-seat0` single-seat shape but fills `layout`/`variant`/
+  `active_layout_name`/`active_keymap` from installed keymap metadata with a
+  bounded English/German/French/UK description and verbatim variant suffix;
+  an unknown keymap reports honest empty strings, never `English (US)`. Both
+  `clients -j` and `activewindow -j` emit the verified `pid` and both
+  `"fullscreen":N` and `"fullscreenClient":N` where N is the exact authority
+  mode 0=None, 1=Maximized, 2=Fullscreen; `j/layers` emits the verified layer
+  connection pid instead of 0; the Lua adapter state payload and shim keep the
+  numeric fullscreen mode.
+- **Changes.** `src/session/keymap.rs` layout marker inference/layout_variant;
+  `src/session/mod.rs` accept-time peer credentials/pid registry (one
+  connection map, no new crate/dependency); `src/session/status.rs` additive
+  state fields; `src/compat_adapter/state.rs` strict parser fields;
+  `src/compat_adapter/hypr_ipc.rs` lock fields/live getoption/devices/fullscreen
+  mode/pid; `src/compat_adapter/hyprctl.rs` canonical option names and
+  authority-backed devices formatting; `src/bin/pikes-compat-hypr.rs` live
+  authority requests + direct-authority fallback; `src/bin/pikes-compat-lua.rs`
+  and `src/compat_adapter/hl_shim.lua` numeric fullscreen; tests
+  `tests/hypr_ipc_adapter.rs`, `tests/omarchy_court.rs`, `tests/usability_court.rs`,
+  `tests/working_day_court.rs`, `tests/input_source.rs`, `tests/compat_lua_adapter.rs`,
+  `tests/omarchy_commands.rs`, `tests/foreign_toplevel.rs`,
+  `tests/hyprland_mapping.rs`, `tests/lua_adapter_court.rs`; docs D205.
+- **Tests/evidence.** Real users asserted: GTK3/Qt6/foot client pids equal
+  the spawned process pids in `clients`/`activewindow`; real unmodified shell
+  layer pid equals Quickshell pid in `layers`/`layer_pid`; default expanded `us`
+  keymap reports layout `us`/empty variant, compiled `de(nodeadkeys)`/`fr`
+  installed through the real input source update authority state, `devices`,
+  `getoption` and restore US; an unknown compiled keymap reports `-`/`-` with
+  honest empty devices and refused `input:kb_layout`; `general.gaps_out=10`
+  config updates authority/state/getoption/`css` and real shell notification
+  panel geometry; fullscreen mode changes prove 1 (maximized) vs 2
+  (fullscreen) vs 0 (none) in `window_meta`, `clients -j`, `activewindow -j`
+  and pinned script output; lock/unlock prove live `locked`/`lockPhase`
+  false/unlocked <-> true/locked, and authority quit yields bounded
+  `err monitors unavailable`/`err option unavailable`/`err devices unavailable`
+  instead of stale values. Fresh bounded lab validation is recorded in
+  `docs/evidence.md` D205 (doctor-1798591200 `memory.max=17179869184`, all
+  oom_kill=0; test-1798592628 672 passed/0 failed/52 ignored; budget-
+  1798592486 PASS; footprint-1798592522 `budget_verdict=yes`; usability ×3,
+  working-day ≥2, lua-adapter 3/0, omarchy 9/0, lock 4/0, wm 2/0, capture
+  1/0). Measured ceilings revised with ~2% headroom: adapter Rust SLOC
+  8,890->9,190 (measured 9,003), deployment SLOC 62,000->63,400 (62,150),
+  adapter unstripped 4,610,000->4,750,000 B (4,655,344), Hyprland unstripped
+  2,330,000->2,575,000 B (2,523,896), Hyprland stripped 600,000->647,000 B
+  (633,520), deployment stripped 6,010,000->6,140,000 B (6,017,664); no code
+  was moved/excluded, no Lua file split, no crate/dependency/protocol version
+  or diagnose schema change (`field_count=76`).
+- **Reviewer follow-up and honest limits.** Lock court passes 4/0 (all
+  lock scenarios, no lock failure reproduced); an unrelated exact-pin race in
+  `omarchy_court` (`accepted_connections` equality across worker recovery)
+  was corrected to non-regression with unchanged active connection ids
+  because cumulative accepts can include transient shell helper connections
+  (observed 34->36 under parallel load, 34->34 standalone). One transient
+  working-day pinned-window exact-pixel wait timeout occurred twice after
+  heavy parallel court runs and passed on rerun (existing D204-known flake,
+  now with richer timeout diagnostics). Known limits: pid 0 remains for mock/
+  synthetic or unverifiable peers; keymap layout recognition is bounded to
+  compiled `pc_<layout>(<variant>)_inet` markers and default Pikes keymap
+  (custom keymaps honestly unknown); device active_keymap descriptions are
+  bounded (`German (nodeadkeys)`) rather than full xkbcli localized labels;
+  only `j/monitors`, `getoption` and `devices` are live-authority reads while
+  `clients`/`layers`/`workspaces` remain adapter poll snapshots (not lock
+  claims); no physical device/layout switching or drop-in claim.
+- **Reverse if:** `monitors` ever reports cached lock state after authority
+  loss; `clients`/`activewindow`/`layers` report invented pids or stale
+  fullscreen modes; `getoption` returns constants for changed authority
+  config or lies for unknown layout/variant/options; `devices` fabricates US
+  for an unknown/different keymap; maximized/fullscreen values regress to
+  0/2; any test/evidence claims lock truth from stale snapshots; or any
+  budget/footprint/validation artifact is cited without fresh 16 GiB lab
+  evidence.

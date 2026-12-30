@@ -48,7 +48,7 @@ struct StateWindow {
     visible: bool,
     id: u64,
     floating: bool,
-    fullscreen: bool,
+    fullscreen: u8,
 }
 
 fn parse_flag(value: &str, what: &str) -> bool {
@@ -95,7 +95,12 @@ fn parse_state_windows(response: &str) -> Vec<StateWindow> {
             visible,
             id,
             floating: parse_flag(meta_fields[2], "floating"),
-            fullscreen: parse_flag(meta_fields[3], "fullscreen"),
+            fullscreen: match meta_fields[3] {
+                "0" => 0,
+                "1" => 1,
+                "2" => 2,
+                other => panic!("invalid fullscreen mode {other:?}"),
+            },
         });
         index += 2;
     }
@@ -214,7 +219,7 @@ fn omarchy_state_reports_session_output_and_window_meta() {
     assert!(windows[0].visible);
     assert!(windows[0].focused);
     assert!(!windows[0].floating);
-    assert!(!windows[0].fullscreen);
+    assert_eq!(windows[0].fullscreen, 0);
     assert!(response
         .lines()
         .any(|line| line.starts_with(&format!("window={key},"))));
@@ -286,7 +291,7 @@ fn omarchy_window_commands_drive_wm_and_reject_invalid_input() {
     assert!(win_a.id > 0 && win_b.id > 0);
     assert_ne!(win_a.id, win_b.id);
     assert!(!win_a.floating && !win_b.floating);
-    assert!(!win_a.fullscreen && !win_b.fullscreen);
+    assert_eq!((win_a.fullscreen, win_b.fullscreen), (0, 0));
     assert_eq!(sess.status()["wm_focus"], key_b);
 
     // Explicit focus by stable window id.
@@ -430,7 +435,7 @@ fn omarchy_window_commands_drive_wm_and_reject_invalid_input() {
         .find(|window| window.key == key_a)
         .expect("a metadata");
     assert!(state_a.floating);
-    assert!(!state_a.fullscreen);
+    assert_eq!(state_a.fullscreen, 0);
     assert_eq!(state_a.workspace, 2);
     ctl_ok(&sess, &format!("omarchy-toggle-float {}", win_a.id));
     wait_state(
@@ -454,7 +459,7 @@ fn omarchy_window_commands_drive_wm_and_reject_invalid_input() {
         |state| {
             parse_state_windows(state)
                 .iter()
-                .any(|window| window.key == key_a && window.fullscreen)
+                .any(|window| window.key == key_a && window.fullscreen == 2)
         },
         "window a fullscreen",
     );
@@ -463,7 +468,7 @@ fn omarchy_window_commands_drive_wm_and_reject_invalid_input() {
         .iter()
         .find(|window| window.key == key_a)
         .expect("a metadata");
-    assert!(state_a.fullscreen);
+    assert_eq!(state_a.fullscreen, 2);
     assert!(!state_a.floating);
     wait_layout(
         &sess,
@@ -480,7 +485,7 @@ fn omarchy_window_commands_drive_wm_and_reject_invalid_input() {
         |state| {
             parse_state_windows(state)
                 .iter()
-                .any(|window| window.key == key_a && !window.fullscreen)
+                .any(|window| window.key == key_a && window.fullscreen == 0)
         },
         "window a leaves fullscreen",
     );
@@ -509,7 +514,7 @@ fn omarchy_window_commands_drive_wm_and_reject_invalid_input() {
         |state| {
             parse_state_windows(state)
                 .iter()
-                .any(|window| window.key == key_b && window.fullscreen)
+                .any(|window| window.key == key_b && window.fullscreen == 2)
         },
         "window b set fullscreen",
     );
@@ -540,7 +545,7 @@ fn omarchy_window_commands_drive_wm_and_reject_invalid_input() {
         |state| {
             parse_state_windows(state)
                 .iter()
-                .any(|window| window.key == key_b && window.fullscreen)
+                .any(|window| window.key == key_b && window.fullscreen == 1)
         },
         "window b set maximized flag",
     );
@@ -554,7 +559,7 @@ fn omarchy_window_commands_drive_wm_and_reject_invalid_input() {
         |state| {
             parse_state_windows(state)
                 .iter()
-                .any(|window| window.key == key_b && !window.fullscreen)
+                .any(|window| window.key == key_b && window.fullscreen == 0)
         },
         "window b fullscreen none",
     );

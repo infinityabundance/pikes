@@ -150,6 +150,23 @@ impl SessionState {
         write_field!(out, "output_height", self.output_height());
         let _ = writeln!(out, "output_scale=1");
         write_field!(out, "wm", u8::from(self.config.wm_enabled));
+        // Effective closed Pikes policy facts reported to the external
+        // compatibility adapter (no rounding, animations, blur, shadows or
+        // automatic config-file reload; config errors are reported).
+        let wm_cfg = self.wm.config();
+        write_field!(out, "wm_layout", self.wm.layout_label());
+        write_field!(out, "wm_gaps_in", wm_cfg.gaps_in);
+        write_field!(out, "wm_gaps_out", wm_cfg.gaps_out);
+        write_field!(out, "wm_border_size", wm_cfg.border_size);
+        write_field!(out, "decoration_rounding", 0);
+        write_field!(out, "animations_enabled", 0);
+        write_field!(out, "decoration_blur", 0);
+        write_field!(out, "decoration_shadow", 0);
+        write_field!(out, "misc_disable_autoreload", 1);
+        write_field!(out, "debug_suppress_errors", 0);
+        let (keymap_layout, keymap_variant) = self.keymap.layout_variant().unwrap_or(("-", "-"));
+        write_field!(out, "keymap_layout", keymap_layout);
+        write_field!(out, "keymap_variant", keymap_variant);
         let current = self.wm.current_workspace();
         write_field!(out, "workspace", current + 1);
         let _ = writeln!(out, "workspace_count={WORKSPACE_COUNT}");
@@ -249,6 +266,13 @@ impl SessionState {
                 u8::from(onscreen),
                 surface.order
             );
+            let _ = writeln!(
+                line,
+                "layer_pid={}:{},{}",
+                surface.key.connection.0,
+                surface.key.surface,
+                self.clients.pid_for(surface.key.connection)
+            );
             if out.len() + line.len() <= MAX_OMARCHY_STATE_BYTES {
                 out.push_str(&line);
             }
@@ -290,7 +314,7 @@ impl SessionState {
                     key.surface,
                     self.window_id_for(*key).unwrap_or(0),
                     u8::from(self.wm.is_floating(*key)),
-                    u8::from(self.wm.is_fullscreen(*key))
+                    self.wm.fullscreen_mode(*key) as u8
                 );
                 let tags = self.wm.window_tags(*key);
                 if !tags.is_empty() {
@@ -316,6 +340,13 @@ impl SessionState {
                     opacity_active,
                     opacity_inactive,
                     u8::from(self.wm.window_opaque(*key))
+                );
+                let _ = writeln!(
+                    scratch,
+                    "window_pid={}:{},{}",
+                    key.connection.0,
+                    key.surface,
+                    self.clients.pid_for(key.connection)
                 );
                 if out.len() + scratch.len() > MAX_OMARCHY_STATE_BYTES {
                     truncated = true;

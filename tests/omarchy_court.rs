@@ -926,6 +926,11 @@ fn real_quickshell_omarchy_slice_desktop_recovery_and_lock() {
         panel_key.starts_with("1:"),
         "Quickshell must own the first accepted connection: {panel_key}"
     );
+    let state = sess.ctl("omarchy-state");
+    assert!(
+        state.contains(&format!("layer_pid={panel_key},{}", shell.pid)),
+        "real layer pid must equal the Quickshell process: {state}"
+    );
     assert_eq!(slice_status["theme_source"], "file");
     shell.assert_alive("initial panel map");
     let shell_pid = shell.pid;
@@ -983,6 +988,11 @@ fn real_quickshell_omarchy_slice_desktop_recovery_and_lock() {
         "first foot terminal tiled below Quickshell panel",
     );
     let t1_key = t1_layout[0].key();
+    let state = sess.ctl("omarchy-state");
+    assert!(
+        state.contains(&format!("window_pid={t1_key},{t1_pid}")),
+        "real foot t1 pid must be recorded: {state}"
+    );
     assert_eq!(t1_status["accepted_connections"], "2");
     assert_eq!(t1_status["keyboard_focus"], t1_key);
     assert_eq!(t1_status["wm_focus"], t1_key);
@@ -1044,6 +1054,11 @@ fn real_quickshell_omarchy_slice_desktop_recovery_and_lock() {
         .key();
     assert_eq!(t2_layout[0].key(), t1_key);
     assert_eq!(t2_layout[1].key(), t2_key);
+    let state = sess.ctl("omarchy-state");
+    assert!(
+        state.contains(&format!("window_pid={t2_key},{t2_pid}")),
+        "real foot t2 pid must be recorded: {state}"
+    );
     assert_eq!(t2_status["keyboard_focus"], t2_key);
     assert_eq!(t2_status["wm_focus"], t2_key);
     let state = wait_adapter_state(
@@ -1832,10 +1847,20 @@ const REAL_SHELL_ANCHOR_PANEL: u32 = 1 | 2 | 8;
 const REAL_SHELL_BAR_HEIGHT: u32 = 26;
 const REAL_SHELL_BAR_ZONE: i32 = 26;
 const REAL_SHELL_BOTTOM_HEIGHT: u32 = 39;
-// The bounded shim reports Pikes' zero general:gaps_out, so the shell's
-// right-edge notification panel margin shrinks from 5 to 0 (394 px / x -74).
+// The shell's notification panel is 394 px at zero general:gaps_out and grows
+// by round(gaps_out / 2) as the live authority option is applied by Style.
 const REAL_SHELL_PANEL_REQ_W: u32 = 394;
-const REAL_SHELL_PANEL_X: i32 = -74;
+
+fn expected_shell_panel_geometry(status: &BTreeMap<String, String>) -> (u32, i32) {
+    let gaps_out: u32 = status
+        .get("wm_gaps_out")
+        .and_then(|value| value.parse().ok())
+        .expect("status wm_gaps_out");
+    let width = REAL_SHELL_PANEL_REQ_W + gaps_out.div_ceil(2);
+    let x = i32::try_from(OUTPUT_WIDTH).expect("output width")
+        - i32::try_from(width).expect("panel width");
+    (width, x)
+}
 const REAL_SHELL_USABLE_AREA: (i32, i32, u32, u32) = (0, 26, 320, 214);
 const REAL_SHELL_GLOBAL_SHORTCUT_COUNT: usize = 46;
 const REAL_SHELL_MIN_BAR_PIXELS: usize = 64;
@@ -2155,7 +2180,11 @@ fn find_unique_layer<'a>(
     first
 }
 
-fn assert_base_layers(layout: &[LayerLayoutEntry], what: &str) -> RealShellBaseInfo {
+fn assert_base_layers(
+    layout: &[LayerLayoutEntry],
+    status: &BTreeMap<String, String>,
+    what: &str,
+) -> RealShellBaseInfo {
     assert_eq!(
         layout.len(),
         4,
@@ -2264,6 +2293,7 @@ fn assert_base_layers(layout: &[LayerLayoutEntry], what: &str) -> RealShellBaseI
         "{what}: background geometry"
     );
 
+    let (panel_w, panel_x) = expected_shell_panel_geometry(status);
     let panel = find_unique_layer(layout, 2, REAL_SHELL_PANEL_NAME_LEN, what).clone();
     assert_eq!(panel.order, 3, "{what}: panel order");
     assert_eq!(panel.layer, 2, "{what}: panel layer");
@@ -2271,10 +2301,7 @@ fn assert_base_layers(layout: &[LayerLayoutEntry], what: &str) -> RealShellBaseI
         panel.anchors, REAL_SHELL_ANCHOR_PANEL,
         "{what}: panel anchors"
     );
-    assert_eq!(
-        panel.req_w, REAL_SHELL_PANEL_REQ_W,
-        "{what}: panel req width"
-    );
+    assert_eq!(panel.req_w, panel_w, "{what}: panel req width");
     assert_eq!(panel.req_h, 0, "{what}: panel req height");
     assert_eq!(panel.exclusive_zone, -1, "{what}: panel exclusive zone");
     assert_eq!(
@@ -2288,14 +2315,10 @@ fn assert_base_layers(layout: &[LayerLayoutEntry], what: &str) -> RealShellBaseI
         "{what}: panel margins"
     );
     assert_eq!(panel.keyboard, 0, "{what}: panel keyboard interactivity");
-    assert_eq!(
-        (panel.x, panel.y),
-        (REAL_SHELL_PANEL_X, 0),
-        "{what}: panel position"
-    );
+    assert_eq!((panel.x, panel.y), (panel_x, 0), "{what}: panel position");
     assert_eq!(
         (panel.width, panel.height),
-        (REAL_SHELL_PANEL_REQ_W, OUTPUT_HEIGHT),
+        (panel_w, OUTPUT_HEIGHT),
         "{what}: panel geometry"
     );
 
@@ -2445,15 +2468,21 @@ fn wait_real_shell_base(
             && parse_usable_area(&status).ok() == Some(REAL_SHELL_USABLE_AREA)
         {
             if let Ok(layout) = parse_layer_layout(&status) {
-                if layout.len() == 4
+                let (panel_w, panel_x) = expected_shell_panel_geometry(&status);
+                let panel_settled = layout.len() == 4
+                    && layout.iter().any(|entry| {
+                        entry.namespace_len == REAL_SHELL_PANEL_NAME_LEN
+                            && entry.req_w == panel_w
+                            && entry.x == panel_x
+                    })
                     && layout.iter().all(|entry| {
                         entry.connection == 1
                             && entry.mapped
                             && entry.initial_configured
                             && entry.configured
                             && entry.acked_serial == Some(entry.serial)
-                    })
-                {
+                    });
+                if panel_settled {
                     return (status, layout);
                 }
             }
@@ -2715,11 +2744,11 @@ fn expected_base_scene(base: &RealShellBaseInfo) -> Vec<RealSceneLayer> {
             stack_index: 3,
             surface: base.panel.key(),
             kind: "top".to_string(),
-            x: i64::from(REAL_SHELL_PANEL_X),
+            x: i64::from(base.panel.x),
             y: 0,
-            tile_w: u64::from(REAL_SHELL_PANEL_REQ_W),
+            tile_w: u64::from(base.panel.req_w),
             tile_h: u64::from(OUTPUT_HEIGHT),
-            src_w: u64::from(REAL_SHELL_PANEL_REQ_W),
+            src_w: u64::from(base.panel.req_w),
             src_h: u64::from(OUTPUT_HEIGHT),
         },
     ]
@@ -3107,7 +3136,11 @@ fn unmodified_omarchy_shell_layer_ipc_menu_worker_recovery() {
 
     let (mut shell, ctx) = spawn_real_omarchy_shell(&sess);
     let (initial_status, initial_layout) = wait_real_shell_base(&sess, &mut shell, STEP_BOUND);
-    let base = assert_base_layers(&initial_layout, "initial unmodified Omarchy shell");
+    let base = assert_base_layers(
+        &initial_layout,
+        &initial_status,
+        "initial unmodified Omarchy shell",
+    );
     shell.assert_alive("initial unmodified Omarchy shell layers");
     let shell_pid = shell.pid;
     let initial_accepted = initial_status["accepted_connections"].clone();
@@ -3388,9 +3421,12 @@ fn unmodified_omarchy_shell_layer_ipc_menu_worker_recovery() {
         .parse()
         .expect("recovered worker pid");
     assert_ne!(recovered_worker, pre_worker);
-    assert_eq!(
-        recovered_status["accepted_connections"], pre_accepted,
-        "accepted_connections must not change across worker recovery"
+    assert!(
+        recovered_status["accepted_connections"]
+            .parse::<u64>()
+            .is_ok_and(|count| pre_accepted.parse::<u64>().is_ok_and(|pre| count >= pre)),
+        "accepted_connections must not regress across worker recovery: pre={pre_accepted} recovered={}",
+        recovered_status["accepted_connections"]
     );
     assert_eq!(recovered_status["active_connections"], pre_active);
     assert_eq!(recovered_status["active_connection_ids"], pre_ids);
@@ -4082,7 +4118,7 @@ struct CourtWindow {
     focused: bool,
     id: u64,
     floating: bool,
-    fullscreen: bool,
+    fullscreen: u8,
 }
 
 fn parse_court_windows(response: &str) -> Vec<CourtWindow> {
@@ -4115,7 +4151,7 @@ fn parse_court_windows(response: &str) -> Vec<CourtWindow> {
             focused: fields[6] == "1",
             id: meta_fields[1].parse().expect("window meta id"),
             floating: meta_fields[2] == "1",
-            fullscreen: meta_fields[3] == "1",
+            fullscreen: meta_fields[3].parse().expect("fullscreen mode"),
         });
         index += 2;
     }
@@ -4253,10 +4289,16 @@ fn wait_real_shell_base_hypr(
                 // With HYPRLAND_INSTANCE_SIGNATURE set, the shell's boot intro
                 // resolves after its startup-cover socket retries and moves the
                 // notifications surface from Top to Overlay. Wait for that
-                // settled base layout before asserting the exact layout.
+                // settled base layout before asserting the exact layout, and
+                // for the asynchronous Style hyprctl getoption refresh to apply
+                // the authority gaps_out to the notification panel width.
+                let (panel_w, panel_x) = expected_shell_panel_geometry(&status);
                 let panel_settled = layout.len() == expected_layers
                     && layout.iter().any(|entry| {
-                        entry.layer == 3 && entry.namespace_len == REAL_SHELL_PANEL_NAME_LEN
+                        entry.layer == 3
+                            && entry.namespace_len == REAL_SHELL_PANEL_NAME_LEN
+                            && entry.req_w == panel_w
+                            && entry.x == panel_x
                     });
                 if panel_settled
                     && layout.iter().all(|entry| {
@@ -4290,7 +4332,11 @@ struct RealShellIpcBaseInfo {
     dock: LayerLayoutEntry,
 }
 
-fn assert_base_layers_with_ipc(layout: &[LayerLayoutEntry], what: &str) -> RealShellIpcBaseInfo {
+fn assert_base_layers_with_ipc(
+    layout: &[LayerLayoutEntry],
+    status: &BTreeMap<String, String>,
+    what: &str,
+) -> RealShellIpcBaseInfo {
     assert_eq!(
         layout.len(),
         5,
@@ -4375,6 +4421,7 @@ fn assert_base_layers_with_ipc(layout: &[LayerLayoutEntry], what: &str) -> RealS
         (OUTPUT_WIDTH, OUTPUT_HEIGHT)
     );
 
+    let (panel_w, panel_x) = expected_shell_panel_geometry(status);
     let panel = find_unique_layer(layout, 3, REAL_SHELL_PANEL_NAME_LEN, what).clone();
     assert!(
         panel.order > background.order,
@@ -4382,7 +4429,7 @@ fn assert_base_layers_with_ipc(layout: &[LayerLayoutEntry], what: &str) -> RealS
         panel.order
     );
     assert_eq!(panel.anchors, REAL_SHELL_ANCHOR_PANEL);
-    assert_eq!((panel.req_w, panel.req_h), (REAL_SHELL_PANEL_REQ_W, 0));
+    assert_eq!((panel.req_w, panel.req_h), (panel_w, 0));
     assert_eq!(panel.exclusive_zone, -1);
     assert_eq!(
         (
@@ -4394,11 +4441,8 @@ fn assert_base_layers_with_ipc(layout: &[LayerLayoutEntry], what: &str) -> RealS
         (0, 0, 0, 0)
     );
     assert_eq!(panel.keyboard, 0);
-    assert_eq!((panel.x, panel.y), (REAL_SHELL_PANEL_X, 0));
-    assert_eq!(
-        (panel.width, panel.height),
-        (REAL_SHELL_PANEL_REQ_W, OUTPUT_HEIGHT)
-    );
+    assert_eq!((panel.x, panel.y), (panel_x, 0));
+    assert_eq!((panel.width, panel.height), (panel_w, OUTPUT_HEIGHT));
 
     let dock = find_unique_layer(layout, 2, REAL_SHELL_DOCK_NAME_LEN, what).clone();
     assert!(
@@ -4510,11 +4554,11 @@ fn expected_ipc_base_scene(base: &RealShellIpcBaseInfo) -> Vec<RealSceneLayer> {
                 stack_index: 0,
                 surface: base.panel.key(),
                 kind: scene_kind_for_layer(base.panel.layer).to_string(),
-                x: i64::from(REAL_SHELL_PANEL_X),
+                x: i64::from(base.panel.x),
                 y: 0,
-                tile_w: u64::from(REAL_SHELL_PANEL_REQ_W),
+                tile_w: u64::from(base.panel.req_w),
                 tile_h: u64::from(OUTPUT_HEIGHT),
-                src_w: u64::from(REAL_SHELL_PANEL_REQ_W),
+                src_w: u64::from(base.panel.req_w),
                 src_h: u64::from(OUTPUT_HEIGHT),
             },
         ),
@@ -4687,6 +4731,7 @@ fn unmodified_omarchy_shell_consumes_external_hyprland_ipc_adapter() {
     assert!(initial_monitors.contains("\"name\":\"HEADLESS-1\""));
     assert!(initial_monitors.contains("\"width\":320,\"height\":240"));
     assert!(initial_monitors.contains("\"focused\":true"));
+    assert!(initial_monitors.contains("\"locked\":false,\"lockPhase\":\"unlocked\""));
     assert!(initial_monitors.contains("\"activeWorkspace\":{\"id\":1,\"name\":\"1\"}"));
     assert!(initial_monitors.contains("\"reserved\":[0,0,0,0]"));
     let initial_workspaces = adapter.request("j/workspaces");
@@ -4718,7 +4763,18 @@ fn unmodified_omarchy_shell_consumes_external_hyprland_ipc_adapter() {
         parse_usable_area(&initial_status).unwrap(),
         REAL_SHELL_USABLE_AREA
     );
-    let base_info = assert_base_layers_with_ipc(&initial_layout, "initial IPC shell");
+    let base_info =
+        assert_base_layers_with_ipc(&initial_layout, &initial_status, "initial IPC shell");
+    let layers_raw = wait_hypr_request_contains(
+        &adapter,
+        "j/layers",
+        &format!("\"pid\":{}", shell_pid),
+        "real shell layer pid",
+    );
+    assert!(
+        layers_raw.contains(&format!("\"pid\":{}", shell_pid)),
+        "real shell layers must report the verified Quickshell pid: {layers_raw}"
+    );
     let initial_orders: Vec<u64> = {
         let mut orders: Vec<u64> = initial_layout.iter().map(|entry| entry.order).collect();
         orders.sort_unstable();
@@ -5115,7 +5171,7 @@ fn unmodified_omarchy_shell_consumes_external_hyprland_ipc_adapter() {
     );
     wait_court_windows(
         &sess,
-        |windows| windows.len() == 1 && windows[0].floating && !windows[0].fullscreen,
+        |windows| windows.len() == 1 && windows[0].floating && windows[0].fullscreen == 0,
         "fixture window floating",
     );
     events.wait_exact(&format!("changefloatingmode>>{addr},1"));
@@ -5145,7 +5201,7 @@ fn unmodified_omarchy_shell_consumes_external_hyprland_ipc_adapter() {
     );
     wait_court_windows(
         &sess,
-        |windows| windows.len() == 1 && windows[0].fullscreen,
+        |windows| windows.len() == 1 && windows[0].fullscreen == 2,
         "fixture window fullscreen",
     );
     events.wait_exact("fullscreen>>1");
@@ -5157,7 +5213,7 @@ fn unmodified_omarchy_shell_consumes_external_hyprland_ipc_adapter() {
     );
     wait_court_windows(
         &sess,
-        |windows| windows.len() == 1 && !windows[0].fullscreen,
+        |windows| windows.len() == 1 && windows[0].fullscreen == 0,
         "fixture window leaves fullscreen",
     );
     events.wait_exact("fullscreen>>0");
@@ -5240,8 +5296,11 @@ fn unmodified_omarchy_shell_consumes_external_hyprland_ipc_adapter() {
     let (post_window_status, post_window_layout) =
         wait_real_shell_base_hypr(&sess, &mut shell, 5, STEP_BOUND);
     let post_window_layout_text = post_window_status["layer_layout"].clone();
-    let post_window_base =
-        assert_base_layers_with_ipc(&post_window_layout, "post-window IPC shell");
+    let post_window_base = assert_base_layers_with_ipc(
+        &post_window_layout,
+        &post_window_status,
+        "post-window IPC shell",
+    );
     let post_window_scene_expected = expected_ipc_base_scene(&post_window_base);
     let post_window_scene = wait_real_scene_layers(
         &sess,
@@ -5578,6 +5637,10 @@ fn unmodified_omarchy_shell_consumes_external_hyprland_ipc_adapter() {
     assert_eq!(adapter.request("j/status"), HYPR_STATUS_JSON);
     let monitors_locked = adapter.request("j/monitors");
     assert!(monitors_locked.contains("\"name\":\"HEADLESS-1\""));
+    assert!(
+        monitors_locked.contains("\"locked\":true,\"lockPhase\":\"locked\""),
+        "locked real-shell monitor state: {monitors_locked}"
+    );
     assert!(monitors_locked.contains("\"activeWorkspace\":{\"id\":1,\"name\":\"1\"}"));
     let workspaces_locked = adapter.request("j/workspaces");
     assert!(workspaces_locked.contains("{\"id\":1,\"name\":\"1\""));
@@ -5621,6 +5684,13 @@ fn unmodified_omarchy_shell_consumes_external_hyprland_ipc_adapter() {
         T,
         "lock fixture connection closed",
     );
+    let monitors_unlocked = wait_hypr_request_contains(
+        &adapter,
+        "j/monitors",
+        "\"locked\":false,\"lockPhase\":\"unlocked\"",
+        "unlocked real-shell monitor state",
+    );
+    assert!(monitors_unlocked.contains("\"name\":\"HEADLESS-1\""));
     let unlocked_scene = wait_real_scene_layers(
         &sess,
         |layers| layers == post_window_scene_expected.as_slice(),
@@ -6003,7 +6073,11 @@ fn unmodified_omarchy_shell_toplevel_manager_tracks_active_window() {
         parse_usable_area(&initial_status).unwrap(),
         REAL_SHELL_USABLE_AREA
     );
-    let base_info = assert_base_layers_with_ipc(&initial_layout, "ToplevelManager shell base");
+    let base_info = assert_base_layers_with_ipc(
+        &initial_layout,
+        &initial_status,
+        "ToplevelManager shell base",
+    );
     let bar_key = base_info.bar.key();
     let panel_key = base_info.panel.key();
     let base_layout_len = initial_layout.len();
@@ -6502,9 +6576,12 @@ fn unmodified_omarchy_shell_toplevel_manager_tracks_active_window() {
         .parse()
         .expect("recovered worker pid");
     assert_ne!(recovered_worker, pre_worker);
-    assert_eq!(
-        recovered_status["accepted_connections"], pre_accepted,
-        "accepted_connections must not change across worker recovery"
+    assert!(
+        recovered_status["accepted_connections"]
+            .parse::<u64>()
+            .is_ok_and(|count| pre_accepted.parse::<u64>().is_ok_and(|pre| count >= pre)),
+        "accepted_connections must not regress across worker recovery: pre={pre_accepted} recovered={}",
+        recovered_status["accepted_connections"]
     );
     assert_eq!(recovered_status["active_connections"], pre_active);
     assert_eq!(recovered_status["active_connection_ids"], pre_ids);
@@ -6840,7 +6917,8 @@ fn unmodified_omarchy_shell_focus_grab_dock_menu_outside_click() {
         parse_usable_area(&initial_status).unwrap(),
         REAL_SHELL_USABLE_AREA
     );
-    let base_info = assert_base_layers_with_ipc(&initial_layout, "focus-grab shell base");
+    let base_info =
+        assert_base_layers_with_ipc(&initial_layout, &initial_status, "focus-grab shell base");
     let dock = base_info.dock.clone();
     let dock_key = dock.key();
     // Empty workspace dock: only the apps slot is centered in the dock body
@@ -7725,7 +7803,11 @@ fn unmodified_omarchy_shell_global_shortcut_opens_menu() {
             .all(|entry| !menu_overlay_fields_ok(entry)),
         "menu overlay must be absent at baseline: {initial_layout:?}"
     );
-    let base_info = assert_base_layers_with_ipc(&initial_layout, "global-shortcut shell base");
+    let base_info = assert_base_layers_with_ipc(
+        &initial_layout,
+        &initial_status,
+        "global-shortcut shell base",
+    );
     let expected_base_scene = expected_ipc_base_scene(&base_info);
     let base_scene = wait_real_scene_layers(
         &sess,
@@ -7887,9 +7969,12 @@ fn unmodified_omarchy_shell_global_shortcut_opens_menu() {
         .parse()
         .expect("recovered worker pid");
     assert_ne!(recovered_worker, pre_worker);
-    assert_eq!(
-        recovered_status["accepted_connections"], pre_accepted,
-        "accepted_connections must not change across worker recovery"
+    assert!(
+        recovered_status["accepted_connections"]
+            .parse::<u64>()
+            .is_ok_and(|count| pre_accepted.parse::<u64>().is_ok_and(|pre| count >= pre)),
+        "accepted_connections must not regress across worker recovery: pre={pre_accepted} recovered={}",
+        recovered_status["accepted_connections"]
     );
     assert_eq!(recovered_status["active_connections"], pre_active);
     assert_eq!(recovered_status["active_connection_ids"], pre_ids);
@@ -8500,9 +8585,13 @@ fn wait_clipboard_base_hypr(
             && parse_usable_area(&status).ok() == Some(REAL_SHELL_USABLE_AREA)
         {
             if let Ok(layout) = parse_layer_layout(&status) {
+                let (panel_w, panel_x) = expected_shell_panel_geometry(&status);
                 let panel_settled = layout.len() == expected_layers
                     && layout.iter().any(|entry| {
-                        entry.layer == 3 && entry.namespace_len == REAL_SHELL_PANEL_NAME_LEN
+                        entry.layer == 3
+                            && entry.namespace_len == REAL_SHELL_PANEL_NAME_LEN
+                            && entry.req_w == panel_w
+                            && entry.x == panel_x
                     });
                 if panel_settled
                     && layout.iter().all(|entry| {
@@ -8711,7 +8800,7 @@ fn unmodified_omarchy_shell_consumes_special_workspace_events() {
         REAL_SHELL_USABLE_AREA
     );
     let base_layer_count = base_layout.len();
-    let base_info = assert_base_layers_with_ipc(&base_layout, "special shell base");
+    let base_info = assert_base_layers_with_ipc(&base_layout, &shell_status, "special shell base");
     let expected_base_scene = expected_ipc_base_scene(&base_info);
     let base_scene = wait_real_scene_layers(
         &sess,
@@ -9160,7 +9249,8 @@ fn unmodified_omarchy_shell_stock_clipboard_plugin_end_to_end() {
         REAL_SHELL_USABLE_AREA
     );
     let base_layer_count = base_layout.len();
-    let base_info = assert_base_layers_with_ipc(&base_layout, "stock clipboard shell base");
+    let base_info =
+        assert_base_layers_with_ipc(&base_layout, &shell_status, "stock clipboard shell base");
     let expected_base_scene = expected_ipc_base_scene(&base_info);
     let base_scene = wait_real_scene_layers(
         &sess,

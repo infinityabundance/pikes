@@ -159,6 +159,8 @@ pub enum Request {
     Instances,
     CursorPosJson,
     CursorPosPlain,
+    GetOption(String),
+    Devices,
     GetProp { window: String, prop: GetPropKind },
     Dispatch(String),
     Reload,
@@ -422,8 +424,8 @@ pub fn layers_json(snapshot: &Snapshot) -> String {
             push_json_string(&mut out, &layer.namespace);
             let _ = write!(
                 out,
-                ",\"pid\":0,\"x\":{},\"y\":{},\"w\":{},\"h\":{},\"monitor\":0,\"monitorName\":",
-                layer.x, layer.y, layer.width, layer.height
+                ",\"pid\":{},\"x\":{},\"y\":{},\"w\":{},\"h\":{},\"monitor\":0,\"monitorName\":",
+                layer.pid, layer.x, layer.y, layer.width, layer.height
             );
             push_json_string(&mut out, &snapshot.output_name);
             let _ = write!(
@@ -461,9 +463,10 @@ pub fn monitors_json(snapshot: &Snapshot) -> String {
     );
     let _ = write!(
         out,
-        ",\"refreshRate\":60.0,\"scale\":{}.0,\"transform\":0,\"focused\":true,\"disabled\":false,\"mirrorOf\":\"none\"",
-        snapshot.output_scale
+        ",\"refreshRate\":60.0,\"scale\":{}.0,\"transform\":0,\"focused\":true,\"disabled\":false,\"mirrorOf\":\"none\",\"locked\":{},\"lockPhase\":",
+        snapshot.output_scale, snapshot.locked
     );
+    push_json_string(&mut out, &snapshot.lock_phase);
     let _ = write!(
         out,
         ",\"activeWorkspace\":{{\"id\":{},\"name\":\"{}\"}}",
@@ -512,7 +515,7 @@ fn workspace_stats(snapshot: &Snapshot, id: u32) -> (u32, bool) {
     let fullscreen = snapshot
         .windows
         .iter()
-        .any(|window| window.workspace == id && window.fullscreen);
+        .any(|window| window.workspace == id && window.fullscreen != 0);
     (windows, fullscreen)
 }
 
@@ -592,7 +595,7 @@ fn push_window_json(
     push_json_string(out, &window.app_id);
     out.push_str(",\"initialTitle\":");
     push_json_string(out, &window.title);
-    out.push_str(",\"pid\":0,\"workspace\":");
+    let _ = write!(out, ",\"pid\":{},\"workspace\":", window.pid);
     let ws_id = workspace_id(snapshot, window.workspace);
     let _ = write!(out, "{{\"id\":{ws_id},\"name\":");
     push_workspace_name_json(out, snapshot, window.workspace);
@@ -605,8 +608,8 @@ fn push_window_json(
             window.width,
             window.height,
             window.floating,
-            if window.fullscreen { 2 } else { 0 },
-            if window.fullscreen { 2 } else { 0 },
+            window.fullscreen,
+            window.fullscreen,
             window.pinned,
     );
     for (index, tag) in window.tags.iter().enumerate() {
@@ -706,6 +709,59 @@ pub fn cursorpos_plain(snapshot: &Snapshot) -> String {
     format!("{}, {}", snapshot.pointer_x, snapshot.pointer_y)
 }
 
+fn option_bool_json(option: &str, value: bool) -> String {
+    format!("{{\"option\":\"{option}\",\"int\":0,\"bool\":{value}}}")
+}
+
+/// Truthful authority-backed `getoption` JSON for the closed option set.
+/// Values that the authority cannot determine (an unrecognized installed
+/// keymap layout) are refused rather than fabricated.
+pub fn getoption_json(snapshot: &Snapshot, name: &str) -> Result<String, &'static str> {
+    match name {
+        "decoration:rounding" => Ok(format!(
+            "{{\"option\":\"decoration:rounding\",\"int\":{}}}",
+            snapshot.decoration_rounding
+        )),
+        "general:gaps_out" => {
+            let n = snapshot.wm_gaps_out;
+            Ok(format!(
+                "{{\"option\":\"general:gaps_out\",\"int\":{n},\"css\":\"{n} {n} {n} {n}\"}}"
+            ))
+        }
+        "animations:enabled" => Ok(option_bool_json(name, snapshot.animations_enabled)),
+        "input:kb_layout" => {
+            let layout = snapshot.keymap_layout.as_deref().ok_or(ERR_UNSUPPORTED)?;
+            Ok(format!(
+                "{{\"option\":\"input:kb_layout\",\"int\":0,\"str\":\"{layout}\"}}"
+            ))
+        }
+        "input:kb_variant" => {
+            let variant = snapshot
+                .keymap_variant
+                .as_deref()
+                .filter(|_| snapshot.keymap_layout.is_some())
+                .ok_or(ERR_UNSUPPORTED)?;
+            Ok(format!(
+                "{{\"option\":\"input:kb_variant\",\"int\":0,\"str\":\"{variant}\"}}"
+            ))
+        }
+        "general:layout" => {
+            if snapshot.wm_layout.is_empty() {
+                return Err(ERR_UNSUPPORTED);
+            }
+            Ok(format!(
+                "{{\"option\":\"general:layout\",\"int\":0,\"str\":\"{}\"}}",
+                snapshot.wm_layout
+            ))
+        }
+        "misc:disable_autoreload" => Ok(option_bool_json(name, snapshot.misc_disable_autoreload)),
+        "debug:suppress_errors" => Ok(option_bool_json(name, snapshot.debug_suppress_errors)),
+        "decoration:blur:enabled" => Ok(option_bool_json(name, snapshot.decoration_blur)),
+        "decoration:shadow:enabled" => Ok(option_bool_json(name, snapshot.decoration_shadow)),
+        _ => Err(ERR_UNSUPPORTED),
+    }
+}
+
 fn sanitize_event_text(value: &str, for_class: bool) -> String {
     let mut out = String::new();
     for ch in value.chars() {
@@ -734,7 +790,7 @@ fn active_workspace_fullscreen(snapshot: &Snapshot) -> bool {
     snapshot
         .windows
         .iter()
-        .any(|window| window.workspace == workspace && window.fullscreen)
+        .any(|window| window.workspace == workspace && window.fullscreen != 0)
 }
 
 /// Deterministic bounded Hyprland event lines (`event>>data`, no newline).
@@ -886,27 +942,32 @@ pub fn classify_request(bytes: &[u8]) -> Request {
         "j/instances" => Request::Instances,
         "j/cursorpos" => Request::CursorPosJson,
         "cursorpos" => Request::CursorPosPlain,
+        "j/devices" => Request::Devices,
         "reload" => Request::Reload,
         "configerrors" => Request::ConfigErrors,
-        _ => match text.strip_prefix("dispatch ") {
-            Some(expression) => Request::Dispatch(expression.to_string()),
-            None => match text.strip_prefix("getprop ") {
-                Some(rest) => {
-                    let mut parts = rest.split_whitespace();
-                    let (Some(window), Some(prop), None) =
-                        (parts.next(), parts.next(), parts.next())
-                    else {
-                        return Request::Unknown;
-                    };
-                    match GetPropKind::parse(prop) {
-                        Some(prop) if valid_window_ref_token(window) => Request::GetProp {
-                            window: window.to_string(),
-                            prop,
-                        },
-                        _ => Request::Unknown,
+        _ => match text.strip_prefix("j/getoption ") {
+            Some(name) if !name.is_empty() => Request::GetOption(name.to_string()),
+            Some(_) => Request::Unknown,
+            None => match text.strip_prefix("dispatch ") {
+                Some(expression) => Request::Dispatch(expression.to_string()),
+                None => match text.strip_prefix("getprop ") {
+                    Some(rest) => {
+                        let mut parts = rest.split_whitespace();
+                        let (Some(window), Some(prop), None) =
+                            (parts.next(), parts.next(), parts.next())
+                        else {
+                            return Request::Unknown;
+                        };
+                        match GetPropKind::parse(prop) {
+                            Some(prop) if valid_window_ref_token(window) => Request::GetProp {
+                                window: window.to_string(),
+                                prop,
+                            },
+                            _ => Request::Unknown,
+                        }
                     }
-                }
-                None => Request::Unknown,
+                    None => Request::Unknown,
+                },
             },
         },
     }
@@ -1609,7 +1670,7 @@ mod tests {
         app: &'static str,
         title: &'static str,
         floating: bool,
-        fullscreen: bool,
+        fullscreen: u8,
     }
 
     fn state_text(
@@ -1627,6 +1688,12 @@ mod tests {
         out.push_str("output_name=HEADLESS-1\n");
         out.push_str("output_width=320\noutput_height=240\noutput_scale=1\n");
         out.push_str("wm=1\n");
+        out.push_str("wm_layout=dwindle\nwm_gaps_in=0\nwm_gaps_out=0\nwm_border_size=0\n");
+        out.push_str(
+            "decoration_rounding=0\nanimations_enabled=0\ndecoration_blur=0\ndecoration_shadow=0\n",
+        );
+        out.push_str("misc_disable_autoreload=1\ndebug_suppress_errors=0\n");
+        out.push_str("keymap_layout=us\nkeymap_variant=\n");
         out.push_str(&format!("workspace={active}\nworkspace_count=10\n"));
         for ws in 1..=10u32 {
             let count = windows.iter().filter(|w| w.ws == ws).count();
@@ -1665,9 +1732,10 @@ mod tests {
                 window.key,
                 window.id,
                 u8::from(window.floating),
-                u8::from(window.fullscreen)
+                window.fullscreen
             ));
             out.push_str(&format!("window_pin={},0\n", window.key));
+            out.push_str(&format!("window_pid={},77\n", window.key));
         }
         out.push_str(&format!(
             "windows_total={}\nwindows_emitted={}\ntruncated=0\nend\n",
@@ -1699,8 +1767,9 @@ mod tests {
             app_id: app.to_string(),
             title: title.to_string(),
             floating,
-            fullscreen,
+            fullscreen: if fullscreen { 2 } else { 0 },
             pinned: false,
+            pid: 0,
             tags: Vec::new(),
             opacity_active_milli: 1000,
             opacity_inactive_milli: 1000,
@@ -1740,6 +1809,19 @@ mod tests {
             pointer_x: -1,
             pointer_y: -1,
             locked: false,
+            lock_phase: "unlocked".to_string(),
+            wm_layout: "dwindle".to_string(),
+            wm_gaps_in: 0,
+            wm_gaps_out: 0,
+            wm_border_size: 0,
+            decoration_rounding: 0,
+            animations_enabled: false,
+            decoration_blur: false,
+            decoration_shadow: false,
+            misc_disable_autoreload: true,
+            debug_suppress_errors: false,
+            keymap_layout: Some("us".to_string()),
+            keymap_variant: Some(String::new()),
             usable_area: (0, 0, 320, 240),
             layers: Vec::new(),
             windows,
@@ -1770,7 +1852,7 @@ mod tests {
                     app: "pikes.alpha",
                     title: "alpha-title",
                     floating: true,
-                    fullscreen: false,
+                    fullscreen: 0,
                 },
                 StateWin {
                     key: "1:11",
@@ -1781,7 +1863,7 @@ mod tests {
                     app: "pikes.beta",
                     title: "beta,title",
                     floating: false,
-                    fullscreen: true,
+                    fullscreen: 2,
                 },
             ],
         );
@@ -1802,7 +1884,10 @@ mod tests {
         assert!(snapshot.windows[0].floating);
         assert_eq!(snapshot.windows[1].id, 0x1a);
         assert_eq!(snapshot.windows[1].title, "beta,title");
-        assert!(snapshot.windows[1].fullscreen);
+        assert_eq!(snapshot.windows[1].fullscreen, 2);
+        assert_eq!(snapshot.windows[1].pid, 77);
+        assert_eq!(snapshot.wm_gaps_out, 0);
+        assert_eq!(snapshot.keymap_layout.as_deref(), Some("us"));
         assert_eq!(snapshot.workspaces[0].windows, 1);
         assert_eq!(snapshot.workspaces[1].windows, 1);
     }
@@ -1824,7 +1909,7 @@ mod tests {
                 app: "foot",
                 title: "foot",
                 floating: false,
-                fullscreen: false,
+                fullscreen: 0,
             }],
         );
         let tagged = base.replace(
@@ -1873,7 +1958,7 @@ mod tests {
                 app: "a",
                 title: "b",
                 floating: false,
-                fullscreen: false,
+                fullscreen: 0,
             }],
         );
         assert!(parse_state_response("err x").is_err());
@@ -1894,6 +1979,18 @@ mod tests {
         assert!(
             parse_state_response(&base.replace("window_meta=1:10,1,", "window_meta=1:10,0,"))
                 .is_err()
+        );
+        // Fullscreen mode is strictly 0/1/2; lock/keymap consistency holds.
+        assert!(parse_state_response(
+            &base.replace("window_meta=1:10,1,0,0", "window_meta=1:10,1,0,3")
+        )
+        .is_err());
+        assert!(
+            parse_state_response(&base.replace("lock_phase=unlocked", "lock_phase=locked"))
+                .is_err()
+        );
+        assert!(
+            parse_state_response(&base.replace("keymap_variant=", "keymap_variant=-")).is_err()
         );
         // Pointer coordinates are required, signed, bounded and digits-only.
         assert!(parse_state_response(&base.replace("pointer_x=-1\n", "")).is_err());
@@ -1926,14 +2023,20 @@ mod tests {
         assert!(monitors.contains("\"physicalWidth\":85,\"physicalHeight\":64"));
         assert!(monitors.contains("\"refreshRate\":60.0,\"scale\":1.0"));
         assert!(monitors.contains("\"focused\":true,\"disabled\":false"));
+        assert!(monitors.contains("\"locked\":false,\"lockPhase\":\"unlocked\""));
         assert!(monitors.contains("\"activeWorkspace\":{\"id\":1,\"name\":\"1\"}"));
         assert!(monitors.contains("\"specialWorkspace\":{\"id\":0,\"name\":\"\"}"));
         assert!(monitors.contains("\"reserved\":[0,0,0,0]"));
         assert!(monitors.contains("\"availableModes\":[\"320x240@60.00Hz\"]"));
         assert!(!monitors.contains("\"address\""));
         snapshot.usable_area = (0, 24, 320, 216);
+        snapshot.locked = true;
+        snapshot.lock_phase = "locked".to_string();
         let monitors = monitors_json(&snapshot);
         assert!(monitors.contains("\"reserved\":[0,24,0,0]"));
+        assert!(monitors.contains("\"locked\":true,\"lockPhase\":\"locked\""));
+        snapshot.locked = false;
+        snapshot.lock_phase = "unlocked".to_string();
 
         let workspaces = workspaces_json(&snapshot);
         assert_eq!(
@@ -1943,7 +2046,11 @@ mod tests {
         assert!(!workspaces.contains("address"));
 
         snapshot.workspace = 1;
+        snapshot.windows[0].pid = 4321;
+        snapshot.windows[2].fullscreen = 1;
         let clients = clients_json(&snapshot);
+        assert!(clients.contains("\"pid\":4321"));
+        assert!(clients.contains("\"fullscreen\":1,\"fullscreenClient\":1"));
         assert!(clients.starts_with("[{\"address\":\"0x1\""));
         assert!(clients.contains("\"title\":\"alpha-title\""));
         assert!(clients.contains("\"class\":\"pikes.alpha\",\"initialClass\":\"pikes.alpha\""));
@@ -1964,6 +2071,7 @@ mod tests {
         let pos2 = clients.find("\"address\":\"0x2\"").unwrap();
         let pos3 = clients.find("\"address\":\"0x3\"").unwrap();
         assert!(pos1 < pos2 && pos2 < pos3);
+        snapshot.windows[2].fullscreen = 0;
 
         // activewindow is the exact focused client object, or `{}`.
         let active = active_window_json(&snapshot);
@@ -1987,6 +2095,58 @@ mod tests {
         snapshot.pointer_y = 84;
         assert_eq!(cursorpos_json(&snapshot), "{\"x\":-12,\"y\":84}");
         assert_eq!(cursorpos_plain(&snapshot), "-12, 84");
+    }
+
+    #[test]
+    fn getoption_json_reports_authority_values_and_refuses_unknown_keymap() {
+        let mut snapshot = snap("s1", 1, None, Vec::new());
+        snapshot.wm_layout = "dwindle".to_string();
+        snapshot.wm_gaps_out = 12;
+        snapshot.keymap_layout = Some("de".to_string());
+        snapshot.keymap_variant = Some("nodeadkeys".to_string());
+        snapshot.misc_disable_autoreload = true;
+        assert_eq!(
+            getoption_json(&snapshot, "general:gaps_out"),
+            Ok("{\"option\":\"general:gaps_out\",\"int\":12,\"css\":\"12 12 12 12\"}".to_string())
+        );
+        assert_eq!(
+            getoption_json(&snapshot, "input:kb_layout"),
+            Ok("{\"option\":\"input:kb_layout\",\"int\":0,\"str\":\"de\"}".to_string())
+        );
+        assert_eq!(
+            getoption_json(&snapshot, "input:kb_variant"),
+            Ok("{\"option\":\"input:kb_variant\",\"int\":0,\"str\":\"nodeadkeys\"}".to_string())
+        );
+        assert_eq!(
+            getoption_json(&snapshot, "general:layout"),
+            Ok("{\"option\":\"general:layout\",\"int\":0,\"str\":\"dwindle\"}".to_string())
+        );
+        assert_eq!(
+            getoption_json(&snapshot, "animations:enabled"),
+            Ok("{\"option\":\"animations:enabled\",\"int\":0,\"bool\":false}".to_string())
+        );
+        assert_eq!(
+            getoption_json(&snapshot, "misc:disable_autoreload"),
+            Ok("{\"option\":\"misc:disable_autoreload\",\"int\":0,\"bool\":true}".to_string())
+        );
+        assert_eq!(
+            getoption_json(&snapshot, "decoration:rounding"),
+            Ok("{\"option\":\"decoration:rounding\",\"int\":0}".to_string())
+        );
+        snapshot.keymap_layout = None;
+        snapshot.keymap_variant = None;
+        assert_eq!(
+            getoption_json(&snapshot, "input:kb_layout"),
+            Err(ERR_UNSUPPORTED)
+        );
+        assert_eq!(
+            getoption_json(&snapshot, "input:kb_variant"),
+            Err(ERR_UNSUPPORTED)
+        );
+        assert_eq!(
+            getoption_json(&snapshot, "input:kb_options"),
+            Err(ERR_UNSUPPORTED)
+        );
     }
 
     #[test]
@@ -2026,7 +2186,7 @@ mod tests {
         );
 
         let mut full = alpha.clone();
-        full.fullscreen = true;
+        full.fullscreen = 2;
         let full_snap = snap("s1", 1, Some("1:10"), vec![full]);
         assert_eq!(
             diff_events(&opened, &full_snap),
@@ -2639,7 +2799,7 @@ mod tests {
                 app: "pikes.alpha",
                 title: "alpha-title",
                 floating: false,
-                fullscreen: false,
+                fullscreen: 0,
             }],
         );
         let active =
@@ -2832,6 +2992,12 @@ mod tests {
         assert_eq!(classify_request(b"j/instances"), Request::Instances);
         assert_eq!(classify_request(b"j/cursorpos"), Request::CursorPosJson);
         assert_eq!(classify_request(b"cursorpos"), Request::CursorPosPlain);
+        assert_eq!(classify_request(b"j/devices"), Request::Devices);
+        assert_eq!(
+            classify_request(b"j/getoption general:gaps_out"),
+            Request::GetOption("general:gaps_out".to_string())
+        );
+        assert_eq!(classify_request(b"j/getoption "), Request::Unknown);
         assert_eq!(classify_request(b"reload"), Request::Reload);
         assert_eq!(classify_request(b"configerrors"), Request::ConfigErrors);
         assert_eq!(classify_request(b"reload extra"), Request::Unknown);
@@ -2894,7 +3060,7 @@ mod tests {
                 app: "pikes.alpha",
                 title: "alpha",
                 floating: true,
-                fullscreen: false,
+                fullscreen: 0,
             }],
         );
         let unpinned = parse_ok(&base);
@@ -2935,7 +3101,7 @@ mod tests {
                 app: "foot",
                 title: "foot",
                 floating: false,
-                fullscreen: false,
+                fullscreen: 0,
             }],
         );
         let default = parse_ok(&base);

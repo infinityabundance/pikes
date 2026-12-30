@@ -12761,3 +12761,100 @@ accelerated paths.
   observed Chromium 159 host converter limitation and is not claimed. No new
   crate/dependency/protocol bump/budget revision; `test-1798590055` 670/0/52,
   `budget-1798590143` PASS, `footprint-1798590205` `budget_verdict=yes`.
+
+## 106. Truthful external hyprctl lock, pid, config, devices and fullscreen state (D205)
+
+- **Supersedes D144 `pid:0`, D194 bool-derived fullscreen 0/2, D202 static
+  getoption/devices and any cached lock-sensitive monitor answer.** Authority
+  `omarchy-state` remains v1/additive within 16 KiB and adds
+  `keymap_layout`/`keymap_variant` (bounded tokens from the installed XKB
+  keymap marker, `-`/`-` unknown), effective `wm_layout`/`wm_gaps_in`/
+  `wm_gaps_out`/`wm_border_size`, closed policy facts
+  (`decoration_rounding=0`, `animations_enabled=0`, `decoration_blur=0`,
+  `decoration_shadow=0`, `misc_disable_autoreload=1`,
+  `debug_suppress_errors=0`), live `lock_phase`, per-surface
+  `layer_pid=<conn:surf>,<pid>`/`window_pid=<conn:surf>,<pid>`, and
+  `window_meta` fullscreen mode `0|1|2` (None/Maximized/Fullscreen).
+  Connection pids are captured at Wayland accept from `SO_PEERCRED` (non-zero
+  bounded decimal; mock/synthetic/unverifiable peers stay honest 0); no
+  process name, command line or secrets are stored/emitted. Diagnose schema
+  and field count are unchanged (`field_count=76`); no new protocol version,
+  crate, dependency or Lua file.
+- **Monitors and lock freshness.** `j/monitors` performs one bounded live
+  `omarchy-state` read per request (never the adapter cached poll snapshot)
+  and emits additive `"locked":<bool>,"lockPhase":"<phase>"` after
+  `mirrorOf` before `activeWorkspace`. Authority unreachable/invalid state
+  returns bounded `err monitors unavailable` (shim nonzero, no stdout), never
+  cached lock values. `j/getoption <closed option>` and `j/devices` are also
+  live reads: through the adapter when a Hyprland signature/`--instance` is
+  set, otherwise through the bounded private `ctl.sock` `omarchy-state` read
+  at `XDG_RUNTIME_DIR` (no `/tmp`/host fallback); unreachable authority or
+  unknown values fail closed nonzero (`err option unavailable`/`err devices
+  unavailable`/`getoption rejected`/`devices rejected`). Other queries
+  (`clients`/`layers`/`workspaces`) remain documentedly cached poll snapshots
+  and carry no lock claim.
+- **Closed getoption/devices truth.** `getoption` answers only the existing
+  closed names and preserves script shapes: `decoration:rounding` int,
+  `general:gaps_out` int + `css:"n n n n"`, `animations:enabled` bool,
+  `general:layout` string (requires non-empty effective layout),
+  `input:kb_layout` string (requires recognized installed layout),
+  `input:kb_variant` string (requires recognized layout+variant),
+  `misc:disable_autoreload` bool true, `debug:suppress_errors` bool false,
+  `decoration:blur:enabled` and `decoration:shadow:enabled` bool false;
+  dotted `misc.`/`debug.` aliases canonicalize to the same names. Unknown
+  option, unknown keymap layout or unresolved variant returns `unsupported`
+  (nonzero through the shim), never a fabricated value. `devices -j` keeps
+  the closed single-seat shape and explicit `pikesSynthetic:true` /
+  `pikes-seat0` markers, filling `layout`/`variant`/`active_layout_name`/
+  `active_keymap` from authority keymap metadata with bounded
+  English/German/French/UK labels plus verbatim variant suffix; unknown
+  keymaps emit empty strings (never `English (US)`). Authored config changes
+  (`general.gaps_out=10`) are reflected by state/getoption/`devices` and by
+  the real unmodified shell Style batch refresh (notification panel 399 px,
+  x=-79; zero gaps 394/-74).
+- **Pid and fullscreen JSON.** `clients -j`, `activewindow -j` and `layers -j`
+  emit verified connection pids (`0` only when honestly unavailable); real
+  GTK3/Qt6/foot/Quickshell processes assert equality. Both `fullscreen` and
+  `fullscreenClient` in `clients`/`activewindow` carry the exact authority
+  mode 0=None, 1=Maximized, 2=Fullscreen; `window_meta`/Lua shim/state payloads
+  carry the same numeric mode (no bool flattening).
+- **Tests/evidence.** Unit/default tests cover state parse/format/new fields,
+  keymap layout marker/default/unknown/de(nodeadkeys)/fr, lock mismatch,
+  fullscreen 0/1/2, getoption closed truth/refusal, devices default/de/
+  unknown, and live monitor unavailable behavior; default
+  `tests/hypr_ipc_adapter.rs` 12/12 including
+  `hyprctl_reports_authority_pids_config_keymap_devices_and_fullscreen_modes`
+  (real WmFixture/input-source compiled keymaps, real pids/fullscreen/gaps,
+  cached-after-quit bounded errors), `tests/input_source.rs` 13/13,
+  `tests/omarchy_court.rs` 9/0 (real shell layer pid, monitor lock/unlock,
+  live gaps panel geometry), `tests/usability_court.rs` PASS ×3 (real
+  GTK3/Qt6/foot pids, de/fr devices/getoption, maximize/fullscreen 1/2/0),
+  `tests/working_day_court.rs` PASS ×2 (28/12/6/0 across 46), `lock-court`
+  4/0, `wm-court` 2/0, `capture-court` 1/0, `lua-adapter-court` 3/0,
+  full `test-1798592628` **672 passed / 0 failed / 52 ignored**,
+  `budget-1798592486` PASS and `footprint-1798592522` `budget_verdict=yes`.
+  Sequential 16 GiB lab `doctor-1798591200` PASS (`memory.max=17179869184`),
+  all artifacts `oom_kill=0`. Deliberate measured budget revisions with ~2%
+  headroom: adapter Rust SLOC 8,890->9,190 (9,003), deployment SLOC
+  62,000->63,400 (62,150), adapter unstripped bytes 4,610,000->4,750,000 B
+  (4,655,344), Hyprland unstripped 2,330,000->2,575,000 B (2,523,896),
+  Hyprland stripped 600,000->647,000 B (633,520), deployment stripped
+  6,010,000->6,140,000 B (6,017,664). Lock court passed 4/0 with no lock
+  failure reproduced; an unrelated cumulative-accepted race in omarchy court
+  was corrected to non-regression with unchanged active connection ids.
+- **Non-claims.** No actual physical device enumeration/backcompatible
+  multi-layout UI switching, IME, per-device hotplug or `switchxkblayout`;
+  `pikesSynthetic:true`/`pikes-seat0` remain explicit stub markers; keymap
+  parser recognizes bounded compiled XKB markers only (custom keymaps
+  honestly unknown); device `active_keymap` labels are bounded English/
+  German/French/UK descriptions, not full xkbcli localized output; no xkb
+  engine or arbitrary eval/Lua in authority; pid 0 remains honest unknown for
+  mock/unverifiable peers; cached `clients`/`layers`/`workspaces` are not lock
+  evidence; no physical GPU/DRM/seat/login, full Omarchy shell or drop-in
+  Hyprland certification. §64/§92/§103/§104/§105/D155/D191/D202/D204.
+- **Reverse if:** monitors ever answers cached lock state after authority
+  loss; clients/activewindow/layers invent pids or lose maximized=1; getoption
+  returns constants for changed config or lies for unknown values; devices
+  fabricates US for de/fr/unknown keymaps; lock court or full/budget/footprint
+  evidence fails; or any field is reported from a stale snapshot as lock
+  truth.

@@ -749,6 +749,7 @@ struct RegistryInner {
     next_connection: u64,
     pending_disconnect: Vec<ConnectionId>,
     disconnected_total: u64,
+    pids: BTreeMap<ConnectionId, u32>,
 }
 
 impl ClientRegistry {
@@ -756,15 +757,25 @@ impl ClientRegistry {
         Self::default()
     }
 
-    fn register(&self) -> ConnectionId {
+    fn register(&self, pid: u32) -> ConnectionId {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner.next_connection = inner.next_connection.saturating_add(1);
-        ConnectionId(inner.next_connection)
+        let connection = ConnectionId(inner.next_connection);
+        if pid != 0 {
+            inner.pids.insert(connection, pid);
+        }
+        connection
+    }
+
+    pub(crate) fn pid_for(&self, connection: ConnectionId) -> u32 {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.pids.get(&connection).copied().unwrap_or(0)
     }
 
     fn disconnect(&self, connection: ConnectionId) {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner.disconnected_total = inner.disconnected_total.saturating_add(1);
+        inner.pids.remove(&connection);
         if inner.pending_disconnect.len() < 1024 {
             inner.pending_disconnect.push(connection);
         }
@@ -3133,8 +3144,14 @@ impl SessionState {
                         self.set_last_error(format!("set client nonblocking: {e}"));
                         continue;
                     }
-                    let connection = self.clients.register();
-                    let data_control_trusted = socket_peercred(&stream).ok().is_some_and(|cred| {
+                    let peer = socket_peercred(&stream).ok();
+                    let pid = peer
+                        .as_ref()
+                        .and_then(|cred| u32::try_from(cred.pid.as_raw_pid()).ok())
+                        .filter(|pid| *pid != 0)
+                        .unwrap_or(0);
+                    let connection = self.clients.register(pid);
+                    let data_control_trusted = peer.as_ref().is_some_and(|cred| {
                         selection::data_control_peer_trusted(
                             &self.config.trusted_data_control,
                             cred.pid.as_raw_pid(),
@@ -6192,11 +6209,15 @@ mod tests {
     #[test]
     fn client_registry_allocates_and_tracks_disconnect() {
         let reg = ClientRegistry::new();
-        let a = reg.register();
-        let b = reg.register();
+        let a = reg.register(0);
+        let b = reg.register(4321);
         assert_ne!(a, b);
+        assert_eq!(reg.pid_for(a), 0);
+        assert_eq!(reg.pid_for(b), 4321);
         reg.disconnect(a);
         assert_eq!(reg.drain_disconnects(), vec![a]);
+        reg.disconnect(b);
+        assert_eq!(reg.pid_for(b), 0);
     }
 
     #[test]

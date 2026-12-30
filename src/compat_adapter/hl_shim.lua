@@ -1582,7 +1582,7 @@ local function set_state(payload)
         at = { x = tonumber(f[7]) or 0, y = tonumber(f[8]) or 0 },
         size = { x = tonumber(f[9]) or 0, y = tonumber(f[10]) or 0 },
         floating = f[11] == "1",
-        fullscreen = f[12] == "1" and 2 or 0,
+        fullscreen = tonumber(f[12]) or 0,
         pinned = f[13] == "1",
         tags = tags,
         pid = 0,

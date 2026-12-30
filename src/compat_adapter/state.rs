@@ -47,8 +47,11 @@ pub struct WindowEntry {
     pub app_id: String,
     pub title: String,
     pub floating: bool,
-    pub fullscreen: bool,
+    /// Hyprland fullscreen mode: 0 none, 1 maximized, 2 fullscreen.
+    pub fullscreen: u8,
     pub pinned: bool,
+    /// Verified peer process id for the owning connection (0 unknown).
+    pub pid: u32,
     pub tags: Vec<String>,
     /// Effective `(active, inactive)` opacity in thousandths (`0..=1000`).
     pub opacity_active_milli: u16,
@@ -85,6 +88,8 @@ pub struct LayerEntry {
     pub mapped: bool,
     pub onscreen: bool,
     pub order: u64,
+    /// Verified peer process id for the owning connection (0 unknown).
+    pub pid: u32,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -106,6 +111,19 @@ pub struct Snapshot {
     pub pointer_x: i32,
     pub pointer_y: i32,
     pub locked: bool,
+    pub lock_phase: String,
+    pub wm_layout: String,
+    pub wm_gaps_in: u32,
+    pub wm_gaps_out: u32,
+    pub wm_border_size: u32,
+    pub decoration_rounding: u32,
+    pub animations_enabled: bool,
+    pub decoration_blur: bool,
+    pub decoration_shadow: bool,
+    pub misc_disable_autoreload: bool,
+    pub debug_suppress_errors: bool,
+    pub keymap_layout: Option<String>,
+    pub keymap_variant: Option<String>,
     pub usable_area: (i32, i32, u32, u32),
     pub layers: Vec<LayerEntry>,
     pub windows: Vec<WindowEntry>,
@@ -399,6 +417,18 @@ pub fn validate_token(value: &str, max: usize, what: &str) -> Result<String, Str
     Ok(value.to_string())
 }
 
+fn validate_layout_value(value: &str, allow_empty: bool, what: &str) -> Result<String, String> {
+    if (!allow_empty && value.is_empty())
+        || value.len() > 32
+        || !value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+    {
+        return Err(format!("invalid {what}"));
+    }
+    Ok(value.to_string())
+}
+
 pub fn hex_val(byte: u8) -> Option<u8> {
     match byte {
         b'0'..=b'9' => Some(byte - b'0'),
@@ -456,6 +486,19 @@ pub fn parse_state_response(response: &str) -> Result<Snapshot, String> {
     let mut pointer_x: Option<i32> = None;
     let mut pointer_y: Option<i32> = None;
     let mut locked: Option<bool> = None;
+    let mut lock_phase: Option<String> = None;
+    let mut wm_layout: Option<String> = None;
+    let mut wm_gaps_in: Option<u32> = None;
+    let mut wm_gaps_out: Option<u32> = None;
+    let mut wm_border_size: Option<u32> = None;
+    let mut decoration_rounding: Option<u32> = None;
+    let mut animations_enabled: Option<bool> = None;
+    let mut decoration_blur: Option<bool> = None;
+    let mut decoration_shadow: Option<bool> = None;
+    let mut misc_disable_autoreload: Option<bool> = None;
+    let mut debug_suppress_errors: Option<bool> = None;
+    let mut keymap_layout: Option<Option<String>> = None;
+    let mut keymap_variant: Option<Option<String>> = None;
     let mut usable_area: Option<(i32, i32, u32, u32)> = None;
     let mut layers: Vec<LayerEntry> = Vec::new();
     let mut windows: Vec<WindowEntry> = Vec::new();
@@ -613,6 +656,56 @@ pub fn parse_state_response(response: &str) -> Result<Snapshot, String> {
             "pointer_x" => pointer_x = Some(parse_i32_signed(value, MAX_POINTER, "pointer x")?),
             "pointer_y" => pointer_y = Some(parse_i32_signed(value, MAX_POINTER, "pointer y")?),
             "locked" => locked = Some(parse_bool01(value, "locked")?),
+            "lock_phase" => {
+                if !matches!(value, "unlocked" | "engaging" | "locked" | "lost") {
+                    return Err("invalid lock_phase".to_string());
+                }
+                lock_phase = Some(value.to_string());
+            }
+            "wm_layout" => {
+                wm_layout = Some(validate_token(value, 32, "wm_layout")?);
+            }
+            "wm_gaps_in" => {
+                wm_gaps_in = Some(parse_u32_digits(value, 100, "wm gaps_in")?);
+            }
+            "wm_gaps_out" => {
+                wm_gaps_out = Some(parse_u32_digits(value, 100, "wm gaps_out")?);
+            }
+            "wm_border_size" => {
+                wm_border_size = Some(parse_u32_digits(value, 20, "wm border_size")?);
+            }
+            "decoration_rounding" => {
+                decoration_rounding = Some(parse_u32_digits(value, 100, "decoration rounding")?);
+            }
+            "animations_enabled" => {
+                animations_enabled = Some(parse_bool01(value, "animations_enabled")?);
+            }
+            "decoration_blur" => {
+                decoration_blur = Some(parse_bool01(value, "decoration_blur")?);
+            }
+            "decoration_shadow" => {
+                decoration_shadow = Some(parse_bool01(value, "decoration_shadow")?);
+            }
+            "misc_disable_autoreload" => {
+                misc_disable_autoreload = Some(parse_bool01(value, "misc_disable_autoreload")?);
+            }
+            "debug_suppress_errors" => {
+                debug_suppress_errors = Some(parse_bool01(value, "debug_suppress_errors")?);
+            }
+            "keymap_layout" => {
+                keymap_layout = Some(if value == "-" {
+                    None
+                } else {
+                    Some(validate_layout_value(value, false, "keymap_layout")?)
+                });
+            }
+            "keymap_variant" => {
+                keymap_variant = Some(if value == "-" {
+                    None
+                } else {
+                    Some(validate_layout_value(value, true, "keymap_variant")?)
+                });
+            }
             "usable_area" => {
                 let fields: Vec<&str> = value.split(',').collect();
                 if fields.len() != 4 {
@@ -659,7 +752,21 @@ pub fn parse_state_response(response: &str) -> Result<Snapshot, String> {
                     mapped,
                     onscreen,
                     order,
+                    pid: 0,
                 });
+            }
+            "layer_pid" => {
+                let fields: Vec<&str> = value.split(',').collect();
+                if fields.len() != 2 {
+                    return Err("malformed layer_pid".to_string());
+                }
+                let key = validate_key(fields[0])?;
+                let pid = parse_u32_digits(fields[1], u32::MAX, "layer pid")?;
+                let layer = layers
+                    .iter_mut()
+                    .find(|layer| layer.key == key)
+                    .ok_or_else(|| "layer_pid unknown layer".to_string())?;
+                layer.pid = pid;
             }
             "window" => {
                 if windows.len() >= MAX_WINDOWS {
@@ -695,8 +802,9 @@ pub fn parse_state_response(response: &str) -> Result<Snapshot, String> {
                     app_id,
                     title,
                     floating: false,
-                    fullscreen: false,
+                    fullscreen: 0,
                     pinned: false,
+                    pid: 0,
                     tags: Vec::new(),
                     opacity_active_milli: 1000,
                     opacity_inactive_milli: 1000,
@@ -733,7 +841,7 @@ pub fn parse_state_response(response: &str) -> Result<Snapshot, String> {
                 let window = &mut windows[index];
                 window.id = id;
                 window.floating = parse_bool01(fields[2], "window floating")?;
-                window.fullscreen = parse_bool01(fields[3], "window fullscreen")?;
+                window.fullscreen = parse_u32_digits(fields[3], 2, "window fullscreen mode")? as u8;
                 post_meta = Some(index);
             }
             "window_tags" => {
@@ -789,6 +897,19 @@ pub fn parse_state_response(response: &str) -> Result<Snapshot, String> {
                 window.opacity_active_milli = active;
                 window.opacity_inactive_milli = inactive;
                 window.opaque = opaque;
+            }
+            "window_pid" => {
+                let fields: Vec<&str> = value.split(',').collect();
+                if fields.len() != 2 {
+                    return Err("malformed window_pid".to_string());
+                }
+                let key = validate_key(fields[0])?;
+                let pid = parse_u32_digits(fields[1], u32::MAX, "window pid")?;
+                let window = windows
+                    .iter_mut()
+                    .find(|window| window.key == key)
+                    .ok_or_else(|| "window_pid unknown window".to_string())?;
+                window.pid = pid;
             }
             "windows_total" => {
                 windows_total = Some(parse_u32_digits(
@@ -868,6 +989,16 @@ pub fn parse_state_response(response: &str) -> Result<Snapshot, String> {
     }
     let windows_total = windows_total.ok_or_else(|| "missing windows_total".to_string())?;
     let truncated = truncated.ok_or_else(|| "missing truncated".to_string())?;
+    let locked = locked.ok_or_else(|| "missing locked".to_string())?;
+    let lock_phase = lock_phase.ok_or_else(|| "missing lock_phase".to_string())?;
+    if locked != (lock_phase != "unlocked") {
+        return Err("locked flag disagrees with lock_phase".to_string());
+    }
+    let keymap_layout = keymap_layout.ok_or_else(|| "missing keymap_layout".to_string())?;
+    let keymap_variant = keymap_variant.ok_or_else(|| "missing keymap_variant".to_string())?;
+    if keymap_layout.is_none() != keymap_variant.is_none() {
+        return Err("keymap layout/variant unknown mismatch".to_string());
+    }
     Ok(Snapshot {
         session_id: session_id.ok_or_else(|| "missing session_id".to_string())?,
         pid: pid.ok_or_else(|| "missing pid".to_string())?,
@@ -885,7 +1016,25 @@ pub fn parse_state_response(response: &str) -> Result<Snapshot, String> {
         focus: focus.ok_or_else(|| "missing focus_key".to_string())?,
         pointer_x: pointer_x.ok_or_else(|| "missing pointer_x".to_string())?,
         pointer_y: pointer_y.ok_or_else(|| "missing pointer_y".to_string())?,
-        locked: locked.ok_or_else(|| "missing locked".to_string())?,
+        locked,
+        lock_phase,
+        wm_layout: wm_layout.ok_or_else(|| "missing wm_layout".to_string())?,
+        wm_gaps_in: wm_gaps_in.ok_or_else(|| "missing wm_gaps_in".to_string())?,
+        wm_gaps_out: wm_gaps_out.ok_or_else(|| "missing wm_gaps_out".to_string())?,
+        wm_border_size: wm_border_size.ok_or_else(|| "missing wm_border_size".to_string())?,
+        decoration_rounding: decoration_rounding
+            .ok_or_else(|| "missing decoration_rounding".to_string())?,
+        animations_enabled: animations_enabled
+            .ok_or_else(|| "missing animations_enabled".to_string())?,
+        decoration_blur: decoration_blur.ok_or_else(|| "missing decoration_blur".to_string())?,
+        decoration_shadow: decoration_shadow
+            .ok_or_else(|| "missing decoration_shadow".to_string())?,
+        misc_disable_autoreload: misc_disable_autoreload
+            .ok_or_else(|| "missing misc_disable_autoreload".to_string())?,
+        debug_suppress_errors: debug_suppress_errors
+            .ok_or_else(|| "missing debug_suppress_errors".to_string())?,
+        keymap_layout,
+        keymap_variant,
         usable_area: usable_area.ok_or_else(|| "missing usable_area".to_string())?,
         layers,
         windows,

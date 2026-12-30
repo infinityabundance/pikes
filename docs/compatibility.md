@@ -1236,3 +1236,49 @@ Chromium non-BMP emoji explicit SKIP (Chromium 159 host key-event converter
 new crate/dependency/package, no protocol v7 or diagnose-schema change
 (`field_count=76`), and no budget ceiling revision. See `docs/decisions.md`
 D204, `docs/evidence.md` D204 and `docs/contracts.md` §105.
+
+### D205 — truthful lock, pid, config, devices and fullscreen state
+
+Review found the bounded external `hyprctl` adapter still reported stale or
+unverified values: lock-sensitive `monitors -j` could come from the adapter
+cache and omitted lock state; `clients`/`activewindow` hardcoded `pid:0`;
+`getoption`/`devices` returned fixed zero/US constants; fullscreen flattened
+maximized (1) into 0/2. D205 keeps the closed subset but makes state
+truthful without adding a crate/dependency, Lua file, protocol bump or
+diagnose schema change (`field_count=76`). Authority `omarchy-state` adds
+live lock phase, effective WM config, installed keymap layout/variant,
+accept-time `SO_PEERCRED` connection pids (`layer_pid`/`window_pid`) and exact
+`window_meta` fullscreen 0/1/2. `monitors -j` performs a bounded live
+`omarchy-state` read per request, emits `locked`/`lockPhase`, and returns
+`err monitors unavailable` when authority is unreachable (never cached lock
+values). Real GTK3/Qt6/foot clients and the unmodified Quickshell shell assert
+actual pids in `clients -j`/`activewindow -j`/`layers -j` and state
+(`pid:0` only for mock/unverifiable peers). `getoption` reads live authority
+values (effective `general:gaps_out` int+css, layout, keymap layout/variant,
+truthful booleans/rounding; unknown option/layout/variant refused); `devices
+-j` reports the installed keymap layout/variant/active_keymap (default
+`us`=`English (US)`, real input-source compiled `de(nodeadkeys)`/`fr` reported
+truthfully, unknown keymap honest empty, never fabricated US). Both
+`fullscreen` and `fullscreenClient` preserve 0=None/1=Maximized/2=Fullscreen
+through JSON, state and Lua. The real shell Style batch refresh now applies
+live authority gaps (pinned Omarchy config `gaps_out=10` -> notification panel
+399 px/x=-79; default 0 -> 394/-74). Fresh validation in the 16 GiB lab
+(`doctor-1798591200` PASS `memory.max=17179869184`, all `oom_kill=0`):
+`hypr_ipc_adapter` 12/12, `usability-court-1798591244`/`-1798591262`/
+`-1798591271` PASS, `working-day-court-1798591712`/`-1798592325` PASS
+28/12/6/0 across 46, `lua-adapter-court-1798592196` 3/0,
+`omarchy-court-1798592113` 9/0, `lock-court-1798592213` 4/0,
+`wm-court-1798592217` 2/0, `capture-court-1798592221` 1/0,
+`test-1798592628` 672/0/52, `budget-1798592486` PASS and
+`footprint-1798592522` `budget_verdict=yes` with documented deliberate
+measured ~2% ceiling revisions (adapter Rust 9,003/9,190; deployment
+62,150/63,400 SLOC; adapter/Hyprland/deployment bytes). Lock court passes
+4/0 with no lock failure reproduced; an unrelated cumulative-accepted race
+in `omarchy_court` was corrected to non-regression with unchanged active
+connection ids. Non-claims: no physical device enumeration/layout switching
+(`pikesSynthetic:true` stub markers remain), keymap recognition limited to
+compiled `pc_<layout>(<variant>)_inet` markers and default Pikes keymap,
+device labels are bounded app-level descriptions, cached `clients`/`layers`/
+`workspaces` are not lock evidence, no full shell or drop-in certification.
+See `docs/decisions.md` D205, `docs/evidence.md` D205 and
+`docs/contracts.md` §106.

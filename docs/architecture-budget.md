@@ -3740,3 +3740,57 @@ D56/D58/D59/D61/D62/D63/D64/D65/D66/D67/D68/D73/D82/D83/D84/D85/D86/D87/D88/D89/
   `budget-1798590143` PASS; `footprint-1798590205`
   `budget_verdict=yes`. See `docs/decisions.md` D204, `docs/evidence.md`
   D204 and `docs/contracts.md` §105.
+
+## D205 measured addition — truthful lock, pid, config, devices and fullscreen state
+
+- **Measured delta (D204 baseline -> D205; `budget-1798592486` PASS,
+  `footprint-1798592522` `budget_verdict=yes`, `doctor-1798591200` PASS
+  `memory.max=17179869184`, `fmt-fix-1798592581`/`fmt-1798592584`/
+  `clippy-1798592587` PASS, `test-1798592628` 672/0/52, all oom_kill=0):**
+  authority production **46,600 -> 46,681 / 47,050 SLOC** (+81; 49 files;
+  keymap layout marker inference, accept-peer pid registry, additive status
+  fields); `src/session/mod.rs` raw **6,806 -> 6,827 / 6,920** (+21);
+  `core/control.rs` 3,283/3,400, `control_presentation.rs` 493/500,
+  `control_plane.rs` 1,918/2,050, `control_cli.rs` 1,117/1,300; renderer
+  2,032/2,075 and nested 1,268/1,300 unchanged; adapter Rust **8,710 ->
+  9,003 / 9,190** (+293; `hypr_ipc.rs` 1,454, `pikes-compat-hypr.rs` 1,122,
+  `state.rs` 1,004, `hyprctl.rs` 529, `pikes-compat-lua.rs` 2,053); Lua shim
+  1,797/1,835 unchanged; client presentation 3,166/3,300 unchanged;
+  deployment **61,776 -> 62,150 / 63,400 SLOC** (+374). Authority unstripped
+  **37,450,664 -> 37,557,224 / 38,100,000 B** (+106,560 B) and stripped
+  **4,406,384 -> 4,399,432 / 4,470,000 B** (-6,952 B); deployment stripped
+  **5,953,960 -> 6,017,664 / 6,140,000 B** (+63,704 B); Lua adapter
+  **4,515,168 -> 4,655,344 / 4,750,000 B** unstripped and 954,888 ->
+  984,712/1,048,576 B stripped; Hyprland adapter **2,308,088 -> 2,523,896 /
+  2,575,000 B** unstripped and **592,688 -> 633,520 / 647,000 B** stripped.
+  Deps 64 normal/70 all/125 lock; ready RSS 5,024/6,144 KiB (budget) and
+  baseline 5,024/6,144 KiB (footprint); idle CPU 0 ns / 0 ctx;
+  `memory.swap.max=0`; `prod_diagnose_bytes=1815`, field_count=76.
+- **Deliberate measured ceiling revisions (~2% headroom each).**
+  `ADAPTER_RUST_SLOC_BUDGET` 8,890 -> 9,190 (measured 9,003; 187 headroom);
+  `DEPLOYMENT_SLOC_BUDGET` 62,000 -> 63,400 (62,150; 1,250 headroom);
+  `ADAPTER_BINARY_UNSTRIPPED_BYTES_BUDGET` 4,610,000 -> 4,750,000 B
+  (4,655,344; 94,656 B); `HYPR_ADAPTER_BINARY_UNSTRIPPED_BYTES_BUDGET`
+  2,330,000 -> 2,575,000 B (2,523,896; 51,104 B);
+  `HYPR_ADAPTER_BINARY_STRIPPED_BYTES_BUDGET` 600,000 -> 647,000 B
+  (633,520; 13,480 B); `DEPLOYMENT_STRIPPED_BYTES_BUDGET` 6,010,000 ->
+  6,140,000 B (6,017,664; 122,336 B). Authority/deployment SLOC/binary
+  ceilings, Lua adapter ceilings, renderer/nested/client and RSS/deps ceilings
+  are unchanged/passing. No code was moved out of a measured boundary or
+  excluded, no Lua file was split/added, no crate/dependency was added and no
+  diagnose schema change was made.
+- **Rationale and bounds.** Truthful lock/pid/config/devices/fullscreen
+  reporting requires authority-owned additive state (accept peer pid, live
+  lock phase, effective WM config keymap metadata) and closed adapter
+  parsing/live authority queries with bounded refusal when unreachable. Lock
+  state is never taken from a stale adapter snapshot; unknown keymaps/options
+  are refused honestly; fullscreen preserves maximized=1 vs fullscreen=2.
+- **Fresh validation:** `doctor-1798591200` PASS; `fmt-fix-1798592581`/
+  `fmt-1798592584`/`clippy-1798592587` PASS; `usability-court-1798591244`/
+  `-1798591262`/`-1798591271` PASS; `working-day-court-1798591712`/
+  `-1798592325` PASS 28/12/6/0 across 46; `lua-adapter-court-1798592196`
+  PASS 3/0; `omarchy-court-1798592113` PASS 9/0; `lock-court-1798592213`
+  PASS 4/0; `wm-court-1798592217` PASS 2/0; `capture-court-1798592221`
+  PASS 1/0; `test-1798592628` 672/0/52; `budget-1798592486` PASS;
+  `footprint-1798592522` `budget_verdict=yes`. See `docs/decisions.md` D205,
+  `docs/evidence.md` D205 and `docs/contracts.md` §106.

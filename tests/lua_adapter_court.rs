@@ -653,7 +653,7 @@ fn state_windows(state: &str) -> BTreeMap<u64, StateWin> {
             let f: Vec<&str> = rest.split(',').collect();
             if f.len() == 4 {
                 if let (Ok(id), Some(floating), Some(fullscreen)) =
-                    (f[1].parse::<u64>(), Some(f[2] == "1"), Some(f[3] == "1"))
+                    (f[1].parse::<u64>(), Some(f[2] == "1"), Some(f[3] != "0"))
                 {
                     metas.push((id, f[0].to_string(), floating, fullscreen));
                 }

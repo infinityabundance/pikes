@@ -133,6 +133,38 @@ pub(super) struct KeymapDescriptor {
     file: File,
     size: u32,
     pub modifiers: ModifierMap,
+    layout: Option<(String, String)>,
+}
+
+fn valid_layout_token(text: &str, allow_empty: bool) -> bool {
+    (allow_empty || !text.is_empty())
+        && text.len() <= 32
+        && text
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+}
+
+/// Extract bounded `(layout, variant)` markers from a compiled XKB keymap's
+/// `xkb_symbols "pc_<layout>(<variant>)_inet(...)"` name. No XKB engine or
+/// layout database is embedded; unparseable names stay unknown.
+fn infer_keymap_layout(text: &str) -> Option<(String, String)> {
+    let prefix = "xkb_symbols \"";
+    let start = text.find(prefix)? + prefix.len();
+    let rest = &text[start..];
+    let name = &rest[..rest.find('"')?];
+    if name == "pikes" {
+        return Some(("us".to_string(), String::new()));
+    }
+    let rest = name.strip_prefix("pc_")?;
+    let (head, _) = rest.split_once("_inet")?;
+    let (layout, variant) = match head.split_once('(') {
+        Some((layout, variant)) => (layout, variant.strip_suffix(')')?),
+        None => (head, ""),
+    };
+    if !valid_layout_token(layout, false) || !valid_layout_token(variant, true) {
+        return None;
+    }
+    Some((layout.to_string(), variant.to_string()))
 }
 
 impl KeymapDescriptor {
@@ -172,6 +204,7 @@ impl KeymapDescriptor {
             file,
             size,
             modifiers,
+            layout: infer_keymap_layout(body),
         })
     }
 
@@ -233,6 +266,18 @@ impl KeymapState {
             return None;
         }
         self.active.as_ref()
+    }
+
+    /// Effective human keymap layout/variant metadata, or `None` when the
+    /// installed keymap carries no recognizable XKB layout marker.
+    pub(super) fn layout_variant(&self) -> Option<(&str, &str)> {
+        match &self.active {
+            Some(descriptor) => descriptor
+                .layout
+                .as_ref()
+                .map(|(layout, variant)| (layout.as_str(), variant.as_str())),
+            None => Some(("us", "")),
+        }
     }
 
     pub(super) fn canonical_modifiers(&self, raw: u32) -> u32 {
@@ -586,7 +631,7 @@ mod tests {
             .canonical(64),
             0
         );
-        for layout in ["us", "de"] {
+        for layout in ["us", "de", "fr"] {
             let text = compiled_layout(layout);
             let map = ModifierMap::from_keymap(&text).expect("modifier_map declarations");
             assert_eq!(map, expected, "layout {layout} modifier masks");
@@ -596,7 +641,26 @@ mod tests {
                 64,
                 "SUPER layout {layout}"
             );
+            assert_eq!(
+                infer_keymap_layout(&text),
+                Some((layout.to_string(), String::new())),
+                "layout marker {layout}"
+            );
         }
+        assert_eq!(
+            KeymapDescriptor::new(DEFAULT_KEYMAP_TEXT.as_bytes())
+                .expect("default descriptor")
+                .layout,
+            Some(("us".to_string(), String::new()))
+        );
+        assert_eq!(
+            infer_keymap_layout(concat!(
+                "xkb_symbols \"pc_de(nodeadkeys)_inet(ev",
+                "dev)\" {"
+            )),
+            Some(("de".to_string(), "nodeadkeys".to_string()))
+        );
+        assert_eq!(infer_keymap_layout("xkb_symbols \"custom\" {"), None);
     }
 
     #[test]

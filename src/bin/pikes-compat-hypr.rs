@@ -287,9 +287,13 @@ fn request_complete(buf: &[u8]) -> bool {
             | b"j/instances"
             | b"j/cursorpos"
             | b"cursorpos"
+            | b"j/devices"
             | b"reload"
             | b"configerrors"
     ) {
+        return true;
+    }
+    if buf.starts_with(b"j/getoption ") {
         return true;
     }
     if buf.starts_with(b"getprop ") {
@@ -382,7 +386,13 @@ fn handle_request(
 ) -> String {
     match request {
         Request::Status => hypr::status_json(),
-        Request::Monitors => hypr::monitors_json(snapshot),
+        Request::Monitors => match fetch_snapshot(&opts.runtime_dir) {
+            Ok(live) => hypr::monitors_json(&live),
+            Err(_) => {
+                logger.log("event monitors_unavailable");
+                "err monitors unavailable".to_string()
+            }
+        },
         Request::Workspaces => hypr::workspaces_json(snapshot),
         Request::Clients => hypr::clients_json(snapshot),
         Request::ActiveWindow => hypr::active_window_json(snapshot),
@@ -391,6 +401,23 @@ fn handle_request(
         Request::Instances => hypr::instances_json(snapshot, &opts.signature),
         Request::CursorPosJson => hypr::cursorpos_json(snapshot),
         Request::CursorPosPlain => hypr::cursorpos_plain(snapshot),
+        Request::GetOption(name) => match fetch_snapshot(&opts.runtime_dir) {
+            Ok(live) => hypr::getoption_json(&live, &name).unwrap_or_else(|code| code.to_string()),
+            Err(_) => {
+                logger.log("event option_unavailable");
+                "err option unavailable".to_string()
+            }
+        },
+        Request::Devices => match fetch_snapshot(&opts.runtime_dir) {
+            Ok(live) => hyprctl::devices_json(
+                live.keymap_layout.as_deref(),
+                live.keymap_variant.as_deref(),
+            ),
+            Err(_) => {
+                logger.log("event devices_unavailable");
+                "err devices unavailable".to_string()
+            }
+        },
         Request::GetProp { window, prop } => {
             hypr::getprop_response(snapshot, &window, prop).unwrap_or_else(|code| code.to_string())
         }
@@ -852,6 +879,38 @@ fn shim_request_text(path: &Path, request: &str) -> Result<String, &'static str>
     shim_request_bounded(path, request, CTL_TIMEOUT, true)
 }
 
+fn shim_uses_adapter(instance: Option<&str>) -> bool {
+    instance.is_some() || env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some()
+}
+
+fn shim_authority_snapshot() -> Result<Snapshot, String> {
+    let xdg = env::var_os("XDG_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .ok_or_else(|| "missing_xdg_runtime_dir".to_string())?;
+    if xdg.as_os_str().is_empty() || !xdg.is_absolute() {
+        return Err("invalid_xdg_runtime_dir".to_string());
+    }
+    fetch_snapshot(&xdg).map_err(|_| "authority unavailable".to_string())
+}
+
+fn shim_getoption(path: Option<&Path>, option: hyprctl::OptionName) -> Result<String, String> {
+    let Some(path) = path else {
+        let snapshot = shim_authority_snapshot()?;
+        return hypr::getoption_json(&snapshot, option.canonical())
+            .map_err(|code| code.to_string());
+    };
+    let request = format!("j/getoption {}", option.canonical());
+    let response = shim_request(path, &request).map_err(|code| code.to_string())?;
+    if response.starts_with('{') && response.ends_with('}') {
+        Ok(response)
+    } else {
+        Err(format!(
+            "getoption rejected: {}",
+            hyprctl::bounded_text(&response, 160)
+        ))
+    }
+}
+
 fn execute_shim(command: hyprctl::Command, instance: Option<&str>) -> Result<String, String> {
     let resolve =
         |discover: bool| shim_socket_path(instance, discover).map_err(|code| code.to_string());
@@ -863,12 +922,36 @@ fn execute_shim(command: hyprctl::Command, instance: Option<&str>) -> Result<Str
     };
     match command {
         hyprctl::Command::GetOption(option) => {
-            validate_instance()?;
-            Ok(option.json().to_string())
+            let path = if shim_uses_adapter(instance) {
+                Some(resolve(false)?)
+            } else {
+                None
+            };
+            shim_getoption(path.as_deref(), option)
         }
         hyprctl::Command::Batch(options) => {
-            validate_instance()?;
-            Ok(hyprctl::batch_json(&options))
+            let path = if shim_uses_adapter(instance) {
+                Some(resolve(false)?)
+            } else {
+                None
+            };
+            let snapshot = if path.is_none() {
+                Some(shim_authority_snapshot()?)
+            } else {
+                None
+            };
+            let mut chunks = Vec::with_capacity(options.len());
+            for option in options {
+                if let Some(snapshot) = snapshot.as_ref() {
+                    chunks.push(
+                        hypr::getoption_json(snapshot, option.canonical())
+                            .map_err(|code| code.to_string())?,
+                    );
+                } else {
+                    chunks.push(shim_getoption(path.as_deref(), option)?);
+                }
+            }
+            Ok(hyprctl::batch_json(&chunks))
         }
         hyprctl::Command::PluginList => {
             validate_instance()?;
@@ -911,8 +994,24 @@ fn execute_shim(command: hyprctl::Command, instance: Option<&str>) -> Result<Str
             }
         }
         hyprctl::Command::Devices => {
-            validate_instance()?;
-            Ok(hyprctl::devices_json())
+            if shim_uses_adapter(instance) {
+                let path = resolve(false)?;
+                let response = shim_request(&path, "j/devices").map_err(|code| code.to_string())?;
+                if response.starts_with('{') && response.ends_with('}') {
+                    Ok(response)
+                } else {
+                    Err(format!(
+                        "devices rejected: {}",
+                        hyprctl::bounded_text(&response, 160)
+                    ))
+                }
+            } else {
+                let snapshot = shim_authority_snapshot()?;
+                Ok(hyprctl::devices_json(
+                    snapshot.keymap_layout.as_deref(),
+                    snapshot.keymap_variant.as_deref(),
+                ))
+            }
         }
         hyprctl::Command::Query(query) => {
             let path = resolve(matches!(query, hyprctl::Query::Instances))?;

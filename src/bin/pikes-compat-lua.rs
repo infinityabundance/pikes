@@ -477,7 +477,7 @@ fn state_payload(snapshot: &state::Snapshot) -> String {
             window.width,
             window.height,
             u8::from(window.floating),
-            u8::from(window.fullscreen),
+            window.fullscreen,
             u8::from(window.pinned),
             hex_text(&window.tags.join(","), 256),
             u8::from(window.visible)
