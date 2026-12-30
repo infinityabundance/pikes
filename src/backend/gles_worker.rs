@@ -140,6 +140,11 @@ impl GlesCompositor {
         if width == 0 || height == 0 {
             return Err("zero offscreen target dimension".to_string());
         }
+        if !crate::core::output_frame_fits(width, height) {
+            return Err(format!(
+                "offscreen target {width}x{height} exceeds output frame bounds"
+            ));
+        }
         configure_software_gl_env();
 
         // SAFETY: `EGLDisplay::new` documents the same lifetime caveat as
@@ -448,9 +453,9 @@ impl GlesCompositor {
         let row_bytes = (width as usize)
             .checked_mul(4)
             .ok_or_else(|| "output row overflow".to_string())?;
-        let expected = row_bytes
-            .checked_mul(height as usize)
-            .ok_or_else(|| "output size overflow".to_string())?;
+        let expected = crate::core::output_frame_bytes(width, height)
+            .filter(|_| crate::core::output_frame_fits(width, height))
+            .ok_or_else(|| "output frame over limit".to_string())?;
         if bytes.len() < expected {
             return Err(format!(
                 "GL readback short: have {} need {expected}",

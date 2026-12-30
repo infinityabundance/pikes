@@ -4480,8 +4480,8 @@ fn output_size_cli_rejects_invalid_and_oversize_geometry_explicitly() {
     for (spec, needle) in [
         ("0x240", "non-zero"),
         ("640x0", "non-zero"),
-        ("4097x1", "maximum dimension"),
-        ("2049x1024", "exceeds byte budget"),
+        ("8193x1", "maximum dimension"),
+        ("7680x4320", "exceeds output frame byte budget"),
         ("640", "expected WxH"),
         ("axb", "invalid output width"),
     ] {
@@ -4711,11 +4711,16 @@ fn output_geometry_validation_resize_plan_and_layer_scaling_are_bounded() {
     );
     assert!(OutputGeometry::parse("0x240").is_err());
     assert!(OutputGeometry::parse("640x0").is_err());
-    assert!(OutputGeometry::parse("4097x1").is_err());
-    assert!(OutputGeometry::parse("2049x1024").is_err());
+    assert!(OutputGeometry::parse("8193x1").is_err());
+    assert!(OutputGeometry::parse("7680x4320").is_err());
     assert!(OutputGeometry::parse("640").is_err());
     assert!(OutputGeometry::parse("axb").is_err());
     assert!(OutputGeometry::new(2048, 1024).is_ok());
+    assert!(OutputGeometry::new(4097, 1).is_ok());
+    assert!(OutputGeometry::new(2560, 1440).is_ok());
+    assert!(OutputGeometry::new(3840, 2160).is_ok());
+    assert!(OutputGeometry::new(5120, 2880).is_ok());
+    assert!(OutputGeometry::new(7680, 4320).is_err());
     let from = OutputGeometry::new(320, 240).unwrap();
     let to = OutputGeometry::new(500, 300).unwrap();
     let plan = from.plan_resize(to);

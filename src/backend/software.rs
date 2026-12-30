@@ -32,12 +32,22 @@ pub fn compose(width: u32, height: u32, layers: &[LayerPixels]) -> Vec<u8> {
     compose_views(width, height, &views)
 }
 
-/// Ensure a reusable frame buffer has exactly `width*height*4` bytes.
-pub fn ensure_frame_buffer(buf: &mut Vec<u8>, width: u32, height: u32) {
-    let out_len = (width as usize)
-        .saturating_mul(height as usize)
-        .saturating_mul(4);
+fn checked_frame_len(width: u32, height: u32) -> Option<usize> {
+    if !crate::core::output_frame_fits(width, height) {
+        return None;
+    }
+    crate::core::output_frame_bytes(width, height)
+}
+
+/// Ensure a reusable frame buffer has exactly `width*height*4` bytes within
+/// the output frame resource bound. Returns false without allocating when the
+/// geometry exceeds `MAX_OUTPUT_DIM`/`MAX_OUTPUT_FRAME_BYTES` or overflows.
+pub fn ensure_frame_buffer(buf: &mut Vec<u8>, width: u32, height: u32) -> bool {
+    let Some(out_len) = checked_frame_len(width, height) else {
+        return false;
+    };
     buf.resize(out_len, 0);
+    true
 }
 
 /// Compose layers in the given order (bottom to top) into an XRGB8888 frame.
@@ -53,9 +63,9 @@ pub fn compose_views_with_background(
     layers: &[LayerView<'_>],
     background: [u8; 4],
 ) -> Vec<u8> {
-    let out_len = (width as usize)
-        .saturating_mul(height as usize)
-        .saturating_mul(4);
+    let Some(out_len) = checked_frame_len(width, height) else {
+        return Vec::new();
+    };
     let mut out = vec![0u8; out_len];
     let ok = compose_views_into_with_background(&mut out, width, height, layers, background);
     debug_assert!(ok);
@@ -386,7 +396,9 @@ impl FrameComposer {
 
     /// Fill the whole output with background and composite all layers in order.
     pub fn full(&mut self, width: u32, height: u32, layers: &[LayerView<'_>]) -> bool {
-        ensure_frame_buffer(&mut self.buffer, width, height);
+        if !ensure_frame_buffer(&mut self.buffer, width, height) {
+            return false;
+        }
         let ok = compose_views_into_with_background(
             &mut self.buffer,
             width,
@@ -412,7 +424,9 @@ impl FrameComposer {
         if !self.initialized {
             return self.full(width, height, layers);
         }
-        ensure_frame_buffer(&mut self.buffer, width, height);
+        if !ensure_frame_buffer(&mut self.buffer, width, height) {
+            return false;
+        }
         compose_damage_into_with_background(
             &mut self.buffer,
             width,
@@ -525,9 +539,9 @@ pub fn compose_damage_into_with_background(
     damage: Rect,
     background: [u8; 4],
 ) -> bool {
-    let out_len = (width as usize)
-        .saturating_mul(height as usize)
-        .saturating_mul(4);
+    let Some(out_len) = checked_frame_len(width, height) else {
+        return false;
+    };
     if out.len() != out_len {
         return false;
     }
@@ -1842,5 +1856,46 @@ pub(crate) mod tests {
         assert!(composer.damage(W, H, &views, damage));
         scalar_damage(&mut scalar, W, H, &layers, damage);
         assert_eq!(composer.buffer, scalar);
+    }
+
+    #[test]
+    fn renderer_buffers_use_checked_output_frame_bounds_without_allocating_on_rejection() {
+        let mut buf = Vec::new();
+        for (w, h) in [
+            (0, 240),
+            (320, 0),
+            (8193, 1),
+            (1, 8193),
+            (7680, 4320),
+            (4096, 4097),
+        ] {
+            assert!(!ensure_frame_buffer(&mut buf, w, h), "{w}x{h} accepted");
+            assert!(buf.is_empty(), "{w}x{h} allocated");
+        }
+        assert!(ensure_frame_buffer(&mut buf, 320, 240));
+        assert_eq!(buf.len(), 320 * 240 * 4);
+        let mut composer = FrameComposer::new();
+        assert!(!composer.full(7680, 4320, &[]));
+        assert!(composer.buffer.is_empty());
+        assert!(!composer.damage(8193, 1, &[], Rect::from_xywh(0, 0, 1, 1)));
+        assert!(composer.buffer.is_empty());
+        let mut huge = vec![0u8; 16];
+        assert!(!compose_damage_into(
+            &mut huge,
+            7680,
+            4320,
+            &[],
+            Rect::from_xywh(0, 0, 1, 1)
+        ));
+        assert_eq!(
+            compose_views_with_background(7680, 4320, &[], BACKGROUND).len(),
+            0
+        );
+        // Output-sized valid geometry arithmetic is checked and accepted.
+        assert_eq!(
+            crate::core::output_frame_bytes(5120, 2880),
+            Some(58_982_400)
+        );
+        assert!(crate::core::output_frame_fits(5120, 2880));
     }
 }

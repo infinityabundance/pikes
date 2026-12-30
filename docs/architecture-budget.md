@@ -242,12 +242,21 @@ counted as zero.
 
 ### D92/D93 measured additions (fresh bounded lab release)
 
-- **Geometry:** startup `--output-size WxH` (default 320×240) is bounded by
-  `MAX_SURFACE_DIM=4096`/axis and `width*height*4 ≤ 8 MiB`, drives output
-  header/slots, worker/GL/in-process compositors, layers/exclusive zones, WM
-  tiling/float/fullscreen, input bounds, lock surfaces and status; tested at
-  640×480 and 500×300 with scalar pixel oracles, recovery, and explicit CLI
-  rejection of invalid/oversize input (`tests/wm.rs`). Runtime transactional
+- **Geometry (D92/D93, revised by D228):** startup `--output-size WxH` (default
+  320×240) is output-class bounded by `MAX_OUTPUT_DIM=8192`/axis,
+  `MAX_OUTPUT_FRAME_BYTES=64 MiB`/frame and `MAX_OUTPUT_FILE_BYTES=128 MiB+64`
+  (5120x2880 accepted; 7680x4320 rejected), drives output header/slots,
+  worker/GL/in-process compositors, layers/exclusive zones, WM
+  tiling/float/fullscreen, input bounds, lock surfaces and status. Client
+  surface snapshots remain bounded independently by `MAX_SURFACE_DIM=4096` and
+  `MAX_SNAPSHOT_BYTES=8 MiB` with a separate default 64 MiB client aggregate;
+  authority-owned output-sized snapshots (secure blank/lock/internal output
+  layers) use the Output class with a separate explicit 192 MiB aggregate and
+  an arena reserve capped at 256 MiB total. Capture stays independently
+  bounded by `MAX_CAPTURE_*`. Tested at 640×480/500×300 and now
+  320x240/1920x1080/2560x1440/3840x2160/5120x2880 with scalar pixel oracles,
+  recovery, and explicit CLI rejection of invalid/oversize input
+  (`tests/wm.rs`, `./lab/run resolution-court`). Runtime transactional
   `output.resize` is OPEN/not advertised (D93).
 - **Layout cache/no-clone (D92):** dedicated fresh paired baseline
   (`shell-1798346552`, HEAD `46797ec` source with the same new bench test) vs
@@ -4521,3 +4530,56 @@ D56/D58/D59/D61/D62/D63/D64/D65/D66/D67/D68/D73/D82/D83/D84/D85/D86/D87/D88/D89/
   `budget-1798671271` PASS; `footprint-1798671284` `budget_verdict=yes`; all
   oom_kill=0. Details in `docs/decisions.md` D227, `docs/evidence.md` D227
   and `docs/contracts.md` §123.
+
+## D228 measured addition — resolution-aware resource accounting and high-resolution outputs
+
+- **Scope.** Typed resource classes and checked helpers
+  (`src/core/mod.rs`, `src/ipc.rs`, `src/output.rs`), snapshot class/accounting
+  and bounded internal solid snapshot writes (`src/session/{mod,snapshot,
+  status,surface}.rs`), checked worker/renderer frame bounds
+  (`src/backend/{software,gles_worker,nested_worker}.rs`), fixture/court
+  support (`tests/common/mod.rs`, `tests/{wm,session_lock,surface_hierarchy,
+  resolution_accounting}.rs`), `lab/run`, `lab/manifest.env`, and D228 docs. No
+  dependency, stock Omarchy file, image build or diagnose schema field
+  (`field_count=76`) was changed and no Lua file was split/minified.
+- **Measured fresh bounded lab (`budget-1798673461` PASS, 48 s, memory.peak
+  1,011,240,960 B, oom_kill=0; `footprint-1798673511` `budget_verdict=yes`,
+  peak 90,398,720 B, baseline RSS 5,208/6,144 KiB, deps 64 normal / 70 all /
+  125 lock, `prod_diagnose_bytes=1815`, `field_count=76`).** Authority
+  **48,889/49,650** SLOC in 50 files (`session/mod.rs` 5,514 SLOC / raw
+  **6,872/6,920** after consolidating `create_internal_solid_snapshot` into
+  `session/snapshot.rs`; `core/mod.rs` 1,792 SLOC; `session/surface.rs` 3,110;
+  `session/wayland.rs` 3,188); renderer **2,043/2,075** SLOC; nested presenter
+  **1,273/1,300**; adapter Rust **12,543/12,650**; Lua shim **2,140/2,200**
+  lines; client presentation **3,166/3,300**; deployment **67,914/69,000**
+  SLOC. Authority unstripped **38,292,320 B** (diagnostic reference
+  39,000,000) / stripped **4,524,712/4,610,000 B**; Lua adapter unstripped
+  6,542,872 B (reference 6,680,000) / stripped **1,164,824/1,185,000 B**;
+  Hyprland adapter unstripped 3,884,352 B (reference 3,960,000) / stripped
+  **682,632/695,800 B**; deployment stripped **6,372,168/6,388,800 B**; ready
+  RSS 4,712/6,144 KiB (budget) / baseline 5,208/6,144 KiB (footprint); idle
+  0 ns / 0 ctx; pids peak 36; swap 0.
+- **No ceiling revision.** Every ceiling — authority/deployment/renderer/
+  nested/adapter/client SLOC, `session/mod.rs` raw lines (48 headroom),
+  per-module and focused module ceilings, Lua shim lines, all stripped binary
+  byte limits, ready RSS, idle CPU, dependencies and lock packages — is
+  unchanged and passing. The snapshot-construction helper was consolidated into
+  the existing production `session/snapshot.rs` module (still counted in
+  authority SLOC) rather than raising the raw-line ceiling. No code was moved
+  out of a measured boundary or excluded, minified, compressed or obfuscated,
+  no Lua file was split and no new crate/dependency/package/image was added.
+- **Validation summary.** `doctor-1798673589` PASS;
+  `fmt-fix-1798673590`/`fmt-1798673595`/`clippy-1798673600` PASS; focused pure
+  tests `shell-1798673605` (`resolution_accounting` target 4/0/1 ignored = 1
+  new pure + 3 shared perf tests; targeted lib 8/0);
+  `architecture_budget` `shell-1798672811` 6/0;
+  `resolution-court-1798673028` 5/0 (320x240–5120x2880, sequential,
+  software-headless release, peak 877,686,784 B, oom_kill=0);
+  `test-1798673609` **923 passed / 0 failed / 60 ignored across 68 blocks**;
+  `working-day-court-1798673084`/`-1798673123` 34/12/6/0 across 52;
+  `omarchy-court-1798673152`/`-1798673241`/`-1798673328` three 10/0;
+  `usability-court-1798673421` PASS; `lock-court-1798673434` 4/0;
+  `lua-adapter-court-1798673436` 7/0; `budget-1798673461` PASS;
+  `footprint-1798673511` `budget_verdict=yes`; all oom_kill=0. Details in
+  `docs/decisions.md` D228, `docs/evidence.md` D228,
+  `docs/contracts.md` §124 and `docs/performance-atlas.md` §14.

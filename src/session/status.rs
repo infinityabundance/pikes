@@ -846,6 +846,21 @@ impl SessionState {
             self.config.snapshot_budget_bytes
         );
         write_field!(out, "live_snapshot_bytes", self.live_snapshot_bytes());
+        write_field!(
+            out,
+            "client_live_snapshot_bytes",
+            self.live_snapshot_bytes_for(crate::core::SnapshotClass::Client)
+        );
+        write_field!(
+            out,
+            "output_live_snapshot_bytes",
+            self.live_snapshot_bytes_for(crate::core::SnapshotClass::Output)
+        );
+        write_field!(
+            out,
+            "output_snapshot_budget_bytes",
+            crate::core::MAX_AGGREGATE_OUTPUT_SNAPSHOT_BYTES
+        );
         if let Some(arena) = self.arena.as_ref() {
             write_field!(out, "arena_bytes", arena.len());
             write_field!(out, "arena_free_bytes", arena.free_bytes());

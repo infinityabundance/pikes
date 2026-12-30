@@ -2413,9 +2413,9 @@ impl SessionState {
         key: SurfaceKey,
         buffer: wl_buffer::WlBuffer,
     ) -> Option<Layer> {
-        let live_bytes = self.live_snapshot_bytes();
-        let budget = self.config.snapshot_budget_bytes;
-        let snapshot_result = self.create_snapshot(&buffer, live_bytes, budget);
+        let class = crate::core::SnapshotClass::Client;
+        let (live_bytes, budget) = self.snapshot_accounting(class);
+        let snapshot_result = self.create_snapshot(&buffer, class, live_bytes, budget);
         buffer.release();
         match snapshot_result {
             Ok(entry) => {

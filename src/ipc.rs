@@ -18,8 +18,9 @@ use rustix::net::{
 
 use crate::arena::{ARENA_PAGE, MAX_ARENA_BYTES};
 use crate::core::{
-    capture_geometry_fits, BorderStyle, ClipRect, PixelFormat, SnapshotId, SurfaceKey,
-    MAX_CAPTURE_FILE_BYTES, MAX_FDS_PER_MESSAGE, MAX_LAYERS, MAX_MESSAGE_BYTES, MAX_SURFACE_DIM,
+    capture_geometry_fits, BorderStyle, ClipRect, PixelFormat, SnapshotClass, SnapshotId,
+    SurfaceKey, MAX_CAPTURE_FILE_BYTES, MAX_FDS_PER_MESSAGE, MAX_LAYERS, MAX_MESSAGE_BYTES,
+    MAX_OUTPUT_DIM,
 };
 
 pub const IPC_MAGIC: u32 = 0x5049_4B53; // "PIKS" little endian
@@ -63,7 +64,9 @@ pub struct LayerMeta {
     pub x: i32,
     pub y: i32,
     /// Destination tile clip size at `(x, y)`. Equals source size for the
-    /// unmanaged mode; bounded by `MAX_SURFACE_DIM`.
+    /// unmanaged mode; downstream layers may be client surfaces bounded by
+    /// `MAX_SURFACE_DIM` or output-sized internal/lock layers bounded by
+    /// `MAX_OUTPUT_DIM` (client acquisition still enforces `MAX_SNAPSHOT_BYTES`).
     pub tile_width: u32,
     pub tile_height: u32,
     pub format: PixelFormat,
@@ -147,15 +150,21 @@ impl PresentedStats {
 }
 
 impl LayerMeta {
-    pub fn pixel_len(&self) -> Option<usize> {
-        let bytes = (self.width as usize)
-            .checked_mul(self.height as usize)?
-            .checked_mul(self.format.bytes_per_pixel() as usize)?;
-        if bytes > crate::core::MAX_SNAPSHOT_BYTES {
-            None
-        } else {
-            Some(bytes)
+    /// Checked pixel bytes for one layer under an explicit snapshot class.
+    pub fn pixel_len_for(&self, class: SnapshotClass) -> Option<usize> {
+        if self.format.bytes_per_pixel() != 4 {
+            return None;
         }
+        class.limit_for(self.width, self.height)
+    }
+
+    /// Downstream layer transport envelope: accepts client surfaces
+    /// (`SnapshotClass::Client`) and authority-owned output-sized layers
+    /// (`SnapshotClass::Output`, for the secure blank and lock surfaces).
+    /// Client surface snapshots are enforced at `MAX_SNAPSHOT_BYTES` during
+    /// acquisition (`create_snapshot(Client)`), never silently broadened here.
+    pub fn pixel_len(&self) -> Option<usize> {
+        self.pixel_len_for(SnapshotClass::Output)
     }
 }
 
@@ -411,7 +420,10 @@ fn validate_layer_meta(meta: &LayerMeta) -> Result<(), IpcError> {
     if meta.width == 0 || meta.height == 0 {
         return Err(IpcError::Protocol("zero surface dimension"));
     }
-    if meta.width > MAX_SURFACE_DIM || meta.height > MAX_SURFACE_DIM {
+    // The IPC layer envelope carries both client layers (bounded at
+    // acquisition to MAX_SURFACE_DIM/MAX_SNAPSHOT_BYTES) and authority-owned
+    // output-sized layers (secure blank/lock, bounded by the output class).
+    if meta.width > MAX_OUTPUT_DIM || meta.height > MAX_OUTPUT_DIM {
         return Err(IpcError::Protocol("surface dimension over limit"));
     }
     if meta.pixel_len().is_none() {
@@ -419,8 +431,8 @@ fn validate_layer_meta(meta: &LayerMeta) -> Result<(), IpcError> {
     }
     if meta.tile_width == 0
         || meta.tile_height == 0
-        || meta.tile_width > MAX_SURFACE_DIM
-        || meta.tile_height > MAX_SURFACE_DIM
+        || meta.tile_width > MAX_OUTPUT_DIM
+        || meta.tile_height > MAX_OUTPUT_DIM
     {
         return Err(IpcError::Protocol("invalid tile dimension"));
     }
@@ -430,9 +442,9 @@ fn validate_layer_meta(meta: &LayerMeta) -> Result<(), IpcError> {
     if meta.border.width > 64 {
         return Err(IpcError::Protocol("invalid border width"));
     }
-    if meta.src_x.unsigned_abs() > MAX_SURFACE_DIM
-        || meta.src_y.unsigned_abs() > MAX_SURFACE_DIM
-        || !meta.clip.validate()
+    if meta.src_x.unsigned_abs() > MAX_OUTPUT_DIM
+        || meta.src_y.unsigned_abs() > MAX_OUTPUT_DIM
+        || !meta.clip.validate_with_dim(MAX_OUTPUT_DIM)
     {
         return Err(IpcError::Protocol("invalid layer source/clip"));
     }
@@ -1832,5 +1844,61 @@ mod tests {
         let (decoded, fds) = decode_message(&bytes, vec![]).expect("decode captured");
         assert!(fds.is_empty());
         assert_eq!(decoded, captured);
+    }
+
+    #[test]
+    fn layer_meta_accepts_output_sized_internal_layers_and_keeps_class_bounds() {
+        let mut output_sized = meta();
+        output_sized.width = 5120;
+        output_sized.height = 2880;
+        output_sized.tile_width = 5120;
+        output_sized.tile_height = 2880;
+        assert_eq!(output_sized.pixel_len(), Some(58_982_400));
+        assert_eq!(
+            output_sized.pixel_len_for(SnapshotClass::Output),
+            Some(58_982_400)
+        );
+        assert_eq!(output_sized.pixel_len_for(SnapshotClass::Client), None);
+        let bytes = encode_message(&Message::Present {
+            epoch: 1,
+            seq: 1,
+            layer: output_sized,
+        })
+        .expect("output-sized layer metadata accepted");
+        let file = std::fs::File::open("/dev/null").expect("open /dev/null");
+        let (decoded, fds) =
+            decode_message(&bytes, vec![OwnedFd::from(file)]).expect("decode output layer meta");
+        assert_eq!(fds.len(), 1);
+        assert_eq!(
+            decoded,
+            Message::Present {
+                epoch: 1,
+                seq: 1,
+                layer: output_sized,
+            }
+        );
+
+        let mut client_over_limit = meta();
+        client_over_limit.width = 2560;
+        client_over_limit.height = 1440;
+        client_over_limit.tile_width = 2560;
+        client_over_limit.tile_height = 1440;
+        assert_eq!(client_over_limit.pixel_len_for(SnapshotClass::Client), None);
+        assert_eq!(client_over_limit.pixel_len(), Some(14_745_600));
+
+        for (width, height) in [(8193u32, 1u32), (7680, 4320), (1, 8193)] {
+            let mut bad = meta();
+            bad.width = width;
+            bad.height = height;
+            assert!(
+                encode_message(&Message::Present {
+                    epoch: 1,
+                    seq: 2,
+                    layer: bad,
+                })
+                .is_err(),
+                "{width}x{height} layer accepted"
+            );
+        }
     }
 }

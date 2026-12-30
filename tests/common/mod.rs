@@ -1024,6 +1024,27 @@ impl SessionProc {
         Self::launch_internal(spec)
     }
 
+    /// Launch a WM session at an explicit output geometry with the private
+    /// input-source IPC, trusted controller specs and capture controller
+    /// allowlist (resolution-aware accounting court, D228).
+    pub fn launch_wm_with_output_size_input_controllers_and_capture(
+        stall_ms: u64,
+        retire_ms: u64,
+        width: u32,
+        height: u32,
+        controller_specs: &[String],
+        capture_controllers: &[PathBuf],
+    ) -> Self {
+        let mut spec = LaunchSpec::new(stall_ms, retire_ms);
+        spec.input_source = true;
+        spec.trusted_input_sources = default_trusted_input_sources();
+        spec.wm = true;
+        spec.output_size = Some((width, height));
+        spec.controller_specs = controller_specs.to_vec();
+        spec.capture_controllers = capture_controllers.to_vec();
+        Self::launch_internal(spec)
+    }
+
     /// Launch with an explicit presenter and capture controller executable.
     pub fn launch_with_presenter_and_capture_controller(
         stall_ms: u64,
@@ -1528,7 +1549,7 @@ impl SessionProc {
 
     pub fn read_output(&self) -> Option<(OutputHeader, Vec<u8>)> {
         let file = File::open(&self.output_path).ok()?;
-        read_frame(&file, pikes::core::MAX_SNAPSHOT_BYTES)
+        read_frame(&file, pikes::core::MAX_OUTPUT_FRAME_BYTES)
             .ok()
             .flatten()
     }
@@ -4235,6 +4256,7 @@ pub struct LockFixtureClient {
     data_manager: wl_data_device_manager::WlDataDeviceManager,
     data_device: Option<wl_data_device::WlDataDevice>,
     sources: BTreeMap<usize, wl_data_source::WlDataSource>,
+    pool_size: std::cell::Cell<usize>,
 }
 
 impl LockFixtureClient {
@@ -4301,6 +4323,7 @@ impl LockFixtureClient {
             data_manager,
             data_device,
             sources: BTreeMap::new(),
+            pool_size: std::cell::Cell::new(size as usize),
         })
     }
 
@@ -4635,9 +4658,18 @@ impl LockFixtureClient {
             .checked_mul(height as usize)
             .and_then(|p| p.checked_mul(4))
             .ok_or_else(|| "solid size overflow".to_string())?;
-        let max = (OUTPUT_WIDTH * OUTPUT_HEIGHT * 4) as usize;
-        if width == 0 || height == 0 || need > max {
+        if width == 0
+            || height == 0
+            || !pikes::core::output_frame_fits(width, height)
+            || need > pikes::core::MAX_OUTPUT_FRAME_BYTES
+        {
             return Err(format!("invalid solid geometry {width}x{height}"));
+        }
+        if need > self.pool_size.get() {
+            rustix::fs::ftruncate(&self.file, need as u64)
+                .map_err(|e| format!("grow lock solid memfd: {e}"))?;
+            self.pool.resize(need as i32);
+            self.pool_size.set(need);
         }
         let pixels = solid_pixels(color, width, height);
         self.file

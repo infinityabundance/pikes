@@ -17270,3 +17270,136 @@ no host devices, no Python). Artifacts are fresh under `lab/artifacts/`.
   agent-input, lock and worker-recovery courts pass unchanged. See
   `docs/contracts.md` §123, `docs/decisions.md` D227 and
   `docs/architecture-budget.md` D227.
+
+## D228 — Resolution-aware resource accounting and high-resolution outputs evidence
+
+- **Scope and files.** `src/core/mod.rs` (separate output limits, checked
+  helpers, `SnapshotClass`, output-aware `OutputGeometry`, class-aware layer
+  validation and aggregates), `src/ipc.rs` (`LayerMeta::pixel_len_for`,
+  destination/dimension validation), `src/output.rs` (output-class header/file
+  bounds), `src/session/{mod,snapshot,status,surface}.rs` (snapshot class,
+  separate client/output accounting, arena reserve, internal solid snapshot
+  moved to `snapshot.rs` with bounded row/chunk writes, additive status),
+  `src/backend/{software,gles_worker,nested_worker}.rs` (checked output frame
+  bounds, no allocation on rejection), `tests/common/mod.rs` (output-size
+  launch, output-class lock buffer sizing, output bound reader), `tests/wm.rs`,
+  `tests/session_lock.rs`, `tests/surface_hierarchy.rs`,
+  `tests/resolution_accounting.rs` (new pure tests + ignored
+  `resolution_accounting_court`), `lab/run`, `lab/manifest.env`
+  (`resolution-court` command/help/timeout `PIKES_RESOLUTION_COURT_TIMEOUT=900`)
+  and D228 docs. No dependencies, stock Omarchy files, image build or
+  diagnose schema field (`field_count=76`) were changed.
+- **Pure contracts proved.** `core::tests::output_geometry_resolutions_are_resolution_aware_and_bounded`
+  accepts 320x240/1920x1080/2560x1440/3840x2160/5120x2880, rejects zero,
+  overflow, `8193x1`, `7680x4320` and `4096x4097`, checks frame/file byte
+  values and `plan_resize`; `snapshot_classes_separate_client_and_output_limits`
+  keeps client 4096/8 MiB vs output 8192/64 MiB; `layer_validation_keeps_client_snapshot_limit_while_output_layers_allow_output_size`
+  proves a 320x240 client tiled on 5120x2880 is valid while 4096x4096 client
+  snapshot is rejected; `aggregate_snapshot_policy_and_arena_reserve_are_separate_and_bounded`
+  proves separate client/output budgets and arena reserves preserving
+  small-output sizing; `capture_limits_remain_independent_of_output_geometry`
+  proves independent capture bounds. IPC
+  `layer_meta_accepts_output_sized_internal_layers_and_keeps_class_bounds`
+  proves output-sized internal layer metadata accepted and client class bounds
+  retained. Output `header_pixel_and_file_bounds_use_output_class_not_client_snapshot_limit`
+  proves header/file validation uses output limits. Software
+  `renderer_buffers_use_checked_output_frame_bounds_without_allocating_on_rejection`
+  proves checked renderer buffer arithmetic and no allocation on rejection.
+  `tests/resolution_accounting.rs` `resolution_resource_classes_and_sizes_are_checked`
+  cross-checks resolutions, class rejection, output layers, capture
+  independence, output file bounds, renderer arithmetic and aggregate policy.
+- **Resolution accounting court (release, software-headless, sequential).**
+  `resolution-court-1798673028` **PASS 5 measurements / 0 skipped**, 1,257 ms,
+  peak container memory 877,686,784 B, oom_kill 0. Per-resolution artifacts:
+  `lab/artifacts/resolution-court-1798673028/resolution-accounting-{summary,human}.txt`.
+  Client scope: real 320x240 Wayland SHM fixture (`WM_FIXTURE_COLOR_A` pixels
+  verified at output) plus real pinned Lua adapter (`pikes-compat-lua`) and
+  real pinned Hyprland adapter (`pikes-compat-hypr`, monitor geometry verified).
+  Per-role values are conservative aggregates of independent per-role maxima
+  over 3 samples 10 ms apart (NOT a simultaneous peak); single-pass tree is
+  separately labelled; cgroup values are side-by-side observations without an
+  equality claim. All resource limits software-checked; no GPU/physical claim.
+  - 320x240: frame 307,200 B; file 614,464 B; worker PSS 2,037 KiB; authority
+    3,899 KiB; hypr 947; lua adapter 1,758; lua interpreter 1,636;
+    authority_helper group 3,655; single-pass tree PSS 13,515 KiB / RSS
+    32,332; recovery tree 10,628 (worker 2,053, authority 4,227); captured
+    296x216, 191,823 B, working estimate 447,616; lock output 614,400 B
+    (released 0), lock client 307,200 B; cgroup current
+    169,897,984→178,044,928 B, peak 877,686,784→877,686,784 B, pids peak
+    35→35, oom_kill 0→0.
+  - 1920x1080: frame 8,294,400 B; file 16,588,864 B; worker PSS 9,833 KiB;
+    authority 3,960; hypr 933; lua adapter 1,806; lua interpreter 1,621;
+    authority_helper 2,819; tree PSS 20,720 / RSS 35,060; recovery tree
+    18,495 (worker 9,877, authority 4,258); captured 1896x1056, 6,006,545 B,
+    working 14,015,296; lock output 16,588,800 B (released 0), lock client
+    307,200 B; cgroup current 172,662,784→224,354,304 B, peak unchanged,
+    pids 35, oom_kill 0→0.
+  - 2560x1440: frame 14,745,600 B; file 29,491,264 B; worker PSS 16,140 KiB;
+    authority 3,952; hypr 922; lua adapter 1,765; lua interpreter 1,627;
+    authority_helper 1,187; tree PSS 25,571 / RSS 34,748; recovery tree
+    24,809 (worker 16,090, authority 4,402); captured 2536x1416, 10,772,945
+    B, working 25,136,896; lock output 29,491,200 B (released 0), lock client
+    307,200 B; cgroup current 188,665,856→259,235,840 B, peak unchanged,
+    pids 35, oom_kill 0→0.
+  - 3840x2160: frame 33,177,600 B; file 66,355,264 B; worker PSS 34,167
+    KiB; authority 3,901; hypr 948; lua adapter 1,742; lua interpreter 1,626;
+    tree PSS 42,384 / RSS 49,724; recovery tree 42,738 (worker 34,143,
+    authority 4,273); captured 3816x2136, 24,452,945 B, working 57,056,896;
+    lock output 66,355,200 B (released 0), lock client 307,200 B; cgroup
+    current 197,406,720→387,969,024 B, peak unchanged, pids 35, oom_kill
+    0→0.
+  - 5120x2880: frame 58,982,400 B; file 117,964,864 B; worker PSS 59,336
+    KiB; authority 3,971; hypr 915; lua adapter 1,784; lua interpreter 1,624;
+    tree PSS 67,630 / RSS 75,036; recovery tree 67,959 (worker 59,359,
+    authority 4,269); full-output capture returns explicit `capture_too_large`
+    (independent 8,388,608 px capture cap exceeded, capture_ok=false /
+    capture_too_large_observed=true); lock output 117,964,800 B (released 0),
+    lock client 307,200 B; cgroup current 257,638,400→501,141,504 B, peak
+    unchanged, pids 35, oom_kill 0→0.
+  - All five: `all_processes_reaped=true`, connection IDs preserved across
+    worker SIGKILL recovery (epoch 1→2), fixture pixels verified, `lock_ok=true`,
+    `lock_released_output_snapshot_bytes=0`, output file actual length equals
+    expected, retained client snapshot bytes 307,200 B, steady output snapshot
+    bytes 0. Renderer working estimate is frame + retained client snapshot
+    (307,200 B); no recovery-only full-frame copy was added.
+- **Full bounded-lab validation (sequential, all oom_kill=0, swap 0, 2 CPUs,
+  256 PIDs).** `doctor-1798673589` PASS;
+  `fmt-fix-1798673590`/`fmt-1798673595`/`clippy-1798673600` PASS; focused
+  `shell-1798673605` (`resolution_accounting` target 4/0/1 ignored = 1 new pure
+  + 3 shared perf tests; targeted lib 8/0);
+  `architecture_budget` `shell-1798672811` 6/0; `resolution-court-1798673028`
+  5/0; `test-1798673609` **923 passed / 0 failed / 60 ignored across 68
+  result blocks** (61 s, peak 166,416,384 B);
+  `working-day-court-1798673084`/`-1798673123` **34/12/6/0 across 52**;
+  `omarchy-court-1798673152`/`-1798673241`/`-1798673328` **10/0** each;
+  `usability-court-1798673421` PASS; `lock-court-1798673434` 4/0;
+  `lua-adapter-court-1798673436` 7/0; `budget-1798673461` PASS (48 s, peak
+  1,011,240,960 B, memory.current 407,371,776 B, pids peak 36);
+  `footprint-1798673511` `budget_verdict=yes` (peak 90,398,720 B).
+- **Measured budgets (no ceiling revision).** Authority **48,889/49,650**
+  SLOC in 50 files (`session/mod.rs` 5,514 SLOC / raw **6,872/6,920**;
+  `core/mod.rs` 1,792 SLOC; `session/snapshot.rs` production SLOC counted
+  inside authority; `session/mod.rs` raw stayed under the unchanged ceiling by
+  moving snapshot construction into the existing snapshot module rather than
+  revising the ceiling); renderer **2,043/2,075** SLOC; nested presenter
+  **1,273/1,300**; adapter Rust **12,543/12,650**; Lua shim **2,140/2,200**
+  lines; client presentation **3,166/3,300**; deployment **67,914/69,000**
+  SLOC. Authority unstripped **38,292,320 B** (diagnostic reference
+  39,000,000) / stripped **4,524,712/4,610,000 B**; Lua adapter unstripped
+  6,542,872 B (reference 6,680,000) / stripped **1,164,824/1,185,000 B**;
+  Hyprland adapter unstripped 3,884,352 B (reference 3,960,000) / stripped
+  **682,632/695,800 B**; deployment stripped **6,372,168/6,388,800 B**; ready
+  RSS **4,712/6,144 KiB** (budget) / baseline **5,208/6,144 KiB** (footprint);
+  idle 0 ns / 0 ctx; deps **64 normal / 70 all / 125 lock**;
+  `prod_diagnose_bytes=1815`, `prod_diagnose_schema=yes`, `field_count=76`.
+- **Non-claims / remaining gaps.** No runtime `output.resize` is implemented;
+  output geometry is validated at startup and pure resize planning only.
+  Output policy is bounded at 8192/axis and 64 MiB/frame, so 5120x2880 is
+  supported but larger outputs such as 7680x4320 are explicitly rejected.
+  Full-output 5120x2880 capture is explicitly `capture_too_large` under the
+  independent capture class. Measurements cover Pikes software-headless with
+  a 320x240 SHM fixture and pinned Lua/Hyprland adapters only; no physical
+  GPU/DRM/seat, Omarchy full-desktop service set, input-to-photon latency or
+  paired Hyprland differential claim is made. cgroup current/peak are
+  side-by-side observations without equality claims and per-role sums are
+  conservative independent maxima, not simultaneous peaks.

@@ -682,3 +682,78 @@ behavior but make no throughput or to-photon latency claim; paired Hyprland
 comparison remains BLOCKED and all claims are `pikes_only`, software-headless
 320x240. See `docs/decisions.md` D227, `docs/evidence.md` D227,
 `docs/contracts.md` §123 and `docs/architecture-budget.md` D227.
+
+## 14. D228 resolution-aware resource accounting and high-resolution outputs
+
+D228 is a resource-accounting and compatibility-boundary increment: outputs no
+longer share the 8 MiB client-surface snapshot limit, while client surfaces
+retain their unchanged `MAX_SURFACE_DIM=4096` / `MAX_SNAPSHOT_BYTES=8 MiB`
+limits and capture retains its independent `MAX_CAPTURE_*` class. Output
+policy is `MAX_OUTPUT_DIM=8192`, `MAX_OUTPUT_FRAME_BYTES=64 MiB`
+(5120x2880 = 58,982,400 B accepted; 7680x4320 = 132,710,400 B rejected),
+`MAX_OUTPUT_FILE_BYTES=128 MiB + 64 B`, and a separate explicit output-snapshot
+aggregate `MAX_AGGREGATE_OUTPUT_SNAPSHOT_BYTES=192 MiB` (3 frames). The
+executable court is `./lab/run resolution-court`
+(`tests/resolution_accounting.rs`, release, software-headless, sequential,
+`resolution-court-1798673028`, 5 measurements / 0 skipped, 1,257 ms, peak
+container memory 877,686,784 B, oom_kill 0).
+
+**Methods and labels.** Each resolution starts a fresh release authority +
+software presentation worker, a real 320x240 Wayland SHM fixture client
+(pixels verified at the output), real pinned Lua adapter + Lua 5.5.1
+interpreter and real pinned Hyprland adapter (`j/monitors` geometry verified).
+Per-role PSS/RSS are conservative aggregates of independent per-role maxima
+over 3 samples 10 ms apart and are **not** a simultaneous deployment peak; the
+single-pass measured process tree is separately labelled and is a sequential
+read. `authority_helper` is the authority's non-worker descendant group
+(included in the tree, excluded from the steady single-pass role list when
+absent). `renderer_working_estimate` is output frame bytes + retained client
+snapshot bytes (307,200 B in every row); the court reports output frame/file
+allocation bytes, retained client/output snapshot bytes from status, lock
+output-snapshot bytes (secure blank + committed lock surface = 2 frames, 0
+after unlock), worker-SIGKILL recovery tree re-measurement, and bounded
+window capture where it fits the independent capture class. cgroup
+memory.current/memory.peak are reported side by side only; no equality is
+claimed. All numbers are Pikes-only on this software-headless backend; no
+physical GPU/DRM/seat, Omarchy full desktop service set, input-to-photon
+latency or paired Hyprland differential claim is made.
+
+| Output | Frame bytes | Output file bytes | Worker PSS KiB | Authority PSS KiB | Lua adapter / interpreter / Hypr PSS KiB | Single-pass tree PSS KiB | Recovery tree PSS KiB (worker / authority) | Lock output snapshot bytes | Renderer working estimate B | Capture (dimensions, file B, working B) | cgroup current before -> after B |
+|---|---:|---:|---:|---:|---|---:|---|---:|---:|---|---|
+| 320x240 | 307,200 | 614,464 | 2,037 | 3,899 | 1,758 / 1,636 / 947 | 13,515 | 10,628 (2,053 / 4,227) | 614,400 | 614,400 | 296x216, 191,823, 447,616 | 169,897,984 -> 178,044,928 |
+| 1920x1080 | 8,294,400 | 16,588,864 | 9,833 | 3,960 | 1,806 / 1,621 / 933 | 20,720 | 18,495 (9,877 / 4,258) | 16,588,800 | 8,601,600 | 1896x1056, 6,006,545, 14,015,296 | 172,662,784 -> 224,354,304 |
+| 2560x1440 | 14,745,600 | 29,491,264 | 16,140 | 3,952 | 1,765 / 1,627 / 922 | 25,571 | 24,809 (16,090 / 4,402) | 29,491,200 | 15,052,800 | 2536x1416, 10,772,945, 25,136,896 | 188,665,856 -> 259,235,840 |
+| 3840x2160 | 33,177,600 | 66,355,264 | 34,167 | 3,901 | 1,742 / 1,626 / 948 | 42,384 | 42,738 (34,143 / 4,273) | 66,355,200 | 33,484,800 | 3816x2136, 24,452,945, 57,056,896 | 197,406,720 -> 387,969,024 |
+| 5120x2880 | 58,982,400 | 117,964,864 | 59,336 | 3,971 | 1,784 / 1,624 / 915 | 67,630 | 67,959 (59,359 / 4,269) | 117,964,800 | 59,289,600 | `capture_too_large` (full output exceeds 8,388,608 px independent cap) | 257,638,400 -> 501,141,504 |
+
+**Observations and overhead beyond the pixel buffer.** Worker PSS tracks the
+output frame buffer almost linearly: subtracting one frame from worker PSS
+leaves a roughly constant 1.70–1.77 MiB of worker/runtime overhead across all
+five resolutions (e.g. 2,037 KiB at 307,200 B frame and 59,336 KiB at
+58,982,400 B frame). Authority PSS remains ~3.9 MiB constant; external
+adapters and the Lua interpreter remain ~0.9–1.8 MiB; the full single-pass
+tree beyond one pixel frame stays roughly constant at ~10.3–13.5 MiB
+(including adapters and fixture/court helpers). Lock/secure-blank output
+snapshots are exactly two frames while locked and release to 0 after unlock;
+retained client snapshots stay 307,200 B and steady output snapshots are 0.
+Window capture succeeds through 3840x2160 with its independent working bound
+and returns explicit `capture_too_large` at 5120x2880. The worker-SIGKILL
+recovery tree delta is within the role-level noise and preserves connection
+IDs and fixture pixels at every resolution (epoch 1->2). No recovery-only
+full-frame copy is added; the only new authority-side memory saving is that
+internal solid snapshots no longer materialize a full-output temporary `Vec`
+(arena repeats one row; sealed streams bounded ≤1 MiB chunks).
+
+**Validation and budget.** Full default suite `test-1798673609` **923 passed /
+0 failed / 60 ignored across 68 blocks**; `resolution-court-1798673028` 5/0;
+`working-day-court-1798673084`/`-1798673123` 34/12/6/0 across 52;
+`omarchy-court-1798673152`/`-1798673241`/`-1798673328` 10/0 each;
+`usability-court-1798673421` PASS; `lock-court-1798673434` 4/0;
+`lua-adapter-court-1798673436` 7/0; `budget-1798673461` PASS;
+`footprint-1798673511` `budget_verdict=yes`; all oom_kill=0. No budget
+ceiling revision: authority 48,889/49,650 SLOC (`session/mod.rs` raw
+6,872/6,920), deployment 67,914/69,000 SLOC, renderer 2,043/2,075, ready RSS
+4,712/6,144 KiB (budget) / baseline 5,208/6,144 KiB (footprint), deps
+64/70/125, `field_count=76`. See `docs/decisions.md` D228,
+`docs/evidence.md` D228, `docs/contracts.md` §124 and
+`docs/architecture-budget.md` D228.

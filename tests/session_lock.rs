@@ -2513,3 +2513,77 @@ fn session_lock_rejects_client_state_requests_and_keeps_configure_ack() {
     );
     sess.quit();
 }
+
+#[test]
+fn lock_snapshots_and_secure_blank_allow_output_sized_surfaces_within_output_frame_limit() {
+    const W: u32 = 2560;
+    const H: u32 = 1440;
+    let frame_bytes = pikes::core::output_frame_bytes(W, H).expect("frame bytes") as u64;
+    assert!(frame_bytes > pikes::core::MAX_SNAPSHOT_BYTES as u64);
+    let mut sess = SessionProc::launch_wm_with_output_size(W, H);
+    sess.wait_epoch_running(1, T);
+    let st = sess.status();
+    assert_eq!(st["output_size"], format!("{W}x{H}"));
+    assert_eq!(
+        std::fs::metadata(&sess.output_path)
+            .expect("output metadata")
+            .len(),
+        pikes::core::output_file_bytes(W, H).expect("output file bytes") as u64
+    );
+    let mut lock = LockFixtureClient::connect(&sess.lock_socket_path, false).expect("lock client");
+    lock.lock_and_commit(LOCK_COL, W, H, T)
+        .expect("output-sized lock snapshot accepted");
+    lock.wait_locked(T).expect("locked");
+    let st = sess.wait_status(
+        |s| {
+            s.get("lock_phase").is_some_and(|v| v == "locked")
+                && s.get("lock_outputs_secure_verified")
+                    .is_some_and(|v| v == "1")
+        },
+        T,
+        "locked at output resolution",
+    );
+    assert_eq!(st["client_live_snapshot_bytes"], "0");
+    assert_eq!(
+        st["output_live_snapshot_bytes"],
+        (2 * frame_bytes).to_string(),
+        "secure blank plus committed lock surface are accounted in the output class"
+    );
+    assert_eq!(
+        st["output_snapshot_budget_bytes"],
+        pikes::core::MAX_AGGREGATE_OUTPUT_SNAPSHOT_BYTES.to_string()
+    );
+    let deadline = Instant::now() + T;
+    loop {
+        if let Some((header, pixels)) = sess.read_output() {
+            if header.width == W && header.height == H && pixels.len() as u64 == frame_bytes {
+                assert_eq!(header.width, W);
+                assert_eq!(header.height, H);
+                assert_eq!(&pixels[0..4], &LOCK_COL);
+                let last = pixels.len() - 4;
+                assert_eq!(&pixels[last..last + 4], &LOCK_COL);
+                break;
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timeout waiting for output-sized lock frame"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    lock.unlock_and_destroy().expect("unlock");
+    wait_lock_phase(&sess, "unlocked", "unlocked at output resolution");
+    sess.wait_status(
+        |s| {
+            s.get("output_live_snapshot_bytes")
+                .and_then(|v| v.parse::<u64>().ok())
+                == Some(0)
+                && s.get("client_live_snapshot_bytes")
+                    .and_then(|v| v.parse::<u64>().ok())
+                    == Some(0)
+        },
+        T,
+        "unlock releases output-sized secure-blank and lock snapshots",
+    );
+    sess.quit();
+}

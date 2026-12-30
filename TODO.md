@@ -634,13 +634,21 @@ programme documents are needed; this TODO and the Atlases govern execution.
   recovery. Instrument and eliminate composition amplification and publication
   amplification; prove equivalent pixels and recovery with paired performance
   evidence (1920x1080 half-screen example is illustrative, not measured).
-- [ ] **Resolution limit defect.** `OutputGeometry::new()` shares the 8 MiB
+- [x] **Resolution limit defect.** `OutputGeometry::new()` shares the 8 MiB
   individual-surface snapshot limit, so 1440p/4K/5K frames cannot be supported.
   Do not indiscriminately raise `MAX_SNAPSHOT_BYTES`; separate checked
   resolution-aware resource accounting for individual client surfaces, retained
   surface snapshots, output buffers, capture buffers, rendering resources and
   aggregate deployment memory, with explicit aggregate limits. Support larger
-  displays without spending more than necessary.
+  displays without spending more than necessary. **(D228)** Separate typed
+  classes now exist: client surfaces keep `MAX_SURFACE_DIM=4096` /
+  `MAX_SNAPSHOT_BYTES=8 MiB` with default 64 MiB client aggregate; outputs use
+  `MAX_OUTPUT_DIM=8192`, `MAX_OUTPUT_FRAME_BYTES=64 MiB` (5120x2880 accepted,
+  7680x4320 rejected), `MAX_OUTPUT_FILE_BYTES=128 MiB+64`, and a separate
+  explicit 192 MiB output-snapshot aggregate; capture keeps independent
+  `MAX_CAPTURE_*`; renderer buffers and output-file header/decode use checked
+  output bounds. 320x240-5120x2880 startup/worker/lock/capture/recovery verified
+  by `./lab/run resolution-court`; see D228 below.
 - [x] **Application lifecycle ownership.** The Lua adapter currently owns
   launched children (`MAX_CHILDREN = 16`), rejects launches past the cap, and
   kills tracked children on graceful termination. The compatibility adapter
@@ -786,7 +794,10 @@ programme documents are needed; this TODO and the Atlases govern execution.
   and its sub-gate open.)
 - [ ] 4. Establish the pinned Hyprland differential oracle (authorization
   required).
-- [ ] 5. Introduce resolution-aware memory accounting.
+- [x] 5. Introduce resolution-aware memory accounting. **(D228:**
+  separate checked client/output/capture/renderer resource classes, output
+  limits supporting 5120x2880, aggregate policies and the executable
+  resolution-accounting court.)
 - [ ] 6. Eliminate pixel-copy and damage amplification.
 - [ ] 7. Eliminate idle polling and unnecessary wakeups.
 - [ ] 8. Complete IPC, Lua, window-rule and interaction gaps.
@@ -887,12 +898,20 @@ actual events; latency independent of unrelated slow clients.**
   sums as conservative independent per-role maxima, and adds a separate
   single-pass all-live-PID sample; pure tests cover labels/aggregation -
   `perf-baseline-1798657962`/`-1798657972`.)
-- [ ] Resolution-dependent memory measurements at 320x240, 1920x1080,
+- [x] Resolution-dependent memory measurements at 320x240, 1920x1080,
   2560x1440 and 3840x2160 for authority, renderer, adapters and full desktop
   separately, including buffer allocation, retained snapshots, renderer recovery
   peaks and capture overhead; minimise memory overhead beyond genuine workload
   needs rather than one headline number (XRGB8888 buffers: 0.29/7.91/14.06/
-  31.64 MiB); capture per-resolution totals and cgroup reconciliation.
+  31.64 MiB); capture per-resolution totals and cgroup reconciliation. **(D228)**
+  `tests/resolution_accounting.rs` / `./lab/run resolution-court`
+  (`resolution-court-1798673028`, 5/0): 320x240/1920x1080/2560x1440/3840x2160/
+  5120x2880 measured per-role conservative PSS maxima, single-pass tree,
+  renderer working estimate, recovery PSS after worker SIGKILL, bounded capture
+  overhead (5120x2880 full-output capture returns `capture_too_large`),
+  retained snapshot bytes and cgroup memory.current/peak side by side without
+  equality claim; see `docs/performance-atlas.md` §14 and `docs/evidence.md`
+  D228.
 - [x] Remove the unstripped binary-size ceiling from the main performance gate
   (keep as a recorded diagnostic). Maintain strict budgets for authority SLOC and
   dependencies, stripped deployment size, executable code size, RSS/PSS,
@@ -1068,8 +1087,9 @@ rather than adding more.
   lifecycle complete (D225); [x] D222 §D item 5 — scoped unmodified Omarchy
   lock-screen admission complete (D226); [x] D222 §D item 6 — remaining
   daily-use commands and mouse interaction: pinned mouse drag/resize
-  bindings and interactive floating drag/resize complete (D227). Steps (3)
-  and (7)–(11) remain open.
+  bindings and interactive floating drag/resize complete (D227); [x] D222 §D
+  item 7 — resolution-aware resource accounting complete (D228). Steps (3)
+  and (8)–(11) remain open.
 - [ ] Finish the targeted corrections, then tighten the measured budgets to
   reflect deleted code (never keep stale headroom silently, never minify or
   obscure code to fit a line count). The existing TODO and Atlases govern the
@@ -1460,6 +1480,96 @@ D227 completes D222 §D item 6 for the observed stock mouse interaction:
   67,800 -> 69,000; all binary and other ceilings unchanged/passing. See
   `docs/decisions.md` D227, `docs/evidence.md` D227, `docs/contracts.md`
   §123 and `docs/architecture-budget.md` D227.
+
+## D228 — Resolution-aware resource accounting and high-resolution outputs (D222 §D item 7)
+
+D228 completes D222 §D item 7 and the D220 §C resolution measurement item.
+`OutputGeometry::new()` no longer reuses the 8 MiB individual client-surface
+snapshot limit; resource classes have separate checked limits and aggregates:
+
+- **Client surface class (unchanged).** `MAX_SURFACE_DIM=4096` and
+  `MAX_SNAPSHOT_BYTES=8 MiB` remain the per-client-surface dimension/snapshot
+  bounds (the historical name is retained and documented as client-surface
+  scope). The default aggregate client snapshot budget remains
+  `MAX_AGGREGATE_SNAPSHOT_BYTES=64 MiB` and remains overrideable with
+  `--snapshot-budget-bytes`. A 4096x4096 client snapshot is still rejected
+  before copy; client limits were not broadened.
+- **Output class.** `MAX_OUTPUT_DIM=8192`, `MAX_OUTPUT_FRAME_BYTES=64 MiB`
+  (5120x2880 = 58,982,400 B accepted with ~7.75 MiB headroom; 7680x4320 =
+  132,710,400 B rejected), and `MAX_OUTPUT_FILE_BYTES=128 MiB + 64 B` (two
+  frame slots plus the 64-byte header). Checked helpers
+  `output_frame_bytes`/`output_file_bytes`/`output_frame_fits`/
+  `output_file_fits` reject non-zero failures, overflow and over-limit values;
+  `OutputGeometry::new/parse/frame_bytes/output_file_bytes/plan_resize` use the
+  output class. Output header/pixel decode in `src/output.rs` uses the output
+  class, not the client snapshot bound.
+- **Output-sized snapshots and layers.** `SnapshotClass::{Client, Output}`
+  separates per-class dimension/byte limits (`limit_for`/`fits`). Authority
+  lock-surface commits, secure-blank/output solid snapshots and internal
+  output layers use the Output class (`Layer::validate_output`), while ordinary
+  client layers, toplevels and surface snapshots use the Client class. Layer
+  destination tile/clip coordinates are output-space bounded by
+  `MAX_OUTPUT_DIM`, so a 320x240 client tiled on a 5120x2880 output is valid
+  while client source/snapshot limits stay unchanged. Output owned snapshots
+  have a separate explicit aggregate budget
+  `MAX_AGGREGATE_OUTPUT_SNAPSHOT_BYTES = 3 * MAX_OUTPUT_FRAME_BYTES = 192 MiB`
+  (secure blank + lock surface + in-flight/retiring output snapshot); client
+  snapshots never silently consume it or vice versa. The arena budget adds up
+  to three output frames only when the configured output exceeds the client
+  envelope (`arena_budget_for_output`, capped at 256 MiB), preserving exact
+  existing small-output arena sizing. Internal solid snapshots avoid
+  materialising a full-output authority temporary `Vec`: arena writes repeat a
+  single row with stride 0 and sealed storage streams bounded ≤1 MiB chunks.
+  Status adds `client_live_snapshot_bytes`, `output_live_snapshot_bytes` and
+  `output_snapshot_budget_bytes`; diagnose schema is unchanged
+  (`field_count=76`).
+- **Capture class (independent).** Existing `MAX_CAPTURE_DIM=4096`,
+  `MAX_CAPTURE_PIXELS=8_388_608`, `MAX_CAPTURE_FILE_BYTES=25,165,888`,
+  `MAX_CAPTURE_WORKING_BYTES`, 4 pending / 64 MiB aggregate remain independent.
+  Full-output 5120x2880 capture is bounded by the capture class and returns
+  explicit `capture_too_large`; window capture is never unbounded.
+- **Rendering resources.** Software worker frame buffers (`out`, `damage`,
+  `previous`) and damage/full composition use checked `output_frame_fits`
+  bounds and allocate nothing on rejection; GL and nested workers validate
+  their frame geometry against the output class. No allocation exceeds the
+  output frame bound.
+- **Executable resolution-accounting court.** New `tests/resolution_accounting.rs`
+  (`./lab/run resolution-court`, `PIKES_RESOLUTION_COURT_TIMEOUT=900`) runs
+  release software-headless sequentially at 320x240, 1920x1080, 2560x1440,
+  3840x2160 and 5120x2880 with a real 320x240 SHM client plus real pinned Lua
+  and Hyprland adapters. It records per-role conservative PSS/RSS maxima,
+  single-pass process tree, output frame/file bytes, retained client/output
+  snapshot bytes, renderer working estimate, lock/secure-blank accounting,
+  worker-SIGKILL recovery re-measurement and connection/epoch invariants,
+  bounded window capture (`capture_too_large` at 5120x2880), cgroup
+  memory.current/peak side-by-side and reaping/oom_kill=0. Fresh run
+  `resolution-court-1798673028`: 5 PASS / 0 SKIP, 1,257 ms; raw artifacts in
+  `lab/artifacts/resolution-court-1798673028/`.
+- **Measured summary (software-headless release, Pikes-only; not a simultaneous
+  deployment peak).** Worker PSS scales with the output frame buffer
+  (2,037 → 9,833 → 16,140 → 34,167 → 59,336 KiB for 320x240 → 5120x2880),
+  authority PSS stays ~3.9 MiB, client snapshot bytes stay 307,200 B, output
+  retained snapshot bytes are 0 at steady state, lock+secure-blank output
+  snapshots are 2 frames (614,400 B → 117,964,800 B) and return to 0 after
+  unlock, and renderer working estimate is frame + retained client snapshot
+  (614,400 B → 59,289,600 B). Paired Hyprland reference remains BLOCKED (no
+  authorized reference image); no physical/GPU/input-to-photon claim.
+- **Validation (bounded lab, sequential, all oom_kill=0).**
+  `doctor-1798673589` PASS; `fmt-fix-1798673590`/`fmt-1798673595`/
+  `clippy-1798673600` PASS; focused pure tests `shell-1798673605`
+  (`resolution_accounting` 4/0/1 ignored = 1 new pure + 3 shared perf;
+  targeted lib 8/0) and `architecture_budget` `shell-1798672811` 6/0 PASS; `resolution-court-1798673028` 5/0; `test-1798673609`
+  923 passed / 0 failed / 60 ignored across 68 blocks;
+  `working-day-court-1798673084`/`-1798673123` 34/12/6/0 across 52;
+  `omarchy-court-1798673152`/`-1798673241`/`-1798673328` three 10/0;
+  `usability-court-1798673421` PASS; `lock-court-1798673434` 4/0;
+  `lua-adapter-court-1798673436` 7/0; `budget-1798673461` PASS;
+  `footprint-1798673511` `budget_verdict=yes`. `src/session/mod.rs` raw
+  6,872/6,920 (within unchanged ceiling; `create_internal_solid_snapshot`
+  consolidated into `session/snapshot.rs`). Authority 48,889/49,650 SLOC,
+  deployment 67,914/69,000; no budget ceiling revision. See
+  `docs/decisions.md` D228, `docs/evidence.md` D228, `docs/contracts.md` §124,
+  `docs/performance-atlas.md` §14 and `docs/architecture-budget.md` D228.
 
 ## P0 — required before any drop-in claim (Phase 1 / C0)
 

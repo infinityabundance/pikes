@@ -2278,9 +2278,12 @@ fn locked_hierarchy_removal_releases_child_and_never_resurrects() {
 
 #[test]
 fn locked_snapshot_budget_exhaustion_is_atomic_and_unlocks_cleanly() {
-    let lock_and_blank = 320u64 * 240 * 4 * 2;
+    // Lock-surface and secure-blank snapshots are output-class resources with
+    // their own explicit aggregate output budget; the configured snapshot
+    // budget bounds ordinary client-surface snapshots.
+    let output_lock_and_blank = 320u64 * 240 * 4 * 2;
     let parent_bytes = 100u64 * 80 * 4;
-    let budget = lock_and_blank + parent_bytes + 1024;
+    let budget = parent_bytes + 1024;
     let mut sess = SessionProc::launch_with_snapshot_budget(1000, 3000, None, Some(budget));
     sess.wait_epoch_running(1, T);
     let mut client = SurfaceClient::connect(&sess.socket_path, false).expect("connect client");
@@ -2289,6 +2292,12 @@ fn locked_snapshot_budget_exhaustion_is_atomic_and_unlocks_cleanly() {
     lock.wait_locked(T).expect("locked");
     let lock_scene = expected_scene(&[OracleLayer::solid(0, 0, 320, 240, LOCK_COL)]);
     wait_output(&sess, &lock_scene, "locked scene");
+    let locked = sess.status();
+    assert_eq!(
+        locked["output_live_snapshot_bytes"],
+        output_lock_and_blank.to_string()
+    );
+    assert_eq!(locked["client_live_snapshot_bytes"], "0");
     client
         .create_toplevel(1, "pikes.budget.parent")
         .expect("parent toplevel");
@@ -2320,7 +2329,11 @@ fn locked_snapshot_budget_exhaustion_is_atomic_and_unlocks_cleanly() {
     );
     lock.unlock_and_destroy().expect("unlock");
     sess.wait_status(
-        |s| s.get("lock_phase").is_some_and(|v| v == "unlocked"),
+        |s| {
+            s.get("lock_phase").is_some_and(|v| v == "unlocked")
+                && s.get("output_live_snapshot_bytes")
+                    .is_some_and(|v| v == "0")
+        },
         T,
         "unlocked",
     );

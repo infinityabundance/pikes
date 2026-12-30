@@ -1393,6 +1393,11 @@ pub fn run_nested_worker(
             options.width, options.height
         ));
     }
+    if crate::core::output_frame_bytes(NESTED_WIDTH, NESTED_HEIGHT) != Some(FRAME_BYTES)
+        || !crate::core::output_frame_fits(NESTED_WIDTH, NESTED_HEIGHT)
+    {
+        return Err("nested frame bytes exceed output frame bounds".to_string());
+    }
     let presenter = NestedPresenter::connect(
         input_socket.as_deref(),
         input_token.as_deref(),

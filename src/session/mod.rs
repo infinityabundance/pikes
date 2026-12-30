@@ -109,10 +109,11 @@ use crate::core::theme::{
 use crate::core::wm::{
     FullscreenMode, TileRect, Wm, WmCommand, MAX_WINDOW_OPACITY_MILLI, WORKSPACE_COUNT,
 };
+use crate::core::{arena_budget_for_output, SnapshotClass, MAX_AGGREGATE_OUTPUT_SNAPSHOT_BYTES};
 use crate::core::{
     BorderStyle, ClipRect, ConnectionId, Effect, Event, FailureReason, Layer, OutputGeometry,
     PixelFormat, SessionCore, SnapshotId, StateError, SurfaceKey, WorkerEpoch, WorkerPhase,
-    MAX_AGGREGATE_SNAPSHOT_BYTES, MAX_LAYERS, MAX_SURFACE_DIM, OUTPUT_HEIGHT, OUTPUT_WIDTH,
+    MAX_AGGREGATE_SNAPSHOT_BYTES, MAX_LAYERS, OUTPUT_HEIGHT, OUTPUT_WIDTH,
 };
 use crate::ipc::{
     recv_message_into, send_message_into, ArenaLayer, IpcError, LayerMeta, Message, PresentedStats,
@@ -440,6 +441,7 @@ pub enum SnapshotStorage {
 
 pub struct SnapshotEntry {
     pub storage: SnapshotStorage,
+    pub class: SnapshotClass,
     pub width: u32,
     pub height: u32,
     pub format: PixelFormat,
@@ -3459,83 +3461,6 @@ impl SessionState {
         self.lock_surface_records.len() >= MAX_LOCK_SURFACES
     }
 
-    fn create_internal_solid_snapshot(
-        &mut self,
-        width: u32,
-        height: u32,
-        color: [u8; 4],
-    ) -> Result<(SnapshotId, u32, u32), String> {
-        let len = (width as usize)
-            .checked_mul(height as usize)
-            .and_then(|p| p.checked_mul(4))
-            .ok_or_else(|| "internal snapshot overflow".to_string())?;
-        if len == 0 || len > crate::core::MAX_SNAPSHOT_BYTES {
-            return Err("internal snapshot over limit".to_string());
-        }
-        let row = (width as usize)
-            .checked_mul(4)
-            .ok_or_else(|| "internal row overflow".to_string())?;
-        let mut pixels = vec![0u8; len];
-        for chunk in pixels.as_chunks_mut::<4>().0 {
-            chunk.copy_from_slice(&color);
-        }
-        let storage = if self.config.in_process_presenter {
-            SnapshotStorage::Memory(pixels)
-        } else if self.config.snapshot_transport == SnapshotTransport::Arena {
-            let Some(arena) = self.arena.as_mut() else {
-                return Err("snapshot arena missing".to_string());
-            };
-            let Some((offset, alloc_len)) = arena.alloc_slot(len) else {
-                return Err("snapshot arena exhausted".to_string());
-            };
-            // SAFETY: `pixels` is a distinct allocation valid for `len` bytes;
-            // the destination arena slot was just allocated and is not published
-            // while being written; `copy_rows_volatile` handles the copy.
-            if let Err(reason) = unsafe {
-                arena.copy_rows_volatile(offset, pixels.as_ptr(), 0, row, row, height as usize)
-            } {
-                arena.free_slot(offset, alloc_len);
-                return Err(reason.to_string());
-            }
-            SnapshotStorage::Arena {
-                offset,
-                alloc_len,
-                len,
-            }
-        } else {
-            let fd = memfd_create(
-                "pikes-lock-blank",
-                MemfdFlags::CLOEXEC | MemfdFlags::ALLOW_SEALING,
-            )
-            .map_err(|e| format!("internal snapshot memfd: {e}"))?;
-            ftruncate(&fd, len as u64).map_err(|e| format!("internal snapshot truncate: {e}"))?;
-            let file = File::from(fd);
-            file.write_all_at(&pixels, 0)
-                .map_err(|e| format!("internal snapshot write: {e}"))?;
-            fcntl_add_seals(
-                &file,
-                SealFlags::SHRINK | SealFlags::GROW | SealFlags::WRITE | SealFlags::SEAL,
-            )
-            .map_err(|e| format!("internal snapshot seal: {e}"))?;
-            SnapshotStorage::Sealed(file)
-        };
-        let snapshot_id = SnapshotId(self.next_snapshot_id);
-        self.next_snapshot_id = self.next_snapshot_id.saturating_add(1);
-        self.snapshots.insert(
-            snapshot_id,
-            SnapshotEntry {
-                storage,
-                width,
-                height,
-                format: PixelFormat::Xrgb8888,
-                sent_epochs: BTreeSet::new(),
-            },
-        );
-        self.snapshot_bytes_copied = self.snapshot_bytes_copied.saturating_add(len as u64);
-        self.snapshots_created = self.snapshots_created.saturating_add(1);
-        Ok((snapshot_id, width, height))
-    }
-
     fn ensure_secure_blank_layer(&mut self) -> Option<Layer> {
         if let Some(layer) = self.secure_blank_layer {
             return Some(layer);
@@ -3951,9 +3876,9 @@ impl SessionState {
             self.complete_callbacks_now(callbacks);
             return;
         };
-        let live_bytes = self.live_snapshot_bytes();
-        let budget = self.config.snapshot_budget_bytes;
-        let snapshot_result = self.create_snapshot(buffer, live_bytes, budget);
+        let class = SnapshotClass::Output;
+        let (live_bytes, budget) = self.snapshot_accounting(class);
+        let snapshot_result = self.create_snapshot(buffer, class, live_bytes, budget);
         buffer.release();
         let (snapshot_id, width, height, format) = match snapshot_result {
             Ok(entry) => {
@@ -4773,9 +4698,9 @@ impl SessionState {
         // scene state so snapshot rejection is atomic.
         let mut new_snapshot: Option<(SnapshotId, u32, u32, PixelFormat)> = None;
         if let Some(BufferAssignment::NewBuffer(buffer)) = &buffer {
-            let live_bytes = self.live_snapshot_bytes();
-            let budget = self.config.snapshot_budget_bytes;
-            let result = self.create_snapshot(buffer, live_bytes, budget);
+            let class = SnapshotClass::Client;
+            let (live_bytes, budget) = self.snapshot_accounting(class);
+            let result = self.create_snapshot(buffer, class, live_bytes, budget);
             buffer.release();
             match result {
                 Ok(entry) => {
@@ -5030,9 +4955,9 @@ impl SessionState {
                 self.unmap_surface_key(key);
             }
             BufferAssignment::NewBuffer(buffer) => {
-                let live_bytes = self.live_snapshot_bytes();
-                let budget = self.config.snapshot_budget_bytes;
-                let snapshot_result = self.create_snapshot(&buffer, live_bytes, budget);
+                let class = SnapshotClass::Client;
+                let (live_bytes, budget) = self.snapshot_accounting(class);
+                let snapshot_result = self.create_snapshot(&buffer, class, live_bytes, budget);
                 // Authority owns an immutable copy now; client buffer is free.
                 buffer.release();
                 match snapshot_result {
@@ -5258,10 +5183,26 @@ impl SessionState {
         }
     }
 
+    fn live_snapshot_bytes_for(&self, class: SnapshotClass) -> u64 {
+        self.snapshots
+            .values()
+            .filter(|entry| entry.class == class)
+            .fold(0u64, |acc, entry| acc.saturating_add(entry.byte_len()))
+    }
+
     fn live_snapshot_bytes(&self) -> u64 {
         self.snapshots
             .values()
             .fold(0u64, |acc, entry| acc.saturating_add(entry.byte_len()))
+    }
+
+    fn snapshot_accounting(&self, class: SnapshotClass) -> (u64, u64) {
+        let live = self.live_snapshot_bytes_for(class);
+        let budget = match class {
+            SnapshotClass::Client => self.config.snapshot_budget_bytes,
+            SnapshotClass::Output => MAX_AGGREGATE_OUTPUT_SNAPSHOT_BYTES,
+        };
+        (live, budget)
     }
 
     fn worker_busy(&self) -> bool {
@@ -5860,7 +5801,11 @@ pub fn run_session(mut config: SessionConfig) -> Result<(), String> {
     let mut display = Display::<SessionState>::new().map_err(|e| format!("display: {e}"))?;
     let dh = display.handle();
     let arena = if config.snapshot_transport == SnapshotTransport::Arena {
-        let capacity = arena_capacity(config.snapshot_budget_bytes);
+        let capacity = arena_capacity(arena_budget_for_output(
+            config.snapshot_budget_bytes,
+            config.output_width,
+            config.output_height,
+        ));
         Some(AuthorityArena::create(capacity).map_err(|e| format!("create snapshot arena: {e}"))?)
     } else {
         None
@@ -6445,7 +6390,11 @@ mod tests {
         let mut config = SessionConfig::new(runtime_dir.clone());
         config.snapshot_transport = SnapshotTransport::Arena;
         config.snapshot_budget_bytes = 64 * 1024;
-        let capacity = arena_capacity(config.snapshot_budget_bytes);
+        let capacity = arena_capacity(arena_budget_for_output(
+            config.snapshot_budget_bytes,
+            config.output_width,
+            config.output_height,
+        ));
         let arena = Some(AuthorityArena::create(capacity).expect("unit arena"));
         let compositor_state = CompositorState::new::<SessionState>(&dh);
         let shm_state = ShmState::new::<SessionState>(&dh, []);
@@ -6699,6 +6648,7 @@ mod tests {
                     alloc_len,
                     len,
                 },
+                class: SnapshotClass::Client,
                 width: 4,
                 height: 4,
                 format: PixelFormat::Xrgb8888,
@@ -6773,6 +6723,7 @@ mod tests {
                     alloc_len: alloc_len2,
                     len,
                 },
+                class: SnapshotClass::Client,
                 width: 4,
                 height: 4,
                 format: PixelFormat::Xrgb8888,
@@ -6826,6 +6777,7 @@ mod tests {
                     alloc_len: alloc_len3,
                     len,
                 },
+                class: SnapshotClass::Client,
                 width: 4,
                 height: 4,
                 format: PixelFormat::Xrgb8888,

@@ -14632,3 +14632,62 @@ IPC request coverage baseline (D224)
   `pikes_only`, software-headless 320x240.
   See `docs/decisions.md` D227, `docs/evidence.md` D227 and
   `docs/architecture-budget.md` D227.
+
+## 124. Resolution-aware resource accounting and high-resolution outputs (D228)
+
+- **Resource classes are distinct and checked.** Client surfaces keep
+  `MAX_SURFACE_DIM=4096` per axis and `MAX_SNAPSHOT_BYTES=8 MiB` per snapshot
+  (historical name retained; client-surface scope), with the default aggregate
+  client snapshot budget `MAX_AGGREGATE_SNAPSHOT_BYTES=64 MiB` (overrideable by
+  `--snapshot-budget-bytes`). Outputs use `MAX_OUTPUT_DIM=8192` per axis,
+  `MAX_OUTPUT_FRAME_BYTES=64 MiB` per XRGB8888 frame and
+  `MAX_OUTPUT_FILE_BYTES = 2 * MAX_OUTPUT_FRAME_BYTES + 64` (128 MiB + 64 B)
+  for the double-buffered output file. Checked helpers `output_frame_bytes`,
+  `output_file_bytes`, `output_frame_fits` and `output_file_fits` reject
+  nonpositive dimensions, overflow and over-limit values;
+  `OutputGeometry::new/parse/frame_bytes/output_file_bytes/plan_resize` use the
+  output class. 5120x2880 (58,982,400 B/frame, 117,964,864 B file) is accepted;
+  7680x4320 (132,710,400 B/frame) is explicitly rejected. Output header/pixel
+  decode and file length validation use the output class, not the client
+  snapshot bound. Capture remains its own independent class
+  (`MAX_CAPTURE_DIM=4096`, `MAX_CAPTURE_PIXELS=8_388_608`, file ≤25,165,888 B,
+  working memory ≤`MAX_CAPTURE_WORKING_BYTES`, 4 pending / 64 MiB aggregate);
+  full-output 5120x2880 capture returns `capture_too_large`.
+- **Snapshot classes, layers and aggregates.** `SnapshotClass::{Client, Output}`
+  exposes class `max_dim`/`max_bytes`/`limit_for`/`fits`; ordinary client
+  layers/toplevels/surface snapshots acquire under Client, while lock-surface
+  commits, the secure-blank/internal output solid snapshot and internal output
+  layers use Output. Layer source bounds/bytes follow the selected class while
+  destination tile/clip coordinates are output-space bounded by
+  `MAX_OUTPUT_DIM` (so a 320x240 client tiled on 5120x2880 is valid without
+  broadening client snapshot limits). Output-owned snapshots are bounded by a
+  separate explicit aggregate `MAX_AGGREGATE_OUTPUT_SNAPSHOT_BYTES = 3 *
+  MAX_OUTPUT_FRAME_BYTES = 192 MiB`; the client aggregate never pays for output
+  lock/blank snapshots and vice versa. Arena capacity is the configured client
+  budget plus up to three output frames only when the output exceeds the
+  client snapshot envelope (`arena_budget_for_output`, capped at 256 MiB);
+  small outputs keep prior arena sizing. Authority internal solid snapshots do
+  not allocate a full-output temporary buffer (arena row repeat with stride 0;
+  sealed bounded ≤1 MiB streaming chunks). Status carries additive
+  `client_live_snapshot_bytes`, `output_live_snapshot_bytes` and
+  `output_snapshot_budget_bytes`; the diagnose schema is unchanged
+  (`field_count=76`).
+- **Rendering resources.** Software worker frame buffers (`out`, `damage`,
+  `previous`), full/damage composition and frame composer reject geometry that
+  does not satisfy `output_frame_fits` before allocating; GL worker
+  construction/readback and nested worker geometry use checked output bounds.
+- **Verification contract.** Pure unit/integration tests cover accepted
+  320x240/1920x1080/2560x1440/3840x2160/5120x2880 geometries,
+  zero/overflow/over-dimension/over-frame rejection, client >8 MiB rejection
+  even when output allows, output-sized internal layer acceptance, independent
+  capture limits, output file bounds, renderer buffer arithmetic and aggregate
+  policy. `./lab/run resolution-court` (`tests/resolution_accounting.rs`,
+  release software-headless, sequential) measures real 320x240 SHM client +
+  pinned Lua/Hyprland adapters at all five resolutions: per-role conservative
+  PSS/RSS maxima, single-pass tree, output frame/file bytes, retained
+  snapshot bytes, renderer working estimate, lock/secure-blank accounting,
+  worker-SIGKILL recovery re-measurement with connection/epoch invariants,
+  bounded window capture, cgroup memory.current/peak side-by-side without
+  equality claim, reaping and oom_kill=0. Fresh `resolution-court-1798673028`
+  is 5/0; non-claims: no runtime output resize, no physical/GPU or paired
+  Hyprland differential claim.

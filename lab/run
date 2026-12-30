@@ -1067,6 +1067,14 @@ cmd_perf_baseline() {
         cargo test --locked --offline --features lab-hooks -j "$PIKES_CARGO_JOBS" --release --test perf_baseline -- --ignored --test-threads=1 --nocapture
 }
 
+cmd_resolution_court() {
+    require_image; compute_budget; refuse_budget; check_disk
+    [ -f "$ROOT/Cargo.toml" ] || die "no Cargo.toml in repository yet"
+    _out="$(artifact_dir resolution-court)"
+    run_bounded "resolution-court" "$PIKES_IMAGE_TAG" "1000:1000" "none" "$PIKES_RESOLUTION_COURT_TIMEOUT" "$_out" "ro" -- \
+        cargo test --locked --offline --features lab-hooks -j "$PIKES_CARGO_JOBS" --release --test resolution_accounting -- --ignored --test-threads=1 --nocapture
+}
+
 cmd_session_fallback_court() {
     require_image; compute_budget; refuse_budget; check_disk
     [ -f "$ROOT/Cargo.toml" ] || die "no Cargo.toml in repository yet"
@@ -2885,6 +2893,7 @@ case "$cmd" in
     native-commands-court) cmd_native_commands_court "$@" ;;
     perf-court) cmd_perf_court "$@" ;;
     perf-baseline) cmd_perf_baseline "$@" ;;
+    resolution-court) cmd_resolution_court "$@" ;;
     session-fallback-court) cmd_session_fallback_court "$@" ;;
     faults-extended) cmd_faults_extended "$@" ;;
     primitives-campaign) cmd_primitives_campaign "$@" ;;
@@ -3021,6 +3030,18 @@ commands:
               key=value + human artifacts; paired Hyprland reference BLOCKED
               (no authorized pinned reference image), no physical/input-to-
               photon claim
+  resolution-court  run the bounded resolution-aware resource accounting
+              court (release, Pikes-only, software-headless) at 320x240,
+              1920x1080, 2560x1440, 3840x2160 and 5120x2880: real pinned Omarchy
+              Lua config through the external Lua adapter + Hyprland IPC adapter
+              + a real 320x240 Wayland SHM fixture client; measures authority,
+              worker and adapter process-tree PSS/RSS (conservative per-role
+              maxima), output frame/file bytes, retained client and output
+              snapshot bytes, renderer working-buffer estimate, output-sized
+              lock/secure-blank accounting, worker SIGKILL recovery PSS,
+              bounded window-capture overhead and cgroup memory.current/
+              memory.peak side by side; emits key=value + human artifacts; no
+              physical/GPU/differential claim
   session-fallback-court  run the P0 separate session-supervisor contract
               court: fresh-auth startup fallback (contract-only), production
               fallback environment preservation, non-destructive health probes,

@@ -131,13 +131,10 @@ impl OutputHeader {
         if self.format != OUTPUT_FORMAT_XRGB8888 {
             return None;
         }
-        let pixels = (self.width as usize)
-            .checked_mul(self.height as usize)?
-            .checked_mul(4)?;
-        if pixels > crate::core::MAX_SNAPSHOT_BYTES {
+        if !crate::core::output_frame_fits(self.width, self.height) {
             return None;
         }
-        Some(pixels)
+        crate::core::output_frame_bytes(self.width, self.height)
     }
 }
 
@@ -151,9 +148,10 @@ fn record_checksum(bytes: &[u8; OUTPUT_HEADER_LEN]) -> u64 {
 }
 
 fn file_len_for_pixels(pixels: usize) -> Option<usize> {
-    pixels
+    let total = pixels
         .checked_mul(OUTPUT_SLOT_COUNT)?
-        .checked_add(OUTPUT_HEADER_LEN)
+        .checked_add(OUTPUT_HEADER_LEN)?;
+    (total <= crate::core::MAX_OUTPUT_FILE_BYTES).then_some(total)
 }
 
 fn slot_offset(slot: u8, slot_bytes: usize) -> Option<usize> {
@@ -541,6 +539,33 @@ mod tests {
         let err = write_frame(&file, &zero_seq, &image(0)).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn header_pixel_and_file_bounds_use_output_class_not_client_snapshot_limit() {
+        for (w, h) in [(1920, 1080), (2560, 1440), (3840, 2160), (5120, 2880)] {
+            let header = OutputHeader::invalid(0, w, h);
+            let pixels = header
+                .pixel_bytes()
+                .expect("output header geometry accepted");
+            assert_eq!(pixels, crate::core::output_frame_bytes(w, h).unwrap());
+            assert_eq!(
+                file_len_for_pixels(pixels),
+                Some(OUTPUT_HEADER_LEN + OUTPUT_SLOT_COUNT * pixels)
+            );
+        }
+        assert_eq!(
+            OutputHeader::invalid(0, 5120, 2880).pixel_bytes(),
+            Some(58_982_400)
+        );
+        assert_eq!(OutputHeader::invalid(0, 7680, 4320).pixel_bytes(), None);
+        assert_eq!(OutputHeader::invalid(0, 8193, 1).pixel_bytes(), None);
+        assert_eq!(OutputHeader::invalid(0, 4096, 4097).pixel_bytes(), None);
+        assert_eq!(OutputHeader::invalid(0, 0, 1).pixel_bytes(), None);
+        assert_eq!(file_len_for_pixels(58_982_400), Some(117_964_864));
+        let mut wrong = OutputHeader::invalid(0, 4, 2);
+        wrong.format = 7;
+        assert_eq!(wrong.pixel_bytes(), None);
     }
 
     #[test]
