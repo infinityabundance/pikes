@@ -1290,6 +1290,21 @@ config/animation effects and physical/drop-in claim remain OPEN. See
 `docs/contracts.md` §115, `docs/decisions.md` D215 and `docs/evidence.md`
 D215.
 
+**D217 Performance Atlas baseline evidence-surface update:** added the bounded
+Pikes-only whole-deployment baseline court `./lab/run perf-baseline`
+(`perf-baseline-1798635120`/`-1798635125`, both PASS). It verifies real pinned
+config (230/84/95/51 records + 14 startup stubs once), real Lua/Hypr adapters,
+real GTK3/foot clients, geometry/frame/input/reload/capture/pixel-traffic
+oracles, then records verified 7-pid process-tree PSS/RSS/USS/shared/private
+(totals 32,985/46,888/26,572 and 32,684/46,972/25,956 KiB), 1000 ms idle
+661,467/20 and 793,056/20 ns/ctx, startup/window/frame/input/capture/reload
+distributions and the 4,800 B changed vs 60,900 B damage vs 307,264 B
+full-frame-write pixel baseline. No production/compatibility behaviour, budget
+or gate changed; paired Hyprland comparison remains **BLOCKED** and physical/
+input-to-photon claims remain absent. See `docs/contracts.md` §116,
+`docs/decisions.md` D217, `docs/evidence.md` D217 and
+`docs/performance-atlas.md` §7.
+
 ## B.5 Profile change policy
 
 - Both contracts are closed and versioned. Adding a supported surface,

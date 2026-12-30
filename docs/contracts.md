@@ -13754,3 +13754,101 @@ accelerated paths.
   graceful quit. Remaining: multi-output monitor focus/removed transitions,
   runtime workspace-rule/config/animation effects, placements for
   `exec_cmd` options, and physical/drop-in scope stay open/not claimed.
+
+## 116. Executable Performance Atlas baseline: whole-deployment measurement court (D217)
+
+- **Command and artifact contract.** `./lab/run perf-baseline` runs
+  `tests/perf_baseline.rs::whole_deployment_performance_baseline_court`
+  (`#[ignore]`, release profile, `--features lab-hooks`, offline, bounded
+  `PIKES_PERF_BASELINE_TIMEOUT=600`) in the pinned laboratory image. It writes
+  ordered `key=value` lines to `perf-baseline-summary.txt` and a human summary
+  to `perf-baseline-human.txt` under the lab artifact directory, prints the
+  human summary and both artifact paths, and exits non-zero if any correctness
+  oracle or bounded idle/cgroup/cleanup assertion fails. The court is
+  lab/test-only and adds no production compositor source, hooks, dependency or
+  budget revision.
+- **Real deployment under test.** The court starts a real bounded
+  software-headless 320x240 authority + separate software presentation worker
+  with the M1.2 WM, private input-source IPC, trusted controller (`input`
+  capability), trusted capture controller and empty data-control allowlist. It
+  spawns the real external Lua adapter (`pikes-compat-lua`, trusted load of a
+  byte-identical private copy of the pinned `/usr/share/omarchy/config/hypr`
+  config with the shared Omarchy autostart-stub mirror), the real external
+  Hyprland IPC adapter (`pikes-compat-hypr`, default interval, private runtime
+  signature), a compiled real GTK3 3.24.52 fixture client and a real unmodified
+  foot 1.29.0 terminal with its PTY fixture child. Nothing on the host is used
+  and no unrelated process is sampled.
+- **Correctness oracles first (no measurement-only run).** Before any metric
+  is accepted the court asserts: adapter/config install `records=230 native=84
+  aliases=95 globals=51 skipped=22`, `bindings_rejected=0`, the pinned startup
+  stub set ran once (14 stub commands, `omarchy-launch-shell` count 1), Hyprland
+  `j/status` reports `{"configProvider":"lua"}` and `j/monitors` reports
+  320x240; real GTK/foot windows map with positive, in-bounds, pairwise
+  disjoint 320x240 tile geometry matching Hyprland `j/clients` pid/address/
+  class/size; the worker-published output header reports epoch, 320x240 and the
+  current worker pid; a deterministic 40x30 client frame matches exact
+  inner-rectangle pixels; real GTK pointer-click + key input yields the app-log
+  oracle `entry=a`; broker key events, `synthetic-key` ctl events and
+  `ControlCommand::Input` agent key taps all reach the targeted client with
+  modifier/held-state cleanup; five real-worker captures return bounded
+  `ppm_p6` images with matching dimensions/hash and `fresh_worker`/
+  `presentation_worker` metadata; three Lua adapter reloads advance
+  `bindings_generation` 1->4 while retaining the 230/84/95/51 record counts,
+  clear config error, keep both adapters alive and do **not** replay startup
+  stubs. A bounded quiescence settle prevents pending Lua rule/callback work
+  from polluting measured status deltas.
+- **Verified process-tree measurement.** Roles are admitted only after
+  identity checks: authority (`pikes session` cmdline + runtime dir, parent
+  test process), worker (`status.worker_pid`, authority parent, `worker` and
+  `320x240` argv, exact `--epoch` match), Lua adapter (binary/runtime/config/
+  home cmdline), Hypr adapter (binary/runtime/signature cmdline), GTK client
+  (fixture binary + runtime log cmdline), foot client (`foot`, runtime, fixture
+  cmdline) and foot PTY child (foot parent + fixture proof cmdline). The
+  artifact records the exact PID set and role labels. Per-process and total
+  PSS/RSS/USS/shared/private are parsed from `/proc/<pid>/smaps_rollup` as the
+  per-field maximum over 3 bounded samples 10 ms apart; missing/malformed
+  required fields are hard errors (never zero-filled).
+- **Idle verification.** Over a 1000 ms window with no authority polling the
+  court samples per-role `/proc/<pid>/task/*/schedstat` runtime nanoseconds
+  (with `/proc/<pid>/stat` ticks fallback) and per-task context switches
+  before/after, plus the combined authority+worker+adapter total. It asserts
+  regression bounds for authority (<=10 ms / <=20 ctx), worker (<=10 ms /
+  <=20 ctx), Lua adapter (<=3 ms / <=35 ctx), Hypr adapter (<=5 ms / <=20 ctx)
+  and the combined group (<=10 ms / <=75 ctx); no new polling is introduced.
+- **Timing distribution contract.** Small bounded samples (counts: startup 1
+  each, window map/first frame 2, deterministic frame present 20, broker input
+  12, ctl input 12, agent input 6, capture 5, reload 3) are reported with
+  sample count, median, p95, p99 and worst in microseconds using nearest-rank
+  percentiles. Window-map/first-frame timing includes harness control IPC and
+  5 ms poll granularity; all values are bounded-VM software-headless baseline
+  timings, not physical or real-time guarantees. Startup covers authority
+  launch/ready, Lua adapter configured, Hypr adapter ready and combined
+  deployment readiness; frame timing verifies exact inner-rectangle pixels for
+  each measured update; input timing covers trusted input-source broker, lab
+  synthetic-key ctl and agent `ControlCommand::Input`; reload timing is the
+  real bounded Lua adapter reload transaction; capture timing is the real
+  per-window capture round-trip with descriptor verification.
+- **Pixel-traffic baseline.** For the deterministic partial-damage update the
+  court records observed `worker_composed_pixels`/`snapshot_bytes_copied`
+  deltas and the fixed software output publication geometry. Measured result:
+  4,800 B changed/snapshot payload, 15,225 px (60,900 B) worker damage
+  rectangle (145x105 tile+border under pinned border 2), 76,800 px (307,200 B)
+  full-frame pixel payload written per present (+64 B header = 307,264 B),
+  ratio 5.044x, output file 614,464 B. Nested-presenter full-frame bytes are
+  explicitly `NOT_MEASURED` (`nested presenter is not active in the
+  software-headless deployment baseline`); no production instrument/counter
+  was added and no number is fabricated.
+- **Scope and honesty labels.** Artifacts carry `claim=pikes_only`,
+  `backend=software-headless`, 320x240, release profile, `presenter=worker`,
+  `worker_presenter=software`, `snapshot_transport=copy`,
+  `hyprland_reference=BLOCKED`, `paired_comparison=BLOCKED` (reason: no
+  authorized pinned reference image), `physical_display_claim=NO`,
+  `input_to_photon_claim=NO` and bound-scope text. Cgroup `memory.max`,
+  `memory.peak`/`current` before/after, `memory.events` `oom_kill`/`oom` deltas
+  and cleanup-all-reaped are recorded and asserted (delta `oom_kill=0`).
+  Paired Hyprland comparison, supervisor-inclusive/whole-session identical-
+  services measurement, full benchmark matrix, multi-output/GPU/physical
+  claims and performance improvements remain open/blocked. Pure `/proc`,
+  timing, pixel-traffic and summary-format helpers live in
+  `tests/common/perf.rs` and are covered by five default-suite tests in
+  `tests/perf_baseline.rs` (no runtime/syscall dependency).

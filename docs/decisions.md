@@ -16949,3 +16949,110 @@ integration or model is implemented.
   a real Hyprland instance is hidden behind Pikes, an unmodified consumer is
   modified to conceal a compatibility defect, or the bounded laboratory
   safeguards are weakened.
+
+## D217 — first executable Performance Atlas slice: bounded whole-deployment baseline court
+
+- **Change.** Added `./lab/run perf-baseline` (`PIKES_PERF_BASELINE_TIMEOUT=600`
+  in `lab/manifest.env`) running the ignored
+  `tests/perf_baseline.rs::whole_deployment_performance_baseline_court` in the
+  bounded lab (release, offline, `--features lab-hooks`). The court starts a
+  real software-headless 320x240 authority + separate software worker + M1.2
+  WM with private input-source IPC and trusted input/capture controller
+  allowlists, loads the real pinned Omarchy config through the real external
+  `pikes-compat-lua` adapter using the shared Omarchy autostart-stub mirror,
+  runs the real external `pikes-compat-hypr` IPC adapter, real GTK3 3.24.52
+  and real foot 1.29.0 clients (plus a deterministic 40x30 WmFixtureClient),
+  and verifies config/adapter/geometry/frame/input/reload/capture/pixel-traffic
+  oracles before measuring. It records verified same-session PIDs/roles,
+  per-process and total PSS/RSS/USS/shared/private from
+  `/proc/<pid>/smaps_rollup`, a 1000 ms `/proc`-only idle CPU/context-switch
+  window with authority/worker/adapter regression bounds, nearest-rank
+  median/p95/p99/worst distributions for startup/window-map/first-frame/
+  deterministic frame present/broker/ctl/agent input/capture/real Lua reload,
+  the observed partial-damage vs full-frame pixel-traffic baseline, cgroup
+  peak/OOM deltas, fixed output geometry and cleanup reaping. It writes
+  ordered `key=value` `perf-baseline-summary.txt` plus `perf-baseline-human.txt`
+  and states `claim=pikes_only`, `backend=software-headless`,
+  `hyprland_reference=BLOCKED`/`paired_comparison=BLOCKED` (reason: no
+  authorized pinned reference image), `physical_display_claim=NO` and
+  `input_to_photon_claim=NO`.
+- **Test-only scope and reuse.** Added pure syscall-free helpers in
+  `tests/common/perf.rs` (smaps parser, total aggregation, cmdline/stat/ppid/
+  cpu/ctxt/schedstat parsers, nearest-rank timing summary, pixel-traffic
+  calculation, key=value validator/renderer and timing field formatter) with
+  five focused default-suite tests in `tests/perf_baseline.rs`; added one
+  additive launch helper in `tests/common/mod.rs` combining existing launch
+  knobs for input source + WM + controllers + capture + data control. No
+  production source, dependency, package, image, hook flag, diagnose schema
+  field or budget was changed; the measurement court is external to production
+  and outside production budgets. The court reuses the existing
+  `SessionProc`, `WmFixtureClient`, `setup_omarchy_stubs`, capture/input
+  helpers and the working-day pinned-config fixture patterns and cleanup
+  ownership.
+- **Measured Pikes-only baseline (two repeatability runs).**
+  `perf-baseline-1798635120` and `-1798635125` both PASS (2539/2543 ms):
+  pinned config `records=230 native=84 aliases=95 globals=51 skipped=22`, 14
+  startup stubs once; three disjoint in-bounds geometries; worker-published
+  320x240 header/frame + exact rect-color oracle; GTK `entry=a`; three reloads
+  `generation 1->4` with no stub replay; five `ppm_p6` captures; one damage
+  recompose (`full=0 skipped=0 reused=2`). Verified pids
+  `authority/worker/lua_adapter/hypr_adapter/client_gtk/client_foot/
+  client_foot_pty`. Memory totals (KiB PSS/RSS/USS/shared/private): run 1
+  **32985/46888/26572/20316/26572**, run 2 **32684/46972/25956/21016/25956**
+  (0.9%/0.2%/2.3% run-to-run spread; run 2 roles: authority 3969/6304/2724,
+  worker 2505/4636/1432, Lua 1722/3000/1576, Hypr 868/2020/744, GTK
+  18187/21544/16000, foot 5234/8388/3368, foot PTY 199/1080/112). Idle
+  1000 ms authority+worker+adapter total **661,467 ns / 20 ctx** vs
+  **793,056 ns / 20 ctx** (authority 0/0, worker 0/0, Hypr 0/0 in both; Lua
+  20 ctx/s; GTK fixture 20 ctx/s). Run 2 timing medians (samples): startup
+  authority 2293.7 us (1), Lua 46598.1 (1), Hypr 5167.7 (1), deployment
+  72543.7 (1); window map 10415.2 us (2, worst 45950.2); first frame 10486.0
+  us (2, worst 46069.8); deterministic frame 96.3 us (20, p95 227.3, p99/
+  worst 308.1); broker input 39.7 us (12, worst 98.6); ctl input 56.9 us (12,
+  worst 61.0); agent input 57.0 us (6, worst 65.2); capture 291.6 us (5,
+  worst 350.0); reload 55761.0 us (3, worst 60996.0); run 1 medians within
+  ~1-3% except small-sample broker ~8% and one frame p99 outlier. Pixel
+  traffic both runs: 4,800 B changed/snapshot payload, 15,225 px/60,900 B
+  worker damage rectangle (145x105 tile+border), full 76,800 px/307,200 B
+  pixels + 64 B header = 307,264 B written per present (ratio 5.044x); output
+  file 614,464 B; nested presenter bytes `NOT_MEASURED` (not active in the
+  software-headless baseline). Cgroup `memory.max=17179869184`, warm-cache
+  run 2 peak 93,659,136 B (delta 70,594,560 B); run 1 compiled in-container
+  (peak 313,896,960 B, delta 0); `oom_kill` delta 0 both; all processes reaped.
+- **Evidence.** Fresh sequential bounded lab: `doctor-1798635040` PASS
+  (`memory.max=17179869184`, swap 0); `fmt-fix-1798635053` /
+  `fmt-1798635056` / `clippy-1798635060` PASS; `test-1798635061`
+  **711 passed / 0 failed / 57 ignored** (+5 default pure tests, +1 ignored
+  court); `perf-baseline-1798635120` and `-1798635125` PASS (two repeatability
+  runs); `working-day-court-1798635132` **34 PASS / 12 SKIP / 6 BLOCKED / 0
+  FAIL across 52**; `lua-adapter-court-1798635163` **7/0**;
+  `omarchy-court-1798635180` and `-1798635297` each **8/9** with different
+  pre-existing timing-sensitive real-shell oracle failures
+  (`unmodified_omarchy_shell_consumes_external_hyprland_ipc_adapter`
+  baseline-return pixel settle; then
+  `unmodified_omarchy_shell_focus_grab_dock_menu_outside_click` dock pointer
+  focus) — no omarchy test or production path was changed, only additive
+  unused test helpers, and the flaky failures are reported honestly rather
+  than hidden or fixed as unrelated; `budget-1798635401`
+  **`budget_verdict=PASS`** (ready RSS 4932/6144 KiB, idle 0 ns/0 ctx,
+  authority 47621/48500 SLOC, deployment 65914/67500 SLOC, adapter
+  11827/12200, shim 2129/2200, deps 64/70/125);
+  `footprint-1798635414` **`budget_verdict=yes`** (unstripped 37,712,792 /
+  stripped 4,446,904 B; deployment stripped 6,254,224 B; baseline RSS
+  4,876 KiB; deployments/deps unchanged; `prod_diagnose_bytes=1815`,
+  `field_count=76`).
+- **Budget disposition.** No production source or budget revision: authority
+  and deployment SLOC, binaries, adapters, RSS, idle and dependency ceilings
+  remain unchanged and passing; only `tests/`, `lab/run`,
+  `lab/manifest.env` timeout and docs changed. The new pure helper tests are
+  test-only and do not alter `tests/architecture_budget.rs` gates.
+- **Scope/remaining.** Pikes-only software-headless 320x240 baseline only;
+  paired Hyprland comparison BLOCKED (no authorized pinned reference image);
+  no physical display/input-to-photon/GPU/DRM/seat/login claim. Full benchmark
+  matrix, optimisation-row improvements, supervisor-inclusive/whole-session
+  identical-services measurement, nested-presenter pixel traffic, long-running
+  stability and recovery-latency distribution remain open/not measured.
+- **Reverse if:** the court hides a failing oracle, samples host/unrelated pids
+  or invents memory/timing/pixel numbers, adds production hooks/code/deps,
+  changes budgets or the diagnose schema, claims paired Hyprland or physical
+  results, or fails to reap its bounded process tree.

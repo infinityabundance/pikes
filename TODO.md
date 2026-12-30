@@ -8,22 +8,25 @@ with contracts in [`docs/contracts.md`](docs/contracts.md) and the
 Laboratory/Target profiles and gates in
 [`docs/compatibility-profile.md`](docs/compatibility-profile.md).
 
-**Status today (D216):** bounded software-headless laboratory implementation
+**Status today (D217):** bounded software-headless laboratory implementation
 only; drop-in compatibility and the final **Omarchy powered by Pikes**
 distribution remain targets and all Target gates remain **OPEN / NOT MET**.
 The working-day court (`./lab/run working-day-court`,
 `tests/working_day_court.rs`) records **34 PASS / 12 SKIP / 6 BLOCKED / 0 FAIL**
 across 52 scenarios, all PASS lines `claim=pikes_only` software-headless
-320x240. Default suite is **706 passed / 0 failed / 56 ignored** (D215);
-D212–D215 closed the lock reporting, pointer focus, key repeat, Num Lock,
-truthful Lua acknowledgements/eval receive deadline/window-rule dimensions,
-runtime named rules/open rules/cascade and startup hooks/`hl.env`/deferred event
-items. Evidence: [docs/evidence.md D215](docs/evidence.md), contracts §112–§115,
-decisions D212–D215. The exhaustive mandatory reviewer programme (D211) and
-the performance/distribution programme (D216, below) remain open except where
-explicitly ticked with fresh lab evidence. No claim of differential Hyprland
-parity, stock Omarchy certification, physical GPU/DRM/seat/login, or
-browser/portal/service compatibility.
+320x240. Default suite is **711 passed / 0 failed / 57 ignored** (D217; +5
+pure helper tests, +1 ignored baseline court); D217 adds the first executable
+Performance Atlas slice (`./lab/run perf-baseline`, Pikes-only whole-deployment
+baseline; paired Hyprland reference BLOCKED) and D212–D215 closed lock
+reporting, pointer focus, key repeat, Num Lock, truthful Lua acknowledgements/
+eval receive deadline/window-rule dimensions, runtime named rules/open rules/
+cascade and startup hooks/`hl.env`/deferred event items. Evidence:
+[docs/evidence.md D217](docs/evidence.md), contracts §116, decisions D217. The
+exhaustive mandatory reviewer programme (D211) and the performance/distribution
+programme (D216, below) remain open except where explicitly ticked with fresh
+lab evidence. No claim of differential Hyprland parity, stock Omarchy
+certification, physical GPU/DRM/seat/login, or browser/portal/service
+compatibility.
 
 ## D211 — exhaustive reviewer programme (mandatory; nothing here is optional)
 
@@ -454,6 +457,16 @@ helps close existing requirements. Nothing here is optional.
 - [ ] Whole-compositor process-tree measurement (authority + workers + adapters +
   supervisor) and whole-session measurement with identical Omarchy services;
   never equate authority-ready RSS with total session memory.
+  - [x] D217 bounded Pikes-only deployment baseline harness (idle/startup/input/
+    frame baseline): `./lab/run perf-baseline` verifies config/adapter/geometry/
+    frame/input/reload/capture/pixel-traffic oracles, measures verified
+    same-session authority+worker+Lua/Hypr adapters+real GTK3/foot client PSS/
+    RSS/USS/shared/private, 1000 ms idle CPU/context switches, startup/window/
+    first-frame/frame/input/agent/capture/reload distributions and the
+    partial-damage vs full-frame pixel-traffic baseline
+    (`perf-baseline-1798635120`/`-1798635125`, `claim=pikes_only`
+    software-headless 320x240; paired Hyprland BLOCKED). Supervisor-inclusive
+    and whole-session identical-services measurement remain open.
 - [ ] Benchmark matrix (Pikes vs pinned Hyprland, same Docker VM, equivalent
   functionality/quality, paired/interleaved runs, report median/p95/p99/worst,
   record losses as carefully as wins): idle desktop (CPU/wakeups/whole-session

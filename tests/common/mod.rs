@@ -39,6 +39,7 @@ use wayland_protocols_wlr::layer_shell::v1::client::{zwlr_layer_shell_v1, zwlr_l
 
 pub mod capture;
 pub mod data_control;
+pub mod perf;
 pub mod surface;
 
 /// Startup commands executed by the pinned Omarchy `default/hypr/autostart.lua`
@@ -1043,6 +1044,26 @@ impl SessionProc {
         spec.wm = true;
         spec.controller_specs = controller_specs.to_vec();
         spec.trusted_data_control = allowlist.to_vec();
+        Self::launch_internal(spec)
+    }
+
+    /// Launch with private input-source IPC, the M1.2 WM, explicit trusted
+    /// controllers, an explicit capture-controller allowlist and data-control
+    /// allowlist (bounded Performance Atlas deployment baseline, D217).
+    pub fn launch_with_input_source_wm_controllers_capture_and_data_control(
+        stall_ms: u64,
+        retire_ms: u64,
+        controller_specs: &[String],
+        capture_controllers: &[PathBuf],
+        data_control_allowlist: &[PathBuf],
+    ) -> Self {
+        let mut spec = LaunchSpec::new(stall_ms, retire_ms);
+        spec.input_source = true;
+        spec.trusted_input_sources = default_trusted_input_sources();
+        spec.wm = true;
+        spec.controller_specs = controller_specs.to_vec();
+        spec.capture_controllers = capture_controllers.to_vec();
+        spec.trusted_data_control = data_control_allowlist.to_vec();
         Self::launch_internal(spec)
     }
 

@@ -1052,6 +1052,14 @@ cmd_perf_court() {
         cargo test --locked --offline --features lab-hooks -j "$PIKES_CARGO_JOBS" --release --test perf_court -- --ignored --test-threads=1 --nocapture
 }
 
+cmd_perf_baseline() {
+    require_image; compute_budget; refuse_budget; check_disk
+    [ -f "$ROOT/Cargo.toml" ] || die "no Cargo.toml in repository yet"
+    _out="$(artifact_dir perf-baseline)"
+    run_bounded "perf-baseline" "$PIKES_IMAGE_TAG" "1000:1000" "none" "$PIKES_PERF_BASELINE_TIMEOUT" "$_out" "ro" -- \
+        cargo test --locked --offline --features lab-hooks -j "$PIKES_CARGO_JOBS" --release --test perf_baseline -- --ignored --test-threads=1 --nocapture
+}
+
 cmd_session_fallback_court() {
     require_image; compute_budget; refuse_budget; check_disk
     [ -f "$ROOT/Cargo.toml" ] || die "no Cargo.toml in repository yet"
@@ -2869,6 +2877,7 @@ case "$cmd" in
     lua-adapter-court) cmd_lua_adapter_court "$@" ;;
     native-commands-court) cmd_native_commands_court "$@" ;;
     perf-court) cmd_perf_court "$@" ;;
+    perf-baseline) cmd_perf_baseline "$@" ;;
     session-fallback-court) cmd_session_fallback_court "$@" ;;
     faults-extended) cmd_faults_extended "$@" ;;
     primitives-campaign) cmd_primitives_campaign "$@" ;;
@@ -2993,6 +3002,18 @@ commands:
               aggregated frame/input/control latency, throughput, CPU and
               context-switch spreads and gating tighter regression targets
               (lab regression bounds, not real-time/hardware guarantees)
+  perf-baseline  run the bounded whole-deployment Performance Atlas baseline
+              court (release, Pikes-only): real pinned Omarchy config through
+              the external Lua adapter + Hyprland IPC adapter + real GTK3/foot
+              clients under the software-headless 320x240 authority/worker;
+              verifies config/adapters/geometry/frame/input/reload/capture
+              oracles first, then measures verified same-session process-tree
+              PSS/RSS/USS/shared/private, idle CPU/context switches, startup/
+              window/frame/input/reload/capture/agent latency distributions and
+              the partial-damage vs full-frame pixel-traffic baseline; emits
+              key=value + human artifacts; paired Hyprland reference BLOCKED
+              (no authorized pinned reference image), no physical/input-to-
+              photon claim
   session-fallback-court  run the P0 separate session-supervisor contract
               court: fresh-auth startup fallback (contract-only), production
               fallback environment preservation, non-destructive health probes,

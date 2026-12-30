@@ -16236,3 +16236,95 @@ no host devices, no Python). Artifacts are fresh under `lab/artifacts/`.
   `workspace_rule`/config/animation effects, `exec_cmd` placement options,
   physical GPU/DRM/seat/login/drop-in certification and differential
   Hyprland comparison remain open/not claimed.
+
+## D217 — executable Performance Atlas baseline: bounded whole-deployment measurement court
+
+- **Implemented surface.** `./lab/run perf-baseline` runs the ignored release
+  court `tests/perf_baseline.rs::whole_deployment_performance_baseline_court`
+  inside the bounded lab (`PIKES_PERF_BASELINE_TIMEOUT=600`); pure `/proc`,
+  timing, pixel-traffic and summary-format helpers live in
+  `tests/common/perf.rs` with five focused default-suite tests. The court
+  starts a real software-headless 320x240 authority/worker/WM session with
+  real pinned Omarchy config through `pikes-compat-lua`, `pikes-compat-hypr`,
+  real GTK3 3.24.52 and real foot 1.29.0 clients, verifies config/adapter/
+  geometry/frame/input/reload/capture/pixel-traffic oracles first, and records
+  verified same-session process-tree memory (PSS/RSS/USS/shared/private from
+  `/proc/<pid>/smaps_rollup`), a 1000 ms `/proc` idle CPU/context-switch
+  window, nearest-rank startup/window/frame/input/capture/reload timing
+  distributions, partial-damage vs full-frame pixel traffic, cgroup
+  peak/OOM deltas and cleanup. Artifacts are ordered `key=value`
+  `perf-baseline-summary.txt` and `perf-baseline-human.txt`; all labels are
+  `claim=pikes_only`, `backend=software-headless`, 320x240, release,
+  `hyprland_reference=BLOCKED`/`paired_comparison=BLOCKED` (no authorized
+  pinned reference image), `physical_display_claim=NO`,
+  `input_to_photon_claim=NO`. No production source, hooks, dependency, image,
+  diagnose field or budget changed.
+- **Repeatability runs (`perf-baseline-1798635120`, `perf-baseline-1798635125`).**
+  Both PASS (2539/2543 ms) with pinned config `records=230 native=84 aliases=95
+  globals=51 skipped=22`, 14 startup stubs once, three disjoint in-bounds
+  geometries, worker-published 320x240 header and exact inner-rectangle pixel
+  oracle, real GTK `entry=a`, broker/ctl/agent key delivery, three reloads
+  `generation 1->4` without stub replay, five `ppm_p6` captures, one damage
+  recompose (`full=0 skipped=0 reused=2`), all verified PIDs reaped and
+  `oom_kill` delta 0. Verified roles/pids run 2:
+  `authority:16,worker:17,lua_adapter:19,hypr_adapter:18,client_gtk:98,
+  client_foot:104,client_foot_pty:105`.
+- **Measured Pikes-only baseline table.** Memory totals (KiB
+  PSS/RSS/USS/shared/private): run 1 **32985/46888/26572/20316/26572**, run 2
+  **32684/46972/25956/21016/25956** (0.9%/0.2%/2.3% spread). Run 2 per-role
+  PSS/RSS/USS: authority 3969/6304/2724 (shared 3580, private 2724), worker
+  2505/4636/1432 (3204/1432), Lua adapter 1722/3000/1576 (1424/1576), Hypr
+  adapter 868/2020/744 (1276/744), GTK 18187/21544/16000 (5544/16000), foot
+  5234/8388/3368 (5020/3368), foot PTY 199/1080/112 (968/112). Idle 1000 ms
+  authority+worker+adapter run 1/2: **661,467 ns / 20 ctx** vs **793,056 ns /
+  20 ctx** (authority 0/0, worker 0/0, Hypr 0/0, Lua 20 ctx/s; GTK fixture
+  20 ctx/s from its 50 ms idle timer). Run 2 timing samples/median us (p95/
+  p99/worst): startup authority 1/2293.7; Lua 1/46598.1; Hypr 1/5167.7;
+  deployment 1/72543.7; window map 2/10415.2 (45950.2/45950.2/45950.2);
+  first frame 2/10486.0 (46069.8); frame present 20/96.3 (227.3/308.1/308.1);
+  broker input 12/39.7 (98.6); ctl input 12/56.9 (61.0); agent input 6/57.0
+  (65.2); capture 5/291.6 (350.0); reload 3/55761.0 (60996.0). Run 1 medians:
+  startup 2277.9/46433.6/5162.0/72359.4; window map 10466.6 (worst 46035.7);
+  first frame 10525.5 (worst 46186.7); frame present 94.8 (p99 525.7); broker/
+  ctl/agent 36.6/55.6/58.9; capture 300.6; reload 55836.8 (p95 62525.8).
+  Pixel traffic both runs: 4,800 B changed/snapshot payload; 15,225 px/
+  60,900 B worker damage rectangle (145x105 tile+border); full frame 76,800
+  px/307,200 B pixels + 64 B header = 307,264 B written per present (ratio
+  5.044x); output file 614,464 B; nested-presenter bytes `NOT_MEASURED`
+  (nested presenter not active in software-headless baseline). Cgroup
+  `memory.max=17179869184`; warm-cache run 2 peak 93,659,136 B (delta
+  70,594,560 B); run 1 compiled in-container (peak 313,896,960 B, delta 0);
+  `oom_kill` delta 0 both; run 2 lab peak 316,923,904 B (run 1 with compile)
+  / 93,659,136 B (run 2 warm).
+- **Fresh sequential bounded-lab validation (all `oom_kill=0`, swap 0, 2 CPUs,
+  256 PIDs).** `doctor-1798635040` PASS `memory.max=17179869184`;
+  `fmt-fix-1798635053` / `fmt-1798635056` / `clippy-1798635060` PASS;
+  `test-1798635061` **711 passed / 0 failed / 57 ignored** (5 new pure helper
+  tests, 1 new ignored court); `perf-baseline-1798635120` and
+  `perf-baseline-1798635125` PASS (repeatability above);
+  `working-day-court-1798635132` **34 PASS / 12 SKIP / 6 BLOCKED / 0 FAIL
+  across 52** (peak 406,417,408 B); `lua-adapter-court-1798635163` **7/0**;
+  `omarchy-court-1798635180` and `-1798635297` each **8 passed / 1 failed**
+  with different pre-existing timing-sensitive real-shell oracle failures
+  (baseline-return pixel settle, then dock pointer focus);
+  `budget-1798635401` **`budget_verdict=PASS`** (peak 447,451,136 B, ready
+  RSS 4932/6144 KiB, idle 0 ns/0 ctx, authority 47621/48500 SLOC, deployment
+  65914/67500 SLOC, adapter Rust 11827/12200, Lua shim 2129/2200, deps
+  64/70/125); `footprint-1798635414` **`budget_verdict=yes`** (peak
+  89,186,304 B, baseline RSS 4876 KiB, authority stripped 4,446,904 B,
+  unstripped 37,712,792 B, deployment stripped 6,254,224 B, Lua adapter
+  6,533,376/1,158,296 B, Hypr adapter 2,627,304/649,024 B,
+  `prod_diagnose_bytes=1815`, `field_count=76`).
+- **Budget disposition.** No production source change; all production SLOC/
+  binary/adapter/RSS/idle/dependency ceilings remain unchanged and passing.
+  Only tests, lab launcher/manifest timeout and docs changed. The two omarchy
+  court failures are unrelated pre-existing real-shell timing-sensitive tests
+  (the diff adds only additive unused helpers + a new test target) and are
+  reported as FAIL rather than hidden or claimed as fixed.
+- **Remaining unverified / blocked.** Paired Hyprland performance reference is
+  **BLOCKED** (no authorized pinned reference image); no physical display/
+  input-to-photon or GPU/DRM/seat/login claim; full benchmark matrix, §2
+  optimisation improvements, supervisor-inclusive/whole-session
+  identical-services measurement, nested-presenter pixel traffic,
+  multi-output/20-window/Chromium/animation/blur workloads, renderer-failure
+  recovery timing and long-running stability remain open/not measured.

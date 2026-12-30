@@ -9,7 +9,11 @@ gates, not hardware, performance or real-time guarantees**.
 Single source for numeric budgets: `lab/budgets.env`. Default-suite gates:
 `tests/architecture_budget.rs`, `tests/authority_boundary.rs`,
 `tests/control_plane.rs`, `tests/bench.rs`. Lab gates: `./lab/run budget`,
-`./lab/run footprint`, `./lab/run bench`, `./lab/run perf-court` (D73).
+`./lab/run footprint`, `./lab/run bench`, `./lab/run perf-court` (D73). The
+D217 Performance Atlas baseline court (`./lab/run perf-baseline`,
+`tests/perf_baseline.rs` + pure helpers in `tests/common/perf.rs`) is
+lab/test-only measurement tooling: it adds no production source, hook,
+dependency or budget revision and all ceilings below remain unchanged.
 
 ## Permanent budgets
 

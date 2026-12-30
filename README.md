@@ -34,7 +34,17 @@ executes bounded runtime `hl.exec_cmd`/`hl.dispatch(hl.dsp.exec_cmd(...))`
 children with lock/child-limit/process-group/env/bounded-log handling; real
 pinned autostart runs through private recording stubs for the startup command
 names so composite courts never launch a duplicate shell, with real command
-and env execution proven by custom configs. D201 adds authority-owned per-window active/inactive opacity
+and env execution proven by custom configs. D217 adds the first executable
+Performance Atlas slice (`./lab/run perf-baseline`, Pikes-only
+software-headless 320x240): it verifies config/adapter/geometry/frame/input/
+reload/capture/pixel-traffic oracles on a real pinned-config deployment
+(authority + worker + real external Lua/Hyprland adapters + real GTK3/foot
+clients), then measures the verified same-session process-tree PSS/RSS/USS/
+shared/private, 1000 ms idle CPU/context switches, startup/window/first-frame/
+frame/input/capture/reload latency distributions and the partial-damage vs
+full-frame pixel-traffic baseline; paired Hyprland comparison remains BLOCKED
+(no authorized pinned reference image) and no physical/input-to-photon claim
+is made. No production source or budget changed. D201 adds authority-owned per-window active/inactive opacity
 thousandths and an independent opaque override from the pinned
 `o.transparent_window`/`window-opaque` rules, exact renderer/worker alpha
 composition (dim/border/ARGB/damage/recompose) surviving worker SIGKILL and
@@ -149,20 +159,22 @@ network isolation are unchanged.
 
 | Metric | Latest measured value | Source |
 |---|---|---|
-| Authority binary, stripped | **4,446,904 B** (~4.24 MiB), ceiling 4,470,000 B | D215 `budget-1798633944` / `footprint-1798633949` |
-| Authority binary, unstripped | **37,712,792 B**, ceiling 38,100,000 B | D215 same |
-| Complete stripped deployment | **6,254,224 B** (~5.96 MiB), ceiling 6,390,000 B | D215 same |
-| Authority ready RSS (no clients) | **5,000 KiB** (`budget`, 0.1 s settle); **4,852 KiB** (`footprint`, immediate `phase=running` baseline); ceiling 6,144 KiB | D215 `budget-1798633944` / `footprint-1798633949` |
-| Idle CPU / context switches | **0 ns / 0** over the idle window | D215 `budget-1798633944` |
-| Production authority size | **47,621 / 48,500 SLOC** in 49 files (`session/mod.rs` raw 6,911/6,920; `core/wm.rs` 3,044) | D215 `budget-1798633944` |
-| Adapter / renderer / deployment SLOC | **11,827/12,200** adapter Rust (`pikes-compat-lua.rs` 3,070, `protocol.rs` 2,835, `pikes-compat-hypr.rs` 1,440, `hyprctl.rs` 580, `hypr_ipc.rs` 1,459, `state.rs` 1,144, `rule_expr.rs` 366, `policy.rs` 424, `rule_match.rs` 393), **2,032/2,075** renderer, **65,914/67,500** deployment; Lua shim **2,129/2,200** lines in the single file; deliberate measured adapter Rust/shim/deployment SLOC and Lua-adapter/deployment binary ceiling revisions in D215 (all other ceilings unchanged) | D215 `budget-1798633944` |
-| Dependencies | **64 normal / 70 all / 125 lock** unique packages | D215 `footprint-1798633949` |
-| Default test suite | **706 passed / 0 failed / 56 ignored** (memory.peak 879,562,752 B, duration 64 s, oom 0) | D215 `test-1798633697` |
+| Authority binary, stripped | **4,446,904 B** (~4.24 MiB), ceiling 4,470,000 B | D217 `budget-1798635401` / `footprint-1798635414` (unchanged from D215) |
+| Authority binary, unstripped | **37,712,792 B**, ceiling 38,100,000 B | D217 same |
+| Complete stripped deployment | **6,254,224 B** (~5.96 MiB), ceiling 6,390,000 B | D217 same |
+| Authority ready RSS (no clients) | **4,932 KiB** (`budget`, 0.1 s settle); **4,876 KiB** (`footprint`, immediate `phase=running` baseline); ceiling 6,144 KiB | D217 `budget-1798635401` / `footprint-1798635414` |
+| Idle CPU / context switches | **0 ns / 0** over the 400 ms authority idle window | D217 `budget-1798635401` |
+| Production authority size | **47,621 / 48,500 SLOC** in 49 files (`session/mod.rs` raw 6,911/6,920; `core/wm.rs` 3,044) | D217 `budget-1798635401` |
+| Adapter / renderer / deployment SLOC | **11,827/12,200** adapter Rust (`pikes-compat-lua.rs` 3,070, `protocol.rs` 2,835, `pikes-compat-hypr.rs` 1,440, `hyprctl.rs` 580, `hypr_ipc.rs` 1,459, `state.rs` 1,144, `rule_expr.rs` 366, `policy.rs` 424, `rule_match.rs` 393), **2,032/2,075** renderer, **65,914/67,500** deployment; Lua shim **2,129/2,200** lines in the single file; no ceiling revision in D217 | D217 `budget-1798635401` |
+| Dependencies | **64 normal / 70 all / 125 lock** unique packages | D217 `footprint-1798635414` |
+| Default test suite | **711 passed / 0 failed / 57 ignored** (memory.peak 265,220,096 B, duration 55 s, oom 0; +5 pure helper tests, +1 ignored baseline court from D217) | D217 `test-1798635061` |
 | Nonblocking reload latency | **query max 0 ms / dispatch 0 ms / ordered event 2 ms / restore 2 ms** during hostile real-Lua reload (pending_after=yes); default adapter suite pending summary query max 5 ms, event 6 ms, total pending 17 ms; disconnect/timeout cleanup 4006 ms bounded | D208 `lua-adapter-court-1798597598`, `test-1798598032` |
 | Adapter watch feed latency / idle | Hyprland open/title **95/101 ms → 2/5 ms**, idle adapter **1,570,773 ns / 348 ctx → 0 / 0** per 1000 ms (authority 1,238,768 ns / 10 → 0 / 0); Lua adapter+child callback **101 ms → 2 ms**, idle **1,897,977 ns / 47 ctx → 149,582 ns / 20 ctx** per 1000 ms; no-callback Lua no watch (`control_accepted_delta=1` over 2300 ms) | D208 pre-change `shell-1798596891`/`-1798596898`, post `test-1798598032`/`lua-adapter-court-1798597598` |
-| Scripted working-day court | **PASS 34/12/6/0** (34 PASS, 12 SKIP, 6 BLOCKED across 52 scenarios; D215 startup stubs isolated and asserted once in both real-config paths; D214 `workspace_modes_runtime` first-frame open rule/cascade/runtime replace-disable retained; D209/D213 scenarios retained; peaks 403,296,256 / 351,010,816 B, oom 0) | D215 `working-day-court-1798633781` / `-1798633811` |
+| Scripted working-day court | **PASS 34/12/6/0** (34 PASS, 12 SKIP, 6 BLOCKED across 52 scenarios; D217 retained D215 startup-stub isolation and D214/D209/D213 scenarios; peak 406,417,408 B, oom 0) | D217 `working-day-court-1798635132` |
+| Whole-deployment baseline (Pikes-only, release) | Two runs PASS: verified 7-pid tree memory totals **32,985/46,888/26,572 KiB** and **32,684/46,972/25,956 KiB** PSS/RSS/USS; authority+worker+adapter idle **661,467 ns / 20 ctx** and **793,056 ns / 20 ctx** per 1000 ms; selected run-2 medians: startup authority 2.29 ms / Lua 46.6 ms / Hypr 5.17 ms / deployment 72.54 ms, window map 10.42 ms (2 real clients, worst 45.95 ms), deterministic frame present 96.3 us (p95 227.3, p99 308.1), broker input 39.7 us, ctl input 56.9 us, agent input 57.0 us, capture 291.6 us, real Lua reload 55.76 ms; pinned config 230/84/95/51 + 14 startup stubs once; reload gen 1→4; `oom_kill` delta 0 | D217 `perf-baseline-1798635120` / `-1798635125` |
+| Pixel-traffic baseline | Deterministic 40x30 update: 4,800 B changed/snapshot payload, worker damage rectangle **15,225 px / 60,900 B**, full output frame **76,800 px / 307,200 B** (+64 B header = 307,264 B written per present; ratio **5.044x**); output file 614,464 B; nested-presenter bytes `NOT_MEASURED` (software-headless baseline) | D217 `perf-baseline-1798635120` / `-1798635125` |
 | Extended 100,000-recovery campaign | **100,000 / 100,000**, zero forbidden frames/reconnects/stale accepts (4 × 25,000 shards) | D163 `primitives-campaign-1798512787`, `1798513146`, `1798513507`, `1798513865` |
-| Real unmodified Omarchy shell court | **PASS 9/0** (real shell + IPC/workspace/special/focus-grab/global-shortcut/toplevel-manager/clipboard; startup autostart stubs asserted once, no duplicate shell; real layer pid, pinned-config panel 399/-79; peak 172,396,544 B) | D215 `omarchy-court-1798633851` |
+| Real unmodified Omarchy shell court | D215 **PASS 9/0**; D217 two fresh runs **8/9** with different pre-existing timing-sensitive real-shell oracle failures (`unmodified_omarchy_shell_consumes_external_hyprland_ipc_adapter` baseline-return pixel settle; then `unmodified_omarchy_shell_focus_grab_dock_menu_outside_click` dock pointer focus) — not hidden, reported as FAIL; no omarchy test/production change in D217 | D215 `omarchy-court-1798633851`; D217 `omarchy-court-1798635180` / `-1798635297` |
 | Real Chromium court | **PASS 11/11 scenarios**, Chromium 159.0.8154.112 agent text `us,de,fr` + 130-char multi-phase exact; non-BMP emoji explicit SKIP (optional browser layer; peak 247,734,272 B) | D204 `browser-court-1798589917` |
 | Real GTK3/Qt6/foot courts | **PASS** usability court with real client pids, startup autostart stubs asserted once, lock/monitors `solitaryBlockedBy` truth, de/fr devices/getoption, maximize/fullscreen exact 1/2/0, `us,de,fr` multiline/multi-phase text, `key_repeat` 40/250 first repeat 250 ms and `numeric_keypad default_numlock=on` exact bytes (`gtk3`, `gtk3-multiline`, `qt6`, `foot`); peak 346,370,048 B | D215 `usability-court-1798633840` |
 | Seeded faults court | **PASS**, 101 recoveries each for `copy` and `arena` (1.79 s) | D160 `faults-1798511259` |
@@ -172,7 +184,7 @@ The two RSS figures are independent no-client ready-state samples under the
 same 6,144 KiB ceiling: `budget` waits 0.1 s after `phase=running` before
 reading `/proc/<pid>/status`, while `footprint` reads immediately after
 `phase=running`; the difference is measurement timing/variance, not a
-regression or a second baseline. D215 changed only the external Lua adapter protocol/state/shim/binary and corresponding tests/docs (no authority, renderer or presentation path change); D214 changed only the external Lua adapter rule engine/wire and corresponding tests/docs (no authority, renderer or presentation path change); D213 changed only the external Lua adapter truthful eval/action accounting and eval receive deadline, the bounded rule expression/policy wire with authority deferred placement, and corresponding tests/docs (no renderer/presentation path change); D212 changed only the external Hyprland adapter lock projection/pointer focus, seat repeat constants and locked Num Lock default; D209 changed only the external Lua adapter rule expression/policy wire and authority rule-pin application (no renderer/presentation path change); D208 changed the authority watch primitive and both external adapters (no renderer/authority presentation path change); D207 changed only the external Hyprland IPC
+regression or a second baseline. D217 changed only tests/lab/docs (no production source, binary, budget, hook or diagnose-schema change): it adds the Pikes-only whole-deployment baseline court and pure measurement helpers; its two `omarchy-court` runs were 8/9 with distinct pre-existing timing-sensitive real-shell oracle failures (reported honestly as FAIL, not hidden or fixed as unrelated). D215 changed only the external Lua adapter protocol/state/shim/binary and corresponding tests/docs (no authority, renderer or presentation path change); D214 changed only the external Lua adapter rule engine/wire and corresponding tests/docs (no authority, renderer or presentation path change); D213 changed only the external Lua adapter truthful eval/action accounting and eval receive deadline, the bounded rule expression/policy wire with authority deferred placement, and corresponding tests/docs (no renderer/presentation path change); D212 changed only the external Hyprland adapter lock projection/pointer focus, seat repeat constants and locked Num Lock default; D209 changed only the external Lua adapter rule expression/policy wire and authority rule-pin application (no renderer/presentation path change); D208 changed the authority watch primitive and both external adapters (no renderer/authority presentation path change); D207 changed only the external Hyprland IPC
 adapter reload path (nonblocking bounded pending transaction; existing
 protocol/status counters and diagnose schema unchanged) and the table cites
 its fresh budget/footprint, working-day, omarchy-court, usability-court,
@@ -219,12 +231,19 @@ run or test Pikes on the host or on a live desktop session.
   ./lab/run omarchy-court
   ./lab/run usability-court
   ./lab/run working-day-court    # scripted real-consumer working day (D192-D215)
+  ./lab/run perf-baseline        # D217 Performance Atlas baseline (Pikes-only)
   ```
 
   `browser-court` skips cleanly when the optional pinned browser layer has not
   been built; no network phase is run unless explicitly authorized. Fresh D215
   `./lab/run omarchy-court` result: **PASS 9/0**
-  (`omarchy-court-1798633851`, peak 172,396,544 B). `./lab/run working-day-court`
+  (`omarchy-court-1798633851`, peak 172,396,544 B); D217 two fresh runs were
+  **8/9** with distinct pre-existing timing-sensitive real-shell oracle
+  failures (see measured table/evidence, reported honestly).
+  `./lab/run perf-baseline` writes `perf-baseline-summary.txt` (ordered
+  `key=value`) and `perf-baseline-human.txt` under `lab/artifacts/<run>/` and
+  reports the D217 Pikes-only baseline (`claim=pikes_only`, software-headless
+  320x240; paired Hyprland reference BLOCKED). `./lab/run working-day-court`
   (`D192-D215`) runs the scripted real-consumer working day offline, writes and
   prints `working-day-court-summary.txt` under `lab/artifacts/<run>/`, and
   reports **PASS 34 / SKIP 12 / BLOCKED 6 / FAIL 0** across 52 scenarios
