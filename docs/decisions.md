@@ -17083,3 +17083,88 @@ integration or model is implemented.
 - **Reverse if:** any listed defect is declared resolved without fresh bounded
   lab evidence, acceptance assertions continue to require missing functionality,
   or a measurement boundary omits a compositor process.
+
+## D219 — monotonic acceptance manifest, Hyprland IPC ordering fix and three-boundary performance accounting
+
+- **Change.** (1) Added versioned compile-time manifest
+  `lab/compat-requirements/working-day-manifest.tsv` (52 scenarios:
+  `scenario`, `min_verdict`, `category`, `requirement`, `reason`) and replaced
+  count-based assertions in `tests/working_day_court.rs` with exact set,
+  duplicate/unknown/missing, per-scenario minimum rank
+  (`FAIL < BLOCKED < SKIP < PASS`), required-PASS, honest-reason, fail=0,
+  summary-line consistency and bounded-duration validation; pure monotonic
+  parser/validator unit test added. (2) Fixed the intermittent real-shell
+  omarchy-court failures at the external adapter boundary
+  (`src/bin/pikes-compat-hypr.rs`): deferred request writes are now a bounded
+  nonblocking pending queue and normal responses enter a bounded response-drain
+  state; authority watch updates are applied before requests and event
+  broadcasts are enqueued on existing event clients but flushed only when no
+  response awaits drain. Root cause proven from recorded debug evidence:
+  Quickshell parsed an older `j/clients` response containing the transient
+  wl-clipboard toplevel after processing `closewindow`; Quickshell does not
+  prune toplevels absent from a later `j/clients` response, leaving a phantom
+  toplevel on workspace 1 that makes the stock dock's `occupied` true and tucks
+  it away (bar-only pixels, `lower_nonbg=0`). The ordering invariant removes
+  that response/event inversion. Added deterministic adapter regression tests
+  `hypr_ipc_serves_delayed_and_concurrent_request_writes` and
+  `hypr_ipc_events_wait_for_unconsumed_state_response`; the real-shell pixel/
+  focus/oracle assertions were kept strict and failure diagnostics bounded.
+  (3) Reworked `tests/perf_baseline.rs` and `tests/common/perf.rs` (test-only)
+  to discover/classify every descendant of verified deployment roots from
+  `/proc` per sample, explicitly including the persistent Lua interpreter
+  child of `pikes-compat-lua`, and to report three nested boundaries
+  (Authority; Complete compositor; Complete desktop including the court's
+  workload clients only, not absent Quickshell/Omarchy services), per-role
+  PSS/RSS/USS/shared/private, boundary/compositor idle totals including the
+  Lua interpreter, and cgroup memory/pids/OOM reconciliation without equality
+  claims. Pure fixture tests cover classification and boundary aggregation.
+- **Measured results.** Final bounded lab: `doctor-1798652804` PASS
+  (`memory.max=17179869184`, swap 0, oom_kill=0); `fmt-fix-1798651874`,
+  `fmt-1798651893`, `clippy-1798651897` PASS; `test-1798651900` **826 passed /
+  0 failed / 57 ignored** (+115 aggregate vs D217: 3 new explicit tests plus
+  the 2 shared pure `tests/common/perf.rs` tests compiled into each
+  integration test target); `working-day-court-
+  1798651983` and `-1798652012` **34 PASS / 12 SKIP / 6 BLOCKED / 0 FAIL**
+  across 52 (manifest validated, elapsed 26.05/33.86 s); `omarchy-court`
+  five consecutive full runs `-1798652048`, `-1798652136`, `-1798652229`,
+  `-1798652320`, `-1798652420` all **9/9 PASS** after the fix (before the
+  fix, focused special-workspace loops failed on runs 5/5/10/9 and full-court
+  D217 runs were 8/9; after the first barrier implementation 12/12 focused
+  passed and after unification 8/8 focused passed); `perf-baseline-
+  1798651966` and `-1798651975` both PASS (2557/2545 ms); `usability-court-
+  1798652617` PASS; `lock-court-1798652626` 4/0; `lua-adapter-court-
+  1798652627` 7/0; `budget-1798651878` `budget_verdict=PASS`; `footprint-
+  1798652608` `budget_verdict=yes`. Corrected perf baseline: run 1/2
+  Authority boundary PSS/RSS/USS 4165/6348/3064 and 4188/6336/3120 KiB;
+  Complete compositor 10588/18380/8140 and 10774/18636/8372 KiB (5
+  processes including Lua interpreter 1519/2828/1352 and 1521/2820/1352);
+  Complete desktop 34253/49672/27556 and 34434/49856/27780 KiB (8 processes);
+  Lua interpreter idle 0 ns/0 ctx both; complete-compositor idle 238,874 ns/
+  20 ctx and 222,807 ns/21 ctx; complete-desktop idle 401,352 ns/40 ctx and
+  352,413 ns/41 ctx; cgroup sampled `memory.current` peaks 41,926,656 and
+  42,520,576 B, `memory.peak` deltas 69,332,992 and 71,098,368 B (warm
+  in-container build cache/page-cache differences), pids.current 6->38 both,
+  oom_kill 0 both. Production budget: authority 47,621/48,500 SLOC in 49
+  files; adapter Rust 11,943/12,200 (`pikes-compat-hypr.rs` 1,556, from
+  1,440); deployment 66,030/67,500 SLOC; Hyprland adapter binary 2,649,024/
+  2,650,000 B unstripped (976 B headroom) and 652,280/660,000 B stripped;
+  authority/deployment/Lua binaries unchanged and passing; deps 64/70/125;
+  `field_count=76`; no budget ceiling revision, no new crate/dependency/
+  package, no image build, no authority/renderer change, no raw adapter data
+  logging. `docs/performance-atlas.md` §7 is marked historical and §8 carries
+  the corrected three-boundary baseline; paired Hyprland comparison remains
+  BLOCKED (no authorized pinned reference image).
+- **Residual risk / remaining.** The response-drain barrier is bounded at
+  250 ms per unconsumed response; a client that holds a request response open
+  longer can delay event flush up to that bound (documented, bounded, and
+  never unbounded blocking). No physical/GPU/DRM/seat/login or paired
+  Hyprland claim; D218 items A.1-A.5 (damage propagation, resolution accounting,
+  application lifecycle ownership, lock-screen compatibility, idle wakeup
+  redesign), Atlas progression/differential certification and the remaining
+  optimisation programme stay open in `TODO.md`.
+- **Reverse if:** a required working-day scenario regresses or a missing
+  scenario can pass silently; an unmodified consumer is changed or a
+  Quickshell bug is masked by weakening the real-shell oracle; the adapter
+  omits or logs raw client data; the perf court samples unrelated/host pids,
+  omits the Lua interpreter or helpers, equates cgroup and process rollups, or
+  claims Quickshell/Omarchy services without measuring them.

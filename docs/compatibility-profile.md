@@ -1305,6 +1305,30 @@ input-to-photon claims remain absent. See `docs/contracts.md` §116,
 `docs/decisions.md` D217, `docs/evidence.md` D217 and
 `docs/performance-atlas.md` §7.
 
+**D219 monotonic acceptance manifest, Hyprland IPC ordering and corrected
+three-boundary baseline update:** working-day acceptance now validates the
+versioned monotonic manifest `lab/compat-requirements/working-day-manifest.tsv`
+(52 scenarios; 34 PASS / 12 SKIP / 6 BLOCKED, exact set/minimum rank/required
+PASS/reasons/summary consistency; no count-based incompleteness assertions),
+with `working-day-court-1798651983`/`-1798652012` PASS. The intermittent
+real-shell dock failure root cause (stale `j/clients` response parsed after
+`closewindow`, resurrecting a transient toplevel and tucking the stock dock)
+was fixed at the external Hyprland adapter boundary with bounded request-write
+queuing, watch-before-request ordering and a 250 ms response-drain event-flush
+gate; deterministic regression tests added and five consecutive full
+`omarchy-court` runs (`1798652048`, `1798652136`, `1798652229`, `1798652320`,
+`1798652420`) are **9/0 PASS**. `perf-baseline` now dynamically discovers/
+classifies all descendants including the persistent Lua interpreter and reports
+Authority, Complete compositor and Complete desktop (workload clients only; no
+Quickshell/Omarchy service claim) boundaries with cgroup reconciliation:
+`perf-baseline-1798651966`/`-1798651975` PASS; `test-1798651900` 826/0/57;
+`budget-1798651878` PASS with no budget revision (Hyprland adapter 2,649,024/
+2,650,000 B unstripped, 976 B headroom); `footprint-1798652608`
+`budget_verdict=yes`, deps 64/70/125, `field_count=76`. Paired Hyprland
+comparison remains **BLOCKED**; physical/input-to-photon/drop-in claims remain
+absent. See `docs/contracts.md` §117, `docs/decisions.md` D219,
+`docs/evidence.md` D219 and `docs/performance-atlas.md` §8.
+
 ## B.5 Profile change policy
 
 - Both contracts are closed and versioned. Adding a supported surface,

@@ -4239,5 +4239,33 @@ D56/D58/D59/D61/D62/D63/D64/D65/D66/D67/D68/D73/D82/D83/D84/D85/D86/D87/D88/D89/
   renderer/nested/client SLOC, authority and Hyprland binaries, RSS, idle CPU,
   dependencies) remains unchanged and passing; no code moved/excluded, no Lua
   split/minification, no new crate/dependency/package and no diagnose schema
-  field. Details in `docs/decisions.md` D215, `docs/evidence.md` D215 and
+  Details in `docs/decisions.md` D215, `docs/evidence.md` D215 and
   `docs/contracts.md` §115.
+
+## D219 measured addition — Hyprland IPC request/response ordering (external adapter only)
+
+- **Scope.** `src/bin/pikes-compat-hypr.rs` only: bounded nonblocking deferred
+  request-write queue, response-drain state with 250 ms bound, watch-before-
+  request authority ordering, and event flush gated on no awaiting response.
+  No authority, renderer, worker, Lua adapter, shim, dependency, image,
+  diagnose-schema field or budget ceiling changed. Tests/docs/lab manifest
+  changed separately; the perf accounting is test-only.
+- **Measured fresh bounded lab.** `budget-1798651878` PASS
+  (`budget_verdict=PASS`, oom_kill=0): adapter Rust **11,943/12,200** SLOC
+  (`pikes-compat-hypr.rs` 1,556/raw 1,655, up from 1,440), deployment
+  **66,030/67,500** SLOC, authority 47,621/48,500 unchanged, renderer
+  2,032/2,075, Lua shim 2,129/2,200, client presentation 3,166/3,300, Lua
+  adapter 3,070, `hypr_ipc.rs` 1,459; ready RSS 5,076/6,144 KiB; idle
+  0 ns/0 ctx. Hyprland adapter binary **2,649,024/2,650,000 B** unstripped
+  (976 B headroom) and **652,280/660,000 B** stripped; authority/deployment
+  binaries unchanged and passing. `footprint-1798652608`
+  `budget_verdict=yes`: authority baseline RSS 5,108/6,144 KiB, authority
+  37,712,792/4,446,904 B, deployment stripped 6,257,480/6,390,000 B, Hyprland
+  adapter same binary sizes/4 dynamic libs (no Lua linkage),
+  `prod_diagnose_bytes=1815`, `field_count=76`, deps 64 normal/70 all/125 lock.
+- **No ceiling revision.** Every production ceiling remains unchanged and
+  passing; the Hyprland unstripped ceiling has only 976 B headroom after the
+  ordering fix and must not be silently exceeded. No code was moved or
+  excluded, no dependency/package added and no diagnose field changed.
+  Details in `docs/contracts.md` §117, `docs/decisions.md` D219 and
+  `docs/evidence.md` D219.

@@ -16328,3 +16328,150 @@ no host devices, no Python). Artifacts are fresh under `lab/artifacts/`.
   identical-services measurement, nested-presenter pixel traffic,
   multi-output/20-window/Chromium/animation/blur workloads, renderer-failure
   recovery timing and long-running stability remain open/not measured.
+
+## D219 — monotonic acceptance manifest, Hyprland IPC ordering fix and three-boundary performance accounting
+
+- **Manifest and acceptance-truth evidence.** Added
+  `lab/compat-requirements/working-day-manifest.tsv` (52 sorted scenarios;
+  columns `scenario`, `min_verdict`, `category`, `requirement`, `reason`;
+  34 required PASS, 12 SKIP, 6 BLOCKED) and replaced the count-based
+  assertions in `tests/working_day_court.rs` with exact scenario-set,
+  duplicate/unknown/missing, minimum-rank (`FAIL < BLOCKED < SKIP < PASS`),
+  required-PASS, honest-reason, `fail==0`, summary-line-consistency and
+  <900 s duration validation. Pure parser/validator unit test
+  `working_day_manifest_parsing_and_validation_are_monotonic` covers
+  determinism, monotonic BLOCKED/SKIP -> PASS improvement, bad
+  manifest/missing/duplicate/empty-reason rejection and summary mismatch.
+  Fresh bounded runs `working-day-court-1798651983` and `-1798652012` PASS
+  with summary `scenarios_total=52 scenarios_pass=34 scenarios_skip=12
+  scenarios_blocked=6 scenarios_fail=0` (elapsed 26.05/33.86 s; manifest line
+  `manifest=lab/compat-requirements/working-day-manifest.tsv version=1
+  scenarios=52`). No `assert_eq!(pass,N)` / `skip >= N` / `blocked >= N`
+  incompleteness assertions remain in any court test.
+- **Intermittent omarchy-court root cause and fix evidence.** Reproduction
+  before the fix: full `omarchy-court-1798635180` and `-1798635297` each
+  8 passed / 1 failed on timing-sensitive baseline/dock tests; full
+  `omarchy-court-1798649048` failed
+  `unmodified_omarchy_shell_consumes_special_workspace_events` with
+  `pixels seq=15 non_bg=1086 bar_non_bg=1086 lower_nonbg=0`; focused loops
+  after the deferred-request queue fix still failed at run 5/5/10/9
+  (`shell-1798649227`, `-1798649330`, `-1798649443`, `-1798649606`).
+  Temporary Quickshell `quickshell.hyprland.ipc` debug logging (removed from
+  the final tree) and closed adapter diagnostics in
+  `shell-1798650163`/`-1798650212`/`-1798650397` established the sequence:
+  the adapter served a delayed `j/clients` response containing transient
+  toplevel `0x1` (`io.github.bugaevc.wl-clipboard`, title `wl-clipboard`),
+  then delivered `closewindow>>0x1`; Quickshell received/processed
+  `closewindow` before parsing the already-sent response and recreated the
+  toplevel (`New toplevel created with address 1`) from the response; later
+  empty `j/clients` responses did not remove absent toplevels. The phantom
+  toplevel on workspace 1 made the stock dock's `occupied` predicate true,
+  so the first-app dock tucked off-screen (bar-only pixels, `lower_nonbg=0`,
+  matching the earlier baseline and focus-grab failures). Recorded adapter log
+  in `shell-1798650397` shows `request_served code=4 -> response_clients
+  windows=1` before the `closewindow/activewindowv2` event batch and a later
+  `windows=0` response. Fix in `src/bin/pikes-compat-hypr.rs` (external
+  adapter only): (a) bounded nonblocking deferred request-write queue (max 16,
+  2 s deadline) keeps Quickshell connect/write-split requests; (b) authority
+  watch state/events are applied before requests are served; (c) each normal
+  response enters a bounded response-drain state (250 ms) keeping the peer
+  socket until the client reads/closes; (d) events are enqueued on existing
+  event clients but flushed only when no response awaits drain, so a state
+  response cannot be parsed after a later event that removed an object named
+  in it. Event-client queues stay bounded and no raw data is logged. The
+  strict real-shell pixel/geometry/pointer-focus oracles were kept; the
+  baseline-return and dock-focus failures are the same phantom-toplevel/tuck
+  root cause.
+- **Deterministic regression tests.**
+  `tests/hypr_ipc_adapter.rs::hypr_ipc_serves_delayed_and_concurrent_request_writes`
+  (20/80/250 ms delayed writes, 8 concurrent clients, silent idle socket) and
+  `::hypr_ipc_events_wait_for_unconsumed_state_response` (keeps a
+  `j/clients` response socket open, destroys the window, waits for authority
+  removal and adapter close-event computation, asserts `closewindow` is NOT
+  delivered while the response socket is open, then closes it and waits for
+  the exact `closewindow` event and absence from later clients). Both pass;
+  the latter passes in 0.14 s and would fail the pre-fix event/response
+  ordering. Repeated real-shell verification after the fix: focused
+  `unmodified_omarchy_shell_consumes_special_workspace_events` 12/12 on the
+  first barrier build (`shell-1798650734`) and 8/8 on the final unified
+  pending/drain build (`shell-1798652508`); full `./lab/run omarchy-court`
+  five consecutive runs `omarchy-court-1798652048`, `-1798652136`, `-1798652229`,
+  `-1798652320`, `-1798652420` all **9 passed / 0 failed** (85.7/90.7/88.7/
+  97.7/85.6 s; peak ~217-221 MB; oom_kill 0). Earlier equivalent-barrier full
+  runs `-1798651151`, `-1798651239`, `-1798651340`, `-1798651428`,
+  `-1798651520` were also 9/9.
+- **Corrected three-boundary performance accounting (two fresh runs).**
+  `tests/perf_baseline.rs` now discovers/classifies every live descendant of
+  verified roots each sample (`/proc` ppid + cmdline) and includes persistent
+  Lua interpreter (`hl_shim.lua --serve`) in Complete compositor and idle
+  totals; pure fixture tests in `tests/common/perf.rs` cover dynamic discovery,
+  classification, duplicate/nested/cycle rejection and boundary totals.
+  `perf-baseline-1798651966` and `-1798651975` both PASS (2557/2545 ms;
+  cleanup reaped; `oom_kill` 0; oracle set all PASS). Verified pids both runs:
+  `authority:16,hypr_adapter:18,lua_adapter:19,lua_interpreter:20,worker:17,
+  client_foot:104,client_foot_pty:105,client_gtk:98` (Lua interpreter present
+  3/3 memory samples). Memory KiB (PSS/RSS/USS/shared/private, max over 3
+  samples 10 ms apart): run 1 `1798651966` authority 4165/6348/3064/3284/3064,
+  worker 2342/4228/1424/2804/1424, lua_adapter 1703/2968/1560/1408/1560,
+  lua_interpreter 1519/2828/1352/1476/1352, hypr_adapter 859/2008/740/1268/740,
+  client_gtk 18196/21668/15956/5712/15956, client_foot 5262/8464/3348/5116/3348,
+  client_foot_pty 207/1160/112/1048/112; boundaries Authority
+  4165/6348/3064/3284/3064, Complete compositor 10588/18380/8140/10240/8140,
+  Complete desktop 34253/49672/27556/22116/27556. Run 2 `1798651975`
+  authority 4188/6336/3120/3216/3120, worker 2445/4432/1544/2888/1544,
+  lua_adapter 1739/3004/1596/1408/1596, lua_interpreter 1521/2820/1352/1468/1352,
+  hypr_adapter 881/2044/760/1284/760, client_gtk 18176/21620/15936/5684/15936,
+  client_foot 5281/8476/3360/5116/3360, client_foot_pty 203/1124/112/1012/112;
+  boundaries Authority 4188/6336/3120/3216/3120, Complete compositor
+  10774/18636/8372/10264/8372, Complete desktop 34434/49856/27780/22076/27780.
+  Idle 1000 ms `/proc` only: run 1 authority 0ns/0ctx, worker 0/0,
+  lua_adapter 238,874ns/20ctx, lua_interpreter 0/0, hypr 0/0, gtk 162,478ns/
+  20ctx, foot/pty 0/0; complete compositor 238,874ns/20ctx; complete desktop
+  401,352ns/40ctx; run 2 lua_adapter 222,807ns/21ctx, gtk 129,606ns/20ctx,
+  lua_interpreter 0/0, authority/worker/hypr/foot/pty 0/0; complete
+  compositor 222,807ns/21ctx; complete desktop 352,413ns/41ctx; appeared=[]
+  exited=[] both. Cgroup reconciliation: run 1 `memory.max=17179869184`,
+  current 20,525,056 -> 44,859,392 B (sampled peak 41,926,656 B), peak
+  22,839,296 -> 92,172,288 B (delta 69,332,992 B), pids.current 6 -> 38,
+  pids.peak 7 -> 48, oom_kill 0 -> 0; run 2 current 20,348,928 -> 46,010,368 B
+  (sampled peak 42,520,576 B), peak 22,360,064 -> 93,458,432 B (delta
+  71,098,368 B), same pids/oom. Artifacts explicitly state role sums are
+  process rollups and cgroup includes page cache/kernel; no equality claimed.
+  Timing sample sizes unchanged (startup 1 each, map/first-frame 2, frame 20,
+  broker/ctl 12, agent 6, capture 5, reload 3); run 2 medians: startup
+  authority 2.32 ms/Lua 51.80 ms/Hypr 5.17 ms/deployment 72.86 ms, window map
+  10.49 ms (worst 46.14), first frame 10.54 ms (worst 46.26), frame present
+  76.3 us (p95 156.3, p99 241.9), broker 40.7, ctl 56.6, agent 57.2, capture
+  310.4 us, reload 55.95 ms; pixel traffic unchanged (4,800 B changed /
+  60,900 B damage / 307,264 B full-frame write, ratio 5.044x, nested
+  `NOT_MEASURED`).
+- **Fresh sequential bounded-lab validation (all oom_kill=0, swap 0, 2 CPUs,
+  256 PIDs).** `doctor-1798652804` PASS `memory.max=17179869184`;
+  `fmt-fix-1798651874`/`fmt-1798651893`/`clippy-1798651897` PASS;
+  `test-1798651900` **826 passed / 0 failed / 57 ignored** (aggregate includes
+  the 3 new explicit tests plus the 2 shared pure `tests/common/perf.rs` tests
+  executed in each integration target; all 192 lib tests, adapter, court and
+  budget tests pass); `working-day-court-1798651983`/`-1798652012`
+  **34/12/6/0 across 52**; `omarchy-court` five consecutive runs all **9/9**
+  (`1798652048`, `1798652136`, `1798652229`, `1798652320`, `1798652420`);
+  `perf-baseline-1798651966`/`-1798651975` PASS; `usability-court-1798652617`
+  PASS; `lock-court-1798652626` 4/0; `lua-adapter-court-1798652627` 7/0;
+  `budget-1798651878` `budget_verdict=PASS` (ready RSS 5076/6144 KiB, idle
+  0 ns/0 ctx, authority 47,621/48,500 SLOC, adapter Rust 11,943/12,200,
+  deployment 66,030/67,500, deps 64/70/125, Hyprland adapter unstripped
+  2,649,024/2,650,000 B and stripped 652,280/660,000 B);
+  `footprint-1798652608` `budget_verdict=yes` (authority baseline RSS
+  5,108/6,144 KiB, authority 37,712,792/4,446,904 B, deployment stripped
+  6,257,480/6,390,000 B, Hyprland adapter 2,649,024/652,280 B, same four
+  dynamic libs, `prod_diagnose_bytes=1815`, `field_count=76`, deps
+  64/70/125). No budget ceiling revised, no new crate/dependency/package, no
+  image build, no authority/renderer/presentation/diagnose schema change.
+- **Remaining unverified/open.** Paired pinned Hyprland comparison remains
+  BLOCKED (no authorized reference image build); no physical GPU/DRM/seat/
+  login/display/input-to-photon claim. The 250 ms response-drain bound can
+  delay event flush while a client holds a response unread (bounded and
+  documented). D218 items A.1-A.5 (damage propagation, resolution-aware
+  accounting, application lifecycle ownership, unmodified lock-screen
+  compatibility, event-driven idle wakeup redesign), Atlas progression/
+  differential certification, full benchmark matrix and Quickshell/Omarchy
+  services measurement in Complete desktop remain open.

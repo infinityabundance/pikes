@@ -42,7 +42,9 @@ use rustix::event::{poll, PollFd, PollFlags, Timespec};
 const DEFAULT_INTERVAL_MS: u64 = 100;
 const MIN_INTERVAL_MS: u64 = 20;
 const MAX_INTERVAL_MS: u64 = 1000;
-const REQUEST_READ_TIMEOUT: Duration = Duration::from_millis(10);
+const REQUEST_DEFER_TIMEOUT: Duration = Duration::from_secs(2);
+const MAX_PENDING_REQUESTS: usize = 16;
+const RESPONSE_DRAIN_TIMEOUT: Duration = Duration::from_millis(250);
 const REQUEST_WRITE_TIMEOUT: Duration = Duration::from_millis(500);
 const CTL_TIMEOUT: Duration = Duration::from_secs(2);
 const RELOAD_CTL_TIMEOUT: Duration = Duration::from_secs(5);
@@ -274,8 +276,20 @@ fn bind_listener(path: &Path) -> Result<UnixListener, &'static str> {
     Ok(listener)
 }
 
-enum Incoming {
-    Data(Vec<u8>),
+/// Accepted request-socket connection whose bytes have not yet formed a
+/// complete request. Quickshell-style clients connect and write in separate
+/// steps; an accepted socket is polled nonblocking instead of being dropped
+/// when the first byte arrives later than one loop iteration.
+struct PendingRequest {
+    stream: UnixStream,
+    buf: Vec<u8>,
+    deadline: Instant,
+    awaiting_drain: bool,
+}
+
+enum RequestRead {
+    Complete,
+    Pending,
     Oversized,
     Empty,
 }
@@ -341,35 +355,29 @@ fn request_complete(buf: &[u8]) -> bool {
     !in_string && depth == 0
 }
 
-fn read_request(stream: &mut UnixStream) -> Incoming {
-    let _ = stream.set_read_timeout(Some(REQUEST_READ_TIMEOUT));
-    let mut buf = Vec::with_capacity(128);
+fn pump_request(stream: &mut UnixStream, buf: &mut Vec<u8>) -> RequestRead {
     let mut chunk = [0u8; 512];
     loop {
         match stream.read(&mut chunk) {
             Ok(0) => break,
             Ok(n) => {
                 if buf.len().saturating_add(n) > hypr::MAX_REQUEST_BYTES {
-                    return Incoming::Oversized;
+                    return RequestRead::Oversized;
                 }
                 buf.extend_from_slice(&chunk[..n]);
-                if request_complete(&buf) {
-                    break;
+                if request_complete(buf) {
+                    return RequestRead::Complete;
                 }
             }
             Err(err) if err.kind() == ErrorKind::Interrupted => continue,
-            Err(err)
-                if err.kind() == ErrorKind::WouldBlock || err.kind() == ErrorKind::TimedOut =>
-            {
-                break;
-            }
-            Err(_) => return Incoming::Empty,
+            Err(err) if err.kind() == ErrorKind::WouldBlock => return RequestRead::Pending,
+            Err(_) => break,
         }
     }
     if buf.is_empty() {
-        Incoming::Empty
+        RequestRead::Empty
     } else {
-        Incoming::Data(buf)
+        RequestRead::Complete
     }
 }
 
@@ -610,44 +618,126 @@ fn service_pending_reload(
     let _ = write_response(&mut state.client, &response);
 }
 
-fn accept_requests(
-    listener: &UnixListener,
+fn process_request(
+    mut stream: UnixStream,
+    bytes: &[u8],
+    snapshot: &Snapshot,
+    opts: &Options,
+    logger: &mut Logger,
+    immediate_poll: &mut bool,
+    pending: &mut Option<PendingReload>,
+) -> Option<UnixStream> {
+    let _ = stream.set_nonblocking(false);
+    let request = classify_request(bytes);
+    let Some(response) = handle_request(request, snapshot, opts, logger, immediate_poll) else {
+        if pending.is_some() {
+            logger.log("event reload_busy");
+            let _ = write_response(&mut stream, "err reload busy");
+        } else {
+            *pending = start_reload(&opts.runtime_dir, stream, logger);
+        }
+        return None;
+    };
+    if write_response(&mut stream, &response) && stream.set_nonblocking(true).is_ok() {
+        Some(stream)
+    } else {
+        None
+    }
+}
+
+fn accept_request_clients(listener: &UnixListener, pending_requests: &mut Vec<PendingRequest>) {
+    while pending_requests.len() < MAX_PENDING_REQUESTS {
+        match listener.accept() {
+            Ok((stream, _)) => {
+                if stream.set_nonblocking(true).is_err() {
+                    continue;
+                }
+                pending_requests.push(PendingRequest {
+                    stream,
+                    buf: Vec::new(),
+                    deadline: Instant::now() + REQUEST_DEFER_TIMEOUT,
+                    awaiting_drain: false,
+                });
+            }
+            Err(err) if err.kind() == ErrorKind::WouldBlock => break,
+            Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+}
+
+fn service_pending_requests(
+    pending_requests: &mut Vec<PendingRequest>,
     snapshot: &Snapshot,
     opts: &Options,
     logger: &mut Logger,
     immediate_poll: &mut bool,
     pending: &mut Option<PendingReload>,
 ) {
-    for _ in 0..MAX_ACCEPTS_PER_ITERATION {
-        match listener.accept() {
-            Ok((mut stream, _)) => match read_request(&mut stream) {
-                Incoming::Data(bytes) => {
-                    let request = classify_request(&bytes);
-                    let Some(response) =
-                        handle_request(request, snapshot, opts, logger, immediate_poll)
-                    else {
-                        if pending.is_some() {
-                            logger.log("event reload_busy");
-                            let _ = write_response(&mut stream, "err reload busy");
-                        } else {
-                            *pending = start_reload(&opts.runtime_dir, stream, logger);
-                        }
-                        continue;
-                    };
-                    let _ = write_response(&mut stream, &response);
-                    if *immediate_poll {
-                        break;
-                    }
+    let now = Instant::now();
+    let mut index = 0usize;
+    while index < pending_requests.len() {
+        if pending_requests[index].awaiting_drain {
+            let mut probe = [0u8; 64];
+            let closed = match pending_requests[index].stream.read(&mut probe) {
+                Ok(0) => true,
+                Ok(_) => false,
+                Err(err) if err.kind() == ErrorKind::WouldBlock => {
+                    now >= pending_requests[index].deadline
                 }
-                Incoming::Oversized => {
-                    logger.log("event request_invalid");
-                    let _ = write_response(&mut stream, hypr::ERR_INVALID);
-                }
-                Incoming::Empty => {}
-            },
-            Err(err) if err.kind() == ErrorKind::WouldBlock => break,
-            Err(err) if err.kind() == ErrorKind::Interrupted => continue,
-            Err(_) => break,
+                Err(err) if err.kind() == ErrorKind::Interrupted => false,
+                Err(_) => true,
+            };
+            if closed {
+                pending_requests.swap_remove(index);
+            } else {
+                index += 1;
+            }
+            continue;
+        }
+        let (progress, expired, empty) = {
+            let entry = &mut pending_requests[index];
+            let progress = pump_request(&mut entry.stream, &mut entry.buf);
+            (progress, now >= entry.deadline, entry.buf.is_empty())
+        };
+        match progress {
+            RequestRead::Pending if !expired => {
+                index += 1;
+                continue;
+            }
+            RequestRead::Pending | RequestRead::Empty if empty => {
+                logger.log("event request_empty");
+                pending_requests.swap_remove(index);
+                continue;
+            }
+            RequestRead::Oversized => {
+                let mut entry = pending_requests.swap_remove(index);
+                logger.log("event request_invalid");
+                let _ = entry.stream.set_nonblocking(false);
+                let _ = write_response(&mut entry.stream, hypr::ERR_INVALID);
+                continue;
+            }
+            _ => {}
+        }
+        let entry = pending_requests.swap_remove(index);
+        if let Some(stream) = process_request(
+            entry.stream,
+            &entry.buf,
+            snapshot,
+            opts,
+            logger,
+            immediate_poll,
+            pending,
+        ) {
+            pending_requests.push(PendingRequest {
+                stream,
+                buf: Vec::new(),
+                deadline: now + RESPONSE_DRAIN_TIMEOUT,
+                awaiting_drain: true,
+            });
+        }
+        if *immediate_poll {
+            break;
         }
     }
 }
@@ -757,7 +847,12 @@ fn flush_event_clients(clients: &mut Vec<EventClient>, logger: &mut Logger) {
     }
 }
 
-fn broadcast_events(clients: &mut Vec<EventClient>, events: &[String], logger: &mut Logger) {
+fn broadcast_events(
+    clients: &mut Vec<EventClient>,
+    events: &[String],
+    logger: &mut Logger,
+    flush: bool,
+) {
     let mut dropped = 0usize;
     let mut index = 0usize;
     while index < clients.len() {
@@ -768,7 +863,7 @@ fn broadcast_events(clients: &mut Vec<EventClient>, events: &[String], logger: &
                 break;
             }
         }
-        if ok && clients[index].flush() {
+        if ok && (!flush || clients[index].flush()) {
             index += 1;
         } else {
             clients.swap_remove(index);
@@ -784,6 +879,7 @@ fn apply_snapshot(
     next: Snapshot,
     snapshot: &mut Snapshot,
     clients: &mut Vec<EventClient>,
+    flush_events: bool,
     logger: &mut Logger,
 ) {
     let events = if clients.is_empty() {
@@ -794,7 +890,7 @@ fn apply_snapshot(
     *snapshot = next;
     if !events.is_empty() {
         logger.log(&format!("event events count={}", events.len()));
-        broadcast_events(clients, &events, logger);
+        broadcast_events(clients, &events, logger, flush_events);
     }
 }
 
@@ -802,6 +898,7 @@ fn poll_authority(
     runtime_dir: &Path,
     snapshot: &mut Snapshot,
     clients: &mut Vec<EventClient>,
+    flush_events: bool,
     logger: &mut Logger,
     authority_down: &mut bool,
 ) {
@@ -811,7 +908,7 @@ fn poll_authority(
                 logger.log("event authority_recovered");
                 *authority_down = false;
             }
-            apply_snapshot(next, snapshot, clients, logger);
+            apply_snapshot(next, snapshot, clients, flush_events, logger);
         }
         Err(_) => {
             if !*authority_down {
@@ -828,6 +925,7 @@ fn service_watch(
     watch: &mut Option<ctl::WatchStream>,
     snapshot: &mut Snapshot,
     clients: &mut Vec<EventClient>,
+    flush_events: bool,
     logger: &mut Logger,
     authority_down: &mut bool,
     now: Instant,
@@ -844,7 +942,7 @@ fn service_watch(
                         logger.log("event authority_recovered");
                         *authority_down = false;
                     }
-                    apply_snapshot(next, snapshot, clients, logger);
+                    apply_snapshot(next, snapshot, clients, flush_events, logger);
                     Some(true)
                 }
                 Err(_) => {
@@ -1432,6 +1530,7 @@ fn run_main() -> i32 {
         }
     };
     let mut clients: Vec<EventClient> = Vec::new();
+    let mut pending_requests: Vec<PendingRequest> = Vec::new();
     let mut authority_down = false;
     let mut immediate_poll = false;
     let mut pending: Option<PendingReload> = None;
@@ -1465,6 +1564,9 @@ fn run_main() -> i32 {
         if let Some(state) = pending.as_ref() {
             consider(state.deadline);
         }
+        for request in &pending_requests {
+            consider(request.deadline);
+        }
         let timeout = poll_timeout(deadline, now);
         let timespec = Timespec::try_from(timeout).unwrap_or_default();
         let mut pfds: Vec<PollFd<'_>> = Vec::new();
@@ -1477,13 +1579,46 @@ fn run_main() -> i32 {
             pfds.push(PollFd::new(&state.authority, PollFlags::IN));
             pfds.push(PollFd::new(&state.client, PollFlags::empty()));
         }
+        for request in &pending_requests {
+            pfds.push(PollFd::new(&request.stream, PollFlags::IN));
+        }
         match poll(&mut pfds, Some(&timespec)) {
             Ok(_) => {}
             Err(rustix::io::Errno::INTR) => continue,
             Err(_) => {}
         }
-        accept_requests(
-            &request_listener,
+        drop(pfds);
+        if !immediate_poll {
+            accept_event_clients(&event_listener, &mut clients, &mut logger);
+        }
+        let now = Instant::now();
+        // Apply authority state changes and queue their events before serving
+        // requests. A response can then never describe a window or workspace
+        // that a later event in this same iteration removes.
+        let flush_events = !pending_requests
+            .iter()
+            .any(|request| request.awaiting_drain);
+        if !immediate_poll {
+            if let Some(updated) = service_watch(
+                &mut watch,
+                &mut snapshot,
+                &mut clients,
+                flush_events,
+                &mut logger,
+                &mut authority_down,
+                now,
+            ) {
+                retry_at = now;
+                if updated {
+                    backoff = base_interval;
+                } else {
+                    schedule_watch_retry(&mut retry_at, &mut backoff, now);
+                }
+            }
+        }
+        accept_request_clients(&request_listener, &mut pending_requests);
+        service_pending_requests(
+            &mut pending_requests,
             &snapshot,
             &opts,
             &mut logger,
@@ -1491,39 +1626,30 @@ fn run_main() -> i32 {
             &mut pending,
         );
         service_pending_reload(&mut pending, &mut logger, &mut immediate_poll);
-        if !immediate_poll {
-            accept_event_clients(&event_listener, &mut clients, &mut logger);
-        }
-        let now = Instant::now();
         if immediate_poll {
             // Preserve synchronous cached-state refresh after a local command;
             // cancel the pending watch and re-arm from the new generation.
             watch = None;
+            let flush_events = !pending_requests
+                .iter()
+                .any(|request| request.awaiting_drain);
             poll_authority(
                 &opts.runtime_dir,
                 &mut snapshot,
                 &mut clients,
+                flush_events,
                 &mut logger,
                 &mut authority_down,
             );
             immediate_poll = false;
             retry_at = now;
             backoff = base_interval;
-        } else if let Some(updated) = service_watch(
-            &mut watch,
-            &mut snapshot,
-            &mut clients,
-            &mut logger,
-            &mut authority_down,
-            now,
-        ) {
-            retry_at = now;
-            if updated {
-                backoff = base_interval;
-            } else {
-                schedule_watch_retry(&mut retry_at, &mut backoff, now);
-            }
         }
-        flush_event_clients(&mut clients, &mut logger);
+        if !pending_requests
+            .iter()
+            .any(|request| request.awaiting_drain)
+        {
+            flush_event_clients(&mut clients, &mut logger);
+        }
     }
 }

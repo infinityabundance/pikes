@@ -12219,6 +12219,402 @@ fn run_lock_reporting_scenario(lines: &mut Vec<String>) {
     ));
 }
 
+const WORKING_DAY_MANIFEST: &str =
+    include_str!("../lab/compat-requirements/working-day-manifest.tsv");
+const WORKING_DAY_MANIFEST_HEADER: [&str; 5] = [
+    "scenario",
+    "min_verdict",
+    "category",
+    "requirement",
+    "reason",
+];
+const WORKING_DAY_MANIFEST_REQUIREMENTS: [&str; 5] = [
+    "required",
+    "deferred_capability",
+    "external_environment",
+    "not_executed_side_effect",
+    "reference_unavailable",
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum WorkingDayVerdict {
+    Fail,
+    Blocked,
+    Skip,
+    Pass,
+}
+
+impl WorkingDayVerdict {
+    fn parse(label: &str) -> Option<Self> {
+        match label {
+            "FAIL" => Some(Self::Fail),
+            "BLOCKED" => Some(Self::Blocked),
+            "SKIP" => Some(Self::Skip),
+            "PASS" => Some(Self::Pass),
+            _ => None,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Fail => "FAIL",
+            Self::Blocked => "BLOCKED",
+            Self::Skip => "SKIP",
+            Self::Pass => "PASS",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct WorkingDayManifestEntry {
+    scenario: String,
+    min_verdict: WorkingDayVerdict,
+    category: String,
+    requirement: String,
+    reason: String,
+}
+
+fn parse_working_day_manifest(text: &str) -> Result<Vec<WorkingDayManifestEntry>, Vec<String>> {
+    let mut violations = Vec::new();
+    let mut entries: Vec<WorkingDayManifestEntry> = Vec::new();
+    let mut seen_header = false;
+    for (index, raw) in text.lines().enumerate() {
+        let line_no = index + 1;
+        let line = raw.trim_end_matches('\r');
+        if line.trim().is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let fields: Vec<&str> = line.split('\t').collect();
+        if !seen_header {
+            if fields.len() != WORKING_DAY_MANIFEST_HEADER.len()
+                || fields
+                    .iter()
+                    .zip(WORKING_DAY_MANIFEST_HEADER.iter())
+                    .any(|(got, want)| *got != *want)
+            {
+                violations.push(format!(
+                    "line {line_no}: expected manifest header {WORKING_DAY_MANIFEST_HEADER:?}, got {fields:?}"
+                ));
+            }
+            seen_header = true;
+            continue;
+        }
+        if fields.len() != 5 {
+            violations.push(format!(
+                "line {line_no}: expected 5 tab-separated fields, got {}: {line:?}",
+                fields.len()
+            ));
+            continue;
+        }
+        let scenario = fields[0].trim();
+        let min_verdict_label = fields[1].trim();
+        let category = fields[2].trim();
+        let requirement = fields[3].trim();
+        let reason = fields[4].trim();
+        if scenario.is_empty()
+            || !scenario
+                .bytes()
+                .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_')
+        {
+            violations.push(format!(
+                "line {line_no}: invalid scenario name {scenario:?}"
+            ));
+        }
+        let Some(min_verdict) = WorkingDayVerdict::parse(min_verdict_label) else {
+            violations.push(format!(
+                "line {line_no}: invalid min_verdict {min_verdict_label:?}"
+            ));
+            continue;
+        };
+        if min_verdict == WorkingDayVerdict::Fail {
+            violations.push(format!(
+                "line {line_no}: min_verdict FAIL is not a valid acceptance baseline"
+            ));
+        }
+        if category.is_empty() {
+            violations.push(format!("line {line_no}: empty category"));
+        }
+        if !WORKING_DAY_MANIFEST_REQUIREMENTS.contains(&requirement) {
+            violations.push(format!(
+                "line {line_no}: unknown requirement {requirement:?}"
+            ));
+        }
+        if min_verdict != WorkingDayVerdict::Pass && (reason.is_empty() || reason == "-") {
+            violations.push(format!(
+                "line {line_no}: {min_verdict_label} scenario {scenario} requires a non-empty honest reason"
+            ));
+        }
+        if let Some(previous) = entries.last() {
+            if scenario <= previous.scenario.as_str() {
+                violations.push(format!(
+                    "line {line_no}: scenario {scenario} must be unique and sorted after {}",
+                    previous.scenario
+                ));
+            }
+        }
+        entries.push(WorkingDayManifestEntry {
+            scenario: scenario.to_string(),
+            min_verdict,
+            category: category.to_string(),
+            requirement: requirement.to_string(),
+            reason: reason.to_string(),
+        });
+    }
+    if !seen_header {
+        violations.push("manifest is missing its header line".to_string());
+    }
+    if entries.is_empty() && violations.is_empty() {
+        violations.push("manifest contains no scenarios".to_string());
+    }
+    if violations.is_empty() {
+        Ok(entries)
+    } else {
+        Err(violations)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct WorkingDayScenarioLine {
+    scenario: String,
+    verdict: WorkingDayVerdict,
+    reason: Option<String>,
+}
+
+fn parse_emitted_working_day_line(line: &str) -> Result<WorkingDayScenarioLine, String> {
+    let first = line
+        .split_whitespace()
+        .next()
+        .and_then(|token| token.strip_prefix("scenario="))
+        .filter(|name| !name.is_empty())
+        .ok_or_else(|| format!("malformed scenario line missing scenario=: {line:?}"))?;
+    let verdict_label = line
+        .split_whitespace()
+        .find_map(|token| token.strip_prefix("result="))
+        .ok_or_else(|| format!("scenario {first} missing result= token"))?;
+    let verdict = WorkingDayVerdict::parse(verdict_label)
+        .ok_or_else(|| format!("scenario {first} has unknown result {verdict_label:?}"))?;
+    let reason = line.find("reason=").and_then(|start| {
+        let rest = &line[start + "reason=".len()..];
+        let end = rest.find(" claim=").unwrap_or(rest.len());
+        let text = rest[..end].trim();
+        (!text.is_empty()).then(|| text.to_string())
+    });
+    Ok(WorkingDayScenarioLine {
+        scenario: first.to_string(),
+        verdict,
+        reason,
+    })
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct WorkingDayReport {
+    total: usize,
+    pass: usize,
+    skip: usize,
+    blocked: usize,
+    fail: usize,
+}
+
+fn validate_working_day_output(
+    manifest: &[WorkingDayManifestEntry],
+    lines: &[String],
+) -> Result<WorkingDayReport, Vec<String>> {
+    let mut violations = Vec::new();
+    let expected: BTreeMap<&str, &WorkingDayManifestEntry> = manifest
+        .iter()
+        .map(|entry| (entry.scenario.as_str(), entry))
+        .collect();
+    let mut seen: BTreeMap<String, WorkingDayScenarioLine> = BTreeMap::new();
+    let mut report = WorkingDayReport::default();
+    for (index, line) in lines.iter().enumerate() {
+        if !line.starts_with("scenario=") {
+            violations.push(format!(
+                "line {}: unexpected non-scenario output line: {line:?}",
+                index + 1
+            ));
+            continue;
+        }
+        report.total += 1;
+        match parse_emitted_working_day_line(line) {
+            Ok(parsed) => {
+                match parsed.verdict {
+                    WorkingDayVerdict::Pass => report.pass += 1,
+                    WorkingDayVerdict::Skip => report.skip += 1,
+                    WorkingDayVerdict::Blocked => report.blocked += 1,
+                    WorkingDayVerdict::Fail => report.fail += 1,
+                }
+                if seen.contains_key(&parsed.scenario) {
+                    violations.push(format!(
+                        "duplicate scenario line for {} at line {}",
+                        parsed.scenario,
+                        index + 1
+                    ));
+                    continue;
+                }
+                if !expected.contains_key(parsed.scenario.as_str()) {
+                    violations.push(format!(
+                        "unknown scenario {} at line {}",
+                        parsed.scenario,
+                        index + 1
+                    ));
+                    continue;
+                }
+                seen.insert(parsed.scenario.clone(), parsed);
+            }
+            Err(message) => violations.push(format!("line {}: {message}", index + 1)),
+        }
+    }
+    for entry in manifest {
+        let Some(parsed) = seen.get(&entry.scenario) else {
+            violations.push(format!(
+                "missing manifest scenario {} (minimum {})",
+                entry.scenario,
+                entry.min_verdict.label()
+            ));
+            continue;
+        };
+        if parsed.verdict < entry.min_verdict {
+            violations.push(format!(
+                "scenario {} verdict {} is below required minimum {}",
+                entry.scenario,
+                parsed.verdict.label(),
+                entry.min_verdict.label()
+            ));
+        }
+        if parsed.verdict != WorkingDayVerdict::Pass && parsed.reason.is_none() {
+            violations.push(format!(
+                "scenario {} verdict {} requires a non-empty honest reason",
+                entry.scenario,
+                parsed.verdict.label()
+            ));
+        }
+    }
+    if violations.is_empty() {
+        Ok(report)
+    } else {
+        Err(violations)
+    }
+}
+
+fn parse_working_day_summary_counts(summary: &str) -> Result<WorkingDayReport, String> {
+    let line = summary
+        .lines()
+        .find(|line| line.starts_with("scenarios_total="))
+        .ok_or_else(|| "summary missing scenarios_total line".to_string())?;
+    let field = |name: &str| -> Result<usize, String> {
+        let prefix = format!("{name}=");
+        line.split_whitespace()
+            .find_map(|token| token.strip_prefix(&prefix))
+            .ok_or_else(|| format!("summary missing {name}"))?
+            .parse::<usize>()
+            .map_err(|_| format!("summary has non-numeric {name}"))
+    };
+    Ok(WorkingDayReport {
+        total: field("scenarios_total")?,
+        pass: field("scenarios_pass")?,
+        skip: field("scenarios_skip")?,
+        blocked: field("scenarios_blocked")?,
+        fail: field("scenarios_fail")?,
+    })
+}
+
+#[test]
+fn working_day_manifest_parsing_and_validation_are_monotonic() {
+    let parsed = parse_working_day_manifest(WORKING_DAY_MANIFEST)
+        .expect("committed working-day manifest parses");
+    let reparsed = parse_working_day_manifest(WORKING_DAY_MANIFEST)
+        .expect("committed working-day manifest reparses");
+    assert_eq!(parsed, reparsed, "manifest parsing is deterministic");
+    assert!(
+        parsed
+            .iter()
+            .any(|entry| entry.min_verdict == WorkingDayVerdict::Pass),
+        "manifest must contain required PASS scenarios"
+    );
+    assert!(
+        parsed
+            .iter()
+            .any(|entry| entry.min_verdict != WorkingDayVerdict::Pass),
+        "manifest must record intentional non-PASS baselines honestly"
+    );
+
+    let fixture_manifest = "scenario\tmin_verdict\tcategory\trequirement\treason\n\
+blocked_one\tBLOCKED\texternal\texternal_environment\tabsent tool\n\
+optional_one\tSKIP\tcore\tdeferred_capability\tnot implemented here\n\
+required_one\tPASS\tcore\trequired\t-\n";
+    let entries = parse_working_day_manifest(fixture_manifest).expect("fixture manifest parses");
+    let baseline = vec![
+        "scenario=required_one result=PASS claim=pikes_only".to_string(),
+        "scenario=optional_one result=SKIP reason=not implemented here claim=pikes_only"
+            .to_string(),
+        "scenario=blocked_one result=BLOCKED reason=absent tool claim=pikes_only".to_string(),
+    ];
+    let report = validate_working_day_output(&entries, &baseline).expect("baseline validates");
+    assert_eq!(report.pass, 1);
+    assert_eq!(report.skip, 1);
+    assert_eq!(report.blocked, 1);
+    assert_eq!(report.fail, 0);
+
+    // A non-PASS scenario may improve monotonically to PASS without a reason.
+    let improved = vec![
+        "scenario=required_one result=PASS".to_string(),
+        "scenario=optional_one result=PASS".to_string(),
+        "scenario=blocked_one result=SKIP reason=now partially available".to_string(),
+    ];
+    let improved_report =
+        validate_working_day_output(&entries, &improved).expect("improved verdicts validate");
+    assert_eq!(improved_report.pass, 2);
+    assert_eq!(improved_report.skip, 1);
+
+    // A required PASS scenario may not regress; SKIP cannot fall to BLOCKED.
+    let regressed = vec![
+        "scenario=required_one result=SKIP reason=regressed claim=pikes_only".to_string(),
+        "scenario=optional_one result=BLOCKED reason=regressed claim=pikes_only".to_string(),
+        "scenario=blocked_one result=BLOCKED reason=absent tool claim=pikes_only".to_string(),
+    ];
+    let violations = validate_working_day_output(&entries, &regressed)
+        .expect_err("regressions must be reported");
+    let text = violations.join("\n");
+    assert!(text.contains("required_one verdict SKIP is below required minimum PASS"));
+    assert!(text.contains("optional_one verdict BLOCKED is below required minimum SKIP"));
+
+    // Missing, duplicate, unknown and reason-less non-PASS lines are violations.
+    let broken = vec![
+        "scenario=required_one result=PASS".to_string(),
+        "scenario=required_one result=PASS".to_string(),
+        "scenario=unknown_one result=PASS".to_string(),
+        "scenario=blocked_one result=BLOCKED".to_string(),
+    ];
+    let broken_violations =
+        validate_working_day_output(&entries, &broken).expect_err("broken output is rejected");
+    let broken_text = broken_violations.join("\n");
+    assert!(broken_text.contains("duplicate scenario line for required_one"));
+    assert!(broken_text.contains("unknown scenario unknown_one"));
+    assert!(broken_text.contains("missing manifest scenario optional_one"));
+    assert!(broken_text
+        .contains("scenario blocked_one verdict BLOCKED requires a non-empty honest reason"));
+
+    let bad_manifest = "scenario\tmin_verdict\tcategory\trequirement\treason\n\
+required_one\tPASS\tcore\trequired\t-\n\
+required_one\tPASS\tcore\trequired\t-\n";
+    let manifest_violations =
+        parse_working_day_manifest(bad_manifest).expect_err("duplicates must be rejected");
+    assert!(manifest_violations
+        .iter()
+        .any(|violation| violation.contains("unique and sorted")));
+
+    let no_reason_manifest = "scenario\tmin_verdict\tcategory\trequirement\treason\n\
+optional_one\tSKIP\tcore\tdeferred_capability\t-\n";
+    let reason_violations =
+        parse_working_day_manifest(no_reason_manifest).expect_err("empty reason must fail");
+    assert!(reason_violations
+        .iter()
+        .any(|violation| violation.contains("requires a non-empty honest reason")));
+
+    let summary = "scenarios_total=3 scenarios_pass=1 scenarios_skip=1 scenarios_blocked=1 scenarios_fail=0 elapsed_ms=1";
+    assert_eq!(parse_working_day_summary_counts(summary).unwrap(), report);
+}
+
 #[ignore = "run via ./lab/run working-day-court (bounded scripted Omarchy working-day acceptance court)"]
 #[test]
 fn omarchy_working_day_court_summary() {
@@ -12234,18 +12630,21 @@ fn omarchy_working_day_court_summary() {
     run_shell_working_day(&mut lines, &mut static_lines);
     lines.extend(static_lines);
 
-    let count = |result: &str| {
-        lines
-            .iter()
-            .filter(|line| line.contains(&format!("result={result}")))
-            .count()
+    let manifest = match parse_working_day_manifest(WORKING_DAY_MANIFEST) {
+        Ok(manifest) => manifest,
+        Err(violations) => panic!(
+            "working-day manifest violations:\n{}",
+            violations.join("\n")
+        ),
     };
-    let pass = count("PASS");
-    let skip = count("SKIP");
-    let blocked = count("BLOCKED");
-    let fail = count("FAIL");
-    assert_eq!(fail, 0, "no failed scenario lines expected");
-    let total = lines.len();
+    let report = match validate_working_day_output(&manifest, &lines) {
+        Ok(report) => report,
+        Err(violations) => panic!(
+            "working-day manifest violations:\n{}",
+            violations.join("\n")
+        ),
+    };
+    assert_eq!(report.fail, 0, "no failed scenario lines expected");
     let elapsed_ms = started.elapsed().as_millis();
     let run_id = std::env::var("PIKES_RUN_ID").unwrap_or_else(|_| "unknown".to_string());
 
@@ -12253,19 +12652,34 @@ fn omarchy_working_day_court_summary() {
     summary.push_str(&format!(
         "working-day-court-summary version=1 run_id={run_id}\n\
          backend=software-headless output=320x240 scope=software-headless-only lab_memory_ceiling=16g\n\
+         manifest=lab/compat-requirements/working-day-manifest.tsv version=1 scenarios={}\n\
          claim_labels=pikes_only|differential_reference\n\
          versions=pikes-gtk3:{gtk_version} qt6:{qt_version} foot:{foot_version} lua:{lua_version} quickshell:{}\n\
-         scenarios_total={total} scenarios_pass={pass} scenarios_skip={skip} scenarios_blocked={blocked} scenarios_fail={fail} elapsed_ms={elapsed_ms}\n",
-        quickshell_version_string()
+         scenarios_total={} scenarios_pass={} scenarios_skip={} scenarios_blocked={} scenarios_fail={} elapsed_ms={elapsed_ms}\n",
+        manifest.len(),
+        quickshell_version_string(),
+        report.total,
+        report.pass,
+        report.skip,
+        report.blocked,
+        report.fail
     ));
     for line in &lines {
         summary.push_str(line);
         summary.push('\n');
     }
     write_text_artifact(&summary);
-    assert_eq!(pass, 34, "expected 34 PASS scenarios, got {pass}");
-    assert!(skip >= 4, "expected honest SKIP lines");
-    assert!(blocked >= 5, "expected honest BLOCKED lines");
+    let summary_counts = parse_working_day_summary_counts(&summary)
+        .expect("working-day summary header must carry scenario counts");
+    assert_eq!(
+        summary_counts, report,
+        "working-day summary counts must match emitted scenario lines"
+    );
+    assert_eq!(
+        manifest.len(),
+        report.total,
+        "working-day scenario set must match manifest exactly"
+    );
     assert!(
         started.elapsed() < Duration::from_secs(900),
         "working-day court exceeded bounded duration: {:?}",

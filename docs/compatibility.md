@@ -1497,3 +1497,41 @@ reference image) and no physical/input-to-photon claim is made. `test-
 `-1798635297` 8/9 with different pre-existing timing-sensitive real-shell
 failures reported honestly. See `docs/contracts.md` §116, `docs/decisions.md`
 D217, `docs/evidence.md` D217 and `docs/performance-atlas.md` §7.
+
+**D219 monotonic acceptance manifest, Hyprland IPC ordering and three-boundary
+performance baseline update:** `working-day-court` now validates the compile-
+time versioned manifest `lab/compat-requirements/working-day-manifest.tsv`
+(52 sorted scenarios: 34 required PASS, 12 SKIP, 6 BLOCKED; exact set, no
+duplicate/unknown/missing, rank `FAIL < BLOCKED < SKIP < PASS`, mandatory
+required-PASS, honest non-PASS reasons, `fail==0`, summary consistency and
+bounded duration; no count-based incompleteness assertions) with a pure
+monotonic parser/validator test. The intermittent real-shell dock disappearance
+was root-caused to Quickshell parsing a stale `j/clients` response after
+`closewindow`, recreating a transient wl-clipboard toplevel that made the
+stock dock's `occupied` predicate tuck it off-screen; fixed in the external
+Hyprland adapter only with bounded deferred request writes, watch-before-
+request ordering and a bounded 250 ms response-drain event-flush gate (strict
+real-shell oracles retained). Deterministic adapter tests cover delayed/
+concurrent request writes and the unconsumed-response event barrier; focused
+special-workspace loop 8/8 final (12/12 earlier barrier) and five consecutive
+full `omarchy-court` runs (`1798652048`, `1798652136`, `1798652229`,
+`1798652320`, `1798652420`) are **9/0 PASS**. `perf-baseline` now dynamically
+discovers/classifies all descendants including the persistent Lua interpreter
+and reports corrected three nested boundaries (Authority; Complete compositor
+including Lua interpreter/helpers; Complete desktop workload clients — no
+Quickshell/Omarchy services claimed), idle totals and cgroup reconciliation
+without equality claims: `perf-baseline-1798651966`/`-1798651975` PASS,
+Authority PSS/RSS/USS 4,165/6,348/3,064 and 4,188/6,336/3,120 KiB, Complete
+compositor 10,588/18,380/8,140 and 10,774/18,636/8,372 KiB, Complete desktop
+34,253/49,672/27,556 and 34,434/49,856/27,780 KiB; Lua interpreter 1,519/
+2,828/1,352 and 1,521/2,820/1,352 KiB; idle complete compositor 238,874/20
+and 222,807/21 ns/ctx; cgroup sampled peaks 41,926,656/42,520,576 B, oom_kill 0;
+`test-1798651900` 826/0/57; `working-day-court-1798651983`/`-1798652012`
+34/12/6/0; `usability-court-1798652617` PASS; `lock-court-1798652626` 4/0;
+`lua-adapter-court-1798652627` 7/0; `budget-1798651878` PASS (Hyprland adapter
+2,649,024/2,650,000 B unstripped, 652,280/660,000 B stripped, no ceiling
+revision); `footprint-1798652608` `budget_verdict=yes`, deps 64/70/125,
+`field_count=76`. Paired Hyprland comparison remains BLOCKED and no physical/
+input-to-photon or drop-in claim is made. See `docs/contracts.md` §117,
+`docs/decisions.md` D219, `docs/evidence.md` D219 and
+`docs/performance-atlas.md` §8.

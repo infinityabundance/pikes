@@ -110,7 +110,13 @@ enabled.
   currently **NOT RUN** for the paired Hyprland reference (reference image is
   not authorized/present).
 
-## 7. Measured Pikes-only baseline (D217)
+## 7. Measured Pikes-only baseline (D217, historical)
+
+> **D219 correction:** this original D217 table measured a fixed seven-PID
+> role list and omitted the persistent Lua interpreter spawned by
+> `pikes-compat-lua`. The corrected dynamic-descendant, three-boundary
+> baseline with Lua interpreter and cgroup reconciliation is in §8; the §7
+> numbers below are preserved as historical evidence only.
 
 `./lab/run perf-baseline` (`tests/perf_baseline.rs`, release profile) is the
 first executable Performance Atlas slice. It starts a real bounded
@@ -242,3 +248,124 @@ coverage.
 - Supervisor-inclusive and Quickshell whole-session identical-services
 measurement, physical display/input-to-photon evidence and GPU/DRM
 comparisons remain open.
+
+## 8. Corrected three-boundary baseline (D219)
+
+`./lab/run perf-baseline` now discovers and classifies every live descendant
+of verified deployment roots per sample from `/proc` ppid/cmdline, includes
+the persistent Lua interpreter child of `pikes-compat-lua` in both memory and
+idle totals, and reports three nested boundaries:
+
+- **Authority**: trusted compositor core process(es) and direct authority
+helpers (`authority`, `authority_helper`; one process in this baseline).
+- **Complete compositor**: authority + presentation worker + Lua adapter +
+persistent Lua interpreter + Hyprland adapter + every required helper
+descendant (5 processes in this baseline).
+- **Complete desktop**: complete compositor + the court's workload client
+processes (`client_gtk`, `client_foot`, `client_foot_pty`; 8 processes in
+this baseline). The perf-baseline court does not launch Quickshell or
+Omarchy services, so no Quickshell/Omarchy service claim is made here.
+
+Two fresh final runs: `perf-baseline-1798651966` (2557 ms) and
+`perf-baseline-1798651975` (2545 ms), both PASS, `claim=pikes_only`,
+`backend=software-headless` 320x240, release, `presenter=worker`,
+`snapshot_transport=copy`, all correctness oracles PASS, cleanup reaped,
+`oom_kill` delta 0. Verified pids both runs:
+`authority:16,worker:17,hypr_adapter:18,lua_adapter:19,lua_interpreter:20,
+client_gtk:98,client_foot:104,client_foot_pty:105`; Lua interpreter present
+in 3/3 memory samples. **Paired Hyprland comparison remains BLOCKED** (no
+authorized pinned reference image); no physical display or input-to-photon
+claim.
+
+### 8.1 Per-role and three-boundary memory (KiB, max per-field over 3 samples 10 ms apart)
+
+Run 1 `perf-baseline-1798651966`:
+
+| Role / boundary | PIDs | PSS | RSS | USS | Shared | Private |
+|---|---:|---:|---:|---:|---:|---:|
+| authority | 16 | 4165 | 6348 | 3064 | 3284 | 3064 |
+| worker | 17 | 2342 | 4228 | 1424 | 2804 | 1424 |
+| lua_adapter | 19 | 1703 | 2968 | 1560 | 1408 | 1560 |
+| lua_interpreter | 20 | 1519 | 2828 | 1352 | 1476 | 1352 |
+| hypr_adapter | 18 | 859 | 2008 | 740 | 1268 | 740 |
+| client_gtk | 98 | 18196 | 21668 | 15956 | 5712 | 15956 |
+| client_foot | 104 | 5262 | 8464 | 3348 | 5116 | 3348 |
+| client_foot_pty | 105 | 207 | 1160 | 112 | 1048 | 112 |
+| **AUTHORITY boundary** | 1 | **4165** | **6348** | **3064** | **3284** | **3064** |
+| **COMPLETE COMPOSITOR boundary** | 5 | **10588** | **18380** | **8140** | **10240** | **8140** |
+| **COMPLETE DESKTOP boundary** | 8 | **34253** | **49672** | **27556** | **22116** | **27556** |
+
+Run 2 `perf-baseline-1798651975`:
+
+| Role / boundary | PIDs | PSS | RSS | USS | Shared | Private |
+|---|---:|---:|---:|---:|---:|---:|
+| authority | 16 | 4188 | 6336 | 3120 | 3216 | 3120 |
+| worker | 17 | 2445 | 4432 | 1544 | 2888 | 1544 |
+| lua_adapter | 19 | 1739 | 3004 | 1596 | 1408 | 1596 |
+| lua_interpreter | 20 | 1521 | 2820 | 1352 | 1468 | 1352 |
+| hypr_adapter | 18 | 881 | 2044 | 760 | 1284 | 760 |
+| client_gtk | 98 | 18176 | 21620 | 15936 | 5684 | 15936 |
+| client_foot | 104 | 5281 | 8476 | 3360 | 5116 | 3360 |
+| client_foot_pty | 105 | 203 | 1124 | 112 | 1012 | 112 |
+| **AUTHORITY boundary** | 1 | **4188** | **6336** | **3120** | **3216** | **3120** |
+| **COMPLETE COMPOSITOR boundary** | 5 | **10774** | **18636** | **8372** | **10264** | **8372** |
+| **COMPLETE DESKTOP boundary** | 8 | **34434** | **49856** | **27780** | **22076** | **27780** |
+
+The persistent Lua interpreter adds 1,519/2,821/1,352 KiB (run 1) and
+1,521/2,820/1,352 KiB (run 2) to the Complete compositor boundary; the
+corrected complete-compositor PSS is ~10.6-10.8 MiB and complete-desktop PSS
+~34.3-34.4 MiB, not the 7-pid D217 total.
+
+### 8.2 Idle window (1000 ms, `/proc` only, per boundary)
+
+| Run | Authority | Complete compositor (incl. Lua interpreter) | Complete desktop | Appeared/exited |
+|---|---|---|---|---|
+| `1798651966` | 0 ns / 0 ctx | 238,874 ns / 20 ctx | 401,352 ns / 40 ctx | none |
+| `1798651975` | 0 ns / 0 ctx | 222,807 ns / 21 ctx | 352,413 ns / 41 ctx | none |
+
+Per-role both runs: authority 0/0, worker 0/0, lua_adapter 238,874 ns/20 ctx
+(run 1) and 222,807 ns/21 ctx (run 2), **lua_interpreter 0 ns/0 ctx both**,
+hypr_adapter 0/0, client_gtk 162,478 ns/20 ctx and 129,606 ns/20 ctx,
+client_foot 0/0, client_foot_pty 0/0. The court's authority/worker/Lua/Hypr/
+combined bounded idle gates all pass.
+
+### 8.3 Cgroup reconciliation (sampled, side by side)
+
+| Run | memory.max | memory.current before -> after | sampled current peak | memory.peak before -> after (delta) | pids.current/peak | oom_kill |
+|---|---:|---|---:|---|---|---:|
+| `1798651966` | 17179869184 | 20,525,056 -> 44,859,392 B | 41,926,656 B | 22,839,296 -> 92,172,288 B (+69,332,992 B) | 6->38 / 7->48 | 0 |
+| `1798651975` | 17179869184 | 20,348,928 -> 46,010,368 B | 42,520,576 B | 22,360,064 -> 93,458,432 B (+71,098,368 B) | 6->38 / 7->48 | 0 |
+
+Both artifacts state explicitly that role/boundary sums are process rollups
+(per-field maxima) while cgroup `memory.current`/`memory.peak` include page
+cache and kernel accounting; they are reported side by side with no equality
+claim. Run 1's larger memory.peak delta is the bound container's warm page
+cache/build-share accounting, not a role-sum claim.
+
+### 8.4 Timing distributions and pixel traffic (run `perf-baseline-1798651975`)
+
+Sample sizes are unchanged from §7 (startup 1 each, window map/first frame 2,
+frame present 20, broker/ctl input 12 each, agent input 6, capture 5, reload
+3). Run 2 medians (us): startup authority 2318.3, Lua 51797.4, Hypr 5167.9,
+deployment 72861.7; window map 10485.5 (worst 46135.7); first frame 10539.9
+(worst 46255.7); frame present 76.3 (p95 156.3, p99/worst 241.9); broker input
+40.7; ctl input 56.6; agent input 57.2; capture 310.4; reload 55946.0 (p95/
+p99/worst 63373.3). Run 1 medians: startup authority 2316.4, Lua 51839.9,
+Hypr 5175.5, deployment 72915.5; window map 10446.3 (worst 45939.2); first
+frame 10512.0 (worst 46078.0); frame present 79.7 (p95 156.4, p99 233.9);
+broker/ctl/agent 35.1/50.2/53.7; capture 287.5; reload 58063.7. Pixel traffic
+is identical to §7: 4,800 B changed/snapshot payload, 15,225 px / 60,900 B
+worker damage rectangle, full 76,800 px / 307,200 B pixels + 64 B header =
+307,264 B per present (ratio 5.044x), output file 614,464 B; nested-presenter
+bytes remain `NOT_MEASURED` (not active in the software-headless baseline).
+
+### 8.5 Remaining open/blocked
+
+- Paired Pikes-vs-pinned-Hyprland comparison remains **BLOCKED** (no
+authorized pinned reference image); the benchmark matrix, p99 certification
+sample sizes and optimisation rows remain OPEN.
+- Quickshell and Omarchy services are not launched by `perf-baseline`, so
+Complete desktop currently covers the court's real workload clients only
+(GTK3 and foot + PTY); identical-services whole-session measurement, physical
+GPU/DRM/seat/login/display/input-to-photon evidence and long-running
+stability remain open.

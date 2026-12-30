@@ -803,3 +803,38 @@ reference is BLOCKED (no authorized pinned reference image), whole installed
 stack/identical-services comparison, multi-output/GPU/physical and long-running
 stability remain unmeasured. See `docs/contracts.md` §116, `docs/decisions.md`
 D217 and `docs/evidence.md` D217.
+
+**D219 acceptance-truth, Hyprland IPC ordering and corrected three-boundary
+baseline update:** the working-day court now validates the versioned monotonic
+manifest `lab/compat-requirements/working-day-manifest.tsv` (52 scenarios:
+34 required PASS, 12 SKIP, 6 BLOCKED; exact scenario set, no duplicates/
+unknown/missing, minimum rank `FAIL < BLOCKED < SKIP < PASS`, mandatory
+required PASS, honest non-PASS reasons, fail=0, summary consistency, bounded
+duration) and no longer requires incompleteness through count assertions;
+two fresh runs `working-day-court-1798651983`/`-1798652012` are 34/12/6/0.
+The intermittent real-shell 8/9 failures (baseline/dock) were root-caused to
+Quickshell parsing a stale `j/clients` response after `closewindow` and
+resurrecting a transient wl-clipboard toplevel, making the stock dock's
+`occupied` predicate tuck it off-screen; fixed in the external Hyprland
+adapter only (bounded deferred request writes, watch-before-request ordering,
+250 ms response-drain event-flush gate) with deterministic adapter regression
+tests; five consecutive full `omarchy-court` runs (`1798652048`,
+`1798652136`, `1798652229`, `1798652320`, `1798652420`) are 9/0 PASS with
+strict pixel/focus oracles retained. The baseline court now dynamically
+discovers/classifies all descendants including the persistent Lua interpreter
+and reports corrected nested boundaries (Authority 4,165/6,348/3,064 and
+4,188/6,336/3,120 KiB PSS/RSS/USS; Complete compositor 10,588/18,380/8,140 and
+10,774/18,636/8,372 KiB; Complete desktop workload clients only 34,253/49,672/
+27,556 and 34,434/49,856/27,780 KiB; Lua interpreter 1,519/2,828/1,352 and
+1,521/2,820/1,352 KiB; idle compositor 238,874/20 and 222,807/21 ns/ctx;
+cgroup sampled peaks 41,926,656/42,520,576 B, oom_kill 0) with no equality or
+Quickshell/Omarchy service claim (`perf-baseline-1798651966`/`-1798651975` PASS,
+`docs/performance-atlas.md` §8). Fresh lab: `test-1798651900` 826/0/57,
+`usability-court-1798652617` PASS, `lock-court-1798652626` 4/0,
+`lua-adapter-court-1798652627` 7/0, `budget-1798651878` PASS (no ceiling
+revision; Hyprland adapter 2,649,024/2,650,000 B unstripped, 652,280/660,000 B
+stripped), `footprint-1798652608` `budget_verdict=yes`, deps 64/70/125,
+`field_count=76`. H07 remains partial/open: paired Hyprland reference BLOCKED,
+whole installed stack/Quickshell/Omarchy services, physical/multi-output and
+long-running stability remain unmeasured. See `docs/contracts.md` §117,
+`docs/decisions.md` D219 and `docs/evidence.md` D219.

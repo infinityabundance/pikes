@@ -1993,3 +1993,35 @@ real-shell oracle failures (reported, not hidden), `budget-1798635401` PASS,
 `footprint-1798635414` `budget_verdict=yes`, `oom_kill=0`, `field_count=76`,
 deps 64/70/125. See `docs/contracts.md` §116, `docs/decisions.md` D217 and
 `docs/evidence.md` D217.
+
+**D219 monotonic manifest, Hyprland IPC ordering and three-boundary perf audit
+update:** the working-day court now consumes the versioned monotonic manifest
+`lab/compat-requirements/working-day-manifest.tsv` and validates exact scenario
+set, no duplicates/unknown/missing, per-scenario minimum rank, required PASS,
+honest reasons, fail=0, summary consistency and bounded duration instead of
+count-based incompleteness assertions (52 scenarios, 34/12/6/0; pure parser/
+validator test). The intermittent real-shell dock disappearance was traced to
+a Quickshell stale `j/clients` response re-parsed after `closewindow`
+(transient wl-clipboard toplevel resurrected, dock `occupied` true and tucked,
+bar-only pixels); the external `pikes-compat-hypr` adapter now orders watch
+state before requests and gates event flush on a bounded 250 ms response-drain
+state, with deterministic delayed-write and unconsumed-response regression
+tests; five consecutive final `omarchy-court` runs (`1798652048`,
+`1798652136`, `1798652229`, `1798652320`, `1798652420`) are 9/0 PASS and the
+strict pixel/focus oracles are unchanged. `tests/perf_baseline.rs` and
+`tests/common/perf.rs` now dynamically discover/classify descendants including
+the persistent Lua interpreter and report Authority/Complete compositor/
+Complete desktop boundaries (authority 4,165/6,348/3,064 and 4,188/6,336/
+3,120 KiB; compositor 10,588/18,380/8,140 and 10,774/18,636/8,372 KiB;
+desktop workload clients only 34,253/49,672/27,556 and 34,434/49,856/27,780
+KiB; Lua interpreter 1,519/2,828/1,352 and 1,521/2,820/1,352 KiB; idle
+compositor 238,874/20 and 222,807/21 ns/ctx; cgroup sampled peaks 41,926,656/
+42,520,576 B; oom_kill 0) with no equality claim and no Quickshell/Omarchy
+service claim. `test-1798651900` 826/0/57; `working-day-court-1798651983`/
+`-1798652012` 34/12/6/0; `perf-baseline-1798651966`/`-1798651975` PASS;
+`budget-1798651878` PASS (Hyprland adapter 2,649,024/2,650,000 B unstripped,
+652,280/660,000 B stripped; no budget revision); `footprint-1798652608`
+`budget_verdict=yes`, deps 64/70/125, `field_count=76`. No authority/renderer/
+diagnose-schema change; paired Hyprland comparison remains BLOCKED. See
+`docs/contracts.md` §117, `docs/decisions.md` D219 and `docs/evidence.md`
+D219.

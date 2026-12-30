@@ -646,20 +646,35 @@ programme documents are needed; this TODO and the Atlases govern execution.
   lifecycle events and explicit control requests; target effectively zero idle
   wakeups unless a configured service genuinely requires them. Do not bypass
   scope fields needed for control requests; keep no polling daemons.
-- [ ] **Acceptance tests must not require missing functionality.** Replace
-  count-based assertions in `tests/working_day_court.rs` (`assert_eq!(pass, 34)`,
-  `skip >= 4`, `blocked >= 5`) with scenario-specific acceptance requirements
-  and a monotonic compatibility manifest: every previously passing scenario must
-  not regress; a blocked/skipped scenario becoming PASS must improve the verdict
-  rather than break the test; exact scenario set/duplicates validated; mandatory
-  required scenarios must pass; honest SKIP/BLOCKED require reasons; no hidden
-  reductions.
-- [ ] **Resolve the two intermittent Omarchy-court failures.** Investigate
-  baseline-return pixel-settle and dock pointer-focus failures (8/9 on repeated
-  D217 runs): determine faulty test synchronisation vs incorrect focus
-  transition vs missed/delayed scene update vs scheduling-dependent compositor
-  bug; preserve complete failure traces; add deterministic regression tests; do
-  not dismiss as harmless.
+- [x] **Acceptance tests must not require missing functionality.** (D219)
+  Replaced count-based assertions in `tests/working_day_court.rs` with the
+  versioned monotonic manifest `lab/compat-requirements/working-day-manifest.tsv`
+  (52 sorted scenarios, current 34 PASS / 12 SKIP / 6 BLOCKED / 0 FAIL):
+  exact scenario set, no duplicates/unknown/missing, per-scenario minimum rank
+  `FAIL < BLOCKED < SKIP < PASS`, required `PASS` rows must pass, non-PASS
+  rows require honest reasons, `fail == 0`, summary counts match emitted lines
+  and bounded duration; improving a BLOCKED/SKIP row to PASS cannot break the
+  court. Pure parser/validator monotonic unit test added; no other court has
+  incompleteness-encoding count assertions. Evidence: `working-day-court-
+  1798651983`/`-1798652012` PASS 34/12/6/0, `test-1798651900` 826/0/57. See
+  `docs/contracts.md` §117/D219.
+- [x] **Resolve the two intermittent Omarchy-court failures.** (D219)
+  Root cause proven with logged real-shell/adapter evidence: Quickshell parsed
+  an older `j/clients` response containing the transient wl-clipboard toplevel
+  after processing `closewindow`; Quickshell does not prune toplevels absent
+  from later `j/clients` responses, leaving a phantom toplevel on workspace 1
+  so the stock dock's `occupied` predicate tucked it off-screen (bar-only
+  pixels / missing dock content and subsequent dock-pointer-focus failures,
+  same cause as baseline-return). Fixed in the external adapter
+  (`src/bin/pikes-compat-hypr.rs`) with bounded deferred request writes,
+  watch-before-request state ordering and a bounded 250 ms response-drain gate
+  before event flush; strict real-shell oracles retained. Deterministic
+  regression tests `hypr_ipc_serves_delayed_and_concurrent_request_writes` and
+  `hypr_ipc_events_wait_for_unconsumed_state_response`; focused special-
+  workspace loop 8/8 (and 12/12 on the first barrier build); full omarchy
+  court five consecutive final runs `-1798652048`, `-1798652136`, `-1798652229`,
+  `-1798652320`, `-1798652420` all 9/9 PASS. Remaining bound: an unconsumed
+  response can delay event flush up to 250 ms; documented, not unbounded.
 - [ ] **Atlas implementation vs demonstrated parity.** Every applicable entry
   must advance through states Discovered → Reference behaviour established →
   Implemented → Independently tested → Differentially verified against pinned
@@ -667,14 +682,22 @@ programme documents are needed; this TODO and the Atlases govern execution.
   ok, registering a handler or accepting a setting is insufficient. Re-audit
   the ~244 exclusions: features disabled by default but selectable through
   stock Omarchy settings are still required.
-- [ ] **Correct whole-process performance accounting.** D217 measured seven
-  fixed PIDs but omitted the persistent Lua interpreter spawned by
-  `pikes-compat-lua`. Establish three distinct boundaries — Authority
-  (trusted core), Complete compositor (authority, renderers, adapters, Lua
-  interpreter and every required supporting process), Complete desktop (plus
-  Quickshell, Omarchy services, workload applications). Dynamically discover and
-  classify descendants; reconcile against isolated cgroup accounting; never give
-  Pikes a measurement advantage through omissions.
+- [x] **Correct whole-process performance accounting.** (D219, test-only)
+  `tests/perf_baseline.rs`/`tests/common/perf.rs` dynamically discover and
+  classify every live descendant of verified roots per sample from `/proc`
+  and explicitly include the persistent Lua interpreter (`hl_shim.lua
+  --serve`); pure fixture tests cover discovery/classification/boundary
+  aggregation. Three nested boundaries reported: Authority (4,165/6,348/
+  3,064 and 4,188/6,336/3,120 KiB PSS/RSS/USS), Complete compositor incl.
+  Lua interpreter and helpers (10,588/18,380/8,140 and 10,774/18,636/8,372
+  KiB), Complete desktop (34,253/49,672/27,556 and 34,434/49,856/27,780 KiB,
+  workload clients only — Quickshell/Omarchy services are NOT launched in
+  this court and are not claimed); Lua interpreter idle 0/0 both runs,
+  complete-compositor idle 238,874/20 and 222,807/21 ns/ctx, complete-desktop
+  401,352/40 and 352,413/41; cgroup memory/pids/OOM reported side by side with
+  no equality claim. Evidence: `perf-baseline-1798651966`/`-1798651975` PASS,
+  `docs/performance-atlas.md` §8. Quickshell/Omarchy identical-services whole-
+  session boundary measurement remains open.
 - [ ] **Baseline vs performance certification.** D217 small samples (20 frames,
   12/12/6/5/3) are diagnostic only, not p99 certification. Performance Atlas
   requires thousands of observations for frequent operations, interleaved
@@ -697,7 +720,7 @@ programme documents are needed; this TODO and the Atlases govern execution.
   reproducible packaging) separated and measured; keep the trusted core small.
 
 ### B. Mandatory execution order (from the review)
-- [ ] 1. Correct acceptance tests and investigate intermittent failures.
+- [x] 1. Correct acceptance tests and investigate intermittent failures (D219: manifest + adapter ordering fix).
 - [ ] 2. Fix application launch, lifecycle and startup semantics.
 - [ ] 3. Resolve unmodified Omarchy lock-screen compatibility without weakening
   security.

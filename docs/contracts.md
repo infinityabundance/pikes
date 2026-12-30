@@ -13852,3 +13852,80 @@ accelerated paths.
   timing, pixel-traffic and summary-format helpers live in
   `tests/common/perf.rs` and are covered by five default-suite tests in
   `tests/perf_baseline.rs` (no runtime/syscall dependency).
+
+## 117. Monotonic acceptance manifest, Hyprland IPC event/response ordering and
+three-boundary deployment accounting (D219)
+
+- **Monotonic working-day manifest contract.** `./lab/run working-day-court`
+  validates its emitted scenario lines against the versioned, compile-time
+  embedded manifest `lab/compat-requirements/working-day-manifest.tsv`
+  (`include_str!`; header `scenario<TAB>min_verdict<TAB>category<TAB>requirement<TAB>reason`,
+  sorted unique lowercase scenario names, closed requirement enum
+  `required|deferred_capability|external_environment|not_executed_side_effect|reference_unavailable`,
+  `min_verdict != FAIL`, and a non-empty honest reason for every non-PASS
+  row). Verdict rank is strictly `FAIL < BLOCKED < SKIP < PASS`. The court
+  asserts: the emitted scenario set equals the manifest (no missing, duplicate,
+  or unknown lines); every verdict is at least its manifest minimum; every
+  `required` row marked `min_verdict=PASS` actually passes; every non-PASS
+  emitted line carries a non-empty reason; `fail == 0`; summary counts match
+  the emitted lines; total equals manifest length; duration is bounded
+  (<900 s). Count-based assertions requiring incompleteness
+  (`pass == N`, `skip >= N`, `blocked >= N`) are forbidden. A previously
+  BLOCKED/SKIP scenario improving to PASS cannot fail the court; a required
+  PASS regressing cannot be hidden. The manifest parser/validator is pure and
+  covered by the default-suite test
+  `working_day_manifest_parsing_and_validation_are_monotonic` (determinism,
+  fixture improvements, missing/duplicate/unknown/empty-reason and summary
+  mismatch rejection). Current manifest: 52 scenarios, 34 required PASS, 12
+  SKIP, 6 BLOCKED; emitted 34 PASS / 12 SKIP / 6 BLOCKED / 0 FAIL.
+- **Hyprland IPC adapter request/event ordering contract.** The external
+  `pikes-compat-hypr` adapter accepts request connections nonblocking into a
+  bounded deferred-write queue (max 16, 2 s deadline, 512 B read chunks,
+  `hypr::MAX_REQUEST_BYTES` cap) so a client that connects and writes in
+  separate steps is not dropped. Each normal response shuts down the write
+  half and moves the connection to a bounded response-drain state (250 ms
+  deadline) until the peer closes; pending authority watch updates are applied
+  before requests are served, and event broadcasts are enqueued onto existing
+  event clients but not flushed while any response is awaiting drain. This
+  guarantees a state response cannot be parsed after a later event that
+  removes an object named in that response, without adding raw-data logging or
+  unbounded blocking. The adapter continues to reject oversized/invalid
+  requests and logs only closed event markers. Deterministic regression tests:
+  `tests/hypr_ipc_adapter.rs::hypr_ipc_serves_delayed_and_concurrent_request_writes`
+  and `::hypr_ipc_events_wait_for_unconsumed_state_response` (holds a
+  `j/clients` response socket open, closes the window, proves `closewindow` is
+  withheld until the response socket closes, then delivered). Root cause of
+  the intermittent real-shell dock disappearance: Quickshell parsed an older
+  `j/clients` response containing the transient wl-clipboard toplevel after it
+  had already processed `closewindow`; its client parser did not prune absent
+  toplevels, leaving the dock's `occupied` predicate true and tucking the dock
+  off-screen. The adapter now prevents that response/event inversion.
+- **Three-boundary whole-deployment accounting contract (test-only).** In
+  `tests/common/perf.rs` and `tests/perf_baseline.rs`, deployment processes are
+  discovered dynamically per sample from `/proc` ppid links starting at the
+  verified roots (authority, Lua adapter, Hypr adapter, GTK client, foot
+  client) and classified into stable roles (`authority`, `authority_helper`,
+  `worker`, `worker_helper`, `lua_adapter`, `lua_interpreter` for the
+  persistent `hl_shim.lua --serve` child, `lua_helper`, `hypr_adapter`,
+  `hypr_helper`, `client_gtk`, `client_gtk_helper`, `client_foot`,
+  `client_foot_pty`, `client_foot_helper`). The pure classifier rejects
+  duplicate/missing/nested roots and cycles and ignores unrelated processes.
+  Three nested boundaries are reported: **Authority** (trusted core and direct
+  authority helpers), **Complete compositor** (authority + worker + adapters +
+  persistent Lua interpreter + all required helper descendants), and
+  **Complete desktop** (complete compositor + the court's workload client
+  processes). The perf-baseline court does not launch Quickshell or Omarchy
+  services, so it explicitly does not claim them in Complete desktop. Per-role
+  and per-boundary PSS/RSS/USS/shared/private are per-field maxima over 3
+  samples 10 ms apart of the sum of live processes in each role; the
+  persistent Lua interpreter must be discovered in every memory and idle
+  sample and is included in compositor memory and idle totals. Idle 1000 ms
+  CPU/context switches are summed per boundary; appeared/exited sets are
+  reported. Cgroup `memory.current` sampled peak, before/after `memory.current`
+  and `memory.peak`, pids and OOM counters are reported side by side with the
+  process rollups without claiming equality (cgroup includes page cache and
+  kernel accounting). Pure fixture unit tests cover dynamic discovery,
+  classification, aggregation and boundary totals. No production source,
+  dependency, image or diagnose schema change is made by this test-only
+  accounting; the adapter ordering fix changes only
+  `src/bin/pikes-compat-hypr.rs`.

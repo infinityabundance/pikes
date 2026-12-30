@@ -1233,6 +1233,82 @@ fn hypr_ipc_serves_state_dispatch_events_and_refusals() {
 }
 
 #[test]
+fn hypr_ipc_serves_delayed_and_concurrent_request_writes() {
+    let sess = SessionProc::launch_wm(1000, 3000, None);
+    sess.wait_epoch_running(1, T);
+    let xdg = create_private_xdg(&sess);
+    let signature = format!("hypr-delayed-{}", std::process::id());
+    let adapter = AdapterProc::spawn(&sess, &xdg, &signature);
+
+    // Quickshell can complete a request-socket connection before its event
+    // loop writes the request; an accepted socket must stay polled instead of
+    // being dropped after one short read timeout.
+    for delay_ms in [20u64, 80, 250] {
+        let mut stream =
+            UnixStream::connect(&adapter.request_socket).expect("connect delayed request");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("delayed read timeout");
+        stream
+            .set_write_timeout(Some(Duration::from_secs(5)))
+            .expect("delayed write timeout");
+        thread::sleep(Duration::from_millis(delay_ms));
+        stream
+            .write_all(b"j/monitors")
+            .expect("write delayed j/monitors");
+        let _ = stream.flush();
+        let mut out = Vec::new();
+        stream.read_to_end(&mut out).expect("read delayed response");
+        let text = String::from_utf8(out).expect("utf8 delayed response");
+        assert!(
+            text.starts_with('[')
+                && text.ends_with(']')
+                && text.contains("\"name\":\"HEADLESS-1\""),
+            "delayed request ({delay_ms} ms) response={text:?}"
+        );
+    }
+
+    // Several connected clients whose writes arrive after a delay are all
+    // served without loss, and an idle connected socket does not block other
+    // requests.
+    let silent = UnixStream::connect(&adapter.request_socket).expect("connect silent client");
+    let mut delayed = Vec::new();
+    for _ in 0..8 {
+        let stream =
+            UnixStream::connect(&adapter.request_socket).expect("connect concurrent delayed");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("concurrent read timeout");
+        stream
+            .set_write_timeout(Some(Duration::from_secs(5)))
+            .expect("concurrent write timeout");
+        delayed.push(stream);
+    }
+    thread::sleep(Duration::from_millis(60));
+    for stream in &mut delayed {
+        stream
+            .write_all(b"j/workspaces")
+            .expect("write concurrent delayed j/workspaces");
+        let _ = stream.flush();
+    }
+    for (index, stream) in delayed.iter_mut().enumerate() {
+        let mut out = Vec::new();
+        stream
+            .read_to_end(&mut out)
+            .expect("read concurrent delayed response");
+        let text = String::from_utf8(out).expect("utf8 concurrent response");
+        assert!(
+            text.starts_with('[')
+                && text.ends_with(']')
+                && text.contains("{\"id\":1,\"name\":\"1\""),
+            "concurrent delayed request {index} response={text:?}"
+        );
+    }
+    assert_eq!(adapter.request("j/status", false), STATUS_JSON);
+    drop(silent);
+}
+
+#[test]
 fn hypr_ipc_dispatch_fullscreen_state_resize_and_focused_defaults() {
     let sess = SessionProc::launch_wm(1000, 3000, None);
     sess.wait_epoch_running(1, T);
@@ -4362,5 +4438,87 @@ fn hyprctl_watch_rearms_after_timeout_preserves_order_and_serves_requests() {
         "watch timeout must not be logged as authority error"
     );
     assert_eq!(task_count(&adapter.log_path, "event ready"), 1);
+    sess.quit();
+}
+
+#[test]
+fn hypr_ipc_events_wait_for_unconsumed_state_response() {
+    let mut sess = SessionProc::launch_wm(1000, 3000, None);
+    sess.wait_epoch_running(1, T);
+    let xdg = create_private_xdg(&sess);
+    let signature = format!("hypr-d219-drain-{}", std::process::id());
+    let adapter = AdapterProc::spawn_with_interval(&sess, &xdg, &signature, Some(20));
+    let mut events = EventReader::connect(&adapter.event_socket);
+    let mut client = WmFixtureClient::connect(&sess.socket_path, true).expect("connect client");
+    client.set_title("d219-drain-alpha");
+    client.set_app_id("d219.drain");
+    client
+        .commit_solid(COL_A, 320, 240, T)
+        .expect("commit alpha");
+    let open = events.wait_line(|line| line.starts_with("openwindow>>"), "openwindow");
+    let addr = open
+        .strip_prefix("openwindow>>")
+        .expect("openwindow payload")
+        .split(',')
+        .next()
+        .expect("openwindow address")
+        .to_string();
+    events.clear();
+
+    // Read a complete j/clients response but keep the request socket open, as
+    // an event-loop-busy client does before it parses the response.
+    let mut held = UnixStream::connect(&adapter.request_socket).expect("connect request socket");
+    held.set_read_timeout(Some(T)).expect("read timeout");
+    held.set_write_timeout(Some(T)).expect("write timeout");
+    held.write_all(b"j/clients").expect("write request");
+    held.flush().expect("flush request");
+    let mut response = String::new();
+    held.read_to_string(&mut response)
+        .expect("read clients response");
+    assert!(
+        response.contains(&format!("\"address\":\"{addr}\"")),
+        "clients response must contain the open window: {response}"
+    );
+    assert_eq!(response.matches("\"address\":\"0x").count(), 1);
+
+    let events_before = fs::read_to_string(&adapter.log_path)
+        .unwrap_or_default()
+        .matches("event events count=")
+        .count();
+    client.destroy_surface().expect("destroy client surface");
+    wait_authority(
+        &sess,
+        |_, windows| windows.is_empty(),
+        "window removed before drain releases events",
+    );
+    wait_until(
+        || {
+            fs::read_to_string(&adapter.log_path)
+                .unwrap_or_default()
+                .matches("event events count=")
+                .count()
+                > events_before
+        },
+        T,
+        "adapter computed closewindow event while response is unconsumed",
+    )
+    .expect("adapter must observe closewindow");
+    thread::sleep(Duration::from_millis(120));
+    events.pump();
+    assert!(
+        !events
+            .lines
+            .iter()
+            .any(|line| line == &format!("closewindow>>{addr}")),
+        "closewindow must wait while clients response socket is open: {:?}",
+        events.lines
+    );
+
+    drop(held);
+    events.wait_exact(&format!("closewindow>>{addr}"));
+    assert!(
+        !adapter.request("j/clients", false).contains(&addr),
+        "closed window must be absent from later clients responses"
+    );
     sess.quit();
 }

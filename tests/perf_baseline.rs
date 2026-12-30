@@ -18,7 +18,7 @@
 
 mod common;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, DirBuilder, File};
 use std::io::Write;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
@@ -298,6 +298,57 @@ fn all_descendants(root: u32) -> Vec<u32> {
         frontier = next;
     }
     found
+}
+
+fn read_proc_records() -> Vec<perf::ProcessRecord> {
+    let Ok(entries) = fs::read_dir("/proc") else {
+        return Vec::new();
+    };
+    let mut pids: Vec<u32> = entries
+        .flatten()
+        .filter_map(|entry| entry.file_name().to_string_lossy().parse::<u32>().ok())
+        .collect();
+    pids.sort_unstable();
+    let mut records = Vec::new();
+    for pid in pids {
+        let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat")) else {
+            continue;
+        };
+        let state = stat
+            .rfind(')')
+            .and_then(|idx| stat[idx + 1..].split_whitespace().next())
+            .and_then(|field| field.chars().next());
+        if state == Some('Z') {
+            continue;
+        }
+        let Some(ppid) = perf::parse_proc_stat_ppid(&stat) else {
+            continue;
+        };
+        let Ok(raw) = fs::read(format!("/proc/{pid}/cmdline")) else {
+            continue;
+        };
+        let cmdline = perf::decode_cmdline(&raw);
+        if cmdline.is_empty() {
+            continue;
+        }
+        records.push(perf::ProcessRecord { pid, ppid, cmdline });
+    }
+    records
+}
+
+fn discover_deployment(roots: &perf::DeploymentRoots) -> Vec<perf::ClassifiedProcess> {
+    let records = read_proc_records();
+    perf::classify_deployment_processes(&records, roots).unwrap_or_else(|error| {
+        panic!("classify deployment processes: {error}; records={records:?}")
+    })
+}
+
+fn role_pids_in(discovered: &[perf::ClassifiedProcess], role: &str) -> Vec<u32> {
+    discovered
+        .iter()
+        .filter(|process| process.role == role)
+        .map(|process| process.pid)
+        .collect()
 }
 
 fn wait_proc_gone(pid: u32, timeout: Duration) -> Result<(), String> {
@@ -1136,13 +1187,6 @@ fn raw_request(path: &Path, bytes: &[u8]) -> String {
 // /proc measurement and process-identity verification.
 // ---------------------------------------------------------------------------
 
-#[derive(Clone, Debug)]
-struct Role {
-    name: &'static str,
-    pid: u32,
-    verify: &'static str,
-}
-
 fn proc_stat(pid: u32) -> String {
     fs::read_to_string(format!("/proc/{pid}/stat"))
         .unwrap_or_else(|e| panic!("read /proc/{pid}/stat: {e}"))
@@ -1206,29 +1250,80 @@ fn find_foot_pty(foot_pid: u32, term_bin: &Path, timeout: Duration) -> u32 {
     }
 }
 
-fn read_smaps(pid: u32) -> SmapsRollup {
+fn try_read_smaps(pid: u32) -> Option<SmapsRollup> {
     let path = format!("/proc/{pid}/smaps_rollup");
-    let text = fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {path}: {e}"));
-    perf::parse_smaps_rollup(&text).unwrap_or_else(|e| panic!("parse {path}: {e}"))
+    let text = fs::read_to_string(&path).ok()?;
+    perf::parse_smaps_rollup(&text).ok()
 }
 
-fn sample_memory(roles: &[Role]) -> Vec<SmapsRollup> {
-    let mut maxima = vec![SmapsRollup::default(); roles.len()];
+#[derive(Clone, Debug, Default)]
+struct DynamicMemoryRole {
+    pids: BTreeSet<u32>,
+    max: SmapsRollup,
+}
+
+struct DynamicMemoryResult {
+    roles: BTreeMap<&'static str, DynamicMemoryRole>,
+    last_classified: Vec<perf::ClassifiedProcess>,
+    union_pids: BTreeSet<u32>,
+    presence_samples: BTreeMap<&'static str, usize>,
+    missing_reads: BTreeMap<&'static str, usize>,
+    cgroup_current_max: u64,
+}
+
+/// Discover and sample every live process belonging to the deployment roots
+/// on each sample. Descendants (worker, Lua interpreter, helper children, foot
+/// PTY child) are attributed by role; unrelated processes are excluded by the
+/// pure classifier. Per-role maxima are the per-field maximum over samples of
+/// the sum of all live processes in that role at that sample.
+fn sample_dynamic_memory(roots: &perf::DeploymentRoots) -> DynamicMemoryResult {
+    let mut result = DynamicMemoryResult {
+        roles: BTreeMap::new(),
+        last_classified: Vec::new(),
+        union_pids: BTreeSet::new(),
+        presence_samples: BTreeMap::new(),
+        missing_reads: BTreeMap::new(),
+        cgroup_current_max: 0,
+    };
     for sample in 0..MEMORY_SAMPLES {
-        for (index, role) in roles.iter().enumerate() {
-            let rollup = read_smaps(role.pid);
-            let current = &mut maxima[index];
-            current.pss_kib = current.pss_kib.max(rollup.pss_kib);
-            current.rss_kib = current.rss_kib.max(rollup.rss_kib);
-            current.uss_kib = current.uss_kib.max(rollup.uss_kib);
-            current.shared_kib = current.shared_kib.max(rollup.shared_kib);
-            current.private_kib = current.private_kib.max(rollup.private_kib);
+        let classified = discover_deployment(roots);
+        let mut roles_this_sample: BTreeSet<&'static str> = BTreeSet::new();
+        let mut sample_rollups: BTreeMap<&'static str, Vec<SmapsRollup>> = BTreeMap::new();
+        for process in &classified {
+            result.union_pids.insert(process.pid);
+            result
+                .roles
+                .entry(process.role)
+                .or_default()
+                .pids
+                .insert(process.pid);
+            roles_this_sample.insert(process.role);
+            match try_read_smaps(process.pid) {
+                Some(rollup) => sample_rollups.entry(process.role).or_default().push(rollup),
+                None => {
+                    *result.missing_reads.entry(process.role).or_default() += 1;
+                }
+            }
         }
+        for role in roles_this_sample {
+            *result.presence_samples.entry(role).or_default() += 1;
+        }
+        for (role, rollups) in sample_rollups {
+            let total = perf::total_smaps(&rollups);
+            let max = &mut result.roles.entry(role).or_default().max;
+            max.pss_kib = max.pss_kib.max(total.pss_kib);
+            max.rss_kib = max.rss_kib.max(total.rss_kib);
+            max.uss_kib = max.uss_kib.max(total.uss_kib);
+            max.shared_kib = max.shared_kib.max(total.shared_kib);
+            max.private_kib = max.private_kib.max(total.private_kib);
+        }
+        result.cgroup_current_max = result.cgroup_current_max.max(read_cgroup_memory().current);
         if sample + 1 < MEMORY_SAMPLES {
             std::thread::sleep(Duration::from_millis(MEMORY_SAMPLE_INTERVAL_MS));
         }
+        result.last_classified = classified;
     }
-    maxima
+    result
 }
 
 fn proc_idle_cpu_ns(pid: u32) -> (u64, &'static str) {
@@ -1274,24 +1369,24 @@ fn proc_idle_ctxt_switches(pid: u32) -> (u64, u64) {
 }
 
 #[derive(Clone, Debug)]
-struct IdleSample {
-    name: &'static str,
+struct IdleProcessSample {
     pid: u32,
+    role: &'static str,
     cpu_ns: u64,
     cpu_source: &'static str,
     voluntary: u64,
     nonvoluntary: u64,
 }
 
-fn idle_snapshot(roles: &[Role]) -> Vec<IdleSample> {
-    roles
-        .iter()
-        .map(|role| {
-            let (cpu_ns, cpu_source) = proc_idle_cpu_ns(role.pid);
-            let (voluntary, nonvoluntary) = proc_idle_ctxt_switches(role.pid);
-            IdleSample {
-                name: role.name,
-                pid: role.pid,
+fn discover_idle_snapshot(roots: &perf::DeploymentRoots) -> Vec<IdleProcessSample> {
+    discover_deployment(roots)
+        .into_iter()
+        .map(|process| {
+            let (cpu_ns, cpu_source) = proc_idle_cpu_ns(process.pid);
+            let (voluntary, nonvoluntary) = proc_idle_ctxt_switches(process.pid);
+            IdleProcessSample {
+                pid: process.pid,
+                role: process.role,
                 cpu_ns,
                 cpu_source,
                 voluntary,
@@ -1301,15 +1396,73 @@ fn idle_snapshot(roles: &[Role]) -> Vec<IdleSample> {
         .collect()
 }
 
-#[derive(Clone, Debug)]
-struct IdleDelta {
-    name: &'static str,
-    pid: u32,
+#[derive(Clone, Debug, Default)]
+struct RoleIdleDelta {
+    pids: BTreeSet<u32>,
     cpu_ns: u64,
-    cpu_source: &'static str,
     voluntary: u64,
     nonvoluntary: u64,
     ctxt_switches: u64,
+    cpu_sources: BTreeSet<&'static str>,
+}
+
+impl RoleIdleDelta {
+    fn cpu_source_label(&self) -> &'static str {
+        if self.cpu_sources.len() == 1 {
+            self.cpu_sources.iter().next().copied().unwrap_or("none")
+        } else if self.cpu_sources.is_empty() {
+            "none"
+        } else {
+            "mixed"
+        }
+    }
+}
+
+fn compute_idle_deltas(
+    before: &[IdleProcessSample],
+    after: &[IdleProcessSample],
+) -> (
+    BTreeMap<&'static str, RoleIdleDelta>,
+    Vec<String>,
+    Vec<String>,
+) {
+    let before_map: BTreeMap<u32, &IdleProcessSample> =
+        before.iter().map(|sample| (sample.pid, sample)).collect();
+    let after_map: BTreeMap<u32, &IdleProcessSample> =
+        after.iter().map(|sample| (sample.pid, sample)).collect();
+    let mut roles: BTreeMap<&'static str, RoleIdleDelta> = BTreeMap::new();
+    let mut appeared = Vec::new();
+    let mut exited = Vec::new();
+    for sample in after {
+        let Some(prior) = before_map.get(&sample.pid) else {
+            appeared.push(format!("{}:{}", sample.role, sample.pid));
+            continue;
+        };
+        assert_eq!(
+            prior.role, sample.role,
+            "idle window role changed for pid {}",
+            sample.pid
+        );
+        let voluntary = sample.voluntary.saturating_sub(prior.voluntary);
+        let nonvoluntary = sample.nonvoluntary.saturating_sub(prior.nonvoluntary);
+        let entry = roles.entry(sample.role).or_default();
+        entry.pids.insert(sample.pid);
+        entry.cpu_ns = entry
+            .cpu_ns
+            .saturating_add(sample.cpu_ns.saturating_sub(prior.cpu_ns));
+        entry.voluntary = entry.voluntary.saturating_add(voluntary);
+        entry.nonvoluntary = entry.nonvoluntary.saturating_add(nonvoluntary);
+        entry.ctxt_switches = entry
+            .ctxt_switches
+            .saturating_add(voluntary.saturating_add(nonvoluntary));
+        entry.cpu_sources.insert(sample.cpu_source);
+    }
+    for sample in before {
+        if !after_map.contains_key(&sample.pid) {
+            exited.push(format!("{}:{}", sample.role, sample.pid));
+        }
+    }
+    (roles, appeared, exited)
 }
 
 struct CgroupMemory {
@@ -1318,12 +1471,19 @@ struct CgroupMemory {
     max: String,
     oom: u64,
     oom_kill: u64,
+    pids_current: u64,
+    pids_peak: u64,
 }
 
 fn read_cgroup_memory() -> CgroupMemory {
     let read = |name: &str| {
         fs::read_to_string(format!("/sys/fs/cgroup/{name}"))
             .unwrap_or_else(|e| panic!("read /sys/fs/cgroup/{name}: {e}"))
+    };
+    let read_opt = |name: &str| -> Option<u64> {
+        fs::read_to_string(format!("/sys/fs/cgroup/{name}"))
+            .ok()
+            .and_then(|text| text.trim().parse::<u64>().ok())
     };
     let current = read("memory.current")
         .trim()
@@ -1352,6 +1512,8 @@ fn read_cgroup_memory() -> CgroupMemory {
         max,
         oom: map.get("oom").copied().unwrap_or(0),
         oom_kill: map.get("oom_kill").copied().unwrap_or(0),
+        pids_current: read_opt("pids.current").unwrap_or(0),
+        pids_peak: read_opt("pids.peak").unwrap_or(0),
     }
 }
 
@@ -2185,102 +2347,204 @@ fn whole_deployment_performance_baseline_court() {
         &[term_bin_str.as_str(), foot_proof_str.as_str()],
     );
 
-    let roles = vec![
-        Role {
-            name: "authority",
-            pid: authority_pid,
-            verify: "session-cmdline+runtime",
-        },
-        Role {
-            name: "worker",
-            pid: worker_pid,
-            verify: "status-worker-pid+parent+epoch",
-        },
-        Role {
-            name: "lua_adapter",
-            pid: lua_pid,
-            verify: "runtime+config-cmdline",
-        },
-        Role {
-            name: "hypr_adapter",
-            pid: hypr_pid,
-            verify: "runtime+signature-cmdline",
-        },
-        Role {
-            name: "client_gtk",
-            pid: gtk_pid,
-            verify: "fixture-binary+log-cmdline",
-        },
-        Role {
-            name: "client_foot",
-            pid: foot_pid,
-            verify: "foot-runtime-cmdline",
-        },
-        Role {
-            name: "client_foot_pty",
-            pid: pty_pid,
-            verify: "foot-parent+fixture-cmdline",
-        },
-    ];
-    let pid_set = roles
-        .iter()
-        .map(|role| format!("{}:{}", role.name, role.pid))
-        .collect::<Vec<_>>()
-        .join(",");
-    let role_verification = roles
-        .iter()
-        .map(|role| format!("{}:{}", role.name, role.verify))
-        .collect::<Vec<_>>()
-        .join(",");
+    let roots = perf::DeploymentRoots {
+        authority: authority_pid,
+        lua_adapter: lua_pid,
+        hypr_adapter: hypr_pid,
+        client_gtk: gtk_pid,
+        client_foot: foot_pid,
+    };
+    let initial_discovery = discover_deployment(&roots);
+    assert_eq!(
+        role_pids_in(&initial_discovery, perf::ROLE_AUTHORITY),
+        vec![authority_pid]
+    );
+    assert_eq!(
+        role_pids_in(&initial_discovery, perf::ROLE_WORKER),
+        vec![worker_pid]
+    );
+    assert_eq!(
+        role_pids_in(&initial_discovery, perf::ROLE_LUA_ADAPTER),
+        vec![lua_pid]
+    );
+    assert_eq!(
+        role_pids_in(&initial_discovery, perf::ROLE_HYPR_ADAPTER),
+        vec![hypr_pid]
+    );
+    assert_eq!(
+        role_pids_in(&initial_discovery, perf::ROLE_CLIENT_GTK),
+        vec![gtk_pid]
+    );
+    assert_eq!(
+        role_pids_in(&initial_discovery, perf::ROLE_CLIENT_FOOT),
+        vec![foot_pid]
+    );
+    assert_eq!(
+        role_pids_in(&initial_discovery, perf::ROLE_CLIENT_FOOT_PTY),
+        vec![pty_pid],
+        "foot PTY child must be the discovered child of foot"
+    );
+    let lua_interpreter_pids = role_pids_in(&initial_discovery, perf::ROLE_LUA_INTERPRETER);
+    assert_eq!(
+        lua_interpreter_pids.len(),
+        1,
+        "persistent Lua interpreter child of pikes-compat-lua must be discovered: {initial_discovery:?}; records={:?}",
+        read_proc_records()
+    );
+    let lua_interpreter_pid = lua_interpreter_pids[0];
+    verify_role_pid(
+        "lua_interpreter",
+        lua_interpreter_pid,
+        Some(lua_pid),
+        &["hl_shim.lua", "--serve"],
+    );
+    let mut deployment_pids: BTreeSet<u32> = initial_discovery.iter().map(|p| p.pid).collect();
 
     // Let the deployment settle without touching the authority, then sample
     // memory and idle CPU/context switches only through /proc.
     wait_measurement_settle(&sess, 200, "pre-idle settle");
     std::thread::sleep(Duration::from_millis(200));
-    let memory = sample_memory(&roles);
-    let total_memory = perf::total_smaps(&memory);
+    let memory_result = sample_dynamic_memory(&roots);
+    deployment_pids.extend(memory_result.union_pids.iter().copied());
+    let last_discovery = &memory_result.last_classified;
+    for (role, pid) in [
+        (perf::ROLE_AUTHORITY, authority_pid),
+        (perf::ROLE_WORKER, worker_pid),
+        (perf::ROLE_LUA_ADAPTER, lua_pid),
+        (perf::ROLE_LUA_INTERPRETER, lua_interpreter_pid),
+        (perf::ROLE_HYPR_ADAPTER, hypr_pid),
+        (perf::ROLE_CLIENT_GTK, gtk_pid),
+        (perf::ROLE_CLIENT_FOOT, foot_pid),
+        (perf::ROLE_CLIENT_FOOT_PTY, pty_pid),
+    ] {
+        assert!(
+            last_discovery
+                .iter()
+                .any(|process| process.role == role && process.pid == pid),
+            "persistent role {role} pid {pid} missing after memory window: {last_discovery:?}"
+        );
+        assert_eq!(
+            memory_result.missing_reads.get(role).copied().unwrap_or(0),
+            0,
+            "memory sampling missed persistent role {role} pid {pid}"
+        );
+    }
+    let lua_interpreter_present_samples = memory_result
+        .presence_samples
+        .get(perf::ROLE_LUA_INTERPRETER)
+        .copied()
+        .unwrap_or(0);
+    assert!(
+        lua_interpreter_present_samples >= 1,
+        "Lua interpreter process was not discoverable in any memory sample"
+    );
+    let role_totals: BTreeMap<&'static str, SmapsRollup> = memory_result
+        .roles
+        .iter()
+        .map(|(&role, entry)| (role, entry.max))
+        .collect();
+    let role_pids_map: BTreeMap<&'static str, Vec<u32>> = memory_result
+        .roles
+        .iter()
+        .map(|(&role, entry)| (role, entry.pids.iter().copied().collect()))
+        .collect();
+    let boundary_totals = perf::boundary_totals(&role_totals);
+    let total_memory = boundary_totals.complete_desktop;
+    let last_authority_processes = last_discovery
+        .iter()
+        .filter(|process| process.boundary == perf::DeploymentBoundary::Authority)
+        .count();
+    let last_compositor_processes = last_discovery
+        .iter()
+        .filter(|process| process.boundary != perf::DeploymentBoundary::CompleteDesktop)
+        .count();
+    let last_desktop_processes = last_discovery.len();
+    let pid_set = last_discovery
+        .iter()
+        .map(|process| format!("{}:{}", process.role, process.pid))
+        .collect::<Vec<_>>()
+        .join(",");
+    let role_verification_label = |role: &str| -> &'static str {
+        match role {
+            perf::ROLE_AUTHORITY => "session-cmdline+runtime",
+            perf::ROLE_WORKER => "status-worker-pid+parent+epoch",
+            perf::ROLE_LUA_ADAPTER => "runtime+config-cmdline",
+            perf::ROLE_LUA_INTERPRETER => "parent-lua_adapter+hl-shim-cmdline",
+            perf::ROLE_HYPR_ADAPTER => "runtime+signature-cmdline",
+            perf::ROLE_CLIENT_GTK => "fixture-binary+log-cmdline",
+            perf::ROLE_CLIENT_FOOT => "foot-runtime-cmdline",
+            perf::ROLE_CLIENT_FOOT_PTY => "foot-parent+fixture-cmdline",
+            _ => "dynamic-descendant-role-attribution",
+        }
+    };
+    let roles_seen: BTreeSet<&'static str> =
+        last_discovery.iter().map(|process| process.role).collect();
+    let role_verification = roles_seen
+        .iter()
+        .map(|role| format!("{role}:{}", role_verification_label(role)))
+        .collect::<Vec<_>>()
+        .join(",");
 
-    let idle_before = idle_snapshot(&roles);
+    let idle_before = discover_idle_snapshot(&roots);
     let idle_started = Instant::now();
     std::thread::sleep(Duration::from_millis(IDLE_WINDOW_MS));
     let idle_wall_ms = idle_started.elapsed().as_millis() as u64;
-    let idle_after = idle_snapshot(&roles);
-    let mut idle: Vec<IdleDelta> = Vec::with_capacity(roles.len());
-    for (before, after) in idle_before.iter().zip(idle_after.iter()) {
-        assert_eq!(before.pid, after.pid, "role pid changed during idle window");
-        let voluntary = after.voluntary.saturating_sub(before.voluntary);
-        let nonvoluntary = after.nonvoluntary.saturating_sub(before.nonvoluntary);
-        idle.push(IdleDelta {
-            name: before.name,
-            pid: before.pid,
-            cpu_ns: after.cpu_ns.saturating_sub(before.cpu_ns),
-            cpu_source: after.cpu_source,
-            voluntary,
-            nonvoluntary,
-            ctxt_switches: voluntary.saturating_add(nonvoluntary),
-        });
+    let idle_after = discover_idle_snapshot(&roots);
+    for sample in idle_before.iter().chain(idle_after.iter()) {
+        deployment_pids.insert(sample.pid);
     }
-    let idle_role = |name: &str| -> IdleDelta {
-        idle.iter()
-            .find(|sample| sample.name == name)
+    for (role, pid) in [
+        (perf::ROLE_AUTHORITY, authority_pid),
+        (perf::ROLE_WORKER, worker_pid),
+        (perf::ROLE_LUA_ADAPTER, lua_pid),
+        (perf::ROLE_LUA_INTERPRETER, lua_interpreter_pid),
+        (perf::ROLE_HYPR_ADAPTER, hypr_pid),
+        (perf::ROLE_CLIENT_GTK, gtk_pid),
+        (perf::ROLE_CLIENT_FOOT, foot_pid),
+        (perf::ROLE_CLIENT_FOOT_PTY, pty_pid),
+    ] {
+        assert!(
+            idle_before
+                .iter()
+                .any(|sample| sample.role == role && sample.pid == pid),
+            "persistent role {role} pid {pid} missing before idle window"
+        );
+        assert!(
+            idle_after
+                .iter()
+                .any(|sample| sample.role == role && sample.pid == pid),
+            "persistent role {role} pid {pid} missing after idle window"
+        );
+    }
+    let (idle_roles, idle_appeared, idle_exited) = compute_idle_deltas(&idle_before, &idle_after);
+    let idle_role = |role: &str| -> RoleIdleDelta {
+        idle_roles
+            .get(role)
             .cloned()
-            .unwrap_or_else(|| panic!("missing idle role {name}"))
+            .unwrap_or_else(|| panic!("missing idle role {role}"))
     };
-    let authority_idle = idle_role("authority");
-    let worker_idle = idle_role("worker");
-    let lua_idle = idle_role("lua_adapter");
-    let hypr_idle = idle_role("hypr_adapter");
-    let pikes_idle_roles = ["authority", "worker", "lua_adapter", "hypr_adapter"];
-    let pikes_idle_cpu_ns: u64 = idle
-        .iter()
-        .filter(|sample| pikes_idle_roles.contains(&sample.name))
-        .map(|sample| sample.cpu_ns)
-        .sum();
-    let pikes_idle_ctxt: u64 = idle
-        .iter()
-        .filter(|sample| pikes_idle_roles.contains(&sample.name))
-        .map(|sample| sample.ctxt_switches)
-        .sum();
+    let authority_idle = idle_role(perf::ROLE_AUTHORITY);
+    let worker_idle = idle_role(perf::ROLE_WORKER);
+    let lua_idle = idle_role(perf::ROLE_LUA_ADAPTER);
+    let lua_interpreter_idle = idle_role(perf::ROLE_LUA_INTERPRETER);
+    let hypr_idle = idle_role(perf::ROLE_HYPR_ADAPTER);
+    let sum_idle = |predicate: &dyn Fn(&str) -> bool| -> (u64, u64) {
+        idle_roles.iter().filter(|(role, _)| predicate(role)).fold(
+            (0u64, 0u64),
+            |(cpu, ctxt), (_, delta)| {
+                (
+                    cpu.saturating_add(delta.cpu_ns),
+                    ctxt.saturating_add(delta.ctxt_switches),
+                )
+            },
+        )
+    };
+    let (authority_idle_cpu_ns, authority_idle_ctxt) =
+        sum_idle(&|role| perf::boundary_for_role(role) == perf::DeploymentBoundary::Authority);
+    let (pikes_idle_cpu_ns, pikes_idle_ctxt) = sum_idle(&|role| {
+        perf::boundary_for_role(role) != perf::DeploymentBoundary::CompleteDesktop
+    });
+    let (desktop_idle_cpu_ns, desktop_idle_ctxt) = sum_idle(&|_| true);
     assert!(
         authority_idle.cpu_ns <= AUTHORITY_IDLE_CPU_NS_BUDGET
             && authority_idle.ctxt_switches <= AUTHORITY_IDLE_CTXT_BUDGET,
@@ -2311,7 +2575,7 @@ fn whole_deployment_performance_baseline_court() {
     assert!(
         pikes_idle_cpu_ns <= ADAPTER_WORKER_TOTAL_IDLE_CPU_NS_BUDGET
             && pikes_idle_ctxt <= ADAPTER_WORKER_TOTAL_IDLE_CTXT_BUDGET,
-        "authority+adapter+worker idle regression: cpu={pikes_idle_cpu_ns} ns ctxt={pikes_idle_ctxt}"
+        "complete compositor (authority+adapters+interpreter+worker) idle regression: cpu={pikes_idle_cpu_ns} ns ctxt={pikes_idle_ctxt}"
     );
 
     // --- 6. Frame composition/presentation timing (deterministic fixture) --
@@ -2554,8 +2818,8 @@ fn whole_deployment_performance_baseline_court() {
     hypr.terminate();
     sess.quit();
     let mut cleanup_all_gone = true;
-    for role in &roles {
-        if wait_proc_gone(role.pid, STEP_BOUND).is_err() {
+    for pid in &deployment_pids {
+        if wait_proc_gone(*pid, STEP_BOUND).is_err() {
             cleanup_all_gone = false;
         }
     }
@@ -2674,33 +2938,83 @@ fn whole_deployment_performance_baseline_court() {
 
     put("pids", &pid_set);
     put("role_verification", &role_verification);
-    put("process_count", &roles.len().to_string());
+    put("process_count", &last_desktop_processes.to_string());
+    put("process_count_union", &deployment_pids.len().to_string());
+    put(
+        "mem_authority_processes",
+        &last_authority_processes.to_string(),
+    );
+    put(
+        "mem_complete_compositor_processes",
+        &last_compositor_processes.to_string(),
+    );
+    put(
+        "mem_complete_desktop_processes",
+        &last_desktop_processes.to_string(),
+    );
+    put("lua_interpreter_pid", &lua_interpreter_pid.to_string());
+    put(
+        "lua_interpreter_discovery",
+        if lua_interpreter_present_samples == MEMORY_SAMPLES {
+            "persistent"
+        } else {
+            "partial"
+        },
+    );
+    put(
+        "lua_interpreter_present_samples",
+        &lua_interpreter_present_samples.to_string(),
+    );
+    put("memory_samples_total", &MEMORY_SAMPLES.to_string());
     put(
         "excluded_processes",
-        "host/unrelated processes never sampled; only verified same-session pids",
+        "host/unrelated processes never sampled; only dynamically discovered descendants of verified deployment roots",
     );
 
-    for (role, rollup) in roles.iter().zip(memory.iter()) {
-        put(&format!("mem_{}_pid", role.name), &role.pid.to_string());
+    for (role, rollup) in &role_totals {
+        let pids = role_pids_map
+            .get(role)
+            .map(|pids| {
+                pids.iter()
+                    .map(u32::to_string)
+                    .collect::<Vec<_>>()
+                    .join(",")
+            })
+            .unwrap_or_default();
+        put(&format!("mem_{role}_pids"), &pids);
+        put(&format!("mem_{role}_pss_kib"), &rollup.pss_kib.to_string());
+        put(&format!("mem_{role}_rss_kib"), &rollup.rss_kib.to_string());
+        put(&format!("mem_{role}_uss_kib"), &rollup.uss_kib.to_string());
         put(
-            &format!("mem_{}_pss_kib", role.name),
-            &rollup.pss_kib.to_string(),
-        );
-        put(
-            &format!("mem_{}_rss_kib", role.name),
-            &rollup.rss_kib.to_string(),
-        );
-        put(
-            &format!("mem_{}_uss_kib", role.name),
-            &rollup.uss_kib.to_string(),
-        );
-        put(
-            &format!("mem_{}_shared_kib", role.name),
+            &format!("mem_{role}_shared_kib"),
             &rollup.shared_kib.to_string(),
         );
         put(
-            &format!("mem_{}_private_kib", role.name),
+            &format!("mem_{role}_private_kib"),
             &rollup.private_kib.to_string(),
+        );
+    }
+    for (label, totals) in [
+        ("authority_boundary", boundary_totals.authority),
+        (
+            "complete_compositor_boundary",
+            boundary_totals.complete_compositor,
+        ),
+        (
+            "complete_desktop_boundary",
+            boundary_totals.complete_desktop,
+        ),
+    ] {
+        put(&format!("mem_{label}_pss_kib"), &totals.pss_kib.to_string());
+        put(&format!("mem_{label}_rss_kib"), &totals.rss_kib.to_string());
+        put(&format!("mem_{label}_uss_kib"), &totals.uss_kib.to_string());
+        put(
+            &format!("mem_{label}_shared_kib"),
+            &totals.shared_kib.to_string(),
+        );
+        put(
+            &format!("mem_{label}_private_kib"),
+            &totals.private_kib.to_string(),
         );
     }
     put("mem_total_pss_kib", &total_memory.pss_kib.to_string());
@@ -2716,35 +3030,59 @@ fn whole_deployment_performance_baseline_court() {
         "mem_sample_interval_ms",
         &MEMORY_SAMPLE_INTERVAL_MS.to_string(),
     );
-    put("mem_aggregation", "max_per_field");
+    put(
+        "mem_aggregation",
+        "per_role_max_over_samples_of_live_role_sum_then_boundary_sum",
+    );
 
     put("idle_window_ms", &idle_wall_ms.to_string());
-    for sample in &idle {
+    for (role, delta) in &idle_roles {
+        let pids = delta
+            .pids
+            .iter()
+            .map(u32::to_string)
+            .collect::<Vec<_>>()
+            .join(",");
+        put(&format!("idle_{role}_pids"), &pids);
+        put(&format!("idle_{role}_cpu_ns"), &delta.cpu_ns.to_string());
+        put(&format!("idle_{role}_cpu_source"), delta.cpu_source_label());
         put(
-            &format!("idle_{}_pid", sample.name),
-            &sample.pid.to_string(),
+            &format!("idle_{role}_voluntary_ctxt_switches"),
+            &delta.voluntary.to_string(),
         );
         put(
-            &format!("idle_{}_cpu_ns", sample.name),
-            &sample.cpu_ns.to_string(),
+            &format!("idle_{role}_nonvoluntary_ctxt_switches"),
+            &delta.nonvoluntary.to_string(),
         );
         put(
-            &format!("idle_{}_cpu_source", sample.name),
-            sample.cpu_source,
-        );
-        put(
-            &format!("idle_{}_voluntary_ctxt_switches", sample.name),
-            &sample.voluntary.to_string(),
-        );
-        put(
-            &format!("idle_{}_nonvoluntary_ctxt_switches", sample.name),
-            &sample.nonvoluntary.to_string(),
-        );
-        put(
-            &format!("idle_{}_ctxt_switches", sample.name),
-            &sample.ctxt_switches.to_string(),
+            &format!("idle_{role}_ctxt_switches"),
+            &delta.ctxt_switches.to_string(),
         );
     }
+    put(
+        "idle_authority_boundary_cpu_ns",
+        &authority_idle_cpu_ns.to_string(),
+    );
+    put(
+        "idle_authority_boundary_ctxt_switches",
+        &authority_idle_ctxt.to_string(),
+    );
+    put(
+        "idle_complete_compositor_boundary_cpu_ns",
+        &pikes_idle_cpu_ns.to_string(),
+    );
+    put(
+        "idle_complete_compositor_boundary_ctxt_switches",
+        &pikes_idle_ctxt.to_string(),
+    );
+    put(
+        "idle_complete_desktop_boundary_cpu_ns",
+        &desktop_idle_cpu_ns.to_string(),
+    );
+    put(
+        "idle_complete_desktop_boundary_ctxt_switches",
+        &desktop_idle_ctxt.to_string(),
+    );
     put(
         "idle_authority_adapter_worker_cpu_ns",
         &pikes_idle_cpu_ns.to_string(),
@@ -2753,6 +3091,18 @@ fn whole_deployment_performance_baseline_court() {
         "idle_authority_adapter_worker_ctxt_switches",
         &pikes_idle_ctxt.to_string(),
     );
+    let idle_appeared_text = if idle_appeared.is_empty() {
+        "-".to_string()
+    } else {
+        idle_appeared.join(",")
+    };
+    let idle_exited_text = if idle_exited.is_empty() {
+        "-".to_string()
+    } else {
+        idle_exited.join(",")
+    };
+    put("idle_appeared_roles", &idle_appeared_text);
+    put("idle_exited_roles", &idle_exited_text);
     put("idle_no_new_polling", "PASS");
 
     for (prefix, stats) in [
@@ -2864,6 +3214,44 @@ fn whole_deployment_performance_baseline_court() {
     );
     put("cgroup_oom_kill_after", &cgroup_after.oom_kill.to_string());
     put("cgroup_oom_kill_delta", &cgroup_oom_kill_delta.to_string());
+    put(
+        "cgroup_memory_current_sampled_peak_bytes",
+        &memory_result.cgroup_current_max.to_string(),
+    );
+    put(
+        "cgroup_memory_current_delta_bytes",
+        &cgroup_after
+            .current
+            .saturating_sub(cgroup_before.current)
+            .to_string(),
+    );
+    put(
+        "cgroup_pids_current_before",
+        &cgroup_before.pids_current.to_string(),
+    );
+    put(
+        "cgroup_pids_current_after",
+        &cgroup_after.pids_current.to_string(),
+    );
+    put(
+        "cgroup_pids_peak_before",
+        &cgroup_before.pids_peak.to_string(),
+    );
+    put(
+        "cgroup_pids_peak_after",
+        &cgroup_after.pids_peak.to_string(),
+    );
+    put(
+        "cgroup_pids_peak_delta",
+        &cgroup_after
+            .pids_peak
+            .saturating_sub(cgroup_before.pids_peak)
+            .to_string(),
+    );
+    put(
+        "cgroup_reconciliation",
+        "role PSS/RSS/USS sums are process rollups (per-field maxima); cgroup memory.current/memory.peak include page cache and kernel accounting; both reported without claiming equality",
+    );
     put("cleanup_all_processes_reaped", "true");
     put("duration_ms", &duration_ms.to_string());
     put("result", "PASS");
@@ -2891,17 +3279,26 @@ fn whole_deployment_performance_baseline_court() {
         deployment_ready_ns as f64 / 1e6
     ));
     human.push_str(&format!(
-        "memory KiB (max over {MEMORY_SAMPLES} samples, {MEMORY_SAMPLE_INTERVAL_MS} ms apart):\n"
+        "memory KiB (max per-field over {MEMORY_SAMPLES} samples, {MEMORY_SAMPLE_INTERVAL_MS} ms apart; dynamic descendant discovery including Lua interpreter pid {lua_interpreter_pid}, present {lua_interpreter_present_samples}/{MEMORY_SAMPLES} memory samples):\n"
     ));
     human.push_str(&format!(
-        "  {:<16} {:>7} {:>9} {:>9} {:>9} {:>9} {:>9}\n",
-        "role", "pid", "pss", "rss", "uss", "shared", "private"
+        "  {:<26} {:<14} {:>9} {:>9} {:>9} {:>9} {:>9}\n",
+        "role", "pids", "pss", "rss", "uss", "shared", "private"
     ));
-    for (role, rollup) in roles.iter().zip(memory.iter()) {
+    for (role, rollup) in &role_totals {
+        let pids = role_pids_map
+            .get(role)
+            .map(|pids| {
+                pids.iter()
+                    .map(u32::to_string)
+                    .collect::<Vec<_>>()
+                    .join(",")
+            })
+            .unwrap_or_default();
         human.push_str(&format!(
-            "  {:<16} {:>7} {:>9} {:>9} {:>9} {:>9} {:>9}\n",
-            role.name,
-            role.pid,
+            "  {:<26} {:<14} {:>9} {:>9} {:>9} {:>9} {:>9}\n",
+            role,
+            pids,
             rollup.pss_kib,
             rollup.rss_kib,
             rollup.uss_kib,
@@ -2909,34 +3306,52 @@ fn whole_deployment_performance_baseline_court() {
             rollup.private_kib
         ));
     }
+    for (label, totals) in [
+        ("AUTHORITY boundary", boundary_totals.authority),
+        (
+            "COMPLETE COMPOSITOR boundary",
+            boundary_totals.complete_compositor,
+        ),
+        (
+            "COMPLETE DESKTOP boundary",
+            boundary_totals.complete_desktop,
+        ),
+    ] {
+        human.push_str(&format!(
+            "  {:<26} {:<14} {:>9} {:>9} {:>9} {:>9} {:>9}\n",
+            label,
+            "-",
+            totals.pss_kib,
+            totals.rss_kib,
+            totals.uss_kib,
+            totals.shared_kib,
+            totals.private_kib
+        ));
+    }
     human.push_str(&format!(
-        "  {:<16} {:>7} {:>9} {:>9} {:>9} {:>9} {:>9}\n",
-        "TOTAL",
-        "-",
-        total_memory.pss_kib,
-        total_memory.rss_kib,
-        total_memory.uss_kib,
-        total_memory.shared_kib,
-        total_memory.private_kib
-    ));
-    human.push_str(&format!(
-        "idle ({idle_wall_ms} ms, /proc only): authority={}ns/{}ctx worker={}ns/{}ctx lua={}ns/{}ctx hypr={}ns/{}ctx gtk={}ns/{}ctx foot={}ns/{}ctx pty={}ns/{}ctx; authority+adapter+worker={}ns/{}ctx PASS\n",
+        "idle ({idle_wall_ms} ms, /proc only): authority={}ns/{}ctx worker={}ns/{}ctx lua_adapter={}ns/{}ctx lua_interpreter={}ns/{}ctx hypr={}ns/{}ctx gtk={}ns/{}ctx foot={}ns/{}ctx pty={}ns/{}ctx; complete_compositor(includes lua_interpreter+helpers)={}ns/{}ctx complete_desktop={}ns/{}ctx appeared={:?} exited={:?} PASS\n",
         authority_idle.cpu_ns,
         authority_idle.ctxt_switches,
         worker_idle.cpu_ns,
         worker_idle.ctxt_switches,
         lua_idle.cpu_ns,
         lua_idle.ctxt_switches,
+        lua_interpreter_idle.cpu_ns,
+        lua_interpreter_idle.ctxt_switches,
         hypr_idle.cpu_ns,
         hypr_idle.ctxt_switches,
-        idle_role("client_gtk").cpu_ns,
-        idle_role("client_gtk").ctxt_switches,
-        idle_role("client_foot").cpu_ns,
-        idle_role("client_foot").ctxt_switches,
-        idle_role("client_foot_pty").cpu_ns,
-        idle_role("client_foot_pty").ctxt_switches,
+        idle_role(perf::ROLE_CLIENT_GTK).cpu_ns,
+        idle_role(perf::ROLE_CLIENT_GTK).ctxt_switches,
+        idle_role(perf::ROLE_CLIENT_FOOT).cpu_ns,
+        idle_role(perf::ROLE_CLIENT_FOOT).ctxt_switches,
+        idle_role(perf::ROLE_CLIENT_FOOT_PTY).cpu_ns,
+        idle_role(perf::ROLE_CLIENT_FOOT_PTY).ctxt_switches,
         pikes_idle_cpu_ns,
-        pikes_idle_ctxt
+        pikes_idle_ctxt,
+        desktop_idle_cpu_ns,
+        desktop_idle_ctxt,
+        idle_appeared,
+        idle_exited
     ));
     human.push_str("timing distributions: metric samples median_us p95_us p99_us worst_us\n");
     for (prefix, stats) in [
@@ -2969,15 +3384,29 @@ fn whole_deployment_performance_baseline_court() {
         pixel_ratio
     ));
     human.push_str(&format!(
-        "cgroup: memory.max={} memory.peak {} -> {} B (delta {} B), oom_kill {} -> {} (delta {}), duration_ms={}, result=PASS\n",
+        "cgroup: memory.max={} memory.current {} -> {} B (sampled peak {} B), memory.peak {} -> {} B (delta {} B), pids.current {} -> {}, pids.peak {} -> {}, oom_kill {} -> {} (delta {}), duration_ms={}, result=PASS\n",
         cgroup_after.max,
+        cgroup_before.current,
+        cgroup_after.current,
+        memory_result.cgroup_current_max,
         cgroup_before.peak,
         cgroup_after.peak,
         cgroup_peak_delta,
+        cgroup_before.pids_current,
+        cgroup_after.pids_current,
+        cgroup_before.pids_peak,
+        cgroup_after.pids_peak,
         cgroup_before.oom_kill,
         cgroup_after.oom_kill,
         cgroup_oom_kill_delta,
         duration_ms
+    ));
+    human.push_str(&format!(
+        "reconciliation: complete_desktop role sums pss={} KiB rss={} KiB uss={} KiB vs sampled cgroup memory.current peak={} B; cgroup includes page cache/kernel and counts tasks, role sums are process rollups; reported side by side, no equality claim\n",
+        boundary_totals.complete_desktop.pss_kib,
+        boundary_totals.complete_desktop.rss_kib,
+        boundary_totals.complete_desktop.uss_kib,
+        memory_result.cgroup_current_max
     ));
 
     if let Some(dir) = std::env::var_os("PIKES_ARTIFACT_DIR") {

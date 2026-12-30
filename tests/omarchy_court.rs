@@ -2880,6 +2880,188 @@ fn render_with_bar_ok(pixels: &[u8], empty: &[u8]) -> bool {
     real_shell_pixel_stats(pixels).bar_non_bg >= REAL_SHELL_MIN_BAR_PIXELS
 }
 
+/// The empty-workspace base shell paints its dock content below the bar (the
+/// app-grid icon is 441 non-background pixels at fontScale 1; the bar is
+/// ~1,090). A base frame carrying only the bar is still an early startup
+/// frame, not a settled baseline: the dock's QML content and input mask
+/// arrive with a later frame. Require bounded dock content before any test
+/// captures a baseline or clicks the dock.
+const REAL_SHELL_MIN_DOCK_CONTENT_PIXELS: usize = 256;
+
+fn real_shell_base_render_ok(pixels: &[u8], empty: &[u8]) -> bool {
+    if !render_with_bar_ok(pixels, empty) {
+        return false;
+    }
+    let stats = real_shell_pixel_stats(pixels);
+    stats.non_bg_total
+        >= stats
+            .bar_non_bg
+            .saturating_add(REAL_SHELL_MIN_DOCK_CONTENT_PIXELS)
+}
+
+fn wait_real_shell_base_render(
+    sess: &SessionProc,
+    ctx: &RealShellCtx,
+    shell: &AppProc,
+    empty: &[u8],
+    what: &str,
+) -> (OutputHeader, Vec<u8>) {
+    let deadline = Instant::now() + STEP_BOUND;
+    let mut last: Option<(OutputHeader, Vec<u8>)> = None;
+    let mut stable_since = Instant::now();
+    loop {
+        let status = sess.status();
+        let quiet = status.get("phase").is_some_and(|v| v == "running")
+            && status.get("restoring").is_some_and(|v| v == "0")
+            && status.get("in_flight").is_some_and(|v| v == "0")
+            && status.get("pending_callbacks").is_some_and(|v| v == "0");
+        if quiet {
+            if let Some((hdr, pixels)) = sess.read_output() {
+                if hdr.epoch >= 1 && hdr.seq > 0 && real_shell_base_render_ok(&pixels, empty) {
+                    if let Some((last_hdr, last_pixels)) = last.as_ref() {
+                        if last_pixels == &pixels
+                            && last_hdr.pid == hdr.pid
+                            && last_hdr.epoch == hdr.epoch
+                        {
+                            if stable_since.elapsed() >= Duration::from_millis(120) {
+                                return (*last_hdr, last_pixels.clone());
+                            }
+                        } else {
+                            last = Some((hdr, pixels));
+                            stable_since = Instant::now();
+                        }
+                    } else {
+                        last = Some((hdr, pixels));
+                        stable_since = Instant::now();
+                    }
+                } else {
+                    last = None;
+                }
+            }
+        } else {
+            last = None;
+        }
+        if Instant::now() >= deadline {
+            let pixel_state =
+                sess.read_output().map(|(hdr, pixels)| {
+                    let stats = real_shell_pixel_stats(&pixels);
+                    let lower_nonbg = pixels
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .enumerate()
+                        .filter(|(index, pixel)| {
+                            (*index as u32 / OUTPUT_WIDTH) >= REAL_SHELL_BAR_ROWS as u32
+                                && **pixel != stats.dominant
+                        })
+                        .count();
+                    format!(
+                    "seq={} epoch={} pid={} hash={:#018x} non_bg={} bar_non_bg={} lower_nonbg={}",
+                    hdr.seq, hdr.epoch, hdr.pid, stats.hash, stats.non_bg_total,
+                    stats.bar_non_bg, lower_nonbg
+                )
+                });
+            let config = run_qs_ipc(ctx, &["shell", "listShellConfig"]);
+            let scene = scene_summary(&real_scene_layers(sess));
+            let shell_log = shell.log_text();
+            let mut log_lines: Vec<String> = shell_log
+                .lines()
+                .filter(|line| {
+                    !line.contains("ServerNotFoundError")
+                        && !line.contains("omarchy-agent-usage")
+                        && !line.contains("python3")
+                        && !line.contains("pw.conf")
+                        && !line.contains("Could not connect to DBus")
+                        && !line.contains("pipewire")
+                        && !line.contains("NetworkManager")
+                        && !line.contains("Network will not work")
+                        && !line.contains("polkit")
+                        && !line.contains("StatusNotifier")
+                        && !line.contains("Bluetooth")
+                        && !line.contains("inotifywait")
+                        && !line.contains("theme.name failed")
+                        && !line.contains("Saving logs")
+                })
+                .map(str::to_string)
+                .collect();
+            let qslog = fs::read_dir(sess.runtime_dir.join("quickshell"))
+                .ok()
+                .and_then(|entries| {
+                    entries
+                        .flatten()
+                        .flat_map(|entry| {
+                            fs::read_dir(entry.path())
+                                .ok()
+                                .into_iter()
+                                .flatten()
+                                .flatten()
+                        })
+                        .map(|entry| entry.path().join("log.qslog"))
+                        .find(|path| path.is_file())
+                })
+                .and_then(|path| fs::read_to_string(path).ok());
+            if let Some(raw) = qslog {
+                let interesting: Vec<String> = raw
+                    .lines()
+                    .filter(|line| {
+                        let lower = line.to_ascii_lowercase();
+                        lower.contains("openwindow")
+                            || lower.contains("closewindow")
+                            || lower.contains("toplevel")
+                            || lower.contains("workspace")
+                            || lower.contains("monitor")
+                            || lower.contains("error")
+                            || lower.contains("cannot")
+                            || lower.contains("failed")
+                    })
+                    .map(str::to_string)
+                    .collect();
+                log_lines.extend(interesting.into_iter().take(60));
+            }
+            let log = log_lines.join("\n");
+            let sock = ctx
+                .runtime
+                .join("hypr")
+                .join(HYPR_SIGNATURE)
+                .join(".socket.sock");
+            let direct_monitors = try_hypr_raw_request(&sock, "j/monitors")
+                .map(|s| bounded_tail(&s, 400))
+                .unwrap_or_else(|e| format!("err:{e}"));
+            let direct_workspaces = try_hypr_raw_request(&sock, "j/workspaces")
+                .map(|s| bounded_tail(&s, 400))
+                .unwrap_or_else(|e| format!("err:{e}"));
+            let adapter_log =
+                fs::read_to_string(ctx.runtime.join("compat-hypr.log")).unwrap_or_default();
+            let status_diag = format!(
+                "commits={} scene_generation={} scene_acked_generation={} rejected_commits={} snapshots={} live_snapshot_bytes={} worker_full={} worker_damage={} worker_skipped={} worker_reused={} worker_last_reused={} worker_last_pixels={} presented_seq={} pending_callbacks={} pointer_focus={}",
+                status.get("commits").map(String::as_str).unwrap_or("-"),
+                status.get("scene_generation").map(String::as_str).unwrap_or("-"),
+                status.get("scene_acked_generation").map(String::as_str).unwrap_or("-"),
+                status.get("rejected_commits").map(String::as_str).unwrap_or("-"),
+                status.get("snapshots").map(String::as_str).unwrap_or("-"),
+                status.get("live_snapshot_bytes").map(String::as_str).unwrap_or("-"),
+                status.get("worker_full_recomposes").map(String::as_str).unwrap_or("-"),
+                status.get("worker_damage_recomposes").map(String::as_str).unwrap_or("-"),
+                status.get("worker_skipped_composes").map(String::as_str).unwrap_or("-"),
+                status.get("worker_reused_layers").map(String::as_str).unwrap_or("-"),
+                status.get("worker_last_reused_layers").map(String::as_str).unwrap_or("-"),
+                status.get("worker_last_composed_pixels").map(String::as_str).unwrap_or("-"),
+                status.get("presented_seq").map(String::as_str).unwrap_or("-"),
+                status.get("pending_callbacks").map(String::as_str).unwrap_or("-"),
+                status.get("pointer_focus").map(String::as_str).unwrap_or("-"),
+            );
+            panic!(
+                "timeout waiting for settled real-shell output {what}; pixels={pixel_state:?}; config={:?}; adapter_log={:?}; log={:?}; scene={scene}; layer_layout={}; {status_diag}; direct_monitors={direct_monitors:?}; direct_workspaces={direct_workspaces:?}",
+                bounded_tail(&config.stdout, 1600),
+                bounded_tail(&adapter_log, 6000),
+                bounded_tail(&log, 3000),
+                status.get("layer_layout").map(String::as_str).unwrap_or("-")
+            );
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
 fn menu_overlay_render_ok(pixels: &[u8], empty: &[u8], base_non_bg: usize) -> bool {
     if !render_nontrivial_ok(pixels, empty) {
         return false;
@@ -2972,7 +3154,28 @@ fn wait_settled_output<F: FnMut(&[u8]) -> bool>(
             last = None;
         }
         if Instant::now() >= deadline {
-            panic!("timeout waiting for settled real-shell output {what}; status={status:?}");
+            let pixels = sess.read_output().map(|(hdr, pixels)| {
+                let stats = real_shell_pixel_stats(&pixels);
+                let lower_nonbg = pixels
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .enumerate()
+                    .filter(|(index, pixel)| {
+                        (*index as u32 / OUTPUT_WIDTH) >= REAL_SHELL_BAR_ROWS as u32
+                            && **pixel != stats.dominant
+                    })
+                    .count();
+                format!(
+                    "seq={} epoch={} pid={} hash={:#018x} non_bg={} bar_non_bg={} lower_nonbg={} dominant={:02x}{:02x}{:02x}{:02x}",
+                    hdr.seq, hdr.epoch, hdr.pid, stats.hash, stats.non_bg_total,
+                    stats.bar_non_bg, lower_nonbg, stats.dominant[0], stats.dominant[1],
+                    stats.dominant[2], stats.dominant[3]
+                )
+            });
+            panic!(
+                "timeout waiting for settled real-shell output {what}; pixels={pixels:?}; status={status:?}"
+            );
         }
         thread::sleep(Duration::from_millis(10));
     }
@@ -3016,6 +3219,213 @@ fn wait_stable_output_with_header<F: FnMut(&[u8]) -> bool>(
             panic!("timeout waiting for stable real-shell output {what}; status={status:?}");
         }
         thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// Detailed byte-level output diff used by timed-out oracle waits (test-only
+/// diagnostics; never part of a passing assertion).
+fn output_diff_summary(expected: &[u8], actual: &[u8]) -> String {
+    let expected_pixels = expected.as_chunks::<4>().0;
+    let actual_pixels = actual.as_chunks::<4>().0;
+    if expected.len() != actual.len() || expected_pixels.len() != actual_pixels.len() {
+        return format!(
+            "len_mismatch expected_bytes={} actual_bytes={}",
+            expected.len(),
+            actual.len()
+        );
+    }
+    let mut diff_pixels = 0usize;
+    let mut bar_diff_pixels = 0usize;
+    let mut min_x = u32::MAX;
+    let mut min_y = u32::MAX;
+    let mut max_x = 0u32;
+    let mut max_y = 0u32;
+    let mut sample: Option<(u32, u32, [u8; 4], [u8; 4])> = None;
+    for (index, (a, b)) in expected_pixels.iter().zip(actual_pixels.iter()).enumerate() {
+        if a == b {
+            continue;
+        }
+        diff_pixels += 1;
+        let x = (index as u32) % OUTPUT_WIDTH;
+        let y = (index as u32) / OUTPUT_WIDTH;
+        if y < REAL_SHELL_BAR_ROWS as u32 {
+            bar_diff_pixels += 1;
+        }
+        min_x = min_x.min(x);
+        min_y = min_y.min(y);
+        max_x = max_x.max(x);
+        max_y = max_y.max(y);
+        if sample.is_none() {
+            sample = Some((x, y, *a, *b));
+        }
+    }
+    match sample {
+        Some((x, y, a, b)) => format!(
+            "diff_pixels={diff_pixels} bar_diff_pixels={bar_diff_pixels} bbox={min_x},{min_y}-{max_x},{max_y} sample_xy={x},{y} expected={:02x}{:02x}{:02x}{:02x} actual={:02x}{:02x}{:02x}{:02x}",
+            a[0], a[1], a[2], a[3], b[0], b[1], b[2], b[3]
+        ),
+        None => "diff_pixels=0".to_string(),
+    }
+}
+
+fn wait_output_byte_exact(
+    sess: &SessionProc,
+    min_epoch: u64,
+    timeout: Duration,
+    expected: &[u8],
+    what: &str,
+) -> (OutputHeader, Vec<u8>) {
+    let deadline = Instant::now() + timeout;
+    let mut last: Option<(OutputHeader, Vec<u8>)> = None;
+    loop {
+        let status = sess.status();
+        let quiet = status.get("phase").is_some_and(|v| v == "running")
+            && status.get("restoring").is_some_and(|v| v == "0")
+            && status.get("in_flight").is_some_and(|v| v == "0")
+            && status.get("pending_callbacks").is_some_and(|v| v == "0");
+        if quiet {
+            if let Some((hdr, pixels)) = sess.read_output() {
+                if hdr.epoch >= min_epoch && hdr.seq > 0 && pixels == expected {
+                    if let Some((last_hdr, last_pixels)) = last.as_ref() {
+                        if last_pixels == &pixels
+                            && last_hdr.pid == hdr.pid
+                            && last_hdr.epoch == hdr.epoch
+                        {
+                            return (*last_hdr, last_pixels.clone());
+                        }
+                    }
+                    last = Some((hdr, pixels));
+                } else {
+                    last = None;
+                }
+            }
+        } else {
+            last = None;
+        }
+        if Instant::now() >= deadline {
+            let current = sess.read_output();
+            let detail = match current {
+                Some((hdr, pixels)) => format!(
+                    "header=epoch:{} seq:{} pid:{} {}",
+                    hdr.epoch,
+                    hdr.seq,
+                    hdr.pid,
+                    output_diff_summary(expected, &pixels)
+                ),
+                None => "no output frame readable".to_string(),
+            };
+            panic!(
+                "timeout waiting for byte-exact real-shell output {what}; {detail}; pointer_focus={} pointer_inside={} workspace={} scene_generation={} scene_acked_generation={} layout_generation={} layers={} layer_layout={}",
+                status.get("pointer_focus").map(String::as_str).unwrap_or("-"),
+                status.get("pointer_inside").map(String::as_str).unwrap_or("-"),
+                status.get("workspace").map(String::as_str).unwrap_or("-"),
+                status.get("scene_generation").map(String::as_str).unwrap_or("-"),
+                status.get("scene_acked_generation").map(String::as_str).unwrap_or("-"),
+                status.get("layout_generation").map(String::as_str).unwrap_or("-"),
+                status.get("layer_count").map(String::as_str).unwrap_or("-"),
+                status.get("layer_layout").map(String::as_str).unwrap_or("-"),
+            );
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn bounded_tail(text: &str, max: usize) -> String {
+    let trimmed = text.trim();
+    if trimmed.len() <= max {
+        return trimmed.to_string();
+    }
+    let mut start = trimmed.len() - max;
+    while start < trimmed.len() && !trimmed.is_char_boundary(start) {
+        start += 1;
+    }
+    format!("...{}", &trimmed[start..])
+}
+
+fn wait_pointer_focus(
+    sess: &SessionProc,
+    expected: &str,
+    probe: (i32, i32),
+    timeout: Duration,
+    what: &str,
+    extra: Option<(&RealShellCtx, &AppProc)>,
+) -> BTreeMap<String, String> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let status = sess.status();
+        if status
+            .get("pointer_focus")
+            .is_some_and(|value| value == expected)
+        {
+            return status;
+        }
+        if Instant::now() >= deadline {
+            let extra_detail = match extra {
+                Some((ctx, shell)) => {
+                    let config = run_qs_ipc(ctx, &["shell", "listShellConfig"]);
+                    let log = bounded_tail(&shell.log_text(), 1600);
+                    format!(
+                        " shell_config_ok={} shell_config={:?} shell_log={log:?}",
+                        config.success,
+                        bounded_tail(&config.stdout, 1600)
+                    )
+                }
+                None => String::new(),
+            };
+            let probe_detail = sess
+                .read_output()
+                .map(|(hdr, pixels)| {
+                    let idx = ((probe.1.max(0) as usize) * OUTPUT_WIDTH as usize
+                        + probe.0.max(0) as usize)
+                        * 4;
+                    let color = pixels
+                        .get(idx..idx + 4)
+                        .map(|c| format!("{:02x}{:02x}{:02x}{:02x}", c[0], c[1], c[2], c[3]))
+                        .unwrap_or_else(|| "-".to_string());
+                    let stats = real_shell_pixel_stats(&pixels);
+                    let mut lower_nonbg = 0usize;
+                    let mut lower_bbox = (u32::MAX, u32::MAX, 0u32, 0u32);
+                    let chunks = pixels.as_chunks::<4>().0;
+                    let dominant = stats.dominant;
+                    for (index, pixel) in chunks.iter().enumerate() {
+                        let x = index as u32 % OUTPUT_WIDTH;
+                        let y = index as u32 / OUTPUT_WIDTH;
+                        if y >= REAL_SHELL_BAR_ROWS as u32 && *pixel != dominant {
+                            lower_nonbg += 1;
+                            lower_bbox.0 = lower_bbox.0.min(x);
+                            lower_bbox.1 = lower_bbox.1.min(y);
+                            lower_bbox.2 = lower_bbox.2.max(x);
+                            lower_bbox.3 = lower_bbox.3.max(y);
+                        }
+                    }
+                    format!(
+                        "header_epoch={} header_seq={} header_pid={} probe_pixel={} output_hash={:#018x} non_bg={} lower_nonbg={} lower_bbox={},{}-{},{} dominant={:02x}{:02x}{:02x}{:02x}",
+                        hdr.epoch, hdr.seq, hdr.pid, color, stats.hash, stats.non_bg_total,
+                        lower_nonbg, lower_bbox.0, lower_bbox.1, lower_bbox.2, lower_bbox.3,
+                        dominant[0], dominant[1], dominant[2], dominant[3]
+                    )
+                })
+                .unwrap_or_else(|| "no output frame".to_string());
+            panic!(
+                "timeout waiting for {what}; expected_pointer_focus={expected} pointer_focus={} pointer_inside={} pointer_buttons={} focus_grab_active={} focus_grab_grabs={} wm_focus={} keyboard_focus={} wm_windows={} layer_count={} layout_generation={} authority_state_generation={} rejected_commits={} commits={} scene_generation={} {probe_detail}{extra_detail} layer_layout={}",
+                status.get("pointer_focus").map(String::as_str).unwrap_or("-"),
+                status.get("pointer_inside").map(String::as_str).unwrap_or("-"),
+                status.get("pointer_buttons").map(String::as_str).unwrap_or("-"),
+                status.get("focus_grab_active").map(String::as_str).unwrap_or("-"),
+                status.get("focus_grab_grabs").map(String::as_str).unwrap_or("-"),
+                status.get("wm_focus").map(String::as_str).unwrap_or("-"),
+                status.get("keyboard_focus").map(String::as_str).unwrap_or("-"),
+                status.get("wm_windows").map(String::as_str).unwrap_or("-"),
+                status.get("layer_count").map(String::as_str).unwrap_or("-"),
+                status.get("layout_generation").map(String::as_str).unwrap_or("-"),
+                status.get("authority_state_generation").map(String::as_str).unwrap_or("-"),
+                status.get("rejected_commits").map(String::as_str).unwrap_or("-"),
+                status.get("commits").map(String::as_str).unwrap_or("-"),
+                status.get("scene_generation").map(String::as_str).unwrap_or("-"),
+                status.get("layer_layout").map(String::as_str).unwrap_or("-"),
+            );
+        }
+        thread::sleep(Duration::from_millis(2));
     }
 }
 
@@ -4839,11 +5249,11 @@ fn unmodified_omarchy_shell_consumes_external_hyprland_ipc_adapter() {
     let plugin_count = plugin_entries.len();
 
     align_away_from_minute_rollover();
-    let (_, initial_pixels) = wait_stable_output_with_header(
+    let (_, initial_pixels) = wait_real_shell_base_render(
         &sess,
-        1,
-        STEP_BOUND,
-        |pixels| render_with_bar_ok(pixels, &empty),
+        &ctx,
+        &shell,
+        &empty,
         "initial real-shell render with Hyprland IPC",
     );
     let initial_stats = real_shell_pixel_stats(&initial_pixels);
@@ -4929,11 +5339,11 @@ fn unmodified_omarchy_shell_consumes_external_hyprland_ipc_adapter() {
         |response| !response.contains("\"id\":2,"),
         "workspace 2 removed after return to 1",
     );
-    let (_, baseline_return_pixels) = wait_stable_output_with_header(
+    let (_, baseline_return_pixels) = wait_output_byte_exact(
         &sess,
         1,
         STEP_BOUND,
-        |pixels| pixels == initial_pixels.as_slice(),
+        &initial_pixels,
         "shell output byte-exact return to initial baseline",
     );
     assert_eq!(baseline_return_pixels, initial_pixels);
@@ -6083,11 +6493,11 @@ fn unmodified_omarchy_shell_toplevel_manager_tracks_active_window() {
     let base_layout_len = initial_layout.len();
 
     align_away_from_minute_rollover();
-    let (_, pre_enable_pixels) = wait_stable_output_with_header(
+    let (_, pre_enable_pixels) = wait_real_shell_base_render(
         &sess,
-        1,
-        STEP_BOUND,
-        |pixels| render_with_bar_ok(pixels, &empty),
+        &ctx,
+        &shell,
+        &empty,
         "pre-enable real-shell render for ToplevelManager",
     );
     let pre_enable_stats = real_shell_pixel_stats(&pre_enable_pixels);
@@ -6906,7 +7316,7 @@ fn unmodified_omarchy_shell_focus_grab_dock_menu_outside_click() {
     let adapter_pid = adapter.proc.pid;
     assert_eq!(adapter.request("j/status"), HYPR_STATUS_JSON);
 
-    let (mut shell, _ctx) = spawn_real_omarchy_shell_with_signature(&sess, Some(HYPR_SIGNATURE));
+    let (mut shell, ctx) = spawn_real_omarchy_shell_with_signature(&sess, Some(HYPR_SIGNATURE));
     let (initial_status, initial_layout) =
         wait_real_shell_base_hypr(&sess, &mut shell, 5, STEP_BOUND);
     shell.assert_alive("initial unmodified Omarchy shell for focus-grab court");
@@ -6929,11 +7339,11 @@ fn unmodified_omarchy_shell_focus_grab_dock_menu_outside_click() {
     let outside_y = dock.y - 4;
 
     align_away_from_minute_rollover();
-    let (_, baseline_pixels) = wait_stable_output_with_header(
+    let (_, baseline_pixels) = wait_real_shell_base_render(
         &sess,
-        1,
-        STEP_BOUND,
-        |pixels| render_with_bar_ok(pixels, &empty),
+        &ctx,
+        &shell,
+        &empty,
         "baseline real-shell render for focus grab",
     );
     let baseline_stats = real_shell_pixel_stats(&baseline_pixels);
@@ -6952,10 +7362,13 @@ fn unmodified_omarchy_shell_focus_grab_dock_menu_outside_click() {
         &sess,
         &format!("synthetic-pointer-move {click_x} {click_y}"),
     );
-    sess.wait_status(
-        |s| s.get("pointer_focus").is_some_and(|v| *v == dock_key),
+    wait_pointer_focus(
+        &sess,
+        &dock_key,
+        (click_x, click_y),
         T,
         "dock pointer focus before opening menu",
+        Some((&ctx, &shell)),
     );
     let open_press = ctl_ok(&sess, "synthetic-pointer-button 273 pressed");
     assert!(
@@ -7036,10 +7449,13 @@ fn unmodified_omarchy_shell_focus_grab_dock_menu_outside_click() {
         &sess,
         &format!("synthetic-pointer-move {click_x} {click_y}"),
     );
-    sess.wait_status(
-        |s| s.get("pointer_focus").is_some_and(|v| *v == dock_key),
+    wait_pointer_focus(
+        &sess,
+        &dock_key,
+        (click_x, click_y),
         T,
         "dock pointer focus before reopening menu",
+        Some((&ctx, &shell)),
     );
     ctl_ok(&sess, "synthetic-pointer-button 273 pressed");
     ctl_ok(&sess, "synthetic-pointer-button 273 released");
@@ -7865,11 +8281,11 @@ fn unmodified_omarchy_shell_global_shortcut_opens_menu() {
         .join("|");
 
     align_away_from_minute_rollover();
-    let (_, baseline_pixels) = wait_stable_output_with_header(
+    let (_, baseline_pixels) = wait_real_shell_base_render(
         &sess,
-        1,
-        STEP_BOUND,
-        |pixels| render_with_bar_ok(pixels, &empty),
+        &ctx,
+        &shell,
+        &empty,
         "baseline real-shell render for global shortcut court",
     );
     let baseline_stats = real_shell_pixel_stats(&baseline_pixels);
@@ -8884,11 +9300,11 @@ fn unmodified_omarchy_shell_consumes_special_workspace_events() {
         .contains("{\"id\":1,\"name\":\"1\""));
 
     align_away_from_minute_rollover();
-    let (_, baseline_pixels) = wait_settled_output(
+    let (_, baseline_pixels) = wait_real_shell_base_render(
         &sess,
-        1,
-        STEP_BOUND,
-        |pixels| render_with_bar_ok(pixels, &empty),
+        &ctx,
+        &shell,
+        &empty,
         "baseline real-shell render for special workspace court",
     );
     let baseline_stats = real_shell_pixel_stats(&baseline_pixels);
@@ -9357,11 +9773,11 @@ fn unmodified_omarchy_shell_stock_clipboard_plugin_end_to_end() {
     let watcher_ready = true;
 
     align_away_from_minute_rollover();
-    let (_, baseline_pixels) = wait_settled_output(
+    let (_, baseline_pixels) = wait_real_shell_base_render(
         &sess,
-        1,
-        STEP_BOUND,
-        |pixels| render_with_bar_ok(pixels, &empty),
+        &ctx,
+        &shell,
+        &empty,
         "baseline real-shell render for stock clipboard court",
     );
     let baseline_stats = real_shell_pixel_stats(&baseline_pixels);
