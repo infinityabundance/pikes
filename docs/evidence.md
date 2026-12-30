@@ -15458,3 +15458,81 @@ no host devices, no Python). Artifacts are fresh under `lab/artifacts/`.
   retention; adapter process death after activation is recovered by a fresh
   startup install on reconnect (not a rollback). Working-day D199 flake is
   pre-existing and unrelated (exact layout present when pixel wait times out).
+
+## D207 — nonblocking pending reload in the Hyprland IPC adapter evidence
+
+- **Blocking cause and fix verified.** `src/bin/pikes-compat-hypr.rs`
+  previously performed `omarchy-reload` as a blocking `ctl_request_bounded`
+  call (5 s timeout) inside the request accept loop, delaying Quickshell
+  request-socket queries/events/dispatch during a slow or hostile reload. The
+  adapter now owns one bounded `PendingReload` (client stream, nonblocking
+  authority ctl stream, ≤64 KiB response buffer, absolute 5 s deadline) and
+  services it each main-loop iteration alongside request/event sockets,
+  dispatch, queries and polling. Full-close client disconnect is detected via
+  `rustix::event::poll` `HUP|ERR|NVAL` while a shim write half-close remains
+  valid. Duplicate reload while pending returns bounded `err reload busy`;
+  authority/D206 outcomes and `committed_activation_failed` mapping are
+  unchanged; no protocol/format/schema changes (`field_count=76`).
+- **Default-suite integration tests (real adapter/authority/fake adapter).**
+  `tests/hypr_ipc_adapter.rs` adds
+  `hyprctl_reload_pending_serves_queries_events_and_rejects_duplicates` and
+  `hyprctl_reload_pending_disconnect_timeout_and_late_response`, covering
+  one-in-flight/busy (raw and shim), concurrent real `hyprctl`
+  status/workspaces/clients/monitors queries, dispatch and ordered
+  `createworkspacev2`/`focusedmon`/`workspacev2` events during pending,
+  settlement and resumed events, client disconnect cleanup, ignored late
+  outcome, authority 4000 ms timeout bounded error + fence cleanup, prompt
+  query during timeout, and reusable pending slot.
+  Artifacts in `test-1798596260`: `d207-hypr-pending-summary.txt`
+  (`query_max_ms=5 event_ms=6 busy_raw_ms=0 busy_shim_ms=5 total_pending_ms=17`)
+  and `d207-hypr-abort-summary.txt` (`timeout_ms=4006 timeout_query_ms=3
+  client_disconnect=cleaned late_outcome=ignored timeout_bounded=yes`).
+- **Real Pikes + Lua 5.5.1 + Hyprland adapter + shim + event-socket evidence.**
+  `lua-adapter-court-1798595762` PASS **4/0**; D203 real court summary
+  `d207_hostile_query_max_ms=3 d207_dispatch_ms=3 d207_event_ms=5
+  d207_restore_ms=3 pending_after=yes`: while the hostile `while true do end`
+  reload is still pending, real `hyprctl` status/workspaces/clients/monitors
+  queries, workspace dispatch and ordered
+  `createworkspacev2`/`focusedmon`/`workspacev2` events plus workspace restore
+  all complete in 3–5 ms; afterwards `lua_timeout` rejection, last-known-good
+  bindings/config and `configerrors` remain truthful.
+- **Fresh sequential 16 GiB bounded lab validation (all oom_kill=0,
+  memory.swap.max=0, cpus=2, pids=256, memory.max=17179869184).**
+  `doctor-1798594879` PASS; `fmt-fix-1798596245` / `fmt-1798596249` /
+  `clippy-1798596252` PASS; `lua-adapter-court-1798595762` PASS **4/0**
+  (peak 282,484,736 B); `usability-court-1798595803` and `-1798595816` PASS
+  (peaks 345,792,512 / 345,591,808 B); `working-day-court-1798595829` and
+  `-1798595911` PASS **28 PASS / 12 SKIP / 6 BLOCKED / 0 FAIL across 46**
+  (peaks 348,610,560 / 348,823,552 B; `-1798595865` hit the documented D199
+  pinned-window exact-pixel wait flake with exact layout and stale pixel,
+  pre-existing and unrelated); `omarchy-court-1798595950` PASS **9/0** (peak
+  168,714,240 B); `lock-court-1798596033` PASS **4/0**; `wm-court-1798596035`
+  PASS **2/0**; `capture-court-1798596035` PASS **1/0**; full
+  `test-1798596260` PASS **675 passed / 0 failed / 53 ignored**
+  (memory.peak=402,632,704 B, duration 57 s, oom 0); `budget-1798596317` PASS
+  (memory.peak=464,322,560 B, oom 0): authority 47,164/47,600 SLOC;
+  session/mod.rs raw 6,827/6,920; adapter Rust **9,299/9,300**
+  (`pikes-compat-hypr.rs` 1,223; protocol.rs 2,307; pikes-compat-lua.rs
+  2,190; hypr_ipc.rs 1,454; state.rs 1,004); Lua shim 1,797/1,835; renderer
+  2,032/2,075; nested 1,268/1,300; client presentation 3,166/3,300;
+  deployment **62,929/63,400**; ready RSS 4,900/6,144 KiB; idle CPU 0 ns /
+  0 ctx; deps 64 normal / 70 all / 125 lock. `footprint-1798596331`
+  `budget_verdict=yes` (memory.peak=89,411,584 B, oom 0; baseline RSS
+  4,848/6,144 KiB): authority unstripped 37,688,952/38,100,000 B, stripped
+  4,433,552/4,470,000 B (unchanged); deployment stripped 6,059,392/6,140,000 B;
+  Lua adapter 4,672,384/4,750,000 B and 989,096/1,048,576 B (unchanged);
+  Hyprland adapter unstripped 2,543,608/2,575,000 B and stripped
+  636,744/647,000 B; `prod_diagnose_bytes=1815`, `field_count=76`; Hyprland
+  adapter `ldd` remains only `linux-vdso`, `libgcc_s`, `libc`, `ld-linux` (no
+  Lua linkage). No new crate/dependency/package; the adapter binary links the
+  already-pinned normal `rustix` crate for `poll` syscall access.
+- **Budget disposition.** No ceiling revision was required: all D206 ceilings
+  pass with measured adapter Rust 9,299/9,300 (1 line headroom) and
+  deployment/Focused/binary values above. Source stayed in the existing
+  adapter main-loop module; no code was moved/excluded, no Lua file was split,
+  no new concurrency framework was added, and diagnose schema stayed at 76
+  fields. Remaining unverified/non-claims are the same bounded software-headless
+  scope as D206: no physical GPU/DRM/seat/login, arbitrary `hyprctl`
+  eval/keyword/shell execution, multi-output, or dock-glass/restart effects;
+  `committed_activation_failed` post-commit acknowledgement window remains
+  explicitly reported, not eliminated.

@@ -3839,3 +3839,40 @@ D56/D58/D59/D61/D62/D63/D64/D65/D66/D67/D68/D73/D82/D83/D84/D85/D86/D87/D88/D89/
   `budget-1798594389` PASS; `footprint-1798594457` `budget_verdict=yes`. See
   `docs/decisions.md` D206, `docs/evidence.md` D206 and `docs/contracts.md`
   §107.
+
+## D207 measured addition — nonblocking pending reload transaction
+
+- **Scope.** The external Hyprland IPC adapter (`src/bin/pikes-compat-hypr.rs`)
+  replaces its blocking authority `omarchy-reload` call with one bounded
+  pending transaction serviced by the existing main loop. The adapter binary
+  uses the already-pinned normal `rustix` crate (already in Cargo.lock and
+  normal dependency closure) only for the `poll` syscall wrapper to detect
+  peer hangup (distinguishing full client close from the shim's normal write
+  half-close); no new crate, dependency, package, thread, process, protocol
+  version or diagnose field was added (deps remain 64 normal / 70 all / 125
+  lock; `ldd` remains `linux-vdso`, `libgcc_s`, `libc`, `ld-linux`, no Lua
+  linkage).
+- **Measured fresh bounded lab (`budget-1798596317` PASS, `memory.peak=
+  464,322,560 B`, oom_kill=0; `footprint-1798596331` `budget_verdict=yes`,
+  `memory.peak=89,411,584 B`, oom_kill=0).** Authority **47,164/47,600 SLOC**
+  in 49 files unchanged; `session/mod.rs` raw 6,827/6,920; adapter Rust
+  **9,299/9,300** (up from 9,206; `pikes-compat-hypr.rs` 1,130 -> 1,223,
+  protocol.rs 2,307, pikes-compat-lua.rs 2,190, hypr_ipc.rs 1,454, state.rs
+  1,004); Lua shim 1,797/1,835 unchanged; renderer 2,032/2,075; nested
+  1,268/1,300; client presentation 3,166/3,300; deployment
+  **62,929/63,400** SLOC. Authority unstripped 37,688,952/38,100,000 B and
+  stripped 4,433,552/4,470,000 B unchanged; deployment stripped
+  **6,059,392/6,140,000 B**; Lua adapter 4,672,384/4,750,000 B and
+  989,096/1,048,576 B unchanged; Hyprland adapter unstripped
+  **2,543,608/2,575,000 B** and stripped **636,744/647,000 B**; ready RSS
+  4,900/6,144 KiB (budget) and baseline 4,848/6,144 KiB (footprint); idle
+  CPU 0 ns / 0 ctx; `prod_diagnose_bytes=1815`, `field_count=76`.
+- **No ceiling revisions.** All D206 ceilings remain unchanged and passing:
+  `ADAPTER_RUST_SLOC_BUDGET` 9,300 (1 line headroom remains),
+  `HYPR_ADAPTER_BINARY_UNSTRIPPED_BYTES_BUDGET` 2,575,000,
+  `HYPR_ADAPTER_BINARY_STRIPPED_BYTES_BUDGET` 647,000,
+  `DEPLOYMENT_SLOC_BUDGET` 63,400 and `DEPLOYMENT_STRIPPED_BYTES_BUDGET`
+  6,140,000. No code was moved out of a measured boundary or excluded to game
+  counters, no Lua file was split, and no new dependency was added. See
+  `docs/decisions.md` D207, `docs/evidence.md` D207 and `docs/contracts.md`
+  §108.

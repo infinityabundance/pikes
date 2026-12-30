@@ -12960,3 +12960,51 @@ accelerated paths.
   989,096/1,048,576 B; Hyprland adapter 2,525,184/2,575,000 B and
   633,952/647,000 B; deps 64/70/125; diagnose schema unchanged
   (`field_count=76`, `prod_diagnose_bytes=1815`).
+
+## 108. Nonblocking pending reload transaction in the Hyprland IPC adapter (D207)
+
+- **Scope and blocking cause.** `pikes-compat-hypr` previously executed the
+  `reload` request by synchronously opening the authority `ctl.sock` and
+  reading `omarchy-reload` with a 5 s timeout inside `accept_requests`. A slow
+  or hostile reload therefore blocked every Quickshell request-socket query,
+  dispatch, event-socket client acceptance and state-event poll for the
+  reload's duration.
+- **Bounded pending transaction.** The adapter owns at most one
+  `PendingReload` (requesting client stream, nonblocking authority ctl stream,
+  bounded response buffer ≤ 64 KiB, absolute 5 s deadline). A reload request
+  sends `omarchy-reload\n`, shuts down its write side, keeps the client
+  connection open until the response, and returns immediately to the main
+  loop, which continues accepting/serving request sockets, event clients,
+  ordered event broadcasts, dispatch, live queries and snapshot polling while
+  polling the pending socket and the client's full-close state (`poll`
+  `HUP|ERR|NVAL`; the shim's normal write half-close is not a disconnect).
+- **Preserved request semantics.** Success resolves `ok`; authority errors
+  keep the D206 bounded mapping (`safe_authority_error`, including
+  `committed_activation_failed` and its log event), connect/read/oversize/
+  non-UTF8/timeout resolve bounded `authority unavailable` with
+  `authority_error`, and authority timeout resolves the authority's
+  `err reload reload_timeout`. A duplicate `reload` while pending returns
+  bounded `err reload busy` (shim `reload rejected: busy`) without contacting
+  the authority. A client disconnect clears the pending slot and closes its
+  authority stream; the late outcome is ignored without touching current
+  bindings/config/status. Events remain ordered and unchanged; no protocol
+  version, message format or diagnose schema field changes
+  (`field_count=76`).
+- **Preserved authority ownership and evidence.** Authority D206 single-flight
+  reload transaction, deadline, staging/commit/activation, `config_error` and
+  `adapter_reloads_*` counters are unchanged. Tests:
+  `tests/hypr_ipc_adapter.rs::hyprctl_reload_pending_serves_queries_events_and_rejects_duplicates`
+  (concurrent real `hyprctl` status/workspaces/clients/monitors, busy, dispatch
+  and ordered events during pending, settlement/reuse; query_max_ms=5,
+  event_ms=6, total_pending_ms=17 in `test-1798596260`) and
+  `hyprctl_reload_pending_disconnect_timeout_and_late_response` (disconnect
+  cleanup, late outcome ignored, 4006 ms authority timeout bounded, query 3 ms,
+  reusable slot). Real Pikes + Lua 5.5.1 + Hyprland adapter
+  `lua-adapter-court-1798595762` PASS 4/0 measures hostile-reload pending
+  queries ≤ 3 ms, dispatch 3 ms, ordered events 5 ms, restore 3 ms while the
+  reload is still pending. Full 16 GiB lab `test-1798596260` PASS 675/0/53;
+  `budget-1798596317` PASS (adapter Rust 9,299/9,300; Hyprland adapter
+  2,543,608/2,575,000 B unstripped and 636,744/647,000 B stripped; deployment
+  62,929/63,400 SLOC and 6,059,392/6,140,000 B stripped); `footprint-1798596331`
+  `budget_verdict=yes`; deps 64/70/125. See `docs/decisions.md` D207 and
+  `docs/evidence.md` D207.

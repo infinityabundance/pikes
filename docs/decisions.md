@@ -16083,3 +16083,65 @@ integration or model is implemented.
   transaction or an explicit partial status is hidden from `configerrors`;
   protocol v4 remains accepted; or any evidence is cited without a fresh
   16 GiB lab artifact.
+
+## D207 — Nonblocking pending reload transaction in the Hyprland IPC adapter
+
+- **P1 finding.** The external Hyprland IPC adapter (`pikes-compat-hypr`)
+  handled `reload` by synchronously calling the authority `ctl.sock`
+  `omarchy-reload` request with a 5 s read timeout inside the request accept
+  loop. Authority ownership/isolation was correct, but the same adapter
+  process serves Quickshell request (`.socket.sock`) and event
+  (`.socket2.sock`) sockets, so a slow or hostile reload (e.g. the pinned
+  hostile Lua evaluation bounded at 3 s under the 4 s authority deadline)
+  delayed all queries, dispatch and state events for the entire reload.
+- **Fix.** Make reload an explicit, bounded adapter-owned pending transaction
+  (one in flight per adapter) instead of a blocking read. The adapter starts
+  `omarchy-reload` on a nonblocking authority `ctl.sock`, keeps the requesting
+  client connection open, and returns to its existing single-threaded main
+  loop. Each iteration continues accepting/serving request sockets, event
+  clients, ordered event broadcasts, dispatch, live queries and snapshot
+  polling while nonblocking output/peer-hangup is checked for the pending
+  transaction. Completion uses the existing D206 authority response/transaction
+  semantics unchanged; a duplicate `reload` while pending returns bounded
+  `err reload busy` without contacting the authority; a disconnected client
+  (full socket close, distinguished from the shim's normal write half-close by
+  `poll` HUP/ERR/NVAL) clears the pending slot and its authority stream so a
+  late outcome is ignored; the adapter's absolute 5 s deadline and bounded
+  <=64 KiB response buffer clean up unresponsive/oversized/non-UTF8 authority
+  responses as bounded `authority unavailable`. No new concurrency framework,
+  thread, process, crate/dependency, protocol version, message format or
+  diagnose field was added (the binary uses the already-pinned normal
+  `rustix` crate only for the existing `poll` syscall; ldd is unchanged and
+  there is no Lua linkage). D206 `committed_activation_failed` mapping and
+  authority status counters are preserved.
+- **Tests and evidence.** Default-suite `tests/hypr_ipc_adapter.rs` adds
+  `hyprctl_reload_pending_serves_queries_events_and_rejects_duplicates`
+  (concurrent real `hyprctl` status/workspaces/clients/monitors queries,
+  duplicate raw/shim busy, dispatch + ordered workspace events while pending,
+  successful settlement and resumed events, next reload reuse) and
+  `hyprctl_reload_pending_disconnect_timeout_and_late_response` (client
+  disconnect cleanup + ignored late outcome, authority 4000 ms timeout bounded
+  error and fence cleanup, prompt query during wait, reusable slot). Real
+  Pikes + Lua 5.5.1 + Hyprland adapter court
+  `external_real_lua_hyprctl_reload_transaction_configerrors_and_isolation`
+  now measures real shim queries and ordered events during the hostile
+  `while true do end` reload while still pending. Fresh 16 GiB lab:
+  `doctor-1798594879` PASS (`memory.max=17179869184`); `test-1798596260`
+  PASS **675 passed / 0 failed / 53 ignored**, `hypr_ipc_adapter` 14/14;
+  `d207-hypr-pending-summary.txt` query_max_ms=5, event_ms=6, busy_raw_ms=0,
+  busy_shim_ms=5, total_pending_ms=17; `d207-hypr-abort-summary.txt`
+  timeout_ms=4006, timeout_query_ms=3, client_disconnect=cleaned,
+  late_outcome=ignored; `lua-adapter-court-1798595762` PASS 4/0 with D203
+  summary `d207_hostile_query_max_ms=3 d207_dispatch_ms=3 d207_event_ms=5
+  d207_restore_ms=3 pending_after=yes`; usability/working-day/omarchy/lock/
+  wm/capture courts and budget/footprint PASS. Budget unchanged:
+  `ADAPTER_RUST_SLOC_BUDGET` 9,299/9,300, Hyprland adapter 2,543,608/2,575,000 B
+  and 636,744/647,000 B, deployment 62,929/63,400 SLOC and 6,059,392/6,140,000 B
+  stripped; authority SLOC/binary, Lua adapter, focused and dependency
+  ceilings unchanged (`field_count=76`).
+- **Reverse if:** a pending reload delays any request query/event/dispatch or
+  blocks event-client acceptance; a duplicate reload is accepted while one is
+  in flight; client disconnect or authority timeout leaves a stuck pending slot
+  or delivers a stale response to a later reload; ordered event output changes;
+  D206 `committed_activation_failed` mapping/status counters change; or any
+  evidence is cited without a fresh 16 GiB lab artifact.

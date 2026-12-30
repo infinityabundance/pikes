@@ -1,12 +1,17 @@
 //! External Hyprland IPC compatibility adapter (`pikes-compat-hypr`).
 //!
-//! Thin std-only process around `src/compat_adapter/hypr_ipc.rs`. It binds
+//! Thin external process around `src/compat_adapter/hypr_ipc.rs` (std plus
+//! the existing `rustix::event::poll` syscall wrapper for peer-hangup checks; no
+//! Lua linkage). It binds
 //! `$XDG_RUNTIME_DIR/hypr/<signature>/.socket.sock` (request) and
 //! `.socket2.sock` (persistent events), polls the authority's bounded
 //! `omarchy-state` control response, answers the closed `j/*` queries
 //! (`status`, `monitors`, `workspaces`, `clients`, `activewindow`,
 //! `activeworkspace`, `cursorpos`) plus plain `cursorpos`, and maps the closed
-//! dispatch subset onto typed authority control commands. It never
+//! dispatch subset onto typed authority control commands. `reload` is one
+//! bounded pending transaction per adapter: the main loop keeps serving
+//! request/event sockets and polling while the authority reload settles, and
+//! answers a concurrent reload as busy. It never
 //! links the authority or Lua adapter, never evaluates Lua or shell, never
 //! spawns processes, and never logs raw titles, app ids or dispatch
 //! expressions. Socket directory paths follow Quickshell 0.3.2:
@@ -32,6 +37,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use hypr::{classify_request, Request, Snapshot};
+use rustix::event::{poll, PollFd, PollFlags, Timespec};
 
 const DEFAULT_INTERVAL_MS: u64 = 100;
 const MIN_INTERVAL_MS: u64 = 20;
@@ -383,8 +389,9 @@ fn handle_request(
     opts: &Options,
     logger: &mut Logger,
     immediate_poll: &mut bool,
-) -> String {
-    match request {
+) -> Option<String> {
+    Some(match request {
+        Request::Reload => return None,
         Request::Status => hypr::status_json(),
         Request::Monitors => match fetch_snapshot(&opts.runtime_dir) {
             Ok(live) => hypr::monitors_json(&live),
@@ -424,13 +431,13 @@ fn handle_request(
         Request::Dispatch(expression) => {
             if snapshot.locked {
                 logger.log("event dispatch_locked");
-                return "err locked".to_string();
+                return Some("err locked".to_string());
             }
             let action = match hypr::parse_dispatch(&expression, snapshot) {
                 Ok(action) => action,
                 Err(code) => {
                     logger.log("event dispatch_invalid");
-                    return code.to_string();
+                    return Some(code.to_string());
                 }
             };
             match action.authority_line() {
@@ -454,28 +461,6 @@ fn handle_request(
                         "authority unavailable".to_string()
                     }
                 },
-            }
-        }
-        Request::Reload => {
-            match ctl::ctl_request_bounded(&opts.runtime_dir, "omarchy-reload", RELOAD_CTL_TIMEOUT)
-            {
-                Ok(response) if response.starts_with("ok") => {
-                    *immediate_poll = true;
-                    logger.log("event reload_ok");
-                    "ok".to_string()
-                }
-                Ok(response) => {
-                    if response.starts_with("err reload committed_activation_failed") {
-                        logger.log("event reload_committed_activation_failed");
-                    } else {
-                        logger.log("event reload_rejected");
-                    }
-                    safe_authority_error(&response)
-                }
-                Err(_) => {
-                    logger.log("event authority_error");
-                    "authority unavailable".to_string()
-                }
             }
         }
         Request::ConfigErrors => {
@@ -505,7 +490,7 @@ fn handle_request(
             logger.log("event request_invalid");
             hypr::ERR_INVALID.to_string()
         }
-    }
+    })
 }
 
 fn write_response(stream: &mut UnixStream, response: &str) -> bool {
@@ -518,19 +503,134 @@ fn write_response(stream: &mut UnixStream, response: &str) -> bool {
     true
 }
 
+struct PendingReload {
+    client: UnixStream,
+    authority: UnixStream,
+    response: Vec<u8>,
+    deadline: Instant,
+}
+
+fn start_reload(dir: &Path, mut client: UnixStream, log: &mut Logger) -> Option<PendingReload> {
+    let connect = || -> Option<UnixStream> {
+        let mut stream = UnixStream::connect(dir.join("ctl.sock")).ok()?;
+        stream.set_write_timeout(Some(CTL_TIMEOUT)).ok()?;
+        stream.write_all(b"omarchy-reload\n").ok()?;
+        stream.shutdown(Shutdown::Write).ok()?;
+        stream.set_nonblocking(true).ok()?;
+        Some(stream)
+    };
+    let Some(authority) = connect() else {
+        log.log("event authority_error");
+        let _ = write_response(&mut client, "authority unavailable");
+        return None;
+    };
+    Some(PendingReload {
+        client,
+        authority,
+        response: Vec::new(),
+        deadline: Instant::now() + RELOAD_CTL_TIMEOUT,
+    })
+}
+
+fn pending_client_gone(client: &UnixStream) -> bool {
+    let mut fds = [PollFd::new(client, PollFlags::empty())];
+    let flags = PollFlags::HUP | PollFlags::ERR | PollFlags::NVAL;
+    match poll(&mut fds, Some(&Timespec::default())) {
+        Ok(n) => n > 0 && fds[0].revents().intersects(flags),
+        Err(_) => true,
+    }
+}
+
+fn finish_reload(response: &str, logger: &mut Logger, immediate_poll: &mut bool) -> String {
+    if !response.starts_with("ok") {
+        let failed = response.starts_with("err reload committed_activation_failed");
+        let events = [
+            "event reload_rejected",
+            "event reload_committed_activation_failed",
+        ];
+        logger.log(events[usize::from(failed)]);
+        return safe_authority_error(response);
+    }
+    *immediate_poll = true;
+    logger.log("event reload_ok");
+    "ok".to_string()
+}
+
+fn service_pending_reload(
+    pending: &mut Option<PendingReload>,
+    logger: &mut Logger,
+    immediate_poll: &mut bool,
+) {
+    let Some(state) = pending.as_mut() else {
+        return;
+    };
+    if pending_client_gone(&state.client) {
+        logger.log("event reload_client_disconnected");
+        *pending = None;
+        return;
+    }
+    let result = if Instant::now() >= state.deadline {
+        Some(true)
+    } else {
+        let mut chunk = [0u8; 1024];
+        loop {
+            match state.authority.read(&mut chunk) {
+                Ok(0) => break Some(false),
+                Ok(n) => {
+                    state.response.extend_from_slice(&chunk[..n]);
+                    if state.response.len() > ctl::MAX_RESPONSE_BYTES {
+                        break Some(true);
+                    }
+                }
+                Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+                Err(err) if err.kind() == ErrorKind::WouldBlock => break None,
+                Err(_) => break Some(true),
+            }
+        }
+    };
+    let Some(failed) = result else {
+        return;
+    };
+    let Some(mut state) = pending.take() else {
+        return;
+    };
+    let text = (!failed)
+        .then(|| std::str::from_utf8(&state.response).ok())
+        .flatten();
+    let response = match text {
+        Some(text) => finish_reload(text, logger, immediate_poll),
+        None => {
+            logger.log("event authority_error");
+            "authority unavailable".to_string()
+        }
+    };
+    let _ = write_response(&mut state.client, &response);
+}
+
 fn accept_requests(
     listener: &UnixListener,
     snapshot: &Snapshot,
     opts: &Options,
     logger: &mut Logger,
     immediate_poll: &mut bool,
+    pending: &mut Option<PendingReload>,
 ) {
     for _ in 0..MAX_ACCEPTS_PER_ITERATION {
         match listener.accept() {
             Ok((mut stream, _)) => match read_request(&mut stream) {
                 Incoming::Data(bytes) => {
                     let request = classify_request(&bytes);
-                    let response = handle_request(request, snapshot, opts, logger, immediate_poll);
+                    let Some(response) =
+                        handle_request(request, snapshot, opts, logger, immediate_poll)
+                    else {
+                        if pending.is_some() {
+                            logger.log("event reload_busy");
+                            let _ = write_response(&mut stream, "err reload busy");
+                        } else {
+                            *pending = start_reload(&opts.runtime_dir, stream, logger);
+                        }
+                        continue;
+                    };
                     let _ = write_response(&mut stream, &response);
                     if *immediate_poll {
                         break;
@@ -1166,6 +1266,7 @@ fn run_main() -> i32 {
     let mut clients: Vec<EventClient> = Vec::new();
     let mut authority_down = false;
     let mut immediate_poll = false;
+    let mut pending: Option<PendingReload> = None;
     let interval = Duration::from_millis(opts.interval_ms);
     let mut next_poll = Instant::now() + interval;
     logger.log("event ready");
@@ -1176,7 +1277,9 @@ fn run_main() -> i32 {
             &opts,
             &mut logger,
             &mut immediate_poll,
+            &mut pending,
         );
+        service_pending_reload(&mut pending, &mut logger, &mut immediate_poll);
         if !immediate_poll {
             accept_event_clients(&event_listener, &mut clients, &mut logger);
         }

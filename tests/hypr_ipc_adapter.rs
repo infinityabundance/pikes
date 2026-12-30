@@ -154,6 +154,26 @@ fn create_shim_workdir(xdg: &Path) -> PathBuf {
     dir
 }
 
+fn write_test_artifact(name: &str, text: &str) {
+    if let Some(dir) = std::env::var_os("PIKES_ARTIFACT_DIR") {
+        let _ = fs::write(Path::new(&dir).join(name), text);
+    }
+}
+
+fn spawn_shim(
+    args: Vec<&'static str>,
+    link: &Path,
+    work: &Path,
+    xdg: &Path,
+    signature: &str,
+) -> thread::JoinHandle<(bool, String, String)> {
+    let link = link.to_path_buf();
+    let work = work.to_path_buf();
+    let xdg = xdg.to_path_buf();
+    let signature = signature.to_string();
+    thread::spawn(move || run_shim(&link, &work, &args, Some(&xdg), Some(&signature)))
+}
+
 struct ScriptActionAdapter {
     stream: UnixStream,
     reader: BufReader<UnixStream>,
@@ -3440,6 +3460,276 @@ fn hyprctl_reload_and_configerrors_forward_typed_transaction() {
     );
     assert_eq!(sess.status()["adapter_connected"], "0");
     assert_eq!(sess.status()["bindings_generation"], "3");
+    sess.quit();
+}
+
+#[test]
+fn hyprctl_reload_pending_serves_queries_events_and_rejects_duplicates() {
+    let mut sess = SessionProc::launch_wm(1000, 3000, None);
+    sess.wait_epoch_running(1, T);
+    let xdg = create_private_xdg(&sess);
+    let signature = format!("hypr-d207-pending-{}", std::process::id());
+    let adapter = AdapterProc::spawn(&sess, &xdg, &signature);
+    let link = create_hyprctl_symlink(&xdg);
+    let work = create_shim_workdir(&xdg);
+    let mut script = ScriptActionAdapter::connect(&sess);
+    let initial = script.install_action(1, "c1-u");
+    assert!(
+        initial.starts_with("ok install token=1 gen=1"),
+        "initial install: {initial:?}"
+    );
+    let mut events = EventReader::connect(&adapter.event_socket);
+
+    let reload = spawn_shim(vec!["reload"], &link, &work, &xdg, &signature);
+    assert_eq!(script.recv(), "reload 1\n");
+    let pending_started = Instant::now();
+
+    // Real hyprctl queries (including live-authority monitors) complete while
+    // the reload transaction is pending, concurrently and without head-of-line
+    // blocking; record actual per-query latency.
+    let queries = [
+        ("status", vec!["-j", "status"]),
+        ("workspaces", vec!["-j", "workspaces"]),
+        ("clients", vec!["-j", "clients"]),
+        ("monitors", vec!["-j", "monitors"]),
+    ];
+    let mut handles = Vec::new();
+    for (name, args) in queries {
+        let link = link.clone();
+        let work = work.clone();
+        let xdg = xdg.clone();
+        let signature = signature.clone();
+        handles.push((
+            name,
+            thread::spawn(move || {
+                let started = Instant::now();
+                let out = run_shim(&link, &work, &args, Some(&xdg), Some(&signature));
+                (out, started.elapsed())
+            }),
+        ));
+    }
+    let mut query_max = Duration::ZERO;
+    for (name, handle) in handles {
+        let ((ok, out, err), elapsed) = handle.join().expect("query thread");
+        query_max = query_max.max(elapsed);
+        assert!(ok && err.is_empty(), "{name}: out={out:?} err={err:?}");
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "{name} delayed while reload pending: {elapsed:?}"
+        );
+        match name {
+            "status" => assert_eq!(out.trim_end(), STATUS_JSON),
+            "workspaces" => assert!(out.contains("\"name\":\"1\""), "{out}"),
+            "clients" => assert_eq!(out.trim_end(), "[]"),
+            "monitors" => assert!(out.contains("\"name\":\"HEADLESS-1\""), "{out}"),
+            _ => unreachable!(),
+        }
+    }
+
+    // Duplicate reloads while pending fail bounded and do not contact authority.
+    let started = Instant::now();
+    assert_eq!(adapter.request("reload", false), "err reload busy");
+    let busy_raw = started.elapsed();
+    assert!(busy_raw < Duration::from_millis(500));
+    let started = Instant::now();
+    let (ok, out, err) = run_shim(&link, &work, &["reload"], Some(&xdg), Some(&signature));
+    assert!(
+        !ok && out.is_empty() && err == "pikes-compat-hypr: reload rejected: busy\n",
+        "duplicate reload: ok={ok} out={out:?} err={err:?}"
+    );
+    let busy_shim = started.elapsed();
+    assert!(busy_shim < Duration::from_millis(500));
+
+    // Dispatch and ordered event broadcast remain responsive during the reload.
+    let started = Instant::now();
+    assert_eq!(
+        adapter.dispatch("o.workspaces.focus(2, \"HEADLESS-1\")"),
+        "ok"
+    );
+    events.wait_exact("createworkspacev2>>2,2");
+    events.wait_exact("focusedmon>>HEADLESS-1,2");
+    events.wait_exact("workspacev2>>2,2");
+    let event_elapsed = started.elapsed();
+    assert!(
+        event_elapsed < Duration::from_millis(500),
+        "events delayed while reload pending: {event_elapsed:?}"
+    );
+    assert!(
+        pending_started.elapsed() < Duration::from_secs(3),
+        "queries/events must finish well before the reload deadline: {:?}",
+        pending_started.elapsed()
+    );
+    println!(
+        "d207_pending_reload latency query_max_ms<500 event_dispatch_ms={} total_ms={}",
+        event_elapsed.as_millis(),
+        pending_started.elapsed().as_millis()
+    );
+    let pending_total = pending_started.elapsed();
+    let summarize = |busy_raw: Duration, busy_shim: Duration| {
+        write_test_artifact(
+            "d207-hypr-pending-summary.txt",
+            &format!(
+                "court=hypr-ipc-adapter-d207\nresult=PASS\nbackend=software-headless\nquery_max_ms={} event_ms={} busy_raw_ms={} busy_shim_ms={} total_pending_ms={}\n",
+                query_max.as_millis(),
+                event_elapsed.as_millis(),
+                busy_raw.as_millis(),
+                busy_shim.as_millis(),
+                pending_total.as_millis()
+            ),
+        );
+    };
+    summarize(busy_raw, busy_shim);
+
+    // Complete the original reload and verify settlement + resumed events.
+    script.send_line("install 2 1 reload 1\nrec 64 105 native focus_left\nend 2");
+    assert_eq!(
+        script.recv(),
+        "ok stage token=2 records=1 native=1 aliases=0 defaults=0\n"
+    );
+    script.send_line("activate 2");
+    let ack = script.recv();
+    assert!(ack.starts_with("ok install token=2 gen=2"), "{ack:?}");
+    script.send_line("active 2 1");
+    let (ok, out, err) = reload.join().expect("reload join");
+    assert!(
+        ok && out == "ok\n" && err.is_empty(),
+        "pending reload: out={out:?} err={err:?}"
+    );
+    assert_eq!(
+        adapter.dispatch("hl.dsp.focus({ workspace = \"1\" })"),
+        "ok"
+    );
+    events.wait_exact("focusedmon>>HEADLESS-1,1");
+    events.wait_exact("workspacev2>>1,1");
+    events.wait_exact("destroyworkspacev2>>2,2");
+
+    // Pending state is cleared: the next reload starts and settles normally.
+    let reload = spawn_shim(vec!["reload"], &link, &work, &xdg, &signature);
+    assert_eq!(script.recv(), "reload 2\n");
+    script.send_line("reload_error 2 lua_error");
+    let (ok, out, err) = reload.join().expect("second reload join");
+    assert!(
+        !ok && out.is_empty() && err == "pikes-compat-hypr: reload rejected: lua_error\n",
+        "second reload: ok={ok} out={out:?} err={err:?}"
+    );
+    sess.quit();
+}
+
+#[test]
+fn hyprctl_reload_pending_disconnect_timeout_and_late_response() {
+    let mut sess = SessionProc::launch_wm(1000, 3000, None);
+    sess.wait_epoch_running(1, T);
+    let xdg = create_private_xdg(&sess);
+    let signature = format!("hypr-d207-abort-{}", std::process::id());
+    let adapter = AdapterProc::spawn(&sess, &xdg, &signature);
+    let link = create_hyprctl_symlink(&xdg);
+    let work = create_shim_workdir(&xdg);
+    let mut script = ScriptActionAdapter::connect(&sess);
+    let initial = script.install_action(1, "c1-u");
+    assert!(
+        initial.starts_with("ok install token=1 gen=1"),
+        "{initial:?}"
+    );
+
+    // A disconnected reload client cleans the pending transaction; the late
+    // authority/adapter outcome is ignored without disturbing current state.
+    let mut client = UnixStream::connect(&adapter.request_socket).expect("connect reload client");
+    client.write_all(b"reload").expect("write reload");
+    assert_eq!(script.recv(), "reload 1\n");
+    drop(client);
+    wait_until(
+        || {
+            fs::read_to_string(&adapter.log_path)
+                .unwrap_or_default()
+                .contains("event reload_client_disconnected")
+        },
+        T,
+        "client disconnect cleanup",
+    )
+    .expect("client disconnect cleanup");
+    script.send_line("reload_error 1 lua_error");
+    let deadline = Instant::now() + T;
+    loop {
+        if sess
+            .status()
+            .get("adapter_config_error")
+            .map(String::as_str)
+            == Some("lua_error")
+        {
+            break;
+        }
+        assert!(Instant::now() < deadline, "late outcome did not settle");
+        thread::sleep(Duration::from_millis(5));
+    }
+    thread::sleep(Duration::from_millis(40));
+    let log = fs::read_to_string(&adapter.log_path).unwrap_or_default();
+    assert!(
+        !log.contains("event reload_rejected") && !log.contains("event reload_ok"),
+        "late outcome must be ignored: {log}"
+    );
+    assert_eq!(sess.status()["bindings_generation"], "1");
+
+    // Authority deadline abort yields a bounded error and frees the pending
+    // slot; a query during the wait stays prompt.
+    let reload_started = Instant::now();
+    let reload = spawn_shim(vec!["reload"], &link, &work, &xdg, &signature);
+    assert_eq!(script.recv(), "reload 2\n");
+    let query_started = Instant::now();
+    assert_eq!(adapter.request("j/status", true), STATUS_JSON);
+    let query_ms = query_started.elapsed().as_millis();
+    assert!(
+        query_started.elapsed() < Duration::from_millis(500),
+        "query delayed during timeout wait: {:?}",
+        query_started.elapsed()
+    );
+    let (ok, out, err) = reload.join().expect("timeout reload join");
+    let elapsed = reload_started.elapsed();
+    assert!(
+        !ok && out.is_empty()
+            && err == "pikes-compat-hypr: reload rejected: reload_timeout\n"
+            && elapsed >= Duration::from_secs(3)
+            && elapsed < Duration::from_secs(6),
+        "timeout reload: ok={ok} out={out:?} err={err:?} elapsed={elapsed:?}"
+    );
+    let status = sess.status();
+    assert_eq!(status["adapter_config_error"], "reload_timeout");
+    assert_eq!(status["adapter_reload_cancelled"], "1");
+    // The late fake-adapter outcome for the timed-out token clears the
+    // authority fence; the already-cleared hypr pending slot ignores it.
+    script.send_line("reload_error 2 reload_timeout");
+    let deadline = Instant::now() + T;
+    while sess
+        .status()
+        .get("adapter_reload_cancelled")
+        .map(String::as_str)
+        != Some("0")
+    {
+        assert!(
+            Instant::now() < deadline,
+            "authority reload fence did not clear"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(sess.status()["adapter_config_error"], "reload_timeout");
+
+    // The pending slot is reusable after timeout.
+    let reload = spawn_shim(vec!["reload"], &link, &work, &xdg, &signature);
+    assert_eq!(script.recv(), "reload 3\n");
+    script.send_line("reload_error 3 lua_error");
+    let (ok, out, err) = reload.join().expect("post-timeout reload join");
+    assert!(
+        !ok && out.is_empty() && err == "pikes-compat-hypr: reload rejected: lua_error\n",
+        "post-timeout reload: ok={ok} out={out:?} err={err:?}"
+    );
+    assert_eq!(sess.status()["adapter_config_error"], "lua_error");
+    write_test_artifact(
+        "d207-hypr-abort-summary.txt",
+        &format!(
+            "court=hypr-ipc-adapter-d207-abort\nresult=PASS\nclient_disconnect=cleaned late_outcome=ignored timeout_ms={} timeout_query_ms={} late_fence_cleared=yes\n",
+            elapsed.as_millis(),
+            query_ms
+        ),
+    );
     sess.quit();
 }
 

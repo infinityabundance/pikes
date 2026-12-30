@@ -1,4 +1,4 @@
-# Pikes × Omarchy remaining programme (post-D206)
+# Pikes × Omarchy remaining programme (post-D207)
 
 This is the concise, honest remaining-work tracker for the pinned Omarchy
 Quattro programme. It does **not** replace the source-derived consumer matrix:
@@ -8,13 +8,13 @@ with contracts in [`docs/contracts.md`](docs/contracts.md) and the
 Laboratory/Target profiles and gates in
 [`docs/compatibility-profile.md`](docs/compatibility-profile.md).
 
-**Status today (D206):** bounded software-headless laboratory implementation
+**Status today (D207):** bounded software-headless laboratory implementation
 only; drop-in compatibility is a target and all Target gates remain
 **OPEN / NOT MET**. The working-day court
 (`./lab/run working-day-court`, `tests/working_day_court.rs`) records
 **28 PASS / 12 SKIP / 6 BLOCKED / 0 FAIL** across 46 scenarios, all PASS lines
 labeled `claim=pikes_only` software-headless 320x240. Evidence:
-[`docs/evidence.md` D206](docs/evidence.md), contracts §107, decisions D206.
+[`docs/evidence.md` D207](docs/evidence.md), contracts §108, decisions D207.
 No claim of differential Hyprland parity, stock Omarchy certification, physical
 GPU/DRM/seat/login, or browser/portal/service compatibility.
 
@@ -57,12 +57,23 @@ GPU/DRM/seat/login, or browser/portal/service compatibility.
   unlocked/installed/connected with bounded refusals. Evidence: exact GTK3
   `script-gtk-text`, real foot `script-foot-text`, direct real Hyprland IPC
   `ipc-foot-text`, locked refusal with no callback/queued dispatch/app-log/
+  direct real Hyprland IPC `ipc-foot-text`, locked refusal with no callback/queued dispatch/app-log/
   lock-key leak, worker-SIGKILL action/connection preservation,
   `key_state_ops=6`, no stuck modifiers in
   `working-day-court-1798571887`/`-1798571907` (`universal_paste_script`
   PASS, 21/3/6/0 across 30), contracts §96. Plain/`--shift-insert` still
   require absent `wtype` (BLOCKED/SKIP); no arbitrary symbol/action,
   clipboard image/sweep/persist or diagnose schema change is added.
+- [x] **Nonblocking Hyprland IPC reload pending transaction (D207; P1).**
+  The adapter serves `reload` as one bounded pending transaction in its main
+  loop instead of blocking Quickshell request/event sockets on the authority
+  ctl read: concurrent real `hyprctl` queries/dispatch/ordered events stay
+  prompt (3–5 ms during hostile real-Lua reload; 5–6 ms in default adapter
+  suite), duplicate reload returns bounded `err reload busy`, disconnect
+  clears pending/ignores late outcome, authority timeout stays bounded, and
+  D206 commit/activation semantics and `field_count=76` are preserved. Fresh
+  evidence: `lua-adapter-court-1798595762` 4/0, `test-1798596260` 675/0/53,
+  contracts §108.
 - [ ] **Stock Hyprland IPC/Lua closure for real scripts (OPEN; I02–I05,
   Q15).** Only the closed D191 query subset, D194 window-script dispatch
   closure, D195 closed `o.universal_paste` dispatch, D196 bounded
@@ -116,8 +127,11 @@ GPU/DRM/seat/login, or browser/portal/service compatibility.
   explicit at protocol v5 (`hello 5`, `ok stage`/`activate`/authority commit/
   `active`) with pre-commit rollback, explicit `committed_activation_failed`
   post-commit status (never plain rejection), deterministic boundary faults and
-  real Lua lab-hook fault evidence; destructive reload-guard/restart/theme
-  script side effects and the Python typing helper remain SKIPped/blocked.
+  real Lua lab-hook fault evidence; D207 makes the adapter reload handler
+  nonblocking with one bounded pending transaction (queries/events/dispatch
+  continue during slow/hostile reload, duplicate busy, disconnect/timeout
+  cleanup); destructive reload-guard/restart/theme script side effects and the
+  Python typing helper remain SKIPped/blocked.
 - [x] **Stock minimize-to-dock and dock restore (D197; I02/I03/I09).**
   Real unmodified pinned `omarchy-hyprland-window-minimize` and
   `omarchy-dock visibility off`/`restore_minimized` now execute end-to-end:
@@ -315,17 +329,18 @@ authority `WmCommand` reducer and stay inside budgets.
   paired runs on an authorized combined image, whole compositor group
   PSS/RSS/USS incl adapter/worker/supervisor, shell/services separately; no
   equivalence between renderer-kill and physical GPU reset.
-- [ ] **Budget hygiene:** D206 measured authority 47,164/47,600,
-  session/mod.rs raw 6,827/6,920, adapter Rust 9,206/9,300, Lua shim
+- [ ] **Budget hygiene:** D207 measured authority 47,164/47,600,
+  session/mod.rs raw 6,827/6,920, adapter Rust 9,299/9,300, Lua shim
   1,797/1,835 lines in the single shim, renderer 2,032/2,075, nested
-  1,268/1,300, client presentation 3,166/3,300, deployment 62,836/63,400;
+  1,268/1,300, client presentation 3,166/3,300, deployment 62,929/63,400;
   authority unstripped 37,688,952/38,100,000 B, stripped 4,433,552/
-  4,470,000 B; deployment stripped 6,056,600/6,140,000 B; Lua adapter
+  4,470,000 B; deployment stripped 6,059,392/6,140,000 B; Lua adapter
   unstripped 4,672,384/4,750,000 B, stripped 989,096/1,048,576 B; Hyprland
-  adapter unstripped 2,525,184/2,575,000 B and stripped 633,952/647,000 B;
-  deps 64/70/125; ready RSS 5,112/6,144 KiB. D206 deliberate measured SLOC
-  revisions: authority 47,050 -> 47,600 and adapter Rust 9,190 -> 9,300
-  (binary/deployment ceilings unchanged; no code moved/excluded).
+  adapter unstripped 2,543,608/2,575,000 B and stripped 636,744/647,000 B;
+  deps 64/70/125; ready RSS 4,900/6,144 KiB. D207 required no ceiling
+  revision (D206 historical revisions authority 47,050 -> 47,600 and adapter
+  Rust 9,190 -> 9,300 remain; binary/deployment ceilings unchanged; no code
+  moved/excluded).
   Consolidate before further
   growth and never exclude test code, split the Lua shim to evade its line
   metric, minify, or move code to game counters. Lab memory ceiling is `16g`
@@ -349,6 +364,25 @@ authority `WmCommand` reducer and stay inside budgets.
   `claim=differential_reference` lines, and a 30-second demo after
   representative workflows pass. Current D192 artifact runs at least twice
   deterministically in the bounded lab and records peak memory/oom_kill.
+
+## Verification snapshot (D207, bounded lab)
+
+- `doctor-1798594879` PASS: `memory.max=17179869184`, swap 0, 2 CPUs, 256
+  PIDs, oom_kill=0.
+- D207 nonblocking pending reload: `lua-adapter-court-1798595762` PASS 4/0
+  (real hostile Lua reload while pending: query max 3 ms, dispatch 3 ms,
+  ordered event 5 ms, restore 3 ms, `pending_after=yes`); default
+  `hypr_ipc_adapter` 14/14 (`test-1798596260` 675/0/53, peak 402,632,704 B,
+  oom 0; pending summary query_max_ms=5 event_ms=6 total_pending_ms=17; abort
+  summary timeout_ms=4006 timeout_query_ms=3 disconnect/late cleanup);
+  `usability-court-1798595803`/`-1798595816` PASS;
+  `working-day-court-1798595829`/`-1798595911` PASS **28/12/6/0 across 46**
+  (known D199 pinned-window exact-pixel flake `-1798595865`);
+  `omarchy-court-1798595950` 9/0; `lock-court-1798596033` 4/0;
+  `wm-court-1798596035` 2/0; `capture-court-1798596035` 1/0;
+  `fmt-fix-1798596245`/`fmt-1798596249`/`clippy-1798596252` PASS;
+  `budget-1798595780` PASS and `footprint-1798596106` `budget_verdict=yes`
+  (all oom_kill=0, `field_count=76`, deps 64/70/125).
 
 ## Verification snapshot (D206, bounded lab)
 

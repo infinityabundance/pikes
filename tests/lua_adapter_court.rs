@@ -14,7 +14,7 @@ mod common;
 
 use std::collections::BTreeMap;
 use std::fs::{self, DirBuilder, File};
-use std::io::{Read, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::os::unix::fs::{symlink, DirBuilderExt, PermissionsExt};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
@@ -3164,6 +3164,62 @@ impl Drop for HyprProc {
     }
 }
 
+struct HyprEvents {
+    stream: UnixStream,
+    buf: String,
+    lines: Vec<String>,
+}
+
+impl HyprEvents {
+    fn connect(path: &Path) -> Self {
+        let stream = UnixStream::connect(path).expect("connect hypr event socket");
+        stream
+            .set_nonblocking(true)
+            .expect("nonblocking hypr event socket");
+        Self {
+            stream,
+            buf: String::new(),
+            lines: Vec::new(),
+        }
+    }
+
+    fn pump(&mut self) {
+        let mut chunk = [0u8; 4096];
+        loop {
+            match self.stream.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    self.buf.push_str(&String::from_utf8_lossy(&chunk[..n]));
+                    while let Some(pos) = self.buf.find('\n') {
+                        self.lines.push(self.buf[..pos].to_string());
+                        self.buf.drain(..=pos);
+                    }
+                }
+                Err(err) if err.kind() == ErrorKind::WouldBlock => break,
+                Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
+        }
+    }
+
+    fn wait_exact(&mut self, expected: &str, what: &str) {
+        let deadline = Instant::now() + Duration::from_millis(500);
+        loop {
+            self.pump();
+            if let Some(pos) = self.lines.iter().position(|line| line == expected) {
+                self.lines.remove(pos);
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timeout waiting for event {what} ({expected:?}); pending={:?}",
+                self.lines
+            );
+            thread::sleep(Duration::from_millis(2));
+        }
+    }
+}
+
 fn hyprctl_command(sess: &SessionProc, fx: &Fixture, args: &[&str]) -> Command {
     let link = fx.bin_dir.join("hyprctl");
     if !link.exists() {
@@ -3411,7 +3467,7 @@ fn external_real_lua_hyprctl_reload_transaction_configerrors_and_isolation() {
     // Hostile config: bounded lua_timeout while authority input stays responsive.
     fs::write(&fx.config, "while true do end\n").expect("write hostile D203 config");
     let requests_before = log_count(&adapter_log, "event reload_request token=");
-    let hostile_child = hyprctl_command(&sess, &fx, &["reload"])
+    let mut hostile_child = hyprctl_command(&sess, &fx, &["reload"])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -3423,6 +3479,105 @@ fn external_real_lua_hyprctl_reload_transaction_configerrors_and_isolation() {
         "D203 hostile reload request started",
     )
     .expect("D203 hostile reload request started");
+    // D207: while the hostile reload is pending (~3 s Lua timeout), real
+    // hyprctl queries, dispatch and ordered events stay promptly served.
+    let hypr_events_path = sess
+        .runtime_dir
+        .join("hypr")
+        .join(HYPR_SIG)
+        .join(".socket2.sock");
+    let mut hypr_events = HyprEvents::connect(&hypr_events_path);
+    let mut hostile_query_max = Duration::ZERO;
+    for (name, args) in [
+        ("status", vec!["-j", "status"]),
+        ("workspaces", vec!["-j", "workspaces"]),
+        ("clients", vec!["-j", "clients"]),
+        ("monitors", vec!["-j", "monitors"]),
+    ] {
+        let started = Instant::now();
+        let (ok, out, err) = run_hyprctl(&sess, &fx, &args);
+        let elapsed = started.elapsed();
+        hostile_query_max = hostile_query_max.max(elapsed);
+        assert!(
+            ok && err.is_empty(),
+            "D207 hostile query {name}: out={out:?} err={err:?}"
+        );
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "D207 hostile query {name} delayed: {elapsed:?}"
+        );
+        match name {
+            "status" => assert_eq!(out.trim_end(), HYPR_STATUS_JSON),
+            "workspaces" => assert!(out.starts_with('[') && out.contains("\"id\":1"), "{out}"),
+            "clients" => assert!(
+                out.starts_with('[') && out.contains("\"address\":\"0x"),
+                "{out}"
+            ),
+            "monitors" => assert!(out.contains("\"name\":\"HEADLESS-1\""), "{out}"),
+            _ => unreachable!(),
+        }
+    }
+    let dispatch_started = Instant::now();
+    let (ok, out, err) = run_hyprctl(
+        &sess,
+        &fx,
+        &["dispatch", "o.workspaces.focus(2, \"HEADLESS-1\")"],
+    );
+    assert!(
+        ok && out.trim_end() == "ok" && err.is_empty(),
+        "D207 hostile dispatch: ok={ok} out={out:?} err={err:?}"
+    );
+    let hostile_dispatch_ms = dispatch_started.elapsed().as_millis();
+    assert!(
+        hostile_dispatch_ms < 500,
+        "D207 hostile dispatch delay: {hostile_dispatch_ms} ms"
+    );
+    hypr_events.wait_exact("createworkspacev2>>2,2", "D207 hostile workspace 2 created");
+    hypr_events.wait_exact("focusedmon>>HEADLESS-1,2", "D207 hostile focus monitor 2");
+    hypr_events.wait_exact("workspacev2>>2,2", "D207 hostile workspace 2 active");
+    let hostile_event_ms = dispatch_started.elapsed().as_millis();
+    assert!(
+        hostile_event_ms < 500,
+        "D207 hostile event delay: {hostile_event_ms} ms"
+    );
+    let back_started = Instant::now();
+    let (ok, out, err) = run_hyprctl(
+        &sess,
+        &fx,
+        &["dispatch", "hl.dsp.focus({ workspace = \"1\" })"],
+    );
+    assert!(
+        ok && out.trim_end() == "ok" && err.is_empty(),
+        "D207 hostile restore dispatch: ok={ok} out={out:?} err={err:?}"
+    );
+    hypr_events.wait_exact(
+        "focusedmon>>HEADLESS-1,1",
+        "D207 hostile workspace 1 restored",
+    );
+    hypr_events.wait_exact("workspacev2>>1,1", "D207 hostile workspace 1 active");
+    hypr_events.wait_exact(
+        "destroyworkspacev2>>2,2",
+        "D207 hostile workspace 2 destroyed",
+    );
+    let hostile_restore_ms = back_started.elapsed().as_millis();
+    assert!(
+        hostile_restore_ms < 500,
+        "D207 hostile restore delay: {hostile_restore_ms} ms"
+    );
+    assert!(
+        hostile_child
+            .try_wait()
+            .expect("poll hostile reload")
+            .is_none(),
+        "D207 hostile reload must still be pending after queries/events"
+    );
+    println!(
+        "d207_hostile_reload query_max_ms={} dispatch_ms={} event_ms={} restore_ms={}",
+        hostile_query_max.as_millis(),
+        hostile_dispatch_ms,
+        hostile_event_ms,
+        hostile_restore_ms
+    );
     let input_started = Instant::now();
     type_line(&sess, &[KEY_D, KEY_E, KEY_F]);
     wait_proof_count(
@@ -3739,12 +3894,17 @@ fn external_real_lua_hyprctl_reload_transaction_configerrors_and_isolation() {
          foot_rule=40,50,200x120 tag=reload-rule input=LINE:abc new_bind=HYPR_RELOAD_CMD\n\
          malformed=lua_error exit_nonzero bounded=yes last_known_good=yes old_runtime_alive=yes configerrors=lua_error\n\
          hostile=lua_timeout exit_nonzero bounded=yes authority_input_ms={} last_known_good=yes old_runtime_alive=yes configerrors=lua_timeout\n\
+         d207_hostile_query_max_ms={} d207_dispatch_ms={} d207_event_ms={} d207_restore_ms={} pending_after=yes\n\
          restore=gen3 records=230 rules=74 old_timer_cancelled=yes old_callback_cancelled=yes configerrors_clean=yes\n\
          worker_sigkill=adapter_connected=yes generation=3 bindings_preserved=yes no_reload_reeval=yes input=ok\n\
          locked_reload=rejected_locked lock_frame_exact=yes input_isolated=yes bindings_unchanged=yes\n\
          post_unlock=gen4 records=230 configerrors_clean=yes input=ok\n\
          duration_ms={}\n",
         input_elapsed.as_millis(),
+        hostile_query_max.as_millis(),
+        hostile_dispatch_ms,
+        hostile_event_ms,
+        hostile_restore_ms,
         court_start.elapsed().as_millis()
     );
     write_artifact("d203-summary", &summary);
