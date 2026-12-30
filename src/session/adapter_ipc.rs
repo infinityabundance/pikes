@@ -55,6 +55,7 @@ const MAX_RULE_CAPABILITY: usize = 512;
 const MAX_POLICY_REPLIES: usize = 8;
 const MAX_POLICY_COORD: i32 = 16384;
 const MAX_POLICY_WORKSPACE: u32 = 32;
+const MAX_POLICY_MONITOR_DIM: u32 = 16384;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct PolicyReply {
@@ -397,7 +398,7 @@ fn parse_policy_move(raw: &str) -> Option<(i32, i32)> {
 
 fn parse_policy_reply_line(line: &str) -> Option<PolicyReply> {
     let fields: Vec<&str> = line.split_whitespace().collect();
-    if (fields.len() != 12 && fields.len() != 14) || fields[0] != "policy" {
+    if !matches!(fields.len(), 12 | 14 | 15) || fields[0] != "policy" {
         return None;
     }
     let token = parse_positive(fields[1])?;
@@ -466,7 +467,7 @@ fn parse_policy_reply_line(line: &str) -> Option<PolicyReply> {
     if unsupported > 4096 {
         return None;
     }
-    let opacity = if fields.len() == 14 {
+    let opacity = if fields.len() >= 14 {
         match (fields[12], fields[13]) {
             ("-", "-") => None,
             (active_raw, inactive_raw) => {
@@ -492,6 +493,11 @@ fn parse_policy_reply_line(line: &str) -> Option<PolicyReply> {
     } else {
         None
     };
+    let pinned = if fields.len() == 15 {
+        flag(fields[14])?
+    } else {
+        false
+    };
     Some(PolicyReply {
         token,
         generation,
@@ -505,6 +511,7 @@ fn parse_policy_reply_line(line: &str) -> Option<PolicyReply> {
             border_size,
             no_initial_focus,
             opacity,
+            pinned,
         },
         unsupported,
     })
@@ -705,6 +712,7 @@ impl AdapterBridge {
         std::mem::take(&mut self.malformed_policy_tokens)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn queue_policy_request(
         &mut self,
         token: u64,
@@ -712,11 +720,16 @@ impl AdapterBridge {
         workspace: u32,
         class: &str,
         title: &str,
+        monitor_w: u32,
+        monitor_h: u32,
     ) -> bool {
-        self.queue_policy_line(token, generation, workspace, class, title, None)
+        self.queue_policy_line(
+            token, generation, workspace, class, title, None, monitor_w, monitor_h,
+        )
     }
 
     /// Queue a tag-seeded post-map rule re-evaluation request.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn queue_policy_eval_request(
         &mut self,
         token: u64,
@@ -725,10 +738,22 @@ impl AdapterBridge {
         class: &str,
         title: &str,
         tags: &[String],
+        monitor_w: u32,
+        monitor_h: u32,
     ) -> bool {
-        self.queue_policy_line(token, generation, workspace, class, title, Some(tags))
+        self.queue_policy_line(
+            token,
+            generation,
+            workspace,
+            class,
+            title,
+            Some(tags),
+            monitor_w,
+            monitor_h,
+        )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn queue_policy_line(
         &mut self,
         token: u64,
@@ -737,8 +762,17 @@ impl AdapterBridge {
         class: &str,
         title: &str,
         tags: Option<&[String]>,
+        monitor_w: u32,
+        monitor_h: u32,
     ) -> bool {
         if generation == 0 || workspace == 0 || workspace > MAX_POLICY_WORKSPACE {
+            return false;
+        }
+        if monitor_w == 0
+            || monitor_h == 0
+            || monitor_w > MAX_POLICY_MONITOR_DIM
+            || monitor_h > MAX_POLICY_MONITOR_DIM
+        {
             return false;
         }
         let (Some(class_hex), Some(title_hex)) = (hex_text(class, 64), hex_text(title, 128)) else {
@@ -760,11 +794,13 @@ impl AdapterBridge {
                     return false;
                 };
                 format!(
-                    "policy? {token} {generation} {workspace} {class_hex} {title_hex} {tags_hex}\n"
+                    "policy? {token} {generation} {workspace} {class_hex} {title_hex} {tags_hex} {monitor_w} {monitor_h}\n"
                 )
             }
             None => {
-                format!("policy? {token} {generation} {workspace} {class_hex} {title_hex}\n")
+                format!(
+                    "policy? {token} {generation} {workspace} {class_hex} {title_hex} {monitor_w} {monitor_h}\n"
+                )
             }
         };
         if line.len() > MAX_ADAPTER_LINE_BYTES {

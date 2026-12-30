@@ -16247,3 +16247,120 @@ integration or model is implemented.
   input/presentation/lock or survives disconnect/timeout unboundedly; idle
   wakeups/CPU regress; lock suppression/reload/worker-recovery behavior
   changes; or any evidence is cited without a fresh 16 GiB lab artifact.
+
+## D209 — Bounded window-rule size/move expressions and pin
+
+- **P1 finding.** The closed Omarchy rule slice still rejected the pinned
+  monitor-relative `size`/`move` expressions used by `webcam-overlay.lua`
+  (`(monitor_h*4/25)`, `(monitor_w-monitor_h*4/25-40)`, etc.) and `pip.lua`
+  (`(monitor_w-window_w-40)`, `(monitor_h*0.04)`/`(monitor_h-window_h-40)`),
+  and counted `pin = true` unsupported even though D199 implemented
+  floating-only authority pin state. Pinned base config therefore reported
+  47 unsupported properties (`size_expression:3`, `move_expression:5`,
+  `pin:3` plus other deferred fields) and the webcam/pip visual behavior was
+  unverified end to end.
+- **Fix — closed expression envelope and evaluator.** The Lua shim never
+  evaluates expressions: for a two-entry `size`/`move` table it keeps the
+  existing literal path when both components are in-range integers, otherwise
+  each component must be an in-range integer or a 1..=64-byte string over
+  only `[0-9A-Za-z_ . + - * / ( ) ,]` (no control/tab), emitted as
+  `exprA|exprB` in escaped fields 18/19 of the 20-field rule line; malformed
+  values keep the existing `size_expression`/`move_expression`/`_invalid`
+  counters. `protocol::parse_rule_fields` accepts 6/16/17/19/20 fields with
+  strict bounds/no control characters. New pure adapter module
+  `compat_adapter/rule_expr.rs` is a bounded recursive-descent evaluator over
+  `f64` supporting numbers (≤9+9 digits, no exponent/sign literal),
+  `monitor_w/h`, `window_w/h`, `min`/`max`, `+ - * /`, unary signs and
+  parentheses; ≤64 input bytes, ≤64 tokens and nesting ≤16; unknown names/
+  chars, division by zero and non-finite/overflow results fail closed. Integer
+  results use deterministic round-half-away-from-zero (`floor(v+0.5)` for
+  non-negative, `ceil(v-0.5)` for negative) and are validated to
+  1..=4096 (size) or ±16384 (move). This is documented as an approximation
+  pending a live differential reference, not a parity claim.
+- **Size/move and pin semantics.** Policy evaluation keeps ordered tags and
+  last-matching-rule-wins per property. The winning size property resolves
+  first (literal or expression with monitor dims and window dims 0/0), then
+  the winning move property resolves with `window_w`/`window_h` from that
+  resolved size (0/0 when absent). Invalid/out-of-range winning expressions
+  add one unsupported count and clear only that property; they never reject
+  the rule or other properties. `pin` is last-matching-rule-wins (shim only
+  accepts boolean; non-boolean counts `pin` unsupported) and is carried in
+  15-field policy results (`pinned` final field; parsers accept legacy
+  12/14 and default false). Authority `WindowPolicy.pinned` is applied as
+  `pinned && floating` in `map_window_with_policy_in`, matching D199's
+  floating-only pin contract (pinned floats visible across workspaces above
+  regular layers; pin-without-float stays false).
+- **Monitor dimensions on policy requests.** Authority requests carry the
+  current output logical dimensions (`output_width`/`output_height`; scale 1
+  in the bounded lab) as 8 fields without tags or 9 with tags
+  (`... [tags_hex] monitor_w monitor_h`), strict decimal 1..=16384 no leading
+  zero. `parse_policy_request` accepts 6..=9; legacy 6/7 requests parse with
+  `monitor=None` and the adapter fails closed (`event
+  policy_request_rejected token=... gen=... reason=missing_monitor`, no
+  reply) rather than inventing dimensions. Encoders always emit 8/9.
+- **Shim/reason logging.** The adapter's generic bounded log line cap is
+  raised from 320 to 640 bytes so the rule-unsupported reason breakdown is
+  complete while remaining bounded; no schema or protocol version changes.
+- **Tests.** Default suite adds grammar/precedence/unary/min-max/decimal/
+  division-by-zero/depth/length/overflow/rounding/pinned-expression tests
+  (webcam small 320x240 -> size 38x43, move 242x157; webcam medium/large;
+  pip window 600x338 -> move -320x10 / -320x-138; workspace-modes min/max
+  expressions -> 205x163 and 58x38), 19/20-field rule parsing and malformed
+  rejection, policy evaluation with monitor dims/window_w/h/last-rule-wins/
+  invalid-expression unsupported counting, 6..9 request and 12/14/15 result
+  roundtrips with legacy request fail-closed, authority wire acceptance, and
+  a pure core/wm test proving policy pin is floating-only/visible across
+  workspaces. Real pinned proof: `tests/fixtures/gtk_app.c` gains optional
+  `--app-id`/`--title` flags preserving existing defaults/argv; new
+  working-day scenario `window_rule_expressions` runs the unmodified pinned
+  Omarchy config through real Lua 5.5.1 + real external Hyprland adapter +
+  real GTK3/foot fixtures: focused foot first, then
+  `WebcamOverlay-small`/`WebcamOverlay`, asserting exact outer rule geometry
+  `242,157,38x43` (pinned border 2 => inner `244,159,34x39`), truthful
+  `pinned:true`/`floating:true` via `hyprctl clients -j`,
+  `no_initial_focus` focus retention, pinned workspace-2 visibility with
+  exact pixels while foot hides, and worker-SIGKILL preservation. Fresh
+  pinned base `rule_unsupported` is **36** (down from 47; full reason list in
+  contracts §110), pinned+7 closed rules is 38 with no pin/expression reason;
+  the honest `window_rule_unsupported` SKIP lists remaining deferred fields.
+- **Evidence.** Fresh sequential bounded-lab validation: `doctor-1798600332`
+  PASS (16 GiB requested; host-headroom guard reduced effective
+  `memory.max=9944100864`, oom_kill=0), `fmt-fix-1798600256` /
+  `fmt-1798600260` / `clippy-1798600263` PASS, `test-1798600265` PASS
+  **684/0/55** (memory.peak 462,843,904 B, 56 s), `lua-adapter-court-1798600022`
+  PASS 6/0, `omarchy-court-1798600043` PASS 9/0,
+  `working-day-court-1798600137` / `-1798600167` PASS **29/12/6/0 across
+  47** (new `window_rule_expressions` PASS; peaks 348,315,648 /
+  347,852,800 B), `budget-1798599934` PASS (peak 1,315,520,512 B, 62 s),
+  `footprint-1798600197` `budget_verdict=yes` (peak 89,288,704 B), all
+  oom_kill=0, `prod_diagnose_bytes=1815`, `field_count=76`.
+- **Budget disposition.** One deliberate measured revision after
+  consolidation of duplicated policy tag parsing and size/move resolution:
+  `ADAPTER_RUST_SLOC_BUDGET` 9,900 -> 10,400 (measured 10,206; headroom 194,
+  ~1.9%) for the necessary pure `rule_expr.rs` (299 SLOC), 19/20-field rule
+  parser and monitor/pin policy wire changes. Authority 47,328/47,600 SLOC
+  (`session/mod.rs` raw 6,906/6,920), Lua shim 1,827/1,835 in the single
+  unchanged file, renderer 2,032/2,075, nested 1,268/1,300, client 3,166/
+  3,300, deployment 64,000/64,700, authority unstripped 37,705,136/
+  38,100,000 B and stripped 4,435,664/4,470,000 B, deployment stripped
+  6,121,392/6,210,000 B, Lua adapter 5,789,256/5,800,000 B and
+  1,040,392/1,048,576 B, Hyprland adapter 2,598,208/2,650,000 B and
+  645,336/660,000 B, deps 64 normal/70 all/125 lock, ready RSS 4,904/6,144
+  KiB (budget) / 4,920/6,144 KiB (footprint), idle CPU 0 ns / 0 ctx. No
+  code was moved out of a measured boundary/excluded, no Lua file split,
+  no minification, no new crate/dependency/package, no diagnose schema field.
+- **Non-claims / remaining.** No live differential Hyprland reference for the
+  rounding or window-size semantics; single 320x240 headless output (no
+  multi-output/scaling); no workspace modes, browser/other monitor-relative
+  keys, idle_inhibit/keep_aspect_ratio/no_dim/no_anim/no_screen_share/
+  no_shadow/no_blur/rounding/stay_focused/suppress_event/workspace/plugin/
+  titlebar fields, xwayland/content/modal matches; no physical GPU/DRM/seat/
+  login or drop-in certification. `claim=pikes_only` software-headless only.
+- **Reverse if:** a legacy 6/7 policy request evaluates an expression or
+  invents monitor dimensions; an invalid expression rejects a whole rule
+  install or corrupts another property; pin applies to tiled windows or
+  loses cross-workspace visibility; rule-size/move ordering or window_w/h
+  semantics drift from the documented contract; real pinned webcam/pip
+  geometry/pin/focus/workspace/worker-recovery proof disappears; budgets are
+  gamed by moving/excluding code or splitting the Lua shim; or any evidence
+  is cited without a fresh bounded lab artifact.

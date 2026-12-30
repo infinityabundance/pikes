@@ -11,6 +11,8 @@ mod common;
 mod policy;
 #[path = "../src/compat_adapter/protocol.rs"]
 mod protocol;
+#[path = "../src/compat_adapter/rule_expr.rs"]
+mod rule_expr;
 #[path = "../src/compat_adapter/rule_match.rs"]
 mod rule_match;
 #[path = "../src/compat_adapter/state.rs"]
@@ -4782,18 +4784,21 @@ fn shim_rule_properties_and_policy_wire_are_closed_and_bounded() {
         malformed.push_str(bad);
         assert!(parse_shim_output(&malformed).is_err(), "accepted {bad:?}");
     }
-    let request = encode_policy_request(7, 2, 3, "org.omarchy.about", "About 1").unwrap();
+    let request = encode_policy_request(7, 2, 3, "org.omarchy.about", "About 1", 320, 240).unwrap();
     let parsed = parse_policy_request(&request).unwrap();
     assert_eq!(parsed.token, 7);
     assert_eq!(parsed.generation, 2);
     assert_eq!(parsed.workspace, 3);
     assert_eq!(parsed.class, "org.omarchy.about");
     assert_eq!(parsed.title, "About 1");
+    assert_eq!(parsed.monitor, Some((320, 240)));
     assert!(parse_policy_request(&request.replace("policy?", "policy")).is_err());
     assert!(parse_policy_request(&request.replace(" 7 ", " 0 ")).is_err());
     assert!(parse_policy_request(&request.replace(" 3 ", " 33 ")).is_err());
-    assert!(encode_policy_request(1, 1, 0, "a", "b").is_err());
-    assert!(encode_policy_request(1, 1, 1, "a\u{1}", "b").is_err());
+    assert!(encode_policy_request(1, 1, 0, "a", "b", 320, 240).is_err());
+    assert!(encode_policy_request(1, 1, 1, "a\u{1}", "b", 320, 240).is_err());
+    assert!(encode_policy_request(1, 1, 1, "a", "b", 0, 240).is_err());
+    assert!(encode_policy_request(1, 1, 1, "a", "b", 320, 16385).is_err());
     let result = PolicyResult {
         tags: vec!["floating-window*".to_string(), "terminal*".to_string()],
         floating: true,
@@ -4804,6 +4809,7 @@ fn shim_rule_properties_and_policy_wire_are_closed_and_bounded() {
         border_size: Some(0),
         no_initial_focus: false,
         opacity: None,
+        pinned: true,
         unsupported: 2,
     };
     let line = encode_policy_result(9, 4, &result).unwrap();
@@ -4872,7 +4878,7 @@ fn ordered_rule_policy_matches_pinned_semantics_and_counts_unsupported() {
     ];
     let (compiled, rejected) = policy::compile_rules(&rules);
     assert_eq!((compiled.len(), rejected), (7, 0));
-    let result = policy::evaluate(&compiled, "org.omarchy.about", "About");
+    let result = policy::evaluate(&compiled, "org.omarchy.about", "About", (320, 240));
     assert_eq!(result.tags, vec!["dup*".to_string(), "about*".to_string()]);
     assert!(!result.floating, "tile=true and later float=false win");
     assert!(result.center);
@@ -4889,7 +4895,7 @@ fn ordered_rule_policy_matches_pinned_semantics_and_counts_unsupported() {
     assert_eq!((compiled.len(), rejected), (0, 1));
     let (compiled, rejected) = policy::compile_rules(&[rule("x", "", "+ok", RuleProps::default())]);
     assert_eq!(rejected, 0);
-    let result = policy::evaluate(&compiled, "other", "");
+    let result = policy::evaluate(&compiled, "other", "", (320, 240));
     assert!(result.tags.is_empty());
 }
 
@@ -5013,13 +5019,19 @@ fn opacity_rule_parsing_override_precedence_and_tag_seeded_eval_are_bounded() {
     ];
     let (compiled, rejected) = policy::compile_rules(&rules);
     assert_eq!((compiled.len(), rejected), (5, 0));
-    let first = policy::evaluate(&compiled, "foot", "");
+    let first = policy::evaluate(&compiled, "foot", "", (320, 240));
     assert_eq!(first.opacity, Some((1000, 1000)));
     assert_eq!(
         first.tags,
         vec!["terminal*".to_string(), "transparent-window*".to_string()]
     );
-    let reeval = policy::evaluate_with_tags(&compiled, "foot", "", &["transparent".to_string()]);
+    let reeval = policy::evaluate_with_tags(
+        &compiled,
+        "foot",
+        "",
+        &["transparent".to_string()],
+        (320, 240),
+    );
     assert_eq!(reeval.opacity, Some((1000, 1000)));
     assert!(reeval.tags.contains(&"transparent".to_string()));
     assert!(reeval.tags.contains(&"transparent-window*".to_string()));
@@ -5030,18 +5042,30 @@ fn opacity_rule_parsing_override_precedence_and_tag_seeded_eval_are_bounded() {
         rule("x", "", "", opacity_props(500, 500, false)),
     ]);
     assert_eq!(
-        policy::evaluate(&compiled, "x", "").opacity,
+        policy::evaluate(&compiled, "x", "", (320, 240)).opacity,
         Some((1000, 1000))
     );
     let (compiled, _) = policy::compile_rules(&[rule("x", "", "+t", RuleProps::default())]);
-    assert_eq!(policy::evaluate(&compiled, "x", "").opacity, None);
+    assert_eq!(
+        policy::evaluate(&compiled, "x", "", (320, 240)).opacity,
+        None
+    );
 
-    let request =
-        encode_policy_request_with_tags(7, 2, 3, "foot", "term", &["transparent".to_string()])
-            .unwrap();
+    let request = encode_policy_request_with_tags(
+        7,
+        2,
+        3,
+        "foot",
+        "term",
+        &["transparent".to_string()],
+        320,
+        240,
+    )
+    .unwrap();
     assert!(request.starts_with("policy? 7 2 3 "));
     let parsed = parse_policy_request(&request).unwrap();
     assert_eq!(parsed.tags, vec!["transparent".to_string()]);
+    assert_eq!(parsed.monitor, Some((320, 240)));
     assert!(parse_policy_request(&request.replace(" 7 ", " 0 ")).is_err());
     let result = PolicyResult {
         opacity: Some((985, 960)),
@@ -5059,6 +5083,470 @@ fn opacity_rule_parsing_override_precedence_and_tag_seeded_eval_are_bounded() {
         }
     )
     .is_err());
+}
+
+#[test]
+fn rule_expression_grammar_limits_rounding_and_pinned_values_are_bounded() {
+    let vars = rule_expr::ExprVars::new(320.0, 240.0, 600.0, 338.0);
+    let eval = |text: &str| rule_expr::evaluate_expression(text, &vars);
+    assert_eq!(eval("1 + 2 * 3").unwrap(), 7.0);
+    assert_eq!(eval("(1+2)*3").unwrap(), 9.0);
+    assert_eq!(eval("10-4-3").unwrap(), 3.0);
+    assert_eq!(eval("24/4/2").unwrap(), 3.0);
+    assert_eq!(eval("-2*-3").unwrap(), 6.0);
+    assert_eq!(eval("--2").unwrap(), 2.0);
+    assert_eq!(eval("+4").unwrap(), 4.0);
+    assert_eq!(eval("-(-2)").unwrap(), 2.0);
+    assert_eq!(eval("2.50").unwrap(), 2.5);
+    assert_eq!(eval("max(1, min(3, monitor_h / 100))").unwrap(), 2.4);
+    assert!((eval("min(1100,monitor_w*0.64)").unwrap() - 204.8).abs() < 1e-9);
+    assert_eq!(eval("window_w - window_h").unwrap(), 262.0);
+    assert_eq!(eval("monitor_w").unwrap(), 320.0);
+
+    for bad in [
+        "",
+        " ",
+        "1/0",
+        "1/(2-2)",
+        "0/0",
+        "foo",
+        "monitor_x",
+        "min(1)",
+        "min(1,2,3)",
+        "min(1,)",
+        "max()",
+        "1e3",
+        "1.",
+        ".5",
+        "1..2",
+        "1+",
+        "(1",
+        "1)",
+        "1 2",
+        "monitor_w;",
+        "$",
+        "\t1",
+        "1\n",
+        "monitor_w*",
+    ] {
+        assert!(eval(bad).is_err(), "accepted expression {bad:?}");
+    }
+    let too_long = format!("{}1", "1+".repeat(32));
+    assert!(too_long.len() > 64);
+    assert!(eval(&too_long).is_err());
+    let deep = format!("{}1{}", "(".repeat(20), ")".repeat(20));
+    assert!(eval(&deep).is_err());
+    let digits = "9".repeat(10);
+    assert!(eval(&digits).is_err());
+
+    assert_eq!(rule_expr::round_half_away(0.5), 1.0);
+    assert_eq!(rule_expr::round_half_away(-0.5), -1.0);
+    assert_eq!(rule_expr::round_half_away(1.5), 2.0);
+    assert_eq!(rule_expr::round_half_away(-1.5), -2.0);
+    assert_eq!(rule_expr::round_half_away(38.4), 38.0);
+    assert_eq!(rule_expr::round_half_away(-38.4), -38.0);
+
+    let pair = |a: &str, b: &str| (a.to_string(), b.to_string());
+    let monitor = rule_expr::ExprVars::new(320.0, 240.0, 0.0, 0.0);
+    assert_eq!(
+        rule_expr::evaluate_size_pair(&pair("(monitor_h*4/25)", "(monitor_h*9/50)"), &monitor),
+        Ok((38, 43))
+    );
+    assert_eq!(
+        rule_expr::evaluate_move_pair(
+            &pair(
+                "(monitor_w-monitor_h*4/25-40)",
+                "(monitor_h-monitor_h*9/50-40)"
+            ),
+            &monitor
+        ),
+        Ok((242, 157))
+    );
+    assert_eq!(
+        rule_expr::evaluate_size_pair(&pair("(monitor_h*2/9)", "(monitor_h/4)"), &monitor),
+        Ok((53, 60))
+    );
+    assert_eq!(
+        rule_expr::evaluate_size_pair(&pair("(monitor_h*3/10)", "(monitor_h*27/80)"), &monitor),
+        Ok((72, 81))
+    );
+    let pip = rule_expr::ExprVars::new(320.0, 240.0, 600.0, 338.0);
+    assert_eq!(
+        rule_expr::evaluate_move_pair(&pair("(monitor_w-window_w-40)", "(monitor_h*0.04)"), &pip),
+        Ok((-320, 10))
+    );
+    assert_eq!(
+        rule_expr::evaluate_move_pair(
+            &pair("(monitor_w-window_w-40)", "(monitor_h-window_h-40)"),
+            &pip
+        ),
+        Ok((-320, -138))
+    );
+    let modes = rule_expr::ExprVars::new(320.0, 240.0, 205.0, 163.0);
+    assert_eq!(
+        rule_expr::evaluate_size_pair(
+            &pair("min(1100,monitor_w*0.64)", "min(760,monitor_h*0.68)"),
+            &monitor
+        ),
+        Ok((205, 163))
+    );
+    assert_eq!(
+        rule_expr::evaluate_move_pair(
+            &pair(
+                "(monitor_w-min(1100,monitor_w*0.64))/2+(0)",
+                "(monitor_h-min(760,monitor_h*0.68))/2+(0)"
+            ),
+            &modes
+        ),
+        Ok((58, 38))
+    );
+
+    assert_eq!(
+        rule_expr::evaluate_size_pair(&pair("1", "4096"), &monitor),
+        Ok((1, 4096))
+    );
+    assert!(rule_expr::evaluate_size_pair(&pair("0", "1"), &monitor).is_err());
+    assert!(rule_expr::evaluate_size_pair(&pair("4097", "1"), &monitor).is_err());
+    assert!(rule_expr::evaluate_size_pair(&pair("999999999*999999999", "1"), &monitor).is_err());
+    assert_eq!(
+        rule_expr::evaluate_move_pair(&pair("-16384", "16384"), &monitor),
+        Ok((-16384, 16384))
+    );
+    assert!(rule_expr::evaluate_move_pair(&pair("16385", "0"), &monitor).is_err());
+    assert!(rule_expr::evaluate_move_pair(&pair("-16385", "0"), &monitor).is_err());
+}
+
+#[test]
+fn rule_lines_19_and_20_fields_parse_expressions_and_pin_bounded() {
+    let rule_text = |size_expr: &str, move_expr: &str, pin: Option<&str>| {
+        let mut fields: Vec<String> = vec![
+            "rule".to_string(),
+            "WebcamOverlay-small".to_string(),
+            "".to_string(),
+            "".to_string(),
+            "".to_string(),
+            "".to_string(),
+            "".to_string(),
+            "".to_string(),
+            "".to_string(),
+            "".to_string(),
+            "".to_string(),
+            "".to_string(),
+            "".to_string(),
+            "".to_string(),
+            "".to_string(),
+            "0".to_string(),
+            "".to_string(),
+            size_expr.to_string(),
+            move_expr.to_string(),
+        ];
+        if let Some(pin) = pin {
+            fields.push(pin.to_string());
+        }
+        fields.join("\t")
+    };
+    let parse = |line: &str| {
+        let mut text = shim_text(&[]);
+        text.push_str(line);
+        text.push('\n');
+        parse_shim_output(&text)
+    };
+    let size_expr = "(monitor_h*4/25)|(monitor_h*9/50)";
+    let move_expr = "(monitor_w-window_w-40)|(monitor_h*0.04)";
+    let report = parse(&rule_text(size_expr, move_expr, Some("1"))).expect("20-field rule");
+    let props = &report.window_rules[0].props;
+    assert_eq!(
+        props.size_expr,
+        Some((
+            "(monitor_h*4/25)".to_string(),
+            "(monitor_h*9/50)".to_string()
+        ))
+    );
+    assert_eq!(
+        props.move_expr,
+        Some((
+            "(monitor_w-window_w-40)".to_string(),
+            "(monitor_h*0.04)".to_string()
+        ))
+    );
+    assert_eq!(props.pin, Some(true));
+    let report = parse(&rule_text("", "", Some("0"))).expect("20-field empty exprs");
+    assert_eq!(report.window_rules[0].props.size_expr, None);
+    assert_eq!(report.window_rules[0].props.move_expr, None);
+    assert_eq!(report.window_rules[0].props.pin, Some(false));
+    let report = parse(&rule_text(size_expr, move_expr, None)).expect("19-field rule");
+    assert_eq!(report.window_rules[0].props.pin, None);
+    assert!(report.window_rules[0].props.size_expr.is_some());
+
+    let long = "1".repeat(65);
+    for bad in [
+        rule_text("1|2|3", move_expr, Some("1")),
+        rule_text("|1", move_expr, Some("1")),
+        rule_text("1|", move_expr, Some("1")),
+        rule_text("a$b|1", move_expr, Some("1")),
+        rule_text("a\tb|1", move_expr, Some("1")),
+        rule_text(&format!("{long}|1"), move_expr, Some("1")),
+        rule_text(size_expr, move_expr, Some("2")),
+        rule_text(size_expr, move_expr, Some("1\textra")),
+    ] {
+        assert!(parse(&bad).is_err(), "accepted rule line {bad:?}");
+    }
+    let fields: Vec<String> = rule_text(size_expr, move_expr, Some("1"))
+        .split('\t')
+        .map(str::to_string)
+        .collect();
+    let eighteen = fields[..18].to_vec();
+    assert!(
+        parse(&eighteen.join("\t")).is_err(),
+        "18-field rule accepted"
+    );
+    let mut twenty_one = fields.clone();
+    twenty_one.push("extra".to_string());
+    assert!(
+        parse(&twenty_one.join("\t")).is_err(),
+        "21-field rule accepted"
+    );
+}
+
+#[test]
+fn ordered_policy_evaluates_size_move_expressions_pin_and_window_size() {
+    let rule = |class: &str, props: RuleProps| WindowRule {
+        match_class: class.to_string(),
+        match_title: String::new(),
+        match_initial_title: String::new(),
+        match_tag: String::new(),
+        tag: String::new(),
+        props,
+    };
+    let pair = |a: &str, b: &str| (a.to_string(), b.to_string());
+    let webcam = [
+        rule(
+            "WebcamOverlay-small",
+            RuleProps {
+                size_expr: Some(pair("(monitor_h*4/25)", "(monitor_h*9/50)")),
+                move_expr: Some(pair(
+                    "(monitor_w-monitor_h*4/25-40)",
+                    "(monitor_h-monitor_h*9/50-40)",
+                )),
+                ..RuleProps::default()
+            },
+        ),
+        rule(
+            "WebcamOverlay-small",
+            RuleProps {
+                float: Some(true),
+                pin: Some(true),
+                no_initial_focus: Some(true),
+                ..RuleProps::default()
+            },
+        ),
+    ];
+    let (compiled, rejected) = policy::compile_rules(&webcam);
+    assert_eq!((compiled.len(), rejected), (2, 0));
+    let result = policy::evaluate(
+        &compiled,
+        "WebcamOverlay-small",
+        "WebcamOverlay",
+        (320, 240),
+    );
+    assert!(result.floating);
+    assert!(result.pinned);
+    assert!(result.no_initial_focus);
+    assert_eq!(result.size, Some((38, 43)));
+    assert_eq!(result.move_to, Some((242, 157)));
+    assert_eq!(result.unsupported, 0);
+
+    let pip = [
+        rule(
+            "pip",
+            RuleProps {
+                size: Some((600, 338)),
+                move_expr: Some(pair("(monitor_w-window_w-40)", "(monitor_h-window_h-40)")),
+                ..RuleProps::default()
+            },
+        ),
+        rule(
+            "pip",
+            RuleProps {
+                center: Some(true),
+                pin: Some(true),
+                ..RuleProps::default()
+            },
+        ),
+    ];
+    let (compiled, _) = policy::compile_rules(&pip);
+    let result = policy::evaluate(&compiled, "pip", "", (320, 240));
+    assert_eq!(result.size, Some((600, 338)));
+    assert_eq!(result.move_to, Some((-320, -138)));
+    assert!(result.pinned);
+    assert!(result.center);
+
+    let last_wins = [
+        rule(
+            "x",
+            RuleProps {
+                size: Some((100, 200)),
+                move_to: Some((1, 2)),
+                pin: Some(true),
+                ..RuleProps::default()
+            },
+        ),
+        rule(
+            "x",
+            RuleProps {
+                size_expr: Some(pair("monitor_w/2", "monitor_h/2")),
+                move_expr: Some(pair("monitor_w-window_w-40", "monitor_h*0.04")),
+                pin: Some(false),
+                ..RuleProps::default()
+            },
+        ),
+    ];
+    let (compiled, _) = policy::compile_rules(&last_wins);
+    let result = policy::evaluate(&compiled, "x", "", (320, 240));
+    assert_eq!(result.size, Some((160, 120)));
+    assert_eq!(result.move_to, Some((120, 10)));
+    assert!(!result.pinned);
+
+    let no_size = rule(
+        "x",
+        RuleProps {
+            move_expr: Some(pair("(monitor_w-window_w-40)", "(monitor_h-window_h-40)")),
+            ..RuleProps::default()
+        },
+    );
+    let (compiled, _) = policy::compile_rules(&[no_size]);
+    let result = policy::evaluate(&compiled, "x", "", (320, 240));
+    assert_eq!(result.size, None);
+    assert_eq!(result.move_to, Some((280, 200)));
+
+    let invalid = rule(
+        "bad",
+        RuleProps {
+            size_expr: Some(pair("1+", "2")),
+            move_expr: Some(pair("1/0", "1")),
+            unsupported: 1,
+            ..RuleProps::default()
+        },
+    );
+    let (compiled, rejected) = policy::compile_rules(&[invalid]);
+    assert_eq!((compiled.len(), rejected), (1, 0));
+    let result = policy::evaluate(&compiled, "bad", "", (320, 240));
+    assert_eq!(result.size, None);
+    assert_eq!(result.move_to, None);
+    assert_eq!(result.unsupported, 3);
+
+    let out_of_range = rule(
+        "bad",
+        RuleProps {
+            size_expr: Some(pair("5000", "100")),
+            move_expr: Some(pair("16385", "0")),
+            ..RuleProps::default()
+        },
+    );
+    let (compiled, _) = policy::compile_rules(&[out_of_range]);
+    let result = policy::evaluate(&compiled, "bad", "", (320, 240));
+    assert_eq!(result.size, None);
+    assert_eq!(result.move_to, None);
+    assert_eq!(result.unsupported, 2);
+}
+
+#[test]
+fn policy_request_monitor_dimensions_and_legacy_fail_closed_are_bounded() {
+    let request = encode_policy_request(7, 2, 3, "foot", "term", 320, 240).unwrap();
+    assert_eq!(request.split_whitespace().count(), 8);
+    let parsed = parse_policy_request(&request).unwrap();
+    assert_eq!(parsed.monitor, Some((320, 240)));
+    assert!(parsed.tags.is_empty());
+    let request = encode_policy_request_with_tags(
+        7,
+        2,
+        3,
+        "foot",
+        "term",
+        &["transparent".to_string()],
+        320,
+        240,
+    )
+    .unwrap();
+    assert_eq!(request.split_whitespace().count(), 9);
+    let parsed = parse_policy_request(&request).unwrap();
+    assert_eq!(parsed.monitor, Some((320, 240)));
+    assert_eq!(parsed.tags, vec!["transparent".to_string()]);
+
+    for legacy in ["policy? 7 2 3 - -", "policy? 7 2 3 - - -"] {
+        let parsed = parse_policy_request(legacy).unwrap();
+        assert_eq!(parsed.monitor, None);
+        assert!(parsed.tags.is_empty());
+        let rule = WindowRule {
+            match_class: String::new(),
+            match_title: String::new(),
+            match_initial_title: String::new(),
+            match_tag: String::new(),
+            tag: String::new(),
+            props: RuleProps {
+                size_expr: Some(("100".to_string(), "200".to_string())),
+                ..RuleProps::default()
+            },
+        };
+        let (compiled, _) = policy::compile_rules(&[rule]);
+        assert_eq!(
+            policy::evaluate_request(&compiled, &parsed),
+            Err("missing_monitor")
+        );
+    }
+    let valid = parse_policy_request("policy? 7 2 3 - - 320 240").unwrap();
+    let rule = WindowRule {
+        match_class: String::new(),
+        match_title: String::new(),
+        match_initial_title: String::new(),
+        match_tag: String::new(),
+        tag: String::new(),
+        props: RuleProps {
+            size_expr: Some(("monitor_w/2".to_string(), "monitor_h/2".to_string())),
+            ..RuleProps::default()
+        },
+    };
+    let (compiled, _) = policy::compile_rules(&[rule]);
+    let result = policy::evaluate_request(&compiled, &valid).unwrap();
+    assert_eq!(result.size, Some((160, 120)));
+
+    for bad in [
+        "policy? 7 2 3 - - 0 240",
+        "policy? 7 2 3 - - 320 16385",
+        "policy? 7 2 3 - - 0320 240",
+        "policy? 7 2 3 - - 320",
+        "policy? 7 2 3 - - 320 240 9",
+        "policy? 7 2 3 - - zz 320 240",
+        "policy? 7 2 3 - - - 0",
+        "policy? 7 2 3 - - 320 240 x",
+    ] {
+        assert!(
+            parse_policy_request(bad).is_err(),
+            "accepted malformed policy request {bad:?}"
+        );
+    }
+
+    let result = PolicyResult {
+        opacity: Some((985, 960)),
+        pinned: true,
+        ..PolicyResult::default()
+    };
+    let line = encode_policy_result(9, 4, &result).unwrap();
+    let parts: Vec<&str> = line.split_whitespace().collect();
+    assert_eq!(parts.len(), 15);
+    assert_eq!(parse_policy_result(&line).unwrap(), (9, 4, result.clone()));
+    let legacy_14 = parts[..14].join(" ");
+    let parsed = parse_policy_result(&legacy_14).unwrap();
+    assert_eq!(parsed.2.opacity, Some((985, 960)));
+    assert!(!parsed.2.pinned);
+    let legacy_12 = parts[..12].join(" ");
+    let parsed = parse_policy_result(&legacy_12).unwrap();
+    assert_eq!(parsed.2.opacity, None);
+    assert!(!parsed.2.pinned);
+    let bad_pin = format!("{} 2", parts[..14].join(" "));
+    assert!(parse_policy_result(&bad_pin).is_err());
+    let bad_count = format!("{} extra", line);
+    assert!(parse_policy_result(&bad_count).is_err());
 }
 
 #[cfg(feature = "lab-hooks")]
@@ -5101,6 +5589,7 @@ fn authority_pre_map_policy_applies_and_falls_back_bounded() {
         border_size: Some(0),
         no_initial_focus: false,
         opacity: None,
+        pinned: false,
         unsupported: 2,
     };
     let reply = encode_policy_result(request.token, request.generation, &result).unwrap();

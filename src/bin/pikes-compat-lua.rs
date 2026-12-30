@@ -21,6 +21,8 @@ mod ctl;
 mod policy;
 #[path = "../compat_adapter/protocol.rs"]
 mod protocol;
+#[path = "../compat_adapter/rule_expr.rs"]
+mod rule_expr;
 #[path = "../compat_adapter/rule_match.rs"]
 mod rule_match;
 #[path = "../compat_adapter/state.rs"]
@@ -193,7 +195,7 @@ fn log_escape(value: &str) -> String {
             c if c.is_control() => out.push('?'),
             c => out.push(c),
         }
-        if out.len() >= 320 {
+        if out.len() >= 640 {
             out.push('…');
             break;
         }
@@ -1086,7 +1088,7 @@ impl Adapter {
                 .map(|(key, count)| format!("{}:{count}", &key["window_rule_unsupported_".len()..]))
                 .collect::<Vec<_>>()
                 .join(",");
-            let bounded = bounded_utf8(&reasons, 320);
+            let bounded = bounded_utf8(&reasons, 640);
             self.logger.log(&format!(
                 "event rule_unsupported total={unsupported} reasons={bounded}"
             ));
@@ -1788,8 +1790,16 @@ impl Adapter {
                 return;
             }
         };
-        let result =
-            policy::evaluate_with_tags(&self.rules, &request.class, &request.title, &request.tags);
+        let result = match policy::evaluate_request(&self.rules, &request) {
+            Ok(result) => result,
+            Err(reason) => {
+                self.logger.log(&format!(
+                    "event policy_request_rejected token={} gen={} reason={reason}",
+                    request.token, request.generation
+                ));
+                return;
+            }
+        };
         let response = match encode_policy_result(request.token, request.generation, &result) {
             Ok(response) => response,
             Err(_) => {

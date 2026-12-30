@@ -950,6 +950,20 @@ function hl.window_rule(spec)
     end
     return nil
   end
+  local function expr_value(value)
+    if type(value) ~= "string" or #value == 0 or #value > 64 then
+      return nil
+    end
+    for i = 1, #value do
+      local b = value:byte(i)
+      local ok = (b >= 48 and b <= 57) or (b >= 65 and b <= 90) or (b >= 97 and b <= 122)
+        or b == 95 or b == 46 or b == 43 or b == 45 or b == 42 or b == 47 or b == 40 or b == 41 or b == 44 or b == 32
+      if not ok then
+        return nil
+      end
+    end
+    return value
+  end
   local function opacity_value(value)
     if type(value) ~= "string" or #value == 0 or #value > 64 then return nil end
     local parts = {}
@@ -971,8 +985,9 @@ function hl.window_rule(spec)
     if numbers ~= 2 then return nil end
     return table.concat(parts, " ")
   end
-  local float_v, center_v, full_v, max_v, nofocus_v = "", "", "", "", ""
+  local float_v, center_v, full_v, max_v, nofocus_v, pin_v = "", "", "", "", "", ""
   local size_v, move_v, border_v, tile_v, opacity_v = "", "", "", "", ""
+  local size_expr_v, move_expr_v = "", ""
   local tag_v = text(spec.tag)
   if spec.tag ~= nil and type(spec.tag) ~= "string" then
     reject("tag")
@@ -989,6 +1004,8 @@ function hl.window_rule(spec)
         max_v = bool_value(value, "maximize")
       elseif key == "no_initial_focus" then
         nofocus_v = bool_value(value, "no_initial_focus")
+      elseif key == "pin" then
+        pin_v = bool_value(value, "pin")
       elseif key == "opacity" then
         local parsed = opacity_value(value)
         if parsed ~= nil then
@@ -1021,10 +1038,20 @@ function hl.window_rule(spec)
             else
               move_v = field
             end
-          elseif type(value[1]) == "string" or type(value[2]) == "string" then
-            reject(key .. "_expression")
           else
-            reject(key .. "_invalid")
+            local ea = a ~= nil and string.format("%d", a) or expr_value(value[1])
+            local eb = b ~= nil and string.format("%d", b) or expr_value(value[2])
+            if ea ~= nil and eb ~= nil then
+              if is_size then
+                size_expr_v = ea .. "|" .. eb
+              else
+                move_expr_v = ea .. "|" .. eb
+              end
+            elseif type(value[1]) == "string" or type(value[2]) == "string" then
+              reject(key .. "_expression")
+            else
+              reject(key .. "_invalid")
+            end
           end
         else
           reject(key .. "_invalid")
@@ -1052,6 +1079,9 @@ function hl.window_rule(spec)
     tile_v,
     tostring(unsupported),
     opacity_v,
+    esc(size_expr_v),
+    esc(move_expr_v),
+    esc(pin_v),
   }, "\t"))
 end
 

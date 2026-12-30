@@ -3926,3 +3926,46 @@ D56/D58/D59/D61/D62/D63/D64/D65/D66/D67/D68/D73/D82/D83/D84/D85/D86/D87/D88/D89/
   6/0, usability ×2, working-day ×2 28/12/6/0, omarchy 9/0, lock 4/0, wm
   2/0, capture 1/0. See `docs/decisions.md` D208, `docs/evidence.md` D208
   and `docs/contracts.md` §109.
+
+## D209 measured addition — bounded window-rule expressions and pin
+
+- **Scope.** External Lua shim closed expression envelope + escaped
+  `size_expr`/`move_expr`/`pin` fields (20-field rule line, parser accepts
+  6/16/17/19/20); pure `compat_adapter/rule_expr.rs` bounded recursive-
+  descent evaluator with deterministic round-half-away-from-zero; policy
+  size-before-move/window_w-h, last-rule-wins pin and monitor-dimension wire
+  fields; authority floating-only rule pin. No new crate/dependency, no Lua
+  file split, no diagnose schema change (`field_count=76`).
+- **Measured fresh bounded lab (`budget-1798599934` PASS,
+  `memory.peak=1,315,520,512 B`, duration 62 s, oom_kill=0;
+  `footprint-1798600197` `budget_verdict=yes`, peak 89,288,704 B,
+  oom_kill=0; `test-1798600265` 684/0/55, peak 462,843,904 B, 56 s).**
+  Authority **47,328/47,600 SLOC** in 49 files (`session/mod.rs` raw
+  6,906/6,920; `core/wm.rs` 2,986; `session/adapter_ipc.rs` 2,260); adapter
+  Rust **10,206/10,400** (`rule_expr.rs` 299, `protocol.rs` 2,411,
+  `pikes-compat-lua.rs` 2,376, `hypr_ipc.rs` 1,454,
+  `pikes-compat-hypr.rs` 1,371, `state.rs` 1,020, `hyprctl.rs` 529); Lua
+  shim **1,827/1,835** lines in the single file; renderer 2,032/2,075;
+  nested 1,268/1,300; client presentation 3,166/3,300; deployment
+  **64,000/64,700** SLOC (47,328+2,032+1,268+10,206+3,166). Authority
+  unstripped **37,705,136/38,100,000 B** and stripped **4,435,664/
+  4,470,000 B**; deployment stripped **6,121,392/6,210,000 B**; Lua adapter
+  unstripped **5,789,256/5,800,000 B** and stripped **1,040,392/
+  1,048,576 B**; Hyprland adapter unstripped **2,598,208/2,650,000 B** and
+  stripped **645,336/660,000 B**; ready RSS 4,904/6,144 KiB (budget) and
+  baseline 4,920/6,144 KiB (footprint); idle CPU 0 ns / 0 ctx; deps 64
+  normal / 70 all / 125 lock; `prod_diagnose_bytes=1815`.
+- **Deliberate measured ceiling revision (~1.9% headroom, after
+  consolidation).** `ADAPTER_RUST_SLOC_BUDGET` 9,900 -> **10,400**
+  (10,206 measured, 194 headroom) for the pure closed rule-expression
+  evaluator/parser and monitor/pin policy wire fields; duplicated policy tag
+  parsing and size/move resolution were consolidated before measurement. All
+  other ceilings (authority SLOC/binary, Lua shim, renderer/nested/client,
+  deployment SLOC/binary, adapter/Hyprland binaries, dependencies, RSS) are
+  unchanged and passing. No code was moved/excluded, no Lua shim split, no
+  minification, no new crate/dependency/package and no diagnose field was
+  added. Fresh validation: `test-1798600265` 684/0/55,
+  `lua-adapter-court-1798600022` 6/0, `omarchy-court-1798600043` 9/0,
+  working-day ×2 `1798600137`/`1798600167` 29/12/6/0 across 47. See
+  `docs/decisions.md` D209, `docs/evidence.md` D209 and `docs/contracts.md`
+  §110.

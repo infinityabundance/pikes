@@ -165,6 +165,8 @@ pub struct WindowPolicy {
     pub no_initial_focus: bool,
     /// Optional rule opacity `(active, inactive)` in thousandths.
     pub opacity: Option<(u16, u16)>,
+    /// Rule pin request; applied only when the window is also floating.
+    pub pinned: bool,
 }
 
 /// Closed tag-name validation shared by authority acceptance and snapshots.
@@ -2328,7 +2330,7 @@ impl Wm {
             WindowMeta {
                 workspace,
                 floating: policy.floating,
-                pinned: false,
+                pinned: policy.pinned && policy.floating,
                 fullscreen: FullscreenMode::None,
                 tags,
                 float_size: policy.size,
@@ -6178,5 +6180,47 @@ mod tests {
         let too_many: Vec<String> = (0..9).map(|i| format!("tag{i}*")).collect();
         assert!(!wm.apply_window_rule_eval(key, &too_many, None));
         assert_eq!(wm.window_tags(key).len(), 3);
+    }
+
+    #[test]
+    fn rule_policy_pin_is_floating_only_and_visible_across_workspaces() {
+        let output = TileRect::new(0, 0, OUTPUT_WIDTH, OUTPUT_HEIGHT);
+        let mut wm = Wm::new();
+        let pinned = WindowPolicy {
+            floating: true,
+            pinned: true,
+            size: Some((38, 43)),
+            move_to: Some((242, 157)),
+            ..WindowPolicy::default()
+        };
+        assert!(wm.map_window_with_policy_in(key(1), output, output, &pinned));
+        assert!(wm.is_pinned(key(1)));
+        assert!(wm.is_floating(key(1)));
+        assert_eq!(
+            wm.rect_for(key(1), output, output),
+            Some(TileRect::new(242, 157, 38, 43))
+        );
+        assert!(wm.apply_command(WmCommand::SwitchWorkspace(1)).changed());
+        assert!(wm.is_visible(key(1)));
+        assert_eq!(
+            wm.rect_for(key(1), output, output),
+            Some(TileRect::new(242, 157, 38, 43))
+        );
+
+        let unpinned_float = WindowPolicy {
+            floating: true,
+            pinned: false,
+            ..WindowPolicy::default()
+        };
+        assert!(wm.map_window_with_policy_in(key(2), output, output, &unpinned_float));
+        assert!(!wm.is_pinned(key(2)));
+        let tiled_pin = WindowPolicy {
+            floating: false,
+            pinned: true,
+            ..WindowPolicy::default()
+        };
+        assert!(wm.map_window_with_policy_in(key(3), output, output, &tiled_pin));
+        assert!(!wm.is_pinned(key(3)));
+        assert!(!wm.is_floating(key(3)));
     }
 }

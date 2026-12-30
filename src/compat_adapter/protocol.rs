@@ -27,6 +27,8 @@ pub const MAX_WORKSPACE_SLOTS: u32 = 10;
 pub const MAX_ACTION_DIM: u32 = 16384;
 pub const MAX_WINDOW_RULES: usize = 512;
 pub const MAX_RULE_FIELD_BYTES: usize = 1024;
+pub const MAX_RULE_EXPR_BYTES: usize = 64;
+pub const MAX_POLICY_MONITOR_DIM: u32 = 16384;
 pub const MAX_RULE_TAGS: usize = 8;
 pub const MAX_RULE_TAG_BYTES: usize = 32;
 pub const MAX_RULE_TAG_TOTAL_BYTES: usize = 120;
@@ -368,6 +370,9 @@ pub struct RuleProps {
     pub no_initial_focus: Option<bool>,
     pub tile: bool,
     pub opacity: Option<RuleOpacity>,
+    pub size_expr: Option<(String, String)>,
+    pub move_expr: Option<(String, String)>,
+    pub pin: Option<bool>,
     pub unsupported: u32,
 }
 
@@ -1047,8 +1052,36 @@ pub fn parse_rule_opacity(text: &str) -> Result<Option<RuleOpacity>, String> {
     }))
 }
 
+/// Closed character/length envelope for one rule size/move expression
+/// component. Grammar validation and evaluation stay in the adapter.
+pub fn valid_rule_expr_text(text: &str) -> bool {
+    !text.is_empty()
+        && text.len() <= MAX_RULE_EXPR_BYTES
+        && text.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(
+                    b,
+                    b'_' | b' ' | b'.' | b'+' | b'-' | b'*' | b'/' | b'(' | b')' | b','
+                )
+        })
+}
+
+fn parse_rule_expr_pair(value: &str) -> Result<Option<(String, String)>, String> {
+    if value.is_empty() {
+        return Ok(None);
+    }
+    let mut parts = value.split('|');
+    let (Some(first), Some(second), None) = (parts.next(), parts.next(), parts.next()) else {
+        return Err("invalid rule expression pair".to_string());
+    };
+    if !valid_rule_expr_text(first) || !valid_rule_expr_text(second) {
+        return Err("invalid rule expression".to_string());
+    }
+    Ok(Some((first.to_string(), second.to_string())))
+}
+
 fn parse_rule_fields(fields: &[&str]) -> Result<WindowRule, String> {
-    if fields.len() != 6 && fields.len() != 16 && fields.len() != 17 {
+    if !matches!(fields.len(), 6 | 16 | 17 | 19 | 20) {
         return Err("malformed shim rule record".to_string());
     }
     let field = |i: usize| unescape(fields[i], MAX_RULE_FIELD_BYTES);
@@ -1075,6 +1108,9 @@ fn parse_rule_fields(fields: &[&str]) -> Result<WindowRule, String> {
         return Ok(rule);
     }
     let text = |i: usize| unescape(fields[i], 64);
+    let expr_field = |i: usize| unescape(fields[i], MAX_RULE_EXPR_BYTES * 2 + 1);
+    let has_exprs = fields.len() >= 19;
+    let has_pin = fields.len() == 20;
     let props = RuleProps {
         float: parse_rule_bool(&text(6)?)?,
         center: parse_rule_bool(&text(7)?)?,
@@ -1100,8 +1136,23 @@ fn parse_rule_fields(fields: &[&str]) -> Result<WindowRule, String> {
             "1" => true,
             _ => return Err("invalid rule tile".to_string()),
         },
-        opacity: if fields.len() == 17 {
+        opacity: if fields.len() >= 17 {
             parse_rule_opacity(&text(16)?)?
+        } else {
+            None
+        },
+        size_expr: if has_exprs {
+            parse_rule_expr_pair(&expr_field(17)?)?
+        } else {
+            None
+        },
+        move_expr: if has_exprs {
+            parse_rule_expr_pair(&expr_field(18)?)?
+        } else {
+            None
+        },
+        pin: if has_pin {
+            parse_rule_bool(&text(19)?)?
         } else {
             None
         },
@@ -1161,6 +1212,7 @@ pub struct PolicyResult {
     pub border_size: Option<u32>,
     pub no_initial_focus: bool,
     pub opacity: Option<(u16, u16)>,
+    pub pinned: bool,
     pub unsupported: u32,
 }
 
@@ -1172,6 +1224,7 @@ pub struct PolicyRequest {
     pub class: String,
     pub title: String,
     pub tags: Vec<String>,
+    pub monitor: Option<(u32, u32)>,
 }
 
 pub fn valid_rule_tag(tag: &str) -> bool {
@@ -1243,14 +1296,65 @@ fn parse_positive_u64(raw: &str, what: &str) -> Result<u64, String> {
     Ok(value)
 }
 
+fn parse_policy_tags(text: &str) -> Result<Vec<String>, String> {
+    let mut tags = Vec::new();
+    if text.is_empty() {
+        return Ok(tags);
+    }
+    let mut total = 0usize;
+    for tag in text.split(',') {
+        if !valid_rule_tag(tag) {
+            return Err("invalid policy tag".to_string());
+        }
+        total = total.saturating_add(tag.len());
+        if tags.len() >= MAX_RULE_TAGS || total > MAX_RULE_TAG_TOTAL_BYTES {
+            return Err("policy tags too large".to_string());
+        }
+        if !tags.iter().any(|existing| existing == tag) {
+            tags.push(tag.to_string());
+        }
+    }
+    Ok(tags)
+}
+
+fn parse_policy_monitor_dim(raw: &str) -> Result<u32, String> {
+    if raw.is_empty()
+        || raw.len() > 5
+        || !raw.bytes().all(|b| b.is_ascii_digit())
+        || (raw.len() > 1 && raw.starts_with('0'))
+    {
+        return Err("invalid policy monitor dimension".to_string());
+    }
+    let value: u32 = raw
+        .parse()
+        .map_err(|_| "invalid policy monitor dimension".to_string())?;
+    if value == 0 || value > MAX_POLICY_MONITOR_DIM {
+        return Err("policy monitor dimension out of range".to_string());
+    }
+    Ok(value)
+}
+
+fn validate_policy_monitor(monitor_w: u32, monitor_h: u32) -> Result<(), String> {
+    if monitor_w == 0
+        || monitor_h == 0
+        || monitor_w > MAX_POLICY_MONITOR_DIM
+        || monitor_h > MAX_POLICY_MONITOR_DIM
+    {
+        return Err("invalid policy monitor dimensions".to_string());
+    }
+    Ok(())
+}
+
 /// Encode one bounded authority -> adapter pre-map policy query:
-/// `policy? <token> <generation> <workspace> <class-hex> <title-hex>`.
+/// `policy? <token> <generation> <workspace> <class-hex> <title-hex> <monitor_w> <monitor_h>`.
 pub fn encode_policy_request(
     token: u64,
     generation: u64,
     workspace: u32,
     class: &str,
     title: &str,
+    monitor_w: u32,
+    monitor_h: u32,
 ) -> Result<String, String> {
     if token == 0 || generation == 0 {
         return Err("invalid policy token".to_string());
@@ -1258,13 +1362,15 @@ pub fn encode_policy_request(
     if workspace == 0 || workspace > MAX_POLICY_WORKSPACE {
         return Err("invalid policy workspace".to_string());
     }
+    validate_policy_monitor(monitor_w, monitor_h)?;
     let class_hex = encode_hex_field(class, MAX_POLICY_CLASS_BYTES)?;
     let title_hex = encode_hex_field(title, MAX_POLICY_TITLE_BYTES)?;
     Ok(format!(
-        "policy? {token} {generation} {workspace} {class_hex} {title_hex}"
+        "policy? {token} {generation} {workspace} {class_hex} {title_hex} {monitor_w} {monitor_h}"
     ))
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn encode_policy_request_with_tags(
     token: u64,
     generation: u64,
@@ -1272,6 +1378,8 @@ pub fn encode_policy_request_with_tags(
     class: &str,
     title: &str,
     tags: &[String],
+    monitor_w: u32,
+    monitor_h: u32,
 ) -> Result<String, String> {
     if token == 0 || generation == 0 {
         return Err("invalid policy token".to_string());
@@ -1279,6 +1387,7 @@ pub fn encode_policy_request_with_tags(
     if workspace == 0 || workspace > MAX_POLICY_WORKSPACE {
         return Err("invalid policy workspace".to_string());
     }
+    validate_policy_monitor(monitor_w, monitor_h)?;
     let class_hex = encode_hex_field(class, MAX_POLICY_CLASS_BYTES)?;
     let title_hex = encode_hex_field(title, MAX_POLICY_TITLE_BYTES)?;
     let mut total = 0usize;
@@ -1293,13 +1402,13 @@ pub fn encode_policy_request_with_tags(
     }
     let tags_hex = encode_hex_field(&tags.join(","), MAX_RULE_TAG_TOTAL_BYTES)?;
     Ok(format!(
-        "policy? {token} {generation} {workspace} {class_hex} {title_hex} {tags_hex}"
+        "policy? {token} {generation} {workspace} {class_hex} {title_hex} {tags_hex} {monitor_w} {monitor_h}"
     ))
 }
 
 pub fn parse_policy_request(line: &str) -> Result<PolicyRequest, String> {
     let fields: Vec<&str> = line.split_whitespace().collect();
-    if (fields.len() != 6 && fields.len() != 7) || fields[0] != "policy?" {
+    if !(6..=9).contains(&fields.len()) || fields[0] != "policy?" {
         return Err("malformed policy request".to_string());
     }
     let token = parse_positive_u64(fields[1], "token")?;
@@ -1314,25 +1423,26 @@ pub fn parse_policy_request(line: &str) -> Result<PolicyRequest, String> {
     if workspace == 0 || workspace > MAX_POLICY_WORKSPACE {
         return Err("policy workspace out of range".to_string());
     }
-    let mut tags = Vec::new();
-    if fields.len() == 7 {
-        let tags_text = decode_hex_field(fields[6], MAX_RULE_TAG_TOTAL_BYTES, true)?;
-        if !tags_text.is_empty() {
-            let mut total = 0usize;
-            for tag in tags_text.split(',') {
-                if !valid_rule_tag(tag) {
-                    return Err("invalid policy tag".to_string());
-                }
-                total = total.saturating_add(tag.len());
-                if tags.len() >= MAX_RULE_TAGS || total > MAX_RULE_TAG_TOTAL_BYTES {
-                    return Err("policy tags too large".to_string());
-                }
-                if !tags.iter().any(|existing| existing == tag) {
-                    tags.push(tag.to_string());
-                }
-            }
-        }
-    }
+    let tags = if fields.len() == 7 || fields.len() == 9 {
+        parse_policy_tags(&decode_hex_field(
+            fields[6],
+            MAX_RULE_TAG_TOTAL_BYTES,
+            true,
+        )?)?
+    } else {
+        Vec::new()
+    };
+    let monitor = match fields.len() {
+        6 | 7 => None,
+        8 => Some((
+            parse_policy_monitor_dim(fields[6])?,
+            parse_policy_monitor_dim(fields[7])?,
+        )),
+        _ => Some((
+            parse_policy_monitor_dim(fields[7])?,
+            parse_policy_monitor_dim(fields[8])?,
+        )),
+    };
     Ok(PolicyRequest {
         token,
         generation,
@@ -1340,6 +1450,7 @@ pub fn parse_policy_request(line: &str) -> Result<PolicyRequest, String> {
         class: decode_hex_field(fields[4], MAX_POLICY_CLASS_BYTES, true)?,
         title: decode_hex_field(fields[5], MAX_POLICY_TITLE_BYTES, true)?,
         tags,
+        monitor,
     })
 }
 
@@ -1382,7 +1493,7 @@ pub fn validate_policy_result(result: &PolicyResult) -> Result<(), String> {
 }
 
 /// Encode one closed adapter -> authority policy result:
-/// `policy <token> <generation> <tags-hex> <float> <center> <size> <move> <mode> <border> <focus> <unsupported>`.
+/// `policy <token> <generation> <tags-hex> <float> <center> <size> <move> <mode> <border> <focus> <unsupported> <opacity-active> <opacity-inactive> <pinned>`.
 pub fn encode_policy_result(
     token: u64,
     generation: u64,
@@ -1410,34 +1521,28 @@ pub fn encode_policy_result(
         None => ("-".to_string(), "-".to_string()),
     };
     Ok(format!(
-        "policy {token} {generation} {tags} {} {} {size} {move_to} {} {border} {} {} {opacity_active} {opacity_inactive}",
+        "policy {token} {generation} {tags} {} {} {size} {move_to} {} {border} {} {} {opacity_active} {opacity_inactive} {}",
         u8::from(result.floating),
         u8::from(result.center),
         result.mode.as_u8(),
         u8::from(result.no_initial_focus),
         result.unsupported,
+        u8::from(result.pinned),
     ))
 }
 
 pub fn parse_policy_result(line: &str) -> Result<(u64, u64, PolicyResult), String> {
     let fields: Vec<&str> = line.split_whitespace().collect();
-    if (fields.len() != 12 && fields.len() != 14) || fields[0] != "policy" {
+    if !matches!(fields.len(), 12 | 14 | 15) || fields[0] != "policy" {
         return Err("malformed policy result".to_string());
     }
     let token = parse_positive_u64(fields[1], "token")?;
     let generation = parse_positive_u64(fields[2], "generation")?;
-    let tags_text = decode_hex_field(fields[3], MAX_RULE_TAG_TOTAL_BYTES, true)?;
-    let mut tags = Vec::new();
-    if !tags_text.is_empty() {
-        for tag in tags_text.split(',') {
-            if !valid_rule_tag(tag) {
-                return Err("invalid policy tag".to_string());
-            }
-            if !tags.iter().any(|existing| existing == tag) {
-                tags.push(tag.to_string());
-            }
-        }
-    }
+    let tags = parse_policy_tags(&decode_hex_field(
+        fields[3],
+        MAX_RULE_TAG_TOTAL_BYTES,
+        true,
+    )?)?;
     let bool01 = |raw: &str, what: &str| -> Result<bool, String> {
         match raw {
             "0" => Ok(false),
@@ -1483,7 +1588,7 @@ pub fn parse_policy_result(line: &str) -> Result<(u64, u64, PolicyResult), Strin
         }
         n
     };
-    let opacity = if fields.len() == 14 {
+    let opacity = if fields.len() >= 14 {
         match (fields[12], fields[13]) {
             ("-", "-") => None,
             (active_raw, inactive_raw) => {
@@ -1511,6 +1616,11 @@ pub fn parse_policy_result(line: &str) -> Result<(u64, u64, PolicyResult), Strin
     } else {
         None
     };
+    let pinned = if fields.len() == 15 {
+        bool01(fields[14], "pinned")?
+    } else {
+        false
+    };
     let result = PolicyResult {
         tags,
         floating: bool01(fields[4], "floating")?,
@@ -1521,6 +1631,7 @@ pub fn parse_policy_result(line: &str) -> Result<(u64, u64, PolicyResult), Strin
         border_size,
         no_initial_focus: bool01(fields[10], "focus")?,
         opacity,
+        pinned,
         unsupported,
     };
     validate_policy_result(&result)?;

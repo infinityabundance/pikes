@@ -15635,3 +15635,111 @@ no host devices, no Python). Artifacts are fresh under `lab/artifacts/`.
   Remaining unverified/non-claims: physical GPU/DRM/seat/login, multi-output,
   general hyprctl eval/shell/Lua execution, arbitrary diagnostics/model
   actions; same bounded software-headless scope as D206/D207.
+
+## D209 — bounded window-rule size/move expressions and pin evidence
+
+- **Change.** `src/compat_adapter/hl_shim.lua` validates the closed two-
+  component expression envelope (1..=64 bytes, `[0-9A-Za-z_ . + - * / ( ) ,]`,
+  no control/tab) and appends escaped `size_expr`, `move_expr`, `pin` fields
+  to the rule line (20 fields; literal integer pairs unchanged; malformed
+  shape/chars/length still counts `size_expression`/`move_expression`/
+  `_invalid`, non-boolean pin counts `pin`). New pure
+  `src/compat_adapter/rule_expr.rs` (299 SLOC) implements the bounded
+  recursive-descent `f64` grammar and deterministic round-half-away-from-zero;
+  `src/compat_adapter/protocol.rs` accepts 6/16/17/19/20 field rules and
+  6..=9 policy requests (explicit monitor dimensions 1..=16384; legacy 6/7
+  report `monitor=None`) and emits/parses 15-field policy results with
+  `pinned` (legacy 12/14 default false); `policy.rs` resolves size before
+  move (window_w/h from resolved size, 0/0 absent), last matching rule wins
+  per property, invalid/out-of-range winning expression adds one unsupported
+  and ignores just that property, and legacy requests fail closed via
+  `evaluate_request`; `pikes-compat-lua.rs::handle_policy_line` rejects
+  legacy requests with bounded `event policy_request_rejected token=N gen=G
+  reason=missing_monitor` (no reply) and uses the adapter's 640-byte bounded
+  log cap so the full rule-unsupported reason line is available.
+  `src/session/adapter_ipc.rs` + `src/session/wm.rs` send current output
+  logical monitor width/height on all three pre-map/policy-eval call sites
+  and parse 12/14/15 results into `WindowPolicy` with `pinned`;
+  `src/core/wm.rs` applies `policy.pinned && policy.floating` at map and adds
+  a pure floating-only pin visibility unit test. `tests/fixtures/gtk_app.c`
+  adds optional `--app-id NAME`/`--title TEXT` preserving existing defaults
+  and argv.
+- **Tests.** `tests/compat_lua_adapter.rs` adds
+  `rule_expression_grammar_limits_rounding_and_pinned_values_are_bounded`,
+  `rule_lines_19_and_20_fields_parse_expressions_and_pin_bounded`,
+  `ordered_policy_evaluates_size_move_expressions_pin_and_window_size`, and
+  `policy_request_monitor_dimensions_and_legacy_fail_closed_are_bounded`
+  (webcam small 320x240 -> size 38x43/move 242x157; medium/large; pip window
+  600x338 -> -320x10 and -320x-138; workspace-modes min/max -> 205x163 and
+  58x38; 19/20-field parsing, bounds, invalid syntax unsupported counting,
+  pin last-rule-wins, legacy fail-closed, 6..9/12-14-15 roundtrips), and
+  `core/wm.rs` adds `rule_policy_pin_is_floating_only_and_visible_across_
+  workspaces`; default suite is `test-1798600265` **684 passed / 0 failed /
+  55 ignored** (memory.peak 462,843,904 B, duration 56 s, oom_kill=0,
+  `field_count=76`).
+- **Real pinned proof.** New working-day scenario `window_rule_expressions`
+  runs the unmodified pinned Omarchy config through the real external Lua
+  5.5.1 adapter + real external Hyprland adapter + real GTK3/foot fixtures.
+  A focused `d209-focus-foot` maps first; real `WebcamOverlay-small` with
+  title `WebcamOverlay` (`--app-id`/`--title`) then maps with outer rule
+  geometry `242,157,38x43` (pinned config border 2 => authority layout inner
+  `244,159,34x39`, usable area verified `0,0,320x240`), `pinned=true` and
+  `floating=true` in `hyprctl clients -j`, foot focus retained
+  (`no_initial_focus`), pinned webcam visible with exact pixels on workspace 2
+  while foot hides, and layout/pin/floating/focus/pixels preserved across
+  worker SIGKILL (`frame_exact=true`, `worker_pid_changed=true`). Fresh real
+  pinned `rule_unsupported total=36` (was 47): `decorate:1,
+  focus_on_activate:1,idle_inhibit:6,keep_aspect_ratio:2,match_content:1,
+  match_float:1,match_fullscreen:1,match_pin:1,match_xwayland:1,no_anim:1,
+  no_blur:1,no_dim:1,no_follow_mouse:2,no_screen_share:3,no_shadow:1,
+  rounding:1,scroll_touchpad:6,stay_focused:2,suppress_event:2,workspace:1`;
+  pinned base has no `pin`/`size_expression`/`move_expression` reason, and
+  the existing `window_rule_policy` scenario (pinned+7 closed test rules,
+  `rules=81`) reports `total=38` with no pin/expression/opacity reason;
+  `window_rule_unsupported` remains an honest SKIP for the remaining fields.
+- **Fresh sequential bounded-lab validation (all oom_kill=0, swap 0, CPUs 2,
+  PIDs 256; effective memory.max was reduced by the lab headroom guard when
+  host available RAM was below the 16 GiB request).** `doctor-1798600332`
+  PASS (host available 13.26 GiB, headroom 4.00 GiB -> effective
+  `memory.max=9944100864`, swap 0); `fmt-fix-1798600256` / `fmt-1798600260` /
+  `clippy-1798600263` PASS; `test-1798600265` PASS **684/0/55** (peak
+  462,843,904 B, 56 s); `lua-adapter-court-1798600022` PASS 6/0 (peak
+  336,015,360 B; authority fd 12/20/20, rss min/max/final 8884/11412/11412
+  KiB, adapter2_rss 3676 KiB); `omarchy-court-1798600043` PASS 9/0 (peak
+  368,361,472 B, 82 s); `working-day-court-1798600137` /
+  `-1798600167` PASS **29/12/6/0 across 47** (new `window_rule_expressions`
+  PASS, peaks 348,315,648 / 347,852,800 B, 25 s each);
+  `budget-1798599934` PASS `budget_verdict=PASS` (peak 1,315,520,512 B,
+  62 s); `footprint-1798600197` `budget_verdict=yes` (peak 89,288,704 B).
+- **Measured budget values.** Authority 47,328/47,600 SLOC in 49 files
+  (`session/mod.rs` raw 6,906/6,920; `core/wm.rs` 2,986;
+  `session/adapter_ipc.rs` 2,260); adapter Rust 10,206/10,400
+  (`rule_expr.rs` 299, `protocol.rs` 2,411, `pikes-compat-lua.rs` 2,376,
+  `hypr_ipc.rs` 1,454, `pikes-compat-hypr.rs` 1,371, `state.rs` 1,020,
+  `hyprctl.rs` 529); Lua shim 1,827/1,835 lines in the single file; renderer
+  2,032/2,075; nested 1,268/1,300; client presentation 3,166/3,300;
+  deployment 64,000/64,700 (47,328+2,032+1,268+10,206+3,166); ready RSS
+  4,904/6,144 KiB (budget) and baseline 4,920/6,144 KiB (footprint); idle
+  CPU 0 ns / 0 ctx; deps 64 normal / 70 all / 125 lock. Authority unstripped
+  37,705,136/38,100,000 B and stripped 4,435,664/4,470,000 B; deployment
+  stripped 6,121,392/6,210,000 B; Lua adapter unstripped 5,789,256/
+  5,800,000 B and stripped 1,040,392/1,048,576 B; Hyprland adapter unstripped
+  2,598,208/2,650,000 B and stripped 645,336/660,000 B; adapter `ldd` remains
+  vdso/gcc_s/libc/ld-linux (no Lua linkage); `prod_diagnose_bytes=1815`,
+  `field_count=76`.
+- **Budget disposition.** One deliberate measured revision after consolidating
+  duplicated policy tag parsing and size/move resolution: adapter Rust SLOC
+  9,900 -> 10,400 (10,206 measured, 194 headroom ~1.9%) for the essential
+  pure evaluator/parser and monitor/pin wire fields; all other ceilings are
+  unchanged and passing (authority SLOC/binary, Lua shim, renderer/nested/
+  client, deployment SLOC/binary, adapter/Hyprland binaries, dependencies,
+  ready RSS). No code was moved out of a measured boundary/excluded, no Lua
+  file was split, no minification, no new crate/dependency/package and no
+  diagnose schema field; `claim=pikes_only` software-headless 320x240 only.
+- **Remaining unverified/non-claims.** No live differential Hyprland
+  reference for rounding/window-size semantics; single 320x240 headless
+  output only (no multi-output/scaling); no workspace modes, browser/other
+  monitor-relative keys, idle_inhibit, keep_aspect_ratio/no_dim/no_anim/no_*
+  metadata, xwayland/content/modal matches, plugin/titlebar fields, blur/
+  glassy effects, arbitrary Lua/eval in authority, or physical GPU/DRM/seat/
+  login; no drop-in certification.

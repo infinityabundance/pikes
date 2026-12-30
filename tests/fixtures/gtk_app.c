@@ -208,13 +208,19 @@ static void install_css(void) {
 
 int main(int argc, char **argv) {
     const char *log_path = NULL;
+    const char *app_id = "pikes-gtk-fixture";
+    const char *title = "Pikes GTK Fixture";
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--log") == 0 && i + 1 < argc) {
             log_path = argv[++i];
+        } else if (strcmp(argv[i], "--app-id") == 0 && i + 1 < argc) {
+            app_id = argv[++i];
+        } else if (strcmp(argv[i], "--title") == 0 && i + 1 < argc) {
+            title = argv[++i];
         }
     }
     if (!log_path) {
-        fprintf(stderr, "usage: %s --log PATH\n", argv[0]);
+        fprintf(stderr, "usage: %s --log PATH [--app-id NAME] [--title TEXT]\n", argv[0]);
         return 2;
     }
     app_log = fopen(log_path, "a");
@@ -224,7 +230,7 @@ int main(int argc, char **argv) {
     }
     setvbuf(app_log, NULL, _IOLBF, 0);
 
-    g_set_prgname("pikes-gtk-fixture");
+    g_set_prgname(app_id);
     gtk_init(&argc, &argv);
     if (gtk_settings_get_default() != NULL) {
         g_object_set(gtk_settings_get_default(), "gtk-cursor-blink", FALSE, NULL);
@@ -232,7 +238,7 @@ int main(int argc, char **argv) {
     install_css();
 
     GtkWidget *window = gtk_window_new(GTK_WINDOW_TOPLEVEL);
-    gtk_window_set_title(GTK_WINDOW(window), "Pikes GTK Fixture");
+    gtk_window_set_title(GTK_WINDOW(window), title);
     gtk_window_set_decorated(GTK_WINDOW(window), FALSE);
     gtk_window_set_resizable(GTK_WINDOW(window), FALSE);
     gtk_window_set_default_size(GTK_WINDOW(window), 300, 220);

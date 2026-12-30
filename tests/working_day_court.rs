@@ -911,6 +911,16 @@ fn terminate_child_tree(child: &mut Child, pid: u32, reaped: &mut bool) {
 }
 
 fn spawn_app(sess: &SessionProc, binary: &Path, name: &str, kind: AppKind) -> AppProc {
+    spawn_app_with_args(sess, binary, name, kind, &[])
+}
+
+fn spawn_app_with_args(
+    sess: &SessionProc,
+    binary: &Path,
+    name: &str,
+    kind: AppKind,
+    extra_args: &[&str],
+) -> AppProc {
     let runtime = &sess.runtime_dir;
     let home = runtime.join(format!("{name}-home"));
     let config = home.join("config");
@@ -932,6 +942,9 @@ fn spawn_app(sess: &SessionProc, binary: &Path, name: &str, kind: AppKind) -> Ap
         .to_string();
     let mut cmd = Command::new(binary);
     cmd.arg("--log").arg(&log_path);
+    for arg in extra_args {
+        cmd.arg(arg);
+    }
     cmd.env_clear()
         .env(
             "PATH",
@@ -5399,7 +5412,10 @@ hl.window_rule({ match = { class = \"rule-unsupported\" }, size = { \"(monitor_h
         .unwrap_or("event rule_unsupported total=0")
         .to_string();
     assert!(
-        unsupported_line.contains("total=52") && unsupported_line.contains("pin:4"),
+        unsupported_line.contains("total=38")
+            && !unsupported_line.contains(",pin:")
+            && !unsupported_line.contains("size_expression")
+            && !unsupported_line.contains("move_expression"),
         "unsupported rule property report: {unsupported_line}"
     );
     assert!(
@@ -5714,7 +5730,7 @@ hl.window_rule({ match = { class = \"rule-unsupported\" }, size = { \"(monitor_h
         t_rules.elapsed().as_millis()
     ));
     lines.push(
-        "scenario=window_rule_unsupported result=SKIP reason=monitor-relative size/move expressions (webcam-overlay/PiP), pin, idle_inhibit, rounding/no_shadow/no_anim/keep_aspect_ratio/no_screen_share/no_focus, xwayland/content matches and workspace/titlebar/hyprbars fields are omitted and counted by the adapter (never approximated); opacity rules are evaluated and proven in window_transparency_toggle claim=pikes_only".to_string(),
+        "scenario=window_rule_unsupported result=SKIP reason=monitor-relative size/move expressions and pin are evaluated and proven in window_rule_expressions; idle_inhibit, rounding/no_shadow/no_anim/keep_aspect_ratio/no_screen_share/no_focus, xwayland/content matches and workspace/titlebar/hyprbars fields remain omitted and counted by the adapter (never approximated); opacity rules are evaluated and proven in window_transparency_toggle claim=pikes_only".to_string(),
     );
 
     // --- D8: persistent Lua event callbacks, live queries and closed dispatch (D200) ---
@@ -7134,6 +7150,380 @@ hl.on("window.destroy", function(window) end)
     lines.push(
         "scenario=window_glassy_toggle result=SKIP reason=pinned toggles/window-glassy.lua combines global opacity 0.75 0.75 with blur/glassy effects; blur is unsupported and not rendered, so only the closed opacity rule capability (including 0.75 formatting) is unit-tested claim=pikes_only".to_string(),
     );
+
+    // --- D9: bounded rule size/move expressions and pin (D209) ---
+    let t_rule_expr = Instant::now();
+    ctl_ok(&sess, "omarchy-workspace 1");
+    wait_until(
+        || {
+            let status = sess.status();
+            status.get("workspace").map(String::as_str) == Some("1")
+                && status.get("wm_windows").map(String::as_str) == Some("0")
+                && status.get("wm_special_active").map(String::as_str) == Some("-")
+        },
+        T,
+        "clean workspace for D209 rule expressions",
+    )
+    .expect("clean workspace for D209 rule expressions");
+    wait_quiet(&sess, "pre D209 rule expressions quiet");
+    let pinned_hyprland = Path::new(PINNED_CONFIG).join("hyprland.lua");
+    fs::copy(&pinned_hyprland, &lua_fx.config).expect("restore pinned hyprland.lua for D209");
+    assert_eq!(
+        fs::read(&pinned_hyprland).expect("read pinned hyprland.lua"),
+        fs::read(&lua_fx.config).expect("read D209 restored hyprland.lua"),
+        "D209 config must be byte-identical to unmodified pinned source"
+    );
+    lua.send_line("reload");
+    wait_log_contains(
+        &lua_log,
+        "event install_ok reload=1 gen=6 records=230 native=84 aliases=95 skipped=22 duplicate_shadows=0 globals=51",
+        "D209 pinned config install",
+    );
+    sess.wait_status(
+        |s| {
+            s.get("bindings_generation").map(String::as_str) == Some("6")
+                && s.get("adapter_rules").map(String::as_str) == Some("74")
+        },
+        T,
+        "D209 pinned adapter ready",
+    );
+    let d209_rule_line = lua
+        .log_text()
+        .lines()
+        .rev()
+        .find(|line| line.starts_with("event rule_unsupported"))
+        .unwrap_or("event rule_unsupported total=0")
+        .to_string();
+    assert!(
+        !d209_rule_line.contains(",pin:")
+            && !d209_rule_line.contains("size_expression")
+            && !d209_rule_line.contains("move_expression"),
+        "D209 pin and size/move expressions must be supported: {d209_rule_line}"
+    );
+    assert!(
+        !d209_rule_line.contains("opacity"),
+        "D209 opacity must remain supported: {d209_rule_line}"
+    );
+    let d209_rule_total = d209_rule_line
+        .split_whitespace()
+        .find_map(|token| token.strip_prefix("total="))
+        .unwrap_or("0")
+        .to_string();
+    let d209_reasons = d209_rule_line
+        .split("reasons=")
+        .nth(1)
+        .unwrap_or("-")
+        .to_string();
+    assert_eq!(
+        d209_rule_total, "36",
+        "D209 real pinned unsupported rule count: {d209_rule_line}"
+    );
+    let usable = parse_usable_area(&sess.status()).expect("D209 usable area");
+    assert_eq!(
+        usable,
+        (0, 0, OUTPUT_WIDTH, OUTPUT_HEIGHT),
+        "D209 expects the unbounded 320x240 lab output without reserved layer area"
+    );
+    let expected_outer = (242i32, 157i32, 38u32, 43u32);
+    let border = sess
+        .status()
+        .get("wm_border_size")
+        .and_then(|value| value.parse::<u32>().ok())
+        .expect("D209 pinned config border size");
+    assert_eq!(border, 2, "D209 pinned config border size");
+    let expected_geom = (
+        expected_outer.0 + border as i32,
+        expected_outer.1 + border as i32,
+        expected_outer.2 - 2 * border,
+        expected_outer.3 - 2 * border,
+    );
+    let d209_sig = "d209-expressions";
+    let mut d209_hypr = HyprAdapterProc::spawn(&sess, d209_sig);
+    assert_eq!(d209_hypr.request("j/status"), HYPR_STATUS_JSON);
+    let d209_ctx = RealShellCtx::new(&sess);
+    let d209_hyprctl = d209_ctx.bin_dir.join("hyprctl");
+
+    let mut d209_foot = spawn_terminal_keys_app(
+        &sess,
+        &terminal_bin,
+        "d209-focus-foot",
+        Some("d209-focus-foot"),
+    );
+    wait_terminal_ready(&mut d209_foot, APP_T);
+    wait_until(
+        || find_window(&sess, "d209-focus-foot").is_some(),
+        APP_T,
+        "D209 focused foot mapped",
+    )
+    .expect("D209 focused foot mapped");
+    let d209_foot_entry = wait_window(&sess, "d209-focus-foot", APP_T);
+    let d209_foot_key = str_field(&d209_foot_entry, "key").to_string();
+    focus_app(&sess, "d209-focus-foot");
+    wait_focus(&sess, &d209_foot_key, "D209 focus foot focused");
+    wait_quiet(&sess, "D209 focus foot quiet");
+
+    let mut d209_webcam = spawn_app_with_args(
+        &sess,
+        &gtk_bin,
+        "d209-webcam",
+        AppKind::Gtk,
+        &[
+            "--app-id",
+            "WebcamOverlay-small",
+            "--title",
+            "WebcamOverlay",
+        ],
+    );
+    wait_log_line(&mut d209_webcam, "ready", APP_T);
+    let webcam_entry = wait_window(&sess, "WebcamOverlay-small", APP_T);
+    assert_eq!(str_field(&webcam_entry, "title"), "WebcamOverlay");
+    let webcam_key = str_field(&webcam_entry, "key").to_string();
+    let webcam_id = u64_field(&webcam_entry, "window_id");
+    let webcam_addr = format!("0x{webcam_id:x}");
+    wait_until(
+        || {
+            parse_wm_layout(&sess.status()).is_ok_and(|layout| {
+                layout.iter().any(|entry| {
+                    entry.key() == webcam_key
+                        && entry.visible
+                        && (entry.x, entry.y, entry.tile_w, entry.tile_h) == expected_geom
+                        && (
+                            entry.x - border as i32,
+                            entry.y - border as i32,
+                            entry.tile_w + 2 * border,
+                            entry.tile_h + 2 * border,
+                        ) == expected_outer
+                        && entry.configured_w == expected_geom.2
+                        && entry.configured_h == expected_geom.3
+                })
+            })
+        },
+        T,
+        "D209 webcam expression size/move geometry",
+    )
+    .unwrap_or_else(|e| {
+        panic!(
+            "{e}; key={webcam_key} expected_outer={expected_outer:?} expected_inner={expected_geom:?} border={border} layout={:?} state={}",
+            parse_wm_layout(&sess.status()),
+            sess.ctl("omarchy-state")
+        )
+    });
+    wait_focus(
+        &sess,
+        &d209_foot_key,
+        "D209 no_initial_focus kept first window focus",
+    );
+    wait_until(
+        || state_window_pin(&sess.ctl("omarchy-state"), &webcam_key) == Some(true),
+        T,
+        "D209 webcam rule pin true",
+    )
+    .expect("D209 webcam rule pin true");
+    let d209_state = sess.ctl("omarchy-state");
+    let webcam_meta = state_window_meta(&d209_state, &webcam_key);
+    assert_eq!(
+        webcam_meta.get(1).map(String::as_str),
+        Some("1"),
+        "D209 webcam rule float true: {d209_state}"
+    );
+    let clients_reply = run_ctx_tool(
+        &d209_ctx,
+        &d209_hyprctl,
+        &["clients", "-j"],
+        None,
+        Some(d209_sig),
+    );
+    assert!(
+        clients_reply.success && clients_reply.stderr.is_empty(),
+        "D209 hyprctl clients -j failed: stdout={:?} stderr={:?}",
+        bounded(&clients_reply.stdout),
+        bounded(&clients_reply.stderr)
+    );
+    let clients_value =
+        pikes::core::control::parse_json(clients_reply.stdout.trim_end(), 64 * 1024)
+            .expect("parse D209 hyprctl clients JSON");
+    let clients = clients_value.as_array().expect("D209 clients array");
+    let webcam_client = clients
+        .iter()
+        .find(|entry| str_field(entry, "address") == webcam_addr)
+        .unwrap_or_else(|| panic!("D209 webcam client {webcam_addr} missing"));
+    assert_eq!(
+        webcam_client.field("pinned").and_then(JsonValue::as_bool),
+        Some(true),
+        "D209 hyprctl clients -j pinned truth"
+    );
+    assert_eq!(
+        webcam_client.field("floating").and_then(JsonValue::as_bool),
+        Some(true),
+        "D209 hyprctl clients -j floating truth"
+    );
+    let foot_client = clients
+        .iter()
+        .find(|entry| str_field(entry, "class") == "d209-focus-foot")
+        .expect("D209 foot client present");
+    assert_eq!(
+        foot_client.field("pinned").and_then(JsonValue::as_bool),
+        Some(false),
+        "D209 unpinned foot remains false"
+    );
+
+    let webcam_pixel = (
+        expected_outer.0 as usize + 19,
+        expected_outer.1 as usize + 21,
+    );
+    let foot_pixel = (100usize, 100usize);
+    wait_until(
+        || {
+            sess.read_output().is_some_and(|(_, pixels)| {
+                !pixel_is_bg(&pixels, webcam_pixel.0, webcam_pixel.1)
+                    && !pixel_is_bg(&pixels, foot_pixel.0, foot_pixel.1)
+            })
+        },
+        APP_T,
+        "D209 webcam and foot pixel oracle",
+    )
+    .expect("D209 webcam and foot pixel oracle");
+    let (_, d209_ws1_pixels) =
+        wait_stable_pixels(&sess, 1, STEP_BOUND, |_| true, "D209 workspace 1 frame");
+    let d209_webcam_pixel = pixel_at(&d209_ws1_pixels, webcam_pixel.0, webcam_pixel.1);
+    assert!(!pixel_is_bg(
+        &d209_ws1_pixels,
+        webcam_pixel.0,
+        webcam_pixel.1
+    ));
+    ctl_ok(&sess, "omarchy-workspace 2");
+    wait_until(
+        || sess.status().get("workspace").map(String::as_str) == Some("2"),
+        T,
+        "D209 workspace 2",
+    )
+    .expect("D209 workspace 2");
+    wait_until(
+        || {
+            parse_wm_layout(&sess.status()).is_ok_and(|layout| {
+                layout.iter().any(|entry| {
+                    entry.key() == webcam_key
+                        && entry.workspace == 1
+                        && entry.visible
+                        && (entry.x, entry.y, entry.tile_w, entry.tile_h) == expected_geom
+                        && (
+                            entry.x - border as i32,
+                            entry.y - border as i32,
+                            entry.tile_w + 2 * border,
+                            entry.tile_h + 2 * border,
+                        ) == expected_outer
+                }) && layout.iter().any(|entry| {
+                    entry.key() == d209_foot_key && entry.workspace == 1 && !entry.visible
+                })
+            }) && sess.read_output().is_some_and(|(_, pixels)| {
+                pixel_at(&pixels, webcam_pixel.0, webcam_pixel.1) == d209_webcam_pixel
+                    && pixel_is_bg(&pixels, foot_pixel.0, foot_pixel.1)
+            })
+        },
+        T,
+        "D209 pinned webcam visible with exact pixels on workspace 2",
+    )
+    .unwrap_or_else(|e| {
+        let status = sess.status();
+        let layout = parse_wm_layout(&status).ok();
+        panic!(
+            "{e}; workspace={:?} layout={layout:?} state={}",
+            status.get("workspace"),
+            sess.ctl("omarchy-state")
+        )
+    });
+    assert_eq!(
+        state_window_pin(&sess.ctl("omarchy-state"), &webcam_key),
+        Some(true),
+        "D209 pin survives workspace switch"
+    );
+    ctl_ok(&sess, "omarchy-workspace 1");
+    wait_until(
+        || sess.status().get("workspace").map(String::as_str) == Some("1"),
+        T,
+        "D209 workspace 1 restored",
+    )
+    .expect("D209 workspace 1 restored");
+    wait_focus(&sess, &d209_foot_key, "D209 focus restored");
+    wait_quiet(&sess, "D209 workspace 1 restored quiet");
+    let (_, d209_pre_kill_pixels) =
+        wait_stable_pixels(&sess, 1, STEP_BOUND, |_| true, "D209 pre-kill stable frame");
+    assert_eq!(
+        pixel_at(&d209_pre_kill_pixels, webcam_pixel.0, webcam_pixel.1),
+        d209_webcam_pixel
+    );
+    assert!(!pixel_is_bg(
+        &d209_pre_kill_pixels,
+        foot_pixel.0,
+        foot_pixel.1
+    ));
+    let d209_pre_layout = parse_wm_layout(&sess.status()).expect("D209 pre-kill layout");
+    let d209_pre_epoch = sess.epoch();
+    sess.kill_worker(Signal::KILL);
+    let d209_recovered = sess.wait_status(
+        |s| {
+            s.get("phase").is_some_and(|v| v == "running")
+                && s.get("epoch")
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .is_some_and(|v| v > d209_pre_epoch)
+                && s.get("restoring").is_some_and(|v| v == "0")
+                && s.get("in_flight").is_some_and(|v| v == "0")
+                && s.get("pending_callbacks").is_some_and(|v| v == "0")
+        },
+        STEP_BOUND,
+        "D209 worker recovery with expression rule window",
+    );
+    assert_eq!(
+        parse_wm_layout(&d209_recovered).expect("D209 recovered layout"),
+        d209_pre_layout
+    );
+    let d209_state = sess.ctl("omarchy-state");
+    assert_eq!(
+        state_window_pin(&d209_state, &webcam_key),
+        Some(true),
+        "D209 pin preserved across worker kill"
+    );
+    assert_eq!(
+        state_window_meta(&d209_state, &webcam_key)
+            .get(1)
+            .map(String::as_str),
+        Some("1"),
+        "D209 floating preserved across worker kill"
+    );
+    let d209_new_epoch = sess.epoch();
+    let (_, d209_recovered_pixels) = wait_stable_pixels(
+        &sess,
+        d209_new_epoch,
+        STEP_BOUND,
+        |_| true,
+        "D209 recovered frame",
+    );
+    assert_eq!(d209_recovered_pixels, d209_pre_kill_pixels);
+    wait_focus(
+        &sess,
+        &d209_foot_key,
+        "D209 focus preserved across worker kill",
+    );
+    d209_webcam.assert_alive("D209 webcam after worker recovery");
+    d209_foot.assert_alive("D209 foot after worker recovery");
+    assert!(lua.alive(), "D209 Lua adapter exited");
+    assert!(d209_hypr.alive(), "D209 hypr adapter exited");
+    d209_webcam.terminate();
+    d209_foot.terminate();
+    wait_until(
+        || sess.status().get("wm_windows").map(String::as_str) == Some("0"),
+        T,
+        "D209 clients retired",
+    )
+    .expect("D209 clients retired");
+    d209_hypr.terminate();
+    lines.push(format!(
+        "scenario=window_rule_expressions result=PASS claim=pikes_only adapter=pikes-compat-lua+lua-5.5.1 hypr=pikes-compat-hypr real=gtk3-{gtk_version},foot-{foot_version} usable_area={},{},{}x{} webcam_small=242,157,38x43 inner={},{},{}x{} border={} pinned=true floating=true no_initial_focus=true workspace2_visible=true worker_kill_preserved=true worker_pid_changed=true frame_exact=true rule_unsupported_total={d209_rule_total} rule_unsupported_reasons={} ms={}",
+        usable.0, usable.1, usable.2, usable.3,
+        expected_geom.0, expected_geom.1, expected_geom.2, expected_geom.3, border,
+        d209_reasons,
+        t_rule_expr.elapsed().as_millis()
+    ));
     lua.terminate();
     sess.quit();
 }
@@ -10483,7 +10873,7 @@ fn omarchy_working_day_court_summary() {
         summary.push('\n');
     }
     write_text_artifact(&summary);
-    assert_eq!(pass, 28, "expected 28 PASS scenarios, got {pass}");
+    assert_eq!(pass, 29, "expected 29 PASS scenarios, got {pass}");
     assert!(skip >= 4, "expected honest SKIP lines");
     assert!(blocked >= 5, "expected honest BLOCKED lines");
     assert!(

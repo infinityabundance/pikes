@@ -1338,3 +1338,48 @@ working-day ×2 28/12/6/0, omarchy 9/0, lock 4/0, wm 2/0, capture 1/0,
 `budget-1798598129` PASS, `footprint-1798598196` `budget_verdict=yes`, all
 oom_kill=0, `field_count=76`. See `docs/decisions.md` D208,
 `docs/evidence.md` D208 and `docs/contracts.md` §109.
+
+**D209 bounded window-rule expression and pin update:** the closed shim rule
+line is now 20 fields (6/16/17/19 legacy accepted): integer `size`/`move`
+pairs stay literal; other components must be in-range integers or 1..=64-byte
+strings over `[0-9A-Za-z_ . + - * / ( ) ,]` (no control/tab), emitted as
+`exprA|exprB`; malformed shapes/chars/lengths keep the `size_expression`/
+`move_expression`/`_invalid` counters and non-boolean pin counts `pin`. The
+pure adapter `rule_expr.rs` recursive-descent evaluator supports only numbers
+(≤9+9 digits, no exponent/sign literal), `monitor_w/h`, `window_w/h`, `min`,
+`max`, `+ - * /`, unary signs and parentheses (≤64 bytes/≤64 tokens/nesting
+≤16; division by zero/non-finite/overflow fail closed), with deterministic
+round-half-away-from-zero (documented approximation pending a live
+differential reference) bounded to 1..=4096 (size) and ±16384 (move). Policy
+evaluation resolves the winning size before move, gives move `window_w/h` from
+that resolved size (0/0 absent), keeps last-matching-rule-wins for every
+property including boolean `pin`, and counts an invalid winning expression as
+one unsupported while ignoring only that property. Authority policy requests
+now carry explicit logical monitor dimensions 1..=16384 on 8/9 fields
+(authority always emits 8/9); legacy 6/7 parse with `monitor=None` and fail
+closed (`event policy_request_rejected ... reason=missing_monitor`, no
+reply). Policy results emit 15 fields with final `pinned` (legacy 12/14 default
+false); authority `WindowPolicy.pinned` applies as `pinned && floating`
+(D199 floating-only semantics). Real pinned proof in
+`working-day-court-1798600137`/`-1798600167` PASS **29/12/6/0 across 47**
+(new `window_rule_expressions`: unmodified pinned config through real Lua
+5.5.1 + external Hyprland adapter + real GTK3/foot; focused foot then
+`WebcamOverlay-small`/`WebcamOverlay` gives outer rule geometry
+`242,157,38x43` (pinned border 2 inner `244,159,34x39`), `pinned:true` and
+`floating:true` via `hyprctl clients -j`, `no_initial_focus` focus retention,
+pinned workspace-2 visibility with exact pixels while foot hides, and
+worker-SIGKILL preservation). Fresh pinned base is **74 rules/36 unsupported**
+(was 47; full reason list in `docs/contracts.md` §110), pinned+7 closed rules
+38 with no pin/expression/opacity reason; remaining idle/keep_aspect_ratio/
+no_dim/no_anim/no_blur/no_shadow/no_screen_share/no_focus/rounding/
+stay_focused/suppress_event/workspace/xwayland/content/float/fullscreen/pin
+matches/workspace modes/titlebar/plugin fields stay counted and honestly
+SKIPped. Evidence: `test-1798600265` 684/0/55,
+`lua-adapter-court-1798600022` 6/0, `omarchy-court-1798600043` 9/0,
+`budget-1798599934` PASS, `footprint-1798600197` `budget_verdict=yes`, all
+oom_kill=0, `field_count=76`, deliberate measured adapter Rust ceiling
+9,900 -> 10,400 (10,206 measured). Non-claims: no live differential
+reference, multi-output/scaling, workspace modes, arbitrary Lua/eval in
+authority, physical GPU/DRM/seat/login or drop-in certification. See
+`docs/decisions.md` D209, `docs/evidence.md` D209 and `docs/contracts.md`
+§110.

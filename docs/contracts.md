@@ -13071,3 +13071,93 @@ accelerated paths.
   Hyprland adapter unstripped/stripped 2,575,000/647,000 → 2,650,000 /
   660,000 B, deployment stripped bytes 6,140,000 → 6,210,000 B. See
   `docs/decisions.md` D208 and `docs/evidence.md` D208.
+
+## 110. Bounded window-rule size/move expressions and pin (D209)
+
+- **Scope.** The external Lua adapter's closed window-rule slice now accepts
+  bounded monitor/window-relative `size`/`move` expressions and boolean
+  `pin`; no Lua evaluation, arbitrary identifier/function, script or authority
+  expression parsing is added. Unsupported match keys/properties from D196 /
+  D201 remain counted by closed reason and never approximated.
+- **Shim rule line.** `hl.window_rule` emits 20 tab-separated fields:
+  `rule class title initial_title tag tagprop float center size move fullscreen
+  maximize border no_initial_focus tile unsupported opacity size_expr move_expr
+  pin` (all new fields escaped). Both size/move components integers keep the
+  literal `WxH`/`XxY` fields unchanged. Otherwise each component is either an
+  in-range integer (rendered decimal) or a string of length 1..=64 whose bytes
+  are only `[0-9A-Za-z_ . + - * / ( ) ,]` (no control/tab), emitted as
+  `exprA|exprB`; malformed shape/characters/length count
+  `window_rule_unsupported` with the existing `size_expression` /
+  `move_expression` or `_invalid` detail reasons. `pin` accepts only boolean
+  (`1`/`0`; non-boolean counts `pin` unsupported). `parse_rule_fields` accepts
+  6/16/17/19/20 fields (legacy records remain valid, 19 carries the two
+  expression fields without pin, 20 adds pin); the parser enforces field
+  counts, length/character bounds and no control characters.
+- **Expression evaluator.** Pure adapter module
+  `src/compat_adapter/rule_expr.rs` implements a strict recursive-descent
+  evaluator over `f64`: `expr := term (('+'|'-') term)*`; `term := factor
+  (('*'|'/') factor)*`; `factor := unary`; `unary := ('+'|'-') unary |
+  primary`; `primary := number | monitor_w | monitor_h | window_w | window_h |
+  min '(' expr ',' expr ')' | max '(' expr ',' expr ')' | '(' expr ')'`;
+  `number := digits ['.' digits]` (1..=9 digits each part, no exponent/sign
+  literal). Input length ≤64 bytes, ≤64 tokens, nesting depth ≤16; unknown
+  identifiers/functions/characters, division by zero, non-finite/overflow
+  results and malformed grammar fail closed. Results are rounded
+  deterministically half away from zero (`if v >= 0.0 { (v + 0.5).floor() }
+  else { (v - 0.5).ceil() }`) — a documented approximation pending a live
+  differential reference; size results must round to 1..=4096 and move
+  results to ±16384. An invalid/out-of-range winning expression adds one
+  unsupported count and ignores only that property; rule installation and
+  other properties are unaffected.
+- **Policy evaluation semantics.** Ordered rules keep tags/accumulation and
+  last-matching-rule-wins per property. Size resolves before move; move
+  expressions see `window_w`/`window_h` from the resolved size property of
+  the same evaluation (literal or expression; `0`/`0` when no size property
+  exists). Size expressions themselves evaluate with window dimensions `0`/`0`.
+  `pin` follows last matching rule order; a matching rule with `tile=true`
+  still forces tiled. Integer literal behavior is unchanged.
+- **Policy request dimensions.** Authority→adapter requests are 8 fields
+  without tags or 9 with tags:
+  `policy? token generation workspace class_hex title_hex [tags_hex] monitor_w
+  monitor_h`. Monitor dimensions are strict decimal 1..=16384 (no leading
+  zero); authority always emits 8/9 with the current output logical
+  width/height (scale 1 in the bounded lab). Legacy 6/7-field requests parse
+  with `monitor=None`, but the adapter fails closed (bounded
+  `event policy_request_rejected token=... gen=... reason=missing_monitor`, no
+  policy reply) instead of evaluating expressions with invented dimensions.
+- **Policy result pin.** Adapter→authority results always emit 15 fields:
+  existing 12 + `opacity_active opacity_inactive` + `pinned` (`0`/`1`);
+  parsers accept 12/14/15 and default `pinned=false` for legacy 12/14. The
+  authority `WindowPolicy` gains `pinned`; `map_window_with_policy_in` applies
+  `pinned && floating` (D199 floating-only pin semantics: pinned floats are
+  visible across workspaces above regular layers; tiled or pin-without-float
+  stays unpinned).
+- **Real pinned proof.** `tests/fixtures/gtk_app.c` accepts optional
+  `--app-id NAME` / `--title TEXT` preserving existing defaults/argv. The
+  working-day scenario `window_rule_expressions` uses the real unmodified
+  pinned Omarchy config, real Lua 5.5.1 adapter, external Hyprland adapter,
+  and real GTK3/foot fixtures: a focused foot maps first, then real
+  `WebcamOverlay-small`/`WebcamOverlay`; the pinned webcam rule yields outer
+  rule geometry `242,157,38x43` (pinned border 2 inner layout
+  `244,159,34x39`), `pinned=true`/`floating=true` via `hyprctl clients -j`,
+  `no_initial_focus=true` keeping foot focus, pinned visibility and exact
+  pixels over workspace 2 with foot hidden, and worker-SIGKILL layout/pin/
+  focus/frame preservation. Fresh pinned `rule_unsupported` total is **36**
+  (`decorate:1,focus_on_activate:1,idle_inhibit:6,keep_aspect_ratio:2,
+  match_content:1,match_float:1,match_fullscreen:1,match_pin:1,
+  match_xwayland:1,no_anim:1,no_blur:1,no_dim:1,no_follow_mouse:2,
+  no_screen_share:3,no_shadow:1,rounding:1,scroll_touchpad:6,
+  stay_focused:2,suppress_event:2,workspace:1`), down from 47; the real
+  pinned config plus 7 closed test rules reports `rule_unsupported total=38`
+  with no `pin`/`size_expression`/`move_expression` reason. The honest
+  `window_rule_unsupported` SKIP now lists the remaining unsupported match/
+  property fields only. Evidence: `working-day-court-1798600137` /
+  `-1798600167` PASS 29/12/6/0 across 47, `test-1798600265` 684/0/55,
+  `lua-adapter-court-1798600022` 6/0, `omarchy-court-1798600043` 9/0,
+  `budget-1798599934` PASS, `footprint-1798600197` `budget_verdict=yes`, all
+  oom_kill=0, `field_count=76`. Non-claims: no live Hyprland differential
+  reference for rounding/window-size semantics, no multi-output/scaling,
+  no workspace modes, no browser/other monitor-relative keys, no
+  idle/no-dim/no-anim/keep-aspect/no-share/rounding/no-shadow/no-focus
+  metadata, no xwayland/content/modal/plugin/titlebar fields, no physical
+  GPU/DRM/seat/login; `claim=pikes_only` software-headless 320x240 only.

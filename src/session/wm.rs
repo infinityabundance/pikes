@@ -681,10 +681,10 @@ impl SessionState {
             .filter(|tag| !tag.ends_with('*'))
             .cloned()
             .collect();
-        if self
-            .adapter
-            .queue_policy_eval_request(token, generation, workspace, &class, &title, &tags)
-        {
+        let (monitor_w, monitor_h) = (self.output_width(), self.output_height());
+        if self.adapter.queue_policy_eval_request(
+            token, generation, workspace, &class, &title, &tags, monitor_w, monitor_h,
+        ) {
             self.pending_evals.push(PendingEval {
                 key,
                 token,
@@ -861,10 +861,10 @@ impl SessionState {
                     let (class, title) = self.window_labels(key);
                     (class.to_string(), title.to_string())
                 };
-                if self
-                    .adapter
-                    .queue_policy_request(token, generation, workspace, &class, &title)
-                {
+                let (monitor_w, monitor_h) = (self.output_width(), self.output_height());
+                if self.adapter.queue_policy_request(
+                    token, generation, workspace, &class, &title, monitor_w, monitor_h,
+                ) {
                     self.pending_maps.push(PendingMap {
                         key,
                         connection,
@@ -949,10 +949,10 @@ impl SessionState {
             let (class, title) = self.window_labels(key);
             (class.to_string(), title.to_string())
         };
-        if !self
-            .adapter
-            .queue_policy_request(token, generation, workspace, &class, &title)
-        {
+        let (monitor_w, monitor_h) = (self.output_width(), self.output_height());
+        if !self.adapter.queue_policy_request(
+            token, generation, workspace, &class, &title, monitor_w, monitor_h,
+        ) {
             self.adapter
                 .note_policy_fallback(adapter_ipc::PolicyFallback::QueueFull);
             return Err(callbacks);
