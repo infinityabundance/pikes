@@ -4692,6 +4692,60 @@ fn authority_reload_stage_commit_activation_fault_matrix() {
     );
     assert_eq!(status["bindings_generation"], "8");
     assert_eq!(status["adapter_config_error"], "-");
+
+    // Boundary 9: staged then reload deadline expires before activate/commit.
+    let rolled_back_before: u64 = sess.status()["adapter_reloads_rolled_back"]
+        .parse()
+        .expect("rolled back before");
+    let reload = spawn_reload(runtime.clone());
+    assert_eq!(adapter3.recv(), "reload 9\n");
+    let stage = reload_candidate(
+        &mut adapter3,
+        14,
+        9,
+        &["cfg general.gaps_in 18", "rec 64 105 native focus_left"],
+    );
+    assert!(stage.starts_with("ok stage token=14"), "{stage}");
+    assert_eq!(sess.status()["adapter_reload_phase"], "staged");
+    let started = Instant::now();
+    assert_eq!(
+        reload.join().unwrap().unwrap(),
+        "err reload reload_timeout\n"
+    );
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed >= Duration::from_secs(3) && elapsed < Duration::from_secs(6),
+        "staged reload deadline not bounded: {elapsed:?}"
+    );
+    let status = sess.status();
+    assert_eq!(status["adapter_reload_phase"], "idle");
+    assert_eq!(status["bindings_generation"], "8");
+    assert_eq!(status["bindings_records"], "1");
+    assert_eq!(status["wm_gaps_in"], "17");
+    assert_eq!(status["adapter_reload_partial"], "0");
+    assert_eq!(status["adapter_reload_cancelled"], "1");
+    assert_eq!(status["adapter_config_error"], "reload_timeout");
+    assert_eq!(
+        status["adapter_reloads_rolled_back"]
+            .parse::<u64>()
+            .expect("rolled back"),
+        rolled_back_before + 1
+    );
+    assert_eq!(
+        reload_activate(&mut adapter3, 14),
+        "err install token=14 reason=reload_cancelled\n"
+    );
+    adapter3.send("reload_error 9 reload_cancelled\n");
+    sess.wait_status(
+        |s| {
+            s.get("adapter_reload_cancelled").map(String::as_str) == Some("0")
+                && s.get("adapter_config_error").map(String::as_str) == Some("reload_timeout")
+                && s.get("bindings_generation").map(String::as_str) == Some("8")
+                && s.get("wm_gaps_in").map(String::as_str) == Some("17")
+        },
+        T,
+        "staged deadline rollback settled",
+    );
     sess.quit();
 }
 

@@ -15398,8 +15398,10 @@ no host devices, no Python). Artifacts are fresh under `lab/artifacts/`.
   gen/gaps; staged + worker SIGKILL -> `worker_recovering` rollback, late
   activate rejected `reload_cancelled`, old gen/gaps; staged + lock -> reject
   `locked` and lock state isolated; staged + adapter disconnect ->
-  `adapter_disconnected` rollback, reconnect install succeeds; local reload
-  (R=0) success and local staged abort; committed + deadline -> explicit
+  `adapter_disconnected` rollback, reconnect install succeeds; staged +
+  deadline -> `reload_timeout` rollback, late activate `reload_cancelled`,
+  old gen/gaps and no partial; local reload (R=0) success and local staged
+  abort; committed + deadline -> explicit
   `committed_activation_failed`, cause `reload_timeout`, new committed gen
   visible, late `active` stale; committed + disconnect -> explicit partial,
   cause `adapter_disconnected`, reconnect converges and clears partial;

@@ -12928,7 +12928,8 @@ accelerated paths.
   adapter tests in `tests/compat_lua_adapter.rs` cover: fail before staging
   (duplicate chord), staged then worker SIGKILL rollback + late
   activate/error fence, staged then lock reject, staged then adapter
-  disconnect rollback, local reload success and local staged abort, committed
+  disconnect rollback, staged then reload deadline rollback + late activate
+  fence, local reload success and local staged abort, committed
   then deadline (`committed_activation_failed`, `reload_timeout` cause),
   committed then adapter disconnect, committed then adapter
   `reload_error`, and worker SIGKILL during committed completing on `active`;

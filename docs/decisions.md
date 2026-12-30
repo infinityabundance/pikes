@@ -16038,8 +16038,9 @@ integration or model is implemented.
 - **Tests (deterministic boundaries, no timing luck).** Added controlled
   fake-adapter matrix `authority_reload_stage_commit_activation_fault_matrix`
   in `tests/compat_lua_adapter.rs` (invalid candidate before stage, staged +
-  worker SIGKILL rollback, staged + lock reject, staged + disconnect, local
-  success/abort, committed + deadline explicit partial, committed +
+  worker SIGKILL rollback, staged + lock reject, staged + disconnect, staged
+  + deadline rollback + late activate fence, local success/abort, committed +
+  deadline explicit partial, committed +
   disconnect, committed + adapter error, committed + worker SIGKILL
   completion, malformed/stale/reconnect convergence). Added real Lua 5.5.1
   court `external_real_lua_reload_fault_boundaries` with lab-hooks fault
