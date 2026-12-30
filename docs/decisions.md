@@ -16923,3 +16923,29 @@ integration or model is implemented.
   lock/child/command bounds, leaks a child process after graceful exit, logs
   command contents, or fake-accepts a rejected action; or budgets are gamed
   by moving/excluding code.
+
+## D216 — Performance Atlas and reproducible Omarchy/Pikes distribution programme adopted
+
+- **Change.** Recorded the full performance architecture review and final
+  "Omarchy powered by Pikes" distribution programme in `TODO.md`, added
+  `docs/performance-atlas.md` (governing objective, architectural optimisation
+  matrix with correctness oracles/paired courts, end-to-end pixel-movement gap,
+  tail-latency programme, benchmark matrix, measurement rules) and
+  `docs/distribution.md` (compositor-substitution distribution without a
+  permanent Omarchy fork or hidden Hyprland, three Docker Compose profiles,
+  absolute laboratory constraints, complete desktop scope, optional isolated
+  viewer, Pikes-native experience, exhaustive verification/differential visual
+  court/performance certification, reproducibility deliverables, demonstrations
+  and final acceptance gate). The distribution milestone is explicitly
+  dependent on completing the existing TODO and Compatibility Atlas; all items
+  are recorded as mandatory and open except where existing D212–D215 evidence
+  applies.
+- **Scope.** Documentation/programme only; no source or behaviour change; tests
+  and budgets unchanged (D215 evidence remains current: 706 pass / 0 fail / 56
+  ignored, working-day 34/12/6/0 across 52, lua-adapter-court 7/0, omarchy 9/0,
+  lock 4/0, budget PASS, footprint yes, deps 64/70/125, field_count=76).
+- **Reverse if:** any requirement from the performance or distribution
+  programme is silently dropped, declared complete without fresh lab evidence,
+  a real Hyprland instance is hidden behind Pikes, an unmodified consumer is
+  modified to conceal a compatibility defect, or the bounded laboratory
+  safeguards are weakened.

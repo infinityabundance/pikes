@@ -1,4 +1,4 @@
-# Pikes × Omarchy remaining programme (post-D214)
+# Pikes × Omarchy remaining programme (post-D216)
 
 This is the concise, honest remaining-work tracker for the pinned Omarchy
 Quattro programme. It does **not** replace the source-derived consumer matrix:
@@ -8,25 +8,22 @@ with contracts in [`docs/contracts.md`](docs/contracts.md) and the
 Laboratory/Target profiles and gates in
 [`docs/compatibility-profile.md`](docs/compatibility-profile.md).
 
-**Status today (D214):** bounded software-headless laboratory implementation
-only; drop-in compatibility is a target and all Target gates remain
-**OPEN / NOT MET**. The working-day court
-(`./lab/run working-day-court`, `tests/working_day_court.rs`) records
-**34 PASS / 12 SKIP / 6 BLOCKED / 0 FAIL** across 52 scenarios, all PASS lines
-labeled `claim=pikes_only` software-headless 320x240. Default suite is
-**700 passed / 0 failed / 55 ignored**. D212 closed the reviewer P0/P1
-interaction items lock `solitaryBlockedBy` reporting, tiled/floating pointer
-click/hover focus (`follow_mouse=1`), stock key repeat 40/250 and keymap-derived
-Num Lock default. D213 closes the truthful Lua action acknowledgement/eval
-receive deadline/window-rule dimension correctness items. D214 closes runtime
-named window-rule creation/replacement/removal, workspace/modal match keys,
-negative patterns, string size/move pairs, stock first-frame open rules and
-cascade fidelity; the rest of the mandatory D211 programme (including remaining
-rule properties/match keys, differential Hyprland rounding reference, scrolling
-layout, visuals, ecosystem/certification) remains open. Evidence:
-[`docs/evidence.md` D214](docs/evidence.md), contracts §114, decisions D214.
-No claim of differential Hyprland parity, stock Omarchy certification, physical
-GPU/DRM/seat/login, or browser/portal/service compatibility.
+**Status today (D216):** bounded software-headless laboratory implementation
+only; drop-in compatibility and the final **Omarchy powered by Pikes**
+distribution remain targets and all Target gates remain **OPEN / NOT MET**.
+The working-day court (`./lab/run working-day-court`,
+`tests/working_day_court.rs`) records **34 PASS / 12 SKIP / 6 BLOCKED / 0 FAIL**
+across 52 scenarios, all PASS lines `claim=pikes_only` software-headless
+320x240. Default suite is **706 passed / 0 failed / 56 ignored** (D215);
+D212–D215 closed the lock reporting, pointer focus, key repeat, Num Lock,
+truthful Lua acknowledgements/eval receive deadline/window-rule dimensions,
+runtime named rules/open rules/cascade and startup hooks/`hl.env`/deferred event
+items. Evidence: [docs/evidence.md D215](docs/evidence.md), contracts §112–§115,
+decisions D212–D215. The exhaustive mandatory reviewer programme (D211) and
+the performance/distribution programme (D216, below) remain open except where
+explicitly ticked with fresh lab evidence. No claim of differential Hyprland
+parity, stock Omarchy certification, physical GPU/DRM/seat/login, or
+browser/portal/service compatibility.
 
 ## D211 — exhaustive reviewer programme (mandatory; nothing here is optional)
 
@@ -404,6 +401,179 @@ better execution. Razor-thin is the implementation, not the experience.
 - [ ] Host-memory policy: never bypass/increase the lab guard, never kill
   unrelated host processes, never move verification outside Docker; while the
   guard refuses, continue source research/Atlas reconciliation/planning.
+
+## D216 — Performance Atlas and final distribution programme (mandatory)
+
+Recorded from the performance architecture review and the final "Omarchy powered
+by Pikes" distribution programme. This is the final integration/release
+milestone dependent on completing the existing TODO and Compatibility Atlas;
+it is not a diversion from them. Preparatory research is allowed only where it
+helps close existing requirements. Nothing here is optional.
+
+### A. Performance Atlas (alongside the Compatibility Atlas)
+- [ ] Create an executable Performance Atlas with correctness oracles and paired
+  performance courts for every optimisation (no unmeasured performance claims).
+- [ ] Recognise Hyprland's existing optimisations (damage tracking, occlusion
+  culling, direct scanout, GPU compositing, explicit sync, damage-aware/cached
+  blur, variable frame scheduling, hardware cursors, direct client-buffer
+  access); Pikes must match them and eliminate work elsewhere — not claim gains
+  from skipping them.
+- [ ] Architectural optimisation objectives with persistent measurement:
+  doing less work; touching less memory; avoiding state recomputation/layout
+  cache invalidation; reducing scheduling interference; keeping expensive/
+  unpredictable work away from latency-sensitive authority; process separation
+  without hidden IPC/synchronisation cost.
+- [ ] Optimisation matrix and measured evidence for:
+  Layout (cached incremental updates, no unrelated workspace recomputation);
+  Window rules (compiled matchers/expressions, evaluate only affected rules);
+  Scene (stable identities, generation-based changes); Input (allocation-free
+  common paths, bounded lookup); Damage (small region sets, effect dependency
+  expansion); Occlusion (region-aware elimination); Animation (one evaluator,
+  active-transition scheduling only); Blur (cached reusable backgrounds,
+  affected-region invalidation); Shadows (reusable masks/analytic evaluation);
+  GPU (persistent buffers/pipelines, batched submission); IPC (bounded messages,
+  coalescing, no pixel serialisation); CLI/agents (event-driven subscriptions,
+  no repeated full-state polling); Memory (measured working sets, bounded
+  arenas); Scheduling (deadlines, backpressure, no stale-frame accumulation);
+  Recovery (incremental retained state, no hot-path duplication).
+- [ ] Eliminate end-to-end redundant pixel movement found in the current worker:
+  incremental composition currently still passes the complete composed
+  framebuffer to output writer/nested presenter. Implement/verify damage-only
+  end-to-end paths, zero-copy buffer sharing where correctness permits, explicit
+  buffer lifetime/fence management, GPU-native composition, end-to-end damage
+  tracking, direct scanout, persistent reusable render targets, on-demand
+  capture only, no CPU GPU readback — while preserving recovery/immutability
+  guarantees (DMA-BUF descriptor alone does not prove immutability/recoverability).
+  Include the 4K/144Hz 2-full-frame example as illustrative, not measured.
+- [ ] Tail-latency programme: improve p95/p99, worst-case transaction costs,
+  frame deadline reliability, responsiveness during configuration reloads/heavy
+  agent activity/rendering pressure/simultaneous animations; instrument all
+  internal stages in the Docker VM; never claim physical input-to-photon
+  without separate evidence. Refresh budgets: 60/120/144/240/360 Hz frame
+  deadlines.
+- [ ] Whole-compositor process-tree measurement (authority + workers + adapters +
+  supervisor) and whole-session measurement with identical Omarchy services;
+  never equate authority-ready RSS with total session memory.
+- [ ] Benchmark matrix (Pikes vs pinned Hyprland, same Docker VM, equivalent
+  functionality/quality, paired/interleaved runs, report median/p95/p99/worst,
+  record losses as carefully as wins): idle desktop (CPU/wakeups/whole-session
+  PSS); terminal scrolling (frame processing/memory bandwidth); Chromium video
+  (composition cost/dropped frames); window animations (consistency/deadline
+  misses); glassy desktop (blur cost at identical settings); 20-window
+  workspace (layout/focus/damage update time); rapid window resizing (CPU/frame
+  latency/input responsiveness); multiple virtual outputs (scaling/aggregate
+  cost); agent workload (capture latency/input delivery/human interference);
+  configuration reload (worst-case stalls/responsiveness); renderer failure
+  (recovery time/application survival). Never benchmark Pikes with effects
+  disabled against Hyprland with effects enabled; preserve equivalent quality/
+  resolution/workloads.
+- [ ] Performance certification: complete process-tree memory, idle CPU/wakeups,
+  startup latency, reload latency, window-management operation latency, input
+  dispatch, frame composition/scheduling latency, frame-time distributions,
+  observable memory traffic/buffer-copy costs, capture latency, agent workflow
+  latency/success, concurrent workload behaviour, recovery latency, long-running
+  stability; losses/regressions published as explicitly as improvements.
+
+### B. Final release milestone — reproducible Omarchy/Pikes distribution
+- [ ] Complete all mandatory Compatibility Atlas contracts and the existing
+  TODO programme; do not declare distribution complete while mandatory
+  contracts remain open.
+- [ ] Establish full functional, behavioural and visual parity in the supported
+  laboratory profile; complete existing performance and recovery courts.
+- [ ] Build a complete pinned Omarchy virtual desktop with Pikes as its default
+  compositor ("Omarchy powered by Pikes"), as a compositor-substitution
+  distribution derived from upstream Omarchy — **never a permanent Omarchy
+  fork**, and **never a hidden/real Hyprland instance running behind Pikes**.
+- [ ] Use pinned upstream Arch package state, Omarchy release/commit, Hyprland
+  reference version, Quickshell version, stock package ecosystem, and unmodified
+  stock production config/shell/themes/apps/scripts/services; Pikes occupies
+  Hyprland's role; do not modify consumers to hide incompatibilities; any
+  unavoidable packaging adaptation narrowly scoped, documented, reproducible.
+- [ ] Verify package dependency resolution and remove runtime reliance on
+  Hyprland (including package hooks/titlebar ABI/solver checks); truthful
+  process/package metadata; no forged identities.
+- [ ] Preserve unmodified stock Omarchy configuration, Quickshell, themes,
+  applications and workflows (including all stock-selectable appearance modes,
+  effects, animations, layouts, input, clipboard/DnD/capture/portals/services,
+  lock/idle/session, Xwayland/GTK/Qt/Chromium/Firefox, virtual multi-output).
+- [ ] Docker Compose deployment with three independently selectable profiles and
+  clear startup/shutdown/reset/logs/diagnostics, eliminating ambiguous session
+  selection: `pikes` (`docker compose --profile pikes up`), `hyprland` reference
+  (`--profile hyprland up`), `comparison` automated paired courts
+  (`--profile comparison up`). Reference and candidate share package/app/
+  config/theme settings, virtual hardware, CPU/memory limits, display resolution/
+  refresh, rendering capabilities and workload — compositor substitution is the
+  variable. Reuse existing bounded Docker/QEMU laboratory safety mechanisms.
+- [ ] Complete isolated virtual desktop with stock Quickshell/apps/themes/
+  shortcuts/Pikes API/recovery/CLI/diagnostics; optional polished
+  browser-accessible isolated desktop viewer displaying genuine output, input
+  through the isolated environment's legitimate path, readable validated
+  resolutions, localhost-default bind with explicit external-access config,
+  lock/input isolation preserved, no host Wayland compositor dependency. Remote
+  viewing/virtualisation/packaging stay external to Pikes and do not increase
+  production dependencies/trusted authority.
+- [ ] Absolute laboratory constraints enforced in Compose: no Pikes against host
+  desktop; no host Wayland/X11 socket mounts; no host input/seat/GPU devices;
+  no privileged containers; preserve memory ceiling/swap/PID/CPU/headroom/OOM
+  safeguards; respect network/image-build authorization; never weaken safeguards
+  for a passing result; physical hardware verification explicitly out of scope.
+- [ ] Make comparison easy and honest: memory consumption, startup time, CPU,
+  frame-processing latency, animation consistency, application responsiveness,
+  agent task completion, renderer-failure recovery — all at equivalent visual
+  settings; VM results never presented as physical display benchmarks.
+- [ ] Pikes-native experience without changing stock Omarchy: session discovery,
+  beautiful status/diagnostics, predictable completion/help, structured API,
+  canonical JSON, stable window identities, generation-aware capture/input,
+  event subscriptions, conditional operations, truthful progress/completion
+  evidence, renderer recovery diagnostics; presentation/animations outside
+  authority; agents use the real Pikes API/protocol, never secret test
+  instrumentation.
+- [ ] Exhaustive compatibility verification as an executable release
+  specification (stable contract ID, pinned provenance, exact consumer,
+  observable semantics, reference behaviour, Pikes mapping, reproducible test,
+  evidence, performance considerations, honest status). Correct parity-register
+  checker/generator deficiencies before treating it as a release certificate;
+  fail on unknown/unsupported/blocked/skipped/stale/incomplete mandatory
+  contracts; no confusion of advertisement/parsing/installation/dispatch with
+  behavioural equivalence.
+- [ ] Differential visual court with actual pinned Hyprland: layout geometry,
+  focus borders, decorations, theme colours/gradients, rounded corners, shadow
+  composition, backdrop blur, popup/layer composition, animation trajectories/
+  inheritance/duration, interrupted transitions, theme switching, full- and
+  reduced-effects profiles (explicitly exercise full-effects despite VM default
+  disabling), visual recovery after renderer failure; exact comparison where
+  deterministic, predefined objective tolerances otherwise; never downgrade
+  visuals for performance.
+- [ ] Reproducibility/packaging deliverables: pinned Dockerfiles/Compose,
+  reproducible VM image construction, package/dependency lock manifests, source
+  commit identities, image digests, build provenance, unmodified upstream config
+  evidence, installation manifests, dependency/package-solver verification,
+  upgrade/restart/reset procedures, licence/attribution compliance, honest
+  supported-profile/limitation docs; verify no hidden Hyprland installation;
+  transparent/identifiable compatibility packages/aliases/adaptations.
+- [ ] Final demonstrations (real, verified, saved captures/commands/telemetry/
+  assertions, polished themes/typography/content, no protocol-test-fixture look,
+  no faked telemetry, no edited-away recovery interruptions or unsupported
+  features): everyday Omarchy usage; smooth transitions/floating workspaces/
+  scratchpad interaction; native Pikes CLI/agent operation; renderer termination
+  followed by continued application interaction; side-by-side Hyprland/Pikes
+  comparison.
+- [ ] Final acceptance gate: all mandatory TODO closed with evidence; Atlas
+  exhaustively reconciled against pinned ecosystem; all mandatory virtual-profile
+  contracts pass; full stock-selectable visual effects/appearance verified;
+  stock Omarchy starts using Pikes by default; required real apps/services work
+  without consumer modifications hiding incompatibilities; Pikes Compose works
+  from clean authorized environment; Hyprland profile fair comparison;
+  comparison profile reproducible; security/lock/recovery/resource bounds intact;
+  performance advantages demonstrated or remaining losses explicitly accounted
+  for; architecture/production footprint demonstrably lean; physical hardware
+  limitations explicitly identified.
+- [ ] Working method for every slice: study upstream/actual consumers; smallest
+  architecturally sound implementation; implement; run bounded lab courts;
+  regressions; measure footprint/performance; update Atlas/TODO/contracts/
+  evidence; commit only verified changes; never claim completion from source
+  inspection alone; if blocked by lab resources/authorization/dependencies,
+  report exact blocker and stop unsafe work.
 
 ## P0 — required before any drop-in claim (Phase 1 / C0)
 
