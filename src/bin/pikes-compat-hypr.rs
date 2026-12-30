@@ -31,7 +31,7 @@ use std::env;
 use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Read, Write};
 use std::net::Shutdown;
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, FileTypeExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -47,6 +47,9 @@ const REQUEST_WRITE_TIMEOUT: Duration = Duration::from_millis(500);
 const CTL_TIMEOUT: Duration = Duration::from_secs(2);
 const RELOAD_CTL_TIMEOUT: Duration = Duration::from_secs(5);
 const RELOAD_SHIM_TIMEOUT: Duration = Duration::from_secs(6);
+const EVAL_SHIM_TIMEOUT: Duration = Duration::from_millis(1500);
+const EVAL_SOCKET_NAME: &str = "lua-eval.sock";
+const MAX_EVAL_RESPONSE_BYTES: usize = 128;
 
 const INITIAL_ATTEMPTS: u32 = 100;
 const INITIAL_RETRY: Duration = Duration::from_millis(20);
@@ -1072,6 +1075,61 @@ fn shim_request_bounded(
     String::from_utf8(out).map_err(|_| "response_invalid")
 }
 
+fn shim_eval_socket_path() -> Result<PathBuf, &'static str> {
+    let xdg = env::var_os("XDG_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .ok_or("missing_xdg_runtime_dir")?;
+    if xdg.as_os_str().is_empty() || !xdg.is_absolute() {
+        return Err("invalid_xdg_runtime_dir");
+    }
+    shim_dir(&xdg)?;
+    let socket = xdg.join(EVAL_SOCKET_NAME);
+    match fs::symlink_metadata(&socket) {
+        Ok(meta)
+            if meta.file_type().is_symlink() || meta.is_dir() || !meta.file_type().is_socket() =>
+        {
+            return Err("socket_path_collision");
+        }
+        Ok(_) => {}
+        Err(err) if err.kind() == ErrorKind::NotFound => return Err("socket_unavailable"),
+        Err(_) => return Err("socket_path_inspect_failed"),
+    }
+    Ok(socket)
+}
+
+fn shim_eval_request(path: &Path, request: &str) -> Result<String, &'static str> {
+    let mut stream = UnixStream::connect(path).map_err(|_| "socket_unavailable")?;
+    stream
+        .set_read_timeout(Some(EVAL_SHIM_TIMEOUT))
+        .map_err(|_| "socket_timeout_setup_failed")?;
+    stream
+        .set_write_timeout(Some(EVAL_SHIM_TIMEOUT))
+        .map_err(|_| "socket_timeout_setup_failed")?;
+    stream
+        .write_all(request.as_bytes())
+        .map_err(|_| "socket_write_failed")?;
+    stream
+        .shutdown(Shutdown::Write)
+        .map_err(|_| "socket_shutdown_failed")?;
+    let mut out = Vec::new();
+    let mut limited = Read::take(
+        &mut stream,
+        (MAX_EVAL_RESPONSE_BYTES as u64).saturating_add(1),
+    );
+    limited
+        .read_to_end(&mut out)
+        .map_err(|_| "socket_read_failed")?;
+    if out.len() > MAX_EVAL_RESPONSE_BYTES {
+        return Err("response_too_large");
+    }
+    let text = String::from_utf8(out).map_err(|_| "response_invalid")?;
+    let trimmed = text.trim_end_matches('\n');
+    if trimmed.is_empty() || trimmed.bytes().any(|byte| !(0x20..=0x7e).contains(&byte)) {
+        return Err("response_invalid");
+    }
+    Ok(trimmed.to_string())
+}
+
 fn shim_request(path: &Path, request: &str) -> Result<String, &'static str> {
     shim_request_bounded(path, request, CTL_TIMEOUT, false)
 }
@@ -1249,6 +1307,19 @@ fn execute_shim(command: hyprctl::Command, instance: Option<&str>) -> Result<Str
             } else {
                 Err(format!(
                     "dispatch rejected: {}",
+                    hyprctl::bounded_text(&response, 160)
+                ))
+            }
+        }
+        hyprctl::Command::WorkspaceMode { workspace, mode } => {
+            let path = shim_eval_socket_path().map_err(|code| code.to_string())?;
+            let request = format!("workspace_mode {workspace} {}\n", mode.as_str());
+            let response = shim_eval_request(&path, &request).map_err(|code| code.to_string())?;
+            if response == "ok" {
+                Ok(String::new())
+            } else {
+                Err(format!(
+                    "eval rejected: {}",
                     hyprctl::bounded_text(&response, 160)
                 ))
             }

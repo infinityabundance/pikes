@@ -33,8 +33,8 @@ use std::env;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::Shutdown;
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
-use std::os::unix::net::UnixStream;
+use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
@@ -43,14 +43,17 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rustix::event::{poll, PollFd, PollFlags, Timespec};
+use rustix::net::sockopt::socket_peercred;
+use rustix::process::geteuid;
 
 use protocol::{
     decode_callback_target, encode_install_with_rules_reload, encode_policy_result,
-    parse_hello_response, parse_install_error, parse_install_response, parse_policy_request,
-    parse_reload_request, parse_runtime_action, parse_runtime_timer, parse_shim_output,
-    parse_stage_response, translate, AckOutcome, AliasBook, DispatchLookup, InstallResponse,
-    RuntimeAction, ShimTimer, Translation, HELLO_LINE, MAX_CONFIG_BYTES, MAX_SHIM_OUTPUT_BYTES,
-    MAX_TIMERS,
+    parse_eval_request, parse_hello_response, parse_install_error, parse_install_response,
+    parse_policy_request, parse_reload_request, parse_runtime_action, parse_runtime_invoked,
+    parse_runtime_on, parse_runtime_timer, parse_runtime_workspace_rule_dwindle, parse_shim_output,
+    parse_stage_response, translate, AckOutcome, AliasBook, DispatchLookup, EvalRequest,
+    InstallResponse, InvokedStatus, RuntimeAction, ShimTimer, Translation, WorkspaceMode,
+    HELLO_LINE, MAX_ACTION_TOKEN, MAX_CONFIG_BYTES, MAX_SHIM_OUTPUT_BYTES, MAX_TIMERS,
 };
 
 const HL_SHIM: &str = include_str!("../compat_adapter/hl_shim.lua");
@@ -76,6 +79,9 @@ const EVENT_QUEUE_DEPTH: usize = 64;
 const MAX_EVENTS_PER_POLL: usize = 64;
 const MAX_CALLBACK_QUEUE: usize = 16;
 const ACTION_CTL_TIMEOUT: Duration = Duration::from_millis(250);
+const EVAL_SOCKET_NAME: &str = "lua-eval.sock";
+const MAX_EVAL_REQUEST_BYTES: usize = 128;
+const INVOKE_TIMEOUT: Duration = Duration::from_millis(1000);
 
 struct Options {
     runtime_dir: PathBuf,
@@ -592,6 +598,13 @@ fn window_action_command(
             let id = action_window_id(window, snapshot)?;
             Ok((Some(format!("omarchy-float-move {id} {x} {y}")), "move_xy"))
         }
+        RuntimeAction::WindowMoveRelative { window, x, y } => {
+            let id = action_window_id(window, snapshot)?;
+            Ok((
+                Some(format!("omarchy-float-move-rel {id} {x} {y}")),
+                "move_rel",
+            ))
+        }
         RuntimeAction::WindowCenter { window } => {
             let id = action_window_id(window, snapshot)?;
             Ok((Some(format!("omarchy-float-center {id}")), "center"))
@@ -672,10 +685,24 @@ struct ActiveTimer {
     deadline: Instant,
 }
 
+#[derive(Clone, Copy)]
+struct PendingInvoke {
+    seq: u32,
+    workspace: u32,
+    mode: &'static str,
+}
+
 struct PendingCall {
     callback_id: u32,
     deadline: Instant,
     event: Option<String>,
+    invoke: Option<PendingInvoke>,
+}
+
+struct EvalClient {
+    stream: UnixStream,
+    buf: Vec<u8>,
+    awaiting: bool,
 }
 
 struct PendingEvent {
@@ -789,6 +816,47 @@ fn spawn_runtime_reader(stdout: std::process::ChildStdout, tx: SyncSender<Runtim
     });
 }
 
+fn bind_eval_listener(runtime_dir: &Path) -> Result<(UnixListener, PathBuf), String> {
+    if !runtime_dir.is_absolute() {
+        return Err("eval runtime dir must be absolute".to_string());
+    }
+    let meta = fs::symlink_metadata(runtime_dir).map_err(|e| format!("eval runtime dir: {e}"))?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err("eval runtime dir invalid".to_string());
+    }
+    if meta.permissions().mode() & 0o077 != 0 {
+        return Err("eval runtime dir not private".to_string());
+    }
+    if meta.uid() != geteuid().as_raw() {
+        return Err("eval runtime dir owner mismatch".to_string());
+    }
+    let path = runtime_dir.join(EVAL_SOCKET_NAME);
+    match fs::symlink_metadata(&path) {
+        Ok(existing) => {
+            if existing.file_type().is_symlink()
+                || existing.is_dir()
+                || !existing.file_type().is_socket()
+            {
+                return Err("eval socket collision".to_string());
+            }
+            if existing.uid() != geteuid().as_raw() {
+                return Err("eval socket owner mismatch".to_string());
+            }
+            fs::remove_file(&path).map_err(|e| format!("eval socket unlink: {e}"))?;
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("eval socket inspect: {e}")),
+    }
+    let listener = UnixListener::bind(&path).map_err(|e| format!("eval socket bind: {e}"))?;
+    if fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).is_err()
+        || listener.set_nonblocking(true).is_err()
+    {
+        let _ = fs::remove_file(&path);
+        return Err("eval socket setup failed".to_string());
+    }
+    Ok((listener, path))
+}
+
 struct PreparedInstall {
     translation: Translation,
     runtime: LuaRuntime,
@@ -817,6 +885,10 @@ struct Adapter {
     watch_retry_at: Instant,
     watch_backoff: Duration,
     callback_stats: BTreeMap<String, (u64, u64)>,
+    eval_listener: Option<UnixListener>,
+    eval_socket_path: PathBuf,
+    eval_client: Option<EvalClient>,
+    next_invoke_seq: u32,
 }
 
 impl Adapter {
@@ -835,6 +907,7 @@ impl Adapter {
         fs::write(&shim_path, HL_SHIM).map_err(|e| format!("write lua shim: {e}"))?;
         let result_path = work_dir.join("config-result.txt");
         let lua_path = opts.lua.clone();
+        let (eval_listener, eval_socket_path) = bind_eval_listener(&runtime_dir)?;
         Ok(Self {
             opts,
             logger,
@@ -857,6 +930,10 @@ impl Adapter {
             watch_retry_at: Instant::now(),
             watch_backoff: WATCH_BACKOFF_BASE,
             callback_stats: BTreeMap::new(),
+            eval_listener: Some(eval_listener),
+            eval_socket_path,
+            eval_client: None,
+            next_invoke_seq: 1,
         })
     }
 
@@ -1221,6 +1298,217 @@ impl Adapter {
         }
     }
 
+    fn eval_respond(&mut self, response: &str) {
+        let Some(client) = self.eval_client.take() else {
+            return;
+        };
+        let mut stream = client.stream;
+        let _ = stream.set_nonblocking(false);
+        let _ = stream.set_write_timeout(Some(Duration::from_millis(100)));
+        let _ = stream
+            .write_all(response.as_bytes())
+            .and_then(|_| stream.write_all(b"\n"));
+        let _ = stream.shutdown(Shutdown::Both);
+    }
+
+    fn cancel_pending_invoke(&mut self, reason: &'static str) {
+        let cancelled = self.runtime.as_mut().and_then(|runtime| {
+            let invoke = runtime.pending_call.as_ref().and_then(|call| call.invoke)?;
+            runtime.pending_call = None;
+            Some(invoke)
+        });
+        if let Some(invoke) = cancelled {
+            self.logger.log(&format!(
+                "event workspace_mode result=cancelled reason={reason} workspace={} mode={}",
+                invoke.workspace, invoke.mode
+            ));
+            self.eval_respond(if reason == "reload" {
+                "err reload"
+            } else {
+                "err busy"
+            });
+        }
+    }
+
+    fn handle_eval_request(&mut self, line: &str, now: Instant) {
+        let request = match parse_eval_request(line) {
+            Ok(request) => request,
+            Err(reason) => {
+                self.logger
+                    .log(&format!("event eval_request_rejected reason={reason}"));
+                self.eval_respond(&format!("err {reason}"));
+                return;
+            }
+        };
+        let EvalRequest::WorkspaceMode { workspace, mode } = request;
+        let mode_token = mode.as_str();
+        if mode == WorkspaceMode::Scrolling {
+            self.logger.log(&format!(
+                "event workspace_mode result=rejected reason=unsupported_layout workspace={workspace} mode={mode_token}"
+            ));
+            self.eval_respond("err unsupported_layout");
+            return;
+        }
+        if !self.runtime.as_ref().is_some_and(|runtime| runtime.alive) {
+            self.logger.log(&format!(
+                "event workspace_mode result=rejected reason=runtime_unavailable workspace={workspace} mode={mode_token}"
+            ));
+            self.eval_respond("err runtime_unavailable");
+            return;
+        }
+        if self
+            .runtime
+            .as_ref()
+            .is_some_and(|runtime| runtime.pending_call.is_some())
+            || !self.callback_queue.is_empty()
+        {
+            self.logger.log(&format!(
+                "event workspace_mode result=rejected reason=busy workspace={workspace} mode={mode_token}"
+            ));
+            self.eval_respond("err busy");
+            return;
+        }
+        let snapshot = self.fetch_snapshot();
+        if !snapshot
+            .as_ref()
+            .is_some_and(|entry| entry.wm && !entry.locked)
+        {
+            self.last_snapshot = snapshot;
+            self.logger.log(&format!(
+                "event workspace_mode result=rejected reason=locked workspace={workspace} mode={mode_token}"
+            ));
+            self.eval_respond("err locked");
+            return;
+        }
+        let Some(snapshot) = snapshot else {
+            return;
+        };
+        let state_line = state_payload(&snapshot);
+        self.last_snapshot = Some(snapshot);
+        let seq = self.next_invoke_seq;
+        self.next_invoke_seq = if seq >= MAX_ACTION_TOKEN { 1 } else { seq + 1 };
+        let Some(runtime) = self.runtime.as_mut() else {
+            self.eval_respond("err runtime_unavailable");
+            return;
+        };
+        let result = runtime
+            .write_line(&format!("state {state_line}"))
+            .and_then(|_| {
+                runtime.write_line(&format!(
+                    "invoke {seq} workspace_mode {workspace} {mode_token}"
+                ))
+            });
+        if let Err(error) = result {
+            self.logger.log(&format!(
+                "event workspace_mode result=rejected reason=runtime_ended detail={}",
+                runtime_reason(&error)
+            ));
+            runtime.kill();
+            self.eval_respond("err runtime_ended");
+            return;
+        }
+        runtime.pending_call = Some(PendingCall {
+            callback_id: 0,
+            deadline: now + INVOKE_TIMEOUT,
+            event: None,
+            invoke: Some(PendingInvoke {
+                seq,
+                workspace,
+                mode: mode_token,
+            }),
+        });
+        if let Some(client) = self.eval_client.as_mut() {
+            client.awaiting = true;
+            client.buf.clear();
+        }
+        self.logger.log(&format!(
+            "event workspace_mode result=started workspace={workspace} mode={mode_token} seq={seq}"
+        ));
+    }
+
+    fn service_eval(&mut self, now: Instant) {
+        if self.eval_client.is_none() {
+            let accepted = self
+                .eval_listener
+                .as_ref()
+                .and_then(|listener| listener.accept().ok().map(|(stream, _)| stream));
+            if let Some(stream) = accepted {
+                let peer_ok = socket_peercred(&stream)
+                    .ok()
+                    .is_some_and(|cred| cred.uid.as_raw() == geteuid().as_raw());
+                if !peer_ok {
+                    self.logger.log("event eval_peer_rejected");
+                } else if stream.set_nonblocking(true).is_ok() {
+                    self.eval_client = Some(EvalClient {
+                        stream,
+                        buf: Vec::new(),
+                        awaiting: false,
+                    });
+                }
+            }
+        }
+        let Some(mut client) = self.eval_client.take() else {
+            return;
+        };
+        if client.awaiting {
+            self.eval_client = Some(client);
+            return;
+        }
+        let mut complete: Option<String> = None;
+        let mut malformed = false;
+        let mut chunk = [0u8; 64];
+        loop {
+            match client.stream.read(&mut chunk) {
+                Ok(0) => {
+                    malformed = true;
+                    break;
+                }
+                Ok(read) => {
+                    client.buf.extend_from_slice(&chunk[..read]);
+                    if client.buf.len() > MAX_EVAL_REQUEST_BYTES + 2 {
+                        malformed = true;
+                        break;
+                    }
+                    if let Some(pos) = client.buf.iter().position(|&byte| byte == b'\n') {
+                        let trailing = client.buf[pos + 1..]
+                            .iter()
+                            .any(|&byte| byte != b'\r' && byte != b'\n');
+                        if pos > MAX_EVAL_REQUEST_BYTES
+                            || trailing
+                            || client.buf[..pos]
+                                .iter()
+                                .any(|&byte| !(0x20..=0x7e).contains(&byte))
+                        {
+                            malformed = true;
+                        } else if let Ok(text) = std::str::from_utf8(&client.buf[..pos]) {
+                            complete = Some(text.to_string());
+                        } else {
+                            malformed = true;
+                        }
+                        break;
+                    }
+                }
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(_) => {
+                    malformed = true;
+                    break;
+                }
+            }
+        }
+        self.eval_client = Some(client);
+        if malformed {
+            self.logger
+                .log("event eval_request_rejected reason=malformed");
+            self.eval_respond("err malformed");
+            return;
+        }
+        let Some(line) = complete else {
+            return;
+        };
+        self.handle_eval_request(&line, now);
+    }
+
     fn invoke_callback(&mut self, callback_id: u32, now: Instant) {
         match self.runtime.as_ref() {
             None => {
@@ -1267,6 +1555,7 @@ impl Adapter {
             callback_id,
             deadline: now + CALLBACK_TIMEOUT,
             event: None,
+            invoke: None,
         });
     }
 
@@ -1295,6 +1584,7 @@ impl Adapter {
             callback_id,
             deadline: now + CALLBACK_TIMEOUT,
             event: None,
+            invoke: None,
         });
         true
     }
@@ -1355,6 +1645,7 @@ impl Adapter {
             callback_id: pending.callback_id,
             deadline: now + CALLBACK_TIMEOUT,
             event: Some(pending.event),
+            invoke: None,
         });
         true
     }
@@ -1507,6 +1798,17 @@ impl Adapter {
         if let Some(stream) = self.watch.as_ref() {
             pfds.push(PollFd::new(stream.stream(), PollFlags::IN));
         }
+        match self.eval_client.as_ref() {
+            Some(client) if !client.awaiting => {
+                pfds.push(PollFd::new(&client.stream, PollFlags::IN));
+            }
+            Some(_) => {}
+            None => {
+                if let Some(listener) = self.eval_listener.as_ref() {
+                    pfds.push(PollFd::new(listener, PollFlags::IN));
+                }
+            }
+        }
         loop {
             match poll(&mut pfds, Some(&timespec)) {
                 Ok(_) => return Ok(()),
@@ -1562,6 +1864,70 @@ impl Adapter {
             }
             return;
         }
+        if line.starts_with("on ") {
+            match parse_runtime_on(line) {
+                Ok((event, id)) => {
+                    let duplicate = runtime
+                        .events
+                        .get(&event)
+                        .is_some_and(|list| list.contains(&id));
+                    let total: usize = runtime.events.values().map(Vec::len).sum();
+                    if duplicate || total >= protocol::MAX_EVENT_REGISTRATIONS {
+                        let reason = if duplicate { "duplicate" } else { "limit" };
+                        self.logger.log(&format!(
+                            "event event_registered result=rejected reason={reason} event={event} id={id}"
+                        ));
+                    } else {
+                        runtime.events.entry(event.clone()).or_default().push(id);
+                        self.logger.log(&format!(
+                            "event event_registered runtime=1 event={event} id={id}"
+                        ));
+                    }
+                }
+                Err(_) => self.logger.log("event runtime_protocol_error"),
+            }
+            return;
+        }
+        if line.starts_with("invoked ") {
+            match parse_runtime_invoked(line) {
+                Ok((seq, status)) => {
+                    let pending = runtime.pending_call.as_ref().and_then(|call| call.invoke);
+                    match pending {
+                        Some(invoke) if invoke.seq == seq => {
+                            runtime.pending_call.take();
+                            let (response, label) = match status {
+                                InvokedStatus::Ok => ("ok", "ok"),
+                                InvokedStatus::Error => ("err rejected", "error"),
+                                InvokedStatus::Unavailable => ("err unavailable", "unavailable"),
+                            };
+                            self.logger.log(&format!(
+                                "event workspace_mode result={label} workspace={} mode={}",
+                                invoke.workspace, invoke.mode
+                            ));
+                            self.eval_respond(response);
+                        }
+                        Some(_) => self
+                            .logger
+                            .log(&format!("event workspace_mode result=stale seq={seq}")),
+                        None => {
+                            self.logger
+                                .log(&format!("event invoked_unexpected seq={seq}"));
+                        }
+                    }
+                }
+                Err(_) => self.logger.log("event runtime_protocol_error"),
+            }
+            return;
+        }
+        if line.starts_with("workspace_rule_dwindle ") {
+            match parse_runtime_workspace_rule_dwindle(line) {
+                Ok(workspace) => self.logger.log(&format!(
+                    "event workspace_rule layout=dwindle workspace={workspace}"
+                )),
+                Err(_) => self.logger.log("event runtime_protocol_error"),
+            }
+            return;
+        }
         if line.starts_with("timer ") {
             match parse_runtime_timer(line) {
                 Ok(timer) => {
@@ -1582,7 +1948,7 @@ impl Adapter {
                 if runtime
                     .pending_call
                     .as_ref()
-                    .is_some_and(|call| call.callback_id == id)
+                    .is_some_and(|call| call.callback_id == id && call.invoke.is_none())
                 {
                     let event = runtime.pending_call.take().and_then(|call| call.event);
                     if let Some(event) = event {
@@ -1656,6 +2022,13 @@ impl Adapter {
             return;
         };
         if !runtime.alive {
+            if let Some(invoke) = runtime.pending_call.take().and_then(|call| call.invoke) {
+                self.logger.log(&format!(
+                    "event workspace_mode result=runtime_ended workspace={} mode={}",
+                    invoke.workspace, invoke.mode
+                ));
+                self.eval_respond("err runtime_ended");
+            }
             self.key_token_map.clear();
             self.event_queue.clear();
             self.callback_queue.clear();
@@ -1686,10 +2059,23 @@ impl Adapter {
             }
         }
         if runtime.alive && kill_reason.is_none() {
-            if let Some(call) = runtime.pending_call.as_ref() {
-                if now >= call.deadline {
+            let timed_out = runtime
+                .pending_call
+                .as_ref()
+                .filter(|call| now >= call.deadline)
+                .map(|call| (call.callback_id, call.invoke));
+            if let Some((callback_id, invoke)) = timed_out {
+                if let Some(invoke) = invoke {
+                    runtime.pending_call = None;
+                    self.logger.log(&format!(
+                        "event workspace_mode result=timeout workspace={} mode={}",
+                        invoke.workspace, invoke.mode
+                    ));
+                    self.eval_respond("err timeout");
+                    kill_reason = Some("invoke_timeout");
+                } else {
                     self.logger
-                        .log(&format!("event callback_timeout id={}", call.callback_id));
+                        .log(&format!("event callback_timeout id={callback_id}"));
                     kill_reason = Some("callback_timeout");
                 }
             }
@@ -1740,6 +2126,7 @@ impl Adapter {
                                 callback_id: id,
                                 deadline: now + CALLBACK_TIMEOUT,
                                 event: None,
+                                invoke: None,
                             });
                         }
                     }
@@ -1760,6 +2147,13 @@ impl Adapter {
         if runtime.alive {
             self.runtime = Some(runtime);
         } else {
+            if let Some(invoke) = runtime.pending_call.take().and_then(|call| call.invoke) {
+                self.logger.log(&format!(
+                    "event workspace_mode result=runtime_ended workspace={} mode={}",
+                    invoke.workspace, invoke.mode
+                ));
+                self.eval_respond("err runtime_ended");
+            }
             self.key_token_map.clear();
             let dropped = self.event_queue.len();
             self.event_queue.clear();
@@ -2281,6 +2675,7 @@ impl Adapter {
     /// via `active`) so the authority can resolve its transaction without
     /// blocking. The old runtime remains active until the authority commits.
     fn reload_tx(&mut self, authority: Option<u64>) {
+        self.cancel_pending_invoke("reload");
         if let Some(token) = authority {
             self.logger
                 .log(&format!("event reload_request token={token}"));
@@ -2390,6 +2785,7 @@ impl Adapter {
         loop {
             self.service_watch(Instant::now());
             self.service_runtime(Instant::now());
+            self.service_eval(Instant::now());
             let mut quit = false;
             loop {
                 match rx.try_recv() {
@@ -2441,12 +2837,21 @@ impl Adapter {
             }
         }
         self.runtime.take();
+        self.eval_client.take();
+        self.eval_listener.take();
         self.key_token_map.clear();
         self.sock.close();
+        let _ = fs::remove_file(&self.eval_socket_path);
         let _ = fs::remove_file(&self.shim_path);
         let _ = fs::remove_file(&self.result_path);
         let _ = fs::remove_dir(&self.work_dir);
         exit_code
+    }
+}
+
+impl Drop for Adapter {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.eval_socket_path);
     }
 }
 

@@ -10,7 +10,7 @@ use std::fs::{self, DirBuilder};
 use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::net::Shutdown;
 use std::os::unix::fs::{symlink, DirBuilderExt, PermissionsExt};
-use std::os::unix::net::UnixStream;
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -1724,6 +1724,148 @@ fn state_tags(response: &str) -> BTreeMap<String, Vec<String>> {
         }
     }
     out
+}
+
+fn run_eval_shim_with_socket(
+    program: &Path,
+    work: &Path,
+    args: &[&str],
+    xdg: &Path,
+    response: Option<&str>,
+) -> (Option<String>, bool, String, String) {
+    let socket = xdg.join("lua-eval.sock");
+    let listener = response.map(|_| {
+        let _ = fs::remove_file(&socket);
+        UnixListener::bind(&socket).expect("bind fake eval socket")
+    });
+    let server = listener.map(|listener| {
+        let response = response.expect("response").to_string();
+        thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept eval client");
+            let mut request = Vec::new();
+            let mut buf = [0u8; 256];
+            loop {
+                match stream.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(read) => {
+                        request.extend_from_slice(&buf[..read]);
+                        if request.len() > 512 {
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+            let _ = stream.write_all(response.as_bytes());
+            let _ = stream.shutdown(Shutdown::Both);
+            String::from_utf8_lossy(&request).into_owned()
+        })
+    });
+    let (ok, stdout, stderr) = run_shim(program, work, args, Some(xdg), None);
+    let request = server.and_then(|handle| handle.join().ok());
+    (request, ok, stdout, stderr)
+}
+
+#[test]
+fn hyprctl_eval_workspace_mode_forwards_bounded_private_eval_socket() {
+    let base = std::env::temp_dir().join(format!(
+        "pikes-eval-shim-{}-{}",
+        std::process::id(),
+        NEXT_SHIM_RUN.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = fs::remove_dir_all(&base);
+    DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&base)
+        .expect("create eval shim dir");
+    let shim_link = create_hyprctl_symlink(&base);
+    let work = create_shim_workdir(&base);
+    let template = |workspace: &str, mode: &str| {
+        format!("o.workspace_mode({{ workspace = \"{workspace}\", mode = \"{mode}\" }})")
+    };
+    let valid = template("2", "floating");
+    let (request, ok, stdout, stderr) = run_eval_shim_with_socket(
+        &shim_link,
+        &work,
+        &["eval", valid.as_str()],
+        &base,
+        Some("ok\n"),
+    );
+    assert!(
+        ok && stdout.is_empty() && stderr.is_empty(),
+        "eval ok failed: stdout={stdout:?} stderr={stderr:?}"
+    );
+    assert_eq!(request.as_deref(), Some("workspace_mode 2 floating\n"));
+    for response in [
+        "err locked\n",
+        "err unsupported_layout\n",
+        "err busy\n",
+        "err timeout\n",
+        "garbage\n",
+        "\u{1}\n",
+    ] {
+        let (request, ok, stdout, stderr) = run_eval_shim_with_socket(
+            &shim_link,
+            &work,
+            &["eval", valid.as_str()],
+            &base,
+            Some(response),
+        );
+        assert_eq!(
+            request.as_deref(),
+            Some("workspace_mode 2 floating\n"),
+            "request for response {response:?}"
+        );
+        assert!(!ok, "response {response:?} must fail closed");
+        assert!(stdout.is_empty(), "response {response:?} stdout={stdout:?}");
+        assert!(
+            stderr.starts_with("pikes-compat-hypr: ")
+                && stderr.len() <= 300
+                && stderr.ends_with('\n'),
+            "bounded stderr for {response:?}: {stderr:?}"
+        );
+        if response == "err locked\n" {
+            assert!(stderr.contains("err locked"), "locked stderr={stderr:?}");
+        }
+    }
+    let (request, ok, stdout, stderr) =
+        run_eval_shim_with_socket(&shim_link, &work, &["eval", valid.as_str()], &base, None);
+    assert!(request.is_none() && !ok && stdout.is_empty());
+    assert!(
+        stderr.contains("socket_unavailable"),
+        "missing socket stderr={stderr:?}"
+    );
+    let collision = base.join("lua-eval.sock");
+    let _ = fs::remove_file(&collision);
+    fs::create_dir(&collision).expect("create collision dir");
+    let (_, ok, stdout, stderr) =
+        run_eval_shim_with_socket(&shim_link, &work, &["eval", valid.as_str()], &base, None);
+    assert!(!ok && stdout.is_empty());
+    assert!(
+        stderr.contains("socket_path_collision"),
+        "collision stderr={stderr:?}"
+    );
+    fs::remove_dir(&collision).expect("remove collision dir");
+    for bad in [
+        "o.workspace_mode({ workspace = \"0\", mode = \"floating\" })".to_string(),
+        template("11", "floating"),
+        template("01", "floating"),
+        template("1", "tile"),
+        format!("{} extra", template("1", "floating")),
+        "hl.config({})".to_string(),
+    ] {
+        let stderr = assert_shim_rejected(
+            &shim_link,
+            &work,
+            &["eval", bad.as_str()],
+            Some(&base),
+            None,
+            "malformed eval workspace mode",
+        );
+        assert!(stderr.len() <= 300);
+    }
+    let _ = fs::remove_dir_all(&base);
 }
 
 fn eval_focus_template(workspace: &str) -> String {

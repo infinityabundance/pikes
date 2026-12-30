@@ -306,6 +306,8 @@ const SPLIT_RATIO_MIN: u32 = SPLIT_RATIO_SCALE / 10;
 const SPLIT_RATIO_MAX: u32 = SPLIT_RATIO_SCALE * 19 / 10;
 /// Largest accepted relative keyboard resize delta per axis (pixels).
 pub const MAX_RESIZE_PIXELS: i32 = 1024;
+/// Largest accepted relative floating move delta per axis (pixels).
+pub const MAX_FLOAT_REL_STEP: i32 = 1024;
 
 fn split_boxes(
     split_top: bool,
@@ -1876,6 +1878,36 @@ impl Wm {
                 .iter()
                 .find_map(|(key, rect)| (*key == surface).then_some(*rect))
         })
+    }
+
+    /// Outer rectangle of a tracked floating window (the effective layout
+    /// rect plus the per-window border on every edge). Floating positions are
+    /// stored and moved in outer coordinates while `rect_for` reports the inner
+    /// content rect; relative moves reconstruct the outer rect from the layout.
+    pub fn floating_outer_rect_for(
+        &self,
+        surface: SurfaceKey,
+        output: TileRect,
+        area: TileRect,
+    ) -> Option<TileRect> {
+        let meta = self.windows.get(&surface)?;
+        if !meta.floating || meta.fullscreen != FullscreenMode::None {
+            return None;
+        }
+        let inner = self.rect_for(surface, output, area)?;
+        let border = self.window_border_size(surface);
+        if inner.is_empty() {
+            return Some(inner);
+        }
+        let border = i64::from(border);
+        let width = i64::from(inner.width) + border * 2;
+        let height = i64::from(inner.height) + border * 2;
+        Some(TileRect::new(
+            (i64::from(inner.x) - border).clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32,
+            (i64::from(inner.y) - border).clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32,
+            width.clamp(0, i64::from(u32::MAX)) as u32,
+            height.clamp(0, i64::from(u32::MAX)) as u32,
+        ))
     }
 
     /// Tile rectangle of any tracked window in its workspace's layout.
@@ -6222,5 +6254,48 @@ mod tests {
         assert!(wm.map_window_with_policy_in(key(3), output, output, &tiled_pin));
         assert!(!wm.is_pinned(key(3)));
         assert!(!wm.is_floating(key(3)));
+    }
+
+    #[test]
+    fn floating_outer_rect_for_reconstructs_bordered_outer_coordinates() {
+        let output = TileRect::new(0, 0, 320, 240);
+        let mut wm = Wm::new();
+        wm.set_config(WmConfig {
+            border_size: 2,
+            ..WmConfig::default()
+        });
+        assert!(wm.map_window_in(key(1), output, output));
+        assert!(wm
+            .apply_command(WmCommand::ToggleFloat(Some(key(1))))
+            .changed());
+        assert!(wm
+            .apply_command(WmCommand::SetFloatSize {
+                window: Some(key(1)),
+                width: 200,
+                height: 120,
+            })
+            .changed());
+        assert!(wm
+            .apply_command(WmCommand::CenterFloat(Some(key(1))))
+            .changed());
+        assert_eq!(
+            wm.rect_for(key(1), output, output),
+            Some(TileRect::new(62, 62, 196, 116))
+        );
+        assert_eq!(
+            wm.floating_outer_rect_for(key(1), output, output),
+            Some(TileRect::new(60, 60, 200, 120))
+        );
+        assert!(wm
+            .apply_command(WmCommand::SetFullscreenMode {
+                window: Some(key(1)),
+                mode: FullscreenMode::Fullscreen,
+            })
+            .changed());
+        assert_eq!(wm.floating_outer_rect_for(key(1), output, output), None);
+        assert!(wm
+            .apply_command(WmCommand::ToggleFloat(Some(key(1))))
+            .changed());
+        assert_eq!(wm.floating_outer_rect_for(key(1), output, output), None);
     }
 }

@@ -1,4 +1,4 @@
-# Pikes × Omarchy remaining programme (post-D209)
+# Pikes × Omarchy remaining programme (post-D210)
 
 This is the concise, honest remaining-work tracker for the pinned Omarchy
 Quattro programme. It does **not** replace the source-derived consumer matrix:
@@ -8,13 +8,13 @@ with contracts in [`docs/contracts.md`](docs/contracts.md) and the
 Laboratory/Target profiles and gates in
 [`docs/compatibility-profile.md`](docs/compatibility-profile.md).
 
-**Status today (D209):** bounded software-headless laboratory implementation
+**Status today (D210):** bounded software-headless laboratory implementation
 only; drop-in compatibility is a target and all Target gates remain
 **OPEN / NOT MET**. The working-day court
 (`./lab/run working-day-court`, `tests/working_day_court.rs`) records
-**29 PASS / 12 SKIP / 6 BLOCKED / 0 FAIL** across 47 scenarios, all PASS lines
+**30 PASS / 12 SKIP / 6 BLOCKED / 0 FAIL** across 48 scenarios, all PASS lines
 labeled `claim=pikes_only` software-headless 320x240. Evidence:
-[`docs/evidence.md` D209](docs/evidence.md), contracts §110, decisions D209.
+[`docs/evidence.md` D210](docs/evidence.md), contracts §111, decisions D210.
 No claim of differential Hyprland parity, stock Omarchy certification, physical
 GPU/DRM/seat/login, or browser/portal/service compatibility.
 
@@ -119,6 +119,44 @@ GPU/DRM/seat/login, or browser/portal/service compatibility.
   `omarchy-court-1798600043` 9/0, `budget-1798599934` PASS,
   `footprint-1798600197` `budget_verdict=yes`, oom_kill=0,
   `field_count=76`; contracts §110.
+- [x] **Persistent-Lua floating workspace layout mode and closed eval socket
+  (D210; I06/I08).** `pikes-compat-lua` binds validated private
+  `<runtime_dir>/lua-eval.sock` (absolute real euid-owned owner-only runtime
+  dir, stale same-uid socket unlink with symlink/dir/non-socket checks,
+  `0600`, same-uid `SO_PEERCRED`, one bounded connection, ≤128 printable
+  ASCII request line, control-free bounded replies, clean-exit/`Drop`
+  removal) accepting only `workspace_mode <1..10>
+  <dwindle|floating|scrolling>`; locked/no-WM/missing snapshot `err locked`,
+  scrolling `err unsupported_layout` before invoke, pending `err busy`,
+  malformed `err malformed`, timeout `err timeout` + runtime kill, runtime
+  death `err runtime_ended`, reload `err reload`. The Lua shim captures
+  `o.workspace_mode`, executes strict `invoke <seq> workspace_mode <ws>
+  <mode>` under `in_callback=true`/action count 0/`pcall` with redacted
+  `invoked <seq> ok|error|unavailable`, allows runtime allowlisted `hl.on`
+  (feeding the watch feed), accepts only the closed pinned dwindle
+  `hl.workspace_rule` no-op, and accepts `relative=false` absolute
+  resize/move plus relative `move` (`action window move_rel`, ±1024, `(0,0)`
+  skipped); authority `omarchy-float-move-rel` validates WM/unlocked/id/
+  floating/non-fullscreen/±1024, keeps `(0,0)` a no-op and reuses clamped
+  `SetFloatPosition` from the bordered outer floating rect. The `hyprctl`
+  shim accepts the exact pinned `o.workspace_mode({ workspace = "N", mode =
+  "M" })` template (focus template unchanged) and forwards with bounded
+  1500 ms/128-byte lookup. Real pinned proof in `working-day-court`
+  `workspace_modes_runtime` (`working-day-court-1798602249`/
+  `-1798602725` PASS **30/12/6/0 across 48**): real toggle/current/default,
+  exact saved `1.lua`, reload gen 6->7 with `reload_ok`, existing foot outer
+  `58,38,204x163`/inner `60,40,200x159` with both mode tags/floating,
+  second foot arranged by runtime `window.open`, worker-SIGKILL
+  preservation, locked/scrolling/malformed bounded refusals without file/
+  state change, unlock resume and exact dwindle split `12,12,141x216` +
+  `167,12,141x216`. Honest `workspace_modes_scrolling` SKIP (scrolling/other
+  non-dwindle layouts not implemented, no layout faked; dynamic runtime
+  window rules, first-frame open rules/cascade, runtime `hl.config`/shadow/
+  opacity effects, titlebars, default-setter side effects and multi-output
+  remain deferred). Default `test-1798602798` 690/0/55,
+  `lua-adapter-court-1798602859` 6/0, `omarchy-court-1798602878` 9/0,
+  `budget-1798602668` PASS, `footprint-1798602720` `budget_verdict=yes`,
+  oom_kill=0, `field_count=76`; contracts §111.
 - [ ] **Stock Hyprland IPC/Lua closure for real scripts (OPEN; I02–I05,
   Q15).** Only the closed D191 query subset, D194 window-script dispatch
   closure, D195 closed `o.universal_paste` dispatch, D196 bounded
@@ -144,7 +182,9 @@ GPU/DRM/seat/login, or browser/portal/service compatibility.
   `switchxkblayout`, `eval`/`keyword`/other plugin
   actions (fail-closed, bounded, out of authority), destructive reload-guard
   eval pause/resume side effects and Python typing helper, actual live device/layout data,
-  workspace modes/runtime `workspace_rule`, runtime
+  non-dwindle/scrolling workspace modes and dynamic runtime `workspace_rule`
+  rules (D210 closes persistent-Lua floating/dwindle workspace modes,
+  runtime allowlisted `hl.on` and closed dwindle rule acceptance), runtime
   `hl.config`/`exec_cmd`/`animation`, multi-output/monitor/layer/startup
   events, remaining window-rule monitor-relative expressions for browser/
   other keys, workspace/modal match, idle_inhibit/keep_aspect_ratio/no_dim/
@@ -384,21 +424,23 @@ authority `WmCommand` reducer and stay inside budgets.
   paired runs on an authorized combined image, whole compositor group
   PSS/RSS/USS incl adapter/worker/supervisor, shell/services separately; no
   equivalence between renderer-kill and physical GPU reset.
-- [ ] **Budget hygiene:** D209 measured authority 47,328/47,600,
-  session/mod.rs raw 6,906/6,920, adapter Rust 10,206/10,400, Lua shim
-  1,827/1,835 lines in the single shim, renderer 2,032/2,075, nested
-  1,268/1,300, client presentation 3,166/3,300, deployment 64,000/64,700;
-  authority unstripped 37,705,136/38,100,000 B, stripped 4,435,664/
-  4,470,000 B; deployment stripped 6,121,392/6,210,000 B; Lua adapter
-  unstripped 5,789,256/5,800,000 B, stripped 1,040,392/1,048,576 B; Hyprland
-  adapter unstripped 2,598,208/2,650,000 B and stripped 645,336/660,000 B;
-  deps 64/70/125; ready RSS 4,904/6,144 KiB (budget), baseline 4,920/6,144
-  KiB (footprint). D209 deliberate measured adapter ceiling revision
-  9,900 → 10,400 (~1.9% headroom) after consolidating duplicated policy tag
-  parsing and size/move resolution for `rule_expr.rs`/monitor/pin wire
-  fields; D208 revisions remain adapter Rust 9,300 → 9,900, deployment SLOC
-  63,400 → 64,700, Lua adapter unstripped 4,750,000 → 5,800,000 B (shared
-  pinned `rustix` poll debug info; stripped unchanged), Hyprland adapter
+- [ ] **Budget hygiene:** D210 measured authority 47,405/47,600,
+  session/mod.rs raw 6,906/6,920, core/wm.rs 3,012, adapter Rust
+  10,837/11,050, Lua shim 1,896/1,935 lines in the single shim, renderer
+  2,032/2,075, nested 1,268/1,300, client presentation 3,166/3,300,
+  deployment 64,708/66,000; authority unstripped 37,712,144/38,100,000 B,
+  stripped 4,437,640/4,470,000 B; deployment stripped 6,157,504/6,210,000 B;
+  Lua adapter unstripped 5,946,664/6,080,000 B, stripped 1,071,128/
+  1,100,000 B; Hyprland adapter unstripped 2,626,104/2,650,000 B and
+  stripped 648,736/660,000 B; deps 64/70/125; ready RSS 5,012/6,144 KiB
+  (budget), baseline 5,020/6,144 KiB (footprint). D210 deliberate measured
+  ceiling revisions (~2% headroom) for the private bounded eval socket/invoke
+  and runtime workspace-mode production paths: adapter Rust 10,400 → 11,050,
+  Lua shim 1,835 → 1,935, deployment SLOC 64,700 → 66,000, Lua adapter
+  binaries 5,800,000/1,048,576 → 6,080,000/1,100,000 B; D208 revisions
+  remain adapter Rust 9,300 → 9,900, deployment SLOC 63,400 → 64,700, Lua
+  adapter unstripped 4,750,000 → 5,800,000 B (shared pinned `rustix` poll
+  debug info; stripped then unchanged), Hyprland adapter
   unstripped/stripped 2,575,000/647,000 → 2,650,000/660,000 B, deployment
   stripped 6,140,000 → 6,210,000 B; no code moved/excluded, no Lua file
   split, no new crate/dependency.
@@ -425,6 +467,27 @@ authority `WmCommand` reducer and stay inside budgets.
   `claim=differential_reference` lines, and a 30-second demo after
   representative workflows pass. Current D192 artifact runs at least twice
   deterministically in the bounded lab and records peak memory/oom_kill.
+
+## Verification snapshot (D210, bounded lab)
+
+- `doctor-1798600971` PASS early (host available 5.36 GiB, headroom 4.00 GiB
+  -> effective `memory.max=1455771648`, swap 0) and `doctor-1798602757` PASS
+  final (host available 11.20 GiB -> `memory.max=7730311168`); every heavy
+  artifact records its actual limit and oom_kill=0, 2 CPUs, 256 PIDs.
+- D210 workspace modes: `working-day-court-1798602249` / `-1798602725` PASS
+  **30/12/6/0 across 48** (`workspace_modes_runtime` PASS: real pinned
+  toggle/current/default, exact `1.lua`, reload gen 6->7, existing foot
+  outer `58,38,204x163`/inner `60,40,200x159` with
+  `omarchy-mode-floated`+`omarchy-floating-workspace`, runtime `window.open`
+  second foot, locked/scrolling/malformed bounded refusals without file/
+  state mutation, unlock resume, worker-SIGKILL preservation, dwindle split
+  `12,12,141x216` + `167,12,141x216`; honest `workspace_modes_scrolling`
+  SKIP); `test-1798602798` 690/0/55 (memory.max 7,313,551,360 B, peak
+  440,836,096 B, 56 s); `lua-adapter-court-1798602859` 6/0;
+  `omarchy-court-1798602878` 9/0; `fmt-fix-1798602785`/`fmt-1798602788`/
+  `clippy-1798602791` PASS; `budget-1798602668` PASS (peak
+  1,086,365,696 B, 42 s) and `footprint-1798602720` `budget_verdict=yes`
+  (peak 89,116,672 B), all oom_kill=0, `field_count=76`, deps 64/70/125.
 
 ## Verification snapshot (D209, bounded lab)
 

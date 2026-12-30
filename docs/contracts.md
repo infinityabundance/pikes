@@ -13161,3 +13161,131 @@ accelerated paths.
   idle/no-dim/no-anim/keep-aspect/no-share/rounding/no-shadow/no-focus
   metadata, no xwayland/content/modal/plugin/titlebar fields, no physical
   GPU/DRM/seat/login; `claim=pikes_only` software-headless 320x240 only.
+
+## 111. Persistent-Lua floating workspace layout mode and closed eval socket (D210)
+
+- **Scope.** The unmodified pinned `o.workspace_mode(spec)` path from
+  `default/hypr/workspace-modes.lua` now executes in the external Lua
+  adapter's persistent real Lua 5.5.1 runtime. The authority still owns all
+  window state and remains renderer/Lua-free; the shim never evaluates Lua in
+  the authority and the `hyprctl` shim never evaluates Lua/shell or spawns a
+  process. Supported modes are `dwindle` and `floating` (floating is claimed
+  through authority window operations/tags); `scrolling` and every other
+  layout request are refused with a bounded error and no layout is faked.
+- **Private eval socket.** `pikes-compat-lua` binds
+  `<runtime_dir>/lua-eval.sock` after validating `runtime_dir` is absolute, a
+  real directory (not symlink), owned by the adapter euid and owner-only
+  (`mode & 0o077 == 0`). A stale existing path is unlinked only when it is a
+  non-symlink, non-directory socket owned by the same uid; symlinks,
+  directories, non-sockets and other owners fail closed. The socket is
+  `0600`, removed on clean exit and in `Drop`, and can accept at most one
+  connection at a time; accept/read are nonblocking and polled alongside the
+  adapter/authority and watch descriptors in `wait_io`, with the same-uid
+  peer checked via `SO_PEERCRED`. One bounded newline-terminated request line
+  of ≤128 printable ASCII bytes is read; control bytes, CR, extra fields,
+  trailing bytes and overlong lines fail with bounded `err malformed`.
+- **Eval request grammar and replies.** The only request is
+  `workspace_mode <workspace> <mode>` with `<workspace>` strict decimal
+  1..=10 without leading zero and `<mode>` in `dwindle|floating|scrolling`.
+  Replies are one bounded control-free line: `ok` or
+  `err malformed|runtime_unavailable|locked|unsupported_layout|busy|rejected|
+  unavailable|timeout|runtime_ended|reload`. Locked or no-WM snapshots,
+  including an unavailable authority snapshot, fail closed as `err locked`;
+  `scrolling` is rejected as `err unsupported_layout` before any Lua invoke;
+  a pending callback/invoke rejects with `err busy`; no live runtime rejects
+  `err runtime_unavailable`.
+- **Bounded invoke.** An accepted request refreshes the authority snapshot,
+  sends `state <state_line>` then `invoke <seq> workspace_mode <workspace>
+  <mode>` to the shim stdin and records one pending invoke with a 1000 ms
+  deadline. While pending, no queued callback/event/timer is started, while
+  runtime `action` lines are still forwarded normally so the pinned
+  arrangement's closed ctl commands execute. The shim captures
+  `rawget(_G, "o").workspace_mode` after config dofile and handles the strict
+  closed invoke line by running the function under `in_callback=true`,
+  `runtime_action_count=0`, `pcall`, then emitting `invoked <seq>
+  ok|error|unavailable` (error text redacted; malformed invokes emit
+  `protocol_error`). The adapter answers `ok` on ok, `err rejected` on error,
+  `err unavailable` when absent, logs a bounded event and ignores stale
+  sequence completions. Timeout logs, replies `err timeout` and kills the
+  runtime like callback timeout; runtime close/death/write failure replies
+  `err runtime_ended`; a reload cancels a pending invoke with `err reload` and
+  closes the client. Pending state and client buffers stay bounded.
+- **Runtime shim primitives required by the pinned module.** `hl.on` is
+  allowed after load only inside a Lua callback/invoke for the existing
+  allowlisted events, bounded by `MAX_EVENT_REGISTRATIONS`/`MAX_CALLBACKS`,
+  emits `on <event> <id>`; the adapter validates event allowlist/id/duplicates,
+  adds them to `runtime.events` and logs `event event_registered runtime=1
+  event=... id=...` (the D208 watch feed starts from non-empty `runtime.events`
+  and delivers events/args normally). `hl.workspace_rule` accepts at runtime
+  only the closed pinned `{ workspace = "<1..10>", layout = "dwindle" }`
+  object as a truthful validated no-op emitting `workspace_rule_dwindle <ws>`
+  and adapter log `event workspace_rule layout=dwindle workspace=<ws>`; all
+  other workspace specs keep the bounded ignored counter. `hl.dispatch`
+  window forms `tag`, `float` (`on|off|toggle`), `center`, absolute
+  `resize({..., relative=false})`, relative resize, absolute
+  `move({..., relative=false})`, relative `move({x,y,relative=true})`
+  (dx/dy ±1024; `(0,0)` skipped), and `fullscreen({mode="maximized",
+  action="unset"})` remain closed. A new runtime action
+  `action window move_rel <window> <dx> <dy>` carries relative moves
+  (`RuntimeAction::WindowMoveRelative`, parser bound ±1024, `(0,0)` valid);
+  the adapter maps it to `omarchy-float-move-rel WINDOW_ID DX DY`.
+- **Authority relative floating move.** New closed control command
+  `omarchy-float-move-rel WINDOW_ID DX DY` validates WM/unlocked, window id,
+  floating and non-fullscreen, strict `DX`/`DY` (±1024; `(0,0)` returns `ok
+  wm-float-move-rel ID 0 0` without state change), reconstructs the current
+  effective outer floating rect from `Wm::floating_outer_rect_for` (built on
+  `Wm::rect_for` plus the per-window border), adds the delta with checked
+  ±16384 bounds and reuses `WmCommand::SetFloatPosition` (existing usable-area
+  clamping applies). Rejections: `err usage: omarchy-float-move-rel WINDOW_ID
+  DX DY`, `err invalid window id`, `err invalid move delta`, `err unknown
+  window`, `err window not floating`, `err window fullscreen`, `err invalid
+  move position`, `err locked`/`err wm disabled`; success replies `ok
+  wm-float-move-rel ID DX DY`. `tiledLayout` in Hypr JSON remains truthfully
+  `dwindle` because floating is a window-level mode in pinned Lua.
+- **Hyprctl eval template.** The `hyprctl` shim accepts, alongside the
+  unchanged exact D197 focus template (checked first), the exact pinned
+  single-line saved-layout template `o.workspace_mode({ workspace = "N",
+  mode = "M" })` after trimming spaces only (no control/newline), with N
+  strict digits 1..=10 no leading zero and M `dwindle|floating|scrolling`.
+  It validates the absolute `XDG_RUNTIME_DIR` directory/socket (symlink/dir/
+  non-socket collisions refused), connects to `lua-eval.sock` with 1500 ms
+  connect/write/read timeout, sends `workspace_mode N M\n`, reads at most 128
+  printable response bytes, returns exit 0 with empty stdout on `ok`, and
+  otherwise exits nonzero with a bounded sanitized `eval rejected: ...`
+  stderr (including `err locked`/`err unsupported_layout`). The stock toggle
+  only writes its saved mode file when `hyprctl eval` succeeds; malformed or
+  locked evaluations therefore do not create or change mode files. No
+  `.socket.sock` adapter protocol, Lua-in-authority or shell spawn is added.
+- **Real pinned proof.** Working-day scenario `workspace_modes_runtime` runs
+  the real unmodified pinned config through real Lua 5.5.1, the real private
+  `hyprctl` shim and real foot fixtures: initial `dwindle` current/default
+  queries; the focus eval template remains accepted; real
+  `omarchy-hyprland-workspace-layout-toggle floating` exits 0, writes the
+  exact stock `1.lua` APPLY line, performs `omarchy-restart-hyprctl` reload
+  (generation 6->7, `reload_ok`, no install rejection) and floats/tags the
+  existing foot (`omarchy-mode-floated` + `omarchy-floating-workspace`) at
+  the pinned comfortable formula outer `58,38,204x163` (inner
+  `60,40,200x159` with pinned border 2; usable area 320x240 ->
+  `floor(320*0.64)=204`, `floor(240*0.68)=163`, centered); `current` prints
+  `floating`; a second real foot opened after the reload is floated, tagged
+  and arranged by the runtime `window.open` callback with the same
+  comfortable geometry (cascade local resets on reload); worker SIGKILL
+  preserves floating/tags/geometry/focus/frame and changes worker pid; lock
+  refuses direct eval with bounded `err locked` and the stock toggle leaves
+  the mode file/state unchanged, resuming after unlock; toggling back to
+  `dwindle` removes the mode file, clears both mode tags and returns both
+  windows to exact tiled split geometry `12,12,141x216` and
+  `167,12,141x216`; `scrolling` and malformed eval forms fail bounded
+  (`err unsupported_layout`/unsupported) with no mode file/state change.
+  Evidence: `working-day-court-1798602249` / `-1798602725` PASS
+  **30/12/6/0 across 48**, `test-1798602798` **690/0/55**,
+  `lua-adapter-court-1798602859` 6/0, `omarchy-court-1798602878` 9/0,
+  `budget-1798602668` PASS, `footprint-1798602720` `budget_verdict=yes`, all
+  oom_kill=0, `field_count=76`. Honest SKIP: `workspace_modes_scrolling`
+  states scrolling/other non-dwindle tiled layouts are not implemented and
+  no layout is faked; dynamic runtime window rules (`sync_open_rules` /
+  runtime `hl.window_rule`), first-frame open rules and cascade start offset,
+  runtime `hl.config`/shadow/opacity visual effects, titlebars and
+  multi-output remain deferred/ignored/counted rather than approximated.
+  `claim=pikes_only` software-headless 320x240 only; no differential/physical
+  parity.

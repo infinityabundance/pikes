@@ -3969,3 +3969,55 @@ D56/D58/D59/D61/D62/D63/D64/D65/D66/D67/D68/D73/D82/D83/D84/D85/D86/D87/D88/D89/
   working-day ×2 `1798600137`/`1798600167` 29/12/6/0 across 47. See
   `docs/decisions.md` D209, `docs/evidence.md` D209 and `docs/contracts.md`
   §110.
+
+## D210 measured addition — persistent-Lua floating workspace layout mode
+
+- **Scope.** Private bounded `lua-eval.sock` listener/client/invoke protocol in
+  `pikes-compat-lua`, exact `o.workspace_mode` hyprctl template and bounded
+  forwarding in the `hyprctl` shim, runtime `hl.on`/`hl.workspace_rule`/
+  closed window dispatch (`relative=false`, `move_rel`) in the Lua shim,
+  closed authority `omarchy-float-move-rel` using
+  `Wm::floating_outer_rect_for`, and the real pinned working-day proof. No
+  new crate/dependency/package, no Lua file split, no diagnose schema change
+  (`field_count=76`).
+- **Measured fresh bounded lab (`budget-1798602668` PASS,
+  `memory.max=4,987,977,728`, `memory.peak=1,086,365,696 B`, duration 42 s,
+  oom_kill=0; `footprint-1798602720` `budget_verdict=yes`, peak
+  89,116,672 B; `test-1798602798` **690/0/55**, `memory.max=7,313,551,360`,
+  peak 440,836,096 B, 56 s; `working-day-court-1798602249`/`-1798602725`
+  30/12/6/0 across 48, peaks 404,590,592/357,068,800 B;
+  `lua-adapter-court-1798602859` 6/0; `omarchy-court-1798602878` 9/0).**
+  Authority **47,405/47,600 SLOC** in 49 files (`session/mod.rs` raw
+  6,906/6,920; `core/wm.rs` 3,012); adapter Rust **10,837/11,050**
+  (`pikes-compat-lua.rs` 2,773, `protocol.rs` 2,525, `hypr_ipc.rs` 1,454,
+  `pikes-compat-hypr.rs` 1,440, `state.rs` 1,020, `hyprctl.rs` 580,
+  `rule_match.rs` 356, `rule_expr.rs` 299, `policy.rs` 274, `ctl.rs` 116);
+  Lua shim **1,896/1,935** lines in the single unchanged file; renderer
+  2,032/2,075; nested 1,268/1,300; client presentation 3,166/3,300;
+  deployment **64,708/66,000** SLOC (47,405+2,032+1,268+10,837+3,166).
+  Authority unstripped **37,712,144/38,100,000 B** and stripped
+  **4,437,640/4,470,000 B**; deployment stripped **6,157,504/6,210,000 B**;
+  Lua adapter unstripped **5,946,664/6,080,000 B** and stripped
+  **1,071,128/1,100,000 B**; Hyprland adapter unstripped **2,626,104/
+  2,650,000 B** and stripped **648,736/660,000 B**; ready RSS 5,012/6,144 KiB
+  (budget) and baseline 5,020/6,144 KiB (footprint); idle CPU 0 ns / 0 ctx;
+  deps 64 normal / 70 all / 125 lock; `prod_diagnose_bytes=1815`.
+- **Deliberate measured ceiling revisions (~2% headroom).**
+  `ADAPTER_RUST_SLOC_BUDGET` 10,400 -> **11,050** (10,837 measured, 213
+  headroom), `ADAPTER_LUA_SHIM_LINES_BUDGET` 1,835 -> **1,935** (1,896
+  measured, 39 headroom), `DEPLOYMENT_SLOC_BUDGET` 64,700 -> **66,000**
+  (64,708 measured, 1,292 headroom), `ADAPTER_BINARY_UNSTRIPPED_BYTES_BUDGET`
+  5,800,000 -> **6,080,000 B** (5,946,664 measured, 133,336 B headroom) and
+  `ADAPTER_BINARY_STRIPPED_BYTES_BUDGET` 1,048,576 -> **1,100,000 B**
+  (1,071,128 measured, 28,872 B headroom) for the required bounded eval
+  socket/invoke path, runtime workspace-mode shim primitives and closed
+  relative-move protocol/ctl. Authority SLOC/binary, Hyprland adapter binary,
+  deployment stripped, renderer/nested/client, RSS and dependency ceilings
+  are unchanged and passing. No code was moved/excluded, no Lua file was
+  split, no code was minified, no new crate/dependency/package was added and
+  no diagnose field was added. Fresh validation: `fmt-fix-1798602785` /
+  `fmt-1798602788` / `clippy-1798602791` PASS, `test-1798602798` 690/0/55,
+  `lua-adapter-court-1798602859` 6/0, `omarchy-court-1798602878` 9/0,
+  working-day ×2 30/12/6/0 across 48, `budget-1798602668` PASS,
+  `footprint-1798602720` `budget_verdict=yes`. See `docs/decisions.md` D210,
+  `docs/evidence.md` D210 and `docs/contracts.md` §111.

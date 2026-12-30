@@ -1868,3 +1868,51 @@ preservation, `rule_unsupported=36`). Validation:
 multi-output/scaling, workspace modes, arbitrary Lua/eval in authority or
 physical/drop-in claim. See `docs/contracts.md` §110,
 `docs/decisions.md` D209 and `docs/evidence.md` D209.
+
+**D210 workspace-mode and eval-socket audit update:** the external Lua adapter
+adds a private bounded `lua-eval.sock` (validated absolute euid-owned
+owner-only runtime dir, stale same-uid socket unlink with symlink/dir/
+non-socket checks, `0600`, nonblocking poll integration, same-uid
+`SO_PEERCRED`, one connection, ≤128-byte printable line, bounded replies,
+clean-exit/`Drop` removal). Grammar is strict `workspace_mode <1..10>
+<dwindle|floating|scrolling>`; scrolling is refused before any invoke
+(`err unsupported_layout`), locked/no-WM/missing snapshot `err locked`, busy
+`err busy`, malformed `err malformed`, timeout `err timeout` with runtime
+kill, runtime death `err runtime_ended`, reload `err reload`. Accepted
+invokes send `state` + strict `invoke <seq> workspace_mode <ws> <mode>` with
+a 1000 ms deadline while still forwarding action lines and holding queued
+callbacks/events/timers; the shim captures `o.workspace_mode`, runs it under
+`in_callback=true`/action count 0/`pcall`, and emits redacted `invoked <seq>
+ok|error|unavailable`. Runtime `hl.on` allowlisted registration emits
+`on <event> <id>` and updates the watch feed events; runtime
+`hl.workspace_rule` accepts only the closed pinned dwindle no-op
+(`workspace_rule_dwindle`); window dispatch accepts `relative=false`
+absolute resize/move and relative move (`action window move_rel`, ±1024).
+New closed authority `omarchy-float-move-rel` validates WM/unlocked/id/
+floating/non-fullscreen/±1024, keeps `(0,0)` a no-op, reconstructs the outer
+floating rect via `Wm::floating_outer_rect_for` (rect_for + per-window
+border), checks ±16384 and reuses clamped `SetFloatPosition`. The `hyprctl`
+shim accepts only the exact pinned single-line saved-layout template
+alongside the unchanged focus template, validates the runtime dir and socket
+collisions, forwards with 1500 ms/128-byte bounds, returns exit 0/empty
+stdout on `ok` and bounded `eval rejected: ...` otherwise, with no Lua/shell
+spawn or `.socket.sock` protocol change. Real pinned proof:
+`working-day-court-1798602249`/`-1798602725` PASS **30/12/6/0 across 48**
+(`workspace_modes_runtime`: real pinned toggle/current/default, saved
+`1.lua`, reload gen 6->7, existing foot outer `58,38,204x163`/inner
+`60,40,200x159` with both mode tags/floating and `clients -j` truth, second
+foot arranged by runtime `window.open`, worker-SIGKILL preservation, locked/
+scrolling/malformed bounded refusals without file/state mutation, unlock
+resume and exact dwindle split `12,12,141x216` + `167,12,141x216`;
+honest `workspace_modes_scrolling` SKIP). Validation: `test-1798602798`
+690/0/55, `lua-adapter-court-1798602859` 6/0, `omarchy-court-1798602878`
+9/0, `budget-1798602668` PASS, `footprint-1798602720`
+`budget_verdict=yes`, all oom_kill=0, `field_count=76`; deliberate measured
+revisions adapter Rust 10,400 -> 11,050 (10,837), Lua shim 1,835 -> 1,935
+(1,896), deployment 64,700 -> 66,000 (64,708), Lua adapter binaries
+5,800,000/1,048,576 -> 6,080,000/1,100,000 B. Scrolling/other non-dwindle
+layouts, dynamic runtime window rules, first-frame open rules/cascade,
+runtime `hl.config`/shadow/opacity visual effects, titlebars, default-setter
+side effects and multi-output remain deferred/OPEN; no differential,
+physical or drop-in claim. See `docs/contracts.md` §111,
+`docs/decisions.md` D210 and `docs/evidence.md` D210.

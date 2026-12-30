@@ -73,6 +73,8 @@ pub const KEYCODE_MOUSE_UP: u32 = 0x3fe;
 pub const MAX_SPECIAL_NAME_BYTES: usize = 32;
 /// Largest accepted relative keyboard resize delta per axis (pixels).
 pub const MAX_RESIZE_PIXELS: i32 = 1024;
+pub const MAX_MOVE_REL_STEP: i32 = 1024;
+pub const MAX_EVAL_REQUEST_BYTES: usize = 128;
 pub const MAX_GROUP_MEMBERS: usize = 8;
 
 /// Validated bounded inline named special-workspace token (Copy).
@@ -412,6 +414,11 @@ pub enum RuntimeAction {
         follow: bool,
     },
     WindowMoveFloat {
+        window: Option<String>,
+        x: i32,
+        y: i32,
+    },
+    WindowMoveRelative {
         window: Option<String>,
         x: i32,
         y: i32,
@@ -1848,6 +1855,14 @@ pub fn parse_runtime_action(line: &str) -> Result<RuntimeAction, String> {
             let y = parse_action_int(fields[5], MAX_ACTION_DIM as i32)?;
             Ok(RuntimeAction::WindowMoveFloat { window, x, y })
         }
+        "move_rel" => {
+            if fields.len() != 6 {
+                return Err("malformed runtime action".to_string());
+            }
+            let x = parse_action_int(fields[4], MAX_MOVE_REL_STEP)?;
+            let y = parse_action_int(fields[5], MAX_MOVE_REL_STEP)?;
+            Ok(RuntimeAction::WindowMoveRelative { window, x, y })
+        }
         "resize_rel" => {
             if fields.len() != 6 {
                 return Err("malformed runtime action".to_string());
@@ -1919,6 +1934,122 @@ pub fn parse_runtime_timer(line: &str) -> Result<ShimTimer, String> {
         return Err("malformed runtime timer".to_string());
     }
     parse_timer_fields(&fields[1..])
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InvokedStatus {
+    Ok,
+    Error,
+    Unavailable,
+}
+
+/// Parse one bounded runtime invoke completion line:
+/// `invoked <seq> ok|error|unavailable`.
+pub fn parse_runtime_invoked(line: &str) -> Result<(u32, InvokedStatus), String> {
+    if line.len() > 64 || line.chars().any(char::is_control) {
+        return Err("malformed runtime invoked".to_string());
+    }
+    let fields: Vec<&str> = line.split_whitespace().collect();
+    if fields.len() != 3 || fields[0] != "invoked" {
+        return Err("malformed runtime invoked".to_string());
+    }
+    let seq = parse_action_u32(fields[1], 1, MAX_ACTION_TOKEN)?;
+    let status = match fields[2] {
+        "ok" => InvokedStatus::Ok,
+        "error" => InvokedStatus::Error,
+        "unavailable" => InvokedStatus::Unavailable,
+        _ => return Err("invalid invoked status".to_string()),
+    };
+    Ok((seq, status))
+}
+
+/// Parse one bounded runtime event registration line:
+/// `on <allowed-event> <callback-id>`.
+pub fn parse_runtime_on(line: &str) -> Result<(String, u32), String> {
+    if line.len() > 128 || line.chars().any(char::is_control) {
+        return Err("malformed runtime on".to_string());
+    }
+    let fields: Vec<&str> = line.split_whitespace().collect();
+    if fields.len() != 3 || fields[0] != "on" || !event_allowed(fields[1]) {
+        return Err("malformed runtime on".to_string());
+    }
+    let id = parse_action_u32(fields[2], 1, MAX_CALLBACKS as u32)?;
+    Ok((fields[1].to_string(), id))
+}
+
+/// Parse the accepted runtime dwindle workspace-rule line:
+/// `workspace_rule_dwindle <1..10>`.
+pub fn parse_runtime_workspace_rule_dwindle(line: &str) -> Result<u32, String> {
+    if line.len() > 64 || line.chars().any(char::is_control) {
+        return Err("malformed runtime workspace rule".to_string());
+    }
+    let fields: Vec<&str> = line.split_whitespace().collect();
+    if fields.len() != 2 || fields[0] != "workspace_rule_dwindle" {
+        return Err("malformed runtime workspace rule".to_string());
+    }
+    parse_action_u32(fields[1], 1, MAX_WORKSPACE_SLOTS)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WorkspaceMode {
+    Dwindle,
+    Floating,
+    Scrolling,
+}
+
+impl WorkspaceMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Dwindle => "dwindle",
+            Self::Floating => "floating",
+            Self::Scrolling => "scrolling",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EvalRequest {
+    WorkspaceMode { workspace: u32, mode: WorkspaceMode },
+}
+
+fn parse_strict_slot(raw: &str) -> Option<u32> {
+    if raw.is_empty()
+        || raw.len() > 2
+        || raw.starts_with('0')
+        || !raw.bytes().all(|byte| byte.is_ascii_digit())
+    {
+        return None;
+    }
+    let value: u32 = raw.parse().ok()?;
+    (1..=MAX_WORKSPACE_SLOTS).contains(&value).then_some(value)
+}
+
+/// Parse one bounded private eval-socket request line:
+/// `workspace_mode <1..10> <dwindle|floating|scrolling>`.
+pub fn parse_eval_request(line: &str) -> Result<EvalRequest, &'static str> {
+    if line.is_empty()
+        || line.len() > MAX_EVAL_REQUEST_BYTES
+        || line.bytes().any(|byte| !(0x20..=0x7e).contains(&byte))
+    {
+        return Err("malformed");
+    }
+    let fields: Vec<&str> = line.split(' ').collect();
+    if fields.len() != 3 || fields.iter().any(|field| field.is_empty()) {
+        return Err("malformed");
+    }
+    if fields[0] != "workspace_mode" {
+        return Err("malformed");
+    }
+    let Some(workspace) = parse_strict_slot(fields[1]) else {
+        return Err("malformed");
+    };
+    let mode = match fields[2] {
+        "dwindle" => WorkspaceMode::Dwindle,
+        "floating" => WorkspaceMode::Floating,
+        "scrolling" => WorkspaceMode::Scrolling,
+        _ => return Err("malformed"),
+    };
+    Ok(EvalRequest::WorkspaceMode { workspace, mode })
 }
 
 fn truncate(value: &str, max: usize) -> String {

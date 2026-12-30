@@ -8,7 +8,7 @@
 use super::*;
 use crate::core::wm::{
     valid_window_tag, Direction, FullscreenMode, SpecialWorkspaceName, MAX_FLOAT_COORD,
-    MAX_FLOAT_DIMENSION, MAX_RESIZE_PIXELS, MAX_SPECIAL_WORKSPACES,
+    MAX_FLOAT_DIMENSION, MAX_FLOAT_REL_STEP, MAX_RESIZE_PIXELS, MAX_SPECIAL_WORKSPACES,
 };
 use adapter_ipc::AdapterAction;
 
@@ -622,6 +622,57 @@ impl SessionState {
                     y,
                 });
                 format!("ok wm-float-move {id} {x} {y}\n")
+            }
+            Some("omarchy-float-move-rel") => {
+                let id = parts.next();
+                let dx = parts.next();
+                let dy = parts.next();
+                let extra = parts.next();
+                let (Some(id), Some(dx), Some(dy), None) = (id, dx, dy, extra) else {
+                    return ControlDispatch::Reply(
+                        "err usage: omarchy-float-move-rel WINDOW_ID DX DY\n".to_string(),
+                    );
+                };
+                let Ok(id) = id.parse::<u64>() else {
+                    return ControlDispatch::Reply("err invalid window id\n".to_string());
+                };
+                let (Ok(dx), Ok(dy)) = (dx.parse::<i32>(), dy.parse::<i32>()) else {
+                    return ControlDispatch::Reply("err invalid move delta\n".to_string());
+                };
+                if dx.unsigned_abs() > MAX_FLOAT_REL_STEP as u32
+                    || dy.unsigned_abs() > MAX_FLOAT_REL_STEP as u32
+                {
+                    return ControlDispatch::Reply("err invalid move delta\n".to_string());
+                }
+                if let Some(err) = self.wm_control_ready() {
+                    return ControlDispatch::Reply(err.to_string());
+                }
+                let Some(key) = self.resolved_wm_window(id) else {
+                    return ControlDispatch::Reply("err unknown window\n".to_string());
+                };
+                if let Err(err) = self.require_float_window(key) {
+                    return ControlDispatch::Reply(err.to_string());
+                }
+                if dx == 0 && dy == 0 {
+                    return ControlDispatch::Reply(format!("ok wm-float-move-rel {id} 0 0\n"));
+                }
+                let output = self.wm_output_rect();
+                let area = self.usable_area_for(&self.layer_stack);
+                let Some(outer) = self.wm.floating_outer_rect_for(key, output, area) else {
+                    return ControlDispatch::Reply("err unknown window\n".to_string());
+                };
+                let x = i64::from(outer.x) + i64::from(dx);
+                let y = i64::from(outer.y) + i64::from(dy);
+                if x.abs() > i64::from(MAX_FLOAT_COORD) || y.abs() > i64::from(MAX_FLOAT_COORD) {
+                    return ControlDispatch::Reply("err invalid move position\n".to_string());
+                }
+                let (x, y) = (x as i32, y as i32);
+                self.wm_handle_command(WmCommand::SetFloatPosition {
+                    window: Some(key),
+                    x,
+                    y,
+                });
+                format!("ok wm-float-move-rel {id} {dx} {dy}\n")
             }
             Some("omarchy-float-center") => {
                 let value = parts.next();

@@ -28,8 +28,11 @@
 //!   `omarchy-hyprland-window-minimize` focus-without-warp Lua template with
 //!   one digits-only workspace id, translated to the existing closed
 //!   `hl.dsp.focus({ workspace = "N" })` dispatch (Pikes never warps the
-//!   pointer, so `cursor.no_warps` semantics hold inherently). No Lua is
-//!   evaluated in the shim, adapter or authority.
+//!   pointer, so `cursor.no_warps` semantics hold inherently), or the exact
+//!   pinned `o.workspace_mode({ workspace = "N", mode = "M" })` toggle
+//!   template (N 1..=10, M dwindle|floating|scrolling) forwarded to the Lua
+//!   adapter's bounded private eval socket. No Lua is evaluated in the shim,
+//!   adapter or authority.
 //! * `hyprctl hyprsunset ...`, `keyword`, `reload`, all other `eval` strings,
 //!   `binds`, `instances`, `switchxkblayout`, plain `activeworkspace`/
 //!   `activewindow`, `layers`, `monitors all`, arbitrary option names and
@@ -203,11 +206,29 @@ fn valid_window_ref_token(value: &str) -> bool {
     !hex.is_empty() && hex.len() <= 16 && hex.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WorkspaceMode {
+    Dwindle,
+    Floating,
+    Scrolling,
+}
+
+impl WorkspaceMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Dwindle => "dwindle",
+            Self::Floating => "floating",
+            Self::Scrolling => "scrolling",
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Command {
     Query(Query),
     CursorPos { json: bool },
     Dispatch(String),
+    WorkspaceMode { workspace: u8, mode: WorkspaceMode },
     GetOption(OptionName),
     Batch(Vec<OptionName>),
     BatchDispatch(Vec<String>),
@@ -292,6 +313,41 @@ pub fn parse_eval_focus_workspace(text: &str) -> Option<&str> {
         return None;
     }
     Some(workspace)
+}
+
+/// Closed pinned `omarchy-hyprland-workspace-layout-toggle` saved-layout
+/// template: exact single-line `o.workspace_mode({ workspace = "N", mode =
+/// "M" })` with N 1..=10 (no leading zero) and a closed layout name.
+pub fn parse_eval_workspace_mode(text: &str) -> Option<(u8, WorkspaceMode)> {
+    if text.bytes().any(|byte| byte < 0x20 || byte == 0x7f) {
+        return None;
+    }
+    let trimmed = text.trim_matches(' ');
+    if trimmed.len() > 512 {
+        return None;
+    }
+    let rest = trimmed.strip_prefix("o.workspace_mode({ workspace = \"")?;
+    let (workspace, rest) = rest.split_once("\", mode = \"")?;
+    let (mode, tail) = rest.split_once("\" })")?;
+    if !tail.is_empty()
+        || workspace.is_empty()
+        || workspace.len() > 2
+        || workspace.starts_with('0')
+        || !workspace.bytes().all(|byte| byte.is_ascii_digit())
+    {
+        return None;
+    }
+    let workspace: u8 = workspace.parse().ok()?;
+    if !(1..=10).contains(&workspace) {
+        return None;
+    }
+    let mode = match mode {
+        "dwindle" => WorkspaceMode::Dwindle,
+        "floating" => WorkspaceMode::Floating,
+        "scrolling" => WorkspaceMode::Scrolling,
+        _ => return None,
+    };
+    Some((workspace, mode))
 }
 
 /// Parse one bounded `hyprctl` argv (without argv[0]).
@@ -449,10 +505,14 @@ pub fn parse_args(args: &[String]) -> Result<Command, ShmError> {
             if words.len() != 2 {
                 return Err(ShmError::Usage);
             }
-            let workspace = parse_eval_focus_workspace(words[1]).ok_or(ShmError::Unsupported)?;
-            Ok(Command::Dispatch(format!(
-                "hl.dsp.focus({{ workspace = \"{workspace}\" }})"
-            )))
+            if let Some(workspace) = parse_eval_focus_workspace(words[1]) {
+                return Ok(Command::Dispatch(format!(
+                    "hl.dsp.focus({{ workspace = \"{workspace}\" }})"
+                )));
+            }
+            let (workspace, mode) =
+                parse_eval_workspace_mode(words[1]).ok_or(ShmError::Unsupported)?;
+            Ok(Command::WorkspaceMode { workspace, mode })
         }
         _ => Err(ShmError::Unsupported),
     }
@@ -864,6 +924,74 @@ mod tests {
         ] {
             assert!(parse_args(&args(&raw)).is_err(), "accepted {raw:?}");
         }
+    }
+
+    fn workspace_mode_template(workspace: &str, mode: &str) -> String {
+        format!("o.workspace_mode({{ workspace = \"{workspace}\", mode = \"{mode}\" }})")
+    }
+
+    #[test]
+    fn parses_only_exact_pinned_eval_workspace_mode_template() {
+        for (workspace, mode, expected) in [
+            ("1", "dwindle", WorkspaceMode::Dwindle),
+            ("2", "floating", WorkspaceMode::Floating),
+            ("10", "scrolling", WorkspaceMode::Scrolling),
+        ] {
+            let template = workspace_mode_template(workspace, mode);
+            let expected_workspace: u8 = workspace.parse().expect("workspace");
+            assert_eq!(
+                parse_eval_workspace_mode(&template),
+                Some((expected_workspace, expected))
+            );
+            assert_eq!(
+                parse_args(&args(&["eval", template.as_str()])),
+                Ok(Command::WorkspaceMode {
+                    workspace: expected_workspace,
+                    mode: expected,
+                })
+            );
+            assert_eq!(
+                parse_args(&args(&["eval", format!("  {template}  ").as_str()])),
+                Ok(Command::WorkspaceMode {
+                    workspace: expected_workspace,
+                    mode: expected,
+                })
+            );
+        }
+        let valid = workspace_mode_template("1", "floating");
+        for bad in [
+            "o.workspace_mode({ workspace = \"0\", mode = \"floating\" })".to_string(),
+            workspace_mode_template("11", "floating"),
+            workspace_mode_template("01", "floating"),
+            workspace_mode_template("1", "tile"),
+            workspace_mode_template("1", "FLOATING"),
+            workspace_mode_template("a", "floating"),
+            valid.replace(" = ", "="),
+            valid.replace(", mode", ",  mode"),
+            format!("{valid} extra"),
+            format!("{valid}\n"),
+            format!("\n{valid}"),
+            valid.replace("mode = \"floating\"", "mode = \"floating\", extra = true"),
+            valid.replace(" })", " }))"),
+            "o.workspace_mode({ default = \"floating\" })".to_string(),
+            "x".repeat(513),
+        ] {
+            assert!(
+                parse_eval_workspace_mode(&bad).is_none(),
+                "accepted {bad:?}"
+            );
+            assert!(
+                parse_args(&args(&["eval", bad.as_str()])).is_err(),
+                "parse_args accepted invalid workspace eval {bad:?}"
+            );
+        }
+        assert_eq!(parse_eval_workspace_mode(&eval_template("2")), None);
+        assert_eq!(
+            parse_args(&args(&["eval", eval_template("2").as_str()])),
+            Ok(Command::Dispatch(
+                "hl.dsp.focus({ workspace = \"2\" })".to_string()
+            ))
+        );
     }
 
     #[test]

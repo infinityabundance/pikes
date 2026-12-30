@@ -1383,3 +1383,57 @@ reference, multi-output/scaling, workspace modes, arbitrary Lua/eval in
 authority, physical GPU/DRM/seat/login or drop-in certification. See
 `docs/decisions.md` D209, `docs/evidence.md` D209 and `docs/contracts.md`
 §110.
+
+**D210 floating workspace layout mode and eval-socket update:** the external
+Lua adapter binds validated private `<runtime_dir>/lua-eval.sock` (absolute
+real euid-owned owner-only runtime directory, stale same-uid socket unlink
+with symlink/dir/non-socket checks, `0600`, same-uid `SO_PEERCRED`, one
+bounded connection, ≤128 printable ASCII request line, bounded control-free
+replies, clean-exit/`Drop` removal) and accepts only `workspace_mode <1..10>
+<dwindle|floating|scrolling>`. It rejects scrolling before invoke with bounded
+`err unsupported_layout`, locked/no-WM/missing snapshot as `err locked`,
+pending work `err busy`, malformed input `err malformed`, missing runtime
+`err runtime_unavailable`, absent function `err unavailable`, invoke error
+`err rejected`, 1000 ms timeout `err timeout` (killing the runtime), runtime
+death `err runtime_ended` and reload cancel `err reload`. The Lua shim captures
+`o.workspace_mode`, executes strict `invoke <seq> workspace_mode <ws> <mode>`
+under `in_callback=true`/action count 0/`pcall` with redacted `invoked <seq>
+ok|error|unavailable`, permits allowlisted runtime `hl.on` registration
+(`on <event> <id>`, feeding the D208 watch stream), accepts only the closed
+pinned `{workspace="1..10",layout="dwindle"}` runtime `hl.workspace_rule`
+no-op (`workspace_rule_dwindle`), and accepts `relative=false` absolute
+resize/move plus relative `move` (`action window move_rel`, ±1024, `(0,0)`
+skipped). New closed authority `omarchy-float-move-rel WINDOW_ID DX DY`
+validates WM/unlocked/id/floating/non-fullscreen/±1024, treats `(0,0)` as
+unchanged `ok`, reconstructs the effective outer floating rect through
+`Wm::floating_outer_rect_for` (`rect_for` + per-window border), adds checked
+±16384 bounds and reuses clamped `SetFloatPosition`. The `hyprctl` shim
+accepts the exact pinned single-line
+`o.workspace_mode({ workspace = "N", mode = "M" })` template (the focus
+template remains accepted and checked first), validates the absolute runtime
+dir/socket, forwards over a 1500 ms bounded transaction to the eval socket,
+returns exit 0/empty stdout on `ok` and bounded `eval rejected: ...`
+otherwise; no Lua/shell evaluation or spawn and no `.socket.sock` protocol
+change. Real pinned proof: `workspace_modes_runtime` in
+`working-day-court-1798602249`/`-1798602725` **30/12/6/0 across 48** proves
+real `omarchy-hyprland-workspace-layout-toggle floating/current/default`,
+exact saved `1.lua`, reload gen 6->7 with `reload_ok`, existing foot outer
+`58,38,204x163`/inner `60,40,200x159` (usable area 320x240, `204`/`163`
+comfortable, centered) with both mode tags/floating in `clients -j`, second
+real foot floated/tagged/arranged by the runtime `window.open` callback at
+the same inner geometry (cascade resets on reload), worker-SIGKILL
+preservation, locked/scrolling/malformed bounded refusals with no mode file
+or state change, unlock resume, and `toggle dwindle` removing the mode file,
+clearing mode tags and restoring exact tiled split `12,12,141x216` +
+`167,12,141x216`. Honest `workspace_modes_scrolling` SKIP: scrolling/other
+non-dwindle tiled layouts are not implemented and no layout is faked; dynamic
+runtime window rules, first-frame open rules/cascade, runtime
+`hl.config`/shadow/opacity effects and titlebars remain deferred/ignored.
+Fresh bounded lab: `test-1798602798` 690/0/55, `lua-adapter-court-1798602859`
+6/0, `omarchy-court-1798602878` 9/0, `budget-1798602668` PASS,
+`footprint-1798602720` `budget_verdict=yes`, all oom_kill=0,
+`field_count=76`; deliberate measured revisions adapter Rust 10,400 -> 11,050,
+Lua shim 1,835 -> 1,935, deployment 64,700 -> 66,000 and Lua adapter binaries
+5,800,000/1,048,576 -> 6,080,000/1,100,000 B. No new crate/dependency/schema.
+See `docs/contracts.md` §111, `docs/decisions.md` D210 and
+`docs/evidence.md` D210.

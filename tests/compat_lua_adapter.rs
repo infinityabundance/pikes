@@ -46,12 +46,14 @@ use common::{
 use protocol::HELLO_LINE;
 use protocol::{
     decode_callback_target, encode_callback_target, encode_install, encode_policy_request,
-    encode_policy_request_with_tags, encode_policy_result, parse_chord, parse_hello_response,
-    parse_install_error, parse_install_response, parse_policy_request, parse_policy_result,
-    parse_reload_request, parse_rule_opacity, parse_runtime_action, parse_runtime_timer,
-    parse_shim_output, translate, AckOutcome, AliasBook, DispatchLookup, NativeAction, PolicyMode,
-    PolicyResult, RawBind, RuleOpacity, RuleProps, RuntimeAction, ShimEvent, ShimReport, ShimTimer,
-    WindowRule, WireAction, KEYCODE_MOUSE_DOWN, KEYCODE_MOUSE_UP, MAX_BINDINGS,
+    encode_policy_request_with_tags, encode_policy_result, parse_chord, parse_eval_request,
+    parse_hello_response, parse_install_error, parse_install_response, parse_policy_request,
+    parse_policy_result, parse_reload_request, parse_rule_opacity, parse_runtime_action,
+    parse_runtime_invoked, parse_runtime_on, parse_runtime_timer,
+    parse_runtime_workspace_rule_dwindle, parse_shim_output, translate, AckOutcome, AliasBook,
+    DispatchLookup, EvalRequest, InvokedStatus, NativeAction, PolicyMode, PolicyResult, RawBind,
+    RuleOpacity, RuleProps, RuntimeAction, ShimEvent, ShimReport, ShimTimer, WindowRule,
+    WireAction, WorkspaceMode, KEYCODE_MOUSE_DOWN, KEYCODE_MOUSE_UP, MAX_BINDINGS,
     MAX_EVENT_REGISTRATIONS, MAX_SHIM_OUTPUT_BYTES, MOD_CONTROL, MOD_SHIFT, OPTION_LOCKED,
     OPTION_NON_CONSUMING, OPTION_REPEATING,
 };
@@ -2362,6 +2364,154 @@ fn adapter_config_installs_dwindle_gaps_borders_atomically_and_exact_pixels() {
         T,
         "recovered bordered pixels",
     );
+    sess.quit();
+}
+
+#[cfg(feature = "lab-hooks")]
+#[test]
+fn omarchy_float_relative_move_uses_outer_rect_clamps_and_fails_closed() {
+    let mut sess = SessionProc::launch_wm(1000, 3000, None);
+    sess.wait_epoch_running(1, T);
+    let mut adapter = AdapterClient::connect(&sess);
+    adapter.send(HELLO_LINE);
+    assert_eq!(adapter.recv(), "ok hello\n");
+    let ok = install_records(
+        &mut adapter,
+        1,
+        &[
+            "cfg general.layout dwindle",
+            "cfg general.gaps_in 5",
+            "cfg general.gaps_out 10",
+            "cfg general.border_size 2",
+            "rec 64 105 native focus_left",
+        ],
+    );
+    assert!(ok.starts_with("ok install token=1"), "install: {ok}");
+    let mut client = WmFixtureClient::connect(&sess.socket_path, false).expect("connect client");
+    client
+        .commit_solid([0x10, 0x20, 0x30, 0xFF], 320, 240, T)
+        .expect("commit client");
+    let status = sess.wait_status(
+        |s| {
+            parse_wm_layout(s).is_ok_and(|layout| {
+                layout.len() == 1
+                    && layout[0].visible
+                    && layout[0].x == 12
+                    && layout[0].y == 12
+                    && layout[0].tile_w == 296
+                    && layout[0].tile_h == 216
+            })
+        },
+        T,
+        "bordered initial tile",
+    );
+    let key = parse_wm_layout(&status).unwrap()[0].key();
+    let id = state_window_id(&sess.ctl("omarchy-state"), &key);
+    let toggle = sess.ctl(&format!("omarchy-toggle-float {id}"));
+    assert!(toggle.starts_with("ok"), "float toggle: {toggle}");
+    assert_eq!(
+        sess.ctl(&format!("omarchy-float-resize {id} 200 120"))
+            .trim_end(),
+        format!("ok wm-float-resize {id} 200 120")
+    );
+    assert_eq!(
+        sess.ctl(&format!("omarchy-float-center {id}")).trim_end(),
+        format!("ok wm-float-center {id}")
+    );
+    let geometry = |sess: &SessionProc| -> (i32, i32, u32, u32) {
+        let status = sess.status();
+        let layout = parse_wm_layout(&status).expect("parse layout");
+        let entry = layout
+            .iter()
+            .find(|entry| entry.key() == key)
+            .expect("window layout entry");
+        (entry.x, entry.y, entry.tile_w, entry.tile_h)
+    };
+    assert_eq!(geometry(&sess), (62, 62, 196, 116));
+    // Outer center is 60,60 (border 2 => inner 62,62); relative moves use the
+    // outer rect, not the inner layout rect.
+    assert_eq!(
+        sess.ctl(&format!("omarchy-float-move-rel {id} 36 36"))
+            .trim_end(),
+        format!("ok wm-float-move-rel {id} 36 36")
+    );
+    assert_eq!(geometry(&sess), (98, 98, 196, 116));
+    assert_eq!(
+        sess.ctl(&format!("omarchy-float-move-rel {id} -10 20"))
+            .trim_end(),
+        format!("ok wm-float-move-rel {id} -10 20")
+    );
+    assert_eq!(geometry(&sess), (88, 118, 196, 116));
+    let before = sess.ctl("omarchy-state");
+    assert_eq!(
+        sess.ctl(&format!("omarchy-float-move-rel {id} 0 0"))
+            .trim_end(),
+        format!("ok wm-float-move-rel {id} 0 0")
+    );
+    assert_eq!(sess.ctl("omarchy-state"), before);
+    assert!(sess
+        .ctl(&format!("omarchy-float-move-rel {id} 1024 1024"))
+        .starts_with("ok"));
+    assert_eq!(geometry(&sess), (122, 122, 196, 116));
+    assert!(sess
+        .ctl(&format!("omarchy-float-move-rel {id} -1024 -1024"))
+        .starts_with("ok"));
+    assert_eq!(geometry(&sess), (2, 2, 196, 116));
+    let usage = "err usage: omarchy-float-move-rel WINDOW_ID DX DY";
+    for (command, expected) in [
+        ("omarchy-float-move-rel".to_string(), usage),
+        (format!("omarchy-float-move-rel {id} 10"), usage),
+        (format!("omarchy-float-move-rel {id} 10 20 extra"), usage),
+        (
+            "omarchy-float-move-rel abc 1 1".to_string(),
+            "err invalid window id",
+        ),
+        (
+            format!("omarchy-float-move-rel {id} abc 1"),
+            "err invalid move delta",
+        ),
+        (
+            format!("omarchy-float-move-rel {id} 1025 0"),
+            "err invalid move delta",
+        ),
+        (
+            format!("omarchy-float-move-rel {id} 0 -1025"),
+            "err invalid move delta",
+        ),
+        (
+            format!("omarchy-float-move-rel 999999 1 1"),
+            "err unknown window",
+        ),
+    ] {
+        assert_eq!(sess.ctl(&command).trim_end(), expected, "{command}");
+    }
+    assert_eq!(
+        sess.ctl(&format!("omarchy-float-move-rel {id} 1 1"))
+            .trim_end(),
+        format!("ok wm-float-move-rel {id} 1 1")
+    );
+    assert!(sess
+        .ctl(&format!("omarchy-toggle-float {id}"))
+        .starts_with("ok"));
+    assert_eq!(
+        sess.ctl(&format!("omarchy-float-move-rel {id} 1 1"))
+            .trim_end(),
+        "err window not floating"
+    );
+    assert!(sess
+        .ctl(&format!("omarchy-toggle-float {id}"))
+        .starts_with("ok"));
+    assert!(sess
+        .ctl(&format!("omarchy-set-fullscreen {id} fullscreen"))
+        .starts_with("ok"));
+    assert_eq!(
+        sess.ctl(&format!("omarchy-float-move-rel {id} 1 1"))
+            .trim_end(),
+        "err window fullscreen"
+    );
+    assert!(sess
+        .ctl(&format!("omarchy-set-fullscreen {id} none"))
+        .starts_with("ok"));
     sess.quit();
 }
 
@@ -6418,6 +6568,22 @@ fn runtime_window_actions_parse_closed_set_and_bounds() {
         }
     );
     assert_eq!(
+        parse_runtime_action("action window move_rel address:0x1 36 -36").unwrap(),
+        RuntimeAction::WindowMoveRelative {
+            window: Some("address:0x1".to_string()),
+            x: 36,
+            y: -36,
+        }
+    );
+    assert_eq!(
+        parse_runtime_action("action window move_rel - 0 0").unwrap(),
+        RuntimeAction::WindowMoveRelative {
+            window: None,
+            x: 0,
+            y: 0,
+        }
+    );
+    assert_eq!(
         parse_runtime_action("action window resize_rel - -80 0").unwrap(),
         RuntimeAction::WindowResizeRelative {
             window: None,
@@ -6469,6 +6635,10 @@ fn runtime_window_actions_parse_closed_set_and_bounds() {
         "action window move_workspace address:0x1a special:bad_name! follow",
         "action window move_workspace address:0x1a 2 maybe",
         "action window move_xy address:0x1 16385 0",
+        "action window move_rel address:0x1 1025 0",
+        "action window move_rel address:0x1 -1025 0",
+        "action window move_rel address:0x1 36",
+        "action window move_rel address:0x0 1 1",
         "action window resize_rel address:0x1 0 0",
         "action window resize_rel address:0x1 1025 0",
         "action window resize_abs address:0x1 0 10",
@@ -6486,6 +6656,104 @@ fn runtime_window_actions_parse_closed_set_and_bounds() {
     }
     let long = format!("action window center {}", "a".repeat(300));
     assert!(parse_runtime_action(&long).is_err());
+}
+
+#[test]
+fn eval_invoke_on_and_dwindle_rule_lines_parse_closed_set_and_bounds() {
+    for (workspace, mode) in [
+        (1, WorkspaceMode::Dwindle),
+        (10, WorkspaceMode::Floating),
+        (3, WorkspaceMode::Scrolling),
+    ] {
+        assert_eq!(
+            parse_eval_request(&format!("workspace_mode {workspace} {}", mode.as_str())),
+            Ok(EvalRequest::WorkspaceMode { workspace, mode })
+        );
+    }
+    for bad in [
+        "",
+        "workspace_mode 1",
+        "workspace_mode 1 floating extra",
+        "workspace_mode  1 floating",
+        " workspace_mode 1 floating",
+        "workspace_mode 1 floating ",
+        "workspace_mode 0 floating",
+        "workspace_mode 11 floating",
+        "workspace_mode 01 floating",
+        "workspace_mode 1 tile",
+        "workspace_mode 1 FLOATING",
+        "workspace_mode\t1 floating",
+        "workspace_mode 1 floating\r",
+        "other 1 floating",
+    ] {
+        assert_eq!(parse_eval_request(bad), Err("malformed"), "{bad:?}");
+    }
+    assert_eq!(
+        parse_eval_request(&format!("workspace_mode 1 {}", "a".repeat(120))),
+        Err("malformed")
+    );
+    assert_eq!(
+        parse_runtime_invoked("invoked 7 ok"),
+        Ok((7, InvokedStatus::Ok))
+    );
+    assert_eq!(
+        parse_runtime_invoked("invoked 7 error"),
+        Ok((7, InvokedStatus::Error))
+    );
+    assert_eq!(
+        parse_runtime_invoked("invoked 7 unavailable"),
+        Ok((7, InvokedStatus::Unavailable))
+    );
+    for bad in [
+        "invoked 0 ok",
+        "invoked 07 ok",
+        "invoked 7 maybe",
+        "invoked 7",
+        "invoked 7 ok extra",
+        "invoked 7 ok\n",
+    ] {
+        assert!(parse_runtime_invoked(bad).is_err(), "{bad:?}");
+    }
+    assert_eq!(
+        parse_runtime_on("on window.open 4"),
+        Ok(("window.open".to_string(), 4))
+    );
+    assert_eq!(
+        parse_runtime_on("on window.fullscreen 128"),
+        Ok(("window.fullscreen".to_string(), 128))
+    );
+    for bad in [
+        "on window.open 0",
+        "on window.open 129",
+        "on window.open 04",
+        "on unknown.event 1",
+        "on window.open",
+        "on window.open 1 extra",
+        "on window.open 1\u{1}",
+    ] {
+        assert!(parse_runtime_on(bad).is_err(), "{bad:?}");
+    }
+    assert_eq!(
+        parse_runtime_workspace_rule_dwindle("workspace_rule_dwindle 1"),
+        Ok(1)
+    );
+    assert_eq!(
+        parse_runtime_workspace_rule_dwindle("workspace_rule_dwindle 10"),
+        Ok(10)
+    );
+    for bad in [
+        "workspace_rule_dwindle 0",
+        "workspace_rule_dwindle 11",
+        "workspace_rule_dwindle 01",
+        "workspace_rule_dwindle 1 extra",
+        "workspace_rule_dwindle",
+        "workspace_rule_dwindle 1\t",
+    ] {
+        assert!(
+            parse_runtime_workspace_rule_dwindle(bad).is_err(),
+            "{bad:?}"
+        );
+    }
 }
 
 #[cfg(feature = "lab-hooks")]
@@ -6622,6 +6890,7 @@ hl.on("window.open", function(w)
   hl.dispatch(hl.dsp.focus({ window = w }))
   hl.config({ general = { gaps_in = 0 } })
   hl.exec_cmd("touch /tmp/pikes-shim-never")
+  hl.workspace_rule({ workspace = "1", layout = "scrolling" })
   hl.workspace_rule({ workspace = "1", layout = "dwindle" })
   hl.animation({ leaf = "global", enabled = true })
   hl.timer(function() hl.dispatch(hl.dsp.window.tag({ tag = "+timer", window = w })) end,
@@ -6647,6 +6916,7 @@ end)
         "runtime_config_ignored",
         "runtime_ignored kind=exec_cmd",
         "runtime_ignored kind=workspace_rule",
+        "workspace_rule_dwindle 1",
         "runtime_ignored kind=animation",
         "timer 2 10 oneshot",
         "done 1 ok",
@@ -6722,6 +6992,105 @@ end)
     assert_eq!(actions, 64, "{stdout:?}");
     assert_eq!(rejected, 6, "{stdout:?}");
     assert!(stdout.lines().any(|line| line == "done 1 ok"));
+}
+
+#[cfg(feature = "lab-hooks")]
+#[test]
+fn shim_workspace_mode_invoke_runs_closed_primitives_and_runtime_events() {
+    let config = r#"
+o = {}
+function o.workspace_mode(spec)
+  assert(spec.workspace == "1" and spec.mode == "floating")
+  local w = hl.get_active_window()
+  assert(w and w.id == 1 and w.floating == false)
+  hl.workspace_rule({ workspace = "1", layout = "dwindle" })
+  hl.workspace_rule({ workspace = "1", gaps_in = 0 })
+  hl.dispatch(hl.dsp.window.tag({ tag = "+omarchy-floating-workspace", window = w }))
+  hl.dispatch(hl.dsp.window.tag({ tag = "+omarchy-mode-floated", window = w }))
+  hl.dispatch(hl.dsp.window.float({ action = "on", window = w }))
+  hl.dispatch(hl.dsp.window.resize({ x = 204, y = 163, relative = false, window = w }))
+  hl.dispatch(hl.dsp.window.center({ window = w }))
+  hl.dispatch(hl.dsp.window.resize({ x = 112, y = 176, relative = false, window = w }))
+  hl.dispatch(hl.dsp.window.move({ x = 22, y = 22, relative = false, window = w }))
+  hl.dispatch(hl.dsp.window.move({ x = 36, y = 36, relative = true, window = w }))
+  hl.dispatch(hl.dsp.window.move({ x = 0, y = 0, relative = true, window = w }))
+  hl.dispatch(hl.dsp.window.fullscreen({ mode = "maximized", action = "unset", window = w }))
+  hl.on("window.open", function(win)
+    if win then
+      hl.dispatch(hl.dsp.window.tag({ tag = "+opened", window = win }))
+    end
+    hl.on("window.destroy", function() end)
+  end)
+  hl.on("window.fullscreen", function() end)
+end
+"#;
+    let input = format!(
+        "{}invoke 7 workspace_mode 1 floating\ninvoke 8 workspace_mode 1 scrolling\ninvoke 9 workspace_mode 1 bogus\ncall window.open 1 win=1\nquit\n",
+        shim_state_line(0, 0)
+    );
+    let stdout = run_shim(config, &input);
+    let lines: Vec<&str> = stdout.lines().collect();
+    for expected in [
+        "workspace_rule_dwindle 1",
+        "runtime_ignored kind=workspace_rule",
+        "action window tag address:0x1 +omarchy-floating-workspace",
+        "action window tag address:0x1 +omarchy-mode-floated",
+        "action window float address:0x1 on",
+        "action window resize_abs address:0x1 204 163",
+        "action window center address:0x1",
+        "action window resize_abs address:0x1 112 176",
+        "action window move_xy address:0x1 22 22",
+        "action window move_rel address:0x1 36 36",
+        "action window fullscreen address:0x1 maximized unset",
+        "on window.open 1",
+        "on window.fullscreen 2",
+        "invoked 7 ok",
+        "action window tag address:0x1 +opened",
+        "on window.destroy 3",
+        "done 1 ok",
+    ] {
+        assert!(
+            lines.contains(&expected),
+            "missing {expected:?} in {stdout:?}"
+        );
+    }
+    assert!(
+        !stdout.contains("move_rel address:0x1 0 0"),
+        "zero relative move must be skipped: {stdout:?}"
+    );
+    assert_eq!(
+        lines
+            .iter()
+            .filter(|line| **line == "protocol_error")
+            .count(),
+        2,
+        "malformed invoke lines must be rejected: {stdout:?}"
+    );
+    let unavailable = run_shim(
+        "hl.config({ general = { gaps_in = 5 } })",
+        &format!(
+            "{}invoke 1 workspace_mode 1 floating\nquit\n",
+            shim_state_line(0, 0)
+        ),
+    );
+    assert!(
+        unavailable
+            .lines()
+            .any(|line| line == "invoked 1 unavailable"),
+        "{unavailable:?}"
+    );
+    let failed = run_shim(
+        "o = {}\nfunction o.workspace_mode() error('hostile-secret-boom') end\n",
+        &format!(
+            "{}invoke 5 workspace_mode 1 floating\nquit\n",
+            shim_state_line(0, 0)
+        ),
+    );
+    assert!(
+        failed.lines().any(|line| line == "invoked 5 error"),
+        "{failed:?}"
+    );
+    assert!(!failed.contains("hostile-secret-boom"), "{failed:?}");
 }
 
 #[cfg(feature = "lab-hooks")]

@@ -6049,9 +6049,6 @@ hl.on("window.destroy", function(window) end)
         "scenario=lua_event_callbacks result=PASS claim=pikes_only adapter=pikes-compat-lua+lua-5.5.1 events=config.reloaded,window.open,window.active,window.update_rules,workspace.created,window.move_to_workspace,workspace.special_active,window.fullscreen,window.destroy real=gtk3-{gtk_version},qt6-{qt_version},foot-{foot_version} queries=active_window,get_active_monitor,get_monitors,get_workspace,get_windows_filter dispatch=tag,float,resize_abs,move_xy,center,workspace_move_follow geometry_gtk=40,50,200x120 geometry_qt=60,60,200x120 geometry_foot_timer_center=70,70,180x100 tags=d200-gtk,d200-qt,moved2,special,fullscreen,unfull pixel_oracle=gtk3,qt6,foot worker_kill_preserved=true worker_pid_changed=true reload_cancelled_old=true ms={}",
         t_events.elapsed().as_millis()
     ));
-    lines.push(
-        "scenario=workspace_modes_callbacks result=SKIP reason=workspace-modes.lua callbacks (window.open/window.move_to_workspace/window.fullscreen) are only registered when a saved workspace layout calls o.workspace_mode(); runtime hl.workspace_rule/hl.config are explicitly ignored and counted, so floating-workspace layout parity is not claimed claim=pikes_only".to_string(),
-    );
 
     // --- D8b: per-window opacity rules and stock transparency toggle (D201) ---
     let t_transparency = Instant::now();
@@ -7524,6 +7521,641 @@ hl.on("window.destroy", function(window) end)
         d209_reasons,
         t_rule_expr.elapsed().as_millis()
     ));
+    // --- D10: persistent Lua runtime floating workspace layout mode (D210) ---
+    let t_workspace_modes = Instant::now();
+    ctl_ok(&sess, "omarchy-workspace 1");
+    wait_until(
+        || {
+            let status = sess.status();
+            status.get("workspace").map(String::as_str) == Some("1")
+                && status.get("wm_windows").map(String::as_str) == Some("0")
+                && status.get("wm_special_active").map(String::as_str) == Some("-")
+        },
+        T,
+        "clean workspace for D210 workspace modes",
+    )
+    .expect("clean workspace for D210 workspace modes");
+    wait_quiet(&sess, "pre D210 workspace modes quiet");
+    assert_eq!(
+        fs::read(&pinned_hyprland).expect("read pinned hyprland.lua for D210"),
+        fs::read(&lua_fx.config).expect("read D210 active hyprland.lua"),
+        "D210 config must remain byte-identical to unmodified pinned source"
+    );
+    let d210_state_home = lua_fx.home.join(".local/state");
+    let d210_layout_dir = d210_state_home.join("omarchy/workspace-layouts");
+    let _ = fs::remove_dir_all(&d210_layout_dir);
+    let d210_sig = "d210-workspace-modes";
+    let mut d210_hypr = HyprAdapterProc::spawn(&sess, d210_sig);
+    assert_eq!(d210_hypr.request("j/status"), HYPR_STATUS_JSON);
+    let d210_ctx = RealShellCtx::new(&sess);
+    let d210_hyprctl = d210_ctx.bin_dir.join("hyprctl");
+    let d210_toggle = Path::new(OMARCHY_PATH).join("bin/omarchy-hyprland-workspace-layout-toggle");
+    let d210_current =
+        Path::new(OMARCHY_PATH).join("bin/omarchy-hyprland-workspace-layout-current");
+    let d210_default =
+        Path::new(OMARCHY_PATH).join("bin/omarchy-hyprland-workspace-layout-default");
+    for script in [&d210_toggle, &d210_current, &d210_default] {
+        assert!(
+            script.is_file(),
+            "pinned Omarchy workspace layout script missing: {}",
+            script.display()
+        );
+    }
+    let run_script = |script: &Path, args: &[&str]| {
+        run_script_tool(&d210_ctx, &lua_fx.home, script, args, d210_sig)
+    };
+    let eval_workspace = |expression: &str| {
+        run_ctx_tool(
+            &d210_ctx,
+            &d210_hyprctl,
+            &["eval", expression],
+            None,
+            Some(d210_sig),
+        )
+    };
+    let pixel_at = |pixels: &[u8], x: usize, y: usize| -> [u8; 4] {
+        let i = (y * OUTPUT_WIDTH as usize + x) * 4;
+        [pixels[i], pixels[i + 1], pixels[i + 2], pixels[i + 3]]
+    };
+    let bg = pikes::backend::software::BACKGROUND;
+    let pixel_is_bg = |pixels: &[u8], x: usize, y: usize| pixel_at(pixels, x, y) == bg;
+    let geom_of = |key: &str| -> Option<(i32, i32, u32, u32)> {
+        parse_wm_layout(&sess.status())
+            .ok()
+            .and_then(|layout| layout_geom(&layout, key))
+    };
+    let geom_any_of = |key: &str| -> Option<(i32, i32, u32, u32)> {
+        parse_wm_layout(&sess.status()).ok().and_then(|layout| {
+            layout
+                .iter()
+                .find(|entry| entry.key() == key)
+                .map(|entry| (entry.x, entry.y, entry.tile_w, entry.tile_h))
+        })
+    };
+    let check_window_state = |key: &str, floating: bool, tags: &[&str], present: bool| -> bool {
+        let state = sess.ctl("omarchy-state");
+        let meta = state_window_meta(&state, key);
+        let current_tags = state_window_tags(&state, key);
+        let floating_ok = meta.get(1).map(String::as_str) == Some(if floating { "1" } else { "0" });
+        let tags_ok = if present {
+            tags.iter()
+                .all(|tag| current_tags.contains(&tag.to_string()))
+        } else {
+            tags.iter()
+                .all(|tag| !current_tags.contains(&tag.to_string()))
+        };
+        floating_ok && tags_ok
+    };
+    let clients_match = |address: &str, floating: bool, tags: &[&str], present: bool| -> bool {
+        let reply = run_ctx_tool(
+            &d210_ctx,
+            &d210_hyprctl,
+            &["clients", "-j"],
+            None,
+            Some(d210_sig),
+        );
+        if !(reply.success && reply.stderr.is_empty()) {
+            return false;
+        }
+        let Ok(value) = pikes::core::control::parse_json(reply.stdout.trim_end(), 64 * 1024) else {
+            return false;
+        };
+        let Some(entries) = value.as_array() else {
+            return false;
+        };
+        let Some(entry) = entries
+            .iter()
+            .find(|entry| str_field(entry, "address") == address)
+        else {
+            return false;
+        };
+        let floating_ok = entry.field("floating").and_then(JsonValue::as_bool) == Some(floating);
+        let tags_ok = entry
+            .field("tags")
+            .and_then(JsonValue::as_array)
+            .is_some_and(|list| {
+                let found: Vec<&str> = list.iter().filter_map(JsonValue::as_str).collect();
+                if present {
+                    tags.iter().all(|tag| found.contains(tag))
+                } else {
+                    tags.iter().all(|tag| !found.contains(tag))
+                }
+            });
+        floating_ok && tags_ok
+    };
+
+    let mut d210_foot =
+        spawn_terminal_keys_app(&sess, &terminal_bin, "d210-foot-one", Some("d210-foot-one"));
+    wait_terminal_ready(&mut d210_foot, APP_T);
+    let d210_foot_entry = wait_window(&sess, "d210-foot-one", APP_T);
+    let d210_foot_key = str_field(&d210_foot_entry, "key").to_string();
+    let d210_foot_id = u64_field(&d210_foot_entry, "window_id");
+    let d210_foot_addr = format!("0x{d210_foot_id:x}");
+    wait_focus(&sess, &d210_foot_key, "D210 foot focused");
+    wait_quiet(&sess, "D210 initial foot quiet");
+    assert_eq!(
+        geom_of(&d210_foot_key),
+        Some((12, 12, 296, 216)),
+        "D210 initial tiled foot geometry"
+    );
+    let cur = run_script(&d210_current, &[]);
+    assert!(
+        cur.success && cur.stdout == "dwindle\n" && cur.stderr.is_empty(),
+        "D210 initial current query: stdout={:?} stderr={:?}",
+        bounded(&cur.stdout),
+        bounded(&cur.stderr)
+    );
+    let def = run_script(&d210_default, &[]);
+    assert!(
+        def.success && def.stdout == "dwindle\n" && def.stderr.is_empty(),
+        "D210 initial default query: stdout={:?} stderr={:?}",
+        bounded(&def.stdout),
+        bounded(&def.stderr)
+    );
+    // The existing exact focus eval template is not shadowed by workspace mode.
+    ctl_ok(&sess, "omarchy-workspace 2");
+    wait_until(
+        || sess.status().get("workspace").map(String::as_str) == Some("2"),
+        T,
+        "D210 workspace 2 before focus eval",
+    )
+    .expect("D210 workspace 2 before focus eval");
+    let focus_eval = run_ctx_tool(
+        &d210_ctx,
+        &d210_hyprctl,
+        &["eval", eval_focus_template("1").as_str()],
+        None,
+        Some(d210_sig),
+    );
+    assert!(
+        focus_eval.success && focus_eval.stdout == "ok\n" && focus_eval.stderr.is_empty(),
+        "D210 focus eval template: stdout={:?} stderr={:?}",
+        bounded(&focus_eval.stdout),
+        bounded(&focus_eval.stderr)
+    );
+    wait_until(
+        || sess.status().get("workspace").map(String::as_str) == Some("1"),
+        T,
+        "D210 focus eval returns workspace 1",
+    )
+    .expect("D210 focus eval returns workspace 1");
+    wait_focus(&sess, &d210_foot_key, "D210 focus restored after eval");
+    wait_quiet(&sess, "D210 focus eval quiet");
+
+    // Toggle floating: the real stock script evaluates o.workspace_mode in the
+    // persistent Lua runtime, writes the saved layout, and reloads hyprctl.
+    let gen_before = sess.status()["bindings_generation"].clone();
+    let reload_ok_before = lua_log_count(&lua_log, "event reload_ok token=");
+    let reply = run_script(&d210_toggle, &["floating"]);
+    assert!(
+        reply.success,
+        "D210 toggle floating failed: stdout={:?} stderr={:?}",
+        bounded(&reply.stdout),
+        bounded(&reply.stderr)
+    );
+    let d210_mode_file = d210_layout_dir.join("1.lua");
+    assert!(
+        d210_mode_file.is_file(),
+        "D210 floating toggle must save 1.lua"
+    );
+    assert_eq!(
+        fs::read_to_string(&d210_mode_file).expect("read D210 saved mode file"),
+        "o.workspace_mode({ workspace = \"1\", mode = \"floating\" })\n",
+        "D210 saved mode file must match the stock APPLY line"
+    );
+    wait_log_contains(
+        &lua_log,
+        "event install_ok reload=1 gen=7 records=230 native=84 aliases=95 skipped=22 duplicate_shadows=0 globals=51",
+        "D210 floating reload install",
+    );
+    wait_until(
+        || lua_log_count(&lua_log, "event reload_ok token=") > reload_ok_before,
+        STEP_BOUND,
+        "D210 reload_ok event",
+    )
+    .expect("D210 reload_ok event");
+    let after_floating = sess.wait_status(
+        |s| {
+            s.get("bindings_generation")
+                .is_some_and(|v| v != gen_before.as_str() && v == "7")
+                && s.get("adapter_installs_rejected").map(String::as_str) == Some("0")
+                && s.get("wm_windows").map(String::as_str) == Some("1")
+        },
+        T,
+        "D210 floating reload generation",
+    );
+    let gen_after = after_floating["bindings_generation"].clone();
+    let d210_mode_tags = ["omarchy-mode-floated", "omarchy-floating-workspace"];
+    wait_until(
+        || {
+            geom_of(&d210_foot_key) == Some((60, 40, 200, 159))
+                && check_window_state(&d210_foot_key, true, &d210_mode_tags, true)
+        },
+        APP_T,
+        "D210 existing foot floated with pinned comfortable geometry and tags",
+    )
+    .unwrap_or_else(|e| {
+        panic!(
+            "{e}; geom={:?} state={} log={}",
+            geom_of(&d210_foot_key),
+            sess.ctl("omarchy-state"),
+            bounded(&lua.log_text())
+        )
+    });
+    wait_until(
+        || clients_match(&d210_foot_addr, true, &d210_mode_tags, true),
+        T,
+        "D210 hyprctl clients -j floating/tags for first foot",
+    )
+    .expect("D210 hyprctl clients -j floating/tags for first foot");
+    let cur = run_script(&d210_current, &[]);
+    assert!(
+        cur.success && cur.stdout == "floating\n" && cur.stderr.is_empty(),
+        "D210 current query after floating: stdout={:?} stderr={:?}",
+        bounded(&cur.stdout),
+        bounded(&cur.stderr)
+    );
+    wait_until(
+        || {
+            sess.read_output().is_some_and(|(_, pixels)| {
+                !pixel_is_bg(&pixels, 160, 120)
+                    && pixel_is_bg(&pixels, 12, 12)
+                    && pixel_is_bg(&pixels, 160, 37)
+            })
+        },
+        APP_T,
+        "D210 floating pixel oracle",
+    )
+    .expect("D210 floating pixel oracle");
+
+    // Open a second real window after the reload: the pinned runtime's
+    // window.open callback claims, floats and arranges it.
+    let open_ok_before = lua_log_count(&lua_log, "status=ok event=window.open");
+    let mut d210_foot_two =
+        spawn_terminal_keys_app(&sess, &terminal_bin, "d210-foot-two", Some("d210-foot-two"));
+    wait_terminal_ready(&mut d210_foot_two, APP_T);
+    let d210_two_entry = wait_window(&sess, "d210-foot-two", APP_T);
+    let d210_two_key = str_field(&d210_two_entry, "key").to_string();
+    let d210_two_id = u64_field(&d210_two_entry, "window_id");
+    let d210_two_addr = format!("0x{d210_two_id:x}");
+    wait_until(
+        || lua_log_count(&lua_log, "status=ok event=window.open") > open_ok_before,
+        APP_T,
+        "D210 window.open callback execution",
+    )
+    .expect("D210 window.open callback execution");
+    wait_until(
+        || {
+            geom_of(&d210_two_key) == Some((60, 40, 200, 159))
+                && check_window_state(&d210_two_key, true, &d210_mode_tags, true)
+        },
+        APP_T,
+        "D210 second foot floated/tagged/arranged by window.open callback",
+    )
+    .unwrap_or_else(|e| {
+        panic!(
+            "{e}; geom={:?} state={} log={}",
+            geom_of(&d210_two_key),
+            sess.ctl("omarchy-state"),
+            bounded(&lua.log_text())
+        )
+    });
+    wait_until(
+        || clients_match(&d210_two_addr, true, &d210_mode_tags, true),
+        T,
+        "D210 hyprctl clients -j floating/tags for second foot",
+    )
+    .expect("D210 hyprctl clients -j floating/tags for second foot");
+    wait_focus(&sess, &d210_two_key, "D210 second foot focused");
+    wait_quiet(&sess, "D210 two floating feet quiet");
+
+    // Worker SIGKILL while floating: state, tags and frame are preserved.
+    let d210_pre = wait_quiet(&sess, "D210 pre-kill quiet");
+    let d210_pre_epoch: u64 = d210_pre["epoch"].parse().expect("D210 pre epoch");
+    let (_, d210_pre_pixels) = wait_stable_pixels(
+        &sess,
+        d210_pre_epoch,
+        STEP_BOUND,
+        |_| true,
+        "D210 pre-kill floating frame",
+    );
+    let d210_pre_layout = parse_wm_layout(&sess.status()).expect("D210 pre-kill layout");
+    sess.kill_worker(Signal::KILL);
+    let d210_recovered = sess.wait_status(
+        |s| {
+            s.get("phase").is_some_and(|v| v == "running")
+                && s.get("epoch")
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .is_some_and(|v| v > d210_pre_epoch)
+                && s.get("restoring").is_some_and(|v| v == "0")
+                && s.get("in_flight").is_some_and(|v| v == "0")
+                && s.get("pending_callbacks").is_some_and(|v| v == "0")
+        },
+        STEP_BOUND,
+        "D210 worker recovery during floating",
+    );
+    assert_ne!(
+        d210_recovered["worker_pid"], d210_pre["worker_pid"],
+        "D210 worker pid must change"
+    );
+    let d210_recovered_layout = parse_wm_layout(&d210_recovered).expect("D210 recovered layout");
+    assert_eq!(d210_recovered_layout.len(), d210_pre_layout.len());
+    for key in [&d210_foot_key, &d210_two_key] {
+        let pre = d210_pre_layout
+            .iter()
+            .find(|entry| entry.key() == *key)
+            .expect("D210 pre-kill layout entry");
+        let recovered = d210_recovered_layout
+            .iter()
+            .find(|entry| entry.key() == *key)
+            .expect("D210 recovered layout entry");
+        assert_eq!(
+            (
+                recovered.workspace,
+                recovered.x,
+                recovered.y,
+                recovered.tile_w,
+                recovered.tile_h
+            ),
+            (pre.workspace, pre.x, pre.y, pre.tile_w, pre.tile_h),
+            "D210 WM layout geometry preserved for {key}"
+        );
+        assert_eq!(
+            (
+                recovered.visible,
+                recovered.focused,
+                recovered.configured_w,
+                recovered.configured_h
+            ),
+            (pre.visible, pre.focused, pre.configured_w, pre.configured_h),
+            "D210 WM layout visibility/focus preserved for {key}"
+        );
+    }
+    for key in [&d210_foot_key, &d210_two_key] {
+        assert!(
+            check_window_state(key, true, &d210_mode_tags, true),
+            "D210 floating/tags preserved for {key} across worker kill: {}",
+            sess.ctl("omarchy-state")
+        );
+        assert_eq!(
+            geom_of(key),
+            Some((60, 40, 200, 159)),
+            "D210 geometry preserved for {key} across worker kill"
+        );
+    }
+    let d210_post_epoch = sess.epoch();
+    let (_, d210_post_pixels) = wait_stable_pixels(
+        &sess,
+        d210_post_epoch,
+        STEP_BOUND,
+        |_| true,
+        "D210 recovered floating frame",
+    );
+    assert_eq!(
+        d210_post_pixels, d210_pre_pixels,
+        "D210 recovered frame must be byte-exact"
+    );
+    wait_focus(
+        &sess,
+        &d210_two_key,
+        "D210 focus preserved across worker kill",
+    );
+    d210_foot.assert_alive("D210 first foot after worker recovery");
+    d210_foot_two.assert_alive("D210 second foot after worker recovery");
+    assert!(lua.alive(), "D210 Lua adapter exited");
+    assert!(d210_hypr.alive(), "D210 hypr adapter exited");
+
+    // Locked refusal: the stock toggle and direct eval fail closed with no
+    // mode-file or state mutation, then resume after unlock.
+    let mut d210_lock =
+        LockFixtureClient::connect(&sess.lock_socket_path, true).expect("D210 lock fixture");
+    d210_lock
+        .lock_and_commit(LOCK_COL, 320, 240, T)
+        .expect("D210 lock and commit");
+    d210_lock.wait_locked(T).expect("D210 locked event");
+    sess.wait_status(
+        |s| {
+            s.get("lock_phase").map(String::as_str) == Some("locked")
+                && s.get("locked").map(String::as_str) == Some("1")
+        },
+        T,
+        "D210 session locked",
+    );
+    let locked_mode_file = fs::read(&d210_mode_file).expect("D210 mode file before lock eval");
+    let locked_reloads = lua_log_count(&lua_log, "event install_ok reload=1");
+    let locked_reply =
+        eval_workspace("o.workspace_mode({ workspace = \"1\", mode = \"dwindle\" })");
+    assert!(
+        !locked_reply.success && locked_reply.stdout.is_empty(),
+        "D210 locked eval must fail closed: stdout={:?} stderr={:?}",
+        bounded(&locked_reply.stdout),
+        bounded(&locked_reply.stderr)
+    );
+    assert!(
+        locked_reply.stderr.starts_with("pikes-compat-hypr: ")
+            && locked_reply.stderr.len() <= 300
+            && locked_reply.stderr.contains("err locked"),
+        "D210 locked eval bounded stderr={:?}",
+        locked_reply.stderr
+    );
+    let locked_toggle = run_script(&d210_toggle, &["dwindle"]);
+    assert!(
+        locked_toggle.stderr.len() <= 300,
+        "D210 locked toggle stderr bounded: {:?}",
+        bounded(&locked_toggle.stderr)
+    );
+    assert_eq!(
+        fs::read(&d210_mode_file).expect("D210 mode file after locked toggle"),
+        locked_mode_file,
+        "D210 locked toggle must not change the saved mode file"
+    );
+    assert_eq!(
+        lua_log_count(&lua_log, "event install_ok reload=1"),
+        locked_reloads,
+        "D210 locked toggle must not reload"
+    );
+    for key in [&d210_foot_key, &d210_two_key] {
+        assert!(
+            check_window_state(key, true, &d210_mode_tags, true),
+            "D210 locked state unchanged for {key}"
+        );
+        assert_eq!(
+            geom_any_of(key),
+            Some((60, 40, 200, 159)),
+            "D210 locked geometry unchanged for {key}"
+        );
+    }
+    d210_lock.unlock_and_destroy().expect("D210 unlock");
+    sess.wait_status(
+        |s| {
+            s.get("lock_phase").map(String::as_str) == Some("unlocked")
+                && s.get("locked").map(String::as_str) == Some("0")
+        },
+        T,
+        "D210 unlocked",
+    );
+    wait_focus(&sess, &d210_two_key, "D210 focus restored after unlock");
+    wait_quiet(&sess, "D210 post-unlock quiet");
+
+    // Toggle back to dwindle: claimed windows tile under pinned gaps/border,
+    // mode tags are removed and the saved mode file disappears.
+    let reply = run_script(&d210_toggle, &["dwindle"]);
+    assert!(
+        reply.success,
+        "D210 toggle dwindle failed: stdout={:?} stderr={:?}",
+        bounded(&reply.stdout),
+        bounded(&reply.stderr)
+    );
+    assert!(
+        !d210_mode_file.exists(),
+        "D210 dwindle toggle must remove the saved mode file"
+    );
+    let cur = run_script(&d210_current, &[]);
+    assert!(
+        cur.success && cur.stdout == "dwindle\n" && cur.stderr.is_empty(),
+        "D210 current query after dwindle: stdout={:?} stderr={:?}",
+        bounded(&cur.stdout),
+        bounded(&cur.stderr)
+    );
+    wait_until(
+        || {
+            let Some(layout) = parse_wm_layout(&sess.status()).ok() else {
+                return false;
+            };
+            let mut geoms: Vec<(i32, i32, u32, u32)> = layout
+                .iter()
+                .filter(|entry| entry.key() == d210_foot_key || entry.key() == d210_two_key)
+                .filter(|entry| entry.visible)
+                .map(|entry| (entry.x, entry.y, entry.tile_w, entry.tile_h))
+                .collect();
+            geoms.sort_unstable();
+            geoms == vec![(12, 12, 141, 216), (167, 12, 141, 216)]
+                && check_window_state(&d210_foot_key, false, &d210_mode_tags, false)
+                && check_window_state(&d210_two_key, false, &d210_mode_tags, false)
+        },
+        APP_T,
+        "D210 dwindle tiled split and mode tags cleared",
+    )
+    .unwrap_or_else(|e| {
+        panic!(
+            "{e}; layout={:?} state={} log={}",
+            parse_wm_layout(&sess.status()),
+            sess.ctl("omarchy-state"),
+            bounded(&lua.log_text())
+        )
+    });
+    wait_until(
+        || {
+            clients_match(&d210_foot_addr, false, &d210_mode_tags, false)
+                && clients_match(&d210_two_addr, false, &d210_mode_tags, false)
+        },
+        T,
+        "D210 hyprctl clients -j dwindle floating/tags cleared",
+    )
+    .expect("D210 hyprctl clients -j dwindle floating/tags cleared");
+    wait_focus(&sess, &d210_two_key, "D210 focus retained on dwindle");
+    wait_until(
+        || {
+            sess.read_output().is_some_and(|(_, pixels)| {
+                !pixel_is_bg(&pixels, 70, 120)
+                    && !pixel_is_bg(&pixels, 240, 120)
+                    && pixel_is_bg(&pixels, 160, 120)
+            })
+        },
+        APP_T,
+        "D210 dwindle split pixel oracle",
+    )
+    .expect("D210 dwindle split pixel oracle");
+    wait_log_contains(
+        &lua_log,
+        "event workspace_rule layout=dwindle workspace=1",
+        "D210 runtime dwindle workspace rule accepted",
+    );
+
+    // Scrolling refusal and malformed eval refusals remain bounded and leave
+    // the saved mode and window state untouched.
+    let dwindle_layout_before = parse_wm_layout(&sess.status()).expect("D210 dwindle layout");
+    let scroll_reply =
+        eval_workspace("o.workspace_mode({ workspace = \"1\", mode = \"scrolling\" })");
+    assert!(
+        !scroll_reply.success && scroll_reply.stdout.is_empty(),
+        "D210 scrolling eval must fail closed: stdout={:?} stderr={:?}",
+        bounded(&scroll_reply.stdout),
+        bounded(&scroll_reply.stderr)
+    );
+    assert!(
+        scroll_reply.stderr.starts_with("pikes-compat-hypr: ")
+            && scroll_reply.stderr.len() <= 300
+            && scroll_reply.stderr.contains("err unsupported_layout"),
+        "D210 scrolling bounded stderr={:?}",
+        scroll_reply.stderr
+    );
+    let _ = run_script(&d210_toggle, &["scrolling"]);
+    assert!(
+        !d210_mode_file.exists(),
+        "D210 scrolling toggle must not write a mode file"
+    );
+    for bad in [
+        "o.workspace_mode({ workspace = \"0\", mode = \"floating\" })",
+        "o.workspace_mode({ workspace = \"11\", mode = \"floating\" })",
+        "o.workspace_mode({ workspace = \"01\", mode = \"floating\" })",
+        "o.workspace_mode({ workspace = \"1\", mode = \"tile\" })",
+        "o.workspace_mode({ workspace = \"1\", mode = \"floating\" }); os.execute('true')",
+        "hl.config({})",
+    ] {
+        let reply = eval_workspace(bad);
+        assert!(
+            !reply.success && reply.stdout.is_empty(),
+            "D210 malformed eval {bad:?} must fail closed: stdout={:?} stderr={:?}",
+            bounded(&reply.stdout),
+            bounded(&reply.stderr)
+        );
+        assert!(
+            reply.stderr.starts_with("pikes-compat-hypr: ") && reply.stderr.len() <= 300,
+            "D210 malformed eval {bad:?} bounded stderr={:?}",
+            reply.stderr
+        );
+    }
+    assert!(!d210_mode_file.exists());
+    assert_eq!(
+        parse_wm_layout(&sess.status()).expect("D210 layout after refusals"),
+        dwindle_layout_before,
+        "D210 refused eval must not change state"
+    );
+    let cur = run_script(&d210_current, &[]);
+    assert!(
+        cur.success && cur.stdout == "dwindle\n",
+        "D210 current still dwindle: stdout={:?} stderr={:?}",
+        bounded(&cur.stdout),
+        bounded(&cur.stderr)
+    );
+    assert_eq!(
+        lua_log_count(&lua_log, "event callback_timeout"),
+        0,
+        "D210 no callback timeouts"
+    );
+    assert_eq!(
+        lua_log_count(&lua_log, "event callback_error"),
+        0,
+        "D210 no callback errors"
+    );
+    d210_foot.terminate();
+    d210_foot_two.terminate();
+    wait_until(
+        || sess.status().get("wm_windows").map(String::as_str) == Some("0"),
+        T,
+        "D210 clients retired",
+    )
+    .expect("D210 clients retired");
+    d210_hypr.terminate();
+    lines.push(format!(
+        "scenario=workspace_modes_runtime result=PASS claim=pikes_only scripts=omarchy-hyprland-workspace-layout-toggle,omarchy-hyprland-workspace-layout-current,omarchy-hyprland-workspace-layout-default shim=private_path_hyprctl adapter=pikes-compat-lua+lua-5.5.1 real=foot-{foot_version} lua_events=window.open,window.move_to_workspace,window.fullscreen saved_mode=1.lua reload_gen={gen_before}->{gen_after} existing_foot=floating,tags=omarchy-mode-floated+omarchy-floating-workspace,geometry=60,40,200x159 outer=58,38,204x163 second_foot_callback=floating,tags,geometry=60,40,200x159 cascade_reset_after_reload=true dwindle_split=12,12,141x216+167,12,141x216 tags_cleared=true mode_file_removed=true scrolling_refused=err_unsupported_layout malformed_bounded=true locked_eval_refused=err_locked locked_toggle_no_file=true lock_state_preserved=true unlock_resume=true worker_kill_preserved=true worker_pid_changed=true frame_exact=true focus_eval_template=true rule_dwindle_accepted=true ms={}",
+        t_workspace_modes.elapsed().as_millis()
+    ));
+    lines.push(
+        "scenario=workspace_modes_scrolling result=SKIP reason=scrolling and other non-dwindle tiled layouts are not implemented by the bounded authority; o.workspace_mode mode=scrolling and the stock toggle are refused with bounded err unsupported_layout and no mode file or layout is faked. Dynamic runtime hl.window_rule/sync_open_rules, first-frame open rules and cascade offset after reload, runtime hl.config/shadow/opacity visual effects and titlebars remain deferred and are counted/ignored rather than approximated claim=pikes_only".to_string(),
+    );
+
     lua.terminate();
     sess.quit();
 }
@@ -10873,7 +11505,7 @@ fn omarchy_working_day_court_summary() {
         summary.push('\n');
     }
     write_text_artifact(&summary);
-    assert_eq!(pass, 29, "expected 29 PASS scenarios, got {pass}");
+    assert_eq!(pass, 30, "expected 30 PASS scenarios, got {pass}");
     assert!(skip >= 4, "expected honest SKIP lines");
     assert!(blocked >= 5, "expected honest BLOCKED lines");
     assert!(

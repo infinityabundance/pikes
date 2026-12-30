@@ -723,20 +723,29 @@ local function dispatch_window(kind, arg)
       if follow == nil then follow = true end
       if type(follow) ~= "boolean" then runtime_reject("follow") return end
       emit_action("window", "move_workspace", wref, ws, follow and "follow" or "nofollow")
+    elseif arg.relative == true then
+      if not only_fields(arg, { x = true, y = true, relative = true, window = true }) then runtime_reject("field") return end
+      local dx, dy = int_field(arg.x, -1024, 1024), int_field(arg.y, -1024, 1024)
+      if not dx or not dy then runtime_reject("move_rel") return end
+      if dx ~= 0 or dy ~= 0 then
+        emit_action("window", "move_rel", wref, dx, dy)
+      end
     else
-      if not only_fields(arg, { x = true, y = true, window = true }) then runtime_reject("field") return end
+      if arg.relative ~= nil and arg.relative ~= false then runtime_reject("relative") return end
+      if not only_fields(arg, { x = true, y = true, relative = true, window = true }) then runtime_reject("field") return end
       local x, y = int_field(arg.x, -16384, 16384), int_field(arg.y, -16384, 16384)
       if not x or not y then runtime_reject("xy") return end
       emit_action("window", "move_xy", wref, x, y)
     end
   elseif kind == "window.resize" then
+    if arg.relative ~= nil and type(arg.relative) ~= "boolean" then runtime_reject("relative") return end
     if arg.relative == true then
       if not only_fields(arg, { x = true, y = true, relative = true, window = true }) then runtime_reject("field") return end
       local x, y = int_field(arg.x, -1024, 1024), int_field(arg.y, -1024, 1024)
       if not x or not y or (x == 0 and y == 0) then runtime_reject("resize") return end
       emit_action("window", "resize_rel", wref, x, y)
     else
-      if not only_fields(arg, { x = true, y = true, window = true }) then runtime_reject("field") return end
+      if not only_fields(arg, { x = true, y = true, relative = true, window = true }) then runtime_reject("field") return end
       local w, h = int_field(arg.x, 1, 16384), int_field(arg.y, 1, 16384)
       if not w or not h then runtime_reject("resize") return end
       emit_action("window", "resize_abs", wref, w, h)
@@ -845,7 +854,30 @@ end
 function hl.on(event, callback)
   bump("hl.on")
   if serve_mode and loaded then
-    runtime_reject("on_runtime")
+    if not in_callback then
+      runtime_reject("on_runtime")
+      return
+    end
+    if type(event) == "string" and EVENT_ALLOW[event] and type(callback) == "function" then
+      if event_registration_count >= MAX_EVENT_REGISTRATIONS then
+        bump("event_limit")
+      else
+        local id = alloc_callback(callback)
+        if id then
+          local list = event_callbacks[event]
+          if not list then list = {}; event_callbacks[event] = list end
+          list[#list + 1] = id
+          event_registration_count = event_registration_count + 1
+          bump("event_registered")
+          emit_runtime(string.format("on %s %d", event, id))
+        end
+      end
+    elseif type(event) == "string" and not EVENT_ALLOW[event] then
+      bump("event_deferred")
+      bump("event_deferred_" .. event:gsub("[^%w]", "_"))
+    else
+      bump("event_invalid")
+    end
     return
   end
   if type(event) == "string" and EVENT_ALLOW[event] and type(callback) == "function" then
@@ -1088,6 +1120,23 @@ end
 function hl.workspace_rule(spec)
   bump("hl.workspace_rule")
   if serve_mode and (in_callback or loaded) then
+    if in_callback and type(spec) == "table" then
+      local field_count, other = 0, false
+      for key in pairs(spec) do
+        field_count = field_count + 1
+        if key ~= "workspace" and key ~= "layout" then other = true end
+      end
+      local ws = spec.workspace
+      if not other and field_count == 2 and type(ws) == "string" and #ws <= 2
+          and ws:match("^[1-9]%d*$") and spec.layout == "dwindle" then
+        local n = tonumber(ws)
+        if n and n >= 1 and n <= MAX_WORKSPACE_SLOTS then
+          bump("runtime_workspace_rule_dwindle")
+          emit_runtime("workspace_rule_dwindle " .. ws)
+          return
+        end
+      end
+    end
     bump("runtime_workspace_rule_ignored")
     emit_runtime("runtime_ignored kind=workspace_rule")
     return
@@ -1718,6 +1767,7 @@ local function run_event(event, id, payload)
   run_callback(id, a, b)
 end
 
+local workspace_mode_fn = nil
 local ok, err
 if type(cfg_path) ~= "string" or cfg_path == "" or type(out_path) ~= "string" or out_path == "" then
   ok = false
@@ -1737,6 +1787,10 @@ if ok then
       if symbol_id then
         add_line("symbol\tuniversal_paste\t" .. tostring(symbol_id))
       end
+    end
+    local workspace_mode = rawget(o_table, "workspace_mode")
+    if type(workspace_mode) == "function" then
+      workspace_mode_fn = workspace_mode
     end
   end
 end
@@ -1810,6 +1864,21 @@ if serve_mode and ok then
         end
       else
         emit_runtime("protocol_error")
+      end
+    elseif line:sub(1, 7) == "invoke " then
+      local seq, op, ws_raw, mode = line:sub(8):match("^([1-9]%d*) (workspace_mode) ([1-9]%d?) (%S+)$")
+      if not seq or seq:match("^0") or tonumber(seq) > 0x7fffffff
+          or (mode ~= "dwindle" and mode ~= "floating")
+          or not tonumber(ws_raw) or tonumber(ws_raw) > MAX_WORKSPACE_SLOTS then
+        emit_runtime("protocol_error")
+      elseif type(workspace_mode_fn) ~= "function" then
+        emit_runtime("invoked " .. seq .. " unavailable")
+      else
+        in_callback = true
+        runtime_action_count = 0
+        local ran = pcall(workspace_mode_fn, { workspace = ws_raw, mode = mode })
+        in_callback = false
+        emit_runtime("invoked " .. seq .. (ran and " ok" or " error"))
       end
     elseif line:sub(1, 5) == "fire " then
       local id = tonumber(line:sub(6):match("^%s*(%d+)%s*$"))

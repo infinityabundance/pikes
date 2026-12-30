@@ -16364,3 +16364,161 @@ integration or model is implemented.
   geometry/pin/focus/workspace/worker-recovery proof disappears; budgets are
   gamed by moving/excluding code or splitting the Lua shim; or any evidence
   is cited without a fresh bounded lab artifact.
+
+## D210 — Persistent-Lua floating workspace layout mode and closed eval socket
+
+- **P1 finding.** D209 made the pinned `workspace-modes.lua` `OPEN_WIDTH`/
+  `OPEN_HEIGHT` expressions evaluable, but the unmodified pinned floating
+  workspace layout could not run end to end: `o.workspace_mode` only exists
+  after the pinned module loads in the persistent Lua runtime and was never
+  invoked; `hyprctl eval 'o.workspace_mode({...})'` was rejected as an
+  unsupported eval template; runtime `hl.on` was rejected while the pinned
+  `watch()` registers callbacks at runtime; runtime `hl.workspace_rule` was
+  ignored; runtime window `move` lacked relative and `resize` rejected
+  `relative=false`; and no authority operation moved a floating window
+  relative to its effective outer rect. The working-day court carried an
+  honest `workspace_modes_callbacks` SKIP.
+- **Fix — private bounded eval socket and fixed invoke path.**
+  `pikes-compat-lua` now binds `<runtime_dir>/lua-eval.sock` after validating
+  the runtime directory is absolute, a real non-symlink directory, owner-only
+  (no group/other bits) and owned by the adapter euid; stale owner-owned
+  socket files are unlinked only after symlink/directory/non-socket/owner
+  checks, permissions are `0600`, the listener is nonblocking and polled with
+  the existing descriptors in `wait_io`, and the socket is removed on clean
+  exit and in `Drop`. At most one connection at a time is accepted; same-uid
+  peer is checked with `rustix::net::sockopt::socket_peercred` (already-pinned
+  features), one bounded newline-terminated line of ≤128 printable ASCII
+  bytes is read, and control characters/trailing bytes/extra fields/overlong
+  lines fail closed. The only request is `workspace_mode <1..10>
+  <dwindle|floating|scrolling>`. Replies are one bounded line (`ok` / `err
+  malformed|runtime_unavailable|locked|unsupported_layout|busy|rejected|
+  unavailable|timeout|runtime_ended|reload`). The adapter rejects scrolling
+  before invoking, requires a fresh unlocked WM snapshot (missing snapshot
+  fails closed as locked), rejects pending callbacks/invokes as busy, sends
+  `state <line>` plus `invoke <seq> workspace_mode <ws> <mode>` to the shim
+  stdin and holds one 1000 ms pending invoke while still forwarding runtime
+  `action` lines; queued callbacks/events/timers do not start while it is
+  pending. Timeout replies `err timeout` and kills the runtime like callback
+  timeout; runtime death/write failure replies `err runtime_ended`; reload
+  cancels with `err reload` and closes the client. The shim captures
+  `rawget(_G, "o").workspace_mode` after config dofile and runs the strict
+  invoke under `in_callback=true`, `runtime_action_count=0`, `pcall`, then
+  emits redacted `invoked <seq> ok|error|unavailable`.
+- **Runtime shim primitives needed by the pinned module.** `hl.on` is
+  permitted at runtime only inside a callback/invoke for the existing closed
+  event allowlist with the same registration/callback bounds and emits `on
+  <event> <id>`; the adapter validates the line, rejects duplicates/limits and
+  appends to `runtime.events`, so the D208 watch feed starts from runtime
+  registrations and event args/delivery work normally. Runtime
+  `hl.workspace_rule` accepts only the exact closed pinned
+  `{workspace="<1..10>", layout="dwindle"}` call as a truthful validated
+  no-op (`workspace_rule_dwindle <ws>`; adapter logs `event workspace_rule
+  layout=dwindle workspace=<ws>`, no ignored log); all other runtime specs
+  (including qconsole gaps rules) keep the existing ignored/counted path.
+  `hl.dispatch` keeps the closed window forms and now accepts
+  `resize({...,relative=false})` and absolute `move({...,relative=false})`,
+  plus relative `move({x,y,relative=true})` (dx/dy ±1024; `(0,0)` skipped)
+  emitting `action window move_rel <ref> <dx> <dy>`; the adapter maps that
+  new closed runtime action to `omarchy-float-move-rel`.
+- **Authority relative floating move.** New closed control command
+  `omarchy-float-move-rel WINDOW_ID DX DY` validates WM/unlocked/id/floating/
+  non-fullscreen and ±1024 deltas, treats `(0,0)` as a valid unchanged `ok`,
+  reconstructs the current outer floating rect through
+  `Wm::floating_outer_rect_for` (calls `Wm::rect_for` and adds per-window
+  border; only floating non-fullscreen windows), adds the delta with checked
+  ±16384 bounds and reuses `WmCommand::SetFloatPosition` (existing clamping
+  to the usable area). Core unit test proves bordered outer reconstruction and
+  the default-suite authority test proves delta accumulation, `(0,0)` no-op,
+  clamping, tiled/fullscreen refusal and malformed bounds.
+- **Hyprctl template.** `hyprctl` parsing keeps the exact D197 focus template
+  first and adds the exact single-line pinned saved-layout template
+  `o.workspace_mode({ workspace = "N", mode = "M" })` (spaces trimmed only,
+  no control/newline, N 1..=10 no leading zero, M dwindle|floating|scrolling).
+  The shim validates the absolute runtime directory and `lua-eval.sock`
+  (symlink/dir/non-socket collisions refused), connects with a 1500 ms
+  bounded timeout, forwards `workspace_mode N M\n`, reads at most 128
+  printable bytes, returns exit 0/empty stdout on `ok` and bounded `eval
+  rejected: ...` stderr otherwise. No Lua/shell evaluation or spawn and no
+  `.socket.sock` protocol change is added.
+- **Explicit remaining gaps (honest SKIP).** `workspace_modes_scrolling`
+  records that scrolling and other non-dwindle tiled layouts are not
+  implemented; `mode="scrolling"` and the stock toggle are refused with
+  bounded `err unsupported_layout` and no layout or mode file is faked.
+  Dynamic runtime window rules (`sync_open_rules`, runtime `hl.window_rule`),
+  workspace/modal match keys/named rule replacement/string size-move pairs,
+  first-frame open rules and the cascade
+  offset after reload (the pinned Lua `cascade` local resets on reload), runtime
+  `hl.config` shadow/opacity visual effects, titlebars (separate future
+  work), non-query `omarchy-hyprland-workspace-layout-default <mode>` setter
+  side effects (the toggle script's reload works and default-file load is
+  naturally accepted; no scrolling default is faked) and multi-output remain
+  deferred and are counted/ignored rather than approximated.
+- **Tests.** `tests/compat_lua_adapter.rs` adds closed `move_rel` action
+  parsing and bounds, `parse_eval_request`/`invoked`/`on`/`workspace_rule`
+  grammar/limits tests, a Lua shim serve test exercising invoke + runtime
+  event registration + closed primitives + malformed invokes/unavailable/
+  redacted error, and an authority test for bordered relative float movement,
+  clamping, no-op and refusals; `src/compat_adapter/hyprctl.rs` adds exact
+  workspace template accept/reject tests; `tests/hypr_ipc_adapter.rs` adds
+  hyprctl-mode eval forwarding against a fake private eval socket (exact
+  request, ok/locked/unsupported/busy/timeout/garbage/control responses,
+  missing socket and directory collision, malformed templates);
+  `src/core/wm.rs` adds `floating_outer_rect_for` bordered unit test; the old
+  working-day `workspace_modes_callbacks` SKIP is replaced by the real
+  scenario and a new honest scrolling SKIP.
+- **Real pinned proof.** New working-day scenario `workspace_modes_runtime`
+  runs the unmodified pinned config through the real external Lua 5.5.1
+  adapter, real private `hyprctl` shim and real foot fixtures: initial
+  `dwindle` current/default queries and unchanged focus eval template;
+  `omarchy-hyprland-workspace-layout-toggle floating` exits 0, saves the
+  exact `o.workspace_mode({ workspace = "1", mode = "floating" })` line,
+  reloads (generation 6->7, `reload_ok`, no install rejection) and floats/
+  tags the existing foot (`omarchy-mode-floated` + `omarchy-floating-workspace`)
+  at pinned comfortable outer `58,38,204x163` / inner `60,40,200x159`
+  (usable area 320x240: `floor(320*0.64)=204`, `floor(240*0.68)=163`,
+  centered); `current` prints `floating`; a second real foot opened after
+  reload is floated/tagged/arranged by the runtime `window.open` callback at
+  the same comfortable geometry (cascade reset on reload documented); worker
+  SIGKILL preserves floating/tags/geometry/focus/frame and changes pid; lock
+  refuses direct eval (`err locked`) and the toggle leaves file/state
+  unchanged before resuming after unlock; `toggle dwindle` removes the mode
+  file, clears both mode tags and restores exact tiled split geometry
+  `12,12,141x216` + `167,12,141x216`; scrolling and malformed eval forms fail
+  bounded with no file/state mutation. Focus eval template remains accepted
+  and not shadowed. Evidence: `working-day-court-1798602249` /
+  `-1798602725` PASS **30/12/6/0 across 48**, `test-1798602798`
+  **690/0/55**, `lua-adapter-court-1798602859` 6/0,
+  `omarchy-court-1798602878` 9/0, `budget-1798602668` PASS,
+  `footprint-1798602720` `budget_verdict=yes`, all oom_kill=0,
+  `field_count=76`; effective `memory.max` varied with host headroom
+  (`doctor-1798600971` 1,455,771,648 B early, `doctor-1798602757`
+  7,730,311,168 B final; every heavy artifact records its actual limit).
+- **Budget disposition.** Deliberate measured revisions (~2% headroom, no
+  code moved/excluded/split/minified): `ADAPTER_RUST_SLOC_BUDGET` 10,400 ->
+  11,050 (measured 10,837: `pikes-compat-lua.rs` 2,773, `protocol.rs` 2,525,
+  `pikes-compat-hypr.rs` 1,440, `hyprctl.rs` 580, others unchanged),
+  `ADAPTER_LUA_SHIM_LINES_BUDGET` 1,835 -> 1,935 (measured 1,896 in the
+  single unchanged `hl_shim.lua`), `DEPLOYMENT_SLOC_BUDGET` 64,700 -> 66,000
+  (measured 64,708), `ADAPTER_BINARY_UNSTRIPPED_BYTES_BUDGET` 5,800,000 ->
+  6,080,000 B (measured 5,946,664) and
+  `ADAPTER_BINARY_STRIPPED_BYTES_BUDGET` 1,048,576 -> 1,100,000 B
+  (measured 1,071,128) for the required private eval socket/invoke and
+  runtime workspace-mode adapter code. Authority 47,405/47,600 SLOC
+  (`session/mod.rs` raw 6,906/6,920; `core/wm.rs` 3,012),
+  authority binaries 37,712,144/38,100,000 B and 4,437,640/4,470,000 B,
+  deployment stripped 6,157,504/6,210,000 B, Hyprland adapter
+  2,626,104/2,650,000 B and 648,736/660,000 B, renderer 2,032/2,075,
+  nested 1,268/1,300, client 3,166/3,300, ready RSS 5,012/6,144 KiB and
+  baseline 5,020/6,144 KiB, idle CPU 0 ns/0 ctx, deps 64/70/125 and
+  `prod_diagnose_bytes=1815` are unchanged and passing. No new crate/
+  dependency/package, no diagnosis schema change (`field_count=76`).
+- **Reverse if:** the eval socket accepts another uid, a symlink/dir/non-
+  socket or malformed/overlong/trailing request bytes, exceeds one connection
+  or bounded buffers, invokes scrolling or fakes a non-dwindle layout, or a
+  pending invoke blocks/starts callbacks, times out without killing, or
+  survives reload without `err reload`; a runtime-registered callback does
+  not start the watch feed or loses event args; `move_rel` uses inner instead
+  of outer coordinates, changes `(0,0)`, skips floating/fullscreen/locked
+  checks or bypasses clamping; pinned floating/window.open/dwindle/lock/
+  worker-recovery/current/default proof regresses; or budgets are gamed by
+  moving/excluding code or splitting the Lua shim.
