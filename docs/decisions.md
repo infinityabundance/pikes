@@ -17056,3 +17056,30 @@ integration or model is implemented.
   or invents memory/timing/pixel numbers, adds production hooks/code/deps,
   changes budgets or the diagnose schema, claims paired Hyprland or physical
   results, or fails to reap its bounded process tree.
+
+## D218 — architectural correctness, proportional work and acceptance-truth programme adopted
+
+- **Change.** Recorded the latest reviewer findings as mandatory TODO items:
+  damage propagation (`current.damage` discarded; worker full-frame publication)
+  and damage-proportional correctness invariants; resolution-aware resource
+  accounting replacing the shared 8 MiB snapshot/output limit; application
+  lifecycle ownership moving from the Lua adapter to session/OS supervision
+  (no 16-child ceiling, no killing user apps on adapter replacement, startup per
+  session not per adapter, explicit observable launch failures); unmodified
+  Omarchy lock-screen compatibility without broad executable trust or
+  unauthorized lock/impersonation; event-driven adapter waits replacing the
+  50 ms poll cap; monotonic scenario acceptance manifest replacing count-based
+  working-day assertions; investigation/regression tests for the two intermittent
+  omarchy-court failures; six-state Atlas progression with exclusion re-audit;
+  three measurement boundaries including the Lua interpreter with dynamic
+  descendant/cgroup reconciliation; statistical sample requirements for
+  performance certification; explicit authorization requirement for the pinned
+  Hyprland image; stronger "reuse existing abstraction" razor-thin rule; the
+  eleven-step execution order; and the five principles (event-driven,
+  damage-proportional, resolution-aware, recoverable, fully compatible).
+- **Scope.** Documentation only; source/tests/budgets unchanged (D217 evidence
+  remains current: 711 pass / 0 fail / 57 ignored; working-day 34/12/6/0 across
+  52; perf-baseline two PASS runs; omarchy-court 8/9 on two runs reported open).
+- **Reverse if:** any listed defect is declared resolved without fresh bounded
+  lab evidence, acceptance assertions continue to require missing functionality,
+  or a measurement boundary omits a compositor process.

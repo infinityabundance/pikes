@@ -1,4 +1,4 @@
-# Pikes × Omarchy remaining programme (post-D216)
+# Pikes × Omarchy remaining programme (post-D218)
 
 This is the concise, honest remaining-work tracker for the pinned Omarchy
 Quattro programme. It does **not** replace the source-derived consumer matrix:
@@ -587,6 +587,129 @@ helps close existing requirements. Nothing here is optional.
   evidence; commit only verified changes; never claim completion from source
   inspection alone; if blocked by lab resources/authorization/dependencies,
   report exact blocker and stop unsafe work.
+
+## D218 — architectural correctness, proportional work and acceptance-truth programme (mandatory)
+
+Recorded from the latest architecture/performance review. Five principles apply
+throughout: **event-driven (no unnecessary polling), damage-proportional (no
+unnecessary pixel movement), resolution-aware (bounded resources without
+arbitrary desktop limits), recoverable (replaceable components never own user
+work), fully compatible (no functional or aesthetic downgrade)**. No new
+programme documents are needed; this TODO and the Atlases govern execution.
+
+### A. Concrete confirmed defects and required corrections
+- [ ] **Damage propagation (largest performance opportunity).** `session/mod.rs`
+  currently discards accepted client damage (`std::mem::take(&mut current.damage)`)
+  and `backend/worker.rs` passes the complete composed buffer to the output
+  writer and nested presenter. Establish damage-proportional work as an
+  architectural invariant: retain client damage across surface commits;
+  preserve damage through coordinate transforms/clipping; update retained
+  snapshots incrementally where safe; compose only invalidated output regions;
+  per-presentation-buffer damage history; no full-frame publication for partial
+  updates; expand damage for blur/shadows/animations; reconstruct complete
+  correct frames after renderer recovery. Correctness first: never trust damage
+  rectangles blindly, never overwrite shared snapshots with concurrent renderer
+  reads, preserve buffer ownership/alternating buffers/atomic publication/
+  recovery. Instrument and eliminate composition amplification and publication
+  amplification; prove equivalent pixels and recovery with paired performance
+  evidence (1920x1080 half-screen example is illustrative, not measured).
+- [ ] **Resolution limit defect.** `OutputGeometry::new()` shares the 8 MiB
+  individual-surface snapshot limit, so 1440p/4K/5K frames cannot be supported.
+  Do not indiscriminately raise `MAX_SNAPSHOT_BYTES`; separate checked
+  resolution-aware resource accounting for individual client surfaces, retained
+  surface snapshots, output buffers, capture buffers, rendering resources and
+  aggregate deployment memory, with explicit aggregate limits. Support larger
+  displays without spending more than necessary.
+- [ ] **Application lifecycle ownership.** The Lua adapter currently owns
+  launched children (`MAX_CHILDREN = 16`), rejects launches past the cap, and
+  kills tracked children on graceful termination. The compatibility adapter
+  must not own desktop application lifetimes: session/OS supervision owns them;
+  bounded admission without an arbitrary 16-application ceiling; applications
+  survive adapter replacement/reload; adapter restart must not repeat startup
+  (startup follows session lifecycle; `hyprland.start` once per session, not
+  per adapter instance); launch rejection is an explicit observable failure;
+  reuse existing session supervision/OS process management rather than adding a
+  permanent daemon.
+- [ ] **Unmodified Omarchy lock-screen compatibility without weakening
+  security.** Support the stock lock screen without allowing arbitrary Wayland
+  clients to lock/unlock/impersonate. Establish evidence for actual Omarchy
+  lock-screen integration, unauthorized-client rejection, locker termination
+  while locked, renderer termination while locked, adapter termination while
+  locked, no capture/agent-input leakage, authenticated recovery and unlock.
+  Do not broadly trust every process under a general-purpose executable such as
+  Quickshell; require trustworthy identity/authorization.
+- [ ] **Idle wakeups deeper fix.** Remove the Lua adapter `IDLE_POLL_CAP = 50 ms`
+  polling approach; it misses work on other channels (Lua interpreter responses,
+  stdin commands) and simply raising the timeout would hurt responsiveness.
+  Implement an event-driven wait waking only for incoming IPC, Lua runtime
+  responses, configuration changes, actual timers/deadlines, child-process
+  lifecycle events and explicit control requests; target effectively zero idle
+  wakeups unless a configured service genuinely requires them. Do not bypass
+  scope fields needed for control requests; keep no polling daemons.
+- [ ] **Acceptance tests must not require missing functionality.** Replace
+  count-based assertions in `tests/working_day_court.rs` (`assert_eq!(pass, 34)`,
+  `skip >= 4`, `blocked >= 5`) with scenario-specific acceptance requirements
+  and a monotonic compatibility manifest: every previously passing scenario must
+  not regress; a blocked/skipped scenario becoming PASS must improve the verdict
+  rather than break the test; exact scenario set/duplicates validated; mandatory
+  required scenarios must pass; honest SKIP/BLOCKED require reasons; no hidden
+  reductions.
+- [ ] **Resolve the two intermittent Omarchy-court failures.** Investigate
+  baseline-return pixel-settle and dock pointer-focus failures (8/9 on repeated
+  D217 runs): determine faulty test synchronisation vs incorrect focus
+  transition vs missed/delayed scene update vs scheduling-dependent compositor
+  bug; preserve complete failure traces; add deterministic regression tests; do
+  not dismiss as harmless.
+- [ ] **Atlas implementation vs demonstrated parity.** Every applicable entry
+  must advance through states Discovered → Reference behaviour established →
+  Implemented → Independently tested → Differentially verified against pinned
+  Hyprland → Recovery/security/performance verified where applicable. Returning
+  ok, registering a handler or accepting a setting is insufficient. Re-audit
+  the ~244 exclusions: features disabled by default but selectable through
+  stock Omarchy settings are still required.
+- [ ] **Correct whole-process performance accounting.** D217 measured seven
+  fixed PIDs but omitted the persistent Lua interpreter spawned by
+  `pikes-compat-lua`. Establish three distinct boundaries — Authority
+  (trusted core), Complete compositor (authority, renderers, adapters, Lua
+  interpreter and every required supporting process), Complete desktop (plus
+  Quickshell, Omarchy services, workload applications). Dynamically discover and
+  classify descendants; reconcile against isolated cgroup accounting; never give
+  Pikes a measurement advantage through omissions.
+- [ ] **Baseline vs performance certification.** D217 small samples (20 frames,
+  12/12/6/5/3) are diagnostic only, not p99 certification. Performance Atlas
+  requires thousands of observations for frequent operations, interleaved
+  Pikes/Hyprland runs, cold/warm startup distributions, p50/p95/p99/p99.9,
+  frame deadline misses and variance, identical resolution/effects/animations/
+  apps, whole-deployment memory/CPU and raw reproducible artifacts, all inside
+  the Docker VM.
+- [ ] **Pinned Hyprland differential oracle.** The pinned reference image
+  builder/lock files exist; a bounded rebuild requires explicit authorization
+  and is not assumed. Do not claim differential certification until the
+  reference image is authorized/available and every applicable entry reaches
+  differential-verification state.
+- [ ] **Stronger razor-thin rule.** Every new feature must fit an existing
+  architectural abstraction wherever possible; compatibility must not add a
+  separate implementation path for every command/effect/behaviour. Keep
+  authority (state/ownership/security/input routing/transactions/recovery),
+  rendering (composition/animations/shaders/shadows/blur/presentation),
+  compatibility (IPC/Lua/config/ecosystem), native API (deterministic capture/
+  input/transactions/observation) and distribution (stock Omarchy integration/
+  reproducible packaging) separated and measured; keep the trusted core small.
+
+### B. Mandatory execution order (from the review)
+- [ ] 1. Correct acceptance tests and investigate intermittent failures.
+- [ ] 2. Fix application launch, lifecycle and startup semantics.
+- [ ] 3. Resolve unmodified Omarchy lock-screen compatibility without weakening
+  security.
+- [ ] 4. Establish the pinned Hyprland differential oracle (authorization
+  required).
+- [ ] 5. Introduce resolution-aware memory accounting.
+- [ ] 6. Eliminate pixel-copy and damage amplification.
+- [ ] 7. Eliminate idle polling and unnecessary wakeups.
+- [ ] 8. Complete IPC, Lua, window-rule and interaction gaps.
+- [ ] 9. Complete all visual effects, animations and theme behaviours.
+- [ ] 10. Execute the complete Compatibility and Performance Atlases.
+- [ ] 11. Deliver Omarchy powered by Pikes through Docker Compose.
 
 ## P0 — required before any drop-in claim (Phase 1 / C0)
 
