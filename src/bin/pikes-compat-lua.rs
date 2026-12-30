@@ -50,10 +50,11 @@ use protocol::{
     decode_callback_target, encode_install_with_rules_reload, encode_policy_result,
     parse_eval_request, parse_hello_response, parse_install_error, parse_install_response,
     parse_policy_request, parse_reload_request, parse_runtime_action, parse_runtime_invoked,
-    parse_runtime_on, parse_runtime_timer, parse_runtime_workspace_rule_dwindle, parse_shim_output,
-    parse_stage_response, translate, AckOutcome, AliasBook, DispatchLookup, EvalRequest,
-    InstallResponse, InvokedStatus, RuntimeAction, ShimTimer, Translation, WorkspaceMode,
-    HELLO_LINE, MAX_ACTION_TOKEN, MAX_CONFIG_BYTES, MAX_SHIM_OUTPUT_BYTES, MAX_TIMERS,
+    parse_runtime_on, parse_runtime_rule, parse_runtime_timer,
+    parse_runtime_workspace_rule_dwindle, parse_shim_output, parse_stage_response, translate,
+    AckOutcome, AliasBook, DispatchLookup, EvalRequest, InstallResponse, InvokedStatus,
+    RuntimeAction, ShimTimer, Translation, WorkspaceMode, HELLO_LINE, MAX_ACTION_TOKEN,
+    MAX_CONFIG_BYTES, MAX_SHIM_OUTPUT_BYTES, MAX_TIMERS,
 };
 
 const HL_SHIM: &str = include_str!("../compat_adapter/hl_shim.lua");
@@ -2036,6 +2037,36 @@ impl Adapter {
                 }
                 Err(_) => self.logger.log("event runtime_protocol_error"),
             }
+            return;
+        }
+        if line.starts_with("rule\t") {
+            match parse_runtime_rule(line) {
+                Ok(rule) => match policy::update_named_rule(
+                    &mut self.rules,
+                    &rule,
+                    protocol::MAX_WINDOW_RULES,
+                ) {
+                    Ok(outcome) => self.logger.log(&format!(
+                        "event window_rule runtime=1 result=ok op={} name={} rules={}",
+                        outcome.as_str(),
+                        rule.name,
+                        self.rules.len()
+                    )),
+                    Err(reason) => self.logger.log(&format!(
+                        "event window_rule runtime=1 result=rejected reason={reason} name={}",
+                        rule.name
+                    )),
+                },
+                Err(_) => self
+                    .logger
+                    .log("event window_rule runtime=1 result=rejected reason=malformed"),
+            }
+            return;
+        }
+        if let Some(rest) = line.strip_prefix("rule_rejected ") {
+            let reason = runtime_reason(rest);
+            self.logger
+                .log(&format!("event window_rule_rejected reason={reason}"));
             return;
         }
         if line.starts_with("workspace_rule_dwindle ") {

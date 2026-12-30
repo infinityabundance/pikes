@@ -6,64 +6,171 @@
 #![allow(dead_code)]
 
 use crate::protocol::{
-    valid_rule_tag, PolicyMode, PolicyRequest, PolicyResult, RuleProps, WindowRule,
-    MAX_OPACITY_MILLI, MAX_RULE_TAGS, MAX_RULE_TAG_TOTAL_BYTES,
+    valid_rule_name, valid_rule_tag, valid_rule_workspace, PolicyMode, PolicyRequest, PolicyResult,
+    RuleProps, WindowRule, MAX_OPACITY_MILLI, MAX_RULE_TAGS, MAX_RULE_TAG_TOTAL_BYTES,
 };
 use crate::rule_expr::{self, ExprVars};
-use crate::rule_match;
+use crate::rule_match::RuleMatcher;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WorkspaceMatch {
+    Exact(u32),
+    Range(u32, u32),
+}
+
+impl WorkspaceMatch {
+    fn matches(self, workspace: u32) -> bool {
+        match self {
+            Self::Exact(slot) => workspace == slot,
+            Self::Range(from, to) => workspace >= from && workspace <= to,
+        }
+    }
+}
 
 pub struct CompiledRule {
-    class: Option<rule_match::Matcher>,
-    title: Option<rule_match::Matcher>,
-    initial_title: Option<rule_match::Matcher>,
+    pub name: String,
+    class: Option<RuleMatcher>,
+    title: Option<RuleMatcher>,
+    initial_title: Option<RuleMatcher>,
+    workspace: Option<WorkspaceMatch>,
+    modal: Option<bool>,
     match_tag: String,
     tag: String,
     props: RuleProps,
 }
 
+fn parse_workspace_match(text: &str) -> Result<Option<WorkspaceMatch>, &'static str> {
+    if text.is_empty() {
+        return Ok(None);
+    }
+    if !valid_rule_workspace(text) {
+        return Err("workspace_unsupported");
+    }
+    if let Some(rest) = text.strip_prefix("r[") {
+        let inner = rest.strip_suffix(']').ok_or("workspace_unsupported")?;
+        let (from, to) = inner.split_once('-').ok_or("workspace_unsupported")?;
+        let from: u32 = from.parse().map_err(|_| "workspace_unsupported")?;
+        let to: u32 = to.parse().map_err(|_| "workspace_unsupported")?;
+        return Ok(Some(WorkspaceMatch::Range(from, to)));
+    }
+    let slot: u32 = text.parse().map_err(|_| "workspace_unsupported")?;
+    Ok(Some(WorkspaceMatch::Exact(slot)))
+}
+
+fn compile_rule(rule: &WindowRule) -> Result<CompiledRule, &'static str> {
+    if !rule.enabled {
+        return Err("disabled");
+    }
+    if !rule.name.is_empty() && !valid_rule_name(&rule.name) {
+        return Err("invalid_name");
+    }
+    let compile = |text: &str| -> Result<Option<RuleMatcher>, &'static str> {
+        if text.is_empty() {
+            Ok(None)
+        } else {
+            RuleMatcher::compile(text).map(Some)
+        }
+    };
+    let class = compile(&rule.match_class)?;
+    let title = compile(&rule.match_title)?;
+    let initial_title = compile(&rule.match_initial_title)?;
+    let workspace = parse_workspace_match(&rule.match_workspace)?;
+    if !rule.tag.is_empty() {
+        let name = rule.tag.get(1..).unwrap_or("");
+        if !(rule.tag.starts_with('+') || rule.tag.starts_with('-'))
+            || !valid_rule_tag(name)
+            || name.ends_with('*')
+        {
+            return Err("invalid_tag");
+        }
+    }
+    Ok(CompiledRule {
+        name: rule.name.clone(),
+        class,
+        title,
+        initial_title,
+        workspace,
+        modal: rule.match_modal,
+        match_tag: rule.match_tag.clone(),
+        tag: rule.tag.clone(),
+        props: rule.props.clone(),
+    })
+}
+
+fn push_or_replace(out: &mut Vec<CompiledRule>, compiled: CompiledRule) {
+    if !compiled.name.is_empty() {
+        if let Some(existing) = out.iter_mut().find(|rule| rule.name == compiled.name) {
+            *existing = compiled;
+            return;
+        }
+    }
+    out.push(compiled);
+}
+
 pub fn compile_rules(rules: &[WindowRule]) -> (Vec<CompiledRule>, usize) {
-    let mut out = Vec::with_capacity(rules.len());
+    let mut out: Vec<CompiledRule> = Vec::with_capacity(rules.len());
     let mut rejected = 0usize;
     for rule in rules {
-        let compile = |text: &str| -> Result<Option<rule_match::Matcher>, &'static str> {
-            if text.is_empty() {
-                Ok(None)
-            } else {
-                rule_match::Matcher::compile(text).map(Some)
-            }
-        };
-        let Ok(class) = compile(&rule.match_class) else {
-            rejected += 1;
+        if !rule.name.is_empty() && !rule.enabled {
+            out.retain(|entry| entry.name != rule.name);
             continue;
-        };
-        let Ok(title) = compile(&rule.match_title) else {
-            rejected += 1;
-            continue;
-        };
-        let Ok(initial_title) = compile(&rule.match_initial_title) else {
-            rejected += 1;
-            continue;
-        };
-        if !rule.tag.is_empty() {
-            let name = rule.tag.get(1..).unwrap_or("");
-            if !(rule.tag.starts_with('+') || rule.tag.starts_with('-'))
-                || !valid_rule_tag(name)
-                || name.ends_with('*')
-            {
-                rejected += 1;
-                continue;
-            }
         }
-        out.push(CompiledRule {
-            class,
-            title,
-            initial_title,
-            match_tag: rule.match_tag.clone(),
-            tag: rule.tag.clone(),
-            props: rule.props.clone(),
-        });
+        match compile_rule(rule) {
+            Ok(compiled) => push_or_replace(&mut out, compiled),
+            Err(_) => rejected += 1,
+        }
     }
     (out, rejected)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RuleUpdate {
+    Added,
+    Replaced,
+    Disabled,
+    Missing,
+}
+
+impl RuleUpdate {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Added => "added",
+            Self::Replaced => "replaced",
+            Self::Disabled => "disabled",
+            Self::Missing => "missing",
+        }
+    }
+}
+
+/// Apply one runtime named rule update: replace by name, append within the
+/// closed rule bound, or remove an existing named rule when `enabled=false`.
+pub fn update_named_rule(
+    rules: &mut Vec<CompiledRule>,
+    rule: &WindowRule,
+    max: usize,
+) -> Result<RuleUpdate, &'static str> {
+    if !valid_rule_name(&rule.name) {
+        return Err("invalid_name");
+    }
+    if !rule.enabled {
+        let before = rules.len();
+        rules.retain(|entry| entry.name != rule.name);
+        return Ok(if rules.len() == before {
+            RuleUpdate::Missing
+        } else {
+            RuleUpdate::Disabled
+        });
+    }
+    let compiled = compile_rule(rule)?;
+    if let Some(existing) = rules.iter_mut().find(|entry| entry.name == rule.name) {
+        *existing = compiled;
+        return Ok(RuleUpdate::Replaced);
+    }
+    if rules.len() >= max {
+        return Err("limit");
+    }
+    rules.push(compiled);
+    Ok(RuleUpdate::Added)
 }
 
 fn resolve_size(
@@ -172,13 +279,14 @@ pub fn evaluate_request(
     let Some(monitor) = request.monitor else {
         return Err("missing_monitor");
     };
-    Ok(evaluate_with_tags_window(
+    Ok(evaluate_inner(
         rules,
         &request.class,
         &request.title,
         &request.tags,
         monitor,
         request.window,
+        request.workspace,
     ))
 }
 
@@ -208,6 +316,18 @@ pub fn evaluate_with_tags_window(
     monitor: (u32, u32),
     window: Option<(u32, u32)>,
 ) -> PolicyResult {
+    evaluate_inner(rules, class, title, initial_tags, monitor, window, 0)
+}
+
+fn evaluate_inner(
+    rules: &[CompiledRule],
+    class: &str,
+    title: &str,
+    initial_tags: &[String],
+    monitor: (u32, u32),
+    window: Option<(u32, u32)>,
+    workspace: u32,
+) -> PolicyResult {
     let mut result = PolicyResult::default();
     for tag in initial_tags {
         if !valid_rule_tag(tag)
@@ -228,19 +348,29 @@ pub fn evaluate_with_tags_window(
     let mut move_rule: Option<&RuleProps> = None;
     for rule in rules {
         if let Some(matcher) = &rule.class {
-            if !matcher.is_full_match(class).unwrap_or(false) {
+            if !matcher.full_match(class).unwrap_or(false) {
                 continue;
             }
         }
         if let Some(matcher) = &rule.title {
-            if !matcher.is_full_match(title).unwrap_or(false) {
+            if !matcher.full_match(title).unwrap_or(false) {
                 continue;
             }
         }
         if let Some(matcher) = &rule.initial_title {
-            if !matcher.is_full_match(title).unwrap_or(false) {
+            if !matcher.full_match(title).unwrap_or(false) {
                 continue;
             }
+        }
+        if let Some(workspace_match) = rule.workspace {
+            if !workspace_match.matches(workspace) {
+                continue;
+            }
+        }
+        // Pikes has no modal toplevel state: modal=false matches ordinary
+        // toplevels truthfully and modal=true matches nothing.
+        if rule.modal == Some(true) {
+            continue;
         }
         if !rule.match_tag.is_empty() && !tag_present(&result.tags, &rule.match_tag) {
             continue;

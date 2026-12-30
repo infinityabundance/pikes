@@ -16040,3 +16040,104 @@ no host devices, no Python). Artifacts are fresh under `lab/artifacts/`.
   multi-output, physical GPU/DRM/seat/login and drop-in certification remain
   open. No atomic rollback of partial operations or external Lua filesystem
   effects is claimed.
+
+## D214 — runtime named window rules and stock floating-workspace open rules evidence
+
+- **Change.** The external Lua adapter now supports closed `workspace`
+  (`1..=10` exact or `r[1-10]-[1-10]`; special/large ranges rejected and
+  counted) and `modal` boolean match keys, `negative:` class/title/
+  initial_title patterns over existing bounded non-capturing groups with a
+  2,048-node rule limit (direct `Matcher` stays 512), named rule identity with
+  same-name replacement and `enabled=false` disable/removal, and a
+  backward-compatible 26-field rule line (legacy 6/16/17/19/20 accepted)
+  appending `name`, `enabled`, `match_workspace`, `match_modal`,
+  `size_expr_raw`, `move_expr_raw`. String `size`/`move` pairs (two
+  whitespace-separated expressions, <=128 total/<=64 each, strict grammar/no
+  controls) are parsed by `rule_expr::parse_expression_pair` and evaluated by
+  the existing deterministic evaluator; malformed shapes count
+  `size_expression`/`move_expression` unsupported. During `serve_mode`
+  callback/loaded, `hl.window_rule` accepts only named runtime add/replace or
+  `enabled=false` lines (`rule<TAB>...`); anonymous runtime `o.window` calls
+  emit `runtime_ignored kind=window_rule` and never mutate rules;
+  `pikes-compat-lua.rs` updates in-memory `self.rules` by name (add/replace/
+  disable/missing, `MAX_WINDOW_RULES=512`, malformed/overflow rejected/logged)
+  for subsequent pre-map and tag evaluations. Authority remains generic and
+  unchanged; no new crate/dependency/package/image/network and no diagnose
+  schema change (`field_count=76`).
+- **Tests added/updated.** Default-suite `tests/compat_lua_adapter.rs`: six
+  new tests covering `negative:`/`(?:...)`/step-budget/invalid rejection and
+  node limits; 26-field protocol parsing/bounds for name/enabled/workspace/
+  modal/raw pairs plus disabled/conflict/malformed rejection and runtime
+  parser name requirement; string-pair parse/evaluate for pinned open size
+  `205x163`, cascade-0 move `58,38`, cascade-1 move `94,74`, malformed/
+  length/control rejections; policy workspace ranges/exact/negative/modal
+  matching; runtime named replace/disable/missing/overflow/invalid-name and
+  load-report open-rule compile/evaluate. Existing D209/D213 rule, opacity,
+  policy-wire and deferred tests remain passing.
+  `tests/working_day_court.rs` `workspace_modes_runtime` updated honestly:
+  saved `1.lua` load report 78 rules / 38 unsupported (baseline 74/36 plus 3
+  `set_up_floating` rules and 1 named open rule, `no_shadow:2` extra), first
+  newly opened foot maps directly floating at outer `58,38,205x163` /
+  inner+configured `60,40,201x159` with tags
+  `omarchy-mode-opened*`+`omarchy-mode-floated`+`omarchy-floating-workspace`
+  (callback only claims/tags; runtime rule replace logs `rules=78`), second
+  newly opened window observes cascade-1 outer `94,74,205x163` / inner
+  `96,76,201x159`, reload cascade reset documented as stock Lua behaviour,
+  dwindle emits `op=disabled` (`rules=77`) and a newly opened window tiles,
+  while existing-foot geometry `60,40,200x159`, lock/worker-SIGKILL/malformed/
+  scrolling-refusal paths remain intact. `workspace_modes_scrolling` SKIP
+  text now lists only remaining runtime `hl.config`/shadow/opacity/titlebars
+  and scrolling gaps.
+- **Real and court evidence.** `working-day-court-1798632147` /
+  `-1798632175` **34 PASS / 12 SKIP / 6 BLOCKED / 0 FAIL across 52**
+  (`workspace_modes_runtime` PASS with first-frame rule geometry/tags,
+  cascade-1 distinct geometry, runtime rule replace/disable, post-dwindle
+  tiled window, worker-SIGKILL/frame-exact; `window_rule_expressions` 74
+  rules/36 unsupported; `window_rule_deferred` and
+  `workspace_mode_ack_truthful` retained); `lua-adapter-court-1798632129` 6/0;
+  `usability-court-1798632203` PASS; `omarchy-court-1798632215` 9/0;
+  `lock-court-1798632309` 4/0.
+- **Fresh sequential bounded-lab validation (all `oom_kill=0`, swap 0, 2 CPUs,
+  256 PIDs).** `doctor-1798632063` PASS `memory.max=17179869184`;
+  `fmt-fix-1798632063` / `fmt-1798632067` / `clippy-1798632070` PASS;
+  `test-1798632073` **700 passed / 0 failed / 55 ignored** (peak
+  140,308,480 B, 54 s); working-day peaks 348,180,480 / 347,811,840 B;
+  usability peak 346,234,880 B; omarchy peak 206,622,720 B; lock peak
+  44,040,192 B; `budget-1798632314` `budget_verdict=PASS` (peak
+  89,698,304 B); `footprint-1798632322` `budget_verdict=yes` (peak
+  89,059,328 B, baseline RSS 4,908 KiB).
+- **Measured budget values and disposition.** Authority **47,621/48,500
+  SLOC** unchanged in 49 files (`session/mod.rs` raw 6,911/6,920); adapter
+  Rust **11,497/11,800** (`pikes-compat-lua.rs` 2,955, `protocol.rs` 2,744,
+  `hypr_ipc.rs` 1,459, `pikes-compat-hypr.rs` 1,440, `state.rs` 1,020,
+  `hyprctl.rs` 580, `policy.rs` 424, `rule_match.rs` 393, `rule_expr.rs`
+  366, `ctl.rs` 116); Lua shim **2,022/2,100** lines in the single unchanged
+  file; renderer 2,032/2,075; nested 1,268/1,300; client presentation
+  3,166/3,300; deployment **65,584/66,000** SLOC. Authority unstripped
+  37,712,792/38,100,000 B and stripped 4,446,904/4,470,000 B; deployment
+  stripped 6,187,664/6,210,000 B; Lua adapter unstripped 6,052,760/6,080,000 B
+  and stripped 1,091,736/1,100,000 B; Hyprland adapter unstripped
+  2,627,184/2,650,000 B and stripped 649,024/660,000 B; ready RSS
+  5,032/6,144 KiB (budget) and baseline 4,908/6,144 KiB (footprint); idle CPU
+  0 ns/0 ctx; deps 64 normal / 70 all / 125 lock; `prod_diagnose_bytes=1815`;
+  `field_count=76`. Deliberate measured SLOC ceiling revisions after
+  consolidation: `ADAPTER_RUST_SLOC_BUDGET` 11,400 -> **11,800** (11,497
+  measured, 303 headroom) and `ADAPTER_LUA_SHIM_LINES_BUDGET` 1,935 ->
+  **2,100** (2,022 measured, 78 headroom); all other ceilings unchanged and
+  passing. No code moved/excluded, no Lua split/minification, no new
+  crate/dependency/package.
+- **Remaining unverified / non-claims.** `claim=pikes_only` software-headless
+  320x240 only; no live differential Hyprland geometry/rounding reference;
+  no overlap-disjoint guarantee (cascade windows are intentionally offset,
+  and reload resets cascade so the first new window after reload uses
+  cascade 0); `modal=true` matches nothing because Pikes has no modal
+  toplevel state; special workspaces and `r[1-2147483647]`/endpoints >10 are
+  rejected/counted; remaining rule properties/match keys (`workspace` move
+  property, keep_aspect_ratio/no_dim/no_follow_mouse/stay_focused/
+  suppress_event/no_screen_share/idle_inhibit/decorate/no_blur/no_shadow/
+  no_anim/rounding/scroll_touchpad/focus_on_activate, content/xwayland/float/
+  fullscreen/pin match keys, special workspace moves), runtime `hl.config`/
+  shadow/opacity/titlebars, scrolling/non-dwindle layouts, multi-output and
+  physical GPU/DRM/seat/login/drop-in certification remain open. No atomic
+  rollback of runtime rule updates or external Lua filesystem effects is
+  claimed.

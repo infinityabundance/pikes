@@ -4120,3 +4120,57 @@ D56/D58/D59/D61/D62/D63/D64/D65/D66/D67/D68/D73/D82/D83/D84/D85/D86/D87/D88/D89/
   crate/dependency/package and no diagnose schema field. Details in
   `docs/decisions.md` D213, `docs/evidence.md` D213 and `docs/contracts.md`
   §113.
+
+## D214 measured addition — runtime named window rules and stock open rules
+
+- **Scope.** Adapter-only rule engine: `rule_match.rs` bounded `negative:`
+  wrapper and rule-specific 2,048-node compile limit (direct `Matcher` stays
+  512); `rule_expr.rs` two-expression string-pair parser;
+  `protocol.rs` backward-compatible 26-field rule line (`name`/`enabled`/
+  `workspace`/`modal`/raw expression pairs) and runtime rule parser;
+  `policy.rs` named replace/disable/update, workspace/modal match and
+  negative matching; `hl_shim.lua` workspace/modal/name/enabled/string-pair
+  encoding, rule-field cap 1,024, runtime named rule emit and anonymous
+  ignore/count; `pikes-compat-lua.rs` runtime rule handling/logging and
+  in-memory rule update. No authority/renderer change, no new crate/
+  dependency/package, image build or diagnose schema change
+  (`field_count=76`).
+- **Consolidation before measurement.** Shared load/runtime rule parser and
+  encoder, shared `compile_rule`/`push_or_replace`/`update_named_rule`, no Lua
+  shim split or code movement. One `hl_shim.lua` file (2,022 lines).
+- **Measured fresh bounded lab (`doctor-1798632063` PASS
+  `memory.max=17179869184`; `budget-1798632314` PASS `budget_verdict=PASS`,
+  peak 89,698,304 B, 5 s, oom_kill=0; `footprint-1798632322`
+  `budget_verdict=yes`, peak 89,059,328 B; `test-1798632073` **700/0/55**,
+  peak 140,308,480 B, 54 s; `working-day-court-1798632147` /
+  `-1798632175` **34/12/6/0 across 52**, peaks 348,180,480 / 347,811,840 B;
+  `lua-adapter-court-1798632129` 6/0; `usability-court-1798632203` PASS, peak
+  346,234,880 B; `omarchy-court-1798632215` 9/0, peak 206,622,720 B;
+  `lock-court-1798632309` 4/0; all oom_kill=0, swap 0, 2 CPUs, 256 PIDs).**
+  Authority **47,621/48,500 SLOC** unchanged in 49 files (`session/mod.rs` raw
+  6,911/6,920); adapter Rust **11,497/11,800** (`pikes-compat-lua.rs` 2,955,
+  `protocol.rs` 2,744, `hypr_ipc.rs` 1,459, `pikes-compat-hypr.rs` 1,440,
+  `state.rs` 1,020, `hyprctl.rs` 580, `policy.rs` 424, `rule_match.rs` 393,
+  `rule_expr.rs` 366, `ctl.rs` 116); Lua shim **2,022/2,100** lines in the
+  single file; renderer 2,032/2,075; nested 1,268/1,300; client presentation
+  3,166/3,300; deployment **65,584/66,000** SLOC
+  (47,621+2,032+1,268+11,497+3,166). Authority unstripped
+  **37,712,792/38,100,000 B** and stripped **4,446,904/4,470,000 B**;
+  deployment stripped **6,187,664/6,210,000 B**; Lua adapter unstripped
+  **6,052,760/6,080,000 B** and stripped **1,091,736/1,100,000 B**; Hyprland
+  adapter unstripped **2,627,184/2,650,000 B** and stripped **649,024/660,000
+  B**; ready RSS 5,032/6,144 KiB (budget) and baseline 4,908/6,144 KiB
+  (footprint); idle CPU 0 ns / 0 ctx; deps 64 normal / 70 all / 125 lock;
+  `prod_diagnose_bytes=1815`; `field_count=76`.
+- **Deliberate measured ceiling revisions.** `ADAPTER_RUST_SLOC_BUDGET`
+  11,400 -> **11,800** (11,497 measured, 303 headroom ~2.6%) and
+  `ADAPTER_LUA_SHIM_LINES_BUDGET` 1,935 -> **2,100** (2,022 measured, 78
+  headroom ~3.9%) for the closed named-rule runtime lifecycle, workspace/
+  modal/negative match semantics, string-pair expression parsing and 26-field
+  rule wire in the adapter/shim; every other ceiling (authority,
+  session/control raw lines, renderer, nested presenter, client presentation,
+  deployment SLOC 65,584/66,000, all binaries, RSS, idle CPU, dependencies)
+  is unchanged and passing. No code moved/excluded, no Lua split/
+  minification, no new crate/dependency/package and no diagnose schema field.
+  Details in `docs/decisions.md` D214, `docs/evidence.md` D214 and
+  `docs/contracts.md` §114.

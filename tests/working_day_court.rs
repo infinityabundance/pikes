@@ -7818,6 +7818,14 @@ hl.on("window.destroy", function(window) end)
                 .map(|entry| (entry.x, entry.y, entry.tile_w, entry.tile_h))
         })
     };
+    let configured_of = |key: &str| -> Option<(u32, u32)> {
+        parse_wm_layout(&sess.status()).ok().and_then(|layout| {
+            layout
+                .iter()
+                .find(|entry| entry.key() == key)
+                .map(|entry| (entry.configured_w, entry.configured_h))
+        })
+    };
     let check_window_state = |key: &str, floating: bool, tags: &[&str], present: bool| -> bool {
         let state = sess.ctl("omarchy-state");
         let meta = state_window_meta(&state, key);
@@ -8014,8 +8022,16 @@ hl.on("window.destroy", function(window) end)
     )
     .expect("D210 floating pixel oracle");
 
-    // Open a second real window after the reload: the pinned runtime's
-    // window.open callback claims, floats and arranges it.
+    // Open a second real window after the reload: the load-time named open
+    // rule floats it on its first frame at the rounded rule geometry
+    // (205x163 outer -> 201x159 inner with border 2) and the runtime callback
+    // claims it, adds omarchy-mode-floated and steps the cascade rule to 36.
+    let d210_opened_tag = "omarchy-mode-opened*";
+    let d210_rule_tags = [
+        "omarchy-mode-floated",
+        "omarchy-floating-workspace",
+        d210_opened_tag,
+    ];
     let open_ok_before = lua_log_count(&lua_log, "status=ok event=window.open");
     let mut d210_foot_two =
         spawn_terminal_keys_app(&sess, &terminal_bin, "d210-foot-two", Some("d210-foot-two"));
@@ -8032,28 +8048,93 @@ hl.on("window.destroy", function(window) end)
     .expect("D210 window.open callback execution");
     wait_until(
         || {
-            geom_of(&d210_two_key) == Some((60, 40, 200, 159))
-                && check_window_state(&d210_two_key, true, &d210_mode_tags, true)
+            geom_of(&d210_two_key) == Some((60, 40, 201, 159))
+                && configured_of(&d210_two_key) == Some((201, 159))
+                && check_window_state(&d210_two_key, true, &d210_rule_tags, true)
         },
         APP_T,
-        "D210 second foot floated/tagged/arranged by window.open callback",
+        "D210 second foot first-frame rule geometry and callback claim tags",
     )
     .unwrap_or_else(|e| {
         panic!(
-            "{e}; geom={:?} state={} log={}",
+            "{e}; geom={:?} configured={:?} state={} log={}",
             geom_of(&d210_two_key),
+            configured_of(&d210_two_key),
             sess.ctl("omarchy-state"),
             bounded(&lua.log_text())
         )
     });
     wait_until(
-        || clients_match(&d210_two_addr, true, &d210_mode_tags, true),
+        || clients_match(&d210_two_addr, true, &d210_rule_tags, true),
         T,
         "D210 hyprctl clients -j floating/tags for second foot",
     )
     .expect("D210 hyprctl clients -j floating/tags for second foot");
+    wait_log_contains(
+        &lua_log,
+        "event window_rule runtime=1 result=ok op=replaced name=omarchy-floating-open-1 rules=78",
+        "D210 runtime cascade rule replacement",
+    );
     wait_focus(&sess, &d210_two_key, "D210 second foot focused");
     wait_quiet(&sess, "D210 two floating feet quiet");
+
+    // A second newly opened window observes the runtime-updated cascade-1 rule
+    // (move 94,74 -> inner 96,76,201x159) before its own callback advances it.
+    let open_ok_before_three = lua_log_count(&lua_log, "status=ok event=window.open");
+    let mut d210_foot_three = spawn_terminal_keys_app(
+        &sess,
+        &terminal_bin,
+        "d210-foot-three",
+        Some("d210-foot-three"),
+    );
+    wait_terminal_ready(&mut d210_foot_three, APP_T);
+    let d210_three_entry = wait_window(&sess, "d210-foot-three", APP_T);
+    let d210_three_key = str_field(&d210_three_entry, "key").to_string();
+    wait_until(
+        || lua_log_count(&lua_log, "status=ok event=window.open") > open_ok_before_three,
+        APP_T,
+        "D210 third window.open callback execution",
+    )
+    .expect("D210 third window.open callback execution");
+    wait_until(
+        || {
+            geom_of(&d210_three_key) == Some((96, 76, 201, 159))
+                && configured_of(&d210_three_key) == Some((201, 159))
+                && check_window_state(&d210_three_key, true, &d210_rule_tags, true)
+        },
+        APP_T,
+        "D210 cascade-1 rule geometry and tags for third foot",
+    )
+    .unwrap_or_else(|e| {
+        panic!(
+            "{e}; geom={:?} configured={:?} state={} log={}",
+            geom_of(&d210_three_key),
+            configured_of(&d210_three_key),
+            sess.ctl("omarchy-state"),
+            bounded(&lua.log_text())
+        )
+    });
+    assert_ne!(
+        geom_of(&d210_two_key),
+        geom_of(&d210_three_key),
+        "D210 cascade-1 window must not stack on the cascade-0 window"
+    );
+    d210_foot_three.terminate();
+    wait_until(
+        || sess.status().get("wm_windows").map(String::as_str) == Some("2"),
+        APP_T,
+        "D210 cascade witness retired",
+    )
+    .expect("D210 cascade witness retired");
+    wait_focus(&sess, &d210_two_key, "D210 focus returns to second foot");
+    wait_quiet(&sess, "D210 cascade witness quiet");
+    let d210_expected_geom = |key: &str| -> (i32, i32, u32, u32) {
+        if key == d210_foot_key {
+            (60, 40, 200, 159)
+        } else {
+            (60, 40, 201, 159)
+        }
+    };
 
     // Worker SIGKILL while floating: state, tags and frame are preserved.
     let d210_pre = wait_quiet(&sess, "D210 pre-kill quiet");
@@ -8118,14 +8199,19 @@ hl.on("window.destroy", function(window) end)
         );
     }
     for key in [&d210_foot_key, &d210_two_key] {
+        let tags: &[&str] = if key.as_str() == d210_foot_key.as_str() {
+            &d210_mode_tags
+        } else {
+            &d210_rule_tags
+        };
         assert!(
-            check_window_state(key, true, &d210_mode_tags, true),
+            check_window_state(key, true, tags, true),
             "D210 floating/tags preserved for {key} across worker kill: {}",
             sess.ctl("omarchy-state")
         );
         assert_eq!(
             geom_of(key),
-            Some((60, 40, 200, 159)),
+            Some(d210_expected_geom(key)),
             "D210 geometry preserved for {key} across worker kill"
         );
     }
@@ -8201,13 +8287,18 @@ hl.on("window.destroy", function(window) end)
         "D210 locked toggle must not reload"
     );
     for key in [&d210_foot_key, &d210_two_key] {
+        let tags: &[&str] = if key.as_str() == d210_foot_key.as_str() {
+            &d210_mode_tags
+        } else {
+            &d210_rule_tags
+        };
         assert!(
-            check_window_state(key, true, &d210_mode_tags, true),
+            check_window_state(key, true, tags, true),
             "D210 locked state unchanged for {key}"
         );
         assert_eq!(
             geom_any_of(key),
-            Some((60, 40, 200, 159)),
+            Some(d210_expected_geom(key)),
             "D210 locked geometry unchanged for {key}"
         );
     }
@@ -8297,6 +8388,46 @@ hl.on("window.destroy", function(window) end)
         "event workspace_rule layout=dwindle workspace=1",
         "D210 runtime dwindle workspace rule accepted",
     );
+    wait_log_contains(
+        &lua_log,
+        "event window_rule runtime=1 result=ok op=disabled name=omarchy-floating-open-1 rules=77",
+        "D210 dwindle disabled the open rule",
+    );
+
+    // After dwindle removed the open rule, a newly opened window tiles normally
+    // instead of taking the old open-rule geometry/tag.
+    let mut d210_foot_disabled = spawn_terminal_keys_app(
+        &sess,
+        &terminal_bin,
+        "d210-foot-disabled",
+        Some("d210-foot-disabled"),
+    );
+    wait_terminal_ready(&mut d210_foot_disabled, APP_T);
+    let d210_disabled_entry = wait_window(&sess, "d210-foot-disabled", APP_T);
+    let d210_disabled_key = str_field(&d210_disabled_entry, "key").to_string();
+    wait_until(
+        || {
+            geom_of(&d210_disabled_key)
+                .is_some_and(|geom| geom != (60, 40, 201, 159) && geom != (96, 76, 201, 159))
+                && check_window_state(
+                    &d210_disabled_key,
+                    false,
+                    &["omarchy-mode-opened*", "omarchy-mode-floated"],
+                    false,
+                )
+        },
+        APP_T,
+        "D210 post-dwindle window tiles without the disabled open rule",
+    )
+    .unwrap_or_else(|e| {
+        panic!(
+            "{e}; geom={:?} state={} log={}",
+            geom_of(&d210_disabled_key),
+            sess.ctl("omarchy-state"),
+            bounded(&lua.log_text())
+        )
+    });
+    wait_quiet(&sess, "D210 post-dwindle tiled window quiet");
 
     // Scrolling refusal and malformed eval refusals remain bounded and leave
     // the saved mode and window state untouched.
@@ -8367,6 +8498,7 @@ hl.on("window.destroy", function(window) end)
     );
     d210_foot.terminate();
     d210_foot_two.terminate();
+    d210_foot_disabled.terminate();
     wait_until(
         || sess.status().get("wm_windows").map(String::as_str) == Some("0"),
         T,
@@ -8375,11 +8507,11 @@ hl.on("window.destroy", function(window) end)
     .expect("D210 clients retired");
     d210_hypr.terminate();
     lines.push(format!(
-        "scenario=workspace_modes_runtime result=PASS claim=pikes_only scripts=omarchy-hyprland-workspace-layout-toggle,omarchy-hyprland-workspace-layout-current,omarchy-hyprland-workspace-layout-default shim=private_path_hyprctl adapter=pikes-compat-lua+lua-5.5.1 real=foot-{foot_version} lua_events=window.open,window.move_to_workspace,window.fullscreen saved_mode=1.lua reload_gen={gen_before}->{gen_after} existing_foot=floating,tags=omarchy-mode-floated+omarchy-floating-workspace,geometry=60,40,200x159 outer=58,38,204x163 second_foot_callback=floating,tags,geometry=60,40,200x159 cascade_reset_after_reload=true dwindle_split=12,12,141x216+167,12,141x216 tags_cleared=true mode_file_removed=true scrolling_refused=err_unsupported_layout malformed_bounded=true locked_eval_refused=err_locked locked_toggle_no_file=true lock_state_preserved=true unlock_resume=true worker_kill_preserved=true worker_pid_changed=true frame_exact=true focus_eval_template=true rule_dwindle_accepted=true ms={}",
+        "scenario=workspace_modes_runtime result=PASS claim=pikes_only scripts=omarchy-hyprland-workspace-layout-toggle,omarchy-hyprland-workspace-layout-current,omarchy-hyprland-workspace-layout-default shim=private_path_hyprctl adapter=pikes-compat-lua+lua-5.5.1 real=foot-{foot_version} lua_events=window.open,window.move_to_workspace,window.fullscreen saved_mode=1.lua reload_gen={gen_before}->{gen_after} existing_foot=floating,tags=omarchy-mode-floated+omarchy-floating-workspace,geometry=60,40,200x159 outer=58,38,204x163 first_open_rule=floating,tags=omarchy-mode-opened+omarchy-mode-floated+omarchy-floating-workspace,geometry=60,40,201x159 outer=58,38,205x163 configured=201x159 cascade1_open_rule=geometry=96,76,201x159 outer=94,74,205x163 distinct=true runtime_rule_replace=true runtime_rule_disable=true cascade_reset_after_reload=true post_dwindle_open_tiled=true dwindle_split=12,12,141x216+167,12,141x216 tags_cleared=true mode_file_removed=true scrolling_refused=err_unsupported_layout malformed_bounded=true locked_eval_refused=err_locked locked_toggle_no_file=true lock_state_preserved=true unlock_resume=true worker_kill_preserved=true worker_pid_changed=true frame_exact=true focus_eval_template=true rule_dwindle_accepted=true ms={}",
         t_workspace_modes.elapsed().as_millis()
     ));
     lines.push(
-        "scenario=workspace_modes_scrolling result=SKIP reason=scrolling and other non-dwindle tiled layouts are not implemented by the bounded authority; o.workspace_mode mode=scrolling and the stock toggle are refused with bounded err unsupported_layout and no mode file or layout is faked. Dynamic runtime hl.window_rule/sync_open_rules, first-frame open rules and cascade offset after reload, runtime hl.config/shadow/opacity visual effects and titlebars remain deferred and are counted/ignored rather than approximated claim=pikes_only".to_string(),
+        "scenario=workspace_modes_scrolling result=SKIP reason=scrolling and other non-dwindle tiled layouts are not implemented by the bounded authority; o.workspace_mode mode=scrolling and the stock toggle are refused with bounded err unsupported_layout and no mode file or layout is faked. Runtime hl.config/shadow/opacity visual effects and titlebars remain deferred and are counted/ignored rather than approximated; named open rules, first-frame rule placement, cascade replacement and dwindle rule disable are proven above claim=pikes_only".to_string(),
     );
 
     // --- D11: bounded deferred window-rule placement with real dimensions (D213) ---

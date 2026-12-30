@@ -16733,3 +16733,92 @@ integration or model is implemented.
   becomes zero or a wrong coordinate/size; deferred resolution applies after
   lock/destroy/move-away/generation change or loops; legacy wire requests or
   results stop being accepted; or budgets are gamed by moving/excluding code.
+
+## D214 — runtime named window rules and stock floating-workspace open-rule fidelity
+
+- **Decision.** Complete the pinned `workspace-modes.lua` open-rule workflow
+  entirely in the bounded external adapter: add the closed `workspace`
+  (exact slot `1..=10` or `r<a-b>` with `1..=10` endpoints; special/large
+  ranges unsupported and counted) and `modal` boolean match keys, `negative:`
+  class/title/initial_title pattern inversion (with existing bounded
+  non-capturing `(?:...)` groups and a bounded 2,048-node rule-pattern limit
+  inside the unchanged 1,024-byte pattern/8,192-step budget), named rule
+  identity (1..=64 ASCII `[A-Za-z0-9_.-]`) and `enabled` replacement/disable
+  semantics, and a backward-compatible 26-field shim rule line appending
+  `name`, `enabled`, `match_workspace`, `match_modal`, `size_expr_raw`,
+  `move_expr_raw` (legacy 6/16/17/19/20 still parse). String `size`/`move`
+  pairs (two whitespace-separated expressions, <=128 total/<=64 each, strict
+  grammar/no controls) are parsed by `rule_expr::parse_expression_pair`
+  consuming two expressions and evaluated by the existing deterministic
+  expression engine; malformed shapes count `size_expression`/
+  `move_expression` unsupported. During `serve_mode` in callback/loaded,
+  `hl.window_rule` accepts only named runtime add/replace or `enabled=false`
+  operations via the same closed rule encoding; anonymous runtime `o.window`
+  calls remain counted/ignored and never mutate rules. `pikes-compat-lua.rs`
+  parses these runtime lines and updates its in-memory compiled rules
+  (replace-by-name, disable/remove, missing no-op, `MAX_WINDOW_RULES=512`,
+  malformed/overflow rejected and logged) so subsequent pre-map policy
+  requests and later tag/reload-state evaluations observe the update. The
+  authority stays generic and unchanged; no authority message is needed.
+- **Model and why.** Hyprland's stock floating workspace uses rule lifecycle
+  (`name`/`enabled`) and match keys to float new windows on their first frame
+  and cascade them; rule matching is already adapter-side and belongs there.
+  A single closed tab-separated encoding keeps legacy report lines valid and
+  reuses the load-time parser for runtime lines, avoiding a second rule
+  grammar. `modal=false` truthfully matches ordinary toplevels while
+  `modal=true` matches nothing because Pikes has no modal toplevel state;
+  special workspaces and range upper bounds beyond the lab's 10 slots are
+  explicitly rejected/counted rather than approximated. Names are bounded
+  safe tokens; runtime updates are not transactional and no rollback is
+  claimed on Lua error. Reload is a fresh stock Lua state: cascade resets to
+  zero and a saved layout regenerates the open rule at load (documented stock
+  behaviour).
+- **Scope.** Production: `src/compat_adapter/rule_match.rs`,
+  `rule_expr.rs`, `policy.rs`, `protocol.rs`, `hl_shim.lua` and
+  `src/bin/pikes-compat-lua.rs` only; no authority or renderer change, no new
+  crate/dependency/package, no image build/network, no diagnose schema change
+  (`field_count=76`), no Lua file split or minification. Tests:
+  `tests/compat_lua_adapter.rs` (negative/non-capturing/step/nodes, 26-field
+  parse/bounds, string-pair open-rule geometry `205x163` and move `58,38` /
+  cascade-1 `94,74`, workspace/modal policy, runtime replace/disable/
+  overflow/missing, load report open rule) and `tests/working_day_court.rs`
+  (`workspace_modes_runtime` updated for first-frame rule geometry/tags,
+  cascade-1 replacement, dwindle disable and post-dwindle tiled window;
+  `workspace_modes_scrolling` SKIP text kept honest).
+- **Evidence.** Fresh bounded lab sequential (`memory.max=17179869184`,
+  swap 0, 2 CPUs, 256 PIDs, all `oom_kill=0`): `doctor-1798632063` PASS;
+  `fmt-fix-1798632063` / `fmt-1798632067` / `clippy-1798632070` PASS;
+  `test-1798632073` **700/0/55** (peak 140,308,480 B, 54 s);
+  `lua-adapter-court-1798632129` 6/0;
+  `working-day-court-1798632147`/`-1798632175` **34/12/6/0 across 52**
+  (`first_open_rule` inner `60,40,201x159` outer `58,38,205x163` configured
+  `201x159`, cascade-1 inner `96,76,201x159` outer `94,74,205x163`, tags
+  `omarchy-mode-opened*`+`omarchy-mode-floated`+`omarchy-floating-workspace`,
+  runtime replace/disable, post-dwindle tiled, worker/lock/malformed intact;
+  D209 `window_rule_expressions` 74 rules/36 unsupported and D213 scenarios
+  retained); `usability-court-1798632203` PASS; `omarchy-court-1798632215`
+  9/0; `lock-court-1798632309` 4/0; `budget-1798632314` PASS;
+  `footprint-1798632322` `budget_verdict=yes` (baseline RSS 4,908 KiB, deps
+  64/70/125, `prod_diagnose_bytes=1815`).
+- **Budget disposition.** Consolidation first: shared load/runtime rule
+  parser/encoder, shared matcher/negative wrapper, `compile_rule` +
+  `push_or_replace` + `update_named_rule`, no authority growth and no shim
+  split. Measured: authority 47,621/48,500 SLOC unchanged; adapter Rust
+  **11,497/11,800** (`pikes-compat-lua.rs` 2,955, `protocol.rs` 2,744,
+  `rule_expr.rs` 366, `policy.rs` 424, `rule_match.rs` 393, others
+  unchanged), Lua shim **2,022/2,100** lines in the single file, deployment
+  **65,584/66,000** SLOC; binaries authority 37,712,792/4,446,904 B,
+  deployment stripped 6,187,664 B, Lua adapter 6,052,760/1,091,736 B, Hypr
+  adapter 2,627,184/649,024 B; ready RSS 5,032 KiB / baseline 4,908 KiB;
+  idle CPU 0 ns/0 ctx. Deliberate measured SLOC revisions:
+  `ADAPTER_RUST_SLOC_BUDGET` 11,400 -> 11,800 and
+  `ADAPTER_LUA_SHIM_LINES_BUDGET` 1,935 -> 2,100; all other ceilings unchanged
+  and passing; no code moved/excluded, no Lua split/minification.
+- **Reverse if:** a pinned `negative:(?:...)|(?:...)` rule fails to compile or
+  matches inverted/wrongly; a named rule fails to replace or disable by name;
+  a runtime anonymous `hl.window_rule` changes policy or a named runtime
+  update is lost before the next pre-map/tag eval; special/huge workspace
+  ranges are silently treated as ordinary matches; string `size`/`move` pairs
+  deviate from deterministic rounding/bounds or legacy lines stop parsing;
+  open rules apply after dwindle disable or fail first-frame geometry/tag/
+  cascade; or budgets are gamed by moving/excluding code.

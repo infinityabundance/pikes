@@ -3335,18 +3335,26 @@ fn shim_callback_rules_timers_and_runtime_lines_parse_bounded() {
         report.window_rules,
         vec![
             WindowRule {
+                name: String::new(),
+                enabled: true,
                 match_class: "foot".to_string(),
                 match_title: String::new(),
                 match_initial_title: String::new(),
                 match_tag: "+".to_string(),
+                match_workspace: String::new(),
+                match_modal: None,
                 tag: "+terminal".to_string(),
                 props: RuleProps::default(),
             },
             WindowRule {
+                name: String::new(),
+                enabled: true,
                 match_class: String::new(),
                 match_title: "foo.*".to_string(),
                 match_initial_title: String::new(),
                 match_tag: String::new(),
+                match_workspace: String::new(),
+                match_modal: None,
                 tag: "-tagged".to_string(),
                 props: RuleProps::default(),
             },
@@ -5026,10 +5034,14 @@ fn shim_rule_properties_and_policy_wire_are_closed_and_bounded() {
 #[test]
 fn ordered_rule_policy_matches_pinned_semantics_and_counts_unsupported() {
     let rule = |class: &str, match_tag: &str, tag: &str, props: RuleProps| WindowRule {
+        name: String::new(),
+        enabled: true,
         match_class: class.to_string(),
         match_title: String::new(),
         match_initial_title: String::new(),
         match_tag: match_tag.to_string(),
+        match_workspace: String::new(),
+        match_modal: None,
         tag: tag.to_string(),
         props,
     };
@@ -5171,10 +5183,14 @@ fn opacity_rule_parsing_override_precedence_and_tag_seeded_eval_are_bounded() {
     assert!(parse_shim_output(&bad).is_err());
 
     let rule = |class: &str, match_tag: &str, tag: &str, props: RuleProps| WindowRule {
+        name: String::new(),
+        enabled: true,
         match_class: class.to_string(),
         match_title: String::new(),
         match_initial_title: String::new(),
         match_tag: match_tag.to_string(),
+        match_workspace: String::new(),
+        match_modal: None,
         tag: tag.to_string(),
         props,
     };
@@ -5536,10 +5552,14 @@ fn rule_lines_19_and_20_fields_parse_expressions_and_pin_bounded() {
 #[test]
 fn ordered_policy_evaluates_size_move_expressions_pin_and_window_size() {
     let rule = |class: &str, props: RuleProps| WindowRule {
+        name: String::new(),
+        enabled: true,
         match_class: class.to_string(),
         match_title: String::new(),
         match_initial_title: String::new(),
         match_tag: String::new(),
+        match_workspace: String::new(),
+        match_modal: None,
         tag: String::new(),
         props,
     };
@@ -5772,10 +5792,14 @@ fn policy_request_monitor_dimensions_and_legacy_fail_closed_are_bounded() {
         assert!(parsed.tags.is_empty());
         assert_eq!(parsed.window, None);
         let rule = WindowRule {
+            name: String::new(),
+            enabled: true,
             match_class: String::new(),
             match_title: String::new(),
             match_initial_title: String::new(),
             match_tag: String::new(),
+            match_workspace: String::new(),
+            match_modal: None,
             tag: String::new(),
             props: RuleProps {
                 size_expr: Some(("100".to_string(), "200".to_string())),
@@ -5790,10 +5814,14 @@ fn policy_request_monitor_dimensions_and_legacy_fail_closed_are_bounded() {
     }
     let valid = parse_policy_request("policy? 7 2 3 - - 320 240").unwrap();
     let rule = WindowRule {
+        name: String::new(),
+        enabled: true,
         match_class: String::new(),
         match_title: String::new(),
         match_initial_title: String::new(),
         match_tag: String::new(),
+        match_workspace: String::new(),
+        match_modal: None,
         tag: String::new(),
         props: RuleProps {
             size_expr: Some(("monitor_w/2".to_string(), "monitor_h/2".to_string())),
@@ -8285,4 +8313,423 @@ fn authority_window_opacity_rules_tag_reeval_opaque_pixels_and_recovery() {
         T,
         "unlock restored opacity",
     );
+}
+
+fn rule_line_fields(
+    class: &str,
+    workspace: &str,
+    modal: &str,
+    name: &str,
+    enabled: &str,
+    size_raw: &str,
+    move_raw: &str,
+) -> Vec<String> {
+    vec![
+        "rule".to_string(),
+        class.to_string(),
+        String::new(),
+        String::new(),
+        String::new(),
+        "+omarchy-mode-opened".to_string(),
+        "1".to_string(),
+        String::new(),
+        String::new(),
+        String::new(),
+        String::new(),
+        String::new(),
+        String::new(),
+        String::new(),
+        String::new(),
+        "0".to_string(),
+        String::new(),
+        String::new(),
+        String::new(),
+        String::new(),
+        name.to_string(),
+        enabled.to_string(),
+        workspace.to_string(),
+        modal.to_string(),
+        size_raw.to_string(),
+        move_raw.to_string(),
+    ]
+}
+
+fn policy_request_result(
+    rules: &[WindowRule],
+    workspace: u32,
+    class: &str,
+    title: &str,
+    monitor: (u32, u32),
+) -> PolicyResult {
+    let request = parse_policy_request(
+        &encode_policy_request(11, 3, workspace, class, title, monitor.0, monitor.1)
+            .expect("encode policy request"),
+    )
+    .expect("parse policy request");
+    let (compiled, rejected) = policy::compile_rules(rules);
+    assert_eq!(rejected, 0, "unexpected rejected rules");
+    policy::evaluate_request(&compiled, &request).expect("policy result")
+}
+
+#[test]
+fn rule_match_negative_and_workspace_modal_are_bounded() {
+    use rule_match::{rule_full_match, RuleMatcher};
+    assert_eq!(
+        rule_full_match("negative:(?:foot|kitty)", "foot"),
+        Ok(false)
+    );
+    assert_eq!(
+        rule_full_match("negative:(?:foot|kitty)", "kitty"),
+        Ok(false)
+    );
+    assert_eq!(
+        rule_full_match("negative:(?:foot|kitty)", "alacritty"),
+        Ok(true)
+    );
+    assert_eq!(
+        rule_full_match("negative:(?:foot|kitty)|(?:wezterm)", "foot"),
+        Ok(false)
+    );
+    assert_eq!(
+        rule_full_match("negative:(?:foot|kitty)|(?:wezterm)", "wezterm"),
+        Ok(false)
+    );
+    assert_eq!(
+        rule_full_match("negative:(?:foot|kitty)|(?:wezterm)", "alacritty"),
+        Ok(true)
+    );
+    assert_eq!(rule_full_match("negative:abc", "abc"), Ok(false));
+    assert_eq!(rule_full_match("negative:abc", "xabc"), Ok(true));
+    assert_eq!(RuleMatcher::compile("negative:"), Err("empty_negative"));
+    assert_eq!(
+        RuleMatcher::compile("negative:negative:a"),
+        Err("nested_negative")
+    );
+    assert_eq!(RuleMatcher::compile("negative:("), Err("unclosed_group"));
+    assert_eq!(
+        RuleMatcher::compile("negative:a{2}"),
+        Err("unsupported_repeat")
+    );
+    let branches = format!("{}|a", vec!["b"; 69].join("|"));
+    let expensive = format!("negative:({branches})*");
+    assert_eq!(
+        rule_full_match(&expensive, &"a".repeat(120)),
+        Err("step_budget")
+    );
+    assert_eq!(
+        rule_match::Matcher::compile("(?:ab)"),
+        rule_match::Matcher::compile("(?:ab)")
+    );
+}
+
+#[test]
+fn rule_protocol_26_fields_named_open_rule_and_bounds() {
+    let open_size = "min(1100,monitor_w*0.64) min(760,monitor_h*0.68)";
+    let open_move =
+        "(monitor_w-min(1100,monitor_w*0.64))/2+(0) (monitor_h-min(760,monitor_h*0.68))/2+(0)";
+    let fields = rule_line_fields(
+        "",
+        "r[1-1]",
+        "0",
+        "omarchy-floating-open-1",
+        "1",
+        open_size,
+        open_move,
+    );
+    let mut text = shim_text(&[]);
+    text.push_str(&fields.join("\t"));
+    text.push('\n');
+    let report = parse_shim_output(&text).expect("parse 26-field named open rule");
+    assert_eq!(report.window_rules.len(), 1);
+    let rule = &report.window_rules[0];
+    assert_eq!(rule.name, "omarchy-floating-open-1");
+    assert!(rule.enabled);
+    assert_eq!(rule.match_workspace, "r[1-1]");
+    assert_eq!(rule.match_modal, Some(false));
+    assert_eq!(
+        rule.props.size_expr,
+        Some((
+            "min(1100,monitor_w*0.64)".to_string(),
+            "min(760,monitor_h*0.68)".to_string()
+        ))
+    );
+    assert_eq!(
+        rule.props.move_expr,
+        Some((
+            "(monitor_w-min(1100,monitor_w*0.64))/2+(0)".to_string(),
+            "(monitor_h-min(760,monitor_h*0.68))/2+(0)".to_string()
+        ))
+    );
+    assert_eq!(rule.props.float, Some(true));
+    assert_eq!(rule.tag, "+omarchy-mode-opened");
+    assert_eq!(rule.props.unsupported, 0);
+    assert_eq!(
+        protocol::parse_runtime_rule(&fields.join("\t"))
+            .expect("runtime parse")
+            .name,
+        "omarchy-floating-open-1"
+    );
+    let disabled = rule_line_fields("", "", "", "omarchy-floating-open-1", "0", "", "");
+    let mut text = shim_text(&[]);
+    text.push_str(&disabled.join("\t"));
+    text.push('\n');
+    let report = parse_shim_output(&text).expect("parse disabled named rule");
+    assert!(!report.window_rules[0].enabled);
+    assert_eq!(report.window_rules[0].name, "omarchy-floating-open-1");
+    assert!(
+        !protocol::parse_runtime_rule(&disabled.join("\t"))
+            .expect("runtime disable")
+            .enabled
+    );
+    for (mut bad, why) in [
+        (vec!["rule".to_string(); 25], "short"),
+        (vec!["rule".to_string(); 27], "long"),
+        (
+            {
+                let mut f = rule_line_fields("foot", "1", "", "", "1", "", "");
+                f[20] = "bad name".to_string();
+                f
+            },
+            "name",
+        ),
+        (
+            {
+                let mut f = rule_line_fields("foot", "1", "", "", "2", "", "");
+                f[21] = "2".to_string();
+                f
+            },
+            "enabled",
+        ),
+        (
+            rule_line_fields("foot", "special:foo", "", "", "1", "", ""),
+            "workspace special",
+        ),
+        (
+            rule_line_fields("foot", "r[1-2147483647]", "", "", "1", "", ""),
+            "workspace huge",
+        ),
+        (
+            rule_line_fields("foot", "r[5-2]", "", "", "1", "", ""),
+            "workspace order",
+        ),
+        (rule_line_fields("foot", "1", "2", "", "1", "", ""), "modal"),
+        (
+            rule_line_fields("foot", "1", "", "", "1", "1 2 3", ""),
+            "size shape",
+        ),
+        (
+            rule_line_fields("foot", "1", "", "", "1", &"1 ".repeat(70), ""),
+            "size long",
+        ),
+    ] {
+        if why == "short" || why == "long" {
+            bad.truncate(if why == "short" { 25 } else { 27 });
+        }
+        let mut text = shim_text(&[]);
+        text.push_str(&bad.join("\t"));
+        text.push('\n');
+        assert!(
+            parse_shim_output(&text).is_err(),
+            "accepted malformed rule {why}: {bad:?}"
+        );
+    }
+    let mut empty_name = rule_line_fields("foot", "1", "", "", "1", "", "");
+    empty_name[20] = String::new();
+    assert!(protocol::parse_runtime_rule(&empty_name.join("\t")).is_err());
+    let mut legacy20 = rule_line_fields("foot", "1", "", "", "1", "", "");
+    legacy20.truncate(20);
+    assert!(protocol::parse_runtime_rule(&legacy20.join("\t")).is_err());
+}
+
+#[test]
+fn expression_pair_parses_open_rules_and_evaluates_geometry() {
+    let size_text = "min(1100,monitor_w*0.64) min(760,monitor_h*0.68)";
+    let move_text =
+        "(monitor_w-min(1100,monitor_w*0.64))/2+(0) (monitor_h-min(760,monitor_h*0.68))/2+(0)";
+    let size = rule_expr::parse_expression_pair(size_text).expect("size pair");
+    let move_pair = rule_expr::parse_expression_pair(move_text).expect("move pair");
+    let vars = rule_expr::ExprVars::unknown_window(320.0, 240.0);
+    assert_eq!(rule_expr::evaluate_size_pair(&size, &vars), Ok((205, 163)));
+    assert_eq!(
+        rule_expr::evaluate_move_pair(&move_pair, &vars),
+        Ok((58, 38))
+    );
+    let cascade_one =
+        "(monitor_w-min(1100,monitor_w*0.64))/2+(36) (monitor_h-min(760,monitor_h*0.68))/2+(36)";
+    let move_one = rule_expr::parse_expression_pair(cascade_one).expect("cascade 1 pair");
+    assert_eq!(
+        rule_expr::evaluate_move_pair(&move_one, &vars),
+        Ok((94, 74))
+    );
+    for bad in ["", "1", "1 2 3", "1 \u{1}", "1 (2", "1 2+", "1\t2"] {
+        assert!(
+            rule_expr::parse_expression_pair(bad).is_err(),
+            "accepted pair {bad:?}"
+        );
+    }
+    let long = format!("{} 1", "1+".repeat(40));
+    assert!(rule_expr::parse_expression_pair(&long).is_err());
+    let big = format!("{} {}", "1".repeat(65), "1".repeat(65));
+    assert!(rule_expr::parse_expression_pair(&big).is_err());
+}
+
+#[test]
+fn policy_matches_workspace_ranges_negative_and_modal() {
+    let make =
+        |name: &str, class: &str, workspace: &str, modal: Option<bool>, tag: &str| WindowRule {
+            name: name.to_string(),
+            enabled: true,
+            match_class: class.to_string(),
+            match_title: String::new(),
+            match_initial_title: String::new(),
+            match_tag: String::new(),
+            match_workspace: workspace.to_string(),
+            match_modal: modal,
+            tag: tag.to_string(),
+            props: RuleProps {
+                float: Some(true),
+                size_expr: Some((
+                    "min(1100,monitor_w*0.64)".to_string(),
+                    "min(760,monitor_h*0.68)".to_string(),
+                )),
+                move_expr: Some((
+                    "(monitor_w-min(1100,monitor_w*0.64))/2+(0)".to_string(),
+                    "(monitor_h-min(760,monitor_h*0.68))/2+(0)".to_string(),
+                )),
+                ..RuleProps::default()
+            },
+        };
+    let rules = [
+        make(
+            "open",
+            "negative:(?:foot|kitty)",
+            "r[1-2]",
+            Some(false),
+            "+omarchy-mode-opened",
+        ),
+        make("exact", "exact", "1", None, "+exact"),
+        make("ws3", "foot", "3", None, "+ws3"),
+        make("modal", "foot", "r[1-2]", Some(true), "+modal"),
+    ];
+    let result = policy_request_result(&rules, 1, "alacritty", "term", (320, 240));
+    assert!(result.floating);
+    assert_eq!(result.tags, vec!["omarchy-mode-opened*".to_string()]);
+    assert_eq!(result.size, Some((205, 163)));
+    assert_eq!(result.move_to, Some((58, 38)));
+    assert!(!result.deferred);
+    let foot = policy_request_result(&rules, 1, "foot", "term", (320, 240));
+    assert!(foot.tags.is_empty());
+    let exact = policy_request_result(&rules, 1, "exact", "", (320, 240));
+    assert!(exact.tags.contains(&"exact*".to_string()));
+    let ws3 = policy_request_result(&rules, 3, "foot", "", (320, 240));
+    assert!(ws3.tags.contains(&"ws3*".to_string()));
+    assert!(!ws3.tags.contains(&"omarchy-mode-opened*".to_string()));
+    let ws2 = policy_request_result(&rules, 2, "alacritty", "", (320, 240));
+    assert!(ws2.tags.contains(&"omarchy-mode-opened*".to_string()));
+    let modal = policy_request_result(&rules, 1, "foot", "", (320, 240));
+    assert!(!modal.floating);
+    assert!(modal.tags.is_empty());
+    let (compiled, rejected) =
+        policy::compile_rules(&[make("badws", "x", "r[1-11]", None, "+bad")]);
+    assert_eq!((compiled.len(), rejected), (0, 1));
+}
+
+#[test]
+fn named_rule_runtime_replace_disable_and_overflow_are_bounded() {
+    let rule = |name: &str, class: &str, tag: &str, size: Option<(u32, u32)>| WindowRule {
+        name: name.to_string(),
+        enabled: true,
+        match_class: class.to_string(),
+        match_title: String::new(),
+        match_initial_title: String::new(),
+        match_tag: String::new(),
+        match_workspace: "r[1-1]".to_string(),
+        match_modal: Some(false),
+        tag: tag.to_string(),
+        props: RuleProps {
+            float: Some(true),
+            size,
+            ..RuleProps::default()
+        },
+    };
+    let initial = [
+        rule("omarchy-floating-open-1", "", "+one", Some((10, 10))),
+        rule("named-b", "foot", "+two", Some((20, 20))),
+        rule("omarchy-floating-open-1", "", "+replaced", Some((30, 30))),
+    ];
+    let (mut compiled, rejected) = policy::compile_rules(&initial);
+    assert_eq!(rejected, 0);
+    assert_eq!(compiled.len(), 2);
+    let mut built = rule("omarchy-floating-open-1", "", "+new", Some((40, 40)));
+    let updated = policy::update_named_rule(&mut compiled, &built, 4).expect("replace");
+    assert_eq!(updated, policy::RuleUpdate::Replaced);
+    assert_eq!(compiled.len(), 2);
+    let request =
+        parse_policy_request(&encode_policy_request(1, 1, 1, "", "", 320, 240).unwrap()).unwrap();
+    let result = policy::evaluate_request(&compiled, &request).unwrap();
+    assert_eq!(result.tags, vec!["new*".to_string()]);
+    assert_eq!(result.size, Some((40, 40)));
+    assert_eq!(
+        policy::update_named_rule(&mut compiled, &rule("named-c", "", "+c", None), 2),
+        Err("limit")
+    );
+    assert_eq!(compiled.len(), 2);
+    built.enabled = false;
+    built.name = "omarchy-floating-open-1".to_string();
+    let disabled = policy::update_named_rule(&mut compiled, &built, 2).expect("disable");
+    assert_eq!(disabled, policy::RuleUpdate::Disabled);
+    assert_eq!(compiled.len(), 1);
+    built.name = "absent".to_string();
+    assert_eq!(
+        policy::update_named_rule(&mut compiled, &built, 2),
+        Ok(policy::RuleUpdate::Missing)
+    );
+    let mut bad = rule("bad name", "", "+x", None);
+    assert_eq!(
+        policy::update_named_rule(&mut compiled, &bad, 2),
+        Err("invalid_name")
+    );
+    bad.name = "ok".to_string();
+    bad.enabled = false;
+    assert_eq!(
+        policy::update_named_rule(&mut compiled, &bad, 2),
+        Ok(policy::RuleUpdate::Missing)
+    );
+    let (mut loaded, rejected) = policy::compile_rules(&[rule("open", "", "+open", None), {
+        let mut off = rule("open", "", "", None);
+        off.enabled = false;
+        off
+    }]);
+    assert_eq!(rejected, 0);
+    assert!(loaded.is_empty());
+    loaded.push(
+        policy::compile_rules(&[rule("a", "", "+a", None)])
+            .0
+            .remove(0),
+    );
+    assert_eq!(loaded.len(), 1);
+}
+
+#[test]
+fn load_report_open_rule_compiles_and_evaluates_from_26_fields() {
+    let class = "";
+    let workspace = "r[1-1]";
+    let modal = "0";
+    let name = "omarchy-floating-open-1";
+    let enabled = "1";
+    let size_raw = "min(1100,monitor_w*0.64) min(760,monitor_h*0.68)";
+    let move_raw =
+        "(monitor_w-min(1100,monitor_w*0.64))/2+(0) (monitor_h-min(760,monitor_h*0.68))/2+(0)";
+    let fields = rule_line_fields(class, workspace, modal, name, enabled, size_raw, move_raw);
+    let mut text = shim_text(&[]);
+    text.push_str(&fields.join("\t"));
+    text.push('\n');
+    let report = parse_shim_output(&text).expect("parse load report");
+    let (compiled, rejected) = policy::compile_rules(&report.window_rules);
+    assert_eq!((compiled.len(), rejected), (1, 0));
+    let result = policy_request_result(&report.window_rules, 1, "foot", "term", (320, 240));
+    assert!(result.floating);
+    assert_eq!(result.size, Some((205, 163)));
+    assert_eq!(result.move_to, Some((58, 38)));
+    assert_eq!(result.tags, vec!["omarchy-mode-opened*".to_string()]);
 }

@@ -1,4 +1,4 @@
-# Pikes × Omarchy remaining programme (post-D213)
+# Pikes × Omarchy remaining programme (post-D214)
 
 This is the concise, honest remaining-work tracker for the pinned Omarchy
 Quattro programme. It does **not** replace the source-derived consumer matrix:
@@ -8,23 +8,25 @@ with contracts in [`docs/contracts.md`](docs/contracts.md) and the
 Laboratory/Target profiles and gates in
 [`docs/compatibility-profile.md`](docs/compatibility-profile.md).
 
-**Status today (D213):** bounded software-headless laboratory implementation
+**Status today (D214):** bounded software-headless laboratory implementation
 only; drop-in compatibility is a target and all Target gates remain
 **OPEN / NOT MET**. The working-day court
 (`./lab/run working-day-court`, `tests/working_day_court.rs`) records
 **34 PASS / 12 SKIP / 6 BLOCKED / 0 FAIL** across 52 scenarios, all PASS lines
 labeled `claim=pikes_only` software-headless 320x240. Default suite is
-**694 passed / 0 failed / 55 ignored**. D212 closed the reviewer P0/P1
+**700 passed / 0 failed / 55 ignored**. D212 closed the reviewer P0/P1
 interaction items lock `solitaryBlockedBy` reporting, tiled/floating pointer
 click/hover focus (`follow_mouse=1`), stock key repeat 40/250 and keymap-derived
 Num Lock default. D213 closes the truthful Lua action acknowledgement/eval
-receive deadline/window-rule dimension correctness items below; the rest of
-the mandatory D211 programme (including named/runtime rules, differential
-Hyprland rounding reference, scrolling layout, visuals, ecosystem/certification)
-remains open. Evidence: [`docs/evidence.md` D213](docs/evidence.md), contracts
-§113, decisions D213. No claim of differential Hyprland parity, stock Omarchy
-certification, physical GPU/DRM/seat/login, or browser/portal/service
-compatibility.
+receive deadline/window-rule dimension correctness items. D214 closes runtime
+named window-rule creation/replacement/removal, workspace/modal match keys,
+negative patterns, string size/move pairs, stock first-frame open rules and
+cascade fidelity; the rest of the mandatory D211 programme (including remaining
+rule properties/match keys, differential Hyprland rounding reference, scrolling
+layout, visuals, ecosystem/certification) remains open. Evidence:
+[`docs/evidence.md` D214](docs/evidence.md), contracts §114, decisions D214.
+No claim of differential Hyprland parity, stock Omarchy certification, physical
+GPU/DRM/seat/login, or browser/portal/service compatibility.
 
 ## D211 — exhaustive reviewer programme (mandatory; nothing here is optional)
 
@@ -172,15 +174,41 @@ better execution. Razor-thin is the implementation, not the experience.
   Lock/worker-SIGKILL/destroy/move-away safety and real foot final geometry
   `67,10,213x160` are proven. **Still open:** differential rounding/geometry
   against a live pinned Hyprland reference (no live reference in this lab;
-  deterministic round-half-away-from-zero remains documented), and the next
-  item's named/runtime rules, match keys and unsupported rule fields.
-- [ ] **P1 named/runtime window rules:** creation, replacement and removal at
-  runtime (`name`, `enabled`), `workspace` range and `modal` match keys, `workspace`
-  move property, `keep_aspect_ratio`, `no_dim`, `no_follow_mouse`,
-  `stay_focused`, `suppress_event`, `no_screen_share`, `idle_inhibit`,
-  `decorate`, `no_blur`/`no_shadow`/`no_anim`, `rounding`, `scroll_touchpad`,
+  deterministic round-half-away-from-zero remains documented); the next item
+  was closed by D214 for named/runtime rules, workspace/modal/negative match,
+  first-frame open rules and cascade, while remaining rule properties/match
+  keys stay open.
+- [x] **P1 runtime named window rules, workspace/modal match keys and
+  first-frame open rules (D214).** Closed adapter-side named rule lifecycle
+  (`name` 1..=64 safe token, `enabled` add/replace/disable/remove at load and
+  runtime, `MAX_WINDOW_RULES=512`, bounded logs), `workspace` exact `1..=10`
+  and `r<a-b>` range match, `modal` boolean match (`false` ordinary toplevels,
+  `true` matches nothing because Pikes has no modal state), `negative:`
+  class/title/initial_title patterns over bounded non-capturing groups, a
+  legacy-compatible 26-field rule wire, string `size`/`move` expression pairs
+  parsed/evaluated by the deterministic expression engine, and runtime named
+  rule updates with anonymous runtime `o.window` calls counted/ignored (no
+  authority message or rollback claimed). Real pinned `workspace-modes.lua`
+  proof in `working-day-court-1798632147`/`-1798632175`: first-frame rule
+  outer `58,38,205x163`/inner `60,40,201x159` with
+  `omarchy-mode-opened*`+floated+workspace tags, cascade-1 outer
+  `94,74,205x163`/inner `96,76,201x159`, runtime replace/disable, reload
+  cascade reset documented, post-dwindle window tiled; lock/worker-SIGKILL/
+  malformed retained. **Remaining gaps:** `workspace` move property,
+  `keep_aspect_ratio`, `no_dim`, `no_follow_mouse`, `stay_focused`,
+  `suppress_event`, `no_screen_share`, `idle_inhibit`, `decorate`,
+  `no_blur`/`no_shadow`/`no_anim`, `rounding`, `scroll_touchpad`,
   `focus_on_activate`, `content`/xwayland/float/fullscreen/pin match keys,
-  `workspace=special silent`; first-frame open rules and cascade fidelity.
+  special workspaces/`r[1-2147483647]`/range endpoints >10, and
+  `workspace=special silent` stay open/counted; differential Hyprland
+  rounding reference remains unverified.
+- [ ] **P1 remaining window-rule properties and matches:** the remaining
+  property and match-key gaps listed above, including `workspace` move
+  property, keep_aspect_ratio/no_dim/no_follow_mouse/stay_focused/
+  suppress_event/no_screen_share/idle_inhibit/decorate/no_blur/no_shadow/
+  no_anim/rounding/scroll_touchpad/focus_on_activate, content/xwayland/float/
+  fullscreen/pin match keys, special workspaces and dynamic runtime shadow/
+  opacity/titlebar configuration.
 - [ ] **P1 scrolling layout:** implement the stock scrolling layout
   (columns, focus/follow, wrap, column width, gestures/options, accurate
   `tiledLayout`, toggle/current/default/rule flow) rather than refusing it.
@@ -489,10 +517,11 @@ better execution. Razor-thin is the implementation, not the experience.
   preservation, locked/scrolling/malformed bounded refusals without file/
   state change, unlock resume and exact dwindle split `12,12,141x216` +
   `167,12,141x216`. Honest `workspace_modes_scrolling` SKIP (scrolling/other
-  non-dwindle layouts not implemented, no layout faked; dynamic runtime
-  window rules, first-frame open rules/cascade, runtime `hl.config`/shadow/
-  opacity effects, titlebars, default-setter side effects and multi-output
-  remain deferred). Default `test-1798602798` 690/0/55,
+  non-dwindle layouts not implemented, no layout faked; D214 later closes
+  named runtime window rules, first-frame open rules/cascade and dwindle rule
+  disable, while runtime `hl.config`/shadow/opacity effects, titlebars,
+  default-setter side effects and multi-output remain deferred). Default
+  `test-1798602798` 690/0/55,
   `lua-adapter-court-1798602859` 6/0, `omarchy-court-1798602878` 9/0,
   `budget-1798602668` PASS, `footprint-1798602720` `budget_verdict=yes`,
   oom_kill=0, `field_count=76`; contracts §111.
@@ -523,11 +552,12 @@ better execution. Razor-thin is the implementation, not the experience.
   eval pause/resume side effects and Python typing helper, actual live device/layout data,
   non-dwindle/scrolling workspace modes and dynamic runtime `workspace_rule`
   rules (D210 closes persistent-Lua floating/dwindle workspace modes,
-  runtime allowlisted `hl.on` and closed dwindle rule acceptance), runtime
+  runtime allowlisted `hl.on` and closed dwindle rule acceptance; D214 closes
+  runtime named window rules/open rules and cascade), runtime
   `hl.config`/`exec_cmd`/`animation`, multi-output/monitor/layer/startup
   events, remaining window-rule monitor-relative expressions for browser/
-  other keys, workspace/modal match, idle_inhibit/keep_aspect_ratio/no_dim/
-  no_* metadata, xwayland/content matches, titlebar/plugin fields (D201
+  other keys, idle_inhibit/keep_aspect_ratio/no_dim/no_* metadata,
+  xwayland/content matches, titlebar/plugin fields (D201
   supports opacity/opaque and getprop; D209 closes the pinned webcam/pip
   `size`/`move` expressions and `pin`), monitors,
   animations, gestures, autostart, arbitrary user callbacks, legacy
@@ -670,10 +700,12 @@ better execution. Razor-thin is the implementation, not the experience.
   and worker-SIGKILL preservation in `working-day-court-1798573302`/
   `-1798573711` (`window_rule_policy` PASS, 22/4/6/0 across 32,
   `window_rule_unsupported` SKIP line), contracts §97. Remaining open:
-  other monitor-relative/browser keys, workspace/modal match, idle_inhibit/
-  rounding/keep_aspect_ratio/no_dim/no_* metadata, xwayland/content matches,
-  titlebar/plugin fields, dynamic workspace modes (D201 closes opacity/
-  opaque; D209 closes pinned webcam/pip size/move expressions and pin),
+  other monitor-relative/browser keys, idle_inhibit/rounding/keep_aspect_ratio/
+  no_dim/no_* metadata, xwayland/content matches, titlebar/plugin fields,
+  remaining dynamic workspace-mode properties (D201 closes opacity/opaque;
+  D209 closes pinned webcam/pip size/move expressions and pin; D214 closes
+  named/runtime rules, workspace/modal/negative match and first-frame open
+  rules/cascade),
   distinct initial-title tracking (D200 closed live `get_windows({tag})`).
 - [ ] **Stock WM operations and rules (OPEN; I03, Q02, Q03, E01, E15).**
   D194 adds explicit `fullscreen_state` modes and focused-target bounded
@@ -807,6 +839,26 @@ authority `WmCommand` reducer and stay inside budgets.
   `claim=differential_reference` lines, and a 30-second demo after
   representative workflows pass. Current D192 artifact runs at least twice
   deterministically in the bounded lab and records peak memory/oom_kill.
+
+## Verification snapshot (D214, bounded lab)
+
+- `doctor-1798632063` PASS: `memory.max=17179869184`, swap 0, oom_kill=0,
+  2 CPUs, 256 PIDs; `fmt-fix-1798632063`/`fmt-1798632067`/`clippy-1798632070`
+  PASS.
+- D214 runtime named window rules/open rules:
+  `test-1798632073` **700 passed / 0 failed / 55 ignored** (peak
+  140,308,480 B, 54 s); `working-day-court-1798632147`/`-1798632175`
+  **34/12/6/0 across 52** (`workspace_modes_runtime` first-frame open rule
+  inner `60,40,201x159`/outer `58,38,205x163`, cascade-1 inner `96,76,201x159`/
+  outer `94,74,205x163`, tags opened/floated/workspace, runtime replace +
+  dwindle disable, post-dwindle tiled; D209/D213 retained);
+  `lua-adapter-court-1798632129` 6/0; `usability-court-1798632203` PASS;
+  `omarchy-court-1798632215` 9/0; `lock-court-1798632309` 4/0;
+  `budget-1798632314` PASS (authority 47,621/48,500 SLOC, adapter Rust
+  11,497/11,800, Lua shim 2,022/2,100, deployment 65,584/66,000 SLOC, peak
+  89,698,304 B) and `footprint-1798632322` `budget_verdict=yes` (baseline RSS
+  4,908/6,144 KiB); all oom_kill=0, deps 64/70/125,
+  `prod_diagnose_bytes=1815`, `field_count=76`.
 
 ## Verification snapshot (D213, bounded lab)
 

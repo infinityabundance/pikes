@@ -10,7 +10,9 @@
 
 #![allow(dead_code)]
 
-use crate::protocol::{MAX_RULE_COORD, MAX_RULE_EXPR_BYTES, MAX_RULE_SIZE};
+use crate::protocol::{
+    MAX_RULE_COORD, MAX_RULE_EXPR_BYTES, MAX_RULE_EXPR_PAIR_BYTES, MAX_RULE_SIZE,
+};
 
 pub const MAX_EXPR_TOKENS: usize = 64;
 pub const MAX_EXPR_DEPTH: usize = 16;
@@ -78,9 +80,19 @@ enum Token<'a> {
     Comma,
 }
 
-fn tokenize(text: &str) -> Result<Vec<Token<'_>>, String> {
-    if text.is_empty() || text.len() > MAX_RULE_EXPR_BYTES {
+#[derive(Clone, Copy, Debug)]
+struct Spanned<'a> {
+    token: Token<'a>,
+    start: usize,
+    end: usize,
+}
+
+fn tokenize(text: &str, max_bytes: usize) -> Result<Vec<Spanned<'_>>, String> {
+    if text.is_empty() || text.len() > max_bytes {
         return Err("expression length out of range".to_string());
+    }
+    if text.chars().any(char::is_control) {
+        return Err("expression contains control characters".to_string());
     }
     let bytes = text.as_bytes();
     let mut tokens = Vec::new();
@@ -91,6 +103,7 @@ fn tokenize(text: &str) -> Result<Vec<Token<'_>>, String> {
             i += 1;
             continue;
         }
+        let start = i;
         let token = match b {
             b'+' => {
                 i += 1;
@@ -121,7 +134,6 @@ fn tokenize(text: &str) -> Result<Vec<Token<'_>>, String> {
                 Token::Comma
             }
             b'0'..=b'9' => {
-                let start = i;
                 let mut digits = 0usize;
                 while i < bytes.len() && bytes[i].is_ascii_digit() {
                     digits += 1;
@@ -153,7 +165,6 @@ fn tokenize(text: &str) -> Result<Vec<Token<'_>>, String> {
                 Token::Num(number)
             }
             b'a'..=b'z' | b'A'..=b'Z' | b'_' => {
-                let start = i;
                 while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
                     i += 1;
                 }
@@ -167,7 +178,11 @@ fn tokenize(text: &str) -> Result<Vec<Token<'_>>, String> {
             }
             _ => return Err("invalid expression character".to_string()),
         };
-        tokens.push(token);
+        tokens.push(Spanned {
+            token,
+            start,
+            end: i,
+        });
         if tokens.len() > MAX_EXPR_TOKENS {
             return Err("expression has too many tokens".to_string());
         }
@@ -179,7 +194,7 @@ fn tokenize(text: &str) -> Result<Vec<Token<'_>>, String> {
 }
 
 struct Parser<'a> {
-    tokens: &'a [Token<'a>],
+    tokens: &'a [Spanned<'a>],
     pos: usize,
     vars: ExprVars,
 }
@@ -194,7 +209,7 @@ fn finite(value: f64) -> Result<f64, String> {
 
 impl<'a> Parser<'a> {
     fn peek(&self) -> Option<Token<'a>> {
-        self.tokens.get(self.pos).copied()
+        self.tokens.get(self.pos).map(|entry| entry.token)
     }
 
     fn advance(&mut self) -> Option<Token<'a>> {
@@ -323,7 +338,7 @@ impl<'a> Parser<'a> {
 
 /// Evaluate one bounded expression over the closed grammar.
 pub fn evaluate_expression(text: &str, vars: &ExprVars) -> Result<f64, String> {
-    let tokens = tokenize(text)?;
+    let tokens = tokenize(text, MAX_RULE_EXPR_BYTES)?;
     let mut parser = Parser {
         tokens: &tokens,
         pos: 0,
@@ -334,6 +349,42 @@ pub fn evaluate_expression(text: &str, vars: &ExprVars) -> Result<f64, String> {
         return Err("unexpected trailing expression tokens".to_string());
     }
     finite(value)
+}
+
+/// Parse one bounded string containing two whitespace-separated rule
+/// expressions (for example the pinned open-rule size/move pair). The parser
+/// tokenizes once, parses and consumes the first expression, then parses the
+/// second and requires the end of input. Total text is bounded by
+/// [`MAX_RULE_EXPR_PAIR_BYTES`] and each consumed expression by
+/// [`MAX_RULE_EXPR_BYTES`]; control characters and grammar errors are rejected.
+pub fn parse_expression_pair(text: &str) -> Result<(String, String), String> {
+    let tokens = tokenize(text, MAX_RULE_EXPR_PAIR_BYTES)?;
+    let mut parser = Parser {
+        tokens: &tokens,
+        pos: 0,
+        vars: ExprVars::new(1.0, 1.0, 1.0, 1.0),
+    };
+    let _ = parser.parse_expr(0)?;
+    let first = parser.pos.checked_sub(1).ok_or("empty expression")?;
+    if parser.pos >= tokens.len() {
+        return Err("expected two expressions".to_string());
+    }
+    let _ = parser.parse_expr(0)?;
+    let last = parser.pos.checked_sub(1).ok_or("empty expression")?;
+    if parser.pos != tokens.len() {
+        return Err("expected two expressions".to_string());
+    }
+    let (first_start, first_end) = (tokens[0].start, tokens[first].end);
+    let (second_start, second_end) = (tokens[first + 1].start, tokens[last].end);
+    if first_end - first_start > MAX_RULE_EXPR_BYTES
+        || second_end - second_start > MAX_RULE_EXPR_BYTES
+    {
+        return Err("expression component too long".to_string());
+    }
+    Ok((
+        text[first_start..first_end].to_string(),
+        text[second_start..second_end].to_string(),
+    ))
 }
 
 /// Deterministic round-half-away-from-zero approximation pending a live

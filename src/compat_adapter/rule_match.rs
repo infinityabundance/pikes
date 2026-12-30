@@ -10,6 +10,10 @@
 
 pub const MAX_PATTERN_BYTES: usize = 1024;
 pub const MAX_NODES: usize = 512;
+/// Rule patterns include pinned combined `negative:(?:...)|...` forms that
+/// exceed the small direct-matcher node limit while remaining within the
+/// 1024-byte pattern bound and the fixed step budget.
+pub const MAX_RULE_NODES: usize = 2048;
 pub const MAX_STEP_BUDGET: usize = 8192;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -37,14 +41,24 @@ pub struct Matcher {
     root: Node,
 }
 
+/// Window-rule pattern with the closed `negative:` prefix. The prefix inverts
+/// the whole-string match of the remaining pattern; empty, nested and invalid
+/// negatives are rejected at compile time.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RuleMatcher {
+    negative: bool,
+    inner: Matcher,
+}
+
 struct Parser {
     chars: Vec<char>,
     pos: usize,
     nodes: usize,
+    max_nodes: usize,
 }
 
 impl Parser {
-    fn new(pattern: &str) -> Result<Self, &'static str> {
+    fn new(pattern: &str, max_nodes: usize) -> Result<Self, &'static str> {
         if pattern.len() > MAX_PATTERN_BYTES {
             return Err("pattern_too_long");
         }
@@ -55,6 +69,7 @@ impl Parser {
             chars: pattern.chars().collect(),
             pos: 0,
             nodes: 0,
+            max_nodes,
         })
     }
 
@@ -64,7 +79,7 @@ impl Parser {
 
     fn bump_node(&mut self) -> Result<(), &'static str> {
         self.nodes += 1;
-        if self.nodes > MAX_NODES {
+        if self.nodes > self.max_nodes {
             return Err("pattern_too_complex");
         }
         Ok(())
@@ -258,7 +273,11 @@ impl Parser {
 
 impl Matcher {
     pub fn compile(pattern: &str) -> Result<Self, &'static str> {
-        let mut parser = Parser::new(pattern)?;
+        Self::compile_with_limit(pattern, MAX_NODES)
+    }
+
+    fn compile_with_limit(pattern: &str, max_nodes: usize) -> Result<Self, &'static str> {
+        let mut parser = Parser::new(pattern, max_nodes)?;
         let root = parser.parse_alt()?;
         if parser.pos != parser.chars.len() {
             return Err("trailing_pattern");
@@ -377,7 +396,37 @@ impl Matcher {
     }
 }
 
+impl RuleMatcher {
+    pub fn compile(pattern: &str) -> Result<Self, &'static str> {
+        let (negative, rest) = match pattern.strip_prefix("negative:") {
+            Some(rest) => (true, rest),
+            None => (false, pattern),
+        };
+        if negative {
+            if rest.is_empty() {
+                return Err("empty_negative");
+            }
+            if rest.starts_with("negative:") {
+                return Err("nested_negative");
+            }
+        }
+        Ok(Self {
+            negative,
+            inner: Matcher::compile_with_limit(rest, MAX_RULE_NODES)?,
+        })
+    }
+
+    pub fn full_match(&self, text: &str) -> Result<bool, &'static str> {
+        Ok(self.inner.is_full_match(text)? != self.negative)
+    }
+}
+
 /// Convenience helper for one bounded whole-string match.
 pub fn full_match(pattern: &str, text: &str) -> Result<bool, &'static str> {
     Matcher::compile(pattern)?.is_full_match(text)
+}
+
+/// Convenience helper for one bounded rule match including `negative:`.
+pub fn rule_full_match(pattern: &str, text: &str) -> Result<bool, &'static str> {
+    RuleMatcher::compile(pattern)?.full_match(text)
 }

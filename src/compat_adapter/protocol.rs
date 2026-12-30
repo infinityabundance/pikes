@@ -28,6 +28,9 @@ pub const MAX_ACTION_DIM: u32 = 16384;
 pub const MAX_WINDOW_RULES: usize = 512;
 pub const MAX_RULE_FIELD_BYTES: usize = 1024;
 pub const MAX_RULE_EXPR_BYTES: usize = 64;
+pub const MAX_RULE_EXPR_PAIR_BYTES: usize = 128;
+pub const MAX_RULE_NAME_BYTES: usize = 64;
+pub const MAX_RULE_WORKSPACE_BYTES: usize = 32;
 pub const MAX_POLICY_MONITOR_DIM: u32 = 16384;
 pub const MAX_RULE_TAGS: usize = 8;
 pub const MAX_RULE_TAG_BYTES: usize = 32;
@@ -380,12 +383,55 @@ pub struct RuleProps {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WindowRule {
+    pub name: String,
+    pub enabled: bool,
     pub match_class: String,
     pub match_title: String,
     pub match_initial_title: String,
     pub match_tag: String,
+    pub match_workspace: String,
+    pub match_modal: Option<bool>,
     pub tag: String,
     pub props: RuleProps,
+}
+
+/// Closed named-rule token: 1..=64 ASCII letters/digits/`_`/`-`/`.`.
+pub fn valid_rule_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= MAX_RULE_NAME_BYTES
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+}
+
+/// Closed workspace match: exact slot `1..=10`, or `r<a-b>` with bounded
+/// `1..=10` endpoints. Special/named workspaces are unsupported by Pikes
+/// workspace slots and rejected/counted rather than approximated.
+pub fn valid_rule_workspace(text: &str) -> bool {
+    if text.is_empty() {
+        return true;
+    }
+    let parse = |part: &str| -> Option<u32> {
+        if part.is_empty()
+            || part.len() > 2
+            || part.starts_with('0')
+            || !part.bytes().all(|b| b.is_ascii_digit())
+        {
+            return None;
+        }
+        let value: u32 = part.parse().ok()?;
+        (1..=MAX_WORKSPACE_SLOTS).contains(&value).then_some(value)
+    };
+    if let Some(rest) = text.strip_prefix("r[") {
+        let Some(inner) = rest.strip_suffix(']') else {
+            return false;
+        };
+        let Some((from, to)) = inner.split_once('-') else {
+            return false;
+        };
+        return matches!((parse(from), parse(to)), (Some(a), Some(b)) if a <= b);
+    }
+    parse(text).is_some()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1088,15 +1134,54 @@ fn parse_rule_expr_pair(value: &str) -> Result<Option<(String, String)>, String>
 }
 
 fn parse_rule_fields(fields: &[&str]) -> Result<WindowRule, String> {
-    if !matches!(fields.len(), 6 | 16 | 17 | 19 | 20) {
+    if !matches!(fields.len(), 6 | 16 | 17 | 19 | 20 | 26) {
         return Err("malformed shim rule record".to_string());
     }
     let field = |i: usize| unescape(fields[i], MAX_RULE_FIELD_BYTES);
+    let extended = fields.len() == 26;
+    let name = if extended {
+        let name = unescape(fields[20], MAX_RULE_NAME_BYTES)?;
+        if !name.is_empty() && !valid_rule_name(&name) {
+            return Err("invalid rule name".to_string());
+        }
+        name
+    } else {
+        String::new()
+    };
+    let enabled = if extended {
+        match fields[21] {
+            "" | "1" => true,
+            "0" => false,
+            _ => return Err("invalid rule enabled".to_string()),
+        }
+    } else {
+        true
+    };
+    if !enabled && name.is_empty() {
+        return Err("disabled rule requires name".to_string());
+    }
+    let match_workspace = if extended {
+        unescape(fields[22], MAX_RULE_WORKSPACE_BYTES)?
+    } else {
+        String::new()
+    };
+    if !valid_rule_workspace(&match_workspace) {
+        return Err("invalid rule workspace match".to_string());
+    }
+    let match_modal = if extended {
+        parse_rule_bool(fields[23])?
+    } else {
+        None
+    };
     let rule = WindowRule {
+        name,
+        enabled,
         match_class: field(1)?,
         match_title: field(2)?,
         match_initial_title: field(3)?,
         match_tag: field(4)?,
+        match_workspace,
+        match_modal,
         tag: field(5)?,
         props: RuleProps::default(),
     };
@@ -1105,6 +1190,7 @@ fn parse_rule_fields(fields: &[&str]) -> Result<WindowRule, String> {
         &rule.match_title,
         &rule.match_initial_title,
         &rule.match_tag,
+        &rule.match_workspace,
         &rule.tag,
     ] {
         if text.chars().any(char::is_control) {
@@ -1117,7 +1203,48 @@ fn parse_rule_fields(fields: &[&str]) -> Result<WindowRule, String> {
     let text = |i: usize| unescape(fields[i], 64);
     let expr_field = |i: usize| unescape(fields[i], MAX_RULE_EXPR_BYTES * 2 + 1);
     let has_exprs = fields.len() >= 19;
-    let has_pin = fields.len() == 20;
+    let has_pin = extended || fields.len() == 20;
+    let size_expr = if has_exprs {
+        parse_rule_expr_pair(&expr_field(17)?)?
+    } else {
+        None
+    };
+    let move_expr = if has_exprs {
+        parse_rule_expr_pair(&expr_field(18)?)?
+    } else {
+        None
+    };
+    let raw_expr =
+        |i: usize, old: Option<(String, String)>| -> Result<Option<(String, String)>, String> {
+            if !extended {
+                return Ok(old);
+            }
+            let raw = unescape(fields[i], MAX_RULE_EXPR_PAIR_BYTES * 2 + 1)?;
+            if raw.is_empty() {
+                return Ok(old);
+            }
+            if old.is_some() {
+                return Err("invalid rule expression".to_string());
+            }
+            crate::rule_expr::parse_expression_pair(&raw)
+                .map(Some)
+                .map_err(|_| "invalid rule expression".to_string())
+        };
+    let size_expr = raw_expr(24, size_expr)?;
+    let move_expr = raw_expr(25, move_expr)?;
+    let unsupported = {
+        let raw = text(15)?;
+        if raw.is_empty() || raw.len() > 5 || !raw.bytes().all(|b| b.is_ascii_digit()) {
+            return Err("invalid rule unsupported count".to_string());
+        }
+        let n: u32 = raw
+            .parse()
+            .map_err(|_| "invalid rule unsupported count".to_string())?;
+        if n > MAX_RULE_UNSUPPORTED {
+            return Err("rule unsupported count out of range".to_string());
+        }
+        n
+    };
     let props = RuleProps {
         float: parse_rule_bool(&text(6)?)?,
         center: parse_rule_bool(&text(7)?)?,
@@ -1148,34 +1275,14 @@ fn parse_rule_fields(fields: &[&str]) -> Result<WindowRule, String> {
         } else {
             None
         },
-        size_expr: if has_exprs {
-            parse_rule_expr_pair(&expr_field(17)?)?
-        } else {
-            None
-        },
-        move_expr: if has_exprs {
-            parse_rule_expr_pair(&expr_field(18)?)?
-        } else {
-            None
-        },
+        size_expr,
+        move_expr,
         pin: if has_pin {
             parse_rule_bool(&text(19)?)?
         } else {
             None
         },
-        unsupported: {
-            let raw = text(15)?;
-            if raw.is_empty() || raw.len() > 5 || !raw.bytes().all(|b| b.is_ascii_digit()) {
-                return Err("invalid rule unsupported count".to_string());
-            }
-            let n: u32 = raw
-                .parse()
-                .map_err(|_| "invalid rule unsupported count".to_string())?;
-            if n > MAX_RULE_UNSUPPORTED {
-                return Err("rule unsupported count out of range".to_string());
-            }
-            n
-        },
+        unsupported,
     };
     Ok(WindowRule { props, ..rule })
 }
@@ -2091,6 +2198,24 @@ pub fn parse_runtime_on(line: &str) -> Result<(String, u32), String> {
     }
     let id = parse_action_u32(fields[2], 1, MAX_CALLBACKS as u32)?;
     Ok((fields[1].to_string(), id))
+}
+
+/// Parse one bounded runtime named-window-rule line emitted by the Lua shim
+/// using the same closed tab-separated rule encoding as the load report. Only
+/// named rules are accepted at runtime.
+pub fn parse_runtime_rule(line: &str) -> Result<WindowRule, String> {
+    if line.len() > 4096 || line.bytes().any(|b| b < 0x20 && b != b'\t') {
+        return Err("malformed runtime rule".to_string());
+    }
+    let fields: Vec<&str> = line.split('\t').collect();
+    if fields.first() != Some(&"rule") || fields.len() != 26 {
+        return Err("malformed runtime rule".to_string());
+    }
+    let rule = parse_rule_fields(&fields)?;
+    if rule.name.is_empty() {
+        return Err("runtime rule requires name".to_string());
+    }
+    Ok(rule)
 }
 
 /// Parse the accepted runtime dwindle workspace-rule line:

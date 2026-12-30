@@ -56,6 +56,7 @@ end
 
 local MAX_LINES = 3072
 local MAX_FIELD = 512
+local MAX_RULE_FIELD = 1024
 local MAX_BINDS = 1024
 local MAX_CONFIG_KEYS = 1024
 local MAX_WORKSPACE_SLOTS = 10
@@ -129,16 +130,24 @@ local wanted_config = {}
 local bind_count = 0
 local line_overflow = false
 
-local function esc(value)
+local function esc_limit(value, limit)
   local s = tostring(value)
-  if #s > MAX_FIELD then
-    s = s:sub(1, MAX_FIELD)
+  if #s > limit then
+    s = s:sub(1, limit)
   end
   s = s:gsub("\\", "\\\\")
   s = s:gsub("\t", "\\t")
   s = s:gsub("\r", "\\r")
   s = s:gsub("\n", "\\n")
   return s
+end
+
+local function esc(value)
+  return esc_limit(value, MAX_FIELD)
+end
+
+local function esc_rule(value)
+  return esc_limit(value, MAX_RULE_FIELD)
 end
 
 local function bump(key)
@@ -947,14 +956,92 @@ function hl.window_rule(spec)
     bump("window_rule_unsupported")
     bump("window_rule_unsupported_" .. name)
   end
+  local runtime = serve_mode and (in_callback or loaded)
+  local runtime_named = false
+  local name_v = ""
+  if spec.name ~= nil then
+    local valid_name = type(spec.name) == "string" and #spec.name >= 1 and #spec.name <= 64
+      and spec.name:match("^[A-Za-z0-9_.%-]+$") ~= nil
+    if not valid_name then
+      if runtime then
+        bump("runtime_window_rule_rejected")
+        emit_runtime("rule_rejected reason=name")
+      else
+        bump("window_rule_unsupported")
+        bump("window_rule_unsupported_name")
+      end
+      return
+    end
+    name_v = spec.name
+    runtime_named = runtime
+  elseif runtime then
+    bump("runtime_window_rule_ignored")
+    emit_runtime("runtime_ignored kind=window_rule")
+    return
+  end
+  local enabled_v = ""
+  if spec.enabled ~= nil then
+    if type(spec.enabled) ~= "boolean" then
+      if runtime_named then
+        bump("runtime_window_rule_rejected")
+        emit_runtime("rule_rejected reason=enabled")
+      else
+        prop_reason("enabled")
+      end
+      return
+    end
+    enabled_v = spec.enabled and "1" or "0"
+    if not spec.enabled and name_v == "" then
+      if runtime_named then
+        bump("runtime_window_rule_rejected")
+        emit_runtime("rule_rejected reason=enabled")
+      else
+        prop_reason("enabled")
+      end
+      return
+    end
+  end
   local bad_match = false
   for key in pairs(match) do
-    if key ~= "class" and key ~= "title" and key ~= "initial_title" and key ~= "tag" then
+    if key ~= "class" and key ~= "title" and key ~= "initial_title" and key ~= "tag"
+        and key ~= "workspace" and key ~= "modal" then
       prop_reason("match_" .. tostring(key):gsub("[^%w_]", "_"))
       bad_match = true
     end
   end
+  local match_workspace_v, match_modal_v = "", ""
+  if match.workspace ~= nil then
+    local raw = match.workspace
+    if type(raw) == "number" and math.tointeger(raw) then raw = tostring(raw) end
+    if type(raw) == "string" and #raw <= 32 then
+      local from, to = raw:match("^r%[([1-9]%d?)-([1-9]%d?)%]$")
+      if from then
+        from, to = tonumber(from), tonumber(to)
+        if from <= to and to <= MAX_WORKSPACE_SLOTS then
+          match_workspace_v = raw
+        end
+      elseif raw:match("^[1-9]%d?$") and tonumber(raw) <= MAX_WORKSPACE_SLOTS then
+        match_workspace_v = raw
+      end
+    end
+    if match_workspace_v == "" then
+      prop_reason("match_workspace")
+      bad_match = true
+    end
+  end
+  if match.modal ~= nil then
+    if type(match.modal) == "boolean" then
+      match_modal_v = match.modal and "1" or "0"
+    else
+      prop_reason("match_modal")
+      bad_match = true
+    end
+  end
   if bad_match then
+    if runtime_named then
+      bump("runtime_window_rule_rejected")
+      emit_runtime("rule_rejected reason=match")
+    end
     return
   end
   local function text(value)
@@ -1020,12 +1107,13 @@ function hl.window_rule(spec)
   local float_v, center_v, full_v, max_v, nofocus_v, pin_v = "", "", "", "", "", ""
   local size_v, move_v, border_v, tile_v, opacity_v = "", "", "", "", ""
   local size_expr_v, move_expr_v = "", ""
+  local size_raw_v, move_raw_v = "", ""
   local tag_v = text(spec.tag)
   if spec.tag ~= nil and type(spec.tag) ~= "string" then
     reject("tag")
   end
   for key, value in pairs(spec) do
-    if key ~= "match" and key ~= "tag" then
+    if key ~= "match" and key ~= "tag" and key ~= "name" and key ~= "enabled" then
       if key == "float" then
         float_v = bool_value(value, "float")
       elseif key == "center" then
@@ -1061,7 +1149,23 @@ function hl.window_rule(spec)
       elseif key == "size" or key == "move" then
         local is_size = key == "size"
         local lo, hi = is_size and 1 or -16384, is_size and 4096 or 16384
-        if type(value) == "table" and #value == 2 then
+        if type(value) == "string" then
+          local pair_raw = nil
+          if #value >= 1 and #value <= 128 then
+            local parts = {}
+            for token in value:gmatch("%S+") do parts[#parts + 1] = token end
+            if #parts == 2 and expr_value(parts[1]) ~= nil and expr_value(parts[2]) ~= nil then
+              pair_raw = parts[1] .. " " .. parts[2]
+            end
+          end
+          if pair_raw == nil then
+            reject(key .. "_expression")
+          elseif is_size then
+            size_raw_v = pair_raw
+          else
+            move_raw_v = pair_raw
+          end
+        elseif type(value) == "table" and #value == 2 then
           local a, b = int_value(value[1], lo, hi), int_value(value[2], lo, hi)
           if a ~= nil and b ~= nil then
             local field = string.format("%dx%d", a, b)
@@ -1093,13 +1197,13 @@ function hl.window_rule(spec)
       end
     end
   end
-  add_line(table.concat({
+  local line = table.concat({
     "rule",
-    esc(text(match.class)),
-    esc(text(match.title)),
-    esc(text(match.initial_title)),
-    esc(text(match.tag)),
-    esc(tag_v),
+    esc_rule(text(match.class)),
+    esc_rule(text(match.title)),
+    esc_rule(text(match.initial_title)),
+    esc_rule(text(match.tag)),
+    esc_rule(tag_v),
     float_v,
     center_v,
     size_v,
@@ -1111,10 +1215,32 @@ function hl.window_rule(spec)
     tile_v,
     tostring(unsupported),
     opacity_v,
-    esc(size_expr_v),
-    esc(move_expr_v),
-    esc(pin_v),
-  }, "\t"))
+    esc_rule(size_expr_v),
+    esc_rule(move_expr_v),
+    esc_rule(pin_v),
+    esc_rule(name_v),
+    enabled_v,
+    esc_rule(match_workspace_v),
+    match_modal_v,
+    esc_rule(size_raw_v),
+    esc_rule(move_raw_v),
+  }, "\t")
+  if runtime_named then
+    if unsupported > 0 then
+      bump("runtime_window_rule_rejected")
+      emit_runtime("rule_rejected reason=shape")
+      return
+    end
+    if #line > 4096 then
+      bump("runtime_window_rule_rejected")
+      emit_runtime("rule_rejected reason=large")
+      return
+    end
+    bump("runtime_window_rule")
+    emit_runtime(line)
+  else
+    add_line(line)
+  end
 end
 
 function hl.workspace_rule(spec)
