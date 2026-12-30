@@ -1227,6 +1227,43 @@ impl Wm {
         changed
     }
 
+    /// Apply deferred rule placement (floating size/move/center) once the
+    /// window's real dimensions are known. Only resolved policy fields are
+    /// applied; a missing field leaves the existing value untouched. Returns
+    /// whether any tracked placement value changed.
+    pub fn apply_window_rule_placement(
+        &mut self,
+        surface: SurfaceKey,
+        policy: &WindowPolicy,
+    ) -> bool {
+        let Some(meta) = self.windows.get_mut(&surface) else {
+            return false;
+        };
+        let mut changed = false;
+        if let Some(size) = policy.size {
+            if meta.float_size != Some(size) {
+                meta.float_size = Some(size);
+                changed = true;
+            }
+        }
+        if let Some(move_to) = policy.move_to {
+            if meta.float_move != Some(move_to) || meta.float_center {
+                meta.float_move = Some(move_to);
+                meta.float_center = false;
+                changed = true;
+            }
+        } else if policy.center && !meta.float_center {
+            meta.float_center = true;
+            meta.float_move = None;
+            changed = true;
+        }
+        if changed {
+            self.note_layout_intent();
+            self.invalidate_layout_cache();
+        }
+        changed
+    }
+
     fn set_window_opaque_in(&mut self, window: Option<SurfaceKey>, opaque: Option<bool>) -> bool {
         let Some(surface) = self.resolve_target(window) else {
             return false;

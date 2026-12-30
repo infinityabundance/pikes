@@ -13404,3 +13404,120 @@ accelerated paths.
   policy, layout metadata/`switchxkblayout`, scrolling layout, runtime
   `follow_mouse`/`mouse_refocus`/`numlock_by_default` configuration or
   multi-output claim is made.
+
+## 113. Truthful Lua invocation results, eval receive deadline and unknown window-rule dimensions (D213)
+
+- **Per-invocation action accounting.** `pikes-compat-lua` tracks a closed
+  `ActionCounts` (`accepted`, `rejected`, `uncertain`) on the single pending
+  `PendingCall` while a Lua callback or `workspace_mode` invoke runs. Every
+  action emitted in that window is classified once: `accepted` for authority
+  `window_action_command` `Ok(Some)` with a ctl response starting `ok`, or an
+  `Ok(None)` deliberate no-op; `rejected` for bounded non-`ok` authority ctl
+  responses, local validation (locked/no-state/unknown or invalid window,
+  invalid workspace/action, shim `action_rejected reason=...` or malformed
+  runtime action line); `uncertain` for ctl transport errors/timeouts and
+  runtime loss mid-invoke. Ordinary event/timer callbacks keep their existing
+  `done <id> ok|error|missing` protocol and log a bounded
+  `event callback_actions id=... accepted=... rejected=... uncertain=...
+  status=...` summary only when operations were emitted; missing callbacks stay
+  distinct from error/timeout.
+- **Closed truthful eval response tokens.** For `invoked <seq> ok|error|
+  unavailable` the adapter returns exactly one closed token over
+  `lua-eval.sock` (forwarded by the `hyprctl` eval shim only on exact `ok`):
+  - `ok`: Lua completed and every emitted operation was accepted/no-op;
+  - `err rejected`: no accepted operation and at least one rejected;
+  - `err partial`: at least one accepted and at least one rejected or Lua
+    error;
+  - `err lua_error`: pcall error with no accepted operation;
+  - `err uncertain`: no accepted operation and at least one transport/runtime
+    uncertainty;
+  - `err partial_uncertain`: at least one accepted and at least one transport/
+    runtime uncertainty;
+  - `err timeout_uncertain`: the 1000 ms invoke deadline expired and the
+    runtime was killed (any earlier operations may have applied);
+  - `err cancelled`: a pending invoke was cancelled by reload;
+  - existing bounded setup/refusal tokens: `err busy`, `err locked`,
+    `err unsupported_layout`, `err runtime_unavailable`, `err runtime_ended`
+    (pre-invoke write failure), `err unavailable` (absent
+    `o.workspace_mode`), `err malformed` (malformed/oversize/trailing eval
+    request) and `err timeout` (eval receive deadline).
+  The adapter logs bounded `workspace_mode result=<label> ... accepted=
+  <n> rejected=<n> uncertain=<n>` summaries. No atomic rollback of already
+  applied authority operations or of external Lua filesystem effects is
+  promised or faked: partial application can persist and is reported as
+  partial/uncertain; the stock `omarchy-hyprland-workspace-layout-toggle` only
+  writes its saved mode file when `hyprctl eval` exits 0 on exact `ok`.
+- **Bounded eval request-receive deadline.** Accepting an eval client sets one
+  `EVAL_RECEIVE_TIMEOUT = 300 ms` accept-to-complete-measure deadline tracked on
+  `EvalClient`, checked in `service_eval` and included in `next_poll_timeout`
+  (no busy-spin; listener/client still polled). If the deadline expires before
+  a complete valid newline request (including a connected client that sent
+  nothing or only a partial prefix), the adapter logs
+  `event eval_request_rejected reason=receive_timeout`, best-effort responds
+  `err timeout` and closes/clears the client so a subsequent legitimate request
+  is accepted. EOF/disconnect before completion logs
+  `event eval_request_rejected reason=disconnect` and clears cleanly without
+  responding; malformed, oversize, non-printable and trailing-byte requests
+  remain `err malformed`; buffer/one-client bounds are unchanged. With no eval
+  client the adapter adds no wakeup.
+- **Typed unknown window dimensions in rule expressions.**
+  `rule_expr::ExprVars` stores optional real window dimensions
+  (`ExprVars::new` known, `ExprVars::unknown_window` and
+  `with_window(..., None)` unknown). Reading `window_w`/`window_h` while
+  unknown returns the distinguishable `WINDOW_SIZE_UNKNOWN` error instead of
+  substituting zero; monitor-only expressions still evaluate. `policy.rs`
+  resolves size first, then move using the resolved size (literal or evaluated
+  expression, including a deferred resolution) with actual window dimensions
+  as fallback. An unknown-window read leaves that property unset and sets the
+  closed `deferred` marker; other syntax/range/division errors still count
+  `unsupported`. `PolicyResult` keeps legacy 12/14/15-field encodings and adds
+  an optional 16th `deferred` flag only when true (parser accepts 12/14/15/16).
+  Legacy 8/9-field policy requests remain accepted as unknown window
+  dimensions; new authority requests are 10/11 fields with an explicit strict
+  `<window_w> <window_h>` pair (`- -` = unknown) and bounded 1..=16384 dims.
+- **Authoritative window dimensions and bounded deferral.** Actual dimensions
+  are the window's inner logical content dimensions from `Wm::rect_for` on the
+  current output/usable area (the committed/configured client rect excluding
+  the compositor border ring; `size` from a matching rule still takes
+  precedence for move expressions, matching pinned `pip` border 0 and Meet
+  intent). Post-map tag/deferred eval requests carry those dimensions when
+  known; pre-map requests explicitly send `- -` (unknown). When a pre-map
+  reply carries `deferred=true`, the authority maps with the resolved
+  properties and schedules at most one bounded post-map eval request (reusing
+  `pending_evals`, token/generation/lock/window bounds) carrying the real
+  dimensions. When it resolves, the authority applies only resolved floating
+  `size`/`move`/`center` via `Wm::apply_window_rule_placement` and only if the
+  window still exists, is unlocked, same generation/connection and same
+  workspace as the deferred request; otherwise it counts an explicit
+  `adapter_policy_unsupported` increment. No recursive deferral loop exists:
+  a still-deferred or lost deferred eval (queue full, unknown dimensions,
+  timeout, lock, destroy, move-away) is counted as explicit unsupported and
+  never guesses a coordinate/size. Worker SIGKILL preserves the authoritative
+  deferred placement. Differential rounding against a live pinned Hyprland
+  geometry reference remains explicitly unverified; no live reference exists
+  in this lab (`round-half-away-from-zero` remains documented).
+- **Evidence.** Fresh bounded lab (2 CPUs, 256 PIDs, swap 0, `oom_kill=0`):
+  `doctor-1798615394` PASS `memory.max=17179869184`; `fmt-fix-1798615756` /
+  `fmt-1798615760` / `clippy-1798615763` PASS; `test-1798615918` **694 passed
+  / 0 failed / 55 ignored** (peak 417,837,056 B, 57 s);
+  `lua-adapter-court-1798615470` 6/0; `usability-court-1798615485` PASS;
+  `omarchy-court-1798615615` 9/0; `lock-court-1798615702` 4/0;
+  `working-day-court-1798615765` / `-1798615805` PASS **34 PASS / 12 SKIP /
+  6 BLOCKED / 0 FAIL across 52** (`window_rule_deferred`: pre-map unknown,
+  deferred request `213x160`, final geometry `67,10,213x160`, configured
+  `213x160`, no zero-window coordinate, worker SIGKILL preserved;
+  `workspace_mode_ack_truthful`: invalid action `err rejected`, bounded eval
+  failure, stock toggle writes no mode file); `budget-1798615837` PASS
+  (authority **47,621/48,500** SLOC, `session/mod.rs` raw 6,911/6,920, adapter
+  Rust **11,154/11,400**, Lua shim 1,896/1,935 unchanged,
+  deployment **65,241/66,000**, ready RSS 4,900/6,144 KiB, peak
+  1,205,284,864 B); `footprint-1798615906` `budget_verdict=yes` (baseline RSS
+  4,952/6,144 KiB, deps 64/70/125, `prod_diagnose_bytes=1815`,
+  `field_count=76`). No new crate/dependency/package, no image build, no
+  network, no Lua file split. Deliberate measured SLOC ceiling revisions
+  (`~1.8–2.2%` headroom): `SOURCE_TOTAL_SLOC_BUDGET` 47,600 -> 48,500 and
+  `ADAPTER_RUST_SLOC_BUDGET` 11,050 -> 11,400; deployment/binary/RSS/dependency
+  ceilings unchanged and passing. `claim=pikes_only` software-headless 320x240
+  only; residual: differential rounding/live Hyprland reference, runtime named
+  rules and non-supported rule fields, scrolling layout, and physical/
+  multi-output scope remain open.

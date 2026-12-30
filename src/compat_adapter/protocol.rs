@@ -1221,6 +1221,10 @@ pub struct PolicyResult {
     pub opacity: Option<(u16, u16)>,
     pub pinned: bool,
     pub unsupported: u32,
+    /// Evaluation needed real window dimensions that were not yet known; the
+    /// authority may perform one bounded deferred post-map re-evaluation with
+    /// actual dimensions instead of guessing a coordinate or size.
+    pub deferred: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1232,6 +1236,9 @@ pub struct PolicyRequest {
     pub title: String,
     pub tags: Vec<String>,
     pub monitor: Option<(u32, u32)>,
+    /// Actual logical window dimensions when known; `None` is explicit unknown
+    /// (legacy requests without the field are also unknown, never invented).
+    pub window: Option<(u32, u32)>,
 }
 
 pub fn valid_rule_tag(tag: &str) -> bool {
@@ -1330,15 +1337,26 @@ fn parse_policy_monitor_dim(raw: &str) -> Result<u32, String> {
         || !raw.bytes().all(|b| b.is_ascii_digit())
         || (raw.len() > 1 && raw.starts_with('0'))
     {
-        return Err("invalid policy monitor dimension".to_string());
+        return Err("invalid policy dimension".to_string());
     }
     let value: u32 = raw
         .parse()
-        .map_err(|_| "invalid policy monitor dimension".to_string())?;
+        .map_err(|_| "invalid policy dimension".to_string())?;
     if value == 0 || value > MAX_POLICY_MONITOR_DIM {
-        return Err("policy monitor dimension out of range".to_string());
+        return Err("policy dimension out of range".to_string());
     }
     Ok(value)
+}
+
+fn parse_policy_window_dims(w: &str, h: &str) -> Result<Option<(u32, u32)>, String> {
+    match (w, h) {
+        ("-", "-") => Ok(None),
+        ("-", _) | (_, "-") => Err("invalid policy window dimensions".to_string()),
+        _ => Ok(Some((
+            parse_policy_monitor_dim(w)?,
+            parse_policy_monitor_dim(h)?,
+        ))),
+    }
 }
 
 fn validate_policy_monitor(monitor_w: u32, monitor_h: u32) -> Result<(), String> {
@@ -1354,14 +1372,20 @@ fn validate_policy_monitor(monitor_w: u32, monitor_h: u32) -> Result<(), String>
 
 /// Encode one bounded authority -> adapter pre-map policy query:
 /// `policy? <token> <generation> <workspace> <class-hex> <title-hex> <monitor_w> <monitor_h>`.
-pub fn encode_policy_request(
+/// Shared encoder. `window` is `None` for legacy requests without the
+/// dimensions field (interpreted as unknown) and `Some(option)` to emit the
+/// explicit strict `- -`/`w h` window dimension pair.
+#[allow(clippy::too_many_arguments)]
+fn encode_policy_request_inner(
     token: u64,
     generation: u64,
     workspace: u32,
     class: &str,
     title: &str,
+    tags: Option<&[String]>,
     monitor_w: u32,
     monitor_h: u32,
+    window: Option<Option<(u32, u32)>>,
 ) -> Result<String, String> {
     if token == 0 || generation == 0 {
         return Err("invalid policy token".to_string());
@@ -1372,9 +1396,71 @@ pub fn encode_policy_request(
     validate_policy_monitor(monitor_w, monitor_h)?;
     let class_hex = encode_hex_field(class, MAX_POLICY_CLASS_BYTES)?;
     let title_hex = encode_hex_field(title, MAX_POLICY_TITLE_BYTES)?;
-    Ok(format!(
-        "policy? {token} {generation} {workspace} {class_hex} {title_hex} {monitor_w} {monitor_h}"
-    ))
+    let mut fields = format!("policy? {token} {generation} {workspace} {class_hex} {title_hex}");
+    if let Some(tags) = tags {
+        let mut total = 0usize;
+        for tag in tags {
+            if !valid_rule_tag(tag) {
+                return Err("invalid policy tag".to_string());
+            }
+            total = total.saturating_add(tag.len());
+        }
+        if tags.len() > MAX_RULE_TAGS || total > MAX_RULE_TAG_TOTAL_BYTES {
+            return Err("policy tags too large".to_string());
+        }
+        let tags_hex = encode_hex_field(&tags.join(","), MAX_RULE_TAG_TOTAL_BYTES)?;
+        let _ = write!(fields, " {tags_hex}");
+    }
+    let _ = write!(fields, " {monitor_w} {monitor_h}");
+    if let Some(window) = window {
+        match window {
+            Some((w, h)) => {
+                validate_policy_monitor(w, h)?;
+                let _ = write!(fields, " {w} {h}");
+            }
+            None => fields.push_str(" - -"),
+        }
+    }
+    Ok(fields)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn encode_policy_request(
+    token: u64,
+    generation: u64,
+    workspace: u32,
+    class: &str,
+    title: &str,
+    monitor_w: u32,
+    monitor_h: u32,
+) -> Result<String, String> {
+    encode_policy_request_inner(
+        token, generation, workspace, class, title, None, monitor_w, monitor_h, None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn encode_policy_request_with_window(
+    token: u64,
+    generation: u64,
+    workspace: u32,
+    class: &str,
+    title: &str,
+    monitor_w: u32,
+    monitor_h: u32,
+    window: Option<(u32, u32)>,
+) -> Result<String, String> {
+    encode_policy_request_inner(
+        token,
+        generation,
+        workspace,
+        class,
+        title,
+        None,
+        monitor_w,
+        monitor_h,
+        Some(window),
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1388,34 +1474,47 @@ pub fn encode_policy_request_with_tags(
     monitor_w: u32,
     monitor_h: u32,
 ) -> Result<String, String> {
-    if token == 0 || generation == 0 {
-        return Err("invalid policy token".to_string());
-    }
-    if workspace == 0 || workspace > MAX_POLICY_WORKSPACE {
-        return Err("invalid policy workspace".to_string());
-    }
-    validate_policy_monitor(monitor_w, monitor_h)?;
-    let class_hex = encode_hex_field(class, MAX_POLICY_CLASS_BYTES)?;
-    let title_hex = encode_hex_field(title, MAX_POLICY_TITLE_BYTES)?;
-    let mut total = 0usize;
-    for tag in tags {
-        if !valid_rule_tag(tag) {
-            return Err("invalid policy tag".to_string());
-        }
-        total = total.saturating_add(tag.len());
-    }
-    if tags.len() > MAX_RULE_TAGS || total > MAX_RULE_TAG_TOTAL_BYTES {
-        return Err("policy tags too large".to_string());
-    }
-    let tags_hex = encode_hex_field(&tags.join(","), MAX_RULE_TAG_TOTAL_BYTES)?;
-    Ok(format!(
-        "policy? {token} {generation} {workspace} {class_hex} {title_hex} {tags_hex} {monitor_w} {monitor_h}"
-    ))
+    encode_policy_request_inner(
+        token,
+        generation,
+        workspace,
+        class,
+        title,
+        Some(tags),
+        monitor_w,
+        monitor_h,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn encode_policy_request_with_tags_window(
+    token: u64,
+    generation: u64,
+    workspace: u32,
+    class: &str,
+    title: &str,
+    tags: &[String],
+    monitor_w: u32,
+    monitor_h: u32,
+    window: Option<(u32, u32)>,
+) -> Result<String, String> {
+    encode_policy_request_inner(
+        token,
+        generation,
+        workspace,
+        class,
+        title,
+        Some(tags),
+        monitor_w,
+        monitor_h,
+        Some(window),
+    )
 }
 
 pub fn parse_policy_request(line: &str) -> Result<PolicyRequest, String> {
     let fields: Vec<&str> = line.split_whitespace().collect();
-    if !(6..=9).contains(&fields.len()) || fields[0] != "policy?" {
+    if !(6..=11).contains(&fields.len()) || fields[0] != "policy?" {
         return Err("malformed policy request".to_string());
     }
     let token = parse_positive_u64(fields[1], "token")?;
@@ -1430,7 +1529,7 @@ pub fn parse_policy_request(line: &str) -> Result<PolicyRequest, String> {
     if workspace == 0 || workspace > MAX_POLICY_WORKSPACE {
         return Err("policy workspace out of range".to_string());
     }
-    let tags = if fields.len() == 7 || fields.len() == 9 {
+    let tags = if matches!(fields.len(), 7 | 9 | 11) {
         parse_policy_tags(&decode_hex_field(
             fields[6],
             MAX_RULE_TAG_TOTAL_BYTES,
@@ -1441,7 +1540,7 @@ pub fn parse_policy_request(line: &str) -> Result<PolicyRequest, String> {
     };
     let monitor = match fields.len() {
         6 | 7 => None,
-        8 => Some((
+        8 | 10 => Some((
             parse_policy_monitor_dim(fields[6])?,
             parse_policy_monitor_dim(fields[7])?,
         )),
@@ -1449,6 +1548,11 @@ pub fn parse_policy_request(line: &str) -> Result<PolicyRequest, String> {
             parse_policy_monitor_dim(fields[7])?,
             parse_policy_monitor_dim(fields[8])?,
         )),
+    };
+    let window = match fields.len() {
+        10 => parse_policy_window_dims(fields[8], fields[9])?,
+        11 => parse_policy_window_dims(fields[9], fields[10])?,
+        _ => None,
     };
     Ok(PolicyRequest {
         token,
@@ -1458,6 +1562,7 @@ pub fn parse_policy_request(line: &str) -> Result<PolicyRequest, String> {
         title: decode_hex_field(fields[5], MAX_POLICY_TITLE_BYTES, true)?,
         tags,
         monitor,
+        window,
     })
 }
 
@@ -1527,7 +1632,7 @@ pub fn encode_policy_result(
         Some((active, inactive)) => (active.to_string(), inactive.to_string()),
         None => ("-".to_string(), "-".to_string()),
     };
-    Ok(format!(
+    let base = format!(
         "policy {token} {generation} {tags} {} {} {size} {move_to} {} {border} {} {} {opacity_active} {opacity_inactive} {}",
         u8::from(result.floating),
         u8::from(result.center),
@@ -1535,12 +1640,17 @@ pub fn encode_policy_result(
         u8::from(result.no_initial_focus),
         result.unsupported,
         u8::from(result.pinned),
-    ))
+    );
+    if result.deferred {
+        Ok(format!("{base} 1"))
+    } else {
+        Ok(base)
+    }
 }
 
 pub fn parse_policy_result(line: &str) -> Result<(u64, u64, PolicyResult), String> {
     let fields: Vec<&str> = line.split_whitespace().collect();
-    if !matches!(fields.len(), 12 | 14 | 15) || fields[0] != "policy" {
+    if !matches!(fields.len(), 12 | 14 | 15 | 16) || fields[0] != "policy" {
         return Err("malformed policy result".to_string());
     }
     let token = parse_positive_u64(fields[1], "token")?;
@@ -1623,8 +1733,13 @@ pub fn parse_policy_result(line: &str) -> Result<(u64, u64, PolicyResult), Strin
     } else {
         None
     };
-    let pinned = if fields.len() == 15 {
+    let pinned = if fields.len() >= 15 {
         bool01(fields[14], "pinned")?
+    } else {
+        false
+    };
+    let deferred = if fields.len() == 16 {
+        bool01(fields[15], "deferred")?
     } else {
         false
     };
@@ -1640,6 +1755,7 @@ pub fn parse_policy_result(line: &str) -> Result<(u64, u64, PolicyResult), Strin
         opacity,
         pinned,
         unsupported,
+        deferred,
     };
     validate_policy_result(&result)?;
     Ok((token, generation, result))

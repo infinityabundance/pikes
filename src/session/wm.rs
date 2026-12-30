@@ -652,24 +652,55 @@ impl SessionState {
     }
 
     fn request_window_policy_eval(&mut self, key: SurfaceKey) {
+        self.request_window_policy_eval_with(key, false);
+    }
+
+    /// Actual logical window dimensions from the authoritative layout rect
+    /// (inner content dimensions, excluding the compositor border ring; the
+    /// committed/configured client size). Returns None when the window or its
+    /// rect is not known yet, never an invented value.
+    fn window_policy_dims(&self, key: SurfaceKey) -> Option<(u32, u32)> {
+        if !self.wm.contains(key) {
+            return None;
+        }
+        let output = self.wm_output_rect();
+        let area = self.usable_area_for(&self.layer_stack);
+        let rect = self.wm.rect_for(key, output, area)?;
+        (rect.width > 0 && rect.height > 0).then_some((rect.width, rect.height))
+    }
+
+    fn request_window_policy_eval_with(&mut self, key: SurfaceKey, placement: bool) {
         if !self.config.wm_enabled
             || self.lock_phase != SessionLockPhase::Unlocked
             || self.core.lock_active()
             || !self.adapter.rules_active()
             || !self.wm.contains(key)
         {
+            if placement {
+                self.adapter.note_policy_unsupported(1);
+            }
             return;
         }
         if self.pending_evals.len() >= MAX_PENDING_EVALS {
             self.adapter
                 .note_policy_fallback(adapter_ipc::PolicyFallback::Full);
+            if placement {
+                self.adapter.note_policy_unsupported(1);
+            }
             return;
         }
-        self.pending_evals.retain(|pending| pending.key != key);
+        let window = self.window_policy_dims(key);
+        if placement && window.is_none() {
+            // The deferred rule needed real dimensions and they never arrived:
+            // stay explicit instead of silently dropping or guessing.
+            self.adapter.note_policy_unsupported(1);
+            return;
+        }
         let token = self.next_policy_token.max(1);
         self.next_policy_token = token.saturating_add(1).max(1);
         let generation = self.adapter.bindings_generation();
-        let workspace = (self.wm.workspace_of(key).unwrap_or(0) + 1) as u32;
+        let workspace_index = self.wm.workspace_of(key);
+        let workspace = (workspace_index.unwrap_or(0) + 1) as u32;
         let (class, title) = {
             let (class, title) = self.window_labels(key);
             (class.to_string(), title.to_string())
@@ -683,18 +714,24 @@ impl SessionState {
             .collect();
         let (monitor_w, monitor_h) = (self.output_width(), self.output_height());
         if self.adapter.queue_policy_eval_request(
-            token, generation, workspace, &class, &title, &tags, monitor_w, monitor_h,
+            token, generation, workspace, &class, &title, &tags, monitor_w, monitor_h, window,
         ) {
+            self.pending_evals.retain(|pending| pending.key != key);
             self.pending_evals.push(PendingEval {
                 key,
                 token,
                 generation,
                 deadline: Instant::now() + Duration::from_millis(adapter_ipc::POLICY_DEADLINE_MS),
+                workspace: workspace_index,
+                placement,
             });
             self.adapter.note_policy_eval_request();
         } else {
             self.adapter
                 .note_policy_fallback(adapter_ipc::PolicyFallback::QueueFull);
+            if placement {
+                self.adapter.note_policy_unsupported(1);
+            }
         }
     }
 
@@ -1133,10 +1170,21 @@ impl SessionState {
                 return;
             }
             let pending = self.pending_maps.remove(index);
+            let key = pending.key;
+            let deferred = reply.deferred;
             self.adapter.note_policy_ok();
             self.adapter.note_policy_unsupported(reply.unsupported);
             self.bump_state_generation();
             self.wm_finish_pending_map(pending, Some(&reply.policy));
+            if deferred {
+                if self.wm.contains(key) {
+                    // One bounded deferred post-map re-evaluation with the real
+                    // window dimensions; never a guessed placement.
+                    self.request_window_policy_eval_with(key, true);
+                } else {
+                    self.adapter.note_policy_unsupported(1);
+                }
+            }
             return;
         }
         let Some(index) = self
@@ -1156,6 +1204,9 @@ impl SessionState {
             || !self.adapter.connection_active()
             || !self.wm.contains(pending.key)
         {
+            if pending.placement {
+                self.adapter.note_policy_unsupported(1);
+            }
             self.adapter.note_policy_stale();
             self.adapter
                 .note_policy_fallback(adapter_ipc::PolicyFallback::Stale);
@@ -1163,6 +1214,14 @@ impl SessionState {
         }
         self.adapter.note_policy_eval_ok();
         self.adapter.note_policy_unsupported(reply.unsupported);
+        let placement_ok = pending.placement
+            && !reply.deferred
+            && pending.workspace == self.wm.workspace_of(pending.key);
+        if pending.placement && !placement_ok {
+            // The deferred rule could not resolve or the window moved away:
+            // keep the outcome explicit rather than applying elsewhere.
+            self.adapter.note_policy_unsupported(1);
+        }
         let had_pending = self.pending_target.is_some();
         let mut candidate = self
             .pending_target
@@ -1170,9 +1229,23 @@ impl SessionState {
             .map(|pending_target| pending_target.wm.clone())
             .unwrap_or_else(|| self.wm.clone());
         candidate.copy_consumed_from(&self.wm);
-        if candidate.apply_window_rule_eval(pending.key, &reply.policy.tags, reply.policy.opacity) {
+        let mut changed =
+            candidate.apply_window_rule_eval(pending.key, &reply.policy.tags, reply.policy.opacity);
+        if placement_ok {
+            changed |= candidate.apply_window_rule_placement(pending.key, &reply.policy);
+        }
+        if changed {
             if let Err(err) = self.wm_try_apply(candidate, had_pending) {
                 self.set_last_error(format!("wm rule eval deferred: {err:?}"));
+            }
+        }
+    }
+
+    fn drop_pending_evals(&mut self, fallback: adapter_ipc::PolicyFallback) {
+        for pending in std::mem::take(&mut self.pending_evals) {
+            self.adapter.note_policy_fallback(fallback);
+            if pending.placement {
+                self.adapter.note_policy_unsupported(1);
             }
         }
     }
@@ -1197,15 +1270,16 @@ impl SessionState {
             .iter()
             .position(|pending| pending.token == token)
         {
-            self.pending_evals.remove(index);
+            let pending = self.pending_evals.remove(index);
             self.adapter.note_policy_fallback(fallback);
+            if pending.placement {
+                self.adapter.note_policy_unsupported(1);
+            }
         }
     }
 
     pub(super) fn fallback_all_pending_maps(&mut self, fallback: adapter_ipc::PolicyFallback) {
-        for _ in std::mem::take(&mut self.pending_evals) {
-            self.adapter.note_policy_fallback(fallback);
-        }
+        self.drop_pending_evals(fallback);
         if self.pending_maps.is_empty() {
             return;
         }
@@ -1232,17 +1306,17 @@ impl SessionState {
             .iter()
             .position(|pending| now >= pending.deadline)
         {
-            self.pending_evals.remove(index);
+            let pending = self.pending_evals.remove(index);
             self.adapter
                 .note_policy_fallback(adapter_ipc::PolicyFallback::Timeout);
+            if pending.placement {
+                self.adapter.note_policy_unsupported(1);
+            }
         }
     }
 
     pub(super) fn cancel_pending_maps_for_lock(&mut self) {
-        for _ in std::mem::take(&mut self.pending_evals) {
-            self.adapter
-                .note_policy_fallback(adapter_ipc::PolicyFallback::Locked);
-        }
+        self.drop_pending_evals(adapter_ipc::PolicyFallback::Locked);
         if self.pending_maps.is_empty() {
             return;
         }
@@ -1263,9 +1337,12 @@ impl SessionState {
             .iter()
             .position(|pending| pending.key == key)
         {
-            self.pending_evals.remove(index);
+            let pending = self.pending_evals.remove(index);
             self.adapter
                 .note_policy_fallback(adapter_ipc::PolicyFallback::Client);
+            if pending.placement {
+                self.adapter.note_policy_unsupported(1);
+            }
         }
         let Some(index) = self
             .pending_maps

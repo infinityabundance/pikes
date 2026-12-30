@@ -16628,3 +16628,108 @@ integration or model is implemented.
   generation; Num Lock is hardcoded instead of keymap-derived, breaks normal
   typing or blocks explicit modifier overrides; or evidence is claimed without
   fresh bounded-lab artifacts.
+
+## D213 — truthful Lua action acknowledgements, eval receive deadlines and rule dimension semantics
+
+- **Change.** Fixed three reviewer-flagged P0/P1 truthfulness defects without
+  routing any Lua into the authority. (1) The external Lua adapter now keeps
+  closed per-invocation `ActionCounts` (`accepted`/`rejected`/`uncertain`) on
+  its single pending call/callback: authority `ok`/deliberate no-op actions
+  are accepted, bounded non-`ok` authority responses plus local
+  validation/shim `action_rejected`/malformed runtime action lines are
+  rejected, and ctl transport errors/timeouts or runtime death mid-invoke are
+  uncertain. `invoked <seq> ok|error|unavailable` maps to a closed truthful
+  eval token (`ok`, `err rejected`, `err partial`, `err lua_error`,
+  `err uncertain`, `err partial_uncertain`, `err timeout_uncertain`,
+  `err cancelled`, plus existing setup/refusal tokens `err busy`, `err locked`,
+  `err unsupported_layout`, `err runtime_unavailable`, `err runtime_ended`,
+  `err unavailable`, `err malformed`, `err timeout`) with bounded
+  `workspace_mode result=... accepted/rejected/uncertain` logs; ordinary
+  callbacks keep their existing protocol and log a bounded summary only when
+  operations occurred; missing callbacks remain distinct. No atomic rollback
+  is promised: partial application and external Lua filesystem effects may
+  persist and are reported truthfully. `hyprctl eval` still succeeds only on
+  exact `ok`, so the stock workspace layout toggle does not save a mode file
+  on rejection/partial/uncertainty/timeout/cancellation. (2) One eval client
+  now has a 300 ms accept-to-complete-request receive deadline tracked on
+  `EvalClient`, checked in `service_eval` and included in `next_poll_timeout`;
+  expiry logs `eval_request_rejected reason=receive_timeout`, best-effort
+  replies `err timeout` and clears the client; EOF/disconnect clears cleanly
+  (`reason=disconnect`), while malformed/oversize/trailing remain
+  `err malformed`; idle adapter adds no wakeup. (3) `rule_expr::ExprVars`
+  now has typed optional window dimensions; reading `window_w`/`window_h`
+  while unknown returns `WINDOW_SIZE_UNKNOWN` instead of zero. `policy.rs`
+  resolves size before move (using resolved size or actual dims), sets a
+  closed optional 16th `deferred` result field when dimensions are unknown,
+  and keeps legacy request/result encodings accepted. Authority policy eval
+  requests are 10/11-field with strict `- -` unknown or real dimensions;
+  post-map/tag/deferred eval requests carry real inner logical dimensions from
+  `Wm::rect_for`; pre-map replies with `deferred=true` schedule at most one
+  bounded post-map re-evaluation with real dimensions; resolution applies
+  only resolved floating size/move/center via
+  `Wm::apply_window_rule_placement` when the window remains present, unlocked,
+  same generation/connection and same workspace, otherwise increments explicit
+  `adapter_policy_unsupported`. No recursive deferral; differential rounding
+  against live Hyprland remains explicitly unverified.
+- **Scope.** Production: `src/compat_adapter/hl_shim.lua` unchanged;
+  `src/bin/pikes-compat-lua.rs`, `src/compat_adapter/rule_expr.rs`,
+  `src/compat_adapter/policy.rs`, `src/compat_adapter/protocol.rs`,
+  `src/core/wm.rs`, `src/session/adapter_ipc.rs`, `src/session/wm.rs`,
+  `src/session/mod.rs` (two `PendingEval` bookkeeping fields only). Tests:
+  `tests/compat_lua_adapter.rs` (new truthful ack/rejection/partial/lua_error/
+  timeout/reload-cancel/eval-deadline/idle plus authority deferred lock/
+  worker/move-away and protocol/unit coverage), `tests/working_day_court.rs`
+  (new real foot `window_rule_deferred` and `workspace_mode_ack_truthful`
+  scenarios, expected PASS 34 across 52), `tests/hypr_ipc_adapter.rs` (new
+  truthful error tokens fail closed). No new crate/dependency/package, image
+  build, network, PyPI/Python use, diagnose schema change (`field_count=76`),
+  or Lua file split.
+- **Model and why.** A successful `pcall` proves only Lua completion, not
+  authority acceptance, so the adapter classifies actual results instead of
+  reporting false success. The pending-invoke deadline already existed; the
+  receive deadline is the missing bounded lifecycle guard for the socket
+  itself, handled in the same poll loop rather than a new thread/timer. Window
+  dimensions are facts owned by the authority layout; unknown must be a
+  distinguishable state, not a zero, and deferral reuses the existing bounded
+  post-map `pending_evals` pipeline with one deferred apply and explicit
+  unsupported accounting on loss, preserving worker/lock/destroy/move safety.
+- **Evidence.** Fresh bounded lab sequential (`memory.max=17179869184`, swap 0,
+  2 CPUs, 256 PIDs, all `oom_kill=0`): `doctor-1798615394` PASS;
+  `fmt-fix-1798615756` / `fmt-1798615760` / `clippy-1798615763` PASS;
+  `test-1798615918` **694/0/55** (peak 417,837,056 B, 57 s);
+  `lua-adapter-court-1798615470` 6/0; `usability-court-1798615485` PASS
+  (peak 388,030,464 B); `omarchy-court-1798615615` 9/0 (peak 169,672,704 B);
+  `lock-court-1798615702` 4/0; `working-day-court-1798615765` /
+  `-1798615805` **34/12/6/0 across 52** (new `window_rule_deferred` geometry
+  `67,10,213x160`, deferred request `213x160`, worker kill preserved;
+  `workspace_mode_ack_truthful` `err rejected` bounded and stock toggle no
+  mode file); `budget-1798615837` PASS (`budget_verdict=PASS`, peak
+  1,205,284,864 B, 69 s); `footprint-1798615906` `budget_verdict=yes`
+  (baseline RSS 4,952/6,144 KiB, peak 89,325,568 B).
+- **Budget disposition.** Consolidation first: shared policy-request encoder,
+  shared pending-eval drop helper and no Lua shim change kept the shim at
+  1,896/1,935. Genuinely required trusted deferred placement plus adapter
+  accounting/protocol growth measured: authority **47,621/48,500** SLOC in 49
+  files (`session/mod.rs` raw 6,911/6,920; `core/wm.rs` 3,044;
+  `session/adapter_ipc.rs` 2,279), adapter Rust **11,154/11,400**
+  (`pikes-compat-lua.rs` 2,924, `protocol.rs` 2,629, `rule_expr.rs` 323,
+  `policy.rs` 307, others unchanged), renderer 2,032/2,075, nested
+  1,268/1,300, client 3,166/3,300, deployment **65,241/66,000** SLOC. Deliberate
+  measured SLOC revisions (~1.8–2.2% headroom): `SOURCE_TOTAL_SLOC_BUDGET`
+  47,600 -> 48,500 and `ADAPTER_RUST_SLOC_BUDGET` 11,050 -> 11,400. Authority
+  unstripped 37,712,792/38,100,000 B and stripped 4,446,904/4,470,000 B;
+  deployment stripped 6,170,536/6,210,000 B; Lua adapter unstripped
+  5,961,464/6,080,000 B and stripped 1,074,608/1,100,000 B; Hyprland adapter
+  unstripped 2,627,184/2,650,000 B and stripped 649,024/660,000 B; ready RSS
+  4,900/6,144 KiB and baseline 4,952/6,144 KiB; idle CPU 0 ns/0 ctx; deps
+  64/70/125; `prod_diagnose_bytes=1815`; `field_count=76`. All binary/RSS/
+  dependency/renderer/Lua-shim ceilings were unchanged and passing. No code
+  moved/excluded, no Lua split/minification, no new crate/dependency/package.
+- **Reverse if:** any rejected/partial/uncertain/timeout/cancelled Lua
+  operation reports `ok` or the stock toggle saves a mode file after a failed
+  eval; any pending invoke waits forever or returns a success token on runtime
+  loss; a stalled/partial/disconnected eval client wedges or burns CPU, or a
+  legitimate request after it fails; an unknown `window_w`/`window_h` silently
+  becomes zero or a wrong coordinate/size; deferred resolution applies after
+  lock/destroy/move-away/generation change or loops; legacy wire requests or
+  results stop being accepted; or budgets are gamed by moving/excluding code.

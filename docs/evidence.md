@@ -15948,3 +15948,95 @@ no host devices, no Python). Artifacts are fresh under `lab/artifacts/`.
   scrolling/non-dwindle layout, runtime configuration of `follow_mouse`/
   `mouse_refocus`/`numlock_by_default`, multi-output, or broker-disconnect
   re-application of the Num Lock default after an explicit modifier override.
+
+## D213 — truthful Lua acknowledgements, eval receive deadlines and unknown rule dimensions evidence
+
+- **Change.** Three reviewer P0/P1 corrections delivered together: (1)
+  per-invocation action accounting in the external Lua adapter with a closed
+  truthful eval token set; (2) a 300 ms bounded accept-to-complete eval-socket
+  receive deadline (no busy-spin, clean timeout/disconnect recovery); (3)
+  typed unknown window dimensions in bounded rule expressions, actual inner
+  logical dimensions in post-map/tag policy requests, and a single bounded
+  deferred post-map rule-evaluation/placement path with explicit unsupported
+  accounting. The Lua shim is unchanged (1,896 lines), no Lua is linked into
+  or executed by the authority, no new crate/dependency/package/image/network
+  and no diagnose schema change (`field_count=76`). No atomic rollback is
+  claimed: partial application/external Lua filesystem effects can persist
+  and are reported truthfully.
+- **Tests added/updated.** Default-suite `tests/compat_lua_adapter.rs`: unit
+  coverage for unknown vs known expression variables (`window_w`/`window_h`
+  reads fail with `WINDOW_SIZE_UNKNOWN`; monitor-only still evaluates; known
+  300-wide/320 monitor center gives x=10); policy size-before-move/deferred/
+  known/size-600 chain semantics; 10/11-field request and 16-field deferred
+  result roundtrips plus legacy 8/9 and 12/14/15 acceptance and malformed
+  bounds; authority deferred flow with explicit `- -` pre-map request, real
+  `213x160` post-map dimensions, resolved placement `10,20`, worker SIGKILL
+  preservation, lock cancellation explicit unsupported, stale reply ignored,
+  and move-away skip; real-adapter custom-config tests proving `err rejected`,
+  `err partial` (valid workspace focus applied + invalid action rejected),
+  `err lua_error` (redacted), locked `err locked`, `err timeout_uncertain`,
+  reload `err cancelled`, stalled/partial/disconnect eval receive cleanup,
+  malformed/oversize/trailing errors, legitimate follow-up requests and
+  poll-idle CPU. `tests/hypr_ipc_adapter.rs` adds all new truthful/error
+  tokens to the exact-`ok` fail-closed matrix. `tests/working_day_court.rs`
+  adds real foot `window_rule_deferred` (pre-map `deferred=1 window=-`, post-map
+  `deferred=0 window=213x160`, final geometry `67,10,213x160`, configured
+  `213x160`, zero-window coordinate absent, worker SIGKILL preserved) and
+  `workspace_mode_ack_truthful` (invalid action `err rejected`, bounded
+  `hyprctl eval` failure, stock toggle writes no mode file), expecting 34
+  PASS across 52 scenarios.
+- **Real and court evidence.** `tests/compat_lua_adapter.rs` 59/0 in the full
+  default suite; `lua-adapter-court-1798615470` 6/0 (pinned workspace mode
+  still returns ok; callbacks/timers/universal paste unaffected);
+  `working-day-court-1798615765` / `-1798615805` **34 PASS / 12 SKIP / 6
+  BLOCKED / 0 FAIL across 52** (`window_rule_deferred ... geometry=67,10,213x160
+  configured=213x160 wrong_zero_coord_absent=true
+  worker_kill_preserved=true worker_pid_changed=true`; `workspace_mode_ack_truthful
+  ... invalid_action=err_rejected eval_rejected_bounded=true
+  stock_toggle_no_file=true`; D209 `window_rule_expressions` and D210
+  `workspace_modes_runtime` retained PASS); `usability-court-1798615485` PASS;
+  `omarchy-court-1798615615` 9/0 (a preceding omarchy run
+  `omarchy-court-1798615496` hit a shell-output baseline-return timeout and was
+  rerun cleanly); `lock-court-1798615702` 4/0.
+- **Fresh sequential bounded-lab validation (all `oom_kill=0`, swap 0, 2 CPUs,
+  256 PIDs).** `doctor-1798615394` PASS `memory.max=17179869184`;
+  `fmt-fix-1798615756` / `fmt-1798615760` / `clippy-1798615763` PASS;
+  `test-1798615918` **694 passed / 0 failed / 55 ignored** (peak
+  417,837,056 B, 57 s); `lua-adapter-court-1798615470` peak 50,741,248 B;
+  `usability-court-1798615485` peak 388,030,464 B; `omarchy-court-1798615615`
+  peak 169,672,704 B, 83 s; `lock-court-1798615702` peak 260,538,368 B;
+  working-day peaks 411,267,072 / 348,262,400 B; `budget-1798615837`
+  `budget_verdict=PASS` (peak 1,205,284,864 B, 69 s);
+  `footprint-1798615906` `budget_verdict=yes` (peak 89,325,568 B, baseline RSS
+  4,952/6,144 KiB).
+- **Measured budget values and disposition.** Authority **47,621/48,500 SLOC**
+  in 49 files (`session/mod.rs` raw 6,911/6,920; `core/wm.rs` 3,044;
+  `session/adapter_ipc.rs` 2,279; `session/wm.rs` 1,372); adapter Rust
+  **11,154/11,400** (`pikes-compat-lua.rs` 2,924, `protocol.rs` 2,629,
+  `hypr_ipc.rs` 1,459, `pikes-compat-hypr.rs` 1,440, `state.rs` 1,020,
+  `hyprctl.rs` 580, `rule_match.rs` 356, `rule_expr.rs` 323, `policy.rs` 307,
+  `ctl.rs` 116); Lua shim **1,896/1,935** unchanged single file; renderer
+  2,032/2,075; nested 1,268/1,300; client presentation 3,166/3,300;
+  deployment **65,241/66,000** SLOC
+  (47,621+2,032+1,268+11,154+3,166). Authority unstripped
+  37,712,792/38,100,000 B and stripped 4,446,904/4,470,000 B; deployment
+  stripped 6,170,536/6,210,000 B; Lua adapter unstripped 5,961,464/6,080,000 B
+  and stripped 1,074,608/1,100,000 B; Hyprland adapter unstripped
+  2,627,184/2,650,000 B and stripped 649,024/660,000 B; ready RSS 4,900/6,144
+  KiB (budget); idle CPU 0 ns/0 ctx; deps 64 normal / 70 all / 125 lock;
+  `prod_diagnose_bytes=1815`; `field_count=76`. Deliberate measured SLOC
+  ceiling revisions after consolidation (~1.8–2.2% headroom):
+  `SOURCE_TOTAL_SLOC_BUDGET` 47,600 -> 48,500 and
+  `ADAPTER_RUST_SLOC_BUDGET` 11,050 -> 11,400; all other ceilings unchanged
+  and passing; no code moved/excluded, no Lua split/minification, no new
+  crate/dependency/package.
+- **Remaining unverified / non-claims.** `claim=pikes_only` software-headless
+  320x240 only; no live differential Hyprland geometry/rounding reference
+  (deterministic round-half-away-from-zero remains documented, not
+  differentially verified); deferred placement may initially map at default
+  floating geometry before the bounded post-map resolution (no wrong
+  zero-derived coordinate is applied); runtime named/replacement window
+  rules, unsupported rule fields/match keys, scrolling/non-dwindle layouts,
+  multi-output, physical GPU/DRM/seat/login and drop-in certification remain
+  open. No atomic rollback of partial operations or external Lua filesystem
+  effects is claimed.

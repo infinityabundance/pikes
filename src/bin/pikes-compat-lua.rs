@@ -82,6 +82,8 @@ const ACTION_CTL_TIMEOUT: Duration = Duration::from_millis(250);
 const EVAL_SOCKET_NAME: &str = "lua-eval.sock";
 const MAX_EVAL_REQUEST_BYTES: usize = 128;
 const INVOKE_TIMEOUT: Duration = Duration::from_millis(1000);
+/// Bounded accept-to-complete-request deadline for one eval-socket client.
+const EVAL_RECEIVE_TIMEOUT: Duration = Duration::from_millis(300);
 
 struct Options {
     runtime_dir: PathBuf,
@@ -692,17 +694,87 @@ struct PendingInvoke {
     mode: &'static str,
 }
 
+/// Closed per-operation classification while a Lua callback/invoke runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ActionClass {
+    Accepted,
+    Rejected,
+    Uncertain,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct ActionCounts {
+    accepted: u32,
+    rejected: u32,
+    uncertain: u32,
+}
+
+impl ActionCounts {
+    fn record(&mut self, class: ActionClass) {
+        match class {
+            ActionClass::Accepted => self.accepted = self.accepted.saturating_add(1),
+            ActionClass::Rejected => self.rejected = self.rejected.saturating_add(1),
+            ActionClass::Uncertain => self.uncertain = self.uncertain.saturating_add(1),
+        }
+    }
+
+    fn runtime_uncertain(mut self) -> (&'static str, &'static str) {
+        self.uncertain = self.uncertain.saturating_add(1);
+        if self.accepted > 0 {
+            ("err partial_uncertain", "partial_uncertain")
+        } else {
+            ("err uncertain", "uncertain")
+        }
+    }
+
+    /// Closed truthful eval response for a Lua invoke completion.
+    fn invoke_response(self, status: InvokedStatus) -> (&'static str, &'static str) {
+        let accepted = self.accepted > 0;
+        let rejected = self.rejected > 0;
+        let uncertain = self.uncertain > 0;
+        match status {
+            InvokedStatus::Unavailable => ("err unavailable", "unavailable"),
+            InvokedStatus::Error => {
+                if uncertain && accepted {
+                    ("err partial_uncertain", "partial_uncertain")
+                } else if uncertain {
+                    ("err uncertain", "uncertain")
+                } else if accepted {
+                    ("err partial", "partial")
+                } else {
+                    ("err lua_error", "lua_error")
+                }
+            }
+            InvokedStatus::Ok => {
+                if uncertain && accepted {
+                    ("err partial_uncertain", "partial_uncertain")
+                } else if uncertain {
+                    ("err uncertain", "uncertain")
+                } else if rejected && accepted {
+                    ("err partial", "partial")
+                } else if rejected {
+                    ("err rejected", "rejected")
+                } else {
+                    ("ok", "ok")
+                }
+            }
+        }
+    }
+}
+
 struct PendingCall {
     callback_id: u32,
     deadline: Instant,
     event: Option<String>,
     invoke: Option<PendingInvoke>,
+    counts: ActionCounts,
 }
 
 struct EvalClient {
     stream: UnixStream,
     buf: Vec<u8>,
     awaiting: bool,
+    deadline: Instant,
 }
 
 struct PendingEvent {
@@ -1221,7 +1293,13 @@ impl Adapter {
         }
     }
 
-    fn forward_key_state(&mut self, local_token: u32, mods: u32, keycode: u32, down: bool) {
+    fn forward_key_state(
+        &mut self,
+        local_token: u32,
+        mods: u32,
+        keycode: u32,
+        down: bool,
+    ) -> ActionClass {
         let token = if down {
             self.next_key_token = self.next_key_token.saturating_add(1).max(1);
             let token = self.next_key_token;
@@ -1234,7 +1312,7 @@ impl Adapter {
                     self.logger.log(&format!(
                         "event key_state_dropped reason=unmatched local={local_token}"
                     ));
-                    return;
+                    return ActionClass::Rejected;
                 }
             }
         };
@@ -1247,24 +1325,25 @@ impl Adapter {
                 "event key_state_write_failed reason={}",
                 log_escape(&e)
             ));
-            return;
+            return ActionClass::Uncertain;
         }
         self.logger.log(&format!(
             "event key_state token={token} mods={mods} keycode={keycode} state={}",
             if down { "down" } else { "up" }
         ));
+        ActionClass::Accepted
     }
 
-    fn forward_window_action(&mut self, action: RuntimeAction) {
+    fn forward_window_action(&mut self, action: RuntimeAction) -> ActionClass {
         if self.locked_now() {
             self.logger
                 .log("event window_action result=rejected reason=locked");
-            return;
+            return ActionClass::Rejected;
         }
         let Some(snapshot) = self.last_snapshot.clone() else {
             self.logger
                 .log("event window_action result=rejected reason=no_state");
-            return;
+            return ActionClass::Rejected;
         };
         let (command, op) = match window_action_command(&action, &snapshot) {
             Ok(prepared) => prepared,
@@ -1272,13 +1351,13 @@ impl Adapter {
                 self.logger.log(&format!(
                     "event window_action result=rejected reason={reason}"
                 ));
-                return;
+                return ActionClass::Rejected;
             }
         };
         let Some(command) = command else {
             self.logger
                 .log(&format!("event window_action op={op} result=noop"));
-            return;
+            return ActionClass::Accepted;
         };
         match ctl::ctl_request_bounded(&self.opts.runtime_dir, &command, ACTION_CTL_TIMEOUT) {
             Ok(response) if response.starts_with("ok") => {
@@ -1287,14 +1366,20 @@ impl Adapter {
                 if let Some(updated) = self.fetch_snapshot() {
                     self.last_snapshot = Some(updated);
                 }
+                ActionClass::Accepted
             }
-            Ok(_) => self
-                .logger
-                .log(&format!("event window_action op={op} result=rejected")),
-            Err(reason) => self.logger.log(&format!(
-                "event window_action op={op} result=error reason={}",
-                runtime_reason(reason)
-            )),
+            Ok(_) => {
+                self.logger
+                    .log(&format!("event window_action op={op} result=rejected"));
+                ActionClass::Rejected
+            }
+            Err(reason) => {
+                self.logger.log(&format!(
+                    "event window_action op={op} result=error reason={}",
+                    runtime_reason(reason)
+                ));
+                ActionClass::Uncertain
+            }
         }
     }
 
@@ -1323,7 +1408,7 @@ impl Adapter {
                 invoke.workspace, invoke.mode
             ));
             self.eval_respond(if reason == "reload" {
-                "err reload"
+                "err cancelled"
             } else {
                 "err busy"
             });
@@ -1416,6 +1501,7 @@ impl Adapter {
                 workspace,
                 mode: mode_token,
             }),
+            counts: ActionCounts::default(),
         });
         if let Some(client) = self.eval_client.as_mut() {
             client.awaiting = true;
@@ -1443,6 +1529,7 @@ impl Adapter {
                         stream,
                         buf: Vec::new(),
                         awaiting: false,
+                        deadline: now + EVAL_RECEIVE_TIMEOUT,
                     });
                 }
             }
@@ -1456,11 +1543,12 @@ impl Adapter {
         }
         let mut complete: Option<String> = None;
         let mut malformed = false;
+        let mut disconnected = false;
         let mut chunk = [0u8; 64];
         loop {
             match client.stream.read(&mut chunk) {
                 Ok(0) => {
-                    malformed = true;
+                    disconnected = true;
                     break;
                 }
                 Ok(read) => {
@@ -1491,22 +1579,36 @@ impl Adapter {
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
                 Err(_) => {
-                    malformed = true;
+                    disconnected = true;
                     break;
                 }
             }
         }
-        self.eval_client = Some(client);
         if malformed {
+            self.eval_client = Some(client);
             self.logger
                 .log("event eval_request_rejected reason=malformed");
             self.eval_respond("err malformed");
             return;
         }
-        let Some(line) = complete else {
+        if let Some(line) = complete {
+            self.eval_client = Some(client);
+            self.handle_eval_request(&line, now);
             return;
-        };
-        self.handle_eval_request(&line, now);
+        }
+        if disconnected {
+            self.logger
+                .log("event eval_request_rejected reason=disconnect");
+            return;
+        }
+        if now >= client.deadline {
+            self.eval_client = Some(client);
+            self.logger
+                .log("event eval_request_rejected reason=receive_timeout");
+            self.eval_respond("err timeout");
+            return;
+        }
+        self.eval_client = Some(client);
     }
 
     fn invoke_callback(&mut self, callback_id: u32, now: Instant) {
@@ -1556,6 +1658,7 @@ impl Adapter {
             deadline: now + CALLBACK_TIMEOUT,
             event: None,
             invoke: None,
+            counts: ActionCounts::default(),
         });
     }
 
@@ -1585,6 +1688,7 @@ impl Adapter {
             deadline: now + CALLBACK_TIMEOUT,
             event: None,
             invoke: None,
+            counts: ActionCounts::default(),
         });
         true
     }
@@ -1646,6 +1750,7 @@ impl Adapter {
             deadline: now + CALLBACK_TIMEOUT,
             event: Some(pending.event),
             invoke: None,
+            counts: ActionCounts::default(),
         });
         true
     }
@@ -1832,6 +1937,11 @@ impl Adapter {
         let mut consider = |deadline: Instant| {
             timeout = timeout.min(deadline.saturating_duration_since(now));
         };
+        if let Some(client) = self.eval_client.as_ref() {
+            if !client.awaiting {
+                consider(client.deadline);
+            }
+        }
         if let Some(runtime) = self.runtime.as_ref() {
             if let Some(call) = runtime.pending_call.as_ref() {
                 consider(call.deadline);
@@ -1852,7 +1962,7 @@ impl Adapter {
 
     fn handle_runtime_line(&mut self, runtime: &mut LuaRuntime, line: &str, now: Instant) {
         if line.starts_with("action ") {
-            match parse_runtime_action(line) {
+            let class = match parse_runtime_action(line) {
                 Ok(RuntimeAction::KeyState {
                     token,
                     mods,
@@ -1860,7 +1970,13 @@ impl Adapter {
                     down,
                 }) => self.forward_key_state(token, mods, keycode, down),
                 Ok(action) => self.forward_window_action(action),
-                Err(_) => self.logger.log("event runtime_action_rejected"),
+                Err(_) => {
+                    self.logger.log("event runtime_action_rejected");
+                    ActionClass::Rejected
+                }
+            };
+            if let Some(call) = runtime.pending_call.as_mut() {
+                call.counts.record(class);
             }
             return;
         }
@@ -1891,18 +2007,21 @@ impl Adapter {
         if line.starts_with("invoked ") {
             match parse_runtime_invoked(line) {
                 Ok((seq, status)) => {
-                    let pending = runtime.pending_call.as_ref().and_then(|call| call.invoke);
+                    let pending = runtime
+                        .pending_call
+                        .as_ref()
+                        .and_then(|call| call.invoke.map(|invoke| (invoke, call.counts)));
                     match pending {
-                        Some(invoke) if invoke.seq == seq => {
+                        Some((invoke, counts)) if invoke.seq == seq => {
                             runtime.pending_call.take();
-                            let (response, label) = match status {
-                                InvokedStatus::Ok => ("ok", "ok"),
-                                InvokedStatus::Error => ("err rejected", "error"),
-                                InvokedStatus::Unavailable => ("err unavailable", "unavailable"),
-                            };
+                            let (response, label) = counts.invoke_response(status);
                             self.logger.log(&format!(
-                                "event workspace_mode result={label} workspace={} mode={}",
-                                invoke.workspace, invoke.mode
+                                "event workspace_mode result={label} workspace={} mode={} accepted={} rejected={} uncertain={}",
+                                invoke.workspace,
+                                invoke.mode,
+                                counts.accepted,
+                                counts.rejected,
+                                counts.uncertain
                             ));
                             self.eval_respond(response);
                         }
@@ -1950,7 +2069,10 @@ impl Adapter {
                     .as_ref()
                     .is_some_and(|call| call.callback_id == id && call.invoke.is_none())
                 {
-                    let event = runtime.pending_call.take().and_then(|call| call.event);
+                    let call = runtime.pending_call.take();
+                    let (event, counts) = call
+                        .map(|call| (call.event, call.counts))
+                        .unwrap_or((None, ActionCounts::default()));
                     if let Some(event) = event {
                         let entry = self.callback_stats.entry(event.clone()).or_insert((0, 0));
                         match status {
@@ -1982,6 +2104,12 @@ impl Adapter {
                             _ => self.logger.log(&format!("event callback_error id={id}")),
                         }
                     }
+                    if counts.accepted + counts.rejected + counts.uncertain > 0 {
+                        self.logger.log(&format!(
+                            "event callback_actions id={id} accepted={} rejected={} uncertain={} status={status}",
+                            counts.accepted, counts.rejected, counts.uncertain
+                        ));
+                    }
                 }
             }
             return;
@@ -1998,6 +2126,9 @@ impl Adapter {
         }
         if let Some(rest) = line.strip_prefix("action_rejected ") {
             let reason = runtime_reason(rest);
+            if let Some(call) = runtime.pending_call.as_mut() {
+                call.counts.record(ActionClass::Rejected);
+            }
             self.logger
                 .log(&format!("event action_rejected reason={reason}"));
             return;
@@ -2022,12 +2153,21 @@ impl Adapter {
             return;
         };
         if !runtime.alive {
-            if let Some(invoke) = runtime.pending_call.take().and_then(|call| call.invoke) {
+            if let Some((invoke, counts)) = runtime
+                .pending_call
+                .take()
+                .and_then(|call| call.invoke.map(|invoke| (invoke, call.counts)))
+            {
+                let (response, label) = counts.runtime_uncertain();
                 self.logger.log(&format!(
-                    "event workspace_mode result=runtime_ended workspace={} mode={}",
-                    invoke.workspace, invoke.mode
+                    "event workspace_mode result={label} reason=runtime_ended workspace={} mode={} accepted={} rejected={} uncertain={}",
+                    invoke.workspace,
+                    invoke.mode,
+                    counts.accepted,
+                    counts.rejected,
+                    counts.uncertain.saturating_add(1)
                 ));
-                self.eval_respond("err runtime_ended");
+                self.eval_respond(response);
             }
             self.key_token_map.clear();
             self.event_queue.clear();
@@ -2063,15 +2203,19 @@ impl Adapter {
                 .pending_call
                 .as_ref()
                 .filter(|call| now >= call.deadline)
-                .map(|call| (call.callback_id, call.invoke));
-            if let Some((callback_id, invoke)) = timed_out {
+                .map(|call| (call.callback_id, call.invoke, call.counts));
+            if let Some((callback_id, invoke, counts)) = timed_out {
                 if let Some(invoke) = invoke {
                     runtime.pending_call = None;
                     self.logger.log(&format!(
-                        "event workspace_mode result=timeout workspace={} mode={}",
-                        invoke.workspace, invoke.mode
+                        "event workspace_mode result=timeout_uncertain workspace={} mode={} accepted={} rejected={} uncertain={}",
+                        invoke.workspace,
+                        invoke.mode,
+                        counts.accepted,
+                        counts.rejected,
+                        counts.uncertain.saturating_add(1)
                     ));
-                    self.eval_respond("err timeout");
+                    self.eval_respond("err timeout_uncertain");
                     kill_reason = Some("invoke_timeout");
                 } else {
                     self.logger
@@ -2127,6 +2271,7 @@ impl Adapter {
                                 deadline: now + CALLBACK_TIMEOUT,
                                 event: None,
                                 invoke: None,
+                                counts: ActionCounts::default(),
                             });
                         }
                     }
@@ -2147,12 +2292,21 @@ impl Adapter {
         if runtime.alive {
             self.runtime = Some(runtime);
         } else {
-            if let Some(invoke) = runtime.pending_call.take().and_then(|call| call.invoke) {
+            if let Some((invoke, counts)) = runtime
+                .pending_call
+                .take()
+                .and_then(|call| call.invoke.map(|invoke| (invoke, call.counts)))
+            {
+                let (response, label) = counts.runtime_uncertain();
                 self.logger.log(&format!(
-                    "event workspace_mode result=runtime_ended workspace={} mode={}",
-                    invoke.workspace, invoke.mode
+                    "event workspace_mode result={label} reason=runtime_ended workspace={} mode={} accepted={} rejected={} uncertain={}",
+                    invoke.workspace,
+                    invoke.mode,
+                    counts.accepted,
+                    counts.rejected,
+                    counts.uncertain.saturating_add(1)
                 ));
-                self.eval_respond("err runtime_ended");
+                self.eval_respond(response);
             }
             self.key_token_map.clear();
             let dropped = self.event_queue.len();
@@ -2209,11 +2363,16 @@ impl Adapter {
             return;
         }
         self.logger.log(&format!(
-            "event policy token={} gen={} tags={} unsupported={}",
+            "event policy token={} gen={} tags={} unsupported={} deferred={} window={}",
             request.token,
             request.generation,
             result.tags.len(),
-            result.unsupported
+            result.unsupported,
+            u8::from(result.deferred),
+            match request.window {
+                Some((w, h)) => format!("{w}x{h}"),
+                None => "-".to_string(),
+            }
         ));
     }
 

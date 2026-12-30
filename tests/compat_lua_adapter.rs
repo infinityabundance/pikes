@@ -21,7 +21,7 @@ mod state;
 #[cfg(feature = "lab-hooks")]
 use std::fs::{self, DirBuilder};
 #[cfg(feature = "lab-hooks")]
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 #[cfg(feature = "lab-hooks")]
 use std::net::Shutdown;
 #[cfg(feature = "lab-hooks")]
@@ -29,7 +29,9 @@ use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 #[cfg(feature = "lab-hooks")]
 use std::os::unix::net::{UnixListener, UnixStream};
 #[cfg(feature = "lab-hooks")]
-use std::process::{Child, Command, Stdio};
+use std::path::{Path, PathBuf};
+#[cfg(feature = "lab-hooks")]
+use std::process::{Child, ChildStdin, Command, Stdio};
 #[cfg(feature = "lab-hooks")]
 use std::sync::atomic::{AtomicU64, Ordering};
 #[cfg(feature = "lab-hooks")]
@@ -46,7 +48,8 @@ use common::{
 use protocol::HELLO_LINE;
 use protocol::{
     decode_callback_target, encode_callback_target, encode_install, encode_policy_request,
-    encode_policy_request_with_tags, encode_policy_result, parse_chord, parse_eval_request,
+    encode_policy_request_with_tags, encode_policy_request_with_tags_window,
+    encode_policy_request_with_window, encode_policy_result, parse_chord, parse_eval_request,
     parse_hello_response, parse_install_error, parse_install_response, parse_policy_request,
     parse_policy_result, parse_reload_request, parse_rule_opacity, parse_runtime_action,
     parse_runtime_invoked, parse_runtime_on, parse_runtime_timer,
@@ -4994,6 +4997,7 @@ fn shim_rule_properties_and_policy_wire_are_closed_and_bounded() {
         opacity: None,
         pinned: true,
         unsupported: 2,
+        deferred: false,
     };
     let line = encode_policy_result(9, 4, &result).unwrap();
     assert_eq!(parse_policy_result(&line).unwrap(), (9, 4, result.clone()));
@@ -5285,6 +5289,44 @@ fn rule_expression_grammar_limits_rounding_and_pinned_values_are_bounded() {
     assert!((eval("min(1100,monitor_w*0.64)").unwrap() - 204.8).abs() < 1e-9);
     assert_eq!(eval("window_w - window_h").unwrap(), 262.0);
     assert_eq!(eval("monitor_w").unwrap(), 320.0);
+    let unknown = rule_expr::ExprVars::unknown_window(320.0, 240.0);
+    for expr in [
+        "window_w",
+        "window_h",
+        "window_w / 2",
+        "window_h * 2",
+        "(monitor_w-window_w)/2",
+        "min(window_w, 100)",
+    ] {
+        assert_eq!(
+            rule_expr::evaluate_expression(expr, &unknown),
+            Err(rule_expr::WINDOW_SIZE_UNKNOWN.to_string()),
+            "unknown window expression {expr:?}"
+        );
+    }
+    assert_eq!(
+        rule_expr::evaluate_expression("monitor_w / 2", &unknown),
+        Ok(160.0)
+    );
+    let known = rule_expr::ExprVars::new(320.0, 240.0, 300.0, 220.0);
+    assert_eq!(
+        rule_expr::evaluate_expression("(monitor_w-window_w)/2", &known),
+        Ok(10.0)
+    );
+    assert_eq!(
+        rule_expr::evaluate_size_pair(
+            &("window_w/2".to_string(), "window_h/2".to_string()),
+            &unknown
+        ),
+        Err(rule_expr::WINDOW_SIZE_UNKNOWN.to_string())
+    );
+    assert_eq!(
+        rule_expr::evaluate_move_pair(
+            &("(monitor_w-window_w)/2".to_string(), "0".to_string()),
+            &unknown
+        ),
+        Err(rule_expr::WINDOW_SIZE_UNKNOWN.to_string())
+    );
 
     for bad in [
         "",
@@ -5600,7 +5642,30 @@ fn ordered_policy_evaluates_size_move_expressions_pin_and_window_size() {
     let (compiled, _) = policy::compile_rules(&[no_size]);
     let result = policy::evaluate(&compiled, "x", "", (320, 240));
     assert_eq!(result.size, None);
-    assert_eq!(result.move_to, Some((280, 200)));
+    assert_eq!(
+        result.move_to, None,
+        "unknown window dimensions must not silently substitute zero"
+    );
+    assert!(result.deferred);
+    assert_eq!(result.unsupported, 0);
+    let resolved =
+        policy::evaluate_with_tags_window(&compiled, "x", "", &[], (320, 240), Some((300, 220)));
+    assert_eq!(resolved.size, None);
+    assert_eq!(resolved.move_to, Some((-20, -20)));
+    assert!(!resolved.deferred);
+    let centered = rule(
+        "x",
+        RuleProps {
+            move_expr: Some(pair("(monitor_w-window_w)/2", "(monitor_h-window_h)/2")),
+            ..RuleProps::default()
+        },
+    );
+    let (compiled, _) = policy::compile_rules(&[centered]);
+    assert!(policy::evaluate(&compiled, "x", "", (320, 240)).deferred);
+    let resolved =
+        policy::evaluate_with_tags_window(&compiled, "x", "", &[], (320, 240), Some((300, 220)));
+    assert_eq!(resolved.move_to, Some((10, 10)));
+    assert!(!resolved.deferred);
 
     let invalid = rule(
         "bad",
@@ -5631,6 +5696,20 @@ fn ordered_policy_evaluates_size_move_expressions_pin_and_window_size() {
     assert_eq!(result.size, None);
     assert_eq!(result.move_to, None);
     assert_eq!(result.unsupported, 2);
+    assert!(!result.deferred);
+    let size_defaults = rule(
+        "x",
+        RuleProps {
+            size: Some((600, 338)),
+            move_expr: Some(pair("(monitor_w-window_w-40)", "(monitor_h-window_h-40)")),
+            ..RuleProps::default()
+        },
+    );
+    let (compiled, _) = policy::compile_rules(&[size_defaults]);
+    let result = policy::evaluate(&compiled, "x", "", (320, 240));
+    assert_eq!(result.size, Some((600, 338)));
+    assert_eq!(result.move_to, Some((-320, -138)));
+    assert!(!result.deferred);
 }
 
 #[test]
@@ -5640,6 +5719,37 @@ fn policy_request_monitor_dimensions_and_legacy_fail_closed_are_bounded() {
     let parsed = parse_policy_request(&request).unwrap();
     assert_eq!(parsed.monitor, Some((320, 240)));
     assert!(parsed.tags.is_empty());
+    assert_eq!(parsed.window, None);
+    let with_window =
+        encode_policy_request_with_window(7, 2, 3, "foot", "term", 320, 240, Some((300, 220)))
+            .unwrap();
+    assert_eq!(with_window.split_whitespace().count(), 10);
+    let parsed = parse_policy_request(&with_window).unwrap();
+    assert_eq!(parsed.window, Some((300, 220)));
+    let unknown_window =
+        encode_policy_request_with_window(7, 2, 3, "foot", "term", 320, 240, None).unwrap();
+    assert!(unknown_window.ends_with(" - -"));
+    assert_eq!(parse_policy_request(&unknown_window).unwrap().window, None);
+    let tagged_window = encode_policy_request_with_tags_window(
+        7,
+        2,
+        3,
+        "foot",
+        "term",
+        &["keep".to_string()],
+        320,
+        240,
+        Some((296, 216)),
+    )
+    .unwrap();
+    assert_eq!(tagged_window.split_whitespace().count(), 11);
+    let parsed = parse_policy_request(&tagged_window).unwrap();
+    assert_eq!(parsed.tags, vec!["keep".to_string()]);
+    assert_eq!(parsed.window, Some((296, 216)));
+    assert!(encode_policy_request_with_window(1, 1, 1, "a", "b", 320, 240, Some((0, 10))).is_err());
+    assert!(
+        encode_policy_request_with_window(1, 1, 1, "a", "b", 320, 240, Some((10, 16385))).is_err()
+    );
     let request = encode_policy_request_with_tags(
         7,
         2,
@@ -5660,6 +5770,7 @@ fn policy_request_monitor_dimensions_and_legacy_fail_closed_are_bounded() {
         let parsed = parse_policy_request(legacy).unwrap();
         assert_eq!(parsed.monitor, None);
         assert!(parsed.tags.is_empty());
+        assert_eq!(parsed.window, None);
         let rule = WindowRule {
             match_class: String::new(),
             match_title: String::new(),
@@ -5702,6 +5813,10 @@ fn policy_request_monitor_dimensions_and_legacy_fail_closed_are_bounded() {
         "policy? 7 2 3 - - zz 320 240",
         "policy? 7 2 3 - - - 0",
         "policy? 7 2 3 - - 320 240 x",
+        "policy? 7 2 3 - - 320 240 - 10",
+        "policy? 7 2 3 - - 320 240 0 10",
+        "policy? 7 2 3 - - 320 240 10 16385",
+        "policy? 7 2 3 - - 320 240 10 10 x",
     ] {
         assert!(
             parse_policy_request(bad).is_err(),
@@ -5726,10 +5841,23 @@ fn policy_request_monitor_dimensions_and_legacy_fail_closed_are_bounded() {
     let parsed = parse_policy_result(&legacy_12).unwrap();
     assert_eq!(parsed.2.opacity, None);
     assert!(!parsed.2.pinned);
+    assert!(!parsed.2.deferred);
     let bad_pin = format!("{} 2", parts[..14].join(" "));
     assert!(parse_policy_result(&bad_pin).is_err());
     let bad_count = format!("{} extra", line);
     assert!(parse_policy_result(&bad_count).is_err());
+    let deferred_result = PolicyResult {
+        move_to: Some((10, 10)),
+        deferred: true,
+        ..PolicyResult::default()
+    };
+    let deferred_line = encode_policy_result(9, 4, &deferred_result).unwrap();
+    assert_eq!(deferred_line.split_whitespace().count(), 16);
+    assert_eq!(
+        parse_policy_result(&deferred_line).unwrap(),
+        (9, 4, deferred_result)
+    );
+    assert!(!parse_policy_result(&line).unwrap().2.deferred);
 }
 
 #[cfg(feature = "lab-hooks")]
@@ -5774,6 +5902,7 @@ fn authority_pre_map_policy_applies_and_falls_back_bounded() {
         opacity: None,
         pinned: false,
         unsupported: 2,
+        deferred: false,
     };
     let reply = encode_policy_result(request.token, request.generation, &result).unwrap();
     adapter.send(&format!("{reply}\n"));
@@ -6101,6 +6230,261 @@ fn authority_policy_border_fullscreen_maximize_worker_and_lock() {
         "unlocked",
     );
     assert_eq!(parse_wm_layout(&sess.status()).unwrap().len(), 3);
+    sess.quit();
+}
+
+#[cfg(feature = "lab-hooks")]
+#[test]
+fn authority_deferred_policy_uses_real_dimensions_and_is_lock_worker_safe() {
+    let mut sess = SessionProc::launch_wm(1000, 3000, None);
+    sess.wait_epoch_running(1, T);
+    let mut adapter = AdapterClient::connect(&sess);
+    adapter.send(HELLO_LINE);
+    assert_eq!(adapter.recv(), "ok hello\n");
+    let ok = install_records(&mut adapter, 1, &["cfg window.rules 1"]);
+    assert!(ok.starts_with("ok install token=1"), "install: {ok}");
+    sess.wait_status(
+        |s| s.get("adapter_rules") == Some(&"1".to_string()),
+        T,
+        "deferred rule capability accepted",
+    );
+
+    let mut a = WmFixtureClient::connect(&sess.socket_path, false).expect("connect a");
+    a.set_app_id("pikes.deferred-a");
+    a.set_title("Deferred A");
+    let col_a = [0x10, 0x20, 0x30, 0xFF];
+    let (seq_a, released_a) = a.begin_solid(col_a, 160, 120).unwrap();
+    let req_a = parse_policy_request(adapter.recv().trim()).expect("pre-map request a");
+    assert_eq!(req_a.class, "pikes.deferred-a");
+    assert_eq!(req_a.monitor, Some((320, 240)));
+    assert_eq!(
+        req_a.window, None,
+        "pre-map window dimensions are explicitly unknown"
+    );
+    let deferred = PolicyResult {
+        floating: true,
+        deferred: true,
+        ..PolicyResult::default()
+    };
+    adapter.send(&format!(
+        "{}\n",
+        encode_policy_result(req_a.token, req_a.generation, &deferred).unwrap()
+    ));
+    a.wait_callback(seq_a, T).expect("a callback");
+    a.wait_released(released_a + 1, T).expect("a release");
+    let pre = sess.wait_status(
+        |s| {
+            parse_wm_layout(s).is_ok_and(|l| {
+                l.len() == 1
+                    && l[0].x == 53
+                    && l[0].y == 40
+                    && l[0].tile_w == 213
+                    && l[0].tile_h == 160
+            })
+        },
+        T,
+        "deferred map default floating geometry",
+    );
+    let key_a = parse_wm_layout(&pre).unwrap()[0].key();
+    let eval_a = parse_policy_request(adapter.recv().trim()).expect("post-map eval a");
+    assert_eq!(eval_a.class, "pikes.deferred-a");
+    assert_ne!(eval_a.token, req_a.token);
+    assert_eq!(
+        eval_a.window,
+        Some((213, 160)),
+        "deferred request carries real logical dimensions"
+    );
+    let resolved = PolicyResult {
+        move_to: Some((10, 20)),
+        ..PolicyResult::default()
+    };
+    adapter.send(&format!(
+        "{}\n",
+        encode_policy_result(eval_a.token, eval_a.generation, &resolved).unwrap()
+    ));
+    let status = sess.wait_status(
+        |s| {
+            s.get("adapter_policy_eval_ok") == Some(&"1".to_string())
+                && parse_wm_layout(s).is_ok_and(|l| {
+                    l.len() == 1
+                        && l[0].key() == key_a
+                        && l[0].x == 10
+                        && l[0].y == 20
+                        && l[0].tile_w == 213
+                        && l[0].tile_h == 160
+                        && l[0].configured_w == 213
+                        && l[0].configured_h == 160
+                })
+        },
+        T,
+        "deferred placement applied with real dimensions",
+    );
+    assert_eq!(status["adapter_policy_unsupported"], "0");
+
+    // Worker SIGKILL preserves the authority-owned deferred placement.
+    let pre_epoch = sess.epoch();
+    sess.kill_worker(Signal::KILL);
+    let recovered = sess.wait_status(
+        |s| {
+            s.get("phase").is_some_and(|v| v == "running")
+                && s.get("epoch")
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .is_some_and(|v| v > pre_epoch)
+                && s.get("restoring").is_some_and(|v| v == "0")
+                && s.get("in_flight").is_some_and(|v| v == "0")
+                && parse_wm_layout(s).is_ok_and(|l| {
+                    l.len() == 1
+                        && l[0].key() == key_a
+                        && l[0].x == 10
+                        && l[0].y == 20
+                        && l[0].tile_w == 213
+                        && l[0].tile_h == 160
+                })
+        },
+        T,
+        "worker recovery with deferred placement",
+    );
+    assert_eq!(recovered["adapter_policy_unsupported"], "0");
+
+    // A deferred eval cancelled by lock never applies a stale placement.
+    let mut b = WmFixtureClient::connect(&sess.socket_path, false).expect("connect b");
+    b.set_app_id("pikes.deferred-b");
+    b.set_title("Deferred B");
+    let (seq_b, released_b) = b.begin_solid([0x40, 0x50, 0x60, 0xFF], 160, 120).unwrap();
+    let req_b = parse_policy_request(adapter.recv().trim()).expect("pre-map request b");
+    assert_eq!(req_b.window, None);
+    adapter.send(&format!(
+        "{}\n",
+        encode_policy_result(req_b.token, req_b.generation, &deferred).unwrap()
+    ));
+    b.wait_callback(seq_b, T).expect("b callback");
+    b.wait_released(released_b + 1, T).expect("b release");
+    let eval_b = parse_policy_request(adapter.recv().trim()).expect("post-map eval b");
+    assert_eq!(eval_b.window, Some((213, 160)));
+    let pre_lock = parse_wm_layout(&sess.status()).expect("pre-lock layout");
+    let key_b = pre_lock
+        .iter()
+        .find(|entry| entry.key() != key_a)
+        .expect("b entry")
+        .key();
+    let b_geom = pre_lock
+        .iter()
+        .find(|entry| entry.key() == key_b)
+        .map(|entry| (entry.x, entry.y, entry.tile_w, entry.tile_h))
+        .expect("b geometry");
+    assert_ne!(b_geom, (10, 20, 213, 160));
+    let unsupported_before = sess.status()["adapter_policy_unsupported"]
+        .parse::<u64>()
+        .expect("unsupported count");
+    let mut lock =
+        LockFixtureClient::connect(&sess.lock_socket_path, true).expect("deferred lock fixture");
+    lock.lock_and_commit([0x12, 0x34, 0x56, 0xFF], 320, 240, T)
+        .expect("deferred lock commit");
+    lock.wait_locked(T).expect("deferred locked");
+    sess.wait_status(
+        |s| {
+            s.get("lock_phase").is_some_and(|v| v == "locked")
+                && s.get("adapter_policy_eval_pending") == Some(&"0".to_string())
+                && s.get("adapter_policy_fallback_locked") == Some(&"1".to_string())
+        },
+        T,
+        "lock cancels pending deferred eval",
+    );
+    let hidden = parse_wm_layout(&sess.status()).expect("locked layout");
+    assert_eq!(hidden.len(), 2);
+    let stale_reply = encode_policy_result(eval_b.token, eval_b.generation, &resolved).unwrap();
+    adapter.send(&format!("{stale_reply}\n"));
+    thread::sleep(Duration::from_millis(80));
+    lock.unlock_and_destroy().expect("deferred unlock");
+    let unlocked = sess.wait_status(
+        |s| s.get("lock_phase").is_some_and(|v| v == "unlocked"),
+        T,
+        "deferred unlocked",
+    );
+    assert_eq!(
+        unlocked["adapter_policy_unsupported"]
+            .parse::<u64>()
+            .unwrap(),
+        unsupported_before + 1,
+        "cancelled deferred placement counted explicitly"
+    );
+    let after = parse_wm_layout(&sess.status()).expect("post-lock layout");
+    assert_eq!(
+        after
+            .iter()
+            .find(|entry| entry.key() == key_b)
+            .map(|entry| (entry.x, entry.y, entry.tile_w, entry.tile_h)),
+        Some(b_geom),
+        "stale deferred reply must not apply after lock cancellation"
+    );
+
+    // Move-away safety: a deferred reply for a window that changed workspace
+    // before resolution is not applied to its new placement.
+    let mut c = WmFixtureClient::connect(&sess.socket_path, false).expect("connect c");
+    c.set_app_id("pikes.deferred-c");
+    c.set_title("Deferred C");
+    let (seq_c, released_c) = c.begin_solid([0x70, 0x80, 0x90, 0xFF], 160, 120).unwrap();
+    let req_c = parse_policy_request(adapter.recv().trim()).expect("pre-map request c");
+    adapter.send(&format!(
+        "{}\n",
+        encode_policy_result(req_c.token, req_c.generation, &deferred).unwrap()
+    ));
+    c.wait_callback(seq_c, T).expect("c callback");
+    c.wait_released(released_c + 1, T).expect("c release");
+    let eval_c = parse_policy_request(adapter.recv().trim()).expect("post-map eval c");
+    assert_eq!(eval_c.window, Some((213, 160)));
+    let state = sess.ctl("omarchy-state");
+    let layout = parse_wm_layout(&sess.status()).expect("layout before c move");
+    let key_c = layout
+        .iter()
+        .map(|entry| entry.key())
+        .find(|key| *key != key_a.as_str() && *key != key_b.as_str())
+        .expect("c key");
+    let id_c = state_window_id(&state, &key_c);
+    assert!(
+        sess.ctl(&format!("omarchy-move-window {id_c} 2 nofollow"))
+            .starts_with("ok"),
+        "move deferred window c away"
+    );
+    let moved = sess.wait_status(
+        |s| {
+            parse_wm_layout(s).is_ok_and(|l| {
+                l.iter()
+                    .any(|entry| entry.key() == key_c && entry.workspace == 2)
+            })
+        },
+        T,
+        "deferred window c moved to workspace 2",
+    );
+    let c_geom = parse_wm_layout(&moved)
+        .unwrap()
+        .iter()
+        .find(|entry| entry.key() == key_c)
+        .map(|entry| (entry.x, entry.y, entry.tile_w, entry.tile_h))
+        .expect("c moved geometry");
+    let unsupported_before_c = moved["adapter_policy_unsupported"]
+        .parse::<u64>()
+        .expect("unsupported before c");
+    let reply_c = encode_policy_result(eval_c.token, eval_c.generation, &resolved).unwrap();
+    adapter.send(&format!("{reply_c}\n"));
+    let after_c = sess.wait_status(
+        |s| {
+            s.get("adapter_policy_unsupported")
+                .and_then(|v| v.parse::<u64>().ok())
+                == Some(unsupported_before_c + 1)
+        },
+        T,
+        "moved deferred reply counted unsupported",
+    );
+    assert_eq!(
+        parse_wm_layout(&after_c)
+            .unwrap()
+            .iter()
+            .find(|entry| entry.key() == key_c)
+            .map(|entry| (entry.x, entry.y, entry.tile_w, entry.tile_h)),
+        Some(c_geom),
+        "moved deferred reply must not apply to workspace 2"
+    );
     sess.quit();
 }
 
@@ -6790,6 +7174,198 @@ fn eval_invoke_on_and_dwindle_rule_lines_parse_closed_set_and_bounds() {
 }
 
 #[cfg(feature = "lab-hooks")]
+struct EvalAdapter {
+    child: Child,
+    stdin: Option<ChildStdin>,
+    log: PathBuf,
+    socket: PathBuf,
+    base: PathBuf,
+}
+
+#[cfg(feature = "lab-hooks")]
+impl EvalAdapter {
+    fn spawn(sess: &SessionProc, tag: &str, config: &str) -> Self {
+        let base = sess.runtime_dir.join(format!("eval-adapter-{tag}"));
+        let home = base.join("home");
+        for dir in [
+            home.join(".config"),
+            home.join(".local/state"),
+            home.join(".local/share"),
+            home.join(".cache"),
+        ] {
+            DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(&dir)
+                .expect("create eval adapter home dir");
+        }
+        let config_path = home.join(".config/lua-eval-contract.lua");
+        fs::write(&config_path, config).expect("write eval adapter config");
+        let log = base.join("adapter.log");
+        let display = sess
+            .socket_path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("wayland-0")
+            .to_string();
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_pikes-compat-lua"));
+        cmd.arg("--runtime-dir")
+            .arg(&sess.runtime_dir)
+            .arg("--config")
+            .arg(&config_path)
+            .arg("--home")
+            .arg(&home)
+            .arg("--omarchy-path")
+            .arg("/usr/share/omarchy")
+            .arg("--log")
+            .arg(&log)
+            .arg("--lua-timeout-ms")
+            .arg("3000")
+            .arg("--config-mode")
+            .arg("trusted")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        cmd.env_clear()
+            .env(
+                "PATH",
+                "/usr/share/omarchy/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+            )
+            .env("HOME", &home)
+            .env("XDG_CONFIG_HOME", home.join(".config"))
+            .env("XDG_STATE_HOME", home.join(".local/state"))
+            .env("XDG_CACHE_HOME", home.join(".cache"))
+            .env("XDG_DATA_HOME", home.join(".local/share"))
+            .env("XDG_RUNTIME_DIR", &sess.runtime_dir)
+            .env("WAYLAND_DISPLAY", display)
+            .env("XDG_CURRENT_DESKTOP", "Hyprland")
+            .env("OMARCHY_PATH", "/usr/share/omarchy")
+            .env("LANG", "C.UTF-8")
+            .env("LC_ALL", "C.UTF-8")
+            .env("TMPDIR", "/tmp");
+        let mut child = cmd.spawn().expect("spawn pikes-compat-lua eval fixture");
+        let stdin = child.stdin.take();
+        let socket = sess.runtime_dir.join("lua-eval.sock");
+        let adapter = Self {
+            child,
+            stdin,
+            log,
+            socket,
+            base,
+        };
+        adapter.wait_log_contains("event ready", "eval adapter ready");
+        adapter
+    }
+
+    fn log_text(&self) -> String {
+        fs::read_to_string(&self.log).unwrap_or_default()
+    }
+
+    fn wait_log_contains(&self, needle: &str, what: &str) {
+        let deadline = Instant::now() + T;
+        loop {
+            if self.log_text().contains(needle) {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timeout waiting for eval adapter log {what} ({needle:?}); log={}",
+                self.log_text()
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn log_count(&self, needle: &str) -> usize {
+        self.log_text().matches(needle).count()
+    }
+
+    fn wait_log_count(&self, needle: &str, count: usize, what: &str) {
+        let deadline = Instant::now() + T;
+        while self.log_count(needle) < count {
+            assert!(
+                Instant::now() < deadline,
+                "timeout waiting for eval adapter log count {what} ({needle:?}); log={}",
+                self.log_text()
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn send_stdin(&mut self, line: &str) {
+        let stdin = self.stdin.as_mut().expect("eval adapter stdin");
+        stdin
+            .write_all(format!("{line}\n").as_bytes())
+            .expect("write eval adapter stdin");
+        stdin.flush().expect("flush eval adapter stdin");
+    }
+
+    fn reload(&mut self, tag: &str, config: &str) {
+        let home = self.base.join("home");
+        let config_path = home.join(".config/lua-eval-contract.lua");
+        fs::write(&config_path, config).expect("rewrite eval adapter config");
+        let before = self.log_count("event install_ok reload=1");
+        self.send_stdin("reload");
+        self.wait_log_count(
+            "event install_ok reload=1",
+            before + 1,
+            &format!("eval adapter reload {tag}"),
+        );
+    }
+
+    fn eval(&self, request: &str) -> String {
+        eval_line(&self.socket, request, Some(Duration::from_secs(5)))
+    }
+}
+
+#[cfg(feature = "lab-hooks")]
+impl Drop for EvalAdapter {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        let _ = fs::remove_dir_all(&self.base);
+    }
+}
+
+#[cfg(feature = "lab-hooks")]
+fn eval_line(socket: &Path, request: &str, timeout: Option<Duration>) -> String {
+    let mut stream = UnixStream::connect(socket).expect("connect eval socket");
+    if let Some(timeout) = timeout {
+        stream
+            .set_read_timeout(Some(timeout))
+            .expect("eval read timeout");
+        stream
+            .set_write_timeout(Some(timeout))
+            .expect("eval write timeout");
+    }
+    stream
+        .write_all(format!("{request}\n").as_bytes())
+        .expect("write eval request");
+    let _ = stream.shutdown(Shutdown::Write);
+    let mut out = String::new();
+    stream.read_to_string(&mut out).expect("read eval response");
+    out.trim_end_matches('\n').to_string()
+}
+
+#[cfg(feature = "lab-hooks")]
+fn eval_raw_response(socket: &Path, payload: &[u8], end_write: bool) -> String {
+    let mut stream = UnixStream::connect(socket).expect("connect eval socket raw");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .expect("raw eval read timeout");
+    stream
+        .set_write_timeout(Some(Duration::from_secs(3)))
+        .expect("raw eval write timeout");
+    stream.write_all(payload).expect("write raw eval payload");
+    if end_write {
+        let _ = stream.shutdown(Shutdown::Write);
+    }
+    let mut out = String::new();
+    let _ = stream.read_to_string(&mut out);
+    out.trim_end_matches('\n').to_string()
+}
+
+#[cfg(feature = "lab-hooks")]
 fn shim_hex(value: &str) -> String {
     value.bytes().map(|byte| format!("{byte:02x}")).collect()
 }
@@ -7124,6 +7700,260 @@ end
         "{failed:?}"
     );
     assert!(!failed.contains("hostile-secret-boom"), "{failed:?}");
+}
+
+#[cfg(feature = "lab-hooks")]
+#[test]
+fn external_adapter_workspace_mode_results_are_truthful() {
+    const OK_CONFIG: &str = "o = {}\nfunction o.workspace_mode(spec) end\n";
+    const INVALID_CONFIG: &str = "o = {}\nfunction o.workspace_mode(spec)\n  hl.dispatch(hl.dsp.window.tag({ tag = \"+bad\", window = \"address:0xdeadbeef\" }))\nend\n";
+    const PARTIAL_CONFIG: &str = "o = {}\nfunction o.workspace_mode(spec)\n  hl.dispatch(hl.dsp.focus({ workspace = 1 }))\n  hl.dispatch(hl.dsp.window.tag({ tag = \"+bad\", window = \"address:0xdeadbeef\" }))\nend\n";
+    const LUA_ERROR_CONFIG: &str =
+        "o = {}\nfunction o.workspace_mode(spec) error('hostile-secret-boom') end\n";
+    let mut sess = SessionProc::launch_wm(1000, 3000, None);
+    sess.wait_epoch_running(1, T);
+    let mut adapter = EvalAdapter::spawn(&sess, "truthful", OK_CONFIG);
+    assert_eq!(
+        adapter.eval("workspace_mode 1 floating"),
+        "ok",
+        "no-op Lua completion is truthful ok"
+    );
+
+    adapter.reload("invalid", INVALID_CONFIG);
+    assert_eq!(
+        adapter.eval("workspace_mode 1 floating"),
+        "err rejected",
+        "rejected action must not report ok"
+    );
+    adapter.wait_log_contains(
+        "event workspace_mode result=rejected workspace=1 mode=floating accepted=0 rejected=1 uncertain=0",
+        "rejected invoke summary",
+    );
+    assert!(adapter
+        .log_text()
+        .contains("event window_action result=rejected reason=unknown_window"));
+
+    adapter.reload("partial", PARTIAL_CONFIG);
+    sess.ctl("omarchy-workspace 2");
+    sess.wait_status(
+        |s| s.get("workspace").map(String::as_str) == Some("2"),
+        T,
+        "workspace 2 before partial eval",
+    );
+    assert_eq!(
+        adapter.eval("workspace_mode 1 floating"),
+        "err partial",
+        "mixed accepted/rejected outcome must be partial"
+    );
+    sess.wait_status(
+        |s| s.get("workspace").map(String::as_str) == Some("1"),
+        T,
+        "partial invoke applied valid workspace focus",
+    );
+    adapter.wait_log_contains(
+        "event workspace_mode result=partial workspace=1 mode=floating accepted=1 rejected=1 uncertain=0",
+        "partial invoke summary",
+    );
+    assert!(adapter
+        .log_text()
+        .contains("event window_action op=focus_workspace result=ok"));
+
+    adapter.reload("lua_error", LUA_ERROR_CONFIG);
+    assert_eq!(
+        adapter.eval("workspace_mode 1 floating"),
+        "err lua_error",
+        "Lua error without accepted operations is lua_error"
+    );
+    adapter.wait_log_contains(
+        "event workspace_mode result=lua_error workspace=1 mode=floating accepted=0 rejected=0 uncertain=0",
+        "lua_error invoke summary",
+    );
+    assert!(!adapter.log_text().contains("hostile-secret-boom"));
+
+    // Lock precheck still refuses before the runtime is invoked.
+    let mut lock = LockFixtureClient::connect(&sess.lock_socket_path, true).expect("eval lock");
+    lock.lock_and_commit([0x12, 0x34, 0x56, 0xFF], 320, 240, T)
+        .expect("lock commit");
+    lock.wait_locked(T).expect("locked event");
+    assert_eq!(adapter.eval("workspace_mode 1 floating"), "err locked");
+    lock.unlock_and_destroy().expect("unlock");
+    sess.wait_status(
+        |s| s.get("lock_phase").is_some_and(|v| v == "unlocked"),
+        T,
+        "eval unlocked",
+    );
+    sess.quit();
+}
+
+#[cfg(feature = "lab-hooks")]
+#[test]
+fn external_adapter_workspace_mode_timeout_and_reload_cancel_are_truthful() {
+    const STALL_CONFIG: &str = "o = {}\nfunction o.workspace_mode(spec) while true do end end\n";
+    let mut sess = SessionProc::launch_wm(1000, 3000, None);
+    sess.wait_epoch_running(1, T);
+    let mut adapter = EvalAdapter::spawn(&sess, "stall", STALL_CONFIG);
+    let started = Instant::now();
+    assert_eq!(
+        adapter.eval("workspace_mode 1 floating"),
+        "err timeout_uncertain",
+        "invoke deadline must report bounded uncertainty"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(4),
+        "invoke timeout not bounded: {:?}",
+        started.elapsed()
+    );
+    adapter.wait_log_contains(
+        "event workspace_mode result=timeout_uncertain workspace=1 mode=floating accepted=0 rejected=0 uncertain=1",
+        "timeout_uncertain summary",
+    );
+
+    adapter.reload("stall2", STALL_CONFIG);
+    let started_before = adapter.log_count("event workspace_mode result=started");
+    let mut stream =
+        UnixStream::connect(&adapter.socket).expect("connect reload-cancel eval client");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .expect("reload-cancel read timeout");
+    stream
+        .write_all(b"workspace_mode 1 floating\n")
+        .expect("write reload-cancel request");
+    adapter.wait_log_count(
+        "event workspace_mode result=started",
+        started_before + 1,
+        "invoke started before reload",
+    );
+    adapter.send_stdin("reload");
+    adapter.wait_log_contains(
+        "event workspace_mode result=cancelled reason=reload workspace=1 mode=floating",
+        "reload cancellation summary",
+    );
+    let mut response = String::new();
+    stream
+        .read_to_string(&mut response)
+        .expect("read reload-cancel response");
+    assert_eq!(response.trim_end(), "err cancelled");
+    sess.quit();
+}
+
+#[cfg(feature = "lab-hooks")]
+#[test]
+fn external_adapter_eval_socket_receive_deadline_and_idle_behavior() {
+    const OK_CONFIG: &str = "o = {}\nfunction o.workspace_mode(spec) end\n";
+    let mut sess = SessionProc::launch_wm(1000, 3000, None);
+    sess.wait_epoch_running(1, T);
+    let adapter = EvalAdapter::spawn(&sess, "deadline", OK_CONFIG);
+    let socket = adapter.socket.clone();
+
+    // Stalled client (connect, send nothing) gets bounded err timeout, then a
+    // legitimate request is accepted.
+    let started = Instant::now();
+    let mut stalled = UnixStream::connect(&socket).expect("connect stalled eval client");
+    stalled
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .expect("stalled read timeout");
+    let mut out = String::new();
+    stalled
+        .read_to_string(&mut out)
+        .expect("read stalled eval response");
+    assert_eq!(out.trim_end(), "err timeout");
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed >= Duration::from_millis(200) && elapsed < Duration::from_secs(2),
+        "stalled receive deadline not bounded: {elapsed:?}"
+    );
+    adapter.wait_log_contains(
+        "event eval_request_rejected reason=receive_timeout",
+        "stalled receive timeout log",
+    );
+    assert_eq!(
+        adapter.eval("workspace_mode 1 floating"),
+        "ok",
+        "legitimate request after stalled client"
+    );
+
+    // Partial request without newline has the same bounded receive deadline.
+    let started = Instant::now();
+    let mut partial = UnixStream::connect(&socket).expect("connect partial eval client");
+    partial
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .expect("partial read timeout");
+    partial
+        .write_all(b"workspace_mode 1 ")
+        .expect("write partial eval request");
+    let mut out = String::new();
+    partial
+        .read_to_string(&mut out)
+        .expect("read partial eval response");
+    assert_eq!(out.trim_end(), "err timeout");
+    assert!(started.elapsed() < Duration::from_secs(2));
+    assert_eq!(
+        adapter.eval("workspace_mode 1 floating"),
+        "ok",
+        "legitimate request after partial client"
+    );
+
+    // Disconnect mid-request clears cleanly and a later request succeeds.
+    let mut dropped = UnixStream::connect(&socket).expect("connect dropping eval client");
+    dropped
+        .write_all(b"workspace_mode 1 ")
+        .expect("write dropping eval request");
+    drop(dropped);
+    adapter.wait_log_contains(
+        "event eval_request_rejected reason=disconnect",
+        "disconnect cleanup log",
+    );
+    assert_eq!(
+        adapter.eval("workspace_mode 1 floating"),
+        "ok",
+        "legitimate request after mid-request disconnect"
+    );
+
+    // Malformed/oversize/trailing inputs remain bounded malformed errors.
+    assert_eq!(
+        eval_raw_response(&socket, b"workspace_mode 1 bogus\n", true),
+        "err malformed"
+    );
+    assert_eq!(
+        eval_raw_response(&socket, b"workspace_mode 1 floating\nextra\n", true),
+        "err malformed"
+    );
+    assert_eq!(
+        eval_raw_response(&socket, &[b'a'; 200], true),
+        "err malformed"
+    );
+
+    // With no eval client the adapter stays poll-idle (no busy spin).
+    thread::sleep(Duration::from_millis(120));
+    let stat = |pid: u32| -> u64 {
+        let text = fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
+        let fields: Vec<&str> = text
+            .rsplit(')')
+            .next()
+            .unwrap_or("")
+            .split_whitespace()
+            .collect();
+        let utime = fields
+            .get(11)
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(0);
+        let stime = fields
+            .get(12)
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(0);
+        utime + stime
+    };
+    let pid = adapter.child.id();
+    let cpu_before = stat(pid);
+    thread::sleep(Duration::from_millis(400));
+    let cpu_after = stat(pid);
+    assert!(
+        cpu_after.saturating_sub(cpu_before) <= 5,
+        "idle eval adapter spin: {} ticks",
+        cpu_after.saturating_sub(cpu_before)
+    );
+    assert_eq!(adapter.eval("workspace_mode 1 floating"), "ok");
+    sess.quit();
 }
 
 #[cfg(feature = "lab-hooks")]

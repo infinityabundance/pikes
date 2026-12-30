@@ -15,14 +15,19 @@ use crate::protocol::{MAX_RULE_COORD, MAX_RULE_EXPR_BYTES, MAX_RULE_SIZE};
 pub const MAX_EXPR_TOKENS: usize = 64;
 pub const MAX_EXPR_DEPTH: usize = 16;
 pub const MAX_NUMBER_DIGITS: usize = 9;
+/// Distinguishable error when an expression reads `window_w`/`window_h` but
+/// the window's real dimensions are not known yet. Callers defer or count an
+/// explicit unsupported result instead of silently substituting zero.
+pub const WINDOW_SIZE_UNKNOWN: &str = "window_size_unknown";
 
-/// Inputs available to a rule size/move expression.
+/// Inputs available to a rule size/move expression. Window dimensions are
+/// optional: `None` makes any read of `window_w`/`window_h` fail with
+/// [`WINDOW_SIZE_UNKNOWN`].
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct ExprVars {
     pub monitor_w: f64,
     pub monitor_h: f64,
-    pub window_w: f64,
-    pub window_h: f64,
+    window: Option<(f64, f64)>,
 }
 
 impl ExprVars {
@@ -30,9 +35,33 @@ impl ExprVars {
         Self {
             monitor_w,
             monitor_h,
-            window_w,
-            window_h,
+            window: Some((window_w, window_h)),
         }
+    }
+
+    /// Monitor dimensions with unknown window dimensions.
+    pub fn unknown_window(monitor_w: f64, monitor_h: f64) -> Self {
+        Self {
+            monitor_w,
+            monitor_h,
+            window: None,
+        }
+    }
+
+    /// Monitor and optional real window logical dimensions.
+    pub fn with_window(monitor_w: f64, monitor_h: f64, window: Option<(u32, u32)>) -> Self {
+        match window {
+            Some((w, h)) => Self::new(monitor_w, monitor_h, f64::from(w), f64::from(h)),
+            None => Self::unknown_window(monitor_w, monitor_h),
+        }
+    }
+
+    pub fn window_w(&self) -> Option<f64> {
+        self.window.map(|(w, _)| w)
+    }
+
+    pub fn window_h(&self) -> Option<f64> {
+        self.window.map(|(_, h)| h)
     }
 }
 
@@ -252,8 +281,14 @@ impl<'a> Parser<'a> {
             Token::Ident(name) => match name {
                 "monitor_w" => Ok(self.vars.monitor_w),
                 "monitor_h" => Ok(self.vars.monitor_h),
-                "window_w" => Ok(self.vars.window_w),
-                "window_h" => Ok(self.vars.window_h),
+                "window_w" => self
+                    .vars
+                    .window_w()
+                    .ok_or_else(|| WINDOW_SIZE_UNKNOWN.to_string()),
+                "window_h" => self
+                    .vars
+                    .window_h()
+                    .ok_or_else(|| WINDOW_SIZE_UNKNOWN.to_string()),
                 "min" | "max" => {
                     if self.advance() != Some(Token::LParen) {
                         return Err("expression function requires (".to_string());

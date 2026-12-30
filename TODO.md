@@ -1,4 +1,4 @@
-# Pikes × Omarchy remaining programme (post-D212)
+# Pikes × Omarchy remaining programme (post-D213)
 
 This is the concise, honest remaining-work tracker for the pinned Omarchy
 Quattro programme. It does **not** replace the source-derived consumer matrix:
@@ -8,18 +8,21 @@ with contracts in [`docs/contracts.md`](docs/contracts.md) and the
 Laboratory/Target profiles and gates in
 [`docs/compatibility-profile.md`](docs/compatibility-profile.md).
 
-**Status today (D212):** bounded software-headless laboratory implementation
+**Status today (D213):** bounded software-headless laboratory implementation
 only; drop-in compatibility is a target and all Target gates remain
 **OPEN / NOT MET**. The working-day court
 (`./lab/run working-day-court`, `tests/working_day_court.rs`) records
-**32 PASS / 12 SKIP / 6 BLOCKED / 0 FAIL** across 50 scenarios, all PASS lines
+**34 PASS / 12 SKIP / 6 BLOCKED / 0 FAIL** across 52 scenarios, all PASS lines
 labeled `claim=pikes_only` software-headless 320x240. Default suite is
-**690 passed / 0 failed / 55 ignored**. D212 closes the reviewer P0/P1
+**694 passed / 0 failed / 55 ignored**. D212 closed the reviewer P0/P1
 interaction items lock `solitaryBlockedBy` reporting, tiled/floating pointer
 click/hover focus (`follow_mouse=1`), stock key repeat 40/250 and keymap-derived
-Num Lock default; the rest of the mandatory D211 programme remains open.
-Evidence: [`docs/evidence.md` D212](docs/evidence.md), contracts §112,
-decisions D212. No claim of differential Hyprland parity, stock Omarchy
+Num Lock default. D213 closes the truthful Lua action acknowledgement/eval
+receive deadline/window-rule dimension correctness items below; the rest of
+the mandatory D211 programme (including named/runtime rules, differential
+Hyprland rounding reference, scrolling layout, visuals, ecosystem/certification)
+remains open. Evidence: [`docs/evidence.md` D213](docs/evidence.md), contracts
+§113, decisions D213. No claim of differential Hyprland parity, stock Omarchy
 certification, physical GPU/DRM/seat/login, or browser/portal/service
 compatibility.
 
@@ -133,18 +136,44 @@ better execution. Razor-thin is the implementation, not the experience.
   QT_QPA_PLATFORMTHEME, MOZ_ENABLE_WAYLAND, ELECTRON_OZONE_PLATFORM_HINT,
   OZONE_PLATFORM, XDG_SESSION_TYPE, XDG_CURRENT_DESKTOP, XDG_SESSION_DESKTOP,
   XCOMPOSEFILE, OMARCHY_PATH, PATH) rather than only recording them.
-- [ ] **P1 Lua action acknowledgement and bounded execution:** invocation results
-  must distinguish successful completion, rejection, partial application,
-  cancellation and timeout-uncertain completion; rejected authority operations
-  must not be reported as success; never claim atomic rollback of external Lua
-  filesystem operations.
-- [ ] **P1 eval socket lifecycle:** bounded request-receive deadline for idle/
-  partial clients; test stalled client, partial request, disconnect and a
-  subsequent legitimate request.
-- [ ] **P1 window-rule evaluation correctness:** never substitute zero for
-  unknown `window_w`/`window_h`; use actual dimensions when available, defer
-  evaluation when unknown, explicitly report unsupported results (never wrong
-  positions); differential rounding/geometry tests against pinned Hyprland.
+- [x] **P1 Lua action acknowledgement and bounded execution (D213).**
+  Per-invocation `ActionCounts` (`accepted`/`rejected`/`uncertain`) now
+  classify authority ctl `ok`/no-op, bounded non-`ok`/local/shim rejections,
+  transport/timeout/runtime-loss uncertainty and Lua errors, returning the
+  closed truthful eval token set (`ok`, `err rejected`, `err partial`,
+  `err lua_error`, `err uncertain`, `err partial_uncertain`,
+  `err timeout_uncertain`, `err cancelled`, plus existing setup/refusal
+  tokens); `err rejected`/`err partial`/`err lua_error`/`err timeout_uncertain`/
+  `err cancelled` are exercised with custom configs and real Lua 5.5.1.
+  `hyprctl eval` succeeds only on exact `ok`, and the stock workspace-layout
+  toggle writes no mode file on failed eval. No atomic rollback of partial
+  authority operations or external Lua filesystem effects is claimed; partial
+  application can persist. Ordinary callbacks keep their protocol and log a
+  bounded `callback_actions` summary; missing callbacks stay distinct.
+- [x] **P1 eval socket lifecycle (D213).** `EvalClient` now carries a 300 ms
+  accept-to-complete-request receive deadline checked in `service_eval` and
+  included in `next_poll_timeout` (no busy-spin). Expiry logs bounded
+  `eval_request_rejected reason=receive_timeout`, best-effort replies
+  `err timeout` and clears the client; disconnect clears cleanly
+  (`reason=disconnect`); malformed/oversize/trailing remain `err malformed`.
+  Tests cover stalled client, partial prefix, mid-request disconnect,
+  subsequent legitimate request and poll-idle CPU.
+- [x] **P1 window-rule evaluation correctness (D213, bounded deferral).**
+  `ExprVars` has typed optional window dimensions; reading `window_w`/
+  `window_h` while unknown returns `WINDOW_SIZE_UNKNOWN` rather than zero.
+  `policy.rs` resolves size before move, uses resolved size or actual dims,
+  marks closed `deferred` results, and never emits guessed coordinates/sizes.
+  Post-map/tag requests carry real inner logical dimensions from
+  `Wm::rect_for`; pre-map requests explicitly carry `- -` unknown; legacy
+  wire forms stay accepted. Pre-map `deferred` schedules at most one bounded
+  post-map re-evaluation; resolved floating size/move/center applies only
+  while the window remains present/unlocked/same generation/connection/
+  workspace, otherwise explicit `adapter_policy_unsupported` is counted.
+  Lock/worker-SIGKILL/destroy/move-away safety and real foot final geometry
+  `67,10,213x160` are proven. **Still open:** differential rounding/geometry
+  against a live pinned Hyprland reference (no live reference in this lab;
+  deterministic round-half-away-from-zero remains documented), and the next
+  item's named/runtime rules, match keys and unsupported rule fields.
 - [ ] **P1 named/runtime window rules:** creation, replacement and removal at
   runtime (`name`, `enabled`), `workspace` range and `modal` match keys, `workspace`
   move property, `keep_aspect_ratio`, `no_dim`, `no_follow_mouse`,
@@ -778,6 +807,24 @@ authority `WmCommand` reducer and stay inside budgets.
   `claim=differential_reference` lines, and a 30-second demo after
   representative workflows pass. Current D192 artifact runs at least twice
   deterministically in the bounded lab and records peak memory/oom_kill.
+
+## Verification snapshot (D213, bounded lab)
+
+- `doctor-1798615394` PASS: `memory.max=17179869184`, swap 0, oom_kill=0,
+  2 CPUs, 256 PIDs; `fmt-fix-1798615756`/`fmt-1798615760`/`clippy-1798615763`
+  PASS.
+- D213 truthful Lua ack/eval deadline/rule dimensions:
+  `test-1798615918` **694/0/55** (peak 417,837,056 B, 57 s);
+  `working-day-court-1798615765`/`-1798615805` **34/12/6/0 across 52**
+  (`window_rule_deferred` geometry `67,10,213x160` and deferred request
+  `213x160`; `workspace_mode_ack_truthful` `err rejected` and no mode file);
+  `lua-adapter-court-1798615470` 6/0; `usability-court-1798615485` PASS;
+  `omarchy-court-1798615615` 9/0; `lock-court-1798615702` 4/0;
+  `budget-1798615837` PASS (authority 47,621/48,500 SLOC, adapter Rust
+  11,154/11,400, Lua shim 1,896/1,935 unchanged, deployment 65,241/66,000,
+  peak 1,205,284,864 B) and `footprint-1798615906` `budget_verdict=yes`
+  (peak 89,325,568 B, baseline RSS 4,952/6,144 KiB); all oom_kill=0, deps
+  64/70/125, `prod_diagnose_bytes=1815`, `field_count=76`.
 
 ## Verification snapshot (D212, bounded lab)
 

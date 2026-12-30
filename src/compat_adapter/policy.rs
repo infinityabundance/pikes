@@ -70,6 +70,7 @@ fn resolve_size(
     props: Option<&RuleProps>,
     vars: &ExprVars,
     unsupported: &mut u32,
+    deferred: &mut bool,
 ) -> Option<(u32, u32)> {
     let props = props?;
     if let Some(size) = props.size {
@@ -78,6 +79,10 @@ fn resolve_size(
     let expr = props.size_expr.as_ref()?;
     match rule_expr::evaluate_size_pair(expr, vars) {
         Ok(size) => Some(size),
+        Err(error) if error == rule_expr::WINDOW_SIZE_UNKNOWN => {
+            *deferred = true;
+            None
+        }
         Err(_) => {
             *unsupported = unsupported.saturating_add(1);
             None
@@ -89,6 +94,7 @@ fn resolve_move(
     props: Option<&RuleProps>,
     vars: &ExprVars,
     unsupported: &mut u32,
+    deferred: &mut bool,
 ) -> Option<(i32, i32)> {
     let props = props?;
     if let Some(move_to) = props.move_to {
@@ -97,6 +103,10 @@ fn resolve_move(
     let expr = props.move_expr.as_ref()?;
     match rule_expr::evaluate_move_pair(expr, vars) {
         Ok(move_to) => Some(move_to),
+        Err(error) if error == rule_expr::WINDOW_SIZE_UNKNOWN => {
+            *deferred = true;
+            None
+        }
         Err(_) => {
             *unsupported = unsupported.saturating_add(1);
             None
@@ -162,26 +172,41 @@ pub fn evaluate_request(
     let Some(monitor) = request.monitor else {
         return Err("missing_monitor");
     };
-    Ok(evaluate_with_tags(
+    Ok(evaluate_with_tags_window(
         rules,
         &request.class,
         &request.title,
         &request.tags,
         monitor,
+        request.window,
     ))
 }
 
 /// Evaluate ordered rules seeded with existing dynamic authority tags
 /// (post-map rule re-evaluation after tag changes). Seed tags participate in
 /// `match.tag` and are retained; rule-applied tags accumulate as usual.
-/// Size resolves before move so move expressions see the resolved window size
-/// (`window_w`/`window_h`, default 0 when no size property exists).
-pub fn evaluate_with_tags<'a>(
-    rules: &'a [CompiledRule],
+/// Size resolves before move so move expressions see the resolved window size.
+/// Expressions that read `window_w`/`window_h` while the window dimensions are
+/// unknown never substitute zero: they defer and leave the property unset.
+pub fn evaluate_with_tags(
+    rules: &[CompiledRule],
     class: &str,
     title: &str,
     initial_tags: &[String],
     monitor: (u32, u32),
+) -> PolicyResult {
+    evaluate_with_tags_window(rules, class, title, initial_tags, monitor, None)
+}
+
+/// Evaluate ordered rules with optional real logical window dimensions.
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_with_tags_window(
+    rules: &[CompiledRule],
+    class: &str,
+    title: &str,
+    initial_tags: &[String],
+    monitor: (u32, u32),
+    window: Option<(u32, u32)>,
 ) -> PolicyResult {
     let mut result = PolicyResult::default();
     for tag in initial_tags {
@@ -199,8 +224,8 @@ pub fn evaluate_with_tags<'a>(
     let mut override_active: Option<u16> = None;
     let mut override_inactive: Option<u16> = None;
     let mut any_opacity = false;
-    let mut size_rule: Option<&'a RuleProps> = None;
-    let mut move_rule: Option<&'a RuleProps> = None;
+    let mut size_rule: Option<&RuleProps> = None;
+    let mut move_rule: Option<&RuleProps> = None;
     for rule in rules {
         if let Some(matcher) = &rule.class {
             if !matcher.is_full_match(class).unwrap_or(false) {
@@ -281,14 +306,28 @@ pub fn evaluate_with_tags<'a>(
         result.unsupported = result.unsupported.saturating_add(props.unsupported);
     }
     let (monitor_w, monitor_h) = (f64::from(monitor.0), f64::from(monitor.1));
-    let size_vars = ExprVars::new(monitor_w, monitor_h, 0.0, 0.0);
-    let resolved_size = resolve_size(size_rule, &size_vars, &mut result.unsupported);
+    let window = window.filter(|(w, h)| *w > 0 && *h > 0);
+    let size_vars = ExprVars::with_window(monitor_w, monitor_h, window);
+    let mut deferred = false;
+    let resolved_size = resolve_size(
+        size_rule,
+        &size_vars,
+        &mut result.unsupported,
+        &mut deferred,
+    );
     result.size = resolved_size;
-    let (window_w, window_h) = resolved_size
-        .map(|(w, h)| (f64::from(w), f64::from(h)))
-        .unwrap_or((0.0, 0.0));
-    let move_vars = ExprVars::new(monitor_w, monitor_h, window_w, window_h);
-    result.move_to = resolve_move(move_rule, &move_vars, &mut result.unsupported);
+    // A resolved size property (literal or expression, including a later
+    // deferred resolution) defines `window_w`/`window_h` for move; otherwise
+    // use the authoritative real window dimensions when available.
+    let move_window = resolved_size.or(window);
+    let move_vars = ExprVars::with_window(monitor_w, monitor_h, move_window);
+    result.move_to = resolve_move(
+        move_rule,
+        &move_vars,
+        &mut result.unsupported,
+        &mut deferred,
+    );
+    result.deferred = deferred;
     if any_opacity {
         result.opacity = Some((
             override_active.or(base_active).unwrap_or(MAX_OPACITY_MILLI),

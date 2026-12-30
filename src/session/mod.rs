@@ -693,12 +693,15 @@ struct PendingMap {
     hierarchy: bool,
 }
 
-/// One bounded post-map rule re-evaluation staged after a tag change.
+/// One bounded post-map rule re-evaluation staged after a tag change or as a
+/// single deferred pre-map placement resolution when window dimensions arrive.
 struct PendingEval {
     key: SurfaceKey,
     token: u64,
     generation: u64,
     deadline: Instant,
+    workspace: Option<usize>,
+    placement: bool,
 }
 
 /// Lifecycle state of one bounded control-plane transaction record.

@@ -63,6 +63,7 @@ pub(super) struct PolicyReply {
     pub generation: u64,
     pub policy: WindowPolicy,
     pub unsupported: u32,
+    pub deferred: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -398,7 +399,7 @@ fn parse_policy_move(raw: &str) -> Option<(i32, i32)> {
 
 fn parse_policy_reply_line(line: &str) -> Option<PolicyReply> {
     let fields: Vec<&str> = line.split_whitespace().collect();
-    if !matches!(fields.len(), 12 | 14 | 15) || fields[0] != "policy" {
+    if !matches!(fields.len(), 12 | 14 | 15 | 16) || fields[0] != "policy" {
         return None;
     }
     let token = parse_positive(fields[1])?;
@@ -493,8 +494,13 @@ fn parse_policy_reply_line(line: &str) -> Option<PolicyReply> {
     } else {
         None
     };
-    let pinned = if fields.len() == 15 {
+    let pinned = if fields.len() >= 15 {
         flag(fields[14])?
+    } else {
+        false
+    };
+    let deferred = if fields.len() == 16 {
+        flag(fields[15])?
     } else {
         false
     };
@@ -514,6 +520,7 @@ fn parse_policy_reply_line(line: &str) -> Option<PolicyReply> {
             pinned,
         },
         unsupported,
+        deferred,
     })
 }
 
@@ -724,11 +731,12 @@ impl AdapterBridge {
         monitor_h: u32,
     ) -> bool {
         self.queue_policy_line(
-            token, generation, workspace, class, title, None, monitor_w, monitor_h,
+            token, generation, workspace, class, title, None, monitor_w, monitor_h, None,
         )
     }
 
-    /// Queue a tag-seeded post-map rule re-evaluation request.
+    /// Queue a tag-seeded post-map rule re-evaluation request carrying the
+    /// window's actual logical dimensions when the authority knows them.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn queue_policy_eval_request(
         &mut self,
@@ -740,6 +748,7 @@ impl AdapterBridge {
         tags: &[String],
         monitor_w: u32,
         monitor_h: u32,
+        window: Option<(u32, u32)>,
     ) -> bool {
         self.queue_policy_line(
             token,
@@ -750,6 +759,7 @@ impl AdapterBridge {
             Some(tags),
             monitor_w,
             monitor_h,
+            window,
         )
     }
 
@@ -764,6 +774,7 @@ impl AdapterBridge {
         tags: Option<&[String]>,
         monitor_w: u32,
         monitor_h: u32,
+        window: Option<(u32, u32)>,
     ) -> bool {
         if generation == 0 || workspace == 0 || workspace > MAX_POLICY_WORKSPACE {
             return false;
@@ -775,6 +786,15 @@ impl AdapterBridge {
         {
             return false;
         }
+        let (ww, wh) = match window {
+            Some((w, h))
+                if w > 0 && h > 0 && w <= MAX_POLICY_MONITOR_DIM && h <= MAX_POLICY_MONITOR_DIM =>
+            {
+                (w.to_string(), h.to_string())
+            }
+            Some(_) => return false,
+            None => ("-".to_string(), "-".to_string()),
+        };
         let (Some(class_hex), Some(title_hex)) = (hex_text(class, 64), hex_text(title, 128)) else {
             return false;
         };
@@ -794,12 +814,12 @@ impl AdapterBridge {
                     return false;
                 };
                 format!(
-                    "policy? {token} {generation} {workspace} {class_hex} {title_hex} {tags_hex} {monitor_w} {monitor_h}\n"
+                    "policy? {token} {generation} {workspace} {class_hex} {title_hex} {tags_hex} {monitor_w} {monitor_h} {ww} {wh}\n"
                 )
             }
             None => {
                 format!(
-                    "policy? {token} {generation} {workspace} {class_hex} {title_hex} {monitor_w} {monitor_h}\n"
+                    "policy? {token} {generation} {workspace} {class_hex} {title_hex} {monitor_w} {monitor_h} {ww} {wh}\n"
                 )
             }
         };

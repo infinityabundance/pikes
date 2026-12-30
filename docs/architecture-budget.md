@@ -4064,3 +4064,59 @@ D56/D58/D59/D61/D62/D63/D64/D65/D66/D67/D68/D73/D82/D83/D84/D85/D86/D87/D88/D89/
   minification, and no new dependency/package was added. Details in
   `docs/decisions.md` D212, `docs/evidence.md` D212 and `docs/contracts.md`
   §112.
+
+## D213 measured addition — truthful Lua acknowledgements, eval deadlines and deferred rule dimensions
+
+- **Scope.** Closed per-invocation action accounting and truthful eval tokens in
+  `src/bin/pikes-compat-lua.rs`; 300 ms bounded eval request-receive deadline
+  in `EvalClient`/`service_eval`/`next_poll_timeout`; typed unknown window
+  dimensions in `src/compat_adapter/rule_expr.rs` and `policy.rs`; optional
+  10/11-field policy request dimensions and 16-field deferred result in
+  `protocol.rs`/`session/adapter_ipc.rs`; one bounded deferred post-map
+  eval/placement path in `src/session/wm.rs` + `src/core/wm.rs` with two
+  `PendingEval` bookkeeping fields in `src/session/mod.rs`. No Lua shim change,
+  no new crate/dependency/package, no image build and no diagnose schema change
+  (`field_count=76`).
+- **Consolidation before measurement.** Shared the policy-request encoder in
+  `protocol.rs` (legacy 8/9 and new 10/11-field forms share one path) and the
+  pending-eval drop helper in `session/wm.rs`; `hl_shim.lua` stayed at 1,896
+  lines and was not split.
+- **Measured fresh bounded lab (`doctor-1798615394` PASS
+  `memory.max=17179869184`; `budget-1798615837` PASS `budget_verdict=PASS`,
+  peak 1,205,284,864 B, 69 s, oom_kill=0; `footprint-1798615906`
+  `budget_verdict=yes`, peak 89,325,568 B; `test-1798615918` **694/0/55**,
+  peak 417,837,056 B, 57 s; `working-day-court-1798615765` / `-1798615805`
+  **34/12/6/0 across 52**, peaks 411,267,072 / 348,262,400 B;
+  `lua-adapter-court-1798615470` 6/0; `usability-court-1798615485` PASS, peak
+  388,030,464 B; `omarchy-court-1798615615` 9/0, peak 169,672,704 B;
+  `lock-court-1798615702` 4/0; all oom_kill=0, swap 0, 2 CPUs, 256 PIDs).**
+  Authority **47,621/48,500 SLOC** in 49 files (`session/mod.rs` raw
+  6,911/6,920; `core/wm.rs` 3,044; `session/adapter_ipc.rs` 2,279;
+  `session/wm.rs` 1,372); adapter Rust **11,154/11,400**
+  (`pikes-compat-lua.rs` 2,924, `protocol.rs` 2,629, `hypr_ipc.rs` 1,459,
+  `pikes-compat-hypr.rs` 1,440, `state.rs` 1,020, `hyprctl.rs` 580,
+  `rule_match.rs` 356, `rule_expr.rs` 323, `policy.rs` 307, `ctl.rs` 116); Lua
+  shim **1,896/1,935** lines in the single unchanged file; renderer 2,032/2,075;
+  nested 1,268/1,300; client presentation 3,166/3,300; deployment
+  **65,241/66,000** SLOC (47,621+2,032+1,268+11,154+3,166). Authority
+  unstripped **37,712,792/38,100,000 B** and stripped **4,446,904/4,470,000 B**;
+  deployment stripped **6,170,536/6,210,000 B**; Lua adapter unstripped
+  **5,961,464/6,080,000 B** and stripped **1,074,608/1,100,000 B**; Hyprland
+  adapter unstripped **2,627,184/2,650,000 B** and stripped **649,024/660,000 B**;
+  ready RSS 4,900/6,144 KiB (budget) and baseline 4,952/6,144 KiB (footprint);
+  idle CPU 0 ns / 0 ctx; deps 64 normal / 70 all / 125 lock;
+  `prod_diagnose_bytes=1815`; `field_count=76`.
+- **Deliberate measured ceiling revisions (~1.8–2.2% headroom).**
+  `SOURCE_TOTAL_SLOC_BUDGET` 47,600 -> **48,500** (47,621 measured, 879
+  headroom) for the necessary authority deferred placement + real-dimension
+  policy accounting, and `ADAPTER_RUST_SLOC_BUDGET` 11,050 -> **11,400**
+  (11,154 measured, 246 headroom) for the truthful invocation accounting,
+  eval receive deadline, typed unknown-dimension evaluation and policy wire
+  fields. Every other ceiling (session raw lines, core/control module,
+  `session/mod.rs` raw 6,911/6,920, Lua shim, renderer, nested presenter,
+  client presentation, deployment SLOC **65,241/66,000**, authority/adapter/
+  deployment binaries, RSS, idle CPU, dependencies) is unchanged and passing.
+  No code was moved/excluded, no Lua file split, no minification, no new
+  crate/dependency/package and no diagnose schema field. Details in
+  `docs/decisions.md` D213, `docs/evidence.md` D213 and `docs/contracts.md`
+  §113.

@@ -8382,6 +8382,208 @@ hl.on("window.destroy", function(window) end)
         "scenario=workspace_modes_scrolling result=SKIP reason=scrolling and other non-dwindle tiled layouts are not implemented by the bounded authority; o.workspace_mode mode=scrolling and the stock toggle are refused with bounded err unsupported_layout and no mode file or layout is faked. Dynamic runtime hl.window_rule/sync_open_rules, first-frame open rules and cascade offset after reload, runtime hl.config/shadow/opacity visual effects and titlebars remain deferred and are counted/ignored rather than approximated claim=pikes_only".to_string(),
     );
 
+    // --- D11: bounded deferred window-rule placement with real dimensions (D213) ---
+    let t_deferred = Instant::now();
+    ctl_ok(&sess, "omarchy-workspace 1");
+    wait_until(
+        || {
+            let status = sess.status();
+            status.get("workspace").map(String::as_str) == Some("1")
+                && status.get("wm_windows").map(String::as_str) == Some("0")
+                && status.get("wm_special_active").map(String::as_str) == Some("-")
+        },
+        T,
+        "clean workspace for D213 deferred rule",
+    )
+    .expect("clean workspace for D213 deferred rule");
+    wait_quiet(&sess, "pre D213 deferred rule quiet");
+    let deferred_config = "hl.config({ general = { gaps_in = 0, gaps_out = 0, border_size = 0 } })\n\
+hl.window_rule({ match = { class = \"deferred-foot\" }, float = true, border_size = 0, move = { \"(monitor_w-window_w-40)\", \"(monitor_h*0.04)\" } })\n";
+    let deferred_installs = lua_log_count(&lua_log, "event install_ok reload=1");
+    fs::write(&lua_fx.config, deferred_config).expect("write D213 deferred config");
+    lua.send_line("reload");
+    wait_until(
+        || lua_log_count(&lua_log, "event install_ok reload=1") > deferred_installs,
+        T,
+        "D213 deferred rule install",
+    )
+    .expect("D213 deferred rule install");
+    sess.wait_status(
+        |s| {
+            s.get("adapter_rules").map(String::as_str) == Some("1")
+                && s.get("adapter_installs_rejected").map(String::as_str) == Some("0")
+        },
+        T,
+        "D213 deferred rule ready",
+    );
+    let mut d213_foot = spawn_terminal_keys_app(
+        &sess,
+        &terminal_bin,
+        "d213-deferred-foot",
+        Some("deferred-foot"),
+    );
+    wait_terminal_ready(&mut d213_foot, APP_T);
+    let d213_entry = wait_window(&sess, "deferred-foot", APP_T);
+    let d213_key = str_field(&d213_entry, "key").to_string();
+    wait_until(
+        || {
+            parse_wm_layout(&sess.status()).is_ok_and(|layout| {
+                layout.iter().any(|entry| {
+                    entry.key() == d213_key
+                        && entry.visible
+                        && (entry.x, entry.y, entry.tile_w, entry.tile_h) == (67, 10, 213, 160)
+                        && entry.configured_w == 213
+                        && entry.configured_h == 160
+                })
+            })
+        },
+        APP_T,
+        "D213 deferred expression placement applied with real dimensions",
+    )
+    .unwrap_or_else(|e| {
+        panic!(
+            "{e}; layout={:?} log={}",
+            parse_wm_layout(&sess.status()),
+            bounded(&lua.log_text())
+        )
+    });
+    wait_log_contains(
+        &lua_log,
+        "event policy token=",
+        "D213 policy evaluation log",
+    );
+    let d213_log = lua.log_text();
+    assert!(
+        d213_log.contains("deferred=1 window=-") && d213_log.contains("deferred=0 window=213x160"),
+        "D213 deferred policy log missing: {}",
+        bounded(&d213_log)
+    );
+    assert!(
+        !parse_wm_layout(&sess.status())
+            .unwrap()
+            .iter()
+            .any(|e| e.key() == d213_key && e.x == 107),
+        "D213 zero-window coordinate must never be applied"
+    );
+    let d213_pre = wait_quiet(&sess, "D213 pre-kill quiet");
+    let d213_pre_layout = parse_wm_layout(&sess.status()).expect("D213 pre-kill layout");
+    let d213_pre_epoch: u64 = d213_pre["epoch"].parse().expect("D213 pre epoch");
+    let d213_pre_pid = d213_pre["worker_pid"].clone();
+    sess.kill_worker(Signal::KILL);
+    let d213_recovered = sess.wait_status(
+        |s| {
+            s.get("phase").is_some_and(|v| v == "running")
+                && s.get("epoch")
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .is_some_and(|v| v > d213_pre_epoch)
+                && s.get("restoring").is_some_and(|v| v == "0")
+                && s.get("in_flight").is_some_and(|v| v == "0")
+                && s.get("pending_callbacks").is_some_and(|v| v == "0")
+        },
+        STEP_BOUND,
+        "D213 worker recovery with deferred placement",
+    );
+    let d213_geom = |layout: &[WmLayoutEntry]| {
+        layout
+            .iter()
+            .map(|e| {
+                (
+                    e.workspace,
+                    e.x,
+                    e.y,
+                    e.tile_w,
+                    e.tile_h,
+                    e.configured_w,
+                    e.configured_h,
+                    e.visible,
+                    e.focused,
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        d213_geom(&parse_wm_layout(&d213_recovered).expect("D213 recovered layout")),
+        d213_geom(&d213_pre_layout)
+    );
+    assert_eq!(d213_pre_layout.len(), 1);
+    assert_ne!(
+        d213_recovered["worker_pid"], d213_pre_pid,
+        "D213 worker pid must change"
+    );
+    assert!(lua.alive(), "D213 Lua adapter exited");
+    d213_foot.terminate();
+    wait_until(
+        || sess.status().get("wm_windows").map(String::as_str) == Some("0"),
+        T,
+        "D213 client retired",
+    )
+    .expect("D213 client retired");
+    lines.push(format!(
+        "scenario=window_rule_deferred result=PASS claim=pikes_only adapter=pikes-compat-lua+lua-5.5.1 real=foot-{foot_version} rule=deferred-foot pre_map_window_unknown=true deferred_request=213x160 resolved_move=67,10 geometry=67,10,213x160 configured=213x160 wrong_zero_coord_absent=true worker_kill_preserved=true worker_pid_changed=true ms={}",
+        t_deferred.elapsed().as_millis()
+    ));
+
+    // --- D12: truthful workspace-mode acknowledgements and stock-script refusal (D213) ---
+    let t_ack = Instant::now();
+    let ack_installs = lua_log_count(&lua_log, "event install_ok reload=1");
+    let ack_invalid = "o = {}\nfunction o.workspace_mode(spec)\n  hl.dispatch(hl.dsp.window.tag({ tag = \"+bad\", window = \"address:0xdeadbeef\" }))\nend\n";
+    fs::write(&lua_fx.config, ack_invalid).expect("write D213 truthful ack config");
+    lua.send_line("reload");
+    wait_until(
+        || lua_log_count(&lua_log, "event install_ok reload=1") > ack_installs,
+        T,
+        "D213 truthful ack config install",
+    )
+    .expect("D213 truthful ack config install");
+    sess.wait_status(
+        |s| s.get("adapter_installs_rejected").map(String::as_str) == Some("0"),
+        T,
+        "D213 truthful ack install accepted",
+    );
+    let ack_sig = "d213-ack";
+    let mut d213_ack_hypr = HyprAdapterProc::spawn(&sess, ack_sig);
+    assert_eq!(d213_ack_hypr.request("j/status"), HYPR_STATUS_JSON);
+    let _ = fs::remove_dir_all(&d210_layout_dir);
+    let ack_eval = run_ctx_tool(
+        &d210_ctx,
+        &d210_hyprctl,
+        &[
+            "eval",
+            "o.workspace_mode({ workspace = \"1\", mode = \"floating\" })",
+        ],
+        None,
+        Some(ack_sig),
+    );
+    assert!(
+        !ack_eval.success
+            && ack_eval.stdout.is_empty()
+            && ack_eval.stderr.starts_with("pikes-compat-hypr: ")
+            && ack_eval.stderr.len() <= 300
+            && ack_eval.stderr.contains("err rejected"),
+        "D213 rejected eval bounded failure: stdout={:?} stderr={:?}",
+        bounded(&ack_eval.stdout),
+        bounded(&ack_eval.stderr)
+    );
+    let ack_toggle = run_script_tool(
+        &d210_ctx,
+        &lua_fx.home,
+        &d210_toggle,
+        &["floating"],
+        ack_sig,
+    );
+    assert!(
+        !d210_layout_dir.join("1.lua").exists(),
+        "D213 reject must not save a workspace mode file: stdout={:?} stderr={:?}",
+        bounded(&ack_toggle.stdout),
+        bounded(&ack_toggle.stderr)
+    );
+    assert!(lua.alive(), "D213 Lua adapter exited after truthful ack");
+    d213_ack_hypr.terminate();
+    lines.push(format!(
+        "scenario=workspace_mode_ack_truthful result=PASS claim=pikes_only adapter=pikes-compat-lua+lua-5.5.1 shim=private_path_hyprctl invalid_action=err_rejected eval_rejected_bounded=true stock_toggle_no_file=true ms={}",
+        t_ack.elapsed().as_millis()
+    ));
+
     lua.terminate();
     sess.quit();
 }
@@ -11882,7 +12084,7 @@ fn omarchy_working_day_court_summary() {
         summary.push('\n');
     }
     write_text_artifact(&summary);
-    assert_eq!(pass, 32, "expected 32 PASS scenarios, got {pass}");
+    assert_eq!(pass, 34, "expected 34 PASS scenarios, got {pass}");
     assert!(skip >= 4, "expected honest SKIP lines");
     assert!(blocked >= 5, "expected honest BLOCKED lines");
     assert!(
