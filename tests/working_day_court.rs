@@ -12221,11 +12221,14 @@ fn run_lock_reporting_scenario(lines: &mut Vec<String>) {
 
 const WORKING_DAY_MANIFEST: &str =
     include_str!("../lab/compat-requirements/working-day-manifest.tsv");
-const WORKING_DAY_MANIFEST_HEADER: [&str; 5] = [
+const WORKING_DAY_MANIFEST_HEADER: [&str; 8] = [
     "scenario",
     "min_verdict",
     "category",
     "requirement",
+    "classification",
+    "implementation",
+    "environment",
     "reason",
 ];
 const WORKING_DAY_MANIFEST_REQUIREMENTS: [&str; 5] = [
@@ -12235,6 +12238,18 @@ const WORKING_DAY_MANIFEST_REQUIREMENTS: [&str; 5] = [
     "not_executed_side_effect",
     "reference_unavailable",
 ];
+const WORKING_DAY_CLASSIFICATIONS: [&str; 7] = [
+    "Verified parity",
+    "Implemented",
+    "Partial",
+    "Missing",
+    "Environment blocked",
+    "Unverified",
+    "Not applicable",
+];
+const WORKING_DAY_IMPLEMENTATIONS: [&str; 4] =
+    ["Implemented", "Partial", "Missing", "Not applicable"];
+const WORKING_DAY_ENVIRONMENTS: [&str; 3] = ["Environment blocked", "Unverified", "Not applicable"];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum WorkingDayVerdict {
@@ -12271,6 +12286,9 @@ struct WorkingDayManifestEntry {
     min_verdict: WorkingDayVerdict,
     category: String,
     requirement: String,
+    classification: String,
+    implementation: String,
+    environment: String,
     reason: String,
 }
 
@@ -12299,9 +12317,9 @@ fn parse_working_day_manifest(text: &str) -> Result<Vec<WorkingDayManifestEntry>
             seen_header = true;
             continue;
         }
-        if fields.len() != 5 {
+        if fields.len() != 8 {
             violations.push(format!(
-                "line {line_no}: expected 5 tab-separated fields, got {}: {line:?}",
+                "line {line_no}: expected 8 tab-separated fields, got {}: {line:?}",
                 fields.len()
             ));
             continue;
@@ -12310,7 +12328,10 @@ fn parse_working_day_manifest(text: &str) -> Result<Vec<WorkingDayManifestEntry>
         let min_verdict_label = fields[1].trim();
         let category = fields[2].trim();
         let requirement = fields[3].trim();
-        let reason = fields[4].trim();
+        let classification = fields[4].trim();
+        let implementation = fields[5].trim();
+        let environment = fields[6].trim();
+        let reason = fields[7].trim();
         if scenario.is_empty()
             || !scenario
                 .bytes()
@@ -12339,7 +12360,63 @@ fn parse_working_day_manifest(text: &str) -> Result<Vec<WorkingDayManifestEntry>
                 "line {line_no}: unknown requirement {requirement:?}"
             ));
         }
-        if min_verdict != WorkingDayVerdict::Pass && (reason.is_empty() || reason == "-") {
+        if !WORKING_DAY_CLASSIFICATIONS.contains(&classification) {
+            violations.push(format!(
+                "line {line_no}: unknown or missing classification {classification:?}"
+            ));
+        }
+        if !WORKING_DAY_IMPLEMENTATIONS.contains(&implementation) {
+            violations.push(format!(
+                "line {line_no}: unknown or missing implementation status {implementation:?}"
+            ));
+        }
+        if !WORKING_DAY_ENVIRONMENTS.contains(&environment) {
+            violations.push(format!(
+                "line {line_no}: unknown or missing environment status {environment:?}"
+            ));
+        }
+        match classification {
+            "Implemented"
+                if implementation != "Implemented" || environment == "Environment blocked" =>
+            {
+                violations.push(format!(
+                    "line {line_no}: classification Implemented for {scenario} conflicts with implementation={implementation:?} environment={environment:?}"
+                ));
+            }
+            "Verified parity"
+                if implementation != "Implemented" || environment != "Not applicable" =>
+            {
+                violations.push(format!(
+                    "line {line_no}: classification Verified parity for {scenario} requires Implemented implementation and no environment blocker"
+                ));
+            }
+            "Partial" if implementation != "Partial" => {
+                violations.push(format!(
+                    "line {line_no}: classification Partial for {scenario} requires implementation Partial"
+                ));
+            }
+            "Missing" if implementation != "Missing" => {
+                violations.push(format!(
+                    "line {line_no}: classification Missing for {scenario} requires implementation Missing"
+                ));
+            }
+            "Environment blocked" if environment != "Environment blocked" => {
+                violations.push(format!(
+                    "line {line_no}: classification Environment blocked for {scenario} requires environment Environment blocked"
+                ));
+            }
+            "Not applicable"
+                if implementation != "Not applicable" && environment != "Environment blocked" =>
+            {
+                violations.push(format!(
+                    "line {line_no}: classification Not applicable for {scenario} requires implementation Not applicable or an environment blocker"
+                ));
+            }
+            _ => {}
+        }
+        let requires_reason = min_verdict != WorkingDayVerdict::Pass
+            || !matches!(classification, "Implemented" | "Verified parity");
+        if requires_reason && (reason.is_empty() || reason == "-") {
             violations.push(format!(
                 "line {line_no}: {min_verdict_label} scenario {scenario} requires a non-empty honest reason"
             ));
@@ -12357,6 +12434,9 @@ fn parse_working_day_manifest(text: &str) -> Result<Vec<WorkingDayManifestEntry>
             min_verdict,
             category: category.to_string(),
             requirement: requirement.to_string(),
+            classification: classification.to_string(),
+            implementation: implementation.to_string(),
+            environment: environment.to_string(),
             reason: reason.to_string(),
         });
     }
@@ -12481,6 +12561,24 @@ fn validate_working_day_output(
                 entry.min_verdict.label()
             ));
         }
+        if parsed.verdict == WorkingDayVerdict::Pass && entry.min_verdict != WorkingDayVerdict::Pass
+        {
+            violations.push(format!(
+                "scenario {} verdict PASS requires manifest minimum PASS (promote minimum and evidence in the same commit)",
+                entry.scenario
+            ));
+        }
+        if parsed.verdict == WorkingDayVerdict::Pass
+            && !matches!(
+                entry.classification.as_str(),
+                "Implemented" | "Verified parity"
+            )
+        {
+            violations.push(format!(
+                "scenario {} verdict PASS requires Implemented or Verified parity classification (update classification in the same commit)",
+                entry.scenario
+            ));
+        }
         if parsed.verdict != WorkingDayVerdict::Pass && parsed.reason.is_none() {
             violations.push(format!(
                 "scenario {} verdict {} requires a non-empty honest reason",
@@ -12494,6 +12592,19 @@ fn validate_working_day_output(
     } else {
         Err(violations)
     }
+}
+
+fn manifest_classification_counts(manifest: &[WorkingDayManifestEntry]) -> [usize; 7] {
+    let mut counts = [0usize; 7];
+    for entry in manifest {
+        if let Some(index) = WORKING_DAY_CLASSIFICATIONS
+            .iter()
+            .position(|label| *label == entry.classification.as_str())
+        {
+            counts[index] += 1;
+        }
+    }
+    counts
 }
 
 fn parse_working_day_summary_counts(summary: &str) -> Result<WorkingDayReport, String> {
@@ -12531,17 +12642,37 @@ fn working_day_manifest_parsing_and_validation_are_monotonic() {
             .any(|entry| entry.min_verdict == WorkingDayVerdict::Pass),
         "manifest must contain required PASS scenarios"
     );
+    // The long-term target is an entirely green manifest; non-PASS entries are
+    // allowed only while honestly classified with a reason. No synthetic or
+    // real requirement demands a non-PASS entry.
+    let counts = manifest_classification_counts(&parsed);
+    assert_eq!(counts.iter().sum::<usize>(), parsed.len());
+    let pass_entries = parsed
+        .iter()
+        .filter(|entry| entry.min_verdict == WorkingDayVerdict::Pass)
+        .count();
+    assert_eq!(
+        counts[1], pass_entries,
+        "every PASS scenario must be classified Implemented (not Verified parity without a differential reference)"
+    );
+    assert_eq!(
+        counts[0], 0,
+        "Verified parity requires the blocked pinned differential reference"
+    );
     assert!(
         parsed
             .iter()
-            .any(|entry| entry.min_verdict != WorkingDayVerdict::Pass),
-        "manifest must record intentional non-PASS baselines honestly"
+            .any(|entry| entry.scenario == "theme_live_apply"
+                && entry.classification == "Missing"
+                && entry.implementation == "Missing"
+                && entry.environment == "Environment blocked"),
+        "theme_live_apply must record both missing implementation and environment blocker"
     );
 
-    let fixture_manifest = "scenario\tmin_verdict\tcategory\trequirement\treason\n\
-blocked_one\tBLOCKED\texternal\texternal_environment\tabsent tool\n\
-optional_one\tSKIP\tcore\tdeferred_capability\tnot implemented here\n\
-required_one\tPASS\tcore\trequired\t-\n";
+    let fixture_manifest = "scenario\tmin_verdict\tcategory\trequirement\tclassification\timplementation\tenvironment\treason\n\
+blocked_one\tBLOCKED\texternal\texternal_environment\tEnvironment blocked\tPartial\tEnvironment blocked\tabsent tool\n\
+optional_one\tSKIP\tcore\tdeferred_capability\tMissing\tMissing\tNot applicable\tnot implemented here\n\
+required_one\tPASS\tcore\trequired\tImplemented\tImplemented\tNot applicable\t-\n";
     let entries = parse_working_day_manifest(fixture_manifest).expect("fixture manifest parses");
     let baseline = vec![
         "scenario=required_one result=PASS claim=pikes_only".to_string(),
@@ -12555,28 +12686,44 @@ required_one\tPASS\tcore\trequired\t-\n";
     assert_eq!(report.blocked, 1);
     assert_eq!(report.fail, 0);
 
-    // A non-PASS scenario may improve monotonically to PASS without a reason.
-    let improved = vec![
+    // Promotion rule: a SKIP/BLOCKED scenario that becomes PASS in this commit
+    // must promote its manifest minimum (and classification). A PASS verdict
+    // under a SKIP minimum is rejected.
+    let improved_unpromoted = vec![
         "scenario=required_one result=PASS".to_string(),
         "scenario=optional_one result=PASS".to_string(),
         "scenario=blocked_one result=SKIP reason=now partially available".to_string(),
     ];
-    let improved_report =
-        validate_working_day_output(&entries, &improved).expect("improved verdicts validate");
-    assert_eq!(improved_report.pass, 2);
-    assert_eq!(improved_report.skip, 1);
+    let promotion_violations = validate_working_day_output(&entries, &improved_unpromoted)
+        .expect_err("PASS under a non-PASS minimum must be rejected until promoted");
+    let promotion_text = promotion_violations.join("\n");
+    assert!(promotion_text.contains("optional_one verdict PASS requires manifest minimum PASS"));
+    assert!(promotion_text.contains(
+        "optional_one verdict PASS requires Implemented or Verified parity classification"
+    ));
 
-    // A required PASS scenario may not regress; SKIP cannot fall to BLOCKED.
+    let promoted_manifest = "scenario\tmin_verdict\tcategory\trequirement\tclassification\timplementation\tenvironment\treason\n\
+blocked_one\tBLOCKED\texternal\texternal_environment\tEnvironment blocked\tPartial\tEnvironment blocked\tabsent tool\n\
+optional_one\tPASS\tcore\trequired\tImplemented\tImplemented\tNot applicable\t-\n\
+required_one\tPASS\tcore\trequired\tImplemented\tImplemented\tNot applicable\t-\n";
+    let promoted = parse_working_day_manifest(promoted_manifest).expect("promoted manifest parses");
+    let promoted_report = validate_working_day_output(&promoted, &improved_unpromoted)
+        .expect("promoted minimum and classification validate");
+    assert_eq!(promoted_report.pass, 2);
+    assert_eq!(promoted_report.skip, 1);
+
+    // A scenario cannot pass today and regress tomorrow while its minimum
+    // stays PASS/BLOCKED or drops below the required rollback floor.
     let regressed = vec![
         "scenario=required_one result=SKIP reason=regressed claim=pikes_only".to_string(),
-        "scenario=optional_one result=BLOCKED reason=regressed claim=pikes_only".to_string(),
+        "scenario=optional_one result=SKIP reason=regressed claim=pikes_only".to_string(),
         "scenario=blocked_one result=BLOCKED reason=absent tool claim=pikes_only".to_string(),
     ];
-    let violations = validate_working_day_output(&entries, &regressed)
+    let violations = validate_working_day_output(&promoted, &regressed)
         .expect_err("regressions must be reported");
     let text = violations.join("\n");
     assert!(text.contains("required_one verdict SKIP is below required minimum PASS"));
-    assert!(text.contains("optional_one verdict BLOCKED is below required minimum SKIP"));
+    assert!(text.contains("optional_one verdict SKIP is below required minimum PASS"));
 
     // Missing, duplicate, unknown and reason-less non-PASS lines are violations.
     let broken = vec![
@@ -12594,22 +12741,42 @@ required_one\tPASS\tcore\trequired\t-\n";
     assert!(broken_text
         .contains("scenario blocked_one verdict BLOCKED requires a non-empty honest reason"));
 
-    let bad_manifest = "scenario\tmin_verdict\tcategory\trequirement\treason\n\
-required_one\tPASS\tcore\trequired\t-\n\
-required_one\tPASS\tcore\trequired\t-\n";
+    let bad_manifest = "scenario\tmin_verdict\tcategory\trequirement\tclassification\timplementation\tenvironment\treason\n\
+required_one\tPASS\tcore\trequired\tImplemented\tImplemented\tNot applicable\t-\n\
+required_one\tPASS\tcore\trequired\tImplemented\tImplemented\tNot applicable\t-\n";
     let manifest_violations =
         parse_working_day_manifest(bad_manifest).expect_err("duplicates must be rejected");
     assert!(manifest_violations
         .iter()
         .any(|violation| violation.contains("unique and sorted")));
 
-    let no_reason_manifest = "scenario\tmin_verdict\tcategory\trequirement\treason\n\
-optional_one\tSKIP\tcore\tdeferred_capability\t-\n";
+    let no_reason_manifest = "scenario\tmin_verdict\tcategory\trequirement\tclassification\timplementation\tenvironment\treason\n\
+optional_one\tSKIP\tcore\tdeferred_capability\tMissing\tMissing\tNot applicable\t-\n";
     let reason_violations =
         parse_working_day_manifest(no_reason_manifest).expect_err("empty reason must fail");
     assert!(reason_violations
         .iter()
         .any(|violation| violation.contains("requires a non-empty honest reason")));
+
+    let unknown_class_manifest = "scenario\tmin_verdict\tcategory\trequirement\tclassification\timplementation\tenvironment\treason\n\
+optional_one\tSKIP\tcore\tdeferred_capability\tMystery\tMissing\tNot applicable\tnot implemented\n";
+    let unknown_violations = parse_working_day_manifest(unknown_class_manifest)
+        .expect_err("unknown classification must fail the gate");
+    assert!(unknown_violations
+        .iter()
+        .any(|violation| violation.contains("unknown or missing classification")));
+
+    let missing_field_manifest = "scenario\tmin_verdict\tcategory\trequirement\tclassification\timplementation\tenvironment\treason\n\
+optional_one\tSKIP\tcore\tdeferred_capability\tMissing\tMissing\tnot implemented\n";
+    assert!(parse_working_day_manifest(missing_field_manifest).is_err());
+
+    let inconsistent_manifest = "scenario\tmin_verdict\tcategory\trequirement\tclassification\timplementation\tenvironment\treason\n\
+optional_one\tSKIP\tcore\tdeferred_capability\tPartial\tImplemented\tNot applicable\tnot implemented\n";
+    let inconsistent_violations = parse_working_day_manifest(inconsistent_manifest)
+        .expect_err("inconsistent classification must fail");
+    assert!(inconsistent_violations
+        .iter()
+        .any(|violation| violation.contains("classification Partial")));
 
     let summary = "scenarios_total=3 scenarios_pass=1 scenarios_skip=1 scenarios_blocked=1 scenarios_fail=0 elapsed_ms=1";
     assert_eq!(parse_working_day_summary_counts(summary).unwrap(), report);
@@ -12644,6 +12811,12 @@ fn omarchy_working_day_court_summary() {
             violations.join("\n")
         ),
     };
+    let classification_counts = manifest_classification_counts(&manifest);
+    assert_eq!(
+        classification_counts.iter().sum::<usize>(),
+        manifest.len(),
+        "every manifest entry must carry a known seven-way classification"
+    );
     assert_eq!(report.fail, 0, "no failed scenario lines expected");
     let elapsed_ms = started.elapsed().as_millis();
     let run_id = std::env::var("PIKES_RUN_ID").unwrap_or_else(|_| "unknown".to_string());
@@ -12652,12 +12825,20 @@ fn omarchy_working_day_court_summary() {
     summary.push_str(&format!(
         "working-day-court-summary version=1 run_id={run_id}\n\
          backend=software-headless output=320x240 scope=software-headless-only lab_memory_ceiling=16g\n\
-         manifest=lab/compat-requirements/working-day-manifest.tsv version=1 scenarios={}\n\
+         manifest=lab/compat-requirements/working-day-manifest.tsv version=2 scenarios={}\n\
          claim_labels=pikes_only|differential_reference\n\
          versions=pikes-gtk3:{gtk_version} qt6:{qt_version} foot:{foot_version} lua:{lua_version} quickshell:{}\n\
+         classification_counts=verified_parity={} implemented={} partial={} missing={} environment_blocked={} unverified={} not_applicable={}\n\
          scenarios_total={} scenarios_pass={} scenarios_skip={} scenarios_blocked={} scenarios_fail={} elapsed_ms={elapsed_ms}\n",
         manifest.len(),
         quickshell_version_string(),
+        classification_counts[0],
+        classification_counts[1],
+        classification_counts[2],
+        classification_counts[3],
+        classification_counts[4],
+        classification_counts[5],
+        classification_counts[6],
         report.total,
         report.pass,
         report.skip,

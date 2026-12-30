@@ -301,12 +301,40 @@ pub struct DeploymentRoots {
 }
 
 /// Three reporting boundaries: trusted authority core, complete compositor,
-/// and complete desktop including client/workload applications.
+/// and compositor + application workload. Quickshell/Omarchy services are not
+/// launched by the perf-baseline court, so the workload boundary is explicitly
+/// named for what it measures rather than a complete desktop claim.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum DeploymentBoundary {
     Authority,
     CompleteCompositor,
-    CompleteDesktop,
+    CompositorAndApplicationWorkload,
+}
+
+pub const BOUNDARY_AUTHORITY_KEY: &str = "authority_boundary";
+pub const BOUNDARY_COMPLETE_COMPOSITOR_KEY: &str = "complete_compositor_boundary";
+pub const BOUNDARY_COMPOSITOR_APPLICATION_KEY: &str = "compositor_application_workload_boundary";
+pub const BOUNDARY_COMPOSITOR_APPLICATION_SCOPE: &str =
+    "compositor + application workload (Quickshell/Omarchy services not launched)";
+pub const CONSERVATIVE_AGGREGATION_LABEL: &str =
+    "conservative_aggregate_of_independently_observed_per_role_maxima_not_simultaneous_deployment_peak";
+pub const SINGLE_PASS_AGGREGATION_LABEL: &str =
+    "one_bounded_pass_all_live_pids_sequential_reads_not_atomic_snapshot";
+
+pub fn boundary_key(boundary: DeploymentBoundary) -> &'static str {
+    match boundary {
+        DeploymentBoundary::Authority => BOUNDARY_AUTHORITY_KEY,
+        DeploymentBoundary::CompleteCompositor => BOUNDARY_COMPLETE_COMPOSITOR_KEY,
+        DeploymentBoundary::CompositorAndApplicationWorkload => BOUNDARY_COMPOSITOR_APPLICATION_KEY,
+    }
+}
+
+pub fn boundary_human_label(boundary: DeploymentBoundary) -> &'static str {
+    match boundary {
+        DeploymentBoundary::Authority => "AUTHORITY boundary",
+        DeploymentBoundary::CompleteCompositor => "COMPLETE COMPOSITOR boundary",
+        DeploymentBoundary::CompositorAndApplicationWorkload => "COMPOSITOR + APPLICATION WORKLOAD",
+    }
 }
 
 pub const ROLE_AUTHORITY: &str = "authority";
@@ -330,7 +358,7 @@ pub const ROLE_CLIENT_FOOT_HELPER: &str = "client_foot_helper";
 pub fn boundary_for_role(role: &str) -> DeploymentBoundary {
     match role {
         ROLE_AUTHORITY | ROLE_AUTHORITY_HELPER => DeploymentBoundary::Authority,
-        role if role.starts_with("client_") => DeploymentBoundary::CompleteDesktop,
+        role if role.starts_with("client_") => DeploymentBoundary::CompositorAndApplicationWorkload,
         _ => DeploymentBoundary::CompleteCompositor,
     }
 }
@@ -504,17 +532,42 @@ fn add_rollup(target: &mut SmapsRollup, value: SmapsRollup) {
 pub struct BoundaryTotals {
     pub authority: SmapsRollup,
     pub complete_compositor: SmapsRollup,
-    pub complete_desktop: SmapsRollup,
+    pub compositor_and_application_workload: SmapsRollup,
+}
+
+/// Conservative aggregate: take the per-field maximum of each role across all
+/// samples independently, then sum the resulting per-role maxima into nested
+/// boundaries. Different roles may have reached their maxima in different
+/// samples, so this is a conservative aggregate and never a simultaneous
+/// deployment peak.
+pub fn conservative_role_maxima(
+    samples: &[BTreeMap<&'static str, SmapsRollup>],
+) -> BTreeMap<&'static str, SmapsRollup> {
+    let mut maxima: BTreeMap<&'static str, SmapsRollup> = BTreeMap::new();
+    for sample in samples {
+        for (&role, rollup) in sample {
+            let entry = maxima.entry(role).or_default();
+            entry.pss_kib = entry.pss_kib.max(rollup.pss_kib);
+            entry.rss_kib = entry.rss_kib.max(rollup.rss_kib);
+            entry.uss_kib = entry.uss_kib.max(rollup.uss_kib);
+            entry.shared_kib = entry.shared_kib.max(rollup.shared_kib);
+            entry.private_kib = entry.private_kib.max(rollup.private_kib);
+        }
+    }
+    maxima
 }
 
 /// Sum per-role totals into the three nested reporting boundaries.
 /// `authority` is a subset of `complete_compositor`, which is a subset of
-/// `complete_desktop`; summing the same rollups at each boundary preserves
-/// that containment and makes the attribution auditable.
+/// `compositor_and_application_workload`; summing the same rollups at each
+/// boundary preserves that containment and makes the attribution auditable.
+/// When called with per-role maxima this produces the conservative aggregate
+/// label; when called with one sample's live role sums it produces that single
+/// bounded pass's totals.
 pub fn boundary_totals(role_totals: &BTreeMap<&'static str, SmapsRollup>) -> BoundaryTotals {
     let mut totals = BoundaryTotals::default();
     for (&role, rollup) in role_totals {
-        add_rollup(&mut totals.complete_desktop, *rollup);
+        add_rollup(&mut totals.compositor_and_application_workload, *rollup);
         match boundary_for_role(role) {
             DeploymentBoundary::Authority => {
                 add_rollup(&mut totals.authority, *rollup);
@@ -523,7 +576,7 @@ pub fn boundary_totals(role_totals: &BTreeMap<&'static str, SmapsRollup>) -> Bou
             DeploymentBoundary::CompleteCompositor => {
                 add_rollup(&mut totals.complete_compositor, *rollup);
             }
-            DeploymentBoundary::CompleteDesktop => {}
+            DeploymentBoundary::CompositorAndApplicationWorkload => {}
         }
     }
     totals
@@ -536,7 +589,7 @@ pub struct DeploymentAccounting {
     pub boundaries: BoundaryTotals,
     pub authority_processes: usize,
     pub complete_compositor_processes: usize,
-    pub complete_desktop_processes: usize,
+    pub compositor_and_application_workload_processes: usize,
 }
 
 /// Aggregate per-process rollups by classified role and boundary. Every
@@ -566,7 +619,7 @@ pub fn account_deployment(
             .ok_or_else(|| format!("missing memory rollup for pid {}", process.pid))?;
         add_rollup(role_totals.entry(process.role).or_default(), rollup);
         role_pids.entry(process.role).or_default().push(process.pid);
-        accounting.complete_desktop_processes += 1;
+        accounting.compositor_and_application_workload_processes += 1;
         match process.boundary {
             DeploymentBoundary::Authority => {
                 accounting.authority_processes += 1;
@@ -575,7 +628,7 @@ pub fn account_deployment(
             DeploymentBoundary::CompleteCompositor => {
                 accounting.complete_compositor_processes += 1;
             }
-            DeploymentBoundary::CompleteDesktop => {}
+            DeploymentBoundary::CompositorAndApplicationWorkload => {}
         }
     }
     for pids in role_pids.values_mut() {
@@ -726,9 +779,9 @@ mod dynamic_deployment_tests {
         // + lua_helper + hypr_adapter = 7 compositor processes.
         assert_eq!(accounting.complete_compositor_processes, 7);
         assert_eq!(
-            accounting.complete_desktop_processes,
+            accounting.compositor_and_application_workload_processes,
             classified.len(),
-            "complete desktop includes workload clients"
+            "compositor + application workload includes workload clients"
         );
         assert_eq!(
             accounting.role_totals.get(ROLE_LUA_INTERPRETER),
@@ -745,7 +798,7 @@ mod dynamic_deployment_tests {
             rollup(600),
             rollup(700),
         ]);
-        let desktop_expected = total_smaps(
+        let workload_expected = total_smaps(
             &(1..=classified.len() as u64)
                 .map(|i| rollup(i * 100))
                 .collect::<Vec<_>>(),
@@ -755,7 +808,10 @@ mod dynamic_deployment_tests {
             accounting.boundaries.complete_compositor,
             compositor_expected
         );
-        assert_eq!(accounting.boundaries.complete_desktop, desktop_expected);
+        assert_eq!(
+            accounting.boundaries.compositor_and_application_workload,
+            workload_expected
+        );
         assert_eq!(
             accounting.role_pids.get(ROLE_LUA_INTERPRETER),
             Some(&vec![21])
@@ -805,5 +861,53 @@ mod dynamic_deployment_tests {
             boundary: DeploymentBoundary::CompleteCompositor,
         }];
         assert!(account_deployment(&mismatched, &rollups).is_err());
+    }
+
+    #[test]
+    fn boundary_labels_and_conservative_maxima_vs_single_pass_are_explicit() {
+        assert_eq!(
+            boundary_for_role(ROLE_CLIENT_GTK),
+            DeploymentBoundary::CompositorAndApplicationWorkload
+        );
+        assert_eq!(
+            boundary_key(DeploymentBoundary::CompositorAndApplicationWorkload),
+            "compositor_application_workload_boundary"
+        );
+        assert_eq!(
+            boundary_human_label(DeploymentBoundary::CompositorAndApplicationWorkload),
+            "COMPOSITOR + APPLICATION WORKLOAD"
+        );
+        assert!(BOUNDARY_COMPOSITOR_APPLICATION_SCOPE
+            .contains("Quickshell/Omarchy services not launched"));
+        assert!(CONSERVATIVE_AGGREGATION_LABEL.contains("not_simultaneous"));
+        assert!(SINGLE_PASS_AGGREGATION_LABEL.contains("not_atomic_snapshot"));
+
+        let mut sample_one: BTreeMap<&'static str, SmapsRollup> = BTreeMap::new();
+        sample_one.insert(ROLE_AUTHORITY, rollup(100));
+        sample_one.insert(ROLE_CLIENT_GTK, rollup(50));
+        let mut sample_two: BTreeMap<&'static str, SmapsRollup> = BTreeMap::new();
+        sample_two.insert(ROLE_AUTHORITY, rollup(40));
+        sample_two.insert(ROLE_CLIENT_GTK, rollup(200));
+        let maxima = conservative_role_maxima(&[sample_one.clone(), sample_two.clone()]);
+        assert_eq!(maxima[ROLE_AUTHORITY].pss_kib, 100);
+        assert_eq!(maxima[ROLE_CLIENT_GTK].pss_kib, 200);
+        let aggregate = boundary_totals(&maxima);
+        // Conservative aggregate sums independent per-role maxima and can
+        // exceed either simultaneous sample total; it is never a peak claim.
+        assert_eq!(aggregate.compositor_and_application_workload.pss_kib, 300);
+        let single_one = boundary_totals(&sample_one);
+        let single_two = boundary_totals(&sample_two);
+        assert_eq!(single_one.compositor_and_application_workload.pss_kib, 150);
+        assert_eq!(single_two.compositor_and_application_workload.pss_kib, 240);
+        assert!(
+            aggregate.compositor_and_application_workload.pss_kib
+                > single_one.compositor_and_application_workload.pss_kib
+        );
+        assert!(
+            aggregate.compositor_and_application_workload.pss_kib
+                > single_two.compositor_and_application_workload.pss_kib
+        );
+        assert_eq!(aggregate.authority.pss_kib, 100);
+        assert_eq!(single_two.authority.pss_kib, 40);
     }
 }

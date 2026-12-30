@@ -13929,3 +13929,116 @@ three-boundary deployment accounting (D219)
   dependency, image or diagnose schema change is made by this test-only
   accounting; the adapter ordering fix changes only
   `src/bin/pikes-compat-hypr.rs`.
+
+## 118. Bounded fair nonblocking IPC reactor, seven-way acceptance manifest and
+accounting refinements (D221)
+
+- **External Hyprland IPC reactor contract (`src/bin/pikes-compat-hypr.rs`
+only).** Every accepted request and event connection is a bounded nonblocking
+state machine; no blocking client response write or 500 ms write-timeout stall
+remains. Request connections (ceiling 16) move through `Reading -> Ready ->
+Writing -> Draining` with nonblocking reads and writes driven by `poll(2)`
+POLLIN/POLLOUT readiness and bounded fairness budgets (<=8 accepts/iteration,
+<=1 KiB read/connection/iteration, <=16 KiB write/connection/iteration,
+<=4 request handlers/iteration). Bounded constants: request receive/admission
+deadline 500 ms from accept (not extended), unrecognized-request settle timeout
+40 ms, `hypr::MAX_REQUEST_BYTES` request cap, 256 KiB response cap, 1000 ms
+response-write deadline, 250 ms post-write drain deadline, and a 4 KiB socket
+send-buffer target so kernel backpressure reaches the bounded queue promptly. Complete request detection covers exact known queries, known
+`j/getoption` option names/prefixes, `getprop` token counts, balanced
+`dispatch` parentheses/strings and `fullscreenstate` tokens; unrecognized or
+malformed requests are classified/answered after the 40 ms settle timer rather
+than waiting a 2 s completeness timeout. Half-closed sockets (complete or
+incomplete payload) are processed promptly. Stalled empty/partial request
+clients are disconnected at the 500 ms admission/receive deadline; stalled
+response writers at the 1000 ms response-write deadline; unclosed response
+drains at the 250 ms drain deadline. At the connection ceiling, the oldest
+Reading connection (then oldest Draining) is evicted with a closed
+`request_evicted reason=connection_ceiling` marker so 16 silent connections
+cannot block healthy requests; if all 16 slots are active Writing/Ready, a new
+request receives explicit bounded `err overloaded` and a closed
+`request_overload_rejected` marker, with recovery after slots free. Silent
+connections never delay event subscribers.
+- **Event subscriber contract.** Event clients (ceiling 8) are monitored for
+POLLIN close detection and POLLOUT writability, flushed fairly with a 16 KiB
+per-iteration budget, and keep a bounded 64 KiB per-client queue. Queue
+saturation drops only that client with `event_client_dropped
+reason=queue_full pending_bytes=N`; write failure and 2 s write-stall drop
+with `reason=write_failed`/`write_stalled`; a ninth subscriber is explicitly
+rejected/closed with `event_client_rejected reason=ceiling`. Healthy
+subscribers continue and freed slots recover on reconnect. Event broadcasts are
+enqueued before request handlers run and flushed to non-held subscribers before
+any potentially blocking handler (authority control calls remain bounded 2 s),
+so a slow request client cannot hold unrelated events. `immediate_poll`
+synchronous cached-state refresh and watch-before-request ordering are
+preserved.
+- **Bounded consistency hold for the Quickshell phantom-toplevel race.** The
+D219 global 250 ms response-drain event barrier is removed. A response that is
+queued to a request client creates a consistency hold keyed by the peer pid
+obtained with `SO_PEERCRED` (`socket_peercred`), with a fixed 250 ms deadline
+anchored at first hold and an outstanding-response counter; overlapping
+requests from the same peer never extend the deadline. While an active hold
+exists for a pid, only event subscribers with that same peer pid have their
+queued events held (enqueued but not flushed); subscribers belonging to any
+other process are never delayed. The hold is released when the matching
+request client closes/drains (closing the request socket is a bounded proxy,
+**not** proof that the peer applied the response) or when the fixed deadline
+expires, and held state is not cleared while queued events remain: queued
+events are flushed after release and `held` is cleared only when the queue is
+empty. Limitations: correlation requires same-process request/event sockets
+(SO_PEERCRED pid); a proxy/multiplexer with different pids receives no hold,
+and an unread response open longer than 250 ms no longer delays events (bounded
+consistency only, not a protocol acknowledgement). The existing D219 regression
+`hypr_ipc_events_wait_for_unconsumed_state_response` remains PASS, as do three
+consecutive `omarchy-court` 9/0 runs.
+- **Seven-way acceptance manifest v2 and monotonic promotion gate.**
+`lab/compat-requirements/working-day-manifest.tsv` now has columns
+`scenario<TAB>min_verdict<TAB>category<TAB>requirement<TAB>classification<TAB>implementation<TAB>environment<TAB>reason`.
+`classification` is exactly one of `Verified parity`, `Implemented`, `Partial`,
+`Missing`, `Environment blocked`, `Unverified`, `Not applicable`;
+`implementation` is `Implemented|Partial|Missing|Not applicable`; `environment`
+is `Environment blocked|Unverified|Not applicable`. Implementation and
+environment are explicit orthogonal fields so a scenario can record both; e.g.
+`theme_live_apply` is `Missing` implementation and `Environment blocked`
+(sparse fixture assets), and PASS scenarios are `Implemented`, never `Verified
+parity` without the blocked pinned differential reference. Parser/validator
+reject unknown/missing/inconsistent classifications, unknown requirements,
+missing reasons for non-Implemented/non-verified or non-PASS rows, duplicate or
+unsorted scenarios. The promotion rule is enforced: a scenario emitting PASS
+under a SKIP/BLOCKED manifest minimum is rejected until its minimum is promoted
+to PASS in the same commit; a PASS scenario must be classified
+`Implemented`/`Verified parity`; any verdict below its manifest minimum is a
+regression violation. The old assertion requiring a non-PASS row in the real
+manifest is removed (the long-term target is an entirely green manifest);
+synthetic tests cover non-PASS, promotion, regression, inconsistent and unknown
+classification cases. The court summary adds
+`classification_counts=verified_parity=.. implemented=.. partial=.. missing=..
+environment_blocked=.. unverified=.. not_applicable=..` (`manifest version=2`).
+Current classification counts across 52 scenarios: verified_parity=0,
+implemented=34, partial=3, missing=5, environment_blocked=8, unverified=2,
+not_applicable=0.
+- **Accounting refinement contract (test-only).** The third perf-baseline
+boundary is renamed **Compositor + application workload**
+(`compositor_application_workload_boundary`, Quickshell/Omarchy services not
+launched; `boundary_compositor_application_workload_scope` recorded). Role and
+boundary sums are explicitly a **conservative aggregate of independently
+observed per-role maxima**, never a simultaneous deployment peak
+(`mem_aggregation`, `mem_conservative_role_maxima_total_scope`). Each run also
+records a **single-pass sample** from one bounded pass over all live PIDs
+(`mem_single_pass_aggregation`, sequential reads, not an atomic snapshot). Both
+are reported alongside per-role values and cgroup reconciliation without
+equality claims. Pure tests cover boundary labels, the conservative-maxima
+helper and the contrast with single-pass totals. The historical D219 §8 numbers
+remain preserved in `docs/performance-atlas.md` with a renaming note.
+- **Budget diagnostic demotion.** Unstripped binary sizes are non-gating
+diagnostic metrics in `lab/budget.sh`/`./lab/run footprint`
+(`diagnostic_*_unstripped_bytes`), while stripped deployment/executable size,
+SLOC, dependency counts, RSS/PSS, idle CPU/context switches, allocations, pixel
+movement and latency remain strict budgets. Measured D221 revisions (~2%
+headroom, documented in `lab/budgets.env`): `ADAPTER_RUST_SLOC_BUDGET
+12,200 -> 12,850` (12,593 measured, `pikes-compat-hypr.rs` 2,206 SLOC),
+`DEPLOYMENT_SLOC_BUDGET 67,500 -> 68,000` (66,680 measured), and
+`HYPR_ADAPTER_BINARY_STRIPPED_BYTES_BUDGET 660,000 -> 697,000` (683,368
+measured); unstripped reference 3,035,000 B (2,972,032 measured, diagnostic
+only). No code was minified/compressed/obfuscated, no authority/renderer/
+dependency/diagnose-schema change (field_count=76, deps 64/70/125).

@@ -14,6 +14,7 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -22,6 +23,7 @@ use common::{
     WmFixtureClient,
 };
 use pikes::core::control::JsonValue;
+use rustix::net::sockopt::set_socket_recv_buffer_size;
 
 const T: Duration = Duration::from_secs(10);
 const COL_A: [u8; 4] = [0x10, 0x20, 0x30, 0xFF];
@@ -473,7 +475,7 @@ impl EventReader {
                 "timeout waiting for event {what}; pending={:?}",
                 self.lines
             );
-            thread::sleep(Duration::from_millis(5));
+            thread::sleep(Duration::from_millis(1));
         }
     }
 
@@ -4519,6 +4521,737 @@ fn hypr_ipc_events_wait_for_unconsumed_state_response() {
     assert!(
         !adapter.request("j/clients", false).contains(&addr),
         "closed window must be absent from later clients responses"
+    );
+    sess.quit();
+}
+
+const EVENT_STREAM_HELPER_SRC: &str = include_str!("fixtures/unix_event_stream.c");
+
+fn compile_event_stream_fixture(dir: &Path) -> PathBuf {
+    fs::create_dir_all(dir).expect("create event stream fixture dir");
+    let source = dir.join("unix_event_stream.c");
+    fs::write(&source, EVENT_STREAM_HELPER_SRC).expect("write event stream fixture source");
+    let binary = dir.join("unix_event_stream");
+    let compiler = if Path::new("/usr/sbin/gcc").exists() {
+        "/usr/sbin/gcc"
+    } else {
+        "gcc"
+    };
+    let output = Command::new(compiler)
+        .args(["-O2", "-Wall", "-Wextra", "-o"])
+        .arg(&binary)
+        .arg(&source)
+        .output()
+        .unwrap_or_else(|e| panic!("spawn {compiler}: {e}"));
+    assert!(
+        output.status.success(),
+        "event stream fixture compile failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    binary
+}
+
+struct EventStreamChild {
+    child: Child,
+    rx: mpsc::Receiver<(Instant, String)>,
+    buffered: Vec<(Instant, String)>,
+    reader: Option<thread::JoinHandle<()>>,
+}
+
+impl EventStreamChild {
+    fn spawn(dir: &Path, socket: &Path) -> Self {
+        let binary = compile_event_stream_fixture(dir);
+        let mut child = Command::new(binary)
+            .arg(socket)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn unix_event_stream fixture");
+        let stdout = child.stdout.take().expect("event stream stdout");
+        let (tx, rx) = mpsc::channel::<(Instant, String)>();
+        let reader = thread::spawn(move || {
+            let mut reader = BufReader::new(stdout);
+            let mut line = String::new();
+            loop {
+                line.clear();
+                match reader.read_line(&mut line) {
+                    Ok(0) => break,
+                    Ok(_) => {
+                        let now = Instant::now();
+                        let clean = line.trim_end_matches('\n').to_string();
+                        if tx.send((now, clean)).is_err() {
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        Self {
+            child,
+            rx,
+            buffered: Vec::new(),
+            reader: Some(reader),
+        }
+    }
+
+    fn wait_line<F: FnMut(&str) -> bool>(
+        &mut self,
+        mut predicate: F,
+        what: &str,
+        timeout: Duration,
+    ) -> (String, Instant) {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if let Some(position) = self.buffered.iter().position(|(_, line)| predicate(line)) {
+                let (received, line) = self.buffered.remove(position);
+                return (line, received);
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                panic!(
+                    "timeout waiting for event stream {what}; buffered={:?}",
+                    self.buffered
+                );
+            }
+            match self.rx.recv_timeout(remaining) {
+                Ok((received, line)) => {
+                    if predicate(&line) {
+                        return (line, received);
+                    }
+                    self.buffered.push((received, line));
+                }
+                Err(_) => panic!(
+                    "timeout waiting for event stream {what}; buffered={:?}",
+                    self.buffered
+                ),
+            }
+        }
+    }
+}
+
+impl Drop for EventStreamChild {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        if let Some(reader) = self.reader.take() {
+            let _ = reader.join();
+        }
+    }
+}
+
+struct LatencySummary {
+    samples: usize,
+    median_us: u64,
+    p95_us: u64,
+    worst_us: u64,
+}
+
+fn summarize_latency_us(input: &[u64]) -> LatencySummary {
+    assert!(!input.is_empty(), "latency samples required");
+    let mut samples = input.to_vec();
+    samples.sort_unstable();
+    let n = samples.len();
+    let rank = |percent: usize| -> u64 {
+        let index = (n * percent).div_ceil(100).max(1).min(n) - 1;
+        samples[index]
+    };
+    LatencySummary {
+        samples: n,
+        median_us: rank(50),
+        p95_us: rank(95),
+        worst_us: samples[n - 1],
+    }
+}
+
+fn spawn_slow_reader_storm(
+    socket: PathBuf,
+    duration: Duration,
+    stagger: Duration,
+) -> Vec<thread::JoinHandle<()>> {
+    let deadline = Instant::now() + duration;
+    let mut handles = Vec::new();
+    for index in 0..2u32 {
+        let socket = socket.clone();
+        let delay = stagger * index;
+        handles.push(thread::spawn(move || {
+            if !delay.is_zero() {
+                thread::sleep(delay);
+            }
+            while Instant::now() < deadline {
+                match UnixStream::connect(&socket) {
+                    Ok(mut stream) => {
+                        let _ = stream.set_write_timeout(Some(Duration::from_secs(1)));
+                        let _ = stream.write_all(b"j/clients");
+                        let _ = stream.flush();
+                        let hold = deadline
+                            .saturating_duration_since(Instant::now())
+                            .min(Duration::from_millis(140));
+                        if !hold.is_zero() {
+                            thread::sleep(hold);
+                        }
+                    }
+                    Err(_) => thread::sleep(Duration::from_millis(5)),
+                }
+            }
+        }));
+    }
+    handles
+}
+
+#[test]
+fn hypr_ipc_slow_request_readers_do_not_delay_unrelated_event_subscriber() {
+    let mut sess = SessionProc::launch_wm(1000, 3000, None);
+    sess.wait_epoch_running(1, T);
+    let xdg = create_private_xdg(&sess);
+    let signature = format!("hypr-d221-latency-{}", std::process::id());
+    let adapter = AdapterProc::spawn_with_interval(&sess, &xdg, &signature, Some(20));
+    let mut events = EventStreamChild::spawn(&xdg.join("d221-helper"), &adapter.event_socket);
+    events.wait_line(|line| line == "EVENT_READY", "EVENT_READY", T);
+
+    let mut client = WmFixtureClient::connect(&sess.socket_path, true).expect("connect client");
+    client.set_title("d221-latency-base");
+    client.set_app_id("d221.latency");
+    client
+        .commit_solid(COL_A, 320, 240, T)
+        .expect("commit baseline client");
+    let (open, _) = events.wait_line(|line| line.starts_with("openwindow>>"), "openwindow", T);
+    let addr = open
+        .strip_prefix("openwindow>>")
+        .and_then(|rest| rest.split(',').next())
+        .expect("openwindow address")
+        .to_string();
+
+    let wait_title = |events: &mut EventStreamChild, title: &str| -> Instant {
+        let expected = format!("windowtitlev2>>{addr},{title}");
+        let (_, received) = events.wait_line(|line| line == expected, &expected, T);
+        received
+    };
+
+    let mut baseline_us = Vec::new();
+    for index in 0..8u32 {
+        let title = format!("d221-baseline-{index}");
+        let started = Instant::now();
+        client.set_title(&title);
+        let received = wait_title(&mut events, &title);
+        baseline_us.push(received.saturating_duration_since(started).as_micros() as u64);
+        thread::sleep(Duration::from_millis(10));
+    }
+
+    let storm_duration = Duration::from_millis(420);
+    let mut stress_us = Vec::new();
+    let mut events_during_storm = 0usize;
+    for trial in 0..5u32 {
+        let storm_start = Instant::now();
+        let handles = spawn_slow_reader_storm(
+            adapter.request_socket.clone(),
+            storm_duration,
+            Duration::from_millis(60),
+        );
+        thread::sleep(Duration::from_millis(80));
+        let title = format!("d221-stress-{trial}");
+        let started = Instant::now();
+        client.set_title(&title);
+        let received = wait_title(&mut events, &title);
+        if received.saturating_duration_since(storm_start) < storm_duration {
+            events_during_storm += 1;
+        }
+        stress_us.push(received.saturating_duration_since(started).as_micros() as u64);
+        for handle in handles {
+            handle.join().expect("slow reader thread");
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+
+    let baseline = summarize_latency_us(&baseline_us);
+    let stress = summarize_latency_us(&stress_us);
+    let summary = format!(
+        "court=hypr-ipc-reactor-d221\nresult=PASS\nbackend=software-headless\ninterval_ms=20\nbaseline_samples={} baseline_median_us={} baseline_p95_us={} baseline_worst_us={}\nstress_samples={} stress_median_us={} stress_p95_us={} stress_worst_us={}\nslow_readers=2 storm_duration_ms=420 stagger_ms=60\n",
+        baseline.samples,
+        baseline.median_us,
+        baseline.p95_us,
+        baseline.worst_us,
+        stress.samples,
+        stress.median_us,
+        stress.p95_us,
+        stress.worst_us
+    );
+    write_test_artifact("d221-ipc-latency-summary.txt", &summary);
+    println!("d221_ipc_latency {summary}");
+    drop(events);
+    sess.quit();
+    assert_eq!(
+        events_during_storm, 5,
+        "all stress events must be delivered while the slow readers are active: baseline_us={baseline_us:?} stress_us={stress_us:?}"
+    );
+    assert!(
+        stress.worst_us < 150_000,
+        "unrelated event latency under slow readers too high: stress={} us baseline={} us",
+        stress.worst_us,
+        baseline.median_us
+    );
+}
+
+fn fragmented_request(
+    path: &Path,
+    fragments: &[&[u8]],
+    shutdown_write: bool,
+    timeout: Duration,
+) -> Result<(String, Duration), String> {
+    let mut stream = UnixStream::connect(path).map_err(|e| e.to_string())?;
+    stream
+        .set_read_timeout(Some(timeout))
+        .map_err(|e| e.to_string())?;
+    stream
+        .set_write_timeout(Some(timeout))
+        .map_err(|e| e.to_string())?;
+    for fragment in fragments {
+        stream.write_all(fragment).map_err(|e| e.to_string())?;
+        stream.flush().map_err(|e| e.to_string())?;
+        thread::sleep(Duration::from_millis(4));
+    }
+    let started = Instant::now();
+    if shutdown_write {
+        let _ = stream.shutdown(Shutdown::Write);
+    }
+    let mut out = Vec::new();
+    stream.read_to_end(&mut out).map_err(|e| e.to_string())?;
+    let elapsed = started.elapsed();
+    Ok((String::from_utf8(out).map_err(|e| e.to_string())?, elapsed))
+}
+
+#[test]
+fn hypr_ipc_stalled_request_clients_do_not_block_healthy_requests_or_events() {
+    let mut sess = SessionProc::launch_wm(1000, 3000, None);
+    sess.wait_epoch_running(1, T);
+    let xdg = create_private_xdg(&sess);
+    let signature = format!("hypr-d221-stalled-{}", std::process::id());
+    let adapter = AdapterProc::spawn_with_interval(&sess, &xdg, &signature, Some(20));
+    let mut events = EventReader::connect(&adapter.event_socket);
+    let mut client = WmFixtureClient::connect(&sess.socket_path, true).expect("connect client");
+    client.set_title("d221-stalled-base");
+    client.set_app_id("d221.stalled");
+    client
+        .commit_solid(COL_A, 320, 240, T)
+        .expect("commit client");
+    events.wait_line(|line| line.starts_with("openwindow>>"), "openwindow");
+    events.clear();
+
+    let silent: Vec<UnixStream> = (0..16)
+        .map(|_| UnixStream::connect(&adapter.request_socket).expect("connect silent request"))
+        .collect();
+    thread::sleep(Duration::from_millis(60));
+
+    let started = Instant::now();
+    let response = adapter.request("j/status", false);
+    assert_eq!(response, STATUS_JSON);
+    assert!(
+        started.elapsed() < Duration::from_millis(250),
+        "healthy request blocked by 16 silent connections: {:?}",
+        started.elapsed()
+    );
+    let started = Instant::now();
+    client.set_title("d221-stalled-title-1");
+    events.wait_line(
+        |line| {
+            line == "windowtitlev2>>0x1,d221-stalled-title-1" || line.starts_with("windowtitlev2>>")
+        },
+        "title event with silent connections",
+    );
+    assert!(
+        started.elapsed() < Duration::from_millis(300),
+        "event blocked by 16 silent connections: {:?}",
+        started.elapsed()
+    );
+    events.clear();
+
+    let mut partial =
+        UnixStream::connect(&adapter.request_socket).expect("connect partial request");
+    partial
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .expect("partial read timeout");
+    partial
+        .write_all(b"dispatch o.workspaces.focus(2, \"HEADLESS-1")
+        .expect("write partial request");
+    partial.flush().expect("flush partial request");
+    thread::sleep(Duration::from_millis(40));
+
+    let started = Instant::now();
+    assert_eq!(adapter.request("j/status", false), STATUS_JSON);
+    assert!(
+        started.elapsed() < Duration::from_millis(250),
+        "healthy request blocked by incomplete request: {:?}",
+        started.elapsed()
+    );
+    let started = Instant::now();
+    client.set_title("d221-stalled-title-2");
+    events.wait_line(
+        |line| {
+            line == "windowtitlev2>>0x1,d221-stalled-title-2" || line.starts_with("windowtitlev2>>")
+        },
+        "title event with incomplete request",
+    );
+    assert!(
+        started.elapsed() < Duration::from_millis(300),
+        "event blocked by incomplete request: {:?}",
+        started.elapsed()
+    );
+
+    wait_until(
+        || {
+            fs::read_to_string(&adapter.log_path)
+                .unwrap_or_default()
+                .contains("event request_stalled_disconnected reason=receive_timeout")
+        },
+        T,
+        "partial stalled request disconnected at bounded receive deadline",
+    )
+    .expect("partial request deadline");
+    let mut probe = [0u8; 16];
+    match partial.read(&mut probe) {
+        Ok(0) => {}
+        Err(_) => {}
+        Ok(n) => panic!("stalled partial connection remained open and sent {n} bytes"),
+    }
+    wait_until(
+        || {
+            fs::read_to_string(&adapter.log_path)
+                .unwrap_or_default()
+                .contains("event request_evicted reason=connection_ceiling")
+        },
+        T,
+        "silent connections beyond the ceiling evicted for healthy requests",
+    )
+    .expect("ceiling eviction");
+    drop(silent);
+    sess.quit();
+}
+
+#[test]
+fn hypr_ipc_fragmented_half_closed_and_unknown_requests_are_prompt() {
+    let mut sess = SessionProc::launch_wm(1000, 3000, None);
+    sess.wait_epoch_running(1, T);
+    let xdg = create_private_xdg(&sess);
+    let signature = format!("hypr-d221-frag-{}", std::process::id());
+    let adapter = AdapterProc::spawn_with_interval(&sess, &xdg, &signature, Some(20));
+
+    let cases: Vec<(Vec<&[u8]>, bool, &str)> = vec![
+        (vec![b"j/sta", b"tus"], false, STATUS_JSON),
+        (vec![b"j/acti", b"vewindow"], true, "{}"),
+        (
+            vec![b"j/getoption ", b"general:ga", b"ps_out"],
+            false,
+            "\"option\":\"general:gaps_out\"",
+        ),
+        (
+            vec![b"dispatch o.workspaces.focus(", b"1, \"HEADLESS", b"-1\")"],
+            false,
+            "ok",
+        ),
+        (vec![b"j/cli", b"ents"], true, "[]"),
+    ];
+    for (fragments, shutdown_write, expected) in cases {
+        let (response, elapsed) = fragmented_request(
+            &adapter.request_socket,
+            &fragments,
+            shutdown_write,
+            Duration::from_secs(5),
+        )
+        .unwrap_or_else(|e| panic!("fragmented request {fragments:?}: {e}"));
+        assert!(
+            response.contains(expected),
+            "fragmented request {fragments:?} response={response:?} expected {expected:?}"
+        );
+        assert!(
+            elapsed < Duration::from_millis(300),
+            "fragmented request {fragments:?} delayed: {elapsed:?}"
+        );
+    }
+
+    // Half-closing an incomplete request yields a bounded response promptly.
+    let (response, elapsed) = fragmented_request(
+        &adapter.request_socket,
+        &[b"j/cli"],
+        true,
+        Duration::from_secs(5),
+    )
+    .expect("half-closed incomplete request");
+    assert!(
+        !response.is_empty() && elapsed < Duration::from_millis(300),
+        "half-closed incomplete request response={response:?} elapsed={elapsed:?}"
+    );
+
+    // Unknown query and malformed dispatch are answered by the bounded settle
+    // timer instead of waiting for a multi-second completeness timeout.
+    for request in ["j/bogus", "dispatch o.universal_paste extra"] {
+        let started = Instant::now();
+        let response = adapter.request(request, false);
+        let elapsed = started.elapsed();
+        assert!(!response.is_empty(), "empty response for {request}");
+        assert!(
+            elapsed < Duration::from_millis(250),
+            "unrecognized request {request} delayed: {elapsed:?}"
+        );
+    }
+    let (response, elapsed) = fragmented_request(
+        &adapter.request_socket,
+        &[b"j/bo", b"gus"],
+        false,
+        Duration::from_secs(5),
+    )
+    .expect("fragmented unknown query");
+    assert!(!response.is_empty() && elapsed < Duration::from_millis(300));
+    sess.quit();
+}
+
+fn spawn_plain_windows(
+    sess: &SessionProc,
+    count: usize,
+    title_prefix: &str,
+) -> Vec<WmFixtureClient> {
+    let mut windows = Vec::new();
+    for index in 0..count {
+        let mut client = WmFixtureClient::connect(&sess.socket_path, true).expect("connect window");
+        let title = format!("{title_prefix}-{index}-{}", "x".repeat(180));
+        client.set_title(&title);
+        client.set_app_id("d221.large");
+        client
+            .commit_solid(COL_A, 320, 240, T)
+            .expect("commit large-response window");
+        windows.push(client);
+    }
+    windows
+}
+
+#[test]
+fn hypr_ipc_large_response_slow_reader_does_not_block_healthy_clients() {
+    let mut sess = SessionProc::launch_wm(1000, 3000, None);
+    sess.wait_epoch_running(1, T);
+    let xdg = create_private_xdg(&sess);
+    let signature = format!("hypr-d221-large-{}", std::process::id());
+    let adapter = AdapterProc::spawn_with_interval(&sess, &xdg, &signature, Some(20));
+    let windows = spawn_plain_windows(&sess, 16, "d221-large");
+    let full = wait_request(
+        &adapter,
+        "j/clients",
+        |response| response.matches("\"address\":\"0x").count() == windows.len(),
+        "all large-response windows visible",
+    );
+    assert!(
+        full.len() > 8_000,
+        "expected a large clients response > 8 KiB, got {} bytes",
+        full.len()
+    );
+
+    let request_socket = adapter.request_socket.clone();
+    let slow_reader = thread::spawn(move || {
+        let mut stream = UnixStream::connect(&request_socket).expect("connect slow reader");
+        set_socket_recv_buffer_size(&stream, 2048).expect("small recv buffer");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("slow reader timeout");
+        stream.write_all(b"j/clients").expect("slow write request");
+        stream.flush().expect("slow flush request");
+        thread::sleep(Duration::from_millis(150));
+        let mut out = Vec::new();
+        let result = stream.read_to_end(&mut out);
+        (result, out)
+    });
+    thread::sleep(Duration::from_millis(60));
+    let started = Instant::now();
+    assert_eq!(adapter.request("j/status", false), STATUS_JSON);
+    assert!(
+        started.elapsed() < Duration::from_millis(250),
+        "healthy request delayed by large slow reader: {:?}",
+        started.elapsed()
+    );
+    let started = Instant::now();
+    let healthy_clients = adapter.request("j/clients", false);
+    assert!(healthy_clients.len() > 8_000);
+    assert!(
+        started.elapsed() < Duration::from_millis(500),
+        "healthy large response delayed by slow reader: {:?}",
+        started.elapsed()
+    );
+    let (result, out) = slow_reader.join().expect("slow reader thread");
+    result.expect("slow reader complete response");
+    let slow_text = String::from_utf8(out).expect("slow reader utf8");
+    assert!(
+        slow_text.starts_with('[') && slow_text.len() > 8_000,
+        "slow reader response len={}",
+        slow_text.len()
+    );
+    assert_eq!(slow_text.matches("\"address\":\"0x").count(), windows.len());
+    sess.quit();
+}
+
+#[test]
+fn hypr_ipc_request_connection_saturation_rejects_overload_and_recovers() {
+    let mut sess = SessionProc::launch_wm(1000, 3000, None);
+    sess.wait_epoch_running(1, T);
+    let xdg = create_private_xdg(&sess);
+    let signature = format!("hypr-d221-overload-{}", std::process::id());
+    let adapter = AdapterProc::spawn_with_interval(&sess, &xdg, &signature, Some(20));
+    let windows = spawn_plain_windows(&sess, 16, "d221-overload");
+    let full = wait_request(
+        &adapter,
+        "j/clients",
+        |response| response.matches("\"address\":\"0x").count() == windows.len(),
+        "overload windows visible",
+    );
+    assert!(
+        full.len() > 8_000,
+        "expected saturated response > 8 KiB, got {} bytes",
+        full.len()
+    );
+
+    let mut slow = Vec::new();
+    for _ in 0..16 {
+        let mut stream =
+            UnixStream::connect(&adapter.request_socket).expect("connect saturated reader");
+        set_socket_recv_buffer_size(&stream, 2048).expect("small saturated buffer");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("saturated timeout");
+        stream.write_all(b"j/clients").expect("saturated write");
+        stream.flush().expect("saturated flush");
+        slow.push(stream);
+    }
+    thread::sleep(Duration::from_millis(200));
+    let started = Instant::now();
+    let mut extra = UnixStream::connect(&adapter.request_socket).expect("connect extra request");
+    extra
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .expect("extra timeout");
+    extra.write_all(b"j/status").expect("extra write");
+    extra.flush().expect("extra flush");
+    let mut response = String::new();
+    extra.read_to_string(&mut response).expect("extra read");
+    assert!(
+        response == "err overloaded" && started.elapsed() < Duration::from_millis(300),
+        "saturated request ceiling must reject explicitly: response={response:?} elapsed={:?}",
+        started.elapsed()
+    );
+    wait_until(
+        || {
+            fs::read_to_string(&adapter.log_path)
+                .unwrap_or_default()
+                .contains("event request_overload_rejected")
+        },
+        T,
+        "request overload rejection logged",
+    )
+    .expect("overload rejection log");
+
+    drop(slow);
+    thread::sleep(Duration::from_millis(60));
+    assert_eq!(adapter.request("j/status", false), STATUS_JSON);
+    sess.quit();
+}
+
+#[test]
+fn hypr_ipc_event_subscriber_ceiling_and_queue_saturation_recover() {
+    let mut sess = SessionProc::launch_wm(1000, 3000, None);
+    sess.wait_epoch_running(1, T);
+    let xdg = create_private_xdg(&sess);
+    let signature = format!("hypr-d221-eventsat-{}", std::process::id());
+    let adapter = AdapterProc::spawn_with_interval(&sess, &xdg, &signature, Some(20));
+    let mut fast = EventReader::connect(&adapter.event_socket);
+    let slow = EventReader::connect(&adapter.event_socket);
+    set_socket_recv_buffer_size(&slow.stream, 2048).expect("slow event recv buffer");
+    let mut dummies = Vec::new();
+    for _ in 0..6 {
+        let reader = EventReader::connect(&adapter.event_socket);
+        set_socket_recv_buffer_size(&reader.stream, 2048).expect("dummy event buffer");
+        dummies.push(reader);
+    }
+    wait_until(
+        || {
+            fs::read_to_string(&adapter.log_path)
+                .unwrap_or_default()
+                .matches("event event_client count=8")
+                .count()
+                > 0
+        },
+        T,
+        "eight event subscribers accepted",
+    )
+    .expect("eight event subscribers");
+
+    let mut extra =
+        UnixStream::connect(&adapter.event_socket).expect("connect extra event subscriber");
+    extra
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .expect("extra event read timeout");
+    let mut probe = [0u8; 8];
+    match extra.read(&mut probe) {
+        Ok(0) => {}
+        Err(_) => {}
+        Ok(n) => panic!("ninth event subscriber was not rejected: {n} bytes"),
+    }
+    wait_until(
+        || {
+            fs::read_to_string(&adapter.log_path)
+                .unwrap_or_default()
+                .contains("event event_client_rejected reason=ceiling")
+        },
+        T,
+        "event subscriber ceiling rejection logged",
+    )
+    .expect("event ceiling rejection");
+
+    let mut client = WmFixtureClient::connect(&sess.socket_path, true).expect("connect client");
+    client.set_title("d221-sat-base");
+    client.set_app_id("d221.sat");
+    client
+        .commit_solid(COL_A, 320, 240, T)
+        .expect("commit saturation client");
+    fast.wait_line(|line| line.starts_with("openwindow>>"), "openwindow");
+    fast.clear();
+
+    let suffix = "s".repeat(123);
+    for index in 0..2100u32 {
+        let title = format!("{index:04}-{suffix}");
+        client.set_title(&title);
+        let expected_prefix = "windowtitlev2>>";
+        fast.wait_line(
+            |line| line.starts_with(expected_prefix),
+            "fast subscriber title event",
+        );
+        if index % 50 == 49
+            && fs::read_to_string(&adapter.log_path)
+                .unwrap_or_default()
+                .contains("event event_client_dropped reason=queue_full")
+        {
+            break;
+        }
+    }
+    wait_until(
+        || {
+            fs::read_to_string(&adapter.log_path)
+                .unwrap_or_default()
+                .contains("event event_client_dropped reason=queue_full")
+        },
+        T,
+        "slow event subscriber dropped on bounded queue saturation",
+    )
+    .expect("event queue saturation drop");
+    drop(slow);
+    drop(dummies);
+    thread::sleep(Duration::from_millis(40));
+
+    let mut recovered = EventReader::connect(&adapter.event_socket);
+    thread::sleep(Duration::from_millis(40));
+    client.set_title("d221-sat-recovered");
+    recovered.wait_line(
+        |line| line.starts_with("windowtitlev2>>"),
+        "recovered event subscriber",
+    );
+    fast.wait_line(
+        |line| line.starts_with("windowtitlev2>>"),
+        "fast event subscriber continues after saturation",
     );
     sess.quit();
 }

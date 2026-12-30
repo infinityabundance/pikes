@@ -1269,13 +1269,17 @@ struct DynamicMemoryResult {
     presence_samples: BTreeMap<&'static str, usize>,
     missing_reads: BTreeMap<&'static str, usize>,
     cgroup_current_max: u64,
+    sample_role_totals: Vec<BTreeMap<&'static str, SmapsRollup>>,
+    single_pass_best: Option<(usize, perf::BoundaryTotals)>,
 }
 
 /// Discover and sample every live process belonging to the deployment roots
 /// on each sample. Descendants (worker, Lua interpreter, helper children, foot
 /// PTY child) are attributed by role; unrelated processes are excluded by the
 /// pure classifier. Per-role maxima are the per-field maximum over samples of
-/// the sum of all live processes in that role at that sample.
+/// the sum of all live processes in that role at that sample; summing them into
+/// boundaries yields a conservative aggregate, never a simultaneous peak. One
+/// single-pass sample's boundary totals are recorded alongside it.
 fn sample_dynamic_memory(roots: &perf::DeploymentRoots) -> DynamicMemoryResult {
     let mut result = DynamicMemoryResult {
         roles: BTreeMap::new(),
@@ -1284,11 +1288,14 @@ fn sample_dynamic_memory(roots: &perf::DeploymentRoots) -> DynamicMemoryResult {
         presence_samples: BTreeMap::new(),
         missing_reads: BTreeMap::new(),
         cgroup_current_max: 0,
+        sample_role_totals: Vec::new(),
+        single_pass_best: None,
     };
     for sample in 0..MEMORY_SAMPLES {
         let classified = discover_deployment(roots);
         let mut roles_this_sample: BTreeSet<&'static str> = BTreeSet::new();
         let mut sample_rollups: BTreeMap<&'static str, Vec<SmapsRollup>> = BTreeMap::new();
+        let missing_before: usize = result.missing_reads.values().sum();
         for process in &classified {
             result.union_pids.insert(process.pid);
             result
@@ -1308,6 +1315,7 @@ fn sample_dynamic_memory(roots: &perf::DeploymentRoots) -> DynamicMemoryResult {
         for role in roles_this_sample {
             *result.presence_samples.entry(role).or_default() += 1;
         }
+        let mut sample_role_totals: BTreeMap<&'static str, SmapsRollup> = BTreeMap::new();
         for (role, rollups) in sample_rollups {
             let total = perf::total_smaps(&rollups);
             let max = &mut result.roles.entry(role).or_default().max;
@@ -1316,12 +1324,31 @@ fn sample_dynamic_memory(roots: &perf::DeploymentRoots) -> DynamicMemoryResult {
             max.uss_kib = max.uss_kib.max(total.uss_kib);
             max.shared_kib = max.shared_kib.max(total.shared_kib);
             max.private_kib = max.private_kib.max(total.private_kib);
+            sample_role_totals.insert(role, total);
         }
+        let missing_after: usize = result.missing_reads.values().sum();
+        if missing_after == missing_before {
+            let boundaries = perf::boundary_totals(&sample_role_totals);
+            let workload_pss = boundaries.compositor_and_application_workload.pss_kib;
+            let replace = result.single_pass_best.as_ref().is_none_or(|(_, best)| {
+                workload_pss > best.compositor_and_application_workload.pss_kib
+            });
+            if replace {
+                result.single_pass_best = Some((sample, boundaries));
+            }
+        }
+        result.sample_role_totals.push(sample_role_totals);
         result.cgroup_current_max = result.cgroup_current_max.max(read_cgroup_memory().current);
         if sample + 1 < MEMORY_SAMPLES {
             std::thread::sleep(Duration::from_millis(MEMORY_SAMPLE_INTERVAL_MS));
         }
         result.last_classified = classified;
+    }
+    let maxima = perf::conservative_role_maxima(&result.sample_role_totals);
+    for (role, max) in maxima {
+        if let Some(entry) = result.roles.get_mut(role) {
+            entry.max = max;
+        }
     }
     result
 }
@@ -2449,16 +2476,19 @@ fn whole_deployment_performance_baseline_court() {
         .map(|(&role, entry)| (role, entry.pids.iter().copied().collect()))
         .collect();
     let boundary_totals = perf::boundary_totals(&role_totals);
-    let total_memory = boundary_totals.complete_desktop;
+    let conservative_total = boundary_totals.compositor_and_application_workload;
+    let single_pass = memory_result.single_pass_best;
     let last_authority_processes = last_discovery
         .iter()
         .filter(|process| process.boundary == perf::DeploymentBoundary::Authority)
         .count();
     let last_compositor_processes = last_discovery
         .iter()
-        .filter(|process| process.boundary != perf::DeploymentBoundary::CompleteDesktop)
+        .filter(|process| {
+            process.boundary != perf::DeploymentBoundary::CompositorAndApplicationWorkload
+        })
         .count();
-    let last_desktop_processes = last_discovery.len();
+    let last_workload_processes = last_discovery.len();
     let pid_set = last_discovery
         .iter()
         .map(|process| format!("{}:{}", process.role, process.pid))
@@ -2542,9 +2572,9 @@ fn whole_deployment_performance_baseline_court() {
     let (authority_idle_cpu_ns, authority_idle_ctxt) =
         sum_idle(&|role| perf::boundary_for_role(role) == perf::DeploymentBoundary::Authority);
     let (pikes_idle_cpu_ns, pikes_idle_ctxt) = sum_idle(&|role| {
-        perf::boundary_for_role(role) != perf::DeploymentBoundary::CompleteDesktop
+        perf::boundary_for_role(role) != perf::DeploymentBoundary::CompositorAndApplicationWorkload
     });
-    let (desktop_idle_cpu_ns, desktop_idle_ctxt) = sum_idle(&|_| true);
+    let (workload_idle_cpu_ns, workload_idle_ctxt) = sum_idle(&|_| true);
     assert!(
         authority_idle.cpu_ns <= AUTHORITY_IDLE_CPU_NS_BUDGET
             && authority_idle.ctxt_switches <= AUTHORITY_IDLE_CTXT_BUDGET,
@@ -2938,7 +2968,7 @@ fn whole_deployment_performance_baseline_court() {
 
     put("pids", &pid_set);
     put("role_verification", &role_verification);
-    put("process_count", &last_desktop_processes.to_string());
+    put("process_count", &last_workload_processes.to_string());
     put("process_count_union", &deployment_pids.len().to_string());
     put(
         "mem_authority_processes",
@@ -2949,8 +2979,12 @@ fn whole_deployment_performance_baseline_court() {
         &last_compositor_processes.to_string(),
     );
     put(
-        "mem_complete_desktop_processes",
-        &last_desktop_processes.to_string(),
+        "mem_compositor_application_workload_processes",
+        &last_workload_processes.to_string(),
+    );
+    put(
+        "boundary_compositor_application_workload_scope",
+        perf::BOUNDARY_COMPOSITOR_APPLICATION_SCOPE,
     );
     put("lua_interpreter_pid", &lua_interpreter_pid.to_string());
     put(
@@ -2994,17 +3028,21 @@ fn whole_deployment_performance_baseline_court() {
             &rollup.private_kib.to_string(),
         );
     }
-    for (label, totals) in [
-        ("authority_boundary", boundary_totals.authority),
+    for (boundary, totals) in [
         (
-            "complete_compositor_boundary",
+            perf::DeploymentBoundary::Authority,
+            boundary_totals.authority,
+        ),
+        (
+            perf::DeploymentBoundary::CompleteCompositor,
             boundary_totals.complete_compositor,
         ),
         (
-            "complete_desktop_boundary",
-            boundary_totals.complete_desktop,
+            perf::DeploymentBoundary::CompositorAndApplicationWorkload,
+            boundary_totals.compositor_and_application_workload,
         ),
     ] {
+        let label = perf::boundary_key(boundary);
         put(&format!("mem_{label}_pss_kib"), &totals.pss_kib.to_string());
         put(&format!("mem_{label}_rss_kib"), &totals.rss_kib.to_string());
         put(&format!("mem_{label}_uss_kib"), &totals.uss_kib.to_string());
@@ -3017,14 +3055,78 @@ fn whole_deployment_performance_baseline_court() {
             &totals.private_kib.to_string(),
         );
     }
-    put("mem_total_pss_kib", &total_memory.pss_kib.to_string());
-    put("mem_total_rss_kib", &total_memory.rss_kib.to_string());
-    put("mem_total_uss_kib", &total_memory.uss_kib.to_string());
-    put("mem_total_shared_kib", &total_memory.shared_kib.to_string());
     put(
-        "mem_total_private_kib",
-        &total_memory.private_kib.to_string(),
+        "mem_conservative_role_maxima_total_pss_kib",
+        &conservative_total.pss_kib.to_string(),
     );
+    put(
+        "mem_conservative_role_maxima_total_rss_kib",
+        &conservative_total.rss_kib.to_string(),
+    );
+    put(
+        "mem_conservative_role_maxima_total_uss_kib",
+        &conservative_total.uss_kib.to_string(),
+    );
+    put(
+        "mem_conservative_role_maxima_total_shared_kib",
+        &conservative_total.shared_kib.to_string(),
+    );
+    put(
+        "mem_conservative_role_maxima_total_private_kib",
+        &conservative_total.private_kib.to_string(),
+    );
+    put(
+        "mem_conservative_role_maxima_total_scope",
+        perf::CONSERVATIVE_AGGREGATION_LABEL,
+    );
+    if let Some((sample_index, single_totals)) = single_pass {
+        put(
+            "mem_single_pass_boundary_sample_index",
+            &sample_index.to_string(),
+        );
+        put(
+            "mem_single_pass_aggregation",
+            perf::SINGLE_PASS_AGGREGATION_LABEL,
+        );
+        for (boundary, totals) in [
+            (perf::DeploymentBoundary::Authority, single_totals.authority),
+            (
+                perf::DeploymentBoundary::CompleteCompositor,
+                single_totals.complete_compositor,
+            ),
+            (
+                perf::DeploymentBoundary::CompositorAndApplicationWorkload,
+                single_totals.compositor_and_application_workload,
+            ),
+        ] {
+            let label = perf::boundary_key(boundary);
+            put(
+                &format!("mem_single_pass_{label}_pss_kib"),
+                &totals.pss_kib.to_string(),
+            );
+            put(
+                &format!("mem_single_pass_{label}_rss_kib"),
+                &totals.rss_kib.to_string(),
+            );
+            put(
+                &format!("mem_single_pass_{label}_uss_kib"),
+                &totals.uss_kib.to_string(),
+            );
+            put(
+                &format!("mem_single_pass_{label}_shared_kib"),
+                &totals.shared_kib.to_string(),
+            );
+            put(
+                &format!("mem_single_pass_{label}_private_kib"),
+                &totals.private_kib.to_string(),
+            );
+        }
+    } else {
+        put(
+            "mem_single_pass_aggregation",
+            "NOT_MEASURED_missing_rollup_in_every_sample",
+        );
+    }
     put("mem_samples", &MEMORY_SAMPLES.to_string());
     put(
         "mem_sample_interval_ms",
@@ -3032,7 +3134,7 @@ fn whole_deployment_performance_baseline_court() {
     );
     put(
         "mem_aggregation",
-        "per_role_max_over_samples_of_live_role_sum_then_boundary_sum",
+        "per_role_max_over_samples_of_live_role_sum_then_boundary_sum_conservative_aggregate_not_simultaneous_peak",
     );
 
     put("idle_window_ms", &idle_wall_ms.to_string());
@@ -3076,12 +3178,12 @@ fn whole_deployment_performance_baseline_court() {
         &pikes_idle_ctxt.to_string(),
     );
     put(
-        "idle_complete_desktop_boundary_cpu_ns",
-        &desktop_idle_cpu_ns.to_string(),
+        "idle_compositor_application_workload_boundary_cpu_ns",
+        &workload_idle_cpu_ns.to_string(),
     );
     put(
-        "idle_complete_desktop_boundary_ctxt_switches",
-        &desktop_idle_ctxt.to_string(),
+        "idle_compositor_application_workload_boundary_ctxt_switches",
+        &workload_idle_ctxt.to_string(),
     );
     put(
         "idle_authority_adapter_worker_cpu_ns",
@@ -3250,7 +3352,7 @@ fn whole_deployment_performance_baseline_court() {
     );
     put(
         "cgroup_reconciliation",
-        "role PSS/RSS/USS sums are process rollups (per-field maxima); cgroup memory.current/memory.peak include page cache and kernel accounting; both reported without claiming equality",
+        "role PSS/RSS/USS sums are a conservative aggregate of independently observed per-role maxima (not a simultaneous deployment peak); cgroup memory.current/memory.peak include page cache and kernel accounting; both reported side by side without claiming equality",
     );
     put("cleanup_all_processes_reaped", "true");
     put("duration_ms", &duration_ms.to_string());
@@ -3279,10 +3381,10 @@ fn whole_deployment_performance_baseline_court() {
         deployment_ready_ns as f64 / 1e6
     ));
     human.push_str(&format!(
-        "memory KiB (max per-field over {MEMORY_SAMPLES} samples, {MEMORY_SAMPLE_INTERVAL_MS} ms apart; dynamic descendant discovery including Lua interpreter pid {lua_interpreter_pid}, present {lua_interpreter_present_samples}/{MEMORY_SAMPLES} memory samples):\n"
+        "memory KiB (CONSERVATIVE AGGREGATE of independently observed per-role maxima over {MEMORY_SAMPLES} samples, {MEMORY_SAMPLE_INTERVAL_MS} ms apart; NOT a simultaneous deployment peak; dynamic descendant discovery including Lua interpreter pid {lua_interpreter_pid}, present {lua_interpreter_present_samples}/{MEMORY_SAMPLES} memory samples):\n"
     ));
     human.push_str(&format!(
-        "  {:<26} {:<14} {:>9} {:>9} {:>9} {:>9} {:>9}\n",
+        "  {:<40} {:<14} {:>9} {:>9} {:>9} {:>9} {:>9}\n",
         "role", "pids", "pss", "rss", "uss", "shared", "private"
     ));
     for (role, rollup) in &role_totals {
@@ -3296,7 +3398,7 @@ fn whole_deployment_performance_baseline_court() {
             })
             .unwrap_or_default();
         human.push_str(&format!(
-            "  {:<26} {:<14} {:>9} {:>9} {:>9} {:>9} {:>9}\n",
+            "  {:<40} {:<14} {:>9} {:>9} {:>9} {:>9} {:>9}\n",
             role,
             pids,
             rollup.pss_kib,
@@ -3306,20 +3408,23 @@ fn whole_deployment_performance_baseline_court() {
             rollup.private_kib
         ));
     }
-    for (label, totals) in [
-        ("AUTHORITY boundary", boundary_totals.authority),
+    for (boundary, totals) in [
         (
-            "COMPLETE COMPOSITOR boundary",
+            perf::DeploymentBoundary::Authority,
+            boundary_totals.authority,
+        ),
+        (
+            perf::DeploymentBoundary::CompleteCompositor,
             boundary_totals.complete_compositor,
         ),
         (
-            "COMPLETE DESKTOP boundary",
-            boundary_totals.complete_desktop,
+            perf::DeploymentBoundary::CompositorAndApplicationWorkload,
+            boundary_totals.compositor_and_application_workload,
         ),
     ] {
         human.push_str(&format!(
-            "  {:<26} {:<14} {:>9} {:>9} {:>9} {:>9} {:>9}\n",
-            label,
+            "  {:<40} {:<14} {:>9} {:>9} {:>9} {:>9} {:>9}\n",
+            perf::boundary_human_label(boundary),
             "-",
             totals.pss_kib,
             totals.rss_kib,
@@ -3329,7 +3434,45 @@ fn whole_deployment_performance_baseline_court() {
         ));
     }
     human.push_str(&format!(
-        "idle ({idle_wall_ms} ms, /proc only): authority={}ns/{}ctx worker={}ns/{}ctx lua_adapter={}ns/{}ctx lua_interpreter={}ns/{}ctx hypr={}ns/{}ctx gtk={}ns/{}ctx foot={}ns/{}ctx pty={}ns/{}ctx; complete_compositor(includes lua_interpreter+helpers)={}ns/{}ctx complete_desktop={}ns/{}ctx appeared={:?} exited={:?} PASS\n",
+        "  boundary_scope: {}\n",
+        perf::BOUNDARY_COMPOSITOR_APPLICATION_SCOPE
+    ));
+    human.push_str(&format!(
+        "  aggregation: {}\n",
+        perf::CONSERVATIVE_AGGREGATION_LABEL
+    ));
+    if let Some((sample_index, single_totals)) = single_pass {
+        human.push_str(&format!(
+            "  single_pass_sample=#{sample_index} aggregation={} (not an atomic snapshot):\n",
+            perf::SINGLE_PASS_AGGREGATION_LABEL
+        ));
+        for (boundary, totals) in [
+            (perf::DeploymentBoundary::Authority, single_totals.authority),
+            (
+                perf::DeploymentBoundary::CompleteCompositor,
+                single_totals.complete_compositor,
+            ),
+            (
+                perf::DeploymentBoundary::CompositorAndApplicationWorkload,
+                single_totals.compositor_and_application_workload,
+            ),
+        ] {
+            human.push_str(&format!(
+                "    {:<38} {:<14} {:>9} {:>9} {:>9} {:>9} {:>9}\n",
+                perf::boundary_human_label(boundary),
+                "-",
+                totals.pss_kib,
+                totals.rss_kib,
+                totals.uss_kib,
+                totals.shared_kib,
+                totals.private_kib
+            ));
+        }
+    } else {
+        human.push_str("  single_pass_sample=NOT_MEASURED (missing rollup in every sample)\n");
+    }
+    human.push_str(&format!(
+        "idle ({idle_wall_ms} ms, /proc only): authority={}ns/{}ctx worker={}ns/{}ctx lua_adapter={}ns/{}ctx lua_interpreter={}ns/{}ctx hypr={}ns/{}ctx gtk={}ns/{}ctx foot={}ns/{}ctx pty={}ns/{}ctx; complete_compositor(includes lua_interpreter+helpers)={}ns/{}ctx compositor_application_workload={}ns/{}ctx appeared={:?} exited={:?} PASS\n",
         authority_idle.cpu_ns,
         authority_idle.ctxt_switches,
         worker_idle.cpu_ns,
@@ -3348,8 +3491,8 @@ fn whole_deployment_performance_baseline_court() {
         idle_role(perf::ROLE_CLIENT_FOOT_PTY).ctxt_switches,
         pikes_idle_cpu_ns,
         pikes_idle_ctxt,
-        desktop_idle_cpu_ns,
-        desktop_idle_ctxt,
+        workload_idle_cpu_ns,
+        workload_idle_ctxt,
         idle_appeared,
         idle_exited
     ));
@@ -3402,10 +3545,10 @@ fn whole_deployment_performance_baseline_court() {
         duration_ms
     ));
     human.push_str(&format!(
-        "reconciliation: complete_desktop role sums pss={} KiB rss={} KiB uss={} KiB vs sampled cgroup memory.current peak={} B; cgroup includes page cache/kernel and counts tasks, role sums are process rollups; reported side by side, no equality claim\n",
-        boundary_totals.complete_desktop.pss_kib,
-        boundary_totals.complete_desktop.rss_kib,
-        boundary_totals.complete_desktop.uss_kib,
+        "reconciliation: compositor_application_workload conservative role-maxima aggregate pss={} KiB rss={} KiB uss={} KiB (NOT a simultaneous peak) vs sampled cgroup memory.current peak={} B; cgroup includes page cache/kernel and counts tasks, role sums are process rollups; reported side by side, no equality claim\n",
+        boundary_totals.compositor_and_application_workload.pss_kib,
+        boundary_totals.compositor_and_application_workload.rss_kib,
+        boundary_totals.compositor_and_application_workload.uss_kib,
         memory_result.cgroup_current_max
     ));
 

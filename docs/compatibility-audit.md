@@ -2025,3 +2025,53 @@ service claim. `test-1798651900` 826/0/57; `working-day-court-1798651983`/
 diagnose-schema change; paired Hyprland comparison remains BLOCKED. See
 `docs/contracts.md` §117, `docs/decisions.md` D219 and `docs/evidence.md`
 D219.
+
+**D221 bounded fair Hyprland IPC reactor, seven-way manifest and accounting
+audit update:** `src/bin/pikes-compat-hypr.rs` now uses nonblocking `poll(2)`
+POLLIN/POLLOUT request/event state machines with bounded fairness budgets,
+queues and explicit deadlines (500 ms receive/admission, 40 ms unknown-request
+settle, 1000 ms response write, 250 ms post-write drain, 4 KiB accepted-socket
+`SO_SNDBUF`), removes the D219 global 250 ms response-drain barrier and the
+blocking 500 ms write/2 s completeness stalls, disconnects stalled silent/
+partial clients, evicts or explicitly rejects at the 16-request ceiling
+(`request_evicted reason=connection_ceiling` / `err overloaded`) and bounds
+event subscribers (ceiling 8, 64 KiB queue, fair POLLOUT flush, drop/reject
+markers with healthy-subscriber and reconnect recovery). The Quickshell
+phantom-toplevel consistency hold is now narrow per-`SO_PEERCRED`-pid, anchored
+at a fixed 250 ms deadline never extended by overlapping requests, never
+holding other processes, cleared only when queued events are flushed; closure
+is documented as a bounded proxy, not a protocol acknowledgement. Under two
+overlapping slow readers the unrelated event subscriber's latency is baseline
+median 117 us/worst 161 us vs stress median 243 us/worst 395 us (all 5 stress
+events delivered during the 420 ms storm), versus pre-fix D219 baseline
+99/121 us vs stress 340,002/340,025 us (0/5; intentionally failing
+`shell-1798657220`; fixed artifact `test-1798658295`). `tests/hypr_ipc_adapter.rs`
+is 27/0 with stalled/fragmented/half-closed/large-response/overload/event-
+saturation stress cases and retained D219 race regressions; three consecutive
+`omarchy-court` runs `omarchy-court-1798657978`/`-1798658061`/`-1798658147`
+are **9/0 PASS** with strict real-shell oracles unchanged. The working-day
+manifest is v2 with seven-way classification and orthogonal implementation/
+environment fields (`verified_parity=0 implemented=34 partial=3 missing=5
+environment_blocked=8 unverified=2 not_applicable=0` across 52;
+`theme_live_apply` = Missing + Environment blocked), a monotonic promotion gate
+(PASS under SKIP/BLOCKED minimum rejected, unknown/inconsistent classification
+rejected, regression rejected), and the non-PASS real-manifest assertion
+removed; `working-day-court-1798657901`/`-1798657933` PASS 34/12/6/0 across
+52. Perf accounting renames the third boundary to **Compositor + application
+workload** (Quickshell/Omarchy services not launched), labels sums as a
+conservative aggregate of per-role maxima with a separate single-pass sample,
+and preserves cgroup side-by-side reconciliation without equality claims
+(`perf-baseline-1798657962`/`-1798657972` PASS). Unstripped binary size is now
+a non-gating diagnostic; stripped sizes/SLOC/deps/RSS/idle/allocations/pixel
+movement/latency remain strict (adapter Rust 12,593/12,850, deployment
+66,680/68,000, Hyprland stripped 683,368/697,000 B, unstripped diagnostic ref
+3,035,000 B; authority 47,621/48,500 unchanged). Validation: `test-1798658295`
+888 passed/0 failed/57 ignored executions (780 unique contracts = 723 passed +
+57 ignored; 3 shared perf tests execute in 56 targets),
+`usability-court-1798658259` PASS, `lock-court-1798658271` 4/0,
+`lua-adapter-court-1798658276` 7/0, `budget-1798658241` PASS,
+`footprint-1798658256` `budget_verdict=yes`, deps 64/70/125, `field_count=76`,
+all oom_kill=0. No authority/renderer/worker/Lua-adapter/dependency/image/
+schema change; paired Hyprland comparison remains BLOCKED. See
+`docs/contracts.md` §118, `docs/decisions.md` D221 and `docs/evidence.md`
+D221.

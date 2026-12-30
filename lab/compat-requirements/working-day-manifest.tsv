@@ -1,60 +1,68 @@
-# Pikes working-day acceptance manifest v1.
-# Columns: scenario <TAB> min_verdict <TAB> category <TAB> requirement <TAB> reason
-# Verdict rank: FAIL < BLOCKED < SKIP < PASS.
+# Pikes working-day acceptance manifest v2.
+# Columns: scenario <TAB> min_verdict <TAB> category <TAB> requirement <TAB> classification <TAB> implementation <TAB> environment <TAB> reason
+# Verdict rank: FAIL < BLOCKED < SKIP < PASS. The long-term acceptance target is
+# an entirely PASS/green manifest; non-PASS baseline entries carry honest reasons.
+# Seven-way classification: Verified parity | Implemented | Partial | Missing |
+# Environment blocked | Unverified | Not applicable. Implementation and
+# environment are explicit orthogonal fields so a scenario may carry both an
+# implementation gap and an environment blocker without either concealing the
+# other. PASS scenarios are "Implemented" (not "Verified parity" without the
+# blocked pinned differential reference).
 # Every scenario must appear exactly once and reach at least min_verdict.
-# min_verdict=PASS marks a required Pikes behaviour that must PASS.
-# BLOCKED/SKIP scenarios may improve up to PASS (rank >= min_verdict) and must
-# carry an honest non-empty reason while they remain non-PASS.
-scenario	min_verdict	category	requirement	reason
-agent_text_input	PASS	input	required	-
-browser_workflow	BLOCKED	external	external_environment	Chromium/Chrome absent from the pinned primary lab image; no browser layer build authorized
-differential_vs_hyprland	BLOCKED	differential	reference_unavailable	pinned Hyprland 0.57.2 reference container/guest is absent and no reference image build is authorized; no Hyprland parity claimed
-dock_glass_sync	SKIP	shell	deferred_capability	private shell.json fixture uses dock.background=none so stock omarchy-dock sync_glass does not invoke the shell glass/restart path
-file_manager	SKIP	external	external_environment	no file manager binary in the pinned sparse lab image (nautilus/dolphin/thunar/nemo absent)
-hyprctl_read_queries	PASS	compat	required	-
-hyprctl_reload	PASS	compat	required	-
-idle_inhibitors_and_logind	BLOCKED	external	external_environment	no system bus, logind, PAM session, seatd socket or DRM device in the bounded headless container
-layout_international	PASS	input	required	-
-lock_input_isolation	PASS	lock	required	-
-lock_reporting	PASS	lock	required	-
-lua_adapter_reload	PASS	lua	required	-
-lua_event_callbacks	PASS	lua	required	-
-minimize_dock_restore	PASS	wm	required	-
-notifications_and_portal	BLOCKED	external	external_environment	no session or system D-Bus, notify-send or xdg-desktop-portal in the bounded lab container
-numeric_keypad	PASS	input	required	-
-physical_gpu_drm_seat_login	SKIP	external	external_environment	bounded container has no physical GPU/DRM/seat/logind/PAM/login; software-headless 320x240 only
-pinned_window_scripts	PASS	compat	required	-
-pointer_focus	PASS	focus	required	-
-reload_guard_script_side_effects	SKIP	compat	not_executed_side_effect	pinned omarchy-hyprland-reload-guard mutates /run state and invokes eval config mutation outside the closed shim subset
-restart_theme_script_side_effects	SKIP	compat	not_executed_side_effect	pinned restart/theme scripts mutate or restart a live session and their side effects are not run
-screenshot_and_capture_tools	BLOCKED	external	external_environment	grim/slurp/omasnap/hyprpicker absent from the pinned primary lab image
-shell_baseline	PASS	shell	required	-
-shell_clipboard_history	PASS	shell	required	-
-shell_global_shortcut_menu	PASS	shell	required	-
-shell_special_workspace_events	PASS	shell	required	-
-shell_workspace_events	PASS	shell	required	-
-special_workspace_qconsole_d190	PASS	wm	required	-
-special_workspace_scratchpad	PASS	wm	required	-
-terminal_keys	PASS	input	required	-
-text_editing_gtk	PASS	input	required	-
-text_editing_qt	PASS	input	required	-
-theme_live_apply	SKIP	external	external_environment	pinned sparse Omarchy fixture ships one theme without wallpaper/font assets and live theme apply is not implemented
-universal_clipboard	PASS	clipboard	required	-
-universal_paste_script	PASS	clipboard	required	-
-window_blur	SKIP	effects	deferred_capability	window/layer blur, backdrop-filter and frosted glass are not rendered by the bounded software compositor
-window_glassy_toggle	SKIP	effects	deferred_capability	pinned toggle combines global opacity 0.75 0.75 with blur/glassy effects that are unsupported and not rendered
-window_grouping	PASS	wm	required	-
-window_grouping_visual	SKIP	wm	deferred_capability	group titlebar/groupbar decoration, animations and plugin hooks are not rendered; membership/focus/layout/pixels are verified
-window_management_day	PASS	wm	required	-
-window_pop	PASS	wm	required	-
-window_pop_legacy_fallback	SKIP	compat	deferred_capability	stock legacy pin/togglefloating/resizeactive/moveactive/centerwindow/alterzorder/tagwindow fallbacks run only after primary batch failure and are not accepted by the closed shim
-window_rule_deferred	PASS	wm	required	-
-window_rule_expressions	PASS	wm	required	-
-window_rule_policy	PASS	wm	required	-
-window_rule_unsupported	SKIP	wm	deferred_capability	monitor-relative size/move expressions and pin are proven elsewhere; idle_inhibit, rounding/no_shadow/no_anim/keep_aspect_ratio/no_screen_share/no_focus, xwayland/content matches and workspace/titlebar/hyprbars fields remain omitted and counted by the adapter; opacity proven in window_transparency_toggle
-window_transparency_toggle	PASS	wm	required	-
-window_width_notification	BLOCKED	notifications	external_environment	no session/user D-Bus and notify-send absent from the pinned lab image; stock omarchy-hyprland-window-width save calls unguarded omarchy-notification-send
-worker_recovery	PASS	wm	required	-
-workspace_mode_ack_truthful	PASS	wm	required	-
-workspace_modes_runtime	PASS	wm	required	-
-workspace_modes_scrolling	SKIP	wm	deferred_capability	scrolling and other non-dwindle tiled layouts are not implemented by the bounded authority and are refused with err unsupported_layout
+# Promotion rule: a scenario that becomes PASS must have its min_verdict promoted
+# to PASS (and evidence/classification updated) in the same commit; the
+# validator rejects a PASS verdict under a SKIP/BLOCKED minimum and any rank
+# regression below the manifest minimum.
+scenario	min_verdict	category	requirement	classification	implementation	environment	reason
+agent_text_input	PASS	input	required	Implemented	Implemented	Not applicable	-
+browser_workflow	BLOCKED	external	external_environment	Environment blocked	Partial	Environment blocked	Chromium/Chrome absent from the pinned primary lab image; no browser layer build authorized; separate Chromium agent-text court exists but the full browser workflow is unverified
+differential_vs_hyprland	BLOCKED	differential	reference_unavailable	Environment blocked	Not applicable	Environment blocked	pinned Hyprland 0.57.2 reference container/guest is absent and no reference image build is authorized; no Hyprland parity claimed
+dock_glass_sync	SKIP	shell	deferred_capability	Missing	Missing	Not applicable	private shell.json fixture uses dock.background=none so stock omarchy-dock sync_glass does not invoke the shell glass/restart path, and the glass/restart effect path is not implemented
+file_manager	SKIP	external	external_environment	Environment blocked	Not applicable	Environment blocked	no file manager binary in the pinned sparse lab image (nautilus/dolphin/thunar/nemo absent)
+hyprctl_read_queries	PASS	compat	required	Implemented	Implemented	Not applicable	-
+hyprctl_reload	PASS	compat	required	Implemented	Implemented	Not applicable	-
+idle_inhibitors_and_logind	BLOCKED	external	external_environment	Environment blocked	Partial	Environment blocked	no system bus, logind, PAM session, seatd socket or DRM device in the bounded headless container; ext-idle-notify-v1 v2 is implemented while zwp_idle_inhibit_manager_v1 and logind/PAM inhibitor and sleep authentication semantics are absent
+layout_international	PASS	input	required	Implemented	Implemented	Not applicable	-
+lock_input_isolation	PASS	lock	required	Implemented	Implemented	Not applicable	-
+lock_reporting	PASS	lock	required	Implemented	Implemented	Not applicable	-
+lua_adapter_reload	PASS	lua	required	Implemented	Implemented	Not applicable	-
+lua_event_callbacks	PASS	lua	required	Implemented	Implemented	Not applicable	-
+minimize_dock_restore	PASS	wm	required	Implemented	Implemented	Not applicable	-
+notifications_and_portal	BLOCKED	external	external_environment	Environment blocked	Missing	Environment blocked	no session or system D-Bus, notify-send or xdg-desktop-portal in the bounded lab container, and notification/portal mediation is not implemented
+numeric_keypad	PASS	input	required	Implemented	Implemented	Not applicable	-
+physical_gpu_drm_seat_login	SKIP	external	external_environment	Environment blocked	Partial	Environment blocked	bounded container has no physical GPU/DRM/seat/logind/PAM/login; software-headless 320x240 only; synthetic guest DRM/seat experiments exist but production physical seat/login is not verified
+pinned_window_scripts	PASS	compat	required	Implemented	Implemented	Not applicable	-
+pointer_focus	PASS	focus	required	Implemented	Implemented	Not applicable	-
+reload_guard_script_side_effects	SKIP	compat	not_executed_side_effect	Unverified	Partial	Not applicable	pinned omarchy-hyprland-reload-guard mutates /run state and invokes eval config mutation outside the closed shim subset; exact query forms and the bounded reload/configerrors transaction are proven elsewhere
+restart_theme_script_side_effects	SKIP	compat	not_executed_side_effect	Unverified	Partial	Not applicable	pinned restart/theme scripts mutate or restart a live session and their scripted side effects are not run; their instances/--instance query usage is proven through the real shim
+screenshot_and_capture_tools	BLOCKED	external	external_environment	Environment blocked	Partial	Environment blocked	grim/slurp/omasnap/hyprpicker absent from the pinned primary lab image; native Pikes capture courts exist separately but stock screenshot workflow tools are unavailable
+shell_baseline	PASS	shell	required	Implemented	Implemented	Not applicable	-
+shell_clipboard_history	PASS	shell	required	Implemented	Implemented	Not applicable	-
+shell_global_shortcut_menu	PASS	shell	required	Implemented	Implemented	Not applicable	-
+shell_special_workspace_events	PASS	shell	required	Implemented	Implemented	Not applicable	-
+shell_workspace_events	PASS	shell	required	Implemented	Implemented	Not applicable	-
+special_workspace_qconsole_d190	PASS	wm	required	Implemented	Implemented	Not applicable	-
+special_workspace_scratchpad	PASS	wm	required	Implemented	Implemented	Not applicable	-
+terminal_keys	PASS	input	required	Implemented	Implemented	Not applicable	-
+text_editing_gtk	PASS	input	required	Implemented	Implemented	Not applicable	-
+text_editing_qt	PASS	input	required	Implemented	Implemented	Not applicable	-
+theme_live_apply	SKIP	external	external_environment	Missing	Missing	Environment blocked	live theme apply/applyTheme is not implemented (missing implementation) and the pinned sparse Omarchy fixture ships one theme without wallpaper/font assets (environment blocked); neither limitation conceals the other
+universal_clipboard	PASS	clipboard	required	Implemented	Implemented	Not applicable	-
+universal_paste_script	PASS	clipboard	required	Implemented	Implemented	Not applicable	-
+window_blur	SKIP	effects	deferred_capability	Missing	Missing	Not applicable	window/layer blur, backdrop-filter and frosted glass are not rendered by the bounded software compositor
+window_glassy_toggle	SKIP	effects	deferred_capability	Partial	Partial	Not applicable	pinned toggle combines global opacity 0.75 0.75 with blur/glassy effects; opacity rules are implemented while blur/glassy effects are unsupported and not rendered
+window_grouping	PASS	wm	required	Implemented	Implemented	Not applicable	-
+window_grouping_visual	SKIP	wm	deferred_capability	Partial	Partial	Not applicable	group titlebar/groupbar decoration, animations and plugin hooks are not rendered; membership/focus/layout/pixels are implemented and verified
+window_management_day	PASS	wm	required	Implemented	Implemented	Not applicable	-
+window_pop	PASS	wm	required	Implemented	Implemented	Not applicable	-
+window_pop_legacy_fallback	SKIP	compat	deferred_capability	Missing	Missing	Not applicable	stock legacy pin/togglefloating/resizeactive/moveactive/centerwindow/alterzorder/tagwindow fallbacks run only after primary batch failure and are not accepted by the closed shim
+window_rule_deferred	PASS	wm	required	Implemented	Implemented	Not applicable	-
+window_rule_expressions	PASS	wm	required	Implemented	Implemented	Not applicable	-
+window_rule_policy	PASS	wm	required	Implemented	Implemented	Not applicable	-
+window_rule_unsupported	SKIP	wm	deferred_capability	Partial	Partial	Not applicable	monitor-relative size/move expressions and pin are proven elsewhere while idle_inhibit, rounding/no_shadow/no_anim/keep_aspect_ratio/no_screen_share/no_focus, xwayland/content matches and workspace/titlebar/hyprbars fields remain omitted and counted by the adapter; opacity rules are proven in window_transparency_toggle
+window_transparency_toggle	PASS	wm	required	Implemented	Implemented	Not applicable	-
+window_width_notification	BLOCKED	notifications	external_environment	Environment blocked	Missing	Environment blocked	no session/user D-Bus and notify-send absent from the pinned lab image; notification integration is not implemented; stock omarchy-hyprland-window-width save calls unguarded omarchy-notification-send which fails after writing the width state file; geometry dispatch restore is proven in pinned_window_scripts
+worker_recovery	PASS	wm	required	Implemented	Implemented	Not applicable	-
+workspace_mode_ack_truthful	PASS	wm	required	Implemented	Implemented	Not applicable	-
+workspace_modes_runtime	PASS	wm	required	Implemented	Implemented	Not applicable	-
+workspace_modes_scrolling	SKIP	wm	deferred_capability	Missing	Missing	Not applicable	scrolling and other non-dwindle tiled layouts are not implemented by the bounded authority and are refused with err unsupported_layout; runtime visual effects and titlebars remain deferred

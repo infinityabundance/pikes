@@ -170,7 +170,9 @@ cp "$BIN" /tmp/pikes-budget-stripped
 strip /tmp/pikes-budget-stripped
 UNSTRIPPED=$(stat -c %s /tmp/pikes-budget-unstripped)
 STRIPPED=$(stat -c %s /tmp/pikes-budget-stripped)
-check_le binary_unstripped_bytes "$UNSTRIPPED" "$BINARY_UNSTRIPPED_BYTES_BUDGET"
+# Unstripped binary size is a non-gating diagnostic metric; stripped
+# deployment/executable size remains the strict budget.
+printf 'diagnostic_binary_unstripped_bytes=%s reference=%s\n' "$UNSTRIPPED" "$BINARY_UNSTRIPPED_BYTES_BUDGET"
 check_le binary_stripped_bytes "$STRIPPED" "$BINARY_STRIPPED_BYTES_BUDGET"
 ADAPTER_BIN="$CARGO_TARGET_DIR/release/pikes-compat-lua"
 cp "$ADAPTER_BIN" /tmp/pikes-adapter-unstripped
@@ -178,9 +180,9 @@ cp "$ADAPTER_BIN" /tmp/pikes-adapter-stripped
 strip /tmp/pikes-adapter-stripped
 ADAPTER_UNSTRIPPED=$(stat -c %s /tmp/pikes-adapter-unstripped)
 ADAPTER_STRIPPED=$(stat -c %s /tmp/pikes-adapter-stripped)
-check_le adapter_binary_unstripped_bytes "$ADAPTER_UNSTRIPPED" "$ADAPTER_BINARY_UNSTRIPPED_BYTES_BUDGET"
+printf 'diagnostic_adapter_binary_unstripped_bytes=%s reference=%s\n' "$ADAPTER_UNSTRIPPED" "$ADAPTER_BINARY_UNSTRIPPED_BYTES_BUDGET"
 check_le adapter_binary_stripped_bytes "$ADAPTER_STRIPPED" "$ADAPTER_BINARY_STRIPPED_BYTES_BUDGET"
-printf 'budget_adapter_binary=unstripped_%s stripped_%s\n' "$ADAPTER_UNSTRIPPED" "$ADAPTER_STRIPPED"
+printf 'budget_adapter_binary=stripped_%s\n' "$ADAPTER_STRIPPED"
 HYPR_ADAPTER_BIN="$CARGO_TARGET_DIR/release/pikes-compat-hypr"
 cp "$HYPR_ADAPTER_BIN" /tmp/pikes-hypr-adapter-unstripped
 cp "$HYPR_ADAPTER_BIN" /tmp/pikes-hypr-adapter-stripped
@@ -189,9 +191,9 @@ HYPR_ADAPTER_UNSTRIPPED=$(stat -c %s /tmp/pikes-hypr-adapter-unstripped)
 HYPR_ADAPTER_STRIPPED=$(stat -c %s /tmp/pikes-hypr-adapter-stripped)
 printf 'hypr_adapter_unstripped_bytes=%s\n' "$HYPR_ADAPTER_UNSTRIPPED"
 printf 'hypr_adapter_stripped_bytes=%s\n' "$HYPR_ADAPTER_STRIPPED"
-check_le hypr_adapter_binary_unstripped_bytes "$HYPR_ADAPTER_UNSTRIPPED" "$HYPR_ADAPTER_BINARY_UNSTRIPPED_BYTES_BUDGET"
+printf 'diagnostic_hypr_adapter_binary_unstripped_bytes=%s reference=%s\n' "$HYPR_ADAPTER_UNSTRIPPED" "$HYPR_ADAPTER_BINARY_UNSTRIPPED_BYTES_BUDGET"
 check_le hypr_adapter_binary_stripped_bytes "$HYPR_ADAPTER_STRIPPED" "$HYPR_ADAPTER_BINARY_STRIPPED_BYTES_BUDGET"
-printf 'budget_hypr_adapter_binary=unstripped_%s stripped_%s\n' "$HYPR_ADAPTER_UNSTRIPPED" "$HYPR_ADAPTER_STRIPPED"
+printf 'budget_hypr_adapter_binary=stripped_%s\n' "$HYPR_ADAPTER_STRIPPED"
 DEPLOYMENT_STRIPPED=$((STRIPPED + ADAPTER_STRIPPED + HYPR_ADAPTER_STRIPPED))
 check_le deployment_stripped_bytes "$DEPLOYMENT_STRIPPED" "$DEPLOYMENT_STRIPPED_BYTES_BUDGET"
 printf 'budget_deployment_binary=stripped_%s\n' "$DEPLOYMENT_STRIPPED"

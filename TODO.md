@@ -741,69 +741,108 @@ to damage; memory proportional to live resources; wakeups proportional to
 actual events; latency independent of unrelated slow clients.**
 
 ### A. IPC reactor fairness and starvation (Priority 1)
-- [ ] Reviewer-contended measurements: two overlapping slow readers delivered
+- [x] Reviewer-contended measurements: two overlapping slow readers delivered
   events in 28 ms before D219, >6,000 ms under D219 and 277 ms under the
   intermediate patch; 277 ms is still ~10x slower than baseline. Treat the D219
   response-drain barrier as a bounded compatibility mitigation only; Hyprland's
-  actual two-socket behaviour determines the final contract.
-- [ ] Replace the global response-drain barrier with a fully nonblocking,
+  actual two-socket behaviour determines the final contract. (D221 re-measured
+  pre-fix D219 baseline 99/121 us vs stress 340,002/340,025 us with 0/5 events
+  during a 420 ms storm; final reactor baseline 117/161 us vs stress 243/395 us
+  with 5/5 delivered; D219 barrier removed. `test-1798658295`, pre-fix
+  `shell-1798657220`.)
+- [x] Replace the global response-drain barrier with a fully nonblocking,
   deadline-aware IPC reactor: bounded queues, fair per-iteration scheduling
   between clients, explicit writable-readiness monitoring for event
   subscribers, no blocking response writes (remove 500 ms write timeout stalls),
   no 2 s deadline for requests the completeness detector misses, and never clear
   a held/deferred gate while queued events remain unwritten. Invariant: no
-  client can make an unrelated healthy client unresponsive.
-- [ ] Replace socket closure as consumption evidence with a defensible bounded
-  protocol (do not claim closure proves Quickshell applied a response).
-- [ ] Silent/stalled connections: do not remove the connection ceiling; separate
+  client can make an unrelated healthy client unresponsive. (D221
+  `src/bin/pikes-compat-hypr.rs`: poll POLLIN/POLLOUT state machines, bounded
+  fairness budgets, 500 ms receive/40 ms settle/1000 ms write/250 ms drain
+  deadlines, 4 KiB SO_SNDBUF, no global barrier, narrow per-SO_PEERCRED-pid
+  fixed 250 ms hold cleared only when queued events flush.)
+- [x] Replace socket closure as consumption evidence with a defensible bounded
+  protocol (do not claim closure proves Quickshell applied a response). (D221
+  replaces it with a bounded same-peer-pid fixed-deadline consistency hold and
+  documents closure/expiry as a bounded proxy, not response-application proof;
+  no protocol acknowledgement is claimed. A true acknowledgment protocol
+  remains open with the blocked live Quickshell/Hyprland reference work.)
+- [x] Silent/stalled connections: do not remove the connection ceiling; separate
   incomplete requests from outgoing responses, enforce short bounded admission
   deadlines, fair per-iteration processing budgets, explicit overload rejection,
   preserve event-stream responsiveness under request saturation, and disconnect
   persistently stalled clients per a documented policy. Keep all in the external
-  compatibility adapter.
-- [ ] Regression tests: deliberately stalled request client; continuous
+  compatibility adapter. (D221: ceiling 16 requests / 8 events retained;
+  oldest-Reading eviction or explicit `err overloaded`, 500 ms receive
+  disconnect, bounded 64 KiB event queues with drop/reject markers and
+  recovery, all in `pikes-compat-hypr.rs`.)
+- [x] Regression tests: deliberately stalled request client; continuous
   overlapping requests; client that half-closes its request socket; large
   responses to slow readers; fragmented commands/query strings; unrelated event
   subscribers remain responsive; event queue saturation and recovery; bounded
-  delivery under writer backpressure. Record latency distributions.
+  delivery under writer backpressure. Record latency distributions. (D221
+  `tests/hypr_ipc_adapter.rs` 27/0 plus `tests/fixtures/unix_event_stream.c`;
+  latency table in `docs/performance-atlas.md` §9 and `docs/evidence.md`
+  D221.)
 - [ ] Investigate the intermittent session-lock configure failure (new review
   finding); preserve traces, determine real bug vs test race, add deterministic
   regression tests.
 
 ### B. Manifest classification and monotonic regression gates (Priority 2)
-- [ ] Remove the assertion in
+- [x] Remove the assertion in
   `working_day_manifest_parsing_and_validation_are_monotonic` requiring a
   non-PASS entry in the real manifest (synthetic fixture covers non-PASS states);
-  the long-term acceptance target is an entirely green manifest.
-- [ ] Promote previously certified scenario minima/evidence in the same commit
+  the long-term acceptance target is an entirely green manifest. (D221 removed
+  the real-manifest non-PASS assertion; synthetic fixtures retain non-PASS,
+  promotion, regression, unknown/inconsistent/missing classification cases.)
+- [x] Promote previously certified scenario minima/evidence in the same commit
   that establishes new functionality; never allow an already-passing scenario to
-  regress while its manifest minimum remains SKIP/BLOCKED.
-- [ ] Use distinct classifications in the manifest/Atlas: Verified parity,
+  regress while its manifest minimum remains SKIP/BLOCKED. (D221 enforces the
+  promotion gate: PASS under SKIP/BLOCKED minimum is rejected until promoted,
+  PASS must be Implemented/Verified parity, any verdict below minimum is a
+  regression; no SKIP/BLOCKED scenario became PASS in D221, so zero promotions
+  were required.)
+- [x] Use distinct classifications in the manifest/Atlas: Verified parity,
   Implemented, Partial, Missing, Environment blocked, Unverified, Not
   applicable. A scenario may carry both an implementation gap and an environment
   blocker; neither may conceal the other. Reclassify `theme_live_apply` (missing
   implementation, not only environment). Unknown/non-verified mandatory
-  entries fail the gate.
-- [ ] Distinguish **test executions** from **unique test contracts** in published
-  evidence (shared helpers compile into multiple test binaries).
+  entries fail the gate. (D221 manifest v2: orthogonal implementation/environment
+  fields; 52 scenarios `verified_parity=0 implemented=34 partial=3 missing=5
+  environment_blocked=8 unverified=2 not_applicable=0`; `theme_live_apply` =
+  Missing + Environment blocked; PASS rows are Implemented.)
+- [x] Distinguish **test executions** from **unique test contracts** in published
+  evidence (shared helpers compile into multiple test binaries). (D221
+  `test-1798658295`: 888 passed/0 failed/57 ignored executions = 780 unique
+  contracts (723 unique passed + 57 unique ignored); 3 shared
+  `tests/common/perf.rs` tests execute in each of 56 integration targets.)
 
 ### C. Accounting and budget reporting refinements
-- [ ] Report role sums as a conservative aggregate of per-role maxima, never as
+- [x] Report role sums as a conservative aggregate of per-role maxima, never as
   a simultaneous deployment peak; rename current complete-desktop boundary to
   **compositor + application workload** until full Quickshell/Omarchy services
-  are included.
+  are included. (D221 renames the boundary with explicit scope text, labels
+  sums as conservative independent per-role maxima, and adds a separate
+  single-pass all-live-PID sample; pure tests cover labels/aggregation -
+  `perf-baseline-1798657962`/`-1798657972`.)
 - [ ] Resolution-dependent memory measurements at 320x240, 1920x1080,
   2560x1440 and 3840x2160 for authority, renderer, adapters and full desktop
   separately, including buffer allocation, retained snapshots, renderer recovery
   peaks and capture overhead; minimise memory overhead beyond genuine workload
   needs rather than one headline number (XRGB8888 buffers: 0.29/7.91/14.06/
   31.64 MiB); capture per-resolution totals and cgroup reconciliation.
-- [ ] Remove the unstripped binary-size ceiling from the main performance gate
+- [x] Remove the unstripped binary-size ceiling from the main performance gate
   (keep as a recorded diagnostic). Maintain strict budgets for authority SLOC and
   dependencies, stripped deployment size, executable code size, RSS/PSS,
   allocation frequency, idle wakeups, CPU consumption, pixel movement and
   latency distributions. Never compress/clarify-sacrifice code to fit an
   unstripped diagnostic ceiling; consolidate duplication and preserve clarity.
+  (D221 demotes unstripped sizes to non-gating `diagnostic_*` metrics in
+  `lab/budget.sh` and `./lab/run footprint`; stripped size/SLOC/deps/RSS/idle/
+  pixel/latency budgets remain strict. Deliberate measured revisions: adapter
+  Rust 12,593/12,850, deployment 66,680/68,000, Hyprland stripped
+  683,368/697,000 B; unstripped reference 3,035,000 B diagnostic only; no code
+  compressed/obfuscated.)
 
 ### D. Architecture qualifications, upstream reuse and priorities
 - [ ] One logical compatibility layer does not require one OS process:

@@ -1535,3 +1535,67 @@ revision); `footprint-1798652608` `budget_verdict=yes`, deps 64/70/125,
 input-to-photon or drop-in claim is made. See `docs/contracts.md` §117,
 `docs/decisions.md` D219, `docs/evidence.md` D219 and
 `docs/performance-atlas.md` §8.
+
+**D221 bounded fair Hyprland IPC reactor, seven-way manifest and accounting
+refinement update:** the external Hyprland IPC adapter (`src/bin/pikes-compat-hypr.rs`
+only) now runs fully nonblocking per-connection request/event state machines
+driven by `poll(2)` POLLIN/POLLOUT readiness with bounded fairness budgets,
+nonblocking writes (no 500 ms write-timeout stall), bounded 64 KiB event
+queues and drop/ceiling accounting, a 4 KiB accepted-socket `SO_SNDBUF`
+target, a 500 ms receive/admission deadline, 40 ms settle for requests missed
+by the completeness detector (no artificial 2 s wait), a 1000 ms response-write
+deadline and a 250 ms post-write drain deadline. Stalled silent/partial
+clients are disconnected; at the 16-request ceiling the oldest `Reading`
+connection (then oldest `Draining`) may be evicted or the new request explicitly
+rejected with `err overloaded`; event subscribers (ceiling 8) are
+POLLOUT-monitored and slow/full subscribers are dropped only themselves while
+healthy subscribers and reconnects continue. The D219 global 250 ms
+response-drain event barrier is removed: the Quickshell phantom-toplevel
+consistency is preserved by a narrow per-`SO_PEERCRED`-pid hold with a fixed
+250 ms deadline anchored at first hold that overlapping requests never extend
+and that never holds a different process's event subscriber; held state clears
+only when queued events are flushed. Socket closure/expiry is a bounded proxy,
+not proof of response application (same-pid correlation limitation
+documented; no protocol ack claimed). Measured event latency under two
+overlapping slow readers (420 ms storm, separate-process event subscriber):
+pre-fix D219 barrier baseline median 99 us/worst 121 us vs stress median
+340,002 us/worst 340,025 us (0/5 delivered during storm); D221 final baseline
+median 117 us/worst 161 us vs stress median **243 us**/worst **395 us** (5/5
+delivered during storm; `test-1798658295`, pre-fix `shell-1798657220`,
+intermediates `shell-1798657361`/`shell-1798657648`). Adapter suite
+`tests/hypr_ipc_adapter.rs` 27/0 covers stalled/fragmented/half-closed/
+large-response/overload/event-saturation cases and retains D219 race
+regressions; `omarchy-court-1798657978`/`-1798658061`/`-1798658147` three
+consecutive 9/0 PASS across the full pipeline (real-shell pixel/focus oracles
+unchanged). `working-day-manifest.tsv` is now v2 with explicit
+`classification`/`implementation`/`environment` columns and the seven-way
+classification (`verified_parity=0 implemented=34 partial=3 missing=5
+environment_blocked=8 unverified=2 not_applicable=0` across 52;
+`theme_live_apply` = `Missing` implementation + `Environment blocked`);
+`working-day-court` enforces a monotonic promotion gate rejecting PASS under
+SKIP/BLOCKED minima, unknown/inconsistent classifications and regressions, and
+the old assertion requiring a non-PASS row is removed (target: entirely green
+manifest); `working-day-court-1798657901`/`-1798657933` PASS 34/12/6/0 across
+52. Perf accounting now labels the third boundary **Compositor + application
+workload** (Quickshell/Omarchy services not launched), reports role/boundary
+sums explicitly as a conservative aggregate of independently observed per-role
+maxima plus a separate single-pass all-live-PID sample, and keeps cgroup
+reconciliation side by side with no equality claim (`perf-baseline-1798657962`/
+`-1798657972` PASS; workload boundary PSS/RSS/USS 34,516/49,908/27,892 and
+34,424/49,704/27,876 KiB). Unstripped binary sizes are demoted to non-gating
+diagnostic metrics; stripped deployment/executable size, SLOC, dependencies,
+RSS/PSS, idle CPU/context switches, allocations, pixel movement and latency
+remain strict budgets (deliberate measured ceiling revisions: adapter Rust
+12,593/12,850, deployment 66,680/68,000, Hyprland adapter stripped
+683,368/697,000 B, unstripped diagnostic reference 3,035,000 B; authority
+47,621/48,500 unchanged). Fresh bounded lab: `test-1798658295` 888 passed / 0
+failed / 57 ignored executions (780 unique contracts: 723 passed + 57 ignored;
+3 shared `tests/common/perf.rs` tests execute in each of 56 targets),
+`usability-court-1798658259` PASS, `lock-court-1798658271` 4/0,
+`lua-adapter-court-1798658276` 7/0, `budget-1798658241` PASS,
+`footprint-1798658256` `budget_verdict=yes`, deps 64/70/125,
+`field_count=76`, all oom_kill=0. No authority/renderer/worker/Lua-adapter/
+dependency/image/diagnose-schema change; paired Hyprland differential oracle
+remains BLOCKED and no physical/input-to-photon/drop-in claim is made. See
+`docs/contracts.md` §118, `docs/decisions.md` D221, `docs/evidence.md` D221
+and `docs/performance-atlas.md` §9.

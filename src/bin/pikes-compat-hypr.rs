@@ -27,6 +27,7 @@ mod hypr;
 #[path = "../compat_adapter/hyprctl.rs"]
 mod hyprctl;
 
+use std::collections::BTreeMap;
 use std::env;
 use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Read, Write};
@@ -38,14 +39,27 @@ use std::time::{Duration, Instant};
 
 use hypr::{classify_request, Request, Snapshot};
 use rustix::event::{poll, PollFd, PollFlags, Timespec};
+use rustix::net::sockopt::{set_socket_send_buffer_size, socket_peercred};
 
 const DEFAULT_INTERVAL_MS: u64 = 100;
 const MIN_INTERVAL_MS: u64 = 20;
 const MAX_INTERVAL_MS: u64 = 1000;
-const REQUEST_DEFER_TIMEOUT: Duration = Duration::from_secs(2);
-const MAX_PENDING_REQUESTS: usize = 16;
+// Bounded admission/receive/settle deadlines for request clients. These are
+// deliberately short: a stalled or fragmented client cannot occupy a slot or
+// delay a healthy client indefinitely.
+const REQUEST_RECEIVE_TIMEOUT: Duration = Duration::from_millis(500);
+const REQUEST_SETTLE_TIMEOUT: Duration = Duration::from_millis(40);
+const RESPONSE_WRITE_TIMEOUT: Duration = Duration::from_millis(1000);
 const RESPONSE_DRAIN_TIMEOUT: Duration = Duration::from_millis(250);
-const REQUEST_WRITE_TIMEOUT: Duration = Duration::from_millis(500);
+// Narrow, per-peer-pid bounded consistency hold for the Quickshell phantom
+// toplevel ordering race. It is never extended by overlapping requests and
+// never delays an event subscriber belonging to a different process.
+const CONSISTENCY_HOLD_TIMEOUT: Duration = Duration::from_millis(250);
+const MAX_REQUEST_CLIENTS: usize = 16;
+const MAX_REQUEST_READ_BYTES_PER_ITERATION: usize = 1024;
+const MAX_REQUEST_WRITE_BYTES_PER_ITERATION: usize = 16 * 1024;
+const MAX_REQUEST_HANDLERS_PER_ITERATION: usize = 4;
+const MAX_RESPONSE_BYTES: usize = 256 * 1024;
 const CTL_TIMEOUT: Duration = Duration::from_secs(2);
 const RELOAD_CTL_TIMEOUT: Duration = Duration::from_secs(5);
 const RELOAD_SHIM_TIMEOUT: Duration = Duration::from_secs(6);
@@ -57,6 +71,11 @@ const INITIAL_ATTEMPTS: u32 = 100;
 const INITIAL_RETRY: Duration = Duration::from_millis(20);
 const MAX_EVENT_CLIENTS: usize = 8;
 const MAX_EVENT_QUEUE_BYTES: usize = 64 * 1024;
+const MAX_EVENT_WRITE_BYTES_PER_ITERATION: usize = 16 * 1024;
+const EVENT_WRITE_STALL_TIMEOUT: Duration = Duration::from_millis(2000);
+// Keep kernel send buffering bounded per accepted compatibility socket so a
+// slow reader's backpressure reaches the explicit bounded queues promptly.
+const SOCKET_SEND_BUFFER_BYTES: usize = 4096;
 const MAX_ACCEPTS_PER_ITERATION: usize = 8;
 const MAX_LOG_BYTES: usize = 64 * 1024;
 const MAX_WATCH_BACKOFF_MS: u64 = 1000;
@@ -276,64 +295,60 @@ fn bind_listener(path: &Path) -> Result<UnixListener, &'static str> {
     Ok(listener)
 }
 
-/// Accepted request-socket connection whose bytes have not yet formed a
-/// complete request. Quickshell-style clients connect and write in separate
-/// steps; an accepted socket is polled nonblocking instead of being dropped
-/// when the first byte arrives later than one loop iteration.
-struct PendingRequest {
-    stream: UnixStream,
-    buf: Vec<u8>,
-    deadline: Instant,
-    awaiting_drain: bool,
-}
+const KNOWN_EXACT_REQUESTS: &[&str] = &[
+    "j/status",
+    "j/monitors",
+    "j/workspaces",
+    "j/clients",
+    "j/activewindow",
+    "j/activeworkspace",
+    "j/layers",
+    "j/instances",
+    "j/cursorpos",
+    "cursorpos",
+    "j/devices",
+    "reload",
+    "configerrors",
+];
+const KNOWN_OPTION_NAMES: &[&str] = &[
+    "decoration:rounding",
+    "general:gaps_out",
+    "animations:enabled",
+    "input:kb_layout",
+    "input:kb_variant",
+    "general:layout",
+    "misc:disable_autoreload",
+    "debug:suppress_errors",
+    "decoration:blur:enabled",
+    "decoration:shadow:enabled",
+];
+const DISPATCH_COMMAND_PREFIXES: &[&str] = &[
+    "o.workspaces.focus",
+    "o.universal_paste",
+    "fullscreenstate ",
+    "hl.dsp.",
+];
 
-enum RequestRead {
-    Complete,
-    Pending,
-    Oversized,
-    Empty,
-}
-
-fn request_complete(buf: &[u8]) -> bool {
-    if buf.iter().any(|byte| *byte < 0x20 || *byte == 0x7f) {
-        return true;
-    }
-    if matches!(
-        buf,
-        b"j/status"
-            | b"j/monitors"
-            | b"j/workspaces"
-            | b"j/clients"
-            | b"j/activewindow"
-            | b"j/activeworkspace"
-            | b"j/layers"
-            | b"j/instances"
-            | b"j/cursorpos"
-            | b"cursorpos"
-            | b"j/devices"
-            | b"reload"
-            | b"configerrors"
-    ) {
-        return true;
-    }
-    if buf.starts_with(b"j/getoption ") {
-        return true;
-    }
-    if buf.starts_with(b"getprop ") {
-        return std::str::from_utf8(buf).is_ok_and(|text| text.split_whitespace().count() >= 3);
-    }
-    let Some(expression) = buf.strip_prefix(b"dispatch ") else {
+fn dispatch_expression_complete(expression: &str) -> bool {
+    let trimmed = expression.trim_matches(' ');
+    if trimmed.is_empty() {
         return false;
-    };
-    // A dispatch payload is complete only when its outer parentheses balance
-    // at the end. This avoids ending early after an inner closing parenthesis
-    // such as `hl.get_window("address:...")` if the request arrives split.
+    }
+    if trimmed == "o.universal_paste" {
+        return true;
+    }
+    if let Some(rest) = trimmed.strip_prefix("fullscreenstate ") {
+        return rest.split_whitespace().count() >= 2;
+    }
+    if !trimmed.contains('(') || !trimmed.ends_with(')') {
+        return false;
+    }
     let mut depth = 0i32;
     let mut in_string = false;
-    for &byte in expression {
+    for &byte in trimmed.as_bytes() {
         if in_string {
             if byte == b'\\' {
-                return true;
+                return false;
             }
             if byte == b'"' {
                 in_string = false;
@@ -346,7 +361,7 @@ fn request_complete(buf: &[u8]) -> bool {
             b')' => {
                 depth -= 1;
                 if depth < 0 {
-                    return true;
+                    return false;
                 }
             }
             _ => {}
@@ -355,29 +370,286 @@ fn request_complete(buf: &[u8]) -> bool {
     !in_string && depth == 0
 }
 
-fn pump_request(stream: &mut UnixStream, buf: &mut Vec<u8>) -> RequestRead {
-    let mut chunk = [0u8; 512];
-    loop {
-        match stream.read(&mut chunk) {
-            Ok(0) => break,
-            Ok(n) => {
-                if buf.len().saturating_add(n) > hypr::MAX_REQUEST_BYTES {
-                    return RequestRead::Oversized;
-                }
-                buf.extend_from_slice(&chunk[..n]);
-                if request_complete(buf) {
-                    return RequestRead::Complete;
+fn dispatch_expression_might_extend(expression: &str) -> bool {
+    let trimmed = expression.trim_matches(' ');
+    if trimmed.is_empty() {
+        return true;
+    }
+    if "o.universal_paste".starts_with(trimmed) || "fullscreenstate".starts_with(trimmed) {
+        return true;
+    }
+    if let Some(rest) = trimmed.strip_prefix("fullscreenstate ") {
+        return rest.split_whitespace().count() < 2;
+    }
+    if !trimmed.contains('(') {
+        if trimmed.contains(' ') {
+            return false;
+        }
+        if trimmed.starts_with("o.universal_paste") {
+            return trimmed.len() < "o.universal_paste".len();
+        }
+        if trimmed.starts_with("o.workspaces.focus") {
+            return trimmed.len() <= "o.workspaces.focus".len();
+        }
+        if trimmed.starts_with("hl.dsp.") {
+            return true;
+        }
+        return DISPATCH_COMMAND_PREFIXES
+            .iter()
+            .any(|prefix| prefix.starts_with(trimmed));
+    }
+    if !trimmed.contains(')') {
+        return true;
+    }
+    let mut depth = 0i32;
+    let mut in_string = false;
+    for &byte in trimmed.as_bytes() {
+        if in_string {
+            if byte == b'\\' {
+                return false;
+            }
+            if byte == b'"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match byte {
+            b'"' => in_string = true,
+            b'(' => depth += 1,
+            b')' => {
+                depth -= 1;
+                if depth < 0 {
+                    return false;
                 }
             }
-            Err(err) if err.kind() == ErrorKind::Interrupted => continue,
-            Err(err) if err.kind() == ErrorKind::WouldBlock => return RequestRead::Pending,
-            Err(_) => break,
+            _ => {}
         }
     }
+    in_string || depth != 0
+}
+
+/// True when `buf` is a complete supported request shape (or invalid bytes
+/// that should be refused immediately). Unknown literal requests are completed
+/// by the bounded settle timer in the reactor instead of waiting for the hard
+/// receive deadline.
+fn request_complete(buf: &[u8]) -> bool {
     if buf.is_empty() {
-        RequestRead::Empty
-    } else {
-        RequestRead::Complete
+        return false;
+    }
+    if buf.iter().any(|byte| *byte < 0x20 || *byte == 0x7f) {
+        return true;
+    }
+    let Ok(text) = std::str::from_utf8(buf) else {
+        return true;
+    };
+    if KNOWN_EXACT_REQUESTS.contains(&text) {
+        return true;
+    }
+    if let Some(name) = text.strip_prefix("j/getoption ") {
+        if name.is_empty() {
+            return false;
+        }
+        if KNOWN_OPTION_NAMES.contains(&name) {
+            return true;
+        }
+        return !KNOWN_OPTION_NAMES
+            .iter()
+            .any(|option| option.starts_with(name));
+    }
+    if let Some(rest) = text.strip_prefix("getprop ") {
+        return rest.split_whitespace().count() >= 3;
+    }
+    if let Some(expression) = text.strip_prefix("dispatch ") {
+        return dispatch_expression_complete(expression);
+    }
+    false
+}
+
+fn request_potentially_incomplete(buf: &[u8]) -> bool {
+    if buf.is_empty() {
+        return true;
+    }
+    if buf.iter().any(|byte| *byte < 0x20 || *byte == 0x7f) {
+        return false;
+    }
+    let Ok(text) = std::str::from_utf8(buf) else {
+        return false;
+    };
+    if KNOWN_EXACT_REQUESTS
+        .iter()
+        .any(|known| known.starts_with(text))
+    {
+        return true;
+    }
+    if "j/getoption ".starts_with(text) {
+        return true;
+    }
+    if let Some(name) = text.strip_prefix("j/getoption ") {
+        return name.is_empty()
+            || KNOWN_OPTION_NAMES
+                .iter()
+                .any(|option| option.starts_with(name));
+    }
+    if "getprop ".starts_with(text) {
+        return true;
+    }
+    if let Some(rest) = text.strip_prefix("getprop ") {
+        return rest.split_whitespace().count() < 3;
+    }
+    if "dispatch ".starts_with(text) {
+        return true;
+    }
+    if let Some(expression) = text.strip_prefix("dispatch ") {
+        return dispatch_expression_might_extend(expression);
+    }
+    false
+}
+
+fn stream_peer_pid(stream: &UnixStream) -> Option<u32> {
+    socket_peercred(stream)
+        .ok()
+        .and_then(|cred| u32::try_from(cred.pid.as_raw_pid()).ok())
+        .filter(|pid| *pid != 0)
+}
+
+fn bound_socket_send_buffer(stream: &UnixStream) {
+    let _ = set_socket_send_buffer_size(stream, SOCKET_SEND_BUFFER_BYTES);
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ConsistencyHold {
+    deadline: Instant,
+    outstanding: usize,
+}
+
+fn register_consistency_hold(holds: &mut BTreeMap<u32, ConsistencyHold>, pid: u32, now: Instant) {
+    let entry = holds.entry(pid).or_insert(ConsistencyHold {
+        deadline: now + CONSISTENCY_HOLD_TIMEOUT,
+        outstanding: 0,
+    });
+    // Overlapping requests from the same peer never extend the bounded hold.
+    entry.outstanding = entry.outstanding.saturating_add(1);
+}
+
+fn release_consistency_hold(holds: &mut BTreeMap<u32, ConsistencyHold>, pid: Option<u32>) {
+    let Some(pid) = pid else {
+        return;
+    };
+    let remove = match holds.get_mut(&pid) {
+        Some(entry) => {
+            entry.outstanding = entry.outstanding.saturating_sub(1);
+            entry.outstanding == 0
+        }
+        None => false,
+    };
+    if remove {
+        holds.remove(&pid);
+    }
+}
+
+fn active_consistency_hold(
+    holds: &BTreeMap<u32, ConsistencyHold>,
+    pid: Option<u32>,
+    now: Instant,
+) -> bool {
+    let Some(pid) = pid else {
+        return false;
+    };
+    holds.get(&pid).is_some_and(|hold| now < hold.deadline)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RequestPhase {
+    Reading,
+    Ready,
+    Writing,
+    Draining,
+}
+
+/// One nonblocking request-socket state machine. A connection receives at most
+/// one bounded request, queues one bounded response, writes it under POLLOUT
+/// readiness and then drains briefly until the peer closes or a fixed deadline
+/// expires. Incomplete requests and pending responses are separate states so a
+/// slow reader never blocks reads, handlers or event subscribers.
+struct RequestClient {
+    id: u64,
+    stream: UnixStream,
+    peer_pid: Option<u32>,
+    phase: RequestPhase,
+    buf: Vec<u8>,
+    accepted_at: Instant,
+    last_byte_at: Instant,
+    read_closed: bool,
+    response: Vec<u8>,
+    write_offset: usize,
+    response_deadline: Instant,
+    drain_deadline: Instant,
+    hold_registered: bool,
+}
+
+impl RequestClient {
+    fn new(id: u64, stream: UnixStream, peer_pid: Option<u32>, now: Instant) -> Self {
+        Self {
+            id,
+            stream,
+            peer_pid,
+            phase: RequestPhase::Reading,
+            buf: Vec::new(),
+            accepted_at: now,
+            last_byte_at: now,
+            read_closed: false,
+            response: Vec::new(),
+            write_offset: 0,
+            response_deadline: now + REQUEST_RECEIVE_TIMEOUT,
+            drain_deadline: now + RESPONSE_DRAIN_TIMEOUT,
+            hold_registered: false,
+        }
+    }
+
+    fn next_deadline(&self, now: Instant) -> Instant {
+        match self.phase {
+            RequestPhase::Reading => {
+                let mut deadline = self.accepted_at + REQUEST_RECEIVE_TIMEOUT;
+                if !self.buf.is_empty() && !request_potentially_incomplete(&self.buf) {
+                    deadline = deadline.min(self.last_byte_at + REQUEST_SETTLE_TIMEOUT);
+                }
+                deadline
+            }
+            RequestPhase::Ready => now,
+            RequestPhase::Writing => self.response_deadline,
+            RequestPhase::Draining => self.drain_deadline,
+        }
+    }
+
+    fn queue_response(
+        &mut self,
+        response: &str,
+        now: Instant,
+        holds: &mut BTreeMap<u32, ConsistencyHold>,
+        register_hold: bool,
+    ) {
+        let bounded = if response.len() > MAX_RESPONSE_BYTES {
+            "err response too large"
+        } else {
+            response
+        };
+        self.response.clear();
+        self.response.extend_from_slice(bounded.as_bytes());
+        self.write_offset = 0;
+        self.response_deadline = now + RESPONSE_WRITE_TIMEOUT;
+        if register_hold {
+            if let Some(pid) = self.peer_pid {
+                register_consistency_hold(holds, pid, now);
+                self.hold_registered = true;
+            }
+        }
+        if self.response.is_empty() {
+            let _ = self.stream.shutdown(Shutdown::Write);
+            self.phase = RequestPhase::Draining;
+            self.drain_deadline = now + RESPONSE_DRAIN_TIMEOUT;
+        } else {
+            self.phase = RequestPhase::Writing;
+        }
     }
 }
 
@@ -504,24 +776,18 @@ fn handle_request(
     })
 }
 
-fn write_response(stream: &mut UnixStream, response: &str) -> bool {
-    let _ = stream.set_write_timeout(Some(REQUEST_WRITE_TIMEOUT));
-    if stream.write_all(response.as_bytes()).is_err() {
-        return false;
-    }
-    let _ = stream.flush();
-    let _ = stream.shutdown(Shutdown::Write);
-    true
-}
-
 struct PendingReload {
-    client: UnixStream,
+    client: RequestClient,
     authority: UnixStream,
     response: Vec<u8>,
     deadline: Instant,
 }
 
-fn start_reload(dir: &Path, mut client: UnixStream, log: &mut Logger) -> Option<PendingReload> {
+fn start_reload(
+    dir: &Path,
+    client: RequestClient,
+    log: &mut Logger,
+) -> Result<PendingReload, Box<RequestClient>> {
     let connect = || -> Option<UnixStream> {
         let mut stream = UnixStream::connect(dir.join("ctl.sock")).ok()?;
         stream.set_write_timeout(Some(CTL_TIMEOUT)).ok()?;
@@ -530,17 +796,18 @@ fn start_reload(dir: &Path, mut client: UnixStream, log: &mut Logger) -> Option<
         stream.set_nonblocking(true).ok()?;
         Some(stream)
     };
-    let Some(authority) = connect() else {
-        log.log("event authority_error");
-        let _ = write_response(&mut client, "authority unavailable");
-        return None;
-    };
-    Some(PendingReload {
-        client,
-        authority,
-        response: Vec::new(),
-        deadline: Instant::now() + RELOAD_CTL_TIMEOUT,
-    })
+    match connect() {
+        Some(authority) => Ok(PendingReload {
+            client,
+            authority,
+            response: Vec::new(),
+            deadline: Instant::now() + RELOAD_CTL_TIMEOUT,
+        }),
+        None => {
+            log.log("event authority_error");
+            Err(Box::new(client))
+        }
+    }
 }
 
 fn pending_client_gone(client: &UnixStream) -> bool {
@@ -569,18 +836,21 @@ fn finish_reload(response: &str, logger: &mut Logger, immediate_poll: &mut bool)
 
 fn service_pending_reload(
     pending: &mut Option<PendingReload>,
+    pending_requests: &mut Vec<RequestClient>,
+    holds: &mut BTreeMap<u32, ConsistencyHold>,
     logger: &mut Logger,
     immediate_poll: &mut bool,
+    now: Instant,
 ) {
     let Some(state) = pending.as_mut() else {
         return;
     };
-    if pending_client_gone(&state.client) {
+    if pending_client_gone(&state.client.stream) {
         logger.log("event reload_client_disconnected");
         *pending = None;
         return;
     }
-    let result = if Instant::now() >= state.deadline {
+    let result = if now >= state.deadline {
         Some(true)
     } else {
         let mut chunk = [0u8; 1024];
@@ -615,49 +885,70 @@ fn service_pending_reload(
             "authority unavailable".to_string()
         }
     };
-    let _ = write_response(&mut state.client, &response);
+    state.client.queue_response(&response, now, holds, false);
+    pending_requests.push(state.client);
 }
 
-fn process_request(
-    mut stream: UnixStream,
-    bytes: &[u8],
-    snapshot: &Snapshot,
-    opts: &Options,
-    logger: &mut Logger,
-    immediate_poll: &mut bool,
-    pending: &mut Option<PendingReload>,
-) -> Option<UnixStream> {
-    let _ = stream.set_nonblocking(false);
-    let request = classify_request(bytes);
-    let Some(response) = handle_request(request, snapshot, opts, logger, immediate_poll) else {
-        if pending.is_some() {
-            logger.log("event reload_busy");
-            let _ = write_response(&mut stream, "err reload busy");
-        } else {
-            *pending = start_reload(&opts.runtime_dir, stream, logger);
+fn reject_request_overload(mut stream: UnixStream, logger: &mut Logger) {
+    let _ = stream.set_nonblocking(true);
+    let _ = stream.write_all(b"err overloaded");
+    let _ = stream.shutdown(Shutdown::Write);
+    logger.log("event request_overload_rejected");
+}
+
+fn evict_victim_index(clients: &[RequestClient]) -> Option<usize> {
+    let mut victim: Option<(usize, Instant)> = None;
+    for (index, client) in clients.iter().enumerate() {
+        if client.phase == RequestPhase::Reading
+            && victim.is_none_or(|(_, at)| client.accepted_at < at)
+        {
+            victim = Some((index, client.accepted_at));
         }
-        return None;
-    };
-    if write_response(&mut stream, &response) && stream.set_nonblocking(true).is_ok() {
-        Some(stream)
-    } else {
-        None
     }
+    if let Some((index, _)) = victim {
+        return Some(index);
+    }
+    for (index, client) in clients.iter().enumerate() {
+        if client.phase == RequestPhase::Draining
+            && victim.is_none_or(|(_, at)| client.accepted_at < at)
+        {
+            victim = Some((index, client.accepted_at));
+        }
+    }
+    victim.map(|(index, _)| index)
 }
 
-fn accept_request_clients(listener: &UnixListener, pending_requests: &mut Vec<PendingRequest>) {
-    while pending_requests.len() < MAX_PENDING_REQUESTS {
+fn accept_request_clients(
+    listener: &UnixListener,
+    clients: &mut Vec<RequestClient>,
+    next_id: &mut u64,
+    holds: &mut BTreeMap<u32, ConsistencyHold>,
+    logger: &mut Logger,
+    now: Instant,
+) {
+    for _ in 0..MAX_ACCEPTS_PER_ITERATION {
         match listener.accept() {
             Ok((stream, _)) => {
                 if stream.set_nonblocking(true).is_err() {
                     continue;
                 }
-                pending_requests.push(PendingRequest {
-                    stream,
-                    buf: Vec::new(),
-                    deadline: Instant::now() + REQUEST_DEFER_TIMEOUT,
-                    awaiting_drain: false,
-                });
+                bound_socket_send_buffer(&stream);
+                let peer_pid = stream_peer_pid(&stream);
+                if clients.len() >= MAX_REQUEST_CLIENTS {
+                    if let Some(index) = evict_victim_index(clients) {
+                        let old = clients.swap_remove(index);
+                        if old.hold_registered {
+                            release_consistency_hold(holds, old.peer_pid);
+                        }
+                        logger.log("event request_evicted reason=connection_ceiling");
+                    } else {
+                        reject_request_overload(stream, logger);
+                        continue;
+                    }
+                }
+                let id = *next_id;
+                *next_id = next_id.saturating_add(1);
+                clients.push(RequestClient::new(id, stream, peer_pid, now));
             }
             Err(err) if err.kind() == ErrorKind::WouldBlock => break,
             Err(err) if err.kind() == ErrorKind::Interrupted => continue,
@@ -666,75 +957,311 @@ fn accept_request_clients(listener: &UnixListener, pending_requests: &mut Vec<Pe
     }
 }
 
-fn service_pending_requests(
-    pending_requests: &mut Vec<PendingRequest>,
+fn service_request_drains(
+    clients: &mut Vec<RequestClient>,
+    flags: &BTreeMap<u64, PollFlags>,
+    holds: &mut BTreeMap<u32, ConsistencyHold>,
+    now: Instant,
+    logger: &mut Logger,
+) {
+    let mut index = 0usize;
+    while index < clients.len() {
+        if clients[index].phase != RequestPhase::Draining {
+            index += 1;
+            continue;
+        }
+        let id = clients[index].id;
+        let revents = flags.get(&id).copied().unwrap_or(PollFlags::empty());
+        let mut remove = false;
+        let mut timed_out = false;
+        if revents.intersects(PollFlags::HUP | PollFlags::ERR | PollFlags::NVAL) {
+            remove = true;
+        } else if revents.contains(PollFlags::IN) {
+            let mut probe = [0u8; 64];
+            match clients[index].stream.read(&mut probe) {
+                Ok(0) => remove = true,
+                Ok(_) => {}
+                Err(err) if err.kind() == ErrorKind::WouldBlock => {}
+                Err(err) if err.kind() == ErrorKind::Interrupted => {}
+                Err(_) => remove = true,
+            }
+        }
+        if !remove && now >= clients[index].drain_deadline {
+            remove = true;
+            timed_out = true;
+        }
+        if remove {
+            let client = clients.swap_remove(index);
+            if client.hold_registered {
+                release_consistency_hold(holds, client.peer_pid);
+            }
+            if timed_out {
+                logger.log("event request_stalled_disconnected reason=drain_timeout");
+            }
+            continue;
+        }
+        index += 1;
+    }
+}
+
+fn service_request_reads(
+    clients: &mut Vec<RequestClient>,
+    flags: &BTreeMap<u64, PollFlags>,
+    holds: &mut BTreeMap<u32, ConsistencyHold>,
+    now: Instant,
+    logger: &mut Logger,
+) {
+    let mut index = 0usize;
+    while index < clients.len() {
+        if clients[index].phase != RequestPhase::Reading {
+            index += 1;
+            continue;
+        }
+        let id = clients[index].id;
+        let revents = flags.get(&id).copied().unwrap_or(PollFlags::empty());
+        let readable =
+            revents.intersects(PollFlags::IN | PollFlags::HUP | PollFlags::ERR | PollFlags::NVAL);
+        let due = now >= clients[index].next_deadline(now);
+        if !readable && !due {
+            index += 1;
+            continue;
+        }
+        let mut oversized = false;
+        let mut read_error = false;
+        let mut complete = false;
+        if readable {
+            let mut read_total = 0usize;
+            let mut chunk = [0u8; 512];
+            loop {
+                if read_total >= MAX_REQUEST_READ_BYTES_PER_ITERATION {
+                    break;
+                }
+                let max_read = (MAX_REQUEST_READ_BYTES_PER_ITERATION - read_total).min(chunk.len());
+                match clients[index].stream.read(&mut chunk[..max_read]) {
+                    Ok(0) => {
+                        clients[index].read_closed = true;
+                        break;
+                    }
+                    Ok(n) => {
+                        read_total += n;
+                        if clients[index].buf.len().saturating_add(n) > hypr::MAX_REQUEST_BYTES {
+                            oversized = true;
+                            break;
+                        }
+                        clients[index].buf.extend_from_slice(&chunk[..n]);
+                        clients[index].last_byte_at = now;
+                        if request_complete(&clients[index].buf) {
+                            complete = true;
+                            break;
+                        }
+                    }
+                    Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+                    Err(err) if err.kind() == ErrorKind::WouldBlock => break,
+                    Err(_) => {
+                        read_error = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if read_error {
+            let client = clients.swap_remove(index);
+            if client.hold_registered {
+                release_consistency_hold(holds, client.peer_pid);
+            }
+            logger.log("event request_disconnected");
+            continue;
+        }
+        if oversized {
+            logger.log("event request_invalid");
+            clients[index].queue_response(hypr::ERR_INVALID, now, holds, false);
+            index += 1;
+            continue;
+        }
+        if clients[index].read_closed {
+            if clients[index].buf.is_empty() {
+                let client = clients.swap_remove(index);
+                if client.hold_registered {
+                    release_consistency_hold(holds, client.peer_pid);
+                }
+                logger.log("event request_empty");
+                continue;
+            }
+            complete = true;
+        } else if !complete && request_complete(&clients[index].buf) {
+            complete = true;
+        }
+        if complete {
+            clients[index].phase = RequestPhase::Ready;
+            index += 1;
+            continue;
+        }
+        if now >= clients[index].accepted_at + REQUEST_RECEIVE_TIMEOUT {
+            let empty = clients[index].buf.is_empty();
+            let client = clients.swap_remove(index);
+            if client.hold_registered {
+                release_consistency_hold(holds, client.peer_pid);
+            }
+            if empty {
+                logger.log("event request_stalled_disconnected reason=admission_timeout");
+            } else {
+                logger.log("event request_stalled_disconnected reason=receive_timeout");
+            }
+            continue;
+        }
+        if !clients[index].buf.is_empty()
+            && !request_potentially_incomplete(&clients[index].buf)
+            && now >= clients[index].last_byte_at + REQUEST_SETTLE_TIMEOUT
+        {
+            clients[index].phase = RequestPhase::Ready;
+            index += 1;
+            continue;
+        }
+        index += 1;
+    }
+}
+
+fn service_request_writes(
+    clients: &mut Vec<RequestClient>,
+    flags: &BTreeMap<u64, PollFlags>,
+    holds: &mut BTreeMap<u32, ConsistencyHold>,
+    now: Instant,
+    logger: &mut Logger,
+) {
+    let mut index = 0usize;
+    while index < clients.len() {
+        if clients[index].phase != RequestPhase::Writing {
+            index += 1;
+            continue;
+        }
+        let id = clients[index].id;
+        let revents = flags.get(&id).copied().unwrap_or(PollFlags::empty());
+        if revents.intersects(PollFlags::HUP | PollFlags::ERR | PollFlags::NVAL) {
+            let client = clients.swap_remove(index);
+            if client.hold_registered {
+                release_consistency_hold(holds, client.peer_pid);
+            }
+            logger.log("event request_disconnected");
+            continue;
+        }
+        let mut dead = false;
+        if revents.contains(PollFlags::OUT) {
+            let mut written = 0usize;
+            let RequestClient {
+                stream,
+                response,
+                write_offset,
+                ..
+            } = &mut clients[index];
+            loop {
+                if written >= MAX_REQUEST_WRITE_BYTES_PER_ITERATION {
+                    break;
+                }
+                if *write_offset >= response.len() {
+                    break;
+                }
+                let remaining = response.len() - *write_offset;
+                let budget = (MAX_REQUEST_WRITE_BYTES_PER_ITERATION - written).min(remaining);
+                let end = *write_offset + budget;
+                match stream.write(&response[*write_offset..end]) {
+                    Ok(0) => {
+                        dead = true;
+                        break;
+                    }
+                    Ok(n) => {
+                        *write_offset += n;
+                        written += n;
+                    }
+                    Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+                    Err(err) if err.kind() == ErrorKind::WouldBlock => break,
+                    Err(_) => {
+                        dead = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if dead {
+            let client = clients.swap_remove(index);
+            if client.hold_registered {
+                release_consistency_hold(holds, client.peer_pid);
+            }
+            logger.log("event request_disconnected");
+            continue;
+        }
+        if clients[index].write_offset >= clients[index].response.len() {
+            let _ = clients[index].stream.shutdown(Shutdown::Write);
+            clients[index].phase = RequestPhase::Draining;
+            clients[index].drain_deadline = now + RESPONSE_DRAIN_TIMEOUT;
+            index += 1;
+            continue;
+        }
+        if now >= clients[index].response_deadline {
+            let client = clients.swap_remove(index);
+            if client.hold_registered {
+                release_consistency_hold(holds, client.peer_pid);
+            }
+            logger.log("event request_stalled_disconnected reason=response_write_timeout");
+            continue;
+        }
+        index += 1;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn service_request_handlers(
+    clients: &mut Vec<RequestClient>,
     snapshot: &Snapshot,
     opts: &Options,
     logger: &mut Logger,
     immediate_poll: &mut bool,
     pending: &mut Option<PendingReload>,
+    holds: &mut BTreeMap<u32, ConsistencyHold>,
+    now: Instant,
 ) {
-    let now = Instant::now();
-    let mut index = 0usize;
-    while index < pending_requests.len() {
-        if pending_requests[index].awaiting_drain {
-            let mut probe = [0u8; 64];
-            let closed = match pending_requests[index].stream.read(&mut probe) {
-                Ok(0) => true,
-                Ok(_) => false,
-                Err(err) if err.kind() == ErrorKind::WouldBlock => {
-                    now >= pending_requests[index].deadline
-                }
-                Err(err) if err.kind() == ErrorKind::Interrupted => false,
-                Err(_) => true,
-            };
-            if closed {
-                pending_requests.swap_remove(index);
-            } else {
-                index += 1;
-            }
+    let ready_ids: Vec<u64> = clients
+        .iter()
+        .filter(|client| client.phase == RequestPhase::Ready)
+        .map(|client| client.id)
+        .take(MAX_REQUEST_HANDLERS_PER_ITERATION)
+        .collect();
+    for id in ready_ids {
+        let Some(index) = clients.iter().position(|client| client.id == id) else {
+            continue;
+        };
+        if clients[index].phase != RequestPhase::Ready {
             continue;
         }
-        let (progress, expired, empty) = {
-            let entry = &mut pending_requests[index];
-            let progress = pump_request(&mut entry.stream, &mut entry.buf);
-            (progress, now >= entry.deadline, entry.buf.is_empty())
-        };
-        match progress {
-            RequestRead::Pending if !expired => {
-                index += 1;
-                continue;
+        let bytes = std::mem::take(&mut clients[index].buf);
+        let request = classify_request(&bytes);
+        match handle_request(request, snapshot, opts, logger, immediate_poll) {
+            Some(response) => {
+                if response.len() > MAX_RESPONSE_BYTES {
+                    logger.log("event request_response_oversized");
+                    clients[index].queue_response("err response too large", now, holds, true);
+                } else {
+                    clients[index].queue_response(&response, now, holds, true);
+                }
             }
-            RequestRead::Pending | RequestRead::Empty if empty => {
-                logger.log("event request_empty");
-                pending_requests.swap_remove(index);
-                continue;
+            None => {
+                let mut client = clients.swap_remove(index);
+                if pending.is_some() {
+                    logger.log("event reload_busy");
+                    client.queue_response("err reload busy", now, holds, true);
+                    clients.push(client);
+                } else {
+                    match start_reload(&opts.runtime_dir, client, logger) {
+                        Ok(state) => {
+                            *pending = Some(state);
+                        }
+                        Err(client) => {
+                            let mut client = *client;
+                            client.queue_response("authority unavailable", now, holds, false);
+                            clients.push(client);
+                        }
+                    }
+                }
             }
-            RequestRead::Oversized => {
-                let mut entry = pending_requests.swap_remove(index);
-                logger.log("event request_invalid");
-                let _ = entry.stream.set_nonblocking(false);
-                let _ = write_response(&mut entry.stream, hypr::ERR_INVALID);
-                continue;
-            }
-            _ => {}
-        }
-        let entry = pending_requests.swap_remove(index);
-        if let Some(stream) = process_request(
-            entry.stream,
-            &entry.buf,
-            snapshot,
-            opts,
-            logger,
-            immediate_poll,
-            pending,
-        ) {
-            pending_requests.push(PendingRequest {
-                stream,
-                buf: Vec::new(),
-                deadline: now + RESPONSE_DRAIN_TIMEOUT,
-                awaiting_drain: true,
-            });
         }
         if *immediate_poll {
             break;
@@ -743,65 +1270,89 @@ fn service_pending_requests(
 }
 
 struct EventClient {
+    id: u64,
     stream: UnixStream,
+    peer_pid: Option<u32>,
     queue: Vec<u8>,
     offset: usize,
+    held: bool,
+    last_progress: Instant,
 }
 
 impl EventClient {
-    fn new(stream: UnixStream) -> Option<Self> {
+    fn new(id: u64, stream: UnixStream, now: Instant) -> Option<Self> {
+        let peer_pid = stream_peer_pid(&stream);
+        bound_socket_send_buffer(&stream);
         stream.set_nonblocking(true).ok()?;
         Some(Self {
+            id,
             stream,
+            peer_pid,
             queue: Vec::new(),
             offset: 0,
+            held: false,
+            last_progress: now,
         })
     }
 
-    fn enqueue_line(&mut self, line: &str) -> bool {
-        let pending = self.queue.len().saturating_sub(self.offset);
+    fn pending(&self) -> usize {
+        self.queue.len().saturating_sub(self.offset)
+    }
+
+    fn enqueue_line(&mut self, line: &str, now: Instant) -> bool {
+        let pending = self.pending();
         let needed = line.len().saturating_add(1);
         if pending.saturating_add(needed) > MAX_EVENT_QUEUE_BYTES {
             return false;
+        }
+        if pending == 0 {
+            self.last_progress = now;
         }
         self.queue.extend_from_slice(line.as_bytes());
         self.queue.push(b'\n');
         true
     }
 
-    fn flush(&mut self) -> bool {
-        loop {
-            if self.offset >= self.queue.len() {
-                self.queue.clear();
-                self.offset = 0;
-                break;
-            }
-            match self.stream.write(&self.queue[self.offset..]) {
+    fn flush(&mut self, budget: usize, now: Instant) -> bool {
+        let mut written = 0usize;
+        while self.offset < self.queue.len() && written < budget {
+            let remaining = self.queue.len() - self.offset;
+            let take = (budget - written).min(remaining);
+            let end = self.offset + take;
+            match self.stream.write(&self.queue[self.offset..end]) {
                 Ok(0) => return false,
                 Ok(n) => {
                     self.offset += n;
-                    if self.offset >= self.queue.len() {
-                        self.queue.clear();
-                        self.offset = 0;
-                        break;
-                    }
+                    written += n;
+                    self.last_progress = now;
                 }
                 Err(err) if err.kind() == ErrorKind::Interrupted => continue,
                 Err(err) if err.kind() == ErrorKind::WouldBlock => break,
                 Err(_) => return false,
             }
         }
-        if self.offset > 0 && self.offset * 2 >= self.queue.len() {
+        if self.offset >= self.queue.len() {
+            self.queue.clear();
+            self.offset = 0;
+        } else if self.offset > 0 && self.offset * 2 >= self.queue.len() {
             self.queue.drain(..self.offset);
             self.offset = 0;
         }
-        let mut probe = [0u8; 64];
-        match self.stream.read(&mut probe) {
-            Ok(0) => return false,
-            Ok(_) => {}
-            Err(err) if err.kind() == ErrorKind::WouldBlock => {}
-            Err(err) if err.kind() == ErrorKind::Interrupted => {}
-            Err(_) => return false,
+        true
+    }
+
+    fn probe_read(&mut self, budget: usize) -> bool {
+        let mut remaining = budget;
+        let mut buf = [0u8; 64];
+        while remaining > 0 {
+            let take = remaining.min(buf.len());
+            match self.stream.read(&mut buf[..take]) {
+                Ok(0) => return false,
+                Ok(n) => remaining = remaining.saturating_sub(n),
+                Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+                Err(err) if err.kind() == ErrorKind::WouldBlock => break,
+                Err(_) => return false,
+            }
         }
         true
     }
@@ -810,18 +1361,22 @@ impl EventClient {
 fn accept_event_clients(
     listener: &UnixListener,
     clients: &mut Vec<EventClient>,
+    next_id: &mut u64,
     logger: &mut Logger,
+    now: Instant,
 ) {
     for _ in 0..MAX_ACCEPTS_PER_ITERATION {
         match listener.accept() {
             Ok((stream, _)) => {
                 if clients.len() < MAX_EVENT_CLIENTS {
-                    if let Some(client) = EventClient::new(stream) {
+                    let id = *next_id;
+                    *next_id = next_id.saturating_add(1);
+                    if let Some(client) = EventClient::new(id, stream, now) {
                         clients.push(client);
                         logger.log(&format!("event event_client count={}", clients.len()));
                     }
                 } else {
-                    logger.log("event event_client_rejected");
+                    logger.log("event event_client_rejected reason=ceiling");
                 }
             }
             Err(err) if err.kind() == ErrorKind::WouldBlock => break,
@@ -831,47 +1386,84 @@ fn accept_event_clients(
     }
 }
 
-fn flush_event_clients(clients: &mut Vec<EventClient>, logger: &mut Logger) {
-    let mut dropped = 0usize;
+fn flush_event_clients(
+    clients: &mut Vec<EventClient>,
+    flags: &BTreeMap<u64, PollFlags>,
+    holds: &BTreeMap<u32, ConsistencyHold>,
+    now: Instant,
+    logger: &mut Logger,
+) {
     let mut index = 0usize;
     while index < clients.len() {
-        if clients[index].flush() {
-            index += 1;
-        } else {
+        let id = clients[index].id;
+        let revents = flags.get(&id).copied().unwrap_or(PollFlags::empty());
+        let peer_closed = revents.intersects(PollFlags::HUP | PollFlags::ERR | PollFlags::NVAL)
+            || (revents.contains(PollFlags::IN) && !clients[index].probe_read(128));
+        if peer_closed {
             clients.swap_remove(index);
-            dropped += 1;
+            logger.log("event event_client_dropped reason=peer_closed");
+            continue;
         }
-    }
-    if dropped > 0 {
-        logger.log(&format!("event event_clients_dropped count={dropped}"));
+        let active = active_consistency_hold(holds, clients[index].peer_pid, now);
+        if active {
+            clients[index].held = true;
+            clients[index].last_progress = now;
+        } else if clients[index].held && clients[index].pending() == 0 {
+            clients[index].held = false;
+        }
+        if !active && clients[index].pending() > 0 {
+            if !clients[index].flush(MAX_EVENT_WRITE_BYTES_PER_ITERATION, now) {
+                clients.swap_remove(index);
+                logger.log("event event_client_dropped reason=write_failed");
+                continue;
+            }
+            if clients[index].held && clients[index].pending() == 0 {
+                clients[index].held = false;
+            }
+        }
+        if !active
+            && clients[index].pending() > 0
+            && now.duration_since(clients[index].last_progress) >= EVENT_WRITE_STALL_TIMEOUT
+        {
+            let pending = clients[index].pending();
+            clients.swap_remove(index);
+            logger.log(&format!(
+                "event event_client_dropped reason=write_stalled pending_bytes={pending}"
+            ));
+            continue;
+        }
+        index += 1;
     }
 }
 
 fn broadcast_events(
     clients: &mut Vec<EventClient>,
     events: &[String],
+    holds: &BTreeMap<u32, ConsistencyHold>,
+    now: Instant,
     logger: &mut Logger,
-    flush: bool,
 ) {
-    let mut dropped = 0usize;
     let mut index = 0usize;
     while index < clients.len() {
+        if active_consistency_hold(holds, clients[index].peer_pid, now) {
+            clients[index].held = true;
+        }
         let mut ok = true;
         for event in events {
-            if !clients[index].enqueue_line(event) {
+            if !clients[index].enqueue_line(event, now) {
                 ok = false;
                 break;
             }
         }
-        if ok && (!flush || clients[index].flush()) {
+        if ok {
             index += 1;
         } else {
+            let pending = clients[index].pending();
             clients.swap_remove(index);
-            dropped += 1;
+            logger.log(&format!(
+                "event event_client_dropped reason=queue_full pending_bytes={pending}"
+            ));
         }
-    }
-    if dropped > 0 {
-        logger.log(&format!("event event_clients_dropped count={dropped}"));
     }
 }
 
@@ -879,7 +1471,8 @@ fn apply_snapshot(
     next: Snapshot,
     snapshot: &mut Snapshot,
     clients: &mut Vec<EventClient>,
-    flush_events: bool,
+    holds: &BTreeMap<u32, ConsistencyHold>,
+    now: Instant,
     logger: &mut Logger,
 ) {
     let events = if clients.is_empty() {
@@ -890,7 +1483,7 @@ fn apply_snapshot(
     *snapshot = next;
     if !events.is_empty() {
         logger.log(&format!("event events count={}", events.len()));
-        broadcast_events(clients, &events, logger, flush_events);
+        broadcast_events(clients, &events, holds, now, logger);
     }
 }
 
@@ -898,9 +1491,10 @@ fn poll_authority(
     runtime_dir: &Path,
     snapshot: &mut Snapshot,
     clients: &mut Vec<EventClient>,
-    flush_events: bool,
+    holds: &BTreeMap<u32, ConsistencyHold>,
     logger: &mut Logger,
     authority_down: &mut bool,
+    now: Instant,
 ) {
     match fetch_snapshot(runtime_dir) {
         Ok(next) => {
@@ -908,7 +1502,7 @@ fn poll_authority(
                 logger.log("event authority_recovered");
                 *authority_down = false;
             }
-            apply_snapshot(next, snapshot, clients, flush_events, logger);
+            apply_snapshot(next, snapshot, clients, holds, now, logger);
         }
         Err(_) => {
             if !*authority_down {
@@ -925,7 +1519,7 @@ fn service_watch(
     watch: &mut Option<ctl::WatchStream>,
     snapshot: &mut Snapshot,
     clients: &mut Vec<EventClient>,
-    flush_events: bool,
+    holds: &BTreeMap<u32, ConsistencyHold>,
     logger: &mut Logger,
     authority_down: &mut bool,
     now: Instant,
@@ -942,7 +1536,7 @@ fn service_watch(
                         logger.log("event authority_recovered");
                         *authority_down = false;
                     }
-                    apply_snapshot(next, snapshot, clients, flush_events, logger);
+                    apply_snapshot(next, snapshot, clients, holds, now, logger);
                     Some(true)
                 }
                 Err(_) => {
@@ -1530,7 +2124,10 @@ fn run_main() -> i32 {
         }
     };
     let mut clients: Vec<EventClient> = Vec::new();
-    let mut pending_requests: Vec<PendingRequest> = Vec::new();
+    let mut pending_requests: Vec<RequestClient> = Vec::new();
+    let mut holds: BTreeMap<u32, ConsistencyHold> = BTreeMap::new();
+    let mut next_request_id = 1u64;
+    let mut next_event_id = 1u64;
     let mut authority_down = false;
     let mut immediate_poll = false;
     let mut pending: Option<PendingReload> = None;
@@ -1565,7 +2162,19 @@ fn run_main() -> i32 {
             consider(state.deadline);
         }
         for request in &pending_requests {
-            consider(request.deadline);
+            consider(request.next_deadline(now));
+        }
+        for client in &clients {
+            let active = active_consistency_hold(&holds, client.peer_pid, now);
+            if active {
+                if let Some(pid) = client.peer_pid {
+                    if let Some(hold) = holds.get(&pid) {
+                        consider(hold.deadline);
+                    }
+                }
+            } else if client.pending() > 0 {
+                consider(client.last_progress + EVENT_WRITE_STALL_TIMEOUT);
+            }
         }
         let timeout = poll_timeout(deadline, now);
         let timespec = Timespec::try_from(timeout).unwrap_or_default();
@@ -1577,33 +2186,93 @@ fn run_main() -> i32 {
         }
         if let Some(state) = pending.as_ref() {
             pfds.push(PollFd::new(&state.authority, PollFlags::IN));
-            pfds.push(PollFd::new(&state.client, PollFlags::empty()));
+            pfds.push(PollFd::new(&state.client.stream, PollFlags::empty()));
         }
+        let mut request_slots: Vec<(u64, usize)> = Vec::new();
         for request in &pending_requests {
-            pfds.push(PollFd::new(&request.stream, PollFlags::IN));
+            let flags = match request.phase {
+                RequestPhase::Reading => PollFlags::IN,
+                RequestPhase::Ready => PollFlags::empty(),
+                RequestPhase::Writing => PollFlags::OUT,
+                RequestPhase::Draining => PollFlags::IN,
+            };
+            let slot = pfds.len();
+            pfds.push(PollFd::new(&request.stream, flags));
+            request_slots.push((request.id, slot));
+        }
+        let mut event_slots: Vec<(u64, usize)> = Vec::new();
+        for client in &clients {
+            let active = active_consistency_hold(&holds, client.peer_pid, now);
+            let mut flags = PollFlags::IN;
+            if !active && client.pending() > 0 {
+                flags |= PollFlags::OUT;
+            }
+            let slot = pfds.len();
+            pfds.push(PollFd::new(&client.stream, flags));
+            event_slots.push((client.id, slot));
         }
         match poll(&mut pfds, Some(&timespec)) {
             Ok(_) => {}
             Err(rustix::io::Errno::INTR) => continue,
             Err(_) => {}
         }
-        drop(pfds);
-        if !immediate_poll {
-            accept_event_clients(&event_listener, &mut clients, &mut logger);
+        let mut request_flags: BTreeMap<u64, PollFlags> = BTreeMap::new();
+        for (id, slot) in request_slots {
+            request_flags.insert(id, pfds[slot].revents());
         }
+        let mut event_flags: BTreeMap<u64, PollFlags> = BTreeMap::new();
+        for (id, slot) in event_slots {
+            event_flags.insert(id, pfds[slot].revents());
+        }
+        drop(pfds);
         let now = Instant::now();
+        if !immediate_poll {
+            accept_event_clients(
+                &event_listener,
+                &mut clients,
+                &mut next_event_id,
+                &mut logger,
+                now,
+            );
+        }
+        accept_request_clients(
+            &request_listener,
+            &mut pending_requests,
+            &mut next_request_id,
+            &mut holds,
+            &mut logger,
+            now,
+        );
+        service_request_drains(
+            &mut pending_requests,
+            &request_flags,
+            &mut holds,
+            now,
+            &mut logger,
+        );
+        service_request_reads(
+            &mut pending_requests,
+            &request_flags,
+            &mut holds,
+            now,
+            &mut logger,
+        );
+        service_request_writes(
+            &mut pending_requests,
+            &request_flags,
+            &mut holds,
+            now,
+            &mut logger,
+        );
         // Apply authority state changes and queue their events before serving
         // requests. A response can then never describe a window or workspace
         // that a later event in this same iteration removes.
-        let flush_events = !pending_requests
-            .iter()
-            .any(|request| request.awaiting_drain);
         if !immediate_poll {
             if let Some(updated) = service_watch(
                 &mut watch,
                 &mut snapshot,
                 &mut clients,
-                flush_events,
+                &holds,
                 &mut logger,
                 &mut authority_down,
                 now,
@@ -1616,40 +2285,51 @@ fn run_main() -> i32 {
                 }
             }
         }
-        accept_request_clients(&request_listener, &mut pending_requests);
-        service_pending_requests(
+        // Deliver queued events to unrelated healthy subscribers before any
+        // request handler can run.
+        flush_event_clients(&mut clients, &event_flags, &holds, now, &mut logger);
+        service_request_handlers(
             &mut pending_requests,
             &snapshot,
             &opts,
             &mut logger,
             &mut immediate_poll,
             &mut pending,
+            &mut holds,
+            now,
         );
-        service_pending_reload(&mut pending, &mut logger, &mut immediate_poll);
+        service_pending_reload(
+            &mut pending,
+            &mut pending_requests,
+            &mut holds,
+            &mut logger,
+            &mut immediate_poll,
+            now,
+        );
         if immediate_poll {
             // Preserve synchronous cached-state refresh after a local command;
             // cancel the pending watch and re-arm from the new generation.
             watch = None;
-            let flush_events = !pending_requests
-                .iter()
-                .any(|request| request.awaiting_drain);
+            let poll_now = Instant::now();
             poll_authority(
                 &opts.runtime_dir,
                 &mut snapshot,
                 &mut clients,
-                flush_events,
+                &holds,
                 &mut logger,
                 &mut authority_down,
+                poll_now,
             );
             immediate_poll = false;
-            retry_at = now;
+            retry_at = poll_now;
             backoff = base_interval;
         }
-        if !pending_requests
-            .iter()
-            .any(|request| request.awaiting_drain)
-        {
-            flush_event_clients(&mut clients, &mut logger);
-        }
+        flush_event_clients(
+            &mut clients,
+            &event_flags,
+            &holds,
+            Instant::now(),
+            &mut logger,
+        );
     }
 }

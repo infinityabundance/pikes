@@ -1329,6 +1329,51 @@ comparison remains **BLOCKED**; physical/input-to-photon/drop-in claims remain
 absent. See `docs/contracts.md` §117, `docs/decisions.md` D219,
 `docs/evidence.md` D219 and `docs/performance-atlas.md` §8.
 
+**D221 bounded fair Hyprland IPC reactor, seven-way manifest and accounting
+refinement update:** the external Hyprland IPC adapter now provides nonblocking
+`poll(2)` POLLIN/POLLOUT request/event state machines with bounded fairness
+budgets/queues and explicit deadlines (500 ms receive/admission, 40 ms
+unknown-request settle, 1000 ms response write, 250 ms post-write drain, 4 KiB
+accepted-socket `SO_SNDBUF`), removes the D219 global 250 ms response-drain
+event barrier and blocking 500 ms write/2 s completeness stalls, bounds the
+16-request and 8-event ceilings with explicit overload rejection/eviction,
+stalled-client disconnect and drop accounting, and preserves the Quickshell
+phantom-toplevel consistency only via a narrow per-`SO_PEERCRED`-pid fixed
+250 ms hold (never extended by overlapping requests, never holding other
+processes, cleared only when queued events are flushed; closure is a bounded
+proxy, not proof of response application). Under two overlapping slow readers
+unrelated event latency is baseline median 117 us/worst 161 us vs stress median
+243 us/worst 395 us with 5/5 delivered during the 420 ms storm (pre-fix D219
+baseline 99/121 us vs stress 340,002/340,025 us, 0/5; `test-1798658295`).
+`tests/hypr_ipc_adapter.rs` 27/0 covers stalled/fragmented/half-closed/
+large-response/overload/event-saturation cases and retains D219 race
+regressions; three consecutive `omarchy-court` runs
+`omarchy-court-1798657978`/`-1798658061`/`-1798658147` are 9/0 PASS with strict
+oracles unchanged. The working-day manifest is v2 with seven-way classification
+(`verified_parity=0 implemented=34 partial=3 missing=5 environment_blocked=8
+unverified=2 not_applicable=0` across 52; `theme_live_apply` = Missing +
+Environment blocked), orthogonal implementation/environment fields, a monotonic
+promotion/regression gate and no real-manifest non-PASS assertion (target:
+entirely green manifest); `working-day-court-1798657901`/`-1798657933` PASS
+34/12/6/0 across 52. Perf accounting renames the third boundary to
+**Compositor + application workload** (Quickshell/Omarchy services not
+launched), reports role/boundary sums as a conservative aggregate of per-role
+maxima plus a separate single-pass sample, and keeps cgroup reconciliation side
+by side without equality claims (`perf-baseline-1798657962`/`-1798657972`
+PASS). Unstripped binary sizes are non-gating diagnostics; stripped sizes/SLOC/
+deps/RSS/idle/allocations/pixel movement/latency stay strict (adapter Rust
+12,593/12,850, deployment 66,680/68,000, Hyprland stripped 683,368/697,000 B,
+unstripped diagnostic ref 3,035,000 B; authority 47,621/48,500 unchanged).
+Validation: `test-1798658295` 888 passed/0 failed/57 ignored executions (780
+unique contracts = 723 passed + 57 ignored; 3 shared perf tests execute in 56
+targets), `usability-court-1798658259` PASS, `lock-court-1798658271` 4/0,
+`lua-adapter-court-1798658276` 7/0, `budget-1798658241` PASS,
+`footprint-1798658256` `budget_verdict=yes`, deps 64/70/125, `field_count=76`,
+all oom_kill=0. No authority/renderer/worker/Lua-adapter/dependency/image/
+schema change; paired Hyprland comparison remains BLOCKED and physical/drop-in
+claims remain absent. See `docs/contracts.md` §118, `docs/decisions.md` D221
+and `docs/evidence.md` D221.
+
 ## B.5 Profile change policy
 
 - Both contracts are closed and versioned. Adding a supported surface,

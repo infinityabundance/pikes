@@ -4269,3 +4269,59 @@ D56/D58/D59/D61/D62/D63/D64/D65/D66/D67/D68/D73/D82/D83/D84/D85/D86/D87/D88/D89/
   excluded, no dependency/package added and no diagnose field changed.
   Details in `docs/contracts.md` §117, `docs/decisions.md` D219 and
   `docs/evidence.md` D219.
+
+## D221 measured addition — bounded fair nonblocking IPC reactor and accounting refinements
+
+- **Scope.** External Hyprland IPC adapter only (`src/bin/pikes-compat-hypr.rs`)
+  plus test-only perf-accounting refinement: nonblocking `poll` request/event
+  state machines, bounded fairness budgets/queues, explicit deadlines, overload
+  rejection/eviction and a narrow per-peer-pid consistency hold; no authority,
+  renderer, worker, Lua adapter, shim, dependency, image or diagnose-schema
+  (`field_count=76`) change. Unstripped binary sizes are demoted to non-gating
+  diagnostic metrics in `lab/budget.sh` and `./lab/run footprint`
+  (`diagnostic_*_unstripped_bytes`); stripped deployment/executable size, SLOC,
+  dependency counts, RSS/PSS, idle CPU/context switches, allocations, pixel
+  movement and latency remain strict budgets.
+- **Measured fresh bounded lab.** `doctor-1798656805` PASS
+  (`memory.max=17179869184`, swap 0, oom_kill=0); `budget-1798658241`
+  `budget_verdict=PASS`, `memory.peak=455,495,680 B`, 13 s, oom_kill=0;
+  `footprint-1798658256` `budget_verdict=yes`, same binaries, deps 64 normal
+  / 70 all / 125 lock, `prod_diagnose_bytes=1815`, `field_count=76`. Authority
+  **47,621/48,500** SLOC unchanged in 49 files (`session/mod.rs` raw
+  6,911/6,920); adapter Rust **12,593/12,850** (`pikes-compat-lua.rs` 3,070,
+  `protocol.rs` 2,835, `pikes-compat-hypr.rs` 2,206, `hypr_ipc.rs` 1,459,
+  `state.rs` 1,144, `hyprctl.rs` 580, `policy.rs` 424, `rule_match.rs` 393);
+  Lua shim **2,129/2,200** lines in the single unchanged file; renderer
+  2,032/2,075; nested 1,268/1,300; client presentation 3,166/3,300;
+  deployment **66,680/68,000** SLOC. Authority unstripped **37,712,792 B**
+  (diagnostic reference 38,100,000) and stripped **4,446,904/4,470,000 B**;
+  Lua adapter unstripped **6,533,376 B** (diagnostic reference 6,680,000)
+  and stripped **1,158,296/1,185,000 B**; Hyprland adapter unstripped
+  **2,972,032 B** (diagnostic reference 3,035,000) and stripped
+  **683,368/697,000 B**; deployment stripped **6,288,568/6,390,000 B**;
+  ready RSS 5,048/6,144 KiB (budget) and baseline 5,044/6,144 KiB (footprint);
+  idle CPU 0 ns / 0 ctx.
+- **Deliberate measured ceiling revisions (~2% headroom; unstripped reference
+  diagnostic only).** `ADAPTER_RUST_SLOC_BUDGET` 12,200 -> **12,850**
+  (12,593 measured, 257 headroom), `DEPLOYMENT_SLOC_BUDGET` 67,500 ->
+  **68,000** (66,680 measured, 1,320 headroom),
+  `HYPR_ADAPTER_BINARY_STRIPPED_BYTES_BUDGET` 660,000 -> **697,000**
+  (683,368 measured, 13,632 B headroom) and
+  `HYPR_ADAPTER_BINARY_UNSTRIPPED_BYTES_BUDGET` 2,650,000 -> **3,035,000**
+  (2,972,032 measured; non-gating diagnostic reference). No code was moved or
+  excluded, no code minified/compressed/obfuscated, no Lua file split, no new
+  crate/dependency/package and no diagnose schema field. Every other ceiling
+  (authority, session raw lines, renderer, nested presenter, client
+  presentation, Lua adapter, Lua shim, deployment stripped bytes, authority
+  binaries, RSS, idle CPU, dependencies) is unchanged and passing.
+- **Validation summary.** `test-1798658295` 888 passed / 0 failed / 57 ignored
+  executions (780 unique contracts: 723 unique passed + 57 unique ignored; the
+  3 shared `tests/common/perf.rs` tests execute in each of 56 integration
+  targets); `working-day-court-1798657901`/`-1798657933` 34/12/6/0 across 52
+  under manifest v2 (`verified_parity=0 implemented=34 partial=3 missing=5
+  environment_blocked=8 unverified=2 not_applicable=0`);
+  `omarchy-court-1798657978`/`-1798658061`/`-1798658147` three consecutive
+  9/0; `perf-baseline-1798657962`/`-1798657972` PASS; `usability-court-1798658259`
+  PASS; `lock-court-1798658271` 4/0; `lua-adapter-court-1798658276` 7/0;
+  all oom_kill=0. Details in `docs/decisions.md` D221, `docs/evidence.md`
+  D221 and `docs/contracts.md` §118.

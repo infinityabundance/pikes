@@ -101,6 +101,13 @@ enabled.
 - Measure the complete compositor process tree (authority, workers, adapters,
   supervisor) and separately the whole session with identical Omarchy services;
   never equate authority-ready RSS with total session memory.
+- Role memory sums are a **conservative aggregate of independently observed
+  per-role maxima**, never a simultaneous deployment peak; where a single
+  bounded pass samples all live PIDs, report that single-pass total separately
+  and label it as sequential reads, not an atomic snapshot. The perf-baseline
+  boundary is **compositor + application workload** (Quickshell/Omarchy services
+  are not launched), not a complete-desktop claim. Report process rollups and
+  cgroup `memory.current`/`memory.peak` side by side without claiming equality.
 - Report the baseline, backend, workload, build profile, sample count and
   absolute timings; preserve raw artifacts and paired-court outputs.
 - VM timings are never presented as physical display or input-to-photon
@@ -249,7 +256,9 @@ coverage.
 measurement, physical display/input-to-photon evidence and GPU/DRM
 comparisons remain open.
 
-## 8. Corrected three-boundary baseline (D219)
+## 8. Corrected three-boundary baseline (D219, historical labels)
+
+> **D221 correction:** the D219 third boundary called "Complete desktop" is **compositor + application workload** (the court does not launch Quickshell or Omarchy services). D221 also labels role sums as a conservative aggregate of independent per-role maxima, reports a single-pass total separately, and renames the boundary in summary keys/human output. The D219 tables below are preserved as historical evidence with their original label.
 
 `./lab/run perf-baseline` now discovers and classifies every live descendant
 of verified deployment roots per sample from `/proc` ppid/cmdline, includes
@@ -362,10 +371,168 @@ bytes remain `NOT_MEASURED` (not active in the software-headless baseline).
 ### 8.5 Remaining open/blocked
 
 - Paired Pikes-vs-pinned-Hyprland comparison remains **BLOCKED** (no
-authorized pinned reference image); the benchmark matrix, p99 certification
-sample sizes and optimisation rows remain OPEN.
+  authorized pinned reference image); the benchmark matrix, p99 certification
+  sample sizes and optimisation rows remain OPEN.
 - Quickshell and Omarchy services are not launched by `perf-baseline`, so
-Complete desktop currently covers the court's real workload clients only
-(GTK3 and foot + PTY); identical-services whole-session measurement, physical
-GPU/DRM/seat/login/display/input-to-photon evidence and long-running
-stability remain open.
+  Complete desktop currently covers the court's real workload clients only
+  (GTK3 and foot + PTY); identical-services whole-session measurement, physical
+  GPU/DRM/seat/login/display/input-to-photon evidence and long-running
+  stability remain open.
+
+## 9. D221 accounting refinements and IPC reactor latency
+
+### 9.1 Labels, conservative maxima and single-pass totals
+
+`tests/common/perf.rs` and `tests/perf_baseline.rs` now report:
+
+- **Boundary 1 — Authority**: trusted authority core and direct helpers.
+- **Boundary 2 — Complete compositor**: authority + worker + Lua adapter +
+  persistent Lua interpreter + Hyprland adapter + required helpers (5 processes
+  in this baseline).
+- **Boundary 3 — Compositor + application workload**: complete compositor +
+  the court's real workload client processes (`client_gtk`, `client_foot`,
+  `client_foot_pty`; 8 processes). `boundary_compositor_application_workload_scope`
+  and human output state explicitly that Quickshell/Omarchy services are not
+  launched.
+
+Role and boundary memory values are explicitly a **conservative aggregate of
+independently observed per-role maxima** (`mem_aggregation`,
+`mem_conservative_role_maxima_total_scope`), never a simultaneous deployment
+peak. Each run also reports a **single-pass sample** (`mem_single_pass_boundary_sample_index`,
+`mem_single_pass_aggregation`) taken from one bounded pass that sampled all live
+PIDs sequentially; this is not an atomic snapshot. In these runs the maximum
+PSS sample also happened to contain the per-role maxima, so the single-pass and
+aggregate numbers coincide; the distinction and labels remain explicit and are
+covered by the pure test `boundary_labels_and_conservative_maxima_vs_single_pass_are_explicit`.
+Cgroup `memory.current`/`memory.peak` are kept side by side with no equality
+claim.
+
+Two fresh final runs: `perf-baseline-1798657962` (2561 ms) and
+`perf-baseline-1798657972` (2588 ms), both PASS, `claim=pikes_only`, release,
+`backend=software-headless` 320x240, all correctness oracles PASS, clean reap,
+`oom_kill` delta 0. Verified pids: run 1
+`authority:75,worker:76,hypr_adapter:77,lua_adapter:78,lua_interpreter:79,client_gtk:157,client_foot:163,client_foot_pty:164`;
+run 2 `authority:16,worker:17,hypr_adapter:18,lua_adapter:19,lua_interpreter:20,client_gtk:98,client_foot:104,client_foot_pty:105`.
+
+Run 1 (`perf-baseline-1798657962`, KiB):
+
+| Role / boundary | PIDs | PSS | RSS | USS | Shared | Private |
+|---|---:|---:|---:|---:|---:|---:|
+| authority | 75 | 4181 | 6332 | 3116 | 3216 | 3116 |
+| worker | 76 | 2456 | 4432 | 1560 | 2872 | 1560 |
+| lua_adapter | 78 | 1725 | 2928 | 1592 | 1336 | 1592 |
+| lua_interpreter | 79 | 1510 | 2816 | 1344 | 1472 | 1344 |
+| hypr_adapter | 77 | 895 | 2064 | 772 | 1292 | 772 |
+| client_gtk | 157 | 18266 | 21744 | 16024 | 5720 | 16024 |
+| client_foot | 163 | 5276 | 8464 | 3368 | 5096 | 3368 |
+| client_foot_pty | 164 | 207 | 1128 | 116 | 1012 | 116 |
+| **Authority (role-maxima aggregate)** | 1 | **4181** | **6332** | **3116** | **3216** | **3116** |
+| **Complete compositor (role-maxima aggregate)** | 5 | **10767** | **18572** | **8384** | **10188** | **8384** |
+| **Compositor + application workload (role-maxima aggregate)** | 8 | **34516** | **49908** | **27892** | **22016** | **27892** |
+| Single-pass sample #0 (all live PIDs, sequential) | 8 | 34516 | 49908 | 27892 | 22016 | 27892 |
+
+Run 2 (`perf-baseline-1798657972`, KiB):
+
+| Role / boundary | PIDs | PSS | RSS | USS | Shared | Private |
+|---|---:|---:|---:|---:|---:|---:|
+| authority | 16 | 4187 | 6360 | 3112 | 3248 | 3112 |
+| worker | 17 | 2334 | 4276 | 1436 | 2840 | 1436 |
+| lua_adapter | 19 | 1730 | 2976 | 1592 | 1384 | 1592 |
+| lua_interpreter | 20 | 1519 | 2824 | 1352 | 1472 | 1352 |
+| hypr_adapter | 18 | 878 | 1984 | 764 | 1220 | 764 |
+| client_gtk | 98 | 18302 | 21712 | 16116 | 5596 | 16116 |
+| client_foot | 104 | 5262 | 8408 | 3388 | 5020 | 3388 |
+| client_foot_pty | 105 | 212 | 1164 | 116 | 1048 | 116 |
+| **Authority (role-maxima aggregate)** | 1 | **4187** | **6360** | **3112** | **3248** | **3112** |
+| **Complete compositor (role-maxima aggregate)** | 5 | **10648** | **18420** | **8256** | **10164** | **8256** |
+| **Compositor + application workload (role-maxima aggregate)** | 8 | **34424** | **49704** | **27876** | **21828** | **27876** |
+| Single-pass sample #0 (all live PIDs, sequential) | 8 | 34424 | 49704 | 27876 | 21828 | 27876 |
+
+Idle 1000 ms (`/proc` only): run 1 authority/worker/lua_interpreter/hypr/foot/pty
+0 ns/0 ctx, lua_adapter 393,826 ns/20 ctx, gtk 267,529 ns/20 ctx →
+complete compositor 393,826 ns/20 ctx, compositor+application workload
+661,355 ns/40 ctx; run 2 lua_adapter 355,339 ns/20 ctx, gtk 278,376 ns/20 ctx
+→ complete compositor 355,339 ns/20 ctx, workload 633,715 ns/40 ctx; the other
+roles 0/0; appeared=`[]`, exited=`[]` both. Cgroup run 1: `memory.max=17179869184`,
+current 61,071,360 -> 84,463,616 B (sampled peak 81,326,080 B), peak
+379,580,416 -> 379,580,416 B (delta 0), pids.current 6 -> 38, pids.peak 29 -> 48,
+oom_kill 0; run 2 current 20,500,480 -> 43,270,144 B (sampled peak 42,098,688 B),
+peak 22,831,104 -> 90,714,112 B (delta 67,883,008 B), pids same, oom_kill 0.
+Run 2 timing medians (samples unchanged): startup authority 2.33 ms, Lua
+52.03 ms, Hypr 5.22 ms, deployment 78.30 ms; window map 10.39 ms (worst 45.98);
+first frame 10.44 ms (worst 46.11); frame present 90.9 us (p95 152.8, worst
+250.2); broker 25.3 us; ctl 58.2 us; agent 53.7 us; capture 345.9 us; reload
+58.55 ms (p95 67.10). Run 1 medians: startup 2.30/51.76/5.18/72.96 ms; map
+10.47 (worst 46.09); first frame 10.53 (worst 46.24); frame 78.9 us (p95 129.4,
+worst 231.9); broker/ctl/agent 26.8/57.2/50.9 us; capture 346.1 us; reload
+58.35 ms (p95 62.59). Pixel traffic is unchanged from §7/§8: 4,800 B
+changed/snapshot, 15,225 px / 60,900 B damage rectangle, 76,800 px / 307,200 B
++64 B header = 307,264 B per present (ratio 5.044x), output file 614,464 B,
+nested-presenter bytes `NOT_MEASURED`.
+
+### 9.2 IPC reactor latency evidence (external Hyprland adapter only)
+
+`src/bin/pikes-compat-hypr.rs` replaces the D219 global 250 ms response-drain
+event barrier with a fully nonblocking, deadline-aware, bounded fair reactor:
+per-connection request state machines (Reading/Ready/Writing/Draining),
+nonblocking reads/writes with `poll` POLLIN/POLLOUT readiness, bounded write
+queues/budgets, per-peer-pid (SO_PEERCRED) consistency hold for the Quickshell
+phantom-toplevel race that is never extended by overlapping requests and never
+holds a different process's event subscriber, explicit request overload
+rejection and stalled-client disconnect, 500 ms receive/admission deadline,
+40 ms settle timeout for unrecognized requests, and POLLOUT-monitored event
+subscribers with bounded 64 KiB queues and drop accounting. Kernel send
+buffers on accepted sockets are bounded to 4 KiB so backpressure reaches the
+explicit queues promptly.
+
+The deterministic latency test (`hypr_ipc_slow_request_readers_do_not_delay_unrelated_event_subscriber`)
+keeps an event subscriber in a separate process (`tests/fixtures/unix_event_stream.c`)
+while two overlapping slow request readers continuously open request sockets,
+send `j/clients`, and leave responses unread for a 420 ms storm. Each trial
+measures one title event from client commit to child receipt:
+
+| Measurement | Samples | Median | p95 | Worst |
+|---|---:|---:|---:|---:|
+| Pre-D221 D219 barrier, baseline (`shell-1798657220`) | 8 | 99 us | 121 us | 121 us |
+| Pre-D221 D219 barrier, 2 slow readers | 5 | 340,002 us | 340,025 us | 340,025 us |
+| D221 reactor, baseline (`test-1798658295`) | 8 | 117 us | 161 us | 161 us |
+| D221 reactor, 2 slow readers (`test-1798658295`) | 5 | 243 us | 395 us | 395 us |
+
+All five D221 stress events were delivered while the slow readers were still
+active; the pre-fix events were gated behind the 420 ms storm (~3,435x baseline;
+340.025 ms worst). The D221 stress median is 243 us (1,399x lower than the
+pre-fix median) and worst 395 us. Earlier D221 iterations recorded stress
+medians/worsts 355/377 us (`shell-1798657361`) and 372/469 us
+(`shell-1798657648`). The D219 reviewer's >6,000 ms overlapping-reader case is
+not reproduced by this shorter bounded storm, but the removed global barrier
+was its cause; unrelated-subscriber delivery is now independent of slow
+readers.
+
+Additional adapter stress/regression tests all PASS in `test-1798658295`
+(27 tests in `tests/hypr_ipc_adapter.rs`): 16 silent connections plus an
+incomplete fragmented dispatch do not block healthy requests/events and the
+partial request is disconnected at the 500 ms receive deadline; fragmented
+queries/commands and half-closed complete/incomplete requests respond promptly;
+unknown query/malformed dispatch settle within 40 ms (no 2 s wait); a large
+`j/clients` response (>8 KiB) to a slow reader does not block healthy requests
+or a concurrent large response; 16 saturated Writing readers produce explicit
+`err overloaded` rejection and recovery after disconnect; 8 event subscribers
+reject a ninth explicitly and a slow/full subscriber is dropped on bounded
+queue saturation while a healthy subscriber continues and a new subscriber
+recovers. The existing D219 race regressions remain PASS and `omarchy-court`
+passed three consecutive full runs (`omarchy-court-1798657978`, `-1798658061`,
+`-1798658147`), 9/0 each.
+
+### 9.3 Remaining open/blocked
+
+- Paired Pikes-vs-pinned-Hyprland comparison remains **BLOCKED** (no
+authorized pinned reference image); full benchmark matrix, p99 certification
+sample sizes and optimisation rows remain OPEN.
+- The consistency hold is a bounded proxy, not a protocol acknowledgement:
+socket closure is not proof that Quickshell applied a response, and the hold
+only correlates same-process (SO_PEERCRED pid) request/event sockets. Its
+exact limits are documented in `docs/contracts.md` §118.
+- Resolution-aware memory accounting, identical-services whole-session
+measurement, physical GPU/DRM/seat/login/display/input-to-photon evidence,
+damage-proportional publication, idle-wakeup redesign and long-running stability
+remain open.
