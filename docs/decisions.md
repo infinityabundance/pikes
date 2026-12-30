@@ -17501,3 +17501,124 @@ integration or model is implemented.
   Atlas protocol-level classifications, and D222 §D subsequent programme items,
   remain open. Paired pinned Hyprland differential comparison remains BLOCKED
   (no image-build authorization).
+
+## D224 — Lock configure synchronisation, protocol-level Atlas classifications and IPC request coverage (D222 §B/C)
+
+- **Decision.** Complete D222 §B and §C without expanding the roadmap. The
+  security contract is unchanged: a locked client's state request is answered
+  by exactly one protocol configure acknowledging the retained tiled state and
+  never mutates retained WM state. Correct protocol-level classifications so
+  native Pikes functionality is never credited as upstream compatibility, and
+  track IPC request coverage explicitly without equating request acceptance
+  with behavioural parity. This increment advances **recovery/security
+  correctness** (deterministic configure/ack verification without weakening
+  lock security) and **contract accuracy** (protocol-level Atlas/manifest
+  classifications and tracked coverage). D223 advanced architectural
+  simplicity (~204 speculative framing lines deleted) and observable
+  compatibility (reference framing and bounded burst admission).
+- **Lock test synchronisation (`tests/common/mod.rs`, `tests/session_lock.rs`).**
+  `ClientState` records every `xdg_surface.configure` serial and
+  `WmFixtureClient` gains a nonblocking `dispatch_all_pending()` that drains
+  queued/readable events without sleeping. `session_lock_rejects_client_state_requests_and_keeps_configure_ack`
+  waits for the authority's committed tiled/unfocused configure (`160x240`
+  `[5,6,7,8]`) for A and focused tiled configure (`160x240` `[5,6,7,8,4]`) for
+  B before recording baselines, drains pending mapping configures, then asserts:
+  serial progression, exactly one additional configure for the rejected locked
+  `set_maximized` at the next serial with retained `160x240 [5,6,7,8]`, no B
+  configure/serial change, unchanged retained layout hidden while locked, and
+  no extra configure on unlock with B's state preserved. No fixed 100 ms (or
+  any) sleep was added. The focused test passed **25/25** consecutive runs
+  (`shell-1798661560`).
+- **Protocol-level classifications.** `working-day-manifest.tsv` now records:
+  `idle_inhibitors_and_logind` = `Partial` / `Partial` / `Environment blocked`
+  (native `ext-idle-notify-v1` v2 Implemented in its own protocol scope;
+  standard `zwp_idle_inhibit_manager_v1` Missing; logind/PAM inhibitor, sleep
+  and lock-authentication integration Missing, not concealed behind the
+  environment blocker); `screenshot_and_capture_tools` = `Missing` / `Missing` /
+  `Environment blocked` (standard `wlr-screencopy`/`ext-image-copy-capture`
+  protocol compatibility and stock screenshot/region/annotation workflow
+  Missing; native Pikes capture Implemented only in its native API scope, never
+  upstream protocol compatibility; tools/assets absent);
+  `physical_gpu_drm_seat_login` = `Missing` / `Missing` / `Environment blocked`
+  (production GPU/DRM/seat and full logind/PAM session/login integration
+  Missing, not merely a hardware verification gap). `working-day_court.rs`
+  assertions pin these fields/reasons and confirm disabled-by-default but
+  stock-selectable rows (`window_blur`, `window_glassy_toggle`,
+  `workspace_modes_scrolling`, `dock_glass_sync`) remain required deferred
+  capabilities, never `Not applicable`. Atlas §11, `docs/compatibility.md` and
+  `docs/compatibility-audit.md` distinguish native scope from standard
+  protocol/stock-consumer scope. `requirements-v3.tsv` reclassifies two obvious
+  source-evidenced exclusions to `required_app_interop`:
+  `protocol.hyprland_toplevel_export_manager_v1` (`version_ge:1`; stock
+  `config/hypr/xdph.conf` selects the preview share picker whose upstream
+  `frame.rs` binds toplevel export) and
+  `protocol.zwlr_virtual_pointer_manager_v1` (`version_ge:2`; upstream Omasnap
+  `scroll-inject.cpp` uses output-aware virtual pointer v2). Pinned installed
+  package versions and behavioural oracles for both remain pending. The full
+  ~244-entry exclusion re-audit from the external parity register remains
+  **open**; D224 did not fabricate it.
+- **IPC request coverage tracking.** `lab/compat-requirements/ipc-request-coverage.tsv`
+  records the D221 reviewer audit baseline **36 of 65 requests answered =
+  55.4%, 29 remaining**, labelled with its source (`reviewer audit at D221`,
+  commit `cdadb78`) and not independently reconstructed by D224. Request
+  acceptance is explicitly not behavioural parity. Independently verified from
+  pinned Hyprland 0.57.2 commit `11cbc6c577b84ffb1edf4df3fc5b6128c3ae6947`
+  `src/ipc/s1/Commands.cpp` (`registerBuiltinCommands`): **38** builtin socket1
+  requests (22 exact + 16 prefix), **10 answered** (`activewindow`,
+  `activeworkspace`, `clients`, `configerrors`, `cursorpos`, `devices`,
+  `layers`, `reload`, `status`, `workspaces`), **4 partial** (`dispatch`,
+  `getoption`, `getprop`, `monitors` closed forms), **24 not answered**, each
+  row carrying evidence. `ipc_request_coverage_baseline_is_internally_consistent`
+  in `tests/working_day_court.rs` enforces counts, arithmetic and the pinned
+  request set. The 65-entry reviewer scope and 38-entry pinned-source scope are
+  kept distinct rather than conflated.
+- **Measured results (bounded lab, sequential, all oom_kill=0, swap 0, 2 CPUs,
+  256 PIDs).** `doctor-1798661317` PASS (`memory.max=17179869184`);
+  `fmt-fix-1798661513` / `fmt-1798661519` / `clippy-1798661526` PASS; focused
+  session-lock test `shell-1798661560` **25/25 PASS** (test binary compiled
+  once then run in a bounded loop; no fixed sleep added); `test-1798661574`
+  **893 passed / 0 failed / 57 ignored executions** across 67 result blocks
+  (107 s, container memory.peak 2,652,672,000 B; +1 test for the coverage
+  validator); `working-day-court-1798661688` / `-1798661720` **34 PASS / 12
+  SKIP / 6 BLOCKED / 0 FAIL across 52** with `classification_counts=
+  verified_parity=0 implemented=34 partial=4 missing=7 environment_blocked=5
+  unverified=2 not_applicable=0` (26.486/26.501 s; peaks 350,294,016 /
+  349,061,120 B); `omarchy-court-1798661752` / `-1798661844` / `-1798661930`
+  three consecutive **9 passed / 0 failed** (84.03/81.35/88.17 s; peaks
+  409,829,376 / 179,908,608 / 214,769,664 B); `usability-court-1798662023`
+  PASS (8.91 s, peak 389,210,112 B); `lock-court-1798662036` 4/0 (1.05 s,
+  peak 271,974,400 B); `lua-adapter-court-1798662041` 7/0 (15.39 s, peak
+  312,803,328 B); `budget-1798662060` `budget_verdict=PASS` (13 s, peak
+  409,915,392 B; authority 47,621/48,500 SLOC in 49 files, adapter Rust
+  12,401/12,650, deployment 66,488/67,800, Hyprland stripped 682,168/695,800 B,
+  deployment stripped 6,287,368/6,388,800 B, ready RSS 5,064/6,144 KiB, idle
+  0 ns/0 ctx); `footprint-1798662078` `budget_verdict=yes` (baseline RSS
+  5,024/6,144 KiB, deps 64/70/125, `prod_diagnose_bytes=1815`,
+  `prod_diagnose_schema=yes`). No budget ceiling revision was needed; budgets
+  still reflect D223's deleted code.
+- **Scope.** `tests/common/mod.rs`, `tests/session_lock.rs`,
+  `tests/working_day_court.rs`, `lab/compat-requirements/working-day-manifest.tsv`,
+  `lab/compat-requirements/ipc-request-coverage.tsv` (new),
+  `lab/compat-requirements/requirements-v3.tsv`, Atlas §11,
+  `docs/compatibility.md`, `docs/compatibility-audit.md`, TODO/decisions/
+  contracts/evidence. No authority, renderer, worker, Lua adapter, dependency,
+  image, protocol wire or diagnose-schema (`field_count=76`) change.
+- **Remaining limitations/open.** The full ~244-exclusion re-audit and
+  external 924-entry parity-register integration remain open; pinned installed
+  versions for the preview share picker and Omasnap virtual-pointer consumer
+  remain unverified; native capture/idle-notify are not upstream protocol
+  compatibility; logind/PAM/login and standard capture/idle-inhibit remain
+  Missing and environment-blocked; paired pinned Hyprland differential oracle
+  remains BLOCKED (no image-build authorization); synchronous authority calls
+  in IPC request handlers remain up to 2 s (D223 limitation); no physical
+  GPU/DRM/seat/login/input-to-photon claim. Claim scope remains `pikes_only`,
+  software-headless 320x240.
+- **Reverse if:** the lock test again depends on a fixed sleep or counts
+  pending mapping configures as a state-request acknowledgement, or weakens
+  locked state-request rejection; a native Pikes feature is classified as
+  upstream protocol/stock-consumer compatibility; an implementation gap is
+  hidden behind an environment blocker; a stock-selectable disabled-by-default
+  feature is treated as excluded; request acceptance is reported as
+  behavioural parity; the 65-entry reviewer baseline is presented as an
+  independently reconstructed pinned-source census; or the ~244-exclusion
+  re-audit is claimed complete without evidence.

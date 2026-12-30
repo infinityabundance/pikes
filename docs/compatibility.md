@@ -509,7 +509,10 @@ dispatch compatibility, lock plugin/PAM flows, theme assets/live apply,
 portals/notifications/tray/clipboard-plugin/IME, multi-output, and physical
 GPU/input/seatd/logind/VT remain `NOT IMPLEMENTED`/unverified (bounded
 `ext-idle-notify-v1` v2 idle timing/lock-screen activity is implemented per
-D154; stock idle plugin process actions remain out of scope) (lean selection
+D154 within its own protocol scope; standard `zwp_idle_inhibit_manager_v1`
+and logind/PAM inhibitor, sleep and lock-authentication integration remain
+**Missing** and environment-blocked, and native idle notification is not
+upstream idle-inhibit compatibility) (lean selection
 mediation D121/D124–D127 is tested separately with deterministic clients and
 real pinned `wl-clipboard 2.3.0` in isolated Pikes container/guest sessions;
 D184 executes the stock `omarchy.clipboard` plugin fresh-history text path in
@@ -1597,8 +1600,43 @@ failed / 57 ignored executions (780 unique contracts: 723 passed + 57 ignored;
 `field_count=76`, all oom_kill=0. No authority/renderer/worker/Lua-adapter/
 dependency/image/diagnose-schema change; paired Hyprland differential oracle
 remains BLOCKED and no physical/input-to-photon/drop-in claim is made. See
-`docs/contracts.md` §118, `docs/decisions.md` D221, `docs/evidence.md` D221
-and `docs/performance-atlas.md` §9.
+`docs/contracts.md` §119, `docs/decisions.md` D223, `docs/evidence.md` D223 and
+`docs/performance-atlas.md` §10.
+
+**D224 protocol-level classification and IPC coverage update:** native Pikes
+functionality is no longer conflated with upstream protocol compatibility.
+The working-day manifest records `idle_inhibitors_and_logind` as `Partial` /
+`Partial` / `Environment blocked` (native `ext-idle-notify-v1` v2 Implemented
+in its protocol scope; standard `zwp_idle_inhibit_manager_v1` and logind/PAM
+inhibitor/sleep/authentication integration Missing),
+`screenshot_and_capture_tools` as `Missing` / `Missing` / `Environment blocked`
+(standard `wlr-screencopy`/`ext-image-copy-capture` protocol compatibility and
+the stock screenshot workflow Missing; native Pikes capture is Implemented only
+within its native API scope and is never upstream protocol compatibility; tools
+and assets absent), and `physical_gpu_drm_seat_login` as `Missing` / `Missing` /
+`Environment blocked` (production seat/login and full logind/PAM integration
+Missing, not merely a hardware verification gap). Disabled-by-default but
+stock-selectable capabilities (`window_blur`, `window_glassy_toggle`,
+`workspace_modes_scrolling`, `dock_glass_sync`) remain required deferred
+capabilities, never `Not applicable`. `requirements-v3.tsv` reclassifies
+`protocol.hyprland_toplevel_export_manager_v1` (picker source via
+`config/hypr/xdph.conf`) and `protocol.zwlr_virtual_pointer_manager_v1`
+(Omasnap scroll-inject source) to `required_app_interop` with pinned package
+confirmation still pending; the full ~244-exclusion re-audit remains open.
+IPC request coverage is tracked in
+`lab/compat-requirements/ipc-request-coverage.tsv`: reviewer-audit baseline at
+D221 is 36/65 answered (55.4%, 29 remaining) with request acceptance explicitly
+not behavioural parity; independently verified pinned Hyprland 0.57.2 socket1
+inventory is 38 builtins (10 answered / 4 partial / 24 not answered) with a
+consistency test. Lock-test configure synchronisation, protocol classification
+and validation evidence (`doctor-1798661317`, `fmt-fix-1798661513`,
+`fmt-1798661519`, `clippy-1798661526`, focused 25/25 `shell-1798661560`,
+`test-1798661574` 893/0/57, `working-day-court-1798661688`/`-1798661720`
+34/12/6/0, `omarchy-court-1798661752`/`-1798661844`/`-1798661930` 9/0 each,
+`usability-court-1798662023` PASS, `lock-court-1798662036` 4/0,
+`lua-adapter-court-1798662041` 7/0, `budget-1798662060` PASS,
+`footprint-1798662078` `budget_verdict=yes`, all `oom_kill=0`) are recorded in
+`docs/decisions.md` D224, `docs/evidence.md` D224 and `docs/contracts.md` §120.
 
 **D223 Hyprland-faithful request framing and bounded burst admission (D222 §A)
 update:** the external Hyprland adapter now drains request bytes to `EAGAIN`/EOF

@@ -16791,3 +16791,97 @@ no host devices, no Python). Artifacts are fresh under `lab/artifacts/`.
   Hyprland differential oracle remains BLOCKED (no image-build authorization);
   no physical GPU/DRM/seat/login/display/input-to-photon claim. Claim scope
   remains `pikes_only`, software-headless 320x240.
+
+## D224 — Lock configure synchronisation, protocol-level Atlas classifications and IPC request coverage (D222 §B/C)
+
+- **Lock test synchronisation and security evidence.** `tests/common/mod.rs`
+  now records `xdg_surface.configure` serials on the WM fixture client and adds
+  `dispatch_all_pending()` (bounded nonblocking read/dispatch loop, no sleep).
+  `tests/session_lock.rs`
+  `session_lock_rejects_client_state_requests_and_keeps_configure_ack` waits for
+  the authority's committed tiled configure (`160x240 [5,6,7,8]`) for A and
+  focused tiled configure (`160x240 [5,6,7,8,4]`) for B, drains pending mapping
+  configures, then sends `set_maximized` while locked and asserts: exactly one
+  configure was emitted at `baseline_serial + 1` with retained
+  `160x240 [5,6,7,8]`; serials progress monotonically; B's count/serial/state
+  are unchanged; retained layout remains hidden/unchanged while locked; unlock
+  emits no extra configure for A and preserves B's configure state. No fixed
+  100 ms (or other) sleep exists in the test. The focused test binary was
+  compiled once and executed 25 times in the bounded container: **25/25 PASS**
+  (`shell-1798661560`; per-run logs `focus-1.log`..`focus-25.log`).
+- **Protocol-level manifest/Atlas classifications.**
+  `lab/compat-requirements/working-day-manifest.tsv`:
+  `idle_inhibitors_and_logind` = `Partial` / `Partial` / `Environment blocked`
+  (native `ext-idle-notify-v1` v2 Implemented in its own protocol scope;
+  standard `zwp_idle_inhibit_manager_v1` Missing; logind/PAM inhibitor, sleep
+  and lock-authentication integration Missing; environment lacks system bus/
+  logind/PAM/seatd/DRM); `screenshot_and_capture_tools` = `Missing` / `Missing`
+  / `Environment blocked` (standard `wlr-screencopy`/`ext-image-copy-capture`
+  protocol compatibility and stock screenshot workflow Missing; native Pikes
+  capture Implemented only in its own native API scope, never upstream protocol
+  compatibility; tools/assets absent); `physical_gpu_drm_seat_login` =
+  `Missing` / `Missing` / `Environment blocked` (production GPU/DRM/seat and
+  full logind/PAM session/login integration Missing, not merely hardware
+  unverified). `tests/working_day_court.rs` asserts these exact
+  fields/reasons and confirms disabled-by-default stock-selectable rows remain
+  required deferred capabilities. Atlas §11, `docs/compatibility.md` and
+  `docs/compatibility-audit.md` updated. `requirements-v3.tsv` reclassifies
+  `protocol.hyprland_toplevel_export_manager_v1` (`required_app_interop`,
+  `version_ge:1`; stock-selected preview share picker source evidence) and
+  `protocol.zwlr_virtual_pointer_manager_v1` (`required_app_interop`,
+  `version_ge:2`; Omasnap scroll-inject source evidence); pinned installed
+  versions and behavioural oracles remain pending. The full ~244-exclusion
+  re-audit and external parity-register integration remain open.
+- **IPC request coverage tracker.** `lab/compat-requirements/ipc-request-coverage.tsv`:
+  recorded D221 reviewer-audit baseline **36/65 answered = 55.4%, 29
+  remaining** (source labelled `reviewer audit at D221 (cdadb78)`; not
+  independently reconstructed by D224; request acceptance explicitly not
+  behavioural parity). Independently verified from pinned Hyprland 0.57.2
+  commit `11cbc6c577b84ffb1edf4df3fc5b6128c3ae6947` `src/ipc/s1/Commands.cpp`
+  `registerBuiltinCommands`: 38 builtin socket1 requests (22 exact, 16 prefix)
+  = **10 answered** (`activewindow`, `activeworkspace`, `clients`,
+  `configerrors`, `cursorpos`, `devices`, `layers`, `reload`, `status`,
+  `workspaces`), **4 partial** (`dispatch`, `getoption`, `getprop`, `monitors`
+  closed forms), **24 not answered**, with evidence per row.
+  `ipc_request_coverage_baseline_is_internally_consistent` (new default test)
+  enforces arithmetic, counts, statuses and the exact sorted pinned request
+  set. Focused runs `shell-1798661564` / `shell-1798661569` passed.
+- **Increment-value criterion.** D223 advanced architectural simplicity (~204
+  speculative framing lines deleted) and observable compatibility; D224
+  advanced recovery/security correctness (deterministic lock configure/ack
+  verification without weakening security) and contract accuracy
+  (protocol-level classifications and tracked coverage). D223 statistics
+  remain corrected: 8 baseline / 5 contention samples, p95=max at n=5,
+  assertion worst <150 ms, median-to-median ~1,399x (not 861x median-to-max).
+- **Measured validation (bounded lab, sequential, all oom_kill=0, swap 0,
+  2 CPUs, 256 PIDs).** `doctor-1798661317` PASS
+  (`memory.max=17179869184`); `fmt-fix-1798661513` / `fmt-1798661519` /
+  `clippy-1798661526` PASS; focused session-lock 25/25 (`shell-1798661560`);
+  `test-1798661574` **893 passed / 0 failed / 57 ignored executions** across
+  67 result blocks (107 s, container memory.peak 2,652,672,000 B);
+  `working-day-court-1798661688` / `-1798661720` **34 PASS / 12 SKIP / 6
+  BLOCKED / 0 FAIL across 52** (`classification_counts=verified_parity=0
+  implemented=34 partial=4 missing=7 environment_blocked=5 unverified=2
+  not_applicable=0`; 26.486/26.501 s; peaks 350,294,016 /
+  349,061,120 B); `omarchy-court-1798661752` / `-1798661844` / `-1798661930`
+  three consecutive **9/0** (84.03/81.35/88.17 s; peaks 409,829,376 /
+  179,908,608 / 214,769,664 B); `usability-court-1798662023` PASS (8.91 s,
+  peak 389,210,112 B); `lock-court-1798662036` 4/0 (1.05 s, peak
+  271,974,400 B); `lua-adapter-court-1798662041` 7/0 (15.39 s, peak
+  312,803,328 B); `budget-1798662060` `budget_verdict=PASS` (13 s, peak
+  409,915,392 B; authority 47,621/48,500 SLOC, adapter Rust 12,401/12,650,
+  deployment 66,488/67,800, Hyprland stripped 682,168/695,800 B, deployment
+  stripped 6,287,368/6,388,800 B, ready RSS 5,064/6,144 KiB, idle 0 ns/0 ctx);
+  `footprint-1798662078` `budget_verdict=yes` (baseline RSS 5,024/6,144 KiB,
+  same binaries, deps 64 normal / 70 all / 125 lock, `prod_diagnose_bytes=1815`,
+  `prod_diagnose_schema=yes`). No authority/renderer/worker/Lua adapter/
+  dependency/image/wire/diagnose-schema (`field_count=76`) change and no
+  budget ceiling revision; budgets still reflect D223's deleted code.
+- **Remaining limitations/open.** Full ~244-exclusion re-audit and external
+  parity-register integration remain open; pinned preview-share-picker/Omasnap
+  package versions and behavioural oracles unverified; native capture/idle
+  notification are not upstream protocol compatibility; standard
+  capture/idle-inhibit and logind/PAM remain Missing + Environment blocked;
+  paired pinned Hyprland differential oracle remains BLOCKED; D223 synchronous
+  authority request stall (up to 2 s) remains; no physical GPU/DRM/seat/login/
+  input-to-photon claim.

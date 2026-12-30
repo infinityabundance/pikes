@@ -21,7 +21,7 @@ dock_glass_sync	SKIP	shell	deferred_capability	Missing	Missing	Not applicable	pr
 file_manager	SKIP	external	external_environment	Environment blocked	Not applicable	Environment blocked	no file manager binary in the pinned sparse lab image (nautilus/dolphin/thunar/nemo absent)
 hyprctl_read_queries	PASS	compat	required	Implemented	Implemented	Not applicable	-
 hyprctl_reload	PASS	compat	required	Implemented	Implemented	Not applicable	-
-idle_inhibitors_and_logind	BLOCKED	external	external_environment	Environment blocked	Partial	Environment blocked	no system bus, logind, PAM session, seatd socket or DRM device in the bounded headless container; ext-idle-notify-v1 v2 is implemented while zwp_idle_inhibit_manager_v1 and logind/PAM inhibitor and sleep authentication semantics are absent
+idle_inhibitors_and_logind	BLOCKED	external	external_environment	Partial	Partial	Environment blocked	native ext-idle-notify-v1 v2 idle notification is Implemented within its own protocol scope; standard zwp_idle_inhibit_manager_v1 is Missing; logind/PAM inhibitor, sleep and lock-authentication integration is Missing (implementation gap, not only an environment blocker); no system bus, logind, PAM session, seatd socket or DRM device in the bounded headless container (Environment blocked)
 layout_international	PASS	input	required	Implemented	Implemented	Not applicable	-
 lock_input_isolation	PASS	lock	required	Implemented	Implemented	Not applicable	-
 lock_reporting	PASS	lock	required	Implemented	Implemented	Not applicable	-
@@ -30,12 +30,12 @@ lua_event_callbacks	PASS	lua	required	Implemented	Implemented	Not applicable	-
 minimize_dock_restore	PASS	wm	required	Implemented	Implemented	Not applicable	-
 notifications_and_portal	BLOCKED	external	external_environment	Environment blocked	Missing	Environment blocked	no session or system D-Bus, notify-send or xdg-desktop-portal in the bounded lab container, and notification/portal mediation is not implemented
 numeric_keypad	PASS	input	required	Implemented	Implemented	Not applicable	-
-physical_gpu_drm_seat_login	SKIP	external	external_environment	Environment blocked	Partial	Environment blocked	bounded container has no physical GPU/DRM/seat/logind/PAM/login; software-headless 320x240 only; synthetic guest DRM/seat experiments exist but production physical seat/login is not verified
+physical_gpu_drm_seat_login	SKIP	external	external_environment	Missing	Missing	Environment blocked	production physical GPU/DRM/seat ownership and full logind/PAM session/login integration are Missing (implementation gap, not merely a hardware verification gap; only bounded synthetic guest DRM/seat courts exist); bounded container has no physical GPU/DRM/seatd/logind/PAM/login environment (Environment blocked); software-headless 320x240 only
 pinned_window_scripts	PASS	compat	required	Implemented	Implemented	Not applicable	-
 pointer_focus	PASS	focus	required	Implemented	Implemented	Not applicable	-
 reload_guard_script_side_effects	SKIP	compat	not_executed_side_effect	Unverified	Partial	Not applicable	pinned omarchy-hyprland-reload-guard mutates /run state and invokes eval config mutation outside the closed shim subset; exact query forms and the bounded reload/configerrors transaction are proven elsewhere
 restart_theme_script_side_effects	SKIP	compat	not_executed_side_effect	Unverified	Partial	Not applicable	pinned restart/theme scripts mutate or restart a live session and their scripted side effects are not run; their instances/--instance query usage is proven through the real shim
-screenshot_and_capture_tools	BLOCKED	external	external_environment	Environment blocked	Partial	Environment blocked	grim/slurp/omasnap/hyprpicker absent from the pinned primary lab image; native Pikes capture courts exist separately but stock screenshot workflow tools are unavailable
+screenshot_and_capture_tools	BLOCKED	external	external_environment	Missing	Missing	Environment blocked	standard screen-capture protocol compatibility (wlr-screencopy / ext-image-copy-capture) and the stock screenshot/region/annotation workflow are Missing required functionality; native Pikes capture is Implemented only in its own native API scope and is not upstream protocol compatibility; grim/slurp/omasnap/hyprpicker and their assets are absent from the pinned primary lab image (Environment blocked)
 shell_baseline	PASS	shell	required	Implemented	Implemented	Not applicable	-
 shell_clipboard_history	PASS	shell	required	Implemented	Implemented	Not applicable	-
 shell_global_shortcut_menu	PASS	shell	required	Implemented	Implemented	Not applicable	-

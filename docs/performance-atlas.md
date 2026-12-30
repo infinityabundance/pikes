@@ -606,3 +606,26 @@ match/test artifacts `doctor-1798660623`, `fmt-1798660623`,
 9/0 each, `usability-court-1798661063` PASS, `lock-court-1798661072` 4/0,
 `lua-adapter-court-1798661073` 7/0, all oom_kill=0, claim=pikes_only,
 software-headless 320x240. Paired pinned Hyprland comparison remains BLOCKED.
+
+## 11. D224 lock synchronisation, classification honesty and IPC coverage
+
+D224 makes no performance claim change and changes no production code or
+budget ceiling. D223 statistics remain the current diagnostic baseline: 8
+baseline / 5 contention samples, p95 equals max at n=5, assertion worst
+observed <150 ms, median-to-median ~1,399x (not 861x median-to-max). Fresh
+D224 bounded-lab budgets confirm the deleted-code ceilings still hold:
+`budget-1798662060` PASS (authority 47,621/48,500 SLOC; adapter Rust
+12,401/12,650; deployment 66,488/67,800; Hyprland stripped 682,168/695,800 B;
+deployment stripped 6,287,368/6,388,800 B; ready RSS 5,064/6,144 KiB; idle
+0 ns/0 ctx; peak 409,915,392 B) and `footprint-1798662078`
+`budget_verdict=yes` (baseline RSS 5,024/6,144 KiB, deps 64/70/125,
+`prod_diagnose_bytes=1815`, `prod_diagnose_schema=yes`).
+
+IPC request coverage is tracked in
+`lab/compat-requirements/ipc-request-coverage.tsv`: reviewer-audit baseline at
+D221 is 36/65 answered (55.4%, 29 remaining; request acceptance is not
+behavioural parity), and the independently verified pinned Hyprland 0.57.2
+socket1 source inventory is 38 builtins (10 answered / 4 partial / 24 not
+answered). No latency, throughput or memory comparison against Hyprland is
+created or strengthened by this increment; paired pinned Hyprland comparison
+remains BLOCKED.

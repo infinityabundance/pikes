@@ -2034,15 +2034,73 @@ fn session_lock_rejects_client_state_requests_and_keeps_configure_ack() {
         .expect("lock and commit");
     lock.wait_locked(T).expect("locked");
 
-    // A state request while locked is acknowledged with the current tiled
-    // configured state but must not mutate retained WM state.
+    // Synchronise on the authority's committed tiled configures instead of
+    // counting whatever events happen to be pending. A is unfocused (tiled
+    // edge states only) and B retains WM focus (tiled edges plus activated).
+    // Waiting for these exact protocol states dispatches the mapping
+    // configures deterministically without a fixed sleep.
+    a.wait_toplevel_configure_states(160, 240, &[5, 6, 7, 8], T)
+        .expect("a locked tiled configure baseline");
+    b.wait_toplevel_configure_states(160, 240, &[5, 6, 7, 8, 4], T)
+        .expect("b locked focused tiled configure baseline");
+    a.dispatch_all_pending().expect("drain a pending events");
+    b.dispatch_all_pending().expect("drain b pending events");
     let before = a.toplevel_configures().len();
+    let a_serial_before = *a
+        .configure_serials()
+        .last()
+        .expect("a configure serial baseline");
+    let b_before = b.toplevel_configures().len();
+    let b_serial_before = *b
+        .configure_serials()
+        .last()
+        .expect("b configure serial baseline");
+    assert_eq!(a.configure_serials().len(), before);
+    assert_eq!(b.configure_serials().len(), b_before);
+    assert_eq!(
+        b.toplevel_configures().last().unwrap().states,
+        vec![5, 6, 7, 8, 4]
+    );
+
+    // A state request while locked is acknowledged with exactly one configure
+    // describing the retained tiled state but must not mutate retained WM state.
     a.set_maximized_request();
     a.wait_toplevel_configure_count(before + 1, T)
         .expect("locked state request configure ack");
     let last = a.toplevel_configures().last().expect("configure record");
     assert_eq!((last.width, last.height), (160, 240));
     assert_eq!(last.states, vec![5, 6, 7, 8]);
+    assert_eq!(
+        a.toplevel_configures().len(),
+        before + 1,
+        "a rejected locked state request must emit exactly its protocol ack"
+    );
+    assert_eq!(a.configure_serials().len(), before + 1);
+    let ack_serial = *a
+        .configure_serials()
+        .last()
+        .expect("a ack configure serial");
+    assert_eq!(
+        ack_serial,
+        a_serial_before + 1,
+        "the protocol ack advances the configure serial by exactly one"
+    );
+    assert!(
+        a.configure_serials()
+            .windows(2)
+            .all(|pair| pair[1] > pair[0]),
+        "configure serials must progress monotonically: {:?}",
+        a.configure_serials()
+    );
+    // A's rejected request neither mutates retained layout nor emits anything
+    // for B; B keeps its focused tiled configure and serial.
+    b.dispatch_all_pending().expect("drain b after a ack");
+    assert_eq!(b.toplevel_configures().len(), b_before);
+    assert_eq!(b.configure_serials().last().copied(), Some(b_serial_before));
+    assert_eq!(
+        b.toplevel_configures().last().unwrap().states,
+        vec![5, 6, 7, 8, 4]
+    );
     sess.wait_status(
         |s| {
             s.get("lock_phase").is_some_and(|v| v == "locked")
@@ -2064,7 +2122,23 @@ fn session_lock_rejects_client_state_requests_and_keeps_configure_ack() {
         T,
         "unlocked layout preserves rejected state",
     );
-    assert_eq!(a.toplevel_configures().len(), before + 1);
-    assert!(b.toplevel_configures().len() >= 2);
+    a.dispatch_all_pending().expect("drain a after unlock");
+    b.dispatch_all_pending().expect("drain b after unlock");
+    assert_eq!(
+        a.toplevel_configures().len(),
+        before + 1,
+        "unlock must not emit an extra configure for the rejected locked request"
+    );
+    assert_eq!(a.configure_serials().last().copied(), Some(ack_serial));
+    assert_eq!(
+        b.toplevel_configures().len(),
+        b_before,
+        "B retains its configure state across lock and unlock"
+    );
+    assert_eq!(b.configure_serials().last().copied(), Some(b_serial_before));
+    assert_eq!(
+        b.toplevel_configures().last().unwrap().states,
+        vec![5, 6, 7, 8, 4]
+    );
     sess.quit();
 }

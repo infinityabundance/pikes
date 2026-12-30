@@ -930,3 +930,69 @@ wire/diagnose-schema change; D222 §B lock synchronisation/Atlas classifications
 remain open; paired pinned Hyprland differential oracle remains BLOCKED. See
 `docs/contracts.md` §119, `docs/decisions.md` D223, `docs/evidence.md` D223
 and `docs/performance-atlas.md` §10.
+
+## 11. Protocol-level classification and IPC request coverage (D224)
+
+Native Pikes functionality is never credited as compatibility for an unmodified
+upstream protocol consumer. The working-day manifest, the Atlas and the
+requirements register therefore record protocol/consumer capability separately
+from native Pikes API scope:
+
+| Capability | Native Pikes scope | Standard protocol / stock consumer scope | Classification |
+|---|---|---|---|
+| Screen capture | `capture_window`/hierarchy capture Implemented in the native Pikes API only (`capture-court`) | `wlr-screencopy` (`zwlr_screencopy_manager_v1`) and `ext-image-copy-capture` (`ext_image_copy_capture_manager_v1`, output/window sources) Missing; stock `grim`/`slurp`/`omasnap`/`hyprpicker`/`omarchy-capture-*` workflow Missing required functionality | Missing / Missing / Environment blocked (tools and assets absent from the pinned primary image) |
+| Idle notification / inhibition | `ext-idle-notify-v1` v2 idle notification Implemented within its own protocol scope (D154) | Standard `zwp_idle_inhibit_manager_v1` Missing; logind/PAM inhibitor, sleep and lock-authentication integration Missing | Partial / Partial / Environment blocked (bounded headless container has no system bus, logind, PAM, seatd or DRM) |
+| Physical GPU / DRM / seat / login | Bounded synthetic guest DRM/seat experiments only | Production GPU/DRM/seat ownership and full logind/PAM session/login integration Missing (implementation gap, not merely a hardware verification gap) | Missing / Missing / Environment blocked |
+| Theme live apply | Bounded theme palette read/root background only | Complete live `applyTheme` pipeline Missing; sparse fixture lacks wallpaper/font assets | Missing / Missing / Environment blocked |
+
+Disabled-by-default but stock-selectable capabilities remain **required**, not
+excluded: `window_blur`, `window_glassy_toggle` (blur/glass),
+`workspace_modes_scrolling`, `dock_glass_sync`, and the protocol rows in
+`requirements-v3.tsv` are tracked as deferred capabilities with missing
+classifications rather than `Not applicable`. D224 reclassified two obvious
+source-evidenced exclusions in `requirements-v3.tsv`:
+`protocol.hyprland_toplevel_export_manager_v1` -> `required_app_interop`
+(`version_ge:1`; stock `config/hypr/xdph.conf` selects
+`hyprland-preview-share-picker`, whose upstream `frame.rs` binds toplevel export;
+pinned installed picker version still unverified) and
+`protocol.zwlr_virtual_pointer_manager_v1` -> `required_app_interop`
+(`version_ge:2`; upstream Omasnap `scroll-inject.cpp` uses output-aware virtual
+pointer v2; pinned package/oracle still pending). The full ~244-entry
+exclusion re-audit from the external parity register remains **open** under
+D211; D224 did not fabricate an audit of entries it did not inspect.
+
+**IPC request coverage baseline (tracked, not parity).** The reviewer audit at
+D221 (`cdadb78`) recorded **36 of 65 requests answered = 55.4%, 29 remaining**.
+That baseline is retained verbatim in
+`lab/compat-requirements/ipc-request-coverage.tsv` with its source labelled
+honestly; D224 did not independently reconstruct the 65-entry scope. Request
+acceptance is **not** demonstrated behavioural parity: each contract still
+requires reference behaviour, implementation, independent tests and
+differential verification. For an independent pinned-source check, D224 read
+Hyprland 0.57.2 commit `11cbc6c577b84ffb1edf4df3fc5b6128c3ae6947`
+`src/ipc/s1/Commands.cpp` (`registerBuiltinCommands`) and enumerated its **38**
+builtin socket1 requests (22 exact + 16 prefix): **10 answered**, **4 partial**
+(closed dispatch/getoption/getprop/monitors forms) and **24 not answered**,
+listed with evidence in the coverage TSV. Counts are enforced by
+`ipc_request_coverage_baseline_is_internally_consistent` in
+`tests/working_day_court.rs`. The 65-request reviewer baseline and the 38-entry
+pinned-source inventory use different scopes and are not conflated.
+
+**D224 update:** `tests/session_lock.rs` now synchronises on the committed
+tiled configure states/serials before recording baselines (pumping pending
+mapping configures without a fixed sleep) and asserts exact serial progression,
+one protocol-ack configure for the rejected locked `set_maximized` request, no
+retained-state mutation and B's preserved configure state across lock/unlock;
+the focused test passed 25 consecutive lab runs (`shell-1798661560` 25/25).
+Working-day manifest counts are now `verified_parity=0 implemented=34 partial=4
+missing=7 environment_blocked=5 unverified=2 not_applicable=0` across 52, with
+manifest assertions pinning the idle/screenshot/logind protocol-level
+classifications (`working-day-court-1798661688`/`-1798661720` 34/12/6/0).
+Validation: `doctor-1798661317` PASS; `fmt-fix-1798661513`/`fmt-1798661519`/
+`clippy-1798661526` PASS; `test-1798661574` 893/0/57; `omarchy-court-
+1798661752`/`-1798661844`/`-1798661930` 9/0 each; `usability-court-1798662023`
+PASS; `lock-court-1798662036` 4/0; `lua-adapter-court-1798662041` 7/0;
+`budget-1798662060` PASS; `footprint-1798662078` `budget_verdict=yes`; all
+`oom_kill=0`, no authority/schema/dependency change (`field_count=76`). See
+`docs/decisions.md` D224, `docs/evidence.md` D224 and `docs/contracts.md`
+§120.

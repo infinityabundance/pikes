@@ -1,0 +1,69 @@
+# Pikes Omarchy/Hyprland IPC request coverage baseline (D224).
+#
+# The reviewer audit at D221 (commit cdadb78) recorded 36 of 65 requests
+# answered (55.4%, 29 remaining). That 65-request audit scope is retained
+# verbatim as the tracked baseline; D224 did not independently reconstruct its
+# 65 entries, so this file must not be read as a verified enumeration of that
+# set.
+#   baseline_reviewer_audit_answered=36
+#   baseline_reviewer_audit_total=65
+#   baseline_reviewer_audit_remaining=29
+#   baseline_reviewer_audit_percent=55.4
+#   baseline_source=reviewer audit at D221 (cdadb78); recorded baseline, not independently reconstructed by D224
+#
+# Independently verified in D224 from the pinned Hyprland 0.57.2 source:
+#   pinned_source_repo=https://github.com/hyprwm/Hyprland
+#   pinned_source_commit=11cbc6c577b84ffb1edf4df3fc5b6128c3ae6947
+#   pinned_source_path=src/ipc/s1/Commands.cpp
+#   pinned_source_method=registerBuiltinCommands
+#   pinned_source_total=38
+#   pinned_source_answered=10
+#   pinned_source_partial=4
+#   pinned_source_not_answered=24
+#
+# Request acceptance is NOT demonstrated behavioural parity. Each request still
+# needs per-consumer reference behaviour, implementation, independent tests and
+# differential verification. "answered" means at least one accepted request
+# form returns truthful bounded data; "partial" means only a closed subset/form
+# is answered; "not_answered" means the pinned socket1 request is rejected or
+# unknown in Pikes (shim-local helpers are noted separately, never counted).
+#
+scope	request	match	format	status	evidence	note
+socket1	activewindow	exact	j/	answered	src/compat_adapter/hypr_ipc.rs classify_request	closed JSON object; plain form not accepted
+socket1	activeworkspace	exact	j/	answered	src/compat_adapter/hypr_ipc.rs classify_request	closed JSON object; plain form not accepted
+socket1	animations	exact	any	not_answered	src/compat_adapter/hypr_ipc.rs classify_request	unknown request
+socket1	binds	exact	any	not_answered	src/compat_adapter/hypr_ipc.rs classify_request	unknown request
+socket1	clients	exact	j/	answered	src/compat_adapter/hypr_ipc.rs classify_request	closed JSON array; all/plain forms not accepted
+socket1	configerrors	exact	plain	answered	src/bin/pikes-compat-hypr.rs handle_request	plain bounded last-error output
+socket1	cursorpos	exact	plain|j/	answered	src/compat_adapter/hypr_ipc.rs classify_request	both plain and JSON forms
+socket1	decorations	prefix	any	not_answered	src/compat_adapter/hypr_ipc.rs classify_request	unknown request
+socket1	deprecated-config	exact	any	not_answered	src/compat_adapter/hypr_ipc.rs classify_request	unknown request
+socket1	descriptions	exact	any	not_answered	src/compat_adapter/hypr_ipc.rs classify_request	unknown request
+socket1	devices	exact	j/	answered	src/compat_adapter/hypr_ipc.rs classify_request	closed JSON devices from installed keymap
+socket1	dismissnotify	prefix	any	not_answered	src/compat_adapter/hypr_ipc.rs classify_request	unknown request
+socket1	dispatch	prefix	plain	partial	src/compat_adapter/hypr_ipc.rs parse_dispatch	closed typed dispatch mapping only; arbitrary Lua/eval dispatch rejected
+socket1	eval	prefix	plain	not_answered	src/compat_adapter/hypr_ipc.rs classify_request	direct S1 eval unknown; hyprctl shim uses separate closed lua-eval socket
+socket1	getoption	prefix	j/	partial	src/compat_adapter/hypr.rs getoption_json	closed option set only; unknown options rejected
+socket1	getprop	prefix	plain	partial	src/compat_adapter/hypr.rs getprop_response	closed opacity/opacity_inactive subset only
+socket1	globalshortcuts	exact	any	not_answered	src/compat_adapter/hypr_ipc.rs classify_request	unknown request
+socket1	kill	exact	any	not_answered	src/compat_adapter/hypr_ipc.rs classify_request	unknown request
+socket1	layers	exact	j/	answered	src/bin/pikes-compat-hypr.rs handle_request	closed nested monitor/levels JSON
+socket1	locked	exact	any	not_answered	src/compat_adapter/hypr_ipc.rs classify_request	unknown request; lock truth exposed via monitors/status additive fields
+socket1	monitors	prefix	j/	partial	src/bin/pikes-compat-hypr.rs handle_request	j/monitors only; monitors all/plain forms not accepted
+socket1	notify	prefix	any	not_answered	src/compat_adapter/hypr_ipc.rs classify_request	unknown request
+socket1	output	prefix	any	not_answered	src/compat_adapter/hypr_ipc.rs classify_request	unknown request
+socket1	plugin	prefix	any	not_answered	src/compat_adapter/hypr_ipc.rs classify_request	direct S1 plugin unknown; hyprctl shim answers plugin list -j locally only
+socket1	reload	prefix	plain	answered	src/bin/pikes-compat-hypr.rs start_reload	bounded single-flight reload; full-reset suffix unsupported
+socket1	reloadshaders	prefix	any	not_answered	src/compat_adapter/hypr_ipc.rs classify_request	unknown request
+socket1	repl	prefix	any	not_answered	src/compat_adapter/hypr_ipc.rs classify_request	unknown request
+socket1	rollinglog	exact	any	not_answered	src/compat_adapter/hypr_ipc.rs classify_request	unknown request
+socket1	setcursor	prefix	any	not_answered	src/compat_adapter/hypr_ipc.rs classify_request	unknown request
+socket1	seterror	prefix	any	not_answered	src/compat_adapter/hypr_ipc.rs classify_request	unknown request
+socket1	splash	exact	any	not_answered	src/compat_adapter/hypr_ipc.rs classify_request	unknown request
+socket1	status	exact	j/	answered	src/compat_adapter/hypr_ipc.rs classify_request	closed JSON status; plain form not accepted
+socket1	submap	exact	any	not_answered	src/compat_adapter/hypr_ipc.rs classify_request	unknown request
+socket1	switchxkblayout	prefix	any	not_answered	src/compat_adapter/hypr_ipc.rs classify_request	unknown request
+socket1	systeminfo	exact	any	not_answered	src/compat_adapter/hypr_ipc.rs classify_request	unknown request
+socket1	version	exact	any	not_answered	src/compat_adapter/hypr_ipc.rs classify_request	unknown request
+socket1	workspaces	exact	j/	answered	src/compat_adapter/hypr_ipc.rs classify_request	closed JSON array; plain form not accepted
+socket1	workspacerules	exact	any	not_answered	src/compat_adapter/hypr_ipc.rs classify_request	unknown request

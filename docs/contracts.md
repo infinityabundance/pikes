@@ -14146,3 +14146,79 @@ synchronous authority stall (D223)
   deps 64/70/125, `prod_diagnose_bytes=1815`), all oom_kill=0. No authority,
   renderer, Lua adapter, dependency, image, protocol wire or diagnose schema
   change. D222 §B lock synchronisation/Atlas classifications remain open.
+
+## 120. Lock configure synchronisation, protocol-level classifications and
+IPC request coverage baseline (D224)
+
+- **Lock configure contract and test synchronisation.** Locked client state
+  requests remain rejected: the authority must not mutate retained WM state,
+  and the client receives exactly one xdg-shell configure sequence (toplevel
+  configure + xdg_surface configure at `next_config_serial`) acknowledging the
+  currently retained state. The test contract in `tests/session_lock.rs` is:
+  pump all already-pending events and synchronise on the authority's committed
+  tiled configure states before recording baselines (A `160x240 [5,6,7,8]`
+  unfocused; B `160x240 [5,6,7,8,4]` focused), never sleep fixed intervals;
+  assert configure serials advance monotonically and by exactly one for the
+  rejected locked `set_maximized` ack, assert A's retained configure state and
+  visible-then-hidden layout, assert B's configure count/serial/state are
+  unchanged across lock/unlock, and assert unlock emits no extra configure.
+  `tests/common/mod.rs` exposes configure serial recording and nonblocking
+  `dispatch_all_pending()`. Focused test result: 25/25 consecutive PASS
+  (`shell-1798661560`).
+- **Seven-way manifest protocol-level classifications.** Native Pikes
+  functionality is never credited as compatibility for an unmodified upstream
+  consumer, and an implementation gap may never be concealed behind an
+  environment blocker (orthogonal `classification`/`implementation`/
+  `environment` fields remain). Required rows pinned by
+  `tests/working_day_court.rs`:
+  - `idle_inhibitors_and_logind` = `Partial` / `Partial` / `Environment blocked`:
+    native `ext-idle-notify-v1` v2 idle notification Implemented in its own
+    protocol scope; standard `zwp_idle_inhibit_manager_v1` Missing; logind/PAM
+    inhibitor, sleep and lock-authentication integration Missing; environment
+    lacks system bus/logind/PAM/seatd/DRM.
+  - `screenshot_and_capture_tools` = `Missing` / `Missing` /
+    `Environment blocked`: standard `wlr-screencopy`/`ext-image-copy-capture`
+    protocol compatibility and stock screenshot/region/annotation workflow
+    Missing required functionality; native Pikes capture Implemented only in
+    its own native API scope, never upstream protocol compatibility; tools/assets
+    absent.
+  - `physical_gpu_drm_seat_login` = `Missing` / `Missing` /
+    `Environment blocked`: production GPU/DRM/seat and full logind/PAM
+    session/login integration Missing (not merely a hardware verification gap);
+    only bounded synthetic guest DRM/seat courts exist.
+  - Disabled-by-default but stock-selectable rows (`window_blur`,
+    `window_glassy_toggle`, `workspace_modes_scrolling`, `dock_glass_sync`)
+    remain required `deferred_capability` rows, never `Not applicable`.
+  `requirements-v3.tsv` marks `protocol.hyprland_toplevel_export_manager_v1`
+  and `protocol.zwlr_virtual_pointer_manager_v1` `required_app_interop` based
+  on source evidence (stock-selected preview share picker; Omasnap scrolling
+  capture) with pinned installed package versions still unverified. The full
+  ~244-exclusion re-audit remains open.
+- **IPC request coverage baseline (not parity).**
+  `lab/compat-requirements/ipc-request-coverage.tsv` is the durable tracker.
+  Reviewer-audit baseline at D221 (`cdadb78`): **36 of 65 requests answered =
+  55.4%, 29 remaining**, retained with its source and explicitly not
+  independently reconstructed by D224. Independently verified pinned Hyprland
+  0.57.2 commit `11cbc6c577b84ffb1edf4df3fc5b6128c3ae6947`
+  `src/ipc/s1/Commands.cpp` builtin socket1 inventory: **38** requests (22
+  exact + 16 prefix), **10 answered**, **4 partial**, **24 not answered**,
+  each with evidence. `ipc_request_coverage_baseline_is_internally_consistent`
+  validates counts, arithmetic, statuses and the exact sorted pinned request
+  set. Request acceptance is never behavioural parity; each contract still
+  requires reference behaviour, implementation, independent tests and
+  differential verification.
+- **Increment-value and validation contract.** Every substantial increment
+  must advance observable compatibility, visual fidelity, runtime efficiency,
+  recovery/security correctness or architectural simplicity. D223: architectural
+  simplicity + observable compatibility; D224: recovery/security correctness +
+  contract accuracy. D223 statistics remain 8 baseline / 5 contention samples,
+  p95=max, assertion worst<150 ms, median-to-median ~1,399x. Bounded lab D224
+  validation: `doctor-1798661317` PASS; `fmt-fix-1798661513` / `fmt-1798661519`
+  / `clippy-1798661526` PASS; `test-1798661574` 893 passed / 0 failed / 57
+  ignored; `working-day-court-1798661688` / `-1798661720` 34/12/6/0 across 52
+  (`implemented=34 partial=4 missing=7 environment_blocked=5 unverified=2`);
+  `omarchy-court-1798661752` / `-1798661844` / `-1798661930` 9/0 each;
+  `usability-court-1798662023` PASS; `lock-court-1798662036` 4/0;
+  `lua-adapter-court-1798662041` 7/0; `budget-1798662060` PASS;
+  `footprint-1798662078` `budget_verdict=yes`; all oom_kill=0, no authority/
+  dependency/wire/diagnose-schema (`field_count=76`) change.

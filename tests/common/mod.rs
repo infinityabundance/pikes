@@ -1770,6 +1770,7 @@ pub struct ToplevelConfigureRecord {
 struct ClientState {
     configured: bool,
     configure_count: u32,
+    configure_serials: Vec<u32>,
     toplevel_configures: Vec<ToplevelConfigureRecord>,
     toplevel_closes: u32,
     released: u64,
@@ -1882,6 +1883,7 @@ impl Dispatch<xdg_surface::XdgSurface, ()> for ClientState {
             xdg_surface.ack_configure(serial);
             state.configured = true;
             state.configure_count = state.configure_count.saturating_add(1);
+            state.configure_serials.push(serial);
         }
     }
 }
@@ -2968,6 +2970,10 @@ impl WmFixtureClient {
         &self.state.toplevel_configures
     }
 
+    pub fn configure_serials(&self) -> &[u32] {
+        &self.state.configure_serials
+    }
+
     pub fn configure_count(&self) -> u32 {
         self.state.configure_count
     }
@@ -3106,6 +3112,44 @@ impl WmFixtureClient {
                 drop(guard);
             }
         }
+        Ok(())
+    }
+
+    /// Drain every already-pending event without blocking or sleeping. Used
+    /// before recording configure baselines so late mapping configures cannot
+    /// be mistaken for responses to a new request.
+    pub fn dispatch_all_pending(&mut self) -> Result<(), String> {
+        for _ in 0..64 {
+            self.event_queue
+                .dispatch_pending(&mut self.state)
+                .map_err(|e| format!("dispatch: {e:?}"))?;
+            let Some(guard) = self.event_queue.prepare_read() else {
+                break;
+            };
+            let fd = guard.connection_fd();
+            let mut pfds = [PollFd::from_borrowed_fd(fd, PollFlags::IN)];
+            let zero = Timespec {
+                tv_sec: 0,
+                tv_nsec: 0,
+            };
+            let ready = matches!(poll(&mut pfds, Some(&zero)), Ok(n) if n > 0);
+            if !ready {
+                drop(guard);
+                break;
+            }
+            match guard.read() {
+                Ok(_) => {}
+                Err(wayland_client::backend::WaylandError::Io(e))
+                    if e.kind() == std::io::ErrorKind::WouldBlock =>
+                {
+                    break;
+                }
+                Err(e) => return Err(format!("read: {e:?}")),
+            }
+        }
+        self.event_queue
+            .dispatch_pending(&mut self.state)
+            .map_err(|e| format!("dispatch: {e:?}"))?;
         Ok(())
     }
 

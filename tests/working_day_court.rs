@@ -12668,6 +12668,82 @@ fn working_day_manifest_parsing_and_validation_are_monotonic() {
                 && entry.environment == "Environment blocked"),
         "theme_live_apply must record both missing implementation and environment blocker"
     );
+    let entry = |name: &str| {
+        parsed
+            .iter()
+            .find(|entry| entry.scenario == name)
+            .unwrap_or_else(|| panic!("manifest missing {name}"))
+    };
+    // Protocol-level honesty (D224): native Pikes functionality is never
+    // credited as upstream protocol/consumer compatibility, and an
+    // implementation gap is not concealed behind an environment blocker.
+    let idle = entry("idle_inhibitors_and_logind");
+    assert_eq!(idle.classification, "Partial");
+    assert_eq!(idle.implementation, "Partial");
+    assert_eq!(idle.environment, "Environment blocked");
+    for needle in [
+        "ext-idle-notify-v1",
+        "Implemented",
+        "zwp_idle_inhibit_manager_v1",
+        "Missing",
+        "logind/PAM",
+    ] {
+        assert!(
+            idle.reason.contains(needle),
+            "idle reason must state {needle:?}: {}",
+            idle.reason
+        );
+    }
+    let screenshot = entry("screenshot_and_capture_tools");
+    assert_eq!(screenshot.classification, "Missing");
+    assert_eq!(screenshot.implementation, "Missing");
+    assert_eq!(screenshot.environment, "Environment blocked");
+    for needle in [
+        "screen-capture protocol compatibility",
+        "wlr-screencopy",
+        "ext-image-copy-capture",
+        "native Pikes capture",
+        "not upstream protocol compatibility",
+    ] {
+        assert!(
+            screenshot.reason.contains(needle),
+            "screenshot reason must state {needle:?}: {}",
+            screenshot.reason
+        );
+    }
+    let physical = entry("physical_gpu_drm_seat_login");
+    assert_eq!(physical.classification, "Missing");
+    assert_eq!(physical.implementation, "Missing");
+    assert_eq!(physical.environment, "Environment blocked");
+    for needle in [
+        "logind/PAM",
+        "Missing",
+        "not merely a hardware verification gap",
+    ] {
+        assert!(
+            physical.reason.contains(needle),
+            "physical reason must state {needle:?}: {}",
+            physical.reason
+        );
+    }
+    // Disabled-by-default but stock-selectable capabilities remain required
+    // deferred capabilities, never excluded/not-applicable.
+    for scenario in [
+        "window_blur",
+        "window_glassy_toggle",
+        "workspace_modes_scrolling",
+        "dock_glass_sync",
+    ] {
+        let deferred = entry(scenario);
+        assert_eq!(
+            deferred.requirement, "deferred_capability",
+            "{scenario} remains a required deferred capability"
+        );
+        assert_ne!(
+            deferred.classification, "Not applicable",
+            "stock-selectable {scenario} must not be excluded"
+        );
+    }
 
     let fixture_manifest = "scenario\tmin_verdict\tcategory\trequirement\tclassification\timplementation\tenvironment\treason\n\
 blocked_one\tBLOCKED\texternal\texternal_environment\tEnvironment blocked\tPartial\tEnvironment blocked\tabsent tool\n\
@@ -12780,6 +12856,159 @@ optional_one\tSKIP\tcore\tdeferred_capability\tPartial\tImplemented\tNot applica
 
     let summary = "scenarios_total=3 scenarios_pass=1 scenarios_skip=1 scenarios_blocked=1 scenarios_fail=0 elapsed_ms=1";
     assert_eq!(parse_working_day_summary_counts(summary).unwrap(), report);
+}
+
+const IPC_REQUEST_COVERAGE: &str =
+    include_str!("../lab/compat-requirements/ipc-request-coverage.tsv");
+const IPC_REQUEST_COVERAGE_HEADER: [&str; 7] = [
+    "scope", "request", "match", "format", "status", "evidence", "note",
+];
+// Builtin socket1 requests registered by pinned Hyprland 0.57.2
+// (`src/ipc/s1/Commands.cpp` `registerBuiltinCommands`, commit 11cbc6c).
+const PINNED_SOCKET1_REQUESTS: [&str; 38] = [
+    "activewindow",
+    "activeworkspace",
+    "animations",
+    "binds",
+    "clients",
+    "configerrors",
+    "cursorpos",
+    "decorations",
+    "deprecated-config",
+    "descriptions",
+    "devices",
+    "dismissnotify",
+    "dispatch",
+    "eval",
+    "getoption",
+    "getprop",
+    "globalshortcuts",
+    "kill",
+    "layers",
+    "locked",
+    "monitors",
+    "notify",
+    "output",
+    "plugin",
+    "reload",
+    "reloadshaders",
+    "repl",
+    "rollinglog",
+    "setcursor",
+    "seterror",
+    "splash",
+    "status",
+    "submap",
+    "switchxkblayout",
+    "systeminfo",
+    "version",
+    "workspaces",
+    "workspacerules",
+];
+
+#[test]
+fn ipc_request_coverage_baseline_is_internally_consistent() {
+    let mut metadata: BTreeMap<String, String> = BTreeMap::new();
+    let mut seen_header = false;
+    let mut rows: Vec<Vec<String>> = Vec::new();
+    for (index, raw) in IPC_REQUEST_COVERAGE.lines().enumerate() {
+        let line_no = index + 1;
+        if let Some(rest) = raw.strip_prefix("#   ") {
+            if let Some((key, value)) = rest.split_once('=') {
+                metadata.insert(key.trim().to_string(), value.trim().to_string());
+            }
+            continue;
+        }
+        if raw.trim().is_empty() || raw.starts_with('#') {
+            continue;
+        }
+        let fields: Vec<&str> = raw.split('\t').collect();
+        assert_eq!(
+            fields.len(),
+            IPC_REQUEST_COVERAGE_HEADER.len(),
+            "line {line_no}: expected 7 tab-separated fields: {raw:?}"
+        );
+        if !seen_header {
+            assert_eq!(
+                fields, IPC_REQUEST_COVERAGE_HEADER,
+                "line {line_no}: unexpected coverage header"
+            );
+            seen_header = true;
+            continue;
+        }
+        rows.push(fields.into_iter().map(str::to_string).collect());
+    }
+    assert!(seen_header, "coverage file missing header");
+    let number = |key: &str| -> usize {
+        metadata
+            .get(key)
+            .unwrap_or_else(|| panic!("coverage metadata missing {key}"))
+            .parse::<usize>()
+            .unwrap_or_else(|_| panic!("coverage metadata {key} is not numeric"))
+    };
+    let baseline_answered = number("baseline_reviewer_audit_answered");
+    let baseline_total = number("baseline_reviewer_audit_total");
+    let baseline_remaining = number("baseline_reviewer_audit_remaining");
+    assert_eq!(baseline_total, 65);
+    assert_eq!(baseline_answered, 36);
+    assert_eq!(baseline_remaining, 29);
+    assert_eq!(baseline_answered + baseline_remaining, baseline_total);
+    assert_eq!(
+        metadata
+            .get("baseline_reviewer_audit_percent")
+            .map(String::as_str),
+        Some("55.4")
+    );
+    let rounded_tenths = (baseline_answered * 1000 + baseline_total / 2) / baseline_total;
+    assert_eq!(rounded_tenths, 554, "36/65 rounds to 55.4%");
+    assert!(metadata
+        .get("baseline_source")
+        .is_some_and(|source| source.contains("reviewer audit at D221")));
+
+    let mut names: Vec<String> = Vec::new();
+    let mut exact = 0usize;
+    let mut prefix = 0usize;
+    let mut answered = 0usize;
+    let mut partial = 0usize;
+    let mut not_answered = 0usize;
+    for row in &rows {
+        assert_eq!(row[0], "socket1", "unsupported coverage scope in {row:?}");
+        assert!(
+            !row[1].is_empty() && !row[5].is_empty() && !row[6].is_empty(),
+            "coverage row requires request/evidence/note: {row:?}"
+        );
+        match row[2].as_str() {
+            "exact" => exact += 1,
+            "prefix" => prefix += 1,
+            other => panic!("unknown match kind {other:?} in {row:?}"),
+        }
+        match row[4].as_str() {
+            "answered" => answered += 1,
+            "partial" => partial += 1,
+            "not_answered" => not_answered += 1,
+            other => panic!("unknown coverage status {other:?} in {row:?}"),
+        }
+        names.push(row[1].clone());
+    }
+    assert_eq!(
+        names, PINNED_SOCKET1_REQUESTS,
+        "verified pinned Hyprland 0.57.2 socket1 request set must remain sorted and complete"
+    );
+    assert_eq!(rows.len(), number("pinned_source_total"));
+    assert_eq!(rows.len(), 38);
+    assert_eq!(exact, 22, "pinned source has 22 exact commands");
+    assert_eq!(prefix, 16, "pinned source has 16 prefix commands");
+    assert_eq!(answered, number("pinned_source_answered"));
+    assert_eq!(partial, number("pinned_source_partial"));
+    assert_eq!(not_answered, number("pinned_source_not_answered"));
+    assert_eq!(answered + partial + not_answered, rows.len());
+    assert_eq!(answered, 10);
+    assert_eq!(partial, 4);
+    assert_eq!(not_answered, 24);
+    assert_eq!(
+        metadata.get("pinned_source_commit").map(String::as_str),
+        Some("11cbc6c577b84ffb1edf4df3fc5b6128c3ae6947")
+    );
 }
 
 #[ignore = "run via ./lab/run working-day-court (bounded scripted Omarchy working-day acceptance court)"]

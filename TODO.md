@@ -681,7 +681,9 @@ programme documents are needed; this TODO and the Atlases govern execution.
   Hyprland → Recovery/security/performance verified where applicable. Returning
   ok, registering a handler or accepting a setting is insufficient. Re-audit
   the ~244 exclusions: features disabled by default but selectable through
-  stock Omarchy settings are still required.
+  stock Omarchy settings are still required. (D224 reclassified two obvious
+  source-evidenced protocol exclusions and explicitly keeps the full ~244-entry
+  re-audit open.)
 - [x] **Correct whole-process performance accounting.** (D219, test-only)
   `tests/perf_baseline.rs`/`tests/common/perf.rs` dynamically discover and
   classify every live descendant of verified roots per sample from `/proc`
@@ -928,7 +930,7 @@ rather than adding more.
   evidence; a diagnostic baseline is not p99 certification.
 
 ### B. Lock-test synchronisation and security contract (Priority 2)
-- [ ] Resolve the intermittent session-lock configure failure by synchronising
+- [x] Resolve the intermittent session-lock configure failure by synchronising
   against the expected configure serial and protocol state instead of relying
   permanently on a fixed 100 ms delay; pump already-pending messages before
   counting configure events (the prior failure counted before processing
@@ -936,9 +938,16 @@ rather than adding more.
   inappropriate client state changes while accepting valid protocol
   acknowledgements; record 25 consecutive passing runs plus deterministic
   regression coverage and preserve complete failure traces when reproducing.
+  **(D224)** `tests/common/mod.rs` records xdg configure serials and adds a
+  nonblocking `dispatch_all_pending`; `tests/session_lock.rs` waits for the
+  committed tiled/focused configure states before baselines, asserts exact
+  serial progression and exactly one protocol-ack configure for the rejected
+  locked `set_maximized`, no retained-state mutation and B's preserved
+  configure state across lock/unlock, with no fixed sleep. Focused test 25/25
+  PASS (`shell-1798661560`).
 
 ### C. Atlas protocol-level classifications and coverage tracking
-- [ ] Correct protocol-level Atlas/manifest classifications: native Pikes
+- [x] Correct protocol-level Atlas/manifest classifications: native Pikes
   capture is Implemented within its existing scope while standard
   screen-capture protocol compatibility is Missing; idle notification
   (`ext-idle-notify-v1`) is Implemented while standard idle-inhibit protocol
@@ -948,20 +957,41 @@ rather than adding more.
   Native Pikes functionality must never be credited as compatibility for an
   unmodified upstream consumer. Re-audit all such rows, including the 244
   “Not needed”/exclusion classifications: a feature disabled by default but
-  stock-selectable is required, not excluded.
-- [ ] Track Omarchy IPC request coverage explicitly (last measured 36 of 65
+  stock-selectable is required, not excluded. **(D224)** manifest rows
+  `idle_inhibitors_and_logind` (`Partial`/`Partial`/`Environment blocked`),
+  `screenshot_and_capture_tools` and `physical_gpu_drm_seat_login`
+  (`Missing`/`Missing`/`Environment blocked`) are corrected and pinned by
+  `tests/working_day_court.rs` assertions; Atlas §11, `docs/compatibility.md`
+  and `docs/compatibility-audit.md` classify native scope separately.
+  Disabled-by-default stock-selectable rows remain required deferred
+  capabilities. Two source-evidenced `requirements-v3.tsv` exclusions
+  (`protocol.hyprland_toplevel_export_manager_v1`, `protocol.zwlr_virtual_pointer_manager_v1`)
+  are reclassified to `required_app_interop` with pinned-version confirmation
+  pending. **The full ~244-entry exclusion re-audit remains open** (external
+  parity register not integrated; D224 did not fabricate it).
+- [x] Track Omarchy IPC request coverage explicitly (last measured 36 of 65
   requests answered = 55.4%, 29 remaining) in the Atlas/TODO/evidence. Request
   acceptance is not demonstrated behavioural parity; each contract must advance
   through Discovered → reference behaviour established → Implemented →
   independently tested → differentially verified → recovery/security/performance
   verified where applicable. Return `ok`, register an event handler or accept a
-  setting is never sufficient.
-- [ ] Apply the increment-value rule: every substantial development increment
+  setting is never sufficient. **(D224)** durable baseline in
+  `lab/compat-requirements/ipc-request-coverage.tsv` with the D221 reviewer
+  source labelled; pinned Hyprland 0.57.2 commit `11cbc6c`
+  `src/ipc/s1/Commands.cpp` independently verified 38 builtin socket1 requests
+  (10 answered / 4 partial / 24 not answered), consistency-tested in
+  `tests/working_day_court.rs`.
+- [x] Apply the increment-value rule: every substantial development increment
   must improve at least one of observable compatibility, visual fidelity,
   runtime efficiency, recovery/security correctness or architectural
   simplicity. Record which criterion each increment advances; do not spend
   further increments exclusively polishing the IPC adapter beyond the targeted
-  corrections above.
+  corrections above. **D223 advanced architectural simplicity (~204 lines of
+  speculative framing deleted) and observable compatibility (reference
+  framing/burst admission); D224 advances recovery/security correctness
+  (deterministic lock configure-ack verification without weakening lock
+  security) and compatibility-contract accuracy (protocol-level classifications
+  and tracked IPC coverage).**
 
 ### D. Corrected execution order and programme discipline
 - [ ] Execute in this order: (1) simplify IPC framing and fix burst admission;
@@ -1054,6 +1084,72 @@ subsequent items remain open.
   `lua-adapter-court-1798661073` 7/0; `budget-1798661089` PASS;
   `footprint-1798661102` `budget_verdict=yes`. See `docs/decisions.md` D223,
   `docs/evidence.md` D223 and `docs/contracts.md` §119.
+
+## D224 — Lock configure synchronisation, protocol-level Atlas classifications and IPC request coverage (D222 §B/C)
+
+D224 completes D222 §B and §C (priority 2). No authority, renderer, worker,
+Lua adapter, dependency, image, protocol wire or diagnose-schema
+(`field_count=76`) change.
+
+- [x] **Lock-test configure synchronisation and security contract.**
+  `tests/common/mod.rs` adds `configure_serials` recording and a nonblocking
+  `dispatch_all_pending`; `tests/session_lock.rs`
+  `session_lock_rejects_client_state_requests_and_keeps_configure_ack` now
+  synchronises on committed tiled/focused configure states, pumps pending
+  mapping configures before baselines, asserts serial progression, exactly one
+  protocol-ack configure for the rejected locked `set_maximized` with retained
+  `160x240 [5,6,7,8]` and unchanged retained layout, B's preserved configure
+  state/serial across lock/unlock, and no extra configure on unlock. No fixed
+  sleep added. Focused test **25/25 consecutive PASS** (`shell-1798661560`).
+- [x] **Protocol-level Atlas/manifest classifications.**
+  `working-day-manifest.tsv`: `idle_inhibitors_and_logind` =
+  `Partial`/`Partial`/`Environment blocked` (native `ext-idle-notify-v1` v2
+  Implemented; `zwp_idle_inhibit_manager_v1` Missing; logind/PAM Missing);
+  `screenshot_and_capture_tools` =
+  `Missing`/`Missing`/`Environment blocked` (standard
+  `wlr-screencopy`/`ext-image-copy-capture` protocol and stock screenshot
+  workflow Missing; native Pikes capture Implemented only in native API scope);
+  `physical_gpu_drm_seat_login` = `Missing`/`Missing`/`Environment blocked`
+  (full logind/PAM and production seat/login Missing, not merely hardware
+  unverified). `tests/working_day_court.rs` pins these fields/reasons and keeps
+  disabled-but-stock-selectable rows required deferred capabilities. Atlas §11,
+  `docs/compatibility.md` and `docs/compatibility-audit.md` updated. Two
+  source-evidenced `requirements-v3.tsv` exclusions reclassified to
+  `required_app_interop` (hyprland toplevel export via share picker; wlr virtual
+  pointer via Omasnap scroll capture), pinned package versions still open. Full
+  ~244-exclusion re-audit remains open.
+- [x] **IPC request coverage baseline.** `lab/compat-requirements/ipc-request-coverage.tsv`
+  records the D221 reviewer baseline **36/65 answered = 55.4%, 29 remaining**
+  with source and `acceptance != parity` caveat, plus the independently verified
+  pinned Hyprland 0.57.2 commit `11cbc6c` `src/ipc/s1/Commands.cpp` set of **38**
+  builtin socket1 requests (**10 answered / 4 partial / 24 not answered**) with
+  evidence references. `ipc_request_coverage_baseline_is_internally_consistent`
+  enforces the counts.
+- [x] **Increment-value criterion recorded.** D223: architectural simplicity +
+  observable compatibility. D224: recovery/security correctness + contract
+  accuracy. D223 statistics remain 8 baseline / 5 contention samples, p95=max,
+  assertion worst<150 ms, median-to-median ~1,399x.
+- [x] **Validation (bounded lab, sequential, all oom_kill=0).**
+  `doctor-1798661317` PASS; `fmt-fix-1798661513` / `fmt-1798661519` PASS;
+  `clippy-1798661526` PASS; focused session-lock test 25/25 PASS
+  (`shell-1798661560`); `test-1798661574` **893 passed / 0 failed / 57 ignored**
+  across 67 result blocks (107 s, per-container peak 2,652,672,000 B);
+  `working-day-court-1798661688` / `-1798661720` **34 PASS / 12 SKIP / 6
+  BLOCKED / 0 FAIL across 52** (`implemented=34 partial=4 missing=7
+  environment_blocked=5 unverified=2 not_applicable=0`; peaks 350,294,016 /
+  349,061,120 B); `omarchy-court-1798661752` / `-1798661844` / `-1798661930`
+  three consecutive **9/0** (peaks 409,829,376 / 179,908,608 /
+  214,769,664 B); `usability-court-1798662023` PASS (peak 389,210,112 B);
+  `lock-court-1798662036` 4/0 (peak 271,974,400 B);
+  `lua-adapter-court-1798662041` 7/0 (peak 312,803,328 B);
+  `budget-1798662060` `budget_verdict=PASS` (authority 47,621/48,500;
+  adapter Rust 12,401/12,650; deployment 66,488/67,800; Hyprland stripped
+  682,168/695,800 B; deployment stripped 6,287,368/6,388,800 B; ready RSS
+  5,064/6,144 KiB; idle 0 ns/0 ctx; peak 409,915,392 B; 13 s);
+  `footprint-1798662078` `budget_verdict=yes` (baseline RSS 5,024/6,144 KiB,
+  deps 64/70/125, `prod_diagnose_bytes=1815`, schema yes). See
+  `docs/decisions.md` D224, `docs/evidence.md` D224 and `docs/contracts.md`
+  §120.
 
 ## P0 — required before any drop-in claim (Phase 1 / C0)
 

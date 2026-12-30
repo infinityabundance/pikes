@@ -265,11 +265,16 @@ Observed facts (source + Quickshell binary strings):
   (`:4`), `ext_session_lock_manager_v1`.
 - Idle: `IdleMonitor` in idle and lock services (`services/idle/Service.qml:273`,
   `lock/Service.qml:889`) → `ext_idle_notifier_v1`; D154 implements the
-  bounded authority `ext-idle-notify-v1` v2 notification subset (no
-  `zwp_idle_inhibit_manager_v1`; real unmodified-shell `IdleMonitor`
+  bounded authority `ext-idle-notify-v1` v2 notification subset **within its
+  own protocol scope only** (real unmodified-shell `IdleMonitor`
   idle/active/re-arm observed in `omarchy-court-1798503624` PASS 7/0 with
-  `warn_idle_notify=0`; `docs/contracts.md` §63). Screensaver/lock process
-  orchestration and `screensaver.py` inhibitors remain unimplemented.
+  `warn_idle_notify=0`; `docs/contracts.md` §63). Standard
+  `zwp_idle_inhibit_manager_v1` is **Missing**; logind/PAM inhibitor, sleep and
+  lock-authentication integration is **Missing** and Environment blocked
+  (no system bus/logind/PAM/seatd/DRM in the bounded container); screensaver/
+  lock process orchestration and `screensaver.py` inhibitors remain
+  unimplemented. Native idle notification is not credited as idle-inhibit or
+  logind compatibility.
 - Foreign toplevel: `Quickshell.Wayland ToplevelManager` in
   `services/AppLibrary.qml:279`, `bar/widgets/ActiveWindow.qml:12`,
   `plugins/agents/Panel.qml:1320`; Quickshell binary binds
@@ -286,6 +291,12 @@ Observed facts (source + Quickshell binary strings):
 - Capture/screencopy: `ScreencopyView` (`restart-cover.qml:48`); Quickshell
   binary binds `zwlr_screencopy_manager_v1`, `ext_image_copy_capture_manager_v1`,
   `ext_output_image_capture_source_manager_v1`, `ext_image_capture_source_v1`.
+  Standard screen-capture protocol compatibility and the stock screenshot/
+  region/annotation workflow (`grim`/`slurp`/`omasnap`/`hyprpicker`/`omarchy-
+  capture-*`) are **Missing** required functionality and Environment blocked
+  (tools/assets absent from the pinned primary image). Native Pikes capture is
+  Implemented only within its own native API scope and is never credited as
+  upstream protocol or stock-workflow compatibility.
 - Quickshell binary also binds `wlr`/core protocol wrappers observed in the
   string audit: `zwlr_layer_shell_v1`, `zwp_idle_inhibit_manager_v1`,
   `zwp_keyboard_shortcuts_inhibit_manager_v1`, `zwp_linux_dmabuf_v1`,
@@ -2083,3 +2094,33 @@ authority stall; D221 statistics are corrected to 8 baseline / 5 contention
 samples, p95=max, assertion worst<150 ms, median-to-median ~1,399x (not 861x
 median-to-max). See `docs/contracts.md` §119, `docs/decisions.md` D223 and
 `docs/evidence.md` D223.
+
+**D224 protocol-level classification and IPC coverage audit update:** the
+working-day manifest now records `idle_inhibitors_and_logind` as `Partial` /
+`Partial` / `Environment blocked` (native `ext-idle-notify-v1` v2 Implemented
+in its own protocol scope; standard `zwp_idle_inhibit_manager_v1` and logind/PAM
+Missing), `screenshot_and_capture_tools` as `Missing` / `Missing` /
+`Environment blocked` (standard `wlr-screencopy`/`ext-image-copy-capture`
+protocol and stock screenshot workflow Missing; native Pikes capture Implemented
+only in native scope), and `physical_gpu_drm_seat_login` as `Missing` / `Missing`
+/ `Environment blocked` (production seat/login and full logind/PAM integration
+Missing, not merely hardware unverified). Disabled-by-default stock-selectable
+features remain required deferred capabilities, never excluded. Two source-
+evidenced exclusions in `requirements-v3.tsv` are reclassified to
+`required_app_interop` (`protocol.hyprland_toplevel_export_manager_v1` for the
+stock-selected preview share picker, `protocol.zwlr_virtual_pointer_manager_v1`
+for Omasnap scrolling capture; pinned package versions still unverified), while
+the full ~244-entry exclusion re-audit remains open. IPC request coverage is
+tracked in `lab/compat-requirements/ipc-request-coverage.tsv`: D221 reviewer
+baseline 36/65 answered (55.4%, 29 remaining) retained with its source and
+acceptance-is-not-parity caveat; independently verified Hyprland 0.57.2 socket1
+source inventory (commit `11cbc6c`, `src/ipc/s1/Commands.cpp`) enumerates 38
+builtin requests (10 answered, 4 partial, 24 not answered) with a consistency
+test. Lock-test configure synchronisation and determinism changes are recorded
+in `docs/decisions.md` D224, `docs/evidence.md` D224 and `docs/contracts.md`
+§120 (`doctor-1798661317`, focused 25/25 `shell-1798661560`, `test-1798661574`
+893/0/57, `working-day-court-1798661688`/`-1798661720` 34/12/6/0,
+`omarchy-court-1798661752`/`-1798661844`/`-1798661930` 9/0 each,
+`usability-court-1798662023` PASS, `lock-court-1798662036` 4/0,
+`lua-adapter-court-1798662041` 7/0, `budget-1798662060` PASS,
+`footprint-1798662078` `budget_verdict=yes`, all `oom_kill=0`).
