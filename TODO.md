@@ -1,4 +1,4 @@
-# Pikes × Omarchy remaining programme (post-D220)
+# Pikes × Omarchy remaining programme (post-D222)
 
 This is the concise, honest remaining-work tracker for the pinned Omarchy
 Quattro programme. It does **not** replace the source-derived consumer matrix:
@@ -870,6 +870,116 @@ actual events; latency independent of unrelated slow clients.**
   rendering/publication; (9) GPU buffer import/synchronisation/accelerated
   rendering; (10) complete functional, visual and ecosystem parity; plus
   Docker Compose distribution.
+
+## D222 — Hyprland-faithful IPC framing, burst admission, lock-test synchronisation, Atlas protocol classification and corrected execution order (mandatory)
+
+This section records every outstanding item from the reviewer audit of `cdadb78`
+(D221) plus the residual D219/D220 findings. The governing objective remains
+complete observable Omarchy parity: the reference implementation defines the
+contract, and sometimes complete compatibility means deleting speculative code
+rather than adding more.
+
+### A. Hyprland-faithful request framing and burst admission (Priority 1)
+- [ ] Delete the speculative request-framing machinery in
+  `src/bin/pikes-compat-hypr.rs`. Pinned Hyprland 0.57.2
+  `CUnixPeer::readRequest()` reads available bytes until the socket would block
+  and treats the accumulated bytes as the request; it has no known-command list,
+  no 40 ms settling timer and no command-specific completeness guessing. Remove
+  `request_complete`, `request_potentially_incomplete` and their known-request
+  tables/helpers (approximately 204 lines), preserve bounded nonblocking reads,
+  request byte limits, connection/resource limits and receive deadlines, and
+  make a request ready as soon as readable bytes have been drained to
+  `EAGAIN`/EOF (Hyprland semantics). Update fragmentation tests to assert the
+  reference behaviour: a write followed by a pause is processed after the
+  available bytes are read, not after a guessed command boundary; bounded reads
+  still split large/pipelined traffic safely.
+- [ ] Fix burst admission without abandoning boundedness. D221 admitted only
+  16 of 80 legitimate requests (an avoidable regression). Retain a bounded
+  admission policy using the kernel listen backlog rather than accepting a
+  fixed 16-and-reject ceiling; examine `UnixListener::listen`/backlog capacity,
+  accept fairness per iteration and explicit overload handling. Add tests for
+  burst sizes, backlog capacity, admission deadlines and recovery under
+  sustained contention. Do not assume the 50 ms/current silent-client eviction
+  threshold is correct: establish it experimentally in the bounded laboratory,
+  including under CPU contention, and document the measured policy.
+- [ ] Record and test the residual synchronous authority stall in the adapter.
+  Request handlers still call synchronous `fetch_snapshot(&opts.runtime_dir)`
+  and `ctl::ctl_request_bounded(..., CTL_TIMEOUT)` with `CTL_TIMEOUT` = 2 s, so a
+  delayed authority response can stall the whole adapter event loop and the
+  slow-reader tests do not exercise this. Keep an explicit regression test and
+  do not claim “fully nonblocking” until the authority request path is
+  integrated into the asynchronous state machine. Required end state: serve
+  appropriate read queries from a generation-stamped watch snapshot, submit
+  mutations as asynchronous authority transactions, associate responses with
+  the requesting client, continue servicing unrelated sockets while waiting and
+  preserve transaction ordering and security checks. Reuse the existing reactor
+  rather than adding another IPC subsystem.
+- [ ] Add a regression test for one client with multiple overlapping requests
+  **and its own event subscription**; verify unrelated event subscribers remain
+  responsive and the per-peer consistency hold is neither extended by
+  overlapping requests nor cleared while queued events remain unwritten.
+- [ ] Correct performance reporting precision: baseline had 8 samples and
+  contention 5 samples (p95 equals maximum at that sample count); the assertion
+  is worst observed latency below 150 ms, while the reported 861× figure compared
+  old median to new maximum — the median-to-median improvement is approximately
+  1,399×. Report sample counts, definitions and the correct comparison in all
+  evidence; a diagnostic baseline is not p99 certification.
+
+### B. Lock-test synchronisation and security contract (Priority 2)
+- [ ] Resolve the intermittent session-lock configure failure by synchronising
+  against the expected configure serial and protocol state instead of relying
+  permanently on a fixed 100 ms delay; pump already-pending messages before
+  counting configure events (the prior failure counted before processing
+  pending messages). Preserve the security contract that locking rejects
+  inappropriate client state changes while accepting valid protocol
+  acknowledgements; record 25 consecutive passing runs plus deterministic
+  regression coverage and preserve complete failure traces when reproducing.
+
+### C. Atlas protocol-level classifications and coverage tracking
+- [ ] Correct protocol-level Atlas/manifest classifications: native Pikes
+  capture is Implemented within its existing scope while standard
+  screen-capture protocol compatibility is Missing; idle notification
+  (`ext-idle-notify-v1`) is Implemented while standard idle-inhibit protocol
+  (`zwp_idle_inhibit_manager_v1`) is Missing; stock screenshot workflow is
+  Missing required functionality **and** Environment blocked (tools/assets
+  absent); full logind/PAM integration is Missing **and** Environment blocked.
+  Native Pikes functionality must never be credited as compatibility for an
+  unmodified upstream consumer. Re-audit all such rows, including the 244
+  “Not needed”/exclusion classifications: a feature disabled by default but
+  stock-selectable is required, not excluded.
+- [ ] Track Omarchy IPC request coverage explicitly (last measured 36 of 65
+  requests answered = 55.4%, 29 remaining) in the Atlas/TODO/evidence. Request
+  acceptance is not demonstrated behavioural parity; each contract must advance
+  through Discovered → reference behaviour established → Implemented →
+  independently tested → differentially verified → recovery/security/performance
+  verified where applicable. Return `ok`, register an event handler or accept a
+  setting is never sufficient.
+- [ ] Apply the increment-value rule: every substantial development increment
+  must improve at least one of observable compatibility, visual fidelity,
+  runtime efficiency, recovery/security correctness or architectural
+  simplicity. Record which criterion each increment advances; do not spend
+  further increments exclusively polishing the IPC adapter beyond the targeted
+  corrections above.
+
+### D. Corrected execution order and programme discipline
+- [ ] Execute in this order: (1) simplify IPC framing and fix burst admission;
+  (2) correct lock-test synchronisation and Atlas classifications; (3)
+  establish the pinned Hyprland differential oracle (explicit image-build
+  authorization still NOT granted; keep BLOCKED and never build without it);
+  (4) session-owned application launching and startup; (5) secure unmodified
+  Omarchy lock-screen compatibility without weakening authorization or broadly
+  trusting Quickshell; (6) remaining daily-use commands and mouse interaction;
+  (7) resolution-aware resource accounting; (8) damage-proportional pixel
+  movement and publication; (9) GPU buffer import/synchronisation and
+  accelerated composition; (10) complete visual, protocol and ecosystem parity;
+  (11) performance certification and the Omarchy powered by Pikes Docker
+  Compose distribution.
+- [ ] Finish the targeted corrections, then tighten the measured budgets to
+  reflect deleted code (never keep stale headroom silently, never minify or
+  obscure code to fit a line count). The existing TODO and Atlases govern the
+  remaining work; no new roadmap documents are needed. Do not claim full
+  nonblocking operation, differential parity or performance superiority until
+  the corresponding evidence exists.
 
 ## P0 — required before any drop-in claim (Phase 1 / C0)
 

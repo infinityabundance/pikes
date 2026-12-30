@@ -17335,3 +17335,80 @@ integration or model is implemented.
   code is compressed/minified/obfuscated to fit; accounting again claims a
   simultaneous peak from per-role maxima or labels the workload boundary as
   including Quickshell/Omarchy services.
+
+## D222 — Hyprland-faithful IPC framing, burst admission, lock synchronisation and protocol-level Atlas honesty
+
+- **Decision.** Adopt the reviewer audit of D221 (`cdadb78`) as the final targeted
+  compatibility-adapter correction before returning to the main programme.
+  Pinned Hyprland 0.57.2 `CUnixPeer::readRequest()` reads available bytes until
+  the socket would block and treats the accumulated bytes as the request; it
+  uses no known-command list, 40 ms settling timer or command-specific
+  completeness guess. Delete Pikes' speculative framing machinery accordingly
+  (~204 lines), preserve bounded nonblocking reads, request byte limits,
+  admission/resource limits and receive deadlines, and make a request ready
+  once readable bytes have been drained to `EAGAIN`/EOF. Remove the fixed
+  16-connection rejection regression by retaining bounded admission through
+  the kernel listen backlog and fair per-iteration accepts; establish the
+  stalled-client eviction policy experimentally, including under CPU
+  contention, rather than assuming 50 ms.
+- **Residual limitation (must stay visible).** Request handlers still call
+  synchronous `fetch_snapshot` and `ctl_request_bounded` (`CTL_TIMEOUT` 2 s).
+  The external socket path is nonblocking, but a delayed authority response can
+  still stall the adapter loop. Do not claim “fully nonblocking” until reads
+  are served from a generation-stamped watch snapshot, mutations become
+  asynchronous authority transactions, responses are associated per requesting
+  client, unrelated sockets keep being serviced and transactions retain
+  ordering/security. Add a regression for one client with overlapping requests
+  plus its own event subscription.
+- **Statistics precision.** D221's contention measurement used 8 baseline and
+  5 contention samples (p95 equals the maximum at that count); the assertion is
+  worst observed latency below 150 ms. The median-to-median improvement is
+  approximately 1,399×, not the 861× median-to-maximum comparison. Report
+  sample counts and definitions with every later claim; a diagnostic baseline
+  is not p99 certification.
+- **Lock synchronisation.** Synchronise the session-lock test against the
+  expected configure serial and protocol state rather than a permanent fixed
+  100 ms delay, pumping pending messages before counting configure events.
+  Preserve the security contract: locking rejects inappropriate client state
+  changes while preserving valid protocol acknowledgements. Require repeated
+  consecutive passes and deterministic regression coverage.
+- **Atlas honesty.** Classify native Pikes capture as Implemented in its scope
+  but standard screen-capture protocol compatibility Missing; `ext-idle-notify-v1`
+  Implemented while `zwp_idle_inhibit_manager_v1` Missing; stock screenshot
+  workflow and full logind/PAM integration both Missing required functionality
+  **and** Environment blocked. Native Pikes functionality is not compatibility
+  for an unmodified upstream consumer. Re-audit default-disabled but
+  stock-selectable exclusions; disabled is not unnecessary. Track Omarchy IPC
+  request coverage (36/65, 55.4%, 29 remaining) without equating acceptance
+  with parity.
+- **Execution order and discipline.** (1) framing/burst admission; (2)
+  lock-test synchronisation and Atlas classifications; (3) pinned Hyprland
+  differential oracle — explicit image-build authorization has NOT been granted,
+  so it remains BLOCKED and must not be built; (4) session-owned application
+  lifecycle/startup; (5) secure unmodified Omarchy lock-screen compatibility;
+  (6) remaining daily-use commands and mouse interaction; (7) resolution-aware
+  resource accounting; (8) damage-proportional rendering/publication; (9) GPU
+  buffer import/synchronisation and accelerated composition; (10) complete
+  visual/protocol/ecosystem parity; (11) performance certification and the
+  Omarchy powered by Pikes Docker Compose distribution. Every substantial
+  increment must advance observable compatibility, visual fidelity, runtime
+  efficiency, recovery/security correctness or architectural simplicity.
+- **Budgets.** Tighten measured ceilings to reflect deleted code rather than
+  preserving stale headroom; never minify/obfuscate or move code across
+  measured boundaries to satisfy a counter. Existing TODO and Atlases govern;
+  no new roadmap documents.
+- **Tests.** Update fragmentation tests to reference read-until-block
+  semantics; add burst/backlog/admission-deadline/sustained-contention tests,
+  overlapping-request-plus-event-subscription regression, lock serial
+  synchronisation proof and protocol-classification/manifest validation. Run
+  doctor, fmt, clippy, full test, working-day court (twice), omarchy court
+  (three times), usability/lock/lua-adapter courts, budget and footprint inside
+  the bounded lab.
+- **Reverse if:** speculative command-completeness guessing reappears; a burst
+  of legitimate requests is rejected because of a fixed tiny ceiling while the
+  kernel backlog has capacity; event delivery depends on an unrelated slow
+  client; the synchronous authority stall is hidden or reported as fully
+  nonblocking; the lock test relies on an arbitrary fixed sleep or weakens
+  unauthorized-client rejection; native-only functionality is classified as
+  upstream protocol compatibility; or an excluded stock-selectable feature is
+  treated as not required.
