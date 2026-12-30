@@ -17168,3 +17168,34 @@ integration or model is implemented.
   omits or logs raw client data; the perf court samples unrelated/host pids,
   omits the Lua interpreter or helpers, equates cgroup and process rollups, or
   claims Quickshell/Omarchy services without measuring them.
+
+## D220 — IPC fairness, manifest classification and accounting refinements adopted
+
+- **Change.** Recorded the latest review into TODO: four performance principles
+  (work proportional to damage, memory proportional to live resources, wakeups
+  proportional to actual events, latency independent of unrelated slow clients);
+  IPC reactor starvation findings (28 ms pre-D219, >6,000 ms D219, 277 ms interim;
+  global response-drain barrier, blocking writes, 2 s completeness timeout,
+  held-gate clearing bug) and the requirement for a fully nonblocking
+  deadline-aware bounded fair reactor with explicit admission deadlines,
+  separation of incomplete requests/outgoing responses, readable/writable
+  readiness, overload rejection, stalled-client disconnect policy and the seven
+  listed regression tests; manifest fixes (remove non-PASS assertion, promote
+  minima with evidence, seven-way classification including both implementation
+  gap and environment blocker, theme_live_apply reclassify, executions vs unique
+  contracts); accounting refinements (conservative role-maxima aggregate,
+  rename complete-desktop to compositor+application workload, per-resolution
+  memory measurements); unstripped binary size as diagnostic not gate; and
+  architecture qualifications (one logical compatibility layer not one process,
+  authority owns Wayland authorization, session owns application lifetime,
+  authority free of Hyprland syntax, reuse unmodified upstream components as
+  integration targets). Image authorization remains an explicit maintainer
+  decision.
+- **Scope.** Documentation only; source/tests/budgets unchanged (D219 evidence
+  remains current: 826 executions / 0 failed / 57 ignored; working-day
+  34/12/6/0 across 52 under manifest; omarchy-court five consecutive 9/9;
+  perf-baseline two PASS; budget PASS; footprint yes; deps 64/70/125;
+  field_count=76).
+- **Reverse if:** any residual defect is declared closed without fresh bounded
+  lab evidence, event latency depends on an unrelated slow IPC client, or the
+  manifest again requires incomplete functionality.

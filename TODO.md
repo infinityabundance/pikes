@@ -1,4 +1,4 @@
-# Pikes × Omarchy remaining programme (post-D218)
+# Pikes × Omarchy remaining programme (post-D220)
 
 This is the concise, honest remaining-work tracker for the pinned Omarchy
 Quattro programme. It does **not** replace the source-derived consumer matrix:
@@ -733,6 +733,104 @@ programme documents are needed; this TODO and the Atlases govern execution.
 - [ ] 9. Complete all visual effects, animations and theme behaviours.
 - [ ] 10. Execute the complete Compatibility and Performance Atlases.
 - [ ] 11. Deliver Omarchy powered by Pikes through Docker Compose.
+
+## D220 — IPC fairness, manifest classification, accounting refinements and remaining review defects (mandatory)
+
+Four non-negotiable performance principles govern all work: **work proportional
+to damage; memory proportional to live resources; wakeups proportional to
+actual events; latency independent of unrelated slow clients.**
+
+### A. IPC reactor fairness and starvation (Priority 1)
+- [ ] Reviewer-contended measurements: two overlapping slow readers delivered
+  events in 28 ms before D219, >6,000 ms under D219 and 277 ms under the
+  intermediate patch; 277 ms is still ~10x slower than baseline. Treat the D219
+  response-drain barrier as a bounded compatibility mitigation only; Hyprland's
+  actual two-socket behaviour determines the final contract.
+- [ ] Replace the global response-drain barrier with a fully nonblocking,
+  deadline-aware IPC reactor: bounded queues, fair per-iteration scheduling
+  between clients, explicit writable-readiness monitoring for event
+  subscribers, no blocking response writes (remove 500 ms write timeout stalls),
+  no 2 s deadline for requests the completeness detector misses, and never clear
+  a held/deferred gate while queued events remain unwritten. Invariant: no
+  client can make an unrelated healthy client unresponsive.
+- [ ] Replace socket closure as consumption evidence with a defensible bounded
+  protocol (do not claim closure proves Quickshell applied a response).
+- [ ] Silent/stalled connections: do not remove the connection ceiling; separate
+  incomplete requests from outgoing responses, enforce short bounded admission
+  deadlines, fair per-iteration processing budgets, explicit overload rejection,
+  preserve event-stream responsiveness under request saturation, and disconnect
+  persistently stalled clients per a documented policy. Keep all in the external
+  compatibility adapter.
+- [ ] Regression tests: deliberately stalled request client; continuous
+  overlapping requests; client that half-closes its request socket; large
+  responses to slow readers; fragmented commands/query strings; unrelated event
+  subscribers remain responsive; event queue saturation and recovery; bounded
+  delivery under writer backpressure. Record latency distributions.
+- [ ] Investigate the intermittent session-lock configure failure (new review
+  finding); preserve traces, determine real bug vs test race, add deterministic
+  regression tests.
+
+### B. Manifest classification and monotonic regression gates (Priority 2)
+- [ ] Remove the assertion in
+  `working_day_manifest_parsing_and_validation_are_monotonic` requiring a
+  non-PASS entry in the real manifest (synthetic fixture covers non-PASS states);
+  the long-term acceptance target is an entirely green manifest.
+- [ ] Promote previously certified scenario minima/evidence in the same commit
+  that establishes new functionality; never allow an already-passing scenario to
+  regress while its manifest minimum remains SKIP/BLOCKED.
+- [ ] Use distinct classifications in the manifest/Atlas: Verified parity,
+  Implemented, Partial, Missing, Environment blocked, Unverified, Not
+  applicable. A scenario may carry both an implementation gap and an environment
+  blocker; neither may conceal the other. Reclassify `theme_live_apply` (missing
+  implementation, not only environment). Unknown/non-verified mandatory
+  entries fail the gate.
+- [ ] Distinguish **test executions** from **unique test contracts** in published
+  evidence (shared helpers compile into multiple test binaries).
+
+### C. Accounting and budget reporting refinements
+- [ ] Report role sums as a conservative aggregate of per-role maxima, never as
+  a simultaneous deployment peak; rename current complete-desktop boundary to
+  **compositor + application workload** until full Quickshell/Omarchy services
+  are included.
+- [ ] Resolution-dependent memory measurements at 320x240, 1920x1080,
+  2560x1440 and 3840x2160 for authority, renderer, adapters and full desktop
+  separately, including buffer allocation, retained snapshots, renderer recovery
+  peaks and capture overhead; minimise memory overhead beyond genuine workload
+  needs rather than one headline number (XRGB8888 buffers: 0.29/7.91/14.06/
+  31.64 MiB); capture per-resolution totals and cgroup reconciliation.
+- [ ] Remove the unstripped binary-size ceiling from the main performance gate
+  (keep as a recorded diagnostic). Maintain strict budgets for authority SLOC and
+  dependencies, stripped deployment size, executable code size, RSS/PSS,
+  allocation frequency, idle wakeups, CPU consumption, pixel movement and
+  latency distributions. Never compress/clarify-sacrifice code to fit an
+  unstripped diagnostic ceiling; consolidate duplication and preserve clarity.
+
+### D. Architecture qualifications, upstream reuse and priorities
+- [ ] One logical compatibility layer does not require one OS process:
+  consolidate duplicated semantics while preserving failure isolation. Standard
+  Wayland protocol authorization remains the authority's responsibility; the
+  renderer cannot independently decide protected-content access. Application
+  lifetime belongs to the session; restarting the compatibility layer must not
+  kill applications or repeat startup programs. Authority understands general
+  compositor concepts, never Hyprland command strings/configuration syntax.
+- [ ] Prefer reusing unmodified upstream components as integration targets
+  (pinned original `hyprctl`, Quickshell, Omarchy config, portal/share picker,
+  clipboard utilities, themes; implement required compositor-side contracts for
+  `hyprsunset`; evaluate external `xwayland-satellite` end-to-end). Using real
+  `hyprctl` does not automatically implement server-side commands; prove each
+  consumer contract.
+- [ ] Image authorization remains an explicit maintainer decision; do not assume
+  authorization to build the pinned Hyprland reference oracle. Once explicitly
+  authorized, build under existing Docker safeguards to unblock differential
+  verification.
+- [ ] Remaining priority order: (1) IPC starvation bounded fair delivery;
+  (2) manifest classifications/regression gates; (3) intermittent session-lock
+  configure failure; (4) pinned Hyprland differential oracle; (5) application
+  lifecycle/startup ownership; (6) secure unmodified Omarchy lock-screen
+  integration; (7) resolution-aware resource accounting; (8) damage-proportional
+  rendering/publication; (9) GPU buffer import/synchronisation/accelerated
+  rendering; (10) complete functional, visual and ecosystem parity; plus
+  Docker Compose distribution.
 
 ## P0 — required before any drop-in claim (Phase 1 / C0)
 
