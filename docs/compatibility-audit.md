@@ -1528,11 +1528,18 @@ values must be `verified:<outcome>[:<mechanism>]` in the differential gate.
   `group_next`, `group_prev`, `group_move_out`, `group_active:<1..8>` and
   `move_into_group:<left|right|up|down>`; malformed/leading-zero/out-of-range/
   extra fields/options fail closed, and runtime `hyprctl`/Lua group dispatch
-  remains unsupported/not used. Pinned install is **230 records = 84 native +
-  95 aliases + 51 globals, 22 skipped**
+  remains unsupported/not used. At D198 pinned install was **230 records = 84
+  native + 95 aliases + 51 globals, 22 skipped**
   (`callback_expression:8,dispatch:3,focus_monitor:2,keys_unsupported:8,
   window_resize:1`; no `option_unsupported`), eliminating all 12 group
-  dispatch and 5 `window_move` skips. Pure `core/wm.rs` owns bounded per-
+  dispatch and 5 `window_move` skips. **D227 current truth:** **232 records
+  = 86 native + 95 aliases + 51 globals, 20 skipped**
+  (`callback_expression:8,dispatch:2,focus_monitor:2,keys_unsupported:8`;
+  no `option_unsupported`/`window_resize`): exact stock
+  `SUPER+mouse:272/273` `window.drag()`/`window.resize()` with
+  `{mouse=true}` install natively and interactive floating drag/resize is
+  implemented (tiled bounded refusal; see `docs/decisions.md` D227 and
+  `docs/contracts.md` §123). Pure `core/wm.rs` owns bounded per-
   workspace ordered groups (8 groups, 8 members, tiled-only) with one dwindle
   cell represented by the active member: only active member is composed/
   configured/input/focus-visible (inactive hidden with zero layout rect,
@@ -1989,7 +1996,8 @@ OPEN/not made. See `docs/contracts.md` §112, `docs/decisions.md` D212 and
 perf-baseline` establishes the first Pikes-only whole-deployment baseline court
 (`perf-baseline-1798635120`/`-1798635125` PASS, release, software-headless
 320x240) over the real pinned config + external Lua/Hyprland adapters + real
-GTK3/foot clients with correctness oracles first (config 230/84/95/51, 14
+GTK3/foot clients with correctness oracles first (config 230/84/95/51 as
+measured at D217; D227 current truth 232/86/95/51 skipped 20, 14
 startup stubs once, disjoint geometry, exact frame rect, GTK `entry=a`,
 broker/ctl/agent input, reload gen 1->4, `ppm_p6` captures) and verified
 same-session process-tree PSS/RSS/USS (totals 32,985/46,888/26,572 and

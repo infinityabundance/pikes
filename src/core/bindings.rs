@@ -30,10 +30,13 @@ pub const MOD_SUPER: u32 = 1 << 6;
 /// Modifier bits accepted in validated binding chords.
 pub const MOD_ALLOWED_MASK: u32 = MOD_SHIFT | MOD_CONTROL | MOD_ALT | MOD_SUPER;
 
-/// Reserved pseudo-keycodes for vertical pointer-wheel binding chords. They
-/// sit above the Linux input `KEY_MAX` (0x2ff) inside the validated 10-bit
-/// keycode range. Physical key events never match these codes; only vertical
-/// pointer axis events do.
+/// Reserved pseudo-keycodes for pointer binding chords (left/right buttons and
+/// vertical wheel). They sit above the Linux input `KEY_MAX` (0x2ff) inside the
+/// validated 10-bit keycode range. Physical key events never match these
+/// codes; pointer button events match only the button codes and vertical
+/// pointer axis events match only the wheel codes.
+pub const KEYCODE_MOUSE_LEFT: u32 = 0x3fb;
+pub const KEYCODE_MOUSE_RIGHT: u32 = 0x3fc;
 pub const KEYCODE_MOUSE_DOWN: u32 = 0x3fd;
 pub const KEYCODE_MOUSE_UP: u32 = 0x3fe;
 
@@ -48,13 +51,23 @@ pub const MAX_GLOBAL_TARGET_PART_BYTES: usize = 128;
 pub const BINDING_OPTION_LOCKED: u8 = 1;
 pub const BINDING_OPTION_REPEATING: u8 = 2;
 pub const BINDING_OPTION_NON_CONSUMING: u8 = 4;
-pub const BINDING_OPTIONS_MASK: u8 =
-    BINDING_OPTION_LOCKED | BINDING_OPTION_REPEATING | BINDING_OPTION_NON_CONSUMING;
+/// Exact stock `{ mouse = true }` option on pointer-button native actions.
+pub const BINDING_OPTION_MOUSE: u8 = 8;
+pub const BINDING_OPTIONS_MASK: u8 = BINDING_OPTION_LOCKED
+    | BINDING_OPTION_REPEATING
+    | BINDING_OPTION_NON_CONSUMING
+    | BINDING_OPTION_MOUSE;
 
 /// Closed native action plus adapter alias and global-shortcut actions.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum BindingAction {
     Native(WmCommand),
+    /// Native interactive pointer drag of a floating window (Hyprland
+    /// `hl.dsp.window.drag()` with `{ mouse = true }`).
+    WindowDrag,
+    /// Native interactive pointer resize of a floating window (Hyprland
+    /// `hl.dsp.window.resize()` with `{ mouse = true }`).
+    WindowResize,
     DispatchAlias(String),
     GlobalShortcut(String),
 }
@@ -120,6 +133,16 @@ pub fn is_axis_keycode(keycode: u32) -> bool {
     matches!(keycode, KEYCODE_MOUSE_DOWN | KEYCODE_MOUSE_UP)
 }
 
+/// Whether a keycode is one of the reserved pointer-button pseudo-keycodes.
+pub fn is_pointer_button_keycode(keycode: u32) -> bool {
+    matches!(keycode, KEYCODE_MOUSE_LEFT | KEYCODE_MOUSE_RIGHT)
+}
+
+/// Whether a keycode is any reserved pointer pseudo-keycode.
+pub fn is_pointer_pseudo_keycode(keycode: u32) -> bool {
+    is_pointer_button_keycode(keycode) || is_axis_keycode(keycode)
+}
+
 /// Dedicated non-typing keys (XF86 media/brightness/touchpad/calculator/
 /// display/eject/power, Print, Pause, Menu and the reserved pointer-wheel
 /// pseudo-keycodes) may be bound without a modifier. Typing keys still require
@@ -127,7 +150,9 @@ pub fn is_axis_keycode(keycode: u32) -> bool {
 pub fn supported_bare_keycode(keycode: u32) -> bool {
     matches!(
         keycode,
-        KEYCODE_MOUSE_DOWN
+        KEYCODE_MOUSE_LEFT
+            | KEYCODE_MOUSE_RIGHT
+            | KEYCODE_MOUSE_DOWN
             | KEYCODE_MOUSE_UP
             | 99
             | 113
@@ -229,6 +254,12 @@ pub fn validate_global_target(target: &str) -> Result<(), BindError> {
 /// `move_special:<name>` (no-follow), `move_special_follow:<name>` (follow)
 /// and `resize:<x>:<y>` (bounded relative pixels, not both zero).
 pub fn parse_action_token(token: &str) -> Result<BindingAction, BindError> {
+    if token == "window_drag" {
+        return Ok(BindingAction::WindowDrag);
+    }
+    if token == "window_resize" {
+        return Ok(BindingAction::WindowResize);
+    }
     let command = match token {
         "focus_prev" => WmCommand::FocusPrev,
         "focus_next" => WmCommand::FocusNext,
@@ -464,7 +495,14 @@ impl BindingTable {
         records.sort_unstable_by_key(|r| packed_key(r.keycode, r.modifiers));
         let native = records
             .iter()
-            .filter(|r| matches!(r.action, BindingAction::Native(_)))
+            .filter(|r| {
+                matches!(
+                    r.action,
+                    BindingAction::Native(_)
+                        | BindingAction::WindowDrag
+                        | BindingAction::WindowResize
+                )
+            })
             .count();
         let aliases = records
             .iter()
@@ -497,15 +535,28 @@ impl BindingTable {
         let mut keys = Vec::with_capacity(records.len());
         for record in records {
             validate_chord(record.keycode, record.modifiers)?;
-            if (is_axis_keycode(record.keycode) && record.options != 0)
-                || record.options & !BINDING_OPTIONS_MASK != 0
-                || (record.options != 0 && matches!(record.action, BindingAction::Native(_)))
-            {
+            let options_ok = match &record.action {
+                BindingAction::WindowDrag | BindingAction::WindowResize => {
+                    is_pointer_button_keycode(record.keycode)
+                        && record.options == BINDING_OPTION_MOUSE
+                }
+                BindingAction::Native(_) => {
+                    record.options == 0 && !is_pointer_button_keycode(record.keycode)
+                }
+                BindingAction::DispatchAlias(_) | BindingAction::GlobalShortcut(_) => {
+                    record.options & !BINDING_OPTIONS_MASK == 0
+                        && record.options & BINDING_OPTION_MOUSE == 0
+                        && !(is_axis_keycode(record.keycode) && record.options != 0)
+                        && !is_pointer_button_keycode(record.keycode)
+                }
+            };
+            if !options_ok {
                 return Err(BindError::InvalidOptions);
             }
             keys.push(packed_key(record.keycode, record.modifiers));
             match &record.action {
                 BindingAction::Native(command) => validate_native_command(command)?,
+                BindingAction::WindowDrag | BindingAction::WindowResize => {}
                 BindingAction::DispatchAlias(alias) => validate_alias(alias)?,
                 BindingAction::GlobalShortcut(target) => validate_global_target(target)?,
             }
@@ -532,7 +583,15 @@ impl BindingTable {
     /// supported mask (e.g. CapsLock/NumLock) are ignored. Reserved
     /// pointer-wheel pseudo-keycodes are excluded from physical key matching.
     pub fn match_record(&self, keycode: u32, depressed: u32) -> Option<&BindingRecord> {
-        if is_axis_keycode(keycode) {
+        if is_pointer_pseudo_keycode(keycode) {
+            return None;
+        }
+        self.lookup_record(keycode, depressed)
+    }
+
+    /// Match an exact configured pointer-button chord (`mouse:272`/`mouse:273`).
+    pub fn match_pointer_record(&self, keycode: u32, depressed: u32) -> Option<&BindingRecord> {
+        if !is_pointer_button_keycode(keycode) {
             return None;
         }
         self.lookup_record(keycode, depressed)
@@ -1225,6 +1284,107 @@ mod tests {
             assert_eq!(table.install(vec![bad]), Err(BindError::InvalidOptions));
         }
         assert_eq!(table.records().len(), 2);
+    }
+
+    #[test]
+    fn pointer_button_chords_match_only_pointer_and_interactive_actions_require_mouse_option() {
+        assert_eq!(KEYCODE_MOUSE_LEFT, 0x3fb);
+        assert_eq!(KEYCODE_MOUSE_RIGHT, 0x3fc);
+        assert_eq!(
+            parse_action_token("window_drag"),
+            Ok(BindingAction::WindowDrag)
+        );
+        assert_eq!(
+            parse_action_token("window_resize"),
+            Ok(BindingAction::WindowResize)
+        );
+        let mut table = BindingTable::new();
+        let summary = table
+            .install(vec![
+                BindingRecord {
+                    keycode: KEYCODE_MOUSE_LEFT,
+                    modifiers: MOD_SUPER,
+                    action: BindingAction::WindowDrag,
+                    options: BINDING_OPTION_MOUSE,
+                },
+                BindingRecord {
+                    keycode: KEYCODE_MOUSE_RIGHT,
+                    modifiers: MOD_SUPER,
+                    action: BindingAction::WindowResize,
+                    options: BINDING_OPTION_MOUSE,
+                },
+            ])
+            .expect("interactive pointer install");
+        assert_eq!(summary.records, 2);
+        assert_eq!(summary.native, 2);
+        assert_eq!(
+            table
+                .match_pointer_record(KEYCODE_MOUSE_LEFT, MOD_SUPER)
+                .map(|record| record.action.clone()),
+            Some(BindingAction::WindowDrag)
+        );
+        assert_eq!(
+            table
+                .match_pointer_record(KEYCODE_MOUSE_RIGHT, MOD_SUPER | (1 << 7))
+                .map(|record| record.action.clone()),
+            Some(BindingAction::WindowResize)
+        );
+        assert_eq!(table.match_record(KEYCODE_MOUSE_LEFT, MOD_SUPER), None);
+        assert_eq!(table.match_action(KEYCODE_MOUSE_RIGHT, MOD_SUPER), None);
+        assert_eq!(table.match_axis_record(KEYCODE_MOUSE_LEFT, MOD_SUPER), None);
+        assert_eq!(table.match_pointer_record(30, MOD_SUPER), None);
+        assert_eq!(
+            table.match_pointer_record(KEYCODE_MOUSE_DOWN, MOD_SUPER),
+            None
+        );
+        assert_eq!(table.match_pointer_record(KEYCODE_MOUSE_LEFT, 0), None);
+        for bad in [
+            BindingRecord {
+                keycode: KEYCODE_MOUSE_LEFT,
+                modifiers: MOD_SUPER,
+                action: BindingAction::WindowDrag,
+                options: 0,
+            },
+            BindingRecord {
+                keycode: KEYCODE_MOUSE_RIGHT,
+                modifiers: MOD_SUPER,
+                action: BindingAction::WindowResize,
+                options: BINDING_OPTION_MOUSE | BINDING_OPTION_LOCKED,
+            },
+            BindingRecord {
+                keycode: KEYCODE_MOUSE_LEFT,
+                modifiers: MOD_SUPER,
+                action: BindingAction::Native(WmCommand::FocusNext),
+                options: BINDING_OPTION_MOUSE,
+            },
+            BindingRecord {
+                keycode: KEYCODE_MOUSE_LEFT,
+                modifiers: MOD_SUPER,
+                action: BindingAction::Native(WmCommand::FocusNext),
+                options: 0,
+            },
+            BindingRecord {
+                keycode: 30,
+                modifiers: MOD_SUPER,
+                action: BindingAction::WindowDrag,
+                options: BINDING_OPTION_MOUSE,
+            },
+            BindingRecord {
+                keycode: KEYCODE_MOUSE_DOWN,
+                modifiers: MOD_SUPER,
+                action: BindingAction::WindowDrag,
+                options: BINDING_OPTION_MOUSE,
+            },
+            BindingRecord {
+                keycode: KEYCODE_MOUSE_LEFT,
+                modifiers: MOD_SUPER,
+                action: BindingAction::DispatchAlias("c0".to_string()),
+                options: BINDING_OPTION_MOUSE,
+            },
+        ] {
+            assert_eq!(table.install(vec![bad]), Err(BindError::InvalidOptions));
+        }
+        assert_eq!(table.record_count(), 2);
     }
 
     fn native_with_options(

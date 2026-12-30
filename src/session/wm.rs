@@ -3,10 +3,28 @@
 //! dispatch path (physical bindings, control plane, Omarchy adapter).
 
 use super::*;
-use crate::core::input::LayerPopupInputSurface;
-use crate::core::wm::{CommandOutcome, WindowPolicy};
+use crate::core::bindings::{
+    BindingAction, BINDING_OPTION_MOUSE, KEYCODE_MOUSE_LEFT, KEYCODE_MOUSE_RIGHT,
+};
+use crate::core::input::{
+    InputResult, LayerPopupInputSurface, PointerInteraction, POINTER_EDGE_BOTTOM,
+    POINTER_EDGE_LEFT, POINTER_EDGE_RIGHT, POINTER_EDGE_TOP,
+};
+use crate::core::wm::{CommandOutcome, WindowPolicy, MAX_FLOAT_COORD, MAX_FLOAT_DIMENSION};
 
 const MAX_PENDING_EVALS: usize = 4;
+
+fn expand_tile_rect(rect: TileRect, by: i32) -> TileRect {
+    if rect.is_empty() || by <= 0 {
+        return rect;
+    }
+    let by = i64::from(by);
+    let x0 = (i64::from(rect.x) - by).clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
+    let y0 = (i64::from(rect.y) - by).clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
+    let width = (i64::from(rect.width) + by * 2).clamp(0, i64::from(u32::MAX)) as u32;
+    let height = (i64::from(rect.height) + by * 2).clamp(0, i64::from(u32::MAX)) as u32;
+    TileRect::new(x0, y0, width, height)
+}
 
 impl SessionState {
     pub(super) fn output_width(&self) -> u32 {
@@ -523,6 +541,7 @@ impl SessionState {
         if !self.config.wm_enabled {
             return;
         }
+        self.input.cancel_pointer_interaction_for(key);
         if self.core.lock_active() && self.lock_phase != SessionLockPhase::Unlocked {
             let output = self.wm_output_rect();
             let area = self.usable_area_for(&self.layer_stack);
@@ -649,6 +668,340 @@ impl SessionState {
             },
         }
         self.enforce_popup_grab_focus();
+    }
+
+    fn pointer_binding_action(&self, button: u32) -> Option<BindingAction> {
+        if !self.config.wm_enabled
+            || self.core.lock_active()
+            || self.input.lock_active()
+            || self.lock_phase != SessionLockPhase::Unlocked
+            || !self.adapter.bindings_active()
+            || self.input.focus_grab_active()
+            || self.hierarchy.topmost_grabbing_popup().is_some()
+        {
+            return None;
+        }
+        let keycode = match button {
+            272 => KEYCODE_MOUSE_LEFT,
+            273 => KEYCODE_MOUSE_RIGHT,
+            _ => return None,
+        };
+        let depressed = self
+            .keymap
+            .canonical_modifiers(self.input.modifiers().depressed);
+        let (action, options) = self.adapter.match_pointer_binding(keycode, depressed)?;
+        if options & BINDING_OPTION_MOUSE == 0 {
+            return None;
+        }
+        matches!(
+            action,
+            BindingAction::WindowDrag | BindingAction::WindowResize
+        )
+        .then_some(action)
+    }
+
+    fn pointer_hit_window(
+        &self,
+        px: i32,
+        py: i32,
+        border_path: bool,
+    ) -> Option<(SurfaceKey, TileRect, bool)> {
+        if let Some(target) = self.input.pointer_focus() {
+            let root = self.hierarchy.root_of(target).unwrap_or(target);
+            if !self.wm.contains(root) || !self.wm.is_visible(root) {
+                return None;
+            }
+            if border_path
+                && self.hierarchy.is_child(target)
+                && !self.hierarchy.is_subsurface(target)
+            {
+                return None;
+            }
+        }
+        let config = self.wm.config();
+        let grab = if config.resize_on_border {
+            config
+                .border_size
+                .saturating_add(config.extend_border_grab_area)
+        } else {
+            0
+        };
+        let output = self.wm_output_rect();
+        let area = self.usable_area_for(&self.layer_stack);
+        for key in self.wm.displayed_windows().into_iter().rev() {
+            if !self.wm.contains(key) || !self.wm.is_visible(key) {
+                continue;
+            }
+            let floating = self.wm.is_floating(key) && !self.wm.is_fullscreen(key);
+            let outer = if floating {
+                match self.wm.floating_outer_rect_for(key, output, area) {
+                    Some(rect) => rect,
+                    None => continue,
+                }
+            } else {
+                match self.wm.rect_for(key, output, area) {
+                    Some(rect) => rect,
+                    None => continue,
+                }
+            };
+            let hit = if floating && grab > 0 {
+                expand_tile_rect(outer, grab as i32)
+            } else {
+                outer
+            };
+            if hit.contains(px, py) {
+                return Some((key, outer, floating));
+            }
+        }
+        None
+    }
+
+    fn focus_pointer_interaction_window(&mut self, key: SurfaceKey) {
+        if self.wm.focused() != Some(key) {
+            self.wm_handle_command(WmCommand::FocusWindow(key));
+        }
+        if self.wm.is_floating(key) && !self.wm.is_fullscreen(key) {
+            self.wm_handle_command(WmCommand::AlterZorder {
+                window: Some(key),
+                top: true,
+            });
+        }
+    }
+
+    fn pointer_resize_edges(outer: TileRect, px: i32, py: i32) -> u8 {
+        let left = 2 * (i64::from(px) - i64::from(outer.x)) < i64::from(outer.width);
+        let top = 2 * (i64::from(py) - i64::from(outer.y)) < i64::from(outer.height);
+        let mut edges = 0u8;
+        edges |= if left {
+            POINTER_EDGE_LEFT
+        } else {
+            POINTER_EDGE_RIGHT
+        };
+        edges |= if top {
+            POINTER_EDGE_TOP
+        } else {
+            POINTER_EDGE_BOTTOM
+        };
+        edges
+    }
+
+    fn start_pointer_interaction(
+        &mut self,
+        key: SurfaceKey,
+        outer: TileRect,
+        resize: bool,
+        button: u32,
+        px: i32,
+        py: i32,
+    ) -> bool {
+        match self.input.press_button(button) {
+            Ok(InputResult::Applied | InputResult::NoFocus) => {}
+            _ => return false,
+        }
+        self.input.set_pointer_interaction(PointerInteraction {
+            surface: key,
+            resize,
+            edges: if resize {
+                Self::pointer_resize_edges(outer, px, py)
+            } else {
+                0
+            },
+            button,
+            start_pointer_x: px,
+            start_pointer_y: py,
+            start_x: outer.x,
+            start_y: outer.y,
+            start_width: outer.width,
+            start_height: outer.height,
+            threshold_reached: self.wm.config().drag_threshold == 0,
+        });
+        self.input.mark_consumed_pointer_button(button);
+        self.bump_state_generation();
+        true
+    }
+
+    /// Physical pointer-button press interception for configured pointer-button
+    /// bindings (`window.drag`/`window.resize { mouse = true }`) and pinned
+    /// `general:resize_on_border` border grabs. Returns true when the press
+    /// (and its paired release) is consumed instead of delivered to a client.
+    pub(super) fn pointer_wm_button_press(&mut self, button: u32) -> bool {
+        if !self.config.wm_enabled
+            || self.core.lock_active()
+            || self.input.lock_active()
+            || self.lock_phase != SessionLockPhase::Unlocked
+            || self.input.focus_grab_active()
+            || self.hierarchy.topmost_grabbing_popup().is_some()
+        {
+            return false;
+        }
+        let (px, py) = self.input.pointer_position();
+        if let Some(action) = self.pointer_binding_action(button) {
+            let Some((key, _, floating)) = self.pointer_hit_window(px, py, false) else {
+                return false;
+            };
+            self.focus_pointer_interaction_window(key);
+            let resize = matches!(action, BindingAction::WindowResize);
+            if floating {
+                let output = self.wm_output_rect();
+                let area = self.usable_area_for(&self.layer_stack);
+                let Some(outer) = self.wm.floating_outer_rect_for(key, output, area) else {
+                    return false;
+                };
+                return self.start_pointer_interaction(key, outer, resize, button, px, py);
+            }
+            // Pinned Hyprland moves a tiled window by temporarily floating it
+            // and resizes tiled targets via the layout tree. Pikes bounds this
+            // to floating windows: focus is applied, geometry is unchanged and
+            // the chord pair is consumed explicitly rather than approximated.
+            match self.input.press_button(button) {
+                Ok(InputResult::Applied | InputResult::NoFocus) => {
+                    self.input.mark_consumed_pointer_button(button);
+                    self.bump_state_generation();
+                    true
+                }
+                _ => false,
+            }
+        } else {
+            let config = self.wm.config();
+            if !config.resize_on_border || self.input.keyboard_focus_is_layer() {
+                return false;
+            }
+            let grab = config
+                .border_size
+                .saturating_add(config.extend_border_grab_area);
+            if grab == 0 {
+                return false;
+            }
+            let Some((key, outer, floating)) = self.pointer_hit_window(px, py, true) else {
+                return false;
+            };
+            if !floating || outer.contains(px, py) {
+                return false;
+            }
+            self.focus_pointer_interaction_window(key);
+            let output = self.wm_output_rect();
+            let area = self.usable_area_for(&self.layer_stack);
+            let Some(outer) = self.wm.floating_outer_rect_for(key, output, area) else {
+                return false;
+            };
+            self.start_pointer_interaction(key, outer, true, button, px, py)
+        }
+    }
+
+    pub(super) fn pointer_interaction_end_button(&mut self, button: u32) -> bool {
+        if self
+            .input
+            .pointer_interaction()
+            .is_some_and(|interaction| interaction.button == button)
+        {
+            self.input.end_pointer_interaction();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Apply bounded physical pointer motion to the active interactive move or
+    /// resize with transactional WM geometry updates.
+    pub(super) fn pointer_interaction_motion(&mut self, px: i32, py: i32) {
+        let Some(mut state) = self.input.pointer_interaction() else {
+            return;
+        };
+        if !self.config.wm_enabled
+            || self.core.lock_active()
+            || self.input.lock_active()
+            || self.lock_phase != SessionLockPhase::Unlocked
+            || !self.wm.contains(state.surface)
+            || !self.wm.is_floating(state.surface)
+            || self.wm.is_fullscreen(state.surface)
+            || !self.wm.is_visible(state.surface)
+        {
+            self.input.end_pointer_interaction();
+            return;
+        }
+        if !state.threshold_reached {
+            let dx = i64::from(px) - i64::from(state.start_pointer_x);
+            let dy = i64::from(py) - i64::from(state.start_pointer_y);
+            let threshold = i64::from(self.wm.config().drag_threshold);
+            if dx.saturating_mul(dx).saturating_add(dy.saturating_mul(dy))
+                <= threshold.saturating_mul(threshold)
+            {
+                return;
+            }
+            state.threshold_reached = true;
+            state.start_pointer_x = px;
+            state.start_pointer_y = py;
+            if let Some(current) = self.input.pointer_interaction_mut() {
+                *current = state;
+            }
+        }
+        let area = self.usable_area_for(&self.layer_stack);
+        if area.width == 0 || area.height == 0 {
+            return;
+        }
+        let dx = i64::from(px) - i64::from(state.start_pointer_x);
+        let dy = i64::from(py) - i64::from(state.start_pointer_y);
+        if state.resize {
+            let area_l = i64::from(area.x);
+            let area_t = i64::from(area.y);
+            let area_r = area_l + i64::from(area.width.min(MAX_FLOAT_DIMENSION));
+            let area_b = area_t + i64::from(area.height.min(MAX_FLOAT_DIMENSION));
+            let mut left = i64::from(state.start_x);
+            let mut right = left.saturating_add(i64::from(state.start_width));
+            let mut top = i64::from(state.start_y);
+            let mut bottom = top.saturating_add(i64::from(state.start_height));
+            if state.edges & POINTER_EDGE_RIGHT != 0 {
+                let min_right = left.saturating_add(1).min(area_r);
+                right = right.saturating_add(dx).clamp(min_right, area_r);
+            } else if state.edges & POINTER_EDGE_LEFT != 0 {
+                let max_left = right.saturating_sub(1).max(area_l);
+                left = left.saturating_add(dx).clamp(area_l, max_left);
+            }
+            if state.edges & POINTER_EDGE_BOTTOM != 0 {
+                let min_bottom = top.saturating_add(1).min(area_b);
+                bottom = bottom.saturating_add(dy).clamp(min_bottom, area_b);
+            } else if state.edges & POINTER_EDGE_TOP != 0 {
+                let max_top = bottom.saturating_sub(1).max(area_t);
+                top = top.saturating_add(dy).clamp(area_t, max_top);
+            }
+            let width =
+                (right - left).clamp(1, i64::from(area.width.min(MAX_FLOAT_DIMENSION))) as u32;
+            let height =
+                (bottom - top).clamp(1, i64::from(area.height.min(MAX_FLOAT_DIMENSION))) as u32;
+            if left.abs() > i64::from(MAX_FLOAT_COORD) || top.abs() > i64::from(MAX_FLOAT_COORD) {
+                return;
+            }
+            self.wm_handle_command(WmCommand::SetFloatGeometry {
+                window: Some(state.surface),
+                x: left as i32,
+                y: top as i32,
+                width,
+                height,
+            });
+        } else {
+            let mut x = i64::from(state.start_x).saturating_add(dx);
+            let mut y = i64::from(state.start_y).saturating_add(dy);
+            let max_x = i64::from(area.x) + i64::from(area.width) - i64::from(state.start_width);
+            let max_y = i64::from(area.y) + i64::from(area.height) - i64::from(state.start_height);
+            x = if max_x >= i64::from(area.x) {
+                x.clamp(i64::from(area.x), max_x)
+            } else {
+                i64::from(area.x)
+            };
+            y = if max_y >= i64::from(area.y) {
+                y.clamp(i64::from(area.y), max_y)
+            } else {
+                i64::from(area.y)
+            };
+            if x.abs() > i64::from(MAX_FLOAT_COORD) || y.abs() > i64::from(MAX_FLOAT_COORD) {
+                return;
+            }
+            self.wm_handle_command(WmCommand::SetFloatPosition {
+                window: Some(state.surface),
+                x: x as i32,
+                y: y as i32,
+            });
+        }
     }
 
     fn request_window_policy_eval(&mut self, key: SurfaceKey) {

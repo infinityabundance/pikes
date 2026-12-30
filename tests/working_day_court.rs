@@ -64,6 +64,7 @@ const QT_APP_SRC: &str = include_str!("fixtures/qt_app.cpp");
 const TERMINAL_KEYS_SRC: &str = include_str!("fixtures/terminal_keys.c");
 
 const BTN_LEFT: u32 = 272;
+const BTN_RIGHT: u32 = 273;
 const MOD_SHIFT: u32 = 1;
 const MOD_CTRL: u32 = 4;
 const MOD_ALT: u32 = 8;
@@ -465,6 +466,13 @@ impl InputBroker {
         self.pointer_move(x, y);
         self.send(&format!("pointer-button {BTN_LEFT} pressed"));
         self.send(&format!("pointer-button {BTN_LEFT} released"));
+    }
+
+    fn pointer_button(&mut self, button: u32, pressed: bool) {
+        self.send(&format!(
+            "pointer-button {button} {}",
+            if pressed { "pressed" } else { "released" }
+        ));
     }
 
     fn keymap(&mut self, text: &[u8]) {
@@ -3611,12 +3619,12 @@ fn run_main_working_day(lines: &mut Vec<String>) {
     wait_lua_configured(
         &sess,
         &mut lua,
-        (1, 230, 84, 95, 51),
+        (1, 232, 86, 95, 51),
         "pinned Omarchy Lua config for working day",
     );
     wait_log_contains(
         &lua_log,
-        "event install_ok reload=0 gen=1 records=230 native=84 aliases=95 skipped=22 duplicate_shadows=0 globals=51",
+        "event install_ok reload=0 gen=1 records=232 native=86 aliases=95 skipped=20 duplicate_shadows=0 globals=51",
         "pinned Omarchy install summary",
     );
     wait_startup_stubs(&lua_fx);
@@ -4362,7 +4370,7 @@ fn run_main_working_day(lines: &mut Vec<String>) {
     );
     assert_eq!(clipboard_status["keys_down"], "0");
     assert_eq!(clipboard_status["modifiers_active"], "0");
-    assert_eq!(clipboard_status["bindings_records"], "230");
+    assert_eq!(clipboard_status["bindings_records"], "232");
     assert_eq!(clipboard_status["bindings_aliases"], "95");
     let lua_clip_log = fs::read_to_string(&lua_log).unwrap_or_default();
     for needle in [
@@ -4550,6 +4558,44 @@ fn run_main_working_day(lines: &mut Vec<String>) {
     );
     assert_eq!(dragged["pointer_buttons"], "1");
     broker.send(&format!("pointer-button {BTN_LEFT} released"));
+    // Pinned Hyprland temporarily floats a tiled window during SUPER+drag and
+    // resizes tiled targets through the layout tree. Pikes explicitly bounds
+    // interactive pointer drag/resize to floating windows: the chord pair is
+    // consumed, focus may move to the clicked window and geometry is unchanged.
+    let tiled_before: Vec<(String, i32, i32, u32, u32)> = parse_wm_layout(&sess.status())
+        .expect("tiled layout before bounded refusal")
+        .into_iter()
+        .filter(|e| e.visible)
+        .map(|e| (e.key(), e.x, e.y, e.tile_w, e.tile_h))
+        .collect();
+    broker.pointer_move(40, 120);
+    broker.key(KEY_LEFTMETA, true);
+    broker.modifiers(MOD_SUPER, 0, 0, 0);
+    broker.pointer_button(BTN_LEFT, true);
+    broker.pointer_move(70, 130);
+    broker.pointer_button(BTN_LEFT, false);
+    broker.key(KEY_LEFTMETA, false);
+    broker.modifiers(0, 0, 0, 0);
+    broker.pointer_move(220, 120);
+    broker.key(KEY_LEFTMETA, true);
+    broker.modifiers(MOD_SUPER, 0, 0, 0);
+    broker.pointer_button(BTN_RIGHT, true);
+    broker.pointer_move(240, 140);
+    broker.pointer_button(BTN_RIGHT, false);
+    broker.key(KEY_LEFTMETA, false);
+    broker.modifiers(0, 0, 0, 0);
+    wait_quiet(&sess, "tiled pointer refusal quiet");
+    let tiled_after: Vec<(String, i32, i32, u32, u32)> = parse_wm_layout(&sess.status())
+        .expect("tiled layout after bounded refusal")
+        .into_iter()
+        .filter(|e| e.visible)
+        .map(|e| (e.key(), e.x, e.y, e.tile_w, e.tile_h))
+        .collect();
+    assert_eq!(
+        tiled_after, tiled_before,
+        "tiled drag/resize bounded refusal changed geometry"
+    );
+    assert_eq!(sess.status()["pointer_buttons"], "0");
     // Floating window focus: float the right foot, then click/hover both the
     // visible tiled strip and the floating window above it.
     let second_id = u64_field(
@@ -4584,6 +4630,256 @@ fn run_main_working_day(lines: &mut Vec<String>) {
     broker.tap(KEY_D);
     wait_terminal_suffix(&mut foot_b, b_len, b"d", "floating click typed byte d");
     assert_focus_invariants(&sess, "floating click focus");
+
+    // --- D227: pinned SUPER+mouse:272/273 interactive drag/resize, border
+    // grab area (resize_on_border=true, extend=8, border=2), inside-window right
+    // press, modifier mismatch, lock cancellation and worker SIGKILL mid-drag.
+    let inner_for = |sess: &SessionProc, key: &str| -> (i32, i32, u32, u32) {
+        let status = sess.status();
+        let entry = parse_wm_layout(&status)
+            .expect("parse layout")
+            .into_iter()
+            .find(|e| e.key() == key && e.visible)
+            .unwrap_or_else(|| panic!("visible {key} missing from layout"));
+        (entry.x, entry.y, entry.tile_w, entry.tile_h)
+    };
+    let wait_inner = |sess: &SessionProc, key: &str, expected: (i32, i32, u32, u32), what: &str| {
+        let key = key.to_string();
+        sess.wait_status(
+            move |s| {
+                parse_wm_layout(s).is_ok_and(|l| {
+                    l.iter()
+                        .any(|e| e.key() == key && (e.x, e.y, e.tile_w, e.tile_h) == expected)
+                })
+            },
+            T,
+            what,
+        );
+    };
+    let border = status_u64(&sess.status(), "wm_border_size") as i32;
+    assert_eq!(border, 2, "pinned border size");
+    let (fx, fy, fw, fh) = inner_for(&sess, &second_key);
+    let pre_drag_pixels = sess.read_output().expect("pre-drag output").1;
+    let drag_start = (fx + fw as i32 / 2, fy + fh as i32 / 2);
+    broker.pointer_move(drag_start.0, drag_start.1);
+    broker.key(KEY_LEFTMETA, true);
+    broker.modifiers(MOD_SUPER, 0, 0, 0);
+    broker.pointer_button(BTN_LEFT, true);
+    broker.pointer_move(drag_start.0 + 16, drag_start.1 - 16);
+    wait_inner(
+        &sess,
+        &second_key,
+        (fx + 16, fy - 16, fw, fh),
+        "SUPER+left drag moves floating foot",
+    );
+    assert_eq!(sess.status()["pointer_buttons"], "1");
+    wait_until(
+        || {
+            sess.read_output()
+                .is_some_and(|(_, pixels)| pixels != pre_drag_pixels)
+        },
+        T,
+        "dragged floating foot changes output pixels",
+    )
+    .expect("dragged floating foot pixel oracle");
+    broker.pointer_button(BTN_LEFT, false);
+    broker.key(KEY_LEFTMETA, false);
+    broker.modifiers(0, 0, 0, 0);
+    wait_inner(
+        &sess,
+        &second_key,
+        (fx + 16, fy - 16, fw, fh),
+        "drag release commits exact floating rect",
+    );
+    sess.wait_status(
+        |s| s.get("pointer_buttons").is_some_and(|v| v == "0"),
+        T,
+        "drag release clears held pointer button",
+    );
+    let (fx2, fy2) = (fx + 16, fy - 16);
+    let (ow, oh) = (fw + border as u32 * 2, fh + border as u32 * 2);
+    let (ox, oy) = (fx2 - border, fy2 - border);
+    let border_x = ox + ow as i32 + 3;
+    let border_y = oy + oh as i32 / 2 + 10;
+    broker.pointer_move(border_x, border_y);
+    broker.pointer_button(BTN_RIGHT, true);
+    broker.pointer_move(border_x + 10, border_y + 10);
+    wait_inner(
+        &sess,
+        &second_key,
+        (fx2, fy2, fw + 10, fh + 10),
+        "right border press inside extended grab area resizes floating foot",
+    );
+    assert_eq!(sess.status()["pointer_buttons"], "1");
+    broker.pointer_button(BTN_RIGHT, false);
+    wait_inner(
+        &sess,
+        &second_key,
+        (fx2, fy2, fw + 10, fh + 10),
+        "border resize release commits exact rect",
+    );
+    sess.wait_status(
+        |s| s.get("pointer_buttons").is_some_and(|v| v == "0"),
+        T,
+        "border resize release clears held pointer button",
+    );
+    let (rx, ry, rw, rh) = (fx2, fy2, fw + 10, fh + 10);
+    let inside_x = rx + rw as i32 / 2;
+    let inside_y = ry + rh as i32 / 2;
+    broker.pointer_move(inside_x, inside_y);
+    broker.pointer_button(BTN_RIGHT, true);
+    broker.pointer_move(inside_x + 15, inside_y + 15);
+    broker.pointer_button(BTN_RIGHT, false);
+    wait_inner(
+        &sess,
+        &second_key,
+        (rx, ry, rw, rh),
+        "inside-window right press does not resize under border-only policy",
+    );
+    // Plain left click (modifier mismatch for the stock SUPER chords) still
+    // focuses and never moves geometry.
+    shortcut(&sess, MOD_SUPER, KEY_LEFT);
+    sess.wait_status(
+        |s| s.get("wm_focus") == Some(&first_key),
+        T,
+        "focus moved away before plain left click",
+    );
+    broker.pointer_move(inside_x, inside_y);
+    broker.pointer_button(BTN_LEFT, true);
+    broker.pointer_move(inside_x + 12, inside_y + 12);
+    broker.pointer_button(BTN_LEFT, false);
+    sess.wait_status(
+        |s| s.get("wm_focus") == Some(&second_key) && s.get("keyboard_focus") == Some(&second_key),
+        T,
+        "plain left click focuses floating foot",
+    );
+    wait_inner(
+        &sess,
+        &second_key,
+        (rx, ry, rw, rh),
+        "plain left click with modifier mismatch never drags",
+    );
+    // Lock during an active drag cancels motion at the last committed rect and
+    // leaves no stuck held button after release.
+    let lock_drag_start = (rx + 40, ry + 40);
+    broker.pointer_move(lock_drag_start.0, lock_drag_start.1);
+    broker.key(KEY_LEFTMETA, true);
+    broker.modifiers(MOD_SUPER, 0, 0, 0);
+    broker.pointer_button(BTN_LEFT, true);
+    broker.pointer_move(lock_drag_start.0 - 5, lock_drag_start.1 + 5);
+    wait_inner(
+        &sess,
+        &second_key,
+        (rx - 5, ry + 5, rw, rh),
+        "drag before lock commits rect",
+    );
+    let mut mid_drag_lock =
+        LockFixtureClient::connect(&sess.lock_socket_path, true).expect("mid-drag lock fixture");
+    mid_drag_lock
+        .lock_and_commit(LOCK_COL, OUTPUT_WIDTH, OUTPUT_HEIGHT, T)
+        .expect("mid-drag lock commit");
+    mid_drag_lock.wait_locked(T).expect("mid-drag lock event");
+    let locked_mid = sess.wait_status(
+        |s| {
+            s.get("lock_phase").is_some_and(|v| v == "locked")
+                && s.get("keyboard_focus") == s.get("lock_surface_keys")
+        },
+        T,
+        "mid-drag lock active",
+    );
+    assert_ne!(locked_mid["keyboard_focus"], second_key);
+    broker.pointer_move(lock_drag_start.0 + 10, lock_drag_start.1 + 10);
+    broker.pointer_button(BTN_LEFT, false);
+    broker.key(KEY_LEFTMETA, false);
+    broker.modifiers(0, 0, 0, 0);
+    wait_quiet(&sess, "mid-drag lock quiet");
+    let locked_after_mid = sess.status();
+    assert_eq!(locked_after_mid["lock_phase"], "locked");
+    assert_eq!(locked_after_mid["pointer_buttons"], "0");
+    wait_inner(
+        &sess,
+        &second_key,
+        (rx - 5, ry + 5, rw, rh),
+        "lock cancels drag at last committed rect",
+    );
+    mid_drag_lock.unlock_and_destroy().expect("mid-drag unlock");
+    sess.wait_status(
+        |s| {
+            s.get("lock_phase").is_some_and(|v| v == "unlocked")
+                && s.get("wm_focus") == Some(&second_key)
+                && s.get("keyboard_focus") == Some(&second_key)
+        },
+        T,
+        "mid-drag unlock restores floating focus",
+    );
+    // Worker SIGKILL during an active drag preserves the committed rect,
+    // resumes the drag after recovery and leaves subsequent pointer input sane.
+    let (lx, ly) = (rx - 5, ry + 5);
+    let kill_drag_start = (lx + 40, ly + 40);
+    broker.pointer_move(kill_drag_start.0, kill_drag_start.1);
+    broker.key(KEY_LEFTMETA, true);
+    broker.modifiers(MOD_SUPER, 0, 0, 0);
+    broker.pointer_button(BTN_LEFT, true);
+    broker.pointer_move(kill_drag_start.0 + 8, kill_drag_start.1 - 8);
+    wait_inner(
+        &sess,
+        &second_key,
+        (lx + 8, ly - 8, rw, rh),
+        "drag before worker kill commits rect",
+    );
+    let pre_kill_drag = wait_quiet(&sess, "pre drag worker kill quiet");
+    let drag_epoch = status_u64(&pre_kill_drag, "epoch");
+    let drag_pid = pre_kill_drag["worker_pid"].clone();
+    sess.kill_worker(Signal::KILL);
+    sess.wait_epoch_running(drag_epoch + 1, T);
+    let drag_recovered = sess.wait_status(
+        |s| {
+            s.get("phase").is_some_and(|v| v == "running")
+                && s.get("restoring").is_some_and(|v| v == "0")
+                && s.get("pointer_buttons").is_some_and(|v| v == "1")
+        },
+        T,
+        "worker recovered during drag",
+    );
+    assert_ne!(drag_recovered["worker_pid"], drag_pid);
+    wait_inner(
+        &sess,
+        &second_key,
+        (lx + 8, ly - 8, rw, rh),
+        "worker kill preserves drag geometry",
+    );
+    broker.pointer_move(kill_drag_start.0 + 20, kill_drag_start.1 - 20);
+    wait_inner(
+        &sess,
+        &second_key,
+        (lx + 20, ly - 20, rw, rh),
+        "drag continues after worker recovery",
+    );
+    broker.pointer_button(BTN_LEFT, false);
+    broker.key(KEY_LEFTMETA, false);
+    broker.modifiers(0, 0, 0, 0);
+    wait_inner(
+        &sess,
+        &second_key,
+        (lx + 20, ly - 20, rw, rh),
+        "drag release after worker recovery commits rect",
+    );
+    broker.pointer_click(lx + 60, ly + 20);
+    sess.wait_status(
+        |s| {
+            s.get("pointer_focus") == Some(&second_key)
+                && s.get("pointer_buttons").is_some_and(|v| v == "0")
+        },
+        T,
+        "subsequent pointer works after recovery drag",
+    );
+    wait_inner(
+        &sess,
+        &second_key,
+        (lx + 20, ly - 20, rw, rh),
+        "post-recovery pointer never moves geometry",
+    );
+    assert_focus_invariants(&sess, "post-recovery floating drag");
     ctl_ok(&sess, &format!("omarchy-toggle-float {second_id}"));
     sess.wait_status(
         |s| {
@@ -4670,7 +4966,7 @@ fn run_main_working_day(lines: &mut Vec<String>) {
         "restore right tiled focus",
     );
     lines.push(format!(
-        "scenario=pointer_focus result=PASS claim=pikes_only real=foot-{foot_version} tiled_hover=true tiled_click_no_motion=true floating_hover_click=true drag_suppressed=true lock_refused=true worker_kill_preserved=true typed_bytes=abcdf ms={}",
+        "scenario=pointer_focus result=PASS claim=pikes_only real=foot-{foot_version} tiled_hover=true tiled_click_no_motion=true floating_hover_click=true drag_suppressed=true tiled_drag_resize_bounded_refusal=true super_left_drag=true drag_pixels_changed=true drag_release_exact_rect=true drag_threshold=0_default right_border_resize=true border_grab_area=2+8 inside_right_no_resize=true plain_left_modifier_mismatch_focus=true lock_refused=true lock_cancels_drag=true worker_kill_preserved=true worker_kill_mid_drag=true worker_pid_changed=true typed_bytes=abcdf ms={}",
         t_pointer.elapsed().as_millis()
     ));
 
@@ -4854,8 +5150,8 @@ fn run_main_working_day(lines: &mut Vec<String>) {
     .expect("resized foot pixel boundary oracle");
     let resize_status = sess.status();
     assert_eq!(resize_status["bindings_generation"], "1");
-    assert_eq!(resize_status["bindings_records"], "230");
-    assert_eq!(resize_status["bindings_native"], "84");
+    assert_eq!(resize_status["bindings_records"], "232");
+    assert_eq!(resize_status["bindings_native"], "86");
     shortcut(&sess, MOD_SUPER, KEY_EQUAL);
     let after_resize = sess.wait_status(
         |s| {
@@ -4985,7 +5281,7 @@ fn run_main_working_day(lines: &mut Vec<String>) {
     );
     assert_focus_invariants(&sess, "window moved back to ws1");
     lines.push(format!(
-        "scenario=window_management_day result=PASS claim=pikes_only clients=2 real=foot-{foot_version} tile_split_focus_swap=true maximize_fullscreen=true workspace_nav_and_move=true keyboard_resize=12+41,67+241->12+141,167+141 pixel_oracle=background_gap_swap focus_remembered_visible=true bindings_generation=1 records=230 native=84 ms={}",
+        "scenario=window_management_day result=PASS claim=pikes_only clients=2 real=foot-{foot_version} tile_split_focus_swap=true maximize_fullscreen=true workspace_nav_and_move=true keyboard_resize=12+41,67+241->12+141,167+141 pixel_oracle=background_gap_swap focus_remembered_visible=true bindings_generation=1 records=232 native=86 ms={}",
         t_wm.elapsed().as_millis()
     ));
 
@@ -5144,7 +5440,7 @@ fn run_main_working_day(lines: &mut Vec<String>) {
     );
     assert_eq!(terminal_rx_bytes(&foot_a.proof).len(), ga_start + 3);
     lines.push(format!(
-        "scenario=window_grouping result=PASS claim=pikes_only adapter=pikes-compat-lua+lua-5.5.1 bindings=SUPER+G,SUPER+ALT+G,SUPER+ALT+ARROWS/1/2/TAB,SUPER+ALT+SHIFT+TAB real=foot-{foot_version} geometry_grouped=12,12,296x216 geometry_split=12+141,167+141 active_member_oracle=foot_a/foot_b pixel_oracle=background_gap_swap worker_kill_preserved=true worker_pid_changed=true frame_exact=true bindings_generation=1 records=230 native=84 ms={}",
+        "scenario=window_grouping result=PASS claim=pikes_only adapter=pikes-compat-lua+lua-5.5.1 bindings=SUPER+G,SUPER+ALT+G,SUPER+ALT+ARROWS/1/2/TAB,SUPER+ALT+SHIFT+TAB real=foot-{foot_version} geometry_grouped=12,12,296x216 geometry_split=12+141,167+141 active_member_oracle=foot_a/foot_b pixel_oracle=background_gap_swap worker_kill_preserved=true worker_pid_changed=true frame_exact=true bindings_generation=1 records=232 native=86 ms={}",
         t_group.elapsed().as_millis()
     ));
     lines.push(
@@ -5666,7 +5962,7 @@ hl.window_rule({ match = { class = \"rule-unsupported\" }, size = { \"(monitor_h
     lua.send_line("reload");
     wait_log_contains(
         &lua_log,
-        "event install_ok reload=1 gen=2 records=230 native=84 aliases=95 skipped=22 duplicate_shadows=0 globals=51",
+        "event install_ok reload=1 gen=2 records=232 native=86 aliases=95 skipped=20 duplicate_shadows=0 globals=51",
         "rule config install",
     );
     sess.wait_status(
@@ -6349,7 +6645,7 @@ hl.on("window.destroy", function(window) end)
     lua.send_line("reload");
     wait_log_contains(
         &lua_log,
-        "event install_ok reload=1 gen=4 records=230 native=84 aliases=95 skipped=22 duplicate_shadows=0 globals=51",
+        "event install_ok reload=1 gen=4 records=232 native=86 aliases=95 skipped=20 duplicate_shadows=0 globals=51",
         "D201 pinned config install",
     );
     sess.wait_status(
@@ -7291,7 +7587,7 @@ hl.on("window.destroy", function(window) end)
     lua.send_line("reload");
     wait_log_contains(
         &lua_log,
-        "event install_ok reload=1 gen=5 records=230 native=84 aliases=95 skipped=22 duplicate_shadows=0 globals=51",
+        "event install_ok reload=1 gen=5 records=232 native=86 aliases=95 skipped=20 duplicate_shadows=0 globals=51",
         "D201 window-opaque config install",
     );
     sess.wait_status(
@@ -7446,7 +7742,7 @@ hl.on("window.destroy", function(window) end)
     lua.send_line("reload");
     wait_log_contains(
         &lua_log,
-        "event install_ok reload=1 gen=6 records=230 native=84 aliases=95 skipped=22 duplicate_shadows=0 globals=51",
+        "event install_ok reload=1 gen=6 records=232 native=86 aliases=95 skipped=20 duplicate_shadows=0 globals=51",
         "D209 pinned config install",
     );
     sess.wait_status(
@@ -8006,7 +8302,7 @@ hl.on("window.destroy", function(window) end)
     );
     wait_log_contains(
         &lua_log,
-        "event install_ok reload=1 gen=7 records=230 native=84 aliases=95 skipped=22 duplicate_shadows=0 globals=51",
+        "event install_ok reload=1 gen=7 records=232 native=86 aliases=95 skipped=20 duplicate_shadows=0 globals=51",
         "D210 floating reload install",
     );
     wait_until(
@@ -8794,7 +9090,7 @@ fn run_shell_working_day(lines: &mut Vec<String>, lines_static: &mut Vec<String>
     wait_lua_configured(
         &sess,
         &mut lua,
-        (1, 230, 84, 95, 51),
+        (1, 232, 86, 95, 51),
         "pinned Omarchy Lua config for shell working day",
     );
     wait_log_contains(&lua_log, "event ready", "Lua adapter ready");
@@ -8802,7 +9098,7 @@ fn run_shell_working_day(lines: &mut Vec<String>, lines_static: &mut Vec<String>
     assert_eq!(
         lua.log_text()
             .lines()
-            .filter(|line| line.contains("event install_ok reload=0 gen=1 records=230 native=84 aliases=95 skipped=22 duplicate_shadows=0 globals=51"))
+            .filter(|line| line.contains("event install_ok reload=0 gen=1 records=232 native=86 aliases=95 skipped=20 duplicate_shadows=0 globals=51"))
             .count(),
         1
     );
@@ -8831,8 +9127,8 @@ fn run_shell_working_day(lines: &mut Vec<String>, lines_static: &mut Vec<String>
     let shell_pid = shell.pid;
     assert_eq!(shell_status["global_shortcuts"], "46");
     assert_eq!(shell_status["bindings_mode"], "configured");
-    assert_eq!(shell_status["bindings_records"], "230");
-    assert_eq!(shell_status["bindings_native"], "84");
+    assert_eq!(shell_status["bindings_records"], "232");
+    assert_eq!(shell_status["bindings_native"], "86");
     assert_eq!(shell_status["bindings_aliases"], "95");
     assert_eq!(shell_status["bindings_globals"], "51");
     assert_eq!(shell_status["bindings_rejected"], "0");
@@ -8906,7 +9202,7 @@ fn run_shell_working_day(lines: &mut Vec<String>, lines_static: &mut Vec<String>
         .is_some_and(|kinds| kinds.iter().any(|kind| kind.as_str() == Some("overlay"))));
 
     lines.push(format!(
-        "scenario=shell_baseline result=PASS claim=pikes_only shell=unmodified-omarchy-shell path={REAL_SHELL_PATH} quickshell={quickshell_version} layers=5 bar_dock_panel_geometry_exact=true usable_area=0,26,320,214 theme={} plugins={} ping=ok global_shortcuts=46 bindings=230/84/95/51 ms={}",
+        "scenario=shell_baseline result=PASS claim=pikes_only shell=unmodified-omarchy-shell path={REAL_SHELL_PATH} quickshell={quickshell_version} layers=5 bar_dock_panel_geometry_exact=true usable_area=0,26,320,214 theme={} plugins={} ping=ok global_shortcuts=46 bindings=232/86/95/51 ms={}",
         theme.bg_hex,
         plugin_entries.len(),
         t_shell_start.elapsed().as_millis()
@@ -9086,7 +9382,7 @@ fn run_shell_working_day(lines: &mut Vec<String>, lines_static: &mut Vec<String>
         (OUTPUT_WIDTH, OUTPUT_HEIGHT)
     );
     assert_eq!(open_status["global_shortcuts"], "46");
-    assert_eq!(open_status["bindings_records"], "230");
+    assert_eq!(open_status["bindings_records"], "232");
     let open_pixels = wait_stable_pixels(
         &sess,
         1,
@@ -10224,7 +10520,7 @@ fn run_shell_working_day(lines: &mut Vec<String>, lines_static: &mut Vec<String>
         T,
         "stock paste script GTK state released",
     );
-    assert_eq!(gtk_status["bindings_records"], "230");
+    assert_eq!(gtk_status["bindings_records"], "232");
     assert_eq!(gtk_status["bindings_aliases"], "95");
 
     // Locked refusal: the stock script still exits 0 (hyprctl error is
@@ -10323,7 +10619,7 @@ fn run_shell_working_day(lines: &mut Vec<String>, lines_static: &mut Vec<String>
     assert_eq!(paste_recovered["adapter_connected"], "1");
     assert_eq!(paste_recovered["adapter_action_installed"], "1");
     assert_eq!(paste_recovered["bindings_generation"], base_gen.to_string());
-    assert_eq!(paste_recovered["bindings_records"], "230");
+    assert_eq!(paste_recovered["bindings_records"], "232");
     assert_eq!(
         paste_recovered["active_connection_ids"],
         pre_paste_connections
@@ -10402,7 +10698,7 @@ fn run_shell_working_day(lines: &mut Vec<String>, lines_static: &mut Vec<String>
         T,
         "stock paste final state released",
     );
-    assert_eq!(paste_status["bindings_records"], "230");
+    assert_eq!(paste_status["bindings_records"], "232");
     assert_eq!(paste_status["bindings_aliases"], "95");
     synth_key(&sess, KEY_Z);
     wait_terminal_suffix(
@@ -11697,15 +11993,15 @@ fn run_shell_working_day(lines: &mut Vec<String>, lines_static: &mut Vec<String>
     wait_log_contains(
         &lua_log,
         &format!(
-            "event install_ok reload=1 gen={gen_d6_restore} records=230 native=84 aliases=95 skipped=22 duplicate_shadows=0 globals=51"
+            "event install_ok reload=1 gen={gen_d6_restore} records=232 native=86 aliases=95 skipped=20 duplicate_shadows=0 globals=51"
         ),
         "restored pinned config install",
     );
     let restored = sess.wait_status(
         |s| {
             s.get("bindings_generation") == Some(&gen_d6_restore.to_string())
-                && s.get("bindings_records") == Some(&"230".to_string())
-                && s.get("bindings_native") == Some(&"84".to_string())
+                && s.get("bindings_records") == Some(&"232".to_string())
+                && s.get("bindings_native") == Some(&"86".to_string())
                 && s.get("bindings_aliases") == Some(&"95".to_string())
                 && s.get("bindings_globals") == Some(&"51".to_string())
         },
@@ -11717,7 +12013,7 @@ fn run_shell_working_day(lines: &mut Vec<String>, lines_static: &mut Vec<String>
     assert_eq!(ping_after.stdout.trim(), "ok");
     shell.assert_alive("lua adapter reload");
     lines.push(format!(
-        "scenario=lua_adapter_reload result=PASS claim=pikes_only adapter=pikes-compat-lua+lua-5.5.1 valid_reload_gen={gen_d6_valid} records=3 native=2 aliases=1 alias_executed=true malformed_lua_error=true last_known_good_retained=true restore_gen={gen_d6_restore} records=230 native=84 aliases=95 globals=51 shell_alive=true ms={}",
+        "scenario=lua_adapter_reload result=PASS claim=pikes_only adapter=pikes-compat-lua+lua-5.5.1 valid_reload_gen={gen_d6_valid} records=3 native=2 aliases=1 alias_executed=true malformed_lua_error=true last_known_good_retained=true restore_gen={gen_d6_restore} records=232 native=86 aliases=95 globals=51 shell_alive=true ms={}",
         t_reload.elapsed().as_millis()
     ));
 
@@ -11876,14 +12172,14 @@ fn run_shell_working_day(lines: &mut Vec<String>, lines_static: &mut Vec<String>
     wait_log_contains(
         &lua_log,
         &format!(
-            "event install_ok reload=1 gen={gen_d6b_restore} records=230 native=84 aliases=95 skipped=22 duplicate_shadows=0 globals=51"
+            "event install_ok reload=1 gen={gen_d6b_restore} records=232 native=86 aliases=95 skipped=20 duplicate_shadows=0 globals=51"
         ),
         "hyprctl restored pinned install",
     );
     sess.wait_status(
         |s| {
             s.get("bindings_generation") == Some(&gen_d6b_restore.to_string())
-                && s.get("bindings_records") == Some(&"230".to_string())
+                && s.get("bindings_records") == Some(&"232".to_string())
                 && s.get("adapter_reloads_ok") == Some(&(base_reloads + 2).to_string())
                 && s.get("adapter_config_error") == Some(&"-".to_string())
         },
@@ -11910,7 +12206,7 @@ fn run_shell_working_day(lines: &mut Vec<String>, lines_static: &mut Vec<String>
     );
     shell.assert_alive("hyprctl reload transaction");
     lines.push(format!(
-        "scenario=hyprctl_reload result=PASS claim=pikes_only shim=private_path_hyprctl adapter=pikes-compat-lua+lua-5.5.1 valid_reload_gen={gen_d6b_valid} records=3 native=2 aliases=1 alias_executed=true malformed_lua_error=true last_known_good_retained=true configerrors_clean=true malformed_configerrors=lua_error restore_gen={gen_d6b_restore} records=230 native=84 aliases=95 globals=51 instance_zero=true instance_match=true instance_wrong_bounded=true shell_alive=true ms={}",
+        "scenario=hyprctl_reload result=PASS claim=pikes_only shim=private_path_hyprctl adapter=pikes-compat-lua+lua-5.5.1 valid_reload_gen={gen_d6b_valid} records=3 native=2 aliases=1 alias_executed=true malformed_lua_error=true last_known_good_retained=true configerrors_clean=true malformed_configerrors=lua_error restore_gen={gen_d6b_restore} records=232 native=86 aliases=95 globals=51 instance_zero=true instance_match=true instance_wrong_bounded=true shell_alive=true ms={}",
         t_hypr_reload.elapsed().as_millis()
     ));
 

@@ -8193,7 +8193,7 @@ fn unmodified_omarchy_shell_global_shortcut_opens_menu() {
     let configured_status = wait_lua_bindings_configured(
         &sess,
         &mut lua_adapter,
-        (1, 230, 84, 95, 51),
+        (1, 232, 86, 95, 51),
         "initial pinned Omarchy Lua config",
     );
     wait_lua_log_contains(
@@ -8203,14 +8203,14 @@ fn unmodified_omarchy_shell_global_shortcut_opens_menu() {
     );
     wait_lua_log_contains(
         &lua_log,
-        "event install_ok reload=0 gen=1 records=230 native=84 aliases=95 skipped=22 duplicate_shadows=0 globals=51",
+        "event install_ok reload=0 gen=1 records=232 native=86 aliases=95 skipped=20 duplicate_shadows=0 globals=51",
         "initial install_ok with pinned config globals",
     );
     wait_lua_log_contains(&lua_log, "event ready", "Lua adapter ready");
     assert_startup_stubs(&fx);
     assert_eq!(configured_status["bindings_mode"], "configured");
-    assert_eq!(configured_status["bindings_records"], "230");
-    assert_eq!(configured_status["bindings_native"], "84");
+    assert_eq!(configured_status["bindings_records"], "232");
+    assert_eq!(configured_status["bindings_native"], "86");
     assert_eq!(configured_status["bindings_aliases"], "95");
     assert_eq!(configured_status["bindings_globals"], "51");
     assert_eq!(configured_status["adapter_action_installed"], "1");
@@ -8240,8 +8240,8 @@ fn unmodified_omarchy_shell_global_shortcut_opens_menu() {
         "real shell must register at least one global shortcuts manager: {initial_status:?}"
     );
     assert_eq!(initial_status["bindings_mode"], "configured");
-    assert_eq!(initial_status["bindings_records"], "230");
-    assert_eq!(initial_status["bindings_native"], "84");
+    assert_eq!(initial_status["bindings_records"], "232");
+    assert_eq!(initial_status["bindings_native"], "86");
     assert_eq!(initial_status["bindings_aliases"], "95");
     assert_eq!(initial_status["bindings_globals"], "51");
     assert_eq!(initial_status["bindings_rejected"], "0");
@@ -8316,8 +8316,8 @@ fn unmodified_omarchy_shell_global_shortcut_opens_menu() {
     let open_overlay_order = open_overlay.order;
     assert_eq!(open_status["global_shortcuts"], "46");
     assert_eq!(open_status["bindings_mode"], "configured");
-    assert_eq!(open_status["bindings_records"], "230");
-    assert_eq!(open_status["bindings_native"], "84");
+    assert_eq!(open_status["bindings_records"], "232");
+    assert_eq!(open_status["bindings_native"], "86");
     assert_eq!(open_status["bindings_aliases"], "95");
     assert_eq!(open_status["bindings_globals"], "51");
     let expected_open_scene = {
@@ -8440,8 +8440,8 @@ fn unmodified_omarchy_shell_global_shortcut_opens_menu() {
     assert_eq!(recovered_status["active_connections"], pre_active);
     assert_eq!(recovered_status["active_connection_ids"], pre_ids);
     assert_eq!(recovered_status["bindings_mode"], "configured");
-    assert_eq!(recovered_status["bindings_records"], "230");
-    assert_eq!(recovered_status["bindings_native"], "84");
+    assert_eq!(recovered_status["bindings_records"], "232");
+    assert_eq!(recovered_status["bindings_native"], "86");
     assert_eq!(recovered_status["bindings_aliases"], "95");
     assert_eq!(recovered_status["bindings_globals"], "51");
     assert_eq!(recovered_status["bindings_rejected"], "0");
@@ -8498,7 +8498,7 @@ fn unmodified_omarchy_shell_global_shortcut_opens_menu() {
     let post_overlay_order = post_overlay.order;
     assert_eq!(post_open_status["global_shortcuts"], "46");
     assert_eq!(post_open_status["bindings_mode"], "configured");
-    assert_eq!(post_open_status["bindings_records"], "230");
+    assert_eq!(post_open_status["bindings_records"], "232");
     assert_eq!(post_open_status["bindings_globals"], "51");
     let expected_post_open_scene = {
         let mut layers = base_scene.clone();
@@ -8686,8 +8686,8 @@ fn unmodified_omarchy_shell_global_shortcut_opens_menu() {
          hypr_signature={HYPR_SIGNATURE} hypr_adapter_pid={hypr_adapter_pid}\n\
          lua_adapter=external-pikes-compat-lua lua_adapter_pid={lua_adapter_pid} lua_version={lua_version}\n\
          config_source={LUA_PINNED_CONFIG}/hyprland.lua config_copy_verified=true config_unmodified=yes config_files={} config_bytes={} config_fnv1a64={:016x}\n\
-         adapter_install_ok=event install_ok reload=0 gen=1 records=230 native=84 aliases=95 skipped=22 duplicate_shadows=0 globals=51\n\
-         bindings_mode=configured bindings_installed=1 bindings_generation={base_gen} bindings_records=230 bindings_native=84 bindings_aliases=95 bindings_globals=51 bindings_rejected=0 adapter_installs_ok={base_installs} adapter_reloads_ok={base_reloads} adapter_installs_rejected=0\n\
+         adapter_install_ok=event install_ok reload=0 gen=1 records=232 native=86 aliases=95 skipped=20 duplicate_shadows=0 globals=51\n\
+         bindings_mode=configured bindings_installed=1 bindings_generation={base_gen} bindings_records=232 bindings_native=86 bindings_aliases=95 bindings_globals=51 bindings_rejected=0 adapter_installs_ok={base_installs} adapter_reloads_ok={base_reloads} adapter_installs_rejected=0\n\
          theme={THEME_PATH} base_layer_count={base_layer_count} usable_area=0,26,320,214\n\
          base_layer_keys={base_layer_keys}\n\
          menu_overlay_absent_at_baseline=true global_shortcuts=46 global_shortcut_managers={global_shortcut_managers}\n\
@@ -8702,7 +8702,7 @@ fn unmodified_omarchy_shell_global_shortcut_opens_menu() {
          recovery_epoch={} recovery_worker_pid={recovered_worker} recovery_epoch_advanced=true\n\
          recovery_shell_pid_unchanged=true recovery_lua_adapter_pid_unchanged=true recovery_hypr_adapter_pid_unchanged=true\n\
          recovery_accepted_connections={} recovery_active_connections={} recovery_active_connection_ids={}\n\
-         recovery_bindings_mode=configured recovery_bindings_records=230 recovery_bindings_native=84 recovery_bindings_aliases=95 recovery_bindings_globals=51 recovery_global_shortcuts=46 recovery_adapter_connected=1\n\
+         recovery_bindings_mode=configured recovery_bindings_records=232 recovery_bindings_native=86 recovery_bindings_aliases=95 recovery_bindings_globals=51 recovery_global_shortcuts=46 recovery_adapter_connected=1\n\
          recovery_output_epoch={} recovery_output_pid={} recovery_output_hash={recovery_hash:#018x} recovery_matches_baseline=true recovery_output_diff_pixels={recovery_diff_pixels}\n\
          recovery_detect_us={detect_us} recovery_recover_us={recover_us} recovery_wall_ms={recovery_wall_ms}\n\
          post_recovery_shortcut_trigger=ok post_recovery_menu_open_ms={post_recovery_menu_open_ms}\n\
@@ -9219,12 +9219,12 @@ fn unmodified_omarchy_shell_consumes_special_workspace_events() {
     let initial_status = wait_lua_bindings_configured(
         &sess,
         &mut lua_adapter,
-        (1, 230, 84, 95, 51),
+        (1, 232, 86, 95, 51),
         "initial pinned Omarchy Lua config for special workspace court",
     );
     wait_lua_log_contains(
         &lua_log,
-        "event install_ok reload=0 gen=1 records=230 native=84 aliases=95 skipped=22 duplicate_shadows=0 globals=51",
+        "event install_ok reload=0 gen=1 records=232 native=86 aliases=95 skipped=20 duplicate_shadows=0 globals=51",
         "pinned special bindings install_ok",
     );
     wait_lua_log_contains(&lua_log, "event ready", "Lua adapter ready");
@@ -9238,8 +9238,8 @@ fn unmodified_omarchy_shell_consumes_special_workspace_events() {
     let shell_pid = shell.pid;
     assert_eq!(shell_status["global_shortcuts"], "46");
     assert_eq!(shell_status["bindings_mode"], "configured");
-    assert_eq!(shell_status["bindings_records"], "230");
-    assert_eq!(shell_status["bindings_native"], "84");
+    assert_eq!(shell_status["bindings_records"], "232");
+    assert_eq!(shell_status["bindings_native"], "86");
     assert_eq!(shell_status["bindings_aliases"], "95");
     assert_eq!(shell_status["bindings_globals"], "51");
     assert_eq!(shell_status["bindings_rejected"], "0");
@@ -9555,8 +9555,8 @@ fn unmodified_omarchy_shell_consumes_special_workspace_events() {
          hypr_signature={HYPR_SIGNATURE} hypr_adapter_pid={hypr_adapter_pid}\n\
          lua_adapter=external-pikes-compat-lua lua_adapter_pid={lua_adapter_pid} lua_version={lua_version}\n\
          config_source={LUA_PINNED_CONFIG}/hyprland.lua config_copy_verified=true config_unmodified=yes config_files={} config_bytes={} config_fnv1a64={:016x}\n\
-         adapter_install_ok=event install_ok reload=0 gen=1 records=230 native=84 aliases=95 skipped=22 duplicate_shadows=0 globals=51\n\
-         bindings_mode=configured bindings_generation={base_gen} bindings_records=230 bindings_native=84 bindings_aliases=95 bindings_globals=51 bindings_rejected=0 adapter_installs_ok={base_installs} adapter_reloads_ok={base_reloads} adapter_installs_rejected=0\n\
+         adapter_install_ok=event install_ok reload=0 gen=1 records=232 native=86 aliases=95 skipped=20 duplicate_shadows=0 globals=51\n\
+         bindings_mode=configured bindings_generation={base_gen} bindings_records=232 bindings_native=86 bindings_aliases=95 bindings_globals=51 bindings_rejected=0 adapter_installs_ok={base_installs} adapter_reloads_ok={base_reloads} adapter_installs_rejected=0\n\
          base_layer_count={base_layer_count} base_layer_keys={base_layer_keys} usable_area=0,26,320,214\n\
          workspaces_plugin=omarchy.workspaces workspaces_plugin_enabled=true\n\
          qconsole_status active={} count={} workspace={} visible={}\n\
@@ -9671,12 +9671,12 @@ fn unmodified_omarchy_shell_stock_clipboard_plugin_end_to_end() {
     let initial_status = wait_lua_bindings_configured(
         &sess,
         &mut lua_adapter,
-        (1, 230, 84, 95, 51),
+        (1, 232, 86, 95, 51),
         "initial pinned Omarchy Lua config for stock clipboard court",
     );
     wait_lua_log_contains(
         &lua_log,
-        "event install_ok reload=0 gen=1 records=230 native=84 aliases=95 skipped=22 duplicate_shadows=0 globals=51",
+        "event install_ok reload=0 gen=1 records=232 native=86 aliases=95 skipped=20 duplicate_shadows=0 globals=51",
         "pinned clipboard shortcut bindings install_ok",
     );
     wait_lua_log_contains(&lua_log, "event ready", "Lua adapter ready");
@@ -9690,8 +9690,8 @@ fn unmodified_omarchy_shell_stock_clipboard_plugin_end_to_end() {
     let shell_pid = shell.pid;
     assert_eq!(shell_status["global_shortcuts"], "46");
     assert_eq!(shell_status["bindings_mode"], "configured");
-    assert_eq!(shell_status["bindings_records"], "230");
-    assert_eq!(shell_status["bindings_native"], "84");
+    assert_eq!(shell_status["bindings_records"], "232");
+    assert_eq!(shell_status["bindings_native"], "86");
     assert_eq!(shell_status["bindings_aliases"], "95");
     assert_eq!(shell_status["bindings_globals"], "51");
     let base_installs: u64 = shell_status["adapter_installs_ok"]
@@ -10006,7 +10006,7 @@ fn unmodified_omarchy_shell_stock_clipboard_plugin_end_to_end() {
          hypr_signature={HYPR_SIGNATURE} hypr_adapter_pid={hypr_adapter_pid}\n\
          lua_adapter=external-pikes-compat-lua lua_adapter_pid={lua_adapter_pid} lua_version={lua_version}\n\
          config_source={LUA_PINNED_CONFIG}/hyprland.lua config_copy_verified=true config_unmodified=yes config_files={} config_bytes={} config_fnv1a64={:016x}\n\
-         bindings_mode=configured bindings_generation={base_gen} bindings_records=230 bindings_native=84 bindings_aliases=95 bindings_globals=51 adapter_installs_ok={base_installs} adapter_reloads_ok={base_reloads} adapter_installs_rejected=0\n\
+         bindings_mode=configured bindings_generation={base_gen} bindings_records=232 bindings_native=86 bindings_aliases=95 bindings_globals=51 adapter_installs_ok={base_installs} adapter_reloads_ok={base_reloads} adapter_installs_rejected=0\n\
          base_layer_count={base_layer_count} base_layer_keys={base_layer_keys} usable_area=0,26,320,214\n\
          plugin_id=omarchy.clipboard plugin_enabled=true plugin_kinds_overlay=true plugin_count={}\n\
          data_control_allowlist={allowlist_text} data_control_allowlist_count={} data_control_watcher_ready={watcher_ready} history_file_initialized=true\n\

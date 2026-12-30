@@ -381,6 +381,31 @@ impl InputDelta {
     }
 }
 
+/// Pointer resize edge bits used by the authority interactive drag state.
+pub const POINTER_EDGE_LEFT: u8 = 1;
+pub const POINTER_EDGE_RIGHT: u8 = 2;
+pub const POINTER_EDGE_TOP: u8 = 4;
+pub const POINTER_EDGE_BOTTOM: u8 = 8;
+
+/// Bounded authority-owned interactive pointer move/resize state for one
+/// floating WM window. The geometry is applied transactionally through
+/// `WmCommand` on every accepted motion; this state only records the grab
+/// origin and the button that must release it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PointerInteraction {
+    pub surface: SurfaceKey,
+    pub resize: bool,
+    pub edges: u8,
+    pub button: u32,
+    pub start_pointer_x: i32,
+    pub start_pointer_y: i32,
+    pub start_x: i32,
+    pub start_y: i32,
+    pub start_width: u32,
+    pub start_height: u32,
+    pub threshold_reached: bool,
+}
+
 /// Single-writer authority-owned seat input state.
 #[derive(Debug)]
 pub struct InputState {
@@ -402,6 +427,12 @@ pub struct InputState {
     modifiers: Modifiers,
     /// Physically held pointer buttons, independent of pointer focus.
     buttons_down: BTreeSet<u32>,
+    /// Pointer buttons whose press was consumed by a WM binding or border
+    /// resize grab; their release is swallowed to keep client button state
+    /// paired and clean.
+    consumed_pointer_buttons: BTreeSet<u32>,
+    /// Active interactive pointer move/resize, if any.
+    pointer_interaction: Option<PointerInteraction>,
     /// Mapped xdg_toplevel geometry. The `BTreeMap` key order matches the
     /// unmanaged software compositor's bottom-to-top layer order.
     toplevels: BTreeMap<SurfaceKey, HierarchyInputSurface>,
@@ -470,6 +501,8 @@ impl InputState {
             keys_down: BTreeSet::new(),
             modifiers: Modifiers::default(),
             buttons_down: BTreeSet::new(),
+            consumed_pointer_buttons: BTreeSet::new(),
+            pointer_interaction: None,
             toplevels: BTreeMap::new(),
             toplevel_order: Vec::new(),
             focus_order: Vec::new(),
@@ -547,6 +580,7 @@ impl InputState {
             self.grab_focus = None;
             self.keyboard_grab = None;
             self.focus_grab_whitelist = None;
+            self.pointer_interaction = None;
         } else {
             self.lock_active = false;
             self.lock_surfaces.clear();
@@ -938,6 +972,48 @@ impl InputState {
 
     pub fn buttons_down(&self) -> &BTreeSet<u32> {
         &self.buttons_down
+    }
+
+    pub fn pointer_interaction(&self) -> Option<PointerInteraction> {
+        self.pointer_interaction
+    }
+
+    pub fn pointer_interaction_mut(&mut self) -> Option<&mut PointerInteraction> {
+        self.pointer_interaction.as_mut()
+    }
+
+    pub fn set_pointer_interaction(&mut self, interaction: PointerInteraction) {
+        self.pointer_interaction = Some(interaction);
+    }
+
+    pub fn end_pointer_interaction(&mut self) -> Option<PointerInteraction> {
+        self.pointer_interaction.take()
+    }
+
+    pub fn cancel_pointer_interaction_for(&mut self, surface: SurfaceKey) -> bool {
+        if self
+            .pointer_interaction
+            .is_some_and(|interaction| interaction.surface == surface)
+        {
+            self.pointer_interaction = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn mark_consumed_pointer_button(&mut self, button: u32) -> bool {
+        if self.consumed_pointer_buttons.contains(&button)
+            || self.consumed_pointer_buttons.len() >= MAX_POINTER_BUTTONS
+        {
+            return false;
+        }
+        self.consumed_pointer_buttons.insert(button);
+        true
+    }
+
+    pub fn take_consumed_pointer_button(&mut self, button: u32) -> bool {
+        self.consumed_pointer_buttons.remove(&button)
     }
 
     pub fn toplevel_surfaces(&self) -> Vec<SurfaceKey> {

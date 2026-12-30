@@ -17102,3 +17102,171 @@ no host devices, no Python). Artifacts are fresh under `lab/artifacts/`.
   preserved; existing security/lock tests not weakened. See
   `docs/contracts.md` §122, `docs/decisions.md` D226 and
   `docs/architecture-budget.md` D226.
+
+## D227 — Pinned mouse drag/resize bindings and interactive floating drag/resize evidence
+
+- **Scope.** D227 installs the exact stock `SUPER + mouse:272` drag and
+  `SUPER + mouse:273` resize binds (`hl.dsp.window.drag()`/
+  `hl.dsp.window.resize()` with `{ mouse = true }`) as native interactive
+  actions and implements interactive floating drag/resize in the session
+  authority with pinned `resize_on_border`/`extend_border_grab_area`/
+  `drag_threshold` semantics. Files changed: `src/compat_adapter/{hl_shim.lua,
+  protocol.rs}`, `src/core/{bindings,input,wm}.rs`,
+  `src/session/{adapter_ipc,wayland,wm}.rs`,
+  `tests/{compat_lua_adapter,lua_adapter_court,omarchy_court,perf_baseline,
+  usability_court,working_day_court}.rs`, `lab/budgets.env` and D227 docs.
+  No renderer, worker, capture protocol, dependency, image, stock Omarchy file
+  or diagnose schema field (`field_count=76`) was changed; no Lua file was
+  split or minified.
+- **Measured pinned installation truth (real pinned config + real Lua 5.5.1
+  adapter).** **232 records = 86 native + 95 aliases + 51 globals, 20
+  skipped** (`callback_expression:8,dispatch:2,focus_monitor:2,
+  keys_unsupported:8`; no `window_resize` skip and no `option_unsupported`).
+  Both stock mouse binds now appear in the adapter report/authority table as
+  `native window_drag mouse` / `native window_resize mouse`
+  (`SUPER + mouse:272` / `SUPER + mouse:273`, `description,mouse=1` in the
+  shim output). Historical D198/D215 snapshots with 230/84/95/51 and
+  `dispatch:3`/`window_resize:1` remain historical records of those
+  increments; all current pinned-install expectations in the cited tests and
+  current compatibility docs are updated to 232/86/95/51 skipped 20.
+- **Translation and authority proofs.** `tests/compat_lua_adapter.rs`
+  (focused `shell-1798670234` 82 passed / 0 failed, 10 s, peak 82,161,664 B;
+  earlier `shell-1798670201` 82/0) proves:
+  - `pointer_button_chords_parse_encode_and_reject_reserved_variants`:
+    `mouse:272`/`mouse:273` -> `0x3fb`/`0x3fc`, case-insensitive parsing,
+    `code:` collisions, malformed/other mouse forms and wheel collisions
+    rejected; no raw expression leakage.
+  - `mouse_interactive_binds_require_exact_option_and_encode`:
+    exact `mouse` option + pointer-button key + `window_drag`/`window_resize`
+    accepted; missing/unknown/`mouse=false`/combined-locked options, arguments,
+    non-pointer keys, non-interactive natives, aliases/globals/commands and
+    wrong option spellings rejected/counted (`option_unsupported`,
+    `window_drag`/`window_resize` argument skips).
+  - `shim_real_mouse_drag_resize_options_are_exact_and_never_leak_expressions`:
+    real Lua shim on a copied pinned fixture emits only closed
+    `bind ... native window_drag/window_resize description,mouse=1` and
+    bounded cfg lines (`general.resize_on_border true`,
+    `general.extend_border_grab_area 8`, `binds.drag_threshold 4`), with
+    argument/option variants counted and no raw expression/option values
+    leaked into the encoded wire report.
+  - `authority_accepts_mouse_interactive_records_and_rejects_wrong_options`:
+    authority installs both mouse records as native; rejects missing/mystery
+    options, wrong keycodes, non-interactive payload/key combinations and
+    keeps the prior records.
+  - `authority_pointer_drag_threshold_border_resize_and_consumed_buttons`:
+    with threshold 8, a 5 px motion is ignored, crossing the threshold resets
+    the motion origin and moves by the subsequent delta; border-only right
+    press inside the 2+8 extended grab area resizes floating geometry by the
+    motion delta with exact clamped rect; a right press inside the window does
+    not resize; the consumed press swallows its release and clears held
+    button state.
+  - `adapter_config_installs_dwindle_gaps_borders_atomically_and_exact_pixels`
+    and shim config tests cover `general.resize_on_border` boolean,
+    `general.extend_border_grab_area` 0..=100 and `binds.drag_threshold`
+    0..=1024 acceptance with invalid values rejected atomically.
+  - Unit tests in `src/core/bindings.rs`
+    (`pointer_button_chords_match_only_pointer_and_interactive_actions_require_mouse_option`)
+    and `src/core/wm.rs`
+    (`set_float_geometry_updates_outer_position_and_size_atomically`) prove
+    pointer-only matching/validation and atomic outer-position/size
+    transactions.
+- **Real-consumer proofs (real foot + real pinned config/adapter; claim
+  `pikes_only`, software-headless 320x240).**
+  - `tests/working_day_court.rs` `pointer_focus` PASS
+    (`working-day-court-1798670364` / `-1798670408`, **34 PASS / 12 SKIP / 6
+    BLOCKED / 0 FAIL across 52**, 34,297 / 26,304 ms): tiled Super+left and
+    Super+right presses are consumed refusals with focus applied and exact
+    tiled geometry unchanged; floating foot Super+left drag +16/-16 produces
+    a changed output pixel oracle and release commits the exact rect; right
+    press 3 px outside the outer rect (inside border 2 + extend 8) resizes
+    +10/+10 and release commits the exact rect; inside-window right press
+    leaves geometry unchanged; plain left click with modifier mismatch focuses
+    the floating foot and never moves geometry; lock during drag cancels
+    motion at the last committed rect and clears `pointer_buttons=0`;
+    worker SIGKILL mid-drag preserves the committed rect, reconnects the
+    worker with the same drag state, continues motion, commits release and
+    leaves subsequent pointer focus/geometry sane; unfloat restores the exact
+    tiled split/focus; typed bytes `abcdf` and existing focus invariants hold.
+  - `tests/usability_court.rs` scenario `omarchy_pointer_drag_resize` PASS
+    (`usability-court-1798670810`, 11 s, peak 391,823,360 B): real pinned
+    config plus real foot proves Super+left drag +12/-12 with exact release
+    rect, right border grab resize +10/+10 using `border+8`, inside-window
+    right press no resize and float round-trip, alongside all prior usability
+    scenarios (records=232 native=86).
+  - `lua-adapter-court-1798670869` **7/0** (18 s, peak 312,877,056 B):
+    pinned install/real Lua runtime/startup/watch proofs with updated
+    232/86/95/51 skipped 20 truth. (An initial
+    `lua-adapter-court-1798670827` run failed 6/1 only because the test
+    expected stale `dispatch:1`/`window_resize:1` skip reasons while the real
+    shim reported `dispatch:2` with no `window_resize`; the expectation was
+    corrected to the measured truth and the court passed.)
+  - `omarchy-court-1798670437` failed 9/1 on the pre-existing shell-owned
+    notifications-layer remap race at `tests/omarchy_court.rs:5660` (D227 tree
+    unchanged during that test); three consecutive full passes followed:
+    `omarchy-court-1798670543` / `-1798670628` / `-1798670718` **10/0** each
+    (83 / 90 / 87 s, peaks 214,986,752 / 214,458,368 / 212,783,104 B).
+- **Other bounded-lab validation (sequential, all oom_kill=0, swap 0, 2 CPUs,
+  256 PIDs, `memory.max=17179869184`).**
+  `doctor-1798670233` PASS; `fmt-fix-1798671024` / `fmt-1798671028` /
+  `clippy-1798671032` PASS (earlier `fmt-fix-1798670222` /
+  `fmt-1798670226` / `clippy-1798670230` PASS); focused
+  `compat_lua_adapter` `shell-1798670234` 82/0; full `./lab/run test`
+  `test-1798671192` **910 passed / 0 failed / 59 ignored across 67 result
+  blocks** (64 s, peak 464,809,984 B); `lock-court-1798670823` **4/0**
+  (2 s, peak 273,281,024 B); `budget-1798671271` `budget_verdict=PASS`
+  (13 s, peak 466,731,008 B); `footprint-1798671284`
+  `budget_verdict=yes` (peak 89,993,216 B, baseline RSS 5,116/6,144 KiB,
+  deps 64 normal / 70 all / 125 lock, `prod_diagnose_bytes=1815`,
+  `prod_diagnose_schema=yes`, `field_count=76`). Budget binary sub-checks all
+  pass (`budget_binary_stripped_bytes=yes` 4,535,568/4,610,000;
+  adapter 1,164,824/1,185,000; Hyprland 682,632/695,800; deployment
+  6,383,024/6,388,800); the pre-existing informational
+  `bench split_cpu_budget_5pct=FAIL overhead_pct=22.1` line does not change
+  the gating `budget_verdict=PASS` (software SHM split measurement only).
+- **Measured budget values and deliberate revision.** Authority
+  **48,737/49,650** SLOC in 50 files (`session/mod.rs` 5,567 SLOC / raw
+  **6,920/6,920**; `session/wm.rs` 1,706 / raw 1,874; `core/wm.rs` 3,100 /
+  raw 6,508; `core/input.rs` 1,498 / raw 2,812); adapter Rust
+  **12,543/12,650** (`pikes-compat-lua.rs` 3,132, `protocol.rs` 2,900 / raw
+  3,133, `pikes-compat-hypr.rs` 2,018, `hypr_ipc.rs` 1,470, `state.rs`
+  1,144, `hyprctl.rs` 580, `policy.rs` 424, `rule_match.rs` 393); Lua shim
+  **2,140/2,200** lines in the single unchanged file; renderer 2,032/2,075;
+  nested 1,268/1,300; client presentation 3,166/3,300; deployment
+  **67,746/69,000** SLOC. Authority unstripped 38,354,800 B (diagnostic
+  reference 39,000,000) / stripped **4,535,568/4,610,000 B**; Lua adapter
+  unstripped 6,542,872 B (reference 6,680,000) / stripped
+  **1,164,824/1,185,000 B**; Hyprland adapter unstripped 3,884,352 B
+  (reference 3,960,000) / stripped 682,632/695,800 B; deployment stripped
+  **6,383,024/6,388,800 B**; ready RSS 5,308/6,144 KiB (budget) / baseline
+  5,116/6,144 KiB (footprint); idle 0 ns / 0 ctx; lock packages 125/130.
+  Measured ceiling revisions (~1.8% SLOC headroom, driven by +552 authority
+  SLOC and +51 adapter SLOC for the required translation/interaction):
+  `SOURCE_TOTAL_SLOC_BUDGET` 48,500 -> **49,650** (48,737 measured) and
+  `DEPLOYMENT_SLOC_BUDGET` 67,800 -> **69,000** (67,746 measured). Every
+  binary byte ceiling and every other SLOC ceiling is unchanged and passing
+  (deployment stripped has 5,776 B headroom). No code was moved/minified/
+  compressed/obfuscated, no Lua file split, no new crate/dependency/package
+  and no diagnose schema field added.
+- **Remaining limitations/open.** Tiled drag/resize remains an explicit
+  bounded refusal (focus applied, geometry unchanged, chord pair consumed);
+  pinned Hyprland temporarily floats tiled moved windows with
+  `drag_center_window` and resizes tiled targets through `resizeTarget`.
+  `hover_icon_on_border` cursor icon is not rendered; curved-corner
+  `isInCurvedCorner` has no rounded geometry to test. `hyprctl binds` remains
+  explicitly rejected/unmodeled as before (no fabricated binds JSON); install
+  truth is carried by status `bindings_records/native/aliases/globals`, real
+  adapter `install_ok`/`install_skipped` logs (`reasons=callback_expression:8,
+  dispatch:2,focus_monitor:2,keys_unsupported:8`) and updated tests/docs. No
+  live pinned Hyprland differential reference is authorized, so all claims are
+  `pikes_only`,
+  software-headless 320x240; no physical/differential/full-parity claim is
+  made. The pre-existing Omarchy-court notifications-layer remap race remains
+  a separate observed flake. Other daily-use command gaps outside D227 remain
+  tracked/open.
+- **No regressions/unchanged invariants.** Diagnose schema unchanged
+  (`field_count=76`, `prod_diagnose_bytes=1815`); dependencies unchanged
+  64 normal / 70 all / 125 lock; no Docker image build; stock Omarchy files
+  untouched; existing pointer focus, click-focus, popup/focus-grab, clipboard,
+  agent-input, lock and worker-recovery courts pass unchanged. See
+  `docs/contracts.md` §123, `docs/decisions.md` D227 and
+  `docs/architecture-budget.md` D227.

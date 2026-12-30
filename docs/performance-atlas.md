@@ -653,3 +653,32 @@ deployment stripped 6,370,584/6,388,800 B, ready RSS 5,028/6,144 KiB, idle
 deps 64 normal / 70 all / 125 lock, `prod_diagnose_bytes=1815`,
 `prod_diagnose_schema=yes`, `field_count=76`). No ceiling was revised and no
 code was moved, excluded, minified or obfuscated.
+
+## 13. D227 pinned mouse drag/resize bindings and interactive floating drag/resize
+
+D227 is an observable-compatibility increment rather than a performance
+increment; no new benchmark claim is made. Current pinned install truth (real
+pinned config + real Lua 5.5.1 adapter, `lua-adapter-court-1798670869`) is
+**`records=232 native=86 aliases=95 globals=51 skipped=20`**
+(`callback_expression:8,dispatch:2,focus_monitor:2,keys_unsupported:8`),
+replacing the historical D193/D198/D217/D219/D221/D226 measurement of
+`records=230 native=84 aliases=95 globals=51 skipped=22` which remains
+historical for those cited runs; the two new native records are the stock
+`SUPER+mouse:272` `window.drag()` and `SUPER+mouse:273` `window.resize()`
+binds with exact `{mouse=true}`. Interactive floating drag/resize motion is
+driven from the existing physical pointer path and commits through the
+existing authoritative WM transaction/configure/compose/worker path; no new
+thread, polling loop or per-frame copy was added (threshold/clamp arithmetic
+is bounded per motion event, and the interaction state is O(1) in
+`InputState`). Fresh bounded lab: `test-1798671192` 910/0/59 (64 s, peak
+464,809,984 B), `budget-1798671271` PASS (13 s, peak 466,731,008 B;
+authority 48,737/49,650 SLOC, adapter Rust 12,543/12,650, Lua shim
+2,140/2,200, deployment 67,746/69,000 SLOC, ready RSS 5,308/6,144 KiB, idle
+0 ns/0 ctx), `footprint-1798671284` `budget_verdict=yes` (baseline RSS
+5,116/6,144 KiB, deps 64/70/125, `prod_diagnose_bytes=1815`, `field_count=76`),
+all oom_kill=0. `working-day-court-1798670364`/`-1798670408` and
+`usability-court-1798670810` prove real-foot geometry/pixel/lock/worker-kill
+behavior but make no throughput or to-photon latency claim; paired Hyprland
+comparison remains BLOCKED and all claims are `pikes_only`, software-headless
+320x240. See `docs/decisions.md` D227, `docs/evidence.md` D227,
+`docs/contracts.md` §123 and `docs/architecture-budget.md` D227.

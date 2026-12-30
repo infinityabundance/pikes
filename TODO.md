@@ -98,8 +98,9 @@ better execution. Razor-thin is the implementation, not the experience.
   layer click-focus/restore, popup/grab, target-bound input, drag suppression,
   lock refusal and worker-SIGKILL preservation hold, with real typed bytes
   `abcdf` in `working-day-court` `pointer_focus` and layer court regression
-  proof. Non-stock `follow_mouse`/`mouse_refocus` values and mouse drag/border
-  interaction remain open under the next P1 item.
+  proof. Non-stock `follow_mouse`/`mouse_refocus` values remain open; stock
+  mouse drag/border interaction is addressed by D227 below (interactive
+  floating drag/resize, with tiled targets an explicit bounded refusal).
 - [x] **P0 key repeat (D212; I17).** Stock pinned `repeat_rate=40` and
   `repeat_delay=250` now drive both `wl_keyboard.repeat_info(40,250)` and the
   authority repeating-binding scheduler (`250 ms` delay, `25 ms` interval);
@@ -115,11 +116,31 @@ better execution. Razor-thin is the implementation, not the experience.
   state. Real foot keypad proves exact digit/navigation/re-enable bytes with
   no broker event for the stock default. No `input:numlock_by_default` closed
   `getoption` added because no pinned script queries it.
-- [ ] **P1 mouse dragging and border interaction:** Super+drag move/resize
-  (`window.drag`, `window.resize {mouse=true}`), `drag_center_window`,
-  `drag_threshold`, `resize_on_border`, `extend_border_grab_area`,
-  `hover_icon_on_border`, `click_focus`; pointer hit-testing during animated
-  geometry.
+- [x] **P1 mouse dragging and border interaction (D227).** Stock
+  `SUPER+mouse:272` `window.drag()` and `SUPER+mouse:273`
+  `window.resize()` with exact `{mouse=true}` install as native interactive
+  actions (reserved pointer pseudo-keycodes `0x3fb`/`0x3fc`; exact no-arg
+  dispatchers accepted, arguments/other options/unknown fields rejected or
+  counted, no raw leakage). Authority dispatch on physical synthetic-seat
+  pointer press with canonical modifiers implements interactive floating
+  move/resize: pinned corner-quadrant edge selection, `resize_on_border` +
+  `extend_border_grab_area` border-only grab (stock border 2 + extend 8;
+  inside-window right press does not resize), `binds.drag_threshold`
+  (default 0, Euclidean-squared, origin reset on crossing per pinned
+  controller), bounded move/edge clamps and atomic
+  `SetFloatGeometry`/`SetFloatPosition` transactions, consumed press/release
+  pair, exact release rect/pixel oracles, lock cancellation, client-loss/
+  removal cancellation and worker-SIGKILL mid-drag preservation. Pinned
+  install is now **232 records = 86 native + 95 aliases + 51 globals, 20
+  skipped** (`callback_expression:8,dispatch:2,focus_monitor:2,
+  keys_unsupported:8`). Bounded limits: tiled drag/resize is an explicit
+  refusal (focus applied, geometry unchanged, chord pair consumed; pinned
+  temporary-float/`resizeTarget`/`drag_center_window` are not implemented),
+  `hover_icon_on_border` cursor icon is not rendered (no cursor theme in
+  software-headless 320x240), no curved-corner geometry and no live
+  differential reference; `click_focus` uses the existing authority path.
+  Evidence: `docs/decisions.md` D227, `docs/evidence.md` D227,
+  `docs/contracts.md` §123.
 - [ ] **P1 cursor behaviour:** cursor theme/shape/size (hyprcursor/cursor-shape,
   `hide_on_key_press`, `warp_on_change_workspace`, `enable_hyprcursor`,
   `sync_gsettings_theme`, `no_hardware_cursors`/`use_cpu_buffer`, startup hiding,
@@ -1044,7 +1065,11 @@ rather than adding more.
   (11) performance certification and the Omarchy powered by Pikes Docker
   Compose distribution.
 - [x] D222 §D item 4 — session-owned application launching and startup
-  lifecycle complete (D225); steps (3) and (5)–(11) remain open.
+  lifecycle complete (D225); [x] D222 §D item 5 — scoped unmodified Omarchy
+  lock-screen admission complete (D226); [x] D222 §D item 6 — remaining
+  daily-use commands and mouse interaction: pinned mouse drag/resize
+  bindings and interactive floating drag/resize complete (D227). Steps (3)
+  and (7)–(11) remain open.
 - [ ] Finish the targeted corrections, then tighten the measured budgets to
   reflect deleted code (never keep stale headroom silently, never minify or
   obscure code to fit a line count). The existing TODO and Atlases govern the
@@ -1379,6 +1404,62 @@ Omarchy file or PAM configuration modified.
   Quickshell lock/unlock integration harness is labeled harness, not stock
   QML. The pre-existing Omarchy-court notifications-layer remap race remains
   a separate observed flake.
+
+## D227 — Pinned mouse drag/resize bindings and interactive floating drag/resize (D222 §D item 6)
+
+D227 completes D222 §D item 6 for the observed stock mouse interaction:
+
+- **Translation and install truth.** The external Lua shim/protocol accept
+  exact `mouse:272`/`mouse:273` chords as reserved pseudo-keycodes
+  `0x3fb`/`0x3fc` (above `KEY_MAX` `0x2ff`, non-colliding with wheel
+  `0x3fd`/`0x3fe`; excluded from physical keyboard/agent input paths),
+  exact `{mouse=true}` as `mouse=1`/`OPTION_MOUSE=8`, and exact no-argument
+  `hl.dsp.window.drag()`/`hl.dsp.window.resize()` as native
+  `window_drag`/`window_resize`. Arguments, arbitrary/malformed options,
+  wrong keycodes and non-interactive mouse use are rejected/counted, with no
+  raw expression/option leakage. Pinned install is **232 records = 86 native
+  + 95 aliases + 51 globals, 20 skipped**
+  (`callback_expression:8,dispatch:2,focus_monitor:2,keys_unsupported:8`).
+  Shim is 2,140/2,200 lines in the single unchanged file.
+- **Authority interaction.** Physical synthetic-seat pointer presses
+  (not target-bound agent input) with canonical modifiers match configured
+  pointer-button chords and start interactive floating drag/resize through
+  atomic `WmCommand::SetFloatPosition`/`SetFloatGeometry` transactions.
+  Lock/focus-grab/popup precedence is preserved; border-only resize uses
+  `general.resize_on_border` + `general.extend_border_grab_area` and pinned
+  corner-quadrant edge selection; `binds.drag_threshold` defaults 0 and uses
+  Euclidean-squared distance with origin reset on crossing; move/resize
+  clamps preserve usable-area bounds/minimum size. Release consumes the paired
+  button, clears held state, and lock/adapter-clear/window-removal/client-loss
+  cancel safely; worker SIGKILL mid-drag preserves committed geometry and
+  subsequent pointer works. Tiled drag/resize is an explicit bounded refusal
+  (focus applied, geometry unchanged, chord pair consumed; pinned temporary
+  float/`resizeTarget`/`drag_center_window` are not approximated).
+  `hover_icon_on_border` cursor icon is not rendered and no live Hyprland
+  differential reference is authorized; claim is `pikes_only`,
+  software-headless 320x240.
+- **Validation (bounded lab, sequential, all oom_kill=0).**
+  `doctor-1798670233` PASS; `fmt-fix-1798671024`/`fmt-1798671028`/
+  `clippy-1798671032` PASS; focused `compat_lua_adapter` `shell-1798670234`
+  82/0; full `test-1798671192` **910 passed / 0 failed / 59 ignored** across
+  67 blocks; `working-day-court-1798670364`/`-1798670408` **34/12/6/0 across
+  52** with real foot Super+drag/border-resize/lock-cancel/worker-kill proof
+  (`pointer_focus`); `omarchy-court-1798670437` failed 9/1 on the known
+  notifications-layer remap race, then `omarchy-court-1798670543`/
+  `-1798670628`/`-1798670718` three 10/0 passes;
+  `usability-court-1798670810` PASS (`omarchy_pointer_drag_resize`);
+  `lock-court-1798670823` 4/0; `lua-adapter-court-1798670869` 7/0;
+  `budget-1798671271` PASS; `footprint-1798671284` `budget_verdict=yes`
+  (`field_count=76`, deps 64/70/125). Measured: authority
+  **48,737/49,650** SLOC in 50 files (`session/mod.rs` raw 6,920/6,920),
+  adapter Rust 12,543/12,650, Lua shim 2,140/2,200, deployment
+  **67,746/69,000** SLOC; stripped authority 4,535,568/4,610,000 B, Lua
+  adapter 1,164,824/1,185,000 B, Hyprland 682,632/695,800 B, deployment
+  6,383,024/6,388,800 B. Deliberate measured ~1.8% SLOC ceiling revisions:
+  `SOURCE_TOTAL_SLOC_BUDGET` 48,500 -> 49,650 and `DEPLOYMENT_SLOC_BUDGET`
+  67,800 -> 69,000; all binary and other ceilings unchanged/passing. See
+  `docs/decisions.md` D227, `docs/evidence.md` D227, `docs/contracts.md`
+  §123 and `docs/architecture-budget.md` D227.
 
 ## P0 — required before any drop-in claim (Phase 1 / C0)
 

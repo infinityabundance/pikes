@@ -27,10 +27,10 @@ use super::exec::{
 use super::wayland::{SEAT_REPEAT_DELAY, SEAT_REPEAT_RATE};
 use super::{SessionLockPhase, SessionState, StateError};
 use crate::core::bindings::{
-    is_axis_keycode, parse_action_token, supported_keycode, validate_alias, validate_global_target,
-    BindingAction, BindingRecord, BindingTable, BINDING_OPTION_LOCKED,
-    BINDING_OPTION_NON_CONSUMING, BINDING_OPTION_REPEATING, MAX_ALIAS_BYTES, MAX_BINDINGS,
-    MOD_ALLOWED_MASK,
+    is_pointer_pseudo_keycode, parse_action_token, supported_keycode, validate_alias,
+    validate_global_target, BindingAction, BindingRecord, BindingTable, BINDING_OPTION_LOCKED,
+    BINDING_OPTION_MOUSE, BINDING_OPTION_NON_CONSUMING, BINDING_OPTION_REPEATING, MAX_ALIAS_BYTES,
+    MAX_BINDINGS, MOD_ALLOWED_MASK,
 };
 use crate::core::input::MAX_KEYS_DOWN;
 use crate::core::journal::{BindingTableOutcome, JournalEvent};
@@ -163,6 +163,7 @@ fn parse_rec_options(raw: Option<&str>) -> Result<u8, &'static str> {
             "locked" => options |= BINDING_OPTION_LOCKED,
             "repeating" => options |= BINDING_OPTION_REPEATING,
             "non_consuming" => options |= BINDING_OPTION_NON_CONSUMING,
+            "mouse" => options |= BINDING_OPTION_MOUSE,
             _ => return Err("invalid_options"),
         }
     }
@@ -185,7 +186,7 @@ fn parse_key_request(parts: &[&str]) -> Result<AdapterKeyRequest, &'static str> 
         return Err("invalid_key_mods");
     }
     let keycode: u32 = parts[3].parse().map_err(|_| "invalid_key_keycode")?;
-    if !supported_keycode(keycode) || is_axis_keycode(keycode) {
+    if !supported_keycode(keycode) || is_pointer_pseudo_keycode(keycode) {
         return Err("invalid_key_keycode");
     }
     let down = match parts[4] {
@@ -304,6 +305,14 @@ fn parse_bound(value: &str, limit: u32) -> Result<u32, &'static str> {
     (n <= limit).then_some(n).ok_or("invalid_config")
 }
 
+fn parse_config_bool(value: &str) -> Result<bool, &'static str> {
+    match value {
+        "true" => Ok(true),
+        "false" => Ok(false),
+        _ => Err("invalid_config"),
+    }
+}
+
 fn parse_adapter_config(entries: &[(String, String)]) -> Result<WmConfig, &'static str> {
     let mut cfg = WmConfig::default();
     for (key, value) in entries {
@@ -317,6 +326,11 @@ fn parse_adapter_config(entries: &[(String, String)]) -> Result<WmConfig, &'stat
                 cfg.active_border = parse_color(value)?
             }
             "general.col.inactive_border" => cfg.inactive_border = parse_color(value)?,
+            "general.resize_on_border" => cfg.resize_on_border = parse_config_bool(value)?,
+            "general.extend_border_grab_area" => {
+                cfg.extend_border_grab_area = parse_bound(value, 100)?
+            }
+            "binds.drag_threshold" => cfg.drag_threshold = parse_bound(value, 1024)?,
             _ => return Err("invalid_config"),
         }
     }
@@ -934,6 +948,16 @@ impl AdapterBridge {
             .map(|record| (record.action.clone(), record.options))
     }
 
+    pub(super) fn match_pointer_binding(
+        &self,
+        keycode: u32,
+        depressed: u32,
+    ) -> Option<(BindingAction, u8)> {
+        self.bindings
+            .match_pointer_record(keycode, depressed)
+            .map(|record| (record.action.clone(), record.options))
+    }
+
     pub(super) fn stop_repeat(&mut self, keycode: u32) {
         self.repeat.retain(|entry| entry.0 != keycode);
     }
@@ -1039,7 +1063,14 @@ impl AdapterBridge {
         let native = ready
             .records
             .iter()
-            .filter(|r| matches!(r.action, BindingAction::Native(_)))
+            .filter(|r| {
+                matches!(
+                    r.action,
+                    BindingAction::Native(_)
+                        | BindingAction::WindowDrag
+                        | BindingAction::WindowResize
+                )
+            })
             .count();
         let aliases = ready
             .records
@@ -2170,6 +2201,7 @@ impl SessionState {
     fn dispatch_adapter_action(&mut self, keycode: u32, action: BindingAction, allow_locked: bool) {
         match action {
             BindingAction::Native(command) => self.wm_handle_command(command),
+            BindingAction::WindowDrag | BindingAction::WindowResize => {}
             BindingAction::DispatchAlias(alias) => {
                 if self.adapter.dispatch_alias(&alias) && allow_locked {
                     self.session_exec.grant_locked_dispatch();
@@ -2239,7 +2271,12 @@ impl SessionState {
         let Some((action, options)) = self.adapter.match_binding(keycode, depressed) else {
             return false;
         };
-        if options & BINDING_OPTION_LOCKED == 0 || matches!(action, BindingAction::Native(_)) {
+        if options & BINDING_OPTION_LOCKED == 0
+            || matches!(
+                action,
+                BindingAction::Native(_) | BindingAction::WindowDrag | BindingAction::WindowResize
+            )
+        {
             return false;
         }
         let consume = options & BINDING_OPTION_NON_CONSUMING == 0;
@@ -2282,7 +2319,12 @@ impl SessionState {
             };
             if options & BINDING_OPTION_REPEATING == 0
                 || (locked && options & BINDING_OPTION_LOCKED == 0)
-                || matches!(action, BindingAction::Native(_))
+                || matches!(
+                    action,
+                    BindingAction::Native(_)
+                        | BindingAction::WindowDrag
+                        | BindingAction::WindowResize
+                )
             {
                 self.adapter.stop_repeat(keycode);
                 continue;
@@ -2294,6 +2336,7 @@ impl SessionState {
     pub(super) fn clear_binding_input_state(&mut self) {
         self.adapter.clear_repeat();
         self.wm.clear_consumed();
+        self.input.end_pointer_interaction();
         self.clear_global_shortcut_releases();
     }
 

@@ -60,9 +60,9 @@ use protocol::{
     parse_runtime_workspace_rule_dwindle, parse_shim_output, translate, AckOutcome, AliasBook,
     DispatchLookup, EvalRequest, InvokedStatus, NativeAction, PolicyMode, PolicyResult, RawBind,
     RuleOpacity, RuleProps, RuntimeAction, ShimEvent, ShimReport, ShimTimer, WindowRule,
-    WireAction, WorkspaceMode, KEYCODE_MOUSE_DOWN, KEYCODE_MOUSE_UP, MAX_BINDINGS,
-    MAX_EVENT_REGISTRATIONS, MAX_SHIM_OUTPUT_BYTES, MOD_CONTROL, MOD_SHIFT, OPTION_LOCKED,
-    OPTION_NON_CONSUMING, OPTION_REPEATING,
+    WireAction, WorkspaceMode, KEYCODE_MOUSE_DOWN, KEYCODE_MOUSE_LEFT, KEYCODE_MOUSE_RIGHT,
+    KEYCODE_MOUSE_UP, MAX_BINDINGS, MAX_EVENT_REGISTRATIONS, MAX_SHIM_OUTPUT_BYTES, MOD_CONTROL,
+    MOD_SHIFT, OPTION_LOCKED, OPTION_MOUSE, OPTION_NON_CONSUMING, OPTION_REPEATING,
 };
 #[cfg(feature = "lab-hooks")]
 use rustix::process::{kill_process_group, Pid, Signal};
@@ -198,6 +198,89 @@ fn wheel_chords_parse_encode_and_reject_reserved_variants() {
     assert_eq!(
         encode_install(9, &translation),
         "install 9 3\nrec 64 1021 native workspace_rel:1\nrec 64 1022 native workspace_rel:-1\nrec 0 1021 alias t1-2\nend 9\n"
+    );
+}
+
+#[test]
+fn pointer_button_chords_parse_encode_and_reject_reserved_variants() {
+    assert_eq!(KEYCODE_MOUSE_LEFT, 0x3fb);
+    assert_eq!(KEYCODE_MOUSE_RIGHT, 0x3fc);
+    assert_eq!(
+        parse_chord("SUPER + mouse:272"),
+        Ok((MOD_SUPER, KEYCODE_MOUSE_LEFT))
+    );
+    assert_eq!(
+        parse_chord("SUPER + mouse:273"),
+        Ok((MOD_SUPER, KEYCODE_MOUSE_RIGHT))
+    );
+    assert_eq!(parse_chord("mouse:272"), Ok((0, KEYCODE_MOUSE_LEFT)));
+    assert_eq!(parse_chord("MOUSE:273"), Ok((0, KEYCODE_MOUSE_RIGHT)));
+    assert_eq!(
+        parse_chord("super+shift+mouse:272"),
+        Ok((MOD_SUPER | MOD_SHIFT, KEYCODE_MOUSE_LEFT))
+    );
+    for (chord, expected) in [
+        ("SUPER + mouse:271", "unsupported key"),
+        ("SUPER + mouse:274", "unsupported key"),
+        ("SUPER + mouse:", "unsupported key"),
+        ("SUPER + mouse:0272", "unsupported key"),
+        ("SUPER + mouse:-272", "unsupported key"),
+        ("SUPER + mouse:272:1", "unsupported key"),
+        ("SUPER + code:1027", "unsupported key"),
+        ("SUPER + code:1028", "unsupported key"),
+        ("SUPER + code:1029", "unsupported key"),
+        ("SUPER + code:1030", "unsupported key"),
+        ("mouse:272 + A", "unsupported modifier"),
+    ] {
+        assert_eq!(
+            parse_chord(chord),
+            Err(expected.to_string()),
+            "chord {chord:?}"
+        );
+    }
+}
+
+#[test]
+fn mouse_interactive_binds_require_exact_option_and_encode() {
+    let text = shim_text(&[
+        "bind\tSUPER + mouse:272\tMove window\tnative\twindow_drag\tdescription,mouse=1",
+        "bind\tSUPER + mouse:273\tResize window\tnative\twindow_resize\tdescription,mouse=1",
+        "bind\tSUPER + mouse:272\tDrag args\tunsupported\twindow_drag\tdescription,mouse=1",
+        "bind\tSUPER + SHIFT + mouse:273\tResize args\tunsupported\twindow_resize\tdescription,mouse=1",
+        "bind\tSUPER + mouse:272\tMissing option\tnative\twindow_drag\tdescription",
+        "bind\tSUPER + mouse:272\tUnknown option\tnative\twindow_drag\tdescription,bogus,mouse=1",
+        "bind\tSUPER + mouse:272\tMouse false\tnative\twindow_drag\tdescription,mouse=0",
+        "bind\tSUPER + mouse:272\tCombined\tnative\twindow_drag\tdescription,locked=1,mouse=1",
+        "bind\tSUPER + A\tWrong key\tnative\twindow_drag\tdescription,mouse=1",
+        "bind\tSUPER + mouse:272\tWrong action\tnative\tclose\tdescription,mouse=1",
+        "bind\tSUPER + mouse:272\tExec mouse\texec\tcmd\tdescription,mouse=1",
+    ]);
+    let report = parse_shim_output(&text).expect("parse mouse shim");
+    let translation = translate(&report, "t1").expect("translate mouse binds");
+    assert_eq!(translation.raw_binds, 11);
+    assert_eq!(translation.bindings.len(), 2);
+    assert_eq!(translation.native_count, 2);
+    assert_eq!(translation.skipped_total, 9);
+    let reasons: std::collections::BTreeMap<_, _> =
+        translation.skipped_reasons.iter().cloned().collect();
+    assert_eq!(reasons.get("window_drag"), Some(&1));
+    assert_eq!(reasons.get("window_resize"), Some(&1));
+    assert_eq!(reasons.get("option_unsupported"), Some(&7));
+    assert!(translation
+        .bindings
+        .iter()
+        .all(|binding| binding.options == OPTION_MOUSE));
+    assert_eq!(
+        translation.bindings[0].action,
+        WireAction::Native(NativeAction::WindowDrag)
+    );
+    assert_eq!(
+        translation.bindings[1].action,
+        WireAction::Native(NativeAction::WindowResize)
+    );
+    assert_eq!(
+        encode_install(5, &translation),
+        "install 5 2\nrec 64 1019 native window_drag mouse\nrec 64 1020 native window_resize mouse\nend 5\n"
     );
 }
 
@@ -2192,6 +2275,9 @@ fn adapter_config_installs_dwindle_gaps_borders_atomically_and_exact_pixels() {
             "cfg general.border_size 2",
             "cfg general.col.active_border.colors.1 rgba(33ccffee)",
             "cfg general.col.inactive_border rgba(595959aa)",
+            "cfg general.resize_on_border true",
+            "cfg general.extend_border_grab_area 8",
+            "cfg binds.drag_threshold 4",
             "rec 64 105 native focus_left",
             "rec 64 28 native fullscreen",
             "rec 72 33 native maximized",
@@ -2219,6 +2305,17 @@ fn adapter_config_installs_dwindle_gaps_borders_atomically_and_exact_pixels() {
     );
     let bad_num = install_records(&mut client, 3, &["cfg general.gaps_in 101"]);
     assert_eq!(bad_num, "err install token=3 reason=invalid_config\n");
+    for (token, line) in [
+        (4, "cfg general.resize_on_border 1"),
+        (5, "cfg general.extend_border_grab_area 101"),
+        (6, "cfg binds.drag_threshold 1025"),
+        (7, "cfg general.unknown_pointer_key true"),
+    ] {
+        assert_eq!(
+            install_records(&mut client, token, &[line]),
+            format!("err install token={token} reason=invalid_config\n")
+        );
+    }
     let after_bad = sess.status();
     assert_eq!(after_bad["bindings_generation"], "1");
     assert_eq!(after_bad["bindings_records"], "3");
@@ -2639,6 +2736,145 @@ fn omarchy_float_relative_move_uses_outer_rect_clamps_and_fails_closed() {
     assert!(sess
         .ctl(&format!("omarchy-set-fullscreen {id} none"))
         .starts_with("ok"));
+    sess.quit();
+}
+
+#[cfg(feature = "lab-hooks")]
+#[test]
+fn authority_accepts_mouse_interactive_records_and_rejects_wrong_options() {
+    let mut sess = SessionProc::launch_wm(1000, 3000, None);
+    sess.wait_epoch_running(1, T);
+    let mut client = AdapterClient::connect(&sess);
+    client.send(HELLO_LINE);
+    assert_eq!(client.recv(), "ok hello\n");
+    let ok = install_records(
+        &mut client,
+        1,
+        &[
+            "rec 64 1019 native window_drag mouse",
+            "rec 64 1020 native window_resize mouse",
+        ],
+    );
+    assert!(
+        ok.starts_with("ok install token=1 gen=1 records=2 native=2 aliases=0"),
+        "mouse install: {ok}"
+    );
+    let status = sess.status();
+    assert_eq!(status["bindings_records"], "2");
+    assert_eq!(status["bindings_native"], "2");
+    assert_eq!(status["bindings_aliases"], "0");
+    for (token, record, reason) in [
+        (2, "rec 64 1019 native window_drag", "invalid_options"),
+        (3, "rec 64 1019 native close mouse", "invalid_options"),
+        (4, "rec 64 30 native window_drag mouse", "invalid_options"),
+        (5, "rec 64 1019 alias mouse-alias mouse", "invalid_options"),
+        (
+            6,
+            "rec 64 1019 native window_drag mystery",
+            "invalid_options",
+        ),
+    ] {
+        assert_eq!(
+            install_records(&mut client, token, &[record]),
+            format!("err install token={token} reason={reason}\n"),
+            "record {record:?}"
+        );
+    }
+    assert_eq!(sess.status()["bindings_records"], "2");
+    assert_eq!(sess.status()["bindings_generation"], "1");
+    sess.quit();
+}
+
+#[cfg(feature = "lab-hooks")]
+#[test]
+fn authority_pointer_drag_threshold_border_resize_and_consumed_buttons() {
+    let mut sess = SessionProc::launch_wm(1000, 3000, None);
+    sess.wait_epoch_running(1, T);
+    let mut adapter = AdapterClient::connect(&sess);
+    adapter.send(HELLO_LINE);
+    assert_eq!(adapter.recv(), "ok hello\n");
+    let ok = install_records(
+        &mut adapter,
+        1,
+        &[
+            "cfg general.border_size 2",
+            "cfg general.resize_on_border true",
+            "cfg general.extend_border_grab_area 8",
+            "cfg binds.drag_threshold 8",
+            "rec 64 1019 native window_drag mouse",
+            "rec 64 1020 native window_resize mouse",
+        ],
+    );
+    assert!(ok.starts_with("ok install token=1"), "install: {ok}");
+    let mut client = WmFixtureClient::connect(&sess.socket_path, false).expect("connect client");
+    client
+        .commit_solid([0x10, 0x20, 0x30, 0xFF], 320, 240, T)
+        .expect("commit client");
+    let status = sess.wait_status(
+        |s| {
+            parse_wm_layout(s)
+                .is_ok_and(|layout| layout.len() == 1 && layout[0].visible && layout[0].tile_w > 0)
+        },
+        T,
+        "initial tile",
+    );
+    let key = parse_wm_layout(&status).unwrap()[0].key();
+    let id = state_window_id(&sess.ctl("omarchy-state"), &key);
+    assert!(sess
+        .ctl(&format!("omarchy-toggle-float {id}"))
+        .starts_with("ok"));
+    assert!(sess
+        .ctl(&format!("omarchy-float-resize {id} 200 120"))
+        .starts_with("ok"));
+    assert!(sess
+        .ctl(&format!("omarchy-float-center {id}"))
+        .starts_with("ok"));
+    let geometry = |sess: &SessionProc| -> (i32, i32, u32, u32) {
+        let layout = parse_wm_layout(&sess.status()).expect("parse layout");
+        let entry = layout
+            .iter()
+            .find(|entry| entry.key() == key)
+            .expect("window layout entry");
+        (entry.x, entry.y, entry.tile_w, entry.tile_h)
+    };
+    assert_eq!(geometry(&sess), (62, 62, 196, 116));
+    let pointer = |sess: &SessionProc, line: &str| {
+        let out = sess.ctl(line);
+        assert!(out.starts_with("ok"), "{line}: {out}");
+    };
+    synth_modifiers(&sess, MOD_SUPER);
+    pointer(&sess, "synthetic-pointer-move 160 120");
+    pointer(&sess, "synthetic-pointer-button 272 pressed");
+    assert_eq!(sess.status()["pointer_buttons"], "1");
+    // Below binds:drag_threshold (8): distance 5 is ignored.
+    pointer(&sess, "synthetic-pointer-move 165 120");
+    assert_eq!(geometry(&sess), (62, 62, 196, 116));
+    // Crossing the threshold resets the drag origin at the crossing point.
+    pointer(&sess, "synthetic-pointer-move 170 124");
+    assert_eq!(geometry(&sess), (62, 62, 196, 116));
+    pointer(&sess, "synthetic-pointer-move 180 134");
+    assert_eq!(geometry(&sess), (72, 72, 196, 116));
+    pointer(&sess, "synthetic-pointer-button 272 released");
+    synth_modifiers(&sess, 0);
+    assert_eq!(sess.status()["pointer_buttons"], "0");
+    // Border-only resize in the 2px border + 8px extended grab area: outer is
+    // 70,70,200x120; press at 273,130 (3px outside outer, inside extended) and
+    // drag +10,+10 grows the bottom-right corner without moving outer origin.
+    pointer(&sess, "synthetic-pointer-move 273 130");
+    pointer(&sess, "synthetic-pointer-button 273 pressed");
+    // drag_threshold applies to resize too: crossing resets the origin.
+    pointer(&sess, "synthetic-pointer-move 283 140");
+    assert_eq!(geometry(&sess), (72, 72, 196, 116));
+    pointer(&sess, "synthetic-pointer-move 293 150");
+    assert_eq!(geometry(&sess), (72, 72, 206, 126));
+    pointer(&sess, "synthetic-pointer-button 273 released");
+    assert_eq!(sess.status()["pointer_buttons"], "0");
+    // Inside the window outer rect a right-button press does not resize.
+    pointer(&sess, "synthetic-pointer-move 150 130");
+    pointer(&sess, "synthetic-pointer-button 273 pressed");
+    pointer(&sess, "synthetic-pointer-move 170 150");
+    pointer(&sess, "synthetic-pointer-button 273 released");
+    assert_eq!(geometry(&sess), (72, 72, 206, 126));
     sess.quit();
 }
 
@@ -8365,6 +8601,117 @@ fn run_shim(config_text: &str, input: &str) -> String {
         report
     );
     String::from_utf8_lossy(&output.stdout).to_string()
+}
+
+#[cfg(feature = "lab-hooks")]
+fn run_shim_report(config_text: &str) -> String {
+    let base = std::env::temp_dir().join(format!(
+        "pikes-shim-report-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    DirBuilder::new()
+        .recursive(true)
+        .create(&base)
+        .expect("create shim report dir");
+    let config = base.join("config.lua");
+    let out = base.join("out.txt");
+    fs::write(&config, config_text).expect("write shim report config");
+    let shim =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/compat_adapter/hl_shim.lua");
+    let output = Command::new("lua")
+        .arg(&shim)
+        .arg(&config)
+        .arg(&out)
+        .env("PIKES_LUA_WORK_DIR", &base)
+        .output()
+        .expect("run lua shim report");
+    let report = fs::read_to_string(&out).unwrap_or_default();
+    let _ = fs::remove_dir_all(&base);
+    assert!(
+        output.status.success(),
+        "lua shim report failed: {} stderr={:?} report={:?}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr),
+        report
+    );
+    report
+}
+
+#[cfg(feature = "lab-hooks")]
+#[test]
+fn shim_real_mouse_drag_resize_options_are_exact_and_never_leak_expressions() {
+    let config = r#"
+hl.config({ general = { resize_on_border = true, extend_border_grab_area = 8 }, binds = { drag_threshold = 4 } })
+local secret = "RAWLUA_SECRET"
+hl.bind("SUPER + mouse:272", hl.dsp.window.drag(), { mouse = true })
+hl.bind("SUPER + mouse:273", hl.dsp.window.resize(), { mouse = true })
+hl.bind("SUPER + mouse:272", hl.dsp.window.drag(secret), { mouse = true })
+hl.bind("SUPER + SHIFT + mouse:273", hl.dsp.window.resize(secret), { mouse = true })
+hl.bind("SUPER + mouse:273", hl.dsp.window.resize(), { mouse = false })
+hl.bind("SUPER + mouse:272", hl.dsp.window.drag(), { mouse = true, bogus = secret })
+hl.bind("SUPER + A", hl.dsp.window.drag(), { mouse = true })
+hl.bind("SUPER + mouse:272", hl.dsp.window.close(), { mouse = true })
+"#;
+    let text = run_shim_report(config);
+    for expected in [
+        "bind\tSUPER + mouse:272\t\tnative\twindow_drag\tmouse=1",
+        "bind\tSUPER + mouse:273\t\tnative\twindow_resize\tmouse=1",
+    ] {
+        assert!(text.lines().any(|line| line == expected), "{text}");
+    }
+    let report = parse_shim_output(&text).expect("parse real mouse shim report");
+    assert_eq!(
+        report
+            .config_values
+            .get("general.resize_on_border")
+            .map(String::as_str),
+        Some("true")
+    );
+    assert_eq!(
+        report
+            .config_values
+            .get("general.extend_border_grab_area")
+            .map(String::as_str),
+        Some("8")
+    );
+    assert_eq!(
+        report
+            .config_values
+            .get("binds.drag_threshold")
+            .map(String::as_str),
+        Some("4")
+    );
+    let translation = translate(&report, "t1").expect("translate real mouse shim");
+    assert_eq!(translation.raw_binds, 8);
+    assert_eq!(translation.bindings.len(), 2);
+    assert_eq!(translation.native_count, 2);
+    assert_eq!(translation.skipped_total, 6);
+    let reasons: std::collections::BTreeMap<_, _> =
+        translation.skipped_reasons.iter().cloned().collect();
+    assert_eq!(reasons.get("options"), Some(&1));
+    assert_eq!(reasons.get("window_drag"), Some(&1));
+    assert_eq!(reasons.get("window_resize"), Some(&1));
+    assert_eq!(reasons.get("option_unsupported"), Some(&3));
+    let encoded = encode_install(13, &translation);
+    assert!(encoded.contains("rec 64 1019 native window_drag mouse\n"));
+    assert!(encoded.contains("rec 64 1020 native window_resize mouse\n"));
+    assert!(encoded.contains("cfg binds.drag_threshold 4\n"));
+    assert!(encoded.contains("cfg general.extend_border_grab_area 8\n"));
+    assert!(encoded.contains("cfg general.resize_on_border true\n"));
+    assert!(
+        !text.contains("RAWLUA_SECRET") && !encoded.contains("RAWLUA_SECRET"),
+        "raw Lua expression leaked into shim/wire"
+    );
+    for forbidden in ["bogus", "mouse=false", "mouse=0", "RAWLUA"] {
+        assert!(
+            !encoded.contains(forbidden),
+            "raw option {forbidden:?} leaked into wire"
+        );
+    }
 }
 
 #[cfg(feature = "lab-hooks")]

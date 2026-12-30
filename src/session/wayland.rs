@@ -1131,6 +1131,7 @@ impl SessionState {
         let mut count = self.apply_input_delta_for(delta, target);
         count = count.saturating_add(self.sync_hierarchy_pointer_input_for(target));
         if target.is_none() {
+            self.pointer_interaction_motion(x, y);
             self.follow_pointer_focus();
         }
         Ok(count)
@@ -1209,6 +1210,18 @@ impl SessionState {
         target: Option<ConnectionId>,
     ) -> Result<(InputResult, u64), String> {
         let mut count = 0u64;
+        if target.is_none() && !pressed && self.input.take_consumed_pointer_button(button) {
+            let _ = self
+                .input
+                .release_button(button)
+                .map_err(|err| err.to_string())?;
+            self.pointer_interaction_end_button(button);
+            self.bump_state_generation();
+            return Ok((InputResult::Consumed, 0));
+        }
+        if target.is_none() && !pressed {
+            self.pointer_interaction_end_button(button);
+        }
         if pressed && !self.input.lock_active() {
             // An active Hyprland focus grab owns outside-whitelist clicks:
             // clear it, emit `cleared`, bundle the focus delta and consume the
@@ -1242,6 +1255,9 @@ impl SessionState {
             }
             if dismissed {
                 self.bump_state_generation();
+                return Ok((InputResult::Consumed, 0));
+            }
+            if target.is_none() && self.pointer_wm_button_press(button) {
                 return Ok((InputResult::Consumed, 0));
             }
             if target.is_none() {

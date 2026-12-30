@@ -241,6 +241,12 @@ pub struct WmConfig {
     pub border_size: u32,
     pub active_border: u32,
     pub inactive_border: u32,
+    /// Pinned Hyprland `general:resize_on_border` / `general:extend_border_grab_area`
+    /// and `binds:drag_threshold` interactive pointer policy (Hyprland defaults:
+    /// false, 15, 0).
+    pub resize_on_border: bool,
+    pub extend_border_grab_area: u32,
+    pub drag_threshold: u32,
 }
 
 impl Default for WmConfig {
@@ -251,6 +257,9 @@ impl Default for WmConfig {
             border_size: 0,
             active_border: 0x00ff_ffff,
             inactive_border: 0x0044_4444,
+            resize_on_border: false,
+            extend_border_grab_area: 15,
+            drag_threshold: 0,
         }
     }
 }
@@ -726,6 +735,13 @@ pub enum WmCommand {
         window: Option<SurfaceKey>,
         x: i32,
         y: i32,
+    },
+    SetFloatGeometry {
+        window: Option<SurfaceKey>,
+        x: i32,
+        y: i32,
+        width: u32,
+        height: u32,
     },
     CenterFloat(Option<SurfaceKey>),
     AlterZorder {
@@ -3013,6 +3029,43 @@ impl Wm {
         true
     }
 
+    fn set_float_geometry_in(
+        &mut self,
+        window: Option<SurfaceKey>,
+        x: i32,
+        y: i32,
+        width: u32,
+        height: u32,
+    ) -> bool {
+        if width == 0
+            || height == 0
+            || width > MAX_FLOAT_DIMENSION
+            || height > MAX_FLOAT_DIMENSION
+            || x.unsigned_abs() > MAX_FLOAT_COORD as u32
+            || y.unsigned_abs() > MAX_FLOAT_COORD as u32
+        {
+            return false;
+        }
+        let Some(surface) = self.float_target(window) else {
+            return false;
+        };
+        let Some(meta) = self.windows.get_mut(&surface) else {
+            return false;
+        };
+        if meta.float_size == Some((width, height))
+            && meta.float_move == Some((x, y))
+            && !meta.float_center
+        {
+            return false;
+        }
+        meta.float_size = Some((width, height));
+        meta.float_move = Some((x, y));
+        meta.float_center = false;
+        self.note_layout_intent();
+        self.invalidate_layout_cache();
+        true
+    }
+
     fn center_float_in(&mut self, window: Option<SurfaceKey>) -> bool {
         let Some(surface) = self.float_target(window) else {
             return false;
@@ -3443,6 +3496,13 @@ impl Wm {
             WmCommand::SetFloatPosition { window, x, y } => {
                 outcome(self.move_float_in(window, x, y))
             }
+            WmCommand::SetFloatGeometry {
+                window,
+                x,
+                y,
+                width,
+                height,
+            } => outcome(self.set_float_geometry_in(window, x, y, width, height)),
             WmCommand::CenterFloat(window) => outcome(self.center_float_in(window)),
             WmCommand::AlterZorder { window, top } => outcome(self.alter_zorder_in(window, top)),
             WmCommand::TagWindow { window, add, tag } => {
@@ -3574,6 +3634,7 @@ mod tests {
             border_size: 2,
             active_border: 0x33ccff,
             inactive_border: 0x595959,
+            ..WmConfig::default()
         };
         let one = dwindle_layout(1, output, config);
         assert_eq!(one, vec![(key(1), TileRect::new(12, 12, 296, 216))]);
@@ -4033,6 +4094,7 @@ mod tests {
             border_size: 2,
             active_border: 0x33ccff,
             inactive_border: 0x595959,
+            ..WmConfig::default()
         };
         let mut wm = Wm::new();
         wm.set_config(config);
@@ -4101,6 +4163,7 @@ mod tests {
             border_size: 2,
             active_border: 0x33ccff,
             inactive_border: 0x595959,
+            ..WmConfig::default()
         });
         assert!(wm.map_window_in(key(1), output, area));
         assert!(wm.map_window_in(key(2), output, area));
@@ -5035,6 +5098,7 @@ mod tests {
             border_size: 2,
             active_border: 0x33ccff,
             inactive_border: 0x595959,
+            ..WmConfig::default()
         };
         let mut wm = Wm::new();
         wm.set_config(style);
@@ -5383,6 +5447,7 @@ mod tests {
             border_size: 2,
             active_border: 0x33ccff,
             inactive_border: 0x595959,
+            ..WmConfig::default()
         };
         let mut wm = Wm::new();
         wm.set_config(pinned);
@@ -6334,5 +6399,110 @@ mod tests {
             .apply_command(WmCommand::ToggleFloat(Some(key(1))))
             .changed());
         assert_eq!(wm.floating_outer_rect_for(key(1), output, output), None);
+    }
+
+    #[test]
+    fn set_float_geometry_updates_outer_position_and_size_atomically() {
+        let output = TileRect::new(0, 0, 320, 240);
+        let mut wm = Wm::new();
+        wm.set_config(WmConfig {
+            border_size: 2,
+            resize_on_border: true,
+            extend_border_grab_area: 8,
+            drag_threshold: 3,
+            ..WmConfig::default()
+        });
+        assert_eq!(
+            wm.config(),
+            WmConfig {
+                border_size: 2,
+                resize_on_border: true,
+                extend_border_grab_area: 8,
+                drag_threshold: 3,
+                ..WmConfig::default()
+            }
+        );
+        assert!(wm.map_window_in(key(1), output, output));
+        assert_eq!(
+            wm.apply_command(WmCommand::SetFloatGeometry {
+                window: Some(key(1)),
+                x: 20,
+                y: 30,
+                width: 100,
+                height: 80,
+            }),
+            CommandOutcome::Unchanged
+        );
+        assert!(wm
+            .apply_command(WmCommand::ToggleFloat(Some(key(1))))
+            .changed());
+        assert_eq!(
+            wm.apply_command(WmCommand::SetFloatGeometry {
+                window: Some(key(1)),
+                x: 20,
+                y: 30,
+                width: 100,
+                height: 80,
+            }),
+            CommandOutcome::Changed
+        );
+        assert_eq!(
+            wm.floating_outer_rect_for(key(1), output, output),
+            Some(TileRect::new(20, 30, 100, 80))
+        );
+        assert_eq!(
+            wm.rect_for(key(1), output, output),
+            Some(TileRect::new(22, 32, 96, 76))
+        );
+        assert_eq!(
+            wm.apply_command(WmCommand::SetFloatGeometry {
+                window: Some(key(1)),
+                x: 20,
+                y: 30,
+                width: 100,
+                height: 80,
+            }),
+            CommandOutcome::Unchanged
+        );
+        for bad in [
+            WmCommand::SetFloatGeometry {
+                window: Some(key(1)),
+                x: 20,
+                y: 30,
+                width: 0,
+                height: 80,
+            },
+            WmCommand::SetFloatGeometry {
+                window: Some(key(1)),
+                x: 20,
+                y: 30,
+                width: MAX_FLOAT_DIMENSION + 1,
+                height: 80,
+            },
+            WmCommand::SetFloatGeometry {
+                window: Some(key(1)),
+                x: MAX_FLOAT_COORD + 1,
+                y: 30,
+                width: 100,
+                height: 80,
+            },
+        ] {
+            assert_eq!(wm.apply_command(bad), CommandOutcome::Unchanged);
+        }
+        // The layout still clamps to the usable area exactly like existing
+        // float move/resize commands.
+        assert!(wm
+            .apply_command(WmCommand::SetFloatGeometry {
+                window: Some(key(1)),
+                x: 300,
+                y: 200,
+                width: 200,
+                height: 120,
+            })
+            .changed());
+        assert_eq!(
+            wm.floating_outer_rect_for(key(1), output, output),
+            Some(TileRect::new(120, 120, 200, 120))
+        );
     }
 }

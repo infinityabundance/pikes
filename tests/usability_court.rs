@@ -51,6 +51,7 @@ const PINNED_TERM_LIST: &str =
     "/usr/share/omarchy/default/xdg-terminal-exec/hyprland-xdg-terminals.list";
 
 const BTN_LEFT: u32 = 272;
+const BTN_RIGHT: u32 = 273;
 const MOD_SHIFT: u32 = 1;
 const MOD_CTRL: u32 = 4;
 const MOD_NUMLOCK: u32 = 16;
@@ -363,6 +364,13 @@ impl InputBroker {
         self.pointer_move(x, y);
         self.send(&format!("pointer-button {BTN_LEFT} pressed"));
         self.send(&format!("pointer-button {BTN_LEFT} released"));
+    }
+
+    fn pointer_button(&mut self, button: u32, pressed: bool) {
+        self.send(&format!(
+            "pointer-button {button} {}",
+            if pressed { "pressed" } else { "released" }
+        ));
     }
 
     fn keymap(&mut self, text: &[u8]) {
@@ -2567,8 +2575,8 @@ fn everyday_real_application_usability_court_summary() {
             s.get("adapter_connected").map(String::as_str) == Some("1")
                 && s.get("bindings_installed").map(String::as_str) == Some("1")
                 && status_u64(s, "bindings_generation") == 1
-                && status_u64(s, "bindings_records") == 230
-                && status_u64(s, "bindings_native") == 84
+                && status_u64(s, "bindings_records") == 232
+                && status_u64(s, "bindings_native") == 86
                 && status_u64(s, "bindings_aliases") == 95
                 && status_u64(s, "bindings_globals") == 51
                 && s.get("bindings_rejected").map(String::as_str) == Some("0")
@@ -2578,14 +2586,14 @@ fn everyday_real_application_usability_court_summary() {
     );
     wait_adapter_log(
         &mut adapter,
-        "event install_ok reload=0 gen=1 records=230 native=84 aliases=95 skipped=22 duplicate_shadows=0 globals=51",
+        "event install_ok reload=0 gen=1 records=232 native=86 aliases=95 skipped=20 duplicate_shadows=0 globals=51",
         "pinned Omarchy install summary",
     );
     assert_startup_stubs(&fx);
     assert_eq!(initial["adapter_installs_ok"], "1");
     assert_eq!(initial["adapter_installs_rejected"], "0");
     lines.push(
-        "scenario=omarchy_pinned_install result=PASS adapter=pikes-compat-lua+lua-5.5.1 records=230 native=84 aliases=95 globals=51 skipped=22 rejected=0 action_universal_paste=installed".to_string(),
+        "scenario=omarchy_pinned_install result=PASS adapter=pikes-compat-lua+lua-5.5.1 records=232 native=86 aliases=95 globals=51 skipped=20 rejected=0 action_universal_paste=installed".to_string(),
     );
 
     let mut broker_b = InputBroker::connect(&sess_b);
@@ -2686,8 +2694,8 @@ fn everyday_real_application_usability_court_summary() {
     .expect("resized foot pixel boundary oracle");
     let st = sess_b.status();
     assert_eq!(st["bindings_generation"], "1");
-    assert_eq!(st["bindings_records"], "230");
-    assert_eq!(st["bindings_native"], "84");
+    assert_eq!(st["bindings_records"], "232");
+    assert_eq!(st["bindings_native"], "86");
     broker_b.modifiers(MOD_SUPER, 0, 0, 0);
     broker_b.tap(KEY_EQUAL);
     broker_b.modifiers(0, 0, 0, 0);
@@ -2704,6 +2712,110 @@ fn everyday_real_application_usability_court_summary() {
     .expect("restored foot pixel boundary oracle");
     foot_a.assert_alive("foot resize a");
     foot_b.assert_alive("foot resize b");
+
+    // --- D227: pinned SUPER+mouse:272 drag and border resize on real foot ---
+    let drag_layout = parse_wm_layout(&sess_b.status()).expect("pre-pointer layout");
+    let drag_key = drag_layout
+        .iter()
+        .find(|entry| entry.visible && entry.x == 167 && entry.tile_w == 141)
+        .expect("right tiled foot for pointer drag")
+        .key();
+    let drag_id = array_field(&inspect_workspace(&sess_b), "windows")
+        .iter()
+        .find(|w| w.field("key").and_then(JsonValue::as_str) == Some(drag_key.as_str()))
+        .map(|w| u64_field(w, "window_id"))
+        .expect("drag foot window id");
+    let toggle = sess_b.ctl(&format!("omarchy-toggle-float {drag_id}"));
+    assert!(toggle.starts_with("ok"), "float right foot: {toggle}");
+    wait_until(
+        || {
+            let ws = inspect_workspace(&sess_b);
+            array_field(&ws, "windows").iter().any(|w| {
+                w.field("key").and_then(JsonValue::as_str) == Some(drag_key.as_str())
+                    && bool_field(w, "floating")
+            })
+        },
+        T,
+        "right foot floating for pointer drag",
+    )
+    .expect("right foot floating for pointer drag");
+    let pin_geom = |sess: &SessionProc| -> (i32, i32, u32, u32) {
+        let layout = parse_wm_layout(&sess.status()).expect("parse pointer layout");
+        let entry = layout
+            .iter()
+            .find(|entry| entry.key() == drag_key && entry.visible)
+            .expect("floating pointer layout entry");
+        (entry.x, entry.y, entry.tile_w, entry.tile_h)
+    };
+    let wait_geom = |sess: &SessionProc, expected: (i32, i32, u32, u32), what: &str| {
+        let key = drag_key.clone();
+        sess.wait_status(
+            move |s| {
+                parse_wm_layout(s).is_ok_and(|l| {
+                    l.iter().any(|e| {
+                        e.key() == key && e.visible && (e.x, e.y, e.tile_w, e.tile_h) == expected
+                    })
+                })
+            },
+            T,
+            what,
+        );
+    };
+    let (p0x, p0y, p0w, p0h) = pin_geom(&sess_b);
+    let (cx, cy) = (p0x + p0w as i32 / 2, p0y + p0h as i32 / 2);
+    broker_b.pointer_move(cx, cy);
+    broker_b.key(KEY_LEFTMETA, true);
+    broker_b.modifiers(MOD_SUPER, 0, 0, 0);
+    broker_b.pointer_button(BTN_LEFT, true);
+    broker_b.pointer_move(cx + 12, cy - 12);
+    wait_geom(
+        &sess_b,
+        (p0x + 12, p0y - 12, p0w, p0h),
+        "pinned SUPER+left drag moves floating foot",
+    );
+    broker_b.pointer_button(BTN_LEFT, false);
+    broker_b.key(KEY_LEFTMETA, false);
+    broker_b.modifiers(0, 0, 0, 0);
+    wait_geom(
+        &sess_b,
+        (p0x + 12, p0y - 12, p0w, p0h),
+        "pinned drag release commits foot rect",
+    );
+    let border_grab = status_u64(&sess_b.status(), "wm_border_size") + 8;
+    let border = status_u64(&sess_b.status(), "wm_border_size") as i32;
+    let (ox, oy) = (p0x + 12 - border, p0y - 12 - border);
+    let (ow, oh) = (p0w + border as u32 * 2, p0h + border as u32 * 2);
+    let press_x = ox + ow as i32 + 3;
+    let press_y = oy + oh as i32 / 2 + 10;
+    assert!((press_x - (ox + ow as i32)) <= border_grab as i32);
+    broker_b.pointer_move(press_x, press_y);
+    broker_b.pointer_button(BTN_RIGHT, true);
+    broker_b.pointer_move(press_x + 10, press_y + 10);
+    wait_geom(
+        &sess_b,
+        (p0x + 12, p0y - 12, p0w + 10, p0h + 10),
+        "pinned right border grab resizes floating foot",
+    );
+    broker_b.pointer_button(BTN_RIGHT, false);
+    wait_geom(
+        &sess_b,
+        (p0x + 12, p0y - 12, p0w + 10, p0h + 10),
+        "pinned border resize release commits foot rect",
+    );
+    let (ix, iy, iw, ih) = pin_geom(&sess_b);
+    broker_b.pointer_move(ix + iw as i32 / 2, iy + ih as i32 / 2);
+    broker_b.pointer_button(BTN_RIGHT, true);
+    broker_b.pointer_move(ix + iw as i32 / 2 + 12, iy + ih as i32 / 2 + 12);
+    broker_b.pointer_button(BTN_RIGHT, false);
+    wait_quiet(&sess_b, "inside-window right press quiet");
+    assert_eq!(pin_geom(&sess_b), (ix, iy, iw, ih));
+    assert_eq!(sess_b.status()["pointer_buttons"], "0");
+    let untoggle = sess_b.ctl(&format!("omarchy-toggle-float {drag_id}"));
+    assert!(untoggle.starts_with("ok"), "unfloat drag foot: {untoggle}");
+    pinned_resize_layout(12, 141, 167, 141);
+    lines.push(format!(
+        "scenario=omarchy_pointer_drag_resize result=PASS claim=pikes_only real=foot-{foot_version} bindings=SUPER+mouse:272/273 super_drag=true border_grab_area=2+8 border_resize=true inside_right_no_resize=true release_exact_rect=true float_roundtrip=true records=232 native=86"
+    ));
 
     // --- D198: stock window grouping via real pinned config bindings ---
     let group_start = Instant::now();
@@ -2861,10 +2973,10 @@ fn everyday_real_application_usability_court_summary() {
     .expect("foot windows retired");
     wait_quiet(&sess_b, "post-resize foot retirement");
     lines.push(format!(
-        "scenario=omarchy_keyboard_resize result=PASS app=foot-{foot_version} bindings=SUPER+code:20/21 input=trusted-source before=12+141,167+141 resized=12+41,67+241 restored=12+141,167+141 pixel_oracle=background_gap_swap bindings_generation=1 records=230 native=84"
+        "scenario=omarchy_keyboard_resize result=PASS app=foot-{foot_version} bindings=SUPER+code:20/21 input=trusted-source before=12+141,167+141 resized=12+41,67+241 restored=12+141,167+141 pixel_oracle=background_gap_swap bindings_generation=1 records=232 native=86"
     ));
     lines.push(format!(
-        "scenario=window_grouping result=PASS claim=pikes_only adapter=pikes-compat-lua+lua-5.5.1 bindings=SUPER+G,SUPER+ALT+G,SUPER+ALT+ARROWS/1/2/TAB,SUPER+ALT+SHIFT+TAB,SUPER+CTRL+ARROWS input=trusted-source real=foot-{foot_version} geometry_grouped=12,12,296x216 geometry_split=12+141,167+141 active_member_oracle=foot_a/foot_b pixel_oracle=background_gap_swap worker_kill_preserved=true worker_pid_changed=true frame_exact=true bindings_generation=1 records=230 native=84 ms={group_ms}"
+        "scenario=window_grouping result=PASS claim=pikes_only adapter=pikes-compat-lua+lua-5.5.1 bindings=SUPER+G,SUPER+ALT+G,SUPER+ALT+ARROWS/1/2/TAB,SUPER+ALT+SHIFT+TAB,SUPER+CTRL+ARROWS input=trusted-source real=foot-{foot_version} geometry_grouped=12,12,296x216 geometry_split=12+141,167+141 active_member_oracle=foot_a/foot_b pixel_oracle=background_gap_swap worker_kill_preserved=true worker_pid_changed=true frame_exact=true bindings_generation=1 records=232 native=86 ms={group_ms}"
     ));
     lines.push(
         "scenario=window_grouping_visual result=SKIP reason=group titlebar/groupbar decoration, animations and plugin hooks are not rendered; bounded authority membership, active member, focus, layout and pixels are verified claim=pikes_only".to_string(),
@@ -3041,7 +3153,7 @@ fn everyday_real_application_usability_court_summary() {
     assert_eq!(st_after_foot["keys_down"], "0");
     assert_eq!(st_after_foot["modifiers_active"], "0");
     assert_eq!(st_after_foot["adapter_key_pending"], "0");
-    assert_eq!(st_after_foot["bindings_records"], "230");
+    assert_eq!(st_after_foot["bindings_records"], "232");
     assert_eq!(st_after_foot["bindings_aliases"], "95");
     let key_state_log = adapter.log_text();
     for needle in [

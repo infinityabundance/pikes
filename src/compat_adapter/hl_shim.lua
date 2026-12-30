@@ -132,7 +132,7 @@ end
 local lines = {}
 local counts = {}
 local config_values = {}
-local WANTED_CONFIG = { "general.layout", "general.gaps_in", "general.gaps_out", "general.border_size", "general.col.active_border", "general.col.active_border.colors.1", "general.col.inactive_border" }
+local WANTED_CONFIG = { "general.layout", "general.gaps_in", "general.gaps_out", "general.border_size", "general.col.active_border", "general.col.active_border.colors.1", "general.col.inactive_border", "general.resize_on_border", "general.extend_border_grab_area", "binds.drag_threshold" }
 local WANTED_SET = {}
 for _, key in ipairs(WANTED_CONFIG) do
   WANTED_SET[key] = true
@@ -465,12 +465,21 @@ local function classify_dispatch(dispatcher)
     return "unsupported", "window_move"
   end
   if kind == "window.resize" then
-    if type(arg) == "table" and arg.relative == true and arg.window == nil and type(arg.x) == "number" and type(arg.y) == "number"
+    if next(args) == nil then
+      return "native", "window_resize"
+    end
+    if type(arg) == "table" and args[2] == nil and arg.relative == true and arg.window == nil and type(arg.x) == "number" and type(arg.y) == "number"
         and arg.x == math.floor(arg.x) and arg.y == math.floor(arg.y) and math.abs(arg.x) <= 1024 and math.abs(arg.y) <= 1024
         and (arg.x ~= 0 or arg.y ~= 0) then
       return "native", "resize:" .. tostring(math.floor(arg.x)) .. ":" .. tostring(math.floor(arg.y))
     end
     return "unsupported", "window_resize"
+  end
+  if kind == "window.drag" then
+    if next(args) == nil then
+      return "native", "window_drag"
+    end
+    return "unsupported", "window_drag"
   end
   if kind == "window.cycle_next" then
     if type(arg) == "table" and arg.next == false then
@@ -544,14 +553,16 @@ function hl.bind(keys, dispatcher, options)
   if type(options) == "table" then
     local opt_keys = {}
     for key, value in pairs(options) do
-      if key == "locked" or key == "repeating" then
+      if key == "mouse" and value == true then
+        opt_keys[#opt_keys + 1] = "mouse=1"
+      elseif key == "locked" or key == "repeating" then
         opt_keys[#opt_keys + 1] = tostring(key) .. (value and "=1" or "=0")
       else
         opt_keys[#opt_keys + 1] = tostring(key)
       end
       if key == "description" then
         desc = tostring(value)
-      elseif key == "mouse" or key == "device" or key == "release" or key == "long_press"
+      elseif (key == "mouse" and value ~= true) or key == "device" or key == "release" or key == "long_press"
           or key == "drag" or key == "click" or key == "non_consuming" then
         blocked = true
       end

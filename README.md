@@ -390,9 +390,18 @@ run or test Pikes on the host or on a live desktop session.
   out_of_group 1/into_group 4, `group.next` 3, `group.prev` 3,
   `group.active` 1..5) now install as closed native records
   (`group_toggle/next/prev/move_out`, `group_active:1..8`,
-  `move_into_group:<direction>`); pinned install is **230 records = 84 native
-  + 95 aliases + 51 globals, 22 skipped** (`callback_expression:8,dispatch:3,
-  focus_monitor:2,keys_unsupported:8,window_resize:1`). Pure authority groups
+  `move_into_group:<direction>`); at D198 pinned install was **230 records =
+  84 native + 95 aliases + 51 globals, 22 skipped**
+  (`callback_expression:8,dispatch:3,focus_monitor:2,keys_unsupported:8,
+  window_resize:1`). **D227 raises current install truth to 232 records = 86
+  native + 95 aliases + 51 globals, 20 skipped**
+  (`callback_expression:8,dispatch:2,focus_monitor:2,keys_unsupported:8`):
+  stock `SUPER+mouse:272` drag and `SUPER+mouse:273` resize with exact
+  `{mouse=true}` install as native interactive actions and the authority
+  implements interactive floating drag/resize with pinned border-grab,
+  threshold, clamp, lock-cancel and worker-SIGKILL preservation (tiled
+  drag/resize remains an explicit bounded refusal; see `docs/decisions.md`
+  D227 and `docs/contracts.md` §123). Pure authority groups
   are bounded (8 groups/workspace, 8 members/group, tiled-only): one tile
   cell, only active member composed/configured/focused, inactive hidden with
   metadata retained; toggle/map-join/cycle/active/move-in/out/collapse/float/

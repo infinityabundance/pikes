@@ -60,6 +60,7 @@ pub const MOD_ALLOWED_MASK: u32 = MOD_SHIFT | MOD_CONTROL | MOD_ALT | MOD_SUPER;
 pub const OPTION_LOCKED: u8 = 1;
 pub const OPTION_REPEATING: u8 = 2;
 pub const OPTION_NON_CONSUMING: u8 = 4;
+pub const OPTION_MOUSE: u8 = 8;
 
 /// Internal alias target marker for an adapter-side Lua callback id. The
 /// leading control character cannot appear in a validated config command, so
@@ -71,12 +72,22 @@ pub fn encode_callback_target(id: u32) -> String {
 pub fn decode_callback_target(command: &str) -> Option<u32> {
     command.strip_prefix("\u{1}cb:")?.parse().ok()
 }
-/// Reserved pseudo-keycodes shared with the authority for pointer-wheel bind
-/// chords (`mouse_down`/`mouse_up`). They sit above Linux input `KEY_MAX`
-/// (0x2ff) inside the validated 10-bit keycode range and are matched by the
-/// authority only on vertical pointer axis events.
+/// Reserved pseudo-keycodes shared with the authority for pointer bind chords:
+/// left/right buttons (`mouse:272`/`mouse:273`) and vertical wheel
+/// (`mouse_down`/`mouse_up`). They sit above Linux input `KEY_MAX` (0x2ff) inside
+/// the validated 10-bit keycode range and never match physical keyboard input.
+pub const KEYCODE_MOUSE_LEFT: u32 = 0x3fb;
+pub const KEYCODE_MOUSE_RIGHT: u32 = 0x3fc;
 pub const KEYCODE_MOUSE_DOWN: u32 = 0x3fd;
 pub const KEYCODE_MOUSE_UP: u32 = 0x3fe;
+
+pub fn is_pointer_button_keycode(keycode: u32) -> bool {
+    matches!(keycode, KEYCODE_MOUSE_LEFT | KEYCODE_MOUSE_RIGHT)
+}
+
+pub fn is_pointer_pseudo_keycode(keycode: u32) -> bool {
+    is_pointer_button_keycode(keycode) || matches!(keycode, KEYCODE_MOUSE_DOWN | KEYCODE_MOUSE_UP)
+}
 pub const MAX_SPECIAL_NAME_BYTES: usize = 32;
 /// Largest accepted relative keyboard resize delta per axis (pixels).
 pub const MAX_RESIZE_PIXELS: i32 = 1024;
@@ -149,6 +160,8 @@ pub enum NativeAction {
     GroupActive(usize),
     GroupMoveOut,
     MoveIntoGroup(&'static str),
+    WindowDrag,
+    WindowResize,
 }
 
 const NATIVE_TOKENS: &[(&str, NativeAction)] = &[
@@ -174,6 +187,8 @@ const NATIVE_TOKENS: &[(&str, NativeAction)] = &[
     ("group_next", NativeAction::GroupNext),
     ("group_prev", NativeAction::GroupPrev),
     ("group_move_out", NativeAction::GroupMoveOut),
+    ("window_drag", NativeAction::WindowDrag),
+    ("window_resize", NativeAction::WindowResize),
 ];
 
 impl NativeAction {
@@ -2428,10 +2443,17 @@ pub fn parse_key_token(token: &str) -> Option<u32> {
             return None;
         }
         let keycode = xkb - 8;
-        if matches!(keycode, KEYCODE_MOUSE_DOWN | KEYCODE_MOUSE_UP) {
+        if is_pointer_pseudo_keycode(keycode) {
             return None;
         }
         return supported_keycode(keycode).then_some(keycode);
+    }
+    if let Some(raw) = lower.strip_prefix("mouse:") {
+        return match raw {
+            "272" => Some(KEYCODE_MOUSE_LEFT),
+            "273" => Some(KEYCODE_MOUSE_RIGHT),
+            _ => None,
+        };
     }
     let upper = token.to_ascii_uppercase();
     if upper == "MOUSE_DOWN" {
@@ -2574,6 +2596,8 @@ pub fn parse_chord(keys: &str) -> Result<(u32, u32), String> {
                     | "COMPOSE"
                     | "MOUSE_DOWN"
                     | "MOUSE_UP"
+                    | "MOUSE:272"
+                    | "MOUSE:273"
             );
         if bare {
             if let Some(keycode) = parse_key_token(parts[0]) {
@@ -2653,6 +2677,7 @@ fn parse_options(raw: &str) -> Result<u8, ()> {
             "locked" | "locked=1" => options |= OPTION_LOCKED,
             "repeating" | "repeating=1" => options |= OPTION_REPEATING,
             "non_consuming" | "non_consuming=1" => options |= OPTION_NON_CONSUMING,
+            "mouse" | "mouse=1" => options |= OPTION_MOUSE,
             "locked=0" | "repeating=0" | "non_consuming=0" => {}
             _ => return Err(()),
         }
@@ -2670,6 +2695,9 @@ fn encode_options(options: u8) -> String {
     }
     if options & OPTION_NON_CONSUMING != 0 {
         parts.push("non_consuming");
+    }
+    if options & OPTION_MOUSE != 0 {
+        parts.push("mouse");
     }
     if parts.is_empty() {
         String::new()
@@ -2724,18 +2752,33 @@ pub fn translate(report: &ShimReport, alias_prefix: &str) -> Result<Translation,
             continue;
         };
         let action = if raw.class == "native" {
-            if options != 0 {
-                skip("option_unsupported");
-                skipped_total += 1;
-                continue;
-            }
             let Some(native) = NativeAction::from_shim_payload(&raw.payload) else {
                 skip("action_unsupported");
                 skipped_total += 1;
                 continue;
             };
+            let interactive = matches!(
+                native,
+                NativeAction::WindowDrag | NativeAction::WindowResize
+            );
+            if interactive {
+                if options != OPTION_MOUSE || !is_pointer_button_keycode(keycode) {
+                    skip("option_unsupported");
+                    skipped_total += 1;
+                    continue;
+                }
+            } else if options != 0 || is_pointer_button_keycode(keycode) {
+                skip("option_unsupported");
+                skipped_total += 1;
+                continue;
+            }
             CandidateAction::Native(native)
         } else if raw.class == "global" {
+            if options & OPTION_MOUSE != 0 {
+                skip("option_unsupported");
+                skipped_total += 1;
+                continue;
+            }
             if !validate_global_target(&raw.payload) {
                 skip("action_unsupported");
                 skipped_total += 1;
@@ -2743,6 +2786,11 @@ pub fn translate(report: &ShimReport, alias_prefix: &str) -> Result<Translation,
             }
             CandidateAction::Global(raw.payload.clone())
         } else if raw.class == "callback" {
+            if options & OPTION_MOUSE != 0 {
+                skip("option_unsupported");
+                skipped_total += 1;
+                continue;
+            }
             let Ok(id) = raw.payload.parse::<u32>() else {
                 skip("action_unsupported");
                 skipped_total += 1;
@@ -2755,6 +2803,11 @@ pub fn translate(report: &ShimReport, alias_prefix: &str) -> Result<Translation,
             }
             CandidateAction::Callback(id)
         } else {
+            if options & OPTION_MOUSE != 0 {
+                skip("option_unsupported");
+                skipped_total += 1;
+                continue;
+            }
             let Ok(command) = validate_command(&raw.payload) else {
                 skip("command_invalid");
                 skipped_total += 1;

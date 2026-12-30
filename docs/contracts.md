@@ -14520,3 +14520,115 @@ IPC request coverage baseline (D224)
   arbitrary Quickshell process is trusted without the explicit allowlist and
   marked session group; stock Omarchy files or PAM configuration are modified
   or locked capture/agent-input leaks an ordinary frame or event.
+
+## 123. Pinned mouse drag/resize bindings and interactive floating drag/resize (D227)
+
+- **Closed translation vocabulary.** The external adapter protocol accepts
+  exact pointer chords `mouse:272` (left/BTN_LEFT) and `mouse:273`
+  (right/BTN_RIGHT) as reserved pseudo-keycodes `0x3fb`/`0x3fc` above Linux
+  `KEY_MAX` `0x2ff`; existing vertical-wheel pseudo-keycodes remain
+  `0x3fd`/`0x3fe`. The codes are in the validated 10-bit range, never match
+  physical keyboard events and are rejected by agent/synthetic key-state
+  requests; `code:` collisions and malformed/other mouse tokens fail closed.
+  The mouse bind option is the single closed flag `mouse`/`mouse=1`
+  (`OPTION_MOUSE=8` in the adapter protocol, `BINDING_OPTION_MOUSE=8` in the
+  authority); `encode_options` emits `mouse`. The shim accepts exact
+  `{ mouse = true }` and emits `mouse=1`; `mouse=false`/other mouse-shaped
+  values and arbitrary options are blocked/counted, and raw expressions/option
+  values never leak into the wire report.
+- **Closed dispatchers and exact stock records.** In the Lua shim exact
+  no-argument `hl.dsp.window.drag()` and `hl.dsp.window.resize()` classify as
+  native payloads `window_drag` and `window_resize`; variants with arguments
+  or extra fields are counted unsupported under those payload names. Protocol
+  `NativeAction::WindowDrag`/`WindowResize` use wire tokens `window_drag`/
+  `window_resize`; protocol translation accepts an interactive native record
+  only when its keycode is a pointer-button pseudo-keycode and its options are
+  exactly `OPTION_MOUSE`. Any other option/argument/key combination is
+  rejected/counted (`option_unsupported`), and non-interactive native records,
+  aliases, globals and commands reject the mouse option and pointer-button
+  keycodes. Authority `BindingAction::WindowDrag`/`WindowResize` follow the
+  same validation; `native` install counts include them. Pinned config
+  `tiling.lua:85-86` therefore installs both records natively: pinned install
+  is **232 records = 86 native + 95 aliases + 51 globals, 20 skipped**
+  (`callback_expression:8,dispatch:2,focus_monitor:2,keys_unsupported:8`;
+  no `window_resize` skip and no `option_unsupported`).
+- **Bounded interactive config.** The shim forwards exactly three additional
+  config values: `general.resize_on_border` (boolean, `true`/`false`),
+  `general.extend_border_grab_area` (0..=100) and `binds.drag_threshold`
+  (0..=1024). Authority defaults match Hyprland (`resize_on_border=false`,
+  `extend_border_grab_area=15`, `drag_threshold=0`); pinned stock config sets
+  `resize_on_border=true`, `extend_border_grab_area=8`, border size 2 and
+  leaves `drag_threshold` at default 0. Invalid/malformed values fail closed
+  as `invalid_config` without replacing last-known-good config.
+- **Authority dispatch contract.** Interactive pointer dispatch is limited to
+  the physical synthetic seat (`target.is_none()`); target-bound agent input
+  never triggers WM mouse drag/resize. Binding dispatch requires WM enabled,
+  unlocked authority/input and `SessionLockPhase::Unlocked`, an active
+  adapter binding table, no active focus grab and no topmost grabbing popup.
+  A pointer-button press matches only a configured pointer-button record with
+  the current canonical depressed modifiers and exact mouse option. The
+  topmost displayed WM window under the pointer is hit-tested (pointer focus
+  must be that WM root or none; layer focus and popup children close the
+  border-grab path). Focus is applied as the existing `FocusWindow`
+  transaction, floating windows are raised to top, and:
+  - **floating `window_drag`/`window_resize`** starts an interactive
+    `PointerInteraction` bound to the surface/button with the starting outer
+    rect and consumed button pair; motion uses `WmCommand::SetFloatPosition`
+    or atomic `WmCommand::SetFloatGeometry`;
+  - **tiled target** is an explicit bounded refusal: focus is applied,
+    geometry is unchanged, and the button press/release chord pair is consumed
+    (no temporary float or layout `resizeTarget` is approximated);
+  - **border-only grab** (no matching binding) applies only when
+    `resize_on_border` is true, keyboard focus is not a layer, the pointer is
+    inside the floating window's outer rect expanded by
+    `border_size + extend_border_grab_area` but outside the outer rect, and
+    the window has no popup at the pointer; it starts a floating resize.
+  Resize edge selection follows the pinned corner-quadrant rule (left/right
+  by horizontal half, top/bottom by vertical half), not nearest-edge. Motion
+  honors `drag_threshold` by Euclidean-squared screen distance; default 0
+  moves immediately and crossing a nonzero threshold resets the motion origin
+  to the crossing point. Drag clamps the outer position inside the usable
+  area preserving size; resize clamps the selected edges inside the usable
+  area preserving the opposite fixed edge with a 1 px minimum and existing
+  bounded coordinate/dimension limits. The resulting geometry is committed
+  transactionally through the WM/authority path so configure/clients/compose/
+  worker state stay consistent. Plain clicks/unmatched buttons preserve
+  existing click-focus behavior.
+- **Release, cancellation and recovery.** Releasing the interaction button
+  ends the interaction and clears the consumed/held button; a consumed pair's
+  release is swallowed instead of delivered to a client. Lock activation,
+  lock-phase changes, adapter clear/reload/reset, window removal/float/
+  fullscreen/hidden transition and client loss cancel the interaction safely
+  with no leaked held-button state. A worker SIGKILL mid-drag leaves the
+  authority's committed geometry and interaction state intact; the
+  replacement worker renders the resulting scene and later pointer motion/
+  release continues normally. Renderer/worker recovery does not alter the
+  resulting floating geometry. No diagnose schema field is added
+  (`field_count=76`) and no new dependency is introduced.
+- **Validation and limits.** Unit/integration coverage lives in
+  `tests/compat_lua_adapter.rs` (parsing/encoding/rejection/no leakage;
+  threshold, border grab, inside-window refusal, consumed buttons),
+  `src/core/bindings.rs`, `src/core/wm.rs`, and real-consumer
+  `tests/working_day_court.rs` (`pointer_focus`) / `tests/usability_court.rs`
+  (`omarchy_pointer_drag_resize`) with real foot and the real pinned config/
+  adapter (exact release rect/pixels, modifier mismatch, lock mid-drag, worker
+  SIGKILL mid-drag). Bounded lab validation: `doctor-1798670233` PASS;
+  `fmt-fix-1798671024`/`fmt-1798671028`/`clippy-1798671032` PASS; focused
+  `compat_lua_adapter` `shell-1798670234` 82/0; `test-1798671192` 910/0/59;
+  `working-day-court-1798670364`/`-1798670408` 34/12/6/0 across 52;
+  `omarchy-court-1798670543`/`-1798670628`/`-1798670718` three 10/0 passes
+  after the known notifications-layer remap race failure `-1798670437`;
+  `usability-court-1798670810` PASS; `lock-court-1798670823` 4/0;
+  `lua-adapter-court-1798670869` 7/0; `budget-1798671271` PASS;
+  `footprint-1798671284` `budget_verdict=yes` (all oom_kill=0,
+  `field_count=76`, deps 64/70/125). Limits: tiled drag/resize explicitly
+  refused; pinned temporary-float/tiled `resizeTarget` and
+  `drag_center_window` not implemented; `hover_icon_on_border` cursor icon
+  not rendered; no curved-corner geometry and no live Hyprland differential
+  reference authorized. `hyprctl binds` remains explicitly rejected/unmodeled
+  as before (no fabricated binds JSON); install counts are truthful through
+  status `bindings_records/native/aliases/globals`, adapter
+  `install_ok`/`install_skipped` logs and the updated tests/docs. Claim scope
+  `pikes_only`, software-headless 320x240.
+  See `docs/decisions.md` D227, `docs/evidence.md` D227 and
+  `docs/architecture-budget.md` D227.
