@@ -3876,3 +3876,53 @@ D56/D58/D59/D61/D62/D63/D64/D65/D66/D67/D68/D73/D82/D83/D84/D85/D86/D87/D88/D89/
   counters, no Lua file was split, and no new dependency was added. See
   `docs/decisions.md` D207, `docs/evidence.md` D207 and `docs/contracts.md`
   §108.
+
+## D208 measured addition — bounded generation-stamped watch feed
+
+- **Scope.** Authority `omarchy-watch` bounded long-poll on `ctl.sock`
+  (one pending watch/connection, 8-connection cap, timer-hook deadline,
+  generation wake/immediate cancel, unchanged 32 KiB response cap, no
+  `omarchy-state` byte change) plus title/app_id/pointer generation coverage;
+  shared adapter `ctl.rs::WatchStream`; event-driven `poll(2)` loops in the
+  Hyprland IPC adapter and Lua adapter (watch only while callbacks registered),
+  replacing the 100 ms state polling and 3 ms idle loop. No new crate,
+  dependency, thread or diagnose field (`field_count=76`).
+- **Measured fresh bounded lab (`budget-1798598129` PASS,
+  `memory.peak=1,153,122,304 B`, duration 62 s, oom_kill=0;
+  `footprint-1798598196` `budget_verdict=yes`, peak 88,944,640 B, oom_kill=0).**
+  Authority **47,291/47,600 SLOC** in 49 files (`session/mod.rs` SLOC 5,556,
+  raw 6,906/6,920); adapter Rust **9,721/9,900** (`pikes-compat-lua.rs` 2,366,
+  `pikes-compat-hypr.rs` 1,371, state.rs 1,020, shared ctl.rs watch client);
+  Lua shim 1,797/1,835 unchanged; renderer 2,032/2,075; nested 1,268/1,300;
+  client presentation 3,166/3,300; deployment **63,478/64,700** SLOC.
+  Authority unstripped **37,705,392/38,100,000 B** and stripped
+  **4,435,104/4,470,000 B**; deployment stripped **6,085,792/6,210,000 B**;
+  Lua adapter unstripped **5,686,584/5,800,000 B** and stripped
+  **1,005,352/1,048,576 B**; Hyprland adapter unstripped
+  **2,598,208/2,650,000 B** and stripped **645,336/660,000 B**; ready RSS
+  5,068/6,144 KiB (budget) and baseline 5,148/6,144 KiB (footprint); idle
+  CPU 0 ns / 0 ctx; deps 64 normal / 70 all / 125 lock; `prod_diagnose_bytes=
+  1815`.
+- **Measured latency/idle evidence (pre/post same tests).** Pre-change at
+  D207 HEAD `67a88b8`: Hyprland open/title 95/101 ms, idle adapter CPU
+  1,570,773 ns / 348 context switches per 1000 ms (authority 1,238,768 ns /
+  10); Lua adapter+Lua child 101 ms, idle CPU 1,897,977 ns / 47 switches per
+  1000 ms. D208: Hyprland 2/5 ms, idle 0 ns / 0 (authority 0/0); Lua 2 ms,
+  idle 149,582 ns / 20; no-callback Lua control `control_accepted_delta=1`
+  over 2300 ms. See `docs/evidence.md` D208.
+- **Deliberate measured ceiling revisions (~2% headroom, no code moved or
+  excluded).** `ADAPTER_RUST_SLOC_BUDGET` 9,300 → 9,900 (9,721 measured;
+  179 headroom), `DEPLOYMENT_SLOC_BUDGET` 63,400 → 64,700 (63,478; 1,222
+  headroom), `ADAPTER_BINARY_UNSTRIPPED_BYTES_BUDGET` 4,750,000 → 5,800,000 B
+  (5,686,584; 113,416 B, Lua adapter unstripped debug info from the shared
+  pinned `rustix` poll dependency; stripped ceiling unchanged at 1,048,576 B
+  with 1,005,352 B measured), `HYPR_ADAPTER_BINARY_UNSTRIPPED_BYTES_BUDGET`
+  2,575,000 → 2,650,000 B (2,598,208; 51,792 B),
+  `HYPR_ADAPTER_BINARY_STRIPPED_BYTES_BUDGET` 647,000 → 660,000 B (645,336;
+  14,664 B) and `DEPLOYMENT_STRIPPED_BYTES_BUDGET` 6,140,000 → 6,210,000 B
+  (6,085,792; 124,208 B). Authority/SLOC session-raw/Lua-stripped/renderer/
+  nested/client/Lua-shim/dependency ceilings unchanged and passing. Fresh
+  validation: `test-1798598032` 679/0/55, `lua-adapter-court-1798597598`
+  6/0, usability ×2, working-day ×2 28/12/6/0, omarchy 9/0, lock 4/0, wm
+  2/0, capture 1/0. See `docs/decisions.md` D208, `docs/evidence.md` D208
+  and `docs/contracts.md` §109.

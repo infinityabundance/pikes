@@ -94,6 +94,9 @@ pub struct LayerEntry {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Snapshot {
+    /// Authority state generation stamped on the snapshot (0 when absent from
+    /// an older/partial fixture response).
+    pub generation: u64,
     pub session_id: String,
     pub pid: u32,
     pub wl_socket: String,
@@ -469,6 +472,7 @@ pub fn parse_state_response(response: &str) -> Result<Snapshot, String> {
         return Err("missing ok header".to_string());
     }
     let mut version: Option<u32> = None;
+    let mut generation: Option<u64> = None;
     let mut session_id: Option<String> = None;
     let mut pid: Option<u32> = None;
     let mut wl_socket: Option<String> = None;
@@ -545,6 +549,19 @@ pub fn parse_state_response(response: &str) -> Result<Snapshot, String> {
         }
         match key {
             "v" => version = Some(parse_u32_digits(value, 16, "version")?),
+            "state_generation" => {
+                if value.is_empty()
+                    || value.len() > 20
+                    || !value.bytes().all(|b| b.is_ascii_digit())
+                {
+                    return Err("invalid state_generation".to_string());
+                }
+                generation = Some(
+                    value
+                        .parse::<u64>()
+                        .map_err(|_| "invalid state_generation".to_string())?,
+                );
+            }
             "session_id" => {
                 session_id = Some(validate_token(value, MAX_TOKEN_BYTES, "session_id")?)
             }
@@ -1000,6 +1017,7 @@ pub fn parse_state_response(response: &str) -> Result<Snapshot, String> {
         return Err("keymap layout/variant unknown mismatch".to_string());
     }
     Ok(Snapshot {
+        generation: generation.unwrap_or(0),
         session_id: session_id.ok_or_else(|| "missing session_id".to_string())?,
         pid: pid.ok_or_else(|| "missing pid".to_string())?,
         wl_socket: wl_socket.ok_or_else(|| "missing wl_socket".to_string())?,

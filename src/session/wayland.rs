@@ -1101,10 +1101,14 @@ impl SessionState {
         y: i32,
         target: Option<ConnectionId>,
     ) -> Result<u64, String> {
+        let before = self.input.pointer_position();
         let delta = self
             .input
             .move_pointer(x, y)
             .map_err(|err| err.to_string())?;
+        if self.input.pointer_position() != before {
+            self.bump_state_generation();
+        }
         let mut count = self.apply_input_delta_for(delta, target);
         count = count.saturating_add(self.sync_hierarchy_pointer_input_for(target));
         Ok(count)
@@ -2079,13 +2083,21 @@ impl Dispatch<XdgToplevel, XdgToplevelData, SessionState> for SessionState {
         // move/resize and state requests remain accepted but not acted on.
         match request {
             wayland_protocols::xdg::shell::server::xdg_toplevel::Request::SetTitle { title } => {
+                let label = bounded_label(&title, MAX_TITLE_BYTES);
                 if let Some(record) = state.xdg_records.get_mut(&data.wl_surface.id()) {
-                    record.title = bounded_label(&title, MAX_TITLE_BYTES);
+                    if record.title != label {
+                        record.title = label;
+                        state.bump_state_generation();
+                    }
                 }
             }
             wayland_protocols::xdg::shell::server::xdg_toplevel::Request::SetAppId { app_id } => {
+                let label = bounded_label(&app_id, MAX_APP_ID_BYTES);
                 if let Some(record) = state.xdg_records.get_mut(&data.wl_surface.id()) {
-                    record.app_id = bounded_label(&app_id, MAX_APP_ID_BYTES);
+                    if record.app_id != label {
+                        record.app_id = label;
+                        state.bump_state_generation();
+                    }
                 }
             }
             wayland_protocols::xdg::shell::server::xdg_toplevel::Request::SetFullscreen {

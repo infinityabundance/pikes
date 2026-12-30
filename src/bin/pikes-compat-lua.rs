@@ -40,6 +40,8 @@ use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use rustix::event::{poll, PollFd, PollFlags, Timespec};
+
 use protocol::{
     decode_callback_target, encode_install_with_rules_reload, encode_policy_result,
     parse_hello_response, parse_install_error, parse_install_response, parse_policy_request,
@@ -57,15 +59,17 @@ const DEFAULT_LUA_TIMEOUT_MS: u64 = 3000;
 const MIN_LUA_TIMEOUT_MS: u64 = 200;
 const MAX_LUA_TIMEOUT_MS: u64 = 30_000;
 const INSTALL_RESPONSE_TIMEOUT: Duration = Duration::from_millis(3000);
-const EVENT_READ_TIMEOUT: Duration = Duration::from_millis(10);
 const CONNECT_ATTEMPTS: u32 = 200;
 const CONNECT_RETRY: Duration = Duration::from_millis(10);
 const MAX_RUNTIME_LINE_BYTES: usize = 4096;
 const CALLBACK_TIMEOUT: Duration = Duration::from_millis(250);
 const STATE_CTL_TIMEOUT: Duration = Duration::from_millis(250);
+const WATCH_BACKOFF_BASE: Duration = Duration::from_millis(100);
+const WATCH_BACKOFF_MAX: Duration = Duration::from_millis(1000);
+const IDLE_POLL_CAP: Duration = Duration::from_millis(50);
+const BUSY_POLL_CAP: Duration = Duration::from_millis(2);
 const MAX_STATE_LINE_BYTES: usize = 48 * 1024;
 const RUNTIME_CHANNEL_DEPTH: usize = 64;
-const EVENT_POLL_INTERVAL: Duration = Duration::from_millis(100);
 const EVENT_QUEUE_DEPTH: usize = 64;
 const MAX_EVENTS_PER_POLL: usize = 64;
 const MAX_CALLBACK_QUEUE: usize = 16;
@@ -312,6 +316,41 @@ impl SocketLines {
         self.stream
             .write_all(data)
             .map_err(|e| format!("adapter socket write: {e}"))
+    }
+
+    fn try_read_line(&mut self) -> Result<Option<String>, String> {
+        loop {
+            if let Some(pos) = self.buf.iter().position(|&b| b == b'\n') {
+                let line: Vec<u8> = self.buf.drain(..=pos).collect();
+                let text = std::str::from_utf8(&line[..line.len() - 1])
+                    .map_err(|_| "adapter socket non-utf8 line".to_string())?;
+                return Ok(Some(text.trim_end_matches('\r').to_string()));
+            }
+            if self.buf.len() > MAX_SOCKET_LINE {
+                return Err("adapter socket line too long".to_string());
+            }
+            self.stream
+                .set_nonblocking(true)
+                .map_err(|e| format!("adapter socket nonblocking: {e}"))?;
+            let mut chunk = [0u8; 512];
+            let result = self.stream.read(&mut chunk);
+            let _ = self.stream.set_nonblocking(false);
+            match result {
+                Ok(0) => return Err("adapter socket closed".to_string()),
+                Ok(n) => self.buf.extend_from_slice(&chunk[..n]),
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(None),
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(format!("adapter socket read: {e}")),
+            }
+        }
+    }
+
+    fn fd(&self) -> &UnixStream {
+        &self.stream
+    }
+
+    fn has_line(&self) -> bool {
+        self.buf.contains(&b'\n')
     }
 
     /// Read one newline-delimited line within `timeout`; `None` on timeout.
@@ -772,7 +811,9 @@ struct Adapter {
     previous_snapshot: Option<state::Snapshot>,
     event_queue: VecDeque<PendingEvent>,
     callback_queue: VecDeque<u32>,
-    next_event_poll: Instant,
+    watch: Option<ctl::WatchStream>,
+    watch_retry_at: Instant,
+    watch_backoff: Duration,
     callback_stats: BTreeMap<String, (u64, u64)>,
 }
 
@@ -810,7 +851,9 @@ impl Adapter {
             previous_snapshot: None,
             event_queue: VecDeque::new(),
             callback_queue: VecDeque::new(),
-            next_event_poll: Instant::now(),
+            watch: None,
+            watch_retry_at: Instant::now(),
+            watch_backoff: WATCH_BACKOFF_BASE,
             callback_stats: BTreeMap::new(),
         })
     }
@@ -1314,13 +1357,27 @@ impl Adapter {
         true
     }
 
-    fn poll_events(&mut self, runtime: &LuaRuntime, now: Instant) {
-        if !runtime.alive || runtime.events.is_empty() || now < self.next_event_poll {
-            return;
-        }
-        self.next_event_poll = now + EVENT_POLL_INTERVAL;
-        let Some(snapshot) = self.fetch_snapshot() else {
-            return;
+    fn callbacks_registered(&self) -> bool {
+        self.runtime
+            .as_ref()
+            .is_some_and(|runtime| runtime.alive && !runtime.events.is_empty())
+    }
+
+    fn schedule_watch_retry(&mut self, now: Instant) {
+        self.watch_retry_at = now + self.watch_backoff;
+        self.watch_backoff = (self.watch_backoff * 2).min(WATCH_BACKOFF_MAX);
+    }
+
+    fn reset_watch(&mut self, now: Instant) {
+        self.watch = None;
+        self.watch_retry_at = now;
+        self.watch_backoff = WATCH_BACKOFF_BASE;
+    }
+
+    fn apply_watch_snapshot(&mut self, snapshot: state::Snapshot) {
+        let events_map = match self.runtime.as_ref() {
+            Some(runtime) if runtime.alive => runtime.events.clone(),
+            _ => return,
         };
         if self.previous_snapshot.is_none() {
             self.last_snapshot = Some(snapshot.clone());
@@ -1349,7 +1406,7 @@ impl Adapter {
         let mut dropped = 0usize;
         for event in events.iter().take(MAX_EVENTS_PER_POLL) {
             let name = event.kind.name();
-            let Some(callbacks) = runtime.events.get(name) else {
+            let Some(callbacks) = events_map.get(name) else {
                 continue;
             };
             let payload = event.payload();
@@ -1373,6 +1430,120 @@ impl Adapter {
                 "event events_dropped count={dropped} reason=limit"
             ));
         }
+    }
+
+    fn service_watch(&mut self, now: Instant) {
+        if !self.callbacks_registered() {
+            self.watch = None;
+            self.watch_retry_at = now;
+            return;
+        }
+        if self.previous_snapshot.is_none() {
+            if now < self.watch_retry_at {
+                return;
+            }
+            match self.fetch_snapshot() {
+                Some(snapshot) => {
+                    self.last_snapshot = Some(snapshot.clone());
+                    self.previous_snapshot = Some(snapshot);
+                    self.watch_backoff = WATCH_BACKOFF_BASE;
+                    self.watch_retry_at = now;
+                }
+                None => {
+                    self.schedule_watch_retry(now);
+                    return;
+                }
+            }
+        }
+        if self.watch.is_none() {
+            if now < self.watch_retry_at {
+                return;
+            }
+            let known = self
+                .previous_snapshot
+                .as_ref()
+                .map(|snapshot| snapshot.generation)
+                .unwrap_or(0);
+            match ctl::WatchStream::start(&self.opts.runtime_dir, known, ctl::WATCH_TIMEOUT_MS, now)
+            {
+                Ok(stream) => {
+                    self.watch = Some(stream);
+                    self.watch_backoff = WATCH_BACKOFF_BASE;
+                }
+                Err(_) => self.schedule_watch_retry(now),
+            }
+            return;
+        }
+        let event = match self.watch.as_mut() {
+            Some(stream) => stream.poll(now),
+            None => return,
+        };
+        match event {
+            ctl::WatchEvent::Pending => {}
+            ctl::WatchEvent::Ready(Ok(response)) => {
+                self.watch = None;
+                match state::parse_state_response(&response) {
+                    Ok(snapshot) => {
+                        self.watch_backoff = WATCH_BACKOFF_BASE;
+                        self.watch_retry_at = now;
+                        self.apply_watch_snapshot(snapshot);
+                    }
+                    Err(_) => self.schedule_watch_retry(now),
+                }
+            }
+            ctl::WatchEvent::Ready(Err(_)) => {
+                self.watch = None;
+                self.schedule_watch_retry(now);
+            }
+        }
+    }
+
+    fn wait_io(&self, timeout: Duration) -> Result<(), String> {
+        let timespec = Timespec::try_from(timeout).unwrap_or_default();
+        let mut pfds: Vec<PollFd<'_>> = Vec::new();
+        pfds.push(PollFd::new(self.sock.fd(), PollFlags::IN));
+        if let Some(stream) = self.watch.as_ref() {
+            pfds.push(PollFd::new(stream.stream(), PollFlags::IN));
+        }
+        loop {
+            match poll(&mut pfds, Some(&timespec)) {
+                Ok(_) => return Ok(()),
+                Err(rustix::io::Errno::INTR) => continue,
+                Err(e) => return Err(format!("poll: {e}")),
+            }
+        }
+    }
+
+    fn next_poll_timeout(&self, now: Instant) -> Duration {
+        if self.sock.has_line() {
+            return Duration::ZERO;
+        }
+        let busy = self
+            .runtime
+            .as_ref()
+            .is_some_and(|runtime| runtime.pending_call.is_some())
+            || !self.event_queue.is_empty()
+            || !self.callback_queue.is_empty();
+        let mut timeout = if busy { BUSY_POLL_CAP } else { IDLE_POLL_CAP };
+        let mut consider = |deadline: Instant| {
+            timeout = timeout.min(deadline.saturating_duration_since(now));
+        };
+        if let Some(runtime) = self.runtime.as_ref() {
+            if let Some(call) = runtime.pending_call.as_ref() {
+                consider(call.deadline);
+            }
+            for timer in runtime.timers.values() {
+                consider(timer.deadline);
+            }
+        }
+        if self.callbacks_registered() {
+            if let Some(stream) = self.watch.as_ref() {
+                consider(stream.deadline());
+            } else {
+                consider(self.watch_retry_at);
+            }
+        }
+        timeout
     }
 
     fn handle_runtime_line(&mut self, runtime: &mut LuaRuntime, line: &str, now: Instant) {
@@ -1575,11 +1746,9 @@ impl Adapter {
                     && kill_reason.is_none()
                     && runtime.pending_call.is_none()
                     && !started_timer
+                    && !self.event_queue.is_empty()
                 {
-                    self.poll_events(&runtime, now);
-                    if !self.event_queue.is_empty() {
-                        self.deliver_pending_event(&mut runtime, now);
-                    }
+                    self.deliver_pending_event(&mut runtime, now);
                 }
             }
         }
@@ -1595,6 +1764,9 @@ impl Adapter {
             self.callback_queue.clear();
             self.previous_snapshot = None;
             self.last_snapshot = None;
+            self.watch = None;
+            self.watch_retry_at = now;
+            self.watch_backoff = WATCH_BACKOFF_BASE;
             if dropped > 0 {
                 self.logger.log(&format!(
                     "event events_dropped count={dropped} reason=runtime_ended"
@@ -2004,7 +2176,7 @@ impl Adapter {
                                     self.previous_snapshot = None;
                                     self.last_snapshot = None;
                                     self.callback_stats.clear();
-                                    self.next_event_poll = Instant::now();
+                                    self.reset_watch(Instant::now());
                                     self.enqueue_named_event("config.reloaded", "-");
                                     self.log_install_ok(true, &response, &translation);
                                     self.logger.log(&format!(
@@ -2062,7 +2234,7 @@ impl Adapter {
                                 self.previous_snapshot = None;
                                 self.last_snapshot = None;
                                 self.callback_stats.clear();
-                                self.next_event_poll = Instant::now();
+                                self.reset_watch(Instant::now());
                                 self.log_install_ok(false, &response, &translation);
                                 return Ok(());
                             }
@@ -2140,6 +2312,42 @@ impl Adapter {
         }
     }
 
+    /// Drain available authority lines without blocking. Returns true when
+    /// the authority socket closed (adapter should exit).
+    fn service_authority_socket(&mut self, exit_code: &mut i32) -> bool {
+        loop {
+            match self.sock.try_read_line() {
+                Ok(Some(line)) => {
+                    if line.starts_with("dispatch ") {
+                        self.handle_dispatch_line(&line);
+                    } else if line.starts_with("policy?") {
+                        self.handle_policy_line(&line);
+                    } else if let Some(token) = parse_reload_request(&line) {
+                        self.reload_tx(Some(token));
+                    } else if line == "reload" || line.starts_with("reload ") {
+                        self.logger.log("event reload_request_invalid");
+                    } else if line.starts_with("ok install ") || line.starts_with("err install ") {
+                        let _ = self.apply_install_reply(&line, 0, true);
+                    } else if !line.is_empty() {
+                        self.logger
+                            .log(&format!("event unexpected_event {}", log_escape(&line)));
+                    }
+                }
+                Ok(None) => return false,
+                Err(e) => {
+                    if e == "adapter socket closed" {
+                        self.logger.log("event authority_disconnected");
+                    } else {
+                        self.logger
+                            .log(&format!("event socket_error reason={}", log_escape(&e)));
+                        *exit_code = 1;
+                    }
+                    return true;
+                }
+            }
+        }
+    }
+
     fn run(&mut self) -> i32 {
         let (token, prepared) = match self.prepare_install() {
             Ok(prepared) => prepared,
@@ -2170,6 +2378,7 @@ impl Adapter {
 
         let mut exit_code = 0;
         loop {
+            self.service_watch(Instant::now());
             self.service_runtime(Instant::now());
             let mut quit = false;
             loop {
@@ -2210,36 +2419,16 @@ impl Adapter {
                 break;
             }
             self.reap_children();
-            match self.sock.read_line(EVENT_READ_TIMEOUT) {
-                Ok(Some(line)) => {
-                    if line.starts_with("dispatch ") {
-                        self.handle_dispatch_line(&line);
-                    } else if line.starts_with("policy?") {
-                        self.handle_policy_line(&line);
-                    } else if let Some(token) = parse_reload_request(&line) {
-                        self.reload_tx(Some(token));
-                    } else if line == "reload" || line.starts_with("reload ") {
-                        self.logger.log("event reload_request_invalid");
-                    } else if line.starts_with("ok install ") || line.starts_with("err install ") {
-                        let _ = self.apply_install_reply(&line, 0, true);
-                    } else if !line.is_empty() {
-                        self.logger
-                            .log(&format!("event unexpected_event {}", log_escape(&line)));
-                    }
-                }
-                Ok(None) => {}
-                Err(e) => {
-                    if e == "adapter socket closed" {
-                        self.logger.log("event authority_disconnected");
-                    } else {
-                        self.logger
-                            .log(&format!("event socket_error reason={}", log_escape(&e)));
-                        exit_code = 1;
-                    }
-                    break;
-                }
+            if self.service_authority_socket(&mut exit_code) {
+                break;
             }
-            self.service_runtime(Instant::now());
+            let timeout = self.next_poll_timeout(Instant::now());
+            if let Err(e) = self.wait_io(timeout) {
+                self.logger
+                    .log(&format!("event socket_error reason={}", log_escape(&e)));
+                exit_code = 1;
+                break;
+            }
         }
         self.runtime.take();
         self.key_token_map.clear();

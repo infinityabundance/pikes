@@ -16,6 +16,10 @@ pub(super) enum ControlDispatch {
     Reply(String),
     CapturePending(u64),
     ReloadPending(u64),
+    WatchPending {
+        known_generation: u64,
+        timeout_ms: u64,
+    },
 }
 
 impl SessionState {
@@ -112,6 +116,46 @@ impl SessionState {
                     "err usage: omarchy-state\n".to_string()
                 } else {
                     format!("ok\n{}end\n", self.omarchy_state_text())
+                }
+            }
+            Some("omarchy-watch") => {
+                let known = parts.next();
+                let timeout = parts.next();
+                let extra = parts.next();
+                let (Some(known), Some(timeout), None) = (known, timeout, extra) else {
+                    return ControlDispatch::Reply(
+                        "err usage: omarchy-watch GENERATION TIMEOUT_MS\n".to_string(),
+                    );
+                };
+                let known_generation = if known.len() <= 20
+                    && !known.is_empty()
+                    && known.bytes().all(|b| b.is_ascii_digit())
+                {
+                    known.parse::<u64>().ok()
+                } else {
+                    None
+                };
+                let timeout_ms = if timeout.len() <= 5
+                    && !timeout.is_empty()
+                    && timeout.bytes().all(|b| b.is_ascii_digit())
+                {
+                    timeout.parse::<u64>().ok()
+                } else {
+                    None
+                };
+                match (known_generation, timeout_ms) {
+                    (Some(known_generation), Some(timeout_ms))
+                        if (50..=2000).contains(&timeout_ms) =>
+                    {
+                        return ControlDispatch::WatchPending {
+                            known_generation,
+                            timeout_ms,
+                        };
+                    }
+                    (None, _) => {
+                        return ControlDispatch::Reply("err invalid generation\n".to_string())
+                    }
+                    _ => return ControlDispatch::Reply("err invalid timeout\n".to_string()),
                 }
             }
             Some("omarchy-reload") => {

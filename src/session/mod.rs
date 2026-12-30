@@ -200,6 +200,11 @@ struct ControlPeer {
     input: bool,
 }
 
+struct ControlWatch {
+    known_generation: u64,
+    deadline: Instant,
+}
+
 struct ControlConnection {
     stream: UnixStream,
     peer: Option<ControlPeer>,
@@ -212,6 +217,8 @@ struct ControlConnection {
     capture: Option<u64>,
     /// Pending authority reload token awaiting an asynchronous adapter outcome.
     reload: Option<u64>,
+    /// Bounded generation-stamped long-poll (`omarchy-watch`).
+    watch: Option<ControlWatch>,
     /// Withheld success journal metadata for a prepared capture response; the
     /// success record is emitted only once the response/descriptor is released.
     capture_pending_journal: Option<(u64, u32, u32)>,
@@ -233,6 +240,7 @@ impl ControlConnection {
             fd_sent: false,
             capture: None,
             reload: None,
+            watch: None,
             capture_pending_journal: None,
             responded: false,
             accepted_at: now,
@@ -252,6 +260,26 @@ impl ControlConnection {
     /// the waiting client connection alive until that outcome/timeout lands.
     fn await_reload(&mut self, now: Instant) {
         self.deadline = now + Duration::from_millis(adapter_ipc::RELOAD_DEADLINE_MS + 1000);
+    }
+
+    fn await_watch(&mut self, now: Instant, known_generation: u64, timeout_ms: u64) {
+        let deadline = now + Duration::from_millis(timeout_ms);
+        self.watch = Some(ControlWatch {
+            known_generation,
+            deadline,
+        });
+        self.deadline = deadline + CONTROL_IDLE_TIMEOUT;
+    }
+}
+
+/// True only for a full peer close (`POLLHUP`); a normal write half-close used
+/// by `ctl_request_bounded` does not set it.
+fn control_peer_gone(stream: &UnixStream) -> bool {
+    let mut fds = [PollFd::new(stream, PollFlags::empty())];
+    let flags = PollFlags::HUP | PollFlags::ERR | PollFlags::NVAL;
+    match poll(&mut fds, Some(&Timespec::default())) {
+        Ok(n) => n > 0 && fds[0].revents().intersects(flags),
+        Err(_) => true,
     }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -5284,8 +5312,16 @@ impl SessionState {
                 consider(now + RETIRED_POLL_INTERVAL);
             }
         }
+        let state_generation = self.state_generation;
         for conn in &self.control_pending {
             consider(conn.deadline);
+            if let Some(watch) = &conn.watch {
+                if watch.known_generation != state_generation {
+                    consider(now);
+                } else {
+                    consider(watch.deadline);
+                }
+            }
         }
         if let Some(deadline) = self.input_source_next_deadline() {
             consider(deadline);
@@ -5476,6 +5512,18 @@ impl SessionState {
                 deferred.push(conn);
                 continue;
             }
+            if conn.watch.is_some() && control_peer_gone(&conn.stream) {
+                continue;
+            }
+            if let Some(watch) = &conn.watch {
+                if !conn.responded
+                    && watch.known_generation == self.state_generation
+                    && now < watch.deadline
+                {
+                    deferred.push(conn);
+                    continue;
+                }
+            }
             if serviced >= MAX_CONTROL_SERVICE_CONNECTIONS_PER_ITERATION
                 || (conn.responded && write_budget == 0)
             {
@@ -5484,7 +5532,11 @@ impl SessionState {
             }
             serviced += 1;
             let mut done = false;
-            if !conn.responded && conn.capture.is_none() && conn.reload.is_none() {
+            if !conn.responded
+                && conn.capture.is_none()
+                && conn.reload.is_none()
+                && conn.watch.is_none()
+            {
                 let mut command: Option<String> = None;
                 let mut too_long = false;
                 for _ in 0..MAX_CONTROL_READ_CALLS_PER_CONNECTION {
@@ -5541,10 +5593,33 @@ impl SessionState {
                             conn.reload = Some(token);
                             conn.await_reload(now);
                         }
+                        control::ControlDispatch::WatchPending {
+                            known_generation,
+                            timeout_ms,
+                        } => {
+                            conn.await_watch(now, known_generation, timeout_ms);
+                        }
                     }
                 }
             }
             if !conn.responded {
+                let watch_ready = conn.watch.as_ref().is_some_and(|watch| {
+                    self.state_generation != watch.known_generation || now >= watch.deadline
+                });
+                if watch_ready {
+                    conn.watch = None;
+                    let response = format!(
+                        "ok\nstate_generation={}\n{}end\n",
+                        self.state_generation,
+                        self.omarchy_state_text()
+                    );
+                    conn.response = if response.len() > MAX_CONTROL_RESPONSE_BYTES {
+                        b"err response too large\n".to_vec()
+                    } else {
+                        response.into_bytes()
+                    };
+                    conn.responded = true;
+                }
                 if let Some(capture_id) = conn.capture {
                     self.deliver_capture_result(&mut conn, capture_id);
                 }
@@ -6079,6 +6154,10 @@ pub fn run_session(mut config: SessionConfig) -> Result<(), String> {
                 for conn in &state.control_pending {
                     let flags = if conn.responded {
                         PollFlags::OUT
+                    } else if conn.watch.is_some() {
+                        // Watch connections poll for full-close `POLLHUP` only;
+                        // their half-closed read side is already at EOF.
+                        PollFlags::empty()
                     } else {
                         PollFlags::IN
                     };

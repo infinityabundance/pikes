@@ -894,8 +894,9 @@ registrations counted with reasons), serves bounded live queries
 accepts closed callback dispatch `send_key_state`/`focus`/`window.tag/
 center/move/resize/float/fullscreen` mapped to existing closed authority ctl
 commands with bounded lock/no-WM/unknown-window refusal. Events come from a
-shared bounded `omarchy-state` diff polled every 100 ms only while callbacks
-are registered, with ordered bounded queues, lock suppression, reload swap/
+shared bounded `omarchy-state` diff driven by the D208 generation-stamped
+`omarchy-watch` long-poll feed only while callbacks are registered (no watch
+without callbacks), with ordered bounded queues, lock suppression, reload swap/
 old-callback cancellation + `config.reloaded`, and worker-SIGKILL baseline/
 state preservation; errors are pcall-redacted. Runtime `hl.config`,
 `hl.exec_cmd`, `hl.workspace_rule` and `hl.animation` are explicitly ignored/
@@ -1066,6 +1067,31 @@ all oom_kill=0, `memory.max=17179869184`, diagnose schema unchanged
 (`field_count=76`). Deliberate measured SLOC revisions: authority
 47,164/47,600 and adapter Rust 9,206/9,300; all binary/deployment ceilings
 unchanged. See `docs/contracts.md` §107 and `docs/decisions.md` D206.
+
+**D208 watch feed transport update:** the authority now exposes a bounded
+generation-stamped `omarchy-watch <known_generation> <timeout_ms>` long-poll
+(50..=2000 ms, one pending watch per connection, 8-connection cap, immediate
+generation wake, full-close cancel, unchanged 32 KiB cap; `omarchy-state`
+remains byte-compatible, watch responses add `state_generation=N`), with
+title/app_id/pointer-coordinate generation coverage added to existing state
+transitions. Both external adapters consume it instead of 100 ms polling:
+the Hyprland IPC adapter is event-driven `poll(2)` with pending watch/reload
+and bounded backoff, and the Lua adapter watches only while callbacks are
+registered. Same-test pre/post at D207 HEAD: Hyprland open/title latency
+95/101 ms → 2/5 ms, idle adapter CPU/context switches 1,570,773 ns / 348 →
+0 / 0 per 1000 ms (authority 1,238,768 ns / 10 → 0 / 0); Lua adapter+child
+callback 101 ms → 2 ms, idle CPU 1,897,977 ns → 149,582 ns and switches
+47 → 20 per 1000 ms; no-callback control `control_accepted_delta=1` over
+2300 ms. Fresh 16 GiB lab: `test-1798598032` 679/0/55,
+`lua-adapter-court-1798597598` 6/0, usability ×2, working-day ×2 28/12/6/0,
+omarchy 9/0, lock 4/0, wm 2/0, capture 1/0, `budget-1798598129` PASS,
+`footprint-1798598196` `budget_verdict=yes`, all oom_kill=0, deliberately
+measured ~2% ceiling revisions (adapter Rust 9,721/9,900, deployment
+63,478/64,700, Lua unstripped 5,686,584/5,800,000 B, Hyprland
+2,598,208/2,650,000 B and 645,336/660,000 B, deployment stripped
+6,085,792/6,210,000 B), `field_count=76`. This does not promote any gate;
+drop-in compatibility remains OPEN/NOT MET. See `docs/contracts.md` §109,
+`docs/decisions.md` D208 and `docs/evidence.md` D208.
 
 ## B.5 Profile change policy
 

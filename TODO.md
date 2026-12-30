@@ -1,4 +1,4 @@
-# Pikes × Omarchy remaining programme (post-D207)
+# Pikes × Omarchy remaining programme (post-D208)
 
 This is the concise, honest remaining-work tracker for the pinned Omarchy
 Quattro programme. It does **not** replace the source-derived consumer matrix:
@@ -8,13 +8,13 @@ with contracts in [`docs/contracts.md`](docs/contracts.md) and the
 Laboratory/Target profiles and gates in
 [`docs/compatibility-profile.md`](docs/compatibility-profile.md).
 
-**Status today (D207):** bounded software-headless laboratory implementation
+**Status today (D208):** bounded software-headless laboratory implementation
 only; drop-in compatibility is a target and all Target gates remain
 **OPEN / NOT MET**. The working-day court
 (`./lab/run working-day-court`, `tests/working_day_court.rs`) records
 **28 PASS / 12 SKIP / 6 BLOCKED / 0 FAIL** across 46 scenarios, all PASS lines
 labeled `claim=pikes_only` software-headless 320x240. Evidence:
-[`docs/evidence.md` D207](docs/evidence.md), contracts §108, decisions D207.
+[`docs/evidence.md` D208](docs/evidence.md), contracts §109, decisions D208.
 No claim of differential Hyprland parity, stock Omarchy certification, physical
 GPU/DRM/seat/login, or browser/portal/service compatibility.
 
@@ -74,6 +74,23 @@ GPU/DRM/seat/login, or browser/portal/service compatibility.
   D206 commit/activation semantics and `field_count=76` are preserved. Fresh
   evidence: `lua-adapter-court-1798595762` 4/0, `test-1798596260` 675/0/53,
   contracts §108.
+- [x] **Bounded generation-stamped watch feed replacing adapter polling
+  (D208; P1).** Authority `omarchy-watch <known_generation> <timeout_ms>`
+  long-poll (50..=2000 ms, one pending per control connection, 8-
+  connection cap, timer-hook deadline, immediate generation wake, full-close
+  cancel, 32 KiB cap; byte-compatible `omarchy-state`, `state_generation=N`
+  on watch responses; title/app_id/pointer generation coverage) now drives
+  both external adapters: Hyprland IPC adapter event-driven `poll(2)` with
+  pending watch/reload and bounded backoff, Lua adapter watches only while
+  callbacks are registered. Same-test pre/post at D207 HEAD: Hyprland
+  open/title 95/101 ms → 2/5 ms, idle CPU/context switches 1,570,773 ns / 348
+  → 0 / 0 per 1000 ms (authority 1,238,768 ns / 10 → 0 / 0); Lua adapter+child
+  101 ms → 2 ms, idle 1,897,977 ns / 47 → 149,582 ns / 20 per 1000 ms; no-
+  callback Lua `control_accepted_delta=1` over 2300 ms. Fresh 16 GiB lab:
+  `lua-adapter-court-1798597598` 6/0, `test-1798598032` 679/0/55, usability
+  ×2, working-day ×2 28/12/6/0, omarchy 9/0, lock 4/0, wm 2/0, capture 1/0,
+  `budget-1798598129` PASS, `footprint-1798598196` `budget_verdict=yes`,
+  all oom_kill=0, `field_count=76`; contracts §109.
 - [ ] **Stock Hyprland IPC/Lua closure for real scripts (OPEN; I02–I05,
   Q15).** Only the closed D191 query subset, D194 window-script dispatch
   closure, D195 closed `o.universal_paste` dispatch, D196 bounded
@@ -174,8 +191,9 @@ GPU/DRM/seat/login, or browser/portal/service compatibility.
   objects; truthful empty/nil under lock/no-WM/absence), and maps closed
   callback `focus`/`window.tag/center/move/resize/float/fullscreen` dispatch
   (max 64 actions/callback) to existing closed authority ctl commands.
-  Events use the shared bounded `omarchy-state` diff polled every 100 ms only
-  while callbacks are registered, with ordered queues, lock suppression,
+  Events use the shared bounded `omarchy-state` diff driven by the D208
+  generation-stamped `omarchy-watch` long-poll only while callbacks are
+  registered (no watch/polling without callbacks), with ordered queues, lock suppression,
   reload old-callback cancellation + `config.reloaded`, worker-SIGKILL
   baseline/state preservation and pcall-redacted errors. Evidence:
   `lua-adapter-court-1798579868` PASS 2/2 and
@@ -329,18 +347,21 @@ authority `WmCommand` reducer and stay inside budgets.
   paired runs on an authorized combined image, whole compositor group
   PSS/RSS/USS incl adapter/worker/supervisor, shell/services separately; no
   equivalence between renderer-kill and physical GPU reset.
-- [ ] **Budget hygiene:** D207 measured authority 47,164/47,600,
-  session/mod.rs raw 6,827/6,920, adapter Rust 9,299/9,300, Lua shim
+- [ ] **Budget hygiene:** D208 measured authority 47,291/47,600,
+  session/mod.rs raw 6,906/6,920, adapter Rust 9,721/9,900, Lua shim
   1,797/1,835 lines in the single shim, renderer 2,032/2,075, nested
-  1,268/1,300, client presentation 3,166/3,300, deployment 62,929/63,400;
-  authority unstripped 37,688,952/38,100,000 B, stripped 4,433,552/
-  4,470,000 B; deployment stripped 6,059,392/6,140,000 B; Lua adapter
-  unstripped 4,672,384/4,750,000 B, stripped 989,096/1,048,576 B; Hyprland
-  adapter unstripped 2,543,608/2,575,000 B and stripped 636,744/647,000 B;
-  deps 64/70/125; ready RSS 4,900/6,144 KiB. D207 required no ceiling
-  revision (D206 historical revisions authority 47,050 -> 47,600 and adapter
-  Rust 9,190 -> 9,300 remain; binary/deployment ceilings unchanged; no code
-  moved/excluded).
+  1,268/1,300, client presentation 3,166/3,300, deployment 63,478/64,700;
+  authority unstripped 37,705,392/38,100,000 B, stripped 4,435,104/
+  4,470,000 B; deployment stripped 6,085,792/6,210,000 B; Lua adapter
+  unstripped 5,686,584/5,800,000 B, stripped 1,005,352/1,048,576 B; Hyprland
+  adapter unstripped 2,598,208/2,650,000 B and stripped 645,336/660,000 B;
+  deps 64/70/125; ready RSS 5,068/6,144 KiB (budget), baseline 5,148/6,144
+  KiB (footprint). D208 deliberate measured ~2% ceiling revisions: adapter
+  Rust 9,300 → 9,900, deployment SLOC 63,400 → 64,700, Lua adapter
+  unstripped 4,750,000 → 5,800,000 B (shared pinned `rustix` poll debug info;
+  stripped unchanged), Hyprland adapter unstripped/stripped 2,575,000/647,000
+  → 2,650,000/660,000 B, deployment stripped 6,140,000 → 6,210,000 B; no code
+  moved/excluded, no Lua file split, no new crate/dependency.
   Consolidate before further
   growth and never exclude test code, split the Lua shim to evade its line
   metric, minify, or move code to game counters. Lab memory ceiling is `16g`
@@ -364,6 +385,29 @@ authority `WmCommand` reducer and stay inside budgets.
   `claim=differential_reference` lines, and a 30-second demo after
   representative workflows pass. Current D192 artifact runs at least twice
   deterministically in the bounded lab and records peak memory/oom_kill.
+
+## Verification snapshot (D208, bounded lab)
+
+- `doctor-1798596465` PASS: `memory.max=17179869184`, swap 0, 2 CPUs, 256
+  PIDs, oom_kill=0.
+- D208 watch feed: `lua-adapter-court-1798597598` PASS 6/0 (pre/post watch
+  and no-callback tests; D207 hostile-reload query/dispatch/event/restore
+  0/0/2/2 ms); default `hypr_ipc_adapter` includes watch latency/idle and
+  timeout-rearm/order tests (in `test-1798598032` 679/0/55, memory.peak
+  2,799,394,816 B, duration 92 s, oom 0; `d208-hypr-watch-summary.txt`
+  open_ms=2 title_ms=5 idle adapter 0 ns/0 ctx, authority 0 ns/0 ctx).
+  Baseline at D207 HEAD `67a88b8`: Hyprland open/title 95/101 ms, idle
+  1,570,773 ns/348 ctx (authority 1,238,768 ns/10); Lua 101 ms, idle
+  1,897,977 ns/47 ctx; after: Lua 2 ms, 149,582 ns/20 ctx; no-callback Lua
+  `control_accepted_delta=1` over 2300 ms. `usability-court-1798597617`/
+  `-1798597630` PASS; `working-day-court-1798597868`/`-1798597899` PASS
+  **28/12/6/0 across 46** (pinned-window pixel oracle now samples stable
+  interior pixel, not cursor cell); `omarchy-court-1798597930` 9/0;
+  `lock-court-1798598020` 4/0; `wm-court-1798598026` 2/0;
+  `capture-court-1798598027` 1/0; `fmt-fix-1798597564`/`fmt-1798597568`/
+  `clippy-1798597575` PASS; `budget-1798598129` PASS and
+  `footprint-1798598196` `budget_verdict=yes` (all oom_kill=0,
+  `field_count=76`, deps 64/70/125).
 
 ## Verification snapshot (D207, bounded lab)
 

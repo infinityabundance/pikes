@@ -13008,3 +13008,66 @@ accelerated paths.
   62,929/63,400 SLOC and 6,059,392/6,140,000 B stripped); `footprint-1798596331`
   `budget_verdict=yes`; deps 64/70/125. See `docs/decisions.md` D207 and
   `docs/evidence.md` D207.
+
+## 109. Bounded generation-stamped watch feed for external adapters (D208)
+
+- **Authority protocol.** Private `ctl.sock` adds
+  `omarchy-watch <known_generation> <timeout_ms>`: generation is a strict
+  decimal u64 (≤20 ASCII digits), timeout is bounded to `50..=2000` ms;
+  wrong arity returns `err usage: omarchy-watch GENERATION TIMEOUT_MS\n`,
+  malformed generation `err invalid generation\n`, bad/out-of-range timeout
+  `err invalid timeout\n`. Each accepted control connection holds at most one
+  pending watch (bounded globally by `MAX_CONTROL_CONNECTIONS=8`); the
+  authority answers immediately when `state_generation != known_generation`
+  or at the monotonic deadline via the existing event-loop timer hooks. The
+  response is `ok\nstate_generation=<N>\n<omarchy-state v=1 body>end\n`,
+  bounded by the existing 32 KiB control response cap; `omarchy-state` itself
+  remains byte-compatible (`v=1`, additive schema unchanged) and diagnose
+  schema stays at `field_count=76`. A full client close
+  (`POLLHUP|ERR|NVAL`, not the normal write half-close) or connection cleanup
+  retires the pending watch without a response; pending watches never block
+  input, presentation and lock paths, and a generation change makes the
+  event loop service the watch next iteration without waiting for the timeout.
+- **Generation coverage.** The existing `state_generation` counter remains
+  the authority's observable-state generation and additionally advances on
+  xdg-toplevel title/app_id changes and on actual pointer-coordinate changes;
+  window open/close/move/title/focus/float/fullscreen/tags/opacity/pin/
+  workspace/special/layer/keymap/lock transitions already advance it. Watch
+  tests prove title, tag, workspace, pointer and lock changes are observed
+  with strictly advancing generations.
+- **Adapter state machine.** Shared `compat_adapter/ctl.rs` owns bounded
+  nonblocking `WatchStream` (one request, ≤64 KiB response, 2000 ms timeout +
+  500 ms reply grace, `Pending/Ready` polling, drop-to-cancel). The Hyprland
+  IPC adapter runs an event-driven `poll(2)` loop over request/event listeners,
+  pending watch and pending-reload streams/client hangup, replacing the 100 ms
+  poll/3 ms idle loop. On a watch response it applies the existing shared
+  ordered diff/broadcast, updates the cached snapshot and re-arms from the
+  returned generation; local dispatch/reload keeps the synchronous cached-state
+  refresh by cancelling and re-arming from the new generation; authority
+  failures use bounded exponential backoff from `--interval-ms` (20..=1000 ms
+  base, capped 1000 ms) with no busy loop. The Lua adapter arms a watch only
+  while its runtime is alive and has registered callbacks (no callbacks ⇒ no
+  watch/polling); it preserves the first-snapshot baseline, ordered bounded
+  diff/queues, lock suppression, reload swap/reset, timer/callback deadlines
+  and worker-recovery behavior, with 100..=1000 ms reconnect backoff and
+  50 ms idle / 2 ms callback wait caps. Both adapters reuse the pinned normal
+  `rustix` crate for `poll(2)`; no new crate, dependency, thread or diagnose
+  field is added.
+- **Measured semantics (same tests pre/post at D207 HEAD `67a88b8`).**
+  Hyprland adapter open/title event latency 95/101 ms → 2/5 ms and idle
+  adapter CPU/context switches 1,570,773 ns / 348 → 0 / 0 per 1000 ms
+  (authority 1,238,768 ns / 10 → 0 / 0); Lua adapter+child callback latency
+  101 ms → 2 ms, idle CPU 1,897,977 ns → 149,582 ns and context switches
+  47 → 20 per 1000 ms; no-callback control `control_accepted_delta=1` over
+  2300 ms. Tests: authority watch immediate/timeout/bounds/cancel/generation
+  coverage, adapter event-driven latency/timeout re-arm/ordering/concurrent
+  request tests, real Lua court watch/no-watch tests; full 16 GiB lab
+  `test-1798598032` PASS 679/0/55, `lua-adapter-court-1798597598` PASS 6/0,
+  usability ×2/working-day ×2 (28/12/6/0)/omarchy 9/0/lock 4/0/wm 2/0/
+  capture 1/0 PASS, `budget-1798598129` PASS and `footprint-1798598196`
+  `budget_verdict=yes`, all oom_kill=0. Budget ceiling revisions (measured ~2%
+  headroom, no code moved/excluded): adapter Rust 9,300 → 9,900, deployment
+  SLOC 63,400 → 64,700, Lua adapter unstripped bytes 4,750,000 → 5,800,000 B,
+  Hyprland adapter unstripped/stripped 2,575,000/647,000 → 2,650,000 /
+  660,000 B, deployment stripped bytes 6,140,000 → 6,210,000 B. See
+  `docs/decisions.md` D208 and `docs/evidence.md` D208.

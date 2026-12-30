@@ -6,6 +6,9 @@
 mod common;
 
 use std::collections::BTreeMap;
+use std::io::{Read, Write};
+use std::net::Shutdown;
+use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::process::Command;
 use std::thread;
@@ -1047,5 +1050,242 @@ fn omarchy_window_commands_reject_while_locked() {
     }
     assert_eq!(sess.ctl("omarchy-state"), baseline_state);
     assert_eq!(sess.status()["workspace"], baseline_workspace);
+    lock.unlock_and_destroy().expect("unlock");
+}
+
+fn open_watch(sess: &SessionProc, command: &str) -> UnixStream {
+    let mut stream = UnixStream::connect(sess.runtime_dir.join("ctl.sock")).expect("connect ctl");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(4)))
+        .expect("watch read timeout");
+    stream.write_all(command.as_bytes()).expect("watch write");
+    stream.write_all(b"\n").expect("watch newline");
+    stream.shutdown(Shutdown::Write).expect("watch half close");
+    stream
+}
+
+fn read_watch(mut stream: UnixStream) -> String {
+    let mut out = String::new();
+    stream.read_to_string(&mut out).expect("watch response");
+    out
+}
+
+fn state_generation(response: &str) -> u64 {
+    state_value(response, "state_generation")
+        .and_then(|value| value.parse::<u64>().ok())
+        .expect("state_generation line")
+}
+
+fn hex_bytes(text: &str) -> String {
+    text.bytes().map(|byte| format!("{byte:02x}")).collect()
+}
+
+fn watch_until<F: Fn(&str) -> bool>(
+    sess: &SessionProc,
+    generation: &mut u64,
+    what: &str,
+    pred: F,
+) -> String {
+    let deadline = Instant::now() + Duration::from_secs(4);
+    loop {
+        let response = read_watch(open_watch(
+            sess,
+            &format!("omarchy-watch {} 2000", *generation),
+        ));
+        assert!(response.starts_with("ok\n"), "{what}: {response}");
+        let next = state_generation(&response);
+        if pred(&response) {
+            *generation = next;
+            return response;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timeout waiting for watch {what}; last={response}"
+        );
+        if next > *generation {
+            *generation = next;
+        }
+    }
+}
+
+#[test]
+fn omarchy_watch_immediate_timeout_bounds_and_cancel() {
+    let sess = SessionProc::launch_wm(1000, 3000, None);
+    sess.wait_epoch_running(1, T);
+    let initial = sess.ctl("omarchy-state");
+    let generation = sess.status()["authority_state_generation"]
+        .parse::<u64>()
+        .expect("authority state generation");
+    assert!(!initial.contains("state_generation="), "{initial}");
+
+    for (command, expected) in [
+        (
+            "omarchy-watch",
+            "err usage: omarchy-watch GENERATION TIMEOUT_MS\n",
+        ),
+        (
+            &format!("omarchy-watch {generation} 100 extra"),
+            "err usage: omarchy-watch GENERATION TIMEOUT_MS\n",
+        ),
+        ("omarchy-watch x 100", "err invalid generation\n"),
+        ("omarchy-watch -1 100", "err invalid generation\n"),
+        (
+            &format!("omarchy-watch {generation} 49"),
+            "err invalid timeout\n",
+        ),
+        (
+            &format!("omarchy-watch {generation} 2001"),
+            "err invalid timeout\n",
+        ),
+    ] {
+        assert_eq!(sess.ctl(command), expected, "watch bounds {command:?}");
+    }
+
+    // Bounded timeout returns the current snapshot and generation.
+    let timeout_started = Instant::now();
+    let response = read_watch(open_watch(
+        &sess,
+        &format!("omarchy-watch {generation} 120"),
+    ));
+    let timeout_elapsed = timeout_started.elapsed();
+    assert!(response.starts_with("ok\n"), "{response}");
+    assert!(response.ends_with("end\n"), "{response}");
+    assert_eq!(state_generation(&response), generation);
+    assert!(
+        timeout_elapsed >= Duration::from_millis(80)
+            && timeout_elapsed < Duration::from_millis(500),
+        "timeout watch elapsed {timeout_elapsed:?}"
+    );
+
+    // A state change wakes a pending watch immediately before its timeout.
+    let watch = open_watch(&sess, &format!("omarchy-watch {generation} 2000"));
+    let started = Instant::now();
+    let moved = sess.ctl("synthetic-pointer-move 11 22");
+    assert!(moved.starts_with("ok"), "pointer move: {moved}");
+    let response = read_watch(watch);
+    let elapsed = started.elapsed();
+    assert!(response.starts_with("ok\n"), "{response}");
+    assert!(state_generation(&response) > generation, "{response}");
+    assert!(response.contains("pointer_x=11\n"), "{response}");
+    assert!(response.contains("pointer_y=22\n"), "{response}");
+    assert!(
+        elapsed < Duration::from_millis(250),
+        "immediate watch {elapsed:?}"
+    );
+
+    // Saturated connection cap is freed when a pending watch client closes.
+    let current = sess.status()["authority_state_generation"]
+        .parse::<u64>()
+        .expect("authority state generation");
+    let mut watches: Vec<UnixStream> = (0..8)
+        .map(|_| open_watch(&sess, &format!("omarchy-watch {current} 2000")))
+        .collect();
+    thread::sleep(Duration::from_millis(30));
+    watches.remove(0);
+    thread::sleep(Duration::from_millis(80));
+    let fresh = read_watch(open_watch(&sess, &format!("omarchy-watch {current} 50")));
+    assert!(
+        fresh.starts_with("ok\n"),
+        "fresh watch after cancel: {fresh}"
+    );
+    assert_eq!(state_generation(&fresh), current);
+    drop(watches);
+}
+
+#[test]
+fn omarchy_watch_covers_window_title_workspace_pointer_and_lock_generations() {
+    let sess = SessionProc::launch_wm(1000, 3000, None);
+    sess.wait_epoch_running(1, T);
+    let mut generation = sess.status()["authority_state_generation"]
+        .parse::<u64>()
+        .expect("authority state generation");
+
+    let mut client = WmFixtureClient::connect(&sess.socket_path, true).expect("connect client");
+    let watch = open_watch(&sess, &format!("omarchy-watch {generation} 2000"));
+    client.set_title("d208-alpha");
+    client.set_app_id("pikes.d208");
+    client
+        .commit_solid(COL_A, 320, 240, T)
+        .expect("commit alpha");
+    let response = read_watch(watch);
+    assert!(response.starts_with("ok\n"), "{response}");
+    let next = state_generation(&response);
+    assert!(
+        next > generation,
+        "window open generation {generation} -> {next}"
+    );
+    generation = next;
+    let response = watch_until(&sess, &mut generation, "window open", |state| {
+        !parse_state_windows(state).is_empty()
+    });
+    let windows = parse_state_windows(&response);
+    assert_eq!(windows.len(), 1);
+    let key = windows[0].key.clone();
+    let id = windows[0].id;
+    assert!(response.contains(&hex_bytes("d208-alpha")));
+
+    let before = generation;
+    client.set_title("d208-title-2");
+    let response = watch_until(&sess, &mut generation, "title", |state| {
+        state.contains(&hex_bytes("d208-title-2"))
+    });
+    assert!(
+        generation > before,
+        "title generation {before} -> {generation}"
+    );
+    assert!(response.contains(&hex_bytes("d208-title-2")));
+
+    let before = generation;
+    let tagged = sess.ctl(&format!("omarchy-tag-window {id} +d208"));
+    assert!(tagged.starts_with("ok"), "tag window: {tagged}");
+    let response = watch_until(&sess, &mut generation, "tag", |state| {
+        state.contains(&format!("window_tags={key},d208"))
+    });
+    assert!(
+        generation > before,
+        "tag generation {before} -> {generation}"
+    );
+    assert!(
+        response.contains(&format!("window_tags={key},d208")),
+        "{response}"
+    );
+
+    let before = generation;
+    let workspace = sess.ctl("omarchy-workspace 2");
+    assert!(workspace.starts_with("ok"), "workspace: {workspace}");
+    let response = watch_until(&sess, &mut generation, "workspace", |state| {
+        state.contains("workspace=2\n")
+    });
+    assert!(
+        generation > before,
+        "workspace generation {before} -> {generation}"
+    );
+    assert!(response.contains("workspace=2\n"), "{response}");
+
+    let before = generation;
+    let moved = sess.ctl("synthetic-pointer-move 37 91");
+    assert!(moved.starts_with("ok"), "pointer move: {moved}");
+    let response = watch_until(&sess, &mut generation, "pointer", |state| {
+        state.contains("pointer_x=37\n")
+    });
+    assert!(
+        generation > before,
+        "pointer generation {before} -> {generation}"
+    );
+    assert!(response.contains("pointer_x=37\n"), "{response}");
+
+    let before = generation;
+    let mut lock =
+        LockFixtureClient::connect(&sess.lock_socket_path, true).expect("connect lock fixture");
+    lock.lock_and_commit(LOCK_COL, 320, 240, T)
+        .expect("lock and commit");
+    let response = watch_until(&sess, &mut generation, "lock", |state| {
+        state.contains("locked=1\n")
+    });
+    assert!(
+        generation > before,
+        "lock generation {before} -> {generation}"
+    );
+    assert!(response.contains("locked=1\n"), "{response}");
     lock.unlock_and_destroy().expect("unlock");
 }

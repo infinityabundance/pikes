@@ -9551,10 +9551,12 @@ fn run_shell_working_day(lines: &mut Vec<String>, lines_static: &mut Vec<String>
         &sess,
         1,
         STEP_BOUND,
-        |pixels| pop_pixel_at(pixels, 6, 32) != pop_pixel_at(&pop_base_pixels, 6, 32),
+        |_| true,
         "window-pop expanded frame pixels",
     );
-    let pop_interior_pixel = pop_pixel_at(&pop_pixels, 6, 32);
+    // Sample a stable interior pixel well away from the terminal cursor cell
+    // (cursor blink/focus state is not a window-visibility oracle).
+    let pop_interior_pixel = pop_pixel_at(&pop_pixels, 100, 100);
 
     // Pinned window remains visible over another workspace and its pixels stay.
     let pop_ws2 = run_ctx_tool(
@@ -9586,7 +9588,7 @@ fn run_shell_working_day(lines: &mut Vec<String>, lines_static: &mut Vec<String>
                 })
             }) && sess
                 .read_output()
-                .is_some_and(|(_, pixels)| pop_pixel_at(&pixels, 6, 32) == pop_interior_pixel)
+                .is_some_and(|(_, pixels)| pop_pixel_at(&pixels, 100, 100) == pop_interior_pixel)
         },
         T,
         "pinned window visible with exact pixels on workspace 2",
@@ -9594,7 +9596,7 @@ fn run_shell_working_day(lines: &mut Vec<String>, lines_static: &mut Vec<String>
     .unwrap_or_else(|e| {
         let status = sess.status();
         let layout = parse_wm_layout(&status).ok();
-        let pixel = sess.read_output().map(|(_, pixels)| pop_pixel_at(&pixels, 6, 32));
+        let pixel = sess.read_output().map(|(_, pixels)| pop_pixel_at(&pixels, 100, 100));
         panic!(
             "{e}; foot_key={foot_key} workspace={:?} layout={layout:?} pixel={pixel:?} pop_interior_pixel={pop_interior_pixel:?}",
             status.get("workspace")

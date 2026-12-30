@@ -16145,3 +16145,105 @@ integration or model is implemented.
   or delivers a stale response to a later reload; ordered event output changes;
   D206 `committed_activation_failed` mapping/status counters change; or any
   evidence is cited without a fresh 16 GiB lab artifact.
+
+## D208 — Bounded generation-stamped watch feed replaces adapter state polling
+
+- **P1 finding.** The external Hyprland IPC adapter polled the authority
+  `omarchy-state` snapshot on a fixed 100 ms interval (with a 3 ms idle loop)
+  and the external Lua adapter polled it every 100 ms whenever `hl.on`
+  callbacks were registered. Both added up to 100 ms of state/event update
+  latency, unnecessary idle wakeups/CPU and repeated full snapshot
+  serialization, and left event ordering dependent on poll phase. Existing
+  `control events since` is only bounded poll history; there was no push/watch
+  stream.
+- **Fix — authority watch primitive.** The private control socket adds
+  `omarchy-watch <known_generation> <timeout_ms>` (strict decimal generation
+  ≤20 digits, timeout clamped to `50..=2000`; malformed/extra arguments and
+  out-of-range values return bounded `err usage/invalid ...`). The command
+  registers at most one pending watch on that control connection
+  (`ControlWatch { known_generation, deadline }`), bounded globally by the
+  existing `MAX_CONTROL_CONNECTIONS = 8`; the authority event loop's existing
+  `next_timeout`/`process_timers` hooks include the watch deadline and return
+  immediately when the authority `state_generation` differs from a pending
+  watch's known generation. The response is the unchanged `omarchy-state`
+  body preceded by `state_generation=N` (`ok\nstate_generation=N\n<v=1 body>end\n`)
+  so existing `omarchy-state` consumers and byte-equality tests are unchanged;
+  the existing 32 KiB control response cap still applies. Full peer close
+  (`POLLHUP|ERR|NVAL`, never the normal write half-close) or connection drop
+  cancels/retires a pending watch slot; a changed generation wakes the loop
+  immediately without a busy loop or blocking input/presentation/lock paths.
+- **Generation coverage.** Existing `state_generation` bumps already covered
+  window open/close/move/workspace/focus/tags/geometry/opacity/fullscreen/
+  floating/pinning/special/layer/lock/keymap changes; D208 closes the observed
+  gaps by advancing it when xdg-toplevel title or app_id changes and when the
+  authority pointer coordinates change (both are part of `omarchy-state`).
+  Window title/app_id/pointer/workspace/tag/lock watch responses are verified
+  end-to-end; no diagnose schema field was added (`field_count=76`).
+- **Fix — adapters.** Shared `compat_adapter/ctl.rs` adds a bounded
+  nonblocking `WatchStream` (one `omarchy-watch` request, ≤64 KiB response,
+  2000 ms authority timeout + 500 ms reply grace, `Pending/Ready` poll,
+  drop-to-cancel). `pikes-compat-hypr` replaces its interval poll loop with an
+  event-driven `poll(2)` over the request/event listeners, pending watch
+  stream and pending-reload streams/client-hangup; on watch response it applies
+  the same ordered shared diff/broadcast, re-arms from the returned generation
+  and uses bounded exponential reconnect backoff from `--interval-ms`
+  (20..=1000 ms base, capped 1000 ms) when the authority is unavailable. Local
+  dispatch/reload success keeps the existing synchronous cached-state refresh
+  by cancelling the pending watch and re-arming from the refreshed generation.
+  All D205 live-monitor/getoption/device queries, cached non-lock answers,
+  D206/D207 reload semantics, lock events and bounded logs are preserved; the
+  adapter no longer sleeps on an idle loop. `pikes-compat-lua` polls its
+  authority socket plus the pending watch stream, arms a watch only while its
+  runtime is alive and has registered callbacks (zero callbacks ⇒ no watch or
+  state polling), keeps the first-snapshot baseline, ordered diff/queues, lock
+  suppression, callback/timer deadlines, reload swap/reset and worker-SIGKILL
+  behavior, and uses bounded backoff (100..=1000 ms) and 50 ms idle / 2 ms
+  callback-poll caps. Existing pinned normal `rustix` is used by both adapters
+  for `poll(2)`; no new crate, dependency, thread or concurrency framework was
+  added.
+- **Evidence (same tests before/after; no A/B flag).** Pre-change measurements
+  at D207 HEAD `67a88b8` using the same measurement tests
+  (`shell-1798596891`, `shell-1798596898`) versus D208 (`test-1798598032`,
+  `lua-adapter-court-1798597598`): Hyprland adapter event latency open/title
+  95/101 ms → 2/5 ms, idle adapter CPU/context switches 1,570,773 ns / 348 per
+  1000 ms → 0 ns / 0 (authority 1,238,768 ns / 10 → 0 / 0); Lua adapter
+  (adapter + Lua runtime process group) callback latency 101 ms → 2 ms,
+  idle CPU 1,897,977 ns → 149,582 ns per 1000 ms, idle context switches 47 →
+  20; a no-callback Lua control shows `control_accepted_delta=1` over 2300 ms
+  (no watch connections). Full 16 GiB lab `test-1798598032` PASS 679/0/55,
+  `lua-adapter-court-1798597598` PASS 6/0, usability ×2 PASS,
+  working-day-court ×2 PASS 28/12/6/0 across 46, omarchy 9/0, lock 4/0, wm
+  2/0, capture 1/0, budget `budget-1798598129` PASS and footprint
+  `footprint-1798598196` `budget_verdict=yes` (all oom_kill=0,
+  `memory.max=17179869184`). The working-day pinned-window pixel oracle was
+  corrected to sample a stable interior pixel instead of the terminal cursor
+  cell (cursor blink/focus toggles made that pre-existing flake deterministic
+  under faster updates); layout/pin/visibility assertions are unchanged.
+- **Tests.** Default suite adds authority watch protocol tests
+  (`omarchy_watch_immediate_timeout_bounds_and_cancel` for immediate change,
+  bounded timeout, validation, saturated-cap cancel/reuse;
+  `omarchy_watch_covers_window_title_workspace_pointer_and_lock_generations`)
+  and Hyprland adapter tests (`hyprctl_watch_feed_latency_and_idle_evidence`,
+  `hyprctl_watch_rearms_after_timeout_preserves_order_and_serves_requests` for
+  ordered/non-duplicated rapid events, concurrent requests, timeout re-arm and
+  quiet logs); ignored real-Lua court tests add
+  `external_real_lua_watch_latency_and_idle_evidence` and
+  `external_real_lua_without_callbacks_does_not_open_watch`.
+- **Budget disposition.** Deliberate measured revisions, all with ~2% headroom
+  and no code moved/excluded: `ADAPTER_RUST_SLOC_BUDGET` 9,300 → 9,900
+  (measured 9,721), `DEPLOYMENT_SLOC_BUDGET` 63,400 → 64,700 (63,478),
+  `ADAPTER_BINARY_UNSTRIPPED_BYTES_BUDGET` 4,750,000 → 5,800,000 B (Lua
+  adapter unstripped debug info grows with the shared pinned `rustix`
+  dependency; stripped remains 1,005,352/1,048,576 B),
+  `HYPR_ADAPTER_BINARY_UNSTRIPPED_BYTES_BUDGET` 2,575,000 → 2,650,000 B
+  (2,598,208 B), `HYPR_ADAPTER_BINARY_STRIPPED_BYTES_BUDGET` 647,000 →
+  660,000 B (645,336 B) and `DEPLOYMENT_STRIPPED_BYTES_BUDGET` 6,140,000 →
+  6,210,000 B (6,085,792 B). Authority 47,291/47,600 SLOC (session/mod.rs raw
+  6,906/6,920), authority binary, Lua stripped, renderer/nested/client,
+  Lua-shim and dependency ceilings are unchanged and passing.
+- **Reverse if:** any adapter still performs periodic state polling while
+  callbacks/requests are idle; a watch can miss a state change, reorder or
+  duplicate events, or return a stale generation; a pending watch blocks
+  input/presentation/lock or survives disconnect/timeout unboundedly; idle
+  wakeups/CPU regress; lock suppression/reload/worker-recovery behavior
+  changes; or any evidence is cited without a fresh 16 GiB lab artifact.

@@ -1078,8 +1078,9 @@ bounded queries cover `get_active_window`, `get_window`,
 `get_workspaces`, `get_active_workspace`, `get_active_monitor`,
 `get_monitors` and `get_monitor` (truthful empty/nil when locked/no-WM/
 absent; single `HEADLESS-1` only; unsupported filter keys counted). Events
-come from a shared bounded `omarchy-state` diff polled every 100 ms only
-while callbacks are registered, with ordered bounded queues (64 events/poll,
+come from a shared bounded `omarchy-state` diff driven by the D208
+`omarchy-watch` generation-stamped long-poll feed only while callbacks are
+registered (no polling without callbacks), with ordered bounded queues (64 events/poll,
 64 pending callbacks, 16-entry arrival FIFO), baseline on first snapshot,
 lock suppression, reload swap/old-callback cancellation plus one
 `config.reloaded`, and worker-SIGKILL baseline/state preservation. Closed
@@ -1318,3 +1319,22 @@ device labels are bounded app-level descriptions, cached `clients`/`layers`/
 `workspaces` are not lock evidence, no full shell or drop-in certification.
 See `docs/decisions.md` D205, `docs/evidence.md` D205 and
 `docs/contracts.md` §106.
+
+**D208 watch feed update:** both external adapters now consume the bounded
+authority `omarchy-watch <known_generation> <timeout_ms>` long-poll feed
+(50..=2000 ms, one pending watch per control connection, 8-connection cap,
+immediate generation wake, disconnect cancel, unchanged 32 KiB cap) instead
+of 100 ms `omarchy-state` polling; `omarchy-state` remains byte-compatible and
+watch responses carry `state_generation=N`. The Hyprland IPC adapter is
+event-driven with pending watch/reload and bounded reconnect backoff; the Lua
+adapter arms watches only while callbacks are registered. Same-test pre/post
+measurements at D207 HEAD: Hyprland open/title 95/101 ms → 2/5 ms, idle adapter
+CPU/context switches 1,570,773 ns / 348 → 0 / 0 per 1000 ms (authority
+1,238,768 ns / 10 → 0 / 0); Lua adapter+child callback 101 ms → 2 ms, idle
+CPU 1,897,977 ns → 149,582 ns and context switches 47 → 20 per 1000 ms; no-
+callback control `control_accepted_delta=1` over 2300 ms. Fresh 16 GiB lab:
+`test-1798598032` 679/0/55, `lua-adapter-court-1798597598` 6/0, usability ×2,
+working-day ×2 28/12/6/0, omarchy 9/0, lock 4/0, wm 2/0, capture 1/0,
+`budget-1798598129` PASS, `footprint-1798598196` `budget_verdict=yes`, all
+oom_kill=0, `field_count=76`. See `docs/decisions.md` D208,
+`docs/evidence.md` D208 and `docs/contracts.md` §109.

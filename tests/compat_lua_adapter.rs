@@ -5608,6 +5608,7 @@ fn test_snapshot(
         .collect();
     let total = windows.len() as u32;
     state::Snapshot {
+        generation: 0,
         session_id: "s1".to_string(),
         pid: 1000,
         wl_socket: "wayland-0".to_string(),

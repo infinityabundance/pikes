@@ -23,7 +23,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use common::{
-    dim_color, parse_wm_layout, wait_until, LockFixtureClient, SessionProc, WmLayoutEntry,
+    dim_color, parse_wm_layout, wait_until, LockFixtureClient, SessionProc, WmFixtureClient,
+    WmLayoutEntry,
 };
 use pikes::core::{OUTPUT_HEIGHT, OUTPUT_WIDTH};
 use rustix::process::{kill_process, Pid, Signal};
@@ -770,6 +771,194 @@ fn spawn_foot_fixture(sess: &SessionProc, fx: &Fixture) -> Child {
 fn stop_child(child: &mut Child) {
     let _ = child.kill();
     let _ = child.wait();
+}
+
+fn proc_group_cpu_ns(root: u32) -> u64 {
+    let mut total = 0u64;
+    let mut stack = vec![root];
+    let mut seen = 0usize;
+    while let Some(pid) = stack.pop() {
+        if seen >= 32 {
+            break;
+        }
+        seen += 1;
+        if let Ok(entries) = fs::read_dir(format!("/proc/{pid}/task")) {
+            for entry in entries.flatten() {
+                if let Ok(text) = fs::read_to_string(entry.path().join("schedstat")) {
+                    if let Some(first) = text.split_whitespace().next() {
+                        total = total.saturating_add(first.parse::<u64>().unwrap_or(0));
+                    }
+                }
+            }
+        }
+        if let Ok(entries) = fs::read_dir("/proc") {
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                let Some(child) = name.to_str().and_then(|s| s.parse::<u32>().ok()) else {
+                    continue;
+                };
+                let stat = fs::read_to_string(format!("/proc/{child}/stat")).unwrap_or_default();
+                let Some(close) = stat.rfind(')') else {
+                    continue;
+                };
+                let mut fields = stat[close + 1..].split_whitespace();
+                let _state = fields.next();
+                let ppid = fields.next().and_then(|v| v.parse::<u32>().ok());
+                if ppid == Some(pid) && !stack.contains(&child) {
+                    stack.push(child);
+                }
+            }
+        }
+    }
+    total
+}
+
+fn proc_group_ctxt_switches(root: u32) -> u64 {
+    let mut total = 0u64;
+    let mut stack = vec![root];
+    let mut seen = 0usize;
+    while let Some(pid) = stack.pop() {
+        if seen >= 32 {
+            break;
+        }
+        seen += 1;
+        let status = fs::read_to_string(format!("/proc/{pid}/status")).unwrap_or_default();
+        for line in status.lines() {
+            if let Some(rest) = line
+                .strip_prefix("voluntary_ctxt_switches:")
+                .or_else(|| line.strip_prefix("nonvoluntary_ctxt_switches:"))
+            {
+                total = total.saturating_add(rest.trim().parse::<u64>().unwrap_or(0));
+            }
+        }
+        if let Ok(entries) = fs::read_dir("/proc") {
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                let Some(child) = name.to_str().and_then(|s| s.parse::<u32>().ok()) else {
+                    continue;
+                };
+                let stat = fs::read_to_string(format!("/proc/{child}/stat")).unwrap_or_default();
+                let Some(close) = stat.rfind(')') else {
+                    continue;
+                };
+                let mut fields = stat[close + 1..].split_whitespace();
+                let _state = fields.next();
+                let ppid = fields.next().and_then(|v| v.parse::<u32>().ok());
+                if ppid == Some(pid) && !stack.contains(&child) {
+                    stack.push(child);
+                }
+            }
+        }
+    }
+    total
+}
+
+#[ignore = "run via ./lab/run lua-adapter-court (requires pinned lua 5.5.1 and the lock fixture in the lab image)"]
+#[test]
+fn external_real_lua_watch_latency_and_idle_evidence() {
+    let court_start = Instant::now();
+    let sess = SessionProc::launch_wm(1000, 3000, None);
+    sess.wait_epoch_running(1, T);
+    let base = sess.runtime_dir.join("lua-d208");
+    fs::create_dir_all(&base).expect("create D208 base dir");
+    let fx = setup_fixture(&sess);
+    fs::write(
+        &fx.config,
+        "hl.on(\"window.open\", function(window) end)\nhl.on(\"window.active\", function(window) end)\n",
+    )
+    .expect("write minimal D208 config");
+    let adapter_log = base.join("adapter.log");
+    let mut adapter = AdapterProc::spawn(&sess, &fx, &adapter_log, 3000, "trusted");
+    wait_status(
+        &sess,
+        |s| {
+            s.get("adapter_connected").map(String::as_str) == Some("1")
+                && s.get("bindings_installed").map(String::as_str) == Some("1")
+                && s.get("bindings_generation").map(String::as_str) == Some("1")
+        },
+        "D208 adapter ready",
+    );
+    wait_log_contains(&adapter_log, "event ready", "D208 adapter ready log");
+    thread::sleep(Duration::from_millis(300));
+    let mut client = WmFixtureClient::connect(&sess.socket_path, true).expect("connect client");
+    client.set_title("d208-lua");
+    client.set_app_id("d208.lua");
+    let before = task_count(&adapter_log, "status=ok event=window.open");
+    let open_started = Instant::now();
+    client
+        .commit_solid([0x22, 0x44, 0x66, 0xFF], 320, 240, T)
+        .expect("commit client");
+    let deadline = Instant::now() + STEP_BOUND;
+    while task_count(&adapter_log, "status=ok event=window.open") <= before {
+        assert!(
+            Instant::now() < deadline,
+            "timeout waiting for D208 window.open callback"
+        );
+        thread::sleep(Duration::from_millis(1));
+    }
+    let open_ms = open_started.elapsed().as_millis();
+    thread::sleep(Duration::from_millis(250));
+    let pid = adapter.pid;
+    let cpu0 = proc_group_cpu_ns(pid);
+    let ctxt0 = proc_group_ctxt_switches(pid);
+    let idle_started = Instant::now();
+    thread::sleep(Duration::from_millis(1000));
+    let idle_wall_ms = idle_started.elapsed().as_millis();
+    let cpu = proc_group_cpu_ns(pid).saturating_sub(cpu0);
+    let ctxt = proc_group_ctxt_switches(pid).saturating_sub(ctxt0);
+    let summary = format!(
+        "court=lua-adapter-d208-watch\nresult=PASS\nbackend=software-headless\nconfig_events=window.open,window.active\nopen_ms={open_ms} idle_wall_ms={idle_wall_ms} adapter_group_cpu_ns={cpu} adapter_group_ctxt_switches={ctxt} duration_ms={}\n",
+        court_start.elapsed().as_millis()
+    );
+    write_artifact("d208-watch-summary", &summary);
+    assert!(open_ms < 30, "Lua callback latency too high: {open_ms} ms");
+    assert!(ctxt < 35, "Lua adapter idle wakeups too high: {ctxt}");
+    assert!(cpu < 3_000_000, "Lua adapter idle CPU too high: {cpu} ns");
+    adapter.kill();
+    kill_fixture_leftovers(&base);
+}
+
+#[ignore = "run via ./lab/run lua-adapter-court (requires pinned lua 5.5.1 and the lock fixture in the lab image)"]
+#[test]
+fn external_real_lua_without_callbacks_does_not_open_watch() {
+    let sess = SessionProc::launch_wm(1000, 3000, None);
+    sess.wait_epoch_running(1, T);
+    let base = sess.runtime_dir.join("lua-d208-nowatch");
+    fs::create_dir_all(&base).expect("create D208 no-watch dir");
+    let fx = setup_fixture(&sess);
+    fs::write(&fx.config, "-- no event callbacks registered\n").expect("write no-callback config");
+    let adapter_log = base.join("adapter.log");
+    let mut adapter = AdapterProc::spawn(&sess, &fx, &adapter_log, 3000, "trusted");
+    wait_status(
+        &sess,
+        |s| {
+            s.get("adapter_connected").map(String::as_str) == Some("1")
+                && s.get("bindings_installed").map(String::as_str) == Some("1")
+                && s.get("bindings_generation").map(String::as_str) == Some("1")
+        },
+        "D208 no-callback adapter ready",
+    );
+    wait_log_contains(&adapter_log, "event ready", "D208 no-callback ready log");
+    thread::sleep(Duration::from_millis(200));
+    let before = sess.status()["control_accepted"]
+        .parse::<u64>()
+        .expect("control_accepted");
+    thread::sleep(Duration::from_millis(2300));
+    let after = sess.status()["control_accepted"]
+        .parse::<u64>()
+        .expect("control_accepted");
+    assert_eq!(
+        after,
+        before + 1,
+        "without event callbacks the adapter must not open watch connections"
+    );
+    let summary = format!(
+        "court=lua-adapter-d208-no-watch\nresult=PASS\nbackend=software-headless\ncallbacks=0 control_accepted_delta={}\n",
+        after - before
+    );
+    write_artifact("d208-no-watch-summary", &summary);
+    adapter.kill();
+    kill_fixture_leftovers(&base);
 }
 
 fn kill_fixture_leftovers(base: &Path) {

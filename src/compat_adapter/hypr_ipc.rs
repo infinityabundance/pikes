@@ -1792,6 +1792,7 @@ mod tests {
             });
         }
         Snapshot {
+            generation: 0,
             session_id: session.to_string(),
             pid: 1000,
             wl_socket: "wayland-0".to_string(),

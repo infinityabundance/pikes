@@ -70,15 +70,27 @@ struct AdapterProc {
 
 impl AdapterProc {
     fn spawn(sess: &SessionProc, xdg: &Path, signature: &str) -> Self {
+        Self::spawn_with_interval(sess, xdg, signature, Some(20))
+    }
+
+    fn spawn_with_interval(
+        sess: &SessionProc,
+        xdg: &Path,
+        signature: &str,
+        interval_ms: Option<u64>,
+    ) -> Self {
         let log_path = xdg.join(format!("adapter-{signature}.log"));
-        let child = Command::new(env!("CARGO_BIN_EXE_pikes-compat-hypr"))
+        let mut command = Command::new(env!("CARGO_BIN_EXE_pikes-compat-hypr"));
+        command
             .env("XDG_RUNTIME_DIR", xdg)
             .arg("--runtime-dir")
             .arg(&sess.runtime_dir)
             .arg("--signature")
-            .arg(signature)
-            .arg("--interval-ms")
-            .arg("20")
+            .arg(signature);
+        if let Some(interval_ms) = interval_ms {
+            command.arg("--interval-ms").arg(interval_ms.to_string());
+        }
+        let child = command
             .arg("--log")
             .arg(&log_path)
             .stdin(Stdio::null())
@@ -158,6 +170,109 @@ fn write_test_artifact(name: &str, text: &str) {
     if let Some(dir) = std::env::var_os("PIKES_ARTIFACT_DIR") {
         let _ = fs::write(Path::new(&dir).join(name), text);
     }
+}
+
+fn proc_cpu_ns(pid: u32) -> u64 {
+    let entries = match fs::read_dir(format!("/proc/{pid}/task")) {
+        Ok(entries) => entries,
+        Err(_) => return 0,
+    };
+    let mut total = 0u64;
+    for entry in entries.flatten() {
+        if let Ok(text) = fs::read_to_string(entry.path().join("schedstat")) {
+            if let Some(first) = text.split_whitespace().next() {
+                total = total.saturating_add(first.parse::<u64>().unwrap_or(0));
+            }
+        }
+    }
+    total
+}
+
+fn proc_ctxt_switches(pid: u32) -> (u64, u64) {
+    let status = fs::read_to_string(format!("/proc/{pid}/status")).unwrap_or_default();
+    let mut voluntary = 0u64;
+    let mut nonvoluntary = 0u64;
+    for line in status.lines() {
+        if let Some(rest) = line.strip_prefix("voluntary_ctxt_switches:") {
+            voluntary = rest.trim().parse().unwrap_or(0);
+        } else if let Some(rest) = line.strip_prefix("nonvoluntary_ctxt_switches:") {
+            nonvoluntary = rest.trim().parse().unwrap_or(0);
+        }
+    }
+    (voluntary, nonvoluntary)
+}
+
+#[test]
+fn hyprctl_watch_feed_latency_and_idle_evidence() {
+    let mut sess = SessionProc::launch_wm(1000, 3000, None);
+    sess.wait_epoch_running(1, T);
+    let xdg = create_private_xdg(&sess);
+    let signature = format!("hypr-d208-watch-{}", std::process::id());
+    let adapter = AdapterProc::spawn_with_interval(&sess, &xdg, &signature, None);
+    let mut events = EventReader::connect(&adapter.event_socket);
+    let mut client = WmFixtureClient::connect(&sess.socket_path, true).expect("connect client");
+    client.set_title("d208-alpha");
+    client.set_app_id("d208.alpha");
+    let open_started = Instant::now();
+    client
+        .commit_solid(COL_A, 320, 240, T)
+        .expect("commit alpha");
+    events.wait_line(|line| line.starts_with("openwindow>>"), "openwindow");
+    let open_ms = open_started.elapsed().as_millis();
+    assert_eq!(task_count(&adapter.log_path, "event ready"), 1);
+    let title_started = Instant::now();
+    client.set_title("d208-alpha-title-2");
+    events.wait_line(|line| line.starts_with("windowtitlev2>>"), "windowtitlev2");
+    let title_ms = title_started.elapsed().as_millis();
+    // Settle any immediate follow-up event, then measure idle adapter and
+    // authority wakeups/CPU over a 1000 ms quiet window.
+    thread::sleep(Duration::from_millis(80));
+    events.clear();
+    let adapter_pid = adapter.child.id();
+    let adapter_cpu0 = proc_cpu_ns(adapter_pid);
+    let (adapter_vol0, adapter_nonvol0) = proc_ctxt_switches(adapter_pid);
+    let auth_cpu0 = proc_cpu_ns(sess.pid);
+    let (auth_vol0, auth_nonvol0) = proc_ctxt_switches(sess.pid);
+    let idle_started = Instant::now();
+    thread::sleep(Duration::from_millis(1000));
+    let idle_wall_ms = idle_started.elapsed().as_millis();
+    let adapter_cpu = proc_cpu_ns(adapter_pid).saturating_sub(adapter_cpu0);
+    let (adapter_vol, adapter_nonvol) = proc_ctxt_switches(adapter_pid);
+    let adapter_ctxt = adapter_vol
+        .saturating_sub(adapter_vol0)
+        .saturating_add(adapter_nonvol.saturating_sub(adapter_nonvol0));
+    let auth_cpu = proc_cpu_ns(sess.pid).saturating_sub(auth_cpu0);
+    let (auth_vol, auth_nonvol) = proc_ctxt_switches(sess.pid);
+    let auth_ctxt = auth_vol
+        .saturating_sub(auth_vol0)
+        .saturating_add(auth_nonvol.saturating_sub(auth_nonvol0));
+    let summary = format!(
+        "court=hypr-ipc-adapter-d208\nresult=PASS\nbackend=software-headless\ninterval_arg=default\nopen_ms={open_ms} title_ms={title_ms} idle_wall_ms={idle_wall_ms} adapter_cpu_ns={adapter_cpu} adapter_ctxt_switches={adapter_ctxt} authority_cpu_ns={auth_cpu} authority_ctxt_switches={auth_ctxt}\n"
+    );
+    write_test_artifact("d208-hypr-watch-summary.txt", &summary);
+    println!("d208_hypr {summary}");
+    assert!(
+        open_ms < 30,
+        "state-change event latency too high: {open_ms} ms"
+    );
+    assert!(title_ms < 30, "title event latency too high: {title_ms} ms");
+    assert!(
+        adapter_ctxt < 20,
+        "adapter idle wakeups too high: {adapter_ctxt}"
+    );
+    assert!(
+        adapter_cpu < 5_000_000,
+        "adapter idle CPU too high: {adapter_cpu} ns in {idle_wall_ms} ms"
+    );
+    sess.quit();
+}
+
+fn task_count(log: &Path, needle: &str) -> usize {
+    fs::read_to_string(log)
+        .unwrap_or_default()
+        .lines()
+        .filter(|line| line.contains(needle))
+        .count()
 }
 
 fn spawn_shim(
@@ -4006,5 +4121,96 @@ fn hyprctl_reports_authority_pids_config_keymap_devices_and_fullscreen_modes() {
             "clients fullscreen mode {expected}: {clients}"
         );
     }
+    sess.quit();
+}
+
+#[test]
+fn hyprctl_watch_rearms_after_timeout_preserves_order_and_serves_requests() {
+    let mut sess = SessionProc::launch_wm(1000, 3000, None);
+    sess.wait_epoch_running(1, T);
+    let xdg = create_private_xdg(&sess);
+    let signature = format!("hypr-d208-rearm-{}", std::process::id());
+    let adapter = AdapterProc::spawn_with_interval(&sess, &xdg, &signature, None);
+    let mut events = EventReader::connect(&adapter.event_socket);
+    let mut client = WmFixtureClient::connect(&sess.socket_path, true).expect("connect client");
+    client.set_title("d208-rearm");
+    client.set_app_id("pikes.d208");
+    client
+        .commit_solid(COL_A, 320, 240, T)
+        .expect("commit client");
+    events.wait_line(|line| line.starts_with("openwindow>>"), "openwindow");
+
+    // Rapid ordered workspace transitions produce exact, non-duplicated event
+    // ordering while the watch transaction is in flight.
+    assert_eq!(
+        adapter.dispatch("o.workspaces.focus(2, \"HEADLESS-1\")"),
+        "ok"
+    );
+    assert_eq!(
+        adapter.dispatch("o.workspaces.focus(1, \"HEADLESS-1\")"),
+        "ok"
+    );
+    thread::sleep(Duration::from_millis(80));
+    events.pump();
+    let lines = &events.lines;
+    let position = |needle: &str| {
+        lines
+            .iter()
+            .position(|line| line == needle)
+            .unwrap_or_else(|| panic!("missing event {needle:?} in {lines:?}"))
+    };
+    let focused2 = position("focusedmon>>HEADLESS-1,2");
+    let workspace2 = position("workspacev2>>2,2");
+    let focused1 = position("focusedmon>>HEADLESS-1,1");
+    let workspace1 = position("workspacev2>>1,1");
+    let destroyed = position("destroyworkspacev2>>2,2");
+    assert!(
+        focused2 < focused1 && workspace2 < workspace1 && workspace1 < destroyed,
+        "{lines:?}"
+    );
+    assert_eq!(
+        lines
+            .iter()
+            .filter(|line| line.as_str() == "focusedmon>>HEADLESS-1,2")
+            .count(),
+        1,
+        "duplicate focusedmon event: {lines:?}"
+    );
+    events.clear();
+
+    // Idle across at least one bounded watch timeout re-arm cycle while
+    // concurrent request clients remain promptly served.
+    thread::sleep(Duration::from_millis(2150));
+    let workers: Vec<_> = ["j/workspaces", "j/clients", "j/activewindow", "cursorpos"]
+        .into_iter()
+        .map(|request| {
+            let socket = adapter.request_socket.clone();
+            thread::spawn(move || {
+                let started = Instant::now();
+                let response = raw_request(&socket, request.as_bytes(), false);
+                (request, response, started.elapsed())
+            })
+        })
+        .collect();
+    for worker in workers {
+        let (request, response, elapsed) = worker.join().expect("request worker");
+        assert!(!response.is_empty(), "empty {request} response");
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "{request} latency {elapsed:?}"
+        );
+    }
+    let title_started = Instant::now();
+    client.set_title("d208-rearm-title-2");
+    events.wait_line(|line| line.starts_with("windowtitlev2>>"), "windowtitlev2");
+    let title_ms = title_started.elapsed().as_millis();
+    assert!(title_ms < 50, "post-timeout event latency {title_ms} ms");
+    assert!(
+        !fs::read_to_string(&adapter.log_path)
+            .unwrap_or_default()
+            .contains("event authority_error"),
+        "watch timeout must not be logged as authority error"
+    );
+    assert_eq!(task_count(&adapter.log_path, "event ready"), 1);
     sess.quit();
 }

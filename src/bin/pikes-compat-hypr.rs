@@ -54,7 +54,7 @@ const MAX_EVENT_CLIENTS: usize = 8;
 const MAX_EVENT_QUEUE_BYTES: usize = 64 * 1024;
 const MAX_ACCEPTS_PER_ITERATION: usize = 8;
 const MAX_LOG_BYTES: usize = 64 * 1024;
-const IDLE_SLEEP: Duration = Duration::from_millis(3);
+const MAX_WATCH_BACKOFF_MS: u64 = 1000;
 
 struct Options {
     runtime_dir: PathBuf,
@@ -777,6 +777,24 @@ fn broadcast_events(clients: &mut Vec<EventClient>, events: &[String], logger: &
     }
 }
 
+fn apply_snapshot(
+    next: Snapshot,
+    snapshot: &mut Snapshot,
+    clients: &mut Vec<EventClient>,
+    logger: &mut Logger,
+) {
+    let events = if clients.is_empty() {
+        Vec::new()
+    } else {
+        hypr::diff_events(snapshot, &next)
+    };
+    *snapshot = next;
+    if !events.is_empty() {
+        logger.log(&format!("event events count={}", events.len()));
+        broadcast_events(clients, &events, logger);
+    }
+}
+
 fn poll_authority(
     runtime_dir: &Path,
     snapshot: &mut Snapshot,
@@ -790,16 +808,7 @@ fn poll_authority(
                 logger.log("event authority_recovered");
                 *authority_down = false;
             }
-            let events = if clients.is_empty() {
-                Vec::new()
-            } else {
-                hypr::diff_events(snapshot, &next)
-            };
-            *snapshot = next;
-            if !events.is_empty() {
-                logger.log(&format!("event events count={}", events.len()));
-                broadcast_events(clients, &events, logger);
-            }
+            apply_snapshot(next, snapshot, clients, logger);
         }
         Err(_) => {
             if !*authority_down {
@@ -807,6 +816,94 @@ fn poll_authority(
                 *authority_down = true;
             }
         }
+    }
+}
+
+/// Poll one pending watch transaction. Returns `None` while pending, or
+/// `Some(updated)` once it settles (updated=false on timeout/error).
+fn service_watch(
+    watch: &mut Option<ctl::WatchStream>,
+    snapshot: &mut Snapshot,
+    clients: &mut Vec<EventClient>,
+    logger: &mut Logger,
+    authority_down: &mut bool,
+    now: Instant,
+) -> Option<bool> {
+    let state = watch.as_mut()?;
+    let event = state.poll(now);
+    match event {
+        ctl::WatchEvent::Pending => None,
+        ctl::WatchEvent::Ready(Ok(response)) => {
+            *watch = None;
+            match hypr::parse_state_response(&response) {
+                Ok(next) => {
+                    if *authority_down {
+                        logger.log("event authority_recovered");
+                        *authority_down = false;
+                    }
+                    apply_snapshot(next, snapshot, clients, logger);
+                    Some(true)
+                }
+                Err(_) => {
+                    if !*authority_down {
+                        logger.log("event authority_error");
+                        *authority_down = true;
+                    }
+                    Some(false)
+                }
+            }
+        }
+        ctl::WatchEvent::Ready(Err(_)) => {
+            *watch = None;
+            if !*authority_down {
+                logger.log("event authority_error");
+                *authority_down = true;
+            }
+            Some(false)
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn arm_watch(
+    runtime_dir: &Path,
+    watch: &mut Option<ctl::WatchStream>,
+    snapshot: &Snapshot,
+    logger: &mut Logger,
+    authority_down: &mut bool,
+    retry_at: &mut Instant,
+    backoff: &mut Duration,
+    base: Duration,
+    now: Instant,
+) {
+    if watch.is_some() || now < *retry_at {
+        return;
+    }
+    match ctl::WatchStream::start(runtime_dir, snapshot.generation, ctl::WATCH_TIMEOUT_MS, now) {
+        Ok(stream) => {
+            *watch = Some(stream);
+            *backoff = base;
+        }
+        Err(_) => {
+            if !*authority_down {
+                logger.log("event authority_error");
+                *authority_down = true;
+            }
+            *retry_at = now + *backoff;
+            *backoff = (*backoff * 2).min(Duration::from_millis(MAX_WATCH_BACKOFF_MS));
+        }
+    }
+}
+
+fn schedule_watch_retry(retry_at: &mut Instant, backoff: &mut Duration, now: Instant) {
+    *retry_at = now + *backoff;
+    *backoff = (*backoff * 2).min(Duration::from_millis(MAX_WATCH_BACKOFF_MS));
+}
+
+fn poll_timeout(deadline: Option<Instant>, now: Instant) -> Duration {
+    match deadline {
+        Some(deadline) => deadline.saturating_duration_since(now),
+        None => Duration::from_millis(1000),
     }
 }
 
@@ -1267,10 +1364,53 @@ fn run_main() -> i32 {
     let mut authority_down = false;
     let mut immediate_poll = false;
     let mut pending: Option<PendingReload> = None;
-    let interval = Duration::from_millis(opts.interval_ms);
-    let mut next_poll = Instant::now() + interval;
+    let base_interval = Duration::from_millis(opts.interval_ms);
+    let mut backoff = base_interval;
+    let mut retry_at = Instant::now();
+    let mut watch: Option<ctl::WatchStream> = None;
     logger.log("event ready");
     loop {
+        arm_watch(
+            &opts.runtime_dir,
+            &mut watch,
+            &snapshot,
+            &mut logger,
+            &mut authority_down,
+            &mut retry_at,
+            &mut backoff,
+            base_interval,
+            Instant::now(),
+        );
+        let now = Instant::now();
+        let mut deadline: Option<Instant> = None;
+        let mut consider = |candidate: Instant| {
+            deadline = Some(deadline.map_or(candidate, |current| current.min(candidate)));
+        };
+        if let Some(state) = watch.as_ref() {
+            consider(state.deadline());
+        } else {
+            consider(retry_at);
+        }
+        if let Some(state) = pending.as_ref() {
+            consider(state.deadline);
+        }
+        let timeout = poll_timeout(deadline, now);
+        let timespec = Timespec::try_from(timeout).unwrap_or_default();
+        let mut pfds: Vec<PollFd<'_>> = Vec::new();
+        pfds.push(PollFd::new(&request_listener, PollFlags::IN));
+        pfds.push(PollFd::new(&event_listener, PollFlags::IN));
+        if let Some(state) = watch.as_ref() {
+            pfds.push(PollFd::new(state.stream(), PollFlags::IN));
+        }
+        if let Some(state) = pending.as_ref() {
+            pfds.push(PollFd::new(&state.authority, PollFlags::IN));
+            pfds.push(PollFd::new(&state.client, PollFlags::empty()));
+        }
+        match poll(&mut pfds, Some(&timespec)) {
+            Ok(_) => {}
+            Err(rustix::io::Errno::INTR) => continue,
+            Err(_) => {}
+        }
         accept_requests(
             &request_listener,
             &snapshot,
@@ -1283,9 +1423,11 @@ fn run_main() -> i32 {
         if !immediate_poll {
             accept_event_clients(&event_listener, &mut clients, &mut logger);
         }
-        flush_event_clients(&mut clients, &mut logger);
         let now = Instant::now();
-        if immediate_poll || now >= next_poll {
+        if immediate_poll {
+            // Preserve synchronous cached-state refresh after a local command;
+            // cancel the pending watch and re-arm from the new generation.
+            watch = None;
             poll_authority(
                 &opts.runtime_dir,
                 &mut snapshot,
@@ -1294,8 +1436,23 @@ fn run_main() -> i32 {
                 &mut authority_down,
             );
             immediate_poll = false;
-            next_poll = Instant::now() + interval;
+            retry_at = now;
+            backoff = base_interval;
+        } else if let Some(updated) = service_watch(
+            &mut watch,
+            &mut snapshot,
+            &mut clients,
+            &mut logger,
+            &mut authority_down,
+            now,
+        ) {
+            retry_at = now;
+            if updated {
+                backoff = base_interval;
+            } else {
+                schedule_watch_retry(&mut retry_at, &mut backoff, now);
+            }
         }
-        std::thread::sleep(IDLE_SLEEP);
+        flush_event_clients(&mut clients, &mut logger);
     }
 }
