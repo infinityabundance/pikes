@@ -4371,3 +4371,57 @@ D56/D58/D59/D61/D62/D63/D64/D65/D66/D67/D68/D73/D82/D83/D84/D85/D86/D87/D88/D89/
   `footprint-1798661102` `budget_verdict=yes`; all oom_kill=0. Details in
   `docs/decisions.md` D223, `docs/evidence.md` D223 and `docs/contracts.md`
   §119.
+
+## D225 measured addition — session-owned application launch and startup lifecycle
+
+- **Scope.** Authority session process supervision (new `src/session/exec.rs`,
+  `src/session/control.rs`, `src/session/adapter_ipc.rs`,
+  `src/session/status.rs`, `src/session/mod.rs` wiring), external Lua adapter
+  forwarding/reduction (`src/bin/pikes-compat-lua.rs`,
+  `src/compat_adapter/protocol.rs`) and tests/docs. No renderer, worker,
+  dependency, image or diagnose-schema change; no new crate or permanent
+  daemon. `src/session/mod.rs` raw lines remain exactly **6,920/6,920**
+  (module/field/timer/cleanup wiring had to fit the existing fixed ceiling).
+- **Measured fresh bounded lab (`budget-1798664994` PASS, 70 s, memory.peak
+  1,250,521,088 B, oom_kill=0; `footprint-1798665066` `budget_verdict=yes`,
+  baseline RSS 4,852/6,144 KiB, deps 64 normal / 70 all / 125 lock,
+  `prod_diagnose_bytes=1815`, `field_count=76`).** Authority **48,113/48,500**
+  SLOC in 50 files (`session/mod.rs` 5,567 SLOC / raw 6,920/6,920); adapter
+  Rust **12,474/12,650** (`pikes-compat-lua.rs` 3,129, `protocol.rs` 2,849,
+  `pikes-compat-hypr.rs` 2,014, `hypr_ipc.rs` 1,459, `state.rs` 1,144,
+  `hyprctl.rs` 580, `policy.rs` 424, `rule_match.rs` 393); Lua shim
+  **2,129/2,200**; renderer 2,032/2,075; nested 1,268/1,300; client
+  presentation 3,166/3,300; deployment **67,053/67,800** SLOC. Authority
+  unstripped **38,211,704 B** (diagnostic reference 39,000,000) and stripped
+  **4,509,000/4,610,000 B**; Lua adapter unstripped **6,533,960 B**
+  (reference 6,680,000) and stripped **1,162,120/1,185,000 B**; Hyprland
+  adapter unstripped 3,883,224 B (reference 3,960,000) and stripped
+  682,168/695,800 B; deployment stripped **6,353,288/6,388,800 B**; ready RSS
+  4,904/6,144 KiB; idle 0 ns/0 ctx.
+- **Deliberate measured ceiling revision (~2.2% headroom; unstripped reference
+  diagnostic only).** `BINARY_STRIPPED_BYTES_BUDGET` 4,470,000 -> **4,610,000**
+  (4,509,000 measured, 101,000 B headroom) and
+  `BINARY_UNSTRIPPED_BYTES_BUDGET` 38,100,000 -> **39,000,000** (38,211,704
+  measured, non-gating diagnostic reference). Rationale: the new authority
+  session-exec module and bounded env/control/adapter-IPC code add ~492
+  authority SLOC (+73 adapter Rust SLOC); measured stripped authority grew
+  4,446,904 -> 4,509,000 B (+62,096 B). No code was moved/excluded/minified/
+  compressed/obfuscated, no Lua file was split, no new crate/dependency/package
+  and no diagnose schema field was added. Every other ceiling (authority SLOC,
+  `session/mod.rs` raw lines, adapter Rust SLOC, Lua shim lines, renderer,
+  nested presenter, client presentation, deployment SLOC, Hyprland/adapter/
+  deployment stripped bytes, RSS, idle CPU, dependencies, lock packages) is
+  unchanged and passing.
+- **Validation summary.** `doctor-1798664347` PASS; `fmt-fix-1798664350`/
+  `fmt-1798664354`/`clippy-1798664358` PASS (final `fmt-fix-1798664398` after
+  test-only `mut` fix; final tree `fmt-1798665192` / `clippy-1798665197` PASS);
+  focused `shell-1798664402` 76/0; `test-1798664417`
+  **897 passed / 0 failed / 57 ignored** across 67 blocks;
+  `working-day-court-1798664534`/`-1798664571` 34/12/6/0 across 52;
+  `omarchy-court-1798664599` failed 8/1 on the pre-existing shell-owned
+  notifications-layer remap race, then three consecutive passes
+  `-1798664691`/`-1798664780`/`-1798664868` 9/0; `usability-court-1798664960`
+  PASS; `lock-court-1798664972` 4/0; `lua-adapter-court-1798664975` 7/0;
+  `budget-1798664994` PASS; `footprint-1798665066` `budget_verdict=yes`; all
+  oom_kill=0. Details in `docs/decisions.md` D225, `docs/evidence.md` D225 and
+  `docs/contracts.md` §121.

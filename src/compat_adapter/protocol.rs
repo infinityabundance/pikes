@@ -2872,6 +2872,18 @@ pub fn encode_install_with_rules_reload(
     rules: usize,
     reload: Option<u64>,
 ) -> String {
+    encode_install_with_env_reload(token, translation, rules, reload, &BTreeMap::new())
+}
+
+/// Encode a candidate install including the bounded applied `hl.env` map;
+/// the authority commits it only with accepted activation (never stage).
+pub fn encode_install_with_env_reload(
+    token: u64,
+    translation: &Translation,
+    rules: usize,
+    reload: Option<u64>,
+    env: &BTreeMap<String, String>,
+) -> String {
     let mut out = String::new();
     match reload {
         Some(reload_token) => {
@@ -2908,6 +2920,11 @@ pub fn encode_install_with_rules_reload(
     }
     if let Some(action) = &translation.action {
         let _ = writeln!(out, "action universal_paste {}", action.alias);
+    }
+    for (name, value) in env {
+        let encoded =
+            encode_hex_field(value, MAX_ENV_VALUE_BYTES).unwrap_or_else(|_| "-".to_string());
+        let _ = writeln!(out, "env {name} {encoded}");
     }
     let _ = writeln!(out, "end {token}");
     out

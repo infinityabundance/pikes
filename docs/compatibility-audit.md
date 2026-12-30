@@ -2124,3 +2124,38 @@ in `docs/decisions.md` D224, `docs/evidence.md` D224 and `docs/contracts.md`
 `usability-court-1798662023` PASS, `lock-court-1798662036` 4/0,
 `lua-adapter-court-1798662041` 7/0, `budget-1798662060` PASS,
 `footprint-1798662078` `budget_verdict=yes`, all `oom_kill=0`).
+
+**D225 session-owned application launch/startup lifecycle update:** this
+corrects the D215 audit description of adapter-owned children. The session
+authority now owns bounded launch/process lifetime through generic
+`session-exec`/`session-env` control primitives (`src/session/exec.rs`,
+`control.rs`, `adapter_ipc.rs`, `status.rs`): up to 128 live `sh -c` children
+with null stdio, process group 0, nonblocking reap, explicit
+`err exec full|spawn_failed|invalid|usage|locked`, a bounded session env store
+(64 entries/4,096 bytes combined, names <=64, values <=512 printable
+non-control, values never logged) committed only on accepted install/reload
+activation plus runtime `hl.env` updates, per-session startup-index
+deduplication (1..=4096) so reconnecting/restarted adapters skip completed
+startup launches while runtime `exec_cmd`/aliases remain repeatable and a new
+authority session runs startup again, and clean authority-shutdown TERM/KILL
+of tracked process groups. The external Lua adapter removes `MAX_CHILDREN=16`,
+child tracking and kill-on-exit/`Drop`; adapter SIGKILL/graceful termination/
+replacement leaves applications alive and does not replay startup. Direct
+locked `session-exec` is `err exec locked`; only authority-dispatched locked
+allows grant one one-shot token. Install wire adds bounded `env <name>
+<hex-value>` records (`invalid_env`/`no_install` on violation, staged/rejected
+candidates never apply; `MAX_ADAPTER_LINE_BYTES` 1,024 -> 1,200 to fit).
+Regression proofs: >16 launches (24 startup plus 128 live direct children with
+explicit full rejection), adapter kill/replacement survival, startup once per
+authority session, repeatable runtime exec with env, env wire validation,
+locked refusal, no raw command/env leakage. Bounded lab:
+`doctor-1798664347` PASS; `fmt-fix-1798664350`/`fmt-1798664354`/
+`clippy-1798664358` PASS; focused `shell-1798664402` 76/0;
+`test-1798664417` 897/0/57; `working-day-court-1798664534`/`-1798664571`
+34/12/6/0 across 52; `omarchy-court-1798664599` 8/1 on the pre-existing
+shell-owned notifications-layer remap race then `-1798664691`/`-1798664780`/
+`-1798664868` three consecutive 9/0; `usability-court-1798664960` PASS;
+`lock-court-1798664972` 4/0; `lua-adapter-court-1798664975` 7/0;
+`budget-1798664994` PASS; `footprint-1798665066` `budget_verdict=yes`; all
+oom_kill=0, `field_count=76`, deps 64/70/125. See `docs/contracts.md` §121,
+`docs/decisions.md` D225 and `docs/evidence.md` D225.

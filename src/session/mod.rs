@@ -7,6 +7,7 @@ mod agent_input;
 mod capture;
 mod control;
 mod control_plane;
+mod exec;
 mod focus_grab;
 mod foreign_toplevel;
 mod global_shortcuts;
@@ -1229,6 +1230,7 @@ pub struct SessionState {
     /// Authority-owned pure minimal WM state (M1.2, enabled by `--wm`).
     pub(crate) wm: Wm,
     adapter: adapter_ipc::AdapterBridge,
+    session_exec: exec::SessionExec,
     /// Single coalesced desired scene/WM target deferred by scene admission
     /// backpressure. Bounded: at most one candidate exists; newer commands,
     /// removals, layer state changes and same-surface layer commits coalesce
@@ -5347,6 +5349,9 @@ impl SessionState {
         if let Some(deadline) = self.adapter.reload_next_deadline() {
             consider(deadline);
         }
+        if self.session_exec.has_live_children() {
+            consider(now + exec::REAP_POLL_INTERVAL);
+        }
         for pending in &self.pending_maps {
             consider(pending.deadline);
         }
@@ -5385,6 +5390,7 @@ impl SessionState {
     }
 
     fn process_timers(&mut self, now: Instant) {
+        self.session_exec.reap();
         self.reap_expired_control(now);
         self.capture_expire(now);
         self.expire_input_source_handshake(now);
@@ -5647,6 +5653,7 @@ impl SessionState {
     }
 
     fn cleanup(&mut self) {
+        self.session_exec.shutdown();
         self.clear_worker_outbound();
         // Non-blocking shutdown: signal SIGKILL and drop handles without
         // waiting. The authority process is exiting; orphans are reaped by
@@ -5976,6 +5983,7 @@ pub fn run_session(mut config: SessionConfig) -> Result<(), String> {
         layer_stack: LayerRegistry::new(),
         wm: Wm::new(),
         adapter: adapter_ipc::AdapterBridge::new(&config.runtime_dir),
+        session_exec: exec::SessionExec::new(),
         adapter_key_held: Vec::new(),
         pending_target: None,
         pending_maps: Vec::new(),
@@ -6528,6 +6536,7 @@ mod tests {
             layer_stack: LayerRegistry::new(),
             wm: Wm::new(),
             adapter: adapter_ipc::AdapterBridge::new(&runtime_dir),
+            session_exec: exec::SessionExec::new(),
             adapter_key_held: Vec::new(),
             pending_target: None,
             pending_maps: Vec::new(),

@@ -13691,10 +13691,13 @@ accelerated paths.
   registration order and the bounded queue semantics. `hyprland.start` fires
   exactly once per initial successful install; accepted/rejected reloads fire
   only `config.reloaded` and never replay startup hooks. A reconnecting
-  adapter process is a fresh config load and therefore fires its own initial
-  `monitor.added`/`hyprland.start` once, documented semantics; existing
-  authority session state is read from the snapshot, and adapter-only env
-  state/bindings exist only while that adapter process is connected.
+  adapter process is a fresh config load and therefore emits its own initial
+  `monitor.added`/`hyprland.start` once, but since D225 (§121) the authority
+  deduplicates startup-tagged launches per authority session so desktop
+  applications are not replayed; existing authority session state is read from
+  the snapshot, and bindings exist only while that adapter process is
+  connected. Applied env is synchronized to the authority session at accepted
+  activation (§121).
 - **Bounded `hl.env` reporting and application.** `hl.env(name, value)` is
   reported at load and from runtime callbacks through bounded `env` records
   (`env\t<name>\t<hex-value>`; protocol also accepts runtime lines). Names
@@ -13706,10 +13709,15 @@ accelerated paths.
   map with the installed runtime/config: initial and reload commits swap it
   atomically; rejected/failed installs or reloads keep the last-known-good
   map; runtime `env` lines update it for subsequent children; process exit
-  clears it. Every adapter-spawned process (dispatch alias shell children and
-  runtime `exec_cmd` children) receives the map through explicit
-  `Command::envs(...)`; the adapter's own environment, authority and worker
-  environment are never mutated. Only env names (never values) are logged.
+  clears it. Since D225 (§121), accepted env is forwarded with the install
+  transaction (`env <name> <hex-value>` records) and committed atomically to
+  the authority session env store only on accepted activation (staged/rejected
+  candidates never apply); runtime `hl.env` updates send `session-env ...
+  runtime`. Authority-spawned session children (dispatch alias and runtime
+  `exec_cmd`) receive the combined session env through explicit
+  `Command::envs(...)`; the authority's own process environment, adapter and
+  worker environment are never mutated. Only env names (never values) are
+  logged.
 - **Runtime `hl.exec_cmd` and `hl.dispatch(hl.dsp.exec_cmd(...))`.** At config
   load `hl.exec_cmd` retains its recorded-only behaviour and never spawns. In
   `serve_mode` callbacks/invokes it accepts a closed printable non-control
@@ -13721,16 +13729,24 @@ accelerated paths.
   rejected and counted (`action_rejected reason=exec_cmd_options|exec_cmd_invalid`),
   never approximated. The adapter validates the decoded command behind the
   existing closed protocol bound, refuses/counts while authority state is
-  unavailable or locked, enforces `MAX_CHILDREN=16` (17th logs
-  `event exec_cmd result=full`), spawns via `/bin/sh -c` with stdin/stdout/stderr
-  null, process group 0 and the installed env map, logs bounded outcomes
-  (`event exec_cmd result=spawned pid=... bytes=... source=runtime`, or
-  `rejected`/`full`/`spawn_failed`) without logging command contents, and
-  records accepted/rejected action classes for D213 truthful invoke results.
-  Failed/rejected actions are rejected; spawn failures are rejected. All
-  adapter children (alias and runtime exec) are reaped in the loop and their
-  process groups are killed on graceful adapter exit and `Drop`, preventing
-  background/sleep commands from accumulating or lingering.
+  unavailable or locked, and since D225 (§121) forwards a generic
+  `session-exec <hex-command>` request to the session authority; the authority
+  revalidates the printable non-control 1..=1,024-byte envelope, requires
+  WM/unlocked or a one-shot locked alias-dispatch grant, enforces bounded
+  session admission (128 live, explicit `err exec full`; spawn failure is
+  `err exec spawn_failed`) and spawns `/bin/sh -c` with null stdio, process
+  group 0 and the applied session env. `exec_cmd` actions produced by the
+  `hyprland.start` callback carry a startup index; the authority deduplicates
+  startup indexes per authority session (`ok exec skipped startup=N`) while
+  runtime launches remain repeatable. Adapter logs bounded outcomes without
+  command contents (`event exec_cmd result=spawned pid=... bytes=... source=<runtime|startup>`,
+  `result=skipped reason=startup`, `rejected`, `full`, `spawn_failed`, or
+  `error reason=...` for ctl uncertainty) and records accepted/rejected action
+  classes for D213 truthful invoke results. `MAX_CHILDREN=16` and adapter
+  child ownership are removed: the authority owns child lifetime, reaps
+  exited children nonblockingly, and terminates its tracked process groups on
+  clean authority/session shutdown (TERM then KILL); adapter exit,
+  replacement or reload never kills desktop applications.
 - **Lab isolation and proof.** Real pinned-config court fixtures use a private
   Omarchy root mirror with symlinks for all stock entries and recording stubs
   (exit 0) only for the pinned autostart command names (`dbus-update-activation-environment`,
@@ -13747,13 +13763,20 @@ accelerated paths.
   no values logged, and no startup replay after an accepted reload. Separate
   custom-config tests prove real command execution and env propagation to
   alias and startup-hook commands, dispatch `exec_cmd`, invalid/control/
-  options/lock/child-limit refusals, reload env swap and last-known-good
+  options/lock/full/spawn-failure refusals, reload env swap and last-known-good
   retention after a rejected reload, real initial `monitor.added` and
   `layer.opened`/`layer.closed`/`monitor.layout_changed` through a real
-  layer-shell client, and process-group cleanup of 16 live children on
-  graceful quit. Remaining: multi-output monitor focus/removed transitions,
+  layer-shell client, more than 16 legitimate launches (24 startup plus 128
+  live direct children with explicit full rejection), adapter
+  kill/replacement survival, startup once per authority session, applied env
+  reaching children, and clean authority-shutdown process-group cleanup
+  (D225, §121). Remaining: multi-output monitor focus/removed transitions,
   runtime workspace-rule/config/animation effects, placements for
   `exec_cmd` options, and physical/drop-in scope stay open/not claimed.
+- **Superseded/corrected by §121 (D225).** Adapter-owned children,
+  `MAX_CHILDREN=16`, kill-on-exit/`Drop` and startup replay on adapter
+  replacement are historical D215 wording; D225 moves launch, env and startup
+  lifetime into the session as specified in §121.
 
 ## 116. Executable Performance Atlas baseline: whole-deployment measurement court (D217)
 
@@ -14222,3 +14245,150 @@ IPC request coverage baseline (D224)
   `lua-adapter-court-1798662041` 7/0; `budget-1798662060` PASS;
   `footprint-1798662078` `budget_verdict=yes`; all oom_kill=0, no authority/
   dependency/wire/diagnose-schema (`field_count=76`) change.
+
+## 121. Session-owned application launch, environment overlay and startup lifecycle (D225)
+
+- **Ownership boundary.** The session authority owns application children for
+  the authority session lifetime. The external compatibility adapter translates
+  Hyprland/Lua semantics into generic typed control requests and never holds,
+  reaps or kills application processes. Authority termination cleanly
+  terminates its tracked process groups; adapter exit, replacement or reload
+  leaves desktop applications running and does not repeat startup programs.
+  No new daemon, crate or dependency is introduced; authority code does not
+  interpret Hyprland/Lua command syntax.
+- **Generic control primitives (`src/session/exec.rs`, `src/session/control.rs`).**
+  Private control commands:
+  `session-exec <hex-command> [startup <index>]` and
+  `session-env <name> <hex-value|-> [runtime]`.
+  The authority independently revalidates commands as 1..=1,024 printable
+  non-control UTF-8 bytes (the D215 envelope), never matching shells or quoting
+  itself. `session-exec` requires `wm_enabled` and either an unlocked session
+  or one consumed locked-dispatch grant; otherwise it replies
+  `err exec locked` and spawns nothing. Successful replies are
+  `ok exec pid=N` or `ok exec skipped startup=N`; explicit failures are
+  `err exec full`, `err exec spawn_failed`, `err exec invalid` or
+  `err exec usage`. `session-env` validates names
+  (`[A-Za-z_][A-Za-z0-9_]*`, <=64 bytes) and values (<=512 printable non-control
+  bytes; `-` is empty), replies `ok env`, `err env invalid` or
+  `err env limit`. Control-socket access remains same-UID/private-runtime-dir
+  trusted; env updates mutate only the session launch overlay, never the
+  authority process environment.
+- **Bounded child supervision and process groups.** At most 128 live session
+  children are admitted; the next launch is explicitly rejected with
+  `err exec full` (never an arbitrary 16-application ceiling). Each child is
+  `Command::new("sh").arg("-c").arg(command)` with null stdin/stdout/stderr,
+  process group 0 (`process_group(0)`) and explicit `.envs(base + config
+  overlay)`; `sh` resolves through `PATH`. Exited children are reaped
+  nonblockingly (`try_wait`) from the authority timer path, which requests a
+  50 ms reaper wake only while children are live; input and presentation are
+  never blocked. Status exposes `session_exec_live/spawned/rejected/failed/
+  reaped/startup/startup_skipped` and `session_env_entries`. Clean
+  authority/session shutdown sends `kill_process_group` TERM, performs a
+  nonblocking reap, then sends KILL to all tracked groups (including a bounded
+  128-entry recent-group ring of exited direct children so detached descendants
+  in those groups are cleaned) and drops handles without a blocking wait or
+  sleep; the authority's own exit/init reaps remaining direct children.
+- **Session env store and install transaction.** The authority holds a
+  bounded session env store: base entries (authority/control seeding, including
+  lab fixture seeding) plus an adapter config overlay. Names must match
+  `[A-Za-z_][A-Za-z0-9_]*` <=64 bytes, values are <=512 printable non-control
+  bytes, and the combined effective map is bounded to 64 entries / 4,096 total
+  name+value bytes (matching the D215 protocol envelope). The adapter install
+  wire adds `env <name> <hex-value>` records inside an install transaction
+  before `end`; `MAX_ADAPTER_LINE_BYTES` is raised 1024 -> 1200 so a maximum
+  `env` record fits (worst case `env` + 64-byte name + 1,024 hex digits = 1,093
+  bytes). Invalid name/value/count/total yields `err install token=N
+  reason=invalid_env`; `env` outside a transaction yields
+  `reason=no_install`. The overlay is copied into the authority only when the
+  install/reload is accepted and committed (`admit_adapter_install` /
+  `activate_adapter_reload`); staged, rejected or cancelled candidates never
+  apply. Runtime `hl.env` updates send `session-env <name> <hex> runtime`.
+  `adapter_env_entries` is reported in adapter status. Values are never logged.
+- **Startup once per authority session.** The adapter tags each `exec_cmd`
+  action emitted during the `hyprland.start` callback with a 1-based startup
+  index (counter reset when `hyprland.start` is enqueued) and forwards
+  `session-exec <hex> startup <index>`. The authority records completed
+  startup indexes per authority session (1..=4096) and returns
+  `ok exec skipped startup=N` for duplicates without spawning; index `0` or
+  `>4096` is invalid. Runtime `hl.exec_cmd`, alias dispatch and other callbacks
+  have no startup index and remain repeatable. A reconnecting/replacement
+  adapter emits its own initial `hyprland.start` callback (event semantics
+  unchanged) but already-launched startup indexes are skipped by the
+  authority; a new authority session has fresh startup state and runs startup
+  again. If an adapter crashes mid-startup, completed indexes stay skipped;
+  not-yet-launched indexes can run on reconnect when hook ordering is
+  unchanged (index-based resume; order/config change between adapters is not
+  claimed).
+- **Locked dispatch and no-state refusal.** Direct `session-exec` while locked
+  is refused (`err exec locked`). When the authority itself dispatches a bound
+  alias with locked allowance, it grants exactly one locked-dispatch token to
+  the authority session; the corresponding adapter `session-exec` consumes it
+  once. Grants are cleared on unlock and adapter disconnect, and unlocked
+  launches clear pending grants. The adapter still refuses runtime `exec_cmd`
+  when its state snapshot is absent (`event exec_cmd result=rejected
+  reason=no_state`) or authority is locked (`reason=locked`) without
+  forwarding a launch.
+- **Adapter behavior and observable failures.** `src/bin/pikes-compat-lua.rs`
+  removes `MAX_CHILDREN`, child tracking, `spawn_child_command`, `reap_children`,
+  `kill_children` and kill-on-exit/`Drop`; adapter children are no longer
+  owned or killed. Runtime and startup launches forward via
+  `ctl_request_bounded(..., "session-exec ...")`; runtime env updates forward
+  via `session-env ... runtime`. Bounded logs without raw commands or env
+  values: `event exec_cmd result=spawned pid=N bytes=B source=<runtime|startup>`,
+  `event exec_cmd result=skipped reason=startup bytes=B source=startup`,
+  `result=full bytes=B source=...`, `result=spawn_failed bytes=B
+  error=spawn_failed source=...`, `result=rejected reason=... bytes=B
+  source=...`, `result=error reason=... bytes=B source=...` (ctl uncertainty,
+  counted Uncertain), and
+  `event dispatch alias=<alias> result=spawned pid=N bytes=B source=alias`
+  (`full`/`spawn_failed`/`rejected`/`error` variants). Rejected/full/
+  spawn-failed launches are explicit rejected ActionClass outcomes, never
+  silent acceptance. Adapter status no longer reports `children=`.
+- **Tests and measured validation (bounded lab, sequential, all oom_kill=0).**
+  `tests/compat_lua_adapter.rs` covers 24 startup launches (>16) with zero
+  full rejections, 128 live direct session-exec sleep children plus explicit
+  `err exec full` and adapter observation of full rejection, 128-child cleanup
+  on authority quit, startup env reaching a launched child, adapter SIGKILL/
+  graceful quit/replacement leaving the child alive, startup skipped after
+  adapter restart while runtime exec repeats, new authority session running
+  startup again, locked direct `session-exec` refusal, install env wire
+  validation (valid accepted and reaching a child, invalid name/value/
+  65-entry limit, env outside install, rejected-update retention), plus
+  runtime env/reload swap/last-known-good/staged rejection in the D215 prompt.
+  `tests/lua_adapter_court.rs` proves pinned autostart stubs do not replay
+  after adapter kill/restart. Test fixtures seed per-session base env via
+  `tests/common/mod.rs::configure_session_env`; all test `sleep` children are
+  reaped and verified gone. Final bounded-lab evidence: `doctor-1798664347`
+  PASS; `fmt-fix-1798664350` / `fmt-1798664354` / `clippy-1798664358` PASS
+  (final tree `fmt-1798665192` / `clippy-1798665197` PASS);
+  focused `compat_lua_adapter` `shell-1798664402` **76/0**; `test-1798664417`
+  **897 passed / 0 failed / 57 ignored** across 67 result blocks;
+  `working-day-court-1798664534` / `-1798664571` **34/12/6/0 across 52**;
+  `omarchy-court-1798664599` failed 8/1 on the pre-existing shell-owned
+  notifications-layer remap race at `tests/omarchy_court.rs:5658`, then three
+  consecutive passes `-1798664691` / `-1798664780` / `-1798664868` **9/0**;
+  `usability-court-1798664960` PASS; `lock-court-1798664972` 4/0;
+  `lua-adapter-court-1798664975` 7/0; `budget-1798664994` PASS (authority
+  48,113/48,500 SLOC in 50 files, `session/mod.rs` raw 6,920/6,920, adapter
+  Rust 12,474/12,650, deployment 67,053/67,800, authority stripped
+  4,509,000/4,610,000 B, ready RSS 4,904/6,144 KiB, idle 0 ns/0 ctx);
+  `footprint-1798665066` `budget_verdict=yes` (deps 64/70/125,
+  `prod_diagnose_bytes=1815`, `field_count=76`).
+- **Scope, limits and reverse-if.** D225 changes authority session/control/
+  adapter-IPC/status, the external adapter and test fixtures/courts; it does
+  not change the renderer, worker, wire protocol beyond the additive install
+  `env` record, diagnose schema (`field_count=76`), dependencies or image.
+  Deliberate measured binary ceiling revision: authority stripped 4,470,000 ->
+  4,610,000 B (4,509,000 measured, 101,000 B ~2.2% headroom) and diagnostic
+  unstripped 38,100,000 -> 39,000,000 B (38,211,704 measured); no code moved,
+  minified or obfuscated and all other ceilings unchanged. Known limits:
+  authority shutdown sends TERM then KILL without a blocking grace period;
+  startup dedup is per-session index (changed hook ordering across adapter
+  replacement not claimed); `session-env` is trusted control-plane and not
+  lock-gated (launch is); recent process-group retention is bounded to 128;
+  adapter ctl calls remain bounded-synchronous (D223 limitation). Reverse if:
+  an adapter exit/replacement kills a session child or replays a completed
+  startup launch; a rejected/staged config changes the session env; locked
+  direct launch succeeds; >16 legitimate launches hit a fixed low ceiling or
+  failures are silent; raw command/env values appear in logs; or clean
+  authority shutdown leaks a tracked session child.

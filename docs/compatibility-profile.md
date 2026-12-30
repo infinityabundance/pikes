@@ -1269,9 +1269,12 @@ fresh load); bounded `hl.env` entries are applied at load/runtime via
 `Command::envs` to dispatch-alias and runtime `exec_cmd` children with atomic
 reload swap/last-known-good retention and no value logging; and bounded
 runtime `hl.exec_cmd`/`hl.dispatch(hl.dsp.exec_cmd(...))` commands spawn
-through one `/bin/sh -c` path with lock refusal, `MAX_CHILDREN=16`, process
-groups, null stdio and kill-on-exit/`Drop`, while load-time `hl.exec_cmd`
-remains recorded-only and non-empty placement options are rejected/counted.
+through the session authority's `session-exec` path since D225 (correcting
+this D215 adapter-owned statement) with lock refusal, bounded session
+admission (128 live; no arbitrary 16 ceiling), process groups, null stdio,
+applied session env, per-session startup dedup and clean authority-shutdown
+cleanup; load-time `hl.exec_cmd` remains recorded-only and non-empty
+placement options are rejected/counted.
 Real pinned autostart is isolated in court fixtures by a private Omarchy
 mirror with recording stubs for the pinned command names (stock files
 untouched); pinned proof verifies 9 commands in order, 14 stub invocations,
@@ -1429,3 +1432,24 @@ bounded lab: `test-1798660649` 892/0/57, focused `shell-1798660635` 32/0,
 authority/renderer/worker/Lua-adapter/dependency/image/wire/schema change; D222
 §B remains open; paired Hyprland comparison remains BLOCKED. See
 `docs/contracts.md` §119 and `docs/decisions.md` D223.
+
+**D225 application lifecycle ownership update:** applications are now owned by
+the session authority, not the external Lua adapter. The authority provides
+generic `session-exec`/`session-env` primitives with bounded 128-live `sh -c`
+children, process groups, nonblocking reap, explicit launch failures
+(`full`/`spawn_failed`/`locked`/invalid), bounded session env overlay applied
+only at accepted activation (values never logged), per-session startup-index
+deduplication and clean authority-shutdown TERM/KILL cleanup. Adapter removal
+of `MAX_CHILDREN=16`/child ownership/kill-on-exit means adapter exit,
+replacement or reload never kills desktop applications or replays startup;
+runtime `exec_cmd` and alias dispatch remain repeatable and a new authority
+session runs startup again. Validation: `doctor-1798664347` PASS; focused
+`compat_lua_adapter` `shell-1798664402` 76/0; `test-1798664417` 897/0/57;
+`working-day-court-1798664534`/`-1798664571` 34/12/6/0 across 52;
+`omarchy-court-1798664599` 8/1 pre-existing shell-layer remap flake then
+`-1798664691`/`-1798664780`/`-1798664868` three consecutive 9/0;
+`usability-court-1798664960` PASS; `lock-court-1798664972` 4/0;
+`lua-adapter-court-1798664975` 7/0; `budget-1798664994` PASS;
+`footprint-1798665066` `budget_verdict=yes`; all oom_kill=0, `field_count=76`,
+deps 64/70/125. See `docs/contracts.md` §121, `docs/decisions.md` D225 and
+`docs/evidence.md` D225.

@@ -206,6 +206,7 @@ fn setup_fixture(sess: &SessionProc) -> Fixture {
         ),
     );
     let stubs = common::setup_omarchy_stubs(&base);
+    common::configure_session_env(sess, &home, &bin_dir, &stubs.root, &shell);
     Fixture {
         home,
         config: config_dir.join("hyprland.lua"),
@@ -1112,7 +1113,7 @@ fn external_real_lua_adapter_and_native_bindings_vertical_slice() {
     shortcut(&sess, MOD_SUPER, KEY_RETURN);
     wait_log_contains(
         &adapter_log,
-        "command=omarchy-launch-terminal",
+        "event dispatch alias=",
         "Omarchy terminal dispatch",
     );
     let (term1_status, term1_layout) = wait_wm(
@@ -3426,6 +3427,28 @@ fn external_real_lua_startup_hooks_env_and_autostart_contract() {
         stub_before,
         "reload must not invoke autostart stubs"
     );
+    // Adapter replacement/reconnect must not replay startup programs: the
+    // authority deduplicates startup launches for the authority session.
+    adapter.kill();
+    let adapter2_log = base.join("adapter2.log");
+    let mut adapter2 = AdapterProc::spawn(&sess, &fx, &adapter2_log, 3000, "trusted");
+    wait_adapter_ready(
+        &sess,
+        &mut adapter2,
+        (2, 230, 84, 95, 51),
+        "restarted D215 adapter",
+    );
+    wait_log_contains(
+        &adapter2_log,
+        "event exec_cmd result=skipped reason=startup",
+        "startup skipped after adapter restart",
+    );
+    thread::sleep(Duration::from_millis(200));
+    assert_eq!(
+        fs::read_to_string(&fx.stub_log).expect("read stub log after adapter restart"),
+        stub_before,
+        "adapter restart must not replay autostart stubs"
+    );
     let log_text = fs::read_to_string(&adapter_log).expect("read final adapter log");
     assert!(!log_text.contains("wayland,x11,*"));
     assert!(!log_text.contains("XCOMPOSEFILE"));
@@ -3435,7 +3458,7 @@ fn external_real_lua_startup_hooks_env_and_autostart_contract() {
     );
     write_artifact("d215-startup-summary", &summary);
     copy_artifact("d215-startup-adapter.log", &adapter_log);
-    adapter.kill();
+    adapter2.kill();
     kill_fixture_leftovers(&base);
 }
 

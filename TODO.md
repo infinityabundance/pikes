@@ -620,7 +620,7 @@ programme documents are needed; this TODO and the Atlases govern execution.
   surface snapshots, output buffers, capture buffers, rendering resources and
   aggregate deployment memory, with explicit aggregate limits. Support larger
   displays without spending more than necessary.
-- [ ] **Application lifecycle ownership.** The Lua adapter currently owns
+- [x] **Application lifecycle ownership.** The Lua adapter currently owns
   launched children (`MAX_CHILDREN = 16`), rejects launches past the cap, and
   kills tracked children on graceful termination. The compatibility adapter
   must not own desktop application lifetimes: session/OS supervision owns them;
@@ -629,7 +629,14 @@ programme documents are needed; this TODO and the Atlases govern execution.
   (startup follows session lifecycle; `hyprland.start` once per session, not
   per adapter instance); launch rejection is an explicit observable failure;
   reuse existing session supervision/OS process management rather than adding a
-  permanent daemon.
+  permanent daemon. **(D225)** Authority owns a generic bounded
+  `session-exec`/`session-env` control path (`src/session/exec.rs`): up to 128
+  live session children reaped nonblockingly, process-group isolation, explicit
+  `err exec full|spawn_failed|locked`, applied env overlay at accepted
+  activation only, per-session startup-index deduplication and clean
+  authority-shutdown TERM/KILL of tracked groups. Adapter exit/replacement no
+  longer kills applications or repeats startup; runtime `exec_cmd` remains
+  repeatable; no raw command or env value is logged. See D225 below.
 - [ ] **Unmodified Omarchy lock-screen compatibility without weakening
   security.** Support the stock lock screen without allowing arbitrary Wayland
   clients to lock/unlock/impersonate. Establish evidence for actual Omarchy
@@ -723,7 +730,10 @@ programme documents are needed; this TODO and the Atlases govern execution.
 
 ### B. Mandatory execution order (from the review)
 - [x] 1. Correct acceptance tests and investigate intermittent failures (D219: manifest + adapter ordering fix).
-- [ ] 2. Fix application launch, lifecycle and startup semantics.
+- [x] 2. Fix application launch, lifecycle and startup semantics. **(D225:**
+  session-owned child lifetime, env overlay, startup deduplication and
+  observable launch failure; adapter no longer owns `MAX_CHILDREN=16` children
+  or kills them on exit/replacement.)
 - [ ] 3. Resolve unmodified Omarchy lock-screen compatibility without weakening
   security.
 - [ ] 4. Establish the pinned Hyprland differential oracle (authorization
@@ -1006,6 +1016,8 @@ rather than adding more.
   accelerated composition; (10) complete visual, protocol and ecosystem parity;
   (11) performance certification and the Omarchy powered by Pikes Docker
   Compose distribution.
+- [x] D222 §D item 4 — session-owned application launching and startup
+  lifecycle complete (D225); steps (3) and (5)–(11) remain open.
 - [ ] Finish the targeted corrections, then tighten the measured budgets to
   reflect deleted code (never keep stale headroom silently, never minify or
   obscure code to fit a line count). The existing TODO and Atlases govern the
@@ -1150,6 +1162,95 @@ Lua adapter, dependency, image, protocol wire or diagnose-schema
   deps 64/70/125, `prod_diagnose_bytes=1815`, schema yes). See
   `docs/decisions.md` D224, `docs/evidence.md` D224 and `docs/contracts.md`
   §120.
+
+## D225 — Session-owned application launch, environment and startup lifecycle (D222 §D item 4)
+
+D225 moves application launch, environment application, startup deduplication
+and child lifetime from the external Lua adapter into the session authority.
+No renderer, worker, dependency, Docker image or diagnose-schema
+(`field_count=76`) change; no new daemon or crate.
+
+- [x] **Authority-owned session processes.** New `src/session/exec.rs`
+  (`SessionExec`) owns a bounded list (up to 128 live) of `sh -c` children with
+  null stdio, process group 0 and explicit bounded env overlay, reaped
+  nonblockingly from the authority timer loop (50 ms poll only while live
+  children exist; never blocks input/presentation). Admission beyond 128 is
+  explicit `err exec full`; spawn failure is `err exec spawn_failed`; invalid
+  command/usage and lock/no-WM refusal are explicit `err exec invalid|usage|locked`.
+  Clean authority/session shutdown sends TERM then KILL to tracked process
+  groups (including bounded recent groups of exited direct children) and drops
+  handles without blocking. Adapter exit, replacement or reload never kills
+  session children.
+- [x] **Generic control primitive and bounded env overlay.**
+  `session-exec <hex-command> [startup <index>]` and
+  `session-env <name> <hex-value> [runtime]` keep Hyprland/Lua translation in
+  the external adapter. Commands independently revalidate the D215 bound
+  (1..=1024 printable non-control bytes). Env names/values are bounded
+  (`[A-Za-z_][A-Za-z0-9_]*` <=64, printable <=512, 64 entries / 4,096 total
+  combined, matching protocol bounds); authority process env is never mutated.
+  The adapter install wire adds bounded `env <name> <hex-value>` records
+  (`invalid_env` on violation, `no_install` outside a transaction); the config
+  overlay is applied atomically only on accepted install/reload commit, never
+  for rejected/staged candidates; runtime `hl.env` updates the overlay.
+  `MAX_ADAPTER_LINE_BYTES` is 1200 so the worst-case env record fits.
+- [x] **Startup once per authority session.** The adapter tags
+  `exec_cmd` actions produced by the `hyprland.start` callback with a 1-based
+  startup index (reset when that event is enqueued); authority deduplicates
+  per session index (1..=4096) and returns `ok exec skipped startup=N`.
+  Reconnecting/restarted adapters therefore skip already-launched startup
+  programs while runtime `hl.exec_cmd` and configured aliases remain
+  repeatable and a new authority session runs startup again. Already-completed
+  indexes stay skipped if an adapter crashes mid-startup; not-yet-launched
+  indexes may run on reconnect with the same hook ordering (documented
+  index-based resume; changed config ordering is not claimed).
+- [x] **Observable failures and no raw command leakage.** Adapter logs
+  `event exec_cmd result=spawned pid=… bytes=… source=<runtime|startup>`,
+  `result=skipped reason=startup`, `result=full`, `result=spawn_failed`,
+  `result=rejected reason=…` or `result=error reason=…`; alias dispatch logs
+  `event dispatch alias=… result=… bytes=… source=alias` without command text
+  or env values. Rejections count as rejected ActionClass; ctl failure is
+  uncertain. Status gains `adapter_env_entries`, `session_exec_live/spawned/
+  rejected/failed/reaped/startup/startup_skipped`, `session_env_entries`.
+- [x] **Lock and state refusal preserved.** Direct/requested `session-exec`
+  while locked returns `err exec locked` and spawns nothing. Authority grants
+  exactly one locked dispatch token only when it itself dispatches a bound
+  alias with locked allowance; the adapter runtime `exec_cmd` state/lock
+  refusal is unchanged. No-state refusal in the adapter is preserved.
+- [x] **Regression coverage.** `tests/compat_lua_adapter.rs` proves 24 startup
+  launches (>16) accepted and 128 live direct session children with explicit
+  full rejection, child survival across adapter SIGKILL/graceful quit/
+  replacement, startup exactly once across adapter restart and a new session
+  running startup again, repeatable runtime exec with applied env, locked
+  direct refusal, and install env wire validation (accepted, invalid name/
+  value/limit, outside-install, rejected env retention); `tests/lua_adapter_court.rs`
+  proves pinned startup skip after adapter restart. Tests configure per-session
+  base env via `tests/common/mod.rs::configure_session_env`; test `sleep`
+  children are reaped/waited on clean authority shutdown.
+- [x] **Validation (bounded lab, sequential, all oom_kill=0).**
+  `doctor-1798664347` PASS (`memory.max=17179869184`, swap 0, 2 CPUs, 256
+  PIDs); `fmt-fix-1798664350` / `fmt-1798664354` / `clippy-1798664358` PASS
+  (final tree `fmt-1798665192` / `clippy-1798665197` PASS);
+  focused `compat_lua_adapter` `shell-1798664402` **76/0** (10.66 s);
+  `test-1798664417` **897 passed / 0 failed / 57 ignored** across 67 result
+  blocks (114 s, peak 2,963,582,976 B); `working-day-court-1798664534` /
+  `-1798664571` **34 PASS / 12 SKIP / 6 BLOCKED / 0 FAIL across 52** (peaks
+  649,711,616 / 351,928,320 B); `omarchy-court-1798664599` failed 8/1 on the
+  pre-existing shell-owned notifications-layer remap race at
+  `tests/omarchy_court.rs:5658` (`layer=1:13` notifications present only in
+  the left snapshot; unrelated to session exec), then three consecutive
+  passes `omarchy-court-1798664691` / `-1798664780` / `-1798664868` **9/0**;
+  `usability-court-1798664960` PASS; `lock-court-1798664972` 4/0;
+  `lua-adapter-court-1798664975` 7/0; `budget-1798664994`
+  `budget_verdict=PASS` (authority **48,113/48,500** SLOC in 50 files,
+  `session/mod.rs` raw **6,920/6,920**, adapter Rust 12,474/12,650, deployment
+  67,053/67,800, authority stripped **4,509,000/4,610,000 B** (deliberate
+  measured revision from 4,470,000), unstripped 38,211,704 diagnostic reference
+  39,000,000 B (from 38,100,000), all other ceilings unchanged and passing,
+  ready RSS 4,904/6,144 KiB, idle 0 ns/0 ctx); `footprint-1798665066`
+  `budget_verdict=yes` (baseline RSS 4,852/6,144 KiB, deps 64/70/125,
+  `prod_diagnose_bytes=1815`, schema yes, `field_count=76`). See
+  `docs/decisions.md` D225, `docs/evidence.md` D225 and `docs/contracts.md`
+  §121.
 
 ## P0 — required before any drop-in claim (Phase 1 / C0)
 

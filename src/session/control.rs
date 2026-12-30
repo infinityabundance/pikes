@@ -5,6 +5,7 @@
 //! input and fault-injection commands are dispatched from the feature-gated
 //! `hooks` module and are not compiled into production builds.
 
+use super::exec::{self, ExecStatus};
 use super::*;
 use crate::core::wm::{
     valid_window_tag, Direction, FullscreenMode, SpecialWorkspaceName, MAX_FLOAT_COORD,
@@ -94,6 +95,49 @@ impl SessionState {
         }
         let mut parts = command.split_whitespace();
         let response = match parts.next() {
+            Some("session-exec") => {
+                let tokens: Vec<&str> = parts.collect();
+                let response = match exec::parse_exec_args(&tokens) {
+                    Ok((command, startup)) => {
+                        let locked = self.core.lock_active()
+                            || self.lock_phase != SessionLockPhase::Unlocked;
+                        let authorized = self.config.wm_enabled
+                            && (!locked || self.session_exec.take_locked_grant());
+                        if !authorized {
+                            "err exec locked\n".to_string()
+                        } else {
+                            if !locked {
+                                self.session_exec.clear_locked_grants();
+                            }
+                            match self.session_exec.exec(&command, startup) {
+                                ExecStatus::Spawned(pid) => format!("ok exec pid={pid}\n"),
+                                ExecStatus::Skipped(index) => {
+                                    format!("ok exec skipped startup={index}\n")
+                                }
+                                ExecStatus::Full => "err exec full\n".to_string(),
+                                ExecStatus::SpawnFailed => "err exec spawn_failed\n".to_string(),
+                            }
+                        }
+                    }
+                    Err("usage") => "err exec usage\n".to_string(),
+                    Err(_) => "err exec invalid\n".to_string(),
+                };
+                return ControlDispatch::Reply(response);
+            }
+            Some("session-env") => {
+                let tokens: Vec<&str> = parts.collect();
+                let response = match exec::parse_env_args(&tokens) {
+                    Ok((name, value, runtime)) => {
+                        match self.session_exec.set_env_var(&name, &value, runtime) {
+                            Ok(()) => "ok env\n".to_string(),
+                            Err("limit") => "err env limit\n".to_string(),
+                            Err(_) => "err env invalid\n".to_string(),
+                        }
+                    }
+                    Err(_) => "err env invalid\n".to_string(),
+                };
+                return ControlDispatch::Reply(response);
+            }
             Some("status") => {
                 #[cfg(feature = "lab-hooks")]
                 if !self.note_test_status_request() {

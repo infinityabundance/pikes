@@ -16885,3 +16885,104 @@ no host devices, no Python). Artifacts are fresh under `lab/artifacts/`.
   paired pinned Hyprland differential oracle remains BLOCKED; D223 synchronous
   authority request stall (up to 2 s) remains; no physical GPU/DRM/seat/login/
   input-to-photon claim.
+
+## D225 — Session-owned application launch, environment and startup lifecycle evidence
+
+- **Scope and ownership.** D222 §D item 4 implemented in the session authority
+  with a generic `session-exec`/`session-env` control primitive
+  (`src/session/exec.rs`, `control.rs`, `adapter_ipc.rs`, `status.rs`,
+  `src/compat_adapter/protocol.rs`) and external Lua adapter forwarding
+  (`src/bin/pikes-compat-lua.rs`). No renderer, worker, dependency, Docker
+  image or diagnose-schema (`field_count=76`) change; no new daemon or crate.
+  Adapter no longer tracks/kills children (`MAX_CHILDREN` removed), and
+  reconnecting/restarted adapters do not replay startup launches (authority
+  per-session startup-index dedup).
+- **Behavioral proofs added.** `tests/compat_lua_adapter.rs`:
+  `external_adapter_session_exec_admits_more_than_sixteen_and_caps_high`
+  (24 startup launches accepted, 128 live direct session-exec sleep children,
+  explicit `err exec full` plus adapter observed `result=full`, no raw command
+  marker in logs, all children reaped on clean quit);
+  `external_adapter_session_owned_exec_survives_adapter_restart_and_shuts_down`
+  (startup env reaches child, adapter SIGKILL leaves child alive, replacement
+  adapter skips both startup launches with `result=skipped reason=startup` and
+  changes no proof/pid, runtime shortcut exec repeats twice with applied env,
+  graceful adapter quit leaves child alive, authority quit reaps it, new
+  authority session runs startup again);
+  `external_adapter_runtime_exec_rejects_invalid_and_locked_without_spawning`
+  (direct locked `session-exec` returns `err exec locked`, no file created);
+  `authority_install_env_commits_with_accepted_install_and_reaches_child`
+  (install `env` record commits to session and reaches a launched child;
+  invalid env rejected and state preserved); malformed install transactions
+  additionally reject invalid env name/value/control/65-entry limit/outside
+  install (`invalid_env`/`no_install`); D215 prompt test verifies runtime env,
+  reload swap, rejected retention and staged candidate env not applied.
+  `tests/lua_adapter_court.rs` kills the adapter, spawns a replacement and
+  asserts the pinned autostart stub log is byte-identical (startup skipped).
+  Fixtures seed per-session base env via `configure_session_env`; test sleeps
+  are short-lived/30 s and verified reaped after authority shutdown.
+- **Validation commands and results (bounded lab, sequential, all oom_kill=0,
+  swap 0, 2 CPUs, 256 PIDs, `memory.max=17179869184`).**
+  `./lab/run doctor` → `doctor-1798664347` PASS;
+  `./lab/run fmt-fix` / `fmt` / `clippy` → `fmt-fix-1798664350`,
+  `fmt-1798664354`, `clippy-1798664358` PASS (final `fmt-fix-1798664398`
+  after a test-only `mut` fix; subsequent full/court runs used that tree;
+  final tree `fmt-1798665192` / `clippy-1798665197` PASS);
+  focused `./lab/run shell -- cargo test --locked --offline --features lab-hooks
+  -j 2 --test compat_lua_adapter -- --test-threads=2` → `shell-1798664402`
+  **76 passed / 0 failed / 0 ignored** (10.66 s, peak 488,087,552 B);
+  `./lab/run test` → `test-1798664417` **897 passed / 0 failed / 57 ignored
+  executions** across 67 result blocks (114 s, peak 2,963,582,976 B);
+  `./lab/run working-day-court` twice → `working-day-court-1798664534` and
+  `-1798664571` **34 PASS / 12 SKIP / 6 BLOCKED / 0 FAIL across 52**
+  (`classification_counts=verified_parity=0 implemented=34 partial=4 missing=7
+  environment_blocked=5 unverified=2 not_applicable=0`; 35 s / 27 s, peaks
+  649,711,616 / 351,928,320 B); `./lab/run omarchy-court` first
+  `omarchy-court-1798664599` **FAILED 8/1** on pre-existing shell-owned
+  notifications-layer remap race at `tests/omarchy_court.rs:5658`
+  (`layer=1:13,omarchy-notifications` present only in left snapshot), then
+  three consecutive **9/0** passes `omarchy-court-1798664691` /
+  `-1798664780` / `-1798664868` (87/86/90 s, peaks 179,359,744 /
+  208,875,520 / 218,394,624 B); `./lab/run usability-court` →
+  `usability-court-1798664960` PASS (10 s, peak 389,070,848 B);
+  `./lab/run lock-court` → `lock-court-1798664972` 4/0 (3 s, peak
+  275,443,712 B); `./lab/run lua-adapter-court` →
+  `lua-adapter-court-1798664975` 7/0 (17 s, peak 314,302,464 B);
+  `./lab/run budget` → `budget-1798664994` `budget_verdict=PASS` (70 s, peak
+  1,250,521,088 B); `./lab/run footprint` → `footprint-1798665066`
+  `budget_verdict=yes` (baseline RSS 4,852/6,144 KiB, same binaries, deps 64
+  normal / 70 all / 125 lock, `prod_diagnose_bytes=1815`,
+  `prod_diagnose_schema=yes`, `field_count=76`).
+- **Measured budget values.** Authority **48,113/48,500** SLOC in 50 files
+  (`session/mod.rs` 5,567 SLOC / raw **6,920/6,920**; new `exec.rs` adds the
+  session-exec module); adapter Rust **12,474/12,650** (`pikes-compat-lua.rs`
+  3,129, `protocol.rs` 2,849, `pikes-compat-hypr.rs` 2,014, `hypr_ipc.rs`
+  1,459, `state.rs` 1,144, `hyprctl.rs` 580, `policy.rs` 424,
+  `rule_match.rs` 393); Lua shim 2,129/2,200; renderer 2,032/2,075; nested
+  1,268/1,300; client presentation 3,166/3,300; deployment **67,053/67,800**;
+  authority unstripped 38,211,704 B (diagnostic reference **39,000,000**) /
+  stripped **4,509,000/4,610,000 B**; Lua adapter unstripped 6,533,960 B
+  (reference 6,680,000) / stripped **1,162,120/1,185,000 B**; Hyprland adapter
+  unstripped 3,883,224 B (reference 3,960,000) / stripped 682,168/695,800 B;
+  deployment stripped **6,353,288/6,388,800 B**; ready RSS **4,904/6,144 KiB**;
+  idle CPU **0 ns / 0 ctx**; lock packages 125/130. Deliberate measured ceiling
+  revisions (~2.2% headroom): `BINARY_STRIPPED_BYTES_BUDGET` 4,470,000 ->
+  **4,610,000** B and `BINARY_UNSTRIPPED_BYTES_BUDGET` 38,100,000 ->
+  **39,000,000** B (diagnostic reference only). No code moved/minified/
+  obfuscated, no Lua split, no new crate/dependency/package; all other ceilings
+  unchanged and passing.
+- **Remaining limitations.** Clean authority shutdown signals TERM then
+  immediately nonblocking-reaps then KILL (no blocking grace, required by the
+  authority no-blocking-wait invariant); startup dedup is by per-session index
+  and does not claim changed hook ordering across adapter replacement;
+  `session-env` is trusted control-plane and not lock-gated (launch is);
+  recent process groups are bounded to 128; adapter ctl requests remain
+  bounded-synchronous; linked desktop DBus/systemd startup services and
+  physical/drop-in/differential scope remain open; one pre-existing
+  Omarchy-court shell-layer remap flake was observed and recorded above.
+- **No regressions/unchanged invariants.** Lua-adapter wire remains additive
+  (`encode_install` output unchanged; `env` record only in
+  `encode_install_with_env_reload`); default diagnose schema remains
+  `field_count=76` (`prod_diagnose_bytes=1815`); dependencies unchanged
+  64 normal / 70 all / 125 lock; no Docker image build; stock Omarchy files
+  untouched. See `docs/contracts.md` §121, `docs/decisions.md` D225 and
+  `docs/architecture-budget.md` D225.

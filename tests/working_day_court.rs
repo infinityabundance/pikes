@@ -1543,6 +1543,7 @@ fn setup_lua_fixture(sess: &SessionProc) -> LuaFixture {
         ),
     );
     let stubs = common::setup_omarchy_stubs(&base);
+    common::configure_session_env(sess, &home, &bin_dir, &stubs.root, &shell);
     LuaFixture {
         home,
         config: config_dir.join("hyprland.lua"),

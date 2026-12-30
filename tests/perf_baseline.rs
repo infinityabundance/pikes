@@ -851,6 +851,8 @@ fn setup_lua_fixture(sess: &SessionProc) -> LuaFixture {
         ),
     );
     let stubs = setup_omarchy_stubs(&base);
+    let home = bin_dir.parent().expect("perf fixture home");
+    common::configure_session_env(sess, home, &bin_dir, &stubs.root, &shell);
     LuaFixture {
         config: config_dir.join("hyprland.lua"),
         shell,

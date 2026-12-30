@@ -17622,3 +17622,167 @@ integration or model is implemented.
   behavioural parity; the 65-entry reviewer baseline is presented as an
   independently reconstructed pinned-source census; or the ~244-exclusion
   re-audit is claimed complete without evidence.
+
+## D225 — Session-owned application launch, environment and startup lifecycle (D222 §D item 4)
+
+- **Decision.** Complete D222 priority 4 by moving application launch,
+  environment application, startup deduplication and child lifetime from the
+  external Lua adapter into the session authority. The adapter owns only
+  Hyprland/Lua translation and forwards generic typed control requests; it
+  never owns, reaps or kills desktop application children. No new daemon,
+  crate, dependency, Docker image or diagnose-schema field is introduced.
+- **Problem addressed.** The Lua adapter kept `MAX_CHILDREN = 16`, spawned
+  `/bin/sh -c` children itself, rejected legitimate launches past 16, killed
+  tracked children on graceful exit and `Drop`, and a reconnecting adapter
+  re-ran `hyprland.start`, replaying desktop startup programs. Application
+  lifetimes therefore depended on a replaceable compatibility adapter instead
+  of session/OS supervision.
+- **Architecture and rationale.** `src/session/exec.rs` adds a generic
+  authority `SessionExec`: bounded 128 live `sh -c` children with null stdio,
+  process group 0 and explicit bounded env, reaped nonblockingly (`try_wait`)
+  from the authority timer path only while children are live (50 ms reaper
+  wake, never blocking input or presentation). Clean authority/session
+  shutdown sends rustix `kill_process_group` TERM, reaps nonblockingly, then
+  KILL to tracked process groups plus a bounded 128-entry ring of recently
+  exited direct-child groups so detached descendants are cleaned, and drops
+  handles without blocking/sleeping (authority invariant
+  `authority_has_no_blocking_process_wait_or_sleep`). Admission past 128 is an
+  explicit observable `err exec full`; spawn failure is
+  `err exec spawn_failed`; invalid/usage and lock/no-WM refusal are explicit.
+  The authority independently revalidates the D215 1..=1,024 printable
+  non-control command envelope and never interprets Hyprland/Lua syntax.
+- **Generic control primitives and env overlay.** `src/session/control.rs`
+  exposes `session-exec <hex-command> [startup <index>]` and
+  `session-env <name> <hex-value|-> [runtime]`. The authority holds a bounded
+  session env store: base entries plus an adapter config overlay; names
+  `[A-Za-z_][A-Za-z0-9_]*` <=64, values <=512 printable non-control bytes,
+  combined effective map <=64 entries / 4,096 name+value bytes (matching the
+  D215 protocol bound). The adapter install wire adds bounded
+  `env <name> <hex-value>` records; `MAX_ADAPTER_LINE_BYTES` is raised
+  1,024 -> 1,200 to fit worst-case `env` + 64-byte name + 1,024 hex digits
+  (1,093 bytes). Invalid records yield `invalid_env`; env outside a
+  transaction yields `no_install`. The overlay is applied atomically only on
+  accepted install/reload commit (`admit_adapter_install` /
+  `activate_adapter_reload`), never for staged, rejected or cancelled
+  candidates; runtime `hl.env` updates send `session-env ... runtime`. The
+  authority process environment is never mutated; children receive base +
+  config via explicit `Command::envs(...)`. Values are never logged.
+- **Startup once per authority session.** The adapter tags `exec_cmd` actions
+  emitted during the `hyprland.start` callback with a 1-based startup index
+  (counter reset when enqueuing `hyprland.start`) and forwards
+  `session-exec <hex> startup <index>`. The authority deduplicates completed
+  startup indexes per authority session (1..=4096) and replies
+  `ok exec skipped startup=N` without spawning. Runtime `hl.exec_cmd`, alias
+  dispatch and other callbacks remain repeatable; a new authority session has
+  fresh startup state and runs startup again. Reconnecting/restarted adapters
+  emit their own initial `hyprland.start` event but previously completed
+  startup launches are skipped. If an adapter crashes mid-startup, completed
+  indexes stay skipped; not-yet-launched indexes can run on reconnect when
+  hook ordering is unchanged (documented index-based resume; changed config
+  ordering is not claimed).
+- **Locked dispatch, observability and adapter reduction.** Direct
+  `session-exec` while locked is `err exec locked` and spawns nothing. When the
+  authority itself dispatches a bound alias with locked allowance it grants a
+  one-shot token consumed by that adapter `session-exec`; grants clear on
+  unlock/disconnect. Adapter runtime state/lock refusal is preserved.
+  `src/bin/pikes-compat-lua.rs` removes `MAX_CHILDREN`, child tracking,
+  `spawn_child_command`, `reap_children`, `kill_children` and kill-on-exit/
+  `Drop`; it forwards launch/env requests over bounded ctl and logs bounded
+  outcomes without raw commands or env values:
+  `event exec_cmd result=spawned pid=N bytes=B source=<runtime|startup>`,
+  `result=skipped reason=startup`, `full`, `spawn_failed`, `rejected`, or
+  `error` (Uncertain); alias dispatch logs
+  `event dispatch alias=... result=... bytes=B source=alias`. Rejected/full/
+  spawn-failed launches counter as rejected ActionClass, never silent
+  acceptance. Status adds `adapter_env_entries`, `session_exec_live/spawned/
+  rejected/failed/reaped/startup/startup_skipped`, `session_env_entries`.
+- **Alternatives considered.** Keeping child ownership in the adapter with a
+  larger ceiling was rejected because replacement/restart would still kill
+  applications or replay startup. Moving a process supervisor into a separate
+  daemon was rejected (no new permanent daemon). Letting authority parse
+  Hyprland/Lua commands was rejected (authority stays generic; translation
+  remains in the external adapter). A timeout-based graceful TERM wait on
+  shutdown was rejected because authority code must not block input/pipeline
+  paths; TERM is followed by nonblocking reap and KILL.
+- **Increment-value criterion.** D225 advances **recovery/security correctness**
+  (application lifetimes survive adapter failure/replacement; startup not
+  replayed; explicit launch admission/failures; env applied only from accepted
+  configuration) and **architectural simplicity/ownership** (launch, env,
+  startup and process lifetime owned once at the session boundary instead of
+  duplicated in the adapter), with no visual/functional regression.
+- **Measured results (bounded lab, sequential, all oom_kill=0, swap 0, 2 CPUs,
+  256 PIDs).** `doctor-1798664347` PASS (`memory.max=17179869184`);
+  `fmt-fix-1798664350` / `fmt-1798664354` / `clippy-1798664358` PASS (final
+  tree `fmt-1798665192` / `clippy-1798665197` PASS); focused
+  `compat_lua_adapter` `shell-1798664402` **76 passed / 0 failed** (10.66 s,
+  peak 488,087,552 B); `test-1798664417` **897 passed / 0 failed / 57 ignored
+  executions** across 67 result blocks (114 s, peak 2,963,582,976 B);
+  `working-day-court-1798664534` / `-1798664571` **34 PASS / 12 SKIP / 6
+  BLOCKED / 0 FAIL across 52** (`implemented=34 partial=4 missing=7
+  environment_blocked=5 unverified=2`; 35/27 s, peaks 649,711,616 /
+  351,928,320 B); `omarchy-court-1798664599` failed **8/1** on the pre-existing
+  shell-owned notifications-layer remap race at `tests/omarchy_court.rs:5658`
+  (`layer=1:13` notifications present in only one snapshot; unrelated to
+  session exec), then three consecutive passes `omarchy-court-1798664691` /
+  `-1798664780` / `-1798664868` **9/0** (87/86/90 s, peaks 179,359,744 /
+  208,875,520 / 218,394,624 B); `usability-court-1798664960` PASS (10 s, peak
+  389,070,848 B); `lock-court-1798664972` 4/0 (3 s, peak 275,443,712 B);
+  `lua-adapter-court-1798664975` 7/0 (17 s, peak 314,302,464 B);
+  `budget-1798664994` `budget_verdict=PASS` (70 s, peak 1,250,521,088 B;
+  authority **48,113/48,500** SLOC in 50 files, `session/mod.rs` 5,567 SLOC / raw
+  6,920/6,920, adapter Rust **12,474/12,650** (`pikes-compat-lua.rs` 3,129,
+  `protocol.rs` 2,849, `pikes-compat-hypr.rs` 2,014, `hypr_ipc.rs` 1,459,
+  `state.rs` 1,144, `hyprctl.rs` 580, `policy.rs` 424, `rule_match.rs` 393),
+  Lua shim 2,129/2,200, renderer 2,032/2,075, nested 1,268/1,300, client
+  presentation 3,166/3,300, deployment **67,053/67,800**; authority
+  unstripped 38,211,704 diagnostic reference 39,000,000 / stripped
+  **4,509,000/4,610,000 B**; Lua adapter unstripped 6,533,960 diagnostic
+  reference 6,680,000 / stripped **1,162,120/1,185,000 B**; Hyprland adapter
+  unstripped 3,883,224 reference 3,960,000 / stripped 682,168/695,800 B;
+  deployment stripped **6,353,288/6,388,800 B**; ready RSS 4,904/6,144 KiB;
+  idle 0 ns/0 ctx; lock packages 125/130; deps 64 normal / 70 all);
+  `footprint-1798665066` `budget_verdict=yes` (baseline RSS 4,852/6,144 KiB,
+  same binaries, deps 64/70/125, `prod_diagnose_bytes=1815`,
+  `prod_diagnose_schema=yes`, `field_count=76`).
+- **Deliberate measured ceiling revision (~2.2% headroom; unstripped reference
+  diagnostic only).** `BINARY_STRIPPED_BYTES_BUDGET` 4,470,000 -> **4,610,000**
+  B (4,509,000 measured, 101,000 B headroom) and
+  `BINARY_UNSTRIPPED_BYTES_BUDGET` 38,100,000 -> **39,000,000** B (38,211,704
+  measured, reference only). Growth is the new authority session-exec module
+  and bounded env/controls (~492 authority SLOC + 73 adapter Rust SLOC); no
+  code was moved, excluded, minified, compressed or obfuscated, no Lua file
+  split, no new crate/dependency/package and no diagnose schema field. Every
+  other ceiling (authority SLOC, session raw lines, adapter Rust SLOC, Lua
+  shim, renderer, nested presenter, client presentation, deployment SLOC,
+  Hyprland/adapter/deployment binaries, RSS, idle CPU, dependencies) is
+  unchanged and passing.
+- **Scope.** New `src/session/exec.rs`; `src/session/mod.rs` (module, state
+  field, reaper timer wake, shutdown cleanup; raw lines 6,920/6,920),
+  `src/session/control.rs` (`session-exec`/`session-env`),
+  `src/session/adapter_ipc.rs` (install env wire, commit sync, locked grant,
+  line cap 1,200), `src/session/status.rs`, `src/compat_adapter/protocol.rs`
+  (`encode_install_with_env_reload`), `src/bin/pikes-compat-lua.rs`,
+  `tests/common/mod.rs`, `tests/compat_lua_adapter.rs`,
+  `tests/lua_adapter_court.rs`, `tests/usability_court.rs`, fixture env seeding
+  in working-day/omarchy/perf_baseline, `lab/budgets.env`, TODO/decisions/
+  contracts/evidence/architecture-budget and compatibility docs/Atlas. No
+  renderer, worker, dependency, image, wire regression or diagnose-schema
+  (`field_count=76`) change.
+- **Remaining limitations/open.** Authority shutdown has no blocking TERM
+  grace (TERM then nonblocking reap then KILL by authority invariant); startup
+  dedup is per-session index and does not claim changed hook ordering across
+  adapter replacement; `session-env` is trusted control-plane and not
+  lock-gated (launch is); recent process-group retention is bounded to 128;
+  adapter ctl requests remain bounded-synchronous (D223); shell attachment/
+  cgroup supervision beyond process groups and full desktop startup side
+  effects (DBus/systemd services) remain open; the pre-existing Omarchy-court
+  shell-owned layer remap race remains a test flake to fix separately; no
+  physical GPU/DRM/seat/login/input-to-photon claim and paired Hyprland
+  differential oracle remains BLOCKED. Claim scope remains `pikes_only`,
+  software-headless 320x240.
+- **Reverse if:** adapter exit, replacement or reload kills a session child or
+  repeats a completed startup launch; a rejected/staged config changes the
+  session env; locked direct launch succeeds; more than 16 legitimate launches
+  hit a fixed low ceiling or launch failures are silent; raw command or env
+  values leak into logs; or clean authority shutdown leaks a tracked session
+  child (or the authority starts blocking on process waits/sleeps).

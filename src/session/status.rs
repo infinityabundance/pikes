@@ -1001,6 +1001,30 @@ impl SessionState {
         write_field!(out, "wm_layout_recomputes", self.wm.layout_recomputes());
         write_field!(out, "wm_layout_cache_reuses", self.wm.layout_cache_reuses());
         out.push_str(&self.adapter.status_text());
+        write_field!(out, "session_exec_live", self.session_exec.live_count());
+        write_field!(
+            out,
+            "session_exec_spawned",
+            self.session_exec.spawned_total()
+        );
+        write_field!(
+            out,
+            "session_exec_rejected",
+            self.session_exec.rejected_total()
+        );
+        write_field!(out, "session_exec_failed", self.session_exec.failed_total());
+        write_field!(out, "session_exec_reaped", self.session_exec.reaped_total());
+        write_field!(
+            out,
+            "session_exec_startup",
+            self.session_exec.startup_count()
+        );
+        write_field!(
+            out,
+            "session_exec_startup_skipped",
+            self.session_exec.startup_skipped()
+        );
+        write_field!(out, "session_env_entries", self.session_exec.env_count());
         write_field!(out, "adapter_policy_pending", self.pending_maps.len());
         write_field!(out, "adapter_policy_eval_pending", self.pending_evals.len());
         write_field!(out, "adapter_key_pending", self.adapter_key_held.len());

@@ -1675,3 +1675,30 @@ adapter/dependency/image/wire/schema change; D222 §B lock/Atlas items remain
 open; paired Hyprland comparison remains BLOCKED. See `docs/contracts.md` §119,
 `docs/decisions.md` D223, `docs/evidence.md` D223 and
 `docs/performance-atlas.md` §10.
+
+**D225 session-owned application launch/startup lifecycle update:** lifecycle
+ownership is corrected from the D215 adapter-owned description: the session
+authority now owns application children through generic bound
+`session-exec`/`session-env` control primitives (up to 128 live `sh -c`
+children, null stdio, process group 0, nonblocking reap, explicit
+`err exec full|spawn_failed|locked`, applied env overlay committed only on
+accepted activation, per-session startup-index deduplication and clean
+authority-shutdown TERM/KILL cleanup). The external Lua adapter no longer owns
+`MAX_CHILDREN=16` children or kills them on exit/`Drop`; adapter exit,
+replacement or reload never kills desktop applications or repeats startup
+programs, while runtime `exec_cmd`/alias dispatch remain repeatable and a new
+authority session runs startup again. Applied `hl.env` values (bounded
+64 entries/4,096 bytes combined, values never logged) reach launched children
+via the session env store and install/reload transaction. Rejections/full/
+spawn failures are explicit bounded logs without raw commands. Bounded lab
+`doctor-1798664347` PASS; `fmt-fix-1798664350`/`fmt-1798664354`/
+`clippy-1798664358` PASS; focused `compat_lua_adapter` `shell-1798664402`
+76/0; `test-1798664417` 897/0/57; `working-day-court-1798664534`/
+`-1798664571` 34/12/6/0 across 52; `omarchy-court-1798664599` 8/1 on the
+pre-existing shell-owned notifications-layer remap race then
+`-1798664691`/`-1798664780`/`-1798664868` three consecutive 9/0;
+`usability-court-1798664960` PASS; `lock-court-1798664972` 4/0;
+`lua-adapter-court-1798664975` 7/0; `budget-1798664994` PASS;
+`footprint-1798665066` `budget_verdict=yes`; all oom_kill=0, `field_count=76`,
+deps 64/70/125, no new crate/image/daemon. See `docs/contracts.md` §121,
+`docs/decisions.md` D225 and `docs/evidence.md` D225.

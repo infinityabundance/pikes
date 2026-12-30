@@ -47,7 +47,7 @@ use rustix::net::sockopt::socket_peercred;
 use rustix::process::geteuid;
 
 use protocol::{
-    decode_callback_target, encode_install_with_rules_reload, encode_policy_result,
+    decode_callback_target, encode_install_with_env_reload, encode_policy_result,
     parse_eval_request, parse_hello_response, parse_install_error, parse_install_response,
     parse_policy_request, parse_reload_request, parse_runtime_action, parse_runtime_env,
     parse_runtime_invoked, parse_runtime_on, parse_runtime_rule, parse_runtime_timer,
@@ -60,7 +60,6 @@ use protocol::{
 const HL_SHIM: &str = include_str!("../compat_adapter/hl_shim.lua");
 const SOCKET_NAME: &str = "adapter.sock";
 const MAX_SOCKET_LINE: usize = 4096;
-const MAX_CHILDREN: usize = 16;
 const DEFAULT_LUA_TIMEOUT_MS: u64 = 3000;
 const MIN_LUA_TIMEOUT_MS: u64 = 200;
 const MAX_LUA_TIMEOUT_MS: u64 = 30_000;
@@ -946,12 +945,12 @@ struct Adapter {
     result_path: PathBuf,
     sock: SocketLines,
     book: AliasBook,
-    children: Vec<Child>,
     lua_path: String,
     runtime: Option<LuaRuntime>,
     rules: Vec<policy::CompiledRule>,
     env: BTreeMap<String, String>,
     startup_pending: bool,
+    next_startup_index: u32,
     next_key_token: u64,
     key_token_map: HashMap<u32, u64>,
     last_snapshot: Option<state::Snapshot>,
@@ -993,12 +992,12 @@ impl Adapter {
             result_path,
             sock,
             book: AliasBook::new(process_nonce()),
-            children: Vec::new(),
             lua_path,
             runtime: None,
             rules: Vec::new(),
             env: BTreeMap::new(),
             startup_pending: false,
+            next_startup_index: 0,
             next_key_token: 0,
             key_token_map: HashMap::new(),
             last_snapshot: None,
@@ -1861,6 +1860,7 @@ impl Adapter {
                     self.watch_retry_at = now;
                     if self.startup_pending {
                         self.startup_pending = false;
+                        self.next_startup_index = 0;
                         self.enqueue_named_event("monitor.added", "mon=1");
                         self.enqueue_named_event("hyprland.start", "-");
                     }
@@ -2000,12 +2000,20 @@ impl Adapter {
                             log_escape(&name)
                         ));
                     } else {
+                        let sync = self.session_env_request(&name, &value);
                         self.env.insert(name.clone(), value);
                         self.logger.log(&format!(
                             "event env result=updated name={} entries={} source=runtime",
                             log_escape(&name),
                             self.env.len()
                         ));
+                        if let Err(error) = sync {
+                            self.logger.log(&format!(
+                                "event env result=authority_failed name={} reason={} source=runtime",
+                                log_escape(&name),
+                                runtime_reason(error)
+                            ));
+                        }
                     }
                 }
                 Err(_) => self
@@ -2022,7 +2030,20 @@ impl Adapter {
                     keycode,
                     down,
                 }) => self.forward_key_state(token, mods, keycode, down),
-                Ok(RuntimeAction::ExecCmd { command }) => self.forward_exec_cmd(command),
+                Ok(RuntimeAction::ExecCmd { command }) => {
+                    let startup = if runtime
+                        .pending_call
+                        .as_ref()
+                        .and_then(|call| call.event.as_deref())
+                        == Some("hyprland.start")
+                    {
+                        self.next_startup_index = self.next_startup_index.saturating_add(1).max(1);
+                        Some(self.next_startup_index)
+                    } else {
+                        None
+                    };
+                    self.forward_exec_cmd(command, startup)
+                }
                 Ok(action) => self.forward_window_action(action),
                 Err(_) => {
                     self.logger.log("event runtime_action_rejected");
@@ -2460,30 +2481,34 @@ impl Adapter {
         ));
     }
 
-    fn spawn_child_command(&mut self, command: &str) -> Result<u32, String> {
-        if self.children.len() >= MAX_CHILDREN {
-            return Err("full".to_string());
+    fn session_exec_request(
+        &self,
+        command: &str,
+        startup: Option<u32>,
+    ) -> Result<String, &'static str> {
+        let mut request = format!("session-exec {}", hex_encode(command.as_bytes()));
+        if let Some(index) = startup {
+            request.push_str(&format!(" startup {index}"));
         }
-        let mut child_cmd = Command::new("sh");
-        child_cmd
-            .arg("-c")
-            .arg(command)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        child_cmd.process_group(0);
-        child_cmd.envs(self.env.iter());
-        match child_cmd.spawn() {
-            Ok(child) => {
-                let pid = child.id();
-                self.children.push(child);
-                Ok(pid)
-            }
-            Err(e) => Err(e.to_string()),
+        ctl::ctl_request_bounded(&self.opts.runtime_dir, &request, ACTION_CTL_TIMEOUT)
+            .map(|response| response.trim().to_string())
+    }
+
+    fn session_env_request(&self, name: &str, value: &str) -> Result<(), &'static str> {
+        let hex = if value.is_empty() {
+            "-".to_string()
+        } else {
+            hex_encode(value.as_bytes())
+        };
+        let request = format!("session-env {name} {hex} runtime");
+        match ctl::ctl_request_bounded(&self.opts.runtime_dir, &request, ACTION_CTL_TIMEOUT) {
+            Ok(response) if response.starts_with("ok env") => Ok(()),
+            Ok(_) => Err("rejected"),
+            Err(error) => Err(error),
         }
     }
 
-    fn forward_exec_cmd(&mut self, command: String) -> ActionClass {
+    fn forward_exec_cmd(&mut self, command: String, startup: Option<u32>) -> ActionClass {
         if self.last_snapshot.is_none() {
             self.logger
                 .log("event exec_cmd result=rejected reason=no_state");
@@ -2495,37 +2520,64 @@ impl Adapter {
             return ActionClass::Rejected;
         }
         let bytes = command.len();
-        match self.spawn_child_command(&command) {
-            Ok(pid) => {
+        let source = if startup.is_some() {
+            "startup"
+        } else {
+            "runtime"
+        };
+        match self.session_exec_request(&command, startup) {
+            Ok(response) if response.starts_with("ok exec skipped") => {
                 self.logger.log(&format!(
-                    "event exec_cmd result=spawned pid={pid} bytes={bytes} source=runtime"
+                    "event exec_cmd result=skipped reason=startup bytes={bytes} source={source}"
                 ));
                 ActionClass::Accepted
             }
-            Err(reason) if reason == "full" => {
+            Ok(response) if response.starts_with("ok exec pid=") => {
+                let pid = response
+                    .strip_prefix("ok exec pid=")
+                    .and_then(|rest| rest.split_whitespace().next())
+                    .and_then(|raw| raw.parse::<u32>().ok())
+                    .unwrap_or(0);
                 self.logger.log(&format!(
-                    "event exec_cmd result=full bytes={bytes} source=runtime"
+                    "event exec_cmd result=spawned pid={pid} bytes={bytes} source={source}"
                 ));
-                ActionClass::Rejected
+                ActionClass::Accepted
+            }
+            Ok(response) => {
+                let reason = response
+                    .strip_prefix("err exec ")
+                    .unwrap_or("rejected")
+                    .trim();
+                let class = match reason {
+                    "full" => {
+                        self.logger.log(&format!(
+                            "event exec_cmd result=full bytes={bytes} source={source}"
+                        ));
+                        ActionClass::Rejected
+                    }
+                    "spawn_failed" => {
+                        self.logger.log(&format!(
+                            "event exec_cmd result=spawn_failed bytes={bytes} error=spawn_failed source={source}"
+                        ));
+                        ActionClass::Rejected
+                    }
+                    other => {
+                        self.logger.log(&format!(
+                            "event exec_cmd result=rejected reason={} bytes={bytes} source={source}",
+                            runtime_reason(other)
+                        ));
+                        ActionClass::Rejected
+                    }
+                };
+                class
             }
             Err(error) => {
                 self.logger.log(&format!(
-                    "event exec_cmd result=spawn_failed bytes={bytes} error={} source=runtime",
-                    log_escape(&error)
+                    "event exec_cmd result=error reason={} bytes={bytes} source={source}",
+                    runtime_reason(error)
                 ));
-                ActionClass::Rejected
+                ActionClass::Uncertain
             }
-        }
-    }
-
-    fn kill_children(&mut self) {
-        for mut child in self.children.drain(..) {
-            if matches!(child.try_wait(), Ok(Some(_))) {
-                continue;
-            }
-            kill_process_group(child.id());
-            let _ = child.kill();
-            let _ = child.wait();
         }
     }
 
@@ -2547,7 +2599,6 @@ impl Adapter {
             self.logger.log("event dispatch_extra_fields");
             return;
         }
-        self.reap_children();
         let exec = match self.book.lookup(alias) {
             DispatchLookup::Ready(exec) => exec,
             DispatchLookup::Dropped(reason) => {
@@ -2567,34 +2618,46 @@ impl Adapter {
             self.invoke_callback(callback_id, Instant::now());
             return;
         }
-        match self.spawn_child_command(&exec) {
-            Ok(pid) => {
+        let bytes = exec.len();
+        match self.session_exec_request(&exec, None) {
+            Ok(response) if response.starts_with("ok exec pid=") => {
+                let pid = response
+                    .strip_prefix("ok exec pid=")
+                    .and_then(|rest| rest.split_whitespace().next())
+                    .and_then(|raw| raw.parse::<u32>().ok())
+                    .unwrap_or(0);
                 self.logger.log(&format!(
-                    "event dispatch alias={} pid={} command={}",
-                    log_escape(alias),
-                    pid,
-                    log_escape(&exec)
-                ));
-            }
-            Err(reason) if reason == "full" => {
-                self.logger.log(&format!(
-                    "event spawn_dropped_full alias={}",
+                    "event dispatch alias={} result=spawned pid={pid} bytes={bytes} source=alias",
                     log_escape(alias)
                 ));
             }
-            Err(error) => {
-                self.logger.log(&format!(
-                    "event spawn_failed alias={} error={}",
-                    log_escape(alias),
-                    log_escape(&error)
-                ));
+            Ok(response) => {
+                let reason = response
+                    .strip_prefix("err exec ")
+                    .unwrap_or("rejected")
+                    .trim();
+                match reason {
+                    "full" => self.logger.log(&format!(
+                        "event dispatch alias={} result=full bytes={bytes} source=alias",
+                        log_escape(alias)
+                    )),
+                    "spawn_failed" => self.logger.log(&format!(
+                        "event dispatch alias={} result=spawn_failed bytes={bytes} source=alias",
+                        log_escape(alias)
+                    )),
+                    other => self.logger.log(&format!(
+                        "event dispatch alias={} result=rejected reason={} bytes={bytes} source=alias",
+                        log_escape(alias),
+                        runtime_reason(other)
+                    )),
+                }
             }
+            Err(error) => self.logger.log(&format!(
+                "event dispatch alias={} result=error reason={} bytes={bytes} source=alias",
+                log_escape(alias),
+                runtime_reason(error)
+            )),
         }
-    }
-
-    fn reap_children(&mut self) {
-        self.children
-            .retain_mut(|child| !matches!(child.try_wait(), Ok(Some(_))));
     }
 
     fn hello(&mut self) -> Result<(), String> {
@@ -2773,7 +2836,8 @@ impl Adapter {
             drop(runtime);
             return Err(reason);
         }
-        let request = encode_install_with_rules_reload(token, &translation, rules.len(), reload);
+        let request =
+            encode_install_with_env_reload(token, &translation, rules.len(), reload, &env);
         if let Err(e) = self.sock.write_all(request.as_bytes()) {
             self.book.timeout(token);
             drop(runtime);
@@ -3068,7 +3132,6 @@ impl Adapter {
                 return 1;
             }
         };
-        self.reap_children();
         if let Err(e) = self.install_and_swap(token, prepared, None) {
             self.logger
                 .log(&format!("event install_error reason={}", log_escape(&e)));
@@ -3098,14 +3161,12 @@ impl Adapter {
                     Ok(line) => match line.trim() {
                         "reload" => self.reload(),
                         "status" => {
-                            self.reap_children();
                             self.logger.log(&format!(
-                                "event status aliases={} action={} generation={} uncertain={} children={} next_token={} dropped_uncertain={} dropped_unknown={} stale_acks={} duplicate_acks={}",
+                                "event status aliases={} action={} generation={} uncertain={} next_token={} dropped_uncertain={} dropped_unknown={} stale_acks={} duplicate_acks={}",
                                 self.book.alias_count(),
                                 u8::from(self.book.action_present()),
                                 self.book.generation(),
                                 u8::from(self.book.is_uncertain()),
-                                self.children.len(),
                                 self.book.next_token(),
                                 self.book.dropped_uncertain(),
                                 self.book.dropped_unknown(),
@@ -3130,7 +3191,6 @@ impl Adapter {
             if quit {
                 break;
             }
-            self.reap_children();
             if self.service_authority_socket(&mut exit_code) {
                 break;
             }
@@ -3142,7 +3202,6 @@ impl Adapter {
                 break;
             }
         }
-        self.kill_children();
         self.runtime.take();
         self.eval_client.take();
         self.eval_listener.take();
@@ -3158,7 +3217,6 @@ impl Adapter {
 
 impl Drop for Adapter {
     fn drop(&mut self) {
-        self.kill_children();
         let _ = fs::remove_file(&self.eval_socket_path);
     }
 }

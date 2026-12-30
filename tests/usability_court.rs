@@ -1232,6 +1232,7 @@ fn setup_adapter_fixture(sess: &SessionProc) -> AdapterFixture {
     );
     let proof = base.join("proof.txt");
     let stubs = common::setup_omarchy_stubs(&base);
+    common::configure_session_env(sess, &home, &bin_dir, &stubs.root, Path::new("/bin/sh"));
     AdapterFixture {
         home,
         config: config_dir.join("hyprland.lua"),
@@ -3223,16 +3224,25 @@ fn everyday_real_application_usability_court_summary() {
         volume_stopped,
         "repeating binding did not stop on release"
     );
-    for needle in [
-        "command=echo USABILITY_VOLUME_UP",
-        "command=echo USABILITY_BRIGHTNESS_UP",
-        "command=echo USABILITY_SCREENSHOT",
-        "command=echo USABILITY_MIC_UNLOCKED",
+    let dispatched = adapter
+        .log_text()
+        .lines()
+        .filter(|line| line.contains("event dispatch alias=") && line.contains("result=spawned"))
+        .count();
+    assert!(
+        dispatched >= 4,
+        "adapter log missing session dispatch results ({dispatched}): {:?}",
+        bounded(&adapter.log_text())
+    );
+    for raw in [
+        "echo USABILITY_VOLUME_UP",
+        "echo USABILITY_BRIGHTNESS_UP",
+        "echo USABILITY_SCREENSHOT",
+        "echo USABILITY_MIC_UNLOCKED",
     ] {
         assert!(
-            adapter.log_text().lines().any(|line| line.contains(needle)),
-            "adapter log missing dispatch {needle:?}: {:?}",
-            bounded(&adapter.log_text())
+            !adapter.log_text().contains(raw),
+            "raw dispatch command leaked into adapter log: {raw:?}"
         );
     }
     lines.push(format!(

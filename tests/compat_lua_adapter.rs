@@ -19,6 +19,8 @@ mod rule_match;
 mod state;
 
 #[cfg(feature = "lab-hooks")]
+use std::collections::BTreeMap;
+#[cfg(feature = "lab-hooks")]
 use std::fs::{self, DirBuilder};
 #[cfg(feature = "lab-hooks")]
 use std::io::{BufRead, BufReader, Read, Write};
@@ -33,7 +35,9 @@ use std::path::{Path, PathBuf};
 #[cfg(feature = "lab-hooks")]
 use std::process::{Child, ChildStdin, Command, Stdio};
 #[cfg(feature = "lab-hooks")]
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+#[cfg(feature = "lab-hooks")]
+use std::sync::Arc;
 #[cfg(feature = "lab-hooks")]
 use std::thread;
 #[cfg(feature = "lab-hooks")]
@@ -1525,6 +1529,37 @@ fn authority_rejects_malformed_install_transactions_and_keeps_last_known_good() 
     );
     expect(
         &mut client,
+        "env PIKES_WIRE 61\n",
+        "err install token=0 reason=no_install\n",
+    );
+    expect(
+        &mut client,
+        "install 60 0\nenv bad-name 61\nend 60\n",
+        "err install token=60 reason=invalid_env\n",
+    );
+    expect(
+        &mut client,
+        "install 61 0\nenv GOOD zz\nend 61\n",
+        "err install token=61 reason=invalid_env\n",
+    );
+    expect(
+        &mut client,
+        "install 62 0\nenv GOOD 6261640a\nend 62\n",
+        "err install token=62 reason=invalid_env\n",
+    );
+    let many_envs = format!(
+        "install 63 0\n{}end 63\n",
+        (0..65)
+            .map(|index| format!("env V{index} 61\n"))
+            .collect::<String>()
+    );
+    expect(
+        &mut client,
+        &many_envs,
+        "err install token=63 reason=invalid_env\n",
+    );
+    expect(
+        &mut client,
         "end 42\n",
         "err install token=42 reason=no_install\n",
     );
@@ -1562,6 +1597,61 @@ fn authority_rejects_malformed_install_transactions_and_keeps_last_known_good() 
     assert_eq!(status["bindings_generation"], "1");
     assert_eq!(status["bindings_records"], "2");
     assert_eq!(status["bindings_aliases"], "1");
+    assert_eq!(status["adapter_env_entries"], "0");
+    assert_eq!(status["session_env_entries"], "0");
+}
+
+#[cfg(feature = "lab-hooks")]
+#[test]
+fn authority_install_env_commits_with_accepted_install_and_reaches_child() {
+    let mut sess = SessionProc::launch_wm(1000, 3000, None);
+    sess.wait_epoch_running(1, T);
+    let mut client = AdapterClient::connect(&sess);
+    client.send(HELLO_LINE);
+    assert_eq!(client.recv(), "ok hello\n");
+    client.send(&format!(
+        "install 1 1\nrec 64 28 alias env-alias\nenv PIKES_WIRE {}\nend 1\n",
+        hex_arg("wire-secret-value")
+    ));
+    let response = client.recv();
+    assert!(
+        response.starts_with("ok install token=1"),
+        "valid env install rejected: {response}"
+    );
+    let status = sess.wait_status(
+        |s| {
+            s.get("adapter_env_entries") == Some(&"1".to_string())
+                && s.get("session_env_entries") == Some(&"1".to_string())
+        },
+        T,
+        "accepted env committed to session",
+    );
+    assert_eq!(status["adapter_env_entries"], "1");
+    let proof = sess
+        .runtime_dir
+        .join(format!("d225-wire-{}.txt", std::process::id()));
+    let _ = fs::remove_file(&proof);
+    let command = format!("printf '%s' \"$PIKES_WIRE\" > {}", shell_quote_path(&proof));
+    let launched = sess.ctl(&format!("session-exec {}", hex_arg(&command)));
+    assert!(
+        launched.starts_with("ok exec pid="),
+        "env launch failed: {launched}"
+    );
+    wait_file_contains(&proof, "wire-secret-value", "wire env reaches child");
+    client.send(&format!(
+        "install 2 1\nrec 64 29 alias env-alias-2\nenv PIKES_WIRE {}\nend 2\n",
+        hex_arg("bad\nvalue")
+    ));
+    assert_eq!(
+        client.recv(),
+        "err install token=2 reason=invalid_env\n",
+        "invalid env install must be rejected"
+    );
+    let status = sess.status();
+    assert_eq!(status["adapter_env_entries"], "1");
+    assert_eq!(status["session_env_entries"], "1");
+    let _ = fs::remove_file(&proof);
+    sess.quit();
 }
 
 #[cfg(feature = "lab-hooks")]
@@ -2748,6 +2838,67 @@ fn real_adapter_fails_closed_on_lost_delayed_and_mismatched_install_acks() {
     listener
         .set_nonblocking(true)
         .expect("nonblocking listener");
+    // The adapter forwards launches to the session authority; this fake
+    // authority exposes the minimal generic session-exec/session-env control
+    // socket so dispatch behavior can be tested without a full session.
+    let ctl_listener = UnixListener::bind(dir.join("ctl.sock")).expect("bind fake ctl");
+    ctl_listener
+        .set_nonblocking(true)
+        .expect("nonblocking fake ctl");
+    let stop_fake_ctl = Arc::new(AtomicBool::new(false));
+    let stop_flag = stop_fake_ctl.clone();
+    let fake_ctl = thread::spawn(move || {
+        let mut seq = 1u32;
+        while !stop_flag.load(Ordering::Relaxed) {
+            match ctl_listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(1)));
+                    let mut buf = Vec::new();
+                    let mut chunk = [0u8; 1024];
+                    loop {
+                        match stream.read(&mut chunk) {
+                            Ok(0) => break,
+                            Ok(n) => {
+                                buf.extend_from_slice(&chunk[..n]);
+                                if buf.contains(&b'\n') {
+                                    break;
+                                }
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                    let line = String::from_utf8_lossy(&buf);
+                    let line = line.trim();
+                    let response = if let Some(rest) = line.strip_prefix("session-exec ") {
+                        let hex = rest.split_whitespace().next().unwrap_or("");
+                        let bytes: Vec<u8> = (0..hex.len() / 2)
+                            .filter_map(|index| {
+                                u8::from_str_radix(&hex[index * 2..index * 2 + 2], 16).ok()
+                            })
+                            .collect();
+                        if let Ok(command) = String::from_utf8(bytes) {
+                            let _ = Command::new("sh").arg("-c").arg(command).status();
+                            let reply = format!("ok exec pid={seq}\n");
+                            seq += 1;
+                            reply
+                        } else {
+                            "err exec invalid\n".to_string()
+                        }
+                    } else if line.starts_with("session-env ") {
+                        "ok env\n".to_string()
+                    } else {
+                        "err unknown\n".to_string()
+                    };
+                    let _ = stream.write_all(response.as_bytes());
+                    let _ = stream.flush();
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(1));
+                }
+                Err(_) => break,
+            }
+        }
+    });
     let config_path = dir.join("hyprland.lua");
     let proof_path = dir.join("proof.txt");
     let proof = proof_path.to_string_lossy().replace('\'', "'\\''");
@@ -3002,6 +3153,8 @@ printf 'shim_version\\t1\\nlua_version\\tLua 5.5.1 fake\\nconfig\\t%s\\nstatus\\
             }
         }
     }
+    stop_fake_ctl.store(true, Ordering::Relaxed);
+    let _ = fake_ctl.join();
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -7379,7 +7532,8 @@ fn external_adapter_env_startup_hook_reload_and_alias_apply() {
            hl.exec_cmd(\"printf 'start-%s\\\\n' \\\"$PIKES_D215_ENV\\\" >> {start}\")\n\
          end)\n\
          hl.on(\"config.reloaded\", function()\n\
-           hl.dispatch(hl.dsp.exec_cmd(\"printf '%s' \\\"$PIKES_D215_ENV\\\" > {reload}\"))\n\
+           hl.env(\"PIKES_D215_RUNTIME\", \"runtime-secret-value\")\n\
+           hl.dispatch(hl.dsp.exec_cmd(\"printf '%s:%s' \\\"$PIKES_D215_ENV\\\" \\\"$PIKES_D215_RUNTIME\\\" > {reload}\"))\n\
          end)\n",
         alias = shell_quote_path(&alias),
         start = shell_quote_path(&start),
@@ -7403,7 +7557,11 @@ fn external_adapter_env_startup_hook_reload_and_alias_apply() {
 
     let config2 = config.replace("d215-secret-value", "d215-second-value");
     adapter.reload("d215env2", &config2);
-    wait_file_contains(&reload, "d215-second-value", "reloaded env applied");
+    wait_file_contains(
+        &reload,
+        "d215-second-value:runtime-secret-value",
+        "reloaded and runtime env applied",
+    );
     thread::sleep(Duration::from_millis(150));
     let start_text = fs::read_to_string(&start).expect("read start proof");
     assert_eq!(
@@ -7429,6 +7587,24 @@ fn external_adapter_env_startup_hook_reload_and_alias_apply() {
     );
     wait_file_contains(&alias, "d215-second-value", "last-known-good env retained");
     assert!(!adapter.log_text().contains("rejected-value"));
+    assert!(!adapter.log_text().contains("runtime-secret-value"));
+
+    // A staged candidate rejected before activation must not update session env.
+    let staged_config = config.replace("d215-secret-value", "staged-secret-value");
+    fs::write(&config_path, &staged_config).expect("write staged env config");
+    fs::write(sess.runtime_dir.join("lab-reload-fault"), "staged\n")
+        .expect("arm staged reload fault");
+    let errors = adapter.log_count("event reload_error");
+    adapter.send_stdin("reload");
+    adapter.wait_log_count("event reload_error", errors + 1, "staged reload rejected");
+    fs::remove_file(&alias).expect("remove alias proof for staged check");
+    let (press, _) = shortcut(&sess, MOD_SUPER, 28);
+    assert!(
+        press.contains("consumed"),
+        "alias chord after staged reject: {press}"
+    );
+    wait_file_contains(&alias, "d215-second-value", "staged env not applied");
+    assert!(!adapter.log_text().contains("staged-secret-value"));
     sess.quit();
     let _ = fs::remove_dir_all(&base);
 }
@@ -7477,82 +7653,295 @@ end)
         "locked runtime exec refused",
     );
     assert!(!locked_path.exists(), "locked exec must not run");
+    let direct_path = sess.runtime_dir.join("d225-direct-locked.txt");
+    let direct = sess.ctl(&format!(
+        "session-exec {}",
+        hex_arg(&format!("touch {}", shell_quote_path(&direct_path)))
+    ));
+    assert_eq!(direct.trim(), "err exec locked");
+    assert!(
+        !direct_path.exists(),
+        "locked authority launch must not run"
+    );
     lock.unlock_and_destroy().expect("unlock");
     sess.quit();
 }
 
 #[cfg(feature = "lab-hooks")]
-#[test]
-fn external_adapter_runtime_exec_enforces_child_limit_and_kills_on_exit() {
-    let mut sess = SessionProc::launch_wm(1000, 3000, None);
-    sess.wait_epoch_running(1, T);
-    let pids_dir = sess.runtime_dir.join("d215-child-pids");
-    let _ = fs::remove_dir_all(&pids_dir);
-    fs::create_dir_all(&pids_dir).expect("create child pid dir");
-    let dir = pids_dir.to_string_lossy().replace('\'', "'\\''");
-    let config = format!(
-        "hl.on(\"config.reloaded\", function()\n\
-           for i = 1, 17 do\n\
-             hl.exec_cmd(\"echo $$ > '{dir}/child-\" .. i .. \"'; exec sleep 30\")\n\
-           end\n\
-         end)\n"
-    );
-    let mut adapter = EvalAdapter::spawn(&sess, "d215limit", "-- no events yet\n");
-    adapter.reload("d215limit2", &config);
-    adapter.wait_log_contains("event exec_cmd result=full", "child limit reached");
-    adapter.wait_log_count(
-        "event exec_cmd result=spawned",
-        16,
-        "sixteen children spawned",
-    );
-    let mut pids = Vec::new();
-    for index in 1..=16 {
-        let path = pids_dir.join(format!("child-{index}"));
-        let deadline = Instant::now() + Duration::from_secs(5);
-        let pid = loop {
-            if let Ok(text) = fs::read_to_string(&path) {
-                if let Ok(pid) = text.trim().parse::<u32>() {
-                    break pid;
-                }
-            }
-            assert!(Instant::now() < deadline, "child pid {index} not written");
-            thread::sleep(Duration::from_millis(5));
-        };
-        pids.push(pid);
-    }
-    assert!(
-        !pids_dir.join("child-17").exists(),
-        "17th child must not spawn"
-    );
-    adapter.send_stdin("quit");
+fn status_u64(status: &BTreeMap<String, String>, key: &str) -> u64 {
+    status
+        .get(key)
+        .and_then(|value| value.parse::<u64>().ok())
+        .unwrap_or(0)
+}
+
+#[cfg(feature = "lab-hooks")]
+fn hex_arg(text: &str) -> String {
+    text.bytes().map(|byte| format!("{byte:02x}")).collect()
+}
+
+#[cfg(feature = "lab-hooks")]
+fn proc_alive(pid: u32) -> bool {
+    Path::new(&format!("/proc/{pid}")).exists()
+}
+
+#[cfg(feature = "lab-hooks")]
+fn wait_proc_gone(pid: u32, what: &str) {
     let deadline = Instant::now() + Duration::from_secs(5);
-    loop {
-        match adapter.child.try_wait() {
-            Ok(Some(status)) => {
-                assert!(status.success(), "adapter graceful exit failed: {status:?}");
-                break;
-            }
-            Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(5)),
-            _ => {
-                let _ = adapter.child.kill();
-                let _ = adapter.child.wait();
-                panic!("adapter did not exit on quit");
-            }
-        }
-    }
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while pids
-        .iter()
-        .any(|pid| Path::new(&format!("/proc/{pid}")).exists())
-    {
+    while proc_alive(pid) {
         assert!(
             Instant::now() < deadline,
-            "child processes leaked after exit"
+            "timeout waiting for {what} (pid {pid})"
         );
-        thread::sleep(Duration::from_millis(10));
+        thread::sleep(Duration::from_millis(5));
     }
+}
+
+#[cfg(feature = "lab-hooks")]
+fn wait_file_count(path: &Path, needle: &str, count: usize, what: &str) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let text = fs::read_to_string(path).unwrap_or_default();
+        if text.matches(needle).count() >= count {
+            return;
+        }
+        if Instant::now() >= deadline {
+            panic!("timeout waiting for {what}; file={text:?}");
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[cfg(feature = "lab-hooks")]
+fn wait_pid_file(path: &Path, what: &str) -> u32 {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Ok(text) = fs::read_to_string(path) {
+            if let Ok(pid) = text.trim().parse::<u32>() {
+                return pid;
+            }
+        }
+        assert!(Instant::now() < deadline, "timeout waiting for {what}");
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[cfg(feature = "lab-hooks")]
+#[test]
+fn external_adapter_session_owned_exec_survives_adapter_restart_and_shuts_down() {
+    let mut sess = SessionProc::launch_wm(1000, 3000, None);
+    sess.wait_epoch_running(1, T);
+    let base = sess
+        .runtime_dir
+        .join(format!("d225-exec-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    fs::create_dir_all(&base).expect("create D225 exec dir");
+    let start = base.join("start.txt");
+    let pid_file = base.join("child.pid");
+    let tick = base.join("tick.txt");
+    let config_for = |start: &Path, pid: &Path, tick: &Path| {
+        format!(
+            "hl.env(\"PIKES_D225_ENV\", \"d225-secret-value\")\n\
+             hl.bind(\"SUPER + RETURN\", hl.dsp.exec_cmd(\"printf '%s\\\\n' \\\"$PIKES_D225_ENV\\\" >> {tick}\"))\n\
+             hl.on(\"hyprland.start\", function()\n\
+               hl.exec_cmd(\"printf 'start-%s\\\\n' \\\"$PIKES_D225_ENV\\\" >> {start}\")\n\
+               hl.exec_cmd(\"echo $$ > {pid}; exec sleep 30\")\n\
+             end)\n",
+            tick = shell_quote_path(tick),
+            start = shell_quote_path(start),
+            pid = shell_quote_path(pid)
+        )
+    };
+    let config = config_for(&start, &pid_file, &tick);
+    let mut adapter = EvalAdapter::spawn(&sess, "d225exec", &config);
+    wait_file_contains(
+        &start,
+        "start-d225-secret-value",
+        "startup env reaches session child",
+    );
+    let pid = wait_pid_file(&pid_file, "startup child pid");
+    assert!(proc_alive(pid), "startup child must be alive");
+    sess.wait_status(
+        |s| {
+            status_u64(s, "session_exec_spawned") >= 2
+                && status_u64(s, "session_exec_live") >= 1
+                && status_u64(s, "session_env_entries") >= 1
+        },
+        T,
+        "session-owned startup launch",
+    );
+    let spawned_before = sess.val_u64("session_exec_spawned");
+    assert!(!adapter.log_text().contains("d225-secret-value"));
+    assert!(!adapter.log_text().contains("exec sleep 30"));
+
+    // Killing the adapter must not kill applications or replay startup.
+    adapter.kill();
+    sess.wait_status(
+        |s| s.get("adapter_connected") == Some(&"0".to_string()),
+        T,
+        "adapter disconnected",
+    );
+    assert!(proc_alive(pid), "child must survive adapter SIGKILL");
+    assert_eq!(sess.val_u64("session_exec_spawned"), spawned_before);
+    let start_before = fs::read_to_string(&start).expect("read start proof");
+    let pid_before = fs::read_to_string(&pid_file).expect("read pid proof");
+
+    let mut adapter2 = EvalAdapter::spawn(&sess, "d225exec2", &config);
+    adapter2.wait_log_count(
+        "event exec_cmd result=skipped reason=startup",
+        2,
+        "startup launches skipped after adapter restart",
+    );
+    assert!(proc_alive(pid), "child must survive adapter replacement");
+    assert_eq!(sess.val_u64("session_exec_spawned"), spawned_before);
+    assert_eq!(
+        fs::read_to_string(&start).expect("read start proof after restart"),
+        start_before,
+        "startup program must run exactly once"
+    );
+    assert_eq!(
+        fs::read_to_string(&pid_file).expect("read pid proof after restart"),
+        pid_before,
+        "replacement adapter must not launch a second startup child"
+    );
+
+    // Runtime exec remains repeatable and still sees the applied env.
+    shortcut(&sess, MOD_SUPER, 28);
+    wait_file_count(&tick, "d225-secret-value", 1, "first runtime exec");
+    shortcut(&sess, MOD_SUPER, 28);
+    wait_file_count(&tick, "d225-secret-value", 2, "repeat runtime exec");
+    assert_eq!(
+        fs::read_to_string(&tick)
+            .expect("read tick proof")
+            .lines()
+            .filter(|line| *line == "d225-secret-value")
+            .count(),
+        2,
+        "runtime exec must repeat"
+    );
+    assert!(!adapter2.log_text().contains("d225-secret-value"));
+
+    adapter2.quit_graceful();
+    assert!(
+        proc_alive(pid),
+        "child must survive graceful adapter termination"
+    );
     sess.quit();
-    let _ = fs::remove_dir_all(&pids_dir);
+    wait_proc_gone(pid, "session child reaped on clean authority shutdown");
+
+    // A new authority session starts its own lifecycle and runs startup again.
+    let mut sess2 = SessionProc::launch_wm(1000, 3000, None);
+    sess2.wait_epoch_running(1, T);
+    let start2 = base.join("start2.txt");
+    let pid2_file = base.join("child2.pid");
+    let tick2 = base.join("tick2.txt");
+    let config2 = config_for(&start2, &pid2_file, &tick2);
+    let mut adapter3 = EvalAdapter::spawn(&sess2, "d225exec3", &config2);
+    wait_file_contains(
+        &start2,
+        "start-d225-secret-value",
+        "new authority session startup",
+    );
+    let pid2 = wait_pid_file(&pid2_file, "new session startup child pid");
+    assert!(proc_alive(pid2), "new session startup child must be alive");
+    sess2.wait_status(
+        |s| status_u64(s, "session_exec_spawned") >= 2 && status_u64(s, "session_exec_live") >= 1,
+        T,
+        "new authority session owns startup",
+    );
+    adapter3.kill();
+    sess2.quit();
+    wait_proc_gone(pid2, "new session child reaped on shutdown");
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[cfg(feature = "lab-hooks")]
+#[test]
+fn external_adapter_session_exec_admits_more_than_sixteen_and_caps_high() {
+    let mut sess = SessionProc::launch_wm(1000, 3000, None);
+    sess.wait_epoch_running(1, T);
+    let base = sess
+        .runtime_dir
+        .join(format!("d225-cap-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    fs::create_dir_all(&base).expect("create D225 cap dir");
+    let lines = base.join("lines.txt");
+    let config = format!(
+        "hl.on(\"hyprland.start\", function()\n\
+           for i = 1, 24 do\n\
+             hl.exec_cmd(\"echo line-\" .. i .. \" >> {lines}\")\n\
+           end\n\
+         end)\n\
+         hl.on(\"config.reloaded\", function()\n\
+           hl.exec_cmd(\"echo SECRET_D225_MARKER >> {lines}\")\n\
+         end)\n",
+        lines = shell_quote_path(&lines)
+    );
+    let mut adapter = EvalAdapter::spawn(&sess, "d225cap", &config);
+    wait_file_count(&lines, "line-", 24, "twenty-four startup launches");
+    adapter.wait_log_count(
+        "event exec_cmd result=spawned",
+        24,
+        "more than sixteen legitimate launches",
+    );
+    assert_eq!(adapter.log_count("event exec_cmd result=full"), 0);
+    sess.wait_status(
+        |s| status_u64(s, "session_exec_live") == 0,
+        T,
+        "short-lived startup commands reaped",
+    );
+
+    let cap_dir = base.join("cap");
+    fs::create_dir_all(&cap_dir).expect("create capacity dir");
+    let mut pids = Vec::new();
+    for index in 0..128 {
+        let command = format!(
+            "echo $$ > '{}/cap-{index}'; exec sleep 30",
+            cap_dir.display()
+        );
+        let response = sess.ctl(&format!("session-exec {}", hex_arg(&command)));
+        let response = response.trim();
+        assert!(
+            response.starts_with("ok exec pid="),
+            "launch {index} rejected: {response}"
+        );
+        pids.push(
+            response
+                .strip_prefix("ok exec pid=")
+                .and_then(|value| value.parse::<u32>().ok())
+                .expect("launch pid"),
+        );
+    }
+    sess.wait_status(
+        |s| status_u64(s, "session_exec_live") == 128,
+        T,
+        "high-capacity live children",
+    );
+    let full_command = format!("echo FULL_SHOULD_NOT_RUN >> {}", shell_quote_path(&lines));
+    let full = sess.ctl(&format!("session-exec {}", hex_arg(&full_command)));
+    assert_eq!(full.trim(), "err exec full");
+
+    adapter.reload("d225cap2", &config);
+    adapter.wait_log_contains(
+        "event exec_cmd result=full bytes=",
+        "adapter observes explicit full rejection",
+    );
+    assert_eq!(adapter.log_count("event exec_cmd result=full"), 1);
+    assert!(!adapter.log_text().contains("SECRET_D225_MARKER"));
+    assert!(!adapter.log_text().contains("FULL_SHOULD_NOT_RUN"));
+    assert!(!fs::read_to_string(&lines)
+        .expect("read launch proof")
+        .contains("SECRET_D225_MARKER"));
+    assert!(!fs::read_to_string(&lines)
+        .expect("read launch proof")
+        .contains("FULL_SHOULD_NOT_RUN"));
+
+    adapter.kill();
+    sess.quit();
+    for pid in pids {
+        wait_proc_gone(pid, "capacity child reaped on shutdown");
+    }
+    let _ = fs::remove_dir_all(&base);
 }
 
 #[cfg(feature = "lab-hooks")]
@@ -7698,6 +8087,29 @@ impl EvalAdapter {
 
     fn log_text(&self) -> String {
         fs::read_to_string(&self.log).unwrap_or_default()
+    }
+
+    fn kill(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+
+    fn quit_graceful(&mut self) {
+        self.send_stdin("quit");
+        let deadline = Instant::now() + T;
+        loop {
+            match self.child.try_wait() {
+                Ok(Some(_)) => return,
+                Ok(None) if Instant::now() < deadline => {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                _ => {
+                    let _ = self.child.kill();
+                    let _ = self.child.wait();
+                    return;
+                }
+            }
+        }
     }
 
     fn wait_log_contains(&self, needle: &str, what: &str) {

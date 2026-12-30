@@ -59,7 +59,7 @@ Rows group related consumer edges for readability. Each must become individual c
 |---|---|---|---|
 | S01 | default/wayland-sessions/omarchy.desktop:4; default/splash/login-session:10; default/uwsm/env.d/10-omarchy | B/E R: correct session executable, UWSM integration and runtime env, desktop identity used by existing consumers | O: fresh guest session, desktopReady, terminal, DBus activation, logout |
 | S02 | install/login/greetd.sh; bin/omarchy-system-login; default/splash/greeter:35; greeter.lua:55–56; login-session.env | B/E/A R: greeter launches compositor/config and Quickshell; exit hands control back to greetd; PAM/logind identity and authenticated desktop start | O: disposable virtual guest with test user, correct wrong-password refusal and authenticated handoff; no host login |
-| S03 | default/hypr/autostart.lua; config/hypr/autostart.lua; omarchy-launch-shell | B/E R: session-start event once; DBus/systemd env, shell, provision tasks, monitor watcher, drive automount, hooks | P D215 bounded external-adapter startup contract: `hyprland.start` fires exactly once per initial successful install/start after the first live snapshot (initial `monitor.added` precedes it; reload only `config.reloaded`; reconnecting adapter is a fresh config load), load-time `hl.env` entries are validated/reported/applied to adapter-spawned children (pinned config 19 envs, 0 rejected), runtime `hl.exec_cmd` executes bounded commands with lock/child-limit/process-group/env handling, and the unmodified pinned autostart is proven isolated via private recording stubs (9 commands in order, 14 stub invocations, no reload replay, no duplicate shell in composite working-day/omarchy/usability scenarios); O real session-level DBus/systemd env, provision tasks, monitor watcher, drive automount, hooks, shell and startup side effects complete in a disposable guest; renderer replacement must not rerun startup |
+| S03 | default/hypr/autostart.lua; config/hypr/autostart.lua; omarchy-launch-shell | B/E R: session-start event once; DBus/systemd env, shell, provision tasks, monitor watcher, drive automount, hooks | P D215 bounded external-adapter startup contract: `hyprland.start` fires exactly once per initial successful install/start after the first live snapshot (initial `monitor.added` precedes it; reload only `config.reloaded`; reconnecting adapter emits its own startup event, but D225 authority per-session startup-index dedup prevents application/startup replay), load-time `hl.env` entries are validated/reported/synchronized to the session env store and applied to authority-spawned children (pinned config 19 envs, 0 rejected), runtime `hl.exec_cmd` executes bounded commands through authority `session-exec` with lock/explicit-full/spawn-failure/process-group/env handling, and the unmodified pinned autostart is proven isolated via private recording stubs (9 commands in order, 14 stub invocations, no reload replay, no duplicate shell in composite working-day/omarchy/usability scenarios); O real session-level DBus/systemd env, provision tasks, monitor watcher, drive automount, hooks, shell and startup side effects complete in a disposable guest; renderer replacement must not rerun startup |
 | S04 | bin/omarchy-restart-shell; shell/startup-cover.qml; shell/restart-cover.qml; shell/services/BackgroundIntro.qml | B/E/W R: instance signature, startup/restart-cover.sock, safe capture, readiness and transition, restore shell state | P shell brings up/recovery; O actual restart-cover/stock command workflow |
 | S05 | bin/omarchy-shell; shell/shell.qml; docs/omarchy-shell.md | E/B R: retain stock Quickshell IPC methods, plugin messages, applyTheme and readiness; no substitute shell | P direct qs ipc; O actual omarchy-shell utility, all plugins/IPC |
 | S06 | default/libalpm/hooks/{10-omarchy-hyprland-reload-pause,90-omarchy-hyprland-reload-resume}.hook; bin/omarchy-hyprland-reload-guard | B R: /usr/bin/hyprctl, --instance, instances pid/signature, options, pause/resume config transaction under correct user identity | O: actual package transaction in disposable bounded guest; no wrong-session mutation |
@@ -996,3 +996,34 @@ PASS; `lock-court-1798662036` 4/0; `lua-adapter-court-1798662041` 7/0;
 `oom_kill=0`, no authority/schema/dependency change (`field_count=76`). See
 `docs/decisions.md` D224, `docs/evidence.md` D224 and `docs/contracts.md`
 §120.
+
+**D225 session-owned application launch and startup lifecycle update:** the
+session authority now owns application lifetimes, correcting the D215
+adapter-owned-kill and startup-replay semantics. Generic
+`session-exec`/`session-env` control primitives (`src/session/exec.rs`,
+`control.rs`, `adapter_ipc.rs`) supervise up to 128 live `sh -c` children with
+null stdio, process group 0, nonblocking reap, explicit
+`err exec full|spawn_failed|invalid|usage|locked`, a bounded session env
+overlay committed only on accepted install/reload activation (runtime
+`hl.env` updates over `session-env`), per-session startup-index dedup
+(1..=4096) so reconnecting/restarted adapters skip completed startup launches
+while runtime `exec_cmd`/aliases remain repeatable and a new authority
+session runs startup again, and clean authority-shutdown TERM/KILL cleanup.
+The external Lua adapter removes `MAX_CHILDREN=16`, child ownership and
+kill-on-exit/`Drop`; adapter exit/replacement/reload never kills desktop
+applications or repeats startup; rejections/full/spawn failures are explicit
+bounded logs without raw command/env values. Bounded lab:
+`doctor-1798664347` PASS; `fmt-fix-1798664350`/`fmt-1798664354`/
+`clippy-1798664358` PASS; focused `shell-1798664402` 76/0;
+`test-1798664417` 897/0/57; `working-day-court-1798664534`/`-1798664571`
+34/12/6/0 across 52; `omarchy-court-1798664599` 8/1 pre-existing shell-layer
+remap flake then `-1798664691`/`-1798664780`/`-1798664868` three consecutive
+9/0; `usability-court-1798664960` PASS; `lock-court-1798664972` 4/0;
+`lua-adapter-court-1798664975` 7/0; `budget-1798664994` PASS (authority
+48,113/48,500 SLOC, `session/mod.rs` raw 6,920/6,920, adapter 12,474/12,650,
+deployment 67,053/67,800, deliberate measured authority binary ceiling
+revision 4,470,000 -> 4,610,000 B stripped / 38,100,000 -> 39,000,000 B
+diagnostic unstripped); `footprint-1798665066` `budget_verdict=yes`; all
+oom_kill=0, `field_count=76`, deps 64/70/125, no new crate/image/daemon. See
+`docs/contracts.md` §121, `docs/decisions.md` D225 and `docs/evidence.md`
+D225.

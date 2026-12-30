@@ -66,6 +66,72 @@ pub struct OmarchyStubs {
     pub record: PathBuf,
 }
 
+/// Seed the authority's per-session base environment for a private fixture
+/// (replaces the old adapter-inherited child environment). Values are hex
+/// encoded so spaces/colons survive the bounded `session-env` control line.
+pub fn configure_session_env(
+    sess: &SessionProc,
+    home: &Path,
+    bin_dir: &Path,
+    omarchy_path: &Path,
+    shell: &Path,
+) {
+    let display = sess
+        .socket_path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("wayland-0")
+        .to_string();
+    let path = format!(
+        "{}:{}/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+        bin_dir.display(),
+        omarchy_path.display()
+    );
+    let entries = [
+        ("PATH", path),
+        ("HOME", home.to_string_lossy().to_string()),
+        (
+            "XDG_CONFIG_HOME",
+            home.join(".config").to_string_lossy().to_string(),
+        ),
+        (
+            "XDG_STATE_HOME",
+            home.join(".local/state").to_string_lossy().to_string(),
+        ),
+        (
+            "XDG_CACHE_HOME",
+            home.join(".cache").to_string_lossy().to_string(),
+        ),
+        (
+            "XDG_DATA_HOME",
+            home.join(".local/share").to_string_lossy().to_string(),
+        ),
+        (
+            "XDG_RUNTIME_DIR",
+            sess.runtime_dir.to_string_lossy().to_string(),
+        ),
+        ("WAYLAND_DISPLAY", display),
+        ("XDG_CURRENT_DESKTOP", "Hyprland".to_string()),
+        ("OMARCHY_PATH", omarchy_path.to_string_lossy().to_string()),
+        ("SHELL", shell.to_string_lossy().to_string()),
+        ("LANG", "C.UTF-8".to_string()),
+        ("LC_ALL", "C.UTF-8".to_string()),
+        ("TMPDIR", "/tmp".to_string()),
+    ];
+    for (name, value) in entries {
+        let hex: String = if value.is_empty() {
+            "-".to_string()
+        } else {
+            value.bytes().map(|byte| format!("{byte:02x}")).collect()
+        };
+        let response = sess.ctl(&format!("session-env {name} {hex}"));
+        assert!(
+            response.starts_with("ok env"),
+            "session-env {name} failed: {response}"
+        );
+    }
+}
+
 /// Build a private Omarchy root mirror under `base`: every top-level entry of
 /// `/usr/share/omarchy` is symlinked except `bin`, whose non-stubbed entries
 /// are symlinked individually and whose startup command names are replaced by

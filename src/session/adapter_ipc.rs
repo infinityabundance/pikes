@@ -9,7 +9,7 @@
 //! is dropped and counted while native bindings and the last-known-good
 //! binding table remain active.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::fmt::Write as _;
 use std::io::{Read, Write};
 use std::net::Shutdown;
@@ -20,6 +20,10 @@ use std::time::{Duration, Instant};
 
 use rustix::net::sockopt::socket_peercred;
 
+use super::exec::{
+    valid_env_name, valid_env_value, MAX_ENV_ENTRIES, MAX_ENV_NAME_BYTES, MAX_ENV_TOTAL_BYTES,
+    MAX_ENV_VALUE_BYTES,
+};
 use super::wayland::{SEAT_REPEAT_DELAY, SEAT_REPEAT_RATE};
 use super::{SessionLockPhase, SessionState, StateError};
 use crate::core::bindings::{
@@ -37,7 +41,7 @@ use crate::core::wm::{
 use crate::core::{SurfaceKey, MAX_SURFACE_DIM};
 
 const SOCKET_NAME: &str = "adapter.sock";
-const MAX_ADAPTER_LINE_BYTES: usize = 1024;
+const MAX_ADAPTER_LINE_BYTES: usize = 1200;
 const MAX_ADAPTER_WRITE_BUF: usize = 8192;
 const MAX_ADAPTER_LINES_PER_SERVICE: usize = 16;
 const BINDING_REPEAT_DELAY_MS: u64 = SEAT_REPEAT_DELAY as u64;
@@ -202,6 +206,7 @@ struct PendingInstall {
     expected: usize,
     records: Vec<BindingRecord>,
     config: Vec<(String, String)>,
+    env: BTreeMap<String, String>,
     action: Option<String>,
     rule_count: Option<usize>,
     reload: Option<u64>,
@@ -212,6 +217,7 @@ struct ReadyInstall {
     token: u64,
     records: Vec<BindingRecord>,
     config: WmConfig,
+    env: BTreeMap<String, String>,
     action: Option<String>,
     rule_count: Option<usize>,
     /// `Some(0)` marks an adapter-local reload candidate; `Some(token)` binds
@@ -561,6 +567,7 @@ pub(super) struct AdapterBridge {
     connection: Option<AdapterConnection>,
     bindings: BindingTable,
     config: WmConfig,
+    env: BTreeMap<String, String>,
     action: Option<String>,
     ready: Option<ReadyInstall>,
     staged: Option<ReadyInstall>,
@@ -623,6 +630,7 @@ impl AdapterBridge {
             connection: None,
             bindings: BindingTable::new(),
             config: WmConfig::default(),
+            env: BTreeMap::new(),
             action: None,
             ready: None,
             staged: None,
@@ -976,6 +984,10 @@ impl AdapterBridge {
         self.bindings.record_count()
     }
 
+    pub(super) fn active_env(&self) -> &BTreeMap<String, String> {
+        &self.env
+    }
+
     pub(super) fn bindings_defaults_active(&self) -> bool {
         !self.bindings.is_installed()
     }
@@ -994,6 +1006,7 @@ impl AdapterBridge {
         match self.bindings.install(ready.records) {
             Ok(summary) => {
                 self.config = ready.config;
+                self.env = ready.env;
                 self.action = action;
                 self.rule_count = ready.rule_count.unwrap_or(0);
                 self.installs_ok = self.installs_ok.saturating_add(1);
@@ -1068,6 +1081,7 @@ impl AdapterBridge {
         match self.bindings.install(ready.records) {
             Ok(summary) => {
                 self.config = ready.config;
+                self.env = ready.env;
                 self.action = action;
                 self.rule_count = ready.rule_count.unwrap_or(0);
                 self.installs_ok = self.installs_ok.saturating_add(1);
@@ -1641,6 +1655,7 @@ impl AdapterBridge {
                 Some(
                     "rec"
                         | "cfg"
+                        | "env"
                         | "action"
                         | "end"
                         | "install"
@@ -1720,6 +1735,7 @@ impl AdapterBridge {
                         expected,
                         records: Vec::with_capacity(expected.min(MAX_BINDINGS)),
                         config: Vec::new(),
+                        env: BTreeMap::new(),
                         action: None,
                         rule_count: None,
                         reload,
@@ -1844,6 +1860,48 @@ impl AdapterBridge {
                     .config
                     .push((parts[1].to_string(), parts[2].to_string()));
             }
+            Some("env") => {
+                let Some(pending) = self
+                    .connection
+                    .as_mut()
+                    .and_then(|conn| conn.pending.as_mut())
+                else {
+                    self.finish_rejected(0, "no_install");
+                    return;
+                };
+                if pending.error.is_some() {
+                    return;
+                }
+                let name = parts.get(1).copied().unwrap_or("");
+                if parts.len() != 3 || !valid_env_name(name) || name.len() > MAX_ENV_NAME_BYTES {
+                    pending.error = Some("invalid_env");
+                    return;
+                }
+                let Some(value) = decode_hex_text(parts[2], MAX_ENV_VALUE_BYTES, true) else {
+                    pending.error = Some("invalid_env");
+                    return;
+                };
+                if !valid_env_value(&value) {
+                    pending.error = Some("invalid_env");
+                    return;
+                }
+                let previous = pending
+                    .env
+                    .get(name)
+                    .map_or(0, |existing| name.len() + existing.len());
+                let total: usize = pending
+                    .env
+                    .iter()
+                    .map(|(key, value)| key.len() + value.len())
+                    .sum();
+                if (!pending.env.contains_key(name) && pending.env.len() >= MAX_ENV_ENTRIES)
+                    || total - previous + name.len() + value.len() > MAX_ENV_TOTAL_BYTES
+                {
+                    pending.error = Some("invalid_env");
+                    return;
+                }
+                pending.env.insert(name.to_string(), value);
+            }
             Some("action") => {
                 let Some(pending) = self
                     .connection
@@ -1933,6 +1991,7 @@ impl AdapterBridge {
                     token: pending.token,
                     records: pending.records,
                     config,
+                    env: pending.env,
                     action: pending.action,
                     rule_count: pending.rule_count,
                     reload: pending.reload,
@@ -1984,6 +2043,7 @@ impl AdapterBridge {
             "adapter_action_installed={}",
             u8::from(self.action.is_some())
         );
+        let _ = writeln!(out, "adapter_env_entries={}", self.env.len());
         let _ = writeln!(out, "adapter_dispatch_queued={}", self.dispatch_queued);
         let _ = writeln!(out, "adapter_dispatch_dropped={}", self.dispatch_dropped);
         let _ = writeln!(out, "adapter_key_queued={}", self.key_queued);
@@ -2111,7 +2171,9 @@ impl SessionState {
         match action {
             BindingAction::Native(command) => self.wm_handle_command(command),
             BindingAction::DispatchAlias(alias) => {
-                let _ = self.adapter.dispatch_alias(&alias);
+                if self.adapter.dispatch_alias(&alias) && allow_locked {
+                    self.session_exec.grant_locked_dispatch();
+                }
             }
             BindingAction::GlobalShortcut(target) => {
                 let fired = if allow_locked {
@@ -2279,6 +2341,10 @@ impl SessionState {
             self.adapter.reject_staged(token, reason);
             return;
         };
+        if !self.session_exec.can_apply_config_env(&ready.env) {
+            self.adapter.reject_staged(token, "env_limit");
+            return;
+        }
         let config = ready.config;
         if let Some(reason) = self.reload_precheck(config) {
             self.adapter.reject_staged(token, reason);
@@ -2306,7 +2372,12 @@ impl SessionState {
                 }
             }
         }
-        if self.adapter.commit_staged(ready).is_err() && changed {
+        let committed = self.adapter.commit_staged(ready).is_ok();
+        if committed {
+            self.session_exec
+                .apply_config_env(self.adapter.active_env());
+        }
+        if !committed && changed {
             // The validated binding table install is unreachable after the
             // stage check; restore the previous WM config so both sides stay
             // last-known-good if it ever fails.
@@ -2322,6 +2393,10 @@ impl SessionState {
     /// changes are rejected together with their bindings (last-known-good
     /// table and style remain); bindings-only installs touch no scene.
     fn admit_adapter_install(&mut self, ready: ReadyInstall) {
+        if !self.session_exec.can_apply_config_env(&ready.env) {
+            self.adapter.reject_ready(ready.token, "env_limit");
+            return;
+        }
         let config = ready.config;
         if self.adapter.reload_pending()
             && (self.core.lock_active() || self.lock_phase != SessionLockPhase::Unlocked)
@@ -2364,6 +2439,8 @@ impl SessionState {
             }
         }
         self.adapter.commit_ready(ready);
+        self.session_exec
+            .apply_config_env(self.adapter.active_env());
     }
 
     /// Deliver finished reload outcomes to waiting private control clients.
@@ -2400,6 +2477,7 @@ impl SessionState {
         let was_connected = self.adapter.connection_active();
         self.adapter.service();
         if self.adapter.disconnect_count() > before_disconnects && was_connected {
+            self.session_exec.clear_locked_grants();
             self.release_all_adapter_keys();
             self.fallback_all_pending_maps(PolicyFallback::Disconnected);
         }
@@ -2422,6 +2500,8 @@ impl SessionState {
         }
         let ok_delta = self.adapter.installs_ok().saturating_sub(before_ok);
         if ok_delta > 0 {
+            self.session_exec
+                .apply_config_env(self.adapter.active_env());
             self.clear_binding_input_state();
             self.fallback_all_pending_maps(PolicyFallback::Reload);
         }
