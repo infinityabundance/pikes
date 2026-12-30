@@ -15996,3 +15996,89 @@ integration or model is implemented.
   0/2; any test/evidence claims lock truth from stale snapshots; or any
   budget/footprint/validation artifact is cited without fresh 16 GiB lab
   evidence.
+
+## D206 — Explicit reload commit and adapter runtime activation boundaries
+
+- **P0 fix.** D203 committed the authority binding table/config before the
+  adapter swapped runtime and reported `reload_ok`; a failure in that window
+  could return a plain rejected reload while new configuration was already
+  active at the authority. D206 replaces that single boundary with explicit
+  `validated/staged` -> adapter `activate` -> authority atomic commit ->
+  adapter `active` activation acknowledgement -> settled.
+- **State machine and protocol v5.** Private adapter handshake is `hello 5`
+  (v3/v4 rejected). Non-reload startup installs retain `install <I> <N>` and
+  immediate commit. Reload candidates carry `reload` in the bounded install
+  header (`install <I> <N> reload <R>`, `R=0` local or positive authority
+  token). Authority validates/checks the candidate without visible state
+  change and replies `ok stage token=I records=... native=... aliases=...
+  defaults=... action=...`; adapter keeps the old runtime active and sends
+  `activate I`; authority rechecks lock/override/deferred/WM admission and
+  commits bindings/config/action/rule count/WM config atomically (rolling
+  back the previous WM config if the unreachable binding-install error
+  occurs), replying `ok install token=I gen=G ...`; adapter swaps runtime,
+  cancels old timers/callbacks/queues, increments generation, fires
+  `config.reloaded` exactly once and sends `active I R`. Success ctl result
+  is `ok reload activated gen=G`. Local reloads use `R=0` with the same
+  bounded 4000 ms deadline and no ctl outcome.
+- **Explicit partial status and rollback.** All pre-commit failures
+  (validation, stage/activate lock or deferred checks, worker recovery,
+  staged disconnect/deadline, adapter-reported error) clear staged state and
+  preserve last-known-good bindings/config/runtime; no partial install and no
+  `config.reloaded`. After authority commit, activation acknowledgement
+  timeout/disconnect/adapter error is never a plain rejection: it resolves
+  `err reload committed_activation_failed`, sets
+  `config_error=committed_activation_failed`, `adapter_reload_partial=1` and
+  bounded `adapter_reload_partial_cause` (e.g. `reload_timeout`,
+  `adapter_disconnected`, `lua_error`). Worker SIGKILL in the committed phase
+  does not cancel the transaction; late `active` completes it successfully.
+  Status exposes `adapter_reload_phase` and
+  `adapter_reloads_{staged,committed,activated,partial,rolled_back}`;
+  `hyprctl reload`/`configerrors` render the explicit
+  `committed_activation_failed` code.
+- **Tests (deterministic boundaries, no timing luck).** Added controlled
+  fake-adapter matrix `authority_reload_stage_commit_activation_fault_matrix`
+  in `tests/compat_lua_adapter.rs` (invalid candidate before stage, staged +
+  worker SIGKILL rollback, staged + lock reject, staged + disconnect, local
+  success/abort, committed + deadline explicit partial, committed +
+  disconnect, committed + adapter error, committed + worker SIGKILL
+  completion, malformed/stale/reconnect convergence). Added real Lua 5.5.1
+  court `external_real_lua_reload_fault_boundaries` with lab-hooks fault
+  points (`prepare_error`, `staged_error`, `staged_exit`, `committed_exit`)
+  deterministically injected via a one-shot runtime-dir sentinel; production
+  builds exclude hooks. Updated all protocol handshake tests to v5 and kept
+  D203 real Lua/hyprctl/hostile/malformed/lock/worker-recovery courts green.
+- **Fresh 16 GiB lab evidence (sequential; all oom_kill=0, swap=0, cpus=2,
+  pids=256).** `doctor-1798592886` PASS (`memory.max=17179869184`);
+  `lua-adapter-court-1798594033` PASS 4/0; `usability-court-1798594050` and
+  `-1798594064` PASS; `working-day-court-1798594123` and `-1798594358` PASS
+  **28/12/6/0 across 46** (intermittent D199 pinned-window exact-pixel flake
+  observed on `-1798594078`/`-1798594153`/`-1798594192` with exact layout but
+  stale pixel; passed on two later runs, same pre-existing flake documented
+  in D205); `omarchy-court-1798594242` PASS 9/0;
+  `lock-court-1798594345` PASS 4/0; `wm-court-1798594351` PASS 2/0;
+  `capture-court-1798594355` PASS 1/0; full `test-1798593965` PASS **673
+  passed / 0 failed / 53 ignored** (peak 149,127,168 B, oom 0);
+  `budget-1798594389` PASS (peak 1,212,354,560 B, oom 0): authority
+  **47,164/47,600 SLOC** in 49 files, `session/mod.rs` raw **6,827/6,920**,
+  adapter Rust **9,206/9,300**, Lua shim 1,797/1,835, renderer 2,032/2,075,
+  nested 1,268/1,300, client presentation 3,166/3,300, deployment
+  **62,836/63,400** SLOC; `footprint-1798594457` `budget_verdict=yes` (peak
+  89,051,136 B, oom 0): authority unstripped 37,688,952/38,100,000 B,
+  stripped 4,433,552/4,470,000 B; deployment stripped 6,056,600/6,140,000 B;
+  Lua adapter 4,672,384/4,750,000 B and 989,096/1,048,576 B; Hyprland adapter
+  2,525,184/2,575,000 B and 633,952/647,000 B; deps 64/70/125; diagnose schema
+  unchanged (`field_count=76`, `prod_diagnose_bytes=1815`).
+- **Deliberate measured budget revisions.**
+  `SOURCE_TOTAL_SLOC_BUDGET` 47,050 -> 47,600 (measured 47,164, 436 headroom
+  ~0.9%) and `ADAPTER_RUST_SLOC_BUDGET` 9,190 -> 9,300 (measured 9,206, 94
+  headroom ~1.0%) for the explicit reload state machine, protocol v5 strict
+  parsers and post-commit diagnostics. Binary/deployment/focused ceilings were
+  not raised; no code was moved/excluded, no Lua file was split, no crate or
+  dependency was added, and no diagnose schema changed.
+- **Reverse if:** any post-commit failure is reported as a plain rejection/
+  `reload_timeout`; a pre-commit rejection mutates active bindings/WM state;
+  accepted success lacks matching authority/adapter generation or fires
+  `config.reloaded` more than once; worker recovery cancels a committed
+  transaction or an explicit partial status is hidden from `configerrors`;
+  protocol v4 remains accepted; or any evidence is cited without a fresh
+  16 GiB lab artifact.

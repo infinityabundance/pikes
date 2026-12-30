@@ -7,8 +7,8 @@
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
-pub const ADAPTER_PROTOCOL_VERSION: u32 = 4;
-pub const HELLO_LINE: &str = "hello 4\n";
+pub const ADAPTER_PROTOCOL_VERSION: u32 = 5;
+pub const HELLO_LINE: &str = "hello 5\n";
 pub const MAX_BINDINGS: usize = 1024;
 pub const MAX_ALIAS_BYTES: usize = 64;
 pub const MAX_GLOBAL_TARGET_BYTES: usize = MAX_GLOBAL_TARGET_PART_BYTES * 2 + 1;
@@ -2280,8 +2280,31 @@ pub fn encode_install(token: u64, translation: &Translation) -> String {
 }
 
 pub fn encode_install_with_rules(token: u64, translation: &Translation, rules: usize) -> String {
+    encode_install_with_rules_reload(token, translation, rules, None)
+}
+
+/// Encode a candidate install. Reload candidates carry the closed `reload <token>`
+/// marker (`0` for an adapter-local reload) so the authority stages them without
+/// activating until the explicit activation handshake completes.
+pub fn encode_install_with_rules_reload(
+    token: u64,
+    translation: &Translation,
+    rules: usize,
+    reload: Option<u64>,
+) -> String {
     let mut out = String::new();
-    let _ = writeln!(out, "install {token} {}", translation.bindings.len());
+    match reload {
+        Some(reload_token) => {
+            let _ = writeln!(
+                out,
+                "install {token} {} reload {reload_token}",
+                translation.bindings.len()
+            );
+        }
+        None => {
+            let _ = writeln!(out, "install {token} {}", translation.bindings.len());
+        }
+    }
     for binding in &translation.bindings {
         let _ = write!(out, "rec {} {} ", binding.modifiers, binding.keycode);
         match &binding.action {
@@ -2317,14 +2340,19 @@ pub fn parse_hello_response(line: &str) -> Result<(), String> {
         .ok_or_else(|| format!("unexpected hello response: {}", truncate(trimmed, 128)))
 }
 
-pub fn parse_install_response(line: &str) -> Result<InstallResponse, String> {
-    let trimmed = line.trim();
-    if let Some(reason) = trimmed.strip_prefix("err ") {
-        return Err(truncate(reason, 128));
-    }
-    let rest = trimmed
-        .strip_prefix("ok install ")
-        .ok_or_else(|| format!("unexpected install response: {}", truncate(trimmed, 128)))?;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StageResponse {
+    pub token: u64,
+    pub records: usize,
+    pub native: usize,
+    pub aliases: usize,
+    pub action: bool,
+    pub defaults_active: bool,
+}
+
+type ParsedInstallFields = (u64, Option<u64>, usize, usize, usize, bool, bool);
+
+fn parse_install_fields(rest: &str, with_generation: bool) -> Result<ParsedInstallFields, String> {
     let mut token = None;
     let mut generation = None;
     let mut records = None;
@@ -2341,7 +2369,7 @@ pub fn parse_install_response(line: &str) -> Result<InstallResponse, String> {
             .map_err(|_| "malformed install response number".to_string())?;
         match key {
             "token" => token = Some(parsed),
-            "gen" => generation = Some(parsed),
+            "gen" if with_generation => generation = Some(parsed),
             "records" => records = Some(parsed as usize),
             "native" => native = Some(parsed as usize),
             "aliases" => aliases = Some(parsed as usize),
@@ -2350,14 +2378,55 @@ pub fn parse_install_response(line: &str) -> Result<InstallResponse, String> {
             _ => return Err("unknown install response field".to_string()),
         }
     }
+    Ok((
+        token.ok_or_else(|| "missing install token".to_string())?,
+        generation,
+        records.ok_or_else(|| "missing install records".to_string())?,
+        native.ok_or_else(|| "missing install native".to_string())?,
+        aliases.ok_or_else(|| "missing install aliases".to_string())?,
+        action.unwrap_or(false),
+        defaults.ok_or_else(|| "missing install defaults".to_string())?,
+    ))
+}
+
+pub fn parse_install_response(line: &str) -> Result<InstallResponse, String> {
+    let trimmed = line.trim();
+    if let Some(reason) = trimmed.strip_prefix("err ") {
+        return Err(truncate(reason, 128));
+    }
+    let rest = trimmed
+        .strip_prefix("ok install ")
+        .ok_or_else(|| format!("unexpected install response: {}", truncate(trimmed, 128)))?;
+    let (token, generation, records, native, aliases, action, defaults_active) =
+        parse_install_fields(rest, true)?;
     Ok(InstallResponse {
-        token: token.ok_or_else(|| "missing install token".to_string())?,
+        token,
         generation: generation.ok_or_else(|| "missing install generation".to_string())?,
-        records: records.ok_or_else(|| "missing install records".to_string())?,
-        native: native.ok_or_else(|| "missing install native".to_string())?,
-        aliases: aliases.ok_or_else(|| "missing install aliases".to_string())?,
-        action: action.unwrap_or(false),
-        defaults_active: defaults.ok_or_else(|| "missing install defaults".to_string())?,
+        records,
+        native,
+        aliases,
+        action,
+        defaults_active,
+    })
+}
+
+/// Parse the authority's explicit staged acknowledgement `ok stage token=...`.
+/// No generation is assigned until the authority commits after activation is
+/// requested; staged candidates leave active bindings/config untouched.
+pub fn parse_stage_response(line: &str) -> Result<StageResponse, String> {
+    let trimmed = line.trim();
+    let rest = trimmed
+        .strip_prefix("ok stage ")
+        .ok_or_else(|| format!("unexpected stage response: {}", truncate(trimmed, 128)))?;
+    let (token, _, records, native, aliases, action, defaults_active) =
+        parse_install_fields(rest, false)?;
+    Ok(StageResponse {
+        token,
+        records,
+        native,
+        aliases,
+        action,
+        defaults_active,
     })
 }
 

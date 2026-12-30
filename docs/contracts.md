@@ -6114,7 +6114,8 @@ no nested/physical session evidence.
   for new socket readiness; incomplete lines wait normally for more data. No
   busy spin (zero-timeout only while a complete buffered line exists), no
   blocking, and other events are dispatched between batches. Protocol:
-  `hello 4` → `ok hello` (v3 rejected; protocol v4 includes D195 bounded
+  `hello 5` → `ok hello` (v3/v4 rejected; protocol v5 adds D206 staged
+  reload/activate/active handshake and includes D195 bounded
   closed `action universal_paste <alias>` install record and optional
   `action=0|1` ack field, §96, and D196 optional staged `cfg window.rules <n>`
   (0..512, parsed outside the ≤16 WmConfig `cfg` entries and never mutating
@@ -11907,15 +11908,17 @@ accelerated paths.
 
 ## 96. Closed `o.universal_paste` dispatch through installed callback action (D195)
 
-- **Closed shim symbol and protocol v4.** The single external Lua shim
+- **Closed shim symbol and protocol v4 (bumped to v5 by D206).** The single external Lua shim
   (`src/compat_adapter/hl_shim.lua`) inspects the global `o` table only after
   successful pinned config load; when `o.universal_paste` is a function it
   interns it with the existing `alloc_callback` and emits exactly one closed
   record `symbol\tuniversal_paste\t<id>`. No other symbol name is emitted;
   missing/non-function means the action is unavailable; candidate reload
   replaces the shim report so old mappings clear; malformed/duplicate/zero/
-  out-of-range ids fail closed in the parser. Private adapter protocol
-  version is **4**: `hello 4` (v3 -> `err unsupported_protocol`);
+  out-of-range ids fail closed in the parser. D195 introduced private adapter
+  protocol **4**: `hello 4`; D206 bumps it to **5**: `hello 5` (v3/v4 ->
+  `err unsupported_protocol`) with staged reload/activate/active activation
+  (§107);
   `ShimReport.universal_paste: Option<u32>` is parsed strictly (exact three
   tab fields, only `universal_paste`, nonzero u32 <= `MAX_CALLBACKS`,
   duplicate/unknown/malformed rejected). Translation emits closed
@@ -12026,7 +12029,8 @@ accelerated paths.
   last-matching-rule-wins; unsupported counts from matching rules sum. Invalid
   tag specs/matcher failures reject the rule and count `rules_rejected`.
 - **Private adapter policy wire (v4 extension).** The existing bounded
-  adapter socket keeps handshake v4 (`hello 4`); an adapter without the new
+  adapter socket uses handshake v5 (`hello 5`; v4 at D196, bumped by D206);
+  an adapter without the new
   optional `cfg window.rules <n>` capability never receives policy queries and
   maps default immediately. D196 adds closed bounded lines:
   `policy? <token> <generation> <workspace> <class-hex> <title-hex>`
@@ -12333,7 +12337,8 @@ accelerated paths.
   ok=N error=N`, `callback_error id=N event=<name> error=N`,
   `callback_missing` and `callback_queued` lines without raw Lua messages,
   titles, classes, payloads or text. The authority-facing adapter control
-  protocol remains v4 (`hello 4`, no bump required); the v2 state line is the
+  protocol remained v4 at D200 (`hello 4`; D206 later bumps to v5); the v2
+  state line is the
   private paired adapter-to-shim format and its shim output/record assertions
   were updated together in tests.
 - **Bounded event generation and ordering (`state.rs` + adapter).** Snapshot
@@ -12637,7 +12642,9 @@ accelerated paths.
   (Python, never run) and `default/agents/skills/omarchy/hyprland.md:24-25` /
   `SKILL.md:213` expect plain `hyprctl reload` followed by `hyprctl
   configerrors`; no pinned `-j configerrors` consumer exists. No new crate,
-  daemon, protocol version (v4) or diagnose schema field (`field_count=76`).
+  daemon or diagnose schema field (`field_count=76`); D206 later bumps the
+  private adapter protocol to v5 with explicit staged/commit/activation
+  boundaries (§107).
 - **Shim and adapter surface.** The external `pikes-compat-hypr` adapter
   accepts only exact socket requests `reload` and `configerrors`; the
   `hyprctl` shim accepts exact `reload` and `configerrors` commands (no
@@ -12651,60 +12658,62 @@ accelerated paths.
   `configerrors` prints empty stdout exit 0 when clean or one bounded
   `config error: <code>\n` line when the last reload/install failed, with
   no raw config contents, paths or secrets.
-- **Authority reload transaction.** `session/control.rs` `omarchy-reload`
-  rejects extra args (`err usage`), rejects while locked or lock phase is
-  not Unlocked without changing lock state/isolation (`err reload locked`,
-  truthful `config_error=locked`), else calls `adapter.begin_reload(now)`:
-  requires connected adapter with installed bindings
-  (`adapter_disconnected`/`adapter_unavailable`/`adapter_busy`), allows at
-  most one in flight (duplicates `err reload busy`), sends exactly one
-  bounded `reload <token>` line (strict positive token parser) and records
-  a 4000 ms deadline (`RELOAD_DEADLINE_MS`), with the waiting control
-  connection bounded at 5000 ms and skipped reads while pending; the async
-  bridge never blocks input, presentation, lock or other control handling.
-  Worker failure cancels with `worker_recovering`, adapter disconnect fails
-  pending with `adapter_disconnected`, and a pending install after
-  cancel/replace is rejected `reload_cancelled`; stale/malformed/late
-  outcomes are rejected/counted, at most 4 bounded outcomes are retained,
-  and pending/requested/ok/rejected/stale/malformed/config_error counters
-  appear in status. `omarchy-configerrors` rejects extra args and returns
+- **Authority reload transaction (D206 boundary semantics).**
+  `session/control.rs` `omarchy-reload` rejects extra args (`err usage`)
+  and locked/non-Unlocked lock phase without changing lock isolation
+  (`err reload locked`, `config_error=locked`); `adapter.begin_reload(now)`
+  requires a connected adapter with installed bindings
+  (`adapter_disconnected`/`adapter_unavailable`/`adapter_busy`), allows one
+  in flight (duplicates `err reload busy`), sends exactly one bounded
+  `reload <token>` line and records the 4000 ms `RELOAD_DEADLINE_MS` bound;
+  the waiting control connection is bounded at 5000 ms and the async bridge
+  never blocks input, presentation, lock or other control handling. The
+  reload candidate is validated and **staged** without mutating active
+  bindings/config/WM state; only an explicit adapter `activate` request
+  commits the authority atomically (re-checking lock/override/deferred/WM
+  acceptance). Authoritative status distinguishes `requested`, `validated`,
+  `staged`, `committed`, `activated`, explicit `partial` and counters
+  `adapter_reloads_staged/committed/activated/partial/rolled_back`; returned
+  ctl success is explicit `ok reload activated gen=<G>`. Pre-commit failures
+  (malformed/hostile candidate, lock, worker recovery, staged disconnect or
+  deadline, adapter error) roll back with last-known-good active
+  bindings/config and `config_error=<bounded reason>`. After the authority
+  commits, a missing adapter activation acknowledgement
+  (timeout/disconnect/rejected outcome) is never reported as a plain
+  rejection: it resolves as explicit `err reload committed_activation_failed`
+  with `config_error=committed_activation_failed`, `adapter_reload_partial=1`
+  and bounded `adapter_reload_partial_cause`; a worker SIGKILL during the
+  committed window does not cancel the transaction and late `active` can
+  complete it. `omarchy-configerrors` returns
   `ok\nconfig_error=<closed code|->\nend\n` from the last outcome/install
-  commit (accepted install clears it).
-- **External Lua adapter transaction.** `pikes-compat-lua` accepts a
-  strict `reload <token>` line, logs `reload_request token=...`, runs the
-  existing bounded `prepare_install` candidate build/validation and atomic
-  `install_and_swap` timeout/error path, and replies exactly one
-  `reload_ok <token>` or `reload_error <token> <reason>` with closed reason
-  set `config_too_large`, `lua_timeout`, `lua_error`, `config_unavailable`,
-  `shim_overflow`, `shim_error`, `adapter_error`, `inconsistent_ack`,
-  `install_timeout`, `reload_failed` (second pending request `busy`;
-  malformed line logged `reload_request_invalid`). Accepted installs
-  atomically swap the candidate runtime/config, increment bindings
-  generation, update installed counts, cancel old timers/callbacks and
-  fire `config.reloaded` once; rejected/timed-out/malformed/hostile
-  candidates keep the old runtime and last-known-good bindings with no
-  partial install. Existing external stdin `reload`/`status`/`quit` control
-  and last-known-good semantics are preserved.
-- **Lock, recovery and non-claims.** Reload is a session-level config
-  transaction: lock state, lock surface/key routing and input isolation are
-  preserved and reload while locked is refused; worker SIGKILL recovery
-  preserves the adapter connection/runtime/bindings and cancels only an
-  in-flight reload; adapter disconnect/replacement cancels safely and never
-  retires current state from stale outcomes. Reload does not execute
-  arbitrary Lua/commands/eval in the authority, does not run destructive
-  reload-guard eval/state side effects or the Python helper, and claims no
-  general `hyprctl`/multi-instance/physical/differential/full compatibility.
-  Real evidence is in `working-day-court-1798585952`/`-1798585991`
-  (`hyprctl_reload` PASS, 28/12/6/0 across 46 with real pinned shim,
-  startup `omarchy-restart-hyprctl` reloads, last-known-good/configerrors/
-  instance/isolation checks), `lua-adapter-court-1798585357` PASS 3/0
-  (real Lua 5.5.1 + real pinned config + real foot rule/tag/input, malformed
-  `lua_error`, hostile `lua_timeout` with 2 ms authority input, old timer/
-  callback cancellation on swap, worker recovery, locked rejection,
-  post-unlock reload), `compat_lua_adapter` 47/0, `hypr_ipc_adapter` 11/0,
-  `omarchy-court-1798586019` 9/0, full `test-1798586121` 669/0/52,
-  `budget-1798586206` PASS and `footprint-1798586242`
-  `budget_verdict=yes`, all `oom_kill=0`, `memory.max=17179869184`.
+  commit.
+- **External Lua adapter transaction (protocol v5).** `pikes-compat-lua`
+  handshakes `hello 5`; an authority-initiated `reload <token>` or local
+  stdin `reload` prepares a candidate runtime without discarding the old
+  one and sends `install <I> <N> reload <R|0>` (R=0 local). The authority
+  validates/stages and replies `ok stage token=I ...`; the adapter sends
+  `activate I`; the authority commits and replies `ok install token=I gen=G
+  ...`; the adapter atomically swaps runtime/config, cancels old timers/
+  callbacks, increments its generation and fires `config.reloaded` exactly
+  once for reload candidates, then sends `active I R`. Rejections use
+  `err install token=I reason=...` plus bounded `reload_error <R|0> <reason>`;
+  closed reasons cover `config_too_large`, `lua_timeout`, `lua_error`,
+  `config_unavailable`, `shim_overflow`, `shim_error`, `adapter_error`,
+  `inconsistent_ack`, `install_timeout`, `reload_failed`. Rejected/rollback
+  candidates keep the old runtime and last-known-good bindings; existing
+  stdin `status`/`quit` control is preserved. `pikes-compat-hypr`/`hyprctl`
+  render the explicit partial as `reload committed_activation_failed`.
+- **Lock, recovery and non-claims.** Reload preserves lock state, lock
+  surface/key routing and input isolation; lock reject isolates the lock
+  frame and input. Worker SIGKILL cancels pre-commit (`worker_recovering`)
+  and leaves committed transactions to finish or report explicit partial;
+  adapter disconnect/replacement cancels pre-commit safely and reports
+  explicit partial after commit; stale/malformed/late lines never retire
+  current state. Reload does not execute arbitrary Lua/commands/eval in the
+  authority, does not run destructive reload-guard eval/state side effects or
+  the Python helper, and claims no general
+  `hyprctl`/multi-instance/physical/differential/full compatibility. Fresh
+  D206 evidence is in §107 and docs/evidence.md.
 
 ## 105. Ordinary-keycode-pool multi-phase agent text input (D204)
 
@@ -12858,3 +12867,95 @@ accelerated paths.
   fabricates US for de/fr/unknown keymaps; lock court or full/budget/footprint
   evidence fails; or any field is reported from a stale snapshot as lock
   truth.
+
+## 107. Explicit reload commit and adapter activation boundaries (D206)
+
+- **Supersedes the D203 commit-before-activation boundary and protocol v4.**
+  Reload/install transactions distinguish four explicit boundaries:
+  `validated/staged` (authority parsed and validated the candidate without
+  changing active bindings/config/WM state), `authority committed` (bindings,
+  config, action, rule count and WM config adopted atomically), `adapter
+  runtime activated` (old runtime discarded, timers/callbacks cancelled,
+  generation/aliases swapped, `config.reloaded` queued once), and `settled`.
+  Status exposes `adapter_reload_phase=<idle|requested|validated|staged|
+  committed>`, `adapter_reload_partial=0|1`,
+  `adapter_reload_partial_cause=<closed cause|->`, and counters
+  `adapter_reloads_{staged,committed,activated,partial,rolled_back,ok,
+  rejected,stale,malformed}`; `configerrors` reports the bounded
+  `committed_activation_failed` code for the post-commit window.
+- **Protocol v5 (authority/adapter).** Handshake is `hello 5`
+  (v3/v4 -> `err unsupported_protocol`). Reload candidates send
+  `install <I> <N> reload <R>` (`R=0` adapter-local, positive authority
+  reload token); non-reload startup installs keep `install <I> <N>` and the
+  legacy one-step immediate commit. Authority replies `ok stage token=I
+  records=... native=... aliases=... defaults=... action=...`; adapter sends
+  `activate I`; authority rechecks lock/override/deferred/WM admission and
+  commits atomically, replying `ok install token=I gen=G ...`; adapter sends
+  `active I R` after activation. Success resolves ctl as
+  `ok reload activated gen=G`; pre-commit rejection resolves `err reload
+  <reason>`; post-commit failure resolves `err reload
+  committed_activation_failed`. All tokens/lengths/field sets are strict and
+  bounded; duplicate/replayed/stale `active`/`activate` lines are counted and
+  ignored without retiring current resources.
+- **Boundary invariants and fault behavior.** (1) A rejected reload before
+  authority commit leaves both sides last-known-good: active bindings
+  generation/records, WM gaps and adapter runtime/aliases are unchanged. (2)
+  No outcome reports a plain rejection while new configuration is committed;
+  after authority commit, a missing activation ack (deadline, adapter
+  disconnect, adapter error) is explicit `committed_activation_failed` with
+  bounded cause and committed generation. (3) At every settled success
+  authority `bindings_generation` equals the adapter's committed generation
+  and `active` matched the staged install/reload tokens. (4) An explicit
+  partial status is truthful/bounded and never claims generic rejection; a
+  reconnect install clears the partial flag and converges. (5) Worker
+  SIGKILL cancels only pre-commit transactions; committed transactions remain
+  pending and may complete on late `active` or reach explicit partial at the
+  4000 ms deadline. Adapter disconnect/timeout at requested/staged rolls back
+  pre-commit; at committed reports explicit partial. Malformed/hostile
+  candidates and malformed control lines never mutate active state; local
+  reload candidates share the same 4000 ms deadline. Lock engages reject at
+  stage/activate precheck; lock frame/input isolation stay intact.
+- **Configurations/errors truth.** Accepted activation clears `config_error`;
+  pre-commit rejection records the closed reason (e.g. `lua_error`,
+  `lua_timeout`, `duplicate_chord`, `locked`, `worker_recovering`,
+  `adapter_disconnected`, `reload_timeout`); post-commit partial records
+  `committed_activation_failed` with cause in status. `hyprctl
+  configerrors` prints clean empty stdout or bounded
+  `config error: committed_activation_failed`; `hyprctl reload` prints the
+  explicit `pikes-compat-hypr: reload committed_activation_failed` rather
+  than a generic rejection. No config contents/paths/secrets are emitted.
+- **Fault-injection matrix (deterministic, no timing luck).** Controlled fake
+  adapter tests in `tests/compat_lua_adapter.rs` cover: fail before staging
+  (duplicate chord), staged then worker SIGKILL rollback + late
+  activate/error fence, staged then lock reject, staged then adapter
+  disconnect rollback, local reload success and local staged abort, committed
+  then deadline (`committed_activation_failed`, `reload_timeout` cause),
+  committed then adapter disconnect, committed then adapter
+  `reload_error`, and worker SIGKILL during committed completing on `active`;
+  malformed outcomes/stale active/reconnect convergence are asserted. Real
+  Lua adapter lab-hook tests (`external_real_lua_reload_fault_boundaries`)
+  cover `prepare_error`, `staged_error`, `staged_exit` (pre-commit rollback,
+  no `config.reloaded`), and `committed_exit` (authority explicit partial,
+  `hyprctl reload`/`configerrors` explicit code, reconnect convergence and
+  new alias execution). Hostile/malformed candidate and lock/worker recovery
+  paths remain covered by D203 courts.
+- **Evidence (fresh 16 GiB bounded lab, all oom_kill=0, memory.max=
+  17179869184).** `doctor-1798592886` PASS; `lua-adapter-court-1798594033`
+  PASS 4/0 (including D206 fault boundaries); `usability-court` ×2 PASS;
+  `working-day-court-1798594123`/`-1798594358` PASS 28/12/6/0 across 46 (with
+  the documented intermittent D199 pinned-window exact-pixel wait flake on
+  three retries before the two passes); `omarchy-court-1798594242` PASS 9/0;
+  `lock-court-1798594345` PASS 4/0; `wm-court-1798594351` PASS 2/0;
+  `capture-court-1798594355` PASS 1/0; full `test-1798593965` PASS
+  **673 passed / 0 failed / 53 ignored**; `budget-1798594389` PASS
+  (`memory.peak=1,212,354,560 B`, oom 0); `footprint-1798594457`
+  `budget_verdict=yes` (`memory.peak=89,051,136 B`, oom 0). Measured SLOC:
+  authority 47,164/47,600; `session/mod.rs` raw 6,827/6,920; adapter Rust
+  9,206/9,300; Lua shim 1,797/1,835; renderer 2,032/2,075; nested
+  1,268/1,300; client presentation 3,166/3,300; deployment 62,836/63,400.
+  Binary/stripped sizes remain within unchanged ceilings: authority
+  37,688,952/38,100,000 B and 4,433,552/4,470,000 B; deployment stripped
+  6,056,600/6,140,000 B; Lua adapter 4,672,384/4,750,000 B and
+  989,096/1,048,576 B; Hyprland adapter 2,525,184/2,575,000 B and
+  633,952/647,000 B; deps 64/70/125; diagnose schema unchanged
+  (`field_count=76`, `prod_diagnose_bytes=1815`).

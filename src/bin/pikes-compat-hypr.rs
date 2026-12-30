@@ -465,7 +465,11 @@ fn handle_request(
                     "ok".to_string()
                 }
                 Ok(response) => {
-                    logger.log("event reload_rejected");
+                    if response.starts_with("err reload committed_activation_failed") {
+                        logger.log("event reload_committed_activation_failed");
+                    } else {
+                        logger.log("event reload_rejected");
+                    }
                     safe_authority_error(&response)
                 }
                 Err(_) => {
@@ -1063,10 +1067,14 @@ fn execute_shim(command: hyprctl::Command, instance: Option<&str>) -> Result<Str
                     .strip_prefix("err reload ")
                     .or_else(|| response.strip_prefix("err "))
                     .unwrap_or(&response);
-                Err(format!(
-                    "reload rejected: {}",
-                    hyprctl::bounded_text(reason, 160)
-                ))
+                if reason == "committed_activation_failed" {
+                    Err("reload committed_activation_failed".to_string())
+                } else {
+                    Err(format!(
+                        "reload rejected: {}",
+                        hyprctl::bounded_text(reason, 160)
+                    ))
+                }
             }
         }
         hyprctl::Command::ConfigErrors => {

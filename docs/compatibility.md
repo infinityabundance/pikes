@@ -56,7 +56,8 @@ D193 additionally executes the pinned `clipboard.lua` universal
 typed authority `send_key_state` actions with real `wl-copy`/`wl-paste`,
 GTK3 and foot (`Ctrl+Shift+V` for terminal-tagged windows); D195 closes
 `hyprctl dispatch o.universal_paste` through the installed closed callback
-alias (shim `symbol universal_paste <id>`, protocol v4 `hello 4`, authority
+alias (shim `symbol universal_paste <id>`, protocol v5 `hello 5` since D206
+(v4 `hello 4` at D195), authority
 `omarchy-adapter-action universal_paste`, real pinned
 `omarchy-clipboard-paste-text --universal` GTK3/foot/direct-IPC proof), while
 clipboard image paths and the differential clipboard gate remain OPEN; other
@@ -861,8 +862,9 @@ Pinned `bin/omarchy-clipboard-paste-text:70-75` uses
 `hyprctl dispatch 'o.universal_paste'` for the `--universal` path (plain/
 `--shift-insert` call absent `wtype`, BLOCKED/SKIP). The external Lua shim
 now interns only `o.universal_paste` when it is a function as one closed
-record `symbol\tuniversal_paste\t<id>`; private adapter protocol v4
-(`hello 4`; v3 rejected) parses it strictly, translates it to closed alias
+record `symbol\tuniversal_paste\t<id>`; private adapter protocol v4 at D195
+(`hello 4`; v3 rejected; D206 bumps current protocol to v5 `hello 5` and
+rejects v4) parses it strictly, translates it to closed alias
 `<prefix>-u` -> callback target, emits staged `action universal_paste
 <alias>` before `end` and accepts optional ack `action=0|1` (mismatch
 `Inconsistent`). `AliasBook` and the authority swap the alias only on
@@ -1161,19 +1163,23 @@ outside a session), its bar/dock `sync_glass` callers
 `Bar.qml`/`Dock.qml` startup), and pinned agent/docs expectations for plain
 `hyprctl reload` then `hyprctl configerrors` are now served through the
 existing external Hyprland adapter/`hyprctl` shim without a new crate,
-daemon, protocol version (v4) or diagnose schema field (`field_count=76`).
+daemon or diagnose schema field (`field_count=76`); D206 later bumps the
+private adapter protocol to v5 with explicit staged/commit/activation
+boundaries (the D203 snapshot below predates that bump).
 The authority `omarchy-reload` transaction is single-flight (`busy` on
 concurrent), bounded by a 4000 ms adapter deadline (5000 ms ctl waiter),
 asynchronous without blocking input/presentation/lock, rejects while locked
 while preserving lock state/isolation, requires a connected adapter with
 installed bindings, cancels on worker recovery/disconnect/replacement, and
 rejects stale/malformed/late outcomes. The external real-Lua adapter runs
-the existing bounded candidate prepare/validate/atomic-install path for
-`reload <token>`, replying exactly one closed `reload_ok <token>` or
-`reload_error <token> <reason>`, swapping atomically on acceptance (binding
-generation/count updates, old timers/callbacks cancelled, `config.reloaded`
-once), retaining last-known-good runtime/bindings on any rejection,
-timeout, malformed or hostile config. Plain `configerrors` is truthful and
+the bounded candidate prepare/validate path for `reload <token>`; as amended
+by D206, the adapter sends `install I N reload R`, receives authority
+`ok stage`, requests `activate I`, receives authority commit `ok install`,
+swaps atomically (binding generation/count updates, old timers/callbacks
+cancelled, `config.reloaded` once) and sends `active I R`; pre-commit
+rejections/timeouts/malformed/hostile config keep last-known-good, and
+post-commit missing activation ack reports explicit
+`committed_activation_failed` instead of plain rejection. Plain `configerrors` is truthful and
 bounded: empty stdout exit 0 when clean, one `config error: <code>` line
 when the last reload/install failed, no config contents/secrets; `-j` and
 extra arguments are rejected; `--instance` mismatch/malformed/extra fails
@@ -1202,6 +1208,36 @@ commands in authority; reload-guard eval pause/resume side effects and
 Python typing helper not run; no physical GPU/DRM/seat/login, multi-instance,
 multi-output or differential/full certification. See `docs/decisions.md`
 D203, `docs/evidence.md` D203 and `docs/contracts.md` §104.
+
+### D206 — explicit reload commit and adapter activation boundaries
+
+D203's authority committed new bindings/config before the adapter swapped
+runtime and reported completion; a worker failure/adapter disconnect/
+deadline in that window could report a plain rejected reload after new
+configuration was active. D206 separates `validated/staged`, authority
+`committed`, adapter runtime `activated` and settled boundaries with
+protocol v5 (`hello 5`): candidate `install I N reload R` -> authority
+`ok stage` (no active mutation) -> adapter `activate I` -> authority
+rechecks lock/override/deferred/WM admission and commits atomically ->
+`ok install token=I gen=G` -> adapter swaps/cancels old runtime and emits
+`config.reloaded` exactly once -> `active I R`. Success ctl result is
+`ok reload activated gen=G`. All pre-commit failures/staged worker SIGKILL/
+disconnects/timeouts roll back with last-known-good bindings/config; a
+post-commit deadline/disconnect/adapter error reports explicit
+`err reload committed_activation_failed`, `config_error=committed_activation_failed`,
+`adapter_reload_partial=1` and bounded cause. Status exposes reload phase and
+staged/committed/activated/partial/rolled-back counters; local stdin reloads
+share the same handshake with token 0. Deterministic fake-adapter boundary
+matrix plus real Lua lab-hook fault tests (`prepare_error`, `staged_error`,
+`staged_exit`, `committed_exit`) prove last-known-good rollback, no
+`config.reloaded` on rejection, explicit partial on post-commit disconnect,
+hyprctl/configerrors truth and reconnect convergence. Fresh 16 GiB lab:
+`lua-adapter-court-1798594033` 4/0, `working-day-court-1798594123`/
+`-1798594358` 28/12/6/0, `omarchy-court-1798594242` 9/0, `lock-court` 4/0,
+`wm-court` 2/0, `capture-court` 1/0, `usability-court` ×2, full
+`test-1798593965` 673/0/53, `budget-1798594389` PASS, `footprint-1798594457`
+`budget_verdict=yes`, all oom_kill=0. See `docs/contracts.md` §107,
+`docs/decisions.md` D206 and `docs/evidence.md` D206.
 
 ### D204 — ordinary keycode pool and multi-phase agent text injection
 

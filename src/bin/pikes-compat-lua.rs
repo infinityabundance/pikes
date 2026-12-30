@@ -41,11 +41,12 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use protocol::{
-    decode_callback_target, encode_install_with_rules, encode_policy_result, parse_hello_response,
-    parse_install_error, parse_install_response, parse_policy_request, parse_reload_request,
-    parse_runtime_action, parse_runtime_timer, parse_shim_output, translate, AckOutcome, AliasBook,
-    DispatchLookup, InstallResponse, RuntimeAction, ShimTimer, Translation, HELLO_LINE,
-    MAX_CONFIG_BYTES, MAX_SHIM_OUTPUT_BYTES, MAX_TIMERS,
+    decode_callback_target, encode_install_with_rules_reload, encode_policy_result,
+    parse_hello_response, parse_install_error, parse_install_response, parse_policy_request,
+    parse_reload_request, parse_runtime_action, parse_runtime_timer, parse_shim_output,
+    parse_stage_response, translate, AckOutcome, AliasBook, DispatchLookup, InstallResponse,
+    RuntimeAction, ShimTimer, Translation, HELLO_LINE, MAX_CONFIG_BYTES, MAX_SHIM_OUTPUT_BYTES,
+    MAX_TIMERS,
 };
 
 const HL_SHIM: &str = include_str!("../compat_adapter/hl_shim.lua");
@@ -1828,6 +1829,27 @@ impl Adapter {
         }
     }
 
+    #[cfg(feature = "lab-hooks")]
+    fn lab_reload_event(&self, point: &str) -> Option<String> {
+        let path = self.opts.runtime_dir.join("lab-reload-fault");
+        let mode = fs::read_to_string(&path).ok()?;
+        let mode = mode.trim();
+        let rest = mode.strip_prefix(point)?;
+        if !(rest.is_empty() || rest.starts_with('_')) {
+            return None;
+        }
+        let _ = fs::remove_file(&path);
+        if rest == "_exit" {
+            std::process::exit(9);
+        }
+        Some(format!("lua error: lab fault {point}"))
+    }
+
+    #[cfg(not(feature = "lab-hooks"))]
+    fn lab_reload_event(&self, _point: &str) -> Option<String> {
+        None
+    }
+
     fn log_install_ok(&mut self, reload: bool, response: &InstallResponse, t: &Translation) {
         self.logger.log(&format!(
             "event install_ok reload={} gen={} records={} native={} aliases={} skipped={} duplicate_shadows={} globals={} token={} defaults={} action={}",
@@ -1854,7 +1876,7 @@ impl Adapter {
         &mut self,
         token: u64,
         prepared: PreparedInstall,
-        reload: bool,
+        reload: Option<u64>,
     ) -> Result<(), String> {
         let PreparedInstall {
             translation,
@@ -1868,13 +1890,19 @@ impl Adapter {
             &translation.aliases,
             translation.action.clone(),
         );
-        let request = encode_install_with_rules(token, &translation, rules.len());
+        if let Some(reason) = reload.and_then(|_| self.lab_reload_event("prepared")) {
+            let _ = self.book.resolve_err(token);
+            drop(runtime);
+            return Err(reason);
+        }
+        let request = encode_install_with_rules_reload(token, &translation, rules.len(), reload);
         if let Err(e) = self.sock.write_all(request.as_bytes()) {
             self.book.timeout(token);
             drop(runtime);
             return Err(e);
         }
         let deadline = Instant::now() + INSTALL_RESPONSE_TIMEOUT;
+        let mut staged = false;
         loop {
             if Instant::now() >= deadline {
                 self.book.timeout(token);
@@ -1904,6 +1932,117 @@ impl Adapter {
                         self.logger.log("event reload_request_invalid");
                         continue;
                     }
+                    if let Some(reload_token) = reload {
+                        if line.starts_with("ok stage ") {
+                            let valid = parse_stage_response(&line).is_ok_and(|stage| {
+                                stage.token == token
+                                    && stage.records == translation.bindings.len()
+                                    && stage.native == translation.native_count
+                                    && stage.aliases == translation.aliases.len()
+                                    && stage.action == translation.action.is_some()
+                                    && !stage.defaults_active
+                            });
+                            if !valid {
+                                self.logger
+                                    .log(&format!("event reload_stage_inconsistent token={token}"));
+                                self.book.timeout(token);
+                                drop(runtime);
+                                return Err("inconsistent install response".to_string());
+                            }
+                            if staged {
+                                self.logger
+                                    .log(&format!("event reload_stage_duplicate token={token}"));
+                                continue;
+                            }
+                            staged = true;
+                            self.logger.log(&format!(
+                                "event reload_staged token={token} reload={reload_token} records={} native={} aliases={}",
+                                translation.bindings.len(),
+                                translation.native_count,
+                                translation.aliases.len()
+                            ));
+                            if let Some(reason) = self.lab_reload_event("staged") {
+                                let _ = self.book.resolve_err(token);
+                                drop(runtime);
+                                return Err(reason);
+                            }
+                            if let Err(e) = self
+                                .sock
+                                .write_all(format!("activate {token}\n").as_bytes())
+                            {
+                                self.book.timeout(token);
+                                drop(runtime);
+                                return Err(e);
+                            }
+                            continue;
+                        }
+                        if line.starts_with("ok install ") || line.starts_with("err install ") {
+                            match self.apply_install_reply(&line, token, false) {
+                                ReplyDisposition::Committed(response) => {
+                                    if !staged {
+                                        self.logger.log(&format!(
+                                            "event reload_commit_without_stage token={token}"
+                                        ));
+                                        self.book.timeout(token);
+                                        drop(runtime);
+                                        return Err("inconsistent install response".to_string());
+                                    }
+                                    let old_timers = self
+                                        .runtime
+                                        .as_ref()
+                                        .map(|old| old.timers.len())
+                                        .unwrap_or(0);
+                                    self.runtime.take();
+                                    self.key_token_map.clear();
+                                    self.logger.log(&format!(
+                                        "event runtime_swap old_timers={old_timers}"
+                                    ));
+                                    self.rules = rules;
+                                    self.runtime = Some(runtime);
+                                    self.event_queue.clear();
+                                    self.callback_queue.clear();
+                                    self.previous_snapshot = None;
+                                    self.last_snapshot = None;
+                                    self.callback_stats.clear();
+                                    self.next_event_poll = Instant::now();
+                                    self.enqueue_named_event("config.reloaded", "-");
+                                    self.log_install_ok(true, &response, &translation);
+                                    self.logger.log(&format!(
+                                        "event reload_activated token={token} reload={reload_token}"
+                                    ));
+                                    if let Some(reason) = self.lab_reload_event("committed") {
+                                        let _ = reason;
+                                    }
+                                    let active = format!("active {token} {reload_token}\n");
+                                    if let Err(e) = self.sock.write_all(active.as_bytes()) {
+                                        self.logger.log(&format!(
+                                            "event reload_report_failed reason={}",
+                                            log_escape(&e)
+                                        ));
+                                        return Err(e);
+                                    }
+                                    return Ok(());
+                                }
+                                ReplyDisposition::Rejected(reason) => {
+                                    drop(runtime);
+                                    return Err(reason);
+                                }
+                                ReplyDisposition::Ignored => continue,
+                                ReplyDisposition::Inconsistent => {
+                                    self.book.timeout(token);
+                                    drop(runtime);
+                                    return Err("inconsistent install response".to_string());
+                                }
+                            }
+                        }
+                        if !line.is_empty() {
+                            self.logger.log(&format!(
+                                "event unexpected_during_install {}",
+                                log_escape(&line)
+                            ));
+                        }
+                        continue;
+                    }
                     if line.starts_with("ok install ") || line.starts_with("err install ") {
                         match self.apply_install_reply(&line, token, false) {
                             ReplyDisposition::Committed(response) => {
@@ -1924,10 +2063,7 @@ impl Adapter {
                                 self.last_snapshot = None;
                                 self.callback_stats.clear();
                                 self.next_event_poll = Instant::now();
-                                if reload {
-                                    self.enqueue_named_event("config.reloaded", "-");
-                                }
-                                self.log_install_ok(reload, &response, &translation);
+                                self.log_install_ok(false, &response, &translation);
                                 return Ok(());
                             }
                             ReplyDisposition::Rejected(reason) => {
@@ -1958,45 +2094,49 @@ impl Adapter {
         self.reload_tx(None);
     }
 
-    /// Run one atomic reload candidate; an authority-initiated reload reports
-    /// exactly one bounded outcome line after commit/rejection/timeout so the
-    /// authority can resolve its pending transaction without blocking.
+    /// Run one atomic reload candidate; the adapter always reports exactly one
+    /// bounded outcome line (`reload_error` or authority-initiated activation
+    /// via `active`) so the authority can resolve its transaction without
+    /// blocking. The old runtime remains active until the authority commits.
     fn reload_tx(&mut self, authority: Option<u64>) {
         if let Some(token) = authority {
             self.logger
                 .log(&format!("event reload_request token={token}"));
         }
-        let result = self
-            .prepare_install()
-            .and_then(|(token, prepared)| self.install_and_swap(token, prepared, true));
+        if let Some(reason) = self.lab_reload_event("prepare") {
+            self.logger.log(&format!(
+                "event reload_error reason={}",
+                log_escape(&reason)
+            ));
+            self.report_reload_error(authority.unwrap_or(0), &reason);
+            return;
+        }
+        let reload_token = authority.unwrap_or(0);
+        let result = self.prepare_install().and_then(|(token, prepared)| {
+            self.install_and_swap(token, prepared, Some(reload_token))
+        });
         match result {
             Ok(()) => {
                 if let Some(token) = authority {
-                    self.report_reload(token, None);
+                    self.logger.log(&format!("event reload_ok token={token}"));
                 }
             }
             Err(e) => {
                 self.logger
                     .log(&format!("event reload_error reason={}", log_escape(&e)));
-                if let Some(token) = authority {
-                    self.report_reload(token, Some(wire_reload_reason(&e)));
-                }
+                self.report_reload_error(reload_token, &e);
             }
         }
     }
 
-    fn report_reload(&mut self, token: u64, error: Option<String>) {
-        let line = match &error {
-            Some(reason) => format!("reload_error {token} {reason}\n"),
-            None => format!("reload_ok {token}\n"),
-        };
+    fn report_reload_error(&mut self, token: u64, error: &str) {
+        let reason = wire_reload_reason(error);
+        let line = format!("reload_error {token} {reason}\n");
         if let Err(e) = self.sock.write_all(line.as_bytes()) {
             self.logger.log(&format!(
                 "event reload_report_failed reason={}",
                 log_escape(&e)
             ));
-        } else if error.is_none() {
-            self.logger.log(&format!("event reload_ok token={token}"));
         }
     }
 
@@ -2010,7 +2150,7 @@ impl Adapter {
             }
         };
         self.reap_children();
-        if let Err(e) = self.install_and_swap(token, prepared, false) {
+        if let Err(e) = self.install_and_swap(token, prepared, None) {
             self.logger
                 .log(&format!("event install_error reason={}", log_escape(&e)));
             return 1;

@@ -202,6 +202,7 @@ struct PendingInstall {
     config: Vec<(String, String)>,
     action: Option<String>,
     rule_count: Option<usize>,
+    reload: Option<u64>,
     error: Option<&'static str>,
 }
 
@@ -211,6 +212,17 @@ struct ReadyInstall {
     config: WmConfig,
     action: Option<String>,
     rule_count: Option<usize>,
+    /// `Some(0)` marks an adapter-local reload candidate; `Some(token)` binds
+    /// the candidate to the authority-initiated reload transaction; `None` is
+    /// the legacy immediate initial install path.
+    reload: Option<u64>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct CommittedReload {
+    install: u64,
+    reload: u64,
+    generation: u64,
 }
 
 struct PendingReload {
@@ -222,25 +234,45 @@ pub(super) struct ReloadOutcome {
     pub token: u64,
     pub ok: bool,
     pub reason: Option<String>,
+    pub generation: u64,
 }
 
-/// Strict closed `reload_ok <token>` / `reload_error <token> <reason>` parser.
-fn parse_reload_outcome(line: &str) -> Option<(u64, bool, Option<String>)> {
+/// Strict closed `reload_error <token> <reason>` parser. Token `0` aborts a
+/// local reload candidate; authority-initiated tokens are positive.
+fn parse_reload_error(line: &str) -> Option<(u64, String)> {
     let parts: Vec<&str> = line.split_whitespace().collect();
     match parts.as_slice() {
-        ["reload_ok", raw] => {
-            let token: u64 = raw.parse().ok()?;
-            (token > 0).then_some((token, true, None))
-        }
         ["reload_error", raw, reason] => {
             let token: u64 = raw.parse().ok()?;
-            (token > 0
-                && !reason.is_empty()
+            (!reason.is_empty()
                 && reason.len() <= 32
                 && reason
                     .bytes()
                     .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_'))
-            .then(|| (token, false, Some((*reason).to_string())))
+            .then(|| (token, (*reason).to_string()))
+        }
+        _ => None,
+    }
+}
+
+fn parse_active(line: &str) -> Option<(u64, u64)> {
+    let parts: Vec<&str> = line.split_whitespace().collect();
+    match parts.as_slice() {
+        ["active", install, reload] => {
+            let install: u64 = install.parse().ok()?;
+            let reload: u64 = reload.parse().ok()?;
+            (install > 0).then_some((install, reload))
+        }
+        _ => None,
+    }
+}
+
+fn parse_activation_request(line: &str) -> Option<u64> {
+    let parts: Vec<&str> = line.split_whitespace().collect();
+    match parts.as_slice() {
+        ["activate", raw] => {
+            let token: u64 = raw.parse().ok()?;
+            (token > 0).then_some(token)
         }
         _ => None,
     }
@@ -517,6 +549,10 @@ pub(super) struct AdapterBridge {
     config: WmConfig,
     action: Option<String>,
     ready: Option<ReadyInstall>,
+    staged: Option<ReadyInstall>,
+    committed: Option<CommittedReload>,
+    activation_request: Option<u64>,
+    local_deadline: Option<Instant>,
     accepted: u64,
     disconnects: u64,
     installs_ok: u64,
@@ -547,8 +583,14 @@ pub(super) struct AdapterBridge {
     reloads_requested: u64,
     reloads_ok: u64,
     reloads_rejected: u64,
+    reloads_staged: u64,
+    reloads_committed: u64,
+    reloads_activated: u64,
+    reloads_partial: u64,
+    reloads_rolled_back: u64,
     reload_stale: u64,
     reload_malformed: u64,
+    reload_partial_cause: Option<String>,
     config_error: Option<String>,
     reload_outcomes: VecDeque<ReloadOutcome>,
 }
@@ -569,6 +611,10 @@ impl AdapterBridge {
             config: WmConfig::default(),
             action: None,
             ready: None,
+            staged: None,
+            committed: None,
+            activation_request: None,
+            local_deadline: None,
             accepted: 0,
             disconnects: 0,
             installs_ok: 0,
@@ -599,8 +645,14 @@ impl AdapterBridge {
             reloads_requested: 0,
             reloads_ok: 0,
             reloads_rejected: 0,
+            reloads_staged: 0,
+            reloads_committed: 0,
+            reloads_activated: 0,
+            reloads_partial: 0,
+            reloads_rolled_back: 0,
             reload_stale: 0,
             reload_malformed: 0,
+            reload_partial_cause: None,
             config_error: None,
             reload_outcomes: VecDeque::new(),
         }
@@ -890,6 +942,7 @@ impl AdapterBridge {
                 self.rule_count = ready.rule_count.unwrap_or(0);
                 self.installs_ok = self.installs_ok.saturating_add(1);
                 self.config_error = None;
+                self.reload_partial_cause = None;
                 let response =
                     format!(
                     "ok install token={} gen={} records={} native={} aliases={} defaults={}{}\n",
@@ -905,6 +958,113 @@ impl AdapterBridge {
             }
             Err(err) => self.finish_rejected(token, err.label()),
         }
+    }
+
+    /// Record a validated reload candidate without touching the active binding
+    /// table, WM config, action or rule count. The explicit `ok stage` response
+    /// tells the adapter to request activation; the old runtime stays active.
+    fn stage_ready(&mut self, ready: ReadyInstall) {
+        let token = ready.token;
+        let reload = ready.reload.unwrap_or(0);
+        let records = ready.records.len();
+        let native = ready
+            .records
+            .iter()
+            .filter(|r| matches!(r.action, BindingAction::Native(_)))
+            .count();
+        let aliases = ready
+            .records
+            .iter()
+            .filter(|r| matches!(r.action, BindingAction::DispatchAlias(_)))
+            .count();
+        let action = ready.action.is_some();
+        let response = format!(
+            "ok stage token={token} records={records} native={native} aliases={aliases} defaults=0{}\n",
+            if action { " action=1" } else { "" }
+        );
+        self.reloads_staged = self.reloads_staged.saturating_add(1);
+        if reload == 0 {
+            self.local_deadline = Some(Instant::now() + Duration::from_millis(RELOAD_DEADLINE_MS));
+        }
+        self.staged = Some(ready);
+        self.respond(&response);
+    }
+
+    fn take_staged(&mut self, token: u64) -> Option<ReadyInstall> {
+        if self
+            .staged
+            .as_ref()
+            .is_some_and(|ready| ready.token == token)
+        {
+            self.staged.take()
+        } else {
+            None
+        }
+    }
+
+    /// Commit a staged reload candidate after the adapter requested activation.
+    /// On success the authority owns the new binding table/config, records the
+    /// committed generation and awaits the adapter's `active` acknowledgement.
+    fn commit_staged(&mut self, ready: ReadyInstall) -> Result<(), &'static str> {
+        let token = ready.token;
+        let reload = ready.reload.unwrap_or(0);
+        let action = ready.action.clone();
+        match self.bindings.install(ready.records) {
+            Ok(summary) => {
+                self.config = ready.config;
+                self.action = action;
+                self.rule_count = ready.rule_count.unwrap_or(0);
+                self.installs_ok = self.installs_ok.saturating_add(1);
+                self.reloads_committed = self.reloads_committed.saturating_add(1);
+                self.config_error = None;
+                self.reload_partial_cause = None;
+                self.committed = Some(CommittedReload {
+                    install: token,
+                    reload,
+                    generation: summary.generation,
+                });
+                let response =
+                    format!(
+                    "ok install token={} gen={} records={} native={} aliases={} defaults={}{}\n",
+                    token,
+                    summary.generation,
+                    summary.records,
+                    summary.native,
+                    summary.aliases,
+                    u8::from(self.bindings_defaults_active()),
+                    if self.action.is_some() { " action=1" } else { "" }
+                );
+                self.respond(&response);
+                Ok(())
+            }
+            Err(err) => {
+                self.finish_rejected(token, err.label());
+                Err(err.label())
+            }
+        }
+    }
+
+    fn reject_staged(&mut self, token: u64, reason: &str) {
+        if self
+            .staged
+            .as_ref()
+            .is_some_and(|ready| ready.token == token)
+        {
+            let staged = self.staged.take();
+            if staged.as_ref().and_then(|r| r.reload) == Some(0) {
+                self.local_deadline = None;
+            }
+            self.reloads_rolled_back = self.reloads_rolled_back.saturating_add(1);
+        }
+        self.finish_rejected(token, reason);
+    }
+
+    fn take_activation_request(&mut self) -> Option<u64> {
+        self.activation_request.take()
+    }
+
+    fn reload_cancelled(&self) -> bool {
+        self.reload_cancelled.is_some()
     }
 
     fn installs_ok(&self) -> u64 {
@@ -951,11 +1111,18 @@ impl AdapterBridge {
     }
 
     pub(super) fn reload_pending(&self) -> bool {
-        self.reload_pending.is_some() || self.reload_cancelled.is_some()
+        self.reload_pending.is_some()
+            || self.reload_cancelled.is_some()
+            || self.staged.is_some()
+            || self.committed.is_some()
     }
 
     pub(super) fn reload_next_deadline(&self) -> Option<Instant> {
-        self.reload_pending.as_ref().map(|pending| pending.deadline)
+        let pending = self.reload_pending.as_ref().map(|pending| pending.deadline);
+        match (pending, self.local_deadline) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
     }
 
     pub(super) fn config_error(&self) -> Option<&str> {
@@ -976,13 +1143,18 @@ impl AdapterBridge {
     pub(super) fn note_reload_rejected(&mut self, reason: &'static str) {
         self.reloads_requested = self.reloads_requested.saturating_add(1);
         self.reloads_rejected = self.reloads_rejected.saturating_add(1);
+        self.reload_partial_cause = None;
         self.config_error = Some(reason.to_string());
     }
 
     /// Queue one bounded `reload <token>` request to the installed adapter. At
     /// most one reload transaction is in flight; duplicate attempts are busy.
     pub(super) fn begin_reload(&mut self, now: Instant) -> Result<u64, &'static str> {
-        if self.reload_pending.is_some() || self.reload_cancelled.is_some() {
+        if self.reload_pending.is_some()
+            || self.reload_cancelled.is_some()
+            || self.staged.is_some()
+            || self.committed.is_some()
+        {
             return Err("busy");
         }
         if self.connection.is_none() {
@@ -1012,6 +1184,7 @@ impl AdapterBridge {
         }
         self.reload_next_token = token.saturating_add(1).max(1);
         self.reloads_requested = self.reloads_requested.saturating_add(1);
+        self.reload_partial_cause = None;
         self.reload_pending = Some(PendingReload {
             token,
             deadline: now + Duration::from_millis(RELOAD_DEADLINE_MS),
@@ -1019,90 +1192,251 @@ impl AdapterBridge {
         Ok(token)
     }
 
+    fn note_committed_partial(&mut self, cause: &str, committed: CommittedReload) {
+        self.committed = None;
+        if committed.reload == 0 {
+            self.local_deadline = None;
+        }
+        self.reloads_rejected = self.reloads_rejected.saturating_add(1);
+        self.reloads_partial = self.reloads_partial.saturating_add(1);
+        self.reload_partial_cause = Some(cause.to_string());
+        self.config_error = Some("committed_activation_failed".to_string());
+        if committed.reload > 0 {
+            self.push_reload_outcome(ReloadOutcome {
+                token: committed.reload,
+                ok: false,
+                reason: Some("committed_activation_failed".to_string()),
+                generation: committed.generation,
+            });
+        }
+    }
+
     pub(super) fn expire_reload(&mut self, now: Instant) {
-        if !self
+        if self
             .reload_pending
             .as_ref()
             .is_some_and(|pending| now >= pending.deadline)
         {
+            let pending = self.reload_pending.take();
+            if let Some(pending) = pending {
+                if let Some(committed) = self
+                    .committed
+                    .take_if(|committed| committed.reload == pending.token)
+                {
+                    self.note_committed_partial("reload_timeout", committed);
+                } else {
+                    if let Some(staged) = self
+                        .staged
+                        .take_if(|staged| staged.reload == Some(pending.token))
+                    {
+                        let _ = staged;
+                        self.reloads_rolled_back = self.reloads_rolled_back.saturating_add(1);
+                    }
+                    self.reload_cancelled = Some(pending.token);
+                    self.reloads_rejected = self.reloads_rejected.saturating_add(1);
+                    self.config_error = Some("reload_timeout".to_string());
+                    self.push_reload_outcome(ReloadOutcome {
+                        token: pending.token,
+                        ok: false,
+                        reason: Some("reload_timeout".to_string()),
+                        generation: self.bindings.generation(),
+                    });
+                }
+            }
+        }
+        if self.local_deadline.is_some_and(|deadline| now >= deadline) {
+            self.local_deadline = None;
+            if let Some(committed) = self.committed.take_if(|committed| committed.reload == 0) {
+                self.note_committed_partial("reload_timeout", committed);
+            } else if self
+                .staged
+                .take_if(|staged| staged.reload == Some(0))
+                .is_some()
+            {
+                self.reloads_rejected = self.reloads_rejected.saturating_add(1);
+                self.reloads_rolled_back = self.reloads_rolled_back.saturating_add(1);
+                self.config_error = Some("reload_timeout".to_string());
+            }
+        }
+    }
+
+    /// Cancel one pending pre-commit transaction (worker recovery), keeping
+    /// last-known-good state and remembering the token so a late completion
+    /// cannot commit afterward. A transaction the authority already committed
+    /// is deliberately not cancelled here; it completes or reports an explicit
+    /// committed-but-activation-failed boundary at its deadline.
+    pub(super) fn cancel_reload(&mut self, reason: &'static str) {
+        if self
+            .committed
+            .as_ref()
+            .is_some_and(|committed| committed.reload > 0)
+        {
             return;
         }
-        let Some(pending) = self.reload_pending.take() else {
-            return;
-        };
-        self.reload_cancelled = Some(pending.token);
-        self.reloads_rejected = self.reloads_rejected.saturating_add(1);
-        self.config_error = Some("reload_timeout".to_string());
-        self.push_reload_outcome(ReloadOutcome {
-            token: pending.token,
-            ok: false,
-            reason: Some("reload_timeout".to_string()),
-        });
-    }
-
-    /// Cancel one pending transaction (worker recovery / adapter replacement),
-    /// keeping last-known-good state and remembering the token so a late
-    /// completion cannot commit afterward.
-    pub(super) fn cancel_reload(&mut self, reason: &'static str) {
-        let Some(pending) = self.reload_pending.take() else {
-            return;
-        };
-        self.reload_cancelled = Some(pending.token);
-        self.reloads_rejected = self.reloads_rejected.saturating_add(1);
-        self.config_error = Some(reason.to_string());
-        self.push_reload_outcome(ReloadOutcome {
-            token: pending.token,
-            ok: false,
-            reason: Some(reason.to_string()),
-        });
-    }
-
-    fn fail_pending_reload(&mut self, reason: &'static str) {
         if let Some(pending) = self.reload_pending.take() {
+            if let Some(staged) = self
+                .staged
+                .take_if(|staged| staged.reload == Some(pending.token))
+            {
+                let _ = staged;
+                self.reloads_rolled_back = self.reloads_rolled_back.saturating_add(1);
+            }
+            self.reload_cancelled = Some(pending.token);
             self.reloads_rejected = self.reloads_rejected.saturating_add(1);
             self.config_error = Some(reason.to_string());
             self.push_reload_outcome(ReloadOutcome {
                 token: pending.token,
                 ok: false,
                 reason: Some(reason.to_string()),
+                generation: self.bindings.generation(),
             });
+            return;
+        }
+        if self
+            .staged
+            .take_if(|staged| staged.reload == Some(0))
+            .is_some()
+        {
+            self.local_deadline = None;
+            self.reloads_rejected = self.reloads_rejected.saturating_add(1);
+            self.reloads_rolled_back = self.reloads_rolled_back.saturating_add(1);
+            self.config_error = Some(reason.to_string());
+        }
+    }
+
+    fn fail_pending_reload(&mut self, reason: &'static str) {
+        if let Some(committed) = self.committed.take() {
+            if committed.reload > 0 {
+                self.reload_pending
+                    .take_if(|pending| pending.token == committed.reload);
+            }
+            self.note_committed_partial(reason, committed);
+        }
+        if let Some(pending) = self.reload_pending.take() {
+            if let Some(staged) = self
+                .staged
+                .take_if(|staged| staged.reload == Some(pending.token))
+            {
+                let _ = staged;
+                self.reloads_rolled_back = self.reloads_rolled_back.saturating_add(1);
+            }
+            self.reloads_rejected = self.reloads_rejected.saturating_add(1);
+            self.config_error = Some(reason.to_string());
+            self.push_reload_outcome(ReloadOutcome {
+                token: pending.token,
+                ok: false,
+                reason: Some(reason.to_string()),
+                generation: self.bindings.generation(),
+            });
+        }
+        if self
+            .staged
+            .take_if(|staged| staged.reload == Some(0))
+            .is_some()
+        {
+            self.local_deadline = None;
+            self.config_error = Some(reason.to_string());
+            self.reloads_rolled_back = self.reloads_rolled_back.saturating_add(1);
+        }
+        if self
+            .ready
+            .as_ref()
+            .is_some_and(|ready| ready.reload.is_some())
+        {
+            self.ready = None;
+        }
+        if self.activation_request.is_some() {
+            self.activation_request = None;
         }
         self.reload_cancelled = None;
     }
 
-    fn finish_reload_outcome(&mut self, token: u64, ok: bool, reason: Option<String>) {
+    fn finish_reload_active(&mut self, install: u64, reload: u64) {
+        let Some(committed) = self.committed else {
+            self.reload_stale = self.reload_stale.saturating_add(1);
+            return;
+        };
+        if committed.install != install || committed.reload != reload {
+            self.reload_stale = self.reload_stale.saturating_add(1);
+            return;
+        }
+        self.committed = None;
+        self.reloads_activated = self.reloads_activated.saturating_add(1);
+        self.reload_partial_cause = None;
+        self.config_error = None;
+        if reload == 0 {
+            self.local_deadline = None;
+            return;
+        }
+        if self
+            .reload_pending
+            .take_if(|pending| pending.token == reload)
+            .is_some()
+        {
+            self.reloads_ok = self.reloads_ok.saturating_add(1);
+            self.push_reload_outcome(ReloadOutcome {
+                token: reload,
+                ok: true,
+                reason: None,
+                generation: committed.generation,
+            });
+        } else {
+            self.reload_stale = self.reload_stale.saturating_add(1);
+        }
+    }
+
+    fn finish_local_reload_error(&mut self, reason: String) {
+        if let Some(committed) = self.committed.take_if(|committed| committed.reload == 0) {
+            self.note_committed_partial(&reason, committed);
+            return;
+        }
+        if let Some(staged) = self.staged.take_if(|staged| staged.reload == Some(0)) {
+            let _ = staged;
+            self.local_deadline = None;
+            self.reloads_rolled_back = self.reloads_rolled_back.saturating_add(1);
+            self.reloads_rejected = self.reloads_rejected.saturating_add(1);
+            self.config_error = Some(reason);
+        }
+    }
+
+    fn finish_reload_error(&mut self, token: u64, reason: Option<String>) {
+        if token == 0 {
+            self.finish_local_reload_error(reason.unwrap_or_else(|| "reload_failed".to_string()));
+            return;
+        }
+        let reason = reason.unwrap_or_else(|| "reload_failed".to_string());
         if self
             .reload_pending
             .as_ref()
             .is_some_and(|p| p.token == token)
         {
-            self.reload_pending = None;
-            if ok {
-                self.reloads_ok = self.reloads_ok.saturating_add(1);
-                self.config_error = None;
-                self.push_reload_outcome(ReloadOutcome {
-                    token,
-                    ok: true,
-                    reason: None,
-                });
-            } else {
-                let reason = reason.unwrap_or_else(|| "reload_failed".to_string());
-                if reason != "reload_cancelled" {
-                    self.config_error = Some(reason.clone());
-                }
-                self.reloads_rejected = self.reloads_rejected.saturating_add(1);
-                self.push_reload_outcome(ReloadOutcome {
-                    token,
-                    ok: false,
-                    reason: Some(reason),
-                });
+            if let Some(committed) = self
+                .committed
+                .take_if(|committed| committed.reload == token)
+            {
+                self.reload_pending = None;
+                self.note_committed_partial(&reason, committed);
+                return;
             }
+            self.reload_pending = None;
+            if let Some(staged) = self.staged.take_if(|staged| staged.reload == Some(token)) {
+                let _ = staged;
+                self.reloads_rolled_back = self.reloads_rolled_back.saturating_add(1);
+            }
+            if reason != "reload_cancelled" {
+                self.config_error = Some(reason.clone());
+            }
+            self.reloads_rejected = self.reloads_rejected.saturating_add(1);
+            self.push_reload_outcome(ReloadOutcome {
+                token,
+                ok: false,
+                reason: Some(reason),
+                generation: self.bindings.generation(),
+            });
         } else if self.reload_cancelled == Some(token) {
             self.reload_cancelled = None;
-            if let Some(reason) = reason {
-                if reason != "reload_cancelled" {
-                    self.config_error = Some(reason);
-                }
+            if reason != "reload_cancelled" {
+                self.config_error = Some(reason);
             }
         } else {
             self.reload_stale = self.reload_stale.saturating_add(1);
@@ -1271,7 +1605,7 @@ impl AdapterBridge {
         }
         match command {
             Some("hello") => {
-                if parts.len() == 2 && parts[1] == "4" {
+                if parts.len() == 2 && parts[1] == "5" {
                     self.respond("ok hello\n");
                 } else {
                     self.respond("err unsupported_protocol\n");
@@ -1280,19 +1614,50 @@ impl AdapterBridge {
             Some("install") => {
                 let token = parts.get(1).and_then(|t| t.parse::<u64>().ok());
                 let count = parts.get(2).and_then(|c| c.parse::<usize>().ok());
-                let (token, expected, error) = match (parts.len(), token, count) {
-                    (3, Some(token), Some(count)) if count <= MAX_BINDINGS => (token, count, None),
-                    (3, Some(token), Some(_)) => (token, 0, Some("too_many_bindings")),
-                    (3, Some(token), None) => (token, 0, Some("invalid_install_header")),
-                    _ => (0, 0, Some("invalid_install_header")),
+                let (token, expected, reload, error) = match (parts.len(), token, count) {
+                    (3 | 5, Some(token), Some(_)) if token == 0 => {
+                        (token, 0, None, Some("invalid_install_header"))
+                    }
+                    (3, Some(token), Some(count)) if count <= MAX_BINDINGS => {
+                        (token, count, None, None)
+                    }
+                    (3, Some(token), Some(_)) => (token, 0, None, Some("too_many_bindings")),
+                    (5, Some(token), Some(count))
+                        if parts[3] == "reload" && count <= MAX_BINDINGS =>
+                    {
+                        let reload_token = parts[4].parse::<u64>().ok();
+                        match reload_token {
+                            Some(reload_token) => (token, count, Some(reload_token), None),
+                            None => (token, 0, None, Some("invalid_install_header")),
+                        }
+                    }
+                    (5, Some(token), Some(_)) if parts[3] == "reload" => {
+                        (token, 0, None, Some("too_many_bindings"))
+                    }
+                    (_, Some(token), _) => (token, 0, None, Some("invalid_install_header")),
+                    _ => (0, 0, None, Some("invalid_install_header")),
                 };
                 let nested = self
                     .connection
                     .as_mut()
                     .and_then(|conn| conn.pending.take())
                     .is_some();
-                let busy = self.ready.is_some();
+                let busy = self.ready.is_some()
+                    || self.staged.is_some()
+                    || self.committed.is_some()
+                    || self.local_deadline.is_some();
                 let cancelled = self.reload_cancelled.is_some();
+                let reload_error = match reload {
+                    Some(0) if self.reload_pending.is_some() => Some("reload_token_mismatch"),
+                    Some(0) => None,
+                    Some(reload_token) => match self.reload_pending.as_ref() {
+                        Some(pending) if pending.token == reload_token => None,
+                        Some(_) => Some("reload_token_mismatch"),
+                        None => Some("reload_unknown"),
+                    },
+                    None if self.reload_pending.is_some() => Some("expected_reload_install"),
+                    None => None,
+                };
                 if let Some(conn) = self.connection.as_mut() {
                     conn.pending = Some(PendingInstall {
                         token,
@@ -1301,14 +1666,19 @@ impl AdapterBridge {
                         config: Vec::new(),
                         action: None,
                         rule_count: None,
+                        reload,
                         error: if nested {
                             Some("nested_install")
                         } else if cancelled {
                             Some("reload_cancelled")
+                        } else if let Some(error) = error {
+                            Some(error)
+                        } else if let Some(error) = reload_error {
+                            Some(error)
                         } else if busy {
                             Some("busy")
                         } else {
-                            error
+                            None
                         },
                     });
                 }
@@ -1446,9 +1816,9 @@ impl AdapterBridge {
             }
             Some("key") => self.handle_key_line(&parts),
             Some("policy") => self.handle_policy_reply(line),
-            Some("reload_ok") | Some("reload_error") => {
-                if let Some((token, ok, reason)) = parse_reload_outcome(line) {
-                    self.finish_reload_outcome(token, ok, reason);
+            Some("reload_error") => {
+                if let Some((token, reason)) = parse_reload_error(line) {
+                    self.finish_reload_error(token, Some(reason));
                 } else {
                     self.reload_malformed = self.reload_malformed.saturating_add(1);
                 }
@@ -1497,13 +1867,40 @@ impl AdapterBridge {
                     self.finish_rejected(pending.token, err.label());
                     return;
                 }
+                if pending.reload.is_some()
+                    && (self.staged.is_some() || self.committed.is_some() || self.ready.is_some())
+                {
+                    self.finish_rejected(pending.token, "busy");
+                    return;
+                }
                 self.ready = Some(ReadyInstall {
                     token: pending.token,
                     records: pending.records,
                     config,
                     action: pending.action,
                     rule_count: pending.rule_count,
+                    reload: pending.reload,
                 });
+            }
+            Some("activate") => match parse_activation_request(line) {
+                Some(token) => {
+                    if self.activation_request.is_some() || self.committed.is_some() {
+                        self.reload_malformed = self.reload_malformed.saturating_add(1);
+                        self.respond(&format!("err install token={token} reason=busy\n"));
+                    } else {
+                        self.activation_request = Some(token);
+                    }
+                }
+                None => {
+                    self.reload_malformed = self.reload_malformed.saturating_add(1);
+                }
+            },
+            Some("active") => match parse_active(line) {
+                Some((install, reload)) => self.finish_reload_active(install, reload),
+                None => self.reload_malformed = self.reload_malformed.saturating_add(1),
+            },
+            Some("reload_ok") => {
+                self.reload_malformed = self.reload_malformed.saturating_add(1);
             }
             _ => self.respond("err unknown_command\n"),
         }
@@ -1576,9 +1973,44 @@ impl AdapterBridge {
             "adapter_reload_cancelled={}",
             u8::from(self.reload_cancelled.is_some())
         );
+        let phase = if self.committed.is_some() {
+            "committed"
+        } else if self.staged.is_some() {
+            "staged"
+        } else if self
+            .ready
+            .as_ref()
+            .is_some_and(|ready| ready.reload.is_some())
+        {
+            "validated"
+        } else if self.reload_pending.is_some() {
+            "requested"
+        } else {
+            "idle"
+        };
+        let _ = writeln!(out, "adapter_reload_phase={phase}");
+        let _ = writeln!(
+            out,
+            "adapter_reload_partial={}",
+            u8::from(self.reload_partial_cause.is_some())
+        );
+        let _ = writeln!(
+            out,
+            "adapter_reload_partial_cause={}",
+            self.reload_partial_cause.as_deref().unwrap_or("-")
+        );
         let _ = writeln!(out, "adapter_reloads_requested={}", self.reloads_requested);
         let _ = writeln!(out, "adapter_reloads_ok={}", self.reloads_ok);
         let _ = writeln!(out, "adapter_reloads_rejected={}", self.reloads_rejected);
+        let _ = writeln!(out, "adapter_reloads_staged={}", self.reloads_staged);
+        let _ = writeln!(out, "adapter_reloads_committed={}", self.reloads_committed);
+        let _ = writeln!(out, "adapter_reloads_activated={}", self.reloads_activated);
+        let _ = writeln!(out, "adapter_reloads_partial={}", self.reloads_partial);
+        let _ = writeln!(
+            out,
+            "adapter_reloads_rolled_back={}",
+            self.reloads_rolled_back
+        );
         let _ = writeln!(out, "adapter_reload_stale={}", self.reload_stale);
         let _ = writeln!(out, "adapter_reload_malformed={}", self.reload_malformed);
         let _ = writeln!(
@@ -1751,6 +2183,83 @@ impl SessionState {
         self.adapter.accept();
     }
 
+    fn reload_precheck(&self, config: WmConfig) -> Option<&'static str> {
+        if self.core.lock_active() || self.lock_phase != SessionLockPhase::Unlocked {
+            return Some("locked");
+        }
+        if self.wm.config() != config {
+            if self.core.override_scene_pending() {
+                return Some("locked");
+            }
+            if self.pending_target.is_some() {
+                return Some("deferred");
+            }
+        }
+        None
+    }
+
+    /// Validate a reload candidate without activating it. The authority keeps
+    /// its last-known-good binding table/config until the adapter requests
+    /// activation and the authority commits in one atomic step.
+    fn stage_adapter_reload(&mut self, ready: ReadyInstall) {
+        if self.adapter.reload_cancelled() {
+            self.adapter.reject_ready(ready.token, "reload_cancelled");
+            return;
+        }
+        if let Some(reason) = self.reload_precheck(ready.config) {
+            self.adapter.reject_ready(ready.token, reason);
+            return;
+        }
+        self.adapter.stage_ready(ready);
+    }
+
+    fn activate_adapter_reload(&mut self, token: u64) {
+        let Some(ready) = self.adapter.take_staged(token) else {
+            let reason = if self.adapter.reload_cancelled() {
+                "reload_cancelled"
+            } else {
+                "no_staged"
+            };
+            self.adapter.reject_staged(token, reason);
+            return;
+        };
+        let config = ready.config;
+        if let Some(reason) = self.reload_precheck(config) {
+            self.adapter.reject_staged(token, reason);
+            return;
+        }
+        let old_config = self.wm.config();
+        let changed = old_config != config;
+        if changed {
+            let mut candidate = self.wm.clone();
+            candidate.set_config(config);
+            match self.wm_try_apply(candidate, false) {
+                Ok(()) => {}
+                Err(StateError::Locked) => {
+                    self.adapter.reject_staged(token, "locked");
+                    return;
+                }
+                Err(err) if Self::wm_error_deferrable(&err) => {
+                    self.pending_target = None;
+                    self.adapter.reject_staged(token, "deferred");
+                    return;
+                }
+                Err(_) => {
+                    self.adapter.reject_staged(token, "state_rejected");
+                    return;
+                }
+            }
+        }
+        if self.adapter.commit_staged(ready).is_err() && changed {
+            // The validated binding table install is unreachable after the
+            // stage check; restore the previous WM config so both sides stay
+            // last-known-good if it ever fails.
+            let mut rollback = self.wm.clone();
+            rollback.set_config(old_config);
+            let _ = self.wm_try_apply(rollback, false);
+        }
+    }
+
     /// Admit one parsed adapter install atomically: a changed WM config is
     /// accepted through the same WM/scene transaction admission before the
     /// binding table commits and is acknowledged. Locked/backpressured config
@@ -1815,7 +2324,7 @@ impl SessionState {
             };
             conn.reload = None;
             conn.response = if outcome.ok {
-                b"ok\n".to_vec()
+                format!("ok reload activated gen={}\n", outcome.generation).into_bytes()
             } else {
                 format!(
                     "err reload {}\n",
@@ -1846,7 +2355,14 @@ impl SessionState {
         }
         self.process_adapter_keys(now);
         if let Some(ready) = self.adapter.take_ready() {
-            self.admit_adapter_install(ready);
+            if ready.reload.is_some() {
+                self.stage_adapter_reload(ready);
+            } else {
+                self.admit_adapter_install(ready);
+            }
+        }
+        if let Some(token) = self.adapter.take_activation_request() {
+            self.activate_adapter_reload(token);
         }
         let ok_delta = self.adapter.installs_ok().saturating_sub(before_ok);
         if ok_delta > 0 {

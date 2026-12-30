@@ -15370,3 +15370,89 @@ no host devices, no Python). Artifacts are fresh under `lab/artifacts/`.
   `layers`/`workspaces` still use the adapter poll snapshot and make no lock
   claim. No physical GPU/DRM/seat/login, full Omarchy shell or drop-in
   Hyprland parity claim; gates remain OPEN/NOT MET.
+
+## D206 — explicit reload commit and adapter runtime activation boundaries evidence
+
+- **Boundary semantics implemented.** Protocol v5 (`hello 5`; v4/v3 rejected)
+  reload/install handshake: candidate `install I N reload R` -> authority
+  validation/stage (`ok stage token=I ...`, no active mutation) -> adapter
+  `activate I` -> authority atomic commit (`ok install token=I gen=G ...`, with
+  last-known-good rollback before this point) -> adapter runtime swap/cancel
+  old timers/callbacks/generation/once-only `config.reloaded` -> `active I R`.
+  Success ctl result is `ok reload activated gen=G`; pre-commit failures retain
+  last-known-good; post-commit activation ack loss (deadline/disconnect/adapter
+  error) resolves explicit `err reload committed_activation_failed`,
+  `config_error=committed_activation_failed`, `adapter_reload_partial=1` and
+  bounded cause. Status adds `adapter_reload_phase=idle|requested|validated|
+  staged|committed`, partial/cause, and
+  `adapter_reloads_{staged,committed,activated,partial,rolled_back}` counters;
+  local stdin reload uses `R=0` with the same 4000 ms deadline. Worker SIGKILL
+  cancels pre-commit only; committed transactions finish on late `active` or
+  explicit partial at deadline. Lock stays isolated; malformed/stale/duplicate
+  lines never retire current resources. `hyprctl` renders explicit
+  `pikes-compat-hypr: reload committed_activation_failed` and `configerrors`
+  `config error: committed_activation_failed`; diagnose schema stays 76 fields.
+- **Deterministic fault-injection matrix.**
+  `tests/compat_lua_adapter.rs::authority_reload_stage_commit_activation_fault_matrix`
+  (controlled fake adapter): invalid candidate before stage -> rejected, old
+  gen/gaps; staged + worker SIGKILL -> `worker_recovering` rollback, late
+  activate rejected `reload_cancelled`, old gen/gaps; staged + lock -> reject
+  `locked` and lock state isolated; staged + adapter disconnect ->
+  `adapter_disconnected` rollback, reconnect install succeeds; local reload
+  (R=0) success and local staged abort; committed + deadline -> explicit
+  `committed_activation_failed`, cause `reload_timeout`, new committed gen
+  visible, late `active` stale; committed + disconnect -> explicit partial,
+  cause `adapter_disconnected`, reconnect converges and clears partial;
+  committed + adapter `reload_error` -> explicit partial, cause `lua_error`;
+  committed + worker SIGKILL -> not cancelled, `active` completes `ok reload
+  activated gen=8`; malformed outcomes/stale active counted. Real Lua adapter
+  lab-hook court `external_real_lua_reload_fault_boundaries` injects
+  `prepare_error`, `staged_error` (staged then adapter error -> rollback, no
+  `config.reloaded`, old gen 1/gaps 5, old alias works), `staged_exit`
+  (disconnect after stage -> pre-commit rollback, no partial, reconnect gen 2),
+  and `committed_exit` (authority commit gen 3/gaps 9 + adapter exit before
+  `active` -> `hyprctl reload` explicit `committed_activation_failed`,
+  configerrors explicit, status partial=1 cause `adapter_disconnected`,
+  reconnect gen 4 clears partial and new alias executes). D203 real court
+  covers malformed/hostile/lock/worker-SIGKILL/old timer cancellation.
+- **Fresh sequential 16 GiB lab validation (all oom_kill=0,
+  memory.swap.max=0, cpus=2, pids=256, memory.max=17179869184).**
+  `doctor-1798592886` PASS; `fmt-fix-1798594544` / `fmt-1798594549` /
+  `clippy-1798594558` PASS; `lua-adapter-court-1798594033` PASS **4/0**
+  (D206 fault boundaries + D203/D200/slice); `usability-court-1798594050`
+  and `-1798594064` PASS; `working-day-court-1798594123` and `-1798594358`
+  PASS **28 PASS / 12 SKIP / 6 BLOCKED / 0 FAIL across 46** (honestly:
+  `-1798594078`, `-1798594153`, `-1798594192` failed the pre-existing D199
+  pinned-window exact-pixel wait with exact layout but stale pixel, same
+  documented flake as D205; two later passes recorded);
+  `omarchy-court-1798594242` PASS **9/0**; `lock-court-1798594345` PASS
+  **4/0**; `wm-court-1798594351` PASS **2/0**; `capture-court-1798594355`
+  PASS **1/0**; focused `compat_lua_adapter` reload/fault tests PASS,
+  `hypr_ipc_adapter` typed reload PASS. Full `test-1798593965` PASS **673
+  passed / 0 failed / 53 ignored** (memory.peak=149,127,168 B, oom 0).
+  `budget-1798594389` PASS (memory.peak=1,212,354,560 B, oom 0): authority
+  47,164/47,600 SLOC; session/mod.rs raw 6,827/6,920; core/control.rs
+  3,283/3,400; control_presentation 493/500; control_plane 1,918/2,050;
+  control_cli 1,117/1,300; renderer 2,032/2,075; nested 1,268/1,300; adapter
+  Rust 9,206/9,300; Lua shim 1,797/1,835; client presentation 3,166/3,300;
+  deployment 62,836/63,400; deps 64/70/125; ready RSS 5,112/6,144 KiB; idle
+  CPU 0 ns/0 ctx. `footprint-1798594457` `budget_verdict=yes` (memory.peak=
+  89,051,136 B, oom 0; baseline RSS 4,884/6,144 KiB): authority unstripped
+  37,688,952/38,100,000 B, stripped 4,433,552/4,470,000 B; deployment stripped
+  6,056,600/6,140,000 B; Lua adapter unstripped 4,672,384/4,750,000 B, stripped
+  989,096/1,048,576 B; Hyprland adapter unstripped 2,525,184/2,575,000 B,
+  stripped 633,952/647,000 B; `prod_diagnose_bytes=1815`, field_count=76.
+- **Deliberate measured revisions (rationale in D206).**
+  `SOURCE_TOTAL_SLOC_BUDGET` 47,050 -> 47,600 (measured 47,164);
+  `ADAPTER_RUST_SLOC_BUDGET` 9,190 -> 9,300 (measured 9,206). All binary,
+  deployment and focused ceilings unchanged/passing; no code moved/excluded,
+  no Lua file split, no crate/dependency added, no diagnose schema change.
+- **Remaining unverified / non-claims.** No physical GPU/DRM/seat/login or
+  full shell drop-in claim; arbitrary `hyprctl eval`/`keyword`/shell execution
+  remains prohibited; malicious/hostile adapter can only cause bounded
+  rejection or explicit partial diagnostics (never arbitrary authority
+  mutation); post-commit explicit partial is an unavoidable acknowledgement
+  window and is reported truthfully without claiming last-known-good
+  retention; adapter process death after activation is recovered by a fresh
+  startup install on reconnect (not a rollback). Working-day D199 flake is
+  pre-existing and unrelated (exact layout present when pixel wait times out).

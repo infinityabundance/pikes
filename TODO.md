@@ -1,4 +1,4 @@
-# Pikes × Omarchy remaining programme (post-D205)
+# Pikes × Omarchy remaining programme (post-D206)
 
 This is the concise, honest remaining-work tracker for the pinned Omarchy
 Quattro programme. It does **not** replace the source-derived consumer matrix:
@@ -8,13 +8,13 @@ with contracts in [`docs/contracts.md`](docs/contracts.md) and the
 Laboratory/Target profiles and gates in
 [`docs/compatibility-profile.md`](docs/compatibility-profile.md).
 
-**Status today (D205):** bounded software-headless laboratory implementation
+**Status today (D206):** bounded software-headless laboratory implementation
 only; drop-in compatibility is a target and all Target gates remain
 **OPEN / NOT MET**. The working-day court
 (`./lab/run working-day-court`, `tests/working_day_court.rs`) records
 **28 PASS / 12 SKIP / 6 BLOCKED / 0 FAIL** across 46 scenarios, all PASS lines
 labeled `claim=pikes_only` software-headless 320x240. Evidence:
-[`docs/evidence.md` D205](docs/evidence.md), contracts §106, decisions D205.
+[`docs/evidence.md` D206](docs/evidence.md), contracts §107, decisions D206.
 No claim of differential Hyprland parity, stock Omarchy certification, physical
 GPU/DRM/seat/login, or browser/portal/service compatibility.
 
@@ -46,8 +46,8 @@ GPU/DRM/seat/login, or browser/portal/service compatibility.
   (D195; I15/Q06).** Real unmodified pinned
   `bin/omarchy-clipboard-paste-text --universal` now dispatches through the
   private `hyprctl` shim to the installed closed Lua callback alias: shim
-  emits only closed `symbol universal_paste <id>`, adapter protocol v4
-  (`hello 4`, v3 rejected) translates to alias `<prefix>-u` with bounded
+  emits only closed `symbol universal_paste <id>`, adapter protocol v5 `hello 5`
+  since D206 (v4 `hello 4` at D195; v3/v4 rejected) translates to alias `<prefix>-u` with bounded
   staged `action universal_paste <alias>` and `action=0|1` ack, alias book/
   authority swap on matching accepted install, retain last-known-good on
   rejected installs, clear on accepted no-symbol install/disconnect/
@@ -112,7 +112,11 @@ GPU/DRM/seat/login, or browser/portal/service compatibility.
   single-flight authority/Lua-adapter transaction with 4000 ms deadline,
   atomic last-known-good swap, old timer/callback cancellation, once-only
   `config.reloaded`, lock reject/isolation and worker/disconnect cancellation,
-  plus truthful plain `configerrors`; destructive reload-guard/restart/theme
+  plus truthful plain `configerrors`; D206 makes commit/activation boundaries
+  explicit at protocol v5 (`hello 5`, `ok stage`/`activate`/authority commit/
+  `active`) with pre-commit rollback, explicit `committed_activation_failed`
+  post-commit status (never plain rejection), deterministic boundary faults and
+  real Lua lab-hook fault evidence; destructive reload-guard/restart/theme
   script side effects and the Python typing helper remain SKIPped/blocked.
 - [x] **Stock minimize-to-dock and dock restore (D197; I02/I03/I09).**
   Real unmodified pinned `omarchy-hyprland-window-minimize` and
@@ -311,19 +315,17 @@ authority `WmCommand` reducer and stay inside budgets.
   paired runs on an authorized combined image, whole compositor group
   PSS/RSS/USS incl adapter/worker/supervisor, shell/services separately; no
   equivalence between renderer-kill and physical GPU reset.
-- [ ] **Budget hygiene:** D205 measured authority 46,681/47,050,
-  session/mod.rs raw 6,827/6,920, adapter Rust 9,003/9,190, Lua shim
+- [ ] **Budget hygiene:** D206 measured authority 47,164/47,600,
+  session/mod.rs raw 6,827/6,920, adapter Rust 9,206/9,300, Lua shim
   1,797/1,835 lines in the single shim, renderer 2,032/2,075, nested
-  1,268/1,300, client presentation 3,166/3,300, deployment 62,150/63,400;
-  authority unstripped 37,557,224/38,100,000 B, stripped 4,399,432/
-  4,470,000 B; deployment stripped 6,017,664/6,140,000 B; Lua adapter
-  unstripped 4,655,344/4,750,000 B, stripped 984,712/1,048,576 B; Hyprland
-  adapter unstripped 2,523,896/2,575,000 B and stripped 633,520/647,000 B;
-  deps 64/70/125; ready RSS 5,024/6,144 KiB. D205 deliberate measured ~2%
-  ceiling revisions: adapter Rust 8,890 -> 9,190, deployment SLOC 62,000 ->
-  63,400, adapter unstripped 4,610,000 -> 4,750,000 B, Hyprland unstripped
-  2,330,000 -> 2,575,000 B, Hyprland stripped 600,000 -> 647,000 B,
-  deployment stripped 6,010,000 -> 6,140,000 B (no code moved/excluded).
+  1,268/1,300, client presentation 3,166/3,300, deployment 62,836/63,400;
+  authority unstripped 37,688,952/38,100,000 B, stripped 4,433,552/
+  4,470,000 B; deployment stripped 6,056,600/6,140,000 B; Lua adapter
+  unstripped 4,672,384/4,750,000 B, stripped 989,096/1,048,576 B; Hyprland
+  adapter unstripped 2,525,184/2,575,000 B and stripped 633,952/647,000 B;
+  deps 64/70/125; ready RSS 5,112/6,144 KiB. D206 deliberate measured SLOC
+  revisions: authority 47,050 -> 47,600 and adapter Rust 9,190 -> 9,300
+  (binary/deployment ceilings unchanged; no code moved/excluded).
   Consolidate before further
   growth and never exclude test code, split the Lua shim to evade its line
   metric, minify, or move code to game counters. Lab memory ceiling is `16g`
@@ -347,6 +349,23 @@ authority `WmCommand` reducer and stay inside budgets.
   `claim=differential_reference` lines, and a 30-second demo after
   representative workflows pass. Current D192 artifact runs at least twice
   deterministically in the bounded lab and records peak memory/oom_kill.
+
+## Verification snapshot (D206, bounded lab)
+
+- `doctor-1798592886` PASS: `memory.max=17179869184`, swap 0, 2 CPUs, 256
+  PIDs, oom_kill=0.
+- D206 explicit reload boundaries: `lua-adapter-court-1798594033` PASS 4/0
+  (D206 real Lua lab-hook prepare/staged/committed faults + D203/D200/slice);
+  controlled fake-adapter matrix PASS (pre-stage, staged worker SIGKILL/lock/
+  disconnect, local reload, committed timeout/disconnect/error/worker
+  completion, malformed/stale/reconnect); `working-day-court-1798594123`/
+  `-1798594358` PASS **28/12/6/0 across 46** (known D199 pinned-window pixel
+  flake on `-1798594078`/`-1798594153`/`-1798594192` then two passes);
+  `omarchy-court-1798594242` 9/0; `lock-court-1798594345` 4/0; `wm-court`
+  2/0; `capture-court` 1/0; `usability-court-1798594050`/`-1798594064` PASS;
+  full `test-1798593965` **673 passed / 0 failed / 53 ignored** (peak
+  149,127,168 B, oom 0); `budget-1798594389` PASS and `footprint-1798594457`
+  `budget_verdict=yes` (all oom_kill=0, `field_count=76`).
 
 ## Verification snapshot (D205, bounded lab)
 

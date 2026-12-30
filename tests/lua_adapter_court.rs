@@ -3755,3 +3755,281 @@ fn external_real_lua_hyprctl_reload_transaction_configerrors_and_isolation() {
     let _ = hypr.child.wait();
     kill_fixture_leftovers(&base);
 }
+
+#[cfg(feature = "lab-hooks")]
+#[ignore = "run via ./lab/run lua-adapter-court (requires pinned lua 5.5.1 and lua adapter lab hooks)"]
+#[test]
+fn external_real_lua_reload_fault_boundaries() {
+    let court_start = Instant::now();
+    let sess = SessionProc::launch_wm(1000, 3000, None);
+    sess.wait_epoch_running(1, T);
+    let base = sess.runtime_dir.join("lua-d206");
+    fs::create_dir_all(&base).expect("create D206 base dir");
+    let fx = setup_fixture(&sess);
+    let proof = sh_quote(&fx.proof);
+    let baseline = format!(
+        "hl.config({{ general = {{ gaps_in = 5, gaps_out = 10, border_size = 0 }} }})\n\
+         hl.bind(\"SUPER + RETURN\", hl.dsp.exec_cmd(\"echo BASE >> {proof}\"))\n\
+         hl.bind(\"SUPER + LEFT\", hl.dsp.focus({{ direction = \"l\" }}))\n"
+    );
+    fs::write(&fx.config, &baseline).expect("write D206 baseline config");
+    let fault_path = sess.runtime_dir.join("lab-reload-fault");
+    let set_fault = |mode: &str| fs::write(&fault_path, mode).expect("write lab fault");
+    let clear_fault = || {
+        let _ = fs::remove_file(&fault_path);
+    };
+    clear_fault();
+    let mut hypr = HyprProc::spawn(&sess, HYPR_SIG);
+    assert!(hypr.alive(), "D206 hypr adapter alive");
+    let adapter_log = base.join("adapter.log");
+    let mut adapter = AdapterProc::spawn(&sess, &fx, &adapter_log, 3000, "trusted");
+    wait_adapter_ready(&sess, &mut adapter, (1, 2, 1, 1, 0), "D206 baseline");
+    let runtime = sess.runtime_dir.clone();
+    let run_reload = || {
+        let runtime = runtime.clone();
+        thread::spawn(move || pikes::ctl::ctl_request(&runtime, "omarchy-reload").unwrap())
+    };
+
+    // Adapter-controlled failure before the candidate is staged.
+    fs::write(
+        &fx.config,
+        format!(
+            "hl.config({{ general = {{ gaps_in = 6, gaps_out = 10, border_size = 0 }} }})\n\
+             hl.bind(\"SUPER + RETURN\", hl.dsp.exec_cmd(\"echo NEW1 >> {proof}\"))\n\
+             hl.bind(\"SUPER + RIGHT\", hl.dsp.focus({{ direction = \"r\" }}))\n"
+        ),
+    )
+    .expect("write D206 new1 config");
+    set_fault("prepare_error");
+    let reload = run_reload();
+    assert_eq!(reload.join().unwrap(), "err reload lua_error\n");
+    wait_log_contains(
+        &adapter_log,
+        "event reload_error reason=lua error: lab fault prepare",
+        "D206 prepare fault",
+    );
+    let status = wait_status(
+        &sess,
+        |s| {
+            s.get("adapter_reload_phase").map(String::as_str) == Some("idle")
+                && s.get("adapter_reload_partial").map(String::as_str) == Some("0")
+        },
+        "D206 prepare fault settles",
+    );
+    assert_eq!(status["bindings_generation"], "1");
+    assert_eq!(status["bindings_records"], "2");
+    assert_eq!(status["wm_gaps_in"], "5");
+    assert_eq!(status["adapter_config_error"], "lua_error");
+    assert_eq!(
+        sess.ctl("omarchy-configerrors"),
+        "ok\nconfig_error=lua_error\nend\n"
+    );
+    shortcut(&sess, MOD_SUPER, KEY_RETURN);
+    wait_proof_count(&fx.proof, "BASE", 1, "D206 prepare fault last-good alias");
+    assert!(adapter.alive(), "D206 adapter alive after prepare fault");
+
+    // Adapter-controlled failure after authority staged candidate, before commit.
+    fs::write(
+        &fx.config,
+        format!(
+            "hl.config({{ general = {{ gaps_in = 7, gaps_out = 10, border_size = 0 }} }})\n\
+             hl.bind(\"SUPER + RETURN\", hl.dsp.exec_cmd(\"echo NEW2 >> {proof}\"))\n\
+             hl.bind(\"SUPER + UP\", hl.dsp.focus({{ direction = \"u\" }}))\n"
+        ),
+    )
+    .expect("write D206 new2 config");
+    let reloaded_before = log_count(&adapter_log, "status=ok event=config.reloaded");
+    set_fault("staged_error");
+    let reload = run_reload();
+    assert_eq!(reload.join().unwrap(), "err reload lua_error\n");
+    wait_log_contains(
+        &adapter_log,
+        "event reload_staged token=2 reload=2",
+        "D206 staged ack before fault",
+    );
+    wait_log_contains(
+        &adapter_log,
+        "event reload_error reason=lua error: lab fault staged",
+        "D206 staged fault",
+    );
+    let status = wait_status(
+        &sess,
+        |s| {
+            s.get("adapter_reload_phase").map(String::as_str) == Some("idle")
+                && s.get("adapter_reloads_rolled_back")
+                    .map(String::as_str)
+                    .is_some_and(|v| v >= "1")
+        },
+        "D206 staged fault rolls back",
+    );
+    assert_eq!(status["bindings_generation"], "1");
+    assert_eq!(status["bindings_records"], "2");
+    assert_eq!(status["wm_gaps_in"], "5");
+    assert_eq!(status["adapter_reloads_activated"], "0");
+    assert_eq!(status["adapter_config_error"], "lua_error");
+    assert_eq!(
+        log_count(&adapter_log, "status=ok event=config.reloaded"),
+        reloaded_before,
+        "no config.reloaded on staged rejection"
+    );
+    shortcut(&sess, MOD_SUPER, KEY_RETURN);
+    wait_proof_count(&fx.proof, "BASE", 2, "D206 staged fault last-good alias");
+    assert!(adapter.alive(), "D206 adapter alive after staged fault");
+
+    // Adapter exits after receiving stage ack; authority rolls back pre-commit.
+    fs::write(
+        &fx.config,
+        format!(
+            "hl.config({{ general = {{ gaps_in = 8, gaps_out = 10, border_size = 0 }} }})\n\
+             hl.bind(\"SUPER + RETURN\", hl.dsp.exec_cmd(\"echo NEW3 >> {proof}\"))\n\
+             hl.bind(\"SUPER + DOWN\", hl.dsp.focus({{ direction = \"d\" }}))\n"
+        ),
+    )
+    .expect("write D206 new3 config");
+    set_fault("staged_exit");
+    let reload = run_reload();
+    assert_eq!(reload.join().unwrap(), "err reload adapter_disconnected\n");
+    let status = wait_status(
+        &sess,
+        |s| {
+            s.get("adapter_connected").map(String::as_str) == Some("0")
+                && s.get("adapter_reload_phase").map(String::as_str) == Some("idle")
+        },
+        "D206 staged disconnect settles",
+    );
+    assert_eq!(status["bindings_generation"], "1");
+    assert_eq!(status["bindings_records"], "2");
+    assert_eq!(status["wm_gaps_in"], "5");
+    assert_eq!(status["adapter_config_error"], "adapter_disconnected");
+    assert_eq!(status["adapter_reloads_partial"], "0");
+    assert_eq!(
+        sess.ctl("omarchy-configerrors"),
+        "ok\nconfig_error=adapter_disconnected\nend\n"
+    );
+    adapter.wait_reaped(T);
+    wait_log_contains(&adapter_log, "event reload_staged", "D206 staged exit ack");
+
+    // Reconnect with the baseline config restores a clean install.
+    clear_fault();
+    fs::write(&fx.config, &baseline).expect("restore baseline config");
+    let adapter2_log = base.join("adapter2.log");
+    let mut adapter2 = AdapterProc::spawn(&sess, &fx, &adapter2_log, 3000, "trusted");
+    wait_adapter_ready(
+        &sess,
+        &mut adapter2,
+        (2, 2, 1, 1, 0),
+        "D206 reconnect baseline",
+    );
+    let status = wait_status(
+        &sess,
+        |s| s.get("adapter_config_error").map(String::as_str) == Some("-"),
+        "D206 reconnect clean configerrors",
+    );
+    assert_eq!(status["adapter_reload_phase"], "idle");
+
+    // Adapter exits after authority commit and activation, before `active` ack.
+    fs::write(
+        &fx.config,
+        format!(
+            "hl.config({{ general = {{ gaps_in = 9, gaps_out = 10, border_size = 0 }} }})\n\
+             hl.bind(\"SUPER + RETURN\", hl.dsp.exec_cmd(\"echo NEW4 >> {proof}\"))\n\
+             hl.bind(\"SUPER + RIGHT\", hl.dsp.focus({{ direction = \"r\" }}))\n"
+        ),
+    )
+    .expect("write D206 new4 config");
+    set_fault("committed_exit");
+    let (ok, out, err) = run_hyprctl(&sess, &fx, &["reload"]);
+    assert!(
+        !ok && out.is_empty() && err == "pikes-compat-hypr: reload committed_activation_failed\n",
+        "D206 committed exit hyprctl: ok={ok} out={out:?} err={err:?}"
+    );
+    let status = wait_status(
+        &sess,
+        |s| {
+            s.get("adapter_connected").map(String::as_str) == Some("0")
+                && s.get("adapter_reload_partial").map(String::as_str) == Some("1")
+        },
+        "D206 committed disconnect partial",
+    );
+    assert_eq!(status["bindings_generation"], "3");
+    assert_eq!(status["bindings_records"], "2");
+    assert_eq!(status["wm_gaps_in"], "9");
+    assert_eq!(
+        status["adapter_reload_partial_cause"],
+        "adapter_disconnected"
+    );
+    assert_eq!(status["adapter_reloads_partial"], "1");
+    assert_eq!(
+        status["adapter_config_error"],
+        "committed_activation_failed"
+    );
+    assert_eq!(
+        sess.ctl("omarchy-configerrors"),
+        "ok\nconfig_error=committed_activation_failed\nend\n"
+    );
+    let (ok, out, err) = run_hyprctl(&sess, &fx, &["configerrors"]);
+    assert!(
+        ok && out == "config error: committed_activation_failed\n" && err.is_empty(),
+        "D206 committed exit configerrors: ok={ok} out={out:?} err={err:?}"
+    );
+    adapter2.wait_reaped(T);
+    wait_log_contains(
+        &adapter2_log,
+        "event reload_activated token=2 reload=4",
+        "D206 committed activation before exit",
+    );
+
+    // Reconnect with the committed config converges and clears the partial flag.
+    clear_fault();
+    let adapter3_log = base.join("adapter3.log");
+    let mut adapter3 = AdapterProc::spawn(&sess, &fx, &adapter3_log, 3000, "trusted");
+    wait_adapter_ready(
+        &sess,
+        &mut adapter3,
+        (4, 2, 1, 1, 0),
+        "D206 reconnect new config",
+    );
+    let status = wait_status(
+        &sess,
+        |s| {
+            s.get("adapter_reload_partial").map(String::as_str) == Some("0")
+                && s.get("adapter_config_error").map(String::as_str) == Some("-")
+        },
+        "D206 reconnect clears partial",
+    );
+    assert_eq!(status["bindings_generation"], "4");
+    assert_eq!(status["wm_gaps_in"], "9");
+    assert_eq!(
+        sess.ctl("omarchy-configerrors"),
+        "ok\nconfig_error=-\nend\n"
+    );
+    shortcut(&sess, MOD_SUPER, KEY_RETURN);
+    wait_proof_count(
+        &fx.proof,
+        "NEW4",
+        1,
+        "D206 new config alias after reconnect",
+    );
+
+    let summary = format!(
+        "court=lua-adapter-d206-faults\n\
+         result=PASS\n\
+         backend=software-headless\n\
+         prepare_error=rejected lua_error last_good=gen1 gaps5\n\
+         staged_error=rolled_back lua_error config_reloaded=no last_good=gen1 gaps5\n\
+         staged_exit=disconnected precommit rolled_back gen1 gaps5\n\
+         committed_exit=partial committed_activation_failed gen3 gaps9 reconnect=gen4 clean\n\
+         duration_ms={}\n",
+        court_start.elapsed().as_millis()
+    );
+    write_artifact("d206-fault-summary", &summary);
+    copy_artifact("d206-adapter.log", &adapter_log);
+    copy_artifact("d206-adapter2.log", &adapter2_log);
+    copy_artifact("d206-adapter3.log", &adapter3_log);
+    adapter.kill();
+    adapter2.kill();
+    adapter3.kill();
+    hypr.child.kill().ok();
+    let _ = hypr.child.wait();
+    kill_fixture_leftovers(&base);
+}

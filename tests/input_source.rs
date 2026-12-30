@@ -618,7 +618,7 @@ fn configured_wheel_bindings_switch_workspaces_and_respect_lock_and_recovery() {
     a.wait_pointer_enter_count(1, T).expect("pointer focus");
 
     let mut adapter = TestAdapter::connect(&sess);
-    adapter.send("hello 4\n");
+    adapter.send("hello 5\n");
     assert_eq!(adapter.recv(), "ok hello\n");
     let ok = adapter.install(
         1,
@@ -837,7 +837,7 @@ fn configured_resize_bindings_adjust_geometry_pixels_recovery_and_lock() {
     broker.hello("keyboard,pointer", "resize-seat");
     wait_source_connected(&sess);
     let mut adapter = TestAdapter::connect(&sess);
-    adapter.send("hello 4\n");
+    adapter.send("hello 5\n");
     assert_eq!(adapter.recv(), "ok hello\n");
     let records = [
         "rec 64 12 native resize:-100:0",

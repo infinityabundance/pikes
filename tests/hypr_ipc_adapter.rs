@@ -174,7 +174,7 @@ impl ScriptActionAdapter {
             stream,
             reader: BufReader::new(clone),
         };
-        adapter.send_line("hello 4");
+        adapter.send_line("hello 5");
         assert_eq!(adapter.recv(), "ok hello\n");
         adapter
     }
@@ -3330,10 +3330,16 @@ fn hyprctl_reload_and_configerrors_forward_typed_transaction() {
     let reload = spawn_reload(vec!["reload"], &link, &work, &xdg, &signature);
     assert_eq!(script.recv(), "reload 1\n");
     assert_eq!(sess.ctl("omarchy-reload").trim_end(), "err reload busy");
-    script.send_line("install 2 1\nrec 64 105 native focus_left\nend 2");
+    script.send_line("install 2 1 reload 1\nrec 64 105 native focus_left\nend 2");
+    let stage = script.recv();
+    assert_eq!(
+        stage,
+        "ok stage token=2 records=1 native=1 aliases=0 defaults=0\n"
+    );
+    script.send_line("activate 2");
     let ack = script.recv();
     assert!(ack.starts_with("ok install token=2 gen=2"), "{ack:?}");
-    script.send_line("reload_ok 1");
+    script.send_line("active 2 1");
     let (ok, out, err) = reload.join().unwrap();
     assert!(
         ok && out == "ok\n" && err.is_empty(),
@@ -3403,10 +3409,16 @@ fn hyprctl_reload_and_configerrors_forward_typed_transaction() {
         &signature,
     );
     assert_eq!(script.recv(), "reload 3\n");
-    script.send_line("install 3 0\nend 3");
+    script.send_line("install 3 0 reload 3\nend 3");
+    let stage = script.recv();
+    assert_eq!(
+        stage,
+        "ok stage token=3 records=0 native=0 aliases=0 defaults=0\n"
+    );
+    script.send_line("activate 3");
     let ack = script.recv();
     assert!(ack.starts_with("ok install token=3 gen=3"), "{ack:?}");
-    script.send_line("reload_ok 3");
+    script.send_line("active 3 3");
     let (ok, out, err) = reload.join().unwrap();
     assert!(
         ok && out == "ok\n" && err.is_empty(),

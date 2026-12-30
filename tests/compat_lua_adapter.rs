@@ -1589,6 +1589,35 @@ fn install_records(client: &mut AdapterClient, token: u64, lines: &[&str]) -> St
 }
 
 #[cfg(feature = "lab-hooks")]
+fn reload_candidate(
+    client: &mut AdapterClient,
+    token: u64,
+    reload_token: u64,
+    lines: &[&str],
+) -> String {
+    let count = lines.iter().filter(|line| line.starts_with("rec ")).count();
+    let mut text = format!("install {token} {count} reload {reload_token}\n");
+    for line in lines {
+        text.push_str(line);
+        text.push('\n');
+    }
+    text.push_str(&format!("end {token}\n"));
+    client.send(&text);
+    client.recv()
+}
+
+#[cfg(feature = "lab-hooks")]
+fn reload_activate(client: &mut AdapterClient, token: u64) -> String {
+    client.send(&format!("activate {token}\n"));
+    client.recv()
+}
+
+#[cfg(feature = "lab-hooks")]
+fn reload_active(client: &mut AdapterClient, token: u64, reload_token: u64) {
+    client.send(&format!("active {token} {reload_token}\n"));
+}
+
+#[cfg(feature = "lab-hooks")]
 #[test]
 fn authority_adapter_socket_validates_records_dispatches_and_keeps_last_good() {
     let sess = SessionProc::launch_wm(1000, 3000, None);
@@ -2579,7 +2608,7 @@ printf 'shim_version\\t1\\nlua_version\\tLua 5.5.1 fake\\nconfig\\t%s\\nstatus\\
         .expect("write timeout");
     let mut writer = stream.try_clone().expect("clone socket");
     let mut reader = BufReader::new(stream);
-    assert_eq!(test_socket_read_line(&mut reader), "hello 4\n");
+    assert_eq!(test_socket_read_line(&mut reader), "hello 5\n");
     writer.write_all(b"ok hello\n").expect("hello ack");
     let alias1 = wait_install_request(&mut reader, 1);
     // Lost ack: dispatch must fail closed with an explicit reason and never
@@ -2634,6 +2663,10 @@ printf 'shim_version\\t1\\nlua_version\\tLua 5.5.1 fake\\nconfig\\t%s\\nstatus\\
     stdin.flush().expect("flush reload");
     let alias2 = wait_install_request(&mut reader, 2);
     assert_ne!(alias1, alias2, "aliases must never be reused");
+    writer
+        .write_all(b"ok stage token=2 records=2 native=1 aliases=1 defaults=0\n")
+        .expect("stage reload");
+    assert_eq!(test_socket_read_line(&mut reader), "activate 2\n");
     // Old and new aliases both fail closed while generation 2 is uncertain.
     writer
         .write_all(format!("dispatch {alias1}\ndispatch {alias2}\n").as_bytes())
@@ -2685,6 +2718,7 @@ printf 'shim_version\\t1\\nlua_version\\tLua 5.5.1 fake\\nconfig\\t%s\\nstatus\\
         "event install_ok reload=1 gen=2 records=2 native=1 aliases=1 skipped=0 duplicate_shadows=0 globals=0 token=2",
         "gen2 commit",
     );
+    assert_eq!(test_socket_read_line(&mut reader), "active 2 0\n");
     writer
         .write_all(format!("dispatch {alias1}\ndispatch {alias2}\n").as_bytes())
         .expect("dispatch old and new after gen2");
@@ -2716,6 +2750,10 @@ printf 'shim_version\\t1\\nlua_version\\tLua 5.5.1 fake\\nconfig\\t%s\\nstatus\\
     stdin.flush().expect("flush reload 3");
     let alias3 = wait_install_request(&mut reader, 3);
     assert_ne!(alias2, alias3);
+    writer
+        .write_all(b"ok stage token=3 records=2 native=1 aliases=1 defaults=0\n")
+        .expect("stage third reload");
+    assert_eq!(test_socket_read_line(&mut reader), "activate 3\n");
     writer
         .write_all(b"err install token=3 reason=invalid_alias\n")
         .expect("reject third reload");
@@ -4049,17 +4087,41 @@ fn authority_reload_transaction_bounded_single_flight_and_truthful_errors() {
     };
     assert_eq!(adapter.recv(), "reload 1\n");
     assert_eq!(sess.ctl("omarchy-reload").trim_end(), "err reload busy");
-    let ack = install_records(
+    let stage = reload_candidate(
         &mut adapter,
         2,
+        1,
         &["cfg general.gaps_in 7", "rec 64 105 native focus_left"],
     );
-    assert!(ack.starts_with("ok install token=2 gen=2"), "{ack}");
-    adapter.send("reload_ok 1\n");
-    assert_eq!(reload.join().unwrap().unwrap(), "ok\n");
+    assert_eq!(
+        stage,
+        "ok stage token=2 records=1 native=1 aliases=0 defaults=0\n"
+    );
+    let staged = sess.status();
+    assert_eq!(staged["adapter_reload_phase"], "staged");
+    assert_eq!(staged["bindings_generation"], "1");
+    assert_eq!(staged["adapter_reloads_staged"], "1");
+    assert_eq!(staged["adapter_reloads_committed"], "0");
+    let ack = reload_activate(&mut adapter, 2);
+    assert_eq!(
+        ack,
+        "ok install token=2 gen=2 records=1 native=1 aliases=0 defaults=0\n"
+    );
+    let committed = sess.status();
+    assert_eq!(committed["adapter_reload_phase"], "committed");
+    assert_eq!(committed["adapter_reloads_committed"], "1");
+    assert_eq!(committed["adapter_reloads_activated"], "0");
+    reload_active(&mut adapter, 2, 1);
+    assert_eq!(
+        reload.join().unwrap().unwrap(),
+        "ok reload activated gen=2\n"
+    );
     let status = sess.status();
     assert_eq!(status["bindings_generation"], "2");
     assert_eq!(status["adapter_reloads_ok"], "1");
+    assert_eq!(status["adapter_reloads_activated"], "1");
+    assert_eq!(status["adapter_reload_phase"], "idle");
+    assert_eq!(status["adapter_reload_partial"], "0");
     assert_eq!(status["adapter_reload_pending"], "0");
     assert_eq!(status["adapter_config_error"], "-");
     assert_eq!(
@@ -4072,9 +4134,10 @@ fn authority_reload_transaction_bounded_single_flight_and_truthful_errors() {
         thread::spawn(move || pikes::ctl::ctl_request(&runtime, "omarchy-reload"))
     };
     assert_eq!(adapter.recv(), "reload 2\n");
-    let ack = install_records(
+    let ack = reload_candidate(
         &mut adapter,
         3,
+        2,
         &[
             "rec 64 105 native focus_left",
             "rec 64 105 native focus_left",
@@ -4117,15 +4180,24 @@ fn authority_reload_transaction_bounded_single_flight_and_truthful_errors() {
         thread::spawn(move || pikes::ctl::ctl_request(&runtime, "omarchy-reload"))
     };
     assert_eq!(adapter.recv(), "reload 4\n");
-    let ack = install_records(
+    let stage = reload_candidate(
         &mut adapter,
+        4,
         4,
         &["cfg general.gaps_in 9", "rec 64 105 native focus_left"],
     );
+    assert_eq!(
+        stage,
+        "ok stage token=4 records=1 native=1 aliases=0 defaults=0\n"
+    );
+    let ack = reload_activate(&mut adapter, 4);
     assert!(ack.starts_with("ok install token=4 gen=3"), "{ack}");
-    adapter.send("reload_ok 4\n");
-    assert_eq!(reload.join().unwrap().unwrap(), "ok\n");
-    adapter.send("reload_ok 99\n");
+    reload_active(&mut adapter, 4, 4);
+    assert_eq!(
+        reload.join().unwrap().unwrap(),
+        "ok reload activated gen=3\n"
+    );
+    adapter.send("active 99 0\n");
     let status = sess.wait_status(
         |s| s.get("adapter_reload_stale").map(String::as_str) == Some("1"),
         T,
@@ -4248,6 +4320,378 @@ fn authority_reload_transaction_bounded_single_flight_and_truthful_errors() {
     assert_eq!(status["adapter_reload_pending"], "0");
     assert_eq!(status["bindings_generation"], "3");
     assert_eq!(status["adapter_config_error"], "adapter_disconnected");
+    sess.quit();
+}
+
+#[cfg(feature = "lab-hooks")]
+#[test]
+fn authority_reload_stage_commit_activation_fault_matrix() {
+    let mut sess = SessionProc::launch_wm(1000, 3000, None);
+    sess.wait_epoch_running(1, T);
+    let mut adapter = AdapterClient::connect(&sess);
+    adapter.send(HELLO_LINE);
+    assert_eq!(adapter.recv(), "ok hello\n");
+    let initial = install_records(
+        &mut adapter,
+        1,
+        &["cfg general.gaps_in 1", "rec 64 105 native focus_left"],
+    );
+    assert!(initial.starts_with("ok install token=1 gen=1"), "{initial}");
+    let runtime = sess.runtime_dir.clone();
+    let spawn_reload = |runtime: std::path::PathBuf| {
+        thread::spawn(move || pikes::ctl::ctl_request(&runtime, "omarchy-reload"))
+    };
+
+    // Boundary 1: failure before staging completes rejects with last-known-good.
+    let reload = spawn_reload(runtime.clone());
+    assert_eq!(adapter.recv(), "reload 1\n");
+    let ack = reload_candidate(
+        &mut adapter,
+        2,
+        1,
+        &[
+            "rec 64 105 native focus_left",
+            "rec 64 105 native focus_left",
+        ],
+    );
+    assert_eq!(ack, "err install token=2 reason=duplicate_chord\n");
+    adapter.send("reload_error 1 duplicate_chord\n");
+    assert_eq!(
+        reload.join().unwrap().unwrap(),
+        "err reload duplicate_chord\n"
+    );
+    let status = sess.status();
+    assert_eq!(status["bindings_generation"], "1");
+    assert_eq!(status["wm_gaps_in"], "1");
+    assert_eq!(status["adapter_reload_phase"], "idle");
+    assert_eq!(status["adapter_reload_partial"], "0");
+    assert_eq!(status["adapter_config_error"], "duplicate_chord");
+
+    // Boundary 2: staged then worker SIGKILL rolls back pre-commit state.
+    let reload = spawn_reload(runtime.clone());
+    assert_eq!(adapter.recv(), "reload 2\n");
+    let stage = reload_candidate(
+        &mut adapter,
+        3,
+        2,
+        &["cfg general.gaps_in 7", "rec 64 105 native focus_left"],
+    );
+    assert_eq!(
+        stage,
+        "ok stage token=3 records=1 native=1 aliases=0 defaults=0\n"
+    );
+    let staged = sess.status();
+    assert_eq!(staged["adapter_reload_phase"], "staged");
+    assert_eq!(staged["bindings_generation"], "1");
+    assert_eq!(staged["wm_gaps_in"], "1");
+    let pre_epoch: u64 = staged["epoch"].parse().expect("epoch");
+    sess.kill_worker(Signal::KILL);
+    assert_eq!(
+        reload.join().unwrap().unwrap(),
+        "err reload worker_recovering\n"
+    );
+    sess.wait_status(
+        |s| {
+            s.get("adapter_reload_phase").map(String::as_str) == Some("idle")
+                && s.get("adapter_config_error").map(String::as_str) == Some("worker_recovering")
+                && s.get("bindings_generation").map(String::as_str) == Some("1")
+                && s.get("wm_gaps_in").map(String::as_str) == Some("1")
+                && s.get("epoch")
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .is_some_and(|v| v > pre_epoch)
+        },
+        T,
+        "staged worker recovery rollback",
+    );
+    assert_eq!(
+        reload_activate(&mut adapter, 3),
+        "err install token=3 reason=reload_cancelled\n"
+    );
+    adapter.send("reload_error 2 reload_cancelled\n");
+    sess.wait_status(
+        |s| {
+            s.get("adapter_reload_cancelled").map(String::as_str) == Some("0")
+                && s.get("adapter_config_error").map(String::as_str) == Some("worker_recovering")
+        },
+        T,
+        "cancelled staged fence cleared",
+    );
+
+    // Boundary 3: adapter requests activation while locked -> pre-commit reject.
+    let reload = spawn_reload(runtime.clone());
+    assert_eq!(adapter.recv(), "reload 3\n");
+    let stage = reload_candidate(
+        &mut adapter,
+        4,
+        3,
+        &["cfg general.gaps_in 8", "rec 64 105 native focus_left"],
+    );
+    assert!(stage.starts_with("ok stage token=4"), "{stage}");
+    let mut lock = LockFixtureClient::connect(&sess.lock_socket_path, true).expect("lock");
+    lock.lock_and_commit([0x12, 0x34, 0x56, 0xFF], 320, 240, T)
+        .expect("lock commit");
+    lock.wait_locked(T).expect("locked");
+    assert_eq!(
+        reload_activate(&mut adapter, 4),
+        "err install token=4 reason=locked\n"
+    );
+    adapter.send("reload_error 3 locked\n");
+    assert_eq!(reload.join().unwrap().unwrap(), "err reload locked\n");
+    let status = sess.status();
+    assert_eq!(status["bindings_generation"], "1");
+    assert_eq!(status["wm_gaps_in"], "1");
+    assert_eq!(status["adapter_config_error"], "locked");
+    assert_eq!(status["adapter_reload_phase"], "idle");
+    lock.unlock_and_destroy().expect("unlock");
+    sess.wait_status(
+        |s| s.get("lock_phase").map(String::as_str) == Some("unlocked"),
+        T,
+        "unlocked after staged rejection",
+    );
+
+    // Boundary 4: staged then adapter disconnect rolls back pre-commit state.
+    let reload = spawn_reload(runtime.clone());
+    assert_eq!(adapter.recv(), "reload 4\n");
+    let stage = reload_candidate(
+        &mut adapter,
+        5,
+        4,
+        &["cfg general.gaps_in 9", "rec 64 105 native focus_left"],
+    );
+    assert!(stage.starts_with("ok stage token=5"), "{stage}");
+    adapter
+        .stream
+        .shutdown(Shutdown::Both)
+        .expect("adapter shutdown");
+    assert_eq!(
+        reload.join().unwrap().unwrap(),
+        "err reload adapter_disconnected\n"
+    );
+    let status = sess.wait_status(
+        |s| s.get("adapter_connected").map(String::as_str) == Some("0"),
+        T,
+        "adapter disconnected after stage",
+    );
+    assert_eq!(status["bindings_generation"], "1");
+    assert_eq!(status["wm_gaps_in"], "1");
+    assert_eq!(status["adapter_config_error"], "adapter_disconnected");
+    assert_eq!(status["adapter_reload_phase"], "idle");
+
+    // Fresh connection recovers and local reload (token 0) handshake succeeds.
+    let mut adapter2 = AdapterClient::connect(&sess);
+    adapter2.send(HELLO_LINE);
+    assert_eq!(adapter2.recv(), "ok hello\n");
+    let ok = install_records(
+        &mut adapter2,
+        6,
+        &["cfg general.gaps_in 10", "rec 64 105 native focus_left"],
+    );
+    assert!(ok.starts_with("ok install token=6 gen=2"), "{ok}");
+    let status = sess.status();
+    assert_eq!(status["adapter_reload_partial"], "0");
+    assert_eq!(status["adapter_config_error"], "-");
+    let stage = reload_candidate(
+        &mut adapter2,
+        7,
+        0,
+        &["cfg general.gaps_in 11", "rec 64 105 native focus_left"],
+    );
+    assert_eq!(
+        stage,
+        "ok stage token=7 records=1 native=1 aliases=0 defaults=0\n"
+    );
+    let ack = reload_activate(&mut adapter2, 7);
+    assert!(ack.starts_with("ok install token=7 gen=3"), "{ack}");
+    assert_eq!(sess.status()["adapter_reload_phase"], "committed");
+    reload_active(&mut adapter2, 7, 0);
+    let status = sess.wait_status(
+        |s| s.get("adapter_reload_phase").map(String::as_str) == Some("idle"),
+        T,
+        "local activation settles",
+    );
+    assert_eq!(status["bindings_generation"], "3");
+    assert_eq!(status["wm_gaps_in"], "11");
+    assert_eq!(status["adapter_reloads_ok"], "0");
+    // Local staged candidate aborted by the adapter clears staging without commit.
+    let stage = reload_candidate(
+        &mut adapter2,
+        8,
+        0,
+        &["cfg general.gaps_in 12", "rec 64 105 native focus_left"],
+    );
+    assert!(stage.starts_with("ok stage token=8"), "{stage}");
+    adapter2.send("reload_error 0 lua_error\n");
+    let status = sess.wait_status(
+        |s| {
+            s.get("adapter_reload_phase").map(String::as_str) == Some("idle")
+                && s.get("adapter_config_error").map(String::as_str) == Some("lua_error")
+        },
+        T,
+        "local staged abort",
+    );
+    assert_eq!(status["bindings_generation"], "3");
+    assert_eq!(status["wm_gaps_in"], "11");
+
+    // Boundary 5: authority committed, activation acknowledgement times out.
+    let reload = spawn_reload(runtime.clone());
+    assert_eq!(adapter2.recv(), "reload 5\n");
+    let stage = reload_candidate(
+        &mut adapter2,
+        9,
+        5,
+        &["cfg general.gaps_in 13", "rec 64 105 native focus_left"],
+    );
+    assert!(stage.starts_with("ok stage token=9"), "{stage}");
+    let ack = reload_activate(&mut adapter2, 9);
+    assert!(ack.starts_with("ok install token=9 gen=4"), "{ack}");
+    assert_eq!(sess.status()["adapter_reload_phase"], "committed");
+    let started = Instant::now();
+    assert_eq!(
+        reload.join().unwrap().unwrap(),
+        "err reload committed_activation_failed\n"
+    );
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed >= Duration::from_secs(3) && elapsed < Duration::from_secs(6),
+        "committed activation deadline not bounded: {elapsed:?}"
+    );
+    let status = sess.status();
+    assert_eq!(status["bindings_generation"], "4");
+    assert_eq!(status["wm_gaps_in"], "13");
+    assert_eq!(status["adapter_reload_phase"], "idle");
+    assert_eq!(status["adapter_reload_partial"], "1");
+    assert_eq!(status["adapter_reload_partial_cause"], "reload_timeout");
+    assert_eq!(status["adapter_reloads_partial"], "1");
+    assert_eq!(status["adapter_reloads_committed"], "2");
+    assert_eq!(status["adapter_reloads_activated"], "1");
+    assert_eq!(
+        status["adapter_config_error"],
+        "committed_activation_failed"
+    );
+    assert_eq!(
+        sess.ctl("omarchy-configerrors"),
+        "ok\nconfig_error=committed_activation_failed\nend\n"
+    );
+    adapter2.send("active 9 5\n");
+    let status = sess.wait_status(
+        |s| s.get("adapter_reload_stale").map(String::as_str) == Some("1"),
+        T,
+        "late active after explicit partial ignored",
+    );
+    assert_eq!(status["bindings_generation"], "4");
+    assert_eq!(status["adapter_reload_partial"], "1");
+
+    // Boundary 6: authority committed, adapter disconnects before activation ack.
+    let reload = spawn_reload(runtime.clone());
+    assert_eq!(adapter2.recv(), "reload 6\n");
+    let stage = reload_candidate(
+        &mut adapter2,
+        10,
+        6,
+        &["cfg general.gaps_in 14", "rec 64 105 native focus_left"],
+    );
+    assert!(stage.starts_with("ok stage token=10"), "{stage}");
+    let ack = reload_activate(&mut adapter2, 10);
+    assert!(ack.starts_with("ok install token=10 gen=5"), "{ack}");
+    adapter2
+        .stream
+        .shutdown(Shutdown::Both)
+        .expect("adapter shutdown committed");
+    assert_eq!(
+        reload.join().unwrap().unwrap(),
+        "err reload committed_activation_failed\n"
+    );
+    let status = sess.wait_status(
+        |s| {
+            s.get("adapter_connected").map(String::as_str) == Some("0")
+                && s.get("adapter_reload_partial").map(String::as_str) == Some("1")
+        },
+        T,
+        "committed adapter disconnect explicit partial",
+    );
+    assert_eq!(status["bindings_generation"], "5");
+    assert_eq!(
+        status["adapter_reload_partial_cause"],
+        "adapter_disconnected"
+    );
+    assert_eq!(status["adapter_reloads_partial"], "2");
+    assert_eq!(
+        status["adapter_config_error"],
+        "committed_activation_failed"
+    );
+    // Reconnect convergence: a fresh adapter reinstall clears the partial flag.
+    let mut adapter3 = AdapterClient::connect(&sess);
+    adapter3.send(HELLO_LINE);
+    assert_eq!(adapter3.recv(), "ok hello\n");
+    let ok = install_records(
+        &mut adapter3,
+        11,
+        &["cfg general.gaps_in 15", "rec 64 105 native focus_left"],
+    );
+    assert!(ok.starts_with("ok install token=11 gen=6"), "{ok}");
+    let status = sess.status();
+    assert_eq!(status["adapter_reload_partial"], "0");
+    assert_eq!(status["adapter_config_error"], "-");
+    assert_eq!(status["bindings_generation"], "6");
+
+    // Boundary 7: adapter reports rejection after authority commit -> explicit partial.
+    let reload = spawn_reload(runtime.clone());
+    assert_eq!(adapter3.recv(), "reload 7\n");
+    let stage = reload_candidate(
+        &mut adapter3,
+        12,
+        7,
+        &["cfg general.gaps_in 16", "rec 64 105 native focus_left"],
+    );
+    assert!(stage.starts_with("ok stage token=12"), "{stage}");
+    let ack = reload_activate(&mut adapter3, 12);
+    assert!(ack.starts_with("ok install token=12 gen=7"), "{ack}");
+    adapter3.send("reload_error 7 lua_error\n");
+    assert_eq!(
+        reload.join().unwrap().unwrap(),
+        "err reload committed_activation_failed\n"
+    );
+    let status = sess.status();
+    assert_eq!(status["bindings_generation"], "7");
+    assert_eq!(status["adapter_reload_partial"], "1");
+    assert_eq!(status["adapter_reload_partial_cause"], "lua_error");
+    assert_eq!(
+        status["adapter_config_error"],
+        "committed_activation_failed"
+    );
+
+    // Boundary 8: worker SIGKILL during committed does not cancel; activation completes.
+    let reload = spawn_reload(runtime.clone());
+    assert_eq!(adapter3.recv(), "reload 8\n");
+    let stage = reload_candidate(
+        &mut adapter3,
+        13,
+        8,
+        &["cfg general.gaps_in 17", "rec 64 105 native focus_left"],
+    );
+    assert!(stage.starts_with("ok stage token=13"), "{stage}");
+    let ack = reload_activate(&mut adapter3, 13);
+    assert!(ack.starts_with("ok install token=13 gen=8"), "{ack}");
+    let pre_epoch: u64 = sess.status()["epoch"].parse().expect("epoch");
+    sess.kill_worker(Signal::KILL);
+    reload_active(&mut adapter3, 13, 8);
+    assert_eq!(
+        reload.join().unwrap().unwrap(),
+        "ok reload activated gen=8\n"
+    );
+    let status = sess.wait_status(
+        |s| {
+            s.get("adapter_reload_partial").map(String::as_str) == Some("0")
+                && s.get("adapter_reloads_ok").map(String::as_str) == Some("1")
+                && s.get("epoch")
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .is_some_and(|v| v > pre_epoch)
+        },
+        T,
+        "committed worker recovery preserves activation",
+    );
+    assert_eq!(status["bindings_generation"], "8");
+    assert_eq!(status["adapter_config_error"], "-");
     sess.quit();
 }
 

@@ -1787,3 +1787,23 @@ values must be `verified:<outcome>[:<mechanism>]` in the differential gate.
   `clients`/`layers`/`workspaces` are not lock evidence, no full shell/
   drop-in certification; gate remains OPEN/NOT MET. See `docs/decisions.md`
   D205, `docs/evidence.md` D205 and `docs/contracts.md` §106.
+
+**D206 reload boundary audit update:** reload commit and adapter runtime
+activation are now distinct protocol v5 boundaries (`hello 5`, `ok stage` /
+`activate` / authority `ok install gen=G` / `active I R`). Authority stages
+validated candidates without active mutation, commits atomically only after
+adapter activation request, rolls back all pre-commit failures to
+last-known-good and reports post-commit activation acknowledgement loss as
+explicit `committed_activation_failed` (ctl result, status phase/partial/
+cause/counters and `configerrors`), never a plain rejection. Deterministic
+fake-adapter fault matrix and real Lua lab-hook faults (`prepare_error`,
+`staged_error`, `staged_exit`, `committed_exit`) prove rejected reloads keep
+old bindings/WM state, `config.reloaded` fires once only on accepted
+activation, worker SIGKILL in committed phase completes on late `active`, and
+reconnect converges. Fresh 16 GiB evidence: `lua-adapter-court-1798594033`
+4/0, `working-day-court` passes 28/12/6/0, `omarchy-court-1798594242` 9/0,
+`lock-court` 4/0, `wm-court` 2/0, `capture-court` 1/0, `usability-court` ×2,
+full `test-1798593965` 673/0/53, `budget-1798594389` PASS,
+`footprint-1798594457` `budget_verdict=yes`, all oom_kill=0, diagnose schema
+unchanged (`field_count=76`). See `docs/contracts.md` §107, `docs/decisions.md`
+D206 and `docs/evidence.md` D206.

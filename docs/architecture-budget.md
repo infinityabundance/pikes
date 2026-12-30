@@ -3794,3 +3794,48 @@ D56/D58/D59/D61/D62/D63/D64/D65/D66/D67/D68/D73/D82/D83/D84/D85/D86/D87/D88/D89/
   PASS 1/0; `test-1798592628` 672/0/52; `budget-1798592486` PASS;
   `footprint-1798592522` `budget_verdict=yes`. See `docs/decisions.md` D205,
   `docs/evidence.md` D205 and `docs/contracts.md` §106.
+
+## D206 measured addition — explicit reload commit/activation boundaries
+
+- **What changed.** Private adapter protocol v5 (`hello 5`) adds explicit
+  reload stage/commit/activation messages (`install ... reload R`, `ok stage`,
+  `activate I`, authority `ok install gen=G`, adapter `active I R`), authority
+  staged/committed reload state, rollback on pre-commit failures, explicit
+  `committed_activation_failed` status/cause/phase/counters in
+  `session/adapter_ipc.rs` status, and adapter lab-hook fault points excluded
+  from production builds. No new crate, dependency, daemon, Lua file split or
+  diagnose schema field (`field_count=76`, `prod_diagnose_bytes=1815`).
+- **Measured fresh bounded lab (budget-1798594389 / footprint-1798594457).**
+  Authority **47,164/47,600 SLOC** in 49 files (session/adapter_ipc.rs 2,224,
+  session/mod.rs 5,485 SLOC / raw 6,827/6,920); renderer 2,032/2,075; nested
+  1,268/1,300; adapter Rust **9,206/9,300** (protocol.rs 2,307,
+  pikes-compat-lua.rs 2,190, hypr_ipc.rs 1,454, pikes-compat-hypr.rs 1,130,
+  state.rs 1,004); Lua shim 1,797/1,835 unchanged; client presentation
+  3,166/3,300; deployment **62,836/63,400** SLOC (authority 47,164 + renderer
+  2,032 + nested 1,268 + adapter 9,206 + client 3,166).
+- **Binary/footprint ceilings unchanged and passing.** Authority unstripped
+  37,688,952/38,100,000 B and stripped 4,433,552/4,470,000 B; deployment
+  stripped 6,056,600/6,140,000 B; Lua adapter unstripped 4,672,384/4,750,000 B
+  and stripped 989,096/1,048,576 B; Hyprland adapter unstripped
+  2,525,184/2,575,000 B and stripped 633,952/647,000 B; deps 64 normal / 70
+  all / 125 lock; ready RSS 5,112/6,144 KiB (budget) and baseline
+  4,884/6,144 KiB (footprint); idle CPU 0 ns / 0 ctx; `memory.swap.max=0`;
+  budget/footprint oom_kill=0.
+- **Deliberate measured revisions.** `SOURCE_TOTAL_SLOC_BUDGET` 47,050 ->
+  47,600 (measured 47,164; 436 headroom ~0.9%) and
+  `ADAPTER_RUST_SLOC_BUDGET` 9,190 -> 9,300 (measured 9,206; 94 headroom
+  ~1.0%). Rationale: the explicit staged/committed/activated reload state
+  machine, strict v5 parsers and fail-closed post-commit diagnostics are
+  trusted authority/adapter production code that cannot be externalized
+  without restoring the silent-commit boundary. No code was moved/excluded,
+  no Lua file split, no crate/dependency added, and no diagnose schema change.
+- **Validation.** `doctor-1798592886` PASS (16 GiB); `fmt-fix-1798594544` /
+  `fmt-1798594549` / `clippy-1798594558` PASS; `lua-adapter-court-1798594033`
+  4/0; `usability-court-1798594050`/`-1798594064` PASS;
+  `working-day-court-1798594123`/`-1798594358` PASS 28/12/6/0 (three retries
+  hit the known D199 pinned-window exact-pixel wait flake);
+  `omarchy-court-1798594242` 9/0; `lock-court-1798594345` 4/0; `wm-court`
+  2/0; `capture-court` 1/0; full `test-1798593965` 673/0/53;
+  `budget-1798594389` PASS; `footprint-1798594457` `budget_verdict=yes`. See
+  `docs/decisions.md` D206, `docs/evidence.md` D206 and `docs/contracts.md`
+  §107.

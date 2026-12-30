@@ -923,7 +923,7 @@ fn agent_text_bypasses_configured_bare_binding_on_pool_keycode() {
         "bypass input source connected",
     );
     let mut adapter = AdapterBroker::connect(&sess);
-    adapter.send("hello 4\n");
+    adapter.send("hello 5\n");
     assert_eq!(adapter.recv(), "ok hello\n");
     // A configured bare binding on non-typing keycode 99 and a binding pseudo
     // keycode, plus a Shift+pool-keycode binding that would match a physical
