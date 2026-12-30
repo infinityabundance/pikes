@@ -4021,3 +4021,46 @@ D56/D58/D59/D61/D62/D63/D64/D65/D66/D67/D68/D73/D82/D83/D84/D85/D86/D87/D88/D89/
   working-day ×2 30/12/6/0 across 48, `budget-1798602668` PASS,
   `footprint-1798602720` `budget_verdict=yes`. See `docs/decisions.md` D210,
   `docs/evidence.md` D210 and `docs/contracts.md` §111.
+
+## D212 measured addition — stock lock reporting, pointer focus, key repeat and Num Lock
+
+- **Scope.** Truthful `solitaryBlockedBy` projection in the external Hyprland
+  IPC adapter (`src/compat_adapter/hypr_ipc.rs`), atomic click/hover focus in
+  `src/session/wayland.rs` reusing `wm_handle_command(WmCommand::FocusWindow)`,
+  stock 40 Hz/250 ms repeat constants shared by the seat and repeating-binding
+  scheduler, keymap-derived Num Lock mask parsing in `src/session/keymap.rs`
+  and default locked-modifier application at startup/keymap sync/new keyboards
+  (`src/session/wayland.rs`, `src/session/mod.rs`, `src/session/status.rs`).
+  No new crate/dependency/package, no Lua file split, no diagnose schema
+  change (`field_count=76`).
+- **Measured fresh bounded lab (`doctor-1798612860` PASS
+  `memory.max=17179869184`; `budget-1798613928` PASS,
+  `memory.peak=1,319,206,912 B`, duration 62 s, oom_kill=0;
+  `footprint-1798614016` `budget_verdict=yes`, peak 89,055,232 B;
+  `test-1798614358` **690/0/55**, peak 436,998,144 B, duration 55 s;
+  `working-day-court-1798613780` / `-1798614019` **32/12/6/0 across 50**,
+  peaks 409,952,256 / 349,945,856 B; `usability-court-1798613767` PASS, peak
+  388,112,384 B; `layer-court-1798613812` 2/0; `lock-court-1798613815` 4/0;
+  `lua-adapter-court-1798613819` 6/0; `omarchy-court-1798613839` 9/0; all
+  oom_kill=0, swap 0, 2 CPUs, 256 PIDs).** Authority **47,504/47,600 SLOC**
+  in 49 files (`session/mod.rs` raw 6,908/6,920; `core/wm.rs` 3,012); adapter
+  Rust **10,842/11,050** (`pikes-compat-lua.rs` 2,773, `protocol.rs` 2,525,
+  `hypr_ipc.rs` 1,459, `pikes-compat-hypr.rs` 1,440, `state.rs` 1,020,
+  `hyprctl.rs` 580, `rule_match.rs` 356, `rule_expr.rs` 299); Lua shim
+  **1,896/1,935** lines in the single unchanged file; renderer 2,032/2,075;
+  nested 1,268/1,300; client presentation 3,166/3,300; deployment
+  **64,812/66,000** SLOC (47,504+2,032+1,268+10,842+3,166). Authority
+  unstripped **37,709,400/38,100,000 B** and stripped **4,445,328/4,470,000 B**;
+  deployment stripped **6,165,480/6,210,000 B**; Lua adapter unstripped
+  **5,946,664/6,080,000 B** and stripped **1,071,128/1,100,000 B**; Hyprland
+  adapter unstripped **2,627,184/2,650,000 B** and stripped
+  **649,024/660,000 B**; ready RSS 5,100/6,144 KiB (budget) and baseline
+  5,132/6,144 KiB (footprint); idle CPU 0 ns / 0 ctx; deps 64 normal / 70 all
+  / 125 lock; `prod_diagnose_bytes=1815`; `field_count=76`.
+- **Ceiling disposition.** **No budget ceiling was revised.** All existing
+  authority, `session/mod.rs` raw-line, adapter Rust, Lua shim, renderer,
+  nested presenter, client presentation, deployment, binary, RSS and dependency
+  ceilings pass unchanged. No code was moved/excluded, no Lua split or
+  minification, and no new dependency/package was added. Details in
+  `docs/decisions.md` D212, `docs/evidence.md` D212 and `docs/contracts.md`
+  §112.

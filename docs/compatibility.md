@@ -1437,3 +1437,39 @@ Lua shim 1,835 -> 1,935, deployment 64,700 -> 66,000 and Lua adapter binaries
 5,800,000/1,048,576 -> 6,080,000/1,100,000 B. No new crate/dependency/schema.
 See `docs/contracts.md` §111, `docs/decisions.md` D210 and
 `docs/evidence.md` D210.
+
+**D212 stock interaction defaults update:** the external Hyprland adapter now
+reports truthful `solitaryBlockedBy` in `j/monitors` (`["LOCK"]` for
+engaging/locked/lost lock phases, `[]` unlocked) from a fresh live authority
+snapshot while keeping private `locked`/`lockPhase`; the unmodified pinned
+`omarchy-hyprland-session-locked` script through the real private-path
+`hyprctl` shim and adapter exits 1 unlocked, 0 locked, 1 after unlock, 0 after
+a real lock-client SIGKILL (phase `lost`) and 0 after worker SIGKILL recovery.
+Ordinary tiled/floating pointer click and stock `input:follow_mouse=1` hover
+now move authoritative WM focus through the existing atomic
+`WmCommand::FocusWindow` transition without stealing focus from exclusive/
+on-demand layers, grabs, popups, drags or a locked session, preserving layer
+click-focus/restore and target-bound input. Seat repeat uses the pinned stock
+`repeat_rate=40`/`repeat_delay=250` for both `wl_keyboard.repeat_info` and the
+repeating-binding scheduler, with client-owned app repeat, one authority
+press/release for unbound keys and no duplicate/leaked events for repeating
+bindings. Locked Num Lock defaults on from the installed keymap's own Num_Lock
+`modifier_map` (standard Mod2=16; no layout database) at startup, on accepted
+keymap syncs and for new keyboards, while explicit broker/input-source
+modifier updates still own the full state and can toggle it off/on. Real
+pinned proof: `working-day-court-1798613780`/`-1798614019` PASS
+**32/12/6/0 across 50** (`lock_reporting` exits 1/0/1/0, `pointer_focus` real
+typed `abcdf`, `numeric_keypad default_numlock=on` exact bytes);
+`usability-court-1798613767` PASS (`key_repeat` first repeat 251 ms, 6
+repeated bytes, stop on release); `layer-court-1798613812` 2/0;
+`lock-court-1798613815` 4/0; `lua-adapter-court-1798613819` 6/0;
+`omarchy-court-1798613839` 9/0; `test-1798614358` 690/0/55;
+`budget-1798613928` PASS; `footprint-1798614016` `budget_verdict=yes`; all
+oom_kill=0, `field_count=76`, deps
+64/70/125, no budget ceiling revision. Non-claims/remaining gaps: no
+differential Hyprland reference, physical GPU/DRM/seat/login, drop-in
+certification, non-stock `follow_mouse`/`mouse_refocus` values, runtime
+`numlock_by_default` configuration, mouse drag/border, cursor policy, layout
+metadata/`switchxkblayout`, scrolling layouts or multi-output. See
+`docs/contracts.md` §112, `docs/decisions.md` D212 and `docs/evidence.md`
+D212.

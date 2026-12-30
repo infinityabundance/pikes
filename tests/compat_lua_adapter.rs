@@ -1156,6 +1156,14 @@ fn authority_repeating_bindings_stop_on_release_lock_and_generation() {
         ok,
         "ok install token=1 gen=1 records=2 native=0 aliases=2 defaults=0\n"
     );
+    // A focused real fixture client proves application key events are not
+    // duplicated by the repeating-shortcut scheduler, and the bound repeating
+    // key is consumed without reaching the app.
+    let mut app = WmFixtureClient::connect(&sess.socket_path, true).expect("focused app fixture");
+    app.commit_solid([0x20, 0x30, 0x40, 0xff], 320, 240, T)
+        .expect("map focused app");
+    app.wait_keyboard_enter_count(1, T)
+        .expect("app keyboard enter");
     let queued = |sess: &SessionProc| -> u64 {
         sess.status()
             .get("adapter_dispatch_queued")
@@ -1173,16 +1181,41 @@ fn authority_repeating_bindings_stop_on_release_lock_and_generation() {
             what,
         );
     };
-    // Unlocked repeating starts after the delay, repeats, and stops on release.
+    // An unbound held application key is delivered once by the authority; the
+    // client owns repeat from repeat_info(40, 250) and the authority neither
+    // repeats it nor duplicates it.
+    assert!(sess.ctl("synthetic-key 30 pressed").contains("applied"));
+    app.wait_key_count(1, T).expect("app key press");
+    thread::sleep(Duration::from_millis(330));
+    app.pump(Duration::from_millis(40)).expect("pump app key");
+    assert_eq!(app.key_count(), 1, "authority duplicated held app key");
+    assert!(sess.ctl("synthetic-key 30 released").contains("applied"));
+    app.wait_key_count(2, T).expect("app key release");
+
+    // Unlocked repeating starts after the stock 250 ms delay (40 Hz rate),
+    // repeats, is consumed without any key event to the app, and stops on
+    // release.
     let base = queued(&sess);
     let started = Instant::now();
     assert!(sess.ctl("synthetic-key 115 pressed").contains("consumed"));
+    thread::sleep(Duration::from_millis(120));
+    assert_eq!(queued(&sess), base + 1, "repeat fired before 250 ms delay");
     wait_repeat(&sess, base + 2, "unlocked repeat dispatches");
+    let first_elapsed = started.elapsed();
     assert!(
-        started.elapsed() >= Duration::from_millis(500),
-        "repeat ignored delay: {:?}",
-        started.elapsed()
+        first_elapsed >= Duration::from_millis(220) && first_elapsed < Duration::from_millis(500),
+        "repeat delay not stock 250 ms: {first_elapsed:?}"
     );
+    let rate_start = Instant::now();
+    let rate_base = queued(&sess);
+    wait_repeat(&sess, rate_base + 8, "unlocked repeat rate");
+    let rate_elapsed = rate_start.elapsed();
+    assert!(
+        rate_elapsed >= Duration::from_millis(100) && rate_elapsed <= Duration::from_millis(300),
+        "repeat rate not stock 40 Hz (8 intervals ~200 ms): {rate_elapsed:?}"
+    );
+    app.pump(Duration::from_millis(20)).expect("pump bound key");
+    assert_eq!(app.key_count(), 2, "repeating binding leaked key events");
     assert!(sess.ctl("synthetic-key 115 released").contains("consumed"));
     let stopped = queued(&sess);
     assert!(stopped >= base + 2 && stopped <= base + 60);

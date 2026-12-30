@@ -16554,3 +16554,77 @@ integration or model is implemented.
   30/12/6/0 across 48).
 - **Reverse if:** any programme item is silently dropped, marked complete
   without fresh lab evidence, or the permanent directive is weakened.
+
+## D212 — stock interaction defaults: truthful lock reporting, pointer focus, key repeat and Num Lock
+
+- **Change.** Fixed four reviewer-confirmed interaction defects against the
+  unmodified pinned Omarchy defaults. (1) `pikes-compat-hypr` `monitors_json`
+  now emits Hyprland-compatible `solitaryBlockedBy`: `["LOCK"]` for any
+  non-unlocked authoritative lock phase (including `lost`) and `[]` when
+  unlocked, while keeping the additive private `locked`/`lockPhase` fields;
+  the adapter already answers every `j/monitors` from a fresh live authority
+  snapshot, so unlock/lost can never be stale. (2) Real pointer button
+  presses on ordinary tiled/floating WM windows and pointer hover into a
+  different ordinary window now move authoritative WM focus through the one
+  existing atomic `wm_handle_command(WmCommand::FocusWindow(root))`
+  transition (stock `input:follow_mouse=1`), guarded by WM enabled/unlocked/
+  no held buttons or drag/no focus grab/no keyboard layer focus/no grabbing
+  popup/visible WM root; existing layer click-focus/restore, popup/grab and
+  targeted agent-input semantics are preserved. (3) Seat repeat constants are
+  the stock pinned `default/hypr/input.lua` values `repeat_rate=40`,
+  `repeat_delay=250` shared by `wl_keyboard.repeat_info` and the authority
+  repeating-binding scheduler (`BINDING_REPEAT_DELAY_MS=250`,
+  `BINDING_REPEAT_INTERVAL_MS=25`); application repeat remains client-owned
+  with one authority press/release for unbound keys, and repeating bindings
+  are consumed with no duplicate/leaked key events. (4)
+  `ModifierMap::from_keymap` derives the Num Lock real-modifier mask from the
+  installed keymap's `Num_Lock`/`0xff7f` key and its `modifier_map` (standard
+  Mod2=16, 0 when absent; no layout database), and
+  `SessionState::apply_default_numlock()` sets that bit in locked modifier
+  state at startup, on every accepted keymap sync and for new keyboards
+  (stock `input:numlock_by_default=true`); explicit broker/input-source
+  modifier updates still own the complete state and can toggle Num Lock
+  off/on, and status `modifiers_active` excludes locked state. Updated unit
+  and court oracles for the corrected semantics only (no assertion weakened).
+- **Scope.** Production: `src/compat_adapter/hypr_ipc.rs`,
+  `src/session/keymap.rs`, `src/session/wayland.rs`,
+  `src/session/status.rs`, `src/session/mod.rs` (two startup/test-arena calls
+  only). Tests: `tests/input.rs`, `tests/wm.rs`, `tests/layer_court.rs`,
+  `tests/surface_hierarchy.rs`, `tests/compat_lua_adapter.rs`,
+  `tests/usability_court.rs`, `tests/working_day_court.rs`. No new crate,
+  dependency, package, image build or network; diagnose schema unchanged
+  (`field_count=76`); architecture budgets unchanged and passing.
+- **Model and why.** Lock reporting is a projection of authoritative lock
+  phase, not a second lock state; lost lockers must keep reporting `LOCK`
+  because Hyprland keeps the blocker set when the lock client dies. Pointer
+  focus reuses the existing atomic WM focus transition rather than
+  reimplementing focus in pointer routing, so focus invariants, configure/
+  state generation, layer restoration, lock refusal and worker recovery stay
+  in one place. Repeat has two distinct owners: clients repeat unbound
+  application keys from `repeat_info`, while the authority schedules only
+  repeating compositor bindings; sharing the stock constants keeps the two
+  paths consistent without duplicating key events. Num Lock is an XKB
+  modifier mapping supplied by the installed keymap, so the authority sets
+  the keymap-derived locked bit and never embeds a layout database.
+- **Evidence.** Fresh bounded lab (`memory.max=17179869184`, swap 0, 2 CPUs,
+  256 PIDs, all `oom_kill=0`): `doctor-1798612860` PASS; `fmt-fix-1798614155`/
+  `fmt-1798614159`; `clippy-1798614164` PASS; `test-1798614358` **690/0/55**
+  (peak 436,998,144 B, 55 s); `usability-court-1798613767` PASS;
+  `working-day-court-1798613780` / `-1798614019` PASS **32/12/6/0 across 50**
+  (`pointer_focus` typed `abcdf`, `lock_reporting` exits 1/0/1/0,
+  `numeric_keypad default_numlock=on` exact bytes); `layer-court-1798613812`
+  2/0; `lock-court-1798613815` 4/0; `lua-adapter-court-1798613819` 6/0;
+  `omarchy-court-1798613839` 9/0; `budget-1798613928` PASS (authority
+  **47,504/47,600** SLOC in 49 files, `session/mod.rs` raw 6,908/6,920,
+  adapter Rust **10,842/11,050**, Lua shim 1,896/1,935, renderer 2,032/2,075,
+  deployment 64,812/66,000); `footprint-1798614016` `budget_verdict=yes`
+  (RSS 5,132/6,144 KiB, deps 64/70/125, `prod_diagnose_bytes=1815`). No
+  budget ceiling revision was required.
+- **Reverse if:** any pinned `omarchy-hyprland-session-locked` unlocked/locked/
+  lost/worker-recovery exit code regresses or lock reporting goes stale;
+  pointer routing gains a second focus mechanism, steals layer/popup/grab/
+  locked focus or regresses layer restore; unbound held keys are duplicated
+  by the authority or repeating bindings leak key events/ignore release/lock/
+  generation; Num Lock is hardcoded instead of keymap-derived, breaks normal
+  typing or blocks explicit modifier overrides; or evidence is claimed without
+  fresh bounded-lab artifacts.

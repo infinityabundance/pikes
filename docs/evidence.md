@@ -15862,3 +15862,89 @@ no host devices, no Python). Artifacts are fresh under `lab/artifacts/`.
   setter side effects and multi-output remain open; no differential Hyprland
   reference, physical GPU/DRM/seat/login or drop-in certification;
   `claim=pikes_only` software-headless 320x240 only.
+
+## D212 — stock interaction defaults: lock reporting, pointer focus, key repeat and Num Lock evidence
+
+- **Change.** Truthful `solitaryBlockedBy` in `j/monitors` (`["LOCK"]` for
+  locked/engaging/lost, `[]` unlocked) from the live authority snapshot for
+  the unmodified pinned `omarchy-hyprland-session-locked`; ordinary
+  tiled/floating pointer click and stock `follow_mouse=1` hover focus through
+  the existing atomic `WmCommand::FocusWindow` transition; stock
+  `input:repeat_rate=40`/`repeat_delay=250` shared by
+  `wl_keyboard.repeat_info` and repeating-binding scheduling; and keymap-
+  derived locked Num Lock default (`input:numlock_by_default=true`) across
+  startup, accepted keymap installs and new keyboards with explicit broker/
+  input-source modifier overrides preserved. No new crate/dependency/package,
+  no image build, no network, no diagnose schema change (`field_count=76`) and
+  no architecture-budget ceiling revision.
+- **Tests added/updated.** `src/compat_adapter/hypr_ipc.rs` asserts
+  `monitors_json` `solitaryBlockedBy` for unlocked `[]`, locked `["LOCK"]`,
+  lost `["LOCK"]` and post-unlock `[]`, and parses `locked=1 lock_phase=lost`
+  while keeping existing monitor fields/tests. `src/session/keymap.rs` asserts
+  the keymap-derived Num Lock real-modifier mask (compiled layouts Mod2=16,
+  Mod3=32, Shift=1, absent=0). `tests/input.rs` asserts stock
+  `repeat_info=(40,250)`, initial modifiers `(0,0,16,0)` with
+  `modifiers_active=0`, and explicit modifier ownership. `tests/wm.rs` proves
+  hover focus/refocus; `tests/layer_court.rs` proves hover into a regular
+  window keeps an active on-demand layer's keyboard focus and the click
+  restores regular focus (`on_demand_click_focus`, `window_click_focus_restored`
+  unchanged and passing); `tests/surface_hierarchy.rs` updates repeat info to
+  `(40,250)`. `tests/compat_lua_adapter.rs` proves an unbound held app key is
+  delivered once (no authority duplication), a bound repeating key is consumed
+  with no app key leak, no repeat before 250 ms, first repeat 220..<500 ms and
+  8 intervals 100..=300 ms. `tests/usability_court.rs` adds real foot
+  `key_repeat` (`repeat_info=40/250 first_repeat_ms=251 repeated_bytes=6
+  stopped_on_release=true`), updates `numeric_keypad` to prove stock default
+  on then toggle off/on with exact bytes, and asserts truthful
+  `solitaryBlockedBy` initial/locked/unlock. `tests/working_day_court.rs`
+  updates `numeric_keypad` (`default_numlock=on`, exact digits/navigation/
+  re-enabled bytes), adds `pointer_focus` (real foot `abcdf` typed bytes via
+  hover, click without motion, floating/tiled, drag suppression, lock refusal,
+  worker-SIGKILL preservation) and `lock_reporting` (real unmodified pinned
+  script via private-path `hyprctl` + adapter: exits 1/0/1/0 and worker
+  recovery), and expects **32 PASS**.
+- **Real pinned evidence.** `working-day-court-1798613780` / `-1798614019`
+  PASS **32 PASS / 12 SKIP / 6 BLOCKED / 0 FAIL across 50** (peaks
+  409,952,256 / 349,945,856 B): `scenario=lock_reporting ... unlocked_exit=1
+  locked_exit=0 unlock_exit=1 lost_exit=0 worker_recovery_lost_exit=0
+  solitary_unlocked=[] solitary_locked=[LOCK] solitary_lost=[LOCK]
+  live_after_unlock=true`; `scenario=pointer_focus ... tiled_hover=true
+  tiled_click_no_motion=true floating_hover_click=true drag_suppressed=true
+  lock_refused=true worker_kill_preserved=true typed_bytes=abcdf`;
+  `scenario=numeric_keypad ... default_numlock=on numlock_on_hex=[37 38 39 34
+  35 36 31 32 33 30 2b 2d 2a 2f 2e] numlock_off_nav_hex=[1b 5b 48 1b 5b 41
+  1b 5b 44 1b 5b 43 1b 5b 46 1b 5b 42 1b 5b 32 7e] numlock_reon_hex=[37 38
+  39 34]`. Usability court `usability-court-1798613767` PASS (peak
+  388,112,384 B): `key_repeat` first repeat 251 ms, 6 repeated bytes, stopped
+  on release; `numeric_keypad default_numlock=on` exact oracle bytes;
+  `omarchy_plain_singlekey_chords` stock delay assertions. Layer
+  `layer-court-1798613812` 2/0; lock `lock-court-1798613815` 4/0; lua adapter
+  `lua-adapter-court-1798613819` 6/0; omarchy `omarchy-court-1798613839` 9/0.
+- **Fresh sequential bounded-lab validation (all oom_kill=0, swap 0, CPUs 2,
+  PIDs 256, `memory.max=17179869184`).** `doctor-1798612860` PASS (16 GiB
+  ceiling, swap 0, oom_kill 0); `fmt-fix-1798614155` / `fmt-1798614159` /
+  `clippy-1798614164` PASS; `test-1798614358` PASS **690 passed / 0 failed /
+  55 ignored** (`memory.peak=436,998,144 B`, 55 s); `budget-1798613928` PASS
+  (duration 62 s, `memory.peak=1,319,206,912 B`); `footprint-1798614016`
+  `budget_verdict=yes` (peak 89,055,232 B). Measured budgets unchanged and
+  passing: authority **47,504/47,600 SLOC** in 49 files (`session/mod.rs` raw
+  6,908/6,920; `core/wm.rs` 3,012), adapter Rust **10,842/11,050**
+  (`pikes-compat-lua.rs` 2,773, `protocol.rs` 2,525, `hypr_ipc.rs` 1,459,
+  `pikes-compat-hypr.rs` 1,440, `state.rs` 1,020, `hyprctl.rs` 580,
+  `rule_match.rs` 356, `rule_expr.rs` 299), Lua shim 1,896/1,935, renderer
+  2,032/2,075, nested 1,268/1,300, client presentation 3,166/3,300,
+  deployment **64,812/66,000** SLOC; authority unstripped
+  37,709,400/38,100,000 B and stripped 4,445,328/4,470,000 B; deployment
+  stripped 6,165,480/6,210,000 B; Lua adapter unstripped 5,946,664/6,080,000 B
+  and stripped 1,071,128/1,100,000 B; Hyprland adapter unstripped
+  2,627,184/2,650,000 B and stripped 649,024/660,000 B; ready RSS
+  5,100/6,144 KiB (budget) and baseline 5,132/6,144 KiB (footprint); idle CPU
+  0 ns / 0 ctx; deps 64 normal / 70 all / 125 lock; `prod_diagnose_bytes=1815`;
+  `field_count=76`. No ceiling revision.
+- **Remaining unverified / non-claims.** `claim=pikes_only` software-headless
+  320x240 with synthetic input source only; no differential Hyprland
+  reference, physical GPU/DRM/seat/login, drop-in certification, mouse drag/
+  border resize, cursor policy, real layout metadata/`switchxkblayout`,
+  scrolling/non-dwindle layout, runtime configuration of `follow_mouse`/
+  `mouse_refocus`/`numlock_by_default`, multi-output, or broker-disconnect
+  re-application of the Num Lock default after an explicit modifier override.

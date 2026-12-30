@@ -743,3 +743,38 @@ layouts, dynamic runtime window rules/open rules/first-frame cascade, runtime
 multi-output remain deferred/OPEN; no differential, physical or drop-in
 claim. See `docs/contracts.md` §111, `docs/decisions.md` D210 and
 `docs/evidence.md` D210.
+
+**D212 stock interaction defaults update:** the external Hyprland IPC adapter
+projects live authority lock state into Hyprland-compatible `solitaryBlockedBy`
+(`["LOCK"]` for engaging/locked/lost, `[]` unlocked; private `locked`/
+`lockPhase` kept) so the unmodified pinned
+`omarchy-hyprland-session-locked` exits 1/0/1/0 across unlocked/active
+lock/unlock/lost-locker (real `pikes lock-client` SIGKILL) and 0 after worker
+SIGKILL recovery in `lost`. Pointer button presses on ordinary tiled/floating
+windows and stock `input:follow_mouse=1` hover move authoritative WM focus
+through the existing atomic `WmCommand::FocusWindow` transition, guarded by
+WM enabled/unlocked/no held buttons or drag/no focus grab/no keyboard layer
+focus/no grabbing popup/visible WM root; layer click-focus/restore, popup/grab
+semantics and target-bound input are unchanged. `wl_keyboard.repeat_info` and
+the repeating-binding scheduler share stock `repeat_rate=40`/`repeat_delay=250`;
+unbound application keys are delivered once and repeat client-side, repeating
+bindings are consumed with no leak and stop on release/lock/unlock/generation.
+Locked Num Lock defaults on from the installed keymap's own `Num_Lock`
+`modifier_map` (standard Mod2=16, 0 absent; no layout database) at startup, on
+accepted keymap install and for new keyboards; explicit broker/input-source
+modifier state can toggle it off/on and `modifiers_active` excludes locked
+state. Real pinned proof: `working-day-court-1798613780`/`-1798614019` PASS
+**32/12/6/0 across 50** (`lock_reporting` exits 1/0/1/0, `pointer_focus` real
+typed `abcdf`, `numeric_keypad default_numlock=on` exact bytes);
+`usability-court-1798613767` PASS (`key_repeat` first repeat 251 ms, 6
+repeated bytes); `layer-court-1798613812` 2/0; `lock-court-1798613815` 4/0;
+`lua-adapter-court-1798613819` 6/0; `omarchy-court-1798613839` 9/0;
+`test-1798614358` 690/0/55; `budget-1798613928` PASS and
+`footprint-1798614016` `budget_verdict=yes` with all ceilings unchanged, oom_kill=0,
+`field_count=76`, deps 64/70/125. This updates Atlas interaction rows
+(I01/I05 live lock reporting; I17 input/focus/keyboard defaults) without
+promoting any gate; non-stock `follow_mouse`/`mouse_refocus`, runtime
+`numlock_by_default` configuration, mouse drag/border, cursor policy, keymap
+layout metadata/`switchxkblayout`, scrolling layouts, multi-output and
+differential/physical/drop-in claims remain OPEN. See `docs/contracts.md`
+§112, `docs/decisions.md` D212 and `docs/evidence.md` D212.

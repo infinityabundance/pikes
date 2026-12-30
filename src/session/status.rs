@@ -955,10 +955,8 @@ impl SessionState {
             && pointer_y < self.output_height() as i32;
         write_field!(out, "pointer_inside", u8::from(pointer_inside));
         let modifiers = self.input.modifiers();
-        let modifiers_active = modifiers.depressed != 0
-            || modifiers.latched != 0
-            || modifiers.locked != 0
-            || modifiers.group != 0;
+        let modifiers_active =
+            modifiers.depressed != 0 || modifiers.latched != 0 || modifiers.group != 0;
         write_field!(out, "modifiers_active", u8::from(modifiers_active));
         write_field!(out, "keys_down", self.input.keys_down().len());
         write_field!(out, "pointer_buttons", self.input.buttons_down().len());

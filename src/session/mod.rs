@@ -6087,6 +6087,7 @@ pub fn run_session(mut config: SessionConfig) -> Result<(), String> {
         worker_last_composed_pixels: 0,
         worker_parent_acknowledged: false,
     };
+    state.apply_default_numlock();
 
     let loop_result: Result<(), String> = (|| {
         state.init_admission()?;
@@ -6448,7 +6449,7 @@ mod tests {
             },
         );
         let now = Instant::now();
-        let state = SessionState {
+        let mut state = SessionState {
             core: SessionCore::new(WorkerEpoch(1)),
             compositor_state,
             shm_state,
@@ -6624,6 +6625,7 @@ mod tests {
             worker_last_composed_pixels: 0,
             worker_parent_acknowledged: false,
         };
+        state.apply_default_numlock();
         (state, display, runtime_dir)
     }
 

@@ -3370,10 +3370,30 @@ fn wm_physical_commands_float_fullscreen_direction_close_and_recovery() {
     b.wait_pointer_enter_count(1, T)
         .expect("B pointer enter inside floating rect");
     ctl_ok(&sess, "synthetic-pointer-move 10 10");
-    wait_quiet(&sess, "pointer outside floating rect");
-    assert_eq!(sess.status()["pointer_focus"], a_key);
+    let hover_a = sess.wait_status(
+        |s| {
+            s.get("pointer_focus") == Some(&a_key)
+                && s.get("wm_focus") == Some(&a_key)
+                && s.get("keyboard_focus") == Some(&a_key)
+        },
+        T,
+        "hover focuses tiled A beside floating B",
+    );
+    assert_eq!(hover_a["pointer_focus"], a_key);
     a.wait_pointer_enter_count(1, T)
         .expect("A pointer enter outside floating rect");
+    // Follow-mouse hover back onto floating B restores its authoritative focus
+    // before the fullscreen shortcut below.
+    ctl_ok(&sess, "synthetic-pointer-move 100 100");
+    sess.wait_status(
+        |s| {
+            s.get("pointer_focus") == Some(&b_key)
+                && s.get("wm_focus") == Some(&b_key)
+                && s.get("keyboard_focus") == Some(&b_key)
+        },
+        T,
+        "hover refocuses floating B",
+    );
 
     // Worker kill/recovery preserves floating geometry, stacking and focus.
     let epoch_before = sess.epoch();

@@ -13289,3 +13289,118 @@ accelerated paths.
   multi-output remain deferred/ignored/counted rather than approximated.
   `claim=pikes_only` software-headless 320x240 only; no differential/physical
   parity.
+
+## 112. Stock input interaction defaults: lock reporting, pointer focus, key repeat and Num Lock (D212)
+
+- **Truthful lock reporting for the unmodified pinned consumer.**
+  `pikes-compat-hypr` `monitors_json` now emits Hyprland-compatible
+  `solitaryBlockedBy` alongside the additive private
+  `locked`/`lockPhase` fields: `["LOCK"]` whenever the live authority snapshot
+  reports `locked` or any non-`unlocked` lock phase (`engaging`, `locked`,
+  `lost`), and `[]` when unlocked (`state.rs` already parses `locked` and
+  `lock_phase` with the invariant `locked == (lock_phase != "unlocked")`, and
+  accepts `lost`; no `omarchy-state` or diagnose schema change). The adapter
+  answers every `j/monitors` request from a fresh live authority snapshot
+  (`Request::Monitors => fetch_snapshot`), so lock, lost-locker and unlock
+  states are never served from a stale cached adapter snapshot. Real
+  unmodified pinned proof (`working-day-court` scenario `lock_reporting`)
+  runs `/usr/share/omarchy/bin/omarchy-hyprland-session-locked` through the
+  real private-path `hyprctl` shim and real `pikes-compat-hypr` adapter:
+  unlocked exits **1** (readable `[]` with no `WORKSPACE`), active lock exits
+  **0** (`["LOCK"]`), unlock exits **1** (`[]` live again), a real
+  `pikes lock-client` process SIGKILL leaves authority phase `lost` with
+  `["LOCK"]` and exits **0**, and worker SIGKILL during `lost` preserves
+  phase/blocker and still exits **0** (artifact
+  `working-day-court-1798614019`: `unlocked_exit=1 locked_exit=0
+  unlock_exit=1 lost_exit=0 worker_recovery_lost_exit=0
+  solitary_unlocked=[] solitary_locked=[LOCK] solitary_lost=[LOCK]
+  live_after_unlock=true`). Unit tests cover unlocked, locked, lost and
+  post-unlock `monitors_json` as well as parsing `locked=1, lock_phase=lost`.
+- **Tiled/floating pointer focus and stock `input:follow_mouse=1`.**
+  Pointer routing in `src/session/wayland.rs` keeps one focus mechanism: a
+  button press on an ordinary (tiled or floating) WM window moves
+  authoritative WM focus to the window root under the pointer through the
+  existing atomic `wm_handle_command(WmCommand::FocusWindow(root))`
+  transition before the existing layer `click_focus`/restore path runs;
+  pointer motion into a different ordinary window performs the same hover
+  transition (stock `follow_mouse=1`). Both paths require WM enabled, an
+  unlocked session, no held pointer buttons/drag, no focus grab, no keyboard
+  layer focus (exclusive/on-demand layer), no topmost grabbing popup and a
+  visible WM root under the pointer; layers, layer popups, hidden-workspace
+  windows and non-WM surfaces never receive pointer focus. Layer click-focus
+  and restore, popup/grab semantics and authenticated target-bound agent
+  input are unchanged. No pointer warp, mouse drag/resize or border-grab
+  behaviour is added; `input:follow_mouse=1` is implemented as the stock
+  default directly (non-stock `follow_mouse`/`mouse_refocus` values are not
+  runtime-configurable and no speculative closed `getoption` was added).
+  Real proof: `working-day-court` scenario `pointer_focus` hovers the left
+  and right tiled foot windows and types real `a`/`b` bytes into the newly
+  focused app, clicks a window without pointer motion and types `c`, floats
+  the right foot and proves hover/click across the tiled strip and floating
+  window with `d`, proves a held button/drag suppresses hover focus, proves a
+  lock fixture refuses motion/click focus with no app bytes, and proves
+  worker SIGKILL preserves hover-established focus and typing (`f`)
+  (`typed_bytes=abcdf`, artifacts `working-day-court-1798613780` /
+  `-1798614019`). `tests/layer_court.rs` keeps
+  `on_demand_click_focus`/`window_click_focus_restored` passing and now
+  asserts hover into a regular window does not steal keyboard focus from an
+  active on-demand layer; `tests/wm.rs` verifies hover focus and refocus.
+- **Stock application key repeat vs repeating compositor bindings.**
+  `SEAT_REPEAT_RATE = 40` and `SEAT_REPEAT_DELAY = 250` (pinned Omarchy
+  `default/hypr/input.lua` `repeat_rate = 40`, `repeat_delay = 250`) drive
+  both `wl_keyboard.repeat_info(40, 250)` and the authority repeating-binding
+  scheduler (`BINDING_REPEAT_DELAY_MS = 250`, `BINDING_REPEAT_INTERVAL_MS =
+  25`). Application key repeat is owned by the client from `repeat_info`: the
+  authority delivers exactly one press and one release for an unbound held
+  key and never duplicates it. Repeating compositor bindings are consumed by
+  the authority after the 250 ms delay at 40 Hz (`~25 ms` intervals), emit no
+  key events to the client, and stop on release, lock, unlock or config
+  generation change. Proof: focused `WmFixtureClient` in
+  `tests/compat_lua_adapter.rs` (held unbound key delivered once over 330 ms;
+  bound repeating key consumed with no app leak; no repeat before 250 ms;
+  first repeat 220..<500 ms; 8 intervals 100..=300 ms); real foot
+  `usability-court` scenario `key_repeat`
+  (`repeat_info=40/250 first_repeat_ms=251 repeated_bytes=6
+  stopped_on_release=true`); `omarchy_plain_singlekey_chords` updated to the
+  stock 250 ms delay without weakening assertions.
+- **Stock Num Lock default derived from the installed keymap.**
+  `ModifierMap::from_keymap` extends the existing XKB `modifier_map` parsing
+  with the real-modifier mask mapped to the key declaring `Num_Lock`
+  (standard Mod2 = 16; derived from the installed keymap's `key <...>` and
+  `modifier_map`, including non-Mod2 mappings, and `0` when absent; no
+  keyboard-layout database in the authority). `KeymapState::num_lock_mask()`
+  lazily yields the active descriptor mask, and
+  `SessionState::apply_default_numlock()` sets that bit in the locked
+  modifier state at session startup, before re-sending keymaps/modifiers to
+  every live keyboard after an atomic keymap replacement, and new keyboards
+  receive the current modifiers. Explicit input-source/broker `synthetic
+  modifiers` updates remain the full-state owner and can toggle Num Lock
+  off/on; a later keymap install re-applies the stock default. The status
+  `modifiers_active` flag counts held/latched/group state only (locked Num
+  Lock is state, not an active modifier). No `input:numlock_by_default`
+  closed `getoption` was added because no pinned script queries it; the
+  pinned Lua `hl.config` values remain recorded by the external shim.
+  Real proof: `usability-court` and `working-day-court` `numeric_keypad`
+  scenarios start with keymap-derived Num Lock on and no broker modifier
+  event, producing exact digits `7894561230+-*/.` (`numlock_on_hex=[37 38 39
+  34 35 36 31 32 33 30 2b 2d 2a 2f 2e]`), then toggle off with
+  `KEY_NUMLOCK` + broker modifiers and produce exact navigation bytes
+  (`numlock_off_nav_hex=[1b 5b 48 1b 5b 41 1b 5b 44 1b 5b 43 1b 5b 46 1b 5b
+  42 1b 5b 32 7e]`), then toggle back on and produce `7894`
+  (`numlock_reon_hex=[37 38 39 34]`); initial modifier state is asserted
+  `(0,0,16,0)` with `modifiers_active=0` and typing tests are unchanged.
+- **Evidence and honest limits.** Fresh bounded lab (all `oom_kill=0`, swap 0,
+  2 CPUs, 256 PIDs, `memory.max=17179869184`): `test-1798614358` **690
+  passed / 0 failed / 55 ignored** (`memory.peak=436998144 B`, 55 s);
+  `working-day-court-1798614019` **32 PASS / 12 SKIP / 6 BLOCKED / 0 FAIL
+  across 50** (`pointer_focus`, `lock_reporting`, `numeric_keypad`); usability
+  court `1798613767`; layer court `1798613812` 2/0; lock court `1798613815`
+  4/0; lua-adapter court `1798613819` 6/0; omarchy court `1798613839` 9/0;
+  budget `1798613928` PASS (all ceilings unchanged); footprint `1798614016`
+  `budget_verdict=yes`; deps 64 normal / 70 all / 125 lock; diagnose
+  `field_count=76`, `prod_diagnose_bytes=1815`. `claim=pikes_only`
+  software-headless 320x240 with synthetic input source; no differential
+  Hyprland reference, physical GPU/DRM/seat/login, mouse drag/border, cursor
+  policy, layout metadata/`switchxkblayout`, scrolling layout, runtime
+  `follow_mouse`/`mouse_refocus`/`numlock_by_default` configuration or
+  multi-output claim is made.

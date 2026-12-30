@@ -177,7 +177,7 @@ fn seat_keyboard_pointer_and_synthetic_input_court() {
         keymap.bytes.starts_with(b"xkb_keymap"),
         "keymap text is an XKB keymap"
     );
-    assert_eq!(client.repeat_info(), Some((25, 600)), "repeat info");
+    assert_eq!(client.repeat_info(), Some((40, 250)), "stock repeat info");
     assert!(
         client.keyboard_enters().is_empty(),
         "no keyboard focus before a toplevel maps"
@@ -201,6 +201,8 @@ fn seat_keyboard_pointer_and_synthetic_input_court() {
     assert!(enter.keys.is_empty(), "no keys down on entry");
     let modifiers = client.modifier_events()[0].clone();
     assert_ne!(modifiers.serial, 0);
+    // Stock `input:numlock_by_default=true` derives Mod2 (16) from the default
+    // keymap's own Num_Lock modifier_map; no other modifier state is active.
     assert_eq!(
         (
             modifiers.depressed,
@@ -208,7 +210,12 @@ fn seat_keyboard_pointer_and_synthetic_input_court() {
             modifiers.locked,
             modifiers.group
         ),
-        (0, 0, 0, 0)
+        (0, 0, 16, 0)
+    );
+    let initial_status = sess.status();
+    assert_eq!(
+        initial_status["modifiers_active"], "0",
+        "locked NumLock is state, not a held/latched active modifier"
     );
     let status = sess.status();
     assert_eq!(status["keys_down"], "0");
@@ -220,6 +227,8 @@ fn seat_keyboard_pointer_and_synthetic_input_court() {
     let key = client.key_events()[0].clone();
     assert_eq!((key.key, key.state), (KEY_A, 1));
     assert_ne!(key.serial, 0);
+    // Explicit modifier updates replace the whole state, including locked
+    // NumLock (broker/device owns the real modifier state once it reports).
     ctl_ok(&sess, "synthetic-modifiers 1 2 0 0");
     client.wait_modifier_count(2, T).expect("modifiers event");
     let modifiers = client.modifier_events()[1].clone();

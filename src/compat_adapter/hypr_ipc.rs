@@ -441,6 +441,10 @@ pub fn layers_json(snapshot: &Snapshot) -> String {
 }
 
 /// `j/monitors` response for the single software headless output.
+/// `solitaryBlockedBy` carries Hyprland's `LOCK` blocker while the live
+/// authority snapshot reports any non-unlocked lock phase (including a lost
+/// locker) so the unmodified pinned `omarchy-hyprland-session-locked` script
+/// exits 0 locked and 1 unlocked (`[]` is readable with no `WORKSPACE`).
 pub fn monitors_json(snapshot: &Snapshot) -> String {
     let width = i64::from(snapshot.output_width);
     let height = i64::from(snapshot.output_height);
@@ -467,6 +471,11 @@ pub fn monitors_json(snapshot: &Snapshot) -> String {
         snapshot.output_scale, snapshot.locked
     );
     push_json_string(&mut out, &snapshot.lock_phase);
+    out.push_str(if snapshot.locked || snapshot.lock_phase != "unlocked" {
+        ",\"solitaryBlockedBy\":[\"LOCK\"]"
+    } else {
+        ",\"solitaryBlockedBy\":[]"
+    });
     let _ = write!(
         out,
         ",\"activeWorkspace\":{{\"id\":{},\"name\":\"{}\"}}",
@@ -1990,6 +1999,13 @@ mod tests {
             parse_state_response(&base.replace("lock_phase=unlocked", "lock_phase=locked"))
                 .is_err()
         );
+        // A lost locker keeps `locked=1` with phase `lost` and is accepted.
+        let lost = base
+            .replace("locked=0", "locked=1")
+            .replace("lock_phase=unlocked", "lock_phase=lost");
+        let lost_snapshot = parse_state_response(&lost).expect("lost lock state");
+        assert!(lost_snapshot.locked);
+        assert_eq!(lost_snapshot.lock_phase, "lost");
         assert!(
             parse_state_response(&base.replace("keymap_variant=", "keymap_variant=-")).is_err()
         );
@@ -2006,6 +2022,8 @@ mod tests {
 
     #[test]
     fn formats_status_monitors_workspaces_and_clients_json() {
+        // Lock phase truthfulness (`lost` carries LOCK, unlock clears it) is
+        // exercised below across parsed live snapshots.
         assert_eq!(status_json(), "{\"configProvider\":\"lua\"}");
         let mut snapshot = snap(
             "s1",
@@ -2025,6 +2043,8 @@ mod tests {
         assert!(monitors.contains("\"refreshRate\":60.0,\"scale\":1.0"));
         assert!(monitors.contains("\"focused\":true,\"disabled\":false"));
         assert!(monitors.contains("\"locked\":false,\"lockPhase\":\"unlocked\""));
+        assert!(monitors.contains("\"solitaryBlockedBy\":[]"));
+        assert!(!monitors.contains("\"LOCK\""));
         assert!(monitors.contains("\"activeWorkspace\":{\"id\":1,\"name\":\"1\"}"));
         assert!(monitors.contains("\"specialWorkspace\":{\"id\":0,\"name\":\"\"}"));
         assert!(monitors.contains("\"reserved\":[0,0,0,0]"));
@@ -2036,8 +2056,15 @@ mod tests {
         let monitors = monitors_json(&snapshot);
         assert!(monitors.contains("\"reserved\":[0,24,0,0]"));
         assert!(monitors.contains("\"locked\":true,\"lockPhase\":\"locked\""));
+        assert!(monitors.contains("\"solitaryBlockedBy\":[\"LOCK\"]"));
+        snapshot.lock_phase = "lost".to_string();
+        let lost = monitors_json(&snapshot);
+        assert!(lost.contains("\"locked\":true,\"lockPhase\":\"lost\""));
+        assert!(lost.contains("\"solitaryBlockedBy\":[\"LOCK\"]"));
         snapshot.locked = false;
         snapshot.lock_phase = "unlocked".to_string();
+        let unlocked = monitors_json(&snapshot);
+        assert!(unlocked.contains("\"solitaryBlockedBy\":[]"));
 
         let workspaces = workspaces_json(&snapshot);
         assert_eq!(

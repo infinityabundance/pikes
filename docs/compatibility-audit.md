@@ -1916,3 +1916,54 @@ runtime `hl.config`/shadow/opacity visual effects, titlebars, default-setter
 side effects and multi-output remain deferred/OPEN; no differential,
 physical or drop-in claim. See `docs/contracts.md` §111,
 `docs/decisions.md` D210 and `docs/evidence.md` D210.
+
+**D212 stock interaction defaults audit update:** the external Hyprland IPC
+adapter's `monitors_json` now projects live authoritative lock state into
+Hyprland-compatible `solitaryBlockedBy` (`["LOCK"]` when the parsed snapshot
+has `locked` or `lock_phase` != `unlocked`, i.e. `engaging`/`locked`/`lost`;
+`[]` when unlocked) while retaining Pikes' additive `locked`/`lockPhase`
+fields. `state.rs` already parsed `locked`/`lock_phase` with the invariant
+`locked == (lock_phase != "unlocked")` and accepted `lost`; every `j/monitors`
+request already fetches a fresh authority snapshot, so unlock/lost/worker
+recovery are never stale. The real unmodified pinned
+`/usr/share/omarchy/bin/omarchy-hyprland-session-locked` script through the
+real private-path `hyprctl` shim and `pikes-compat-hypr` exits 1 unlocked, 0
+active lock, 1 after unlock, 0 after a real `pikes lock-client` process
+SIGKILL (phase `lost`), and 0 after worker SIGKILL in `lost`. Authority
+pointer routing (`src/session/wayland.rs`) keeps one focus mechanism: button
+presses on ordinary tiled/floating WM roots and stock `follow_mouse=1` hover
+into a different root call the existing atomic
+`wm_handle_command(WmCommand::FocusWindow(root))`; guards require WM enabled,
+unlocked session, no held pointer buttons/drag, no focus grab, no keyboard
+layer focus (exclusive/on-demand), no topmost grabbing popup and a visible WM
+root. Layer click-focus/restore, popup/grab semantics and authenticated
+target-bound agent input are unchanged; no pointer warp/drag/border is added.
+Seat repeat constants are stock pinned `default/hypr/input.lua`
+`repeat_rate=40`/`repeat_delay=250`, shared by `wl_keyboard.repeat_info` and
+the authority repeating-binding scheduler (`BINDING_REPEAT_DELAY_MS=250`,
+`BINDING_REPEAT_INTERVAL_MS=25`); unbound application keys receive one
+authority press/release and repeat client-side, while repeating bindings are
+consumed with no duplicate/leaked events and stop on release/lock/unlock/
+generation. `ModifierMap::from_keymap` derives the Num Lock real-modifier
+mask from the installed keymap's `key` declaring `Num_Lock`/`0xff7f` and its
+`modifier_map` (standard Mod2=16, 0 if absent; no layout database), and
+`apply_default_numlock()` sets the locked bit at startup, before re-sending
+keymaps/modifiers after an accepted keymap install, and for new keyboards;
+explicit broker/input-source `modifiers` updates still own the full state and
+can toggle Num Lock off/on, and status `modifiers_active` excludes locked
+state. Real pinned lab proof: `working-day-court-1798613780`/`-1798614019`
+PASS **32/12/6/0 across 50** (`lock_reporting` exits `1/0/1/0` and worker-
+recovery exit 0, `pointer_focus` real typed `abcdf`, `numeric_keypad
+default_numlock=on` exact digit/navigation/re-enable bytes);
+`usability-court-1798613767` PASS (`key_repeat` first repeat 251 ms, 6
+repeated bytes, stop on release); `layer-court-1798613812` 2/0;
+`lock-court-1798613815` 4/0; `lua-adapter-court-1798613819` 6/0;
+`omarchy-court-1798613839` 9/0; `test-1798614358` 690/0/55;
+`budget-1798613928` PASS and
+`footprint-1798614016` `budget_verdict=yes` with all ceilings unchanged,
+oom_kill=0, `field_count=76`, deps 64/70/125. Non-stock `follow_mouse`/
+`mouse_refocus` values, runtime `numlock_by_default` configuration, mouse
+drag/border, cursor policy, layout metadata/`switchxkblayout`, scrolling
+layouts, multi-output and any differential/physical/drop-in claim remain
+OPEN/not made. See `docs/contracts.md` §112, `docs/decisions.md` D212 and
+`docs/evidence.md` D212.

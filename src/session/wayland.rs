@@ -70,7 +70,7 @@ use crate::core::surface::{
     valid_adjustment, valid_anchor, valid_gravity, Positioner, ADJUST_NONE, ANCHOR_NONE,
     GRAVITY_NONE,
 };
-use crate::core::wm::match_keybinding;
+use crate::core::wm::{match_keybinding, WmCommand};
 use crate::core::{ConnectionId, Layer, SurfaceKey, MAX_SURFACE_DIM};
 
 /// Advertised `wl_seat` version. Version 5 covers `wl_seat.name` (v2),
@@ -93,8 +93,12 @@ pub(super) const DECORATION_MODE_SERVER_SIDE: u32 = 2;
 
 /// Synthetic single-seat identifier, not backed by a physical device.
 const SEAT_NAME: &str = "pikes-seat0";
-pub(super) const SEAT_REPEAT_RATE: i32 = 25;
-pub(super) const SEAT_REPEAT_DELAY: i32 = 600;
+/// Pinned Omarchy `default/hypr/input.lua` stock values:
+/// `repeat_rate = 40`, `repeat_delay = 250`. Application key repeat is
+/// delivered to clients via `wl_keyboard.repeat_info`; the same constants
+/// derive the authority scheduler for repeating compositor bindings.
+pub(super) const SEAT_REPEAT_RATE: i32 = 40;
+pub(super) const SEAT_REPEAT_DELAY: i32 = 250;
 /// Bound on tracked keyboard/pointer protocol objects per client connection.
 const MAX_SEAT_OBJECTS_PER_CONNECTION: usize = 16;
 
@@ -649,9 +653,24 @@ impl SessionState {
         }
     }
 
+    /// Stock `input:numlock_by_default=true`: set the active keymap's NumLock
+    /// real-modifier bit in the locked modifier state. Explicit input-source
+    /// `modifiers` updates own the full state afterwards until the next keymap
+    /// install re-applies this default; other modifier fields are preserved.
+    pub(super) fn apply_default_numlock(&mut self) {
+        let mask = self.keymap.num_lock_mask();
+        let mut modifiers = self.input.modifiers();
+        if mask != 0 && modifiers.locked | mask != modifiers.locked {
+            modifiers.locked |= mask;
+            self.input.set_modifiers(modifiers);
+            self.bump_state_generation();
+        }
+    }
+
     /// Re-send the retained keymap descriptor and current modifiers to every
     /// live keyboard after an atomic keymap replacement.
     pub(super) fn sync_keymap_all(&mut self) {
+        self.apply_default_numlock();
         let targets: Vec<wl_keyboard::WlKeyboard> = self
             .keyboards
             .iter()
@@ -1111,7 +1130,61 @@ impl SessionState {
         }
         let mut count = self.apply_input_delta_for(delta, target);
         count = count.saturating_add(self.sync_hierarchy_pointer_input_for(target));
+        if target.is_none() {
+            self.follow_pointer_focus();
+        }
         Ok(count)
+    }
+
+    /// Ordinary WM window root under the pointer, if any (layers, layer
+    /// popups, hidden workspace windows and non-WM surfaces yield `None`).
+    fn pointer_wm_window(&self) -> Option<SurfaceKey> {
+        let target = self.input.pointer_focus()?;
+        let root = self.hierarchy.root_of(target).unwrap_or(target);
+        (self.wm.contains(root) && self.wm.is_visible(root)).then_some(root)
+    }
+
+    /// Stock `input:follow_mouse=1` hover focus: pointer motion into a
+    /// different ordinary window moves authoritative WM focus through the one
+    /// existing atomic focus transition. Never steals from exclusive/on-demand
+    /// layers, active grabs, held buttons/drags or a locked session.
+    fn follow_pointer_focus(&mut self) {
+        if !self.config.wm_enabled
+            || self.input.lock_active()
+            || self.core.lock_active()
+            || self.lock_phase != SessionLockPhase::Unlocked
+            || !self.input.buttons_down().is_empty()
+            || self.input.focus_grab_active()
+            || self.input.keyboard_focus_is_layer()
+            || self.hierarchy.topmost_grabbing_popup().is_some()
+        {
+            return;
+        }
+        let Some(root) = self.pointer_wm_window() else {
+            return;
+        };
+        if self.wm.focused() != Some(root) {
+            self.wm_handle_command(WmCommand::FocusWindow(root));
+        }
+    }
+
+    /// Click focus for real pointer input: focus the clicked ordinary window
+    /// through the existing atomic WM focus command; layer click-focus and
+    /// restore behaviour still runs afterwards in `click_focus`.
+    fn click_pointer_focus(&mut self) {
+        if !self.config.wm_enabled
+            || self.input.lock_active()
+            || self.core.lock_active()
+            || self.lock_phase != SessionLockPhase::Unlocked
+        {
+            return;
+        }
+        let Some(root) = self.pointer_wm_window() else {
+            return;
+        };
+        if self.wm.focused() != Some(root) {
+            self.wm_handle_command(WmCommand::FocusWindow(root));
+        }
     }
 
     pub(super) fn synthetic_pointer_move(&mut self, x: i32, y: i32) -> Result<(), String> {
@@ -1170,6 +1243,9 @@ impl SessionState {
             if dismissed {
                 self.bump_state_generation();
                 return Ok((InputResult::Consumed, 0));
+            }
+            if target.is_none() {
+                self.click_pointer_focus();
             }
             let delta = self.input.click_focus();
             count = count.saturating_add(self.apply_input_delta_for(delta, target));

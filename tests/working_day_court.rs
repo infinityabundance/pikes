@@ -2072,6 +2072,7 @@ impl RealShellCtx {
 
 struct QsReply {
     success: bool,
+    code: Option<i32>,
     stdout: String,
     stderr: String,
 }
@@ -2131,6 +2132,7 @@ fn run_ctx_tool(
     let _ = fs::remove_file(&err_path);
     QsReply {
         success: status.success(),
+        code: status.code(),
         stdout,
         stderr,
     }
@@ -2186,6 +2188,7 @@ fn run_script_tool(
     let _ = fs::remove_file(&err_path);
     QsReply {
         success: status.success(),
+        code: status.code(),
         stdout,
         stderr,
     }
@@ -2256,6 +2259,7 @@ fn run_qs_ipc(ctx: &RealShellCtx, call_args: &[&str]) -> QsReply {
     let _ = fs::remove_file(&err_path);
     QsReply {
         success: status.success(),
+        code: status.code(),
         stdout,
         stderr,
     }
@@ -3786,9 +3790,8 @@ fn run_main_working_day(lines: &mut Vec<String>) {
     wait_oracle_keymap(&mut oracle, 2, &us_text, "oracle us keymap");
     focus_app(&sess, "foot");
     wait_quiet(&sess, "focus foot keypad");
-    broker.key(KEY_NUMLOCK, true);
-    broker.key(KEY_NUMLOCK, false);
-    broker.modifiers(0, 0, MOD_NUMLOCK, 0);
+    // Stock `input:numlock_by_default=true`: the keymap install already set
+    // the keymap-derived locked NumLock modifier; digits need no broker event.
     let before_keypad = terminal_rx_bytes(&term.proof).len();
     for code in [
         KEY_KP7,
@@ -3816,6 +3819,9 @@ fn run_main_working_day(lines: &mut Vec<String>) {
         &expected_keypad_on,
         "keypad NumLock-on bytes",
     );
+    // Toggle Num Lock off through the key + broker modifier state.
+    broker.key(KEY_NUMLOCK, true);
+    broker.key(KEY_NUMLOCK, false);
     broker.modifiers(0, 0, 0, 0);
     let before_nav = terminal_rx_bytes(&term.proof).len();
     for code in [
@@ -3839,10 +3845,27 @@ fn run_main_working_day(lines: &mut Vec<String>) {
         &expected_keypad_nav,
         "keypad NumLock-off navigation bytes",
     );
+    // Toggle Num Lock back on and prove digits again.
+    broker.key(KEY_NUMLOCK, true);
+    broker.key(KEY_NUMLOCK, false);
+    broker.modifiers(0, 0, MOD_NUMLOCK, 0);
+    let before_reon = terminal_rx_bytes(&term.proof).len();
+    for code in [KEY_KP7, KEY_KP8, KEY_KP9, KEY_KP4] {
+        broker.tap(code);
+    }
+    let expected_keypad_reon = b"7894".to_vec();
+    wait_terminal_suffix(
+        &mut term,
+        before_reon,
+        &expected_keypad_reon,
+        "keypad NumLock re-enabled bytes",
+    );
+    broker.modifiers(0, 0, 0, 0);
     lines.push(format!(
-        "scenario=numeric_keypad result=PASS claim=pikes_only app=foot-{foot_version} numlock_on_hex=[{}] numlock_off_nav_hex=[{}] oracle=pty_exact_bytes ms={}",
+        "scenario=numeric_keypad result=PASS claim=pikes_only app=foot-{foot_version} default_numlock=on numlock_on_hex=[{}] numlock_off_nav_hex=[{}] numlock_reon_hex=[{}] oracle=pty_exact_bytes ms={}",
         hex_bytes(&expected_keypad_on),
         hex_bytes(&expected_keypad_nav),
+        hex_bytes(&expected_keypad_reon),
         t_apps.elapsed().as_millis()
     ));
 
@@ -4400,6 +4423,209 @@ fn run_main_working_day(lines: &mut Vec<String>) {
     let second_key = keys[1].clone();
     assert_eq!(layout.iter().find(|e| e.focused).unwrap().key(), second_key);
     assert_focus_invariants(&sess, "two tiled foot windows");
+
+    // --- Stock pointer focus: hover (follow_mouse=1), click, floating, drag,
+    // lock refusal and worker-SIGKILL preservation with real typed bytes. ---
+    let t_pointer = Instant::now();
+    let a_focus_st = sess.wait_status(
+        |s| s.get("wm_focus") == Some(&second_key) && s.get("keyboard_focus") == Some(&second_key),
+        T,
+        "tiled focus baseline",
+    );
+    assert_eq!(a_focus_st["wm_focus"], second_key);
+    let a_len = terminal_rx_bytes(&foot_a.proof).len();
+    let b_len = terminal_rx_bytes(&foot_b.proof).len();
+    // Hover into the left tiled window moves authoritative WM focus.
+    broker.pointer_move(40, 120);
+    let hover_a = sess.wait_status(
+        |s| s.get("wm_focus") == Some(&first_key) && s.get("keyboard_focus") == Some(&first_key),
+        T,
+        "hover focus first tiled foot",
+    );
+    assert_eq!(hover_a["keyboard_focus"], first_key);
+    let inspected = assert_focus_invariants(&sess, "hover focus first tiled foot");
+    assert!(bool_field(window_by_key(&inspected, &first_key), "focused"));
+    assert!(bool_field(
+        window_by_key(&inspected, &first_key),
+        "remembered_focus"
+    ));
+    broker.tap(KEY_A);
+    wait_terminal_suffix(&mut foot_a, a_len, b"a", "hover focus typed byte a");
+    assert_eq!(
+        terminal_rx_bytes(&foot_b.proof).len(),
+        b_len,
+        "hover focus leaked bytes to other foot"
+    );
+    // Hover into the right tiled window switches focus and key routing.
+    let a_len = terminal_rx_bytes(&foot_a.proof).len();
+    let b_len = terminal_rx_bytes(&foot_b.proof).len();
+    broker.pointer_move(220, 120);
+    sess.wait_status(
+        |s| s.get("wm_focus") == Some(&second_key) && s.get("keyboard_focus") == Some(&second_key),
+        T,
+        "hover focus second tiled foot",
+    );
+    broker.tap(KEY_B);
+    wait_terminal_suffix(&mut foot_b, b_len, b"b", "hover focus typed byte b");
+    assert_eq!(terminal_rx_bytes(&foot_a.proof).len(), a_len);
+    // Click focus without pointer motion: keyboard focus changes away while
+    // the pointer stays over the right window, then a press focuses it again.
+    shortcut(&sess, MOD_SUPER, KEY_LEFT);
+    sess.wait_status(
+        |s| s.get("wm_focus") == Some(&first_key) && s.get("keyboard_focus") == Some(&first_key),
+        T,
+        "keyboard focus left while pointer stays right",
+    );
+    broker.send(&format!("pointer-button {BTN_LEFT} pressed"));
+    broker.send(&format!("pointer-button {BTN_LEFT} released"));
+    sess.wait_status(
+        |s| s.get("wm_focus") == Some(&second_key) && s.get("keyboard_focus") == Some(&second_key),
+        T,
+        "click focus right tiled foot without motion",
+    );
+    let b_len = terminal_rx_bytes(&foot_b.proof).len();
+    let a_len = terminal_rx_bytes(&foot_a.proof).len();
+    broker.tap(KEY_C);
+    wait_terminal_suffix(&mut foot_b, b_len, b"c", "click focus typed byte c");
+    assert_eq!(terminal_rx_bytes(&foot_a.proof).len(), a_len);
+    assert_focus_invariants(&sess, "click focus right tiled foot");
+    // Held button/drag suppresses follow-mouse focus changes.
+    broker.send(&format!("pointer-button {BTN_LEFT} pressed"));
+    broker.pointer_move(40, 120);
+    let dragged = sess.wait_status(
+        |s| {
+            s.get("pointer_buttons").is_some_and(|v| v == "1")
+                && s.get("wm_focus") == Some(&second_key)
+                && s.get("keyboard_focus") == Some(&second_key)
+        },
+        T,
+        "drag keeps pointer focus",
+    );
+    assert_eq!(dragged["pointer_buttons"], "1");
+    broker.send(&format!("pointer-button {BTN_LEFT} released"));
+    // Floating window focus: float the right foot, then click/hover both the
+    // visible tiled strip and the floating window above it.
+    let second_id = u64_field(
+        window_by_key(&inspect_workspace(&sess), &second_key),
+        "window_id",
+    );
+    ctl_ok(&sess, &format!("omarchy-toggle-float {second_id}"));
+    wait_until(
+        || {
+            let ws = inspect_workspace(&sess);
+            bool_field(window_by_key(&ws, &second_key), "floating")
+        },
+        T,
+        "right foot floating",
+    )
+    .expect("right foot floating");
+    broker.pointer_move(25, 120);
+    sess.wait_status(
+        |s| s.get("wm_focus") == Some(&first_key) && s.get("keyboard_focus") == Some(&first_key),
+        T,
+        "hover tiled strip beside floating window",
+    );
+    broker.pointer_move(160, 120);
+    sess.wait_status(
+        |s| s.get("wm_focus") == Some(&second_key) && s.get("keyboard_focus") == Some(&second_key),
+        T,
+        "hover floating window",
+    );
+    broker.send(&format!("pointer-button {BTN_LEFT} pressed"));
+    broker.send(&format!("pointer-button {BTN_LEFT} released"));
+    let b_len = terminal_rx_bytes(&foot_b.proof).len();
+    broker.tap(KEY_D);
+    wait_terminal_suffix(&mut foot_b, b_len, b"d", "floating click typed byte d");
+    assert_focus_invariants(&sess, "floating click focus");
+    ctl_ok(&sess, &format!("omarchy-toggle-float {second_id}"));
+    sess.wait_status(
+        |s| {
+            parse_wm_layout(s).is_ok_and(|l| {
+                visible_keys(&l) == vec![first_key.clone(), second_key.clone()]
+                    && l.iter().all(|e| e.tile_w == 141 && e.tile_h == 216)
+                    && s.get("wm_focus") == Some(&second_key)
+            })
+        },
+        T,
+        "floating off restores tiled focus",
+    );
+    // Locked pointer motion/click cannot move focus or deliver app bytes.
+    let a_len = terminal_rx_bytes(&foot_a.proof).len();
+    let b_len = terminal_rx_bytes(&foot_b.proof).len();
+    let mut pointer_lock =
+        LockFixtureClient::connect(&sess.lock_socket_path, true).expect("pointer lock fixture");
+    pointer_lock
+        .lock_and_commit(LOCK_COL, OUTPUT_WIDTH, OUTPUT_HEIGHT, T)
+        .expect("pointer lock commit");
+    pointer_lock.wait_locked(T).expect("pointer lock event");
+    let locked = sess.wait_status(
+        |s| {
+            s.get("lock_phase").is_some_and(|v| v == "locked")
+                && s.get("keyboard_focus") == s.get("lock_surface_keys")
+                && s.get("wm_focus") == Some(&second_key)
+        },
+        T,
+        "pointer focus locked",
+    );
+    assert_ne!(locked["keyboard_focus"], second_key);
+    broker.pointer_move(40, 120);
+    broker.send(&format!("pointer-button {BTN_LEFT} pressed"));
+    broker.send(&format!("pointer-button {BTN_LEFT} released"));
+    wait_quiet(&sess, "locked pointer quiet");
+    let locked_after = sess.status();
+    assert_eq!(locked_after["wm_focus"], second_key);
+    assert_eq!(locked_after["keyboard_focus"], locked["keyboard_focus"]);
+    assert_eq!(terminal_rx_bytes(&foot_a.proof).len(), a_len);
+    assert_eq!(terminal_rx_bytes(&foot_b.proof).len(), b_len);
+    pointer_lock.unlock_and_destroy().expect("pointer unlock");
+    sess.wait_status(
+        |s| {
+            s.get("lock_phase").is_some_and(|v| v == "unlocked")
+                && s.get("wm_focus") == Some(&second_key)
+                && s.get("keyboard_focus") == Some(&second_key)
+        },
+        T,
+        "pointer focus unlocked restored",
+    );
+    // Worker SIGKILL preserves hover-established focus and key routing.
+    broker.pointer_move(40, 120);
+    sess.wait_status(
+        |s| s.get("wm_focus") == Some(&first_key) && s.get("keyboard_focus") == Some(&first_key),
+        T,
+        "focus first before worker kill",
+    );
+    let pre_kill = wait_quiet(&sess, "pointer focus pre kill quiet");
+    let kill_epoch = status_u64(&pre_kill, "epoch");
+    let kill_pid = pre_kill["worker_pid"].clone();
+    sess.kill_worker(Signal::KILL);
+    sess.wait_epoch_running(kill_epoch + 1, T);
+    let recovered = sess.wait_status(
+        |s| {
+            s.get("phase").is_some_and(|v| v == "running")
+                && s.get("restoring").is_some_and(|v| v == "0")
+                && s.get("wm_focus") == Some(&first_key)
+                && s.get("keyboard_focus") == Some(&first_key)
+        },
+        T,
+        "pointer focus preserved across worker kill",
+    );
+    assert_ne!(recovered["worker_pid"], kill_pid);
+    let a_len = terminal_rx_bytes(&foot_a.proof).len();
+    broker.tap(KEY_F);
+    wait_terminal_suffix(&mut foot_a, a_len, b"f", "post-worker-kill typed byte f");
+    assert_focus_invariants(&sess, "post-worker-kill pointer focus");
+    assert_eq!(terminal_rx_bytes(&foot_a.proof)[a_len..].len(), 1);
+    // Restore the baseline right-window focus for the following layout tests.
+    broker.pointer_move(220, 120);
+    sess.wait_status(
+        |s| s.get("wm_focus") == Some(&second_key) && s.get("keyboard_focus") == Some(&second_key),
+        T,
+        "restore right tiled focus",
+    );
+    lines.push(format!(
+        "scenario=pointer_focus result=PASS claim=pikes_only real=foot-{foot_version} tiled_hover=true tiled_click_no_motion=true floating_hover_click=true drag_suppressed=true lock_refused=true worker_kill_preserved=true typed_bytes=abcdf ms={}",
+        t_pointer.elapsed().as_millis()
+    ));
 
     let background = pikes::backend::software::BACKGROUND;
     let pixel_is_bg = |pixels: &[u8], x: usize, y: usize| {
@@ -11462,6 +11688,156 @@ fn run_shell_working_day(lines: &mut Vec<String>, lines_static: &mut Vec<String>
     }
 }
 
+fn run_lock_reporting_scenario(lines: &mut Vec<String>) {
+    let started = Instant::now();
+    let mut sess = SessionProc::launch_wm(1000, 3000, None);
+    sess.wait_epoch_running(1, T);
+    let signature = "pikes-lock-reporting";
+    let mut adapter = HyprAdapterProc::spawn(&sess, signature);
+    let ctx = RealShellCtx::new(&sess);
+    let script = Path::new("/usr/share/omarchy/bin/omarchy-hyprland-session-locked");
+    assert!(script.is_file(), "pinned session-locked script missing");
+    let run = |what: &str| -> QsReply {
+        let reply = run_ctx_tool(&ctx, script, &[], None, Some(signature));
+        assert!(
+            reply.stdout.is_empty() && reply.stderr.is_empty(),
+            "pinned session-locked {what} output: stdout={:?} stderr={:?}",
+            reply.stdout,
+            reply.stderr
+        );
+        reply
+    };
+    // Unlocked: jq sees readable [] (no WORKSPACE) -> exit 1.
+    let unlocked = run("unlocked");
+    assert_eq!(unlocked.code, Some(1), "unlocked script exit code");
+    let monitors_unlocked = adapter.request("j/monitors");
+    assert!(monitors_unlocked.contains("\"locked\":false,\"lockPhase\":\"unlocked\""));
+    assert!(monitors_unlocked.contains("\"solitaryBlockedBy\":[]"));
+    // Active lock: LOCK in solitaryBlockedBy -> exit 0.
+    let mut lock =
+        LockFixtureClient::connect(&sess.lock_socket_path, true).expect("lock reporting fixture");
+    lock.lock_and_commit(LOCK_COL, OUTPUT_WIDTH, OUTPUT_HEIGHT, T)
+        .expect("lock reporting commit");
+    lock.wait_locked(T).expect("lock reporting locked event");
+    sess.wait_status(
+        |s| {
+            s.get("lock_phase").is_some_and(|v| v == "locked")
+                && s.get("locked").is_some_and(|v| v == "1")
+        },
+        T,
+        "lock reporting locked status",
+    );
+    let locked_reply = run("locked");
+    assert_eq!(locked_reply.code, Some(0), "locked script exit code");
+    let monitors_locked = adapter.request("j/monitors");
+    assert!(
+        monitors_locked.contains("\"locked\":true,\"lockPhase\":\"locked\"")
+            && monitors_locked.contains("\"solitaryBlockedBy\":[\"LOCK\"]"),
+        "locked monitors JSON: {monitors_locked}"
+    );
+    // Unlock: live adapter query returns to readable [] -> exit 1.
+    lock.unlock_and_destroy().expect("lock reporting unlock");
+    sess.wait_status(
+        |s| s.get("lock_phase").is_some_and(|v| v == "unlocked"),
+        T,
+        "lock reporting unlocked status",
+    );
+    let after_unlock = run("unlocked-after-unlock");
+    assert_eq!(after_unlock.code, Some(1), "post-unlock script exit code");
+    let monitors_after = adapter.request("j/monitors");
+    assert!(
+        monitors_after.contains("\"locked\":false,\"lockPhase\":\"unlocked\"")
+            && monitors_after.contains("\"solitaryBlockedBy\":[]"),
+        "post-unlock monitors JSON: {monitors_after}"
+    );
+    // Lost locker (real lock-client process SIGKILL): authority stays locked
+    // in phase lost and LOCK remains reported -> exit 0, including after
+    // presentation-worker replacement.
+    let status_path = sess.runtime_dir.join("lock-report-client-status.txt");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_pikes"))
+        .arg("lock-client")
+        .arg("--socket")
+        .arg(&sess.lock_socket_path)
+        .arg("--color")
+        .arg("#112233")
+        .arg("--status")
+        .arg(&status_path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn lock-client process");
+    let lock_pid = child.id();
+    let deadline = Instant::now() + T;
+    loop {
+        let status_text = fs::read_to_string(&status_path).unwrap_or_default();
+        if status_text.lines().any(|line| line == "locked") {
+            break;
+        }
+        if let Ok(Some(status)) = child.try_wait() {
+            panic!("lock-client exited before locked: {status:?}");
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timeout waiting lock-client locked"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+    sess.wait_status(
+        |s| {
+            s.get("lock_phase").is_some_and(|v| v == "locked")
+                && s.get("locked").is_some_and(|v| v == "1")
+        },
+        T,
+        "process lock reporting locked",
+    );
+    assert_eq!(run("process-locked").code, Some(0));
+    child.kill().expect("SIGKILL lock-client process");
+    let exit = child.wait().expect("reap lock-client process");
+    assert!(!exit.success(), "lock-client must be killed");
+    wait_proc_gone(lock_pid, STEP_BOUND).expect("lock-client process gone");
+    let lost = sess.wait_status(
+        |s| {
+            s.get("lock_phase").is_some_and(|v| v == "lost")
+                && s.get("locked").is_some_and(|v| v == "1")
+        },
+        T,
+        "process lock lost phase",
+    );
+    let lost_reply = run("lost-locker");
+    assert_eq!(lost_reply.code, Some(0), "lost-locker script exit code");
+    let monitors_lost = adapter.request("j/monitors");
+    assert!(
+        monitors_lost.contains("\"locked\":true,\"lockPhase\":\"lost\"")
+            && monitors_lost.contains("\"solitaryBlockedBy\":[\"LOCK\"]"),
+        "lost-locker monitors JSON: {monitors_lost}"
+    );
+    let lost_epoch = status_u64(&lost, "epoch");
+    sess.kill_worker(Signal::KILL);
+    sess.wait_epoch_running(lost_epoch + 1, T);
+    sess.wait_status(
+        |s| {
+            s.get("lock_phase").is_some_and(|v| v == "lost")
+                && s.get("locked").is_some_and(|v| v == "1")
+        },
+        T,
+        "lost lock preserved across worker kill",
+    );
+    assert_eq!(
+        run("lost-after-worker-recovery").code,
+        Some(0),
+        "lost-locker script exit code after worker recovery"
+    );
+    assert!(adapter.alive(), "lock reporting adapter exited");
+    adapter.terminate();
+    sess.quit();
+    let _ = wait_proc_gone(sess.pid, STEP_BOUND);
+    lines.push(format!(
+        "scenario=lock_reporting result=PASS claim=pikes_only script=omarchy-hyprland-session-locked shim=private_path_hyprctl adapter=pikes-compat-hypr unlocked_exit=1 locked_exit=0 unlock_exit=1 lost_exit=0 worker_recovery_lost_exit=0 solitary_unlocked=[] solitary_locked=[LOCK] solitary_lost=[LOCK] live_after_unlock=true ms={}",
+        started.elapsed().as_millis()
+    ));
+}
+
 #[ignore = "run via ./lab/run working-day-court (bounded scripted Omarchy working-day acceptance court)"]
 #[test]
 fn omarchy_working_day_court_summary() {
@@ -11473,6 +11849,7 @@ fn omarchy_working_day_court_summary() {
     let foot_version = foot_version();
     let lua_version = lua_version_string();
     run_main_working_day(&mut lines);
+    run_lock_reporting_scenario(&mut lines);
     run_shell_working_day(&mut lines, &mut static_lines);
     lines.extend(static_lines);
 
@@ -11505,7 +11882,7 @@ fn omarchy_working_day_court_summary() {
         summary.push('\n');
     }
     write_text_artifact(&summary);
-    assert_eq!(pass, 30, "expected 30 PASS scenarios, got {pass}");
+    assert_eq!(pass, 32, "expected 32 PASS scenarios, got {pass}");
     assert!(skip >= 4, "expected honest SKIP lines");
     assert!(blocked >= 5, "expected honest BLOCKED lines");
     assert!(

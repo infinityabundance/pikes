@@ -1615,9 +1615,9 @@ fn everyday_real_application_usability_court_summary() {
         find_client("foot").field("pid").and_then(JsonValue::as_u64),
         Some(u64::from(term.pid))
     );
-    assert!(hypr_probe
-        .request("j/monitors")
-        .contains("\"locked\":false,\"lockPhase\":\"unlocked\""));
+    let initial_monitors = hypr_probe.request("j/monitors");
+    assert!(initial_monitors.contains("\"locked\":false,\"lockPhase\":\"unlocked\""));
+    assert!(initial_monitors.contains("\"solitaryBlockedBy\":[]"));
 
     // --- (a) Real GTK3 text editing with exact app log lines ---
     click_entry(&mut broker, &sess, GTK_APP_ID);
@@ -1756,6 +1756,66 @@ fn everyday_real_application_usability_court_summary() {
         hex_bytes(&expected_term)
     ));
 
+    // --- (b2) Stock application key repeat timing (wl_keyboard.repeat_info) ---
+    // Foot implements application key repeat from repeat_info(40, 250): hold
+    // an ordinary key and observe the second character after ~250 ms and
+    // continued repeats, then stop on release. No authority key-repeat events
+    // are injected for app keys.
+    let before_repeat = terminal_rx_bytes(&term.proof).len();
+    let press_at = Instant::now();
+    broker.key(KEY_X, true);
+    let deadline = Instant::now() + LOG_T;
+    let second_at = loop {
+        let bytes = terminal_rx_bytes(&term.proof);
+        if bytes.len() >= before_repeat + 2 {
+            break Instant::now();
+        }
+        term.assert_alive("app key repeat");
+        assert!(
+            Instant::now() < deadline,
+            "timeout waiting first app repeat"
+        );
+        thread::sleep(Duration::from_millis(2));
+    };
+    let first_repeat_ms = second_at.duration_since(press_at).as_millis();
+    assert!(
+        (180..=520).contains(&first_repeat_ms),
+        "app key repeat delay expected stock 250 ms, got {first_repeat_ms} ms"
+    );
+    let deadline = Instant::now() + LOG_T;
+    loop {
+        let bytes = terminal_rx_bytes(&term.proof);
+        if bytes.len() >= before_repeat + 6 {
+            assert!(
+                bytes[before_repeat..before_repeat + 6]
+                    .iter()
+                    .all(|b| *b == b'x'),
+                "app key repeat bytes: [{:02x?}]",
+                &bytes[before_repeat..]
+            );
+            break;
+        }
+        term.assert_alive("app key repeat continues");
+        assert!(
+            Instant::now() < deadline,
+            "timeout waiting repeated app key"
+        );
+        thread::sleep(Duration::from_millis(2));
+    }
+    broker.key(KEY_X, false);
+    thread::sleep(Duration::from_millis(60));
+    let stopped_bytes = terminal_rx_bytes(&term.proof).len();
+    thread::sleep(Duration::from_millis(180));
+    assert_eq!(
+        terminal_rx_bytes(&term.proof).len(),
+        stopped_bytes,
+        "app key repeat continued after release"
+    );
+    lines.push(format!(
+        "scenario=key_repeat result=PASS app=foot-{foot_version} repeat_info=40/250 first_repeat_ms={first_repeat_ms} repeated_bytes={} stopped_on_release=true",
+        stopped_bytes - before_repeat
+    ));
+
     // --- (c) Numeric keypad + Num Lock through compiled us layout ---
     let st = install_keymap(
         &mut broker,
@@ -1770,9 +1830,9 @@ fn everyday_real_application_usability_court_summary() {
     assert_eq!(oracle.keymaps()[1].bytes, expected_descriptor(&us_text));
     focus_app(&sess, "foot");
     wait_quiet(&sess, "focus foot keypad");
-    broker.key(KEY_NUMLOCK, true);
-    broker.key(KEY_NUMLOCK, false);
-    broker.modifiers(0, 0, MOD_NUMLOCK, 0);
+    // Stock `input:numlock_by_default=true`: keymap install established the
+    // keymap-derived locked NumLock modifier with no broker modifier event,
+    // so keypad digits work immediately.
     let before_keypad = terminal_rx_bytes(&term.proof).len();
     for code in [
         KEY_KP7,
@@ -1817,6 +1877,9 @@ fn everyday_real_application_usability_court_summary() {
         );
         thread::sleep(Duration::from_millis(5));
     }
+    // Toggle Num Lock off through the key + broker modifier state.
+    broker.key(KEY_NUMLOCK, true);
+    broker.key(KEY_NUMLOCK, false);
     broker.modifiers(0, 0, 0, 0);
     let before_nav = terminal_rx_bytes(&term.proof).len();
     for code in [
@@ -1857,10 +1920,44 @@ fn everyday_real_application_usability_court_summary() {
         );
         thread::sleep(Duration::from_millis(5));
     }
+    // Toggle Num Lock back on and prove digits again.
+    broker.key(KEY_NUMLOCK, true);
+    broker.key(KEY_NUMLOCK, false);
+    broker.modifiers(0, 0, MOD_NUMLOCK, 0);
+    let before_reon = terminal_rx_bytes(&term.proof).len();
+    for code in [KEY_KP7, KEY_KP8, KEY_KP9, KEY_KP4] {
+        broker.tap(code);
+    }
+    let expected_keypad_reon = b"7894".to_vec();
+    let deadline = Instant::now() + LOG_T;
+    loop {
+        let bytes = terminal_rx_bytes(&term.proof);
+        let got = &bytes[before_reon..];
+        if got.len() >= expected_keypad_reon.len() {
+            assert_eq!(
+                got,
+                expected_keypad_reon.as_slice(),
+                "keypad NumLock re-enabled bytes: got [{}] expected [{}] proof={:?}",
+                hex_bytes(got),
+                hex_bytes(&expected_keypad_reon),
+                bounded(&fs::read_to_string(&term.proof).unwrap_or_default())
+            );
+            break;
+        }
+        term.assert_alive("keypad NumLock re-enabled");
+        assert!(
+            Instant::now() < deadline,
+            "timeout waiting keypad re-enabled digits; got [{}]",
+            hex_bytes(got)
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+    broker.modifiers(0, 0, 0, 0);
     lines.push(format!(
-        "scenario=numeric_keypad result=PASS app=foot-{foot_version} numlock_on_hex=[{}] numlock_off_nav_hex=[{}]",
+        "scenario=numeric_keypad result=PASS app=foot-{foot_version} default_numlock=on numlock_on_hex=[{}] numlock_off_nav_hex=[{}] numlock_reon_hex=[{}]",
         hex_bytes(&expected_keypad_on),
-        hex_bytes(&expected_keypad_nav)
+        hex_bytes(&expected_keypad_nav),
+        hex_bytes(&expected_keypad_reon)
     ));
 
     // --- (d)+(f) Real de/fr keymaps, AltGr/dead-key probe and live switch ---
@@ -2144,7 +2241,8 @@ fn everyday_real_application_usability_court_summary() {
     assert_ne!(locked["keyboard_focus"], gtk_key);
     let locked_monitors = hypr_probe.request("j/monitors");
     assert!(
-        locked_monitors.contains("\"locked\":true,\"lockPhase\":\"locked\""),
+        locked_monitors.contains("\"locked\":true,\"lockPhase\":\"locked\"")
+            && locked_monitors.contains("\"solitaryBlockedBy\":[\"LOCK\"]"),
         "locked monitor state: {locked_monitors}"
     );
     // Keys sent through the real input source go to the lock client only.
@@ -2187,7 +2285,7 @@ fn everyday_real_application_usability_court_summary() {
     wait_quiet(&sess, "post-unlock quiet");
     hypr_probe.wait_contains(
         "j/monitors",
-        "\"locked\":false,\"lockPhase\":\"unlocked\"",
+        "\"locked\":false,\"lockPhase\":\"unlocked\",\"solitaryBlockedBy\":[]",
         "unlocked real-app monitor state",
     );
     broker.tap(KEY_O);
@@ -3064,23 +3162,30 @@ fn everyday_real_application_usability_court_summary() {
         1,
         "locked=false key dispatch unlocked",
     );
+    let volume_before_hold = proof_line_count(&fx.proof, "USABILITY_VOLUME_UP");
     let hold_started = Instant::now();
     broker_b.key(KEY_VOLUMEUP, true);
+    thread::sleep(Duration::from_millis(100));
+    assert_eq!(
+        proof_line_count(&fx.proof, "USABILITY_VOLUME_UP"),
+        volume_before_hold + 1,
+        "repeating binding repeated before the stock 250 ms delay"
+    );
     wait_proof_line(
         &fx.proof,
         "USABILITY_VOLUME_UP",
-        4,
+        volume_before_hold + 4,
         "unlocked repeating volume hold",
     );
+    let hold_elapsed = hold_started.elapsed();
     assert!(
-        hold_started.elapsed() >= Duration::from_millis(500),
-        "repeating dispatch ignored repeat delay: {:?}",
-        hold_started.elapsed()
+        hold_elapsed >= Duration::from_millis(220) && hold_elapsed < Duration::from_millis(600),
+        "repeating dispatch delay not stock 250 ms: {hold_elapsed:?}"
     );
     broker_b.key(KEY_VOLUMEUP, false);
     let volume_stopped = wait_proof_stable(&fx.proof, "USABILITY_VOLUME_UP", STEP);
     assert!(
-        (4..=60).contains(&volume_stopped),
+        (volume_before_hold + 4..=volume_before_hold + 60).contains(&volume_stopped),
         "unbounded repeating proof count {volume_stopped}"
     );
     thread::sleep(Duration::from_millis(160));

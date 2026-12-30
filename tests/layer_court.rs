@@ -1777,6 +1777,13 @@ fn real_panel_stacking_oracle_workspaces_and_input_routing() {
         "pointer focus to regular window",
     );
     assert_eq!(win_pointer["pointer_focus"], win_key);
+    // Stock follow_mouse hover must not steal focus from an active on-demand
+    // layer; the click below is what restores regular window focus.
+    assert_eq!(
+        win_pointer["keyboard_focus"], on_demand_key,
+        "hover stole keyboard focus from on-demand layer"
+    );
+    assert_eq!(win_pointer["wm_focus"], win_key);
     ctl_ok(&sess, "synthetic-pointer-button 272 pressed");
     ctl_ok(&sess, "synthetic-pointer-button 272 released");
     let win_focused = sess.wait_status(

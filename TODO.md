@@ -1,4 +1,4 @@
-# Pikes × Omarchy remaining programme (post-D210)
+# Pikes × Omarchy remaining programme (post-D212)
 
 This is the concise, honest remaining-work tracker for the pinned Omarchy
 Quattro programme. It does **not** replace the source-derived consumer matrix:
@@ -8,15 +8,20 @@ with contracts in [`docs/contracts.md`](docs/contracts.md) and the
 Laboratory/Target profiles and gates in
 [`docs/compatibility-profile.md`](docs/compatibility-profile.md).
 
-**Status today (D210):** bounded software-headless laboratory implementation
+**Status today (D212):** bounded software-headless laboratory implementation
 only; drop-in compatibility is a target and all Target gates remain
 **OPEN / NOT MET**. The working-day court
 (`./lab/run working-day-court`, `tests/working_day_court.rs`) records
-**30 PASS / 12 SKIP / 6 BLOCKED / 0 FAIL** across 48 scenarios, all PASS lines
-labeled `claim=pikes_only` software-headless 320x240. Evidence:
-[`docs/evidence.md` D210](docs/evidence.md), contracts §111, decisions D210.
-No claim of differential Hyprland parity, stock Omarchy certification, physical
-GPU/DRM/seat/login, or browser/portal/service compatibility.
+**32 PASS / 12 SKIP / 6 BLOCKED / 0 FAIL** across 50 scenarios, all PASS lines
+labeled `claim=pikes_only` software-headless 320x240. Default suite is
+**690 passed / 0 failed / 55 ignored**. D212 closes the reviewer P0/P1
+interaction items lock `solitaryBlockedBy` reporting, tiled/floating pointer
+click/hover focus (`follow_mouse=1`), stock key repeat 40/250 and keymap-derived
+Num Lock default; the rest of the mandatory D211 programme remains open.
+Evidence: [`docs/evidence.md` D212](docs/evidence.md), contracts §112,
+decisions D212. No claim of differential Hyprland parity, stock Omarchy
+certification, physical GPU/DRM/seat/login, or browser/portal/service
+compatibility.
 
 ## D211 — exhaustive reviewer programme (mandatory; nothing here is optional)
 
@@ -72,22 +77,39 @@ better execution. Razor-thin is the implementation, not the experience.
   not manual-only Markdown.
 
 ### B. Fundamental interaction and compatibility defects (P0/P1)
-- [ ] **P0 lock reporting:** emit Hyprland-compatible `solitaryBlockedBy`
-  containing `LOCK` from authoritative lock state in monitors JSON (for the
-  pinned `omarchy-hyprland-session-locked` consumer), not only Pikes' private
-  `locked`/`lockPhase`. Test acquisition, active lock, lost locker, recovery,
-  unlock and stale adapter state.
-- [ ] **P0 tiled-window pointer focus:** clicking an ordinary tiled/floating
-  window must move WM focus (and hover focus per `input:follow_mouse=1`),
-  reusing the existing atomic focus transition rather than a second focus
-  mechanism inside pointer routing; preserve layer focus/restoration rules and
-  lock/capture invariants.
-- [ ] **P0 key repeat:** implement stock `input:repeat_rate=40` and
-  `input:repeat_delay=250` semantics; distinguish application key repeat from
-  repeating compositor shortcuts (no duplicate events); preserve modifier and
-  keymap-epoch correctness.
-- [ ] **P1 Num Lock default** enabled (`input:numlock_by_default=true`) and
-  correct initial modifier state.
+- [x] **P0 lock reporting (D212; I01/I05).** `pikes-compat-hypr` `monitors_json`
+  emits `solitaryBlockedBy:["LOCK"]` for any non-unlocked authoritative lock
+  phase (engaging/locked/lost) and `[]` unlocked, alongside additive private
+  `locked`/`lockPhase`, from a fresh live authority snapshot per request (no
+  stale cache). Real unmodified pinned
+  `omarchy-hyprland-session-locked` through the real private-path `hyprctl`
+  and adapter exits **1/0/1/0** across unlocked/active lock/unlock/lost-locker
+  (real `pikes lock-client` SIGKILL) and still exits 0 after worker SIGKILL in
+  phase `lost` (`working-day-court-1798614019`, contracts §112).
+- [x] **P0 tiled-window pointer focus (D212; I17).** Pointer button press on
+  an ordinary tiled/floating window and stock `input:follow_mouse=1` hover
+  into a different ordinary window move authoritative WM focus through the
+  one existing atomic `wm_handle_command(WmCommand::FocusWindow)` transition;
+  layer click-focus/restore, popup/grab, target-bound input, drag suppression,
+  lock refusal and worker-SIGKILL preservation hold, with real typed bytes
+  `abcdf` in `working-day-court` `pointer_focus` and layer court regression
+  proof. Non-stock `follow_mouse`/`mouse_refocus` values and mouse drag/border
+  interaction remain open under the next P1 item.
+- [x] **P0 key repeat (D212; I17).** Stock pinned `repeat_rate=40` and
+  `repeat_delay=250` now drive both `wl_keyboard.repeat_info(40,250)` and the
+  authority repeating-binding scheduler (`250 ms` delay, `25 ms` interval);
+  application repeat stays client-owned with one authority press/release for
+  unbound keys, repeating bindings are consumed without key leakage, and stop
+  on release/lock/unlock/generation. Focused fixture, real foot
+  (`first_repeat_ms=251`) and usability-court proofs.
+- [x] **P1 Num Lock default (D212; I17).** Locked Num Lock defaults on from the
+  installed keymap's own `Num_Lock`/`0xff7f` key `modifier_map` (standard
+  Mod2=16, 0 absent; no layout database) at startup, on accepted keymap syncs
+  and for new keyboards; explicit broker/input-source modifier updates still
+  own the full state and toggle off/on; `modifiers_active` excludes locked
+  state. Real foot keypad proves exact digit/navigation/re-enable bytes with
+  no broker event for the stock default. No `input:numlock_by_default` closed
+  `getoption` added because no pinned script queries it.
 - [ ] **P1 mouse dragging and border interaction:** Super+drag move/resize
   (`window.drag`, `window.resize {mouse=true}`), `drag_center_window`,
   `drag_threshold`, `resize_on_border`, `extend_border_grab_area`,
@@ -140,7 +162,8 @@ better execution. Razor-thin is the implementation, not the experience.
 - [ ] **P1 stock dispatch closures:** `hl.dsp.window.bring_to_top`,
   `alter_zorder` as key binding, mouse resize, `toggle_split` semantics,
   multi-screen focus/move (`focus`/`window.move`), zoom keys or explicit
-  bounded refusal, input `follow_mouse`/`mouse_refocus`,
+  bounded refusal, non-stock input `follow_mouse`/`mouse_refocus` values
+  (D212 implements the stock `follow_mouse=1` click/hover focus),
   `binds:scroll_event_delay`, `workspace_center_on`, `drag_center_window`,
   `client_requested_fs_uses_layout_handler`, `hide_special_on_workspace_change`,
   `layout:single_window_aspect_ratio`, `dwindle:smart_resizing`/`special_scale_factor`/
@@ -711,16 +734,17 @@ authority `WmCommand` reducer and stay inside budgets.
   paired runs on an authorized combined image, whole compositor group
   PSS/RSS/USS incl adapter/worker/supervisor, shell/services separately; no
   equivalence between renderer-kill and physical GPU reset.
-- [ ] **Budget hygiene:** D210 measured authority 47,405/47,600,
-  session/mod.rs raw 6,906/6,920, core/wm.rs 3,012, adapter Rust
-  10,837/11,050, Lua shim 1,896/1,935 lines in the single shim, renderer
+- [ ] **Budget hygiene:** D212 measured authority 47,504/47,600,
+  session/mod.rs raw 6,908/6,920, core/wm.rs 3,012, adapter Rust
+  10,842/11,050, Lua shim 1,896/1,935 lines in the single shim, renderer
   2,032/2,075, nested 1,268/1,300, client presentation 3,166/3,300,
-  deployment 64,708/66,000; authority unstripped 37,712,144/38,100,000 B,
-  stripped 4,437,640/4,470,000 B; deployment stripped 6,157,504/6,210,000 B;
+  deployment 64,812/66,000; authority unstripped 37,709,400/38,100,000 B,
+  stripped 4,445,328/4,470,000 B; deployment stripped 6,165,480/6,210,000 B;
   Lua adapter unstripped 5,946,664/6,080,000 B, stripped 1,071,128/
-  1,100,000 B; Hyprland adapter unstripped 2,626,104/2,650,000 B and
-  stripped 648,736/660,000 B; deps 64/70/125; ready RSS 5,012/6,144 KiB
-  (budget), baseline 5,020/6,144 KiB (footprint). D210 deliberate measured
+  1,100,000 B; Hyprland adapter unstripped 2,627,184/2,650,000 B and
+  stripped 649,024/660,000 B; deps 64/70/125; ready RSS 5,100/6,144 KiB
+  (budget), baseline 5,132/6,144 KiB (footprint). D212 made no ceiling
+  revision. D210 deliberate measured
   ceiling revisions (~2% headroom) for the private bounded eval socket/invoke
   and runtime workspace-mode production paths: adapter Rust 10,400 → 11,050,
   Lua shim 1,835 → 1,935, deployment SLOC 64,700 → 66,000, Lua adapter
@@ -754,6 +778,24 @@ authority `WmCommand` reducer and stay inside budgets.
   `claim=differential_reference` lines, and a 30-second demo after
   representative workflows pass. Current D192 artifact runs at least twice
   deterministically in the bounded lab and records peak memory/oom_kill.
+
+## Verification snapshot (D212, bounded lab)
+
+- `doctor-1798612860` PASS: `memory.max=17179869184`, swap 0, oom_kill=0,
+  2 CPUs, 256 PIDs.
+- D212 stock interaction defaults: `working-day-court-1798613780` /
+  `-1798614019` PASS **32/12/6/0 across 50** (`lock_reporting` real pinned
+  script exits `1/0/1/0` and lost-locker/worker-recovery exit 0;
+  `pointer_focus` real typed `abcdf`; `numeric_keypad default_numlock=on`
+  exact digits/navigation/re-enable bytes); `usability-court-1798613767` PASS
+  (`key_repeat` first repeat 251 ms, 6 repeated bytes, stop on release);
+  `layer-court-1798613812` 2/0; `lock-court-1798613815` 4/0;
+  `lua-adapter-court-1798613819` 6/0; `omarchy-court-1798613839` 9/0;
+  `test-1798614358` **690/0/55** (peak 436,998,144 B, 55 s);
+  `fmt-fix-1798614155`/`fmt-1798614159`/`clippy-1798614164` PASS;
+  `budget-1798613928` PASS (peak 1,319,206,912 B, 62 s, no ceiling revision)
+  and `footprint-1798614016` `budget_verdict=yes` (peak 89,055,232 B); all
+  oom_kill=0, deps 64/70/125, `prod_diagnose_bytes=1815`, `field_count=76`.
 
 ## Verification snapshot (D210, bounded lab)
 

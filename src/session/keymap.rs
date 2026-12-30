@@ -69,6 +69,9 @@ pub(super) struct ModifierMap {
     pub control: u32,
     pub alt: u32,
     pub super_mask: u32,
+    /// Raw XKB real-modifier mask mapped to the key declaring `Num_Lock`
+    /// (standard Mod2 = 16; 0 when the keymap declares no NumLock key).
+    pub num_lock: u32,
 }
 
 impl Default for ModifierMap {
@@ -78,6 +81,7 @@ impl Default for ModifierMap {
             control: 4,
             alt: 8,
             super_mask: 64,
+            num_lock: 0,
         }
     }
 }
@@ -85,14 +89,31 @@ impl Default for ModifierMap {
 impl ModifierMap {
     /// Derive role masks from the installed keymap's `modifier_map` declarations.
     /// XKB real modifier bit positions are fixed by the protocol (Shift=0,
-    /// Control=2, Mod1=3, Mod4=6); absent declarations yield no mask.
+    /// Control=2, Mod1=3, Mod4=6); absent declarations yield no mask. The
+    /// NumLock mask comes from the installed keymap's own Num_Lock key mapping
+    /// (never a hardcoded layout database).
     fn from_keymap(text: &str) -> Option<Self> {
         let mut found = [false; 4];
+        let mut num_lock_key: Option<&str> = None;
+        let mut scan = text;
+        while let Some(at) = scan.find("key <") {
+            scan = &scan[at + 5..];
+            let Some(end) = scan.find('>') else { break };
+            let name = &scan[..end];
+            let body = scan[end + 1..].split(';').next().unwrap_or("");
+            let lower = body.to_ascii_lowercase();
+            if body.contains("Num_Lock") || lower.contains("0xff7f") {
+                num_lock_key = Some(name);
+                break;
+            }
+            scan = &scan[end + 1..];
+        }
+        let mut num_lock = 0u32;
         let mut rest = text;
         while let Some(at) = rest.find("modifier_map") {
             rest = &rest[at + "modifier_map".len()..];
-            let name = rest
-                .trim_start()
+            let trimmed = rest.trim_start();
+            let name = trimmed
                 .split(|ch: char| ch.is_whitespace() || ch == '{')
                 .next()
                 .unwrap_or("");
@@ -103,12 +124,35 @@ impl ModifierMap {
                 "Mod4" => found[3] = true,
                 _ => {}
             }
+            if num_lock == 0 {
+                if let Some(key) = num_lock_key {
+                    let body = trimmed
+                        .split_once('{')
+                        .and_then(|(_, b)| b.split_once('}'))
+                        .map(|(b, _)| b)
+                        .unwrap_or("");
+                    if body.contains(&format!("<{key}>")) {
+                        num_lock = match name {
+                            "Shift" => 1,
+                            "Lock" => 2,
+                            "Control" => 4,
+                            "Mod1" => 8,
+                            "Mod2" => 16,
+                            "Mod3" => 32,
+                            "Mod4" => 64,
+                            "Mod5" => 128,
+                            _ => 0,
+                        };
+                    }
+                }
+            }
         }
         found.iter().any(|seen| *seen).then(|| Self {
             shift: if found[0] { 1 } else { 0 },
             control: if found[1] { 4 } else { 0 },
             alt: if found[2] { 8 } else { 0 },
             super_mask: if found[3] { 64 } else { 0 },
+            num_lock,
         })
     }
 
@@ -286,6 +330,14 @@ impl KeymapState {
             .map(|descriptor| descriptor.modifiers)
             .unwrap_or_default()
             .canonical(raw)
+    }
+
+    /// Raw modifier mask mapped to the active keymap's `Num_Lock` key (0 when
+    /// absent); lazily installs the compact default keymap.
+    pub(super) fn num_lock_mask(&mut self) -> u32 {
+        self.descriptor()
+            .map(|descriptor| descriptor.modifiers.num_lock)
+            .unwrap_or(0)
     }
 
     /// Discard an incomplete staged transfer (if any) while retaining the
@@ -614,11 +666,10 @@ mod tests {
             control: 4,
             alt: 8,
             super_mask: 64,
+            num_lock: 16,
         };
-        assert_eq!(
-            ModifierMap::from_keymap(DEFAULT_KEYMAP_TEXT),
-            Some(expected)
-        );
+        let default_map = ModifierMap::from_keymap(DEFAULT_KEYMAP_TEXT).expect("default map");
+        assert_eq!(default_map, expected);
         assert_eq!(expected.canonical(1 | 4 | 8 | 64 | 2 | 128), 1 | 4 | 8 | 64);
         assert_eq!(expected.canonical(64), 64);
         assert_eq!(
@@ -627,6 +678,7 @@ mod tests {
                 control: 4,
                 alt: 8,
                 super_mask: 0,
+                num_lock: 0,
             }
             .canonical(64),
             0
@@ -635,6 +687,7 @@ mod tests {
             let text = compiled_layout(layout);
             let map = ModifierMap::from_keymap(&text).expect("modifier_map declarations");
             assert_eq!(map, expected, "layout {layout} modifier masks");
+            assert_eq!(map.num_lock, 16, "layout {layout} NumLock real modifier");
             let descriptor = KeymapDescriptor::new(text.as_bytes()).expect("descriptor");
             assert_eq!(
                 descriptor.modifiers.canonical(64),
@@ -661,6 +714,26 @@ mod tests {
             Some(("de".to_string(), "nodeadkeys".to_string()))
         );
         assert_eq!(infer_keymap_layout("xkb_symbols \"custom\" {"), None);
+        // Derive the NumLock mask from the keymap's own mapping (here Mod3),
+        // and report 0 when the keymap declares no Num_Lock key.
+        let mod3 = "xkb_keymap { xkb_symbols \"x\" { key <NMLK> { [ Num_Lock ] }; \
+                    modifier_map Shift { <LFSH> }; modifier_map Mod3 { <NMLK> }; }; };";
+        assert_eq!(ModifierMap::from_keymap(mod3).expect("mod3").num_lock, 32);
+        let text_map = KeymapDescriptor::new(
+            b"xkb_keymap { xkb_symbols \"x\" { key <M> { [ Num_Lock ] }; \
+             modifier_map Shift { <M> }; }; };",
+        )
+        .expect("map")
+        .modifiers;
+        assert_eq!(text_map.num_lock, 1, "Num_Lock mapped through Shift");
+        let no_numlock = "xkb_keymap { xkb_symbols \"x\" { key <LFSH> { [ Shift_L ] }; \
+                          modifier_map Shift { <LFSH> }; }; };";
+        assert_eq!(
+            ModifierMap::from_keymap(no_numlock)
+                .expect("no numlock")
+                .num_lock,
+            0
+        );
     }
 
     #[test]

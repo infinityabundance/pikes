@@ -815,7 +815,7 @@ fn popup_grab_captures_input_and_dismisses_on_outside_click_escape_and_parent_un
         )
         .expect("popup keyboard focus");
     assert!(client.keyboard_leaves().contains(&toplevel_id));
-    assert_eq!(client.keyboard_repeat(), Some((25, 600)));
+    assert_eq!(client.keyboard_repeat(), Some((40, 250)));
     ctl_ok(&sess, "synthetic-modifiers 1 0 0 0");
     client
         .wait_until(
