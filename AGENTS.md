@@ -2,6 +2,18 @@
 
 Pikes is an independent Rust display system being developed for Omarchy Quattro. Existing applications connect over Wayland. The engineering goal is to let a presentation worker fail while the session authority keeps clients connected and able to display their next frame. An optional local diagnostic model can propose repairs. Rendering and recovery must work with the model offline.
 
+## Permanent engineering directive
+
+Pikes shall provide complete, behaviourally and visually equivalent replacement of Hyprland's role within the pinned Omarchy ecosystem, including all stock-selectable appearance modes, visual effects, animations, window-management operations, protocols, configuration semantics and external integration contracts.
+
+No required functionality may be omitted in the name of minimalism. Minimalism shall be achieved through architectural decomposition, elimination of duplication, composable primitives, bounded state, efficient execution and reuse of existing ecosystem services.
+
+Every feature must be traced to its real consumer, implemented at the correct architectural boundary, and verified against the pinned reference implementation. The Compatibility Atlas (and the corrected parity register) shall serve as the exhaustive source of truth and executable release contract. Every semantic operation has one implementation; multiple interfaces expose it without reimplementing it.
+
+Pikes must never obtain a performance advantage by silently reducing visual quality, disabling functionality or weakening correctness. Razor-thin describes the implementation, never the experience: zero experiential regression is a release requirement. Performance may be compared only at equivalent visual and functional quality, with full-effects and reduced-effects profiles both tested, and with the complete deployment resource cost measured.
+
+All development verification shall remain exclusively within the authorised bounded Docker VM laboratory. When the layered memory guard refuses heavy work, do not bypass or raise the guard, do not terminate unrelated host processes, and do not move verification outside the Docker laboratory; continue source research, Atlas reconciliation and planning until the lab is usable again.
+
 ## Start here
 
 All work and testing must be done inside a docker minimal omarchy vm. do not run or test anything on the local host, ever.

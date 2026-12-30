@@ -16522,3 +16522,35 @@ integration or model is implemented.
   checks or bypasses clamping; pinned floating/window.open/dwindle/lock/
   worker-recovery/current/default proof regresses; or budgets are gamed by
   moving/excluding code or splitting the Lua shim.
+
+## D211 — exhaustive reviewer programme adopted as mandatory TODO and AGENTS directive
+
+- **Change.** Added the permanent engineering directive to `AGENTS.md`
+  (complete behavioural and visual equivalence of Hyprland's role in pinned
+  Omarchy, all stock-selectable appearance/effects/animations, no required
+  functionality omitted for minimalism, one implementation per semantic
+  operation, no performance advantage through reduced visual/functional
+  quality, full/reduced-effects profiles, exclusive bounded-lab verification,
+  never bypass the memory guard). Added the exhaustive reviewer programme to
+  `TODO.md` covering: trustworthy Atlas/parity-register integration and all six
+  generator flaws (stale-evidence checker, type-incorrect Lua config defaults,
+  non-exhaustive states/callbacks, missing categories, presence-vs-
+  interoperability, disabled-vs-unnecessary classification); P0/P1 interaction
+  defects (lock `solitaryBlockedBy`, pointer click/hover focus, key repeat
+  40/250, Num Lock, mouse drag/border, cursor policy, keymap metadata, startup
+  hooks/events, `hl.env` application, Lua action acknowledgement and eval-socket
+  receive deadline, zero-window-size rule evaluation, runtime named rules,
+  scrolling layout, phrase-parser retirement, remaining dispatchers/options);
+  the differential visual court, shared rendering vocabulary, every pinned
+  animation leaf/curve, all decoration/effect/theme requirements, visual
+  protocols and three desktop stills; the complete external ecosystem
+  (protocols, capture/portal/recording, IME, Xwayland, DnD, multi-output,
+  services, Quickshell, session lifecycle); and the certification gate,
+  minimalism measurements, responsibility division, performance methodology,
+  upstream-test policy, physical-hardware non-claims, documentation and
+  host-memory policy.
+- **Scope.** Documentation only; no source/behaviour change; tests unchanged
+  (D210 evidence remains current: 690 pass / 0 fail / 55 ignored, working-day
+  30/12/6/0 across 48).
+- **Reverse if:** any programme item is silently dropped, marked complete
+  without fresh lab evidence, or the permanent directive is weakened.

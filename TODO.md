@@ -18,6 +18,293 @@ labeled `claim=pikes_only` software-headless 320x240. Evidence:
 No claim of differential Hyprland parity, stock Omarchy certification, physical
 GPU/DRM/seat/login, or browser/portal/service compatibility.
 
+## D211 — exhaustive reviewer programme (mandatory; nothing here is optional)
+
+This section records every requirement from the exhaustive reviewer assessment,
+parity-register review, replacement contract and visual-compatibility programme.
+Each item is mandatory; none may be silently dropped or classified complete
+without fresh lab evidence. The governing contract is: **100% of required
+observable Omarchy behaviour and visual quality, implemented once through the
+smallest set of native primitives** — zero experiential regression, measurably
+better execution. Razor-thin is the implementation, not the experience.
+
+### A. Trustworthy Atlas and parity register (P0)
+- [ ] Integrate the supplied Hyprland parity register (924 entries) into the repo
+  as the executable source-derived register; reconcile it with the consumer
+  Atlas, contracts and profiles. Correct its completeness claims; unknown never
+  passes.
+- [ ] Fix the `--check` release gate: compare pinned source identities, effective
+  values and defaults, every current contract, removed/changed/new contracts,
+  fresh behavioural evidence, implementation/evidence provenance. Never pass on
+  stale TSV verdicts; manually edited `Works` must never be sufficient.
+- [ ] Fix recorder configuration types: `hl.get_config`/`OPTS` must return real
+  Lua booleans/numbers/nil (never strings like `"false"`/`"0"`, which are truthy
+  and alter branches such as `decoration.shadow.enabled`, floating workspaces,
+  themes and software-rendering settings).
+- [ ] Expand the state matrix beyond stock + individual toggles + themes + two
+  layout modes: combinations (glassy windows with floating workspaces, rounded
+  corners with theme gradients, glassy dock with animation overrides, keyboard
+  layouts/regions, multi-output/fractional scale, settings changed after windows
+  open, reload while callbacks active) and execute event callbacks rather than
+  only recording registrations. Config execution against a shim is discovery,
+  not behavioural parity.
+- [ ] Enumerate every missing category as individual register rows: runtime API
+  calls, plugins, titlebar buttons, timers, device configuration, unbind
+  operations (and reconcile all with the Atlas).
+- [ ] Replace presence-based verdicts with interoperability evidence: advertised
+  protocol version, bind/object creation, supported requests/events, resource
+  lifecycle, error semantics, actual consumer behaviour, recovery/security
+  invariants. An installed binding is not a functioning binding (e.g. zoom
+  shortcuts).
+- [ ] Replace the broad `Not needed` heuristic with classifications: Required
+  default, Required selectable, Required conditional, Implicit behaviour,
+  Verified exclusion, Unknown. Unknown must fail the completeness gate.
+- [ ] Complete source + installed-package consumer inventory closure (all 181
+  stock packages, transitive deps, executables, D-Bus units, hooks, migrations,
+  theme variants, runtime markers, package ABI constraints like titlebars).
+- [ ] Build the exhaustive Atlas domains: configuration, window management,
+  rendering, input, Quickshell, IPC, Wayland, external packages, session
+  lifecycle, outputs, capture, security, application compatibility, packaging,
+  operations; every contract records ID, pinned source/version, consumer and
+  location, interface, required behaviour, activation, reference behaviour,
+  implementation, visual/behavioural oracle, fault/recovery invariants, cost,
+  status and reproducible evidence. Generate/check it against pinned sources,
+  not manual-only Markdown.
+
+### B. Fundamental interaction and compatibility defects (P0/P1)
+- [ ] **P0 lock reporting:** emit Hyprland-compatible `solitaryBlockedBy`
+  containing `LOCK` from authoritative lock state in monitors JSON (for the
+  pinned `omarchy-hyprland-session-locked` consumer), not only Pikes' private
+  `locked`/`lockPhase`. Test acquisition, active lock, lost locker, recovery,
+  unlock and stale adapter state.
+- [ ] **P0 tiled-window pointer focus:** clicking an ordinary tiled/floating
+  window must move WM focus (and hover focus per `input:follow_mouse=1`),
+  reusing the existing atomic focus transition rather than a second focus
+  mechanism inside pointer routing; preserve layer focus/restoration rules and
+  lock/capture invariants.
+- [ ] **P0 key repeat:** implement stock `input:repeat_rate=40` and
+  `input:repeat_delay=250` semantics; distinguish application key repeat from
+  repeating compositor shortcuts (no duplicate events); preserve modifier and
+  keymap-epoch correctness.
+- [ ] **P1 Num Lock default** enabled (`input:numlock_by_default=true`) and
+  correct initial modifier state.
+- [ ] **P1 mouse dragging and border interaction:** Super+drag move/resize
+  (`window.drag`, `window.resize {mouse=true}`), `drag_center_window`,
+  `drag_threshold`, `resize_on_border`, `extend_border_grab_area`,
+  `hover_icon_on_border`, `click_focus`; pointer hit-testing during animated
+  geometry.
+- [ ] **P1 cursor behaviour:** cursor theme/shape/size (hyprcursor/cursor-shape,
+  `hide_on_key_press`, `warp_on_change_workspace`, `enable_hyprcursor`,
+  `sync_gsettings_theme`, `no_hardware_cursors`/`use_cpu_buffer`, startup hiding,
+  keyboard hiding, zoom keys or explicit refusal).
+- [ ] **P1 keyboard layout metadata:** track layout identifier, variant,
+  human-readable layout name, available layout groups and active group from the
+  external keymap provider/resolver; keep authority free of a keyboard-layout
+  database; correct `devices` metadata extraction (German/US reporting); real
+  layout switching/`switchxkblayout`.
+- [ ] **P1 startup hooks and events:** `hyprland.start` once, autostart/session-start
+  hooks, `layer.opened`/`layer.closed`, `monitor.added`/`monitor.removed`,
+  `monitor.layout_changed`, `monitor.focused`, `workspace.move_to_monitor`, and
+  plugin/titlebar/timer/device-config/unbind runtime API support.
+- [ ] **P1 `hl.env` applied:** apply all stock environment settings (GDK_SCALE,
+  XCURSOR_SIZE, HYPRCURSOR_SIZE, GDK_BACKEND, QT_QPA_PLATFORM,
+  QT_QPA_PLATFORMTHEME, MOZ_ENABLE_WAYLAND, ELECTRON_OZONE_PLATFORM_HINT,
+  OZONE_PLATFORM, XDG_SESSION_TYPE, XDG_CURRENT_DESKTOP, XDG_SESSION_DESKTOP,
+  XCOMPOSEFILE, OMARCHY_PATH, PATH) rather than only recording them.
+- [ ] **P1 Lua action acknowledgement and bounded execution:** invocation results
+  must distinguish successful completion, rejection, partial application,
+  cancellation and timeout-uncertain completion; rejected authority operations
+  must not be reported as success; never claim atomic rollback of external Lua
+  filesystem operations.
+- [ ] **P1 eval socket lifecycle:** bounded request-receive deadline for idle/
+  partial clients; test stalled client, partial request, disconnect and a
+  subsequent legitimate request.
+- [ ] **P1 window-rule evaluation correctness:** never substitute zero for
+  unknown `window_w`/`window_h`; use actual dimensions when available, defer
+  evaluation when unknown, explicitly report unsupported results (never wrong
+  positions); differential rounding/geometry tests against pinned Hyprland.
+- [ ] **P1 named/runtime window rules:** creation, replacement and removal at
+  runtime (`name`, `enabled`), `workspace` range and `modal` match keys, `workspace`
+  move property, `keep_aspect_ratio`, `no_dim`, `no_follow_mouse`,
+  `stay_focused`, `suppress_event`, `no_screen_share`, `idle_inhibit`,
+  `decorate`, `no_blur`/`no_shadow`/`no_anim`, `rounding`, `scroll_touchpad`,
+  `focus_on_activate`, `content`/xwayland/float/fullscreen/pin match keys,
+  `workspace=special silent`; first-frame open rules and cascade fidelity.
+- [ ] **P1 scrolling layout:** implement the stock scrolling layout
+  (columns, focus/follow, wrap, column width, gestures/options, accurate
+  `tiledLayout`, toggle/current/default/rule flow) rather than refusing it.
+- [ ] **P1 pause/retire phrase-matched Lua:** route supported Lua operations
+  through the existing interpreter with truthful completion, authentication and
+  bounded execution; retire exact phrase parsers where a general bounded
+  mechanism is required, without evaluating arbitrary Lua in the authority.
+- [ ] **P1 stock dispatch closures:** `hl.dsp.window.bring_to_top`,
+  `alter_zorder` as key binding, mouse resize, `toggle_split` semantics,
+  multi-screen focus/move (`focus`/`window.move`), zoom keys or explicit
+  bounded refusal, input `follow_mouse`/`mouse_refocus`,
+  `binds:scroll_event_delay`, `workspace_center_on`, `drag_center_window`,
+  `client_requested_fs_uses_layout_handler`, `hide_special_on_workspace_change`,
+  `layout:single_window_aspect_ratio`, `dwindle:smart_resizing`/`special_scale_factor`/
+  `split_width_multiplier`/`use_active_for_splits`, `dwindle:default_split_ratio`,
+  `misc:initial_workspace_tracking`, `misc:on_focus_under_fullscreen`,
+  `group:*` options, `workspace_rule` per-edge gaps/no_border,
+  `device` configuration, `permission` handling.
+- [ ] **P1 `no_warps`/pointer state:** implement or bound pointer warp policy
+  without violating the deliberate no-pointer-warp safety contract; test.
+- [ ] **P1 keymap/modifier completeness:** modifier state across focus, lock,
+  shortcuts and repeat; xkb layouts/options; JIS/IME interactions.
+
+### C. Visual compatibility vocabulary and differential visual court (P1)
+- [ ] Build the differential rendering laboratory **before** adding effects:
+  pinned Hyprland reference vs Pikes candidate, identical stock Omarchy,
+  Quickshell, theme, apps, workload, virtual hardware; full-effects and
+  reduced-effects profiles (the VM no-animations script must not hide visual
+  gaps); frame-by-frame pixel comparison, animation trajectory/timing, steady
+  pixel/geometry, identical input/gesture replay, real app output, reload/theme
+  switching, renderer failure injection, full process-tree CPU/memory, frame
+  times and input latency, long scripted working days.
+- [ ] Establish predefined numerical/perceptual tolerances; exact pixels where
+  deterministic; record performance only at equal visual/functional quality.
+- [ ] One shared rendering vocabulary/scene model: transforms, opacity,
+  clip/mask, border/gradient, shadow, backdrop blur, colour transform,
+  transitions; one animation evaluator for windows/layers/workspaces; damage-
+  aware execution, reusable effect resources/bounded caches, event-driven frame
+  scheduling (stop when idle), no steady-state hot-path allocations, no hidden
+  polling, identical semantics software/accelerated workers, input hit-testing
+  during animated geometry, lock transitions override decorative animation,
+  deterministic recovery/interrupted transitions.
+- [ ] Animation compatibility for every pinned leaf and curve: `border` 431ms
+  easeOutQuint, `windows` 303ms easeOutQuint, `windowsIn` 328ms pop-in 87%,
+  `windowsOut` 119ms pop-out 87%, `fadeIn` 138ms almostLinear, `fadeOut` 117ms
+  almostLinear, `fade` 242ms quick, `fadeSwitch` disabled, `layers` 305ms
+  easeOutQuint, `layersIn` 320ms fade, `layersOut` 120ms fade, `fadeLayersIn`
+  143ms almostLinear, `fadeLayersOut` 111ms almostLinear, `workspaces` disabled,
+  `monitorAdded` disabled, `specialWorkspaceIn` 300ms slide top,
+  `specialWorkspaceOut` 200ms slide bottom; curves easeOutQuint,
+  easeInOutCubic, linear, almostLinear, quick, inherited default; inheritance,
+  interruption, reversal, reload, disabled-animation behaviour; do not shorten
+  animations to gain performance.
+- [ ] Decorations/effects: borders (active/inactive RGBA/angle gradients),
+  rounding and rounding_power, gaps (in/out/per-edge/zero), opacity precedence
+  and overrides, shadows (colours/range/render_power/scale/offset/suppression,
+  Lumon coloured shadows), backdrop blur (size, passes, contrast, brightness,
+  noise, vibrancy/darkness, popups, ignore_opacity/ignorealpha, xray,
+  new_optimizations), glassy bar/dock/windows (glass.lua parameters), popup
+  blur/stacking/clipping/animation, group bars (fonts/weight/colours/gradients/
+  indicators/spacing), floating titlebars (theme colours/icons/controls/geometry/
+  interaction/CSD exemptions), scratchpad dim+panel+slide, cursor rendering,
+  startup splash/cover handoff, colour management (nightlight/CTM/output
+  transforms/wide-gamut/SDR-HDR), Solitude rounded+gradient theme, Lumon
+  shadows, every stock appearance setting selectable.
+- [ ] Visual/UI protocols: ext_background_effect_manager_v1,
+  hyprland_surface_manager_v1, hyprland_toplevel_export_manager_v1,
+  hyprland_ctm_control_manager_v1, wp_color_manager_v1,
+  wp_color_representation_manager_v1, wp_content_type_manager_v1,
+  wp_presentation, wp_fifo_manager_v1, wp_commit_timing_manager_v1,
+  wp_tearing_control_manager_v1, wp_alpha_modifier_v1,
+  wp_single_pixel_buffer_manager_v1, wp_viewporter,
+  wp_fractional_scale_manager_v1, wp_cursor_shape_manager_v1,
+  zwp_linux_dmabuf_v1, wp_linux_drm_syncobj_manager_v1,
+  zwlr_screencopy_manager_v1, ext_image_copy_capture_manager_v1;
+  each with version/requests/events/lifecycle/error/recovery tests.
+- [ ] Three genuine desktop stills for visual comparison before committing to a
+  recording style (everyday desktop, developer experience, agent experience,
+  window manager), with real apps/themes/wallpaper and honest labels.
+- [ ] CLI/product quality: compact status, aligned tables, semantic colour,
+  real progress, actionable errors, target/generation identity, recovery
+  timelines, readable event stream; all presentation outside the authority;
+  animations stop idle; non-interactive output deterministic, canonical JSON,
+  redirect/narrow/no-colour/interrupted handling; no permanent dashboard daemon.
+- [ ] Demonstration programme: 30-45s flagship renderer-recovery demo ("The
+  renderer died. Your work didn't."), agent-desktop demo (real local app in
+  Chromium, Unicode text, dropdown/menu, stale target recovery, renderer crash),
+  everyday desktop demo, scratchpad/CLI loops, README posters, reproducible
+  guide, visual style guide, defect report; reproducible commands, functional
+  verification, three executions, raw recordings/telemetry preserved; separate
+  styled demos from comparative performance evidence.
+
+### D. External ecosystem, protocols and interoperability (P1/P2)
+- [ ] Complete required Wayland protocol set with real semantics (not mere
+  globals): xdg_activation, xdg_wm_dialog, zxdg_exporter/importer,
+  zwp_idle_inhibit_manager_v1, zwp_keyboard_shortcuts_inhibit_manager_v1,
+  zwp_text_input_manager_v1/v3, zwp_input_method_manager_v2,
+  zwp_virtual_keyboard_manager_v1, zwp_pointer_constraints_v1,
+  zwp_relative_pointer_manager_v1, wp_pointer_warp_v1,
+  zwp_pointer_gestures_v1, zwp_tablet_manager_v2,
+  zwlr_virtual_pointer_manager_v1, ext_foreign_toplevel_list_v1,
+  xdg_toplevel_tag_manager_v1, wp_security_context_manager_v1,
+  xwayland_shell_v1; plus already-present protocols at full consumer depth;
+  actual advertised version must match implemented requests/events.
+- [ ] Capture/portal/recording: wlr screencopy, ext image-copy capture,
+  hyprland toplevel export (preview share picker), hyprland-preview-share-picker,
+  portal backend negotiation/consent/stream lifecycle, Omasnap scrolling
+  (virtual-pointer v2), omasnap screenshots/annotation, hyprpicker, grim/slurp,
+  gpu-screen-recorder/wf-recorder fallback, omarchy-capture scripts; no
+  authority image engines, existing external services retained.
+- [ ] IME: fcitx5/text-input v1/v3/input-method v2 negotiation, preedit/commit,
+  candidate geometry, focus/lock; no IME engine in authority; wtype/virtual
+  keyboard interop.
+- [ ] Xwayland: real Xwayland lifecycle/XWM/X11 clipboard/input/window state/
+  scaling/environment; never reimplement X11 protocol.
+- [ ] DnD offers/actions/drag serial ownership/cancel/lock; clipboard image,
+  sweep/persist, watcher restart, permission/lock, differential gate.
+- [ ] Multi-output: virtual multi-output geometry/scale/transform/mirror/hotplug,
+  per-output workspaces, monitor settings, clamshell, sleep/lock, DPMS,
+  resolution-aware memory and transactional resize; output/color protocols.
+- [ ] External services: notifications/actionable notifications, polkit agent,
+  fingerprint, idle/screensaver/inhibitors/logind sleep, nightlight hyprsunset
+  CTM/colour oracle, audio/volume/brightness/network/UPower/tray/media panels
+  and existing Omarchy shell plugins; D-Bus/portal services retained externally.
+- [ ] Quickshell/shell complete: all stock plugins, theme apply/`applyTheme`,
+  startup/restart covers, wallpaper/OWE/Background, remote-session/Gliff,
+  notifications, clipboard history, panels, global shortcuts, lock/PAM,
+  reconnection/state reconciliation, monitor/workspace/toplevel JSON field
+  types and identities, urgent/moveworkspacev2/renameworkspace/monitoraddedv2/
+  monitorremoved events.
+- [ ] Stock session lifecycle: startup/autostart once, environment, session
+  discovery, UWSM/greetd, logout/shutdown, reload/theme switch, systemd units,
+  crash watch/journal, package hooks/update/restart/migrations/titlebar ABI
+  handling, truthful process/package metadata; never fake lifecycle.
+
+### E. Certification, minimalism and product delivery (P1/P2)
+- [ ] Drop-in compatibility certification gate: complete consumer inventory,
+  zero unclassified interactions, all required configuration semantics, all
+  stock themes/visual effects, all layouts/interactions, all required
+  Quickshell/external workflows, all mandatory differential courts, no required
+  unsupported/skipped/blocked contract, recovery/lock invariants preserved,
+  performance compared at equivalent visual/functional quality, budgets met;
+  physical hardware/scanout/input-to-photon recorded unverified, never counted.
+- [ ] Minimalism measurement/consolidation: track authority SLOC, deployment
+  SLOC, semantic primitives, duplicated implementations, dependencies,
+  whole-session PSS, idle wakeups/CPU, hot-path allocations, frame-time
+  distributions, recovery bounds; consolidate duplicated semantics before each
+  major compatibility family; never raise budgets as a substitute for design,
+  never minify/split/exclude to game counters, never omit clarity/safety.
+- [ ] Responsibility division enforced: authority state; core movement/resize/
+  focus; external rule matching/arithmetic; Lua interpretation/callbacks;
+  compatibility adapter translation; rendering worker effects; CLI presentation;
+  Omarchy packages UI; every semantic operation implemented once.
+- [ ] Performance claim methodology: complete deployment process group incl.
+  workers/adapters/supervisor, full session with identical Omarchy services,
+  idle CPU/wakeups, startup/launch latency, input/layout/config latency, frame
+  cost, capture latency, agent completion time/correctness, recovery time/
+  preserved connections; same apps/geometry/visual settings/services; paired
+  interleaved runs, baseline/backend/workload/profile/sample count/absolute
+  timings; full-effects and reduced-effects profiles; no Pikes-only gains from
+  missing functionality.
+- [ ] Upstream acceptance tests reuse/port drivers to Rust/POSIX sh where
+  applicable; Python/Node-policy branches explicitly BLOCKED, never rewritten
+  production consumers to green tests; 100+ seeded recoveries with FD/memory
+  trends for gated slices.
+- [ ] Physical GPU/DRM/KMS/seat/login/PAM/real session and real input/gesture/
+  audio/network effects: separate authorised guest evidence only; otherwise
+  recorded unverified/SKIP/BLOCKED, never claimed.
+- [ ] Continuous documentation: TODO, README, contracts, decisions, evidence,
+  budgets, Atlas/register updated with each increment; evidence provenance
+  (artifact IDs, commands, results, non-claims); push ultra often.
+- [ ] Host-memory policy: never bypass/increase the lab guard, never kill
+  unrelated host processes, never move verification outside Docker; while the
+  guard refuses, continue source research/Atlas reconciliation/planning.
+
 ## P0 — required before any drop-in claim (Phase 1 / C0)
 
 - [ ] **Live pinned differential reference (BLOCKED; no image build
