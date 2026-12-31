@@ -772,11 +772,11 @@ impl SessionState {
                 }
                 let output = self.wm_output_rect();
                 let area = self.usable_area_for(&self.layer_stack);
-                let Some(outer) = self.wm.floating_outer_rect_for(key, output, area) else {
+                let Some(content) = self.wm.rect_for(key, output, area) else {
                     return ControlDispatch::Reply("err unknown window\n".to_string());
                 };
-                let x = i64::from(outer.x) + i64::from(dx);
-                let y = i64::from(outer.y) + i64::from(dy);
+                let x = i64::from(content.x) + i64::from(dx);
+                let y = i64::from(content.y) + i64::from(dy);
                 if x.abs() > i64::from(MAX_FLOAT_COORD) || y.abs() > i64::from(MAX_FLOAT_COORD) {
                     return ControlDispatch::Reply("err invalid move position\n".to_string());
                 }

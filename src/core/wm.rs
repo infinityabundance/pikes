@@ -30,13 +30,15 @@
 //!   inactive). `WmConfig` defaults to zero gaps/border; the external Lua
 //!   adapter can atomically install the pinned Omarchy style (gaps 5/10,
 //!   border 2, active 33ccff, inactive 595959). Floating windows are excluded
-//!   from tiling; each uses a deterministic rect of `2/3` of the usable area
-//!   centered and offset by `16 px * floating_index` (clamped inside the
-//!   usable area), inset by `border_size`. A fullscreen window uses the full
-//!   output rect (ignoring exclusive zones, gaps and borders) and is excluded
-//!   from tiling. Stacking order within the regular layer is tiled (stable
-//!   order) < floating (stable order) < fullscreen (stable order);
-//!   layer-shell top/overlay surfaces still stack above regular windows.
+//!   from tiling; each uses a deterministic content rect of `2/3` of the usable
+//!   area centered and offset by `16 px * floating_index` (clamped inside the
+//!   usable area). Floating size and position are canonical content
+//!   coordinates; the border ring is drawn outside the content rect. A
+//!   fullscreen window uses the full output rect (ignoring exclusive zones,
+//!   gaps and borders) and is excluded from tiling. Stacking order within the
+//!   regular layer is tiled (stable order) < floating (stable order) <
+//!   fullscreen (stable order); layer-shell top/overlay surfaces still stack
+//!   above regular windows.
 //! - Focus fallback on removal is deterministic: the window now at
 //!   `min(old_index, new_len - 1)` becomes focused, else the workspace has no
 //!   focus.
@@ -241,25 +243,9 @@ pub fn fit_aspect_ratio(base: (u32, u32), desired: (u32, u32), max: (u32, u32)) 
     )
 }
 
-fn content_size_from_outer(outer: (u32, u32), border: u32) -> (u32, u32) {
-    let inset = border.saturating_mul(2);
-    (
-        outer.0.saturating_sub(inset).max(1),
-        outer.1.saturating_sub(inset).max(1),
-    )
-}
-
-fn outer_size_from_content(content: (u32, u32), border: u32) -> (u32, u32) {
-    let inset = border.saturating_mul(2);
-    (
-        content.0.saturating_add(inset).min(MAX_FLOAT_DIMENSION),
-        content.1.saturating_add(inset).min(MAX_FLOAT_DIMENSION),
-    )
-}
-
 /// The one canonical content-to-outer window-box conversion: expand a content
 /// rectangle by `border` on every edge (the same 2*border difference used by
-/// floating outer positions, pointer hit testing and border rendering).
+/// floating outer geometry, pointer hit testing and border rendering).
 fn outer_rect_from_content(inner: TileRect, border: u32) -> TileRect {
     if inner.is_empty() || border == 0 {
         return inner;
@@ -275,9 +261,8 @@ fn outer_rect_from_content(inner: TileRect, border: u32) -> TileRect {
     )
 }
 
-fn aspect_adjusted_outer_size(
+fn aspect_adjusted_content_size(
     meta: &WindowMeta,
-    border: u32,
     width: u32,
     height: u32,
     area: TileRect,
@@ -288,22 +273,17 @@ fn aspect_adjusted_outer_size(
     }
     let base = meta
         .aspect_base
-        .or_else(|| {
-            meta.float_size
-                .map(|size| content_size_from_outer(size, border))
-        })
+        .or(meta.float_size)
         .or_else(|| current_dims.map(|(w, h)| (w.max(1), h.max(1))));
     let Some(base) = base else {
         return (width, height, None);
     };
-    let desired = content_size_from_outer((width, height), border);
-    let max_outer = (
+    let max = (
         area.width.clamp(1, MAX_FLOAT_DIMENSION),
         area.height.clamp(1, MAX_FLOAT_DIMENSION),
     );
-    let fit = fit_aspect_ratio(base, desired, content_size_from_outer(max_outer, border));
-    let outer = outer_size_from_content(fit, border);
-    (outer.0, outer.1, Some(base))
+    let fit = fit_aspect_ratio(base, (width, height), max);
+    (fit.0, fit.1, Some(base))
 }
 
 /// Closed tag-name validation shared by authority acceptance and snapshots.
@@ -1914,22 +1894,20 @@ impl Wm {
         if tags.iter().any(|tag| !valid_window_tag(tag)) {
             return false;
         }
-        let workspace = meta.workspace;
-        let border = meta
-            .border_size
-            .unwrap_or_else(|| self.workspace_border_size(workspace));
         let (no_follow_mouse, no_dim, idle_inhibit, keep_aspect_ratio, no_screen_share, aspect) =
             if let Some(policy) = policy {
                 let aspect = if policy.keep_aspect_ratio {
-                    if let Some(size) = policy.size {
-                        Some(content_size_from_outer(size, border))
-                    } else if meta.keep_aspect_ratio && meta.aspect_base.is_some() {
+                    let existing = if meta.keep_aspect_ratio {
                         meta.aspect_base
-                    } else if let Some(size) = meta.float_size {
-                        Some(content_size_from_outer(size, border))
                     } else {
-                        current_dims.map(|(w, h)| (w.max(1), h.max(1)))
-                    }
+                        None
+                    };
+                    policy
+                        .size
+                        .map(|(w, h)| (w.max(1), h.max(1)))
+                        .or(existing)
+                        .or(meta.float_size.map(|(w, h)| (w.max(1), h.max(1))))
+                        .or(current_dims.map(|(w, h)| (w.max(1), h.max(1))))
                 } else {
                     None
                 };
@@ -2016,14 +1994,6 @@ impl Wm {
         surface: SurfaceKey,
         policy: &WindowPolicy,
     ) -> bool {
-        let border = self
-            .windows
-            .get(&surface)
-            .map(|meta| {
-                meta.border_size
-                    .unwrap_or_else(|| self.workspace_border_size(meta.workspace))
-            })
-            .unwrap_or(0);
         let Some(meta) = self.windows.get_mut(&surface) else {
             return false;
         };
@@ -2034,7 +2004,7 @@ impl Wm {
                 changed = true;
             }
             if policy.keep_aspect_ratio {
-                let aspect = Some(content_size_from_outer(size, border));
+                let aspect = Some((size.0.max(1), size.1.max(1)));
                 if meta.aspect_base != aspect {
                     meta.aspect_base = aspect;
                     changed = true;
@@ -2182,6 +2152,9 @@ impl Wm {
         out
     }
 
+    /// Canonical floating content rect: `float_size`/`float_move` are content
+    /// dimensions and coordinates; the border ring is expanded outside this
+    /// rect for rendering and hit testing.
     fn managed_floating_rect(meta: &WindowMeta, area: TileRect, index: usize) -> TileRect {
         if area.width == 0 || area.height == 0 {
             return TileRect::default();
@@ -2387,10 +2360,9 @@ impl Wm {
             } else if meta.fullscreen == FullscreenMode::Maximized {
                 work
             } else if meta.floating {
-                let outer = Self::managed_floating_rect(meta, area, floating_index);
-                let wb = self.window_border_size(*key);
+                let rect = Self::managed_floating_rect(meta, area, floating_index);
                 floating_index += 1;
-                inset_rect(outer, wb, wb, wb, wb)
+                rect
             } else {
                 tiled_rects.get(key).copied().unwrap_or_default()
             };
@@ -2803,10 +2775,10 @@ impl Wm {
         Some(outer_rect_from_content(inner, border))
     }
 
-    /// Outer rectangle of a tracked floating window (the effective layout
-    /// rect plus the per-window border on every edge). Floating positions are
-    /// stored and moved in outer coordinates while `rect_for` reports the inner
-    /// content rect; relative moves reconstruct the outer rect from the layout.
+    /// Outer rectangle of a tracked floating window (the effective content
+    /// rect plus the per-window border on every edge). Floating size and
+    /// position are stored in canonical content coordinates; this expands the
+    /// border outside for rendering and pointer hit/edge decisions.
     pub fn floating_outer_rect_for(
         &self,
         surface: SurfaceKey,
@@ -3267,13 +3239,8 @@ impl Wm {
         } else {
             self.active_group_for_map(workspace, previous_focus)
         };
-        let border_for_aspect = policy
-            .border_size
-            .unwrap_or_else(|| self.workspace_border_size(workspace));
         let aspect_base = if policy.keep_aspect_ratio {
-            policy
-                .size
-                .map(|size| content_size_from_outer(size, border_for_aspect))
+            policy.size.map(|(w, h)| (w.max(1), h.max(1)))
         } else {
             None
         };
@@ -4041,10 +4008,7 @@ impl Wm {
             let Some(meta) = self.windows.get(&surface) else {
                 return false;
             };
-            let border = meta
-                .border_size
-                .unwrap_or_else(|| self.workspace_border_size(meta.workspace));
-            aspect_adjusted_outer_size(meta, border, width, height, area, current_dims)
+            aspect_adjusted_content_size(meta, width, height, area, current_dims)
         };
         let Some(meta) = self.windows.get_mut(&surface) else {
             return false;
@@ -4107,10 +4071,7 @@ impl Wm {
             let Some(meta) = self.windows.get(&surface) else {
                 return false;
             };
-            let border = meta
-                .border_size
-                .unwrap_or_else(|| self.workspace_border_size(meta.workspace));
-            aspect_adjusted_outer_size(meta, border, width, height, area, current_dims)
+            aspect_adjusted_content_size(meta, width, height, area, current_dims)
         };
         let Some(meta) = self.windows.get_mut(&surface) else {
             return false;
@@ -6258,7 +6219,7 @@ mod tests {
         assert!(floating.is_floating(key(1)));
         assert_eq!(
             floating.rect_for(key(1), output, area),
-            Some(TileRect::new(55, 42, 209, 156))
+            Some(TileRect::new(53, 40, 213, 160))
         );
         assert!(floating
             .apply_command_in(
@@ -6271,7 +6232,7 @@ mod tests {
         assert!(floating.is_floating(key(1)));
         assert_eq!(
             floating.rect_for(key(1), output, area),
-            Some(TileRect::new(55, 42, 209, 156))
+            Some(TileRect::new(53, 40, 213, 160))
         );
     }
 
@@ -7478,11 +7439,11 @@ mod tests {
             .changed());
         assert_eq!(
             wm.rect_for(key(1), output, output),
-            Some(TileRect::new(62, 62, 196, 116))
+            Some(TileRect::new(60, 60, 200, 120))
         );
         assert_eq!(
             wm.floating_outer_rect_for(key(1), output, output),
-            Some(TileRect::new(60, 60, 200, 120))
+            Some(TileRect::new(58, 58, 204, 124))
         );
         assert!(wm
             .apply_command(WmCommand::SetFullscreenMode {
@@ -7543,12 +7504,12 @@ mod tests {
             CommandOutcome::Changed
         );
         assert_eq!(
-            wm.floating_outer_rect_for(key(1), output, output),
+            wm.rect_for(key(1), output, output),
             Some(TileRect::new(20, 30, 100, 80))
         );
         assert_eq!(
-            wm.rect_for(key(1), output, output),
-            Some(TileRect::new(22, 32, 96, 76))
+            wm.floating_outer_rect_for(key(1), output, output),
+            Some(TileRect::new(18, 28, 104, 84))
         );
         assert_eq!(
             wm.apply_command(WmCommand::SetFloatGeometry {
@@ -7597,8 +7558,48 @@ mod tests {
             })
             .changed());
         assert_eq!(
-            wm.floating_outer_rect_for(key(1), output, output),
+            wm.rect_for(key(1), output, output),
             Some(TileRect::new(120, 120, 200, 120))
+        );
+        assert_eq!(
+            wm.floating_outer_rect_for(key(1), output, output),
+            Some(TileRect::new(118, 118, 204, 124))
+        );
+    }
+
+    #[test]
+    fn floating_size_is_canonical_content_size_with_borders() {
+        let output = TileRect::new(0, 0, 1280, 800);
+        let mut wm = Wm::new();
+        wm.set_config(WmConfig {
+            border_size: 2,
+            ..WmConfig::default()
+        });
+        assert!(wm.map_window_in(key(1), output, output));
+        assert!(wm
+            .apply_command(WmCommand::ToggleFloat(Some(key(1))))
+            .changed());
+        assert!(wm
+            .apply_command(WmCommand::SetFloatSize {
+                window: Some(key(1)),
+                width: 800,
+                height: 600,
+            })
+            .changed());
+        assert!(wm
+            .apply_command(WmCommand::CenterFloat(Some(key(1))))
+            .changed());
+        assert_eq!(
+            wm.rect_for(key(1), output, output),
+            Some(TileRect::new(240, 100, 800, 600))
+        );
+        assert_eq!(
+            wm.outer_rect_for(key(1), output, output),
+            Some(TileRect::new(238, 98, 804, 604))
+        );
+        assert_eq!(
+            wm.floating_outer_rect_for(key(1), output, output),
+            Some(TileRect::new(238, 98, 804, 604))
         );
     }
 
@@ -7895,7 +7896,7 @@ mod tests {
         assert_eq!(wm.window_idle_inhibit(key(1)), IdleInhibitMode::Always);
         assert!(wm.window_keep_aspect_ratio(key(1)));
         assert!(wm.window_no_screen_share(key(1)));
-        assert_eq!(wm.window_aspect_base(key(1)), Some((196, 116)));
+        assert_eq!(wm.window_aspect_base(key(1)), Some((200, 120)));
         assert!(!wm.window_no_follow_mouse(key(2)));
         assert_eq!(wm.window_idle_inhibit(key(2)), IdleInhibitMode::None);
 
@@ -7922,7 +7923,7 @@ mod tests {
         assert!(wm.apply_window_rule_policy_eval(
             key(1),
             &WindowPolicy::default(),
-            Some((196, 116))
+            Some((200, 120))
         ));
         assert!(!wm.window_no_follow_mouse(key(1)));
         assert!(!wm.window_no_dim(key(1)));
@@ -7937,9 +7938,9 @@ mod tests {
             ..WindowPolicy::default()
         };
         again.tags = vec!["rule-tag*".to_string()];
-        assert!(wm.apply_window_rule_policy_eval(key(1), &again, Some((196, 116))));
+        assert!(wm.apply_window_rule_policy_eval(key(1), &again, Some((200, 120))));
         assert_eq!(wm.window_idle_inhibit(key(1)), IdleInhibitMode::Fullscreen);
-        assert_eq!(wm.window_aspect_base(key(1)), Some((196, 116)));
+        assert_eq!(wm.window_aspect_base(key(1)), Some((200, 120)));
         assert_eq!(wm.window_tags(key(1)), &["rule-tag*".to_string()]);
         assert!(!wm.window_no_dim(key(1)));
         assert!(!wm.apply_window_rule_eval(key(1), &["rule-tag*".to_string()], None));
@@ -7973,9 +7974,9 @@ mod tests {
             ..WindowPolicy::default()
         };
         assert!(wm.map_window_with_policy_in(key(1), output, output, &aspect));
-        assert_eq!(wm.window_aspect_base(key(1)), Some((196, 116)));
+        assert_eq!(wm.window_aspect_base(key(1)), Some((200, 120)));
         let first = wm.rect_for(key(1), output, output).unwrap();
-        assert_eq!((first.width, first.height), (196, 116));
+        assert_eq!((first.width, first.height), (200, 120));
         // Absolute resize anchors on the configured content ratio.
         assert!(wm
             .apply_command_in(
@@ -7989,11 +7990,11 @@ mod tests {
             )
             .changed());
         let rect = wm.rect_for(key(1), output, output).unwrap();
-        assert_eq!((rect.width, rect.height), (246, 146));
+        assert_eq!((rect.width, rect.height), (250, 150));
         assert_eq!(
             wm.floating_outer_rect_for(key(1), output, output)
                 .map(|r| (r.width, r.height)),
-            Some((250, 150))
+            Some((254, 154))
         );
         // SetFloatGeometry keeps the ratio, clamps to area preserving ratio.
         assert!(wm
@@ -8010,8 +8011,8 @@ mod tests {
             )
             .changed());
         let rect = wm.rect_for(key(1), output, output).unwrap();
-        assert_eq!((rect.x, rect.y), (22, 32));
-        assert_eq!((rect.width, rect.height), (296, 175));
+        assert_eq!((rect.x, rect.y), (20, 30));
+        assert_eq!((rect.width, rect.height), (300, 180));
         assert!(wm
             .apply_command_in(
                 WmCommand::SetFloatGeometry {
@@ -8026,8 +8027,8 @@ mod tests {
             )
             .changed());
         let rect = wm.rect_for(key(1), output, output).unwrap();
-        assert_eq!((rect.width, rect.height), (636, 376));
-        assert!(rect.width + 4 <= 640 && rect.height + 4 <= 480);
+        assert_eq!((rect.width, rect.height), (640, 384));
+        assert!(rect.width <= 640 && rect.height <= 480);
 
         // Disabling the rule restores exact unconstrained absolute resize.
         assert!(wm.apply_window_rule_policy_eval(
@@ -8053,7 +8054,7 @@ mod tests {
         assert_eq!(
             wm.rect_for(key(1), output, output)
                 .map(|r| (r.width, r.height)),
-            Some((196, 96))
+            Some((200, 100))
         );
 
         // Tiled and fullscreen windows are unaffected by keep_aspect_ratio.
@@ -8115,8 +8116,12 @@ mod tests {
             wm.floating_outer_rect_for(key(2), output, output)
         );
         assert_eq!(
-            wm.outer_rect_for(key(2), output, output),
+            wm.rect_for(key(2), output, output),
             Some(TileRect::new(60, 60, 200, 120))
+        );
+        assert_eq!(
+            wm.outer_rect_for(key(2), output, output),
+            Some(TileRect::new(58, 58, 204, 124))
         );
         // Fullscreen and maximized windows draw no border: outer == content.
         assert!(wm

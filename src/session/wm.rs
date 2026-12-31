@@ -814,6 +814,7 @@ impl SessionState {
         &mut self,
         key: SurfaceKey,
         outer: TileRect,
+        geometry: TileRect,
         resize: bool,
         button: u32,
         px: i32,
@@ -836,10 +837,10 @@ impl SessionState {
             button,
             start_pointer_x: px,
             start_pointer_y: py,
-            start_x: outer.x,
-            start_y: outer.y,
-            start_width: outer.width,
-            start_height: outer.height,
+            start_x: geometry.x,
+            start_y: geometry.y,
+            start_width: geometry.width,
+            start_height: geometry.height,
             threshold_reached: self.wm.config().drag_threshold == 0,
         });
         self.input.mark_consumed_pointer_button(button);
@@ -874,13 +875,18 @@ impl SessionState {
                 let Some(outer) = self.wm.floating_outer_rect_for(key, output, area) else {
                     return false;
                 };
-                return self.start_pointer_interaction(key, outer, resize, button, px, py, false);
+                let Some(content) = self.wm.rect_for(key, output, area) else {
+                    return false;
+                };
+                return self
+                    .start_pointer_interaction(key, outer, content, resize, button, px, py, false);
             }
             if !self.wm.is_fullscreen(key) {
                 let Some(outer) = self.wm.outer_rect_for(key, output, area) else {
                     return false;
                 };
-                return self.start_pointer_interaction(key, outer, resize, button, px, py, true);
+                return self
+                    .start_pointer_interaction(key, outer, outer, resize, button, px, py, true);
             }
             // Fullscreen/maximized targets keep the bounded refusal: focus is
             // applied, geometry is unchanged and the chord pair is consumed.
@@ -910,7 +916,17 @@ impl SessionState {
                 return false;
             }
             self.focus_pointer_interaction_window(key);
-            self.start_pointer_interaction(key, outer, true, button, px, py, !floating)
+            let geometry = if floating {
+                let output = self.wm_output_rect();
+                let area = self.usable_area_for(&self.layer_stack);
+                let Some(content) = self.wm.rect_for(key, output, area) else {
+                    return false;
+                };
+                content
+            } else {
+                outer
+            };
+            self.start_pointer_interaction(key, outer, geometry, true, button, px, py, !floating)
         }
     }
 
@@ -1077,45 +1093,33 @@ impl SessionState {
             let mut height =
                 (bottom - top).clamp(1, i64::from(area.height.min(MAX_FLOAT_DIMENSION))) as u32;
             if self.wm.window_keep_aspect_ratio(state.surface) {
-                let border = self.wm.window_border_size(state.surface);
-                let inset = border.saturating_mul(2);
-                let start_content = (
-                    state.start_width.saturating_sub(inset).max(1),
-                    state.start_height.saturating_sub(inset).max(1),
-                );
+                let start_content = (state.start_width.max(1), state.start_height.max(1));
                 let base = self
                     .wm
                     .window_aspect_base(state.surface)
                     .unwrap_or(start_content);
-                let desired = (
-                    width.saturating_sub(inset).max(1),
-                    height.saturating_sub(inset).max(1),
-                );
-                let max_outer_w = if state.edges & POINTER_EDGE_LEFT != 0 {
+                let desired = (width.max(1), height.max(1));
+                let max_w = if state.edges & POINTER_EDGE_LEFT != 0 {
                     (right - area_l).max(1)
                 } else {
                     (area_r - left).max(1)
                 };
-                let max_outer_h = if state.edges & POINTER_EDGE_TOP != 0 {
+                let max_h = if state.edges & POINTER_EDGE_TOP != 0 {
                     (bottom - area_t).max(1)
                 } else {
                     (area_b - top).max(1)
                 };
                 let max_content = (
-                    u32::try_from(max_outer_w)
+                    u32::try_from(max_w)
                         .unwrap_or(MAX_FLOAT_DIMENSION)
-                        .min(MAX_FLOAT_DIMENSION)
-                        .saturating_sub(inset)
-                        .max(1),
-                    u32::try_from(max_outer_h)
+                        .clamp(1, MAX_FLOAT_DIMENSION),
+                    u32::try_from(max_h)
                         .unwrap_or(MAX_FLOAT_DIMENSION)
-                        .min(MAX_FLOAT_DIMENSION)
-                        .saturating_sub(inset)
-                        .max(1),
+                        .clamp(1, MAX_FLOAT_DIMENSION),
                 );
                 let fit = fit_aspect_ratio(base, desired, max_content);
-                width = fit.0.saturating_add(inset).min(MAX_FLOAT_DIMENSION);
-                height = fit.1.saturating_add(inset).min(MAX_FLOAT_DIMENSION);
+                width = fit.0.min(MAX_FLOAT_DIMENSION);
+                height = fit.1.min(MAX_FLOAT_DIMENSION);
                 if state.edges & POINTER_EDGE_LEFT != 0 {
                     left = right - i64::from(width);
                 } else {

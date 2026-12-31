@@ -8420,18 +8420,18 @@ hl.on("window.destroy", function(window) end)
         (0, 0, OUTPUT_WIDTH, OUTPUT_HEIGHT),
         "D209 expects the unbounded 320x240 lab output without reserved layer area"
     );
-    let expected_outer = (242i32, 157i32, 38u32, 43u32);
+    let expected_geom = (242i32, 157i32, 38u32, 43u32);
     let border = sess
         .status()
         .get("wm_border_size")
         .and_then(|value| value.parse::<u32>().ok())
         .expect("D209 pinned config border size");
     assert_eq!(border, 2, "D209 pinned config border size");
-    let expected_geom = (
-        expected_outer.0 + border as i32,
-        expected_outer.1 + border as i32,
-        expected_outer.2 - 2 * border,
-        expected_outer.3 - 2 * border,
+    let expected_outer = (
+        expected_geom.0 - border as i32,
+        expected_geom.1 - border as i32,
+        expected_geom.2 + 2 * border,
+        expected_geom.3 + 2 * border,
     );
     let d209_sig = d201_sig;
     let mut d209_hypr = HyprAdapterProc::spawn(&sess, d209_sig);
@@ -8955,7 +8955,7 @@ hl.on("window.destroy", function(window) end)
     let d210_mode_tags = ["omarchy-mode-floated", "omarchy-floating-workspace"];
     wait_until(
         || {
-            geom_of(&d210_foot_key) == Some((60, 40, 200, 159))
+            geom_of(&d210_foot_key) == Some((58, 38, 204, 163))
                 && check_window_state(&d210_foot_key, true, &d210_mode_tags, true)
         },
         APP_T,
@@ -8987,7 +8987,7 @@ hl.on("window.destroy", function(window) end)
             sess.read_output().is_some_and(|(_, pixels)| {
                 !pixel_is_bg(&pixels, 160, 120)
                     && pixel_is_bg(&pixels, 12, 12)
-                    && pixel_is_bg(&pixels, 160, 37)
+                    && pixel_is_bg(&pixels, 160, 35)
             })
         },
         APP_T,
@@ -8996,9 +8996,9 @@ hl.on("window.destroy", function(window) end)
     .expect("D210 floating pixel oracle");
 
     // Open a second real window after the reload: the load-time named open
-    // rule floats it on its first frame at the rounded rule geometry
-    // (205x163 outer -> 201x159 inner with border 2) and the runtime callback
-    // claims it, adds omarchy-mode-floated and steps the cascade rule to 36.
+    // rule floats it on its first frame at the rounded rule content geometry
+    // (205x163 with border 2 drawn outside) and the runtime callback claims it,
+    // adds omarchy-mode-floated and steps the cascade rule to 36.
     let d210_opened_tag = "omarchy-mode-opened*";
     let d210_rule_tags = [
         "omarchy-mode-floated",
@@ -9021,8 +9021,8 @@ hl.on("window.destroy", function(window) end)
     .expect("D210 window.open callback execution");
     wait_until(
         || {
-            geom_of(&d210_two_key) == Some((60, 40, 201, 159))
-                && configured_of(&d210_two_key) == Some((201, 159))
+            geom_of(&d210_two_key) == Some((58, 38, 205, 163))
+                && configured_of(&d210_two_key) == Some((205, 163))
                 && check_window_state(&d210_two_key, true, &d210_rule_tags, true)
         },
         APP_T,
@@ -9052,7 +9052,7 @@ hl.on("window.destroy", function(window) end)
     wait_quiet(&sess, "D210 two floating feet quiet");
 
     // A second newly opened window observes the runtime-updated cascade-1 rule
-    // (move 94,74 -> inner 96,76,201x159) before its own callback advances it.
+    // (move 94,74 -> content 94,74,205x163) before its own callback advances it.
     let open_ok_before_three = lua_log_count(&lua_log, "status=ok event=window.open");
     let mut d210_foot_three = spawn_terminal_keys_app(
         &sess,
@@ -9071,8 +9071,8 @@ hl.on("window.destroy", function(window) end)
     .expect("D210 third window.open callback execution");
     wait_until(
         || {
-            geom_of(&d210_three_key) == Some((96, 76, 201, 159))
-                && configured_of(&d210_three_key) == Some((201, 159))
+            geom_of(&d210_three_key) == Some((94, 74, 205, 163))
+                && configured_of(&d210_three_key) == Some((205, 163))
                 && check_window_state(&d210_three_key, true, &d210_rule_tags, true)
         },
         APP_T,
@@ -9103,9 +9103,9 @@ hl.on("window.destroy", function(window) end)
     wait_quiet(&sess, "D210 cascade witness quiet");
     let d210_expected_geom = |key: &str| -> (i32, i32, u32, u32) {
         if key == d210_foot_key {
-            (60, 40, 200, 159)
+            (58, 38, 204, 163)
         } else {
-            (60, 40, 201, 159)
+            (58, 38, 205, 163)
         }
     };
 
@@ -9381,7 +9381,7 @@ hl.on("window.destroy", function(window) end)
     wait_until(
         || {
             geom_of(&d210_disabled_key)
-                .is_some_and(|geom| geom != (60, 40, 201, 159) && geom != (96, 76, 201, 159))
+                .is_some_and(|geom| geom != (58, 38, 205, 163) && geom != (94, 74, 205, 163))
                 && check_window_state(
                     &d210_disabled_key,
                     false,
@@ -9459,7 +9459,7 @@ hl.on("window.destroy", function(window) end)
     )
     .expect("D210 clients retired");
     lines.push(format!(
-        "scenario=workspace_modes_runtime result=PASS claim=pikes_only scripts=omarchy-hyprland-workspace-layout-toggle,omarchy-hyprland-workspace-layout-current,omarchy-hyprland-workspace-layout-default shim=private_path_hyprctl adapter=pikes-compat-lua+lua-5.5.1 real=foot-{foot_version} lua_events=window.open,window.move_to_workspace,window.fullscreen saved_mode=1.lua reload_gen={gen_before}->{gen_after} existing_foot=floating,tags=omarchy-mode-floated+omarchy-floating-workspace,geometry=60,40,200x159 outer=58,38,204x163 first_open_rule=floating,tags=omarchy-mode-opened+omarchy-mode-floated+omarchy-floating-workspace,geometry=60,40,201x159 outer=58,38,205x163 configured=201x159 cascade1_open_rule=geometry=96,76,201x159 outer=94,74,205x163 distinct=true runtime_rule_replace=true runtime_rule_disable=true cascade_reset_after_reload=true post_dwindle_open_tiled=true dwindle_split=12,12,141x216+167,12,141x216 tags_cleared=true mode_file_removed=true malformed_bounded=true locked_eval_refused=err_locked locked_toggle_no_file=true lock_state_preserved=true unlock_resume=true worker_kill_preserved=true worker_pid_changed=true frame_exact=true focus_eval_template=true rule_dwindle_accepted=true ms={}",
+        "scenario=workspace_modes_runtime result=PASS claim=pikes_only scripts=omarchy-hyprland-workspace-layout-toggle,omarchy-hyprland-workspace-layout-current,omarchy-hyprland-workspace-layout-default shim=private_path_hyprctl adapter=pikes-compat-lua+lua-5.5.1 real=foot-{foot_version} lua_events=window.open,window.move_to_workspace,window.fullscreen saved_mode=1.lua reload_gen={gen_before}->{gen_after} existing_foot=floating,tags=omarchy-mode-floated+omarchy-floating-workspace,geometry=58,38,204x163 outer=56,36,208x167 first_open_rule=floating,tags=omarchy-mode-opened+omarchy-mode-floated+omarchy-floating-workspace,geometry=58,38,205x163 outer=56,36,209x167 configured=205x163 cascade1_open_rule=geometry=94,74,205x163 outer=92,72,209x167 distinct=true runtime_rule_replace=true runtime_rule_disable=true cascade_reset_after_reload=true post_dwindle_open_tiled=true dwindle_split=12,12,141x216+167,12,141x216 tags_cleared=true mode_file_removed=true malformed_bounded=true locked_eval_refused=err_locked locked_toggle_no_file=true lock_state_preserved=true unlock_resume=true worker_kill_preserved=true worker_pid_changed=true frame_exact=true focus_eval_template=true rule_dwindle_accepted=true ms={}",
         t_workspace_modes.elapsed().as_millis()
     ));
 
@@ -9750,7 +9750,7 @@ hl.on("window.destroy", function(window) end)
     shortcut(&sess, MOD_SUPER, KEY_T);
     wait_until(
         || {
-            geom_any_of(&d232_foot_key) == Some((55, 42, 209, 156))
+            geom_any_of(&d232_foot_key) == Some((53, 40, 213, 160))
                 && geom_any_of(&d232_gtk_key) == Some((20, 12, 133, 216))
                 && geom_any_of(&d232_qt_key) == Some((167, 12, 133, 216))
         },
@@ -10258,7 +10258,7 @@ hl.on("window.destroy", function(window) end)
     d210_hypr.terminate();
     let _ = fs::remove_dir_all(&d210_layout_dir);
     lines.push(format!(
-        "scenario=workspace_modes_scrolling result=PASS claim=pikes_only adapter=pikes-compat-lua+lua-5.5.1 hypr=pikes-compat-hypr real=gtk3-{gtk_version},qt6-{qt_version},foot-{foot_version} stock_toggle=scrolling->dwindle->floating->scrolling column_width=0.49 geometry_1=17,12,286x216 geometry_2=20,12,133x216+167,12,133x216 geometry_3=-124,12,133x216+23,12,133x216+170,12,133x216 focus_wrap=true swap=true resize_expand=17,12,233x216 resize_restore=true fullscreen=0,0,320x240 maximized=10,10,300x220 floating=55,42,209x156 tiled_restore=true group_slot=true group_cycle=true group_out=true worker_kill_layout_preserved=true frame_exact=true lock_restore=true reload_retention=true default_scrolling_ws2=true special_scrolling=17,12,286x216 default_dwindle_restore=true switch_dwindle=12,12,141x216+167,12,141x101+167,127,141x101 floating_tags=true tiled_layout_truthful=true ms={}",
+        "scenario=workspace_modes_scrolling result=PASS claim=pikes_only adapter=pikes-compat-lua+lua-5.5.1 hypr=pikes-compat-hypr real=gtk3-{gtk_version},qt6-{qt_version},foot-{foot_version} stock_toggle=scrolling->dwindle->floating->scrolling column_width=0.49 geometry_1=17,12,286x216 geometry_2=20,12,133x216+167,12,133x216 geometry_3=-124,12,133x216+23,12,133x216+170,12,133x216 focus_wrap=true swap=true resize_expand=17,12,233x216 resize_restore=true fullscreen=0,0,320x240 maximized=10,10,300x220 floating=53,40,213x160 tiled_restore=true group_slot=true group_cycle=true group_out=true worker_kill_layout_preserved=true frame_exact=true lock_restore=true reload_retention=true default_scrolling_ws2=true special_scrolling=17,12,286x216 default_dwindle_restore=true switch_dwindle=12,12,141x216+167,12,141x101+167,127,141x101 floating_tags=true tiled_layout_truthful=true ms={}",
         t_scrolling.elapsed().as_millis()
     ));
 
@@ -12850,7 +12850,7 @@ fn run_shell_working_day(lines: &mut Vec<String>, lines_static: &mut Vec<String>
     let pop_status = sess.wait_status(
         |s| {
             parse_wm_layout(s)
-                .is_ok_and(|layout| layout_geom(&layout, &foot_key) == Some((2, 28, 316, 210)))
+                .is_ok_and(|layout| layout_geom(&layout, &foot_key) == Some((0, 26, 320, 214)))
         },
         T,
         "window-pop default clamped centered geometry",
@@ -12860,7 +12860,7 @@ fn run_shell_working_day(lines: &mut Vec<String>, lines_static: &mut Vec<String>
             &parse_wm_layout(&pop_status).expect("pop layout"),
             &foot_key
         ),
-        Some((2, 28, 316, 210))
+        Some((0, 26, 320, 214))
     );
     wait_until(
         || pop_pin_state(true, true),
@@ -12876,8 +12876,8 @@ fn run_shell_working_day(lines: &mut Vec<String>, lines_static: &mut Vec<String>
     );
     assert!(pop_active.contains("\"floating\":true"));
     assert!(pop_active.contains("\"pop\""));
-    assert!(pop_active.contains("\"at\":[2,28]"));
-    assert!(pop_active.contains("\"size\":[316,210]"));
+    assert!(pop_active.contains("\"at\":[0,26]"));
+    assert!(pop_active.contains("\"size\":[320,214]"));
     let (_, pop_pixels) = wait_stable_pixels(
         &sess,
         1,
@@ -12915,7 +12915,7 @@ fn run_shell_working_day(lines: &mut Vec<String>, lines_static: &mut Vec<String>
                     entry.key() == foot_key
                         && entry.workspace == 1
                         && entry.visible
-                        && (entry.x, entry.y, entry.tile_w, entry.tile_h) == (2, 28, 316, 210)
+                        && (entry.x, entry.y, entry.tile_w, entry.tile_h) == (0, 26, 320, 214)
                 })
             }) && sess
                 .read_output()
@@ -13058,8 +13058,8 @@ fn run_shell_working_day(lines: &mut Vec<String>, lines_static: &mut Vec<String>
     )
     .expect("window-pop unpop restores baseline pixels exactly");
 
-    // Real script with explicit width/height/x/y: absolute clamped size, move
-    // and exact content geometry including the pinned 2px border inset.
+    // Real script with explicit width/height/x/y: absolute clamped size and move
+    // in canonical content coordinates, with the pinned 2px border drawn outside.
     let explicit_reply = run_script_tool(
         &ctx,
         &minimize_home,
@@ -13074,7 +13074,7 @@ fn run_shell_working_day(lines: &mut Vec<String>, lines_static: &mut Vec<String>
         bounded(&explicit_reply.stderr)
     );
     assert!(explicit_reply.stderr.is_empty());
-    let explicit_geom = (42, 62, 196, 116);
+    let explicit_geom = (40, 60, 200, 120);
     let explicit_status = sess.wait_status(
         |s| {
             parse_wm_layout(s)
@@ -13102,8 +13102,8 @@ fn run_shell_working_day(lines: &mut Vec<String>, lines_static: &mut Vec<String>
         "\"pinned\":true",
         "activewindow pinned true after explicit pop",
     );
-    assert!(explicit_active.contains("\"at\":[42,62]"));
-    assert!(explicit_active.contains("\"size\":[196,116]"));
+    assert!(explicit_active.contains("\"at\":[40,60]"));
+    assert!(explicit_active.contains("\"size\":[200,120]"));
     assert!(explicit_active.contains("\"pop\""));
 
     // Lock rejects pin/geometry/zorder/batch with no mutation and exact restore.
@@ -13296,7 +13296,7 @@ fn run_shell_working_day(lines: &mut Vec<String>, lines_static: &mut Vec<String>
     );
     shell.assert_alive("window-pop");
     lines.push(format!(
-        "scenario=window_pop result=PASS claim=pikes_only script=omarchy-hyprland-window-pop shim=private_path_hyprctl batch=6/6 default_clamped_centered=2,28,316x210 explicit=42,62,196x116 pin_truth=true tags=pop visible_across_workspace=true zorder=top worker_kill_preserved=true worker_pid_changed=true frame_exact=true unpop_restored=true lock_refused=true malformed_bounded=true ms={}",
+        "scenario=window_pop result=PASS claim=pikes_only script=omarchy-hyprland-window-pop shim=private_path_hyprctl batch=6/6 default_clamped_centered=0,26,320x214 explicit=40,60,200x120 pin_truth=true tags=pop visible_across_workspace=true zorder=top worker_kill_preserved=true worker_pid_changed=true frame_exact=true unpop_restored=true lock_refused=true malformed_bounded=true ms={}",
         t_pop.elapsed().as_millis()
     ));
     lines.push(

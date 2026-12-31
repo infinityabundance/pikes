@@ -1224,10 +1224,10 @@ fn external_real_lua_adapter_and_native_bindings_vertical_slice() {
         |l| {
             l.iter().any(|e| {
                 e.key() == second_key
-                    && e.x == 55
-                    && e.y == 42
-                    && e.tile_w == 209
-                    && e.tile_h == 156
+                    && e.x == 53
+                    && e.y == 40
+                    && e.tile_w == 213
+                    && e.tile_h == 160
             }) && l
                 .iter()
                 .any(|e| e.key() == first_key && e.x == 12 && e.y == 12 && e.tile_w == 296)
@@ -2971,10 +2971,10 @@ hl.on("window.destroy", function() error("d200-secret-boom") end)
     .expect("custom foot tagged and floating");
     let state = sess.ctl("omarchy-state");
     let win = state_windows(&state)[&foot_id].clone();
-    assert_eq!(win.width, 196, "custom resize width; {state}");
-    assert_eq!(win.height, 116, "custom resize height; {state}");
-    assert_eq!(win.x, 62, "custom centered x; {state}");
-    assert_eq!(win.y, 62, "custom centered y; {state}");
+    assert_eq!(win.width, 200, "custom resize width; {state}");
+    assert_eq!(win.height, 120, "custom resize height; {state}");
+    assert_eq!(win.x, 60, "custom centered x; {state}");
+    assert_eq!(win.y, 60, "custom centered y; {state}");
     assert!(!win.tags.contains(&"d200*".to_string()));
     wait_until(
         || task_count(&adapter_log, "event window_action op=tag result=ok") >= 1,
@@ -3017,8 +3017,8 @@ hl.on("window.destroy", function() error("d200-secret-boom") end)
                 w.workspace == 2
                     && w.tags.contains(&"moved2".to_string())
                     && !w.tags.contains(&"d200".to_string())
-                    && w.x == 62
-                    && w.y == 62
+                    && w.x == 60
+                    && w.y == 60
             })
         },
         STEP_BOUND,
@@ -3270,7 +3270,7 @@ hl.on("window.destroy", function() error("d200-secret-boom") end)
          custom_reload=gen2 records=0 config_reloaded_fired=yes old_callbacks_cancelled=yes\n\
          live_queries=active_window,get_window,get_windows_filter_tag_class,get_workspace,get_workspace_windows,get_workspaces,get_active_monitor,get_monitors,get_monitor,get_active_workspace,get_config\n\
          closed_dispatch=tag,float,resize_abs,move_xy,center,special_follow,fullscreen_tag,fullscreen_unfull\n\
-         geometry=center_outer_60_60_200x120_border2_content_62_62_196x116_timer_recenter=62_62 workspace2_tags=moved2 special_tags=special fullscreen_tags=fullscreen+unfull\n\
+         geometry=center_content_60_60_200x120_border2_outer_58_58_204x124_timer_recenter=60_60 workspace2_tags=moved2 special_tags=special fullscreen_tags=fullscreen+unfull\n\
          lock_refuses_callbacks=yes destroy_suppressed=yes post_unlock_events=yes\n\
          worker_sigkill=baseline_preserved=yes state_preserved=yes adapter_alive=yes\n\
          hostile_destroy_error=bounded=yes redacted=yes adapter_alive=yes\n\

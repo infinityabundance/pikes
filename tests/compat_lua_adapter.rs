@@ -2854,7 +2854,7 @@ fn scrolling_layout_protocol_roundtrip_and_closed_parsers() {
 
 #[cfg(feature = "lab-hooks")]
 #[test]
-fn omarchy_float_relative_move_uses_outer_rect_clamps_and_fails_closed() {
+fn omarchy_float_relative_move_uses_content_rect_clamps_and_fails_closed() {
     let mut sess = SessionProc::launch_wm(1000, 3000, None);
     sess.wait_epoch_running(1, T);
     let mut adapter = AdapterClient::connect(&sess);
@@ -2912,21 +2912,20 @@ fn omarchy_float_relative_move_uses_outer_rect_clamps_and_fails_closed() {
             .expect("window layout entry");
         (entry.x, entry.y, entry.tile_w, entry.tile_h)
     };
-    assert_eq!(geometry(&sess), (62, 62, 196, 116));
-    // Outer center is 60,60 (border 2 => inner 62,62); relative moves use the
-    // outer rect, not the inner layout rect.
+    assert_eq!(geometry(&sess), (60, 60, 200, 120));
+    // Content center is 60,60; relative moves use the canonical content rect.
     assert_eq!(
         sess.ctl(&format!("omarchy-float-move-rel {id} 36 36"))
             .trim_end(),
         format!("ok wm-float-move-rel {id} 36 36")
     );
-    assert_eq!(geometry(&sess), (98, 98, 196, 116));
+    assert_eq!(geometry(&sess), (96, 96, 200, 120));
     assert_eq!(
         sess.ctl(&format!("omarchy-float-move-rel {id} -10 20"))
             .trim_end(),
         format!("ok wm-float-move-rel {id} -10 20")
     );
-    assert_eq!(geometry(&sess), (88, 118, 196, 116));
+    assert_eq!(geometry(&sess), (86, 116, 200, 120));
     let before = sess.ctl("omarchy-state");
     assert_eq!(
         sess.ctl(&format!("omarchy-float-move-rel {id} 0 0"))
@@ -2937,11 +2936,11 @@ fn omarchy_float_relative_move_uses_outer_rect_clamps_and_fails_closed() {
     assert!(sess
         .ctl(&format!("omarchy-float-move-rel {id} 1024 1024"))
         .starts_with("ok"));
-    assert_eq!(geometry(&sess), (122, 122, 196, 116));
+    assert_eq!(geometry(&sess), (120, 120, 200, 120));
     assert!(sess
         .ctl(&format!("omarchy-float-move-rel {id} -1024 -1024"))
         .starts_with("ok"));
-    assert_eq!(geometry(&sess), (2, 2, 196, 116));
+    assert_eq!(geometry(&sess), (0, 0, 200, 120));
     let usage = "err usage: omarchy-float-move-rel WINDOW_ID DX DY";
     for (command, expected) in [
         ("omarchy-float-move-rel".to_string(), usage),
@@ -3098,7 +3097,7 @@ fn authority_pointer_drag_threshold_border_resize_and_consumed_buttons() {
             .expect("window layout entry");
         (entry.x, entry.y, entry.tile_w, entry.tile_h)
     };
-    assert_eq!(geometry(&sess), (62, 62, 196, 116));
+    assert_eq!(geometry(&sess), (60, 60, 200, 120));
     let pointer = |sess: &SessionProc, line: &str| {
         let out = sess.ctl(line);
         assert!(out.starts_with("ok"), "{line}: {out}");
@@ -3109,25 +3108,26 @@ fn authority_pointer_drag_threshold_border_resize_and_consumed_buttons() {
     assert_eq!(sess.status()["pointer_buttons"], "1");
     // Below binds:drag_threshold (8): distance 5 is ignored.
     pointer(&sess, "synthetic-pointer-move 165 120");
-    assert_eq!(geometry(&sess), (62, 62, 196, 116));
+    assert_eq!(geometry(&sess), (60, 60, 200, 120));
     // Crossing the threshold resets the drag origin at the crossing point.
     pointer(&sess, "synthetic-pointer-move 170 124");
-    assert_eq!(geometry(&sess), (62, 62, 196, 116));
+    assert_eq!(geometry(&sess), (60, 60, 200, 120));
     pointer(&sess, "synthetic-pointer-move 180 134");
-    assert_eq!(geometry(&sess), (72, 72, 196, 116));
+    assert_eq!(geometry(&sess), (70, 70, 200, 120));
     pointer(&sess, "synthetic-pointer-button 272 released");
     synth_modifiers(&sess, 0);
     assert_eq!(sess.status()["pointer_buttons"], "0");
-    // Border-only resize in the 2px border + 8px extended grab area: outer is
-    // 70,70,200x120; press at 273,130 (3px outside outer, inside extended) and
-    // drag +10,+10 grows the bottom-right corner without moving outer origin.
+    // Border-only resize in the 2px border + 8px extended grab area: content is
+    // 70,70,200x120 and outer 68,68,204x124; press at 273,130 (1px outside
+    // outer, inside extended) and drag +10,+10 grows the bottom-right content
+    // corner without moving its origin.
     pointer(&sess, "synthetic-pointer-move 273 130");
     pointer(&sess, "synthetic-pointer-button 273 pressed");
     // drag_threshold applies to resize too: crossing resets the origin.
     pointer(&sess, "synthetic-pointer-move 283 140");
-    assert_eq!(geometry(&sess), (72, 72, 196, 116));
+    assert_eq!(geometry(&sess), (70, 70, 200, 120));
     pointer(&sess, "synthetic-pointer-move 293 150");
-    assert_eq!(geometry(&sess), (72, 72, 206, 126));
+    assert_eq!(geometry(&sess), (70, 70, 210, 130));
     pointer(&sess, "synthetic-pointer-button 273 released");
     assert_eq!(sess.status()["pointer_buttons"], "0");
     // Inside the window outer rect a right-button press does not resize.
@@ -3135,7 +3135,7 @@ fn authority_pointer_drag_threshold_border_resize_and_consumed_buttons() {
     pointer(&sess, "synthetic-pointer-button 273 pressed");
     pointer(&sess, "synthetic-pointer-move 170 150");
     pointer(&sess, "synthetic-pointer-button 273 released");
-    assert_eq!(geometry(&sess), (72, 72, 206, 126));
+    assert_eq!(geometry(&sess), (70, 70, 210, 130));
     sess.quit();
 }
 
@@ -3419,7 +3419,7 @@ fn authority_pointer_tiled_reorder_split_resize_border_lock_and_worker_recovery(
         |s| {
             parse_wm_layout(s).is_ok_and(|l| {
                 l.iter().any(|e| {
-                    e.key() == b_key && e.x == 55 && e.y == 42 && e.tile_w == 209 && e.tile_h == 156
+                    e.key() == b_key && e.x == 53 && e.y == 40 && e.tile_w == 213 && e.tile_h == 160
                 }) && l.iter().any(|e| {
                     e.key() == a_key && e.x == 12 && e.y == 12 && e.tile_w == 296 && e.tile_h == 216
                 })
@@ -3955,7 +3955,7 @@ fn authority_pointer_nested_dwindle_resize_is_axis_bounded_and_recovers() {
         |s| {
             let g = geom_map(s);
             g.get(&c_key)
-                .is_some_and(|v| v.0 == 55 && v.1 == 42 && v.2 == 209 && v.3 == 156)
+                .is_some_and(|v| v.0 == 53 && v.1 == 40 && v.2 == 213 && v.3 == 160)
                 && g.get(&b_key)
                     .is_some_and(|v| v.0 == 167 && v.1 == 12 && v.2 == 141 && v.3 == 216)
         },

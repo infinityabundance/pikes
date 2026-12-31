@@ -4521,6 +4521,81 @@ fn output_size_cli_rejects_invalid_and_oversize_geometry_explicitly() {
 }
 
 #[test]
+fn wm_floating_content_size_reports_exact_xdg_configure_geometry() {
+    let mut sess = SessionProc::launch_wm_with_output_size(1280, 800);
+    sess.wait_epoch_running(1, T);
+    let stream =
+        UnixStream::connect(sess.runtime_dir.join("adapter.sock")).expect("adapter socket");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .expect("read timeout");
+    stream
+        .set_write_timeout(Some(Duration::from_secs(3)))
+        .expect("write timeout");
+    let mut writer = stream.try_clone().expect("clone adapter socket");
+    let mut reader = BufReader::new(stream);
+    writer.write_all(b"hello 5\n").expect("hello");
+    writer.flush().expect("flush hello");
+    let mut line = String::new();
+    reader.read_line(&mut line).expect("hello response");
+    assert_eq!(line, "ok hello\n");
+    writer
+        .write_all(b"install 1 0\ncfg general.border_size 2\nend 1\n")
+        .expect("install border config");
+    writer.flush().expect("flush install");
+    line.clear();
+    reader.read_line(&mut line).expect("install response");
+    assert!(
+        line.starts_with("ok install token=1"),
+        "unexpected install response: {line:?}"
+    );
+    sess.wait_status(
+        |s| s.get("wm_border_size").map(String::as_str) == Some("2"),
+        T,
+        "border size 2 configured",
+    );
+    let mut client = WmFixtureClient::connect(&sess.socket_path, true).expect("connect client");
+    client
+        .commit_solid(COL_A, 640, 480, T)
+        .expect("commit client");
+    let (_, layout) = wait_layout(
+        &sess,
+        |l| l.len() == 1 && l[0].visible && l[0].tile_w > 0 && l[0].tile_h > 0,
+        "initial bordered tile",
+    );
+    let key = layout[0].key();
+    let id = window_id_for_key(&sess, &key);
+    ctl_ok(&sess, &format!("omarchy-toggle-float {id}"));
+    ctl_ok(&sess, &format!("omarchy-float-resize {id} 800 600"));
+    ctl_ok(&sess, &format!("omarchy-float-center {id}"));
+    wait_layout(
+        &sess,
+        |l| {
+            l.len() == 1
+                && l[0].visible
+                && l[0].x == 240
+                && l[0].y == 100
+                && l[0].tile_w == 800
+                && l[0].tile_h == 600
+                && l[0].configured_w == 800
+                && l[0].configured_h == 600
+        },
+        "floating content size 800x600 centered on 1280x800 output",
+    );
+    client
+        .wait_toplevel_configure(800, 600, true, T)
+        .expect("real xdg_toplevel configure 800x600");
+    let last = client
+        .toplevel_configures()
+        .last()
+        .expect("toplevel configure record");
+    assert_eq!((last.width, last.height), (800, 600));
+    drop(reader);
+    drop(writer);
+    sess.quit();
+}
+
+#[test]
 fn wm_xdg_tiled_states_follow_tiling_float_fullscreen_and_client_version() {
     let mut sess = SessionProc::launch_wm(1000, 3000, None);
     sess.wait_epoch_running(1, T);

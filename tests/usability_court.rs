@@ -3957,22 +3957,11 @@ hl.window_rule({ match = { tag = "d234-ugate" }, no_follow_mouse = false, idle_i
     assert!(r.starts_with("ok"), "D234 usability move: {r}");
     let r = sess_b.ctl(&format!("omarchy-float-resize {gtk_d234_id} 180 100"));
     assert!(r.starts_with("ok"), "D234 usability resize: {r}");
-    let border = status_u64(&sess_b.status(), "wm_border_size") as u32;
     let (_, _, usable_w, usable_h) = parse_usable_area(&sess_b.status()).expect("D234 usable area");
-    let inset = border.saturating_mul(2);
     let expected_content = pikes::core::wm::fit_aspect_ratio(
-        (
-            200u32.saturating_sub(inset).max(1),
-            120u32.saturating_sub(inset).max(1),
-        ),
-        (
-            180u32.saturating_sub(inset).max(1),
-            100u32.saturating_sub(inset).max(1),
-        ),
-        (
-            usable_w.saturating_sub(inset).max(1),
-            usable_h.saturating_sub(inset).max(1),
-        ),
+        (200, 120),
+        (180, 100),
+        (usable_w.max(1), usable_h.max(1)),
     );
     let gtk_d234_key_expected = gtk_d234_key.clone();
     sess_b.wait_status(
