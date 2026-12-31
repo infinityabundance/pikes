@@ -13706,10 +13706,13 @@ accelerated paths.
   4,096 total name+value bytes; duplicates replace the previous value.
   Invalid/oversize/limit calls bump bounded `env_rejected`/reason counters
   without failing config install. The adapter stores the last accepted env
-  map with the installed runtime/config: initial and reload commits swap it
-  atomically; rejected/failed installs or reloads keep the last-known-good
-  map; runtime `env` lines update it for subsequent children; process exit
-  clears it. Since D225 (§121), accepted env is forwarded with the install
+  map with the installed runtime/config: initial and reload commits install it
+  atomically; an accepted reload merges previously accepted config/runtime
+  `hl.env` entries with the candidate map (candidate values win on the same
+  name) within the same 64-entry/4,096-byte bounds, rejecting an overflowing
+  candidate atomically; rejected/failed installs or reloads keep the
+  last-known-good map; runtime `env` lines update it for subsequent children;
+  process exit clears it. Since D225 (§121), accepted env is forwarded with the install
   transaction (`env <name> <hex-value>` records) and committed atomically to
   the authority session env store only on accepted activation (staged/rejected
   candidates never apply); runtime `hl.env` updates send `session-env ...

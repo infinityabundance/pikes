@@ -857,15 +857,27 @@ fn notify_wake(writer: &UnixStream) -> bool {
 /// Bounded env overlay capacity check shared by runtime and eval updates.
 fn env_overlay_fits(env: &BTreeMap<String, String>, name: &str, value: &str) -> bool {
     let previous = env.get(name).map_or(0, |old| name.len() + old.len());
-    let total: usize = env
-        .iter()
-        .map(|(key, old)| key.len() + old.len())
-        .sum::<usize>()
-        - previous
+    let total = env.iter().map(|(k, v)| k.len() + v.len()).sum::<usize>() - previous
         + name.len()
         + value.len();
     (env.contains_key(name) || env.len() < protocol::MAX_ENV_ENTRIES)
         && total <= protocol::MAX_ENV_TOTAL_BYTES
+}
+
+/// Merge a candidate config's reported `hl.env` map over the last accepted
+/// overlay. Config env is additive across accepted reloads: previously
+/// configured/runtime values persist unless the candidate overrides the same
+/// name. Overflow rejects the candidate atomically (last-known-good remains).
+fn merge_env_overlay(
+    previous: &BTreeMap<String, String>,
+    candidate: &BTreeMap<String, String>,
+) -> Result<BTreeMap<String, String>, String> {
+    let mut merged = previous.clone();
+    merged.extend(candidate.clone());
+    let total: usize = merged.iter().map(|(k, v)| k.len() + v.len()).sum();
+    (merged.len() <= protocol::MAX_ENV_ENTRIES && total <= protocol::MAX_ENV_TOTAL_BYTES)
+        .then_some(merged)
+        .ok_or_else(|| "env_limit".to_string())
 }
 
 fn spawn_runtime_reader(
@@ -1211,7 +1223,7 @@ impl Adapter {
             kill_process_group(pid);
             let report = self.read_shim_report()?;
             let translation = translate(&report, alias_prefix)?;
-            let env = report.envs.clone();
+            let env = merge_env_overlay(&self.env, &report.envs)?;
             let (rules, rejected) = policy::compile_rules(&report.window_rules);
             let rules_signature = rule_report_signature(&report.window_rules);
             self.log_lua_loaded(&report, mode, rules.len(), rejected);
@@ -1234,7 +1246,7 @@ impl Adapter {
         }
         let report = self.read_shim_report()?;
         let translation = translate(&report, alias_prefix)?;
-        let env = report.envs.clone();
+        let env = merge_env_overlay(&self.env, &report.envs)?;
         let (rules, rejected) = policy::compile_rules(&report.window_rules);
         let rules_signature = rule_report_signature(&report.window_rules);
         self.log_lua_loaded(&report, mode, rules.len(), rejected);
@@ -3534,5 +3546,30 @@ mod tests {
         assert!(env_overlay_fits(&env, "VAR000", &"y".repeat(506)));
         assert!(!env_overlay_fits(&env, "VAR008", "x"));
         assert!(!env_overlay_fits(&env, "VAR000", &"y".repeat(507)));
+    }
+
+    #[test]
+    fn env_overlay_merge_preserves_previous_and_rejects_overflow() {
+        let mut previous = BTreeMap::new();
+        previous.insert("KEEP".to_string(), "one".to_string());
+        previous.insert("OVERRIDE".to_string(), "old".to_string());
+        let mut candidate = BTreeMap::new();
+        candidate.insert("OVERRIDE".to_string(), "new".to_string());
+        candidate.insert("ADDED".to_string(), "two".to_string());
+        let merged = merge_env_overlay(&previous, &candidate).expect("merge fits");
+        assert_eq!(merged.get("KEEP").map(String::as_str), Some("one"));
+        assert_eq!(merged.get("OVERRIDE").map(String::as_str), Some("new"));
+        assert_eq!(merged.get("ADDED").map(String::as_str), Some("two"));
+
+        let mut full = BTreeMap::new();
+        for index in 0..8 {
+            full.insert(format!("VAR{index:03}"), "x".repeat(506));
+        }
+        let mut overflow = BTreeMap::new();
+        overflow.insert("EXTRA".to_string(), "1".to_string());
+        assert_eq!(
+            merge_env_overlay(&full, &overflow),
+            Err("env_limit".to_string())
+        );
     }
 }

@@ -8990,6 +8990,77 @@ fn external_adapter_env_startup_hook_reload_and_alias_apply() {
 
 #[cfg(feature = "lab-hooks")]
 #[test]
+fn external_adapter_config_env_survives_accepted_reload_and_rejected_reload() {
+    let mut sess = SessionProc::launch_wm(1000, 3000, None);
+    sess.wait_epoch_running(1, T);
+    let base = sess
+        .runtime_dir
+        .join(format!("d258-env-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    fs::create_dir_all(&base).expect("create env reload dir");
+    let alias = base.join("alias.txt");
+    let config = format!(
+        "hl.env(\"PIKES_D258_ENV\", \"d258-secret-value\")\n\
+         hl.bind(\"SUPER + RETURN\", hl.dsp.exec_cmd(\"printf '%s' \\\"$PIKES_D258_ENV\\\" > {alias}\"))\n",
+        alias = shell_quote_path(&alias)
+    );
+    let mut adapter = EvalAdapter::spawn(&sess, "d258env", &config);
+    adapter.wait_log_contains("envs=1 env_rejected=0", "loaded config env");
+    let (press, _) = shortcut(&sess, MOD_SUPER, 28);
+    assert!(
+        press.contains("consumed"),
+        "initial configured alias chord: {press}"
+    );
+    wait_file_contains(&alias, "d258-secret-value", "initial config env applied");
+    assert!(!adapter.log_text().contains("d258-secret-value"));
+
+    // Accepted reload no longer declares hl.env; the previously configured
+    // value must remain visible to children launched after the reload.
+    let envless = format!(
+        "hl.bind(\"SUPER + RETURN\", hl.dsp.exec_cmd(\"printf '%s' \\\"$PIKES_D258_ENV\\\" > {alias}\"))\n",
+        alias = shell_quote_path(&alias)
+    );
+    adapter.reload("d258env2", &envless);
+    fs::remove_file(&alias).expect("remove alias proof before reload check");
+    let (press, _) = shortcut(&sess, MOD_SUPER, 28);
+    assert!(
+        press.contains("consumed"),
+        "configured alias chord after accepted reload: {press}"
+    );
+    wait_file_contains(
+        &alias,
+        "d258-secret-value",
+        "config env preserved across accepted reload",
+    );
+
+    // A rejected reload must keep the last-known-good env atomically.
+    let config_path = adapter.base.join("home/.config/lua-eval-contract.lua");
+    let errors = adapter.log_count("event reload_error");
+    fs::write(
+        &config_path,
+        "hl.env(\"PIKES_D258_ENV\", \"d258-rejected-value\")\nerror('boom')\n",
+    )
+    .expect("write rejected env config");
+    adapter.send_stdin("reload");
+    adapter.wait_log_count("event reload_error", errors + 1, "rejected reload");
+    fs::remove_file(&alias).expect("remove alias proof before rejected reload check");
+    let (press, _) = shortcut(&sess, MOD_SUPER, 28);
+    assert!(
+        press.contains("consumed"),
+        "configured alias chord after rejected reload: {press}"
+    );
+    wait_file_contains(
+        &alias,
+        "d258-secret-value",
+        "config env retained after rejected reload",
+    );
+    assert!(!adapter.log_text().contains("d258-rejected-value"));
+    sess.quit();
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[cfg(feature = "lab-hooks")]
+#[test]
 fn external_adapter_runtime_exec_rejects_invalid_and_locked_without_spawning() {
     let mut sess = SessionProc::launch_wm(1000, 3000, None);
     sess.wait_epoch_running(1, T);
