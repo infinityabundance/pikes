@@ -712,6 +712,7 @@ struct PendingEval {
     deadline: Instant,
     workspace: Option<usize>,
     placement: bool,
+    props_only: bool,
 }
 
 /// Lifecycle state of one bounded control-plane transaction record.

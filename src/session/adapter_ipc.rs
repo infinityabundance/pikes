@@ -35,7 +35,7 @@ use crate::core::bindings::{
 use crate::core::input::MAX_KEYS_DOWN;
 use crate::core::journal::{BindingTableOutcome, JournalEvent};
 use crate::core::wm::{
-    valid_window_tag, FullscreenMode, WindowPolicy, WmConfig, WorkspaceLayout,
+    valid_window_tag, FullscreenMode, IdleInhibitMode, WindowPolicy, WmConfig, WorkspaceLayout,
     MAX_SCROLLING_COLUMN_WIDTH, MAX_TOTAL_TAG_BYTES, MAX_WINDOW_BORDER, MAX_WINDOW_TAGS,
     MIN_SCROLLING_CONFIG_WIDTH, SCROLLING_WIDTH_SCALE,
 };
@@ -461,9 +461,10 @@ fn parse_policy_move(raw: &str) -> Option<(i32, i32)> {
 
 fn parse_policy_reply_line(line: &str) -> Option<PolicyReply> {
     let fields: Vec<&str> = line.split_whitespace().collect();
-    if !matches!(fields.len(), 12 | 14 | 15 | 16) || fields[0] != "policy" {
+    if !matches!(fields.len(), 12 | 14 | 15 | 16 | 21) || fields[0] != "policy" {
         return None;
     }
+    let extended = fields.len() == 21;
     let token = parse_positive(fields[1])?;
     let generation = parse_positive(fields[2])?;
     let tag_text = decode_hex_text(fields[3], MAX_TOTAL_TAG_BYTES, true)?;
@@ -561,10 +562,36 @@ fn parse_policy_reply_line(line: &str) -> Option<PolicyReply> {
     } else {
         false
     };
-    let deferred = if fields.len() == 16 {
+    let deferred = if fields.len() == 16 || extended {
         flag(fields[15])?
     } else {
         false
+    };
+    let opt_flag = |raw: &str| -> Option<Option<bool>> {
+        match raw {
+            "-" => Some(None),
+            "0" => Some(Some(false)),
+            "1" => Some(Some(true)),
+            _ => None,
+        }
+    };
+    let (no_follow_mouse, no_dim, idle_inhibit, keep_aspect_ratio, no_screen_share) = if extended {
+        (
+            opt_flag(fields[16])?.unwrap_or(false),
+            opt_flag(fields[17])?.unwrap_or(false),
+            match fields[18] {
+                "-" => IdleInhibitMode::None,
+                "none" => IdleInhibitMode::None,
+                "always" => IdleInhibitMode::Always,
+                "focus" => IdleInhibitMode::Focus,
+                "fullscreen" => IdleInhibitMode::Fullscreen,
+                _ => return None,
+            },
+            opt_flag(fields[19])?.unwrap_or(false),
+            opt_flag(fields[20])?.unwrap_or(false),
+        )
+    } else {
+        (false, false, IdleInhibitMode::None, false, false)
     };
     Some(PolicyReply {
         token,
@@ -580,6 +607,11 @@ fn parse_policy_reply_line(line: &str) -> Option<PolicyReply> {
             no_initial_focus,
             opacity,
             pinned,
+            no_follow_mouse,
+            no_dim,
+            idle_inhibit,
+            keep_aspect_ratio,
+            no_screen_share,
         },
         unsupported,
         deferred,
@@ -652,6 +684,8 @@ pub(super) struct AdapterBridge {
     policy_unsupported: u64,
     policy_replies_dropped: u64,
     policy_fallbacks: [u64; 9],
+    rules_changed: u64,
+    rules_props_changed: u64,
     policy_replies: VecDeque<PolicyReply>,
     malformed_policy_tokens: Vec<u64>,
     reload_pending: Option<PendingReload>,
@@ -715,6 +749,8 @@ impl AdapterBridge {
             policy_unsupported: 0,
             policy_replies_dropped: 0,
             policy_fallbacks: [0; 9],
+            rules_changed: 0,
+            rules_props_changed: 0,
             policy_replies: VecDeque::new(),
             malformed_policy_tokens: Vec::new(),
             reload_pending: None,
@@ -781,6 +817,14 @@ impl AdapterBridge {
 
     pub(super) fn take_malformed_policy_tokens(&mut self) -> Vec<u64> {
         std::mem::take(&mut self.malformed_policy_tokens)
+    }
+
+    pub(super) fn take_rules_changed(&mut self) -> u64 {
+        std::mem::take(&mut self.rules_changed)
+    }
+
+    pub(super) fn take_rules_props_changed(&mut self) -> u64 {
+        std::mem::take(&mut self.rules_props_changed)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -897,6 +941,8 @@ impl AdapterBridge {
 
     fn clear_connection_policy_state(&mut self) {
         self.rule_count = 0;
+        self.rules_changed = 0;
+        self.rules_props_changed = 0;
         self.policy_replies.clear();
         self.malformed_policy_tokens.clear();
     }
@@ -1734,6 +1780,7 @@ impl AdapterBridge {
                         | "end"
                         | "install"
                         | "policy"
+                        | "rules_changed"
                         | "reload_ok"
                         | "reload_error"
                 )
@@ -2044,6 +2091,13 @@ impl AdapterBridge {
             }
             Some("key") => self.handle_key_line(&parts),
             Some("policy") => self.handle_policy_reply(line),
+            Some("rules_changed") => {
+                if parts.len() == 1 {
+                    self.rules_changed = self.rules_changed.saturating_add(1);
+                } else if parts.len() == 2 && parts[1] == "reload" {
+                    self.rules_props_changed = self.rules_props_changed.saturating_add(1);
+                }
+            }
             Some("reload_error") => {
                 if let Some((token, reason)) = parse_reload_error(line) {
                     self.finish_reload_error(token, Some(reason));
@@ -2659,6 +2713,12 @@ impl SessionState {
                 .apply_config_env(self.adapter.active_env());
             self.clear_binding_input_state();
             self.fallback_all_pending_maps(PolicyFallback::Reload);
+        }
+        if self.adapter.take_rules_changed() > 0 {
+            self.request_window_policy_eval_all(false);
+        }
+        if self.adapter.take_rules_props_changed() > 0 {
+            self.request_window_policy_eval_all(true);
         }
         for token in self.adapter.take_malformed_policy_tokens() {
             self.fallback_pending_policy_token(token, PolicyFallback::Malformed);

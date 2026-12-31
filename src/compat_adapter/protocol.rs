@@ -394,6 +394,55 @@ pub struct RuleOpacity {
     pub inactive_override: bool,
 }
 
+/// Closed idle-inhibit rule modes accepted by the pinned Lua surface.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RuleIdleInhibit {
+    None,
+    Always,
+    Focus,
+    Fullscreen,
+}
+
+impl RuleIdleInhibit {
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "none" => Some(Self::None),
+            "always" => Some(Self::Always),
+            "focus" => Some(Self::Focus),
+            "fullscreen" => Some(Self::Fullscreen),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Always => "always",
+            Self::Focus => "focus",
+            Self::Fullscreen => "fullscreen",
+        }
+    }
+
+    pub fn as_u8(self) -> u8 {
+        match self {
+            Self::None => 0,
+            Self::Always => 1,
+            Self::Focus => 2,
+            Self::Fullscreen => 3,
+        }
+    }
+
+    pub fn from_u8(value: u8) -> Option<Self> {
+        match value {
+            0 => Some(Self::None),
+            1 => Some(Self::Always),
+            2 => Some(Self::Focus),
+            3 => Some(Self::Fullscreen),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RuleProps {
     pub float: Option<bool>,
@@ -409,6 +458,11 @@ pub struct RuleProps {
     pub size_expr: Option<(String, String)>,
     pub move_expr: Option<(String, String)>,
     pub pin: Option<bool>,
+    pub no_follow_mouse: Option<bool>,
+    pub no_dim: Option<bool>,
+    pub idle_inhibit: Option<RuleIdleInhibit>,
+    pub keep_aspect_ratio: Option<bool>,
+    pub no_screen_share: Option<bool>,
     pub unsupported: u32,
 }
 
@@ -1062,6 +1116,15 @@ fn parse_rule_bool(value: &str) -> Result<Option<bool>, String> {
     }
 }
 
+fn parse_rule_idle(value: &str) -> Result<Option<RuleIdleInhibit>, String> {
+    if value.is_empty() {
+        return Ok(None);
+    }
+    RuleIdleInhibit::parse(value)
+        .map(Some)
+        .ok_or_else(|| "invalid rule idle_inhibit".to_string())
+}
+
 fn parse_rule_size(value: &str) -> Result<Option<(u32, u32)>, String> {
     if value.is_empty() {
         return Ok(None);
@@ -1213,11 +1276,12 @@ fn parse_rule_expr_pair(value: &str) -> Result<Option<(String, String)>, String>
 }
 
 fn parse_rule_fields(fields: &[&str]) -> Result<WindowRule, String> {
-    if !matches!(fields.len(), 6 | 16 | 17 | 19 | 20 | 26) {
+    if !matches!(fields.len(), 6 | 16 | 17 | 19 | 20 | 26 | 31) {
         return Err("malformed shim rule record".to_string());
     }
     let field = |i: usize| unescape(fields[i], MAX_RULE_FIELD_BYTES);
-    let extended = fields.len() == 26;
+    let extended = fields.len() >= 26;
+    let has_extended_props = fields.len() == 31;
     let name = if extended {
         let name = unescape(fields[20], MAX_RULE_NAME_BYTES)?;
         if !name.is_empty() && !valid_rule_name(&name) {
@@ -1361,6 +1425,31 @@ fn parse_rule_fields(fields: &[&str]) -> Result<WindowRule, String> {
         } else {
             None
         },
+        no_follow_mouse: if has_extended_props {
+            parse_rule_bool(&text(26)?)?
+        } else {
+            None
+        },
+        no_dim: if has_extended_props {
+            parse_rule_bool(&text(27)?)?
+        } else {
+            None
+        },
+        idle_inhibit: if has_extended_props {
+            parse_rule_idle(&text(28)?)?
+        } else {
+            None
+        },
+        keep_aspect_ratio: if has_extended_props {
+            parse_rule_bool(&text(29)?)?
+        } else {
+            None
+        },
+        no_screen_share: if has_extended_props {
+            parse_rule_bool(&text(30)?)?
+        } else {
+            None
+        },
         unsupported,
     };
     Ok(WindowRule { props, ..rule })
@@ -1411,6 +1500,13 @@ pub struct PolicyResult {
     /// authority may perform one bounded deferred post-map re-evaluation with
     /// actual dimensions instead of guessing a coordinate or size.
     pub deferred: bool,
+    /// D234 closed rule properties; `None` means no matching rule specified
+    /// the property (legacy wire remains unchanged in that case).
+    pub no_follow_mouse: Option<bool>,
+    pub no_dim: Option<bool>,
+    pub idle_inhibit: Option<RuleIdleInhibit>,
+    pub keep_aspect_ratio: Option<bool>,
+    pub no_screen_share: Option<bool>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1845,6 +1941,27 @@ pub fn encode_policy_result(
         result.unsupported,
         u8::from(result.pinned),
     );
+    let has_ext = result.no_follow_mouse.is_some()
+        || result.no_dim.is_some()
+        || result.idle_inhibit.is_some()
+        || result.keep_aspect_ratio.is_some()
+        || result.no_screen_share.is_some();
+    if has_ext {
+        let opt_bool = |value: Option<bool>| match value {
+            Some(true) => "1",
+            Some(false) => "0",
+            None => "-",
+        };
+        let idle = result.idle_inhibit.map_or("-", RuleIdleInhibit::as_str);
+        return Ok(format!(
+            "{base} {} {} {} {idle} {} {}",
+            u8::from(result.deferred),
+            opt_bool(result.no_follow_mouse),
+            opt_bool(result.no_dim),
+            opt_bool(result.keep_aspect_ratio),
+            opt_bool(result.no_screen_share),
+        ));
+    }
     if result.deferred {
         Ok(format!("{base} 1"))
     } else {
@@ -1854,9 +1971,10 @@ pub fn encode_policy_result(
 
 pub fn parse_policy_result(line: &str) -> Result<(u64, u64, PolicyResult), String> {
     let fields: Vec<&str> = line.split_whitespace().collect();
-    if !matches!(fields.len(), 12 | 14 | 15 | 16) || fields[0] != "policy" {
+    if !matches!(fields.len(), 12 | 14 | 15 | 16 | 21) || fields[0] != "policy" {
         return Err("malformed policy result".to_string());
     }
+    let extended = fields.len() == 21;
     let token = parse_positive_u64(fields[1], "token")?;
     let generation = parse_positive_u64(fields[2], "generation")?;
     let tags = parse_policy_tags(&decode_hex_field(
@@ -1942,10 +2060,35 @@ pub fn parse_policy_result(line: &str) -> Result<(u64, u64, PolicyResult), Strin
     } else {
         false
     };
-    let deferred = if fields.len() == 16 {
+    let deferred = if fields.len() == 16 || extended {
         bool01(fields[15], "deferred")?
     } else {
         false
+    };
+    let opt_bool = |raw: &str, what: &str| -> Result<Option<bool>, String> {
+        match raw {
+            "-" => Ok(None),
+            "0" => Ok(Some(false)),
+            "1" => Ok(Some(true)),
+            _ => Err(format!("invalid policy {what}")),
+        }
+    };
+    let (no_follow_mouse, no_dim, idle_inhibit, keep_aspect_ratio, no_screen_share) = if extended {
+        (
+            opt_bool(fields[16], "no_follow_mouse")?,
+            opt_bool(fields[17], "no_dim")?,
+            match fields[18] {
+                "-" => None,
+                raw => Some(
+                    RuleIdleInhibit::parse(raw)
+                        .ok_or_else(|| "invalid policy idle_inhibit".to_string())?,
+                ),
+            },
+            opt_bool(fields[19], "keep_aspect_ratio")?,
+            opt_bool(fields[20], "no_screen_share")?,
+        )
+    } else {
+        (None, None, None, None, None)
     };
     let result = PolicyResult {
         tags,
@@ -1960,6 +2103,11 @@ pub fn parse_policy_result(line: &str) -> Result<(u64, u64, PolicyResult), Strin
         pinned,
         unsupported,
         deferred,
+        no_follow_mouse,
+        no_dim,
+        idle_inhibit,
+        keep_aspect_ratio,
+        no_screen_share,
     };
     validate_policy_result(&result)?;
     Ok((token, generation, result))
@@ -2336,7 +2484,7 @@ pub fn parse_runtime_rule(line: &str) -> Result<WindowRule, String> {
         return Err("malformed runtime rule".to_string());
     }
     let fields: Vec<&str> = line.split('\t').collect();
-    if fields.first() != Some(&"rule") || fields.len() != 26 {
+    if fields.first() != Some(&"rule") || !matches!(fields.len(), 26 | 31) {
         return Err("malformed runtime rule".to_string());
     }
     let rule = parse_rule_fields(&fields)?;

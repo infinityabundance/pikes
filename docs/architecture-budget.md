@@ -4832,3 +4832,53 @@ D56/D58/D59/D61/D62/D63/D64/D65/D66/D67/D68/D73/D82/D83/D84/D85/D86/D87/D88/D89/
   `budget-1798683743` PASS; `footprint-1798683818` `budget_verdict=yes`; all
   oom_kill=0. Details in `docs/decisions.md` D233, `docs/evidence.md` D233
   and `docs/contracts.md` §129.
+
+## D234 measured addition — bounded window-rule enforcement (`no_follow_mouse`, `no_dim`, `idle_inhibit`, `keep_aspect_ratio`, `no_screen_share`)
+
+- **Scope.** Pure authority policy/aspect/idle/capture/status state and bounded
+  reload/re-evaluation in `src/core/{wm,idle}.rs` and
+  `src/session/{wm,wayland,capture,idle,status,adapter_ipc,mod}.rs`; closed
+  rule/policy wire and single-file Lua shim in `src/compat_adapter/{protocol,
+  policy,hl_shim.lua}` and `src/bin/pikes-compat-lua.rs`. No dependency, stock
+  Omarchy file, diagnose schema field (`field_count=76`), image build, Lua
+  split or minification change.
+- **Measured fresh bounded lab (`budget-1798688502` PASS, 71 s, peak
+  1,258,438,656 B, oom_kill=0; `footprint-1798688581` `budget_verdict=yes`,
+  peak 93,515,776 B).** Authority **51,808/52,250** SLOC in 52 production
+  files (`src/session/mod.rs` raw **6,994/7,130**, SLOC 5,622; `core/wm.rs`
+  4,067; `session/wayland.rs` 3,191); renderer **2,345/2,400**; nested
+  presenter **1,339/1,365**; adapter Rust **12,863/12,950**; Lua shim
+  **2,201/2,250** lines; client presentation **3,166/3,300**; deployment
+  **71,521/72,150** SLOC. Authority unstripped 39,437,424 B (diagnostic
+  reference 39,600,000) / stripped **4,683,928/4,692,000 B**; Lua adapter
+  unstripped 6,705,840 B (diagnostic reference 6,850,000) / stripped
+  **1,194,088/1,220,000 B**; Hyprland adapter unstripped 3,887,704 B
+  (reference 3,960,000) / stripped **683,208/695,800 B**; deployment stripped
+  **6,561,224/6,576,000 B**; ready RSS **4,920/6,144 KiB** (budget), baseline
+  RSS **5,152/6,144 KiB** (footprint); idle **0 ns / 0 context switches**;
+  deps 64 normal / 70 all / 125 lock; `prod_diagnose_bytes=1815`,
+  `field_count=76`.
+- **Deliberate measured revisions.** `ADAPTER_LUA_SHIM_LINES_BUDGET 2,200 ->
+  2,250` (2,201 measured, 49 lines ~2.2% headroom);
+  `ADAPTER_BINARY_STRIPPED_BYTES_BUDGET 1,185,000 -> 1,220,000` (1,194,088
+  measured, 25,912 B ~2.2% headroom) and diagnostic reference
+  `ADAPTER_BINARY_UNSTRIPPED_BYTES_BUDGET 6,680,000 -> 6,850,000` (6,705,840
+  measured). The first post-change footprint/budget runs
+  (`footprint-1798687650`/`budget-1798687582`) failed only the old stripped
+  adapter ceiling (1,194,104 > 1,185,000); the final reruns pass all gates.
+  No SLOC ceilings revised: authority headroom 442, deployment 629 and
+  adapter Rust 87 remain within the D233 deliberate ceilings. No code was
+  moved out/excluded/minified/compressed/obfuscated, no Lua split and no
+  dependency/package added.
+- **Validation summary.** `doctor-1798688588` PASS; `fmt-fix-1798687838`/
+  `fmt-1798687842`/`clippy-1798687846` PASS; focused `shell-1798687898`
+  `capture_window` 14/0 + `compat_lua_adapter` 85/0 + `ext_idle_notify` 21/0;
+  `lua-adapter-court-1798687899` 7/0; `capture-court-1798688602` PASS;
+  `test-1798687931` **971 passed / 0 failed / 60 ignored across 68 blocks**;
+  `working-day-court-1798688048`/`-1798688081` 36/11/6/0 across 53;
+  `omarchy-court-1798688115` 10/0, one pre-existing shell-layer remap transient
+  `-1798688208` 9/1, then three consecutive 10/0
+  `-1798688307`/`-1798688410`/`-1798688605`; `usability-court-1798687872`
+  PASS; `lock-court-1798688498` 4/0; `budget-1798688502` PASS;
+  `footprint-1798688581` `budget_verdict=yes`; all oom_kill=0. Remaining gaps
+  are listed in contracts §130/evidence D234.

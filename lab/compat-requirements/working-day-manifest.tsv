@@ -57,9 +57,10 @@ window_management_day	PASS	wm	required	Implemented	Implemented	Not applicable	-
 window_pop	PASS	wm	required	Implemented	Implemented	Not applicable	-
 window_pop_legacy_fallback	SKIP	compat	deferred_capability	Missing	Missing	Not applicable	stock legacy pin/togglefloating/resizeactive/moveactive/centerwindow/alterzorder/tagwindow fallbacks run only after primary batch failure and are not accepted by the closed shim
 window_rule_deferred	PASS	wm	required	Implemented	Implemented	Not applicable	-
+window_rule_enforcement	PASS	wm	required	Implemented	Implemented	Not applicable	-
 window_rule_expressions	PASS	wm	required	Implemented	Implemented	Not applicable	-
 window_rule_policy	PASS	wm	required	Implemented	Implemented	Not applicable	-
-window_rule_unsupported	SKIP	wm	deferred_capability	Partial	Partial	Not applicable	monitor-relative size/move expressions and pin are proven elsewhere while idle_inhibit, rounding/no_shadow/no_anim/keep_aspect_ratio/no_screen_share/no_focus, xwayland/content matches and workspace/titlebar/hyprbars fields remain omitted and counted by the adapter; opacity rules are proven in window_transparency_toggle
+window_rule_unsupported	SKIP	wm	deferred_capability	Partial	Partial	Not applicable	monitor-relative size/move expressions and pin are proven in window_rule_expressions; no_follow_mouse, no_dim, idle_inhibit, keep_aspect_ratio and no_screen_share are proven in window_rule_enforcement while rounding/no_shadow/no_anim/no_blur/no_glow/no_wobble/no_focus/decorate/focus_on_activate/stay_focused/suppress_event/scroll_touchpad/xwayland/content/float/fullscreen/pin matches and workspace/titlebar/hyprbars fields remain omitted and counted by the adapter (never approximated); opacity rules are proven in window_transparency_toggle
 window_transparency_toggle	PASS	wm	required	Implemented	Implemented	Not applicable	-
 window_width_notification	BLOCKED	notifications	external_environment	Environment blocked	Missing	Environment blocked	no session/user D-Bus and notify-send absent from the pinned lab image; notification integration is not implemented; stock omarchy-hyprland-window-width save calls unguarded omarchy-notification-send which fails after writing the width state file; geometry dispatch restore is proven in pinned_window_scripts
 worker_recovery	PASS	wm	required	Implemented	Implemented	Not applicable	-

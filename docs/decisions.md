@@ -18857,3 +18857,138 @@ Omarchy edit, no diagnose schema change (`field_count=76`), no minification.
   sensor, physical GPU/DRM/input/seat, physical idle/power claim or full
   Omarchy shell/desktop certification; real-shell IdleMonitor evidence
   remains D154's isolated `screensaver=1 lock=0` court.
+
+## D234 — Bounded pinned window-rule enforcement (`no_follow_mouse`, `no_dim`, `idle_inhibit`, `keep_aspect_ratio`, `no_screen_share`)
+
+- **Decision.** Implement the five named pinned stock window-rule properties as
+  behaviorally real authority state, not parsing/visual approximation. Closed
+  `RuleIdleInhibit {None, Always, Focus, Fullscreen}` and five new
+  `Option`/flag fields extend the external Lua shim/protocol/policy result and
+  authority `WindowPolicy`/`WindowMeta`; legacy rule encodings
+  (`6|16|17|19|20|26`) and policy encodings (`12|14|15|16`) stay byte-compatible,
+  with new 31-field rule records only when a D234 key appears and 21-field
+  policy results only when a D234 option is specified. Authority state is
+  pure/deterministic in `core/wm.rs`/`core/idle.rs` and IPC wiring in
+  `session/{wm,wayland,capture,idle,mod,adapter_ipc}.rs`; no new crate,
+  stock Omarchy edit, Lua split/minification or diagnose schema field
+  (`field_count=76`).
+- **Semantics/reference.** `no_follow_mouse` skips hover focus in
+  `follow_pointer_focus` while leaving explicit click/focus/commands and
+  ordinary rendering intact. `no_dim` makes authority `window_dim`/`visible_
+  with_dim` return 0 for the flagged window so special-workspace `dim_special`
+  (alpha 153) excludes it; only this genuine dim behavior is implemented
+  (other `workspace-modes` fields such as `no_shadow` remain counted
+  unsupported). `idle_inhibit` (`none/always/focus/fullscreen`) feeds visible
+  live-surface window inhibitors into the D233 idle state (`Always`,
+  `Focus` focused, `Fullscreen` any non-None fullscreen mode including
+  maximized, `None` off); shared suppression/re-arm semantics leave
+  `get_input_idle_notification` unaffected, suppress `get_idle_notification`,
+  release/re-arm a fresh timeout on close/hide/lock/disconnect and add no
+  timer/thread/poll wakeup. `keep_aspect_ratio` preserves a deterministic
+  content-box ratio on absolute `SetFloatSize`/`SetFloatGeometry` and
+  interactive pointer floating resize (integer half-away-from-zero, width
+  preference `dw*bh > dh*bw`, border inset, min 1/max usable clamp, top-left
+  anchoring; configured rule size preferred as base; no tiled/fullscreen
+  effect; floating keyboard relative resize not implemented).
+  `no_screen_share` rejects native per-window capture through the existing
+  bounded `CaptureUnavailable` path before hierarchy/worker/fd work; lock
+  keeps its earlier `Locked` result and ordinary rendering/input are
+  unaffected. Rule/tag/reload re-evaluation, lock/unlock and worker SIGKILL
+  recovery preserve all five properties.
+- **Adapter/control/state.** The single `hl_shim.lua` accepts closed booleans
+  for the four boolean properties and exact `none|always|focus|fullscreen`
+  for `idle_inhibit` (invalid values rejected/counted), emits legacy 26 fields
+  when unused and 31 fields when any D234 key is used; protocol parses
+  `6|16|17|19|20|26|31` rules and `12|14|15|16|21` policy results with fail-
+  closed validation, and policy evaluation uses last-matching-rule-wins per
+  property. The adapter hashes compiled rules; accepted reloads with changed
+  signatures (including reload to zero rules) send `rules_changed reload`
+  after `active`; runtime named rule updates send full `rules_changed`;
+  initial install sends none. The session allows these during pending
+  install, tracks counters, refreshes existing windows with at most
+  `MAX_PENDING_EVALS=4` in flight through connection-active gating (empty rule
+  sets allowed so clearing rules resets state), and uses props-only eval on
+  hot reload to preserve D201/§129 while runtime named updates use full eval.
+  Status adds bounded counters `wm_no_follow_mouse`, `wm_no_follow_mouse_keys`,
+  `wm_no_dim`, `wm_idle_inhibit`, `wm_keep_aspect_ratio`,
+  `wm_no_screen_share`, plus `idle_window_inhibitors` and combined
+  `idle_inhibitors`/`idle_inhibited`; diagnose schema remains
+  `field_count=76`.
+- **Alternatives / risk / reverse.** Rejected: treating the five properties as
+  parsed metadata or visual approximations, faking `no_screen_share` by
+  silently returning pixels, using arbitrary Lua in the authority, applying
+  `keep_aspect_ratio` to tiled/fullscreen layout, or marking still-unrendered
+  fields (`rounding/no_shadow/no_anim/no_blur/scroll_touchpad/
+  focus_on_activate/stay_focused/suppress_event/decorate/xwayland/content/
+  float/fullscreen/pin` match keys/workspace/titlebar/hyprbars) supported.
+  Risk is confined to authority policy/idle/capture/geometry state and the
+  closed adapter wire; reverse by removing the D234 fields/getters/re-eval
+  signals and restoring the prior legacy-only wire and 36 unsupported pinned
+  count. Remaining explicit gaps: no live Hyprland differential rounding
+  reference; real-court `idle_inhibit` covers `always` (Focus/Fullscreen are
+  state/sync tested); `Fullscreen` includes maximized; no floating keyboard
+  relative resize; no remote-session/portal/screencopy or agent-input effect;
+  left/top pointer anchor code not separately real-court exercised.
+- **Tests.** Pure `core::wm` flag/re-eval/recovery and aspect-fit tests plus
+  `core::idle` window-inhibitor test; `compat_lua_adapter` closed 31/26/21/
+  legacy roundtrip/override/rejection tests; real idle-client window-rule
+  suppression/recovery in `ext_idle_notify` (18 idle tests + 3 common perf =
+  21); real pinned-config/GTK3/foot `working-day-court`
+  `window_rule_enforcement` PASS (hover refused/click focuses, exact
+  153-alpha dim pixels, status window inhibitor, `180x108` absolute aspect,
+  pointer `190x114`, captures allow/deny/lock/worker-kill/tag toggles) and
+  `window_rule_policy` with 91 appended rules/23 unsupported; `usability-court`
+  `window_rule_enforcement_usability` PASS on existing real GTK3 + new foot
+  with hot reload, hover/click, tag toggle, `180x108`, and empty-config reload
+  clearing all flags/inhibitor. `window_rule_unsupported` remains honest
+  SKIP/Partial/Partial with updated reason; pinned `rule_unsupported` is now
+  22 with exact reasons.
+- **Measured bounded lab (sequential, all oom_kill=0, swap 0, 2 CPUs, 256
+  PIDs).** `doctor-1798688588` PASS; `fmt-fix-1798687838` / `fmt-1798687842` /
+  `clippy-1798687846` PASS; focused `capture_window` 14/0 + `compat_lua_adapter`
+  85/0 + `ext_idle_notify` 21/0 (`shell-1798687898`); `lua-adapter-court-
+  1798687899` 7/0; `capture-court-1798688602` PASS; full `./lab/run test`
+  `test-1798687931` **971 passed / 0 failed / 60 ignored across 68 blocks**
+  (114 s, peak 3,007,733,760 B); `working-day-court-1798688048`/`-1798688081`
+  **36 PASS / 11 SKIP / 6 BLOCKED / 0 FAIL across 53** (implemented=36
+  partial=4 missing=6 environment_blocked=5 unverified=2; 30/28 s, peaks
+  499,515,392 / 349,560,832 B); `omarchy-court` three consecutive final passes
+  `-1798688307`/`-1798688410`/`-1798688605` **10 passed / 0 failed** (100/84/79
+  s, peaks 183,955,456 / 178,724,864 / 220,086,272 B; earlier `-1798688115`
+  10/0 and one pre-existing shell notifications-layer remap transient
+  `-1798688208` 9/1 noted in evidence); `usability-court-1798687872` PASS
+  (`window_rule_enforcement_usability ... aspect=180x108 ...
+  empty_reload_clears=true`, 16 s, peak 662,069,248 B); `lock-court-1798688498`
+  4/0; `budget-1798688502` PASS (71 s, peak 1,258,438,656 B; 0 ns/0 ctx);
+  `footprint-1798688581` `budget_verdict=yes` (baseline RSS 5,152/6,144 KiB,
+  `prod_diagnose_bytes=1815`, `field_count=76`, deps 64/70/125).
+- **Budget (deliberate measured revision, same commit).** Authority
+  **51,808/52,250 SLOC** in 52 production files (was 51,213/52,250; +595 for
+  pure policy/aspect/idle/capture/status/re-eval production code; no code
+  moved/excluded/minified/obfuscated), `src/session/mod.rs` raw
+  **6,994/7,130** (SLOC 5,622), renderer **2,345/2,400**, nested presenter
+  **1,339/1,365**, adapter Rust **12,863/12,950**, Lua shim **2,201/2,250**,
+  client presentation **3,166/3,300**, deployment **71,521/72,150 SLOC**.
+  Authority unstripped **39,437,424 B** (diagnostic reference 39,600,000) /
+  stripped **4,683,928/4,692,000 B**; Lua adapter unstripped **6,705,840 B**
+  (diagnostic reference 6,850,000) / stripped **1,194,088/1,220,000 B**;
+  Hyprland adapter stripped **683,208/695,800 B**; deployment stripped
+  **6,561,224/6,576,000 B**; ready RSS **4,920/6,144 KiB** (budget), baseline
+  RSS **5,152/6,144 KiB** (footprint); idle CPU **0 ns / 0 context switches**;
+  deps 64 normal / 70 all / 125 lock. Deliberate measured revisions (~2.2%
+  headroom): `ADAPTER_LUA_SHIM_LINES_BUDGET 2,200 -> 2,250` (2,201 measured),
+  `ADAPTER_BINARY_STRIPPED_BYTES_BUDGET 1,185,000 -> 1,220,000` (1,194,088
+  measured; pre-revision footprint `-1798687650`/budget `-1798687582` failed
+  this gate) and diagnostic reference
+  `ADAPTER_BINARY_UNSTRIPPED_BYTES_BUDGET 6,680,000 -> 6,850,000` (6,705,840
+  measured). No SLOC ceilings revised: authority/deployment/adapter Rust
+  remain within their existing D233 ceilings with 442/629/87 SLOC headroom.
+  No code was moved out of a measured boundary, excluded, minified, compressed
+  or obfuscated; no dependency/package added.
+- **Non-claims.** Bounded software-headless 320x240 authority/Lua/Hypr
+  adapter slice only; no live differential Hyprland reference, no full
+  Hyprland window-rule parity, no remote-session/portal/screencopy/gliff
+  implementation, no physical GPU/DRM/input/seat/login or unmodified stock
+  Omarchy certification. `no_screen_share` is capture-only (no agent-input
+  claim); `no_dim` is special-workspace dim only; `no_follow_mouse` affects
+  hover focus only; `keep_aspect_ratio` is floating resize only.

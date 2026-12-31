@@ -29,7 +29,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use common::capture::{array_field, bool_field, str_field, u64_field};
+use common::capture::{
+    array_field, assert_capture_error, bool_field, capture_raw, capture_request_json, parse_ppm_p6,
+    str_field, u64_field,
+};
 use common::{
     dim_color, expected_empty_output, parse_layer_layout, parse_usable_area, parse_wm_layout,
     wait_until, FixtureClient, LayerLayoutEntry, LockFixtureClient, SessionProc, WmLayoutEntry,
@@ -3603,11 +3606,15 @@ fn run_main_working_day(lines: &mut Vec<String>) {
     let pikes_bin = std::fs::canonicalize(std::path::PathBuf::from(env!("CARGO_BIN_EXE_pikes")))
         .expect("canonical pikes binary");
     let controllers = vec![format!("{},input", pikes_bin.display())];
+    let capture_controller =
+        std::fs::canonicalize(std::env::current_exe().expect("working-day test executable"))
+            .expect("canonical capture controller");
     let (wl_copy, wl_paste, clipboard_allowlist) = pinned_clipboard_tool_paths();
-    let mut sess = SessionProc::launch_with_input_source_wm_controllers_and_data_control(
+    let mut sess = SessionProc::launch_with_input_source_wm_controllers_capture_and_data_control(
         1000,
         3000,
         &controllers,
+        &[capture_controller],
         &clipboard_allowlist,
     );
     sess.wait_epoch_running(1, T);
@@ -5952,7 +5959,17 @@ hl.window_rule({ match = { class = \"rule-tile\" }, float = true, tag = \"+rule-
 hl.window_rule({ match = { class = \"rule-tile\" }, tile = true })\n\
 hl.window_rule({ match = { class = \"rule-full\" }, fullscreen = true, tag = \"+rule-full-tag\" })\n\
 hl.window_rule({ match = { class = \"rule-max\" }, maximize = true, tag = \"+rule-max-tag\" })\n\
-hl.window_rule({ match = { class = \"rule-unsupported\" }, size = { \"(monitor_h*0.5)\", \"(monitor_w*0.5)\" }, move = { \"(monitor_w-window_w-40)\", \"40\" }, pin = true, idle_inhibit = \"always\", no_anim = true, tag = \"+rule-unsupported-tag\" })\n";
+hl.window_rule({ match = { class = \"rule-unsupported\" }, size = { \"(monitor_h*0.5)\", \"(monitor_w*0.5)\" }, move = { \"(monitor_w-window_w-40)\", \"40\" }, pin = true, idle_inhibit = \"always\", no_anim = true, tag = \"+rule-unsupported-tag\" })\n\
+hl.window_rule({ match = { class = \"d234-nofollow\" }, float = true, move = { 4, 4 }, size = { 100, 80 }, border_size = 0, no_follow_mouse = true, tag = \"+d234-nofollow\" })\n\
+hl.window_rule({ match = { class = \"d234-nodim\" }, float = true, move = { 4, 120 }, size = { 100, 80 }, border_size = 0, no_dim = true, tag = \"+d234-nodim\" })\n\
+hl.window_rule({ match = { class = \"d234-idle\" }, float = true, move = { 216, 4 }, size = { 100, 80 }, border_size = 0, idle_inhibit = \"always\", tag = \"+d234-idle\" })\n\
+hl.window_rule({ match = { class = \"d234-aspect\" }, float = true, move = { 110, 110 }, size = { 200, 120 }, border_size = 0, keep_aspect_ratio = true, tag = \"+d234-aspect\" })\n\
+hl.window_rule({ match = { class = \"d234-noshare\" }, float = true, move = { 110, 4 }, size = { 100, 80 }, border_size = 0, no_screen_share = true, tag = \"+d234-noshare\" })\n\
+hl.window_rule({ match = { tag = \"d234-relax\" }, no_follow_mouse = false })\n\
+hl.window_rule({ match = { tag = \"d234-undim\" }, no_dim = false })\n\
+hl.window_rule({ match = { tag = \"d234-unidle\" }, idle_inhibit = \"none\" })\n\
+hl.window_rule({ match = { tag = \"d234-noaspect\" }, keep_aspect_ratio = false })\n\
+hl.window_rule({ match = { tag = \"d234-share\" }, no_screen_share = false })\n";
     let pinned_rules_config = fs::read_to_string(&lua_fx.config).expect("read pinned config copy");
     fs::write(
         &lua_fx.config,
@@ -5968,7 +5985,7 @@ hl.window_rule({ match = { class = \"rule-unsupported\" }, size = { \"(monitor_h
     sess.wait_status(
         |s| {
             s.get("bindings_generation") == Some(&"2".to_string())
-                && s.get("adapter_rules") == Some(&"81".to_string())
+                && s.get("adapter_rules") == Some(&"91".to_string())
         },
         T,
         "rule policy adapter ready",
@@ -5981,10 +5998,15 @@ hl.window_rule({ match = { class = \"rule-unsupported\" }, size = { \"(monitor_h
         .unwrap_or("event rule_unsupported total=0")
         .to_string();
     assert!(
-        unsupported_line.contains("total=38")
+        unsupported_line.contains("total=23")
             && !unsupported_line.contains(",pin:")
             && !unsupported_line.contains("size_expression")
-            && !unsupported_line.contains("move_expression"),
+            && !unsupported_line.contains("move_expression")
+            && !unsupported_line.contains("idle_inhibit")
+            && !unsupported_line.contains("keep_aspect_ratio")
+            && !unsupported_line.contains("no_dim")
+            && !unsupported_line.contains("no_follow_mouse")
+            && !unsupported_line.contains("no_screen_share"),
         "unsupported rule property report: {unsupported_line}"
     );
     assert!(
@@ -6294,13 +6316,536 @@ hl.window_rule({ match = { class = \"rule-unsupported\" }, size = { \"(monitor_h
     foot_full.terminate();
     foot_max.terminate();
     lines.push(format!(
-        "scenario=window_rule_policy result=PASS claim=pikes_only adapter=pikes-compat-lua+lua-5.5.1 rules=81 real=gtk3-{gtk_version},foot-{foot_version} float_center_size_border0=60,60,200x120 move_size_border0=20,30,180x100 tile_forces_tiled=12,12,296x216 fullscreen_initial=0,0,320x240 maximize_initial=10,10,300x220 tags_authority=true border0_pixel_oracle=true worker_kill_preserved=true worker_pid_changed=true frame_exact=true rule_unsupported_total={} ms={}",
+        "scenario=window_rule_policy result=PASS claim=pikes_only adapter=pikes-compat-lua+lua-5.5.1 rules=91 real=gtk3-{gtk_version},foot-{foot_version} float_center_size_border0=60,60,200x120 move_size_border0=20,30,180x100 tile_forces_tiled=12,12,296x216 fullscreen_initial=0,0,320x240 maximize_initial=10,10,300x220 tags_authority=true border0_pixel_oracle=true worker_kill_preserved=true worker_pid_changed=true frame_exact=true rule_unsupported_total={} ms={}",
         unsupported_total,
         t_rules.elapsed().as_millis()
     ));
     lines.push(
-        "scenario=window_rule_unsupported result=SKIP reason=monitor-relative size/move expressions and pin are evaluated and proven in window_rule_expressions; idle_inhibit, rounding/no_shadow/no_anim/keep_aspect_ratio/no_screen_share/no_focus, xwayland/content matches and workspace/titlebar/hyprbars fields remain omitted and counted by the adapter (never approximated); opacity rules are evaluated and proven in window_transparency_toggle claim=pikes_only".to_string(),
+        "scenario=window_rule_unsupported result=SKIP reason=monitor-relative size/move expressions, pin, no_follow_mouse, no_dim, idle_inhibit, keep_aspect_ratio and no_screen_share are evaluated and proven; rounding/no_shadow/no_anim/no_blur/no_glow/no_wobble/no_focus/decorate/focus_on_activate/stay_focused/suppress_event/scroll_touchpad/xwayland/content/float/fullscreen/pin matches, unsupported match keys and workspace/titlebar/hyprbars fields remain omitted and counted by the adapter (never approximated); opacity rules are evaluated and proven in window_transparency_toggle claim=pikes_only".to_string(),
     );
+
+    // --- D234: bounded window-rule enforcement subset (real pinned config + foot) ---
+    let t_d234 = Instant::now();
+    wait_until(
+        || {
+            inspect_workspace(&sess)
+                .field("windows")
+                .and_then(JsonValue::as_array)
+                .is_some_and(|w| w.is_empty())
+        },
+        T,
+        "D234 clean workspace",
+    )
+    .expect("D234 clean workspace");
+    wait_quiet(&sess, "D234 pre-scenario quiet");
+    let mut d_nf = spawn_terminal_keys_app(&sess, &terminal_bin, "d234-nf", Some("d234-nofollow"));
+    wait_terminal_ready(&mut d_nf, APP_T);
+    let nf_key = str_field(&wait_window(&sess, "d234-nofollow", APP_T), "key").to_string();
+    let mut d_nd = spawn_terminal_keys_app(&sess, &terminal_bin, "d234-nd", Some("d234-nodim"));
+    wait_terminal_ready(&mut d_nd, APP_T);
+    let nd_key = str_field(&wait_window(&sess, "d234-nodim", APP_T), "key").to_string();
+    let mut d_idle = spawn_terminal_keys_app(&sess, &terminal_bin, "d234-idle", Some("d234-idle"));
+    wait_terminal_ready(&mut d_idle, APP_T);
+    let idle_key = str_field(&wait_window(&sess, "d234-idle", APP_T), "key").to_string();
+    let mut d_aspect =
+        spawn_terminal_keys_app(&sess, &terminal_bin, "d234-aspect", Some("d234-aspect"));
+    wait_terminal_ready(&mut d_aspect, APP_T);
+    let aspect_key = str_field(&wait_window(&sess, "d234-aspect", APP_T), "key").to_string();
+    let mut d_ns = spawn_terminal_keys_app(&sess, &terminal_bin, "d234-ns", Some("d234-noshare"));
+    wait_terminal_ready(&mut d_ns, APP_T);
+    let ns_key = str_field(&wait_window(&sess, "d234-noshare", APP_T), "key").to_string();
+
+    let wait_d234_geom = |key: &str, expected: (i32, i32, u32, u32), what: &str| {
+        let key = key.to_string();
+        sess.wait_status(
+            move |s| parse_wm_layout(s).is_ok_and(|l| layout_geom(&l, &key) == Some(expected)),
+            T,
+            what,
+        );
+    };
+    wait_d234_geom(
+        &nf_key,
+        (4, 4, 100, 80),
+        "D234 no_follow_mouse rule geometry",
+    );
+    wait_d234_geom(&nd_key, (4, 120, 100, 80), "D234 no_dim rule geometry");
+    wait_d234_geom(
+        &idle_key,
+        (216, 4, 100, 80),
+        "D234 idle_inhibit rule geometry",
+    );
+    wait_d234_geom(
+        &aspect_key,
+        (110, 110, 200, 120),
+        "D234 keep_aspect_ratio initial geometry",
+    );
+    wait_d234_geom(
+        &ns_key,
+        (110, 4, 100, 80),
+        "D234 no_screen_share rule geometry",
+    );
+    let d234_state = sess.ctl("omarchy-state");
+    for (key, tag) in [
+        (&nf_key, "d234-nofollow*"),
+        (&nd_key, "d234-nodim*"),
+        (&idle_key, "d234-idle*"),
+        (&aspect_key, "d234-aspect*"),
+        (&ns_key, "d234-noshare*"),
+    ] {
+        assert!(
+            state_window_tags(&d234_state, key).contains(&tag.to_string()),
+            "D234 rule tag {tag} missing for {key}"
+        );
+    }
+    let d234_id = |key: &str| -> u64 {
+        let ws = inspect_workspace(&sess);
+        u64_field(window_by_key(&ws, key), "window_id")
+    };
+    let nf_id = d234_id(&nf_key);
+    let nd_id = d234_id(&nd_key);
+    let idle_id = d234_id(&idle_key);
+    let aspect_id = d234_id(&aspect_key);
+    let ns_id = d234_id(&ns_key);
+    let wait_rule_eval = |before: u64, what: &str| {
+        sess.wait_status(
+            move |s| status_u64(s, "adapter_policy_eval_ok") > before,
+            T,
+            what,
+        )
+    };
+
+    // no_follow_mouse: hover does not focus, click and explicit focus do;
+    // dynamic tag re-eval disables then restores it.
+    focus_window_key(&sess, &ns_key);
+    wait_focus(&sess, &ns_key, "D234 focus ns before nofollow hover");
+    broker.pointer_move(50, 50);
+    sess.wait_status(
+        |s| s.get("pointer_focus") == Some(&nf_key),
+        T,
+        "D234 pointer focus over no_follow_mouse window",
+    );
+    wait_quiet(&sess, "D234 nofollow hover quiet");
+    assert_eq!(
+        sess.status()["wm_focus"],
+        ns_key,
+        "hover must not focus no_follow_mouse window"
+    );
+    assert_eq!(sess.status()["keyboard_focus"], ns_key);
+    broker.pointer_click(50, 50);
+    sess.wait_status(
+        |s| s.get("wm_focus") == Some(&nf_key) && s.get("keyboard_focus") == Some(&nf_key),
+        T,
+        "D234 explicit click focuses no_follow_mouse window",
+    );
+    let relax_before = status_u64(&sess.status(), "adapter_policy_eval_ok");
+    ctl_ok(&sess, &format!("omarchy-tag-window {nf_id} +d234-relax"));
+    wait_rule_eval(relax_before, "D234 relax tag eval");
+    assert!(
+        state_window_tags(&sess.ctl("omarchy-state"), &nf_key).contains(&"d234-relax".to_string())
+    );
+    focus_window_key(&sess, &ns_key);
+    broker.pointer_move(2, 2);
+    wait_quiet(&sess, "D234 pointer park before relaxed hover");
+    broker.pointer_move(50, 50);
+    sess.wait_status(
+        |s| s.get("wm_focus") == Some(&nf_key) && s.get("pointer_focus") == Some(&nf_key),
+        T,
+        "D234 tag-disabled no_follow_mouse follows hover",
+    );
+    let relax_clear = status_u64(&sess.status(), "adapter_policy_eval_ok");
+    ctl_ok(&sess, &format!("omarchy-tag-window {nf_id} -d234-relax"));
+    wait_rule_eval(relax_clear, "D234 relax removal eval");
+    assert!(
+        !state_window_tags(&sess.ctl("omarchy-state"), &nf_key).contains(&"d234-relax".to_string())
+    );
+    focus_window_key(&sess, &ns_key);
+    broker.pointer_move(2, 2);
+    wait_quiet(&sess, "D234 pointer park before restored hover");
+    broker.pointer_move(50, 50);
+    sess.wait_status(
+        |s| s.get("pointer_focus") == Some(&nf_key),
+        T,
+        "D234 pointer focus after nofollow restore",
+    );
+    wait_quiet(&sess, "D234 restored nofollow hover quiet");
+    assert_eq!(
+        sess.status()["wm_focus"],
+        ns_key,
+        "removed tag restores no_follow_mouse"
+    );
+
+    // keep_aspect_ratio: absolute resize, tag disable/re-enable, interactive
+    // right-border pointer resize with deterministic content-box rounding.
+    ctl_ok(&sess, &format!("omarchy-float-resize {aspect_id} 180 100"));
+    wait_d234_geom(
+        &aspect_key,
+        (110, 110, 180, 108),
+        "D234 aspect absolute resize",
+    );
+    let noaspect_before = status_u64(&sess.status(), "adapter_policy_eval_ok");
+    ctl_ok(
+        &sess,
+        &format!("omarchy-tag-window {aspect_id} +d234-noaspect"),
+    );
+    wait_rule_eval(noaspect_before, "D234 noaspect tag eval");
+    ctl_ok(&sess, &format!("omarchy-float-resize {aspect_id} 180 100"));
+    wait_d234_geom(
+        &aspect_key,
+        (110, 110, 180, 100),
+        "D234 disabled aspect exact resize",
+    );
+    let aspect_on_before = status_u64(&sess.status(), "adapter_policy_eval_ok");
+    ctl_ok(
+        &sess,
+        &format!("omarchy-tag-window {aspect_id} -d234-noaspect"),
+    );
+    wait_rule_eval(aspect_on_before, "D234 aspect restore eval");
+    broker.pointer_move(293, 161);
+    broker.pointer_button(BTN_RIGHT, true);
+    broker.pointer_move(303, 171);
+    wait_d234_geom(
+        &aspect_key,
+        (110, 110, 190, 114),
+        "D234 aspect pointer resize exact geometry",
+    );
+    broker.pointer_button(BTN_RIGHT, false);
+    sess.wait_status(
+        |s| s.get("pointer_buttons").is_some_and(|v| v == "0"),
+        T,
+        "D234 pointer resize release",
+    );
+    wait_quiet(&sess, "D234 aspect resize quiet");
+
+    // no_screen_share: native capture denied explicitly, tag override allows,
+    // tag removal denies again; ordinary aspect window capture still works.
+    let ns_denied = capture_raw(&sess.runtime_dir, &capture_request_json(ns_id, None, None));
+    assert_capture_error(&ns_denied, "capture_unavailable");
+    let aspect_capture = capture_raw(
+        &sess.runtime_dir,
+        &capture_request_json(aspect_id, None, None),
+    );
+    assert!(bool_field(&aspect_capture.value, "ok"));
+    let aspect_image = aspect_capture.image.as_ref().expect("aspect capture image");
+    let (aw, ah, _) = parse_ppm_p6(aspect_image).expect("aspect capture PPM");
+    assert!(aw > 0 && ah > 0, "captured aspect window has pixels");
+    assert_eq!(u64_field(&aspect_capture.value, "width"), u64::from(aw));
+    assert_eq!(u64_field(&aspect_capture.value, "height"), u64::from(ah));
+    let share_before = status_u64(&sess.status(), "adapter_policy_eval_ok");
+    ctl_ok(&sess, &format!("omarchy-tag-window {ns_id} +d234-share"));
+    wait_rule_eval(share_before, "D234 share tag eval");
+    wait_until(
+        || {
+            let reply = capture_raw(&sess.runtime_dir, &capture_request_json(ns_id, None, None));
+            bool_field(&reply.value, "ok")
+        },
+        T,
+        "D234 no_screen_share tag override allows capture",
+    )
+    .expect("D234 no_screen_share tag override allows capture");
+    let share_remove = status_u64(&sess.status(), "adapter_policy_eval_ok");
+    ctl_ok(&sess, &format!("omarchy-tag-window {ns_id} -d234-share"));
+    wait_rule_eval(share_remove, "D234 share removal eval");
+    let ns_denied = capture_raw(&sess.runtime_dir, &capture_request_json(ns_id, None, None));
+    assert_capture_error(&ns_denied, "capture_unavailable");
+
+    // no_dim + idle_inhibit with a visible special workspace: exact 153 dim
+    // on normal windows, undimmed no_dim and special windows.
+    broker.pointer_move(2, 239);
+    wait_quiet(&sess, "D234 pre-special pixels quiet");
+    let d234_pixel_at = |pixels: &[u8], x: usize, y: usize| -> [u8; 4] {
+        let i = (y * OUTPUT_WIDTH as usize + x) * 4;
+        pixels[i..i + 4].try_into().expect("D234 pixel")
+    };
+    let (_, d234_before_special) =
+        wait_stable_pixels(&sess, 1, STEP_BOUND, |_| true, "D234 pre-special pixels");
+    let nf_px = d234_pixel_at(&d234_before_special, 50, 50);
+    let nd_px = d234_pixel_at(&d234_before_special, 50, 160);
+    let idle_px = d234_pixel_at(&d234_before_special, 270, 50);
+    let aspect_px = d234_pixel_at(&d234_before_special, 200, 180);
+    ctl_ok(
+        &sess,
+        &format!("omarchy-move-window {idle_id} special:d234spec follow"),
+    );
+    sess.wait_status(
+        |s| {
+            s.get("wm_special_active").map(String::as_str) == Some("d234spec")
+                && s.get("idle_window_inhibitors").map(String::as_str) == Some("1")
+                && s.get("idle_inhibited").map(String::as_str) == Some("1")
+        },
+        T,
+        "D234 special active with idle inhibitor",
+    );
+    wait_quiet(&sess, "D234 special quiet");
+    wait_until(
+        || {
+            sess.read_output().is_some_and(|(_, pixels)| {
+                d234_pixel_at(&pixels, 50, 160) == nd_px
+                    && d234_pixel_at(&pixels, 50, 50) == dim_color(nf_px, 153)
+                    && d234_pixel_at(&pixels, 200, 180) == dim_color(aspect_px, 153)
+                    && d234_pixel_at(&pixels, 270, 50) == idle_px
+            })
+        },
+        APP_T,
+        "D234 no_dim special pixel oracle",
+    )
+    .expect("D234 no_dim special pixel oracle");
+    let undim_before = status_u64(&sess.status(), "adapter_policy_eval_ok");
+    ctl_ok(&sess, &format!("omarchy-tag-window {nd_id} +d234-undim"));
+    wait_rule_eval(undim_before, "D234 undim tag eval");
+    wait_until(
+        || {
+            sess.read_output()
+                .is_some_and(|(_, pixels)| d234_pixel_at(&pixels, 50, 160) == dim_color(nd_px, 153))
+        },
+        APP_T,
+        "D234 no_dim tag disable dims window",
+    )
+    .expect("D234 no_dim tag disable dims window");
+    let undim_remove = status_u64(&sess.status(), "adapter_policy_eval_ok");
+    ctl_ok(&sess, &format!("omarchy-tag-window {nd_id} -d234-undim"));
+    wait_rule_eval(undim_remove, "D234 undim removal eval");
+    wait_until(
+        || {
+            sess.read_output()
+                .is_some_and(|(_, pixels)| d234_pixel_at(&pixels, 50, 160) == nd_px)
+        },
+        APP_T,
+        "D234 no_dim tag removal restores undimmed",
+    )
+    .expect("D234 no_dim tag removal restores undimmed");
+    let unidle_before = status_u64(&sess.status(), "adapter_policy_eval_ok");
+    ctl_ok(&sess, &format!("omarchy-tag-window {idle_id} +d234-unidle"));
+    wait_rule_eval(unidle_before, "D234 unidle tag eval");
+    sess.wait_status(
+        |s| {
+            s.get("idle_window_inhibitors").map(String::as_str) == Some("0")
+                && s.get("idle_inhibited").map(String::as_str) == Some("0")
+        },
+        T,
+        "D234 idle_inhibit none releases inhibitor",
+    );
+    let unidle_remove = status_u64(&sess.status(), "adapter_policy_eval_ok");
+    ctl_ok(&sess, &format!("omarchy-tag-window {idle_id} -d234-unidle"));
+    wait_rule_eval(unidle_remove, "D234 unidle removal eval");
+    sess.wait_status(
+        |s| {
+            s.get("idle_window_inhibitors").map(String::as_str) == Some("1")
+                && s.get("idle_inhibited").map(String::as_str) == Some("1")
+        },
+        T,
+        "D234 idle_inhibit restored after tag removal",
+    );
+
+    // Worker SIGKILL and lock/unlock preserve rule truth, special pixels,
+    // aspect geometry and capture denial.
+    let d234_pre_kill = wait_quiet(&sess, "D234 pre worker kill quiet");
+    let d234_epoch = status_u64(&d234_pre_kill, "epoch");
+    let d234_pid = d234_pre_kill["worker_pid"].clone();
+    let d234_pre_kill_focus = d234_pre_kill["wm_focus"].clone();
+    let (_, d234_pre_kill_pixels) =
+        wait_stable_pixels(&sess, 1, STEP_BOUND, |_| true, "D234 pre-kill pixels");
+    sess.kill_worker(Signal::KILL);
+    let d234_recovered = sess.wait_status(
+        |s| {
+            s.get("phase").is_some_and(|v| v == "running")
+                && s.get("epoch")
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .is_some_and(|v| v > d234_epoch)
+                && s.get("restoring").is_some_and(|v| v == "0")
+                && s.get("in_flight").is_some_and(|v| v == "0")
+                && s.get("pending_callbacks").is_some_and(|v| v == "0")
+                && s.get("idle_window_inhibitors").map(String::as_str) == Some("1")
+                && s.get("idle_inhibited").map(String::as_str) == Some("1")
+                && s.get("wm_special_active").map(String::as_str) == Some("d234spec")
+        },
+        STEP_BOUND,
+        "D234 worker recovery preserves rules",
+    );
+    assert_ne!(d234_recovered["worker_pid"], d234_pid);
+    let d234_new_epoch = status_u64(&d234_recovered, "epoch");
+    let (_, d234_post_kill_pixels) = wait_stable_pixels(
+        &sess,
+        d234_new_epoch,
+        STEP_BOUND,
+        |_| true,
+        "D234 post-kill pixels",
+    );
+    assert_eq!(
+        d234_post_kill_pixels, d234_pre_kill_pixels,
+        "D234 no_dim frame exact after worker kill"
+    );
+    wait_d234_geom(
+        &aspect_key,
+        (110, 110, 190, 114),
+        "D234 aspect geometry preserved after worker kill",
+    );
+    let state_after_kill = sess.ctl("omarchy-state");
+    for (key, tag) in [
+        (&nf_key, "d234-nofollow*"),
+        (&nd_key, "d234-nodim*"),
+        (&idle_key, "d234-idle*"),
+        (&aspect_key, "d234-aspect*"),
+        (&ns_key, "d234-noshare*"),
+    ] {
+        assert!(state_window_tags(&state_after_kill, key).contains(&tag.to_string()));
+    }
+    let ns_denied_kill = capture_raw(&sess.runtime_dir, &capture_request_json(ns_id, None, None));
+    assert_capture_error(&ns_denied_kill, "capture_unavailable");
+    let d234_flags_after_kill = sess.status();
+    assert_eq!(
+        d234_flags_after_kill["wm_no_follow_mouse"], "1",
+        "no_follow flag state after worker kill"
+    );
+    assert_eq!(
+        d234_flags_after_kill["wm_no_dim"], "1",
+        "no_dim flag state after worker kill"
+    );
+    assert_eq!(
+        d234_flags_after_kill["wm_idle_inhibit"], "1",
+        "idle flag state after worker kill"
+    );
+    assert_eq!(
+        d234_flags_after_kill["wm_keep_aspect_ratio"], "1",
+        "aspect flag state after worker kill"
+    );
+    assert_eq!(
+        d234_flags_after_kill["wm_no_screen_share"], "1",
+        "no_screen_share flag state after worker kill"
+    );
+    assert_eq!(
+        d234_recovered["wm_focus"], d234_pre_kill_focus,
+        "focus preserved after worker kill"
+    );
+
+    let mut d234_lock =
+        LockFixtureClient::connect(&sess.lock_socket_path, true).expect("D234 lock fixture");
+    d234_lock
+        .lock_and_commit(LOCK_COL, OUTPUT_WIDTH, OUTPUT_HEIGHT, T)
+        .expect("D234 lock commit");
+    d234_lock.wait_locked(T).expect("D234 locked event");
+    sess.wait_status(
+        |s| {
+            s.get("lock_phase").is_some_and(|v| v == "locked")
+                && s.get("idle_window_inhibitors").map(String::as_str) == Some("0")
+                && s.get("idle_inhibited").map(String::as_str) == Some("0")
+        },
+        T,
+        "D234 lock releases idle inhibitor honor",
+    );
+    let lock_capture = capture_raw(&sess.runtime_dir, &capture_request_json(ns_id, None, None));
+    assert_capture_error(&lock_capture, "locked");
+    d234_lock.unlock_and_destroy().expect("D234 unlock");
+    sess.wait_status(
+        |s| {
+            s.get("lock_phase").is_some_and(|v| v == "unlocked")
+                && s.get("idle_window_inhibitors").map(String::as_str) == Some("1")
+                && s.get("idle_inhibited").map(String::as_str) == Some("1")
+                && s.get("wm_special_active").map(String::as_str) == Some("d234spec")
+        },
+        T,
+        "D234 unlock restores idle inhibitor and special",
+    );
+    wait_quiet(&sess, "D234 unlock quiet");
+    let ns_denied_unlock = capture_raw(&sess.runtime_dir, &capture_request_json(ns_id, None, None));
+    assert_capture_error(&ns_denied_unlock, "capture_unavailable");
+    let (_, d234_post_unlock_pixels) = wait_stable_pixels(
+        &sess,
+        d234_new_epoch,
+        STEP_BOUND,
+        |_| true,
+        "D234 post-unlock pixels",
+    );
+    assert_eq!(
+        d234_post_unlock_pixels, d234_pre_kill_pixels,
+        "D234 no_dim frame exact after lock"
+    );
+
+    ctl_ok(&sess, "omarchy-toggle-special d234spec");
+    sess.wait_status(
+        |s| {
+            s.get("wm_special_active").map(String::as_str) == Some("-")
+                && s.get("idle_window_inhibitors").map(String::as_str) == Some("0")
+        },
+        T,
+        "D234 hidden special releases idle inhibitor",
+    );
+    ctl_ok(&sess, &format!("omarchy-move-window {idle_id} 1 follow"));
+    sess.wait_status(
+        |s| {
+            s.get("idle_window_inhibitors").map(String::as_str) == Some("1")
+                && s.get("idle_inhibited").map(String::as_str) == Some("1")
+        },
+        T,
+        "D234 returning idle window restores inhibitor",
+    );
+    wait_quiet(&sess, "D234 post-return quiet");
+    wait_d234_geom(
+        &nf_key,
+        (4, 4, 100, 80),
+        "D234 nf geometry after idle return",
+    );
+    wait_d234_geom(
+        &idle_key,
+        (216, 4, 100, 80),
+        "D234 idle geometry after return",
+    );
+    wait_d234_geom(
+        &ns_key,
+        (110, 4, 100, 80),
+        "D234 ns geometry after idle return",
+    );
+    focus_window_key(&sess, &ns_key);
+    wait_focus(&sess, &ns_key, "D234 focus ns after returning idle window");
+    broker.pointer_move(2, 2);
+    wait_quiet(&sess, "D234 park before post-kill nofollow");
+    let pre_hover = sess.status();
+    assert_eq!(
+        pre_hover["wm_no_follow_mouse_keys"], nf_key,
+        "D234 no_follow flag key before hover"
+    );
+    assert_eq!(pre_hover["wm_focus"], ns_key, "D234 focus before hover");
+    broker.pointer_move(50, 50);
+    sess.wait_status(
+        |s| s.get("pointer_focus") == Some(&nf_key),
+        T,
+        "D234 nofollow pointer focus after worker kill",
+    );
+    wait_quiet(&sess, "D234 post-kill nofollow quiet");
+    let post_hover_status = sess.status();
+    let post_hover_ws = inspect_workspace(&sess);
+    let actual_focus_key = post_hover_status["wm_focus"].clone();
+    let actual_focus_app = array_field(&post_hover_ws, "windows")
+        .iter()
+        .find(|w| w.field("key").and_then(JsonValue::as_str) == Some(actual_focus_key.as_str()))
+        .and_then(|w| w.field("app_id").and_then(JsonValue::as_str));
+    assert_eq!(
+        post_hover_status["wm_focus"], ns_key,
+        "no_follow_mouse preserved after worker kill; nf_key={nf_key} nf_app={:?} actual={actual_focus_key} actual_app={actual_focus_app:?} flag_keys={} pointer_focus={} keys={:?}",
+        window_by_key(&post_hover_ws, &nf_key).field("app_id").and_then(JsonValue::as_str),
+        post_hover_status["wm_no_follow_mouse_keys"],
+        post_hover_status["pointer_focus"],
+        post_hover_ws
+    );
+    d_nf.terminate();
+    d_nd.terminate();
+    d_idle.terminate();
+    d_aspect.terminate();
+    d_ns.terminate();
+    wait_until(
+        || {
+            inspect_workspace(&sess)
+                .field("windows")
+                .and_then(JsonValue::as_array)
+                .is_some_and(|w| w.is_empty())
+        },
+        T,
+        "D234 cleanup workspace",
+    )
+    .expect("D234 cleanup workspace");
+    lines.push(format!(
+        "scenario=window_rule_enforcement result=PASS claim=pikes_only adapter=pikes-compat-lua+lua-5.5.1 request=pinned-config real=foot-{foot_version} no_follow_mouse=hover_refused click_focus tag_toggle worker_kill no_dim=special_dim_153 undimmed no_dim_tag_toggle lock worker_kill idle_inhibit=status_window_inhibitors tag_toggle lock worker_kill keep_aspect_ratio=absolute_180x108 tag_disable_exact pointer_190x114 capture_ok worker_kill no_screen_share=capture_unavailable tag_allow_capture remove_deny lock_denied worker_kill ms={}",
+        t_d234.elapsed().as_millis()
+    ));
 
     // --- D8: persistent Lua event callbacks, live queries and closed dispatch (D200) ---
     let t_events = Instant::now();
@@ -7781,7 +8326,7 @@ hl.on("window.destroy", function(window) end)
         .unwrap_or("-")
         .to_string();
     assert_eq!(
-        d209_rule_total, "36",
+        d209_rule_total, "22",
         "D209 real pinned unsupported rule count: {d209_rule_line}"
     );
     let usable = parse_usable_area(&sess.status()).expect("D209 usable area");

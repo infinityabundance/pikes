@@ -494,6 +494,12 @@ impl SessionState {
         if !self.core.scene.contains_key(&key) {
             return Err(reject(self, ControlErrorCode::WindowGone));
         }
+        // Pinned no_screen_share window rule: never hand this window's pixels
+        // to the native capture path; fail explicitly through the existing
+        // bounded CaptureUnavailable result before any worker request or fd.
+        if self.wm.window_no_screen_share(key) {
+            return Err(reject(self, ControlErrorCode::CaptureUnavailable));
+        }
         let Some(hierarchy) = self.capture_hierarchy_layers(key) else {
             return Err(reject(self, ControlErrorCode::WindowGone));
         };

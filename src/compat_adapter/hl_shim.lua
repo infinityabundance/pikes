@@ -1225,10 +1225,20 @@ function hl.window_rule(spec)
     if numbers ~= 2 then return nil end
     return table.concat(parts, " ")
   end
+  local function idle_value(value)
+    if type(value) == "string" and (value == "none" or value == "always"
+        or value == "focus" or value == "fullscreen") then
+      return value
+    end
+    reject("idle_inhibit")
+    return ""
+  end
   local float_v, center_v, full_v, max_v, nofocus_v, pin_v = "", "", "", "", "", ""
   local size_v, move_v, border_v, tile_v, opacity_v = "", "", "", "", ""
   local size_expr_v, move_expr_v = "", ""
   local size_raw_v, move_raw_v = "", ""
+  local nofollow_v, nodim_v, idle_v, keepaspect_v, noshare_v = "", "", "", "", ""
+  local ext_used = false
   local tag_v = text(spec.tag)
   if spec.tag ~= nil and type(spec.tag) ~= "string" then
     reject("tag")
@@ -1247,6 +1257,21 @@ function hl.window_rule(spec)
         nofocus_v = bool_value(value, "no_initial_focus")
       elseif key == "pin" then
         pin_v = bool_value(value, "pin")
+      elseif key == "no_follow_mouse" then
+        ext_used = true
+        nofollow_v = bool_value(value, "no_follow_mouse")
+      elseif key == "no_dim" then
+        ext_used = true
+        nodim_v = bool_value(value, "no_dim")
+      elseif key == "idle_inhibit" then
+        ext_used = true
+        idle_v = idle_value(value)
+      elseif key == "keep_aspect_ratio" then
+        ext_used = true
+        keepaspect_v = bool_value(value, "keep_aspect_ratio")
+      elseif key == "no_screen_share" then
+        ext_used = true
+        noshare_v = bool_value(value, "no_screen_share")
       elseif key == "opacity" then
         local parsed = opacity_value(value)
         if parsed ~= nil then
@@ -1318,7 +1343,7 @@ function hl.window_rule(spec)
       end
     end
   end
-  local line = table.concat({
+  local fields = {
     "rule",
     esc_rule(text(match.class)),
     esc_rule(text(match.title)),
@@ -1345,7 +1370,15 @@ function hl.window_rule(spec)
     match_modal_v,
     esc_rule(size_raw_v),
     esc_rule(move_raw_v),
-  }, "\t")
+  }
+  if ext_used then
+    fields[#fields + 1] = esc_rule(nofollow_v)
+    fields[#fields + 1] = esc_rule(nodim_v)
+    fields[#fields + 1] = esc_rule(idle_v)
+    fields[#fields + 1] = esc_rule(keepaspect_v)
+    fields[#fields + 1] = esc_rule(noshare_v)
+  end
+  local line = table.concat(fields, "\t")
   if runtime_named then
     if unsupported > 0 then
       bump("runtime_window_rule_rejected")

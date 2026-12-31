@@ -10,7 +10,9 @@ use crate::core::input::{
     InputResult, LayerPopupInputSurface, PointerInteraction, POINTER_EDGE_BOTTOM,
     POINTER_EDGE_LEFT, POINTER_EDGE_RIGHT, POINTER_EDGE_TOP,
 };
-use crate::core::wm::{CommandOutcome, WindowPolicy, MAX_FLOAT_COORD, MAX_FLOAT_DIMENSION};
+use crate::core::wm::{
+    fit_aspect_ratio, CommandOutcome, WindowPolicy, MAX_FLOAT_COORD, MAX_FLOAT_DIMENSION,
+};
 
 const MAX_PENDING_EVALS: usize = 4;
 
@@ -964,10 +966,62 @@ impl SessionState {
                 let max_top = bottom.saturating_sub(1).max(area_t);
                 top = top.saturating_add(dy).clamp(area_t, max_top);
             }
-            let width =
+            let mut width =
                 (right - left).clamp(1, i64::from(area.width.min(MAX_FLOAT_DIMENSION))) as u32;
-            let height =
+            let mut height =
                 (bottom - top).clamp(1, i64::from(area.height.min(MAX_FLOAT_DIMENSION))) as u32;
+            if self.wm.window_keep_aspect_ratio(state.surface) {
+                let border = self.wm.window_border_size(state.surface);
+                let inset = border.saturating_mul(2);
+                let start_content = (
+                    state.start_width.saturating_sub(inset).max(1),
+                    state.start_height.saturating_sub(inset).max(1),
+                );
+                let base = self
+                    .wm
+                    .window_aspect_base(state.surface)
+                    .unwrap_or(start_content);
+                let desired = (
+                    width.saturating_sub(inset).max(1),
+                    height.saturating_sub(inset).max(1),
+                );
+                let max_outer_w = if state.edges & POINTER_EDGE_LEFT != 0 {
+                    (right - area_l).max(1)
+                } else {
+                    (area_r - left).max(1)
+                };
+                let max_outer_h = if state.edges & POINTER_EDGE_TOP != 0 {
+                    (bottom - area_t).max(1)
+                } else {
+                    (area_b - top).max(1)
+                };
+                let max_content = (
+                    u32::try_from(max_outer_w)
+                        .unwrap_or(MAX_FLOAT_DIMENSION)
+                        .min(MAX_FLOAT_DIMENSION)
+                        .saturating_sub(inset)
+                        .max(1),
+                    u32::try_from(max_outer_h)
+                        .unwrap_or(MAX_FLOAT_DIMENSION)
+                        .min(MAX_FLOAT_DIMENSION)
+                        .saturating_sub(inset)
+                        .max(1),
+                );
+                let fit = fit_aspect_ratio(base, desired, max_content);
+                width = fit.0.saturating_add(inset).min(MAX_FLOAT_DIMENSION);
+                height = fit.1.saturating_add(inset).min(MAX_FLOAT_DIMENSION);
+                if state.edges & POINTER_EDGE_LEFT != 0 {
+                    left = right - i64::from(width);
+                } else {
+                    right = left + i64::from(width);
+                }
+                if state.edges & POINTER_EDGE_TOP != 0 {
+                    top = bottom - i64::from(height);
+                } else {
+                    bottom = top + i64::from(height);
+                }
+                let _ = (right, bottom);
+            }
             if left.abs() > i64::from(MAX_FLOAT_COORD) || top.abs() > i64::from(MAX_FLOAT_COORD) {
                 return;
             }
@@ -1005,7 +1059,33 @@ impl SessionState {
     }
 
     fn request_window_policy_eval(&mut self, key: SurfaceKey) {
-        self.request_window_policy_eval_with(key, false);
+        self.request_window_policy_eval_with(key, false, false, false);
+    }
+
+    /// Bounded rule-change re-evaluation: refresh existing windows through the
+    /// same one-window policy request/fallback path (at most the existing
+    /// `MAX_PENDING_EVALS` in flight). Runtime named-rule updates use full
+    /// evaluation; hot reload re-evaluates only the D234 closed properties to
+    /// preserve the existing D201/§129 reload contract.
+    pub(super) fn request_window_policy_eval_all(&mut self, props_only: bool) {
+        if !self.config.wm_enabled
+            || self.lock_phase != SessionLockPhase::Unlocked
+            || self.core.lock_active()
+            || !self.adapter.connection_active()
+        {
+            return;
+        }
+        for key in self.wm.window_keys() {
+            if self.pending_evals.iter().any(|pending| pending.key == key) {
+                continue;
+            }
+            if self.pending_evals.len() >= MAX_PENDING_EVALS {
+                self.adapter
+                    .note_policy_fallback(adapter_ipc::PolicyFallback::Full);
+                break;
+            }
+            self.request_window_policy_eval_with(key, false, props_only, true);
+        }
     }
 
     /// Actual logical window dimensions from the authoritative layout rect
@@ -1022,11 +1102,19 @@ impl SessionState {
         (rect.width > 0 && rect.height > 0).then_some((rect.width, rect.height))
     }
 
-    fn request_window_policy_eval_with(&mut self, key: SurfaceKey, placement: bool) {
+    fn request_window_policy_eval_with(
+        &mut self,
+        key: SurfaceKey,
+        placement: bool,
+        props_only: bool,
+        allow_empty_rules: bool,
+    ) {
+        let rules_ready =
+            self.adapter.rules_active() || (allow_empty_rules && self.adapter.connection_active());
         if !self.config.wm_enabled
             || self.lock_phase != SessionLockPhase::Unlocked
             || self.core.lock_active()
-            || !self.adapter.rules_active()
+            || !rules_ready
             || !self.wm.contains(key)
         {
             if placement {
@@ -1077,6 +1165,7 @@ impl SessionState {
                 deadline: Instant::now() + Duration::from_millis(adapter_ipc::POLICY_DEADLINE_MS),
                 workspace: workspace_index,
                 placement,
+                props_only,
             });
             self.adapter.note_policy_eval_request();
         } else {
@@ -1533,7 +1622,7 @@ impl SessionState {
                 if self.wm.contains(key) {
                     // One bounded deferred post-map re-evaluation with the real
                     // window dimensions; never a guessed placement.
-                    self.request_window_policy_eval_with(key, true);
+                    self.request_window_policy_eval_with(key, true, false, false);
                 } else {
                     self.adapter.note_policy_unsupported(1);
                 }
@@ -1576,14 +1665,18 @@ impl SessionState {
             self.adapter.note_policy_unsupported(1);
         }
         let had_pending = self.pending_target.is_some();
+        let current_dims = self.window_policy_dims(pending.key);
         let mut candidate = self
             .pending_target
             .as_ref()
             .map(|pending_target| pending_target.wm.clone())
             .unwrap_or_else(|| self.wm.clone());
         candidate.copy_consumed_from(&self.wm);
-        let mut changed =
-            candidate.apply_window_rule_eval(pending.key, &reply.policy.tags, reply.policy.opacity);
+        let mut changed = if pending.props_only {
+            candidate.apply_window_rule_props_eval(pending.key, &reply.policy, current_dims)
+        } else {
+            candidate.apply_window_rule_policy_eval(pending.key, &reply.policy, current_dims)
+        };
         if placement_ok {
             changed |= candidate.apply_window_rule_placement(pending.key, &reply.policy);
         }

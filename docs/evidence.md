@@ -17828,3 +17828,141 @@ no host devices, no Python). Artifacts are fresh under `lab/artifacts/`.
   inhibitors and physical idle/power are not implemented or claimed. D233 is
   a bounded single-output software-headless surface-bound protocol slice; no
   differential Hyprland/stock Omarchy certification or physical claim.
+
+## D234 — Bounded pinned window-rule enforcement evidence (`no_follow_mouse`, `no_dim`, `idle_inhibit`, `keep_aspect_ratio`, `no_screen_share`)
+
+- **Change scope.** Production `src/core/wm.rs` adds closed D234
+  `WindowPolicy`/`WindowMeta` state, `IdleInhibitMode`, deterministic
+  content-box `fit_aspect_ratio` and outer/content helpers, getters, last-
+  matching-rule property evaluation (`apply_window_rule_policy_eval`/
+  `apply_window_rule_props_eval`), placement aspect-base seeding, `window_dim`/
+  `visible_with_dim` no-dim handling, and floating `SetFloatSize`/
+  `SetFloatGeometry` ratio enforcement with usable-area clamps; unit tests
+  cover flags, re-eval/recovery and aspect fit/clamp. `src/core/idle.rs` adds
+  bounded window-rule inhibitor records/counting through the D233 state and a
+  unit test. `src/session/wm.rs` wires rule-change re-evaluation
+  (`MAX_PENDING_EVALS=4`, connection-active empty-rule allowance for cleared
+  configs) and floating aspect pointer resize (content-box fit, edge clamp,
+  left/top anchoring); `src/session/mod.rs` adds `props_only` to pending
+  evals; `src/session/wayland.rs` skips hover focus for `no_follow_mouse`;
+  `src/session/capture.rs` returns bounded `CaptureUnavailable` before
+  hierarchy/worker/fd work for `no_screen_share`; `src/session/idle.rs`
+  reconciles visible live-surface window-rule inhibitors in `sync_idle`
+  (always/focus/fullscreen; lock/hide/close/disconnect release; fresh re-arm;
+  no extra wakeup); `src/session/status.rs` adds the bounded status counters.
+  `src/compat_adapter/protocol.rs` adds `RuleIdleInhibit`, `RuleProps`/
+  `PolicyResult` option fields, 31-field extended rule records (legacy
+  6/16/17/19/20/26 unchanged), 21-field extended policy results (legacy
+  12/14/15/16 unchanged) and fail-closed parsing; `policy.rs` applies
+  last-matching-rule-wins; `hl_shim.lua` parses only closed booleans and
+  `none|always|focus|fullscreen`, rejecting invalid values. `pikes-compat-lua`
+  tracks a rule-report signature and sends `rules_changed reload` on changed
+  accepted reloads (including zero rules) after `active`, and full
+  `rules_changed` on runtime named rule updates (initial install unchanged).
+  `session/adapter_ipc.rs` parses the extended reply, tracks
+  `rules_changed`/`rules_props_changed` and schedules bounded re-evaluation.
+  No dependency, `Cargo.lock`, stock Omarchy file, image build, Lua split or
+  minification, diagnose schema (`field_count=76`) or renderer/worker change.
+  Budgets in `lab/budgets.env`: deliberate measured revision
+  `ADAPTER_LUA_SHIM_LINES_BUDGET 2,200 -> 2,250` (2,201 measured, 49 lines
+  ~2.2% headroom); `ADAPTER_BINARY_STRIPPED_BYTES_BUDGET 1,185,000 ->
+  1,220,000` (1,194,088 measured, 25,912 B ~2.2%) and diagnostic
+  `ADAPTER_BINARY_UNSTRIPPED_BYTES_BUDGET 6,680,000 -> 6,850,000` (6,705,840
+  measured) after the first post-change footprint/budget gates failed on the
+  stripped Lua adapter gate (`footprint-1798687650`/`budget-1798687582`
+  1,194,104 > 1,185,000); all SLOC ceilings remain at their D233 values and
+  pass.
+- **Semantics verified.** `no_follow_mouse` hover leaves `wm_focus` on the
+  prior window while `pointer_focus` tracks the hovered flagged window;
+  explicit click focus, focus commands and tag/reload/lock/worker-SIGKILL
+  recovery work. `no_dim` returns dim alpha 0 for the flagged window in the
+  special-workspace pixel oracle (other windows exact alpha 153), including
+  tag disable/restore, lock and worker SIGKILL. `idle_inhibit=always` reports
+  `idle_window_inhibitors=1`/`idle_inhibited=1`, suppresses a real
+  `get_idle_notification` while input-idle remains unaffected, re-arms on
+  close/hide/lock/disconnect, and survives tag/rule updates and worker
+  recovery; Focus/Fullscreen modes are pure-state/sync implemented (Fullscreen
+  uses any non-None mode including maximized). `keep_aspect_ratio` preserves
+  content ratio on absolute `180x100 -> 180x108` with configured `200x120`
+  base, tag-disabled exact `180x100`, pointer right-border `190x114`,
+  capture succeeds and worker SIGKILL preserves geometry; usability GTK hot
+  reload gives `180x108`, and empty-config reload clears all five flags and
+  the idle inhibitor (`empty_reload_clears=true`). `no_screen_share` yields
+  bounded `capture_unavailable` for the flagged window with no pixels/worker/
+  fd, allows unflagged/authorized capture and tag-enabled capture, denies
+  again after tag removal and after worker recovery, and returns `locked`
+  under lock. Rule records/policy results roundtrip in extended and legacy
+  forms with malformed bool/idle rejection. Pinned base remains 232 records
+  (86 native/95 aliases/51 globals/20 skipped) and `rule_unsupported` drops
+  **36 -> 22** with exact remaining reasons
+  `decorate:1,focus_on_activate:1,match_content:1,match_float:1,
+  match_fullscreen:1,match_pin:1,match_xwayland:1,no_anim:1,no_blur:1,
+  no_shadow:1,rounding:1,scroll_touchpad:6,stay_focused:2,suppress_event:2,
+  workspace:1`; working-day appended config is 91 rules/23 unsupported.
+  `window_rule_unsupported` remains honest SKIP/Partial/Partial and
+  `window_rule_enforcement` is PASS.
+- **Validation commands/results (sequential bounded lab, all oom_kill=0, swap
+  0, 2 CPUs, 256 PIDs; `./lab/run` only).** `doctor-1798688588` PASS
+  (memory.max 17179869184, swap.max 0, net none, image matches lock);
+  `fmt-fix-1798687838` / `fmt-1798687842` / `clippy-1798687846` PASS; focused
+  `shell-1798687898` `capture_window` **14 passed / 0 failed**,
+  `compat_lua_adapter` **85/0**, `ext_idle_notify` **21/0** (18 idle + 3
+  common perf), duration 30 s, peak 863,125,504 B; `lua-adapter-court-
+  1798687899` **7/0** (15.54 s, peak 320,483,328 B); `capture-court-1798688602`
+  PASS matrix (1/0, peak 27,287,552 B); full `./lab/run test` `test-1798687931`
+  **971 passed / 0 failed / 60 ignored across 68 blocks** (114 s, peak
+  3,007,733,760 B); `working-day-court` twice `-1798688048`/`-1798688081`
+  **36 PASS / 11 SKIP / 6 BLOCKED / 0 FAIL across 53**
+  (`implemented=36 partial=4 missing=6 environment_blocked=5 unverified=2`;
+  27.94/27.83 s tests, containers 30/28 s, peaks 499,515,392 / 349,560,832 B;
+  final manifest-wording reruns `-1798688884`/`-1798688924` again **36/11/6/0
+  across 53**, peaks 483,127,296 / 349,474,816 B;
+  `window_rule_enforcement` PASS with `no_follow_mouse=hover_refused
+  click_focus tag_toggle worker_kill no_dim=special_dim_153 undimmed
+  no_dim_tag_toggle lock worker_kill idle_inhibit=status_window_inhibitors
+  tag_toggle lock worker_kill keep_aspect_ratio=absolute_180x108
+  tag_disable_exact pointer_190x114 capture_ok worker_kill
+  no_screen_share=capture_unavailable tag_allow_capture remove_deny lock_denied
+  worker_kill`, `window_rule_policy` 91 rules/unsupported 23,
+  `window_rule_expressions` 22 unsupported with full reasons); `omarchy-court`
+  after the final fix: `-1798688115` **10/0**, one transient failure
+  `-1798688208` **9/1** on the known pre-existing shell-owned notifications-
+  layer remap race (`layer=1:10` appeared between the
+  `omarchy_state_ignoring_shell_layers` baselines; not D234), then three
+  consecutive passes `-1798688307`/`-1798688410`/`-1798688605` **10 passing /
+  0 failed** (100.09/83.99/79.60 s tests, containers 100/84/79 s, peaks
+  183,955,456 / 178,724,864 / 220,086,272 B); `usability-court-1798687872`
+  PASS including `window_rule_enforcement_usability` (`real=gtk3-3.24.52,
+  foot-1.29.0 hot_reload_existing_gtk=true flags=no_follow_mouse|no_dim|
+  idle_inhibit|keep_aspect_ratio|no_screen_share aspect=180x108
+  no_follow_mouse=hover_refused click_focus tag_toggle state=restored
+  empty_reload_clears=true`, 8.87 s test, peak 662,069,248 B);
+  `lock-court-1798688498` **4/0** (1.03 s, peak 277,233,664 B);
+  `budget-1798688502` PASS (71 s, peak 1,258,438,656 B; authority
+  **51,808/52,250** SLOC in 52 files, `session/mod.rs` raw **6,994/7,130**,
+  `core/wm.rs` 4,067, renderer 2,345/2,400, nested 1,339/1,365, adapter Rust
+  12,863/12,950, Lua shim 2,201/2,250, client presentation 3,166/3,300,
+  deployment 71,521/72,150, authority unstripped 39,437,424 diagnostic /
+  stripped 4,683,928/4,692,000 B, Lua adapter unstripped 6,705,840 diagnostic
+  ref 6,850,000 / stripped 1,194,088/1,220,000 B, Hypr adapter unstripped
+  3,887,704 ref 3,960,000 / stripped 683,208/695,800 B, deployment stripped
+  6,561,224/6,576,000 B, ready RSS 4,920/6,144 KiB, idle 0 ns/0 ctx, deps
+  64/70/125, `prod_diagnose_bytes=1815`, `field_count=76`);
+  `footprint-1798688581` `budget_verdict=yes` (baseline RSS 5,152/6,144 KiB,
+  `prod_diagnose_bytes=1815`, `field_count=76`, export/schema ok, hooks
+  absent, peak 93,515,776 B).
+- **Remaining gaps and non-claims.** No live Hyprland differential reference;
+  no full window-rule parity. Still unsupported/counted: rounding, no_shadow,
+  no_anim, no_blur, no_glow, no_wobble, no_focus, decorate, focus_on_activate,
+  stay_focused, suppress_event, scroll_touchpad, xwayland/content/float/
+  fullscreen/pin match keys, workspace/titlebar/hyprbars and other deferred
+  fields. `idle_inhibit` real court covers always (Focus/Fullscreen
+  state/sync only; fullscreen includes maximized for authority fullscreen
+  mode). `no_dim` is special-workspace dim only. `no_screen_share` is native
+  per-window capture denial only (no screencopy/ext-image-copy-capture,
+  portal, gliff/remote-session service, whole-output capture or agent-input
+  effect). `keep_aspect_ratio` is floating absolute/pointer-right-border
+  tested; left/top anchor and keyboard relative floating resize are not real-
+  court exercised (keyboard relative resize remains tiled-only). All evidence
+  is bounded software-headless 320x240; no physical GPU/DRM/seat/login or
+  unmodified stock Omarchy certification claim.

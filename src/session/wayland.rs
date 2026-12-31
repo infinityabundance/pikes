@@ -1164,6 +1164,12 @@ impl SessionState {
         let Some(root) = self.pointer_wm_window() else {
             return;
         };
+        // Pinned Hyprland input manager: a hovered window carrying
+        // no_follow_mouse is not given keyboard focus by pointer motion.
+        // Explicit click focus and focus commands remain available.
+        if self.wm.window_no_follow_mouse(root) {
+            return;
+        }
         if self.wm.focused() != Some(root) {
             self.wm_handle_command(WmCommand::FocusWindow(root));
         }

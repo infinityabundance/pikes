@@ -59,11 +59,11 @@ use protocol::{
     parse_runtime_config_layout, parse_runtime_env, parse_runtime_invoked, parse_runtime_on,
     parse_runtime_timer, parse_runtime_workspace_rule_dwindle, parse_runtime_workspace_rule_layout,
     parse_shim_output, translate, AckOutcome, AliasBook, DispatchLookup, EvalRequest,
-    InvokedStatus, NativeAction, PolicyMode, PolicyResult, RawBind, RuleOpacity, RuleProps,
-    RuntimeAction, ShimEvent, ShimReport, ShimTimer, WindowRule, WireAction, WorkspaceMode,
-    KEYCODE_MOUSE_DOWN, KEYCODE_MOUSE_LEFT, KEYCODE_MOUSE_RIGHT, KEYCODE_MOUSE_UP, MAX_BINDINGS,
-    MAX_EVENT_REGISTRATIONS, MAX_SHIM_OUTPUT_BYTES, MOD_CONTROL, MOD_SHIFT, OPTION_LOCKED,
-    OPTION_MOUSE, OPTION_NON_CONSUMING, OPTION_REPEATING,
+    InvokedStatus, NativeAction, PolicyMode, PolicyResult, RawBind, RuleIdleInhibit, RuleOpacity,
+    RuleProps, RuntimeAction, ShimEvent, ShimReport, ShimTimer, WindowRule, WireAction,
+    WorkspaceMode, KEYCODE_MOUSE_DOWN, KEYCODE_MOUSE_LEFT, KEYCODE_MOUSE_RIGHT, KEYCODE_MOUSE_UP,
+    MAX_BINDINGS, MAX_EVENT_REGISTRATIONS, MAX_SHIM_OUTPUT_BYTES, MOD_CONTROL, MOD_SHIFT,
+    OPTION_LOCKED, OPTION_MOUSE, OPTION_NON_CONSUMING, OPTION_REPEATING,
 };
 #[cfg(feature = "lab-hooks")]
 use rustix::process::{kill_process_group, Pid, Signal};
@@ -5597,6 +5597,7 @@ fn shim_rule_properties_and_policy_wire_are_closed_and_bounded() {
         pinned: true,
         unsupported: 2,
         deferred: false,
+        ..PolicyResult::default()
     };
     let line = encode_policy_result(9, 4, &result).unwrap();
     assert_eq!(parse_policy_result(&line).unwrap(), (9, 4, result.clone()));
@@ -6522,6 +6523,7 @@ fn authority_pre_map_policy_applies_and_falls_back_bounded() {
         pinned: false,
         unsupported: 2,
         deferred: false,
+        ..PolicyResult::default()
     };
     let reply = encode_policy_result(request.token, request.generation, &result).unwrap();
     adapter.send(&format!("{reply}\n"));
@@ -10235,6 +10237,163 @@ fn named_rule_runtime_replace_disable_and_overflow_are_bounded() {
             .remove(0),
     );
     assert_eq!(loaded.len(), 1);
+}
+
+#[test]
+fn d234_closed_rule_properties_parse_evaluate_and_wire_roundtrip() {
+    let mut fields = rule_line_fields("foot", "", "0", "", "1", "", "");
+    fields.extend(["1", "1", "always", "1", "1"].map(str::to_string));
+    let mut text = shim_text(&[]);
+    text.push_str(&fields.join("\t"));
+    text.push('\n');
+    let report = parse_shim_output(&text).expect("31-field shim rule");
+    let props = &report.window_rules[0].props;
+    assert_eq!(props.no_follow_mouse, Some(true));
+    assert_eq!(props.no_dim, Some(true));
+    assert_eq!(props.idle_inhibit, Some(RuleIdleInhibit::Always));
+    assert_eq!(props.keep_aspect_ratio, Some(true));
+    assert_eq!(props.no_screen_share, Some(true));
+    assert_eq!(props.unsupported, 0);
+
+    let legacy = rule_line_fields("foot", "", "0", "", "1", "", "");
+    let mut text = shim_text(&[]);
+    text.push_str(&legacy.join("\t"));
+    text.push('\n');
+    let report = parse_shim_output(&text).expect("legacy 26-field shim rule");
+    let props = &report.window_rules[0].props;
+    assert_eq!(props.no_follow_mouse, None);
+    assert_eq!(props.no_dim, None);
+    assert_eq!(props.idle_inhibit, None);
+    assert_eq!(props.keep_aspect_ratio, None);
+    assert_eq!(props.no_screen_share, None);
+
+    for (raw, expected) in [
+        ("none", Some(RuleIdleInhibit::None)),
+        ("focus", Some(RuleIdleInhibit::Focus)),
+        ("fullscreen", Some(RuleIdleInhibit::Fullscreen)),
+    ] {
+        let mut mutated = fields.clone();
+        mutated[28] = raw.to_string();
+        let mut text = shim_text(&[]);
+        text.push_str(&mutated.join("\t"));
+        text.push('\n');
+        let report = parse_shim_output(&text).expect("extended idle mode");
+        assert_eq!(report.window_rules[0].props.idle_inhibit, expected);
+    }
+    let mut mutated = fields.clone();
+    mutated[26] = "0".to_string();
+    let mut text = shim_text(&[]);
+    text.push_str(&mutated.join("\t"));
+    text.push('\n');
+    let report = parse_shim_output(&text).expect("extended bool false");
+    assert_eq!(report.window_rules[0].props.no_follow_mouse, Some(false));
+    for index in [26, 27, 28, 29, 30] {
+        let bad_value = if index == 28 { "bogus" } else { "2" };
+        let mut mutated = fields.clone();
+        mutated[index] = bad_value.to_string();
+        let mut text = shim_text(&[]);
+        text.push_str(&mutated.join("\t"));
+        text.push('\n');
+        assert!(
+            parse_shim_output(&text).is_err(),
+            "accepted bad extended field {index}={bad_value}"
+        );
+    }
+
+    let rule = |class: &str, props: RuleProps| WindowRule {
+        name: String::new(),
+        enabled: true,
+        match_class: class.to_string(),
+        match_title: String::new(),
+        match_initial_title: String::new(),
+        match_tag: String::new(),
+        match_workspace: String::new(),
+        match_modal: None,
+        tag: String::new(),
+        props,
+    };
+    let rules = [
+        rule(
+            "x",
+            RuleProps {
+                no_follow_mouse: Some(true),
+                no_dim: Some(true),
+                idle_inhibit: Some(RuleIdleInhibit::Always),
+                keep_aspect_ratio: Some(true),
+                no_screen_share: Some(true),
+                ..RuleProps::default()
+            },
+        ),
+        rule(
+            "x",
+            RuleProps {
+                no_follow_mouse: Some(false),
+                idle_inhibit: Some(RuleIdleInhibit::None),
+                no_screen_share: Some(false),
+                ..RuleProps::default()
+            },
+        ),
+        rule(
+            "x",
+            RuleProps {
+                idle_inhibit: Some(RuleIdleInhibit::Fullscreen),
+                ..RuleProps::default()
+            },
+        ),
+    ];
+    let (compiled, rejected) = policy::compile_rules(&rules);
+    assert_eq!(rejected, 0);
+    let result = policy::evaluate(&compiled, "x", "", (320, 240));
+    assert_eq!(result.no_follow_mouse, Some(false));
+    assert_eq!(result.no_dim, Some(true));
+    assert_eq!(result.idle_inhibit, Some(RuleIdleInhibit::Fullscreen));
+    assert_eq!(result.keep_aspect_ratio, Some(true));
+    assert_eq!(result.no_screen_share, Some(false));
+    assert_eq!(result.unsupported, 0);
+    let unmatched = policy::evaluate(&compiled, "y", "", (320, 240));
+    assert_eq!(unmatched.no_follow_mouse, None);
+    assert_eq!(unmatched.no_dim, None);
+    assert_eq!(unmatched.idle_inhibit, None);
+    assert_eq!(unmatched.keep_aspect_ratio, None);
+    assert_eq!(unmatched.no_screen_share, None);
+
+    let extended = PolicyResult {
+        opacity: Some((985, 960)),
+        pinned: true,
+        deferred: true,
+        no_follow_mouse: Some(true),
+        no_dim: Some(false),
+        idle_inhibit: Some(RuleIdleInhibit::Focus),
+        keep_aspect_ratio: Some(true),
+        no_screen_share: Some(false),
+        ..PolicyResult::default()
+    };
+    let line = encode_policy_result(9, 4, &extended).unwrap();
+    let parts: Vec<&str> = line.split_whitespace().collect();
+    assert_eq!(parts.len(), 21);
+    assert_eq!(parse_policy_result(&line).unwrap(), (9, 4, extended));
+    for bad in [
+        line.replace(" 1 1 0 focus 1 0", " 2 1 0 focus 1 0"),
+        line.replace("focus", "bogus"),
+        line.replace(" 1 0 focus", " 1 2 focus"),
+    ] {
+        assert!(parse_policy_result(&bad).is_err(), "accepted {bad:?}");
+    }
+    let legacy15 = PolicyResult {
+        opacity: Some((985, 960)),
+        pinned: true,
+        ..PolicyResult::default()
+    };
+    let line15 = encode_policy_result(9, 4, &legacy15).unwrap();
+    assert_eq!(line15.split_whitespace().count(), 15);
+    assert_eq!(parse_policy_result(&line15).unwrap().2.no_dim, None);
+    let legacy16 = PolicyResult {
+        deferred: true,
+        ..PolicyResult::default()
+    };
+    let line16 = encode_policy_result(9, 4, &legacy16).unwrap();
+    assert_eq!(line16.split_whitespace().count(), 16);
+    assert!(parse_policy_result(&line16).unwrap().2.deferred);
 }
 
 #[test]

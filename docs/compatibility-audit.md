@@ -2187,3 +2187,27 @@ reference, no gestures/advanced layoutmsg/column-width lists/follow/focus-fit
 options, no tiled pointer drag-resize and no non-covering fullscreen strip;
 full parity is not claimed. See `docs/contracts.md` §128, `docs/decisions.md`
 D232 and `docs/evidence.md` D232.
+
+**D234 bounded window-rule enforcement audit update:** the five pinned stock
+window-rule properties `no_follow_mouse`, `no_dim`, `idle_inhibit`,
+`keep_aspect_ratio` and `no_screen_share` are Implemented behaviorally in the
+external Lua adapter/authority (closed rule/policy wire preserving legacy
+encodings; authority per-window policy/state across tag/rule/reload, lock and
+worker recovery; hover-focus refusal vs explicit click; exact 153-alpha
+dim exclusion; idle inhibitors sharing D233 suppression/fresh re-arm and
+status counters; deterministic floating content-box aspect resize; bounded
+`CaptureUnavailable` native per-window capture denial). Pinned install remains
+232 records (86 native/95 aliases/51 globals/20 skipped) and pinned
+`rule_unsupported` drops 36 -> 22 with exact remaining reasons; rounding/
+no_shadow/no_anim/no_blur/no_glow/no_wobble/no_focus/decorate/
+focus_on_activate/stay_focused/suppress_event/scroll_touchpad/xwayland/
+content/float/fullscreen/pin matches/workspace/titlebar/hyprbars remain
+counted unsupported (never approximated). Manifest `window_rule_unsupported`
+stays honest SKIP/Partial/Partial and `window_rule_enforcement` is PASS; real
+pinned GTK3/foot geometry/pixel/capture/idle/hover/recovery proof and usability
+hot/empty-reload proof pass (`working-day` 36/11/6/0 across 53; full suite 971
+passed/0 failed/60 ignored). Native `no_screen_share` capture denial does not
+implement remote-session/gliff/portal/screencopy protocols or agent-input
+effects; no live differential rounding reference, floating keyboard relative
+resize or physical claim. See `docs/contracts.md` §130, `docs/decisions.md`
+D234 and `docs/evidence.md` D234.

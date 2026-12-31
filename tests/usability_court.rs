@@ -27,7 +27,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use common::capture::{array_field, bool_field, str_field, u64_field};
-use common::{parse_wm_layout, wait_until, FixtureClient, LockFixtureClient, SessionProc};
+use common::{
+    parse_usable_area, parse_wm_layout, wait_until, FixtureClient, LockFixtureClient, SessionProc,
+};
 use pikes::core::control::{
     validate_response_envelope, ControlAction, ControlCommand, InspectTarget, JsonValue,
 };
@@ -3897,6 +3899,185 @@ fn everyday_real_application_usability_court_summary() {
         "scenario=omarchy_lua_runtime_robustness result=PASS adapter=pikes-compat-lua+lua-5.5.1 reload_cancels_timer=true cancelled_timer_ups=0 authority_deadline_release=true hostile_error_bounded=true raw_error_redacted=true callback_after_error=ok lock_refused_key_state=2 lock_key_leak=false adapter_kill_releases=true physical_typing_after_kill=true input_during_loop=true callback_timeout=true alive_after_timeout=true"
             .to_string(),
     );
+
+    // --- D234: bounded window-rule enforcement on existing real GTK + new foot ---
+    let d234_t = Instant::now();
+    let d234_ws = inspect_workspace(&sess_b);
+    let gtk_d234_entry = array_field(&d234_ws, "windows")
+        .iter()
+        .find(|w| w.field("app_id").and_then(JsonValue::as_str) == Some(GTK_APP_ID))
+        .cloned()
+        .expect("usability D234 GTK window");
+    let gtk_d234_key = str_field(&gtk_d234_entry, "key").to_string();
+    let gtk_d234_id = u64_field(&gtk_d234_entry, "window_id");
+    let d234_config = r#"hl.window_rule({ match = { class = "pikes-gtk-fixture" }, float = true, size = { 200, 120 }, move = { 20, 20 }, border_size = 0, no_follow_mouse = true, no_dim = true, idle_inhibit = "always", keep_aspect_ratio = true, no_screen_share = true })
+hl.window_rule({ match = { tag = "d234-ugate" }, no_follow_mouse = false, idle_inhibit = "none" })
+"#;
+    fs::write(&fx.config, d234_config).expect("write D234 usability config");
+    adapter2.send_line("reload");
+    wait_adapter_log(
+        &mut adapter2,
+        "event install_ok reload=1 gen=6 records=0 native=0 aliases=0 skipped=0",
+        "D234 usability reload",
+    );
+    sess_b.wait_status(
+        |s| {
+            s.get("bindings_generation").map(String::as_str) == Some("6")
+                && s.get("wm_no_follow_mouse").map(String::as_str) == Some("1")
+                && s.get("wm_no_dim").map(String::as_str) == Some("1")
+                && s.get("wm_idle_inhibit").map(String::as_str) == Some("1")
+                && s.get("wm_keep_aspect_ratio").map(String::as_str) == Some("1")
+                && s.get("wm_no_screen_share").map(String::as_str) == Some("1")
+                && s.get("idle_window_inhibitors").map(String::as_str) == Some("1")
+        },
+        T,
+        "D234 usability hot reload applies all closed rule flags to existing GTK",
+    );
+    let mut foot_d = spawn_terminal_keys(&sess_b, &terminal_bin_b, "d234-usability-foot");
+    wait_terminal_ready(&mut foot_d, APP_T);
+    let ws_after_foot = inspect_workspace(&sess_b);
+    let foot_d_entry = array_field(&ws_after_foot, "windows")
+        .iter()
+        .find(|w| w.field("app_id").and_then(JsonValue::as_str) == Some("foot"))
+        .cloned()
+        .expect("D234 usability foot window");
+    let foot_d_key = str_field(&foot_d_entry, "key").to_string();
+    let foot_d_id = u64_field(&foot_d_entry, "window_id");
+    if !bool_field(
+        array_field(&ws_after_foot, "windows")
+            .iter()
+            .find(|w| w.field("key").and_then(JsonValue::as_str) == Some(gtk_d234_key.as_str()))
+            .expect("D234 GTK entry"),
+        "floating",
+    ) {
+        let r = sess_b.ctl(&format!("omarchy-toggle-float {gtk_d234_id}"));
+        assert!(r.starts_with("ok"), "D234 usability float: {r}");
+    }
+    let r = sess_b.ctl(&format!("omarchy-float-move {gtk_d234_id} 20 20"));
+    assert!(r.starts_with("ok"), "D234 usability move: {r}");
+    let r = sess_b.ctl(&format!("omarchy-float-resize {gtk_d234_id} 180 100"));
+    assert!(r.starts_with("ok"), "D234 usability resize: {r}");
+    let border = status_u64(&sess_b.status(), "wm_border_size") as u32;
+    let (_, _, usable_w, usable_h) = parse_usable_area(&sess_b.status()).expect("D234 usable area");
+    let inset = border.saturating_mul(2);
+    let expected_content = pikes::core::wm::fit_aspect_ratio(
+        (
+            200u32.saturating_sub(inset).max(1),
+            120u32.saturating_sub(inset).max(1),
+        ),
+        (
+            180u32.saturating_sub(inset).max(1),
+            100u32.saturating_sub(inset).max(1),
+        ),
+        (
+            usable_w.saturating_sub(inset).max(1),
+            usable_h.saturating_sub(inset).max(1),
+        ),
+    );
+    let gtk_d234_key_expected = gtk_d234_key.clone();
+    sess_b.wait_status(
+        move |s| {
+            parse_wm_layout(s).is_ok_and(|l| {
+                l.iter()
+                    .find(|e| e.key() == gtk_d234_key_expected && e.visible)
+                    .is_some_and(|e| (e.tile_w, e.tile_h) == expected_content)
+            })
+        },
+        T,
+        "D234 usability keep_aspect_ratio resize geometry",
+    );
+    wait_quiet(&sess_b, "D234 usability resize quiet");
+    let focus_reply = sess_b.ctl(&format!("omarchy-focus-window {foot_d_id}"));
+    assert!(
+        focus_reply.starts_with("ok"),
+        "D234 focus foot: {focus_reply}"
+    );
+    sess_b.wait_status(
+        |s| s.get("wm_focus").map(String::as_str) == Some(foot_d_key.as_str()),
+        T,
+        "D234 usability foot focus",
+    );
+    broker_b.pointer_move(5, 235);
+    wait_quiet(&sess_b, "D234 usability park pointer");
+    let focus_reply = sess_b.ctl(&format!("omarchy-focus-window {foot_d_id}"));
+    assert!(
+        focus_reply.starts_with("ok"),
+        "D234 refocus foot: {focus_reply}"
+    );
+    broker_b.pointer_move(60, 60);
+    sess_b.wait_status(
+        |s| s.get("pointer_focus").map(String::as_str) == Some(gtk_d234_key.as_str()),
+        T,
+        "D234 usability pointer over no_follow_mouse GTK",
+    );
+    wait_quiet(&sess_b, "D234 usability hover quiet");
+    assert_eq!(
+        sess_b.status()["wm_focus"],
+        foot_d_key,
+        "D234 usability hover must not focus no_follow_mouse GTK"
+    );
+    broker_b.pointer_click(60, 60);
+    sess_b.wait_status(
+        |s| s.get("wm_focus").map(String::as_str) == Some(gtk_d234_key.as_str()),
+        T,
+        "D234 usability click focuses no_follow_mouse GTK",
+    );
+    let tag_add = sess_b.ctl(&format!("omarchy-tag-window {gtk_d234_id} +d234-ugate"));
+    assert!(
+        tag_add.starts_with("ok"),
+        "D234 usability tag gate: {tag_add}"
+    );
+    sess_b.wait_status(
+        |s| {
+            s.get("wm_no_follow_mouse").map(String::as_str) == Some("0")
+                && s.get("wm_idle_inhibit").map(String::as_str) == Some("0")
+                && s.get("idle_window_inhibitors").map(String::as_str) == Some("0")
+        },
+        T,
+        "D234 usability tag re-eval disables flags",
+    );
+    let tag_remove = sess_b.ctl(&format!("omarchy-tag-window {gtk_d234_id} -d234-ugate"));
+    assert!(
+        tag_remove.starts_with("ok"),
+        "D234 usability untag: {tag_remove}"
+    );
+    sess_b.wait_status(
+        |s| {
+            s.get("wm_no_follow_mouse").map(String::as_str) == Some("1")
+                && s.get("wm_idle_inhibit").map(String::as_str) == Some("1")
+                && s.get("idle_window_inhibitors").map(String::as_str) == Some("1")
+        },
+        T,
+        "D234 usability tag removal restores flags",
+    );
+    fs::write(&fx.config, "").expect("write D234 empty usability config");
+    adapter2.send_line("reload");
+    wait_adapter_log(
+        &mut adapter2,
+        "event install_ok reload=1 gen=7 records=0 native=0 aliases=0 skipped=0",
+        "D234 usability empty reload",
+    );
+    sess_b.wait_status(
+        |s| {
+            s.get("bindings_generation").map(String::as_str) == Some("7")
+                && s.get("wm_no_follow_mouse").map(String::as_str) == Some("0")
+                && s.get("wm_no_dim").map(String::as_str) == Some("0")
+                && s.get("wm_idle_inhibit").map(String::as_str) == Some("0")
+                && s.get("wm_keep_aspect_ratio").map(String::as_str) == Some("0")
+                && s.get("wm_no_screen_share").map(String::as_str) == Some("0")
+                && s.get("idle_window_inhibitors").map(String::as_str) == Some("0")
+        },
+        T,
+        "D234 usability empty rules reload clears all flags and idle inhibitor",
+    );
+    lines.push(format!(
+        "scenario=window_rule_enforcement_usability result=PASS claim=pikes_only adapter=pikes-compat-lua+lua-5.5.1 real=gtk3-{gtk_version},foot-{foot_version} hot_reload_existing_gtk=true flags=no_follow_mouse|no_dim|idle_inhibit|keep_aspect_ratio|no_screen_share aspect={}x{} no_follow_mouse=hover_refused click_focus tag_toggle state=restored empty_reload_clears=true ms={}",
+        expected_content.0,
+        expected_content.1,
+        d234_t.elapsed().as_millis()
+    ));
+    foot_d.terminate();
+    wait_quiet(&sess_b, "D234 usability foot retire");
     drop(adapter2);
 
     let tools = tool_probe();

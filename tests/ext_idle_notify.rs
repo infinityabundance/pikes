@@ -6,10 +6,14 @@
 //! agent target-bound input primitive.
 
 mod common;
+#[path = "../src/compat_adapter/protocol.rs"]
+mod protocol;
+#[path = "../src/compat_adapter/rule_expr.rs"]
+mod rule_expr;
 
 use std::collections::BTreeMap;
 use std::fs::File;
-use std::io::Write;
+use std::io::{BufRead, BufReader, Write};
 use std::os::fd::AsFd;
 use std::os::unix::net::UnixStream;
 use std::path::Path;
@@ -17,10 +21,11 @@ use std::time::{Duration, Instant};
 
 use common::capture::{array_field, bool_field, str_field, u64_field};
 use common::surface::SurfaceClient;
-use common::{LockFixtureClient, SessionProc};
+use common::{LockFixtureClient, SessionProc, WmFixtureClient};
 use pikes::core::control::{
     validate_response_envelope, ControlCommand, InputAction, InspectTarget, JsonValue,
 };
+use protocol::{encode_policy_result, parse_policy_request, PolicyResult, RuleIdleInhibit};
 use rustix::event::{poll, PollFd, PollFlags, Timespec};
 use rustix::process::Signal;
 use wayland_client::backend::WaylandError;
@@ -774,6 +779,137 @@ fn session_and_layout(sess: &SessionProc) -> (String, u64) {
         str_field(&workspace, "authority_session_id").to_string(),
         u64_field(&workspace, "layout_generation"),
     )
+}
+
+#[test]
+fn idle_inhibit_window_rule_suppresses_idle_notify_and_survives_recovery() {
+    let mut sess = start_wm();
+    let mut idle = IdleClient::connect(&sess.socket_path).expect("connect idle client");
+    let manager = idle.bind_notifier().expect("bind notifier");
+    idle.create_notification(1, manager, 150, false)
+        .expect("inhibit-aware notification");
+    idle.create_notification(2, manager, 150, true)
+        .expect("input-only notification");
+
+    let mut adapter_write =
+        UnixStream::connect(sess.runtime_dir.join("adapter.sock")).expect("connect adapter socket");
+    adapter_write
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .expect("adapter timeout");
+    adapter_write
+        .set_write_timeout(Some(Duration::from_secs(3)))
+        .expect("adapter timeout");
+    let adapter_read = adapter_write.try_clone().expect("clone adapter");
+    let mut adapter_reader = BufReader::new(adapter_read);
+    let mut recv = |want: &str| -> String {
+        let mut line = String::new();
+        adapter_reader
+            .read_line(&mut line)
+            .unwrap_or_else(|e| panic!("read adapter line for {want}: {e}"));
+        line
+    };
+    adapter_write.write_all(b"hello 5\n").expect("hello");
+    assert_eq!(recv("hello").trim(), "ok hello");
+    adapter_write
+        .write_all(b"install 1 0\ncfg window.rules 1\nend 1\n")
+        .expect("install rules capability");
+    let install = recv("install");
+    assert!(
+        install.starts_with("ok install token=1 gen=1 records=0"),
+        "install reply: {install}"
+    );
+
+    let mut window = WmFixtureClient::connect(&sess.socket_path, false).expect("connect window");
+    window.set_app_id("d234.idle");
+    window.set_title("d234-idle-rule");
+    let (seq, released) = window
+        .begin_solid([0x20, 0x60, 0xA0, 0xFF], 100, 80)
+        .expect("map idle-rule window");
+    let request_line = recv("policy request");
+    let request = parse_policy_request(request_line.trim()).expect("policy request");
+    let result = PolicyResult {
+        idle_inhibit: Some(RuleIdleInhibit::Always),
+        ..PolicyResult::default()
+    };
+    let reply = encode_policy_result(request.token, request.generation, &result)
+        .expect("encode idle policy result");
+    adapter_write
+        .write_all(format!("{reply}\n").as_bytes())
+        .expect("send policy result");
+    window.wait_callback(seq, T).expect("window frame callback");
+    window
+        .wait_released(released + 1, T)
+        .expect("window release");
+
+    sess.wait_status(
+        |s| {
+            s.get("idle_window_inhibitors").map(String::as_str) == Some("1")
+                && s.get("idle_inhibitors").map(String::as_str) == Some("1")
+                && s.get("idle_inhibited").map(String::as_str) == Some("1")
+        },
+        T,
+        "window-rule idle_inhibit honored",
+    );
+    idle.wait_idled(2, 1, T)
+        .expect("input notification ignores window rule");
+    idle.pump_for(Duration::from_millis(260))
+        .expect("pump inhibited");
+    assert_eq!(
+        idle.idled_count(1),
+        0,
+        "get_idle_notification must not idle while visible idle_inhibit window exists"
+    );
+    seat_activity(&sess);
+    idle.wait_resumed(2, 1, T)
+        .expect("input notification resumed");
+    idle.wait_idled(2, 2, T)
+        .expect("input notification re-idles");
+    idle.pump_for(Duration::from_millis(120))
+        .expect("pump after activity");
+    assert_eq!(
+        idle.idled_count(1),
+        0,
+        "normal notification stays suspended"
+    );
+
+    let before = sess.status();
+    let epoch = before["epoch"].parse::<u64>().expect("epoch");
+    let pid = before["worker_pid"].clone();
+    sess.kill_worker(Signal::KILL);
+    let recovered = sess.wait_status(
+        |s| {
+            s.get("phase").is_some_and(|v| v == "running")
+                && s.get("epoch")
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .is_some_and(|v| v > epoch)
+                && s.get("idle_window_inhibitors").map(String::as_str) == Some("1")
+                && s.get("idle_inhibited").map(String::as_str) == Some("1")
+        },
+        T,
+        "worker recovery preserves window idle inhibitor",
+    );
+    assert_ne!(recovered["worker_pid"], pid);
+    idle.pump_for(Duration::from_millis(120))
+        .expect("pump after worker kill");
+    assert_eq!(
+        idle.idled_count(1),
+        0,
+        "worker kill must not release inhibition"
+    );
+
+    drop(window);
+    sess.wait_status(
+        |s| {
+            s.get("idle_window_inhibitors").map(String::as_str) == Some("0")
+                && s.get("idle_inhibited").map(String::as_str) == Some("0")
+        },
+        T,
+        "window close releases window idle inhibitor",
+    );
+    idle.wait_idled(1, 1, T)
+        .expect("fresh timeout arms after window close");
+    drop(idle);
+    sess.quit();
 }
 
 #[test]

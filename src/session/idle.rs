@@ -72,6 +72,7 @@ use wayland_protocols::wp::idle_inhibit::zv1::server::zwp_idle_inhibitor_v1::{
 use super::window_identity::client_connection;
 use super::SessionState;
 use crate::core::idle::{IdleEvent, IdleState};
+use crate::core::wm::{FullscreenMode, IdleInhibitMode};
 use crate::core::{ConnectionId, SurfaceKey};
 
 pub(super) const EXT_IDLE_NOTIFIER_VERSION: u32 = 2;
@@ -375,12 +376,47 @@ impl SessionState {
 
     /// Emit due `idled` events and reconcile inhibitor visibility once per
     /// event-loop iteration. Zero work when no notification or inhibitor
-    /// objects exist.
+    /// objects exist. Window-rule `idle_inhibit` surfaces are reconciled in
+    /// the same bounded pass (always/focus/fullscreen modes; lock obscuring
+    /// removes them from `core.visible` and release re-arms a fresh timeout).
     pub(super) fn sync_idle(&mut self, now: Instant) {
-        if self.idle.notifications.is_empty() && self.idle.inhibitors.is_empty() {
+        let check_windows = self.config.wm_enabled
+            && (self.adapter.rules_active()
+                || self.idle.state.window_inhibitor_count() > 0
+                || !self.idle.notifications.is_empty()
+                || !self.idle.inhibitors.is_empty());
+        if self.idle.notifications.is_empty() && self.idle.inhibitors.is_empty() && !check_windows {
             return;
         }
         let now_ms = self.idle_now_ms(now);
+        if check_windows {
+            let mut honored: Vec<SurfaceKey> = Vec::new();
+            for key in self.wm.visible_windows() {
+                if !self.core.visible.contains(&key)
+                    || !self
+                        .surfaces
+                        .get(&key)
+                        .is_some_and(|record| record.is_alive())
+                {
+                    continue;
+                }
+                let active = match self.wm.window_idle_inhibit(key) {
+                    IdleInhibitMode::None => false,
+                    IdleInhibitMode::Always => true,
+                    IdleInhibitMode::Focus => self.wm.focused() == Some(key),
+                    IdleInhibitMode::Fullscreen => {
+                        self.wm.fullscreen_mode(key) != FullscreenMode::None
+                    }
+                };
+                if active {
+                    honored.push(key);
+                }
+            }
+            let (_, events) = self.idle.state.set_window_inhibitors(now_ms, &honored);
+            if !events.is_empty() {
+                self.dispatch_idle_events(events);
+            }
+        }
         if !self.idle.inhibitors.is_empty() {
             let mut surfaces: Vec<SurfaceKey> = Vec::new();
             for record in &self.idle.inhibitors {
@@ -425,6 +461,10 @@ impl SessionState {
 
     pub(super) fn idle_inhibitor_count(&self) -> usize {
         self.idle.state.inhibitor_count()
+    }
+
+    pub(super) fn idle_window_inhibitor_count(&self) -> usize {
+        self.idle.state.window_inhibitor_count()
     }
 
     pub(super) fn idle_inhibited(&self) -> bool {

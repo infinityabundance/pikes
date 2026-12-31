@@ -152,6 +152,37 @@ pub const MAX_FLOAT_COORD: i32 = 16384;
 pub const MAX_WINDOW_OPACITY_MILLI: u16 = 1000;
 pub const DEFAULT_WINDOW_OPACITY_MILLI: u16 = 1000;
 
+/// Closed idle-inhibit rule mode (pinned Hyprland `idleinhibit` values).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum IdleInhibitMode {
+    #[default]
+    None,
+    Always,
+    Focus,
+    Fullscreen,
+}
+
+impl IdleInhibitMode {
+    pub fn from_u8(value: u8) -> Option<Self> {
+        match value {
+            0 => Some(Self::None),
+            1 => Some(Self::Always),
+            2 => Some(Self::Focus),
+            3 => Some(Self::Fullscreen),
+            _ => None,
+        }
+    }
+
+    pub fn as_u8(self) -> u8 {
+        match self {
+            Self::None => 0,
+            Self::Always => 1,
+            Self::Focus => 2,
+            Self::Fullscreen => 3,
+        }
+    }
+}
+
 /// Validated authority-owned pre-map placement policy for one new toplevel.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct WindowPolicy {
@@ -167,6 +198,63 @@ pub struct WindowPolicy {
     pub opacity: Option<(u16, u16)>,
     /// Rule pin request; applied only when the window is also floating.
     pub pinned: bool,
+    pub no_follow_mouse: bool,
+    pub no_dim: bool,
+    pub idle_inhibit: IdleInhibitMode,
+    pub keep_aspect_ratio: bool,
+    pub no_screen_share: bool,
+}
+
+/// Deterministic content-box aspect fit matching the pinned DragController
+/// selection (`width * ratio > height` keeps width, else keeps height) with
+/// half-away-from-zero integer rounding and a bounded max clamp. Minimum is
+/// one pixel per axis.
+pub fn fit_aspect_ratio(base: (u32, u32), desired: (u32, u32), max: (u32, u32)) -> (u32, u32) {
+    if base.0 == 0 || base.1 == 0 {
+        return (desired.0.max(1), desired.1.max(1));
+    }
+    let (bw, bh) = (u64::from(base.0), u64::from(base.1));
+    let dw = u64::from(desired.0.max(1));
+    let dh = u64::from(desired.1.max(1));
+    let round_div = |num: u64, den: u64| -> u64 { (num.saturating_add(den / 2)) / den };
+    let (mut w, mut h) = if dw.saturating_mul(bh) > dh.saturating_mul(bw) {
+        (dw, round_div(dw.saturating_mul(bh), bw).max(1))
+    } else {
+        (round_div(dh.saturating_mul(bw), bh).max(1), dh)
+    };
+    let mw = u64::from(max.0.max(1));
+    let mh = u64::from(max.1.max(1));
+    if w > mw || h > mh {
+        let h_at_max_w = round_div(mw.saturating_mul(bh), bw).max(1);
+        if h_at_max_w <= mh {
+            w = mw;
+            h = h_at_max_w;
+        } else {
+            let w_at_max_h = round_div(mh.saturating_mul(bw), bh).max(1);
+            h = mh;
+            w = w_at_max_h.min(mw).max(1);
+        }
+    }
+    (
+        w.min(u64::from(u32::MAX)) as u32,
+        h.min(u64::from(u32::MAX)) as u32,
+    )
+}
+
+fn content_size_from_outer(outer: (u32, u32), border: u32) -> (u32, u32) {
+    let inset = border.saturating_mul(2);
+    (
+        outer.0.saturating_sub(inset).max(1),
+        outer.1.saturating_sub(inset).max(1),
+    )
+}
+
+fn outer_size_from_content(content: (u32, u32), border: u32) -> (u32, u32) {
+    let inset = border.saturating_mul(2);
+    (
+        content.0.saturating_add(inset).min(MAX_FLOAT_DIMENSION),
+        content.1.saturating_add(inset).min(MAX_FLOAT_DIMENSION),
+    )
 }
 
 /// Closed tag-name validation shared by authority acceptance and snapshots.
@@ -908,6 +996,13 @@ struct WindowMeta {
     opacity_active_milli: u16,
     opacity_inactive_milli: u16,
     opaque: bool,
+    no_follow_mouse: bool,
+    no_dim: bool,
+    idle_inhibit: IdleInhibitMode,
+    keep_aspect_ratio: bool,
+    no_screen_share: bool,
+    /// Canonical content-box dimensions for keep_aspect_ratio.
+    aspect_base: Option<(u32, u32)>,
 }
 
 impl WindowMeta {
@@ -925,6 +1020,12 @@ impl WindowMeta {
             opacity_active_milli: DEFAULT_WINDOW_OPACITY_MILLI,
             opacity_inactive_milli: DEFAULT_WINDOW_OPACITY_MILLI,
             opaque: false,
+            no_follow_mouse: false,
+            no_dim: false,
+            idle_inhibit: IdleInhibitMode::None,
+            keep_aspect_ratio: false,
+            no_screen_share: false,
+            aspect_base: None,
         }
     }
 }
@@ -1621,6 +1722,47 @@ impl Wm {
         self.windows.get(&surface).is_some_and(|meta| meta.opaque)
     }
 
+    pub fn window_no_follow_mouse(&self, surface: SurfaceKey) -> bool {
+        self.windows
+            .get(&surface)
+            .is_some_and(|meta| meta.no_follow_mouse)
+    }
+
+    pub fn window_no_dim(&self, surface: SurfaceKey) -> bool {
+        self.windows.get(&surface).is_some_and(|meta| meta.no_dim)
+    }
+
+    pub fn window_idle_inhibit(&self, surface: SurfaceKey) -> IdleInhibitMode {
+        self.windows
+            .get(&surface)
+            .map(|meta| meta.idle_inhibit)
+            .unwrap_or_default()
+    }
+
+    pub fn window_keep_aspect_ratio(&self, surface: SurfaceKey) -> bool {
+        self.windows
+            .get(&surface)
+            .is_some_and(|meta| meta.keep_aspect_ratio)
+    }
+
+    pub fn window_aspect_base(&self, surface: SurfaceKey) -> Option<(u32, u32)> {
+        self.windows.get(&surface).and_then(|meta| meta.aspect_base)
+    }
+
+    pub fn window_no_screen_share(&self, surface: SurfaceKey) -> bool {
+        self.windows
+            .get(&surface)
+            .is_some_and(|meta| meta.no_screen_share)
+    }
+
+    pub fn window_keys(&self) -> Vec<SurfaceKey> {
+        let mut out = Vec::new();
+        for workspace in 0..self.workspaces.len() {
+            out.extend_from_slice(self.workspace_windows(workspace));
+        }
+        out
+    }
+
     /// Rule-derived active/inactive opacity in thousandths before the opaque
     /// override is applied.
     pub fn window_rule_opacity(&self, surface: SurfaceKey) -> (u16, u16) {
@@ -1665,6 +1807,49 @@ impl Wm {
         tags: &[String],
         opacity: Option<(u16, u16)>,
     ) -> bool {
+        self.apply_window_rule_eval_inner(surface, tags, opacity, None, None, true)
+    }
+
+    /// Apply a full rule re-evaluation result: legacy tags/opacity plus the
+    /// D234 closed policy flags (last matching rule wins). Missing rule values
+    /// reset to defaults. `current_dims` supplies the current content-box size
+    /// when a rule first enables keep_aspect_ratio without a configured size.
+    pub fn apply_window_rule_policy_eval(
+        &mut self,
+        surface: SurfaceKey,
+        policy: &WindowPolicy,
+        current_dims: Option<(u32, u32)>,
+    ) -> bool {
+        self.apply_window_rule_eval_inner(
+            surface,
+            &policy.tags,
+            policy.opacity,
+            Some(policy),
+            current_dims,
+            true,
+        )
+    }
+
+    /// Hot-reload re-evaluation of the D234 closed properties only. Existing
+    /// legacy tag/opacity reload semantics remain unchanged (D201/§129).
+    pub fn apply_window_rule_props_eval(
+        &mut self,
+        surface: SurfaceKey,
+        policy: &WindowPolicy,
+        current_dims: Option<(u32, u32)>,
+    ) -> bool {
+        self.apply_window_rule_eval_inner(surface, &[], None, Some(policy), current_dims, false)
+    }
+
+    fn apply_window_rule_eval_inner(
+        &mut self,
+        surface: SurfaceKey,
+        tags: &[String],
+        opacity: Option<(u16, u16)>,
+        policy: Option<&WindowPolicy>,
+        current_dims: Option<(u32, u32)>,
+        update_legacy: bool,
+    ) -> bool {
         let Some(meta) = self.windows.get(&surface) else {
             return false;
         };
@@ -1676,37 +1861,96 @@ impl Wm {
         if tags.iter().any(|tag| !valid_window_tag(tag)) {
             return false;
         }
+        let workspace = meta.workspace;
+        let border = meta
+            .border_size
+            .unwrap_or_else(|| self.workspace_border_size(workspace));
+        let (no_follow_mouse, no_dim, idle_inhibit, keep_aspect_ratio, no_screen_share, aspect) =
+            if let Some(policy) = policy {
+                let aspect = if policy.keep_aspect_ratio {
+                    if let Some(size) = policy.size {
+                        Some(content_size_from_outer(size, border))
+                    } else if meta.keep_aspect_ratio && meta.aspect_base.is_some() {
+                        meta.aspect_base
+                    } else if let Some(size) = meta.float_size {
+                        Some(content_size_from_outer(size, border))
+                    } else {
+                        current_dims.map(|(w, h)| (w.max(1), h.max(1)))
+                    }
+                } else {
+                    None
+                };
+                (
+                    policy.no_follow_mouse,
+                    policy.no_dim,
+                    policy.idle_inhibit,
+                    policy.keep_aspect_ratio,
+                    policy.no_screen_share,
+                    aspect,
+                )
+            } else {
+                (
+                    meta.no_follow_mouse,
+                    meta.no_dim,
+                    meta.idle_inhibit,
+                    meta.keep_aspect_ratio,
+                    meta.no_screen_share,
+                    meta.aspect_base,
+                )
+            };
         // Preserve existing tag order: dynamic tags (no trailing `*`) always
         // stay; rule-applied tags stay only while the new rule result still
         // produces them. New rule tags append after existing tags.
-        let mut next_tags: Vec<String> = Vec::new();
-        let mut total = 0usize;
-        for tag in &meta.tags {
-            let keep = !tag.ends_with('*') || tags.iter().any(|next| next == tag);
-            if keep && !next_tags.contains(tag) {
+        let next_tags: Vec<String> = if update_legacy {
+            let mut next_tags: Vec<String> = Vec::new();
+            let mut total = 0usize;
+            for tag in &meta.tags {
+                let keep = !tag.ends_with('*') || tags.iter().any(|next| next == tag);
+                if keep && !next_tags.contains(tag) {
+                    total = total.saturating_add(tag.len());
+                    next_tags.push(tag.clone());
+                }
+            }
+            for tag in tags {
+                if !tag.ends_with('*') || next_tags.contains(tag) {
+                    continue;
+                }
                 total = total.saturating_add(tag.len());
                 next_tags.push(tag.clone());
             }
-        }
-        for tag in tags {
-            if !tag.ends_with('*') || next_tags.contains(tag) {
-                continue;
+            if next_tags.len() > MAX_WINDOW_TAGS || total > MAX_TOTAL_TAG_BYTES {
+                return false;
             }
-            total = total.saturating_add(tag.len());
-            next_tags.push(tag.clone());
-        }
-        if next_tags.len() > MAX_WINDOW_TAGS || total > MAX_TOTAL_TAG_BYTES {
-            return false;
-        }
+            next_tags
+        } else {
+            meta.tags.clone()
+        };
+        let (active_milli, inactive_milli) = if update_legacy {
+            (active_milli, inactive_milli)
+        } else {
+            (meta.opacity_active_milli, meta.opacity_inactive_milli)
+        };
         let Some(meta) = self.windows.get_mut(&surface) else {
             return false;
         };
         let changed = meta.tags != next_tags
             || meta.opacity_active_milli != active_milli
-            || meta.opacity_inactive_milli != inactive_milli;
+            || meta.opacity_inactive_milli != inactive_milli
+            || meta.no_follow_mouse != no_follow_mouse
+            || meta.no_dim != no_dim
+            || meta.idle_inhibit != idle_inhibit
+            || meta.keep_aspect_ratio != keep_aspect_ratio
+            || meta.no_screen_share != no_screen_share
+            || meta.aspect_base != aspect;
         meta.tags = next_tags;
         meta.opacity_active_milli = active_milli;
         meta.opacity_inactive_milli = inactive_milli;
+        meta.no_follow_mouse = no_follow_mouse;
+        meta.no_dim = no_dim;
+        meta.idle_inhibit = idle_inhibit;
+        meta.keep_aspect_ratio = keep_aspect_ratio;
+        meta.no_screen_share = no_screen_share;
+        meta.aspect_base = aspect;
         changed
     }
 
@@ -1719,6 +1963,14 @@ impl Wm {
         surface: SurfaceKey,
         policy: &WindowPolicy,
     ) -> bool {
+        let border = self
+            .windows
+            .get(&surface)
+            .map(|meta| {
+                meta.border_size
+                    .unwrap_or_else(|| self.workspace_border_size(meta.workspace))
+            })
+            .unwrap_or(0);
         let Some(meta) = self.windows.get_mut(&surface) else {
             return false;
         };
@@ -1727,6 +1979,13 @@ impl Wm {
             if meta.float_size != Some(size) {
                 meta.float_size = Some(size);
                 changed = true;
+            }
+            if policy.keep_aspect_ratio {
+                let aspect = Some(content_size_from_outer(size, border));
+                if meta.aspect_base != aspect {
+                    meta.aspect_base = aspect;
+                    changed = true;
+                }
             }
         }
         if let Some(move_to) = policy.move_to {
@@ -1954,7 +2213,7 @@ impl Wm {
         let mut out: Vec<(SurfaceKey, u8)> = if let Some(special) = self.active_special_workspace()
         {
             let mut out: Vec<(SurfaceKey, u8)> = visible(self.current)
-                .map(|key| (key, SPECIAL_DIM_ALPHA))
+                .map(|key| (key, self.window_dim(key)))
                 .collect();
             out.extend(visible(special).map(|key| (key, 0)));
             out
@@ -1989,7 +2248,7 @@ impl Wm {
     }
 
     pub fn window_dim(&self, surface: SurfaceKey) -> u8 {
-        if self.is_pinned(surface) {
+        if self.is_pinned(surface) || self.window_no_dim(surface) {
             return 0;
         }
         if self.active_special.is_some() && self.workspace_of(surface) == Some(self.current) {
@@ -2937,6 +3196,16 @@ impl Wm {
         } else {
             self.active_group_for_map(workspace, previous_focus)
         };
+        let border_for_aspect = policy
+            .border_size
+            .unwrap_or_else(|| self.workspace_border_size(workspace));
+        let aspect_base = if policy.keep_aspect_ratio {
+            policy
+                .size
+                .map(|size| content_size_from_outer(size, border_for_aspect))
+        } else {
+            None
+        };
         let Some(ws) = self.workspaces.get_mut(workspace) else {
             return false;
         };
@@ -2971,6 +3240,12 @@ impl Wm {
                 opacity_active_milli,
                 opacity_inactive_milli,
                 opaque: false,
+                no_follow_mouse: policy.no_follow_mouse,
+                no_dim: policy.no_dim,
+                idle_inhibit: policy.idle_inhibit,
+                keep_aspect_ratio: policy.keep_aspect_ratio,
+                no_screen_share: policy.no_screen_share,
+                aspect_base,
             },
         );
         self.note_layout_intent();
@@ -3676,7 +3951,14 @@ impl Wm {
         true
     }
 
-    fn set_float_size_in(&mut self, window: Option<SurfaceKey>, width: u32, height: u32) -> bool {
+    fn set_float_size_in(
+        &mut self,
+        window: Option<SurfaceKey>,
+        width: u32,
+        height: u32,
+        area: TileRect,
+        current_dims: Option<(u32, u32)>,
+    ) -> bool {
         if width == 0 || height == 0 || width > MAX_FLOAT_DIMENSION || height > MAX_FLOAT_DIMENSION
         {
             return false;
@@ -3684,13 +3966,47 @@ impl Wm {
         let Some(surface) = self.float_target(window) else {
             return false;
         };
+        let (width, height, aspect) = {
+            let Some(meta) = self.windows.get(&surface) else {
+                return false;
+            };
+            let border = meta
+                .border_size
+                .unwrap_or_else(|| self.workspace_border_size(meta.workspace));
+            if meta.keep_aspect_ratio {
+                let base = meta
+                    .aspect_base
+                    .or_else(|| {
+                        meta.float_size
+                            .map(|size| content_size_from_outer(size, border))
+                    })
+                    .or_else(|| current_dims.map(|(w, h)| (w.max(1), h.max(1))));
+                if let Some(base) = base {
+                    let desired = content_size_from_outer((width, height), border);
+                    let max_outer = (
+                        area.width.clamp(1, MAX_FLOAT_DIMENSION),
+                        area.height.clamp(1, MAX_FLOAT_DIMENSION),
+                    );
+                    let fit =
+                        fit_aspect_ratio(base, desired, content_size_from_outer(max_outer, border));
+                    let outer = outer_size_from_content(fit, border);
+                    (outer.0, outer.1, Some(base))
+                } else {
+                    (width, height, None)
+                }
+            } else {
+                (width, height, meta.aspect_base)
+            }
+        };
         let Some(meta) = self.windows.get_mut(&surface) else {
             return false;
         };
-        if meta.float_size == Some((width, height)) {
+        let changed = meta.float_size != Some((width, height)) || meta.aspect_base != aspect;
+        if !changed {
             return false;
         }
         meta.float_size = Some((width, height));
+        meta.aspect_base = aspect;
         self.note_layout_intent();
         self.invalidate_layout_cache();
         true
@@ -3716,6 +4032,7 @@ impl Wm {
         true
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn set_float_geometry_in(
         &mut self,
         window: Option<SurfaceKey>,
@@ -3723,6 +4040,8 @@ impl Wm {
         y: i32,
         width: u32,
         height: u32,
+        area: TileRect,
+        current_dims: Option<(u32, u32)>,
     ) -> bool {
         if width == 0
             || height == 0
@@ -3736,18 +4055,52 @@ impl Wm {
         let Some(surface) = self.float_target(window) else {
             return false;
         };
+        let (width, height, aspect) = {
+            let Some(meta) = self.windows.get(&surface) else {
+                return false;
+            };
+            let border = meta
+                .border_size
+                .unwrap_or_else(|| self.workspace_border_size(meta.workspace));
+            if meta.keep_aspect_ratio {
+                let base = meta
+                    .aspect_base
+                    .or_else(|| {
+                        meta.float_size
+                            .map(|size| content_size_from_outer(size, border))
+                    })
+                    .or_else(|| current_dims.map(|(w, h)| (w.max(1), h.max(1))));
+                if let Some(base) = base {
+                    let desired = content_size_from_outer((width, height), border);
+                    let max_outer = (
+                        area.width.clamp(1, MAX_FLOAT_DIMENSION),
+                        area.height.clamp(1, MAX_FLOAT_DIMENSION),
+                    );
+                    let fit =
+                        fit_aspect_ratio(base, desired, content_size_from_outer(max_outer, border));
+                    let outer = outer_size_from_content(fit, border);
+                    (outer.0, outer.1, Some(base))
+                } else {
+                    (width, height, None)
+                }
+            } else {
+                (width, height, meta.aspect_base)
+            }
+        };
         let Some(meta) = self.windows.get_mut(&surface) else {
             return false;
         };
         if meta.float_size == Some((width, height))
             && meta.float_move == Some((x, y))
             && !meta.float_center
+            && meta.aspect_base == aspect
         {
             return false;
         }
         meta.float_size = Some((width, height));
         meta.float_move = Some((x, y));
         meta.float_center = false;
+        meta.aspect_base = aspect;
         self.note_layout_intent();
         self.invalidate_layout_cache();
         true
@@ -4194,7 +4547,13 @@ impl Wm {
                 window,
                 width,
                 height,
-            } => outcome(self.set_float_size_in(window, width, height)),
+            } => {
+                let current = self
+                    .float_target(window)
+                    .and_then(|surface| self.rect_for(surface, output, area))
+                    .map(|rect| (rect.width.max(1), rect.height.max(1)));
+                outcome(self.set_float_size_in(window, width, height, area, current))
+            }
             WmCommand::SetFloatPosition { window, x, y } => {
                 outcome(self.move_float_in(window, x, y))
             }
@@ -4204,7 +4563,13 @@ impl Wm {
                 y,
                 width,
                 height,
-            } => outcome(self.set_float_geometry_in(window, x, y, width, height)),
+            } => {
+                let current = self
+                    .float_target(window)
+                    .and_then(|surface| self.rect_for(surface, output, area))
+                    .map(|rect| (rect.width.max(1), rect.height.max(1)));
+                outcome(self.set_float_geometry_in(window, x, y, width, height, area, current))
+            }
             WmCommand::CenterFloat(window) => outcome(self.center_float_in(window)),
             WmCommand::AlterZorder { window, top } => outcome(self.alter_zorder_in(window, top)),
             WmCommand::TagWindow { window, add, tag } => {
@@ -7474,5 +7839,213 @@ mod tests {
             .changed());
         assert_eq!(wm.workspace_layout_label(0), "dwindle");
         assert_eq!(wm.workspace_layout_label(slot), "dwindle");
+    }
+
+    #[test]
+    fn d234_rule_flags_no_dim_idle_no_follow_no_share_reeval_and_recovery() {
+        let output = TileRect::new(0, 0, 320, 240);
+        let mut wm = Wm::new();
+        wm.set_config(WmConfig {
+            border_size: 2,
+            ..WmConfig::default()
+        });
+        let policy = WindowPolicy {
+            floating: true,
+            size: Some((200, 120)),
+            no_follow_mouse: true,
+            no_dim: true,
+            idle_inhibit: IdleInhibitMode::Always,
+            keep_aspect_ratio: true,
+            no_screen_share: true,
+            ..WindowPolicy::default()
+        };
+        assert!(wm.map_window_with_policy_in(key(1), output, output, &policy));
+        assert!(wm.map_window_in(key(2), output, output));
+        assert!(wm.window_no_follow_mouse(key(1)));
+        assert!(wm.window_no_dim(key(1)));
+        assert_eq!(wm.window_idle_inhibit(key(1)), IdleInhibitMode::Always);
+        assert!(wm.window_keep_aspect_ratio(key(1)));
+        assert!(wm.window_no_screen_share(key(1)));
+        assert_eq!(wm.window_aspect_base(key(1)), Some((196, 116)));
+        assert!(!wm.window_no_follow_mouse(key(2)));
+        assert_eq!(wm.window_idle_inhibit(key(2)), IdleInhibitMode::None);
+
+        let special = SpecialWorkspaceName::parse("scratch").unwrap();
+        assert!(wm.toggle_special_in(special, output, output));
+        assert_eq!(wm.window_dim(key(1)), 0, "no_dim window never dims");
+        assert_eq!(wm.window_dim(key(2)), SPECIAL_DIM_ALPHA);
+        let dims = wm.visible_with_dim();
+        assert!(dims.contains(&(key(1), 0)));
+        assert!(dims.contains(&(key(2), SPECIAL_DIM_ALPHA)));
+
+        let recovered = wm.clone();
+        assert!(recovered.layout_equal(&wm));
+        assert!(recovered.window_no_follow_mouse(key(1)));
+        assert_eq!(
+            recovered.window_idle_inhibit(key(1)),
+            IdleInhibitMode::Always
+        );
+        assert!(recovered.window_no_screen_share(key(1)));
+        assert_eq!(recovered.window_dim(key(1)), 0);
+
+        // Re-evaluation with no matching rule resets every closed flag and
+        // clears the aspect base; re-enabling restores it from current dims.
+        assert!(wm.apply_window_rule_policy_eval(
+            key(1),
+            &WindowPolicy::default(),
+            Some((196, 116))
+        ));
+        assert!(!wm.window_no_follow_mouse(key(1)));
+        assert!(!wm.window_no_dim(key(1)));
+        assert_eq!(wm.window_idle_inhibit(key(1)), IdleInhibitMode::None);
+        assert!(!wm.window_keep_aspect_ratio(key(1)));
+        assert!(!wm.window_no_screen_share(key(1)));
+        assert_eq!(wm.window_aspect_base(key(1)), None);
+        assert_eq!(wm.window_dim(key(1)), SPECIAL_DIM_ALPHA);
+        let mut again = WindowPolicy {
+            idle_inhibit: IdleInhibitMode::Fullscreen,
+            keep_aspect_ratio: true,
+            ..WindowPolicy::default()
+        };
+        again.tags = vec!["rule-tag*".to_string()];
+        assert!(wm.apply_window_rule_policy_eval(key(1), &again, Some((196, 116))));
+        assert_eq!(wm.window_idle_inhibit(key(1)), IdleInhibitMode::Fullscreen);
+        assert_eq!(wm.window_aspect_base(key(1)), Some((196, 116)));
+        assert_eq!(wm.window_tags(key(1)), &["rule-tag*".to_string()]);
+        assert!(!wm.window_no_dim(key(1)));
+        assert!(!wm.apply_window_rule_eval(key(1), &["rule-tag*".to_string()], None));
+    }
+
+    #[test]
+    fn d234_keep_aspect_ratio_float_resize_preserves_content_ratio_and_clamps() {
+        let output = TileRect::new(0, 0, 640, 480);
+        assert_eq!(
+            fit_aspect_ratio((5, 3), (120, 100), (1000, 1000)),
+            (167, 100)
+        );
+        assert_eq!(fit_aspect_ratio((5, 3), (100, 20), (1000, 1000)), (100, 60));
+        assert_eq!(fit_aspect_ratio((5, 3), (200, 100), (120, 120)), (120, 72));
+        assert_eq!(
+            fit_aspect_ratio((196, 116), (246, 96), (1000, 1000)),
+            (246, 146)
+        );
+        assert_eq!(fit_aspect_ratio((20, 20), (0, 0), (100, 100)), (1, 1));
+        assert_eq!(fit_aspect_ratio((1, 3), (10, 10), (4, 100)), (4, 12));
+
+        let mut wm = Wm::new();
+        wm.set_config(WmConfig {
+            border_size: 2,
+            ..WmConfig::default()
+        });
+        let aspect = WindowPolicy {
+            floating: true,
+            size: Some((200, 120)),
+            keep_aspect_ratio: true,
+            ..WindowPolicy::default()
+        };
+        assert!(wm.map_window_with_policy_in(key(1), output, output, &aspect));
+        assert_eq!(wm.window_aspect_base(key(1)), Some((196, 116)));
+        let first = wm.rect_for(key(1), output, output).unwrap();
+        assert_eq!((first.width, first.height), (196, 116));
+        // Absolute resize anchors on the configured content ratio.
+        assert!(wm
+            .apply_command_in(
+                WmCommand::SetFloatSize {
+                    window: Some(key(1)),
+                    width: 250,
+                    height: 100,
+                },
+                output,
+                output
+            )
+            .changed());
+        let rect = wm.rect_for(key(1), output, output).unwrap();
+        assert_eq!((rect.width, rect.height), (246, 146));
+        assert_eq!(
+            wm.floating_outer_rect_for(key(1), output, output)
+                .map(|r| (r.width, r.height)),
+            Some((250, 150))
+        );
+        // SetFloatGeometry keeps the ratio, clamps to area preserving ratio.
+        assert!(wm
+            .apply_command_in(
+                WmCommand::SetFloatGeometry {
+                    window: Some(key(1)),
+                    x: 20,
+                    y: 30,
+                    width: 300,
+                    height: 100,
+                },
+                output,
+                output
+            )
+            .changed());
+        let rect = wm.rect_for(key(1), output, output).unwrap();
+        assert_eq!((rect.x, rect.y), (22, 32));
+        assert_eq!((rect.width, rect.height), (296, 175));
+        assert!(wm
+            .apply_command_in(
+                WmCommand::SetFloatGeometry {
+                    window: Some(key(1)),
+                    x: 20,
+                    y: 30,
+                    width: 900,
+                    height: 900,
+                },
+                output,
+                output
+            )
+            .changed());
+        let rect = wm.rect_for(key(1), output, output).unwrap();
+        assert_eq!((rect.width, rect.height), (636, 376));
+        assert!(rect.width + 4 <= 640 && rect.height + 4 <= 480);
+
+        // Disabling the rule restores exact unconstrained absolute resize.
+        assert!(wm.apply_window_rule_policy_eval(
+            key(1),
+            &WindowPolicy {
+                floating: true,
+                ..WindowPolicy::default()
+            },
+            Some((rect.width, rect.height))
+        ));
+        assert!(!wm.window_keep_aspect_ratio(key(1)));
+        assert!(wm
+            .apply_command_in(
+                WmCommand::SetFloatSize {
+                    window: Some(key(1)),
+                    width: 200,
+                    height: 100,
+                },
+                output,
+                output
+            )
+            .changed());
+        assert_eq!(
+            wm.rect_for(key(1), output, output)
+                .map(|r| (r.width, r.height)),
+            Some((196, 96))
+        );
+
+        // Tiled and fullscreen windows are unaffected by keep_aspect_ratio.
+        let tiled_aspect = WindowPolicy {
+            floating: false,
+            keep_aspect_ratio: true,
+            ..WindowPolicy::default()
+        };
+        assert!(wm.map_window_with_policy_in(key(2), output, output, &tiled_aspect));
+        let before = wm.rect_for(key(2), output, output).unwrap();
+        assert!(!wm
+            .apply_command_in(
+                WmCommand::SetFloatSize {
+                    window: Some(key(2)),
+                    width: 200,
+                    height: 100,
+                },
+                output,
+                output
+            )
+            .changed());
+        assert_eq!(wm.rect_for(key(2), output, output), Some(before));
     }
 }

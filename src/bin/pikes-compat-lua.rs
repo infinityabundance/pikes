@@ -934,7 +934,19 @@ struct PreparedInstall {
     translation: Translation,
     runtime: LuaRuntime,
     rules: Vec<policy::CompiledRule>,
+    rules_signature: u64,
     env: BTreeMap<String, String>,
+}
+
+fn rule_report_signature(rules: &[protocol::WindowRule]) -> u64 {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for rule in rules {
+        for byte in format!("{rule:?}").bytes() {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(0x100000001b3);
+        }
+    }
+    hash
 }
 
 struct Adapter {
@@ -948,6 +960,7 @@ struct Adapter {
     lua_path: String,
     runtime: Option<LuaRuntime>,
     rules: Vec<policy::CompiledRule>,
+    rules_signature: u64,
     env: BTreeMap<String, String>,
     startup_pending: bool,
     next_startup_index: u32,
@@ -995,6 +1008,7 @@ impl Adapter {
             lua_path,
             runtime: None,
             rules: Vec::new(),
+            rules_signature: 0,
             env: BTreeMap::new(),
             startup_pending: false,
             next_startup_index: 0,
@@ -1146,6 +1160,7 @@ impl Adapter {
             let translation = translate(&report, alias_prefix)?;
             let env = report.envs.clone();
             let (rules, rejected) = policy::compile_rules(&report.window_rules);
+            let rules_signature = rule_report_signature(&report.window_rules);
             self.log_lua_loaded(&report, mode, rules.len(), rejected);
             self.logger.log("event lua_runtime_unavailable");
             return Ok(PreparedInstall {
@@ -1160,6 +1175,7 @@ impl Adapter {
                     alive: false,
                 },
                 rules,
+                rules_signature,
                 env,
             });
         }
@@ -1167,6 +1183,7 @@ impl Adapter {
         let translation = translate(&report, alias_prefix)?;
         let env = report.envs.clone();
         let (rules, rejected) = policy::compile_rules(&report.window_rules);
+        let rules_signature = rule_report_signature(&report.window_rules);
         self.log_lua_loaded(&report, mode, rules.len(), rejected);
         let events = event_map(&report);
         let mut runtime = LuaRuntime {
@@ -1188,6 +1205,7 @@ impl Adapter {
             translation,
             runtime,
             rules,
+            rules_signature,
             env,
         })
     }
@@ -2180,12 +2198,20 @@ impl Adapter {
                     &rule,
                     protocol::MAX_WINDOW_RULES,
                 ) {
-                    Ok(outcome) => self.logger.log(&format!(
-                        "event window_rule runtime=1 result=ok op={} name={} rules={}",
-                        outcome.as_str(),
-                        rule.name,
-                        self.rules.len()
-                    )),
+                    Ok(outcome) => {
+                        self.logger.log(&format!(
+                            "event window_rule runtime=1 result=ok op={} name={} rules={}",
+                            outcome.as_str(),
+                            rule.name,
+                            self.rules.len()
+                        ));
+                        if !matches!(outcome, policy::RuleUpdate::Missing) {
+                            self.rules_signature ^= 1;
+                            if self.sock.write_all(b"rules_changed\n").is_err() {
+                                self.logger.log("event rules_changed_write_failed");
+                            }
+                        }
+                    }
                     Err(reason) => self.logger.log(&format!(
                         "event window_rule runtime=1 result=rejected reason={reason} name={}",
                         rule.name
@@ -2904,6 +2930,7 @@ impl Adapter {
             translation,
             runtime,
             rules,
+            rules_signature,
             env,
         } = prepared;
         self.book.mark_sent_with_action(
@@ -3022,6 +3049,8 @@ impl Adapter {
                                         "event runtime_swap old_timers={old_timers}"
                                     ));
                                     self.rules = rules;
+                                    let rules_changed = rules_signature != self.rules_signature;
+                                    self.rules_signature = rules_signature;
                                     self.env = env;
                                     self.startup_pending = false;
                                     self.runtime = Some(runtime);
@@ -3046,6 +3075,11 @@ impl Adapter {
                                             log_escape(&e)
                                         ));
                                         return Err(e);
+                                    }
+                                    if rules_changed
+                                        && self.sock.write_all(b"rules_changed reload\n").is_err()
+                                    {
+                                        self.logger.log("event rules_changed_write_failed");
                                     }
                                     return Ok(());
                                 }
@@ -3082,6 +3116,7 @@ impl Adapter {
                                 self.logger
                                     .log(&format!("event runtime_swap old_timers={old_timers}"));
                                 self.rules = rules;
+                                self.rules_signature = rules_signature;
                                 self.env = env;
                                 self.startup_pending = true;
                                 self.runtime = Some(runtime);

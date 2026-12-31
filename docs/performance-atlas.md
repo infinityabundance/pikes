@@ -967,3 +967,35 @@ deployment stripped 6,536,272/6,576,000 B; `footprint-1798683818`
 `prod_diagnose_bytes=1815`, `field_count=76`. No performance claim beyond the
 unchanged idle/budget gates and no paired Hyprland/desktop differential
 measurement is made.
+
+## 20. D234 bounded window-rule enforcement
+
+D234 adds no steady-state per-frame render or publication work and no new
+thread/timer/poll source. `no_follow_mouse` adds one authority flag check on
+`follow_pointer_focus`; `no_dim` is a per-window accessor check in compositing
+geometry; `idle_inhibit` reconciles bounded visible-window records inside the
+existing once-per-loop `sync_idle()` only when WM/adapter rules or idle state
+exist, and reuses D233's suspended-deadline logic so an inhibited notification
+adds no poll wakeup; `keep_aspect_ratio` adds bounded deterministic integer
+arithmetic only on floating resize requests; `no_screen_share` adds one flag
+check on native capture; reload/re-evaluation is bounded by
+`MAX_PENDING_EVALS=4` and only runs on explicit rules-changed signals. The
+incremental real-client idle suppression test remains at ≤1 authority CPU
+tick over 400 ms (D233) with no extra idle wakeups; no new performance claim
+beyond the unchanged gates is made.
+
+Fresh bounded lab `budget-1798688502` PASS (71 s, peak 1,258,438,656 B,
+oom_kill=0) reports ready RSS **4,920/6,144 KiB**, idle **0 ns / 0 context
+switches**, unchanged dependency counts 64/70/125, authority stripped
+4,683,928/4,692,000 B, Lua adapter stripped 1,194,088/1,220,000 B and
+deployment stripped 6,561,224/6,576,000 B; `footprint-1798688581`
+`budget_verdict=yes` with baseline RSS 5,152/6,144 KiB,
+`prod_diagnose_bytes=1815`, `field_count=76`. Deliberate measured budget
+revisions are limited to the Lua shim line budget (2,201/2,250), Lua adapter
+stripped binary (1,194,088/1,220,000 B) and its diagnostic unstripped
+reference (6,705,840/6,850,000 B); all SLOC ceilings remain at D233 values and
+pass. Bench/control-plane/interference budgets remain governed by the
+existing gates and were not redefined; no paired Hyprland/desktop differential
+or physical performance claim is made. See `docs/decisions.md` D234,
+`docs/evidence.md` D234, `docs/contracts.md` §130 and
+`docs/architecture-budget.md` D234.

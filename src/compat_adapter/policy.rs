@@ -416,6 +416,21 @@ fn evaluate_inner(
         if let Some(no_focus) = props.no_initial_focus {
             result.no_initial_focus = no_focus;
         }
+        if let Some(value) = props.no_follow_mouse {
+            result.no_follow_mouse = Some(value);
+        }
+        if let Some(value) = props.no_dim {
+            result.no_dim = Some(value);
+        }
+        if let Some(value) = props.idle_inhibit {
+            result.idle_inhibit = Some(value);
+        }
+        if let Some(value) = props.keep_aspect_ratio {
+            result.keep_aspect_ratio = Some(value);
+        }
+        if let Some(value) = props.no_screen_share {
+            result.no_screen_share = Some(value);
+        }
         if let Some(opacity) = props.opacity {
             any_opacity = true;
             if opacity.active_milli <= MAX_OPACITY_MILLI {

@@ -149,6 +149,9 @@ pub enum IdleInhibitError {
 pub struct IdleState {
     notifications: Vec<IdleNotification>,
     inhibitors: Vec<IdleInhibitor>,
+    /// Authority window-rule inhibitors (`idle_inhibit`), honored only while
+    /// the window is visible and its closed mode condition holds.
+    window_inhibitors: Vec<SurfaceKey>,
     next_id: u64,
     next_inhibitor_id: u64,
     last_activity_ms: u64,
@@ -169,9 +172,17 @@ impl IdleState {
             .count()
     }
 
-    /// Number of live inhibitor records.
+    /// Number of live inhibitor records (protocol objects plus honored
+    /// window-rule inhibitors).
     pub fn inhibitor_count(&self) -> usize {
-        self.inhibitors.len()
+        self.inhibitors
+            .len()
+            .saturating_add(self.window_inhibitors.len())
+    }
+
+    /// Number of currently honored window-rule inhibitors.
+    pub fn window_inhibitor_count(&self) -> usize {
+        self.window_inhibitors.len()
     }
 
     /// Number of live inhibitor records owned by `connection`.
@@ -323,12 +334,40 @@ impl IdleState {
     ) -> (usize, Vec<IdleEvent>) {
         let before = self.inhibitors.len();
         self.inhibitors.retain(|record| record.surface != surface);
-        let removed = before - self.inhibitors.len();
+        let window_before = self.window_inhibitors.len();
+        self.window_inhibitors.retain(|key| *key != surface);
+        let removed =
+            (before - self.inhibitors.len()) + (window_before - self.window_inhibitors.len());
         if removed == 0 {
             return (0, Vec::new());
         }
         let (_, events) = self.apply_inhibited(now_ms);
         (removed, events)
+    }
+
+    /// Replace the bounded set of honored window-rule inhibitor surfaces.
+    /// Empty clears them. Transitions use the same pure inhibit machinery as
+    /// protocol inhibitors (suspend/resume, fresh re-arm on release).
+    pub fn set_window_inhibitors(
+        &mut self,
+        now_ms: u64,
+        surfaces: &[SurfaceKey],
+    ) -> (bool, Vec<IdleEvent>) {
+        let mut next: Vec<SurfaceKey> = Vec::new();
+        for surface in surfaces {
+            if next.len() >= MAX_IDLE_INHIBITORS {
+                break;
+            }
+            if !next.contains(surface) {
+                next.push(*surface);
+            }
+        }
+        if next == self.window_inhibitors {
+            return (false, Vec::new());
+        }
+        self.window_inhibitors = next;
+        let (_, events) = self.apply_inhibited(now_ms);
+        (true, events)
     }
 
     /// Remove every inhibitor owned by `connection`. Returns the number removed
@@ -372,7 +411,8 @@ impl IdleState {
     }
 
     fn apply_inhibited(&mut self, now_ms: u64) -> (bool, Vec<IdleEvent>) {
-        let inhibited = self.inhibitors.iter().any(|record| record.honored);
+        let inhibited = self.inhibitors.iter().any(|record| record.honored)
+            || !self.window_inhibitors.is_empty();
         if inhibited == self.inhibited {
             return (false, Vec::new());
         }
@@ -802,5 +842,53 @@ mod tests {
         assert_eq!(removed, MAX_IDLE_INHIBITORS_PER_CONNECTION);
         assert_eq!(state.inhibitor_count(), before - removed);
         assert_eq!(state.remove_connection_inhibitors(40, C2).0, 0);
+    }
+
+    #[test]
+    fn window_rule_inhibitor_suppresses_rearms_counts_and_surface_cleanup() {
+        let mut state = IdleState::default();
+        let normal = state.add_notification(0, C1, 100).unwrap();
+        let input = state.add_input_notification(0, C2, 100).unwrap();
+        assert_eq!(state.next_deadline_ms(), Some(100));
+        let window = skey(C1, 40);
+        let (changed, events) = state.set_window_inhibitors(0, &[window]);
+        assert!(changed);
+        assert!(events.is_empty());
+        assert!(state.is_inhibited());
+        assert_eq!(state.window_inhibitor_count(), 1);
+        assert_eq!(state.inhibitor_count(), 1);
+        assert!(state.notification(normal).unwrap().is_suspended());
+        assert!(!state.notification(input).unwrap().is_suspended());
+        assert!(state.sync(500).contains(&IdleEvent::Idled(input)));
+        assert!(!state.sync(500).contains(&IdleEvent::Idled(normal)));
+        assert_eq!(state.next_deadline_ms(), None);
+
+        // Releasing the last window inhibitor re-arms a fresh full timeout.
+        let (changed, events) = state.set_window_inhibitors(600, &[]);
+        assert!(changed);
+        assert!(events.is_empty());
+        assert!(!state.is_inhibited());
+        assert_eq!(state.window_inhibitor_count(), 0);
+        assert_eq!(state.notification(normal).unwrap().deadline_ms(), 700);
+        assert!(state.sync(699).is_empty());
+        assert_eq!(state.sync(700), vec![IdleEvent::Idled(normal)]);
+        // Re-inhibiting after expiry resumes once and holds the deadline.
+        let (changed, events) = state.set_window_inhibitors(700, &[window, skey(C1, 41)]);
+        assert!(changed);
+        assert_eq!(events, vec![IdleEvent::Resumed(normal)]);
+        assert_eq!(state.window_inhibitor_count(), 2);
+        assert_eq!(state.inhibitor_count(), 2);
+        assert!(state.sync(2_000).is_empty());
+        let (removed, events) = state.remove_inhibitors_for_surface(2_000, window);
+        assert_eq!(removed, 1);
+        assert!(events.is_empty());
+        assert!(state.is_inhibited(), "second window inhibitor remains");
+        let (changed, events) = state.set_window_inhibitors(2_000, &[]);
+        assert!(changed);
+        assert!(events.is_empty());
+        assert_eq!(state.notification(normal).unwrap().deadline_ms(), 2_100);
+        assert_eq!(state.sync(2_100), vec![IdleEvent::Idled(normal)]);
+        // Setting the same set is a no-op (no spurious events/state changes).
+        assert_eq!(state.set_window_inhibitors(2_100, &[]), (false, Vec::new()));
     }
 }

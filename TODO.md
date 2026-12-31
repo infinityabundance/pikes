@@ -235,21 +235,25 @@ better execution. Razor-thin is the implementation, not the experience.
   `omarchy-mode-opened*`+floated+workspace tags, cascade-1 outer
   `94,74,205x163`/inner `96,76,201x159`, runtime replace/disable, reload
   cascade reset documented, post-dwindle window tiled; lock/worker-SIGKILL/
-  malformed retained. **Remaining gaps:** `workspace` move property,
-  `keep_aspect_ratio`, `no_dim`, `no_follow_mouse`, `stay_focused`,
-  `suppress_event`, `no_screen_share`, `idle_inhibit`, `decorate`,
-  `no_blur`/`no_shadow`/`no_anim`, `rounding`, `scroll_touchpad`,
-  `focus_on_activate`, `content`/xwayland/float/fullscreen/pin match keys,
-  special workspaces/`r[1-2147483647]`/range endpoints >10, and
-  `workspace=special silent` stay open/counted; differential Hyprland
-  rounding reference remains unverified.
+  malformed retained. **Remaining gaps (D234 now implements and proves
+  `no_follow_mouse`, `no_dim`, `idle_inhibit`, `keep_aspect_ratio` and
+  `no_screen_share`):** `workspace` move property, `stay_focused`,
+  `suppress_event`, `decorate`, `no_blur`/`no_shadow`/`no_anim`, `rounding`,
+  `scroll_touchpad`, `focus_on_activate`, `content`/xwayland/float/fullscreen/
+  pin match keys, special workspaces/`r[1-2147483647]`/range endpoints >10,
+  and `workspace=special silent` stay open/counted; floating keyboard
+  relative aspect resize and differential Hyprland rounding reference remain
+  unverified.
 - [ ] **P1 remaining window-rule properties and matches:** the remaining
   property and match-key gaps listed above, including `workspace` move
-  property, keep_aspect_ratio/no_dim/no_follow_mouse/stay_focused/
-  suppress_event/no_screen_share/idle_inhibit/decorate/no_blur/no_shadow/
-  no_anim/rounding/scroll_touchpad/focus_on_activate, content/xwayland/float/
+  property, stay_focused/suppress_event/decorate/no_blur/no_shadow/no_anim/
+  rounding/scroll_touchpad/focus_on_activate, content/xwayland/float/
   fullscreen/pin match keys, special workspaces and dynamic runtime shadow/
-  opacity/titlebar configuration.
+  opacity/titlebar configuration. D234 closes `no_follow_mouse`, `no_dim`,
+  `idle_inhibit`, `keep_aspect_ratio` and `no_screen_share` with real pinned
+  GTK3/foot and hot-reload/empty-reload proof; floating keyboard relative
+  aspect resize and a live differential Hyprland rounding reference remain
+  open.
 - [x] **P1 scrolling layout (D232, bounded stock subset):** stock-toggle
   scrolling/dwindle/floating flow, accurate `tiledLayout`/state/status,
   per-workspace/default layout rules, 0.49 column width config, deterministic
@@ -1141,10 +1145,14 @@ rather than adding more.
   open; D231 is a bounded software-GL contract slice only.
   D232 completes the bounded stock scrolling-layout slice of item 10
   (workspace layout model, adapter/config flow, truthful `tiledLayout`,
-  real-window geometry/interaction/recovery tests); the remainder of item 10
-  (full visual/protocol/ecosystem parity and advanced scrolling options)
-  remains open. Steps (3), (8), (10), (11) and the hardware/DMA-BUF portion of
-  (9) remain open.
+  real-window geometry/interaction/recovery tests); D234 completes the named
+  pinned window-rule enforcement slice (`no_follow_mouse`, `no_dim`,
+  `idle_inhibit`, `keep_aspect_ratio`, `no_screen_share`) with closed wire,
+  authority state, real-window pixel/geometry/capture/idle/recovery proof and
+  honest remaining unsupported counts; the remainder of item 10 (full visual/
+  protocol/ecosystem parity, remaining rule fields and advanced scrolling
+  options) remains open. Steps (3), (8), (10), (11) and the hardware/DMA-BUF
+  portion of (9) remain open.
 - [ ] Finish the targeted corrections, then tighten the measured budgets to
   reflect deleted code (never keep stale headroom silently, never minify or
   obscure code to fit a line count). The existing TODO and Atlases govern the
@@ -2531,3 +2539,52 @@ suite 966 passed/0 failed/60 ignored and two working-day/three omarchy courts
 PASS. Measured deliberate SLOC ceiling revision: authority 51,213/52,250,
 deployment 70,738/72,150; no dependency/stock/worker/minification change. See
 `docs/contracts.md` §129, `docs/decisions.md` D233 and `docs/evidence.md` D233.
+
+## D234 — Bounded pinned window-rule enforcement (`no_follow_mouse`, `no_dim`, `idle_inhibit`, `keep_aspect_ratio`, `no_screen_share`)
+
+D234 implements five pinned stock window-rule properties behaviorally in the
+external Lua adapter and session authority, not as parse-only metadata or
+visual approximations. `no_follow_mouse` skips hover focus while explicit
+click/focus/commands remain; `no_dim` returns authority dim 0 so the
+special-workspace `dim_special` overlay (alpha 153) excludes the flagged
+window; `idle_inhibit` (`none`/`always`/`focus`/`fullscreen`) adds bounded
+visible-window inhibitors to the D233 idle state (suppresses
+`get_idle_notification`, input-idle unaffected, release/re-arm fresh timeout,
+no extra wakeups, status `idle_window_inhibitors`); `keep_aspect_ratio`
+preserves deterministic content-box aspect ratio on absolute and pointer
+floating resize (half-away-from-zero, width-vs-height rule, border inset,
+usable clamp; no tiled/fullscreen effect; floating keyboard relative resize
+not implemented); `no_screen_share` denies native per-window capture through
+the existing bounded `CaptureUnavailable` path (capture-only, no protocol/
+portal/remote-session/agent-input claim). Closed rule records keep legacy
+6/16/17/19/20/26 encodings and extend to 31 fields only when a D234 key is
+used; policy results keep legacy 12/14/15/16 and extend to 21 only when a D234
+option is specified; invalid values reject fail-closed. Accepted reloads with
+changed rule signatures (including zero rules) send bounded `rules_changed
+reload`; runtime named rule updates send full `rules_changed`; initial install
+is unchanged; state survives tag/rule/reload, lock/unlock and worker SIGKILL.
+Pinned install remains 232 records (86 native/95 aliases/51 globals/20
+skipped); pinned `rule_unsupported` drops 36 -> 22 with exact remaining
+reasons (`decorate:1,focus_on_activate:1,match_content:1,match_float:1,
+match_fullscreen:1,match_pin:1,match_xwayland:1,no_anim:1,no_blur:1,
+no_shadow:1,rounding:1,scroll_touchpad:6,stay_focused:2,suppress_event:2,
+workspace:1`); rounding/no_shadow/no_anim/no_blur/no_glow/no_wobble/no_focus/
+decorate/focus_on_activate/stay_focused/suppress_event/scroll_touchpad/
+xwayland/content/float/fullscreen/pin match keys/workspace/titlebar/hyprbars
+remain counted and unsupported, never marked supported. Manifest
+`window_rule_unsupported` remains honest SKIP/Partial/Partial and
+`window_rule_enforcement` is PASS; `window_rule_policy` config is 91 appended
+rules/23 unsupported. Real pinned config + Lua 5.5.1 + GTK3/foot tests:
+`window_rule_enforcement` PASS (hover vs click, exact 153-alpha dim oracle,
+status idle inhibitors, absolute `180x108`/tag-disabled `180x100`/pointer
+`190x114` aspect, capture allow/deny/lock/worker-kill, tags), usability
+hot-reload onto existing GTK and empty-config reload clearing all flags
+(`empty_reload_clears=true`), focused compat/idle/capture tests, full suite
+971 passed/0 failed/60 ignored, working-day 36/11/6/0 across 53 twice, three
+consecutive omarchy 10/0 after one known shell-layer remap transient, lock
+4/0, lua-adapter 7/0, budget/footprint PASS with deliberate measured revisions
+Lua shim 2,200 -> 2,250 lines and Lua adapter stripped 1,185,000 -> 1,220,000
+B (measured authority 51,808/52,250, deployment 71,521/72,150; no dependency/
+stock/worker/schema/minification change). See `docs/contracts.md` §130,
+`docs/decisions.md` D234, `docs/evidence.md` D234, `docs/performance-atlas.md`
+§20 and `docs/architecture-budget.md` D234.

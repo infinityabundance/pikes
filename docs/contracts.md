@@ -15084,3 +15084,172 @@ IPC request coverage baseline (D224)
   inhibitor, sleep, lock-authentication, DBus ScreenSaver requests,
   `screensaver.py`/screensaver/lock process orchestration, presence sensor,
   physical GPU/DRM/input/seat or physical idle/power claim.
+
+## 130. Bounded pinned window-rule enforcement: `no_follow_mouse`, `no_dim`, `idle_inhibit`, `keep_aspect_ratio` and `no_screen_share` (D234)
+
+- **Scope.** Additive, closed D234 support for five pinned stock window-rule
+  properties in the external Lua adapter and the session authority. No
+  arbitrary Lua/Hyprland syntax enters the authority; no dependency, image,
+  stock Omarchy file, Lua split/minification or diagnose schema field
+  (`field_count=76`) change. Unknown/unsupported properties and match keys
+  remain counted honestly and are never marked supported or approximated.
+- **Reference semantics (pinned Hyprland 0.57.2 window rules).**
+  `no_follow_mouse` suppresses mouse-movement focus (`input:follow_mouse`) for
+  that window while explicit click focus and focus commands remain available;
+  `no_dim` suppresses special-workspace dimming of that window; `idle_inhibit`
+  (`none`/`always`/`focus`/`fullscreen`) makes a visible window inhibit idle
+  notifications; `keep_aspect_ratio` preserves a window's aspect ratio during
+  floating resize; `no_screen_share` excludes that window from screen sharing
+  and capture. No live differential Hyprland reference is available in the
+  bounded lab; the subset is verified against pinned config/consumers and
+  deterministic geometry/pixel/protocol oracles only.
+- **Closed rule and policy wire.** `RuleProps` and `WindowRule` gain closed
+  fields `no_follow_mouse`, `no_dim`, `idle_inhibit`, `keep_aspect_ratio` and
+  `no_screen_share`; `RuleIdleInhibit` is exactly `none|always|focus|
+  fullscreen` and invalid strings are rejected/counted (`idle_inhibit`). Rule
+  records keep legacy lengths `6|16|17|19|20|26` byte-compatible; the extended
+  record is `31` fields, appending `no_follow_mouse`, `no_dim`, `idle_inhibit`,
+  `keep_aspect_ratio`, `no_screen_share` as indices 26..30. The Lua shim emits
+  the legacy 26-field record when no D234 property key is present and 31
+  fields when any D234 key is present; empty D234 fields mean unspecified
+  (`None`), not false. Runtime named rules accept `26|31`.
+  `PolicyResult` adds five `Option` fields; `encode_policy_result` preserves
+  the legacy 15-field and 16-field (deferred) encodings when none of the five
+  is specified, and emits 21 fields (`base 15 + deferred + no_follow_mouse +
+  no_dim + idle_inhibit + keep_aspect_ratio + no_screen_share`, `-` for
+  `None`) when any is specified. `parse_policy_result` accepts
+  `12|14|15|16|21`; 21-field results parse deferred at field 15 and the D234
+  options at 16..20; legacy results default to `None`/false; malformed bool or
+  idle strings fail closed. `parse_policy_reply_line` accepts the same lengths
+  and maps `-`/missing options to false defaults for the core policy.
+- **Authority state and evaluation.** `WindowPolicy`/`WindowMeta` carry the
+  five flags plus `IdleInhibitMode {None, Always, Focus, Fullscreen}` and an
+  `aspect_base: Option<(u32,u32)>`; `plain()`/candidate-map defaults are
+  false/None. Ordered rule evaluation is last-matching-rule-wins for each
+  property; disabling a rule resets the affected field and aspect base.
+  `apply_window_rule_policy_eval` applies the full tag/opacity/D234 result;
+  `apply_window_rule_props_eval` applies only D234 flags for hot reload to
+  preserve the existing D201/§129 reload contract; runtime named rule updates
+  use full evaluation. `apply_window_rule_placement` seeds `aspect_base` from
+  a configured rule size when `keep_aspect_ratio` is set; otherwise policy
+  evaluation prefers an explicit rule size, then the prior base, then the
+  window's floating size/current dimensions. Authority state survives lock,
+  client/workspace changes and worker SIGKILL/replacement because it is owned
+  by the session authority, never the worker.
+- **Reload and re-evaluation bounds.** The external Lua adapter hashes the
+  compiled rule report (`rules_signature`). An accepted reload whose rule
+  signature changes (including a reload to zero rules) sends
+  `rules_changed reload` after `active`, causing bounded props-only D234
+  re-evaluation; runtime named rule updates send full `rules_changed`.
+  Initial install sends no rules-changed signal (legacy wire/tests unchanged).
+  The session accepts both signals during pending install, tracks
+  `rules_changed`/`rules_props_changed` counters, and refreshes existing
+  windows through the existing one-window policy path with at most
+  `MAX_PENDING_EVALS=4` in flight; re-evaluation requires an active adapter
+  connection, unlocked session and WM enabled, and permits empty rule sets so
+  removing all rules clears D234 state. New windows and placement eval still
+  require `adapter.rules_active()`.
+- **`no_follow_mouse`.** `follow_pointer_focus` returns early for a hovered
+  root whose authority flag is set, so pointer motion does not change
+  `wm_focus` for that window (`pointer_focus` may still track the hovered
+  surface); `click_pointer_focus`, explicit focus commands, workspace/focus
+  fallbacks and ordinary rendering are unchanged. Rule/tag/reload re-eval,
+  lock and worker recovery preserve truth. Status exposes
+  `wm_no_follow_mouse` and bounded `wm_no_follow_mouse_keys` (comma-separated
+  `connection:surface` list or `-`).
+- **`no_dim`.** `window_dim` returns `0` for a pinned window or a window with
+  `no_dim`, and `visible_with_dim` recomputes current-workspace dimming through
+  that accessor, so the special-workspace `dim_special` overlay
+  (`SPECIAL_DIM_ALPHA=153`) does not dim flagged windows while other windows
+  keep exact dimming. This is the only dim behavior implemented; unrelated
+  stock `workspace-modes` fields such as `no_shadow` remain counted
+  unsupported. Status exposes `wm_no_dim`.
+- **`idle_inhibit`.** A visible authority window with a live surface record and
+  `idle_inhibit` mode `Always`, `Focus` (window focused) or `Fullscreen`
+  (`fullscreen_mode != None`, including maximized) contributes a window-rule
+  inhibitor to the D233 idle state through `set_window_inhibitors` (bounded by
+  `MAX_IDLE_INHIBITORS`, deduplicated). `None` contributes nothing. Window-rule
+  inhibitors use the same suppression/re-arm semantics as protocol
+  `zwp_idle_inhibit_manager_v1` inhibitors: `get_idle_notification` is
+  suppressed (no `idled`, one `resumed` for already-idle, suspended deadline)
+  while `get_input_idle_notification` is unaffected; closing, hiding,
+  switching away, locking (visibility obscured) or disconnect removes the
+  honored window inhibitor and re-arms a fresh full timeout; unlock/visibility
+  regain re-honors it. Rule/tag/reload updates and worker recovery preserve
+  truth. `sync_idle` adds no timer/thread/poll wakeup; it runs the bounded
+  window reconciliation only when WM/adapter rules or idle state exist.
+  Status exposes `wm_idle_inhibit`, `idle_window_inhibitors`, the combined
+  `idle_inhibitors` count and `idle_inhibited`.
+- **`keep_aspect_ratio`.** The authority preserves the content-box aspect
+  ratio of floating windows. `fit_aspect_ratio(base, desired, max)` uses
+  deterministic integer arithmetic: compare `desired_w * base_h` with
+  `desired_h * base_w`; if larger keep the desired width and round height
+  half-away-from-zero, otherwise keep the desired height and round width
+  half-away-from-zero; clamp each dimension to `1..=max` (usable-area clamp
+  after border inset). Outer/content conversion subtracts/adds `border*2`.
+  Absolute `SetFloatSize`/`SetFloatGeometry` enforce the ratio (top-left
+  anchored when adjusted; session pre-anchors interactive drags); pointer
+  interactive border/corner resize of floating windows fits the content ratio,
+  clamps to edge-specific usable bounds and anchors left/top edges by the
+  adjusted outer size. Tiled windows, fullscreen/maximized geometry and
+  ordinary rendering are unaffected; keyboard relative resize remains tiled-
+  only (floating keyboard relative resize is not implemented). Disabling the
+  rule/tag/reload clears the constraint; re-enabling restores the configured
+  rule size base. Status exposes `wm_keep_aspect_ratio`.
+- **`no_screen_share`.** The native capture authorization path checks the
+  authority flag after window presence and before hierarchy/worker/fd work; a
+  flagged window fails explicitly with the existing bounded
+  `CaptureUnavailable` (`capture_unavailable`) and journals the unavailable
+  outcome without requesting a worker, fd or pixels. Lock returns `Locked`
+  through the existing earlier check. Ordinary rendering, input, focus and
+  non-capture commands are unchanged; authorized capture of unflagged windows
+  is unchanged. Rule/tag/reload, lock and worker recovery preserve denial.
+  Status exposes `wm_no_screen_share`. This is native per-window capture
+  denial only; no screencopy/ext-image-copy-capture protocol, portal,
+  gliff/remote-session service, whole-output capture or agent-input claim is
+  made.
+- **Honest remaining unsupported fields and counts.** Pinned install remains
+  **232 records (86 native, 95 aliases, 51 globals, 20 skipped, 0 duplicate
+  shadows)**. Pinned `rule_unsupported` drops **36 -> 22** (removed
+  `idle_inhibit:6, keep_aspect_ratio:2, no_dim:1, no_follow_mouse:2,
+  no_screen_share:3` = 14); remaining reasons are exactly
+  `decorate:1,focus_on_activate:1,match_content:1,match_float:1,
+  match_fullscreen:1,match_pin:1,match_xwayland:1,no_anim:1,no_blur:1,
+  no_shadow:1,rounding:1,scroll_touchpad:6,stay_focused:2,suppress_event:2,
+  workspace:1`. `rounding`, `no_shadow`, `no_anim`, `no_blur`, `no_glow`,
+  `no_wobble`, `no_focus`, `decorate`, `focus_on_activate`, `stay_focused`,
+  `suppress_event`, `scroll_touchpad`, xwayland/content/float/fullscreen/pin
+  match keys, workspace/titlebar/hyprbars fields and other deferred
+  properties remain counted and unsupported; none are marked supported.
+  `opacity` remains supported/proven from D201. The working-day test config
+  has 91 appended rules and 23 unsupported (pinned 22 plus its own old
+  `no_anim:1`); `window_rule_unsupported` remains an honest
+  `SKIP`/`Partial`/`Partial` row with updated reason, and
+  `window_rule_enforcement` is a new PASS row.
+- **Tests and verification contract.** `src/core/wm.rs` adds deterministic
+  unit tests for rule flags, re-eval/recovery and content-box aspect fit/clamp;
+  `src/core/idle.rs` adds a window-rule inhibitor unit test;
+  `tests/compat_lua_adapter.rs` adds closed 31/26 rule and 21/legacy policy
+  roundtrip/rejection/override tests; `tests/ext_idle_notify.rs` adds a real
+  idle-client + authority window-rule inhibitor suppression/recovery test
+  (18 idle tests total, 21 with common perf harness); `working-day-court`
+  `window_rule_enforcement` uses real pinned config/Lua 5.5.1/GTK3/foot and
+  exercises all five properties, tag/re-eval/rule disable, exact special-dim
+  153-pixel oracle, capture allow/deny, worker SIGKILL, lock/unlock and
+  hover-vs-click focus (`keep_aspect_ratio` absolute `180x108` after
+  `180x100`, tag-disabled exact `180x100`, pointer right-border `190x114`);
+  `usability-court` `window_rule_enforcement_usability` hot-reloads the real
+  adapter config onto an existing GTK window, checks all flags/idle status,
+  `180x108` aspect, hover refusal/click focus, tag toggle, and empty-config
+  reload clearing all five flags and the idle inhibitor. See evidence D234
+  for all exact results/artifacts.
+- **Non-claims / remaining gaps.** No live differential Hyprland rounding
+  reference; `idle_inhibit` real-court evidence covers `always`, while
+  `focus`/`fullscreen` modes are pure-state/sync implemented and `fullscreen`
+  treats maximized as non-None; `no_dim` covers only the special-workspace dim
+  overlay; `no_screen_share` is native capture-only with no protocol/portal/
+  remote-session/gliff implementation and no agent-input effect;
+  `keep_aspect_ratio` has floating absolute + right-border pointer proof (left/
+  top anchor logic implemented but not separately real-court exercised) and no
+  floating keyboard relative resize; supported mode/input/visual surface is
+  bounded software-headless 320x240; no physical GPU/DRM/seat/login claim.

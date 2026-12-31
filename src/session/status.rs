@@ -830,6 +830,11 @@ impl SessionState {
         );
         write_field!(out, "idle_notifications", self.idle_notification_count());
         write_field!(out, "idle_inhibitors", self.idle_inhibitor_count());
+        write_field!(
+            out,
+            "idle_window_inhibitors",
+            self.idle_window_inhibitor_count()
+        );
         write_field!(out, "idle_inhibited", u8::from(self.idle_inhibited()));
         out.push_str("active_connection_ids=");
         for (index, connection) in self.core.active.iter().enumerate() {
@@ -1074,6 +1079,39 @@ impl SessionState {
         write_field!(out, "wm_special_count", self.wm.special_names().len());
         write_field!(out, "wm_windows", self.wm.window_count());
         write_field!(out, "wm_visible", self.wm.visible_windows().len());
+        let (mut no_follow, mut no_dim, mut idle_inhibit, mut keep_aspect, mut no_share) =
+            (0usize, 0usize, 0usize, 0usize, 0usize);
+        let mut no_follow_keys = String::new();
+        for key in self.wm.window_keys() {
+            let flag = self.wm.window_no_follow_mouse(key);
+            no_follow += usize::from(flag);
+            if flag {
+                if !no_follow_keys.is_empty() {
+                    no_follow_keys.push(',');
+                }
+                let _ = write!(no_follow_keys, "{}:{}", key.connection.0, key.surface);
+            }
+            no_dim += usize::from(self.wm.window_no_dim(key));
+            idle_inhibit += usize::from(
+                self.wm.window_idle_inhibit(key) != crate::core::wm::IdleInhibitMode::None,
+            );
+            keep_aspect += usize::from(self.wm.window_keep_aspect_ratio(key));
+            no_share += usize::from(self.wm.window_no_screen_share(key));
+        }
+        write_field!(out, "wm_no_follow_mouse", no_follow);
+        write_field!(
+            out,
+            "wm_no_follow_mouse_keys",
+            if no_follow_keys.is_empty() {
+                "-".to_string()
+            } else {
+                no_follow_keys
+            }
+        );
+        write_field!(out, "wm_no_dim", no_dim);
+        write_field!(out, "wm_idle_inhibit", idle_inhibit);
+        write_field!(out, "wm_keep_aspect_ratio", keep_aspect);
+        write_field!(out, "wm_no_screen_share", no_share);
         write_focus_field(&mut out, "wm_focus", self.wm.focused());
         write_field!(out, "wm_commands", self.wm_commands);
         write_field!(out, "wm_tx_accepted", self.wm_tx_accepted);
