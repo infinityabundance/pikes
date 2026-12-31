@@ -18289,3 +18289,69 @@ no host devices, no Python). Artifacts are fresh under `lab/artifacts/`.
   claim; no runtime output resize; synthetic SHM fixtures are in-harness
   memfds, not separate processes; capture is worker-materialized over
   existing sync control/IPC and not a continuous screenshot service.
+
+## D239 — Damage-proportional retained client snapshots and reader gating
+
+- **Changes.** `src/session/snapshot.rs` now owns `SnapshotStorage::Mutable(File)`
+  (`SnapshotStorage`/`SnapshotEntry` moved from `session/mod.rs`),
+  `commit_client_snapshot`, `flush_snapshot_patches` and reader-gated in-place
+  damaged-row copy; `session/mod.rs` owns the bounded per-surface mutable
+  snapshot mapping and staged patches, commits accepted patches before effect
+  dispatch and discards patches on rejected commits; `src/core/damage.rs`
+  adds `partial_surface_damage`; `src/ipc.rs` bumps `IPC_VERSION` 11→12 and
+  carries bounded surface-local `Message::Present.snapshot_damage` with strict
+  validation; `src/backend/worker.rs` adds `load_present_pixels` partial row
+  import for copy transport with full fallback; `session/status.rs` exposes
+  `snapshot_incremental_updates` and `snapshot_full_copies`. Renderer/GL/guest
+  Scene/Hello and arena/mapped/output/lock paths remain full. No dependency,
+  new crate, diagnose schema change (`field_count=76`), stock Omarchy file
+  edit, minification or ceiling raise.
+- **Pure/focused tests proved.** `tests/snapshot_incremental.rs` 6 tests
+  (9/0 including shared common tests): partial updates at two rects copy
+  exactly 1,200 B / 200 B with `snapshot_incremental_updates=1` and no
+  `snapshots_created`; full and empty damage fall back to full 4,800 B and a
+  new SnapshotId; alternating client backing buffers; ARGB↔XRGB format and
+  geometry resize fallbacks; surface destroy/release/recreate; byte-exact
+  output against an immutable arena reference sequence; in-flight paused
+  worker forces fresh full snapshot; retired quarantined worker forces full
+  snapshot then post-reap incremental resumes; lock hidden commit forces full
+  snapshot and unlock restores byte-exact; pending capture forces full
+  snapshot, worker SIGKILL fails capture without pixels and recovery resumes
+  incremental. `src/ipc.rs` snapshot_damage roundtrip/validation 11/0.
+- **Measured performance (`perf-baseline-1798699478`, release software-headless
+  320x240, 40x30 fixture, 20x15 partial at (5,4), steady measurement after
+  warmup).** Client damage 300 px / 1,200 B; authority snapshot copied
+  **300 px / 1,200 B** (vs full 4,800 B; **4.00×** reduction;
+  `snapshot_incremental_updates=1`, `snapshot_full_copies=0`); composition
+  300 px / 1,200 B (**1.00×**); output publication **1,264 B** (1,200 B
+  pixels + 64 B header; partial_writes=1, full_writes=0, slots_valid=2;
+  full/steady **243.09×**). Initial full snapshot remains 4,800 B. The
+  reviewer-reported 1080p ~4.1 MB→2.2 KB result is **unverified** in the
+  Pikes lab (not reproduced; no claim from it).
+- **Validation (sequential bounded lab; oom_kill=0, swap 0, 2 CPUs, 256
+  PIDs).** `doctor-1798699341` PASS; `fmt-fix-1798698762`/`fmt-1798699340`
+  PASS; `clippy-1798698766` PASS; focused `shell-1798698480` authority_boundary
+  15/0, snapshot_incremental 9/0, ipc 11/0; focused `shell-1798698303`
+  integration partial 1/0 + hostile 11/0 + perf unit 1/0;
+  `test-1798699349` **992 passed / 0 failed / 61 ignored across 70 blocks**;
+  `perf-baseline-1798699478` PASS; `working-day-court-1798698887`/
+  `-1798698929` 36/11/6/0 across 53; `omarchy-court-1798698972`/
+  `-1798699059`/`-1798699164` three 10/0; `usability-court-1798699250` PASS;
+  `lock-court-1798699267` 4/0; `lua-adapter-court-1798699274` 7/0;
+  `resolution-court-1798699297` 2/0; `budget-1798698799` PASS;
+  `footprint-1798698881` `budget_verdict=yes`.
+- **Budget/footprint.** Authority **52,234/52,250 SLOC** in 52 files
+  (`session/mod.rs` raw 6,939/7,130; `session/snapshot.rs` houses moved
+  storage/entry definitions); renderer **2,397/2,400**; nested 1,339/1,365;
+  adapter Rust 12,878/12,950; Lua shim 2,201/2,250; client presentation
+  3,166/3,300; deployment **72,014/72,150 SLOC**. Authority stripped
+  **4,688,800/4,692,000 B**; deployment stripped **6,566,800/6,576,000 B**;
+  Lua adapter stripped 1,194,088/1,220,000 B; Hyprland adapter stripped
+  683,912/695,800 B; ready RSS 5,092/6,144 KiB (budget), baseline 5,108/6,144
+  KiB (footprint); idle 0 ns/0 ctx; deps 64/70/125;
+  `prod_diagnose_bytes=1815`, `field_count=76`. No ceiling raises.
+- **Remaining gaps/non-claims.** Mapped/Arena/output/internal/lock snapshots
+  remain immutable/full; worker partial import is copy-import Present only
+  (Scene/Hello, GL worker, guest DRM worker full); no DMA-BUF/GPU-native
+  path; no physical/GPU/DRM/seat/Hyprland differential claim; 1080p reviewer
+  result unverified; Compatibility Atlas unchanged (internal IPC bump only).

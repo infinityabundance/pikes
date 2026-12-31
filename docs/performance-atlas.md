@@ -47,10 +47,14 @@ composed damage tracks changed pixels (measured 1.00x composition
 amplification; §15), and since D230 the headless output writer publishes only
 independent per-slot accumulated damage rows (and the nested presenter uploads
 per-parent-buffer damage), so a steady 20x15 update writes 1,200 B pixels /
-1,264 B including the header instead of the 307,264 B full frame (§16).
-Remaining gaps are incremental snapshot retention, GPU/DRM/accelerated-worker
-damage publication, nested runtime byte measurement and scaled/effect damage
-mapping. Target architecture:
+1,264 B including the header instead of the 307,264 B full frame (§16). Since
+D239 (§23) the authority also retains ordinary client snapshots
+incrementally in the default copy transport: the same steady 20x15 update
+copies 1,200 B into mutable retained storage instead of the historical
+4,800 B full surface. Remaining gaps are incremental snapshot transport for
+mapped/arena (and immutable output/internal/lock classes), GPU/DRM/
+accelerated-worker damage publication, nested runtime byte measurement and
+scaled/effect damage mapping. Target architecture:
 
 - damage-only end-to-end paths;
 - zero-copy buffer sharing where correctness permits;
@@ -241,6 +245,11 @@ took exactly one damage recompose (`full_recomposes=0`, `skipped=0`,
 | Full software output frame passed to output writer | **76,800 px = 307,200 B** pixel payload (+64 B header = **307,264 B** written per present) |
 | Full-frame / damage-rectangle payload ratio | **5.044x** |
 | Headless output file size (two full slots + header) | **614,464 B** |
+
+> **Historical D217 baseline.** The `snapshot_bytes_copied` row above records
+> the pre-D239 full-surface snapshot copy (4,800 B). D239 (§23) later measures
+> a steady 20x15 partial update copying 1,200 B (300 px) in the default copy
+> transport; composition and publication follow §15/§16 and D239.
 
 This quantifies the known §3 gap without production hooks: incremental
 composition recomposes only 60,900 B (for a 4,800 B changed layer), but the
@@ -863,6 +872,11 @@ fixture pixel oracle confirms the byte-identical output file.
 | Authority sealed snapshot copied | 4,800 B | 4,800 B (unchanged) |
 | Nested presenter upload bytes | NOT MEASURED | **NOT MEASURED** (partial per-buffer upload implemented and unit-model tested; nested presenter is not active in the software-headless deployment baseline) |
 
+> **Historical D230 snapshot column.** The authority snapshot row above
+> records D230, before D239 (`snapshot: retain client snapshots incrementally
+> with strict reader gating`); D239 (§23) subsequently measures 1,200 B (300 px)
+> for the same steady update in the default copy transport.
+
 First-frame/recovery full writes are confirmed by unit tests (first two
 publications full; restarted/invalidated writer full again; 20x15 steady
 partial writes exactly 1,200 B + 64 B header) and integration tests (copy and
@@ -1088,3 +1102,51 @@ pass; `budget-1798695785` PASS with authority 51,993/52,250 SLOC;
 `footprint-1798696430` `budget_verdict=yes`; all oom_kill=0. See
 `docs/decisions.md` D238, `docs/evidence.md` D238 and `docs/contracts.md`
 §133.
+
+## 23. D239 damage-proportional retained snapshots
+
+D239 closes the snapshot-retention half of the §3 gap in the default
+**copy transport**. Ordinary client snapshots use an unsealed authority-owned
+`SnapshotStorage::Mutable(File)`; a validated precise partial surface damage
+commit rewrites only the damaged rows in place under a strict reader gate
+(copy transport, not in-process, Running phase, `in_flight_len()==0`, no
+pending callbacks/removes/scene/restore, no queued worker outbound, no
+retired/quarantined worker, no pending capture/map/target, lock Unlocked,
+surface mapped to the scene snapshot), reuses the `SnapshotId` and bumps layer
+generation. Rejected commits discard the staged patch without mutating the
+master. `IPC_VERSION` 12 adds bounded surface-local
+`Message::Present.snapshot_damage`; the software worker copy-import path
+reuses its owned pixel buffer and reads only those surface-local rows, with
+full fallback on any mismatch. Mapped/Arena/output/internal/lock snapshots
+and in-process/GL/guest/Scene/Hello imports remain full/immutable.
+
+**Measured pixel traffic (`perf-baseline-1798699478`, release,
+software-headless 320x240 output, deterministic 40x30 SHM fixture, 20x15
+partial update at (5,4), steady same-region measurement after warmup).**
+
+| Quantity | Pre-D239 (D230) | D239 steady |
+|---|---:|---:|
+| Client damaged pixels / bytes | 300 px / 1,200 B | 300 px / 1,200 B |
+| Authority snapshot copied | 4,800 B (full 40x30) | **1,200 B (300 px)** |
+| Snapshot copy reduction vs full surface | 1.00x | **4.00x** |
+| Snapshot incremental / full copies | 0 / 1 | **1 / 0** |
+| Initial full snapshot copy | 4,800 B | 4,800 B (unchanged fallback) |
+| Worker composed damage | 300 px / 1,200 B | 300 px / 1,200 B |
+| Composition amplification | 1.00x | **1.00x** |
+| Output publication bytes incl. 64 B header | 1,264 B | **1,264 B** |
+| Output partial / full writes, valid slots | 1 / 0, 2 | **1 / 0, 2** |
+| Publication full-frame / steady ratio | 243.09x | **243.09x** |
+
+Byte-exactness is verified by `tests/snapshot_incremental.rs` against an
+immutable arena full-snapshot reference sequence across partial rects,
+alternating buffers, ARGB↔XRGB, resize, full/empty damage, destroy/recreate,
+in-flight/retired/quarantined-worker fallbacks, lock/unlock, pending capture
+and worker SIGKILL recovery; `tests/perf_baseline.rs` asserts exactly 1,200 B.
+Validation and budget: full suite `test-1798699349` 992/0/61 across 70 blocks;
+`perf-baseline-1798699478` PASS; working-day, omarchy, usability, lock,
+lua-adapter and resolution courts pass; authority **52,234/52,250 SLOC** held
+firm and no ceiling raised; see `docs/decisions.md` D239, `docs/evidence.md`
+D239 and `docs/contracts.md` §134. Non-claims: the reviewer-reported 1080p
+~4.1 MB→2.2 KB result is unverified in the Pikes lab; no physical/GPU/DRM/
+seat/Hyprland differential claim; mapped/arena/output/internal/lock remain
+full; no DMA-BUF path; Compatibility Atlas unchanged.

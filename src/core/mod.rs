@@ -23,7 +23,7 @@ pub mod wm;
 
 use std::collections::{BTreeMap, BTreeSet};
 
-pub use damage::{full_surface_damage, IpcRect, MAX_DAMAGE_RECTS};
+pub use damage::{full_surface_damage, partial_surface_damage, IpcRect, MAX_DAMAGE_RECTS};
 
 /// Default headless lab output geometry (startup-configurable within bounds).
 pub const OUTPUT_WIDTH: u32 = 320;

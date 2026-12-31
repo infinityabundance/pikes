@@ -495,6 +495,50 @@ pub(crate) fn load_pixels(
     Ok(ImportedPixels::Owned(buf))
 }
 
+/// Import a Present snapshot in copy mode, reading only surface-local damage
+/// rows when the previous layer owned a matching-size buffer for the same
+/// snapshot identity. Any mismatch or uncertainty falls back to a full read.
+fn load_present_pixels(
+    meta: &LayerMeta,
+    fd: OwnedFd,
+    import_mapped: bool,
+    old: Option<&LayerMeta>,
+    reuse: Option<Vec<u8>>,
+    damage: &[IpcRect],
+) -> WorkerResult<ImportedPixels> {
+    let Some(mut buf) = reuse else {
+        return load_pixels(meta, fd, import_mapped, None);
+    };
+    let same = old.map(|o| (o.snapshot, o.width, o.height, o.format))
+        == Some((meta.snapshot, meta.width, meta.height, meta.format));
+    let partial = !import_mapped
+        && same
+        && crate::core::partial_surface_damage(damage, meta.width, meta.height);
+    let need = meta
+        .pixel_len()
+        .ok_or_else(|| "invalid snapshot length".to_string())?;
+    if !partial || buf.len() != need {
+        return load_pixels(meta, fd, import_mapped, Some(buf));
+    }
+    let file = File::from(fd);
+    let file_len = file
+        .metadata()
+        .map_err(|e| format!("snapshot metadata: {e}"))?
+        .len();
+    if file_len < need as u64 {
+        return Err(format!("snapshot short: {file_len} < {need}"));
+    }
+    for rect in damage {
+        let seg = rect.width as usize * 4;
+        for dy in 0..rect.height as usize {
+            let off = ((rect.y as usize + dy) * meta.width as usize + rect.x as usize) * 4;
+            file.read_exact_at(&mut buf[off..off + seg], off as u64)
+                .map_err(|e| format!("snapshot partial read: {e}"))?;
+        }
+    }
+    Ok(ImportedPixels::Owned(buf))
+}
+
 /// True when two layer metas describe identical content and placement.
 /// `stack` is authority ordering metadata, tracked by the ordered layer vector
 /// separately from content reuse.
@@ -1103,6 +1147,7 @@ impl Worker {
         seq: u64,
         meta: LayerMeta,
         damage: &[IpcRect],
+        snapshot_damage: &[IpcRect],
         fds: Vec<OwnedFd>,
     ) -> WorkerResult<Option<String>> {
         self.fault.hit(FaultPoint::Recv, self.epoch)?;
@@ -1140,7 +1185,14 @@ impl Worker {
                 }) => Some(buf),
                 _ => None,
             };
-            let pixels = load_pixels(&meta, fd, self.import_mapped, reuse)?;
+            let pixels = load_present_pixels(
+                &meta,
+                fd,
+                self.import_mapped,
+                old_meta.as_ref(),
+                reuse,
+                snapshot_damage,
+            )?;
             ImportedLayer { meta, pixels }
         };
         let stack = meta.stack as usize;
@@ -1442,11 +1494,15 @@ impl Worker {
                     seq,
                     layer,
                     damage,
+                    snapshot_damage,
                 } => {
                     if epoch != self.epoch {
                         return Err("present epoch mismatch".to_string());
                     }
-                    if self.handle_present(seq, layer, &damage, fds)?.is_some() {
+                    if self
+                        .handle_present(seq, layer, &damage, &snapshot_damage, fds)?
+                        .is_some()
+                    {
                         return Ok(());
                     }
                 }
@@ -2255,7 +2311,7 @@ mod tests {
         let meta_a = layer_meta(1, 200, 1, 20, 20, 40, 30, 0);
         let px_a = solid_pixels(&meta_a, color_a);
         worker
-            .handle_present(1, meta_a, &[], vec![memfd_fd(&px_a)])
+            .handle_present(1, meta_a, &[], &[], vec![memfd_fd(&px_a)])
             .expect("present initial");
         let stats = recv_presented(&peer);
         assert!(stats.full_recompose);
@@ -2270,7 +2326,7 @@ mod tests {
             height: 6,
         }];
         worker
-            .handle_present(2, meta_b, &hint, vec![memfd_fd(&px_b)])
+            .handle_present(2, meta_b, &hint, &[], vec![memfd_fd(&px_b)])
             .expect("present partial");
         let stats = recv_presented(&peer);
         assert!(stats.damage_recompose);
@@ -2297,7 +2353,7 @@ mod tests {
             height: 4,
         }];
         worker
-            .handle_present(3, meta_c, &tiny, vec![memfd_fd(&px_c)])
+            .handle_present(3, meta_c, &tiny, &[], vec![memfd_fd(&px_c)])
             .expect("present move");
         let stats = recv_presented(&peer);
         assert!(stats.damage_recompose);
@@ -2486,7 +2542,7 @@ mod tests {
         let top = layer_meta(1, 202, 1, 20, 20, 40, 40, 0);
         let top_px = solid_pixels(&top, [0xD0, 0xE0, 0xF0, 0xFF]);
         worker
-            .handle_present(1, top, &[], vec![memfd_fd(&top_px)])
+            .handle_present(1, top, &[], &[], vec![memfd_fd(&top_px)])
             .expect("present top");
         let stats = recv_presented(&peer);
         assert!(stats.full_recompose);
@@ -2496,7 +2552,7 @@ mod tests {
         // placed explicitly rather than sorted by surface id.
         let top_at = LayerMeta { stack: 1, ..top };
         worker
-            .handle_present(2, bottom, &[], vec![memfd_fd(&bottom_px)])
+            .handle_present(2, bottom, &[], &[], vec![memfd_fd(&bottom_px)])
             .expect("present bottom");
         let stats = recv_presented(&peer);
         assert!(stats.damage_recompose);
@@ -2523,7 +2579,7 @@ mod tests {
         let (hdr_before, pixels_before) = output_frame(&worker);
         let junk = solid_pixels(&top_at, [0x01, 0x02, 0x03, 0xFF]);
         worker
-            .handle_present(3, top_at, &[], vec![memfd_fd(&junk)])
+            .handle_present(3, top_at, &[], &[], vec![memfd_fd(&junk)])
             .expect("identical present");
         let stats = recv_presented(&peer);
         assert!(stats.skipped_compose);

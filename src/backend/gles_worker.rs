@@ -1462,6 +1462,7 @@ impl GlesWorker {
                     seq,
                     layer,
                     damage,
+                    ..
                 } => {
                     if epoch != self.epoch {
                         return Err("present epoch mismatch".to_string());

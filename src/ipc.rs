@@ -24,12 +24,12 @@ use crate::core::{
 };
 
 pub const IPC_MAGIC: u32 = 0x5049_4B53; // "PIKS" little endian
-pub const IPC_VERSION: u16 = 11;
+pub const IPC_VERSION: u16 = 12;
 pub const IPC_HEADER_LEN: usize = 64;
 const LAYER_RECORD_LEN: usize = 104;
 const ARENA_LAYER_RECORD_LEN: usize = 120;
 const DAMAGE_RECT_LEN: usize = 16;
-const PRESENT_PAYLOAD_LEN: usize = 80;
+const PRESENT_PAYLOAD_LEN: usize = 84;
 const PRESENT_ARENA_PAYLOAD_LEN: usize = 96;
 const PRESENTED_PAYLOAD_LEN: usize = 32;
 const MAX_ERROR_TEXT: usize = 512;
@@ -230,6 +230,10 @@ pub enum Message {
         layer: LayerMeta,
         /// Bounded output-space damage hint for content-only updates.
         damage: Vec<IpcRect>,
+        /// Bounded surface-local snapshot damage for incremental worker
+        /// import of an in-place updated mutable snapshot. Empty or full
+        /// sets fall back to a complete snapshot read.
+        snapshot_damage: Vec<IpcRect>,
     },
     HelloArena {
         epoch: u64,
@@ -512,6 +516,17 @@ fn validate_damage_rects(rects: &[IpcRect]) -> Result<(), IpcError> {
     Ok(())
 }
 
+fn validate_snapshot_damage(rects: &[IpcRect], meta: &LayerMeta) -> Result<(), IpcError> {
+    validate_damage_rects(rects)?;
+    if rects
+        .iter()
+        .any(|rect| rect.clipped_to(meta.width, meta.height).as_ref() != Some(rect))
+    {
+        return Err(IpcError::Protocol("invalid snapshot damage rect"));
+    }
+    Ok(())
+}
+
 fn encode_damage_rects(out: &mut Vec<u8>, rects: &[IpcRect]) {
     for rect in rects {
         put_i32(out, rect.x);
@@ -676,9 +691,11 @@ pub fn encode_message_into(msg: &Message, out: &mut Vec<u8>) -> Result<(), IpcEr
             seq,
             layer,
             damage,
+            snapshot_damage,
         } => {
             validate_layer_meta(layer)?;
             validate_damage_rects(damage)?;
+            validate_snapshot_damage(snapshot_damage, layer)?;
             put_u32(out, layer.width);
             put_u32(out, layer.height);
             put_i32(out, layer.x);
@@ -698,7 +715,9 @@ pub fn encode_message_into(msg: &Message, out: &mut Vec<u8>) -> Result<(), IpcEr
             put_u32(out, layer.clip.height);
             put_u32(out, u32::from(layer.dim));
             put_u32(out, u32::from(layer.opacity));
+            put_u32(out, snapshot_damage.len() as u32);
             encode_damage_rects(out, damage);
+            encode_damage_rects(out, snapshot_damage);
             (
                 KIND_PRESENT,
                 *epoch,
@@ -1058,7 +1077,7 @@ pub fn decode_message(
             if damage_count > MAX_DAMAGE_RECTS {
                 return Err(IpcError::Protocol("too many damage rects"));
             }
-            if payload_len != PRESENT_PAYLOAD_LEN + damage_count * DAMAGE_RECT_LEN {
+            if payload_len < PRESENT_PAYLOAD_LEN + damage_count * DAMAGE_RECT_LEN {
                 return Err(IpcError::Protocol("present payload length"));
             }
             let width = payload.u32()?;
@@ -1083,6 +1102,16 @@ pub fn decode_message(
                 u8::try_from(payload.u32()?).map_err(|_| IpcError::Protocol("invalid dim"))?;
             let opacity =
                 u16::try_from(payload.u32()?).map_err(|_| IpcError::Protocol("invalid opacity"))?;
+            let snapshot_damage_count = usize::try_from(payload.u32()?)
+                .map_err(|_| IpcError::Protocol("snapshot damage count"))?;
+            if snapshot_damage_count > MAX_DAMAGE_RECTS {
+                return Err(IpcError::Protocol("too many damage rects"));
+            }
+            if payload_len
+                != PRESENT_PAYLOAD_LEN + (damage_count + snapshot_damage_count) * DAMAGE_RECT_LEN
+            {
+                return Err(IpcError::Protocol("present payload length"));
+            }
             let format = PixelFormat::from_wl(format_raw)
                 .ok_or(IpcError::Protocol("unsupported pixel format"))?;
             let layer = LayerMeta {
@@ -1109,6 +1138,8 @@ pub fn decode_message(
             };
             validate_layer_meta(&layer)?;
             let damage = decode_damage_rects(&mut payload, damage_count)?;
+            let snapshot_damage = decode_damage_rects(&mut payload, snapshot_damage_count)?;
+            validate_snapshot_damage(&snapshot_damage, &layer)?;
             if payload.remaining() != 0 {
                 return Err(IpcError::Protocol("trailing present bytes"));
             }
@@ -1117,6 +1148,7 @@ pub fn decode_message(
                 seq,
                 layer,
                 damage,
+                snapshot_damage,
             }
         }
         KIND_HELLO_ARENA => {
@@ -1725,6 +1757,7 @@ mod tests {
             seq: 2,
             layer: meta(),
             damage: damage.clone(),
+            snapshot_damage: Vec::new(),
         };
         let bytes = encode_message(&present).unwrap();
         let fd =
@@ -1784,6 +1817,7 @@ mod tests {
                 seq: 2,
                 layer: meta(),
                 damage: too_many,
+                snapshot_damage: Vec::new(),
             }),
             Err(IpcError::Protocol("too many damage rects"))
         ));
@@ -1835,6 +1869,7 @@ mod tests {
                 width: 3,
                 height: 4,
             }],
+            snapshot_damage: Vec::new(),
         };
         let mut corrupt = encode_message(&present).unwrap();
         let count_at = 48;
@@ -1854,12 +1889,85 @@ mod tests {
     }
 
     #[test]
+    fn snapshot_damage_roundtrips_and_rejects_outside_surface() {
+        let damage = vec![IpcRect {
+            x: 1,
+            y: 2,
+            width: 3,
+            height: 4,
+        }];
+        let present = Message::Present {
+            epoch: 1,
+            seq: 2,
+            layer: meta(),
+            damage: Vec::new(),
+            snapshot_damage: damage.clone(),
+        };
+        let bytes = encode_message(&present).unwrap();
+        let fd =
+            rustix::fs::memfd_create("snapshot-damage-present", rustix::fs::MemfdFlags::CLOEXEC)
+                .unwrap();
+        let (decoded, _fds) = decode_message(&bytes, vec![fd]).unwrap();
+        assert_eq!(decoded, present);
+        for bad in [
+            IpcRect {
+                x: -1,
+                y: 0,
+                width: 2,
+                height: 2,
+            },
+            IpcRect {
+                x: 15,
+                y: 0,
+                width: 2,
+                height: 2,
+            },
+            IpcRect {
+                x: 0,
+                y: 7,
+                width: 2,
+                height: 2,
+            },
+        ] {
+            assert!(matches!(
+                encode_message(&Message::Present {
+                    epoch: 1,
+                    seq: 2,
+                    layer: meta(),
+                    damage: Vec::new(),
+                    snapshot_damage: vec![bad],
+                }),
+                Err(IpcError::Protocol("invalid snapshot damage rect"))
+            ));
+        }
+        let too_many: Vec<IpcRect> = (0..=MAX_DAMAGE_RECTS)
+            .map(|i| IpcRect {
+                x: i as i32 % 8,
+                y: 0,
+                width: 1,
+                height: 1,
+            })
+            .collect();
+        assert!(matches!(
+            encode_message(&Message::Present {
+                epoch: 1,
+                seq: 2,
+                layer: meta(),
+                damage: Vec::new(),
+                snapshot_damage: too_many,
+            }),
+            Err(IpcError::Protocol("too many damage rects"))
+        ));
+    }
+
+    #[test]
     fn encode_decode_roundtrip() {
         let msg = Message::Present {
             epoch: 7,
             seq: 9,
             layer: meta(),
             damage: Vec::new(),
+            snapshot_damage: Vec::new(),
         };
         let bytes = encode_message(&msg).unwrap();
         assert_eq!(
@@ -2068,6 +2176,7 @@ mod tests {
                 seq: 2,
                 layer: meta(),
                 damage: Vec::new(),
+                snapshot_damage: Vec::new(),
             })
             .unwrap(),
             encode_message(&Message::Remove {
@@ -2239,6 +2348,7 @@ mod tests {
             seq: 1,
             layer: output_sized,
             damage: Vec::new(),
+            snapshot_damage: Vec::new(),
         })
         .expect("output-sized layer metadata accepted");
         let file = std::fs::File::open("/dev/null").expect("open /dev/null");
@@ -2252,6 +2362,7 @@ mod tests {
                 seq: 1,
                 layer: output_sized,
                 damage: Vec::new(),
+                snapshot_damage: Vec::new(),
             }
         );
 
@@ -2273,6 +2384,7 @@ mod tests {
                     seq: 2,
                     layer: bad,
                     damage: Vec::new(),
+                    snapshot_damage: Vec::new(),
                 })
                 .is_err(),
                 "{width}x{height} layer accepted"

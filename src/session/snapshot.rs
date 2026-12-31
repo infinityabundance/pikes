@@ -5,6 +5,152 @@
 use super::*;
 use crate::core::MAX_AGGREGATE_OUTPUT_SNAPSHOT_BYTES;
 
+pub enum SnapshotStorage {
+    Sealed(File),
+    /// Authority-owned mutable client snapshot master used with the copy
+    /// transport. Never sealed; rewritten in place only under the strict
+    /// no-reader gate and otherwise replaced by a fresh snapshot.
+    Mutable(File),
+    /// Benchmark-only in-process presenter storage; same authority-owned copy
+    /// without memfd sealing or descriptor transfer.
+    Memory(Vec<u8>),
+    /// Slot in the authority-owned snapshot arena. `len` is the logical pixel
+    /// length; `alloc_len` is the page-rounded allocation returned by the
+    /// arena allocator.
+    Arena {
+        offset: usize,
+        alloc_len: usize,
+        len: usize,
+    },
+}
+
+pub struct SnapshotEntry {
+    pub storage: SnapshotStorage,
+    pub class: SnapshotClass,
+    pub width: u32,
+    pub height: u32,
+    pub format: PixelFormat,
+    /// Bounded surface-local client damage validated against this snapshot's
+    /// dimensions. Empty means no precise content damage is available (the
+    /// worker conservatively falls back to the full layer rectangle).
+    pub damage: Vec<IpcRect>,
+    /// For arena slots: every worker epoch to which a message referencing
+    /// this slot was enqueued for sending (pinned before the socket send
+    /// succeeds so backpressure cannot release the slot underneath a queued
+    /// message). Retirement requires each such epoch either to have
+    /// acknowledged a superseding operation that no longer references the slot
+    /// (current epoch) or to have been conclusively reaped (superseded epoch).
+    /// Conclusively reaped epochs are pruned so persistent snapshots stay
+    /// bounded across worker recovery. Acknowledging the original publication
+    /// alone is not sufficient: the worker may still retain the slot in a
+    /// composed layer map.
+    pub sent_epochs: BTreeSet<u64>,
+}
+
+impl SnapshotEntry {
+    pub fn byte_len(&self) -> u64 {
+        u64::from(self.width)
+            .saturating_mul(u64::from(self.height))
+            .saturating_mul(4)
+    }
+
+    pub fn file(&self) -> Option<&File> {
+        match &self.storage {
+            SnapshotStorage::Sealed(file) | SnapshotStorage::Mutable(file) => Some(file),
+            SnapshotStorage::Memory(_) | SnapshotStorage::Arena { .. } => None,
+        }
+    }
+
+    pub fn memory(&self) -> Option<&[u8]> {
+        match &self.storage {
+            SnapshotStorage::Memory(pixels) => Some(pixels.as_slice()),
+            SnapshotStorage::Sealed(_)
+            | SnapshotStorage::Mutable(_)
+            | SnapshotStorage::Arena { .. } => None,
+        }
+    }
+
+    /// `(offset, alloc_len, len)` for an arena-backed snapshot.
+    pub fn arena(&self) -> Option<(usize, usize, usize)> {
+        match &self.storage {
+            SnapshotStorage::Arena {
+                offset,
+                alloc_len,
+                len,
+            } => Some((*offset, *alloc_len, *len)),
+            SnapshotStorage::Sealed(_)
+            | SnapshotStorage::Mutable(_)
+            | SnapshotStorage::Memory(_) => None,
+        }
+    }
+}
+
+/// Staged damage-only pixel patch for an in-place mutable snapshot update.
+/// Applied only when the owning commit is accepted; discarded on rejection.
+pub(super) struct SnapshotPatch {
+    pub(super) width: u32,
+    pub(super) rects: Vec<IpcRect>,
+    pub(super) pixels: Vec<u8>,
+}
+
+type DamageCopy = Option<(Vec<IpcRect>, Vec<u8>)>;
+
+struct ShmLayout {
+    width: u32,
+    height: u32,
+    row: usize,
+    stride: usize,
+    offset: usize,
+    format: PixelFormat,
+}
+
+fn inspect_shm(
+    data: smithay::wayland::shm::BufferData,
+    len: usize,
+    class: crate::core::SnapshotClass,
+) -> Result<ShmLayout, &'static str> {
+    let format = match data.format {
+        wl_shm::Format::Argb8888 => PixelFormat::Argb8888,
+        wl_shm::Format::Xrgb8888 => PixelFormat::Xrgb8888,
+        _ => return Err("unsupported format"),
+    };
+    if data.width <= 0 || data.height <= 0 {
+        return Err("nonpositive dimension");
+    }
+    let width = data.width as u32;
+    let height = data.height as u32;
+    if width > class.max_dim() || height > class.max_dim() {
+        return Err("dimension over limit");
+    }
+    let row = width.checked_mul(4).ok_or("row overflow")?;
+    let stride = u32::try_from(data.stride).map_err(|_| "negative stride")?;
+    if stride < row {
+        return Err("stride smaller than row");
+    }
+    let offset = usize::try_from(data.offset).map_err(|_| "negative offset")?;
+    let total = (stride as usize)
+        .checked_mul(height as usize)
+        .ok_or("size overflow")?;
+    let end = offset.checked_add(total).ok_or("offset overflow")?;
+    if end > len {
+        return Err("buffer exceeds pool");
+    }
+    let snap_len = (row as usize)
+        .checked_mul(height as usize)
+        .ok_or("snapshot overflow")?;
+    if snap_len > class.max_bytes() {
+        return Err("snapshot over limit");
+    }
+    Ok(ShmLayout {
+        width,
+        height,
+        row: row as usize,
+        stride: stride as usize,
+        offset,
+        format,
+    })
+}
+
 /// Copy `height` rows of `row` bytes from client shared memory into a private
 /// destination using volatile accesses, because the client may mutate its SHM
 /// concurrently and no Rust reference into client memory is permitted.
@@ -122,38 +268,11 @@ impl SessionState {
         let copied = with_buffer_contents(
             buffer,
             |ptr, len, data| -> Result<(CopiedSnapshot, u32, u32, PixelFormat), &'static str> {
-                let format = match data.format {
-                    wl_shm::Format::Argb8888 => PixelFormat::Argb8888,
-                    wl_shm::Format::Xrgb8888 => PixelFormat::Xrgb8888,
-                    _ => return Err("unsupported format"),
-                };
-                if data.width <= 0 || data.height <= 0 {
-                    return Err("nonpositive dimension");
-                }
-                let width = data.width as u32;
-                let height = data.height as u32;
-                if width > class.max_dim() || height > class.max_dim() {
-                    return Err("dimension over limit");
-                }
-                let row = width.checked_mul(4).ok_or("row overflow")?;
-                let stride = u32::try_from(data.stride).map_err(|_| "negative stride")?;
-                if stride < row {
-                    return Err("stride smaller than row");
-                }
-                let offset = usize::try_from(data.offset).map_err(|_| "negative offset")?;
-                let total = (stride as usize)
-                    .checked_mul(height as usize)
-                    .ok_or("size overflow")?;
-                let end = offset.checked_add(total).ok_or("offset overflow")?;
-                if end > len {
-                    return Err("buffer exceeds pool");
-                }
-                let snap_len = (row as usize)
-                    .checked_mul(height as usize)
-                    .ok_or("snapshot overflow")?;
-                if snap_len > class.max_bytes() {
-                    return Err("snapshot over limit");
-                }
+                let layout = inspect_shm(data, len, class)?;
+                let (width, height) = (layout.width, layout.height);
+                let (row, stride, offset, format) =
+                    (layout.row, layout.stride, layout.offset, layout.format);
+                let snap_len = row * height as usize;
                 // Aggregate budget is enforced before allocating or copying
                 // the snapshot bytes. New bytes are counted in addition to all
                 // currently live snapshots (conservative; no release credit).
@@ -171,8 +290,8 @@ impl SessionState {
                             ptr,
                             snap.as_mut_ptr(),
                             offset,
-                            stride as usize,
-                            row as usize,
+                            stride,
+                            row,
                             height as usize,
                         );
                     }
@@ -193,8 +312,8 @@ impl SessionState {
                             slot_offset,
                             ptr,
                             offset,
-                            stride as usize,
-                            row as usize,
+                            stride,
+                            row,
                             height as usize,
                         )
                     } {
@@ -210,8 +329,8 @@ impl SessionState {
                     CopiedSnapshot::Mapped(build_sealed_snapshot(
                         ptr,
                         offset,
-                        stride as usize,
-                        row as usize,
+                        stride,
+                        row,
                         height as usize,
                         snap_len,
                     )?)
@@ -223,8 +342,8 @@ impl SessionState {
                             ptr,
                             snap.as_mut_ptr(),
                             offset,
-                            stride as usize,
-                            row as usize,
+                            stride,
+                            row,
                             height as usize,
                         );
                     }
@@ -233,11 +352,9 @@ impl SessionState {
                 Ok((copied, width, height, format))
             },
         );
-        let (copied, width, height, format) = match copied {
-            Ok(Ok(v)) => v,
-            Ok(Err(reason)) => return Err(reason.to_string()),
-            Err(e) => return Err(format!("shm access: {e}")),
-        };
+        let (copied, width, height, format) = copied
+            .map_err(|e| format!("shm access: {e}"))?
+            .map_err(|reason| reason.to_string())?;
         let storage = match copied {
             CopiedSnapshot::Memory(pixels) => SnapshotStorage::Memory(pixels),
             CopiedSnapshot::Mapped(file) => SnapshotStorage::Sealed(file),
@@ -252,12 +369,19 @@ impl SessionState {
                 let file = File::from(fd);
                 file.write_all_at(&pixels, 0)
                     .map_err(|e| format!("snapshot write: {e}"))?;
-                fcntl_add_seals(
-                    &file,
-                    SealFlags::SHRINK | SealFlags::GROW | SealFlags::WRITE | SealFlags::SEAL,
-                )
-                .map_err(|e| format!("snapshot seal: {e}"))?;
-                SnapshotStorage::Sealed(file)
+                if class == crate::core::SnapshotClass::Client {
+                    // Ordinary client snapshots remain authority-owned and
+                    // mutable for damage-proportional in-place update under the
+                    // strict reader gate (never sealed).
+                    SnapshotStorage::Mutable(file)
+                } else {
+                    fcntl_add_seals(
+                        &file,
+                        SealFlags::SHRINK | SealFlags::GROW | SealFlags::WRITE | SealFlags::SEAL,
+                    )
+                    .map_err(|e| format!("snapshot seal: {e}"))?;
+                    SnapshotStorage::Sealed(file)
+                }
             }
             CopiedSnapshot::Arena {
                 offset,
@@ -274,6 +398,7 @@ impl SessionState {
             .saturating_mul(4);
         self.snapshot_bytes_copied = self.snapshot_bytes_copied.saturating_add(byte_len);
         self.snapshots_created = self.snapshots_created.saturating_add(1);
+        self.snapshot_full_copies = self.snapshot_full_copies.saturating_add(1);
         Ok(SnapshotEntry {
             storage,
             class,
@@ -283,6 +408,174 @@ impl SessionState {
             damage: Vec::new(),
             sent_epochs: BTreeSet::new(),
         })
+    }
+
+    /// True only when an ordinary client snapshot may be rewritten in place:
+    /// default copy transport, an idle current worker epoch, no queued/retired
+    /// worker references, no pending capture, lock or deferred scene, and no
+    /// in-flight commit/presentation that could still read the file.
+    fn snapshot_rewrite_allowed(&self) -> bool {
+        (self.config.snapshot_transport == SnapshotTransport::Copy
+            && !self.config.in_process_presenter)
+            && (self.worker.retired.is_empty() && self.worker_outbound.is_empty())
+            && (self.capture_pending.is_empty() && self.pending_target.is_none())
+            && (self.pending_maps.is_empty() && self.lock_phase == SessionLockPhase::Unlocked)
+            && self.core.phase == WorkerPhase::Running
+            && self.core.in_flight_len() == 0
+            && self.core.pending_callbacks() == 0
+            && self.core.pending_removes() == 0
+            && !self.core.scene_pending()
+            && !self.core.override_scene_pending()
+    }
+
+    /// Record an incremental client snapshot update or allocate a fresh full
+    /// snapshot. Incremental patches are staged and only written to the
+    /// retained mutable snapshot when the owning commit is accepted.
+    pub(super) fn commit_client_snapshot(
+        &mut self,
+        key: SurfaceKey,
+        buffer: &wl_buffer::WlBuffer,
+        damage: &CommittedDamage,
+        live_bytes: u64,
+        budget_bytes: u64,
+    ) -> Result<(SnapshotId, u32, u32, PixelFormat), String> {
+        let target = if self.snapshot_rewrite_allowed() {
+            self.mutable_snapshots
+                .iter()
+                .find(|(surface, _)| *surface == key)
+                .map(|(_, id)| *id)
+                .and_then(|id| {
+                    let entry = self.snapshots.get(&id)?;
+                    if self
+                        .snapshot_patches
+                        .iter()
+                        .any(|(patched, _)| *patched == id)
+                        || self.core.scene.get(&key).map(|layer| layer.snapshot) != Some(id)
+                        || (self.config.wm_enabled && !self.wm.contains(key))
+                        || entry.class != crate::core::SnapshotClass::Client
+                        || !matches!(&entry.storage, SnapshotStorage::Mutable(_))
+                    {
+                        return None;
+                    }
+                    Some((id, entry.width, entry.height, entry.format))
+                })
+        } else {
+            None
+        };
+        if let Some((id, width, height, format)) = target {
+            let copied = with_buffer_contents(
+                buffer,
+                |ptr, len, data| -> Result<DamageCopy, &'static str> {
+                    let layout = inspect_shm(data, len, crate::core::SnapshotClass::Client)?;
+                    if (layout.width, layout.height, layout.format) != (width, height, format) {
+                        return Ok(None);
+                    }
+                    let rects = damage.normalize(width, height);
+                    if !crate::core::partial_surface_damage(&rects, width, height) {
+                        return Ok(None);
+                    }
+                    let mut pixels = Vec::new();
+                    for rect in &rects {
+                        let seg = rect.width as usize * 4;
+                        for dy in 0..rect.height as usize {
+                            let y = rect.y as usize + dy;
+                            let src_offset =
+                                layout.offset + y * layout.stride + rect.x as usize * 4;
+                            let start = pixels.len();
+                            pixels.resize(start + seg, 0);
+                            // SAFETY: inspect_shm validated buffer bounds and the
+                            // normalized damage rect is inside the surface; the
+                            // destination is a distinct Vec slice; volatile copy
+                            // tolerates concurrent client mutation.
+                            unsafe {
+                                copy_rows_volatile(
+                                    ptr,
+                                    pixels[start..].as_mut_ptr(),
+                                    src_offset,
+                                    0,
+                                    seg,
+                                    1,
+                                );
+                            }
+                        }
+                    }
+                    Ok(Some((rects, pixels)))
+                },
+            )
+            .map_err(|e| format!("shm access: {e}"))?
+            .map_err(|reason| reason.to_string())?;
+            if let Some((rects, pixels)) = copied {
+                let bytes = pixels.len() as u64;
+                self.snapshot_patches.push((
+                    id,
+                    SnapshotPatch {
+                        width,
+                        rects,
+                        pixels,
+                    },
+                ));
+                self.snapshot_bytes_copied = self.snapshot_bytes_copied.saturating_add(bytes);
+                return Ok((id, width, height, format));
+            }
+        }
+        let mut entry = self.create_snapshot(
+            buffer,
+            crate::core::SnapshotClass::Client,
+            live_bytes,
+            budget_bytes,
+        )?;
+        let snapshot_id = SnapshotId(self.next_snapshot_id);
+        self.next_snapshot_id = self.next_snapshot_id.saturating_add(1);
+        let (width, height, format) = (entry.width, entry.height, entry.format);
+        entry.damage = damage.normalize(width, height);
+        let mutable = matches!(&entry.storage, SnapshotStorage::Mutable(_));
+        self.snapshots.insert(snapshot_id, entry);
+        self.mutable_snapshots
+            .retain(|(surface, _)| *surface != key);
+        if mutable {
+            self.mutable_snapshots.push((key, snapshot_id));
+        }
+        Ok((snapshot_id, width, height, format))
+    }
+
+    /// Write accepted incremental patches into their retained snapshot files and
+    /// publish the new per-snapshot damage. Called before effects dispatch so a
+    /// rejected commit never mutates retained pixels or damage metadata.
+    pub(super) fn flush_snapshot_patches(&mut self) {
+        if self.snapshot_patches.is_empty() {
+            return;
+        }
+        let patches = std::mem::take(&mut self.snapshot_patches);
+        for (id, patch) in patches {
+            let write = (|| -> Result<(), String> {
+                let entry = self.snapshots.get(&id).ok_or("missing snapshot")?;
+                let SnapshotStorage::Mutable(file) = &entry.storage else {
+                    return Err("snapshot patch target is not mutable".to_string());
+                };
+                let row = patch.width as usize * 4;
+                let mut pos = 0usize;
+                for rect in &patch.rects {
+                    let len = rect.width as usize * 4;
+                    for dy in 0..rect.height as usize {
+                        let off = (rect.y as usize + dy) * row + rect.x as usize * 4;
+                        file.write_all_at(&patch.pixels[pos..pos + len], off as u64)
+                            .map_err(|e| format!("snapshot patch write: {e}"))?;
+                        pos += len;
+                    }
+                }
+                Ok(())
+            })();
+            match write {
+                Ok(()) => {
+                    if let Some(entry) = self.snapshots.get_mut(&id) {
+                        entry.damage = patch.rects;
+                    }
+                    self.snapshot_incremental_updates =
+                        self.snapshot_incremental_updates.saturating_add(1);
+                }
+                Err(error) => self.set_last_error(error),
+            }
+        }
     }
 
     pub(super) fn create_internal_solid_snapshot(
@@ -384,6 +677,7 @@ impl SessionState {
         );
         self.snapshot_bytes_copied = self.snapshot_bytes_copied.saturating_add(len as u64);
         self.snapshots_created = self.snapshots_created.saturating_add(1);
+        self.snapshot_full_copies = self.snapshot_full_copies.saturating_add(1);
         Ok((snapshot_id, width, height))
     }
 }

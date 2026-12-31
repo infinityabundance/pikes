@@ -427,77 +427,8 @@ impl SessionConfig {
     }
 }
 
-pub enum SnapshotStorage {
-    Sealed(File),
-    /// Benchmark-only in-process presenter storage; same authority-owned copy
-    /// without memfd sealing or descriptor transfer.
-    Memory(Vec<u8>),
-    /// Slot in the authority-owned snapshot arena. `len` is the logical pixel
-    /// length; `alloc_len` is the page-rounded allocation returned by the
-    /// arena allocator.
-    Arena {
-        offset: usize,
-        alloc_len: usize,
-        len: usize,
-    },
-}
-
-pub struct SnapshotEntry {
-    pub storage: SnapshotStorage,
-    pub class: SnapshotClass,
-    pub width: u32,
-    pub height: u32,
-    pub format: PixelFormat,
-    /// Bounded surface-local client damage validated against this snapshot's
-    /// dimensions. Empty means no precise content damage is available (the
-    /// worker conservatively falls back to the full layer rectangle).
-    pub damage: Vec<IpcRect>,
-    /// For arena slots: every worker epoch to which a message referencing
-    /// this slot was enqueued for sending (pinned before the socket send
-    /// succeeds so backpressure cannot release the slot underneath a queued
-    /// message). Retirement requires each such epoch either to have
-    /// acknowledged a superseding operation that no longer references the slot
-    /// (current epoch) or to have been conclusively reaped (superseded epoch).
-    /// Conclusively reaped epochs are pruned so persistent snapshots stay
-    /// bounded across worker recovery. Acknowledging the original publication
-    /// alone is not sufficient: the worker may still retain the slot in a
-    /// composed layer map.
-    pub sent_epochs: BTreeSet<u64>,
-}
-
-impl SnapshotEntry {
-    pub fn byte_len(&self) -> u64 {
-        u64::from(self.width)
-            .saturating_mul(u64::from(self.height))
-            .saturating_mul(4)
-    }
-
-    pub fn file(&self) -> Option<&File> {
-        match &self.storage {
-            SnapshotStorage::Sealed(file) => Some(file),
-            SnapshotStorage::Memory(_) | SnapshotStorage::Arena { .. } => None,
-        }
-    }
-
-    pub fn memory(&self) -> Option<&[u8]> {
-        match &self.storage {
-            SnapshotStorage::Memory(pixels) => Some(pixels.as_slice()),
-            SnapshotStorage::Sealed(_) | SnapshotStorage::Arena { .. } => None,
-        }
-    }
-
-    /// `(offset, alloc_len, len)` for an arena-backed snapshot.
-    pub fn arena(&self) -> Option<(usize, usize, usize)> {
-        match &self.storage {
-            SnapshotStorage::Arena {
-                offset,
-                alloc_len,
-                len,
-            } => Some((*offset, *alloc_len, *len)),
-            SnapshotStorage::Sealed(_) | SnapshotStorage::Memory(_) => None,
-        }
-    }
-}
+use snapshot::SnapshotPatch;
+pub use snapshot::{SnapshotEntry, SnapshotStorage};
 
 fn layer_meta_of(layer: &Layer, stack: u32) -> LayerMeta {
     LayerMeta {
@@ -1176,6 +1107,9 @@ pub struct SessionState {
     reader_epochs_dirty: bool,
     config: SessionConfig,
     snapshots: BTreeMap<SnapshotId, SnapshotEntry>,
+    /// Current mutable client snapshot per surface (copy transport only).
+    mutable_snapshots: Vec<(SurfaceKey, SnapshotId)>,
+    snapshot_patches: Vec<(SnapshotId, SnapshotPatch)>,
     next_snapshot_id: u64,
     in_process_frame_seq: u64,
     in_process_composer: FrameComposer,
@@ -1358,6 +1292,8 @@ pub struct SessionState {
     outbound_peak: usize,
     snapshot_bytes_copied: u64,
     snapshots_created: u64,
+    snapshot_incremental_updates: u64,
+    snapshot_full_copies: u64,
     output_failures: u64,
     workers_spawned: u64,
     spawn_refusals: u64,
@@ -1586,6 +1522,7 @@ impl SessionState {
     }
 
     fn apply_effects(&mut self, effects: Vec<Effect>, depth: u32) {
+        self.flush_snapshot_patches();
         let mut deferred: Vec<(WorkerEpoch, FailureReason)> = Vec::new();
         for effect in effects {
             match effect {
@@ -1725,9 +1662,20 @@ impl SessionState {
     /// never sent to a worker is immediately reusable; a published slot waits
     /// until every reader epoch relinquishes it or is conclusively reaped.
     fn release_snapshot(&mut self, id: SnapshotId) {
+        // A staged patch belongs to a reused mutable snapshot whose commit was
+        // rejected: discard the patch and keep the existing retained snapshot.
+        if let Some(index) = self
+            .snapshot_patches
+            .iter()
+            .position(|(patched, _)| *patched == id)
+        {
+            self.snapshot_patches.remove(index);
+            return;
+        }
         let Some(entry) = self.snapshots.remove(&id) else {
             return;
         };
+        self.mutable_snapshots.retain(|(_, mapped)| *mapped != id);
         if let SnapshotStorage::Arena {
             offset, alloc_len, ..
         } = entry.storage
@@ -2083,6 +2031,7 @@ impl SessionState {
             seq,
             layer: meta,
             damage,
+            snapshot_damage: surface_damage,
         };
         if !self.worker_outbound.is_empty() {
             let owned = match clone_snapshot_fds(&[file]) {
@@ -4820,19 +4769,10 @@ impl SessionState {
         if let Some(BufferAssignment::NewBuffer(buffer)) = &buffer {
             let class = SnapshotClass::Client;
             let (live_bytes, budget) = self.snapshot_accounting(class);
-            let result = self.create_snapshot(buffer, class, live_bytes, budget);
+            let result = self.commit_client_snapshot(key, buffer, &damage, live_bytes, budget);
             buffer.release();
             match result {
-                Ok(mut entry) => {
-                    let snapshot_id = SnapshotId(self.next_snapshot_id);
-                    self.next_snapshot_id = self.next_snapshot_id.saturating_add(1);
-                    let width = entry.width;
-                    let height = entry.height;
-                    let format = entry.format;
-                    entry.damage = damage.normalize(width, height);
-                    self.snapshots.insert(snapshot_id, entry);
-                    new_snapshot = Some((snapshot_id, width, height, format));
-                }
+                Ok(snapshot) => new_snapshot = Some(snapshot),
                 Err(reason) => {
                     self.rejected_commits = self.rejected_commits.saturating_add(1);
                     if reason == "aggregate snapshot budget exceeded" {
@@ -5072,23 +5012,18 @@ impl SessionState {
             BufferAssignment::NewBuffer(buffer) => {
                 let class = SnapshotClass::Client;
                 let (live_bytes, budget) = self.snapshot_accounting(class);
-                let snapshot_result = self.create_snapshot(&buffer, class, live_bytes, budget);
-                // Authority owns an immutable copy now; client buffer is free.
+                let snapshot_result =
+                    self.commit_client_snapshot(key, &buffer, &damage, live_bytes, budget);
+                // Authority owns the retained snapshot now; client buffer is free.
                 buffer.release();
                 match snapshot_result {
-                    Ok(mut entry) => {
-                        let snapshot_id = SnapshotId(self.next_snapshot_id);
-                        self.next_snapshot_id = self.next_snapshot_id.saturating_add(1);
+                    Ok((snapshot_id, width, height, format)) => {
                         let generation = self
                             .generations
                             .entry(key)
                             .and_modify(|g| *g = g.saturating_add(1))
                             .or_insert(1);
                         let generation = *generation;
-                        let width = entry.width;
-                        let height = entry.height;
-                        let format = entry.format;
-                        entry.damage = damage.normalize(width, height);
                         let layer = Layer {
                             surface: key,
                             snapshot: snapshot_id,
@@ -5107,7 +5042,6 @@ impl SessionState {
                             dim: 0,
                             opacity: MAX_WINDOW_OPACITY_MILLI,
                         };
-                        self.snapshots.insert(snapshot_id, entry);
                         let (layer_w, layer_h) = (layer.width, layer.height);
                         if self.core.lock_active() && self.lock_phase != SessionLockPhase::Unlocked
                         {
@@ -5990,6 +5924,8 @@ pub fn run_session(mut config: SessionConfig) -> Result<(), String> {
         reader_epochs_dirty: false,
         config: config.clone(),
         snapshots: BTreeMap::new(),
+        mutable_snapshots: Vec::new(),
+        snapshot_patches: Vec::new(),
         next_snapshot_id: 1,
         in_process_frame_seq: 0,
         in_process_composer: FrameComposer::with_background(config.background),
@@ -6148,6 +6084,8 @@ pub fn run_session(mut config: SessionConfig) -> Result<(), String> {
         outbound_peak: 0,
         snapshot_bytes_copied: 0,
         snapshots_created: 0,
+        snapshot_incremental_updates: 0,
+        snapshot_full_copies: 0,
         output_failures: 0,
         workers_spawned: 0,
         spawn_refusals: 0,
@@ -6549,6 +6487,8 @@ mod tests {
             reader_epochs_dirty: false,
             config: config.clone(),
             snapshots: BTreeMap::new(),
+            mutable_snapshots: Vec::new(),
+            snapshot_patches: Vec::new(),
             next_snapshot_id: 1,
             in_process_frame_seq: 0,
             in_process_composer: FrameComposer::with_background(config.background),
@@ -6693,6 +6633,8 @@ mod tests {
             outbound_peak: 0,
             snapshot_bytes_copied: 0,
             snapshots_created: 0,
+            snapshot_incremental_updates: 0,
+            snapshot_full_copies: 0,
             output_failures: 0,
             workers_spawned: 0,
             spawn_refusals: 0,

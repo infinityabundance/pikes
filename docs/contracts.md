@@ -15499,3 +15499,86 @@ IPC request coverage baseline (D224)
   6,544,760/6,576,000 B; ready RSS 5,204/6,144 KiB (budget), baseline 5,744/
   6,144 KiB (footprint); idle 0 ns/0 ctx; deps 64/70/125;
   `prod_diagnose_bytes=1815`, `field_count=76`.
+
+## 134. Damage-proportional retained client snapshots with strict reader gating (D239)
+
+- **Copy-transport mutable snapshot master.** Ordinary `SnapshotClass::Client`
+  snapshots in the default `SnapshotTransport::Copy` create an unsealed,
+  authority-owned `SnapshotStorage::Mutable(File)` rather than a sealed memfd.
+  Mapped, Arena, output, internal, lock and in-process snapshots remain
+  immutable/full exactly as D229. `SessionState` keeps a bounded per-surface
+  mapping (`Vec<(SurfaceKey, SnapshotId)>`, at most one live snapshot per
+  surface) and staged damage patches (`Vec<(SnapshotId, SnapshotPatch)>`). A
+  snapshot is reused (same `SnapshotId`, layer generation bumped by the owner)
+  only for a content-only commit with validated precise partial surface damage;
+  initial commit, geometry/format change, empty/full/unknown damage, recovery,
+  non-copy transport and every other snapshot class allocate a new full
+  snapshot.
+- **Incremental authority copy and atomicity.** The staged patch copies only
+  each normalized damage rect's rows from volatile client SHM into a
+  damage-sized staging buffer with checked geometry, stride, destination bounds
+  and ≤`MAX_DAMAGE_RECTS`, then writes only those rows into the master at
+  effect-dispatch time after `SessionCore::reduce` accepts the commit. A
+  rejected commit discards the staged patch and never mutates retained pixels
+  or damage metadata. `snapshot_bytes_copied` counts actual copied bytes
+  (damage pixels×4), `snapshot_incremental_updates` counts accepted in-place
+  updates and `snapshot_full_copies` counts full copies; status and metrics are
+  truthful. Releasing a snapshot forgets its per-surface mapping; one
+  `SnapshotId` is never held by two surfaces and commit/generation semantics
+  are preserved.
+- **Strict ownership/lifetime gate.** In-place rewrite is allowed only when:
+  copy transport and not in-process; `core.phase == Running`; no in-flight
+  commit/presentation (`in_flight_len()==0`); no pending callbacks, removes,
+  scene/override-scene/restore; no queued worker outbound messages; no retired
+  or quarantined worker; no pending capture, policy map or deferred target;
+  `lock_phase == Unlocked`; and the surface maps to the snapshot currently
+  referenced by `core.scene` (WM mode additionally requires WM membership).
+  Otherwise a fresh full snapshot/SnapshotId is allocated. Lock, recovery,
+  quarantine, capture pinning and backpressure semantics are never weakened.
+- **Worker partial snapshot import (IPC v12).** `IPC_VERSION` is 12.
+  `Message::Present` carries bounded surface-local `snapshot_damage`
+  (payload length 84 + output damage rects + snapshot damage rects) with
+  strict encode/decode and surface-bounds validation rejecting negative,
+  outside-surface or oversized sets. The software worker copy-import path
+  reuses an `ImportedPixels::Owned` buffer of matching length only when the
+  historical layer has the same surface, same `SnapshotId`, matching geometry/
+  format, non-mapped import and valid non-empty strictly partial damage, and
+  reads only those surface-local rows from the mutated snapshot fd; unchanged
+  pixels remain in the owned buffer. Any ID/geometry/format/size mismatch,
+  mapped/arena import or full/empty/invalid damage falls back to full
+  `load_pixels`. In-process presenter, GL worker, guest DRM worker and
+  Scene/Hello remain full imports (documented gap).
+- **Executable correctness.** `tests/snapshot_incremental.rs` proves partial
+  updates at two rects, alternating client backing buffers, ARGB↔XRGB format
+  and resize fallbacks, full/empty damage fallbacks, destroy/release/recreate,
+  byte-exact output against an immutable arena full-snapshot reference,
+  in-flight paused-worker and retired/quarantined-worker fresh-SnapshotId
+  fallbacks with post-reap resume, lock/unlock hidden-commit fallback, and
+  pending-capture full fallback with worker SIGKILL recovery and resumed
+  incremental import. `src/ipc.rs` unit tests roundtrip and reject out-of-
+  surface `snapshot_damage`; existing hostile/partial tests pass unchanged.
+  `tests/perf_baseline.rs` asserts the steady 40x30 fixture 20x15 partial
+  copies exactly 300 px / 1,200 B (not 4,800 B) with one incremental update
+  and zero full copies while the initial full snapshot remains 4,800 B.
+- **Measured Pikes-only lab result (`perf-baseline-1798699478`, release,
+  software-headless 320x240, 40x30 fixture, 20x15 partial at (5,4), steady
+  after warmup).** Client damage 300 px / 1,200 B; authority snapshot copied
+  **1,200 B (300 px)** from 4,800 B (**4.00×**); composition 1,200 B / 300 px
+  (**1.00×**); output publication **1,264 B** (1,200 B pixels + 64 B header;
+  `partial_writes=1`, `full_writes=0`, `slots_valid=2`; full/steady
+  **243.09×**). Validation: full default suite `test-1798699349` 992 passed /
+  0 failed / 61 ignored across 70 blocks; `perf-baseline-1798699478` PASS;
+  working-day, omarchy, usability, lock, lua-adapter and resolution courts
+  pass; `budget-1798698799` PASS and `footprint-1798698881`
+  `budget_verdict=yes`; all oom_kill=0. The reviewer-reported independent
+  1080p ~4.1 MB→2.2 KB result remains unverified in the Pikes lab; no
+  physical/GPU/DRM/seat/Hyprland differential claim and no DMA-BUF path.
+- **Non-claims, compatibility and budget.** Mapped/Arena/output/internal/lock
+  snapshots remain immutable/full; worker partial import is copy-import
+  `Present` only; no client-visible protocol or configuration contract change
+  (only internal authority↔worker IPC v12; Compatibility Atlas unchanged); no
+  diagnose schema change (`field_count=76`). Authority ceiling 52,250 SLOC held
+  firm at **52,234/52,250** in 52 files; authority stripped
+  **4,688,800/4,692,000 B**; deployment **72,014/72,150 SLOC** and stripped
+  **6,566,800/6,576,000 B**; no dependency/new crate, no minification, no
+  weakened test, no ceiling raise.

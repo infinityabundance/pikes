@@ -1,0 +1,821 @@
+//! D239 damage-proportional retained snapshot tests (default copy transport).
+//!
+//! Every incremental sequence is checked against an independently constructed
+//! full-surface output oracle and, where noted, against the immutable full
+//! snapshot path (arena transport). Ownership gates are exercised with a paused
+//! in-flight worker, a quarantined retired worker, a pending capture, lock and
+//! recovery.
+
+mod common;
+
+use std::fs::File;
+use std::os::unix::fs::FileExt;
+use std::path::PathBuf;
+use std::time::Duration;
+
+use common::capture::{array_field, capture_request_json};
+use common::{
+    expected_empty_output, make_memfd, BufferSpec, FixtureClient, LockFixtureClient, SessionProc,
+    WmFixtureClient,
+};
+use pikes::core::control::{ControlCommand, InspectTarget};
+use pikes::core::OUTPUT_WIDTH;
+use rustix::process::Signal;
+use wayland_client::protocol::wl_shm;
+
+const T: Duration = Duration::from_secs(10);
+const W: u32 = 40;
+const H: u32 = 30;
+const A: [u8; 4] = [0x20, 0x40, 0x60, 0xFF];
+const B: [u8; 4] = [0x90, 0x30, 0x50, 0xFF];
+const C: [u8; 4] = [0xC0, 0x40, 0x30, 0xFF];
+const D: [u8; 4] = [0x30, 0xC0, 0x70, 0xFF];
+const E: [u8; 4] = [0x70, 0x30, 0xC0, 0xFF];
+const F: [u8; 4] = [0xE0, 0xE0, 0x40, 0xFF];
+const G: [u8; 4] = [0x40, 0xE0, 0xE0, 0xFF];
+const H_COL: [u8; 4] = [0xE0, 0x40, 0xE0, 0xFF];
+const LOCK_COL: [u8; 4] = [0x12, 0x34, 0x56, 0xFF];
+
+fn set_pixel(out: &mut [u8], x: u32, y: u32, color: [u8; 4]) {
+    let index = ((y * OUTPUT_WIDTH + x) * 4) as usize;
+    out[index..index + 4].copy_from_slice(&[color[0], color[1], color[2], 0xFF]);
+}
+
+fn fill_surface(out: &mut [u8], width: u32, height: u32, color: [u8; 4]) {
+    for y in 0..height {
+        for x in 0..width {
+            set_pixel(out, x, y, color);
+        }
+    }
+}
+
+fn solid_output(color: [u8; 4], width: u32, height: u32) -> Vec<u8> {
+    let mut out = expected_empty_output();
+    fill_surface(&mut out, width, height, color);
+    out
+}
+
+fn apply_patch(out: &mut [u8], rect: (u32, u32, u32, u32), color: [u8; 4]) {
+    let (x, y, w, h) = rect;
+    for oy in y..y + h {
+        for ox in x..x + w {
+            set_pixel(out, ox, oy, color);
+        }
+    }
+}
+
+fn write_image(file: &File, width: u32, height: u32, color: [u8; 4]) {
+    let pixels: Vec<u8> = (0..width * height)
+        .flat_map(|_| [color[0], color[1], color[2], 0xFF])
+        .collect();
+    file.write_all_at(&pixels, 0).expect("write image");
+}
+
+fn write_image_patch(file: &File, width: u32, rect: (u32, u32, u32, u32), color: [u8; 4]) {
+    let (x, y, w, h) = rect;
+    let row: Vec<u8> = (0..w)
+        .flat_map(|_| [color[0], color[1], color[2], 0xFF])
+        .collect();
+    for oy in y..y + h {
+        let offset = ((oy * width + x) * 4) as u64;
+        file.write_all_at(&row, offset).expect("write patch row");
+    }
+}
+
+fn quiet(sess: &SessionProc, what: &str) -> std::collections::BTreeMap<String, String> {
+    sess.wait_status(
+        |s| {
+            s.get("phase").is_some_and(|v| v == "running")
+                && s.get("restoring").is_some_and(|v| v == "0")
+                && s.get("in_flight").is_some_and(|v| v == "0")
+                && s.get("pending_callbacks").is_some_and(|v| v == "0")
+        },
+        T,
+        what,
+    )
+}
+
+fn commit_custom(
+    client: &mut FixtureClient,
+    buffer: &wayland_client::protocol::wl_buffer::WlBuffer,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+) {
+    let released = client.released_count();
+    let seq = client
+        .begin_frame_region_with_buffer(buffer, x, y, w, h)
+        .expect("commit custom buffer");
+    client.wait_callback(seq, T).expect("custom callback");
+    client
+        .wait_released(released + 1, T)
+        .expect("custom release");
+}
+
+fn release_from_marker(marker: &std::path::Path) {
+    let mut s = marker.as_os_str().to_os_string();
+    s.push(".release");
+    std::fs::write(PathBuf::from(s), b"go\n").expect("write release");
+}
+
+#[test]
+fn incremental_retained_snapshots_are_damage_proportional_and_byte_exact() {
+    let mut sess = SessionProc::launch(1000, 3000, None);
+    sess.wait_epoch_running(1, T);
+    let mut client = WmFixtureClient::connect(&sess.socket_path, false).expect("fixture");
+
+    client.commit_solid(A, W, H, T).expect("initial full");
+    sess.wait_output_raw(1, &solid_output(A, W, H), T, "initial solid");
+    quiet(&sess, "initial quiet");
+    let st = sess.status();
+    assert_eq!(st["snapshots"], "1");
+    assert_eq!(st["snapshot_incremental_updates"], "0");
+    assert!(sess.val_u64("snapshot_full_copies") >= 1);
+
+    let before_copied = sess.val_u64("snapshot_bytes_copied");
+    let before_inc = sess.val_u64("snapshot_incremental_updates");
+    let before_full = sess.val_u64("snapshot_full_copies");
+    let before_created = sess.val_u64("snapshots_created");
+    let rect_b = (5u32, 4u32, 20u32, 15u32);
+    client
+        .commit_solid_region(B, W, H, rect_b, T)
+        .expect("partial B");
+    let mut expected = solid_output(A, W, H);
+    apply_patch(&mut expected, rect_b, B);
+    sess.wait_output_raw(1, &expected, T, "partial B oracle");
+    let st = quiet(&sess, "partial B quiet");
+    assert_eq!(
+        sess.val_u64("snapshot_bytes_copied") - before_copied,
+        u64::from(rect_b.2 * rect_b.3 * 4),
+        "partial 20x15 update must copy 300 px / 1,200 B, not 4,800 B"
+    );
+    assert_eq!(sess.val_u64("snapshot_incremental_updates"), before_inc + 1);
+    assert_eq!(sess.val_u64("snapshot_full_copies"), before_full);
+    assert_eq!(sess.val_u64("snapshots_created"), before_created);
+    assert_eq!(st["snapshots"], "1");
+
+    let before_copied = sess.val_u64("snapshot_bytes_copied");
+    let before_inc = sess.val_u64("snapshot_incremental_updates");
+    let before_full = sess.val_u64("snapshot_full_copies");
+    let rect_c = (21u32, 10u32, 10u32, 5u32);
+    client
+        .commit_solid_region(C, W, H, rect_c, T)
+        .expect("partial C");
+    apply_patch(&mut expected, rect_c, C);
+    sess.wait_output_raw(1, &expected, T, "partial C oracle");
+    quiet(&sess, "partial C quiet");
+    assert_eq!(
+        sess.val_u64("snapshot_bytes_copied") - before_copied,
+        u64::from(rect_c.2 * rect_c.3 * 4),
+        "different partial rect must copy only 50 px / 200 B"
+    );
+    assert_eq!(sess.val_u64("snapshot_incremental_updates"), before_inc + 1);
+    assert_eq!(sess.val_u64("snapshot_full_copies"), before_full);
+    assert_eq!(sess.status()["snapshots"], "1");
+
+    // Full-surface damage falls back to a fresh full snapshot (new SnapshotId).
+    let before_copied = sess.val_u64("snapshot_bytes_copied");
+    let before_inc = sess.val_u64("snapshot_incremental_updates");
+    let before_full = sess.val_u64("snapshot_full_copies");
+    let before_created = sess.val_u64("snapshots_created");
+    client.commit_solid(D, W, H, T).expect("full damage");
+    sess.wait_output_raw(1, &solid_output(D, W, H), T, "full damage oracle");
+    quiet(&sess, "full damage quiet");
+    assert_eq!(
+        sess.val_u64("snapshot_bytes_copied") - before_copied,
+        u64::from(W * H * 4)
+    );
+    assert_eq!(sess.val_u64("snapshot_incremental_updates"), before_inc);
+    assert_eq!(sess.val_u64("snapshot_full_copies"), before_full + 1);
+    assert_eq!(sess.val_u64("snapshots_created"), before_created + 1);
+    assert_eq!(sess.status()["snapshots"], "1");
+
+    // Empty/unknown client damage normalizes conservatively to a full snapshot.
+    let before_copied = sess.val_u64("snapshot_bytes_copied");
+    let before_inc = sess.val_u64("snapshot_incremental_updates");
+    let before_full = sess.val_u64("snapshot_full_copies");
+    let before_created = sess.val_u64("snapshots_created");
+    client
+        .commit_solid_no_damage(E, W, H, T)
+        .expect("empty damage");
+    sess.wait_output_raw(1, &solid_output(E, W, H), T, "empty damage oracle");
+    quiet(&sess, "empty damage quiet");
+    assert_eq!(
+        sess.val_u64("snapshot_bytes_copied") - before_copied,
+        u64::from(W * H * 4)
+    );
+    assert_eq!(sess.val_u64("snapshot_incremental_updates"), before_inc);
+    assert_eq!(sess.val_u64("snapshot_full_copies"), before_full + 1);
+    assert_eq!(sess.val_u64("snapshots_created"), before_created + 1);
+    assert_eq!(sess.status()["snapshots"], "1");
+    assert_eq!(sess.status()["rejected_commits"], "0");
+    sess.quit();
+}
+
+#[test]
+fn incremental_snapshot_output_matches_immutable_arena_reference() {
+    let mut copy_sess = SessionProc::launch(1000, 3000, None);
+    let mut arena_sess = SessionProc::launch_with_snapshot_transport("arena");
+    copy_sess.wait_epoch_running(1, T);
+    arena_sess.wait_epoch_running(1, T);
+    let mut copy_client = WmFixtureClient::connect(&copy_sess.socket_path, false).expect("copy");
+    let mut arena_client = WmFixtureClient::connect(&arena_sess.socket_path, false).expect("arena");
+
+    let rect_b = (5u32, 4u32, 20u32, 15u32);
+    let rect_c = (21u32, 10u32, 10u32, 5u32);
+    let mut expected = solid_output(A, W, H);
+    copy_client.commit_solid(A, W, H, T).expect("copy initial");
+    arena_client
+        .commit_solid(A, W, H, T)
+        .expect("arena initial");
+    copy_sess.wait_output_raw(1, &expected, T, "copy initial");
+    arena_sess.wait_output_raw(1, &expected, T, "arena initial");
+
+    copy_client
+        .commit_solid_region(B, W, H, rect_b, T)
+        .expect("copy B");
+    arena_client
+        .commit_solid_region(B, W, H, rect_b, T)
+        .expect("arena B");
+    apply_patch(&mut expected, rect_b, B);
+    let (_, copy_pixels) = copy_sess.wait_output_raw(1, &expected, T, "copy B");
+    let (_, arena_pixels) = arena_sess.wait_output_raw(1, &expected, T, "arena B");
+    assert_eq!(
+        copy_pixels, arena_pixels,
+        "B byte-exact vs full snapshot path"
+    );
+
+    copy_client
+        .commit_solid_region(C, W, H, rect_c, T)
+        .expect("copy C");
+    arena_client
+        .commit_solid_region(C, W, H, rect_c, T)
+        .expect("arena C");
+    apply_patch(&mut expected, rect_c, C);
+    let (_, copy_pixels) = copy_sess.wait_output_raw(1, &expected, T, "copy C");
+    let (_, arena_pixels) = arena_sess.wait_output_raw(1, &expected, T, "arena C");
+    assert_eq!(
+        copy_pixels, arena_pixels,
+        "C byte-exact vs full snapshot path"
+    );
+    assert!(copy_sess.val_u64("snapshot_incremental_updates") >= 2);
+    assert_eq!(arena_sess.val_u64("snapshot_incremental_updates"), 0);
+    copy_sess.quit();
+    arena_sess.quit();
+}
+
+#[test]
+fn alternating_buffers_format_resize_and_surface_reuse_fallbacks() {
+    let mut sess = SessionProc::launch(1000, 3000, None);
+    sess.wait_epoch_running(1, T);
+    let mut client = FixtureClient::connect(&sess.socket_path).expect("fixture");
+    let size = (W * H * 4) as u64;
+    let file1 = make_memfd("pikes-d239-a", size);
+    let file2 = make_memfd("pikes-d239-b", size);
+    write_image(&file1, W, H, A);
+    write_image(&file2, W, H, A);
+    let (_pool1, buffer1) = client.create_pool_buffer(
+        &file1,
+        BufferSpec {
+            pool_size: size as i32,
+            offset: 0,
+            width: W as i32,
+            height: H as i32,
+            stride: (W * 4) as i32,
+            format: wl_shm::Format::Xrgb8888,
+        },
+    );
+    let (_pool2, buffer2) = client.create_pool_buffer(
+        &file2,
+        BufferSpec {
+            pool_size: size as i32,
+            offset: 0,
+            width: W as i32,
+            height: H as i32,
+            stride: (W * 4) as i32,
+            format: wl_shm::Format::Xrgb8888,
+        },
+    );
+    commit_custom(&mut client, &buffer1, 0, 0, W as i32, H as i32);
+    let mut expected = solid_output(A, W, H);
+    sess.wait_output_raw(1, &expected, T, "initial buffer1");
+    quiet(&sess, "initial buffer1 quiet");
+    assert!(sess.val_u64("snapshot_full_copies") >= 1);
+
+    // Alternate to a second client buffer with the same geometry: only the
+    // damaged rows are copied into the retained mutable snapshot.
+    let before_copied = sess.val_u64("snapshot_bytes_copied");
+    let before_inc = sess.val_u64("snapshot_incremental_updates");
+    let before_full = sess.val_u64("snapshot_full_copies");
+    let before_created = sess.val_u64("snapshots_created");
+    let rect_b = (5u32, 4u32, 20u32, 15u32);
+    write_image_patch(&file2, W, rect_b, B);
+    commit_custom(&mut client, &buffer2, 5, 4, 20, 15);
+    apply_patch(&mut expected, rect_b, B);
+    sess.wait_output_raw(1, &expected, T, "buffer2 partial");
+    quiet(&sess, "buffer2 partial quiet");
+    assert_eq!(
+        sess.val_u64("snapshot_bytes_copied") - before_copied,
+        u64::from(rect_b.2 * rect_b.3 * 4)
+    );
+    assert_eq!(sess.val_u64("snapshot_incremental_updates"), before_inc + 1);
+    assert_eq!(sess.val_u64("snapshot_full_copies"), before_full);
+    assert_eq!(sess.val_u64("snapshots_created"), before_created);
+
+    // Alternate back to buffer1 with another partial rect.
+    let before_copied = sess.val_u64("snapshot_bytes_copied");
+    let before_inc = sess.val_u64("snapshot_incremental_updates");
+    let rect_c = (21u32, 10u32, 10u32, 5u32);
+    write_image(&file1, W, H, A);
+    write_image_patch(&file1, W, rect_b, B);
+    write_image_patch(&file1, W, rect_c, C);
+    commit_custom(&mut client, &buffer1, 21, 10, 10, 5);
+    apply_patch(&mut expected, rect_c, C);
+    sess.wait_output_raw(1, &expected, T, "buffer1 second partial");
+    quiet(&sess, "buffer1 second partial quiet");
+    assert_eq!(
+        sess.val_u64("snapshot_bytes_copied") - before_copied,
+        u64::from(rect_c.2 * rect_c.3 * 4)
+    );
+    assert_eq!(sess.val_u64("snapshot_incremental_updates"), before_inc + 1);
+
+    // Format change (ARGB8888) forces a fresh full snapshot; a following ARGB
+    // partial update may then be incremental again.
+    let file3 = make_memfd("pikes-d239-argb", size);
+    let pixel_a = [expected[0], expected[1], expected[2], 0xFF];
+    write_image(&file3, W, H, [expected[0], expected[1], expected[2], 0xFF]);
+    for y in 0..H {
+        for x in 0..W {
+            let index = ((y * OUTPUT_WIDTH + x) * 4) as usize;
+            let color = [
+                expected[index],
+                expected[index + 1],
+                expected[index + 2],
+                0xFF,
+            ];
+            let off = (((y * W + x) * 4) as usize) as u64;
+            file3.write_all_at(&color, off).expect("write argb pixel");
+        }
+    }
+    let _ = pixel_a;
+    let (_pool3, buffer3) = client.create_pool_buffer(
+        &file3,
+        BufferSpec {
+            pool_size: size as i32,
+            offset: 0,
+            width: W as i32,
+            height: H as i32,
+            stride: (W * 4) as i32,
+            format: wl_shm::Format::Argb8888,
+        },
+    );
+    let before_copied = sess.val_u64("snapshot_bytes_copied");
+    let before_inc = sess.val_u64("snapshot_incremental_updates");
+    let before_full = sess.val_u64("snapshot_full_copies");
+    let before_created = sess.val_u64("snapshots_created");
+    commit_custom(&mut client, &buffer3, 0, 0, W as i32, H as i32);
+    sess.wait_output_raw(1, &expected, T, "argb full fallback");
+    quiet(&sess, "argb full fallback quiet");
+    assert_eq!(
+        sess.val_u64("snapshot_bytes_copied") - before_copied,
+        u64::from(W * H * 4)
+    );
+    assert_eq!(sess.val_u64("snapshot_incremental_updates"), before_inc);
+    assert_eq!(sess.val_u64("snapshot_full_copies"), before_full + 1);
+    assert_eq!(sess.val_u64("snapshots_created"), before_created + 1);
+
+    let before_copied = sess.val_u64("snapshot_bytes_copied");
+    let before_inc = sess.val_u64("snapshot_incremental_updates");
+    let before_created = sess.val_u64("snapshots_created");
+    let rect_d = (10u32, 10u32, 10u32, 10u32);
+    write_image_patch(&file3, W, rect_d, D);
+    commit_custom(&mut client, &buffer3, 10, 10, 10, 10);
+    apply_patch(&mut expected, rect_d, D);
+    sess.wait_output_raw(1, &expected, T, "argb partial");
+    quiet(&sess, "argb partial quiet");
+    assert_eq!(
+        sess.val_u64("snapshot_bytes_copied") - before_copied,
+        u64::from(rect_d.2 * rect_d.3 * 4)
+    );
+    assert_eq!(sess.val_u64("snapshot_incremental_updates"), before_inc + 1);
+    assert_eq!(sess.val_u64("snapshots_created"), before_created);
+
+    // Geometry change forces a full snapshot; partial updates on the new size
+    // then use the fresh mutable master.
+    let rw = 60u32;
+    let rh = 40u32;
+    let size_r = (rw * rh * 4) as u64;
+    let file4 = make_memfd("pikes-d239-resize", size_r);
+    write_image(&file4, rw, rh, E);
+    let (_pool4, buffer4) = client.create_pool_buffer(
+        &file4,
+        BufferSpec {
+            pool_size: size_r as i32,
+            offset: 0,
+            width: rw as i32,
+            height: rh as i32,
+            stride: (rw * 4) as i32,
+            format: wl_shm::Format::Xrgb8888,
+        },
+    );
+    let before_copied = sess.val_u64("snapshot_bytes_copied");
+    let before_inc = sess.val_u64("snapshot_incremental_updates");
+    let before_created = sess.val_u64("snapshots_created");
+    commit_custom(&mut client, &buffer4, 0, 0, rw as i32, rh as i32);
+    let mut expected_resized = solid_output(E, rw, rh);
+    sess.wait_output_raw(1, &expected_resized, T, "resize full fallback");
+    quiet(&sess, "resize full fallback quiet");
+    assert_eq!(
+        sess.val_u64("snapshot_bytes_copied") - before_copied,
+        u64::from(rw * rh * 4)
+    );
+    assert_eq!(sess.val_u64("snapshot_incremental_updates"), before_inc);
+    assert_eq!(sess.val_u64("snapshots_created"), before_created + 1);
+
+    let before_copied = sess.val_u64("snapshot_bytes_copied");
+    let before_inc = sess.val_u64("snapshot_incremental_updates");
+    let rect_f = (10u32, 10u32, 20u32, 10u32);
+    write_image_patch(&file4, rw, rect_f, F);
+    commit_custom(&mut client, &buffer4, 10, 10, 20, 10);
+    apply_patch(&mut expected_resized, rect_f, F);
+    sess.wait_output_raw(1, &expected_resized, T, "resize partial");
+    quiet(&sess, "resize partial quiet");
+    assert_eq!(
+        sess.val_u64("snapshot_bytes_copied") - before_copied,
+        u64::from(rect_f.2 * rect_f.3 * 4)
+    );
+    assert_eq!(sess.val_u64("snapshot_incremental_updates"), before_inc + 1);
+
+    // Surface destroy releases the retained snapshot and forgets the mapping;
+    // a recreated surface starts with a fresh full snapshot.
+    client.destroy_surface().expect("destroy surface");
+    sess.wait_status(|s| s["snapshots"] == "0", T, "snapshot released");
+    client.create_role_surface().expect("recreate surface");
+    let size5 = 30u32 * 20 * 4;
+    let file5 = make_memfd("pikes-d239-recreated", u64::from(size5));
+    write_image(&file5, 30, 20, G);
+    let (_pool5, buffer5) = client.create_pool_buffer(
+        &file5,
+        BufferSpec {
+            pool_size: size5 as i32,
+            offset: 0,
+            width: 30,
+            height: 20,
+            stride: 120,
+            format: wl_shm::Format::Xrgb8888,
+        },
+    );
+    let before_created = sess.val_u64("snapshots_created");
+    let before_full = sess.val_u64("snapshot_full_copies");
+    let before_inc = sess.val_u64("snapshot_incremental_updates");
+    commit_custom(&mut client, &buffer5, 0, 0, 30, 20);
+    let mut expected_new = solid_output(G, 30, 20);
+    sess.wait_output_raw(1, &expected_new, T, "recreated surface");
+    quiet(&sess, "recreated surface quiet");
+    assert_eq!(sess.val_u64("snapshots_created"), before_created + 1);
+    assert_eq!(sess.val_u64("snapshot_full_copies"), before_full + 1);
+    assert_eq!(sess.val_u64("snapshot_incremental_updates"), before_inc);
+    let before_copied = sess.val_u64("snapshot_bytes_copied");
+    let before_inc = sess.val_u64("snapshot_incremental_updates");
+    let rect_h = (4u32, 4u32, 10u32, 8u32);
+    write_image_patch(&file5, 30, rect_h, H_COL);
+    commit_custom(&mut client, &buffer5, 4, 4, 10, 8);
+    apply_patch(&mut expected_new, rect_h, H_COL);
+    sess.wait_output_raw(1, &expected_new, T, "recreated partial");
+    quiet(&sess, "recreated partial quiet");
+    assert_eq!(
+        sess.val_u64("snapshot_bytes_copied") - before_copied,
+        u64::from(rect_h.2 * rect_h.3 * 4)
+    );
+    assert_eq!(sess.val_u64("snapshot_incremental_updates"), before_inc + 1);
+    sess.quit();
+}
+
+#[test]
+fn in_flight_present_and_retired_worker_force_full_snapshot_fallback() {
+    // In-flight reader gate: pause the worker before it reads a Present, then
+    // commit another partial update while the first snapshot may still be read.
+    let mut sess = SessionProc::launch(1500, 3000, None);
+    sess.wait_epoch_running(1, T);
+    let mut client = WmFixtureClient::connect(&sess.socket_path, false).expect("fixture");
+    client.commit_solid(A, W, H, T).expect("initial A");
+    sess.wait_output_raw(1, &solid_output(A, W, H), T, "initial A");
+    let epoch0 = sess.epoch();
+    sess.arm_fault("recv_pause");
+    sess.kill_worker(Signal::KILL);
+    sess.wait_epoch_running(epoch0 + 1, T);
+    sess.wait_status(
+        |s| s["restoring"] == "0" && s["in_flight"] == "0",
+        T,
+        "replacement restored before pause",
+    );
+    sess.wait_output_raw(epoch0 + 1, &solid_output(A, W, H), T, "restored A");
+    quiet(&sess, "before paused commit");
+
+    let before_copied = sess.val_u64("snapshot_bytes_copied");
+    let before_inc = sess.val_u64("snapshot_incremental_updates");
+    let before_full = sess.val_u64("snapshot_full_copies");
+    let rect_b = (5u32, 4u32, 20u32, 15u32);
+    let (seq_b, rel_b) = client
+        .begin_solid_region(B, W, H, rect_b)
+        .expect("begin partial B");
+    let marker = sess.wait_fault_marker(T);
+    assert!(marker.exists(), "worker must pause at recv boundary");
+    client.wait_released(rel_b + 1, T).expect("release B");
+    let st = sess.status();
+    assert_eq!(
+        sess.val_u64("snapshot_bytes_copied") - before_copied,
+        u64::from(rect_b.2 * rect_b.3 * 4)
+    );
+    assert_eq!(sess.val_u64("snapshot_incremental_updates"), before_inc + 1);
+    assert_eq!(sess.val_u64("snapshot_full_copies"), before_full);
+    assert_eq!(st["in_flight"], "1", "first Present must be in flight");
+
+    // Second partial commit while Present B is unacknowledged: cannot mutate the
+    // snapshot the paused worker may still read; allocate a fresh full snapshot.
+    let before_copied = sess.val_u64("snapshot_bytes_copied");
+    let before_inc = sess.val_u64("snapshot_incremental_updates");
+    let before_full = sess.val_u64("snapshot_full_copies");
+    let before_created = sess.val_u64("snapshots_created");
+    let rect_c = (21u32, 10u32, 10u32, 5u32);
+    let (seq_c, rel_c) = client
+        .begin_solid_region(C, W, H, rect_c)
+        .expect("begin partial C while in flight");
+    client.wait_released(rel_c + 1, T).expect("release C");
+    sess.wait_status(
+        |s| s["commits"].parse::<u64>().unwrap_or(0) >= 2,
+        T,
+        "second commit accepted",
+    );
+    assert_eq!(
+        sess.val_u64("snapshot_bytes_copied") - before_copied,
+        u64::from(W * H * 4),
+        "in-flight reader must force a full snapshot copy"
+    );
+    assert_eq!(sess.val_u64("snapshot_incremental_updates"), before_inc);
+    assert_eq!(sess.val_u64("snapshot_full_copies"), before_full + 1);
+    assert_eq!(sess.val_u64("snapshots_created"), before_created + 1);
+
+    release_from_marker(&marker);
+    let mut expected = solid_output(A, W, H);
+    apply_patch(&mut expected, rect_b, B);
+    apply_patch(&mut expected, rect_c, C);
+    sess.wait_output_raw(epoch0 + 1, &expected, T, "final B+C output");
+    client.wait_callback(seq_b, T).expect("callback B");
+    client.wait_callback(seq_c, T).expect("callback C");
+    quiet(&sess, "after released in-flight present");
+
+    // Once idle again, partial updates resume incremental copying.
+    let before_copied = sess.val_u64("snapshot_bytes_copied");
+    let before_inc = sess.val_u64("snapshot_incremental_updates");
+    let rect_d = (10u32, 10u32, 10u32, 10u32);
+    client
+        .commit_solid_region(D, W, H, rect_d, T)
+        .expect("partial D after recovery");
+    apply_patch(&mut expected, rect_d, D);
+    sess.wait_output_raw(epoch0 + 1, &expected, T, "post-recovery partial D");
+    quiet(&sess, "post-recovery partial D quiet");
+    assert_eq!(
+        sess.val_u64("snapshot_bytes_copied") - before_copied,
+        u64::from(rect_d.2 * rect_d.3 * 4)
+    );
+    assert_eq!(sess.val_u64("snapshot_incremental_updates"), before_inc + 1);
+    sess.quit();
+}
+
+#[test]
+fn retired_quarantined_worker_blocks_in_place_snapshot_mutation() {
+    let hold = std::env::temp_dir().join(format!("pikes-d239-hold-{}", std::process::id()));
+    let _ = std::fs::remove_file(&hold);
+    std::fs::write(&hold, b"").expect("create hold");
+    let mut sess = SessionProc::launch_quarantine_hold(300, 3000, &hold);
+    sess.wait_epoch_running(1, T);
+    let mut client = WmFixtureClient::connect(&sess.socket_path, false).expect("fixture");
+    client.commit_solid(A, W, H, T).expect("initial A");
+    sess.wait_output_raw(1, &solid_output(A, W, H), T, "initial A");
+    quiet(&sess, "initial quiet");
+    let epoch0 = sess.epoch();
+    sess.kill_worker(Signal::KILL);
+    sess.wait_status(
+        |s| {
+            s.get("epoch").is_some_and(|v| v != &epoch0.to_string())
+                && s.get("phase").is_some_and(|v| v == "running")
+                && s.get("retired_workers").is_some_and(|v| v == "1")
+                && s.get("in_flight").is_some_and(|v| v == "0")
+        },
+        T,
+        "replacement running with retired quarantine",
+    );
+    let epoch1 = sess.epoch();
+    sess.wait_output_raw(epoch1, &solid_output(A, W, H), T, "restored A");
+
+    let before_copied = sess.val_u64("snapshot_bytes_copied");
+    let before_inc = sess.val_u64("snapshot_incremental_updates");
+    let before_full = sess.val_u64("snapshot_full_copies");
+    let before_created = sess.val_u64("snapshots_created");
+    let rect_b = (5u32, 4u32, 20u32, 15u32);
+    client
+        .commit_solid_region(B, W, H, rect_b, T)
+        .expect("partial with retired worker");
+    let mut expected = solid_output(A, W, H);
+    apply_patch(&mut expected, rect_b, B);
+    sess.wait_output_raw(epoch1, &expected, T, "retired fallback output");
+    quiet(&sess, "retired fallback quiet");
+    assert_eq!(
+        sess.val_u64("snapshot_bytes_copied") - before_copied,
+        u64::from(W * H * 4),
+        "a live retired worker must force a full snapshot"
+    );
+    assert_eq!(sess.val_u64("snapshot_incremental_updates"), before_inc);
+    assert_eq!(sess.val_u64("snapshot_full_copies"), before_full + 1);
+    assert_eq!(sess.val_u64("snapshots_created"), before_created + 1);
+
+    std::fs::remove_file(&hold).expect("release hold");
+    let released = sess.wait_status(
+        |s| s["retired_workers"] == "0" && s["in_flight"] == "0",
+        T,
+        "retired quarantined worker reaped",
+    );
+    assert_eq!(released["retired_workers"], "0");
+    let before_copied = sess.val_u64("snapshot_bytes_copied");
+    let before_inc = sess.val_u64("snapshot_incremental_updates");
+    let rect_c = (21u32, 10u32, 10u32, 5u32);
+    client
+        .commit_solid_region(C, W, H, rect_c, T)
+        .expect("partial after retire reaped");
+    apply_patch(&mut expected, rect_c, C);
+    sess.wait_output_raw(epoch1, &expected, T, "post-retire incremental output");
+    quiet(&sess, "post-retire quiet");
+    assert_eq!(
+        sess.val_u64("snapshot_bytes_copied") - before_copied,
+        u64::from(rect_c.2 * rect_c.3 * 4)
+    );
+    assert_eq!(sess.val_u64("snapshot_incremental_updates"), before_inc + 1);
+    let _ = std::fs::remove_file(&hold);
+    sess.quit();
+}
+
+#[test]
+fn lock_and_pending_capture_block_mutation_and_recover_byte_exact() {
+    let mut sess = SessionProc::launch(1000, 3000, None);
+    sess.wait_epoch_running(1, T);
+    let mut client = WmFixtureClient::connect(&sess.socket_path, false).expect("fixture");
+    client.commit_solid(A, W, H, T).expect("initial A");
+    let mut expected = solid_output(A, W, H);
+    sess.wait_output_raw(1, &expected, T, "initial A");
+    quiet(&sess, "initial quiet");
+    let mut lock = LockFixtureClient::connect(&sess.lock_socket_path, false).expect("lock");
+    lock.lock_and_commit(LOCK_COL, OUTPUT_WIDTH, 240, T)
+        .expect("lock and commit");
+    lock.wait_locked(T).expect("locked event");
+    sess.wait_output_raw(
+        1,
+        &solid_output(LOCK_COL, OUTPUT_WIDTH, 240),
+        T,
+        "locked frame",
+    );
+
+    // Ordinary client commit while locked is retained hidden and may not mutate
+    // any retained snapshot in place.
+    let before_copied = sess.val_u64("snapshot_bytes_copied");
+    let before_inc = sess.val_u64("snapshot_incremental_updates");
+    let before_full = sess.val_u64("snapshot_full_copies");
+    let before_created = sess.val_u64("snapshots_created");
+    let rect_b = (5u32, 4u32, 20u32, 15u32);
+    client
+        .commit_solid_region(B, W, H, rect_b, T)
+        .expect("hidden commit while locked");
+    sess.wait_status(
+        |s| s["commits"].parse::<u64>().unwrap_or(0) >= 2,
+        T,
+        "hidden commit accepted while locked",
+    );
+    assert_eq!(
+        sess.val_u64("snapshot_bytes_copied") - before_copied,
+        u64::from(W * H * 4)
+    );
+    assert_eq!(sess.val_u64("snapshot_incremental_updates"), before_inc);
+    assert_eq!(sess.val_u64("snapshot_full_copies"), before_full + 1);
+    assert_eq!(sess.val_u64("snapshots_created"), before_created + 1);
+    let (_, locked_pixels) = sess.read_output().expect("locked output");
+    assert_eq!(locked_pixels, solid_output(LOCK_COL, OUTPUT_WIDTH, 240));
+
+    lock.unlock_and_destroy().expect("unlock");
+    sess.wait_status(
+        |s| s["lock_phase"] == "unlocked" && s["locked"] == "0" && s["retired_workers"] == "0",
+        T,
+        "unlocked with reaped retire list",
+    );
+    apply_patch(&mut expected, rect_b, B);
+    let head = sess.read_output().map(|(h, _)| h);
+    let restore_epoch = head.map(|h| h.epoch).unwrap_or(1);
+    sess.wait_output_raw(restore_epoch, &expected, T, "restored after unlock");
+    quiet(&sess, "after unlock quiet");
+    let before_copied = sess.val_u64("snapshot_bytes_copied");
+    let before_inc = sess.val_u64("snapshot_incremental_updates");
+    let rect_c = (21u32, 10u32, 10u32, 5u32);
+    client
+        .commit_solid_region(C, W, H, rect_c, T)
+        .expect("partial after unlock");
+    apply_patch(&mut expected, rect_c, C);
+    sess.wait_output_raw(restore_epoch, &expected, T, "post-unlock partial");
+    quiet(&sess, "post-unlock partial quiet");
+    assert_eq!(
+        sess.val_u64("snapshot_bytes_copied") - before_copied,
+        u64::from(rect_c.2 * rect_c.3 * 4),
+        "unlocked idle session resumes incremental snapshot copies"
+    );
+    assert_eq!(sess.val_u64("snapshot_incremental_updates"), before_inc + 1);
+    sess.quit();
+
+    // Pending capture pin: a capture request queued to a stopped worker pins the
+    // snapshot; committing while it is pending must allocate a full snapshot.
+    let exe = std::fs::canonicalize(std::env::current_exe().expect("test exe"))
+        .expect("canonical test exe");
+    let mut sess = SessionProc::launch_with_capture_controller_stall(5000, 3000, &exe);
+    sess.wait_epoch_running(1, T);
+    let mut client = WmFixtureClient::connect(&sess.socket_path, false).expect("capture fixture");
+    client.set_title("d239-capture");
+    client.set_app_id("pikes.d239.capture");
+    client.commit_solid(A, W, H, T).expect("initial A");
+    sess.wait_output_raw(1, &solid_output(A, W, H), T, "capture initial A");
+    quiet(&sess, "capture initial quiet");
+    let scene = sess.control_cmd(&ControlCommand::Inspect {
+        target: InspectTarget::Scene,
+    });
+    let window_id = array_field(&scene, "layers")
+        .iter()
+        .filter_map(|layer| layer.field("window_id").and_then(|value| value.as_u64()))
+        .find(|window_id| *window_id != 0)
+        .expect("scene layer window id");
+    sess.kill_worker(Signal::STOP);
+    let dir = sess.runtime_dir.clone();
+    let request = capture_request_json(window_id, None, None);
+    let capture_thread =
+        std::thread::spawn(move || pikes::ctl::control_request_with_fd(&dir, &request));
+    sess.wait_status(
+        |s| s["capture_pending"].parse::<u64>().unwrap_or(0) >= 1,
+        T,
+        "capture pending",
+    );
+    let before_copied = sess.val_u64("snapshot_bytes_copied");
+    let before_inc = sess.val_u64("snapshot_incremental_updates");
+    let before_full = sess.val_u64("snapshot_full_copies");
+    let before_created = sess.val_u64("snapshots_created");
+    let rect_b = (5u32, 4u32, 20u32, 15u32);
+    let (_seq_b, rel_b) = client
+        .begin_solid_region(B, W, H, rect_b)
+        .expect("commit while capture pending");
+    client.wait_released(rel_b + 1, T).expect("release commit");
+    sess.wait_status(
+        |s| s["snapshot_full_copies"].parse::<u64>().unwrap_or(0) > before_full,
+        T,
+        "capture-pending full snapshot fallback",
+    );
+    assert_eq!(
+        sess.val_u64("snapshot_bytes_copied") - before_copied,
+        u64::from(W * H * 4),
+        "pending capture must force a full snapshot copy"
+    );
+    assert_eq!(sess.val_u64("snapshot_incremental_updates"), before_inc);
+    assert_eq!(sess.val_u64("snapshot_full_copies"), before_full + 1);
+    assert_eq!(sess.val_u64("snapshots_created"), before_created + 1);
+
+    let epoch0 = sess.epoch();
+    sess.kill_worker(Signal::KILL);
+    sess.wait_epoch_running(epoch0 + 1, T);
+    let capture_result = capture_thread.join().expect("capture thread");
+    assert!(
+        match &capture_result {
+            Ok((_, fd)) => fd.is_none(),
+            Err(_) => true,
+        },
+        "pending capture must not return an image after worker replacement"
+    );
+    let mut expected = solid_output(A, W, H);
+    apply_patch(&mut expected, rect_b, B);
+    sess.wait_output_raw(epoch0 + 1, &expected, T, "capture recovery output");
+    quiet(&sess, "capture recovery quiet");
+    sess.wait_status(
+        |s| s["capture_pending"] == "0" && s["retired_workers"] == "0",
+        T,
+        "capture drained and retired reaped",
+    );
+
+    let before_copied = sess.val_u64("snapshot_bytes_copied");
+    let before_inc = sess.val_u64("snapshot_incremental_updates");
+    let rect_c = (21u32, 10u32, 10u32, 5u32);
+    client
+        .commit_solid_region(C, W, H, rect_c, T)
+        .expect("partial after capture drain");
+    apply_patch(&mut expected, rect_c, C);
+    sess.wait_output_raw(epoch0 + 1, &expected, T, "post-capture partial");
+    quiet(&sess, "post-capture partial quiet");
+    assert_eq!(
+        sess.val_u64("snapshot_bytes_copied") - before_copied,
+        u64::from(rect_c.2 * rect_c.3 * 4)
+    );
+    assert_eq!(sess.val_u64("snapshot_incremental_updates"), before_inc + 1);
+    sess.quit();
+}

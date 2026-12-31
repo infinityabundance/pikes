@@ -4961,3 +4961,53 @@ D56/D58/D59/D61/D62/D63/D64/D65/D66/D67/D68/D73/D82/D83/D84/D85/D86/D87/D88/D89/
   software-headless with no physical/GPU/differential/wallpaper-asset or
   Chromium claim. Details in `docs/decisions.md` D238, `docs/evidence.md`
   D238 and `docs/contracts.md` §133.
+
+## D239 measured addition — damage-proportional retained client snapshots
+
+- **Scope.** `src/session/snapshot.rs` owns `SnapshotStorage::Mutable(File)`
+  (with `SnapshotStorage`/`SnapshotEntry` moved there from `session/mod.rs`),
+  reader-gated in-place damaged-row copy, staged patch staging/flush and
+  snapshot counters; `session/mod.rs` holds bounded per-surface mappings and
+  staged patches; `src/core/damage.rs` adds `partial_surface_damage`; `src/ipc.rs`
+  bumps internal authority↔worker `IPC_VERSION` 11→12 with bounded surface-
+  local `Message::Present.snapshot_damage`; `src/backend/worker.rs` adds
+  copy-import partial row read with full fallback; `session/status.rs` exposes
+  `snapshot_incremental_updates` and `snapshot_full_copies`; `tests/snapshot_
+  incremental.rs` and `tests/perf_baseline.rs` carry the executable oracles.
+  No dependency/new crate, no diagnose schema change (`field_count=76`), no
+  stock Omarchy file or image edit, no minification, no boundary move and no
+  ceiling raise.
+- **Measured fresh bounded lab (sequential; oom_kill=0, swap 0, 2 CPUs, 256
+  PIDs).** `doctor-1798699341` PASS; `fmt-fix-1798698762`/`fmt-1798699340`
+  PASS; `clippy-1798698766` PASS; focused `shell-1798698480`
+  (`authority_boundary` 15/0, `snapshot_incremental` 9/0, `ipc` 11/0) and
+  `shell-1798698303` (integration partial 1/0, hostile 11/0, perf unit 1/0);
+  full `test-1798699349` **992 passed / 0 failed / 61 ignored across 70
+  blocks** (124 s); `perf-baseline-1798699478` PASS; `working-day-court-
+  1798698887`/`-1798698929` 36/11/6/0 across 53; `omarchy-court-1798698972`/
+  `-1798699059`/`-1798699164` three 10/0; `usability-court-1798699250` PASS;
+  `lock-court-1798699267` 4/0; `lua-adapter-court-1798699274` 7/0;
+  `resolution-court-1798699297` 2/0; `budget-1798698799` PASS;
+  `footprint-1798698881` `budget_verdict=yes`.
+- **Budget/footprint (firm ceilings, no raises).** Authority
+  **52,234/52,250 SLOC** in 52 files (`session/mod.rs` raw 6,939/7,130;
+  `session/snapshot.rs` holds moved storage/entry definitions); renderer
+  **2,397/2,400**; nested presenter 1,339/1,365; adapter Rust 12,878/12,950;
+  Lua shim 2,201/2,250 lines; client presentation 3,166/3,300; deployment
+  **72,014/72,150 SLOC**; authority stripped **4,688,800/4,692,000 B**; Lua
+  adapter stripped 1,194,088/1,220,000 B; Hyprland adapter stripped 683,912/
+  695,800 B; deployment stripped **6,566,800/6,576,000 B**; ready RSS
+  5,092/6,144 KiB (budget), baseline 5,108/6,144 KiB (footprint); idle 0 ns /
+  0 context switches; deps 64/70/125; `prod_diagnose_bytes=1815`,
+  `field_count=76`.
+- **Performance/quality.** Steady 40x30 fixture 20x15 partial update (300 px)
+  copies 1,200 B into mutable retained storage instead of 4,800 B (**4.00x**
+  snapshot copy reduction; `snapshot_incremental_updates=1`,
+  `snapshot_full_copies=0`), composition remains **1.00x** (1,200 B), and
+  publication remains **1,264 B** (243.09x vs full frame). Initial commit and
+  every uncertain case keep the full fallback and a fresh `SnapshotId`.
+  Mapped/Arena/output/internal/lock remain immutable/full; worker partial
+  import is copy-import `Present` only; the reviewer 1080p result is
+  unverified in the Pikes lab; Compatibility Atlas unchanged. Details in
+  `docs/decisions.md` D239, `docs/evidence.md` D239 and
+  `docs/contracts.md` §134.

@@ -2002,20 +2002,52 @@ enforcement, resolution-aware outputs), but the reviewer confirmed:
   are in-harness memfds, not separate application processes.)
 
 ### C. Damage-proportional retained snapshots (Priority 3)
-- [ ] Replace full-buffer `create_snapshot()` copying with damage-aware
+- [x] Replace full-buffer `create_snapshot()` copying with damage-aware
   incremental retained snapshots where ownership/lifetime permits: preserve
   immutable committed generations, never mutate a snapshot still referenced by
   an active/retiring renderer or capture, keep atomic commit and recovery
   correctness, and reconstruct a conservative full snapshot on first commit,
   geometry/format change, recovery or unknown damage. Bound per-surface,
   per-client and aggregate retained bytes; account snapshot copy bytes
-  truthfully and prove 300-pixel updates do not copy megabytes.
-- [ ] Add byte-exact oracles across partial updates, alternating buffers,
+  truthfully and prove 300-pixel updates do not copy megabytes. (D239: in the
+  default copy transport ordinary Client snapshots use an unsealed
+  authority-owned `SnapshotStorage::Mutable(File)` master; a validated precise
+  partial surface damage commit stages only damaged rows and rewrites the
+  existing snapshot in place under a strict reader gate (copy transport, not
+  in-process, Running phase, `in_flight_len()==0`, no pending callbacks/
+  removes/scene/restore, no queued worker outbound, no retired/quarantined
+  worker, no pending capture/map/target, lock Unlocked, surface mapped to the
+  scene's snapshot), reusing the `SnapshotId` and bumping layer generation.
+  A rejected commit discards the staged patch without mutating pixels or
+  metadata; release forgets the per-surface mapping and never shares an id.
+  In-place copy is damage pixels×4 (`snapshot_bytes_copied`) with truthful
+  `snapshot_incremental_updates`/`snapshot_full_copies`; initial commit,
+  geometry/format change, empty/full/unknown damage, recovery, non-copy
+  transport, output/internal/lock and in-process snapshots allocate a fresh
+  full snapshot as D229. `IPC_VERSION` 12 adds bounded surface-local
+  `Message::Present.snapshot_damage` and the copy-import worker reuses its
+  owned pixel buffer to read only those rows, with full fallback on any
+  mismatch; mapped/arena/GL/guest/Scene/Hello remain full. No diagnose schema
+  change (`field_count=76`), no dependency, no ceiling raise.)
+- [x] Add byte-exact oracles across partial updates, alternating buffers,
   concurrent reader/fence lifetimes, occlusion, removal, worker replacement/
   quarantine, lock and capture pinning; compare incremental snapshot+compose+
   publication against a fresh full frame. Record client-damage → snapshot-copy
   → composed → published byte ratios (the 1080p ~4.1 MB/2.2 KB independent
-  result is reviewer-reported, not Pikes lab evidence).
+  result is reviewer-reported, not Pikes lab evidence). (D239
+  `tests/snapshot_incremental.rs` verifies partial rects, alternating buffers,
+  ARGB↔XRGB and resize fallbacks, full/empty damage, destroy/recreate,
+  byte-exact output against an immutable arena full-snapshot reference,
+  in-flight paused-worker and retired/quarantined-worker fresh-SnapshotId
+  fallbacks with post-reap resume, lock/unlock hidden-commit fallback, and
+  pending-capture full fallback with worker SIGKILL recovery. Measured
+  `perf-baseline-1798699478` (release software-headless 320x240, 40x30
+  fixture, 20x15 partial at (5,4), steady after warmup): client damage 300 px/
+  1,200 B → authority snapshot copy **1,200 B** (from 4,800 B, **4.00×**;
+  `snapshot_incremental_updates=1`, `snapshot_full_copies=0`) → composed
+  1,200 B (**1.00×**) → publication **1,264 B** (pixels+64 B header; 243.09×
+  vs full frame). The reviewer 1080p result remains unverified in the Pikes
+  lab.)
 
 ### D. Request inventory and remaining interaction semantics (Priorities 5–6)
 - [ ] Reconstruct the exact **36-of-65 consumer-level IPC request baseline**

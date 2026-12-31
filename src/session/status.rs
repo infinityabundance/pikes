@@ -1037,6 +1037,12 @@ impl SessionState {
         write_field!(out, "ipc_fds_passed", self.ipc_fds_passed);
         write_field!(out, "snapshot_bytes_copied", self.snapshot_bytes_copied);
         write_field!(out, "snapshots_created", self.snapshots_created);
+        write_field!(
+            out,
+            "snapshot_incremental_updates",
+            self.snapshot_incremental_updates
+        );
+        write_field!(out, "snapshot_full_copies", self.snapshot_full_copies);
         write_focus_field(&mut out, "keyboard_focus", self.input.keyboard_focus());
         write_focus_field(&mut out, "pointer_focus", self.input.pointer_focus());
         let (pointer_x, pointer_y) = self.input.pointer_position();

@@ -86,6 +86,23 @@ impl IpcRect {
     }
 }
 
+/// True when a validated surface-local damage set is non-empty and covers
+/// strictly less than the full surface. Invalid or full-surface sets require
+/// conservative full snapshot handling.
+pub fn partial_surface_damage(rects: &[IpcRect], width: u32, height: u32) -> bool {
+    if width == 0 || height == 0 || rects.is_empty() || rects.len() > MAX_DAMAGE_RECTS {
+        return false;
+    }
+    let mut area = 0u64;
+    for rect in rects {
+        if rect.clipped_to(width, height).as_ref() != Some(rect) {
+            return false;
+        }
+        area = area.saturating_add(u64::from(rect.width) * u64::from(rect.height));
+    }
+    area < u64::from(width) * u64::from(height)
+}
+
 /// The full surface as one damage rectangle.
 pub fn full_surface_damage(width: u32, height: u32) -> Vec<IpcRect> {
     if width == 0 || height == 0 {

@@ -2440,6 +2440,7 @@ fn run_primitive_benchmarks() {
             seq,
             layer: meta,
             damage: Vec::new(),
+            snapshot_damage: Vec::new(),
         };
         seq = seq.wrapping_add(1);
         let start = Instant::now();

@@ -2416,21 +2416,16 @@ impl SessionState {
     ) -> Option<Layer> {
         let class = crate::core::SnapshotClass::Client;
         let (live_bytes, budget) = self.snapshot_accounting(class);
-        let snapshot_result = self.create_snapshot(&buffer, class, live_bytes, budget);
+        let snapshot_result = self.commit_client_snapshot(key, &buffer, damage, live_bytes, budget);
         buffer.release();
         match snapshot_result {
-            Ok(mut entry) => {
-                let snapshot_id = SnapshotId(self.next_snapshot_id);
-                self.next_snapshot_id = self.next_snapshot_id.saturating_add(1);
+            Ok((snapshot_id, width, height, format)) => {
                 let generation = self
                     .generations
                     .entry(key)
                     .and_modify(|g| *g = g.saturating_add(1))
                     .or_insert(1);
                 let generation = *generation;
-                let (width, height, format) = (entry.width, entry.height, entry.format);
-                entry.damage = damage.normalize(width, height);
-                self.snapshots.insert(snapshot_id, entry);
                 Some(Layer {
                     surface: key,
                     snapshot: snapshot_id,

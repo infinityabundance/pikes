@@ -2362,6 +2362,12 @@ fn whole_deployment_performance_baseline_court() {
     let before_skipped = status_u64(&before_traffic, "worker_skipped_composes");
     let before_reused = status_u64(&before_traffic, "worker_reused_layers");
     let before_snapshot = status_u64(&before_traffic, "snapshot_bytes_copied");
+    let before_incremental = status_u64(&before_traffic, "snapshot_incremental_updates");
+    let before_full_copies = status_u64(&before_traffic, "snapshot_full_copies");
+    assert!(
+        before_full_copies >= 1,
+        "initial fixture commit must retain a full snapshot before steady partial updates"
+    );
     let before_output_pixel_bytes = status_u64(&before_traffic, "worker_output_pixel_bytes");
     let before_output_write_bytes = status_u64(&before_traffic, "worker_output_write_bytes");
     let before_output_partial = status_u64(&before_traffic, "worker_output_partial_writes");
@@ -2423,6 +2429,10 @@ fn whole_deployment_performance_baseline_court() {
         status_u64(&after_traffic, "worker_reused_layers").saturating_sub(before_reused);
     let snapshot_bytes_copied =
         status_u64(&after_traffic, "snapshot_bytes_copied").saturating_sub(before_snapshot);
+    let snapshot_incremental_updates = status_u64(&after_traffic, "snapshot_incremental_updates")
+        .saturating_sub(before_incremental);
+    let snapshot_full_copies =
+        status_u64(&after_traffic, "snapshot_full_copies").saturating_sub(before_full_copies);
     let output_pixel_bytes = status_u64(&after_traffic, "worker_output_pixel_bytes")
         .saturating_sub(before_output_pixel_bytes);
     let output_write_bytes = status_u64(&after_traffic, "worker_output_write_bytes")
@@ -2466,9 +2476,18 @@ fn whole_deployment_performance_baseline_court() {
         damage_pixels > 0 && damage_pixels < FULL_FRAME_PIXELS,
         "partial damage must cover less than the full frame: {damage_pixels} px"
     );
-    assert!(
-        snapshot_bytes_copied > 0,
-        "snapshot bytes copied must be observable"
+    assert_eq!(
+        snapshot_bytes_copied,
+        PARTIAL_PIXELS * 4,
+        "steady 20x15 partial update must copy only damaged snapshot rows (300 px / 1,200 B), not the full 4,800 B snapshot: before={before_traffic:?} after={after_traffic:?}"
+    );
+    assert_eq!(
+        snapshot_incremental_updates, 1,
+        "steady partial update must take exactly one incremental retained-snapshot update"
+    );
+    assert_eq!(
+        snapshot_full_copies, 0,
+        "steady partial update must not allocate a full snapshot"
     );
     assert_eq!(
         traffic_header.pid, worker_pid,
@@ -3163,7 +3182,7 @@ fn whole_deployment_performance_baseline_court() {
     put(
         "oracle_pixel_traffic_detail",
         &format!(
-            "client_damage_pixels={} composed_damage_pixels={} composition_amplification={composition_amplification:.3} damage_recomposes={damage_recomposes} full_recomposes={full_recomposes} skipped_composes={skipped_composes} reused_layers={reused_layers} output_pixel_bytes={output_pixel_bytes} output_write_bytes={output_write_bytes} output_partial_writes={output_partial_writes} output_full_writes={output_full_writes}",
+            "client_damage_pixels={} composed_damage_pixels={} composition_amplification={composition_amplification:.3} snapshot_bytes_copied={snapshot_bytes_copied} snapshot_incremental_updates={snapshot_incremental_updates} snapshot_full_copies={snapshot_full_copies} damage_recomposes={damage_recomposes} full_recomposes={full_recomposes} skipped_composes={skipped_composes} reused_layers={reused_layers} output_pixel_bytes={output_pixel_bytes} output_write_bytes={output_write_bytes} output_partial_writes={output_partial_writes} output_full_writes={output_full_writes}",
             PARTIAL_PIXELS, damage_pixels
         ),
     );
@@ -3473,6 +3492,22 @@ fn whole_deployment_performance_baseline_court() {
         &pixel_traffic.snapshot_bytes_copied.to_string(),
     );
     put(
+        "pixel_traffic_snapshot_incremental_updates",
+        &snapshot_incremental_updates.to_string(),
+    );
+    put(
+        "pixel_traffic_snapshot_full_copies",
+        &snapshot_full_copies.to_string(),
+    );
+    put(
+        "pixel_traffic_snapshot_full_frame_bytes",
+        &(FIXTURE_W as u64 * FIXTURE_H as u64 * 4).to_string(),
+    );
+    put(
+        "pixel_traffic_snapshot_note",
+        "D239 retained client snapshots are updated in place under the copy transport only when no reader/in-flight/queued/retired/capture/lock reference exists; initial commit is full, steady 20x15 partial copies 300 px / 1,200 B into the mutable master instead of 4,800 B",
+    );
+    put(
         "pixel_traffic_full_frame_pixels",
         &pixel_traffic.full_frame_pixels.to_string(),
     );
@@ -3519,7 +3554,7 @@ fn whole_deployment_performance_baseline_court() {
     );
     put(
         "pixel_traffic_output_path_note",
-        "composition and output publication are damage-proportional: the steady 20x15 update writes only per-slot accumulated damage rows (1,200 B pixels + 64 B header = 1,264 B) to the headless output file, versus the pre-D230 full-frame 307,264 B; the first two publications and post-restart/publication-slot catch-up writes are full and both alternating slots are reader-safe",
+        "D239 retained snapshot copy and D230 composition/output publication are damage-proportional: the steady 20x15 update copies 1,200 B of damaged snapshot rows (not 4,800 B) and writes only per-slot accumulated damage rows (1,200 B pixels + 64 B header = 1,264 B) to the headless output file, versus the pre-D230 full-frame 307,264 B; the first two publications and post-restart/publication-slot catch-up writes are full and both alternating slots are reader-safe",
     );
     put("pixel_traffic_nested_presenter_bytes", "NOT_MEASURED");
     put(
@@ -3755,13 +3790,15 @@ fn whole_deployment_performance_baseline_court() {
         ));
     }
     human.push_str(&format!(
-        "pixel traffic: client_damage={} px / {} B; composed_damage={} px / {} B (amplification {:.2}x); snapshot_bytes_copied={} B; full_frame={} px / {} B pixel payload (+64 B header = {} B pre-D230 full publication); D230 steady output_write={} B (pixel_bytes={} B + 64 B header, partial_writes={} full_writes={} slots_valid={}); ratio full/composed={:.2}x; publication full/steady={:.2}x; nested presenter NOT_MEASURED (not active in software-headless)\n",
+        "pixel traffic: client_damage={} px / {} B; composed_damage={} px / {} B (amplification {:.2}x); snapshot_bytes_copied={} B (incremental_updates={} full_copies={}, full snapshot=4,800 B); full_frame={} px / {} B pixel payload (+64 B header = {} B pre-D230 full publication); D230 steady output_write={} B (pixel_bytes={} B + 64 B header, partial_writes={} full_writes={} slots_valid={}); ratio full/composed={:.2}x; publication full/steady={:.2}x; nested presenter NOT_MEASURED (not active in software-headless)\n",
         pixel_traffic.client_damage_pixels,
         pixel_traffic.client_damage_bytes,
         pixel_traffic.damage_pixels,
         pixel_traffic.damage_bytes,
         composition_amplification,
         pixel_traffic.snapshot_bytes_copied,
+        snapshot_incremental_updates,
+        snapshot_full_copies,
         pixel_traffic.full_frame_pixels,
         pixel_traffic.full_frame_pixel_bytes,
         pixel_traffic.full_frame_write_bytes,

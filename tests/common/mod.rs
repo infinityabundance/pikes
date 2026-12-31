@@ -964,6 +964,17 @@ impl SessionProc {
         Self::launch_with_capture_controllers(stall_ms, retire_ms, &[controller.to_path_buf()])
     }
 
+    /// Non-WM capture-authorized session with an explicit stall deadline.
+    pub fn launch_with_capture_controller_stall(
+        stall_ms: u64,
+        retire_ms: u64,
+        controller: &Path,
+    ) -> Self {
+        let mut spec = LaunchSpec::new(stall_ms, retire_ms);
+        spec.capture_controllers = vec![controller.to_path_buf()];
+        Self::launch_internal(spec)
+    }
+
     pub fn launch_with_capture_controllers(
         stall_ms: u64,
         retire_ms: u64,
@@ -2712,8 +2723,20 @@ impl FixtureClient {
         width: i32,
         height: i32,
     ) -> Result<u64, String> {
+        self.begin_frame_region_with_buffer(buffer, 0, 0, width, height)
+    }
+
+    /// Attach `buffer` and commit with a partial surface damage rectangle.
+    pub fn begin_frame_region_with_buffer(
+        &mut self,
+        buffer: &wl_buffer::WlBuffer,
+        x: i32,
+        y: i32,
+        width: i32,
+        height: i32,
+    ) -> Result<u64, String> {
         self.surface.attach(Some(buffer), 0, 0);
-        self.surface.damage(0, 0, width, height);
+        self.surface.damage(x, y, width, height);
         let seq = self.next_frame;
         self.next_frame += 1;
         let _callback = self.surface.frame(&self.qh, seq);
@@ -3513,6 +3536,39 @@ impl WmFixtureClient {
         timeout: Duration,
     ) -> Result<u64, String> {
         let (seq, released_before) = self.begin_solid_region(color, width, height, region)?;
+        self.wait_callback(seq, timeout)?;
+        self.wait_released(released_before + 1, timeout)?;
+        Ok(seq)
+    }
+
+    /// Commit a fresh solid buffer with no client damage (unknown damage must
+    /// fall back to a full snapshot).
+    pub fn commit_solid_no_damage(
+        &mut self,
+        color: [u8; 4],
+        width: u32,
+        height: u32,
+        timeout: Duration,
+    ) -> Result<u64, String> {
+        self.ensure_capacity(width, height)?;
+        self.write_solid(color, width, height)?;
+        let buffer = self.pool.create_buffer(
+            0,
+            width as i32,
+            height as i32,
+            (width * 4) as i32,
+            wl_shm::Format::Xrgb8888,
+            &self.qh,
+            (),
+        );
+        self.buffers.push(buffer.clone());
+        let seq = self.next_frame;
+        self.next_frame += 1;
+        let released_before = self.state.released;
+        self.surface.attach(Some(&buffer), 0, 0);
+        let _callback = self.surface.frame(&self.qh, seq);
+        self.surface.commit();
+        self.conn.flush().map_err(|e| format!("flush: {e:?}"))?;
         self.wait_callback(seq, timeout)?;
         self.wait_released(released_before + 1, timeout)?;
         Ok(seq)

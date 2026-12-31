@@ -19406,3 +19406,141 @@ Omarchy edit, no diagnose schema change (`field_count=76`), no minification.
   shares retained-snapshot budget; the resolution court only exercises a
   small fixture or fabricates full-resolution app/capture/layer claims; or a
   budget ceiling is raised/hidden by minification or boundary moves.
+
+## D239 — Damage-proportional retained client snapshots with strict reader gating (D236 Priority 3)
+
+- **Decision.** Complete the D229/D230 damage programme end-to-end at the
+  authority snapshot boundary in the default **copy transport**. Ordinary
+  `SnapshotClass::Client` snapshots now use an unsealed, authority-owned
+  `SnapshotStorage::Mutable(File)` master instead of the sealed immutable
+  memfd. A content-only commit with validated precise partial surface damage
+  rewrites only the damaged rows in that master under a strict reader gate,
+  reuses the same `SnapshotId` and lets the owner bump the layer generation.
+  `Message::Present` carries the bounded surface-local `snapshot_damage` so
+  the copy-import worker reads only those rows into its already owned pixel
+  buffer. All uncertain cases allocate a new full snapshot exactly as D229.
+  No dependency/new crate, no stock Omarchy file edit, no diagnose schema
+  change (`field_count=76`), no weakened tests, no minification and no
+  authority ceiling raise.
+- **Authority master and counters.** `SnapshotStorage::Mutable(File)` is
+  created only for Client snapshots in the copy transport (sealed
+  Map/Map-sealed output/internal/lock snapshots and Arena snapshots remain
+  immutable/full). `SessionState` keeps a bounded per-surface mapping
+  (`Vec<(SurfaceKey, SnapshotId)>`, at most one live snapshot per surface) and
+  staged damage patches (`Vec<(SnapshotId, SnapshotPatch)>`). A reused
+  snapshot is updated by copying each normalized damage rect's rows from
+  volatile client SHM into a damage-sized staging buffer (checked geometry,
+  dest bounds, stride and ≤`MAX_DAMAGE_RECTS`), then written to the master at
+  effect-dispatch time only after `SessionCore::reduce` accepts the commit; a
+  rejected commit discards the staged patch and never mutates retained pixels,
+  damage metadata or the existing snapshot. `snapshot_bytes_copied` counts
+  actual bytes copied (damage pixels×4), `snapshot_incremental_updates`
+  counts accepted in-place updates and `snapshot_full_copies` counts full
+  snapshot copies; status and `snapshot_*` metrics are truthful. Releasing a
+  snapshot forgets its per-surface mapping; the same `SnapshotId` is never
+  held by two surfaces. Initial commit, geometry/format change, empty/unknown
+  damage, full-surface damage (conservative full fallback), non-copy
+  transport, in-process presenter, output/internal/lock snapshots all use the
+  existing full path.
+- **Strict ownership/lifetime gate.** In-place rewrite is permitted only when
+  the transport is `SnapshotTransport::Copy` and not in-process, `core.phase
+  == Running`, no in-flight commit/presentation (`in_flight_len()==0`), no
+  pending callbacks/removes/scene/override scene/restore, no queued worker
+  outbound messages, no retired/quarantined worker, no pending capture, no
+  pending policy map or deferred target, lock phase is Unlocked, and the
+  surface already maps to the snapshot which `core.scene` currently
+  references (WM mode also requires the surface is in the WM). Otherwise a
+  new full snapshot/SnapshotId is allocated. Lock membership, worker
+  replacement/quarantine, capture pinning and backpressure were never
+  weakened; recovery uses full Hello snapshots and resumes incremental only
+  after the safety gates clear. No snapshot may be mutated while an active/
+  retired renderer, queued outbound message, pending capture or in-flight
+  presentation can still read it.
+- **Worker copy-import partial read.** `IPC_VERSION` is bumped 11 → 12.
+  `Message::Present` adds bounded surface-local `snapshot_damage` (payload
+  length 84 + output damage rects + snapshot damage rects; strict encode/decode
+  and surface-bounds validation, rejecting negative/outside/oversized sets).
+  In the software worker copy transport, `handle_present` reuses the previous
+  `ImportedPixels::Owned` buffer and reads only the listed surface-local rows
+  from the mutated snapshot fd when: historical layer has the same surface,
+  same `SnapshotId`, matching width/height/format, owned buffer matches the
+  computed snapshot length, non-mapped import, and the damage set is valid,
+  non-empty and strictly partial. Any ID/geometry/format/size mismatch, mapped
+  or arena import, full/empty/invalid damage falls back to the existing full
+  `load_pixels`. The snapshot fd is owned and dropped by the read path.
+  In-process presenter, GL worker, guest DRM worker, Scene/Hello and mapped/
+  arena paths keep the existing full-import behaviour (documented gap).
+- **Correctness and executable tests.** `tests/snapshot_incremental.rs`
+  (6 tests plus shared common checks, all PASS) verifies: partial updates at
+  different rects, alternating client backing buffers, ARGB↔XRGB format and
+  geometry resize fallbacks, full/empty damage fallbacks, surface destroy/
+  release/recreate with new SnapshotId, byte-exact output against an
+  immutable arena full-snapshot reference sequence, in-flight paused-worker
+  fallback (fresh SnapshotId), retired quarantined-worker fallback and
+  post-reap incremental resume, lock/unlock hidden-commit fallback and
+  restored output, and pending-capture full fallback with worker SIGKILL/
+  recovery and resumed incremental import. `src/ipc.rs` unit tests roundtrip
+  and reject out-of-surface `snapshot_damage`; existing hostile/partial tests
+  pass unchanged. `tests/perf_baseline.rs` now asserts the steady 40x30
+  fixture 20x15 partial copies exactly 300 px / 1,200 B (not 4,800 B), with
+  one incremental update and zero full copies, while initial full snapshot
+  remains 4,800 B.
+- **Measured Pikes-only lab result (`perf-baseline-1798699478`, release,
+  software-headless 320x240, deterministic 40x30 fixture, 20x15 partial at
+  (5,4), steady same-region measurement after warmup).** Client damage
+  300 px / 1,200 B; authority snapshot copied **300 px / 1,200 B** (from
+  full 4,800 B, **4.00×** less; `snapshot_incremental_updates=1`,
+  `snapshot_full_copies=0`); worker composed 300 px / 1,200 B (composition
+  amplification **1.00×**); output publication **1,200 B pixels + 64 B header
+  = 1,264 B** (`partial_writes=1`, `full_writes=0`, `slots_valid=2`,
+  publication full/steady ratio **243.09×**); full-frame/snapshot ratio
+  **4.00×**; full-frame/snapshot-copy ratio 4.00×. The reviewer-reported
+  independent 1080p ~4.1 MB→2.2 KB result remains **unverified** here: the
+  Pikes lab did not reproduce it and makes no claim from it. No physical/
+  GPU/DRM/seat/Hyprland differential claim is made; no DMA-BUF path exists.
+- **Validation (sequential bounded lab; oom_kill=0, swap 0, 2 CPUs, 256
+  PIDs).** `doctor-1798699341` PASS; `fmt-fix-1798698762`/`fmt-1798699340`
+  PASS; `clippy-1798698766` PASS; focused `shell-1798698480`
+  authority_boundary 15/0 + snapshot_incremental 9/0 + ipc 11/0 and focused
+  `shell-1798698303` integration partial 1/0 + hostile 11/0 + perf unit 1/0;
+  full default suite `test-1798699349` **992 passed / 0 failed / 61 ignored
+  across 70 blocks** (exit 0, 124 s, oom_kill=0); `perf-baseline-1798699478`
+  PASS (`duration_ms=2814`, pixel oracle PASS);
+  `working-day-court-1798698887`/`-1798698929` **36 PASS / 11 SKIP / 6
+  BLOCKED / 0 FAIL across 53**; `omarchy-court-1798698972`/`-1798699059`/
+  `-1798699164` three consecutive **10/0**; `usability-court-1798699250` PASS;
+  `lock-court-1798699267` 4/0; `lua-adapter-court-1798699274` 7/0;
+  `resolution-court-1798699297` 2/0 (baseline + full-res); `budget-1798698799`
+  PASS and `footprint-1798698881` `budget_verdict=yes`; all oom_kill=0.
+- **Budget held firm.** Authority **52,234/52,250 SLOC** in 52 files
+  (`src/session/snapshot.rs` holds moved snapshot storage/entry definitions;
+  `session/mod.rs` raw 6,939/7,130, SLOC 5,583; core/mod 1,803); renderer
+  **2,397/2,400**; nested presenter 1,339/1,365; adapter Rust 12,878/12,950;
+  Lua shim 2,201/2,250 lines; client presentation 3,166/3,300; deployment
+  **72,014/72,150 SLOC**. Authority stripped **4,688,800/4,692,000 B**;
+  Lua adapter stripped 1,194,088/1,220,000 B; Hyprland adapter stripped
+  683,912/695,800 B; deployment stripped **6,566,800/6,576,000 B**; ready RSS
+  5,092/6,144 KiB (budget) / baseline 5,108/6,144 KiB (footprint); idle
+  0 ns/0 ctx; deps 64 normal / 70 all / 125 lock; `prod_diagnose_bytes=1815`,
+  `field_count=76`. No ceiling was raised; bounded vectors replaced per-patch
+  BTreeMaps and snapshot types were moved into `session/snapshot.rs` to keep
+  binary and modularization gates within their firm ceilings.
+- **Remaining gaps/non-claims.** Mapped and Arena transports remain full/
+  immutable by design; output/internal/lock snapshots remain immutable; the
+  worker partial import is implemented only for copy-import `Present` (WM
+  Scene/Hello, GL worker, guest DRM worker and mapped/arena paths remain full
+  imports); no arena/mapped incremental protocol; no implicit-sync/DMA-BUF/
+  GPU-native path; no continuous capture service; no physical GPU/DRM/seat/
+  login/input-to-photon or paired Hyprland differential claim; the 1080p
+  independent result is reviewer-reported and unverified in the Pikes lab;
+  Compatibility Atlas claims are unchanged (no client-visible protocol or
+  configuration contract change; IPC version is internal authority↔worker).
+- **Reverse if:** any in-place mutation can occur while a queued/active/
+  retired renderer, capture, lock, in-flight presentation or rejected commit
+  still depends on the snapshot; a rejected commit leaves mutated pixels or
+  damage metadata; a stale SnapshotId is reused by a second surface or after
+  release; incremental copy exceeds the damaged pixels×4 bound or falls back
+  without a fresh SnapshotId; worker partial import reads outside the
+  validated surface-local rows or uses a mismatched owned buffer; the
+  reported copy bytes/snapshot counters are not truthful; or a budget ceiling
+  or test is weakened/minified/auto-raised to claim success.

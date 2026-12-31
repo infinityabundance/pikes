@@ -1872,3 +1872,21 @@ transients; usability/lock/lua-adapter/budget/footprint pass; authority
 wallpaper assets, physical GPU/DRM/seat and Hyprland differential remain
 BLOCKED/SKIP/non-claims. See `docs/contracts.md` §133, `docs/decisions.md`
 D238, `docs/evidence.md` D238 and `docs/performance-atlas.md` §22.
+
+**D239 damage-proportional retained snapshots update:** internal
+retention/transport optimisation only; no client-visible Wayland protocol,
+configuration, appearance, input or IPC compatibility contract changes.
+Ordinary client snapshots in the default copy transport are retained in an
+authority-owned mutable master and updated only for validated partial surface
+damage under a strict reader gate (full fallback and fresh `SnapshotId`
+otherwise). Internal authority↔worker `IPC_VERSION` moves 11→12 to carry
+bounded surface-local `snapshot_damage` for the software worker copy-import
+partial read; mapped/arena/GL/guest/Scene/Hello paths remain full. Measured
+copy ratio (Pikes-only software-headless 320x240, 40x30 fixture, 20x15 partial
+at (5,4)): 1,200 B vs historical 4,800 B (4.00x), composition 1.00x,
+publication 1,264 B (243.09x). Full suite 992/0/61; working-day/omarchy/
+usability/lock/lua-adapter/resolution courts pass; authority 52,234/52,250
+SLOC held firm; diagnose `field_count=76`. Compatibility Atlas entries are
+unchanged and no physical/GPU/Hyprland differential or 1080p reviewer claim is
+made. See `docs/contracts.md` §134, `docs/decisions.md` D239,
+`docs/evidence.md` D239 and `docs/performance-atlas.md` §23.
