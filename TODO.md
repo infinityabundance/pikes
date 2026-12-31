@@ -3512,11 +3512,12 @@ until those runtime gates execute honestly. See `docs/decisions.md` D250,
   peer pid on adapter `drain_timeout` (confirmed Quickshell).
 - [x] Added pinned `xdg-terminal-exec 0.14.4-1`, `fastfetch 2.73.1-1`,
   `yyjson 0.13.0-1`; `omarchy launch about` now opens the stock About TUI.
-- [ ] Wayland implicit pointer grab: pointer focus recomputation in
-  `src/core/input.rs` (layer/hierarchy sync, mapping, motion) does not hold
-  the pressed surface until all buttons are released; a newly mapped layer
-  overlay can receive the release of a press that began on the bar. Add
-  bounded implicit-grab semantics and tests within the authority budget.
+- [x] Wayland implicit pointer grab: pointer focus recomputation in
+  `src/core/input.rs` (layer/hierarchy sync, mapping, motion) now holds the
+  pressed surface until all buttons are released; a newly mapped layer
+  overlay or window cannot receive motion or the release of a press that
+  began elsewhere. Bounded grab state, release reconciliation, lock/removal
+  invalidation and unit plus real two-client Wayland tests added (D257).
 - [ ] Compatibility adapter still synchronously blocks on authority requests
   (`CTL_TIMEOUT` 2 s) and Quickshell request connections hit the 250 ms
   per-pid consistency hold (`drain_timeout pid=462`). Serve read queries
@@ -3553,4 +3554,185 @@ until those runtime gates execute honestly. See `docs/decisions.md` D250,
   Pikes image beyond `xdg-terminal-exec`, `fastfetch`, `yyjson` and
   `socat` (e.g. `magick` is referenced by `Background.qml` native-size
   probing and is intentionally absent; verify its absence never blocks
-  wallpaper decoding and document any other missing helpers).
+  wallpaper decoding and document any other missing helpers; `ffmpegthumbnailer`/
+  `vips`/python absence must be documented honestly, never replaced with
+  Python).
+
+## D257 — live-desktop findings, implicit grabs, launch environment, concurrent damage and exhaustive parity backlog (mandatory)
+
+Every item below is required; none may be silently dropped or converted into a
+claim without evidence. Keep classifications honest and the authority razor-thin.
+
+### Immediate correctness and desktop semantics
+
+- [x] **Implicit pointer grab.** While any button is held, motion and every
+  pointer event (including the final release) stay on the surface that received
+  the press; newly mapped windows/layers/popups cannot steal it. Reconcile focus
+  after the last release; clear on lock activation and pressed-surface removal.
+  Unit tests cover two windows, overlay/bar mid-press, multi-button holds,
+  removal and lock; real Wayland two-client test proves press/motion/release on
+  the pressed client and leave/enter reconciliation (D257).
+- [ ] **Make the working launch environment the default.** Keep the user's real
+  `XDG_RUNTIME_DIR` and `DBUS_SESSION_BUS_ADDRESS` (and PipeWire/Pulse session
+  sockets) for launched applications with no extra deployment options; still
+  enforce protected session identity (`WAYLAND_DISPLAY` = Pikes,
+  `WAYLAND_SOCKET`/`DISPLAY` removed, `HYPRLAND_INSTANCE_SIGNATURE` correct).
+  Preserve protected identity after config overlays; verify through Pikes'
+  actual `session-exec`/Hypr/Lua execution path that a launched app connects
+  to the session bus, plays/captures audio through PipeWire, connects to the
+  correct Wayland display, discovers Hyprland compatibility sockets, and keeps
+  these after adapter replacement and config reload. Test two nested sessions
+  with deliberately conflicting inherited environments. Ensure no authority
+  private runtime state leaks into applications while the guest desktop
+  session environment is preserved.
+- [ ] **`hl.env` after reload.** Preserve configured/`hl.env` values across
+  adapter config reload according to the pinned Hyprland/Lua contract; add a
+  differential/regression test (currently lost).
+- [ ] **Colour parsing.** Eight-digit `#` colours are `#RRGGBBAA` per pinned
+  Hyprland 0.57.2 `ParserUtils.cpp`, not `#AARRGGBB`; also support three-digit
+  `#7af`. Audit every colour parser (Lua adapter, IPC, theme) and add tests.
+- [ ] **Canonical floating geometry.** A floating window set to 800×600 must
+  report 800×600, not 796×596; find and fix the four-pixel border/gap/geometry
+  discrepancy in the shared canonical geometry model and test it.
+- [ ] **Tiled drop semantics.** Dropping a tiled window must split the target
+  like Hyprland, not swap. Fix `pointer_tiled_drop_target()` so the topmost hit
+  is selected before eligibility validation (an overlapping floating window
+  must not let a drag select a tile underneath), add three-window drop tests and
+  nested-tree resize edge semantics tests retaining border-grab edges instead
+  of forwarding both axes blindly.
+- [ ] **Workspace count.** Pikes reports 10 where pinned Hyprland reports 2 in
+  the stock session; reconcile with pinned Hyprland semantics and add a
+  comparison row.
+- [ ] **Remaining IPC/Lua contracts.** Reconstruct and implement the remaining
+  reviewer request set (starting with `binds`) through the existing typed
+  native operations and persistent bounded Lua dispatch, never phrase-specific
+  parsers. Reconcile the reviewer's 65-request set with the independently
+  enumerated Omarchy consumer inventory; keep them distinct until contract IDs
+  match. Incorporate all 29 missing requests with exact syntax and separate
+  CLI argument handling, response formatting, underlying compositor behaviour,
+  Lua configuration semantics and companion-program integration. Reuse
+  fullscreen/maximize/focus/floating operations; evaluate `hyprsunset` as an
+  upstream integration contract. An accepted request must have the correct
+  observable effect; no silent no-ops (`Q47 no_anim` stays Partial until its
+  animation behaviour exists).
+- [ ] **Full-resolution real applications and capture.** Prove at 1440p, 4K and
+  5K with real full-screen GTK, Qt, Chromium, wallpaper layer surfaces and
+  multiple tiled/overlapping windows, plus capture, resizing, renderer recovery
+  and locking/unlocking. Make admission proportional to the actual live
+  resource budget (including scaled surfaces and windows larger than one
+  output), not arbitrary constants; reach full-resolution application and
+  capture support beyond the 320×240 fixture.
+
+### Concurrent damage, renderer and performance
+
+- [ ] **Concurrent damage through real WM scene/renderer paths.** When one
+  window's contents change, send/read/copy only that window even with `--wm`
+  on; eliminate the 210/213 full-window copy behaviour for two busy 4K windows
+  and the historical 419 full copies across 422 updates. Keep immutable
+  snapshot generations and recovery correctness; preserve scene ordering,
+  geometry and atomic commits. Replace remaining global blockers for pending
+  captures/maps/scene operations/retired workers with per-surface resource
+  ownership where safe. Test three constantly updating windows at 4K counting
+  bytes read **and** written. Continue damage-proportional snapshot retention
+  and incremental renderer updates; consider bounded copy-on-write/multi-version
+  storage, generation-stamped regions, region-aware outstanding reads, explicit
+  retirement of old generations and GPU subresource updates/synchronization on
+  the accelerated path. Never optimize by weakening lifetime/tearing/stale-pixel
+  guarantees.
+- [ ] **Fault-injection court for renderer stall timeout.** Prove a genuinely
+  stalled worker is fenced and recovered, a slow-but-progressing worker is not
+  unnecessarily fenced, input/authority stay responsive during stalls, and
+  recovery preserves frame/window state. Prefer progress-based liveness over
+  the 16× deployment timeout relaxation where architecture permits.
+- [ ] **End-to-end latency instrumentation.** Record monotonic timestamps at
+  input event → authority input → shortcut dispatch → compatibility adapter →
+  Quickshell processing → surface commit → renderer → visible presentation;
+  report p50/p95/p99 under idle and concurrent workloads. Keep diagnostic work
+  off input/presentation paths and bounded.
+- [ ] **Bounded diagnostic sampler.** Make the guest `activity.log` sampler
+  opt-in, cap file size/sample count/rotation, use instantaneous CPU
+  measurement (not `ps` lifetime averages) and exclude sampler activity from
+  idle-performance claims.
+
+### Desktop image, lock screen and persistence
+
+- [ ] **Stock lock screen end-to-end.** Start the shell through Omarchy's stock
+  `omarchy-launch-shell` via Pikes (not direct Quickshell), allow Quickshell as
+  trusted locker per Pikes lock admission, provide the real PAM configuration
+  (`/etc/pam.d/omarchy-lock-password` from pinned `omarchy-apply-lock`) and a
+  real password/auth path (no fake unlock), handle `systemd-cat`/journald
+  honestly without a fake shell, and prove locking/unlocking with Omarchy's own
+  lock screen including input routing and capture during recovery. Harness is
+  not proof of full stock lock-screen compatibility until this passes.
+- [ ] **Persistent user preferences.** Stop resetting fonts on every boot
+  (`guest-boot.sh` still runs `omarchy-font-set` unconditionally); use the
+  persisted theme `colors.toml` instead of hardcoding Tokyo Night in the Pikes
+  invocation; verify font, theme, wallpaper and configuration changes made
+  through Omarchy menus survive a complete restart. Seed stock configuration
+  once; preserve user changes unless an explicit reset is requested.
+- [ ] **Fail-closed desktop readiness.** `viewer-session.sh` must not write
+  `session-ready`/`result=RAN` when the shell, terminal mapping, compatibility
+  adapter or other critical readiness checks fail; make the Lua startup barrier
+  positively establish startup completion instead of counting three callbacks.
+  Audit remaining stock command dependencies and record missing ones honestly.
+- [ ] **Remaining software-renderer QML fallbacks.** Audit remaining stock shell
+  `MultiEffect` sites (notification photos/mono, lock view, tray colourisation,
+  background intros/theme transitions, bar glass); add conditional fallback
+  where needed and improve fallback fidelity (masked/rounded previews, non-wipe
+  reveal) while keeping the upstream oracle unmodified.
+- [ ] **Pause packaging expansion once the above image fixes are done.** The
+  next value is desktop behaviour, not more package scaffolding.
+
+### Oracle, comparison and differential evidence
+
+- [ ] **Port proven startup corrections into comparison and oracle
+  deployments.** Both must use equivalent pinned session services, fonts,
+  wallpaper/assets, runtime-directory handling and socket discovery, keeping
+  the three deployments independent (no runtime coupling). Kill remaining
+  `/tmp/viewer-run`/`/tmp/pikes-run` inconsistencies. Maintain the distinction:
+  unmodified upstream oracle = canonical behaviour; controlled comparison =
+  equivalent services/dependencies/rendering/workloads; standalone Pikes =
+  documented deployment-specific shims. Resolve asymmetry (`socat`, QML
+  software patch only on candidate) so environment differences are never
+  attributed to compositors.
+- [ ] **Package artifact digest pinning.** Pin downloaded Omarchy package
+  artifacts by cryptographic digest in addition to installed name/version
+  (`SigLevel Optional TrustAll` alone does not verify package contents), with
+  offline verification separated from network build.
+- [ ] **Execute the pinned Hyprland differential oracle and first full desktop
+  workflow.** Run real stock Omarchy under pinned Hyprland, capture reference
+  behaviour, then reproduce the same workflow under Pikes. Add rows for 800×600
+  floating size, tiled drop with three windows, `hl.env` after reload, workspace
+  count and missing protocols (Pikes ~18 vs Hyprland ~73), then work through the
+  comparison table (27 matches / 56 differences / 5 unknown as recorded).
+  Prioritize protocols Omarchy actually needs. No differential parity claims
+  until measured.
+- [ ] **Fair timing comparison in the same emulator.** Time menu open, workspace
+  switch and wallpaper change on Hyprland and Pikes under identical emulated
+  hardware, reporting medians and tail observations honestly (emulator/TCG
+  results are not native-hardware latency).
+- [ ] **Visual and animation fidelity.** Implement and compare animations,
+  trajectories/easing/interruption, rounded corners/antialiasing, shadows,
+  blur, gradient/animated borders, opacity/dimming, titlebars/group bars,
+  cursor themes/sizes, wallpaper/theme transitions, night light, scaling,
+  rotation, monitor semantics and all stock appearance modes against the
+  pinned Hyprland oracle with full-effects and reduced-effects profiles and
+  pixel/numerical tolerances; renderer owns effects, authority owns state.
+- [ ] **Complete deployment performance certification.** Compare Pikes against
+  pinned Hyprland at equivalent quality across authority, complete compositor
+  deployment (worker/adapters/interpreters) and complete desktop (Quickshell,
+  companions, workloads): startup, memory PSS/RSS/USS, idle CPU, wakeups,
+  allocations, pixel movement/bandwidth, input-to-photon/dispatch latency,
+  composition/capture latency, frame-time distributions, animation consistency,
+  reload, IPC throughput/tail latency, concurrent workloads, agent workflows,
+  recovery, stability and scaling with resolution/refresh. Paired interleaved
+  trials, medians/p95/p99/worst, sample counts, uncertainty, honest labelling of
+  what software-headless/emulated lab cannot certify (physical GPU/input-to-
+  photon).
+- [ ] **Direct DRM/KMS/physical presentation validation** remains outstanding
+  and must not be claimed from the software/nested lab.
+- [ ] **Architecture discipline.** Minimize architectural complexity, not merely
+  lines; consolidate duplicated primitives first, justify every new authority
+  primitive independently of Hyprland, never compress/obscure correct code to
+  fit an arbitrary ceiling, and never knowingly weaken correctness. Keep
+  Hyprland syntax, Lua, policy and presentation outside the authority.

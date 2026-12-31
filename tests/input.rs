@@ -1299,3 +1299,72 @@ fn control_plane_churn_is_bounded_and_idle_slots_are_reaped() {
     );
     sess.quit();
 }
+
+#[test]
+fn implicit_pointer_grab_keeps_release_on_pressed_client() {
+    let mut sess = SessionProc::launch(1000, 3000, None);
+    sess.wait_epoch_running(1, T);
+    let mut pressed = connect_seat(&sess);
+    pressed.wait_repeat_info(T).expect("repeat_info");
+    pressed.commit_frame(1, T).expect("commit frame A");
+    sess.wait_output(1, 1, T);
+    pressed
+        .wait_keyboard_enter_count(1, T)
+        .expect("keyboard enter A");
+
+    ctl_ok(&sess, "synthetic-pointer-move 10 20");
+    pressed
+        .wait_pointer_enter_count(1, T)
+        .expect("pointer enter A");
+    pressed.wait_pointer_frame_count(1, T).expect("frame enter");
+    ctl_ok(
+        &sess,
+        &format!("synthetic-pointer-button {BTN_LEFT} pressed"),
+    );
+    pressed
+        .wait_pointer_button_count(1, T)
+        .expect("button press A");
+    pressed.wait_pointer_frame_count(2, T).expect("frame press");
+
+    // A second client maps over the pointer while the button is held. The
+    // implicit grab keeps pointer focus on the pressed client.
+    let mut overlapped = connect_seat(&sess);
+    overlapped.commit_frame(2, T).expect("commit frame B");
+    sess.wait_output(1, 2, T);
+    overlapped
+        .wait_keyboard_enter_count(1, T)
+        .expect("keyboard enter B");
+    ctl_ok(&sess, "synthetic-pointer-move 20 30");
+    pressed
+        .wait_pointer_motion_count(1, T)
+        .expect("motion stays on pressed client");
+    pressed
+        .wait_pointer_frame_count(3, T)
+        .expect("frame motion");
+    assert!(
+        overlapped.pointer_enters().is_empty(),
+        "overlapping window must not steal pointer focus mid-press"
+    );
+    assert!(overlapped.pointer_buttons().is_empty());
+
+    ctl_ok(
+        &sess,
+        &format!("synthetic-pointer-button {BTN_LEFT} released"),
+    );
+    pressed
+        .wait_pointer_button_count(2, T)
+        .expect("button release must reach pressed client");
+    assert_eq!(pressed.pointer_buttons()[1].state, 0);
+    assert!(
+        overlapped.pointer_buttons().is_empty(),
+        "release must not be delivered to the overlapping client"
+    );
+    // After the release the pointer reconciles to the surface underneath.
+    pressed
+        .wait_pointer_leave_count(1, T)
+        .expect("pressed client leave after release");
+    overlapped
+        .wait_pointer_enter_count(1, T)
+        .expect("overlapping client enter after release");
+    sess.quit();
+}

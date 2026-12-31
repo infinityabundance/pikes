@@ -420,6 +420,7 @@ pub struct InputState {
     key_actions: VecDeque<KeyActionRecord>,
     keyboard_focus: Option<SurfaceKey>,
     pointer_focus: Option<SurfaceKey>,
+    pointer_grab: Option<SurfaceKey>,
     pointer_x: i32,
     pointer_y: i32,
     /// Physically held keys, independent of keyboard focus.
@@ -495,6 +496,7 @@ impl InputState {
             key_actions: VecDeque::new(),
             keyboard_focus: None,
             pointer_focus: None,
+            pointer_grab: None,
             // Outside the headless output: no pointer focus until a synthetic
             // motion event moves the pointer inside a mapped toplevel.
             pointer_x: -1,
@@ -551,7 +553,7 @@ impl InputState {
         let old_keyboard = self.keyboard_focus;
         let old_pointer = self.pointer_focus;
         let old_pointer_rect = old_pointer.and_then(|surface| self.surface_rect(surface));
-        let new_pointer = self.hit_test(self.pointer_x, self.pointer_y);
+        let new_pointer = self.pointer_hit();
         self.pointer_focus = new_pointer;
         let mut delta = InputDelta::default();
         self.update_keyboard_focus(&mut delta);
@@ -582,6 +584,7 @@ impl InputState {
             self.keyboard_grab = None;
             self.focus_grab_whitelist = None;
             self.pointer_interaction = None;
+            self.pointer_grab = None;
         } else {
             self.lock_active = false;
             self.lock_surfaces.clear();
@@ -600,7 +603,7 @@ impl InputState {
             self.pre_lock_toplevel_focus = None;
         }
         let old_pointer = self.pointer_focus;
-        let new_pointer = self.hit_test(self.pointer_x, self.pointer_y);
+        let new_pointer = self.pointer_hit();
         self.pointer_focus = new_pointer;
         let mut delta = InputDelta::default();
         self.update_keyboard_focus(&mut delta);
@@ -1320,6 +1323,20 @@ impl InputState {
         best.map(|(_, surface)| surface)
     }
 
+    /// Pointer focus target including bounded implicit grab.
+    fn pointer_hit(&self) -> Option<SurfaceKey> {
+        if !self.lock_active {
+            if let Some(grab) = self.pointer_grab {
+                if self.focus_surface_mapped(grab)
+                    || self.lock_surfaces.iter().any(|lock| lock.surface == grab)
+                {
+                    return Some(grab);
+                }
+            }
+        }
+        self.hit_test(self.pointer_x, self.pointer_y)
+    }
+
     /// Topmost mapped interactive surface containing output-space `(x, y)`.
     /// Stacking order: overlay > top > regular toplevels > bottom > background;
     /// within a layer, authority insertion order (last is on top).
@@ -1406,7 +1423,7 @@ impl InputState {
         } else {
             keyboard_grab
         };
-        let new_pointer = self.hit_test(self.pointer_x, self.pointer_y);
+        let new_pointer = self.pointer_hit();
         self.pointer_focus = new_pointer;
         let mut delta = InputDelta::default();
         self.update_keyboard_focus(&mut delta);
@@ -1458,7 +1475,7 @@ impl InputState {
             }
             self.update_keyboard_focus(&mut delta);
         }
-        let new_pointer = self.hit_test(self.pointer_x, self.pointer_y);
+        let new_pointer = self.pointer_hit();
         self.pointer_focus = new_pointer;
         let pointer = self.pointer_delta(old_pointer, new_pointer, false);
         delta.pointer_leave = pointer.pointer_leave;
@@ -1496,7 +1513,7 @@ impl InputState {
                 self.toplevel_keyboard_focus = self.focus_order.last().copied();
             }
         }
-        let new_pointer = self.hit_test(self.pointer_x, self.pointer_y);
+        let new_pointer = self.pointer_hit();
         self.pointer_focus = new_pointer;
         let mut delta = InputDelta::default();
         self.update_keyboard_focus(&mut delta);
@@ -1632,7 +1649,7 @@ impl InputState {
         } else {
             self.toplevel_keyboard_focus = new_focus;
         }
-        let new_pointer = self.hit_test(self.pointer_x, self.pointer_y);
+        let new_pointer = self.pointer_hit();
         self.pointer_focus = new_pointer;
         let mut delta = InputDelta::default();
         self.update_keyboard_focus(&mut delta);
@@ -1669,7 +1686,7 @@ impl InputState {
         }
         entry.input_region = input_region;
         let old_pointer = self.pointer_focus;
-        let new_pointer = self.hit_test(self.pointer_x, self.pointer_y);
+        let new_pointer = self.pointer_hit();
         self.pointer_focus = new_pointer;
         self.pointer_delta(old_pointer, new_pointer, false)
     }
@@ -1720,7 +1737,7 @@ impl InputState {
                 self.layer_focus = None;
             }
         }
-        let new_pointer = self.hit_test(self.pointer_x, self.pointer_y);
+        let new_pointer = self.pointer_hit();
         self.pointer_focus = new_pointer;
         let mut delta = InputDelta::default();
         self.update_keyboard_focus(&mut delta);
@@ -1792,7 +1809,7 @@ impl InputState {
         let moved = (self.pointer_x, self.pointer_y) != (x, y);
         self.pointer_x = x;
         self.pointer_y = y;
-        let new_pointer = self.hit_test(x, y);
+        let new_pointer = self.pointer_hit();
         self.pointer_focus = new_pointer;
         Ok(self.pointer_delta(old_pointer, new_pointer, moved))
     }
@@ -1841,6 +1858,9 @@ impl InputState {
         if self.buttons_down.len() >= MAX_POINTER_BUTTONS {
             return Ok(InputResult::Limit);
         }
+        if self.buttons_down.is_empty() {
+            self.pointer_grab = self.pointer_focus;
+        }
         self.buttons_down.insert(button);
         Ok(self.focused_pointer_result())
     }
@@ -1853,6 +1873,9 @@ impl InputState {
         }
         if !self.buttons_down.remove(&button) {
             return Ok(InputResult::Ignored);
+        }
+        if self.buttons_down.is_empty() {
+            self.pointer_grab = None;
         }
         Ok(self.focused_pointer_result())
     }

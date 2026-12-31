@@ -1223,7 +1223,8 @@ impl SessionState {
                 .map_err(|err| err.to_string())?;
             self.pointer_interaction_end_button(button);
             self.bump_state_generation();
-            return Ok((InputResult::Consumed, 0));
+            let events = self.reconcile_pointer_after_release();
+            return Ok((InputResult::Consumed, events));
         }
         if target.is_none() && !pressed {
             self.pointer_interaction_end_button(button);
@@ -1310,7 +1311,21 @@ impl SessionState {
                 }
             }
         }
+        if !pressed && target.is_none() {
+            count = count.saturating_add(self.reconcile_pointer_after_release());
+        }
         Ok((result, count))
+    }
+
+    fn reconcile_pointer_after_release(&mut self) -> u64 {
+        if !self.input.buttons_down().is_empty() {
+            return 0;
+        }
+        let (x, y) = self.input.pointer_position();
+        let delta = self.input.move_pointer(x, y).ok();
+        let count = delta.map_or(0, |d| self.apply_input_delta_for(d, None));
+        self.follow_pointer_focus();
+        count
     }
 
     pub(super) fn synthetic_pointer_button(
