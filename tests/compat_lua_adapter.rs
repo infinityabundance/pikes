@@ -2318,8 +2318,41 @@ fn adapter_config_installs_dwindle_gaps_borders_atomically_and_exact_pixels() {
             format!("err install token={token} reason=invalid_config\n")
         );
     }
+    let hex_ok = install_records(
+        &mut client,
+        8,
+        &[
+            "cfg general.layout dwindle",
+            "cfg general.gaps_in 5",
+            "cfg general.gaps_out 10",
+            "cfg general.border_size 2",
+            "cfg general.col.active_border #33ccff",
+            "cfg general.col.inactive_border #ff595959",
+            "cfg general.resize_on_border true",
+            "cfg general.extend_border_grab_area 8",
+            "cfg binds.drag_threshold 4",
+            "rec 64 105 native focus_left",
+            "rec 64 28 native fullscreen",
+            "rec 72 33 native maximized",
+        ],
+    );
+    assert!(
+        hex_ok.starts_with("ok install token=8 gen=2 records=3 native=3"),
+        "install hex border colors: {hex_ok}"
+    );
+    assert_eq!(sess.status()["wm_col_active_border"], "33ccff");
+    assert_eq!(sess.status()["wm_col_inactive_border"], "595959");
+    for (token, line) in [
+        (9, "cfg general.col.active_border #7aa2f"),
+        (10, "cfg general.col.active_border #7aa2f7zz"),
+    ] {
+        assert_eq!(
+            install_records(&mut client, token, &[line]),
+            format!("err install token={token} reason=invalid_config\n")
+        );
+    }
     let after_bad = sess.status();
-    assert_eq!(after_bad["bindings_generation"], "1");
+    assert_eq!(after_bad["bindings_generation"], "2");
     assert_eq!(after_bad["bindings_records"], "3");
     assert_eq!(after_bad["wm_gaps_out"], "10");
     assert_eq!(after_bad["wm_border_size"], "2");

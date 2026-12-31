@@ -13,7 +13,7 @@ ARG OMARCHY_COMMIT=470ba00c2fc246eaa5903863d9a81c48225687e1
 ARG OMARCHY_REPO=https://github.com/omacom/omarchy.git
 ARG QUICKSHELL_VERSION=0.3.2-1
 ARG CAGE_VERSION=0.3.1-1
-ARG PACKAGES_LOCK_SHA256=d231e1b088d56484479390d192e3c93534ff0a509c0ae4dafc174d00ea183ca0
+ARG PACKAGES_LOCK_SHA256=e38ea58f43238600e4821b6d871e9242f112145ba2668d0feab928793efae756
 
 ENV LANG=C.UTF-8 LC_ALL=C.UTF-8
 COPY pacman.conf /etc/pacman.conf
@@ -40,14 +40,14 @@ RUN set -eu; \
     pacman -Syu --noconfirm --disable-download-timeout; \
     pacman -S --noconfirm --needed --disable-download-timeout \
         wayland wayland-protocols libxkbcommon mesa libdrm seatd systemd-libs \
-        libglvnd libinput foot ttf-dejavu waybar quickshell wl-clipboard \
+        libglvnd libinput foot ttf-dejavu ttf-jetbrains-mono-nerd noto-fonts-emoji \
+        quickshell wl-clipboard \
         lua jq perl util-linux bash coreutils findutils gawk sed grep diffutils \
         fontconfig xkeyboard-config glibc pam polkit xorg-xwayland \
         qemu-system-x86 qemu-hw-display-virtio-gpu qemu-hw-display-virtio-gpu-pci \
         cpio zstd libarchive kmod git shadow cage desktop-file-utils \
         shared-mime-info hicolor-icon-theme xdg-utils gtk-update-icon-cache \
         cairo pixman grim; \
-    pacman -Rdd --noconfirm python python3 llvm-lit >/dev/null 2>&1 || true; \
     if command -v python3 >/dev/null 2>&1 || command -v python >/dev/null 2>&1; then \
         echo "python present after image assembly" >&2; exit 1; \
     fi; \

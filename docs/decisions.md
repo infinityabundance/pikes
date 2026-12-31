@@ -20502,3 +20502,49 @@ Omarchy edit, no diagnose schema change (`field_count=76`), no minification.
   introduced; Pikes or comparison candidate acquires a reference compositor
   package/binary/hidden instance; the viewer binds non-localhost by default;
   or static validation is weakened or represented as runtime/parity evidence.
+
+## D251 — standalone Pikes desktop runtime layout, fonts and hex border colors
+
+- **Decision.** The standalone Pikes deployment now runs the desktop as the
+  unprivileged `pikes` user (uid/gid 1000) with a standard session runtime:
+  `XDG_RUNTIME_DIR=/run/user/1000` (private 0700 tmpfs), `HOME` on the state
+  volume, cage viewer on `$XDG_RUNTIME_DIR/wayland-0`, Pikes authority on the
+  first free `wayland-N` with its runtime files in `$XDG_RUNTIME_DIR`,
+  `PIKES_RUNTIME_DIR=$XDG_RUNTIME_DIR`, and Hyprland IPC sockets under
+  `$XDG_RUNTIME_DIR/hypr/pikes-desktop/` with registered identity
+  `pikes-desktop`. All adapters, Quickshell and terminal share that session
+  environment; no `/tmp/*-run` session runtime is used. seatd owns the seat
+  socket for user 1000 (`-u pikes -g pikes`) and DRM nodes receive the
+  guest-local session ACL-equivalent (`root:1000 0660`).
+- **Packaging corrections.** Removed unused `waybar` from the deployment
+  package list: it transitively pulls `gpsd` -> `python` in the pinned
+  snapshot, violating the no-Python image invariant (the stock shell is
+  Quickshell). `packages.lock`/`candidate-packages.lock` were rebuilt from
+  the exact pinned install closure plus the downloaded guest `linux`/
+  `busybox` pins; hashes in both Dockerfiles and deployment locks updated.
+  Added pinned `ttf-jetbrains-mono-nerd 3.5.1-2` and
+  `noto-fonts-emoji 1:20260924-1`; the shipped Omarchy config tree and
+  Tokyo Night theme files are staged, theme templates rendered with
+  `omarchy-theme-set-templates`, and the monospace alias set via
+  `omarchy-font-set "JetBrainsMono Nerd Font"` (`OMARCHY_FONT_HEADLESS=1`).
+- **Compatibility fix.** The theme's `hyprland.lua` sets border colors as
+  `#7aa2f7`, which the authority rejected as `invalid_config` because
+  `parse_color` accepted only `rgb(...)`/`rgba(...)`, rejecting the whole
+  Lua binding install. `parse_color` now also accepts Hyprland `#RRGGBB`
+  and `#AARRGGBB`; regression test added in `compat_lua_adapter`.
+- **Validation actually run.** Host Compose build/up and local VNC at the
+  user's explicit request (bounded lab has no Docker socket): image built,
+  container running with OOM=false/restarts=0, evidence records session
+  user/mode, seatd owner, parent/Pikes sockets, adapter sockets/identity,
+  Lua `bindings_installed=1 bindings_mode=configured gen=1 records=232`,
+  Quickshell 6 layers/46 shortcuts, foot mapped, and `grim` captures of the
+  composed desktop. Bounded lab: `compat_lua_adapter` **87 passed / 0
+  failed**; `./lab/run budget` **PASS** (authority 52,365/52,400 SLOC,
+  deployment 72,560/72,600 SLOC, stripped authority/deployment and RSS/
+  idle limits pass); `deploy/validate.sh` **PASS=48 FAIL=0** (static).
+  Existing full-suite result remains the last recorded full run; no
+  differential parity claim (Atlas 0 Verified).
+- **Reverse if:** any session process uses `/tmp` runtime directories or runs
+  the desktop as root; adapters and shell use mismatched `XDG_RUNTIME_DIR` /
+  `HYPRLAND_INSTANCE_SIGNATURE`; Python enters the image closure; or the
+  viewer binds non-localhost by default.

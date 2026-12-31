@@ -57,32 +57,66 @@ requires explicitly setting `PIKES_VIEWER_BIND` (for example `0.0.0.0`) and/or
 `PIKES_VIEWER_PORT`; the default stays `127.0.0.1`. Reset only this project:
 `docker compose -f deploy/pikes/compose.yaml down -v`.
 
-## Honest status (D250) — implemented vs blocked/unverified
+## Session layout
 
-Implemented and statically validated: compose/Dockerfile/scripts/package
-pins, independence/non-dependency checks, context build helper, guest
-initramfs builder, VNC localhost-default port contract and evidence mounts.
+Inside the disposable guest the desktop runs as unprivileged user `pikes`
+(uid/gid 1000) with a standard user runtime directory:
 
-**NOT RUN / NOT VERIFIED in D250:** image assembly, Compose `up`, QEMU guest
-boot (9p chroot path), cage/seatd/libinput virtual input, Pikes nested
-presenter rendering into cage, interactive desktop, VNC viewer access and
-real Pikes/Rust code change (none; production authority/deps/budgets are
-unchanged). Known blockers/gaps recorded honestly:
+- `XDG_RUNTIME_DIR=/run/user/1000` (private 0700 tmpfs, owned by uid 1000)
+- `HOME=/mnt/state/home` (persisted state volume)
+- cage viewer host (parent compositor) serves `$XDG_RUNTIME_DIR/wayland-0`
+- Pikes serves the first free `wayland-N` (normally `wayland-1`) with its
+  authority runtime files (`ready`, `ctl.sock`, `input.sock`) in
+  `$XDG_RUNTIME_DIR`
+- `pikes-compat-hypr` binds `$XDG_RUNTIME_DIR/hypr/pikes-desktop/`
+  (`.socket.sock` and `.socket2.sock`) and registers the session identity
+  `pikes-desktop`; the unmodified Lua adapter, Quickshell shell and terminal
+  share the same session environment (`XDG_RUNTIME_DIR`, `WAYLAND_DISPLAY`,
+  `HYPRLAND_INSTANCE_SIGNATURE`, `PIKES_RUNTIME_DIR`)
 
-1. The bounded lab container has no Docker socket, so Docker/Compose image
-   build/run cannot execute here (host Docker socket must stay outside).
-2. A browser-accessible noVNC viewer is not provided: the available pinned
-   `wayvnc` package pulls ffmpeg/vapoursynth/Python, which violates the
-   project "no Python anywhere" rule; the implemented viewer is an isolated
-   virtual-display QEMU VNC endpoint (any local VNC client), not a browser UI.
-3. Pikes has no direct production DRM/KMS presenter yet; standalone output
-   uses the existing feature-gated nested presenter with pinned cage as an
-   external viewer host (cage is not a Pikes dependency of the authority).
-   This viewer-host path and its input mapping are unverified.
-4. The package lock is the existing pinned Omarchy fixture closure plus the
-   pinned cage/grim viewer closure; full stock Omarchy application set,
-   wallpaper/theme assets and D-Bus/PAM/systemd/uwsm services are not staged
-   or verified here (stock launcher remains direct Quickshell as in D249).
-5. No compatibility, visual, performance, latency or parity claim is made.
-   Existing D247–D249 bounded lab evidence remains the only executed desktop
-   evidence.
+The shipped Omarchy config tree and Tokyo Night theme templates are staged in
+`$HOME`, `ttf-jetbrains-mono-nerd` + `noto-fonts-emoji` are pinned, and
+`omarchy-font-set "JetBrainsMono Nerd Font"` sets the monospace alias. The
+package lock is the exact pinned image closure (no `waybar`/`gpsd` transitively
+pulling Python; no Python package).
+
+## Honest status (D251) — live deployment verified
+
+**RUN and verified on the host at the user's explicit request** (host Docker
+Compose build/up and local TigerVNC client; the bounded lab itself still has
+no Docker socket): image build, `docker compose up -d --no-build`, QEMU TCG
+guest boot over 9p, seatd + cage DRM/llvmpipe viewer, Pikes nested presenter
+(`presented` frames), Pikes authority session runtime, Hyprland compatibility
+adapter sockets/identity, unmodified Omarchy Lua config (232 bindings, 9
+startup commands), Quickshell 0.3.2 shell (6 mapped layers, 46 global
+shortcuts), foot terminal, and a `grim` capture of the composed desktop
+showing the stock bar with Nerd Font icons, theme colors, Pikes cyan focus
+border and terminal. Evidence mounts contain `observation.txt`,
+`pikes-status.txt`, `omarchy-state.txt`, `desktop.png`,
+`desktop-settled.png` and the process logs.
+
+The theme's `colors.toml`/`hyprland.lua` exposed a real authority gap: border
+colors were only accepted as `rgb(...)`/`rgba(...)`, so `#7aa2f7` caused the
+entire Lua install to be rejected. `parse_color` now accepts Hyprland
+`#RRGGBB` and `#AARRGGBB` in addition to `rgb()`/`rgba()`; regression coverage
+asserts hex parsing plus invalid-form rejection.
+
+Known remaining limitations (recorded honestly):
+
+1. The bounded lab container has no Docker socket; its lab commands and
+   `deploy/validate.sh` remain static. The host Compose run is deployment
+   validation, not lab evidence for parity.
+2. A browser-accessible noVNC viewer is not provided: pinned `wayvnc` pulls
+   ffmpeg/vapoursynth/Python (violates no-Python). The viewer is the isolated
+   QEMU VNC endpoint on `127.0.0.1:5900` (local VNC client).
+3. Pikes has no direct production DRM/KMS presenter yet; output uses the
+   feature-gated nested presenter with pinned cage as external viewer host.
+   Input/interaction mapping is live through QEMU VNC but not yet a physical
+   input-to-photon certification.
+4. Full stock Omarchy service integration (D-Bus, PipeWire, notifications,
+   portals, systemd/uwsm, PAM login/lock) and complete wallpaper/background
+   assets are not staged; the shell logs missing D-Bus/PipeWire/Python
+   collectors. Launcher remains direct Quickshell as in D249.
+5. No differential parity, performance, latency or physical-GPU claim is
+   made; Atlas remains **0 Verified parity** and existing D247–D249 bounded
+   lab evidence remains the only executed compatibility-court evidence.

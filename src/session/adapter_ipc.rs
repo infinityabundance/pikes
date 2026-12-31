@@ -292,16 +292,30 @@ fn parse_activation_request(line: &str) -> Option<u64> {
 }
 
 fn parse_color(value: &str) -> Result<u32, &'static str> {
-    let candidate = [("rgba(", 8), ("rgb(", 6)]
-        .into_iter()
-        .find_map(|(prefix, digits)| {
-            value
-                .strip_prefix(prefix)
-                .and_then(|v| v.strip_suffix(')'))
-                .filter(|v| v.len() == digits && v.bytes().all(|b| b.is_ascii_hexdigit()))
-        })
-        .ok_or("invalid_config")?;
-    u32::from_str_radix(&candidate[..6], 16).map_err(|_| "invalid_config")
+    let digits = if let Some(hex) = value.strip_prefix('#') {
+        match hex.len() {
+            6 => hex,
+            8 => &hex[2..],
+            _ => return Err("invalid_config"),
+        }
+    } else {
+        [("rgba(", 8), ("rgb(", 6)]
+            .into_iter()
+            .find_map(|(prefix, digits)| {
+                value
+                    .strip_prefix(prefix)
+                    .and_then(|v| v.strip_suffix(')'))
+                    .filter(|v| v.len() == digits && v.bytes().all(|b| b.is_ascii_hexdigit()))
+            })
+            .ok_or("invalid_config")?
+    };
+    if digits.len() != 6 && digits.len() != 8 {
+        return Err("invalid_config");
+    }
+    if !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("invalid_config");
+    }
+    u32::from_str_radix(&digits[..6], 16).map_err(|_| "invalid_config")
 }
 
 fn parse_bound(value: &str, limit: u32) -> Result<u32, &'static str> {

@@ -19154,3 +19154,63 @@ no host devices, no Python). Artifacts are fresh under `lab/artifacts/`.
   unpinned/Python dependency is introduced; Pikes/candidate gains a reference
   compositor package/binary/hidden instance; viewer binds non-localhost by
   default; or validation is weakened.
+
+## D251 — live standalone Pikes desktop verification (host Compose + VNC)
+
+- **Scope.** Explicit user request to run the standalone Pikes deployment
+  image and interact with it. Host Docker Compose build/up and a local
+  TigerVNC client were used; the bounded lab container itself still has no
+  Docker socket and no lab test was moved to the host. The host desktop was
+  not modified; only a VNC client window connects to `127.0.0.1:5900`.
+- **First build failures fixed (honest record).** The initial image build
+  failed at the no-Python invariant because `waybar` -> `gpsd` -> `python`
+  in the pinned snapshot; the previous `packages.lock` was also missing 12
+  actually installed packages and contained leftover lab-only pins.
+  `waybar` was removed (unused; stock shell is Quickshell), the lock rebuilt
+  from the exact pinned closure, and the broken `pacman -Rdd python python3
+  llvm-lit` workaround removed. Initial runtime also failed because cage's
+  socket was created in the state runtime while the session waited in a
+  `/tmp` runtime; that was replaced with the proper unprivileged session
+  layout described in D251 (`XDG_RUNTIME_DIR=/run/user/1000`, cage
+  `wayland-0`, Pikes `wayland-1`, shared `PIKES_RUNTIME_DIR`, Hyprland
+  sockets under `hypr/pikes-desktop`).
+- **Live observation (evidence volume, image
+  `pikes-desktop-omarchy:4.6.3-pikes-d250-arch2026-12-20`).**
+  `session_user=pikes uid=1000 gid=1000`,
+  `xdg_runtime_dir=/run/user/1000 owner=1000 mode=700`,
+  `seatd_socket=ready owner=1000:1000`, `parent_viewer_display=wayland-0`,
+  `pikes_socket=wayland-1`,
+  `pikes_session_ready=yes ... wayland_socket=/run/user/1000/wayland-1`,
+  `hypr_adapter sockets=ready dir=/run/user/1000/hypr/pikes-desktop
+  signature=pikes-desktop identity=pikes-desktop`,
+  `lua_adapter configured=yes` (log: `lua_loaded` 252 binds, `install_ok
+  gen=1 records=232 native=86 aliases=95 globals=51 defaults=0`,
+  9 startup `exec_cmd` spawns), `shell_pid` alive with
+  `layer_count=6 layer_mapped=6 global_shortcuts=46`, `terminal mapped=yes`,
+  `desktop_capture` / `desktop_capture_settled` `grim` PNGs (13,590 bytes;
+  visible stock Omarchy bar with Nerd Font workspace/clock/tray icons, clock,
+  Tokyo Night background, Pikes cyan border, foot terminal). Container
+  `running oom=false restarts=0`; VNC `RFB 003.008` on `127.0.0.1:5900`.
+- **Authority change + regression.** `src/session/adapter_ipc.rs`
+  `parse_color` now accepts Hyprland `#RRGGBB`/`#AARRGGBB` in addition to
+  `rgb()`/`rgba()`; without this the pinned theme's `#7aa2f7` caused
+  `install_rejected reason=invalid_config`. `tests/compat_lua_adapter.rs`
+  covers hex acceptance and invalid forms. `./lab/run shell -- cargo test
+  --test compat_lua_adapter` **87 passed / 0 failed** (10.55 s),
+  `./lab/run budget` **PASS** (`budget_source_total_sloc=52365/52400`,
+  `budget_deployment_sloc=72560/72600`, deployment stripped 6,573,088 B,
+  ready RSS 5,876 KiB, idle 0 ns/0 ctx, `budget_verdict=PASS`),
+  `deploy/validate.sh` **PASS=48 FAIL=0** (static).
+- **Non-claims / remaining gaps.** Not differential parity (Atlas remains 0
+  Verified; no reference comparison run). Not physical GPU/DRM/input/seat/
+  login certification: viewer is QEMU VNC into a disposable TCG guest with
+  cage as an external nested viewer host (Pikes still lacks a production
+  direct DRM/KMS presenter). No browser noVNC viewer (Python-free constraint).
+  D-Bus/PipeWire/notifications/portals/systemd/uwsm/PAM services and full
+  wallpaper assets are not staged; shell logs those missing services and
+  absent Python collectors. Input routing is exposed through QEMU VNC but
+  was not independently automated in this entry.
+- **Reverse if:** the deployment is cited as differential/visual/performance
+  parity or physical-certification evidence; the session returns to `/tmp`
+  runtimes or root desktop; Python or waybar/gpsd re-enters the closure; or
+  adapter/shell runtime environments diverge again.

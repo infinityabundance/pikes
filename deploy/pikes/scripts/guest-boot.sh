@@ -1,57 +1,121 @@
 #!/bin/sh
 # Pikes standalone desktop guest boot script. Runs as root inside the
 # disposable QEMU TCG guest with no host device/display/input/network. Starts
-# the pinned cage 0.3.1 wlroots viewer host on virtio-gpu/llvmpipe; cage runs
-# exactly one fullscreen client, the Pikes desktop session, which connects its
-# replaceable nested presentation worker to the cage viewer and starts the
-# unmodified pinned Omarchy v4.6.3 Quickshell shell through Pikes-native
-# compatibility adapters. There is no Hyprland binary or package in this image.
+# the pinned cage 0.3.1 wlroots viewer host on virtio-gpu/llvmpipe as the
+# unprivileged desktop user; cage runs exactly one fullscreen client, the Pikes
+# desktop session, which connects its replaceable nested presentation worker to
+# the cage viewer and starts the unmodified pinned Omarchy v4.6.3 Quickshell
+# shell through Pikes-native compatibility adapters. There is no Hyprland
+# binary or package in this image.
+#
+# The desktop uses a standard session runtime layout:
+#   user             = pikes (uid 1000, gid 1000)
+#   HOME             = /mnt/state/home (persisted state volume)
+#   XDG_RUNTIME_DIR  = /run/user/1000 (private 0700 tmpfs user runtime dir)
 set -u
 
 STATE=/mnt/state
 EVIDENCE=/mnt/evidence
+DESKTOP_UID=1000
+DESKTOP_GID=1000
+RUNTIME=/run/user/$DESKTOP_UID
 say() { printf 'PIKES-DESKTOP: %s\n' "$*"; }
 ev() {
     printf '%s\n' "$*" >> "$EVIDENCE/observation.txt" 2>/dev/null || true
     say "$*"
 }
 
-mkdir -p "$STATE/home" "$STATE/run" "$STATE/cache" "$STATE/state" "$STATE/data" \
+mkdir -p "$STATE/home" "$STATE/cache" "$STATE/state" "$STATE/data" \
     "$STATE/tmp" "$EVIDENCE" 2>/dev/null || true
 if [ ! -w "$STATE" ]; then
-    STATE=/tmp
-    mkdir -p "$STATE/home" "$STATE/run" "$STATE/cache" "$STATE/state" "$STATE/data" "$STATE/tmp"
+    STATE=/run/pikes-state
+    mkdir -p "$STATE/home" "$STATE/cache" "$STATE/state" "$STATE/data" "$STATE/tmp"
 fi
 if [ ! -w "$EVIDENCE" ]; then
-    EVIDENCE=/tmp/evidence
+    EVIDENCE=/run/pikes-evidence
     mkdir -p "$EVIDENCE"
 fi
+rm -f "$EVIDENCE"/* 2>/dev/null || true
 : > "$EVIDENCE/observation.txt" 2>/dev/null || true
+rm -f "$EVIDENCE/session-ready" 2>/dev/null || true
+chown "$DESKTOP_UID:$DESKTOP_GID" "$EVIDENCE/observation.txt" 2>/dev/null || true
+
+mkdir -p /run/user 2>/dev/null || true
+chown 0:0 /run/user 2>/dev/null || true
+chmod 755 /run/user 2>/dev/null || true
+rm -rf "$RUNTIME" 2>/dev/null || true
+mkdir -p "$RUNTIME"
+chown "$DESKTOP_UID:$DESKTOP_GID" "$RUNTIME"
+chmod 700 "$RUNTIME"
+chmod 1777 /tmp /dev/shm 2>/dev/null || true
 
 export HOME="$STATE/home"
 export XDG_CONFIG_HOME="$HOME/.config"
 export XDG_STATE_HOME="$HOME/.local/state"
 export XDG_DATA_HOME="$HOME/.local/share"
 export XDG_CACHE_HOME="$HOME/.cache"
-export XDG_RUNTIME_DIR="$STATE/run"
-export TMPDIR="$STATE/tmp"
+export XDG_RUNTIME_DIR="$RUNTIME"
+export TMPDIR="$HOME/tmp"
 export XDG_DATA_DIRS=/usr/local/share:/usr/share
 export OMARCHY_PATH=/usr/share/omarchy
-export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/usr/share/omarchy/bin
+export PATH="$HOME/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/usr/share/omarchy/bin"
 export LANG=C.UTF-8 LC_ALL=C.UTF-8 TERM=xterm-256color
 unset WAYLAND_DISPLAY DISPLAY WAYLAND_SOCKET HYPRLAND_INSTANCE_SIGNATURE || true
 
-mkdir -p "$HOME/.config/hypr" "$XDG_STATE_HOME/omarchy/current/theme" "$XDG_CACHE_HOME" "$XDG_DATA_HOME"
-if [ -d /usr/share/omarchy/config/hypr ]; then
-    cp -a /usr/share/omarchy/config/hypr/. "$HOME/.config/hypr/" 2>/dev/null || true
+mkdir -p "$HOME/.local/bin" "$HOME/.config" "$XDG_STATE_HOME/omarchy/current/theme" \
+    "$XDG_CACHE_HOME" "$XDG_DATA_HOME" "$TMPDIR"
+if [ -d /usr/share/omarchy/config ]; then
+    cp -a /usr/share/omarchy/config/. "$HOME/.config/" 2>/dev/null || true
 fi
 if [ -f /usr/share/omarchy/default/xdg-terminal-exec/hyprland-xdg-terminals.list ]; then
     cp -L /usr/share/omarchy/default/xdg-terminal-exec/hyprland-xdg-terminals.list \
         "$HOME/.config/xdg-terminals.list" 2>/dev/null || true
 fi
-if [ -f /usr/share/omarchy/themes/tokyo-night/colors.toml ]; then
-    cp /usr/share/omarchy/themes/tokyo-night/colors.toml "$XDG_STATE_HOME/omarchy/current/theme/colors.toml"
-    printf 'tokyo-night\n' > "$XDG_STATE_HOME/omarchy/current/theme.name"
+THEME_SRC=/usr/share/omarchy/themes/tokyo-night
+THEME_STATE="$XDG_STATE_HOME/omarchy/current"
+if [ -f "$THEME_SRC/colors.toml" ]; then
+    rm -rf "$THEME_STATE/theme" "$THEME_STATE/next-theme"
+    mkdir -p "$THEME_STATE/theme" "$THEME_STATE/next-theme"
+    cp -a "$THEME_SRC/." "$THEME_STATE/theme/" 2>/dev/null || true
+    cp -a "$THEME_SRC/." "$THEME_STATE/next-theme/" 2>/dev/null || true
+    printf 'tokyo-night\n' > "$THEME_STATE/theme.name"
+fi
+cat > "$HOME/.local/bin/uwsm-app" <<'UWSM_EOF'
+#!/bin/sh
+while [ $# -gt 0 ]; do
+    case "$1" in
+        -p) shift 2 ;;
+        --) shift; break ;;
+        -*) shift ;;
+        *) break ;;
+    esac
+done
+exec "$@"
+UWSM_EOF
+chmod 755 "$HOME/.local/bin/uwsm-app"
+chown -R "$DESKTOP_UID:$DESKTOP_GID" "$HOME" 2>/dev/null || true
+
+if [ -x /usr/share/omarchy/bin/omarchy-theme-set-templates ] && [ -d "$THEME_STATE/next-theme" ]; then
+    env HOME="$HOME" XDG_RUNTIME_DIR="$RUNTIME" XDG_CONFIG_HOME="$XDG_CONFIG_HOME" \
+        XDG_STATE_HOME="$XDG_STATE_HOME" XDG_DATA_HOME="$XDG_DATA_HOME" \
+        XDG_CACHE_HOME="$XDG_CACHE_HOME" OMARCHY_PATH="$OMARCHY_PATH" PATH="$PATH" \
+        LANG="$LANG" LC_ALL="$LC_ALL" \
+        /usr/sbin/setpriv --reuid="$DESKTOP_UID" --regid="$DESKTOP_GID" --clear-groups \
+        /usr/bin/bash /usr/share/omarchy/bin/omarchy-theme-set-templates \
+        > "$EVIDENCE/theme-templates.log" 2>&1 || true
+    cp -a "$THEME_STATE/next-theme/." "$THEME_STATE/theme/" 2>/dev/null || true
+    rm -rf "$THEME_STATE/next-theme"
+    chown -R "$DESKTOP_UID:$DESKTOP_GID" "$THEME_STATE" 2>/dev/null || true
+fi
+if [ -x /usr/share/omarchy/bin/omarchy-font-set ]; then
+    env HOME="$HOME" XDG_RUNTIME_DIR="$RUNTIME" XDG_CONFIG_HOME="$XDG_CONFIG_HOME" \
+        XDG_STATE_HOME="$XDG_STATE_HOME" XDG_DATA_HOME="$XDG_DATA_HOME" \
+        XDG_CACHE_HOME="$XDG_CACHE_HOME" OMARCHY_PATH="$OMARCHY_PATH" PATH="$PATH" \
+        LANG="$LANG" LC_ALL="$LC_ALL" OMARCHY_FONT_HEADLESS=1 \
+        /usr/sbin/setpriv --reuid="$DESKTOP_UID" --regid="$DESKTOP_GID" --clear-groups \
+        /usr/bin/bash /usr/share/omarchy/bin/omarchy-font-set "JetBrainsMono Nerd Font" \
+        > "$EVIDENCE/font-set.log" 2>&1 || true
+    ev "font_alias=$(env HOME="$HOME" XDG_CONFIG_HOME="$XDG_CONFIG_HOME" fc-match monospace -f '%{family[0]}' 2>/dev/null || echo unknown)"
 fi
 
 [ -e /dev/ptmx ] || mknod /dev/ptmx c 5 2 2>/dev/null || true
@@ -95,7 +159,12 @@ if [ -z "$DRM_CARD" ]; then
     done
 fi
 export AQ_DRM_DEVICES="${DRM_CARD:-}"
-ev "drm_selected=${DRM_CARD:-none}"
+for node in /dev/dri/card* /dev/dri/renderD*; do
+    [ -e "$node" ] || continue
+    chown "root:$DESKTOP_GID" "$node" 2>/dev/null || true
+    chmod 660 "$node" 2>/dev/null || true
+done
+ev "drm_selected=${DRM_CARD:-none} node_access=root:$DESKTOP_GID:660"
 ev "omarchy_release=$(cat /etc/pikes-omarchy-release 2>/dev/null || echo unknown)"
 ev "pikes_binary_sha256=$(sha256sum /usr/bin/pikes 2>/dev/null | awk '{print $1}')"
 ev "quickshell_version=$(quickshell --version 2>&1 | head -n1)"
@@ -105,8 +174,10 @@ ev "compositor_engine=pikes-nested-presenter-via-cage-viewer"
 ev "reference_compositor_runtime_dependency=none"
 ev "viewer=qemu-vnc-localhost"
 ev "launcher_path=direct_quickshell_launch"
+ev "session_user=pikes uid=$DESKTOP_UID gid=$DESKTOP_GID"
+ev "xdg_runtime_dir=$RUNTIME owner=$(stat -c '%u' "$RUNTIME") mode=$(stat -c '%a' "$RUNTIME")"
 
-seatd -l info > /tmp/seatd.log 2>&1 &
+seatd -u pikes -g pikes -l info > "$EVIDENCE/seatd.log" 2>&1 &
 seatd_pid=$!
 i=0
 while [ "$i" -lt 20 ]; do
@@ -114,32 +185,30 @@ while [ "$i" -lt 20 ]; do
     sleep 1
     i=$((i + 1))
 done
-ev "seatd_socket=$([ -S /run/seatd.sock ] && echo ready || echo missing) pid=$seatd_pid"
+ev "seatd_socket=$([ -S /run/seatd.sock ] && echo ready || echo missing) owner=$(stat -c '%u:%g' /run/seatd.sock 2>/dev/null || echo none) pid=$seatd_pid"
 
-mkdir -p /tmp/viewer-run /tmp/pikes-run /tmp/bin
-chmod 700 /tmp/viewer-run /tmp/pikes-run 2>/dev/null || true
-if [ -x /usr/bin/pikes-compat-hypr ]; then
-    ln -sf /usr/bin/pikes-compat-hypr /tmp/bin/hyprctl
-fi
-cat > /tmp/bin/uwsm-app <<'UWSM_EOF'
-#!/bin/sh
-while [ $# -gt 0 ]; do
-    case "$1" in
-        -p) shift 2 ;;
-        --) shift; break ;;
-        -*) shift ;;
-        *) break ;;
-    esac
-done
-exec "$@"
-UWSM_EOF
-chmod 755 /tmp/bin/uwsm-app
-export PATH="/tmp/bin:$PATH"
 export PIKES_EVIDENCE="$EVIDENCE"
-
-cage -- /opt/pikes/scripts/viewer-session.sh > /tmp/cage.log 2>&1 &
+env HOME="$HOME" XDG_RUNTIME_DIR="$RUNTIME" XDG_CONFIG_HOME="$XDG_CONFIG_HOME" \
+    XDG_STATE_HOME="$XDG_STATE_HOME" XDG_DATA_HOME="$XDG_DATA_HOME" \
+    XDG_CACHE_HOME="$XDG_CACHE_HOME" TMPDIR="$TMPDIR" \
+    XDG_DATA_DIRS="$XDG_DATA_DIRS" OMARCHY_PATH="$OMARCHY_PATH" \
+    PATH="$PATH" LANG="$LANG" LC_ALL="$LC_ALL" TERM="$TERM" \
+    PIKES_EVIDENCE="$EVIDENCE" \
+    GALLIUM_DRIVER="$GALLIUM_DRIVER" MESA_LOADER_DRIVER_OVERRIDE="$MESA_LOADER_DRIVER_OVERRIDE" \
+    LIBGL_DRIVERS_PATH="$LIBGL_DRIVERS_PATH" \
+    __EGL_VENDOR_LIBRARY_FILENAMES="$__EGL_VENDOR_LIBRARY_FILENAMES" \
+    WLR_RENDERER="$WLR_RENDERER" WLR_BACKENDS="$WLR_BACKENDS" \
+    WLR_LIBINPUT_NO_DEVICES="$WLR_LIBINPUT_NO_DEVICES" \
+    LIBSEAT_BACKEND="$LIBSEAT_BACKEND" SEATD_SOCK="$SEATD_SOCK" \
+    XDG_SESSION_TYPE="$XDG_SESSION_TYPE" XDG_CURRENT_DESKTOP="$XDG_CURRENT_DESKTOP" \
+    XDG_SESSION_DESKTOP="$XDG_SESSION_DESKTOP" \
+    QT_QPA_PLATFORM="$QT_QPA_PLATFORM" QT_QUICK_BACKEND="$QT_QUICK_BACKEND" \
+    QT_LOGGING_RULES="$QT_LOGGING_RULES" NO_AT_BRIDGE="$NO_AT_BRIDGE" \
+    AQ_DRM_DEVICES="$AQ_DRM_DEVICES" \
+    /usr/sbin/setpriv --reuid="$DESKTOP_UID" --regid="$DESKTOP_GID" --clear-groups \
+    cage -- /opt/pikes/scripts/viewer-session.sh > "$EVIDENCE/cage.log" 2>&1 &
 cage_pid=$!
-ev "viewer_pid=$cage_pid viewer_backend=cage-wlroots-headless-or-drm"
+ev "viewer_pid=$cage_pid viewer_backend=cage-wlroots-drm-seatd user=$DESKTOP_UID runtime_dir=$RUNTIME"
 ev "result=RAN"
 ev "backend=qemu-tcg-virtio-gpu-llvmpipe-pikes-standalone"
 
@@ -149,14 +218,13 @@ cleanup() {
 trap cleanup EXIT TERM INT
 
 i=0
-while [ "$i" -lt 180 ]; do
-    [ -S /tmp/pikes-run/wayland-0 ] && [ -S /tmp/pikes-run/ctl.sock ] && break
-    [ -S /mnt/evidence/session-ready ] && break
+while [ "$i" -lt 600 ]; do
+    [ -f "$EVIDENCE/session-ready" ] && break
     kill -0 "$cage_pid" 2>/dev/null || break
     sleep 0.5
     i=$((i + 1))
 done
-ev "session_ready=$([ -S /tmp/pikes-run/ctl.sock ] && echo yes || echo no) wait_halfs=$i"
+ev "session_ready=$([ -f "$EVIDENCE/session-ready" ] && echo yes || echo no) ctl_socket=$([ -S "$RUNTIME/ctl.sock" ] && echo yes || echo no) wait_halfs=$i"
 while kill -0 "$cage_pid" 2>/dev/null; do
     sleep 5
 done
