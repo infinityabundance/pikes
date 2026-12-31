@@ -1150,3 +1150,17 @@ D239 and `docs/contracts.md` §134. Non-claims: the reviewer-reported 1080p
 ~4.1 MB→2.2 KB result is unverified in the Pikes lab; no physical/GPU/DRM/
 seat/Hyprland differential claim; mapped/arena/output/internal/lock remain
 full; no DMA-BUF path; Compatibility Atlas unchanged.
+
+## 24. D240 consumer IPC inventory and plain-query closure
+
+D240 changes no rendering, snapshot, composition or publication path; it adds
+consumer-level IPC request forms and an honest provenance-cited inventory in
+the external compatibility adapter. No steady-state performance claim is made
+from this increment. Measured deployment resource effect is neutral-to-smaller:
+authority stripped 4,688,800 B unchanged, Hypr adapter 690,152 B (from 692,680
+B after consolidation), deployment stripped 6,573,040 B (from 6,575,568 B),
+ready RSS 5,700/6,144 KiB (budget), idle 0 ns / 0 context switches, deps
+64/70/125. Validation artifacts: `budget-1798703057` PASS,
+`footprint-1798703093` `budget_verdict=yes`, full suite `test-1798701587`
+995/0/61, working-day 36/11/6/0, omarchy 10/0 x3. See `docs/decisions.md`
+D240, `docs/evidence.md` D240 and `docs/contracts.md` §135.

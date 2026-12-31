@@ -19544,3 +19544,90 @@ Omarchy edit, no diagnose schema change (`field_count=76`), no minification.
   validated surface-local rows or uses a mismatched owned buffer; the
   reported copy bytes/snapshot counters are not truthful; or a budget ceiling
   or test is weakened/minified/auto-raised to claim success.
+
+## D240 — Consumer-level IPC request inventory, plain-query/dispatch closure and honest Atlas dimensions
+
+- **Decision.** Close the reviewer's D221/D235 request-inventory gap without
+  inventing a baseline: keep the recorded unpublished D221 36/65 audit as
+  metadata only in `lab/compat-requirements/ipc-request-coverage.tsv`, and add
+  an independent consumer-level inventory
+  `lab/compat-requirements/ipc-consumer-requests.tsv`. It enumerates 65
+  distinct Hyprland IPC request forms used by the pinned Omarchy Quattro v4.6.3
+  fixture and Quickshell 0.3.2, with 113 exact `/usr/share/omarchy/...:line`
+  citations verified by `lab/ipc_consumer_audit.sh` (POSIX sh/awk, no Python).
+  The file explicitly records `reviewer_baseline_reconstructed=no` and
+  `consumer_inventory_is_upstream_inventory=no`; it is not substituted for the
+  separate pinned 38-command upstream inventory and makes no differential-parity
+  claim. Classifications are seven-way (`Verified parity`, `Implemented`,
+  `Partial`, `Missing`, `Environment blocked`, `Unverified`, `Not applicable`),
+  with implementation and environment as orthogonal fields and separate
+  CLI/response/compositor/Lua/companion dimensions. Current honest counts: 41
+  Implemented, 9 Partial, 15 Missing (3 also Environment blocked), 0 Verified
+  parity. `hyprsunset` remains Missing **and** Environment blocked.
+- **Adapter behavior added (outside the authority).** The Hyprland IPC
+  adapter now serves plain `monitors`/`monitors all`, `activewindow`, `devices`
+  and `plugin list`/`plugin list -j`, `j/monitors all`, `j/locked`/`locked`, and
+  answers lock-sensitive monitor/device queries from live authority state with
+  bounded `err ... unavailable` logging. The hyprctl shim accepts the matching
+  plain/monitors-all forms. Dispatch adds typed fullscreen `mode =
+  fullscreen|maximized` with optional `action = toggle|set|unset` (no-action
+  fullscreen keeps the existing toggle), bounded no-option
+  `hl.dsp.exec_cmd("<command>")`/legacy `exec <command>` via authority
+  `session-exec <hex>`, legacy `workspace <slot>` and `focuswindow
+  address:<hex>` reuse of existing typed actions, and `hl.dsp.exit()` ->
+  authority `quit`. Option objects on exec_cmd and malformed forms remain
+  rejected; while locked only the exact stock shell-launcher dispatch may reach
+  the authority, and a focused test asserts `exec_cmd`, legacy `exec` and
+  `exit` are refused while locked with no command spawned. The same-UID local
+  IPC contract is unchanged: a local process able to connect already speaks the
+  session control protocol; the adapter still never parses or invokes a shell
+  itself. No authority code, dependency, diagnose field (`field_count=76`) or
+  stock Omarchy file changed.
+- **Residual gaps kept explicit.** `binds`, extended `input:*` getoption,
+  keyword mutations, `seterror`, `hyprsunset` gamma/CTM + companion,
+  `switchxkblayout`, `eval hl.env`/`hl.monitor`/`hl.config`/`hl.window_rule`,
+  `relative=false` resize, `relative=true` floating move, `pid:`/`class:` close
+  selectors and fullscreen_state beyond the closed internal=0 subset remain
+  Missing/Partial in the inventory. The 38-command upstream tracker is updated
+  truthfully to 12 answered / 4 partial / 22 not answered; the recorded D221
+  36/65 baseline metadata is unchanged. Zero differential parity is claimed.
+- **Test synchronization correction.** `tests/omarchy_court.rs` now uses the
+  D240 option-object refusal form instead of the now-supported simple
+  `exec_cmd` form, and waits for the pinned shell's asynchronous fullscreen-off
+  notification-surface remap (100 ms event debounce + IPC refresh + 250 ms
+  settle) to leave the authority shell state stable before taking the refusal
+  baseline. This removes the observed intermittent baseline/snapshot race
+  without weakening any assertion or fixed test count.
+- **Budget rationale (deliberate measured revision, authority firmly
+  unchanged).** Consolidation first removed duplicate adapter formatting,
+  event-loop and field-validation lines (13,119 -> 13,073) and shared live
+  monitor/device responses. The required consumer request closure leaves
+  adapter Rust **13,080/13,200 SLOC** (was 12,950; +120 headroom ~0.9%) and
+  deployment **72,216/72,400 SLOC** (was 72,150; +184 headroom ~0.25%);
+  authority remains **52,234/52,250** in 52 files, renderer 2,397/2,400,
+  nested presenter 1,339/1,365, Lua shim 2,201/2,250 and client presentation
+  3,166/3,300. Released binaries shrank after consolidation: authority
+  stripped 4,688,800/4,692,000 B, Lua adapter 1,194,088/1,220,000 B, Hypr
+  adapter 690,152/695,800 B, deployment 6,573,040/6,576,000 B; ready RSS
+  5,700/6,144 KiB; deps 64/70/125. No code moved, excluded, minified,
+  compressed or obfuscated, and no test or existing ceiling was weakened.
+- **Validation (sequential bounded lab; oom_kill=0, swap 0, 2 CPUs, 256 PIDs).**
+  `doctor-1798701060` PASS; `fmt-fix-1798701415`/`-1798701560`/
+  `-1798702230`/`-1798702730`/`-1798703205` PASS; `clippy-1798701579`/
+  `-1798703213` PASS; audit `ipc_consumer_audit rows=65 citations=113
+  verdict=PASS`; focused `shell-1798701564` bin pikes-compat-hypr 31/0 +
+  hypr_ipc_adapter 34/0; `test-1798703219` (and `-1798701587`) **995 passed /
+  0 failed / 61 ignored across 70 blocks**;
+  `working-day-court-1798701668` **36 PASS / 11 SKIP / 6 BLOCKED / 0 FAIL
+  across 53**; `omarchy-court-1798702734`/`-1798702823`/`-1798702911` three
+  consecutive **10/0** after the notification-remap synchronisation fix;
+  `usability-court-1798703004` PASS; `lock-court-1798703017` 4/0;
+  `lua-adapter-court-1798703023` 7/0; `resolution-court-1798703044` 2/0;
+  `budget-1798703057` PASS and `footprint-1798703093` `budget_verdict=yes`.
+- **Reverse if:** the consumer inventory claims to reconstruct the unpublished
+  D221 set or claims differential parity without the pinned oracle; a cited
+  fixture line is missing/manufactured; an unsupported request/option is
+  accepted or returns `ok` without observable effect; locked dispatch can spawn
+  a command or change state; plain monitor/device replies use stale lock
+  state; a budget ceiling is raised without measured rationale; or the
+  omarchy-court synchronization is weakened to hide a real compositor defect.

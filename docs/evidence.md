@@ -18355,3 +18355,66 @@ no host devices, no Python). Artifacts are fresh under `lab/artifacts/`.
   (Scene/Hello, GL worker, guest DRM worker full); no DMA-BUF/GPU-native
   path; no physical/GPU/DRM/seat/Hyprland differential claim; 1080p reviewer
   result unverified; Compatibility Atlas unchanged (internal IPC bump only).
+
+## D240 — Consumer-level IPC inventory, plain queries and dispatch closure
+
+- **Scope.** Added independent provenance-cited consumer request inventory
+  (`lab/compat-requirements/ipc-consumer-requests.tsv`, 65 rows, 113 verified
+  fixture citations) and `lab/ipc_consumer_audit.sh`; updated the pinned
+  38-command upstream tracker to 12 answered / 4 partial / 22 not answered
+  while preserving its recorded 36/65 D221 baseline metadata; implemented
+  plain/query and typed dispatch forms in the external Hyprland adapter only
+  (no authority change, no dependency, no schema change); added honest locked
+  exec refusal and inventory schema tests; corrected the omarchy-court
+  notification-remap synchronization without weakening assertions.
+- **Inventory honesty.** `ipc_consumer_audit rows=65 citations=113
+  verdict=PASS`. Counts: 41 Implemented, 9 Partial, 15 Missing, 3 Missing rows
+  also Environment blocked (`hyprsunset` temperature/temperature K/identity),
+  0 Verified parity. The file states `reviewer_baseline_reconstructed=no` and
+  `consumer_inventory_is_upstream_inventory=no`; it is not an exact
+  reconstruction of the unpublished D221 65-request set. `binds`, extended
+  input getoption, keyword, seterror, hyprsunset, switchxkblayout, eval env/
+  monitor/config/window_rule, relative resize/move and pid/class close selectors
+  remain Missing/Partial.
+- **Code/tests.** `src/compat_adapter/hypr_ipc.rs` (plain monitors/
+  activewindow/devices/plugin list/locked, fullscreen action modes, simple
+  exec_cmd/exec/exit/legacy workspace+focuswindow, focused-window and
+  monitor-metric/field-check consolidation); `src/compat_adapter/hyprctl.rs`
+  (plain monitors/all/activewindow/devices parsing and shared keymap formatting);
+  `src/bin/pikes-compat-hypr.rs` (live monitor/device responses and shim
+  forwarding); `tests/hypr_ipc_adapter.rs` (plain query/plugin/locked/exec
+  real-effect and locked refusal tests; 34/0); `tests/working_day_court.rs`
+  (honest inventory schema/provenance test; upstream counts 12/4/22);
+  `tests/omarchy_court.rs` (option-object refusal and state-stable remap
+  synchronization).
+- **Measured validation (sequential bounded lab; oom_kill=0, swap 0, 2 CPUs,
+  256 PIDs).** `doctor-1798701060` PASS; `fmt-fix-1798701415`/
+  `-1798701560`/`-1798702230`/`-1798702730`/`-1798703205` PASS;
+  `clippy-1798701579`/`-1798703213` PASS; focused `shell-1798701564` bin
+  pikes-compat-hypr 31/0 + hypr_ipc_adapter 34/0; `test-1798703219` (and
+  `-1798701587`) **995 passed / 0 failed / 61 ignored across 70 blocks**
+  (71-88 s); `working-day-court-1798701668` **36 PASS / 11 SKIP / 6
+  BLOCKED / 0 FAIL across 53** (27.7 s); `omarchy-court-1798702734`/
+  `-1798702823`/`-1798702911` three consecutive **10/0** (82-88 s);
+  `usability-court-1798703004` PASS (8.8 s); `lock-court-1798703017` 4/0;
+  `lua-adapter-court-1798703023` 7/0; `resolution-court-1798703044` 2/0;
+  `budget-1798703057` PASS; `footprint-1798703093` `budget_verdict=yes`.
+- **Budget/footprint.** Authority **52,234/52,250 SLOC** unchanged in 52 files;
+  renderer 2,397/2,400; nested 1,339/1,365; adapter Rust **13,080/13,200**;
+  Lua shim 2,201/2,250; client presentation 3,166/3,300; deployment
+  **72,216/72,400** SLOC. Deliberate measured revisions: adapter 12,950 ->
+  13,200 and deployment 72,150 -> 72,400 for required consumer request closure
+  after consolidation (no compression/relocation); authority ceiling firm.
+  Stripped binaries: authority 4,688,800/4,692,000 B; Lua adapter
+  1,194,088/1,220,000 B; Hypr adapter 690,152/695,800 B; deployment
+  6,573,040/6,576,000 B (shrank from 6,575,568 after consolidation); ready RSS
+  5,700/6,144 KiB (budget), 5,584/6,144 KiB (footprint baseline); idle 0 ns /
+  0 context switches; deps 64/70/125; `prod_diagnose_bytes=1815`;
+  `field_count=76`; all `oom_kill=0`.
+- **Non-claims and gaps.** No pinned Hyprland differential oracle exists (0
+  Verified parity); `hyprsunset` companion/gamma/CTM absent; `binds`,
+  `switchxkblayout`, eval monitor/config/window_rule/env, keyword/seterror and
+  relative resize/move remain open; no physical GPU/DRM/seat/login/PAM or
+  input-to-photon claim; no performance-superiority claim from this increment
+  (no rendering path changed). Details in `docs/decisions.md` D240,
+  `docs/contracts.md` §135 and `docs/compatibility-audit.md` D240.

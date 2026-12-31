@@ -14621,12 +14621,166 @@ fn ipc_request_coverage_baseline_is_internally_consistent() {
     assert_eq!(partial, number("pinned_source_partial"));
     assert_eq!(not_answered, number("pinned_source_not_answered"));
     assert_eq!(answered + partial + not_answered, rows.len());
-    assert_eq!(answered, 10);
+    assert_eq!(answered, 12);
     assert_eq!(partial, 4);
-    assert_eq!(not_answered, 24);
+    assert_eq!(not_answered, 22);
     assert_eq!(
         metadata.get("pinned_source_commit").map(String::as_str),
         Some("11cbc6c577b84ffb1edf4df3fc5b6128c3ae6947")
+    );
+}
+
+const IPC_CONSUMER_REQUESTS: &str =
+    include_str!("../lab/compat-requirements/ipc-consumer-requests.tsv");
+const IPC_CONSUMER_HEADER: [&str; 13] = [
+    "id",
+    "syntax",
+    "provenance",
+    "classification",
+    "implementation",
+    "environment",
+    "cli_parse",
+    "response_format",
+    "compositor_behavior",
+    "lua_semantics",
+    "companion_integration",
+    "evidence",
+    "note",
+];
+
+#[test]
+fn ipc_consumer_inventory_is_honest_and_provenance_cited() {
+    let mut metadata: BTreeMap<String, String> = BTreeMap::new();
+    let mut saw_header = false;
+    let mut ids: Vec<String> = Vec::new();
+    let mut classifications: BTreeMap<String, usize> = BTreeMap::new();
+    let fixture = Path::new("/usr/share/omarchy");
+    for (index, raw) in IPC_CONSUMER_REQUESTS.lines().enumerate() {
+        let line_no = index + 1;
+        if let Some(rest) = raw.strip_prefix("#   ") {
+            if let Some((key, value)) = rest.split_once('=') {
+                metadata.insert(key.trim().to_string(), value.trim().to_string());
+            }
+            continue;
+        }
+        if raw.trim().is_empty() || raw.starts_with('#') {
+            continue;
+        }
+        let fields: Vec<&str> = raw.split('\t').collect();
+        assert_eq!(
+            fields.len(),
+            IPC_CONSUMER_HEADER.len(),
+            "line {line_no}: expected {} tab-separated fields: {raw:?}",
+            IPC_CONSUMER_HEADER.len()
+        );
+        if !saw_header {
+            assert_eq!(fields, IPC_CONSUMER_HEADER, "unexpected consumer header");
+            saw_header = true;
+            continue;
+        }
+        let (id, syntax, provenance, classification, implementation, environment) = (
+            fields[0], fields[1], fields[2], fields[3], fields[4], fields[5],
+        );
+        assert!(
+            id.starts_with('Q') && id.len() == 3 && id[1..].bytes().all(|b| b.is_ascii_digit()),
+            "line {line_no}: invalid inventory id {id:?}"
+        );
+        assert!(
+            !syntax.is_empty() && syntax.len() <= 160,
+            "line {line_no}: {id} requires bounded syntax"
+        );
+        assert!(
+            !provenance.is_empty() && !fields[11].is_empty() && !fields[12].is_empty(),
+            "line {line_no}: {id} requires provenance/evidence/note"
+        );
+        match classification {
+            "Verified parity" => assert_eq!(implementation, "Implemented"),
+            "Implemented" => assert_eq!(implementation, "Implemented"),
+            "Partial" => assert_eq!(implementation, "Partial"),
+            "Missing" => assert_eq!(implementation, "Missing"),
+            "Unverified" => assert!(matches!(
+                implementation,
+                "Partial" | "Missing" | "Not applicable"
+            )),
+            "Environment blocked" => assert_eq!(environment, "Environment blocked"),
+            "Not applicable" => assert_eq!(implementation, "Not applicable"),
+            other => panic!("line {line_no}: {id} unknown classification {other:?}"),
+        }
+        assert!(
+            matches!(environment, "Not applicable" | "Environment blocked"),
+            "line {line_no}: {id} unknown environment {environment:?}"
+        );
+        for dimension in &fields[6..11] {
+            assert!(
+                matches!(*dimension, "yes" | "partial" | "no" | "blocked" | "n/a"),
+                "line {line_no}: {id} unknown dimension {dimension:?}"
+            );
+        }
+        for token in provenance.split(';') {
+            let token = token.trim();
+            assert!(
+                !token.is_empty(),
+                "line {line_no}: {id} empty provenance token"
+            );
+            if let Some(spec) = token.strip_prefix("/usr/share/omarchy/") {
+                let (file, line) = spec.rsplit_once(':').unwrap_or_else(|| {
+                    panic!("line {line_no}: {id} citation missing :line: {token}")
+                });
+                let line: usize = line.parse().unwrap_or_else(|_| {
+                    panic!("line {line_no}: {id} non-numeric citation line: {token}")
+                });
+                assert!(line >= 1, "line {line_no}: {id} citation line 0: {token}");
+                if fixture.is_dir() {
+                    let text = fs::read_to_string(fixture.join(file)).unwrap_or_else(|_| {
+                        panic!("line {line_no}: {id} missing cited file: {token}")
+                    });
+                    assert!(
+                        line <= text.lines().count(),
+                        "line {line_no}: {id} citation outside file: {token}"
+                    );
+                }
+            } else {
+                assert!(
+                    token.starts_with("runtime:"),
+                    "line {line_no}: {id} unrecognised provenance token: {token}"
+                );
+            }
+        }
+        ids.push(id.to_string());
+        *classifications
+            .entry(classification.to_string())
+            .or_insert(0) += 1;
+    }
+    assert!(saw_header, "consumer inventory missing header");
+    assert!(
+        ids.len() >= 65,
+        "consumer inventory must retain all 65 candidate rows"
+    );
+    let mut sorted = ids.clone();
+    sorted.sort();
+    sorted.dedup();
+    assert_eq!(sorted, ids, "consumer ids must be unique and sorted");
+    assert_eq!(
+        metadata
+            .get("reviewer_baseline_reconstructed")
+            .map(String::as_str),
+        Some("no"),
+        "consumer inventory must not claim to reconstruct the unpublished reviewer set"
+    );
+    assert_eq!(
+        metadata
+            .get("consumer_inventory_is_upstream_inventory")
+            .map(String::as_str),
+        Some("no")
+    );
+    assert_eq!(
+        metadata.get("pinned_omarchy_commit").map(String::as_str),
+        Some("470ba00c2fc246eaa5903863d9a81c48225687e1")
+    );
+    assert_eq!(
+        classifications.get("Verified parity").copied().unwrap_or(0),
+        0,
+        "no consumer row may claim differential parity without the pinned oracle"
     );
 }
 

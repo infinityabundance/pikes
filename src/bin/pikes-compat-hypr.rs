@@ -477,6 +477,39 @@ fn safe_authority_error(response: &str) -> String {
     }
 }
 
+fn monitor_response(runtime_dir: &Path, logger: &mut Logger, plain: Option<bool>) -> String {
+    match fetch_snapshot(runtime_dir) {
+        Ok(live) => match plain {
+            Some(all) => hypr::monitors_plain(&live, all),
+            None => hypr::monitors_json(&live),
+        },
+        Err(_) => {
+            logger.log("event monitors_unavailable");
+            "err monitors unavailable".to_string()
+        }
+    }
+}
+
+fn devices_response(runtime_dir: &Path, logger: &mut Logger, plain: bool) -> String {
+    match fetch_snapshot(runtime_dir) {
+        Ok(live) => {
+            let (layout, variant) = (
+                live.keymap_layout.as_deref(),
+                live.keymap_variant.as_deref(),
+            );
+            if plain {
+                hyprctl::devices_plain(layout, variant)
+            } else {
+                hyprctl::devices_json(layout, variant)
+            }
+        }
+        Err(_) => {
+            logger.log("event devices_unavailable");
+            "err devices unavailable".to_string()
+        }
+    }
+}
+
 fn handle_request(
     request: Request,
     snapshot: &Snapshot,
@@ -487,16 +520,12 @@ fn handle_request(
     Some(match request {
         Request::Reload => return None,
         Request::Status => hypr::status_json(),
-        Request::Monitors => match fetch_snapshot(&opts.runtime_dir) {
-            Ok(live) => hypr::monitors_json(&live),
-            Err(_) => {
-                logger.log("event monitors_unavailable");
-                "err monitors unavailable".to_string()
-            }
-        },
+        Request::Monitors => monitor_response(&opts.runtime_dir, logger, None),
+        Request::MonitorsPlain { all } => monitor_response(&opts.runtime_dir, logger, Some(all)),
         Request::Workspaces => hypr::workspaces_json(snapshot),
         Request::Clients => hypr::clients_json(snapshot),
         Request::ActiveWindow => hypr::active_window_json(snapshot),
+        Request::ActiveWindowPlain => hypr::active_window_plain(snapshot),
         Request::ActiveWorkspace => hypr::active_workspace_json(snapshot),
         Request::Layers => hypr::layers_json(snapshot),
         Request::Instances => hypr::instances_json(snapshot, &opts.signature),
@@ -509,16 +538,24 @@ fn handle_request(
                 "err option unavailable".to_string()
             }
         },
-        Request::Devices => match fetch_snapshot(&opts.runtime_dir) {
-            Ok(live) => hyprctl::devices_json(
-                live.keymap_layout.as_deref(),
-                live.keymap_variant.as_deref(),
-            ),
-            Err(_) => {
-                logger.log("event devices_unavailable");
-                "err devices unavailable".to_string()
+        Request::Devices => devices_response(&opts.runtime_dir, logger, false),
+        Request::DevicesPlain => devices_response(&opts.runtime_dir, logger, true),
+        Request::PluginList { json } => {
+            if json {
+                "[]".to_string()
+            } else {
+                "no plugins loaded".to_string()
             }
-        },
+        }
+        Request::Locked { json } => {
+            if json {
+                format!("{{\"locked\":{}}}", snapshot.locked)
+            } else if snapshot.locked {
+                "true".to_string()
+            } else {
+                "false".to_string()
+            }
+        }
         Request::GetProp { window, prop } => {
             hypr::getprop_response(snapshot, &window, prop).unwrap_or_else(|code| code.to_string())
         }
@@ -1576,7 +1613,7 @@ fn shim_request_bounded(
         }
     } else if out
         .iter()
-        .any(|byte| *byte != b'\n' && (*byte < 0x20 || *byte == 0x7f))
+        .any(|byte| *byte != b'\n' && *byte != b'\t' && (*byte < 0x20 || *byte == 0x7f))
     {
         return Err("response_invalid");
     }
@@ -1678,6 +1715,36 @@ fn shim_getoption(path: Option<&Path>, option: hyprctl::OptionName) -> Result<St
     }
 }
 
+fn shim_devices(instance: Option<&str>, plain: bool) -> Result<String, String> {
+    if shim_uses_adapter(instance) {
+        let path = shim_socket_path(instance, false).map_err(|code| code.to_string())?;
+        if plain {
+            shim_request_text(&path, "devices").map_err(|code| code.to_string())
+        } else {
+            let response = shim_request(&path, "j/devices").map_err(|code| code.to_string())?;
+            if response.starts_with('{') && response.ends_with('}') {
+                Ok(response)
+            } else {
+                Err(format!(
+                    "devices rejected: {}",
+                    hyprctl::bounded_text(&response, 160)
+                ))
+            }
+        }
+    } else {
+        let snapshot = shim_authority_snapshot()?;
+        let (layout, variant) = (
+            snapshot.keymap_layout.as_deref(),
+            snapshot.keymap_variant.as_deref(),
+        );
+        Ok(if plain {
+            hyprctl::devices_plain(layout, variant)
+        } else {
+            hyprctl::devices_json(layout, variant)
+        })
+    }
+}
+
 fn execute_shim(command: hyprctl::Command, instance: Option<&str>) -> Result<String, String> {
     let resolve =
         |discover: bool| shim_socket_path(instance, discover).map_err(|code| code.to_string());
@@ -1760,24 +1827,32 @@ fn execute_shim(command: hyprctl::Command, instance: Option<&str>) -> Result<Str
                 ))
             }
         }
-        hyprctl::Command::Devices => {
-            if shim_uses_adapter(instance) {
-                let path = resolve(false)?;
-                let response = shim_request(&path, "j/devices").map_err(|code| code.to_string())?;
-                if response.starts_with('{') && response.ends_with('}') {
+        hyprctl::Command::Devices => shim_devices(instance, false),
+        hyprctl::Command::DevicesPlain => shim_devices(instance, true),
+        hyprctl::Command::QueryPlain(query) => {
+            let path = resolve(false)?;
+            let request = match query {
+                hyprctl::Query::Monitors => "monitors",
+                hyprctl::Query::ActiveWindow => "activewindow",
+                _ => return Err("unsupported query".to_string()),
+            };
+            shim_request_text(&path, request).map_err(|code| code.to_string())
+        }
+        hyprctl::Command::MonitorsAll { json } => {
+            let path = resolve(false)?;
+            if json {
+                let response =
+                    shim_request(&path, "j/monitors all").map_err(|code| code.to_string())?;
+                if response.starts_with('[') {
                     Ok(response)
                 } else {
                     Err(format!(
-                        "devices rejected: {}",
+                        "query rejected: {}",
                         hyprctl::bounded_text(&response, 160)
                     ))
                 }
             } else {
-                let snapshot = shim_authority_snapshot()?;
-                Ok(hyprctl::devices_json(
-                    snapshot.keymap_layout.as_deref(),
-                    snapshot.keymap_variant.as_deref(),
-                ))
+                shim_request_text(&path, "monitors all").map_err(|code| code.to_string())
             }
         }
         hyprctl::Command::Query(query) => {

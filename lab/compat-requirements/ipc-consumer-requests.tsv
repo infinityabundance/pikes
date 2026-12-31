@@ -1,0 +1,105 @@
+# D240 consumer-level Hyprland IPC request inventory (independent candidate set).
+#
+# Independent enumeration of Hyprland IPC request forms used by the pinned
+# Omarchy Quattro v4.6.3 fixture (commit 470ba00c2fc246eaa5903863d9a81c48225687e1
+# at /usr/share/omarchy) and the pinned Quickshell 0.3.2 Hyprland integration.
+# Method: manual call-site enumeration across bin/, default/, shell/ and config/
+# with an exact fixture citation per row; variable arguments are normalised while
+# preserving request spelling, json/plain format and option form. Every citation
+# is checked by `lab/ipc_consumer_audit.sh` against the pinned fixture.
+#
+# This is NOT presented as an exact reconstruction of the D221 reviewer's
+# 65-request set (baseline 36 answered / 29 remaining), which was not published.
+# That recorded baseline remains metadata only in ipc-request-coverage.tsv and is
+# never substituted by the separate 38-command pinned-source inventory or by
+# this consumer-level inventory.
+#
+#   pinned_omarchy_commit=470ba00c2fc246eaa5903863d9a81c48225687e1
+#   pinned_quickshell=0.3.2
+#   inventory_method=manual-call-site-enumeration-with-fixture-citations
+#   reviewer_baseline_reconstructed=no
+#   consumer_inventory_is_upstream_inventory=no
+#
+# Classification (seven-way, matching the working-day manifest):
+#   Verified parity | Implemented | Partial | Missing | Environment blocked |
+#   Unverified | Not applicable
+# Implementation and environment are orthogonal: a row may carry a real
+# implementation gap AND an environment blocker without either concealing the
+# other. There are zero Verified parity rows because no pinned Hyprland
+# differential oracle exists in the bounded lab.
+#
+# Dimensions (closed set yes | partial | no | blocked | n/a): CLI argument
+# handling, response formatting, underlying compositor behaviour, Lua
+# configuration semantics and external companion integration. Request
+# acceptance alone is never parity; returning ok without the observable effect
+# never counts.
+#
+# status/classification: Verified parity | Implemented | Partial | Missing | Environment blocked | Unverified | Not applicable
+# implementation: Implemented | Partial | Missing | Not applicable
+# environment: Not applicable | Environment blocked
+id	syntax	provenance	classification	implementation	environment	cli_parse	response_format	compositor_behavior	lua_semantics	companion_integration	evidence	note
+Q01	j/status	runtime:Quickshell 0.3.2 Hyprland plugin status connection (omarchy-court socket trace)	Partial	Partial	Not applicable	yes	partial	yes	yes	n/a	src/compat_adapter/hypr_ipc.rs classify_request	closed static {"configProvider":"lua"}; full Hyprland status fields absent
+Q02	j/monitors	/usr/share/omarchy/bin/omarchy-windows-vm:1465	Implemented	Implemented	Not applicable	yes	yes	yes	yes	n/a	tests/hypr_ipc_adapter.rs	closed one-output JSON from live authority state
+Q03	j/monitors all	/usr/share/omarchy/bin/omarchy-hyprland-monitor-clamshell:168; /usr/share/omarchy/bin/omarchy-system-lid-inhibit:55	Implemented	Implemented	Not applicable	yes	yes	yes	n/a	n/a	tests/hypr_ipc_adapter.rs (D240)	monitors all accepted; single enabled output is truthful membership
+Q04	monitors	/usr/share/omarchy/bin/omarchy-menu-tmux-keybindings:186; /usr/share/omarchy/bin/omarchy-menu-herdr-keybindings:224	Implemented	Implemented	Not applicable	yes	yes	yes	n/a	yes	tests/hypr_ipc_adapter.rs (D240)	plain monitors text in Hyprland field shape from live state; consumer reads 320x240@/focused: yes
+Q05	j/clients	/usr/share/omarchy/bin/omarchy-runs-browser:10; /usr/share/omarchy/bin/omarchy-network-captive-portal:228	Implemented	Implemented	Not applicable	yes	yes	yes	yes	yes	tests/hypr_ipc_adapter.rs	closed JSON window array from authority scene
+Q06	j/activewindow	/usr/share/omarchy/bin/omarchy-hyprland-window-width:17; /usr/share/omarchy/bin/omarchy-hyprland-window-pop:11	Implemented	Implemented	Not applicable	yes	yes	yes	yes	yes	tests/hypr_ipc_adapter.rs	focused client object or {}
+Q07	activewindow	/usr/share/omarchy/bin/omarchy-cmd-terminal-cwd:7	Implemented	Implemented	Not applicable	yes	yes	yes	n/a	yes	tests/hypr_ipc_adapter.rs (D240)	plain activewindow text includes Window/class/title/pid; raw socket and shim
+Q08	j/activeworkspace	/usr/share/omarchy/bin/omarchy-hyprland-workspace-layout-toggle:23	Implemented	Implemented	Not applicable	yes	yes	yes	yes	yes	tests/hypr_ipc_adapter.rs	closed JSON active workspace entry
+Q09	j/workspaces	/usr/share/omarchy/bin/omarchy-hyprland-workspace-layout-default:50; /usr/share/omarchy/bin/omarchy-hyprland-workspace-layout-current:8	Implemented	Implemented	Not applicable	yes	yes	yes	yes	yes	tests/hypr_ipc_adapter.rs	closed JSON workspace array incl. named specials
+Q10	j/layers	/usr/share/omarchy/bin/omarchy-debug-idle:42	Partial	Partial	Not applicable	yes	partial	partial	n/a	yes	src/compat_adapter/hypr_ipc.rs layers_json	closed monitor/level JSON; pid is honestly 0 (unknown)
+Q11	j/instances	/usr/share/omarchy/bin/omarchy-theme-set-herdr-machines:62; /usr/share/omarchy/bin/omarchy-restart-shell:36; /usr/share/omarchy/bin/omarchy-restart-hyprctl:30	Partial	Partial	Not applicable	yes	partial	partial	n/a	yes	src/compat_adapter/hypr_ipc.rs instances_json	single authority instance; adapter-local instances path also used
+Q12	j/devices	/usr/share/omarchy/bin/omarchy-hw-touchscreen:7; /usr/share/omarchy/bin/omarchy-hw-touchpad:5	Partial	Partial	Not applicable	yes	partial	partial	n/a	yes	src/compat_adapter/hyprctl.rs devices_json	synthetic single fixed static-US keyboard seat; no physical devices
+Q13	devices	/usr/share/omarchy/bin/omarchy-menu-keybindings:737	Implemented	Implemented	Not applicable	yes	yes	yes	n/a	yes	tests/hypr_ipc_adapter.rs (D240)	plain devices text with active keymap line from live authority state; raw socket and shim
+Q14	j/cursorpos	/usr/share/omarchy/bin/omarchy-tray-context-menu:77	Implemented	Implemented	Not applicable	yes	yes	yes	yes	yes	tests/hypr_ipc_adapter.rs	authority pointer position JSON
+Q15	cursorpos	/usr/share/omarchy/bin/omarchy-capture-region:128; /usr/share/omarchy/bin/omarchy-capture-region:162	Implemented	Implemented	Not applicable	yes	yes	yes	yes	yes	tests/hypr_ipc_adapter.rs	authority pointer position plain "x, y"
+Q16	reload	/usr/share/omarchy/bin/omarchy-region-set:82; /usr/share/omarchy/bin/omarchy-restart-hyprctl:45	Implemented	Implemented	Not applicable	yes	yes	yes	yes	yes	working-day-court hyprctl_reload	bounded single-flight reload transaction
+Q17	configerrors	/usr/share/omarchy/default/input-methods/typing_setup.py:198; /usr/share/omarchy/default/input-methods/typing_setup.py:202	Implemented	Implemented	Not applicable	yes	yes	yes	yes	yes	working-day-court hyprctl_reload	truthful bounded config error line
+Q18	plugin list -j	/usr/share/omarchy/bin/omarchy-hyprland-workspace-layout-toggle:102	Implemented	Implemented	Not applicable	yes	yes	yes	n/a	yes	tests/hypr_ipc_adapter.rs (D240)	raw socket plugin list -j/plain answered truthfully ([] / no plugins loaded); shim local helper retained
+Q19	binds	/usr/share/omarchy/bin/omarchy-menu-keybindings:425; /usr/share/omarchy/bin/omarchy-menu-keybindings:738	Missing	Missing	Not applicable	no	no	no	n/a	yes	src/compat_adapter/hypr_ipc.rs classify_request	no authority bind export (keybindings menu needs plain fields)
+Q20	j/getoption decoration:rounding	/usr/share/omarchy/bin/omarchy-theme-set-t3code:47; /usr/share/omarchy/bin/omarchy-menu-keybindings:715; /usr/share/omarchy/shell/Commons/Style.qml:509	Implemented	Implemented	Not applicable	yes	yes	yes	yes	yes	tests/hypr_ipc_adapter.rs	authority-backed int option
+Q21	j/getoption general:gaps_out	/usr/share/omarchy/shell/Commons/Style.qml:509	Implemented	Implemented	Not applicable	yes	yes	yes	yes	yes	tests/hypr_ipc_adapter.rs	authority-backed int/css option
+Q22	j/getoption animations:enabled	/usr/share/omarchy/bin/omarchy-theme-set:469; /usr/share/omarchy/shell/Commons/Style.qml:509	Implemented	Implemented	Not applicable	yes	yes	yes	yes	yes	tests/hypr_ipc_adapter.rs	authority-backed bool option
+Q23	j/getoption input:kb_layout	/usr/share/omarchy/bin/omarchy-menu-keybindings:715; /usr/share/omarchy/default/input-methods/typing_setup.py:54	Implemented	Implemented	Not applicable	yes	yes	yes	yes	yes	tests/hypr_ipc_adapter.rs	installed keymap layout metadata
+Q24	j/getoption input:kb_variant	/usr/share/omarchy/bin/omarchy-menu-keybindings:715; /usr/share/omarchy/default/input-methods/typing_setup.py:55	Implemented	Implemented	Not applicable	yes	yes	yes	yes	yes	tests/hypr_ipc_adapter.rs	installed keymap variant metadata
+Q25	j/getoption general:layout	/usr/share/omarchy/bin/omarchy-hyprland-workspace-layout-default:25	Implemented	Implemented	Not applicable	yes	yes	yes	yes	yes	tests/hypr_ipc_adapter.rs	effective WM layout label
+Q26	j/getoption misc:disable_autoreload	/usr/share/omarchy/bin/omarchy-hyprland-reload-guard:37; /usr/share/omarchy/bin/omarchy-upgrade-to-quattro:1235	Implemented	Implemented	Not applicable	yes	yes	yes	yes	yes	tests/hypr_ipc_adapter.rs	truthful policy bool option
+Q27	j/getoption debug:suppress_errors	/usr/share/omarchy/bin/omarchy-hyprland-software-rendering:50; /usr/share/omarchy/bin/omarchy-hyprland-reload-guard:37	Implemented	Implemented	Not applicable	yes	yes	yes	yes	yes	tests/hypr_ipc_adapter.rs	truthful policy bool option
+Q28	j/getoption input:<other>	/usr/share/omarchy/bin/omarchy-menu-keybindings:23	Missing	Missing	Not applicable	no	no	no	n/a	yes	src/compat_adapter/hyprctl.rs OptionName	only kb_layout/kb_variant known; other input options rejected
+Q29	getprop address:<hex> opacity	/usr/share/omarchy/bin/omarchy-hyprland-window-transparency-toggle:11	Implemented	Implemented	Not applicable	yes	yes	yes	yes	yes	tests/hypr_ipc_adapter.rs	authority window opacity thousandths
+Q30	getprop address:<hex> opacity_inactive	/usr/share/omarchy/bin/omarchy-hyprland-window-transparency-toggle:12	Implemented	Implemented	Not applicable	yes	yes	yes	yes	yes	tests/hypr_ipc_adapter.rs	authority inactive opacity thousandths
+Q31	keyword misc:disable_autoreload <bool>	/usr/share/omarchy/bin/omarchy-upgrade-to-quattro:1235	Missing	Missing	Not applicable	no	no	no	n/a	n/a	src/bin/pikes-compat-hypr.rs	keyword mutation rejected (policy is fixed)
+Q32	keyword debug:suppress_errors <bool>	/usr/share/omarchy/bin/omarchy-upgrade-to-quattro:1236	Missing	Missing	Not applicable	no	no	no	n/a	n/a	src/bin/pikes-compat-hypr.rs	keyword mutation rejected (policy is fixed)
+Q33	keyword cursor:invisible false	/usr/share/omarchy/bin/omarchy-system-lock:42	Missing	Missing	Not applicable	no	no	no	n/a	n/a	src/bin/pikes-compat-hypr.rs	cursor visibility state absent; keyword rejected
+Q34	seterror disable	/usr/share/omarchy/bin/omarchy-upgrade-to-quattro:1255	Missing	Missing	Not applicable	no	no	no	n/a	n/a	src/bin/pikes-compat-hypr.rs	error overlay absent; seterror rejected
+Q35	hyprsunset temperature	/usr/share/omarchy/bin/omarchy-toggle-nightlight:14; /usr/share/omarchy/shell/plugins/services/nightlight/Service.qml:60	Missing	Missing	Environment blocked	no	no	no	n/a	blocked	docs/compatibility-audit.md	implementation gap (no gamma/CTM transform) AND upstream companion socket/process absent in lab
+Q36	hyprsunset temperature <K>	/usr/share/omarchy/bin/omarchy-toggle-nightlight:72; /usr/share/omarchy/shell/plugins/services/nightlight/Service.qml:52	Missing	Missing	Environment blocked	no	no	no	n/a	blocked	docs/compatibility-audit.md	implementation gap (no gamma/CTM transform) AND upstream companion socket/process absent in lab
+Q37	hyprsunset identity	/usr/share/omarchy/bin/omarchy-toggle-nightlight:83; /usr/share/omarchy/shell/plugins/services/nightlight/Service.qml:54	Missing	Missing	Environment blocked	no	no	no	n/a	blocked	docs/compatibility-audit.md	implementation gap (no gamma/CTM transform) AND upstream companion socket/process absent in lab
+Q38	switchxkblayout all <index>	/usr/share/omarchy/bin/omarchy-system-lock:11; /usr/share/omarchy/default/splash/ui/greeter.qml:33	Missing	Missing	Not applicable	no	no	no	n/a	yes	src/compat_adapter/hyprctl.rs	layout switching rejected; no multi-layout active state
+Q39	switchxkblayout -- <name> <cmd>	/usr/share/omarchy/shell/plugins/bar/widgets/KeyboardLayout.qml:107; /usr/share/omarchy/default/input-methods/indicator.py:52	Missing	Missing	Not applicable	no	no	no	n/a	yes	src/compat_adapter/hyprctl.rs	layout switching rejected; synthetic single keyboard
+Q40	eval workspace_mode template	/usr/share/omarchy/bin/omarchy-hyprland-workspace-layout-toggle:54; /usr/share/omarchy/bin/omarchy-hyprland-workspace-layout-toggle:76	Implemented	Implemented	Not applicable	yes	yes	yes	yes	yes	tests/hypr_ipc_adapter.rs	exact pinned o.workspace_mode template -> Lua adapter eval socket
+Q41	eval minimize focus template	/usr/share/omarchy/bin/omarchy-hyprland-window-minimize:35	Implemented	Implemented	Not applicable	yes	yes	yes	yes	yes	tests/hypr_ipc_adapter.rs	exact pinned focus-without-warp template -> workspace focus
+Q42	eval hl.env(<name>, <value>, true)	/usr/share/omarchy/bin/omarchy-locale-session:68	Missing	Missing	Not applicable	no	no	no	n/a	yes	src/bin/pikes-compat-hypr.rs	shim rejects eval; runtime env path exists in Lua adapter
+Q43	eval hl.monitor({...})	/usr/share/omarchy/bin/omarchy-hyprland-monitor-scaling:109; /usr/share/omarchy/bin/omarchy-hyprland-monitor-rotate:91; /usr/share/omarchy/bin/omarchy-hyprland-monitor-resolution:100	Missing	Missing	Not applicable	no	no	no	n/a	yes	src/bin/pikes-compat-hypr.rs	no output mode/transform/scale reconfiguration in authority
+Q44	eval hl.config({ cursor = { invisible = false } })	/usr/share/omarchy/bin/omarchy-system-lock:42; /usr/share/omarchy/default/splash/ui/greeter.qml:67	Missing	Missing	Not applicable	no	no	no	n/a	yes	src/bin/pikes-compat-hypr.rs	cursor visibility state absent; shim rejects eval
+Q45	eval hl.window_rule({...})	/usr/share/omarchy/bin/omarchy-launch-about:178; /usr/share/omarchy/shell/plugins/services/remote-session/Service.qml:31	Missing	Missing	Not applicable	no	no	no	n/a	yes	src/bin/pikes-compat-hypr.rs	runtime window-rule eval path not exposed over IPC
+Q46	dispatch hl.dsp.focus({...})	/usr/share/omarchy/bin/omarchy-hyprland-focus-app:33; /usr/share/omarchy/bin/omarchy-launch-or-focus:15; /usr/share/omarchy/shell/plugins/dock/Dock.qml:285	Implemented	Implemented	Not applicable	yes	yes	yes	yes	yes	tests/hypr_ipc_adapter.rs	closed workspace/window/direction/monitor focus forms
+Q47	dispatch hl.dsp.window.set_prop(no_anim)	/usr/share/omarchy/shell/plugins/dock/Dock.qml:253; /usr/share/omarchy/shell/plugins/dock/Dock.qml:281	Implemented	Implemented	Not applicable	yes	yes	yes	yes	yes	tests/hypr_ipc_adapter.rs	closed no-op (Pikes has no animations)
+Q48	dispatch hl.dsp.window.set_prop(opaque)	/usr/share/omarchy/bin/omarchy-hyprland-window-transparency-toggle:16; /usr/share/omarchy/bin/omarchy-hyprland-window-transparency-toggle:18	Implemented	Implemented	Not applicable	yes	yes	yes	yes	yes	tests/hypr_ipc_adapter.rs	authority opaque toggle/true/false
+Q49	dispatch hl.dsp.window.move({...})	/usr/share/omarchy/bin/omarchy-dock:66; /usr/share/omarchy/bin/omarchy-hyprland-window-minimize:32; /usr/share/omarchy/default/hypr/workspace-modes.lua:174	Partial	Partial	Not applicable	yes	yes	partial	yes	yes	tests/hypr_ipc_adapter.rs	workspace/special and absolute floating move forms implemented; pinned relative=true floating move form still rejected
+Q50	dispatch hl.dsp.window.close({...})	/usr/share/omarchy/bin/omarchy-network-captive-portal:234; /usr/share/omarchy/bin/omarchy-network-captive-portal:238; /usr/share/omarchy/bin/omarchy-default-agent:184; /usr/share/omarchy/bin/omarchy-hyprland-window-close-all:20	Partial	Partial	Not applicable	yes	yes	partial	yes	yes	tests/hypr_ipc_adapter.rs	address selector implemented; pinned pid:/class: selectors remain rejected
+Q51	dispatch hl.dsp.window.float({...})	/usr/share/omarchy/bin/omarchy-hyprland-window-tile:9; /usr/share/omarchy/bin/omarchy-hyprland-window-tile:11	Implemented	Implemented	Not applicable	yes	yes	yes	yes	yes	tests/hypr_ipc_adapter.rs	action on/off/toggle, window optional
+Q52	dispatch hl.dsp.window.fullscreen({mode="fullscreen"})	/usr/share/omarchy/default/hypr/bindings/tiling.lua:9	Implemented	Implemented	Not applicable	yes	yes	yes	yes	yes	tests/hypr_ipc_adapter.rs	mode fullscreen toggle supported
+Q53	dispatch hl.dsp.window.fullscreen({mode="maximized", action="toggle"})	/usr/share/omarchy/default/hypr/workspace-modes.lua:532; /usr/share/omarchy/default/hypr/workspace-modes.lua:558; /usr/share/omarchy/default/hypr/workspace-modes.lua:352	Implemented	Implemented	Not applicable	yes	yes	yes	partial	yes	tests/hypr_ipc_adapter.rs (D240)	mode maximized/fullscreen with action toggle|set|unset mapped to typed SetFullscreen; no-action fullscreen keeps toggle
+Q54	dispatch hl.dsp.window.fullscreen_state({...})	/usr/share/omarchy/bin/omarchy-hyprland-window-tiled-fullscreen-toggle:11; /usr/share/omarchy/bin/omarchy-hyprland-window-tiled-fullscreen-toggle:14	Partial	Partial	Not applicable	yes	yes	partial	n/a	yes	tests/hypr_ipc_adapter.rs	closed internal=0/client=0|1|2 subset only
+Q55	dispatch hl.dsp.window.resize({...})	/usr/share/omarchy/bin/omarchy-hyprland-window-width:57; /usr/share/omarchy/default/hypr/workspace-modes.lua:151; /usr/share/omarchy/default/hypr/workspace-modes.lua:166	Partial	Partial	Not applicable	yes	yes	partial	partial	yes	tests/hypr_ipc_adapter.rs	relative=true focused tiled +/-1024 and absolute floating without relative key; pinned relative=false workspace-modes absolute form still rejected
+Q56	dispatch hl.dsp.window.tag({...})	/usr/share/omarchy/bin/omarchy-hyprland-window-minimize:25; /usr/share/omarchy/bin/omarchy-hyprland-window-minimize:28; /usr/share/omarchy/bin/omarchy-hyprland-window-transparency-toggle:15	Implemented	Implemented	Not applicable	yes	yes	yes	yes	yes	tests/hypr_ipc_adapter.rs	add/remove bounded tag for address/focused
+Q57	dispatch hl.dsp.window.pin({...})	/usr/share/omarchy/bin/omarchy-hyprland-window-pop:19; /usr/share/omarchy/default/hypr/workspace-modes.lua:53	Implemented	Implemented	Not applicable	yes	yes	yes	yes	yes	tests/hypr_ipc_adapter.rs	toggle/on/off floating pin
+Q58	dispatch hl.dsp.window.center({...})	/usr/share/omarchy/default/hypr/pop.lua:22	Implemented	Implemented	Not applicable	yes	yes	yes	yes	yes	tests/hypr_ipc_adapter.rs	center within usable area
+Q59	dispatch hl.dsp.window.alter_zorder({...})	/usr/share/omarchy/shell/plugins/dock/Dock.qml:290	Implemented	Implemented	Not applicable	yes	yes	yes	yes	yes	tests/hypr_ipc_adapter.rs	top/bottom floating z-order
+Q60	dispatch hl.dsp.exec_cmd("omarchy-launch-shell")	/usr/share/omarchy/bin/omarchy-restart-shell:174	Implemented	Implemented	Not applicable	yes	yes	yes	yes	yes	tests/hypr_ipc_adapter.rs	exact stock shell launcher; session role locker-launcher
+Q61	dispatch hl.dsp.exec_cmd(<command>)	/usr/share/omarchy/bin/omarchy-default-agent:183; /usr/share/omarchy/bin/omarchy-agent-look-app:149; /usr/share/omarchy/bin/omarchy-menu-keybindings:813	Partial	Partial	Not applicable	yes	yes	partial	partial	yes	tests/hypr_ipc_adapter.rs (D240)	simple no-option command now spawns via authority session-exec; option objects (float/size/workspace) still rejected
+Q62	dispatch o.universal_paste	/usr/share/omarchy/bin/omarchy-clipboard-paste-text:75	Implemented	Implemented	Not applicable	yes	yes	yes	yes	yes	tests/hypr_ipc_adapter.rs	closed symbol -> installed callback alias
+Q63	dispatch o.workspaces.focus(<slot>, "<output>")	/usr/share/omarchy/shell/plugins/bar/widgets/Workspaces.qml:108; /usr/share/omarchy/default/hypr/monitor-workspaces.lua:455	Implemented	Implemented	Not applicable	yes	yes	yes	yes	yes	tests/hypr_ipc_adapter.rs	single-output monitor match -> workspace switch
+Q64	dispatch o.workspaces.focus(<slot>)	/usr/share/omarchy/bin/omarchy-hyprland-window-close-all:28	Implemented	Implemented	Not applicable	yes	yes	yes	n/a	yes	tests/hypr_ipc_adapter.rs (D240)	single-argument form defaults to the session output
+Q65	dispatch fullscreenstate 0 <0|1|2>	/usr/share/omarchy/bin/omarchy-hyprland-window-tiled-fullscreen-toggle:12; /usr/share/omarchy/bin/omarchy-hyprland-window-tiled-fullscreen-toggle:15	Implemented	Implemented	Not applicable	yes	yes	yes	yes	yes	tests/hypr_ipc_adapter.rs	closed legacy fullscreenstate internal=0 subset

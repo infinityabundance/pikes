@@ -15582,3 +15582,65 @@ IPC request coverage baseline (D224)
   **4,688,800/4,692,000 B**; deployment **72,014/72,150 SLOC** and stripped
   **6,566,800/6,576,000 B**; no dependency/new crate, no minification, no
   weakened test, no ceiling raise.
+
+## 135. Consumer-level IPC inventory, plain-query/dispatch closure and Atlas dimensions (D240)
+
+- **Independent inventory, not a reconstructed baseline.**
+  `lab/compat-requirements/ipc-consumer-requests.tsv` is an independent
+  consumer-level enumeration of 65 Hyprland IPC request forms with exact pinned
+  fixture citations (113 `/usr/share/omarchy/...:line` entries verified by
+  `lab/ipc_consumer_audit.sh`). It records `reviewer_baseline_reconstructed=no`
+  and `consumer_inventory_is_upstream_inventory=no`; the unpublished D221
+  36-of-65 audit remains metadata in `ipc-request-coverage.tsv` and is neither
+  reconstructed nor substituted. A 13-field row separates seven-way
+  classification (`Verified parity`, `Implemented`, `Partial`, `Missing`,
+  `Environment blocked`, `Unverified`, `Not applicable`), orthogonal
+  `implementation` and `environment` fields, and CLI/response/compositor/Lua/
+  companion dimensions. Zero rows are Verified parity while the pinned
+  differential oracle is absent. Current counts: 41 Implemented, 9 Partial,
+  15 Missing (3 also Environment blocked). The default test
+  `ipc_consumer_inventory_is_honest_and_provenance_cited` pins schema, IDs,
+  classification/environment consistency and fixture citations (when present),
+  and rejects any Verified-parity claim.
+- **Plain request and query contract.** The adapter accepts and truthfully
+  serves plain `monitors`, `monitors all`, `activewindow`, `devices`,
+  `plugin list`, `plugin list -j`, `j/monitors all`, `j/locked` and `locked`;
+  `j/monitors`, `j/monitors all`, plain monitor and both device variants use
+  live authority state and return bounded `err monitors unavailable` / `err
+  devices unavailable` when the authority cannot be read. `plugin list` returns
+  `[]` / `no plugins loaded`; `locked` reports authority lock truth. The hyprctl
+  shim accepts the matching plain `monitors`, `monitors all`, `-j monitors
+  all`, `activewindow` and `devices` forms with the same bounded text
+  validation. Unknown forms, extra arguments and control characters remain
+  rejected.
+- **Closed typed dispatch additions.** `hl.dsp.window.fullscreen({ mode =
+  "fullscreen"|"maximized", action = "toggle"|"set"|"unset", window = ... })`
+  maps to `omarchy-set-fullscreen <id> <none|maximized|fullscreen>` using the
+  current snapshot state; no-action `mode = "fullscreen"` keeps the historical
+  toggle. A simple bounded no-option `hl.dsp.exec_cmd("<command>")` and legacy
+  `exec <command>` map to authority `session-exec <hex>`; the exact stock shell
+  launcher keeps its bounded locker-launcher role. Legacy `workspace <slot>`,
+  `focuswindow address:<hex>` and `o.workspaces.focus(<slot>)` reuse existing
+  typed workspace/focus actions; `hl.dsp.exit()` maps to authority `quit`.
+  Option objects on `exec_cmd`, unterminated expressions and every unsupported
+  field remain rejected. While locked, only the exact stock shell-launcher
+  dispatch may reach the authority: `exec_cmd`, `exec`, `exit` and all other
+  new forms fail closed with `err locked` and spawn nothing. The adapter never
+  shells out; same-UID local-socket trust is unchanged and documented.
+- **Honest residual register.** The pinned 38-command upstream tracker is
+  updated to 12 answered / 4 partial / 22 not answered (monitors answered,
+  locked answered, plugin partial). The consumer inventory records remaining
+  Missing/Partial forms: `binds`, extended `input:*` getoption, keyword
+  mutations, `seterror`, `hyprsunset` (Missing + Environment blocked),
+  `switchxkblayout`, eval `hl.env`/`hl.monitor`/`hl.config`/`hl.window_rule`,
+  `relative=false` resize, `relative=true` floating move, `pid:`/`class:` close
+  selectors, and fullscreen_state beyond the internal=0 subset. Request
+  acceptance is never parity; `hyprsunset` remains an upstream companion
+  contract, not a hyprctl string.
+- **Court synchronization.** `tests/omarchy_court.rs` uses the D240 option-object
+  refusal form and waits for the pinned shell's asynchronous fullscreen-off
+  notification remap to reach stable authority shell state before the refusal
+  baseline; it still asserts exact state equality, no command side effect and
+  unchanged shell/window state. Validation: full suite 995/0/61, working-day
+  36/11/6/0, omarchy 10/0 ×3, usability/lock/lua-adapter/resolution courts pass,
+  budget/footprint PASS. Inventory audit `rows=65 citations=113 verdict=PASS`.

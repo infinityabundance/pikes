@@ -2050,7 +2050,7 @@ enforcement, resolution-aware outputs), but the reviewer confirmed:
   lab.)
 
 ### D. Request inventory and remaining interaction semantics (Priorities 5–6)
-- [ ] Reconstruct the exact **36-of-65 consumer-level IPC request baseline**
+- [x] Reconstruct the exact **36-of-65 consumer-level IPC request baseline**
   independently and incorporate all **29 missing requests** into the existing
   compatibility register with exact syntax, consumer provenance and separate
   status for CLI argument handling, response formatting, real compositor
@@ -2060,7 +2060,25 @@ enforcement, resolution-aware outputs), but the reviewer confirmed:
   upstream syntax in Lua/adapter into existing typed WM operations (fullscreen,
   maximize, focus, floating state, etc.). Returning `ok` without the observable
   effect never counts. Evaluate `hyprsunset` as an upstream integration
-  contract, not another `hyprctl` string.
+  contract, not another `hyprctl` string. (D240: the unpublished D221 65-request
+  set cannot be reconstructed; `ipc-request-coverage.tsv` retains that recorded
+  36/65 baseline as metadata only. Added independent provenance-cited
+  `lab/compat-requirements/ipc-consumer-requests.tsv` (65 consumer request
+  forms, 113 verified fixture citations, 41 Implemented / 9 Partial / 15 Missing,
+  3 Missing rows also Environment blocked, 0 Verified parity) and
+  `lab/ipc_consumer_audit.sh`; schema separates seven-way classification,
+  implementation, environment and five dimensions. Closed plain
+  `monitors`/`monitors all`/`activewindow`/`devices`, `j/monitors all`,
+  `plugin list[-j]`, `j/locked`/`locked`, live lock-sensitive monitor/device
+  responses, typed fullscreen `mode`+`action` (toggle/set/unset), simple
+  `hl.dsp.exec_cmd`/legacy `exec`/`workspace`/`focuswindow`, `hl.dsp.exit()`;
+  upstream tracker now 12 answered / 4 partial / 22 not answered. Still open and
+  honestly Missing/Partial in the inventory: `binds`, extended input getoption,
+  keyword mutations, `seterror`, `hyprsunset` (also companion/env blocked),
+  `switchxkblayout`, `eval` hl.env/hl.monitor/hl.config/hl.window_rule,
+  `relative=false` resize / `relative=true` floating move, `pid:`/`class:` close
+  selectors, fullscreen_state beyond internal=0 subset. `omarchy-court`
+  notification-remap synchronization was made state-convergent; 3×10/0.)
 - [ ] Finish interaction/geometry semantics: tiled-window dragging/reordering,
   split resizing via pointer, exact client-versus-outer-window geometry via one
   canonical geometry model (fixing the 4-pixel discrepancy once for hit
@@ -2073,8 +2091,12 @@ enforcement, resolution-aware outputs), but the reviewer confirmed:
   safe lifecycle; (2) full-resolution real applications/layers/capture; (3)
   damage-aware retained snapshots; (4) pinned Hyprland differential oracle —
   still **BLOCKED** until the maintainer explicitly authorizes the bounded
-  reference image build; (5) close the 29 identified request gaps from the
-  reconstructed consumer inventory; (6) tiled dragging, pointer resizing and
+  reference image build; (5) close the remaining consumer request gaps (D240
+  added an independent provenance-cited 65-form inventory and closed plain
+  queries/plugin/locked/typed fullscreen actions/simple exec/legacy dispatch;
+  binds, extended getoption, keyword, seterror, hyprsunset, switchxkblayout,
+  eval env/monitor/config/window_rule, relative resize/move and pid/class close
+  selectors remain Missing/Partial); (6) tiled dragging, pointer resizing and
   canonical geometry; (7) eliminate periodic idle wakeups (event-driven app/
   adapter lifecycle, no 50 ms reaping); (8) DMA-BUF/explicit sync/GPU-native
   paths; (9) full visual effects, animations and theme fidelity; (10) full

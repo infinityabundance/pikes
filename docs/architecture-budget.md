@@ -5011,3 +5011,23 @@ D56/D58/D59/D61/D62/D63/D64/D65/D66/D67/D68/D73/D82/D83/D84/D85/D86/D87/D88/D89/
   unverified in the Pikes lab; Compatibility Atlas unchanged. Details in
   `docs/decisions.md` D239, `docs/evidence.md` D239 and
   `docs/contracts.md` §134.
+
+## D240 budget accounting
+
+D240 adds required consumer-level IPC request coverage only in the external
+Hyprland compatibility adapter. Duplicate adapter formatting/event/field
+checks were consolidated first (13,119 -> 13,073), then shared live
+monitor/device responses brought measured adapter Rust to **13,080 SLOC**.
+Deliberate measured ceiling revisions: `ADAPTER_RUST_SLOC_BUDGET` 12,950 ->
+13,200 (120 headroom, ~0.9%) and `DEPLOYMENT_SLOC_BUDGET` 72,150 -> 72,400
+(measured 72,216, 184 headroom ~0.25%). The authority ceiling remains firm at
+**52,234/52,250 SLOC** in 52 files; renderer 2,397/2,400; nested presenter
+1,339/1,365; Lua shim 2,201/2,250; client presentation 3,166/3,300.
+Consolidation shrank released binaries: authority stripped 4,688,800/
+4,692,000 B; Lua adapter 1,194,088/1,220,000 B; Hypr adapter 690,152/695,800 B;
+deployment 6,573,040/6,576,000 B; ready RSS 5,700/6,144 KiB; deps 64/70/125;
+`prod_diagnose_bytes=1815`; `field_count=76`. No code moved, excluded,
+minified, compressed or obfuscated; no dependency or stock Omarchy file
+changed. Validation: `budget-1798703057` PASS, `footprint-1798703093`
+`budget_verdict=yes`. See `docs/decisions.md` D240 and `docs/evidence.md`
+D240.

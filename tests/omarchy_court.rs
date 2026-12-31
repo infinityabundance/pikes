@@ -5628,21 +5628,34 @@ fn unmodified_omarchy_shell_consumes_external_hyprland_ipc_adapter() {
     );
     events.wait_exact("fullscreen>>0");
 
-    // The shell must first consume the fullscreen-off event and remap its
-    // notifications surface, otherwise a shell-owned layer can appear between
-    // the before/after authority snapshots.
-    sess.wait_status(
-        |s| {
-            s.get("layer_count").map(String::as_str) == Some("5")
-                && s.get("layer_mapped").map(String::as_str) == Some("5")
-                && s.get("layer_configured").map(String::as_str) == Some("5")
+    // The shell consumes fullscreen-off asynchronously: its 100 ms event
+    // debounce, IPC refresh and 250 ms settle timer remap the notifications
+    // surface afterwards. Wait for the authority shell state to settle before
+    // taking the refusal baseline so a queued shell remap cannot look like a
+    // refusal side effect.
+    let mut settled_state = String::new();
+    let mut stable_since = Instant::now();
+    let mut observed = false;
+    wait_until(
+        || {
+            let state = omarchy_state_ignoring_shell_layers(&sess.ctl("omarchy-state"));
+            if !observed || state != settled_state {
+                settled_state = state;
+                stable_since = Instant::now();
+                observed = true;
+                return false;
+            }
+            stable_since.elapsed() >= Duration::from_millis(600)
         },
         STEP_BOUND,
-        "shell notifications surface remapped after fullscreen-off",
-    );
-    let baseline_before_refusal = omarchy_state_ignoring_shell_layers(&sess.ctl("omarchy-state"));
+        "shell fullscreen-off remap settled before refusal baseline",
+    )
+    .expect("shell state stability after fullscreen-off");
+    let baseline_before_refusal = settled_state.clone();
     for expression in [
-        "hl.dsp.exec_cmd(\"touch /tmp/pikes-hypr-ipc-court-pwned\")".to_string(),
+        // D240 accepts a simple no-option exec_cmd consumer form; option
+        // objects remain refused by the closed typed dispatch parser.
+        "hl.dsp.exec_cmd(\"touch /tmp/pikes-hypr-ipc-court-pwned\", { float = true })".to_string(),
         "hl.dsp.focus({ workspace = \"special:scratchpad\" })".to_string(),
         "hl.dsp.focus({ window = \"address:0xdeadbeef\" })".to_string(),
         "hl.dsp.focus({\nworkspace = \"2\"\n})".to_string(),

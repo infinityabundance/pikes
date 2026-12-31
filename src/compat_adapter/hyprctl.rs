@@ -226,6 +226,8 @@ impl WorkspaceMode {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Command {
     Query(Query),
+    QueryPlain(Query),
+    MonitorsAll { json: bool },
     CursorPos { json: bool },
     Dispatch(String),
     WorkspaceMode { workspace: u8, mode: WorkspaceMode },
@@ -234,6 +236,7 @@ pub enum Command {
     BatchDispatch(Vec<String>),
     GetProp { window: String, prop: PropName },
     Devices,
+    DevicesPlain,
     PluginList,
     Reload,
     ConfigErrors,
@@ -395,8 +398,15 @@ pub fn parse_args(args: &[String]) -> Result<Command, ShmError> {
         return Err(ShmError::Empty);
     };
     match command {
-        "monitors" | "clients" | "workspaces" | "status" | "activewindow" | "activeworkspace"
-        | "layers" | "instances" => {
+        "monitors" => match words.len() {
+            2 if words[1] == "all" => Ok(Command::MonitorsAll { json }),
+            1 if json => Ok(Command::Query(Query::Monitors)),
+            1 => Ok(Command::QueryPlain(Query::Monitors)),
+            _ => Err(ShmError::Usage),
+        },
+        "activewindow" if !json && words.len() == 1 => Ok(Command::QueryPlain(Query::ActiveWindow)),
+        "clients" | "workspaces" | "status" | "activewindow" | "activeworkspace" | "layers"
+        | "instances" => {
             if !json {
                 return Err(ShmError::MissingJson);
             }
@@ -404,7 +414,6 @@ pub fn parse_args(args: &[String]) -> Result<Command, ShmError> {
                 return Err(ShmError::Usage);
             }
             let query = match command {
-                "monitors" => Query::Monitors,
                 "clients" => Query::Clients,
                 "workspaces" => Query::Workspaces,
                 "activewindow" => Query::ActiveWindow,
@@ -462,15 +471,11 @@ pub fn parse_args(args: &[String]) -> Result<Command, ShmError> {
                 prop,
             })
         }
-        "devices" => {
-            if !json {
-                return Err(ShmError::MissingJson);
-            }
-            if words.len() != 1 {
-                return Err(ShmError::Usage);
-            }
-            Ok(Command::Devices)
-        }
+        "devices" if words.len() == 1 => Ok(if json {
+            Command::Devices
+        } else {
+            Command::DevicesPlain
+        }),
         "reload" => {
             if json {
                 return Err(ShmError::UnexpectedJson);
@@ -605,14 +610,21 @@ fn layout_description(layout: &str, variant: &str) -> String {
 /// marker and `pikes-seat0` name remain explicit stub labels; `layout`,
 /// `variant` and `active_keymap` come from the authority's installed keymap
 /// metadata and stay empty/unresolved when the keymap is unrecognized.
-pub fn devices_json(layout: Option<&str>, variant: Option<&str>) -> String {
-    let (layout, variant, active_keymap) = match layout {
+fn keymap_parts<'a>(
+    layout: Option<&'a str>,
+    variant: Option<&'a str>,
+) -> (&'a str, &'a str, String) {
+    match layout {
         Some(layout) => {
             let variant = variant.unwrap_or("");
             (layout, variant, layout_description(layout, variant))
         }
         None => ("", "", String::new()),
-    };
+    }
+}
+
+pub fn devices_json(layout: Option<&str>, variant: Option<&str>) -> String {
+    let (layout, variant, active_keymap) = keymap_parts(layout, variant);
     format!(
         "{{\"pikesSynthetic\":true,\"mice\":[],\"keyboards\":[{{\"address\":\"0x0000000000000001\",\"name\":{},\"rules\":\"\",\"model\":\"\",\"layout\":{},\"variant\":{},\"options\":{},\"active_keymap\":{},\"active_layout_index\":0,\"active_layout_name\":{},\"caps_lock\":false,\"num_lock\":false,\"main\":true}}],\"tablets\":[],\"touch\":[],\"switches\":[]}}",
         json_string("pikes-seat0"),
@@ -621,6 +633,14 @@ pub fn devices_json(layout: Option<&str>, variant: Option<&str>) -> String {
         json_string(""),
         json_string(&active_keymap),
         json_string(layout)
+    )
+}
+
+/// Bounded plain `devices` text response for the single synthetic seat.
+pub fn devices_plain(layout: Option<&str>, variant: Option<&str>) -> String {
+    let (layout, variant, active_keymap) = keymap_parts(layout, variant);
+    format!(
+        "mice:\n\n\nKeyboards:\n\tKeyboard at 0x0000000000000001:\n\t\tpikes-seat0\n\t\t\trules: r \"\", m \"\", l \"{layout}\", v \"{variant}\", o \"\"\n\t\t\tactive layout index: 0\n\t\t\tactive keymap: {active_keymap}\n\t\t\tcapsLock: no\n\t\t\tnumLock: no\n\t\t\tmain: yes\n\n\nTablets:\n\n\nTouch:\n\n\nSwitches:\n"
     )
 }
 
@@ -690,6 +710,23 @@ mod tests {
             parse_args(&args(&["monitors", "-j"])),
             Ok(Command::Query(Query::Monitors))
         );
+        assert_eq!(
+            parse_args(&args(&["monitors"])),
+            Ok(Command::QueryPlain(Query::Monitors))
+        );
+        assert_eq!(
+            parse_args(&args(&["-j", "monitors", "all"])),
+            Ok(Command::MonitorsAll { json: true })
+        );
+        assert_eq!(
+            parse_args(&args(&["monitors", "all"])),
+            Ok(Command::MonitorsAll { json: false })
+        );
+        assert_eq!(
+            parse_args(&args(&["activewindow"])),
+            Ok(Command::QueryPlain(Query::ActiveWindow))
+        );
+        assert_eq!(parse_args(&args(&["devices"])), Ok(Command::DevicesPlain));
         assert_eq!(
             parse_args(&args(&["-j", "clients"])),
             Ok(Command::Query(Query::Clients))
@@ -1002,13 +1039,11 @@ mod tests {
             vec!["hyprsunset", "identity"],
             vec!["-j", "binds"],
             vec!["activeworkspace"],
-            vec!["activewindow"],
             vec!["-j", "activewindow", "extra"],
             vec!["-j", "activeworkspace", "extra"],
             vec!["-j", "cursorpos", "extra"],
             vec!["cursorpos", "extra"],
             vec!["cursorpos", "-j", "-j"],
-            vec!["-j", "monitors", "all"],
             vec!["-j", "getoption", "general:gaps_in"],
             vec!["-j", "getoption", "input:kb_options"],
             vec!["-j", "switchxkblayout", "all", "0"],
@@ -1018,9 +1053,7 @@ mod tests {
             vec!["configerrors", "extra"],
             vec!["-j", "configerrors"],
             vec!["eval", "hl.config({})"],
-            vec!["monitors"],
             vec!["getoption", "decoration:rounding"],
-            vec!["devices"],
             vec!["--batch", "getoption decoration:rounding"],
             vec!["-j", "dispatch", "hl.dsp.focus({ workspace = \"2\" })"],
             vec!["dispatch", "hl.dsp.focus({ workspace = \"2\" })", "extra"],

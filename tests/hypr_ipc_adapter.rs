@@ -806,7 +806,11 @@ fn hypr_ipc_serves_state_dispatch_events_and_refusals() {
     // command execution from client text.
     let baseline_state = sess.ctl("omarchy-state");
     assert_eq!(adapter.request("j/unknown", false), "unknown request");
-    assert_eq!(adapter.request("activewindow", false), "unknown request");
+    let plain_active = adapter.request("activewindow", false);
+    assert!(
+        plain_active == "Invalid" || plain_active.starts_with("Window "),
+        "plain activewindow: {plain_active:?}"
+    );
     assert_eq!(adapter.request("activeworkspace", false), "unknown request");
     assert_eq!(adapter.request("j/status\n", false), "invalid request");
     let oversized = "a".repeat(4097);
@@ -823,7 +827,7 @@ fn hypr_ipc_serves_state_dispatch_events_and_refusals() {
         "hl.dsp.focus({ workspace = \"2\", workspace = \"1\" })".to_string(),
         "hl.dsp.focus({ workspace = \"2\", extra = true })".to_string(),
         "hl.dsp.focus({ workspace = \"2\\\" })".to_string(),
-        format!("hl.dsp.window.fullscreen({{ mode = \"maximized\", window = \"address:{addr_a}\" }})"),
+        format!("hl.dsp.window.fullscreen({{ mode = \"maximized\", action = \"bogus\", window = \"address:{addr_a}\" }})"),
         format!("hl.dsp.window.move({{ workspace = \"special:\", window = \"address:{addr_a}\" }})"),
         format!("hl.dsp.window.move({{ workspace = \"special:bad name\", window = \"address:{addr_a}\" }})"),
         format!("hl.dsp.window.move({{ workspace = \"special:{}\", window = \"address:{addr_a}\" }})", "a".repeat(33)),
@@ -847,9 +851,9 @@ fn hypr_ipc_serves_state_dispatch_events_and_refusals() {
         format!("hl.dsp.window.center({{ window = \"address:{addr_a}\", extra = 1 }})"),
         "hl.dsp.layout(\"dwindle\")".to_string(),
         "hl.dsp.global(\"fullscreen\")".to_string(),
-        "hl.dsp.exec_cmd(\"touch /tmp/pikes-hypr-pwned\")".to_string(),
+        "hl.dsp.exec_cmd(\"command\", { float = true })".to_string(),
+        "hl.dsp.exec_cmd(\"unterminated)".to_string(),
         "o.workspaces.focus(2, \"DVI-1\")".to_string(),
-        "workspace 2".to_string(),
     ];
     for expression in &rejected_dispatch {
         let response = adapter.dispatch(expression);
@@ -866,7 +870,6 @@ fn hypr_ipc_serves_state_dispatch_events_and_refusals() {
         "eval hl.config({})",
         "workspace 2",
         "hyprctl dispatch workspace 2",
-        "dispatch workspace 2",
     ] {
         let response = adapter.request(raw, false);
         assert!(
@@ -2428,6 +2431,22 @@ fn hyprctl_shim_serves_closed_subset_and_forwards_adapter_requests() {
             "forwarded {request} must match socket response"
         );
     }
+    for (args, request) in [
+        (&["monitors"][..], "monitors"),
+        (&["monitors", "all"][..], "monitors all"),
+        (&["-j", "monitors", "all"][..], "j/monitors all"),
+        (&["activewindow"][..], "activewindow"),
+        (&["devices"][..], "devices"),
+    ] {
+        let (ok, stdout, stderr) = run_shim(&link, &work, args, Some(&xdg), Some(&signature));
+        assert!(ok, "forwarded {args:?} failed: {stderr}");
+        assert!(stderr.is_empty());
+        assert_eq!(
+            stdout.trim_end(),
+            adapter.request(request, false).trim_end(),
+            "forwarded plain {request} must match socket response"
+        );
+    }
     let (ok, stdout, stderr) = run_shim(&link, &work, &["cursorpos"], Some(&xdg), Some(&signature));
     assert!(ok, "forwarded plain cursorpos failed: {stderr}");
     assert!(stderr.is_empty());
@@ -2449,10 +2468,7 @@ fn hyprctl_shim_serves_closed_subset_and_forwards_adapter_requests() {
     let stderr = assert_shim_rejected(
         &link,
         &work,
-        &[
-            "dispatch",
-            "hl.dsp.exec_cmd(\"touch /tmp/pikes-hypr-pwned\")",
-        ],
+        &["dispatch", "hl.dsp.exec_cmd(\"command\", { float = true })"],
         Some(&xdg),
         Some(&signature),
         "shim rejected dispatch",
@@ -2476,7 +2492,6 @@ fn hyprctl_shim_serves_closed_subset_and_forwards_adapter_requests() {
     for (args, what) in [
         (vec!["-j", "binds"], "binds"),
         (vec!["activeworkspace"], "plain activeworkspace"),
-        (vec!["activewindow"], "plain activewindow"),
         (vec!["-j", "activewindow", "extra"], "activewindow extra"),
         (vec!["cursorpos", "extra"], "cursorpos extra"),
         (vec!["-j", "cursorpos", "-j"], "duplicate json cursorpos"),
@@ -2491,7 +2506,6 @@ fn hyprctl_shim_serves_closed_subset_and_forwards_adapter_requests() {
             "invalid instance",
         ),
         (vec!["--instance"], "missing instance"),
-        (vec!["-j", "monitors", "all"], "monitors all"),
         (vec!["-j", "getoption", "general:gaps_in"], "unknown option"),
         (
             vec!["-j", "--batch", "getoption decoration:rounding ; binds"],
@@ -2540,6 +2554,11 @@ fn hyprctl_shim_serves_closed_subset_and_forwards_adapter_requests() {
         adapter.request("j/monitors", false),
         "err monitors unavailable"
     );
+    assert_eq!(
+        adapter.request("monitors", false),
+        "err monitors unavailable"
+    );
+    assert_eq!(adapter.request("devices", false), "err devices unavailable");
     let stderr = assert_shim_rejected(
         &link,
         &work,
@@ -2647,6 +2666,9 @@ fn hypr_ipc_answers_reads_and_rejects_dispatch_while_locked() {
         "hl.dsp.window.resize({ x = -10, y = 0, relative = true })".to_string(),
         "fullscreenstate 0 2".to_string(),
         "hl.dsp.focus({ monitor = \"HEADLESS-1\" })".to_string(),
+        "hl.dsp.exec_cmd(\"touch /tmp/pikes-locked-exec-cmd\")".to_string(),
+        "exec touch /tmp/pikes-locked-exec-cmd".to_string(),
+        "hl.dsp.exit()".to_string(),
     ] {
         let response = adapter.dispatch(&expression);
         assert_eq!(
@@ -2654,6 +2676,10 @@ fn hypr_ipc_answers_reads_and_rejects_dispatch_while_locked() {
             "locked dispatch {expression:?} must fail closed"
         );
     }
+    assert!(
+        !Path::new("/tmp/pikes-locked-exec-cmd").exists(),
+        "locked exec dispatch must not spawn a command"
+    );
     let (ok, stdout, stderr) = run_shim(
         &shim_link,
         &shim_work,
@@ -5706,6 +5732,96 @@ fn hypr_ipc_event_subscriber_ceiling_and_queue_saturation_recover() {
 }
 
 #[test]
+fn hypr_ipc_plain_queries_plugin_locked_and_extended_dispatch() {
+    let mut sess = SessionProc::launch_wm(1000, 3000, None);
+    sess.wait_epoch_running(1, T);
+    let xdg = create_private_xdg(&sess);
+    let signature = format!("hypr-d240-{}", std::process::id());
+    let mut adapter = AdapterProc::spawn(&sess, &xdg, &signature);
+
+    let monitors = adapter.request("monitors", false);
+    assert!(monitors.starts_with("Monitor HEADLESS-1 (ID 0):\n"));
+    assert!(monitors.contains("\t320x240@60.00000 at 0x0\n"));
+    assert!(monitors.contains("\tfocused: yes\n"));
+    assert!(adapter
+        .request("monitors all", false)
+        .contains("\t320x240@60.00000 at 0x0\n"));
+    let devices = adapter.request("devices", false);
+    assert!(devices.contains("\t\t\tactive keymap:"), "{devices:?}");
+    assert_eq!(adapter.request("plugin list -j", false), "[]");
+    assert_eq!(adapter.request("plugin list", false), "no plugins loaded");
+    assert_eq!(adapter.request("locked", false), "false");
+    assert_eq!(adapter.request("j/locked", false), "{\"locked\":false}");
+    assert_eq!(adapter.request("activewindow", false), "Invalid\n");
+
+    let mut alpha = WmFixtureClient::connect(&sess.socket_path, true).expect("connect alpha");
+    alpha.set_title("alpha-title");
+    alpha.set_app_id("pikes.alpha");
+    alpha
+        .commit_solid(COL_A, 320, 240, T)
+        .expect("commit alpha");
+    let (_, wins) = wait_authority(
+        &sess,
+        |_, windows| windows.len() == 1 && windows[0].visible,
+        "one mapped window",
+    );
+    let id = wins[0].id;
+    let addr = format!("0x{id:x}");
+    wait_request_contains(
+        &adapter,
+        "j/activewindow",
+        &format!("\"address\":\"{addr}\""),
+        "alpha focused",
+    );
+    let plain = adapter.request("activewindow", false);
+    assert!(
+        plain.starts_with(&format!("Window {id:x} -> alpha-title:\n")),
+        "{plain:?}"
+    );
+    assert!(plain.contains("\tpid: "), "{plain:?}");
+
+    let maximize = format!(
+        "hl.dsp.window.fullscreen({{ mode = \"maximized\", action = \"toggle\", window = \"address:{addr}\" }})"
+    );
+    assert_eq!(adapter.dispatch(&maximize), "ok");
+    wait_request_contains(&adapter, "j/clients", "\"fullscreen\":1", "maximized");
+    assert_eq!(adapter.dispatch(&maximize), "ok");
+    wait_request_contains(&adapter, "j/clients", "\"fullscreen\":0", "unmaximized");
+
+    let marker = format!("/tmp/pikes-d240-exec-{}", std::process::id());
+    let _ = fs::remove_file(&marker);
+    let command = format!("printf ok > {marker}");
+    assert_eq!(
+        adapter.dispatch(&format!("hl.dsp.exec_cmd(\"{command}\")")),
+        "ok"
+    );
+    wait_until(
+        || fs::read_to_string(&marker).is_ok_and(|text| text == "ok"),
+        T,
+        "exec_cmd real effect",
+    )
+    .expect("exec_cmd marker");
+    let _ = fs::remove_file(&marker);
+
+    assert_eq!(adapter.dispatch("o.workspaces.focus(2)"), "ok");
+    wait_workspace(&sess, "2", "single-argument o.workspaces.focus");
+    assert_eq!(adapter.dispatch("workspace 1"), "ok");
+    wait_workspace(&sess, "1", "legacy workspace dispatch");
+    assert_eq!(
+        adapter.dispatch(&format!("focuswindow address:{addr}")),
+        "ok"
+    );
+    wait_authority(
+        &sess,
+        |map, windows| focused_id(map, windows) == Some(id),
+        "legacy focuswindow",
+    );
+
+    adapter.kill();
+    sess.quit();
+}
+
+#[test]
 fn hypr_ipc_exact_stock_shell_launcher_dispatch_marks_locker_launcher_role() {
     let mut sess = SessionProc::launch_wm(1000, 3000, None);
     sess.wait_epoch_running(1, T);
@@ -5722,10 +5838,10 @@ fn hypr_ipc_exact_stock_shell_launcher_dispatch_marks_locker_launcher_role() {
     assert!(sess.session_env("PATH", &path).starts_with("ok env"));
     let signature = format!("hypr-d226-{}", std::process::id());
     let mut adapter = AdapterProc::spawn(&sess, &xdg, &signature);
-    let rejected = adapter.dispatch("hl.dsp.exec_cmd(\"touch /tmp/pikes-hypr-pwned\")");
+    let rejected = adapter.dispatch("hl.dsp.exec_cmd(\"command\", { float = true })");
     assert!(
         rejected != "ok" && !rejected.starts_with("ok"),
-        "arbitrary exec_cmd must stay refused: {rejected:?}"
+        "unsupported exec_cmd options must stay refused: {rejected:?}"
     );
     assert!(!Path::new("/tmp/pikes-hypr-pwned").exists());
     assert_eq!(

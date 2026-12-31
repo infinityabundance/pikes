@@ -7,15 +7,18 @@
 //!
 //! Closed compatibility subset
 //! ---------------------------
-//! Request socket (`j/status`, `j/monitors`, `j/workspaces`, `j/clients`,
-//! `j/activewindow`, `j/activeworkspace`, `j/cursorpos`, `cursorpos`,
-//! `dispatch <expr>`) is served from the last authority `omarchy-state`
-//! snapshot. `j/activewindow` returns the focused client object or `{}`,
-//! `j/activeworkspace` the active normal workspace entry, `j/cursorpos`
-//! `{"x":<i32>,"y":<i32>}` and plain `cursorpos` the Hyprland `"x, y"`
-//! form from authority-owned pointer coordinates. Only the following closed
-//! dispatch expressions are accepted and each maps to exactly one typed
-//! authority control command:
+//! Request socket (`j/status`, `j/monitors`, `monitors`/`monitors all`,
+//! `j/workspaces`, `j/clients`, `j/activewindow`, `activewindow`,
+//! `j/activeworkspace`, `j/layers`, `j/instances`, `j/devices`, `devices`,
+//! `plugin list[-j]`, `j/locked`, `locked`, `j/cursorpos`, `cursorpos`,
+//! `dispatch <expr>`) is served from a live authority `omarchy-state`
+//! snapshot (lock-sensitive monitor/option/device queries fetch live). Plain
+//! `activewindow` returns the Hyprland window text or `Invalid`, plain
+//! `monitors`/`devices` return bounded field-shaped text, `cursorpos` returns
+//! the `"x, y"` form, `plugin list` truthfully reports no plugins and
+//! `locked` reports authority lock state. Only the following closed dispatch
+//! expressions are accepted and each maps to exactly one typed authority
+//! control command:
 //! * `o.workspaces.focus(<slot>, "<monitor>")`
 //! * `hl.dsp.focus({ workspace = "<N>" })`
 //! * `hl.dsp.focus({ monitor = "<name>" })` (single output: matching name is ok)
@@ -59,6 +62,12 @@
 //! * `o.universal_paste` (closed script-dispatch symbol -> authority
 //!   `omarchy-adapter-action universal_paste` queued to the installed Lua
 //!   callback alias; no arbitrary symbol/name accepted)
+//! * `hl.dsp.exec_cmd("<command>")` (no option object; bounded printable
+//!   trimmed command <=1024 bytes -> authority `session-exec <hex>`; the
+//!   exact stock shell launcher keeps its locker-launcher role) and
+//!   `hl.dsp.exit()` -> authority `quit`; legacy `workspace <slot>`,
+//!   `focuswindow address:<hex>` and `exec <command>` map to the same typed
+//!   actions. Non-launcher dispatch is refused while locked.
 //!
 //! `<window ref>` is `"address:<hex>"` (optional `0x`, 1..=16 hex digits) or
 //! `hl.get_window("address:<hex>")`. Everything else is rejected explicitly:
@@ -66,7 +75,7 @@
 //! commands above; `hl.dsp.focus` still rejects it), `maximized` as a
 //! `fullscreen` mode, unknown/extra/duplicate fields, malformed/overflowing
 //! integers, escapes, control characters, multiline Lua functions,
-//! `hl.dsp.layout`, `hl.dsp.global`, `hl.dsp.exec_cmd`,
+//! `hl.dsp.layout`, `hl.dsp.global`, `hl.dsp.exec_cmd` option objects,
 //! `window.tag` missing sign/invalid/oversized name,
 //! `hl.config`, `hl.window_rule`, arbitrary `eval` expressions (the pinned
 //! minimize focus-without-warp template is translated by the external
@@ -151,9 +160,11 @@ impl GetPropKind {
 pub enum Request {
     Status,
     Monitors,
+    MonitorsPlain { all: bool },
     Workspaces,
     Clients,
     ActiveWindow,
+    ActiveWindowPlain,
     ActiveWorkspace,
     Layers,
     Instances,
@@ -161,6 +172,9 @@ pub enum Request {
     CursorPosPlain,
     GetOption(String),
     Devices,
+    DevicesPlain,
+    PluginList { json: bool },
+    Locked { json: bool },
     GetProp { window: String, prop: GetPropKind },
     Dispatch(String),
     Reload,
@@ -228,6 +242,8 @@ pub enum DispatchAction {
     },
     UniversalPaste,
     LaunchShellLauncher,
+    ExecCommand(String),
+    Exit,
 }
 
 /// Hex of the exact stock Omarchy shell launcher command the Hyprland
@@ -309,6 +325,14 @@ impl DispatchAction {
             DispatchAction::LaunchShellLauncher => Some(format!(
                 "session-exec {LAUNCH_SHELL_LAUNCHER_HEX} role locker-launcher"
             )),
+            DispatchAction::ExecCommand(command) => {
+                let mut hex = String::with_capacity(command.len() * 2);
+                for byte in command.bytes() {
+                    let _ = write!(hex, "{byte:02x}");
+                }
+                Some(format!("session-exec {hex}"))
+            }
+            DispatchAction::Exit => Some("quit".to_string()),
         }
     }
 }
@@ -453,16 +477,22 @@ pub fn layers_json(snapshot: &Snapshot) -> String {
 /// authority snapshot reports any non-unlocked lock phase (including a lost
 /// locker) so the unmodified pinned `omarchy-hyprland-session-locked` script
 /// exits 0 locked and 1 unlocked (`[]` is readable with no `WORKSPACE`).
-pub fn monitors_json(snapshot: &Snapshot) -> String {
+fn monitor_metrics(snapshot: &Snapshot) -> (i64, i64, i64, i64, u64, u64) {
     let width = i64::from(snapshot.output_width);
     let height = i64::from(snapshot.output_height);
     let (ux, uy, uw, uh) = snapshot.usable_area;
-    let left = clamp_reserved(i64::from(ux), width);
-    let top = clamp_reserved(i64::from(uy), height);
-    let right = clamp_reserved(width - (i64::from(ux) + i64::from(uw)), width);
-    let bottom = clamp_reserved(height - (i64::from(uy) + i64::from(uh)), height);
-    let physical_width = synthetic_physical_mm(snapshot.output_width).max(1);
-    let physical_height = synthetic_physical_mm(snapshot.output_height).max(1);
+    (
+        clamp_reserved(i64::from(ux), width),
+        clamp_reserved(i64::from(uy), height),
+        clamp_reserved(width - (i64::from(ux) + i64::from(uw)), width),
+        clamp_reserved(height - (i64::from(uy) + i64::from(uh)), height),
+        synthetic_physical_mm(snapshot.output_width).max(1),
+        synthetic_physical_mm(snapshot.output_height).max(1),
+    )
+}
+
+pub fn monitors_json(snapshot: &Snapshot) -> String {
+    let (left, top, right, bottom, physical_width, physical_height) = monitor_metrics(snapshot);
     let mut out = String::new();
     out.push_str("[{\"id\":0,\"name\":");
     push_json_string(&mut out, &snapshot.output_name);
@@ -505,6 +535,63 @@ pub fn monitors_json(snapshot: &Snapshot) -> String {
         snapshot.output_width, snapshot.output_height
     );
     out
+}
+
+/// Plain `monitors`/`monitors all` text response in Hyprland's field shape.
+/// Single software-headless output; `all` has the same truthful membership
+/// because the authority advertises exactly one enabled output.
+pub fn monitors_plain(snapshot: &Snapshot, _all: bool) -> String {
+    let (left, top, right, bottom, physical_width, physical_height) = monitor_metrics(snapshot);
+    let special = snapshot
+        .specials
+        .iter()
+        .find(|entry| entry.active)
+        .map(|entry| format!("special:{} ({})", entry.name, entry.name))
+        .unwrap_or_default();
+    format!(
+        "Monitor {} (ID 0):\n\t{}x{}@60.00000 at 0x0\n\tdescription: Pikes Software Headless\n\tmake: Pikes\n\tmodel: Software Headless\n\tphysical size (mm): {physical_width}x{physical_height}\n\tserial: \n\tactive workspace: {} ({})\n\tspecial workspace: {}\n\treserved: {left} {top} {right} {bottom}\n\tscale: {}.0\n\ttransform: 0\n\tfocused: yes\n\tdpmsStatus: 1\n\tvrr: false\n\tdisabled: no\n\tcurrentFormat: XRGB8888\n\tmirrorOf: none\n\n",
+        snapshot.output_name,
+        snapshot.output_width,
+        snapshot.output_height,
+        snapshot.workspace,
+        snapshot.workspace,
+        special,
+        snapshot.output_scale
+    )
+}
+
+fn focused_window(snapshot: &Snapshot) -> Option<&WindowEntry> {
+    let key = snapshot.focus.as_deref()?;
+    snapshot.windows.iter().find(|entry| entry.key == key)
+}
+
+/// Plain `activewindow` text response with the fields pinned Omarchy scripts
+/// read (notably `pid:` and window/workspace identity).
+pub fn active_window_plain(snapshot: &Snapshot) -> String {
+    let Some(window) = focused_window(snapshot) else {
+        return "Invalid\n".to_string();
+    };
+    format!(
+        "Window {:x} -> {}:\n\tmapped: 1\n\thidden: 0\n\tvisible: {}\n\tacceptsInput: 1\n\tat: {},{}\n\tsize: {},{}\n\tworkspace: {} ({})\n\tfloating: {}\n\tmonitor: 0\n\tclass: {}\n\ttitle: {}\n\tinitialClass: {}\n\tinitialTitle: {}\n\tpid: {}\n\txwayland: 0\n\tpinned: {}\n\tfullscreen: {}\n\tfullscreenClient: {}\n\tfocusHistoryID: 0\n",
+        window.id,
+        sanitize_event_text(&window.title, false),
+        u8::from(window.visible),
+        window.x,
+        window.y,
+        window.width,
+        window.height,
+        window.workspace,
+        window.workspace,
+        u8::from(window.floating),
+        sanitize_event_text(&window.app_id, true),
+        sanitize_event_text(&window.title, false),
+        sanitize_event_text(&window.app_id, true),
+        sanitize_event_text(&window.title, false),
+        window.pid,
+        u8::from(window.pinned),
+        u8::from(window.fullscreen != 0),
+        window.fullscreen
+    )
 }
 
 fn push_workspace_name_plain(out: &mut String, snapshot: &Snapshot, workspace: u32) {
@@ -711,9 +798,7 @@ pub fn getprop_response(
 
 /// `j/activewindow` response: focused client object, or `{}` when none.
 pub fn active_window_json(snapshot: &Snapshot) -> String {
-    let key = snapshot.focus.as_deref();
-    let window = key.and_then(|key| snapshot.windows.iter().find(|window| window.key == key));
-    let Some(window) = window else {
+    let Some(window) = focused_window(snapshot) else {
         return "{}".to_string();
     };
     let mut out = String::new();
@@ -881,33 +966,26 @@ pub fn diff_events(previous: &Snapshot, next: &Snapshot) -> Vec<String> {
         }
     }
     for (id, window) in &next_windows {
-        if let Some(old) = previous_windows.get(id) {
-            if old.workspace != window.workspace {
-                let ws_id = workspace_id(next, window.workspace);
-                let mut event = format!("movewindowv2>>0x{id:x},{ws_id},");
-                push_workspace_name_plain(&mut event, next, window.workspace);
-                events.push(event);
-            }
+        let Some(old) = previous_windows.get(id) else {
+            continue;
+        };
+        if old.workspace != window.workspace {
+            let ws_id = workspace_id(next, window.workspace);
+            let mut event = format!("movewindowv2>>0x{id:x},{ws_id},");
+            push_workspace_name_plain(&mut event, next, window.workspace);
+            events.push(event);
         }
-    }
-    for (id, window) in &next_windows {
-        if let Some(old) = previous_windows.get(id) {
-            if old.floating != window.floating {
-                events.push(format!(
-                    "changefloatingmode>>0x{id:x},{}",
-                    u8::from(window.floating)
-                ));
-            }
+        if old.floating != window.floating {
+            events.push(format!(
+                "changefloatingmode>>0x{id:x},{}",
+                u8::from(window.floating)
+            ));
         }
-    }
-    for (id, window) in &next_windows {
-        if let Some(old) = previous_windows.get(id) {
-            if old.title != window.title {
-                events.push(format!(
-                    "windowtitlev2>>0x{id:x},{}",
-                    sanitize_event_text(&window.title, false)
-                ));
-            }
+        if old.title != window.title {
+            events.push(format!(
+                "windowtitlev2>>0x{id:x},{}",
+                sanitize_event_text(&window.title, false)
+            ));
         }
     }
     for (id, window) in &next_windows {
@@ -956,16 +1034,24 @@ pub fn classify_request(bytes: &[u8]) -> Request {
     }
     match text {
         "j/status" => Request::Status,
-        "j/monitors" => Request::Monitors,
+        "j/monitors" | "j/monitors all" => Request::Monitors,
+        "monitors" => Request::MonitorsPlain { all: false },
+        "monitors all" => Request::MonitorsPlain { all: true },
         "j/workspaces" => Request::Workspaces,
         "j/clients" => Request::Clients,
         "j/activewindow" => Request::ActiveWindow,
+        "activewindow" => Request::ActiveWindowPlain,
         "j/activeworkspace" => Request::ActiveWorkspace,
         "j/layers" => Request::Layers,
         "j/instances" => Request::Instances,
         "j/cursorpos" => Request::CursorPosJson,
         "cursorpos" => Request::CursorPosPlain,
         "j/devices" => Request::Devices,
+        "devices" => Request::DevicesPlain,
+        "plugin list -j" | "j/plugin list" => Request::PluginList { json: true },
+        "plugin list" => Request::PluginList { json: false },
+        "j/locked" => Request::Locked { json: true },
+        "locked" => Request::Locked { json: false },
         "reload" => Request::Reload,
         "configerrors" => Request::ConfigErrors,
         _ => match text.strip_prefix("j/getoption ") {
@@ -1250,6 +1336,10 @@ fn expect_int(value: &FieldValue) -> Result<i32, &'static str> {
     }
 }
 
+fn only_fields(fields: &BTreeMap<String, FieldValue>, allowed: &[&str]) -> bool {
+    fields.keys().all(|key| allowed.contains(&key.as_str()))
+}
+
 fn parse_window_field(value: &FieldValue, snapshot: &Snapshot) -> Result<u64, &'static str> {
     match value {
         FieldValue::Str(selector) | FieldValue::WindowCall(selector) => {
@@ -1267,6 +1357,17 @@ fn resolve_window_field(
         Some(value) => parse_window_field(value, snapshot),
         None => focus_window_id(snapshot).ok_or(ERR_UNSUPPORTED),
     }
+}
+
+fn checked_exec_command(command: &str) -> Result<DispatchAction, &'static str> {
+    if command.is_empty()
+        || command.len() > 1024
+        || command.chars().any(char::is_control)
+        || command.trim() != command
+    {
+        return Err(ERR_UNSUPPORTED);
+    }
+    Ok(DispatchAction::ExecCommand(command.to_string()))
 }
 
 fn fullscreen_state_action(window: u64, client: i32) -> Result<DispatchAction, &'static str> {
@@ -1304,6 +1405,31 @@ pub fn parse_dispatch(
     ) {
         return Ok(DispatchAction::LaunchShellLauncher);
     }
+    if trimmed == "hl.dsp.exit()" {
+        return Ok(DispatchAction::Exit);
+    }
+    if let Some(rest) = trimmed.strip_prefix("hl.dsp.exec_cmd(") {
+        let mut parser = ExprParser::new(rest.as_bytes());
+        parser.skip_spaces();
+        let command = parser.parse_string()?;
+        parser.skip_spaces();
+        parser.expect(")")?;
+        parser.finish()?;
+        return checked_exec_command(&command);
+    }
+    if let Some(rest) = trimmed.strip_prefix("workspace ") {
+        return Ok(DispatchAction::Workspace(parse_workspace_arg(
+            rest.trim_matches(' '),
+            snapshot,
+        )?));
+    }
+    if let Some(rest) = trimmed.strip_prefix("focuswindow ") {
+        let window = parse_window_ref(rest.trim_matches(' '), snapshot)?;
+        return Ok(DispatchAction::FocusWindow(window));
+    }
+    if let Some(rest) = trimmed.strip_prefix("exec ") {
+        return checked_exec_command(rest.trim_matches(' '));
+    }
     if let Some(rest) = trimmed.strip_prefix("fullscreenstate ") {
         let mut tokens = rest.split(' ');
         let internal = parse_int_token(tokens.next().ok_or(ERR_UNSUPPORTED)?)?;
@@ -1328,14 +1454,19 @@ pub fn parse_dispatch(
             std::str::from_utf8(&parser.bytes[start..parser.pos]).map_err(|_| ERR_UNSUPPORTED)?;
         let slot = parse_workspace_arg(slot_text, snapshot)?;
         parser.skip_spaces();
-        parser.expect(",")?;
-        parser.skip_spaces();
-        let monitor = parser.parse_string()?;
-        parser.skip_spaces();
-        parser.expect(")")?;
-        parser.finish()?;
-        if monitor != snapshot.output_name {
-            return Err(ERR_UNSUPPORTED);
+        if parser.peek() == Some(b',') {
+            parser.pos += 1;
+            parser.skip_spaces();
+            let monitor = parser.parse_string()?;
+            parser.skip_spaces();
+            parser.expect(")")?;
+            parser.finish()?;
+            if monitor != snapshot.output_name {
+                return Err(ERR_UNSUPPORTED);
+            }
+        } else {
+            parser.expect(")")?;
+            parser.finish()?;
         }
         return Ok(DispatchAction::Workspace(slot));
     }
@@ -1435,9 +1566,7 @@ pub fn parse_dispatch(
                 if fields.len() < 2
                     || fields.len() > 3
                     || !fields.contains_key("window")
-                    || fields
-                        .keys()
-                        .any(|key| !matches!(key.as_str(), "workspace" | "window" | "follow"))
+                    || !only_fields(&fields, &["workspace", "window", "follow"])
                 {
                     return Err(ERR_UNSUPPORTED);
                 }
@@ -1468,9 +1597,7 @@ pub fn parse_dispatch(
                     || fields.len() > 3
                     || !fields.contains_key("x")
                     || !fields.contains_key("y")
-                    || fields
-                        .keys()
-                        .any(|key| !matches!(key.as_str(), "x" | "y" | "window"))
+                    || !only_fields(&fields, &["x", "y", "window"])
                 {
                     return Err(ERR_UNSUPPORTED);
                 }
@@ -1486,9 +1613,7 @@ pub fn parse_dispatch(
         ["window", "tag"] => {
             if fields.len() > 2
                 || !fields.contains_key("tag")
-                || fields
-                    .keys()
-                    .any(|key| !matches!(key.as_str(), "tag" | "window"))
+                || !only_fields(&fields, &["tag", "window"])
             {
                 return Err(ERR_UNSUPPORTED);
             }
@@ -1520,9 +1645,7 @@ pub fn parse_dispatch(
         ["window", "float"] => {
             if fields.len() > 2
                 || !fields.contains_key("action")
-                || fields
-                    .keys()
-                    .any(|key| !matches!(key.as_str(), "action" | "window"))
+                || !only_fields(&fields, &["action", "window"])
             {
                 return Err(ERR_UNSUPPORTED);
             }
@@ -1543,29 +1666,49 @@ pub fn parse_dispatch(
             }
         }
         ["window", "fullscreen"] => {
-            if fields.len() > 2
+            if fields.len() > 3
                 || !fields.contains_key("mode")
-                || fields
-                    .keys()
-                    .any(|key| !matches!(key.as_str(), "mode" | "window"))
+                || !only_fields(&fields, &["mode", "window", "action"])
             {
                 return Err(ERR_UNSUPPORTED);
             }
-            if expect_str(&fields["mode"])? != "fullscreen" {
-                return Err(ERR_UNSUPPORTED);
+            let mode = expect_str(&fields["mode"])?;
+            let action = fields.get("action").map(expect_str).transpose()?;
+            let window = resolve_window_field(&fields, snapshot)?;
+            if action.is_none() && mode == "fullscreen" {
+                return Ok(DispatchAction::ToggleFullscreen(window));
             }
-            Ok(DispatchAction::ToggleFullscreen(resolve_window_field(
-                &fields, snapshot,
-            )?))
+            let current = snapshot
+                .windows
+                .iter()
+                .find(|entry| entry.id == window)
+                .map(|entry| entry.fullscreen)
+                .ok_or(ERR_UNSUPPORTED)?;
+            let target = match mode {
+                "fullscreen" => 2u8,
+                "maximized" => 1u8,
+                _ => return Err(ERR_UNSUPPORTED),
+            };
+            let want = match action.unwrap_or("toggle") {
+                "toggle" => current != target,
+                "set" => true,
+                "unset" => false,
+                _ => return Err(ERR_UNSUPPORTED),
+            };
+            let mode = match (want, target) {
+                (false, _) => "none",
+                (true, 1) => "maximized",
+                (true, 2) => "fullscreen",
+                _ => return Err(ERR_UNSUPPORTED),
+            };
+            Ok(DispatchAction::SetFullscreen { window, mode })
         }
         ["window", "fullscreen_state"] => {
             if fields.len() < 2
                 || fields.len() > 3
                 || !fields.contains_key("internal")
                 || !fields.contains_key("client")
-                || fields
-                    .keys()
-                    .any(|key| !matches!(key.as_str(), "internal" | "client" | "window"))
+                || !only_fields(&fields, &["internal", "client", "window"])
             {
                 return Err(ERR_UNSUPPORTED);
             }
@@ -1582,9 +1725,7 @@ pub fn parse_dispatch(
                     || fields.len() > 4
                     || !fields.contains_key("x")
                     || !fields.contains_key("y")
-                    || fields
-                        .keys()
-                        .any(|key| !matches!(key.as_str(), "x" | "y" | "relative" | "window"))
+                    || !only_fields(&fields, &["x", "y", "relative", "window"])
                 {
                     return Err(ERR_UNSUPPORTED);
                 }
@@ -1609,9 +1750,7 @@ pub fn parse_dispatch(
                     || fields.len() > 3
                     || !fields.contains_key("x")
                     || !fields.contains_key("y")
-                    || fields
-                        .keys()
-                        .any(|key| !matches!(key.as_str(), "x" | "y" | "window"))
+                    || !only_fields(&fields, &["x", "y", "window"])
                 {
                     return Err(ERR_UNSUPPORTED);
                 }
@@ -1629,11 +1768,7 @@ pub fn parse_dispatch(
             }
         }
         ["window", "pin"] => {
-            if fields.len() > 2
-                || fields
-                    .keys()
-                    .any(|key| !matches!(key.as_str(), "action" | "window"))
-            {
+            if fields.len() > 2 || !only_fields(&fields, &["action", "window"]) {
                 return Err(ERR_UNSUPPORTED);
             }
             let pinned = match fields.get("action") {
@@ -1649,7 +1784,7 @@ pub fn parse_dispatch(
             Ok(DispatchAction::PinWindow { window, pinned })
         }
         ["window", "center"] => {
-            if fields.len() > 1 || fields.keys().any(|key| !matches!(key.as_str(), "window")) {
+            if fields.len() > 1 || !only_fields(&fields, &["window"]) {
                 return Err(ERR_UNSUPPORTED);
             }
             let window = resolve_window_field(&fields, snapshot)?;
@@ -1659,9 +1794,7 @@ pub fn parse_dispatch(
             if fields.is_empty()
                 || fields.len() > 2
                 || !fields.contains_key("mode")
-                || fields
-                    .keys()
-                    .any(|key| !matches!(key.as_str(), "mode" | "window"))
+                || !only_fields(&fields, &["mode", "window"])
             {
                 return Err(ERR_UNSUPPORTED);
             }
@@ -2784,7 +2917,6 @@ mod tests {
         );
         let rejected = [
             "",
-            "workspace 2",
             "hyprctl dispatch workspace 2",
             "hl.dsp.focus({ workspace = \"m+1\" })",
             "hl.dsp.focus({ workspace = \"r-1\" })",
@@ -2807,7 +2939,8 @@ mod tests {
             "hl.dsp.focus({ window = hl.get_window(\"class:pikes.alpha\") })",
             "hl.dsp.focus({ direction = \"left\" })",
             "hl.dsp.focus(function() return 1 end)",
-            "hl.dsp.exec_cmd(\"rm -rf /\")",
+            "hl.dsp.exec_cmd(\"unterminated)",
+            "hl.dsp.exec_cmd(\"\")",
             "hl.dsp.layout(\"dwindle\")",
             "hl.dsp.global(\"fullscreen\")",
             "hl.dsp.window.alter_zorder({ window = \"address:0x1a\" })",
@@ -2843,7 +2976,7 @@ mod tests {
             "hl.dsp.window.close({})",
             "hl.dsp.window.float({ window = \"address:0x1a\" })",
             "hl.dsp.window.float({ action = \"on\", window = \"address:0x1a\", extra = true })",
-            "hl.dsp.window.fullscreen({ mode = \"maximized\", window = \"address:0x1a\" })",
+            "hl.dsp.window.fullscreen({ mode = \"maximized\", action = \"bogus\", window = \"address:0x1a\" })",
             "hl.dsp.window.fullscreen({ window = \"address:0x1a\" })",
             "hl.dsp.window.set_prop({ prop = \"border\", value = \"1\", window = \"address:0x1a\" })",
             "hl.dsp.window.set_prop({ prop = \"no_anim\", value = \"0\", window = \"address:0x1a\" })",
@@ -3095,9 +3228,102 @@ mod tests {
     }
 
     #[test]
+    fn plain_queries_and_extended_dispatch_forms_are_truthful() {
+        let mut window = win(0x1a, "1:10", 1, "foot", "term", false, false);
+        window.pid = 4242;
+        let snapshot = snap("s1", 1, Some("1:10"), vec![window.clone()]);
+        let monitors = monitors_plain(&snapshot, false);
+        assert!(monitors.starts_with("Monitor HEADLESS-1 (ID 0):\n"));
+        assert!(monitors.contains("\t320x240@60.00000 at 0x0\n"));
+        assert!(monitors.contains("\tfocused: yes\n"));
+        assert!(monitors_plain(&snapshot, true).contains("\t320x240@"));
+        let active = active_window_plain(&snapshot);
+        assert!(active.starts_with("Window 1a -> term:\n"));
+        assert!(active.contains("\tpid: 4242\n"));
+        assert_eq!(
+            active_window_plain(&snap("s1", 1, None, Vec::new())),
+            "Invalid\n"
+        );
+        assert_eq!(
+            classify_request(b"plugin list -j"),
+            Request::PluginList { json: true }
+        );
+        assert_eq!(
+            classify_request(b"j/locked"),
+            Request::Locked { json: true }
+        );
+        assert_eq!(
+            parse_dispatch(
+                "hl.dsp.window.fullscreen({ mode = \"maximized\", action = \"toggle\", window = \"address:0x1a\" })",
+                &snapshot
+            )
+            .expect("maximized toggle")
+            .authority_line()
+            .as_deref(),
+            Some("omarchy-set-fullscreen 26 maximized")
+        );
+        let mut maximized = snapshot.clone();
+        maximized.windows[0].fullscreen = 1;
+        assert_eq!(
+            parse_dispatch(
+                "hl.dsp.window.fullscreen({ mode = \"maximized\", action = \"toggle\", window = \"address:0x1a\" })",
+                &maximized
+            )
+            .expect("maximized unset")
+            .authority_line()
+            .as_deref(),
+            Some("omarchy-set-fullscreen 26 none")
+        );
+        assert_eq!(
+            parse_dispatch("hl.dsp.exec_cmd(\"true\")", &snapshot)
+                .expect("exec command")
+                .authority_line()
+                .as_deref(),
+            Some("session-exec 74727565")
+        );
+        assert_eq!(
+            parse_dispatch("hl.dsp.exit()", &snapshot)
+                .expect("exit")
+                .authority_line()
+                .as_deref(),
+            Some("quit")
+        );
+        assert_eq!(
+            parse_dispatch("workspace 2", &snapshot),
+            Ok(DispatchAction::Workspace(2))
+        );
+        assert_eq!(
+            parse_dispatch("focuswindow address:0x1a", &snapshot),
+            Ok(DispatchAction::FocusWindow(0x1a))
+        );
+        assert_eq!(
+            parse_dispatch("o.workspaces.focus(2)", &snapshot),
+            Ok(DispatchAction::Workspace(2))
+        );
+    }
+
+    #[test]
     fn request_classification_is_bounded_and_strict() {
         assert_eq!(classify_request(b"j/status"), Request::Status);
         assert_eq!(classify_request(b"j/monitors"), Request::Monitors);
+        assert_eq!(classify_request(b"j/monitors all"), Request::Monitors);
+        assert_eq!(
+            classify_request(b"monitors"),
+            Request::MonitorsPlain { all: false }
+        );
+        assert_eq!(
+            classify_request(b"monitors all"),
+            Request::MonitorsPlain { all: true }
+        );
+        assert_eq!(
+            classify_request(b"plugin list -j"),
+            Request::PluginList { json: true }
+        );
+        assert_eq!(
+            classify_request(b"j/locked"),
+            Request::Locked { json: true }
+        );
+        assert_eq!(classify_request(b"devices"), Request::DevicesPlain);
         assert_eq!(classify_request(b"j/workspaces"), Request::Workspaces);
         assert_eq!(classify_request(b"j/clients"), Request::Clients);
         assert_eq!(classify_request(b"j/activewindow"), Request::ActiveWindow);
@@ -3119,7 +3345,10 @@ mod tests {
         assert_eq!(classify_request(b"configerrors"), Request::ConfigErrors);
         assert_eq!(classify_request(b"reload extra"), Request::Unknown);
         assert_eq!(classify_request(b"configerrors extra"), Request::Unknown);
-        assert_eq!(classify_request(b"activewindow"), Request::Unknown);
+        assert_eq!(
+            classify_request(b"activewindow"),
+            Request::ActiveWindowPlain
+        );
         assert_eq!(classify_request(b"activeworkspace"), Request::Unknown);
         assert_eq!(
             classify_request(b"dispatch hl.dsp.focus({ workspace = \"1\" })"),

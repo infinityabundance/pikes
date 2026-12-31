@@ -2230,3 +2230,26 @@ isolate real foot/GTK clients and cross-session input refusal; full suite
 fabrication, no forced kernel PGID reuse, 50 ms reaping timer remains,
 unverifiable detached descendants preserved. See `docs/contracts.md` §132,
 `docs/decisions.md` D237 and `docs/evidence.md` D237.
+
+**D240 consumer-level IPC request audit update:** the unpublished D221 36-of-65
+reviewer set is not reconstructed or substituted; it remains metadata in
+`ipc-request-coverage.tsv`. A new independent consumer enumeration
+(`lab/compat-requirements/ipc-consumer-requests.tsv`, 65 request forms, 113
+exact pinned fixture citations verified by `lab/ipc_consumer_audit.sh`) records
+seven-way classification with orthogonal implementation/environment and five
+request dimensions. Honest status: 41 Implemented, 9 Partial, 15 Missing
+(includes `binds`, extended input getoption, keyword, `seterror`, hyprsunset,
+`switchxkblayout`, eval env/monitor/config/window_rule, relative resize/move,
+pid/class close selectors), 3 Missing rows also Environment blocked
+(hyprsunset), **0 Verified parity** because no pinned differential oracle
+exists. Plain `monitors`/`monitors all`/`activewindow`/`devices`,
+`plugin list[-j]`, `j/monitors all`, `j/locked`/`locked`, live lock-sensitive
+monitor/device reads, typed fullscreen `mode`+`action`, bounded simple
+`exec_cmd`/legacy `exec`/`workspace`/`focuswindow` and `exit` are Implemented;
+locked dispatch refuses all newly accepted non-launcher forms and spawns
+nothing. Upstream 38-command tracker is 12 answered / 4 partial / 22 not
+answered. `omarchy-court` notification-remap synchronization is now
+state-convergent (10/0 x3); full suite 995/0/61, working-day 36/11/6/0,
+budget/footprint PASS. Request acceptance is never differential parity; the
+Atlas remains zero verified-parity pending the pinned Hyprland oracle. See
+`docs/contracts.md` §135, `docs/decisions.md` D240 and `docs/evidence.md` D240.
