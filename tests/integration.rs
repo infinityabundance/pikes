@@ -97,10 +97,21 @@ fn worker_recovery_full_recomposes_occluded_scene_then_incremental_damage() {
 
         // Replacement worker must restore the full scene via Hello and then
         // apply subsequent damage/occlusion incrementally.
+        let full_writes_before = sess.val_u64("worker_output_full_writes");
+        let partial_writes_before = sess.val_u64("worker_output_partial_writes");
         let epoch0 = sess.epoch();
         sess.kill_worker(Signal::KILL);
         sess.wait_epoch_running(epoch0 + 1, T);
         sess.wait_output(epoch0 + 1, 2, T);
+        let hello_status = sess.status();
+        assert_eq!(
+            hello_status["worker_last_output_slots_valid"], "1",
+            "Hello restoration must full-write exactly one slot and invalidate the other"
+        );
+        assert!(
+            sess.val_u64("worker_output_full_writes") > full_writes_before,
+            "Hello restoration must perform a full output write ({transport})"
+        );
 
         let seq = bottom.begin_frame(3).expect("begin hidden frame 3");
         bottom
@@ -134,6 +145,26 @@ fn worker_recovery_full_recomposes_occluded_scene_then_incremental_damage() {
         assert_eq!(st["active_connections"], "2");
         assert_eq!(st["stale_rejected"], "0");
         assert_eq!(st["duplicates_ignored"], "0");
+        assert_eq!(
+            st["worker_last_output_slots_valid"], "2",
+            "second publication after recovery must also write the other slot fully"
+        );
+        assert_eq!(
+            st["worker_output_full_writes"]
+                .parse::<u64>()
+                .unwrap()
+                .saturating_sub(full_writes_before),
+            2,
+            "Hello plus the first post-recovery publish must be full writes ({transport})"
+        );
+        assert_eq!(
+            st["worker_output_partial_writes"]
+                .parse::<u64>()
+                .unwrap()
+                .saturating_sub(partial_writes_before),
+            0,
+            "post-recovery slot warmup must not use partial writes ({transport})"
+        );
         sess.quit();
     }
 }
@@ -168,6 +199,10 @@ fn partial_client_damage_is_propagated_and_byte_identical() {
         let composed_before = sess.val_u64("worker_composed_pixels");
         let full_before = sess.val_u64("worker_full_recomposes");
         let damage_before = sess.val_u64("worker_damage_recomposes");
+        let output_full_before = sess.val_u64("worker_output_full_writes");
+        let output_partial_before = sess.val_u64("worker_output_partial_writes");
+        let output_pixels_before = sess.val_u64("worker_output_pixel_bytes");
+        let output_writes_before = sess.val_u64("worker_output_write_bytes");
 
         client
             .commit_solid_region(color_b, W, H, (PX, PY, PW, PH), T)
@@ -200,6 +235,99 @@ fn partial_client_damage_is_propagated_and_byte_identical() {
                 .saturating_sub(damage_before)
                 >= 1,
             "partial update must use the damage path ({transport})"
+        );
+        let status = sess.status();
+        assert_eq!(
+            status["worker_last_output_slots_valid"], "2",
+            "second publication must initialize the other output slot ({transport})"
+        );
+        let published_writes = sess
+            .val_u64("worker_output_full_writes")
+            .saturating_sub(output_full_before)
+            + sess
+                .val_u64("worker_output_partial_writes")
+                .saturating_sub(output_partial_before);
+        assert_eq!(
+            published_writes, 1,
+            "the partial update must publish exactly one output frame ({transport})"
+        );
+        let first_update_pixels = sess
+            .val_u64("worker_output_pixel_bytes")
+            .saturating_sub(output_pixels_before);
+        assert!(
+            first_update_pixels > 0,
+            "output pixel bytes must be observable ({transport})"
+        );
+        assert_eq!(
+            sess.val_u64("worker_output_write_bytes")
+                .saturating_sub(output_writes_before),
+            first_update_pixels + 64,
+            "output write bytes include the header ({transport})"
+        );
+
+        // Third publication alternates back to the first slot and writes only
+        // the accumulated 20x15 damage rows.
+        let color_c = [0xC0, 0x40, 0x30, 0xFF];
+        let composed_before_c = sess.val_u64("worker_composed_pixels");
+        let full_before_c = sess.val_u64("worker_full_recomposes");
+        let damage_before_c = sess.val_u64("worker_damage_recomposes");
+        let output_full_before_c = sess.val_u64("worker_output_full_writes");
+        let output_partial_before_c = sess.val_u64("worker_output_partial_writes");
+        let output_pixels_before_c = sess.val_u64("worker_output_pixel_bytes");
+        let output_writes_before_c = sess.val_u64("worker_output_write_bytes");
+        client
+            .commit_solid_region(color_c, W, H, (PX, PY, PW, PH), T)
+            .expect("second partial region commit");
+        let mut expected_c = expected_b.clone();
+        for y in PY..PY + PH {
+            for x in PX..PX + PW {
+                let index = ((y * pikes::core::OUTPUT_WIDTH + x) * 4) as usize;
+                expected_c[index..index + 4]
+                    .copy_from_slice(&[color_c[0], color_c[1], color_c[2], 0xFF]);
+            }
+        }
+        sess.wait_output_raw(1, &expected_c, T, "steady partial damaged frame oracle");
+        assert_eq!(
+            sess.val_u64("worker_composed_pixels")
+                .saturating_sub(composed_before_c),
+            u64::from(PW * PH),
+            "steady partial composed pixels ({transport})"
+        );
+        assert_eq!(
+            sess.val_u64("worker_full_recomposes")
+                .saturating_sub(full_before_c),
+            0
+        );
+        assert!(
+            sess.val_u64("worker_damage_recomposes")
+                .saturating_sub(damage_before_c)
+                >= 1
+        );
+        assert_eq!(
+            sess.val_u64("worker_output_partial_writes")
+                .saturating_sub(output_partial_before_c),
+            1,
+            "steady partial update must write only the accumulated damage rows ({transport})"
+        );
+        assert_eq!(
+            sess.val_u64("worker_output_full_writes")
+                .saturating_sub(output_full_before_c),
+            0,
+            "steady partial update must not write a full frame ({transport})"
+        );
+        let steady_pixel_bytes = sess
+            .val_u64("worker_output_pixel_bytes")
+            .saturating_sub(output_pixels_before_c);
+        assert_eq!(
+            steady_pixel_bytes,
+            u64::from(PW * PH * 4),
+            "steady output pixel bytes must equal the damaged region ({transport})"
+        );
+        assert_eq!(
+            sess.val_u64("worker_output_write_bytes")
+                .saturating_sub(output_writes_before_c),
+            steady_pixel_bytes + 64,
+            "steady output write bytes include the header ({transport})"
         );
         let status = sess.status();
         assert_eq!(status["accepted_connections"], "1");

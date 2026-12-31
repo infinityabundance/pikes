@@ -32,7 +32,10 @@ use crate::ipc::{
     recv_message_into, send_message_into, ArenaLayer, IpcError, LayerMeta, Message, PresentedStats,
     ERROR_CODE_PRESENTER_CLOSED,
 };
-use crate::output::{FrameWriterState, OutputHeader, OUTPUT_FORMAT_XRGB8888, OUTPUT_VERSION};
+use crate::output::{
+    FrameWriterState, OutputDamage, OutputHeader, OutputPublication, OUTPUT_FORMAT_XRGB8888,
+    OUTPUT_VERSION,
+};
 
 #[cfg(feature = "lab-hooks")]
 pub const FAULT_EXIT_START: &str = "exit_start";
@@ -326,6 +329,20 @@ pub(crate) trait FramePresenter {
         frame_seq: u64,
         pixels: &[u8],
     ) -> WorkerResult<()>;
+    /// Damage-aware presentation hook. The default preserves compatibility by
+    /// delegating to the full-frame `present_frame`; presenters that can
+    /// publish incrementally override it. `None` means full-frame conservative.
+    fn present_frame_damage(
+        &mut self,
+        width: u32,
+        height: u32,
+        frame_seq: u64,
+        pixels: &[u8],
+        damage: Option<OutputDamage>,
+    ) -> WorkerResult<()> {
+        let _ = damage;
+        self.present_frame(width, height, frame_seq, pixels)
+    }
     fn pump(&mut self) -> WorkerResult<()>;
     /// Static reason when the presenter ended intentionally (parent close or
     /// scoped escape); worker-reported errors then become an intentional-close
@@ -590,7 +607,10 @@ impl Worker {
         Ok(views)
     }
 
-    fn write_output_frame(&mut self) -> WorkerResult<()> {
+    fn write_output_frame(
+        &mut self,
+        damage: Option<OutputDamage>,
+    ) -> WorkerResult<OutputPublication> {
         let next = self
             .frame_seq
             .checked_add(1)
@@ -604,14 +624,19 @@ impl Worker {
             seq: next,
             pid: std::process::id(),
         };
-        self.output_state
-            .write_frame(&self.output, &header, &self.composer.buffer)
+        let publication = self
+            .output_state
+            .write_frame_damage(&self.output, &header, &self.composer.buffer, damage)
             .map_err(|e| format!("output write failed: {e}"))?;
         self.presented_frame_pending = false;
         if let Some(presenter) = self.presenter.as_mut() {
-            if let Err(e) =
-                presenter.present_frame(self.width, self.height, next, &self.composer.buffer)
-            {
+            if let Err(e) = presenter.present_frame_damage(
+                self.width,
+                self.height,
+                next,
+                &self.composer.buffer,
+                damage,
+            ) {
                 return Err(if presenter.close_reason().is_some() {
                     PRESENTER_CLOSED_ERROR.to_string()
                 } else {
@@ -621,10 +646,10 @@ impl Worker {
             self.presented_frame_pending = true;
         }
         self.frame_seq = next;
-        Ok(())
+        Ok(publication)
     }
 
-    fn compose_full(&mut self) -> WorkerResult<()> {
+    fn compose_full(&mut self) -> WorkerResult<OutputPublication> {
         let ok = {
             let views = Self::build_views(&self.layers, self.arena.as_ref())?;
             self.composer.full(self.width, self.height, &views)
@@ -632,7 +657,7 @@ impl Worker {
         if !ok {
             return Err("composition buffer size mismatch".to_string());
         }
-        self.write_output_frame()
+        self.write_output_frame(None)
     }
 
     fn finish_scene(
@@ -647,9 +672,10 @@ impl Worker {
         let changes = scene_changes(old_metas, &next_metas);
         if !self.composer.initialized || changes.order_changed {
             self.layers = next;
-            self.compose_full()?;
+            let publication = self.compose_full()?;
             let mut stats = PresentedStats::full_for(self.width, self.height);
             stats.reused_layers = reused_layers;
+            stats.set_output(&publication);
             return self.report_presentation(seq, stats);
         }
         let mut damage = Rect::EMPTY;
@@ -724,9 +750,18 @@ impl Worker {
             return Err("composition buffer size mismatch".to_string());
         }
         self.layers = next;
-        self.write_output_frame()?;
-        let stats =
+        let output_damage = OutputDamage::from_xyxy(
+            damage.x0,
+            damage.y0,
+            damage.x1,
+            damage.y1,
+            self.width,
+            self.height,
+        );
+        let publication = self.write_output_frame(output_damage)?;
+        let mut stats =
             PresentedStats::damage(reused_layers, rect_area(damage, self.width, self.height));
+        stats.set_output(&publication);
         self.report_presentation(seq, stats)
     }
 
@@ -748,9 +783,10 @@ impl Worker {
     ) -> WorkerResult<Option<String>> {
         let reused_layers = u32::from(reused);
         if !self.composer.initialized || order_changed {
-            self.compose_full()?;
+            let publication = self.compose_full()?;
             let mut stats = PresentedStats::full_for(self.width, self.height);
             stats.reused_layers = reused_layers;
+            stats.set_output(&publication);
             return self.report_presentation(seq, stats);
         }
         let identical =
@@ -808,9 +844,18 @@ impl Worker {
         if !ok {
             return Err("composition buffer size mismatch".to_string());
         }
-        self.write_output_frame()?;
-        let stats =
+        let output_damage = OutputDamage::from_xyxy(
+            damage.x0,
+            damage.y0,
+            damage.x1,
+            damage.y1,
+            self.width,
+            self.height,
+        );
+        let publication = self.write_output_frame(output_damage)?;
+        let mut stats =
             PresentedStats::damage(reused_layers, rect_area(damage, self.width, self.height));
+        stats.set_output(&publication);
         self.report_presentation(seq, stats)
     }
 
@@ -847,10 +892,11 @@ impl Worker {
         }
         self.layers = next;
         self.composer.invalidate();
-        self.compose_full()?;
+        let publication = self.compose_full()?;
         self.fault.hit(FaultPoint::RestoreCompletion, self.epoch)?;
         let mut stats = PresentedStats::full_for(self.width, self.height);
         stats.reused_layers = reused;
+        stats.set_output(&publication);
         self.send_completion(seq, stats)?;
         Ok(())
     }
@@ -913,10 +959,11 @@ impl Worker {
         }
         self.layers = next;
         self.composer.invalidate();
-        self.compose_full()?;
+        let publication = self.compose_full()?;
         self.fault.hit(FaultPoint::RestoreCompletion, self.epoch)?;
         let mut stats = PresentedStats::full_for(self.width, self.height);
         stats.reused_layers = reused;
+        stats.set_output(&publication);
         self.send_completion(seq, stats)?;
         Ok(())
     }
@@ -1187,8 +1234,9 @@ impl Worker {
             .position(|layer| layer.meta.surface == surface);
         let old_layer = old_index.map(|index| self.layers.remove(index));
         if !self.composer.initialized {
-            self.compose_full()?;
-            self.send_completion(seq, PresentedStats::full_for(self.width, self.height))?;
+            let publication = self.compose_full()?;
+            let stats = PresentedStats::full_for(self.width, self.height).with_output(&publication);
+            self.send_completion(seq, stats)?;
             return Ok(());
         }
         if let Some(old) = old_layer {
@@ -1208,9 +1256,18 @@ impl Worker {
                     if !ok {
                         return Err("composition buffer size mismatch".to_string());
                     }
-                    self.write_output_frame()?;
+                    let output_damage = OutputDamage::from_xyxy(
+                        damage.x0,
+                        damage.y0,
+                        damage.x1,
+                        damage.y1,
+                        self.width,
+                        self.height,
+                    );
+                    let publication = self.write_output_frame(output_damage)?;
                     let area = rect_area(damage, self.width, self.height);
-                    self.send_completion(seq, PresentedStats::damage(0, area))?;
+                    let stats = PresentedStats::damage(0, area).with_output(&publication);
+                    self.send_completion(seq, stats)?;
                     return Ok(());
                 }
             }
@@ -1942,8 +1999,8 @@ mod tests {
         frame_seq: u64,
         bytes: usize,
         digest: u8,
+        damage: Option<OutputDamage>,
     }
-
     struct RecordingPresenter {
         frames: Arc<Mutex<Vec<RecordedFrame>>>,
         pumps: Arc<AtomicU64>,
@@ -1957,6 +2014,17 @@ mod tests {
             frame_seq: u64,
             pixels: &[u8],
         ) -> WorkerResult<()> {
+            self.present_frame_damage(width, height, frame_seq, pixels, None)
+        }
+
+        fn present_frame_damage(
+            &mut self,
+            width: u32,
+            height: u32,
+            frame_seq: u64,
+            pixels: &[u8],
+            damage: Option<OutputDamage>,
+        ) -> WorkerResult<()> {
             let digest = pixels.iter().fold(0u8, |acc, byte| acc ^ byte);
             self.frames
                 .lock()
@@ -1967,6 +2035,7 @@ mod tests {
                     frame_seq,
                     bytes: pixels.len(),
                     digest,
+                    damage,
                 });
             Ok(())
         }
@@ -2008,6 +2077,7 @@ mod tests {
                 frame_seq: hdr.seq,
                 bytes: pixels.len(),
                 digest: pixels.iter().fold(0u8, |acc, byte| acc ^ byte),
+                damage: None,
             }
         );
         assert_eq!(
@@ -2023,6 +2093,82 @@ mod tests {
         assert!(fds.is_empty());
         assert!(matches!(msg, Message::Shutdown { epoch: 1 }));
         assert!(pumps.load(Ordering::Relaxed) >= 1);
+    }
+
+    #[test]
+    fn worker_publishes_damage_telemetry_and_damage_aware_presenter() {
+        let (mut worker, peer) = make_worker();
+        let frames = Arc::new(Mutex::new(Vec::new()));
+        worker.presenter = Some(Box::new(RecordingPresenter {
+            frames: Arc::clone(&frames),
+            pumps: Arc::new(AtomicU64::new(0)),
+        }));
+        let color_a = [0x10, 0x20, 0x30, 0xFF];
+        let color_b = [0x40, 0x50, 0x60, 0xFF];
+        let color_c = [0x70, 0x80, 0x90, 0xFF];
+        let base = layer_meta(1, 400, 1, 10, 10, 40, 30, 0);
+        let px_a = solid_pixels(&base, color_a);
+        worker
+            .handle_scene(1, vec![base], &[], vec![memfd_fd(&px_a)])
+            .expect("initial full scene");
+        let s1 = recv_presented(&peer);
+        assert!(s1.full_recompose && s1.output_full_write && !s1.output_partial_write);
+        assert_eq!(s1.output_slots_valid, 1);
+        assert_eq!(s1.output_pixel_bytes, OUTPUT_WIDTH * OUTPUT_HEIGHT * 4);
+
+        let mut px_b = px_a.clone();
+        paint_rect(&mut px_b, 40, 5, 4, 10, 10, color_b);
+        let meta_b = layer_meta(1, 401, 2, 10, 10, 40, 30, 0);
+        let hint = [IpcRect {
+            x: 15,
+            y: 14,
+            width: 10,
+            height: 10,
+        }];
+        worker
+            .handle_scene(2, vec![meta_b], &hint, vec![memfd_fd(&px_b)])
+            .expect("second frame");
+        let s2 = recv_presented(&peer);
+        assert!(s2.damage_recompose && s2.output_full_write);
+        assert_eq!(s2.output_slots_valid, 2);
+
+        let mut px_c = px_b.clone();
+        paint_rect(&mut px_c, 40, 5, 4, 10, 10, color_c);
+        let meta_c = layer_meta(1, 402, 3, 10, 10, 40, 30, 0);
+        worker
+            .handle_scene(3, vec![meta_c], &hint, vec![memfd_fd(&px_c)])
+            .expect("third partial frame");
+        let s3 = recv_presented(&peer);
+        assert!(s3.damage_recompose && s3.output_partial_write && !s3.output_full_write);
+        assert_eq!(s3.output_slots_valid, 2);
+        assert_eq!(s3.output_pixel_bytes, 10 * 10 * 4);
+        assert_eq!(s3.output_write_bytes, 10 * 10 * 4 + 64);
+        assert_eq!(s3.composed_pixels, 10 * 10);
+
+        let recorded = frames.lock().expect("frames lock").clone();
+        assert_eq!(recorded.len(), 3);
+        assert!(
+            recorded[0].damage.is_none(),
+            "full compose passes no partial hint"
+        );
+        assert_eq!(
+            recorded[1].damage,
+            OutputDamage::from_xyxy(15, 14, 25, 24, OUTPUT_WIDTH, OUTPUT_HEIGHT)
+        );
+        assert_eq!(
+            recorded[2].damage,
+            OutputDamage::from_xyxy(15, 14, 25, 24, OUTPUT_WIDTH, OUTPUT_HEIGHT)
+        );
+        let (_, pixels) = output_frame(&worker);
+        let oracle = scalar_render(
+            OUTPUT_WIDTH,
+            OUTPUT_HEIGHT,
+            &[LayerPixels {
+                meta: meta_c,
+                pixels: px_c,
+            }],
+        );
+        assert_eq!(pixels, oracle);
     }
 
     fn paint_rect(pixels: &mut [u8], width: u32, x: u32, y: u32, w: u32, h: u32, color: [u8; 4]) {

@@ -14,6 +14,38 @@ macro_rules! write_field {
     };
 }
 
+/// Worker-reported output-publication counters from `Presented` completions.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct WorkerOutputStats {
+    pub(super) pixel_bytes: u64,
+    pub(super) write_bytes: u64,
+    pub(super) partial_writes: u64,
+    pub(super) full_writes: u64,
+    pub(super) last_pixel_bytes: u32,
+    pub(super) last_write_bytes: u32,
+    pub(super) last_slots_valid: u32,
+}
+
+impl WorkerOutputStats {
+    pub(super) fn record(&mut self, stats: &PresentedStats) {
+        self.last_pixel_bytes = stats.output_pixel_bytes;
+        self.last_write_bytes = stats.output_write_bytes;
+        self.last_slots_valid = stats.output_slots_valid;
+        self.pixel_bytes = self
+            .pixel_bytes
+            .saturating_add(u64::from(stats.output_pixel_bytes));
+        self.write_bytes = self
+            .write_bytes
+            .saturating_add(u64::from(stats.output_write_bytes));
+        if stats.output_partial_write {
+            self.partial_writes = self.partial_writes.saturating_add(1);
+        }
+        if stats.output_full_write {
+            self.full_writes = self.full_writes.saturating_add(1);
+        }
+    }
+}
+
 fn bounded_status_text(mut text: String) -> String {
     if text.len() > MAX_WM_STATUS_BYTES {
         // All fields are ASCII digits/separators; find a safe ASCII cut.
@@ -895,6 +927,26 @@ impl SessionState {
         write_field!(out, "worker_composed_pixels", self.worker_composed_pixels);
         write_field!(
             out,
+            "worker_output_pixel_bytes",
+            self.worker_output.pixel_bytes
+        );
+        write_field!(
+            out,
+            "worker_output_write_bytes",
+            self.worker_output.write_bytes
+        );
+        write_field!(
+            out,
+            "worker_output_partial_writes",
+            self.worker_output.partial_writes
+        );
+        write_field!(
+            out,
+            "worker_output_full_writes",
+            self.worker_output.full_writes
+        );
+        write_field!(
+            out,
             "worker_last_reused_layers",
             self.worker_last_reused_layers
         );
@@ -902,6 +954,21 @@ impl SessionState {
             out,
             "worker_last_composed_pixels",
             self.worker_last_composed_pixels
+        );
+        write_field!(
+            out,
+            "worker_last_output_pixel_bytes",
+            self.worker_output.last_pixel_bytes
+        );
+        write_field!(
+            out,
+            "worker_last_output_write_bytes",
+            self.worker_output.last_write_bytes
+        );
+        write_field!(
+            out,
+            "worker_last_output_slots_valid",
+            self.worker_output.last_slots_valid
         );
         write_field!(out, "restoring", u8::from(self.core.restore_in_progress()));
         write_field!(

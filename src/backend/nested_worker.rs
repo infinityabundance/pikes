@@ -62,6 +62,7 @@ use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_ba
 
 use crate::backend::worker::{run_worker_with_presenter, FramePresenter, WorkerOptions};
 use crate::core::OutputGeometry;
+use crate::output::{for_each_damage_row, OutputDamage, SlotTracker};
 
 pub const NESTED_WIDTH: u32 = 1280;
 pub const NESTED_HEIGHT: u32 = 720;
@@ -1006,6 +1007,8 @@ struct NestedPresenter {
     /// Bounded one-frame latest pending presentation (coalesces obsolete frames).
     pending_pixels: Vec<u8>,
     pending_seq: Option<u64>,
+    /// Independent content validity and catch-up damage per parent SHM buffer.
+    slots: SlotTracker,
     last_submit_seq: u64,
     last_submit_at: Option<Instant>,
     parent_invisible: bool,
@@ -1149,6 +1152,7 @@ impl NestedPresenter {
             flush_blocked: false,
             pending_pixels: Vec::new(),
             pending_seq: None,
+            slots: SlotTracker::new(0),
             last_submit_seq: 0,
             last_submit_at: None,
             parent_invisible: false,
@@ -1271,15 +1275,60 @@ impl NestedPresenter {
     }
 
     fn submit_frame(&mut self, frame_seq: u64, index: usize, pixels: &[u8]) -> Result<(), String> {
-        self.file
-            .write_all_at(pixels, (index * FRAME_BYTES) as u64)
-            .map_err(|e| format!("nested shm write: {e}"))?;
+        if pixels.len() != FRAME_BYTES {
+            return Err(format!(
+                "nested frame size mismatch: {} != {FRAME_BYTES}",
+                pixels.len()
+            ));
+        }
+        let plan = self
+            .slots
+            .plan_slot(index as u8, NESTED_WIDTH, NESTED_HEIGHT);
+        let base = (index * FRAME_BYTES) as u64;
+        if plan.full {
+            self.file
+                .write_all_at(pixels, base)
+                .map_err(|e| format!("nested shm write: {e}"))?;
+        } else {
+            for_each_damage_row(
+                &plan.damage,
+                pixels,
+                NESTED_WIDTH,
+                NESTED_HEIGHT,
+                |offset, rows| {
+                    let target = base
+                        .checked_add(u64::try_from(offset).map_err(|_| {
+                            io::Error::new(
+                                io::ErrorKind::InvalidInput,
+                                "nested shm offset overflow",
+                            )
+                        })?)
+                        .ok_or_else(|| {
+                            io::Error::new(
+                                io::ErrorKind::InvalidInput,
+                                "nested shm offset overflow",
+                            )
+                        })?;
+                    self.file.write_all_at(rows, target)
+                },
+            )
+            .map_err(|e| format!("nested shm partial write: {e}"))?;
+        }
         let callback = self.surface.frame(&self.qh, frame_seq);
         self.state.callbacks.push(callback);
         self.surface.attach(Some(&self.buffers[index]), 0, 0);
-        self.surface
-            .damage(0, 0, NESTED_WIDTH as i32, NESTED_HEIGHT as i32);
+        // Report the conservative superset of the surface change since the
+        // previous commit; full plans carry the full surface rectangle.
+        for rect in plan.damage.rects() {
+            self.surface.damage(
+                rect.x as i32,
+                rect.y as i32,
+                rect.width as i32,
+                rect.height as i32,
+            );
+        }
         self.surface.commit();
+        self.slots.commit(&plan);
         self.state.buffer_busy[index] = true;
         self.state.buffer_seq[index] = frame_seq;
         self.last_submit_seq = frame_seq;
@@ -1326,14 +1375,23 @@ impl NestedPresenter {
         self.pending_pixels.extend_from_slice(pixels);
     }
 
-    fn present(&mut self, frame_seq: u64, pixels: &[u8]) -> Result<(), String> {
+    fn present(
+        &mut self,
+        frame_seq: u64,
+        pixels: &[u8],
+        damage: Option<OutputDamage>,
+    ) -> Result<(), String> {
         if pixels.len() != FRAME_BYTES {
             return Err(format!(
                 "nested frame size mismatch: {} != {FRAME_BYTES}",
                 pixels.len()
             ));
         }
+        // Pump first so an older queued frame is submitted with the damage
+        // history that existed before this newer frame arrived.
         self.pump_once(0)?;
+        self.slots
+            .record_damage(NESTED_WIDTH, NESTED_HEIGHT, damage);
         if self.pending_seq.is_none()
             && !self.parent_invisible
             && !self.flush_blocked
@@ -1365,7 +1423,21 @@ impl FramePresenter for NestedPresenter {
         if width != NESTED_WIDTH || height != NESTED_HEIGHT {
             return Err("nested presenter geometry must remain 1280x720".to_string());
         }
-        self.present(frame_seq, pixels)
+        self.present(frame_seq, pixels, None)
+    }
+
+    fn present_frame_damage(
+        &mut self,
+        width: u32,
+        height: u32,
+        frame_seq: u64,
+        pixels: &[u8],
+        damage: Option<OutputDamage>,
+    ) -> Result<(), String> {
+        if width != NESTED_WIDTH || height != NESTED_HEIGHT {
+            return Err("nested presenter geometry must remain 1280x720".to_string());
+        }
+        self.present(frame_seq, pixels, damage)
     }
 
     fn pump(&mut self) -> Result<(), String> {
@@ -1417,6 +1489,65 @@ mod tests {
     use super::*;
     use std::io::{Read, Write};
     use std::os::unix::net::UnixStream;
+
+    #[test]
+    fn nested_buffer_damage_history_handles_free_buffer_order_and_coalescing() {
+        const W: u32 = 8;
+        const H: u32 = 6;
+        let apply = |buffer: &mut [u8], plan: &crate::output::SlotPlan, pixels: &[u8]| {
+            if plan.full {
+                buffer.copy_from_slice(pixels);
+            } else {
+                for_each_damage_row(&plan.damage, pixels, W, H, |offset, row| {
+                    buffer[offset..offset + row.len()].copy_from_slice(row);
+                    Ok(())
+                })
+                .unwrap();
+            }
+        };
+        let mut tracker = SlotTracker::new(0);
+        let mut buffers = [
+            vec![0u8; (W * H * 4) as usize],
+            vec![0u8; (W * H * 4) as usize],
+        ];
+        let mut current = vec![0u8; (W * H * 4) as usize];
+        for x in 0..W {
+            let i = (x * 4) as usize;
+            current[i..i + 4].copy_from_slice(&[1, 1, 1, 0xFF]);
+        }
+        tracker.record_damage(W, H, None);
+        let p = tracker.plan_slot(1, W, H);
+        assert!(p.full);
+        apply(&mut buffers[1], &p, &current);
+        tracker.commit(&p);
+
+        for x in 0..W {
+            let i = (x * 4) as usize;
+            current[i..i + 4].copy_from_slice(&[2, 2, 2, 0xFF]);
+        }
+        tracker.record_damage(W, H, OutputDamage::single(0, 0, W, 1));
+        let p = tracker.plan_slot(0, W, H);
+        assert!(p.full, "unknown buffer must be written fully");
+        apply(&mut buffers[0], &p, &current);
+        tracker.commit(&p);
+
+        // Two coalesced frames are recorded before either buffer is free.
+        for (row, value) in [(2u32, 3u8), (4u32, 4)] {
+            for x in 0..W {
+                let i = (((row * W) + x) * 4) as usize;
+                current[i..i + 4].copy_from_slice(&[value, value, value, 0xFF]);
+            }
+            tracker.record_damage(W, H, OutputDamage::single(0, row, W, 1));
+        }
+        for index in [1usize, 0] {
+            let plan = tracker.plan_slot(index as u8, W, H);
+            assert!(!plan.full, "buffer {index} must catch up incrementally");
+            apply(&mut buffers[index], &plan, &current);
+            assert_eq!(buffers[index], current);
+            tracker.commit(&plan);
+        }
+        assert_eq!(tracker.valid_count(), 2);
+    }
 
     #[test]
     fn hidden_parent_is_informational_and_never_a_failure_signal() {

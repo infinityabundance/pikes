@@ -7,6 +7,7 @@ use crate::backend::software::{
     covered_by_opaque_layer, layer_meta_content_eq, layer_rect, sanitize_damage_hint,
     scene_changes, scene_damage_from, single_layer_damage, LayerView, Rect,
 };
+use crate::output::OutputDamage;
 
 #[derive(Clone)]
 pub(super) enum InProcessRenderOp {
@@ -78,6 +79,7 @@ impl SessionState {
         let mut missing: Option<SnapshotId> = None;
         let mut ok = false;
         let mut publish = true;
+        let mut publish_damage: Option<OutputDamage> = None;
         {
             let mut views: Vec<LayerView<'_>> = Vec::with_capacity(ordered.len());
             for (index, layer) in ordered.iter().enumerate() {
@@ -166,6 +168,9 @@ impl SessionState {
                                 } else {
                                     ok = composer.damage(width, height, &views, damage);
                                     publish = ok;
+                                    publish_damage = OutputDamage::from_xyxy(
+                                        damage.x0, damage.y0, damage.x1, damage.y1, width, height,
+                                    );
                                     stats = PresentedStats::damage(
                                         reused,
                                         in_process_rect_area(damage, width, height),
@@ -235,6 +240,9 @@ impl SessionState {
                                 } else {
                                     ok = composer.damage(width, height, &views, damage);
                                     publish = ok;
+                                    publish_damage = OutputDamage::from_xyxy(
+                                        damage.x0, damage.y0, damage.x1, damage.y1, width, height,
+                                    );
                                     stats = PresentedStats::damage(
                                         reused,
                                         in_process_rect_area(damage, width, height),
@@ -260,6 +268,9 @@ impl SessionState {
                                 if visible {
                                     ok = composer.damage(width, height, &views, damage);
                                     publish = ok;
+                                    publish_damage = OutputDamage::from_xyxy(
+                                        damage.x0, damage.y0, damage.x1, damage.y1, width, height,
+                                    );
                                     stats = PresentedStats::damage(
                                         0,
                                         in_process_rect_area(damage, width, height),
@@ -299,16 +310,21 @@ impl SessionState {
                 seq: frame_seq,
                 pid: std::process::id(),
             };
-            if let Err(e) = self.output_writer.write_frame(
+            let publication = match self.output_writer.write_frame_damage(
                 &self.output_file,
                 &header,
                 &self.in_process_composer.buffer,
+                publish_damage,
             ) {
-                self.in_process_composer.invalidate();
-                self.set_last_error(format!("in-process write_frame: {e}"));
-                return false;
-            }
+                Ok(publication) => publication,
+                Err(e) => {
+                    self.in_process_composer.invalidate();
+                    self.set_last_error(format!("in-process write_frame: {e}"));
+                    return false;
+                }
+            };
             self.in_process_frame_seq = frame_seq;
+            stats.set_output(&publication);
         }
         self.in_process_layers = new_metas;
         self.record_worker_stats(stats);

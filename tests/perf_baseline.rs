@@ -1681,7 +1681,7 @@ fn wait_quiet_output(sess: &SessionProc, what: &str) -> BTreeMap<String, String>
 /// scene/worker/output counters are unchanged for a bounded settle interval.
 /// This prevents pending Lua rule/callback work from polluting a measured
 /// status delta without hiding any failure.
-type SettleKey = (u64, u64, u64, u64, u64, u64, u64, u64);
+type SettleKey = (u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64);
 
 fn wait_measurement_settle(
     sess: &SessionProc,
@@ -1740,6 +1740,22 @@ fn wait_measurement_settle(
                 .unwrap_or(0),
             status
                 .get("scene_generation")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0),
+            status
+                .get("worker_output_pixel_bytes")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0),
+            status
+                .get("worker_output_write_bytes")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0),
+            status
+                .get("worker_output_partial_writes")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0),
+            status
+                .get("worker_output_full_writes")
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(0),
             sess.read_output()
@@ -2272,14 +2288,6 @@ fn whole_deployment_performance_baseline_court() {
         "fixture client",
     );
 
-    // Partial-damage update for the pixel-traffic baseline.
-    let before_traffic = wait_measurement_settle(&sess, 250, "pre-traffic settle");
-    let before_composed = status_u64(&before_traffic, "worker_composed_pixels");
-    let before_damage = status_u64(&before_traffic, "worker_damage_recomposes");
-    let before_full = status_u64(&before_traffic, "worker_full_recomposes");
-    let before_skipped = status_u64(&before_traffic, "worker_skipped_composes");
-    let before_reused = status_u64(&before_traffic, "worker_reused_layers");
-    let before_snapshot = status_u64(&before_traffic, "snapshot_bytes_copied");
     let partial_abs = (
         fixture_rect.0 + PARTIAL_X as i32,
         fixture_rect.1 + PARTIAL_Y as i32,
@@ -2292,6 +2300,81 @@ fn whole_deployment_performance_baseline_court() {
             && partial_abs.0 + PARTIAL_W as i32 <= fixture_rect.0 + fixture_rect.2 as i32
             && partial_abs.1 + PARTIAL_H as i32 <= fixture_rect.1 + fixture_rect.3 as i32,
         "partial damage rect outside fixture content: {partial_abs:?} in {fixture_rect:?}"
+    );
+    // Warm up the same 20x15 region until the last composed/published frame is
+    // a quiet same-region damage update. This absorbs any one-off fixture-map
+    // layout/border activation frame so the measured update is steady-state
+    // (the inactive slot's pending catch-up history is then exactly 20x15).
+    let warmup_colors = [
+        [0x33, 0x66, 0x99, 0xFF],
+        [0x44, 0x77, 0xAA, 0xFF],
+        [0x55, 0x88, 0xBB, 0xFF],
+        [0x66, 0x99, 0xCC, 0xFF],
+    ];
+    let mut before_traffic = BTreeMap::new();
+    for warmup_color in warmup_colors {
+        let seq_before_warmup = output_frame(&sess)
+            .map(|(header, _)| header.seq)
+            .unwrap_or(0);
+        fixture
+            .commit_solid_region(
+                warmup_color,
+                FIXTURE_W,
+                FIXTURE_H,
+                (PARTIAL_X, PARTIAL_Y, PARTIAL_W, PARTIAL_H),
+                T,
+            )
+            .expect("partial-damage warmup fixture update");
+        let _ = wait_output_predicate(
+            &sess,
+            T,
+            |header, pixels| {
+                header.width == OUTPUT_WIDTH
+                    && header.height == OUTPUT_HEIGHT
+                    && header.pid == worker_pid
+                    && header.seq > seq_before_warmup
+                    && rect_matches_with_patch(
+                        pixels,
+                        fixture_rect,
+                        partial_abs,
+                        fixture_color_a,
+                        warmup_color,
+                    )
+            },
+            "fixture partial-damage warmup oracle",
+        );
+        let settled = wait_measurement_settle(&sess, 250, "pre-traffic settle");
+        let quiet_same_region =
+            status_u64(&settled, "worker_last_composed_pixels") == PARTIAL_PIXELS;
+        before_traffic = settled;
+        if quiet_same_region {
+            break;
+        }
+    }
+    assert_eq!(
+        status_u64(&before_traffic, "worker_last_composed_pixels"),
+        PARTIAL_PIXELS,
+        "warmup must settle on a quiet same-region partial update"
+    );
+    let before_composed = status_u64(&before_traffic, "worker_composed_pixels");
+    let before_damage = status_u64(&before_traffic, "worker_damage_recomposes");
+    let before_full = status_u64(&before_traffic, "worker_full_recomposes");
+    let before_skipped = status_u64(&before_traffic, "worker_skipped_composes");
+    let before_reused = status_u64(&before_traffic, "worker_reused_layers");
+    let before_snapshot = status_u64(&before_traffic, "snapshot_bytes_copied");
+    let before_output_pixel_bytes = status_u64(&before_traffic, "worker_output_pixel_bytes");
+    let before_output_write_bytes = status_u64(&before_traffic, "worker_output_write_bytes");
+    let before_output_partial = status_u64(&before_traffic, "worker_output_partial_writes");
+    let before_output_full = status_u64(&before_traffic, "worker_output_full_writes");
+    assert!(
+        before_output_full >= 2,
+        "first two publications (and any full-compose transitions) must write full slots: {}",
+        before_output_full
+    );
+    assert_eq!(
+        status_u64(&before_traffic, "worker_last_output_slots_valid"),
+        2,
+        "both alternating output slots must be initialized before the steady update"
     );
     let seq_before_update = output_frame(&sess)
         .map(|(header, _)| header.seq)
@@ -2340,6 +2423,34 @@ fn whole_deployment_performance_baseline_court() {
         status_u64(&after_traffic, "worker_reused_layers").saturating_sub(before_reused);
     let snapshot_bytes_copied =
         status_u64(&after_traffic, "snapshot_bytes_copied").saturating_sub(before_snapshot);
+    let output_pixel_bytes = status_u64(&after_traffic, "worker_output_pixel_bytes")
+        .saturating_sub(before_output_pixel_bytes);
+    let output_write_bytes = status_u64(&after_traffic, "worker_output_write_bytes")
+        .saturating_sub(before_output_write_bytes);
+    let output_partial_writes = status_u64(&after_traffic, "worker_output_partial_writes")
+        .saturating_sub(before_output_partial);
+    let output_full_writes =
+        status_u64(&after_traffic, "worker_output_full_writes").saturating_sub(before_output_full);
+    let output_slots_valid = status_u64(&after_traffic, "worker_last_output_slots_valid");
+    assert_eq!(
+        output_partial_writes, 1,
+        "steady partial update must publish one partial output write (before={before_traffic:?} after={after_traffic:?})"
+    );
+    assert_eq!(
+        output_full_writes, 0,
+        "steady partial update must not publish a full output frame"
+    );
+    assert_eq!(
+        output_pixel_bytes,
+        PARTIAL_PIXELS * 4,
+        "steady partial output pixel bytes must equal the damaged region"
+    );
+    assert_eq!(
+        output_write_bytes,
+        output_pixel_bytes + perf::OUTPUT_HEADER_BYTES,
+        "output write bytes must be the damaged pixel bytes plus the header"
+    );
+    assert_eq!(output_slots_valid, 2);
     assert_eq!(
         damage_recomposes, 1,
         "partial update must take one damage recompose path (before={before_traffic:?} after={after_traffic:?})"
@@ -2380,6 +2491,7 @@ fn whole_deployment_performance_baseline_court() {
     .expect("pixel traffic baseline");
     let pixel_ratio = perf::pixel_traffic_ratio(&pixel_traffic);
     let composition_amplification = perf::composition_amplification(&pixel_traffic);
+    let publication_ratio = pixel_traffic.full_frame_write_bytes as f64 / output_write_bytes as f64;
 
     // --- 5. Process tree verification + memory + idle baseline ------------
     let pty_pid = find_foot_pty(foot.pid, &terminal_bin, T);
@@ -3051,7 +3163,7 @@ fn whole_deployment_performance_baseline_court() {
     put(
         "oracle_pixel_traffic_detail",
         &format!(
-            "client_damage_pixels={} composed_damage_pixels={} composition_amplification={composition_amplification:.3} damage_recomposes={damage_recomposes} full_recomposes={full_recomposes} skipped_composes={skipped_composes} reused_layers={reused_layers}",
+            "client_damage_pixels={} composed_damage_pixels={} composition_amplification={composition_amplification:.3} damage_recomposes={damage_recomposes} full_recomposes={full_recomposes} skipped_composes={skipped_composes} reused_layers={reused_layers} output_pixel_bytes={output_pixel_bytes} output_write_bytes={output_write_bytes} output_partial_writes={output_partial_writes} output_full_writes={output_full_writes}",
             PARTIAL_PIXELS, damage_pixels
         ),
     );
@@ -3376,6 +3488,30 @@ fn whole_deployment_performance_baseline_court() {
         "pixel_traffic_ratio_full_to_damage",
         &format!("{pixel_ratio:.3}"),
     );
+    put(
+        "pixel_traffic_output_pixel_bytes",
+        &output_pixel_bytes.to_string(),
+    );
+    put(
+        "pixel_traffic_output_write_bytes",
+        &output_write_bytes.to_string(),
+    );
+    put(
+        "pixel_traffic_output_partial_writes",
+        &output_partial_writes.to_string(),
+    );
+    put(
+        "pixel_traffic_output_full_writes",
+        &output_full_writes.to_string(),
+    );
+    put(
+        "pixel_traffic_output_slots_valid",
+        &output_slots_valid.to_string(),
+    );
+    put(
+        "pixel_traffic_publication_ratio_full_to_steady_write",
+        &format!("{publication_ratio:.3}"),
+    );
     put("pixel_traffic_output_frames_written", "1");
     put(
         "pixel_traffic_output_file_bytes",
@@ -3383,12 +3519,12 @@ fn whole_deployment_performance_baseline_court() {
     );
     put(
         "pixel_traffic_output_path_note",
-        "composition is damage-proportional (client-damaged pixels == composed pixels); write_output_frame still publishes the full composed framebuffer to the headless output file (D230 publication remains open)",
+        "composition and output publication are damage-proportional: the steady 20x15 update writes only per-slot accumulated damage rows (1,200 B pixels + 64 B header = 1,264 B) to the headless output file, versus the pre-D230 full-frame 307,264 B; the first two publications and post-restart/publication-slot catch-up writes are full and both alternating slots are reader-safe",
     );
     put("pixel_traffic_nested_presenter_bytes", "NOT_MEASURED");
     put(
         "pixel_traffic_nested_presenter_reason",
-        "nested presenter is not active in the software-headless deployment baseline",
+        "nested presenter partial per-buffer upload is implemented and unit-model tested, but the nested presenter is not active in the software-headless deployment baseline and no nested runtime measurement was run",
     );
 
     put("cgroup_memory_max", &cgroup_after.max);
@@ -3619,7 +3755,7 @@ fn whole_deployment_performance_baseline_court() {
         ));
     }
     human.push_str(&format!(
-        "pixel traffic: client_damage={} px / {} B; composed_damage={} px / {} B (amplification {:.2}x); snapshot_bytes_copied={} B; full_frame={} px / {} B pixel payload (+64 B header = {} B written per present, publication full-frame remains); ratio full/composed={:.2}x; nested presenter NOT_MEASURED (not active in software-headless)\n",
+        "pixel traffic: client_damage={} px / {} B; composed_damage={} px / {} B (amplification {:.2}x); snapshot_bytes_copied={} B; full_frame={} px / {} B pixel payload (+64 B header = {} B pre-D230 full publication); D230 steady output_write={} B (pixel_bytes={} B + 64 B header, partial_writes={} full_writes={} slots_valid={}); ratio full/composed={:.2}x; publication full/steady={:.2}x; nested presenter NOT_MEASURED (not active in software-headless)\n",
         pixel_traffic.client_damage_pixels,
         pixel_traffic.client_damage_bytes,
         pixel_traffic.damage_pixels,
@@ -3629,7 +3765,13 @@ fn whole_deployment_performance_baseline_court() {
         pixel_traffic.full_frame_pixels,
         pixel_traffic.full_frame_pixel_bytes,
         pixel_traffic.full_frame_write_bytes,
-        pixel_ratio
+        output_write_bytes,
+        output_pixel_bytes,
+        output_partial_writes,
+        output_full_writes,
+        output_slots_valid,
+        pixel_ratio,
+        publication_ratio
     ));
     human.push_str(&format!(
         "cgroup: memory.max={} memory.current {} -> {} B (sampled peak {} B), memory.peak {} -> {} B (delta {} B), pids.current {} -> {}, pids.peak {} -> {}, oom_kill {} -> {} (delta {}), duration_ms={}, result=PASS\n",

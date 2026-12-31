@@ -17518,3 +17518,107 @@ no host devices, no Python). Artifacts are fresh under `lab/artifacts/`.
   expansion and no paired Hyprland differential claim. Measurements cover
   Pikes software-headless 320x240 with a 40x30 SHM fixture; nested presenter
   bytes are NOT MEASURED.
+
+## D230 — Damage-proportional output publication and nested parent-buffer upload evidence
+
+- **Scope.** `src/output.rs` bounded per-slot damage history (`SlotTracker`,
+  `OutputDamage`, `for_each_damage_row`, `OutputPublication`) and row-wise
+  partial publication; `src/backend/worker.rs` damage threading, damage-aware
+  `FramePresenter`, truthful `PresentedStats` output counters; `src/ipc.rs`
+  IPC v11 / 32-byte `Presented` payload strict validation; `src/session/mod.rs`
+  and `src/session/status.rs` cumulative/last output counters through
+  `WorkerOutputStats`; `src/session/in_process.rs` same damage-aware writer
+  and telemetry; `src/backend/nested_worker.rs` per-parent-buffer partial
+  `wl_shm` upload with full-damage legacy fallback; `tests/perf_baseline.rs`,
+  `tests/integration.rs`, worker/output/ipc/nested unit tests, `lab/budgets.env`
+  measured revisions and D230 docs. No dependency, diagnose schema field
+  (`field_count=76`), stock Omarchy file, image build, Lua split or
+  minification change.
+- **Headless output contract.** Each publication validates header/geometry/
+  pixels, clips/bounds the bounded damage set (up to 8 rectangles, overlapping
+  merge, overflow -> conservative bounding, missing/empty/invalid/out-of-frame
+  -> full), unions current damage into both slots' independent pending
+  histories, targets the inactive slot, writes full when the target slot is
+  invalid or pending covers the frame, otherwise writes only accumulated
+  pending damage rows from current full pixels, clears that slot's pending and
+  publishes the header last. The active slot is never modified; a new writer
+  state marks both slots invalid; `invalidate` forgets both slots; legacy
+  stateful and stateless full `write_frame` paths remain intact. Unit output tests
+  (14) cover full/partial alternating oracle parity, first-two-full and steady
+  partial writes, active/inactive slot byte preservation, queued/arbitrary-slot
+  pending accumulation, multi-region merge/overflow, clipping/empty/full
+  fallback, restart/invalidate recovery, partial-publication race hook and a
+  concurrent reader thread.
+- **Worker/IPC/status contract.** Composition damage reaches the output writer
+  and presenter; full compose/ordering/`Hello` passes full conservative damage;
+  skipped/identical/occluded updates publish nothing. `PresentedStats` reports
+  actual `output_pixel_bytes`, `output_write_bytes`, `output_slots_valid`,
+  `output_partial_write`, `output_full_write`; IPC v11 encodes/decodes the
+  32-byte payload with reserved-zero/flag/slots validation and focused malformed
+  tests. Status reports cumulative pixel/write bytes and partial/full writes
+  plus last pixel/write bytes/slots valid. `tests/integration.rs` proves copy
+  and arena transports with real clients: the steady third 20x15 update writes
+  exactly 1,200 B pixels + 64 B header = 1,264 B with one partial and zero full
+  writes; worker SIGKILL recovery asserts Hello writes one slot full and the
+  first post-recovery publish writes the other slot fully with zero partial
+  writes while restoring byte-exact output (slots valid 2).
+- **Nested presenter contract.** Per-parent-buffer `SlotTracker` records damage
+  for all presents including coalesced/superseded frames, orders recording
+  after pump so older queued frames keep prior history, writes only accumulated
+  pending rows into a valid free chosen buffer (full for invalid/full-pending),
+  and reports conservative superset `wl_surface.damage`. Legacy `present_frame`
+  records full damage. Unit model test
+  `nested_buffer_damage_history_handles_free_buffer_order_and_coalescing`
+  passes; nested runtime/QEMU court and byte measurement were NOT RUN / NOT
+  MEASURED and are not claimed.
+- **Measured pixel traffic (`perf-baseline-1798677368`).** Release
+  software-headless 320x240, deterministic 40x30 SHM fixture, 20x15 partial
+  update at (5,4), one measured steady publication after same-region warmup
+  settling, duration 2,842 ms: client damage **300 px / 1,200 B**, composed
+  damage **300 px / 1,200 B** (amplification **1.00x**), snapshot copied
+  **4,800 B** (unchanged), pre-D230 full frame **76,800 px / 307,200 B** + 64 B
+  header = **307,264 B**, D230 steady `output_pixel_bytes=1,200`,
+  `output_write_bytes=1,264`, `output_partial_writes=1`,
+  `output_full_writes=0`, `output_slots_valid=2`, publication full/steady ratio
+  **243.09x**. First two publications are full (confirmed cumulative full write
+  count >= 2 before the measured steady update and in output/worker unit
+  tests); recovery full writes confirmed by the integration recovery test.
+  Nested presenter bytes **NOT_MEASURED** (not active in software-headless).
+- **Measured budgets (`budget-1798678168` PASS, 19 s, peak 471,183,360 B,
+  oom_kill=0; `footprint-1798677707` `budget_verdict=yes`, baseline RSS
+  5,136/6,144 KiB, deps 64 normal / 70 all / 125 lock, `prod_diagnose_bytes=1815`,
+  `field_count=76`).** Authority **49,928/50,900** SLOC in 52 files
+  (`session/mod.rs` raw **6,992/7,130**); renderer **2,345/2,400**; nested
+  **1,339/1,365**; adapter Rust 12,543/12,650; Lua shim 2,140/2,200; client
+  presentation 3,166/3,300; deployment **69,321/70,750** SLOC; authority
+  stripped **4,606,240/4,692,000 B** (unstripped 38,842,392 diagnostic
+  reference); deployment stripped **6,453,696/6,576,000 B**; ready RSS
+  5,148/6,144 KiB (budget). Deliberate measured revisions (~2% headroom):
+  `SOURCE_TOTAL_SLOC_BUDGET 50,400 -> 50,900`;
+  `RENDERER_SLOC_BUDGET 2,345 -> 2,400`;
+  `NESTED_PRESENTER_SLOC_BUDGET 1,300 -> 1,365`;
+  `DEPLOYMENT_SLOC_BUDGET 70,050 -> 70,750`. No code was moved out of a
+  measured boundary/excluded/minified/compressed/obfuscated, no Lua split and
+  no dependency/package added.
+- **Bounded-lab validation (sequential, all oom_kill=0, swap 0, 2 CPUs,
+  256 PIDs).** `doctor-1798676946` PASS; `fmt-fix-1798676950`/`fmt-1798676954`
+  and later final fmt/clippy PASS; focused `output::tests` 14/0
+  (`shell-1798677028`), `worker::tests` 9/0 (`shell-1798677041`), nested
+  presenter unit 7/0 (`shell-1798677039`, features
+  `lab-hooks,nested-presenter`), `ipc::tests` 10/0 (`shell-1798677040`), and
+  focused integration partial/recovery PASS (`shell-1798677087` and recovery
+  rerun); `test-1798677489` **944 passed / 0 failed / 60 ignored across 67
+  blocks**; `perf-baseline-1798677368` PASS;
+  `working-day-court-1798677723`/`-1798677762` 34/12/6/0 across 52;
+  `omarchy-court-1798677792`/`-1798677888`/`-1798677980` three 10/0;
+  `usability-court-1798678069` PASS; `lock-court-1798678082` 4/0;
+  `lua-adapter-court-1798678085` 7/0; `resolution-court-1798678105` 5/0
+  (320x240..5120x2880); `budget-1798678168` PASS;
+  `footprint-1798677707` `budget_verdict=yes`.
+- **Remaining gaps / non-claims.** Accelerated/GL/DRM workers remain full
+  publication and do not report the new output telemetry; incremental snapshot
+  retention is unchanged; nested presenter partial upload has unit-model
+  evidence only (no nested runtime byte measurement); runtime scaled
+  transforms, animations/blur/shadow and effect damage expansion and paired
+  Hyprland differential evidence remain open. Claims are Pikes-only
+  software-headless 320x240; no physical GPU/DRM/seat/input-to-photon claim.

@@ -41,13 +41,16 @@ whole session.
 
 ## 3. End-to-end pixel movement (current known gap)
 
-The software worker can recompose only a damaged rectangle, and since D229
-client `wl_surface` damage is retained and propagated through authority/IPC so
-the composed damage tracks changed pixels (measured 1.00x composition
-amplification; §15). The output path still passes the complete composed
-framebuffer to its output writer and nested presenter, so incremental
-composition does not yet translate into incremental end-to-end publication
-traffic (D230). Target architecture:
+The software worker recomposes only a damaged rectangle: since D229 client
+`wl_surface` damage is retained and propagated through authority/IPC so the
+composed damage tracks changed pixels (measured 1.00x composition
+amplification; §15), and since D230 the headless output writer publishes only
+independent per-slot accumulated damage rows (and the nested presenter uploads
+per-parent-buffer damage), so a steady 20x15 update writes 1,200 B pixels /
+1,264 B including the header instead of the 307,264 B full frame (§16).
+Remaining gaps are incremental snapshot retention, GPU/DRM/accelerated-worker
+damage publication, nested runtime byte measurement and scaled/effect damage
+mapping. Target architecture:
 
 - damage-only end-to-end paths;
 - zero-copy buffer sharing where correctness permits;
@@ -541,8 +544,10 @@ only correlates same-process (SO_PEERCRED pid) request/event sockets. Its
 exact limits are documented in `docs/contracts.md` §118.
 - Resolution-aware memory accounting, identical-services whole-session
 measurement, physical GPU/DRM/seat/login/display/input-to-photon evidence,
-damage-proportional publication (D230), idle-wakeup redesign and long-running stability
-remain open.
+incremental snapshot retention, GPU/DRM/accelerated-worker damage publication
+and telemetry, nested runtime byte measurement, idle-wakeup redesign and
+long-running stability remain open (software-headless D230 per-buffer partial
+publication is measured in §16).
 
 ## 10. D223 Hyprland-faithful framing, burst admission and synchronous authority stall
 
@@ -817,3 +822,68 @@ physical GPU/DRM/seat, nested-presenter, input-to-photon or paired Hyprland
 differential claim is made. See `docs/decisions.md` D229,
 `docs/evidence.md` D229, `docs/contracts.md` §125 and
 `docs/architecture-budget.md` D229.
+
+## 16. D230 damage-proportional output publication
+
+D230 closes the publication-amplification half of the §3 gap for the software
+headless output writer (and implements the analogous per-parent-buffer upload
+model for the nested presenter). `FrameWriterState` tracks independent content
+validity and pending damage history for both output slots. Each publication
+unions the current frame's validated, frame-clipped damage into both slots,
+writes only the pending accumulated damage rows into the inactive slot when
+that slot is valid (a full write when it is invalid or pending covers the
+frame), then publishes the checksummed header last; the active slot is never
+modified. Missing/empty/invalid/out-of-frame damage falls back to a full
+conservative write. First two publications, restarts (a new writer marks both
+slots invalid), invalidation, full-compose/recovery `Hello` frames and
+full-pending catch-up write full slots. Worker `Presented` completions (IPC
+v11, 32-byte payload) now carry truthful actual output write bytes, pixel
+bytes, partial/full write flags and valid-slot count, accumulated by the
+authority status. The legacy stateless `write_frame` and full-frame publication
+paths remain available; no incremental snapshot copy, GPU/DRM damage path or
+nested runtime measurement is claimed.
+
+**Measured publication traffic (`perf-baseline-1798677368`, software-headless
+release, 320x240 output, deterministic 40x30 SHM fixture, 20x15 partial update
+at (5,4), single measured steady publication after same-region warmup settling;
+benchmark duration 2,842 ms, one measured partial publication, composition
+amplification 1.00x).** Worker `PresentedStats` deltas are used directly; the
+fixture pixel oracle confirms the byte-identical output file.
+
+| Quantity | Pre-D230 full publication | D230 steady publication |
+|---|---:|---:|
+| Client damaged pixels / bytes | 300 px / 1,200 B | 300 px / 1,200 B |
+| Worker composed damage | 300 px / 1,200 B | 300 px / 1,200 B |
+| Composition amplification | 1.00x | **1.00x** |
+| Output pixel payload bytes written | 307,200 B (76,800 px) | **1,200 B (300 px)** |
+| Output write bytes incl. 64 B header | 307,264 B | **1,264 B** |
+| Output partial / full writes for update | 0 / 1 | **1 / 0** |
+| Output slots valid after update | 2 | **2** |
+| Full-frame / steady write ratio | 1.00x | **243.09x** |
+| Authority sealed snapshot copied | 4,800 B | 4,800 B (unchanged) |
+| Nested presenter upload bytes | NOT MEASURED | **NOT MEASURED** (partial per-buffer upload implemented and unit-model tested; nested presenter is not active in the software-headless deployment baseline) |
+
+First-frame/recovery full writes are confirmed by unit tests (first two
+publications full; restarted/invalidated writer full again; 20x15 steady
+partial writes exactly 1,200 B + 64 B header) and integration tests (copy and
+arena transports: steady third publication writes exactly 1,264 B with one
+partial and zero full writes; worker SIGKILL recovery writes Hello full to one
+slot and the first post-recovery publish full to the other with zero partial
+writes while restoring byte-exact pixels). Output unit tests also cover active/
+inactive slot byte preservation, pending accumulation across queued frames and
+arbitrary slots, multi-region merge/overflow, clipping/empty/full fallback,
+partial-publication race hooks and a concurrent reader thread.
+
+**Validation and scope.** `perf-baseline-1798677368` PASS; full default suite
+`test-1798677489` **944 passed / 0 failed / 60 ignored across 67 blocks**;
+`working-day-court-1798677723`/`-1798677762` 34/12/6/0 across 52;
+`omarchy-court-1798677792`/`-1798677888`/`-1798677980` three 10/0;
+`usability-court-1798678069` PASS; `lock-court-1798678082` 4/0;
+`lua-adapter-court-1798678085` 7/0; `resolution-court-1798678105` 5/0;
+`budget-1798678168` PASS and `footprint-1798677707` `budget_verdict=yes`; all
+  oom_kill=0.
+Measurements are Pikes-only software-headless on a 320x240 output with a 40x30
+SHM fixture; no physical GPU/DRM/seat, accelerated-worker publication,
+nested runtime, input-to-photon or paired Hyprland differential claim is made.
+See `docs/decisions.md` D230, `docs/evidence.md` D230,
+`docs/contracts.md` §126 and `docs/architecture-budget.md` D230.

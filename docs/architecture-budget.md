@@ -4650,3 +4650,53 @@ D56/D58/D59/D61/D62/D63/D64/D65/D66/D67/D68/D73/D82/D83/D84/D85/D86/D87/D88/D89/
   oom_kill=0, swap 0. Details in `docs/decisions.md` D229,
   `docs/evidence.md` D229, `docs/contracts.md` §125 and
   `docs/performance-atlas.md` §15.
+
+## D230 measured addition — damage-proportional output publication and nested upload
+
+- **Scope.** `src/output.rs` bounded per-slot damage history (`SlotTracker`,
+  `OutputDamage`, `for_each_damage_row`, `OutputPublication`) and row-wise
+  partial publication; `src/backend/worker.rs` damage threading and
+  damage-aware presenter interface; `src/ipc.rs` IPC v11 / 32-byte `Presented`
+  payload; `src/session/{mod,status,in_process}.rs` truthful output counters and
+  in-process parity; `src/backend/nested_worker.rs` per-parent-buffer partial
+  upload; `tests/{perf_baseline,integration}.rs` and output/worker/ipc/nested
+  unit tests; `lab/budgets.env` measured revisions and D230 docs. No
+  dependency, diagnose schema field (`field_count=76`), stock Omarchy file,
+  image build, Lua split or minification change.
+- **Measured fresh bounded lab (`budget-1798678168` PASS, 19 s, peak
+  471,183,360 B, oom_kill=0; `footprint-1798677707` `budget_verdict=yes`,
+  baseline RSS 5,136/6,144 KiB, deps 64 normal / 70 all / 125 lock,
+  `prod_diagnose_bytes=1815`, `field_count=76`).** Authority
+  **49,928/50,900** SLOC in 52 production files (`session/mod.rs` raw
+  **6,992/7,130**; `session/mod.rs` SLOC 5,620; `core/control.rs` 3,283;
+  `session/wayland.rs` 3,188; `session/surface.rs` 3,116); renderer
+  **2,345/2,400** SLOC; nested presenter **1,339/1,365**; adapter Rust
+  **12,543/12,650**; Lua shim **2,140/2,200** lines; client presentation
+  **3,166/3,300**; deployment **69,321/70,750** SLOC. Authority unstripped
+  **38,842,392 B** (diagnostic reference 39,600,000) / stripped
+  **4,606,240/4,692,000 B**; Lua adapter unstripped 6,542,872 B (reference
+  6,680,000) / stripped 1,164,824/1,185,000 B; Hyprland adapter unstripped
+  3,884,352 B (reference 3,960,000) / stripped 682,632/695,800 B; deployment
+  stripped **6,453,696/6,576,000 B**; ready RSS 5,148/6,144 KiB (budget),
+  baseline RSS 5,136/6,144 KiB (footprint); idle 0 ns / 0 ctx.
+- **Deliberate measured ceiling revisions (~2% headroom).**
+  `SOURCE_TOTAL_SLOC_BUDGET 50,400 -> 50,900` (49,928 measured);
+  `RENDERER_SLOC_BUDGET 2,345 -> 2,400` (2,345 measured);
+  `NESTED_PRESENTER_SLOC_BUDGET 1,300 -> 1,365` (1,339 measured);
+  `DEPLOYMENT_SLOC_BUDGET 70,050 -> 70,750` (69,321 measured). All other
+  ceilings unchanged and passing; the growth is new bounded output-damage
+  publication/telemetry and nested upload production code with no code moved
+  out of a measured boundary/excluded/minified/compressed/obfuscated, no Lua
+  split and no dependency/package added.
+- **Validation summary.** `doctor-1798676946` PASS; fmt/clippy PASS; focused
+  output 14/0, worker 9/0, nested unit 7/0, IPC 10/0, integration partial and
+  recovery PASS; `test-1798677489` **944 passed / 0 failed / 60 ignored across
+  67 blocks**; `perf-baseline-1798677368` PASS (steady output write 1,264 B
+  vs pre-D230 307,264 B; composition 1.00x; nested NOT_MEASURED);
+  `working-day-court-1798677723`/`-1798677762` 34/12/6/0 across 52;
+  `omarchy-court-1798677792`/`-1798677888`/`-1798677980` three 10/0;
+  `usability-court-1798678069` PASS; `lock-court-1798678082` 4/0;
+  `lua-adapter-court-1798678085` 7/0; `resolution-court-1798678105` 5/0;
+  `budget-1798678168` PASS; `footprint-1798677707` `budget_verdict=yes`; all
+  oom_kill=0. Details in `docs/decisions.md` D230, `docs/evidence.md` D230,
+  `docs/contracts.md` §126 and `docs/performance-atlas.md` §16.

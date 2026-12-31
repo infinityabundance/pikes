@@ -14754,6 +14754,88 @@ IPC request coverage baseline (D224)
   40x30/320x240 workload is measured by `./lab/run perf-baseline`
   (`perf-baseline-1798674993`: client 300 px / 1,200 B, composed 300 px /
   1,200 B, amplification 1.00x, full frame 76,800 px / 307,200 B + 64 B header,
-  publication still full-frame). Non-claims: partial output publication (D230),
-  incremental snapshot copies, GPU/DRM damage paths, runtime scaled transforms
-  and nested-presenter measurements are not provided by this contract.
+  publication still full-frame at the time of D229). Non-claims: partial output
+  publication (D230, now provided by §126), incremental snapshot copies,
+  GPU/DRM damage paths, runtime scaled transforms and nested-presenter
+  measurements are not provided by this contract.
+
+## 126. Damage-proportional output publication and nested parent-buffer upload (D230)
+
+- **Bounded output damage.** `src/output.rs` adds `OutputRect` (half-open `u32`
+  output coordinates), `OutputDamage` (at most `MAX_OUTPUT_DAMAGE_RECTS = 8`
+  rectangles; validators clip to the declared frame, merge overlapping regions
+  and collapse overflow to one conservative bounding rectangle), and
+  `for_each_damage_row` (validates every rectangle against the frame and calls
+  a writer with each damaged row segment; no full-frame temporary copy).
+  Missing, empty, out-of-frame or fully covering damage is normalized
+  conservatively: missing/invalid/empty becomes full-frame damage; full pending
+  coverage selects a full write.
+- **Independent per-slot history and atomic publication.** `SlotTracker` keeps
+  `valid[2]` and `pending[2]` independently for the two output slots plus the
+  last published slot. On each publication the frame's normalized damage is
+  unioned into both slots' pending histories; the inactive slot (opposite
+  `last_slot`) is selected. If that slot is invalid it is fully written; if
+  valid, only its accumulated pending damage rows are written from the current
+  full pixels, its pending is cleared and it becomes valid; the header is
+  written last. The active slot is never modified, so concurrent readers see
+  either the previous complete frame or the new complete frame. A new
+  `FrameWriterState` from an existing file marks both slots invalid (no
+  assumption about prior contents); `FrameWriterState::invalidate` forgets both
+  slots while keeping the published slot untouched; restart/recovery/full
+  publication writes full slots first. The legacy stateful `write_frame`
+  remains full-frame (`damage=None`), and the stateless free `write_frame` is
+  unchanged.
+- **Worker damage threading and telemetry.** Composition damage from
+  `finish_scene`/`finish_single_update`/removal is clipped/converted to
+  `OutputDamage` and passed to `Worker::write_output_frame`; full
+  compose/first-frame/ordering/`Hello` recovery passes `None` (full
+  conservative), and skipped/identical/occluded updates publish nothing.
+  `FramePresenter` gains optional `present_frame_damage`; its default delegates
+  to legacy `present_frame` so existing presenters remain valid. The worker and
+  in-process benchmark presenter pass the same damage to the output writer and
+  presenter.
+- **IPC v11 and truthful counters.** `IPC_VERSION = 11`.
+  `PRESENTED_PAYLOAD_LEN = 32`: `composed_pixels`, `reused_layers`, flags,
+  reserved(0), `output_pixel_bytes`, `output_write_bytes`,
+  `output_slots_valid` (0..=2), reserved(0). Flags retain
+  full/damage/skipped/parent-acknowledged bits and add
+  `output_partial_write` (bit 4) and `output_full_write` (bit 5). Decode rejects
+  wrong payload length, unknown flags, nonzero reserved words and
+  `output_slots_valid > 2`; encode rejects invalid inputs. `PresentedStats`
+  constructors default new output fields to zero/false. Status exposes
+  cumulative `worker_output_pixel_bytes`, `worker_output_write_bytes`,
+  `worker_output_partial_writes`, `worker_output_full_writes` and last-frame
+  `worker_last_output_pixel_bytes`, `worker_last_output_write_bytes`,
+  `worker_last_output_slots_valid`; the diagnose schema is unchanged
+  (`field_count=76`).
+- **Nested presenter partial upload.** `NestedPresenter` uses `SlotTracker` per
+  parent `wl_shm` buffer, records each presented frame's damage (including
+  coalesced/queued frames, with pump-before-record ordering so an older queued
+  frame never inherits newer damage), writes only accumulated pending rows into
+  a valid chosen free buffer or full-writes an unknown/full-pending/recreated
+  buffer, and reports the conservative superset of changed surface damage via
+  `wl_surface.damage`. Legacy `present_frame` records full damage; callback/
+  ack, input, visibility, queue-latest and recovery behavior are unchanged.
+- **Verification contract.** `src/output.rs` unit tests (14) cover alternating
+  full/partial oracle parity, first-two-full and steady partial, active/
+  inactive slot byte preservation, pending accumulation across queued frames/
+  arbitrary slots, multi-region merge/overflow, damage clipping/empty/full
+  fallback, restart/invalidate full recovery, partial-publication race hook and
+  concurrent reader consistency. Worker tests verify damage-aware presenter
+  delivery and truthful publication counters; nested unit model tests free-
+  buffer ordering/coalescing; `tests/integration.rs` verifies copy and arena
+  transports with real clients (steady 20x15 publication writes exactly 1,200 B
+  pixels + 64 B header = 1,264 B, one partial/zero full writes; worker SIGKILL
+  recovery performs two full slot writes with zero partial writes and restores
+  byte-exact output). `./lab/run perf-baseline`
+  (`perf-baseline-1798677368`, 320x240 software-headless, deterministic 40x30
+  fixture, single measured steady publication after warmup settling) reports
+  client/composed 300 px / 1,200 B (amplification 1.00x), pre-D230 full write
+  307,264 B vs D230 steady write **1,264 B** (`output_pixel_bytes=1,200`,
+  `output_partial_writes=1`, `output_full_writes=0`, `slots_valid=2`),
+  publication full/steady ratio 243.09x; nested presenter bytes remain
+  **NOT MEASURED** (not active in software-headless; partial upload is
+  implemented and unit-model tested only). Non-claims: accelerated/GPU/DRM
+  output publication, incremental snapshot retention, scaled-transform/effect
+  damage mapping, nested runtime measurements, and physical/paired Hyprland
+  claims remain open.

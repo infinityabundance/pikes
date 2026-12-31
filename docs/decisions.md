@@ -18469,3 +18469,118 @@ integration or model is implemented.
   GPU/DMA-BUF import, scaled runtime transforms, incremental retention of
   shared snapshots, animations/blur/shadow damage expansion and paired
   Hyprland comparisons are not addressed by this increment.
+
+## D230 — Damage-proportional output publication and nested parent-buffer upload
+
+- **Decision.** D230 completes D222 §D item 8 part 2: the exact composition
+damage retained by D229 is now published incrementally to the headless output
+file with independent pending-damage history per presentation slot, and the
+nested parent-Wayland presenter uses the same per-buffer history model for its
+`wl_shm` uploads. Double-buffer atomic publication, concurrent-reader safety,
+first-frame/restart/recovery full-write conservatism, lock/secure-blank output
+correctness and resolution bounds are preserved. No new dependency, no stock
+Omarchy edit, no diagnose schema change (`field_count=76`), no minification.
+- **Headless output writer (`src/output.rs`).** `OutputDamage` is a bounded set
+  of up to `MAX_OUTPUT_DAMAGE_RECTS = 8` half-open `u32` `OutputRect`s. Damage
+  is clipped to the frame; overlapping rectangles merge and overflow collapses
+  to one conservative bounding rectangle; missing/empty/invalid/out-of-frame
+  damage becomes full-frame conservative. `for_each_damage_row` validates each
+  rectangle and writes only damaged row segments directly from the current
+  full pixels buffer (no full-frame copy). `SlotTracker` keeps independent
+  `valid[2]` and `pending[2]` state: each publication unions the normalized
+  frame damage into both slots, targets the inactive slot (opposite
+  `last_slot`), writes the full frame if that slot is invalid or pending covers
+  the frame, otherwise writes only the pending accumulated damage rows since
+  that slot's last content, clears that slot's pending and publishes the
+  header last. The active slot is never modified. `FrameWriterState::new`
+  marks both slots invalid (restart/recovery cannot assume file contents);
+  `invalidate` forgets both slots while keeping the active slot untouched; the
+  legacy stateful `write_frame` remains full-frame and the stateless free
+  `write_frame` is unchanged. `OutputPublication` reports actual pixel bytes,
+  total write bytes including the 64-byte header, partial/full classification
+  and valid slot count.
+- **Worker integration and IPC v11 (`src/backend/worker.rs`, `src/ipc.rs`).**
+  `finish_scene`, `finish_single_update` and `handle_remove` convert their
+  post-occlusion/post-fallback `Rect` damage to `OutputDamage` and pass it to
+  `Worker::write_output_frame`; full compose/order-change/`Hello` recovery pass
+  `None` (full conservative). Identical/occluded/empty updates still publish
+  nothing. `FramePresenter` gains optional `present_frame_damage` whose default
+  delegates to legacy `present_frame` (compatibility preserved for existing
+  recorders); the worker passes the same damage to the output writer and
+  presenter. `PresentedStats` adds `output_pixel_bytes`,
+  `output_write_bytes`, `output_slots_valid` (0..=2), `output_partial_write`
+  and `output_full_write`. `IPC_VERSION` is **11** and
+  `PRESENTED_PAYLOAD_LEN = 32` (composed_pixels, reused_layers, flags,
+  reserved=0, output_pixel_bytes, output_write_bytes, output_slots_valid,
+  reserved=0); flags add partial bit 4 and full bit 5; decode strictly rejects
+  wrong length, unknown flags, nonzero reserved words and slots > 2. The
+  authority accumulates truthful status counters through a small
+  `session/status.rs`-owned `WorkerOutputStats` (`worker_output_pixel_bytes`,
+  `worker_output_write_bytes`, `worker_output_partial_writes`,
+  `worker_output_full_writes`, last pixel/write bytes and slots valid). The
+  in-process benchmark presenter uses the same damage-aware writer/telemetry;
+  accelerated/GL/DRM workers keep their existing full publication and do not
+  claim this telemetry/partial path.
+- **Nested presenter per-buffer upload (`src/backend/nested_worker.rs`).**
+  `NestedPresenter` owns a `SlotTracker` for its two parent `wl_shm` buffers,
+  records every present's damage including frames later coalesced/replaced,
+  pumps before recording so an older queued frame never inherits newer damage,
+  writes only accumulated pending rows into a valid chosen free buffer (or full
+  frame when the buffer is invalid/full-pending), and reports the conservative
+  superset of changed surface damage via `wl_surface.damage` (full for full
+  plans). Legacy `present_frame` records full damage so unknown-damage callers
+  stay correct. Callback/ack, input forwarding, visibility, queue-latest,
+  close/recovery semantics are unchanged; busy buffers are never written. A
+  unit model test covers arbitrary free-buffer order, coalesced frames and
+  exact catch-up; the nested QEMU court/runtime byte measurement was not run
+  and is explicitly NOT MEASURED.
+- **Measured publication traffic (`perf-baseline-1798677368`).** Release
+  software-headless 320x240, deterministic 40x30 SHM fixture, 20x15 partial
+  update at (5,4), one measured steady publication after same-region warmup
+  settling (duration 2,842 ms): client damage **300 px / 1,200 B**; composed
+  damage **300 px / 1,200 B** (amplification **1.00x**); sealed snapshot
+  **4,800 B** (unchanged); pre-D230 full frame **76,800 px / 307,200 B** +
+  64 B header = **307,264 B**; D230 steady output `pixel_bytes=1,200`,
+  `write_bytes=1,264`, `partial_writes=1`, `full_writes=0`, `slots_valid=2`;
+  publication full/steady ratio **243.09x**; full/composed ratio 256.00x.
+  Unit/integration evidence confirms first two publications and post-restart/
+  post-SIGKILL recovery `Hello` frames write full slots (recovery: two full
+  writes, zero partial, slots valid 2) and steady third 20x15 publication
+  writes exactly 1,264 B with byte-identical output. Nested presenter bytes are
+  NOT MEASURED.
+- **Budget measurements and deliberate ceiling revisions.** Fresh final
+  bounded lab: `budget-1798678168` PASS (19 s, peak 471,183,360 B, oom_kill=0);
+  `footprint-1798677707` `budget_verdict=yes` (baseline RSS 5,136/6,144 KiB,
+  `prod_diagnose_bytes=1815`, `field_count=76`, deps 64/70/125). Authority
+  **49,928/50,900** SLOC in 52 production files (`session/mod.rs` raw
+  **6,992/7,130**); renderer **2,345/2,400**; nested presenter **1,339/1,365**;
+  adapter Rust 12,543/12,650; Lua shim 2,140/2,200; client presentation
+  3,166/3,300; deployment **69,321/70,750** SLOC; authority stripped
+  **4,606,240/4,692,000 B** (unstripped 38,842,392 diagnostic reference);
+  deployment stripped **6,453,696/6,576,000 B**; ready RSS 5,148/6,144 KiB.
+  Deliberate measured revisions (~2% headroom): `SOURCE_TOTAL_SLOC_BUDGET
+  50,400 -> 50,900`; `RENDERER_SLOC_BUDGET 2,345 -> 2,400`;
+  `NESTED_PRESENTER_SLOC_BUDGET 1,300 -> 1,365`;
+  `DEPLOYMENT_SLOC_BUDGET 70,050 -> 70,750`. The growth is the new bounded
+  output-damage publication/telemetry and nested upload production code; no
+  code was moved out of a measured boundary/excluded/minified/compressed/
+  obfuscated, no Lua split and no dependency/package added.
+- **Validation (bounded lab, sequential, all oom_kill=0, swap 0, 2 CPUs,
+  256 PIDs).** `doctor-1798676946` PASS; `fmt-fix`/`fmt`/`clippy` PASS
+  (default `./lab/run clippy`; feature lib compile/test checked separately for
+  `nested-presenter`/`lab-hooks`; the all-targets feature clippy encounters two
+  pre-existing unrelated `tests/compat_lua_adapter.rs` lints, not touched);
+  focused output 14/14, worker 9/9, nested unit 7/7, IPC 10/10, integration
+  partial/recovery PASS; `test-1798677489` **944 passed / 0 failed / 60 ignored
+  across 67 blocks**; `perf-baseline-1798677368` PASS;
+  `working-day-court-1798677723`/`-1798677762` **34 PASS / 12 SKIP / 6 BLOCKED
+  / 0 FAIL across 52**; `omarchy-court-1798677792`/`-1798677888`/`-1798677980`
+  three **10/0**; `usability-court-1798678069` PASS; `lock-court-1798678082`
+  4/0; `lua-adapter-court-1798678085` 7/0; `resolution-court-1798678105` 5/0;
+  `budget-1798678168` PASS; `footprint-1798677707` `budget_verdict=yes`.
+- **Known limits / remaining gaps.** Accelerated/GL/DRM workers still full-
+  publish and do not emit the new output telemetry; incremental snapshot
+  retention is unchanged (full sealed snapshot copy remains); nested presenter
+  partial upload is unit-model tested but not runtime measured; runtime scaled
+  transforms, animations/blur/shadow damage expansion and effect damage remain
+  open; no paired Hyprland differential claim.

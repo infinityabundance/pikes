@@ -1088,13 +1088,18 @@ rather than adding more.
   lock-screen admission complete (D226); [x] D222 §D item 6 — remaining
   daily-use commands and mouse interaction: pinned mouse drag/resize
   bindings and interactive floating drag/resize complete (D227); [x] D222 §D
-  item 7 — resolution-aware resource accounting complete (D228); [ ] D222 §D
+  item 7 — resolution-aware resource accounting complete (D228); [x] D222 §D
   item 8 — damage-proportional pixel movement and publication: part 1
   (client damage retention/propagation through authority→IPC→worker composition)
   complete (D229, composition amplification 1.00x on the measured partial
-  update); part 2 (damage-proportional output writer and nested-presenter
-  publication, D230) remains open, alongside incremental snapshot retention,
-  GPU/DRM damage paths, scaled-transform mapping and effect damage expansion.
+  update); part 2 (damage-proportional headless output writer with independent
+  per-slot damage history, truthful publication telemetry and nested
+  per-parent-buffer partial upload, D230) complete (steady 20x15 publication
+  writes 1,200 B pixels + 64 B header = 1,264 B vs pre-D230 307,264 B, 1.00x
+  composition retained). Remaining item-8 gaps: incremental snapshot retention,
+  GPU/DRM/accelerated-worker damage publication and telemetry, nested runtime
+  byte measurement, runtime scaled-transform mapping, animations/blur/shadow
+  damage expansion and effect damage.
   Steps (3) and (8)–(11) remain open.
 - [ ] Finish the targeted corrections, then tighten the measured budgets to
   reflect deleted code (never keep stale headroom silently, never minify or
@@ -1637,6 +1642,105 @@ and is explicitly deferred to D230; no partial-publication claim is made.
   diagnose-schema/Lua/stock-Omarchy/minification change. See
   `docs/decisions.md` D229, `docs/evidence.md` D229, `docs/contracts.md` §125,
   `docs/performance-atlas.md` §15 and `docs/architecture-budget.md` D229.
+
+## D230 — Damage-proportional output publication and nested parent-buffer upload (D222 §D item 8 part 2)
+
+D230 completes the publication half of D222 §D item 8: client damage
+propagated by D229 now flows through composition into the headless output
+writer and nested parent-Wayland upload as per-buffer incremental row writes,
+while preserving double-buffer atomic publication, concurrent-reader safety
+and worker-recovery full-write semantics.
+
+- [x] **Headless output per-slot incremental publication.** `src/output.rs`
+  adds bounded `OutputRect`/`OutputDamage` (up to 8 rectangles, clipped to
+  frame, overlapping regions merged, overflow collapsed to one conservative
+  bounding rectangle), `for_each_damage_row` (validated row-segment writes with
+  no full-frame copy), `SlotTracker` (independent `valid[2]`/`pending[2]`
+  histories per slot, opposite-slot publication, union of current frame damage
+  into both slots, full conservative fallback for missing/empty/invalid/full
+  damage, per-slot full catch-up when invalid or full pending, commit only
+  after header write) and `OutputPublication` byte counters. Each publication
+  writes only the pending damage accumulated since the target slot's last
+  content, making the inactive slot byte-identical to the full current frame
+  before publishing the header; the active slot is never modified. First two
+  publications, restarts (`FrameWriterState::new` marks both slots invalid),
+  invalidation, full-compose/recovery and full pending damage write full
+  frames. Legacy `FrameWriterState::write_frame` remains full-frame; stateless
+  `write_frame` unchanged. Added output tests for full/partial alternating
+  oracle parity, first-two-full and steady partial, untouched active/inactive
+  slot bytes, pending accumulation across queued frames/arbitrary slots,
+  multi-region merge/overflow, damage clipping/empty/full fallbacks, restart/
+  invalidate full recovery, partial publication race hook and concurrent reader
+  consistency (14/14 output unit tests).
+- [x] **Worker integration and truthful publication telemetry.**
+  `FrameComposer` damage from `finish_scene`/`finish_single_update`/`remove` is
+  converted to bounded `OutputDamage` and passed to
+  `Worker::write_output_frame(damage)`; full compose/recovery/Hello pass `None`
+  (full conservative). Skipped/identical/occluded updates still publish
+  nothing. `FramePresenter` gains optional `present_frame_damage` (default
+  delegates to legacy `present_frame` so recording/compat presenters stay
+  valid); worker calls it with the same damage. `PresentedStats` adds
+  `output_pixel_bytes`, `output_write_bytes`, `output_slots_valid`,
+  `output_partial_write`, `output_full_write`; IPC bumps to **v11** with a
+  strict 32-byte `Presented` payload (new fields, reserved zero, flags mask,
+  slots ≤ 2), updated encode/decode/fuzz/roundtrip and focused malformed-field
+  tests. `SessionState`/status record cumulative output pixel/write bytes,
+  partial/full write counts and last pixel/write bytes/slots-valid through a
+  small status-owned `WorkerOutputStats` struct (`session/mod.rs` raw 6,992/
+  7,130); diagnose schema is unchanged (`field_count=76`). In-process benchmark
+  In-process benchmark
+  presenter uses the same damage-aware writer and telemetry. Integration
+  tests cover copy and arena transports: every update publishes one output
+  frame with header-consistent byte counters and the steady third 20x15
+  partial update writes exactly 1,200 B pixels + 64 B header = 1,264 B with one
+  partial and zero full writes; worker SIGKILL recovery asserts Hello publishes
+  one slot full and the first post-recovery publish fully writes the other slot
+  with zero partial writes while restoring byte-exact output.
+- [x] **Nested presenter per-parent-buffer partial upload.** `NestedPresenter`
+  tracks independent content validity/pending damage per parent `wl_shm`
+  buffer via `SlotTracker`, records every present's damage (including queued/
+  superseded frames, before/after pump ordering so an older queued frame never
+  inherits a newer frame's damage), uploads only accumulated pending rows into
+  the chosen free parent buffer when valid and otherwise full-writes, and
+  reports the conservative superset region through `wl_surface.damage`; legacy
+  `present_frame` records full damage (correctness first). Callback/ack, input,
+  visibility, coalescing and close semantics unchanged; no parent buffer is
+  written while busy. Added unit model test for arbitrary free-buffer order,
+  coalesced frames and catch-up to exact latest pixels; full nested QEMU court
+  and nested runtime byte measurement were not run (NOT MEASURED), explicitly
+  recorded rather than claimed.
+- [x] **Measurement and documentation.** `./lab/run perf-baseline`
+  (`perf-baseline-1798677368`, release software-headless 320x240, deterministic
+  40x30 fixture, 20x15 partial at (5,4), duration 2,842 ms, single measured
+  steady publication after same-region warmup settling) reports client damage
+  300 px / 1,200 B, composed 300 px / 1,200 B (amplification **1.00x**),
+  snapshot copied 4,800 B, pre-D230 full frame 76,800 px / 307,200 B (+64 B
+  header = 307,264 B), D230 steady `output_pixel_bytes=1,200`,
+  `output_write_bytes=1,264`, `partial_writes=1`, `full_writes=0`,
+  `slots_valid=2`, publication full/steady ratio **243.09x**; first-two/
+  recovery full writes confirmed in unit/integration tests; nested presenter
+  NOT MEASURED (partial upload implemented and unit-model tested, not active in
+  software-headless). Updated `docs/performance-atlas.md` §3/§16,
+  `docs/decisions.md` D230, `docs/evidence.md` D230, `docs/contracts.md`
+  §126 and `docs/architecture-budget.md` D230.
+- [x] **Validation (bounded lab, sequential, all oom_kill=0, swap 0, 2 CPUs,
+  256 PIDs).** `doctor-1798676946` PASS; `fmt-fix`/`fmt`/`clippy` PASS;
+  focused output 14/14, worker 9/9, nested-presenter unit 7/7, IPC 10/10,
+  integration partial and recovery PASS; `test-1798677489` **944 passed /
+  0 failed / 60 ignored across 67 blocks**; `perf-baseline-1798677368` PASS;
+  `working-day-court-1798677723`/`-1798677762` **34 PASS / 12 SKIP /
+  6 BLOCKED / 0 FAIL across 52**; `omarchy-court-1798677792`/`-1798677888`/
+  `-1798677980` three **10/0**; `usability-court-1798678069` PASS;
+  `lock-court-1798678082` 4/0; `lua-adapter-court-1798678085` 7/0;
+  `resolution-court-1798678105` 5/0; `budget-1798678168` PASS and
+  `footprint-1798677707` `budget_verdict=yes`. Deliberate measured
+  ceiling revisions (~2% headroom): `SOURCE_TOTAL_SLOC_BUDGET 50,400 -> 50,900`
+  (49,928 measured); `RENDERER_SLOC_BUDGET 2,345 -> 2,400` (2,345 measured);
+  `NESTED_PRESENTER_SLOC_BUDGET 1,300 -> 1,365` (1,339 measured);
+  `DEPLOYMENT_SLOC_BUDGET 70,050 -> 70,750` (69,321 measured); no dependencies,
+  diagnose schema (`field_count=76`), stock Omarchy/Lua/minification changes.
+  See `docs/decisions.md` D230, `docs/evidence.md` D230, `docs/contracts.md`
+  §126 and `docs/performance-atlas.md` §16.
 
 ## P0 — required before any drop-in claim (Phase 1 / C0)
 

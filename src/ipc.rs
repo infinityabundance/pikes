@@ -24,14 +24,14 @@ use crate::core::{
 };
 
 pub const IPC_MAGIC: u32 = 0x5049_4B53; // "PIKS" little endian
-pub const IPC_VERSION: u16 = 10;
+pub const IPC_VERSION: u16 = 11;
 pub const IPC_HEADER_LEN: usize = 64;
 const LAYER_RECORD_LEN: usize = 104;
 const ARENA_LAYER_RECORD_LEN: usize = 120;
 const DAMAGE_RECT_LEN: usize = 16;
 const PRESENT_PAYLOAD_LEN: usize = 80;
 const PRESENT_ARENA_PAYLOAD_LEN: usize = 96;
-const PRESENTED_PAYLOAD_LEN: usize = 16;
+const PRESENTED_PAYLOAD_LEN: usize = 32;
 const MAX_ERROR_TEXT: usize = 512;
 
 pub const KIND_HELLO: u16 = 1;
@@ -103,6 +103,17 @@ pub struct PresentedStats {
     /// buffer release) when a parent-Wayland presenter supplies that evidence.
     /// This is parent-side progress, not proof of parent display/presentation.
     pub parent_acknowledged: bool,
+    /// Actual headless output pixel payload bytes written for this frame (0
+    /// when no output publication happened).
+    pub output_pixel_bytes: u32,
+    /// Actual output bytes written including the 64-byte header (0 skip).
+    pub output_write_bytes: u32,
+    /// Number of double-buffered output slots known content-valid (0..=2).
+    pub output_slots_valid: u32,
+    /// True when the output slot was updated via damage rows only.
+    pub output_partial_write: bool,
+    /// True when the whole output slot was written for this frame.
+    pub output_full_write: bool,
 }
 
 impl PresentedStats {
@@ -118,6 +129,11 @@ impl PresentedStats {
             damage_recompose: false,
             skipped_compose: false,
             parent_acknowledged: false,
+            output_pixel_bytes: 0,
+            output_write_bytes: 0,
+            output_slots_valid: 0,
+            output_partial_write: false,
+            output_full_write: false,
         }
     }
 
@@ -129,6 +145,11 @@ impl PresentedStats {
             damage_recompose: false,
             skipped_compose: true,
             parent_acknowledged: false,
+            output_pixel_bytes: 0,
+            output_write_bytes: 0,
+            output_slots_valid: 0,
+            output_partial_write: false,
+            output_full_write: false,
         }
     }
 
@@ -140,7 +161,25 @@ impl PresentedStats {
             damage_recompose: true,
             skipped_compose: false,
             parent_acknowledged: false,
+            output_pixel_bytes: 0,
+            output_write_bytes: 0,
+            output_slots_valid: 0,
+            output_partial_write: false,
+            output_full_write: false,
         }
+    }
+
+    pub fn set_output(&mut self, output: &crate::output::OutputPublication) {
+        self.output_pixel_bytes = output.pixel_bytes;
+        self.output_write_bytes = output.write_bytes;
+        self.output_slots_valid = output.slots_valid;
+        self.output_partial_write = output.partial;
+        self.output_full_write = output.full;
+    }
+
+    pub fn with_output(mut self, output: &crate::output::OutputPublication) -> Self {
+        self.set_output(output);
+        self
     }
 
     fn flags(self) -> u32 {
@@ -148,6 +187,8 @@ impl PresentedStats {
             | (u32::from(self.damage_recompose) << 1)
             | (u32::from(self.skipped_compose) << 2)
             | (u32::from(self.parent_acknowledged) << 3)
+            | (u32::from(self.output_partial_write) << 4)
+            | (u32::from(self.output_full_write) << 5)
     }
 }
 
@@ -906,6 +947,10 @@ pub fn encode_message_into(msg: &Message, out: &mut Vec<u8>) -> Result<(), IpcEr
             put_u32(out, stats.reused_layers);
             put_u32(out, stats.flags());
             put_u32(out, 0);
+            put_u32(out, stats.output_pixel_bytes);
+            put_u32(out, stats.output_write_bytes);
+            put_u32(out, stats.output_slots_valid);
+            put_u32(out, 0);
             (
                 KIND_PRESENTED,
                 *epoch,
@@ -1283,8 +1328,18 @@ pub fn decode_message(
             if reserved != 0 {
                 return Err(IpcError::Protocol("nonzero presented reserved"));
             }
-            if flags & !0b1111 != 0 {
+            if flags & !0b11_1111 != 0 {
                 return Err(IpcError::Protocol("invalid presented flags"));
+            }
+            let output_pixel_bytes = payload.u32()?;
+            let output_write_bytes = payload.u32()?;
+            let output_slots_valid = payload.u32()?;
+            let output_reserved = payload.u32()?;
+            if output_reserved != 0 {
+                return Err(IpcError::Protocol("nonzero presented output reserved"));
+            }
+            if output_slots_valid > 2 {
+                return Err(IpcError::Protocol("invalid presented output slots"));
             }
             let stats = PresentedStats {
                 composed_pixels,
@@ -1293,6 +1348,11 @@ pub fn decode_message(
                 damage_recompose: flags & 2 != 0,
                 skipped_compose: flags & 4 != 0,
                 parent_acknowledged: flags & 8 != 0,
+                output_pixel_bytes,
+                output_write_bytes,
+                output_slots_valid,
+                output_partial_write: flags & 16 != 0,
+                output_full_write: flags & 32 != 0,
             };
             Message::Presented {
                 epoch,
@@ -1573,6 +1633,11 @@ mod tests {
             damage_recompose: true,
             skipped_compose: false,
             parent_acknowledged: true,
+            output_pixel_bytes: 1200,
+            output_write_bytes: 1264,
+            output_slots_valid: 2,
+            output_partial_write: true,
+            output_full_write: false,
         };
         let msg = Message::Presented {
             epoch: 1,
@@ -1585,6 +1650,30 @@ mod tests {
         let (decoded, fds) = decode_message(&bytes, vec![]).unwrap();
         assert!(fds.is_empty());
         assert_eq!(decoded, msg);
+
+        // Presented output telemetry fields are strictly bounded and reserved
+        // words must stay zero.
+        let mut bad_slots = bytes.clone();
+        let iface = IPC_HEADER_LEN + 24;
+        bad_slots[iface..iface + 4].copy_from_slice(&3u32.to_le_bytes());
+        assert!(matches!(
+            decode_message(&bad_slots, vec![]),
+            Err(IpcError::Protocol("invalid presented output slots"))
+        ));
+        let mut bad_reserved = bytes.clone();
+        let iface = IPC_HEADER_LEN + 28;
+        bad_reserved[iface..iface + 4].copy_from_slice(&1u32.to_le_bytes());
+        assert!(matches!(
+            decode_message(&bad_reserved, vec![]),
+            Err(IpcError::Protocol("nonzero presented output reserved"))
+        ));
+        let mut bad_flags = bytes.clone();
+        let iface = IPC_HEADER_LEN + 8;
+        bad_flags[iface..iface + 4].copy_from_slice(&64u32.to_le_bytes());
+        assert!(matches!(
+            decode_message(&bad_flags, vec![]),
+            Err(IpcError::Protocol("invalid presented flags"))
+        ));
 
         // Scene layer vectors must carry the matching authority stack index.
         let other = LayerMeta {

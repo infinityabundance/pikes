@@ -1363,6 +1363,7 @@ pub struct SessionState {
     worker_skipped_composes: u64,
     worker_reused_layers: u64,
     worker_composed_pixels: u64,
+    worker_output: status::WorkerOutputStats,
     worker_last_reused_layers: u32,
     worker_last_composed_pixels: u32,
     /// Latest current-epoch worker completion carried parent-compositor
@@ -1467,6 +1468,7 @@ impl SessionState {
     fn record_worker_stats(&mut self, stats: PresentedStats) {
         self.worker_last_reused_layers = stats.reused_layers;
         self.worker_last_composed_pixels = stats.composed_pixels;
+        self.worker_output.record(&stats);
         if !stats.skipped_compose || stats.parent_acknowledged {
             self.worker_parent_acknowledged = stats.parent_acknowledged;
         }
@@ -6149,6 +6151,7 @@ pub fn run_session(mut config: SessionConfig) -> Result<(), String> {
         worker_skipped_composes: 0,
         worker_reused_layers: 0,
         worker_composed_pixels: 0,
+        worker_output: status::WorkerOutputStats::default(),
         worker_last_reused_layers: 0,
         worker_last_composed_pixels: 0,
         worker_parent_acknowledged: false,
@@ -6693,6 +6696,7 @@ mod tests {
             worker_skipped_composes: 0,
             worker_reused_layers: 0,
             worker_composed_pixels: 0,
+            worker_output: status::WorkerOutputStats::default(),
             worker_last_reused_layers: 0,
             worker_last_composed_pixels: 0,
             worker_parent_acknowledged: false,
