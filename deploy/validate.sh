@@ -117,6 +117,103 @@ grep -Eq '^hyprland ' "$DEPLOY/pikes/packages.lock" && fail "pikes package lock 
 grep -Eq '^hyprland ' "$DEPLOY/comparison/candidate-packages.lock" && fail "comparison candidate lock contains hyprland" || true
 pass "package locks pinned; Pikes/candidate have no reference-compositor packages or Python"
 
+# --- package artifact digest locks -------------------------------------------
+check_artifact_lock() {
+    deploy="$1"; pl_rel="$2"; al_rel="$3"; field="$4"; df_rel="$5"; path="$6";
+    lf="$DEPLOY/$deploy/deployment.lock"
+    pl="$DEPLOY/$deploy/$pl_rel"
+    al="$DEPLOY/$deploy/$al_rel"
+    df="$DEPLOY/$deploy/$df_rel"
+    if [ ! -f "$al" ]; then
+        fail "$deploy package artifact lock missing $al_rel"
+        return
+    fi
+    [ "$(lock_get "$lf" "$field")" = "$al_rel" ] \
+        && pass "$deploy deployment.lock records $field=$al_rel" \
+        || fail "$deploy deployment.lock $field mismatch (expected $al_rel)"
+    actual_sha="$(file_sha "$al")"
+    want_sha="$(lock_get "$lf" "${field}_sha256")"
+    [ -n "$want_sha" ] && [ "$want_sha" = "$actual_sha" ] \
+        && pass "$deploy artifact lock hash matches deployment.lock ($al_rel)" \
+        || fail "$deploy artifact lock hash mismatch ($al_rel expected=$want_sha got=$actual_sha)"
+    if [ -f "$df" ]; then
+        grep -Eq "^ARG PACKAGE_ARTIFACTS_LOCK_SHA256=$actual_sha$" "$df" \
+            && pass "$deploy Dockerfile ARG matches $al_rel SHA-256" \
+            || fail "$deploy Dockerfile ARG PACKAGE_ARTIFACTS_LOCK_SHA256 mismatch ($df_rel)"
+        grep -Fxq "COPY $al_rel $path" "$df" \
+            && pass "$deploy Dockerfile copies $al_rel to $path" \
+            || fail "$deploy Dockerfile missing COPY $al_rel $path"
+        if grep -F "sha256sum $path" "$df" | grep -Fq 'PACKAGE_ARTIFACTS_LOCK_SHA256'; then
+            pass "$deploy Dockerfile verifies copied artifact lock SHA-256"
+        else
+            fail "$deploy Dockerfile does not verify copied artifact lock SHA-256 ($df_rel)"
+        fi
+        install_line="$(grep -nF 'pacman -S --noconfirm --needed' "$df" | head -n1 | cut -d: -f1)"
+        cache_line="$(grep -nF 'for f in /var/cache/pacman/pkg/*.pkg.tar.zst; do' "$df" | head -n1 | cut -d: -f1)"
+        omarchy_line="$(grep -nF 'missing pinned omarchy artifact' "$df" | head -n1 | cut -d: -f1)"
+        scc_line="$(grep -nF 'pacman -Scc --noconfirm' "$df" | head -n1 | cut -d: -f1)"
+        if [ -n "$install_line" ] && [ -n "$cache_line" ] && [ -n "$omarchy_line" ] && [ -n "$scc_line" ] \
+                && [ "$cache_line" -gt "$install_line" ] && [ "$omarchy_line" -gt "$cache_line" ] \
+                && [ "$omarchy_line" -lt "$scc_line" ] \
+                && grep -Fq "'\$3 == b { print \$4; exit }' $path" "$df" \
+                && grep -Fq "'\$5 == \"omarchy\" { print \$3 }' $path" "$df" \
+                && grep -Fq 'unpinned cached package artifact' "$df" \
+                && grep -Fq 'cached package artifact digest mismatch' "$df"; then
+            pass "$deploy Dockerfile verifies cached package artifacts and requires pinned omarchy artifacts before cache cleanup"
+        else
+            fail "$deploy Dockerfile missing post-install artifact cache verification or omarchy requirement before pacman -Scc ($df_rel)"
+        fi
+    fi
+    if awk '
+        FNR == NR {
+            if ($0 ~ /^#/ || $0 == "") next
+            n = split($0, f, "\t")
+            if (n != 5 || f[1] == "" || f[2] == "" || f[3] == "" || f[5] == "") {
+                printf "artifact lock malformed row (%d fields): %s\n", n, $0 > "/dev/stderr"; bad = 1; next
+            }
+            if (length(f[4]) != 64 || f[4] !~ /^[0-9a-f]+$/) {
+                printf "artifact lock invalid sha256: %s\n", $0 > "/dev/stderr"; bad = 1; next
+            }
+            art[f[1] SUBSEP f[2]] = f[3] "\t" f[4]
+            order[++count] = f[1] SUBSEP f[2]
+            next
+        }
+        {
+            if ($0 == "" || $0 ~ /^#/) next
+            k = $1 SUBSEP $2
+            seen[k] = 1
+            if (!(k in art)) {
+                printf "package lock row missing artifact pin: %s %s\n", $1, $2 > "/dev/stderr"; bad = 1
+            }
+        }
+        END {
+            for (i = 1; i <= count; i++) {
+                k = order[i]
+                if (!(k in seen)) {
+                    split(k, kp, SUBSEP)
+                    printf "artifact lock row not in package lock: %s %s\n", kp[1], kp[2] > "/dev/stderr"; bad = 1
+                }
+            }
+            exit bad
+        }
+    ' "$al" "$pl" 2>"$TMP/artifacts-$deploy-$al_rel.err"; then
+        pass "$deploy every package lock row has an artifact pin with filename and 64-hex sha256 ($al_rel)"
+    else
+        cat "$TMP/artifacts-$deploy-$al_rel.err" >&2
+        fail "$deploy package lock/artifact lock mismatch ($al_rel)"
+    fi
+}
+check_artifact_lock pikes packages.lock package-artifacts.lock package_artifacts_lock Dockerfile /opt/pikes/package-artifacts.lock
+check_artifact_lock oracle packages.lock package-artifacts.lock package_artifacts_lock Dockerfile /opt/pikes-oracle/package-artifacts.lock
+check_artifact_lock comparison reference-packages.lock reference-artifacts.lock reference_package_artifacts_lock Dockerfile.reference /opt/pikes-comparison/reference-artifacts.lock
+check_artifact_lock comparison candidate-packages.lock candidate-artifacts.lock candidate_package_artifacts_lock Dockerfile.candidate /opt/pikes-comparison/candidate-artifacts.lock
+check_artifact_lock comparison harness-packages.lock harness-artifacts.lock harness_package_artifacts_lock Dockerfile.harness /opt/pikes-comparison/harness-artifacts.lock
+if [ "$(file_sha "$DEPLOY/pikes/package-artifacts.lock")" = "$(file_sha "$DEPLOY/comparison/candidate-artifacts.lock")" ]; then
+    pass "pikes and comparison candidate artifact locks are identical"
+else
+    fail "pikes and comparison candidate artifact locks differ"
+fi
+
 # --- pacman snapshot pin ------------------------------------------------------
 for d in oracle comparison pikes; do
     [ "$(grep -c "archive.archlinux.org/repos/$ARCH_SNAPSHOT/" "$DEPLOY/$d/pacman.conf")" -ge 2 ] \

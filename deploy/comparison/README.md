@@ -31,6 +31,19 @@ builds its own `pikes-comparison-reference`, `pikes-comparison-candidate` and
   `harness-packages.lock`, `deployment.lock` — exact pins/versions (candidate
   lock identical to `deploy/pikes/packages.lock`; reference lock includes the
   same pinned session/font/theme/asset dependency closure).
+- `reference-artifacts.lock`, `candidate-artifacts.lock`,
+  `harness-artifacts.lock` — pinned package filenames and SHA-256 digests from
+  the pinned Arch snapshot and Omarchy databases (reference
+  `a908ba748480d73c7217602ba4ad1b5fb30ed396b0e1982358e0459f0a8c8266`,
+  candidate
+  `dba8a9e0d4f46519816cf2817f0c695b60ef6463dc88bc31c7f865730e128323`,
+  harness
+  `e6fbc8ac184c426357f320a344efa2012374034e54d8fc7e112ff8c0f5eec722`).
+  Each Dockerfile verifies its copied artifact lock, every cached downloaded
+  `.pkg.tar.zst` filename/digest, and the required pinned
+  `omarchy-themes-backgrounds` artifact (where present in the lock) before
+  `pacman -Scc`. Static validation passes; live image rebuild/download
+  verification is NOT RUN.
 
 ## Build/run
 

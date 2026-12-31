@@ -12,6 +12,7 @@ ARG OMARCHY_REPO=https://github.com/omacom/omarchy.git
 ARG HYPRLAND_VERSION=0.57.2-5
 ARG QUICKSHELL_VERSION=0.3.2-1
 ARG PACKAGES_LOCK_SHA256=a1af9d171f1a242ec81c2429b0d3313e9b6e679d63345fd29d03838d89c92e00
+ARG PACKAGE_ARTIFACTS_LOCK_SHA256=a908ba748480d73c7217602ba4ad1b5fb30ed396b0e1982358e0459f0a8c8266
 # Default desktop account password for the disposable guest (documented in
 # README.md; change it with --build-arg. No fake unlock path is provided).
 ARG PIKES_DESKTOP_PASSWORD=pikes
@@ -19,6 +20,7 @@ ARG PIKES_DESKTOP_PASSWORD=pikes
 ENV LANG=C.UTF-8 LC_ALL=C.UTF-8
 COPY pacman.conf /etc/pacman.conf
 COPY packages.lock /opt/pikes-oracle/packages.lock
+COPY package-artifacts.lock /opt/pikes-oracle/package-artifacts.lock
 COPY scripts/build-initramfs.sh /opt/pikes-oracle/build-initramfs.sh
 COPY scripts/entrypoint.sh /opt/pikes-oracle/entrypoint.sh
 COPY scripts/guest-boot.sh /opt/pikes-oracle/guest-boot.sh
@@ -26,6 +28,7 @@ COPY pam/omarchy-lock-password /etc/pam.d/omarchy-lock-password
 
 RUN set -eu; \
     [ "$(sha256sum /opt/pikes-oracle/packages.lock | awk '{print $1}')" = "$PACKAGES_LOCK_SHA256" ]; \
+    [ "$(sha256sum /opt/pikes-oracle/package-artifacts.lock | awk '{print $1}')" = "$PACKAGE_ARTIFACTS_LOCK_SHA256" ]; \
     pacman -Syu --noconfirm --disable-download-timeout; \
     pacman -S --noconfirm --needed --disable-download-timeout \
         hyprland wayland-utils grim quickshell waybar foot wl-clipboard \
@@ -41,6 +44,17 @@ RUN set -eu; \
         qemu-hw-display-virtio-gpu-pci cpio zstd libarchive kmod git shadow \
         desktop-file-utils shared-mime-info hicolor-icon-theme \
         xdg-utils xkeyboard-config; \
+    for f in /var/cache/pacman/pkg/*.pkg.tar.zst; do \
+        [ -e "$f" ] || continue; \
+        b="${f##*/}"; \
+        want="$(awk -F '\t' -v b="$b" '$3 == b { print $4; exit }' /opt/pikes-oracle/package-artifacts.lock)"; \
+        [ -n "$want" ] || { echo "unpinned cached package artifact: $b" >&2; exit 1; }; \
+        got="$(sha256sum "$f" | awk '{print $1}')"; \
+        [ "$want" = "$got" ] || { echo "cached package artifact digest mismatch: $b expected=$want got=$got" >&2; exit 1; }; \
+    done; \
+    awk -F '\t' '$5 == "omarchy" { print $3 }' /opt/pikes-oracle/package-artifacts.lock | while IFS= read -r b; do \
+        [ -f "/var/cache/pacman/pkg/$b" ] || { echo "missing pinned omarchy artifact: $b" >&2; exit 1; }; \
+    done; \
     pacman -Rdd --noconfirm python python3 llvm-lit >/dev/null 2>&1 || true; \
     if command -v python3 >/dev/null 2>&1 || command -v python >/dev/null 2>&1; then \
         echo "python present after image assembly" >&2; exit 1; \

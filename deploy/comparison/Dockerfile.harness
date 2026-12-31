@@ -5,17 +5,31 @@ ARG BASE_IMAGE=archlinux@sha256:ff915a70e9b20e35d4bd0b596df4d5955ad252c3df03b9fc
 FROM ${BASE_IMAGE}
 
 ARG PACKAGES_LOCK_SHA256=cf8288e75b5f095abe34ffd7097899951b8efaa534c06416fb87edf28c314f2d
+ARG PACKAGE_ARTIFACTS_LOCK_SHA256=e6fbc8ac184c426357f320a344efa2012374034e54d8fc7e112ff8c0f5eec722
 
 ENV LANG=C.UTF-8 LC_ALL=C.UTF-8
 COPY pacman.conf /etc/pacman.conf
 COPY harness-packages.lock /opt/pikes-comparison/harness-packages.lock
+COPY harness-artifacts.lock /opt/pikes-comparison/harness-artifacts.lock
 COPY scripts/compare-evidence.sh /opt/pikes-comparison/scripts/compare-evidence.sh
 
 RUN set -eu; \
     [ "$(sha256sum /opt/pikes-comparison/harness-packages.lock | cut -c1-64)" = "$PACKAGES_LOCK_SHA256" ]; \
+    [ "$(sha256sum /opt/pikes-comparison/harness-artifacts.lock | cut -c1-64)" = "$PACKAGE_ARTIFACTS_LOCK_SHA256" ]; \
     pacman -Syu --noconfirm --disable-download-timeout; \
     pacman -S --noconfirm --needed --disable-download-timeout \
         bash coreutils gawk sed grep diffutils findutils jq; \
+    for f in /var/cache/pacman/pkg/*.pkg.tar.zst; do \
+        [ -e "$f" ] || continue; \
+        b="${f##*/}"; \
+        want="$(awk -F '\t' -v b="$b" '$3 == b { print $4; exit }' /opt/pikes-comparison/harness-artifacts.lock)"; \
+        [ -n "$want" ] || { echo "unpinned cached package artifact: $b" >&2; exit 1; }; \
+        got="$(sha256sum "$f" | cut -c1-64)"; \
+        [ "$want" = "$got" ] || { echo "cached package artifact digest mismatch: $b expected=$want got=$got" >&2; exit 1; }; \
+    done; \
+    awk -F '\t' '$5 == "omarchy" { print $3 }' /opt/pikes-comparison/harness-artifacts.lock | while IFS= read -r b; do \
+        [ -f "/var/cache/pacman/pkg/$b" ] || { echo "missing pinned omarchy artifact: $b" >&2; exit 1; }; \
+    done; \
     pacman -Rdd --noconfirm python python3 llvm-lit >/dev/null 2>&1 || true; \
     if command -v python3 >/dev/null 2>&1 || command -v python >/dev/null 2>&1; then \
         echo "python present after image assembly" >&2; exit 1; \

@@ -77,8 +77,15 @@ Inside the disposable guest the desktop runs as unprivileged user `pikes`
 The shipped Omarchy config tree and Tokyo Night theme templates are staged in
 `$HOME`, `ttf-jetbrains-mono-nerd` + `noto-fonts-emoji` are pinned, and
 `omarchy-font-set "JetBrainsMono Nerd Font"` sets the monospace alias. The
-package lock is the exact pinned image closure (no `waybar`/`gpsd` transitively
-pulling Python; no Python package).
+The package lock is the exact pinned image closure (no `waybar`/`gpsd` transitively
+pulling Python; no Python package). `package-artifacts.lock` pins every
+package filename and SHA-256 from the pinned Arch snapshot and Omarchy
+databases (SHA-256
+`dba8a9e0d4f46519816cf2817f0c695b60ef6463dc88bc31c7f865730e128323`); the
+Dockerfile checks the lock hash and verifies every cached downloaded
+`.pkg.tar.zst` plus the required pinned `omarchy-themes-backgrounds` artifact
+before `pacman -Scc`. Static validation passes; live image rebuild/download
+verification is NOT RUN.
 
 ## Honest status (D251) — live deployment verified
 

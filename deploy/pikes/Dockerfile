@@ -14,6 +14,7 @@ ARG OMARCHY_REPO=https://github.com/omacom/omarchy.git
 ARG QUICKSHELL_VERSION=0.3.2-1
 ARG CAGE_VERSION=0.3.1-1
 ARG PACKAGES_LOCK_SHA256=5e89be37e037d2c90cb8b1135bbfdd5f642bb8dc5bd839101deee4a5e317b7bf
+ARG PACKAGE_ARTIFACTS_LOCK_SHA256=dba8a9e0d4f46519816cf2817f0c695b60ef6463dc88bc31c7f865730e128323
 # Default desktop account password for the disposable guest (documented in
 # README.md; change it with --build-arg. No fake unlock path is provided).
 ARG PIKES_DESKTOP_PASSWORD=pikes
@@ -21,6 +22,7 @@ ARG PIKES_DESKTOP_PASSWORD=pikes
 ENV LANG=C.UTF-8 LC_ALL=C.UTF-8
 COPY pacman.conf /etc/pacman.conf
 COPY packages.lock /opt/pikes/packages.lock
+COPY package-artifacts.lock /opt/pikes/package-artifacts.lock
 COPY context/context.lock /opt/pikes/context.lock
 COPY context/bin/pikes /usr/bin/pikes
 COPY context/bin/pikes-compat-lua /usr/bin/pikes-compat-lua
@@ -34,6 +36,7 @@ COPY patches/software-renderer-effects.patch /opt/pikes/patches/software-rendere
 
 RUN set -eu; \
     [ "$(sha256sum /opt/pikes/packages.lock | awk '{print $1}')" = "$PACKAGES_LOCK_SHA256" ]; \
+    [ "$(sha256sum /opt/pikes/package-artifacts.lock | awk '{print $1}')" = "$PACKAGE_ARTIFACTS_LOCK_SHA256" ]; \
     chmod 755 /usr/bin/pikes /usr/bin/pikes-compat-lua /usr/bin/pikes-compat-hypr; \
     grep -qx 'features=nested-presenter' /opt/pikes/context.lock; \
     for b in pikes pikes-compat-lua pikes-compat-hypr; do \
@@ -56,6 +59,17 @@ RUN set -eu; \
         cpio zstd libarchive kmod git shadow cage desktop-file-utils \
         shared-mime-info hicolor-icon-theme xdg-utils gtk-update-icon-cache \
         cairo pixman grim; \
+    for f in /var/cache/pacman/pkg/*.pkg.tar.zst; do \
+        [ -e "$f" ] || continue; \
+        b="${f##*/}"; \
+        want="$(awk -F '\t' -v b="$b" '$3 == b { print $4; exit }' /opt/pikes/package-artifacts.lock)"; \
+        [ -n "$want" ] || { echo "unpinned cached package artifact: $b" >&2; exit 1; }; \
+        got="$(sha256sum "$f" | awk '{print $1}')"; \
+        [ "$want" = "$got" ] || { echo "cached package artifact digest mismatch: $b expected=$want got=$got" >&2; exit 1; }; \
+    done; \
+    awk -F '\t' '$5 == "omarchy" { print $3 }' /opt/pikes/package-artifacts.lock | while IFS= read -r b; do \
+        [ -f "/var/cache/pacman/pkg/$b" ] || { echo "missing pinned omarchy artifact: $b" >&2; exit 1; }; \
+    done; \
     if command -v python3 >/dev/null 2>&1 || command -v python >/dev/null 2>&1; then \
         echo "python present after image assembly" >&2; exit 1; \
     fi; \

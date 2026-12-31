@@ -72,6 +72,14 @@ deliberately NOT applied here. Equivalent pinned stock dependencies and
 assets are installed for a fair environment; upstream shell behaviour is not
 changed.
 
+`package-artifacts.lock` pins every package filename and SHA-256 from the
+pinned Arch snapshot and Omarchy databases (SHA-256
+`a908ba748480d73c7217602ba4ad1b5fb30ed396b0e1982358e0459f0a8c8266`); the
+Dockerfile checks the lock hash and verifies every cached downloaded
+`.pkg.tar.zst` plus the required pinned `omarchy-themes-backgrounds` artifact
+before `pacman -Scc`. Static validation passes; live image rebuild/download
+verification is NOT RUN.
+
 The image build, Compose execution, QEMU guest boot, Hyprland/Quickshell run
 and VNC viewer are **NOT RUN** here: the bounded lab container intentionally
 has no Docker socket. Unverified specifics: direct 9p chroot boot, QEMU VNC

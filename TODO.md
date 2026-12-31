@@ -3778,10 +3778,35 @@ claim without evidence. Keep classifications honest and the authority razor-thin
   `git diff --check` pass in the bounded lab; image builds, Compose execution,
   QEMU boot, live session services, PAM lock/unlock and the stock launcher
   path remain NOT RUN here and are not claimed as proven.
-- [ ] **Package artifact digest pinning.** Pin downloaded Omarchy package
+- [x] **Package artifact digest pinning.** Pin downloaded Omarchy package
   artifacts by cryptographic digest in addition to installed name/version
   (`SigLevel Optional TrustAll` alone does not verify package contents), with
   offline verification separated from network build.
+  **D257 implementation status (static/offline only; live image rebuild/
+  download verification NOT RUN):** generated package-artifact locks for
+  all five deployment package locks: `deploy/pikes/package-artifacts.lock` and
+  `deploy/comparison/candidate-artifacts.lock` (identical, 373 rows,
+  SHA-256 `dba8a9e0d4f46519816cf2817f0c695b60ef6463dc88bc31c7f865730e128323`),
+  `deploy/comparison/reference-artifacts.lock` and
+  `deploy/oracle/package-artifacts.lock` (identical, 436 rows, SHA-256
+  `a908ba748480d73c7217602ba4ad1b5fb30ed396b0e1982358e0459f0a8c8266`), and
+  `deploy/comparison/harness-artifacts.lock` (359 rows, SHA-256
+  `e6fbc8ac184c426357f320a344efa2012374034e54d8fc7e112ff8c0f5eec722`). Rows
+  are sorted `<name>\t<version>\t<filename>\t<sha256>\t<repo>` from the pinned
+  Arch snapshot `2026/12/20` core+extra and Omarchy stable databases with
+  pacman.conf repository precedence (`core` > `extra` > `omarchy`). Each
+  Dockerfile copies its artifact lock, checks `ARG
+  PACKAGE_ARTIFACTS_LOCK_SHA256`, verifies every downloaded cached
+  `.pkg.tar.zst` by exact filename+SHA-256 and requires every `repo == omarchy`
+  artifact to be cached and verified before `pacman -Scc`; installed
+  name/version checks remain. `deployment.lock` records all artifact-lock
+  filenames and SHA-256 values. `deploy/validate.sh` statically verifies lock
+  existence/hashes, package-lock coverage with 64-hex digests/filenames,
+  Pikes/candidate identity and Dockerfile post-install verification/omarchy
+  requirement order: PASS=139 FAIL=0 in the bounded lab; cache-verification
+  shell logic also passed offline synthetic matched/unpinned/tampered-digest/
+  missing-omarchy checks. Live image rebuilds and real network package
+  download/digest verification remain NOT RUN.
 - [ ] **Execute the pinned Hyprland differential oracle and first full desktop
   workflow.** Run real stock Omarchy under pinned Hyprland, capture reference
   behaviour, then reproduce the same workflow under Pikes. Add rows for 800×600

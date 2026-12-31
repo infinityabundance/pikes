@@ -23,8 +23,58 @@ Pinned Omarchy `v4.6.3` commit
 `0.57.2-5` (reference deployments only), cage `0.3.1-1` (candidate/Pikes
 viewer host), QEMU `11.1.4-1`, guest Linux `7.3.9.arch1-1`, busybox
 `1.36.1-4`, Rust `1.100.1`. Each `deployment.lock` records image tags,
-package-lock SHA-256 and resource ceilings; each package lock contains exact
-package versions verified at image assembly. No `:latest` tag is used.
+package-lock and package-artifact-lock SHA-256 values, and resource ceilings;
+each package lock contains exact package versions verified at image assembly,
+and each artifact lock pins the exact downloaded package filename and SHA-256.
+No `:latest` tag is used.
+
+## Package artifact digest pinning (D257)
+
+Every deployment has a package artifact lock alongside its package lock:
+
+| File | Rows | Rows from `omarchy` | SHA-256 |
+|---|---:|---|---|
+| `pikes/package-artifacts.lock` | 373 | `omarchy-themes-backgrounds` | `dba8a9e0d4f46519816cf2817f0c695b60ef6463dc88bc31c7f865730e128323` |
+| `comparison/candidate-artifacts.lock` | 373 | `omarchy-themes-backgrounds` | `dba8a9e0d4f46519816cf2817f0c695b60ef6463dc88bc31c7f865730e128323` |
+| `comparison/reference-artifacts.lock` | 436 | `omarchy-themes-backgrounds` | `a908ba748480d73c7217602ba4ad1b5fb30ed396b0e1982358e0459f0a8c8266` |
+| `comparison/harness-artifacts.lock` | 359 | none | `e6fbc8ac184c426357f320a344efa2012374034e54d8fc7e112ff8c0f5eec722` |
+| `oracle/package-artifacts.lock` | 436 | `omarchy-themes-backgrounds` | `a908ba748480d73c7217602ba4ad1b5fb30ed396b0e1982358e0459f0a8c8266` |
+
+Each data line is tab-separated
+`<name>\t<version>\t<filename>\t<sha256>\t<repo>`, sorted by name then version.
+Digests come from `%SHA256SUM%` of the pinned Arch snapshot `2026/12/20`
+core+extra databases and the pinned Omarchy stable database
+(`https://pkgs.omarchy.org/stable/x86_64/omarchy.db`); repository precedence
+matches `pacman.conf` (`core`, then `extra`, then `omarchy`). Pikes and
+candidate artifact locks are identical in content, as are reference and oracle.
+
+Each Dockerfile copies its artifact lock, fixes
+`ARG PACKAGE_ARTIFACTS_LOCK_SHA256=<digest>` and checks the copied lock's
+SHA-256 before use. After `pacman -Syu`/`pacman -S` and before
+`pacman -Scc`/cache cleanup, the build fails if any cached
+`/var/cache/pacman/pkg/*.pkg.tar.zst` has no exact pinned filename or its
+SHA-256 differs, and requires every `repo == omarchy` artifact in the lock to
+be present in the cache and verified. The Omarchy repository uses
+`SigLevel = Optional TrustAll`, so its artifacts are never trusted without
+digest verification. Packages inherited from the pinned base image are
+covered by the `BASE_IMAGE` digest; the build verifies downloaded artifacts
+and requires the pinned omarchy artifact(s). Existing installed
+name/version checks are unchanged. Each `deployment.lock` records the
+artifact lock filename and SHA-256 (`package_artifacts_lock` for Pikes/oracle;
+`reference_`/`candidate_`/`harness_package_artifacts_lock` for comparison).
+
+Offline/static checks in `deploy/validate.sh` (no network, no Python) verify
+that every artifact lock exists, its SHA-256 matches both the Dockerfile ARG
+and `deployment.lock`, every package-lock row has a matching artifact row with
+a filename and 64-hex SHA-256, Pikes/candidate artifact locks are identical,
+and every Dockerfile has the post-install cache verification and omarchy
+artifact requirement before `pacman -Scc`. The cache-verification shell logic
+was also exercised offline in the bounded lab with synthetic matched, unpinned,
+tampered-digest and missing-omarchy cases. **Live image rebuilds and package
+download verification against the real network repositories are NOT RUN** in
+this bounded lab (no Docker socket; no package downloads performed); the
+already-built base image and previously built deployment images are not
+revalidated by these changes.
 
 ## Isolation contract (all deployments)
 
@@ -103,10 +153,21 @@ theme/asset dependency closure (Pikes and candidate locks identical;
 reference and oracle locks identical; hash fields updated). All three
 deployments remain fully independent with no runtime coupling.
 
+D257 package artifact digest pinning (static/offline only): all five artifact
+locks were generated from the pinned Arch snapshot and Omarchy databases,
+Dockerfiles verify the artifact lock and downloaded package `.pkg.tar.zst`
+filenames/digests before cache cleanup plus required omarchy artifacts, and
+deployment locks record the artifact lock SHA-256 values (see the table and
+section above). `deploy/validate.sh` passes statically in the bounded lab
+(PASS=139 FAIL=0) and the cache-verification shell logic passed synthetic
+matched/unpinned/tampered/missing-omarchy offline checks. Live image rebuilds
+and network package download verification were NOT RUN.
+
 Not built and not executed here: no Docker/Compose or image build is possible
 inside the bounded lab container (the host Docker socket is deliberately not
 mounted), the Pikes context binaries were not built, and no interactive
 desktop, viewer, differential, visual, performance, latency or parity result
-is claimed. Only `sh -n`, `deploy/validate.sh` and `git diff --check` were
-run. See each deployment README/SECURITY for its exact
-implemented-versus-unverified boundary.
+is claimed. Only static checks (`sh -n`, `deploy/validate.sh`, offline
+cache-verification shell exercise) were run for this increment. See each
+deployment README/SECURITY for its exact implemented-versus-unverified
+boundary.
