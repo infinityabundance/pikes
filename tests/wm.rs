@@ -3147,8 +3147,8 @@ fn wm_single_window_update_reuses_layers_and_limits_damage_recomposition() {
         let reused_before = u64_status(&base, "worker_reused_layers");
         let composed_before = u64_status(&base, "worker_composed_pixels");
 
-        // One window changes content: unchanged b must be reused (not
-        // re-imported) and only a's 160x240 tile is recomposed.
+        // One window changes content: only a is sent to the worker, b is
+        // untouched and not re-imported, and only a's 160x240 tile is recomposed.
         a.commit_solid(COL_C, 320, 240, T)
             .expect("a content update");
         let expected_ac = expected_solid_scene(&[
@@ -3182,8 +3182,12 @@ fn wm_single_window_update_reuses_layers_and_limits_damage_recomposition() {
             u64_status(&st, "worker_damage_recomposes"),
             damage_before + 1
         );
-        assert_eq!(u64_status(&st, "worker_reused_layers"), reused_before + 1);
-        assert_eq!(st["worker_last_reused_layers"], "1");
+        assert_eq!(
+            u64_status(&st, "worker_reused_layers"),
+            reused_before,
+            "single-layer Present does not re-send unchanged layers ({transport})"
+        );
+        assert_eq!(st["worker_last_reused_layers"], "0");
         assert_eq!(st["worker_last_composed_pixels"], "38400");
         assert_eq!(
             u64_status(&st, "worker_composed_pixels"),
@@ -5716,4 +5720,116 @@ fn wm_groups_configured_bindings_pixels_focus_recovery_and_lock() {
         "group cycle after unlock pixels",
     );
     assert_eq!(sess.status()["wm_focus"], key_b);
+}
+
+fn proc_io_bytes(pid: u32, field: &str) -> u64 {
+    let text = std::fs::read_to_string(format!("/proc/{pid}/io")).unwrap_or_default();
+    text.lines()
+        .find_map(|line| line.strip_prefix(&format!("{field}:")))
+        .and_then(|value| value.trim().parse().ok())
+        .unwrap_or(0)
+}
+
+#[test]
+fn wm_three_busy_4k_windows_present_damage_only() {
+    const W: u32 = 3840;
+    const H: u32 = 2160;
+    const PATCH: (u32, u32, u32, u32) = (64, 32, 64, 32);
+    const PATCH_BYTES: u64 = 64 * 32 * 4;
+    const PATCH_COLOR: [u8; 4] = [0xE0, 0x30, 0xD0, 0xFF];
+    let full_window_bytes = u64::from(W * H * 4);
+    let mut sess = SessionProc::launch_wm_with_output_size(W, H);
+    sess.wait_epoch_running(1, T);
+    let mut clients: Vec<WmFixtureClient> = (0..3)
+        .map(|_| WmFixtureClient::connect(&sess.socket_path, false).expect("connect 4k window"))
+        .collect();
+    for (client, color) in clients.iter_mut().zip([COL_A, COL_B, COL_C]) {
+        client
+            .commit_solid(color, W, H, T)
+            .expect("initial 4k frame");
+    }
+    let (_, layout) = wait_layout(
+        &sess,
+        |l| l.len() == 3 && l.iter().all(|e| e.visible && e.src_w == W),
+        "three tiled 4k windows",
+    );
+    // Warm up both output slots so the measured steady-state updates start
+    // after initial full/catch-up publication has settled.
+    clients[0]
+        .commit_solid_region(PATCH_COLOR, W, H, PATCH, T)
+        .expect("4k slot warmup");
+    wait_quiet(&sess, "4k warmup quiet");
+    let base = wait_quiet(&sess, "4k baseline quiet");
+    assert_eq!(base["worker_last_output_slots_valid"], "2");
+    let worker_pid = u64_status(&base, "worker_pid") as u32;
+    assert!(worker_pid > 0, "worker pid");
+    let before_full = u64_status(&base, "worker_full_recomposes");
+    let before_damage = u64_status(&base, "worker_damage_recomposes");
+
+    for (index, client) in clients.iter_mut().enumerate() {
+        let full_copies = sess.val_u64("snapshot_full_copies");
+        let created = sess.val_u64("snapshots_created");
+        let copied = sess.val_u64("snapshot_bytes_copied");
+        let rchar = proc_io_bytes(worker_pid, "rchar");
+        let output = sess.val_u64("worker_output_write_bytes");
+        client
+            .commit_solid_region(PATCH_COLOR, W, H, PATCH, T)
+            .expect("partial 4k update");
+        let st = wait_quiet(&sess, &format!("4k update {index} quiet"));
+        let copied_delta = sess.val_u64("snapshot_bytes_copied") - copied;
+        let rchar_delta = proc_io_bytes(worker_pid, "rchar") - rchar;
+        let output_delta = sess.val_u64("worker_output_write_bytes") - output;
+        assert_eq!(
+            copied_delta, PATCH_BYTES,
+            "window {index}: authority snapshot copy must be damage-only"
+        );
+        assert_eq!(
+            sess.val_u64("snapshot_full_copies"),
+            full_copies,
+            "window {index}: no full snapshot copy"
+        );
+        assert_eq!(
+            sess.val_u64("snapshots_created"),
+            created,
+            "window {index}: incremental snapshot reuses retained storage"
+        );
+        assert!(
+            rchar_delta < 64 * 1024,
+            "window {index}: worker read {rchar_delta} B, full window is {full_window_bytes} B"
+        );
+        assert!(
+            output_delta < 64 * 1024,
+            "window {index}: worker wrote {output_delta} B output, full frame is {full_window_bytes} B; last_composed={} last_write={} last_pixels={} damage={} full={} skipped={}",
+            st["worker_last_composed_pixels"], st["worker_last_output_write_bytes"],
+            st["worker_last_output_pixel_bytes"], st["worker_damage_recomposes"],
+            st["worker_full_recomposes"], st["worker_skipped_composes"]
+        );
+        assert_eq!(
+            u64_status(&st, "worker_full_recomposes"),
+            before_full,
+            "window {index}: single-layer update must not full recompose"
+        );
+        assert_eq!(
+            u64_status(&st, "worker_damage_recomposes"),
+            before_damage + index as u64 + 1,
+            "window {index}: each update is damage-proportional"
+        );
+        println!(
+            "4k-window={index} snapshot_copy_bytes={copied_delta} worker_rchar_delta={rchar_delta} output_write_delta={output_delta} composed_pixels={}",
+            u64_status(&st, "worker_last_composed_pixels")
+        );
+    }
+    let (_, pixels) = sess.read_output().expect("read 4k output");
+    assert_eq!(pixels.len(), (W * H * 4) as usize);
+    for entry in layout.iter().filter(|entry| entry.visible) {
+        let x = entry.x as u32 + PATCH.0 + PATCH.2 / 2;
+        let y = entry.y as u32 + PATCH.1 + PATCH.3 / 2;
+        let offset = ((y * W + x) * 4) as usize;
+        assert_eq!(
+            &pixels[offset..offset + 4],
+            &PATCH_COLOR,
+            "updated patch must appear in tile at ({x},{y})"
+        );
+    }
+    sess.quit();
 }

@@ -693,6 +693,7 @@ pub struct InFlight {
     pub snapshot: SnapshotId,
     pub surface: SurfaceKey,
     pub generation: u64,
+    pub scene_generation: u64,
 }
 
 /// In-progress restoration of a restarted worker. `watermark` is the highest
@@ -1057,6 +1058,7 @@ impl SessionCore {
                             snapshot: layer.snapshot,
                             surface: layer.surface,
                             generation: layer.generation,
+                            scene_generation: 0,
                         },
                     );
                     effects.push(Effect::SendPresent { seq, layer });
@@ -1337,6 +1339,7 @@ impl SessionCore {
                                 snapshot: layer.snapshot,
                                 surface: layer.surface,
                                 generation: layer.generation,
+                                scene_generation: 0,
                             },
                         );
                         effects.push(Effect::SendPresent { seq: pseq, layer });
@@ -1355,6 +1358,7 @@ impl SessionCore {
                                     snapshot: layer.snapshot,
                                     surface: layer.surface,
                                     generation: layer.generation,
+                                    scene_generation: 0,
                                 },
                             );
                             effects.push(Effect::SendPresent { seq: sseq, layer });
@@ -1414,9 +1418,12 @@ impl SessionCore {
                         }
                     }
                 } else if let Some(use_) = self.in_flight.remove(&seq) {
-                    self.uncompleted.remove(&seq);
+                    self.scene_acked_generation =
+                        self.scene_acked_generation.max(use_.scene_generation);
                     self.presented_seq = self.presented_seq.max(seq);
-                    effects.push(Effect::CompleteCallbacks { seq });
+                    if self.uncompleted.remove(&seq) {
+                        effects.push(Effect::CompleteCallbacks { seq });
+                    }
                     if !self.snapshot_referenced(use_.snapshot) {
                         effects.push(Effect::ReleaseSnapshot(use_.snapshot));
                     }
@@ -1612,17 +1619,31 @@ impl SessionCore {
         };
         let desired_order: Vec<SurfaceKey> = visible.iter().map(|l| l.surface).collect();
         let mut visible_changed = old_order != desired_order;
+        let mut changed_layer = None;
+        let mut changed_count = 0u8;
         if !visible_changed {
             for layer in &visible {
                 if self.scene.get(&layer.surface) != Some(layer) {
                     visible_changed = true;
-                    break;
+                    changed_count = changed_count.saturating_add(1);
+                    if changed_count == 1 {
+                        changed_layer = Some(*layer);
+                    }
                 }
             }
         }
         if callback_pending {
             visible_changed = true;
         }
+        let present_only = (self.phase == WorkerPhase::Running
+            && commits.len() == 1
+            && remove_set.is_empty()
+            && old_order == desired_order
+            && self.visible == desired_keys
+            && changed_count == 1
+            && changed_layer.is_some_and(|layer| layer.surface == commits[0].surface))
+        .then_some(())
+        .and(changed_layer);
         if callback_pending && self.uncompleted.len() >= MAX_PENDING_CALLBACKS {
             return Err(StateError::PendingCallbacksFull);
         }
@@ -1677,30 +1698,47 @@ impl SessionCore {
             WorkerPhase::Running => {
                 if visible_changed {
                     let seq = self.alloc_seq()?;
-                    let mut callbacks = Vec::new();
-                    if callback_pending {
-                        self.uncompleted.insert(seq);
-                        effects.push(Effect::Committed { seq });
-                        callbacks.push(seq);
+                    if let Some(layer) = present_only {
+                        if callback_pending {
+                            self.uncompleted.insert(seq);
+                            effects.push(Effect::Committed { seq });
+                        }
+                        self.in_flight.insert(
+                            seq,
+                            InFlight {
+                                snapshot: layer.snapshot,
+                                surface: layer.surface,
+                                generation: layer.generation,
+                                scene_generation: generation,
+                            },
+                        );
+                        effects.push(Effect::SendPresent { seq, layer });
+                    } else {
+                        let mut callbacks = Vec::new();
+                        if callback_pending {
+                            self.uncompleted.insert(seq);
+                            effects.push(Effect::Committed { seq });
+                            callbacks.push(seq);
+                        }
+                        let snapshots: Vec<SnapshotId> = visible
+                            .iter()
+                            .map(|l| l.snapshot)
+                            .collect::<BTreeSet<_>>()
+                            .into_iter()
+                            .collect();
+                        self.scene_in_flight.insert(
+                            seq,
+                            SceneInFlight {
+                                generation,
+                                snapshots,
+                                callbacks,
+                            },
+                        );
+                        effects.push(Effect::SendScene {
+                            seq,
+                            layers: visible.clone(),
+                        });
                     }
-                    let snapshots: Vec<SnapshotId> = visible
-                        .iter()
-                        .map(|l| l.snapshot)
-                        .collect::<BTreeSet<_>>()
-                        .into_iter()
-                        .collect();
-                    self.scene_in_flight.insert(
-                        seq,
-                        SceneInFlight {
-                            generation,
-                            snapshots,
-                            callbacks,
-                        },
-                    );
-                    effects.push(Effect::SendScene {
-                        seq,
-                        layers: visible.clone(),
-                    });
                 }
             }
             WorkerPhase::Recovering if restoring => {
@@ -2609,6 +2647,20 @@ mod tests {
         found
     }
 
+    fn send_present(effects: &[Effect]) -> Option<(u64, Layer)> {
+        let mut found = None;
+        for effect in effects {
+            if let Effect::SendPresent { seq, layer } = effect {
+                assert!(
+                    found.is_none(),
+                    "more than one SendPresent in one transition"
+                );
+                found = Some((*seq, *layer));
+            }
+        }
+        found
+    }
+
     fn wm_transaction(
         core: &mut SessionCore,
         commit: Option<Layer>,
@@ -2711,6 +2763,52 @@ mod tests {
     }
 
     #[test]
+    fn wm_content_only_update_presents_only_the_changed_layer() {
+        let mut core = SessionCore::new(WorkerEpoch(1));
+        ready_and_restore(&mut core);
+        let a = tiled(1, 10, 1, 0, 8);
+        let b = tiled(2, 20, 1, 8, 8);
+        for (layer, visible) in [(a, vec![a]), (b, vec![a, b])] {
+            let effects =
+                wm_transaction(&mut core, Some(layer), vec![], visible.clone(), true).unwrap();
+            let (seq, layers) = send_scene(&effects).expect("new window scene");
+            assert_eq!(layers, visible);
+            core.reduce(Event::WorkerPresented {
+                epoch: WorkerEpoch(1),
+                seq,
+            })
+            .unwrap();
+        }
+        assert_eq!(core.scene_generation, 2);
+        assert_eq!(core.scene_acked_generation, 2);
+
+        let a2 = tiled(1, 11, 2, 0, 8);
+        let effects = wm_transaction(&mut core, Some(a2), vec![], vec![a2, b], true).unwrap();
+        let (seq, layer) = send_present(&effects).expect("single-layer present");
+        assert_eq!(layer, a2);
+        assert!(send_scene(&effects).is_none());
+        assert!(effects.contains(&Effect::Committed { seq }));
+        assert_eq!(core.scene_generation, 3);
+        let effects = core
+            .reduce(Event::WorkerPresented {
+                epoch: WorkerEpoch(1),
+                seq,
+            })
+            .unwrap();
+        assert!(effects.contains(&Effect::CompleteCallbacks { seq }));
+        assert_eq!(core.scene_acked_generation, 3);
+        assert_eq!(core.in_flight_len(), 0);
+
+        let a3 = tiled(1, 12, 3, 0, 16);
+        let mut b3 = b;
+        b3.x = 16;
+        let effects = wm_transaction(&mut core, Some(a3), vec![], vec![a3, b3], true).unwrap();
+        let (_, layers) = send_scene(&effects).expect("multi-layer geometry change scene");
+        assert_eq!(layers, vec![a3, b3]);
+        assert!(send_present(&effects).is_none());
+    }
+
+    #[test]
     fn wm_scene_transaction_is_all_or_nothing_single_generation_and_rejects_budget() {
         let mut core = SessionCore::new(WorkerEpoch(1));
         ready_and_restore(&mut core);
@@ -2745,8 +2843,9 @@ mod tests {
         assert_eq!(core.scene_generation, 1);
         let effects =
             wm_transaction(&mut core, Some(a_again), vec![], vec![a_again], false).unwrap();
-        let (seq1, layers) = send_scene(&effects).expect("a_again scene");
-        assert_eq!(layers, vec![a_again]);
+        let (seq1, layer) = send_present(&effects).expect("a_again single-layer present");
+        assert_eq!(layer, a_again);
+        assert!(send_scene(&effects).is_none());
         assert_eq!(core.scene_generation, 2);
         let effects =
             wm_transaction(&mut core, None, vec![b.surface], vec![a_again], false).unwrap();
@@ -2763,15 +2862,15 @@ mod tests {
         .unwrap();
         assert_eq!(core.scene_acked_generation, 2);
 
-        // Saturate the in-flight budget with visible scene transactions.
+        // Saturate the in-flight budget with visible single-layer updates.
         let mut pending_seqs = Vec::new();
         let mut current = a_again;
         for generation in 3..=(MAX_IN_FLIGHT as u64 + 2) {
             current = tiled(1, 10 + generation, generation, 0, 8);
             let effects = wm_transaction(&mut core, Some(current), vec![], vec![current], false)
                 .expect("fill in-flight");
-            let (seq, layers) = send_scene(&effects).expect("fill scene");
-            assert_eq!(layers, vec![current]);
+            let (seq, layer) = send_present(&effects).expect("fill present");
+            assert_eq!(layer, current);
             pending_seqs.push(seq);
         }
         assert_eq!(core.in_flight_len(), MAX_IN_FLIGHT);
@@ -2808,8 +2907,8 @@ mod tests {
             true,
         )
         .unwrap();
-        let (seq, layers) = send_scene(&effects).expect("retry scene");
-        assert_eq!(layers, vec![rejected_layer]);
+        let (seq, layer) = send_present(&effects).expect("retry present");
+        assert_eq!(layer, rejected_layer);
         assert!(effects.contains(&Effect::Committed { seq }));
         assert_eq!(core.scene_generation, generation_before + 1);
         assert_eq!(core.in_flight_len(), MAX_IN_FLIGHT);
