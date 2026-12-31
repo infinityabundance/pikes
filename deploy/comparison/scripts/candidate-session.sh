@@ -1,40 +1,56 @@
 #!/bin/sh
 # Comparison candidate session inside the disposable guest. Executed by the
-# pinned cage 0.3.1 wlroots viewer host as its sole fullscreen client. Starts
-# the Pikes authority with its replaceable nested presentation worker, the
-# external Hyprland-IPC and Lua config compatibility adapters and the
-# unmodified pinned Omarchy Quickshell shell. No reference compositor package
-# or binary exists in this image.
+# pinned cage 0.3.1 wlroots viewer host as its sole fullscreen client (as the
+# unprivileged desktop user pikes, uid 1000). Owns the Pikes authority with
+# its replaceable nested presentation worker, the external Hyprland-IPC and
+# Lua config compatibility adapters, the unmodified pinned Omarchy Quickshell
+# shell (launched only through the stock omarchy-launch-shell path) and the
+# standard session services (D-Bus session bus, PipeWire/WirePlumber/Pulse,
+# portals, activation environment). No reference compositor package or binary
+# exists in this image.
+#
+# Session layout matches the standalone Pikes deployment:
+#   XDG_RUNTIME_DIR          = /run/user/1000 (private 0700 tmpfs user dir)
+#   parent viewer socket     = $XDG_RUNTIME_DIR/wayland-0 (cage)
+#   Pikes Wayland socket     = $XDG_RUNTIME_DIR/wayland-N (first free name)
+#   Pikes runtime files      = $XDG_RUNTIME_DIR (ready, ctl.sock, input.sock)
+#   IPC sockets              = $XDG_RUNTIME_DIR/hypr/$HYPRLAND_INSTANCE_SIGNATURE/
 set -u
 
-VIEWER_RUNTIME=/tmp/viewer-run
-PIKES_RUNTIME=/tmp/pikes-run
 EVIDENCE="${PIKES_COMPARISON_EVIDENCE:-/mnt/evidence}"
+RUNTIME="${XDG_RUNTIME_DIR:-}"
+HOME_DIR="${HOME:-/mnt/state/home}"
 say() { printf 'PIKES-COMPARISON-CANDIDATE: %s\n' "$*"; }
-ev() { printf '%s\n' "$*" >> "$EVIDENCE/observation.txt" 2>/dev/null || true; say "$*"; }
-die() { ev "result=FAIL reason=$*"; exit 1; }
+ev() {
+    printf '%s\n' "$*" >> "$EVIDENCE/observation.txt" 2>/dev/null || true
+    say "$*"
+}
+die() {
+    printf 'PIKES-COMPARISON-CANDIDATE: FAIL: %s\n' "$*" >&2
+    ev "result=FAIL reason=$*"
+    exit 1
+}
 
-mkdir -p "$PIKES_RUNTIME" "$EVIDENCE" 2>/dev/null || true
-chmod 700 "$PIKES_RUNTIME" 2>/dev/null || true
-i=0
-while [ "$i" -lt 200 ]; do
-    [ -S "$VIEWER_RUNTIME/wayland-0" ] && break
-    sleep 0.1
-    i=$((i + 1))
-done
-[ -S "$VIEWER_RUNTIME/wayland-0" ] || die "cage_viewer_wayland_socket_missing"
+[ -n "$RUNTIME" ] || die "missing_xdg_runtime_dir"
+case "$RUNTIME" in
+    /*) ;;
+    *) die "invalid_xdg_runtime_dir" ;;
+esac
+[ -d "$RUNTIME" ] || die "xdg_runtime_dir_missing"
+[ -O "$RUNTIME" ] || die "xdg_runtime_dir_not_owned"
+[ "$(stat -c '%a' "$RUNTIME" 2>/dev/null)" = "700" ] || die "xdg_runtime_dir_not_private"
 
-export XDG_RUNTIME_DIR="$VIEWER_RUNTIME"
-export WAYLAND_DISPLAY="$VIEWER_RUNTIME/wayland-0"
-export HOME="${HOME:-/mnt/state/home}"
+export XDG_RUNTIME_DIR="$RUNTIME"
+export HOME="$HOME_DIR"
 export XDG_CONFIG_HOME="$HOME/.config"
 export XDG_STATE_HOME="$HOME/.local/state"
 export XDG_DATA_HOME="$HOME/.local/share"
 export XDG_CACHE_HOME="$HOME/.cache"
+export TMPDIR="$HOME/tmp"
 export XDG_DATA_DIRS=/usr/local/share:/usr/share
 export OMARCHY_PATH=/usr/share/omarchy
-export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/usr/share/omarchy/bin
-export PIKES_RUNTIME_DIR="$PIKES_RUNTIME"
+export PATH="$HOME/.local/bin:/usr/share/omarchy/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+export PIKES_RUNTIME_DIR="$RUNTIME"
 export XDG_SESSION_TYPE=wayland
 export XDG_CURRENT_DESKTOP=Hyprland
 export XDG_SESSION_DESKTOP=Hyprland
@@ -43,79 +59,313 @@ export QT_QUICK_BACKEND=software
 export QT_LOGGING_RULES="*.debug=false"
 export NO_AT_BRIDGE=1
 export LANG=C.UTF-8 LC_ALL=C.UTF-8 TERM=xterm-256color
-export TMPDIR="${TMPDIR:-/tmp}"
+export DBUS_SESSION_BUS_ADDRESS="unix:path=$RUNTIME/bus"
+export PIPEWIRE_RUNTIME_DIR="$RUNTIME"
+export PULSE_SERVER="unix:$RUNTIME/pulse/native"
+mkdir -p "$TMPDIR" "$HOME/.config/hypr" "$XDG_STATE_HOME/omarchy/current/theme" \
+    "$XDG_CACHE_HOME" "$XDG_DATA_HOME" 2>/dev/null || true
 
+socket_exists() {
+    case "$1" in
+        /*) [ -S "$1" ] ;;
+        *) [ -S "$RUNTIME/$1" ] ;;
+    esac
+}
+
+main_shell_pid() {
+    for p in /proc/[0-9]*; do
+        [ -e "$p/exe" ] || continue
+        [ "$(readlink "$p/exe" 2>/dev/null || true)" = "/usr/bin/quickshell" ] || continue
+        cmd="$(tr '\0' ' ' < "$p/cmdline" 2>/dev/null || true)"
+        case "$cmd" in
+            *startup-cover*) continue ;;
+        esac
+        printf '%s\n' "${p#/proc/}"
+        return 0
+    done
+    return 1
+}
+
+wait_main_shell() {
+    wi=0
+    while [ "$wi" -lt "$1" ]; do
+        main_shell_pid >/dev/null 2>&1 && return 0
+        sleep 0.1
+        wi=$((wi + 1))
+    done
+    return 1
+}
+
+# Parent viewer display: provided by cage for its child application, or the
+# unique existing Wayland socket in the private runtime directory.
+parent_display="${WAYLAND_DISPLAY:-}"
+if [ -z "$parent_display" ] || ! socket_exists "$parent_display"; then
+    parent_display=""
+    for s in "$RUNTIME"/wayland-*; do
+        case "$s" in *.lock) continue ;; esac
+        [ -S "$s" ] || continue
+        if [ -n "$parent_display" ]; then
+            die "ambiguous_parent_wayland_sockets"
+        fi
+        parent_display="${s##*/}"
+    done
+fi
+[ -n "$parent_display" ] || die "parent_wayland_socket_missing"
+parent_name="${parent_display##*/}"
+ev "parent_viewer_display=$parent_display"
+
+# Pikes server socket: first free wayland-N distinct from the parent viewer.
+pikes_socket=""
+n=0
+while [ "$n" -lt 32 ]; do
+    candidate="wayland-$n"
+    if [ "$candidate" != "$parent_name" ] && \
+            [ ! -e "$RUNTIME/$candidate" ] && [ ! -e "$RUNTIME/$candidate.lock" ]; then
+        pikes_socket="$candidate"
+        break
+    fi
+    n=$((n + 1))
+done
+[ -n "$pikes_socket" ] || die "no_free_pikes_wayland_socket"
+ev "pikes_socket=$pikes_socket"
+
+# Persisted theme selection: use the user's current theme colors when present;
+# fall back to the stock Tokyo Night template only when none is persisted.
+theme_state="$XDG_STATE_HOME/omarchy/current"
+theme_colors="$theme_state/theme/colors.toml"
+theme_source=persisted
+if [ ! -f "$theme_colors" ]; then
+    theme_colors=/usr/share/omarchy/themes/tokyo-night/colors.toml
+    theme_source=stock_fallback
+fi
+[ -f "$theme_colors" ] || die "theme_colors_missing"
+theme_name="$(head -n1 "$theme_state/theme.name" 2>/dev/null || true)"
+if [ -z "$theme_name" ]; then
+    if [ "$theme_source" = stock_fallback ]; then
+        theme_name=tokyo-night
+    else
+        theme_name=unknown
+    fi
+fi
+theme_sha="$(sha256sum "$theme_colors" 2>/dev/null | awk '{print $1}')"
+ev "theme_colors=$theme_colors theme_name=$theme_name theme_source=$theme_source theme_sha256=${theme_sha:-none}"
+
+# Session services: real D-Bus session bus, then PipeWire/WirePlumber/Pulse
+# compatibility and GTK portals after the app-facing display is ready.
+dbus-daemon --session --nofork --nopidfile \
+    --address="$DBUS_SESSION_BUS_ADDRESS" > "$EVIDENCE/dbus-session.log" 2>&1 &
+dbus_pid=$!
+i=0
+while [ "$i" -lt 300 ]; do
+    [ -S "$RUNTIME/bus" ] && break
+    kill -0 "$dbus_pid" 2>/dev/null || break
+    sleep 0.1
+    i=$((i + 1))
+done
+[ -S "$RUNTIME/bus" ] || die "session_bus_not_ready"
+ev "session_bus=ready pid=$dbus_pid address=$DBUS_SESSION_BUS_ADDRESS wait_tenths=$i"
+
+# The authority inherits the parent viewer display for its replaceable nested
+# presentation worker; the authority itself serves $pikes_socket to clients.
+# Quickshell is an allowlisted trusted locker; lock admission on the ordinary
+# Wayland socket also requires the peer to be in the marked locker-launcher
+# session-exec process group created by the stock omarchy-launch-shell launch.
 start_ms="$(date +%s%3N 2>/dev/null || echo 0)"
-/usr/bin/pikes session --runtime-dir "$PIKES_RUNTIME" \
+env XDG_RUNTIME_DIR="$RUNTIME" WAYLAND_DISPLAY="$parent_display" \
+    DBUS_SESSION_BUS_ADDRESS="$DBUS_SESSION_BUS_ADDRESS" \
+    PIPEWIRE_RUNTIME_DIR="$PIPEWIRE_RUNTIME_DIR" PULSE_SERVER="$PULSE_SERVER" \
+    /usr/bin/pikes session --runtime-dir "$RUNTIME" --socket "$pikes_socket" \
+    --session-bus-address "$DBUS_SESSION_BUS_ADDRESS" \
+    --worker-stall-ms "${PIKES_WORKER_STALL_MS:-8000}" \
     --presenter nested --output-size 1280x720 --wm \
-    --theme /usr/share/omarchy/themes/tokyo-night/colors.toml \
+    --theme "$theme_colors" \
     --trusted-data-control /usr/bin/wl-copy \
     --trusted-data-control /usr/bin/wl-paste \
     --trusted-input-source /usr/bin/pikes \
     --trusted-locker /usr/bin/pikes \
+    --trusted-locker /usr/bin/quickshell \
     --input-source > "$EVIDENCE/pikes-session.log" 2>&1 &
 pikes_pid=$!
+ev "pikes_session_pid=$pikes_pid presenter=nested output=1280x720 runtime_dir=$RUNTIME socket=$pikes_socket trusted_lockers=/usr/bin/pikes,/usr/bin/quickshell"
+
 i=0
-while [ "$i" -lt 150 ]; do
-    [ -S "$PIKES_RUNTIME/wayland-0" ] && [ -S "$PIKES_RUNTIME/ctl.sock" ] && break
+while [ "$i" -lt 600 ]; do
+    [ -S "$RUNTIME/$pikes_socket" ] && [ -S "$RUNTIME/ctl.sock" ] && break
     kill -0 "$pikes_pid" 2>/dev/null || break
     sleep 0.1
     i=$((i + 1))
 done
-[ -S "$PIKES_RUNTIME/wayland-0" ] && [ -S "$PIKES_RUNTIME/ctl.sock" ] || die "pikes_session_not_ready"
+[ -S "$RUNTIME/$pikes_socket" ] && [ -S "$RUNTIME/ctl.sock" ] \
+    || die "pikes_session_not_ready"
 end_ms="$(date +%s%3N 2>/dev/null || echo 0)"
 startup_ms=0
 [ "$start_ms" != "0" ] && [ "$end_ms" != "0" ] && startup_ms=$((end_ms - start_ms))
 ev "compositor_ready=yes wait_tenths=$i startup_ms=$startup_ms"
+ev "pikes_session_ready=yes wait_tenths=$i wayland_socket=$RUNTIME/$pikes_socket"
 
 hypr_sig=comparison-pikes
-/usr/bin/pikes-compat-hypr --runtime-dir "$PIKES_RUNTIME" --signature "$hypr_sig" \
+export WAYLAND_DISPLAY="$pikes_socket"
+export HYPRLAND_INSTANCE_SIGNATURE="$hypr_sig"
+
+env XDG_RUNTIME_DIR="$RUNTIME" HYPRLAND_INSTANCE_SIGNATURE="$hypr_sig" \
+    PIKES_RUNTIME_DIR="$RUNTIME" \
+    /usr/bin/pikes-compat-hypr --runtime-dir "$RUNTIME" --signature "$hypr_sig" \
     --interval-ms 20 --log "$EVIDENCE/hypr-adapter.log" \
     > "$EVIDENCE/hypr-adapter.out" 2>&1 &
 hypr_pid=$!
+hypr_dir="$RUNTIME/hypr/$hypr_sig"
 i=0
-while [ "$i" -lt 100 ]; do
-    [ -S "$PIKES_RUNTIME/hypr/$hypr_sig/.socket.sock" ] && \
-        [ -S "$PIKES_RUNTIME/hypr/$hypr_sig/.socket2.sock" ] && break
+identity=""
+while [ "$i" -lt 300 ]; do
+    if [ -S "$hypr_dir/.socket.sock" ] && [ -S "$hypr_dir/.socket2.sock" ]; then
+        st="$(/usr/bin/pikes ctl --runtime-dir "$RUNTIME" status 2>/dev/null || true)"
+        identity="$(printf '%s\n' "$st" | awk -F= '$1 == "session_identity_signature" { print $2; exit }')"
+        [ "$identity" = "$hypr_sig" ] && break
+    fi
     kill -0 "$hypr_pid" 2>/dev/null || break
     sleep 0.1
     i=$((i + 1))
 done
-
-lua_pid=""
-if [ -x /usr/bin/pikes-compat-lua ] && [ -x /usr/bin/lua ] && [ -f "$HOME/.config/hypr/hyprland.lua" ]; then
-    XDG_RUNTIME_DIR="$PIKES_RUNTIME" \
-    WAYLAND_DISPLAY="$PIKES_RUNTIME/wayland-0" \
-    HYPRLAND_INSTANCE_SIGNATURE="$hypr_sig" \
-    /usr/bin/pikes-compat-lua --runtime-dir "$PIKES_RUNTIME" \
-        --config "$HOME/.config/hypr/hyprland.lua" --home "$HOME" \
-        --omarchy-path /usr/share/omarchy --lua /usr/bin/lua \
-        --log "$EVIDENCE/lua-adapter.log" --lua-timeout-ms 3000 \
-        --config-mode trusted > "$EVIDENCE/lua-adapter.out" 2>&1 &
-    lua_pid=$!
-    i=0
-    while [ "$i" -lt 150 ]; do
-        st="$(/usr/bin/pikes ctl --runtime-dir "$PIKES_RUNTIME" status 2>/dev/null || true)"
-        if printf '%s\n' "$st" | grep -q '^bindings_installed=1' && \
-                printf '%s\n' "$st" | grep -q '^bindings_mode=configured'; then break; fi
-        kill -0 "$lua_pid" 2>/dev/null || break
-        sleep 0.1
-        i=$((i + 1))
-    done
+hypr_sockets=no
+hypr_alive=no
+if [ -S "$hypr_dir/.socket.sock" ] && [ -S "$hypr_dir/.socket2.sock" ]; then
+    hypr_sockets=yes
+fi
+if kill -0 "$hypr_pid" 2>/dev/null; then
+    hypr_alive=yes
+fi
+ev "hypr_adapter_pid=$hypr_pid sockets=$hypr_sockets alive=$hypr_alive dir=$hypr_dir signature=$hypr_sig identity=${identity:-none}"
+if [ "$hypr_sockets" != yes ] || [ "$hypr_alive" != yes ] || [ "$identity" != "$hypr_sig" ]; then
+    die "hypr_adapter_not_ready"
 fi
 
-export XDG_RUNTIME_DIR="$PIKES_RUNTIME"
-export WAYLAND_DISPLAY="$PIKES_RUNTIME/wayland-0"
-export HYPRLAND_INSTANCE_SIGNATURE="$hypr_sig"
-/usr/bin/quickshell -n -p /usr/share/omarchy/shell \
-    > "$EVIDENCE/quickshell.out" 2> "$EVIDENCE/quickshell.err" &
-qs_pid=$!
+[ -x /usr/bin/pikes-compat-lua ] || die "lua_adapter_missing"
+[ -x /usr/bin/lua ] || die "lua_runtime_missing"
+[ -f "$HOME/.config/hypr/hyprland.lua" ] || die "lua_config_missing"
+env XDG_RUNTIME_DIR="$RUNTIME" WAYLAND_DISPLAY="$WAYLAND_DISPLAY" \
+    HYPRLAND_INSTANCE_SIGNATURE="$hypr_sig" PIKES_RUNTIME_DIR="$RUNTIME" \
+    /usr/bin/pikes-compat-lua --runtime-dir "$RUNTIME" \
+    --config "$HOME/.config/hypr/hyprland.lua" --home "$HOME" \
+    --omarchy-path /usr/share/omarchy --lua /usr/bin/lua \
+    --log "$EVIDENCE/lua-adapter.log" --lua-timeout-ms 20000 \
+    --config-mode trusted \
+    > "$EVIDENCE/lua-adapter.out" 2>&1 &
+lua_pid=$!
+i=0
+while [ "$i" -lt 600 ]; do
+    st="$(/usr/bin/pikes ctl --runtime-dir "$RUNTIME" status 2>/dev/null || true)"
+    if printf '%s\n' "$st" | grep -q '^bindings_installed=1' && \
+            printf '%s\n' "$st" | grep -q '^bindings_mode=configured'; then
+        break
+    fi
+    kill -0 "$lua_pid" 2>/dev/null || break
+    sleep 0.1
+    i=$((i + 1))
+done
+st="$(/usr/bin/pikes ctl --runtime-dir "$RUNTIME" status 2>/dev/null || true)"
+lua_configured=no
+if printf '%s\n' "$st" | grep -q '^bindings_installed=1' && \
+        printf '%s\n' "$st" | grep -q '^bindings_mode=configured'; then
+    lua_configured=yes
+fi
+ev "lua_adapter_pid=$lua_pid wait_tenths=$i configured=$lua_configured"
+[ "$lua_configured" = yes ] || die "lua_adapter_not_configured"
+kill -0 "$lua_pid" 2>/dev/null || die "lua_adapter_exited"
+
+# Wait for the adapter's explicit positive startup completion marker. The
+# adapter logs it once after the initial monitor.added/hyprland.start event
+# queue drains (including the zero-callback case); runtime_ended is fatal.
+i=0
+startup_line=""
+runtime_ended=no
+while [ "$i" -lt 600 ]; do
+    startup_line="$(grep -m1 'event startup_complete ' "$EVIDENCE/lua-adapter.log" 2>/dev/null || true)"
+    [ -n "$startup_line" ] && break
+    if grep -q 'event runtime_ended' "$EVIDENCE/lua-adapter.log" 2>/dev/null; then
+        runtime_ended=yes
+        break
+    fi
+    kill -0 "$lua_pid" 2>/dev/null || break
+    sleep 0.1
+    i=$((i + 1))
+done
+startup_callbacks="$(grep -c 'event callback_done .* event=hypr.*\.start' "$EVIDENCE/lua-adapter.log" 2>/dev/null || true)"
+ev "lua_startup_callbacks=${startup_callbacks:-0} wait_tenths=$i runtime_ended=$runtime_ended"
+if [ -n "$startup_line" ]; then
+    ev "lua_startup_complete=yes line=$startup_line"
+else
+    ev "lua_startup_complete=no wait_tenths=$i runtime_ended=$runtime_ended"
+    if [ "$runtime_ended" = yes ]; then
+        die "lua_runtime_ended"
+    fi
+    die "lua_startup_timeout"
+fi
+
+# PipeWire/WirePlumber/PulseAudio compatibility and portals.
+pipewire > "$EVIDENCE/pipewire.log" 2>&1 &
+pipewire_pid=$!
+i=0
+while [ "$i" -lt 300 ]; do
+    [ -S "$RUNTIME/pipewire-0" ] && break
+    kill -0 "$pipewire_pid" 2>/dev/null || break
+    sleep 0.1
+    i=$((i + 1))
+done
+ev "pipewire_pid=$pipewire_pid socket=$([ -S "$RUNTIME/pipewire-0" ] && echo ready || echo missing) wait_tenths=$i"
+wireplumber > "$EVIDENCE/wireplumber.log" 2>&1 &
+wireplumber_pid=$!
+pipewire-pulse > "$EVIDENCE/pipewire-pulse.log" 2>&1 &
+pipewire_pulse_pid=$!
+i=0
+while [ "$i" -lt 300 ]; do
+    [ -S "$RUNTIME/pulse/native" ] && break
+    kill -0 "$pipewire_pulse_pid" 2>/dev/null || break
+    sleep 0.1
+    i=$((i + 1))
+done
+ev "wireplumber_pid=$wireplumber_pid pipewire_pulse_pid=$pipewire_pulse_pid pulse_socket=$([ -S "$RUNTIME/pulse/native" ] && echo ready || echo missing) wait_tenths=$i"
+
+# Export the session environment to D-Bus activation (no systemd user manager).
+if command -v dbus-update-activation-environment >/dev/null 2>&1; then
+    dbus-update-activation-environment --all > "$EVIDENCE/dbus-activation-env.log" 2>&1 || true
+fi
+if [ -x /usr/lib/xdg-desktop-portal-gtk ]; then
+    /usr/lib/xdg-desktop-portal-gtk > "$EVIDENCE/portal-gtk.log" 2>&1 &
+    portal_gtk_pid=$!
+    ev "portal_gtk_pid=$portal_gtk_pid"
+fi
+if [ -x /usr/lib/xdg-desktop-portal ]; then
+    /usr/lib/xdg-desktop-portal > "$EVIDENCE/portal.log" 2>&1 &
+    portal_pid=$!
+    ev "portal_pid=$portal_pid"
+fi
+
+# The stock Omarchy autostart launches the unmodified shell through
+# omarchy-launch-shell via the Lua adapter's marked locker-launcher session
+# role; never start a duplicate Quickshell here. If autostart did not launch
+# it, dispatch the same stock launcher through the marked session-exec role.
+shell_launcher=autostart_omarchy_launch_shell
+if ! wait_main_shell 1200; then
+    role_state="$(/usr/bin/pikes ctl --runtime-dir "$RUNTIME" status 2>/dev/null \
+        | awk -F= '$1 == "session_locker_group" { print $2; exit }')"
+    if [ -z "${role_state:-}" ] || [ "$role_state" = "-" ]; then
+        shell_launcher=fallback_session_exec
+        launcher_hex="$(printf '%s' omarchy-launch-shell | od -An -tx1 | tr -d ' \n')"
+        fallback_reply="$(/usr/bin/pikes ctl --runtime-dir "$RUNTIME" \
+            session-exec "$launcher_hex" role locker-launcher 2>/dev/null || true)"
+        ev "shell_launcher_fallback=session-exec reply=${fallback_reply:-none}"
+        wait_main_shell 600 || true
+    fi
+fi
+ev "shell_launcher=$shell_launcher main_shell_running=$(main_shell_pid >/dev/null 2>&1 && echo yes || echo no)"
+main_shell_pid >/dev/null 2>&1 || die "omarchy_launch_shell_failed"
+
 i=0
 stable=0
 st=""
-while [ "$i" -lt 200 ]; do
-    kill -0 "$qs_pid" 2>/dev/null || break
-    st="$(/usr/bin/pikes ctl --runtime-dir "$PIKES_RUNTIME" status 2>/dev/null || true)"
+while [ "$i" -lt 600 ]; do
+    main_shell_pid >/dev/null 2>&1 || break
+    st="$(/usr/bin/pikes ctl --runtime-dir "$RUNTIME" status 2>/dev/null || true)"
     lc="$(printf '%s\n' "$st" | awk -F= '$1 == "layer_count" { print $2; exit }')"
     lm="$(printf '%s\n' "$st" | awk -F= '$1 == "layer_mapped" { print $2; exit }')"
     gs="$(printf '%s\n' "$st" | awk -F= '$1 == "global_shortcuts" { print $2; exit }')"
@@ -133,9 +383,37 @@ while [ "$i" -lt 200 ]; do
     sleep 0.2
     i=$((i + 1))
 done
-ev "shell_pid=$qs_pid alive=$(kill -0 "$qs_pid" 2>/dev/null && echo yes || echo no) wait_quarters=$i"
+shell_pid="$(main_shell_pid 2>/dev/null || true)"
+shell_alive=no
+main_shell_pid >/dev/null 2>&1 && shell_alive=yes
+ev "shell_pid=${shell_pid:-none} alive=$shell_alive wait_quarters=$i stable=$stable"
+ev "layer_count=$(printf '%s\n' "$st" | awk -F= '$1 == "layer_count" { print $2; exit }') layer_mapped=$(printf '%s\n' "$st" | awk -F= '$1 == "layer_mapped" { print $2; exit }') global_shortcuts=$(printf '%s\n' "$st" | awk -F= '$1 == "global_shortcuts" { print $2; exit }')"
 printf '%s\n' "$st" > "$EVIDENCE/pikes-status.txt"
-worker_pid="$(printf '%s\n' "$st" | awk -F= '$1 == "worker_pid" { print $2; exit }')"
+[ "$shell_alive" = yes ] || die "shell_not_running"
+lc="$(printf '%s\n' "$st" | awk -F= '$1 == "layer_count" { print $2; exit }')"
+lm="$(printf '%s\n' "$st" | awk -F= '$1 == "layer_mapped" { print $2; exit }')"
+gs="$(printf '%s\n' "$st" | awk -F= '$1 == "global_shortcuts" { print $2; exit }')"
+case "${lc:-}" in ''|*[!0-9]*) die "shell_layers_not_ready" ;; esac
+if [ "$lc" -lt 4 ] || [ "${lm:-0}" -lt 4 ] || [ "${lm:-0}" -gt "$lc" ]; then
+    die "shell_layers_not_ready"
+fi
+[ "${gs:-}" = "46" ] || die "shell_global_shortcuts_not_ready"
+[ "$stable" -ge 3 ] || die "shell_not_ready"
+
+# Final fail-closed readiness audit before any readiness/result evidence.
+kill -0 "$pikes_pid" 2>/dev/null || die "authority_exited"
+kill -0 "$hypr_pid" 2>/dev/null || die "hypr_adapter_exited"
+kill -0 "$lua_pid" 2>/dev/null || die "lua_adapter_exited"
+kill -0 "$dbus_pid" 2>/dev/null || die "session_bus_exited"
+[ -S "$RUNTIME/bus" ] || die "session_bus_socket_missing"
+[ -S "$hypr_dir/.socket.sock" ] && [ -S "$hypr_dir/.socket2.sock" ] \
+    || die "hypr_adapter_sockets_lost"
+main_shell_pid >/dev/null 2>&1 || die "shell_exited"
+st_final="$(/usr/bin/pikes ctl --runtime-dir "$RUNTIME" status 2>/dev/null || true)"
+final_identity="$(printf '%s\n' "$st_final" | awk -F= '$1 == "session_identity_signature" { print $2; exit }')"
+[ "$final_identity" = "$hypr_sig" ] || die "session_identity_lost"
+
+worker_pid="$(printf '%s\n' "$st_final" | awk -F= '$1 == "worker_pid" { print $2; exit }')"
 {
     printf '%s\n' "$pikes_pid"
     [ -n "${worker_pid:-}" ] && printf '%s\n' "$worker_pid"
@@ -143,12 +421,27 @@ worker_pid="$(printf '%s\n' "$st" | awk -F= '$1 == "worker_pid" { print $2; exit
     [ -n "${lua_pid:-}" ] && printf '%s\n' "$lua_pid"
 } > "$EVIDENCE/compositor-pids.txt"
 ev "compositor_pids=pikes:$pikes_pid worker:${worker_pid:-none} hypr_adapter:$hypr_pid lua_adapter:${lua_pid:-none}"
-ev "layer_count=$(printf '%s\n' "$st" | awk -F= '$1 == "layer_count" { print $2; exit }') layer_mapped=$(printf '%s\n' "$st" | awk -F= '$1 == "layer_mapped" { print $2; exit }') global_shortcuts=$(printf '%s\n' "$st" | awk -F= '$1 == "global_shortcuts" { print $2; exit }')"
+{
+    printf 'compositor_runtime=%s\n' "$RUNTIME"
+    printf 'compositor_wayland=%s\n' "$pikes_socket"
+    printf 'viewer_runtime=%s\n' "$RUNTIME"
+    printf 'viewer_wayland=%s\n' "$parent_name"
+    printf 'session_signature=%s\n' "$hypr_sig"
+} > "$EVIDENCE/session-env.txt" 2>/dev/null || die "session_env_write_failed"
 
-# Hand off to guest-boot for the shared workload; remain the cage client until
-# the viewer session is torn down.
-: > /tmp/candidate-session.ready
-cleanup() { kill "$qs_pid" "${lua_pid:-}" "$hypr_pid" "$pikes_pid" 2>/dev/null || true; }
+printf 'status=ready\n' > "$EVIDENCE/session-ready" 2>/dev/null || die "session_ready_write_failed"
+ev "session_ready=yes status=ready theme_source=$theme_source theme_name=$theme_name shell_pid=${shell_pid:-none}"
+
+# Keep the candidate session alive until the Pikes authority exits.
+cleanup() {
+    kill "${shell_pid:-}" "${lua_pid:-}" "$hypr_pid" "$pikes_pid" \
+        "${portal_pid:-}" "${portal_gtk_pid:-}" \
+        "${pipewire_pulse_pid:-}" "${wireplumber_pid:-}" "${pipewire_pid:-}" \
+        "${dbus_pid:-}" 2>/dev/null || true
+}
 trap cleanup EXIT TERM INT
-while kill -0 "$pikes_pid" 2>/dev/null; do sleep 5; done
+while kill -0 "$pikes_pid" 2>/dev/null; do
+    sleep 5
+done
+ev "session_exit=authority_terminated"
 exit 1

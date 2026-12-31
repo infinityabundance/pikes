@@ -22,8 +22,15 @@ builds its own `pikes-comparison-reference`, `pikes-comparison-candidate` and
   `scripts/guest-boot-{reference,candidate}.sh`,
   `scripts/candidate-session.sh`, `scripts/workload.sh`,
   `scripts/compare-evidence.sh`, `scripts/build-context.sh`.
+- `pam/omarchy-lock-password` — PAM lock-password config installed in both
+  images with a real `pikes` password (`--build-arg PIKES_DESKTOP_PASSWORD`,
+  default `pikes`; change it after deployment; no fake unlock).
+- `patches/software-renderer-effects.patch` — applied identically to both the
+  candidate and reference images so controlled rendering conditions match.
 - `reference-packages.lock`, `candidate-packages.lock`,
-  `harness-packages.lock`, `deployment.lock` — exact pins/versions.
+  `harness-packages.lock`, `deployment.lock` — exact pins/versions (candidate
+  lock identical to `deploy/pikes/packages.lock`; reference lock includes the
+  same pinned session/font/theme/asset dependency closure).
 
 ## Build/run
 
@@ -56,11 +63,40 @@ records process RSS. The harness compares normalized observations and
 preserves raw JSON/frames; it does **not** claim pixel, visual, compatibility
 or performance parity (no image decoder; pixel comparison is `NOT_RUN`).
 
+## D257 equivalent pinned environment (sources only; live execution NOT RUN)
+
+Both guest scripts were ported independently from the proven standalone Pikes
+startup corrections without any runtime coupling:
+
+- Both guests run desktop processes as uid 1000 (`pikes`) with the standard
+  private runtime directory `XDG_RUNTIME_DIR=/run/user/1000` (mode 0700) and
+  consistent Wayland socket discovery; all former `/tmp/viewer-run`,
+  `/tmp/pikes-run` and `/tmp/run` session runtime paths are removed.
+- Both start the same session services: `dbus-daemon` on `$XDG_RUNTIME_DIR/bus`,
+  PipeWire/WirePlumber/`pipewire-pulse`, GTK portals and
+  `dbus-update-activation-environment --all` (no systemd user manager).
+- Both seed the pinned stock configuration, Tokyo Night theme/background
+  assets (`omarchy-themes-backgrounds`, `qt6-imageformats`), Nerd/emoji fonts
+  and the persisted `omarchy-font-set` preference once (no reset per boot),
+  install the honest `$HOME/.local/bin/systemd-cat` shim (`journald_absent`
+  evidence, bounded log, `exec "$@"`) and the shipped PAM config/password.
+- Neither guest invokes Quickshell directly. The candidate uses the stock
+  autostart `omarchy-launch-shell` path through the Lua adapter's marked
+  `session-exec ... role locker-launcher` role (with the same bounded fallback)
+  and admits `/usr/bin/quickshell` as a trusted locker; the reference uses the
+  same stock `omarchy-launch-shell` launcher under real Hyprland and invokes it
+  once with the identical desktop environment only if stock autostart did not
+  start the shell, recording that fallback honestly.
+- The candidate and reference images apply the same identical
+  `patches/software-renderer-effects.patch` and run with the same
+  `QT_QUICK_BACKEND=software` rendering environment. The unmodified upstream
+  oracle is not patched (see `deploy/oracle`).
+
 One condition difference is recorded, not hidden: the reference runs
 Hyprland directly on virtio-gpu, while the candidate runs Pikes through its
 replaceable nested presenter into the pinned cage viewer host on the same
 virtio-gpu/llvmpipe stack. This viewer-host overhead is part of the candidate
-measurement and must be accounted for in any later analysis. Also **NOT RUN**
-in D250: all image builds, Compose execution, QEMU boots and differential
-measurements (bounded lab has no Docker socket). Pikes binaries were not
-built in D250.
+measurement and must be accounted for in any later analysis. Also **NOT RUN**:
+all image builds, Compose execution, QEMU boots and differential measurements
+(bounded lab has no Docker socket). Pikes binaries were not built here; only
+static `sh -n`, `deploy/validate.sh` and `git diff --check` verification ran.

@@ -74,15 +74,39 @@ waits for both isolated instances and writes `comparison-report.txt`). Reset
 commands remove the deployment's own named volumes only; never run them
 against another deployment's volumes.
 
-## Honest status in D250
+## Honest status in D250 / D257 port
 
 Implemented: three independent compose deployments, Dockerfiles, pinned
 package locks and deployment locks, entrypoint/guest boot scripts, guest
 initramfs builders, Pikes bounded build-context scripts, comparison workload
 and harness, and `deploy/validate.sh` static contract validation (run PASS in
-the bounded lab). Not built and not executed in D250: no Docker/Compose or
-image build is possible inside the bounded lab container (the host Docker
-socket is deliberately not mounted), the Pikes context binaries were not
-built, and no interactive desktop, viewer, differential, visual, performance,
-latency or parity result is claimed. See each deployment README/SECURITY for
-its exact implemented-versus-unverified boundary.
+the bounded lab).
+
+D257 startup-equivalence port (sources updated, static checks only): the
+comparison candidate/reference and oracle guests now use the same proven
+per-user `/run/user/1000` runtime layout (uid 1000 desktop processes, no
+`/tmp` session runtime directories), the same pinned session services (D-Bus,
+PipeWire/WirePlumber/Pulse, GTK portals, activation environment), stock
+configuration/theme/background/font seeding with persisted preferences, the
+honest `systemd-cat` shim and PAM lock config with a documented real desktop
+password (`PIKES_DESKTOP_PASSWORD`, default `pikes`, change after deployment;
+no fake unlock). Quickshell is never launched directly: the candidate uses the
+stock `omarchy-launch-shell` path via the marked locker-launcher role with
+`/usr/bin/quickshell` in the trusted-locker allowlist; the reference and
+oracle use the stock `omarchy-launch-shell` launcher under real Hyprland
+(documented one-shot fallback only if autostart fails). The comparison
+candidate and reference apply the same `software-renderer-effects.patch` and
+run identical software-rendering settings so rendering conditions match;
+the oracle remains the unmodified upstream reference and is deliberately not
+patched. All package locks were reconciled with the pinned session/font/
+theme/asset dependency closure (Pikes and candidate locks identical;
+reference and oracle locks identical; hash fields updated). All three
+deployments remain fully independent with no runtime coupling.
+
+Not built and not executed here: no Docker/Compose or image build is possible
+inside the bounded lab container (the host Docker socket is deliberately not
+mounted), the Pikes context binaries were not built, and no interactive
+desktop, viewer, differential, visual, performance, latency or parity result
+is claimed. Only `sh -n`, `deploy/validate.sh` and `git diff --check` were
+run. See each deployment README/SECURITY for its exact
+implemented-versus-unverified boundary.

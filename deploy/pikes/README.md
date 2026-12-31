@@ -30,7 +30,7 @@ without running Hyprland.
   config adapters, the unmodified Omarchy Quickshell shell and a terminal.
   The Pikes CLI/API is real inside the desktop: open the terminal and run
   `pikes status`, `pikes ctl status`, `pikes diagnose`, `pikes events --json`,
-  etc. (`PIKES_RUNTIME_DIR=/tmp/pikes-run` is exported in the desktop shell;
+  etc. (`PIKES_RUNTIME_DIR=/run/user/1000` is exported in the desktop shell;
   the authority owns `ctl.sock`).
 
 ## Build and run

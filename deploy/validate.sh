@@ -502,6 +502,245 @@ else
     fail "Pikes viewer fail-closed readiness contract missing"
 fi
 
+# --- D257 equivalence: comparison/oracle startup, session, assets, PAM -------
+if [ "$(file_sha "$DEPLOY/pikes/packages.lock")" = "$(file_sha "$DEPLOY/comparison/candidate-packages.lock")" ]; then
+    pass "Pikes and comparison candidate package locks are identical"
+else
+    fail "Pikes and comparison candidate package locks differ"
+fi
+if [ "$(file_sha "$DEPLOY/comparison/reference-packages.lock")" = "$(file_sha "$DEPLOY/oracle/packages.lock")" ]; then
+    pass "comparison reference and oracle package locks are identical"
+else
+    fail "comparison reference and oracle package locks differ"
+fi
+for pk in socat qt6-imageformats inotify-tools omarchy-themes-backgrounds \
+        fastfetch xdg-terminal-exec yyjson ttf-jetbrains-mono-nerd noto-fonts-emoji \
+        pipewire pipewire-pulse wireplumber xdg-desktop-portal xdg-desktop-portal-gtk diffutils; do
+    want="$(awk -v p="$pk" '$1 == p { print $0; exit }' "$DEPLOY/pikes/packages.lock")"
+    if [ -z "$want" ]; then
+        fail "pikes package lock missing required dependency $pk"
+        continue
+    fi
+    for pl in "$DEPLOY/comparison/candidate-packages.lock" \
+            "$DEPLOY/comparison/reference-packages.lock" "$DEPLOY/oracle/packages.lock"; do
+        got="$(awk -v p="$pk" '$1 == p { print $0; exit }' "$pl")"
+        if [ "$got" != "$want" ]; then
+            fail "${pl#$ROOT/} required dependency $pk mismatch (expected '$want' got '$got')"
+        fi
+    done
+done
+pass "all package locks include the pinned session/font/theme/asset dependencies"
+for pl in "$DEPLOY/comparison/reference-packages.lock" "$DEPLOY/oracle/packages.lock"; do
+    grep -Eq '^cage ' "$pl" && fail "${pl#$ROOT/} unexpectedly contains cage viewer package" || true
+done
+pass "reference and oracle locks contain no Pikes/candidate cage viewer package"
+for d in oracle comparison pikes; do
+    grep -q '^\[omarchy\]' "$DEPLOY/$d/pacman.conf" \
+        || fail "$d pacman.conf missing pinned stock Omarchy package repository"
+done
+pass "all deployments configure the pinned stock Omarchy package repository"
+
+for d in oracle comparison; do
+    pf="$DEPLOY/$d/pam/omarchy-lock-password"
+    if [ -f "$pf" ] \
+            && [ "$(file_sha "$DEPLOY/pikes/pam/omarchy-lock-password")" = "$(file_sha "$pf")" ] \
+            && grep -q 'pam_faillock.so preauth silent deny=10 unlock_time=120' "$pf" \
+            && grep -Eq '^-auth[[:space:]]+\[success=2 default=ignore\][[:space:]]+pam_systemd_home\.so' "$pf" \
+            && grep -q 'pam_unix.so try_first_pass nullok' "$pf" \
+            && grep -Eq '^account[[:space:]]+include[[:space:]]+system-local-login' "$pf"; then
+        pass "$d PAM lock-password config matches pinned omarchy-apply-lock directives"
+    else
+        fail "$d PAM lock-password config missing or mismatched"
+    fi
+done
+for pair in "comparison/Dockerfile.candidate" "comparison/Dockerfile.reference" "oracle/Dockerfile"; do
+    df="$DEPLOY/$pair"
+    if grep -q '^COPY pam/omarchy-lock-password /etc/pam.d/omarchy-lock-password$' "$df" \
+            && grep -q '^ARG PIKES_DESKTOP_PASSWORD=' "$df" \
+            && grep -q 'chpasswd' "$df" \
+            && grep -q '/etc/pam.d/system-local-login' "$df"; then
+        pass "$pair installs PAM lock config and sets the documented desktop password"
+    else
+        fail "$pair missing lock PAM install or desktop password setup"
+    fi
+done
+for pair in "comparison/Dockerfile.reference" "oracle/Dockerfile"; do
+    df="$DEPLOY/$pair"
+    missing=""
+    for pk in pipewire pipewire-pulse wireplumber xdg-desktop-portal xdg-desktop-portal-gtk \
+            inotify-tools omarchy-themes-backgrounds qt6-imageformats fastfetch \
+            xdg-terminal-exec yyjson socat ttf-jetbrains-mono-nerd noto-fonts-emoji; do
+        grep -Eq "(^|[[:space:]\\\\])$pk([[:space:]\\\\]|$)" "$df" || missing="$missing $pk"
+    done
+    if [ -z "$missing" ]; then
+        pass "$pair installs equivalent pinned session/font/theme/asset packages"
+    else
+        fail "$pair install list missing:$missing"
+    fi
+done
+
+# Rendering condition symmetry: comparison candidate and reference apply the
+# identical software-renderer QML patch; the oracle stays unmodified upstream.
+if [ "$(file_sha "$DEPLOY/pikes/patches/software-renderer-effects.patch")" = \
+        "$(file_sha "$DEPLOY/comparison/patches/software-renderer-effects.patch")" ]; then
+    pass "comparison software-renderer patch is identical to the Pikes patch"
+else
+    fail "comparison software-renderer patch differs from Pikes"
+fi
+for df in Dockerfile.candidate Dockerfile.reference; do
+    if grep -Fq 'COPY patches/software-renderer-effects.patch ' "$DEPLOY/comparison/$df" \
+            && grep -Fq 'git -C /usr/share/omarchy apply /opt/pikes-comparison/patches/software-renderer-effects.patch' "$DEPLOY/comparison/$df"; then
+        pass "comparison $df copies and applies the software-renderer QML patch"
+    else
+        fail "comparison $df missing software-renderer patch copy/apply"
+    fi
+done
+if grep -Fqs 'software-renderer-effects.patch' "$DEPLOY/oracle/Dockerfile" "$DEPLOY/oracle/scripts"/*.sh \
+        || [ -e "$DEPLOY/oracle/patches/software-renderer-effects.patch" ]; then
+    fail "oracle must remain unmodified upstream without the software-renderer QML patch"
+else
+    pass "oracle remains unmodified upstream (no software-renderer QML patch applied)"
+fi
+
+# No /tmp session runtime directories anywhere in deployment scripts/Dockerfiles.
+for f in $(find "$DEPLOY" -type f \( -name '*.sh' -o -name 'Dockerfile*' \) | LC_ALL=C sort); do
+    [ "$f" = "$DEPLOY/validate.sh" ] && continue
+    if sed 's/#.*$//' "$f" | grep -Eq '/tmp/(viewer-run|pikes-run|run)($|[^A-Za-z0-9_-])'; then
+        fail "${f#$ROOT/} still uses a /tmp session runtime directory"
+    fi
+done
+pass "no deployment script or Dockerfile uses /tmp/viewer-run, /tmp/pikes-run or /tmp/run"
+
+for pair in \
+    "pikes/scripts/guest-boot.sh:pikes guest boot" \
+    "pikes/scripts/viewer-session.sh:Pikes viewer session" \
+    "comparison/scripts/guest-boot-candidate.sh:comparison candidate guest boot" \
+    "comparison/scripts/candidate-session.sh:comparison candidate session" \
+    "comparison/scripts/guest-boot-reference.sh:comparison reference guest boot" \
+    "oracle/scripts/guest-boot.sh:oracle guest boot"; do
+    rel="${pair%%:*}"; label="${pair#*:}"; f="$DEPLOY/$rel"
+    if grep -Fq '/run/user' "$f" && grep -Fq '700' "$f"; then
+        pass "$label uses the per-user /run/user runtime 0700 layout"
+    else
+        fail "$label missing standard /run/user runtime 0700 layout"
+    fi
+done
+for pair in \
+    "pikes/scripts/guest-boot.sh:pikes guest boot" \
+    "comparison/scripts/guest-boot-candidate.sh:comparison candidate guest boot" \
+    "comparison/scripts/guest-boot-reference.sh:comparison reference guest boot" \
+    "oracle/scripts/guest-boot.sh:oracle guest boot"; do
+    rel="${pair%%:*}"; label="${pair#*:}"; f="$DEPLOY/$rel"
+    if grep -Fq 'DESKTOP_UID=1000' "$f" && grep -Fq 'setpriv --reuid' "$f"; then
+        pass "$label runs desktop processes as uid 1000 via setpriv"
+    else
+        fail "$label does not run desktop processes as uid 1000"
+    fi
+done
+
+check_session_services() {
+    rel="$1"; label="$2"; f="$DEPLOY/$rel"
+    missing=""
+    for token in dbus-daemon DBUS_SESSION_BUS_ADDRESS pipewire wireplumber \
+            pipewire-pulse dbus-update-activation-environment xdg-desktop-portal-gtk xdg-desktop-portal; do
+        grep -Fq -- "$token" "$f" || missing="$missing $token"
+    done
+    if [ -z "$missing" ]; then
+        pass "$label starts equivalent session services (D-Bus, PipeWire/WirePlumber/Pulse, portals, activation env)"
+    else
+        fail "$label missing session service tokens:$missing"
+    fi
+}
+check_session_services "pikes/scripts/viewer-session.sh" "Pikes viewer session"
+check_session_services "comparison/scripts/candidate-session.sh" "comparison candidate session"
+check_session_services "comparison/scripts/guest-boot-reference.sh" "comparison reference guest"
+check_session_services "oracle/scripts/guest-boot.sh" "oracle guest"
+
+check_stock_assets() {
+    rel="$1"; label="$2"; f="$DEPLOY/$rel"
+    missing=""
+    for token in 'omarchy-font-set' 'fontconfig/fonts.conf' 'font_seed=skipped font_persisted=yes' \
+            'omarchy-theme-set-templates' 'theme_background=' 'omarchy.ttf' 'cp -an' \
+            'systemd-cat' 'journald_absent' 'exec "$@"'; do
+        grep -Fq -- "$token" "$f" || missing="$missing [$token]"
+    done
+    if [ -z "$missing" ]; then
+        pass "$label seeds stock theme/background/font assets and installs the honest systemd-cat shim"
+    else
+        fail "$label missing stock asset/shim tokens:$missing"
+    fi
+}
+check_stock_assets "pikes/scripts/guest-boot.sh" "pikes guest boot"
+check_stock_assets "comparison/scripts/guest-boot-candidate.sh" "comparison candidate guest boot"
+check_stock_assets "comparison/scripts/guest-boot-reference.sh" "comparison reference guest boot"
+check_stock_assets "oracle/scripts/guest-boot.sh" "oracle guest boot"
+
+# Stock shell launch path; no direct Quickshell invocation anywhere.
+VC="$DEPLOY/comparison/scripts/candidate-session.sh"
+VR="$DEPLOY/comparison/scripts/guest-boot-reference.sh"
+VO="$DEPLOY/oracle/scripts/guest-boot.sh"
+if grep -Fq 'omarchy-launch-shell' "$VC" \
+        && grep -Fq 'role locker-launcher' "$VC" \
+        && grep -Fq -- '--trusted-locker /usr/bin/quickshell' "$VC" \
+        && grep -Fq 'event startup_complete' "$VC" \
+        && grep -Fq -- '--session-bus-address' "$VC"; then
+    pass "comparison candidate launches the stock omarchy-launch-shell path with marked role, positive startup barrier and Quickshell trusted-locker allowlist"
+else
+    fail "comparison candidate stock shell launch/startup/trusted-locker contract missing"
+fi
+if grep -Eq '^[[:space:]]*/usr/bin/quickshell[[:space:]]|quickshell -n -p' "$VC"; then
+    fail "comparison candidate directly launches Quickshell"
+else
+    pass "comparison candidate has no direct Quickshell launch"
+fi
+for pair in "comparison/scripts/candidate-session.sh:comparison candidate session" \
+        "comparison/scripts/guest-boot-reference.sh:comparison reference guest" \
+        "oracle/scripts/guest-boot.sh:oracle guest"; do
+    rel="${pair%%:*}"; label="${pair#*:}"; f="$DEPLOY/$rel"
+    if grep -Fq 'die "hypr_adapter_not_ready"' "$f" || grep -Fq 'fail_guest "hyprland_not_ready"' "$f" || grep -Fq 'fail_guest "omarchy_launch_shell_failed"' "$f"; then
+        pass "$label fails closed on critical readiness failures"
+    else
+        fail "$label fail-closed readiness contract missing"
+    fi
+done
+for pair in "comparison/scripts/candidate-session.sh:comparison candidate session" \
+        "comparison/scripts/guest-boot-reference.sh:comparison reference guest" \
+        "oracle/scripts/guest-boot.sh:oracle guest"; do
+    rel="${pair%%:*}"; label="${pair#*:}"; f="$DEPLOY/$rel"
+    if grep -Fq 'omarchy-launch-shell' "$f" && \
+            ! grep -Eq '^[[:space:]]*/usr/bin/quickshell[[:space:]]|quickshell -n -p' "$f"; then
+        pass "$label uses the stock omarchy-launch-shell path without direct Quickshell launch"
+    else
+        fail "$label missing stock omarchy-launch-shell path or directly launches Quickshell"
+    fi
+done
+if grep -Fq 'die "lua_adapter_not_configured"' "$VC" \
+        && grep -Fq 'die "lua_startup_timeout"' "$VC" \
+        && grep -Fq 'die "shell_layers_not_ready"' "$VC" \
+        && grep -Fq 'die "shell_not_running"' "$VC" \
+        && grep -Fq 'status=ready' "$VC" \
+        && grep -Fq 'session-ready' "$VC"; then
+    pass "comparison candidate fails closed before writing session-ready"
+else
+    fail "comparison candidate fail-closed readiness contract missing"
+fi
+if grep -Fq 'omarchy-launch-shell' "$VR" \
+        && grep -Fq 'shell_not_running' "$VR" \
+        && grep -Fq 'shell_layers_not_ready' "$VR" \
+        && grep -Fq 'result=FAIL reason=' "$VR"; then
+    pass "comparison reference fails closed on shell readiness and records honest launcher fallback"
+else
+    fail "comparison reference shell readiness/launcher contract missing"
+fi
+if grep -Fq 'omarchy-launch-shell' "$VO" \
+        && grep -Fq 'shell_not_running' "$VO" \
+        && grep -Fq 'shell_layers_not_ready' "$VO" \
+        && grep -Fq 'reference_shell_patch=unmodified_upstream_oracle' "$VO"; then
+    pass "oracle uses the stock launcher path, fails closed and labels the unmodified upstream shell"
+else
+    fail "oracle shell launch/readiness/unmodified contract missing"
+fi
+
 # --- summary ------------------------------------------------------------------
 printf 'deploy-validate: PASS=%d FAIL=%d\n' "$PASS" "$FAIL"
 if [ "$FAIL" -ne 0 ]; then

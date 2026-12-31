@@ -12,6 +12,9 @@ ARG OMARCHY_REPO=https://github.com/omacom/omarchy.git
 ARG QUICKSHELL_VERSION=0.3.2-1
 ARG CAGE_VERSION=0.3.1-1
 ARG PACKAGES_LOCK_SHA256=5e89be37e037d2c90cb8b1135bbfdd5f642bb8dc5bd839101deee4a5e317b7bf
+# Default desktop account password for the disposable guest (documented in
+# README.md; change it with --build-arg. No fake unlock path is provided).
+ARG PIKES_DESKTOP_PASSWORD=pikes
 
 ENV LANG=C.UTF-8 LC_ALL=C.UTF-8
 COPY pacman.conf /etc/pacman.conf
@@ -26,6 +29,7 @@ COPY scripts/guest-boot-candidate.sh /opt/pikes-comparison/guest-boot.sh
 COPY scripts/candidate-session.sh /opt/pikes-comparison/scripts/candidate-session.sh
 COPY scripts/workload.sh /opt/pikes-comparison/scripts/workload.sh
 COPY patches/software-renderer-effects.patch /opt/pikes-comparison/patches/software-renderer-effects.patch
+COPY pam/omarchy-lock-password /etc/pam.d/omarchy-lock-password
 
 RUN set -eu; \
     [ "$(sha256sum /opt/pikes-comparison/candidate-packages.lock | cut -c1-64)" = "$PACKAGES_LOCK_SHA256" ]; \
@@ -77,6 +81,14 @@ RUN set -eu; \
     printf '%s %s\n' "$OMARCHY_TAG" "$OMARCHY_COMMIT" > /etc/pikes-omarchy-release; \
     (groupadd -g 1000 pikes 2>/dev/null || true); \
     (useradd -u 1000 -g 1000 -M -d /tmp -s /bin/sh pikes 2>/dev/null || true); \
+    [ -n "$PIKES_DESKTOP_PASSWORD" ] || { echo "PIKES_DESKTOP_PASSWORD must not be empty" >&2; exit 1; }; \
+    printf 'pikes:%s\n' "$PIKES_DESKTOP_PASSWORD" | chpasswd; \
+    chown root:root /etc/pam.d/omarchy-lock-password; \
+    chmod 644 /etc/pam.d/omarchy-lock-password; \
+    [ -f /etc/pam.d/system-local-login ] || { echo "missing /etc/pam.d/system-local-login" >&2; exit 1; }; \
+    for m in pam_faillock pam_unix pam_permit pam_env; do \
+        [ -f "/usr/lib/security/$m.so" ] || { echo "missing PAM module $m" >&2; exit 1; }; \
+    done; \
     mkdir -p /opt/pikes-comparison/guest /opt/pikes-comparison/state /opt/pikes-comparison/evidence \
         /var/lib/pikes-comparison/state /var/lib/pikes-comparison/evidence \
         /mnt/state /mnt/evidence /proc /sys /dev /run /tmp /var/tmp; \

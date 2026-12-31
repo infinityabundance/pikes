@@ -11,7 +11,10 @@ ARG OMARCHY_COMMIT=470ba00c2fc246eaa5903863d9a81c48225687e1
 ARG OMARCHY_REPO=https://github.com/omacom/omarchy.git
 ARG HYPRLAND_VERSION=0.57.2-5
 ARG QUICKSHELL_VERSION=0.3.2-1
-ARG PACKAGES_LOCK_SHA256=ab1f9365ac2400269288840d61c7cf0b6ff8d95a583880902687549f40a3c755
+ARG PACKAGES_LOCK_SHA256=a1af9d171f1a242ec81c2429b0d3313e9b6e679d63345fd29d03838d89c92e00
+# Default desktop account password for the disposable guest (documented in
+# README.md; change it with --build-arg. No fake unlock path is provided).
+ARG PIKES_DESKTOP_PASSWORD=pikes
 
 ENV LANG=C.UTF-8 LC_ALL=C.UTF-8
 COPY pacman.conf /etc/pacman.conf
@@ -19,6 +22,7 @@ COPY packages.lock /opt/pikes-oracle/packages.lock
 COPY scripts/build-initramfs.sh /opt/pikes-oracle/build-initramfs.sh
 COPY scripts/entrypoint.sh /opt/pikes-oracle/entrypoint.sh
 COPY scripts/guest-boot.sh /opt/pikes-oracle/guest-boot.sh
+COPY pam/omarchy-lock-password /etc/pam.d/omarchy-lock-password
 
 RUN set -eu; \
     [ "$(sha256sum /opt/pikes-oracle/packages.lock | awk '{print $1}')" = "$PACKAGES_LOCK_SHA256" ]; \
@@ -26,8 +30,13 @@ RUN set -eu; \
     pacman -S --noconfirm --needed --disable-download-timeout \
         hyprland wayland-utils grim quickshell waybar foot wl-clipboard \
         jq perl lua util-linux bash coreutils findutils gawk sed grep diffutils \
-        fontconfig ttf-dejavu mesa libdrm seatd systemd-libs libglvnd libinput \
+        fontconfig ttf-dejavu ttf-jetbrains-mono-nerd noto-fonts-emoji \
+        mesa libdrm seatd systemd-libs libglvnd libinput \
         wayland wayland-protocols libxkbcommon xkeyboard-config glibc pam polkit \
+        pipewire pipewire-pulse wireplumber \
+        xdg-desktop-portal xdg-desktop-portal-gtk inotify-tools \
+        omarchy-themes-backgrounds qt6-imageformats \
+        fastfetch xdg-terminal-exec yyjson socat \
         xorg-xwayland qemu-system-x86 qemu-hw-display-virtio-gpu \
         qemu-hw-display-virtio-gpu-pci cpio zstd libarchive kmod git shadow \
         desktop-file-utils shared-mime-info hicolor-icon-theme \
@@ -56,6 +65,14 @@ RUN set -eu; \
     printf '%s %s\n' "$OMARCHY_TAG" "$OMARCHY_COMMIT" > /etc/pikes-omarchy-release; \
     (groupadd -g 1000 pikes 2>/dev/null || true); \
     (useradd -u 1000 -g 1000 -M -d /tmp -s /bin/sh pikes 2>/dev/null || true); \
+    [ -n "$PIKES_DESKTOP_PASSWORD" ] || { echo "PIKES_DESKTOP_PASSWORD must not be empty" >&2; exit 1; }; \
+    printf 'pikes:%s\n' "$PIKES_DESKTOP_PASSWORD" | chpasswd; \
+    chown root:root /etc/pam.d/omarchy-lock-password; \
+    chmod 644 /etc/pam.d/omarchy-lock-password; \
+    [ -f /etc/pam.d/system-local-login ] || { echo "missing /etc/pam.d/system-local-login" >&2; exit 1; }; \
+    for m in pam_faillock pam_unix pam_permit pam_env; do \
+        [ -f "/usr/lib/security/$m.so" ] || { echo "missing PAM module $m" >&2; exit 1; }; \
+    done; \
     mkdir -p /opt/pikes-oracle/guest /opt/pikes-oracle/state /opt/pikes-oracle/evidence \
         /var/lib/pikes-oracle/state /var/lib/pikes-oracle/evidence \
         /mnt/state /mnt/evidence /proc /sys /dev /run /tmp /var/tmp; \

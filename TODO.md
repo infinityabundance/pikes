@@ -3745,7 +3745,7 @@ claim without evidence. Keep classifications honest and the authority razor-thin
 
 ### Oracle, comparison and differential evidence
 
-- [ ] **Port proven startup corrections into comparison and oracle
+- [x] **Port proven startup corrections into comparison and oracle
   deployments.** Both must use equivalent pinned session services, fonts,
   wallpaper/assets, runtime-directory handling and socket discovery, keeping
   the three deployments independent (no runtime coupling). Kill remaining
@@ -3755,6 +3755,29 @@ claim without evidence. Keep classifications honest and the authority razor-thin
   documented deployment-specific shims. Resolve asymmetry (`socat`, QML
   software patch only on candidate) so environment differences are never
   attributed to compositors.
+  **D257 implementation status (live execution NOT RUN):** comparison
+  candidate/reference and oracle guest/session scripts now run desktop
+  processes as uid 1000 in the standard `/run/user/1000` (0700) runtime with
+  consistent Wayland socket discovery and no `/tmp/viewer-run`/`/tmp/pikes-run`/
+  `/tmp/run` session runtime; they start D-Bus, PipeWire/WirePlumber/
+  `pipewire-pulse`, portals and activation environment, seed stock config/
+  theme/background/font assets with persisted preferences, install the honest
+  `systemd-cat` shim and PAM lock config/password, and launch Quickshell only
+  through the stock `omarchy-launch-shell` path (candidate via marked
+  locker-launcher role plus `/usr/bin/quickshell` trusted-locker; reference/
+  oracle via stock autostart with a documented one-shot stock-launcher
+  fallback, no direct Quickshell). The comparison reference now applies the
+  same `software-renderer-effects.patch` as the candidate with identical
+  software-rendering settings; the oracle remains unmodified upstream and is
+  deliberately unpatched. Lockfiles were reconciled with the exact pinned
+  session/font/theme/asset closure (`socat`, `qt6-imageformats`,
+  `inotify-tools`, `omarchy-themes-backgrounds`, `fastfetch`,
+  `xdg-terminal-exec`, `yyjson`, fonts, PipeWire/portal packages; Pikes and
+  candidate locks identical, reference and oracle locks identical) and all
+  lock SHA-256 fields updated. Static `sh -n`, `deploy/validate.sh` and
+  `git diff --check` pass in the bounded lab; image builds, Compose execution,
+  QEMU boot, live session services, PAM lock/unlock and the stock launcher
+  path remain NOT RUN here and are not claimed as proven.
 - [ ] **Package artifact digest pinning.** Pin downloaded Omarchy package
   artifacts by cryptographic digest in addition to installed name/version
   (`SigLevel Optional TrustAll` alone does not verify package contents), with
