@@ -17403,3 +17403,118 @@ no host devices, no Python). Artifacts are fresh under `lab/artifacts/`.
   paired Hyprland differential claim is made. cgroup current/peak are
   side-by-side observations without equality claims and per-role sums are
   conservative independent maxima, not simultaneous peaks.
+
+## D229 — Retain and propagate client damage through authority/IPC/worker composition evidence
+
+- **Scope.** New pure `src/core/damage.rs` and authority-side
+  `src/session/damage.rs`; snapshot damage retention and commit threading in
+  `src/session/{mod,snapshot,surface}.rs`; output-space mapping/fallback and
+  damage derivation in `src/backend/software.rs`; safe-hint composition and
+  stats in `src/backend/worker.rs`; IPC v10 damage fields in `src/ipc.rs`;
+  in-process presenter parity in `src/session/in_process.rs`; worker match
+  adaptation in `src/backend/{gles_worker,drm_session_worker}.rs`; fixture and
+  metric support in `tests/common/{mod,perf}.rs`, `tests/integration.rs`,
+  `tests/perf_baseline.rs`, `tests/bench.rs`; `lab/run` doctor memory.max
+  page-rounding verification and `lab/budgets.env` measured revisions; D229
+  docs. No diagnose schema change (`field_count=76`), dependency, stock Omarchy
+  file, image build, Lua split or minification.
+- **Capture and bounds proved.** `on_commit` retains bounded surface damage
+  instead of discarding it; `normalize_surface_damage` clips to committed
+  snapshot dimensions, rejects empty/out-of-range rectangles, merges more than
+  `MAX_DAMAGE_RECTS=8` into one conservative bounding rectangle, and forces
+  full-surface damage for non-unity buffer scale, non-normal transform or
+  oversized raw damage sets. Missing damage on a newly attached buffer damages
+  the full surface; same-buffer/no-damage commits emit no present. The full
+  sealed snapshot and post-copy SHM release remain unchanged.
+- **Mapping and fallback contracts proved.** `src/backend/software.rs`
+  `surface_damage_mapping_respects_origin_clip_tile_and_border` covers source
+  origin/negative coordinates, tile/source clipping, destination clip, output
+  bounds, empty/off-output and border exclusion;
+  `damage_helpers_fall_back_for_placement_style_removal_and_order_changes`
+  covers content-only mapping, empty-hint fallback, move, border/opacity/clip
+  changes, identical content, removal, order change, dim-max full output and
+  content-only scene mapping. `src/core/damage.rs` unit tests cover validation,
+  clipping, bounding/merging, normalization/overflow and outward scaling.
+  `src/ipc.rs` `damage_rects_roundtrip_and_reject_malformed_or_oversized`
+  covers all four messages and rejects too many rects, zero/oversized/
+  out-of-range coordinates, malformed counts and trailing bytes.
+  `src/session/in_process.rs` uses the same helpers for the benchmark
+  presenter.
+- **Worker oracles proved.** `precise_content_damage_composes_only_damaged_pixels_and_matches_oracle`
+  (40x30 layer, 10x10 precise damage, empty-hint fallback, byte-identical full
+  oracle), `present_partial_damage_and_geometry_change_fallback_are_byte_identical`
+  (8x6 exact area then move fallback to 50x35 old/new union),
+  `full_output_sized_layer_partial_damage_matches_oracle` (320x240 layer,
+  100x80 composed), and
+  `scene_sequence_partial_occlusion_removal_move_and_recovery_oracle`
+  (partial updates, opaque top occlusion skip with unchanged publication,
+  removal reveal, move old/new union, Hello recovery) all match fresh full
+  composition byte-for-byte. `tests/integration.rs`
+  `partial_client_damage_is_propagated_and_byte_identical` uses a real 40x30
+  client with a 20x15 partial commit over copy and arena transports and asserts
+  the worker composes exactly 20*15 = 300 px without a full recompose.
+- **Measured pixel traffic (`perf-baseline-1798674993`, software-headless
+  release, 40x30 fixture).**
+  - `client_damage=300 px / 1200 B`
+  - `composed_damage=300 px / 1200 B` (amplification **1.00x**)
+  - `snapshot_bytes_copied=4800 B` (full sealed client snapshot retained)
+  - `full_frame=76800 px / 307200 B` pixel payload; output write
+    **307,264 B** per present (full frame + 64 B header) — publication remains
+    full-frame
+  - `ratio full/composed=256.00x`
+  - `nested presenter NOT_MEASURED` (not active in software-headless)
+  - D217 baseline for comparison: client 4,800 B / 15,225 px damage rectangle
+    (145x105 tile+border) vs full 76,800 px frame. Composition amplification is
+    eliminated for this partial update; publication amplification remains
+    D230.
+- **Bounded-lab validation (sequential, all oom_kill=0, swap 0, 2 CPUs,
+  256 PIDs).** `doctor-1798674411`/`doctor-1798675150` PASS (Docker
+  page-rounded-down `memory.max` verified); `fmt-fix-1798675150`/
+  `fmt-1798675156`/`clippy-1798675161` PASS; focused `shell-1798675191`
+  18 damage lib tests, `shell-1798675190` integration partial 1/0,
+  `shell-1798675223` perf pure 1/0; `test-1798675224` **936 passed / 0 failed
+  / 60 ignored across 68 blocks**; `working-day-court-1798675343`/
+  `-1798675389` **34 PASS / 12 SKIP / 6 BLOCKED / 0 FAIL across 52**;
+  `omarchy-court-1798675421` 9/1 failed on the known pre-existing D144
+  transient shell helper-connection count (`accepted_connections changed after
+  recovery left 8 right 6`, active connections unchanged), then
+  `omarchy-court-1798675530`/`-1798675632`/`-1798676053` **10/0** three
+  consecutive passes; `usability-court-1798675726` PASS;
+  `lock-court-1798675740` 4/0; `lua-adapter-court-1798675745` 7/0;
+  `perf-baseline-1798674993` PASS; `budget-1798675766` pre-revision FAIL only
+  on `deployment_stripped_bytes` (6,447,392 > 6,388,800; the
+  `split_cpu_budget_5pct=FAIL` line is an informational metric that has
+  historically printed FAIL while `budget_verdict=PASS`);
+  `budget-1798675989` PASS (14 s, peak 522,092,544 B, memory.current
+  2,663,366,656 B, pids peak 151, oom_kill=0); `footprint-1798675986`
+  `budget_verdict=yes` (peak 130,023,424 B, baseline RSS 5,032/6,144 KiB,
+  `prod_diagnose_bytes=1815`, `prod_diagnose_schema=yes`,
+  `prod_diagnose_export=yes`, deps 64/70, lock 125, swap 0).
+- **Measured budgets and deliberate ceiling revisions.** Authority
+  **49,391/50,400** SLOC in 52 production files (`session/mod.rs` raw
+  **6,988/7,130**; new `session/damage.rs` and `core/damage.rs`; renderer
+  `software.rs`+`worker.rs` **2,291/2,345**); nested presenter 1,273/1,300;
+  adapter Rust 12,543/12,650; Lua shim 2,140/2,200; client presentation
+  3,166/3,300; deployment **68,664/70,050** SLOC. Authority unstripped
+  38,817,304 B (diagnostic reference 39,600,000) / stripped
+  **4,599,936/4,692,000 B**; Lua adapter 6,542,872/1,164,824 B; Hyprland
+  adapter 3,884,352/682,632 B; deployment stripped **6,447,392/6,576,000 B**;
+  authority ready RSS 5,044/6,144 KiB (budget), baseline RSS 5,032/6,144 KiB
+  (footprint); idle 0 ns/0 ctx; `field_count=76`. Revisions (~2% headroom):
+  `SOURCE_TOTAL_SLOC_BUDGET 49,650 -> 50,400`,
+  `SOURCE_SESSION_MOD_MAX_RAW_LINES_BUDGET 6,920 -> 7,130`,
+  `RENDERER_SLOC_BUDGET 2,075 -> 2,345`,
+  `DEPLOYMENT_SLOC_BUDGET 69,000 -> 70,050`,
+  `BINARY_STRIPPED_BYTES_BUDGET 4,610,000 -> 4,692,000`,
+  `BINARY_UNSTRIPPED_BYTES_BUDGET 39,000,000 -> 39,600,000` (diagnostic
+  reference only), `DEPLOYMENT_STRIPPED_BYTES_BUDGET 6,388,800 -> 6,576,000`.
+  No code moved out of a measured boundary/excluded/minified/obfuscated, no
+  Lua split, no new dependency/package.
+- **Remaining gaps / non-claims.** Output writer and nested presenter still
+  publish the complete composed frame (D230); there is no incremental snapshot
+  copy (the full sealed snapshot is retained for recovery safety), no GPU/
+  DMA-BUF damage path, no runtime scaled-transform damage mapping
+  (`scale_rect_outward` is pure/tested only), no animation/blur/shadow damage
+  expansion and no paired Hyprland differential claim. Measurements cover
+  Pikes software-headless 320x240 with a 40x30 SHM fixture; nested presenter
+  bytes are NOT MEASURED.

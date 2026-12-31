@@ -1088,8 +1088,14 @@ rather than adding more.
   lock-screen admission complete (D226); [x] D222 §D item 6 — remaining
   daily-use commands and mouse interaction: pinned mouse drag/resize
   bindings and interactive floating drag/resize complete (D227); [x] D222 §D
-  item 7 — resolution-aware resource accounting complete (D228). Steps (3)
-  and (8)–(11) remain open.
+  item 7 — resolution-aware resource accounting complete (D228); [ ] D222 §D
+  item 8 — damage-proportional pixel movement and publication: part 1
+  (client damage retention/propagation through authority→IPC→worker composition)
+  complete (D229, composition amplification 1.00x on the measured partial
+  update); part 2 (damage-proportional output writer and nested-presenter
+  publication, D230) remains open, alongside incremental snapshot retention,
+  GPU/DRM damage paths, scaled-transform mapping and effect damage expansion.
+  Steps (3) and (8)–(11) remain open.
 - [ ] Finish the targeted corrections, then tighten the measured budgets to
   reflect deleted code (never keep stale headroom silently, never minify or
   obscure code to fit a line count). The existing TODO and Atlases govern the
@@ -1570,6 +1576,67 @@ snapshot limit; resource classes have separate checked limits and aggregates:
   deployment 67,914/69,000; no budget ceiling revision. See
   `docs/decisions.md` D228, `docs/evidence.md` D228, `docs/contracts.md` §124,
   `docs/performance-atlas.md` §14 and `docs/architecture-budget.md` D228.
+
+## D229 — Client damage retention and propagation through composition (D222 §D item 8 part 1)
+
+D229 completes the first part of D222 §D item 8: retain bounded client
+`wl_surface` damage, preserve it in the authority snapshot, propagate it over
+authority→worker IPC (v10), and let the software worker compose only changed
+output pixels. Output writer/nested-presenter publication remains full-frame
+and is explicitly deferred to D230; no partial-publication claim is made.
+
+- [x] **Retain bounded client damage and map to output space.**
+  `on_commit` no longer discards `SurfaceAttributes.damage`; positive
+  surface/buffer damage is captured with buffer assignment and callbacks in
+  `src/session/damage.rs`, clipped to committed snapshot dimensions, bounded to
+  `MAX_DAMAGE_RECTS=8` (overflow merged to one conservative bounding rectangle),
+  and forced full-surface for non-unity buffer scale, non-normal transform or
+  oversized raw sets. Missing damage on a newly attached buffer damages the
+  full surface; same-buffer/no-damage commits emit no present. New pure
+  `src/core/damage.rs` validates/clips/merges rectangles and provides
+  `scale_rect_outward` (pure/tested; runtime placement is 1:1).
+  `src/backend/software.rs` maps surface-local damage through placement, source
+  origin, tile, clip and output bounds, excluding compositor borders, and
+  falls back to full old/new layer rectangles (full output for dim changes,
+  union of old/new rects for order changes) for any geometry/style/removal/new/
+  order change or missing hint. The full sealed snapshot and post-copy SHM
+  release remain unchanged; incremental snapshot copies are not claimed.
+- [x] **Propagate bounded damage over IPC and compose precisely.**
+  `IPC_VERSION=10` adds bounded `damage: Vec<IpcRect>` to
+  `Present`/`PresentArena`/`Scene`/`SceneArena` with strict count/bounds/
+  payload validation; `Hello`/`HelloArena` stay full-recompose. Authority
+  derives damage from its per-epoch shadow of sent layers
+  (`worker_sent_layers`, cleared on retirement/kill/fence/epoch change and
+  removals). Worker treats hints as safe upper-bound hints, intersects with
+  output/content, falls back conservatively, preserves occlusion-skip and
+  skip-publication semantics, and reports truthful post-occlusion/post-fallback
+  `PresentedStats.composed_pixels`. Byte-identical oracle tests cover partial
+  40x30 and 320x240 updates, moves/geometry, occlusion, removal, order, empty
+  hints and worker `Hello` recovery; real-client integration covers copy and
+  arena transports (300 composed pixels for a 20x15 partial update).
+- [x] **Measure and verify.** `perf-baseline-1798674993` reports client damage
+  300 px / 1,200 B, composed damage 300 px / 1,200 B (amplification 1.00x),
+  full sealed snapshot 4,800 B, full frame 76,800 px / 307,200 B (+64 B header =
+  307,264 B written per present), full/composed 256.00x, nested presenter
+  NOT_MEASURED. D217's 15,225 px composition over-damage is gone for this
+  workload; full-frame publication remains recorded as the D230 gap. Bounded
+  lab: `doctor` PASS, fmt/clippy PASS, focused tests PASS, `test-1798675224`
+  936 passed / 0 failed / 60 ignored across 68 blocks,
+  `working-day-court-1798675343`/`-1798675389` 34/12/6/0 across 52,
+  `omarchy-court-1798675530`/`-1798675632`/`-1798676053` three 10/0 passes
+  after the known pre-existing D144 transient failure `-1798675421`,
+  `usability-court-1798675726` PASS, `lock-court-1798675740` 4/0,
+  `lua-adapter-court-1798675745` 7/0, `budget-1798675989` PASS after deliberate
+  measured ~2% ceiling revisions (`SOURCE_TOTAL_SLOC_BUDGET 49,650 -> 50,400`,
+  `SOURCE_SESSION_MOD_MAX_RAW_LINES_BUDGET 6,920 -> 7,130`,
+  `RENDERER_SLOC_BUDGET 2,075 -> 2,345`, `DEPLOYMENT_SLOC_BUDGET 69,000 ->
+  70,050`, `BINARY_STRIPPED_BYTES_BUDGET 4,610,000 -> 4,692,000`,
+  `BINARY_UNSTRIPPED_BYTES_BUDGET 39,000,000 -> 39,600,000` diagnostic,
+  `DEPLOYMENT_STRIPPED_BYTES_BUDGET 6,388,800 -> 6,576,000`), and
+  `footprint-1798675986` `budget_verdict=yes`; all oom_kill=0, no dependency/
+  diagnose-schema/Lua/stock-Omarchy/minification change. See
+  `docs/decisions.md` D229, `docs/evidence.md` D229, `docs/contracts.md` §125,
+  `docs/performance-atlas.md` §15 and `docs/architecture-budget.md` D229.
 
 ## P0 — required before any drop-in claim (Phase 1 / C0)
 

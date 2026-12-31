@@ -18,16 +18,17 @@ use rustix::net::{
 
 use crate::arena::{ARENA_PAGE, MAX_ARENA_BYTES};
 use crate::core::{
-    capture_geometry_fits, BorderStyle, ClipRect, PixelFormat, SnapshotClass, SnapshotId,
-    SurfaceKey, MAX_CAPTURE_FILE_BYTES, MAX_FDS_PER_MESSAGE, MAX_LAYERS, MAX_MESSAGE_BYTES,
-    MAX_OUTPUT_DIM,
+    capture_geometry_fits, BorderStyle, ClipRect, IpcRect, PixelFormat, SnapshotClass, SnapshotId,
+    SurfaceKey, MAX_CAPTURE_FILE_BYTES, MAX_DAMAGE_RECTS, MAX_FDS_PER_MESSAGE, MAX_LAYERS,
+    MAX_MESSAGE_BYTES, MAX_OUTPUT_DIM,
 };
 
 pub const IPC_MAGIC: u32 = 0x5049_4B53; // "PIKS" little endian
-pub const IPC_VERSION: u16 = 9;
+pub const IPC_VERSION: u16 = 10;
 pub const IPC_HEADER_LEN: usize = 64;
 const LAYER_RECORD_LEN: usize = 104;
 const ARENA_LAYER_RECORD_LEN: usize = 120;
+const DAMAGE_RECT_LEN: usize = 16;
 const PRESENT_PAYLOAD_LEN: usize = 80;
 const PRESENT_ARENA_PAYLOAD_LEN: usize = 96;
 const PRESENTED_PAYLOAD_LEN: usize = 16;
@@ -90,7 +91,8 @@ pub struct LayerMeta {
 /// bounded scalars used for receipts/status checks, never pixels or payloads.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PresentedStats {
-    /// Pixels recomposed into the output for this presentation (0 for skip).
+    /// Truthful recomposed output damage area (pixels actually composed after
+    /// occlusion/fallback; 0 for skip).
     pub composed_pixels: u32,
     /// Layers whose imported snapshot was reused unchanged (not re-imported).
     pub reused_layers: u32,
@@ -186,6 +188,8 @@ pub enum Message {
         epoch: u64,
         seq: u64,
         layer: LayerMeta,
+        /// Bounded output-space damage hint for content-only updates.
+        damage: Vec<IpcRect>,
     },
     HelloArena {
         epoch: u64,
@@ -198,6 +202,7 @@ pub enum Message {
         layer: LayerMeta,
         offset: u64,
         len: u64,
+        damage: Vec<IpcRect>,
     },
     /// Complete ordered visible scene applied atomically by the worker; one
     /// snapshot descriptor per layer.
@@ -205,12 +210,15 @@ pub enum Message {
         epoch: u64,
         seq: u64,
         layers: Vec<LayerMeta>,
+        /// Bounded output-space damage hint for the atomic scene update.
+        damage: Vec<IpcRect>,
     },
     /// Arena-transport complete ordered visible scene (zero descriptors).
     SceneArena {
         epoch: u64,
         seq: u64,
         layers: Vec<ArenaLayer>,
+        damage: Vec<IpcRect>,
     },
     /// Authorized window-hierarchy capture request: snapshot layers in local
     /// window coordinates plus the last descriptor as the worker-owned raw
@@ -454,6 +462,42 @@ fn validate_layer_meta(meta: &LayerMeta) -> Result<(), IpcError> {
     Ok(())
 }
 
+fn validate_damage_rects(rects: &[IpcRect]) -> Result<(), IpcError> {
+    if rects.len() > MAX_DAMAGE_RECTS {
+        return Err(IpcError::Protocol("too many damage rects"));
+    }
+    if rects.iter().any(|rect| !rect.validate(MAX_OUTPUT_DIM)) {
+        return Err(IpcError::Protocol("invalid damage rect"));
+    }
+    Ok(())
+}
+
+fn encode_damage_rects(out: &mut Vec<u8>, rects: &[IpcRect]) {
+    for rect in rects {
+        put_i32(out, rect.x);
+        put_i32(out, rect.y);
+        put_u32(out, rect.width);
+        put_u32(out, rect.height);
+    }
+}
+
+fn decode_damage_rects(cur: &mut Cursor<'_>, count: usize) -> Result<Vec<IpcRect>, IpcError> {
+    if count > MAX_DAMAGE_RECTS {
+        return Err(IpcError::Protocol("too many damage rects"));
+    }
+    let mut rects = Vec::with_capacity(count);
+    for _ in 0..count {
+        rects.push(IpcRect {
+            x: cur.i32()?,
+            y: cur.i32()?,
+            width: cur.u32()?,
+            height: cur.u32()?,
+        });
+    }
+    validate_damage_rects(&rects)?;
+    Ok(rects)
+}
+
 fn validate_arena_slice(meta: &LayerMeta, offset: u64, len: u64) -> Result<(), IpcError> {
     validate_layer_meta(meta)?;
     let expect = u64::try_from(
@@ -587,8 +631,14 @@ pub fn encode_message_into(msg: &Message, out: &mut Vec<u8>) -> Result<(), IpcEr
             }
             (KIND_HELLO, *epoch, *seq, layers.len() as u64, 0, 0, 0)
         }
-        Message::Present { epoch, seq, layer } => {
+        Message::Present {
+            epoch,
+            seq,
+            layer,
+            damage,
+        } => {
             validate_layer_meta(layer)?;
+            validate_damage_rects(damage)?;
             put_u32(out, layer.width);
             put_u32(out, layer.height);
             put_i32(out, layer.x);
@@ -608,6 +658,7 @@ pub fn encode_message_into(msg: &Message, out: &mut Vec<u8>) -> Result<(), IpcEr
             put_u32(out, layer.clip.height);
             put_u32(out, u32::from(layer.dim));
             put_u32(out, u32::from(layer.opacity));
+            encode_damage_rects(out, damage);
             (
                 KIND_PRESENT,
                 *epoch,
@@ -615,7 +666,7 @@ pub fn encode_message_into(msg: &Message, out: &mut Vec<u8>) -> Result<(), IpcEr
                 layer.surface.connection.0,
                 layer.surface.surface,
                 layer.generation,
-                0,
+                damage.len() as u64,
             )
         }
         Message::HelloArena { epoch, seq, layers } => {
@@ -633,10 +684,16 @@ pub fn encode_message_into(msg: &Message, out: &mut Vec<u8>) -> Result<(), IpcEr
             }
             (KIND_HELLO_ARENA, *epoch, *seq, layers.len() as u64, 0, 0, 0)
         }
-        Message::Scene { epoch, seq, layers } => {
+        Message::Scene {
+            epoch,
+            seq,
+            layers,
+            damage,
+        } => {
             if layers.len() > MAX_LAYERS {
                 return Err(IpcError::Protocol("too many layers"));
             }
+            validate_damage_rects(damage)?;
             for (index, layer) in layers.iter().enumerate() {
                 validate_layer_meta(layer)?;
                 if layer.stack as usize != index {
@@ -644,12 +701,27 @@ pub fn encode_message_into(msg: &Message, out: &mut Vec<u8>) -> Result<(), IpcEr
                 }
                 encode_layer_meta(out, layer);
             }
-            (KIND_SCENE, *epoch, *seq, layers.len() as u64, 0, 0, 0)
+            encode_damage_rects(out, damage);
+            (
+                KIND_SCENE,
+                *epoch,
+                *seq,
+                layers.len() as u64,
+                damage.len() as u64,
+                0,
+                0,
+            )
         }
-        Message::SceneArena { epoch, seq, layers } => {
+        Message::SceneArena {
+            epoch,
+            seq,
+            layers,
+            damage,
+        } => {
             if layers.len() > MAX_LAYERS {
                 return Err(IpcError::Protocol("too many layers"));
             }
+            validate_damage_rects(damage)?;
             for (index, layer) in layers.iter().enumerate() {
                 validate_arena_slice(&layer.meta, layer.offset, layer.len)?;
                 if layer.meta.stack as usize != index {
@@ -659,7 +731,16 @@ pub fn encode_message_into(msg: &Message, out: &mut Vec<u8>) -> Result<(), IpcEr
                 put_u64(out, layer.offset);
                 put_u64(out, layer.len);
             }
-            (KIND_SCENE_ARENA, *epoch, *seq, layers.len() as u64, 0, 0, 0)
+            encode_damage_rects(out, damage);
+            (
+                KIND_SCENE_ARENA,
+                *epoch,
+                *seq,
+                layers.len() as u64,
+                damage.len() as u64,
+                0,
+                0,
+            )
         }
         Message::Capture {
             epoch,
@@ -762,8 +843,10 @@ pub fn encode_message_into(msg: &Message, out: &mut Vec<u8>) -> Result<(), IpcEr
             layer,
             offset,
             len,
+            damage,
         } => {
             validate_arena_slice(layer, *offset, *len)?;
+            validate_damage_rects(damage)?;
             put_u32(out, layer.width);
             put_u32(out, layer.height);
             put_i32(out, layer.x);
@@ -785,6 +868,7 @@ pub fn encode_message_into(msg: &Message, out: &mut Vec<u8>) -> Result<(), IpcEr
             put_u32(out, u32::from(layer.opacity));
             put_u64(out, *offset);
             put_u64(out, *len);
+            encode_damage_rects(out, damage);
             (
                 KIND_PRESENT_ARENA,
                 *epoch,
@@ -792,7 +876,7 @@ pub fn encode_message_into(msg: &Message, out: &mut Vec<u8>) -> Result<(), IpcEr
                 layer.surface.connection.0,
                 layer.surface.surface,
                 layer.generation,
-                0,
+                damage.len() as u64,
             )
         }
         Message::Remove {
@@ -925,10 +1009,12 @@ pub fn decode_message(
             Message::Hello { epoch, seq, layers }
         }
         KIND_PRESENT => {
-            if arg3 != 0 {
-                return Err(IpcError::Protocol("nonzero present field"));
+            let damage_count =
+                usize::try_from(arg3).map_err(|_| IpcError::Protocol("damage count"))?;
+            if damage_count > MAX_DAMAGE_RECTS {
+                return Err(IpcError::Protocol("too many damage rects"));
             }
-            if payload_len != PRESENT_PAYLOAD_LEN {
+            if payload_len != PRESENT_PAYLOAD_LEN + damage_count * DAMAGE_RECT_LEN {
                 return Err(IpcError::Protocol("present payload length"));
             }
             let width = payload.u32()?;
@@ -978,7 +1064,16 @@ pub fn decode_message(
                 opacity,
             };
             validate_layer_meta(&layer)?;
-            Message::Present { epoch, seq, layer }
+            let damage = decode_damage_rects(&mut payload, damage_count)?;
+            if payload.remaining() != 0 {
+                return Err(IpcError::Protocol("trailing present bytes"));
+            }
+            Message::Present {
+                epoch,
+                seq,
+                layer,
+                damage,
+            }
         }
         KIND_HELLO_ARENA => {
             if arg1 != 0 || arg2 != 0 || arg3 != 0 {
@@ -1008,14 +1103,19 @@ pub fn decode_message(
             Message::HelloArena { epoch, seq, layers }
         }
         KIND_SCENE => {
-            if arg1 != 0 || arg2 != 0 || arg3 != 0 {
+            if arg2 != 0 || arg3 != 0 {
                 return Err(IpcError::Protocol("nonzero scene fields"));
             }
             let count = usize::try_from(arg0).map_err(|_| IpcError::Protocol("layer count"))?;
             if count > MAX_LAYERS {
                 return Err(IpcError::Protocol("too many layers"));
             }
-            if payload_len != count * LAYER_RECORD_LEN {
+            let damage_count =
+                usize::try_from(arg1).map_err(|_| IpcError::Protocol("damage count"))?;
+            if damage_count > MAX_DAMAGE_RECTS {
+                return Err(IpcError::Protocol("too many damage rects"));
+            }
+            if payload_len != count * LAYER_RECORD_LEN + damage_count * DAMAGE_RECT_LEN {
                 return Err(IpcError::Protocol("scene payload length"));
             }
             let mut layers = Vec::with_capacity(count);
@@ -1026,20 +1126,31 @@ pub fn decode_message(
                 }
                 layers.push(meta);
             }
+            let damage = decode_damage_rects(&mut payload, damage_count)?;
             if payload.remaining() != 0 {
                 return Err(IpcError::Protocol("trailing scene bytes"));
             }
-            Message::Scene { epoch, seq, layers }
+            Message::Scene {
+                epoch,
+                seq,
+                layers,
+                damage,
+            }
         }
         KIND_SCENE_ARENA => {
-            if arg1 != 0 || arg2 != 0 || arg3 != 0 {
+            if arg2 != 0 || arg3 != 0 {
                 return Err(IpcError::Protocol("nonzero scene arena fields"));
             }
             let count = usize::try_from(arg0).map_err(|_| IpcError::Protocol("layer count"))?;
             if count > MAX_LAYERS {
                 return Err(IpcError::Protocol("too many layers"));
             }
-            if payload_len != count * ARENA_LAYER_RECORD_LEN {
+            let damage_count =
+                usize::try_from(arg1).map_err(|_| IpcError::Protocol("damage count"))?;
+            if damage_count > MAX_DAMAGE_RECTS {
+                return Err(IpcError::Protocol("too many damage rects"));
+            }
+            if payload_len != count * ARENA_LAYER_RECORD_LEN + damage_count * DAMAGE_RECT_LEN {
                 return Err(IpcError::Protocol("scene arena payload length"));
             }
             let mut layers = Vec::with_capacity(count);
@@ -1053,16 +1164,24 @@ pub fn decode_message(
                 validate_arena_slice(&meta, offset, len)?;
                 layers.push(ArenaLayer { meta, offset, len });
             }
+            let damage = decode_damage_rects(&mut payload, damage_count)?;
             if payload.remaining() != 0 {
                 return Err(IpcError::Protocol("trailing scene arena bytes"));
             }
-            Message::SceneArena { epoch, seq, layers }
+            Message::SceneArena {
+                epoch,
+                seq,
+                layers,
+                damage,
+            }
         }
         KIND_PRESENT_ARENA => {
-            if arg3 != 0 {
-                return Err(IpcError::Protocol("nonzero present arena field"));
+            let damage_count =
+                usize::try_from(arg3).map_err(|_| IpcError::Protocol("damage count"))?;
+            if damage_count > MAX_DAMAGE_RECTS {
+                return Err(IpcError::Protocol("too many damage rects"));
             }
-            if payload_len != PRESENT_ARENA_PAYLOAD_LEN {
+            if payload_len != PRESENT_ARENA_PAYLOAD_LEN + damage_count * DAMAGE_RECT_LEN {
                 return Err(IpcError::Protocol("present arena payload length"));
             }
             let width = payload.u32()?;
@@ -1114,12 +1233,17 @@ pub fn decode_message(
                 opacity,
             };
             validate_arena_slice(&layer, offset, len)?;
+            let damage = decode_damage_rects(&mut payload, damage_count)?;
+            if payload.remaining() != 0 {
+                return Err(IpcError::Protocol("trailing present arena bytes"));
+            }
             Message::PresentArena {
                 epoch,
                 seq,
                 layer,
                 offset,
                 len,
+                damage,
             }
         }
         KIND_REMOVE => {
@@ -1474,6 +1598,7 @@ mod tests {
             epoch: 1,
             seq: 2,
             layers: vec![meta(), LayerMeta { stack: 1, ..other }],
+            damage: Vec::new(),
         };
         let bytes = encode_message(&ordered).unwrap();
         let fd1 = rustix::fs::memfd_create("stack1", rustix::fs::MemfdFlags::CLOEXEC).unwrap();
@@ -1483,10 +1608,160 @@ mod tests {
             epoch: 1,
             seq: 2,
             layers: vec![meta(), other],
+            damage: Vec::new(),
         };
         assert!(matches!(
             encode_message(&wrong),
             Err(IpcError::Protocol("scene layer stack order mismatch"))
+        ));
+    }
+
+    #[test]
+    fn damage_rects_roundtrip_and_reject_malformed_or_oversized() {
+        let damage = vec![
+            IpcRect {
+                x: 1,
+                y: 2,
+                width: 3,
+                height: 4,
+            },
+            IpcRect {
+                x: -5,
+                y: 6,
+                width: 7,
+                height: 8,
+            },
+        ];
+        let present = Message::Present {
+            epoch: 1,
+            seq: 2,
+            layer: meta(),
+            damage: damage.clone(),
+        };
+        let bytes = encode_message(&present).unwrap();
+        let fd =
+            rustix::fs::memfd_create("damage-present", rustix::fs::MemfdFlags::CLOEXEC).unwrap();
+        let (decoded, _fds) = decode_message(&bytes, vec![fd]).unwrap();
+        assert_eq!(decoded, present);
+
+        let pixel_len = u64::from(meta().width * meta().height * 4);
+        let present_arena = Message::PresentArena {
+            epoch: 1,
+            seq: 3,
+            layer: meta(),
+            offset: ARENA_PAGE as u64,
+            len: pixel_len,
+            damage: damage.clone(),
+        };
+        let bytes = encode_message(&present_arena).unwrap();
+        let (decoded, _fds) = decode_message(&bytes, vec![]).unwrap();
+        assert_eq!(decoded, present_arena);
+
+        let scene = Message::Scene {
+            epoch: 1,
+            seq: 4,
+            layers: vec![meta()],
+            damage: damage.clone(),
+        };
+        let bytes = encode_message(&scene).unwrap();
+        let fd = rustix::fs::memfd_create("damage-scene", rustix::fs::MemfdFlags::CLOEXEC).unwrap();
+        let (decoded, _fds) = decode_message(&bytes, vec![fd]).unwrap();
+        assert_eq!(decoded, scene);
+
+        let scene_arena = Message::SceneArena {
+            epoch: 1,
+            seq: 5,
+            layers: vec![ArenaLayer {
+                meta: meta(),
+                offset: ARENA_PAGE as u64,
+                len: pixel_len,
+            }],
+            damage,
+        };
+        let bytes = encode_message(&scene_arena).unwrap();
+        let (decoded, _fds) = decode_message(&bytes, vec![]).unwrap();
+        assert_eq!(decoded, scene_arena);
+
+        let too_many: Vec<IpcRect> = (0..=MAX_DAMAGE_RECTS)
+            .map(|i| IpcRect {
+                x: i as i32,
+                y: 0,
+                width: 1,
+                height: 1,
+            })
+            .collect();
+        assert!(matches!(
+            encode_message(&Message::Present {
+                epoch: 1,
+                seq: 2,
+                layer: meta(),
+                damage: too_many,
+            }),
+            Err(IpcError::Protocol("too many damage rects"))
+        ));
+        for bad in [
+            IpcRect {
+                x: 0,
+                y: 0,
+                width: 0,
+                height: 1,
+            },
+            IpcRect {
+                x: 0,
+                y: 0,
+                width: 1,
+                height: 0,
+            },
+            IpcRect {
+                x: 0,
+                y: 0,
+                width: MAX_OUTPUT_DIM + 1,
+                height: 1,
+            },
+            IpcRect {
+                x: i32::MAX,
+                y: 0,
+                width: 1,
+                height: 1,
+            },
+        ] {
+            assert!(matches!(
+                encode_message(&Message::Scene {
+                    epoch: 1,
+                    seq: 2,
+                    layers: vec![meta()],
+                    damage: vec![bad],
+                }),
+                Err(IpcError::Protocol("invalid damage rect"))
+            ));
+        }
+
+        // Decode rejects an oversized damage count and a malformed rect field.
+        let present = Message::Present {
+            epoch: 1,
+            seq: 2,
+            layer: meta(),
+            damage: vec![IpcRect {
+                x: 1,
+                y: 2,
+                width: 3,
+                height: 4,
+            }],
+        };
+        let mut corrupt = encode_message(&present).unwrap();
+        let count_at = 48;
+        corrupt[count_at..count_at + 8]
+            .copy_from_slice(&((MAX_DAMAGE_RECTS + 1) as u64).to_le_bytes());
+        assert!(matches!(
+            decode_message(&corrupt, vec![]),
+            Err(IpcError::Protocol("too many damage rects"))
+        ));
+        let mut corrupt = encode_message(&present).unwrap();
+        let width_at = IPC_HEADER_LEN + PRESENT_PAYLOAD_LEN + 8;
+        corrupt[width_at..width_at + 4].copy_from_slice(&0u32.to_le_bytes());
+        assert!(matches!(
+            decode_message(&corrupt, vec![]),
+            Err(IpcError::Protocol("invalid damage rect"))
         ));
     }
 
@@ -1496,6 +1771,7 @@ mod tests {
             epoch: 7,
             seq: 9,
             layer: meta(),
+            damage: Vec::new(),
         };
         let bytes = encode_message(&msg).unwrap();
         assert_eq!(
@@ -1514,6 +1790,7 @@ mod tests {
             epoch: 5,
             seq: 6,
             layers: vec![meta()],
+            damage: Vec::new(),
         };
         let bytes = encode_message(&scene).unwrap();
         let fd =
@@ -1526,6 +1803,7 @@ mod tests {
             epoch: 5,
             seq: 7,
             layers: Vec::new(),
+            damage: Vec::new(),
         };
         let bytes = encode_message(&empty).unwrap();
         let (decoded, fds) = decode_message(&bytes, vec![]).unwrap();
@@ -1546,6 +1824,7 @@ mod tests {
                 offset: ARENA_PAGE as u64,
                 len: pixel_len,
             }],
+            damage: Vec::new(),
         };
         let bytes = encode_message(&arena).unwrap();
         let (decoded, fds) = decode_message(&bytes, vec![]).unwrap();
@@ -1563,6 +1842,7 @@ mod tests {
             layer: meta(),
             offset: ARENA_PAGE as u64,
             len: pixel_len,
+            damage: Vec::new(),
         };
         let bytes = encode_message(&present).unwrap();
         let (decoded, fds) = decode_message(&bytes, vec![]).unwrap();
@@ -1591,6 +1871,7 @@ mod tests {
                 layer: meta(),
                 offset: ARENA_PAGE as u64,
                 len: pixel_len - 1,
+                damage: Vec::new(),
             },
             Message::PresentArena {
                 epoch: 3,
@@ -1598,6 +1879,7 @@ mod tests {
                 layer: meta(),
                 offset: 1,
                 len: pixel_len,
+                damage: Vec::new(),
             },
             Message::PresentArena {
                 epoch: 3,
@@ -1605,6 +1887,7 @@ mod tests {
                 layer: meta(),
                 offset: MAX_ARENA_BYTES as u64,
                 len: pixel_len,
+                damage: Vec::new(),
             },
         ] {
             assert!(matches!(encode_message(&bad), Err(IpcError::Protocol(_))));
@@ -1696,6 +1979,7 @@ mod tests {
                 epoch: 1,
                 seq: 2,
                 layer: meta(),
+                damage: Vec::new(),
             })
             .unwrap(),
             encode_message(&Message::Remove {
@@ -1863,6 +2147,7 @@ mod tests {
             epoch: 1,
             seq: 1,
             layer: output_sized,
+            damage: Vec::new(),
         })
         .expect("output-sized layer metadata accepted");
         let file = std::fs::File::open("/dev/null").expect("open /dev/null");
@@ -1875,6 +2160,7 @@ mod tests {
                 epoch: 1,
                 seq: 1,
                 layer: output_sized,
+                damage: Vec::new(),
             }
         );
 
@@ -1895,6 +2181,7 @@ mod tests {
                     epoch: 1,
                     seq: 2,
                     layer: bad,
+                    damage: Vec::new(),
                 })
                 .is_err(),
                 "{width}x{height} layer accepted"

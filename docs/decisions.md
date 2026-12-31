@@ -18337,3 +18337,135 @@ integration or model is implemented.
   Hyprland differential claim is made. cgroup current/peak are reported side
   by side without equality claims; per-role sums are conservative maxima, not
   a simultaneous deployment peak.
+
+## D229 — Retain and propagate client damage through authority/IPC/worker composition
+
+- **Decision.** D229 completes D222 §D item 8 part 1: client `wl_surface`
+  damage is retained across surface commits, validated and bounded, mapped into
+  output coordinates and propagated over authority→worker IPC so the software
+  worker composes only the changed output pixels. Output writer / nested
+  presenter publication remains full-frame; partial publication is D230 and is
+  explicitly not claimed here.
+- **Client damage capture and retention.** `on_commit` no longer discards
+  `SurfaceAttributes.damage` (`take_surface_commit_state` in
+  `src/session/damage.rs` atomically takes buffer assignment, frame callbacks
+  and bounded damage). Positive surface/buffer damage rectangles are retained;
+  non-unity `buffer_scale`, non-normal `buffer_transform` or more than
+  `MAX_DAMAGE_RECTS=8` raw rectangles set `force_full` and conservatively damage
+  the full surface. The committed `SnapshotEntry.damage` is clipped to the
+  committed snapshot dimensions, bounded and merged (`normalize_surface_damage`);
+  a newly attached buffer with no supplied damage conservatively damages the
+  full surface. A same-buffer/no-damage commit creates no new snapshot/present
+  and therefore produces no damage. This applies to layer commits and xdg
+  toplevel/subsurface hierarchy commits (including synchronized staged
+  subsurfaces). The authority still copies the complete sealed snapshot and
+  releases the client SHM buffer only after the copy, so post-release client
+  overwrite safety and recovery semantics are unchanged; incremental snapshot
+  copies are not implemented or claimed.
+- **Bounds and geometry contract.** New pure `src/core/damage.rs` defines
+  `IpcRect{x:i32,y:i32,width:u32,height:u32}` and `MAX_DAMAGE_RECTS=8`.
+  `IpcRect::validate(MAX_OUTPUT_DIM)` rejects empty, oversized and out-of-range
+  rectangles (`width/height` must be 1..=8192; `|x|,|y| <= 4*8192`);
+  `clipped_to`, `union`, `bound_damage_rects`, `merge_damage_rects` and
+  `normalize_surface_damage` are checked/pure and merge overflow into one
+  conservative bounding rectangle. `map_surface_damage` maps surface-local
+  damage through the exact 1:1 placement `(x - src_x, y - src_y)`, intersects
+  with the layer content rectangle (`tile ∩ source extent ∩ clip`) and output,
+  and excludes compositor-drawn borders. `placement_eq` compares geometry,
+  tile/source origin, format, border, clip, dim and opacity;
+  `single_layer_damage`/`scene_damage_from` use the precise mapped hint only for
+  content-only updates with stable placement/order. New/removed layers,
+  geometry moves/resizes, border/opacity/clip/source/format changes and
+  dim-max changes fall back to full old/new layer rectangles (full output for
+  dim changes), relative order changes union all old/new layer rectangles, and
+  an empty/off-surface hint on changed content falls back to the full layer
+  rectangle. `scale_rect_outward` is a pure, unit-tested outward-rounding
+  scaling helper; runtime placement remains 1:1 and no runtime scaling transform
+  is claimed.
+- **IPC v10.** `IPC_VERSION` is 10. `Message::{Present,PresentArena,Scene,
+  SceneArena}` carry `damage: Vec<IpcRect>` with at most `MAX_DAMAGE_RECTS`
+  entries; each rect is 16 bytes (`i32 x, i32 y, u32 width, u32 height`)
+  appended after the existing payload. Present/PresentArena carry the count in
+  header arg3; Scene/SceneArena carry it in header arg1. Encode/decode validate
+  counts, rectangle bounds, exact payload length and trailing bytes;
+  `Hello`/`HelloArena` are unchanged and still trigger a full recompose.
+  The authority maintains `worker_sent_layers` per worker epoch as its shadow
+  of what the current worker was sent (cleared on worker retirement/kill,
+  lock fence and epoch change; updated only after enqueue/send succeeds;
+  removed on `Remove`). `send_present` derives damage with
+  `single_layer_damage`; `send_scene`/`send_scene_arena` use
+  `scene_metas_and_damage`/`scene_damage_from`; both copy and arena transports
+  carry the same bounded hints.
+- **Worker safe-hint composition.** `handle_present`/`handle_scene` and their
+  arena variants accept the hint. The worker treats it as a safe hint only:
+  it is validated and intersected with the output and the changed content
+  rectangle; invalid/empty/off-output hints fall back to the full changed
+  layer/old-new rectangles. Removals, geometry/style changes, order changes,
+  new layers and the first frame keep full old/new/order/full-output damage.
+  Occlusion skipping still requires a higher valid opaque XRGB layer to cover
+  the actual composed damage; covered updates skip publication as before.
+  `PresentedStats.composed_pixels` truthfully reports the post-occlusion,
+  post-fallback composed area. Worker recovery (`Hello`) still recomposes the
+  complete scene. The in-process benchmark presenter uses the same helpers.
+- **Non-changes / non-claims.** No output-writer or nested-presenter partial
+  publication is implemented (the output path still writes the complete
+  composed frame); no incremental snapshot copy; no GPU/accelerated-path damage
+  optimization (`gles_worker`/`drm_session_worker` parse the new fields but keep
+  their existing behavior); no diagnose schema change (`field_count=76`); no
+  new crate/dependency/package, no Lua file split or minification and no stock
+  Omarchy change.
+- **Measured pixel traffic (`perf-baseline-1798674993`).** Deterministic 40x30
+  client fixture with a 20x15 partial update at (5,4): client damage **300 px
+  / 1,200 B**; worker composed damage **300 px / 1,200 B** (composition
+  amplification **1.00x**); full sealed `snapshot_bytes_copied` **4,800 B**;
+  full output frame **76,800 px / 307,200 B** pixel payload plus 64 B header =
+  **307,264 B written per present** (full-frame publication remains);
+  full/composed ratio **256.00x**; nested presenter **NOT_MEASURED** (not active
+  in software-headless). The D217 baseline had 15,225 px / 60,900 B composed
+  damage for a 4,800 B client update; composition now tracks the changed
+  pixels, while publication amplification is explicitly left to D230.
+- **Validation (bounded lab, sequential, all oom_kill=0, swap 0, 2 CPUs,
+  256 PIDs).** `doctor-1798674411`/`doctor-1798675150` PASS;
+  `fmt-fix-1798675150`/`fmt-1798675156`/`clippy-1798675161` PASS; focused
+  `shell-1798675191` 18 damage lib tests; `shell-1798675190`
+  `partial_client_damage_is_propagated_and_byte_identical` 1/0 (copy + arena);
+  `shell-1798675223` perf pure test 1/0; `test-1798675224` **936 passed /
+  0 failed / 60 ignored across 68 blocks**; `perf-baseline-1798674993` PASS;
+  `working-day-court-1798675343`/`-1798675389` **34 PASS / 12 SKIP /
+  6 BLOCKED / 0 FAIL across 52**; `omarchy-court-1798675421` failed 9/1 on the
+  known pre-existing D144 transient shell helper-connection count
+  (`accepted_connections changed after recovery left 8 right 6`, active
+  connections unchanged), then `omarchy-court-1798675530`/`-1798675632`/
+  `-1798676053` **10/0** three consecutive passes; `usability-court-1798675726`
+  PASS; `lock-court-1798675740` 4/0; `lua-adapter-court-1798675745` 7/0;
+  `budget-1798675766` failed only `deployment_stripped_bytes` (6,447,392 B vs
+  6,388,800 B; `split_cpu_budget_5pct` is an informational metric that has
+  historically printed FAIL while `budget_verdict=PASS`); after the deliberate
+  measured ceiling revisions below, `budget-1798675989` PASS
+  (14 s, peak 522,092,544 B, oom_kill=0); `footprint-1798675986`
+  `budget_verdict=yes` (baseline RSS 5,032/6,144 KiB, peak 130,023,424 B,
+  `prod_diagnose_bytes=1815`, `field_count=76`, deps 64 normal / 70 all /
+  125 lock).
+- **Deliberate measured ceiling revisions (~2% headroom).**
+  `SOURCE_TOTAL_SLOC_BUDGET 49,650 -> 50,400` (49,391 measured);
+  `SOURCE_SESSION_MOD_MAX_RAW_LINES_BUDGET 6,920 -> 7,130` (`session/mod.rs`
+  raw 6,988; new damage code was placed in `src/session/damage.rs` and the
+  existing `software.rs` helpers, not hidden or excluded);
+  `RENDERER_SLOC_BUDGET 2,075 -> 2,345` (2,291 measured);
+  `DEPLOYMENT_SLOC_BUDGET 69,000 -> 70,050` (68,664 measured);
+  `BINARY_STRIPPED_BYTES_BUDGET 4,610,000 -> 4,692,000 B` (4,599,936
+  measured); `BINARY_UNSTRIPPED_BYTES_BUDGET 39,000,000 -> 39,600,000 B`
+  (diagnostic reference; 38,817,304 measured); `DEPLOYMENT_STRIPPED_BYTES_BUDGET
+  6,388,800 -> 6,576,000 B` (6,447,392 measured). The growth is the new bounded
+  damage validation/normalization/geometry/IPC/composition production code; no
+  code was moved out of a measured boundary or excluded, minified, compressed
+  or obfuscated, no dependency was added and no Lua file was split. `lab/run
+  doctor` now verifies Docker's page-rounded-down `memory.max` (4 KiB pages)
+  instead of expecting an unrounded byte count.
+- **Known limits.** Accepted damage is never trusted blindly: bounds, clipping
+  and conservative fallbacks protect against under-damage. The software worker
+  still copies the composed full frame to the output file on each present
+  (publication amplification remains open for D230); nested presenter,
+  GPU/DMA-BUF import, scaled runtime transforms, incremental retention of
+  shared snapshots, animations/blur/shadow damage expansion and paired
+  Hyprland comparisons are not addressed by this increment.

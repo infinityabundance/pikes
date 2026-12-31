@@ -21,11 +21,12 @@ use rustix::mm::{mmap, munmap, MapFlags, ProtFlags};
 
 use crate::arena::WorkerArenaMap;
 use crate::backend::software::{
-    compose_views_with_background, covered_by_opaque_layer, layer_rect, FrameComposer, LayerView,
-    Rect,
+    compose_views_with_background, covered_by_opaque_layer, layer_meta_content_eq, layer_rect,
+    placement_eq, sanitize_damage_hint, scene_changes, FrameComposer, LayerView, Rect,
 };
 use crate::core::{
-    capture_geometry_fits, capture_payload_bytes, SurfaceKey, MAX_CAPTURE_FILE_BYTES, MAX_LAYERS,
+    capture_geometry_fits, capture_payload_bytes, IpcRect, SurfaceKey, MAX_CAPTURE_FILE_BYTES,
+    MAX_LAYERS,
 };
 use crate::ipc::{
     recv_message_into, send_message_into, ArenaLayer, IpcError, LayerMeta, Message, PresentedStats,
@@ -640,11 +641,11 @@ impl Worker {
         next: Vec<ImportedLayer>,
         old_metas: &[LayerMeta],
         reused_layers: u32,
+        damage_hint: &[IpcRect],
     ) -> WorkerResult<Option<String>> {
-        let old_order: Vec<SurfaceKey> = old_metas.iter().map(|m| m.surface).collect();
-        let new_order: Vec<SurfaceKey> = next.iter().map(|l| l.meta.surface).collect();
-        let order_changed = old_order != new_order;
-        if !self.composer.initialized || order_changed {
+        let next_metas: Vec<LayerMeta> = next.iter().map(|layer| layer.meta).collect();
+        let changes = scene_changes(old_metas, &next_metas);
+        if !self.composer.initialized || changes.order_changed {
             self.layers = next;
             self.compose_full()?;
             let mut stats = PresentedStats::full_for(self.width, self.height);
@@ -652,29 +653,32 @@ impl Worker {
             return self.report_presentation(seq, stats);
         }
         let mut damage = Rect::EMPTY;
-        if old_metas.iter().map(|m| m.dim).max() != next.iter().map(|l| l.meta.dim).max() {
+        if changes.full_output {
             damage = Rect::from_xywh(0, 0, i64::from(self.width), i64::from(self.height));
-        }
-        for old in old_metas {
-            let same = next
-                .iter()
-                .find(|layer| layer.meta.surface == old.surface)
-                .is_some_and(|layer| meta_content_eq(old, &layer.meta));
-            if !same {
-                damage = damage.union(layer_rect(old));
+        } else {
+            for rect in &changes.fixed {
+                damage = damage.union(*rect);
             }
-        }
-        for layer in &next {
-            let same = old_metas
-                .iter()
-                .find(|old| old.surface == layer.meta.surface)
-                .is_some_and(|old| meta_content_eq(old, &layer.meta));
-            if !same {
-                damage = damage.union(layer_rect(&layer.meta));
+            if !changes.content_only.is_empty() {
+                let fallback = changes
+                    .content_only
+                    .iter()
+                    .fold(Rect::EMPTY, |acc, meta| acc.union(layer_rect(meta)));
+                match sanitize_damage_hint(damage_hint, self.width, self.height) {
+                    Some(hint) => {
+                        let clipped = hint.intersect(fallback);
+                        damage = damage.union(if clipped.is_empty() {
+                            fallback
+                        } else {
+                            clipped
+                        });
+                    }
+                    None => damage = damage.union(fallback),
+                }
             }
         }
         let damage = damage.clip_to(self.width, self.height);
-        if damage.is_empty() {
+        if damage.is_empty() || !changes.changed {
             self.layers = next;
             let stats = PresentedStats::skipped(reused_layers);
             return self.report_presentation(seq, stats);
@@ -686,7 +690,7 @@ impl Worker {
                 let same = old_metas
                     .iter()
                     .find(|old| old.surface == layer.meta.surface)
-                    .is_some_and(|old| meta_content_eq(old, &layer.meta));
+                    .is_some_and(|old| layer_meta_content_eq(old, &layer.meta));
                 if !same {
                     max_changed_new = Some(max_changed_new.map_or(index, |m| m.max(index)));
                 }
@@ -740,6 +744,7 @@ impl Worker {
         new_meta: LayerMeta,
         order_changed: bool,
         reused: bool,
+        damage_hint: &[IpcRect],
     ) -> WorkerResult<Option<String>> {
         let reused_layers = u32::from(reused);
         if !self.composer.initialized || order_changed {
@@ -758,7 +763,24 @@ impl Worker {
             .map(|meta| layer_rect(&meta))
             .unwrap_or(Rect::EMPTY);
         let new_rect = layer_rect(&new_meta);
-        let damage = old_rect.union(new_rect).clip_to(self.width, self.height);
+        let fallback = old_rect.union(new_rect).clip_to(self.width, self.height);
+        let content_only = old_meta.is_some_and(|old| placement_eq(&old, &new_meta));
+        let damage = if content_only {
+            let allowed = new_rect.clip_to(self.width, self.height);
+            match sanitize_damage_hint(damage_hint, self.width, self.height) {
+                Some(hint) => {
+                    let clipped = hint.intersect(allowed);
+                    if clipped.is_empty() {
+                        fallback
+                    } else {
+                        clipped
+                    }
+                }
+                None => fallback,
+            }
+        } else {
+            fallback
+        };
         if damage.is_empty() {
             let stats = PresentedStats::skipped(reused_layers);
             return self.report_presentation(seq, stats);
@@ -926,6 +948,7 @@ impl Worker {
         &mut self,
         seq: u64,
         metas: Vec<LayerMeta>,
+        damage: &[IpcRect],
         fds: Vec<OwnedFd>,
     ) -> WorkerResult<Option<String>> {
         self.fault.hit(FaultPoint::Recv, self.epoch)?;
@@ -959,13 +982,14 @@ impl Worker {
             }
         }
         self.fault.hit(FaultPoint::AfterImport, self.epoch)?;
-        self.finish_scene(seq, next, &old_metas, reused)
+        self.finish_scene(seq, next, &old_metas, reused, damage)
     }
 
     fn handle_scene_arena(
         &mut self,
         seq: u64,
         layers: Vec<ArenaLayer>,
+        damage: &[IpcRect],
         fds: Vec<OwnedFd>,
     ) -> WorkerResult<Option<String>> {
         self.fault.hit(FaultPoint::Recv, self.epoch)?;
@@ -1024,13 +1048,14 @@ impl Worker {
             }
         }
         self.fault.hit(FaultPoint::AfterImport, self.epoch)?;
-        self.finish_scene(seq, next, &old_metas, reused)
+        self.finish_scene(seq, next, &old_metas, reused, damage)
     }
 
     fn handle_present(
         &mut self,
         seq: u64,
         meta: LayerMeta,
+        damage: &[IpcRect],
         fds: Vec<OwnedFd>,
     ) -> WorkerResult<Option<String>> {
         self.fault.hit(FaultPoint::Recv, self.epoch)?;
@@ -1077,7 +1102,14 @@ impl Worker {
         }
         self.layers.insert(stack, layer);
         self.fault.hit(FaultPoint::AfterImport, self.epoch)?;
-        self.finish_single_update(seq, old_meta, meta, order_changed, content_unchanged)
+        self.finish_single_update(
+            seq,
+            old_meta,
+            meta,
+            order_changed,
+            content_unchanged,
+            damage,
+        )
     }
 
     fn handle_present_arena(
@@ -1086,6 +1118,7 @@ impl Worker {
         meta: LayerMeta,
         offset: u64,
         len: u64,
+        damage: &[IpcRect],
         fds: Vec<OwnedFd>,
     ) -> WorkerResult<Option<String>> {
         self.fault.hit(FaultPoint::Recv, self.epoch)?;
@@ -1144,7 +1177,7 @@ impl Worker {
         }
         self.layers.insert(stack, layer);
         self.fault.hit(FaultPoint::AfterImport, self.epoch)?;
-        self.finish_single_update(seq, old_meta, meta, order_changed, can_reuse)
+        self.finish_single_update(seq, old_meta, meta, order_changed, can_reuse, damage)
     }
 
     fn handle_remove(&mut self, seq: u64, surface: SurfaceKey) -> WorkerResult<()> {
@@ -1347,11 +1380,16 @@ impl Worker {
                     }
                     self.handle_hello(seq, layers, fds)?;
                 }
-                Message::Present { epoch, seq, layer } => {
+                Message::Present {
+                    epoch,
+                    seq,
+                    layer,
+                    damage,
+                } => {
                     if epoch != self.epoch {
                         return Err("present epoch mismatch".to_string());
                     }
-                    if self.handle_present(seq, layer, fds)?.is_some() {
+                    if self.handle_present(seq, layer, &damage, fds)?.is_some() {
                         return Ok(());
                     }
                 }
@@ -1367,30 +1405,44 @@ impl Worker {
                     layer,
                     offset,
                     len,
+                    damage,
                 } => {
                     if epoch != self.epoch {
                         return Err("present arena epoch mismatch".to_string());
                     }
                     if self
-                        .handle_present_arena(seq, layer, offset, len, fds)?
+                        .handle_present_arena(seq, layer, offset, len, &damage, fds)?
                         .is_some()
                     {
                         return Ok(());
                     }
                 }
-                Message::Scene { epoch, seq, layers } => {
+                Message::Scene {
+                    epoch,
+                    seq,
+                    layers,
+                    damage,
+                } => {
                     if epoch != self.epoch {
                         return Err("scene epoch mismatch".to_string());
                     }
-                    if self.handle_scene(seq, layers, fds)?.is_some() {
+                    if self.handle_scene(seq, layers, &damage, fds)?.is_some() {
                         return Ok(());
                     }
                 }
-                Message::SceneArena { epoch, seq, layers } => {
+                Message::SceneArena {
+                    epoch,
+                    seq,
+                    layers,
+                    damage,
+                } => {
                     if epoch != self.epoch {
                         return Err("scene arena epoch mismatch".to_string());
                     }
-                    if self.handle_scene_arena(seq, layers, fds)?.is_some() {
+                    if self
+                        .handle_scene_arena(seq, layers, &damage, fds)?
+                        .is_some()
+                    {
                         return Ok(());
                     }
                 }
@@ -1756,6 +1808,7 @@ mod tests {
             .handle_scene(
                 1,
                 vec![bottom, top],
+                &[],
                 vec![memfd_fd(&bottom_px), memfd_fd(&top_px)],
             )
             .expect("scene 1");
@@ -1803,6 +1856,7 @@ mod tests {
             .handle_scene(
                 3,
                 vec![bottom, top2],
+                &[],
                 vec![memfd_fd(&junk_bottom), memfd_fd(&top2_px)],
             )
             .expect("scene 2");
@@ -1835,6 +1889,7 @@ mod tests {
             .handle_scene(
                 4,
                 vec![bottom, top2],
+                &[],
                 vec![memfd_fd(&junk_bottom), memfd_fd(&top2_px)],
             )
             .expect("scene identical");
@@ -1853,6 +1908,7 @@ mod tests {
             .handle_scene(
                 5,
                 vec![top_low_stack, bottom_high_stack],
+                &[],
                 vec![memfd_fd(&top2_px), memfd_fd(&bottom_px)],
             )
             .expect("scene reordered");
@@ -1933,7 +1989,7 @@ mod tests {
         let layer = layer_meta(1, 303, 1, 10, 10, 64, 48, 0);
         let px = solid_pixels(&layer, [0x11, 0x22, 0x33, 0xFF]);
         worker
-            .handle_scene(1, vec![layer], vec![memfd_fd(&px)])
+            .handle_scene(1, vec![layer], &[], vec![memfd_fd(&px)])
             .expect("scene with presenter");
         let stats = recv_presented(&peer);
         assert!(stats.full_recompose);
@@ -1969,6 +2025,308 @@ mod tests {
         assert!(pumps.load(Ordering::Relaxed) >= 1);
     }
 
+    fn paint_rect(pixels: &mut [u8], width: u32, x: u32, y: u32, w: u32, h: u32, color: [u8; 4]) {
+        for oy in y..y + h {
+            for ox in x..x + w {
+                let index = ((oy * width + ox) * 4) as usize;
+                pixels[index..index + 4].copy_from_slice(&color);
+            }
+        }
+    }
+
+    #[test]
+    fn precise_content_damage_composes_only_damaged_pixels_and_matches_oracle() {
+        let (mut worker, peer) = make_worker();
+        let color_a = [0x20, 0x40, 0x60, 0xFF];
+        let color_b = [0x90, 0x30, 0x50, 0xFF];
+        let base = layer_meta(1, 100, 1, 10, 10, 40, 30, 0);
+        let px_a = solid_pixels(&base, color_a);
+        worker
+            .handle_scene(1, vec![base], &[], vec![memfd_fd(&px_a)])
+            .expect("initial scene");
+        let stats = recv_presented(&peer);
+        assert!(stats.full_recompose);
+
+        let mut px_b = px_a.clone();
+        paint_rect(&mut px_b, 40, 5, 4, 10, 10, color_b);
+        let meta_b = layer_meta(1, 101, 2, 10, 10, 40, 30, 0);
+        let hint = [IpcRect {
+            x: 15,
+            y: 14,
+            width: 10,
+            height: 10,
+        }];
+        worker
+            .handle_scene(2, vec![meta_b], &hint, vec![memfd_fd(&px_b)])
+            .expect("partial scene update");
+        let stats = recv_presented(&peer);
+        assert!(stats.damage_recompose);
+        assert_eq!(stats.composed_pixels, 10 * 10);
+        let (_, pixels) = output_frame(&worker);
+        let oracle = scalar_render(
+            OUTPUT_WIDTH,
+            OUTPUT_HEIGHT,
+            &[LayerPixels {
+                meta: meta_b,
+                pixels: px_b.clone(),
+            }],
+        );
+        assert_eq!(pixels, oracle);
+
+        // Empty precise damage on changed content falls back to the full layer
+        // rectangle and still matches the fresh full-composition oracle.
+        let mut px_c = px_b.clone();
+        paint_rect(&mut px_c, 40, 1, 1, 3, 3, color_a);
+        let meta_c = layer_meta(1, 102, 3, 10, 10, 40, 30, 0);
+        worker
+            .handle_scene(3, vec![meta_c], &[], vec![memfd_fd(&px_c)])
+            .expect("empty hint fallback");
+        let stats = recv_presented(&peer);
+        assert!(stats.damage_recompose);
+        assert_eq!(stats.composed_pixels, 40 * 30);
+        let (_, pixels) = output_frame(&worker);
+        let oracle = scalar_render(
+            OUTPUT_WIDTH,
+            OUTPUT_HEIGHT,
+            &[LayerPixels {
+                meta: meta_c,
+                pixels: px_c.clone(),
+            }],
+        );
+        assert_eq!(pixels, oracle);
+    }
+
+    #[test]
+    fn present_partial_damage_and_geometry_change_fallback_are_byte_identical() {
+        let (mut worker, peer) = make_worker();
+        let color_a = [0x11, 0x22, 0x33, 0xFF];
+        let color_b = [0x44, 0x55, 0x66, 0xFF];
+        let meta_a = layer_meta(1, 200, 1, 20, 20, 40, 30, 0);
+        let px_a = solid_pixels(&meta_a, color_a);
+        worker
+            .handle_present(1, meta_a, &[], vec![memfd_fd(&px_a)])
+            .expect("present initial");
+        let stats = recv_presented(&peer);
+        assert!(stats.full_recompose);
+
+        let mut px_b = px_a.clone();
+        paint_rect(&mut px_b, 40, 2, 3, 8, 6, color_b);
+        let meta_b = layer_meta(1, 201, 2, 20, 20, 40, 30, 0);
+        let hint = [IpcRect {
+            x: 22,
+            y: 23,
+            width: 8,
+            height: 6,
+        }];
+        worker
+            .handle_present(2, meta_b, &hint, vec![memfd_fd(&px_b)])
+            .expect("present partial");
+        let stats = recv_presented(&peer);
+        assert!(stats.damage_recompose);
+        assert_eq!(stats.composed_pixels, 8 * 6);
+        let (_, pixels) = output_frame(&worker);
+        let oracle = scalar_render(
+            OUTPUT_WIDTH,
+            OUTPUT_HEIGHT,
+            &[LayerPixels {
+                meta: meta_b,
+                pixels: px_b.clone(),
+            }],
+        );
+        assert_eq!(pixels, oracle);
+
+        // Geometry move ignores the precise hint and covers old + new rects.
+        let mut px_c = px_b.clone();
+        paint_rect(&mut px_c, 40, 0, 0, 4, 4, color_a);
+        let meta_c = layer_meta(1, 202, 3, 30, 25, 40, 30, 0);
+        let tiny = [IpcRect {
+            x: 30,
+            y: 25,
+            width: 4,
+            height: 4,
+        }];
+        worker
+            .handle_present(3, meta_c, &tiny, vec![memfd_fd(&px_c)])
+            .expect("present move");
+        let stats = recv_presented(&peer);
+        assert!(stats.damage_recompose);
+        // Old rect (20..60, 20..50) union new rect (30..70, 25..55).
+        assert_eq!(stats.composed_pixels, 50 * 35);
+        let (_, pixels) = output_frame(&worker);
+        let oracle = scalar_render(
+            OUTPUT_WIDTH,
+            OUTPUT_HEIGHT,
+            &[LayerPixels {
+                meta: meta_c,
+                pixels: px_c,
+            }],
+        );
+        assert_eq!(pixels, oracle);
+    }
+
+    #[test]
+    fn full_output_sized_layer_partial_damage_matches_oracle() {
+        let (mut worker, peer) = make_worker();
+        let color_a = [0x08, 0x10, 0x18, 0xFF];
+        let color_b = [0xA0, 0xB0, 0xC0, 0xFF];
+        let base = layer_meta(1, 300, 1, 0, 0, OUTPUT_WIDTH, OUTPUT_HEIGHT, 0);
+        let px_a = solid_pixels(&base, color_a);
+        worker
+            .handle_scene(1, vec![base], &[], vec![memfd_fd(&px_a)])
+            .expect("full initial");
+        let stats = recv_presented(&peer);
+        assert!(stats.full_recompose);
+        let mut px_b = px_a.clone();
+        paint_rect(&mut px_b, OUTPUT_WIDTH, 10, 20, 100, 80, color_b);
+        let meta_b = layer_meta(1, 301, 2, 0, 0, OUTPUT_WIDTH, OUTPUT_HEIGHT, 0);
+        worker
+            .handle_scene(
+                2,
+                vec![meta_b],
+                &[IpcRect {
+                    x: 10,
+                    y: 20,
+                    width: 100,
+                    height: 80,
+                }],
+                vec![memfd_fd(&px_b)],
+            )
+            .expect("full layer partial damage");
+        let stats = recv_presented(&peer);
+        assert!(stats.damage_recompose);
+        assert_eq!(stats.composed_pixels, 100 * 80);
+        let (_, pixels) = output_frame(&worker);
+        let oracle = scalar_render(
+            OUTPUT_WIDTH,
+            OUTPUT_HEIGHT,
+            &[LayerPixels {
+                meta: meta_b,
+                pixels: px_b,
+            }],
+        );
+        assert_eq!(pixels, oracle);
+    }
+
+    #[test]
+    fn scene_sequence_partial_occlusion_removal_move_and_recovery_oracle() {
+        let (mut worker, peer) = make_worker();
+        let bottom_a = [0x10, 0x20, 0x30, 0xFF];
+        let bottom_b = [0x40, 0x50, 0x60, 0xFF];
+        let top_color = [0xF0, 0xE0, 0xD0, 0xFF];
+        let bottom = layer_meta(1, 400, 1, 10, 10, 40, 30, 0);
+        let bottom_a_px = solid_pixels(&bottom, bottom_a);
+        worker
+            .handle_scene(1, vec![bottom], &[], vec![memfd_fd(&bottom_a_px)])
+            .expect("scene bottom");
+        assert!(recv_presented(&peer).full_recompose);
+
+        // Add an opaque top layer fully covering bottom.
+        let top = layer_meta(2, 401, 1, 0, 0, 80, 60, 1);
+        let top_px = solid_pixels(&top, top_color);
+        worker
+            .handle_scene(
+                2,
+                vec![bottom, top],
+                &[],
+                vec![memfd_fd(&bottom_a_px), memfd_fd(&top_px)],
+            )
+            .expect("scene add top");
+        let stats = recv_presented(&peer);
+        assert!(stats.damage_recompose);
+        assert_eq!(stats.composed_pixels, 80 * 60);
+        let (hdr_covered, covered_pixels) = output_frame(&worker);
+
+        // Content-only update entirely under the opaque top layer is skipped.
+        let mut bottom_b_px = bottom_a_px.clone();
+        paint_rect(&mut bottom_b_px, 40, 5, 5, 10, 10, bottom_b);
+        let bottom_b = layer_meta(1, 402, 2, 10, 10, 40, 30, 0);
+        worker
+            .handle_scene(
+                3,
+                vec![bottom_b, top],
+                &[IpcRect {
+                    x: 15,
+                    y: 15,
+                    width: 10,
+                    height: 10,
+                }],
+                vec![memfd_fd(&bottom_b_px), memfd_fd(&top_px)],
+            )
+            .expect("scene occluded partial");
+        let stats = recv_presented(&peer);
+        assert!(stats.skipped_compose);
+        assert_eq!(stats.composed_pixels, 0);
+        let (hdr_after_hidden, pixels_after_hidden) = output_frame(&worker);
+        assert_eq!(hdr_after_hidden.seq, hdr_covered.seq);
+        assert_eq!(pixels_after_hidden, covered_pixels);
+
+        // Removal reveals the updated bottom; damage covers the old top rect.
+        worker
+            .handle_scene(
+                4,
+                vec![bottom_b],
+                &[IpcRect {
+                    x: 0,
+                    y: 0,
+                    width: 80,
+                    height: 60,
+                }],
+                vec![memfd_fd(&bottom_b_px)],
+            )
+            .expect("scene remove top");
+        let stats = recv_presented(&peer);
+        assert!(stats.damage_recompose);
+        assert_eq!(stats.composed_pixels, 80 * 60);
+        let oracle_layers = [LayerPixels {
+            meta: bottom_b,
+            pixels: bottom_b_px.clone(),
+        }];
+        let mut oracle = scalar_render(OUTPUT_WIDTH, OUTPUT_HEIGHT, &oracle_layers);
+        let (_, pixels) = output_frame(&worker);
+        assert_eq!(pixels, oracle);
+
+        // Move the layer: old/new rect union, byte-identical to fresh compose.
+        let mut moved_px = bottom_b_px.clone();
+        paint_rect(&mut moved_px, 40, 0, 0, 6, 6, bottom_a);
+        let moved = layer_meta(1, 403, 3, 120, 70, 40, 30, 0);
+        worker
+            .handle_scene(
+                5,
+                vec![moved],
+                &[IpcRect {
+                    x: 120,
+                    y: 70,
+                    width: 6,
+                    height: 6,
+                }],
+                vec![memfd_fd(&moved_px)],
+            )
+            .expect("scene move");
+        let stats = recv_presented(&peer);
+        assert!(stats.damage_recompose);
+        // Old (10..50,10..40) union new (120..160,70..100) as a bounded rect.
+        assert_eq!(stats.composed_pixels, 150 * 90);
+        oracle = scalar_render(
+            OUTPUT_WIDTH,
+            OUTPUT_HEIGHT,
+            &[LayerPixels {
+                meta: moved,
+                pixels: moved_px.clone(),
+            }],
+        );
+        let (_, pixels) = output_frame(&worker);
+        assert_eq!(pixels, oracle);
+
+        // Worker recovery (Hello) restores the full scene with the same pixels.
+        worker
+            .handle_hello(6, vec![moved], vec![memfd_fd(&moved_px)])
+            .expect("hello recovery");
+        let stats = recv_presented(&peer);
+        assert!(stats.full_recompose);
+        let (_, pixels) = output_frame(&worker);
+        assert_eq!(pixels, oracle);
+    }
+
     #[test]
     fn present_places_layers_at_authority_stack_index_and_skips_identical() {
         let (mut worker, peer) = make_worker();
@@ -1977,7 +2335,7 @@ mod tests {
         let top = layer_meta(1, 202, 1, 20, 20, 40, 40, 0);
         let top_px = solid_pixels(&top, [0xD0, 0xE0, 0xF0, 0xFF]);
         worker
-            .handle_present(1, top, vec![memfd_fd(&top_px)])
+            .handle_present(1, top, &[], vec![memfd_fd(&top_px)])
             .expect("present top");
         let stats = recv_presented(&peer);
         assert!(stats.full_recompose);
@@ -1987,7 +2345,7 @@ mod tests {
         // placed explicitly rather than sorted by surface id.
         let top_at = LayerMeta { stack: 1, ..top };
         worker
-            .handle_present(2, bottom, vec![memfd_fd(&bottom_px)])
+            .handle_present(2, bottom, &[], vec![memfd_fd(&bottom_px)])
             .expect("present bottom");
         let stats = recv_presented(&peer);
         assert!(stats.damage_recompose);
@@ -2014,7 +2372,7 @@ mod tests {
         let (hdr_before, pixels_before) = output_frame(&worker);
         let junk = solid_pixels(&top_at, [0x01, 0x02, 0x03, 0xFF]);
         worker
-            .handle_present(3, top_at, vec![memfd_fd(&junk)])
+            .handle_present(3, top_at, &[], vec![memfd_fd(&junk)])
             .expect("identical present");
         let stats = recv_presented(&peer);
         assert!(stats.skipped_compose);

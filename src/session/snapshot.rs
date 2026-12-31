@@ -280,6 +280,7 @@ impl SessionState {
             width,
             height,
             format,
+            damage: Vec::new(),
             sent_epochs: BTreeSet::new(),
         })
     }
@@ -377,6 +378,7 @@ impl SessionState {
                 width,
                 height,
                 format: PixelFormat::Xrgb8888,
+                damage: Vec::new(),
                 sent_epochs: BTreeSet::new(),
             },
         );

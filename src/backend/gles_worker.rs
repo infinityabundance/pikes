@@ -969,7 +969,9 @@ impl GlesWorker {
                     }
                     self.handle_hello(seq, layers, fds)?;
                 }
-                Message::Present { epoch, seq, layer } => {
+                Message::Present {
+                    epoch, seq, layer, ..
+                } => {
                     if epoch != self.epoch {
                         return Err("present epoch mismatch".to_string());
                     }
@@ -989,6 +991,7 @@ impl GlesWorker {
                     layer,
                     offset,
                     len,
+                    ..
                 } => {
                     if epoch != self.epoch {
                         return Err("present arena epoch mismatch".to_string());
@@ -1000,7 +1003,9 @@ impl GlesWorker {
                         return Ok(());
                     }
                 }
-                Message::Scene { epoch, seq, layers } => {
+                Message::Scene {
+                    epoch, seq, layers, ..
+                } => {
                     if epoch != self.epoch {
                         return Err("scene epoch mismatch".to_string());
                     }
@@ -1008,7 +1013,9 @@ impl GlesWorker {
                         return Ok(());
                     }
                 }
-                Message::SceneArena { epoch, seq, layers } => {
+                Message::SceneArena {
+                    epoch, seq, layers, ..
+                } => {
                     if epoch != self.epoch {
                         return Err("scene arena epoch mismatch".to_string());
                     }

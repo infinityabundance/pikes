@@ -3,7 +3,10 @@
 //! change).
 
 use super::*;
-use crate::backend::software::{covered_by_opaque_layer, layer_rect, LayerView, Rect};
+use crate::backend::software::{
+    covered_by_opaque_layer, layer_meta_content_eq, layer_rect, sanitize_damage_hint,
+    scene_changes, scene_damage_from, single_layer_damage, LayerView, Rect,
+};
 
 #[derive(Clone)]
 pub(super) enum InProcessRenderOp {
@@ -14,19 +17,7 @@ pub(super) enum InProcessRenderOp {
 }
 
 pub(super) fn in_process_meta_eq(a: &LayerMeta, b: &LayerMeta) -> bool {
-    a.surface == b.surface
-        && a.snapshot == b.snapshot
-        && a.generation == b.generation
-        && a.width == b.width
-        && a.height == b.height
-        && a.x == b.x
-        && a.y == b.y
-        && a.tile_width == b.tile_width
-        && a.tile_height == b.tile_height
-        && a.format == b.format
-        && a.border == b.border
-        && a.dim == b.dim
-        && a.opacity == b.opacity
+    layer_meta_content_eq(a, b)
 }
 
 pub(super) fn in_process_reused_layers(old: &[LayerMeta], next: &[LayerMeta]) -> u32 {
@@ -115,35 +106,21 @@ impl SessionState {
                     }
                     InProcessRenderOp::Scene(_) => {
                         let reused = in_process_reused_layers(&old_metas, &new_metas);
-                        let old_order: Vec<SurfaceKey> =
-                            old_metas.iter().map(|meta| meta.surface).collect();
-                        let new_order: Vec<SurfaceKey> =
-                            new_metas.iter().map(|meta| meta.surface).collect();
-                        if !composer.initialized || old_order != new_order {
+                        let changes = scene_changes(&old_metas, &new_metas);
+                        if !composer.initialized || changes.order_changed {
                             ok = composer.full(width, height, &views);
                             stats = PresentedStats::full_for(width, height);
                             stats.reused_layers = reused;
                         } else {
-                            let mut damage = Rect::EMPTY;
-                            for old in &old_metas {
-                                let same = new_metas
-                                    .iter()
-                                    .find(|layer| layer.surface == old.surface)
-                                    .is_some_and(|layer| in_process_meta_eq(old, layer));
-                                if !same {
-                                    damage = damage.union(layer_rect(old));
-                                }
-                            }
-                            for layer in &new_metas {
-                                let same = old_metas
-                                    .iter()
-                                    .find(|old| old.surface == layer.surface)
-                                    .is_some_and(|old| in_process_meta_eq(old, layer));
-                                if !same {
-                                    damage = damage.union(layer_rect(layer));
-                                }
-                            }
-                            let damage = damage.clip_to(width, height);
+                            let damage_rects = scene_damage_from(
+                                &old_metas,
+                                &new_metas,
+                                |meta| self.snapshot_damage_for(meta),
+                                width,
+                                height,
+                            );
+                            let damage = sanitize_damage_hint(&damage_rects, width, height)
+                                .unwrap_or(Rect::EMPTY);
                             if damage.is_empty() {
                                 publish = false;
                                 stats = PresentedStats::skipped(reused);
@@ -222,13 +199,26 @@ impl SessionState {
                             publish = false;
                             stats = PresentedStats::skipped(reused);
                         } else {
-                            let old_rect = old_meta
-                                .map(|meta| layer_rect(&meta))
+                            let damage_rects = match new_meta {
+                                Some(meta) => single_layer_damage(
+                                    old_meta.as_ref(),
+                                    &meta,
+                                    &self.snapshot_damage_for(&meta),
+                                    width,
+                                    height,
+                                ),
+                                None => old_meta
+                                    .map(|meta| layer_rect(&meta))
+                                    .and_then(|rect| {
+                                        crate::core::IpcRect::from_xyxy(
+                                            rect.x0, rect.y0, rect.x1, rect.y1,
+                                        )
+                                    })
+                                    .into_iter()
+                                    .collect(),
+                            };
+                            let damage = sanitize_damage_hint(&damage_rects, width, height)
                                 .unwrap_or(Rect::EMPTY);
-                            let new_rect = new_meta
-                                .map(|meta| layer_rect(&meta))
-                                .unwrap_or(Rect::EMPTY);
-                            let damage = old_rect.union(new_rect).clip_to(width, height);
                             if damage.is_empty() {
                                 publish = false;
                                 stats = PresentedStats::skipped(reused);

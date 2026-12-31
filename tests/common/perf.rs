@@ -172,12 +172,16 @@ pub fn summarize_ns(samples_ns: &[u64]) -> TimingStats {
 
 /// Observable partial-damage vs full-frame pixel-traffic baseline.
 ///
-/// `damage_pixels` is the worker's recomposed damage rectangle area reported by
-/// `worker_composed_pixels`. The software output path still publishes the full
-/// composed framebuffer (`write_output_frame` -> `FrameWriterState::write_frame`),
-/// so the full-frame bytes are derived from the fixed output geometry.
+/// `client_damage_pixels` is the client-supplied damaged area mapped into
+/// output coordinates; `damage_pixels` (composed damage) is the worker's real
+/// recomposed area reported by `worker_composed_pixels`. The software output
+/// path still publishes the full composed framebuffer (`write_output_frame` ->
+/// `FrameWriterState::write_frame`), so the full-frame bytes are derived from
+/// the fixed output geometry (D230 output publication remains open).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PixelTrafficBaseline {
+    pub client_damage_pixels: u64,
+    pub client_damage_bytes: u64,
     pub damage_pixels: u64,
     pub damage_bytes: u64,
     pub snapshot_bytes_copied: u64,
@@ -187,7 +191,8 @@ pub struct PixelTrafficBaseline {
 }
 
 pub fn pixel_traffic_baseline(
-    damage_pixels: u64,
+    client_damage_pixels: u64,
+    composed_damage_pixels: u64,
     snapshot_bytes_copied: u64,
     width: u32,
     height: u32,
@@ -201,11 +206,16 @@ pub fn pixel_traffic_baseline(
     let full_frame_write_bytes = full_frame_pixel_bytes
         .checked_add(OUTPUT_HEADER_BYTES)
         .ok_or_else(|| "output header byte overflow".to_string())?;
-    let damage_bytes = damage_pixels
+    let client_damage_bytes = client_damage_pixels
+        .checked_mul(4)
+        .ok_or_else(|| "client damage byte overflow".to_string())?;
+    let damage_bytes = composed_damage_pixels
         .checked_mul(4)
         .ok_or_else(|| "damage byte overflow".to_string())?;
     Ok(PixelTrafficBaseline {
-        damage_pixels,
+        client_damage_pixels,
+        client_damage_bytes,
+        damage_pixels: composed_damage_pixels,
         damage_bytes,
         snapshot_bytes_copied,
         full_frame_pixels,
@@ -220,6 +230,16 @@ pub fn pixel_traffic_ratio(baseline: &PixelTrafficBaseline) -> f64 {
         0.0
     } else {
         baseline.full_frame_pixel_bytes as f64 / baseline.damage_bytes as f64
+    }
+}
+
+/// Ratio of composed damage pixels to client-damaged pixels (1.0 = no
+/// composition amplification). Zero client damage yields 0.0.
+pub fn composition_amplification(baseline: &PixelTrafficBaseline) -> f64 {
+    if baseline.client_damage_pixels == 0 {
+        0.0
+    } else {
+        baseline.damage_pixels as f64 / baseline.client_damage_pixels as f64
     }
 }
 

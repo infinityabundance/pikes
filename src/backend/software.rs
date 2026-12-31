@@ -1,7 +1,8 @@
 //! Deterministic software composition for the M0 headless worker.
 #![deny(unsafe_code)]
 
-use crate::core::PixelFormat;
+use crate::core::damage::bound_damage_rects;
+use crate::core::{IpcRect, PixelFormat, MAX_DAMAGE_RECTS, MAX_OUTPUT_DIM};
 use crate::ipc::LayerMeta;
 
 /// Background fill (B, G, R, X) in XRGB8888 little-endian byte layout.
@@ -340,6 +341,238 @@ fn composite_border_in_region(
             blend_solid_in_region(out, width, band, color, meta.opacity);
         }
     }
+}
+
+fn rect_to_ipc(rect: Rect) -> Option<IpcRect> {
+    IpcRect::from_xyxy(rect.x0, rect.y0, rect.x1, rect.y1)
+}
+
+fn rects_to_bounded_ipc(rects: &[Rect], width: u32, height: u32) -> Vec<IpcRect> {
+    let mut out = Vec::with_capacity(rects.len().min(MAX_DAMAGE_RECTS));
+    for rect in rects {
+        if let Some(rect) = rect_to_ipc(rect.clip_to(width, height)) {
+            out.push(rect);
+        }
+    }
+    bound_damage_rects(out)
+}
+
+/// Validate and union an output-space damage hint, clipped to the output.
+/// Returns `None` when the hint is empty, malformed or entirely off-output.
+pub fn sanitize_damage_hint(damage: &[IpcRect], width: u32, height: u32) -> Option<Rect> {
+    if damage.is_empty() {
+        return None;
+    }
+    let mut out = Rect::EMPTY;
+    for rect in damage {
+        if !rect.validate(MAX_OUTPUT_DIM) {
+            return None;
+        }
+        let rect = Rect::from_xywh(
+            i64::from(rect.x),
+            i64::from(rect.y),
+            i64::from(rect.width),
+            i64::from(rect.height),
+        )
+        .clip_to(width, height);
+        if !rect.is_empty() {
+            out = out.union(rect);
+        }
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+/// Map validated surface-local client damage into output coordinates through
+/// the exact layer placement the compositor renders with: source origin
+/// `(x - src_x, y - src_y)`, 1:1 source pixels, clipped by the layer content
+/// rectangle (tile, source extent and optional destination clip) and output.
+/// Solid border pixels are compositor decoration, not client content.
+pub fn map_surface_damage(
+    meta: &LayerMeta,
+    damage: &[IpcRect],
+    width: u32,
+    height: u32,
+) -> Vec<IpcRect> {
+    if meta.width == 0 || meta.height == 0 || damage.is_empty() {
+        return Vec::new();
+    }
+    let content = content_rect(meta);
+    let output = Rect::from_xywh(0, 0, i64::from(width), i64::from(height));
+    let origin_x = i64::from(meta.x) - i64::from(meta.src_x);
+    let origin_y = i64::from(meta.y) - i64::from(meta.src_y);
+    let mut out = Vec::with_capacity(damage.len().min(MAX_DAMAGE_RECTS));
+    for rect in damage {
+        let Some(surface) = rect.clipped_to(meta.width, meta.height) else {
+            continue;
+        };
+        let mapped = Rect::from_xywh(
+            origin_x.saturating_add(i64::from(surface.x)),
+            origin_y.saturating_add(i64::from(surface.y)),
+            i64::from(surface.width),
+            i64::from(surface.height),
+        )
+        .intersect(content)
+        .intersect(output);
+        if let Some(rect) = rect_to_ipc(mapped) {
+            out.push(rect);
+        }
+    }
+    bound_damage_rects(out)
+}
+
+/// True when two layer metas have identical placement and presentation style.
+/// Snapshot identity, generation and stack index are compared separately.
+pub fn placement_eq(a: &LayerMeta, b: &LayerMeta) -> bool {
+    a.surface == b.surface
+        && a.width == b.width
+        && a.height == b.height
+        && a.x == b.x
+        && a.y == b.y
+        && a.tile_width == b.tile_width
+        && a.tile_height == b.tile_height
+        && a.format == b.format
+        && a.border == b.border
+        && a.src_x == b.src_x
+        && a.src_y == b.src_y
+        && a.clip == b.clip
+        && a.dim == b.dim
+        && a.opacity == b.opacity
+}
+
+/// True when two layer metas describe identical content and placement (stack
+/// index excluded; scene order is tracked separately).
+pub fn layer_meta_content_eq(a: &LayerMeta, b: &LayerMeta) -> bool {
+    a.surface == b.surface
+        && a.snapshot == b.snapshot
+        && a.generation == b.generation
+        && placement_eq(a, b)
+}
+
+/// Result of comparing two ordered visible scenes for damage derivation.
+#[derive(Clone, Debug, Default)]
+pub struct SceneChanges {
+    /// Relative order of surfaces present in both scenes changed.
+    pub order_changed: bool,
+    /// Layer dim maximum changed (affects the whole background).
+    pub full_output: bool,
+    /// Old/new layer rectangles for removals, additions and placement/style
+    /// changes (including border, opacity, clip and geometry).
+    pub fixed: Vec<Rect>,
+    /// Layers whose placement is stable and only snapshot content changed.
+    pub content_only: Vec<LayerMeta>,
+    pub changed: bool,
+}
+
+/// Compare old/new ordered scenes and classify each change. Relative order
+/// ignores additions/removals (those are fixed damage rectangles), matching the
+/// worker's scene damage contract.
+pub fn scene_changes(old: &[LayerMeta], new: &[LayerMeta]) -> SceneChanges {
+    let mut changes = SceneChanges::default();
+    let old_common: Vec<_> = old
+        .iter()
+        .filter(|o| new.iter().any(|n| n.surface == o.surface))
+        .map(|o| o.surface)
+        .collect();
+    let new_common: Vec<_> = new
+        .iter()
+        .filter(|n| old.iter().any(|o| o.surface == n.surface))
+        .map(|n| n.surface)
+        .collect();
+    changes.order_changed = old_common != new_common;
+    let old_dim = old.iter().map(|layer| layer.dim).max();
+    let new_dim = new.iter().map(|layer| layer.dim).max();
+    changes.full_output = old_dim != new_dim;
+    for old_layer in old {
+        if !new.iter().any(|n| n.surface == old_layer.surface) {
+            changes.fixed.push(layer_rect(old_layer));
+        }
+    }
+    for new_layer in new {
+        match old.iter().find(|o| o.surface == new_layer.surface) {
+            None => changes.fixed.push(layer_rect(new_layer)),
+            Some(old_layer) if layer_meta_content_eq(old_layer, new_layer) => {}
+            Some(old_layer) if placement_eq(old_layer, new_layer) => {
+                changes.content_only.push(*new_layer);
+            }
+            Some(old_layer) => {
+                changes.fixed.push(layer_rect(old_layer));
+                changes.fixed.push(layer_rect(new_layer));
+            }
+        }
+    }
+    changes.changed = changes.order_changed
+        || changes.full_output
+        || !changes.fixed.is_empty()
+        || !changes.content_only.is_empty();
+    changes
+}
+
+/// Output-space damage for one present/scene layer. Content-only updates use
+/// the mapped client damage; anything else (new layer, geometry, border,
+/// opacity, clip or source change, or an empty mapped damage set) falls back
+/// to the full old/new layer rectangle union.
+pub fn single_layer_damage(
+    old: Option<&LayerMeta>,
+    new: &LayerMeta,
+    surface_damage: &[IpcRect],
+    width: u32,
+    height: u32,
+) -> Vec<IpcRect> {
+    if let Some(old) = old {
+        if layer_meta_content_eq(old, new) {
+            return Vec::new();
+        }
+        if placement_eq(old, new) {
+            let mapped = map_surface_damage(new, surface_damage, width, height);
+            if !mapped.is_empty() {
+                return mapped;
+            }
+        }
+        return rects_to_bounded_ipc(&[layer_rect(old), layer_rect(new)], width, height);
+    }
+    rects_to_bounded_ipc(&[layer_rect(new)], width, height)
+}
+
+/// Output-space damage for a complete scene update given per-snapshot surface
+/// damage. Removals and placement changes always keep full old/new rectangles;
+/// order changes and dim-max changes fall back to a complete conservative set.
+pub fn scene_damage_from<F>(
+    old: &[LayerMeta],
+    new: &[LayerMeta],
+    damage_for: F,
+    width: u32,
+    height: u32,
+) -> Vec<IpcRect>
+where
+    F: Fn(&LayerMeta) -> Vec<IpcRect>,
+{
+    let changes = scene_changes(old, new);
+    if !changes.changed {
+        return Vec::new();
+    }
+    if changes.order_changed {
+        let mut rects = Vec::with_capacity(old.len() + new.len());
+        rects.extend(old.iter().map(layer_rect));
+        rects.extend(new.iter().map(layer_rect));
+        return rects_to_bounded_ipc(&rects, width, height);
+    }
+    if changes.full_output {
+        return rects_to_bounded_ipc(
+            &[Rect::from_xywh(0, 0, i64::from(width), i64::from(height))],
+            width,
+            height,
+        );
+    }
+    let mut out = rects_to_bounded_ipc(&changes.fixed, width, height);
+    for layer in &changes.content_only {
+        let mapped = map_surface_damage(layer, &damage_for(layer), width, height);
+        if mapped.is_empty() {
+            out.extend(rects_to_bounded_ipc(&[layer_rect(layer)], width, height));
+        } else {
+            out.extend(mapped);
+        }
+    }
+    bound_damage_rects(out)
 }
 
 /// Safe sufficient occlusion test: true only when some layer in `higher`
@@ -1897,5 +2130,143 @@ pub(crate) mod tests {
             Some(58_982_400)
         );
         assert!(crate::core::output_frame_fits(5120, 2880));
+    }
+
+    fn ipc(x: i32, y: i32, width: u32, height: u32) -> IpcRect {
+        IpcRect {
+            x,
+            y,
+            width,
+            height,
+        }
+    }
+
+    #[test]
+    fn surface_damage_mapping_respects_origin_clip_tile_and_border() {
+        let mut m = meta(50, 40, 40, 30, PixelFormat::Xrgb8888);
+        m.src_x = 5;
+        m.src_y = 3;
+        m.border.width = 2;
+        // Surface (10,5,4,6) maps to output (45+10, 37+5, 4, 6).
+        assert_eq!(
+            map_surface_damage(&m, &[ipc(10, 5, 4, 6)], 320, 240),
+            vec![ipc(55, 42, 4, 6)]
+        );
+        // Source extent/tile clip trims damage reaching past the exposed tile.
+        assert_eq!(
+            map_surface_damage(&m, &[ipc(38, 0, 5, 30)], 320, 240),
+            vec![ipc(83, 40, 2, 27)]
+        );
+        // Negative surface coordinates clip to the buffer origin first.
+        let mut unshifted = m;
+        unshifted.src_x = 0;
+        unshifted.src_y = 0;
+        assert_eq!(
+            map_surface_damage(&unshifted, &[ipc(-10, -10, 14, 14)], 320, 240),
+            vec![ipc(50, 40, 4, 4)]
+        );
+        // Destination clip and output bounds both clip the mapped rectangle.
+        m.clip = ClipRect {
+            x: 60,
+            y: 45,
+            width: 10,
+            height: 10,
+        };
+        assert_eq!(
+            map_surface_damage(&m, &[ipc(10, 5, 20, 20)], 320, 240),
+            vec![ipc(60, 45, 10, 10)]
+        );
+        assert_eq!(
+            map_surface_damage(&m, &[ipc(10, 5, 20, 20)], 65, 50),
+            vec![ipc(60, 45, 5, 5)]
+        );
+        // A tile smaller than the source clips the 1:1 mapped damage and never
+        // expands the border ring.
+        m.clip = ClipRect::NONE;
+        m.tile_width = 20;
+        assert_eq!(
+            map_surface_damage(&m, &[ipc(10, 5, 20, 20)], 320, 240),
+            vec![ipc(55, 42, 15, 20)]
+        );
+        // Empty and fully off-output damage map to nothing.
+        assert!(map_surface_damage(&m, &[], 320, 240).is_empty());
+        assert!(map_surface_damage(&m, &[ipc(38, 0, 5, 30)], 320, 240).is_empty());
+    }
+
+    #[test]
+    fn damage_helpers_fall_back_for_placement_style_removal_and_order_changes() {
+        let a = meta(0, 0, 40, 30, PixelFormat::Xrgb8888);
+        let mut b = a;
+        b.snapshot = crate::core::SnapshotId(2);
+        b.generation = 2;
+        // Content-only update uses the mapped client damage.
+        assert_eq!(
+            single_layer_damage(Some(&a), &b, &[ipc(5, 5, 10, 10)], 320, 240),
+            vec![ipc(5, 5, 10, 10)]
+        );
+        // Missing/empty precise damage falls back to the full old/new rect.
+        assert_eq!(
+            single_layer_damage(Some(&a), &b, &[], 320, 240),
+            vec![ipc(0, 0, 40, 30)]
+        );
+        // Geometry move ignores the precise hint and covers old + new rects.
+        let mut moved = b;
+        moved.x = 10;
+        assert_eq!(
+            single_layer_damage(Some(&a), &moved, &[ipc(5, 5, 4, 4)], 320, 240),
+            vec![ipc(0, 0, 40, 30), ipc(10, 0, 40, 30)]
+        );
+        // Border/opacity/clip changes also use full old/new rectangles.
+        let mut bordered = b;
+        bordered.border.width = 2;
+        assert_eq!(
+            single_layer_damage(Some(&a), &bordered, &[ipc(5, 5, 4, 4)], 320, 240),
+            vec![ipc(0, 0, 40, 30), ipc(0, 0, 42, 32)]
+        );
+        // Identical content produces no damage.
+        assert!(single_layer_damage(Some(&a), &a, &[ipc(5, 5, 4, 4)], 320, 240).is_empty());
+
+        // Scene removal keeps the old layer rectangle.
+        let c = LayerMeta {
+            surface: SurfaceKey {
+                connection: ConnectionId(1),
+                surface: 3,
+            },
+            snapshot: crate::core::SnapshotId(3),
+            generation: 1,
+            stack: 1,
+            ..a
+        };
+        assert_eq!(
+            scene_damage_from(&[a, c], &[a], |_| vec![], 320, 240),
+            vec![ipc(0, 0, 40, 30)]
+        );
+        // Relative order change falls back to the union of all old/new rects.
+        let c_at = LayerMeta { stack: 0, ..c };
+        let a_at = LayerMeta { stack: 1, ..a };
+        let order_damage = scene_damage_from(&[a, c], &[c_at, a_at], |_| vec![], 320, 240);
+        assert_eq!(order_damage, vec![ipc(0, 0, 40, 30)]);
+        let mut moved_c = c;
+        moved_c.x = 100;
+        moved_c.stack = 1;
+        let moved_damage = scene_damage_from(&[a, c], &[a, moved_c], |_| vec![], 320, 240);
+        assert!(moved_damage.contains(&ipc(0, 0, 40, 30)));
+        assert!(moved_damage.contains(&ipc(100, 0, 40, 30)));
+        // Global dim change damages the full output.
+        let mut dimmed = b;
+        dimmed.dim = 153;
+        assert_eq!(
+            scene_damage_from(&[a], &[dimmed], |_| vec![ipc(1, 1, 2, 2)], 320, 240),
+            vec![ipc(0, 0, 320, 240)]
+        );
+        // Content-only scene update with snapshot damage maps precisely;
+        // opaque/geometry changes keep fixed old/new rectangles alongside it.
+        let mut scene_new_b = a;
+        scene_new_b.snapshot = crate::core::SnapshotId(4);
+        scene_new_b.generation = 2;
+        let damage = scene_damage_from(&[a], &[scene_new_b], |_| vec![ipc(7, 8, 3, 4)], 320, 240);
+        assert_eq!(damage, vec![ipc(7, 8, 3, 4)]);
+        let damage = scene_damage_from(&[a], &[scene_new_b], |_| vec![], 320, 240);
+        assert_eq!(damage, vec![ipc(0, 0, 40, 30)]);
     }
 }

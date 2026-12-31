@@ -7,6 +7,7 @@ mod agent_input;
 mod capture;
 mod control;
 mod control_plane;
+mod damage;
 mod exec;
 mod focus_grab;
 mod foreign_toplevel;
@@ -65,8 +66,7 @@ use smithay::reexports::wayland_server::protocol::{wl_buffer, wl_callback, wl_sh
 use smithay::reexports::wayland_server::{Display, DisplayHandle, ListeningSocket, Resource};
 use smithay::utils::Transform;
 use smithay::wayland::compositor::{
-    get_parent, is_sync_subsurface, with_states, BufferAssignment, CompositorClientState,
-    CompositorState, SurfaceAttributes,
+    get_parent, is_sync_subsurface, BufferAssignment, CompositorClientState, CompositorState,
 };
 use smithay::wayland::output::OutputManagerState;
 use smithay::wayland::shm::{with_buffer_contents, ShmState};
@@ -85,7 +85,7 @@ use wayland_protocols::xdg::shell::server::xdg_wm_base::XdgWmBase;
 use crate::core::surface::WindowGeometry;
 
 use crate::arena::{arena_capacity, AuthorityArena};
-use crate::backend::software::FrameComposer;
+use crate::backend::software::{single_layer_damage, FrameComposer};
 use crate::core::input::{InputRect, InputResult, InputState, LayerInputSurface, LockInputSurface};
 #[cfg(feature = "lab-hooks")]
 use crate::core::journal::InputCommandKind;
@@ -111,9 +111,9 @@ use crate::core::wm::{
 };
 use crate::core::{arena_budget_for_output, SnapshotClass, MAX_AGGREGATE_OUTPUT_SNAPSHOT_BYTES};
 use crate::core::{
-    BorderStyle, ClipRect, ConnectionId, Effect, Event, FailureReason, Layer, OutputGeometry,
-    PixelFormat, SessionCore, SnapshotId, StateError, SurfaceKey, WorkerEpoch, WorkerPhase,
-    MAX_AGGREGATE_SNAPSHOT_BYTES, MAX_LAYERS, OUTPUT_HEIGHT, OUTPUT_WIDTH,
+    BorderStyle, ClipRect, ConnectionId, Effect, Event, FailureReason, IpcRect, Layer,
+    OutputGeometry, PixelFormat, SessionCore, SnapshotId, StateError, SurfaceKey, WorkerEpoch,
+    WorkerPhase, MAX_AGGREGATE_SNAPSHOT_BYTES, MAX_LAYERS, OUTPUT_HEIGHT, OUTPUT_WIDTH,
 };
 use crate::ipc::{
     recv_message_into, send_message_into, ArenaLayer, IpcError, LayerMeta, Message, PresentedStats,
@@ -445,6 +445,10 @@ pub struct SnapshotEntry {
     pub width: u32,
     pub height: u32,
     pub format: PixelFormat,
+    /// Bounded surface-local client damage validated against this snapshot's
+    /// dimensions. Empty means no precise content damage is available (the
+    /// worker conservatively falls back to the full layer rectangle).
+    pub damage: Vec<IpcRect>,
     /// For arena slots: every worker epoch to which a message referencing
     /// this slot was enqueued for sending (pinned before the socket send
     /// succeeds so backpressure cannot release the slot underneath a queued
@@ -526,10 +530,13 @@ pub(crate) struct DecorationRecord {
     pub requested_mode: Option<u32>,
 }
 
+pub(crate) use damage::CommittedDamage;
+
 pub(crate) struct StagedCommit {
     pub key: SurfaceKey,
     pub buffer: Option<BufferAssignment>,
     pub callbacks: Vec<wl_callback::WlCallback>,
+    pub damage: CommittedDamage,
 }
 
 pub(crate) struct XdgSurfaceRecord {
@@ -1171,6 +1178,10 @@ pub struct SessionState {
     /// Benchmark-only in-process presenter layer metas in presentation order,
     /// mirroring the worker's ordered imported-layer vector.
     in_process_layers: Vec<LayerMeta>,
+    /// Last layer metadata sent (in FIFO processing order) to the current
+    /// worker epoch. Used to derive scene damage and old layer rectangles on
+    /// the authority side; cleared with the epoch.
+    worker_sent_layers: BTreeMap<SurfaceKey, LayerMeta>,
     pub(crate) surfaces: BTreeMap<SurfaceKey, wl_surface::WlSurface>,
     pub(crate) surface_keys: std::collections::HashMap<ObjectId, SurfaceKey>,
     pub(crate) generations: BTreeMap<SurfaceKey, u64>,
@@ -1996,6 +2007,15 @@ impl SessionState {
         }
         let stack = self.core.visible_stack_index(layer.surface).unwrap_or(0);
         let meta = layer_meta_of(&layer, stack);
+        let old_meta = self.worker_sent_layers.get(&layer.surface).copied();
+        let surface_damage = self.snapshot_damage_for(&meta);
+        let damage = single_layer_damage(
+            old_meta.as_ref(),
+            &meta,
+            &surface_damage,
+            self.output_width(),
+            self.output_height(),
+        );
         let arena_slice = self.snapshots.get(&layer.snapshot).and_then(|e| e.arena());
         if self.worker.ipc.is_none() {
             self.set_last_error("present without worker ipc");
@@ -2008,6 +2028,7 @@ impl SessionState {
                 layer: meta,
                 offset: offset as u64,
                 len: len as u64,
+                damage,
             };
             let effect = WorkerStateEffect::PresentArena {
                 snapshot: layer.snapshot,
@@ -2016,7 +2037,11 @@ impl SessionState {
                 offset: offset as u64,
             };
             if !self.worker_outbound.is_empty() {
-                return self.enqueue_worker_message(message, Vec::new(), effect);
+                let sent = self.enqueue_worker_message(message, Vec::new(), effect);
+                if sent {
+                    self.note_sent_present(meta);
+                }
+                return sent;
             }
             let result = send_borrowed(
                 self.worker.ipc.as_ref(),
@@ -2027,10 +2052,15 @@ impl SessionState {
             return match result {
                 Ok(()) => {
                     self.complete_direct_send(&message, &effect);
+                    self.note_sent_present(meta);
                     true
                 }
                 Err(IpcError::WouldBlock) => {
-                    self.enqueue_worker_message(message, Vec::new(), effect)
+                    let sent = self.enqueue_worker_message(message, Vec::new(), effect);
+                    if sent {
+                        self.note_sent_present(meta);
+                    }
+                    sent
                 }
                 Err(e) => {
                     self.set_last_error(format!("send present: {e}"));
@@ -2046,13 +2076,18 @@ impl SessionState {
             epoch,
             seq,
             layer: meta,
+            damage,
         };
         if !self.worker_outbound.is_empty() {
             let owned = match clone_snapshot_fds(&[file]) {
                 Ok(owned) => owned,
                 Err(e) => return self.snapshot_clone_failed(e, "present"),
             };
-            return self.enqueue_worker_message(message, owned, WorkerStateEffect::None);
+            let sent = self.enqueue_worker_message(message, owned, WorkerStateEffect::None);
+            if sent {
+                self.note_sent_present(meta);
+            }
+            return sent;
         }
         let result = send_borrowed(
             self.worker.ipc.as_ref(),
@@ -2063,6 +2098,7 @@ impl SessionState {
         match result {
             Ok(()) => {
                 self.note_worker_send(&message);
+                self.note_sent_present(meta);
                 true
             }
             Err(IpcError::WouldBlock) => {
@@ -2070,7 +2106,11 @@ impl SessionState {
                     Ok(owned) => owned,
                     Err(e) => return self.snapshot_clone_failed(e, "present"),
                 };
-                self.enqueue_worker_message(message, owned, WorkerStateEffect::None)
+                let sent = self.enqueue_worker_message(message, owned, WorkerStateEffect::None);
+                if sent {
+                    self.note_sent_present(meta);
+                }
+                sent
             }
             Err(e) => {
                 self.set_last_error(format!("send present: {e}"));
@@ -2097,7 +2137,11 @@ impl SessionState {
             arena: self.config.snapshot_transport == SnapshotTransport::Arena,
         };
         if !self.worker_outbound.is_empty() {
-            return self.enqueue_worker_message(message, Vec::new(), effect);
+            let sent = self.enqueue_worker_message(message, Vec::new(), effect);
+            if sent {
+                self.note_sent_remove(surface);
+            }
+            return sent;
         }
         let result = send_borrowed(
             self.worker.ipc.as_ref(),
@@ -2108,9 +2152,16 @@ impl SessionState {
         match result {
             Ok(()) => {
                 self.complete_direct_send(&message, &effect);
+                self.note_sent_remove(surface);
                 true
             }
-            Err(IpcError::WouldBlock) => self.enqueue_worker_message(message, Vec::new(), effect),
+            Err(IpcError::WouldBlock) => {
+                let sent = self.enqueue_worker_message(message, Vec::new(), effect);
+                if sent {
+                    self.note_sent_remove(surface);
+                }
+                sent
+            }
             Err(e) => {
                 self.set_last_error(format!("send remove: {e}"));
                 false
@@ -2150,12 +2201,20 @@ impl SessionState {
             seq,
             layers: metas,
         };
+        let sent_metas = match &message {
+            Message::Hello { layers, .. } => layers.clone(),
+            _ => Vec::new(),
+        };
         if !self.worker_outbound.is_empty() {
             let owned = match clone_snapshot_fds(&files) {
                 Ok(owned) => owned,
                 Err(e) => return self.snapshot_clone_failed(e, "hello"),
             };
-            return self.enqueue_worker_message(message, owned, WorkerStateEffect::None);
+            let sent = self.enqueue_worker_message(message, owned, WorkerStateEffect::None);
+            if sent {
+                self.note_sent_scene(&sent_metas);
+            }
+            return sent;
         }
         let fds: Vec<BorrowedFd<'_>> = files.iter().map(|f| f.as_fd()).collect();
         let result = send_borrowed(
@@ -2167,6 +2226,7 @@ impl SessionState {
         match result {
             Ok(()) => {
                 self.note_worker_send(&message);
+                self.note_sent_scene(&sent_metas);
                 true
             }
             Err(IpcError::WouldBlock) => {
@@ -2174,7 +2234,11 @@ impl SessionState {
                     Ok(owned) => owned,
                     Err(e) => return self.snapshot_clone_failed(e, "hello"),
                 };
-                self.enqueue_worker_message(message, owned, WorkerStateEffect::None)
+                let sent = self.enqueue_worker_message(message, owned, WorkerStateEffect::None);
+                if sent {
+                    self.note_sent_scene(&sent_metas);
+                }
+                sent
             }
             Err(e) => {
                 self.set_last_error(format!("send hello: {e}"));
@@ -2205,11 +2269,7 @@ impl SessionState {
         if self.config.snapshot_transport == SnapshotTransport::Arena {
             return self.send_scene_arena(seq, layers);
         }
-        let metas: Vec<LayerMeta> = layers
-            .iter()
-            .enumerate()
-            .map(|(index, layer)| layer_meta_of(layer, index as u32))
-            .collect();
+        let (metas, damage) = self.scene_metas_and_damage(layers);
         let files: Vec<&File> = layers
             .iter()
             .filter_map(|l| self.snapshots.get(&l.snapshot).and_then(|e| e.file()))
@@ -2222,13 +2282,22 @@ impl SessionState {
             epoch,
             seq,
             layers: metas,
+            damage,
+        };
+        let sent_metas = match &message {
+            Message::Scene { layers, .. } => layers.clone(),
+            _ => Vec::new(),
         };
         if !self.worker_outbound.is_empty() {
             let owned = match clone_snapshot_fds(&files) {
                 Ok(owned) => owned,
                 Err(e) => return self.snapshot_clone_failed(e, "scene"),
             };
-            return self.enqueue_worker_message(message, owned, WorkerStateEffect::None);
+            let sent = self.enqueue_worker_message(message, owned, WorkerStateEffect::None);
+            if sent {
+                self.note_sent_scene(&sent_metas);
+            }
+            return sent;
         }
         let fds: Vec<BorrowedFd<'_>> = files.iter().map(|f| f.as_fd()).collect();
         match send_borrowed(
@@ -2239,6 +2308,7 @@ impl SessionState {
         ) {
             Ok(()) => {
                 self.note_worker_send(&message);
+                self.note_sent_scene(&sent_metas);
                 true
             }
             Err(IpcError::WouldBlock) => {
@@ -2246,7 +2316,11 @@ impl SessionState {
                     Ok(owned) => owned,
                     Err(e) => return self.snapshot_clone_failed(e, "scene"),
                 };
-                self.enqueue_worker_message(message, owned, WorkerStateEffect::None)
+                let sent = self.enqueue_worker_message(message, owned, WorkerStateEffect::None);
+                if sent {
+                    self.note_sent_scene(&sent_metas);
+                }
+                sent
             }
             Err(e) => {
                 self.set_last_error(format!("send scene: {e}"));
@@ -2257,6 +2331,7 @@ impl SessionState {
 
     fn send_scene_arena(&mut self, seq: u64, layers: &[Layer]) -> bool {
         let epoch = self.core.epoch.0;
+        let (layer_metas, damage) = self.scene_metas_and_damage(layers);
         let mut metas = Vec::with_capacity(layers.len());
         let mut bookkeeping = Vec::with_capacity(layers.len());
         for (index, layer) in layers.iter().enumerate() {
@@ -2267,7 +2342,7 @@ impl SessionState {
                 return false;
             };
             metas.push(ArenaLayer {
-                meta: layer_meta_of(layer, index as u32),
+                meta: layer_metas[index],
                 offset: offset as u64,
                 len: len as u64,
             });
@@ -2277,13 +2352,24 @@ impl SessionState {
             epoch,
             seq,
             layers: metas,
+            damage,
+        };
+        let sent_metas = match &message {
+            Message::SceneArena { layers, .. } => {
+                layers.iter().map(|layer| layer.meta).collect::<Vec<_>>()
+            }
+            _ => Vec::new(),
         };
         let effect = WorkerStateEffect::SceneArena {
             seq,
             layers: bookkeeping,
         };
         if !self.worker_outbound.is_empty() {
-            return self.enqueue_worker_message(message, Vec::new(), effect);
+            let sent = self.enqueue_worker_message(message, Vec::new(), effect);
+            if sent {
+                self.note_sent_scene(&sent_metas);
+            }
+            return sent;
         }
         match send_borrowed(
             self.worker.ipc.as_ref(),
@@ -2293,9 +2379,16 @@ impl SessionState {
         ) {
             Ok(()) => {
                 self.complete_direct_send(&message, &effect);
+                self.note_sent_scene(&sent_metas);
                 true
             }
-            Err(IpcError::WouldBlock) => self.enqueue_worker_message(message, Vec::new(), effect),
+            Err(IpcError::WouldBlock) => {
+                let sent = self.enqueue_worker_message(message, Vec::new(), effect);
+                if sent {
+                    self.note_sent_scene(&sent_metas);
+                }
+                sent
+            }
             Err(e) => {
                 self.set_last_error(format!("send scene arena: {e}"));
                 false
@@ -2333,12 +2426,22 @@ impl SessionState {
             seq,
             layers: metas,
         };
+        let sent_metas = match &message {
+            Message::HelloArena { layers, .. } => {
+                layers.iter().map(|layer| layer.meta).collect::<Vec<_>>()
+            }
+            _ => Vec::new(),
+        };
         let effect = WorkerStateEffect::HelloArena {
             seq,
             layers: arena_bookkeeping,
         };
         if !self.worker_outbound.is_empty() {
-            return self.enqueue_worker_message(message, Vec::new(), effect);
+            let sent = self.enqueue_worker_message(message, Vec::new(), effect);
+            if sent {
+                self.note_sent_scene(&sent_metas);
+            }
+            return sent;
         }
         let result = send_borrowed(
             self.worker.ipc.as_ref(),
@@ -2349,9 +2452,16 @@ impl SessionState {
         match result {
             Ok(()) => {
                 self.complete_direct_send(&message, &effect);
+                self.note_sent_scene(&sent_metas);
                 true
             }
-            Err(IpcError::WouldBlock) => self.enqueue_worker_message(message, Vec::new(), effect),
+            Err(IpcError::WouldBlock) => {
+                let sent = self.enqueue_worker_message(message, Vec::new(), effect);
+                if sent {
+                    self.note_sent_scene(&sent_metas);
+                }
+                sent
+            }
             Err(e) => {
                 self.set_last_error(format!("send hello arena: {e}"));
                 false
@@ -2850,6 +2960,7 @@ impl SessionState {
         // Older epochs remain quarantined via `retired` until reaped.
         self.clear_worker_outbound();
         self.worker.shadow.clear();
+        self.worker_sent_layers.clear();
         self.reader_epochs_dirty = true;
         self.worker.worker_pid = None;
         self.worker.started_at = None;
@@ -3599,6 +3710,7 @@ impl SessionState {
         let epoch = self.core.epoch;
         self.clear_worker_outbound();
         self.worker.shadow.clear();
+        self.worker_sent_layers.clear();
         self.reader_epochs_dirty = true;
         self.worker.worker_pid = None;
         self.worker.started_at = None;
@@ -4623,6 +4735,7 @@ impl SessionState {
         key: SurfaceKey,
         buffer: Option<BufferAssignment>,
         callbacks: Vec<wl_callback::WlCallback>,
+        damage: CommittedDamage,
     ) {
         let surface_id = surface.id();
         let Some((
@@ -4703,12 +4816,13 @@ impl SessionState {
             let result = self.create_snapshot(buffer, class, live_bytes, budget);
             buffer.release();
             match result {
-                Ok(entry) => {
+                Ok(mut entry) => {
                     let snapshot_id = SnapshotId(self.next_snapshot_id);
                     self.next_snapshot_id = self.next_snapshot_id.saturating_add(1);
                     let width = entry.width;
                     let height = entry.height;
                     let format = entry.format;
+                    entry.damage = damage.normalize(width, height);
                     self.snapshots.insert(snapshot_id, entry);
                     new_snapshot = Some((snapshot_id, width, height, format));
                 }
@@ -4836,14 +4950,7 @@ impl SessionState {
             return;
         };
         self.committed_surfaces.insert(key);
-        let (buffer, callbacks) = with_states(surface, |states| {
-            let mut attrs = states.cached_state.get::<SurfaceAttributes>();
-            let current = attrs.current();
-            let buffer = current.buffer.take();
-            let callbacks = std::mem::take(&mut current.frame_callbacks);
-            let _ = std::mem::take(&mut current.damage);
-            (buffer, callbacks)
-        });
+        let (buffer, callbacks, damage) = damage::take_surface_commit_state(surface);
         let is_layer = self.layer_records.contains_key(&surface.id());
         let is_lock_surface = self.lock_surface_records.contains_key(&surface.id());
         if (is_layer || is_lock_surface) && !self.staged_commits.is_empty() {
@@ -4859,7 +4966,7 @@ impl SessionState {
             }
         }
         if is_layer {
-            self.on_layer_commit(surface, key, buffer, callbacks);
+            self.on_layer_commit(surface, key, buffer, callbacks, damage);
             return;
         }
         if is_lock_surface {
@@ -4871,6 +4978,7 @@ impl SessionState {
                 key,
                 buffer,
                 callbacks,
+                damage,
             });
             return;
         }
@@ -4888,7 +4996,7 @@ impl SessionState {
                 .is_some_and(|node| !matches!(node.role, surface::NodeRole::Toplevel));
         if hierarchy_complex {
             let staged = std::mem::take(&mut self.staged_commits);
-            self.apply_hierarchy_commit(surface, key, buffer, callbacks, staged);
+            self.apply_hierarchy_commit(surface, key, buffer, callbacks, damage, staged);
             return;
         }
         let has_buffer = matches!(buffer, Some(BufferAssignment::NewBuffer(_)));
@@ -4961,7 +5069,7 @@ impl SessionState {
                 // Authority owns an immutable copy now; client buffer is free.
                 buffer.release();
                 match snapshot_result {
-                    Ok(entry) => {
+                    Ok(mut entry) => {
                         let snapshot_id = SnapshotId(self.next_snapshot_id);
                         self.next_snapshot_id = self.next_snapshot_id.saturating_add(1);
                         let generation = self
@@ -4973,6 +5081,7 @@ impl SessionState {
                         let width = entry.width;
                         let height = entry.height;
                         let format = entry.format;
+                        entry.damage = damage.normalize(width, height);
                         let layer = Layer {
                             surface: key,
                             snapshot: snapshot_id,
@@ -5878,6 +5987,7 @@ pub fn run_session(mut config: SessionConfig) -> Result<(), String> {
         in_process_frame_seq: 0,
         in_process_composer: FrameComposer::with_background(config.background),
         in_process_layers: Vec::new(),
+        worker_sent_layers: BTreeMap::new(),
         surfaces: BTreeMap::new(),
         surface_keys: std::collections::HashMap::new(),
         generations: BTreeMap::new(),
@@ -6435,6 +6545,7 @@ mod tests {
             in_process_frame_seq: 0,
             in_process_composer: FrameComposer::with_background(config.background),
             in_process_layers: Vec::new(),
+            worker_sent_layers: BTreeMap::new(),
             surfaces: BTreeMap::new(),
             surface_keys: std::collections::HashMap::new(),
             generations: BTreeMap::new(),
@@ -6652,6 +6763,7 @@ mod tests {
                 width: 4,
                 height: 4,
                 format: PixelFormat::Xrgb8888,
+                damage: Vec::new(),
                 sent_epochs: BTreeSet::new(),
             },
         );
@@ -6663,6 +6775,7 @@ mod tests {
                 layer: meta,
                 offset: offset as u64,
                 len: len as u64,
+                damage: Vec::new(),
             },
             Vec::new(),
             WorkerStateEffect::PresentArena {
@@ -6727,6 +6840,7 @@ mod tests {
                 width: 4,
                 height: 4,
                 format: PixelFormat::Xrgb8888,
+                damage: Vec::new(),
                 sent_epochs: BTreeSet::new(),
             },
         );
@@ -6737,6 +6851,7 @@ mod tests {
                 layer: meta,
                 offset: offset2 as u64,
                 len: len as u64,
+                damage: Vec::new(),
             },
             Vec::new(),
             WorkerStateEffect::PresentArena {
@@ -6781,6 +6896,7 @@ mod tests {
                 width: 4,
                 height: 4,
                 format: PixelFormat::Xrgb8888,
+                damage: Vec::new(),
                 sent_epochs: BTreeSet::new(),
             },
         );

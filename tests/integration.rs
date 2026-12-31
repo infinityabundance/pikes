@@ -4,7 +4,7 @@ use std::fs;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use common::{expected_empty_output, expected_output, FixtureClient, SessionProc};
+use common::{expected_empty_output, expected_output, FixtureClient, SessionProc, WmFixtureClient};
 use rustix::process::{kill_process, Pid, Signal};
 
 const T: Duration = Duration::from_secs(10);
@@ -134,6 +134,76 @@ fn worker_recovery_full_recomposes_occluded_scene_then_incremental_damage() {
         assert_eq!(st["active_connections"], "2");
         assert_eq!(st["stale_rejected"], "0");
         assert_eq!(st["duplicates_ignored"], "0");
+        sess.quit();
+    }
+}
+
+#[test]
+fn partial_client_damage_is_propagated_and_byte_identical() {
+    const W: u32 = 40;
+    const H: u32 = 30;
+    const PX: u32 = 5;
+    const PY: u32 = 4;
+    const PW: u32 = 20;
+    const PH: u32 = 15;
+    let color_a = [0x20, 0x40, 0x60, 0xFF];
+    let color_b = [0x90, 0x30, 0x50, 0xFF];
+    for transport in ["copy", "arena"] {
+        let mut sess = launch_transport(transport);
+        sess.wait_epoch_running(1, T);
+        let mut client = WmFixtureClient::connect(&sess.socket_path, false)
+            .expect("connect partial-damage fixture");
+        client
+            .commit_solid(color_a, W, H, T)
+            .expect("initial solid frame");
+        let mut expected_a = expected_empty_output();
+        for y in 0..H {
+            for x in 0..W {
+                let index = ((y * pikes::core::OUTPUT_WIDTH + x) * 4) as usize;
+                expected_a[index..index + 4]
+                    .copy_from_slice(&[color_a[0], color_a[1], color_a[2], 0xFF]);
+            }
+        }
+        sess.wait_output_raw(1, &expected_a, T, "initial partial fixture frame");
+        let composed_before = sess.val_u64("worker_composed_pixels");
+        let full_before = sess.val_u64("worker_full_recomposes");
+        let damage_before = sess.val_u64("worker_damage_recomposes");
+
+        client
+            .commit_solid_region(color_b, W, H, (PX, PY, PW, PH), T)
+            .expect("partial region commit");
+        let mut expected_b = expected_a.clone();
+        for y in PY..PY + PH {
+            for x in PX..PX + PW {
+                let index = ((y * pikes::core::OUTPUT_WIDTH + x) * 4) as usize;
+                expected_b[index..index + 4]
+                    .copy_from_slice(&[color_b[0], color_b[1], color_b[2], 0xFF]);
+            }
+        }
+        sess.wait_output_raw(1, &expected_b, T, "partial damaged frame oracle");
+        let composed_delta = sess
+            .val_u64("worker_composed_pixels")
+            .saturating_sub(composed_before);
+        assert_eq!(
+            composed_delta,
+            u64::from(PW * PH),
+            "composed damage must equal client-damaged pixels ({transport})"
+        );
+        assert_eq!(
+            sess.val_u64("worker_full_recomposes")
+                .saturating_sub(full_before),
+            0,
+            "partial update must not full recompose ({transport})"
+        );
+        assert!(
+            sess.val_u64("worker_damage_recomposes")
+                .saturating_sub(damage_before)
+                >= 1,
+            "partial update must use the damage path ({transport})"
+        );
+        let status = sess.status();
+        assert_eq!(status["accepted_connections"], "1");
+        assert_eq!(status["rejected_commits"], "0");
         sess.quit();
     }
 }

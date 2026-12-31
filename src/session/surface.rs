@@ -2412,13 +2412,14 @@ impl SessionState {
         &mut self,
         key: SurfaceKey,
         buffer: wl_buffer::WlBuffer,
+        damage: &CommittedDamage,
     ) -> Option<Layer> {
         let class = crate::core::SnapshotClass::Client;
         let (live_bytes, budget) = self.snapshot_accounting(class);
         let snapshot_result = self.create_snapshot(&buffer, class, live_bytes, budget);
         buffer.release();
         match snapshot_result {
-            Ok(entry) => {
+            Ok(mut entry) => {
                 let snapshot_id = SnapshotId(self.next_snapshot_id);
                 self.next_snapshot_id = self.next_snapshot_id.saturating_add(1);
                 let generation = self
@@ -2428,6 +2429,7 @@ impl SessionState {
                     .or_insert(1);
                 let generation = *generation;
                 let (width, height, format) = (entry.width, entry.height, entry.format);
+                entry.damage = damage.normalize(width, height);
                 self.snapshots.insert(snapshot_id, entry);
                 Some(Layer {
                     surface: key,
@@ -2501,6 +2503,7 @@ impl SessionState {
         root_key: SurfaceKey,
         root_buffer: Option<BufferAssignment>,
         root_callbacks: Vec<wl_callback::WlCallback>,
+        root_damage: CommittedDamage,
         mut staged: Vec<StagedCommit>,
     ) {
         let root_sid = root_surface.id();
@@ -2618,7 +2621,9 @@ impl SessionState {
             && (!self.config.wm_enabled || self.wm.contains(root_key));
         if fast_content {
             if let Some(BufferAssignment::NewBuffer(buffer)) = &root_buffer {
-                let Some(layer) = self.snapshot_commit_layer(root_key, buffer.clone()) else {
+                let Some(layer) =
+                    self.snapshot_commit_layer(root_key, buffer.clone(), &root_damage)
+                else {
                     self.rejected_commits = self.rejected_commits.saturating_add(1);
                     self.record_journal(JournalEvent::CommitRejected {
                         reason: state_error_code(&StateError::InvalidGeometry),
@@ -2712,6 +2717,7 @@ impl SessionState {
             key: root_key,
             buffer: root_buffer,
             callbacks: root_callbacks,
+            damage: root_damage,
         });
         items.append(&mut staged);
         let connection = root_key.connection;
@@ -2748,7 +2754,7 @@ impl SessionState {
                         complete_now.append(&mut item.callbacks);
                         continue;
                     }
-                    let Some(layer) = self.snapshot_commit_layer(key, buffer) else {
+                    let Some(layer) = self.snapshot_commit_layer(key, buffer, &item.damage) else {
                         item_failed = true;
                         complete_now.append(&mut item.callbacks);
                         continue;

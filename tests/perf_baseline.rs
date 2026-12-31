@@ -65,6 +65,12 @@ const OUTPUT_FILE_BYTES: u64 = FULL_FRAME_PIXELS * 4 * 2 + perf::OUTPUT_HEADER_B
 
 const FIXTURE_W: u32 = 40;
 const FIXTURE_H: u32 = 30;
+// Partial-damage client update: 20x15 = 300 px inside the 40x30 fixture.
+const PARTIAL_X: u32 = 5;
+const PARTIAL_Y: u32 = 4;
+const PARTIAL_W: u32 = 20;
+const PARTIAL_H: u32 = 15;
+const PARTIAL_PIXELS: u64 = (PARTIAL_W as u64) * (PARTIAL_H as u64);
 const KEYCODE_X: u32 = 45;
 const KEYCODE_A: u32 = 30;
 const BTN_LEFT: u32 = 272;
@@ -1608,6 +1614,41 @@ fn rect_matches(pixels: &[u8], x: i32, y: i32, w: u32, h: u32, color: [u8; 4]) -
     true
 }
 
+fn rect_matches_with_patch(
+    pixels: &[u8],
+    rect: (i32, i32, u32, u32),
+    patch: (i32, i32, u32, u32),
+    base_color: [u8; 4],
+    patch_color: [u8; 4],
+) -> bool {
+    if !rect_matches(pixels, patch.0, patch.1, patch.2, patch.3, patch_color) {
+        return false;
+    }
+    let (x, y, w, h) = rect;
+    if x < 0 || y < 0 || w == 0 || h == 0 {
+        return false;
+    }
+    let base = [base_color[0], base_color[1], base_color[2], 0xFF];
+    for oy in y..y + (h as i32) {
+        for ox in x..x + (w as i32) {
+            let in_patch = ox >= patch.0
+                && ox < patch.0 + patch.2 as i32
+                && oy >= patch.1
+                && oy < patch.1 + patch.3 as i32;
+            let index = ((oy as usize) * OUTPUT_WIDTH as usize + ox as usize) * 4;
+            let expected = if in_patch {
+                [patch_color[0], patch_color[1], patch_color[2], 0xFF]
+            } else {
+                base
+            };
+            if pixels.get(index..index + 4) != Some(expected.as_slice()) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 fn wait_rect_color(
     sess: &SessionProc,
     min_seq: u64,
@@ -1940,8 +1981,10 @@ fn timing_summary_reports_nearest_rank_median_p95_p99_worst() {
 
 #[test]
 fn pixel_traffic_baseline_reports_damage_vs_full_frame() {
-    let baseline =
-        perf::pixel_traffic_baseline(1200, 4800, OUTPUT_WIDTH, OUTPUT_HEIGHT).expect("baseline");
+    let baseline = perf::pixel_traffic_baseline(1200, 1200, 4800, OUTPUT_WIDTH, OUTPUT_HEIGHT)
+        .expect("baseline");
+    assert_eq!(baseline.client_damage_pixels, 1200);
+    assert_eq!(baseline.client_damage_bytes, 4800);
     assert_eq!(baseline.damage_pixels, 1200);
     assert_eq!(baseline.damage_bytes, 4800);
     assert_eq!(baseline.snapshot_bytes_copied, 4800);
@@ -1949,9 +1992,14 @@ fn pixel_traffic_baseline_reports_damage_vs_full_frame() {
     assert_eq!(baseline.full_frame_pixel_bytes, 307_200);
     assert_eq!(baseline.full_frame_write_bytes, 307_264);
     assert!((perf::pixel_traffic_ratio(&baseline) - 64.0).abs() < 1e-9);
-    let zero = perf::pixel_traffic_baseline(0, 0, OUTPUT_WIDTH, OUTPUT_HEIGHT).expect("zero");
+    assert!((perf::composition_amplification(&baseline) - 1.0).abs() < 1e-9);
+    let amplified = perf::pixel_traffic_baseline(300, 1200, 4800, OUTPUT_WIDTH, OUTPUT_HEIGHT)
+        .expect("amplified");
+    assert!((perf::composition_amplification(&amplified) - 4.0).abs() < 1e-9);
+    let zero = perf::pixel_traffic_baseline(0, 0, 0, OUTPUT_WIDTH, OUTPUT_HEIGHT).expect("zero");
     assert_eq!(perf::pixel_traffic_ratio(&zero), 0.0);
-    assert!(perf::pixel_traffic_baseline(1, 0, u32::MAX, u32::MAX).is_err());
+    assert_eq!(perf::composition_amplification(&zero), 0.0);
+    assert!(perf::pixel_traffic_baseline(1, 1, 0, u32::MAX, u32::MAX).is_err());
 }
 
 #[test]
@@ -2232,19 +2280,52 @@ fn whole_deployment_performance_baseline_court() {
     let before_skipped = status_u64(&before_traffic, "worker_skipped_composes");
     let before_reused = status_u64(&before_traffic, "worker_reused_layers");
     let before_snapshot = status_u64(&before_traffic, "snapshot_bytes_copied");
+    let partial_abs = (
+        fixture_rect.0 + PARTIAL_X as i32,
+        fixture_rect.1 + PARTIAL_Y as i32,
+        PARTIAL_W,
+        PARTIAL_H,
+    );
+    assert!(
+        partial_abs.0 >= fixture_rect.0
+            && partial_abs.1 >= fixture_rect.1
+            && partial_abs.0 + PARTIAL_W as i32 <= fixture_rect.0 + fixture_rect.2 as i32
+            && partial_abs.1 + PARTIAL_H as i32 <= fixture_rect.1 + fixture_rect.3 as i32,
+        "partial damage rect outside fixture content: {partial_abs:?} in {fixture_rect:?}"
+    );
     let seq_before_update = output_frame(&sess)
         .map(|(header, _)| header.seq)
         .unwrap_or(0);
     fixture
-        .commit_solid(fixture_color_b, FIXTURE_W, FIXTURE_H, T)
+        .commit_solid_region(
+            fixture_color_b,
+            FIXTURE_W,
+            FIXTURE_H,
+            (PARTIAL_X, PARTIAL_Y, PARTIAL_W, PARTIAL_H),
+            T,
+        )
         .expect("partial-damage deterministic fixture update");
-    let traffic_header = wait_rect_color(
+    let (traffic_header, traffic_pixels) = wait_output_predicate(
         &sess,
-        seq_before_update,
-        fixture_rect,
-        fixture_color_b,
-        worker_pid,
+        T,
+        |header, pixels| {
+            header.width == OUTPUT_WIDTH
+                && header.height == OUTPUT_HEIGHT
+                && header.pid == worker_pid
+                && header.seq > seq_before_update
+                && rect_matches_with_patch(
+                    pixels,
+                    fixture_rect,
+                    partial_abs,
+                    fixture_color_a,
+                    fixture_color_b,
+                )
+        },
         "fixture partial-damage frame oracle",
+    );
+    assert!(
+        traffic_pixels.len() == (OUTPUT_WIDTH * OUTPUT_HEIGHT * 4) as usize,
+        "partial-damage oracle frame size"
     );
     let after_traffic = wait_measurement_settle(&sess, 100, "post-traffic settle");
     let damage_pixels =
@@ -2266,6 +2347,10 @@ fn whole_deployment_performance_baseline_court() {
     assert_eq!(full_recomposes, 0, "partial update must not full recompose");
     assert_eq!(skipped_composes, 0, "partial update must not be skipped");
     assert!(reused_layers >= 1, "unchanged layers must be reused");
+    assert_eq!(
+        damage_pixels, PARTIAL_PIXELS,
+        "composed damage must match client-damaged pixels (no composition amplification): {damage_pixels} px"
+    );
     assert!(
         damage_pixels > 0 && damage_pixels < FULL_FRAME_PIXELS,
         "partial damage must cover less than the full frame: {damage_pixels} px"
@@ -2286,6 +2371,7 @@ fn whole_deployment_performance_baseline_court() {
         "headless output file must hold two full 320x240 slots plus header"
     );
     let pixel_traffic = perf::pixel_traffic_baseline(
+        PARTIAL_PIXELS,
         damage_pixels,
         snapshot_bytes_copied,
         OUTPUT_WIDTH,
@@ -2293,6 +2379,7 @@ fn whole_deployment_performance_baseline_court() {
     )
     .expect("pixel traffic baseline");
     let pixel_ratio = perf::pixel_traffic_ratio(&pixel_traffic);
+    let composition_amplification = perf::composition_amplification(&pixel_traffic);
 
     // --- 5. Process tree verification + memory + idle baseline ------------
     let pty_pid = find_foot_pty(foot.pid, &terminal_bin, T);
@@ -2964,7 +3051,8 @@ fn whole_deployment_performance_baseline_court() {
     put(
         "oracle_pixel_traffic_detail",
         &format!(
-            "damage_recomposes={damage_recomposes} full_recomposes={full_recomposes} skipped_composes={skipped_composes} reused_layers={reused_layers}"
+            "client_damage_pixels={} composed_damage_pixels={} composition_amplification={composition_amplification:.3} damage_recomposes={damage_recomposes} full_recomposes={full_recomposes} skipped_composes={skipped_composes} reused_layers={reused_layers}",
+            PARTIAL_PIXELS, damage_pixels
         ),
     );
 
@@ -3249,12 +3337,24 @@ fn whole_deployment_performance_baseline_court() {
     );
 
     put(
+        "pixel_traffic_client_damage_pixels",
+        &pixel_traffic.client_damage_pixels.to_string(),
+    );
+    put(
+        "pixel_traffic_client_damage_bytes",
+        &pixel_traffic.client_damage_bytes.to_string(),
+    );
+    put(
         "pixel_traffic_damage_pixels",
         &pixel_traffic.damage_pixels.to_string(),
     );
     put(
         "pixel_traffic_damage_bytes",
         &pixel_traffic.damage_bytes.to_string(),
+    );
+    put(
+        "pixel_traffic_composition_amplification",
+        &format!("{composition_amplification:.3}"),
     );
     put(
         "pixel_traffic_snapshot_bytes_copied",
@@ -3283,7 +3383,7 @@ fn whole_deployment_performance_baseline_court() {
     );
     put(
         "pixel_traffic_output_path_note",
-        "worker recomposes damage rectangle but write_output_frame publishes the full composed framebuffer to the headless output file",
+        "composition is damage-proportional (client-damaged pixels == composed pixels); write_output_frame still publishes the full composed framebuffer to the headless output file (D230 publication remains open)",
     );
     put("pixel_traffic_nested_presenter_bytes", "NOT_MEASURED");
     put(
@@ -3519,9 +3619,12 @@ fn whole_deployment_performance_baseline_court() {
         ));
     }
     human.push_str(&format!(
-        "pixel traffic: damage_rect={} px / {} B; snapshot_bytes_copied={} B; full_frame={} px / {} B pixel payload (+64 B header = {} B written per present); ratio full/damage={:.2}x; nested presenter NOT_MEASURED (not active in software-headless)\n",
+        "pixel traffic: client_damage={} px / {} B; composed_damage={} px / {} B (amplification {:.2}x); snapshot_bytes_copied={} B; full_frame={} px / {} B pixel payload (+64 B header = {} B written per present, publication full-frame remains); ratio full/composed={:.2}x; nested presenter NOT_MEASURED (not active in software-headless)\n",
+        pixel_traffic.client_damage_pixels,
+        pixel_traffic.client_damage_bytes,
         pixel_traffic.damage_pixels,
         pixel_traffic.damage_bytes,
+        composition_amplification,
         pixel_traffic.snapshot_bytes_copied,
         pixel_traffic.full_frame_pixels,
         pixel_traffic.full_frame_pixel_bytes,

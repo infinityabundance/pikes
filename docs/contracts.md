@@ -14691,3 +14691,69 @@ IPC request coverage baseline (D224)
   equality claim, reaping and oom_kill=0. Fresh `resolution-court-1798673028`
   is 5/0; non-claims: no runtime output resize, no physical/GPU or paired
   Hyprland differential claim.
+
+## 125. Client damage retention and propagation through composition (D229)
+
+- **Bound damage rectangle.** `core::damage::IpcRect { x: i32, y: i32,
+  width: u32, height: u32 }` is a half-open rectangle. A message or snapshot
+  retains at most `MAX_DAMAGE_RECTS = 8` rectangles; overflow merges into one
+  conservative bounding rectangle. `IpcRect::validate(MAX_OUTPUT_DIM)` rejects
+  zero width/height, dimensions above `MAX_OUTPUT_DIM` and coordinates whose
+  absolute value exceeds `4 * MAX_OUTPUT_DIM`. `clipped_to`, `union`,
+  `bound_damage_rects`, `merge_damage_rects`, `normalize_surface_damage` and
+  `scale_rect_outward` are pure and unsafe-free.
+- **Authority retention.** A client `wl_surface.commit` captures bounded
+  `SurfaceAttributes.damage` together with buffer assignment and callbacks.
+  Surface-local damage is clipped to the committed snapshot dimensions,
+  deduplicated and bounded; >8 raw rectangles, non-unity `buffer_scale` or a
+  non-normal transform force full-surface damage. A new buffer with no supplied
+  damage damages the full surface; a same-buffer/no-damage commit emits no
+  present/damage. Layer and xdg toplevel/subsurface commits (including
+  synchronized staged subsurfaces) retain normalized snapshot damage. The
+  authority still copies and seals the full snapshot before releasing the
+  client buffer; incremental snapshot retention is not implemented.
+- **Output mapping and fallbacks.** Surface damage maps 1:1 through
+  `(x - src_x, y - src_y)` and is intersected with tile, source extent, optional
+  destination clip and output bounds; compositor border pixels are excluded.
+  Content-only updates with identical placement/order use this precise hint.
+  New/removed layers, geometry, border, opacity, clip, source or format changes
+  use the union of the full old and new layer rectangles; dim-max changes use
+  the full output; relative order changes union all old/new layer rectangles; an
+  empty/off-output hint on changed content falls back to the full layer
+  rectangle. `scale_rect_outward` provides conservative outward rounding for a
+  rational destination scale but runtime placement has no scaled-transform path.
+- **IPC v10.** `IPC_VERSION = 10`. `Present`, `PresentArena`, `Scene` and
+  `SceneArena` carry `damage: Vec<IpcRect>`. The rectangle count is header arg3
+  for Present/PresentArena and arg1 for Scene/SceneArena; each rectangle is 16
+  bytes (`i32 x`, `i32 y`, `u32 width`, `u32 height`) appended after the
+  existing payload. Decode rejects counts above `MAX_DAMAGE_RECTS`, invalid
+  rectangles, wrong payload length and trailing bytes; encode rejects the same
+  invalid inputs. `Hello`/`HelloArena` remain unchanged (full recompose). Copy
+  and arena transports carry the same bounds. Authority damage is derived from
+  its per-epoch shadow of sent layer metadata, updated only after successful
+  enqueue/send and cleared on removal, worker retirement/kill, fence and epoch
+  reset.
+- **Worker safe-hint semantics.** The worker validates and clips the hint to
+  the output and to the changed content union. Invalid, empty or off-output
+  hints fall back to full changed layer/old-new rectangles; removals, geometry
+  and order changes, new layers and the first frame use conservative full
+  damage. Occlusion skip occurs only when a higher valid opaque XRGB layer fully
+  covers the actual damage; otherwise the composed area is truthfully reported
+  in `PresentedStats.composed_pixels`. Skipped publication, callbacks, buffer
+  release and recovery `Hello` full recompose semantics are unchanged.
+- **Verification contract.** Unit tests in `src/core/damage.rs` cover
+  validation/clipping/bounding/normalization/scaling; `src/backend/software.rs`
+  covers mapping through source/tile/clip/border/output and placement/order/
+  removal/dim fallbacks; `src/ipc.rs` covers roundtrip for all four messages
+  and rejects malformed/oversized damage; `src/backend/worker.rs` covers
+  40x30 partial content damage, full-output 320x240 partial damage, geometry/
+  removal/occlusion/recovery byte-identical oracles and empty-hint fallback;
+  `tests/integration.rs`
+  `partial_client_damage_is_propagated_and_byte_identical` covers copy and arena
+  transports with a real client and verifies 300/300 composed pixels. The
+  40x30/320x240 workload is measured by `./lab/run perf-baseline`
+  (`perf-baseline-1798674993`: client 300 px / 1,200 B, composed 300 px /
+  1,200 B, amplification 1.00x, full frame 76,800 px / 307,200 B + 64 B header,
+  publication still full-frame). Non-claims: partial output publication (D230),
+  incremental snapshot copies, GPU/DRM damage paths, runtime scaled transforms
+  and nested-presenter measurements are not provided by this contract.

@@ -1666,7 +1666,9 @@ impl GuestWorker {
                     }
                     self.handle_hello(seq, layers, fds)?
                 }
-                Message::Present { epoch, seq, layer } => {
+                Message::Present {
+                    epoch, seq, layer, ..
+                } => {
                     if epoch != self.epoch {
                         return Err("present epoch mismatch".to_string());
                     }

@@ -8,6 +8,7 @@
 pub mod bindings;
 pub mod control;
 pub mod control_presentation;
+pub mod damage;
 pub mod diagnose;
 pub mod idle;
 pub mod input;
@@ -21,6 +22,8 @@ pub mod theme;
 pub mod wm;
 
 use std::collections::{BTreeMap, BTreeSet};
+
+pub use damage::{full_surface_damage, IpcRect, MAX_DAMAGE_RECTS};
 
 /// Default headless lab output geometry (startup-configurable within bounds).
 pub const OUTPUT_WIDTH: u32 = 320;

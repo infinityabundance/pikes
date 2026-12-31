@@ -41,10 +41,13 @@ whole session.
 
 ## 3. End-to-end pixel movement (current known gap)
 
-The software worker can recompose only a damaged rectangle, but the output path
-currently still passes the complete composed framebuffer to its output writer
-and nested presenter. Incremental composition therefore does not yet translate
-into incremental end-to-end memory traffic. Target architecture:
+The software worker can recompose only a damaged rectangle, and since D229
+client `wl_surface` damage is retained and propagated through authority/IPC so
+the composed damage tracks changed pixels (measured 1.00x composition
+amplification; §15). The output path still passes the complete composed
+framebuffer to its output writer and nested presenter, so incremental
+composition does not yet translate into incremental end-to-end publication
+traffic (D230). Target architecture:
 
 - damage-only end-to-end paths;
 - zero-copy buffer sharing where correctness permits;
@@ -530,7 +533,7 @@ passed three consecutive full runs (`omarchy-court-1798657978`, `-1798658061`,
 ### 9.3 Remaining open/blocked
 
 - Paired Pikes-vs-pinned-Hyprland comparison remains **BLOCKED** (no
-authorized pinned reference image); full benchmark matrix, p99 certification
+authorized pinned reference image); the benchmark matrix, p99 certification
 sample sizes and optimisation rows remain OPEN.
 - The consistency hold is a bounded proxy, not a protocol acknowledgement:
 socket closure is not proof that Quickshell applied a response, and the hold
@@ -538,7 +541,7 @@ only correlates same-process (SO_PEERCRED pid) request/event sockets. Its
 exact limits are documented in `docs/contracts.md` §118.
 - Resolution-aware memory accounting, identical-services whole-session
 measurement, physical GPU/DRM/seat/login/display/input-to-photon evidence,
-damage-proportional publication, idle-wakeup redesign and long-running stability
+damage-proportional publication (D230), idle-wakeup redesign and long-running stability
 remain open.
 
 ## 10. D223 Hyprland-faithful framing, burst admission and synchronous authority stall
@@ -757,3 +760,60 @@ ceiling revision: authority 48,889/49,650 SLOC (`session/mod.rs` raw
 64/70/125, `field_count=76`. See `docs/decisions.md` D228,
 `docs/evidence.md` D228, `docs/contracts.md` §124 and
 `docs/architecture-budget.md` D228.
+
+## 15. D229 client damage retention and composition amplification
+
+D229 closes the composition-amplification half of the §3 gap for the software
+worker: client `wl_surface` damage is retained at commit, normalized/clipped and
+bounded in the authority snapshot, propagated as bounded `IpcRect` lists on
+`Present`/`PresentArena`/`Scene`/`SceneArena` (IPC v10), mapped into output
+coordinates through placement/source/tile/clip bounds, and used as a safe hint
+by the worker. Geometry/style/order/removal/first-frame/recovery cases fall back
+to full old/new/order rectangles (full output for dim changes), and occlusion
+skips occur only when a higher opaque layer covers the actual damage. Non-claims:
+no incremental snapshot copy (the authority still copies the full sealed
+snapshot before releasing SHM), no GPU/DRM damage path, `scale_rect_outward` is
+pure/tested only (runtime placement is 1:1), and the output writer/nested
+presenter still publish the complete frame (D230).
+
+**Measured pixel traffic (`perf-baseline-1798674993`, software-headless
+release, deterministic 40x30 fixture, 20x15 partial update at (5,4), border
+2).** The worker `PresentedStats.composed_pixels` and the fixture pixel oracle
+are used directly; values are absolute for this workload and duration 2,583 ms.
+
+| Quantity | Measured |
+|---|---:|
+| Client damaged pixels / bytes | **300 px / 1,200 B** (20x15 of a 40x30 buffer) |
+| Worker composed damage (`composed_pixels`) | **300 px / 1,200 B** |
+| Composition amplification (composed / client damaged) | **1.00x** |
+| Authority full sealed snapshot copied | **4,800 B** (40x30x4; unchanged) |
+| Full output frame (320x240) pixel payload | **76,800 px / 307,200 B** |
+| Output write per present (frame + 64 B header) | **307,264 B** (full-frame publication remains) |
+| Full-frame / composed payload ratio | **256.00x** |
+| Nested presenter payload | **NOT MEASURED** (not active in software-headless) |
+
+For comparison, the D217 §7.5 baseline measured 4,800 B client payload and a
+15,225 px / 60,900 B composed damage rectangle (145x105 tile+border) against
+the same 76,800 px full frame: composition amplification dropped from 5.044x
+full-frame ratio / 15,225 px over-damage to 1.00x for this partial update,
+while full-frame publication remains explicitly open (D230). Oracle tests
+(`src/backend/worker.rs`, `src/backend/software.rs`, `tests/integration.rs`)
+verify byte-identical frames against fresh full composition across partial
+updates, 320x240 layers, moves, occlusion skip, removal, order/fallback changes
+and worker `Hello` recovery; copy and arena transports both assert 300 composed
+pixels for the real-clients partial-update case.
+
+**Validation and scope.** Full default suite `test-1798675224` 936 passed /
+0 failed / 60 ignored across 68 blocks; `perf-baseline-1798674993` PASS;
+`working-day-court-1798675343`/`-1798675389` 34/12/6/0 across 52;
+`omarchy-court-1798675530`/`-1798675632`/`-1798676053` three 10/0 passes after
+the known pre-existing D144 helper-connection transient failure
+`omarchy-court-1798675421`; `usability-court-1798675726` PASS;
+`lock-court-1798675740` 4/0; `lua-adapter-court-1798675745` 7/0;
+`budget-1798675989` PASS after deliberate measured ~2% ceiling revisions;
+`footprint-1798675986` `budget_verdict=yes`; all oom_kill=0. Measurements are
+Pikes-only software-headless on a 320x240 output with a 40x30 SHM fixture; no
+physical GPU/DRM/seat, nested-presenter, input-to-photon or paired Hyprland
+differential claim is made. See `docs/decisions.md` D229,
+`docs/evidence.md` D229, `docs/contracts.md` §125 and
+`docs/architecture-budget.md` D229.

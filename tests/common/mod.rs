@@ -3395,6 +3395,76 @@ impl WmFixtureClient {
         self.write_solid(color, width, height)
     }
 
+    fn write_region(
+        &self,
+        color: [u8; 4],
+        width: u32,
+        height: u32,
+        region: (u32, u32, u32, u32),
+    ) -> Result<(), String> {
+        let (x, y, w, h) = region;
+        if w == 0 || h == 0 || x.saturating_add(w) > width || y.saturating_add(h) > height {
+            return Err(format!(
+                "invalid solid region {x},{y} {w}x{h} in {width}x{height}"
+            ));
+        }
+        let row = vec![color; w as usize];
+        let row_bytes: Vec<u8> = row.iter().flat_map(|pixel| pixel.iter().copied()).collect();
+        for oy in y..y + h {
+            let offset = ((oy as usize) * width as usize + x as usize) * 4;
+            self.file
+                .write_all_at(&row_bytes, offset as u64)
+                .map_err(|e| format!("write region row: {e}"))?;
+        }
+        Ok(())
+    }
+
+    /// Commit a solid frame updating and damaging exactly one buffer region.
+    pub fn begin_solid_region(
+        &mut self,
+        color: [u8; 4],
+        width: u32,
+        height: u32,
+        region: (u32, u32, u32, u32),
+    ) -> Result<(u64, u64), String> {
+        let (x, y, w, h) = region;
+        self.ensure_capacity(width, height)?;
+        self.write_region(color, width, height, region)?;
+        let buffer = self.pool.create_buffer(
+            0,
+            width as i32,
+            height as i32,
+            (width * 4) as i32,
+            wl_shm::Format::Xrgb8888,
+            &self.qh,
+            (),
+        );
+        self.buffers.push(buffer.clone());
+        let seq = self.next_frame;
+        self.next_frame += 1;
+        let released_before = self.state.released;
+        self.surface.attach(Some(&buffer), 0, 0);
+        self.surface.damage(x as i32, y as i32, w as i32, h as i32);
+        let _callback = self.surface.frame(&self.qh, seq);
+        self.surface.commit();
+        self.conn.flush().map_err(|e| format!("flush: {e:?}"))?;
+        Ok((seq, released_before))
+    }
+
+    pub fn commit_solid_region(
+        &mut self,
+        color: [u8; 4],
+        width: u32,
+        height: u32,
+        region: (u32, u32, u32, u32),
+        timeout: Duration,
+    ) -> Result<u64, String> {
+        let (seq, released_before) = self.begin_solid_region(color, width, height, region)?;
+        self.wait_callback(seq, timeout)?;
+        self.wait_released(released_before + 1, timeout)?;
+        Ok(seq)
+    }
+
     /// Commit a solid frame without waiting for its callback/release.
     /// Returns `(seq, released_before)` so callers can wait for the release or
     /// callback separately (used by the retired-worker WM court).

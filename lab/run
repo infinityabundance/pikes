@@ -374,7 +374,11 @@ echo "state_writable=$(test -w /lab/out && echo yes || echo no)"
     }
     _expect uid 1000
     _expect gid 1000
-    _expect memory.max "$BUDGET_MEM_BYTES"
+    # Docker rounds --memory down to the host page size before writing cgroup
+    # memory.max. Verify the exact page-rounded-down ceiling (never above the
+    # computed budget, never below it by a full page).
+    _mem_page_expected="$(awk -v b="$BUDGET_MEM_BYTES" 'BEGIN { print int(b / 4096) * 4096 }')"
+    _expect memory.max "$_mem_page_expected"
     _expect memory.swap.max 0
     _expect cpu.max "${BUDGET_CPUS}00000 100000"
     _expect pids.max "$BUDGET_PIDS"
