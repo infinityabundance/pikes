@@ -18740,3 +18740,103 @@ no host devices, no Python). Artifacts are fresh under `lab/artifacts/`.
   per-edge/corner Hyprland parity; no temporary-float drag, live preview,
   cursor icon, pointer warp, animation, visual/differential parity, physical
   GPU/DRM/seat/login or dedicated scrolling pointer scenario is claimed.
+
+## D247 — Real stock Omarchy Quickshell shell and first desktop workflow in the pinned Hyprland guest
+
+- **Changes.** `lab/compat_court.sh` only (docs updated separately; no C/Rust
+  source, dependency, test, budget or gate rule changed). Guest staging now
+  adds the unmodified pinned Quickshell 0.3.2 binary/ELF closure, Qt6 shared
+  libraries, QML modules and Qt plugins, `fc-match`/`fc-list`, GNU
+  `find`/`sort`, `bash`, and the unmodified Omarchy `shell`, `config`,
+  `default`, `themes`, `bin` trees (runtime `596,933,913 B` / `4,529` entries /
+  `322` libraries). Guest `omarchy_shell_probe` creates a private BusyBox
+  applet symlink farm and `/dev/fd`, launches the real stock
+  `shell.qml` directly with `quickshell -n -p /mnt/runtime/omarchy/shell`
+  against real pinned Hyprland 0.57.2 + pinned Omarchy Lua config, and
+  captures shell PID/version, layer-shell namespaces/geometry, Quickshell IPC
+  `shell ping` and plugin list, foot mapping, Hyprland workspace dispatch,
+  and before/after `grim` frames. `run_pikes` adds a bounded Pikes-side
+  desktop phase launching the same unmodified shell under Pikes
+  (`--presenter software --wm`, software-headless 320x240) with the
+  `pikes-compat-hypr` `hyprctl` shim, real `foot` and native
+  `ctl omarchy-workspace 2`. New separate `compat-observation/2` outputs are
+  `guest/desktop-observation.txt`, `pikes-desktop-observation.txt`,
+  `desktop-compare.txt` (in `--mode all`) and evidence/status/log artifacts;
+  existing `reference-observation.txt`, `pikes-observation.txt`, comparator,
+  gate and self-test contracts were preserved.
+- **Commands actually run (bounded lab; no host cargo/tests/Python; all
+  oom_kill=0, swap 0, 2 CPUs, 256 PIDs).** `./lab/run doctor`
+  (`doctor-1798736753`) **PASS**; script syntax
+  `./lab/run shell -- sh -n /pikes/lab/compat_court.sh`
+  (`shell-1798736921`, `-1798737811`, `-1798737902`) **PASS**; intermediate
+  `compat-court --mode guest` (`compat-court-1798737645`, `-1798737921`)
+  **PASS**; `compat-court --mode pikes` (`compat-court-1798737902`) **PASS**;
+  final `./lab/run compat-court --mode all` (`compat-court-1798738045`)
+  **PASS** (123 s, peak container memory `2,363,621,376 B`, `oom_kill=0`,
+  swap 0); `git diff --check` clean.
+- **Guest reference result (`compat-court-1798738045`).** `reference_guest=RAN`,
+  `real_hyprland_executed=yes`, `harness_self_test=PASS`,
+  `reference_container=BLOCKED` (unchanged direct-container no DRM/seat). Real
+  Hyprland 0.57.2 (sha256
+  `ea127b5f57f4adc41b9a4151033042107300e9292cd21f95d05b007ef33af4a4`) +
+  unmodified Omarchy shell (Quickshell 0.3.2, PID 1126) with pinned Omarchy
+  config `omarchy_config_ready=1`, empty `omarchy_config_errors`,
+  `config.accepted=verified:accepted:hyprland-omarchy-config-no-configerrors`.
+  Guest layer namespaces/geometry: `omarchy-background` layer 0
+  `0,0 320x240`; `omarchy-bar-mist` layer 1 `0,0 320x39`; `omarchy-bar`
+  layer 2 `0,0 320x26`; `omarchy-dock` layer 2 `0,33 320x207`;
+  `omarchy-notifications` layer 2 `-79,0 399x240`; wait 6 s, shell alive.
+  `omarchy_shell_ipc_ping=ok`; stock plugin list loaded (44 enabled/disabled
+  first-party entries observed through `shell listPlugins`); real
+  `compat-shell-foot` mapped and active; Hyprland dispatch workspace 1 -> 2
+  (`ok`, workspaces count 2, one client); `grim` before/after
+  (`3014 B` sha256 `ca90f5cc…` -> `1659 B` sha256 `493054660…`); shell
+  stopped `yes`. `guest/desktop-observation.txt` rows include
+  `workspace.count=2`, `workspace.active=2`, `client.count=1`,
+  `client.foot.mapped=yes`, `config.accepted=verified:accepted:...`,
+  `ipc.surface=verified:available:hyprland-socket1+socket2`,
+  `ipc.hyprctl=verified:query_works:hyprland-hyprctl`,
+  `behavior.layer_shell.stock_shell=verified:displayed:guest-stock-omarchy-quickshell`.
+- **Pikes first-workflow result (`compat-court-1798738045`).** Real unmodified
+  shell (Quickshell 0.3.2, PID 14774) mapped `layer_count=4 layer_mapped=4`
+  (usable area `0,26,320,214`, layout bar/bar-mist/background/notifications),
+  `global_shortcuts=46`, `shell ping=ok`, real `compat-shell-foot` mapped
+  (`client_count=1`), workspace 1 -> 2 via `ctl omarchy-workspace 2`
+  (`workspace_count=10`), shell stopped `yes`; the external Hyprland IPC
+  adapter was not started in this phase. `pikes-desktop-observation.txt`
+  carries `behavior.layer_shell.stock_shell=verified:displayed:pikes-stock-omarchy-shell`,
+  `workspace.active=2`, `client.count=1`, `client.foot.mapped=yes`,
+  `workspace.count=10`, and honest `unknown` for unexercised config/IPC/
+  behavioral rows.
+- **First-workflow comparison (`desktop-compare.txt`).**
+  `desktop_comparison=available`, summary `rows=88 match=22 diff=56
+  unknown=10 architectural_difference=0`. MATCH rows:
+  `behavior.layer_shell.stock_shell` (`verified:displayed:...` both),
+  `workspace.active=2`, `client.count=1`, `client.foot.mapped=yes`.
+  `workspace.count` DIFF (2 reference vs 10 Pikes). UNKNOWN rows include
+  `config.accepted`, `ipc.surface`, `ipc.hyprctl`, `layer.waybar.mapped` and
+  unexercised behaviors (Pikes observation lacks those keys). Remaining
+  protocol rows report DIFF/missing (Pikes exposes 18 globals in this
+  desktop phase, Hyprland reference 73); no missing row is fabricated as
+  MATCH. Standard comparison remains `rows=88 match=21 diff=59 unknown=7
+  architectural_difference=1`; `dwindle_reference_compare=matched=15
+  mismatched=0 missing=0`.
+- **Constraints/budget accounting.** Guest memory/time remained
+  `PIKES_GUEST_COMPAT_MEMORY=1024M`, `PIKES_GUEST_CPUS=2`,
+  `PIKES_GUEST_COMPAT_TIMEOUT=420` and container ceiling 16 GiB/2 CPUs/256
+  PIDs; no guard bypass, no host execution, no new dependency. Resolved guest
+  blockers were missing executable helpers for Quickshell-spawned children in
+  the BusyBox-only initramfs (private applet symlink farm, `/dev/fd`, staged
+  GNU `find`/`sort`, `bash`, `fc-match`/`fc-list`). Runtime share grew from
+  ~423 MB to `596,933,913 B`; container peak 2,363,621,376 B (previous
+  guest-only peak ~2,433,949,696 B; well under 16 GiB), `oom_kill=0`, swap 0.
+- **Remaining gaps/non-claims.** Bounded first workflow only: shell launched
+  directly (not `omarchy-launch-shell`/uwsm/systemd), no active theme/
+  wallpaper state or wallpaper assets, no D-Bus/PipeWire/NetworkManager/
+  UPower/polkit/PAM/systemd companion services, no guest menu/clipboard/
+  global-shortcut-trigger/theme-switch workflow, no Pikes external Hyprland
+  IPC adapter/dock in this phase, no virtual input/seat/login, no physical
+  GPU/DRM/KMS, no visual/pixel differential parity or full stock desktop
+  certification, and **0 Verified parity**; consumer inventory counts remain
+  43 Implemented / 8 Partial / 14 Missing (3 Environment blocked). The guest
+  is disposable QEMU TCG/llvmpipe software-headless 320x240.

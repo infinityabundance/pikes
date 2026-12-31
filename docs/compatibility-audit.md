@@ -2311,3 +2311,27 @@ counts remain **43 Implemented / 8 Partial / 14 Missing** (3 Environment
 blocked), **0 Verified parity**. Evidence existence cannot prove classification
 semantics. See `docs/contracts.md` §141, `docs/decisions.md` D246 and
 `docs/evidence.md` D246.
+
+**D247 real stock-shell desktop workflow update:** `lab/compat_court.sh`
+stages real unmodified Quickshell 0.3.2/Qt6/QML/plugin closure and the pinned
+unmodified Omarchy `shell`/`config`/`default`/`themes`/`bin` trees into the
+disposable guest runtime share and launches the stock `shell.qml` against real
+pinned Hyprland 0.57.2 with the pinned Omarchy Lua config
+(`compat-court-1798738045`, `result=RAN`, `omarchy_config_ready=1`, five
+layer-shell namespaces `omarchy-background`, `omarchy-bar-mist`,
+`omarchy-bar`, `omarchy-dock`, `omarchy-notifications`; real Quickshell IPC
+ping; real `foot`; Hyprland workspace 1 -> 2; `grim` before/after). The same
+unmodified shell runs under Pikes in the `pikes` phase (four base layers,
+`global_shortcuts=46`, IPC ping, foot, native workspace 1 -> 2). New separate
+`compat-observation/2` records and `desktop-compare.txt` report MATCH for
+`behavior.layer_shell.stock_shell`, `workspace.active`, `client.count` and
+`client.foot.mapped`, DIFF for `workspace.count` (2 vs 10), UNKNOWN for
+unexercised config/IPC/behavior rows and DIFF/missing protocol globals; the
+existing reference/pikes observations, comparator, gate and self-test are
+unchanged. This is a bounded first desktop workflow (direct shell launch,
+no services/active theme assets/wallpaper/menu/clipboard/global-shortcut
+trigger/Pikes Hyprland-IPC adapter in this phase), **not full stock desktop
+certification**. Consumer inventory counts remain **43 Implemented / 8
+Partial / 14 Missing** (3 Environment blocked) and **0 Verified parity**. See
+`docs/contracts.md` §142, `docs/decisions.md` D247 and `docs/evidence.md`
+D247.

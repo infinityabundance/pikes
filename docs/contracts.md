@@ -15874,3 +15874,60 @@ IPC request coverage baseline (D224)
   lock cancellation, worker SIGKILL continuation, floating topmost drop
   no-see-through and exposed tiled B swap); audit PASS/gate-FAIL/synthetic
   marker-evidence rejection artifacts in `docs/evidence.md` D246.
+
+## 142. Real stock Omarchy Quickshell shell and first desktop workflow in the pinned Hyprland guest (D247 / D242 §C/D)
+
+- **Guest real-shell contract.** `lab/compat_court.sh` `run_guest` stages the
+  pinned unmodified Quickshell 0.3.2 binary/Qt6/QML/plugin closure, bash,
+  `fc-match`/`fc-list`, GNU `find`/`sort`, and the pinned unmodified Omarchy
+  `shell`/`config`/`default`/`themes`/`bin` trees into the bounded read-only
+  runtime share. Inside the disposable QEMU TCG guest, the stock
+  `shell.qml` is launched directly against real pinned Hyprland 0.57.2 with
+  pinned Omarchy Lua config, private home/runtime, BusyBox applet symlinks and
+  `/dev/fd`, and the existing 1024 MiB guest memory/2 CPU/420 s bounds. The
+  guest records shell process/version, layer-shell namespaces/counts/geometry,
+  protocol globals, IPC query/dispatch and Quickshell `shell ping`, real
+  `foot` client mapping, workspace 1 -> 2 switch, and before/after `grim`
+  frames; it emits only observed values and honest `unknown`/`unverified`
+  otherwise.
+- **Observation/comparison contract.** The new evidence files are separate
+  `compat-observation/2` records (`guest/desktop-observation.txt` and
+  `pikes-desktop-observation.txt`) containing only manifest-classified keys;
+  the pre-existing `reference-observation.txt`, `pikes-observation.txt`,
+  `compat-compare/4` comparator, gate and self-test behavior are unchanged.
+  `--mode all` writes `desktop-compare.txt` and summary lines
+  `desktop_comparison`, `desktop_comparison_summary`,
+  `desktop_reference_stock_shell_displayed` and
+  `desktop_pikes_stock_shell_displayed`. `run_pikes` launches the same
+  unmodified stock shell under Pikes (`--presenter software --wm`,
+  software-headless 320x240) with the bounded external `pikes-compat-hypr`
+  `hyprctl` shim, real `foot` and native `ctl omarchy-workspace 2`, and
+  records its own process/IPC/layer/usable-area/workspace/client evidence.
+- **First-workflow measured comparison (`compat-court-1798738045`).** Guest
+  reference mapped five layers (`omarchy-background`, `omarchy-bar-mist`,
+  `omarchy-bar`, `omarchy-dock`, `omarchy-notifications`), Pikes mapped four
+  base layers with usable area `0,26,320,214` and 46 global shortcuts; both
+  answered `shell ping` = `ok`, mapped one `foot` client and switched to
+  workspace 2. Manifest-classified rows: MATCH
+  `behavior.layer_shell.stock_shell` (`verified:displayed` both),
+  `workspace.active=2`, `client.count=1`, `client.foot.mapped=yes`; DIFF
+  `workspace.count` (2 reference vs 10 Pikes); UNKNOWN `config.accepted`,
+  `ipc.surface`, `ipc.hyprctl`, `layer.waybar.mapped` and other unexercised
+  behavioral rows; remaining protocol globals are DIFF/missing (Pikes 18 vs
+  reference 73 in this phase). Re-running the standard compare stays
+  `rows=88 match=21 diff=59 unknown=7 architectural_difference=1`;
+  dwindle compare stays `matched=15 mismatched=0`.
+- **Honest scope.** Direct stock shell launch only (not
+  `omarchy-launch-shell`/uwsm/systemd), no stock services/D-Bus/PipeWire/
+  polkit/UPower/NetworkManager, no active theme/wallpaper state or assets, no
+  guest menu/clipboard/global-shortcut-trigger workflow, no Pikes external
+  Hyprland IPC adapter in this phase (hence no dock/Hyprland IPC keys on the
+  Pikes side), no virtual input/seat/login/physical GPU/DRM or visual/
+  differential parity claim; consumer inventory remains 43 Implemented /
+  8 Partial / 14 Missing (3 Environment blocked), 0 Verified parity. No new
+  dependency, Rust/C change, test weakening, budget or gate change.
+- **Executable proof.** `compat-court-1798738045` `--mode all` PASS
+  (`harness_self_test=PASS`, `reference_container=BLOCKED`, `reference_guest=RAN`,
+  `real_hyprland_executed=yes`, `desktop_comparison=available`, 123 s,
+  `oom_kill=0`, swap 0, 2 CPUs, 256 PIDs); artifacts and non-claims in
+  `docs/evidence.md` D247.

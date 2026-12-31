@@ -20131,3 +20131,94 @@ Omarchy edit, no diagnose schema change (`field_count=76`), no minification.
   markerless citations, unmatched rows, unknown evidence or bypass strings;
   the gate reports PASS with uncovered candidates; or any budget/test/proof is
   weakened.
+
+## D247 — Real stock Omarchy Quickshell shell and first desktop workflow in the pinned Hyprland guest (D242 §C/D)
+
+- **Decision.** Extend the existing `compat-court` guest and Pikes phases
+  (no parallel court framework) with a bounded real-shell desktop workflow.
+  The guest runtime share now also stages the pinned unmodified Quickshell
+  0.3.2 binary and its ELF closure, Qt6 shared libraries, QML modules and Qt
+  plugins, `fc-match`/`fc-list`, GNU `find`/`sort`, `bash`, and the pinned
+  unmodified Omarchy `shell`, `config`, `default`, `themes` and `bin` trees
+  (596,933,913 B / 4,529 entries / 322 libraries total). Inside the
+  disposable guest, the stock Omarchy `shell.qml` is launched directly with
+  `quickshell -n -p /mnt/runtime/omarchy/shell` against real pinned
+  Hyprland 0.57.2 running the pinned Omarchy Lua config, with a private
+  home/runtime, a BusyBox applet symlink farm, `/dev/fd`, bash and the
+  read-only runtime share. `run_pikes` launches the same unmodified stock
+  shell under the current Pikes authority (software-headless 320x240) with
+  the bounded external `pikes-compat-hypr` `hyprctl` shim, a real `foot`
+  client and the authority-native `omarchy-workspace 2` switch.
+- **Guest workflow evidence (`compat-court-1798738045`, `--mode all`).** Real
+  Hyprland 0.57.2 (binary sha256 `ea127b5f…`) plus real unmodified Omarchy
+  shell (Quickshell 0.3.2, shell PID 1126) completed in guest with pinned
+  Omarchy config `omarchy_config_ready=1` and empty
+  `omarchy_config_errors`: five layer-shell namespaces mapped
+  (`omarchy-background` 0,0 320x240 layer 0;
+  `omarchy-bar-mist` 0,0 320x39 layer 1; `omarchy-bar` 0,0 320x26 layer 2;
+  `omarchy-dock` 0,33 320x207 layer 2; `omarchy-notifications` -79,0
+  399x240 layer 2); real Quickshell IPC `shell ping` = `ok`; stock plugin
+  list loaded; real `foot` client mapped (`compat-shell-foot`, active
+  window); Hyprland dispatch `hl.dsp.focus({ workspace = "2" })` switched
+  1 -> 2 with two workspaces and one client; `grim` captured before/after
+  frames (3014 B -> 1659 B, distinct SHA-256); the shell stopped cleanly.
+- **Pikes workflow evidence (same artifact).** Real unmodified Omarchy shell
+  under Pikes (Quickshell 0.3.2, PID 14774) mapped four base
+  layer-shell surfaces (`layer_count=4 layer_mapped=4`, usable area
+  `0,26,320,214`, layer layout
+  `bar 1:2`, `bar-mist 1:4`, `background 1:6`, `notifications 1:8`), registered
+  46 global shortcuts, answered `shell ping` = `ok`, mapped real `foot`
+  (`compat-shell-foot`, one window), switched workspace 1 -> 2 through
+  `ctl omarchy-workspace 2` (10 configured workspaces, one client), and
+  stopped cleanly. The external Hyprland IPC adapter was not started for
+  this phase, so the Pikes observation honestly lacks the Hyprland IPC/dock
+  keys.
+- **Observation contract.** New separate `compat-observation/2` files
+  `guest/desktop-observation.txt` (reference) and
+  `pikes-desktop-observation.txt` (Pikes) use only manifest-classified keys;
+  the existing `reference-observation.txt`, `pikes-observation.txt`,
+  comparator, gate and self-test contracts are unchanged. `--mode all`
+  writes `desktop-compare.txt` and summary lines
+  (`desktop_comparison=available`,
+  `desktop_reference_stock_shell_displayed=yes`,
+  `desktop_pikes_stock_shell_displayed=yes`). First-workflow compare
+  (`desktop-compare.txt`, 88 rows): MATCH `behavior.layer_shell.stock_shell`
+  (`verified:displayed` on both), `workspace.active` (2), `client.count` (1),
+  `client.foot.mapped` (yes); DIFF `workspace.count` (2 reference vs 10
+  Pikes); UNKNOWN `config.accepted`, `ipc.surface`, `ipc.hyprctl`,
+  `layer.waybar.mapped` and unexercised behavioral rows; remaining protocol
+  globals differ (Pikes exposes 18 in this phase, reference 73) and are
+  reported as DIFF/missing, never fabricated. Existing primary comparison
+  remains `rows=88 match=21 diff=59 unknown=7 architectural_difference=1`,
+  dwindle compare still `matched=15 mismatched=0`.
+- **Constraints and blockers resolved.** Staging was not blocked by guest
+  memory or QEMU: the unchanged 1024 MiB guest, 2 CPUs, 16 GiB container
+  ceiling and 420 s guest timeout ran the complete guest in 123 s total
+  (`memory.peak=2,363,621,376 B`, `oom_kill=0`, swap 0, 2 PIDs peak 256).
+  The observed blockers were missing executable helpers inside the
+  BusyBox-only initramfs for Quickshell-spawned children (fixed by the
+  private BusyBox applet symlink farm, `/dev/fd`, GNU `find`/`sort`, `bash`,
+  `fc-match`/`fc-list`); no safety limit was raised or bypassed.
+- **Non-claims.** This is a bounded first desktop workflow, not full stock
+  desktop certification: the shell was launched directly rather than via
+  `omarchy-launch-shell`/uwsm/systemd, no active theme/wallpaper state or
+  stock wallpaper assets were staged, no D-Bus/PipeWire/NetworkManager/
+  UPower/polkit/PAM/systemd companion services ran, no menu/clipboard/
+  global-shortcut-trigger workflow was exercised in this guest, no virtual
+  input/seat/login/physical GPU/DRM or visual/pixel differential parity is
+  claimed, and the Atlas remains at **0 Verified parity** with consumer
+  counts unchanged (43 Implemented / 8 Partial / 14 Missing, 3 Environment
+  blocked). Pikes `workspace.count=10` versus Hyprland's two existing
+  workspaces is explicitly reported as DIFF.
+- **Validation (bounded lab).** `doctor-1798736753` PASS; guest syntax
+  `shell-1798736921`/`shell-1798737811`/`shell-1798737902` PASS; intermediate
+  guest `compat-court-1798737645`/`-1798737921` PASS; standalone pikes
+  `compat-court-1798737902` PASS; final `compat-court-1798738045 --mode all`
+  PASS (123 s, `oom_kill=0`, swap 0, 2 CPUs, 256 PIDs); `git diff --check`
+  clean. No C/Rust source, dependency, test, budget or gate rule changed.
+- **Reverse if:** the guest or Pikes stock-shell workflow stops displaying
+  real layer-shell surfaces or is reported as a match without a verified
+  outcome; missing helpers are worked around by disabling the shell or
+  fabricating observation keys; safety limits are raised to fit staging; or
+  the existing guest/reference/pikes observations or compatibility gate are
+  weakened.

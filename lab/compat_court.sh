@@ -1342,6 +1342,22 @@ stage_lib_closure() {
     cp -L "$_bin" "$_dst/$(basename "$_bin")" 2>/dev/null || true
 }
 
+# Add the shared-library closure of every .so under a staged directory tree.
+# Missing basenames are copied exactly once; this is bounded to the explicit
+# runtime share and never touches the host.
+stage_dir_so_closure() {
+    _dir="$1"; _dst="$2"
+    [ -d "$_dir" ] || return 0
+    find "$_dir" -type f \( -name '*.so' -o -name '*.so.*' \) 2>/dev/null | while IFS= read -r _so; do
+        _l="$(ldd "$_so" 2>/dev/null || true)"
+        printf '%s\n' "$_l" | awk '/=> \// {print $3} /^[[:space:]]*\/.*ld-linux/ {print $1}' | while IFS= read -r _p; do
+            [ -f "$_p" ] || continue
+            _base="$(basename "$_p")"
+            [ -e "$_dst/$_base" ] || cp -L "$_p" "$_dst/$_base" 2>/dev/null || true
+        done
+    done
+}
+
 run_guest() {
     _gf="$OUT/guest"
     mkdir -p "$_gf"
@@ -1467,6 +1483,55 @@ run_guest() {
     cp -aL /usr/share/omarchy/default/hypr "$_rt/omarchy/default/" 2>/dev/null || true
     cp -L /usr/share/omarchy/default/omarchy/shortcuts \
         "$_rt/omarchy/default/omarchy/shortcuts" 2>/dev/null || true
+    # D247: stage the real unmodified Quickshell 0.3.2 binary, its Qt6
+    # shared-library closure, QML modules and Qt plugins, plus the pinned
+    # unmodified Omarchy shell/default/config/themes/bin trees so the disposable
+    # guest can launch the stock Omarchy shell under real Hyprland. Only the
+    # explicit runtime share is populated; size is recorded in the manifest.
+    stage_lib_closure /usr/bin/quickshell "$_rt/lib" || true
+    if [ -f "$_rt/lib/quickshell" ]; then
+        mv "$_rt/lib/quickshell" "$_rt/quickshell" && chmod 755 "$_rt/quickshell"
+    fi
+    for _q in /usr/lib/libQt6*.so*; do
+        [ -e "$_q" ] || continue
+        _real="$(readlink -f "$_q" 2>/dev/null || true)"
+        [ -f "$_real" ] || continue
+        _base="$(basename "$_q")"; _rbase="$(basename "$_real")"
+        [ -f "$_rt/lib/$_rbase" ] || cp -L "$_real" "$_rt/lib/$_rbase" 2>/dev/null || true
+        [ "$_base" = "$_rbase" ] || ln -sf "$_rbase" "$_rt/lib/$_base" 2>/dev/null || true
+    done
+    mkdir -p "$_rt/qt6/qml" "$_rt/qt6/plugins"
+    cp -aL /usr/lib/qt6/qml/. "$_rt/qt6/qml/" 2>/dev/null || true
+    cp -aL /usr/lib/qt6/plugins/. "$_rt/qt6/plugins/" 2>/dev/null || true
+    stage_dir_so_closure "$_rt/qt6" "$_rt/lib"
+    for _d in shell config default themes bin; do
+        [ -d "/usr/share/omarchy/$_d" ] || continue
+        mkdir -p "$_rt/omarchy/$_d"
+        cp -aL "/usr/share/omarchy/$_d/." "$_rt/omarchy/$_d/" 2>/dev/null || true
+    done
+    # Stock Omarchy helper scripts use #!/bin/bash; stage bash and its closure.
+    if [ -x /usr/bin/bash ]; then
+        stage_lib_closure /usr/bin/bash "$_rt/lib" || true
+        if [ -f "$_rt/lib/bash" ]; then
+            mv "$_rt/lib/bash" "$_rt/bash" && chmod 755 "$_rt/bash"
+        fi
+    fi
+    # Fontconfig helpers used by the stock shell/Qt font discovery.
+    for _fc in fc-match fc-list; do
+        [ -x "/usr/bin/$_fc" ] || continue
+        stage_lib_closure "/usr/bin/$_fc" "$_rt/lib" || true
+        if [ -f "$_rt/lib/$_fc" ]; then
+            mv "$_rt/lib/$_fc" "$_rt/$_fc" && chmod 755 "$_rt/$_fc"
+        fi
+    done
+    # GNU find/sort for the stock shell plugin scan (BusyBox sort lacks -z).
+    for _u in find sort; do
+        [ -x "/usr/bin/$_u" ] || continue
+        stage_lib_closure "/usr/bin/$_u" "$_rt/lib" || true
+        if [ -f "$_rt/lib/$_u" ]; then
+            mv "$_rt/lib/$_u" "$_rt/$_u" && chmod 755 "$_rt/$_u"
+        fi
+    done
     # Stage closure of Mesa EGL vendor and DRI swrast driver too.
     [ -f /usr/lib/libEGL_mesa.so.0 ] && stage_lib_closure /usr/lib/libEGL_mesa.so.0 "$_rt/lib" || true
     # Recent Mesa DRI drivers may be symlinks into /usr/lib/mesa-dri or contain
@@ -1740,6 +1805,135 @@ fullscreen_probe() {
     sleep 0.3
     say "${_p}_probe=done"
 }
+omarchy_shell_probe() {
+    say "omarchy_shell_probe=start"
+    if [ ! -x "$R/quickshell" ] || [ ! -f "$R/omarchy/shell/shell.qml" ]; then
+        say "omarchy_shell_staged=no quickshell=$([ -x "$R/quickshell" ] && echo yes || echo no) shell_qml=$([ -f "$R/omarchy/shell/shell.qml" ] && echo yes || echo no)"
+        say "omarchy_shell_probe=blocked_not_staged"
+        return 0
+    fi
+    say "omarchy_shell_staged=yes"
+    _qs_ver=$(LD_LIBRARY_PATH="$R/lib" "$R/quickshell" --version 2>&1 | head -n1)
+    say "omarchy_shell_version=${_qs_ver:-unknown}"
+    mkdir -p /usr/lib /usr/bin /bin /usr/share 2>/dev/null || true
+    [ -e /usr/lib/qt6 ] || /bin/busybox ln -s "$R/qt6" /usr/lib/qt6 2>/dev/null || true
+    if [ -x "$R/bash" ]; then
+        [ -e /bin/bash ] || /bin/busybox ln -s "$R/bash" /bin/bash 2>/dev/null || true
+        [ -e /usr/bin/bash ] || /bin/busybox ln -s "$R/bash" /usr/bin/bash 2>/dev/null || true
+    fi
+    [ -e /usr/bin/env ] || /bin/busybox ln -s /bin/busybox /usr/bin/env 2>/dev/null || true
+    # Quickshell spawns helpers (bash/find/sort/mkdir/fc-match/...) as real
+    # executables; expose the static BusyBox applets through a private PATH.
+    mkdir -p /tmp/bb-bin 2>/dev/null || true
+    for _a in $(/bin/busybox --list 2>/dev/null); do
+        [ -e "/tmp/bb-bin/$_a" ] || /bin/busybox ln -s /bin/busybox "/tmp/bb-bin/$_a" 2>/dev/null || true
+    done
+    [ -e /dev/fd ] || /bin/busybox ln -s /proc/self/fd /dev/fd 2>/dev/null || true
+    cat > /tmp/omarchy-shell-run.sh <<'QSENV'
+#!/bin/sh
+export HOME=/tmp/omarchy-home
+export XDG_CONFIG_HOME=/tmp/omarchy-home/.config
+export XDG_STATE_HOME=/tmp/omarchy-home/.local/state
+export XDG_DATA_HOME=/tmp/omarchy-home/.local/share
+export XDG_CACHE_HOME=/tmp/omarchy-home/.cache
+export XDG_RUNTIME_DIR=/tmp/run
+export XDG_DATA_DIRS=/mnt/runtime/share:/mnt/runtime/omarchy:/usr/share
+export XDG_CURRENT_DESKTOP=Hyprland
+export OMARCHY_PATH=/mnt/runtime/omarchy
+export PATH=/bin:/mnt/runtime:/tmp/bb-bin:/mnt/runtime/omarchy/bin:/usr/bin:/sbin:/usr/bin
+export LD_LIBRARY_PATH=/mnt/runtime/lib
+export QT_QPA_PLATFORM=wayland
+export QT_PLUGIN_PATH=/mnt/runtime/qt6/plugins
+export QT_QPA_PLATFORM_PLUGIN_PATH=/mnt/runtime/qt6/plugins/platforms
+export QML_IMPORT_PATH=/mnt/runtime/qt6/qml
+export QML2_IMPORT_PATH=/mnt/runtime/qt6/qml
+export QT_QUICK_BACKEND=software
+export QT_LOGGING_RULES='*.debug=false'
+export QS_DISABLE_FILE_WATCHER=1 QS_NO_RELOAD_POPUP=1 QS_DISABLE_CRASH_HANDLER=1
+export NO_AT_BRIDGE=1 LANG=C.UTF-8 LC_ALL=C.UTF-8 TERM=xterm-256color
+export USER=root LOGNAME=root SHELL=/bin/bash TMPDIR=/tmp/tmp
+exec "$@"
+QSENV
+    chmod 755 /tmp/omarchy-shell-run.sh
+    /tmp/omarchy-shell-run.sh "$R/quickshell" -n -p "$R/omarchy/shell" > /tmp/qs.out 2> /tmp/qs.err &
+    _qs_pid=$!
+    say "omarchy_shell_pid=$_qs_pid"
+    _j=0; _qs_layers=no
+    while [ "$_j" -lt 120 ]; do
+        kill -0 "$_qs_pid" 2>/dev/null || break
+        hyprctl -j layers > /tmp/qs-layers.json 2>/tmp/qs-layers.err || true
+        if grep -Eq '"namespace"[[:space:]]*:[[:space:]]*"omarchy-bar"' /tmp/qs-layers.json 2>/dev/null && \
+           grep -Eq '"namespace"[[:space:]]*:[[:space:]]*"omarchy-background"' /tmp/qs-layers.json 2>/dev/null; then
+            _qs_layers=yes
+            break
+        fi
+        sleep 1; _j=$((_j + 1))
+    done
+    _qs_alive=no; kill -0 "$_qs_pid" 2>/dev/null && _qs_alive=yes
+    say "omarchy_shell_wait_s=$_j"
+    say "omarchy_shell_layers=$_qs_layers"
+    say "omarchy_shell_alive=$_qs_alive"
+    say "omarchy_shell_layer_namespaces=$(grep -oE '"namespace"[[:space:]]*:[[:space:]]*"[^"]*"' /tmp/qs-layers.json 2>/dev/null | sed 's/.*"\([^"]*\)"$/\1/' | tr '\n' ',' | sed 's/,$//')"
+    say "omarchy_shell_layers_json=$(tr '\n' ' ' < /tmp/qs-layers.json 2>/dev/null | head -c 2400)"
+    _ping=$(/tmp/omarchy-shell-run.sh "$R/quickshell" ipc -n -p "$R/omarchy/shell" call -- shell ping 2>/tmp/qs-ping.err | tr '\n' ' ' | head -c 200)
+    say "omarchy_shell_ipc_ping=${_ping:-empty}"
+    say "omarchy_shell_ipc_ping_err=$(head -c 300 /tmp/qs-ping.err 2>/dev/null | tr '\n' ' ')"
+    _plugins=$(/tmp/omarchy-shell-run.sh "$R/quickshell" ipc -n -p "$R/omarchy/shell" call -- shell listPlugins 2>/dev/null | head -c 1500)
+    say "omarchy_shell_list_plugins=$(printf '%s' "$_plugins" | tr '\n' ' ')"
+    _ws_before=$(hyprctl -j monitors 2>/dev/null | tr '\n' ' ' | sed -n 's/.*"activeWorkspace": *{[^}]*"id": *\([0-9]*\).*/\1/p' | head -n1)
+    say "omarchy_shell_workspace_before=${_ws_before:-unknown}"
+    /tmp/omarchy-shell-run.sh "$R/foot" --app-id=compat-shell-foot --title=compat-shell-foot -e /bin/sh -c 'sleep 40' > /tmp/shell-foot.log 2>&1 &
+    _foot_pid=$!
+    _m=0; _foot_mapped=no
+    while [ "$_m" -lt 20 ]; do
+        kill -0 "$_foot_pid" 2>/dev/null || break
+        if hyprctl -j clients 2>/dev/null | grep -q 'compat-shell-foot'; then _foot_mapped=yes; break; fi
+        sleep 0.5; _m=$((_m + 1))
+    done
+    say "omarchy_shell_foot_pid=$_foot_pid wait_halfs=$_m"
+    say "omarchy_shell_foot_mapped=$_foot_mapped"
+    say "omarchy_shell_activewindow=$(hyprctl -j activewindow 2>/dev/null | tr '\n' ' ' | head -c 400)"
+    grim /tmp/shell-before.png > /tmp/shell-grim-before.log 2>&1; _gb_rc=$?
+    say "omarchy_shell_grim_before_exit=$_gb_rc"
+    say "omarchy_shell_grim_before_size=$(stat -c %s /tmp/shell-before.png 2>/dev/null || echo 0)"
+    say "omarchy_shell_grim_before_sha256=$(sha256sum /tmp/shell-before.png 2>/dev/null | cut -d' ' -f1)"
+    _disp=$(hyprctl dispatch 'hl.dsp.focus({ workspace = "2" })' 2>&1 | tr '\n' ' ' | head -c 160)
+    say "omarchy_shell_dispatch_workspace2=${_disp:-empty}"
+    _w=0; _ws_after=""
+    while [ "$_w" -lt 20 ]; do
+        hyprctl -j monitors > /tmp/qs-monitors-after.json 2>/dev/null || true
+        _ws_after=$(tr '\n' ' ' < /tmp/qs-monitors-after.json 2>/dev/null | sed -n 's/.*"activeWorkspace": *{[^}]*"id": *\([0-9]*\).*/\1/p' | head -n1)
+        [ "$_ws_after" = "2" ] && break
+        sleep 0.5; _w=$((_w + 1))
+    done
+    say "omarchy_shell_workspace_after=${_ws_after:-unknown}"
+    say "omarchy_shell_workspace_wait_halfs=$_w"
+    hyprctl -j workspaces > /tmp/qs-workspaces-after.json 2>/dev/null || true
+    say "omarchy_shell_workspace_count=$(tr -cd '{' < /tmp/qs-workspaces-after.json 2>/dev/null | wc -c | tr -d ' ')"
+    _cc=$(hyprctl clients 2>/dev/null | grep -c '^Window ' || true)
+    say "omarchy_shell_client_count=${_cc:-0}"
+    say "omarchy_shell_clients_json=$(hyprctl -j clients 2>/dev/null | tr '\n' ' ' | head -c 1200)"
+    grim /tmp/shell-after.png > /tmp/shell-grim-after.log 2>&1; _ga_rc=$?
+    say "omarchy_shell_grim_after_exit=$_ga_rc"
+    say "omarchy_shell_grim_after_size=$(stat -c %s /tmp/shell-after.png 2>/dev/null || echo 0)"
+    say "omarchy_shell_grim_after_sha256=$(sha256sum /tmp/shell-after.png 2>/dev/null | cut -d' ' -f1)"
+    say "omarchy_shell_stdout_head=$(head -c 1200 /tmp/qs.out 2>/dev/null | tr '\n' ' ')"
+    say "omarchy_shell_stdout_tail=$(tail -n 20 /tmp/qs.out 2>/dev/null | tr '\n' ' ' | head -c 1600)"
+    say "omarchy_shell_stderr_head=$(head -c 1200 /tmp/qs.err 2>/dev/null | tr '\n' ' ')"
+    say "omarchy_shell_stderr_tail=$(tail -n 12 /tmp/qs.err 2>/dev/null | tr '\n' ' ' | head -c 1200)"
+    kill "$_foot_pid" 2>/dev/null || true
+    kill "$_qs_pid" 2>/dev/null || true
+    _k=0
+    while [ "$_k" -lt 10 ]; do
+        kill -0 "$_qs_pid" 2>/dev/null || break
+        sleep 0.5; _k=$((_k + 1))
+    done
+    kill -9 "$_qs_pid" 2>/dev/null || true
+    wait "$_qs_pid" 2>/dev/null || true
+    _qs_gone=yes; kill -0 "$_qs_pid" 2>/dev/null && _qs_gone=no
+    say "omarchy_shell_stopped=$_qs_gone"
+    say "omarchy_shell_probe=done"
+}
 say "mode=guest start kernel=$(uname -r) uid=$(id -u 2>/dev/null || echo 0)"
 export HOME=/tmp/home XDG_RUNTIME_DIR=/tmp/run XDG_CACHE_HOME=/tmp/home/.cache XDG_CONFIG_HOME=/tmp/home/.config
 export LD_LIBRARY_PATH="$R/lib"
@@ -1996,6 +2190,7 @@ if [ "$_om_ready" = "1" ]; then
         fullscreen_probe omarchyfull
         dwindle_probe omarchyfull dm
         decoration_probe omarchydec
+        omarchy_shell_probe
     else
         say "omarchy_wayland_socket=missing"
     fi
@@ -2156,6 +2351,70 @@ GUEST_EOF
             printf 'behavior.layer_shell.stock_shell=unknown\n'
             printf 'recovery.worker_restart=not_applicable_no_worker_architecture\n'
         } > "$_obs"
+        # D247: real unmodified Quickshell/Omarchy shell desktop workflow
+        # evidence. Kept separate from the pre-existing reference observation
+        # so the established guest compatibility contract is unchanged; the
+        # new observation uses only manifest-classified keys.
+        _ds_staged="$(_rv omarchy_shell_staged)"; [ -n "$_ds_staged" ] || _ds_staged=no
+        _ds_layers="$(_rv omarchy_shell_layers)"; [ -n "$_ds_layers" ] || _ds_layers=no
+        _ds_alive="$(_rv omarchy_shell_alive)"; [ -n "$_ds_alive" ] || _ds_alive=no
+        _ds_foot="$(_rv omarchy_shell_foot_mapped)"; [ -n "$_ds_foot" ] || _ds_foot=no
+        _ds_wsb="$(_rv omarchy_shell_workspace_before)"; [ -n "$_ds_wsb" ] || _ds_wsb=unknown
+        _ds_wsa="$(_rv omarchy_shell_workspace_after)"; [ -n "$_ds_wsa" ] || _ds_wsa=unknown
+        _ds_wsc="$(_rv omarchy_shell_workspace_count)"; [ -n "$_ds_wsc" ] || _ds_wsc=unknown
+        _ds_cc="$(_rv omarchy_shell_client_count)"; [ -n "$_ds_cc" ] || _ds_cc=unknown
+        _ds_ns="$(_rv omarchy_shell_layer_namespaces)"
+        _ds_ver="$(_rv omarchy_shell_version)"
+        _ds_pid="$(_rv omarchy_shell_pid)"
+        _ds_ping="$(_rv omarchy_shell_ipc_ping)"
+        _ds_stopped="$(_rv omarchy_shell_stopped)"
+        _ds_gb_rc="$(_rv omarchy_shell_grim_before_exit)"; [ -n "$_ds_gb_rc" ] || _ds_gb_rc=unknown
+        _ds_gb_size="$(_rv omarchy_shell_grim_before_size)"; [ -n "$_ds_gb_size" ] || _ds_gb_size=unknown
+        _ds_ga_rc="$(_rv omarchy_shell_grim_after_exit)"; [ -n "$_ds_ga_rc" ] || _ds_ga_rc=unknown
+        _ds_ga_size="$(_rv omarchy_shell_grim_after_size)"; [ -n "$_ds_ga_size" ] || _ds_ga_size=unknown
+        _om_ready="$(_rv omarchy_config_ready)"
+        _om_ready="${_om_ready%% *}"
+        _om_ce="$(_rv omarchy_config_errors)"
+        _om_ce="$(printf '%s' "$_om_ce" | tr -d '[:space:]')"
+        _ds_cfg="unknown"
+        if [ "$_om_ready" = "1" ] && { [ -z "$_om_ce" ] || [ "$_om_ce" = "none" ]; }; then
+            _ds_cfg="verified:accepted:hyprland-omarchy-config-no-configerrors"
+        fi
+        _ds_shell="unknown"
+        if [ "$_ds_staged" = "yes" ] && [ "$_ds_layers" = "yes" ]; then
+            _has_bar=no; _has_bg=no
+            case ",$_ds_ns," in *,omarchy-bar,*) _has_bar=yes ;; esac
+            case ",$_ds_ns," in *,omarchy-background,*) _has_bg=yes ;; esac
+            if [ "$_has_bar" = "yes" ] && [ "$_has_bg" = "yes" ] && [ "$_ds_alive" = "yes" ]; then
+                _ds_shell="verified:displayed:guest-stock-omarchy-quickshell"
+            else
+                _ds_shell="unverified:guest_shell_not_displayed"
+            fi
+        elif [ "$_ds_staged" = "yes" ]; then
+            _ds_shell="unverified:guest_shell_not_displayed"
+        fi
+        {
+            printf 'schema=compat-observation/2\n'
+            printf 'role=reference\n'
+            printf 'observation=real_pinned_omarchy_shell_guest_desktop\n'
+            sed -n "s/^PIKES-COMPAT: global interface: '\([^']*\)', *version: *\([0-9]*\),.*/protocol.\1=\2/p" "$_gf/receipt.txt"
+            printf 'workspace.count=%s\n' "$(printf '%s' "$_ds_wsc" | grep -Eq '^[0-9]+$' && printf '%s' "$_ds_wsc" || printf unknown)"
+            printf 'workspace.active=%s\n' "$(printf '%s' "$_ds_wsa" | grep -Eq '^[0-9]+$' && printf '%s' "$_ds_wsa" || printf unknown)"
+            printf 'client.count=%s\n' "$(printf '%s' "$_ds_cc" | grep -Eq '^[0-9]+$' && printf '%s' "$_ds_cc" || printf unknown)"
+            printf 'client.foot.mapped=%s\n' "$_ds_foot"
+            printf 'config.accepted=%s\n' "$_ds_cfg"
+            printf 'layer.waybar.mapped=unknown\n'
+            printf 'ipc.surface=%s\n' "$_ipcsurf"
+            printf 'ipc.hyprctl=%s\n' "$_hyprctl_ev"
+            printf 'behavior.clipboard.transfer=unknown\n'
+            printf 'behavior.subsurface.composition=unknown\n'
+            printf 'behavior.global_shortcuts.workflow=unknown\n'
+            printf 'behavior.focus_grab.interaction=unknown\n'
+            printf 'behavior.night_light.color_adjust=unknown\n'
+            printf 'behavior.layer_shell.stock_shell=%s\n' "$_ds_shell"
+            printf 'recovery.worker_restart=not_applicable_no_worker_architecture\n'
+        } > "$_gf/desktop-observation.txt"
+        grep -aE '^PIKES-COMPAT: (omarchy_shell_|omarchy_config_|omarchy_wayland_socket=|hyprland_version=|hyprland_binary_sha256=|global interface:)' "$_gf/receipt.txt" > "$_gf/desktop-evidence.txt" 2>/dev/null || true
         _hver="$(_rv hyprland_version)"
         _hsha="$(_rv hyprland_binary_sha256)"
         _fmp="$(_rv foot_mapped)"
@@ -2197,6 +2456,24 @@ GUEST_EOF
         {
             printf 'result=RAN\n'
             printf 'qemu_exit=%s\nobservation=%s\n' "$_qemu_rc" "$_obs"
+            printf 'desktop_observation=%s/desktop-observation.txt\n' "$_gf"
+            printf 'desktop_shell_staged=%s\n' "$_ds_staged"
+            printf 'desktop_shell_displayed=%s\n' "$([ "$_ds_shell" = "verified:displayed:guest-stock-omarchy-quickshell" ] && echo yes || echo no)"
+            printf 'desktop_shell_quickshell_version=%s\n' "${_ds_ver:-unknown}"
+            printf 'desktop_shell_pid=%s\n' "${_ds_pid:-unknown}"
+            printf 'desktop_shell_ipc_ping=%s\n' "${_ds_ping:-unknown}"
+            printf 'desktop_shell_layers=%s\n' "$_ds_layers"
+            printf 'desktop_shell_layer_namespaces=%s\n' "${_ds_ns:-none}"
+            printf 'desktop_shell_foot_mapped=%s\n' "$_ds_foot"
+            printf 'desktop_shell_workspace_before=%s\n' "$_ds_wsb"
+            printf 'desktop_shell_workspace_after=%s\n' "$_ds_wsa"
+            printf 'desktop_shell_workspace_count=%s\n' "$_ds_wsc"
+            printf 'desktop_shell_client_count=%s\n' "$_ds_cc"
+            printf 'desktop_shell_grim_before_exit=%s\n' "$_ds_gb_rc"
+            printf 'desktop_shell_grim_before_size=%s\n' "$_ds_gb_size"
+            printf 'desktop_shell_grim_after_exit=%s\n' "$_ds_ga_rc"
+            printf 'desktop_shell_grim_after_size=%s\n' "$_ds_ga_size"
+            printf 'desktop_shell_stopped=%s\n' "${_ds_stopped:-unknown}"
             printf 'hyprland_version=%s\n' "${_hver:-unknown}"
             printf 'hyprland_binary_sha256=%s\n' "${_hsha:-unknown}"
             printf 'guest_kernel_release=%s\n' "$(guest_lock_get kernel_release)"
@@ -2251,7 +2528,7 @@ run_pikes() {
     mkdir -p "$_pf/home" "$_pf/run" "$_pf/tmp"
     chmod 700 "$_pf/home" "$_pf/run" "$_pf/tmp" || true
     if ! cargo build --locked --offline --features lab-hooks -j "$CARGO_BUILD_JOBS" \
-            --bin pikes --bin pikes-compat-lua --example wmprobe > "$_pf/build.log" 2>&1; then
+            --bin pikes --bin pikes-compat-lua --bin pikes-compat-hypr --example wmprobe > "$_pf/build.log" 2>&1; then
         printf 'result=FAIL reason=cargo_build_failed\n' > "$_pf/result.txt"
         receipt "mode=pikes result=FAIL reason=cargo_build_failed"
         return 1
@@ -2259,6 +2536,7 @@ run_pikes() {
     _target="${CARGO_TARGET_DIR:-/lab/target}"
     BIN="$_target/debug/pikes"
     ADAPTER_BIN="$_target/debug/pikes-compat-lua"
+    HYPR_BIN="$_target/debug/pikes-compat-hypr"
     WMPROBE_BIN="$_target/debug/examples/wmprobe"
     LUA_BIN="$(command -v lua 2>/dev/null || command -v lua5.5 2>/dev/null || true)"
     [ -x "$BIN" ] || { printf 'result=FAIL reason=binary_missing\n' > "$_pf/result.txt"; return 1; }
@@ -2491,6 +2769,192 @@ UWSM_EOF
         printf 'behavior.layer_shell.stock_shell=unknown\n'
         printf 'recovery.worker_restart=supported_preserves_client_connection\n'
     } > "$_obs"
+    # D247: Pikes-side first desktop workflow with the real unmodified stock
+    # Omarchy shell (Quickshell 0.3.2) under the current Pikes authority.
+    pikes_desktop_workflow() {
+        _dir="$_pf/desktop"
+        rm -rf "$_dir"
+        mkdir -p "$_dir/home/.config" "$_dir/home/.local/state" "$_dir/home/.local/share" \
+            "$_dir/home/.cache" "$_dir/run" "$_dir/tmp" "$_dir/bin"
+        chmod 700 "$_dir/home" "$_dir/run" "$_dir/tmp" 2>/dev/null || true
+        : > "$OUT/pikes-desktop-evidence.txt"
+        pdesk_say() {
+            receipt "pikes_desktop_$*"
+            printf 'PIKES-COMPAT: pikes_desktop_%s\n' "$*" >> "$OUT/pikes-desktop-evidence.txt"
+        }
+        if [ ! -x /usr/bin/quickshell ] || [ ! -f /usr/share/omarchy/shell/shell.qml ]; then
+            pdesk_say "staged=no"
+            return 0
+        fi
+        pdesk_say "staged=yes quickshell_version=$(quickshell --version 2>&1 | head -n1)"
+        if [ -x "$HYPR_BIN" ]; then
+            ln -sf "$HYPR_BIN" "$_dir/bin/hyprctl" 2>/dev/null || true
+        fi
+        "$BIN" session --runtime-dir "$_dir/run" --output-size 320x240 --presenter software --wm \
+            --theme /usr/share/omarchy/themes/tokyo-night/colors.toml > "$_dir/session.log" 2>&1 &
+        _dpid=$!
+        _i=0
+        while [ "$_i" -lt 120 ]; do
+            if [ -S "$_dir/run/wayland-0" ] && [ -S "$_dir/run/ctl.sock" ]; then break; fi
+            kill -0 "$_dpid" 2>/dev/null || break
+            sleep 0.1; _i=$((_i + 1))
+        done
+        if [ ! -S "$_dir/run/wayland-0" ] || [ ! -S "$_dir/run/ctl.sock" ]; then
+            pdesk_say "result=session_not_ready"
+            kill "$_dpid" 2>/dev/null || true
+            wait "$_dpid" 2>/dev/null || true
+            return 0
+        fi
+        env -i \
+            PATH="$_dir/bin:/usr/share/omarchy/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
+            HOME="$_dir/home" XDG_RUNTIME_DIR="$_dir/run" \
+            XDG_CONFIG_HOME="$_dir/home/.config" XDG_CACHE_HOME="$_dir/home/.cache" \
+            XDG_DATA_HOME="$_dir/home/.local/share" XDG_STATE_HOME="$_dir/home/.local/state" \
+            XDG_DATA_DIRS="/usr/local/share:/usr/share" XDG_CURRENT_DESKTOP=Hyprland \
+            WAYLAND_DISPLAY=wayland-0 OMARCHY_PATH=/usr/share/omarchy \
+            QT_QPA_PLATFORM=wayland QT_QUICK_BACKEND=software QT_LOGGING_RULES="*.debug=false" \
+            NO_AT_BRIDGE=1 LANG=C.UTF-8 LC_ALL=C.UTF-8 TMPDIR="$_dir/tmp" SHELL=/bin/sh \
+            quickshell -n -p /usr/share/omarchy/shell > "$_dir/qs.out" 2> "$_dir/qs.err" &
+        _qspid=$!
+        _i=0; _st=""
+        while [ "$_i" -lt 160 ]; do
+            kill -0 "$_qspid" 2>/dev/null || break
+            _st="$("$BIN" ctl --runtime-dir "$_dir/run" status 2>/dev/null || true)"
+            _lc="$(printf '%s\n' "$_st" | awk -F= '$1=="layer_count"{print $2; exit}')"
+            _lm="$(printf '%s\n' "$_st" | awk -F= '$1=="layer_mapped"{print $2; exit}')"
+            if [ "$_lc" = "4" ] && [ "$_lm" = "4" ] && \
+                    printf '%s\n' "$_st" | grep -q '^global_shortcuts=46$'; then
+                break
+            fi
+            sleep 0.25; _i=$((_i + 1))
+        done
+        _alive=no; kill -0 "$_qspid" 2>/dev/null && _alive=yes
+        _lc="$(printf '%s\n' "$_st" | awk -F= '$1=="layer_count"{print $2; exit}')"
+        _lm="$(printf '%s\n' "$_st" | awk -F= '$1=="layer_mapped"{print $2; exit}')"
+        _gs="$(printf '%s\n' "$_st" | awk -F= '$1=="global_shortcuts"{print $2; exit}')"
+        _ua="$(printf '%s\n' "$_st" | awk -F= '$1=="usable_area"{print $2; exit}')"
+        _ll="$(printf '%s\n' "$_st" | awk -F= '$1=="layer_layout"{print $2; exit}')"
+        pdesk_say "shell_pid=$_qspid alive=$_alive wait_quarters=$_i"
+        pdesk_say "layer_count=${_lc:-unknown} layer_mapped=${_lm:-unknown} global_shortcuts=${_gs:-unknown} usable_area=${_ua:-unknown}"
+        pdesk_say "layer_layout=${_ll:-unknown}"
+        printf '%s\n' "$_st" > "$_dir/status-base.txt"
+        _ping="$(env -i \
+            PATH="$_dir/bin:/usr/share/omarchy/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
+            HOME="$_dir/home" XDG_RUNTIME_DIR="$_dir/run" \
+            XDG_CONFIG_HOME="$_dir/home/.config" XDG_CACHE_HOME="$_dir/home/.cache" \
+            XDG_DATA_HOME="$_dir/home/.local/share" XDG_STATE_HOME="$_dir/home/.local/state" \
+            XDG_DATA_DIRS="/usr/local/share:/usr/share" XDG_CURRENT_DESKTOP=Hyprland \
+            WAYLAND_DISPLAY=wayland-0 OMARCHY_PATH=/usr/share/omarchy \
+            QT_QPA_PLATFORM=wayland QT_QUICK_BACKEND=software QT_LOGGING_RULES="*.debug=false" \
+            NO_AT_BRIDGE=1 LANG=C.UTF-8 LC_ALL=C.UTF-8 TMPDIR="$_dir/tmp" SHELL=/bin/sh \
+            qs ipc -n -p /usr/share/omarchy/shell call -- shell ping 2>/dev/null | tr '\n' ' ' | head -c 160)"
+        pdesk_say "ipc_ping=${_ping:-empty}"
+        env -i \
+            PATH="$_dir/bin:/usr/share/omarchy/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
+            HOME="$_dir/home" XDG_RUNTIME_DIR="$_dir/run" \
+            XDG_CONFIG_HOME="$_dir/home/.config" XDG_CACHE_HOME="$_dir/home/.cache" \
+            XDG_DATA_HOME="$_dir/home/.local/share" XDG_STATE_HOME="$_dir/home/.local/state" \
+            XDG_DATA_DIRS="/usr/local/share:/usr/share" XDG_CURRENT_DESKTOP=Hyprland \
+            WAYLAND_DISPLAY=wayland-0 OMARCHY_PATH=/usr/share/omarchy \
+            QT_QPA_PLATFORM=wayland QT_QUICK_BACKEND=software QT_LOGGING_RULES="*.debug=false" \
+            NO_AT_BRIDGE=1 LANG=C.UTF-8 LC_ALL=C.UTF-8 TMPDIR="$_dir/tmp" SHELL=/bin/sh \
+            TERM=xterm-256color \
+            foot --app-id=compat-shell-foot --title=compat-shell-foot -e /bin/sh -c 'sleep 30' \
+            > "$_dir/foot.log" 2>&1 &
+        _fpid=$!
+        _i=0; _fmap=no
+        while [ "$_i" -lt 120 ]; do
+            kill -0 "$_fpid" 2>/dev/null || break
+            _st="$("$BIN" ctl --runtime-dir "$_dir/run" status 2>/dev/null || true)"
+            if printf '%s\n' "$_st" | grep -q '^wm_windows=1$'; then _fmap=yes; break; fi
+            sleep 0.1; _i=$((_i + 1))
+        done
+        "$BIN" omarchy-adapter --runtime-dir "$_dir/run" --once > "$_dir/adapter-once.txt" 2>&1 || true
+        if grep -q '"appId":"compat-shell-foot"' "$_dir/adapter-once.txt" 2>/dev/null; then _fmap=yes; fi
+        _cc="$(printf '%s\n' "$_st" | awk -F= '$1=="wm_windows"{print $2; exit}')"
+        pdesk_say "foot_pid=$_fpid mapped=$_fmap wait_tenths=$_i client_count=${_cc:-unknown}"
+        _wsa="$(printf '%s\n' "$_st" | awk -F= '$1=="workspace"{print $2; exit}')"
+        pdesk_say "workspace_before=${_wsa:-unknown}"
+        _disp="$("$BIN" ctl --runtime-dir "$_dir/run" omarchy-workspace 2 2>&1 | tr '\n' ' ' | head -c 160)"
+        pdesk_say "dispatch_workspace2=${_disp:-empty}"
+        _i=0; _wsa=""
+        while [ "$_i" -lt 80 ]; do
+            _st="$("$BIN" ctl --runtime-dir "$_dir/run" status 2>/dev/null || true)"
+            _wsa="$(printf '%s\n' "$_st" | awk -F= '$1=="workspace"{print $2; exit}')"
+            [ "$_wsa" = "2" ] && break
+            sleep 0.1; _i=$((_i + 1))
+        done
+        _wsc="$(printf '%s\n' "$_st" | awk -F= '$1=="workspace_count"{print $2; exit}')"
+        _cc="$(printf '%s\n' "$_st" | awk -F= '$1=="wm_windows"{print $2; exit}')"
+        pdesk_say "workspace_after=${_wsa:-unknown} workspace_count=${_wsc:-unknown} client_count_after=${_cc:-unknown}"
+        printf '%s\n' "$_st" > "$_dir/status-after.txt"
+        XDG_RUNTIME_DIR="$_dir/run" WAYLAND_DISPLAY=wayland-0 timeout 8 wayland-info > "$_dir/wayland-info.txt" 2>"$_dir/wayland-info.err" || true
+        pdesk_say "stderr_head=$(head -c 1000 "$_dir/qs.err" 2>/dev/null | tr '\n' ' ')"
+        pdesk_say "stdout_head=$(head -c 1000 "$_dir/qs.out" 2>/dev/null | tr '\n' ' ')"
+        pdesk_say "stdout_tail=$(tail -n 10 "$_dir/qs.out" 2>/dev/null | tr '\n' ' ' | head -c 1000)"
+        kill "$_fpid" 2>/dev/null || true
+        kill "$_qspid" 2>/dev/null || true
+        sleep 0.5
+        _qgone=yes; kill -0 "$_qspid" 2>/dev/null && _qgone=no
+        kill -9 "$_qspid" 2>/dev/null || true
+        wait "$_qspid" 2>/dev/null || true
+        pdesk_say "stopped=$_qgone"
+        "$BIN" ctl --runtime-dir "$_dir/run" quit >/dev/null 2>&1 || true
+        sleep 0.3
+        kill "$_dpid" 2>/dev/null || true
+        wait "$_dpid" 2>/dev/null || true
+        cp "$_dir/status-base.txt" "$OUT/pikes-desktop-status-base.txt" 2>/dev/null || true
+        cp "$_dir/status-after.txt" "$OUT/pikes-desktop-status-after.txt" 2>/dev/null || true
+        cp "$_dir/adapter-once.txt" "$OUT/pikes-desktop-adapter-once.txt" 2>/dev/null || true
+        cp "$_dir/qs.out" "$OUT/pikes-desktop-qs.out" 2>/dev/null || true
+        cp "$_dir/qs.err" "$OUT/pikes-desktop-qs.err" 2>/dev/null || true
+        _ds_shell=unknown
+        if [ "$_alive" = yes ] && [ "${_lc:-0}" = "4" ] && [ "${_lm:-0}" = "4" ]; then
+            case "${_gs:-0}" in ''|*[!0-9]*) _gs=0 ;; esac
+            if [ "$_gs" -ge 40 ]; then _ds_shell="verified:displayed:pikes-stock-omarchy-shell"; fi
+        fi
+        if [ "$_ds_shell" = unknown ]; then _ds_shell="unverified:pikes_stock_shell_not_displayed"; fi
+        _fmap_obs=unknown
+        case "$_fmap" in yes|no) _fmap_obs="$_fmap" ;; esac
+        {
+            printf 'schema=compat-observation/2\n'
+            printf 'role=pikes\n'
+            printf 'observation=real_pikes_stock_omarchy_shell_desktop\n'
+            if [ -f "$_dir/wayland-info.txt" ]; then
+                awk '/^interface:/ {
+                    line=$0
+                    sub(/^interface: *'\''/, "", line)
+                    name=line
+                    sub(/'\''.*$/, "", name)
+                    ver=""
+                    if (match(line, /version: *[0-9]+/)) {
+                        ver=substr(line, RSTART, RLENGTH)
+                        sub(/^version: */, "", ver)
+                    }
+                    if (name != "" && ver != "") printf "protocol.%s=%s\n", name, ver
+                }' "$_dir/wayland-info.txt"
+            fi
+            printf 'workspace.count=%s\n' "$(printf '%s' "${_wsc:-}" | grep -Eq '^[0-9]+$' && printf '%s' "$_wsc" || printf unknown)"
+            printf 'workspace.active=%s\n' "$(printf '%s' "${_wsa:-}" | grep -Eq '^[0-9]+$' && printf '%s' "$_wsa" || printf unknown)"
+            printf 'client.count=%s\n' "$(printf '%s' "${_cc:-}" | grep -Eq '^[0-9]+$' && printf '%s' "$_cc" || printf unknown)"
+            printf 'client.foot.mapped=%s\n' "$_fmap_obs"
+            printf 'config.accepted=unknown\n'
+            printf 'layer.waybar.mapped=unknown\n'
+            printf 'ipc.surface=unknown\n'
+            printf 'ipc.hyprctl=unknown\n'
+            printf 'behavior.clipboard.transfer=unknown\n'
+            printf 'behavior.subsurface.composition=unknown\n'
+            printf 'behavior.global_shortcuts.workflow=unknown\n'
+            printf 'behavior.focus_grab.interaction=unknown\n'
+            printf 'behavior.night_light.color_adjust=unknown\n'
+            printf 'behavior.layer_shell.stock_shell=%s\n' "$_ds_shell"
+            printf 'recovery.worker_restart=unknown\n'
+        } > "$OUT/pikes-desktop-observation.txt"
+        pdesk_say "result=complete observation=$OUT/pikes-desktop-observation.txt"
+        export HOME="$_pf/home" XDG_RUNTIME_DIR="$_pf/run" XDG_CACHE_HOME="$_pf/home/.cache" TMPDIR="$_pf/tmp"
+        unset WAYLAND_DISPLAY || true
+    }
+    pikes_desktop_workflow
     printf 'result=PASS observation=%s\n' "$_obs" > "$_pf/result.txt"
     receipt "mode=pikes result=PASS observation=measured wayland_info_lines=$(wc -l < "$_pf/wayland-info.txt" 2>/dev/null || echo 0)"
     return 0
@@ -2569,8 +3033,24 @@ run_all() {
     _cmp_summary="$(awk -F '\t' '$1 == "summary" { print $2 " " $3 " " $4 " " $5 " " $6; exit }' "$OUT/compare.txt" 2>/dev/null || true)"
     _cmp_classification="$(awk -F '\t' '$1 == "category" { for (i = 3; i <= 8; i++) { split($i, a, "="); v[a[1]] = a[2] } printf "%s%s[rows=%s match=%s diff=%s unknown=%s arch=%s gate=%s]", (n++ ? ";" : ""), $2, v["rows"], v["match"], v["diff"], v["unknown"], v["architectural_difference"], v["required_for_gate"] }' "$OUT/compare.txt" 2>/dev/null || true)"
     _cmp_incomplete="$(awk -F '\t' '$1 == "incompleteness" { print $2 " " $3 " " $4 " " $5; exit }' "$OUT/compare.txt" 2>/dev/null || true)"
+    _dsk_cmp=none
+    _dsk_summary=none
+    _dsk_ref_displayed=no
+    _dsk_pks_displayed=no
+    if [ -f "$OUT/guest/desktop-observation.txt" ] && [ -f "$OUT/pikes-desktop-observation.txt" ]; then
+        _dsk_rc=0
+        compare_observations "$OUT/guest/desktop-observation.txt" "$OUT/pikes-desktop-observation.txt" "$OUT/desktop-compare.txt" || _dsk_rc=$?
+        if [ "$_dsk_rc" = "0" ]; then _dsk_cmp=available; else _dsk_cmp=schema_error; fi
+        _dsk_summary="$(awk -F '\t' '$1 == "summary" { print $2 " " $3 " " $4 " " $5 " " $6; exit }' "$OUT/desktop-compare.txt" 2>/dev/null || true)"
+        grep -q '^behavior.layer_shell.stock_shell=verified:displayed:' "$OUT/guest/desktop-observation.txt" 2>/dev/null && _dsk_ref_displayed=yes
+        grep -q '^behavior.layer_shell.stock_shell=verified:displayed:' "$OUT/pikes-desktop-observation.txt" 2>/dev/null && _dsk_pks_displayed=yes
+    fi
     if [ "$_real" = "yes" ]; then
-        _scope=guest-qemu-tcg-llvmpipe-virtio-gpu-vkms-real-pinned-hyprland-plus-pikes-lab-no-real-omarchy-shell-no-physical-gpu
+        if [ "$_dsk_ref_displayed" = "yes" ]; then
+            _scope=guest-qemu-tcg-llvmpipe-virtio-gpu-vkms-real-pinned-hyprland-plus-real-unmodified-omarchy-quickshell-desktop-workflow-plus-pikes-lab-no-physical-gpu
+        else
+            _scope=guest-qemu-tcg-llvmpipe-virtio-gpu-vkms-real-pinned-hyprland-plus-pikes-lab-no-real-omarchy-shell-no-physical-gpu
+        fi
     else
         _scope=harness-contract-only-plus-pikes-lab-observation-no-real-hyprland
     fi
@@ -2594,6 +3074,10 @@ run_all() {
         printf 'comparison_classification=%s\n' "${_cmp_classification:-none}"
         printf 'comparison_incompleteness=%s\n' "${_cmp_incomplete:-none}"
         printf 'dwindle_reference_compare=%s\n' "${_dw_cmp:-none}"
+        printf 'desktop_comparison=%s\n' "$_dsk_cmp"
+        printf 'desktop_comparison_summary=%s\n' "$_dsk_summary"
+        printf 'desktop_reference_stock_shell_displayed=%s\n' "$_dsk_ref_displayed"
+        printf 'desktop_pikes_stock_shell_displayed=%s\n' "$_dsk_pks_displayed"
         printf 'classification_manifest=%s\n' "$MANIFEST_REL"
         printf 'release_gate=separate_command_compat-gate_not_run_by_diagnostic_all\n'
         printf 'evidence_scope=%s\n' "$_scope"
