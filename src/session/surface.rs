@@ -977,20 +977,7 @@ impl SessionState {
                     if tile.is_empty() {
                         return None;
                     }
-                    let cfg = wm.config();
-                    let border_size = wm.window_border_size(key);
-                    let border = if wm.is_fullscreen(key) || border_size == 0 {
-                        BorderStyle::default()
-                    } else {
-                        BorderStyle {
-                            width: border_size,
-                            rgb: if wm.focused() == Some(key) {
-                                cfg.active_border
-                            } else {
-                                cfg.inactive_border
-                            },
-                        }
-                    };
+                    let border = self.wm_border_style(wm, key);
                     // Explicit window geometry bounds the visible window inside
                     // the allocated tile (shadows/overhang are cropped); unset
                     // geometry keeps the historical full-tile behavior.

@@ -12,6 +12,7 @@ use crate::core::input::{
 };
 use crate::core::wm::{
     fit_aspect_ratio, CommandOutcome, WindowPolicy, MAX_FLOAT_COORD, MAX_FLOAT_DIMENSION,
+    MAX_RESIZE_PIXELS,
 };
 
 const MAX_PENDING_EVALS: usize = 4;
@@ -125,21 +126,26 @@ impl SessionState {
         layer.y = tile.y;
         layer.tile_width = tile.width;
         layer.tile_height = tile.height;
+        layer.border = self.wm_border_style(wm, key);
+        Some(layer)
+    }
+
+    /// Canonical border ring style for one WM window (none for fullscreen or
+    /// zero-width borders; active/inactive focus color otherwise).
+    pub(super) fn wm_border_style(&self, wm: &Wm, key: SurfaceKey) -> BorderStyle {
         let cfg = wm.config();
         let border_size = wm.window_border_size(key);
-        layer.border = if wm.is_fullscreen(key) || border_size == 0 {
-            BorderStyle::default()
-        } else {
-            BorderStyle {
-                width: border_size,
-                rgb: if wm.focused() == Some(key) {
-                    cfg.active_border
-                } else {
-                    cfg.inactive_border
-                },
-            }
-        };
-        Some(layer)
+        if wm.is_fullscreen(key) || border_size == 0 {
+            return BorderStyle::default();
+        }
+        BorderStyle {
+            width: border_size,
+            rgb: if wm.focused() == Some(key) {
+                cfg.active_border
+            } else {
+                cfg.inactive_border
+            },
+        }
     }
 
     pub(super) fn layer_layer_for_in(
@@ -735,18 +741,10 @@ impl SessionState {
                 continue;
             }
             let floating = self.wm.is_floating(key) && !self.wm.is_fullscreen(key);
-            let outer = if floating {
-                match self.wm.floating_outer_rect_for(key, output, area) {
-                    Some(rect) => rect,
-                    None => continue,
-                }
-            } else {
-                match self.wm.rect_for(key, output, area) {
-                    Some(rect) => rect,
-                    None => continue,
-                }
+            let Some(outer) = self.wm.outer_rect_for(key, output, area) else {
+                continue;
             };
-            let hit = if floating && grab > 0 {
+            let hit = if (border_path || floating) && grab > 0 {
                 expand_tile_rect(outer, grab as i32)
             } else {
                 outer
@@ -787,6 +785,7 @@ impl SessionState {
         edges
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn start_pointer_interaction(
         &mut self,
         key: SurfaceKey,
@@ -795,6 +794,7 @@ impl SessionState {
         button: u32,
         px: i32,
         py: i32,
+        tiled: bool,
     ) -> bool {
         match self.input.press_button(button) {
             Ok(InputResult::Applied | InputResult::NoFocus) => {}
@@ -802,6 +802,7 @@ impl SessionState {
         }
         self.input.set_pointer_interaction(PointerInteraction {
             surface: key,
+            tiled,
             resize,
             edges: if resize {
                 Self::pointer_resize_edges(outer, px, py)
@@ -843,18 +844,22 @@ impl SessionState {
             };
             self.focus_pointer_interaction_window(key);
             let resize = matches!(action, BindingAction::WindowResize);
+            let output = self.wm_output_rect();
+            let area = self.usable_area_for(&self.layer_stack);
             if floating {
-                let output = self.wm_output_rect();
-                let area = self.usable_area_for(&self.layer_stack);
                 let Some(outer) = self.wm.floating_outer_rect_for(key, output, area) else {
                     return false;
                 };
-                return self.start_pointer_interaction(key, outer, resize, button, px, py);
+                return self.start_pointer_interaction(key, outer, resize, button, px, py, false);
             }
-            // Pinned Hyprland moves a tiled window by temporarily floating it
-            // and resizes tiled targets via the layout tree. Pikes bounds this
-            // to floating windows: focus is applied, geometry is unchanged and
-            // the chord pair is consumed explicitly rather than approximated.
+            if !self.wm.is_fullscreen(key) {
+                let Some(outer) = self.wm.outer_rect_for(key, output, area) else {
+                    return false;
+                };
+                return self.start_pointer_interaction(key, outer, resize, button, px, py, true);
+            }
+            // Fullscreen/maximized targets keep the bounded refusal: focus is
+            // applied, geometry is unchanged and the chord pair is consumed.
             match self.input.press_button(button) {
                 Ok(InputResult::Applied | InputResult::NoFocus) => {
                     self.input.mark_consumed_pointer_button(button);
@@ -877,30 +882,73 @@ impl SessionState {
             let Some((key, outer, floating)) = self.pointer_hit_window(px, py, true) else {
                 return false;
             };
-            if !floating || outer.contains(px, py) {
+            if outer.contains(px, py) || self.wm.is_fullscreen(key) {
                 return false;
             }
             self.focus_pointer_interaction_window(key);
-            let output = self.wm_output_rect();
-            let area = self.usable_area_for(&self.layer_stack);
-            let Some(outer) = self.wm.floating_outer_rect_for(key, output, area) else {
-                return false;
-            };
-            self.start_pointer_interaction(key, outer, true, button, px, py)
+            self.start_pointer_interaction(key, outer, true, button, px, py, !floating)
         }
     }
 
-    pub(super) fn pointer_interaction_end_button(&mut self, button: u32) -> bool {
-        if self
-            .input
-            .pointer_interaction()
-            .is_some_and(|interaction| interaction.button == button)
+    /// Tiled window under the release pointer that is a legal reorder target:
+    /// visible, same workspace, tiled, not fullscreen/floating/grouped, and
+    /// distinct from the dragged source.
+    fn pointer_tiled_drop_target(
+        &self,
+        source: SurfaceKey,
+        px: i32,
+        py: i32,
+    ) -> Option<SurfaceKey> {
+        if !self.wm.contains(source)
+            || !self.wm.is_visible(source)
+            || self.wm.is_floating(source)
+            || self.wm.is_fullscreen(source)
+            || self.wm.window_grouped(source)
         {
-            self.input.end_pointer_interaction();
-            true
-        } else {
-            false
+            return None;
         }
+        let workspace = self.wm.workspace_of(source)?;
+        let output = self.wm_output_rect();
+        let area = self.usable_area_for(&self.layer_stack);
+        self.wm.displayed_windows().into_iter().rev().find(|key| {
+            *key != source
+                && self.wm.workspace_of(*key) == Some(workspace)
+                && self.wm.is_visible(*key)
+                && !self.wm.is_floating(*key)
+                && !self.wm.is_fullscreen(*key)
+                && !self.wm.window_grouped(*key)
+                && self
+                    .wm
+                    .outer_rect_for(*key, output, area)
+                    .is_some_and(|rect| !rect.is_empty() && rect.contains(px, py))
+        })
+    }
+
+    pub(super) fn pointer_interaction_end_button(&mut self, button: u32) -> bool {
+        let Some(state) = self.input.pointer_interaction() else {
+            return false;
+        };
+        if state.button != button {
+            return false;
+        }
+        self.input.end_pointer_interaction();
+        if state.tiled
+            && !state.resize
+            && state.threshold_reached
+            && self.config.wm_enabled
+            && !self.core.lock_active()
+            && !self.input.lock_active()
+            && self.lock_phase == SessionLockPhase::Unlocked
+        {
+            let (px, py) = self.input.pointer_position();
+            if let Some(target) = self.pointer_tiled_drop_target(state.surface, px, py) {
+                self.wm_handle_command(WmCommand::SwapWindow {
+                    window: state.surface,
+                    target,
+                });
+            }
+        }
+        true
     }
 
     /// Apply bounded physical pointer motion to the active interactive move or
@@ -909,14 +957,18 @@ impl SessionState {
         let Some(mut state) = self.input.pointer_interaction() else {
             return;
         };
+        let mode_ok = if state.tiled {
+            !self.wm.is_floating(state.surface) && !self.wm.is_fullscreen(state.surface)
+        } else {
+            self.wm.is_floating(state.surface) && !self.wm.is_fullscreen(state.surface)
+        };
         if !self.config.wm_enabled
             || self.core.lock_active()
             || self.input.lock_active()
             || self.lock_phase != SessionLockPhase::Unlocked
             || !self.wm.contains(state.surface)
-            || !self.wm.is_floating(state.surface)
-            || self.wm.is_fullscreen(state.surface)
             || !self.wm.is_visible(state.surface)
+            || !mode_ok
         {
             self.input.end_pointer_interaction();
             return;
@@ -936,6 +988,26 @@ impl SessionState {
             if let Some(current) = self.input.pointer_interaction_mut() {
                 *current = state;
             }
+        }
+        if state.tiled {
+            if state.resize {
+                let max = i64::from(MAX_RESIZE_PIXELS);
+                let dx = (i64::from(px) - i64::from(state.start_pointer_x)).clamp(-max, max) as i32;
+                let dy = (i64::from(py) - i64::from(state.start_pointer_y)).clamp(-max, max) as i32;
+                if dx != 0 || dy != 0 {
+                    self.wm_handle_command(WmCommand::ResizeWindow {
+                        window: state.surface,
+                        x: dx,
+                        y: dy,
+                    });
+                    state.start_pointer_x = px;
+                    state.start_pointer_y = py;
+                    if let Some(current) = self.input.pointer_interaction_mut() {
+                        *current = state;
+                    }
+                }
+            }
+            return;
         }
         let area = self.usable_area_for(&self.layer_stack);
         if area.width == 0 || area.height == 0 {

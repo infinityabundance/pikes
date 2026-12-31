@@ -18593,3 +18593,76 @@ no host devices, no Python). Artifacts are fresh under `lab/artifacts/`.
   and lock/deferred scenes stay conservative global fallbacks. No differential
   Hyprland parity, visual parity, physical GPU/DRM/seat/login or 1080p
   independent-reviewer result is claimed.
+
+## D245 — Bounded tiled pointer drag/reorder, pointer split resize and canonical outer geometry
+
+- **Changes.** `src/core/input.rs` adds the bounded `PointerInteraction.tiled`
+  mode; `src/core/wm.rs` adds `outer_rect_from_content`,
+  `Wm::outer_rect_for`, `Wm::window_grouped`, `WmCommand::SwapWindow`
+  (reusing `swap_placed_in`), and consolidates duplicated floating aspect
+  geometry into `aspect_adjusted_outer_size` while `floating_outer_rect_for`
+  delegates to the shared outer conversion; `src/session/wm.rs` routes
+  physical `window.drag`/`window.resize` and `resize_on_border` tiled presses
+  through the existing pointer interaction path, selects an eligible tiled
+  drop target on release, applies incremental bounded `ResizeWindow` deltas
+  for tiled split resize, and centralizes border styling in
+  `SessionState::wm_border_style` (also used by `session/surface.rs`).
+- **Behavior/pixel proof.** `tests/compat_lua_adapter.rs`
+  `authority_pointer_tiled_reorder_split_resize_border_lock_and_worker_recovery`
+  uses two real SHM solid clients with distinct colors and verifies: initial
+  `12,12,141x216`/`167,12,141x216` bordered scene; no-target within-tile and
+  outside-output drags are no-ops; Super+left drag swaps tree leaves with exact
+  geometry, focus on dragged surface, tiled xdg states `[5,6,7,8]` preserved
+  and byte-exact expected scene; swap-back restores; Super+right resize
+  threshold reset then +30 gives exact `12,12,171x216`/`197,12,111x216` with
+  pixel oracle and -30 restores; border-only press 5 px outside the left outer
+  box inside 2+8 grab resizes +30 and right-border -30 restores; fullscreen
+  drag is a consumed no-op; tiled drag released over a floating window does
+  not swap; lock during a tiled drag cancels without swap or stuck button;
+  worker SIGKILL during tiled drag preserves layout/interaction and applies
+  the swap only on post-recovery release with byte-exact recovered scene.
+  `tests/working_day_court.rs` `pointer_focus` proves the same real-foot
+  reorder/resize/restore path with the corrected scenario summary
+  (`tiled_drag_reorder=true tiled_split_resize=true tiled_pointer_no_float=true`).
+  `src/core/wm.rs` proves the canonical 4-pixel outer expansion, floating
+  equality, fullscreen/maximized borderless outer, and atomic validation of
+  `SwapWindow` (self/unknown/cross-workspace/pinned rejected unchanged).
+- **Validation commands/artifacts (sequential bounded lab; all oom_kill=0,
+  swap 0, 2 CPUs, 256 PIDs).** `doctor-1798733770` PASS;
+  `fmt-fix-1798733897`/`-1798734014`/`-1798734465` PASS;
+  `clippy-1798733904`/`-1798734019`/`-1798734469` PASS; focused core tests
+  `shell-1798733943`/`-1798733953` 1/0 each; new integration
+  `shell-1798733972` 1/0; existing pointer `shell-1798733978` 1/0;
+  full `test-1798734613` **1001 passed / 0 failed / 61 ignored across 70
+  blocks** (70 s, exit 0); `working-day-court-1798734473` **36 PASS / 11
+  SKIP / 6 BLOCKED / 0 FAIL across 53** (27,545 ms);
+  `usability-court-1798734265` PASS (8,377 ms); `omarchy-court-1798734281`
+  **10/0** (94.95 s); `lock-court-1798734277` **4/0**;
+  `budget-1798734594` **PASS**; `footprint-1798734059`
+  **budget_verdict=yes**. Initial focused failures
+  `shell-1798733933`/`-1798733955` were test-expectation mistakes (maximized
+  work-area outer and hidden layout during lock), corrected in tests;
+  production behavior was not weakened.
+- **Budget/footprint.** Authority **52,320/52,400 SLOC** in 52 files
+  (`session/mod.rs` raw 6,939/7,130; `core/wm.rs` 4,083/8,254 raw;
+  `session/wm.rs` 1,860/2,039; `session/surface.rs` 3,098/3,383;
+  `core/input.rs` 1,499/2,813); renderer 2,397/2,400; nested 1,339/1,365;
+  adapter Rust 13,280/13,450; Lua shim 2,201/2,250; client 3,166/3,300;
+  deployment **72,502/72,600** SLOC. Authority unstripped 39,417,152 B
+  (diagnostic reference 39,600,000); stripped **4,699,000/4,700,000 B**;
+  Lua adapter stripped 1,201,336/1,220,000 B; Hypr adapter stripped
+  693,176/695,800 B; deployment stripped **6,593,512/6,650,000 B**; ready RSS
+  5,860/6,656 KiB (budget), footprint baseline 5,808/6,656 KiB; idle 0 ns / 0
+  context switches; deps 64/70/125; `prod_diagnose_bytes=1815`,
+  `field_count=76`. Deliberate measured revision only
+  `SOURCE_TOTAL_SLOC_BUDGET` 52,250 -> 52,400 (80 headroom ~0.15%) after
+  consolidating duplicate aspect/border helpers; all other ceilings unchanged
+  and passing.
+- **Remaining gaps/non-claims.** Tiled drag is release-time atomic swap/reorder
+  via the existing tree/order swap, not temporary-float movement, live preview,
+  `drag_center_window` or edge insertion; grouped drag targets are excluded;
+  tiled resize uses raw delta through the existing deepest-split ratio rather
+  than edge/corner handles or curved corners. Capture remains content-only by
+  contract; animations, cursor hover icon, pointer warp, scrolling pointer
+  real-client scenario, differential Hyprland parity, visual parity and
+  physical GPU/DRM/seat/login remain unverified or absent.

@@ -387,13 +387,14 @@ pub const POINTER_EDGE_RIGHT: u8 = 2;
 pub const POINTER_EDGE_TOP: u8 = 4;
 pub const POINTER_EDGE_BOTTOM: u8 = 8;
 
-/// Bounded authority-owned interactive pointer move/resize state for one
-/// floating WM window. The geometry is applied transactionally through
-/// `WmCommand` on every accepted motion; this state only records the grab
-/// origin and the button that must release it.
+/// Bounded authority-owned interactive pointer move/resize state for one WM
+/// window (floating geometry or tiled reorder/split ratio). Geometry/layout
+/// changes are applied transactionally through `WmCommand`; this state only
+/// records the grab origin and the button that must release it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PointerInteraction {
     pub surface: SurfaceKey,
+    pub tiled: bool,
     pub resize: bool,
     pub edges: u8,
     pub button: u32,

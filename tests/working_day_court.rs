@@ -4565,16 +4565,18 @@ fn run_main_working_day(lines: &mut Vec<String>) {
     );
     assert_eq!(dragged["pointer_buttons"], "1");
     broker.send(&format!("pointer-button {BTN_LEFT} released"));
-    // Pinned Hyprland temporarily floats a tiled window during SUPER+drag and
-    // resizes tiled targets through the layout tree. Pikes explicitly bounds
-    // interactive pointer drag/resize to floating windows: the chord pair is
-    // consumed, focus may move to the clicked window and geometry is unchanged.
-    let tiled_before: Vec<(String, i32, i32, u32, u32)> = parse_wm_layout(&sess.status())
-        .expect("tiled layout before bounded refusal")
-        .into_iter()
-        .filter(|e| e.visible)
-        .map(|e| (e.key(), e.x, e.y, e.tile_w, e.tile_h))
-        .collect();
+    // D245: tiled pointer drag reorders through the existing dwindle swap and
+    // tiled pointer resize adjusts the deepest split ratio; no temporary float.
+    let tiled_layout = |sess: &SessionProc| -> Vec<(String, i32, i32, u32, u32)> {
+        parse_wm_layout(&sess.status())
+            .expect("parse tiled layout")
+            .into_iter()
+            .filter(|e| e.visible)
+            .map(|e| (e.key(), e.x, e.y, e.tile_w, e.tile_h))
+            .collect()
+    };
+    let tiled_before = tiled_layout(&sess);
+    // Drag that releases on the source tile has no drop target and is unchanged.
     broker.pointer_move(40, 120);
     broker.key(KEY_LEFTMETA, true);
     broker.modifiers(MOD_SUPER, 0, 0, 0);
@@ -4583,6 +4585,58 @@ fn run_main_working_day(lines: &mut Vec<String>) {
     broker.pointer_button(BTN_LEFT, false);
     broker.key(KEY_LEFTMETA, false);
     broker.modifiers(0, 0, 0, 0);
+    wait_quiet(&sess, "tiled drag without drop target quiet");
+    assert_eq!(tiled_layout(&sess), tiled_before);
+    // Drag the left tile onto the right tile and release: atomic tree swap.
+    broker.pointer_move(40, 120);
+    broker.key(KEY_LEFTMETA, true);
+    broker.modifiers(MOD_SUPER, 0, 0, 0);
+    broker.pointer_button(BTN_LEFT, true);
+    broker.pointer_move(220, 120);
+    broker.pointer_button(BTN_LEFT, false);
+    broker.key(KEY_LEFTMETA, false);
+    broker.modifiers(0, 0, 0, 0);
+    let swapped = sess.wait_status(
+        |s| {
+            parse_wm_layout(s).is_ok_and(|l| {
+                let visible: Vec<_> = l.iter().filter(|e| e.visible).collect();
+                visible.len() == 2
+                    && visible.iter().any(|e| {
+                        e.key() == first_key
+                            && e.x == 167
+                            && e.y == 12
+                            && e.tile_w == 141
+                            && e.tile_h == 216
+                    })
+                    && visible.iter().any(|e| {
+                        e.key() == second_key
+                            && e.x == 12
+                            && e.y == 12
+                            && e.tile_w == 141
+                            && e.tile_h == 216
+                    })
+            })
+        },
+        T,
+        "tiled drag swaps foot tiles",
+    );
+    assert_eq!(swapped["pointer_buttons"], "0");
+    // Drag it back to restore the baseline layout.
+    broker.pointer_move(220, 120);
+    broker.key(KEY_LEFTMETA, true);
+    broker.modifiers(MOD_SUPER, 0, 0, 0);
+    broker.pointer_button(BTN_LEFT, true);
+    broker.pointer_move(40, 120);
+    broker.pointer_button(BTN_LEFT, false);
+    broker.key(KEY_LEFTMETA, false);
+    broker.modifiers(0, 0, 0, 0);
+    wait_until(
+        || tiled_layout(&sess) == tiled_before,
+        T,
+        "tiled drag swap restored",
+    )
+    .expect("tiled swap restore");
+    // Tiled pointer resize adjusts the deepest horizontal split by +20 then -20.
     broker.pointer_move(220, 120);
     broker.key(KEY_LEFTMETA, true);
     broker.modifiers(MOD_SUPER, 0, 0, 0);
@@ -4591,17 +4645,46 @@ fn run_main_working_day(lines: &mut Vec<String>) {
     broker.pointer_button(BTN_RIGHT, false);
     broker.key(KEY_LEFTMETA, false);
     broker.modifiers(0, 0, 0, 0);
-    wait_quiet(&sess, "tiled pointer refusal quiet");
-    let tiled_after: Vec<(String, i32, i32, u32, u32)> = parse_wm_layout(&sess.status())
-        .expect("tiled layout after bounded refusal")
-        .into_iter()
-        .filter(|e| e.visible)
-        .map(|e| (e.key(), e.x, e.y, e.tile_w, e.tile_h))
-        .collect();
-    assert_eq!(
-        tiled_after, tiled_before,
-        "tiled drag/resize bounded refusal changed geometry"
+    sess.wait_status(
+        |s| {
+            parse_wm_layout(s).is_ok_and(|l| {
+                let visible: Vec<_> = l.iter().filter(|e| e.visible).collect();
+                visible.len() == 2
+                    && visible.iter().any(|e| {
+                        e.key() == first_key
+                            && e.x == 12
+                            && e.y == 12
+                            && e.tile_w == 161
+                            && e.tile_h == 216
+                    })
+                    && visible.iter().any(|e| {
+                        e.key() == second_key
+                            && e.x == 187
+                            && e.y == 12
+                            && e.tile_w == 121
+                            && e.tile_h == 216
+                    })
+            })
+        },
+        T,
+        "tiled pointer resize adjusts split ratio",
     );
+    broker.pointer_move(240, 140);
+    broker.key(KEY_LEFTMETA, true);
+    broker.modifiers(MOD_SUPER, 0, 0, 0);
+    broker.pointer_button(BTN_RIGHT, true);
+    broker.pointer_move(220, 120);
+    broker.pointer_button(BTN_RIGHT, false);
+    broker.key(KEY_LEFTMETA, false);
+    broker.modifiers(0, 0, 0, 0);
+    wait_until(
+        || tiled_layout(&sess) == tiled_before,
+        T,
+        "tiled pointer resize restored",
+    )
+    .expect("tiled resize restore");
+    wait_quiet(&sess, "tiled pointer reorder and resize quiet");
+    assert_eq!(tiled_layout(&sess), tiled_before);
     assert_eq!(sess.status()["pointer_buttons"], "0");
     // Floating window focus: float the right foot, then click/hover both the
     // visible tiled strip and the floating window above it.
@@ -4973,7 +5056,7 @@ fn run_main_working_day(lines: &mut Vec<String>) {
         "restore right tiled focus",
     );
     lines.push(format!(
-        "scenario=pointer_focus result=PASS claim=pikes_only real=foot-{foot_version} tiled_hover=true tiled_click_no_motion=true floating_hover_click=true drag_suppressed=true tiled_drag_resize_bounded_refusal=true super_left_drag=true drag_pixels_changed=true drag_release_exact_rect=true drag_threshold=0_default right_border_resize=true border_grab_area=2+8 inside_right_no_resize=true plain_left_modifier_mismatch_focus=true lock_refused=true lock_cancels_drag=true worker_kill_preserved=true worker_kill_mid_drag=true worker_pid_changed=true typed_bytes=abcdf ms={}",
+        "scenario=pointer_focus result=PASS claim=pikes_only real=foot-{foot_version} tiled_hover=true tiled_click_no_motion=true floating_hover_click=true drag_suppressed=true tiled_drag_reorder=true tiled_split_resize=true tiled_pointer_no_float=true super_left_drag=true drag_pixels_changed=true drag_release_exact_rect=true drag_threshold=0_default right_border_resize=true border_grab_area=2+8 inside_right_no_resize=true plain_left_modifier_mismatch_focus=true lock_refused=true lock_cancels_drag=true worker_kill_preserved=true worker_kill_mid_drag=true worker_pid_changed=true typed_bytes=abcdf ms={}",
         t_pointer.elapsed().as_millis()
     ));
 

@@ -19882,3 +19882,124 @@ Omarchy edit, no diagnose schema change (`field_count=76`), no minification.
   pending maps/targets/removes and lock/deferred scenes remain conservative
   full fallbacks. No differential Hyprland parity, visual parity, physical
   GPU or 1080p independent-reviewer result is claimed.
+
+## D245 — Bounded tiled pointer drag/reorder, pointer split resize and canonical outer geometry
+
+- **Decision.** Close a bounded slice of the D236 Priority 6 / D242
+  interaction-geometry gap in the session authority: pointer `window.drag()`
+  over a tiled window enters a bounded tiled interaction and releases over
+  another eligible tiled window as one atomic swap/reorder; pointer
+  `window.resize()` over a tiled window and `general:resize_on_border`
+  border-only grabs on tiled windows adjust the deepest split ratio through
+  the existing `ResizeWindow`/`resize_target_in` primitive; and
+  `Wm::outer_rect_for` becomes the single canonical content-to-outer
+  conversion shared by floating outer reconstruction and pointer hit/drop
+  testing. No temporary-float approximation, no parallel layout engine, no
+  pointer warp, no client button leakage, no new dependency, no stock Omarchy
+  edit and no diagnose schema field (`field_count=76`).
+- **Tiled drag/reorder.** `PointerInteraction` gains a bounded `tiled` mode
+  flag (floating interactions are unchanged). A physical-seat pointer chord
+  matching an interactive binding over a non-floating, non-fullscreen tiled
+  window focuses it and enters the tiled interaction without changing
+  geometry on motion; `binds:drag_threshold` still uses Euclidean-squared
+  screen distance with origin reset at crossing. On button release after
+  threshold, the eligible tiled window under the release pointer (same
+  workspace, visible, non-floating, non-fullscreen, non-grouped, distinct
+  from the source) is committed atomically as `WmCommand::SwapWindow {
+  window, target }`, which reuses the existing `swap_placed_in`
+  tree/order/scroll swap primitive. No valid target (same tile, gap/outside,
+  floating/fullscreen/grouped target, removed/hidden/transitioned source) is
+  a consumed no-op. Focus stays on the dragged window, xdg tiled edge states
+  are preserved, and the normal WM transaction/configure/compose/worker path
+  applies the result. This models bounded swap/reorder, not pinned Hyprland's
+  temporary-float free move or live preview.
+- **Tiled split resize.** A `window.resize` binding over a tiled window or a
+  border-only press outside its canonical outer box but inside the
+  `border_size + extend_border_grab_area` grab area starts a tiled resize
+  interaction. After threshold, incremental pointer deltas bounded to
+  ±1024 px per event dispatch the existing `WmCommand::ResizeWindow` against
+  the focused tiled surface, reusing the fixed-point `0.1..=1.9` deepest-split
+  ratio primitive (dwindle and scrolling paths) and its layout intent/cache
+  invalidation. Fullscreen/maximized targets remain a consumed refusal;
+  floating windows retain D227's edge/clamp/aspect path. Focus, minimum tile
+  cover, usable-area geometry and configure/worker truth remain owned by the
+  existing reducer.
+- **Canonical client-vs-outer geometry.** `outer_rect_from_content` expands a
+  content rect by `border_size` on every edge (the previous 4-pixel
+  content-vs-outer difference at border 2) and is shared by
+  `Wm::outer_rect_for` and `Wm::floating_outer_rect_for`;
+  `Wm::outer_rect_for` returns the content rect unchanged for
+  fullscreen/maximized windows (no border ring). Pointer hit testing now uses
+  this canonical outer box for tiled and floating windows alike and expands
+  border-grab hit areas for both; capture keeps its documented content-only
+  (border/gap-excluding) contract. The existing floating drag/resize outer
+  coordinates and the 2*border border ring therefore agree through one helper
+  instead of three local calculations.
+- **Recovery/lock/isolation.** Lock activation, lock-phase changes, adapter
+  clear/reload, client loss, source removal/hide/float/fullscreen transition
+  and workspace change cancel or reject the bounded interaction without
+  leaking held/consumed buttons; target-bound agent input still never starts
+  WM drag/resize. A worker SIGKILL during an active tiled drag preserves the
+  authority interaction state and committed layout, applies no early swap
+  during recovery, and performs the swap when the button is released after
+  recovery. Floating/fullscreen/group/special behaviour outside the bounded
+  path is unchanged.
+- **Tests/validation (sequential bounded lab, all oom_kill=0, swap 0, 2 CPUs,
+  256 PIDs).** Added `src/core/wm.rs`
+  `outer_rect_for_is_one_canonical_client_outer_conversion` and
+  `swap_window_command_reorders_tiles_atomically_and_rejects_invalid_targets`
+  (4-pixel outer expansion, floating/fullscreen equality, atomic swap,
+  self/unknown/cross-workspace/pinned rejection); added
+  `tests/compat_lua_adapter.rs`
+  `authority_pointer_tiled_reorder_split_resize_border_lock_and_worker_recovery`
+  with two real SHM solid clients, exact geometry and distinct-color pixel
+  oracles, threshold/no-target/outside drops, tiled swap-forward/back, split
+  resize ±30 and restore, border-only tiled resize, fullscreen/floating
+  no-regression, lock cancellation, worker SIGKILL recovery and tiled xdg
+  edge-state checks; updated `working_day_court` `pointer_focus` from the old
+  bounded refusal to real-foot tiled reorder/resize/restore. Fresh artifacts:
+  `doctor-1798733770` PASS; `fmt-fix-1798733897`/`-1798734014`/`-1798734465`
+  PASS; `clippy-1798733904`/`-1798734019`/`-1798734469` PASS; focused core
+  `shell-1798733943`/`-1798733953` 1/0 each; new integration
+  `shell-1798733972` 1/0; existing pointer `shell-1798733978` 1/0; full
+  `test-1798734613` **1001 passed / 0 failed / 61 ignored across 70 blocks**
+  (70 s, exit 0); `working-day-court-1798734473` **36 PASS / 11 SKIP / 6
+  BLOCKED / 0 FAIL across 53** (`pointer_focus` reports
+  `tiled_drag_reorder=true tiled_split_resize=true tiled_pointer_no_float=true`);
+  `usability-court-1798734265` PASS; `omarchy-court-1798734281` **10/0**;
+  `lock-court-1798734277` **4/0**; `budget-1798734594` PASS;
+  `footprint-1798734059` `budget_verdict=yes`.
+- **Budget accounting.** Authority **52,320/52,400 SLOC** in 52 files
+  (`session/mod.rs` raw 6,939/7,130; `core/wm.rs` 4,083 SLOC / 8,254 raw;
+  `session/wm.rs` 1,860 / 2,039; `session/surface.rs` 3,098 / 3,383;
+  `core/input.rs` 1,499 / 2,813). Consolidated duplicate floating aspect
+  geometry (`aspect_adjusted_outer_size`) and border-style construction
+  (`SessionState::wm_border_style`) before one deliberate measured revision:
+  `SOURCE_TOTAL_SLOC_BUDGET` 52,250 -> **52,400** (80 headroom ~0.15%) for the
+  canonical geometry helper, bounded tiled pointer state/drop target, explicit
+  `SwapWindow` command reusing the existing swap primitive, and tiled split
+  resize reusing `ResizeWindow`. Renderer 2,397/2,400; nested presenter
+  1,339/1,365; adapter Rust 13,280/13,450; Lua shim 2,201/2,250; client
+  presentation 3,166/3,300; deployment **72,502/72,600** SLOC (unchanged
+  ceiling). Authority unstripped 39,417,152 B (diagnostic reference
+  39,600,000); stripped **4,699,000/4,700,000 B**; Lua adapter stripped
+  1,201,336/1,220,000 B; Hypr adapter stripped 693,176/695,800 B; deployment
+  stripped **6,593,512/6,650,000 B**; ready RSS 5,860/6,656 KiB (budget) /
+  baseline 5,808/6,656 KiB (footprint); idle 0 ns / 0 context switches; deps
+  64 normal / 70 all / 125 lock; `prod_diagnose_bytes=1815`,
+  `field_count=76`. No code moved, excluded, minified, compressed or
+  relocated; no dependency, stock Omarchy file or unrelated ceiling changed.
+- **Remaining gaps/non-claims.** Tiled drag is bounded release-time atomic
+  swap/reorder (not Hyprland's temporary-float free move, live preview,
+  `drag_center_window` or edge-insertion ordering); grouped sources/targets
+  are excluded from drag reorder (active grouped tiled resize remains through
+  the existing ratio path). Tiled resize uses raw pointer deltas through the
+  existing deepest-split ratio primitive, not per-edge/corner tiled handles
+  or curved-corner geometry; `hover_icon_on_border` cursor rendering, pointer
+  warp, animations and differential Hyprland visual/geometry parity remain
+  open. Capture remains content-only by contract and pointer-local conversion
+  still uses the authoritative content mapping; the shared outer helper
+  covers hit testing, draw-border and floating outer reconstruction. Scrolling
+  layouts reuse the same pointer resize/swap primitives but no dedicated
+  real-client pointer scrolling scenario was added. No GPU/physical/seat/
+  differential or visual-parity claim is made.

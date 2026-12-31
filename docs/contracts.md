@@ -15765,3 +15765,62 @@ IPC request coverage baseline (D224)
   revision from 4,692,000 B for +3,520 B required reader-gating code);
   `perf-baseline-1798733518` PASS (no 1080p claim). Renderer resource updates/
   copy-on-write remain open; no differential or physical GPU claim.
+
+## 140. Bounded tiled pointer reorder/split resize and canonical outer geometry (D245)
+
+- **Tiled drag/reorder.** An interactive pointer `window.drag` binding over a
+  tiled (non-floating, non-fullscreen) WM window focuses it and starts a
+  bounded tiled `PointerInteraction` without moving geometry during motion.
+  `binds:drag_threshold` keeps the D227 Euclidean-squared threshold and
+  crossing-origin reset. Releasing after threshold over another eligible
+  tiled window (same displayed workspace, visible, non-floating,
+  non-fullscreen, non-grouped, distinct from source) applies one atomic
+  `WmCommand::SwapWindow { window, target }` through the existing
+  `swap_placed_in` tree/order/scroll swap primitive. No valid target consumes
+  the chord as a no-op; focus stays on the dragged surface; xdg tiled edge
+  states and the normal WM transaction/configure/compose/worker path are
+  preserved. This is bounded swap/reorder, not temporary-float free movement,
+  live preview, `drag_center_window` or edge-insertion ordering.
+- **Tiled split resize.** A `window.resize` binding on a tiled window or a
+  border-only press outside its canonical outer box inside
+  `border_size + extend_border_grab_area` starts a tiled resize interaction.
+  After threshold, incremental pointer deltas bounded to ±1024 px per event
+  call the existing `WmCommand::ResizeWindow` against the focused tiled
+  surface, reusing `resize_target_in`/`resize_axis_for` fixed-point split
+  ratios (`0.1..=1.9`; dwindle and scrolling paths), layout intent/cache
+  invalidation and focus/geometry invariants. Fullscreen/maximized remain a
+  consumed refusal; floating windows keep D227's edge/clamp/aspect path.
+- **Canonical client-vs-outer geometry.** `outer_rect_from_content` expands a
+  content rect by `border_size` per edge (the 4-pixel difference at border 2)
+  and is shared by `Wm::outer_rect_for` and `Wm::floating_outer_rect_for`.
+  `Wm::outer_rect_for` keeps the content rect for fullscreen/maximized
+  borderless windows. Pointer hit testing and pointer hit-area expansion use
+  this one outer box for tiled and floating windows; capture remains
+  content-only (borders/gaps excluded) as previously contracted.
+- **Lock/recovery/isolation.** Lock activation/phase changes, adapter
+  clear/reload, client loss, source removal/hide/float/fullscreen transition
+  and workspace change cancel or reject the interaction without leaking
+  held/consumed buttons; target-bound agent input never triggers WM drag/
+  resize; a worker SIGKILL preserves committed layout and interaction state,
+  applies no early swap or resize, and continues/commits on later input after
+  recovery. Focus-grab/popup/layer precedence is unchanged.
+- **Executable proof.** `src/core/wm.rs` proves canonical outer conversion,
+  borderless fullscreen/maximized and atomic `SwapWindow` validation;
+  `tests/compat_lua_adapter.rs`
+  `authority_pointer_tiled_reorder_split_resize_border_lock_and_worker_recovery`
+  proves exact geometry/distinct-color pixels, threshold/no-target/outside
+  drops, tiled swap/resize/restore, border-only tiled resize,
+  fullscreen/floating no-regression, tiled xdg edge states, lock cancellation
+  and worker SIGKILL recovery; `tests/working_day_court.rs` `pointer_focus`
+  proves real-foot tiled reorder/resize/restore. Validation artifacts:
+  `test-1798734613` 1001/0/61 across 70 blocks;
+  `working-day-court-1798734473` 36/11/6/0; `usability-court-1798734265` PASS;
+  `omarchy-court-1798734281` 10/0; `lock-court-1798734277` 4/0;
+  `budget-1798734594` PASS; `footprint-1798734059` budget_verdict=yes;
+  authority 52,320/52,400 SLOC (one deliberate measured revision for the
+  canonical helper/tiled interaction primitives after consolidation),
+  deployment 72,502/72,600 SLOC, authority stripped 4,699,000/4,700,000 B.
+- **Non-claims.** No temporary-float drag, group reorder, edge-specific tiled
+  resize handles, curved corners, cursor icon, pointer warp, animation,
+  differential Hyprland parity, physical GPU/DRM/seat/login or dedicated
+  real-client scrolling pointer scenario is claimed.

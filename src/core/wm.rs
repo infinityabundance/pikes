@@ -257,6 +257,55 @@ fn outer_size_from_content(content: (u32, u32), border: u32) -> (u32, u32) {
     )
 }
 
+/// The one canonical content-to-outer window-box conversion: expand a content
+/// rectangle by `border` on every edge (the same 2*border difference used by
+/// floating outer positions, pointer hit testing and border rendering).
+fn outer_rect_from_content(inner: TileRect, border: u32) -> TileRect {
+    if inner.is_empty() || border == 0 {
+        return inner;
+    }
+    let b = i64::from(border);
+    let width = i64::from(inner.width).saturating_add(b * 2);
+    let height = i64::from(inner.height).saturating_add(b * 2);
+    TileRect::new(
+        (i64::from(inner.x) - b).clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32,
+        (i64::from(inner.y) - b).clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32,
+        width.clamp(0, i64::from(u32::MAX)) as u32,
+        height.clamp(0, i64::from(u32::MAX)) as u32,
+    )
+}
+
+fn aspect_adjusted_outer_size(
+    meta: &WindowMeta,
+    border: u32,
+    width: u32,
+    height: u32,
+    area: TileRect,
+    current_dims: Option<(u32, u32)>,
+) -> (u32, u32, Option<(u32, u32)>) {
+    if !meta.keep_aspect_ratio {
+        return (width, height, meta.aspect_base);
+    }
+    let base = meta
+        .aspect_base
+        .or_else(|| {
+            meta.float_size
+                .map(|size| content_size_from_outer(size, border))
+        })
+        .or_else(|| current_dims.map(|(w, h)| (w.max(1), h.max(1))));
+    let Some(base) = base else {
+        return (width, height, None);
+    };
+    let desired = content_size_from_outer((width, height), border);
+    let max_outer = (
+        area.width.clamp(1, MAX_FLOAT_DIMENSION),
+        area.height.clamp(1, MAX_FLOAT_DIMENSION),
+    );
+    let fit = fit_aspect_ratio(base, desired, content_size_from_outer(max_outer, border));
+    let outer = outer_size_from_content(fit, border);
+    (outer.0, outer.1, Some(base))
+}
+
 /// Closed tag-name validation shared by authority acceptance and snapshots.
 pub fn valid_window_tag(tag: &str) -> bool {
     !tag.is_empty()
@@ -870,6 +919,10 @@ pub enum WmCommand {
         window: SurfaceKey,
         x: i32,
         y: i32,
+    },
+    SwapWindow {
+        window: SurfaceKey,
+        target: SurfaceKey,
     },
     PinWindow {
         window: Option<SurfaceKey>,
@@ -2110,6 +2163,13 @@ impl Wm {
         self.windows.get(&surface).is_some_and(|meta| meta.pinned)
     }
 
+    /// Whether a tracked window belongs to an active window group.
+    pub fn window_grouped(&self, surface: SurfaceKey) -> bool {
+        self.workspace_of(surface)
+            .and_then(|workspace| self.workspaces.get(workspace))
+            .is_some_and(|ws| ws.group_index(surface).is_some())
+    }
+
     fn pinned_ordered(&self) -> Vec<SurfaceKey> {
         let mut out = Vec::new();
         for workspace in 0..self.workspaces.len() {
@@ -2723,6 +2783,26 @@ impl Wm {
         })
     }
 
+    /// Outer window rectangle of any tracked window (the effective content
+    /// rect plus the per-window border on every edge; fullscreen/maximized
+    /// windows draw no border and keep the content rect). This is the one
+    /// canonical client-vs-outer geometry conversion for hit testing and
+    /// pointer drop targets.
+    pub fn outer_rect_for(
+        &self,
+        surface: SurfaceKey,
+        output: TileRect,
+        area: TileRect,
+    ) -> Option<TileRect> {
+        let inner = self.rect_for(surface, output, area)?;
+        let border = if self.is_fullscreen(surface) {
+            0
+        } else {
+            self.window_border_size(surface)
+        };
+        Some(outer_rect_from_content(inner, border))
+    }
+
     /// Outer rectangle of a tracked floating window (the effective layout
     /// rect plus the per-window border on every edge). Floating positions are
     /// stored and moved in outer coordinates while `rect_for` reports the inner
@@ -2738,18 +2818,9 @@ impl Wm {
             return None;
         }
         let inner = self.rect_for(surface, output, area)?;
-        let border = self.window_border_size(surface);
-        if inner.is_empty() {
-            return Some(inner);
-        }
-        let border = i64::from(border);
-        let width = i64::from(inner.width) + border * 2;
-        let height = i64::from(inner.height) + border * 2;
-        Some(TileRect::new(
-            (i64::from(inner.x) - border).clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32,
-            (i64::from(inner.y) - border).clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32,
-            width.clamp(0, i64::from(u32::MAX)) as u32,
-            height.clamp(0, i64::from(u32::MAX)) as u32,
+        Some(outer_rect_from_content(
+            inner,
+            self.window_border_size(surface),
         ))
     }
 
@@ -3973,30 +4044,7 @@ impl Wm {
             let border = meta
                 .border_size
                 .unwrap_or_else(|| self.workspace_border_size(meta.workspace));
-            if meta.keep_aspect_ratio {
-                let base = meta
-                    .aspect_base
-                    .or_else(|| {
-                        meta.float_size
-                            .map(|size| content_size_from_outer(size, border))
-                    })
-                    .or_else(|| current_dims.map(|(w, h)| (w.max(1), h.max(1))));
-                if let Some(base) = base {
-                    let desired = content_size_from_outer((width, height), border);
-                    let max_outer = (
-                        area.width.clamp(1, MAX_FLOAT_DIMENSION),
-                        area.height.clamp(1, MAX_FLOAT_DIMENSION),
-                    );
-                    let fit =
-                        fit_aspect_ratio(base, desired, content_size_from_outer(max_outer, border));
-                    let outer = outer_size_from_content(fit, border);
-                    (outer.0, outer.1, Some(base))
-                } else {
-                    (width, height, None)
-                }
-            } else {
-                (width, height, meta.aspect_base)
-            }
+            aspect_adjusted_outer_size(meta, border, width, height, area, current_dims)
         };
         let Some(meta) = self.windows.get_mut(&surface) else {
             return false;
@@ -4062,30 +4110,7 @@ impl Wm {
             let border = meta
                 .border_size
                 .unwrap_or_else(|| self.workspace_border_size(meta.workspace));
-            if meta.keep_aspect_ratio {
-                let base = meta
-                    .aspect_base
-                    .or_else(|| {
-                        meta.float_size
-                            .map(|size| content_size_from_outer(size, border))
-                    })
-                    .or_else(|| current_dims.map(|(w, h)| (w.max(1), h.max(1))));
-                if let Some(base) = base {
-                    let desired = content_size_from_outer((width, height), border);
-                    let max_outer = (
-                        area.width.clamp(1, MAX_FLOAT_DIMENSION),
-                        area.height.clamp(1, MAX_FLOAT_DIMENSION),
-                    );
-                    let fit =
-                        fit_aspect_ratio(base, desired, content_size_from_outer(max_outer, border));
-                    let outer = outer_size_from_content(fit, border);
-                    (outer.0, outer.1, Some(base))
-                } else {
-                    (width, height, None)
-                }
-            } else {
-                (width, height, meta.aspect_base)
-            }
+            aspect_adjusted_outer_size(meta, border, width, height, area, current_dims)
         };
         let Some(meta) = self.windows.get_mut(&surface) else {
             return false;
@@ -4542,6 +4567,10 @@ impl Wm {
             WmCommand::ResizeWindow { window, x, y } => {
                 outcome(self.resize_window_in(window, x, y, area))
             }
+            WmCommand::SwapWindow { window, target } => outcome(
+                self.workspace_of(window)
+                    .is_some_and(|workspace| self.swap_placed_in(workspace, window, target)),
+            ),
             WmCommand::PinWindow { window, pinned } => outcome(self.pin_window_in(window, pinned)),
             WmCommand::SetFloatSize {
                 window,
@@ -8047,5 +8076,179 @@ mod tests {
             )
             .changed());
         assert_eq!(wm.rect_for(key(2), output, output), Some(before));
+    }
+
+    #[test]
+    fn outer_rect_for_is_one_canonical_client_outer_conversion() {
+        let output = TileRect::new(0, 0, 320, 240);
+        let mut wm = Wm::new();
+        wm.set_config(WmConfig {
+            gaps_in: 5,
+            gaps_out: 10,
+            border_size: 2,
+            ..WmConfig::default()
+        });
+        assert!(wm.map_window_in(key(1), output, output));
+        assert!(wm.map_window_in(key(2), output, output));
+        let inner = wm.rect_for(key(1), output, output).unwrap();
+        let outer = wm.outer_rect_for(key(1), output, output).unwrap();
+        assert_eq!(inner, TileRect::new(12, 12, 141, 216));
+        assert_eq!(outer, TileRect::new(10, 10, 145, 220));
+        assert_eq!(outer.width - inner.width, 4);
+        assert_eq!(outer.height - inner.height, 4);
+        // Floating outer reconstruction matches the same canonical helper.
+        assert!(wm
+            .apply_command(WmCommand::ToggleFloat(Some(key(2))))
+            .changed());
+        assert!(wm
+            .apply_command(WmCommand::SetFloatSize {
+                window: Some(key(2)),
+                width: 200,
+                height: 120,
+            })
+            .changed());
+        assert!(wm
+            .apply_command(WmCommand::CenterFloat(Some(key(2))))
+            .changed());
+        assert_eq!(
+            wm.outer_rect_for(key(2), output, output),
+            wm.floating_outer_rect_for(key(2), output, output)
+        );
+        assert_eq!(
+            wm.outer_rect_for(key(2), output, output),
+            Some(TileRect::new(60, 60, 200, 120))
+        );
+        // Fullscreen and maximized windows draw no border: outer == content.
+        assert!(wm
+            .apply_command(WmCommand::SetFullscreenMode {
+                window: Some(key(2)),
+                mode: FullscreenMode::Fullscreen,
+            })
+            .changed());
+        assert_eq!(
+            wm.outer_rect_for(key(2), output, output),
+            Some(TileRect::new(0, 0, 320, 240))
+        );
+        assert!(wm
+            .apply_command(WmCommand::SetFullscreenMode {
+                window: Some(key(2)),
+                mode: FullscreenMode::Maximized,
+            })
+            .changed());
+        assert_eq!(
+            wm.outer_rect_for(key(2), output, output),
+            Some(TileRect::new(10, 10, 300, 220))
+        );
+    }
+
+    #[test]
+    fn swap_window_command_reorders_tiles_atomically_and_rejects_invalid_targets() {
+        let output = TileRect::new(0, 0, 320, 240);
+        let mut wm = Wm::new();
+        wm.set_config(WmConfig {
+            border_size: 2,
+            ..WmConfig::default()
+        });
+        for key in [key(1), key(2), key(3)] {
+            assert!(wm.map_window_in(key, output, output));
+        }
+        assert_eq!(wm.focused(), Some(key(3)));
+        let before_layout = wm.layout_in_output(0, output, output);
+        let before_one = wm.rect_for(key(1), output, output).unwrap();
+        let before_three = wm.rect_for(key(3), output, output).unwrap();
+        let version = wm.layout_version();
+        assert!(wm
+            .apply_command_in(
+                WmCommand::SwapWindow {
+                    window: key(1),
+                    target: key(3),
+                },
+                output,
+                output,
+            )
+            .changed());
+        assert_eq!(wm.layout_version(), version + 1);
+        assert_eq!(wm.focused(), Some(key(3)));
+        assert_eq!(wm.rect_for(key(1), output, output), Some(before_three));
+        assert_eq!(wm.rect_for(key(3), output, output), Some(before_one));
+        assert_eq!(wm.workspace_windows(0), &[key(3), key(2), key(1)]);
+        // Rejected targets are atomic no-ops (self, unknown, cross-workspace,
+        // pinned/floating swap rejection and unchanged layout version).
+        let baseline = wm.clone();
+        for command in [
+            WmCommand::SwapWindow {
+                window: key(1),
+                target: key(1),
+            },
+            WmCommand::SwapWindow {
+                window: key(1),
+                target: key(999),
+            },
+            WmCommand::SwapWindow {
+                window: key(999),
+                target: key(1),
+            },
+        ] {
+            assert_eq!(
+                wm.apply_command_in(command, output, output),
+                CommandOutcome::Unchanged
+            );
+            assert!(wm.layout_equal(&baseline));
+        }
+        assert!(wm
+            .apply_command_in(
+                WmCommand::MoveToWorkspace {
+                    window: Some(key(2)),
+                    target: 1,
+                    follow: false,
+                },
+                output,
+                output,
+            )
+            .changed());
+        let cross = wm.clone();
+        assert_eq!(
+            wm.apply_command_in(
+                WmCommand::SwapWindow {
+                    window: key(1),
+                    target: key(2),
+                },
+                output,
+                output,
+            ),
+            CommandOutcome::Unchanged
+        );
+        assert!(wm.layout_equal(&cross));
+        // Pinned windows cannot be swapped by the shared swap primitive.
+        let mut pinned = Wm::new();
+        pinned.set_config(WmConfig {
+            border_size: 2,
+            ..WmConfig::default()
+        });
+        assert!(pinned.map_window_in(key(1), output, output));
+        assert!(pinned.map_window_in(key(2), output, output));
+        assert!(pinned
+            .apply_command(WmCommand::ToggleFloat(Some(key(2))))
+            .changed());
+        assert!(pinned
+            .apply_command(WmCommand::PinWindow {
+                window: Some(key(2)),
+                pinned: Some(true),
+            })
+            .changed());
+        let pinned_before = pinned.clone();
+        assert_eq!(
+            pinned.apply_command_in(
+                WmCommand::SwapWindow {
+                    window: key(1),
+                    target: key(2),
+                },
+                output,
+                output,
+            ),
+            CommandOutcome::Unchanged
+        );
+        assert!(pinned.layout_equal(&pinned_before));
+        assert!(!before_layout.is_empty());
     }
 }

@@ -1228,3 +1228,26 @@ authority SLOC 52,249/52,250 firm; authority stripped 4,692,320/4,700,000 B
 acquisition/copy-on-write, physical GPU and differential parity remain open;
 see `docs/decisions.md` D244, `docs/evidence.md` D244 and `docs/contracts.md`
 §139.
+
+## 28. D245 bounded tiled pointer interaction and canonical outer geometry
+
+D245 is an observable-compatibility and geometry-consistency increment, not a
+performance claim. Pointer drag/reorder and pointer split resize reuse the
+existing authority pointer interaction and WM transaction path: tiled drag
+motion is O(1) state until release, where one bounded displayed-window scan
+selects the drop target and one existing `swap_placed_in` transaction applies
+it; tiled resize applies one incremental bounded `ResizeWindow` ratio update
+per accepted motion through the existing layout intent/cache path; hit testing
+and drop targets share the single `outer_rect_from_content` helper (no extra
+full-frame copy, no renderer or worker change, no new thread/polling loop).
+Fresh bounded-lab validation: `test-1798734613` 1001/0/61 across 70 blocks,
+`working-day-court-1798734473` 36/11/6/0, `usability-court-1798734265` PASS,
+`omarchy-court-1798734281` 10/0, `lock-court-1798734277` 4/0,
+`budget-1798734594` PASS and `footprint-1798734059` `budget_verdict=yes`
+(authority 52,320/52,400 SLOC after one deliberate measured revision;
+deployment 72,502/72,600 SLOC; authority stripped 4,699,000/4,700,000 B;
+ready RSS 5,860/6,656 KiB budget, baseline 5,808/6,656 KiB footprint; idle
+0 ns / 0 context switches; deps 64/70/125). No throughput, to-photon latency,
+differential parity or GPU/physical claim is made; paired Hyprland comparison
+remains open. See `docs/decisions.md` D245, `docs/evidence.md` D245 and
+`docs/contracts.md` §140.

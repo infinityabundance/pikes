@@ -5093,3 +5093,40 @@ suite `test-1798733225` 998/0/61, focused `snapshot_incremental`
 lock 4/0, resolution 2/0, `perf-baseline-1798733518` PASS (no 1080p claim). No
 code moved, excluded, minified, compressed or relocated. See
 `docs/decisions.md` D244, `docs/evidence.md` D244 and `docs/contracts.md` §139.
+
+## D245 budget accounting — bounded tiled pointer interaction and canonical outer geometry
+
+D245 adds the canonical content-to-outer helper (`outer_rect_from_content`,
+`Wm::outer_rect_for`), bounded tiled pointer interaction state, tiled drop
+target selection and the explicit-target `WmCommand::SwapWindow` reusing the
+existing `swap_placed_in` swap; tiled split resize reuses the existing
+`ResizeWindow`/`resize_target_in` ratio primitive. Duplication was consolidated
+before measuring: floating aspect sizing is one `aspect_adjusted_outer_size`
+helper, window border styling is one `SessionState::wm_border_style`, and
+floating outer reconstruction shares `outer_rect_from_content`.
+
+Measured fresh bounded lab (sequential, oom_kill=0): **authority 52,320/52,400
+SLOC in 52 files** (`session/mod.rs` raw 6,939/7,130; `core/wm.rs` 4,083 SLOC /
+8,254 raw; `session/wm.rs` 1,860 / 2,039; `session/surface.rs` 3,098 / 3,383;
+`core/input.rs` 1,499 / 2,813); renderer 2,397/2,400; nested presenter
+1,339/1,365; adapter Rust 13,280/13,450; Lua shim 2,201/2,250; client
+presentation 3,166/3,300; deployment **72,502/72,600 SLOC**. One deliberate
+measured revision: `SOURCE_TOTAL_SLOC_BUDGET` 52,250 -> **52,400** (80 lines,
+~0.15% headroom) for the canonical geometry helper, bounded tiled interaction
+state/drop selection and explicit swap command after consolidation; every
+new primitive is justified independently and reuses existing WM state rather
+than adding a parallel engine. No other ceiling changed. Authority unstripped
+39,417,152 B (diagnostic reference 39,600,000 B); stripped **4,699,000/4,700,000
+B** (1,000 B headroom, unchanged ceiling); Lua adapter stripped 1,201,336/
+1,220,000 B; Hypr adapter stripped 693,176/695,800 B; deployment stripped
+**6,593,512/6,650,000 B**; ready RSS 5,860/6,656 KiB (budget) / baseline
+5,808/6,656 KiB (footprint); idle 0 ns / 0 context switches; deps 64 normal /
+70 all / 125 lock; `prod_diagnose_bytes=1815`, `field_count=76`. Validation:
+`budget-1798734594` PASS, `footprint-1798734059` `budget_verdict=yes`, full
+suite `test-1798734613` 1001/0/61 across 70 blocks, focused
+`shell-1798733972` 1/0, working-day `working-day-court-1798734473` 36/11/6/0,
+usability `usability-court-1798734265` PASS, omarchy `omarchy-court-1798734281`
+10/0, lock `lock-court-1798734277` 4/0. No code moved, excluded, minified,
+compressed or relocated; no dependency, stock Omarchy file or schema change.
+See `docs/decisions.md` D245, `docs/evidence.md` D245 and `docs/contracts.md`
+§140.

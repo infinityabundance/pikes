@@ -1018,8 +1018,10 @@ keys_unsupported:8,window_resize:1`), removing all 12 group dispatch and 5
 `window_resize` skip): exact stock `SUPER+mouse:272/273`
 `window.drag()`/`window.resize()` with `{mouse=true}` install natively and
 interactive floating drag/resize is implemented with pinned border-grab,
-threshold and clamp semantics; tiled targets are an explicit bounded refusal
-(see `docs/decisions.md` D227 and `docs/contracts.md` §123).
+threshold and clamp semantics; D245 adds bounded tiled drag/reorder (atomic
+`SwapWindow` on release over an eligible tiled drop target) and pointer/border
+tiled split-ratio resize reusing `ResizeWindow`, plus canonical outer geometry
+(`docs/decisions.md` D227/D245 and `docs/contracts.md` §123/§140).
 Pure `src/core/wm.rs` owns bounded ordered per-workspace groups (8 groups/
 workspace, 8 members/group, tiled-only) with one dwindle cell represented by
 the active member; inactive members are hidden from compose/configure/input/
@@ -1736,9 +1738,15 @@ canonical configured modifiers to interactive floating drag/resize (transactiona
 `SetFloatPosition`/`SetFloatGeometry`, pinned corner-quadrant edges,
 `resize_on_border` + `extend_border_grab_area` border-only grab, default-0
 `drag_threshold`, bounded clamps, consumed press/release, lock/client-loss/
-removal cancellation, worker-SIGKILL mid-drag geometry preservation); tiled
-targets are an explicit bounded refusal (focus applied, geometry unchanged,
-chord pair consumed), `hover_icon_on_border` cursor icon is not rendered and
+removal cancellation, worker-SIGKILL mid-drag geometry preservation). D245
+closes the earlier tiled refusal for a bounded slice: tiled drag/reorder
+commits one atomic `SwapWindow` through existing `swap_placed_in` on release
+over an eligible same-workspace visible tiled non-floating/fullscreen/grouped
+target (no temporary float, live preview or edge insertion), and tiled
+pointer/border-only resize adjusts the deepest split ratio through existing
+`ResizeWindow`; `outer_rect_from_content`/`Wm::outer_rect_for` is the shared
+content-vs-outer conversion for hit testing/drop targets/borders and floating
+outer reconstruction. `hover_icon_on_border` cursor icon is not rendered and
 no live differential reference is claimed (`pikes_only`, software-headless
 320x240). Bounded lab: `compat_lua_adapter` `shell-1798670234` 82/0,
 `test-1798671192` 910/0/59, `working-day-court-1798670364`/`-1798670408`

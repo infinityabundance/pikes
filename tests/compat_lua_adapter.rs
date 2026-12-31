@@ -46,7 +46,7 @@ use std::time::{Duration, Instant};
 #[cfg(feature = "lab-hooks")]
 use common::{
     expected_solid_scene_with_borders, parse_wm_layout, wait_until, FixtureLayer,
-    LayerFixtureClient, LockFixtureClient, SessionProc, SolidLayer, WmFixtureClient,
+    LayerFixtureClient, LockFixtureClient, SessionProc, SolidLayer, WmFixtureClient, WmLayoutEntry,
 };
 #[cfg(feature = "lab-hooks")]
 use protocol::HELLO_LINE;
@@ -3076,6 +3076,402 @@ fn authority_pointer_drag_threshold_border_resize_and_consumed_buttons() {
     pointer(&sess, "synthetic-pointer-move 170 150");
     pointer(&sess, "synthetic-pointer-button 273 released");
     assert_eq!(geometry(&sess), (72, 72, 206, 126));
+    sess.quit();
+}
+
+#[cfg(feature = "lab-hooks")]
+#[test]
+fn authority_pointer_tiled_reorder_split_resize_border_lock_and_worker_recovery() {
+    const COL_A: [u8; 4] = [0x10, 0x20, 0x30, 0xFF];
+    const COL_B: [u8; 4] = [0x40, 0x50, 0x60, 0xFF];
+    let mut sess = SessionProc::launch_wm(1000, 3000, None);
+    sess.wait_epoch_running(1, T);
+    let mut adapter = AdapterClient::connect(&sess);
+    adapter.send(HELLO_LINE);
+    assert_eq!(adapter.recv(), "ok hello\n");
+    let ok = install_records(
+        &mut adapter,
+        1,
+        &[
+            "cfg general.gaps_in 5",
+            "cfg general.gaps_out 10",
+            "cfg general.border_size 2",
+            "cfg general.col.active_border.colors.1 rgba(33ccffee)",
+            "cfg general.col.inactive_border rgba(595959aa)",
+            "cfg general.resize_on_border true",
+            "cfg general.extend_border_grab_area 8",
+            "cfg binds.drag_threshold 8",
+            "rec 64 1019 native window_drag mouse",
+            "rec 64 1020 native window_resize mouse",
+        ],
+    );
+    assert!(ok.starts_with("ok install token=1"), "install: {ok}");
+    let mut a = WmFixtureClient::connect(&sess.socket_path, false).expect("connect a");
+    let mut b = WmFixtureClient::connect(&sess.socket_path, false).expect("connect b");
+    a.commit_solid(COL_A, 320, 240, T).expect("a frame");
+    b.commit_solid(COL_B, 320, 240, T).expect("b frame");
+    let st = sess.wait_status(
+        |s| {
+            parse_wm_layout(s).is_ok_and(|l| {
+                l.len() == 2
+                    && l.iter().all(|e| e.visible)
+                    && l.iter()
+                        .any(|e| e.x == 12 && e.y == 12 && e.tile_w == 141 && e.tile_h == 216)
+                    && l.iter()
+                        .any(|e| e.x == 167 && e.y == 12 && e.tile_w == 141 && e.tile_h == 216)
+            })
+        },
+        T,
+        "two tiled pinned-geometry clients",
+    );
+    let layout = parse_wm_layout(&st).expect("initial layout");
+    let a_key = layout.iter().find(|e| e.x == 12).expect("left key").key();
+    let b_key = layout.iter().find(|e| e.x == 167).expect("right key").key();
+    let geom = |layout: &[WmLayoutEntry]| -> Vec<(String, i32, i32, u32, u32)> {
+        layout
+            .iter()
+            .filter(|e| e.visible)
+            .map(|e| (e.key(), e.x, e.y, e.tile_w, e.tile_h))
+            .collect()
+    };
+    let frame = |layout: &[WmLayoutEntry]| -> Vec<u8> {
+        let layers: Vec<(SolidLayer, Option<(u32, u32)>)> = layout
+            .iter()
+            .filter(|e| e.visible)
+            .map(|e| {
+                let color = if e.key() == a_key { COL_A } else { COL_B };
+                let border = if e.focused { 0x33ccff } else { 0x595959 };
+                (
+                    SolidLayer {
+                        x: e.x,
+                        y: e.y,
+                        tile_w: e.tile_w,
+                        tile_h: e.tile_h,
+                        src_w: 320,
+                        src_h: 240,
+                        color,
+                    },
+                    Some((2, border)),
+                )
+            })
+            .collect();
+        expected_solid_scene_with_borders(&layers)
+    };
+    let pointer = |sess: &SessionProc, line: &str| {
+        let out = sess.ctl(line);
+        assert!(out.starts_with("ok"), "{line}: {out}");
+    };
+    let wait_layout =
+        |sess: &SessionProc, expected: Vec<(String, i32, i32, u32, u32)>, what: &str| {
+            sess.wait_status(
+                move |s| parse_wm_layout(s).is_ok_and(|l| geom(&l) == expected),
+                T,
+                what,
+            )
+        };
+    sess.wait_output_raw(1, &frame(&layout), T, "initial bordered two-tile scene");
+    let initial_geom = geom(&layout);
+    // Malformed/no-target drags: within the source tile and outside any tile
+    // consume the chord and change no geometry or client state.
+    synth_modifiers(&sess, MOD_SUPER);
+    pointer(&sess, "synthetic-pointer-move 80 120");
+    pointer(&sess, "synthetic-pointer-button 272 pressed");
+    pointer(&sess, "synthetic-pointer-move 85 125");
+    pointer(&sess, "synthetic-pointer-move 95 130");
+    pointer(&sess, "synthetic-pointer-button 272 released");
+    assert_eq!(sess.status()["pointer_buttons"], "0");
+    assert_eq!(
+        geom(&parse_wm_layout(&sess.status()).unwrap()),
+        initial_geom
+    );
+    pointer(&sess, "synthetic-pointer-move 80 120");
+    pointer(&sess, "synthetic-pointer-button 272 pressed");
+    pointer(&sess, "synthetic-pointer-move 0 0");
+    pointer(&sess, "synthetic-pointer-button 272 released");
+    assert_eq!(
+        geom(&parse_wm_layout(&sess.status()).unwrap()),
+        initial_geom
+    );
+    // Tiled drag left -> right swaps tree leaves atomically, keeps focus on the
+    // dragged window, leaves tiled xdg states and produces the exact scene.
+    pointer(&sess, "synthetic-pointer-move 80 120");
+    pointer(&sess, "synthetic-pointer-button 272 pressed");
+    pointer(&sess, "synthetic-pointer-move 220 120");
+    pointer(&sess, "synthetic-pointer-button 272 released");
+    synth_modifiers(&sess, 0);
+    let swapped = sess.wait_status(
+        |s| {
+            parse_wm_layout(s).is_ok_and(|l| {
+                l.iter()
+                    .any(|e| e.key() == a_key && e.x == 167 && e.tile_w == 141)
+                    && l.iter()
+                        .any(|e| e.key() == b_key && e.x == 12 && e.tile_w == 141)
+                    && l.iter()
+                        .all(|e| e.configured_w == 141 && e.configured_h == 216)
+                    && l.iter().any(|e| e.key() == a_key && e.focused)
+            })
+        },
+        T,
+        "tiled drag swaps tree leaves",
+    );
+    let swapped_layout = parse_wm_layout(&swapped).unwrap();
+    sess.wait_output_raw(
+        1,
+        &frame(&swapped_layout),
+        T,
+        "swapped tiled border/pixel scene",
+    );
+    for client in [&a, &b] {
+        let last = client.toplevel_configures().last().expect("configure");
+        for state in [5u32, 6, 7, 8] {
+            assert!(
+                last.states.contains(&state),
+                "tiled xdg state {state} lost: {:?}",
+                last.states
+            );
+        }
+    }
+    // Swap back.
+    synth_modifiers(&sess, MOD_SUPER);
+    pointer(&sess, "synthetic-pointer-move 220 120");
+    pointer(&sess, "synthetic-pointer-button 272 pressed");
+    pointer(&sess, "synthetic-pointer-move 80 120");
+    pointer(&sess, "synthetic-pointer-button 272 released");
+    let restored = wait_layout(&sess, initial_geom.clone(), "tiled swap restored");
+    sess.wait_output_raw(
+        1,
+        &frame(&parse_wm_layout(&restored).unwrap()),
+        T,
+        "restored tiled pixel scene",
+    );
+    // Tiled split resize via the resize binding: threshold resets origin, then
+    // +30 px adjusts the horizontal split ratio exactly; -30 restores it.
+    pointer(&sess, "synthetic-pointer-move 220 120");
+    pointer(&sess, "synthetic-pointer-button 273 pressed");
+    pointer(&sess, "synthetic-pointer-move 225 120");
+    pointer(&sess, "synthetic-pointer-move 230 120");
+    assert_eq!(
+        geom(&parse_wm_layout(&sess.status()).unwrap()),
+        initial_geom
+    );
+    pointer(&sess, "synthetic-pointer-move 260 120");
+    let resized = sess.wait_status(
+        |s| {
+            parse_wm_layout(s).is_ok_and(|l| {
+                l.iter()
+                    .any(|e| e.key() == a_key && e.x == 12 && e.tile_w == 171)
+                    && l.iter()
+                        .any(|e| e.key() == b_key && e.x == 197 && e.tile_w == 111)
+                    && l.iter().any(|e| e.key() == b_key && e.focused)
+            })
+        },
+        T,
+        "tiled pointer split resize",
+    );
+    sess.wait_output_raw(
+        1,
+        &frame(&parse_wm_layout(&resized).unwrap()),
+        T,
+        "resized tiled pixel scene",
+    );
+    pointer(&sess, "synthetic-pointer-button 273 released");
+    pointer(&sess, "synthetic-pointer-move 260 120");
+    pointer(&sess, "synthetic-pointer-button 273 pressed");
+    pointer(&sess, "synthetic-pointer-move 255 120");
+    pointer(&sess, "synthetic-pointer-move 251 120");
+    pointer(&sess, "synthetic-pointer-move 221 120");
+    pointer(&sess, "synthetic-pointer-button 273 released");
+    wait_layout(&sess, initial_geom.clone(), "tiled split resize restored");
+    // Border-only tiled resize (no matching binding): press 5 px outside the
+    // left tile's outer box inside the 2+8 extended grab area, drag +30.
+    synth_modifiers(&sess, 0);
+    pointer(&sess, "synthetic-pointer-move 5 120");
+    pointer(&sess, "synthetic-pointer-button 273 pressed");
+    pointer(&sess, "synthetic-pointer-move 8 120");
+    pointer(&sess, "synthetic-pointer-move 14 120");
+    pointer(&sess, "synthetic-pointer-move 44 120");
+    let border_resized = sess.wait_status(
+        |s| {
+            parse_wm_layout(s).is_ok_and(|l| {
+                l.iter()
+                    .any(|e| e.key() == a_key && e.x == 12 && e.tile_w == 171)
+                    && l.iter()
+                        .any(|e| e.key() == b_key && e.x == 197 && e.tile_w == 111)
+            })
+        },
+        T,
+        "border-only tiled resize",
+    );
+    sess.wait_output_raw(
+        1,
+        &frame(&parse_wm_layout(&border_resized).unwrap()),
+        T,
+        "border-resized tiled pixel scene",
+    );
+    pointer(&sess, "synthetic-pointer-button 273 released");
+    pointer(&sess, "synthetic-pointer-move 313 120");
+    pointer(&sess, "synthetic-pointer-button 273 pressed");
+    pointer(&sess, "synthetic-pointer-move 308 120");
+    pointer(&sess, "synthetic-pointer-move 304 120");
+    pointer(&sess, "synthetic-pointer-move 274 120");
+    pointer(&sess, "synthetic-pointer-button 273 released");
+    wait_layout(
+        &sess,
+        initial_geom.clone(),
+        "border-only tiled resize restored",
+    );
+    // Fullscreen no-regression: the drag chord is consumed and geometry is
+    // unchanged (no swap, no float approximation).
+    let b_id = state_window_id(&sess.ctl("omarchy-state"), &b_key);
+    assert!(sess
+        .ctl(&format!("omarchy-toggle-fullscreen {b_id}"))
+        .starts_with("ok"));
+    let full = sess.wait_status(
+        |s| {
+            parse_wm_layout(s).is_ok_and(|l| {
+                l.iter().any(|e| {
+                    e.key() == b_key && e.x == 0 && e.y == 0 && e.tile_w == 320 && e.tile_h == 240
+                })
+            })
+        },
+        T,
+        "right fullscreen",
+    );
+    let full_geom = geom(&parse_wm_layout(&full).unwrap());
+    synth_modifiers(&sess, MOD_SUPER);
+    pointer(&sess, "synthetic-pointer-move 160 120");
+    pointer(&sess, "synthetic-pointer-button 272 pressed");
+    pointer(&sess, "synthetic-pointer-move 200 130");
+    pointer(&sess, "synthetic-pointer-button 272 released");
+    synth_modifiers(&sess, 0);
+    assert_eq!(geom(&parse_wm_layout(&sess.status()).unwrap()), full_geom);
+    assert_eq!(sess.status()["pointer_buttons"], "0");
+    assert!(sess
+        .ctl(&format!("omarchy-toggle-fullscreen {b_id}"))
+        .starts_with("ok"));
+    wait_layout(&sess, initial_geom.clone(), "fullscreen off restores tiles");
+    // Floating no-regression: a tiled drag released over a floating window
+    // has no valid tiled target and changes neither window.
+    assert!(sess
+        .ctl(&format!("omarchy-toggle-float {b_id}"))
+        .starts_with("ok"));
+    let floating = sess.wait_status(
+        |s| {
+            parse_wm_layout(s).is_ok_and(|l| {
+                l.iter().any(|e| {
+                    e.key() == b_key && e.x == 55 && e.y == 42 && e.tile_w == 209 && e.tile_h == 156
+                }) && l.iter().any(|e| {
+                    e.key() == a_key && e.x == 12 && e.y == 12 && e.tile_w == 296 && e.tile_h == 216
+                })
+            })
+        },
+        T,
+        "right floating over full-width tile",
+    );
+    let floating_geom = geom(&parse_wm_layout(&floating).unwrap());
+    synth_modifiers(&sess, MOD_SUPER);
+    pointer(&sess, "synthetic-pointer-move 20 120");
+    pointer(&sess, "synthetic-pointer-button 272 pressed");
+    pointer(&sess, "synthetic-pointer-move 160 120");
+    pointer(&sess, "synthetic-pointer-button 272 released");
+    synth_modifiers(&sess, 0);
+    assert_eq!(
+        geom(&parse_wm_layout(&sess.status()).unwrap()),
+        floating_geom
+    );
+    assert!(sess
+        .ctl(&format!("omarchy-toggle-float {b_id}"))
+        .starts_with("ok"));
+    wait_layout(&sess, initial_geom.clone(), "float off restores tiles");
+    // Lock during an active tiled drag cancels the interaction: release neither
+    // swaps nor leaks a held button; unlock restores normal input.
+    let mut lock = LockFixtureClient::connect(&sess.lock_socket_path, true).expect("lock");
+    synth_modifiers(&sess, MOD_SUPER);
+    pointer(&sess, "synthetic-pointer-move 80 120");
+    pointer(&sess, "synthetic-pointer-button 272 pressed");
+    pointer(&sess, "synthetic-pointer-move 220 120");
+    lock.lock_and_commit([0x12, 0x34, 0x56, 0xFF], 320, 240, T)
+        .expect("lock and commit");
+    lock.wait_locked(T).expect("locked event");
+    sess.wait_status(
+        |s| s.get("lock_phase").is_some_and(|v| v == "locked"),
+        T,
+        "locked mid tiled drag",
+    );
+    pointer(&sess, "synthetic-pointer-move 230 120");
+    pointer(&sess, "synthetic-pointer-button 272 released");
+    synth_modifiers(&sess, 0);
+    sess.wait_status(
+        |s| s.get("pointer_buttons").is_some_and(|v| v == "0"),
+        T,
+        "lock cancelled tiled drag button",
+    );
+    lock.unlock_and_destroy().expect("unlock");
+    sess.wait_status(
+        |s| s.get("lock_phase").is_some_and(|v| v == "unlocked"),
+        T,
+        "unlocked after tiled drag",
+    );
+    assert_eq!(
+        geom(&parse_wm_layout(&sess.status()).unwrap()),
+        initial_geom
+    );
+    // Worker SIGKILL during an active tiled drag preserves interaction state,
+    // applies no swap early, then release swaps after recovery with exact pixels.
+    synth_modifiers(&sess, MOD_SUPER);
+    pointer(&sess, "synthetic-pointer-move 80 120");
+    pointer(&sess, "synthetic-pointer-button 272 pressed");
+    pointer(&sess, "synthetic-pointer-move 220 120");
+    let pre_kill = sess.wait_status(
+        |s| {
+            s.get("pointer_buttons").is_some_and(|v| v == "1")
+                && parse_wm_layout(s).is_ok_and(|l| {
+                    l.iter()
+                        .any(|e| e.key() == a_key && e.x == 12 && e.tile_w == 141)
+                })
+        },
+        T,
+        "pre-kill tiled drag state",
+    );
+    let epoch = pre_kill["epoch"].parse::<u64>().expect("epoch");
+    let pid = pre_kill["worker_pid"].clone();
+    sess.kill_worker(Signal::KILL);
+    let recovered = sess.wait_epoch_running(epoch + 1, T);
+    assert_ne!(recovered["worker_pid"], pid);
+    sess.wait_status(
+        |s| {
+            s.get("phase").is_some_and(|v| v == "running")
+                && s.get("restoring").is_some_and(|v| v == "0")
+                && s.get("pointer_buttons").is_some_and(|v| v == "1")
+        },
+        T,
+        "worker recovered during tiled drag",
+    );
+    assert_eq!(
+        geom(&parse_wm_layout(&sess.status()).unwrap()),
+        initial_geom
+    );
+    pointer(&sess, "synthetic-pointer-button 272 released");
+    synth_modifiers(&sess, 0);
+    let recovered_swap = sess.wait_status(
+        |s| {
+            parse_wm_layout(s).is_ok_and(|l| {
+                l.iter()
+                    .any(|e| e.key() == a_key && e.x == 167 && e.tile_w == 141)
+                    && l.iter()
+                        .any(|e| e.key() == b_key && e.x == 12 && e.tile_w == 141)
+                    && s.get("pointer_buttons").is_some_and(|v| v == "0")
+            })
+        },
+        T,
+        "tiled swap applied after worker recovery",
+    );
+    sess.wait_output_raw(
+        epoch + 1,
+        &frame(&parse_wm_layout(&recovered_swap).unwrap()),
+        T,
+        "post-recovery swapped tiled scene",
+    );
     sess.quit();
 }
 

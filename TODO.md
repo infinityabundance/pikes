@@ -123,7 +123,8 @@ better execution. Razor-thin is the implementation, not the experience.
   `abcdf` in `working-day-court` `pointer_focus` and layer court regression
   proof. Non-stock `follow_mouse`/`mouse_refocus` values remain open; stock
   mouse drag/border interaction is addressed by D227 below (interactive
-  floating drag/resize, with tiled targets an explicit bounded refusal).
+  floating drag/resize; D245 later adds bounded tiled drag/reorder and split
+  resize, so the earlier tiled bounded refusal is historical).
 - [x] **P0 key repeat (D212; I17).** Stock pinned `repeat_rate=40` and
   `repeat_delay=250` now drive both `wl_keyboard.repeat_info(40,250)` and the
   authority repeating-binding scheduler (`250 ms` delay, `25 ms` interval);
@@ -162,8 +163,13 @@ better execution. Razor-thin is the implementation, not the experience.
   `hover_icon_on_border` cursor icon is not rendered (no cursor theme in
   software-headless 320x240), no curved-corner geometry and no live
   differential reference; `click_focus` uses the existing authority path.
-  Evidence: `docs/decisions.md` D227, `docs/evidence.md` D227,
-  `docs/contracts.md` §123.
+  **D245 update:** tiled drag/reorder (release-time atomic swap over an
+  eligible tiled target) and pointer/border tiled split-ratio resize are now
+  implemented through the existing authority interaction/transaction path;
+  pinned temporary-float movement, live preview, `drag_center_window` and
+  edge-insertion ordering remain open. Evidence: `docs/decisions.md` D227,
+  `docs/evidence.md` D227, `docs/contracts.md` §123; D245 in
+  `docs/decisions.md`/`docs/evidence.md`/`docs/contracts.md` §140.
 - [ ] **P1 cursor behaviour:** cursor theme/shape/size (hyprcursor/cursor-shape,
   `hide_on_key_press`, `warp_on_change_workspace`, `enable_hyprcursor`,
   `sync_gsettings_theme`, `no_hardware_cursors`/`use_cpu_buffer`, startup hiding,
@@ -1237,8 +1243,10 @@ rather than adding more.
   no_wobble/no_focus/decorate/focus_on_activate/stay_focused/suppress_event/
   scroll_touchpad/xwayland/content/float/fullscreen/pin matches/workspace/
   titlebar/hyprbars) and advanced scrolling options (gestures, layoutmsg,
-  column-width lists, follow/focus-fit/row-height/direction/animation, tiled
-  pointer drag-resize, non-covering fullscreen strip), complete protocols
+  column-width lists, follow/focus-fit/row-height/direction/animation,
+  non-covering fullscreen strip; D245 delivered bounded tiled pointer
+  drag/reorder and split-ratio resize plus canonical outer geometry, with no
+  dedicated scrolling pointer scenario yet), complete protocols
   (screencopy/wlr-screencopy/ext-image-copy-capture, linux-dmabuf/explicit sync,
   Xwayland, IME/text-input, portals, DnD, notifications, multi-output/
   fractional scaling, cursor/keymap), logind/PAM/login, physical GPU/DRM/seat and
@@ -1617,9 +1625,13 @@ D227 completes D222 §D item 6 for the observed stock mouse interaction:
   clamps preserve usable-area bounds/minimum size. Release consumes the paired
   button, clears held state, and lock/adapter-clear/window-removal/client-loss
   cancel safely; worker SIGKILL mid-drag preserves committed geometry and
-  subsequent pointer works. Tiled drag/resize is an explicit bounded refusal
-  (focus applied, geometry unchanged, chord pair consumed; pinned temporary
-  float/`resizeTarget`/`drag_center_window` are not approximated).
+  subsequent pointer works. Tiled drag/resize was an explicit bounded refusal
+  in D227 (focus applied, geometry unchanged, chord pair consumed; pinned
+  temporary float/`resizeTarget`/`drag_center_window` were not approximated);
+  D245 supersedes the tiled part for bounded release-time atomic
+  swap/reorder and split-ratio resize through existing WM primitives, while
+  temporary float/live preview/`drag_center_window`/edge insertion remain
+  open.
   `hover_icon_on_border` cursor icon is not rendered and no live Hyprland
   differential reference is authorized; claim is `pikes_only`,
   software-headless 320x240.
@@ -2108,6 +2120,21 @@ enforcement, resolution-aware outputs), but the reviewer confirmed:
   testing, capture, borders, animations and pointer conversion), event-driven
   Lua execution instead of periodic polling, and correct stacking/opacity
   rules. Keep pointer/drag/resize tests real-client and recovery-safe.
+  **(D245 partial:** bounded tiled drag/reorder now commits one atomic
+  `SwapWindow` through existing `swap_placed_in` on release over an eligible
+  visible same-workspace non-floating/non-fullscreen/non-grouped tiled target
+  (no temporary float, live preview, `drag_center_window` or edge insertion);
+  pointer `window.resize` and border-only tiled grabs adjust the deepest split
+  ratio through existing `ResizeWindow` ±1024 incremental bounded deltas;
+  `outer_rect_from_content`/`Wm::outer_rect_for` are the one canonical
+  content-vs-outer (2*border) conversion for hit testing/drop targets/border
+  and floating outer reconstruction, with real-client geometry/pixel/lock/
+  worker-SIGKILL/group-vs-ungrouped/fullscreen/floating tests. Event-driven
+  Lua wakeups landed D243; still open: capture/animation/pointer-conversion
+  consumer audit beyond the shared helper, animations/stacking/opacity rules,
+  group/target edge reorder, tiled edge-handle semantics, cursor hover icon,
+  pointer warp, dedicated scrolling real-client pointer scenario and
+  differential visual parity.)
 
 ### E. Mandatory order, blockers and budget discipline
 - [ ] Execute in this order: (1) session launch environment/isolation and
@@ -3131,7 +3158,13 @@ existing bounded Docker laboratory, subject to every existing safety limit.
   target: consolidate/reuse first, measure the complete deployment, reject
   unnecessary growth, but do not squeeze genuine security/protocol invariants
   into 16 lines or sacrifice correctness/readability; every new authority
-  primitive must justify its existence independently of Hyprland.
+  primitive must justify its existence independently of Hyprland. (D245:
+  consolidated floating aspect/border helpers first, then deliberately revised
+  only `SOURCE_TOTAL_SLOC_BUDGET` 52,250 -> 52,400 for measured 52,320
+  authority SLOC covering the canonical outer helper, bounded tiled pointer
+  state/drop target, explicit `SwapWindow` reusing existing swap, and tiled
+  split resize reusing `ResizeWindow`; all other ceilings unchanged and
+  passing.)
 - [ ] Extend damage-proportional work beyond the single busy window: concurrent
   busy windows currently frequently cause full-window authority copying and
   full-window WM renderer buffer acquisition. Investigate and implement
