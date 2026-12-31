@@ -11,6 +11,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::os::unix::process::CommandExt;
+use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
@@ -25,6 +26,7 @@ pub(super) const MAX_ENV_TOTAL_BYTES: usize = 4096;
 const MAX_STARTUP_INDEX: u32 = 4096;
 const MAX_RECENT_GROUPS: usize = 128;
 pub(super) const REAP_POLL_INTERVAL: Duration = Duration::from_millis(50);
+pub(super) const MAX_SIGNATURE_BYTES: usize = 64;
 
 fn hex_digit(byte: u8) -> Option<u8> {
     match byte {
@@ -70,6 +72,22 @@ pub(super) fn valid_env_value(value: &str) -> bool {
         })
 }
 
+/// Same bounded signature grammar as the external compatibility adapter.
+pub(super) fn valid_signature(signature: &str) -> bool {
+    !signature.is_empty()
+        && signature.len() <= MAX_SIGNATURE_BYTES
+        && signature != "."
+        && signature != ".."
+        && signature
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+}
+
+/// Explicit session bus addresses stay within the bounded env value envelope.
+pub(super) fn valid_bus_address(address: &str) -> bool {
+    !address.is_empty() && valid_env_value(address)
+}
+
 /// Parse `session-exec <hex-command> [startup <index>] [role locker-launcher]`.
 /// The authority independently revalidates the printable, non-control 1..=1024
 /// byte command envelope; the adapter is outside the trusted boundary.
@@ -110,6 +128,15 @@ pub(super) fn parse_exec_args(
     Ok((command.to_string(), startup, locker_launcher))
 }
 
+/// Parse `session-identity signature <sig>`.
+pub(super) fn parse_identity_args<'a>(tokens: &[&'a str]) -> Result<&'a str, &'static str> {
+    match tokens {
+        ["signature", signature] if valid_signature(signature) => Ok(*signature),
+        ["signature", _] => Err("invalid"),
+        _ => Err("usage"),
+    }
+}
+
 /// Parse `session-env <name> <hex-value> [runtime]` (`-` is the empty value).
 /// Without `runtime` this sets the session base env; `runtime` updates the
 /// adapter-owned config overlay atomically with accepted config reloads.
@@ -144,21 +171,76 @@ pub(super) enum ExecStatus {
     SpawnFailed,
 }
 
+/// Process-group leader identity captured at spawn. A stale numeric PGID is
+/// never signalled after reuse: `/proc/<pgid>/stat` must still report the same
+/// process-group id and start time (field 22).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct GroupRecord {
+    pgid: u32,
+    start_time: Option<u64>,
+}
+
 struct SessionChild {
     child: Child,
     pgid: u32,
+    start_time: Option<u64>,
     locker_launcher: bool,
 }
 
-fn signal_group(pgid: u32, signal: Signal) {
-    if let Some(pid) = Pid::from_raw(pgid as i32) {
+impl SessionChild {
+    fn record(&self) -> GroupRecord {
+        GroupRecord {
+            pgid: self.pgid,
+            start_time: self.start_time,
+        }
+    }
+}
+
+fn parse_proc_stat(text: &str) -> Option<(u64, u32)> {
+    let end = text.rfind(')')?;
+    let mut fields = text[end + 1..].split_whitespace();
+    let _state = fields.next()?;
+    let _ppid = fields.next()?;
+    let pgrp = fields.next()?.parse().ok()?;
+    for _ in 0..16 {
+        fields.next()?;
+    }
+    let start_time = fields.next()?.parse().ok()?;
+    Some((start_time, pgrp))
+}
+
+fn process_identity(pid: u32) -> Option<(u64, u32)> {
+    let text = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    parse_proc_stat(&text)
+}
+
+fn read_start_time(pid: u32) -> Option<u64> {
+    process_identity(pid).map(|(start_time, _)| start_time)
+}
+
+fn identity_matches(record: GroupRecord, actual: Option<(u64, u32)>) -> bool {
+    let Some(start_time) = record.start_time else {
+        return false;
+    };
+    matches!(actual, Some((actual_start, pgrp)) if actual_start == start_time && pgrp == record.pgid)
+}
+
+fn signal_group(record: GroupRecord, signal: Signal) {
+    if !identity_matches(record, process_identity(record.pgid)) {
+        return;
+    }
+    if let Some(pid) = Pid::from_raw(record.pgid as i32) {
         let _ = kill_process_group(pid, signal);
     }
 }
 
 pub(super) struct SessionExec {
     children: Vec<SessionChild>,
-    recent_groups: VecDeque<u32>,
+    recent_groups: VecDeque<GroupRecord>,
+    runtime_dir: PathBuf,
+    wayland_display: PathBuf,
+    identity_signature: Option<String>,
+    session_bus_address: Option<String>,
     /// Session base env (explicit session/control updates) plus the adapter's
     /// accepted config env overlay. The overlay always wins and its keys are
     /// replaced atomically only on accepted install/reload commit. Both maps
@@ -178,10 +260,37 @@ pub(super) struct SessionExec {
 }
 
 impl SessionExec {
-    pub(super) fn new() -> Self {
+    pub(super) fn for_session(config: &super::SessionConfig) -> Result<Self, String> {
+        if let Some(address) = config.session_bus_address.as_deref() {
+            if !valid_bus_address(address) {
+                return Err(
+                    "invalid --session-bus-address: expected 1..=512 printable non-control bytes"
+                        .to_string(),
+                );
+            }
+        }
+        let runtime_dir = std::fs::canonicalize(&config.runtime_dir)
+            .map_err(|e| format!("canonicalize runtime dir: {e}"))?;
+        Ok(Self::new(
+            runtime_dir,
+            &config.socket_name,
+            config.session_bus_address.clone(),
+        ))
+    }
+
+    pub(super) fn new(
+        runtime_dir: PathBuf,
+        socket_name: &str,
+        bus_address: Option<String>,
+    ) -> Self {
+        let wayland_display = runtime_dir.join(socket_name);
         Self {
             children: Vec::new(),
             recent_groups: VecDeque::new(),
+            runtime_dir,
+            wayland_display,
+            identity_signature: None,
+            session_bus_address: bus_address,
             base_env: BTreeMap::new(),
             config_env: BTreeMap::new(),
             startup_done: BTreeSet::new(),
@@ -242,6 +351,31 @@ impl SessionExec {
         self.startup_skipped
     }
 
+    pub(super) fn identity_signature(&self) -> Option<&str> {
+        self.identity_signature.as_deref()
+    }
+
+    pub(super) fn bus_configured(&self) -> bool {
+        self.session_bus_address.is_some()
+    }
+
+    /// Register the session's compatibility adapter identity once. Same
+    /// signature is idempotent; a conflicting replacement is rejected for the
+    /// session lifetime (adapter replacement keeps the session identity).
+    pub(super) fn set_identity_signature(&mut self, signature: &str) -> Result<(), &'static str> {
+        if !valid_signature(signature) {
+            return Err("invalid");
+        }
+        match self.identity_signature.as_deref() {
+            None => {
+                self.identity_signature = Some(signature.to_string());
+                Ok(())
+            }
+            Some(current) if current == signature => Ok(()),
+            Some(_) => Err("conflict"),
+        }
+    }
+
     pub(super) fn env_count(&self) -> usize {
         let mut keys: BTreeSet<&String> = self.base_env.keys().collect();
         keys.extend(self.config_env.keys());
@@ -264,12 +398,11 @@ impl SessionExec {
         self.locked_grants = 0;
     }
 
-    fn remember_group(&mut self, pgid: u32) {
-        if !self.recent_groups.contains(&pgid) {
-            self.recent_groups.push_back(pgid);
-            while self.recent_groups.len() > MAX_RECENT_GROUPS {
-                self.recent_groups.pop_front();
-            }
+    fn remember_group(&mut self, record: GroupRecord) {
+        self.recent_groups.retain(|entry| entry.pgid != record.pgid);
+        self.recent_groups.push_back(record);
+        while self.recent_groups.len() > MAX_RECENT_GROUPS {
+            self.recent_groups.pop_front();
         }
     }
 
@@ -285,11 +418,46 @@ impl SessionExec {
             if exited {
                 let child = self.children.remove(index);
                 self.reaped_total = self.reaped_total.saturating_add(1);
-                self.remember_group(child.pgid);
+                self.remember_group(child.record());
             } else {
                 index += 1;
             }
         }
+    }
+
+    /// Build a session child command with overlays first and protected session
+    /// identity applied last, so neither base nor config env can override it.
+    fn build_command(&self, command: &str) -> Command {
+        let mut cmd = Command::new("sh");
+        cmd.arg("-c")
+            .arg(command)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .process_group(0)
+            .envs(self.base_env.iter())
+            .envs(self.config_env.iter());
+        cmd.env("WAYLAND_DISPLAY", &self.wayland_display);
+        cmd.env("XDG_RUNTIME_DIR", &self.runtime_dir);
+        cmd.env_remove("WAYLAND_SOCKET");
+        cmd.env_remove("DISPLAY");
+        match &self.identity_signature {
+            Some(signature) => {
+                cmd.env("HYPRLAND_INSTANCE_SIGNATURE", signature);
+            }
+            None => {
+                cmd.env_remove("HYPRLAND_INSTANCE_SIGNATURE");
+            }
+        }
+        match &self.session_bus_address {
+            Some(address) => {
+                cmd.env("DBUS_SESSION_BUS_ADDRESS", address);
+            }
+            None => {
+                cmd.env_remove("DBUS_SESSION_BUS_ADDRESS");
+            }
+        }
+        cmd
     }
 
     pub(super) fn exec(
@@ -313,21 +481,15 @@ impl SessionExec {
             self.rejected_total = self.rejected_total.saturating_add(1);
             return ExecStatus::RoleBusy;
         }
-        let mut cmd = Command::new("sh");
-        cmd.arg("-c")
-            .arg(command)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .process_group(0)
-            .envs(self.base_env.iter())
-            .envs(self.config_env.iter());
+        let mut cmd = self.build_command(command);
         match cmd.spawn() {
             Ok(child) => {
                 let pid = child.id();
+                let start_time = read_start_time(pid);
                 self.children.push(SessionChild {
                     child,
                     pgid: pid,
+                    start_time,
                     locker_launcher,
                 });
                 if let Some(index) = startup {
@@ -418,18 +580,24 @@ impl SessionExec {
             return;
         }
         self.reap();
-        let mut groups: Vec<u32> = self.children.iter().map(|child| child.pgid).collect();
-        for pgid in self.recent_groups.drain(..) {
-            if !groups.contains(&pgid) {
-                groups.push(pgid);
+        let mut groups: Vec<GroupRecord> = Vec::new();
+        for child in &self.children {
+            let record = child.record();
+            if !groups.iter().any(|entry| entry.pgid == record.pgid) {
+                groups.push(record);
             }
         }
-        for &pgid in &groups {
-            signal_group(pgid, Signal::TERM);
+        for record in self.recent_groups.drain(..) {
+            if !groups.iter().any(|entry| entry.pgid == record.pgid) {
+                groups.push(record);
+            }
+        }
+        for &record in &groups {
+            signal_group(record, Signal::TERM);
         }
         self.reap();
-        for &pgid in &groups {
-            signal_group(pgid, Signal::KILL);
+        for &record in &groups {
+            signal_group(record, Signal::KILL);
         }
         self.children.clear();
         self.recent_groups.clear();
@@ -448,6 +616,20 @@ mod tests {
 
     fn hex(text: &str) -> String {
         text.bytes().map(|b| format!("{b:02x}")).collect()
+    }
+
+    fn new_exec() -> SessionExec {
+        SessionExec::new(
+            PathBuf::from("/tmp/pikes-unit-session"),
+            "wayland-0",
+            Some("unix:path=/tmp/pikes-unit-bus".to_string()),
+        )
+    }
+
+    fn env_override(cmd: &Command, key: &str) -> Option<Option<String>> {
+        cmd.get_envs()
+            .find(|(name, _)| *name == std::ffi::OsStr::new(key))
+            .map(|(_, value)| value.map(|v| v.to_string_lossy().into_owned()))
     }
 
     #[test]
@@ -510,7 +692,7 @@ mod tests {
 
     #[test]
     fn config_env_commit_replaces_overlay_and_preserves_base() {
-        let mut exec = SessionExec::new();
+        let mut exec = new_exec();
         exec.set_env_var("BASE", "keep", false).expect("base env");
         let mut config = BTreeMap::new();
         config.insert("CONFIG_A".to_string(), "one".to_string());
@@ -544,7 +726,7 @@ mod tests {
 
     #[test]
     fn locker_launcher_role_is_bounded_and_clears_when_dead() {
-        let mut exec = SessionExec::new();
+        let mut exec = new_exec();
         let ExecStatus::Spawned(pgid) = exec.exec("sleep 5", None, true) else {
             panic!("marked child spawn");
         };
@@ -575,5 +757,168 @@ mod tests {
         }
         let stale = pgid;
         assert!(!exec.has_live_locker_group(stale));
+    }
+
+    #[test]
+    fn protected_session_identity_wins_after_base_and_config_overlays() {
+        let runtime = PathBuf::from("/tmp/pikes-protected-runtime");
+        let mut exec = SessionExec::new(
+            runtime.clone(),
+            "wayland-0",
+            Some("unix:path=/tmp/pikes-session-bus".to_string()),
+        );
+        for (name, value) in [
+            ("PATH", "/usr/bin:/bin"),
+            ("HOME", "/home/session-user"),
+            ("WAYLAND_DISPLAY", "evil-overlay"),
+            ("WAYLAND_SOCKET", "9"),
+            ("XDG_RUNTIME_DIR", "/evil/runtime"),
+            ("HYPRLAND_INSTANCE_SIGNATURE", "evil-signature"),
+            ("DISPLAY", ":99"),
+            ("DBUS_SESSION_BUS_ADDRESS", "unix:path=/evil/bus"),
+        ] {
+            exec.set_env_var(name, value, false).expect("base env");
+        }
+        let mut config = BTreeMap::new();
+        for (name, value) in [
+            ("WAYLAND_DISPLAY", "evil-config-display"),
+            ("WAYLAND_SOCKET", "7"),
+            ("XDG_RUNTIME_DIR", "/evil/config/runtime"),
+            ("HYPRLAND_INSTANCE_SIGNATURE", "evil-config-signature"),
+            ("DISPLAY", ":98"),
+            ("DBUS_SESSION_BUS_ADDRESS", "unix:path=/evil/config-bus"),
+            ("XCURSOR_THEME", "Adwaita"),
+        ] {
+            config.insert(name.to_string(), value.to_string());
+        }
+        assert!(exec.apply_config_env(&config));
+        let cmd = exec.build_command("true");
+        let expected_display = runtime.join("wayland-0");
+        assert!(expected_display.is_absolute());
+        assert_eq!(
+            env_override(&cmd, "WAYLAND_DISPLAY"),
+            Some(Some(expected_display.to_string_lossy().into_owned()))
+        );
+        assert_eq!(
+            env_override(&cmd, "XDG_RUNTIME_DIR"),
+            Some(Some(runtime.to_string_lossy().into_owned()))
+        );
+        assert_eq!(env_override(&cmd, "WAYLAND_SOCKET"), Some(None));
+        assert_eq!(env_override(&cmd, "DISPLAY"), Some(None));
+        assert_eq!(
+            env_override(&cmd, "HYPRLAND_INSTANCE_SIGNATURE"),
+            Some(None)
+        );
+        assert_eq!(
+            env_override(&cmd, "DBUS_SESSION_BUS_ADDRESS"),
+            Some(Some("unix:path=/tmp/pikes-session-bus".to_string()))
+        );
+        assert_eq!(
+            env_override(&cmd, "PATH"),
+            Some(Some("/usr/bin:/bin".to_string()))
+        );
+        assert_eq!(
+            env_override(&cmd, "HOME"),
+            Some(Some("/home/session-user".to_string()))
+        );
+        assert_eq!(
+            env_override(&cmd, "XCURSOR_THEME"),
+            Some(Some("Adwaita".to_string()))
+        );
+        exec.set_identity_signature("pikes-test-sig").expect("sig");
+        let cmd = exec.build_command("true");
+        assert_eq!(
+            env_override(&cmd, "HYPRLAND_INSTANCE_SIGNATURE"),
+            Some(Some("pikes-test-sig".to_string()))
+        );
+        let mut no_bus = SessionExec::new(runtime, "wayland-0", None);
+        no_bus
+            .set_env_var("DBUS_SESSION_BUS_ADDRESS", "evil", false)
+            .unwrap();
+        let cmd = no_bus.build_command("true");
+        assert_eq!(env_override(&cmd, "DBUS_SESSION_BUS_ADDRESS"), Some(None));
+    }
+
+    #[test]
+    fn identity_signature_validation_conflict_and_idempotence() {
+        assert_eq!(
+            parse_identity_args(&["signature", "pikes-a.1_b-2"]),
+            Ok("pikes-a.1_b-2")
+        );
+        for bad in [
+            vec![],
+            vec!["signature"],
+            vec!["signature", ""],
+            vec!["signature", "."],
+            vec!["signature", ".."],
+            vec!["signature", "bad/sig"],
+            vec!["signature", "bad sig"],
+            vec!["other", "sig"],
+        ] {
+            assert!(parse_identity_args(&bad).is_err(), "{bad:?}");
+        }
+        assert!(parse_identity_args(&["signature", &"a".repeat(65)]).is_err());
+        assert_eq!(
+            parse_identity_args(&["signature", "sig", "extra"]),
+            Err("usage")
+        );
+        let mut exec = new_exec();
+        assert_eq!(exec.identity_signature(), None);
+        assert_eq!(exec.set_identity_signature("sig-a"), Ok(()));
+        assert_eq!(exec.set_identity_signature("sig-a"), Ok(()));
+        assert_eq!(exec.set_identity_signature("sig-b"), Err("conflict"));
+        assert_eq!(exec.identity_signature(), Some("sig-a"));
+        assert_eq!(exec.set_identity_signature(""), Err("invalid"));
+        assert_eq!(exec.identity_signature(), Some("sig-a"));
+    }
+
+    #[test]
+    fn bus_address_validation_is_bounded_and_printable() {
+        assert!(valid_bus_address("unix:path=/run/user/1000/pikes-bus"));
+        assert!(valid_bus_address("unix:abstract=pikes-bus"));
+        assert!(!valid_bus_address(""));
+        assert!(!valid_bus_address("unix:path=/tmp/bus\n"));
+        assert!(!valid_bus_address("unix:path=/tmp/bus\r"));
+        assert!(!valid_bus_address("unix:path=/tmp/bus\u{7f}"));
+        assert!(!valid_bus_address(&"a".repeat(MAX_ENV_VALUE_BYTES + 1)));
+        assert!(valid_bus_address(&"a".repeat(MAX_ENV_VALUE_BYTES)));
+    }
+
+    #[test]
+    fn pgid_identity_rejects_reused_or_mismatched_groups() {
+        let text = "123 (comm ) weird) R 1 123 123 0 -1 0 0 0 0 0 0 0 0 0 0 0 1 0 98765 0";
+        assert_eq!(parse_proc_stat(text), Some((98765, 123)));
+        assert_eq!(parse_proc_stat("malformed"), None);
+        let record = GroupRecord {
+            pgid: 123,
+            start_time: Some(98765),
+        };
+        assert!(identity_matches(record, Some((98765, 123))));
+        assert!(!identity_matches(record, Some((98766, 123))));
+        assert!(!identity_matches(record, Some((98765, 124))));
+        assert!(!identity_matches(record, None));
+        assert!(!identity_matches(
+            GroupRecord {
+                pgid: 123,
+                start_time: None,
+            },
+            Some((98765, 123))
+        ));
+        let self_pid = std::process::id();
+        let (start_time, pgrp) = process_identity(self_pid).expect("self proc stat");
+        assert!(identity_matches(
+            GroupRecord {
+                pgid: pgrp,
+                start_time: Some(start_time),
+            },
+            Some((start_time, pgrp))
+        ));
+        assert!(!identity_matches(
+            GroupRecord {
+                pgid: pgrp,
+                start_time: Some(start_time.wrapping_add(1)),
+            },
+            Some((start_time, pgrp))
+        ));
     }
 }

@@ -19180,3 +19180,123 @@ Omarchy edit, no diagnose schema change (`field_count=76`), no minification.
   upstream inventory is presented as the 65-request consumer measure; `ok` is
   returned without observable effect; or authority growth is hidden by budget
   auto-increases, minification or boundary moves.
+
+## D237 — Protected session launch environment, session identity and reuse-safe child lifecycle (D236 Priority 1)
+
+- **Decision.** Implement the D236 Priority 1 launch-environment isolation and
+  safe lifecycle detail without adding a daemon, crate, wire subsystem,
+  diagnose field or authority syntax for Hyprland/Lua. The authority retains
+  session-owned process and identity semantics in `src/session/exec.rs`,
+  generic control commands and status fields only.
+- **Protected session launch environment.** `SessionExec` now applies
+  protected identity **after** all base/config env overlays and never mutates
+  the authority process environment: `WAYLAND_DISPLAY` is always the absolute
+  canonical `runtime_dir/socket_name` path; `XDG_RUNTIME_DIR` is always the
+  canonical session runtime directory; inherited/base/config `WAYLAND_SOCKET`
+  and `DISPLAY` are removed; `HYPRLAND_INSTANCE_SIGNATURE` is the registered
+  compatibility adapter signature or removed when unregistered; and
+  `DBUS_SESSION_BUS_ADDRESS` is the validated explicit `--session-bus-address`
+  value (1..=512 printable non-control bytes) or removed when unset. No bus
+  socket is fabricated. PATH/HOME/XDG config/state/cache, `hl.env` entries
+  (`XCURSOR_THEME` etc.), config overlays and D215 env application are
+  preserved; base/config overlays cannot override protected keys; no env value
+  is logged. `SessionConfig.session_bus_address` is validated and
+  canonicalized once through `SessionExec::for_session()` before state
+  creation.
+- **Session-owned adapter identity.** New bounded idempotent control command
+  `session-identity signature <sig>` (same grammar as adapter: 1..=64 ASCII
+  alphanumeric or `.`/`_`/`-`, not `.`/`..`; replies `ok identity`,
+  `err identity invalid`, `err identity conflict`, `err identity usage`). The
+  first signature is retained for the session lifetime (adapter replacement
+  with the same signature is idempotent; a conflicting replacement is
+  rejected; adapter disconnect does not clear the session identity). The real
+  `pikes-compat-hypr` adapter registers its `--signature` once at startup
+  after the initial snapshot and before binding sockets, tolerating only a
+  legacy `err unknown command` with a bounded `identity_error code=unsupported`
+  log and failing closed on rejection/ctl error. Status adds
+  `session_identity_signature=<sig>|-`, `session_bus_configured=0|1` and
+  `session_exec_startup_service_initialized=unknown`; diagnose schema stays
+  `field_count=76`.
+- **Reuse-safe PGID shutdown.** Historical numeric PGIDs are no longer
+  signalled blindly. At spawn the authority records `(pgid, start_time)` from
+  `/proc/<pid>/stat` (field 22 starttime, field 5 pgrp validated) on each
+  `SessionChild`; reaped children move to a bounded 128-entry
+  `GroupRecord` ring retaining `(pgid, start_time)`. Clean shutdown reaps
+  nonblockingly, sends TERM to every still-verified record, reaps again and
+  sends KILL only to records whose live `/proc/<pgid>/stat` still matches the
+  recorded start time and process-group id; missing, malformed, unrecorded
+  (spawn-time `/proc` failure) or mismatched records are never signalled.
+  Detached descendants whose group leader exited before shutdown become
+  unverifiable and are preserved fail-safe rather than risking a reused PID/
+  PGID; kernel PID reuse cannot be forced deterministically in unit tests, so
+  pure `parse_proc_stat`/`identity_matches` unit tests cover stale start
+  times, wrong pgid and absent identities, while the integration test proves
+  real tracked foot/GTK children terminate on clean authority quit. The
+  existing 50 ms nonblocking reaper timer remains as an explicitly recorded
+  residual for the later event-driven idle-wakeup programme.
+- **Startup accepted vs initialized.** Startup dedup now replies
+  `ok exec skipped startup=N accepted_once=1 service_initialized=unknown`
+  (preserving the `ok exec skipped` prefix consumed by the Lua adapter) and
+  status reports `session_exec_startup_service_initialized=unknown` alongside
+  the existing accepted/skipped counters, so acceptance is never presented as
+  application/service readiness.
+- **Tests/verification.** New default `tests/session_env.rs` launches two
+  concurrent sessions with deliberately conflicting inherited authority
+  environments and conflicting base+runtime `session-env` overlays; real
+  `pikes-compat-hypr` adapters register per-session signatures; session-exec
+  dumps prove exact protected values/removals while `/proc/<authority>/environ`
+  still shows the inherited conflicting values; real unmodified foot 1.29.0
+  and compiled GTK3 fixture clients launched through `session-exec` appear with
+  their exact PIDs/classes only in their own session's `j/clients`, status
+  active connections and `omarchy-state`, and a cross-session input request is
+  refused; clean quit terminates all four real clients. Additional tests cover
+  startup wording/status, invalid bus CLI refusal, protected precedence/removal,
+  signature validation/idempotence/conflict, bus validation and pure PGID
+  identity. Unit tests: 7/0 in `session::exec`; focused `session_env` 6/0,
+  `hypr_ipc_adapter` 33/0, `compat_lua_adapter` 85/0, `session_lock` 22/0
+  (1 ignored). Working-day tests reuse the registered session signature across
+  adapter replacements; omarchy/working-day real-shell contexts match the
+  authority's absolute socket path so Quickshell's per-display IPC identity
+  agrees. `tests/authority_boundary.rs` keeps forbidding Wayland client I/O in
+  the authority and allows the literal child-launch env key only in
+  `src/session/exec.rs` (documented no client linkage).
+- **Budget.** Authority ceiling **52,250 SLOC held firm** (no raises, no
+  exclusion/move/minify): measured **51,984/52,250** SLOC in 52 files,
+  `src/session/mod.rs` raw **6,997/7,130** (authority-boundary 7,000/7,000),
+  adapter Rust **12,878/12,950**, Lua shim 2,201/2,250, deployment
+  **71,712/72,150**, authority stripped **4,666,592/4,692,000 B**, deployment
+  stripped **6,544,592/6,576,000 B**, ready RSS **5,344/6,144 KiB**, idle
+  0 ns/0 ctx, deps 64/70/125, `prod_diagnose_bytes=1815`, `field_count=76`.
+- **Validation (sequential bounded lab).** `doctor-1798692811` PASS;
+  `fmt-fix-1798692812`/`fmt-1798692816`/`clippy-1798692820` PASS; focused
+  `shell-1798692825` session_env 6/0, `-1798692830` hypr 33/0,
+  `-1798692842` compat_lua 85/0, `-1798692857` session_lock 22/0 (1 ignored);
+  full `test-1798693009` **981 passed / 0 failed / 60 ignored across 69
+  blocks**; `working-day-court-1798693546`/`-1798693581` **36 PASS / 11 SKIP /
+  6 BLOCKED / 0 FAIL across 53**; `omarchy-court-1798693614` hit the documented
+  pre-existing notifications-layer remap race (9/1) then three consecutive
+  **10/0** `-1798693707`/`-1798693811`/`-1798693898`; `usability-court-1798694003`
+  PASS; `lock-court-1798694017` 4/0; `lua-adapter-court-1798694023` 7/0;
+  `budget-1798694044` PASS; `footprint-1798694119` `budget_verdict=yes`; all
+  oom_kill=0, swap 0, 2 CPUs, 256 PIDs. A first full-suite attempt exposed and
+  fixed two boundary issues (raw `session/mod.rs` budget and Wayland-token
+  guard) and a test-harness Quickshell IPC display mismatch; final results are
+  above. Final-tree format/Clippy `fmt-fix-1798694234`/`fmt-1798694241`/
+  `clippy-1798694248` PASS and final full `test-1798694295` **981 passed / 0
+  failed / 60 ignored across 69 blocks** (159 s, exit_status=0).
+- **Reverse if:** a launched app/agent can target an unintended
+  Wayland/X11/Hyprland/DBus session or a base/config overlay overrides a
+  protected key; the authority's own environment is mutated; a conflicting
+  adapter signature replaces the session identity; `WAYLAND_DISPLAY` or
+  `XDG_RUNTIME_DIR` is relative/unverified; inherited DBus/WAYLAND_SOCKET/
+  DISPLAY leaks when unconfigured; shutdown signals an unverified/reused PGID;
+  startup acceptance is reported as service initialization; env values are
+  logged; diagnose schema changes (`field_count` != 76); or budgets are
+  auto-raised/hidden by minification or boundary moves.
+- **Remaining gaps/non-claims.** Real session DBus service deployment and
+  X11 integration are absent by design (lab has no bus socket; explicitly
+  configured bus address is only an environment contract); no physical
+  display/GPU/DRM/seat/login claim; detached descendants whose leader exited
+  before shutdown are unverifiable and preserved; kernel PID reuse was not
+  forced deterministically; periodic 50 ms reaping remains open; no stock
+  Omarchy file or image build changed.

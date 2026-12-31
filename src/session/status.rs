@@ -1155,6 +1155,17 @@ impl SessionState {
             self.session_exec.startup_skipped()
         );
         write_field!(out, "session_env_entries", self.session_exec.env_count());
+        write_field!(
+            out,
+            "session_identity_signature",
+            self.session_exec.identity_signature().unwrap_or("-")
+        );
+        write_field!(
+            out,
+            "session_bus_configured",
+            u8::from(self.session_exec.bus_configured())
+        );
+        write_field!(out, "session_exec_startup_service_initialized", "unknown");
         out.push_str("session_locker_group=");
         match self.session_exec.locker_launcher_group() {
             Some(pgid) => {

@@ -1138,3 +1138,24 @@ across 53, omarchy 10/0, lock/lua-adapter/capture/budget/footprint pass
 320x240; no live differential rounding reference, full Hyprland rule parity,
 remote-session/portal/screencopy/gliff implementation, agent-input effect,
 floating keyboard relative resize or physical GPU/DRM/seat/login claim.
+
+**D237 protected session launch environment and identity update:** authority
+session-owned launches now enforce protected identity after base/config
+overlays (`WAYLAND_DISPLAY` absolute canonical session socket,
+`XDG_RUNTIME_DIR` canonical session runtime, `WAYLAND_SOCKET`/`DISPLAY`
+removed, `HYPRLAND_INSTANCE_SIGNATURE` from bounded idempotent
+`session-identity signature <sig>` registered by real `pikes-compat-hypr`,
+`DBUS_SESSION_BUS_ADDRESS` explicit `--session-bus-address` or removed), never
+mutating the authority env and never allowing overlays to override. Shutdown
+validates `/proc/<pgid>/stat` start time+pgid before TERM/KILL (stale/reused
+PGIDs never signalled); startup dedup reports `accepted_once=1` and
+`service_initialized=unknown`. Default `tests/session_env.rs` proves two
+concurrent conflicting-env sessions isolate real unmodified foot and GTK3
+clients exclusively per session and refuse cross-session input; full suite
+981/0/60, working-day 36/11/6/0 twice, omarchy 10/0 thrice after one known
+notifications-layer remap transient, usability/lock/lua-adapter/budget/
+footprint pass, authority 51,984/52,250 SLOC held firm, `field_count=76`.
+Non-claims: no DBus/X11 service deployment or bus socket, no deterministic
+kernel PGID reuse forcing, unverifiable detached descendants preserved, 50 ms
+periodic reaping remains. See `docs/contracts.md` §132, `docs/decisions.md`
+D237, `docs/evidence.md` D237 and TODO D236 §A.

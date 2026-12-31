@@ -7226,6 +7226,8 @@ hl.on("window.destroy", function(window) end)
         trans_script.display()
     );
     let d201_ctx = RealShellCtx::new(&sess);
+    // Session identity is authority-owned for the session lifetime; adapters
+    // replaced within this session reuse the registered signature.
     let d201_sig = "d201-transparency";
     let mut d201_hypr = HyprAdapterProc::spawn(&sess, d201_sig);
     assert_eq!(d201_hypr.request("j/status"), HYPR_STATUS_JSON);
@@ -8348,7 +8350,7 @@ hl.on("window.destroy", function(window) end)
         expected_outer.2 - 2 * border,
         expected_outer.3 - 2 * border,
     );
-    let d209_sig = "d209-expressions";
+    let d209_sig = d201_sig;
     let mut d209_hypr = HyprAdapterProc::spawn(&sess, d209_sig);
     assert_eq!(d209_hypr.request("j/status"), HYPR_STATUS_JSON);
     let d209_ctx = RealShellCtx::new(&sess);
@@ -8658,7 +8660,7 @@ hl.on("window.destroy", function(window) end)
     let d210_state_home = lua_fx.home.join(".local/state");
     let d210_layout_dir = d210_state_home.join("omarchy/workspace-layouts");
     let _ = fs::remove_dir_all(&d210_layout_dir);
-    let d210_sig = "d210-workspace-modes";
+    let d210_sig = d201_sig;
     let mut d210_hypr = HyprAdapterProc::spawn(&sess, d210_sig);
     assert_eq!(d210_hypr.request("j/status"), HYPR_STATUS_JSON);
     let d210_ctx = RealShellCtx::new(&sess);
@@ -10335,7 +10337,7 @@ hl.window_rule({ match = { class = \"deferred-foot\" }, float = true, border_siz
         T,
         "D213 truthful ack install accepted",
     );
-    let ack_sig = "d213-ack";
+    let ack_sig = d201_sig;
     let mut d213_ack_hypr = HyprAdapterProc::spawn(&sess, ack_sig);
     assert_eq!(d213_ack_hypr.request("j/status"), HYPR_STATUS_JSON);
     let _ = fs::remove_dir_all(&d210_layout_dir);

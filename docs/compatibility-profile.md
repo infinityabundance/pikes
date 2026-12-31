@@ -1467,3 +1467,17 @@ real pinned config + real GTK3/Qt6/foot proof (35 PASS/11 SKIP/6 BLOCKED/0
 FAIL across 52). Advanced scrolling options/gestures, tiled pointer resize,
 non-covering fullscreen strip and live differential reference remain open; no
 full scrolling parity claim. See `docs/contracts.md` §128 and evidence D232.
+
+**D237 protected session launch identity update:** `SessionExec` applies
+protected `WAYLAND_DISPLAY` (absolute canonical session socket),
+`XDG_RUNTIME_DIR` (canonical session runtime), removal of `WAYLAND_SOCKET`/
+`DISPLAY`, registered adapter `HYPRLAND_INSTANCE_SIGNATURE`, and configured/
+removed `DBUS_SESSION_BUS_ADDRESS` after all overlays without mutating the
+authority environment; `session-identity signature <sig>` registers adapter
+identity idempotently and rejects conflicts; PGID shutdown validates
+`/proc/<pid>/stat` start time+pgid; duplicate startup reports `accepted_once=1`
+and unknown service readiness. Real two-session foot/GTK isolation proof and
+full bounded validation passed with authority held at 51,984/52,250 SLOC and
+`field_count=76`; no DBus/X11 service deployment, forced kernel PGID reuse or
+physical claim. See `docs/contracts.md` §132, `docs/decisions.md` D237 and
+`docs/evidence.md` D237.

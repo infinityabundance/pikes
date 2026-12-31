@@ -122,7 +122,9 @@ impl SessionState {
                             match self.session_exec.exec(&command, startup, locker_launcher) {
                                 ExecStatus::Spawned(pid) => format!("ok exec pid={pid}\n"),
                                 ExecStatus::Skipped(index) => {
-                                    format!("ok exec skipped startup={index}\n")
+                                    format!(
+                                        "ok exec skipped startup={index} accepted_once=1 service_initialized=unknown\n"
+                                    )
                                 }
                                 ExecStatus::Full => "err exec full\n".to_string(),
                                 ExecStatus::RoleBusy => "err exec role_busy\n".to_string(),
@@ -146,6 +148,19 @@ impl SessionState {
                         }
                     }
                     Err(_) => "err env invalid\n".to_string(),
+                };
+                return ControlDispatch::Reply(response);
+            }
+            Some("session-identity") => {
+                let tokens: Vec<&str> = parts.collect();
+                let response = match exec::parse_identity_args(&tokens) {
+                    Ok(signature) => match self.session_exec.set_identity_signature(signature) {
+                        Ok(()) => "ok identity\n".to_string(),
+                        Err("conflict") => "err identity conflict\n".to_string(),
+                        Err(_) => "err identity invalid\n".to_string(),
+                    },
+                    Err("invalid") => "err identity invalid\n".to_string(),
+                    Err(_) => "err identity usage\n".to_string(),
                 };
                 return ControlDispatch::Reply(response);
             }

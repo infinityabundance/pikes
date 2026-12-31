@@ -215,15 +215,25 @@ fn replaceable_nested_presenter_is_cfg_gated_and_only_under_backend() {
     }
     // Authority/core/session/input IPC must not carry parent Wayland client
     // tokens; the nested presenter worker alone owns parent Wayland client I/O.
+    // The one bounded exception is `src/session/exec.rs`, which only sets the
+    // child launch environment variable for session-owned applications and
+    // never links or uses Wayland client I/O.
     for rel in ["src/core", "src/session"] {
         let mut files = Vec::new();
         collect_rust_files(&manifest.join(rel), &mut files);
         for file in files {
             let source = fs::read_to_string(&file).expect("read authority source");
-            for token in ["wayland_client", "WAYLAND_DISPLAY", "wl_display"] {
+            for token in ["wayland_client", "wl_display"] {
                 assert!(
                     !source.contains(token),
                     "{} must not contain parent Wayland client token {token:?}",
+                    file.display()
+                );
+            }
+            if file.strip_prefix(&manifest).unwrap_or(&file) != Path::new("src/session/exec.rs") {
+                assert!(
+                    !source.contains("WAYLAND_DISPLAY"),
+                    "{} must not contain parent Wayland client token \"WAYLAND_DISPLAY\"",
                     file.display()
                 );
             }

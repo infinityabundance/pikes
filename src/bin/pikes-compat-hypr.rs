@@ -1918,6 +1918,21 @@ fn run_main() -> i32 {
             return 1;
         }
     };
+    let identity_request = format!("session-identity signature {}", opts.signature);
+    match ctl::ctl_request_bounded(&opts.runtime_dir, &identity_request, CTL_TIMEOUT) {
+        Ok(reply) if reply.starts_with("ok") => {}
+        Ok(reply) if reply.starts_with("err unknown command") => {
+            logger.log("event identity_error code=unsupported");
+        }
+        Ok(_) => {
+            logger.log("event identity_error code=rejected");
+            return 1;
+        }
+        Err(_) => {
+            logger.log("event identity_error code=ctl_error");
+            return 1;
+        }
+    }
     let socket_dir = match setup_socket_dir(&opts.signature) {
         Ok(dir) => dir,
         Err(code) => {

@@ -1930,7 +1930,7 @@ enforcement, resolution-aware outputs), but the reviewer confirmed:
   hold the ceiling firm rather than auto-raising budgets.
 
 ### A. Protect session launch environment and isolation (Priority 1)
-- [ ] Enforce protected session identity **after** all user-configurable
+- [x] Enforce protected session identity **after** all user-configurable
   overlays in `src/session/exec.rs`: `WAYLAND_DISPLAY` must always address the
   intended Pikes session socket; remove inherited `WAYLAND_SOCKET` overrides;
   set `HYPRLAND_INSTANCE_SIGNATURE` to the running compatibility adapter's
@@ -1938,21 +1938,34 @@ enforcement, resolution-aware outputs), but the reviewer confirmed:
   `DISPLAY` never inadvertently targets an unrelated X11 session; and set
   `DBUS_SESSION_BUS_ADDRESS` to the intended session bus where configured.
   Do not mutate the authority's own environment. `hl.env`/config overlays must
-  not be able to override protected identity variables.
-- [ ] Add an end-to-end nested-session isolation test: two concurrent Pikes
+  not be able to override protected identity variables. (D237: protected
+  enforcement after base/config overlays, canonical absolute session socket/
+  runtime, `session-identity signature <sig>` adapter registration idempotent/
+  conflict-rejecting, bounded `--session-bus-address` validation, none removes
+  inherited DBus/display/signature; values never logged; `field_count=76`.)
+- [x] Add an end-to-end nested-session isolation test: two concurrent Pikes
   sessions with deliberately conflicting inherited authority environments
   (different Wayland/X11/Hyprland/DBus/runtime values); launch applications
   from each and prove each client connects exclusively to its own session
   (Wayland socket observed/connection IDs, adapter events, capture/input
   targeting, no cross-session client or agent interaction). Include real
   GTK/foot client evidence and explicit non-claims for physical display/DBus
-  service deployment if absent.
-- [ ] Record `SessionExec` PGID-reuse and 50 ms reaping findings; design/fix
+  service deployment if absent. (D237 `tests/session_env.rs`: real
+  `pikes-compat-hypr` registration, env dumps, real unmodified foot + GTK3
+  client PID/class exclusivity in each session's `j/clients`/status/
+  `omarchy-state`, cross-session input refusal, authority env unchanged proof,
+  clean-shutdown child termination; lab has no DBus bus socket.)
+- [x] Record `SessionExec` PGID-reuse and 50 ms reaping findings; design/fix
   safe shutdown using live child handles/PID identity (e.g. direct `Child`
   controls or pidfd/start-time validation, never signalling a stale numeric
-  PGID) and move reaping to event-driven `SIGCHLD`/notify or the authority's
-  existing event loop without periodic polling. Keep startup-accepted versus
-  startup-service-initialized semantics distinct in logs/status.
+  PGID). Keep startup-accepted versus startup-service-initialized semantics
+  distinct in logs/status. (D237: per-group `(pgid,start_time)` from
+  `/proc/<pid>/stat` field 5/22, validated before TERM/KILL; unverifiable/
+  stale records never signalled; startup replies `accepted_once=1`,
+  `service_initialized=unknown`; status adds explicit unknown readiness field.)
+- [ ] Move reaping to event-driven `SIGCHLD`/notify or the authority's
+  existing event loop without periodic polling (residual 50 ms reaper timer
+  remains from D225; tracked for the idle-wakeup programme).
 
 ### B. Full-resolution real applications, layers and capture (Priority 2)
 - [ ] Make client/layer-surface resource admission proportional to the actual

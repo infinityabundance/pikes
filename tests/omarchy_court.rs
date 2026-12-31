@@ -1919,12 +1919,10 @@ impl RealShellCtx {
         );
         std::os::unix::fs::symlink(shim_bin, &hyprctl_link)
             .expect("create real-shell private hyprctl symlink");
-        let wayland_display = sess
-            .socket_path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or("wayland-0")
-            .to_string();
+        // Match the authority's protected session launch environment: the
+        // session socket is addressed by its absolute path, which Quickshell
+        // also includes in its per-display IPC instance identity.
+        let wayland_display = sess.socket_path.to_string_lossy().into_owned();
         Self {
             runtime,
             dir,

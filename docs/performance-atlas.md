@@ -999,3 +999,26 @@ existing gates and were not redefined; no paired Hyprland/desktop differential
 or physical performance claim is made. See `docs/decisions.md` D234,
 `docs/evidence.md` D234, `docs/contracts.md` §130 and
 `docs/architecture-budget.md` D234.
+
+## 21. D237 protected session launch environment and reuse-safe child lifecycle
+
+D237 adds no steady-state per-frame render, path or publication work. The
+protected launch identity is applied only when spawning a session child;
+`session-identity` is one bounded control request at adapter startup; child
+reaping remains the existing 50 ms nonblocking timer while children are live
+(explicitly recorded residual idle-wakeup work). PGID shutdown adds one
+bounded `/proc/<pgid>/stat` read per retained/active group at shutdown, not on
+steady-state paths. Fresh bounded lab `budget-1798694044` PASS (69 s, peak
+1,384,644,608 B, oom_kill=0) reports ready RSS **5,344/6,144 KiB**, idle **0
+ns / 0 context switches**, unchanged dependency counts 64/70/125, authority
+stripped 4,666,592/4,692,000 B (unstripped 39,259,648 diagnostic reference
+39,600,000), Lua adapter stripped 1,194,088/1,220,000 B, Hyprland adapter
+stripped 683,912/695,800 B and deployment stripped 6,544,592/6,576,000 B;
+`footprint-1798694119` `budget_verdict=yes` with baseline RSS 5,244/6,144
+KiB, `prod_diagnose_bytes=1815`, `field_count=76`. No budget ceilings were
+revised: authority 51,984/52,250 SLOC, adapter Rust 12,878/12,950,
+deployment 71,712/72,150. Bench/control-plane/interference budgets remain
+governed by existing gates and were not redefined; no paired differential or
+physical performance claim is made. See `docs/decisions.md` D237,
+`docs/evidence.md` D237, `docs/contracts.md` §132 and
+`docs/architecture-budget.md` D237.

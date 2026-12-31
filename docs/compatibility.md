@@ -1831,3 +1831,23 @@ no live differential Hyprland reference; idle real court covers `always`
 keyboard relative resize; `no_screen_share` capture-only; bounded software-
 headless 320x240 only. See `docs/contracts.md` §130, `docs/decisions.md` D234,
 `docs/evidence.md` D234 and `docs/performance-atlas.md` §20.
+
+**D237 protected session launch environment and identity update:** launched
+session children now receive protected identity after all base/config overlays
+in `src/session/exec.rs`: absolute canonical session `WAYLAND_DISPLAY`,
+canonical session `XDG_RUNTIME_DIR`, removed `WAYLAND_SOCKET`/`DISPLAY`,
+session-registered `HYPRLAND_INSTANCE_SIGNATURE` via idempotent/conflict-safe
+`session-identity signature <sig>` (real `pikes-compat-hypr` registers once at
+startup), and explicitly configured `--session-bus-address` or removed
+inherited `DBUS_SESSION_BUS_ADDRESS`; authority env is never mutated and
+overlay values cannot win. PGID shutdown records and validates
+`/proc/<pid>/stat` start time + pgid before TERM/KILL; duplicate startup
+replies report `accepted_once=1 service_initialized=unknown` with matching
+status field. Real two-session foot/GTK isolation proof, full suite 981/0/60,
+working-day 36/11/6/0 twice, omarchy 10/0 thrice after one known remap
+transient, usability/lock/lua-adapter/budget/footprint pass, authority
+51,984/52,250 SLOC held firm, no diagnose field change (`field_count=76`).
+Remaining: no DBus/X11 service deployment, no forced kernel PID reuse test,
+unverifiable detached descendants preserved, 50 ms reaper timer remains. See
+`docs/contracts.md` §132, `docs/decisions.md` D237 and `docs/evidence.md`
+D237.

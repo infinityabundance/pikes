@@ -15333,3 +15333,92 @@ IPC request coverage baseline (D224)
   Docker Compose distribution (`pikes`/`hyprland`/`comparison`) remain open or
   blocked. No differential parity, stock certification or performance
   superiority claim is made.
+
+## 132. Protected session launch environment, adapter identity and reuse-safe child lifecycle (D237)
+
+- **Scope and ownership.** The session authority enforces protected child
+  launch identity in `src/session/exec.rs` after all base/config overlays and
+  never mutates the authority process environment. No new process, dependency,
+  renderer/worker wire, diagnose schema field (`field_count=76`) or
+  Hyprland/Lua syntax is added to the authority.
+- **Protected variables (applied last, overrides cannot win).**
+  `WAYLAND_DISPLAY` is always the absolute canonical
+  `<canonical-runtime-dir>/<socket_name>` path of the authority session socket;
+  `XDG_RUNTIME_DIR` is always the canonical session runtime directory used for
+  private adapter/control sockets; `WAYLAND_SOCKET` and `DISPLAY` are always
+  removed; `HYPRLAND_INSTANCE_SIGNATURE` is the session's registered
+  compatibility adapter signature or removed when no signature is registered;
+  `DBUS_SESSION_BUS_ADDRESS` is the authoritative explicitly configured
+  `--session-bus-address ADDRESS` (non-empty 1..=512 printable non-control
+  bytes) or removed when unconfigured. No DBus bus socket is fabricated. PATH,
+  HOME, XDG config/state/cache/data, `hl.env` values (including
+  `XCURSOR_THEME` etc.), config overlays and D215 env application are
+  preserved. Base `session-env` and runtime/config overlay values for protected
+  keys are stored within existing bounds but never reach the child. Values are
+  never logged.
+- **Session identity registration.** Bounded idempotent control command
+  `session-identity signature <sig>`: signature grammar matches the external
+  adapter (1..=64 ASCII alphanumeric or `.`/`_`/`-`, excluding `.` and `..`).
+  Replies `ok identity`, `err identity invalid`, `err identity conflict` (a
+  different signature was already registered for this session) or
+  `err identity usage`. Same signature repeated is idempotent; identity is
+  owned by the session for its lifetime and is retained across adapter
+  replacement/disconnect (adapter replacement with the same signature keeps
+  it; conflicting replacement is rejected). The real `pikes-compat-hypr`
+  adapter calls this once at startup after its initial authority snapshot and
+  before binding sockets; it tolerates only legacy `err unknown command`
+  (`event identity_error code=unsupported`) and fails closed on rejection or
+  ctl error. No signature or env value is logged. Status exposes
+  `session_identity_signature=<sig>|-`, `session_bus_configured=0|1`, and
+  `session_exec_startup_service_initialized=unknown` (existing
+  `session_exec_live/spawned/rejected/failed/reaped/startup/startup_skipped`
+  and `session_env_entries` remain).
+- **Reuse-safe process-group shutdown.** Each spawned child records
+  `/proc/<pid>/stat` start time (field 22) with its process-group id (field 5
+  cross-check); reaped children enter a bounded 128-entry `(pgid,start_time)`
+  ring. Clean shutdown reaps nonblockingly, sends TERM only to records whose
+  live `/proc/<pgid>/stat` still reports the recorded start time and same
+  process-group id, reaps again, then sends KILL under the same validation.
+  Missing/malformed/unrecorded/mismatched records are never signalled; stale
+  numeric PGIDs after reuse are safe. Detached descendants whose group leader
+  exited before shutdown become unverifiable and are preserved fail-safe
+  rather than risking a reused PGID. The existing 50 ms nonblocking reaper
+  timer remains explicitly recorded residual work for the event-driven
+  lifecycle programme.
+- **Startup acceptance vs initialization.** A duplicate startup index replies
+  `ok exec skipped startup=N accepted_once=1 service_initialized=unknown`
+  (the `ok exec skipped` prefix is preserved for the Lua adapter); status
+  reports `session_exec_startup_service_initialized=unknown` and the existing
+  accepted/skipped counts. Pikes does not claim the launched service became
+  ready or healthy without a future health contract.
+- **Tests and evidence.** Default `tests/session_env.rs` starts two concurrent
+  sessions with conflicting inherited authority environments plus conflicting
+  base+runtime `session-env` overlays, registers per-session real
+  `pikes-compat-hypr` signatures, asserts exact dumped env protected
+  values/removals while authority `/proc/<pid>/environ` remains unchanged,
+  launches real unmodified foot and compiled GTK3 clients through
+  `session-exec`, proves their PIDs/classes appear only in their own session's
+  `j/clients`/status/`omarchy-state` (never the other), refuses cross-session
+  input by `authority_session_id`, and verifies clean quit terminates all
+  clients. Further tests cover startup wording/status, invalid
+  `--session-bus-address` CLI refusal, protected precedence/removal, signature
+  validation/idempotence/conflict, bus validation, pure PGID identity
+  (`parse_proc_stat`/`identity_matches`) and real tracked-child shutdown; unit
+  `session::exec` 7/0, focused `session_env` 6/0, `hypr_ipc_adapter` 33/0,
+  `compat_lua_adapter` 85/0, `session_lock` 22/0 (1 ignored), full suite 981
+  passed/0 failed/60 ignored across 69 blocks, working-day 36/11/6/0 across
+  53 twice, omarchy three consecutive 10/0 after one documented pre-existing
+  notifications-layer race transient, usability/lock/lua-adapter/budget/
+  footprint pass. Budget held firm: authority 51,984/52,250 SLOC,
+  `session/mod.rs` raw 6,997/7,130 (boundary gate <=7,000), adapter Rust
+  12,878/12,950, deployment 71,712/72,150, stripped deployment
+  6,544,592/6,576,000 B, ready RSS 5,344/6,144 KiB, idle 0 ns/0 ctx, deps
+  64/70/125, `field_count=76`.
+- **Non-claims and limits.** No physical X11 or DBus service deployment, no
+  session bus socket fabricated (lab has `dbus_session=unset`), no physical
+  display/GPU/DRM/seat/login claim, no deterministic kernel PID-reuse forcing
+  (pure identity tests plus real tracked-child termination), unverifiable
+  detached descendants preserved, 50 ms reaping periodic timer still open, and
+  `tests/authority_boundary.rs` permits the child-launch env literal only in
+  `src/session/exec.rs` while still forbidding Wayland client linkage/I/O in
+  the authority.

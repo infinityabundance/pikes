@@ -4882,3 +4882,41 @@ D56/D58/D59/D61/D62/D63/D64/D65/D66/D67/D68/D73/D82/D83/D84/D85/D86/D87/D88/D89/
   PASS; `lock-court-1798688498` 4/0; `budget-1798688502` PASS;
   `footprint-1798688581` `budget_verdict=yes`; all oom_kill=0. Remaining gaps
   are listed in contracts §130/evidence D234.
+
+## D237 measured addition — protected session launch environment, adapter identity and reuse-safe child lifecycle
+
+- **Scope.** `src/session/{exec,control,status,mod}.rs`, `src/main.rs`,
+  external `src/bin/pikes-compat-hypr.rs`, new default test
+  `tests/session_env.rs`; no dependency, renderer/worker, diagnose schema
+  (`field_count=76`), stock Omarchy file, image build, minification or
+  boundary move; authority ceiling **52,250 SLOC held firm with no revision**.
+- **Measured fresh bounded lab (`budget-1798694044` PASS, 69 s, peak
+  1,384,644,608 B, oom_kill=0; `footprint-1798694119`
+  `budget_verdict=yes`, peak 92,872,704 B).** Authority **51,984/52,250** SLOC
+  in 52 production files (`session/mod.rs` SLOC 5,624, raw **6,997/7,130**;
+  `session/exec.rs` adds protected env/identity and PGID record validation;
+  `core/wm.rs` 4,067; `session/wayland.rs` 3,191); renderer **2,345/2,400**;
+  nested presenter **1,339/1,365**; adapter Rust **12,878/12,950**; Lua shim
+  **2,201/2,250** lines; client presentation **3,166/3,300**; deployment
+  **71,712 / 72,150 SLOC** (authority 51,984 + renderer 2,345 + nested 1,339 +
+  adapter 12,878 + client 3,166). Authority unstripped 39,259,648 B
+  (diagnostic reference 39,600,000) / stripped **4,666,592/4,692,000 B**; Lua
+  adapter unstripped 6,705,840 B reference 6,850,000 / stripped
+  **1,194,088/1,220,000 B**; Hyprland adapter unstripped 3,890,336 B
+  reference 3,960,000 / stripped **683,912/695,800 B**; deployment stripped
+  **6,544,592/6,576,000 B**; ready RSS **5,344/6,144 KiB** (budget), baseline
+  RSS **5,244/6,144 KiB** (footprint); idle **0 ns / 0 context switches**;
+  deps 64 normal / 70 all / 125 lock; `prod_diagnose_bytes=1815`,
+  `field_count=76`.
+- **Validation summary.** `doctor-1798692811` PASS;
+  `fmt-fix-1798692812`/`fmt-1798692816`/`clippy-1798692820` PASS; focused
+  `session_env` 6/0, `hypr_ipc_adapter` 33/0, `compat_lua_adapter` 85/0,
+  `session_lock` 22/0 (1 ignored); full `test-1798693009` **981 passed / 0
+  failed / 60 ignored across 69 blocks**; `working-day-court-1798693546`/
+  `-1798693581` 36/11/6/0 across 53; `omarchy-court-1798693614` one known
+  notifications-layer remap transient 9/1 then three consecutive 10/0
+  `-1798693707`/`-1798693811`/`-1798693898`; `usability-court-1798694003`
+  PASS; `lock-court-1798694017` 4/0; `lua-adapter-court-1798694023` 7/0;
+  `budget-1798694044` PASS; `footprint-1798694119` `budget_verdict=yes`;
+  all oom_kill=0. Details in `docs/decisions.md` D237, `docs/evidence.md`
+  D237 and `docs/contracts.md` §132.

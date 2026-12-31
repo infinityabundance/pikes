@@ -7,7 +7,7 @@ Hyprland drop-in compatibility, replaceable rendering and deterministic
 recovery.**
 
 
-**Development status (D235): drop-in compatibility is a target until achieved.**
+**Development status (D237): drop-in compatibility is a target until achieved.**
 The current checkout is a bounded, software-headless laboratory implementation,
 not a production or complete compositor, and Pikes is still **not a drop-in
 Omarchy replacement**. One **compositor core** (a persistent session authority
@@ -21,6 +21,28 @@ developed for Omarchy Quattro; it is not a fork, plugin or emulator of Hyprland.
 Drop-in compatibility, the Target compatibility profile and all open gates are
 tracked in `docs/compatibility-profile.md` and remain **OPEN / NOT MET**; the
 separate Laboratory profile records what is implemented and tested today.
+
+Fresh D237 bounded-lab verification: `doctor-1798692811` PASS; full suite
+**981 passed / 0 failed / 60 ignored across 69 blocks** (`test-1798693009`);
+`working-day-court` **36 PASS / 11 SKIP / 6 BLOCKED / 0 FAIL across 53**
+(`working-day-court-1798693546` / `-1798693581`); `omarchy-court` three
+consecutive **10 passed / 0 failed** (`-1798693707` / `-1798693811` /
+`-1798693898`) after one documented pre-existing notifications-layer remap
+transient (`-1798693614` 9/1); `usability-court-1798694003` PASS;
+`lock-court-1798694017` 4/0; `lua-adapter-court-1798694023` 7/0; `budget`
+PASS (`budget-1798694044`: authority **51,984/52,250** SLOC, `session/mod.rs`
+raw 6,997/7,130, adapter Rust **12,878/12,950**, Lua shim **2,201/2,250**,
+deployment **71,712/72,150**, stripped deployment **6,544,592/6,576,000 B**,
+ready RSS **5,344/6,144 KiB**, idle 0 ns/0 ctx, deps 64/70/125); `footprint`
+`budget_verdict=yes` (`footprint-1798694119`, baseline RSS **5,244/6,144
+KiB**, `prod_diagnose_bytes=1815`, `field_count=76`). D237 enforces protected
+session launch identity after all base/config overlays, registers session-owned
+compatibility adapter signatures (`session-identity signature <sig>`), adds
+bounded `--session-bus-address`, validates `/proc/<pid>/stat` start-time+pgid
+before shutdown signals, and reports startup accepted-once separately from
+service readiness (`accepted_once=1`, `service_initialized=unknown`); see
+`docs/contracts.md` §132, `docs/decisions.md` D237 and `docs/evidence.md`
+D237.
 
 Fresh D235 bounded-lab verification: `doctor-1798689039` PASS; full suite
 **971 passed / 0 failed / 60 ignored across 68 blocks** (`test-1798689044`);
@@ -120,15 +142,15 @@ network isolation are unchanged.
 
 | Metric | Latest measured value | Source |
 |---|---|---|
-| Authority binary, stripped | **4,683,928 B** (~4.47 MiB), ceiling 4,692,000 B | D235 `budget-1798689261` / `footprint-1798689276` |
-| Authority binary, unstripped (diagnostic only) | **39,437,424 B** diagnostic reference 39,600,000 B (non-gating; stripped size is the strict budget) | D235 same |
-| Complete stripped deployment | **6,561,224 B** (~6.26 MiB), ceiling 6,576,000 B | D235 `budget-1798689261` / `footprint-1798689276` |
-| Authority ready RSS (no clients) | **4,964 KiB** (`budget`, 0.1 s settle); **4,980 KiB** (`footprint`, immediate `phase=running` baseline); ceiling 6,144 KiB | D235 `budget-1798689261` / `footprint-1798689276` |
-| Idle CPU / context switches | **0 ns / 0** over the 400 ms authority idle window | D235 `budget-1798689261` |
-| Production authority size | **51,808 / 52,250 SLOC** in 52 files (`session/mod.rs` raw 6,994/7,130, SLOC 5,622; `core/wm.rs` 4,067; `session/wayland.rs` 3,191) | D235 `budget-1798689261` |
-| Adapter / renderer / deployment SLOC | **12,863/12,950** adapter Rust (**Lua shim 2,201/2,250** lines in the single file), **2,345/2,400** renderer, **1,339/1,365** nested presenter, **3,166/3,300** client presentation, **71,521/72,150** deployment; stripped binary ceilings: authority **4,683,928/4,692,000 B**, Lua adapter **1,194,088/1,220,000 B** (unstripped 6,705,840 diagnostic reference 6,850,000), Hyprland adapter **683,208/695,800 B** (unstripped 3,887,704 diagnostic reference 3,960,000); D234 deliberate measured revisions (~2.2% headroom): Lua shim 2,200→2,250 and Lua adapter stripped 1,185,000→1,220,000 B; no code movement/exclusion/minification | D235 `budget-1798689261` / `footprint-1798689276` |
+| Authority binary, stripped | **4,666,592 B** (~4.45 MiB), ceiling 4,692,000 B | D237 `budget-1798694044` / `footprint-1798694119` |
+| Authority binary, unstripped (diagnostic only) | **39,259,648 B** diagnostic reference 39,600,000 B (non-gating; stripped size is the strict budget) | D237 same |
+| Complete stripped deployment | **6,544,592 B** (~6.24 MiB), ceiling 6,576,000 B | D237 `budget-1798694044` / `footprint-1798694119` |
+| Authority ready RSS (no clients) | **5,344 KiB** (`budget`, 0.1 s settle); **5,244 KiB** (`footprint`, immediate `phase=running` baseline); ceiling 6,144 KiB | D237 `budget-1798694044` / `footprint-1798694119` |
+| Idle CPU / context switches | **0 ns / 0** over the 400 ms authority idle window | D237 `budget-1798694044` |
+| Production authority size | **51,984 / 52,250 SLOC** in 52 files (`session/mod.rs` raw 6,997/7,130, SLOC 5,624; `core/wm.rs` 4,067; `session/wayland.rs` 3,191) | D237 `budget-1798694044` |
+| Adapter / renderer / deployment SLOC | **12,878/12,950** adapter Rust (**Lua shim 2,201/2,250** lines in the single file), **2,345/2,400** renderer, **1,339/1,365** nested presenter, **3,166/3,300** client presentation, **71,712/72,150** deployment; stripped binary ceilings: authority **4,666,592/4,692,000 B**, Lua adapter **1,194,088/1,220,000 B** (unstripped 6,705,840 diagnostic reference 6,850,000), Hyprland adapter **683,912/695,800 B** (unstripped 3,890,336 diagnostic reference 3,960,000); no ceiling revision in D237, no code movement/exclusion/minification | D237 `budget-1798694044` / `footprint-1798694119` |
 | Dependencies | **64 normal / 70 all / 125 lock** unique packages | D235 `budget-1798689261` / `footprint-1798689276` |
-| Default test suite | **971 passed / 0 failed / 60 ignored across 68 blocks** (D235 sequential bounded-lab run; all tests and courts pass, oom 0) | D235 `test-1798689044` |
+| Default test suite | **981 passed / 0 failed / 60 ignored across 69 blocks** (D237 sequential bounded-lab run; all tests and courts pass, oom 0) | D237 `test-1798693009` |
 | Nonblocking reload latency | **query max 0 ms / dispatch 0 ms / ordered event 2 ms / restore 2 ms** during hostile real-Lua reload (pending_after=yes); default adapter suite pending summary query max 5 ms, event 6 ms, total pending 17 ms; disconnect/timeout cleanup 4006 ms bounded | D208 `lua-adapter-court-1798597598`, `test-1798598032` |
 | Adapter watch feed latency / idle | Fresh D235 Hyprland watch summary open/title **4/1 ms**, idle adapter **0 ns / 0 ctx** and authority **0 ns / 0 ctx** per 1000 ms (D208 historical Lua callback 2 ms / idle 149,582 ns / 20 ctx remains in docs) | D235 `test-1798689044` (`d208-hypr-watch-summary.txt`); D208 historical `test-1798598032`/`lua-adapter-court-1798597598` |
 | Hyprland IPC event latency under slow readers | Fresh D235 separate-process event subscriber while 2 overlapping slow `j/clients` readers leave responses unread for 420 ms: baseline median **167 us** / p95 **197** / worst **197 us** (8 samples) vs stress median **408 us** / p95 **443** / worst **443 us** (5 samples, p95=max at n=5), 5/5 delivered during storm, assertion worst <150 ms; D223 corrected reporting (median-to-median ~1,399x historical comparison, not 861x median-to-max); diagnostic distribution, not p99 certification | D235 `test-1798689044` (`d221-ipc-latency-summary.txt`); D223 `test-1798660649`; `docs/performance-atlas.md` §10 |
@@ -142,7 +164,7 @@ network isolation are unchanged.
 | Real Chromium court | **PASS 11/11 scenarios**, Chromium 159.0.8154.112 agent text `us,de,fr` + 130-char multi-phase exact; non-BMP emoji explicit SKIP (optional browser layer; peak 247,734,272 B) | D204 `browser-court-1798589917` |
 | Real GTK3/Qt6/foot courts | **PASS** usability court with real client pids, startup autostart stubs asserted once, lock/monitors `solitaryBlockedBy` truth, de/fr devices/getoption, maximize/fullscreen exact 1/2/0, `us,de,fr` multiline/multi-phase text, `key_repeat` 40/250 first repeat 250 ms and `numeric_keypad default_numlock=on` exact bytes (`gtk3`, `gtk3-multiline`, `qt6`, `foot`); lock-court 4/0; lua-adapter-court 7/0 | D221 `usability-court-1798658259`, `lock-court-1798658271`, `lua-adapter-court-1798658276` |
 | Seeded faults court | **PASS**, 101 recoveries each for `copy` and `arena` (1.79 s) | D160 `faults-1798511259` |
-| Lab environment check | **PASS** (requested 16 GiB ceiling; effective `memory.max=17,179,869,184`, swap 0, 2 CPUs, 256 PIDs, oom_kill=0, image matches lock) | D235 `doctor-1798689039` |
+| Lab environment check | **PASS** (requested 16 GiB ceiling; effective `memory.max=17,179,869,184`, swap 0, 2 CPUs, 256 PIDs, oom_kill=0, image matches lock) | D237 `doctor-1798692811` |
 
 The two RSS figures are independent no-client ready-state samples under the
 same 6,144 KiB ceiling: `budget` waits 0.1 s after `phase=running` before

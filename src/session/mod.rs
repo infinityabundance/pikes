@@ -348,6 +348,8 @@ pub struct SessionConfig {
     /// capability bits (`capture` = 1, `input` = 2). Empty defaults fail-closed:
     /// capture requires explicit same-UID executable + capture capability.
     pub trusted_controllers: Vec<(PathBuf, u8)>,
+    /// Explicit session DBus address applied after overlays; `None` removes it.
+    pub session_bus_address: Option<String>,
     /// Lab-only deterministic quarantine-hold simulation hook.
     #[cfg(feature = "lab-hooks")]
     pub test_quarantine_hold: Option<PathBuf>,
@@ -406,6 +408,7 @@ impl SessionConfig {
             trusted_input_sources: Vec::new(),
             trusted_data_control: Vec::new(),
             trusted_controllers: Vec::new(),
+            session_bus_address: None,
             #[cfg(feature = "lab-hooks")]
             test_quarantine_hold: None,
             input_source_enabled: false,
@@ -6042,7 +6045,7 @@ pub fn run_session(mut config: SessionConfig) -> Result<(), String> {
         layer_stack: LayerRegistry::new(),
         wm: Wm::new(),
         adapter: adapter_ipc::AdapterBridge::new(&config.runtime_dir),
-        session_exec: exec::SessionExec::new(),
+        session_exec: exec::SessionExec::for_session(&config)?,
         adapter_key_held: Vec::new(),
         pending_target: None,
         pending_maps: Vec::new(),
@@ -6601,7 +6604,7 @@ mod tests {
             layer_stack: LayerRegistry::new(),
             wm: Wm::new(),
             adapter: adapter_ipc::AdapterBridge::new(&runtime_dir),
-            session_exec: exec::SessionExec::new(),
+            session_exec: exec::SessionExec::new(runtime_dir.clone(), &config.socket_name, None),
             adapter_key_held: Vec::new(),
             pending_target: None,
             pending_maps: Vec::new(),

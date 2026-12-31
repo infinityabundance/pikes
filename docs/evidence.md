@@ -18076,3 +18076,115 @@ no host devices, no Python). Artifacts are fresh under `lab/artifacts/`.
   GPU/DRM/seat/login, differential parity, stock Omarchy certification or
   performance-superiority claim is made; D235 numbers are bounded-lab regression
   readings only.
+
+## D237 — Protected session launch environment, adapter identity and reuse-safe child lifecycle
+
+- **Scope.** D236 Priority 1 implementation in `src/session/exec.rs`,
+  `src/session/control.rs`, `src/session/status.rs`, `src/session/mod.rs`,
+  `src/main.rs` and external `src/bin/pikes-compat-hypr.rs`, plus new default
+  test `tests/session_env.rs` and real-shell court harness alignment. No new
+  crate/daemon/protocol/renderer/worker change, no diagnose schema change
+  (`field_count=76`), no stock Omarchy file or image build, no minification or
+  boundary moves.
+- **Protected launch environment proof (real sessions, exact assertions).**
+  `tests/session_env.rs::two_sessions_enforce_protected_launch_identity_and_client_isolation`
+  starts two concurrent Pikes sessions (`--wm`, explicit private runtime dirs)
+  whose inherited authority environments deliberately conflict (`WAYLAND_DISPLAY`
+  evil-inherited-display-a/b, `WAYLAND_SOCKET` 6/5, `XDG_RUNTIME_DIR`
+  /evil/inherited/runtime-a/b, `HYPRLAND_INSTANCE_SIGNATURE`
+  evil-inherited-sig-a/b, `DISPLAY` :93/:94, `DBUS_SESSION_BUS_ADDRESS`
+  unix:path=/evil/inherited/bus-a/b), with conflicting base AND runtime
+  `session-env` overlays for all six protected keys plus preserved
+  PATH/HOME/XDG dirs/XMARKER/XCURSOR_THEME. Each session spawns real
+  `pikes-compat-hypr --signature pikes-env-session-a|b` which registers
+  `session-identity signature <sig>` at startup (same-signature idempotent,
+  conflicting `pikes-env-other` returns `err identity conflict` and leaves
+  original). A real `session-exec` env dump proves per session: `WAYLAND_DISPLAY`
+  is the absolute canonical `<session-runtime>/wayland-0` path; `XDG_RUNTIME_DIR`
+  is the canonical session runtime; `HYPRLAND_INSTANCE_SIGNATURE` is that
+  session's registered signature; `DBUS_SESSION_BUS_ADDRESS` is the explicitly
+  configured `unix:path=<session-runtime-root>/pikes-session-bus-a|b`;
+  `WAYLAND_SOCKET` and `DISPLAY` are absent; PATH/HOME/XDG_CONFIG_HOME/
+  XMARKER=marker-a|b/XCURSOR_THEME=Adwaita are preserved. Reading
+  `/proc/<authority-pid>/environ` still shows the deliberately conflicting
+  inherited authority values (the authority environment was not mutated).
+  Real unmodified foot 1.29.0 and compiled GTK3 fixture clients launched via
+  `session-exec` have exact PIDs/classes `pikes-env-foot-a`/`pikes-env-gtk-a`
+  only in session A `j/clients`, status `active_connections=2` and
+  `omarchy-state` `window_pid`, and `...-b` only in session B (PID sets are
+  disjoint and equal the launched client PIDs); a cross-session `pikes input`
+  using session B's `authority_session_id` against session A's runtime is
+  refused (`ok=false error=unauthorized`). Clean quit terminates all four real
+  clients (no leaked processes). The startup test proves duplicate index reply
+  `ok exec skipped startup=7 accepted_once=1 service_initialized=unknown`,
+  status `session_exec_startup_service_initialized=unknown`, signature `-`
+  before registration, and `session_bus_configured=0`/`1` behavior; invalid
+  `--session-bus-address` (control/newline) is rejected by CLI.
+- **Findings and fixes.** (1) `SessionExec` previously inherited the
+  authority environment and applied base/config overlays without final
+  identity, so a launched app/agent could target another desktop; final
+  protected enforcement closes this. (2) Historical numeric PGIDs in
+  `recent_groups` could signal an unrelated process after reuse; each child
+  now records `/proc/<pid>/stat` start time (field 22) plus pgid (field 5) at
+  spawn and shutdown signals TERM/KILL only when the live leader identity
+  still matches, else fail-safe skips. Pure unit tests cover stale start time,
+  wrong pgid, absent identity and malformed stat; kernel PID reuse was not
+  forced deterministically (honest non-claim). (3) Startup dedup accepted-once
+  was mistakenly indistinguishable from service readiness in wording; reply
+  and status now explicitly report `accepted_once=1` / `service_initialized=
+  unknown`. (4) The 50 ms nonblocking reaper timer remains (recorded residual
+  for the event-driven wakeup programme). (5) Quickshell keys per-display IPC
+  identity by the `WAYLAND_DISPLAY` string, so omarchy/working-day real-shell
+  test contexts now use the same absolute display path as the protected child
+  environment (production authority behavior unchanged); the working-day
+  multi-adapter scenario reuses its registered session signature because a
+  conflicting replacement is now correctly rejected. (6) `authority_boundary`
+  keeps forbidding Wayland client linkage/I/O but documents the one
+  child-launch env literal allowed in `src/session/exec.rs`.
+- **Unit/focused tests.** `session::exec` 7/0 (validation, protected env
+  precedence/removal/unregistered signature, bus bounds, PGID identity);
+  `session_env` 6/0; `hypr_ipc_adapter` 33/0; `compat_lua_adapter` 85/0;
+  `session_lock` 22/0 (1 ignored `d226_lock_client_process_helper`);
+  `authority_boundary` 15/0 (run during iteration 1798692998).
+- **Fresh sequential bounded-lab validation (all `./lab/run`, oom_kill=0,
+  swap 0, 2 CPUs, 256 PIDs).** `doctor-1798692811` PASS
+  (`memory.max=17179869184`, image matches lock, foot 1.29.0, rustc 1.100.1);
+  `fmt-fix-1798692812`/`fmt-1798692816`/`clippy-1798692820` PASS; focused
+  `shell-1798692825` session_env 6/0, `-1798692830` hypr 33/0,
+  `-1798692842` compat_lua 85/0, `-1798692857` session_lock 22/0 (1 ignored);
+  `test-1798693009` **981 passed / 0 failed / 60 ignored across 69 blocks**
+  (exit_status=0, 116 s; includes 3 D237 integration tests + 5 new exec unit
+  tests); `working-day-court-1798693546`/`-1798693581` **36 PASS / 11 SKIP /
+  6 BLOCKED / 0 FAIL across 53** each (elapsed 27.9 s / 28.2 s);
+  `omarchy-court-1798693614` **9/1** on the documented pre-existing
+  notifications-layer remap race at `tests/omarchy_court.rs:5658` (no D237
+  behavior failure) then three consecutive **10/0**
+  `omarchy-court-1798693707` (99.31 s) / `-1798693811` (83.23 s) /
+  `-1798693898` (100.44 s); `usability-court-1798694003` PASS;
+  `lock-court-1798694017` 4/0; `lua-adapter-court-1798694023` 7/0;
+  `budget-1798694044` **PASS**; `footprint-1798694119`
+  `budget_verdict=yes`. Final-tree format/Clippy `fmt-fix-1798694234` /
+  `fmt-1798694241` / `clippy-1798694248` PASS and final full suite
+  `test-1798694295` **981 passed / 0 failed / 60 ignored across 69 blocks**
+  (159 s, exit_status=0).
+- **Measured budget/footprint (no ceiling raises).** Authority
+  **51,984 / 52,250 SLOC** in 52 files (`session/mod.rs` SLOC 5,624, raw
+  **6,997/7,130**, authority-boundary gate <=7,000); renderer 2,345/2,400;
+  nested presenter 1,339/1,365; adapter Rust **12,878/12,950**; Lua shim
+  2,201/2,250 lines; client presentation 3,166/3,300; deployment
+  **71,712 / 72,150 SLOC** (authority 51,984 + renderer 2,345 + nested 1,339 +
+  adapter 12,878 + client 3,166); authority stripped **4,666,592 /
+  4,692,000 B** (unstripped 39,259,648 diagnostic reference 39,600,000); Lua
+  adapter stripped 1,194,088/1,220,000 B (unstripped 6,705,840 reference
+  6,850,000); Hyprland adapter stripped 683,912/695,800 B (unstripped
+  3,890,336 reference 3,960,000); deployment stripped **6,544,592 /
+  6,576,000 B**; ready RSS **5,344/6,144 KiB** (budget), baseline RSS
+  **5,244/6,144 KiB** (footprint); idle **0 ns / 0 context switches**; deps
+  64 normal/70 all/125 lock; `prod_diagnose_bytes=1815`, `field_count=76`.
+- **Remaining gaps/non-claims.** No session DBus service deployment or bus
+  socket (lab `dbus_session=unset`; configured address is environment contract
+  only), no X11 session integration, no physical display/GPU/DRM/seat/login,
+  unverifiable detached descendants are preserved rather than signalled with
+  a reused PGID, kernel PID reuse was not forced deterministically, 50 ms
+  periodic reaping remains open, and no differential Hyprland/performance/
+  stock certification claim is made.

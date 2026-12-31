@@ -2211,3 +2211,22 @@ implement remote-session/gliff/portal/screencopy protocols or agent-input
 effects; no live differential rounding reference, floating keyboard relative
 resize or physical claim. See `docs/contracts.md` §130, `docs/decisions.md`
 D234 and `docs/evidence.md` D234.
+
+**D237 protected session launch environment and identity audit update:** the
+D225 launch overlay now has final protected enforcement after base/config
+overlays (`WAYLAND_DISPLAY` absolute canonical session socket,
+`XDG_RUNTIME_DIR` canonical session runtime, `WAYLAND_SOCKET`/`DISPLAY`
+removed, `HYPRLAND_INSTANCE_SIGNATURE` registered adapter signature or
+removed, `DBUS_SESSION_BUS_ADDRESS` explicit `--session-bus-address` or
+removed); authority env is unchanged and user overlays cannot override.
+`session-identity signature <sig>` is bounded/idempotent with conflicting
+replacement rejected; real `pikes-compat-hypr` registers at startup. Shutdown
+signals only `/proc/<pgid>/stat` start-time/pgid-verified records; startup
+accepted-once is distinguished from unknown service readiness. New
+default `tests/session_env.rs` proves two concurrent conflicting-env sessions
+isolate real foot/GTK clients and cross-session input refusal; full suite
+981/0/60, working-day 36/11/6/0 twice, omarchy 10/0 thrice, budget 51,984/
+52,250 SLOC held firm, `field_count=76`. Limits: no DBus/X11 service
+fabrication, no forced kernel PGID reuse, 50 ms reaping timer remains,
+unverifiable detached descendants preserved. See `docs/contracts.md` §132,
+`docs/decisions.md` D237 and `docs/evidence.md` D237.
