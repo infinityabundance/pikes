@@ -13,7 +13,7 @@ ARG OMARCHY_COMMIT=470ba00c2fc246eaa5903863d9a81c48225687e1
 ARG OMARCHY_REPO=https://github.com/omacom/omarchy.git
 ARG QUICKSHELL_VERSION=0.3.2-1
 ARG CAGE_VERSION=0.3.1-1
-ARG PACKAGES_LOCK_SHA256=decf183e323f1d09de7cb2f4a13128a1d5f9f886fdc842046bc8a4cb82efba9f
+ARG PACKAGES_LOCK_SHA256=d3b223a20495917fa9b65dab2ba653c7af3d2266aa37c3fd4d730dc4c0c355a4
 
 ENV LANG=C.UTF-8 LC_ALL=C.UTF-8
 COPY pacman.conf /etc/pacman.conf
@@ -44,6 +44,7 @@ RUN set -eu; \
         quickshell wl-clipboard pipewire pipewire-pulse wireplumber \
         xdg-desktop-portal xdg-desktop-portal-gtk inotify-tools \
         omarchy-themes-backgrounds qt6-imageformats \
+        fastfetch xdg-terminal-exec yyjson \
         lua jq perl util-linux bash coreutils findutils gawk sed grep diffutils \
         fontconfig xkeyboard-config glibc pam polkit xorg-xwayland \
         qemu-system-x86 qemu-hw-display-virtio-gpu qemu-hw-display-virtio-gpu-pci \

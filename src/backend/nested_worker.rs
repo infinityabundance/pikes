@@ -792,8 +792,8 @@ fn run_input_thread(
         if let Err(e) = queue.dispatch_pending(&mut state) {
             break Some(format!("{e:?}"));
         }
-        if state.flush().is_err() {
-            break Some("input forwarder failed".to_string());
+        if let Err(err) = state.flush() {
+            break Some(err);
         }
         if let Some(err) = state.error.take() {
             break Some(err);

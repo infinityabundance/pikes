@@ -145,7 +145,9 @@ export GALLIUM_DRIVER=llvmpipe
 export MESA_LOADER_DRIVER_OVERRIDE=kms_swrast
 export LIBGL_DRIVERS_PATH=/usr/lib/dri
 export __EGL_VENDOR_LIBRARY_FILENAMES=/usr/share/glvnd/egl_vendor.d/50_mesa.json
-export WLR_RENDERER="${PIKES_WLR_RENDERER:-gles2}"
+# Virtio-gpu under emulated TCG has no hardware GL; wlroots' pixman software
+# renderer avoids the GLES2/llvmpipe shader path entirely for the cage viewer.
+export WLR_RENDERER="${PIKES_WLR_RENDERER:-pixman}"
 export WLR_BACKENDS="${PIKES_WLR_BACKENDS:-drm,libinput}"
 export WLR_LIBINPUT_NO_DEVICES=0
 export LIBSEAT_BACKEND=seatd

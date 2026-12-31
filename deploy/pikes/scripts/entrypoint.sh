@@ -47,12 +47,12 @@ case "$VNC_ENABLE" in
     *) die "PIKES_VIEWER_VNC must be 0 or 1" ;;
 esac
 
-log "starting QEMU TCG guest (memory=$GUEST_MEMORY cpus=2, read-only root 9p, state/evidence volumes, guest network none)"
+log "starting QEMU MTTCG guest (memory=$GUEST_MEMORY cpus=2 machine=pc,i8042=off, read-only root 9p, state/evidence volumes, guest network none)"
 log "pikes=$(sha256sum /usr/bin/pikes | awk '{print $1}') omarchy=$(cat /etc/pikes-omarchy-release 2>/dev/null || echo unknown)"
 log "viewer=vnc-container:5900 host-bind=127.0.0.1-default"
 log "native-cli=pikes (inside desktop terminal; XDG_RUNTIME_DIR=/run/user/1000 PIKES_RUNTIME_DIR=/run/user/1000)"
 exec /usr/bin/qemu-system-x86_64 \
-    -accel tcg -machine pc -cpu qemu64 -smp 2 -m "$GUEST_MEMORY" \
+    -accel tcg,thread=multi -machine pc,i8042=off -cpu qemu64 -smp 2 -m "$GUEST_MEMORY" \
     -nodefaults -no-user-config -monitor none \
     -serial stdio -no-reboot \
     "$@" \

@@ -3491,3 +3491,40 @@ until those runtime gates execute honestly. See `docs/decisions.md` D250,
   end-to-end parity contract passes; performance claims measured; architecture
   lean; three Compose deployments reproducible; the real Omarchy-powered-by-
   Pikes desktop personally interactable.
+
+## D255 — standalone desktop menu flash and top-bar latency (done + remaining)
+
+- [x] Deduplicate guest keyboard devices: `-machine pc,i8042=off` removes
+  the emulated PS/2 keyboard, leaving only `virtio-keyboard-pci`. One
+  `Super+Space` now opens the Omarchy menu once and leaves it open (two
+  toggles from PS/2 + virtio had caused the open/close flash).
+- [x] Enable multi-threaded TCG (`-accel tcg,thread=multi`) and the wlroots
+  pixman software renderer for the cage viewer (`WLR_RENDERER=pixman`);
+  menu click became visible in ~0.4–1.1 s (single observations) instead of
+  tens of seconds.
+- [x] Stop false worker stall-retirements under emulation: live worker was
+  fenced (`input source write: Broken pipe`) and respawned across epochs
+  1–5 when TCG frames exceeded the 500 ms default stall budget. The
+  deployment passes `--worker-stall-ms 8000` (default unchanged); verified
+  `epoch=1`, `restarts=0`, `input_source_disconnects=0`,
+  `input_source_epoch_fenced=0` through menu and About interactions.
+- [x] Added bounded guest activity sampler to `evidence/activity.log` and
+  peer pid on adapter `drain_timeout` (confirmed Quickshell).
+- [x] Added pinned `xdg-terminal-exec 0.14.4-1`, `fastfetch 2.73.1-1`,
+  `yyjson 0.13.0-1`; `omarchy launch about` now opens the stock About TUI.
+- [ ] Wayland implicit pointer grab: pointer focus recomputation in
+  `src/core/input.rs` (layer/hierarchy sync, mapping, motion) does not hold
+  the pressed surface until all buttons are released; a newly mapped layer
+  overlay can receive the release of a press that began on the bar. Add
+  bounded implicit-grab semantics and tests within the authority budget.
+- [ ] Compatibility adapter still synchronously blocks on authority requests
+  (`CTL_TIMEOUT` 2 s) and Quickshell request connections hit the 250 ms
+  per-pid consistency hold (`drain_timeout pid=462`). Serve read queries
+  from the generation-stamped watch snapshot and route mutations through
+  asynchronous authority transactions.
+- [ ] Audit the remaining stock Omarchy command/package dependencies in the
+  Pikes image (only `xdg-terminal-exec`/`fastfetch` were identified live so
+  far) and record every missing command honestly.
+- [ ] Document and bound guest load from stock Omarchy shell scripts
+  (`pacman`/`find`/`jq`/`omarchy-*`) under TCG as part of the future
+  performance comparison; do not modify the shell to hide it.

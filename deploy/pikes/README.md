@@ -178,3 +178,40 @@ relative mouse. Verified: `input_source_events=42` and
 the unmodified Omarchy shell opens its menu/shortcuts over the live VNC
 session. TCG emits informational libinput lag warnings under heavy load;
 no physical input/seat certification is claimed.
+
+## Menu flash and top-bar responsiveness (D255)
+
+Root causes found and fixed in the standalone desktop:
+
+- **Menu flashed on `Super+Space`.** The guest exposed two keyboards:
+  QEMU's emulated PS/2 keyboard (`AT Translated Set 2 keyboard`) and
+  `virtio-keyboard-pci`. Each keypress was delivered twice, so one
+  `Super+Space` toggled the Omarchy menu open and then closed it. The guest
+  machine is now `-machine pc,i8042=off`; only `QEMU Virtio Keyboard` and
+  `QEMU Virtio Tablet` remain, and one press opens the menu once and leaves
+  it open.
+- **Top bar / menu were extremely slow.** The guest ran single-threaded TCG
+  and the cage viewer used the GLES2/llvmpipe software GL path. The guest
+  now uses multi-threaded TCG (`-accel tcg,thread=multi`, 2 vCPUs) and the
+  wlroots pixman software renderer (`WLR_RENDERER=pixman`). In the live
+  guest a menu click became visible in ~0.4–1.1 s and one `Super+Space` in
+  ~2.9 s (single observations under emulation; not a benchmark).
+- **Worker false stall-retirements.** The authority's default 500 ms worker
+  stall budget was exceeded by legitimate TCG frame work; the authority
+  fenced the live worker's input source (`input source write: Broken pipe`)
+  and respawned it (observed worker epochs 1–5). The deployment now passes
+  `--worker-stall-ms 8000`. With it, menu and About interactions keep
+  `epoch=1`, `restarts=0`, `input_source_disconnects=0` and
+  `input_source_epoch_fenced=0`.
+- **Stock application launching.** `xdg-terminal-exec`, `fastfetch` and
+  `yyjson` are now pinned in the candidate/Pikes package locks (exact
+  versions in `packages.lock`); `omarchy launch about` opens the stock About
+  TUI instead of failing with `xdg-terminal-exec: not found`.
+
+A bounded sampler writes top CPU processes, load and Pikes counters to
+`evidence/activity.log`, and the Hyprland adapter logs the peer pid of
+`drain_timeout` request connections (observed: Quickshell). Remaining honest
+gaps: the compatibility adapter still issues synchronous authority requests
+and Quickshell request connections hit the 250 ms consistency hold; Pikes
+does not yet implement implicit pointer grab; TCG latency is far above
+physical hardware and no performance or differential parity claim is made.

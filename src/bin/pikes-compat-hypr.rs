@@ -853,7 +853,12 @@ fn service_request_drains(
                 release_consistency_hold(holds, client.peer_pid);
             }
             if timed_out {
-                logger.log("event request_stalled_disconnected reason=drain_timeout");
+                let pid = client
+                    .peer_pid
+                    .map_or_else(|| "-".to_string(), |p| p.to_string());
+                logger.log(&format!(
+                    "event request_stalled_disconnected reason=drain_timeout pid={pid}"
+                ));
             }
             continue;
         }

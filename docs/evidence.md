@@ -19323,3 +19323,45 @@ no host devices, no Python). Artifacts are fresh under `lab/artifacts/`.
 - **Reverse if:** `WLR_BACKENDS` loses `libinput`, udev tagging is missing,
   `input_source_events` stays zero under interaction, or input is claimed
   as physical-hardware certification.
+
+## D255 — standalone desktop menu flash and top-bar latency
+
+- **What changed.** `deploy/pikes/scripts/entrypoint.sh`: `-machine
+  pc,i8042=off` (single virtio keyboard) and `-accel tcg,thread=multi`.
+  `deploy/pikes/scripts/guest-boot.sh`: `WLR_RENDERER` defaults to `pixman`.
+  `deploy/pikes/scripts/viewer-session.sh`: `--worker-stall-ms 8000`,
+  bounded `evidence/activity.log` sampler (load, top CPU, authority
+  counters/epochs/restarts/input fences). `src/backend/nested_worker.rs`:
+  propagate the real input-forwarder error. `src/bin/pikes-compat-hypr.rs`:
+  `drain_timeout` log includes the peer pid. Pinned packages added:
+  `xdg-terminal-exec 0.14.4-1`, `fastfetch 2.73.1-1`, `yyjson 0.13.0-1`
+  (Pikes and comparison candidate locks, identical SHA-256
+  `d3b223a20495917fa9b65dab2ba653c7af3d2266aa37c3fd4d730dc4c0c355a4`);
+  `deploy/validate.sh` PASS=48 FAIL=0.
+- **Lab results.** `hypr_ipc_adapter`: 34 passed, 0 failed. Budget: PASS —
+  authority 52,365/52,400 SLOC, adapter Rust 13,298/13,450, deployment
+  72,565/72,600, stripped deployment 6,573,912/6,650,000 B, ready RSS
+  5,904/6,656 KiB, idle 0 ns/0 context switches, deps 64/70.
+- **Live evidence (host Compose, image
+  `pikes-desktop-omarchy:4.6.3-pikes-d250-arch2026-12-20`).** Guest input
+  `Power Button;QEMU Virtio Keyboard;QEMU Virtio Tablet` (no PS/2 keyboard);
+  `lua_startup_callbacks=3 runtime_ended=no`; cage log `Loading WLR_RENDERER
+  option: pixman / Creating pixman renderer`; a single menu-icon click made
+  the Omarchy menu visible at 371 ms (second observation 1,144 ms) and it
+  remained open until Escape; a single `Super+Space` made the menu visible
+  once (observed 2,940 ms under TCG load) and stayed open until Escape;
+  `omarchy launch about` opened the stock fastfetch About TUI (`wm_windows=2`,
+  `foot` process); worker stayed `epoch=1`, `restarts=0`,
+  `input_source_disconnects=0`, `input_source_epoch_fenced=0` throughout;
+  `drain_timeout` peer pid logged as 462 (Quickshell). Before these changes
+  the same interactions produced worker epochs 1–5 with `input source write:
+  Broken pipe`, and menu opening took tens of seconds or toggled twice.
+- **Non-claims / limits.** Single-observation latencies in an emulated TCG
+  guest with stock Omarchy background scripts active; no paired benchmark or
+  hardware comparison; no differential parity change (Atlas 0 Verified); no
+  lock-screen/PAM/GPU/seat certification. Remaining known gaps: implicit
+  pointer grab, synchronous authority requests in the compatibility adapter,
+  the 250 ms per-pid consistency hold on Quickshell request connections.
+- **Reverse if:** the PS/2 keyboard returns, the worker stall override is
+  removed without TCG measurement, the packages leave the pinned lock, or
+  the observations are quoted as hardware/benchmark evidence.

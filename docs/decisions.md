@@ -20650,3 +20650,53 @@ Omarchy edit, no diagnose schema change (`field_count=76`), no minification.
 - **Reverse if:** any input backend is removed from `WLR_BACKENDS`, udev
   tagging is absent, pointer/keyboard events stop reaching Pikes, or input
   is represented as physical seat/login certification.
+
+## D255 — standalone desktop: menu flash and top-bar latency root causes
+
+- **Decision.** In the standalone QEMU deployment: disable the emulated
+  PS/2 controller (`-machine pc,i8042=off`) so only the virtio keyboard is
+  present; enable multi-threaded TCG (`-accel tcg,thread=multi`); use the
+  wlroots pixman software renderer for the cage viewer
+  (`WLR_RENDERER=pixman`, still overridable via `PIKES_WLR_RENDERER`); pass
+  `--worker-stall-ms 8000` to `pikes session`; add pinned
+  `xdg-terminal-exec 0.14.4-1`, `fastfetch 2.73.1-1` and
+  `yyjson 0.13.0-1`; and add bounded guest activity sampling to
+  `evidence/activity.log`. The default 500 ms stall budget is unchanged for
+  normal sessions; only the emulated deployment overrides it.
+- **Root causes.** (1) Menu flash: the guest enumerated both `AT Translated
+  Set 2 keyboard` (i8042) and `QEMU Virtio Keyboard`; libinput delivered
+  every key to both, so one `Super+Space` produced two global-shortcut
+  toggles and the menu opened then closed. (2) Slowness: single-threaded TCG
+  maximised emulation cost and the cage viewer used GLES2/llvmpipe; Qt
+  software rendering plus stock shell scripts made frames take seconds.
+  (3) Worker restarts: legitimate TCG frame work exceeded the 500 ms
+  `--worker-stall-ms` default, so the authority treated the live worker as
+  stalled, fenced its input source (`input source write: Broken pipe`) and
+  spawned a new epoch. The real forwarder error was previously discarded; it
+  is now propagated, and the adapter's `drain_timeout` log includes the peer
+  pid (observed: Quickshell, pid 462).
+- **Validation.** Lab: `cargo test --locked --offline --features lab-hooks
+  --test hypr_ipc_adapter` 34 passed/0 failed;
+  `./lab/run budget` PASS (authority 52,365/52,400 SLOC, adapter Rust
+  13,298/13,450, deployment 72,565/72,600, stripped deployment
+  6,573,912/6,650,000 B, ready RSS 5,904/6,656 KiB, idle 0 ns/0 context
+  switches, deps 64/70); `deploy/validate.sh` PASS=48 FAIL=0. Live:
+  `guest_input_names=Power Button;QEMU Virtio Keyboard;QEMU Virtio Tablet;`;
+  `lua_startup_callbacks=3 runtime_ended=no`; clean interaction kept
+  `epoch=1`, `restarts=0`, `input_source_disconnects=0`,
+  `input_source_epoch_fenced=0`; menu click visible at 371 ms and 1,144 ms
+  in two single observations, `Super+Space` at 2,940 ms; the menu stayed
+  open until Escape in both paths and closed on Escape; `omarchy launch
+  about` opened the stock fastfetch About TUI.
+- **Honest limits.** Latency numbers are single observations under shared
+  TCG scheduling, not a benchmark; the nested worker and cage still do
+  emulated full-frame work; implicit pointer grab is not implemented; the
+  compatibility adapter still blocks on synchronous authority requests and
+  Quickshell request connections hit the 250 ms per-pid consistency hold;
+  no differential parity, physical-GPU, or performance-superiority claim is
+  made (Atlas remains 0 Verified).
+- **Reverse if:** the PS/2 keyboard or a duplicate input source returns;
+  `WLR_RENDERER` reverts to GLES2 for the viewer without measurement;
+  `--worker-stall-ms` is lowered back to a value that retires live workers
+  under TCG; the added packages are removed from the lock/hash; or the
+  observations are presented as hardware/benchmark evidence.

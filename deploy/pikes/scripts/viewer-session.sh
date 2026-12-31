@@ -125,6 +125,7 @@ env XDG_RUNTIME_DIR="$RUNTIME" WAYLAND_DISPLAY="$parent_display" \
     PIPEWIRE_RUNTIME_DIR="$PIPEWIRE_RUNTIME_DIR" PULSE_SERVER="$PULSE_SERVER" \
     /usr/bin/pikes session --runtime-dir "$RUNTIME" --socket "$pikes_socket" \
     --session-bus-address "$DBUS_SESSION_BUS_ADDRESS" \
+    --worker-stall-ms "${PIKES_WORKER_STALL_MS:-8000}" \
     --presenter nested --output-size 1280x720 --wm \
     --theme /usr/share/omarchy/themes/tokyo-night/colors.toml \
     --trusted-data-control /usr/bin/wl-copy \
@@ -327,6 +328,20 @@ if command -v grim >/dev/null 2>&1; then
         ev "desktop_capture=failed"
     fi
 fi
+# Bounded guest activity sampler: top CPU processes, load and the authority
+# presentation/input counters every few seconds, appended to the evidence
+# volume for latency and idle-wakeup diagnosis.
+(
+    while kill -0 "$pikes_pid" 2>/dev/null; do
+        {
+            printf 'sample_at=%s load=%s\n' "$(date +%s)" "$(cat /proc/loadavg 2>/dev/null)"
+            ps -eo pid,pcpu,pmem,etime,comm --sort=-pcpu 2>/dev/null | head -n 10 | sed 's/^/proc: /'
+            /usr/bin/pikes ctl --runtime-dir "$RUNTIME" status 2>/dev/null \
+                | awk -F= '$1 ~ /^(commits|epoch|worker_pid|restarts|worker_restarts|presenter_failures|presentation_accepted|presentation_parent_acknowledged|worker_damage_recomposes|worker_full_recomposes|worker_output_write_bytes|input_source_events|input_source_rejected|input_source_disconnects|input_source_epoch_fenced|keymap_installs|active_connections|layer_count|wm_windows)$/ { print "status: " $0 }'
+        } >> "$EVIDENCE/activity.log" 2>/dev/null || true
+        sleep 5
+    done
+) &
 : > "$EVIDENCE/session-ready" 2>/dev/null || true
 (
     sleep 15
