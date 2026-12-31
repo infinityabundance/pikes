@@ -18992,3 +18992,101 @@ Omarchy edit, no diagnose schema change (`field_count=76`), no minification.
   Omarchy certification. `no_screen_share` is capture-only (no agent-input
   claim); `no_dim` is special-workspace dim only; `no_follow_mouse` affects
   hover focus only; `keep_aspect_ratio` is floating resize only.
+
+## D235 — Final D222–D234 reconciliation, documentation truth and fresh bounded verification
+
+- **Decision.** Perform the final D222–D234 reconciliation increment as a
+  documentation/verification change only: mark D222 §A/§B/§C checkboxes and
+  D222 §D item statuses against already-delivered D223–D234 evidence, replace
+  the stale D217 top-level TODO status snapshot, update the stale README status/
+  measurement/limitation sections, add a concise D235 programme-status and
+  remaining-release-gate section to TODO (no new roadmap document), and record
+  fresh sequential bounded-lab verification in `docs/evidence.md` D235,
+  `docs/contracts.md` §131 and this decision. No production code, tests,
+  dependencies, budget ceilings, manifest verdicts, stock Omarchy files, image
+  builds or production semantics were changed.
+- **Reconciliation findings.** D222 §A was fully delivered by D223 (framing
+  deletion ~204 lines, burst 80/80 idle/contended, 500 ms admission, overlap
+  hold regression, corrected 8/5-sample precision reporting) but its five
+  checkboxes were still open; the residual synchronous authority stall is an
+  explicit recorded/tested limitation (2,050 ms request / 1,750 ms unrelated
+  delay, `d223-authority-stall.txt`), not a solved end state, and is documented
+  as such. D222 §B/C were delivered by D224 (lock 25/25; protocol
+  classifications; IPC coverage baseline and pinned source inventory) and D233/
+  D234 (standard idle-inhibit and window-rule enforcement) with the full ~244-
+  entry parity-register exclusion re-audit still open. D222 §D: items 1–2 are
+  done (D223/D224); item 3 differential oracle is BLOCKED (no image-build
+  authorization); item 4 done D225 (bounded 128 children replacing adapter 16);
+  item 5 done as scoped lock-screen admission D226 with full stock PAM
+  authentication Environment blocked by absent `/etc/pam.d/omarchy-lock-password`
+  (real unmodified shell `missing-pam` + labeled real Quickshell
+  `WlSessionLock` harness evidence only); item 6 done D227 (232 binding records);
+  item 7 done D228 (resolution 320x240–5120x2880); item 8 done D229/D230 with
+  D231 GL slice (composition 1.00x, publication 1,264 B vs 307,264 B for
+  software and llvmpipe, 243.09x) and remaining incremental/GPU/DRM/effect
+  damage gaps; item 9 only a bounded software-GL damage/fence slice D231
+  (101/101 recoveries, `EGL_KHR_fence_sync` llvmpipe `native=no`) with real
+  DMA-BUF/`zwp_linux_dmabuf_v1`/`linux-drm-syncobj-v1`/native out-fences/
+  physical scanout/hardware R2/R3 BLOCKED/absent; item 10 PARTIAL/OPEN with
+  delivered D232 scrolling (35th working-day PASS), D233 idle-inhibit and D234
+  five window-rule enforcements (pinned `rule_unsupported` 36→22) against major
+  remaining visual/effects/protocol/ecosystem gaps; item 11 OPEN/BLOCKED (no
+  Compose distribution implementation/verification, no image-build
+  authorization, parity gates open). Manifest counts verified from the live
+  working-day manifest: 53 rows, 36 PASS / 11 SKIP / 6 BLOCKED / 0 FAIL;
+  classification `Implemented=36 Partial=4 Missing=6 Environment blocked=5
+  Unverified=2`; orthogonal implementation `Implemented=36 Partial=7 Missing=8
+  Not applicable=2`, environment `Environment blocked=9 Not applicable=44`.
+  README carried stale D217/D221/D202 status, 52-scenario/34-PASS counts,
+  old authority/deployment sizes/SLOC, old `rules=81` and old compatibility-
+  limitation text; all were corrected to current evidence without inventing
+  capability. No production/test/manifest inconsistency requiring code changes
+  was found; budgets match the D234 deliberate ceilings and fresh budget/
+  footprint gates pass (`4,964`/`4,980` KiB ready/baseline RSS are normal
+  timing variance under the same 6,144 KiB ceiling, not a regression).
+- **Fresh verification (sequential bounded lab, `./lab/run` only, all oom_kill=0,
+  swap 0, 2 CPUs, 256 PIDs).** `doctor-1798689039` PASS; `test-1798689044`
+  **971 passed / 0 failed / 60 ignored across 68 blocks**;
+  `working-day-court-1798689134` **36 PASS / 11 SKIP / 6 BLOCKED / 0 FAIL across
+  53** (classification `implemented=36 partial=4 missing=6 environment_blocked=5
+  unverified=2 verified_parity=0 not_applicable=0`; peak 349,773,824 B); `omarchy-court-1798689171` **10 passed /
+  0 failed** (87.47 s, peak 175,751,168 B); `budget-1798689261` PASS (authority
+  **51,808/52,250** SLOC in 52 files, `session/mod.rs` raw 6,994/7,130, adapter
+  Rust **12,863/12,950**, Lua shim **2,201/2,250**, deployment **71,521/72,150**,
+  stripped deployment **6,561,224/6,576,000 B**, ready RSS **4,964/6,144 KiB**,
+  idle 0 ns/0 ctx, deps 64/70/125, `prod_diagnose_bytes=1815`, `field_count=76`);
+  `footprint-1798689276` `budget_verdict=yes` (baseline RSS **4,980/6,144 KiB**,
+  hooks absent, deps 64/70/125); `perf-baseline-1798689282` PASS (Pikes-only
+  software-headless 320x240, 2,845 ms; Authority 4,230/6,500/3,064 KiB,
+  Complete compositor 11,035/18,992/8,464 KiB, Compositor + application workload
+  34,743/50,216/28,036 KiB conservative per-role maxima; pixel traffic
+  client/composed 300/300 px 1,200 B **1.00x**, steady output write **1,264 B**
+  vs 307,264 B full **243.09x**; paired reference BLOCKED);
+  `resolution-court-1798689293` **5/0** (320x240–5120x2880; 5120 capture
+  `capture_too_large`); `gl-seam-1798689301` **11/0** (101/101 recoveries,
+  llvmpipe `EGL_KHR_fence_sync native=no`, partial 1,200/1,264 B vs full
+  307,200/307,264 B, no hardware scanout or R2/R3 claim). D235 section of
+  `TODO.md`, README status/table and `docs/evidence.md` D235 record these exact
+  artifact IDs.
+- **Remaining gate / non-claims.** Pikes is still not a drop-in Omarchy
+  replacement. Mandatory Compatibility Atlas contracts and the full ~244-entry
+  parity-register/exclusion re-audit, full visual
+  effects/animations/blur/shadows/rounding/glow/wobble/decorations/groupbar,
+  remaining window-rule fields (rounding/no_shadow/no_anim/no_blur/no_glow/
+  no_wobble/no_focus/decorate/focus_on_activate/stay_focused/suppress_event/
+  scroll_touchpad/xwayland/content/float/fullscreen/pin matches/workspace/
+  titlebar/hyprbars) and advanced scrolling options, complete protocols
+  (screencopy/wlr-screencopy/ext-image-copy-capture, linux-dmabuf/explicit sync,
+  Xwayland, IME/text-input, portals, DnD, notifications, multi-output/
+  fractional scaling, cursor/keymap), PAM/logind/login, physical GPU/DRM/KMS/
+  seat, the pinned differential Hyprland oracle (BLOCKED: no image-build
+  authorization), performance certification (paired reference BLOCKED) and the
+  Omarchy powered by Pikes Docker Compose distribution remain OPEN/BLOCKED.
+  No performance superiority, differential Hyprland parity, unmodified stock
+  Omarchy certification or physical GPU/DRM/seat/login claim is made.
+- **Alternatives / risk / reverse.** Rejected: marking open items complete,
+  claiming the residual synchronous authority stall solved, claiming full PAM/
+  lock integration, upgrading bounded llvmpipe slices to hardware/DMA-BUF
+  claims, or creating a new roadmap document. Risk is documentation-only
+  drift; reverse by reverting the documentation edits (production code,
+  budgets, tests and manifest verdicts are untouched).

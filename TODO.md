@@ -8,25 +8,48 @@ with contracts in [`docs/contracts.md`](docs/contracts.md) and the
 Laboratory/Target profiles and gates in
 [`docs/compatibility-profile.md`](docs/compatibility-profile.md).
 
-**Status today (D217):** bounded software-headless laboratory implementation
-only; drop-in compatibility and the final **Omarchy powered by Pikes**
-distribution remain targets and all Target gates remain **OPEN / NOT MET**.
-The working-day court (`./lab/run working-day-court`,
-`tests/working_day_court.rs`) records **34 PASS / 12 SKIP / 6 BLOCKED / 0 FAIL**
-across 52 scenarios, all PASS lines `claim=pikes_only` software-headless
-320x240. Default suite is **711 passed / 0 failed / 57 ignored** (D217; +5
-pure helper tests, +1 ignored baseline court); D217 adds the first executable
-Performance Atlas slice (`./lab/run perf-baseline`, Pikes-only whole-deployment
-baseline; paired Hyprland reference BLOCKED) and D212–D215 closed lock
-reporting, pointer focus, key repeat, Num Lock, truthful Lua acknowledgements/
-eval receive deadline/window-rule dimensions, runtime named rules/open rules/
-cascade and startup hooks/`hl.env`/deferred event items. Evidence:
-[docs/evidence.md D217](docs/evidence.md), contracts §116, decisions D217. The
-exhaustive mandatory reviewer programme (D211) and the performance/distribution
-programme (D216, below) remain open except where explicitly ticked with fresh
-lab evidence. No claim of differential Hyprland parity, stock Omarchy
-certification, physical GPU/DRM/seat/login, or browser/portal/service
-compatibility.
+**Status today (D235):** bounded software-headless laboratory implementation
+only; Pikes is still **not a drop-in Omarchy replacement** and drop-in
+compatibility, the Target compatibility profile and the final **Omarchy powered
+by Pikes** distribution remain targets with all Target gates **OPEN / NOT MET**.
+Fresh D235 sequential bounded-lab verification: `doctor-1798689039` PASS
+(memory.max `17,179,869,184`, swap 0, 2 CPUs, 256 PIDs, image matches lock);
+`test-1798689044` **971 passed / 0 failed / 60 ignored across 68 blocks**;
+`working-day-court-1798689134` **36 PASS / 11 SKIP / 6 BLOCKED / 0 FAIL across
+53** (classification `implemented=36 partial=4 missing=6 environment_blocked=5
+unverified=2 verified_parity=0 not_applicable=0`; implementation `Implemented=36 Partial=7 Missing=8 Not
+applicable=2`; environment `Environment blocked=9 Not applicable=44`);
+`omarchy-court-1798689171` **10 passed / 0 failed** (87.47 s);
+`budget-1798689261` PASS (authority **51,808/52,250** SLOC in 52 files,
+adapter Rust **12,863/12,950**, Lua shim **2,201/2,250**, deployment
+**71,521/72,150**, stripped deployment **6,561,224/6,576,000 B**, ready RSS
+**4,964/6,144 KiB**, idle 0 ns/0 context switches, deps 64/70/125);
+`footprint-1798689276` `budget_verdict=yes` (baseline RSS **4,980/6,144 KiB**,
+`prod_diagnose_bytes=1815`, `field_count=76`, deps 64/70/125);
+`perf-baseline-1798689282` PASS; `resolution-court-1798689293` 5/0 and
+`gl-seam-1798689301` 11/0 (101/101 recoveries, llvmpipe `native=no`).
+D222–D234 delivered framing/burst admission (D223), lock configure
+synchronisation and protocol classifications/coverage (D224), session-owned
+app launch >16/128 children (D225), scoped lock-screen admission with real
+Quickshell harness but stock PAM `missing-pam` (D226), pinned mouse drag/resize
+and 232 binding records (D227), resolution accounting 320..5120 (D228), damage
+composition 1.00x (D229), damage-proportional publication 1,264 B vs 307,264 B
+for software and accelerated llvmpipe (D230/D231), scrolling layout (D232),
+standard `zwp_idle_inhibit_manager_v1` (D233) and five pinned window-rule
+enforcements with pinned `rule_unsupported` 36→22 (D234). Remaining mandatory
+Atlas/parity contracts, full visual effects/animations/blur/shadows/rounding/
+decorations, remaining protocols (screencopy/ext-image-copy-capture,
+linux-dmabuf/explicit sync, Xwayland, IME, portals, DnD, notifications,
+multi-output, cursor/keymap), PAM/logind/login, physical GPU/DRM/seat, pinned
+differential Hyprland oracle, performance certification and Docker Compose
+distribution stay **OPEN/BLOCKED** as listed in the D235 final gate section
+below. Evidence: [docs/evidence.md D235](docs/evidence.md), [docs/contracts.md
+§131](docs/contracts.md), [docs/decisions.md D235](docs/decisions.md). No claim
+of differential Hyprland parity, performance superiority, stock Omarchy
+certification, physical GPU/DRM/seat/login, or full browser/portal/service
+compatibility is made. The exhaustive mandatory reviewer programme (D211) and
+the performance/distribution programme (D216, below) remain open except where
+explicitly ticked with fresh lab evidence.
 
 ## D211 — exhaustive reviewer programme (mandatory; nothing here is optional)
 
@@ -973,8 +996,8 @@ contract, and sometimes complete compatibility means deleting speculative code
 rather than adding more.
 
 ### A. Hyprland-faithful request framing and burst admission (Priority 1)
-- [ ] Delete the speculative request-framing machinery in
-  `src/bin/pikes-compat-hypr.rs`. Pinned Hyprland 0.57.2
+- [x] Delete the speculative request-framing machinery in
+  `src/bin/pikes-compat-hypr.rs`. **(D223)** Pinned Hyprland 0.57.2
   `CUnixPeer::readRequest()` reads available bytes until the socket would block
   and treats the accumulated bytes as the request; it has no known-command list,
   no 40 ms settling timer and no command-specific completeness guessing. Remove
@@ -985,8 +1008,12 @@ rather than adding more.
   `EAGAIN`/EOF (Hyprland semantics). Update fragmentation tests to assert the
   reference behaviour: a write followed by a pause is processed after the
   available bytes are read, not after a guessed command boundary; bounded reads
-  still split large/pipelined traffic safely.
-- [ ] Fix burst admission without abandoning boundedness. D221 admitted only
+  still split large/pipelined traffic safely. **(D223 complete: ~204 lines of
+  speculative completeness/known-request/settle machinery deleted and request
+  bytes drained to `EAGAIN`/EOF, matching pinned Hyprland
+  `CUnixPeer::readRequest()`; evidence `test-1798660649`,
+  `d223-burst-admission.txt`, contracts §119.)**
+- [x] Fix burst admission without abandoning boundedness. **(D223)** D221 admitted only
   16 of 80 legitimate requests (an avoidable regression). Retain a bounded
   admission policy using the kernel listen backlog rather than accepting a
   fixed 16-and-reject ceiling; examine `UnixListener::listen`/backlog capacity,
@@ -994,8 +1021,14 @@ rather than adding more.
   burst sizes, backlog capacity, admission deadlines and recovery under
   sustained contention. Do not assume the 50 ms/current silent-client eviction
   threshold is correct: establish it experimentally in the bounded laboratory,
-  including under CPU contention, and document the measured policy.
-- [ ] Record and test the residual synchronous authority stall in the adapter.
+  including under CPU contention, and document the measured policy. **(D223
+  complete: explicit listener backlogs 256 request/32 event, 128 active slots,
+  fair <=8 accepts/<=4 handlers per iteration; 80 legitimate burst requests
+  served 80/80 idle (857 us) and under 2-thread CPU contention (809 us);
+  silent-client admission deadline measured 500 ms; artifacts
+  `d223-burst-admission.txt`/`d223-stalled-eviction.txt` in
+  `test-1798660649`.)**
+- [x] Record and test the residual synchronous authority stall in the adapter. **(D223)**
   Request handlers still call synchronous `fetch_snapshot(&opts.runtime_dir)`
   and `ctl::ctl_request_bounded(..., CTL_TIMEOUT)` with `CTL_TIMEOUT` = 2 s, so a
   delayed authority response can stall the whole adapter event loop and the
@@ -1006,17 +1039,30 @@ rather than adding more.
   mutations as asynchronous authority transactions, associate responses with
   the requesting client, continue servicing unrelated sockets while waiting and
   preserve transaction ordering and security checks. Reuse the existing reactor
-  rather than adding another IPC subsystem.
-- [ ] Add a regression test for one client with multiple overlapping requests
+  rather than adding another IPC subsystem. **(D223 recorded and regression-
+  tested the residual stall, `d223-authority-stall.txt`: while the authority
+  was `SIGSTOP`ed, `j/monitors` blocked the adapter loop for 2,050 ms
+  (`CTL_TIMEOUT=2 s`) and delayed an unrelated cached `j/status` by 1,750 ms.
+  The external socket path is nonblocking, but handlers are not fully
+  nonblocking; the required watch-snapshot/asynchronous-transaction end state
+  remains open and no full nonblocking claim is made.)**
+- [x] Add a regression test for one client with multiple overlapping requests **(D223)**
   **and its own event subscription**; verify unrelated event subscribers remain
   responsive and the per-peer consistency hold is neither extended by
   overlapping requests nor cleared while queued events remain unwritten.
-- [ ] Correct performance reporting precision: baseline had 8 samples and
+  **(D223 `d223-hold-overlap.txt`: unrelated delivery 674 us while the
+  same-peer event stayed held and was delivered after the fixed 250 ms
+  deadline at ~230,029 us, queued event not dropped and hold not extended.)**
+- [x] Correct performance reporting precision: **(D223)** baseline had 8 samples and
   contention 5 samples (p95 equals maximum at that sample count); the assertion
   is worst observed latency below 150 ms, while the reported 861× figure compared
   old median to new maximum — the median-to-median improvement is approximately
   1,399×. Report sample counts, definitions and the correct comparison in all
-  evidence; a diagnostic baseline is not p99 certification.
+  evidence; a diagnostic baseline is not p99 certification. **(D223 corrected
+  reporting: 8 baseline / 5 contention samples, p95=max at n=5, assertion
+  worst observed <150 ms; fresh D223 run median 147 us/p95 166/worst 166
+  baseline and median 382/p95 486/worst 486 contention; median-to-median
+  ~1,399x is the historical comparison in §10, not 861x median-to-max.)**
 
 ### B. Lock-test synchronisation and security contract (Priority 2)
 - [x] Resolve the intermittent session-lock configure failure by synchronising
@@ -1092,18 +1138,30 @@ rather than adding more.
   and tracked IPC coverage).**
 
 ### D. Corrected execution order and programme discipline
-- [ ] Execute in this order: (1) simplify IPC framing and fix burst admission;
-  (2) correct lock-test synchronisation and Atlas classifications; (3)
-  establish the pinned Hyprland differential oracle (explicit image-build
-  authorization still NOT granted; keep BLOCKED and never build without it);
-  (4) session-owned application launching and startup; (5) secure unmodified
-  Omarchy lock-screen compatibility without weakening authorization or broadly
-  trusting Quickshell; (6) remaining daily-use commands and mouse interaction;
-  (7) resolution-aware resource accounting; (8) damage-proportional pixel
-  movement and publication; (9) GPU buffer import/synchronisation and
-  accelerated composition; (10) complete visual, protocol and ecosystem parity;
-  (11) performance certification and the Omarchy powered by Pikes Docker
-  Compose distribution.
+- [ ] Execute in this order (reconciled D235; completed steps carry evidence
+  below, not checklist ticks alone): (1) [x] simplify IPC framing and fix burst
+  admission (D223); (2) [x] correct lock-test synchronisation and Atlas
+  classifications (D224); (3) [ ] BLOCKED establish the pinned Hyprland
+  differential oracle (explicit image-build authorization still NOT granted;
+  keep BLOCKED and never build without it); (4) [x] session-owned application
+  launching and startup (D225); (5) [x] scoped secure unmodified Omarchy
+  lock-screen compatibility without weakening authorization or broadly trusting
+  Quickshell (D226; full stock PAM authentication Environment blocked because
+  `/etc/pam.d/omarchy-lock-password` is absent in the pinned image, real
+  unmodified shell reports `missing-pam`, labeled real Quickshell
+  `WlSessionLock` harness proves lock/unlock); (6) [x] remaining daily-use
+  commands and mouse interaction (D227); (7) [x] resolution-aware resource
+  accounting (D228); (8) [x] damage-proportional pixel movement and publication
+  with listed gaps (D229/D230/D231-GL slice); (9) [ ] partial GPU buffer
+  import/synchronisation and accelerated composition (D231 bounded software-GL
+  damage/fence slice only; DMA-BUF/linux-dmabuf/linux-drm-syncobj/native
+  out-fences/physical scanout/hardware R2/R3 BLOCKED/absent); (10) [ ]
+  PARTIAL/OPEN complete visual, protocol and ecosystem parity (delivered D232
+  scrolling, D233 idle-inhibit, D234 five window-rule enforcements; major
+  visual/effects/protocol/ecosystem gaps remain); (11) [ ] OPEN/BLOCKED
+  performance certification and the Omarchy powered by Pikes Docker Compose
+  distribution (Compose profiles not implemented or verified; no image-build
+  authorization; parity gates open).
 - [x] D222 §D item 4 — session-owned application launching and startup
   lifecycle complete (D225); [x] D222 §D item 5 — scoped unmodified Omarchy
   lock-screen admission complete (D226); [x] D222 §D item 6 — remaining
@@ -1117,10 +1175,13 @@ rather than adding more.
   per-slot damage history, truthful publication telemetry and nested
   per-parent-buffer partial upload, D230) complete (steady 20x15 publication
   writes 1,200 B pixels + 64 B header = 1,264 B vs pre-D230 307,264 B, 1.00x
-  composition retained). Remaining item-8 gaps: incremental snapshot retention,
-  GPU/DRM/accelerated-worker damage publication and telemetry, nested runtime
-  byte measurement, runtime scaled-transform mapping, animations/blur/shadow
-  damage expansion and effect damage.
+  composition retained; D231 extends damage-proportional composition and
+  publication with truthful telemetry to the bounded accelerated llvmpipe
+  slice: 1,264 B vs 307,264 B full, 243.09x, 101/101 recoveries, llvmpipe
+  `native=no`). Remaining item-8 gaps: incremental snapshot retention,
+  GPU/DRM/hardware damage publication and telemetry, nested runtime byte
+  measurement, runtime scaled-transform mapping, animations/blur/shadow damage
+  expansion and effect damage.
 - [ ] D222 §D item 9 — GPU buffer import/synchronisation and accelerated
   composition: **partial software-GL slice complete (D231)**. The feature-gated
   `accelerated-gl` Mesa surfaceless llvmpipe worker now composes only safe
@@ -1143,22 +1204,46 @@ rather than adding more.
   lab, and guest DRM/VKMS/PRIME/explicit-sync evidence is synthetic QEMU TCG
   only. GPU buffer import/synchronisation and hardware verification remain
   open; D231 is a bounded software-GL contract slice only.
-  D232 completes the bounded stock scrolling-layout slice of item 10
-  (workspace layout model, adapter/config flow, truthful `tiledLayout`,
-  real-window geometry/interaction/recovery tests); D234 completes the named
-  pinned window-rule enforcement slice (`no_follow_mouse`, `no_dim`,
-  `idle_inhibit`, `keep_aspect_ratio`, `no_screen_share`) with closed wire,
-  authority state, real-window pixel/geometry/capture/idle/recovery proof and
-  honest remaining unsupported counts; the remainder of item 10 (full visual/
-  protocol/ecosystem parity, remaining rule fields and advanced scrolling
-  options) remains open. Steps (3), (8), (10), (11) and the hardware/DMA-BUF
-  portion of (9) remain open.
-- [ ] Finish the targeted corrections, then tighten the measured budgets to
+- [ ] D222 §D item 10 — complete visual, protocol and ecosystem parity:
+  **PARTIAL/OPEN**. Delivered bounded slices: D232 stock scrolling workspace
+  layout (workspace layout model, adapter/config flow, truthful `tiledLayout`,
+  real-window geometry/interaction/recovery tests; working-day
+  `workspace_modes_scrolling` PASS as the 35th PASS row); D233 standard
+  `zwp_idle_inhibit_manager_v1` v1 surface-bound idle inhibition (bounded
+  16/4 managers and 64/16 inhibitors, live surface validation, visibility-
+  honored suppression, fresh timeout re-arm, lock/worker-recovery
+  preservation); D234 five pinned window-rule enforcements (`no_follow_mouse`,
+  `no_dim`, `idle_inhibit`, `keep_aspect_ratio`, `no_screen_share`) with closed
+  wire, authority state, real-window pixel/geometry/capture/idle/recovery proof
+  and pinned `rule_unsupported` 36→22 (working-day 91 appended rules/23
+  unsupported). Remaining gaps: mandatory Compatibility Atlas contracts and
+  full parity-register exclusion re-audit (~244 entries), full visual
+  effects/animations/blur/shadows/rounding/glow/wobble/decorations/groupbar,
+  remaining window-rule fields (rounding/no_shadow/no_anim/no_blur/no_glow/
+  no_wobble/no_focus/decorate/focus_on_activate/stay_focused/suppress_event/
+  scroll_touchpad/xwayland/content/float/fullscreen/pin matches/workspace/
+  titlebar/hyprbars) and advanced scrolling options (gestures, layoutmsg,
+  column-width lists, follow/focus-fit/row-height/direction/animation, tiled
+  pointer drag-resize, non-covering fullscreen strip), complete protocols
+  (screencopy/wlr-screencopy/ext-image-copy-capture, linux-dmabuf/explicit sync,
+  Xwayland, IME/text-input, portals, DnD, notifications, multi-output/
+  fractional scaling, cursor/keymap), logind/PAM/login, physical GPU/DRM/seat and
+  unmodified Omarchy certification.
+- [ ] D222 §D item 11 — performance certification and the Omarchy powered by
+  Pikes Docker Compose distribution: **OPEN/BLOCKED**. Compose profiles
+  (`pikes`, `hyprland`, `comparison`) and the reproducible distribution are not
+  implemented or verified; no image-build authorization; paired pinned
+  Hyprland reference and compatibility/performance certification gates remain
+  BLOCKED/OPEN. No performance superiority or differential claim is made.
+- [x] Finish the targeted corrections, then tighten the measured budgets to
   reflect deleted code (never keep stale headroom silently, never minify or
-  obscure code to fit a line count). The existing TODO and Atlases govern the
-  remaining work; no new roadmap documents are needed. Do not claim full
-  nonblocking operation, differential parity or performance superiority until
-  the corresponding evidence exists.
+  obscure code to fit a line count). **(D223 tightened budgets after the ~204-
+  line deletion; D234 deliberate measured Lua-shim/Lua-adapter ceiling
+  revisions were documented with ~2.2% headroom and no SLOC-code moving,
+  exclusion, minification or obfuscation.)** The existing TODO and Atlases
+  govern the remaining work; no new roadmap documents are needed. Do not claim
+  full nonblocking operation, differential parity or performance superiority
+  until the corresponding evidence exists.
 
 ### D223 — D222 §A implemented (Hyprland-faithful framing and bounded burst admission)
 
@@ -2588,3 +2673,176 @@ B (measured authority 51,808/52,250, deployment 71,521/72,150; no dependency/
 stock/worker/schema/minification change). See `docs/contracts.md` §130,
 `docs/decisions.md` D234, `docs/evidence.md` D234, `docs/performance-atlas.md`
 §20 and `docs/architecture-budget.md` D234.
+
+## D235 — Final D222–D234 reconciliation and remaining release gate
+
+**Programme status.** Pikes remains a bounded software-headless laboratory
+implementation and is **still not a drop-in Omarchy replacement**. The
+mandatory Compatibility Atlas contracts, full visual
+parity, complete protocols, PAM/logind, the pinned differential Hyprland
+oracle, performance certification and the Docker Compose distribution remain
+**OPEN/BLOCKED**. This reconciliation adds no production code, tests,
+dependencies, budgets, manifest verdicts or stock-file changes; it reconciles
+checklists/status with already-delivered evidence and reruns the bounded lab
+gates sequentially.
+
+**Delivered D222–D234 (evidence artifact IDs and exact measured results).**
+
+- **D223 (D222 §A)** — deleted ~204 lines of speculative request-framing
+  machinery; request bytes are drained to `EAGAIN`/EOF (pinned Hyprland
+  `CUnixPeer::readRequest()` semantics); explicit listener backlogs 256/32 and
+  128 active slots serve **80/80** legitimate burst requests idle (857 us) and
+  under 2-thread CPU contention (809 us); silent-client admission deadline is
+  the measured 500 ms; overlapping same-peer hold regression (`674 us` unrelated
+  delivery, same-peer ~230,029 us, not extended/dropped); corrected precision
+  reporting (8 baseline / 5 contention samples, p95=max at n=5, median-to-median
+  ~1,399x historical comparison). **Synchronous authority stall limitation
+  recorded, not solved:** with the authority `SIGSTOP`ed, `j/monitors` blocked
+  the adapter loop 2,050 ms (`CTL_TIMEOUT=2 s`) and delayed an unrelated cached
+  `j/status` 1,750 ms; full nonblocking operation is not claimed. Artifacts
+  `test-1798660649` (`d223-burst-admission.txt`, `d223-stalled-eviction.txt`,
+  `d223-hold-overlap.txt`, `d223-authority-stall.txt`), `doctor-1798660623`,
+  `budget-1798661089`, `footprint-1798661102`.
+- **D224 (D222 §B/C)** — deterministic lock configure-ack regression and
+  **25/25** consecutive focused PASS (`shell-1798661560`); protocol-level Atlas
+  classifications corrected; IPC request coverage baseline tracked in
+  `lab/compat-requirements/ipc-request-coverage.tsv` (D221 reviewer baseline
+  36/65 answered = 55.4%, 29 remaining; pinned Hyprland 0.57.2 commit `11cbc6c`
+  source inventory 38 builtin socket1 requests: 10 answered / 4 partial / 24
+  not answered). Artifacts `doctor-1798661317`, `test-1798661574`,
+  `working-day-court-1798661688`/`-1798661720`, `omarchy-court-1798661752`,
+  `budget-1798662060`, `footprint-1798662078`.
+- **D225 (D222 §D item 4)** — session-owned application launch/env/startup
+  lifecycle: authority `SessionExec` replaces adapter `MAX_CHILDREN=16` with
+  bounded **128** live children and a bounded 128-entry recent process-group
+  ring; launch is authority-gated/lock-gated and validated. Artifacts
+  `doctor-1798664347`, `test-1798664417`, `working-day-court-1798664534`,
+  `omarchy-court-1798664599`/`-1798664691`, `budget-1798664994`,
+  `footprint-1798665066`.
+- **D226 (D222 §D item 5)** — scoped unmodified Omarchy lock-screen admission
+  via explicit trusted-locker allowlist + same-uid `/proc/<pid>/exe` re-check +
+  marked session `locker-launcher` process-group provenance; real unmodified
+  shell lock plugin reports `passwordPam:false` and `missing-pam`
+  (`/etc/pam.d/omarchy-lock-password` absent in the pinned image; no PAM/stock
+  file faked or modified); labeled real Quickshell `WlSessionLock` harness
+  proves lock/unlock/secure verification/capture + agent-input denial/recovery/
+  authenticated takeover. Full stock PAM password authentication remains
+  **Environment blocked**, not implemented. Artifacts `doctor-1798666869`,
+  `test-1798667313`, `omarchy-court-1798667535`/`-1798667627`/`-1798667743`
+  10/0, `budget-1798667873`, `footprint-1798667949`.
+- **D227 (D222 §D item 6)** — pinned mouse drag/resize bindings
+  (`SUPER+mouse:272/273` `window.drag()`/`window.resize()`) and interactive
+  floating drag/resize through the existing pointer/authority/worker path;
+  pinned install **232 records** (86 native / 95 aliases / 51 globals / 20
+  skipped). Artifacts `lua-adapter-court-1798670869`,
+  `test-1798671192`, `working-day-court-1798670364`/`-1798670408`,
+  `usability-court-1798670810`, `budget-1798671271`, `footprint-1798671284`.
+- **D228 (D222 §D item 7)** — resolution-aware output/capture accounting across
+  **320x240, 1920x1080, 2560x1440, 3840x2160, 5120x2880**
+  (`resolution-court-1798673028`, 5/0): independent output limits
+  (`MAX_OUTPUT_DIM=8192`, 64 MiB frame, 128 MiB+64 B file, 192 MiB aggregate
+  snapshots) vs client surface/capture classes; 5120 full-output capture returns
+  explicit `capture_too_large`; locked secure-blank snapshots are exactly 2
+  frames and release to 0; worker SIGKILL recovery preserves connections/pixels.
+  Artifacts `doctor-1798673589`, `test-1798673609`,
+  `working-day-court-1798673084`/`-1798673123`, `omarchy-court-1798673152`/
+  `-1798673241`/`-1798673328`, `budget-1798673461`, `footprint-1798673511`.
+- **D229 (D222 §D item 8 part 1)** — authority retains/normalizes client
+  damage and propagates bounded IPC damage through worker composition:
+  deterministic 40x30 fixture 20x15 partial update measured client/composed
+  **300/300 px, 1,200 B, composition amplification 1.00x** (was 5.044x
+  over-damage baseline); byte-exact incremental/full/recovery oracles.
+  Artifacts `perf-baseline-1798674993`, `test-1798675224`,
+  `working-day-court-1798675343`/`-1798675389`, `omarchy-court-1798675530`/
+  `-1798675632`/`-1798676053`, `budget-1798675989`, `footprint-1798675986`.
+- **D230 (D222 §D item 8 part 2)** — damage-proportional output publication
+  with per-slot damage history and truthful telemetry: steady 20x15 publication
+  writes **1,264 B (1,200 B pixels + 64 B header) vs 307,264 B full** (243.09x),
+  one partial/zero full writes, slots valid=2; nested per-parent-buffer partial
+  upload implemented/unit-model tested, nested runtime bytes NOT MEASURED.
+  Artifacts `perf-baseline-1798677368`, `test-1798677489`,
+  `working-day-court-1798677723`/`-1798677762`, `omarchy-court-1798677792`/
+  `-1798677888`/`-1798677980`, `resolution-court-1798678105`,
+  `budget-1798678168`, `footprint-1798677707`.
+- **D231 (D222 §D item 9 bounded software-GL slice)** — feature-gated
+  `accelerated-gl` Mesa surfaceless llvmpipe worker composes only safe damage,
+  reads back only those rows and publishes through the same per-slot damage
+  writer/telemetry: **1,264 B vs 307,264 B full (243.09x)**, exact partial/full/
+  recovery oracles, **101/101** seeded recoveries; explicit 2 s EGL fence wait
+  with `EGL_KHR_fence_sync` **llvmpipe `native=no`** (zero timeouts/failures;
+  no hardware/async fence claim). Real DMA-BUF import/export,
+  `zwp_linux_dmabuf_v1`, `linux-drm-syncobj-v1`, explicit native out-fences,
+  physical scanout and hardware R2/R3 remain **BLOCKED/absent** (no
+  `/dev/dri`/`/dev/udmabuf`/`/dev/dma_heap`/syncobj/DRM master/seat; llvmpipe
+  lacks DMA-BUF export/native fence extensions). Artifacts
+  `gl-seam-1798679360`, `perf-baseline-1798679519`, `test-1798679407`,
+  `working-day-court-1798679531`, `budget-1798679907`, `footprint-1798679924`.
+- **D232 (D222 §D item 10 slice)** — bounded truthful stock scrolling workspace
+  layout (config `scrolling.column_width` 0.49, columns/stacking/centering/gaps/
+  rounding, focus wrap/swap/resize, fullscreen/maximized/floating/group/special
+  interactions, truthful `tiledLayout`); `workspace_modes_scrolling` is the
+  **35th PASS** working-day row; remaining advanced scrolling options open.
+  Artifacts `budget-1798683030`, `footprint-1798683039`, `test-1798682491`.
+- **D233 (D222 §D item 10 slice)** — bounded standard
+  `zwp_idle_inhibit_manager_v1` v1 surface-bound idle inhibition (16/4 managers,
+  64/16 inhibitors, live surface validation, visibility-honored suppression,
+  fresh timeout re-arm, lock/worker-recovery preservation, no extra idle
+  wakeups); `idle_inhibitors_and_logind` remains Partial/Partial/Environment
+  blocked because logind/PAM inhibitor/sleep/lock-auth integration is Missing
+  and the bounded container lacks system bus/logind/PAM/seatd/DRM. Artifacts
+  `budget-1798683743`, `footprint-1798683818`, `test-1798683821`,
+  `shell-1798683562`/`-1798683608`/`-1798683658`, `usability-court-1798684249`.
+- **D234 (D222 §D item 10 slice)** — bounded pinned window-rule enforcement
+  (`no_follow_mouse`, `no_dim`, `idle_inhibit`, `keep_aspect_ratio`,
+  `no_screen_share`) with closed rule/policy wire preserving legacy encodings,
+  real pinned config/Lua 5.5.1/GTK3/foot pixel/geometry/capture/idle/recovery
+  proof, hot/empty reload clearing state; pinned install remains **232 records**
+  and pinned `rule_unsupported` drops **36→22** with exact remaining reasons
+  (`decorate:1,focus_on_activate:1,match_content:1,match_float:1,
+  match_fullscreen:1,match_pin:1,match_xwayland:1,no_anim:1,no_blur:1,
+  no_shadow:1,rounding:1,scroll_touchpad:6,stay_focused:2,suppress_event:2,
+  workspace:1`); working-day appended rules 91/23 unsupported. Artifacts
+  `test-1798687931` (971/0/60), `working-day-court-1798688048`/
+  `-1798688081` 36/11/6/0, `omarchy-court-1798688307`/`-1798688410`/
+  `-1798688605` 10/0, `usability-court-1798687872`, `lock-court-1798688498`,
+  `lua-adapter-court-1798687899`, `capture-court-1798688602`,
+  `budget-1798688502`, `footprint-1798688581`.
+
+**Fresh D235 verification (sequential bounded lab, `./lab/run` only, all
+oom_kill=0, swap 0, 2 CPUs, 256 PIDs).**
+
+| Command | Artifact | Result |
+|---|---|---|
+| `doctor` | `doctor-1798689039` | PASS; memory.max `17,179,869,184`, swap 0, image matches lock, rust 1.100.1, omarchy `470ba00c` |
+| `test` | `test-1798689044` | **971 passed / 0 failed / 60 ignored across 68 blocks** |
+| `working-day-court` | `working-day-court-1798689134` | **36 PASS / 11 SKIP / 6 BLOCKED / 0 FAIL across 53**; classification `implemented=36 partial=4 missing=6 environment_blocked=5 unverified=2 verified_parity=0 not_applicable=0`; implementation `Implemented=36 Partial=7 Missing=8 Not applicable=2`; environment `Environment blocked=9 Not applicable=44`; peak 349,773,824 B |
+| `omarchy-court` | `omarchy-court-1798689171` | **10 passed / 0 failed**; 87.47 s, peak 175,751,168 B |
+| `budget` | `budget-1798689261` | PASS; authority **51,808/52,250** SLOC in 52 files (`session/mod.rs` raw 6,994/7,130; `core/wm.rs` 4,067), renderer 2,345/2,400, nested 1,339/1,365, adapter Rust **12,863/12,950**, Lua shim **2,201/2,250**, client presentation 3,166/3,300, deployment **71,521/72,150**; authority stripped 4,683,928/4,692,000 B, Lua adapter stripped 1,194,088/1,220,000 B, Hyprland adapter stripped 683,208/695,800 B, deployment stripped **6,561,224/6,576,000 B**; ready RSS **4,964/6,144 KiB**; idle 0 ns / 0 context switches; deps 64 normal / 70 all / 125 lock; `prod_diagnose_bytes=1815`, `field_count=76` |
+| `footprint` | `footprint-1798689276` | `budget_verdict=yes`; authority stripped 4,683,928 B, deployment stripped 6,561,224 B, baseline RSS **4,980/6,144 KiB**, deps 64/70/125, `prod_diagnose_bytes=1815`, `field_count=76`, hooks absent |
+| `perf-baseline` | `perf-baseline-1798689282` | PASS; Pikes-only software-headless 320x240, duration 2,845 ms; Authority PSS/RSS/USS 4,230/6,500/3,064 KiB; Complete compositor 11,035/18,992/8,464 KiB; Compositor + application workload 34,743/50,216/28,036 KiB (conservative per-role maxima, not simultaneous peak); pixel traffic client/composed 300/300 px (1,200 B, **1.00x**), steady write **1,264 B** vs 307,264 B full (**243.09x**); paired Hyprland comparison BLOCKED |
+| `resolution-court` | `resolution-court-1798689293` | **5/0** measurements across 320x240..5120x2880; 5120 full-output capture `capture_too_large`, 5/0; peak 753,385,472 B |
+| `gl-seam` | `gl-seam-1798689301` | **11 passed / 0 failed**; nested software-GL llvmpipe, 101/101 recoveries, sync `EGL_KHR_fence_sync native=no`, partial 1,200/1,264 B vs full 307,200/307,264 B (243.09x), no hardware scanout, R2/R3 not advertised; 10.20 s, peak 1,272,373,248 B |
+
+**Remaining mandatory gates (OPEN/BLOCKED; no new roadmap document).** Pikes
+is still not a drop-in Omarchy replacement. Mandatory Compatibility Atlas
+contracts and the full parity-register exclusion re-audit (~244 entries) are
+not complete; the classified differential gate remains OPEN/FAIL and the pinned
+Hyprland 0.57.2 differential oracle is **BLOCKED** (no image-build
+authorization; never build without it). Full visual
+parity/effects/animations/blur/shadows/rounding/glow/wobble/decorations/
+groupbar are not rendered; `window_rule_unsupported` remains SKIP/Partial/
+Partial (22 pinned unsupported) and advanced scrolling options remain open.
+Complete protocols are missing: screencopy/wlr-screencopy/
+ext-image-copy-capture, linux-dmabuf/explicit sync (`linux-drm-syncobj-v1`),
+Xwayland, IME/text-input, portals, DnD, notifications, multi-output/fractional
+scaling, cursor/keymap and general stock-consumer compatibility. Physical
+GPU/DRM/KMS scanout, seat/logind/VT/PAM/login and hardware recovery R2/R3 are
+absent/**BLOCKED**; full stock PAM authentication is Environment blocked because
+`/etc/pam.d/omarchy-lock-password` is absent from the pinned image (only the
+real unmodified shell `missing-pam` check and labeled real Quickshell
+`WlSessionLock` harness evidence exist). Performance certification is not
+complete (paired reference BLOCKED; D235 numbers are bounded lab regression
+readings, **no performance superiority or differential claim**). The Omarchy
+powered by Pikes Docker Compose distribution (`pikes`/`hyprland`/`comparison`
+profiles) is not implemented or verified. See `docs/contracts.md` §131,
+`docs/decisions.md` D235 and `docs/evidence.md` D235.

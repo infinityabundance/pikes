@@ -15253,3 +15253,83 @@ IPC request coverage baseline (D224)
   top anchor logic implemented but not separately real-court exercised) and no
   floating keyboard relative resize; supported mode/input/visual surface is
   bounded software-headless 320x240; no physical GPU/DRM/seat/login claim.
+
+## 131. Final D222–D234 reconciliation and remaining release gate (D235)
+
+- **Scope.** Documentation/reconciliation increment only: TODO checkboxes and
+  programme-status snapshot reconciled against already-delivered D222–D234
+  evidence, README status/limitations/measurement table corrected, and fresh
+  sequential bounded-lab verification recorded in `docs/evidence.md` D235 and
+  `docs/decisions.md` D235. No production code, tests, dependencies, budgets,
+  manifest verdicts, stock Omarchy files or image builds changed; no new
+  roadmap document was created.
+- **Delivered D222–D234 contract surface (summary; full contracts §119–§130).**
+  D223 Hyprland-faithful request framing (~204 speculative lines deleted) and
+  bounded burst admission (80/80 legitimate requests served idle and under CPU
+  contention; measured 500 ms silent admission; residual synchronous authority
+  stall recorded/tested at 2,050 ms request / 1,750 ms unrelated delay and not
+  solved, so no full nonblocking claim). D224 deterministic lock configure-ack
+  verification (25/25 focused PASS) and corrected protocol-level Atlas/
+  manifest classifications with `ipc-request-coverage.tsv` (reviewer baseline
+  36/65 answered = 55.4%; pinned Hyprland 0.57.2 `11cbc6c` socket1 inventory 38
+  builtins: 10 answered / 4 partial / 24 not answered). D225 authority-owned
+  session launch/env/startup lifecycle with bounded 128 live children/128-entry
+  recent-group ring replacing adapter `MAX_CHILDREN=16`. D226 scoped unmodified
+  Omarchy lock-screen admission (trusted-locker allowlist + same-uid exe +
+  marked session locker process-group provenance; real unmodified shell
+  reports `missing-pam` because `/etc/pam.d/omarchy-lock-password` is absent in
+  the pinned image; labeled real Quickshell `WlSessionLock` harness proves
+  lock/unlock/security/recovery/takeover; full stock PAM remains Environment
+  blocked). D227 pinned mouse drag/resize bindings and interactive floating
+  drag/resize with 232 installed records (86 native/95 aliases/51 globals/20
+  skipped). D228 resolution-aware output/capture accounting 320x240–5120x2880
+  (`resolution-court` 5/0; independent output/capture classes; 5120 full-output
+  capture `capture_too_large`; locked secure snapshots exactly 2 frames). D229
+  client damage retention/propagation with measured 300/300 px composition
+  amplification 1.00x. D230 damage-proportional headless publication and
+  nested per-parent-buffer upload with steady 1,264 B (1,200 B pixels + 64 B
+  header) vs 307,264 B full (243.09x) and truthful per-slot telemetry. D231
+  feature-gated `accelerated-gl` llvmpipe worker damage composition/readback/
+  publication with the same 1,264 B vs 307,264 B (243.09x), 101/101 seeded
+  recoveries, explicit bounded 2 s EGL fence wait (`EGL_KHR_fence_sync`
+  llvmpipe `native=no`), no hardware/DMA-BUF/native-fence/scanout/R2/R3 claim;
+  real DMA-BUF, `zwp_linux_dmabuf_v1`, `linux-drm-syncobj-v1` and hardware
+  remain BLOCKED/absent. D232 bounded stock scrolling layout (working-day
+  `workspace_modes_scrolling` is the 35th PASS row). D233 bounded standard
+  `zwp_idle_inhibit_manager_v1` v1 surface-bound idle inhibition (16/4
+  managers, 64/16 inhibitors, live surface validation, visibility-honored
+  suppression, fresh timeout re-arm, lock/worker-recovery preservation; logind/
+  PAM remains Missing + Environment blocked). D234 five pinned window-rule
+  enforcements (`no_follow_mouse`, `no_dim`, `idle_inhibit`,
+  `keep_aspect_ratio`, `no_screen_share`) with closed legacy-compatible wire,
+  real pinned config/Lua/GTK3/foot proof, hot/empty reload clearing, pinned
+  `rule_unsupported` 36→22 and remaining unsupported fields counted honestly.
+- **Fresh D235 verification contract.** `doctor-1798689039` PASS;
+  `test-1798689044` 971 passed / 0 failed / 60 ignored across 68 blocks;
+  `working-day-court-1798689134` 36 PASS / 11 SKIP / 6 BLOCKED / 0 FAIL across
+  53 (classification `implemented=36 partial=4 missing=6 environment_blocked=5
+  unverified=2 verified_parity=0 not_applicable=0`; implementation `Implemented=36 Partial=7 Missing=8 Not
+  applicable=2`; environment `Environment blocked=9 Not applicable=44`);
+  `omarchy-court-1798689171` 10 passed / 0 failed; `budget-1798689261` PASS
+  (authority 51,808/52,250 SLOC, adapter Rust 12,863/12,950, Lua shim
+  2,201/2,250, deployment 71,521/72,150, stripped deployment
+  6,561,224/6,576,000 B, ready RSS 4,964/6,144 KiB, idle 0 ns/0 ctx, deps
+  64/70/125); `footprint-1798689276` `budget_verdict=yes` (baseline RSS
+  4,980/6,144 KiB, `prod_diagnose_bytes=1815`, `field_count=76`);
+  `perf-baseline-1798689282` PASS; `resolution-court-1798689293` 5/0;
+  `gl-seam-1798689301` 11/0 (101/101 recoveries, llvmpipe `native=no`). All
+  runs sequential in the bounded lab, oom_kill=0, swap 0, 2 CPUs, 256 PIDs.
+- **Remaining release gate (OPEN/BLOCKED).** Pikes is still not a drop-in
+  Omarchy replacement. Mandatory Compatibility Atlas contracts and the full
+  parity-register exclusion re-audit (~244 entries), full visual
+  parity/effects/animations/blur/shadows/rounding/glow/wobble/decorations/
+  groupbar, remaining window-rule fields and advanced scrolling options,
+  complete protocols (screencopy/wlr-screencopy/ext-image-copy-capture,
+  linux-dmabuf/explicit sync, Xwayland, IME/text-input, portals, DnD,
+  notifications, multi-output/fractional scaling, cursor/keymap), logind/PAM/
+  login, physical GPU/DRM/KMS/seat, the pinned differential Hyprland oracle
+  (BLOCKED: no image-build authorization), performance certification (paired
+  reference BLOCKED; no superiority claim) and the Omarchy powered by Pikes
+  Docker Compose distribution (`pikes`/`hyprland`/`comparison`) remain open or
+  blocked. No differential parity, stock certification or performance
+  superiority claim is made.

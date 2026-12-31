@@ -17966,3 +17966,113 @@ no host devices, no Python). Artifacts are fresh under `lab/artifacts/`.
   court exercised (keyboard relative resize remains tiled-only). All evidence
   is bounded software-headless 320x240; no physical GPU/DRM/seat/login or
   unmodified stock Omarchy certification claim.
+
+## D235 — Final D222–D234 reconciliation, documentation truth and fresh bounded verification evidence
+
+- **Change scope.** Documentation and reconciliation only: `TODO.md` D222 §A
+  checkboxes (five D223 items) and §D item statuses reconciled with already-
+  delivered D223–D234 evidence; top-level status snapshot replaced from stale
+  D217 to D235 current facts; added concise D235 delivered-metrics and
+  remaining-release-gate section; `README.md` status, measurement table,
+  limitations and documentation links updated from stale D217/D221/D202 facts
+  (52 scenarios/34 PASS, old binary/SLOC/test counts, `rules=81`) to current
+  D235 evidence; `docs/contracts.md` §131 and `docs/decisions.md` D235 added.
+  No production code, tests, dependencies, budgets, manifest verdicts,
+  `Cargo.lock`, stock Omarchy files, image builds or new roadmap document
+  changed. Manifest counts re-derived directly from
+  `lab/compat-requirements/working-day-manifest.tsv`: 53 rows, verdicts
+  **36 PASS / 11 SKIP / 6 BLOCKED / 0 FAIL**, classification
+  `Implemented=36 Partial=4 Missing=6 Environment blocked=5 Unverified=2`
+  (`verified_parity=0 not_applicable=0`), orthogonal implementation
+  `Implemented=36 Partial=7 Missing=8 Not applicable=2`, environment
+  `Environment blocked=9 Not applicable=44`.
+- **Delivered D222–D234 evidence summary recorded in D235 (no new claims).**
+  D223: framing deletion ~204 lines, burst **80/80** legitimate requests served
+  idle/contended (D235 test `d223-burst-admission.txt`: 732/715 us; D223 original
+  857/809 us), measured 500 ms silent admission, overlap hold regression, 8/5
+  sample corrected precision, residual synchronous authority stall recorded and
+  regression-tested (`d223-authority-stall.txt`: D235 2,022 ms request / 1,722
+  ms unrelated delay; D223 original 2,050/1,750 ms) — no full nonblocking claim.
+  D224: lock focused **25/25** (`shell-1798661560`), protocol classifications,
+  IPC coverage baseline 36/65 answered = 55.4% (29 remaining) and pinned
+  Hyprland 0.57.2 `11cbc6c` 38 builtin socket1 requests (10 answered / 4 partial
+  / 24 not answered). D225: authority `SessionExec` bounded **128** live
+  children/128-entry recent-group ring replacing adapter `MAX_CHILDREN=16`.
+  D226: scoped unmodified lock-screen admission; real shell `missing-pam`
+  (`/etc/pam.d/omarchy-lock-password` absent), labeled real Quickshell
+  `WlSessionLock` harness; full stock PAM authentication Environment blocked.
+  D227: mouse drag/resize bindings and **232** installed records (86/95/51/20).
+  D228: resolution accounting **320x240, 1920x1080, 2560x1440, 3840x2160,
+  5120x2880** (`resolution-court-1798673028` 5/0; 5120 capture
+  `capture_too_large`). D229: composition **1.00x** (300/300 px, 1,200 B; was
+  5.044x over-damage). D230: steady publication **1,264 B** (1,200 B pixels +
+  64 B header) vs **307,264 B** full (243.09x), one partial/zero full writes.
+  D231: accelerated llvmpipe same **1,264 B vs 307,264 B** (243.09x), 101/101
+  recoveries, `EGL_KHR_fence_sync` llvmpipe `native=no`; real DMA-BUF,
+  `zwp_linux_dmabuf_v1`, `linux-drm-syncobj-v1`, native out-fences, physical
+  scanout and hardware R2/R3 BLOCKED/absent. D232: bounded stock scrolling
+  layout (`workspace_modes_scrolling` 35th PASS). D233: standard
+  `zwp_idle_inhibit_manager_v1` v1 (16/4 managers, 64/16 inhibitors, visibility/
+  timeout re-arm/lock/recovery; logind/PAM Missing + Environment blocked). D234:
+  five pinned window-rule enforcements (`no_follow_mouse`, `no_dim`,
+  `idle_inhibit`, `keep_aspect_ratio`, `no_screen_share`), pinned install 232
+  records, pinned `rule_unsupported` **36→22** with exact remaining reasons,
+  working-day 91 appended rules/23 unsupported. Historical D223–D234 artifact
+  IDs remain recorded in their own sections above.
+- **Validation commands/results (fresh D235 sequential bounded lab, `./lab/run`
+  only, all oom_kill=0, swap 0, 2 CPUs, 256 PIDs).**
+  `doctor-1798689039` **PASS** (`memory.max=17179869184`, swap 0, image matches
+  `lab/image.lock`, rustc 1.100.1, omarchy `470ba00c`); `test-1798689044`
+  **971 passed / 0 failed / 60 ignored across 68 blocks** (D235 artifacts include
+  `d221-ipc-latency-summary.txt` baseline 167 us median/197 p95/197 worst
+  (8 samples), stress 408/443/443 (5 samples, p95=max, worst <150 ms),
+  `d208-hypr-watch-summary.txt` open/title 4/1 ms idle 0/0,
+  `d223-burst-admission.txt` 80/80, `d223-stalled-eviction.txt`,
+  `d223-hold-overlap.txt`, `d223-authority-stall.txt`);
+  `working-day-court-1798689134` **36 PASS / 11 SKIP / 6 BLOCKED / 0 FAIL across
+  53** (`implemented=36 partial=4 missing=6 environment_blocked=5 unverified=2
+  verified_parity=0 not_applicable=0`; peak 349,773,824 B, oom_kill=0); `omarchy-court-1798689171` **10 passed / 0
+  failed** (87.47 s, peak 175,751,168 B, oom_kill=0); `budget-1798689261`
+  **PASS** (authority **51,808/52,250** SLOC in 52 files, `session/mod.rs` raw
+  6,994/7,130, `core/wm.rs` 4,067, renderer 2,345/2,400, nested 1,339/1,365,
+  adapter Rust **12,863/12,950**, Lua shim **2,201/2,250**, client presentation
+  3,166/3,300, deployment **71,521/72,150**, authority unstripped 39,437,424
+  diagnostic reference 39,600,000 / stripped 4,683,928/4,692,000 B, Lua adapter
+  unstripped 6,705,840 reference 6,850,000 / stripped 1,194,088/1,220,000 B,
+  Hyprland adapter unstripped 3,887,704 reference 3,960,000 / stripped
+  683,208/695,800 B, deployment stripped **6,561,224/6,576,000 B**, ready RSS
+  **4,964/6,144 KiB**, idle **0 ns / 0 context switches**, deps 64 normal / 70
+  all / 125 lock, `prod_diagnose_bytes=1815`, `field_count=76`);
+  `footprint-1798689276` `budget_verdict=yes` (authority stripped 4,683,928 B,
+  deployment stripped 6,561,224 B, baseline RSS **4,980/6,144 KiB**, deps
+  64/70/125, `prod_diagnose_bytes=1815`, `field_count=76`, hooks absent, peak
+  93,941,760 B); `perf-baseline-1798689282` **PASS** (Pikes-only software-headless
+  320x240, 2,845 ms; Authority PSS/RSS/USS 4,230/6,500/3,064 KiB, Complete
+  compositor 11,035/18,992/8,464 KiB, Compositor + application workload
+  34,743/50,216/28,036 KiB conservative per-role maxima; idle complete
+  compositor 151,594 ns/20 ctx and workload 259,247 ns/40 ctx; startup medians
+  authority 2.31 ms / Lua 57.30 ms / Hypr 5.41 ms / deployment 79.13 ms; map
+  10.42 ms, first frame 10.46 ms, frame present 100.8 us, broker/ctl/agent
+  38.4/54.8/59.8 us, capture 400.5 us, reload 50.10 ms; pixel traffic
+  client/composed 300/300 px 1,200 B **1.00x**, steady output write **1,264 B**
+  vs 307,264 B full **243.09x**; cgroup sampled peak 191,500,288 B, oom_kill 0;
+  paired Hyprland comparison BLOCKED); `resolution-court-1798689293` **5/0**
+  (320x240–5120x2880, 5120 capture `capture_too_large`, peak 753,385,472 B);
+  `gl-seam-1798689301` **11 passed / 0 failed** (nested software-GL llvmpipe,
+  101/101 recoveries, `EGL_KHR_fence_sync native=no`, partial 1,200/1,264 B vs
+  full 307,200/307,264 B 243.09x, no hardware scanout, R2/R3 not advertised,
+  10.20 s, peak 1,272,373,248 B).
+- **Remaining gates / non-claims.** D235 confirms and records that Pikes is
+  still not a drop-in Omarchy replacement: mandatory Compatibility Atlas
+  contracts and full parity-register exclusion re-audit (~244 entries), full
+  visual effects/animations/blur/shadows/rounding/glow/wobble/decorations/
+  groupbar, remaining window-rule fields/advanced scrolling options, complete
+  protocols (screencopy/wlr-screencopy/ext-image-copy-capture, linux-dmabuf/
+  explicit sync, Xwayland, IME, portals, DnD, notifications, multi-output/
+  fractional scaling, cursor/keymap), PAM/logind/login, physical GPU/DRM/seat,
+  pinned differential Hyprland oracle (BLOCKED: no image-build authorization),
+  performance certification (paired reference BLOCKED) and the Omarchy powered
+  by Pikes Docker Compose distribution remain OPEN/BLOCKED. No physical
+  GPU/DRM/seat/login, differential parity, stock Omarchy certification or
+  performance-superiority claim is made; D235 numbers are bounded-lab regression
+  readings only.
