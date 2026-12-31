@@ -628,7 +628,7 @@ impl SessionState {
         b.label("target", "policies");
         b.bool("wm_enabled", self.config.wm_enabled);
         let cfg = self.wm.config();
-        b.label("wm_layout_policy", self.wm.layout_label());
+        b.label("wm_layout_policy", self.wm.current_layout_label());
         b.u64("wm_gaps_in", u64::from(cfg.gaps_in));
         b.u64("wm_gaps_out", u64::from(cfg.gaps_out));
         b.u64("wm_border_size", u64::from(cfg.border_size));

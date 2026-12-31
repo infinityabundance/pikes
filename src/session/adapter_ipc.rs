@@ -35,8 +35,9 @@ use crate::core::bindings::{
 use crate::core::input::MAX_KEYS_DOWN;
 use crate::core::journal::{BindingTableOutcome, JournalEvent};
 use crate::core::wm::{
-    valid_window_tag, FullscreenMode, WindowPolicy, WmConfig, MAX_TOTAL_TAG_BYTES,
-    MAX_WINDOW_BORDER, MAX_WINDOW_TAGS,
+    valid_window_tag, FullscreenMode, WindowPolicy, WmConfig, WorkspaceLayout,
+    MAX_SCROLLING_COLUMN_WIDTH, MAX_TOTAL_TAG_BYTES, MAX_WINDOW_BORDER, MAX_WINDOW_TAGS,
+    MIN_SCROLLING_CONFIG_WIDTH, SCROLLING_WIDTH_SCALE,
 };
 use crate::core::{SurfaceKey, MAX_SURFACE_DIM};
 
@@ -207,6 +208,7 @@ struct PendingInstall {
     expected: usize,
     records: Vec<BindingRecord>,
     config: Vec<(String, String)>,
+    workspace_layouts: BTreeMap<usize, WorkspaceLayout>,
     env: BTreeMap<String, String>,
     action: Option<String>,
     rule_count: Option<usize>,
@@ -218,6 +220,8 @@ struct ReadyInstall {
     token: u64,
     records: Vec<BindingRecord>,
     config: WmConfig,
+    default_layout: WorkspaceLayout,
+    workspace_layouts: BTreeMap<usize, WorkspaceLayout>,
     env: BTreeMap<String, String>,
     action: Option<String>,
     rule_count: Option<usize>,
@@ -313,12 +317,47 @@ fn parse_config_bool(value: &str) -> Result<bool, &'static str> {
     }
 }
 
-fn parse_adapter_config(entries: &[(String, String)]) -> Result<WmConfig, &'static str> {
+fn parse_scroll_width(value: &str) -> Result<u32, &'static str> {
+    let (whole, frac) = value.split_once('.').unwrap_or((value, ""));
+    if whole.is_empty()
+        || whole.len() > 1
+        || frac.len() > 4
+        || !whole.bytes().all(|b| b.is_ascii_digit())
+        || !frac.bytes().all(|b| b.is_ascii_digit())
+    {
+        return Err("invalid_config");
+    }
+    let whole: u32 = whole.parse().map_err(|_| "invalid_config")?;
+    let mut scaled = whole
+        .checked_mul(SCROLLING_WIDTH_SCALE)
+        .ok_or("invalid_config")?;
+    if !frac.is_empty() {
+        let digits: u32 = frac.parse().map_err(|_| "invalid_config")?;
+        let factor = 10u32.pow(4 - frac.len() as u32);
+        scaled = scaled
+            .checked_add(digits * factor)
+            .ok_or("invalid_config")?;
+    }
+    if !(MIN_SCROLLING_CONFIG_WIDTH..=MAX_SCROLLING_COLUMN_WIDTH).contains(&scaled) {
+        return Err("invalid_config");
+    }
+    Ok(scaled)
+}
+
+struct ParsedAdapterConfig {
+    config: WmConfig,
+    default_layout: WorkspaceLayout,
+}
+
+fn parse_adapter_config(entries: &[(String, String)]) -> Result<ParsedAdapterConfig, &'static str> {
     let mut cfg = WmConfig::default();
+    let mut default_layout = WorkspaceLayout::Dwindle;
     for (key, value) in entries {
         match key.as_str() {
-            "general.layout" if value == "dwindle" => {}
-            "general.layout" => return Err("unsupported_layout"),
+            "general.layout" => {
+                default_layout = WorkspaceLayout::from_label(value).ok_or("unsupported_layout")?;
+            }
+            "scrolling.column_width" => cfg.scrolling_column_width = parse_scroll_width(value)?,
             "general.gaps_in" => cfg.gaps_in = parse_bound(value, 100)?,
             "general.gaps_out" => cfg.gaps_out = parse_bound(value, 100)?,
             "general.border_size" => cfg.border_size = parse_bound(value, 20)?,
@@ -334,7 +373,10 @@ fn parse_adapter_config(entries: &[(String, String)]) -> Result<WmConfig, &'stat
             _ => return Err("invalid_config"),
         }
     }
-    Ok(cfg)
+    Ok(ParsedAdapterConfig {
+        config: cfg,
+        default_layout,
+    })
 }
 
 fn hex_text(value: &str, max_bytes: usize) -> Option<String> {
@@ -1686,6 +1728,7 @@ impl AdapterBridge {
                 Some(
                     "rec"
                         | "cfg"
+                        | "wl"
                         | "env"
                         | "action"
                         | "end"
@@ -1766,6 +1809,7 @@ impl AdapterBridge {
                         expected,
                         records: Vec::with_capacity(expected.min(MAX_BINDINGS)),
                         config: Vec::new(),
+                        workspace_layouts: BTreeMap::new(),
                         env: BTreeMap::new(),
                         action: None,
                         rule_count: None,
@@ -1891,6 +1935,45 @@ impl AdapterBridge {
                     .config
                     .push((parts[1].to_string(), parts[2].to_string()));
             }
+            Some("wl") => {
+                let Some(pending) = self
+                    .connection
+                    .as_mut()
+                    .and_then(|conn| conn.pending.as_mut())
+                else {
+                    self.finish_rejected(0, "no_install");
+                    return;
+                };
+                if pending.error.is_some() {
+                    return;
+                }
+                if parts.len() != 3
+                    || pending.workspace_layouts.len() >= 10
+                    || parts[1].is_empty()
+                    || parts[1].len() > 2
+                    || parts[1].starts_with('0')
+                    || !parts[1].bytes().all(|b| b.is_ascii_digit())
+                {
+                    pending.error = Some("invalid_config");
+                    return;
+                }
+                let Ok(workspace) = parts[1].parse::<usize>() else {
+                    pending.error = Some("invalid_config");
+                    return;
+                };
+                let Some(layout) = WorkspaceLayout::from_label(parts[2]) else {
+                    pending.error = Some("unsupported_layout");
+                    return;
+                };
+                if workspace == 0
+                    || workspace > 10
+                    || pending.workspace_layouts.contains_key(&(workspace - 1))
+                {
+                    pending.error = Some("invalid_config");
+                    return;
+                }
+                pending.workspace_layouts.insert(workspace - 1, layout);
+            }
             Some("env") => {
                 let Some(pending) = self
                     .connection
@@ -2001,8 +2084,8 @@ impl AdapterBridge {
                     self.finish_rejected(pending.token, "busy");
                     return;
                 }
-                let config = match parse_adapter_config(&pending.config) {
-                    Ok(config) => config,
+                let parsed = match parse_adapter_config(&pending.config) {
+                    Ok(parsed) => parsed,
                     Err(reason) => {
                         self.finish_rejected(pending.token, reason);
                         return;
@@ -2021,7 +2104,9 @@ impl AdapterBridge {
                 self.ready = Some(ReadyInstall {
                     token: pending.token,
                     records: pending.records,
-                    config,
+                    config: parsed.config,
+                    default_layout: parsed.default_layout,
+                    workspace_layouts: pending.workspace_layouts,
                     env: pending.env,
                     action: pending.action,
                     rule_count: pending.rule_count,
@@ -2344,11 +2429,19 @@ impl SessionState {
         self.adapter.accept();
     }
 
-    fn reload_precheck(&self, config: WmConfig) -> Option<&'static str> {
+    fn reload_precheck(
+        &self,
+        config: WmConfig,
+        default_layout: WorkspaceLayout,
+        layouts: &BTreeMap<usize, WorkspaceLayout>,
+    ) -> Option<&'static str> {
         if self.core.lock_active() || self.lock_phase != SessionLockPhase::Unlocked {
             return Some("locked");
         }
-        if self.wm.config() != config {
+        if self.wm.config() != config
+            || self.wm.default_layout() != default_layout
+            || &self.wm.workspace_layout_overrides() != layouts
+        {
             if self.core.override_scene_pending() {
                 return Some("locked");
             }
@@ -2367,7 +2460,10 @@ impl SessionState {
             self.adapter.reject_ready(ready.token, "reload_cancelled");
             return;
         }
-        if let Some(reason) = self.reload_precheck(ready.config) {
+        let config = ready.config;
+        let default_layout = ready.default_layout;
+        let layouts = ready.workspace_layouts.clone();
+        if let Some(reason) = self.reload_precheck(config, default_layout, &layouts) {
             self.adapter.reject_ready(ready.token, reason);
             return;
         }
@@ -2389,15 +2485,22 @@ impl SessionState {
             return;
         }
         let config = ready.config;
-        if let Some(reason) = self.reload_precheck(config) {
+        let default_layout = ready.default_layout;
+        let layouts = ready.workspace_layouts.clone();
+        if let Some(reason) = self.reload_precheck(config, default_layout, &layouts) {
             self.adapter.reject_staged(token, reason);
             return;
         }
         let old_config = self.wm.config();
-        let changed = old_config != config;
+        let old_default = self.wm.default_layout();
+        let old_layouts = self.wm.workspace_layout_overrides();
+        let changed =
+            old_config != config || old_default != default_layout || old_layouts != layouts;
         if changed {
             let mut candidate = self.wm.clone();
-            candidate.set_config(config);
+            let output = self.wm_output_rect();
+            let area = self.usable_area_for(&self.layer_stack);
+            candidate.set_config_and_layouts_in(config, default_layout, &layouts, output, area);
             match self.wm_try_apply(candidate, false) {
                 Ok(()) => {}
                 Err(StateError::Locked) => {
@@ -2422,10 +2525,12 @@ impl SessionState {
         }
         if !committed && changed {
             // The validated binding table install is unreachable after the
-            // stage check; restore the previous WM config so both sides stay
-            // last-known-good if it ever fails.
+            // stage check; restore the previous WM config and layouts so both
+            // sides stay last-known-good if it ever fails.
+            let output = self.wm_output_rect();
+            let area = self.usable_area_for(&self.layer_stack);
             let mut rollback = self.wm.clone();
-            rollback.set_config(old_config);
+            rollback.set_config_and_layouts_in(old_config, old_default, &old_layouts, output, area);
             let _ = self.wm_try_apply(rollback, false);
         }
     }
@@ -2441,13 +2546,18 @@ impl SessionState {
             return;
         }
         let config = ready.config;
+        let default_layout = ready.default_layout;
+        let layouts = ready.workspace_layouts.clone();
         if self.adapter.reload_pending()
             && (self.core.lock_active() || self.lock_phase != SessionLockPhase::Unlocked)
         {
             self.adapter.reject_ready(ready.token, "locked");
             return;
         }
-        if self.wm.config() != config {
+        if self.wm.config() != config
+            || self.wm.default_layout() != default_layout
+            || self.wm.workspace_layout_overrides() != layouts
+        {
             if self.core.lock_active()
                 || self.lock_phase != SessionLockPhase::Unlocked
                 || self.core.override_scene_pending()
@@ -2460,7 +2570,9 @@ impl SessionState {
                 return;
             }
             let mut candidate = self.wm.clone();
-            candidate.set_config(config);
+            let output = self.wm_output_rect();
+            let area = self.usable_area_for(&self.layer_stack);
+            candidate.set_config_and_layouts_in(config, default_layout, &layouts, output, area);
             match self.wm_try_apply(candidate, false) {
                 Ok(()) => {}
                 Err(StateError::Locked) => {

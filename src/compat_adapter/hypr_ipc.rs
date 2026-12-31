@@ -542,9 +542,15 @@ fn push_workspace_entry(out: &mut String, snapshot: &Snapshot, entry: (i32, u32,
     push_workspace_name_json(out, snapshot, workspace);
     out.push_str(",\"monitor\":");
     push_json_string(out, &snapshot.output_name);
+    let layout = snapshot
+        .workspaces
+        .iter()
+        .find(|entry| entry.id == workspace)
+        .map(|entry| entry.layout)
+        .unwrap_or(snapshot.wm_layout.as_str());
     let _ = write!(
         out,
-        ",\"monitorID\":0,\"windows\":{windows},\"hasfullscreen\":{hasfullscreen},\"tiledLayout\":\"dwindle\"}}"
+        ",\"monitorID\":0,\"windows\":{windows},\"hasfullscreen\":{hasfullscreen},\"tiledLayout\":\"{layout}\"}}"
     );
 }
 
@@ -1812,6 +1818,7 @@ mod tests {
                 id: ws,
                 active: ws == active,
                 windows: windows.iter().filter(|w| w.workspace == ws).count() as u32,
+                layout: "dwindle",
             });
         }
         Snapshot {
@@ -1856,6 +1863,58 @@ mod tests {
 
     fn parse_ok(text: &str) -> Snapshot {
         parse_state_response(text).expect("parse state")
+    }
+
+    #[test]
+    fn parses_scrolling_layout_negative_coordinates_and_json_tiled_layout() {
+        let base = state_text(
+            "0123456789abcdef",
+            1,
+            Some("1:10"),
+            false,
+            (0, 0, 320, 240),
+            &[StateWin {
+                key: "1:10",
+                id: 7,
+                ws: 1,
+                focused: true,
+                visible: true,
+                app: "pikes.alpha",
+                title: "alpha",
+                floating: false,
+                fullscreen: 0,
+            }],
+        );
+        let text = base
+            .replace("wm_layout=dwindle", "wm_layout=scrolling")
+            .replace(
+                "workspace_entry=1,1,1\n",
+                "workspace_entry=1,1,1,scrolling\n",
+            )
+            .replace(
+                "window=1:10,1,0,0,320,240,",
+                "window=1:10,1,-124,12,320,240,",
+            );
+        let snapshot = parse_ok(&text);
+        assert_eq!(snapshot.wm_layout, "scrolling");
+        assert_eq!(snapshot.workspaces[0].layout, "scrolling");
+        assert_eq!(snapshot.workspaces[1].layout, "dwindle");
+        assert_eq!(snapshot.windows[0].x, -124);
+        assert_eq!(snapshot.windows[0].y, 12);
+        assert_eq!(
+            active_workspace_json(&snapshot),
+            "{\"id\":1,\"name\":\"1\",\"monitor\":\"HEADLESS-1\",\"monitorID\":0,\"windows\":1,\"hasfullscreen\":false,\"tiledLayout\":\"scrolling\"}"
+        );
+        assert!(workspaces_json(&snapshot).contains("\"tiledLayout\":\"scrolling\""));
+        assert_eq!(
+            getoption_json(&snapshot, "general:layout"),
+            Ok("{\"option\":\"general:layout\",\"int\":0,\"str\":\"scrolling\"}".to_string())
+        );
+        // Bare three-field workspace entries remain accepted as dwindle.
+        let legacy = parse_ok(&base);
+        assert_eq!(legacy.workspaces[0].layout, "dwindle");
+        let bad = base.replace("workspace_entry=1,1,1\n", "workspace_entry=1,1,1,master\n");
+        assert!(parse_state_response(&bad).is_err());
     }
 
     #[test]

@@ -934,3 +934,17 @@ export/native-fence extensions on llvmpipe, no `/dev/dri`/`/dev/udmabuf`/
 `/dev/dma_heap`/syncobj/seat/DRM master; guest DRM evidence is synthetic QEMU
 TCG only). See `docs/decisions.md` D231, `docs/evidence.md` D231 and
 `docs/contracts.md` §127.
+
+## 18. D232 bounded stock scrolling workspace layout
+
+D232 adds no steady-state per-frame rendering/input path change: scrolling
+layout is pure bounded authority state/geometry (at most `MAX_LAYERS` windows,
+O(windows) deterministic column/target arithmetic) served through the existing
+layout cache and status/state IPC. The measured budget gate
+`budget-1798683030` PASS (oom_kill=0) reports ready RSS 5,336/6,144 KiB, idle
+0 ns/0 context switches, unchanged dependency counts 64/70/125, and deployment
+stripped 6,502,144/6,576,000 B; `footprint-1798683039` `budget_verdict=yes`
+with baseline RSS 5,328/6,144 KiB, `prod_diagnose_bytes=1815`,
+`field_count=76`. No new performance claim is made for scrolling geometry;
+bench baseline/control-plane budgets remain governed by D230/D231 and were
+not redefined here.

@@ -8772,29 +8772,9 @@ hl.on("window.destroy", function(window) end)
     });
     wait_quiet(&sess, "D210 post-dwindle tiled window quiet");
 
-    // Scrolling refusal and malformed eval refusals remain bounded and leave
-    // the saved mode and window state untouched.
+    // Malformed eval refusals remain bounded and leave the saved mode and
+    // window state untouched. Scrolling selection is exercised below (D232).
     let dwindle_layout_before = parse_wm_layout(&sess.status()).expect("D210 dwindle layout");
-    let scroll_reply =
-        eval_workspace("o.workspace_mode({ workspace = \"1\", mode = \"scrolling\" })");
-    assert!(
-        !scroll_reply.success && scroll_reply.stdout.is_empty(),
-        "D210 scrolling eval must fail closed: stdout={:?} stderr={:?}",
-        bounded(&scroll_reply.stdout),
-        bounded(&scroll_reply.stderr)
-    );
-    assert!(
-        scroll_reply.stderr.starts_with("pikes-compat-hypr: ")
-            && scroll_reply.stderr.len() <= 300
-            && scroll_reply.stderr.contains("err unsupported_layout"),
-        "D210 scrolling bounded stderr={:?}",
-        scroll_reply.stderr
-    );
-    let _ = run_script(&d210_toggle, &["scrolling"]);
-    assert!(
-        !d210_mode_file.exists(),
-        "D210 scrolling toggle must not write a mode file"
-    );
     for bad in [
         "o.workspace_mode({ workspace = \"0\", mode = \"floating\" })",
         "o.workspace_mode({ workspace = \"11\", mode = \"floating\" })",
@@ -8848,14 +8828,809 @@ hl.on("window.destroy", function(window) end)
         "D210 clients retired",
     )
     .expect("D210 clients retired");
-    d210_hypr.terminate();
     lines.push(format!(
-        "scenario=workspace_modes_runtime result=PASS claim=pikes_only scripts=omarchy-hyprland-workspace-layout-toggle,omarchy-hyprland-workspace-layout-current,omarchy-hyprland-workspace-layout-default shim=private_path_hyprctl adapter=pikes-compat-lua+lua-5.5.1 real=foot-{foot_version} lua_events=window.open,window.move_to_workspace,window.fullscreen saved_mode=1.lua reload_gen={gen_before}->{gen_after} existing_foot=floating,tags=omarchy-mode-floated+omarchy-floating-workspace,geometry=60,40,200x159 outer=58,38,204x163 first_open_rule=floating,tags=omarchy-mode-opened+omarchy-mode-floated+omarchy-floating-workspace,geometry=60,40,201x159 outer=58,38,205x163 configured=201x159 cascade1_open_rule=geometry=96,76,201x159 outer=94,74,205x163 distinct=true runtime_rule_replace=true runtime_rule_disable=true cascade_reset_after_reload=true post_dwindle_open_tiled=true dwindle_split=12,12,141x216+167,12,141x216 tags_cleared=true mode_file_removed=true scrolling_refused=err_unsupported_layout malformed_bounded=true locked_eval_refused=err_locked locked_toggle_no_file=true lock_state_preserved=true unlock_resume=true worker_kill_preserved=true worker_pid_changed=true frame_exact=true focus_eval_template=true rule_dwindle_accepted=true ms={}",
+        "scenario=workspace_modes_runtime result=PASS claim=pikes_only scripts=omarchy-hyprland-workspace-layout-toggle,omarchy-hyprland-workspace-layout-current,omarchy-hyprland-workspace-layout-default shim=private_path_hyprctl adapter=pikes-compat-lua+lua-5.5.1 real=foot-{foot_version} lua_events=window.open,window.move_to_workspace,window.fullscreen saved_mode=1.lua reload_gen={gen_before}->{gen_after} existing_foot=floating,tags=omarchy-mode-floated+omarchy-floating-workspace,geometry=60,40,200x159 outer=58,38,204x163 first_open_rule=floating,tags=omarchy-mode-opened+omarchy-mode-floated+omarchy-floating-workspace,geometry=60,40,201x159 outer=58,38,205x163 configured=201x159 cascade1_open_rule=geometry=96,76,201x159 outer=94,74,205x163 distinct=true runtime_rule_replace=true runtime_rule_disable=true cascade_reset_after_reload=true post_dwindle_open_tiled=true dwindle_split=12,12,141x216+167,12,141x216 tags_cleared=true mode_file_removed=true malformed_bounded=true locked_eval_refused=err_locked locked_toggle_no_file=true lock_state_preserved=true unlock_resume=true worker_kill_preserved=true worker_pid_changed=true frame_exact=true focus_eval_template=true rule_dwindle_accepted=true ms={}",
         t_workspace_modes.elapsed().as_millis()
     ));
-    lines.push(
-        "scenario=workspace_modes_scrolling result=SKIP reason=scrolling and other non-dwindle tiled layouts are not implemented by the bounded authority; o.workspace_mode mode=scrolling and the stock toggle are refused with bounded err unsupported_layout and no mode file or layout is faked. Runtime hl.config/shadow/opacity visual effects and titlebars remain deferred and are counted/ignored rather than approximated; named open rules, first-frame rule placement, cascade replacement and dwindle rule disable are proven above claim=pikes_only".to_string(),
+
+    // --- D232: bounded truthful stock scrolling workspace layout ---
+    let t_scrolling = Instant::now();
+    let d232_hypr_json = |args: &[&str]| -> Option<JsonValue> {
+        let reply = run_ctx_tool(&d210_ctx, &d210_hyprctl, args, None, Some(d210_sig));
+        if !(reply.success && reply.stderr.is_empty()) {
+            return None;
+        }
+        pikes::core::control::parse_json(reply.stdout.trim_end(), 64 * 1024).ok()
+    };
+    let d232_tiled_layout = |workspace: &str| -> Option<String> {
+        if workspace == "active" {
+            let value = d232_hypr_json(&["activeworkspace", "-j"])?;
+            let layout = str_field(&value, "tiledLayout");
+            return (!layout.is_empty()).then(|| layout.to_string());
+        }
+        let value = d232_hypr_json(&["workspaces", "-j"])?;
+        let entries = value.as_array()?;
+        entries
+            .iter()
+            .find(|entry| {
+                entry
+                    .field("id")
+                    .and_then(JsonValue::as_i64)
+                    .and_then(|id| (id > 0).then(|| id.to_string()))
+                    .as_deref()
+                    == Some(workspace)
+            })
+            .map(|entry| str_field(entry, "tiledLayout"))
+            .filter(|layout| !layout.is_empty())
+            .map(str::to_string)
+    };
+    let d232_state_ws = |workspace: u32| -> Option<String> {
+        sess.ctl("omarchy-state").lines().find_map(|line| {
+            let entry = line.strip_prefix("workspace_entry=")?;
+            entry
+                .starts_with(&format!("{workspace},"))
+                .then(|| entry.to_string())
+        })
+    };
+    let d232_default_option = || -> Option<String> {
+        let value = d232_hypr_json(&["-j", "getoption", "general:layout"])?;
+        let layout = str_field(&value, "str");
+        (!layout.is_empty()).then(|| layout.to_string())
+    };
+    let d232_mode_scrolling = "o.workspace_mode({ workspace = \"1\", mode = \"scrolling\" })\n";
+    let d232_mode_floating = "o.workspace_mode({ workspace = \"1\", mode = \"floating\" })\n";
+
+    // Select scrolling through the real stock toggle on the clean workspace.
+    let reply = run_script(&d210_toggle, &["scrolling"]);
+    assert!(
+        reply.success,
+        "D232 toggle scrolling failed: stdout={:?} stderr={:?}",
+        bounded(&reply.stdout),
+        bounded(&reply.stderr)
     );
+    assert_eq!(
+        fs::read_to_string(&d210_mode_file).expect("D232 reading saved scrolling mode"),
+        d232_mode_scrolling,
+        "D232 stock toggle must save the scrolling mode file"
+    );
+    let cur = run_script(&d210_current, &[]);
+    assert!(
+        cur.success && cur.stdout == "scrolling\n" && cur.stderr.is_empty(),
+        "D232 current query scrolling: stdout={:?} stderr={:?}",
+        bounded(&cur.stdout),
+        bounded(&cur.stderr)
+    );
+    wait_until(
+        || d232_tiled_layout("active").as_deref() == Some("scrolling"),
+        T,
+        "D232 hyprctl activeworkspace tiledLayout scrolling",
+    )
+    .expect("D232 hyprctl activeworkspace tiledLayout scrolling");
+    wait_until(
+        || d232_tiled_layout("1").as_deref() == Some("scrolling"),
+        T,
+        "D232 hyprctl workspaces tiledLayout scrolling",
+    )
+    .expect("D232 hyprctl workspaces tiledLayout scrolling");
+    wait_log_contains(
+        &lua_log,
+        "event workspace_rule layout=scrolling workspace=1",
+        "D232 runtime scrolling workspace rule accepted",
+    );
+    let status = sess.status();
+    assert_eq!(
+        status.get("wm_layout_policy").map(String::as_str),
+        Some("scrolling")
+    );
+    assert_eq!(
+        status.get("wm_default_layout").map(String::as_str),
+        Some("dwindle")
+    );
+    assert_eq!(
+        status.get("wm_scrolling_column_width").map(String::as_str),
+        Some("4900")
+    );
+    assert_eq!(
+        d232_state_ws(1).as_deref(),
+        Some("1,1,0,scrolling"),
+        "D232 truthful workspace mode state"
+    );
+
+    // One real foot: single column spans full usable width with horizontal
+    // gaps (17,12,286,216). Real GTK makes two 0.49 columns centered
+    // (20,12,133,216)+(167,12,133,216); real Qt makes three columns fitted to
+    // the new focused column (-124,12,133,216)+(23,12,133,216)+(170,12,133,216).
+    let mut d232_foot =
+        spawn_terminal_keys_app(&sess, &terminal_bin, "d232-foot-one", Some("d232-foot"));
+    wait_terminal_ready(&mut d232_foot, APP_T);
+    let d232_foot_entry = wait_window(&sess, "d232-foot", APP_T);
+    let d232_foot_key = str_field(&d232_foot_entry, "key").to_string();
+    wait_focus(&sess, &d232_foot_key, "D232 foot focused");
+    wait_quiet(&sess, "D232 single foot quiet");
+    wait_until(
+        || geom_any_of(&d232_foot_key) == Some((17, 12, 286, 216)),
+        APP_T,
+        "D232 single-window scrolling geometry",
+    )
+    .expect("D232 single-window scrolling geometry");
+
+    let mut d232_gtk = spawn_app(&sess, &gtk_bin, "d232-gtk", AppKind::Gtk);
+    wait_log_line(&mut d232_gtk, "ready", APP_T);
+    let d232_gtk_entry = wait_window(&sess, GTK_APP_ID, APP_T);
+    let d232_gtk_key = str_field(&d232_gtk_entry, "key").to_string();
+    wait_focus(&sess, &d232_gtk_key, "D232 GTK focused");
+    wait_quiet(&sess, "D232 two-window scrolling quiet");
+    wait_until(
+        || {
+            geom_any_of(&d232_foot_key) == Some((20, 12, 133, 216))
+                && geom_any_of(&d232_gtk_key) == Some((167, 12, 133, 216))
+        },
+        APP_T,
+        "D232 two-window 0.49 scrolling column geometry",
+    )
+    .expect("D232 two-window 0.49 scrolling column geometry");
+
+    let mut d232_qt = spawn_app(&sess, &qt_bin, "d232-qt", AppKind::Qt);
+    wait_log_line(&mut d232_qt, "qt-ready", APP_T);
+    let d232_qt_entry = wait_window(&sess, QT_APP_ID, APP_T);
+    let d232_qt_key = str_field(&d232_qt_entry, "key").to_string();
+    wait_focus(&sess, &d232_qt_key, "D232 Qt focused");
+    wait_quiet(&sess, "D232 three-window scrolling quiet");
+    wait_until(
+        || {
+            geom_any_of(&d232_foot_key) == Some((-124, 12, 133, 216))
+                && geom_any_of(&d232_gtk_key) == Some((23, 12, 133, 216))
+                && geom_any_of(&d232_qt_key) == Some((170, 12, 133, 216))
+        },
+        APP_T,
+        "D232 three-window fitted scrolling geometry",
+    )
+    .unwrap_or_else(|e| {
+        panic!(
+            "{e}; foot={:?} gtk={:?} qt={:?}",
+            geom_any_of(&d232_foot_key),
+            geom_any_of(&d232_gtk_key),
+            geom_any_of(&d232_qt_key)
+        )
+    });
+
+    // Directional focus left/right with wrap and deterministic column fitting.
+    shortcut(&sess, MOD_SUPER, KEY_LEFT);
+    wait_focus(&sess, &d232_gtk_key, "D232 focus left to GTK");
+    wait_until(
+        || geom_any_of(&d232_gtk_key) == Some((23, 12, 133, 216)),
+        T,
+        "D232 focus left keeps fitted geometry",
+    )
+    .expect("D232 focus left keeps fitted geometry");
+    shortcut(&sess, MOD_SUPER, KEY_LEFT);
+    wait_focus(&sess, &d232_foot_key, "D232 focus left to foot");
+    wait_until(
+        || {
+            geom_any_of(&d232_foot_key) == Some((17, 12, 133, 216))
+                && geom_any_of(&d232_gtk_key) == Some((164, 12, 133, 216))
+                && geom_any_of(&d232_qt_key) == Some((311, 12, 133, 216))
+        },
+        T,
+        "D232 focus left fits first column",
+    )
+    .expect("D232 focus left fits first column");
+    shortcut(&sess, MOD_SUPER, KEY_RIGHT);
+    wait_focus(&sess, &d232_gtk_key, "D232 focus right to GTK");
+    shortcut(&sess, MOD_SUPER, KEY_RIGHT);
+    wait_focus(&sess, &d232_qt_key, "D232 focus right to Qt");
+    wait_until(
+        || {
+            geom_any_of(&d232_foot_key) == Some((-124, 12, 133, 216))
+                && geom_any_of(&d232_gtk_key) == Some((23, 12, 133, 216))
+                && geom_any_of(&d232_qt_key) == Some((170, 12, 133, 216))
+        },
+        T,
+        "D232 focus right fits last column",
+    )
+    .expect("D232 focus right fits last column");
+    shortcut(&sess, MOD_SUPER, KEY_RIGHT);
+    wait_focus(&sess, &d232_foot_key, "D232 focus right wraps to foot");
+    wait_until(
+        || geom_any_of(&d232_foot_key) == Some((17, 12, 133, 216)),
+        T,
+        "D232 focus wrap fits first column",
+    )
+    .expect("D232 focus wrap fits first column");
+
+    // Swap right/left (SUPER+SHIFT+arrows) swaps column slots deterministically.
+    shortcut(&sess, MOD_SUPER_SHIFT, KEY_RIGHT);
+    wait_until(
+        || {
+            geom_any_of(&d232_gtk_key) == Some((17, 12, 133, 216))
+                && geom_any_of(&d232_foot_key) == Some((164, 12, 133, 216))
+                && geom_any_of(&d232_qt_key) == Some((311, 12, 133, 216))
+                && sess.status().get("wm_focus").map(String::as_str) == Some(d232_foot_key.as_str())
+        },
+        T,
+        "D232 swap right moves foot into the next column",
+    )
+    .expect("D232 swap right moves foot into the next column");
+    shortcut(&sess, MOD_SUPER_SHIFT, KEY_LEFT);
+    wait_until(
+        || {
+            geom_any_of(&d232_foot_key) == Some((17, 12, 133, 216))
+                && geom_any_of(&d232_gtk_key) == Some((164, 12, 133, 216))
+                && geom_any_of(&d232_qt_key) == Some((311, 12, 133, 216))
+        },
+        T,
+        "D232 swap left restores column slots",
+    )
+    .expect("D232 swap left restores column slots");
+
+    // Stock keyboard resize: SUPER+code:20 (KEY_MINUS, -100px) expands the
+    // focused column; SUPER+code:21 (KEY_EQUAL, +100px) restores it.
+    shortcut(&sess, MOD_SUPER, KEY_MINUS);
+    wait_until(
+        || {
+            geom_any_of(&d232_foot_key) == Some((17, 12, 233, 216))
+                && geom_any_of(&d232_gtk_key) == Some((264, 12, 133, 216))
+                && geom_any_of(&d232_qt_key) == Some((411, 12, 133, 216))
+        },
+        T,
+        "D232 keyboard expand column width",
+    )
+    .expect("D232 keyboard expand column width");
+    shortcut(&sess, MOD_SUPER, KEY_EQUAL);
+    wait_until(
+        || {
+            geom_any_of(&d232_foot_key) == Some((17, 12, 133, 216))
+                && geom_any_of(&d232_gtk_key) == Some((164, 12, 133, 216))
+                && geom_any_of(&d232_qt_key) == Some((311, 12, 133, 216))
+        },
+        T,
+        "D232 keyboard shrink restores column width",
+    )
+    .expect("D232 keyboard shrink restores column width");
+
+    // Fullscreen, maximized, floating and tiled restore interactions.
+    shortcut(&sess, MOD_SUPER, KEY_F);
+    wait_until(
+        || geom_any_of(&d232_foot_key) == Some((0, 0, 320, 240)),
+        T,
+        "D232 focused scrolling window fullscreen",
+    )
+    .expect("D232 focused scrolling window fullscreen");
+    shortcut(&sess, MOD_SUPER, KEY_F);
+    wait_until(
+        || geom_any_of(&d232_foot_key) == Some((17, 12, 133, 216)),
+        T,
+        "D232 fullscreen restore scrolling geometry",
+    )
+    .expect("D232 fullscreen restore scrolling geometry");
+    shortcut(&sess, MOD_SUPER_ALT, KEY_F);
+    wait_until(
+        || geom_any_of(&d232_foot_key) == Some((10, 10, 300, 220)),
+        T,
+        "D232 maximized fills work area",
+    )
+    .expect("D232 maximized fills work area");
+    shortcut(&sess, MOD_SUPER_ALT, KEY_F);
+    wait_until(
+        || geom_any_of(&d232_foot_key) == Some((17, 12, 133, 216)),
+        T,
+        "D232 maximized restore scrolling geometry",
+    )
+    .expect("D232 maximized restore scrolling geometry");
+    shortcut(&sess, MOD_SUPER, KEY_T);
+    wait_until(
+        || {
+            geom_any_of(&d232_foot_key) == Some((55, 42, 209, 156))
+                && geom_any_of(&d232_gtk_key) == Some((20, 12, 133, 216))
+                && geom_any_of(&d232_qt_key) == Some((167, 12, 133, 216))
+        },
+        T,
+        "D232 floating excludes foot and recenters remaining columns",
+    )
+    .unwrap_or_else(|e| {
+        panic!(
+            "{e}; foot={:?} gtk={:?} qt={:?}",
+            geom_any_of(&d232_foot_key),
+            geom_any_of(&d232_gtk_key),
+            geom_any_of(&d232_qt_key)
+        )
+    });
+    shortcut(&sess, MOD_SUPER, KEY_T);
+    wait_until(
+        || {
+            geom_any_of(&d232_foot_key) == Some((170, 12, 133, 216))
+                && geom_any_of(&d232_gtk_key) == Some((-124, 12, 133, 216))
+                && geom_any_of(&d232_qt_key) == Some((23, 12, 133, 216))
+        },
+        T,
+        "D232 tiled restore appends fitted deterministic scrolling column",
+    )
+    .unwrap_or_else(|e| {
+        panic!(
+            "{e}; foot={:?} gtk={:?} qt={:?} focus={:?}",
+            geom_any_of(&d232_foot_key),
+            geom_any_of(&d232_gtk_key),
+            geom_any_of(&d232_qt_key),
+            sess.status().get("wm_focus")
+        )
+    });
+    wait_focus(&sess, &d232_foot_key, "D232 focus foot after tiled restore");
+
+    // Group interaction: move focused foot into the group on its left neighbor
+    // (Qt), cycle active group member, move back out to a new column.
+    shortcut(&sess, MOD_SUPER_ALT, KEY_LEFT);
+    wait_until(
+        || {
+            geom_any_of(&d232_gtk_key) == Some((20, 12, 133, 216))
+                && geom_any_of(&d232_foot_key) == Some((167, 12, 133, 216))
+                && geom_any_of(&d232_qt_key) == Some((0, 0, 0, 0))
+                && sess.status().get("wm_focus").map(String::as_str) == Some(d232_foot_key.as_str())
+        },
+        T,
+        "D232 move into group replaces scrolling slot and hides member",
+    )
+    .unwrap_or_else(|e| {
+        panic!(
+            "{e}; foot={:?} gtk={:?} qt={:?} focus={:?}",
+            geom_any_of(&d232_foot_key),
+            geom_any_of(&d232_gtk_key),
+            geom_any_of(&d232_qt_key),
+            sess.status().get("wm_focus")
+        )
+    });
+    shortcut(&sess, MOD_SUPER_ALT, KEY_TAB);
+    wait_until(
+        || {
+            geom_any_of(&d232_foot_key) == Some((0, 0, 0, 0))
+                && geom_any_of(&d232_qt_key) == Some((167, 12, 133, 216))
+                && sess.status().get("wm_focus").map(String::as_str) == Some(d232_qt_key.as_str())
+        },
+        T,
+        "D232 group next swaps active scrolling target",
+    )
+    .expect("D232 group next swaps active scrolling target");
+    shortcut(&sess, MOD_SUPER_ALT, KEY_TAB);
+    wait_until(
+        || {
+            geom_any_of(&d232_foot_key) == Some((167, 12, 133, 216))
+                && geom_any_of(&d232_qt_key) == Some((0, 0, 0, 0))
+        },
+        T,
+        "D232 group previous restores active scrolling target",
+    )
+    .expect("D232 group previous restores active scrolling target");
+    shortcut(&sess, MOD_SUPER_ALT, KEY_G);
+    wait_until(
+        || {
+            geom_any_of(&d232_foot_key) == Some((170, 12, 133, 216))
+                && geom_any_of(&d232_gtk_key) == Some((-124, 12, 133, 216))
+                && geom_any_of(&d232_qt_key) == Some((23, 12, 133, 216))
+                && sess.status().get("wm_focus").map(String::as_str) == Some(d232_foot_key.as_str())
+        },
+        T,
+        "D232 move out of group inserts new fitted scrolling column",
+    )
+    .unwrap_or_else(|e| {
+        panic!(
+            "{e}; foot={:?} gtk={:?} qt={:?} focus={:?}",
+            geom_any_of(&d232_foot_key),
+            geom_any_of(&d232_gtk_key),
+            geom_any_of(&d232_qt_key),
+            sess.status().get("wm_focus")
+        )
+    });
+    wait_quiet(&sess, "D232 scrolling state quiet before recovery");
+
+    // Worker SIGKILL preserves the scrolling layout, mode and focus.
+    let d232_pre = wait_quiet(&sess, "D232 pre-kill quiet");
+    let d232_pre_epoch: u64 = d232_pre["epoch"].parse().expect("D232 pre epoch");
+    let d232_pre_layout = parse_wm_layout(&sess.status()).expect("D232 pre-kill layout");
+    let (_, d232_pre_pixels) = wait_stable_pixels(
+        &sess,
+        d232_pre_epoch,
+        STEP_BOUND,
+        |_| true,
+        "D232 pre-kill scrolling frame",
+    );
+    sess.kill_worker(Signal::KILL);
+    let d232_recovered = sess.wait_status(
+        |s| {
+            s.get("phase").is_some_and(|v| v == "running")
+                && s.get("epoch")
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .is_some_and(|v| v > d232_pre_epoch)
+                && s.get("restoring").is_some_and(|v| v == "0")
+                && s.get("in_flight").is_some_and(|v| v == "0")
+        },
+        STEP_BOUND,
+        "D232 worker recovery during scrolling",
+    );
+    assert_ne!(
+        d232_recovered["worker_pid"], d232_pre["worker_pid"],
+        "D232 worker pid must change"
+    );
+    assert_eq!(
+        parse_wm_layout(&d232_recovered).expect("D232 recovered layout"),
+        d232_pre_layout,
+        "D232 scrolling layout must be preserved across worker SIGKILL"
+    );
+    assert_eq!(
+        d232_tiled_layout("active").as_deref(),
+        Some("scrolling"),
+        "D232 hypr tiledLayout preserved across worker recovery"
+    );
+    let d232_post_epoch = sess.epoch();
+    let (_, d232_post_pixels) = wait_stable_pixels(
+        &sess,
+        d232_post_epoch,
+        STEP_BOUND,
+        |_| true,
+        "D232 recovered scrolling frame",
+    );
+    assert_eq!(
+        d232_post_pixels, d232_pre_pixels,
+        "D232 recovered scrolling frame must be byte-exact"
+    );
+    wait_focus(
+        &sess,
+        &d232_foot_key,
+        "D232 focus preserved across worker kill",
+    );
+    d232_foot.assert_alive("D232 foot after worker recovery");
+    assert!(lua.alive(), "D232 Lua adapter exited");
+    assert!(d210_hypr.alive(), "D232 hypr adapter exited");
+
+    // Lock/unlock preserves the scrolling layout mode and geometry.
+    let d232_lock_layout = parse_wm_layout(&sess.status()).expect("D232 pre-lock layout");
+    let mut d232_lock =
+        LockFixtureClient::connect(&sess.lock_socket_path, true).expect("D232 lock fixture");
+    d232_lock
+        .lock_and_commit(LOCK_COL, 320, 240, T)
+        .expect("D232 lock and commit");
+    d232_lock.wait_locked(T).expect("D232 locked event");
+    sess.wait_status(
+        |s| {
+            s.get("lock_phase").map(String::as_str) == Some("locked")
+                && s.get("locked").map(String::as_str) == Some("1")
+        },
+        T,
+        "D232 session locked",
+    );
+    assert_eq!(
+        d232_state_ws(1).as_deref(),
+        Some("1,1,3,scrolling"),
+        "D232 state preserves scrolling while locked"
+    );
+    d232_lock.unlock_and_destroy().expect("D232 unlock");
+    sess.wait_status(
+        |s| {
+            s.get("lock_phase").map(String::as_str) == Some("unlocked")
+                && s.get("locked").map(String::as_str) == Some("0")
+        },
+        T,
+        "D232 unlocked",
+    );
+    wait_focus(&sess, &d232_foot_key, "D232 focus restored after unlock");
+    wait_quiet(&sess, "D232 post-unlock quiet");
+    assert_eq!(
+        parse_wm_layout(&sess.status()).expect("D232 post-unlock layout"),
+        d232_lock_layout,
+        "D232 lock/unlock restores scrolling layout"
+    );
+    assert_eq!(
+        d232_tiled_layout("active").as_deref(),
+        Some("scrolling"),
+        "D232 hypr tiledLayout after unlock"
+    );
+
+    // Config reload retains the saved per-workspace scrolling mode via the
+    // load-time workspace rule in the real Lua adapter.
+    let d232_reloads = lua_log_count(&lua_log, "event install_ok reload=1");
+    let d232_before_reload = parse_wm_layout(&sess.status()).expect("D232 pre-reload layout");
+    lua.send_line("reload");
+    wait_until(
+        || lua_log_count(&lua_log, "event install_ok reload=1") > d232_reloads,
+        T,
+        "D232 reload with saved scrolling mode",
+    )
+    .expect("D232 reload with saved scrolling mode");
+    wait_until(
+        || {
+            d232_tiled_layout("active").as_deref() == Some("scrolling")
+                && d232_state_ws(1).as_deref() == Some("1,1,3,scrolling")
+        },
+        T,
+        "D232 scrolling mode retained across reload",
+    )
+    .expect("D232 scrolling mode retained across reload");
+    assert_eq!(
+        parse_wm_layout(&sess.status()).expect("D232 post-reload layout"),
+        d232_before_reload,
+        "D232 reload retains scrolling geometry"
+    );
+    wait_log_contains(
+        &lua_log,
+        "event workspace_rule layout=scrolling workspace=1",
+        "D232 reload replays saved workspace rule",
+    );
+
+    // Default layout change through the real stock script: busy workspace 1
+    // keeps its scrolling mode file while workspace 2 follows the new default.
+    let reply = run_script(&d210_default, &["scrolling"]);
+    assert!(
+        reply.success,
+        "D232 default scrolling failed: stdout={:?} stderr={:?}",
+        bounded(&reply.stdout),
+        bounded(&reply.stderr)
+    );
+    wait_until(
+        || {
+            d232_default_option().as_deref() == Some("scrolling")
+                && d232_tiled_layout("1").as_deref() == Some("scrolling")
+                && d232_state_ws(2).as_deref() == Some("2,0,0,scrolling")
+                && d232_state_ws(1).as_deref() == Some("1,1,3,scrolling")
+        },
+        T,
+        "D232 default scrolling propagates to unoverridden workspace",
+    )
+    .unwrap_or_else(|e| {
+        panic!(
+            "{e}; option={:?} ws2={:?} ws1={:?}",
+            d232_default_option(),
+            d232_state_ws(2),
+            d232_state_ws(1)
+        )
+    });
+    let cur_ws2 = run_script(&d210_current, &["2"]);
+    assert!(
+        cur_ws2.success && cur_ws2.stdout == "scrolling\n" && cur_ws2.stderr.is_empty(),
+        "D232 workspace 2 current query follows default scrolling: stdout={:?} stderr={:?}",
+        bounded(&cur_ws2.stdout),
+        bounded(&cur_ws2.stderr)
+    );
+    let def = run_script(&d210_default, &[]);
+    assert!(
+        def.success && def.stdout == "scrolling\n" && def.stderr.is_empty(),
+        "D232 default query scrolling: stdout={:?} stderr={:?}",
+        bounded(&def.stdout),
+        bounded(&def.stderr)
+    );
+    assert_eq!(
+        fs::read_to_string(d210_layout_dir.join("default.lua")).expect("D232 default file"),
+        "o.workspace_mode({ default = \"scrolling\" })\n"
+    );
+    let layout = parse_wm_layout(&sess.status()).expect("D232 layout before special");
+    assert_eq!(
+        layout.len(),
+        3,
+        "D232 three tiled windows remain before special test"
+    );
+
+    // Special workspace follows the scrolling default and keeps deterministic
+    // single-column geometry with the pinned gaps/border.
+    shortcut(&sess, MOD_SUPER, KEY_S);
+    wait_until(
+        || {
+            sess.status().get("wm_special_active").map(String::as_str) == Some("scratchpad")
+                && sess.status().get("wm_layout_policy").map(String::as_str) == Some("scrolling")
+        },
+        T,
+        "D232 scratchpad special with scrolling default",
+    )
+    .expect("D232 scratchpad special with scrolling default");
+    let mut d232_special = spawn_terminal_keys_app(
+        &sess,
+        &terminal_bin,
+        "d232-special-foot",
+        Some("d232-special-foot"),
+    );
+    wait_terminal_ready(&mut d232_special, APP_T);
+    let d232_special_entry = wait_window(&sess, "d232-special-foot", APP_T);
+    let d232_special_key = str_field(&d232_special_entry, "key").to_string();
+    wait_focus(&sess, &d232_special_key, "D232 special foot focused");
+    wait_until(
+        || geom_any_of(&d232_special_key) == Some((17, 12, 286, 216)),
+        APP_T,
+        "D232 special workspace scrolling geometry",
+    )
+    .expect("D232 special workspace scrolling geometry");
+    d232_special.terminate();
+    wait_until(
+        || {
+            sess.status().get("wm_windows").map(String::as_str) == Some("3")
+                && sess.status().get("wm_special_active").map(String::as_str) == Some("-")
+        },
+        APP_T,
+        "D232 special foot retired",
+    )
+    .expect("D232 special foot retired");
+
+    // Restore default dwindle: workspace 1 keeps its explicit scrolling file;
+    // workspace 2 returns to the default dwindle layout.
+    let reply = run_script(&d210_default, &["dwindle"]);
+    assert!(
+        reply.success,
+        "D232 default dwindle restore failed: stdout={:?} stderr={:?}",
+        bounded(&reply.stdout),
+        bounded(&reply.stderr)
+    );
+    wait_until(
+        || {
+            d232_default_option().as_deref() == Some("dwindle")
+                && d232_tiled_layout("1").as_deref() == Some("scrolling")
+                && d232_state_ws(2).as_deref() == Some("2,0,0,dwindle")
+                && d232_state_ws(1).as_deref() == Some("1,1,3,scrolling")
+        },
+        T,
+        "D232 default dwindle restore keeps explicit workspace mode",
+    )
+    .unwrap_or_else(|e| {
+        panic!(
+            "{e}; option={:?} ws2={:?} ws1={:?}",
+            d232_default_option(),
+            d232_state_ws(2),
+            d232_state_ws(1)
+        )
+    });
+    assert_eq!(
+        fs::read_to_string(&d210_mode_file).expect("D232 scrolling mode file retained"),
+        d232_mode_scrolling
+    );
+
+    // Switch back to dwindle through the stock toggle: mode file disappears
+    // and the deterministic dwindle tree is restored for the three windows.
+    let reply = run_script(&d210_toggle, &["dwindle"]);
+    assert!(
+        reply.success,
+        "D232 toggle dwindle failed: stdout={:?} stderr={:?}",
+        bounded(&reply.stdout),
+        bounded(&reply.stderr)
+    );
+    assert!(
+        !d210_mode_file.exists(),
+        "D232 dwindle toggle removes saved mode file when it matches default"
+    );
+    let cur = run_script(&d210_current, &[]);
+    assert!(
+        cur.success && cur.stdout == "dwindle\n",
+        "D232 current dwindle: stdout={:?} stderr={:?}",
+        bounded(&cur.stdout),
+        bounded(&cur.stderr)
+    );
+    wait_until(
+        || {
+            d232_tiled_layout("active").as_deref() == Some("dwindle")
+                && d232_state_ws(1).as_deref() == Some("1,1,3,dwindle")
+                && geom_any_of(&d232_gtk_key) == Some((12, 12, 141, 216))
+                && geom_any_of(&d232_qt_key) == Some((167, 12, 141, 101))
+                && geom_any_of(&d232_foot_key) == Some((167, 127, 141, 101))
+        },
+        T,
+        "D232 switch back to dwindle rebuilds deterministic tree",
+    )
+    .unwrap_or_else(|e| {
+        panic!(
+            "{e}; foot={:?} gtk={:?} qt={:?} state={}",
+            geom_any_of(&d232_foot_key),
+            geom_any_of(&d232_gtk_key),
+            geom_any_of(&d232_qt_key),
+            sess.ctl("omarchy-state")
+        )
+    });
+
+    // Floating toggle keeps the underlying tiled layout truthful (dwindle) and
+    // reports the stock floating mode from the saved file.
+    let reply = run_script(&d210_toggle, &["floating"]);
+    assert!(
+        reply.success,
+        "D232 toggle floating failed: stdout={:?} stderr={:?}",
+        bounded(&reply.stdout),
+        bounded(&reply.stderr)
+    );
+    assert_eq!(
+        fs::read_to_string(&d210_mode_file).expect("D232 floating mode file"),
+        d232_mode_floating
+    );
+    wait_until(
+        || {
+            d232_tiled_layout("active").as_deref() == Some("dwindle")
+                && check_window_state(
+                    &d232_foot_key,
+                    true,
+                    &["omarchy-mode-floated", "omarchy-floating-workspace"],
+                    true,
+                )
+                && check_window_state(
+                    &d232_gtk_key,
+                    true,
+                    &["omarchy-mode-floated", "omarchy-floating-workspace"],
+                    true,
+                )
+                && check_window_state(
+                    &d232_qt_key,
+                    true,
+                    &["omarchy-mode-floated", "omarchy-floating-workspace"],
+                    true,
+                )
+        },
+        APP_T,
+        "D232 floating mode claims all real windows with truthful dwindle tiledLayout",
+    )
+    .unwrap_or_else(|e| {
+        panic!(
+            "{e}; tiled={:?} state={}",
+            d232_tiled_layout("active"),
+            sess.ctl("omarchy-state")
+        )
+    });
+    let cur = run_script(&d210_current, &[]);
+    assert!(
+        cur.success && cur.stdout == "floating\n",
+        "D232 current floating: stdout={:?} stderr={:?}",
+        bounded(&cur.stdout),
+        bounded(&cur.stderr)
+    );
+
+    // Floating -> scrolling through the stock toggle retiles the claimed
+    // windows into deterministic scrolling columns.
+    let reply = run_script(&d210_toggle, &["scrolling"]);
+    assert!(
+        reply.success,
+        "D232 floating to scrolling failed: stdout={:?} stderr={:?}",
+        bounded(&reply.stdout),
+        bounded(&reply.stderr)
+    );
+    assert_eq!(
+        fs::read_to_string(&d210_mode_file).expect("D232 scrolling mode file rewritten"),
+        d232_mode_scrolling
+    );
+    wait_until(
+        || {
+            d232_tiled_layout("active").as_deref() == Some("scrolling")
+                && sess.status().get("wm_layout_policy").map(String::as_str) == Some("scrolling")
+                && [&d232_foot_key, &d232_gtk_key, &d232_qt_key]
+                    .iter()
+                    .all(|key| {
+                        check_window_state(
+                            key,
+                            false,
+                            &["omarchy-mode-floated", "omarchy-floating-workspace"],
+                            false,
+                        )
+                    })
+                && [&d232_foot_key, &d232_gtk_key, &d232_qt_key]
+                    .iter()
+                    .all(|key| geom_any_of(key).is_some_and(|g| g.2 == 133 && g.3 == 216))
+        },
+        APP_T,
+        "D232 floating to scrolling retiles all windows",
+    )
+    .unwrap_or_else(|e| {
+        panic!(
+            "{e}; tiled={:?} foot={:?} gtk={:?} qt={:?} state={}",
+            d232_tiled_layout("active"),
+            geom_any_of(&d232_foot_key),
+            geom_any_of(&d232_gtk_key),
+            geom_any_of(&d232_qt_key),
+            sess.ctl("omarchy-state")
+        )
+    });
+
+    d232_foot.terminate();
+    d232_gtk.terminate();
+    d232_qt.terminate();
+    wait_until(
+        || sess.status().get("wm_windows").map(String::as_str) == Some("0"),
+        APP_T,
+        "D232 clients retired",
+    )
+    .expect("D232 clients retired");
+    d210_hypr.terminate();
+    let _ = fs::remove_dir_all(&d210_layout_dir);
+    lines.push(format!(
+        "scenario=workspace_modes_scrolling result=PASS claim=pikes_only adapter=pikes-compat-lua+lua-5.5.1 hypr=pikes-compat-hypr real=gtk3-{gtk_version},qt6-{qt_version},foot-{foot_version} stock_toggle=scrolling->dwindle->floating->scrolling column_width=0.49 geometry_1=17,12,286x216 geometry_2=20,12,133x216+167,12,133x216 geometry_3=-124,12,133x216+23,12,133x216+170,12,133x216 focus_wrap=true swap=true resize_expand=17,12,233x216 resize_restore=true fullscreen=0,0,320x240 maximized=10,10,300x220 floating=55,42,209x156 tiled_restore=true group_slot=true group_cycle=true group_out=true worker_kill_layout_preserved=true frame_exact=true lock_restore=true reload_retention=true default_scrolling_ws2=true special_scrolling=17,12,286x216 default_dwindle_restore=true switch_dwindle=12,12,141x216+167,12,141x101+167,127,141x101 floating_tags=true tiled_layout_truthful=true ms={}",
+        t_scrolling.elapsed().as_millis()
+    ));
 
     // --- D11: bounded deferred window-rule placement with real dimensions (D213) ---
     let t_deferred = Instant::now();
@@ -13025,12 +13800,7 @@ fn working_day_manifest_parsing_and_validation_are_monotonic() {
     }
     // Disabled-by-default but stock-selectable capabilities remain required
     // deferred capabilities, never excluded/not-applicable.
-    for scenario in [
-        "window_blur",
-        "window_glassy_toggle",
-        "workspace_modes_scrolling",
-        "dock_glass_sync",
-    ] {
+    for scenario in ["window_blur", "window_glassy_toggle", "dock_glass_sync"] {
         let deferred = entry(scenario);
         assert_eq!(
             deferred.requirement, "deferred_capability",
@@ -13041,6 +13811,10 @@ fn working_day_manifest_parsing_and_validation_are_monotonic() {
             "stock-selectable {scenario} must not be excluded"
         );
     }
+    let scrolling = entry("workspace_modes_scrolling");
+    assert_eq!(scrolling.requirement, "required");
+    assert_eq!(scrolling.classification, "Implemented");
+    assert_eq!(scrolling.implementation, "Implemented");
 
     let fixture_manifest = "scenario\tmin_verdict\tcategory\trequirement\tclassification\timplementation\tenvironment\treason\n\
 blocked_one\tBLOCKED\texternal\texternal_environment\tEnvironment blocked\tPartial\tEnvironment blocked\tabsent tool\n\

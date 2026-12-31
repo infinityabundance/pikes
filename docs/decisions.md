@@ -18705,3 +18705,48 @@ Omarchy edit, no diagnose schema change (`field_count=76`), no minification.
   `usability-court-1798679868` PASS; `lock-court-1798679881` 4/0;
   `lua-adapter-court-1798679886` 7/0; `budget-1798679907` PASS;
   `footprint-1798679924` `budget_verdict=yes`.
+
+## D232 — Bounded truthful stock scrolling workspace layout (D222 §D item 10 / D211 P1 scrolling)
+
+- **Decision.** Replace the explicit `WorkspaceMode::Scrolling` refusal with a
+  bounded, authority-owned scrolling tiled layout matching the pinned Omarchy
+  0.57.2 stock selectable flow (`looknfeel.lua` column_width 0.49,
+  `workspace-modes.lua` workspace/default rules, toggle/current/default
+  scripts). The authority exposes only generic `WorkspaceLayout::{Dwindle,
+  Scrolling}` plus per-workspace overrides and a bounded
+  `scrolling_column_width` (default 4900, config 0.10..=1.00 fixed-point);
+  Hyprland/Lua syntax remains external. New windows become fitted columns
+  after the focused column, 2+ columns use `column_width` of usable width,
+  one column spans full usable width (`fullscreen_on_one_column=true`),
+  centering/fit camera offset and horizontal-primary gaps are deterministic,
+  focus left/right wraps/fits, up/down stays within a column, stock
+  swap/resize/fullscreen/maximized/floating/group/special interactions work,
+  and layout switches rebuild deterministically. Dwindle/floating fixtures are
+  byte-exact unchanged.
+- **Alternatives / risk / reverse.** Rejected: faking `tiledLayout=scrolling`
+  while keeping dwindle geometry, evaluating arbitrary Lua in the authority,
+  or claiming full Hyprland scrolling parity without gestures/layoutmsg/options
+  or a live differential reference. Risk is limited to the new layout state
+  paths; reverse by restoring the refusal and reverting `WorkspaceLayout`
+  geometry/config/wire/state extensions. Remaining gaps are explicit: no live
+  differential Hyprland reference, no gestures/consume/expel/promote/colresize/
+  explicit column-width list/follow/focus-fit/row-height options, no tiled
+  pointer drag-resize, and no non-covering fullscreen strip geometry.
+- **Adapter/control/state.** Closed control commands
+  `omarchy-workspace-layout N dwindle|scrolling` and
+  `omarchy-default-layout dwindle|scrolling`; shim closed runtime
+  `workspace_rule` scrolling and exact `hl.config general.layout`, load-time
+  `workspace_layout` reporting, atomic install `wl`/config lines with reset on
+  reload, truthful action counts/`ok`; `workspace_entry` fourth layout field
+  (legacy 3-field accepted as dwindle), signed off-screen window coordinates,
+  Hypr `tiledLayout`/`getoption general:layout`, status current/default layout
+  and column width. No Hyprland/Lua syntax in authority, no new crate,
+  diagnose schema unchanged (`field_count=76`), no minification/stock edits.
+- **Tests.** Authority unit geometry/transitions (including odd rounding);
+  protocol/state/install/control tests; real pinned config + Lua 5.5.1 +
+  Hypr shim + real GTK3/Qt6/foot `working-day-court`
+  `workspace_modes_scrolling` promoted from honest SKIP to PASS
+  (stock scrolling/dwindle/floating flow, exact geometries, focus/swap/resize,
+  fullscreen/maximized/floating/group/special, worker SIGKILL, lock/unlock,
+  reload retention/reset, truthful Hypr JSON). See contracts §128 and evidence
+  D232.

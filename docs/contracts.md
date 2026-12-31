@@ -14910,3 +14910,102 @@ IPC request coverage baseline (D224)
   `perf-baseline` remains unchanged. No DMA-BUF/hardware/DRM/scanout or
   paired-Hyprland claim is made; see D25–D29/D231 for the BLOCKED hardware and
   DMA-BUF blockers.
+
+## 128. Stock scrolling workspace layout (D232)
+
+- **Pinned research (verified vs inferred).** Verified from the pinned Omarchy
+  config/scripts (`looknfeel.lua` `general.layout=dwindle`,
+  `scrolling.column_width=0.49`; `workspace-modes.lua` per-workspace
+  `hl.workspace_rule({workspace, layout=...})` and default
+  `hl.config({general={layout=...}})`; `omarchy-hyprland-workspace-layout-
+  toggle/current/default`; state files under
+  `$XDG_STATE_HOME/omarchy/workspace-layouts`) and pinned Hyprland 0.57.2
+  source (`ScrollingAlgorithm.cpp`, `ScrollTapeController.cpp`,
+  `ConfigValues.cpp`): columns of width `column_width` times usable width,
+  `fullscreen_on_one_column=true` by default, new target as a new column after
+  the focused column, fit/center camera offset on new/focused columns, stacked
+  targets in a column sharing height, horizontal-primary gap rules, relative
+  resize bounds (column 0.05..1.0, row min 0.10), focus wrap defaults
+  (`wrap_focus=true`, no-focus fallback within column). Inferred/not verified
+  live: no live Hyprland differential reference is authorized; animation,
+  gestures and advanced options are not claimed. The authority implements a
+  bounded deterministic subset, not full Hyprland scrolling parity.
+- **Authority model.** `WorkspaceLayout::{Dwindle,Scrolling}` (`dwindle`
+  default); per-workspace explicit override for normal workspaces 1..10 (special
+  workspaces follow the session default); `WmConfig.scrolling_column_width`
+  fixed-point 1/10,000 default 4,900 (0.49), adapter config accepts decimal
+  values `0.10..=1.00` (exactly 1..4 fractional digits; invalid/out-of-range
+  rejected `invalid_config`); runtime resize ratio clamps 0.05..=1.00
+  (`500..=10000`). Dwindle state/tree/geometry/fixtures are unchanged
+  byte-exactly. Layout switches rebuild deterministically: dwindle->scrolling
+  makes one column per tree leaf; scrolling->dwindle reinserts column targets
+  in order through the existing dwindle split rules. `layout_equal` includes
+  default/override/layout/columns/offset/config.
+- **Deterministic geometry.** Usable work area = usable output minus
+  `gaps_out` (qconsole special uses its existing panel and zero gaps/border).
+  With `fullscreen_on_one_column=true`, one column spans full usable width;
+  with 2+ columns each strip width is `round? work.width * column.width /
+  10000` in exact f64 used for layout. Effective camera offset: 0 for one
+  column; centered `round((maxExtent-usableWidth)/2)` (negative right shift)
+  when total extent fits; otherwise stored offset clamped to
+  `[0, maxExtent-usableWidth]` (negative stored resets to 0 per fit method);
+  `fitCol` clamps stored offset to `[start-usableWidth+size, start]` and
+  centers if wider; mapping new columns and dispatch directional focus fit the
+  new/focused column; removals reset offset to 0. Targets stack vertically in
+  column order with height fractions summing 1,000,000. Scrolling horizontal-
+  primary gaps: left/right `gaps_in` always apply; top/bottom `gaps_in` apply
+  only between stacked targets (outer column top/bottom edges get none); leaf
+  boxes use `CBox`-style edge rounding and `border_size` inset. At 320x240,
+  `gaps_in=5`, `gaps_out=10`, `border=2`, `column_width=0.49`: one window
+  `17,12,286x216`; two sequential windows (centered) `20,12,133x216` and
+  `167,12,133x216`; three sequential windows (new col fit offset 141)
+  `-124,12,133x216`, `23,12,133x216`, `170,12,133x216`; odd 321x241 zero
+  gaps/border two columns `3,0,157x241` and `160,0,158x241`.
+- **Interactions.** New tiled windows create a new column after the focused
+  column (append if none) and fit it; groups replace the active target in its
+  column slot; swapping left/right exchanges target slots in adjacent columns
+  and up/down swaps stacked targets without wrapping; focus left/right wraps
+  columns and up/down wraps within the column (single-target column stays
+  unchanged), fitting before focusability/visibility; stock relative resize
+  (`SUPER+code:20/21`) expands/shrinks the focused column width and adjusts
+  adjacent stacked row fractions bounded by min row height; fullscreen uses
+  the full output, maximized the work area, floating removes/reinserts the
+  window as a fitted column; special workspaces follow default layout;
+  visibility/remove/focus fallback/lock state are authority-owned.
+- **Adapter/control flow.** Closed authority commands
+  `omarchy-workspace-layout N dwindle|scrolling` and
+  `omarchy-default-layout dwindle|scrolling` apply typed `WmCommand::
+  SetWorkspaceLayout/SetDefaultLayout` with truthful `ok wm-...`/bounded usage/
+  validation replies. `hl_shim.lua` accepts the exact closed runtime shapes
+  `hl.workspace_rule({workspace="N",layout="dwindle"|"scrolling"})` and exact
+  `hl.config({general={layout="dwindle"|"scrolling"}})` (other runtime configs
+  remain ignored/counted), load-time layout rules emit closed `workspace_layout`
+  records, and protocol translation encodes atomic adapter install
+  `cfg general.layout`, `cfg scrolling.column_width`, and `wl N layout` lines.
+  Install/reset atomically replaces the default layout and explicit workspace
+  override map (so saved workspace-layout files reload-retain and removed ones
+  reset), with bounded validation (`wl` slot 1..10, layout enum, duplicate/
+  invalid lines rejected, <=10 entries). Runtime workspace rule/config actions
+  call the authority control command and record accepted/rejected/uncertain
+  counts truthfully; eval returns `ok` only when applied. `omarchy-state`
+  `workspace_entry` carries a fourth layout label (legacy 3-field fixtures
+  parse as dwindle), window coordinates accept signed off-screen scrolling
+  positions, Hypr JSON `tiledLayout` uses the workspace entry layout (default in
+  `getoption general:layout`), and status reports current `wm_layout_policy`,
+  `wm_default_layout` and `wm_scrolling_column_width`. No Hyprland/Lua syntax
+  enters the authority; no new crate/dependency or diagnose schema field
+  (`field_count=76`).
+- **Verification and non-claims.** Unit oracles cover geometry (including odd
+  rounding), focus wrap/swap/resize, fullscreen/floating/group/special, config
+  and wire parsing, state signed coordinates/tiledLayout, and control/install
+  truth. Real-consumer `workspace_modes_scrolling` PASS in
+  `working-day-court` uses unmodified pinned config + Lua 5.5.1 + Hypr shim +
+  real GTK3/Qt6/foot windows: stock toggle selection/reload retention/default
+  propagation/reset/switch back dwindle/floating/scrolling, exact geometries,
+  focus/swap/resize/fullscreen/maximized/floating/group/special, worker
+  SIGKILL layout/frame preservation, lock/unlock restore and truthful
+  `tiledLayout`. Non-claims: no live Hyprland differential reference; gestures,
+  layoutmsg consume/expel/promote/colresize, explicit column-width lists,
+  follow/focus-fit/follow-min-visible/direction/animation options, tiled
+  pointer drag-resize and non-covering fullscreen strip geometry are bounded
+  gaps; this is not full Hyprland scrolling parity.

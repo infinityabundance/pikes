@@ -49,12 +49,12 @@ use rustix::process::geteuid;
 use protocol::{
     decode_callback_target, encode_install_with_env_reload, encode_policy_result,
     parse_eval_request, parse_hello_response, parse_install_error, parse_install_response,
-    parse_policy_request, parse_reload_request, parse_runtime_action, parse_runtime_env,
-    parse_runtime_invoked, parse_runtime_on, parse_runtime_rule, parse_runtime_timer,
-    parse_runtime_workspace_rule_dwindle, parse_shim_output, parse_stage_response, translate,
-    AckOutcome, AliasBook, DispatchLookup, EvalRequest, InstallResponse, InvokedStatus,
-    RuntimeAction, ShimTimer, Translation, WorkspaceMode, HELLO_LINE, MAX_ACTION_TOKEN,
-    MAX_CONFIG_BYTES, MAX_SHIM_OUTPUT_BYTES, MAX_TIMERS,
+    parse_policy_request, parse_reload_request, parse_runtime_action, parse_runtime_config_layout,
+    parse_runtime_env, parse_runtime_invoked, parse_runtime_on, parse_runtime_rule,
+    parse_runtime_timer, parse_runtime_workspace_rule_layout, parse_shim_output,
+    parse_stage_response, translate, AckOutcome, AliasBook, DispatchLookup, EvalRequest,
+    InstallResponse, InvokedStatus, RuntimeAction, ShimTimer, Translation, HELLO_LINE,
+    MAX_ACTION_TOKEN, MAX_CONFIG_BYTES, MAX_SHIM_OUTPUT_BYTES, MAX_TIMERS,
 };
 
 const HL_SHIM: &str = include_str!("../compat_adapter/hl_shim.lua");
@@ -1346,6 +1346,73 @@ impl Adapter {
         ActionClass::Accepted
     }
 
+    fn forward_workspace_layout(&mut self, workspace: u32, layout: &'static str) -> ActionClass {
+        if self.locked_now() {
+            self.logger.log(&format!(
+                "event workspace_rule result=rejected reason=locked layout={layout} workspace={workspace}"
+            ));
+            return ActionClass::Rejected;
+        }
+        let command = format!("omarchy-workspace-layout {workspace} {layout}");
+        match ctl::ctl_request_bounded(&self.opts.runtime_dir, &command, ACTION_CTL_TIMEOUT) {
+            Ok(response) if response.starts_with("ok") => {
+                self.logger.log(&format!(
+                    "event workspace_rule layout={layout} workspace={workspace}"
+                ));
+                if let Some(updated) = self.fetch_snapshot() {
+                    self.last_snapshot = Some(updated);
+                }
+                ActionClass::Accepted
+            }
+            Ok(_) => {
+                self.logger.log(&format!(
+                    "event workspace_rule result=rejected layout={layout} workspace={workspace}"
+                ));
+                ActionClass::Rejected
+            }
+            Err(reason) => {
+                self.logger.log(&format!(
+                    "event workspace_rule result=error reason={} layout={layout} workspace={workspace}",
+                    runtime_reason(reason)
+                ));
+                ActionClass::Uncertain
+            }
+        }
+    }
+
+    fn forward_default_layout(&mut self, layout: &'static str) -> ActionClass {
+        if self.locked_now() {
+            self.logger.log(&format!(
+                "event config_layout result=rejected reason=locked layout={layout}"
+            ));
+            return ActionClass::Rejected;
+        }
+        let command = format!("omarchy-default-layout {layout}");
+        match ctl::ctl_request_bounded(&self.opts.runtime_dir, &command, ACTION_CTL_TIMEOUT) {
+            Ok(response) if response.starts_with("ok") => {
+                self.logger
+                    .log(&format!("event config_layout result=ok layout={layout}"));
+                if let Some(updated) = self.fetch_snapshot() {
+                    self.last_snapshot = Some(updated);
+                }
+                ActionClass::Accepted
+            }
+            Ok(_) => {
+                self.logger.log(&format!(
+                    "event config_layout result=rejected layout={layout}"
+                ));
+                ActionClass::Rejected
+            }
+            Err(reason) => {
+                self.logger.log(&format!(
+                    "event config_layout result=error reason={} layout={layout}",
+                    runtime_reason(reason)
+                ));
+                ActionClass::Uncertain
+            }
+        }
+    }
+
     fn forward_window_action(&mut self, action: RuntimeAction) -> ActionClass {
         if self.locked_now() {
             self.logger
@@ -1439,13 +1506,6 @@ impl Adapter {
         };
         let EvalRequest::WorkspaceMode { workspace, mode } = request;
         let mode_token = mode.as_str();
-        if mode == WorkspaceMode::Scrolling {
-            self.logger.log(&format!(
-                "event workspace_mode result=rejected reason=unsupported_layout workspace={workspace} mode={mode_token}"
-            ));
-            self.eval_respond("err unsupported_layout");
-            return;
-        }
         if !self.runtime.as_ref().is_some_and(|runtime| runtime.alive) {
             self.logger.log(&format!(
                 "event workspace_mode result=rejected reason=runtime_unavailable workspace={workspace} mode={mode_token}"
@@ -2143,11 +2203,28 @@ impl Adapter {
                 .log(&format!("event window_rule_rejected reason={reason}"));
             return;
         }
-        if line.starts_with("workspace_rule_dwindle ") {
-            match parse_runtime_workspace_rule_dwindle(line) {
-                Ok(workspace) => self.logger.log(&format!(
-                    "event workspace_rule layout=dwindle workspace={workspace}"
-                )),
+        if line.starts_with("workspace_rule_dwindle ")
+            || line.starts_with("workspace_rule_scrolling ")
+        {
+            match parse_runtime_workspace_rule_layout(line) {
+                Ok((workspace, layout)) => {
+                    let class = self.forward_workspace_layout(workspace, layout);
+                    if let Some(call) = runtime.pending_call.as_mut() {
+                        call.counts.record(class);
+                    }
+                }
+                Err(_) => self.logger.log("event runtime_protocol_error"),
+            }
+            return;
+        }
+        if line.starts_with("config_layout ") {
+            match parse_runtime_config_layout(line) {
+                Ok(layout) => {
+                    let class = self.forward_default_layout(layout);
+                    if let Some(call) = runtime.pending_call.as_mut() {
+                        call.counts.record(class);
+                    }
+                }
                 Err(_) => self.logger.log("event runtime_protocol_error"),
             }
             return;

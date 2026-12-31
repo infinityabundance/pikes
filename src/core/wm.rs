@@ -232,8 +232,51 @@ impl TileRect {
     }
 }
 
+/// Closed authority tiled-layout selection per workspace. Floating remains a
+/// per-window state (pinned Omarchy floats whole workspaces by floating/tagging
+/// windows, not via a tiled layout).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub enum WorkspaceLayout {
+    #[default]
+    Dwindle,
+    Scrolling,
+}
+
+impl WorkspaceLayout {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Dwindle => "dwindle",
+            Self::Scrolling => "scrolling",
+        }
+    }
+
+    pub fn from_label(label: &str) -> Option<Self> {
+        match label {
+            "dwindle" => Some(Self::Dwindle),
+            "scrolling" => Some(Self::Scrolling),
+            _ => None,
+        }
+    }
+
+    pub const ALL: &'static [WorkspaceLayout] = &[Self::Dwindle, Self::Scrolling];
+}
+
+/// Fixed-point scrolling column width ratio (1/10000). Pinned Hyprland
+/// `scrolling:column_width` defaults to 0.5; pinned Omarchy config sets 0.49.
+/// Configuration validation accepts 0.10..=1.00 (`1000..=10000`).
+pub const SCROLLING_WIDTH_SCALE: u32 = 10_000;
+pub const DEFAULT_SCROLLING_COLUMN_WIDTH: u32 = 4_900;
+pub const MIN_SCROLLING_CONFIG_WIDTH: u32 = 1_000;
+pub const MAX_SCROLLING_COLUMN_WIDTH: u32 = 10_000;
+/// Pinned Hyprland scrolling runtime resize floor (`MIN_COLUMN_WIDTH = 0.05`).
+pub const MIN_SCROLLING_WIDTH: u32 = 500;
+/// Per-column target height fractions sum to 1,000,000; stacked targets keep
+/// at least 10% height (`MIN_ROW_HEIGHT`).
+const SCROLL_TARGET_SCALE: u32 = 1_000_000;
+const MIN_SCROLL_ROW_HEIGHT: u32 = 100_000;
+
 /// Pure WM style/configuration (closed minimal surface shared with the
-/// external Lua adapter). Layout is always deterministic dwindle.
+/// external Lua adapter).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct WmConfig {
     pub gaps_in: u32,
@@ -247,6 +290,8 @@ pub struct WmConfig {
     pub resize_on_border: bool,
     pub extend_border_grab_area: u32,
     pub drag_threshold: u32,
+    /// Default scrolling column width for newly created columns.
+    pub scrolling_column_width: u32,
 }
 
 impl Default for WmConfig {
@@ -260,6 +305,7 @@ impl Default for WmConfig {
             resize_on_border: false,
             extend_border_grab_area: 15,
             drag_threshold: 0,
+            scrolling_column_width: DEFAULT_SCROLLING_COLUMN_WIDTH,
         }
     }
 }
@@ -394,6 +440,16 @@ impl DwindleNode {
         match self {
             Self::Leaf(k) => Some(*k),
             Self::Split { first, .. } => first.first_leaf(),
+        }
+    }
+
+    fn collect_leaves(&self, out: &mut Vec<SurfaceKey>) {
+        match self {
+            Self::Leaf(k) => out.push(*k),
+            Self::Split { first, second, .. } => {
+                first.collect_leaves(out);
+                second.collect_leaves(out);
+            }
         }
     }
 
@@ -697,6 +753,11 @@ pub enum WmCommand {
         window: Option<SurfaceKey>,
         mode: FullscreenMode,
     },
+    SetWorkspaceLayout {
+        workspace: usize,
+        layout: WorkspaceLayout,
+    },
+    SetDefaultLayout(WorkspaceLayout),
     TagWindow {
         window: Option<SurfaceKey>,
         add: bool,
@@ -874,6 +935,20 @@ struct WindowGroup {
     active: SurfaceKey,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ScrollTarget {
+    key: SurfaceKey,
+    /// Height fraction in 1/1,000,000 of the column's usable height.
+    size: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ScrollColumn {
+    /// Column width ratio in 1/10,000 of the work-area width.
+    width: u32,
+    targets: Vec<ScrollTarget>,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct Workspace {
     /// Stable bottom-to-top window order (map order, modified by swap/move).
@@ -882,6 +957,16 @@ struct Workspace {
     focused: Option<SurfaceKey>,
     /// Binary dwindle tree for non-floating windows on this workspace.
     tree: Option<DwindleNode>,
+    /// Effective tiled layout for this workspace.
+    layout: WorkspaceLayout,
+    /// Explicit per-workspace layout override (`None` follows the session
+    /// default layout). Special workspaces never carry an override.
+    layout_override: Option<WorkspaceLayout>,
+    /// Deterministic scrolling columns when `layout == Scrolling`.
+    scroll_columns: Vec<ScrollColumn>,
+    /// Camera offset in pixels (positive scrolls content left; fit/center
+    /// adjustments are deterministic and animation-free).
+    scroll_offset: i32,
     /// Bounded active window groups on this workspace.
     groups: Vec<WindowGroup>,
 }
@@ -897,7 +982,8 @@ impl Workspace {
         self.group_index(key)
             .is_some_and(|index| self.groups[index].active != key)
     }
-    fn insert_tiled(&mut self, key: SurfaceKey, hint: Option<SurfaceKey>, work: TileRect) {
+
+    fn insert_dwindle(&mut self, key: SurfaceKey, hint: Option<SurfaceKey>, work: TileRect) {
         let Some(tree) = self.tree.take() else {
             self.tree = Some(DwindleNode::Leaf(key));
             return;
@@ -919,10 +1005,197 @@ impl Workspace {
         });
     }
 
-    fn remove_tiled(&mut self, key: SurfaceKey) {
-        if let Some(tree) = self.tree.take() {
-            self.tree = tree.remove_leaf(key);
+    fn scroll_find(&self, key: SurfaceKey) -> Option<(usize, usize)> {
+        for (ci, column) in self.scroll_columns.iter().enumerate() {
+            if let Some(ti) = column.targets.iter().position(|target| target.key == key) {
+                return Some((ci, ti));
+            }
         }
+        None
+    }
+
+    fn scroll_contains(&self, key: SurfaceKey) -> bool {
+        self.scroll_find(key).is_some()
+    }
+
+    fn scroll_widths(&self, usable_w: f64) -> Vec<f64> {
+        if self.scroll_columns.len() == 1 {
+            return vec![usable_w];
+        }
+        self.scroll_columns
+            .iter()
+            .map(|column| usable_w * f64::from(column.width) / f64::from(SCROLLING_WIDTH_SCALE))
+            .collect()
+    }
+
+    /// Pinned scrolling `fitCol`: keep the focused/new column within the
+    /// viewport, clamping the camera offset deterministically.
+    fn scroll_fit_col(&mut self, column: usize, usable_w: f64) {
+        if usable_w <= 0.0 || column >= self.scroll_columns.len() {
+            self.scroll_offset = 0;
+            return;
+        }
+        let widths = self.scroll_widths(usable_w);
+        let start: f64 = widths[..column].iter().sum();
+        let size = widths[column];
+        let lo = start - usable_w + size;
+        let hi = start;
+        let old = f64::from(self.scroll_offset);
+        let next = if lo > hi {
+            start - (usable_w - size) / 2.0
+        } else {
+            old.clamp(lo, hi)
+        };
+        self.scroll_offset = next.round() as i32;
+    }
+
+    fn insert_scroll_column(
+        &mut self,
+        key: SurfaceKey,
+        hint: Option<SurfaceKey>,
+        work: TileRect,
+        width: u32,
+    ) {
+        let index = if self.scroll_columns.is_empty() {
+            0
+        } else {
+            hint.and_then(|key| self.scroll_find(key).map(|(ci, _)| ci + 1))
+                .unwrap_or(self.scroll_columns.len())
+        };
+        self.scroll_columns.insert(
+            index,
+            ScrollColumn {
+                width: width.clamp(MIN_SCROLLING_WIDTH, MAX_SCROLLING_COLUMN_WIDTH),
+                targets: vec![ScrollTarget {
+                    key,
+                    size: SCROLL_TARGET_SCALE,
+                }],
+            },
+        );
+        self.scroll_fit_col(index, f64::from(work.width));
+    }
+
+    fn insert_tiled(
+        &mut self,
+        key: SurfaceKey,
+        hint: Option<SurfaceKey>,
+        work: TileRect,
+        scroll_width: u32,
+    ) {
+        match self.layout {
+            WorkspaceLayout::Dwindle => self.insert_dwindle(key, hint, work),
+            WorkspaceLayout::Scrolling => self.insert_scroll_column(key, hint, work, scroll_width),
+        }
+    }
+
+    fn remove_tiled(&mut self, key: SurfaceKey) {
+        match self.layout {
+            WorkspaceLayout::Dwindle => {
+                if let Some(tree) = self.tree.take() {
+                    self.tree = tree.remove_leaf(key);
+                }
+            }
+            WorkspaceLayout::Scrolling => {
+                if let Some((ci, ti)) = self.scroll_find(key) {
+                    self.scroll_columns[ci].targets.remove(ti);
+                    if self.scroll_columns[ci].targets.is_empty() {
+                        self.scroll_columns.remove(ci);
+                    }
+                    self.scroll_offset = 0;
+                }
+            }
+        }
+    }
+
+    fn replace_tiled(&mut self, old: SurfaceKey, new: SurfaceKey) {
+        match self.layout {
+            WorkspaceLayout::Dwindle => {
+                if let Some(tree) = self.tree.take() {
+                    self.tree = Some(tree.replace_leaf(old, new));
+                }
+            }
+            WorkspaceLayout::Scrolling => self.scroll_replace(old, new),
+        }
+    }
+
+    fn contains_tiled(&self, key: SurfaceKey) -> bool {
+        match self.layout {
+            WorkspaceLayout::Dwindle => self.tree.as_ref().is_some_and(|tree| tree.contains(key)),
+            WorkspaceLayout::Scrolling => self.scroll_contains(key),
+        }
+    }
+
+    fn first_tiled(&self) -> Option<SurfaceKey> {
+        match self.layout {
+            WorkspaceLayout::Dwindle => self.tree.as_ref().and_then(DwindleNode::first_leaf),
+            WorkspaceLayout::Scrolling => self
+                .scroll_columns
+                .iter()
+                .flat_map(|column| column.targets.iter())
+                .map(|target| target.key)
+                .next(),
+        }
+    }
+
+    fn scroll_replace(&mut self, old: SurfaceKey, new: SurfaceKey) {
+        if let Some((ci, ti)) = self.scroll_find(old) {
+            self.scroll_columns[ci].targets[ti].key = new;
+        }
+    }
+
+    fn scroll_swap_targets(&mut self, a: SurfaceKey, b: SurfaceKey) {
+        let (Some((ca, ta)), Some((cb, tb))) = (self.scroll_find(a), self.scroll_find(b)) else {
+            return;
+        };
+        let key_a = self.scroll_columns[ca].targets[ta].key;
+        let key_b = self.scroll_columns[cb].targets[tb].key;
+        self.scroll_columns[ca].targets[ta].key = key_b;
+        self.scroll_columns[cb].targets[tb].key = key_a;
+    }
+
+    fn scroll_resize(&mut self, key: SurfaceKey, dx: i32, dy: i32, work: TileRect) -> bool {
+        let Some((ci, ti)) = self.scroll_find(key) else {
+            return false;
+        };
+        let mut changed = false;
+        if dx != 0 && work.width > 0 {
+            // Pinned stock keyboard resize uses negative x to expand leftwards
+            // (SUPER+code:20) and positive x to shrink (SUPER+code:21).
+            let change = (-f64::from(dx) * f64::from(SCROLLING_WIDTH_SCALE) / f64::from(work.width))
+                .round() as i64;
+            let column = &mut self.scroll_columns[ci];
+            let updated = (i64::from(column.width) + change).clamp(
+                i64::from(MIN_SCROLLING_WIDTH),
+                i64::from(MAX_SCROLLING_COLUMN_WIDTH),
+            ) as u32;
+            if updated != column.width {
+                column.width = updated;
+                changed = true;
+            }
+        }
+        if dy != 0 && work.height > 0 {
+            let column = &mut self.scroll_columns[ci];
+            let count = column.targets.len();
+            if count > 1 {
+                let neighbor = if ti + 1 < count { ti + 1 } else { ti - 1 };
+                let change = (f64::from(dy) * f64::from(SCROLL_TARGET_SCALE)
+                    / f64::from(work.height))
+                .round() as i64;
+                if change != 0 {
+                    let current = i64::from(column.targets[ti].size);
+                    let other = i64::from(column.targets[neighbor].size);
+                    let total = current + other;
+                    let min = i64::from(MIN_SCROLL_ROW_HEIGHT).min(total / 2);
+                    let updated = (current + change).clamp(min, total - min);
+                    if updated != current {
+                        column.targets[ti].size = updated as u32;
+                        column.targets[neighbor].size = (total - updated) as u32;
+                        changed = true;
+                    }
+                }
+            }
+        }
+        changed
     }
 }
 
@@ -955,6 +1228,7 @@ pub struct Wm {
     /// also be consumed instead of leaking to the focused client.
     consumed_keys: BTreeSet<u32>,
     config: WmConfig,
+    default_layout: WorkspaceLayout,
     layout_version: u64,
     layout_cache: RefCell<Option<LayoutCache>>,
     layout_recomputes: Cell<u64>,
@@ -978,6 +1252,7 @@ impl Wm {
             windows: BTreeMap::new(),
             consumed_keys: BTreeSet::new(),
             config: WmConfig::default(),
+            default_layout: WorkspaceLayout::Dwindle,
             layout_version: 0,
             layout_cache: RefCell::new(None),
             layout_recomputes: Cell::new(0),
@@ -989,8 +1264,200 @@ impl Wm {
         self.config
     }
 
+    /// Global default tiled layout (pinned `general:layout`).
     pub fn layout_label(&self) -> &'static str {
-        "dwindle"
+        self.default_layout.label()
+    }
+
+    pub fn default_layout(&self) -> WorkspaceLayout {
+        self.default_layout
+    }
+
+    /// Effective tiled layout of one workspace slot (special workspaces follow
+    /// the session default).
+    pub fn workspace_layout_label(&self, workspace: usize) -> &'static str {
+        self.workspaces
+            .get(workspace)
+            .map(|ws| ws.layout.label())
+            .unwrap_or(self.default_layout.label())
+    }
+
+    /// Effective tiled layout of the displayed workspace (status policy).
+    pub fn current_layout_label(&self) -> &'static str {
+        self.workspace_layout_label(self.effective_workspace())
+    }
+
+    /// Explicit per-workspace layout overrides keyed by zero-based normal slot.
+    pub fn workspace_layout_overrides(&self) -> BTreeMap<usize, WorkspaceLayout> {
+        let mut out = BTreeMap::new();
+        for (workspace, ws) in self.workspaces.iter().enumerate().take(WORKSPACE_COUNT) {
+            if let Some(layout) = ws.layout_override {
+                out.insert(workspace, layout);
+            }
+        }
+        out
+    }
+
+    fn switch_workspace_layout_in(
+        &mut self,
+        workspace: usize,
+        new_layout: WorkspaceLayout,
+        area: TileRect,
+    ) {
+        let Some(ws) = self.workspaces.get(workspace) else {
+            return;
+        };
+        if ws.layout == new_layout {
+            return;
+        }
+        let old_layout = ws.layout;
+        let focused = ws.focused;
+        let work = self.workspace_work_area(workspace, area);
+        let scroll_width = self.config.scrolling_column_width;
+        match (old_layout, new_layout) {
+            (WorkspaceLayout::Dwindle, WorkspaceLayout::Scrolling) => {
+                let mut keys = Vec::new();
+                if let Some(tree) = self.workspaces[workspace].tree.as_ref() {
+                    tree.collect_leaves(&mut keys);
+                }
+                let Some(ws) = self.workspaces.get_mut(workspace) else {
+                    return;
+                };
+                ws.tree = None;
+                ws.scroll_columns.clear();
+                ws.scroll_offset = 0;
+                ws.layout = WorkspaceLayout::Scrolling;
+                for key in keys {
+                    ws.scroll_columns.push(ScrollColumn {
+                        width: scroll_width.clamp(MIN_SCROLLING_WIDTH, MAX_SCROLLING_COLUMN_WIDTH),
+                        targets: vec![ScrollTarget {
+                            key,
+                            size: SCROLL_TARGET_SCALE,
+                        }],
+                    });
+                }
+                if let Some(key) = focused {
+                    if let Some((ci, _)) = ws.scroll_find(key) {
+                        ws.scroll_fit_col(ci, f64::from(work.width));
+                    }
+                }
+            }
+            (WorkspaceLayout::Scrolling, WorkspaceLayout::Dwindle) => {
+                let keys: Vec<SurfaceKey> = self.workspaces[workspace]
+                    .scroll_columns
+                    .iter()
+                    .flat_map(|column| column.targets.iter().map(|target| target.key))
+                    .collect();
+                let Some(ws) = self.workspaces.get_mut(workspace) else {
+                    return;
+                };
+                ws.scroll_columns.clear();
+                ws.scroll_offset = 0;
+                ws.tree = None;
+                ws.layout = WorkspaceLayout::Dwindle;
+                let mut hint = None;
+                for key in keys {
+                    ws.insert_dwindle(key, hint, work);
+                    hint = Some(key);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn apply_layouts_in(
+        &mut self,
+        default: WorkspaceLayout,
+        explicit: &BTreeMap<usize, WorkspaceLayout>,
+        area: TileRect,
+    ) -> bool {
+        let mut changed = false;
+        if self.default_layout != default {
+            self.default_layout = default;
+            changed = true;
+        }
+        let slots = self.workspaces.len();
+        for workspace in 0..slots {
+            let desired_override = if workspace < WORKSPACE_COUNT {
+                explicit.get(&workspace).copied()
+            } else {
+                None
+            };
+            let desired_layout = desired_override.unwrap_or(default);
+            if self.workspaces[workspace].layout_override != desired_override {
+                self.workspaces[workspace].layout_override = desired_override;
+                changed = true;
+            }
+            if self.workspaces[workspace].layout != desired_layout {
+                self.switch_workspace_layout_in(workspace, desired_layout, area);
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    /// Apply an adapter-installed config and workspace layout set atomically on
+    /// a candidate state (initial install or reload).
+    pub fn set_config_and_layouts_in(
+        &mut self,
+        config: WmConfig,
+        default: WorkspaceLayout,
+        explicit: &BTreeMap<usize, WorkspaceLayout>,
+        _output: TileRect,
+        area: TileRect,
+    ) -> bool {
+        let config_changed = self.config != config;
+        if config_changed {
+            self.config = config;
+        }
+        let layouts_changed = self.apply_layouts_in(default, explicit, area);
+        if config_changed || layouts_changed {
+            self.note_layout_intent();
+            self.invalidate_layout_cache();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn set_workspace_layout_in(
+        &mut self,
+        workspace: usize,
+        layout: WorkspaceLayout,
+        area: TileRect,
+    ) -> bool {
+        if workspace >= WORKSPACE_COUNT || workspace >= self.workspaces.len() {
+            return false;
+        }
+        let old_override = self.workspaces[workspace].layout_override;
+        let old_layout = self.workspaces[workspace].layout;
+        self.workspaces[workspace].layout_override = Some(layout);
+        if old_layout != layout {
+            self.switch_workspace_layout_in(workspace, layout, area);
+        }
+        if old_override == Some(layout) && old_layout == layout {
+            return false;
+        }
+        self.note_layout_intent();
+        self.invalidate_layout_cache();
+        true
+    }
+
+    fn set_default_layout_in(&mut self, layout: WorkspaceLayout, area: TileRect) -> bool {
+        if self.default_layout == layout {
+            return false;
+        }
+        self.default_layout = layout;
+        for workspace in 0..self.workspaces.len() {
+            if self.workspaces[workspace].layout_override.is_none()
+                && self.workspaces[workspace].layout != layout
+            {
+                self.switch_workspace_layout_in(workspace, layout, area);
+            }
+        }
+        self.note_layout_intent();
+        self.invalidate_layout_cache();
+        true
     }
 
     pub fn set_config(&mut self, config: WmConfig) -> bool {
@@ -1351,7 +1818,10 @@ impl Wm {
             return None;
         }
         self.specials.push(name);
-        self.workspaces.push(Workspace::default());
+        self.workspaces.push(Workspace {
+            layout: self.default_layout,
+            ..Workspace::default()
+        });
         self.note_layout_intent();
         self.invalidate_layout_cache();
         Some(WORKSPACE_COUNT + self.specials.len() - 1)
@@ -1560,19 +2030,27 @@ impl Wm {
         let gaps_in = if qconsole { 0 } else { config.gaps_in };
         let mut tiled_rects: BTreeMap<SurfaceKey, TileRect> = BTreeMap::new();
         if !work.is_empty() {
-            if let Some(tree) = self.workspaces.get(workspace).and_then(|w| w.tree.as_ref()) {
-                let mut boxes = Vec::new();
-                tree.layout_boxes(
-                    f64::from(work.x),
-                    f64::from(work.y),
-                    f64::from(work.width),
-                    f64::from(work.height),
-                    &mut boxes,
-                );
-                for (key, node) in boxes {
-                    let visual = tiled_gaps_box(node, work, gaps_in);
-                    let bw = self.window_border_size(key);
-                    tiled_rects.insert(key, inset_rect(visual, bw, bw, bw, bw));
+            let ws = self.workspaces.get(workspace);
+            match ws.map(|ws| ws.layout) {
+                Some(WorkspaceLayout::Scrolling) => {
+                    self.compute_scrolling_rects(ws.unwrap(), work, gaps_in, &mut tiled_rects);
+                }
+                _ => {
+                    if let Some(tree) = ws.and_then(|w| w.tree.as_ref()) {
+                        let mut boxes = Vec::new();
+                        tree.layout_boxes(
+                            f64::from(work.x),
+                            f64::from(work.y),
+                            f64::from(work.width),
+                            f64::from(work.height),
+                            &mut boxes,
+                        );
+                        for (key, node) in boxes {
+                            let visual = tiled_gaps_box(node, work, gaps_in);
+                            let bw = self.window_border_size(key);
+                            tiled_rects.insert(key, inset_rect(visual, bw, bw, bw, bw));
+                        }
+                    }
                 }
             }
         }
@@ -1600,6 +2078,59 @@ impl Wm {
             out.push((*key, rect));
         }
         out
+    }
+
+    fn compute_scrolling_rects(
+        &self,
+        ws: &Workspace,
+        work: TileRect,
+        gaps_in: u32,
+        out: &mut BTreeMap<SurfaceKey, TileRect>,
+    ) {
+        if ws.scroll_columns.is_empty() || work.is_empty() {
+            return;
+        }
+        let usable_w = f64::from(work.width);
+        let usable_h = f64::from(work.height);
+        let widths = ws.scroll_widths(usable_w);
+        let max_extent: f64 = widths.iter().sum();
+        let offset = if ws.scroll_columns.len() == 1 {
+            0.0
+        } else if max_extent < usable_w {
+            ((max_extent - usable_w) / 2.0).round()
+        } else {
+            f64::from(ws.scroll_offset).clamp(0.0, (max_extent - usable_w).max(0.0))
+        };
+        let gaps = f64::from(gaps_in);
+        let mut start = 0.0;
+        for (column, width) in ws.scroll_columns.iter().zip(widths) {
+            let x0 = f64::from(work.x) + start - offset;
+            let x1 = x0 + width;
+            let count = column.targets.len();
+            let mut cumulative = 0u32;
+            for (index, target) in column.targets.iter().enumerate() {
+                let y0 = f64::from(work.y)
+                    + usable_h * f64::from(cumulative) / f64::from(SCROLL_TARGET_SCALE);
+                cumulative = cumulative.saturating_add(target.size);
+                let y1 = f64::from(work.y)
+                    + usable_h * f64::from(cumulative.min(SCROLL_TARGET_SCALE))
+                        / f64::from(SCROLL_TARGET_SCALE);
+                // Pinned scrolling horizontal-primary gap rules: left/right
+                // gaps always apply; top/bottom only between stacked targets.
+                let visual = rounded_box(
+                    x0 + gaps,
+                    y0 + if index > 0 { gaps } else { 0.0 },
+                    (x1 - x0 - 2.0 * gaps).max(0.0),
+                    (y1 - y0
+                        - if index > 0 { gaps } else { 0.0 }
+                        - if index + 1 < count { gaps } else { 0.0 })
+                    .max(0.0),
+                );
+                let bw = self.window_border_size(target.key);
+                out.insert(target.key, inset_rect(visual, bw, bw, bw, bw));
+            }
+            start += width;
+        }
     }
 
     fn with_layout<R>(
@@ -2026,6 +2557,7 @@ impl Wm {
             || self.active_special != other.active_special
             || self.windows.len() != other.windows.len()
             || self.config != other.config
+            || self.default_layout != other.default_layout
         {
             return false;
         }
@@ -2036,6 +2568,21 @@ impl Wm {
                     != other.workspaces.get(workspace).map(|ws| &ws.tree)
                 || self.workspaces.get(workspace).map(|ws| &ws.groups)
                     != other.workspaces.get(workspace).map(|ws| &ws.groups)
+                || self.workspaces.get(workspace).map(|ws| {
+                    (
+                        ws.layout,
+                        ws.layout_override,
+                        &ws.scroll_columns,
+                        ws.scroll_offset,
+                    )
+                }) != other.workspaces.get(workspace).map(|ws| {
+                    (
+                        ws.layout,
+                        ws.layout_override,
+                        &ws.scroll_columns,
+                        ws.scroll_offset,
+                    )
+                })
             {
                 return false;
             }
@@ -2065,23 +2612,26 @@ impl Wm {
     fn detach_group_member(&mut self, workspace: usize, surface: SurfaceKey) -> Option<SurfaceKey> {
         let ws = self.workspaces.get_mut(workspace)?;
         let group_index = ws.group_index(surface)?;
-        let group = &mut ws.groups[group_index];
-        let position = group.members.iter().position(|key| *key == surface)?;
-        let was_active = group.active == surface;
-        group.members.remove(position);
-        let mut focus = None;
-        if was_active && !group.members.is_empty() {
-            let next = group.members[position.min(group.members.len() - 1)];
-            group.active = next;
-            focus = Some(next);
-            if let Some(tree) = ws.tree.take() {
-                ws.tree = Some(tree.replace_leaf(surface, next));
+        let next = {
+            let group = &mut ws.groups[group_index];
+            let position = group.members.iter().position(|key| *key == surface)?;
+            let was_active = group.active == surface;
+            group.members.remove(position);
+            if was_active && !group.members.is_empty() {
+                let next = group.members[position.min(group.members.len() - 1)];
+                group.active = next;
+                Some(next)
+            } else {
+                None
             }
+        };
+        if let Some(next) = next {
+            ws.replace_tiled(surface, next);
         }
-        if group.members.len() <= 1 {
+        if ws.groups[group_index].members.len() <= 1 {
             ws.groups.remove(group_index);
         }
-        focus
+        next
     }
 
     fn set_group_active(&mut self, workspace: usize, group: usize, member: usize) -> bool {
@@ -2105,9 +2655,7 @@ impl Wm {
             return false;
         };
         ws.groups[group].active = new;
-        if let Some(tree) = ws.tree.take() {
-            ws.tree = Some(tree.replace_leaf(old, new));
-        }
+        ws.replace_tiled(old, new);
         ws.focused = Some(new);
         self.note_layout_intent();
         self.invalidate_layout_cache();
@@ -2147,6 +2695,7 @@ impl Wm {
             return true;
         };
         let work = self.workspace_work_area(workspace, area);
+        let scroll_width = self.config.scrolling_column_width;
         let Some(ws) = self.workspaces.get_mut(workspace) else {
             return false;
         };
@@ -2154,7 +2703,7 @@ impl Wm {
         let active = group.active;
         for member in group.members {
             if member != active && ws.order.contains(&member) {
-                ws.insert_tiled(member, Some(active), work);
+                ws.insert_tiled(member, Some(active), work, scroll_width);
             }
         }
         self.note_layout_intent();
@@ -2222,13 +2771,14 @@ impl Wm {
         }
         let anchor = self.detach_group_member(workspace, surface);
         let work = self.workspace_work_area(workspace, area);
+        let scroll_width = self.config.scrolling_column_width;
         let Some(ws) = self.workspaces.get_mut(workspace) else {
             return false;
         };
-        let in_tree = ws.tree.as_ref().is_some_and(|tree| tree.contains(surface));
+        let in_tree = ws.contains_tiled(surface);
         if !in_tree {
-            let hint = anchor.or_else(|| ws.tree.as_ref().and_then(DwindleNode::first_leaf));
-            ws.insert_tiled(surface, hint, work);
+            let hint = anchor.or_else(|| ws.first_tiled());
+            ws.insert_tiled(surface, hint, work, scroll_width);
         }
         ws.focused = Some(surface);
         self.note_layout_intent();
@@ -2308,9 +2858,7 @@ impl Wm {
         ws.groups[group].members.push(surface);
         ws.groups[group].active = surface;
         ws.remove_tiled(surface);
-        if let Some(tree) = ws.tree.take() {
-            ws.tree = Some(tree.replace_leaf(old_active, surface));
-        }
+        ws.replace_tiled(old_active, surface);
         ws.focused = Some(surface);
         self.note_layout_intent();
         self.invalidate_layout_cache();
@@ -2336,18 +2884,17 @@ impl Wm {
         let workspace = self.effective_workspace();
         let previous_focus = self.focused_in(workspace);
         let work = self.workspace_work_area(workspace, area);
+        let scroll_width = self.config.scrolling_column_width;
         let join = self.active_group_for_map(workspace, previous_focus);
         let Some(ws) = self.workspaces.get_mut(workspace) else {
             return false;
         };
         if let Some((group, active)) = join {
-            if let Some(tree) = ws.tree.take() {
-                ws.tree = Some(tree.replace_leaf(active, surface));
-            }
+            ws.replace_tiled(active, surface);
             ws.groups[group].members.push(surface);
             ws.groups[group].active = surface;
         } else {
-            ws.insert_tiled(surface, previous_focus, work);
+            ws.insert_tiled(surface, previous_focus, work, scroll_width);
         }
         ws.order.push(surface);
         ws.focused = Some(surface);
@@ -2381,6 +2928,7 @@ impl Wm {
         let workspace = self.effective_workspace();
         let previous_focus = self.focused_in(workspace);
         let work = self.workspace_work_area(workspace, area);
+        let scroll_width = self.config.scrolling_column_width;
         let join = if policy.floating
             || policy.fullscreen != FullscreenMode::None
             || (policy.no_initial_focus && previous_focus.is_some())
@@ -2393,13 +2941,11 @@ impl Wm {
             return false;
         };
         if let Some((group, active)) = join {
-            if let Some(tree) = ws.tree.take() {
-                ws.tree = Some(tree.replace_leaf(active, surface));
-            }
+            ws.replace_tiled(active, surface);
             ws.groups[group].members.push(surface);
             ws.groups[group].active = surface;
         } else if !policy.floating {
-            ws.insert_tiled(surface, previous_focus, work);
+            ws.insert_tiled(surface, previous_focus, work, scroll_width);
         }
         ws.order.push(surface);
         if !(policy.no_initial_focus && previous_focus.is_some()) {
@@ -2695,15 +3241,33 @@ impl Wm {
             return false;
         };
         ws.order.swap(ai, bi);
-        let a_tree = !a_floating && ws.tree.as_ref().is_some_and(|t| t.contains(a));
-        let b_tree = !b_floating && ws.tree.as_ref().is_some_and(|t| t.contains(b));
-        if let Some(tree) = ws.tree.take() {
-            ws.tree = Some(match (a_tree, b_tree) {
-                (true, true) => tree.swap_leaves(a, b),
-                (true, false) => tree.replace_leaf(a, b),
-                (false, true) => tree.replace_leaf(b, a),
-                (false, false) => tree,
-            });
+        match ws.layout {
+            WorkspaceLayout::Dwindle => {
+                let a_tree = !a_floating && ws.tree.as_ref().is_some_and(|t| t.contains(a));
+                let b_tree = !b_floating && ws.tree.as_ref().is_some_and(|t| t.contains(b));
+                if let Some(tree) = ws.tree.take() {
+                    ws.tree = Some(match (a_tree, b_tree) {
+                        (true, true) => tree.swap_leaves(a, b),
+                        (true, false) => tree.replace_leaf(a, b),
+                        (false, true) => tree.replace_leaf(b, a),
+                        (false, false) => tree,
+                    });
+                }
+            }
+            WorkspaceLayout::Scrolling => {
+                let a_scroll = !a_floating && ws.scroll_contains(a);
+                let b_scroll = !b_floating && ws.scroll_contains(b);
+                match (a_scroll, b_scroll) {
+                    (true, true) => ws.scroll_swap_targets(a, b),
+                    (true, false) => {
+                        ws.scroll_replace(a, b);
+                    }
+                    (false, true) => {
+                        ws.scroll_replace(b, a);
+                    }
+                    (false, false) => {}
+                }
+            }
         }
         if let Some(meta) = self.windows.get_mut(&a) {
             meta.floating = b_floating;
@@ -2805,8 +3369,100 @@ impl Wm {
         edge_best.or(center_best).map(|(key, ..)| key)
     }
 
-    /// Directional focus across the current workspace. No candidate leaves
-    /// focus unchanged (no wrap).
+    /// Pinned scrolling directional focus neighbor. Left/right move between
+    /// columns (wrapping by default, `wrap_focus=true`); up/down move within
+    /// the current column (wrapping within the column via no-focus-fallback).
+    /// Stacked-column candidates pick the nearest vertical centre.
+    fn scrolling_direction_neighbor(
+        &self,
+        surface: SurfaceKey,
+        direction: Direction,
+        output: TileRect,
+        area: TileRect,
+        wrap: bool,
+    ) -> Option<SurfaceKey> {
+        let workspace = self.workspace_of(surface)?;
+        let ws = self.workspaces.get(workspace)?;
+        if ws.layout != WorkspaceLayout::Scrolling {
+            return None;
+        }
+        if self.windows.get(&surface).is_some_and(|meta| meta.floating) {
+            return None;
+        }
+        let (ci, ti) = ws.scroll_find(surface)?;
+        let columns = &ws.scroll_columns;
+        match direction {
+            Direction::Left | Direction::Right => {
+                let count = columns.len();
+                if count == 0 {
+                    return None;
+                }
+                let target_col = match direction {
+                    Direction::Left if ci > 0 => Some(ci - 1),
+                    Direction::Left if wrap => Some(count - 1),
+                    Direction::Right if ci + 1 < count => Some(ci + 1),
+                    Direction::Right if wrap => Some(0),
+                    _ => None,
+                }?;
+                let column = &columns[target_col];
+                if column.targets.is_empty() {
+                    return None;
+                }
+                let layout = self.layout_in_output(workspace, output, area);
+                let center = |key: SurfaceKey| -> Option<i64> {
+                    layout.iter().find_map(|(candidate, rect)| {
+                        (*candidate == key && !rect.is_empty())
+                            .then_some(i64::from(rect.y) * 2 + i64::from(rect.height))
+                    })
+                };
+                let source_cy = center(surface)?;
+                let mut best: Option<(SurfaceKey, i64, usize)> = None;
+                for (index, target) in column.targets.iter().enumerate() {
+                    let Some(cy) = center(target.key) else {
+                        continue;
+                    };
+                    let distance = (cy - source_cy).abs();
+                    if best.is_none_or(|candidate| (distance, index) < (candidate.1, candidate.2)) {
+                        best = Some((target.key, distance, index));
+                    }
+                }
+                best.map(|(key, ..)| key).or_else(|| {
+                    column
+                        .targets
+                        .get(ti.min(column.targets.len() - 1))
+                        .map(|t| t.key)
+                })
+            }
+            Direction::Up | Direction::Down => {
+                let column = &columns[ci];
+                let count = column.targets.len();
+                if count <= 1 {
+                    return Some(surface);
+                }
+                let index = match direction {
+                    Direction::Up if ti > 0 => ti - 1,
+                    Direction::Up if wrap => count - 1,
+                    Direction::Down if ti + 1 < count => ti + 1,
+                    Direction::Down if wrap => 0,
+                    _ => return None,
+                };
+                Some(column.targets[index].key)
+            }
+        }
+    }
+
+    fn is_scrolling_tiled_source(&self, surface: SurfaceKey) -> Option<usize> {
+        let workspace = self.workspace_of(surface)?;
+        let ws = self.workspaces.get(workspace)?;
+        (ws.layout == WorkspaceLayout::Scrolling
+            && !self.windows.get(&surface).is_some_and(|meta| meta.floating)
+            && ws.scroll_contains(surface))
+        .then_some(workspace)
+    }
+
+    /// Directional focus across the current workspace. Dwindle/floating keep
+    /// deterministic no-wrap directional focus; scrolling follows pinned
+    /// column/stack focus with default wrap and fits the focused column.
     pub fn focus_direction(
         &mut self,
         direction: Direction,
@@ -2817,11 +3473,34 @@ impl Wm {
             return false;
         };
         let current = self.effective_workspace();
-        let Some(target) = self.directional_neighbor(source, direction, output, area, true) else {
-            return false;
+        let scrolling = self.is_scrolling_tiled_source(source).is_some();
+        let target = if scrolling {
+            match self.scrolling_direction_neighbor(source, direction, output, area, true) {
+                Some(target) if target != source => target,
+                _ => return false,
+            }
+        } else {
+            let Some(target) = self.directional_neighbor(source, direction, output, area, true)
+            else {
+                return false;
+            };
+            target
         };
         if self.workspaces.get(current).and_then(|ws| ws.focused) == Some(target) {
             return false;
+        }
+        if scrolling {
+            // Pinned dispatch focus fits the target column before the
+            // presentability/focus-visibility check, so off-screen columns can
+            // be focused and scrolled into view.
+            let work = self.workspace_work_area(current, area);
+            if let Some(ws) = self.workspaces.get_mut(current) {
+                if let Some((ci, _)) = ws.scroll_find(target) {
+                    ws.scroll_fit_col(ci, f64::from(work.width));
+                }
+            }
+            self.note_layout_intent();
+            self.invalidate_layout_cache();
         }
         let Some(changed) = self.take_over_focus_in(target, current, output, area) else {
             return false;
@@ -2848,9 +3527,18 @@ impl Wm {
         let Some(surface) = self.resolve_target(window) else {
             return false;
         };
-        let Some(neighbor) = self.directional_neighbor(surface, direction, output, area, false)
-        else {
-            return false;
+        let scrolling = self.is_scrolling_tiled_source(surface).is_some();
+        let neighbor = if scrolling {
+            match self.scrolling_direction_neighbor(surface, direction, output, area, false) {
+                Some(neighbor) if neighbor != surface => neighbor,
+                _ => return false,
+            }
+        } else {
+            let Some(neighbor) = self.directional_neighbor(surface, direction, output, area, false)
+            else {
+                return false;
+            };
+            neighbor
         };
         let Some(workspace) = self.workspace_of(surface) else {
             return false;
@@ -2874,9 +3562,7 @@ impl Wm {
         if let Some((group, old)) = activate {
             if let Some(ws) = self.workspaces.get_mut(workspace) {
                 ws.groups[group].active = surface;
-                if let Some(tree) = ws.tree.take() {
-                    ws.tree = Some(tree.replace_leaf(old, surface));
-                }
+                ws.replace_tiled(old, surface);
             }
             self.note_layout_intent();
             self.invalidate_layout_cache();
@@ -2939,6 +3625,7 @@ impl Wm {
         let workspace = meta.workspace;
         let now_floating = !meta.floating;
         let work = self.workspace_work_area(workspace, area);
+        let scroll_width = self.config.scrolling_column_width;
         if now_floating {
             let _ = self.detach_group_member(workspace, surface);
             if let Some(ws) = self.workspaces.get_mut(workspace) {
@@ -2947,7 +3634,7 @@ impl Wm {
         } else {
             let hint = self.focused_in(workspace).filter(|f| *f != surface);
             if let Some(ws) = self.workspaces.get_mut(workspace) {
-                ws.insert_tiled(surface, hint, work);
+                ws.insert_tiled(surface, hint, work, scroll_width);
             }
         }
         if let Some(meta) = self.windows.get_mut(&surface) {
@@ -3180,6 +3867,14 @@ impl Wm {
         let Some(ws) = self.workspaces.get_mut(meta.workspace) else {
             return false;
         };
+        if ws.layout == WorkspaceLayout::Scrolling {
+            let changed = ws.scroll_resize(surface, dx, dy, work);
+            if changed {
+                self.note_layout_intent();
+                self.invalidate_layout_cache();
+            }
+            return changed;
+        }
         let Some(tree) = ws.tree.as_mut() else {
             return false;
         };
@@ -3315,6 +4010,7 @@ impl Wm {
         };
         let group_focus = self.detach_group_member(source, surface);
         let work = self.workspace_work_area(target, area);
+        let scroll_width = self.config.scrolling_column_width;
         let target_hint = self.focused_in(target);
         {
             let Some(src) = self.workspaces.get_mut(source) else {
@@ -3338,7 +4034,7 @@ impl Wm {
             };
             dst.order.push(surface);
             if !meta.floating {
-                dst.insert_tiled(surface, target_hint, work);
+                dst.insert_tiled(surface, target_hint, work, scroll_width);
             }
             let existing = dst
                 .focused
@@ -3481,6 +4177,12 @@ impl Wm {
             WmCommand::ToggleMaximized(target) => outcome(self.toggle_maximized(target)),
             WmCommand::SetFullscreenMode { window, mode } => {
                 outcome(self.set_fullscreen_mode(window, mode))
+            }
+            WmCommand::SetWorkspaceLayout { workspace, layout } => {
+                outcome(self.set_workspace_layout_in(workspace, layout, area))
+            }
+            WmCommand::SetDefaultLayout(layout) => {
+                outcome(self.set_default_layout_in(layout, area))
             }
             WmCommand::ToggleSplit => outcome(self.toggle_split_in()),
             WmCommand::Resize { x, y } => outcome(self.resize_focused_in(x, y, area)),
@@ -6504,5 +7206,273 @@ mod tests {
             wm.floating_outer_rect_for(key(1), output, output),
             Some(TileRect::new(120, 120, 200, 120))
         );
+    }
+
+    fn scrolling_wm() -> Wm {
+        let output = TileRect::new(0, 0, 320, 240);
+        let mut wm = Wm::new();
+        wm.set_config(WmConfig {
+            gaps_in: 5,
+            gaps_out: 10,
+            border_size: 2,
+            active_border: 0x33ccff,
+            inactive_border: 0x595959,
+            ..WmConfig::default()
+        });
+        assert!(wm
+            .apply_command_in(
+                WmCommand::SetDefaultLayout(WorkspaceLayout::Scrolling),
+                output,
+                output
+            )
+            .changed());
+        wm
+    }
+
+    #[test]
+    fn scrolling_layout_matches_pinned_column_width_gaps_and_rounding() {
+        let output = TileRect::new(0, 0, 320, 240);
+        let mut wm = scrolling_wm();
+        assert_eq!(wm.layout_label(), "scrolling");
+        for i in 1..=3u64 {
+            assert!(wm.map_window_in(key(i), output, output));
+        }
+        let layout = wm.layout_in_output(0, output, output);
+        assert_eq!(
+            layout,
+            vec![
+                (key(1), TileRect::new(-124, 12, 133, 216)),
+                (key(2), TileRect::new(23, 12, 133, 216)),
+                (key(3), TileRect::new(170, 12, 133, 216)),
+            ]
+        );
+        // Removing the last column resets the camera offset and re-centers the
+        // remaining two columns deterministically.
+        assert!(wm.remove_window_in(key(3), output, output));
+        assert_eq!(
+            wm.layout_in_output(0, output, output),
+            vec![
+                (key(1), TileRect::new(20, 12, 133, 216)),
+                (key(2), TileRect::new(167, 12, 133, 216)),
+            ]
+        );
+        // A single column spans the full usable width
+        // (`fullscreen_on_one_column=true` default), with horizontal gaps.
+        assert!(wm.remove_window_in(key(2), output, output));
+        assert_eq!(
+            wm.layout_in_output(0, output, output),
+            vec![(key(1), TileRect::new(17, 12, 286, 216))]
+        );
+        // Odd dimensions use the same edge-rounding convention.
+        let odd_output = TileRect::new(0, 0, 321, 241);
+        let mut odd = Wm::new();
+        odd.apply_command_in(
+            WmCommand::SetDefaultLayout(WorkspaceLayout::Scrolling),
+            odd_output,
+            odd_output,
+        );
+        odd.map_window_in(key(1), odd_output, odd_output);
+        odd.map_window_in(key(2), odd_output, odd_output);
+        assert_eq!(
+            odd.layout_in_output(0, odd_output, odd_output),
+            vec![
+                (key(1), TileRect::new(3, 0, 157, 241)),
+                (key(2), TileRect::new(160, 0, 158, 241)),
+            ]
+        );
+    }
+
+    #[test]
+    fn scrolling_focus_wrap_swap_resize_and_mode_switching_are_deterministic() {
+        let output = TileRect::new(0, 0, 320, 240);
+        let mut wm = scrolling_wm();
+        wm.map_window_in(key(1), output, output);
+        wm.map_window_in(key(2), output, output);
+        // Focus 1 (left) -> right focuses 2, right again wraps to 1.
+        assert!(wm.focus_window_in(key(1), output, output));
+        assert!(wm.focus_direction(Direction::Right, output, output));
+        assert_eq!(wm.focused(), Some(key(2)));
+        assert!(wm.focus_direction(Direction::Right, output, output));
+        assert_eq!(wm.focused(), Some(key(1)));
+        // Left wraps to the last column too.
+        assert!(wm.focus_direction(Direction::Left, output, output));
+        assert_eq!(wm.focused(), Some(key(2)));
+        // Vertical focus in a single-target column is unchanged (no wrap to
+        // another column).
+        assert!(!wm.focus_direction(Direction::Up, output, output));
+        assert_eq!(wm.focused(), Some(key(2)));
+
+        // Swap left moves focused key 2 into the left column; focus follows the
+        // same surface and order swaps.
+        assert!(wm.swap_direction(Some(key(2)), Direction::Left, output, output));
+        assert_eq!(wm.workspace_windows(0), &[key(2), key(1)]);
+        assert_eq!(
+            wm.layout_in_output(0, output, output),
+            vec![
+                (key(2), TileRect::new(20, 12, 133, 216)),
+                (key(1), TileRect::new(167, 12, 133, 216)),
+            ]
+        );
+        assert_eq!(wm.focused(), Some(key(2)));
+
+        // Relative resize adjusts the focused column width fraction; at the
+        // 0.49 default two columns are centered, while a widened column makes
+        // the total extent exceed the viewport from offset 0.
+        assert!(wm
+            .apply_command_in(WmCommand::Resize { x: -30, y: 0 }, output, output)
+            .changed());
+        assert_eq!(
+            wm.layout_in_output(0, output, output)[0].1,
+            TileRect::new(17, 12, 163, 216)
+        );
+        let width_ratio = wm.workspaces[0].scroll_columns[0].width;
+        assert_eq!(width_ratio, 5_900);
+        for _ in 0..20 {
+            wm.apply_command_in(WmCommand::Resize { x: 1024, y: 0 }, output, output);
+        }
+        assert_eq!(
+            wm.workspaces[0].scroll_columns[0].width,
+            MIN_SCROLLING_WIDTH
+        );
+
+        // Switching back to dwindle rebuilds the deterministic split tree.
+        let mut two = scrolling_wm();
+        two.map_window_in(key(1), output, output);
+        two.map_window_in(key(2), output, output);
+        assert!(two
+            .apply_command_in(
+                WmCommand::SetWorkspaceLayout {
+                    workspace: 0,
+                    layout: WorkspaceLayout::Dwindle,
+                },
+                output,
+                output
+            )
+            .changed());
+        assert_eq!(
+            two.layout_in_output(0, output, output),
+            vec![
+                (key(1), TileRect::new(12, 12, 141, 216)),
+                (key(2), TileRect::new(167, 12, 141, 216)),
+            ]
+        );
+        // Back to scrolling keeps each tiled window as its own 0.49 column.
+        assert!(two
+            .apply_command_in(
+                WmCommand::SetWorkspaceLayout {
+                    workspace: 0,
+                    layout: WorkspaceLayout::Scrolling,
+                },
+                output,
+                output
+            )
+            .changed());
+        assert_eq!(
+            two.layout_in_output(0, output, output),
+            vec![
+                (key(1), TileRect::new(20, 12, 133, 216)),
+                (key(2), TileRect::new(167, 12, 133, 216)),
+            ]
+        );
+    }
+
+    #[test]
+    fn scrolling_fullscreen_floating_group_and_special_interactions() {
+        let output = TileRect::new(0, 0, 320, 240);
+        let mut wm = scrolling_wm();
+        wm.map_window_in(key(1), output, output);
+        wm.map_window_in(key(2), output, output);
+        // Fullscreen covers the output; the other scrolling column remains.
+        assert!(wm.set_fullscreen_mode(Some(key(2)), FullscreenMode::Fullscreen));
+        assert_eq!(
+            wm.rect_for(key(2), output, output),
+            Some(TileRect::new(0, 0, 320, 240))
+        );
+        assert_eq!(
+            wm.rect_for(key(1), output, output),
+            Some(TileRect::new(20, 12, 133, 216))
+        );
+        assert!(wm.set_fullscreen_mode(Some(key(2)), FullscreenMode::None));
+        // Floating removes the window from columns; tiling it again appends a
+        // deterministic new column after the focused window.
+        assert!(wm.toggle_floating_in(Some(key(1)), output, output));
+        assert!(wm.windows[&key(1)].floating);
+        assert_eq!(
+            wm.rect_for(key(2), output, output),
+            Some(TileRect::new(17, 12, 286, 216))
+        );
+        assert!(wm.toggle_floating_in(Some(key(1)), output, output));
+        assert!(!wm.windows[&key(1)].floating);
+        assert_eq!(
+            wm.workspaces[0]
+                .scroll_columns
+                .iter()
+                .map(|c| c.targets[0].key)
+                .collect::<Vec<_>>(),
+            vec![key(2), key(1)]
+        );
+
+        // Group membership replaces the active slot in place and keeps a
+        // single column; cycling the active member swaps the visible target.
+        assert!(wm.focus_window_in(key(1), output, output));
+        assert!(wm.move_into_group_in(Direction::Left, output, output));
+        let layout = wm.layout_in_output(0, output, output);
+        assert_eq!(layout.len(), 2);
+        assert_eq!(
+            layout.iter().find(|(k, _)| *k == key(2)).map(|(_, r)| *r),
+            Some(TileRect::default())
+        );
+        assert_eq!(
+            layout.iter().find(|(k, _)| *k == key(1)).map(|(_, r)| *r),
+            Some(TileRect::new(17, 12, 286, 216))
+        );
+        assert!(wm.group_step_in(false));
+        assert_eq!(
+            wm.layout_in_output(0, output, output)
+                .iter()
+                .find(|(k, _)| *k == key(1))
+                .map(|(_, r)| *r),
+            Some(TileRect::default())
+        );
+        assert_eq!(
+            wm.layout_in_output(0, output, output)
+                .iter()
+                .find(|(k, _)| *k == key(2))
+                .map(|(_, r)| *r),
+            Some(TileRect::new(17, 12, 286, 216))
+        );
+
+        // Special workspaces follow the session default scrolling layout.
+        let special = SpecialWorkspaceName::parse("scratch").unwrap();
+        assert!(wm.toggle_special_in(special, output, output));
+        let slot = wm.active_special_workspace().unwrap();
+        wm.map_window_in(key(9), output, output);
+        assert_eq!(wm.workspace_of(key(9)), Some(slot));
+        assert_eq!(
+            wm.layout_in_output(slot, output, output),
+            vec![(key(9), TileRect::new(17, 12, 286, 216))]
+        );
+        // Per-workspace overrides survive default layout changes.
+        assert!(wm
+            .apply_command_in(
+                WmCommand::SetWorkspaceLayout {
+                    workspace: 0,
+                    layout: WorkspaceLayout::Dwindle,
+                },
+                output,
+                output
+            )
+            .changed());
+        assert_eq!(wm.workspace_layout_label(0), "dwindle");
+        assert_eq!(wm.workspace_layout_label(slot), "scrolling");
+        assert!(wm
+            .apply_command_in(
+                WmCommand::SetDefaultLayout(WorkspaceLayout::Dwindle),
+                output,
+                output
+            )
+            .changed());
+        assert_eq!(wm.workspace_layout_label(0), "dwindle");
+        assert_eq!(wm.workspace_layout_label(slot), "dwindle");
     }
 }

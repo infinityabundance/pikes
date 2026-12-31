@@ -368,6 +368,8 @@ pub struct ShimReport {
     pub lua_version: String,
     pub config: String,
     pub config_values: BTreeMap<String, String>,
+    /// Load-time per-workspace layout rules from saved workspace-layout files.
+    pub workspace_layouts: BTreeMap<u32, String>,
     pub raw_binds: Vec<RawBind>,
     pub window_rules: Vec<WindowRule>,
     pub timers: Vec<ShimTimer>,
@@ -544,6 +546,7 @@ pub struct Translation {
     /// Closed `universal_paste` action alias -> callback target, when exposed.
     pub action: Option<ActionAlias>,
     pub config_values: BTreeMap<String, String>,
+    pub workspace_layouts: BTreeMap<u32, String>,
     pub native_count: usize,
     pub alias_count: usize,
     pub global_count: usize,
@@ -844,6 +847,7 @@ pub fn parse_shim_output(text: &str) -> Result<ShimReport, String> {
     let mut lua_version = String::new();
     let mut config = String::new();
     let mut config_values = BTreeMap::new();
+    let mut workspace_layouts: BTreeMap<u32, String> = BTreeMap::new();
     let mut status: Option<String> = None;
     let mut error: Option<String> = None;
     let mut raw_binds = Vec::new();
@@ -968,6 +972,17 @@ pub fn parse_shim_output(text: &str) -> Result<ShimReport, String> {
                 }
                 config_values.insert(unescape(fields[1], 128)?, value);
             }
+            "workspace_layout" => {
+                if fields.len() != 3 {
+                    return Err("malformed shim workspace layout".to_string());
+                }
+                let workspace = parse_strict_slot(fields[1])
+                    .ok_or_else(|| "invalid shim workspace layout".to_string())?;
+                if !matches!(fields[2], "dwindle" | "scrolling") {
+                    return Err("invalid shim workspace layout".to_string());
+                }
+                workspace_layouts.insert(workspace, fields[2].to_string());
+            }
             "status" => status = Some(fields.get(1).unwrap_or(&"").to_string()),
             "error" => error = Some(unescape(fields.get(1).unwrap_or(&""), 512)?),
             "records" => records = parse_count(fields.get(1).unwrap_or(&""))?,
@@ -1025,6 +1040,7 @@ pub fn parse_shim_output(text: &str) -> Result<ShimReport, String> {
         lua_version,
         config,
         config_values,
+        workspace_layouts,
         raw_binds,
         window_rules,
         timers,
@@ -2343,6 +2359,37 @@ pub fn parse_runtime_workspace_rule_dwindle(line: &str) -> Result<u32, String> {
     parse_action_u32(fields[1], 1, MAX_WORKSPACE_SLOTS)
 }
 
+/// Parse the closed runtime tiled-layout workspace-rule lines emitted by the
+/// shim: `workspace_rule_dwindle <1..10>` / `workspace_rule_scrolling <1..10>`.
+pub fn parse_runtime_workspace_rule_layout(line: &str) -> Result<(u32, &'static str), String> {
+    if line.len() > 64 || line.chars().any(char::is_control) {
+        return Err("malformed runtime workspace rule".to_string());
+    }
+    let fields: Vec<&str> = line.split_whitespace().collect();
+    if fields.len() != 2 {
+        return Err("malformed runtime workspace rule".to_string());
+    }
+    let layout = match fields[0] {
+        "workspace_rule_dwindle" => "dwindle",
+        "workspace_rule_scrolling" => "scrolling",
+        _ => return Err("malformed runtime workspace rule".to_string()),
+    };
+    Ok((parse_action_u32(fields[1], 1, MAX_WORKSPACE_SLOTS)?, layout))
+}
+
+/// Parse one closed runtime default-layout config line emitted for the exact
+/// `hl.config({ general = { layout = ... } })` shape.
+pub fn parse_runtime_config_layout(line: &str) -> Result<&'static str, String> {
+    if line.len() > 64 || line.chars().any(char::is_control) {
+        return Err("malformed runtime config layout".to_string());
+    }
+    match line {
+        "config_layout dwindle" => Ok("dwindle"),
+        "config_layout scrolling" => Ok("scrolling"),
+        _ => Err("malformed runtime config layout".to_string()),
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WorkspaceMode {
     Dwindle,
@@ -2897,6 +2944,7 @@ pub fn translate(report: &ShimReport, alias_prefix: &str) -> Result<Translation,
         aliases,
         action,
         config_values: report.config_values.clone(),
+        workspace_layouts: report.workspace_layouts.clone(),
         native_count,
         alias_count,
         global_count,
@@ -2967,6 +3015,9 @@ pub fn encode_install_with_env_reload(
     }
     for (key, value) in &translation.config_values {
         let _ = writeln!(out, "cfg {key} {value}");
+    }
+    for (workspace, layout) in &translation.workspace_layouts {
+        let _ = writeln!(out, "wl {workspace} {layout}");
     }
     if rules > 0 {
         let _ = writeln!(out, "cfg window.rules {}", rules.min(MAX_WINDOW_RULES));

@@ -56,13 +56,14 @@ use protocol::{
     encode_policy_request_with_window, encode_policy_result, parse_chord, parse_eval_request,
     parse_hello_response, parse_install_error, parse_install_response, parse_policy_request,
     parse_policy_result, parse_reload_request, parse_rule_opacity, parse_runtime_action,
-    parse_runtime_env, parse_runtime_invoked, parse_runtime_on, parse_runtime_timer,
-    parse_runtime_workspace_rule_dwindle, parse_shim_output, translate, AckOutcome, AliasBook,
-    DispatchLookup, EvalRequest, InvokedStatus, NativeAction, PolicyMode, PolicyResult, RawBind,
-    RuleOpacity, RuleProps, RuntimeAction, ShimEvent, ShimReport, ShimTimer, WindowRule,
-    WireAction, WorkspaceMode, KEYCODE_MOUSE_DOWN, KEYCODE_MOUSE_LEFT, KEYCODE_MOUSE_RIGHT,
-    KEYCODE_MOUSE_UP, MAX_BINDINGS, MAX_EVENT_REGISTRATIONS, MAX_SHIM_OUTPUT_BYTES, MOD_CONTROL,
-    MOD_SHIFT, OPTION_LOCKED, OPTION_MOUSE, OPTION_NON_CONSUMING, OPTION_REPEATING,
+    parse_runtime_config_layout, parse_runtime_env, parse_runtime_invoked, parse_runtime_on,
+    parse_runtime_timer, parse_runtime_workspace_rule_dwindle, parse_runtime_workspace_rule_layout,
+    parse_shim_output, translate, AckOutcome, AliasBook, DispatchLookup, EvalRequest,
+    InvokedStatus, NativeAction, PolicyMode, PolicyResult, RawBind, RuleOpacity, RuleProps,
+    RuntimeAction, ShimEvent, ShimReport, ShimTimer, WindowRule, WireAction, WorkspaceMode,
+    KEYCODE_MOUSE_DOWN, KEYCODE_MOUSE_LEFT, KEYCODE_MOUSE_RIGHT, KEYCODE_MOUSE_UP, MAX_BINDINGS,
+    MAX_EVENT_REGISTRATIONS, MAX_SHIM_OUTPUT_BYTES, MOD_CONTROL, MOD_SHIFT, OPTION_LOCKED,
+    OPTION_MOUSE, OPTION_NON_CONSUMING, OPTION_REPEATING,
 };
 #[cfg(feature = "lab-hooks")]
 use rustix::process::{kill_process_group, Pid, Signal};
@@ -789,6 +790,7 @@ fn translation_rejects_more_than_max_bindings() {
         lua_version: "Lua 5.5.1".to_string(),
         config: "/tmp/hyprland.lua".to_string(),
         config_values: std::collections::BTreeMap::new(),
+        workspace_layouts: std::collections::BTreeMap::new(),
         raw_binds,
         window_rules: Vec::new(),
         timers: Vec::new(),
@@ -2589,6 +2591,205 @@ fn adapter_config_installs_dwindle_gaps_borders_atomically_and_exact_pixels() {
         "recovered bordered pixels",
     );
     sess.quit();
+}
+
+#[cfg(feature = "lab-hooks")]
+#[test]
+fn scrolling_config_workspace_layouts_controls_and_reset_are_truthful() {
+    let sess = SessionProc::launch_wm(1000, 3000, None);
+    sess.wait_epoch_running(1, T);
+    let mut client = AdapterClient::connect(&sess);
+    client.send(HELLO_LINE);
+    assert_eq!(client.recv(), "ok hello\n");
+    let ok = install_records(
+        &mut client,
+        1,
+        &[
+            "cfg general.layout scrolling",
+            "cfg scrolling.column_width 0.49",
+            "cfg general.gaps_in 5",
+            "cfg general.gaps_out 10",
+            "cfg general.border_size 2",
+            "wl 1 dwindle",
+            "rec 64 105 native focus_left",
+        ],
+    );
+    assert!(
+        ok.starts_with("ok install token=1 gen=1 records=1 native=1"),
+        "install scrolling config: {ok}"
+    );
+    let status = sess.status();
+    assert_eq!(status["wm_default_layout"], "scrolling");
+    assert_eq!(status["wm_layout_policy"], "dwindle");
+    assert_eq!(status["wm_scrolling_column_width"], "4900");
+    let state = sess.ctl("omarchy-state");
+    assert!(state.contains("workspace_entry=1,1,0,dwindle\n"), "{state}");
+    assert!(
+        state.contains("workspace_entry=2,0,0,scrolling\n"),
+        "{state}"
+    );
+    assert_eq!(
+        sess.ctl("omarchy-workspace-layout 1 scrolling"),
+        "ok wm-workspace-layout 1 scrolling\n"
+    );
+    let status = sess.status();
+    assert_eq!(status["wm_layout_policy"], "scrolling");
+    assert_eq!(status["wm_default_layout"], "scrolling");
+    let state = sess.ctl("omarchy-state");
+    assert!(
+        state.contains("workspace_entry=1,1,0,scrolling\n"),
+        "{state}"
+    );
+    assert_eq!(
+        sess.ctl("omarchy-default-layout dwindle"),
+        "ok wm-default-layout dwindle\n"
+    );
+    let status = sess.status();
+    assert_eq!(status["wm_default_layout"], "dwindle");
+    assert_eq!(status["wm_layout_policy"], "scrolling");
+    let state = sess.ctl("omarchy-state");
+    assert!(
+        state.contains("workspace_entry=1,1,0,scrolling\n"),
+        "{state}"
+    );
+    assert!(state.contains("workspace_entry=2,0,0,dwindle\n"), "{state}");
+    for bad in [
+        (
+            "omarchy-workspace-layout 0 scrolling",
+            "err workspace out of range\n",
+        ),
+        (
+            "omarchy-workspace-layout 11 scrolling",
+            "err workspace out of range\n",
+        ),
+        ("omarchy-workspace-layout 1 master", "err invalid layout\n"),
+        (
+            "omarchy-workspace-layout 1",
+            "err usage: omarchy-workspace-layout N dwindle|scrolling\n",
+        ),
+        ("omarchy-default-layout floating", "err invalid layout\n"),
+        (
+            "omarchy-default-layout",
+            "err usage: omarchy-default-layout dwindle|scrolling\n",
+        ),
+    ] {
+        assert_eq!(sess.ctl(bad.0), bad.1, "{}", bad.0);
+    }
+    let ok2 = install_records(
+        &mut client,
+        2,
+        &[
+            "cfg general.layout dwindle",
+            "cfg scrolling.column_width 0.5",
+            "rec 64 105 native focus_left",
+        ],
+    );
+    assert!(ok2.starts_with("ok install token=2"), "{ok2}");
+    let status = sess.status();
+    assert_eq!(status["wm_default_layout"], "dwindle");
+    assert_eq!(status["wm_layout_policy"], "dwindle");
+    assert_eq!(status["wm_scrolling_column_width"], "5000");
+    let state = sess.ctl("omarchy-state");
+    assert!(state.contains("workspace_entry=1,1,0,dwindle\n"), "{state}");
+    for (token, lines, reason) in [
+        (3, vec!["cfg scrolling.column_width 0.05"], "invalid_config"),
+        (4, vec!["cfg scrolling.column_width 1.01"], "invalid_config"),
+        (
+            5,
+            vec!["cfg scrolling.column_width 0.50000"],
+            "invalid_config",
+        ),
+        (6, vec!["cfg scrolling.column_width abc"], "invalid_config"),
+        (7, vec!["wl 0 scrolling"], "invalid_config"),
+        (8, vec!["wl 11 scrolling"], "invalid_config"),
+        (9, vec!["wl 1 floating"], "unsupported_layout"),
+        (10, vec!["wl 1 scrolling", "wl 1 dwindle"], "invalid_config"),
+        (
+            11,
+            vec!["cfg general.layout floating"],
+            "unsupported_layout",
+        ),
+    ] {
+        assert_eq!(
+            install_records(&mut client, token, &lines),
+            format!("err install token={token} reason={reason}\n")
+        );
+    }
+}
+
+#[test]
+fn scrolling_layout_protocol_roundtrip_and_closed_parsers() {
+    assert_eq!(
+        parse_runtime_workspace_rule_layout("workspace_rule_dwindle 1"),
+        Ok((1, "dwindle"))
+    );
+    assert_eq!(
+        parse_runtime_workspace_rule_layout("workspace_rule_scrolling 10"),
+        Ok((10, "scrolling"))
+    );
+    for bad in [
+        "workspace_rule_scrolling 0",
+        "workspace_rule_scrolling 11",
+        "workspace_rule_scrolling 01",
+        "workspace_rule_scrolling 1 extra",
+        "workspace_rule_master 1",
+        "",
+    ] {
+        assert!(parse_runtime_workspace_rule_layout(bad).is_err(), "{bad:?}");
+    }
+    assert_eq!(
+        parse_runtime_config_layout("config_layout scrolling"),
+        Ok("scrolling")
+    );
+    assert_eq!(
+        parse_runtime_config_layout("config_layout dwindle"),
+        Ok("dwindle")
+    );
+    for bad in [
+        "config_layout floating",
+        "config_layout scrolling extra",
+        "config_layout",
+        "runtime_config_ignored",
+    ] {
+        assert!(parse_runtime_config_layout(bad).is_err(), "{bad:?}");
+    }
+    let shim = "shim_version\t1\nlua_version\tLua 5.5.1\nconfig\t/tmp/hyprland.lua\nstatus\tok\nworkspace_layout\t1\tscrolling\n";
+    let parsed = parse_shim_output(shim).expect("parse workspace layout report");
+    assert_eq!(
+        parsed.workspace_layouts.get(&1).map(String::as_str),
+        Some("scrolling")
+    );
+    let mut config_values = std::collections::BTreeMap::new();
+    config_values.insert("general.layout".to_string(), "scrolling".to_string());
+    config_values.insert("scrolling.column_width".to_string(), "0.49".to_string());
+    let report = ShimReport {
+        lua_version: "Lua 5.5.1".to_string(),
+        config: "/tmp/hyprland.lua".to_string(),
+        config_values,
+        workspace_layouts: parsed.workspace_layouts,
+        raw_binds: Vec::new(),
+        window_rules: Vec::new(),
+        timers: Vec::new(),
+        events: Vec::new(),
+        envs: std::collections::BTreeMap::new(),
+        universal_paste: None,
+        bind_calls: 0,
+        records: 0,
+        counts: std::collections::BTreeMap::new(),
+    };
+    let translation = translate(&report, "c1-1").expect("translate scrolling layouts");
+    let encoded = encode_install(1, &translation);
+    for expected in [
+        "cfg general.layout scrolling\n",
+        "cfg scrolling.column_width 0.49\n",
+        "wl 1 scrolling\n",
+        "end 1\n",
+    ] {
+        assert!(
+            encoded.contains(expected),
+            "missing {expected:?} in {encoded}"
+        );
+    }
 }
 
 #[cfg(feature = "lab-hooks")]
@@ -7078,6 +7279,7 @@ fn test_snapshot(
             id,
             active: id == active,
             windows: windows.iter().filter(|w| w.workspace == id).count() as u32,
+            layout: "dwindle",
         })
         .collect();
     let total = windows.len() as u32;
@@ -8767,6 +8969,7 @@ hl.on("window.open", function(w)
   hl.dispatch(hl.dsp.window.fullscreen({ mode = "maximized", action = "set", window = w }))
   hl.dispatch(hl.dsp.focus({ workspace = 3 }))
   hl.dispatch(hl.dsp.focus({ window = w }))
+  hl.config({ general = { layout = "scrolling" } })
   hl.config({ general = { gaps_in = 0 } })
   hl.exec_cmd("touch /tmp/pikes-shim-never")
   hl.workspace_rule({ workspace = "1", layout = "scrolling" })
@@ -8792,9 +8995,10 @@ end)
         "action window fullscreen address:0x1 maximized set",
         "action focus_workspace 3",
         "action focus_window address:0x1",
+        "config_layout scrolling",
         "runtime_config_ignored",
         "action exec_cmd 746f756368202f746d702f70696b65732d7368696d2d6e65766572",
-        "runtime_ignored kind=workspace_rule",
+        "workspace_rule_scrolling 1",
         "workspace_rule_dwindle 1",
         "runtime_ignored kind=animation",
         "timer 2 10 oneshot",
@@ -8985,7 +9189,7 @@ function o.workspace_mode(spec)
 end
 "#;
     let input = format!(
-        "{}invoke 7 workspace_mode 1 floating\ninvoke 8 workspace_mode 1 scrolling\ninvoke 9 workspace_mode 1 bogus\ncall window.open 1 win=1\nquit\n",
+        "{}invoke 7 workspace_mode 1 floating\ninvoke 8 workspace_mode 1 master\ninvoke 9 workspace_mode 1 bogus\ncall window.open 1 win=1\nquit\n",
         shim_state_line(0, 0)
     );
     let stdout = run_shim(config, &input);

@@ -31,6 +31,8 @@ pub struct WorkspaceEntry {
     pub id: u32,
     pub active: bool,
     pub windows: u32,
+    /// Effective tiled layout label (`dwindle` or `scrolling`).
+    pub layout: &'static str,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -749,7 +751,7 @@ pub fn parse_state_response(response: &str) -> Result<Snapshot, String> {
                     return Err("too many workspace entries".to_string());
                 }
                 let fields: Vec<&str> = value.split(',').collect();
-                if fields.len() != 3 {
+                if fields.len() != 3 && fields.len() != 4 {
                     return Err("malformed workspace_entry".to_string());
                 }
                 let id = parse_u32_digits(fields[0], MAX_WORKSPACES, "workspace id")?;
@@ -759,10 +761,16 @@ pub fn parse_state_response(response: &str) -> Result<Snapshot, String> {
                 let active = parse_bool01(fields[1], "workspace active")?;
                 let windows =
                     parse_u32_digits(fields[2], MAX_WORKSPACE_WINDOWS, "workspace windows")?;
+                let layout = match fields.get(3).copied().unwrap_or("dwindle") {
+                    "dwindle" => "dwindle",
+                    "scrolling" => "scrolling",
+                    _ => return Err("invalid workspace layout".to_string()),
+                };
                 workspaces.push(WorkspaceEntry {
                     id,
                     active,
                     windows,
+                    layout,
                 });
             }
             "special_entry" => {
@@ -927,8 +935,10 @@ pub fn parse_state_response(response: &str) -> Result<Snapshot, String> {
                 if ws == 0 {
                     return Err("window workspace must be non-zero".to_string());
                 }
-                let x = parse_u32_digits(fields[2], MAX_DIM, "window x")? as i32;
-                let y = parse_u32_digits(fields[3], MAX_DIM, "window y")? as i32;
+                // Scrolling columns may touch or extend beyond the output edge,
+                // so tiled window coordinates are signed like Hyprland's.
+                let x = parse_i32_signed(fields[2], MAX_DIM, "window x")?;
+                let y = parse_i32_signed(fields[3], MAX_DIM, "window y")?;
                 let width = parse_u32_digits(fields[4], MAX_DIM, "window width")?;
                 let height = parse_u32_digits(fields[5], MAX_DIM, "window height")?;
                 let focused = parse_bool01(fields[6], "window focused")?;

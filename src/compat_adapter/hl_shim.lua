@@ -132,7 +132,7 @@ end
 local lines = {}
 local counts = {}
 local config_values = {}
-local WANTED_CONFIG = { "general.layout", "general.gaps_in", "general.gaps_out", "general.border_size", "general.col.active_border", "general.col.active_border.colors.1", "general.col.inactive_border", "general.resize_on_border", "general.extend_border_grab_area", "binds.drag_threshold" }
+local WANTED_CONFIG = { "general.layout", "scrolling.column_width", "general.gaps_in", "general.gaps_out", "general.border_size", "general.col.active_border", "general.col.active_border.colors.1", "general.col.inactive_border", "general.resize_on_border", "general.extend_border_grab_area", "binds.drag_threshold" }
 local WANTED_SET = {}
 for _, key in ipairs(WANTED_CONFIG) do
   WANTED_SET[key] = true
@@ -881,6 +881,27 @@ end
 function hl.config(config)
   bump("hl.config")
   if serve_mode and (in_callback or loaded) then
+    if type(config) == "table" then
+      local only, layout = true, nil
+      for key, value in pairs(config) do
+        if key ~= "general" or type(value) ~= "table" then
+          only = false
+        else
+          for inner, v in pairs(value) do
+            if inner ~= "layout" or (v ~= "dwindle" and v ~= "scrolling") then
+              only = false
+            else
+              layout = v
+            end
+          end
+        end
+      end
+      if only and layout then
+        bump("runtime_config_layout")
+        emit_runtime("config_layout " .. layout)
+        return
+      end
+    end
     bump("runtime_config_ignored")
     emit_runtime("runtime_config_ignored")
     return
@@ -1354,11 +1375,12 @@ function hl.workspace_rule(spec)
       end
       local ws = spec.workspace
       if not other and field_count == 2 and type(ws) == "string" and #ws <= 2
-          and ws:match("^[1-9]%d*$") and spec.layout == "dwindle" then
+          and ws:match("^[1-9]%d*$")
+          and (spec.layout == "dwindle" or spec.layout == "scrolling") then
         local n = tonumber(ws)
         if n and n >= 1 and n <= MAX_WORKSPACE_SLOTS then
-          bump("runtime_workspace_rule_dwindle")
-          emit_runtime("workspace_rule_dwindle " .. ws)
+          bump("runtime_workspace_rule_" .. spec.layout)
+          emit_runtime("workspace_rule_" .. spec.layout .. " " .. ws)
           return
         end
       end
@@ -1369,6 +1391,12 @@ function hl.workspace_rule(spec)
   end
   if type(spec) == "table" then
     rec("workspace_rule", spec.workspace, spec.layout, spec.persistent)
+    local ws, layout = spec.workspace, spec.layout
+    if type(ws) == "string" and #ws <= 2 and ws:match("^[1-9]%d*$")
+        and tonumber(ws) <= MAX_WORKSPACE_SLOTS
+        and (layout == "dwindle" or layout == "scrolling") then
+      add_line("workspace_layout\t" .. ws .. "\t" .. layout)
+    end
   end
 end
 
@@ -2112,7 +2140,7 @@ if serve_mode and ok then
     elseif line:sub(1, 7) == "invoke " then
       local seq, op, ws_raw, mode = line:sub(8):match("^([1-9]%d*) (workspace_mode) ([1-9]%d?) (%S+)$")
       if not seq or seq:match("^0") or tonumber(seq) > 0x7fffffff
-          or (mode ~= "dwindle" and mode ~= "floating")
+          or (mode ~= "dwindle" and mode ~= "floating" and mode ~= "scrolling")
           or not tonumber(ws_raw) or tonumber(ws_raw) > MAX_WORKSPACE_SLOTS then
         emit_runtime("protocol_error")
       elseif type(workspace_mode_fn) ~= "function" then

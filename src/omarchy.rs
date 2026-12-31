@@ -206,6 +206,16 @@ fn parse_i32_nonneg(value: &str, max: i32, what: &str) -> Result<i32, String> {
     Ok(parsed)
 }
 
+fn parse_i32_signed_bounded(value: &str, max: i32, what: &str) -> Result<i32, String> {
+    let parsed: i32 = value
+        .parse()
+        .map_err(|_| format!("invalid {what} number"))?;
+    if parsed.unsigned_abs() > max as u32 {
+        return Err(format!("{what} out of range"));
+    }
+    Ok(parsed)
+}
+
 fn validate_hex_rgb(value: &str) -> Result<String, String> {
     if value.len() != 6 || !value.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err("invalid theme color".to_string());
@@ -300,7 +310,7 @@ pub fn parse_state_response(response: &str) -> Result<Snapshot, String> {
                     return Err("too many workspace entries".to_string());
                 }
                 let fields: Vec<&str> = value.split(',').collect();
-                if fields.len() != 3 {
+                if fields.len() != 3 && fields.len() != 4 {
                     return Err("malformed workspace_entry".to_string());
                 }
                 let id = parse_u32_bounded(fields[0], MAX_WORKSPACES as u32, "workspace id")?;
@@ -383,8 +393,8 @@ pub fn parse_state_response(response: &str) -> Result<Snapshot, String> {
                 if ws == 0 {
                     return Err("window workspace must be non-zero".to_string());
                 }
-                let x = parse_i32_nonneg(fields[2], 4096, "window x")?;
-                let y = parse_i32_nonneg(fields[3], 4096, "window y")?;
+                let x = parse_i32_signed_bounded(fields[2], 4096, "window x")?;
+                let y = parse_i32_signed_bounded(fields[3], 4096, "window y")?;
                 let width = parse_u32_bounded(fields[4], 4096, "window width")?;
                 let height = parse_u32_bounded(fields[5], 4096, "window height")?;
                 let focused = parse_bool01(fields[6], "window focused")?;

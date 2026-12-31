@@ -4752,3 +4752,41 @@ D56/D58/D59/D61/D62/D63/D64/D65/D66/D67/D68/D73/D82/D83/D84/D85/D86/D87/D88/D89/
   DMA-BUF/DRM/scanout/R2/R3 remain BLOCKED/absent (D25–D29, D231). Details in
   `docs/decisions.md` D231, `docs/evidence.md` D231, `docs/contracts.md` §127
   and `docs/performance-atlas.md` §17.
+
+## D232 measured addition — bounded stock scrolling workspace layout
+
+- **Scope.** Authority `core/wm.rs` generic scrolling layout state/geometry/
+  transitions, `WmConfig.scrolling_column_width`, closed layout commands and
+  atomic adapter config/`wl` layout install/reset, truthful state/status/Hypr
+  `tiledLayout`/signed coordinates; external shim/protocol/adapters closed
+  translation. No dependency, stock Omarchy file, diagnose schema field
+  (`field_count=76`), image build, Lua split or minification change.
+- **Measured fresh bounded lab (`budget-1798683030` PASS, oom_kill=0;
+  `footprint-1798683039` `budget_verdict=yes`).** Authority
+  **50,729/50,900** SLOC (`core/wm.rs` 3,730; session/mod.rs raw 6,992/7,130);
+  renderer **2,345/2,400**; nested **1,339/1,365**; adapter Rust
+  **12,675/12,950**; Lua shim **2,168/2,200** lines; client presentation
+  **3,166/3,300**; deployment **70,254/70,750** SLOC. Authority unstripped
+  39,157,472 B (diagnostic reference 39,600,000) / stripped
+  **4,638,000/4,692,000 B**; Lua adapter stripped 1,180,936/1,185,000 B;
+  Hypr adapter stripped 683,208/695,800 B; deployment stripped
+  **6,502,144/6,576,000 B**; ready RSS 5,336/6,144 KiB (budget), baseline RSS
+  5,328/6,144 KiB (footprint); idle 0 ns / 0 ctx; deps 64/70/125;
+  `prod_diagnose_bytes=1815`, `field_count=76`.
+- **Deliberate measured revision.** `ADAPTER_RUST_SLOC_BUDGET 12,650 -> 12,950`
+  (12,675 measured, 275 headroom ~2.1%) for the closed protocol/state/adapter
+  scrolling support (+132 SLOC across protocol, state, hypr_ipc, adapters).
+  All other SLOC/binary ceilings unchanged and passing; authority headroom 171
+  and deployment headroom 496 remain within existing deliberate ceilings. No
+  code was moved out/excluded/minified/compressed/obfuscated, no Lua split and
+  no dependency/package added.
+- **Validation summary.** `doctor-1798682426` PASS; `fmt-fix-1798682432`/
+  `fmt-1798682437` PASS; `clippy-1798682446` PASS; focused
+  `compat_lua_adapter` 84/0 + `hypr_ipc_adapter` 33/0 and `core::wm::tests`
+  36/0; `test-1798682491` 950 passed/0 failed/60 ignored across 68 blocks;
+  `working-day-court-1798682630`/`-1798682668` 35 PASS/11 SKIP/6 BLOCKED/0
+  FAIL across 52; `omarchy-court-1798682709`/`-1798682798`/`-1798682901`
+  three 10/0; `usability-court-1798682989` PASS; `lock-court-1798683003`
+  4/0; `lua-adapter-court-1798683009` 7/0; `budget-1798683030` PASS;
+  `footprint-1798683039` `budget_verdict=yes`; all oom_kill=0. Remaining gaps
+  are listed in contracts §128/evidence D232.

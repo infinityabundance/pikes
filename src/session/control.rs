@@ -8,8 +8,9 @@
 use super::exec::{self, ExecStatus};
 use super::*;
 use crate::core::wm::{
-    valid_window_tag, Direction, FullscreenMode, SpecialWorkspaceName, MAX_FLOAT_COORD,
-    MAX_FLOAT_DIMENSION, MAX_FLOAT_REL_STEP, MAX_RESIZE_PIXELS, MAX_SPECIAL_WORKSPACES,
+    valid_window_tag, Direction, FullscreenMode, SpecialWorkspaceName, WorkspaceLayout,
+    MAX_FLOAT_COORD, MAX_FLOAT_DIMENSION, MAX_FLOAT_REL_STEP, MAX_RESIZE_PIXELS,
+    MAX_SPECIAL_WORKSPACES,
 };
 use adapter_ipc::AdapterAction;
 
@@ -300,6 +301,50 @@ impl SessionState {
                 }
                 self.wm_handle_command(WmCommand::FocusDirection(direction));
                 format!("ok wm-focus-direction {}\n", direction.label())
+            }
+            Some("omarchy-workspace-layout") => {
+                let workspace = parts.next();
+                let layout = parts.next();
+                let extra = parts.next();
+                let (Some(workspace), Some(layout), None) = (workspace, layout, extra) else {
+                    return ControlDispatch::Reply(
+                        "err usage: omarchy-workspace-layout N dwindle|scrolling\n".to_string(),
+                    );
+                };
+                let Ok(workspace) = workspace.parse::<usize>() else {
+                    return ControlDispatch::Reply("err invalid workspace\n".to_string());
+                };
+                if workspace == 0 || workspace > WORKSPACE_COUNT {
+                    return ControlDispatch::Reply("err workspace out of range\n".to_string());
+                }
+                let Some(layout) = WorkspaceLayout::from_label(layout) else {
+                    return ControlDispatch::Reply("err invalid layout\n".to_string());
+                };
+                if let Some(err) = self.wm_control_ready() {
+                    return ControlDispatch::Reply(err.to_string());
+                }
+                self.wm_handle_command(WmCommand::SetWorkspaceLayout {
+                    workspace: workspace - 1,
+                    layout,
+                });
+                format!("ok wm-workspace-layout {workspace} {}\n", layout.label())
+            }
+            Some("omarchy-default-layout") => {
+                let layout = parts.next();
+                let extra = parts.next();
+                let (Some(layout), None) = (layout, extra) else {
+                    return ControlDispatch::Reply(
+                        "err usage: omarchy-default-layout dwindle|scrolling\n".to_string(),
+                    );
+                };
+                let Some(layout) = WorkspaceLayout::from_label(layout) else {
+                    return ControlDispatch::Reply("err invalid layout\n".to_string());
+                };
+                if let Some(err) = self.wm_control_ready() {
+                    return ControlDispatch::Reply(err.to_string());
+                }
+                self.wm_handle_command(WmCommand::SetDefaultLayout(layout));
+                format!("ok wm-default-layout {}\n", layout.label())
             }
             Some("omarchy-move-window") => {
                 let id = parts.next();

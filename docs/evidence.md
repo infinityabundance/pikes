@@ -17686,3 +17686,63 @@ no host devices, no Python). Artifacts are fresh under `lab/artifacts/`.
   syncobj/DRM master/seat are absent in the bounded lab; guest DRM/VKMS/PRIME/
   explicit-sync evidence is synthetic QEMU TCG only. D231 is a bounded
   software-GL contract slice and makes no hardware/GPU/async-fence claim.
+
+## D232 — Stock scrolling workspace layout evidence
+
+- **Scope and ownership.** Authority `src/core/wm.rs` owns generic
+  `WorkspaceLayout`, per-workspace overrides/default, fixed-point column width,
+  scrolling columns/target sizes/camera offset, deterministic geometry and
+  focus/swap/resize/group/floating/special transitions; session
+  `control.rs`/`adapter_ipc.rs`/`status.rs` own closed typed layout commands,
+  atomic adapter config/`wl` install/reset and truthful state/status; external
+  `hl_shim.lua`, `protocol.rs`, `pikes-compat-lua.rs`, `state.rs`,
+  `hypr_ipc.rs`, `pikes-compat-hypr.rs` own closed Lua/Hypr translation only.
+  No Hyprland/Lua syntax in authority, no dependency/package, no stock Omarchy
+  edit, no diagnose schema change (`field_count=76`), no minify/Lua split.
+- **Research.** Verified pinned Omarchy files/scripts and Hyprland 0.57.2
+  `ScrollingAlgorithm.cpp`/`ScrollTapeController.cpp`/`ConfigValues.cpp`
+  (default column width 0.5, Omarchy 0.49, fullscreen_on_one_column=true,
+  min/max resize, fit/center semantics, horizontal-primary gaps); no live
+  differential reference exists/authorised. Inferred/bounded contract recorded
+  in contracts §128; no full Hyprland scrolling parity claim.
+- **Geometry oracle (320x240, pinned gaps_in=5, gaps_out=10, border=2,
+  column_width=0.49).** One window `17,12,286x216`; two sequential windows
+  `20,12,133x216` + `167,12,133x216`; three sequential windows (new column
+  fit offset 141) `-124,12,133x216`, `23,12,133x216`, `170,12,133x216`.
+  Odd 321x241 zero gaps/border two columns `3,0,157x241` +
+  `160,0,158x241`. Unit tests assert these exact values and focus/swap/resize,
+  fullscreen/maximized/floating/group/special transitions.
+- **Real consumer proof.** `working-day-court` `workspace_modes_scrolling` PASS
+  (manifest promoted PASS/required/Implemented) with unmodified pinned config,
+  real Lua 5.5.1, Hypr IPC shim, real GTK3/Qt6/foot windows: stock toggle
+  scrolling -> dwindle -> floating -> scrolling, current/default scripts,
+  truthful `activeworkspace`/`workspaces` `tiledLayout=scrolling` and state
+  workspace entries, exact geometries, focus wrap/fit, swap, stock keyboard
+  resize expand/shrink, fullscreen/maximized/floating restore, group slot/
+  active/out, worker SIGKILL layout and byte-exact frame preservation,
+  lock/unlock restore, reload retention/reset and default propagation. Court
+  totals **35 PASS / 11 SKIP / 6 BLOCKED / 0 FAIL across 52**.
+- **Focused tests.** `tests/compat_lua_adapter.rs` 84/0 (including new
+  scrolling config/workspace-layout/control/install rejection tests);
+  `tests/hypr_ipc_adapter.rs` 33/0 (scrolling tiledLayout/negative coordinate
+  state/JSON test); `core::wm::tests` 36/0; `lua-adapter-court` 7/0.
+- **Measured bounded lab.** `budget-1798683030` PASS (oom_kill=0): authority
+  50,729/50,900 SLOC (`core/wm.rs` 3,730; session/mod.rs raw 6,992/7,130),
+  adapter Rust 12,675/12,950, Lua shim 2,168/2,200, deployment
+  70,254/70,750 SLOC; authority stripped 4,638,000/4,692,000 B, Lua adapter
+  stripped 1,180,936/1,185,000 B, Hypr adapter 683,208/695,800 B, deployment
+  stripped 6,502,144/6,576,000 B; ready RSS 5,336/6,144 KiB, idle 0/0.
+  `footprint-1798683039` `budget_verdict=yes` (baseline RSS 5,328/6,144 KiB,
+  prod_diagnose_bytes 1815, deps 64/70/125). Deliberate measured revision:
+  `ADAPTER_RUST_SLOC_BUDGET 12,650 -> 12,950` (275 headroom) for protocol/
+  state/adapter scrolling support; all other ceilings unchanged and passing.
+  Full test `test-1798682491` 950 passed/0 failed/60 ignored across 68 blocks;
+  working-day `-1798682630`/`-1798682668` 35 PASS/11 SKIP/6 BLOCKED/0 FAIL;
+  omarchy `-1798682709`/`-1798682798`/`-1798682901` three 10/0; usability
+  `-1798682989` PASS; lock `-1798683003` 4/0; lua adapter `-1798683009` 7/0;
+  doctor `-1798682426` PASS; all oom_kill=0.
+- **Non-claims/remaining gaps.** No live differential Hyprland reference; no
+  gestures, layoutmsg consume/expel/promote/colresize, explicit column-width
+  lists, follow/focus-fit/follow-min-visible/direction/animation options,
+  tiled pointer drag-resize or non-covering fullscreen strip geometry; these
+  remain open and are not faked.

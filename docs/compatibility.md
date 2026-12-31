@@ -1740,3 +1740,34 @@ three 10/0 passes after the known remap-race failure `-1798670437`,
 `field_count=76`, deps 64/70/125; measured SLOC ceiling revisions
 48,500->49,650 and 67,800->69,000). See `docs/contracts.md` §123,
 `docs/decisions.md` D227 and `docs/evidence.md` D227.
+
+**D232 truthful stock scrolling workspace layout:** the earlier scrolling
+refusal and honest SKIP are superseded for the bounded stock-selectable flow.
+The authority now owns generic per-workspace `dwindle`/`scrolling` layout and a
+bounded `scrolling.column_width` (default 0.49; config 0.10..=1.00), with
+deterministic columns/stacking, fullscreen-on-one-column, centering/fit camera
+offset, horizontal-primary gaps/border rounding, focus left/right wrap/fit,
+up/down within-column, directional swap, stock keyboard relative resize,
+fullscreen/maximized/floating/group/special interactions, and deterministic
+switches back to dwindle. Typed control commands
+`omarchy-workspace-layout N dwindle|scrolling` and
+`omarchy-default-layout dwindle|scrolling`; closed shim runtime
+`hl.workspace_rule` layout and exact `hl.config({general={layout=...}})`,
+load-time saved layout records, atomic adapter `wl`+config install/reset and
+truthful action counts/`ok`; truthful fourth `workspace_entry` layout field,
+Hypr `tiledLayout`/`getoption general:layout`, status `wm_layout_policy`/
+`wm_default_layout`/`wm_scrolling_column_width` and signed window coordinates.
+Real unmodified pinned config + Lua 5.5.1 + Hypr shim + real GTK3/Qt6/foot
+`workspace_modes_scrolling` PASS in `working-day-court` proves stock toggle
+scrolling/dwindle/floating, exact 320x240 geometries (1=`17,12,286x216`,
+2=`20,12,133x216`+`167,12,133x216`, 3=`-124,12,133x216`+`23,12,133x216`+
+`170,12,133x216`), resize/fullscreen/maximized/floating/group/special,
+worker-SIGKILL/lock/reload retention/reset and truthful `tiledLayout`.
+Non-claims/remaining gaps: no live Hyprland differential reference; gestures,
+layoutmsg consume/expel/promote/colresize, explicit column-width lists,
+follow/focus-fit/row-height/direction/animation options, tiled pointer
+drag-resize and non-covering fullscreen strip geometry remain open; full
+Hyprland scrolling parity is not claimed. Remaining runtime config/shadow/
+opacity/titlebar effects and other independent gaps are unchanged. See
+`docs/contracts.md` §128, `docs/decisions.md` D232 and `docs/evidence.md`
+D232.

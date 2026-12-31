@@ -504,8 +504,8 @@ fn handle_request(
         Request::CursorPosPlain => hypr::cursorpos_plain(snapshot),
         Request::GetOption(name) => match fetch_snapshot(&opts.runtime_dir) {
             Ok(live) => hypr::getoption_json(&live, &name).unwrap_or_else(|code| code.to_string()),
-            Err(_) => {
-                logger.log("event option_unavailable");
+            Err(code) => {
+                logger.log(&format!("event option_unavailable reason={code}"));
                 "err option unavailable".to_string()
             }
         },

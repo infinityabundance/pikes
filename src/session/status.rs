@@ -205,10 +205,11 @@ impl SessionState {
         for workspace in 0..WORKSPACE_COUNT {
             let _ = writeln!(
                 out,
-                "workspace_entry={},{},{}",
+                "workspace_entry={},{},{},{}",
                 workspace + 1,
                 u8::from(workspace == current),
-                self.wm.workspace_windows(workspace).len()
+                self.wm.workspace_windows(workspace).len(),
+                self.wm.workspace_layout_label(workspace)
             );
         }
         for (slot, name) in self.wm.special_names().iter().enumerate() {
@@ -1048,7 +1049,13 @@ impl SessionState {
         write_field!(out, "seat_pointer_objects", self.pointers.len());
         write_field!(out, "wm_enabled", u8::from(self.config.wm_enabled));
         let wm_cfg = self.wm.config();
-        write_field!(out, "wm_layout_policy", self.wm.layout_label());
+        write_field!(out, "wm_layout_policy", self.wm.current_layout_label());
+        write_field!(out, "wm_default_layout", self.wm.layout_label());
+        write_field!(
+            out,
+            "wm_scrolling_column_width",
+            wm_cfg.scrolling_column_width
+        );
         write_field!(out, "wm_gaps_in", wm_cfg.gaps_in);
         write_field!(out, "wm_gaps_out", wm_cfg.gaps_out);
         write_field!(out, "wm_border_size", wm_cfg.border_size);

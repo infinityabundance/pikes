@@ -2167,3 +2167,18 @@ shell-owned notifications-layer remap race then `-1798664691`/`-1798664780`/
 `budget-1798664994` PASS; `footprint-1798665066` `budget_verdict=yes`; all
 oom_kill=0, `field_count=76`, deps 64/70/125. See `docs/contracts.md` §121,
 `docs/decisions.md` D225 and `docs/evidence.md` D225.
+
+**D232 stock scrolling layout audit update:** the historical scrolling refusal
+and `workspace_modes_scrolling` SKIP are superseded by the bounded D232
+implementation: authority generic per-workspace layout enum/default/overrides,
+config-validated `scrolling.column_width` (0.49 pinned, 0.10..=1.00 accepted),
+deterministic columns/stacking/camera fit/gaps/rounding, focus wrap/swap/
+relative resize and fullscreen/maximized/floating/group/special transitions,
+closed typed control commands, closed shim workspace-rule/config translation,
+atomic install `wl`/config reset/retention, truthful state 4th layout field/
+Hypr `tiledLayout`/signed coordinates, and real pinned config + GTK3/Qt6/foot
+`workspace_modes_scrolling` PASS. Unit/adapter tests pass; no live differential
+reference, no gestures/advanced layoutmsg/column-width lists/follow/focus-fit
+options, no tiled pointer drag-resize and no non-covering fullscreen strip;
+full parity is not claimed. See `docs/contracts.md` §128, `docs/decisions.md`
+D232 and `docs/evidence.md` D232.

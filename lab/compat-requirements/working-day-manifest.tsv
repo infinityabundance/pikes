@@ -65,4 +65,4 @@ window_width_notification	BLOCKED	notifications	external_environment	Environment
 worker_recovery	PASS	wm	required	Implemented	Implemented	Not applicable	-
 workspace_mode_ack_truthful	PASS	wm	required	Implemented	Implemented	Not applicable	-
 workspace_modes_runtime	PASS	wm	required	Implemented	Implemented	Not applicable	-
-workspace_modes_scrolling	SKIP	wm	deferred_capability	Missing	Missing	Not applicable	scrolling and other non-dwindle tiled layouts are not implemented by the bounded authority and are refused with err unsupported_layout; runtime visual effects and titlebars remain deferred
+workspace_modes_scrolling	PASS	wm	required	Implemented	Implemented	Not applicable	-

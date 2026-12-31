@@ -250,9 +250,17 @@ better execution. Razor-thin is the implementation, not the experience.
   no_anim/rounding/scroll_touchpad/focus_on_activate, content/xwayland/float/
   fullscreen/pin match keys, special workspaces and dynamic runtime shadow/
   opacity/titlebar configuration.
-- [ ] **P1 scrolling layout:** implement the stock scrolling layout
-  (columns, focus/follow, wrap, column width, gestures/options, accurate
-  `tiledLayout`, toggle/current/default/rule flow) rather than refusing it.
+- [x] **P1 scrolling layout (D232, bounded stock subset):** stock-toggle
+  scrolling/dwindle/floating flow, accurate `tiledLayout`/state/status,
+  per-workspace/default layout rules, 0.49 column width config, deterministic
+  horizontal columns/stacked targets, focus wrap/fit, directional swap,
+  relative keyboard resize, fullscreen/maximized/floating/group/special
+  interactions, recovery/lock/reload retention/reset are implemented and
+  proven with real GTK/Qt/foot windows and the pinned scripts. Remaining
+  honest gaps: gestures, consume/expel/promote/colresize layoutmsg and
+  explicit column-width lists, follow/fit/follow-min-visible/direction
+  options, animation/pointer tiled drag-resize, and no live Hyprland
+  differential reference; full Hyprland scrolling parity is not claimed.
 - [ ] **P1 pause/retire phrase-matched Lua:** route supported Lua operations
   through the existing interpreter with truthful completion, authentication and
   bounded execution; retire exact phrase parsers where a general bounded
@@ -1122,8 +1130,12 @@ rather than adding more.
   lab, and guest DRM/VKMS/PRIME/explicit-sync evidence is synthetic QEMU TCG
   only. GPU buffer import/synchronisation and hardware verification remain
   open; D231 is a bounded software-GL contract slice only.
-  Steps (3), (8), (10), (11) and the hardware/DMA-BUF portion of (9) remain
-  open.
+  D232 completes the bounded stock scrolling-layout slice of item 10
+  (workspace layout model, adapter/config flow, truthful `tiledLayout`,
+  real-window geometry/interaction/recovery tests); the remainder of item 10
+  (full visual/protocol/ecosystem parity and advanced scrolling options)
+  remains open. Steps (3), (8), (10), (11) and the hardware/DMA-BUF portion of
+  (9) remain open.
 - [ ] Finish the targeted corrections, then tighten the measured budgets to
   reflect deleted code (never keep stale headroom silently, never minify or
   obscure code to fit a line count). The existing TODO and Atlases govern the
@@ -2464,3 +2476,21 @@ authority `WmCommand` reducer and stay inside budgets.
   D205 truthful external `hyprctl` lock/pid/config/installed-keymap devices/
   exact fullscreen 0/1/2 with live authority refusal and real shell gaps
   geometry. Everything beyond this is open/skipped/blocked as listed above.
+
+## D232 — Stock scrolling workspace layout (D222 §D item 10 / D211 P1 slice)
+
+D232 replaces the `WorkspaceMode::Scrolling` refusal with a bounded, truthful
+stock scrolling layout: generic authority per-workspace dwindle/scrolling
+layout, config-validated `scrolling.column_width` (pinned 0.49), deterministic
+columns/stacking/centering-fit/gaps/rounding, focus wrap/fit, swap, stock
+keyboard relative resize, fullscreen/maximized/floating/group/special
+interactions, closed control commands, closed shim workspace-rule/config
+translation and atomic `wl` layout install/reset, truthful state/Hypr
+`tiledLayout` and signed coordinates. `workspace_modes_scrolling` is promoted
+PASS with real pinned config/Lua 5.5.1/Hypr shim/GTK3/Qt6/foot proof
+(35 PASS/11 SKIP/6 BLOCKED/0 FAIL across 52). Remaining honest gaps: gestures,
+layoutmsg consume/expel/promote/colresize, explicit column-width lists,
+follow/focus-fit/row-height/direction/animation options, tiled pointer
+drag-resize, non-covering fullscreen strip geometry and no live Hyprland
+differential reference; full scrolling parity is not claimed. See
+`docs/contracts.md` §128, `docs/decisions.md` D232 and `docs/evidence.md` D232.
