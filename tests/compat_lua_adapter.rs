@@ -3252,8 +3252,9 @@ fn authority_pointer_tiled_reorder_split_resize_border_lock_and_worker_recovery(
         geom(&parse_wm_layout(&sess.status()).unwrap()),
         initial_geom
     );
-    // Tiled drag left -> right swaps tree leaves atomically, keeps focus on the
-    // dragged window, leaves tiled xdg states and produces the exact scene.
+    // Tiled drag left -> right splits the target (equal two-window split),
+    // keeps focus on the dragged window, leaves tiled xdg states and produces
+    // the exact scene.
     pointer(&sess, "synthetic-pointer-move 80 120");
     pointer(&sess, "synthetic-pointer-button 272 pressed");
     pointer(&sess, "synthetic-pointer-move 220 120");
@@ -3944,7 +3945,7 @@ fn authority_pointer_nested_dwindle_resize_is_axis_bounded_and_recovers() {
     assert_eq!(geom_map(&sess.status()), continued_geom);
 
     // Topmost drop-target enforcement: tiled A dragged onto floating C that
-    // overlaps tiled B must not see through C and swap A with B; an exposed
+    // overlaps tiled B must not see through C to split with B; an exposed
     // tiled B remains a valid target.
     synth_modifiers(&sess, 0);
     let c_id = state_window_id(&sess.ctl("omarchy-state"), &c_key);
@@ -4012,9 +4013,65 @@ fn authority_pointer_nested_dwindle_resize_is_axis_bounded_and_recovers() {
     let swapped = sess.wait_status(
         |s| s.get("pointer_buttons").is_some_and(|v| v == "0") && geom_map(s) == expected_swap,
         T,
-        "tiled B drop swaps A and B while floating C stays",
+        "tiled B drop splits A after B while floating C stays",
     );
     assert_eq!(geom_map(&swapped), expected_swap);
+
+    // Three-window split drop: unfloat C so all three tiles are in the tree
+    // (B left, A top-right, C bottom-right, focus A), then drag B onto the
+    // right half of A. The pinned Hyprland-compatible drop splits A's target
+    // box instead of swapping: A/B become top-left/top-right, C spans the
+    // bottom row, order becomes A,B,C and focus follows dragged B.
+    assert!(sess
+        .ctl(&format!("omarchy-toggle-float {c_id}"))
+        .starts_with("ok"));
+    sess.wait_status(
+        |s| {
+            let g = geom_map(s);
+            g.get(&b_key).is_some_and(|v| *v == (12, 12, 141, 216))
+                && g.get(&a_key).is_some_and(|v| *v == (167, 12, 141, 101))
+                && g.get(&c_key).is_some_and(|v| *v == (167, 127, 141, 101))
+        },
+        T,
+        "three tiled windows before split drop",
+    );
+    synth_modifiers(&sess, MOD_SUPER);
+    pointer(&sess, "synthetic-pointer-move 80 120");
+    pointer(&sess, "synthetic-pointer-button 272 pressed");
+    pointer(&sess, "synthetic-pointer-move 280 60");
+    pointer(&sess, "synthetic-pointer-button 272 released");
+    let split_h = sess.wait_status(
+        |s| {
+            let g = geom_map(s);
+            g.get(&a_key).is_some_and(|v| *v == (12, 12, 141, 101))
+                && g.get(&b_key).is_some_and(|v| *v == (167, 12, 141, 101))
+                && g.get(&c_key).is_some_and(|v| *v == (12, 127, 296, 101))
+                && parse_wm_layout(s).is_ok_and(|l| l.iter().any(|e| e.key() == b_key && e.focused))
+        },
+        T,
+        "horizontal split drop of three tiled windows",
+    );
+    assert_eq!(split_h["pointer_buttons"], "0");
+    // Drag C onto the top half of A: after removing C the target A box is
+    // taller than wide, so the drop creates a vertical split in the left
+    // column (C top, A bottom) with B spanning the right column.
+    pointer(&sess, "synthetic-pointer-move 160 180");
+    pointer(&sess, "synthetic-pointer-button 272 pressed");
+    pointer(&sess, "synthetic-pointer-move 80 50");
+    pointer(&sess, "synthetic-pointer-button 272 released");
+    synth_modifiers(&sess, 0);
+    let split_v = sess.wait_status(
+        |s| {
+            let g = geom_map(s);
+            g.get(&c_key).is_some_and(|v| *v == (12, 12, 141, 101))
+                && g.get(&a_key).is_some_and(|v| *v == (12, 127, 141, 101))
+                && g.get(&b_key).is_some_and(|v| *v == (167, 12, 141, 216))
+                && parse_wm_layout(s).is_ok_and(|l| l.iter().any(|e| e.key() == c_key && e.focused))
+        },
+        T,
+        "vertical split drop of three tiled windows",
+    );
+    assert_eq!(split_v["pointer_buttons"], "0");
     sess.quit();
 }
 

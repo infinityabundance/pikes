@@ -3594,12 +3594,26 @@ claim without evidence. Keep classifications honest and the authority razor-thin
 - [ ] **Canonical floating geometry.** A floating window set to 800×600 must
   report 800×600, not 796×596; find and fix the four-pixel border/gap/geometry
   discrepancy in the shared canonical geometry model and test it.
-- [ ] **Tiled drop semantics.** Dropping a tiled window must split the target
-  like Hyprland, not swap. Fix `pointer_tiled_drop_target()` so the topmost hit
-  is selected before eligibility validation (an overlapping floating window
-  must not let a drag select a tile underneath), add three-window drop tests and
-  nested-tree resize edge semantics tests retaining border-grab edges instead
-  of forwarding both axes blindly.
+- [x] **Tiled drop semantics.** Dropping a tiled window splits the target like
+  Hyprland, not swap. `WmCommand::DropWindow` atomically validates both windows
+  on the same visible workspace as tiled, non-floating, non-fullscreen,
+  non-pinned, non-grouped and distinct; removes the source first; places the
+  source first (left/top) or second (right/bottom) by the drop point relative
+  to the target box midpoint on the split axis against the remaining dwindle
+  tree (`w <= h` vertical, otherwise horizontal, default 1.0 ratio); reorders
+  `ws.order`; and focuses the source. Invalid drops are atomic `Unchanged`.
+  Scrolling drops insert an adjacent bounded-width column (preserving the
+  source column width, clamped/fitted by the existing helpers) instead of
+  swapping; pinned Hyprland scrolling drop semantics were not separately
+  verified, so this is the closest deterministic atomic non-swap insertion.
+  `SwapWindow` remains for explicit `layout.swap_window`/keyboard swaps. The
+  release path resolves the topmost hit first and the command rejects an
+  ineligible topmost window (overlapping floating/fullscreen does not see
+  through); nested-tree resize edge latching is unchanged. Unit tests cover
+  three-window dwindle left/right and top/bottom splits with exact tree,
+  order, focus and atomic rejections plus scrolling before/after width
+  preservation; the real three-client SHM test proves horizontal and vertical
+  split drops and the existing two-window pointer tests remain exact. (D257)
 - [ ] **Workspace count.** Pikes reports 10 where pinned Hyprland reports 2 in
   the stock session; reconcile with pinned Hyprland semantics and add a
   comparison row.

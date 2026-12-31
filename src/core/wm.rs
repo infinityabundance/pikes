@@ -469,6 +469,10 @@ fn work_area(area: TileRect, gaps_out: u32) -> TileRect {
 
 type FloatRect = (f64, f64, f64, f64);
 
+fn float_rect(r: TileRect) -> FloatRect {
+    (r.x.into(), r.y.into(), r.width.into(), r.height.into())
+}
+
 /// Fixed-point dwindle split ratio matching pinned Hyprland `splitRatio`
 /// semantics: the first (left/top) child receives `ratio/2` of the parent
 /// extent, default `1.0`, clamped to Hyprland's `0.1..=1.9` (5%..95%).
@@ -546,6 +550,15 @@ enum DwindleNode {
 }
 
 impl DwindleNode {
+    fn split(split_top: bool, ratio: u32, first: Self, second: Self) -> Self {
+        Self::Split {
+            split_top,
+            ratio,
+            first: Box::new(first),
+            second: Box::new(second),
+        }
+    }
+
     fn contains(&self, key: SurfaceKey) -> bool {
         match self {
             Self::Leaf(k) => *k == key,
@@ -570,7 +583,8 @@ impl DwindleNode {
         }
     }
 
-    fn layout_boxes(&self, x: f64, y: f64, w: f64, h: f64, out: &mut Vec<(SurfaceKey, TileRect)>) {
+    fn layout_boxes(&self, rect: FloatRect, out: &mut Vec<(SurfaceKey, TileRect)>) {
+        let (x, y, w, h) = rect;
         match self {
             Self::Leaf(k) => out.push((*k, rounded_box(x, y, w, h))),
             Self::Split {
@@ -580,29 +594,42 @@ impl DwindleNode {
                 second,
             } => {
                 let (fb, sb) = split_boxes(*split_top, *ratio, x, y, w, h);
-                first.layout_boxes(fb.0, fb.1, fb.2, fb.3, out);
-                second.layout_boxes(sb.0, sb.1, sb.2, sb.3, out);
+                first.layout_boxes(fb, out);
+                second.layout_boxes(sb, out);
             }
         }
     }
 
     /// Insert `key` by splitting `anchor`'s leaf box using its current aspect.
+    /// With a drop point `key` is the first (left/top) child before the box
+    /// midpoint on the split axis and the second child otherwise, matching
+    /// pinned Hyprland `CDwindleAlgorithm::addTarget`; without one it is second.
     fn insert_at(
         self,
         anchor: SurfaceKey,
         key: SurfaceKey,
-        x: f64,
-        y: f64,
-        w: f64,
-        h: f64,
-    ) -> Self {
+        rect: FloatRect,
+        drop: Option<(i32, i32)>,
+    ) -> (Self, Option<bool>) {
+        let (x, y, w, h) = rect;
         match self {
-            Self::Leaf(k) if k == anchor => Self::Split {
-                split_top: w <= h,
-                ratio: SPLIT_RATIO_DEFAULT,
-                first: Box::new(Self::Leaf(k)),
-                second: Box::new(Self::Leaf(key)),
-            },
+            Self::Leaf(k) if k == anchor => {
+                let split_top = w <= h;
+                let second = drop.is_none_or(|(px, py)| {
+                    if split_top {
+                        f64::from(py) >= y + h / 2.0
+                    } else {
+                        f64::from(px) >= x + w / 2.0
+                    }
+                });
+                let (first, second_node) = if second {
+                    (Self::Leaf(k), Self::Leaf(key))
+                } else {
+                    (Self::Leaf(key), Self::Leaf(k))
+                };
+                let node = Self::split(split_top, SPLIT_RATIO_DEFAULT, first, second_node);
+                (node, Some(second))
+            }
             Self::Split {
                 split_top,
                 ratio,
@@ -611,29 +638,16 @@ impl DwindleNode {
             } => {
                 let (fb, sb) = split_boxes(split_top, ratio, x, y, w, h);
                 if first.contains(anchor) {
-                    Self::Split {
-                        split_top,
-                        ratio,
-                        first: Box::new(first.insert_at(anchor, key, fb.0, fb.1, fb.2, fb.3)),
-                        second,
-                    }
+                    let (first, placed) = first.insert_at(anchor, key, fb, drop);
+                    (Self::split(split_top, ratio, first, *second), placed)
                 } else if second.contains(anchor) {
-                    Self::Split {
-                        split_top,
-                        ratio,
-                        first,
-                        second: Box::new(second.insert_at(anchor, key, sb.0, sb.1, sb.2, sb.3)),
-                    }
+                    let (second, placed) = second.insert_at(anchor, key, sb, drop);
+                    (Self::split(split_top, ratio, *first, second), placed)
                 } else {
-                    Self::Split {
-                        split_top,
-                        ratio,
-                        first,
-                        second,
-                    }
+                    (Self::split(split_top, ratio, *first, *second), None)
                 }
             }
-            other => other,
+            other => (other, None),
         }
     }
 
@@ -647,12 +661,7 @@ impl DwindleNode {
                 first,
                 second,
             } => match (first.remove_leaf(key), second.remove_leaf(key)) {
-                (Some(first), Some(second)) => Some(Self::Split {
-                    split_top,
-                    ratio,
-                    first: Box::new(first),
-                    second: Box::new(second),
-                }),
+                (Some(first), Some(second)) => Some(Self::split(split_top, ratio, first, second)),
                 (Some(only), None) | (None, Some(only)) => Some(only),
                 (None, None) => None,
             },
@@ -667,12 +676,12 @@ impl DwindleNode {
                 ratio,
                 first,
                 second,
-            } => Self::Split {
+            } => Self::split(
                 split_top,
                 ratio,
-                first: Box::new(first.replace_leaf(old, new)),
-                second: Box::new(second.replace_leaf(old, new)),
-            },
+                first.replace_leaf(old, new),
+                second.replace_leaf(old, new),
+            ),
         }
     }
 
@@ -690,12 +699,12 @@ impl DwindleNode {
                 ratio,
                 first,
                 second,
-            } => Self::Split {
+            } => Self::split(
                 split_top,
                 ratio,
-                first: Box::new(first.swap_leaves(a, b)),
-                second: Box::new(second.swap_leaves(a, b)),
-            },
+                first.swap_leaves(a, b),
+                second.swap_leaves(a, b),
+            ),
         }
     }
 
@@ -904,6 +913,12 @@ pub enum WmCommand {
         window: SurfaceKey,
         target: SurfaceKey,
     },
+    DropWindow {
+        window: SurfaceKey,
+        target: SurfaceKey,
+        x: i32,
+        y: i32,
+    },
     PinWindow {
         window: Option<SurfaceKey>,
         pinned: Option<bool>,
@@ -1078,9 +1093,20 @@ struct ScrollTarget {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ScrollColumn {
-    /// Column width ratio in 1/10,000 of the work-area width.
     width: u32,
     targets: Vec<ScrollTarget>,
+}
+
+impl ScrollColumn {
+    fn new(key: SurfaceKey, width: u32) -> Self {
+        Self {
+            width: width.clamp(MIN_SCROLLING_WIDTH, MAX_SCROLLING_COLUMN_WIDTH),
+            targets: vec![ScrollTarget {
+                key,
+                size: SCROLL_TARGET_SCALE,
+            }],
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -1127,14 +1153,7 @@ impl Workspace {
             .or_else(|| self.order.iter().rev().copied().find(|k| tree.contains(*k)))
             .or_else(|| tree.first_leaf());
         self.tree = Some(match anchor {
-            Some(anchor) => tree.insert_at(
-                anchor,
-                key,
-                work.x as f64,
-                work.y as f64,
-                work.width as f64,
-                work.height as f64,
-            ),
+            Some(anchor) => tree.insert_at(anchor, key, float_rect(work), None).0,
             None => tree,
         });
     }
@@ -1162,6 +1181,19 @@ impl Workspace {
             .collect()
     }
 
+    fn scroll_offsets(&self, usable_w: f64) -> (Vec<f64>, f64) {
+        let widths = self.scroll_widths(usable_w);
+        let max_extent: f64 = widths.iter().sum();
+        let offset = if self.scroll_columns.len() == 1 {
+            0.0
+        } else if max_extent < usable_w {
+            ((max_extent - usable_w) / 2.0).round()
+        } else {
+            f64::from(self.scroll_offset).clamp(0.0, (max_extent - usable_w).max(0.0))
+        };
+        (widths, offset)
+    }
+
     /// Pinned scrolling `fitCol`: keep the focused/new column within the
     /// viewport, clamping the camera offset deterministically.
     fn scroll_fit_col(&mut self, column: usize, usable_w: f64) {
@@ -1183,6 +1215,14 @@ impl Workspace {
         self.scroll_offset = next.round() as i32;
     }
 
+    fn insert_scroll_at(&mut self, index: usize, key: SurfaceKey, work: TileRect, width: u32) {
+        self.scroll_columns.insert(
+            index.min(self.scroll_columns.len()),
+            ScrollColumn::new(key, width),
+        );
+        self.scroll_fit_col(index, f64::from(work.width));
+    }
+
     fn insert_scroll_column(
         &mut self,
         key: SurfaceKey,
@@ -1196,17 +1236,7 @@ impl Workspace {
             hint.and_then(|key| self.scroll_find(key).map(|(ci, _)| ci + 1))
                 .unwrap_or(self.scroll_columns.len())
         };
-        self.scroll_columns.insert(
-            index,
-            ScrollColumn {
-                width: width.clamp(MIN_SCROLLING_WIDTH, MAX_SCROLLING_COLUMN_WIDTH),
-                targets: vec![ScrollTarget {
-                    key,
-                    size: SCROLL_TARGET_SCALE,
-                }],
-            },
-        );
-        self.scroll_fit_col(index, f64::from(work.width));
+        self.insert_scroll_at(index, key, work, width);
     }
 
     fn insert_tiled(
@@ -1462,13 +1492,7 @@ impl Wm {
                 ws.scroll_offset = 0;
                 ws.layout = WorkspaceLayout::Scrolling;
                 for key in keys {
-                    ws.scroll_columns.push(ScrollColumn {
-                        width: scroll_width.clamp(MIN_SCROLLING_WIDTH, MAX_SCROLLING_COLUMN_WIDTH),
-                        targets: vec![ScrollTarget {
-                            key,
-                            size: SCROLL_TARGET_SCALE,
-                        }],
-                    });
+                    ws.scroll_columns.push(ScrollColumn::new(key, scroll_width));
                 }
                 if let Some(key) = focused {
                     if let Some((ci, _)) = ws.scroll_find(key) {
@@ -1547,7 +1571,6 @@ impl Wm {
         let layouts_changed = self.apply_layouts_in(default, explicit, area);
         if config_changed || layouts_changed {
             self.note_layout_intent();
-            self.invalidate_layout_cache();
             true
         } else {
             false
@@ -1573,7 +1596,6 @@ impl Wm {
             return false;
         }
         self.note_layout_intent();
-        self.invalidate_layout_cache();
         true
     }
 
@@ -1590,7 +1612,6 @@ impl Wm {
             }
         }
         self.note_layout_intent();
-        self.invalidate_layout_cache();
         true
     }
 
@@ -1600,7 +1621,6 @@ impl Wm {
         }
         self.config = config;
         self.note_layout_intent();
-        self.invalidate_layout_cache();
         true
     }
 
@@ -1618,6 +1638,7 @@ impl Wm {
 
     fn note_layout_intent(&mut self) {
         self.layout_version = self.layout_version.saturating_add(1);
+        *self.layout_cache.borrow_mut() = None;
     }
 
     fn invalidate_layout_cache(&self) {
@@ -2024,7 +2045,6 @@ impl Wm {
         }
         if changed {
             self.note_layout_intent();
-            self.invalidate_layout_cache();
         }
         changed
     }
@@ -2105,7 +2125,6 @@ impl Wm {
             ..Workspace::default()
         });
         self.note_layout_intent();
-        self.invalidate_layout_cache();
         Some(WORKSPACE_COUNT + self.specials.len() - 1)
     }
 
@@ -2330,13 +2349,7 @@ impl Wm {
                 _ => {
                     if let Some(tree) = ws.and_then(|w| w.tree.as_ref()) {
                         let mut boxes = Vec::new();
-                        tree.layout_boxes(
-                            f64::from(work.x),
-                            f64::from(work.y),
-                            f64::from(work.width),
-                            f64::from(work.height),
-                            &mut boxes,
-                        );
+                        tree.layout_boxes(float_rect(work), &mut boxes);
                         for (key, node) in boxes {
                             let visual = tiled_gaps_box(node, work, gaps_in);
                             let bw = self.window_border_size(key);
@@ -2383,15 +2396,7 @@ impl Wm {
         }
         let usable_w = f64::from(work.width);
         let usable_h = f64::from(work.height);
-        let widths = ws.scroll_widths(usable_w);
-        let max_extent: f64 = widths.iter().sum();
-        let offset = if ws.scroll_columns.len() == 1 {
-            0.0
-        } else if max_extent < usable_w {
-            ((max_extent - usable_w) / 2.0).round()
-        } else {
-            f64::from(ws.scroll_offset).clamp(0.0, (max_extent - usable_w).max(0.0))
-        };
+        let (widths, offset) = ws.scroll_offsets(usable_w);
         let gaps = f64::from(gaps_in);
         let mut start = 0.0;
         for (column, width) in ws.scroll_columns.iter().zip(widths) {
@@ -2960,7 +2965,6 @@ impl Wm {
         ws.replace_tiled(old, new);
         ws.focused = Some(new);
         self.note_layout_intent();
-        self.invalidate_layout_cache();
         true
     }
 
@@ -2993,7 +2997,6 @@ impl Wm {
                 active: surface,
             });
             self.note_layout_intent();
-            self.invalidate_layout_cache();
             return true;
         };
         let work = self.workspace_work_area(workspace, area);
@@ -3009,7 +3012,6 @@ impl Wm {
             }
         }
         self.note_layout_intent();
-        self.invalidate_layout_cache();
         true
     }
 
@@ -3084,7 +3086,6 @@ impl Wm {
         }
         ws.focused = Some(surface);
         self.note_layout_intent();
-        self.invalidate_layout_cache();
         true
     }
 
@@ -3163,7 +3164,6 @@ impl Wm {
         ws.replace_tiled(old_active, surface);
         ws.focused = Some(surface);
         self.note_layout_intent();
-        self.invalidate_layout_cache();
         true
     }
 
@@ -3287,7 +3287,6 @@ impl Wm {
             },
         );
         self.note_layout_intent();
-        self.invalidate_layout_cache();
         if policy.fullscreen != FullscreenMode::None {
             for key in self.workspace_windows(workspace).to_vec() {
                 if key != surface {
@@ -3344,7 +3343,6 @@ impl Wm {
         let workspace = meta.workspace;
         let group_focus = self.detach_group_member(workspace, surface);
         self.note_layout_intent();
-        self.invalidate_layout_cache();
         let Some(ws) = self.workspaces.get_mut(workspace) else {
             return true;
         };
@@ -3592,6 +3590,90 @@ impl Wm {
         true
     }
 
+    /// Drop a tiled window onto another tiled window on the same workspace.
+    /// The source is removed first so dwindle splits the target box of the
+    /// remaining tree by the drop point like pinned Hyprland `addTarget`;
+    /// scrolling inserts an adjacent bounded-width column instead of swapping.
+    /// Invalid, ineligible or missing drops are atomic no-ops.
+    fn drop_window_in(
+        &mut self,
+        window: SurfaceKey,
+        target: SurfaceKey,
+        px: i32,
+        py: i32,
+        area: TileRect,
+    ) -> bool {
+        let (Some(source), Some(drop)) = (self.windows.get(&window), self.windows.get(&target))
+        else {
+            return false;
+        };
+        let workspace = source.workspace;
+        let tileable =
+            |m: &WindowMeta| !m.floating && !m.pinned && m.fullscreen == FullscreenMode::None;
+        if window == target
+            || drop.workspace != workspace
+            || !tileable(source)
+            || !tileable(drop)
+            || !self.is_visible(window)
+            || !self.is_visible(target)
+            || self.window_grouped(window)
+            || self.window_grouped(target)
+        {
+            return false;
+        }
+        let work = self.workspace_work_area(workspace, area);
+        let rect = float_rect(work);
+        let Some(ws) = self.workspaces.get_mut(workspace) else {
+            return false;
+        };
+        if !ws.contains_tiled(window) || !ws.contains_tiled(target) {
+            return false;
+        }
+        let after = match ws.layout {
+            WorkspaceLayout::Dwindle => {
+                let Some(tree) = ws.tree.clone() else {
+                    return false;
+                };
+                let Some(rest) = tree.remove_leaf(window) else {
+                    return false;
+                };
+                let (tree, Some(after)) = rest.insert_at(target, window, rect, Some((px, py)))
+                else {
+                    return false;
+                };
+                ws.tree = Some(tree);
+                after
+            }
+            WorkspaceLayout::Scrolling => {
+                let Some((source_col, _)) = ws.scroll_find(window) else {
+                    return false;
+                };
+                let width = ws.scroll_columns[source_col].width;
+                let Some((target_col, _)) = ws.scroll_find(target) else {
+                    return false;
+                };
+                let single = ws.scroll_columns[source_col].targets.len() == 1;
+                let ci = target_col - usize::from(source_col < target_col && single);
+                ws.remove_tiled(window);
+                let (widths, offset) = ws.scroll_offsets(rect.2);
+                let midpoint =
+                    rect.0 + widths[..ci].iter().sum::<f64>() - offset + widths[ci] / 2.0;
+                let after = f64::from(px) >= midpoint;
+                ws.insert_scroll_at(ci + usize::from(after), window, work, width);
+                after
+            }
+        };
+        if let Some(index) = ws.order.iter().position(|s| *s == window) {
+            ws.order.remove(index);
+        }
+        if let Some(index) = ws.order.iter().position(|s| *s == target) {
+            ws.order.insert(index + usize::from(after), window);
+        }
+        ws.focused = Some(window);
+        self.note_layout_intent();
+        true
+    }
+
     /// Nearest other focusable visible window on `surface`'s workspace whose
     /// doubled rect center lies strictly in `direction`; bounded deterministic
     /// tie-break by primary gap, orthogonal gap and stable order index.
@@ -3813,7 +3895,6 @@ impl Wm {
                 }
             }
             self.note_layout_intent();
-            self.invalidate_layout_cache();
         }
         let Some(changed) = self.take_over_focus_in(target, current, output, area) else {
             return false;
@@ -3878,7 +3959,6 @@ impl Wm {
                 ws.replace_tiled(old, surface);
             }
             self.note_layout_intent();
-            self.invalidate_layout_cache();
         }
         let Some(mut changed) = self.take_over_focus_in(surface, workspace, output, area) else {
             return false;
@@ -3957,7 +4037,6 @@ impl Wm {
             }
         }
         self.note_layout_intent();
-        self.invalidate_layout_cache();
         true
     }
 
@@ -3985,7 +4064,6 @@ impl Wm {
             meta.pinned = desired;
         }
         self.note_layout_intent();
-        self.invalidate_layout_cache();
         true
     }
 
@@ -4020,7 +4098,6 @@ impl Wm {
         meta.float_size = Some((width, height));
         meta.aspect_base = aspect;
         self.note_layout_intent();
-        self.invalidate_layout_cache();
         true
     }
 
@@ -4040,7 +4117,6 @@ impl Wm {
         meta.float_move = Some((x, y));
         meta.float_center = false;
         self.note_layout_intent();
-        self.invalidate_layout_cache();
         true
     }
 
@@ -4088,7 +4164,6 @@ impl Wm {
         meta.float_center = false;
         meta.aspect_base = aspect;
         self.note_layout_intent();
-        self.invalidate_layout_cache();
         true
     }
 
@@ -4105,7 +4180,6 @@ impl Wm {
         meta.float_center = true;
         meta.float_move = None;
         self.note_layout_intent();
-        self.invalidate_layout_cache();
         true
     }
 
@@ -4133,7 +4207,6 @@ impl Wm {
         let insert = if top { ws.order.len() } else { 0 };
         ws.order.insert(insert, surface);
         self.note_layout_intent();
-        self.invalidate_layout_cache();
         true
     }
 
@@ -4160,7 +4233,6 @@ impl Wm {
             return false;
         }
         self.note_layout_intent();
-        self.invalidate_layout_cache();
         true
     }
 
@@ -4210,19 +4282,13 @@ impl Wm {
             let changed = ws.scroll_resize(surface, dx, dy, work);
             if changed {
                 self.note_layout_intent();
-                self.invalidate_layout_cache();
             }
             return changed;
         }
         let Some(tree) = ws.tree.as_mut() else {
             return false;
         };
-        let rect = (
-            f64::from(work.x),
-            f64::from(work.y),
-            f64::from(work.width),
-            f64::from(work.height),
-        );
+        let rect = float_rect(work);
         let changed_x = tree
             .resize_axis_for(surface, false, dx, rect)
             .unwrap_or(false);
@@ -4231,7 +4297,6 @@ impl Wm {
             .unwrap_or(false);
         if changed_x || changed_y {
             self.note_layout_intent();
-            self.invalidate_layout_cache();
             true
         } else {
             false
@@ -4532,6 +4597,12 @@ impl Wm {
                 self.workspace_of(window)
                     .is_some_and(|workspace| self.swap_placed_in(workspace, window, target)),
             ),
+            WmCommand::DropWindow {
+                window,
+                target,
+                x,
+                y,
+            } => outcome(self.drop_window_in(window, target, x, y, area)),
             WmCommand::PinWindow { window, pinned } => outcome(self.pin_window_in(window, pinned)),
             WmCommand::SetFloatSize {
                 window,
@@ -8333,5 +8404,307 @@ mod tests {
             )
             .changed());
         assert_eq!(wm.layout_in_output(0, output, output), initial);
+    }
+
+    #[test]
+    fn drop_window_splits_target_in_dwindle_tree_and_rejects_invalid_atomically() {
+        let output = TileRect::new(0, 0, 320, 240);
+        let three = || {
+            let mut wm = Wm::new();
+            for i in 1..=3 {
+                assert!(wm.map_window_in(key(i), output, output));
+            }
+            wm
+        };
+        let baseline = three();
+        assert_eq!(baseline.focused(), Some(key(3)));
+        assert_eq!(
+            baseline.layout_in_output(0, output, output),
+            vec![
+                (key(1), TileRect::new(0, 0, 160, 240)),
+                (key(2), TileRect::new(160, 0, 160, 120)),
+                (key(3), TileRect::new(160, 120, 160, 120)),
+            ]
+        );
+        let drop = |wm: &mut Wm, window: u64, target: u64, x: i32, y: i32| {
+            wm.apply_command_in(
+                WmCommand::DropWindow {
+                    window: key(window),
+                    target: key(target),
+                    x,
+                    y,
+                },
+                output,
+                output,
+            )
+        };
+        // Source 1 removed first leaves the vertical 2/3 split; target 2's
+        // box is full-width 120px high so the drop splits it horizontally.
+        // Left half puts source first and 2 down one level instead of swapping.
+        let mut wm = three();
+        let version = wm.layout_version();
+        assert!(drop(&mut wm, 1, 2, 40, 60).changed());
+        assert_eq!(wm.layout_version(), version + 1);
+        assert_eq!(wm.focused(), Some(key(1)));
+        assert_eq!(wm.workspace_windows(0), &[key(1), key(2), key(3)]);
+        assert_eq!(
+            wm.workspaces[0].tree,
+            Some(DwindleNode::split(
+                true,
+                SPLIT_RATIO_DEFAULT,
+                DwindleNode::split(
+                    false,
+                    SPLIT_RATIO_DEFAULT,
+                    DwindleNode::Leaf(key(1)),
+                    DwindleNode::Leaf(key(2)),
+                ),
+                DwindleNode::Leaf(key(3)),
+            ))
+        );
+        assert_eq!(
+            wm.layout_in_output(0, output, output),
+            vec![
+                (key(1), TileRect::new(0, 0, 160, 120)),
+                (key(2), TileRect::new(160, 0, 160, 120)),
+                (key(3), TileRect::new(0, 120, 320, 120)),
+            ]
+        );
+        // Right half places source second after the target in tree/order/focus.
+        let mut wm = three();
+        assert!(drop(&mut wm, 1, 2, 280, 60).changed());
+        assert_eq!(wm.focused(), Some(key(1)));
+        assert_eq!(wm.workspace_windows(0), &[key(2), key(1), key(3)]);
+        assert_eq!(
+            wm.workspaces[0].tree,
+            Some(DwindleNode::split(
+                true,
+                SPLIT_RATIO_DEFAULT,
+                DwindleNode::split(
+                    false,
+                    SPLIT_RATIO_DEFAULT,
+                    DwindleNode::Leaf(key(2)),
+                    DwindleNode::Leaf(key(1)),
+                ),
+                DwindleNode::Leaf(key(3)),
+            ))
+        );
+        assert_eq!(
+            wm.layout_in_output(0, output, output),
+            vec![
+                (key(2), TileRect::new(0, 0, 160, 120)),
+                (key(1), TileRect::new(160, 0, 160, 120)),
+                (key(3), TileRect::new(0, 120, 320, 120)),
+            ]
+        );
+        // Removing 3 leaves the horizontal 1/2 split: target 1 is 160x240
+        // (taller than wide) so top/bottom drops split vertically.
+        let mut wm = three();
+        assert!(drop(&mut wm, 3, 1, 40, 60).changed());
+        assert_eq!(wm.focused(), Some(key(3)));
+        assert_eq!(wm.workspace_windows(0), &[key(3), key(1), key(2)]);
+        assert_eq!(
+            wm.workspaces[0].tree,
+            Some(DwindleNode::split(
+                false,
+                SPLIT_RATIO_DEFAULT,
+                DwindleNode::split(
+                    true,
+                    SPLIT_RATIO_DEFAULT,
+                    DwindleNode::Leaf(key(3)),
+                    DwindleNode::Leaf(key(1)),
+                ),
+                DwindleNode::Leaf(key(2)),
+            ))
+        );
+        assert_eq!(
+            wm.layout_in_output(0, output, output),
+            vec![
+                (key(3), TileRect::new(0, 0, 160, 120)),
+                (key(1), TileRect::new(0, 120, 160, 120)),
+                (key(2), TileRect::new(160, 0, 160, 240)),
+            ]
+        );
+        let mut wm = three();
+        assert!(drop(&mut wm, 3, 1, 40, 200).changed());
+        assert_eq!(wm.focused(), Some(key(3)));
+        assert_eq!(wm.workspace_windows(0), &[key(1), key(3), key(2)]);
+        assert_eq!(
+            wm.workspaces[0].tree,
+            Some(DwindleNode::split(
+                false,
+                SPLIT_RATIO_DEFAULT,
+                DwindleNode::split(
+                    true,
+                    SPLIT_RATIO_DEFAULT,
+                    DwindleNode::Leaf(key(1)),
+                    DwindleNode::Leaf(key(3)),
+                ),
+                DwindleNode::Leaf(key(2)),
+            ))
+        );
+        assert_eq!(
+            wm.layout_in_output(0, output, output),
+            vec![
+                (key(1), TileRect::new(0, 0, 160, 120)),
+                (key(3), TileRect::new(0, 120, 160, 120)),
+                (key(2), TileRect::new(160, 0, 160, 240)),
+            ]
+        );
+        // Invalid identities and cross-workspace drops are atomic no-ops.
+        for (window, target) in [(1, 1), (1, 999), (999, 1)] {
+            let mut invalid = three();
+            assert_eq!(
+                drop(&mut invalid, window, target, 40, 60),
+                CommandOutcome::Unchanged
+            );
+            assert!(invalid.layout_equal(&baseline));
+        }
+        let mut cross = three();
+        assert!(cross
+            .apply_command_in(
+                WmCommand::MoveToWorkspace {
+                    window: Some(key(2)),
+                    target: 1,
+                    follow: false,
+                },
+                output,
+                output,
+            )
+            .changed());
+        let cross_before = cross.clone();
+        assert_eq!(drop(&mut cross, 1, 2, 40, 60), CommandOutcome::Unchanged);
+        assert!(cross.layout_equal(&cross_before));
+        // Floating, fullscreen, pinned and grouped sources/targets are rejected.
+        let mut floating = three();
+        assert!(floating
+            .apply_command_in(WmCommand::ToggleFloat(Some(key(2))), output, output)
+            .changed());
+        let before = floating.clone();
+        assert_eq!(drop(&mut floating, 1, 2, 40, 60), CommandOutcome::Unchanged);
+        assert!(floating.layout_equal(&before));
+        let mut full = three();
+        assert!(full
+            .apply_command_in(WmCommand::ToggleFullscreen(Some(key(2))), output, output)
+            .changed());
+        let before = full.clone();
+        assert_eq!(drop(&mut full, 1, 2, 40, 60), CommandOutcome::Unchanged);
+        assert_eq!(drop(&mut full, 2, 1, 40, 60), CommandOutcome::Unchanged);
+        assert!(full.layout_equal(&before));
+        let mut pinned = three();
+        assert!(pinned
+            .apply_command_in(WmCommand::ToggleFloat(Some(key(2))), output, output)
+            .changed());
+        assert!(pinned
+            .apply_command_in(
+                WmCommand::PinWindow {
+                    window: Some(key(2)),
+                    pinned: Some(true),
+                },
+                output,
+                output,
+            )
+            .changed());
+        let before = pinned.clone();
+        assert_eq!(drop(&mut pinned, 1, 2, 40, 60), CommandOutcome::Unchanged);
+        assert_eq!(drop(&mut pinned, 2, 1, 40, 60), CommandOutcome::Unchanged);
+        assert!(pinned.layout_equal(&before));
+        let mut grouped = three();
+        assert!(grouped
+            .apply_command_in(WmCommand::GroupToggle, output, output)
+            .changed());
+        let before = grouped.clone();
+        assert_eq!(drop(&mut grouped, 1, 3, 40, 60), CommandOutcome::Unchanged);
+        assert_eq!(drop(&mut grouped, 3, 1, 40, 60), CommandOutcome::Unchanged);
+        assert!(grouped.layout_equal(&before));
+    }
+
+    #[test]
+    fn scrolling_drop_inserts_adjacent_column_with_preserved_width_not_swap() {
+        let output = TileRect::new(0, 0, 320, 240);
+        let three = || {
+            let mut wm = Wm::new();
+            assert!(wm
+                .apply_command_in(
+                    WmCommand::SetDefaultLayout(WorkspaceLayout::Scrolling),
+                    output,
+                    output,
+                )
+                .changed());
+            for i in 1..=3 {
+                assert!(wm.map_window_in(key(i), output, output));
+            }
+            wm
+        };
+        let drop = |wm: &mut Wm, window: u64, target: u64, x: i32| {
+            wm.apply_command_in(
+                WmCommand::DropWindow {
+                    window: key(window),
+                    target: key(target),
+                    x,
+                    y: 120,
+                },
+                output,
+                output,
+            )
+        };
+        let mut wm = three();
+        assert!(wm
+            .apply_command_in(WmCommand::FocusWindow(key(2)), output, output)
+            .changed());
+        assert!(wm
+            .apply_command_in(
+                WmCommand::ResizeWindow {
+                    window: key(2),
+                    x: -32,
+                    y: 0,
+                },
+                output,
+                output,
+            )
+            .changed());
+        assert_eq!(wm.workspaces[0].scroll_columns[1].width, 5_900);
+        let version = wm.layout_version();
+        // Source 2 is removed first; its preserved 0.59 column width is
+        // inserted before target 1 (columns [2, 1, 3]) rather than swapping.
+        assert!(drop(&mut wm, 2, 1, 40).changed());
+        assert_eq!(wm.layout_version(), version + 1);
+        assert_eq!(wm.focused(), Some(key(2)));
+        assert_eq!(wm.workspace_windows(0), &[key(2), key(1), key(3)]);
+        let columns = &wm.workspaces[0].scroll_columns;
+        assert_eq!(
+            columns.iter().map(|c| c.targets[0].key).collect::<Vec<_>>(),
+            vec![key(2), key(1), key(3)]
+        );
+        assert_eq!(
+            columns.iter().map(|c| c.width).collect::<Vec<_>>(),
+            vec![5_900, 4_900, 4_900]
+        );
+        // Right of the target midpoint inserts after target 3 and fits the
+        // camera deterministically; source 2 remains right of both others.
+        let mut after = three();
+        assert!(drop(&mut after, 2, 3, 300).changed());
+        assert_eq!(after.focused(), Some(key(2)));
+        assert_eq!(after.workspace_windows(0), &[key(1), key(3), key(2)]);
+        let columns = &after.workspaces[0].scroll_columns;
+        assert_eq!(
+            columns.iter().map(|c| c.targets[0].key).collect::<Vec<_>>(),
+            vec![key(1), key(3), key(2)]
+        );
+        assert_eq!(
+            columns.iter().map(|c| c.width).collect::<Vec<_>>(),
+            vec![4_900, 4_900, 4_900]
+        );
+        let layout = after.layout_in_output(0, output, output);
+        let rect = |k| layout.iter().find(|(key, _)| *key == k).unwrap().1;
+        assert!(rect(key(2)).x > rect(key(3)).x);
+        assert!(rect(key(3)).x > rect(key(1)).x);
+        // The same eligibility rejection path is atomic in scrolling layout.
+        let mut floating = three();
+        assert!(floating
+            .apply_command_in(WmCommand::ToggleFloat(Some(key(3))), output, output)
+            .changed());
+        let before = floating.clone();
+        assert_eq!(drop(&mut floating, 2, 3, 100), CommandOutcome::Unchanged);
+        assert!(floating.layout_equal(&before));
     }
 }

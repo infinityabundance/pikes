@@ -49,6 +49,23 @@ impl SessionState {
         TileRect::new(0, 0, self.output_width(), self.output_height())
     }
 
+    fn wm_geometry(&self) -> (TileRect, TileRect) {
+        (
+            self.wm_output_rect(),
+            self.usable_area_for(&self.layer_stack),
+        )
+    }
+
+    fn wm_unlocked(&self) -> bool {
+        self.config.wm_enabled
+            && self.lock_phase == SessionLockPhase::Unlocked
+            && !self.core.lock_active()
+    }
+
+    fn wm_input_ready(&self) -> bool {
+        self.wm_unlocked() && !self.input.lock_active()
+    }
+
     /// Predicted actual ordinary focus for a tentative WM state: the
     /// tentative focused window of a visible workspace when effective seat
     /// ownership (unlocked; no layer/panel/popup/focus-grab override) resolves
@@ -98,8 +115,7 @@ impl SessionState {
     /// Re-check WM focus against the current output/usable-area geometry after
     /// a lock-path layer change that bypasses scene target enforcement.
     pub(super) fn wm_enforce_focus_geometry(&mut self) {
-        let output = self.wm_output_rect();
-        let area = self.usable_area_for(&self.layer_stack);
+        let (output, area) = self.wm_geometry();
         if self.wm.enforce_focus_visibility(output, area) {
             self.bump_layout_generation();
         }
@@ -427,8 +443,7 @@ impl SessionState {
 
     pub(super) fn wm_sync_input(&mut self) {
         if self.config.wm_enabled {
-            let area = self.usable_area_for(&self.layer_stack);
-            let output = self.wm_output_rect();
+            let (output, area) = self.wm_geometry();
             let mut visible = Vec::new();
             for key in self.wm.displayed_windows() {
                 if let Some(rect) = self.wm.rect_for(key, output, area) {
@@ -449,8 +464,7 @@ impl SessionState {
             return;
         }
         let focus = self.wm.focused();
-        let area = self.usable_area_for(&self.layer_stack);
-        let output = self.wm_output_rect();
+        let (output, area) = self.wm_geometry();
         let mut desired = Vec::new();
         for key in self.wm.visible_windows() {
             if let Some(rect) = self.wm.rect_for(key, output, area) {
@@ -551,8 +565,7 @@ impl SessionState {
         }
         self.input.cancel_pointer_interaction_for(key);
         if self.core.lock_active() && self.lock_phase != SessionLockPhase::Unlocked {
-            let output = self.wm_output_rect();
-            let area = self.usable_area_for(&self.layer_stack);
+            let (output, area) = self.wm_geometry();
             let mut candidate = self.wm.clone();
             let changed = candidate.remove_window_in(key, output, area);
             let enforced = candidate.enforce_focus_visibility(output, area);
@@ -570,8 +583,7 @@ impl SessionState {
             return;
         }
         let had_pending = self.pending_target.is_some();
-        let output = self.wm_output_rect();
-        let area = self.usable_area_for(&self.layer_stack);
+        let (output, area) = self.wm_geometry();
         let mut candidate = self
             .pending_target
             .as_ref()
@@ -637,8 +649,7 @@ impl SessionState {
             .as_ref()
             .map(|pending| pending.wm.clone())
             .unwrap_or_else(|| self.wm.clone());
-        let output = self.wm_output_rect();
-        let area = self.usable_area_for(&self.layer_stack);
+        let (output, area) = self.wm_geometry();
         let tag_target = match &command {
             WmCommand::TagWindow { window, .. } => Some(*window),
             _ => None,
@@ -679,10 +690,7 @@ impl SessionState {
     }
 
     fn pointer_binding_action(&self, button: u32) -> Option<BindingAction> {
-        if !self.config.wm_enabled
-            || self.core.lock_active()
-            || self.input.lock_active()
-            || self.lock_phase != SessionLockPhase::Unlocked
+        if !self.wm_input_ready()
             || !self.adapter.bindings_active()
             || self.input.focus_grab_active()
             || self.hierarchy.topmost_grabbing_popup().is_some()
@@ -734,8 +742,7 @@ impl SessionState {
         } else {
             0
         };
-        let output = self.wm_output_rect();
-        let area = self.usable_area_for(&self.layer_stack);
+        let (output, area) = self.wm_geometry();
         for key in self.wm.displayed_windows().into_iter().rev() {
             if !self.wm.contains(key) || !self.wm.is_visible(key) {
                 continue;
@@ -853,10 +860,7 @@ impl SessionState {
     /// `general:resize_on_border` border grabs. Returns true when the press
     /// (and its paired release) is consumed instead of delivered to a client.
     pub(super) fn pointer_wm_button_press(&mut self, button: u32) -> bool {
-        if !self.config.wm_enabled
-            || self.core.lock_active()
-            || self.input.lock_active()
-            || self.lock_phase != SessionLockPhase::Unlocked
+        if !self.wm_input_ready()
             || self.input.focus_grab_active()
             || self.hierarchy.topmost_grabbing_popup().is_some()
         {
@@ -869,8 +873,7 @@ impl SessionState {
             };
             self.focus_pointer_interaction_window(key);
             let resize = matches!(action, BindingAction::WindowResize);
-            let output = self.wm_output_rect();
-            let area = self.usable_area_for(&self.layer_stack);
+            let (output, area) = self.wm_geometry();
             if floating {
                 let Some(outer) = self.wm.floating_outer_rect_for(key, output, area) else {
                     return false;
@@ -917,8 +920,7 @@ impl SessionState {
             }
             self.focus_pointer_interaction_window(key);
             let geometry = if floating {
-                let output = self.wm_output_rect();
-                let area = self.usable_area_for(&self.layer_stack);
+                let (output, area) = self.wm_geometry();
                 let Some(content) = self.wm.rect_for(key, output, area) else {
                     return false;
                 };
@@ -930,32 +932,13 @@ impl SessionState {
         }
     }
 
-    /// Tiled window under the release pointer that is a legal reorder target:
-    /// visible, same workspace, tiled, not fullscreen/floating/grouped, and
-    /// distinct from the dragged source.
-    fn pointer_tiled_drop_target(
-        &self,
-        source: SurfaceKey,
-        px: i32,
-        py: i32,
-    ) -> Option<SurfaceKey> {
-        if !self.wm.contains(source)
-            || !self.wm.is_visible(source)
-            || self.wm.is_floating(source)
-            || self.wm.is_fullscreen(source)
-            || self.wm.window_grouped(source)
-        {
-            return None;
-        }
-        let workspace = self.wm.workspace_of(source)?;
-        let (target, _, _) = self.pointer_hit_window(px, py, false)?;
-        (target != source
-            && self.wm.workspace_of(target) == Some(workspace)
-            && self.wm.is_visible(target)
-            && !self.wm.is_floating(target)
-            && !self.wm.is_fullscreen(target)
-            && !self.wm.window_grouped(target))
-        .then_some(target)
+    /// Topmost window under the release pointer as a candidate tiled drop
+    /// target; the WM drop command atomically validates both source and target
+    /// eligibility, so an ineligible topmost window refuses rather than seeing
+    /// through to a tile underneath.
+    fn pointer_tiled_drop_target(&self, px: i32, py: i32) -> Option<SurfaceKey> {
+        self.pointer_hit_window(px, py, false)
+            .map(|(target, _, _)| target)
     }
 
     pub(super) fn pointer_interaction_end_button(&mut self, button: u32) -> bool {
@@ -966,19 +949,14 @@ impl SessionState {
             return false;
         }
         self.input.end_pointer_interaction();
-        if state.tiled
-            && !state.resize
-            && state.threshold_reached
-            && self.config.wm_enabled
-            && !self.core.lock_active()
-            && !self.input.lock_active()
-            && self.lock_phase == SessionLockPhase::Unlocked
-        {
+        if state.tiled && !state.resize && state.threshold_reached && self.wm_input_ready() {
             let (px, py) = self.input.pointer_position();
-            if let Some(target) = self.pointer_tiled_drop_target(state.surface, px, py) {
-                self.wm_handle_command(WmCommand::SwapWindow {
+            if let Some(target) = self.pointer_tiled_drop_target(px, py) {
+                self.wm_handle_command(WmCommand::DropWindow {
                     window: state.surface,
                     target,
+                    x: px,
+                    y: py,
                 });
             }
         }
@@ -996,10 +974,7 @@ impl SessionState {
         } else {
             self.wm.is_floating(state.surface) && !self.wm.is_fullscreen(state.surface)
         };
-        if !self.config.wm_enabled
-            || self.core.lock_active()
-            || self.input.lock_active()
-            || self.lock_phase != SessionLockPhase::Unlocked
+        if !self.wm_input_ready()
             || !self.wm.contains(state.surface)
             || !self.wm.is_visible(state.surface)
             || !mode_ok
@@ -1178,11 +1153,7 @@ impl SessionState {
     /// evaluation; hot reload re-evaluates only the D234 closed properties to
     /// preserve the existing D201/§129 reload contract.
     pub(super) fn request_window_policy_eval_all(&mut self, props_only: bool) {
-        if !self.config.wm_enabled
-            || self.lock_phase != SessionLockPhase::Unlocked
-            || self.core.lock_active()
-            || !self.adapter.connection_active()
-        {
+        if !self.wm_unlocked() || !self.adapter.connection_active() {
             return;
         }
         for key in self.wm.window_keys() {
@@ -1206,8 +1177,7 @@ impl SessionState {
         if !self.wm.contains(key) {
             return None;
         }
-        let output = self.wm_output_rect();
-        let area = self.usable_area_for(&self.layer_stack);
+        let (output, area) = self.wm_geometry();
         let rect = self.wm.rect_for(key, output, area)?;
         (rect.width > 0 && rect.height > 0).then_some((rect.width, rect.height))
     }
@@ -1221,12 +1191,7 @@ impl SessionState {
     ) {
         let rules_ready =
             self.adapter.rules_active() || (allow_empty_rules && self.adapter.connection_active());
-        if !self.config.wm_enabled
-            || self.lock_phase != SessionLockPhase::Unlocked
-            || self.core.lock_active()
-            || !rules_ready
-            || !self.wm.contains(key)
-        {
+        if !self.wm_unlocked() || !rules_ready || !self.wm.contains(key) {
             if placement {
                 self.adapter.note_policy_unsupported(1);
             }
@@ -1319,8 +1284,7 @@ impl SessionState {
         callbacks: Vec<wl_callback::WlCallback>,
     ) {
         let was_new = !self.wm.contains(key);
-        let output = self.wm_output_rect();
-        let area = self.usable_area_for(&self.layer_stack);
+        let (output, area) = self.wm_geometry();
         let mut candidate = was_new.then(|| self.wm.clone());
         if let Some(candidate) = candidate.as_mut() {
             if !candidate.map_window_in(key, output, area) {
@@ -1432,12 +1396,7 @@ impl SessionState {
             self.bump_state_generation();
             return;
         }
-        if was_new
-            && self.config.wm_enabled
-            && self.lock_phase == SessionLockPhase::Unlocked
-            && !self.core.lock_active()
-            && self.adapter.rules_active()
-        {
+        if was_new && self.wm_unlocked() && self.adapter.rules_active() {
             if self.pending_maps.len() >= MAX_PENDING_MAPS {
                 self.adapter
                     .note_policy_fallback(adapter_ipc::PolicyFallback::Full);
@@ -1518,11 +1477,7 @@ impl SessionState {
             }
             return Ok(());
         }
-        if !(self.config.wm_enabled
-            && self.lock_phase == SessionLockPhase::Unlocked
-            && !self.core.lock_active()
-            && self.adapter.rules_active())
-        {
+        if !(self.wm_unlocked() && self.adapter.rules_active()) {
             return Err(callbacks);
         }
         if self.pending_maps.len() >= MAX_PENDING_MAPS {
@@ -1592,8 +1547,7 @@ impl SessionState {
         policy: Option<&WindowPolicy>,
     ) {
         let was_new = !self.wm.contains(key);
-        let output = self.wm_output_rect();
-        let area = self.usable_area_for(&self.layer_stack);
+        let (output, area) = self.wm_geometry();
         let mut candidate = was_new.then(|| self.wm.clone());
         if let Some(candidate) = candidate.as_mut() {
             let mapped = match policy {
@@ -1986,8 +1940,7 @@ impl SessionState {
     /// the bounded pre-map requested state before its first map.
     fn wm_configure_for_key(&mut self, key: SurfaceKey) -> bool {
         if self.wm.contains(key) {
-            let output = self.wm_output_rect();
-            let area = self.usable_area_for(&self.layer_stack);
+            let (output, area) = self.wm_geometry();
             let fullscreen = self.wm.fullscreen_mode(key);
             let (width, height, tiled) = match self.wm.rect_for(key, output, area) {
                 Some(rect) if !rect.is_empty() => (

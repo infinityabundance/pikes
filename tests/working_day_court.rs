@@ -4565,8 +4565,9 @@ fn run_main_working_day(lines: &mut Vec<String>) {
     );
     assert_eq!(dragged["pointer_buttons"], "1");
     broker.send(&format!("pointer-button {BTN_LEFT} released"));
-    // D245: tiled pointer drag reorders through the existing dwindle swap and
-    // tiled pointer resize adjusts the deepest split ratio; no temporary float.
+    // D245/D257: tiled pointer drag splits/reorders through the dwindle tree
+    // (two-window split matches the old equal split) and tiled pointer resize
+    // adjusts the deepest split ratio; no temporary float.
     let tiled_layout = |sess: &SessionProc| -> Vec<(String, i32, i32, u32, u32)> {
         parse_wm_layout(&sess.status())
             .expect("parse tiled layout")
@@ -4587,7 +4588,8 @@ fn run_main_working_day(lines: &mut Vec<String>) {
     broker.modifiers(0, 0, 0, 0);
     wait_quiet(&sess, "tiled drag without drop target quiet");
     assert_eq!(tiled_layout(&sess), tiled_before);
-    // Drag the left tile onto the right tile and release: atomic tree swap.
+    // Drag the left tile onto the right tile and release: atomic split
+    // insertion (equal two-window split).
     broker.pointer_move(40, 120);
     broker.key(KEY_LEFTMETA, true);
     broker.modifiers(MOD_SUPER, 0, 0, 0);
@@ -4618,7 +4620,7 @@ fn run_main_working_day(lines: &mut Vec<String>) {
             })
         },
         T,
-        "tiled drag swaps foot tiles",
+        "tiled drag splits foot tiles",
     );
     assert_eq!(swapped["pointer_buttons"], "0");
     // Drag it back to restore the baseline layout.
@@ -4633,9 +4635,9 @@ fn run_main_working_day(lines: &mut Vec<String>) {
     wait_until(
         || tiled_layout(&sess) == tiled_before,
         T,
-        "tiled drag swap restored",
+        "tiled drag split restored",
     )
-    .expect("tiled swap restore");
+    .expect("tiled split restore");
     // Tiled pointer resize adjusts the deepest horizontal split by +20 then -20.
     broker.pointer_move(220, 120);
     broker.key(KEY_LEFTMETA, true);
