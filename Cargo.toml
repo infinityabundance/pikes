@@ -82,3 +82,7 @@ incremental = false
 
 [profile.release]
 debug = 1
+# Thin LTO lets the linker fold duplicated generic formatting/protocol glue
+# across codegen units. It keeps the release deployment binaries measurable
+# inside the architecture budget without moving code out of the authority.
+lto = "thin"
