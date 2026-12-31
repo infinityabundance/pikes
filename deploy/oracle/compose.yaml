@@ -1,0 +1,60 @@
+# Independent oracle deployment (engineering infrastructure).
+# Complete pinned unmodified Omarchy v4.6.3 + Hyprland 0.57.2-5 reference.
+# Its own Compose project, image tag, lifecycle, runtime directories, volumes,
+# network and resource limits. It shares only the pinned Arch base image digest
+# and package snapshot with the other deployments; there is no runtime coupling.
+name: pikes-oracle
+
+services:
+  oracle:
+    image: pikes-oracle-omarchy:4.6.3-hyprland0.57.2-arch2026-12-20-d250
+    build:
+      context: .
+      dockerfile: Dockerfile
+    pull_policy: never
+    init: true
+    read_only: true
+    user: "1000:1000"
+    privileged: false
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 17179869184
+    memswap_limit: 17179869184
+    pids_limit: 256
+    cpus: 2.0
+    shm_size: 128m
+    ulimits:
+      nofile:
+        soft: 4096
+        hard: 4096
+      core:
+        soft: 0
+        hard: 0
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,noexec,size=256m
+      - /run:rw,nosuid,nodev,noexec,size=64m
+    environment:
+      PIKES_ORACLE_VNC: "1"
+      PIKES_ORACLE_GUEST_MEMORY: "1024M"
+    ports:
+      - "${ORACLE_VNC_BIND:-127.0.0.1}:${ORACLE_VNC_PORT:-5901}:5900"
+    volumes:
+      - oracle-state:/var/lib/pikes-oracle/state
+      - oracle-evidence:/var/lib/pikes-oracle/evidence
+    networks:
+      - oracle-net
+    restart: unless-stopped
+    stop_grace_period: 15s
+
+networks:
+  oracle-net:
+    name: pikes-oracle-net
+    driver: bridge
+
+volumes:
+  oracle-state:
+    name: pikes-oracle-state
+  oracle-evidence:
+    name: pikes-oracle-evidence

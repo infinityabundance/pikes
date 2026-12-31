@@ -1,3 +1,7 @@
 /target/
 /lab/.state/
 /lab/artifacts/
+/deploy/pikes/context/bin/
+/deploy/pikes/context/context.lock
+/deploy/comparison/context/bin/
+/deploy/comparison/context/context.lock

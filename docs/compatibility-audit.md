@@ -2363,6 +2363,17 @@ counts remain **43 Implemented / 8 Partial / 14 Missing** (3 Environment
 blocked and **0 Verified parity**. See `docs/contracts.md` §143,
 `docs/decisions.md` D248 and `docs/evidence.md` D248.
 
+**D250 deployment scaffolding update:** added three independent Docker Compose
+deployments (`deploy/oracle`, `deploy/comparison`, `deploy/pikes`) with
+independent project names/image tags/Dockerfiles/pins/volumes/limits,
+pinned Omarchy/Hyprland/Quickshell/QEMU/guest inputs, guest initramfs builders,
+entrypoint/guest scripts, comparison workload/harness and a POSIX sh/awk
+static validator (`deploy/validate.sh`). Bounded-lab static validation
+`shell-1798741350` PASS=48/0 (no host Docker/Compose; runtime build/QEMU/VNC/
+interactive desktop NOT RUN, no parity/differential/visual/performance claim).
+See `docs/decisions.md` D250, `docs/contracts.md` §145 and `docs/evidence.md`
+D250. Atlas remains at 0 Verified parity with consumer counts unchanged.
+
 **D249 clipboard-history/shortcut/launcher update:** `lab/compat_court.sh`
 now stages the minimal measured `jq`/`perl`/`setpriv`/GNU `mktemp`/`timeout`
 closure into the guest runtime share (`4569` entries, `612,874,930 B`,

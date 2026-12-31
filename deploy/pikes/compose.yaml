@@ -1,0 +1,61 @@
+# Independent standalone deployment: Omarchy powered by Pikes.
+# Its own Compose project, image tag, lifecycle, runtime directories, volumes,
+# network and resource limits. No Hyprland runtime dependency or hidden
+# instance and no oracle/comparison dependency. The desktop is exposed through
+# an isolated QEMU virtual-display VNC viewer; the host binding defaults to
+# 127.0.0.1 and must be explicitly changed for external access.
+name: pikes-desktop
+
+services:
+  desktop:
+    image: pikes-desktop-omarchy:4.6.3-pikes-d250-arch2026-12-20
+    build:
+      context: .
+      dockerfile: Dockerfile
+    pull_policy: never
+    init: true
+    read_only: true
+    user: "1000:1000"
+    privileged: false
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 17179869184
+    memswap_limit: 17179869184
+    pids_limit: 256
+    cpus: 2.0
+    shm_size: 128m
+    ulimits:
+      nofile:
+        soft: 4096
+        hard: 4096
+      core:
+        soft: 0
+        hard: 0
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,noexec,size=256m
+      - /run:rw,nosuid,nodev,noexec,size=64m
+    environment:
+      PIKES_VIEWER_VNC: "1"
+      PIKES_GUEST_MEMORY: "1024M"
+    ports:
+      - "${PIKES_VIEWER_BIND:-127.0.0.1}:${PIKES_VIEWER_PORT:-5900}:5900"
+    volumes:
+      - desktop-state:/var/lib/pikes-desktop/state
+      - desktop-evidence:/var/lib/pikes-desktop/evidence
+    networks:
+      - desktop-net
+    restart: unless-stopped
+    stop_grace_period: 15s
+
+networks:
+  desktop-net:
+    name: pikes-desktop-net
+    driver: bridge
+
+volumes:
+  desktop-state:
+    name: pikes-desktop-state
+  desktop-evidence:
+    name: pikes-desktop-evidence

@@ -16075,3 +16075,73 @@ IPC request coverage baseline (D224)
   `behavior.clipboard.transfer`; `workspace.count` remains DIFF (2 vs 10),
   comparator/gate/self-test unchanged. Honest scope and non-claims remain in
   `docs/evidence.md` D249.
+
+## 145. Three independent Docker Compose deployments and static deployment contract (D250 / D242 §H)
+
+- **Independence contract.** `deploy/oracle/compose.yaml`,
+  `deploy/comparison/compose.yaml` and `deploy/pikes/compose.yaml` are
+  separate Compose projects (`pikes-oracle`, `pikes-comparison`,
+  `pikes-desktop`) with no `profiles:` or `extends:`. Each deployment owns
+  distinct image tags, build context, Dockerfile(s), lifecycle, named volumes,
+  network configuration and runtime scripts. Only the pinned Arch base image
+  digest and snapshot repositories are shared. `deploy/validate.sh` fails if a
+  deployment references another deployment's project/image/volume/network
+  tokens or uses a profile/shared runtime.
+- **Pin and reproducibility contract.** Every Dockerfile uses
+  `FROM ${BASE_IMAGE}` with
+  `ARCH=archlinux@sha256:ff915a70e9b20e35d4bd0b596df4d5955ad252c3df03b9fcc8f71890ea5ae334`,
+  pinned snapshot `2026/12/20`, pinned Omarchy `v4.6.3` commit
+  `470ba00c2fc246eaa5903863d9a81c48225687e1`, pinned Quickshell `0.3.2-1`,
+  reference Hyprland `0.57.2-5` (oracle/reference only), candidate/Pikes cage
+  `0.3.1-1`, QEMU `11.1.4-1`, guest Linux `7.3.9.arch1-1`, busybox
+  `1.36.1-4` and Rust `1.100.1`. Each package lock is SHA-256 verified against
+  its `deployment.lock`; every installed package must match an exact locked
+  version. Pikes/candidate context binaries are built only inside the
+  bounded lab and SHA-256 verified at image assembly. No `:latest` tag and no
+  Python package are permitted.
+- **Isolation/resource contract.** All services use `privileged: false`,
+  `cap_drop: [ALL]`, `security_opt: [no-new-privileges:true]`,
+  `user: 1000:1000`, `read_only: true`, `init: true`, private `/tmp` and
+  `/run` tmpfs, named volumes only, no host bind mounts and no host
+  Wayland/X11, input/seat, GPU/DRM, system/session bus, home or Docker-socket
+  access. Oracle/Pikes `mem_limit=memswap_limit=17179869184` (16 GiB, zero
+  extra swap); comparison reference/candidate each `8589934592` (8 GiB;
+  aggregate 16 GiB) and harness `536870912` (512 MiB); PIDs 256 (harness
+  128), CPUs 2.0 (harness 1.0), `nofile=4096`, `core=0`. QEMU guests are TCG
+  (no `/dev/kvm`), `-net none`, no host devices, with only the container root
+  read-only 9p and independent state/evidence 9p volumes writable.
+- **Pikes standalone contract.** `deploy/pikes` has no Hyprland/Aquamarine
+  package or binary, no reference compositor version pin and no oracle/
+  comparison/lab runtime path. It starts Pikes authority with the existing
+  replaceable nested presenter and external compatibility adapters, the
+  unmodified pinned Omarchy Quickshell shell and a terminal on the isolated
+  virtual display; the native `pikes` CLI/API is available in the desktop
+  terminal (`PIKES_RUNTIME_DIR=/tmp/pikes-run`, authority-owned `ctl.sock`).
+  The viewer is QEMU VNC published on `127.0.0.1:5900` by default; external
+  access requires explicit `PIKES_VIEWER_BIND`/`PIKES_VIEWER_PORT`.
+- **Comparison contract.** The comparison deployment runs its own isolated
+  reference and candidate images with identical pinned packages, Omarchy
+  checkout/config/theme, virtual hardware (virtio-gpu 1280x720/llvmpipe,
+  TCG, 1024 MiB guest, 2 CPUs), limits and shared `workload.sh`. Candidate
+  uses its own Pikes context binaries and pinned cage viewer host; reference
+  uses unmodified Hyprland; no instance uses standalone oracle/Pikes
+  deployment runtime. The harness reads both evidence volumes read-only after
+  both complete and writes a normalized report; it preserves raw frames and
+  never claims pixel/visual/performance parity (`pixel_comparison=NOT_RUN`).
+- **Validation contract.** `deploy/validate.sh` is POSIX sh + awk only, no
+  Python; run `./lab/run shell -- sh /pikes/deploy/validate.sh`. It validates
+  script syntax (`sh -n`), pins/package-lock hashes, Dockerfile digest/pins,
+  Compose security/isolation/resources/volumes/ports, no `:latest`/Python/host
+  tokens, cross-deployment independence and pikes/candidate non-dependency.
+  Fresh bounded-lab result `shell-1798741350`: **PASS=48 FAIL=0**; synthetic
+  comparison-harness smoke `shell-1798741267`: PASS (rows=9 match=9; missing
+  input exit 1).
+- **Honest runtime boundary.** Docker/Compose build/run, QEMU guest boot,
+  VNC and input paths, cage/Pikes nested presenter interactive desktop and
+  all compatibility/visual/performance/latency measurements are **NOT RUN**
+  in D250 because the bounded lab container has no Docker socket and host
+  Docker must not be used. Pikes context binaries were not built. A browser
+  noVNC viewer is not supplied because pinned `wayvnc` pulls ffmpeg/
+  vapoursynth/Python (no-Python rule); the isolated VNC virtual display is the
+  implemented viewer scaffold. See `docs/evidence.md` D250 and
+  `docs/decisions.md` D250.

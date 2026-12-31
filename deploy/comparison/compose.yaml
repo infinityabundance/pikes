@@ -1,0 +1,136 @@
+# Independent differential laboratory deployment.
+# Runs isolated pinned Hyprland reference and Pikes candidate instances under
+# identical virtual hardware/resource/workload conditions, then a local
+# harness compares their normalized observation files. Own Compose project,
+# image tags, lifecycle, runtime directories, volumes and resource limits; it
+# does not use or couple the standalone oracle or pikes deployments.
+name: pikes-comparison
+
+services:
+  reference:
+    image: pikes-comparison-reference:4.6.3-hyprland0.57.2-arch2026-12-20-d250
+    build:
+      context: .
+      dockerfile: Dockerfile.reference
+    pull_policy: never
+    init: true
+    read_only: true
+    user: "1000:1000"
+    privileged: false
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 8589934592
+    memswap_limit: 8589934592
+    pids_limit: 256
+    cpus: 2.0
+    shm_size: 128m
+    ulimits:
+      nofile:
+        soft: 4096
+        hard: 4096
+      core:
+        soft: 0
+        hard: 0
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,noexec,size=256m
+      - /run:rw,nosuid,nodev,noexec,size=64m
+    network_mode: none
+    environment:
+      PIKES_GUEST_MEMORY: "1024M"
+    volumes:
+      - reference-state:/var/lib/pikes-comparison/state
+      - reference-evidence:/var/lib/pikes-comparison/evidence
+    restart: "no"
+    stop_grace_period: 20s
+
+  candidate:
+    image: pikes-comparison-candidate:4.6.3-pikes-d250-arch2026-12-20
+    build:
+      context: .
+      dockerfile: Dockerfile.candidate
+    pull_policy: never
+    init: true
+    read_only: true
+    user: "1000:1000"
+    privileged: false
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 8589934592
+    memswap_limit: 8589934592
+    pids_limit: 256
+    cpus: 2.0
+    shm_size: 128m
+    ulimits:
+      nofile:
+        soft: 4096
+        hard: 4096
+      core:
+        soft: 0
+        hard: 0
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,noexec,size=256m
+      - /run:rw,nosuid,nodev,noexec,size=64m
+    network_mode: none
+    environment:
+      PIKES_GUEST_MEMORY: "1024M"
+    volumes:
+      - candidate-state:/var/lib/pikes-comparison/state
+      - candidate-evidence:/var/lib/pikes-comparison/evidence
+    restart: "no"
+    stop_grace_period: 20s
+
+  harness:
+    image: pikes-comparison-harness:arch2026-12-20-d250
+    build:
+      context: .
+      dockerfile: Dockerfile.harness
+    pull_policy: never
+    init: true
+    read_only: true
+    user: "1000:1000"
+    privileged: false
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 536870912
+    memswap_limit: 536870912
+    pids_limit: 128
+    cpus: 1.0
+    ulimits:
+      nofile:
+        soft: 1024
+        hard: 1024
+      core:
+        soft: 0
+        hard: 0
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,noexec,size=64m
+    network_mode: none
+    depends_on:
+      reference:
+        condition: service_completed_successfully
+      candidate:
+        condition: service_completed_successfully
+    volumes:
+      - reference-evidence:/evidence/reference:ro
+      - candidate-evidence:/evidence/candidate:ro
+      - comparison-report:/report
+    restart: "no"
+    stop_grace_period: 10s
+
+volumes:
+  reference-state:
+    name: pikes-comparison-reference-state
+  reference-evidence:
+    name: pikes-comparison-reference-evidence
+  candidate-state:
+    name: pikes-comparison-candidate-state
+  candidate-evidence:
+    name: pikes-comparison-candidate-evidence
+  comparison-report:
+    name: pikes-comparison-report

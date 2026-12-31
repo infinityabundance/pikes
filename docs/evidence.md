@@ -19056,3 +19056,101 @@ no host devices, no Python). Artifacts are fresh under `lab/artifacts/`.
   input/seat/login, physical GPU/DRM, visual/pixel differential parity or
   full stock desktop certification; **0 Verified parity**, inventory 43
   Implemented / 8 Partial / 14 Missing (3 Environment blocked).
+
+## D250 — Three independent Docker Compose deployments and static deployment contract
+
+- **Changes (deploy/docs/scripts only; no Rust/C source, dependency, Cargo
+  feature, production budget, test or gate rule changed).** Added:
+  `deploy/README.md`; `deploy/validate.sh`; `deploy/oracle/{compose.yaml,
+  Dockerfile,deployment.lock,packages.lock,pacman.conf,README.md,SECURITY.md,
+  scripts/{build-initramfs.sh,entrypoint.sh,guest-boot.sh}}`;
+  `deploy/comparison/{compose.yaml,Dockerfile.reference,Dockerfile.candidate,
+  Dockerfile.harness,deployment.lock,reference-packages.lock,
+  candidate-packages.lock,harness-packages.lock,pacman.conf,README.md,
+  SECURITY.md,scripts/{build-context.sh,build-initramfs.sh,
+  entrypoint-reference.sh,entrypoint-candidate.sh,guest-boot-reference.sh,
+  guest-boot-candidate.sh,candidate-session.sh,workload.sh,
+  compare-evidence.sh},context/README.md}`;
+  `deploy/pikes/{compose.yaml,Dockerfile,deployment.lock,packages.lock,
+  pacman.conf,README.md,SECURITY.md,scripts/{build-context.sh,
+  build-initramfs.sh,entrypoint.sh,guest-boot.sh,viewer-session.sh},
+  context/README.md}`; `.gitignore` entries for generated Pikes/candidate
+  context binaries and context.lock. No host bind mounts, host display/
+  input/GPU/bus/Docker socket, privileged container, `:latest` tag, Python
+  package or unpinned base image is used. Pikes and comparison candidate
+  package locks/runtime contain no Hyprland/Aquamarine package or binary.
+- **Commands actually run (bounded lab only; no host Docker/Compose/cargo/
+  test/Python).** `./lab/run doctor` (`doctor-1798740705`) **PASS** (16 GiB
+  memory.max `17,179,869,184`, swap 0, 2 CPUs, 256 PIDs, image matches
+  `lab/image.lock`, no host display/input/bus/socket).
+  `./lab/run shell -- sh /pikes/deploy/validate.sh` (multiple iterations;
+  final `shell-1798741350`) **PASS=48 FAIL=0**, result line
+  `deploy-validate: result=PASS scope=static-only
+  compose_runtime=NOT_RUN reason=bounded_lab_has_no_docker_socket`. The same
+  script performed `sh -n` on all 18 deployment scripts inside the lab
+  (all PASS) and verified: three independent Compose project names/image
+  tags/volumes/networks; distinct ownership and cross-deployment token
+  independence; digest-pinned Arch base and pinned build args; pinned
+  snapshot repos; exact package-lock SHA-256 and version pins; no `:latest`;
+  compose security/isolation/resource limits (`privileged:false`,
+  `cap_drop:ALL`, `no-new-privileges:true`, user `1000:1000`, read-only,
+  named volumes only, no host tokens, memory==swap, aggregate comparison
+  16 GiB); localhost-default VNC viewer bindings; no Python; Pikes/candidate
+  no reference-compositor runtime/package/hidden instance; and reference
+  images install pinned Hyprland `0.57.2-5`. Synthetic comparison harness
+  smoke inside lab `shell-1798741267` **PASS** (`rows=9 match=9 diff=0
+  unknown=0`, `comparison_complete=yes`, `pixel_comparison=NOT_RUN
+  raw_frames_preserved=yes`; missing observation file returned exit 1).
+  `git diff --check` clean.
+- **Static contract results (verified).** Canonical pins shared across all
+  deployments: base `archlinux@sha256:ff915a70e9b20e35d4bd0b596df4d5955ad252c3df03b9fcc8f71890ea5ae334`,
+  snapshot `2026/12/20`, Omarchy `v4.6.3`
+  `470ba00c2fc246eaa5903863d9a81c48225687e1`, Quickshell `0.3.2-1`, QEMU
+  `11.1.4-1`, Linux `7.3.9.arch1-1`, busybox `1.36.1-4`, Rust `1.100.1`;
+  oracle/reference Hyprland `0.57.2-5`; candidate/Pikes cage `0.3.1-1`.
+  Resource limits verified statically: oracle/Pikes
+  `mem_limit=memswap_limit=17179869184`, pids 256, cpus 2.0; comparison
+  reference/candidate `8589934592` each (aggregate 16 GiB) and harness
+  `536870912` (512 MiB, pids 128, cpus 1.0). Viewer ports verified
+  localhost-default: oracle `127.0.0.1:5901`, Pikes `127.0.0.1:5900`,
+  comparison none (`network_mode: none`).
+- **Implemented deployment structure (not runtime-verified).** Each image
+  pins and verifies exact package versions, checks out full Omarchy v4.6.3
+  commit, and builds a pinned guest initramfs (busybox + virtio-gpu/
+  virtio-input/9p modules) that mounts the container root read-only over 9p,
+  mounts state/evidence volumes and chroots into the disposable guest.
+  Oracle guest starts pinned `seatd`, real Hyprland 0.57.2-5, unmodified
+  Quickshell shell and terminal, records evidence and `grim` frame; Pikes
+  guest starts pinned cage 0.3.1-1 as external viewer host, Pikes authority
+  with the existing replaceable nested presenter (`--features
+  nested-presenter` binaries from bounded `build-context.sh`), external
+  compatibility adapters, unmodified Quickshell shell and terminal; comparison
+  guests use the same shared workload (foot client, `hyprctl`-name query shim,
+  workspace 1→2, `grim` frames, RSS) and harness normalizes observations.
+  Pikes/candidate build contexts are gitignored and were **not built** in
+  D250.
+- **NOT RUN / unverified runtime limits (exact blockers).** No Docker/Compose
+  command was run on the host or in the lab: the bounded lab container
+  deliberately has no Docker socket and host Docker/Compose is prohibited,
+  so image builds (`compose build`), `compose up`, QEMU TCG guest boot,
+  9p-chroot init, virtio-gpu/llvmpipe rendering, QEMU VNC viewer access,
+  virtio keyboard/mouse → evdev/seatd/libinput/guest input path, cage viewer
+  startup, Pikes nested-presenter interactive desktop and harness execution
+  on real evidence are **unverified**. Pikes/candidate context binaries
+  (`pikes`, `pikes-compat-lua`, `pikes-compat-hypr`) were **not built**.
+  Browser-accessible noVNC viewer is **not implemented**: pinned `wayvnc`
+  pulls ffmpeg/vapoursynth/Python (violates no-Python rule); implemented
+  viewer is isolated QEMU VNC on localhost (local VNC client), not browser
+  UI. Full stock Omarchy application set/theme/wallpaper assets and
+  D-Bus/PAM/systemd/uwsm services are not staged/verified; launcher remains
+  direct Quickshell. Comparison candidate runs through pinned cage viewer
+  host while reference runs direct DRM Hyprland; that condition difference is
+  recorded, not hidden. No compatibility, visual, performance, latency,
+  differential or physical-GPU/parity claim is made; Atlas remains **0
+  Verified parity**.
+- **Reverse if:** any deployment is represented as runtime-verified or
+  parity-evidence from static validation alone; a profile/shared runtime/
+  cross-deployment coupling or forbidden host mount/device/privileged/
+  unpinned/Python dependency is introduced; Pikes/candidate gains a reference
+  compositor package/binary/hidden instance; viewer binds non-localhost by
+  default; or validation is weakened.

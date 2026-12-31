@@ -588,7 +588,12 @@ helps close existing requirements. Nothing here is optional.
   selection remain required; reference/candidate share packages/apps/config/
   themes/virtual hardware/CPU/memory/display/rendering/workload, with
   compositor substitution as the only variable. Reuse bounded Docker/QEMU lab
-  safety mechanisms.
+  safety mechanisms. **D250 status: scaffolding implemented and statically
+  validated (`deploy/validate.sh` `shell-1798741350` PASS=48/0, three
+  independent projects/image tags/volumes/limits, pinned packages/Omarchy/
+  Hyprland/Quickshell/QEMU/guest, isolation and Pikes non-dependency checks);
+  Docker/Compose image build/execution, QEMU guests, VNC/input and interactive
+  Pikes desktop NOT RUN (bounded lab has no Docker socket); see D250.**
 - [ ] Complete isolated virtual desktop with stock Quickshell/apps/themes/
   shortcuts/Pikes API/recovery/CLI/diagnostics; optional polished
   browser-accessible isolated desktop viewer displaying genuine output, input
@@ -3419,6 +3424,21 @@ existing bounded Docker laboratory, subject to every existing safety limit.
   input-to-photon or physical GPU certification).
 
 ### H. Three independent Docker Compose deployments and interactive product
+
+**D250 status (honest):** the three independent Compose deployments, pinned
+Dockerfiles/package locks/deployment locks, entrypoint/guest scripts, guest
+initramfs builders, Pikes bounded context builder, comparison workload/harness
+and `deploy/validate.sh` static contract are implemented. Static validation
+inside the bounded lab PASS=48/0 (`shell-1798741350`); synthetic harness smoke
+PASS (`shell-1798741267`). Runtime image builds, Compose execution, QEMU guest
+boot, QEMU VNC viewer/input, cage/Pikes nested-presenter interactive desktop
+and all differential/visual/performance/parity evidence are **NOT RUN**
+(bounded lab has no Docker socket; host Docker/Compose prohibited). Pikes
+context binaries were not built; browser noVNC viewer not implemented
+(pinned `wayvnc` pulls ffmpeg/vapoursynth/Python). Items below remain open
+until those runtime gates execute honestly. See `docs/decisions.md` D250,
+`docs/contracts.md` §145, `docs/evidence.md` D250.
+
 - [ ] `deploy/oracle/compose.yaml`: dedicated complete pinned unmodified Omarchy
   with Hyprland default compositor for reference observation/compatibility
   evidence.

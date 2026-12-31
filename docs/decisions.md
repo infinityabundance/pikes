@@ -20419,3 +20419,86 @@ Omarchy edit, no diagnose schema change (`field_count=76`), no minification.
   launcher is claimed to run while `systemd-cat`/systemd/D-Bus/uwsm remain
   absent; trigger methods are conflated or hidden; or safety limits or the
   existing comparator/gate/self-test are weakened.
+
+## D250 — Three independent Docker Compose deployments and static deployment contract (D242 §H)
+
+- **Decision.** Create the three programme deployments as three independent
+  Docker Compose projects, not profiles/variants of one project and not one
+  shared runtime image: `deploy/oracle/compose.yaml` (project
+  `pikes-oracle`, complete pinned unmodified Omarchy v4.6.3 + Hyprland
+  0.57.2-5 reference), `deploy/comparison/compose.yaml` (project
+  `pikes-comparison`, isolated reference/candidate instances plus harness)
+  and `deploy/pikes/compose.yaml` (project `pikes-desktop`, standalone
+  Omarchy powered by Pikes). Each owns its directory, image tag(s), Dockerfile(s),
+  `deployment.lock`, `packages.lock`, `pacman.conf`, entrypoint/guest boot and
+  initramfs-builder scripts, README/SECURITY contract, lifecycle, runtime
+  directories, named volumes, network and resource limits. Only the pinned
+  Arch base image digest
+  `archlinux@sha256:ff915a70e9b20e35d4bd0b596df4d5955ad252c3df03b9fcc8f71890ea5ae334`
+  and pinned snapshot `2026/12/20` repositories are shared; no runtime image,
+  volume, socket, network, tag or script couples deployments. No production
+  Pikes authority, Rust code, dependency, Cargo feature, test or budget is
+  changed; the increment is deploy/docs only.
+- **Implemented scaffolding.** Each image is built from the pinned base digest
+  and snapshot with exact package versions verified against its package lock,
+  full pinned Omarchy v4.6.3 commit checkout, pinned QEMU 11.1.4-1 and a
+  bounded build-time guest kernel/initramfs (`linux 7.3.9.arch1-1`,
+  `busybox 1.36.1-4`) that mounts the container root read-only over 9p and
+  chroots into the disposable guest. Oracle runs pinned Hyprland and the
+  unmodified Quickshell shell on virtio-gpu/llvmpipe with an optional QEMU VNC
+  viewer published only on `127.0.0.1:5901` by default. Comparison runs two
+  isolated 1280x720/llvmpipe QEMU TCG guests with identical pinned packages,
+  Omarchy/config/theme/workload and 8 GiB each (aggregate 16 GiB) limits; the
+  candidate uses Pikes release binaries built only in the bounded lab
+  (`scripts/build-context.sh`, existing `nested-presenter` feature) plus
+  pinned cage 0.3.1-1 as external viewer host, and a harness compares
+  normalized observations only after both complete. Pikes builds the same
+  standalone candidate architecture with no Hyprland package/binary or hidden
+  instance, packages `gawk/findutils/grim/jq/perl` and the unmodified stock
+  shell through the transparent external compatibility adapters, exposes the
+  native `pikes` CLI/API inside the desktop terminal, and publishes the
+  isolated QEMU VNC viewer on `127.0.0.1:5900` by default with explicit
+  `PIKES_VIEWER_BIND`/`PIKES_VIEWER_PORT` external-access configuration. All
+  containers are non-root `1000:1000`, read-only root, `privileged: false`,
+  `cap_drop: ALL`, `no-new-privileges`, with named volumes only, no host
+  Wayland/X11/input/seat/GPU/bus/Docker-socket/home mounts, no Python, and
+  `mem_limit == memswap_limit` (16 GiB oracle/Pikes; 8 GiB each comparison
+  instance; 512 MiB harness), 256 PIDs (harness 128), `nofile=4096`, `core=0`.
+- **Static validation (bounded lab; no host Docker/Compose/cargo/test/Python).**
+  `./lab/run doctor` `doctor-1798740705` PASS (16 GiB ceiling, swap 0, 2 CPUs,
+  256 PIDs, image matches lock). `./lab/run shell -- sh
+  /pikes/deploy/validate.sh` `shell-1798741350` **PASS=48 FAIL=0** (checks
+  all scripts `sh -n`, three independent project/image tags and distinct
+  ownership, exact package-lock hashes and pins, digest-pinned `FROM`, no
+  `:latest`, compose security/isolation/resource/volume/port contracts,
+  localhost-default viewer bindings, cross-deployment token independence,
+  no Python, no forbidden host tokens, and that Pikes/comparison candidate
+  contain no reference-compositor runtime token/package/hidden instance).
+  Synthetic comparison-harness smoke inside lab `shell-1798741267` PASS
+  (`rows=9 match=9 diff=0 unknown=0`, `comparison_complete=yes`,
+  `pixel_comparison=NOT_RUN`; missing observation returns exit 1).
+  `git diff --check` clean. No guard bypass.
+- **Not verified / blocked (honest).** Docker/Compose image build and runtime
+  execution were NOT RUN: the bounded lab container intentionally has no
+  Docker socket and host Docker/Compose must not be used; the Pikes and
+  comparison-candidate context binaries were not built in D250. Therefore
+  QEMU 9p-chroot guest boot, virtio-gpu/llvmpipe rendering, QEMU VNC viewer
+  access, seatd/libinput virtual input, cage viewer-host startup, Pikes
+  nested-presenter interactive desktop, full stock Omarchy application/theme/
+  service staging (launcher remains direct Quickshell; no D-Bus/PAM/systemd/
+  uwsm), and all compatibility/visual/performance/latency parity measurements
+  remain unverified. A browser-accessible noVNC viewer is not provided: the
+  pinned `wayvnc` package pulls ffmpeg/vapoursynth/Python, violating the
+  no-Python rule; the implemented viewer is the isolated QEMU VNC virtual
+  display (local VNC client), not a browser UI. The comparison candidate
+  viewer host difference (cage vs direct DRM reference) is recorded in
+  evidence and must be accounted for in later analysis. No differential,
+  visual, physical-GPU or parity claim is made; Atlas remains 0 Verified
+  parity and existing D247–D249 evidence remains the only executed desktop
+  evidence.
+- **Reverse if:** any deployment becomes a Compose profile/variant or shares a
+  runtime image/volume/network/socket with another deployment; a forbidden
+  host mount/device/privileged/unpinned/latest/Python/Python package is
+  introduced; Pikes or comparison candidate acquires a reference compositor
+  package/binary/hidden instance; the viewer binds non-localhost by default;
+  or static validation is weakened or represented as runtime/parity evidence.

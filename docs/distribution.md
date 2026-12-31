@@ -27,19 +27,42 @@ unavoidable packaging adaptation is narrowly scoped, documented and
 reproducibly applied. Packaging must verify dependency resolution and remove
 runtime reliance on Hyprland without forging process/package metadata.
 
-## Docker Compose profiles
+## Three independent Docker Compose deployments (D250)
 
-| Profile | Purpose | Command |
-|---|---|---|
-| `pikes` | Complete Omarchy virtual desktop with Pikes as default compositor | `docker compose --profile pikes up` |
-| `hyprland` | Equivalent stock Omarchy reference with pinned Hyprland | `docker compose --profile hyprland up` |
-| `comparison` | Automated identical-workload compatibility/performance courts | `docker compose --profile comparison up` |
+The deployments are **three independent Compose projects**, not profiles or
+variants of one project and not one shared runtime image. Only the pinned
+Arch base image digest and snapshot package repositories are shared; runtime
+images, tags, volumes, sockets, networks and scripts never cross a deployment
+boundary.
 
-Both desktops share pinned Omarchy release, packages, applications, initial
+| Deployment | Path | Purpose | Command |
+|---|---|---|---|
+| Oracle | `deploy/oracle/compose.yaml` | Complete pinned unmodified Omarchy v4.6.3 + Hyprland 0.57.2-5 reference (engineering infrastructure) | `docker compose -f deploy/oracle/compose.yaml up` |
+| Comparison | `deploy/comparison/compose.yaml` | Independent differential laboratory (isolated reference + candidate guests and harness) | `docker compose -f deploy/comparison/compose.yaml up` |
+| Pikes | `deploy/pikes/compose.yaml` | Standalone distributable Omarchy powered by Pikes, no Hyprland runtime dependency/hidden instance/oracle coupling | `docker compose -f deploy/pikes/compose.yaml up` |
+
+Each has independent image tags, Compose configuration, lifecycle, runtime
+directories, named volumes and resource limits (`deployment.lock`). Reference
+and candidate share pinned Omarchy release, packages, applications, initial
 user configuration, theme/appearance, virtual hardware, CPU/memory limits,
 display resolution/refresh, rendering capabilities and workload state; the
-compositor substitution is the principal experimental variable. Provide clear
-startup/shutdown/reset/logs/diagnostics and prevent ambiguous session selection.
+compositor substitution is the principal experimental variable. Pikes viewer
+publishes QEMU VNC on `127.0.0.1:5900` by default with explicit external-access
+configuration. Provide clear startup/shutdown/reset/logs/diagnostics and
+prevent ambiguous session selection.
+
+**D250 status:** the three independent Compose deployments, Dockerfiles,
+pinned locks, guest initramfs builders, entrypoint/guest scripts, comparison
+workload/harness and `deploy/validate.sh` static contract are implemented and
+statically validated inside the bounded lab (`shell-1798741350` PASS=48/0).
+Docker/Compose image build and execution, QEMU guest boot, VNC/input paths and
+the interactive Pikes desktop are **NOT RUN** in D250 (the bounded lab
+container has no Docker socket); Pikes context binaries were not built. No
+runtime, interactive, differential, visual or performance result is claimed.
+A browser noVNC viewer remains unprovided because pinned `wayvnc` pulls
+ffmpeg/vapoursynth/Python; the implemented viewer scaffold is the isolated
+QEMU VNC virtual display. See `docs/decisions.md` D250, `docs/contracts.md`
+§145 and `docs/evidence.md` D250.
 
 ## Absolute laboratory constraints
 
@@ -76,6 +99,14 @@ input path, readable validated resolutions, localhost binding by default,
 explicit configuration for external access, preserved lock/input isolation, no
 dependency on host Wayland. Remote viewing/virtualisation stay external to Pikes
 and do not increase production dependencies or trusted authority size.
+
+**D250 implemented scaffold:** isolated QEMU VNC virtual-display viewer with
+localhost-default publication (`deploy/pikes` `127.0.0.1:5900`; oracle
+`127.0.0.1:5901`), external access only via explicit bind/port env, input via
+QEMU virtual keyboard/mouse into the isolated guest, no host display/input/GPU.
+Browser-accessible viewer is NOT implemented: pinned `wayvnc` pulls
+ffmpeg/vapoursynth/Python (violating the no-Python rule); runtime viewer
+access/input is NOT RUN in D250.
 
 ## Pikes-native experience
 

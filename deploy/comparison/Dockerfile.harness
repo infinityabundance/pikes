@@ -1,0 +1,37 @@
+# Independent comparison harness image: minimal pinned Arch snapshot with
+# only POSIX shell + awk/jq evidence normalization. Independent tag/context;
+# no runtime dependency on oracle, pikes or either comparison instance image.
+ARG BASE_IMAGE=archlinux@sha256:ff915a70e9b20e35d4bd0b596df4d5955ad252c3df03b9fcc8f71890ea5ae334
+FROM ${BASE_IMAGE}
+
+ARG PACKAGES_LOCK_SHA256=cf8288e75b5f095abe34ffd7097899951b8efaa534c06416fb87edf28c314f2d
+
+ENV LANG=C.UTF-8 LC_ALL=C.UTF-8
+COPY pacman.conf /etc/pacman.conf
+COPY harness-packages.lock /opt/pikes-comparison/harness-packages.lock
+COPY scripts/compare-evidence.sh /opt/pikes-comparison/scripts/compare-evidence.sh
+
+RUN set -eu; \
+    [ "$(sha256sum /opt/pikes-comparison/harness-packages.lock | cut -c1-64)" = "$PACKAGES_LOCK_SHA256" ]; \
+    pacman -Syu --noconfirm --disable-download-timeout; \
+    pacman -S --noconfirm --needed --disable-download-timeout \
+        bash coreutils gawk sed grep diffutils findutils jq; \
+    pacman -Rdd --noconfirm python python3 llvm-lit >/dev/null 2>&1 || true; \
+    if command -v python3 >/dev/null 2>&1 || command -v python >/dev/null 2>&1; then \
+        echo "python present after image assembly" >&2; exit 1; \
+    fi; \
+    pacman -Q > /tmp/installed.txt; \
+    awk 'NR==FNR { lock[$1]=$2; next } { if ($1 in lock) { if (lock[$1] != $2) { printf "version mismatch %s=%s expected=%s\n", $1, $2, lock[$1] > "/dev/stderr"; bad=1 } } else { printf "package not pinned: %s %s\n", $1, $2 > "/dev/stderr"; bad=1 } } END { exit bad }' \
+        /opt/pikes-comparison/harness-packages.lock /tmp/installed.txt; \
+    chmod 755 /opt/pikes-comparison/scripts/compare-evidence.sh; \
+    (groupadd -g 1000 pikes 2>/dev/null || true); \
+    (useradd -u 1000 -g 1000 -M -d /tmp -s /bin/sh pikes 2>/dev/null || true); \
+    mkdir -p /report /evidence/reference /evidence/candidate /tmp; \
+    chown 1000:1000 /report; \
+    pacman -Scc --noconfirm >/dev/null; \
+    rm -rf /tmp/* /var/cache/pacman/pkg/*
+
+ENV HOME=/tmp
+USER 1000:1000
+WORKDIR /tmp
+ENTRYPOINT ["/opt/pikes-comparison/scripts/compare-evidence.sh"]
