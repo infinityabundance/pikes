@@ -19214,3 +19214,49 @@ no host devices, no Python). Artifacts are fresh under `lab/artifacts/`.
   parity or physical-certification evidence; the session returns to `/tmp`
   runtimes or root desktop; Python or waybar/gpsd re-enters the closure; or
   adapter/shell runtime environments diverge again.
+
+## D252 — live D-Bus, PipeWire/WirePlumber/Pulse and portal session services
+
+- **Scope.** Same host-run standalone deployment image after pinning and
+  starting the session service stack; no Rust changes, no parity claim.
+- **Pinned additions.** `pipewire 1:1.6.12-1`, `pipewire-pulse 1:1.6.12-1`,
+  `wireplumber 0.5.21-1`, `xdg-desktop-portal 1.22.2-1`,
+  `xdg-desktop-portal-gtk 1.15.3-2` and 63 transitive packages (68 new lock
+  entries, zero Python; lock hash `93d6ea75...a86f5`). Same lock updated in
+  `deploy/comparison/candidate-packages.lock` and both Dockerfiles/locks.
+  No `hyprland`/`xdg-desktop-portal-hyprland` packages.
+- **Startup ordering + fix.** First attempt started PipeWire/portals
+  concurrently with Lua config and hit `lua config evaluation timed out`
+  (the 3 s config budget); second attempt started them right after config
+  and hit the adapter's 250 ms `callback_timeout` (runtime ended) on TCG.
+  Final ordering starts D-Bus before Pikes, waits for the three
+  `hyprland.start` callbacks in `lua-adapter.log`, then starts PipeWire,
+  WirePlumber, pipewire-pulse, activation environment export and portals.
+  Live observation: `lua_adapter configured=yes`,
+  `lua_startup_callbacks=3 wait_tenths=0 runtime_ended=no`, 20
+  `callback_done` events, `session_bus=ready`,
+  `pipewire socket=ready`, `pulse_socket=ready`, `portal_gtk_pid`/
+  `portal_pid` started, `shell_pid` alive 6 layers/46 shortcuts, terminal
+  mapped, `desktop_capture_settled` 59,392 bytes showing stock Omarchy bar
+  with Nerd Font icons and three startup notifications (Setup Wi-Fi, Learn
+  Keybindings, Try a different theme) plus persisted notification history.
+  `busctl --user list`: 11 `org.freedesktop.*` names including
+  `org.freedesktop.Notifications`, `org.freedesktop.portal.Desktop`,
+  `org.freedesktop.impl.portal.desktop.gtk`;
+  `wpctl status`: PipeWire 1.6.12/WirePlumber with a client for
+  xdg-desktop-portal + quickshell and `Dummy Output`; `pactl info`:
+  `Server String: unix:/run/user/1000/pulse/native`,
+  `Server Name: PulseAudio (on PipeWire 1.6.12)`. Quickshell D-Bus warnings
+  for notifications/MPRIS/SNI are gone; UPower/PowerProfiles/NetworkManager/
+  Bluetooth/Polkit remain (not installed/no network/no system bus).
+- **Non-claims / limits.** No end-to-end portal dialog, file chooser,
+  screencast, document portal (FUSE absent), audio playback (no sound
+  hardware; Dummy Output only), systemd user service, PAM login/lock,
+  NetworkManager, UPower, power profiles, Bluetooth or Polkit verification.
+  Portal GTK logs a startup `Could not connect` warning and Quickshell logs
+  a host portal app-ID registration warning; treat portal functionality as
+  started-but-unverified. No differential/visual/performance parity claim
+  (Atlas 0 Verified).
+- **Reverse if:** service startup causes Lua runtime termination or audio/
+  portal service claims exceed observed evidence; Python/Hyprland enters the
+  closure; or services are treated as full Omarchy ecosystem parity.

@@ -20548,3 +20548,44 @@ Omarchy edit, no diagnose schema change (`field_count=76`), no minification.
   the desktop as root; adapters and shell use mismatched `XDG_RUNTIME_DIR` /
   `HYPRLAND_INSTANCE_SIGNATURE`; Python enters the image closure; or the
   viewer binds non-localhost by default.
+
+## D252 — guest session services: D-Bus, PipeWire/WirePlumber/Pulse, portals
+
+- **Decision.** Extend the standalone Pikes guest from a bare compositor
+  session to a real user-session service environment using pinned packages
+  from the same Arch snapshot: `pipewire 1:1.6.12-1`, `pipewire-pulse`,
+  `wireplumber 0.5.21-1`, `xdg-desktop-portal 1.22.2-1`,
+  `xdg-desktop-portal-gtk 1.15.3-2` plus 63 transitive packages (68 new lock
+  entries total, zero Python). `deploy/pikes/packages.lock` and
+  `deploy/comparison/candidate-packages.lock` plus both Dockerfiles and
+  deployment.lock hashes updated (hash
+  `93d6ea75afa0d3780949b7edabc77b8c7501396ea6a9813f298a1345107a86f5`).
+  No Rust authority/adapter changes; no Hyprland-compat packages.
+- **Session ordering.** `viewer-session.sh` starts `dbus-daemon --session`
+  on `$XDG_RUNTIME_DIR/bus` before Pikes and passes
+  `--session-bus-address` so session-exec/startup children inherit the bus
+  instead of having it stripped. After Pikes + Hyprland/Lua adapters are
+  ready and the three Lua `hyprland.start` callbacks complete (avoiding the
+  250 ms callback window under TCG load), it starts `pipewire`, `wireplumber`
+  and `pipewire-pulse` (`PIPEWIRE_RUNTIME_DIR`, `PULSE_SERVER`), exports the
+  activation environment with `dbus-update-activation-environment --all`
+  (no systemd), then starts `xdg-desktop-portal-gtk` and
+  `xdg-desktop-portal`. All runtime files stay under `/run/user/1000`.
+- **Validation.** Host Compose rebuild/up (user-requested deployment
+  validation): D-Bus 11 freedesktop names incl. `org.freedesktop.Notifications`,
+  Quickshell startup notifications rendered in the desktop capture, `wpctl`
+  PipeWire/WirePlumber active with Dummy Output, Pulse-on-PipeWire on
+  `unix:/run/user/1000/pulse/native`, Lua 20 callbacks completed and
+  `runtime_ended=0`, Quickshell 6 layers/46 shortcuts, terminal mapped,
+  container running OOM=false/restarts=0. Bounded lab: `deploy/validate.sh`
+  static PASS after lock/hash update; no Rust test/budget changes were needed
+  from D251 (`budget_verdict=PASS`, compat_lua_adapter 87/87).
+- **Honest limits.** UPower/PowerProfiles/NetworkManager/Bluetooth/Polkit and
+  systemd user services remain unavailable (no system bus/daemon, no NIC,
+  no hardware, read-only root); portal Document/FUSE needs `/dev/fuse` not
+  staged; GTK portal basic interfaces started but unverified end-to-end;
+  Python collectors remain absent by policy.
+- **Reverse if:** services are started in a way that violates the
+  callback-timeout semantics or reuses `/tmp`; Python or Hyprland packages
+  enter the closure; or service presence is represented as full Omarchy
+  service parity.

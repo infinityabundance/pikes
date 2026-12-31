@@ -57,6 +57,9 @@ export QT_QUICK_BACKEND=software
 export QT_LOGGING_RULES="*.debug=false"
 export NO_AT_BRIDGE=1
 export LANG=C.UTF-8 LC_ALL=C.UTF-8 TERM=xterm-256color
+export DBUS_SESSION_BUS_ADDRESS="unix:path=$RUNTIME/bus"
+export PIPEWIRE_RUNTIME_DIR="$RUNTIME"
+export PULSE_SERVER="unix:$RUNTIME/pulse/native"
 mkdir -p "$TMPDIR" "$HOME/.config/hypr" "$XDG_STATE_HOME/omarchy/current/theme" \
     "$XDG_CACHE_HOME" "$XDG_DATA_HOME" 2>/dev/null || true
 
@@ -100,10 +103,28 @@ done
 [ -n "$pikes_socket" ] || die "no_free_pikes_wayland_socket"
 ev "pikes_socket=$pikes_socket"
 
+# Session services: real D-Bus session bus, PipeWire/WirePlumber/PulseAudio
+# compatibility and (after the app-facing display is ready) GTK portals.
+dbus-daemon --session --nofork --nopidfile \
+    --address="$DBUS_SESSION_BUS_ADDRESS" > "$EVIDENCE/dbus-session.log" 2>&1 &
+dbus_pid=$!
+i=0
+while [ "$i" -lt 300 ]; do
+    [ -S "$RUNTIME/bus" ] && break
+    kill -0 "$dbus_pid" 2>/dev/null || break
+    sleep 0.1
+    i=$((i + 1))
+done
+[ -S "$RUNTIME/bus" ] || die "session_bus_not_ready"
+ev "session_bus=ready pid=$dbus_pid address=$DBUS_SESSION_BUS_ADDRESS wait_tenths=$i"
+
 # The authority inherits the parent viewer display for its replaceable nested
 # presentation worker; the authority itself serves $pikes_socket to clients.
 env XDG_RUNTIME_DIR="$RUNTIME" WAYLAND_DISPLAY="$parent_display" \
+    DBUS_SESSION_BUS_ADDRESS="$DBUS_SESSION_BUS_ADDRESS" \
+    PIPEWIRE_RUNTIME_DIR="$PIPEWIRE_RUNTIME_DIR" PULSE_SERVER="$PULSE_SERVER" \
     /usr/bin/pikes session --runtime-dir "$RUNTIME" --socket "$pikes_socket" \
+    --session-bus-address "$DBUS_SESSION_BUS_ADDRESS" \
     --presenter nested --output-size 1280x720 --wm \
     --theme /usr/share/omarchy/themes/tokyo-night/colors.toml \
     --trusted-data-control /usr/bin/wl-copy \
@@ -157,7 +178,7 @@ if [ -x /usr/bin/pikes-compat-lua ] && [ -x /usr/bin/lua ] && \
         /usr/bin/pikes-compat-lua --runtime-dir "$RUNTIME" \
         --config "$HOME/.config/hypr/hyprland.lua" --home "$HOME" \
         --omarchy-path /usr/share/omarchy --lua /usr/bin/lua \
-        --log "$EVIDENCE/lua-adapter.log" --lua-timeout-ms 3000 \
+        --log "$EVIDENCE/lua-adapter.log" --lua-timeout-ms 20000 \
         --config-mode trusted \
         > "$EVIDENCE/lua-adapter.out" 2>&1 &
     lua_pid=$!
@@ -176,6 +197,58 @@ if [ -x /usr/bin/pikes-compat-lua ] && [ -x /usr/bin/lua ] && \
     ev "lua_adapter_pid=$lua_pid wait_tenths=$i configured=$(printf '%s\n' "$st" | grep -q '^bindings_mode=configured' && echo yes || echo no)"
 else
     ev "lua_adapter=missing"
+fi
+
+# Wait for the Lua startup event callbacks to finish before starting the
+# remaining services, avoiding callback-timeout CPU contention on TCG.
+i=0
+startup_callbacks=0
+while [ "$i" -lt 100 ]; do
+    startup_callbacks="$(grep -c 'event callback_done .* event=hypr.*\.start' "$EVIDENCE/lua-adapter.log" 2>/dev/null || true)"
+    [ "${startup_callbacks:-0}" -ge 3 ] && break
+    grep -q 'event runtime_ended' "$EVIDENCE/lua-adapter.log" 2>/dev/null && break
+    sleep 0.1
+    i=$((i + 1))
+done
+ev "lua_startup_callbacks=$startup_callbacks wait_tenths=$i runtime_ended=$(grep -q 'event runtime_ended' "$EVIDENCE/lua-adapter.log" 2>/dev/null && echo yes || echo no)"
+
+# PipeWire/WirePlumber/PulseAudio compatibility and portals.
+pipewire > "$EVIDENCE/pipewire.log" 2>&1 &
+pipewire_pid=$!
+i=0
+while [ "$i" -lt 300 ]; do
+    [ -S "$RUNTIME/pipewire-0" ] && break
+    kill -0 "$pipewire_pid" 2>/dev/null || break
+    sleep 0.1
+    i=$((i + 1))
+done
+ev "pipewire_pid=$pipewire_pid socket=$([ -S "$RUNTIME/pipewire-0" ] && echo ready || echo missing) wait_tenths=$i"
+wireplumber > "$EVIDENCE/wireplumber.log" 2>&1 &
+wireplumber_pid=$!
+pipewire-pulse > "$EVIDENCE/pipewire-pulse.log" 2>&1 &
+pipewire_pulse_pid=$!
+i=0
+while [ "$i" -lt 300 ]; do
+    [ -S "$RUNTIME/pulse/native" ] && break
+    kill -0 "$pipewire_pulse_pid" 2>/dev/null || break
+    sleep 0.1
+    i=$((i + 1))
+done
+ev "wireplumber_pid=$wireplumber_pid pipewire_pulse_pid=$pipewire_pulse_pid pulse_socket=$([ -S "$RUNTIME/pulse/native" ] && echo ready || echo missing) wait_tenths=$i"
+
+# Export the session environment to D-Bus activation (no systemd user manager).
+if command -v dbus-update-activation-environment >/dev/null 2>&1; then
+    dbus-update-activation-environment --all > "$EVIDENCE/dbus-activation-env.log" 2>&1 || true
+fi
+if [ -x /usr/lib/xdg-desktop-portal-gtk ]; then
+    /usr/lib/xdg-desktop-portal-gtk > "$EVIDENCE/portal-gtk.log" 2>&1 &
+    portal_gtk_pid=$!
+    ev "portal_gtk_pid=$portal_gtk_pid"
+fi
+if [ -x /usr/lib/xdg-desktop-portal ]; then
+    /usr/lib/xdg-desktop-portal > "$EVIDENCE/portal.log" 2>&1 &
+    portal_pid=$!
+    ev "portal_pid=$portal_pid"
 fi
 
 /usr/bin/quickshell -n -p /usr/share/omarchy/shell \
@@ -225,6 +298,18 @@ while [ "$i" -lt 300 ]; do
 done
 ev "terminal_pid=$foot_pid mapped=$([ "$(printf '%s\n' "${st2:-}" | awk -F= '$1 == "wm_windows" { print $2; exit }')" = "1" ] && echo yes || echo no) wait_tenths=$i"
 ev "native_cli=pikes present=$(command -v pikes >/dev/null 2>&1 && echo yes || echo no) runtime_dir=$RUNTIME ctl_socket=$RUNTIME/ctl.sock"
+if command -v busctl >/dev/null 2>&1; then
+    busctl --user --no-pager list > "$EVIDENCE/session-bus-services.txt" 2>&1 || true
+    ev "session_bus_services=$(grep -c 'org.freedesktop' "$EVIDENCE/session-bus-services.txt" 2>/dev/null || true) notifications=$(grep -q 'org.omarchy.Notifications\|org.freedesktop.Notifications' "$EVIDENCE/session-bus-services.txt" 2>/dev/null && echo present || echo not-listed)"
+fi
+if command -v wpctl >/dev/null 2>&1; then
+    wpctl status > "$EVIDENCE/wireplumber-status.txt" 2>&1 || true
+    ev "wireplumber_status=$(head -n1 "$EVIDENCE/wireplumber-status.txt" 2>/dev/null || echo unavailable)"
+fi
+if command -v pactl >/dev/null 2>&1; then
+    pactl info > "$EVIDENCE/pulse-info.txt" 2>&1 || true
+    ev "pulse_info=$(head -n1 "$EVIDENCE/pulse-info.txt" 2>/dev/null || echo unavailable)"
+fi
 if command -v grim >/dev/null 2>&1; then
     if env XDG_RUNTIME_DIR="$RUNTIME" WAYLAND_DISPLAY="$parent_display" \
             /usr/bin/grim "$EVIDENCE/desktop.png" >/dev/null 2>&1; then
@@ -250,7 +335,10 @@ ev "result=RAN"
 
 # Keep the viewer session alive until the Pikes authority exits.
 cleanup() {
-    kill "$foot_pid" "$qs_pid" "${lua_pid:-}" "$hypr_pid" "$pikes_pid" 2>/dev/null || true
+    kill "$foot_pid" "$qs_pid" "${lua_pid:-}" "$hypr_pid" "$pikes_pid" \
+        "${portal_pid:-}" "${portal_gtk_pid:-}" \
+        "${pipewire_pulse_pid:-}" "${wireplumber_pid:-}" "${pipewire_pid:-}" \
+        "${dbus_pid:-}" 2>/dev/null || true
 }
 trap cleanup EXIT TERM INT
 while kill -0 "$pikes_pid" 2>/dev/null; do

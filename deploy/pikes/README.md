@@ -120,3 +120,25 @@ Known remaining limitations (recorded honestly):
 5. No differential parity, performance, latency or physical-GPU claim is
    made; Atlas remains **0 Verified parity** and existing D247–D249 bounded
    lab evidence remains the only executed compatibility-court evidence.
+
+## Session services (D252)
+
+The guest now runs pinned `pipewire 1:1.6.12-1`, `pipewire-pulse`,
+`wireplumber 0.5.21-1`, `xdg-desktop-portal 1.22.2-1` and
+`xdg-desktop-portal-gtk 1.15.3-2` (exact lock closure, no Python).
+`viewer-session.sh` starts, as user 1000: `dbus-daemon` on
+`$XDG_RUNTIME_DIR/bus`, then Pikes with `--session-bus-address` (so launched
+apps inherit the bus), the Hyprland and Lua adapters, then PipeWire,
+WirePlumber and `pipewire-pulse` (`$XDG_RUNTIME_DIR/pipewire-0`,
+`$XDG_RUNTIME_DIR/pulse/native`, `PULSE_SERVER`), then GTK/portal backends
+with `dbus-update-activation-environment --all` (no systemd user manager).
+The live run verified 11 freedesktop bus names with
+`org.freedesktop.Notifications` present, Quickshell notifications rendering
+(the startup “Setup Wi-Fi / Learn Keybindings / Try a different theme”
+notifications appear over D-Bus), `wpctl` PipeWire/WirePlumber status and a
+Pulse-on-PipeWire server (`Dummy Output`). Remaining honest gaps: UPower,
+PowerProfiles, NetworkManager/network (guest has `-net none`), Bluetooth,
+Polkit/system bus, and systemd user services are not available; portal
+document/FUSE and screenshot/screencast portals are unavailable or
+unverified; portal GTK basic interfaces started but were not exercised
+end-to-end; Python-based Omarchy collectors remain absent by policy.
