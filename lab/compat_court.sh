@@ -3441,9 +3441,21 @@ UWSM_EOF
             [ "$_wsa" = "2" ] && break
             sleep 0.1; _i=$((_i + 1))
         done
-        _wsc="$(printf '%s\n' "$_st" | awk -F= '$1=="workspace_count"{print $2; exit}')"
+        _wsc_capacity="$(printf '%s\n' "$_st" | awk -F= '$1=="workspace_count"{print $2; exit}')"
         _cc="$(printf '%s\n' "$_st" | awk -F= '$1=="wm_windows"{print $2; exit}')"
-        pdesk_say "workspace_after=${_wsa:-unknown} workspace_count=${_wsc:-unknown} client_count_after=${_cc:-unknown}"
+        # Match the reference consumer observation: Hyprland's `hyprctl -j
+        # workspaces` lists active plus occupied workspaces, not the fixed
+        # shortcut capacity (Pikes status `workspace_count` is capacity 10).
+        _wsc=unknown
+        if [ "$_hypr_ready" = "yes" ]; then
+            _qws_after="$(env -i PATH="$_dir/bin:/usr/bin:/bin" HOME="$_dir/home" \
+                XDG_RUNTIME_DIR="$_dir/run" HYPRLAND_INSTANCE_SIGNATURE="$_hsig" \
+                "$_dir/bin/hyprctl" -j workspaces 2>/dev/null || true)"
+            if [ -n "$_qws_after" ]; then
+                _wsc="$(printf '%s' "$_qws_after" | tr -cd '{' | wc -c | tr -d ' ')"
+            fi
+        fi
+        pdesk_say "workspace_after=${_wsa:-unknown} workspace_count=${_wsc:-unknown} workspace_capacity=${_wsc_capacity:-unknown} client_count_after=${_cc:-unknown}"
         printf '%s\n' "$_st" > "$_dir/status-after.txt"
         # D248: sample the real software output frame pixels for the pinned
         # active theme colors (XRGB8888 slots after the 64-byte header).
