@@ -1197,3 +1197,34 @@ unchanged authority binary (Pss_Anon 440 KiB). Validation:
 `budget-1798731796` PASS, `footprint-1798731812` `budget_verdict=yes`, full
 suite `test-1798731407` 996/0/61, working-day 36/11/6/0, omarchy 10/0. See
 `docs/decisions.md` D243, `docs/evidence.md` D243 and `docs/contracts.md` §138.
+
+## 27. D244 per-snapshot reader gating (truthful counters only)
+
+D244 removes the global `in_flight_len() == 0` / `pending_callbacks() == 0`
+gate from the copy-transport authority snapshot master and replaces it with
+per-`SnapshotId` reader checks over in-flight/scene/restoration/queued-message
+and accounted pending-callback references; non-reader safety gates remain
+unchanged. The focused two-window test
+(`tests/snapshot_incremental.rs::unrelated_in_flight_present_allows_incremental_other_surface`)
+proves with a paused after-import in-flight Present on surface A that surface
+B's 4x4 partial commit reuses its SnapshotId, `snapshot_incremental_updates`
+increments by 1, `snapshot_full_copies` does not change, `snapshot_bytes_copied`
+increases by exactly **64 B** (damage pixels x 4), and the combined output is
+byte-exact; same-surface active readers still force a **4,800 B** full copy and
+new SnapshotId, then post-ack incremental resume (400 B).
+
+No new timing or 1080p claim is made: `perf-baseline-1798733518` (release,
+software-headless 320x240, 40x30 fixture, 20x15 partial) reconfirms the existing
+single-window steady counters unchanged (client 300 px/1,200 B -> authority
+snapshot 1,200 B, `snapshot_incremental_updates=1`, `snapshot_full_copies=0`,
+composed 1,200 B, output publication 1,264 B, full/steady 243.09x, duration
+2,793 ms). The reviewer-reported 1080p result remains unverified. Validation:
+full `test-1798733225` 998/0/61, focused `shell-1798733215` 11/0, working-day
+36/11/6/0, omarchy 10/0, lua-adapter 7/0, lock 4/0, resolution 2/0,
+`budget-1798733100` PASS, `footprint-1798733174` `budget_verdict=yes`. Budget:
+authority SLOC 52,249/52,250 firm; authority stripped 4,692,320/4,700,000 B
+(narrow binary revision from 4,692,000 B); deployment stripped 6,586,832/
+6,650,000 B; ready RSS 5,848/6,656 KiB (budget). Renderer full-window
+acquisition/copy-on-write, physical GPU and differential parity remain open;
+see `docs/decisions.md` D244, `docs/evidence.md` D244 and `docs/contracts.md`
+§139.

@@ -585,6 +585,178 @@ fn in_flight_present_and_retired_worker_force_full_snapshot_fallback() {
 }
 
 #[test]
+fn unrelated_in_flight_present_allows_incremental_other_surface() {
+    let mut sess = SessionProc::launch(1500, 3000, None);
+    sess.wait_epoch_running(1, T);
+    let mut a = WmFixtureClient::connect(&sess.socket_path, false).expect("client A");
+    let mut b = WmFixtureClient::connect(&sess.socket_path, false).expect("client B");
+    a.commit_solid(A, W, H, T).expect("initial A");
+    b.commit_solid(D, 10, 10, T).expect("initial B");
+    let mut expected = solid_output(A, W, H);
+    apply_patch(&mut expected, (0, 0, 10, 10), D);
+    sess.wait_output_raw(1, &expected, T, "two-window initial");
+    quiet(&sess, "two-window quiet");
+
+    // Restart the worker so the next Present pauses after importing it.
+    let epoch0 = sess.epoch();
+    sess.arm_fault("after_import_pause");
+    sess.kill_worker(Signal::KILL);
+    sess.wait_epoch_running(epoch0 + 1, T);
+    sess.wait_status(
+        |s| s["restoring"] == "0" && s["in_flight"] == "0" && s["retired_workers"] == "0",
+        T,
+        "replacement restored and retired reaped",
+    );
+    sess.wait_output_raw(epoch0 + 1, &expected, T, "restored two windows");
+    quiet(&sess, "restored two-window quiet");
+
+    // Surface A's Present is imported and consumed while the worker is paused;
+    // its snapshot id is an active reader for the whole in-flight interval.
+    let rect_a = (15u32, 10u32, 20u32, 10u32);
+    let (seq_a, rel_a) = a
+        .begin_solid_region(B, W, H, rect_a)
+        .expect("begin partial A");
+    let marker = sess.wait_fault_marker(T);
+    a.wait_released(rel_a + 1, T).expect("release A");
+    assert_eq!(sess.status()["in_flight"], "1", "A Present in flight");
+
+    // A different surface's precise partial update must still rewrite its own
+    // mutable snapshot in place instead of copying the full window.
+    let before_copied = sess.val_u64("snapshot_bytes_copied");
+    let before_inc = sess.val_u64("snapshot_incremental_updates");
+    let before_full = sess.val_u64("snapshot_full_copies");
+    let before_created = sess.val_u64("snapshots_created");
+    let rect_b = (2u32, 2u32, 4u32, 4u32);
+    let (seq_b, rel_b) = b
+        .begin_solid_region(C, 10, 10, rect_b)
+        .expect("begin partial B while A in flight");
+    b.wait_released(rel_b + 1, T).expect("release B");
+    sess.wait_status(
+        |s| {
+            s["snapshot_incremental_updates"]
+                .parse::<u64>()
+                .unwrap_or(0)
+                > before_inc
+        },
+        T,
+        "B incremental update while A reader active",
+    );
+    assert_eq!(
+        sess.val_u64("snapshot_bytes_copied") - before_copied,
+        u64::from(rect_b.2 * rect_b.3 * 4),
+        "unrelated surface copies only its 4x4 damaged pixels"
+    );
+    assert_eq!(sess.val_u64("snapshot_incremental_updates"), before_inc + 1);
+    assert_eq!(sess.val_u64("snapshot_full_copies"), before_full);
+    assert_eq!(
+        sess.val_u64("snapshots_created"),
+        before_created,
+        "incremental update reuses the same SnapshotId"
+    );
+
+    release_from_marker(&marker);
+    apply_patch(&mut expected, rect_a, B);
+    apply_patch(&mut expected, rect_b, C);
+    sess.wait_output_raw(epoch0 + 1, &expected, T, "combined two-window output");
+    a.wait_callback(seq_a, T).expect("callback A");
+    b.wait_callback(seq_b, T).expect("callback B");
+    quiet(&sess, "two-window final quiet");
+    sess.quit();
+}
+
+#[test]
+fn same_surface_in_flight_after_import_forces_full_snapshot_and_recovers() {
+    let mut sess = SessionProc::launch(1500, 3000, None);
+    sess.wait_epoch_running(1, T);
+    let mut client = WmFixtureClient::connect(&sess.socket_path, false).expect("fixture");
+    client.commit_solid(A, W, H, T).expect("initial A");
+    sess.wait_output_raw(1, &solid_output(A, W, H), T, "initial A");
+    quiet(&sess, "initial quiet");
+
+    let epoch0 = sess.epoch();
+    sess.arm_fault("after_import_pause");
+    sess.kill_worker(Signal::KILL);
+    sess.wait_epoch_running(epoch0 + 1, T);
+    sess.wait_status(
+        |s| s["restoring"] == "0" && s["in_flight"] == "0" && s["retired_workers"] == "0",
+        T,
+        "replacement restored and retired reaped",
+    );
+    sess.wait_output_raw(epoch0 + 1, &solid_output(A, W, H), T, "restored A");
+    quiet(&sess, "restored quiet");
+
+    let rect_b = (5u32, 4u32, 20u32, 15u32);
+    let before_copied = sess.val_u64("snapshot_bytes_copied");
+    let before_inc = sess.val_u64("snapshot_incremental_updates");
+    let before_full = sess.val_u64("snapshot_full_copies");
+    let (seq_b, rel_b) = client
+        .begin_solid_region(B, W, H, rect_b)
+        .expect("begin partial B");
+    let marker = sess.wait_fault_marker(T);
+    client.wait_released(rel_b + 1, T).expect("release B");
+    assert_eq!(sess.status()["in_flight"], "1", "B Present in flight");
+    assert_eq!(
+        sess.val_u64("snapshot_bytes_copied") - before_copied,
+        u64::from(rect_b.2 * rect_b.3 * 4)
+    );
+    assert_eq!(sess.val_u64("snapshot_incremental_updates"), before_inc + 1);
+    assert_eq!(sess.val_u64("snapshot_full_copies"), before_full);
+
+    // Same surface's snapshot is still referenced by the imported in-flight
+    // Present: a second partial commit must allocate a fresh full snapshot.
+    let rect_c = (21u32, 10u32, 10u32, 5u32);
+    let before_copied = sess.val_u64("snapshot_bytes_copied");
+    let before_inc = sess.val_u64("snapshot_incremental_updates");
+    let before_full = sess.val_u64("snapshot_full_copies");
+    let before_created = sess.val_u64("snapshots_created");
+    let (seq_c, rel_c) = client
+        .begin_solid_region(C, W, H, rect_c)
+        .expect("begin partial C while same surface in flight");
+    client.wait_released(rel_c + 1, T).expect("release C");
+    sess.wait_status(
+        |s| s["commits"].parse::<u64>().unwrap_or(0) >= 3,
+        T,
+        "second partial accepted while in flight",
+    );
+    assert_eq!(
+        sess.val_u64("snapshot_bytes_copied") - before_copied,
+        u64::from(W * H * 4),
+        "active same-surface reader must force a full snapshot copy"
+    );
+    assert_eq!(sess.val_u64("snapshot_incremental_updates"), before_inc);
+    assert_eq!(sess.val_u64("snapshot_full_copies"), before_full + 1);
+    assert_eq!(sess.val_u64("snapshots_created"), before_created + 1);
+
+    release_from_marker(&marker);
+    let mut expected = solid_output(A, W, H);
+    apply_patch(&mut expected, rect_b, B);
+    apply_patch(&mut expected, rect_c, C);
+    sess.wait_output_raw(epoch0 + 1, &expected, T, "combined B+C output");
+    client.wait_callback(seq_b, T).expect("callback B");
+    client.wait_callback(seq_c, T).expect("callback C");
+    quiet(&sess, "in-flight cleared quiet");
+
+    // Once the old reader retires, incremental updates resume on the fresh id.
+    let before_copied = sess.val_u64("snapshot_bytes_copied");
+    let before_inc = sess.val_u64("snapshot_incremental_updates");
+    let before_full = sess.val_u64("snapshot_full_copies");
+    let rect_d = (10u32, 10u32, 10u32, 10u32);
+    client
+        .commit_solid_region(D, W, H, rect_d, T)
+        .expect("partial D after in-flight clears");
+    apply_patch(&mut expected, rect_d, D);
+    sess.wait_output_raw(epoch0 + 1, &expected, T, "post-reader partial D");
+    quiet(&sess, "post-reader partial D quiet");
+    assert_eq!(
+        sess.val_u64("snapshot_bytes_copied") - before_copied,
+        u64::from(rect_d.2 * rect_d.3 * 4)
+    );
+    assert_eq!(sess.val_u64("snapshot_incremental_updates"), before_inc + 1);
+    assert_eq!(sess.val_u64("snapshot_full_copies"), before_full);
+    sess.quit();
+}
+
+#[test]
 fn retired_quarantined_worker_blocks_in_place_snapshot_mutation() {
     let hold = std::env::temp_dir().join(format!("pikes-d239-hold-{}", std::process::id()));
     let _ = std::fs::remove_file(&hold);

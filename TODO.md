@@ -2041,7 +2041,10 @@ enforcement, resolution-aware outputs), but the reviewer confirmed:
   full snapshot as D229. `IPC_VERSION` 12 adds bounded surface-local
   `Message::Present.snapshot_damage` and the copy-import worker reuses its
   owned pixel buffer to read only those rows, with full fallback on any
-  mismatch; mapped/arena/GL/guest/Scene/Hello remain full. No diagnose schema
+  mismatch; mapped/arena/GL/guest/Scene/Hello remain full. D244 replaces the
+  global in-flight/pending-callback gate with per-SnapshotId reader gating so
+  an unrelated window's active presentation no longer forces a full-window
+  copy (two-window byte-exact proof). No diagnose schema
   change (`field_count=76`), no dependency, no ceiling raise.)
 - [x] Add byte-exact oracles across partial updates, alternating buffers,
   concurrent reader/fence lifetimes, occlusion, removal, worker replacement/
@@ -3138,7 +3141,16 @@ existing bounded Docker laboratory, subject to every existing safety limit.
   explicit retirement of old generations. Preserve deterministic recovery,
   buffer lifetime correctness, no tearing, no stale pixels and no premature
   release. Invariant: a change to one surface must not trigger full-resource
-  copying merely because an unrelated surface is being consumed.
+  copying merely because an unrelated surface is being consumed. (D244
+  partial: authority copy-transport snapshot retention now gates per
+  `SnapshotId` over in-flight/scene/restore/queued-message/unaccounted-pending-
+  callback readers, so a different window's active presentation no longer
+  forces full-window snapshot copying and unrelated 4x4 partial damage copies
+  64 B with the same SnapshotId; same-surface active readers still force full
+  fresh copies, and retired/capture/lock/deferred safety gates remain
+  conservative. Renderer full-window buffer acquisition, generation-stamped
+  damage regions, copy-on-write/multi-version storage and wider WM renderer
+  updates remain open.)
 - [ ] Separate the user's desktop session environment from Pikes' private
   authority runtime. Applications must receive the intended guest session
   D-Bus, PipeWire/PulseAudio compatibility, portals, notifications, keyring,

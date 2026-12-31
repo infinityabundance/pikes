@@ -18539,3 +18539,57 @@ no host devices, no Python). Artifacts are fresh under `lab/artifacts/`.
   GPU/DRM/seat/login, stock Omarchy certification or performance superiority
   claim; watch long-poll and authority 50 ms reaper remain open, and general
   Lua eval/persistent-runtime closure is not claimed.
+
+## D244 — Per-snapshot reader gating for incremental retained snapshots
+
+- **Changes.** `src/core/mod.rs` adds the shared pending-reader iteration and
+  `snapshot_rewrite_readers_clear(snapshot)` (in-flight uses/scenes, deferred
+  and override scenes, restore commits/synth, and uncompleted-callback
+  accounting that fails closed for unknown pending callbacks);
+  `live_snapshots` and `snapshot_referenced` reuse the same helper.
+  `session/snapshot.rs` adds descriptor-transport queued-message snapshot
+  matching and gates each mutable snapshot id individually instead of requiring
+  global `in_flight_len()==0` and `pending_callbacks()==0`. All existing
+  transport/Running/lock/capture/map/target/remove/retired/scene/class/storage
+  gates and staged-patch commit atomicity remain unchanged.
+- **Pure/focused tests proved.** `tests/snapshot_incremental.rs` now runs 8
+  tests + 3 shared common tests (11/0): new
+  `unrelated_in_flight_present_allows_incremental_other_surface` pauses A
+  after import with two windows, commits B 4x4 partial and asserts same
+  SnapshotId (`snapshots_created` unchanged), 64 B copied, incremental +1,
+  full copies unchanged, byte-exact combined output; new
+  `same_surface_in_flight_after_import_forces_full_snapshot_and_recovers`
+  proves same-surface active reader forces full 4,800 B/new SnapshotId and
+  post-ack 400 B incremental resume; existing in-flight, retired/quarantined,
+  lock and capture tests unchanged.
+- **Measured validation (sequential bounded lab; oom_kill=0, swap 0, 2 CPUs,
+  256 PIDs).** `doctor-1798732106` PASS; `fmt-fix-1798733095` PASS;
+  `clippy-1798733189` PASS; focused `shell-1798733215` `snapshot_incremental`
+  **11/0**; full `test-1798733225` **998 passed / 0 failed / 61 ignored across
+  70 blocks** (119 s, exit 0); `working-day-court-1798733349` **36/11/6/0**;
+  `omarchy-court-1798733386` **10/0**; `lua-adapter-court-1798733481` **7/0**;
+  `lock-court-1798733498` **4/0**; `resolution-court-1798733500` **2/0**;
+  `perf-baseline-1798733518` PASS (single-window 300 px/1,200 B snapshot,
+  composed 1,200 B, output 1,264 B / 243.09x; no 1080p claim);
+  `budget-1798733100` PASS; `footprint-1798733174` `budget_verdict=yes`.
+- **Budget/footprint.** Authority **52,249/52,250 SLOC** in 52 files (firm
+  ceiling; `session/mod.rs` raw 6,939/7,130, `core/mod.rs` 1,807); renderer
+  2,397/2,400; nested 1,339/1,365; adapter Rust 13,280/13,450; Lua shim
+  2,201/2,250; client presentation 3,166/3,300; deployment **72,431/72,600**
+  SLOC. Authority unstripped 39,387,688 diagnostic / stripped
+  **4,692,320/4,700,000 B** (narrow binary revision 4,692,000 -> 4,700,000 B,
+  +3,520 B over D239/D240 for genuine reader gating; 7,680 B ~0.16% headroom);
+  Lua adapter stripped 1,201,336/1,220,000 B; Hypr adapter stripped
+  693,176/695,800 B; deployment stripped **6,586,832/6,650,000 B**; ready RSS
+  5,848/6,656 KiB (budget), footprint baseline 5,584/6,656 KiB; idle 0 ns / 0
+  context switches; deps 64 normal / 70 all / 125 lock;
+  `prod_diagnose_bytes=1815`, `field_count=76`.
+- **Remaining gaps/non-claims.** Per-surface authority snapshot gating is
+  limited to copy-transport `Mutable(File)` client snapshots; mapped/arena/
+  in-process/GL/guest/Scene/Hello and output/internal/lock snapshots remain
+  full/immutable. Renderer full-window buffer acquisition, generation-stamped
+  damage regions, copy-on-write/multi-version storage and wider WM renderer
+  updates remain open. Retired workers, pending captures/maps/targets/removes
+  and lock/deferred scenes stay conservative global fallbacks. No differential
+  Hyprland parity, visual parity, physical GPU/DRM/seat/login or 1080p
+  independent-reviewer result is claimed.

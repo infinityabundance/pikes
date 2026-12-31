@@ -19802,3 +19802,83 @@ Omarchy edit, no diagnose schema change (`field_count=76`), no minification.
   responsiveness, or eval env accepts escapes/control/oversized/extra fields,
   bypasses lock/limit checks, or bypasses the authority `session-env` runtime
   path.
+
+## D244 — Per-snapshot reader gating for incremental retained snapshots
+
+- **Decision.** Replace the global `in_flight_len() == 0` and
+  `pending_callbacks() == 0` conditions in `snapshot_rewrite_allowed` with a
+  conservative per-`SnapshotId` reader gate. A mutable client snapshot `S` may
+  be rewritten in place only when no active/pending reader references `S`;
+  an unrelated window's in-flight presentation no longer blocks `S`. All other
+  safety gates remain: copy transport, not in-process, Running phase, no
+  retired/quarantined worker, no pending capture/map/target/remove/deferred
+  scene or override scene, lock Unlocked, scene mapping for the owning surface,
+  WM membership, Client class and Mutable storage checks.
+- **Lifetime invariant.** `SessionCore::snapshot_rewrite_readers_clear(S)`
+  blocks if any pending/in-flight/restoration reader names `S`: `in_flight`
+  uses, `scene_in_flight` snapshot sets, deferred `pending_scene` and
+  `pending_override_scene` layers, `restore_commits` or `restore_synth`. It also
+  requires every uncompleted callback sequence to map to an `in_flight` use or
+  `scene_in_flight` entry whose snapshot set excludes `S`; an unaccounted
+  pending callback fails closed. `SessionState` additionally checks queued
+  `worker_outbound` descriptor-transport messages (`Present`, `Hello`, `Scene`,
+  `Capture`) for `S`, while unrelated queued messages do not block it. The
+  accepted `scene` entry for the committing surface is not a reader; the
+  existing surface-to-scene-snapshot check verifies that mapping. Retired
+  workers, pending captures, pending maps/targets, removes and lock/deferred
+  scenes stay conservative global fallbacks. Atomic staged patch acceptance is
+  unchanged: a patch is written only after `SessionCore::reduce` accepts the
+  commit and is discarded on rejection without mutating pixels or metadata.
+- **Code/scope.** `src/core/mod.rs` adds the shared pending-reader iterator and
+  `snapshot_rewrite_readers_clear`, reusing it for `live_snapshots` /
+  `snapshot_referenced`; `src/session/snapshot.rs` adds queued-message
+  snapshot matching and gates each mutable snapshot id individually. No new
+  dependency, diagnose schema field (`field_count=76`), stock Omarchy file,
+  image change, minification, test weakening or code relocation.
+- **Focused tests (`tests/snapshot_incremental.rs` 11/0 including 3 shared
+  common tests).** `unrelated_in_flight_present_allows_incremental_other_surface`
+  uses two real windows: A's Present is imported and paused in flight while B
+  commits a 4x4 partial update; B reuses its SnapshotId
+  (`snapshots_created` unchanged), copies exactly 64 B, increments
+  `snapshot_incremental_updates` by 1 and leaves `snapshot_full_copies`
+  unchanged, with byte-exact combined output. `same_surface_in_flight_after_import_forces_full_snapshot_and_recovers`
+  pauses after importing the same surface, proves a second partial commit
+  forces a full 4,800 B copy and fresh SnapshotId, then proves byte-exact
+  release and post-ack incremental resume (400 B). Existing in-flight paused
+  worker, retired quarantined worker, lock/unlock and pending-capture fallback
+  tests remain unchanged and pass.
+- **Validation (sequential bounded lab; all oom_kill=0, swap 0, 2 CPUs, 256
+  PIDs).** `doctor-1798732106` PASS; `fmt-fix-1798733095` PASS; `clippy-1798733189`
+  PASS; focused `shell-1798733215` `snapshot_incremental` **11/0**; full
+  `test-1798733225` **998 passed / 0 failed / 61 ignored across 70 blocks**
+  (119 s, exit 0); `working-day-court-1798733349` **36 PASS / 11 SKIP / 6
+  BLOCKED / 0 FAIL across 53**; `omarchy-court-1798733386` **10/0**;
+  `lua-adapter-court-1798733481` **7/0**; `lock-court-1798733498` **4/0**;
+  `resolution-court-1798733500` **2/0**; `perf-baseline-1798733518` PASS
+  (single-window 300 px / 1,200 B snapshot copy, composed 1,200 B, publication
+  1,264 B, 243.09x; no 1080p claim); `budget-1798733100` PASS;
+  `footprint-1798733174` `budget_verdict=yes`.
+- **Budget accounting.** Authority SLOC held firm **52,249/52,250** in 52 files
+  (the new reader logic was consolidated into the existing pending-reader
+  iteration; `core/mod.rs` 1,807, `session/mod.rs` raw 6,939/7,130); renderer
+  **2,397/2,400**; nested presenter 1,339/1,365; adapter Rust 13,280/13,450;
+  Lua shim 2,201/2,250; client presentation 3,166/3,300; deployment
+  **72,431/72,600** SLOC. Authority unstripped 39,387,688 (diagnostic reference
+  39,600,000); stripped **4,692,320/4,700,000 B** — deliberate narrow binary
+  ceiling revision 4,692,000 -> 4,700,000 B (7,680 B, ~0.16% headroom) because
+  the required per-snapshot predicate/queued-message matching adds 3,520 B over
+  the 4,688,800 B D239/D240 authority binary; no authority SLOC raise and no
+  other ceiling changed. Lua adapter stripped 1,201,336/1,220,000 B; Hypr
+  adapter stripped 693,176/695,800 B; deployment stripped
+  **6,586,832/6,650,000 B**; ready RSS 5,848/6,656 KiB (budget) / baseline
+  5,584/6,656 KiB (footprint); idle 0 ns / 0 context switches; deps 64 normal
+  / 70 all / 125 lock; `prod_diagnose_bytes=1815`, `field_count=76`.
+- **Remaining gaps/non-claims.** Only the copy-transport authority snapshot
+  path is extended; mapped/arena/in-process/GL/guest/Scene/Hello and
+  output/internal/lock snapshots remain full/immutable. Renderer full-window
+  buffer acquisition, generation-stamped damage regions, copy-on-write/
+  multi-version storage, wider WM renderer updates and physical/GPU/DRM/seat/
+  login claims remain open or absent. Retired workers, pending captures,
+  pending maps/targets/removes and lock/deferred scenes remain conservative
+  full fallbacks. No differential Hyprland parity, visual parity, physical
+  GPU or 1080p independent-reviewer result is claimed.

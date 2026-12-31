@@ -943,45 +943,56 @@ impl SessionCore {
         None
     }
 
+    fn for_each_pending_reader(&self, f: &mut dyn FnMut(SnapshotId)) {
+        self.in_flight.values().for_each(|u| f(u.snapshot));
+        for scene in self.scene_in_flight.values() {
+            scene.snapshots.iter().for_each(|&s| f(s));
+        }
+        for pending in [&self.pending_scene, &self.pending_override_scene] {
+            if let Some(pending) = pending.as_ref() {
+                pending.layers.iter().for_each(|l| f(l.snapshot));
+            }
+        }
+        let commits = &self.restore_commits;
+        commits.iter().for_each(|p| f(p.layer.snapshot));
+        self.restore_synth.values().for_each(|l| f(l.snapshot));
+    }
+
+    fn pending_readers_refer(&self, snapshot: SnapshotId) -> bool {
+        let mut found = false;
+        self.for_each_pending_reader(&mut |id| found |= id == snapshot);
+        found
+    }
+
+    /// True when no in-flight/pending presentation, restoration, deferred
+    /// scene or unaccounted pending callback can still read `snapshot`. The
+    /// accepted `scene` entry for the owning surface is checked separately by
+    /// the caller and is not itself a reader.
+    pub fn snapshot_rewrite_readers_clear(&self, snapshot: SnapshotId) -> bool {
+        !self.pending_readers_refer(snapshot)
+            && self.uncompleted.iter().all(|seq| {
+                self.in_flight
+                    .get(seq)
+                    .is_some_and(|u| u.snapshot != snapshot)
+                    || self
+                        .scene_in_flight
+                        .get(seq)
+                        .is_some_and(|s| !s.snapshots.contains(&snapshot))
+            })
+    }
+
     /// Snapshots still referenced by the scene, an in-flight use or an
     /// intervening commit waiting to be presented after restoration.
     pub fn live_snapshots(&self) -> BTreeSet<SnapshotId> {
         let mut live: BTreeSet<SnapshotId> = self.scene.values().map(|l| l.snapshot).collect();
-        live.extend(self.in_flight.values().map(|u| u.snapshot));
-        for scene in self.scene_in_flight.values() {
-            live.extend(scene.snapshots.iter().copied());
-        }
-        if let Some(pending) = &self.pending_scene {
-            live.extend(pending.layers.iter().map(|l| l.snapshot));
-        }
-        if let Some(pending) = &self.pending_override_scene {
-            live.extend(pending.layers.iter().map(|l| l.snapshot));
-        }
-        live.extend(self.restore_commits.iter().map(|p| p.layer.snapshot));
-        live.extend(self.restore_synth.values().map(|l| l.snapshot));
+        self.for_each_pending_reader(&mut |snapshot| {
+            live.insert(snapshot);
+        });
         live
     }
 
     fn snapshot_referenced(&self, snapshot: SnapshotId) -> bool {
-        self.scene.values().any(|l| l.snapshot == snapshot)
-            || self.in_flight.values().any(|u| u.snapshot == snapshot)
-            || self
-                .scene_in_flight
-                .values()
-                .any(|scene| scene.snapshots.contains(&snapshot))
-            || self
-                .pending_scene
-                .as_ref()
-                .is_some_and(|p| p.layers.iter().any(|l| l.snapshot == snapshot))
-            || self
-                .pending_override_scene
-                .as_ref()
-                .is_some_and(|p| p.layers.iter().any(|l| l.snapshot == snapshot))
-            || self
-                .restore_commits
-                .iter()
-                .any(|p| p.layer.snapshot == snapshot)
-            || self.restore_synth.values().any(|l| l.snapshot == snapshot)
+        self.scene.values().any(|l| l.snapshot == snapshot) || self.pending_readers_refer(snapshot)
     }
 
     /// Deterministic, bounded backoff for replacement workers.

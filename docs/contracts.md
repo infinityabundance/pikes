@@ -15730,3 +15730,38 @@ IPC request coverage baseline (D224)
   footprint `footprint-1798731812` `budget_verdict=yes`; consumer audit
   `shell-1798731815` PASS (Q42 Implemented; 43 Implemented / 8 Partial / 14
   Missing, 3 Environment blocked, 0 Verified parity).
+
+## 139. Per-snapshot reader gating for incremental snapshots (D244)
+
+- A mutable client snapshot is rewritten in place only when no reader names
+  that `SnapshotId`: `SessionCore::snapshot_rewrite_readers_clear` rejects any
+  in-flight use, in-flight scene, deferred/override scene, restore commit or
+  restore synth reference to the id, and requires every uncompleted callback
+  sequence to map to an in-flight/scene-in-flight reader that does not refer
+  to the id (unknown pending callbacks fail closed). Queued descriptor-
+  transport `Present`/`Hello`/`Scene`/`Capture` messages are checked per
+  snapshot id; unrelated queued messages do not block an unrelated snapshot.
+- All non-reader safety gates remain: copy transport, not in-process, Running
+  phase, no retired/quarantined worker, no pending capture/map/target/remove/
+  deferred scene or override scene, lock Unlocked, the committing surface maps
+  to the snapshot referenced by the accepted scene, WM membership, Client class
+  and Mutable storage. Staged patches are still applied only after commit
+  acceptance and discarded on rejection.
+- Executable proof: `tests/snapshot_incremental.rs` now has 8 tests (11/0 with
+  shared common tests). The two-window test pauses A after snapshot import,
+  commits a 4x4 partial update on B, and asserts same SnapshotId, 64 B copied,
+  `snapshot_incremental_updates+1`, `snapshot_full_copies` unchanged and
+  byte-exact combined output; the same-surface test asserts a fresh full
+  SnapshotId and 4,800 B copy while the active reader is present, then
+  byte-exact release and 400 B incremental resume. Retired/quarantined worker,
+  lock and pending-capture fallback tests remain unchanged.
+- Validation/accounting: full suite `test-1798733225` 998/0/61; courts
+  working-day `working-day-court-1798733349` 36/11/6/0, omarchy
+  `omarchy-court-1798733386` 10/0, lua-adapter `lua-adapter-court-1798733481`
+  7/0, lock `lock-court-1798733498` 4/0, resolution
+  `resolution-court-1798733500` 2/0; `budget-1798733100` PASS and
+  `footprint-1798733174` `budget_verdict=yes`; authority SLOC firm
+  52,249/52,250, authority stripped 4,692,320/4,700,000 B (narrow binary-only
+  revision from 4,692,000 B for +3,520 B required reader-gating code);
+  `perf-baseline-1798733518` PASS (no 1080p claim). Renderer resource updates/
+  copy-on-write remain open; no differential or physical GPU claim.

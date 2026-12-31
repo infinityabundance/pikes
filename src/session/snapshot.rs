@@ -95,6 +95,18 @@ pub(super) struct SnapshotPatch {
 
 type DamageCopy = Option<(Vec<IpcRect>, Vec<u8>)>;
 
+/// True when a queued descriptor-transport authority-to-worker message names
+/// `snapshot` and may still read its mutable backing file once transmitted.
+fn message_references_snapshot(message: &Message, snapshot: SnapshotId) -> bool {
+    match message {
+        Message::Present { layer, .. } => layer.snapshot == snapshot,
+        Message::Hello { layers, .. }
+        | Message::Scene { layers, .. }
+        | Message::Capture { layers, .. } => layers.iter().any(|l| l.snapshot == snapshot),
+        _ => false,
+    }
+}
+
 struct ShmLayout {
     width: u32,
     height: u32,
@@ -410,19 +422,23 @@ impl SessionState {
         })
     }
 
-    /// True only when an ordinary client snapshot may be rewritten in place:
-    /// default copy transport, an idle current worker epoch, no queued/retired
-    /// worker references, no pending capture, lock or deferred scene, and no
-    /// in-flight commit/presentation that could still read the file.
-    fn snapshot_rewrite_allowed(&self) -> bool {
+    /// True only when `id` may be rewritten in place: default copy transport,
+    /// no retired/quarantined worker, no queued message or in-flight request
+    /// referencing `id`, no pending capture/map/target/remove/deferred scene,
+    /// lock Unlocked and no pending callback/restoration reader of `id`. Other
+    /// snapshot ids being consumed do not block this one.
+    fn snapshot_rewrite_allowed(&self, id: SnapshotId) -> bool {
         (self.config.snapshot_transport == SnapshotTransport::Copy
             && !self.config.in_process_presenter)
-            && (self.worker.retired.is_empty() && self.worker_outbound.is_empty())
+            && (self.worker.retired.is_empty()
+                && self
+                    .worker_outbound
+                    .iter()
+                    .all(|q| !message_references_snapshot(&q.message, id)))
             && (self.capture_pending.is_empty() && self.pending_target.is_none())
             && (self.pending_maps.is_empty() && self.lock_phase == SessionLockPhase::Unlocked)
             && self.core.phase == WorkerPhase::Running
-            && self.core.in_flight_len() == 0
-            && self.core.pending_callbacks() == 0
+            && self.core.snapshot_rewrite_readers_clear(id)
             && self.core.pending_removes() == 0
             && !self.core.scene_pending()
             && !self.core.override_scene_pending()
@@ -439,29 +455,28 @@ impl SessionState {
         live_bytes: u64,
         budget_bytes: u64,
     ) -> Result<(SnapshotId, u32, u32, PixelFormat), String> {
-        let target = if self.snapshot_rewrite_allowed() {
-            self.mutable_snapshots
-                .iter()
-                .find(|(surface, _)| *surface == key)
-                .map(|(_, id)| *id)
-                .and_then(|id| {
-                    let entry = self.snapshots.get(&id)?;
-                    if self
-                        .snapshot_patches
-                        .iter()
-                        .any(|(patched, _)| *patched == id)
-                        || self.core.scene.get(&key).map(|layer| layer.snapshot) != Some(id)
-                        || (self.config.wm_enabled && !self.wm.contains(key))
-                        || entry.class != crate::core::SnapshotClass::Client
-                        || !matches!(&entry.storage, SnapshotStorage::Mutable(_))
-                    {
-                        return None;
-                    }
-                    Some((id, entry.width, entry.height, entry.format))
-                })
-        } else {
-            None
-        };
+        let target = self
+            .mutable_snapshots
+            .iter()
+            .find(|(surface, _)| *surface == key)
+            .and_then(|&(_, id)| {
+                if !self.snapshot_rewrite_allowed(id) {
+                    return None;
+                }
+                let entry = self.snapshots.get(&id)?;
+                if self
+                    .snapshot_patches
+                    .iter()
+                    .any(|(patched, _)| *patched == id)
+                    || self.core.scene.get(&key).map(|layer| layer.snapshot) != Some(id)
+                    || (self.config.wm_enabled && !self.wm.contains(key))
+                    || entry.class != crate::core::SnapshotClass::Client
+                    || !matches!(&entry.storage, SnapshotStorage::Mutable(_))
+                {
+                    return None;
+                }
+                Some((id, entry.width, entry.height, entry.format))
+            });
         if let Some((id, width, height, format)) = target {
             let copied = with_buffer_contents(
                 buffer,

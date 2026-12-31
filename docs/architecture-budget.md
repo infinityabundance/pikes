@@ -5066,3 +5066,30 @@ rather than private growth. Idle 0 ns / 0 context switches; deps 64/70/125;
 `shell-1798731856` 6/0, full suite `test-1798731407` 996/0/61. No code moved,
 excluded, minified or compressed. See `docs/decisions.md` D243 and
 `docs/evidence.md` D243.
+
+## D244 budget accounting — per-snapshot reader gating
+
+D244 replaces the global authority snapshot reader gate with per-`SnapshotId`
+in-flight/queued/callback reader tracking. The new predicate was consolidated
+into the existing `SessionCore` pending-reader iteration instead of duplicating
+reference checks; authority SLOC therefore holds firm at **52,249/52,250** in
+52 production files (`session/mod.rs` raw 6,939/7,130, `core/mod.rs` 1,807,
+`session/snapshot.rs` 597). Renderer **2,397/2,400**; nested presenter
+1,339/1,365; adapter Rust 13,280/13,450; Lua shim 2,201/2,250; client
+presentation 3,166/3,300; deployment **72,431/72,600** SLOC. Authority
+unstripped **39,387,688 B** (diagnostic reference 39,600,000 B); stripped
+**4,692,320/4,700,000 B**, a deliberate narrow binary ceiling revision
+4,692,000 -> 4,700,000 B (7,680 B ~0.16% headroom) because the required
+per-snapshot predicate and queued-message matching add 3,520 B over the
+4,688,800 B D239/D240 authority binary while no authority SLOC ceiling or
+other budget was raised. Lua adapter stripped 1,201,336/1,220,000 B; Hypr
+adapter stripped 693,176/695,800 B; deployment stripped **6,586,832/6,650,000
+B**; ready RSS **5,848/6,656 KiB** (budget; footprint baseline **5,584/6,656
+KiB**); idle 0 ns / 0 context switches; deps 64/70/125;
+`prod_diagnose_bytes=1815`, `field_count=76`. Validation:
+`budget-1798733100` PASS, `footprint-1798733174` `budget_verdict=yes`, full
+suite `test-1798733225` 998/0/61, focused `snapshot_incremental`
+`shell-1798733215` 11/0, working-day 36/11/6/0, omarchy 10/0, lua-adapter 7/0,
+lock 4/0, resolution 2/0, `perf-baseline-1798733518` PASS (no 1080p claim). No
+code moved, excluded, minified, compressed or relocated. See
+`docs/decisions.md` D244, `docs/evidence.md` D244 and `docs/contracts.md` §139.
