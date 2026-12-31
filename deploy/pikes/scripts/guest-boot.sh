@@ -146,7 +146,7 @@ export MESA_LOADER_DRIVER_OVERRIDE=kms_swrast
 export LIBGL_DRIVERS_PATH=/usr/lib/dri
 export __EGL_VENDOR_LIBRARY_FILENAMES=/usr/share/glvnd/egl_vendor.d/50_mesa.json
 export WLR_RENDERER="${PIKES_WLR_RENDERER:-gles2}"
-export WLR_BACKENDS="${PIKES_WLR_BACKENDS:-drm}"
+export WLR_BACKENDS="${PIKES_WLR_BACKENDS:-drm,libinput}"
 export WLR_LIBINPUT_NO_DEVICES=0
 export LIBSEAT_BACKEND=seatd
 export SEATD_SOCK=/run/seatd.sock
@@ -198,6 +198,27 @@ ev "launcher_path=direct_quickshell_launch"
 ev "session_user=pikes uid=$DESKTOP_UID gid=$DESKTOP_GID"
 ev "xdg_runtime_dir=$RUNTIME owner=$(stat -c '%u' "$RUNTIME") mode=$(stat -c '%a' "$RUNTIME")"
 
+mkdir -p /run/udev 2>/dev/null || true
+/usr/lib/systemd/systemd-udevd --daemon > "$EVIDENCE/udevd.log" 2>&1 &
+udev_pid=$!
+i=0
+while [ "$i" -lt 50 ]; do
+    [ -S /run/udev/control ] && break
+    sleep 0.2
+    i=$((i + 1))
+done
+udevadm trigger --action=add --subsystem-match=input >/dev/null 2>&1 || true
+udevadm trigger --action=add --subsystem-match=drm >/dev/null 2>&1 || true
+udevadm settle --timeout=10 >/dev/null 2>&1 || true
+ev "udevd_socket=$([ -S /run/udev/control ] && echo ready || echo missing) pid=$udev_pid"
+ev "guest_input_devices=$(ls /dev/input 2>/dev/null | tr '\n' ',' | sed 's/,$//')"
+ev "guest_input_names=$(awk -F': ' '/^N: / { gsub(/^Name="/, "", $2); gsub(/"$/, "", $2); printf "%s;", $2 }' /proc/bus/input/devices 2>/dev/null)"
+for ev in /dev/input/event*; do
+    [ -e "$ev" ] || continue
+    props="$(udevadm info --query=property --name="$ev" 2>/dev/null || true)"
+    ev "input_device=$ev input=$(printf '%s\n' "$props" | awk -F= '$1 == "ID_INPUT" { print $2; exit }') keyboard=$(printf '%s\n' "$props" | awk -F= '$1 == "ID_INPUT_KEYBOARD" { print $2; exit }') tablet=$(printf '%s\n' "$props" | awk -F= '$1 == "ID_INPUT_TABLET" { print $2; exit }') mouse=$(printf '%s\n' "$props" | awk -F= '$1 == "ID_INPUT_MOUSE" { print $2; exit }')"
+done
+
 seatd -u pikes -g pikes -l info > "$EVIDENCE/seatd.log" 2>&1 &
 seatd_pid=$!
 i=0
@@ -234,7 +255,7 @@ ev "result=RAN"
 ev "backend=qemu-tcg-virtio-gpu-llvmpipe-pikes-standalone"
 
 cleanup() {
-    kill "$cage_pid" "$seatd_pid" 2>/dev/null || true
+    kill "$cage_pid" "$seatd_pid" "${udev_pid:-}" 2>/dev/null || true
 }
 trap cleanup EXIT TERM INT
 

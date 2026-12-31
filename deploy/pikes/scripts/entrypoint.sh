@@ -60,7 +60,7 @@ exec /usr/bin/qemu-system-x86_64 \
     -append "console=ttyS0 quiet loglevel=3 rdinit=/init panic=1" \
     -device virtio-gpu-pci,xres=1280,yres=720 \
     -device virtio-keyboard-pci \
-    -device virtio-mouse-pci \
+    -device virtio-tablet-pci \
     -virtfs "local,path=/,mount_tag=hostroot,security_model=none,readonly=on" \
     -virtfs "local,path=$STATE,mount_tag=state,security_model=none" \
     -virtfs "local,path=$EVIDENCE,mount_tag=evidence,security_model=none" \

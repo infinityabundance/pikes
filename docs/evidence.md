@@ -19292,3 +19292,34 @@ no host devices, no Python). Artifacts are fresh under `lab/artifacts/`.
 - **Reverse if:** the stock background path is replaced by generated assets;
   the Omarchy repo shadows pinned Arch packages; or background rendering is
   claimed for unsupported video/intro/theme-switch paths.
+
+## D254 — interactive VNC input fixed in the standalone Pikes desktop
+
+- **Symptom.** VNC displayed the desktop but mouse/keyboard/shortcuts did
+  not work. Pikes status showed `input_source_connected=1
+  input_source_caps=keyboard,pointer input_source_events=0`.
+- **Root causes + fixes.** (1) `guest-boot.sh` forced `WLR_BACKENDS=drm`,
+  which disables wlroots' libinput backend; changed to `drm,libinput` and
+  added guest `systemd-udevd --daemon` plus `udevadm trigger
+  --action=add --subsystem-match=input` / `--subsystem-match=drm` so
+  libinput devices are tagged. (2) `entrypoint.sh` used
+  `virtio-mouse-pci`; replaced with `virtio-tablet-pci` for absolute VNC
+  pointer events without capture.
+- **Live evidence (image rebuilt/recreated, container running
+  OOM=false/restarts=0).** `udevd_socket=ready`; guest devices
+  `event0..3` with `input=1`, `event1`/`event2` `keyboard=1`, `event3`
+  `mouse=1` for `QEMU Virtio Keyboard` and `QEMU Virtio Tablet`; cage log
+  `Loading user-specified backends due to WLR_BACKENDS: drm,libinput`;
+  Pikes status `input_source_events=42`, `keymap_generation=2`,
+  `keymap_installs=1`. Live VNC keyboard input typed into the foot
+  terminal and the Omarchy shell menu/shortcut UI opened and rendered in
+  captures (`vnc-input-test*.png`, `vnc-current.png` in ignored lab
+  artifacts). cage logs `Input device QEMU Virtio Tablet cannot be mapped
+  to an output device` (optional mapping warning; pointer capability is
+  advertised) and libinput `system is too slow` lag warnings under TCG.
+- **Non-claims.** No physical input/seat/login certification; QEMU VNC
+  synthetic input and interactive user observation only; no latency motion
+  benchmark; static `deploy/validate.sh` PASS=48 FAIL=0.
+- **Reverse if:** `WLR_BACKENDS` loses `libinput`, udev tagging is missing,
+  `input_source_events` stays zero under interaction, or input is claimed
+  as physical-hardware certification.

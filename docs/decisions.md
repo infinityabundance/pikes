@@ -20621,3 +20621,32 @@ Omarchy edit, no diagnose schema change (`field_count=76`), no minification.
   introduces unpinned/overriding packages; generated placeholder assets
   replace stock backgrounds; Python or Hyprland packages enter the closure;
   or stock wallpaper rendering is claimed beyond the captured still.
+
+## D254 — guest interactive input path (udev/libinput + absolute tablet)
+
+- **Decision.** Enable the wlroots libinput backend in cage by changing
+  `WLR_BACKENDS` from `drm` to `drm,libinput`; run `systemd-udevd` as root
+  in the guest with `udevadm trigger --action=add --subsystem-match=input`
+  and `--subsystem-match=drm` so libinput sees tagged devices; replace
+  `virtio-mouse-pci` with `virtio-tablet-pci` so QEMU VNC feeds an absolute
+  pointer without pointer grabbing. Guest-boot now records input-device
+  evidence (device list, names, `ID_INPUT`/`ID_INPUT_KEYBOARD`/
+  `ID_INPUT_MOUSE`).
+- **Root cause diagnosis.** Pikes status showed
+  `input_source_connected=1 input_source_caps=keyboard,pointer
+  input_source_events=0`; cage log had `Loading user-specified backends
+  due to WLR_BACKENDS: drm` (no input backend) and the guest had no udev
+  daemon, so libinput had no tagged devices. After the fix cage logs
+  `WLR_BACKENDS: drm,libinput`, devices `event0..3` are present with
+  `ID_INPUT=1` (`AT Translated Set 2 keyboard`, `QEMU Virtio Keyboard`,
+  `QEMU Virtio Tablet`), and Pikes reported `input_source_events=42`,
+  `keymap_generation=2`, `keymap_installs=1`.
+- **Validation.** Live VNC keyboard input reaches the foot terminal; the
+  unmodified Omarchy shell renders and interacts with its menu/shortcut UI
+  (`desktop` capture shows the Omarchy menu). cage logs informational
+  `QEMU Virtio Tablet cannot be mapped to an output device` (pointer remains
+  attached; mapping is optional) and TCG libinput lag warnings under load.
+  Static `deploy/validate.sh` PASS=48 FAIL=0 after script update.
+- **Reverse if:** any input backend is removed from `WLR_BACKENDS`, udev
+  tagging is absent, pointer/keyboard events stop reaching Pikes, or input
+  is represented as physical seat/login certification.

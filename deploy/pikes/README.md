@@ -164,3 +164,17 @@ this is recorded as an honest visual gap, not replaced with generated
 assets. Full stock packages such as Hyprland-dependent titlebars and
 Python-based collectors remain excluded for the same architectural/policy
 reasons.
+
+## Interactive input (D254)
+
+Input is delivered end-to-end: QEMU VNC keyboard/absolute pointer →
+virtio-keyboard/tablet → udev (`ID_INPUT_KEYBOARD`/`ID_INPUT_MOUSE`) →
+seatd/libinput → cage `wl_seat` → Pikes nested input source → authority →
+focused client. Root causes fixed: `WLR_BACKENDS=drm` had disabled the
+libinput backend (now `drm,libinput`, with `systemd-udevd` + udev trigger in
+the guest); the VNC pointer uses `virtio-tablet-pci` (absolute) instead of a
+relative mouse. Verified: `input_source_events=42` and
+`input_source_caps=keyboard,pointer`, terminal accepts typed commands and
+the unmodified Omarchy shell opens its menu/shortcuts over the live VNC
+session. TCG emits informational libinput lag warnings under heavy load;
+no physical input/seat certification is claimed.
