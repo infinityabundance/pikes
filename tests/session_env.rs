@@ -987,6 +987,88 @@ fn startup_dedup_reports_accepted_once_without_claiming_initialization() {
 }
 
 #[test]
+fn default_launch_inherits_real_session_runtime_and_bus_per_session() {
+    let root = TempRoot::new("default-launch-env");
+    let mut sessions = Vec::new();
+    for label in ["a", "b"] {
+        let desktop_runtime = root.path().join(format!("desktop-{label}"));
+        DirBuilder::new()
+            .mode(0o700)
+            .create(&desktop_runtime)
+            .expect("create desktop runtime");
+        let bus = format!(
+            "unix:path={}",
+            root.path().join(format!("session-bus-{label}")).display()
+        );
+        let envs = [
+            (
+                "XDG_RUNTIME_DIR",
+                desktop_runtime.to_string_lossy().into_owned(),
+            ),
+            ("DBUS_SESSION_BUS_ADDRESS", bus.clone()),
+            (
+                "PULSE_SERVER",
+                format!(
+                    "unix:{}",
+                    root.path().join(format!("pulse-{label}")).display()
+                ),
+            ),
+        ];
+        let sess = TestSession::launch(root.path(), label, &envs, None);
+        // Conflicting overlays must not replace the inherited session services
+        // or the protected Pikes Wayland/Hyprland identity.
+        assert!(sess
+            .session_env("XDG_RUNTIME_DIR", "/evil/overlay-runtime", false)
+            .starts_with("ok env"));
+        assert!(sess
+            .session_env(
+                "DBUS_SESSION_BUS_ADDRESS",
+                "unix:path=/evil/overlay-bus",
+                true
+            )
+            .starts_with("ok env"));
+        let dump = dump_environment(&sess, root.path(), label);
+        let expected_runtime =
+            fs::canonicalize(&desktop_runtime).expect("canonical desktop runtime");
+        assert_eq!(
+            dump.get("XDG_RUNTIME_DIR").map(String::as_str),
+            Some(expected_runtime.to_string_lossy().as_ref()),
+            "{label}: default launch must preserve the real session runtime"
+        );
+        assert_eq!(
+            dump.get("DBUS_SESSION_BUS_ADDRESS").map(String::as_str),
+            Some(bus.as_str()),
+            "{label}: default launch must preserve the inherited session bus"
+        );
+        let expected_pulse = format!(
+            "unix:{}",
+            root.path().join(format!("pulse-{label}")).display()
+        );
+        assert_eq!(
+            dump.get("PULSE_SERVER").map(String::as_str),
+            Some(expected_pulse.as_str()),
+            "{label}: inherited audio socket must be preserved"
+        );
+        let own_display = fs::canonicalize(&sess.runtime_dir)
+            .expect("canonical session runtime")
+            .join("wayland-0");
+        assert_eq!(
+            dump.get("WAYLAND_DISPLAY").map(String::as_str),
+            Some(own_display.to_string_lossy().as_ref()),
+            "{label}: applications always target their own Pikes Wayland socket"
+        );
+        assert!(!dump.contains_key("WAYLAND_SOCKET"));
+        assert!(!dump.contains_key("DISPLAY"));
+        sessions.push((label.to_string(), sess, expected_runtime));
+    }
+    assert_ne!(sessions[0].1.runtime_dir, sessions[1].1.runtime_dir);
+    assert_ne!(sessions[0].2, sessions[1].2);
+    for (_, mut sess, _) in sessions {
+        sess.quit();
+    }
+}
+
+#[test]
 fn invalid_session_bus_address_cli_is_rejected() {
     let root = TempRoot::new("bad-bus");
     let runtime = root.path().join("runtime");

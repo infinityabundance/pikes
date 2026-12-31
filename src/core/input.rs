@@ -550,23 +550,9 @@ impl InputState {
             )
         });
         self.lock_surfaces = surfaces;
-        let old_keyboard = self.keyboard_focus;
-        let old_pointer = self.pointer_focus;
-        let old_pointer_rect = old_pointer.and_then(|surface| self.surface_rect(surface));
-        let new_pointer = self.pointer_hit();
-        self.pointer_focus = new_pointer;
-        let mut delta = InputDelta::default();
-        self.update_keyboard_focus(&mut delta);
-        let _ = old_keyboard;
-        if old_pointer != new_pointer {
-            delta.pointer_leave = old_pointer;
-            delta.pointer_enter = new_pointer;
-        } else if let Some(focus) = new_pointer {
-            if old_pointer_rect != self.surface_rect(focus) {
-                delta.pointer_motion = true;
-            }
-        }
-        delta
+        let old = self.pointer_focus;
+        let old_rect = old.and_then(|surface| self.surface_rect(surface));
+        self.apply_pointer_sync(old, old_rect, InputDelta::default())
     }
 
     /// Activate/deactivate fail-closed lock input routing. Activation clears
@@ -1337,6 +1323,24 @@ impl InputState {
         self.hit_test(self.pointer_x, self.pointer_y)
     }
 
+    fn apply_pointer_sync(
+        &mut self,
+        old_pointer: Option<SurfaceKey>,
+        old_rect: Option<InputRect>,
+        mut delta: InputDelta,
+    ) -> InputDelta {
+        let new_pointer = self.pointer_hit();
+        self.pointer_focus = new_pointer;
+        self.update_keyboard_focus(&mut delta);
+        if old_pointer != new_pointer {
+            delta.pointer_leave = old_pointer;
+            delta.pointer_enter = new_pointer;
+        } else if new_pointer.is_some_and(|focus| old_rect != self.surface_rect(focus)) {
+            delta.pointer_motion = true;
+        }
+        delta
+    }
+
     /// Topmost mapped interactive surface containing output-space `(x, y)`.
     /// Stacking order: overlay > top > regular toplevels > bottom > background;
     /// within a layer, authority insertion order (last is on top).
@@ -1410,7 +1414,6 @@ impl InputState {
         grab: Option<HierarchyInputSurface>,
         keyboard_grab: Option<SurfaceKey>,
     ) -> InputDelta {
-        let old_keyboard = self.keyboard_focus;
         let old_pointer = self.pointer_focus;
         let old_rect = old_pointer.and_then(|surface| self.surface_rect(surface));
         self.hierarchy_surfaces = regions
@@ -1423,20 +1426,7 @@ impl InputState {
         } else {
             keyboard_grab
         };
-        let new_pointer = self.pointer_hit();
-        self.pointer_focus = new_pointer;
-        let mut delta = InputDelta::default();
-        self.update_keyboard_focus(&mut delta);
-        let _ = old_keyboard;
-        if old_pointer != new_pointer {
-            delta.pointer_leave = old_pointer;
-            delta.pointer_enter = new_pointer;
-        } else if let Some(focus) = new_pointer {
-            if old_rect != self.surface_rect(focus) {
-                delta.pointer_motion = true;
-            }
-        }
-        delta
+        self.apply_pointer_sync(old_pointer, old_rect, InputDelta::default())
     }
 
     /// Record or update a mapped xdg_toplevel. A newly mapped toplevel becomes
@@ -1619,14 +1609,8 @@ impl InputState {
         visible: &[HierarchyInputSurface],
         keyboard_focus: Option<SurfaceKey>,
     ) -> InputDelta {
-        let old_keyboard = self.keyboard_focus;
         let old_pointer = self.pointer_focus;
-        let old_pointer_rect = old_pointer.and_then(|surface| {
-            self.toplevels
-                .get(&surface)
-                .map(|entry| entry.rect)
-                .or_else(|| self.layer_rect(surface))
-        });
+        let old_pointer_rect = old_pointer.and_then(|surface| self.surface_rect(surface));
         self.toplevels.clear();
         self.toplevel_order.clear();
         self.focus_order.clear();
@@ -1649,25 +1633,7 @@ impl InputState {
         } else {
             self.toplevel_keyboard_focus = new_focus;
         }
-        let new_pointer = self.pointer_hit();
-        self.pointer_focus = new_pointer;
-        let mut delta = InputDelta::default();
-        self.update_keyboard_focus(&mut delta);
-        let _ = old_keyboard;
-        if old_pointer != new_pointer {
-            delta.pointer_leave = old_pointer;
-            delta.pointer_enter = new_pointer;
-        } else if let Some(focus) = new_pointer {
-            let new_rect = self
-                .toplevels
-                .get(&focus)
-                .map(|entry| entry.rect)
-                .or_else(|| self.layer_rect(focus));
-            if old_pointer_rect != new_rect {
-                delta.pointer_motion = true;
-            }
-        }
-        delta
+        self.apply_pointer_sync(old_pointer, old_pointer_rect, InputDelta::default())
     }
 
     /// Replace a mapped toplevel's committed input region and recompute pointer
@@ -1720,14 +1686,8 @@ impl InputState {
                 popup.surface.surface,
             )
         });
-        let old_keyboard = self.keyboard_focus;
         let old_pointer = self.pointer_focus;
-        let old_pointer_rect = old_pointer.and_then(|surface| {
-            self.toplevels
-                .get(&surface)
-                .map(|entry| entry.rect)
-                .or_else(|| self.layer_rect(surface))
-        });
+        let old_pointer_rect = old_pointer.and_then(|surface| self.surface_rect(surface));
         self.layer_surfaces = layers;
         self.layer_popups = popups;
         if let Some(focus) = self.layer_focus {
@@ -1737,25 +1697,7 @@ impl InputState {
                 self.layer_focus = None;
             }
         }
-        let new_pointer = self.pointer_hit();
-        self.pointer_focus = new_pointer;
-        let mut delta = InputDelta::default();
-        self.update_keyboard_focus(&mut delta);
-        let _ = old_keyboard;
-        if old_pointer != new_pointer {
-            delta.pointer_leave = old_pointer;
-            delta.pointer_enter = new_pointer;
-        } else if let Some(focus) = new_pointer {
-            let new_rect = self
-                .toplevels
-                .get(&focus)
-                .map(|entry| entry.rect)
-                .or_else(|| self.layer_rect(focus));
-            if old_pointer_rect != new_rect {
-                delta.pointer_motion = true;
-            }
-        }
-        delta
+        self.apply_pointer_sync(old_pointer, old_pointer_rect, InputDelta::default())
     }
 
     /// Apply authority click-to-focus semantics for the current pointer

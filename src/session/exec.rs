@@ -237,7 +237,7 @@ fn signal_group(record: GroupRecord, signal: Signal) {
 pub(super) struct SessionExec {
     children: Vec<SessionChild>,
     recent_groups: VecDeque<GroupRecord>,
-    runtime_dir: PathBuf,
+    launch_runtime_dir: PathBuf,
     wayland_display: PathBuf,
     identity_signature: Option<String>,
     session_bus_address: Option<String>,
@@ -271,11 +271,19 @@ impl SessionExec {
         }
         let runtime_dir = std::fs::canonicalize(&config.runtime_dir)
             .map_err(|e| format!("canonicalize runtime dir: {e}"))?;
-        Ok(Self::new(
-            runtime_dir,
-            &config.socket_name,
-            config.session_bus_address.clone(),
-        ))
+        let bus = config.session_bus_address.clone().or_else(|| {
+            std::env::var("DBUS_SESSION_BUS_ADDRESS")
+                .ok()
+                .filter(|address| valid_bus_address(address))
+        });
+        let launch_runtime_dir = std::env::var_os("XDG_RUNTIME_DIR")
+            .map(PathBuf::from)
+            .filter(|dir| dir.is_absolute() && dir.is_dir())
+            .and_then(|dir| std::fs::canonicalize(dir).ok())
+            .unwrap_or_else(|| runtime_dir.clone());
+        let mut exec = Self::new(runtime_dir, &config.socket_name, bus);
+        exec.launch_runtime_dir = launch_runtime_dir;
+        Ok(exec)
     }
 
     pub(super) fn new(
@@ -284,10 +292,11 @@ impl SessionExec {
         bus_address: Option<String>,
     ) -> Self {
         let wayland_display = runtime_dir.join(socket_name);
+        let launch_runtime_dir = runtime_dir.clone();
         Self {
             children: Vec::new(),
             recent_groups: VecDeque::new(),
-            runtime_dir,
+            launch_runtime_dir,
             wayland_display,
             identity_signature: None,
             session_bus_address: bus_address,
@@ -438,7 +447,7 @@ impl SessionExec {
             .envs(self.base_env.iter())
             .envs(self.config_env.iter());
         cmd.env("WAYLAND_DISPLAY", &self.wayland_display);
-        cmd.env("XDG_RUNTIME_DIR", &self.runtime_dir);
+        cmd.env("XDG_RUNTIME_DIR", &self.launch_runtime_dir);
         cmd.env_remove("WAYLAND_SOCKET");
         cmd.env_remove("DISPLAY");
         match &self.identity_signature {
