@@ -1882,6 +1882,152 @@ and worker-recovery full-write semantics.
   See `docs/decisions.md` D230, `docs/evidence.md` D230, `docs/contracts.md`
   §126 and `docs/performance-atlas.md` §16.
 
+## D236 — Launch-environment isolation, full-resolution applications, incremental snapshots, request inventory, interaction geometry and budget discipline (mandatory)
+
+This section records every item from the reviewer audit of D222–D235 at
+`a6fb535` and the accompanying architectural assessment. D223–D235 delivered
+real user-visible progress (damage-proportional publication, session-owned
+applications, mouse interaction, scrolling, idle inhibit, window-rule
+enforcement, resolution-aware outputs), but the reviewer confirmed:
+
+- steady-state publication for a 300-pixel update dropped **307,264 B → 1,264 B
+  (243.09×, 99.59%)** and composition amplification is **1.00×** on the bounded
+  software-headless 320x240 workload after both slots initialize, with
+  `SlotTracker` preserving per-slot damage and conservative recovery;
+- an independent 1080p retest reported ~4.1 MB → 2.2 KB redraw and ~8.3 MB →
+  2.2 KB publication across 338 partial updates with a final full-redraw
+  byte-exact match (reviewer-reported; Pikes-only lab claims remain bounded and
+  no differential reference exists);
+- **the authority still copies whole client buffers** in `create_snapshot()`;
+  publication/composition are incremental but snapshot retention is not, so
+  the 243× result is not yet end-to-end;
+- **large outputs are supported while large ordinary client surfaces are
+  still restricted** (output 64 MiB/8192 axis; client snapshot 8 MiB/4096 axis;
+  1440p/4K/5K full-screen ordinary SHM clients exceed the client budget); the
+  resolution court only used a 320x240 fixture on large outputs;
+- **launched applications inherit the authority environment** with session and
+  config overlays but no final enforcement of the intended session identity
+  (`WAYLAND_DISPLAY`, `WAYLAND_SOCKET`, `HYPRLAND_INSTANCE_SIGNATURE`,
+  `XDG_RUNTIME_DIR`, `DISPLAY`, `DBUS_SESSION_BUS_ADDRESS`) — this is the most
+  urgent correctness bug because an application or agent can target the wrong
+  desktop;
+- `SessionExec` retains historical numeric PGIDs for shutdown cleanup (PID/PGID
+  reuse must not signal unrelated processes), reaps every 50 ms (replace with
+  event-driven lifecycle notification), and startup deduplication proves a
+  launch was accepted once, not that its service initialized successfully;
+- the original 36-of-65 IPC request baseline is still not independently
+  reconstructed; the separate 38-command upstream `Commands.cpp` inventory is
+  not an equivalent consumer-level measure; the list of 29 missing requests
+  must be incorporated into the compatibility register preserving exact syntax
+  and distinguishing CLI parsing, response formatting, underlying compositor
+  behaviour, Lua semantics and companion integration;
+- mouse/tiled interaction and geometry semantics remain incomplete (tiled drag/
+  reorder, pointer split resize, exact client-vs-outer geometry — the 4-pixel
+  discrepancy must be fixed in one canonical geometry model, event-driven Lua,
+  stacking/opacity);
+- authority size is **51,808/52,250 SLOC** (only 442 lines headroom; +8.8% since
+  D221), so the next increments must primarily improve existing mechanisms and
+  hold the ceiling firm rather than auto-raising budgets.
+
+### A. Protect session launch environment and isolation (Priority 1)
+- [ ] Enforce protected session identity **after** all user-configurable
+  overlays in `src/session/exec.rs`: `WAYLAND_DISPLAY` must always address the
+  intended Pikes session socket; remove inherited `WAYLAND_SOCKET` overrides;
+  set `HYPRLAND_INSTANCE_SIGNATURE` to the running compatibility adapter's
+  instance; set `XDG_RUNTIME_DIR` to the session's runtime arrangement; ensure
+  `DISPLAY` never inadvertently targets an unrelated X11 session; and set
+  `DBUS_SESSION_BUS_ADDRESS` to the intended session bus where configured.
+  Do not mutate the authority's own environment. `hl.env`/config overlays must
+  not be able to override protected identity variables.
+- [ ] Add an end-to-end nested-session isolation test: two concurrent Pikes
+  sessions with deliberately conflicting inherited authority environments
+  (different Wayland/X11/Hyprland/DBus/runtime values); launch applications
+  from each and prove each client connects exclusively to its own session
+  (Wayland socket observed/connection IDs, adapter events, capture/input
+  targeting, no cross-session client or agent interaction). Include real
+  GTK/foot client evidence and explicit non-claims for physical display/DBus
+  service deployment if absent.
+- [ ] Record `SessionExec` PGID-reuse and 50 ms reaping findings; design/fix
+  safe shutdown using live child handles/PID identity (e.g. direct `Child`
+  controls or pidfd/start-time validation, never signalling a stale numeric
+  PGID) and move reaping to event-driven `SIGCHLD`/notify or the authority's
+  existing event loop without periodic polling. Keep startup-accepted versus
+  startup-service-initialized semantics distinct in logs/status.
+
+### B. Full-resolution real applications, layers and capture (Priority 2)
+- [ ] Make client/layer-surface resource admission proportional to the actual
+  live resource budget, not one historical 8 MiB/4096 constant: support
+  full-screen ordinary GTK and Qt applications, Chromium (when an authorized
+  browser layer exists), wallpaper layer surfaces, multiple tiled/overlapping
+  windows, capture/resize and renderer recovery at **1440p, 4K and 5K**.
+  Account scaled surfaces and legitimate windows larger than one output with
+  checked per-class and aggregate limits; do not indiscriminately raise every
+  constant.
+- [ ] Extend the executable resolution court with **real full-resolution
+  applications and layer surfaces**, not just a 320x240 fixture: per-resolution
+  real GTK/Qt/foot/wallpaper-layer geometry, pixel/capture oracles, resize,
+  lock/unlock, worker SIGKILL/recovery, retained snapshot and output traffic;
+  extend independent capture bounds/evidence for large windows (capture file,
+  worker working memory, aggregate pending are explicit classes). Report which
+  workloads remain environment-blocked (Chromium layer, wallpaper assets).
+
+### C. Damage-proportional retained snapshots (Priority 3)
+- [ ] Replace full-buffer `create_snapshot()` copying with damage-aware
+  incremental retained snapshots where ownership/lifetime permits: preserve
+  immutable committed generations, never mutate a snapshot still referenced by
+  an active/retiring renderer or capture, keep atomic commit and recovery
+  correctness, and reconstruct a conservative full snapshot on first commit,
+  geometry/format change, recovery or unknown damage. Bound per-surface,
+  per-client and aggregate retained bytes; account snapshot copy bytes
+  truthfully and prove 300-pixel updates do not copy megabytes.
+- [ ] Add byte-exact oracles across partial updates, alternating buffers,
+  concurrent reader/fence lifetimes, occlusion, removal, worker replacement/
+  quarantine, lock and capture pinning; compare incremental snapshot+compose+
+  publication against a fresh full frame. Record client-damage → snapshot-copy
+  → composed → published byte ratios (the 1080p ~4.1 MB/2.2 KB independent
+  result is reviewer-reported, not Pikes lab evidence).
+
+### D. Request inventory and remaining interaction semantics (Priorities 5–6)
+- [ ] Reconstruct the exact **36-of-65 consumer-level IPC request baseline**
+  independently and incorporate all **29 missing requests** into the existing
+  compatibility register with exact syntax, consumer provenance and separate
+  status for CLI argument handling, response formatting, real compositor
+  behaviour, Lua configuration semantics and companion-program integration.
+  Do not substitute the separate 38-command upstream inventory as equivalent,
+  and do not implement each request as a special-case string parser: translate
+  upstream syntax in Lua/adapter into existing typed WM operations (fullscreen,
+  maximize, focus, floating state, etc.). Returning `ok` without the observable
+  effect never counts. Evaluate `hyprsunset` as an upstream integration
+  contract, not another `hyprctl` string.
+- [ ] Finish interaction/geometry semantics: tiled-window dragging/reordering,
+  split resizing via pointer, exact client-versus-outer-window geometry via one
+  canonical geometry model (fixing the 4-pixel discrepancy once for hit
+  testing, capture, borders, animations and pointer conversion), event-driven
+  Lua execution instead of periodic polling, and correct stacking/opacity
+  rules. Keep pointer/drag/resize tests real-client and recovery-safe.
+
+### E. Mandatory order, blockers and budget discipline
+- [ ] Execute in this order: (1) session launch environment/isolation and
+  safe lifecycle; (2) full-resolution real applications/layers/capture; (3)
+  damage-aware retained snapshots; (4) pinned Hyprland differential oracle —
+  still **BLOCKED** until the maintainer explicitly authorizes the bounded
+  reference image build; (5) close the 29 identified request gaps from the
+  reconstructed consumer inventory; (6) tiled dragging, pointer resizing and
+  canonical geometry; (7) eliminate periodic idle wakeups (event-driven app/
+  adapter lifecycle, no 50 ms reaping); (8) DMA-BUF/explicit sync/GPU-native
+  paths; (9) full visual effects, animations and theme fidelity; (10) full
+  ecosystem parity, paired performance certification and Omarchy powered by
+  Pikes Docker Compose distribution.
+- [ ] Hold the authority ceiling firm at **52,250 SLOC** during environment
+  isolation, snapshot work and compatibility consolidation; future measured
+  revisions require genuine functionality plus prior consolidation, never
+  compression/minification or moving code across measured boundaries.
+  Continue recording reviewer-pending items: unmodified stock Omarchy PAM
+  authentication (`/etc/pam.d/omarchy-lock-password` absent from pinned image);
+  real Quickshell lock harness is not full stock lock-screen proof; full visual/
+  protocol/ecosystem parity, Differential oracle and Compose distribution stay
+  OPEN/BLOCKED until evidenced.
+
 ## P0 — required before any drop-in claim (Phase 1 / C0)
 
 - [ ] **Live pinned differential reference (BLOCKED; no image build

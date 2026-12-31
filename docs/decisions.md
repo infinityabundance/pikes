@@ -19090,3 +19090,93 @@ Omarchy edit, no diagnose schema change (`field_count=76`), no minification.
   claims, or creating a new roadmap document. Risk is documentation-only
   drift; reverse by reverting the documentation edits (production code,
   budgets, tests and manifest verdicts are untouched).
+
+## D236 — Launch-environment isolation, full-resolution applications, incremental snapshots, request inventory and geometry discipline
+
+- **Decision.** Adopt the reviewer audit of D222–D235 (`a6fb535`) as the next
+  mandatory programme. D222–D235 delivered real rendering and desktop progress
+  (steady-state publication 307,264 B -> 1,264 B / 243.09x, composition 1.00x,
+  session-owned apps, scrolling, idle-inhibit, window-rule enforcement,
+  resolution-aware outputs), but the following confirmed findings take priority.
+- **Priority 1 — protected session launch environment.** Launched apps inherit
+  the authority environment with overlays but no final enforcement of session
+  identity. In `src/session/exec.rs`, apply protected variables **after** all
+  user/config overlays: `WAYLAND_DISPLAY` always points to the intended Pikes
+  session socket; inherited `WAYLAND_SOCKET` is removed; `HYPRLAND_INSTANCE_SIGNATURE`
+  matches the running compatibility adapter; `XDG_RUNTIME_DIR` matches the
+  session runtime arrangement; `DISPLAY` never inadvertently targets an
+  unrelated X11 session; `DBUS_SESSION_BUS_ADDRESS` addresses the intended
+  session bus where configured. Never mutate the authority environment; user
+  overlays cannot override protected identity. Prove with two concurrent
+  sessions carrying deliberately conflicting inherited environments that every
+  application/agent interacts exclusively with its own session.
+- **SessionExec residuals.** Historical numeric PGIDs kept for shutdown must
+  never signal an unrelated process after PGID reuse; use live child identity/
+  handles or pid-start validation. Replace the 50 ms periodic reap with
+  event-driven child lifecycle notification (idle-wakeup programme). Startup
+  deduplication establishes accepted-once, not service-initialized; preserve
+  that distinction in truthful logs/status.
+- **Priority 2 — real full-resolution applications/layers/capture.** Large
+  output support does not imply large ordinary SHM client support: client
+  snapshot is still 8 MiB/4096 while outputs allow 64 MiB/8192, so 1440p/4K/5K
+  full-screen ordinary clients exceed client bounds. Make admission
+  proportional to the actual live resource budget, accounting scaled surfaces
+  and windows larger than one output with checked per-class and aggregate
+  limits (do not indiscriminately raise constants). Extend the resolution court
+  to real full-screen GTK/Qt/foot/Chromium(if authorized)/wallpaper layer
+  workloads, capture, resize, lock/unlock and worker recovery at 1440p/4K/5K;
+  report environment-blocked workloads honestly.
+- **Priority 3 — damage-proportional retained snapshots.** `create_snapshot()`
+  still copies the entire client surface. Implement incremental retained
+  snapshots where ownership/lifetime permits: immutable generations, never
+  mutate snapshots referenced by active/retiring renderers or captures, atomic
+  commits and recovery correctness, conservative full reconstruction on first
+  commit/geometry/format change/recovery/unknown damage, bounded per-surface/
+  per-client/aggregate bytes, truthful copy-byte accounting. Add byte-exact
+  oracles for partial updates, buffer alternation, fences, occlusion, removal,
+  worker replacement, lock and capture. Reviewer's independent 1080p retest
+  (~4.1 MB -> 2.2 KB redraw, ~8.3 MB -> 2.2 KB publication, 338 partial
+  updates, final full-redraw match) is not Pikes lab evidence until reproduced.
+- **Priority 4 — differential oracle remains BLOCKED.** No image-build
+  authorization has been granted; never build the pinned reference image
+  without explicit maintainer approval.
+- **Priority 5 — reconstruct the exact 36-of-65 consumer-level IPC baseline**
+  and incorporate all 29 missing requests into the compatibility register with
+  exact syntax and distinct CLI parsing/response formatting/underlying
+  behaviour/Lua semantics/companion integration. The separate 38-command
+  upstream `Commands.cpp` inventory is not equivalent. Translate upstream
+  syntax through Lua/adapter into typed WM operations; returning `ok` without
+  observable effect is not compatibility. Treat `hyprsunset` as an upstream
+  integration contract.
+- **Priority 6 — interaction/geometry.** Tiled-window dragging/reordering,
+  pointer split resizing, one canonical client-vs-outer geometry model (fix the
+  4-pixel discrepancy once for hit testing, capture, borders, animations and
+  pointer conversion), event-driven Lua execution, correct stacking/opacity.
+- **Priorities 7–10.** Eliminate periodic idle wakeups; DMA-BUF/explicit-sync/
+  GPU-native paths; full visual effects/animations/theme fidelity; full
+  ecosystem parity, paired performance certification and Omarchy powered by
+  Pikes Docker Compose distribution. Full stock Omarchy PAM auth remains
+  environment-blocked; the Quickshell lock harness is not full stock lock-screen
+  proof.
+- **Budget discipline.** Hold authority **52,250 SLOC** ceiling firm during
+  environment isolation, snapshot work and compatibility consolidation.
+  Future measured revisions require genuine functionality plus prior
+  consolidation, never compression/minification or moving code across measured
+  boundaries. Authority was 51,808 lines at D235 (+8.8% since D221); target
+  maximum functionality per abstraction.
+- **Tests/verification.** New nested-session isolation tests with conflicting
+  environments; full-resolution real-app/capture courts; incremental snapshot
+  oracles and byte accounting; PGID-reuse/event-driven lifecycle tests; request
+  inventory validation; geometry/interaction oracles. All validation inside
+  the bounded Docker lab sequentially; no host execution, no Python, no image
+  builds, no stock Omarchy edits. Update TODO/contracts/evidence/budgets as each
+  increment lands.
+- **Reverse if:** launched clients can connect to an unintended Wayland/X11/
+  Hyprland/DBus session or user overlays override protected identity; a
+  shutdown signal can hit a reused PGID; startup acceptance is reported as
+  service initialization; large-resolution admission remains an arbitrary
+  constant or silently copies unbounded bytes; an incremental snapshot mutates
+  a reader-referenced generation or recovery produces wrong pixels; the 38-command
+  upstream inventory is presented as the 65-request consumer measure; `ok` is
+  returned without observable effect; or authority growth is hidden by budget
+  auto-increases, minification or boundary moves.
