@@ -13,7 +13,7 @@ ARG OMARCHY_COMMIT=470ba00c2fc246eaa5903863d9a81c48225687e1
 ARG OMARCHY_REPO=https://github.com/omacom/omarchy.git
 ARG QUICKSHELL_VERSION=0.3.2-1
 ARG CAGE_VERSION=0.3.1-1
-ARG PACKAGES_LOCK_SHA256=d3b223a20495917fa9b65dab2ba653c7af3d2266aa37c3fd4d730dc4c0c355a4
+ARG PACKAGES_LOCK_SHA256=5e89be37e037d2c90cb8b1135bbfdd5f642bb8dc5bd839101deee4a5e317b7bf
 
 ENV LANG=C.UTF-8 LC_ALL=C.UTF-8
 COPY pacman.conf /etc/pacman.conf
@@ -26,6 +26,7 @@ COPY scripts/build-initramfs.sh /opt/pikes/scripts/build-initramfs.sh
 COPY scripts/entrypoint.sh /opt/pikes/scripts/entrypoint.sh
 COPY scripts/guest-boot.sh /opt/pikes/guest-boot.sh
 COPY scripts/viewer-session.sh /opt/pikes/scripts/viewer-session.sh
+COPY patches/software-renderer-effects.patch /opt/pikes/patches/software-renderer-effects.patch
 
 RUN set -eu; \
     [ "$(sha256sum /opt/pikes/packages.lock | awk '{print $1}')" = "$PACKAGES_LOCK_SHA256" ]; \
@@ -44,7 +45,7 @@ RUN set -eu; \
         quickshell wl-clipboard pipewire pipewire-pulse wireplumber \
         xdg-desktop-portal xdg-desktop-portal-gtk inotify-tools \
         omarchy-themes-backgrounds qt6-imageformats \
-        fastfetch xdg-terminal-exec yyjson \
+        fastfetch xdg-terminal-exec yyjson socat \
         lua jq perl util-linux bash coreutils findutils gawk sed grep diffutils \
         fontconfig xkeyboard-config glibc pam polkit xorg-xwayland \
         qemu-system-x86 qemu-hw-display-virtio-gpu qemu-hw-display-virtio-gpu-pci \
@@ -68,6 +69,7 @@ RUN set -eu; \
     git -C /usr/share/omarchy fetch --depth 1 origin "$OMARCHY_COMMIT"; \
     git -C /usr/share/omarchy checkout -q FETCH_HEAD; \
     [ "$(git -C /usr/share/omarchy rev-parse HEAD)" = "$OMARCHY_COMMIT" ]; \
+    git -C /usr/share/omarchy apply /opt/pikes/patches/software-renderer-effects.patch; \
     rm -rf /usr/share/omarchy/.git; \
     test -x /usr/share/omarchy/bin/omarchy; \
     test -d /usr/share/omarchy/shell; \

@@ -217,3 +217,36 @@ gaps: the compatibility adapter still issues synchronous authority requests
 and Quickshell request connections hit the 250 ms consistency hold; Pikes
 does not yet implement implicit pointer grab; TCG latency is far above
 physical hardware and no performance or differential parity claim is made.
+
+## Background picker and stock shell IPC (D256)
+
+Three defects were found and fixed:
+
+- **`omarchy-shell` CLI failed with `omarchy-shell is not responding`.**
+  The stock shell IPC client uses `socat` first, and `socat` was not in the
+  pinned package closure. Added `socat 1.8.1.3-2` (dependencies `openssl`,
+  `readline`, `glibc` already present); `omarchy-shell shell ping` now
+  returns `ok`. This also unblocks the stock **Appearance → Background**
+  menu action, which is `omarchy-shell shell summon omarchy.image-picker
+  '{"source":"backgrounds"}'`.
+- **The background/themes image picker rendered empty under the software
+  Qt Quick backend.** `QT_QUICK_BACKEND=software` does not render the
+  layered `MultiEffect` masks used by `ImagePicker.qml` and
+  `Background.qml`'s transition layer. A minimal deployment patch
+  (`deploy/pikes/patches/software-renderer-effects.patch`) adds a
+  `softwareRenderer` property and disables only the layered mask when
+  `QT_QUICK_BACKEND === "software"`; GPU sessions keep the stock masked
+  carousel and wipe reveal. The stock picker now shows the theme's
+  wallpapers, navigates them, and applies a selection; the same patch is
+  applied to the comparison candidate image.
+- **Theme/background choices were reset on every boot.** `guest-boot.sh`
+  overwrote `~/.config` and re-seeded the theme and background each start.
+  It now seeds only when the persisted state is missing, copies default
+  config with no-clobber (`cp -an`), and keeps a valid existing
+  `current/background` link (logged as `theme_background=persisted`).
+
+Honest limits: the software fallback draws previews unmasked (rectangular
+instead of skewed slices) and the background reveal has no wipe; other
+`MultiEffect` uses in the stock shell (notification photos, lock view,
+tray colourisation, background intros) are not yet audited under software
+rendering. No differential parity or hardware/performance claim is made.

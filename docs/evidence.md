@@ -19367,3 +19367,48 @@ no host devices, no Python). Artifacts are fresh under `lab/artifacts/`.
 - **Reverse if:** the PS/2 keyboard returns, the worker stall override is
   removed without TCG measurement, the packages leave the pinned lock, or
   the observations are quoted as hardware/benchmark evidence.
+
+## D256 — stock background picker, shell IPC and persisted desktop state
+
+- **What changed.** `deploy/pikes/packages.lock` and
+  `deploy/comparison/candidate-packages.lock` add `socat 1.8.1.3-2`
+  (373 entries; SHA-256
+  `5e89be37e037d2c90cb8b1135bbfdd5f642bb8dc5bd839101deee4a5e317b7bf`,
+  updated in both Dockerfiles and `deployment.lock` files);
+  `deploy/pikes/patches/software-renderer-effects.patch` (and the identical
+  comparison patch) is applied after the pinned Omarchy checkout and adds
+  `softwareRenderer: Quickshell.env("QT_QUICK_BACKEND") === "software"` to
+  `ImagePicker.qml` and `Background.qml`, disabling only the layered
+  `MultiEffect` masks in that mode; `guest-boot.sh` now uses `cp -an` for
+  stock config defaults, seeds `theme`/`theme.name` only when the persisted
+  theme is missing, runs templates only on first seed, and keeps an
+  existing valid `current/background` link (`theme_background=persisted`).
+- **Root causes observed.** Before the fix, in the guest terminal:
+  `omarchy-shell shell summon omarchy.image-picker '{"source":"backgrounds"}'`
+  printed `omarchy-shell is not responding`; with `qs ipc` the picker
+  opened (layer_count=6) but only its border shapes rendered while the
+  preview items stayed transparent (layered `MultiEffect` under
+  `QT_QUICK_BACKEND=software`). With a temporary diagnostic patch setting
+  the preview layer off, the stock wallpaper image rendered correctly,
+  confirming the layer/effect as the cause; `GraphicsInfo.api` did not
+  reliably report Software, so the final patch keys on the
+  `QT_QUICK_BACKEND` environment.
+- **Live evidence after rebuild.** `omarchy-shell shell ping` → `ok`;
+  background picker opened with the real stock previews (liftoff,
+  winding-road, swirl-buck…); Right/Enter selected and applied
+  `1-winding-road.webp` (symlink verified); container restart logged
+  `theme_background=persisted file=1-winding-road.webp`; a direct
+  `omarchy-shell background set 3-swirl-buck.webp` rendered the new
+  wallpaper within ~1.3 s; `deploy/validate.sh` PASS=48 FAIL=0;
+  `./lab/run budget` PASS (authority 52,365/52,400, adapter 13,298/13,450,
+  deployment 72,565/72,600 SLOC, stripped deployment 6,573,912/6,650,000 B).
+- **Non-claims / limits.** Software-rendered previews are unmasked
+  rectangles and the background reveal has no wipe; other `MultiEffect`
+  users in the stock shell (notification photos/mono, lock view, tray
+  colourisation, background intros) are not yet audited; the patch is a
+  deployment shim over the pinned Omarchy tree; no differential parity or
+  performance claim.
+- **Reverse if:** `socat` is missing or the lock hash drifts, the patch is
+  applied to a non-pinned revision or alters GPU behaviour, persisted
+  theme/background state is overwritten again, or the fallback is claimed
+  as full visual parity.

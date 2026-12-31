@@ -3528,3 +3528,29 @@ until those runtime gates execute honestly. See `docs/decisions.md` D250,
 - [ ] Document and bound guest load from stock Omarchy shell scripts
   (`pacman`/`find`/`jq`/`omarchy-*`) under TCG as part of the future
   performance comparison; do not modify the shell to hide it.
+
+## D256 — background picker, shell IPC and persisted state (done + remaining)
+
+- [x] Added pinned `socat 1.8.1.3-2` to the candidate/Pikes package lock;
+  `omarchy-shell` CLI calls (including Appearance → Background) no longer
+  fail with `omarchy-shell is not responding`.
+- [x] Patched stock `ImagePicker.qml` and `Background.qml` (deployment
+  compatibility patch, applied at image build) to skip layered
+  `MultiEffect` masks when `QT_QUICK_BACKEND=software`, so the stock
+  background/theme picker shows real previews and background switches
+  render. Verified picker display, navigation and apply.
+- [x] `guest-boot.sh` no longer overwrites persisted config/theme/
+  background state every boot; restart kept the selected
+  `1-winding-road.webp` (`theme_background=persisted`).
+- [ ] Audit the remaining stock-shell `MultiEffect` sites under software
+  rendering (notification photos/mono, lock view, tray colourisation,
+  background intros/theme transitions, bar glass) and add the same
+  conditional fallback where needed; verify the stock theme switcher too.
+- [ ] Improve the software fallback fidelity: masked/rounded preview shapes
+  and a non-effect reveal instead of the current rectangular/no-wipe
+  behaviour.
+- [ ] Audit the remaining stock Omarchy command/package dependencies in the
+  Pikes image beyond `xdg-terminal-exec`, `fastfetch`, `yyjson` and
+  `socat` (e.g. `magick` is referenced by `Background.qml` native-size
+  probing and is intentionally absent; verify its absence never blocks
+  wallpaper decoding and document any other missing helpers).

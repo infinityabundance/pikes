@@ -20703,3 +20703,45 @@ Omarchy edit, no diagnose schema change (`field_count=76`), no minification.
   `--worker-stall-ms` is lowered back to a value that retires live workers
   under TCG; the added packages are removed from the lock/hash; or the
   observations are presented as hardware/benchmark evidence.
+
+## D256 — stock background picker, shell IPC and persisted desktop state
+
+- **Decision.** Add pinned `socat 1.8.1.3-2` to the candidate/Pikes package
+  closures; apply a minimal deployment patch
+  (`deploy/pikes/patches/software-renderer-effects.patch`, also in the
+  comparison context) at image build to skip layered `MultiEffect` masks in
+  `shell/plugins/image-picker/ImagePicker.qml` and
+  `shell/plugins/background/Background.qml` when
+  `Quickshell.env("QT_QUICK_BACKEND") === "software"`; and make
+  `guest-boot.sh` preserve persisted config/theme/background state instead
+  of overwriting it each boot.
+- **Root causes.** (1) The stock `omarchy-shell` client's primary socket
+  path uses `socat`; `socat` was missing from the image, so every shell CLI
+  call (including the Appearance → Background action) reported
+  `omarchy-shell is not responding`. (2) With `QT_QUICK_BACKEND=software`,
+  layered `MultiEffect` masked items rendered nothing (empty picker) or a
+  blank transition layer (background switch blank until settled). (3)
+  `guest-boot.sh` clobbered `~/.config` and re-seeded Tokyo Night and the
+  first background on every boot, discarding user changes.
+- **Validation.** Lab: `deploy/validate.sh` PASS=48 FAIL=0;
+  `./lab/run budget` PASS (authority 52,365/52,400 SLOC, adapter Rust
+  13,298/13,450, deployment 72,565/72,600, deployment stripped
+  6,573,912/6,650,000 B). Live: guest `omarchy-shell shell ping` returned
+  `ok`; `omarchy-shell shell summon omarchy.image-picker
+  '{"source":"backgrounds"}'` opened the stock picker showing the selected
+  preview and neighbour slices (Tokyo Night `0-liftoff`, `1-winding-road`,
+  `3-swirl-buck`, …); navigating with Right selected `1-winding-road` and
+  Enter applied it (symlink changed to `1-winding-road.webp`, background
+  displayed); after a container restart the observation logged
+  `theme_background=persisted file=1-winding-road.webp`; a direct
+  `omarchy-shell background set 3-swirl-buck.webp` settled in about 1.3 s.
+- **Honest limits.** The software fallback shows unmasked rectangular
+  previews and lacks the wipe reveal; only the picker and background
+  transition layers were patched, not every `MultiEffect` use in the stock
+  shell (notification photos/mono, lock view, tray colourisation,
+  background intros); the patch is a deployment compatibility shim, not an
+  upstream change; no differential parity or hardware/performance claim.
+- **Reverse if:** `socat` disappears from the lock, the patch is applied to
+  a non-pinned Omarchy revision or changes GPU behaviour, persisted
+  theme/background state is again overwritten at boot, or the fallback is
+  presented as stock visual parity.

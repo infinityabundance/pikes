@@ -69,19 +69,27 @@ if [ -f /usr/share/omarchy/default/fonts/omarchy/omarchy.ttf ]; then
         "$XDG_DATA_HOME/fonts/omarchy/omarchy.ttf" 2>/dev/null || true
 fi
 if [ -d /usr/share/omarchy/config ]; then
-    cp -a /usr/share/omarchy/config/. "$HOME/.config/" 2>/dev/null || true
+    # Never clobber files the user changed from the stock menu; only seed
+    # defaults that do not exist yet in the persisted home.
+    cp -an /usr/share/omarchy/config/. "$HOME/.config/" 2>/dev/null || true
 fi
-if [ -f /usr/share/omarchy/default/xdg-terminal-exec/hyprland-xdg-terminals.list ]; then
+if [ -f /usr/share/omarchy/default/xdg-terminal-exec/hyprland-xdg-terminals.list ] && \
+        [ ! -e "$HOME/.config/xdg-terminals.list" ]; then
     cp -L /usr/share/omarchy/default/xdg-terminal-exec/hyprland-xdg-terminals.list \
         "$HOME/.config/xdg-terminals.list" 2>/dev/null || true
 fi
 THEME_SRC=/usr/share/omarchy/themes/tokyo-night
 THEME_STATE="$XDG_STATE_HOME/omarchy/current"
-if [ -f "$THEME_SRC/colors.toml" ]; then
+THEME_SEEDED=0
+if [ -f "$THEME_SRC/colors.toml" ] && [ ! -f "$THEME_STATE/theme/colors.toml" ]; then
     rm -rf "$THEME_STATE/theme" "$THEME_STATE/next-theme"
     mkdir -p "$THEME_STATE/theme" "$THEME_STATE/next-theme"
     cp -a "$THEME_SRC/." "$THEME_STATE/theme/" 2>/dev/null || true
     cp -a "$THEME_SRC/." "$THEME_STATE/next-theme/" 2>/dev/null || true
+    printf 'tokyo-night\n' > "$THEME_STATE/theme.name"
+    THEME_SEEDED=1
+fi
+if [ ! -s "$THEME_STATE/theme.name" ]; then
     printf 'tokyo-night\n' > "$THEME_STATE/theme.name"
 fi
 cat > "$HOME/.local/bin/uwsm-app" <<'UWSM_EOF'
@@ -102,7 +110,7 @@ env HOME="$HOME" XDG_CACHE_HOME="$XDG_CACHE_HOME" XDG_DATA_HOME="$XDG_DATA_HOME"
     /usr/sbin/setpriv --reuid="$DESKTOP_UID" --regid="$DESKTOP_GID" --clear-groups \
     fc-cache -f > "$EVIDENCE/fc-cache.log" 2>&1 || true
 
-if [ -x /usr/share/omarchy/bin/omarchy-theme-set-templates ] && [ -d "$THEME_STATE/next-theme" ]; then
+if [ "$THEME_SEEDED" = 1 ] && [ -x /usr/share/omarchy/bin/omarchy-theme-set-templates ] && [ -d "$THEME_STATE/next-theme" ]; then
     env HOME="$HOME" XDG_RUNTIME_DIR="$RUNTIME" XDG_CONFIG_HOME="$XDG_CONFIG_HOME" \
         XDG_STATE_HOME="$XDG_STATE_HOME" XDG_DATA_HOME="$XDG_DATA_HOME" \
         XDG_CACHE_HOME="$XDG_CACHE_HOME" OMARCHY_PATH="$OMARCHY_PATH" PATH="$PATH" \
@@ -114,19 +122,25 @@ if [ -x /usr/share/omarchy/bin/omarchy-theme-set-templates ] && [ -d "$THEME_STA
     rm -rf "$THEME_STATE/next-theme"
     chown -R "$DESKTOP_UID:$DESKTOP_GID" "$THEME_STATE" 2>/dev/null || true
 fi
-BG=""
-if [ -d "$THEME_STATE/theme/backgrounds" ]; then
-    BG="$(find -L "$THEME_STATE/theme/backgrounds" -maxdepth 1 -type f \
-        \( -iname '*.jpg' -o -iname '*.jpeg' -o -iname '*.png' -o -iname '*.gif' -o -iname '*.bmp' -o -iname '*.webp' \
-           -o -iname '*.mp4' -o -iname '*.m4v' -o -iname '*.mov' -o -iname '*.webm' -o -iname '*.mkv' -o -iname '*.avi' \) \
-        -print 2>/dev/null | LC_ALL=C sort | head -n1)"
-fi
-if [ -n "$BG" ] && [ -f "$BG" ]; then
-    ln -nsf "$BG" "$THEME_STATE/background" 2>/dev/null || true
-    chown -h "$DESKTOP_UID:$DESKTOP_GID" "$THEME_STATE/background" 2>/dev/null || true
-    ev "theme_background=stock file=${BG##*/} bytes=$(stat -c %s "$BG" 2>/dev/null || echo 0)"
+if [ -e "$THEME_STATE/background" ]; then
+    # Preserve the background selected in an earlier session.
+    CUR_BG="$(readlink -f "$THEME_STATE/background" 2>/dev/null || true)"
+    ev "theme_background=persisted file=${CUR_BG##*/} bytes=$(stat -c %s "$CUR_BG" 2>/dev/null || echo 0)"
 else
-    ev "theme_background=missing"
+    BG=""
+    if [ -d "$THEME_STATE/theme/backgrounds" ]; then
+        BG="$(find -L "$THEME_STATE/theme/backgrounds" -maxdepth 1 -type f \
+            \( -iname '*.jpg' -o -iname '*.jpeg' -o -iname '*.png' -o -iname '*.gif' -o -iname '*.bmp' -o -iname '*.webp' \
+               -o -iname '*.mp4' -o -iname '*.m4v' -o -iname '*.mov' -o -iname '*.webm' -o -iname '*.mkv' -o -iname '*.avi' \) \
+            -print 2>/dev/null | LC_ALL=C sort | head -n1)"
+    fi
+    if [ -n "$BG" ] && [ -f "$BG" ]; then
+        ln -nsf "$BG" "$THEME_STATE/background" 2>/dev/null || true
+        chown -h "$DESKTOP_UID:$DESKTOP_GID" "$THEME_STATE/background" 2>/dev/null || true
+        ev "theme_background=stock file=${BG##*/} bytes=$(stat -c %s "$BG" 2>/dev/null || echo 0)"
+    else
+        ev "theme_background=missing"
+    fi
 fi
 if [ -x /usr/share/omarchy/bin/omarchy-font-set ]; then
     env HOME="$HOME" XDG_RUNTIME_DIR="$RUNTIME" XDG_CONFIG_HOME="$XDG_CONFIG_HOME" \

@@ -1,0 +1,43 @@
+--- a/shell/plugins/image-picker/ImagePicker.qml	2026-12-31 21:23:50.162401694 +0000
++++ b/shell/plugins/image-picker/ImagePicker.qml	2026-12-31 21:23:50.165671959 +0000
+@@ -28,6 +28,11 @@
+   property bool filterable: false
+   property bool layoutSettled: false
+   property bool neighborImagesEnabled: false
++  // The software scene graph (QT_QUICK_BACKEND=software) does not render
++  // layered MultiEffect masks, which would leave the previews empty on a
++  // CPU-rendered session. Draw them directly there; GPU sessions keep the
++  // stock masked carousel.
++  readonly property bool softwareRenderer: Quickshell.env("QT_QUICK_BACKEND") === "software"
+   property int renderedFrames: 0
+   property bool requestActive: false
+   property int requestSerial: 0
+@@ -966,7 +971,7 @@
+ 
+               Item {
+                 anchors.fill: parent
+-                layer.enabled: maskShape.layer.enabled
++                layer.enabled: maskShape.layer.enabled && !root.softwareRenderer
+                 layer.smooth: true
+                 layer.effect: MultiEffect {
+                   maskEnabled: true
+--- a/shell/plugins/background/Background.qml	2026-12-31 21:23:50.162758189 +0000
++++ b/shell/plugins/background/Background.qml	2026-12-31 21:23:50.168047854 +0000
+@@ -56,6 +56,8 @@
+     return true
+   }
+ 
++  readonly property bool softwareRenderer: Quickshell.env("QT_QUICK_BACKEND") === "software"
++
+   function isVideo(path) {
+     return Util.isVideoPath(path)
+   }
+@@ -557,7 +559,7 @@
+         visible: root.incomingBackground !== "" && incomingFrame.status === Image.Ready && (root.revealProgress >= 1 || panel.maskReady)
+         // The mask stays on until the base takes over: turning the layer off
+         // as the reveal ends redraws the frame unmasked mid-transition.
+-        layer.enabled: root.incomingBackground !== "" && panel.maskReady
++        layer.enabled: root.incomingBackground !== "" && panel.maskReady && !root.softwareRenderer
+         layer.smooth: true
+         layer.effect: MultiEffect {
+           maskEnabled: true
