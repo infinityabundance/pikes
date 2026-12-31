@@ -3267,9 +3267,13 @@ existing bounded Docker laboratory, subject to every existing safety limit.
   `omarchy-bar-mist`, `omarchy-bar`, `omarchy-dock`,
   `omarchy-notifications`), foot and workspace 1 -> 2 under pinned Omarchy
   config, and Pikes ran the same shell + foot + workspace switch; a
-  `desktop-compare.txt` first-workflow comparison was recorded. Still open
-  next bullet: full stock Omarchy/Quickshell/themes/services/companion oracle
-  and complete reference behaviour capture.)
+  `desktop-compare.txt` first-workflow comparison was recorded. D248 extends
+  the same bounded workflow with active pinned theme state, real shell IPC
+  menu overlay, `wl-copy`/`wl-paste` roundtrip, rendered-frame theme pixels
+  and Pikes external Hyprland/Lua adapters + trusted data-control
+  (`compat-court-1798738981` PASS; desktop compare match=26 diff=56
+  unknown=6). Still open next bullet: full stock Omarchy/Quickshell/themes/
+  services/companion oracle and complete reference behaviour capture.)
 - [ ] Build a complete genuine Omarchy reference desktop using pinned Hyprland:
   stock unmodified Omarchy config; real Quickshell and stock plugins; complete
   stock themes, wallpaper assets and fonts; required applications and companion
@@ -3279,11 +3283,19 @@ existing bounded Docker laboratory, subject to every existing safety limit.
   **D247 partial:** real pinned Hyprland 0.57.2 + unmodified stock Omarchy
   shell/plugin scan/bar/background/dock/notifications layers now run in the
   disposable guest (direct `quickshell -n -p` launch, stock config/default/
-  shell/themes/bin staged), and the same shell runs under Pikes. Remaining:
-  launch through `omarchy-launch-shell`/uwsm/systemd, active theme/wallpaper
-  state and stock wallpaper assets, D-Bus/PipeWire/NetworkManager/UPower/
-  polkit/PAM/systemd companion services, menu/clipboard/global-shortcut-trigger
-  workflows, complete package closure and virtual input/seat; no full stock
+  shell/themes/bin staged), and the same shell runs under Pikes. **D248
+  partial:** active pinned tokyo-night theme state (`colors.toml` +
+  `theme.name`), real shell `qs ipc` menu overlay open/hide, real
+  `wl-copy`/`wl-paste` roundtrip, rendered-frame theme pixel sampling, and
+  Pikes external `pikes-compat-hypr`/`pikes-compat-lua` adapters with the
+  real hyprctl shim and trusted data-control allowlist now run in the same
+  guest/Pikes workflow; the shell maps the same five layers both sides
+  (usable area `0,26,320,214`). Remaining: launch through
+  `omarchy-launch-shell`/uwsm/systemd, stock wallpaper/font assets (sparse
+  fixture has 24 `colors.toml`, 0 other files), D-Bus/PipeWire/
+  NetworkManager/UPower/polkit/PAM/systemd companion services, guest stock
+  clipboard history capture (initramfs lacks `perl`/`jq`), global-shortcut
+  trigger, complete package closure and virtual input/seat; no full stock
   desktop certification yet.
 - [ ] Capture reference behaviour comprehensively across every supported stock
   desktop state, including visual, input, IPC, Lua, protocol, service, recovery
@@ -3291,8 +3303,15 @@ existing bounded Docker laboratory, subject to every existing safety limit.
   workflow captured and compared (`compat-court-1798738045`:
   `behavior.layer_shell.stock_shell`, `workspace.active`, `client.count`,
   `client.foot.mapped` MATCH; `workspace.count` DIFF 2 vs 10; unexercised
-  config/IPC/behavior rows UNKNOWN; no fabricated MATCH); comprehensive stock
-  state coverage remains open.
+  config/IPC/behavior rows UNKNOWN; no fabricated MATCH). **D248 partial:**
+  `compat-court-1798738981` extended the comparison to MATCH
+  `config.accepted`, `ipc.surface`, `ipc.hyprctl` and
+  `behavior.clipboard.transfer` plus the stock-shell/workspace/client rows
+  (`rows=88 match=26 diff=56 unknown=6`), with active theme state, menu
+  overlay, clipboard roundtrip, theme pixel counts and Pikes external
+  adapters; `workspace.count` remains DIFF 2 vs 10; global-shortcut trigger /
+  focus-grab / night-light / subsurface / waybar rows remain UNKNOWN; no
+  visual parity claim; comprehensive stock state coverage remains open.
 
 ### D. Executable end-to-end parity contract
 - [ ] Every Atlas entry must carry stable unique identity, exact upstream
@@ -3303,10 +3322,12 @@ existing bounded Docker laboratory, subject to every existing safety limit.
   (Verified parity, Implemented, Partial, Missing, Blocked, Unverified or Not
   applicable). **D247 partial:** separate manifest-classified desktop
   observations and `desktop-compare.txt` now provide a reproducible first
-  workflow comparison (MATCH 22 / DIFF 56 / UNKNOWN 10 rows; real shell
-  displayed both sides, workspace/client/foot rows matched) without changing
-  the existing comparator/gate/self-test or claiming Atlas Verified parity
-  (still 0); complete per-Atlas differential coverage remains open.
+  workflow comparison (D247 MATCH 22 / DIFF 56 / UNKNOWN 10 rows; D248
+  `compat-court-1798738981` MATCH 26 / DIFF 56 / UNKNOWN 6 rows; real shell
+  displayed both sides, workspace/client/foot/config/IPC/clipboard rows
+  matched) without changing the existing comparator/gate/self-test or
+  claiming Atlas Verified parity (still 0); complete per-Atlas differential
+  coverage remains open.
 - [ ] A command returning `ok`, an advertised protocol, an installed binding,
   source existence or two independent non-differential tests are not proof of
   parity; verify actual resulting behaviour in the real consumer. Release gate

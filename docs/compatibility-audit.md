@@ -2335,3 +2335,30 @@ certification**. Consumer inventory counts remain **43 Implemented / 8
 Partial / 14 Missing** (3 Environment blocked) and **0 Verified parity**. See
 `docs/contracts.md` §142, `docs/decisions.md` D247 and `docs/evidence.md`
 D247.
+
+**D248 extended desktop workflow update:** `lab/compat_court.sh` now also
+stages the existing pinned `wl-copy`/`wl-paste`/`png2pnm` into the guest
+runtime share, activates the pinned unmodified tokyo-night theme state on
+both sides, exercises the stock shell's real `qs ipc` menu overlay
+open/hide and a real `wl-copy`/`wl-paste` clipboard roundtrip, and samples
+rendered-frame theme pixels (`compat-court-1798738981`, `--mode all` PASS,
+141 s, `oom_kill=0`). The Pikes desktop workflow now runs the established
+external `pikes-compat-hypr` and `pikes-compat-lua` adapters with the real
+`hyprctl` shim queries/dispatch and trusted data-control allowlist; the
+unmodified shell maps the same five layers as the guest with usable area
+`0,26,320,214` and 46 global shortcuts. Both sides report active
+`tokyo-night` theme with identical `colors.toml` sha256 and `name_failed=0`;
+menu-open theme pixels show identical foreground/accent counts (`2111`/`46`)
+with different background counts (46324 guest vs 59674 Pikes) recorded
+honestly; guest clipboard plugin history remains blocked by missing
+`perl`/`jq`. `desktop-compare.txt` is now `rows=88 match=26 diff=56
+unknown=6 architectural_difference=0` (four additional MATCH rows:
+`config.accepted`, `ipc.surface`, `ipc.hyprctl`,
+`behavior.clipboard.transfer`); `workspace.count` remains DIFF 2 vs 10 and
+the wallpapers/global-shortcut-trigger/services/input/visual-parity gaps
+remain open. Wallpaper assets are absent from the pinned sparse fixture (24
+`colors.toml`, 0 non-`colors.toml`) and were not invented. This is still
+not full stock desktop certification or visual parity; consumer inventory
+counts remain **43 Implemented / 8 Partial / 14 Missing** (3 Environment
+blocked) and **0 Verified parity**. See `docs/contracts.md` §143,
+`docs/decisions.md` D248 and `docs/evidence.md` D248.

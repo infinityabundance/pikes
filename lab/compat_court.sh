@@ -1532,6 +1532,16 @@ run_guest() {
             mv "$_rt/lib/$_u" "$_rt/$_u" && chmod 755 "$_rt/$_u"
         fi
     done
+    # D248: real wl-clipboard CLI roundtrip tools and png2pnm for observable
+    # rendered-frame pixel sampling inside the guest (no new dependency added to
+    # the pinned image; both are already present in the compat image).
+    for _u in wl-copy wl-paste png2pnm; do
+        [ -x "/usr/bin/$_u" ] || continue
+        stage_lib_closure "/usr/bin/$_u" "$_rt/lib" || true
+        if [ -f "$_rt/lib/$_u" ]; then
+            mv "$_rt/lib/$_u" "$_rt/$_u" && chmod 755 "$_rt/$_u"
+        fi
+    done
     # Stage closure of Mesa EGL vendor and DRI swrast driver too.
     [ -f /usr/lib/libEGL_mesa.so.0 ] && stage_lib_closure /usr/lib/libEGL_mesa.so.0 "$_rt/lib" || true
     # Recent Mesa DRI drivers may be symlinks into /usr/lib/mesa-dri or contain
@@ -1711,6 +1721,44 @@ emit_probe_clients() {
       END { emit() }
     ' /tmp/probe-clients.txt 2>/dev/null || true
 }
+# D248: count exact rendered theme colors in a grim PNG by converting it to
+# an ASCII PPM with the staged png2pnm and streaming RGB triples through awk.
+# Emits only measured counts; unavailable/convert_failed stays honest.
+say_png_pixels() {
+    _lbl=$1; _png=$2
+    if [ ! -x "$R/png2pnm" ] || [ ! -f "$_png" ]; then
+        say "omarchy_pixels_${_lbl}_status=unavailable"
+        return 0
+    fi
+    if ! "$R/png2pnm" -n "$_png" "/tmp/ppm-${_lbl}.txt" >/dev/null 2>&1; then
+        say "omarchy_pixels_${_lbl}_status=convert_failed"
+        return 0
+    fi
+    set -- $(awk '
+      NR <= 3 { next }
+      {
+        for (i = 1; i <= NF; i++) {
+          v[n] = $i; n++
+          if (n == 3) {
+            r = v[0] + 0; g = v[1] + 0; b = v[2] + 0
+            total++
+            if (r == 26 && g == 27 && b == 38) bg++
+            if (r == 16 && g == 19 && b == 21) defbg++
+            if (r == 169 && g == 177 && b == 214) fg++
+            if (r == 122 && g == 162 && b == 247) accent++
+            n = 0
+          }
+        }
+      }
+      END { printf "%d %d %d %d %d\n", total, bg + 0, defbg + 0, fg + 0, accent + 0 }
+    ' "/tmp/ppm-${_lbl}.txt" 2>/dev/null)
+    say "omarchy_pixels_${_lbl}_status=ok"
+    say "omarchy_pixels_${_lbl}_total=${1:-0}"
+    say "omarchy_pixels_${_lbl}_theme_bg=${2:-0}"
+    say "omarchy_pixels_${_lbl}_default_bg=${3:-0}"
+    say "omarchy_pixels_${_lbl}_theme_fg=${4:-0}"
+    say "omarchy_pixels_${_lbl}_theme_accent=${5:-0}"
+}
 decoration_probe() {
     _p=$1
     say "${_p}_decoration_probe=start"
@@ -1855,6 +1903,29 @@ export USER=root LOGNAME=root SHELL=/bin/bash TMPDIR=/tmp/tmp
 exec "$@"
 QSENV
     chmod 755 /tmp/omarchy-shell-run.sh
+    # D248: activate the pinned unmodified tokyo-night Omarchy theme state in
+    # the private home exactly as omarchy-theme-set stages
+    # ~/.local/state/omarchy/current/theme/colors.toml + theme.name. The sparse
+    # pinned fixture ships only colors.toml files (no wallpaper/font assets), so
+    # no background link is invented; record the exact asset absence.
+    mkdir -p /tmp/omarchy-home/.local/state/omarchy/current/theme 2>/dev/null || true
+    _theme_src="$R/omarchy/themes/tokyo-night/colors.toml"
+    _theme_state=absent
+    if [ -f "$_theme_src" ]; then
+        cp "$_theme_src" /tmp/omarchy-home/.local/state/omarchy/current/theme/colors.toml 2>/dev/null || true
+        printf 'tokyo-night\n' > /tmp/omarchy-home/.local/state/omarchy/current/theme.name 2>/dev/null || true
+        _theme_state=active
+    fi
+    _theme_find="$R/find"
+    [ -x "$_theme_find" ] || _theme_find=find
+    _theme_files=$("$_theme_find" "$R/omarchy/themes" -type f 2>/dev/null | wc -l | tr -d ' ')
+    _theme_assets=$("$_theme_find" "$R/omarchy/themes" -type f ! -name 'colors.toml' 2>/dev/null | wc -l | tr -d ' ')
+    say "omarchy_theme_state=$_theme_state"
+    say "omarchy_theme_name=tokyo-night"
+    say "omarchy_theme_colors_sha256=$(sha256sum /tmp/omarchy-home/.local/state/omarchy/current/theme/colors.toml 2>/dev/null | cut -d' ' -f1)"
+    say "omarchy_theme_assets_present=${_theme_assets:-0}"
+    say "omarchy_theme_files=${_theme_files:-0}"
+    say "omarchy_theme_background_link=$([ -e /tmp/omarchy-home/.local/state/omarchy/current/background ] && echo present || echo absent)"
     /tmp/omarchy-shell-run.sh "$R/quickshell" -n -p "$R/omarchy/shell" > /tmp/qs.out 2> /tmp/qs.err &
     _qs_pid=$!
     say "omarchy_shell_pid=$_qs_pid"
@@ -1897,6 +1968,7 @@ QSENV
     say "omarchy_shell_grim_before_exit=$_gb_rc"
     say "omarchy_shell_grim_before_size=$(stat -c %s /tmp/shell-before.png 2>/dev/null || echo 0)"
     say "omarchy_shell_grim_before_sha256=$(sha256sum /tmp/shell-before.png 2>/dev/null | cut -d' ' -f1)"
+    say_png_pixels before /tmp/shell-before.png
     _disp=$(hyprctl dispatch 'hl.dsp.focus({ workspace = "2" })' 2>&1 | tr '\n' ' ' | head -c 160)
     say "omarchy_shell_dispatch_workspace2=${_disp:-empty}"
     _w=0; _ws_after=""
@@ -1917,6 +1989,84 @@ QSENV
     say "omarchy_shell_grim_after_exit=$_ga_rc"
     say "omarchy_shell_grim_after_size=$(stat -c %s /tmp/shell-after.png 2>/dev/null || echo 0)"
     say "omarchy_shell_grim_after_sha256=$(sha256sum /tmp/shell-after.png 2>/dev/null | cut -d' ' -f1)"
+    # D248: workspace-2 baseline frame for real shell menu-overlay comparison.
+    grim /tmp/shell-ws2.png > /tmp/shell-grim-ws2.log 2>&1; _gw_rc=$?
+    _ws2_sha=$(sha256sum /tmp/shell-ws2.png 2>/dev/null | cut -d' ' -f1)
+    say "omarchy_shell_grim_ws2_exit=$_gw_rc"
+    say "omarchy_shell_grim_ws2_size=$(stat -c %s /tmp/shell-ws2.png 2>/dev/null || echo 0)"
+    say "omarchy_shell_grim_ws2_sha256=$_ws2_sha"
+    say_png_pixels ws2 /tmp/shell-ws2.png
+    # D248: real unmodified shell IPC menu overlay open/hide workflow.
+    /tmp/omarchy-shell-run.sh "$R/quickshell" ipc -n -p "$R/omarchy/shell" call -- shell toggle omarchy.menu '{"menu":"root"}' > /tmp/menu-open.out 2> /tmp/menu-open.err; _open_rc=$?
+    say "omarchy_menu_open_ipc_exit=$_open_rc"
+    say "omarchy_menu_open_ipc_err=$(head -c 160 /tmp/menu-open.err 2>/dev/null | tr '\n' ' ')"
+    _mw=0; _menu_open=no
+    while [ "$_mw" -lt 40 ]; do
+        hyprctl -j layers > /tmp/menu-layers.json 2>/dev/null || true
+        if grep -Eq '"namespace"[[:space:]]*:[[:space:]]*"omarchy-menu"' /tmp/menu-layers.json 2>/dev/null; then
+            _menu_open=yes
+            break
+        fi
+        kill -0 "$_qs_pid" 2>/dev/null || break
+        sleep 0.5; _mw=$((_mw + 1))
+    done
+    say "omarchy_menu_open_layer=$_menu_open wait_halfs=$_mw"
+    say "omarchy_menu_open_geometry=$(tr '\n' ' ' < /tmp/menu-layers.json 2>/dev/null | tr -s ' ' | tr '{' '\n' | grep '"namespace": "omarchy-menu"' | head -n1 | tr -d '\n' | cut -c1-240)"
+    grim /tmp/shell-menu-open.png > /tmp/shell-grim-menu-open.log 2>&1; _gmo=$?
+    _menu_open_sha=$(sha256sum /tmp/shell-menu-open.png 2>/dev/null | cut -d' ' -f1)
+    say "omarchy_menu_open_grim_exit=$_gmo"
+    say "omarchy_menu_open_size=$(stat -c %s /tmp/shell-menu-open.png 2>/dev/null || echo 0)"
+    say "omarchy_menu_open_sha256=$_menu_open_sha"
+    say "omarchy_menu_open_changed=$([ -n "$_menu_open_sha" ] && [ "$_menu_open_sha" != "$_ws2_sha" ] && echo yes || echo no)"
+    say_png_pixels menu_open /tmp/shell-menu-open.png
+    /tmp/omarchy-shell-run.sh "$R/quickshell" ipc -n -p "$R/omarchy/shell" call -- shell hide omarchy.menu > /tmp/menu-hide.out 2> /tmp/menu-hide.err; _hide_rc=$?
+    say "omarchy_menu_hide_ipc_exit=$_hide_rc"
+    say "omarchy_menu_hide_ipc_err=$(head -c 160 /tmp/menu-hide.err 2>/dev/null | tr '\n' ' ')"
+    _mw=0; _menu_gone=no
+    while [ "$_mw" -lt 40 ]; do
+        hyprctl -j layers > /tmp/menu-layers-closed.json 2>/dev/null || true
+        if ! grep -Eq '"namespace"[[:space:]]*:[[:space:]]*"omarchy-menu"' /tmp/menu-layers-closed.json 2>/dev/null; then
+            _menu_gone=yes
+            break
+        fi
+        kill -0 "$_qs_pid" 2>/dev/null || break
+        sleep 0.5; _mw=$((_mw + 1))
+    done
+    say "omarchy_menu_hide_layer_gone=$_menu_gone wait_halfs=$_mw"
+    grim /tmp/shell-menu-closed.png > /tmp/shell-grim-menu-closed.log 2>&1; _gmc=$?
+    _menu_closed_sha=$(sha256sum /tmp/shell-menu-closed.png 2>/dev/null | cut -d' ' -f1)
+    say "omarchy_menu_hide_grim_exit=$_gmc"
+    say "omarchy_menu_hide_sha256=$_menu_closed_sha"
+    say "omarchy_menu_hide_restored=$([ -n "$_menu_closed_sha" ] && [ "$_menu_closed_sha" = "$_ws2_sha" ] && echo yes || echo no)"
+    _menu_alive=no; kill -0 "$_qs_pid" 2>/dev/null && _menu_alive=yes
+    say "omarchy_menu_shell_alive=$_menu_alive"
+    # D248: real wl-clipboard roundtrip under the guest Hyprland compositor.
+    # The stock shell clipboard history watcher needs helper binaries not in
+    # the minimal BusyBox initramfs (setpriv/perl/jq); record exact presence
+    # instead of claiming the plugin history workflow.
+    _clip_ok=no; _clip_wait=0
+    if [ -x "$R/wl-copy" ] && [ -x "$R/wl-paste" ]; then
+        _clip_payload="pikes-guest-clipboard-d248"
+        printf '%s' "$_clip_payload" | /tmp/omarchy-shell-run.sh "$R/wl-copy" --type text/plain > /tmp/clip-copy.log 2>&1 || true
+        _got=""
+        while [ "$_clip_wait" -lt 20 ]; do
+            _got=$(/tmp/omarchy-shell-run.sh "$R/wl-paste" --no-newline 2>/tmp/clip-paste.err | head -c 120)
+            if [ "$_got" = "$_clip_payload" ]; then _clip_ok=yes; break; fi
+            sleep 0.25; _clip_wait=$((_clip_wait + 1))
+        done
+        /tmp/omarchy-shell-run.sh "$R/wl-copy" --clear >/dev/null 2>&1 || true
+        say "omarchy_clipboard_roundtrip=$_clip_ok wait_quarters=$_clip_wait"
+        say "omarchy_clipboard_copy_log=$(head -c 160 /tmp/clip-copy.log 2>/dev/null | tr '\n' ' ')"
+        say "omarchy_clipboard_paste_err=$(head -c 160 /tmp/clip-paste.err 2>/dev/null | tr '\n' ' ')"
+    else
+        say "omarchy_clipboard_roundtrip=no_tools"
+    fi
+    say "omarchy_clipboard_history_file=$([ -f /tmp/omarchy-home/.local/state/omarchy/clipboard-history.json ] && echo present || echo absent)"
+    say "omarchy_clipboard_helper_setpriv=$(command -v setpriv >/dev/null 2>&1 && echo present || echo missing)"
+    say "omarchy_clipboard_helper_perl=$(command -v perl >/dev/null 2>&1 && echo present || echo missing)"
+    say "omarchy_clipboard_helper_jq=$(command -v jq >/dev/null 2>&1 && echo present || echo missing)"
+    _theme_failed=$(cat /tmp/qs.out /tmp/qs.err 2>/dev/null | grep -c 'theme.name failed' || true)
+    say "omarchy_theme_name_failed=${_theme_failed:-0}"
     say "omarchy_shell_stdout_head=$(head -c 1200 /tmp/qs.out 2>/dev/null | tr '\n' ' ')"
     say "omarchy_shell_stdout_tail=$(tail -n 20 /tmp/qs.out 2>/dev/null | tr '\n' ' ' | head -c 1600)"
     say "omarchy_shell_stderr_head=$(head -c 1200 /tmp/qs.err 2>/dev/null | tr '\n' ' ')"
@@ -2372,6 +2522,27 @@ GUEST_EOF
         _ds_gb_size="$(_rv omarchy_shell_grim_before_size)"; [ -n "$_ds_gb_size" ] || _ds_gb_size=unknown
         _ds_ga_rc="$(_rv omarchy_shell_grim_after_exit)"; [ -n "$_ds_ga_rc" ] || _ds_ga_rc=unknown
         _ds_ga_size="$(_rv omarchy_shell_grim_after_size)"; [ -n "$_ds_ga_size" ] || _ds_ga_size=unknown
+        _ds_theme_state="$(_rv omarchy_theme_state)"; [ -n "$_ds_theme_state" ] || _ds_theme_state=unknown
+        _ds_theme_sha="$(_rv omarchy_theme_colors_sha256)"; [ -n "$_ds_theme_sha" ] || _ds_theme_sha=unknown
+        _ds_theme_assets="$(_rv omarchy_theme_assets_present)"; [ -n "$_ds_theme_assets" ] || _ds_theme_assets=unknown
+        _ds_theme_failed="$(_rv omarchy_theme_name_failed)"; [ -n "$_ds_theme_failed" ] || _ds_theme_failed=unknown
+        _ds_menu_open="$(_rv omarchy_menu_open_layer)"; _ds_menu_open="${_ds_menu_open%% *}"; [ -n "$_ds_menu_open" ] || _ds_menu_open=no
+        _ds_menu_changed="$(_rv omarchy_menu_open_changed)"; [ -n "$_ds_menu_changed" ] || _ds_menu_changed=unknown
+        _ds_menu_gone="$(_rv omarchy_menu_hide_layer_gone)"; _ds_menu_gone="${_ds_menu_gone%% *}"; [ -n "$_ds_menu_gone" ] || _ds_menu_gone=no
+        _ds_menu_restored="$(_rv omarchy_menu_hide_restored)"; [ -n "$_ds_menu_restored" ] || _ds_menu_restored=unknown
+        _ds_clip_rt="$(_rv omarchy_clipboard_roundtrip)"; _ds_clip_rt="${_ds_clip_rt%% *}"; [ -n "$_ds_clip_rt" ] || _ds_clip_rt=unknown
+        _ds_pix_ws2_bg="$(_rv omarchy_pixels_ws2_theme_bg)"; [ -n "$_ds_pix_ws2_bg" ] || _ds_pix_ws2_bg=unknown
+        _ds_pix_ws2_defbg="$(_rv omarchy_pixels_ws2_default_bg)"; [ -n "$_ds_pix_ws2_defbg" ] || _ds_pix_ws2_defbg=unknown
+        _ds_pix_menu_bg="$(_rv omarchy_pixels_menu_open_theme_bg)"; [ -n "$_ds_pix_menu_bg" ] || _ds_pix_menu_bg=unknown
+        _ds_pix_menu_defbg="$(_rv omarchy_pixels_menu_open_default_bg)"; [ -n "$_ds_pix_menu_defbg" ] || _ds_pix_menu_defbg=unknown
+        _ds_pix_menu_fg="$(_rv omarchy_pixels_menu_open_theme_fg)"; [ -n "$_ds_pix_menu_fg" ] || _ds_pix_menu_fg=unknown
+        _ds_pix_menu_accent="$(_rv omarchy_pixels_menu_open_theme_accent)"; [ -n "$_ds_pix_menu_accent" ] || _ds_pix_menu_accent=unknown
+        _ds_clip_history="$(_rv omarchy_clipboard_history_file)"; [ -n "$_ds_clip_history" ] || _ds_clip_history=unknown
+        _ds_clip_setpriv="$(_rv omarchy_clipboard_helper_setpriv)"; [ -n "$_ds_clip_setpriv" ] || _ds_clip_setpriv=unknown
+        _ds_clip_perl="$(_rv omarchy_clipboard_helper_perl)"; [ -n "$_ds_clip_perl" ] || _ds_clip_perl=unknown
+        _ds_clip_jq="$(_rv omarchy_clipboard_helper_jq)"; [ -n "$_ds_clip_jq" ] || _ds_clip_jq=unknown
+        _ds_clip_obs=unknown
+        if [ "$_ds_clip_rt" = "yes" ]; then _ds_clip_obs="verified:transfer_works:wl-copy-wl-paste-roundtrip"; fi
         _om_ready="$(_rv omarchy_config_ready)"
         _om_ready="${_om_ready%% *}"
         _om_ce="$(_rv omarchy_config_errors)"
@@ -2406,7 +2577,7 @@ GUEST_EOF
             printf 'layer.waybar.mapped=unknown\n'
             printf 'ipc.surface=%s\n' "$_ipcsurf"
             printf 'ipc.hyprctl=%s\n' "$_hyprctl_ev"
-            printf 'behavior.clipboard.transfer=unknown\n'
+            printf 'behavior.clipboard.transfer=%s\n' "$_ds_clip_obs"
             printf 'behavior.subsurface.composition=unknown\n'
             printf 'behavior.global_shortcuts.workflow=unknown\n'
             printf 'behavior.focus_grab.interaction=unknown\n'
@@ -2414,7 +2585,7 @@ GUEST_EOF
             printf 'behavior.layer_shell.stock_shell=%s\n' "$_ds_shell"
             printf 'recovery.worker_restart=not_applicable_no_worker_architecture\n'
         } > "$_gf/desktop-observation.txt"
-        grep -aE '^PIKES-COMPAT: (omarchy_shell_|omarchy_config_|omarchy_wayland_socket=|hyprland_version=|hyprland_binary_sha256=|global interface:)' "$_gf/receipt.txt" > "$_gf/desktop-evidence.txt" 2>/dev/null || true
+        grep -aE '^PIKES-COMPAT: (omarchy_shell_|omarchy_config_|omarchy_theme_|omarchy_pixels_|omarchy_menu_|omarchy_clipboard_|omarchy_wayland_socket=|hyprland_version=|hyprland_binary_sha256=|global interface:)' "$_gf/receipt.txt" > "$_gf/desktop-evidence.txt" 2>/dev/null || true
         _hver="$(_rv hyprland_version)"
         _hsha="$(_rv hyprland_binary_sha256)"
         _fmp="$(_rv foot_mapped)"
@@ -2474,6 +2645,26 @@ GUEST_EOF
             printf 'desktop_shell_grim_after_exit=%s\n' "$_ds_ga_rc"
             printf 'desktop_shell_grim_after_size=%s\n' "$_ds_ga_size"
             printf 'desktop_shell_stopped=%s\n' "${_ds_stopped:-unknown}"
+            printf 'desktop_theme_state=%s\n' "$_ds_theme_state"
+            printf 'desktop_theme_name=tokyo-night\n'
+            printf 'desktop_theme_colors_sha256=%s\n' "$_ds_theme_sha"
+            printf 'desktop_theme_assets_present=%s\n' "$_ds_theme_assets"
+            printf 'desktop_theme_name_failed=%s\n' "$_ds_theme_failed"
+            printf 'desktop_menu_open_layer=%s\n' "$_ds_menu_open"
+            printf 'desktop_menu_open_changed=%s\n' "$_ds_menu_changed"
+            printf 'desktop_menu_hide_layer_gone=%s\n' "$_ds_menu_gone"
+            printf 'desktop_menu_hide_restored=%s\n' "$_ds_menu_restored"
+            printf 'desktop_clipboard_roundtrip=%s\n' "$_ds_clip_rt"
+            printf 'desktop_clipboard_stock_history_file=%s\n' "$_ds_clip_history"
+            printf 'desktop_clipboard_helper_setpriv=%s\n' "$_ds_clip_setpriv"
+            printf 'desktop_clipboard_helper_perl=%s\n' "$_ds_clip_perl"
+            printf 'desktop_clipboard_helper_jq=%s\n' "$_ds_clip_jq"
+            printf 'desktop_pixels_ws2_theme_bg=%s\n' "$_ds_pix_ws2_bg"
+            printf 'desktop_pixels_ws2_default_bg=%s\n' "$_ds_pix_ws2_defbg"
+            printf 'desktop_pixels_menu_open_theme_bg=%s\n' "$_ds_pix_menu_bg"
+            printf 'desktop_pixels_menu_open_default_bg=%s\n' "$_ds_pix_menu_defbg"
+            printf 'desktop_pixels_menu_open_theme_fg=%s\n' "$_ds_pix_menu_fg"
+            printf 'desktop_pixels_menu_open_theme_accent=%s\n' "$_ds_pix_menu_accent"
             printf 'hyprland_version=%s\n' "${_hver:-unknown}"
             printf 'hyprland_binary_sha256=%s\n' "${_hsha:-unknown}"
             printf 'guest_kernel_release=%s\n' "$(guest_lock_get kernel_release)"
@@ -2790,8 +2981,49 @@ UWSM_EOF
         if [ -x "$HYPR_BIN" ]; then
             ln -sf "$HYPR_BIN" "$_dir/bin/hyprctl" 2>/dev/null || true
         fi
+        # D248: pin the real unmodified Omarchy config copy and helper stub for
+        # the external Lua adapter, and activate the pinned tokyo-night theme
+        # state in the private home exactly as omarchy-theme-set stages it.
+        if [ -d /usr/share/omarchy/config/hypr ]; then
+            mkdir -p "$_dir/home/.config/hypr"
+            cp -aL /usr/share/omarchy/config/hypr/. "$_dir/home/.config/hypr/" 2>/dev/null || true
+        fi
+        [ -f /usr/share/omarchy/default/xdg-terminal-exec/hyprland-xdg-terminals.list ] && \
+            cp -L /usr/share/omarchy/default/xdg-terminal-exec/hyprland-xdg-terminals.list \
+                "$_dir/home/.config/xdg-terminals.list" 2>/dev/null || true
+        cat > "$_dir/bin/uwsm-app" <<'UWSM_EOF'
+#!/bin/sh
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -p) shift 2 ;;
+    --) shift; break ;;
+    -*) shift ;;
+    *) break ;;
+  esac
+done
+exec "$@"
+UWSM_EOF
+        chmod 755 "$_dir/bin/uwsm-app"
+        _theme_src=/usr/share/omarchy/themes/tokyo-night/colors.toml
+        mkdir -p "$_dir/home/.local/state/omarchy/current/theme"
+        _theme_state=absent
+        if [ -f "$_theme_src" ]; then
+            cp "$_theme_src" "$_dir/home/.local/state/omarchy/current/theme/colors.toml"
+            printf 'tokyo-night\n' > "$_dir/home/.local/state/omarchy/current/theme.name"
+            _theme_state=active
+        fi
+        _theme_files=$(find /usr/share/omarchy/themes -type f 2>/dev/null | wc -l | tr -d ' ')
+        _theme_assets=$(find /usr/share/omarchy/themes -type f ! -name colors.toml 2>/dev/null | wc -l | tr -d ' ')
+        pdesk_say "theme_state=$_theme_state"
+        pdesk_say "theme_name=tokyo-night"
+        pdesk_say "theme_colors_sha256=$(sha256_of "$_theme_src")"
+        pdesk_say "theme_assets_present=${_theme_assets:-0}"
+        pdesk_say "theme_files=${_theme_files:-0}"
+        pdesk_say "theme_background_link=$([ -e "$_dir/home/.local/state/omarchy/current/background" ] && echo present || echo absent)"
         "$BIN" session --runtime-dir "$_dir/run" --output-size 320x240 --presenter software --wm \
-            --theme /usr/share/omarchy/themes/tokyo-night/colors.toml > "$_dir/session.log" 2>&1 &
+            --theme /usr/share/omarchy/themes/tokyo-night/colors.toml \
+            --trusted-data-control /usr/bin/wl-copy --trusted-data-control /usr/bin/wl-paste \
+            > "$_dir/session.log" 2>&1 &
         _dpid=$!
         _i=0
         while [ "$_i" -lt 120 ]; do
@@ -2805,6 +3037,83 @@ UWSM_EOF
             wait "$_dpid" 2>/dev/null || true
             return 0
         fi
+        # D248: start the bounded external Hyprland IPC adapter and the pinned
+        # Omarchy Lua config adapter in the same Pikes session (reusing the
+        # established external adapter binaries; no authority reimplementation).
+        _hsig=pikes-compat-desktop
+        _hypr_pid=""
+        _hypr_ready=no
+        _hypr_query=no
+        _disp_method=none
+        if [ -x "$HYPR_BIN" ]; then
+            env -i \
+                PATH="$_dir/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
+                HOME="$_dir/home" XDG_RUNTIME_DIR="$_dir/run" \
+                "$HYPR_BIN" --runtime-dir "$_dir/run" --signature "$_hsig" \
+                --interval-ms 20 --log "$_dir/hypr-adapter.log" \
+                < /dev/null > "$_dir/hypr-adapter.out" 2>&1 &
+            _hypr_pid=$!
+            _i=0
+            while [ "$_i" -lt 100 ]; do
+                if [ -S "$_dir/run/hypr/$_hsig/.socket.sock" ] && [ -S "$_dir/run/hypr/$_hsig/.socket2.sock" ]; then
+                    _stv=$(env -i PATH="$_dir/bin:/usr/bin:/bin" HOME="$_dir/home" \
+                        XDG_RUNTIME_DIR="$_dir/run" HYPRLAND_INSTANCE_SIGNATURE="$_hsig" \
+                        "$_dir/bin/hyprctl" -j status 2>/dev/null | tr '\n' ' ' | head -c 120)
+                    case "$_stv" in *configProvider*) _hypr_ready=yes; break ;; esac
+                fi
+                kill -0 "$_hypr_pid" 2>/dev/null || break
+                sleep 0.1; _i=$((_i + 1))
+            done
+        fi
+        _hypr_sockets=no
+        if [ -S "$_dir/run/hypr/$_hsig/.socket.sock" ] && [ -S "$_dir/run/hypr/$_hsig/.socket2.sock" ]; then _hypr_sockets=yes; fi
+        pdesk_say "hypr_adapter_ready=$_hypr_ready sockets=$_hypr_sockets signature=$_hsig wait_tenths=$_i"
+        _lua_pid=""
+        _lua_ok=no
+        if [ -n "$LUA_BIN" ] && [ -x "$ADAPTER_BIN" ] && [ -f "$_dir/home/.config/hypr/hyprland.lua" ]; then
+            env -i \
+                PATH="$_dir/bin:/usr/share/omarchy/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
+                HOME="$_dir/home" XDG_CONFIG_HOME="$_dir/home/.config" \
+                XDG_STATE_HOME="$_dir/home/.local/state" XDG_CACHE_HOME="$_dir/home/.cache" \
+                XDG_DATA_HOME="$_dir/home/.local/share" XDG_RUNTIME_DIR="$_dir/run" \
+                WAYLAND_DISPLAY=wayland-0 XDG_CURRENT_DESKTOP=Hyprland \
+                OMARCHY_PATH=/usr/share/omarchy SHELL=/bin/sh LANG=C.UTF-8 LC_ALL=C.UTF-8 \
+                TMPDIR="$_dir/tmp" \
+                "$ADAPTER_BIN" --runtime-dir "$_dir/run" \
+                --config "$_dir/home/.config/hypr/hyprland.lua" --home "$_dir/home" \
+                --omarchy-path /usr/share/omarchy --lua "$LUA_BIN" --log "$_dir/lua-adapter.log" \
+                --lua-timeout-ms 3000 --config-mode trusted \
+                < /dev/null > "$_dir/lua-adapter.out" 2>&1 &
+            _lua_pid=$!
+            _i=0
+            while [ "$_i" -lt 150 ]; do
+                _lst="$("$BIN" ctl --runtime-dir "$_dir/run" status 2>/dev/null || true)"
+                if printf '%s\n' "$_lst" | grep -q '^bindings_installed=1' && \
+                        printf '%s\n' "$_lst" | grep -q '^bindings_mode=configured'; then
+                    _lua_ok=yes; break
+                fi
+                kill -0 "$_lua_pid" 2>/dev/null || break
+                sleep 0.1; _i=$((_i + 1))
+            done
+        fi
+        _lst="$("$BIN" ctl --runtime-dir "$_dir/run" status 2>/dev/null || true)"
+        _lcfg="$(printf '%s\n' "$_lst" | grep -E '^(bindings_mode|bindings_records|bindings_native|bindings_aliases|bindings_globals|bindings_installed|adapter_config_error)=' | tr '\n' ' ')"
+        pdesk_say "lua_adapter_configured=$_lua_ok wait_tenths=$_i config=${_lcfg:-missing}"
+        _hypr_sig_env="$_hsig"
+        pdesk_run() {
+            env -i \
+                PATH="$_dir/bin:/usr/share/omarchy/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
+                HOME="$_dir/home" XDG_RUNTIME_DIR="$_dir/run" \
+                XDG_CONFIG_HOME="$_dir/home/.config" XDG_CACHE_HOME="$_dir/home/.cache" \
+                XDG_DATA_HOME="$_dir/home/.local/share" XDG_STATE_HOME="$_dir/home/.local/state" \
+                XDG_DATA_DIRS="/usr/local/share:/usr/share" XDG_CURRENT_DESKTOP=Hyprland \
+                WAYLAND_DISPLAY=wayland-0 OMARCHY_PATH=/usr/share/omarchy \
+                QT_QPA_PLATFORM=wayland QT_QUICK_BACKEND=software QT_LOGGING_RULES="*.debug=false" \
+                NO_AT_BRIDGE=1 LANG=C.UTF-8 LC_ALL=C.UTF-8 TMPDIR="$_dir/tmp" SHELL=/bin/sh \
+                TERM=xterm-256color \
+                HYPRLAND_INSTANCE_SIGNATURE="$_hypr_sig_env" \
+                "$@"
+        }
         env -i \
             PATH="$_dir/bin:/usr/share/omarchy/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
             HOME="$_dir/home" XDG_RUNTIME_DIR="$_dir/run" \
@@ -2814,19 +3123,28 @@ UWSM_EOF
             WAYLAND_DISPLAY=wayland-0 OMARCHY_PATH=/usr/share/omarchy \
             QT_QPA_PLATFORM=wayland QT_QUICK_BACKEND=software QT_LOGGING_RULES="*.debug=false" \
             NO_AT_BRIDGE=1 LANG=C.UTF-8 LC_ALL=C.UTF-8 TMPDIR="$_dir/tmp" SHELL=/bin/sh \
+            TERM=xterm-256color HYPRLAND_INSTANCE_SIGNATURE="$_hypr_sig_env" \
             quickshell -n -p /usr/share/omarchy/shell > "$_dir/qs.out" 2> "$_dir/qs.err" &
         _qspid=$!
-        _i=0; _st=""
-        while [ "$_i" -lt 160 ]; do
+        _i=0; _st=""; _stable=0
+        while [ "$_i" -lt 200 ]; do
             kill -0 "$_qspid" 2>/dev/null || break
             _st="$("$BIN" ctl --runtime-dir "$_dir/run" status 2>/dev/null || true)"
             _lc="$(printf '%s\n' "$_st" | awk -F= '$1=="layer_count"{print $2; exit}')"
             _lm="$(printf '%s\n' "$_st" | awk -F= '$1=="layer_mapped"{print $2; exit}')"
-            if [ "$_lc" = "4" ] && [ "$_lm" = "4" ] && \
-                    printf '%s\n' "$_st" | grep -q '^global_shortcuts=46$'; then
-                break
-            fi
-            sleep 0.25; _i=$((_i + 1))
+            _gs0="$(printf '%s\n' "$_st" | awk -F= '$1=="global_shortcuts"{print $2; exit}')"
+            case "${_lc:-}" in
+                ''|*[!0-9]*) _stable=0 ;;
+                *)
+                    if [ "$_lc" -ge 4 ] && [ "${_lm:-0}" -ge 4 ] && [ "${_lm:-0}" -le "$_lc" ] && [ "${_gs0:-}" = "46" ]; then
+                        _stable=$((_stable + 1))
+                        if [ "$_stable" -ge 3 ]; then break; fi
+                    else
+                        _stable=0
+                    fi
+                    ;;
+            esac
+            sleep 0.2; _i=$((_i + 1))
         done
         _alive=no; kill -0 "$_qspid" 2>/dev/null && _alive=yes
         _lc="$(printf '%s\n' "$_st" | awk -F= '$1=="layer_count"{print $2; exit}')"
@@ -2837,17 +3155,28 @@ UWSM_EOF
         pdesk_say "shell_pid=$_qspid alive=$_alive wait_quarters=$_i"
         pdesk_say "layer_count=${_lc:-unknown} layer_mapped=${_lm:-unknown} global_shortcuts=${_gs:-unknown} usable_area=${_ua:-unknown}"
         pdesk_say "layer_layout=${_ll:-unknown}"
+        _th="$(printf '%s\n' "$_st" | grep -E '^(theme_background|theme_foreground|theme_accent|theme_source)=' | tr '\n' ' ')"
+        pdesk_say "authority_theme=${_th:-missing}"
         printf '%s\n' "$_st" > "$_dir/status-base.txt"
-        _ping="$(env -i \
-            PATH="$_dir/bin:/usr/share/omarchy/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
-            HOME="$_dir/home" XDG_RUNTIME_DIR="$_dir/run" \
-            XDG_CONFIG_HOME="$_dir/home/.config" XDG_CACHE_HOME="$_dir/home/.cache" \
-            XDG_DATA_HOME="$_dir/home/.local/share" XDG_STATE_HOME="$_dir/home/.local/state" \
-            XDG_DATA_DIRS="/usr/local/share:/usr/share" XDG_CURRENT_DESKTOP=Hyprland \
-            WAYLAND_DISPLAY=wayland-0 OMARCHY_PATH=/usr/share/omarchy \
-            QT_QPA_PLATFORM=wayland QT_QUICK_BACKEND=software QT_LOGGING_RULES="*.debug=false" \
-            NO_AT_BRIDGE=1 LANG=C.UTF-8 LC_ALL=C.UTF-8 TMPDIR="$_dir/tmp" SHELL=/bin/sh \
-            qs ipc -n -p /usr/share/omarchy/shell call -- shell ping 2>/dev/null | tr '\n' ' ' | head -c 160)"
+        "$BIN" ctl --runtime-dir "$_dir/run" omarchy-state > "$_dir/state-base.txt" 2>/dev/null || true
+        pdesk_say "state_layers=$(grep '^layer=' "$_dir/state-base.txt" 2>/dev/null | head -n 8 | tr '\n' ';' | cut -c1-1200)"
+        # D248: external Hyprland IPC query/command evidence through the real
+        # hyprctl shim (mirrors the guest reference queries).
+        _qmon=""; _qclients=""; _qws=""; _qmon_rc=1; _qclients_rc=1; _qws_rc=1
+        if [ "$_hypr_ready" = "yes" ]; then
+            if _qmon=$(env -i PATH="$_dir/bin:/usr/bin:/bin" HOME="$_dir/home" \
+                    XDG_RUNTIME_DIR="$_dir/run" HYPRLAND_INSTANCE_SIGNATURE="$_hsig" \
+                    "$_dir/bin/hyprctl" -j monitors 2>/dev/null); then _qmon_rc=0; fi
+            if _qclients=$(env -i PATH="$_dir/bin:/usr/bin:/bin" HOME="$_dir/home" \
+                    XDG_RUNTIME_DIR="$_dir/run" HYPRLAND_INSTANCE_SIGNATURE="$_hsig" \
+                    "$_dir/bin/hyprctl" -j clients 2>/dev/null); then _qclients_rc=0; fi
+            if _qws=$(env -i PATH="$_dir/bin:/usr/bin:/bin" HOME="$_dir/home" \
+                    XDG_RUNTIME_DIR="$_dir/run" HYPRLAND_INSTANCE_SIGNATURE="$_hsig" \
+                    "$_dir/bin/hyprctl" -j workspaces 2>/dev/null); then _qws_rc=0; fi
+        fi
+        if [ "$_qmon_rc" = "0" ] && [ "$_qclients_rc" = "0" ] && [ "$_qws_rc" = "0" ]; then _hypr_query=yes; fi
+        pdesk_say "hypr_queries=monitors_rc=$_qmon_rc clients_rc=$_qclients_rc workspaces_rc=$_qws_rc ok=$_hypr_query monitors_head=$(printf '%s' "$_qmon" | tr '\n' ' ' | head -c 160)"
+        _ping="$(pdesk_run qs ipc -n -p /usr/share/omarchy/shell call -- shell ping 2>/dev/null | tr '\n' ' ' | head -c 160)"
         pdesk_say "ipc_ping=${_ping:-empty}"
         env -i \
             PATH="$_dir/bin:/usr/share/omarchy/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
@@ -2858,7 +3187,7 @@ UWSM_EOF
             WAYLAND_DISPLAY=wayland-0 OMARCHY_PATH=/usr/share/omarchy \
             QT_QPA_PLATFORM=wayland QT_QUICK_BACKEND=software QT_LOGGING_RULES="*.debug=false" \
             NO_AT_BRIDGE=1 LANG=C.UTF-8 LC_ALL=C.UTF-8 TMPDIR="$_dir/tmp" SHELL=/bin/sh \
-            TERM=xterm-256color \
+            TERM=xterm-256color HYPRLAND_INSTANCE_SIGNATURE="$_hypr_sig_env" \
             foot --app-id=compat-shell-foot --title=compat-shell-foot -e /bin/sh -c 'sleep 30' \
             > "$_dir/foot.log" 2>&1 &
         _fpid=$!
@@ -2875,8 +3204,19 @@ UWSM_EOF
         pdesk_say "foot_pid=$_fpid mapped=$_fmap wait_tenths=$_i client_count=${_cc:-unknown}"
         _wsa="$(printf '%s\n' "$_st" | awk -F= '$1=="workspace"{print $2; exit}')"
         pdesk_say "workspace_before=${_wsa:-unknown}"
-        _disp="$("$BIN" ctl --runtime-dir "$_dir/run" omarchy-workspace 2 2>&1 | tr '\n' ' ' | head -c 160)"
-        pdesk_say "dispatch_workspace2=${_disp:-empty}"
+        _disp=""
+        _disp_method=none
+        if [ "$_hypr_ready" = "yes" ]; then
+            _disp=$(env -i PATH="$_dir/bin:/usr/bin:/bin" HOME="$_dir/home" \
+                XDG_RUNTIME_DIR="$_dir/run" HYPRLAND_INSTANCE_SIGNATURE="$_hsig" \
+                "$_dir/bin/hyprctl" dispatch 'hl.dsp.focus({ workspace = "2" })' 2>&1 | tr '\n' ' ' | sed 's/[[:space:]]*$//' | head -c 160)
+            if [ "$_disp" = "ok" ]; then _disp_method=hyprctl-shim; fi
+        fi
+        if [ "$_disp_method" != "hyprctl-shim" ]; then
+            _disp="$("$BIN" ctl --runtime-dir "$_dir/run" omarchy-workspace 2 2>&1 | tr '\n' ' ' | head -c 160)"
+            _disp_method=native-ctl
+        fi
+        pdesk_say "dispatch_workspace2=${_disp:-empty} method=$_disp_method"
         _i=0; _wsa=""
         while [ "$_i" -lt 80 ]; do
             _st="$("$BIN" ctl --runtime-dir "$_dir/run" status 2>/dev/null || true)"
@@ -2888,6 +3228,145 @@ UWSM_EOF
         _cc="$(printf '%s\n' "$_st" | awk -F= '$1=="wm_windows"{print $2; exit}')"
         pdesk_say "workspace_after=${_wsa:-unknown} workspace_count=${_wsc:-unknown} client_count_after=${_cc:-unknown}"
         printf '%s\n' "$_st" > "$_dir/status-after.txt"
+        # D248: sample the real software output frame pixels for the pinned
+        # active theme colors (XRGB8888 slots after the 64-byte header).
+        _last_phash=""
+        pdesk_frame_pixels() {
+            _lbl=$1
+            _frame="$_dir/run/headless-0.frame"
+            _last_phash=""
+            if [ ! -f "$_frame" ]; then
+                pdesk_say "pixels_${_lbl}=unavailable"
+                return 0
+            fi
+            _slot=$(od -An -tu1 -j 36 -N 1 "$_frame" 2>/dev/null | tr -d ' ')
+            case "$_slot" in
+                0|1)
+                    _off=$((64 + _slot * 307200))
+                    _stats=$(od -An -tu1 -v -j "$_off" -N 307200 "$_frame" 2>/dev/null | awk '
+                      {
+                        for (i = 1; i <= NF; i++) {
+                          v[n] = $i; n++
+                          if (n == 4) {
+                            b = v[0] + 0; g = v[1] + 0; r = v[2] + 0
+                            total++
+                            if (r == 26 && g == 27 && b == 38) bg++
+                            if (r == 16 && g == 19 && b == 21) defbg++
+                            if (r == 169 && g == 177 && b == 214) fg++
+                            if (r == 122 && g == 162 && b == 247) accent++
+                            n = 0
+                          }
+                        }
+                      }
+                      END { printf "%d %d %d %d %d", total, bg + 0, defbg + 0, fg + 0, accent + 0 }
+                    ')
+                    set -- $_stats
+                    _last_phash=$(dd if="$_frame" bs=64 skip=$((_off / 64)) count=4800 2>/dev/null | sha256sum | awk '{print $1}')
+                    pdesk_say "pixels_${_lbl}=ok slot=$_slot total=${1:-0} theme_bg=${2:-0} default_bg=${3:-0} theme_fg=${4:-0} theme_accent=${5:-0} hash=$_last_phash"
+                    ;;
+                *) pdesk_say "pixels_${_lbl}=unavailable" ;;
+            esac
+        }
+        _base_lc="${_lc:-0}"
+        _base_lm="${_lm:-0}"
+        pdesk_frame_pixels ws2_base
+        _ws2_hash="$_last_phash"
+        _seq_pre=$(printf '%s\n' "$_st" | awk -F= '$1=="presented_seq"{print $2; exit}')
+        if pdesk_run qs ipc -n -p /usr/share/omarchy/shell call -- shell toggle omarchy.menu '{"menu":"root"}' > "$_dir/menu-open.out" 2> "$_dir/menu-open.err"; then _open_rc=0; else _open_rc=$?; fi
+        pdesk_say "menu_open_ipc_exit=$_open_rc err=$(head -c 160 "$_dir/menu-open.err" 2>/dev/null | tr '\n' ' ')"
+        _mw=0; _menu_present=no; _menu_entry=""
+        while [ "$_mw" -lt 80 ]; do
+            _st="$("$BIN" ctl --runtime-dir "$_dir/run" status 2>/dev/null || true)"
+            _mcount="$(printf '%s\n' "$_st" | awk -F= '$1=="layer_count"{print $2; exit}')"
+            _mmapped="$(printf '%s\n' "$_st" | awk -F= '$1=="layer_mapped"{print $2; exit}')"
+            case "${_mcount:-}" in
+                ''|*[!0-9]*) ;;
+                *)
+                    if [ "$_mcount" -gt "$_base_lc" ] && [ "${_mmapped:-0}" -gt "$_base_lm" ] 2>/dev/null; then
+                        _menu_present=yes
+                        _menu_entry=$(printf '%s\n' "$_st" | awk -F= '$1=="layer_layout"{print $2}' | tr ';' '\n' | tail -n1)
+                        break
+                    fi
+                    ;;
+            esac
+            kill -0 "$_qspid" 2>/dev/null || break
+            sleep 0.1; _mw=$((_mw + 1))
+        done
+        pdesk_say "menu_open_layer=$_menu_present wait_tenths=$_mw entry=${_menu_entry:-none}"
+        if [ "$_menu_present" = yes ]; then
+            _sw=0
+            while [ "$_sw" -lt 30 ]; do
+                _st="$("$BIN" ctl --runtime-dir "$_dir/run" status 2>/dev/null || true)"
+                _seq_now=$(printf '%s\n' "$_st" | awk -F= '$1=="presented_seq"{print $2; exit}')
+                case "${_seq_now:-}" in ''|*[!0-9]*) ;; *) if [ "$_seq_now" -gt "${_seq_pre:-0}" ]; then break; fi ;; esac
+                sleep 0.1; _sw=$((_sw + 1))
+            done
+            sleep 0.2
+        fi
+        pdesk_frame_pixels menu_open
+        _menu_open_hash="$_last_phash"
+        _menu_changed=no
+        if [ -n "$_menu_open_hash" ] && [ -n "$_ws2_hash" ] && [ "$_menu_open_hash" != "$_ws2_hash" ]; then _menu_changed=yes; fi
+        pdesk_say "menu_open_changed=$_menu_changed hash=${_menu_open_hash:-none}"
+        _seq_pre=$(printf '%s\n' "$_st" | awk -F= '$1=="presented_seq"{print $2; exit}')
+        if pdesk_run qs ipc -n -p /usr/share/omarchy/shell call -- shell hide omarchy.menu > "$_dir/menu-hide.out" 2> "$_dir/menu-hide.err"; then _hide_rc=0; else _hide_rc=$?; fi
+        pdesk_say "menu_hide_ipc_exit=$_hide_rc err=$(head -c 160 "$_dir/menu-hide.err" 2>/dev/null | tr '\n' ' ')"
+        _mw=0; _menu_gone=no
+        while [ "$_mw" -lt 80 ]; do
+            _st="$("$BIN" ctl --runtime-dir "$_dir/run" status 2>/dev/null || true)"
+            _mcount="$(printf '%s\n' "$_st" | awk -F= '$1=="layer_count"{print $2; exit}')"
+            _mmapped="$(printf '%s\n' "$_st" | awk -F= '$1=="layer_mapped"{print $2; exit}')"
+            if [ "${_mcount:-x}" = "$_base_lc" ] && [ "${_mmapped:-x}" = "$_base_lm" ]; then _menu_gone=yes; break; fi
+            kill -0 "$_qspid" 2>/dev/null || break
+            sleep 0.1; _mw=$((_mw + 1))
+        done
+        pdesk_say "menu_hide_layer_gone=$_menu_gone wait_tenths=$_mw"
+        if [ "$_menu_gone" = yes ]; then
+            _sw=0
+            while [ "$_sw" -lt 30 ]; do
+                _st="$("$BIN" ctl --runtime-dir "$_dir/run" status 2>/dev/null || true)"
+                _seq_now=$(printf '%s\n' "$_st" | awk -F= '$1=="presented_seq"{print $2; exit}')
+                case "${_seq_now:-}" in ''|*[!0-9]*) ;; *) if [ "$_seq_now" -gt "${_seq_pre:-0}" ]; then break; fi ;; esac
+                sleep 0.1; _sw=$((_sw + 1))
+            done
+            sleep 0.2
+        fi
+        pdesk_frame_pixels menu_closed
+        _menu_closed_hash="$_last_phash"
+        _menu_restored=no
+        if [ -n "$_menu_closed_hash" ] && [ -n "$_ws2_hash" ] && [ "$_menu_closed_hash" = "$_ws2_hash" ]; then _menu_restored=yes; fi
+        pdesk_say "menu_hide_restored=$_menu_restored hash=${_menu_closed_hash:-none}"
+        _menu_alive=no; kill -0 "$_qspid" 2>/dev/null && _menu_alive=yes
+        pdesk_say "menu_shell_alive=$_menu_alive"
+        # D248: real wl-copy/wl-paste roundtrip with the trusted data-control
+        # allowlist; the unmodified stock shell clipboard watcher can also
+        # capture it into the stock history file.
+        _pclip_ok=no; _pclip_history=no; _pclip_wait=0
+        if [ -x /usr/bin/wl-copy ] && [ -x /usr/bin/wl-paste ]; then
+            _pclip_payload="pikes-pikes-clipboard-d248"
+            printf '%s' "$_pclip_payload" | pdesk_run /usr/bin/wl-copy --type text/plain > "$_dir/clip-copy.log" 2>&1 || true
+            _got=""
+            while [ "$_pclip_wait" -lt 40 ]; do
+                _got=$(pdesk_run /usr/bin/wl-paste --no-newline 2>/dev/null | head -c 120)
+                if [ "$_got" = "$_pclip_payload" ]; then _pclip_ok=yes; break; fi
+                sleep 0.25; _pclip_wait=$((_pclip_wait + 1))
+            done
+            _hw=0
+            while [ "$_hw" -lt 40 ]; do
+                if [ -f "$_dir/home/.local/state/omarchy/clipboard-history.json" ] && \
+                        grep -q "$_pclip_payload" "$_dir/home/.local/state/omarchy/clipboard-history.json" 2>/dev/null; then
+                    _pclip_history=yes; break
+                fi
+                sleep 0.25; _hw=$((_hw + 1))
+            done
+            pdesk_run /usr/bin/wl-copy --clear >/dev/null 2>&1 || true
+            pdesk_say "clipboard_roundtrip=$_pclip_ok wait_quarters=$_pclip_wait stock_history_captured=$_pclip_history history_wait_quarters=$_hw"
+            pdesk_say "clipboard_copy_log=$(head -c 160 "$_dir/clip-copy.log" 2>/dev/null | tr '\n' ' ')"
+        else
+            pdesk_say "clipboard_roundtrip=no_tools"
+        fi
+        _theme_failed=$(cat "$_dir/qs.out" "$_dir/qs.err" 2>/dev/null | grep -c 'theme.name failed' || true)
+        pdesk_say "theme_name_failed=${_theme_failed:-0}"
         XDG_RUNTIME_DIR="$_dir/run" WAYLAND_DISPLAY=wayland-0 timeout 8 wayland-info > "$_dir/wayland-info.txt" 2>"$_dir/wayland-info.err" || true
         pdesk_say "stderr_head=$(head -c 1000 "$_dir/qs.err" 2>/dev/null | tr '\n' ' ')"
         pdesk_say "stdout_head=$(head -c 1000 "$_dir/qs.out" 2>/dev/null | tr '\n' ' ')"
@@ -2898,6 +3377,8 @@ UWSM_EOF
         _qgone=yes; kill -0 "$_qspid" 2>/dev/null && _qgone=no
         kill -9 "$_qspid" 2>/dev/null || true
         wait "$_qspid" 2>/dev/null || true
+        [ -n "$_lua_pid" ] && kill "$_lua_pid" 2>/dev/null || true
+        [ -n "$_hypr_pid" ] && kill "$_hypr_pid" 2>/dev/null || true
         pdesk_say "stopped=$_qgone"
         "$BIN" ctl --runtime-dir "$_dir/run" quit >/dev/null 2>&1 || true
         sleep 0.3
@@ -2905,17 +3386,31 @@ UWSM_EOF
         wait "$_dpid" 2>/dev/null || true
         cp "$_dir/status-base.txt" "$OUT/pikes-desktop-status-base.txt" 2>/dev/null || true
         cp "$_dir/status-after.txt" "$OUT/pikes-desktop-status-after.txt" 2>/dev/null || true
+        cp "$_dir/state-base.txt" "$OUT/pikes-desktop-state-base.txt" 2>/dev/null || true
         cp "$_dir/adapter-once.txt" "$OUT/pikes-desktop-adapter-once.txt" 2>/dev/null || true
         cp "$_dir/qs.out" "$OUT/pikes-desktop-qs.out" 2>/dev/null || true
         cp "$_dir/qs.err" "$OUT/pikes-desktop-qs.err" 2>/dev/null || true
+        cp "$_dir/lua-adapter.log" "$OUT/pikes-desktop-lua-adapter.log" 2>/dev/null || true
+        cp "$_dir/hypr-adapter.log" "$OUT/pikes-desktop-hypr-adapter.log" 2>/dev/null || true
+        cp "$_dir/home/.local/state/omarchy/clipboard-history.json" "$OUT/pikes-desktop-clipboard-history.json" 2>/dev/null || true
         _ds_shell=unknown
-        if [ "$_alive" = yes ] && [ "${_lc:-0}" = "4" ] && [ "${_lm:-0}" = "4" ]; then
+        if [ "$_alive" = yes ] && [ "${_lc:-0}" -ge 4 ] 2>/dev/null && [ "${_lm:-0}" -ge 4 ] 2>/dev/null; then
             case "${_gs:-0}" in ''|*[!0-9]*) _gs=0 ;; esac
             if [ "$_gs" -ge 40 ]; then _ds_shell="verified:displayed:pikes-stock-omarchy-shell"; fi
         fi
         if [ "$_ds_shell" = unknown ]; then _ds_shell="unverified:pikes_stock_shell_not_displayed"; fi
         _fmap_obs=unknown
         case "$_fmap" in yes|no) _fmap_obs="$_fmap" ;; esac
+        _cfg_obs=unknown
+        if [ "$_lua_ok" = yes ]; then _cfg_obs="verified:accepted:pikes-lua-adapter-pinned-omarchy-config"; fi
+        _surface_obs=unknown
+        if [ "$_hypr_ready" = yes ] && [ "$_hypr_sockets" = yes ]; then _surface_obs="verified:available:pikes-compat-hypr-socket1+socket2"; fi
+        _hyprctl_obs=unknown
+        if [ "$_hypr_query" = yes ] && [ "$_disp_method" = hyprctl-shim ] && [ "$_disp" = ok ]; then
+            _hyprctl_obs="verified:query_works:pikes-compat-hypr-shim"
+        fi
+        _clip_obs=unknown
+        if [ "$_pclip_ok" = yes ]; then _clip_obs="verified:transfer_works:wl-copy-wl-paste-roundtrip"; fi
         {
             printf 'schema=compat-observation/2\n'
             printf 'role=pikes\n'
@@ -2938,11 +3433,11 @@ UWSM_EOF
             printf 'workspace.active=%s\n' "$(printf '%s' "${_wsa:-}" | grep -Eq '^[0-9]+$' && printf '%s' "$_wsa" || printf unknown)"
             printf 'client.count=%s\n' "$(printf '%s' "${_cc:-}" | grep -Eq '^[0-9]+$' && printf '%s' "$_cc" || printf unknown)"
             printf 'client.foot.mapped=%s\n' "$_fmap_obs"
-            printf 'config.accepted=unknown\n'
+            printf 'config.accepted=%s\n' "$_cfg_obs"
             printf 'layer.waybar.mapped=unknown\n'
-            printf 'ipc.surface=unknown\n'
-            printf 'ipc.hyprctl=unknown\n'
-            printf 'behavior.clipboard.transfer=unknown\n'
+            printf 'ipc.surface=%s\n' "$_surface_obs"
+            printf 'ipc.hyprctl=%s\n' "$_hyprctl_obs"
+            printf 'behavior.clipboard.transfer=%s\n' "$_clip_obs"
             printf 'behavior.subsurface.composition=unknown\n'
             printf 'behavior.global_shortcuts.workflow=unknown\n'
             printf 'behavior.focus_grab.interaction=unknown\n'
@@ -3045,6 +3540,23 @@ run_all() {
         grep -q '^behavior.layer_shell.stock_shell=verified:displayed:' "$OUT/guest/desktop-observation.txt" 2>/dev/null && _dsk_ref_displayed=yes
         grep -q '^behavior.layer_shell.stock_shell=verified:displayed:' "$OUT/pikes-desktop-observation.txt" 2>/dev/null && _dsk_pks_displayed=yes
     fi
+    _gr() { awk -v k="$1" 'index($0, k "=") == 1 { print substr($0, length(k) + 2); exit }' "$OUT/guest/result.txt" 2>/dev/null || true; }
+    _pe() { awk -v p="PIKES-COMPAT: pikes_desktop_$1=" 'index($0, p) == 1 { print substr($0, length(p) + 1); exit }' "$OUT/pikes-desktop-evidence.txt" 2>/dev/null || true; }
+    _pfield() { printf '%s' "$1" | tr ' ' '\n' | awk -F= -v k="$2" '$1 == k { print $2; exit }'; }
+    _pfirst() { printf '%s' "$1" | awk '{ print $1 }'; }
+    _dsk_theme_ref="state_$(_gr desktop_theme_state):name_$(_gr desktop_theme_name):assets_$(_gr desktop_theme_assets_present):name_failed_$(_gr desktop_theme_name_failed):colors_sha256_$(_gr desktop_theme_colors_sha256)"
+    _dsk_theme_pks="state_$(_pe theme_state):name_$(_pe theme_name):assets_$(_pe theme_assets_present):name_failed_$(_pe theme_name_failed):colors_sha256_$(_pe theme_colors_sha256)"
+    _dsk_pix_ref="ws2_theme_bg_$(_gr desktop_pixels_ws2_theme_bg):ws2_default_bg_$(_gr desktop_pixels_ws2_default_bg):menu_theme_bg_$(_gr desktop_pixels_menu_open_theme_bg):menu_default_bg_$(_gr desktop_pixels_menu_open_default_bg):menu_theme_fg_$(_gr desktop_pixels_menu_open_theme_fg):menu_theme_accent_$(_gr desktop_pixels_menu_open_theme_accent)"
+    _dsk_pix_pks_line="$(_pe pixels_ws2_base)"
+    _dsk_pix_pks_menu_line="$(_pe pixels_menu_open)"
+    _dsk_pix_pks="ws2_theme_bg_$(_pfield "$_dsk_pix_pks_line" theme_bg):ws2_default_bg_$(_pfield "$_dsk_pix_pks_line" default_bg):menu_theme_bg_$(_pfield "$_dsk_pix_pks_menu_line" theme_bg):menu_default_bg_$(_pfield "$_dsk_pix_pks_menu_line" default_bg):menu_theme_fg_$(_pfield "$_dsk_pix_pks_menu_line" theme_fg):menu_theme_accent_$(_pfield "$_dsk_pix_pks_menu_line" theme_accent)"
+    _dsk_menu_ref="open_$(_gr desktop_menu_open_layer):changed_$(_gr desktop_menu_open_changed):hide_gone_$(_gr desktop_menu_hide_layer_gone):restored_$(_gr desktop_menu_hide_restored)"
+    _dsk_menu_pks="open_$(_pfirst "$(_pe menu_open_layer)"):changed_$(_pfirst "$(_pe menu_open_changed)"):hide_gone_$(_pfirst "$(_pe menu_hide_layer_gone)"):restored_$(_pfirst "$(_pe menu_hide_restored)")"
+    _dsk_clip_ref="roundtrip_$(_gr desktop_clipboard_roundtrip):stock_history_file_$(_gr desktop_clipboard_stock_history_file):helpers_setpriv_$(_gr desktop_clipboard_helper_setpriv)_perl_$(_gr desktop_clipboard_helper_perl)_jq_$(_gr desktop_clipboard_helper_jq)"
+    _dsk_clip_pks_line="$(_pe clipboard_roundtrip)"
+    _dsk_clip_pks="roundtrip_$(_pfirst "$_dsk_clip_pks_line"):stock_history_$(_pfield "$_dsk_clip_pks_line" stock_history_captured)"
+    _dsk_hypr_line="$(_pe hypr_adapter_ready)"
+    _dsk_disp_line="$(_pe dispatch_workspace2)"
     if [ "$_real" = "yes" ]; then
         if [ "$_dsk_ref_displayed" = "yes" ]; then
             _scope=guest-qemu-tcg-llvmpipe-virtio-gpu-vkms-real-pinned-hyprland-plus-real-unmodified-omarchy-quickshell-desktop-workflow-plus-pikes-lab-no-physical-gpu
@@ -3078,6 +3590,16 @@ run_all() {
         printf 'desktop_comparison_summary=%s\n' "$_dsk_summary"
         printf 'desktop_reference_stock_shell_displayed=%s\n' "$_dsk_ref_displayed"
         printf 'desktop_pikes_stock_shell_displayed=%s\n' "$_dsk_pks_displayed"
+        printf 'desktop_theme_reference=%s\n' "$_dsk_theme_ref"
+        printf 'desktop_theme_pikes=%s\n' "$_dsk_theme_pks"
+        printf 'desktop_theme_pixels_reference=%s\n' "$_dsk_pix_ref"
+        printf 'desktop_theme_pixels_pikes=%s\n' "$_dsk_pix_pks"
+        printf 'desktop_menu_reference=%s\n' "$_dsk_menu_ref"
+        printf 'desktop_menu_pikes=%s\n' "$_dsk_menu_pks"
+        printf 'desktop_clipboard_reference=%s\n' "$_dsk_clip_ref"
+        printf 'desktop_clipboard_pikes=%s\n' "$_dsk_clip_pks"
+        printf 'desktop_wallpaper_assets=absent_pinned_sparse_fixture_colors_toml_only\n'
+        printf 'desktop_pikes_external_adapters=hypr_%s:sockets_%s:lua_%s:dispatch_%s\n' "$(_pfirst "$_dsk_hypr_line")" "$(_pfield "$_dsk_hypr_line" sockets)" "$(_pfirst "$(_pe lua_adapter_configured)")" "$(_pfield "$_dsk_disp_line" method)"
         printf 'classification_manifest=%s\n' "$MANIFEST_REL"
         printf 'release_gate=separate_command_compat-gate_not_run_by_diagnostic_all\n'
         printf 'evidence_scope=%s\n' "$_scope"

@@ -20222,3 +20222,101 @@ Omarchy edit, no diagnose schema change (`field_count=76`), no minification.
   fabricating observation keys; safety limits are raised to fit staging; or
   the existing guest/reference/pikes observations or compatibility gate are
   weakened.
+
+## D248 — Extend the stock Omarchy desktop differential workflow with active theme state, real shell menu/clipboard and Pikes external adapters (D242 §C/D)
+
+- **Decision.** Extend the existing bounded `compat-court` guest and Pikes
+  desktop workflow in place (no parallel framework, no new dependency and no
+  Rust/C source, test, budget or gate change). Both sides now activate the
+  real pinned tokyo-night Omarchy theme state in the private home
+  (`~/.local/state/omarchy/current/theme/colors.toml` + `theme.name`, the
+  layout `omarchy-theme-set` stages), exercise the real unmodified shell's
+  own Quickshell IPC menu overlay (`shell toggle/hide omarchy.menu`), perform
+  a real `wl-copy`/`wl-paste` clipboard roundtrip, and capture rendered-frame
+  pixel counts for the exact theme colors. Wallpaper assets are absent from
+  the pinned sparse fixture (24 `colors.toml` files, 0 non-`colors.toml`
+  files, no `backgrounds/`); no background link or asset is invented and the
+  absence is recorded as the exact blocker.
+- **Guest reference additions.** `run_guest` stages the pinned
+  `wl-copy`/`wl-paste` and `png2pnm` binaries plus their closures into the
+  existing read-only runtime share (no new package pin). The guest
+  `omarchy_shell_probe` sets up the active theme state, converts real `grim`
+  frames through `png2pnm` to count exact theme/default background, foreground
+  and accent pixels, opens and hides the stock `omarchy-menu` overlay through
+  the unmodified shell's own `qs ipc` target (recording namespace/geometry,
+  changed frame and restored hide), and runs the clipboard roundtrip under
+  real Hyprland. It also records the stock clipboard plugin helper presence
+  honestly (history file present; `setpriv` present; `perl`/`jq` missing in
+  the BusyBox initramfs, so plugin history capture is not claimed in the
+  guest).
+- **Pikes additions.** `pikes_desktop_workflow` now starts the established
+  external `pikes-compat-hypr` adapter and the external pinned-Lua
+  `pikes-compat-lua` Omarchy-config adapter in the same Pikes session, sets
+  `HYPRLAND_INSTANCE_SIGNATURE` for the unmodified shell, uses the real
+  `hyprctl` shim for `monitors`/`clients`/`workspaces` queries and the
+  workspace-2 dispatch, passes the explicit `--trusted-data-control`
+  allowlist for `wl-copy`/`wl-paste`, activates the same theme state, and
+  records shell layer/usable-area geometry, menu open/hide, output-frame
+  theme pixel counts, clipboard roundtrip and stock clipboard history
+  capture. With the Hyprland IPC adapter the stock shell now maps the same
+  five layers as the guest (`omarchy-background`, `omarchy-bar-mist`,
+  `omarchy-bar`, `omarchy-dock`, `omarchy-notifications`; usable area
+  `0,26,320,214`).
+- **Measured artifact (`compat-court-1798738981`, `--mode all` PASS).**
+  `harness_self_test=PASS`, `reference_container=BLOCKED` (unchanged no
+  DRM/seat), `reference_guest=RAN`, `real_hyprland_executed=yes`,
+  `pikes_observation=PASS`, `dwindle_reference_compare=matched=15
+  mismatched=0 missing=0`. Both sides report active `tokyo-night` theme with
+  identical `colors.toml` sha256
+  `9e7514595504edc9fef2c0ad2cfef93802eb16059c8aed136fb9fda2c489a790`,
+  `assets_present=0`, `theme.name failed=0`. Guest menu overlay opened via
+  real shell IPC (`omarchy-menu` at `0,0 320x240`, frame changed yes, hide
+  layer gone yes, hide restored yes, shell alive yes); Pikes menu overlay
+  entered the layer stack at `320x240` with namespace length 12 (menu overlay
+  mapped), changed the output and restored the exact baseline hash on hide.
+  Menu-open theme pixel counts: guest `theme_bg=46324 theme_fg=2111
+  accent=46 default_bg=0`; Pikes `theme_bg=59674 theme_fg=2111 accent=46
+  default_bg=0` (foreground/accent counts identical; background differs
+  because the Pikes authority paints the theme background under a shell
+  layer whose guest wallpaper asset is absent — reported, not claimed as
+  visual parity). Workspace-2 background theme pixels: guest `0`, Pikes
+  `75349`. Clipboard roundtrip succeeded on both sides (guest helper gaps:
+  `perl`/`jq` missing; Pikes stock history captured `yes`).
+- **Comparison.** Separate `compat-observation/2` desktop files remain the
+  only inputs to `desktop-compare.txt`; manifest-classified observed rows
+  now include four additional MATCH outcomes
+  (`config.accepted`, `ipc.surface`, `ipc.hyprctl`,
+  `behavior.clipboard.transfer`) plus the existing stock-shell, workspace,
+  client and foot rows: `desktop_comparison_summary=rows=88 match=26 diff=56
+  unknown=6 architectural_difference=0` (D247 was match=22/unknown=10).
+  `workspace.count` remains DIFF (2 reference vs 10 Pikes) and
+  `behavior.global_shortcuts.workflow`, `behavior.focus_grab.interaction`,
+  `behavior.night_light.color_adjust`,
+  `behavior.subsurface.composition` and `layer.waybar.mapped` remain UNKNOWN
+  (no global-shortcut trigger/input/seat). Standard comparator stays
+  `rows=88 match=21 diff=59 unknown=7 architectural_difference=1`; no
+  manifest, comparator, gate or self-test change.
+- **Non-claims and remaining gaps.** Direct shell launch only (not
+  `omarchy-launch-shell`/uwsm/systemd); no stock D-Bus/PipeWire/
+  NetworkManager/UPower/polkit/PAM/systemd services; no wallpaper assets,
+  background image or theme-switch assets (sparse fixture blocker); no
+  guest stock clipboard history plugin capture (BusyBox initramfs lacks
+  `perl`/`jq`); no global-shortcut trigger, virtual input/seat/login or
+  physical GPU/DRM; no visual/pixel differential parity or full stock
+  desktop certification; Atlas remains **0 Verified parity** and inventory
+  43 Implemented / 8 Partial / 14 Missing (3 Environment blocked).
+- **Validation (bounded lab; no host cargo/tests/Python).**
+  `doctor-1798738634` PASS; `sh -n` inside lab `shell-1798738631`,
+  `shell-1798738807`, `shell-1798738980` PASS; `compat-court --mode guest`
+  `compat-court-1798738637` PASS (`result=RAN`, 127 s); `compat-court --mode
+  pikes` `compat-court-1798738777`/`-1798738809` PASS; final
+  `compat-court --mode all` `compat-court-1798738981` PASS (141 s, container
+  peak `2,433,785,856 B`, `oom_kill=0`, swap 0, 2 CPUs, 256 PIDs, pids peak
+  96); `git diff --check` clean. Guest bounds unchanged (1024 MiB / 2 CPU /
+  420 s); no guard bypass.
+- **Reverse if:** the desktop workflow stops running the real unmodified
+  shell or reports a match for an unmeasured row; theme/menu/clipboard
+  outcomes are fabricated or background/wallpaper assets are invented; the
+  external adapters are bypassed by reimplementing their behaviour in the
+  authority; or safety limits or the existing comparator/gate/self-test are
+  weakened.

@@ -18840,3 +18840,114 @@ no host devices, no Python). Artifacts are fresh under `lab/artifacts/`.
   certification, and **0 Verified parity**; consumer inventory counts remain
   43 Implemented / 8 Partial / 14 Missing (3 Environment blocked). The guest
   is disposable QEMU TCG/llvmpipe software-headless 320x240.
+
+## D248 — Extended stock Omarchy desktop workflow: theme state, menu/clipboard and Pikes external adapters
+
+- **Changes.** `lab/compat_court.sh` only (docs updated separately; no
+  C/Rust source, dependency, test, budget or gate rule changed). Guest
+  staging adds the pinned image's existing `wl-copy`, `wl-paste` and
+  `png2pnm` binaries/closures. The guest `omarchy_shell_probe` activates the
+  pinned tokyo-night theme state, converts real `grim` frames to count exact
+  theme pixels, opens/hides the real stock `omarchy-menu` overlay through the
+  unmodified shell's own `qs ipc` target, and runs a real
+  `wl-copy`/`wl-paste` clipboard roundtrip, recording helper presence
+  honestly. `run_pikes` `pikes_desktop_workflow` now stages the same theme
+  state and pinned Omarchy Lua config, starts the external
+  `pikes-compat-hypr` and `pikes-compat-lua` adapters, sets
+  `HYPRLAND_INSTANCE_SIGNATURE` for the unmodified shell, uses the real
+  `hyprctl` shim for queries and workspace dispatch, passes explicit
+  `--trusted-data-control` allowlist paths, and records output-frame theme
+  pixels, menu open/hide, clipboard roundtrip and stock clipboard history
+  capture. `--mode all` summary adds the measured theme/menu/clipboard/
+  wallpaper-asset/adapters lines; existing observations, comparator, gate
+  and self-test are unchanged.
+- **Commands actually run (bounded lab; no host cargo/tests/Python; all
+  oom_kill=0, swap 0, 2 CPUs, 256 PIDs).** `./lab/run doctor`
+  (`doctor-1798738634`) **PASS**; script syntax
+  `./lab/run shell -- sh -n /pikes/lab/compat_court.sh`
+  (`shell-1798738631`, `-1798738807`, `-1798738980`) **PASS**; intermediate
+  `./lab/run compat-court --mode guest` (`compat-court-1798738637`) **PASS**
+  (`result=RAN`, 127 s, oom_kill=0); `./lab/run compat-court --mode pikes`
+  (`compat-court-1798738777`, `-1798738809`) **PASS** (16 s/17 s); final
+  `./lab/run compat-court --mode all` (`compat-court-1798738981`) **PASS**
+  (141 s, container peak `2,433,785,856 B`, `oom_kill=0`, swap 0, pids peak
+  96); `git diff --check` clean.
+- **Guest workflow result (`compat-court-1798738981`).** Real pinned
+  Hyprland 0.57.2 + real unmodified Omarchy shell (Quickshell 0.3.2) under
+  pinned Omarchy config: `reference_container=BLOCKED` (unchanged no
+  DRM/seat), `reference_guest=RAN`, `real_hyprland_executed=yes`,
+  `harness_self_test=PASS`. Theme state `active`, name `tokyo-night`,
+  colors sha256
+  `9e7514595504edc9fef2c0ad2cfef93802eb16059c8aed136fb9fda2c489a790`,
+  `theme_files=24`, `theme_assets_present=0`, `background_link=absent`,
+  `theme.name failed=0`. Real shell IPC menu: `open_ipc_exit=0`, layer
+  namespace `omarchy-menu` present at `x=0,y=0,w=320,h=240`, frame changed
+  `yes`, hide IPC exit 0, hide layer gone `yes`, hide frame restored `yes`,
+  shell alive `yes`. Clipboard roundtrip `yes`
+  (`wl-copy --type text/plain` -> `wl-paste --no-newline` exact payload);
+  stock clipboard history file present, helper presence `setpriv=present`,
+  `perl=missing`, `jq=missing` (plugin history capture NOT claimed). Theme
+  pixels via staged `png2pnm`: workspace-2 `theme_bg=0 default_bg=0
+  theme_fg=429 accent=0`; menu-open `theme_bg=46324 default_bg=0
+  theme_fg=2111 accent=46`. Workspace 1 -> 2 via Hyprland dispatch,
+  one foot client, workspaces 2, five layer namespaces/geometries unchanged
+  from D247.
+- **Pikes workflow result (`compat-court-1798738981`).** Real unmodified
+  shell mapped `layer_count=5 layer_mapped=5` with usable area
+  `0,26,320,214`, 46 global shortcuts; `omarchy-state` layers decode to the
+  same five namespaces (`omarchy-bar` 0,0 320x26 layer 2;
+  `omarchy-bar-mist` 0,0 320x39 layer 1; `omarchy-background` 0,0 320x240
+  layer 0; `omarchy-dock` 0,33 320x207 layer 2; `omarchy-notifications`
+  -79,0 399x240 layer 2). External adapters: `pikes-compat-hypr` ready
+  (`sockets=yes`), `pikes-compat-lua` configured
+  (`adapter_config_error=-`, `bindings_mode=configured records=232 native=86
+  aliases=95 globals=51`), real `hyprctl` shim queries
+  monitors/clients/workspaces `rc=0` and workspace-2 dispatch `ok` method
+  `hyprctl-shim`. Theme state identical (`state_active`, `tokyo-night`,
+  same sha256, `assets_present=0`, `theme.name failed=0`); output-frame
+  pixels workspace-2 `theme_bg=75349 default_bg=0`; menu-open
+  `theme_bg=59674 default_bg=0 theme_fg=2111 accent=46`; menu layer entry
+  mapped at 320x240 namespace length 12, frame changed and hide restored
+  exact baseline hash; shell alive. Clipboard roundtrip `yes` and stock shell
+  clipboard history captured `yes` (Pikes image has `perl`/`jq`).
+  Workspace 1 -> 2 via the hyprctl shim; 10 configured workspaces, one foot
+  client.
+- **Extended comparison (`desktop-compare.txt`).**
+  `desktop_comparison=available`, `rows=88 match=26 diff=56 unknown=6
+  architectural_difference=0` (D247 match=22/diff=56/unknown=10). New MATCH
+  rows: `config.accepted` (`verified:accepted:...` both),
+  `ipc.surface` (`verified:available:hyprland-socket1+socket2` vs
+  `verified:available:pikes-compat-hypr-socket1+socket2`),
+  `ipc.hyprctl` (`verified:query_works:hyprland-hyprctl` vs
+  `verified:query_works:pikes-compat-hypr-shim`) and
+  `behavior.clipboard.transfer`
+  (`verified:transfer_works:wl-copy-wl-paste-roundtrip` both); existing
+  MATCH rows `behavior.layer_shell.stock_shell`, `workspace.active=2`,
+  `client.count=1`, `client.foot.mapped=yes` and protocol version rows
+  remain. `workspace.count` DIFF (2 reference vs 10 Pikes). Remaining UNKNOWN
+  rows: `behavior.global_shortcuts.workflow`,
+  `behavior.focus_grab.interaction`,
+  `behavior.night_light.color_adjust`,
+  `behavior.subsurface.composition`, `layer.waybar.mapped`,
+  `recovery.worker_restart`. Standard comparison unchanged
+  `rows=88 match=21 diff=59 unknown=7 architectural_difference=1`;
+  `dwindle_reference_compare=matched=15 mismatched=0 missing=0`.
+- **Wallpaper/asset blocker and non-claims.** The pinned sparse Omarchy
+  fixture contains 24 `colors.toml` files and 0 non-`colors.toml` files under
+  `/usr/share/omarchy/themes` (no wallpaper images, `backgrounds/` or
+  `shell.toml`), so no wallpaper/background asset was staged, linked or
+  invented; `desktop_wallpaper_assets=absent_pinned_sparse_fixture_colors_toml_only`.
+  Guest stock clipboard history capture remains blocked by missing `perl`
+  and `jq` in the BusyBox initramfs (recorded explicitly). Still open:
+  `omarchy-launch-shell`/uwsm/systemd launch, D-Bus/PipeWire/NetworkManager/
+  UPower/polkit/PAM/systemd services, wallpaper/font assets, global-shortcut
+  trigger, virtual input/seat/login, physical GPU/DRM, visual/pixel
+  differential parity and full stock desktop certification; **0 Verified
+  parity**, inventory 43 Implemented / 8 Partial / 14 Missing (3 Environment
+  blocked).
+- **Constraints/budget accounting.** Guest memory/time remained
+  `PIKES_GUEST_COMPAT_MEMORY=1024M`, `PIKES_GUEST_CPUS=2`,
+  `PIKES_GUEST_COMPAT_TIMEOUT=420`; container 16 GiB/2 CPUs/256 PIDs; no
+  guard bypass, no host execution, no new dependency or package pin. Final
+  container peak `2,433,785,856 B` (D247 `2,363,621,376 B`), `oom_kill=0`,
+  swap 0, pids peak 96.

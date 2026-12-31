@@ -15931,3 +15931,91 @@ IPC request coverage baseline (D224)
   `real_hyprland_executed=yes`, `desktop_comparison=available`, 123 s,
   `oom_kill=0`, swap 0, 2 CPUs, 256 PIDs); artifacts and non-claims in
   `docs/evidence.md` D247.
+
+## 143. Extended stock Omarchy desktop workflow: active theme state, real shell menu/clipboard and Pikes external adapters (D248 / D242 §C/D)
+
+- **Guest real workflow extension.** `lab/compat_court.sh` `run_guest` now
+  also stages the pinned image's existing `wl-copy`, `wl-paste` and
+  `png2pnm` binaries and ELF closure into the bounded runtime share. The
+  guest `omarchy_shell_probe` activates the pinned unmodified tokyo-night
+  theme state (`~/.local/state/omarchy/current/theme/colors.toml` and
+  `theme.name`, exact `omarchy-theme-set` state layout; no wallpaper link or
+  asset invented), converts real `grim` frames through `png2pnm` to count
+  exact theme/default background, foreground and accent pixels, opens and
+  hides the real unmodified shell's `omarchy-menu` overlay through its own
+  `qs ipc` target (layer namespace/geometry, frame change, hide layer
+  removal and restored frame hash, shell alive), and runs a real
+  `wl-copy`/`wl-paste` text clipboard roundtrip. It records the stock
+  clipboard plugin helper presence honestly (`perl`/`jq` missing in the
+  BusyBox initramfs; plugin history capture not claimed in the guest). The
+  sparse pinned fixture contains 24 `colors.toml` files and 0 non-
+  `colors.toml` theme files, so wallpaper assets remain an explicit blocker.
+- **Pikes workflow extension.** `run_pikes` `pikes_desktop_workflow` stages
+  the same active theme state, copies the pinned Omarchy Hyprland Lua config
+  and helper stub, starts the established external `pikes-compat-hypr`
+  Hyprland IPC adapter (`--signature pikes-compat-desktop`) and the external
+  `pikes-compat-lua` config adapter, sets
+  `HYPRLAND_INSTANCE_SIGNATURE` for the unmodified shell, uses the real
+  `hyprctl` shim for `monitors`/`clients`/`workspaces` queries and the
+  workspace-2 dispatch, launches the Pikes session with an explicit
+  `--trusted-data-control /usr/bin/wl-copy --trusted-data-control
+  /usr/bin/wl-paste` allowlist for the clipboard roundtrip and stock
+  clipboard watcher, and records layer/usable-area, menu open/hide,
+  output-frame theme pixel counts, clipboard roundtrip and stock history
+  capture. With the Hyprland IPC adapter the stock shell maps five layers
+  matching the guest (`omarchy-background`, `omarchy-bar-mist`,
+  `omarchy-bar`, `omarchy-dock`, `omarchy-notifications`; usable area
+  `0,26,320,214`; 46 global shortcuts).
+- **Observation/comparison contract.** The separate `compat-observation/2`
+  desktop files remain manifest-classified-only (`guest/desktop-observation.txt`
+  and `pikes-desktop-observation.txt`); the existing standard
+  `reference-observation.txt`/`pikes-observation.txt`, `compat-compare/4`
+  comparator, gate and self-test are unchanged. `--mode all` adds summary
+  lines `desktop_theme_reference`, `desktop_theme_pikes`,
+  `desktop_theme_pixels_reference`, `desktop_theme_pixels_pikes`,
+  `desktop_menu_reference`, `desktop_menu_pikes`,
+  `desktop_clipboard_reference`, `desktop_clipboard_pikes`,
+  `desktop_wallpaper_assets` and `desktop_pikes_external_adapters`, while
+  preserving `desktop_comparison`, `desktop_comparison_summary`,
+  `desktop_reference_stock_shell_displayed` and
+  `desktop_pikes_stock_shell_displayed`.
+- **Measured comparison (`compat-court-1798738981`, `--mode all` PASS).**
+  `desktop_comparison=available`,
+  `desktop_comparison_summary=rows=88 match=26 diff=56 unknown=6
+  architectural_difference=0` (D247: match=22/unknown=10). Both sides
+  `state_active:name_tokyo-night:assets_0:name_failed_0` with identical
+  `colors.toml` sha256
+  `9e7514595504edc9fef2c0ad2cfef93802eb16059c8aed136fb9fda2c489a790`.
+  Guest menu open geometry `0,0 320x240` namespace `omarchy-menu`, frame
+  changed, hide layer gone, hide restored exact frame, shell alive; Pikes
+  menu layer `320x240` namespace length 12 mapped, changed and restored exact
+  baseline hash. Menu theme pixels: guest `bg=46324 fg=2111 accent=46
+  default=0`; Pikes `bg=59674 fg=2111 accent=46 default=0` (foreground/accent
+  counts match; background differs because the Pikes authority paints the
+  theme background while the guest has no wallpaper asset — reported, not
+  visual parity). Clipboard roundtrip succeeded both sides; Pikes stock
+  history captured `yes`; guest helper blockers `perl`/`jq` recorded.
+  New MATCH rows: `config.accepted`, `ipc.surface`, `ipc.hyprctl`,
+  `behavior.clipboard.transfer` (outcomes accepted/available/query_works/
+  transfer_works, mechanisms ignored by the comparator). `workspace.count`
+  remains DIFF (2 vs 10); `behavior.global_shortcuts.workflow`,
+  `behavior.focus_grab.interaction`,
+  `behavior.night_light.color_adjust`,
+  `behavior.subsurface.composition`, `layer.waybar.mapped` remain UNKNOWN.
+  Standard comparison stays `rows=88 match=21 diff=59 unknown=7
+  architectural_difference=1`; dwindle compare `matched=15 mismatched=0`.
+- **Honest scope.** Still a bounded workflow: direct shell launch (not
+  `omarchy-launch-shell`/uwsm/systemd), no D-Bus/PipeWire/NetworkManager/
+  UPower/polkit/PAM/systemd services, no wallpaper assets/background image
+  (sparse fixture), no guest stock clipboard history capture, no
+  global-shortcut trigger/virtual input/seat/login/physical GPU/DRM, no
+  visual/pixel differential parity or full stock desktop certification;
+  Atlas remains **0 Verified parity**, inventory 43 Implemented / 8 Partial /
+  14 Missing (3 Environment blocked). No new dependency, Rust/C change, test
+  weakening, budget or gate change.
+- **Executable proof.** `compat-court-1798738981` `--mode all` PASS
+  (`harness_self_test=PASS`, `reference_container=BLOCKED`,
+  `reference_guest=RAN`, `real_hyprland_executed=yes`,
+  `pikes_observation=PASS`, `dwindle_reference_compare=matched=15`, 141 s,
+  container peak `2,433,785,856 B`, `oom_kill=0`, swap 0, 2 CPUs, 256 PIDs);
+  artifacts and non-claims in `docs/evidence.md` D248.
