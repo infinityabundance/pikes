@@ -18418,3 +18418,29 @@ no host devices, no Python). Artifacts are fresh under `lab/artifacts/`.
   input-to-photon claim; no performance-superiority claim from this increment
   (no rendering path changed). Details in `docs/decisions.md` D240,
   `docs/contracts.md` §135 and `docs/compatibility-audit.md` D240.
+
+## D241 — Pinned relative floating move/resize closure
+
+- **Scope.** External Hyprland adapter only: accept relative `hl.dsp.window.move`
+  deltas (+/-1024) mapping to existing `omarchy-float-move-rel`, and accept
+  explicit `relative = false` on `hl.dsp.window.resize` mapping to existing
+  `omarchy-float-resize`; no authority/dependency/schema/stock-file change.
+  Inventory Q49/Q55 moved to Implemented (43 Implemented / 7 Partial / 15
+  Missing; 0 Verified parity).
+- **Tests.** Unit accepted/rejected cases and real window-pop geometry proof:
+  absolute `relative=false` resize 200x120 -> 180x100 keeps (40,50);
+  relative move (+10,+15) -> (50,65); lock/unlock and workspace-switch
+  preservation assertions updated to the new geometry.
+- **Validation (sequential bounded lab; oom_kill=0).**
+  `fmt-fix-1798703510` PASS; `clippy-1798703515` PASS; `test-1798703517`
+  **995 passed / 0 failed / 61 ignored across 70 blocks**;
+  `working-day-court-1798703593` **36 PASS / 11 SKIP / 6 BLOCKED / 0 FAIL
+  across 53**; `omarchy-court-1798703636` **10/0**;
+  `budget-1798703723` PASS; `footprint-1798703741` `budget_verdict=yes`.
+  Adapter Rust 13,103/13,200 SLOC; deployment 72,239/72,400; authority
+  52,234/52,250 unchanged; Hypr adapter stripped 690,224/695,800 B;
+  deployment stripped 6,573,112/6,576,000 B; ready RSS 5,528/6,144 KiB;
+  deps 64/70/125; `field_count=76`; idle 0 ns/0 ctx.
+- **Non-claims.** Still no pinned differential oracle (0 Verified parity), no
+  physical GPU/DRM/seat/login/PAM claim, no new performance claim; remaining
+  misses above remain Missing/Partial.

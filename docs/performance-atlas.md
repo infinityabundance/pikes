@@ -1164,3 +1164,15 @@ ready RSS 5,700/6,144 KiB (budget), idle 0 ns / 0 context switches, deps
 `footprint-1798703093` `budget_verdict=yes`, full suite `test-1798701587`
 995/0/61, working-day 36/11/6/0, omarchy 10/0 x3. See `docs/decisions.md`
 D240, `docs/evidence.md` D240 and `docs/contracts.md` §135.
+
+## 25. D241 relative floating move/resize closure
+
+D241 changes only external adapter dispatch parsing/translation; no render,
+composition, snapshot or publication path changes. No steady-state performance
+claim is made. Measured footprint: authority stripped 4,688,800 B unchanged;
+Hypr adapter 690,224/695,800 B; deployment 6,573,112/6,576,000 B; adapter Rust
+13,103/13,200 SLOC; deployment 72,239/72,400; ready RSS 5,528/6,144 KiB; idle
+0 ns/0 context switches. Validation: `budget-1798703723` PASS,
+`footprint-1798703741` `budget_verdict=yes`, full suite 995/0/61, working-day
+36/11/6/0, omarchy 10/0. See `docs/decisions.md` D241, `docs/evidence.md`
+D241 and `docs/contracts.md` §136.

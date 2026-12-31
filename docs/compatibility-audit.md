@@ -2253,3 +2253,13 @@ state-convergent (10/0 x3); full suite 995/0/61, working-day 36/11/6/0,
 budget/footprint PASS. Request acceptance is never differential parity; the
 Atlas remains zero verified-parity pending the pinned Hyprland oracle. See
 `docs/contracts.md` §135, `docs/decisions.md` D240 and `docs/evidence.md` D240.
+
+**D241 relative floating move/resize audit update:** pinned
+`hl.dsp.window.move({..., relative = true})` (+/-1024 via existing
+`omarchy-float-move-rel`) and `hl.dsp.window.resize({..., relative = false})`
+(absolute via existing `omarchy-float-resize`) are Implemented in the external
+adapter with real geometry/lock/workspace preservation tests. Inventory Q49/Q55
+move to Implemented: current honest consumer counts 43 Implemented / 7 Partial /
+15 Missing (3 also Environment blocked), zero Verified parity. Full suite
+995/0/61, working-day 36/11/6/0, omarchy 10/0, budget/footprint PASS. See
+`docs/contracts.md` §136, `docs/decisions.md` D241 and `docs/evidence.md` D241.

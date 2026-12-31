@@ -5031,3 +5031,11 @@ minified, compressed or obfuscated; no dependency or stock Omarchy file
 changed. Validation: `budget-1798703057` PASS, `footprint-1798703093`
 `budget_verdict=yes`. See `docs/decisions.md` D240 and `docs/evidence.md`
 D240.
+
+D241 closes relative floating move/resize in the external adapter only: adapter
+Rust **13,103/13,200 SLOC**, deployment **72,239/72,400 SLOC**, authority
+**52,234/52,250** unchanged; Hypr adapter stripped 690,224/695,800 B,
+deployment stripped 6,573,112/6,576,000 B, ready RSS 5,528/6,144 KiB, deps
+64/70/125, `field_count=76`. `budget-1798703723` PASS and
+`footprint-1798703741` `budget_verdict=yes`; no ceiling changed in D241 and no
+code moved, excluded, minified or compressed.

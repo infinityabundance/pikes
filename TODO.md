@@ -2076,9 +2076,12 @@ enforcement, resolution-aware outputs), but the reviewer confirmed:
   honestly Missing/Partial in the inventory: `binds`, extended input getoption,
   keyword mutations, `seterror`, `hyprsunset` (also companion/env blocked),
   `switchxkblayout`, `eval` hl.env/hl.monitor/hl.config/hl.window_rule,
-  `relative=false` resize / `relative=true` floating move, `pid:`/`class:` close
-  selectors, fullscreen_state beyond internal=0 subset. `omarchy-court`
-  notification-remap synchronization was made state-convergent; 3×10/0.)
+  `pid:`/`class:` close selectors, fullscreen_state beyond internal=0 subset.
+  (D241 closed the pinned `relative=false` absolute floating resize and
+  `relative=true` floating move forms via existing `omarchy-float-resize` /
+  `omarchy-float-move-rel`; inventory now 43 Implemented / 7 Partial / 15
+  Missing.) `omarchy-court` notification-remap synchronization was made
+  state-convergent; 3×10/0.)
 - [ ] Finish interaction/geometry semantics: tiled-window dragging/reordering,
   split resizing via pointer, exact client-versus-outer-window geometry via one
   canonical geometry model (fixing the 4-pixel discrepancy once for hit
@@ -2095,8 +2098,8 @@ enforcement, resolution-aware outputs), but the reviewer confirmed:
   added an independent provenance-cited 65-form inventory and closed plain
   queries/plugin/locked/typed fullscreen actions/simple exec/legacy dispatch;
   binds, extended getoption, keyword, seterror, hyprsunset, switchxkblayout,
-  eval env/monitor/config/window_rule, relative resize/move and pid/class close
-  selectors remain Missing/Partial); (6) tiled dragging, pointer resizing and
+  eval env/monitor/config/window_rule and pid/class close selectors remain
+  Missing/Partial; D241 closed relative resize/move); (6) tiled dragging, pointer resizing and
   canonical geometry; (7) eliminate periodic idle wakeups (event-driven app/
   adapter lifecycle, no 50 ms reaping); (8) DMA-BUF/explicit sync/GPU-native
   paths; (9) full visual effects, animations and theme fidelity; (10) full

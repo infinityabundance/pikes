@@ -3025,6 +3025,39 @@ fn hypr_ipc_window_pop_pin_geometry_zorder_and_batch() {
                 && entry.tile_h == 120
         })
     });
+    // Pinned relative=false absolute resize and relative=true floating move.
+    assert_eq!(
+        adapter.dispatch(&format!(
+            "hl.dsp.window.resize({{ window = \"address:{addr}\", x = 180, y = 100, relative = false }})"
+        )),
+        "ok"
+    );
+    wait_layout(&sess, |layout| {
+        layout.iter().any(|entry| {
+            entry.key() == key
+                && entry.visible
+                && entry.x == 40
+                && entry.y == 50
+                && entry.tile_w == 180
+                && entry.tile_h == 100
+        })
+    });
+    assert_eq!(
+        adapter.dispatch(&format!(
+            "hl.dsp.window.move({{ window = \"address:{addr}\", x = 10, y = 15, relative = true }})"
+        )),
+        "ok"
+    );
+    wait_layout(&sess, |layout| {
+        layout.iter().any(|entry| {
+            entry.key() == key
+                && entry.visible
+                && entry.x == 50
+                && entry.y == 65
+                && entry.tile_w == 180
+                && entry.tile_h == 100
+        })
+    });
 
     // Pinned window remains visible and above after switching workspace.
     assert_eq!(
@@ -3039,8 +3072,8 @@ fn hypr_ipc_window_pop_pin_geometry_zorder_and_batch() {
                     entry.key() == key
                         && entry.workspace == 1
                         && entry.visible
-                        && entry.x == 40
-                        && entry.y == 50
+                        && entry.x == 50
+                        && entry.y == 65
                 })
             }) && sess.status().get("wm_visible").is_some_and(|v| v == "1")
         },
@@ -3078,7 +3111,7 @@ fn hypr_ipc_window_pop_pin_geometry_zorder_and_batch() {
                 .map(|entry| (entry.x, entry.y, entry.tile_w, entry.tile_h))
         })
     };
-    assert_eq!(window_geom(&sess.status()), Some((40, 50, 200, 120)));
+    assert_eq!(window_geom(&sess.status()), Some((50, 65, 180, 100)));
     let mut lock =
         LockFixtureClient::connect(&sess.lock_socket_path, true).expect("connect lock fixture");
     lock.lock_and_commit(LOCK_COL, 320, 240, T)
@@ -3120,7 +3153,7 @@ fn hypr_ipc_window_pop_pin_geometry_zorder_and_batch() {
     assert_eq!(state_window_meta(&locked_state, &key), lock_meta);
     assert_eq!(state_tags(&locked_state).get(&key).cloned(), lock_tags);
     assert_eq!(state_window_pin(&locked_state, &key), lock_pin);
-    assert_eq!(window_geom(&sess.status()), Some((40, 50, 200, 120)));
+    assert_eq!(window_geom(&sess.status()), Some((50, 65, 180, 100)));
     assert_eq!(
         adapter.dispatch(&format!(
             "hl.dsp.window.pin({{ window = \"address:{addr}\" }})"
@@ -3143,7 +3176,7 @@ fn hypr_ipc_window_pop_pin_geometry_zorder_and_batch() {
     assert_eq!(state_window_meta(&unlocked_state, &key), lock_meta);
     assert_eq!(state_tags(&unlocked_state).get(&key).cloned(), lock_tags);
     assert_eq!(state_window_pin(&unlocked_state, &key), lock_pin);
-    assert_eq!(window_geom(&sess.status()), Some((40, 50, 200, 120)));
+    assert_eq!(window_geom(&sess.status()), Some((50, 65, 180, 100)));
     thread::sleep(Duration::from_millis(80));
 
     // Unpinned script path: float toggle off, tag -pop, pin off.

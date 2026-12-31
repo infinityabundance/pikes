@@ -49,10 +49,13 @@
 //! * `hl.dsp.window.resize({ x = <int>, y = <int>, relative = true,
 //!   window = <window ref> })` (`relative` must be `true`, non-zero dx/dy
 //!   within +/-1024, `window` optional; only the focused tiled window)
-//! * `hl.dsp.window.resize({ x = <width>, y = <height>, window = <window ref> })`
-//!   (absolute floating content size, positive 1..=16384, `window` optional)
-//! * `hl.dsp.window.move({ x = <int>, y = <int>, window = <window ref> })`
-//!   (absolute floating position, |coord| <= 16384, `window` optional)
+//! * `hl.dsp.window.resize({ x = <width>, y = <height>, [relative = false,]
+//!   window = <window ref> })` (absolute floating content size, positive
+//!   1..=16384, `window` optional)
+//! * `hl.dsp.window.move({ x = <int>, y = <int>, [relative = true|false,]
+//!   window = <window ref> })` (absolute floating position |coord| <= 16384,
+//!   or relative delta within +/-1024 via `omarchy-float-move-rel`; `window`
+//!   optional)
 //! * `hl.dsp.window.center({ window = <window ref> })` (`window` optional;
 //!   centers within the usable area)
 //! * `hl.dsp.window.pin({ window = <window ref> })` (optional
@@ -235,6 +238,11 @@ pub enum DispatchAction {
         x: i32,
         y: i32,
     },
+    MoveFloatRel {
+        window: u64,
+        x: i32,
+        y: i32,
+    },
     CenterFloat(u64),
     AlterZorder {
         window: u64,
@@ -313,6 +321,9 @@ impl DispatchAction {
             } => Some(format!("omarchy-float-resize {window} {width} {height}")),
             DispatchAction::MoveFloat { window, x, y } => {
                 Some(format!("omarchy-float-move {window} {x} {y}"))
+            }
+            DispatchAction::MoveFloatRel { window, x, y } => {
+                Some(format!("omarchy-float-move-rel {window} {x} {y}"))
             }
             DispatchAction::CenterFloat(window) => Some(format!("omarchy-float-center {window}")),
             DispatchAction::AlterZorder { window, top } => Some(format!(
@@ -1082,7 +1093,7 @@ pub fn classify_request(bytes: &[u8]) -> Request {
     }
 }
 
-const MAX_RESIZE_DELTA: i32 = 1024;
+const MAX_REL_STEP: i32 = 1024;
 
 #[derive(Debug)]
 enum FieldValue {
@@ -1593,20 +1604,33 @@ pub fn parse_dispatch(
                     follow,
                 })
             } else {
+                let relative = fields
+                    .get("relative")
+                    .map(expect_bool)
+                    .transpose()?
+                    .unwrap_or(false);
                 if fields.len() < 2
-                    || fields.len() > 3
+                    || fields.len() > 4
                     || !fields.contains_key("x")
                     || !fields.contains_key("y")
-                    || !only_fields(&fields, &["x", "y", "window"])
+                    || !only_fields(&fields, &["x", "y", "relative", "window"])
                 {
                     return Err(ERR_UNSUPPORTED);
                 }
                 let x = expect_int(&fields["x"])?;
                 let y = expect_int(&fields["y"])?;
+                let window = resolve_window_field(&fields, snapshot)?;
+                if relative {
+                    if x.unsigned_abs() > MAX_REL_STEP as u32
+                        || y.unsigned_abs() > MAX_REL_STEP as u32
+                    {
+                        return Err(ERR_UNSUPPORTED);
+                    }
+                    return Ok(DispatchAction::MoveFloatRel { window, x, y });
+                }
                 if x.unsigned_abs() > MAX_DIM || y.unsigned_abs() > MAX_DIM {
                     return Err(ERR_UNSUPPORTED);
                 }
-                let window = resolve_window_field(&fields, snapshot)?;
                 Ok(DispatchAction::MoveFloat { window, x, y })
             }
         }
@@ -1720,7 +1744,12 @@ pub fn parse_dispatch(
             fullscreen_state_action(window, client)
         }
         ["window", "resize"] => {
-            if fields.contains_key("relative") {
+            let relative = fields
+                .get("relative")
+                .map(expect_bool)
+                .transpose()?
+                .unwrap_or(false);
+            if relative {
                 if fields.len() < 3
                     || fields.len() > 4
                     || !fields.contains_key("x")
@@ -1729,14 +1758,11 @@ pub fn parse_dispatch(
                 {
                     return Err(ERR_UNSUPPORTED);
                 }
-                if !expect_bool(&fields["relative"])? {
-                    return Err(ERR_UNSUPPORTED);
-                }
                 let x = expect_int(&fields["x"])?;
                 let y = expect_int(&fields["y"])?;
                 if (x == 0 && y == 0)
-                    || x.unsigned_abs() > MAX_RESIZE_DELTA as u32
-                    || y.unsigned_abs() > MAX_RESIZE_DELTA as u32
+                    || x.unsigned_abs() > MAX_REL_STEP as u32
+                    || y.unsigned_abs() > MAX_REL_STEP as u32
                 {
                     return Err(ERR_UNSUPPORTED);
                 }
@@ -1747,10 +1773,10 @@ pub fn parse_dispatch(
                 Ok(DispatchAction::ResizeWindow { window, x, y })
             } else {
                 if fields.len() < 2
-                    || fields.len() > 3
+                    || fields.len() > 4
                     || !fields.contains_key("x")
                     || !fields.contains_key("y")
-                    || !only_fields(&fields, &["x", "y", "window"])
+                    || !only_fields(&fields, &["x", "y", "relative", "window"])
                 {
                     return Err(ERR_UNSUPPORTED);
                 }
@@ -2744,12 +2770,20 @@ mod tests {
                 Some("omarchy-float-resize 26 1300 900"),
             ),
             (
+                "hl.dsp.window.resize({ window = \"address:0x1a\", x = 200, y = 120, relative = false })",
+                Some("omarchy-float-resize 26 200 120"),
+            ),
+            (
                 "hl.dsp.window.move({ window = \"address:0x1a\", x = 40, y = 50 })",
                 Some("omarchy-float-move 26 40 50"),
             ),
             (
                 "hl.dsp.window.move({ x = -10, y = 20 })",
                 Some("omarchy-float-move 26 -10 20"),
+            ),
+            (
+                "hl.dsp.window.move({ window = \"address:0x1a\", x = 36, y = 36, relative = true })",
+                Some("omarchy-float-move-rel 26 36 36"),
             ),
             (
                 "hl.dsp.window.center({ window = \"address:0x1a\" })",
@@ -2864,6 +2898,7 @@ mod tests {
             "hl.dsp.window.resize({ x = 2147483648, y = 0, relative = true })",
             "hl.dsp.window.resize({ x = -2147483649, y = 0, relative = true })",
             "hl.dsp.window.resize({ x = 10, y = 0, relative = false })",
+            "hl.dsp.window.resize({ x = 10, y = 0, relative = \"false\" })",
             "hl.dsp.window.resize({ x = 10, y = 0 })",
             "hl.dsp.window.resize({ x = 10, relative = true })",
             "hl.dsp.window.resize({ y = 10, relative = true })",
@@ -2961,7 +2996,9 @@ mod tests {
             "hl.dsp.window.resize({ x = 16385, y = 10 })",
             "hl.dsp.window.resize({ x = 10, y = 10, extra = 1 })",
             "hl.dsp.window.move({ x = 16385, y = 0 })",
-            "hl.dsp.window.move({ x = 10, y = 0, relative = true })",
+            "hl.dsp.window.move({ x = 1025, y = 0, relative = true })",
+            "hl.dsp.window.move({ x = 0, y = -1025, relative = true })",
+            "hl.dsp.window.move({ x = 10, y = 0, relative = \"true\" })",
             "hl.dsp.window.alter_zorder({ mode = \"side\" })",
             "hl.dsp.window.center({ window = \"address:0x1a\", extra = 1 })",
             "hl.config({ general = {} })",

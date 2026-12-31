@@ -15644,3 +15644,23 @@ IPC request coverage baseline (D224)
   unchanged shell/window state. Validation: full suite 995/0/61, working-day
   36/11/6/0, omarchy 10/0 ×3, usability/lock/lua-adapter/resolution courts pass,
   budget/footprint PASS. Inventory audit `rows=65 citations=113 verdict=PASS`.
+
+## 136. Pinned relative floating move/resize closure (D241)
+
+- `hl.dsp.window.move({ x = <dx>, y = <dy>, relative = true, window = <ref> })`
+  is accepted for a bounded relative delta (|dx|,|dy| <= 1024, empty/missing
+  fields rejected) and maps to the existing authority
+  `omarchy-float-move-rel <id> <dx> <dy>`; omitted `window` resolves to the
+  focused snapshot window. `relative = false` or omitted keeps the existing
+  absolute `omarchy-float-move` path with `MAX_DIM` coordinate bounds.
+- `hl.dsp.window.resize` accepts `relative = false` (or omitted) as the
+  existing absolute floating content-size path (`omarchy-float-resize`,
+  1..=16384); `relative = true` keeps the focused-tiled relative
+  `omarchy-resize-window` path with +/-1024 non-zero delta bounds. Non-boolean
+  `relative`, extra fields, zero/negative absolute sizes and non-floating
+  authority refusal remain rejected.
+- No authority protocol, state or command changed; the adapter only emits the
+  existing validated typed commands. Inventory Q49/Q55 become Implemented
+  (43 Implemented / 7 Partial / 15 Missing, zero Verified parity). Real
+  window-pop test proves geometry/lock/workspace preservation; full suite
+  995/0/61, working-day 36/11/6/0, omarchy 10/0, budget/footprint PASS.

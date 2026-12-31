@@ -19631,3 +19631,41 @@ Omarchy edit, no diagnose schema change (`field_count=76`), no minification.
   a command or change state; plain monitor/device replies use stale lock
   state; a budget ceiling is raised without measured rationale; or the
   omarchy-court synchronization is weakened to hide a real compositor defect.
+
+## D241 — Pinned relative floating move/resize request closure (D240 inventory follow-up)
+
+- **Decision.** Close the remaining pinned `hl.dsp.window.move` relative form
+  (`workspace-modes.lua` pop cascade) and `hl.dsp.window.resize` explicit
+  `relative = false` absolute form entirely in the external Hyprland adapter,
+  translating them to the existing typed authority commands
+  `omarchy-float-move-rel` and `omarchy-float-resize`. No authority code,
+  dependency, diagnose field or stock Omarchy file changed. Relative move
+  deltas use the existing authority `MAX_FLOAT_REL_STEP` bound (+/-1024) and
+  absolute bounds remain `MAX_DIM`; absolute resize accepts an explicit
+  `relative = false` or omitted key. Non-boolean `relative`, mixed absolute/
+  relative fields, non-floating authority refusal and out-of-bounds deltas
+  remain rejected. `MoveFloatRel` leaves `MoveFloat` absolute syntax
+  unchanged.
+- **Inventory update.** `ipc-consumer-requests.tsv` Q49 and Q55 move from
+  Partial to Implemented with D241 evidence; current counts become 43
+  Implemented / 7 Partial / 15 Missing (3 also Environment blocked), still zero
+  Verified parity. Remaining Partial/Missing consumer forms are `binds`,
+  extended input getoption, keyword/seterror, `hyprsunset`, `switchxkblayout`,
+  eval env/monitor/config/window_rule, `pid:`/`class:` close selectors and the
+  fullscreen_state subset beyond internal=0.
+- **Tests and evidence.** Unit accepted/rejected dispatch cases cover relative
+  move delta bounds and explicit `relative=false` absolute resize; the real
+  window-pop integration test now proves `relative=false` resize
+  200x120 -> 180x100 keeping (40,50) and `relative=true` move (10,15) ->
+  (50,65) with lock/unlock/workspace-switch geometry preservation. Validation:
+  `fmt-fix-1798703510` PASS; `clippy-1798703515` PASS; full suite
+  `test-1798703517` **995 passed / 0 failed / 61 ignored**;
+  `working-day-court-1798703593` 36/11/6/0; `omarchy-court-1798703636` 10/0;
+  `budget-1798703723` PASS; `footprint-1798703741` `budget_verdict=yes`.
+  Measured adapter Rust 13,103/13,200 SLOC, deployment 72,239/72,400 SLOC,
+  authority 52,234/52,250 unchanged; Hypr adapter stripped 690,224/695,800 B,
+  deployment stripped 6,573,112/6,576,000 B, ready RSS 5,528/6,144 KiB.
+- **Reverse if:** relative move/resize bypasses typed authority validation,
+  mutates non-floating windows, exceeds the authority delta/coordinate bounds,
+  changes absolute move semantics, or the inventory claims differential parity
+  without the pinned Hyprland oracle.
