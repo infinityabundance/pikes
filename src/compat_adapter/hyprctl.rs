@@ -30,9 +30,10 @@
 //!   `hl.dsp.focus({ workspace = "N" })` dispatch (Pikes never warps the
 //!   pointer, so `cursor.no_warps` semantics hold inherently), or the exact
 //!   pinned `o.workspace_mode({ workspace = "N", mode = "M" })` toggle
-//!   template (N 1..=10, M dwindle|floating|scrolling) forwarded to the Lua
-//!   adapter's bounded private eval socket. No Lua is evaluated in the shim,
-//!   adapter or authority.
+//!   template (N 1..=10, M dwindle|floating|scrolling) or the pinned
+//!   `hl.env("NAME", "VALUE", true)` locale template (bounded name/value
+//!   hex) forwarded to the Lua adapter's bounded private eval socket. No Lua
+//!   is evaluated in the shim, adapter or authority.
 //! * `hyprctl hyprsunset ...`, `keyword`, `reload`, all other `eval` strings,
 //!   `binds`, `instances`, `switchxkblayout`, plain `activeworkspace`/
 //!   `activewindow`, `layers`, `monitors all`, arbitrary option names and
@@ -231,6 +232,7 @@ pub enum Command {
     CursorPos { json: bool },
     Dispatch(String),
     WorkspaceMode { workspace: u8, mode: WorkspaceMode },
+    EvalEnv { name: String, value: String },
     GetOption(OptionName),
     Batch(Vec<OptionName>),
     BatchDispatch(Vec<String>),
@@ -316,6 +318,46 @@ pub fn parse_eval_focus_workspace(text: &str) -> Option<&str> {
         return None;
     }
     Some(workspace)
+}
+
+/// Closed pinned `hl.env("NAME", "VALUE", true)` locale eval template.
+/// Name/value are bounded printable ASCII without escapes/control characters.
+pub fn parse_eval_env(text: &str) -> Option<(String, String)> {
+    let trimmed = text.trim();
+    let rest = trimmed.strip_prefix("hl.env(\"")?;
+    let (name, rest) = rest.split_once("\", \"")?;
+    let (value, rest) = rest.split_once("\", true)")?;
+    if !rest.is_empty()
+        || name.is_empty()
+        || name.len() > 64
+        || !name
+            .as_bytes()
+            .first()
+            .is_some_and(|b| *b == b'_' || b.is_ascii_alphabetic())
+        || !name.bytes().all(|b| b == b'_' || b.is_ascii_alphanumeric())
+        || value.len() > 512
+        || value
+            .bytes()
+            .any(|b| b.is_ascii_control() || b == 0x7f || b == b'\\' || b == b'"')
+    {
+        return None;
+    }
+    Some((name.to_string(), value.to_string()))
+}
+
+/// Bounded hex-encoded env eval request for the private Lua adapter socket.
+pub fn env_eval_request(name: &str, value: &str) -> String {
+    fn hex(text: &str) -> String {
+        if text.is_empty() {
+            return "-".to_string();
+        }
+        let mut out = String::with_capacity(text.len() * 2);
+        for byte in text.bytes() {
+            let _ = write!(out, "{byte:02x}");
+        }
+        out
+    }
+    format!("env {} {}", hex(name), hex(value))
 }
 
 /// Closed pinned `omarchy-hyprland-workspace-layout-toggle` saved-layout
@@ -514,6 +556,9 @@ pub fn parse_args(args: &[String]) -> Result<Command, ShmError> {
                 return Ok(Command::Dispatch(format!(
                     "hl.dsp.focus({{ workspace = \"{workspace}\" }})"
                 )));
+            }
+            if let Some((name, value)) = parse_eval_env(words[1]) {
+                return Ok(Command::EvalEnv { name, value });
             }
             let (workspace, mode) =
                 parse_eval_workspace_mode(words[1]).ok_or(ShmError::Unsupported)?;
@@ -965,6 +1010,47 @@ mod tests {
 
     fn workspace_mode_template(workspace: &str, mode: &str) -> String {
         format!("o.workspace_mode({{ workspace = \"{workspace}\", mode = \"{mode}\" }})")
+    }
+
+    #[test]
+    fn parses_only_exact_pinned_eval_env_template() {
+        for (text, name, value) in [
+            (
+                "hl.env(\"LANG\", \"en_US.UTF-8\", true)",
+                "LANG",
+                "en_US.UTF-8",
+            ),
+            ("hl.env(\"LC_ALL\", \"C\", true)", "LC_ALL", "C"),
+            ("hl.env(\"XDG_LOCALE\", \"a b\", true)", "XDG_LOCALE", "a b"),
+        ] {
+            assert_eq!(
+                parse_eval_env(text),
+                Some((name.to_string(), value.to_string()))
+            );
+            assert_eq!(
+                parse_args(&args(&["eval", text])),
+                Ok(Command::EvalEnv {
+                    name: name.to_string(),
+                    value: value.to_string(),
+                })
+            );
+        }
+        for bad in [
+            "hl.env(\"LANG\", \"en_US.UTF-8\", false)",
+            "hl.env(\"1BAD\", \"x\", true)",
+            "hl.env(\"LANG\", \"a\\\"b\", true)",
+            "hl.env(\"LANG\", \"a\\nb\", true)",
+            "hl.env(\"LANG\", \"x\", true) extra",
+            "hl.env(\"LANG\", \"\", true) ,",
+        ] {
+            assert!(parse_eval_env(bad).is_none(), "accepted {bad:?}");
+            assert!(parse_args(&args(&["eval", bad])).is_err());
+        }
+        assert_eq!(
+            env_eval_request("LANG", "en_US.UTF-8"),
+            "env 4c414e47 656e5f55532e5554462d38"
+        );
+        assert_eq!(env_eval_request("EMPTY", ""), "env 454d505459 -");
     }
 
     #[test]

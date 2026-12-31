@@ -1176,3 +1176,24 @@ Hypr adapter 690,224/695,800 B; deployment 6,573,112/6,576,000 B; adapter Rust
 `footprint-1798703741` `budget_verdict=yes`, full suite 995/0/61, working-day
 36/11/6/0, omarchy 10/0. See `docs/decisions.md` D241, `docs/evidence.md`
 D241 and `docs/contracts.md` §136.
+
+## 26. D243 event-driven Lua adapter wakeup and eval env
+
+D243 removes the Lua adapter's 50 ms idle poll cap in favour of a nonblocking
+self-pipe notify pair polled alongside the authority socket, watch stream and
+eval descriptors; runtime stdout and stdin control wakeups are delivered
+immediately and `IDLE_POLL_CAP` is only a 60 s safety ceiling, while busy wait,
+watch long-poll, timers, callback retries and eval deadlines are unchanged.
+Idle evidence: `lua-adapter-court-1798731477` reports `open_ms=2
+idle_wall_ms=1000 adapter_group_cpu_ns=0 adapter_group_ctxt_switches=0`, and
+budget reports authority idle 0 ns / 0 context switches. The bounded eval
+`hl.env` path changes no rendering, composition, snapshot or publication path;
+no performance or differential claim is made. Footprint: authority stripped
+4,688,800 B unchanged; Lua adapter 1,201,336 B; Hypr adapter 693,176 B;
+deployment 6,583,312 B; adapter Rust 13,280/13,450 SLOC; deployment
+72,416/72,600 SLOC; ready RSS 6,452/6,656 KiB (budget) / 6,260/6,656 KiB
+(footprint) with the RSS delta confined to file-backed mapping residency on the
+unchanged authority binary (Pss_Anon 440 KiB). Validation:
+`budget-1798731796` PASS, `footprint-1798731812` `budget_verdict=yes`, full
+suite `test-1798731407` 996/0/61, working-day 36/11/6/0, omarchy 10/0. See
+`docs/decisions.md` D243, `docs/evidence.md` D243 and `docs/contracts.md` §138.

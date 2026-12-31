@@ -1907,6 +1907,19 @@ fn execute_shim(command: hyprctl::Command, instance: Option<&str>) -> Result<Str
                 ))
             }
         }
+        hyprctl::Command::EvalEnv { name, value } => {
+            let path = shim_eval_socket_path().map_err(|code| code.to_string())?;
+            let request = format!("{}\n", hyprctl::env_eval_request(&name, &value));
+            let response = shim_eval_request(&path, &request).map_err(|code| code.to_string())?;
+            if response == "ok" {
+                Ok(String::new())
+            } else {
+                Err(format!(
+                    "eval rejected: {}",
+                    hyprctl::bounded_text(&response, 160)
+                ))
+            }
+        }
         hyprctl::Command::Reload => {
             let path = resolve(false)?;
             let response = shim_request_bounded(&path, "reload", RELOAD_SHIM_TIMEOUT, false)

@@ -738,14 +738,21 @@ programme documents are needed; this TODO and the Atlases govern execution.
   faked or created. Gate stays open until the distribution image provisions
   pinned Omarchy PAM config and real password unlock is exercised against the
   unmodified stock lock UI.
-- [ ] **Idle wakeups deeper fix.** Remove the Lua adapter `IDLE_POLL_CAP = 50 ms`
-  polling approach; it misses work on other channels (Lua interpreter responses,
-  stdin commands) and simply raising the timeout would hurt responsiveness.
-  Implement an event-driven wait waking only for incoming IPC, Lua runtime
-  responses, configuration changes, actual timers/deadlines, child-process
-  lifecycle events and explicit control requests; target effectively zero idle
-  wakeups unless a configured service genuinely requires them. Do not bypass
-  scope fields needed for control requests; keep no polling daemons.
+- [ ] **Idle wakeups deeper fix (partial D243).** Remove the Lua adapter
+  `IDLE_POLL_CAP = 50 ms` polling approach; it misses work on other channels
+  (Lua interpreter responses, stdin commands) and simply raising the timeout
+  would hurt responsiveness. Implement an event-driven wait waking only for
+  incoming IPC, Lua runtime responses, configuration changes, actual timers/
+  deadlines, child-process lifecycle events and explicit control requests;
+  target effectively zero idle wakeups unless a configured service genuinely
+  requires them. Do not bypass scope fields needed for control requests; keep
+  no polling daemons. (D243 partial: nonblocking self-pipe notify from runtime
+  stdout and stdin threads wakes `poll(2)`; `IDLE_POLL_CAP` is now a 60 s
+  safety ceiling only, busy wait 2 ms and all watch/timer/callback/eval
+  deadlines preserved; `lua-adapter-court-1798731477` idle group CPU/context
+  switches 0/0. Still open: authority 50 ms child reaper event-driven
+  replacement, watch long-poll while callbacks are registered, and complete
+  zero-idle target.)
 - [x] **Acceptance tests must not require missing functionality.** (D219)
   Replaced count-based assertions in `tests/working_day_court.rs` with the
   versioned monotonic manifest `lab/compat-requirements/working-day-manifest.tsv`
@@ -2086,9 +2093,12 @@ enforcement, resolution-aware outputs), but the reviewer confirmed:
   `pid:`/`class:` close selectors, fullscreen_state beyond internal=0 subset.
   (D241 closed the pinned `relative=false` absolute floating resize and
   `relative=true` floating move forms via existing `omarchy-float-resize` /
-  `omarchy-float-move-rel`; inventory now 43 Implemented / 7 Partial / 15
-  Missing.) `omarchy-court` notification-remap synchronization was made
-  state-convergent; 3×10/0.)
+  `omarchy-float-move-rel`; D242 reclassified Q47 to Partial and D243 moved
+  Q42 eval `hl.env` to Implemented, so current honest counts are 43
+  Implemented / 8 Partial / 14 Missing (3 also Environment blocked), 0
+  Verified parity; Q42 uses the closed bounded `hl.env` template -> private
+  eval socket env hex -> authority `session-env runtime`.) `omarchy-court`
+  notification-remap synchronization was made state-convergent; 3×10/0.)
 - [ ] Finish interaction/geometry semantics: tiled-window dragging/reordering,
   split resizing via pointer, exact client-versus-outer-window geometry via one
   canonical geometry model (fixing the 4-pixel discrepancy once for hit
@@ -2105,8 +2115,9 @@ enforcement, resolution-aware outputs), but the reviewer confirmed:
   added an independent provenance-cited 65-form inventory and closed plain
   queries/plugin/locked/typed fullscreen actions/simple exec/legacy dispatch;
   binds, extended getoption, keyword, seterror, hyprsunset, switchxkblayout,
-  eval env/monitor/config/window_rule and pid/class close selectors remain
-  Missing/Partial; D241 closed relative resize/move); (6) tiled dragging, pointer resizing and
+  eval monitor/config/window_rule and pid/class close selectors remain
+  Missing/Partial; D241 closed relative resize/move; D243 closed pinned eval
+  `hl.env` only, not general eval); (6) tiled dragging, pointer resizing and
   canonical geometry; (7) eliminate periodic idle wakeups (event-driven app/
   adapter lifecycle, no 50 ms reaping); (8) DMA-BUF/explicit sync/GPU-native
   paths; (9) full visual effects, animations and theme fidelity; (10) full
@@ -3140,7 +3151,11 @@ existing bounded Docker laboratory, subject to every existing safety limit.
   across adapter replacement.
 - [ ] Continue moving `eval`/`dispatch` toward a persistent Lua runtime that
   interprets configuration and translates supported operations through a small
-  typed Pikes API; resist adding more phrase-specific Lua parsers.
+  typed Pikes API; resist adding more phrase-specific Lua parsers. (D243
+  partial: the pinned closed `hl.env("NAME", "VALUE", true)` form now reaches
+  authority `session-env runtime` through the bounded eval socket and real
+  launched-child proof; persistent Lua runtime/general eval, `hl.monitor`,
+  `hl.config` and `hl.window_rule` remain open.)
 
 ### B. Exhaustive Compatibility Atlas and upstream source census
 - [ ] Reconcile and extend the Compatibility Atlas, consumer inventory, parity

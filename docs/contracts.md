@@ -15688,3 +15688,45 @@ IPC request coverage baseline (D224)
   `compat-observation/2` reference observation. Scope is the minimal guest
   scenario (minimal config + foot + grim), not the full stock Omarchy/Quickshell
   oracle; no differential parity or performance superiority is claimed.
+
+## 138. Event-driven Lua adapter wakeups and bounded eval `hl.env` (D243)
+
+- **Self-pipe wake contract.** The Lua compatibility adapter owns a nonblocking
+  `UnixStream::pair()` notify pair. The runtime stdout reader thread writes a
+  wake byte after every decoded Lua runtime line and on EOF/error/overflow; the
+  stdin control thread writes one after every accepted control line and EOF.
+  `wait_io` includes the notify reader in `poll(2)` beside the authority socket,
+  optional watch stream and eval listener/client, and drains the notify pipe
+  before returning. `IDLE_POLL_CAP` is 60 s as a bounded safety ceiling only;
+  `BUSY_POLL_CAP` remains 2 ms and all watch long-poll, timer, callback retry
+  and eval receive deadlines remain unchanged and enforced. Existing watch
+  long-poll and the authority 50 ms child reaper remain as previously
+  documented.
+- **Bounded eval env.** The Hyprland shim accepts only the exact single-line
+  pinned `hl.env("NAME", "VALUE", true)` template: printable no-escape
+  content, env-name syntax <=64 bytes, value <=512 bytes with no control/0x7f/
+  backslash/quote bytes and no trailing text. It sends `env <name-hex>
+  <value-hex>` (`-` for an empty value; name hex required non-empty) over the
+  existing private Lua eval socket. `protocol.rs` parses `EvalRequest::Env`
+  with the same `MAX_ENV_NAME_BYTES`/`MAX_ENV_VALUE_BYTES` bounds and derives
+  `MAX_EVAL_REQUEST_BYTES` from them (1,160 bytes); malformed, control,
+  non-UTF-8, oversized or wrong-field input returns `err malformed`. The Lua
+  adapter checks the fresh authority snapshot/wm/unlocked state first (`err
+  locked`), then the shared bounded env overlay limit (`err rejected`), then
+  forwards `session-env <name> <hex> runtime` to the authority and updates the
+  adapter overlay only on accepted `ok env` before replying `ok`; authority
+  failures reply bounded `err <reason>`. The Hyprland shim maps the same typed
+  command through its existing private eval socket and succeeds only on exact
+  `ok`.
+- **Tests/validation.** `hyprctl.rs` unit tests accept exact pinned env forms
+  and reject false flag/control/escape/extra/oversized forms, and assert exact
+  hex encoding (including empty `-`). `tests/compat_lua_adapter.rs` proves an
+  eval env update reaches a launched child (`PIKES_EVAL_ENV` observed as
+  `value with space` via `session-exec`) and that malformed env is refused.
+  Focused `architecture_budget` 6/0 (`shell-1798731856`); full suite
+  `test-1798731407` 996 passed / 0 failed / 61 ignored; lua-adapter-court
+  `lua-adapter-court-1798731477` 7/0 with idle group CPU/context switches 0/0;
+  working-day 36/11/6/0, omarchy 10/0; budget `budget-1798731796` PASS,
+  footprint `footprint-1798731812` `budget_verdict=yes`; consumer audit
+  `shell-1798731815` PASS (Q42 Implemented; 43 Implemented / 8 Partial / 14
+  Missing, 3 Environment blocked, 0 Verified parity).

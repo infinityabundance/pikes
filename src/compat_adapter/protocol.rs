@@ -92,7 +92,7 @@ pub const MAX_SPECIAL_NAME_BYTES: usize = 32;
 /// Largest accepted relative keyboard resize delta per axis (pixels).
 pub const MAX_RESIZE_PIXELS: i32 = 1024;
 pub const MAX_MOVE_REL_STEP: i32 = 1024;
-pub const MAX_EVAL_REQUEST_BYTES: usize = 128;
+pub const MAX_EVAL_REQUEST_BYTES: usize = 2 * MAX_ENV_NAME_BYTES + 2 * MAX_ENV_VALUE_BYTES + 8;
 pub const MAX_GROUP_MEMBERS: usize = 8;
 
 /// Validated bounded inline named special-workspace token (Copy).
@@ -2555,9 +2555,10 @@ impl WorkspaceMode {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum EvalRequest {
     WorkspaceMode { workspace: u32, mode: WorkspaceMode },
+    Env { name: String, value: String },
 }
 
 fn parse_strict_slot(raw: &str) -> Option<u32> {
@@ -2582,7 +2583,23 @@ pub fn parse_eval_request(line: &str) -> Result<EvalRequest, &'static str> {
         return Err("malformed");
     }
     let fields: Vec<&str> = line.split(' ').collect();
-    if fields.len() != 3 || fields.iter().any(|field| field.is_empty()) {
+    if fields.iter().any(|field| field.is_empty()) {
+        return Err("malformed");
+    }
+    if fields.first() == Some(&"env") {
+        if fields.len() != 3 {
+            return Err("malformed");
+        }
+        let name =
+            decode_hex_field(fields[1], MAX_ENV_NAME_BYTES, false).map_err(|_| "malformed")?;
+        let value =
+            decode_hex_field(fields[2], MAX_ENV_VALUE_BYTES, true).map_err(|_| "malformed")?;
+        if !valid_env_name(&name) || !valid_env_value(&value) {
+            return Err("malformed");
+        }
+        return Ok(EvalRequest::Env { name, value });
+    }
+    if fields.len() != 3 {
         return Err("malformed");
     }
     if fields[0] != "workspace_mode" {

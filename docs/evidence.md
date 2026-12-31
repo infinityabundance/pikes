@@ -18473,3 +18473,69 @@ no host devices, no Python). Artifacts are fresh under `lab/artifacts/`.
   census, full stock oracle, executable parity contract gate, visual court,
   desktop session environment contract, concurrent damage ownership, three
   independent Compose deployments and interactive Pikes desktop).
+
+## D243 — Event-driven Lua adapter wakeups and bounded eval hl.env
+
+- **Implementation.** The Lua adapter replaces its 50 ms idle polling cap with
+  a nonblocking self-pipe notify pair (`notify_read`/`notify_write`): runtime
+  stdout lines/close/overflow and stdin control lines/EOF write a wake byte;
+  `wait_io` polls the notify reader alongside the existing socket/watch/eval
+  descriptors and drains it; `IDLE_POLL_CAP` becomes 60 s as a safety ceiling
+  with `BUSY_POLL_CAP` 2 ms and existing watch long-poll/timer/callback/eval
+  deadlines preserved. Shared `env_fits` is reused by runtime and eval env
+  paths. The Hyprland shim's closed `hl.env("NAME", "VALUE", true)` template
+  parser (`parse_eval_env`) and `env_eval_request` hex formatter feed
+  `Command::EvalEnv`; `protocol.rs` parses bounded `EvalRequest::Env` with
+  `MAX_EVAL_REQUEST_BYTES` derived from the 64/512 env limits; the Lua adapter
+  forwards `session-env <name> <hex> runtime` to the authority under lock and
+  env-limit checks and updates its overlay only on accepted `ok env`.
+- **Validation commands/artifacts.** All sequential inside the bounded lab
+  (`./lab/run ...`, oom_kill=0): `doctor-1798731374` PASS;
+  `fmt-fix-1798731397` PASS (`fmt-fix-1798731386` initial); `clippy-1798731401`
+  PASS after fixing the displaced `#[test]` attribute found by
+  `clippy-1798731392` (root cause fixed in source); focused
+  `architecture_budget` `shell-1798731856` **6/0**; full `test-1798731407`
+  **996 passed / 0 failed / 61 ignored across 70 blocks**;
+  `lua-adapter-court-1798731477` **7/0** with idle evidence `open_ms=2
+  idle_wall_ms=1000 adapter_group_cpu_ns=0 adapter_group_ctxt_switches=0`;
+  `working-day-court-1798731495` **36 PASS / 11 SKIP / 6 BLOCKED / 0 FAIL
+  across 53**; `omarchy-court-1798731527` **10 passed / 0 failed**;
+  `budget-1798731796` **PASS**; `footprint-1798731812` **budget_verdict=yes**;
+  `./lab/run shell -- sh /pikes/lab/ipc_consumer_audit.sh`
+  `shell-1798731815` `rows=65 citations=115 content_matches=65
+  hyprctl_files=111 dispatch_files=44 dynamic_lines=28 companion_lines=457
+  pinned_commit=470ba00c2fc246eaa5903863d9a81c48225687e1 verdict=PASS` with Q42
+  evidence `src/bin/pikes-compat-hypr.rs` present.
+- **Eval env child proof.** `tests/compat_lua_adapter.rs` sends hex
+  `env <PIKES_EVAL_ENV> <value with space>` to the private eval socket, gets
+  `ok`, launches a real command through authority `session-exec` and observes
+  the child write `value with space`; malformed `env 1bad -` returns `err
+  malformed` and no state change. The shim parser unit test accepts the exact
+  pinned forms and rejects false flag/control/escape/extra/oversized/empty-
+  comma forms; hex assertions cover `LANG` and empty `-`.
+- **Budget/footprint measured.** Authority **52,234/52,250 SLOC** unchanged
+  (firm ceiling not raised); renderer 2,397/2,400; nested 1,339/1,365; Lua
+  shim 2,201/2,250; client presentation 3,166/3,300; adapter Rust
+  **13,280/13,450**; deployment **72,416/72,600**; authority stripped
+  **4,688,800/4,692,000 B** unchanged; Lua adapter stripped
+  **1,201,336/1,220,000 B**; Hypr adapter stripped **693,176/695,800 B**;
+  deployment stripped **6,583,312/6,650,000 B**; ready RSS **6,452/6,656
+  KiB** (footprint baseline **6,260/6,656 KiB**); idle 0 ns / 0 context
+  switches; deps 64 normal / 70 all / 125 lock; `prod_diagnose_bytes=1815`.
+  Deliberate measured revisions with rationale in `lab/budgets.env`: adapter
+  Rust 13,200 -> 13,450, deployment SLOC 72,400 -> 72,600, deployment
+  stripped bytes 6,576,000 -> 6,650,000, ready RSS 6,144 -> 6,656. The
+  authority binary is unchanged; smaps_rollup shows Pss_Anon 440 KiB and heap
+  80 KiB with the RSS delta in resident file-backed executable/libc pages
+  (observed 6,140-6,536 KiB across probes), not private memory growth. No code
+  moved, excluded, minified, compressed or obfuscated.
+- **Compatibility counts.** Q42 `eval hl.env(<name>, <value>, true)` is
+  Implemented; current inventory **43 Implemented / 8 Partial / 14 Missing**
+  (3 also Environment blocked), **0 Verified parity**. Remaining gaps include
+  `binds`, extended input getoption, keyword/seterror, `hyprsunset`, layout
+  switching, eval monitor/config/window_rule, `pid:`/`class:` close selectors,
+  fullscreen_state beyond internal=0 and Partial no_anim/command-option forms.
+- **Non-claims.** No differential parity, visual parity, physical
+  GPU/DRM/seat/login, stock Omarchy certification or performance superiority
+  claim; watch long-poll and authority 50 ms reaper remain open, and general
+  Lua eval/persistent-runtime closure is not claimed.

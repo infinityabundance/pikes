@@ -2277,3 +2277,20 @@ real pinned Hyprland 0.57.2 (`compat-court-1798730517` `result=RAN`, real
 hyprctl/foot/grim/protocol observations). This is minimal-guest reference
 execution, not yet the complete stock Omarchy/Quickshell oracle; no parity
 claim. Full programme is in `TODO.md` §D242.
+
+**D243 eval env audit update:** pinned `eval hl.env(<name>, <value>, true)`
+(Q42) is Implemented: the Hyprland shim parses only the closed printable
+no-escape single-line template and sends bounded hex `env <name> <value>` (64/512
+limits, `-` for empty) over the private eval socket; `protocol.rs` parses
+`EvalRequest::Env`; the Lua adapter checks lock/env limits and forwards
+`session-env <name> <hex> runtime` to the authority, with a real launched-child
+proof and malformed-env refusal. `ipc_consumer_audit.sh` remains
+`rows=65 citations=115 content_matches=65 verdict=PASS`. Current honest consumer
+counts are **43 Implemented / 8 Partial / 14 Missing** (3 also Environment
+blocked), **0 Verified parity**. Remaining Partial/Missing gaps include `binds`,
+extended `input:*` getoption, keyword mutations/`seterror`, `hyprsunset`
+(Environment blocked), `switchxkblayout`, eval
+`hl.monitor`/`hl.config`/`hl.window_rule`, `pid:`/`class:` close selectors,
+fullscreen_state beyond internal=0 and Partial no_anim/command-option forms.
+See `docs/contracts.md` §138, `docs/decisions.md` D243 and `docs/evidence.md`
+D243.

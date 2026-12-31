@@ -9429,6 +9429,29 @@ fn external_adapter_eval_socket_receive_deadline_and_idle_behavior() {
         "legitimate request after stalled client"
     );
 
+    // Bounded env eval updates the runtime env overlay and reaches launched apps.
+    let env_marker = sess.runtime_dir.join("d242-eval-env.txt");
+    let _ = fs::remove_file(&env_marker);
+    let env_request = format!(
+        "env {} {}\n",
+        shim_hex("PIKES_EVAL_ENV"),
+        shim_hex("value with space")
+    );
+    assert_eq!(
+        eval_raw_response(&socket, env_request.as_bytes(), true),
+        "ok"
+    );
+    let command = format!("printf '%s' \"$PIKES_EVAL_ENV\" > {}", env_marker.display());
+    let launched = sess.ctl(&format!("session-exec {}", hex_arg(&command)));
+    assert!(launched.starts_with("ok exec"), "env exec: {launched:?}");
+    wait_until(
+        || fs::read_to_string(&env_marker).is_ok_and(|text| text == "value with space"),
+        T,
+        "eval env reaches launched child",
+    )
+    .expect("eval env marker");
+    let _ = fs::remove_file(&env_marker);
+
     // Partial request without newline has the same bounded receive deadline.
     let started = Instant::now();
     let mut partial = UnixStream::connect(&socket).expect("connect partial eval client");
@@ -9477,6 +9500,10 @@ fn external_adapter_eval_socket_receive_deadline_and_idle_behavior() {
     );
     assert_eq!(
         eval_raw_response(&socket, &[b'a'; 200], true),
+        "err malformed"
+    );
+    assert_eq!(
+        eval_raw_response(&socket, b"env 1bad -\n", true),
         "err malformed"
     );
 

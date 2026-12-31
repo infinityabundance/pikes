@@ -71,7 +71,7 @@ const CALLBACK_TIMEOUT: Duration = Duration::from_millis(250);
 const STATE_CTL_TIMEOUT: Duration = Duration::from_millis(250);
 const WATCH_BACKOFF_BASE: Duration = Duration::from_millis(100);
 const WATCH_BACKOFF_MAX: Duration = Duration::from_millis(1000);
-const IDLE_POLL_CAP: Duration = Duration::from_millis(50);
+const IDLE_POLL_CAP: Duration = Duration::from_secs(60);
 const BUSY_POLL_CAP: Duration = Duration::from_millis(2);
 const MAX_STATE_LINE_BYTES: usize = 48 * 1024;
 const RUNTIME_CHANNEL_DEPTH: usize = 64;
@@ -841,7 +841,15 @@ impl Drop for LuaRuntime {
     }
 }
 
-fn spawn_runtime_reader(stdout: std::process::ChildStdout, tx: SyncSender<RuntimeEvent>) {
+fn notify_wake(writer: &UnixStream) {
+    let _ = (&mut &*writer).write(&[1]);
+}
+
+fn spawn_runtime_reader(
+    stdout: std::process::ChildStdout,
+    tx: SyncSender<RuntimeEvent>,
+    notify: UnixStream,
+) {
     thread::spawn(move || {
         let mut reader = BufReader::new(stdout);
         let mut line = Vec::new();
@@ -855,6 +863,7 @@ fn spawn_runtime_reader(stdout: std::process::ChildStdout, tx: SyncSender<Runtim
                         let _ = tx.send(RuntimeEvent::Line(text));
                     }
                     let _ = tx.send(RuntimeEvent::Closed);
+                    notify_wake(&notify);
                     return;
                 }
                 Ok(buf) => {
@@ -867,11 +876,13 @@ fn spawn_runtime_reader(stdout: std::process::ChildStdout, tx: SyncSender<Runtim
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                 Err(_) => {
                     let _ = tx.send(RuntimeEvent::Closed);
+                    notify_wake(&notify);
                     return;
                 }
             };
             if line.len() + chunk.len() > MAX_RUNTIME_LINE_BYTES {
                 let _ = tx.send(RuntimeEvent::Overflow);
+                notify_wake(&notify);
                 return;
             }
             line.extend_from_slice(&chunk);
@@ -884,6 +895,7 @@ fn spawn_runtime_reader(stdout: std::process::ChildStdout, tx: SyncSender<Runtim
                 if tx.send(RuntimeEvent::Line(text)).is_err() {
                     return;
                 }
+                notify_wake(&notify);
             }
         }
     });
@@ -978,6 +990,8 @@ struct Adapter {
     eval_socket_path: PathBuf,
     eval_client: Option<EvalClient>,
     next_invoke_seq: u32,
+    notify_read: UnixStream,
+    notify_write: UnixStream,
 }
 
 impl Adapter {
@@ -997,6 +1011,14 @@ impl Adapter {
         let result_path = work_dir.join("config-result.txt");
         let lua_path = opts.lua.clone();
         let (eval_listener, eval_socket_path) = bind_eval_listener(&runtime_dir)?;
+        let (notify_read, notify_write) =
+            UnixStream::pair().map_err(|e| format!("create adapter notify pair: {e}"))?;
+        notify_read
+            .set_nonblocking(true)
+            .map_err(|e| format!("set notify reader nonblocking: {e}"))?;
+        notify_write
+            .set_nonblocking(true)
+            .map_err(|e| format!("set notify writer nonblocking: {e}"))?;
         Ok(Self {
             opts,
             logger,
@@ -1026,6 +1048,8 @@ impl Adapter {
             eval_socket_path,
             eval_client: None,
             next_invoke_seq: 1,
+            notify_read,
+            notify_write,
         })
     }
 
@@ -1097,7 +1121,11 @@ impl Adapter {
             .take()
             .ok_or_else(|| "lua stdout unavailable".to_string())?;
         let (tx, rx) = mpsc::sync_channel::<RuntimeEvent>(RUNTIME_CHANNEL_DEPTH);
-        spawn_runtime_reader(stdout, tx);
+        let notify = self
+            .notify_write
+            .try_clone()
+            .map_err(|e| format!("clone adapter notify writer: {e}"))?;
+        spawn_runtime_reader(stdout, tx, notify);
         let deadline = Instant::now() + Duration::from_millis(self.opts.lua_timeout_ms);
         let mut ready = false;
         let mut closed = false;
@@ -1512,6 +1540,47 @@ impl Adapter {
         }
     }
 
+    fn handle_eval_env(&mut self, name: &str, value: &str) {
+        let snapshot = self.fetch_snapshot();
+        if !snapshot
+            .as_ref()
+            .is_some_and(|entry| entry.wm && !entry.locked)
+        {
+            self.last_snapshot = snapshot;
+            self.logger
+                .log("event env result=rejected reason=locked source=eval");
+            self.eval_respond("err locked");
+            return;
+        }
+        if !self.env_fits(name, value) {
+            self.logger.log(&format!(
+                "event env result=rejected reason=limit name={} source=eval",
+                log_escape(name)
+            ));
+            self.eval_respond("err rejected");
+            return;
+        }
+        match self.session_env_request(name, value) {
+            Ok(()) => {
+                self.env.insert(name.to_string(), value.to_string());
+                self.logger.log(&format!(
+                    "event env result=updated name={} entries={} source=eval",
+                    log_escape(name),
+                    self.env.len()
+                ));
+                self.eval_respond("ok");
+            }
+            Err(error) => {
+                self.logger.log(&format!(
+                    "event env result=rejected reason={} name={} source=eval",
+                    runtime_reason(error),
+                    log_escape(name)
+                ));
+                self.eval_respond(&format!("err {error}"));
+            }
+        }
+    }
+
     fn handle_eval_request(&mut self, line: &str, now: Instant) {
         let request = match parse_eval_request(line) {
             Ok(request) => request,
@@ -1522,7 +1591,13 @@ impl Adapter {
                 return;
             }
         };
-        let EvalRequest::WorkspaceMode { workspace, mode } = request;
+        let (workspace, mode) = match request {
+            EvalRequest::WorkspaceMode { workspace, mode } => (workspace, mode),
+            EvalRequest::Env { name, value } => {
+                self.handle_eval_env(&name, &value);
+                return;
+            }
+        };
         let mode_token = mode.as_str();
         if !self.runtime.as_ref().is_some_and(|runtime| runtime.alive) {
             self.logger.log(&format!(
@@ -1992,10 +2067,30 @@ impl Adapter {
         }
     }
 
+    fn drain_notify(&self) {
+        let mut bytes = [0u8; 64];
+        loop {
+            match (&self.notify_read).read(&mut bytes) {
+                Ok(0) => break,
+                Ok(_) => continue,
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                    ) =>
+                {
+                    break
+                }
+                Err(_) => break,
+            }
+        }
+    }
+
     fn wait_io(&self, timeout: Duration) -> Result<(), String> {
         let timespec = Timespec::try_from(timeout).unwrap_or_default();
         let mut pfds: Vec<PollFd<'_>> = Vec::new();
         pfds.push(PollFd::new(self.sock.fd(), PollFlags::IN));
+        pfds.push(PollFd::new(&self.notify_read, PollFlags::IN));
         if let Some(stream) = self.watch.as_ref() {
             pfds.push(PollFd::new(stream.stream(), PollFlags::IN));
         }
@@ -2012,7 +2107,10 @@ impl Adapter {
         }
         loop {
             match poll(&mut pfds, Some(&timespec)) {
-                Ok(_) => return Ok(()),
+                Ok(_) => {
+                    self.drain_notify();
+                    return Ok(());
+                }
                 Err(rustix::io::Errno::INTR) => continue,
                 Err(e) => return Err(format!("poll: {e}")),
             }
@@ -2056,23 +2154,25 @@ impl Adapter {
         timeout
     }
 
+    fn env_fits(&self, name: &str, value: &str) -> bool {
+        let previous_len = self.env.get(name).map_or(0, String::len);
+        let total: usize = self
+            .env
+            .iter()
+            .map(|(key, old)| key.len() + old.len())
+            .sum::<usize>()
+            - previous_len
+            + name.len()
+            + value.len();
+        (self.env.contains_key(name) || self.env.len() < protocol::MAX_ENV_ENTRIES)
+            && total <= protocol::MAX_ENV_TOTAL_BYTES
+    }
+
     fn handle_runtime_line(&mut self, runtime: &mut LuaRuntime, line: &str, now: Instant) {
         if line.starts_with("env\t") {
             match parse_runtime_env(line) {
                 Ok((name, value)) => {
-                    let previous_len = self.env.get(&name).map_or(0, String::len);
-                    let total: usize = self
-                        .env
-                        .iter()
-                        .map(|(key, old)| key.len() + old.len())
-                        .sum::<usize>()
-                        - previous_len
-                        + name.len()
-                        + value.len();
-                    if (!self.env.contains_key(&name)
-                        && self.env.len() >= protocol::MAX_ENV_ENTRIES)
-                        || total > protocol::MAX_ENV_TOTAL_BYTES
-                    {
+                    if !self.env_fits(&name, &value) {
                         self.logger.log(&format!(
                             "event env result=rejected reason=limit name={} source=runtime",
                             log_escape(&name)
@@ -3257,6 +3357,16 @@ impl Adapter {
         self.logger.log("event ready");
 
         let (tx, rx) = mpsc::channel::<String>();
+        let stdin_notify = match self.notify_write.try_clone() {
+            Ok(stream) => stream,
+            Err(e) => {
+                self.logger.log(&format!(
+                    "event notify_error reason={}",
+                    log_escape(&e.to_string())
+                ));
+                return 1;
+            }
+        };
         thread::spawn(move || {
             let stdin = io::stdin();
             for line in stdin.lock().lines() {
@@ -3264,7 +3374,9 @@ impl Adapter {
                 if tx.send(line).is_err() {
                     break;
                 }
+                notify_wake(&stdin_notify);
             }
+            notify_wake(&stdin_notify);
         });
 
         let mut exit_code = 0;

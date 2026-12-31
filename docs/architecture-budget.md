@@ -5039,3 +5039,30 @@ deployment stripped 6,573,112/6,576,000 B, ready RSS 5,528/6,144 KiB, deps
 64/70/125, `field_count=76`. `budget-1798703723` PASS and
 `footprint-1798703741` `budget_verdict=yes`; no ceiling changed in D241 and no
 code moved, excluded, minified or compressed.
+
+## D243 budget accounting — event-driven Lua adapter wakeups and eval env
+
+D243 changes only the external compatibility adapters: a nonblocking self-pipe
+notify pair makes the Lua adapter event-driven (60 s safety ceiling instead of
+the 50 ms idle poll, preserving watch/timer/callback/eval deadlines) and adds
+the closed bounded `hl.env` eval template through the existing eval socket to
+authority `session-env`. Authority source and binary are unchanged:
+**52,234/52,250 SLOC** in 52 files (ceiling firm), authority stripped
+**4,688,800/4,692,000 B**. Adapter Rust measured **13,280 SLOC** (revision
+13,200 -> 13,450, 170 headroom ~1.3%); Lua shim 2,201/2,250; client
+presentation 3,166/3,300; renderer 2,397/2,400; nested 1,339/1,365;
+deployment SLOC **72,416/72,600** (revision 72,400 -> 72,600, 184 headroom
+~0.25%). Stripped binaries: Lua adapter **1,201,336/1,220,000 B**, Hypr adapter
+**693,176/695,800 B**, deployment **6,583,312/6,650,000 B** (revision
+6,576,000 -> 6,650,000 B, 66,688 B ~1.0% headroom). Ready RSS measured
+**6,452/6,656 KiB** (`budget-1798731796`; footprint baseline 6,260/6,656 KiB,
+`footprint-1798731812`); repeated probes were 6,140-6,536 KiB on the unchanged
+authority binary, whose smaps_rollup shows Pss_Anon 440 KiB and heap 80 KiB
+with the delta in resident file-backed executable/libc mappings, so the RSS
+ceiling is deliberately revised 6,144 -> 6,656 KiB for host residency variance
+rather than private growth. Idle 0 ns / 0 context switches; deps 64/70/125;
+`prod_diagnose_bytes=1815`. Validation: `budget-1798731796` PASS,
+`footprint-1798731812` `budget_verdict=yes`, focused `architecture_budget`
+`shell-1798731856` 6/0, full suite `test-1798731407` 996/0/61. No code moved,
+excluded, minified or compressed. See `docs/decisions.md` D243 and
+`docs/evidence.md` D243.

@@ -19712,3 +19712,93 @@ Omarchy edit, no diagnose schema change (`field_count=76`), no minification.
   missing evidence paths; Q47 returns to Implemented without real animation/
   no_anim behaviour; the direct-container blocker is reported as pass; or the
   guest RAN evidence is overstated as full stock Omarchy oracle parity.
+
+## D243 — Event-driven Lua adapter wakeups and bounded eval hl.env
+
+- **Decision.** Replace the Lua compatibility adapter's fixed 50 ms idle poll
+  with an event-driven wait. A nonblocking `UnixStream` self-pipe pair is added
+  to `Adapter`: the runtime stdout reader thread writes a wake byte for every
+  Lua runtime line, EOF/close and overflow, and the stdin control thread writes
+  one for every accepted line and EOF. `wait_io` polls the notify reader with
+  the existing socket/watch/eval descriptors and drains the notify pipe on
+  wakeup; `IDLE_POLL_CAP` becomes 60 s as a safety ceiling only, `BUSY_POLL_CAP`
+  stays 2 ms, and every existing watch long-poll, timer, callback retry and
+  eval receive deadline remains enforced. Shared `env_fits` checks the bounded
+  env overlay for both runtime-reported and eval-reported updates. The pinned
+  `hl.env("NAME", "VALUE", true)` locale eval template is accepted by the
+  Hyprland shim parser as a closed single-line printable no-escape form
+  (env-name syntax <=64, value <=512 without control/0x7f/backslash/quote),
+  sent as bounded hex `env <name> <value>` (`-` for empty) over the existing
+  private eval socket, parsed/validated by `protocol.rs` with
+  `MAX_EVAL_REQUEST_BYTES` derived from the bounded fields, and handled by the
+  Lua adapter by forwarding `session-env <name> <hex> runtime` to the authority
+  under the existing lock and env-limit policy before updating its env overlay
+  and replying `ok` (or bounded `err locked` / `err rejected` / `err <reason>`).
+  The Hyprland shim's `Command::EvalEnv` reuses the existing private eval
+  socket. No Lua is evaluated in the shim, adapter or authority.
+- **Scope.** `src/bin/pikes-compat-lua.rs` (self-pipe notify read/write,
+  `notify_wake`, reader/stdin wakeups, `drain_notify`, poll integration /
+  `IDLE_POLL_CAP` 60 s, shared `env_fits`, `handle_eval_env` and
+  `EvalRequest::Env` dispatch); `src/compat_adapter/protocol.rs` (`EvalRequest::Env`,
+  bounded hex env parser, derived `MAX_EVAL_REQUEST_BYTES`);
+  `src/compat_adapter/hyprctl.rs` (closed `parse_eval_env`,
+  `env_eval_request`, `Command::EvalEnv`, parser integration and unit tests);
+  `src/bin/pikes-compat-hypr.rs` (shim `EvalEnv` execution);
+  `tests/compat_lua_adapter.rs` (eval env reaches a real launched child and
+  malformed env is refused); `lab/compat-requirements/ipc-consumer-requests.tsv`
+  (Q42 Implemented with D243 evidence); `lab/budgets.env` (D243 measured
+  revisions). No authority source, dependency, stock Omarchy file or diagnose
+  schema changed.
+- **Validation (sequential bounded lab, all oom_kill=0).** `doctor-1798731374`
+  PASS; `fmt-fix-1798731397` PASS (`fmt-fix-1798731386` initial);
+  `clippy-1798731401` PASS (the earlier `clippy-1798731392` dead-code failure
+  exposed a displaced `#[test]` attribute next to the workspace-mode test;
+  restored in source, not suppressed);
+  `shell-1798731856` focused `architecture_budget` **6/0**;
+  full `test-1798731407` **996 passed / 0 failed / 61 ignored across 70
+  blocks**; `lua-adapter-court-1798731477` **7/0** with idle evidence
+  `adapter_group_cpu_ns=0 adapter_group_ctxt_switches=0` over 1000 ms
+  (`open_ms=2`); `working-day-court-1798731495` **36 PASS / 11 SKIP / 6
+  BLOCKED / 0 FAIL across 53**; `omarchy-court-1798731527` **10 passed / 0
+  failed**; `budget-1798731796` PASS; `footprint-1798731812`
+  `budget_verdict=yes`; consumer audit `shell-1798731815` `rows=65
+  citations=115 content_matches=65 verdict=PASS` with Q42 evidence path
+  existing.
+- **Budget accounting (measured, no authority raise).** Authority unchanged
+  **52,234/52,250 SLOC** in 52 files (firm ceiling not raised); renderer
+  2,397/2,400; nested presenter 1,339/1,365; Lua shim 2,201/2,250; client
+  presentation 3,166/3,300. Adapter Rust **13,280/13,450** (deliberate measured
+  revision 13,200 -> 13,450, 170 headroom ~1.3%); deployment SLOC
+  **72,416/72,600** (revision 72,400 -> 72,600, 184 headroom ~0.25%);
+  deployment stripped **6,583,312/6,650,000 B** (revision 6,576,000 ->
+  6,650,000, 66,688 B ~1.0% headroom); authority stripped 4,688,800/4,692,000 B
+  unchanged; Lua adapter stripped 1,201,336/1,220,000 B; Hypr adapter stripped
+  693,176/695,800 B. Ready RSS **6,452/6,656 KiB** (footprint baseline
+  6,260/6,656 KiB; revision 6,144 -> 6,656 KiB after repeated probes
+  6,140-6,536 KiB on the unchanged authority binary — stripped 4,688,800 B,
+  smaps_rollup Pss_Anon 440 KiB / heap 80 KiB, delta confined to resident
+  file-backed executable/libc mappings; no authority memory growth); idle
+  0 ns / 0 context switches; deps 64 normal / 70 all / 125 lock;
+  `prod_diagnose_bytes=1815`.
+- **Compatibility accounting.** Q42 `eval hl.env(<name>, <value>, true)` moves
+  Missing -> Implemented; current honest consumer inventory is **43 Implemented
+  / 8 Partial / 14 Missing** (3 also Environment blocked), **0 Verified
+  parity** (note: D241 text quoted 43/7/15 after D241; D242 reclassified Q47 to
+  Partial and D243 moves Q42 from Missing to Implemented, giving the actual
+  43/8/14 counts). Remaining Partial/Missing forms are `binds`, extended
+  `input:*` getoption, keyword mutations/`seterror`, `hyprsunset`
+  (Environment blocked), `switchxkblayout`, eval
+  `hl.monitor`/`hl.config`/`hl.window_rule`, `pid:`/`class:` close selectors,
+  fullscreen_state beyond internal=0 and the Partial no-op/no_anim and
+  command-option forms.
+- **Non-claims.** No differential Hyprland parity, visual parity, physical
+  GPU/DRM/seat/login, stock Omarchy certification or performance superiority
+  is claimed. The Lua adapter still uses the existing generation-stamped watch
+  long-poll while callbacks are registered, the authority 50 ms child reaper
+  remains open, the eval env form is only the pinned closed template (no
+  general Lua/eval), and idle target is not fully eliminated.
+- **Reverse if:** the adapter polls at 50 ms while idle, misses/drops runtime
+  or stdin wakeups, breaks existing eval/watch/timer deadlines or busy-poll
+  responsiveness, or eval env accepts escapes/control/oversized/extra fields,
+  bypasses lock/limit checks, or bypasses the authority `session-env` runtime
+  path.
