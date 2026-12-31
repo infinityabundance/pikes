@@ -20684,10 +20684,13 @@ Omarchy edit, no diagnose schema change (`field_count=76`), no minification.
   `guest_input_names=Power Button;QEMU Virtio Keyboard;QEMU Virtio Tablet;`;
   `lua_startup_callbacks=3 runtime_ended=no`; clean interaction kept
   `epoch=1`, `restarts=0`, `input_source_disconnects=0`,
-  `input_source_epoch_fenced=0`; menu click visible at 371 ms and 1,144 ms
-  in two single observations, `Super+Space` at 2,940 ms; the menu stayed
-  open until Escape in both paths and closed on Escape; `omarchy launch
-  about` opened the stock fastfetch About TUI.
+  `input_source_epoch_fenced=0`. Repeated host-side VNC screenshot trials
+  (about 60–100 ms sampling overhead per frame): menu-icon click visible at
+  934/1,201/1,335 ms (median 1,201 ms) and `Super+Space` at 880/902/1,164 ms
+  (median 902 ms); the menu stayed open 1.5 s after appearing in every
+  trial and closed on Escape; `omarchy launch about` opened the stock
+  fastfetch About TUI. Idle after closing it: guest load 1.12, no worker
+  restarts, `commits` stable between samples.
 - **Honest limits.** Latency numbers are single observations under shared
   TCG scheduling, not a benchmark; the nested worker and cage still do
   emulated full-frame work; implicit pointer grab is not implemented; the

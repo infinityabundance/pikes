@@ -19346,10 +19346,12 @@ no host devices, no Python). Artifacts are fresh under `lab/artifacts/`.
   `pikes-desktop-omarchy:4.6.3-pikes-d250-arch2026-12-20`).** Guest input
   `Power Button;QEMU Virtio Keyboard;QEMU Virtio Tablet` (no PS/2 keyboard);
   `lua_startup_callbacks=3 runtime_ended=no`; cage log `Loading WLR_RENDERER
-  option: pixman / Creating pixman renderer`; a single menu-icon click made
-  the Omarchy menu visible at 371 ms (second observation 1,144 ms) and it
-  remained open until Escape; a single `Super+Space` made the menu visible
-  once (observed 2,940 ms under TCG load) and stayed open until Escape;
+  `Loading WLR_RENDERER
+  option: pixman / Creating pixman renderer`; host-side VNC screenshot
+  trials (about 60–100 ms sampling overhead) measured menu-icon click
+  visible at 934/1,201/1,335 ms (median 1,201 ms) and `Super+Space` at
+  880/902/1,164 ms (median 902 ms); in every trial the menu stayed open
+  1.5 s after appearing and closed on Escape;
   `omarchy launch about` opened the stock fastfetch About TUI (`wm_windows=2`,
   `foot` process); worker stayed `epoch=1`, `restarts=0`,
   `input_source_disconnects=0`, `input_source_epoch_fenced=0` throughout;

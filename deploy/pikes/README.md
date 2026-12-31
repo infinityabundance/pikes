@@ -193,9 +193,11 @@ Root causes found and fixed in the standalone desktop:
 - **Top bar / menu were extremely slow.** The guest ran single-threaded TCG
   and the cage viewer used the GLES2/llvmpipe software GL path. The guest
   now uses multi-threaded TCG (`-accel tcg,thread=multi`, 2 vCPUs) and the
-  wlroots pixman software renderer (`WLR_RENDERER=pixman`). In the live
-  guest a menu click became visible in ~0.4–1.1 s and one `Super+Space` in
-  ~2.9 s (single observations under emulation; not a benchmark).
+  wlroots pixman software renderer (`WLR_RENDERER=pixman`). In repeated
+  host-side VNC screenshot trials (about 60–100 ms sampling overhead) a
+  menu click became visible in 934–1,335 ms (median 1,201 ms) and one
+  `Super+Space` in 880–1,164 ms (median 902 ms); the menu stayed open and
+  closed on Escape every time (emulated guest, not a benchmark).
 - **Worker false stall-retirements.** The authority's default 500 ms worker
   stall budget was exceeded by legitimate TCG frame work; the authority
   fenced the live worker's input source (`input source write: Broken pipe`)
