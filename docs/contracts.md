@@ -15664,3 +15664,27 @@ IPC request coverage baseline (D224)
   (43 Implemented / 7 Partial / 15 Missing, zero Verified parity). Real
   window-pop test proves geometry/lock/workspace preservation; full suite
   995/0/61, working-day 36/11/6/0, omarchy 10/0, budget/footprint PASS.
+
+## 137. Strengthened consumer inventory audit and authorized real-Hyprland guest evidence (D242)
+
+- `lab/ipc_consumer_audit.sh` checks pinned revision metadata (`lab/omarchy.lock`
+  vs manifest and fixture marker), exact header/schema, contiguous `QNN` contract
+  IDs (missing/duplicate/unclassified fail), seven-way classification and
+  implementation/environment consistency, closed dimensions, repo evidence path
+  existence and cited line existence/non-comment/content-token matching derived
+  from each row's request syntax. It also reports dynamic/transitive Lua/shell/
+  Quickshell/companion scan counts. Current result: `rows=65 citations=115
+  content_matches=65 hyprctl_files=111 dispatch_files=44 dynamic_lines=28
+  companion_lines=457 pinned_commit=470ba00c2fc246eaa5903863d9a81c48225687e1
+  verdict=PASS`. Q47 `set_prop(no_anim)` is Partial (no-op until real animation
+  behaviour); inventory is 42 Implemented / 8 Partial / 15 Missing (3 also
+  Environment blocked), zero Verified parity.
+- Authorized pinned image locks verified (`hyprland 0.57.2-5`, Chromium
+  159.0.8154.112). Direct container Hyprland execution remains honestly
+  BLOCKED (`CBackend::create() failed`, no DRM/seat). The disposable QEMU TCG
+  guest `compat-court --mode guest` executes real pinned Hyprland 0.57.2
+  (commit 11cbc6c): `compat-court-1798730517` `result=RAN qemu_exit=0`, real
+  DRM card1/seatd/Wayland socket/hyprctl/foot/grim PNG and normalized
+  `compat-observation/2` reference observation. Scope is the minimal guest
+  scenario (minimal config + foot + grim), not the full stock Omarchy/Quickshell
+  oracle; no differential parity or performance superiority is claimed.

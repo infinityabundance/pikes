@@ -2263,3 +2263,17 @@ move to Implemented: current honest consumer counts 43 Implemented / 7 Partial /
 15 Missing (3 also Environment blocked), zero Verified parity. Full suite
 995/0/61, working-day 36/11/6/0, omarchy 10/0, budget/footprint PASS. See
 `docs/contracts.md` §136, `docs/decisions.md` D241 and `docs/evidence.md` D241.
+
+**D242 consumer audit and authorized oracle progress:** `ipc_consumer_audit.sh`
+now verifies pinned revision metadata, exact schema, contiguous unclassified/
+missing/duplicate IDs, classification/environment/dimension consistency,
+evidence paths, citation line content tokens and dynamic/transitive scan counts
+(`rows=65 citations=115 content_matches=65 verdict=PASS`). Q47 `no_anim` is now
+honestly Partial (current no-op is not parity); consumer counts 42 Implemented /
+8 Partial / 15 Missing, zero Verified parity. Maintainer authorization is now
+recorded: pinned Hyprland and browser image locks verify; direct container
+Hyprland stays BLOCKED (no DRM/seat); the disposable QEMU TCG guest executes
+real pinned Hyprland 0.57.2 (`compat-court-1798730517` `result=RAN`, real
+hyprctl/foot/grim/protocol observations). This is minimal-guest reference
+execution, not yet the complete stock Omarchy/Quickshell oracle; no parity
+claim. Full programme is in `TODO.md` §D242.

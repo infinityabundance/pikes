@@ -18444,3 +18444,32 @@ no host devices, no Python). Artifacts are fresh under `lab/artifacts/`.
 - **Non-claims.** Still no pinned differential oracle (0 Verified parity), no
   physical GPU/DRM/seat/login/PAM claim, no new performance claim; remaining
   misses above remain Missing/Partial.
+
+## D242 — Strengthened audit, Q47 honesty and authorized real Hyprland guest RAN evidence
+
+- **Audit and classification.** `ipc_consumer_audit.sh` strengthened in place
+  (revision/header/contiguous IDs/classification/evidence-path/citation content
+  matching plus dynamic/transitive scan). Result: `rows=65 citations=115
+  content_matches=65 hyprctl_files=111 dispatch_files=44 dynamic_lines=28
+  companion_lines=457 pinned_commit=470ba00c2fc246eaa5903863d9a81c48225687e1
+  verdict=PASS`. Q47 `no_anim` reclassified Partial (current no-op is not
+  parity); counts 42 Implemented / 8 Partial / 15 Missing (3 Environment
+  blocked), 0 Verified parity.
+- **Authorized reference images and execution.** `doctor-1798730503` PASS;
+  `./lab/run compat-image` cached/verified pinned Hyprland 0.57.2-5;
+  `./lab/run browser-image` cached/verified Chromium 159.0.8154.112-1;
+  `compat-court --mode reference` (container) `compat-court-1798730512`
+  **BLOCKED** exit 134 `CBackend::create() failed`, no DRM/seat, never counted
+  as pass; `compat-court --mode guest` (QEMU TCG) `compat-court-1798730517`
+  **RAN** `qemu_exit=0`, real pinned Hyprland 0.57.2 (11cbc6c), DRM card1,
+  seatd, Wayland socket, `hyprctl clients=1`, real foot mapped, real grim PNG
+  `0x140x0xf0`, normalized reference-observation file with 71 protocol globals
+  and workspace/client/config/ipc/hyprctl observations.
+- **Scope/non-claims.** The guest scenario uses a minimal Hyprland config,
+  foot and grim; it is first genuine reference execution but not the complete
+  stock Omarchy/Quickshell/themes/services oracle demanded by D242 §C. No
+  differential parity, visual parity, physical/GPU, or performance claim is
+  made. `TODO.md` §D242 records the full remaining programme (exhaustive source
+  census, full stock oracle, executable parity contract gate, visual court,
+  desktop session environment contract, concurrent damage ownership, three
+  independent Compose deployments and interactive Pikes desktop).

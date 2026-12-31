@@ -19669,3 +19669,46 @@ Omarchy edit, no diagnose schema change (`field_count=76`), no minification.
   mutates non-floating windows, exceeds the authority delta/coordinate bounds,
   changes absolute move semantics, or the inventory claims differential parity
   without the pinned Hyprland oracle.
+
+## D242 — Strengthened consumer audit, Q47 honesty, authorized reference image verification and first real QEMU Hyprland RAN evidence
+
+- **Decision.** Record the complete latest review and exhaustive Omarchy parity
+  programme in `TODO.md` §D242 (no new planning system). Correct Q47
+  `hl.dsp.window.set_prop(no_anim)` from Implemented to Partial because it is
+  currently a no-op while animations are absent; inventory counts are now 42
+  Implemented / 8 Partial / 15 Missing (3 Environment blocked), zero Verified
+  parity. Strengthen `lab/ipc_consumer_audit.sh` in place (no new framework): it
+  now verifies pinned Omarchy commit metadata against `lab/omarchy.lock` and the
+  fixture marker; exact header/schema; contiguous QNN IDs with missing/duplicate/
+  unclassified failure; closed classification/implementation/environment/
+  dimension validation; evidence repo-path existence; cited line existence,
+  non-comment/non-blank content and a request-derived content token match per
+  row; and reports dynamic/transitive shell/Lua/Quickshell/companion scan counts.
+  Corrected Q57 provenance to actual pinned pin call sites discovered by the
+  stronger check. Audit result: `rows=65 citations=115 content_matches=65
+  hyprctl_files=111 dispatch_files=44 dynamic_lines=28 companion_lines=457
+  pinned_commit=470ba00c2fc246eaa5903863d9a81c48225687e1 verdict=PASS`.
+- **Authorized reference work executed (bounded lab).** With the explicit
+  maintainer authorization recorded, `compat-image` and `browser-image` verified
+  their existing pinned locks (`hyprland 0.57.2-5`, `chromium 159.0.8154.112-1`,
+  base/omarchy/image locks matching). Direct unprivileged container Hyprland
+  reference remains `BLOCKED` with `CBackend::create() failed` because no DRM/
+  seat (`wayland_socket=no dev_dri=absent seatd_sock=absent`) — never treated as
+  pass. The existing disposable QEMU TCG guest court then executed the real
+  pinned Hyprland binary successfully: `compat-court --mode guest` artifact
+  `compat-court-1798730517` reports `mode=guest result=RAN qemu_exit=0
+  observation=/lab/out/reference-observation.txt
+  fallback_hyprland_env_verified=yes`, real host DRM node `card1` (virtio-gpu),
+  seatd ready, Hyprland version `0.57.2` commit `11cbc6c`, real Wayland socket,
+  real `hyprctl clients`=1, real foot mapped, real `grim` PNG 0x140x0xf0 output,
+  and a normalized `compat-observation/2` reference file (protocol globals,
+  workspace/client/config/ipc surface observations). This is genuine real
+  Hyprland execution, but only the bounded minimal guest scenario (minimal
+  Hyprland config + foot + grim): it is not yet the complete stock Omarchy/
+  Quickshell desktop oracle required by D242 §C, and no differential parity or
+  performance claim is derived from it.
+- **Reverse if:** the strengthened audit accepts file/line bounds without content
+  matching, missing/duplicate/unclassified rows, stale pinned revision or
+  missing evidence paths; Q47 returns to Implemented without real animation/
+  no_anim behaviour; the direct-container blocker is reported as pass; or the
+  guest RAN evidence is overstated as full stock Omarchy oracle parity.
