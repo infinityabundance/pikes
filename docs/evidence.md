@@ -19260,3 +19260,35 @@ no host devices, no Python). Artifacts are fresh under `lab/artifacts/`.
 - **Reverse if:** service startup causes Lua runtime termination or audio/
   portal service claims exceed observed evidence; Python/Hyprland enters the
   closure; or services are treated as full Omarchy ecosystem parity.
+
+## D253 — stock Omarchy theme wallpaper rendered (real assets, no placeholder)
+
+- **What changed.** Added the official `[omarchy]` repository (after pinned
+  Arch snapshot repos, official `SigLevel = Optional TrustAll`) and pinned
+  `omarchy-themes-backgrounds 2026.12.21-1` (79 MiB stock theme stills, no
+  dependencies), `qt6-imageformats 6.12.1-2` and `inotify-tools 4.26.298-1`;
+  lock hash `decf183e323f1d09de7cb2f4a13128a1d5f9f886fdc842046bc8a4cb82efba9f`
+  (369 entries, zero Python). `imagemagick` and the generated-mark fallback
+  were removed. First attempt placed `[omarchy]` first and pulled non-snapshot
+  `glibc`/`quickshell`/`wlroots` versions; the lock check caught it and the
+  repo was moved last. `guest-boot.sh` now links the stock sorted first
+  background (Tokyo Night `0-liftoff.webp`) to `current/background`.
+- **Live evidence (host Compose, image
+  `pikes-desktop-omarchy:4.6.3-pikes-d250-arch2026-12-20`).**
+  `theme_background=stock file=0-liftoff.webp bytes=1234854`;
+  Quickshell warnings for `Unsupported image format` and
+  `current/background` are absent; `desktop_capture_shell=ok bytes=1088453`
+  visibly shows the stock Tokyo Night wallpaper, stock bar/icons and startup
+  notifications; `desktop_capture_settled=ok bytes=160352`; session user uid
+  1000, `XDG_RUNTIME_DIR=/run/user/1000`, bus/PipeWire/portals and Lua
+  callbacks remain healthy (`runtime_ended=no`), container running
+  OOM=false/restarts=0. Static `deploy/validate.sh` PASS=48 FAIL=0.
+- **Non-claims / limits.** Only the stock still background path is verified;
+  video/motion backgrounds and intros (`owe` + themes intros/loops) are not
+  installed because stock `owe` pulls `ffmpeg` -> `vapoursynth` -> `python`,
+  which violates the no-Python rule. No theme switching, per-theme background
+  cycling, lock-screen wallpaper or differential visual parity is claimed;
+  Atlas remains 0 Verified.
+- **Reverse if:** the stock background path is replaced by generated assets;
+  the Omarchy repo shadows pinned Arch packages; or background rendering is
+  claimed for unsupported video/intro/theme-switch paths.

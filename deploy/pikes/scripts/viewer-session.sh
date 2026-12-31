@@ -282,6 +282,15 @@ ev "pikes_status_layer_count=$(printf '%s\n' "$st" | awk -F= '$1 == "layer_count
 printf '%s\n' "$st" > "$EVIDENCE/pikes-status.txt"
 /usr/bin/pikes ctl --runtime-dir "$RUNTIME" omarchy-state > "$EVIDENCE/omarchy-state.txt" 2>/dev/null || true
 
+if command -v grim >/dev/null 2>&1; then
+    if env XDG_RUNTIME_DIR="$RUNTIME" WAYLAND_DISPLAY="$parent_display" \
+            /usr/bin/grim "$EVIDENCE/desktop-shell.png" >/dev/null 2>&1; then
+        ev "desktop_capture_shell=ok bytes=$(stat -c %s "$EVIDENCE/desktop-shell.png" 2>/dev/null || echo 0) sha256=$(sha256sum "$EVIDENCE/desktop-shell.png" 2>/dev/null | awk '{print $1}')"
+    else
+        ev "desktop_capture_shell=failed"
+    fi
+fi
+
 # Start one normal Omarchy terminal; users launch further stock applications
 # from the Omarchy menu and shortcuts with the VNC keyboard/mouse.
 /usr/bin/foot --app-id=pikes-desktop-terminal --title=Omarchy \

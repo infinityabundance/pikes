@@ -63,7 +63,11 @@ export LANG=C.UTF-8 LC_ALL=C.UTF-8 TERM=xterm-256color
 unset WAYLAND_DISPLAY DISPLAY WAYLAND_SOCKET HYPRLAND_INSTANCE_SIGNATURE || true
 
 mkdir -p "$HOME/.local/bin" "$HOME/.config" "$XDG_STATE_HOME/omarchy/current/theme" \
-    "$XDG_CACHE_HOME" "$XDG_DATA_HOME" "$TMPDIR"
+    "$XDG_CACHE_HOME" "$XDG_DATA_HOME/fonts/omarchy" "$TMPDIR"
+if [ -f /usr/share/omarchy/default/fonts/omarchy/omarchy.ttf ]; then
+    cp /usr/share/omarchy/default/fonts/omarchy/omarchy.ttf \
+        "$XDG_DATA_HOME/fonts/omarchy/omarchy.ttf" 2>/dev/null || true
+fi
 if [ -d /usr/share/omarchy/config ]; then
     cp -a /usr/share/omarchy/config/. "$HOME/.config/" 2>/dev/null || true
 fi
@@ -94,6 +98,9 @@ exec "$@"
 UWSM_EOF
 chmod 755 "$HOME/.local/bin/uwsm-app"
 chown -R "$DESKTOP_UID:$DESKTOP_GID" "$HOME" 2>/dev/null || true
+env HOME="$HOME" XDG_CACHE_HOME="$XDG_CACHE_HOME" XDG_DATA_HOME="$XDG_DATA_HOME" \
+    /usr/sbin/setpriv --reuid="$DESKTOP_UID" --regid="$DESKTOP_GID" --clear-groups \
+    fc-cache -f > "$EVIDENCE/fc-cache.log" 2>&1 || true
 
 if [ -x /usr/share/omarchy/bin/omarchy-theme-set-templates ] && [ -d "$THEME_STATE/next-theme" ]; then
     env HOME="$HOME" XDG_RUNTIME_DIR="$RUNTIME" XDG_CONFIG_HOME="$XDG_CONFIG_HOME" \
@@ -106,6 +113,20 @@ if [ -x /usr/share/omarchy/bin/omarchy-theme-set-templates ] && [ -d "$THEME_STA
     cp -a "$THEME_STATE/next-theme/." "$THEME_STATE/theme/" 2>/dev/null || true
     rm -rf "$THEME_STATE/next-theme"
     chown -R "$DESKTOP_UID:$DESKTOP_GID" "$THEME_STATE" 2>/dev/null || true
+fi
+BG=""
+if [ -d "$THEME_STATE/theme/backgrounds" ]; then
+    BG="$(find -L "$THEME_STATE/theme/backgrounds" -maxdepth 1 -type f \
+        \( -iname '*.jpg' -o -iname '*.jpeg' -o -iname '*.png' -o -iname '*.gif' -o -iname '*.bmp' -o -iname '*.webp' \
+           -o -iname '*.mp4' -o -iname '*.m4v' -o -iname '*.mov' -o -iname '*.webm' -o -iname '*.mkv' -o -iname '*.avi' \) \
+        -print 2>/dev/null | LC_ALL=C sort | head -n1)"
+fi
+if [ -n "$BG" ] && [ -f "$BG" ]; then
+    ln -nsf "$BG" "$THEME_STATE/background" 2>/dev/null || true
+    chown -h "$DESKTOP_UID:$DESKTOP_GID" "$THEME_STATE/background" 2>/dev/null || true
+    ev "theme_background=stock file=${BG##*/} bytes=$(stat -c %s "$BG" 2>/dev/null || echo 0)"
+else
+    ev "theme_background=missing"
 fi
 if [ -x /usr/share/omarchy/bin/omarchy-font-set ]; then
     env HOME="$HOME" XDG_RUNTIME_DIR="$RUNTIME" XDG_CONFIG_HOME="$XDG_CONFIG_HOME" \

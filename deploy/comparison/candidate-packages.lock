@@ -98,6 +98,7 @@ hwdata 0.414-1
 iana-etc 20260617-1
 icu 78.3-1
 iniparser 4.3.2-1
+inotify-tools 4.26.298-1
 iproute2 7.3.0-1
 iptables 1:1.8.13-1
 iputils 20250605-1
@@ -268,6 +269,7 @@ nftables 1:1.1.7-3
 noto-fonts-emoji 1:20260924-1
 npth 1.8-1
 numactl 2.0.19-1
+omarchy-themes-backgrounds 2026.12.21-1
 oniguruma 6.9.10-3
 openssl 4.1.1-1
 opus 1.6.1-1
@@ -300,6 +302,7 @@ qemu-system-x86 11.1.4-1
 qemu-system-x86-firmware 11.1.4-1
 qt6-base 6.12.1-2
 qt6-declarative 6.12.1-1
+qt6-imageformats 6.12.1-2
 qt6-svg 6.12.1-1
 qt6-translations 6.12.1-1
 qt6-wayland 6.12.1-1

@@ -20589,3 +20589,35 @@ Omarchy edit, no diagnose schema change (`field_count=76`), no minification.
   callback-timeout semantics or reuses `/tmp`; Python or Hyprland packages
   enter the closure; or service presence is represented as full Omarchy
   service parity.
+
+## D253 — real stock Omarchy theme backgrounds (no generated placeholder)
+
+- **Decision.** Install the real stock `omarchy-themes-backgrounds
+  2026.12.21-1` (no dependencies, zero Python) from the official `[omarchy]`
+  repository (`https://pkgs.omarchy.org/stable/$arch`, official
+  `SigLevel = Optional TrustAll`) plus pinned `qt6-imageformats 6.12.1-2`
+  (WebP decoder for Quickshell) and `inotify-tools 4.26.298-1` (stock
+  plugin watcher). The `[omarchy]` repo is placed **after** the pinned Arch
+  snapshot repositories so it never shadows snapshot `glibc`/`quickshell`/
+  `wlroots`; the lock still verifies every installed exact version
+  (`decf183e...efba9f`, 369 entries, no Python). `imagemagick` is not
+  installed and no placeholder is generated: `guest-boot.sh` selects the
+  stock sorted first background from the theme's real `backgrounds/` tree
+  and links it as `current/background` (Tokyo Night: `0-liftoff.webp`,
+  1,234,854 bytes).
+- **Why.** The previous generated-mark fallback was a synthetic substitute
+  and Quickshell initially failed to decode WebP without `qt6-imageformats`.
+  Stock assets plus the Qt format plugin are the real Omarchy path.
+- **Validation.** Host Compose rebuild/up: observation
+  `theme_background=stock file=0-liftoff.webp bytes=1234854`; Quickshell
+  `Unsupported image format` and `current/background` warnings both gone;
+  `desktop_capture_shell=ok bytes=1088453` shows the stock Tokyo Night
+  wallpaper with the stock bar/notifications. Bounded lab
+  `deploy/validate.sh` PASS=48 FAIL=0 after lock/hash/repo update; no Rust
+  changes. Video intros/loops and `owe` are excluded because stock `owe`
+  pulls `ffmpeg` -> `vapoursynth` -> `python` (no-Python rule); recorded as
+  an honest visual gap.
+- **Reverse if:** the `[omarchy]` repo is placed before pinned Arch repos or
+  introduces unpinned/overriding packages; generated placeholder assets
+  replace stock backgrounds; Python or Hyprland packages enter the closure;
+  or stock wallpaper rendering is claimed beyond the captured still.

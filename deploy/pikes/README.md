@@ -142,3 +142,25 @@ Polkit/system bus, and systemd user services are not available; portal
 document/FUSE and screenshot/screencast portals are unavailable or
 unverified; portal GTK basic interfaces started but were not exercised
 end-to-end; Python-based Omarchy collectors remain absent by policy.
+
+## Stock visual assets (D253)
+
+The deployment now installs the real pinned stock
+`omarchy-themes-backgrounds 2026.12.21-1` from the official `[omarchy]`
+repository (`https://pkgs.omarchy.org/stable/$arch`, official
+`SigLevel = Optional TrustAll`; the repo is listed after the pinned Arch
+snapshot repositories so it can never shadow snapshot packages). The guest
+selects the stock sorted first background (`0-liftoff.webp` for
+Tokyo Night), links it as `$HOME/.local/state/omarchy/current/background`, and
+**does not generate a placeholder background**. Pinned `qt6-imageformats
+6.12.1-2` enables Quickshell WebP decoding; `inotify-tools 4.26.298-1`
+removes the plugin-watcher warning. The live capture shows the stock Tokyo
+Night wallpaper, stock bar/icons and startup notifications.
+
+Video backgrounds/intros (`owe`, `omarchy-themes-intros`,
+`omarchy-themes-loops`) are **not** installed because stock `owe` depends on
+`ffmpeg` -> `vapoursynth` -> `python`, violating the no-Python image rule;
+this is recorded as an honest visual gap, not replaced with generated
+assets. Full stock packages such as Hyprland-dependent titlebars and
+Python-based collectors remain excluded for the same architectural/policy
+reasons.
