@@ -1012,6 +1012,7 @@ struct Adapter {
     rules_signature: u64,
     env: BTreeMap<String, String>,
     startup_pending: bool,
+    startup_barrier: Option<(u64, u64)>,
     next_startup_index: u32,
     next_key_token: u64,
     key_token_map: HashMap<u32, u64>,
@@ -1070,6 +1071,7 @@ impl Adapter {
             rules_signature: 0,
             env: BTreeMap::new(),
             startup_pending: false,
+            startup_barrier: None,
             next_startup_index: 0,
             next_key_token: 0,
             key_token_map: HashMap::new(),
@@ -2032,10 +2034,33 @@ impl Adapter {
         }
     }
 
+    /// Log the one-shot startup completion marker once the initial startup
+    /// events have drained (including the zero-callback case).
+    fn finish_startup_if_idle(&mut self, alive: bool, pending: bool) {
+        let Some((ok, error)) = self.startup_barrier else {
+            return;
+        };
+        if alive && !pending && self.event_queue.is_empty() && self.callback_queue.is_empty() {
+            self.startup_barrier = None;
+            self.logger
+                .log(&format!("event startup_complete ok={ok} error={error}"));
+        }
+    }
+
     fn service_watch(&mut self, now: Instant) {
         if !self.callbacks_registered() {
             self.watch = None;
             self.watch_retry_at = now;
+            if self.startup_pending {
+                self.startup_pending = false;
+                self.startup_barrier = Some((0, 0));
+            }
+            let alive = self.runtime.as_ref().is_some_and(|r| r.alive);
+            let pending = self
+                .runtime
+                .as_ref()
+                .is_some_and(|r| r.pending_call.is_some());
+            self.finish_startup_if_idle(alive, pending);
             return;
         }
         if self.previous_snapshot.is_none() {
@@ -2050,6 +2075,7 @@ impl Adapter {
                     self.watch_retry_at = now;
                     if self.startup_pending {
                         self.startup_pending = false;
+                        self.startup_barrier = Some((0, 0));
                         self.next_startup_index = 0;
                         self.enqueue_named_event("monitor.added", "mon=1");
                         self.enqueue_named_event("hyprland.start", "-");
@@ -2409,6 +2435,10 @@ impl Adapter {
                         .map(|call| (call.event, call.counts))
                         .unwrap_or((None, ActionCounts::default()));
                     if let Some(event) = event {
+                        if let Some((ok, error)) = self.startup_barrier.as_mut() {
+                            let slot = if status == "ok" { ok } else { error };
+                            *slot = slot.saturating_add(1);
+                        }
                         let entry = self.callback_stats.entry(event.clone()).or_insert((0, 0));
                         match status {
                             "ok" => entry.0 = entry.0.saturating_add(1),
@@ -2533,6 +2563,7 @@ impl Adapter {
                 break;
             }
         }
+        self.finish_startup_if_idle(runtime.alive, runtime.pending_call.is_some());
         if runtime.alive && kill_reason.is_none() {
             let timed_out = runtime
                 .pending_call
@@ -2621,6 +2652,7 @@ impl Adapter {
                 }
             }
         }
+        self.finish_startup_if_idle(runtime.alive, runtime.pending_call.is_some());
         if runtime.alive && kill_reason.is_some() {
             runtime.kill();
         }
@@ -3180,6 +3212,7 @@ impl Adapter {
                                     self.rules_signature = rules_signature;
                                     self.env = env;
                                     self.startup_pending = false;
+                                    self.startup_barrier = None;
                                     self.runtime = Some(runtime);
                                     self.event_queue.clear();
                                     self.callback_queue.clear();

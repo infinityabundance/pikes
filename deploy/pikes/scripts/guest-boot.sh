@@ -105,6 +105,42 @@ done
 exec "$@"
 UWSM_EOF
 chmod 755 "$HOME/.local/bin/uwsm-app"
+# Honest guest shim: the image has no systemd/journald. Stock
+# omarchy-launch-shell backgrounds `systemd-cat -t TAG -- cmd` and waits on
+# it, so parse the used option subset, record bounded evidence that journald
+# is absent, and exec the wrapped command unchanged (same PID/process group).
+cat > "$HOME/.local/bin/systemd-cat" <<'SYSTEMD_CAT_EOF'
+#!/bin/sh
+tag=systemd-cat
+prio=info
+while [ $# -gt 0 ]; do
+    case "$1" in
+        -t|--identifier) [ $# -ge 2 ] || exit 2; tag="$2"; shift 2 ;;
+        --identifier=*) tag="${1#*=}"; shift ;;
+        -p|--priority) [ $# -ge 2 ] || exit 2; prio="$2"; shift 2 ;;
+        --priority=*) prio="${1#*=}"; shift ;;
+        --) shift; break ;;
+        -*) printf 'systemd-cat shim: unsupported option: %s\n' "$1" >&2; exit 2 ;;
+        *) break ;;
+    esac
+done
+tag="$(printf '%s' "$tag" | tr -cd 'A-Za-z0-9_.:-')"
+prio="$(printf '%s' "$prio" | tr -cd 'A-Za-z0-9_.:-')"
+cmd="$(printf '%s' "${1:-stdin}" | tr -cd 'A-Za-z0-9_./:-')"
+log="${PIKES_EVIDENCE:-/mnt/evidence}/systemd-cat.log"
+size="$(cat "$log" 2>/dev/null | wc -c)"
+if [ "${size:-0}" -gt 16384 ]; then
+    : > "$log" 2>/dev/null || true
+fi
+printf '%s systemd-cat_shim=journald_absent tag=%s priority=%s command=%s\n' \
+    "$(date +%s 2>/dev/null || echo 0)" "$tag" "$prio" "$cmd" >> "$log" 2>/dev/null || true
+if [ $# -eq 0 ]; then
+    printf 'systemd-cat shim: no command (journald absent)\n' >&2
+    exit 2
+fi
+exec "$@"
+SYSTEMD_CAT_EOF
+chmod 755 "$HOME/.local/bin/systemd-cat"
 chown -R "$DESKTOP_UID:$DESKTOP_GID" "$HOME" 2>/dev/null || true
 env HOME="$HOME" XDG_CACHE_HOME="$XDG_CACHE_HOME" XDG_DATA_HOME="$XDG_DATA_HOME" \
     /usr/sbin/setpriv --reuid="$DESKTOP_UID" --regid="$DESKTOP_GID" --clear-groups \
@@ -142,14 +178,20 @@ else
         ev "theme_background=missing"
     fi
 fi
+FONT_CONF="$XDG_CONFIG_HOME/fontconfig/fonts.conf"
 if [ -x /usr/share/omarchy/bin/omarchy-font-set ]; then
-    env HOME="$HOME" XDG_RUNTIME_DIR="$RUNTIME" XDG_CONFIG_HOME="$XDG_CONFIG_HOME" \
-        XDG_STATE_HOME="$XDG_STATE_HOME" XDG_DATA_HOME="$XDG_DATA_HOME" \
-        XDG_CACHE_HOME="$XDG_CACHE_HOME" OMARCHY_PATH="$OMARCHY_PATH" PATH="$PATH" \
-        LANG="$LANG" LC_ALL="$LC_ALL" OMARCHY_FONT_HEADLESS=1 \
-        /usr/sbin/setpriv --reuid="$DESKTOP_UID" --regid="$DESKTOP_GID" --clear-groups \
-        /usr/bin/bash /usr/share/omarchy/bin/omarchy-font-set "JetBrainsMono Nerd Font" \
-        > "$EVIDENCE/font-set.log" 2>&1 || true
+    if [ -f "$FONT_CONF" ]; then
+        ev "font_seed=skipped font_persisted=yes conf=$FONT_CONF"
+    else
+        env HOME="$HOME" XDG_RUNTIME_DIR="$RUNTIME" XDG_CONFIG_HOME="$XDG_CONFIG_HOME" \
+            XDG_STATE_HOME="$XDG_STATE_HOME" XDG_DATA_HOME="$XDG_DATA_HOME" \
+            XDG_CACHE_HOME="$XDG_CACHE_HOME" OMARCHY_PATH="$OMARCHY_PATH" PATH="$PATH" \
+            LANG="$LANG" LC_ALL="$LC_ALL" OMARCHY_FONT_HEADLESS=1 \
+            /usr/sbin/setpriv --reuid="$DESKTOP_UID" --regid="$DESKTOP_GID" --clear-groups \
+            /usr/bin/bash /usr/share/omarchy/bin/omarchy-font-set "JetBrainsMono Nerd Font" \
+            > "$EVIDENCE/font-set.log" 2>&1 || true
+        ev "font_seed=stock font_persisted=no conf=$FONT_CONF"
+    fi
     ev "font_alias=$(env HOME="$HOME" XDG_CONFIG_HOME="$XDG_CONFIG_HOME" fc-match monospace -f '%{family[0]}' 2>/dev/null || echo unknown)"
 fi
 
@@ -210,7 +252,9 @@ ev "theme_colors_sha256=$(sha256sum "$XDG_STATE_HOME/omarchy/current/theme/color
 ev "compositor_engine=pikes-nested-presenter-via-cage-viewer"
 ev "reference_compositor_runtime_dependency=none"
 ev "viewer=qemu-vnc-localhost"
-ev "launcher_path=direct_quickshell_launch"
+ev "launcher_path=stock_omarchy_launch_shell_via_pikes_session_exec"
+ev "lock_pam_config=$([ -f /etc/pam.d/omarchy-lock-password ] && echo present || echo missing) lock_password_auth=pam"
+ev "systemd_cat_shim=$([ -x "$HOME/.local/bin/systemd-cat" ] && echo present || echo missing) journald=absent"
 ev "session_user=pikes uid=$DESKTOP_UID gid=$DESKTOP_GID"
 ev "xdg_runtime_dir=$RUNTIME owner=$(stat -c '%u' "$RUNTIME") mode=$(stat -c '%a' "$RUNTIME")"
 
@@ -267,7 +311,6 @@ env HOME="$HOME" XDG_RUNTIME_DIR="$RUNTIME" XDG_CONFIG_HOME="$XDG_CONFIG_HOME" \
     cage -- /opt/pikes/scripts/viewer-session.sh > "$EVIDENCE/cage.log" 2>&1 &
 cage_pid=$!
 ev "viewer_pid=$cage_pid viewer_backend=cage-wlroots-drm-seatd user=$DESKTOP_UID runtime_dir=$RUNTIME"
-ev "result=RAN"
 ev "backend=qemu-tcg-virtio-gpu-llvmpipe-pikes-standalone"
 
 cleanup() {
@@ -283,6 +326,22 @@ while [ "$i" -lt 600 ]; do
     i=$((i + 1))
 done
 ev "session_ready=$([ -f "$EVIDENCE/session-ready" ] && echo yes || echo no) ctl_socket=$([ -S "$RUNTIME/ctl.sock" ] && echo yes || echo no) wait_halfs=$i"
+if [ ! -f "$EVIDENCE/session-ready" ]; then
+    viewer_fail="$(grep -m1 '^result=FAIL reason=' "$EVIDENCE/observation.txt" 2>/dev/null || true)"
+    if kill -0 "$cage_pid" 2>/dev/null; then
+        ev "result=FAIL reason=session_ready_timeout detail=${viewer_fail:-none}"
+    else
+        ev "result=FAIL reason=viewer_exited_before_ready detail=${viewer_fail:-none}"
+    fi
+    cleanup
+    exit 1
+fi
+if ! kill -0 "$cage_pid" 2>/dev/null; then
+    ev "result=FAIL reason=viewer_exited_after_ready"
+    cleanup
+    exit 1
+fi
+ev "result=RAN session_ready=yes"
 while kill -0 "$cage_pid" 2>/dev/null; do
     sleep 5
 done

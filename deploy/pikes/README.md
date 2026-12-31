@@ -116,7 +116,9 @@ Known remaining limitations (recorded honestly):
 4. Full stock Omarchy service integration (D-Bus, PipeWire, notifications,
    portals, systemd/uwsm, PAM login/lock) and complete wallpaper/background
    assets are not staged; the shell logs missing D-Bus/PipeWire/Python
-   collectors. Launcher remains direct Quickshell as in D249.
+   collectors. The launcher path is now the stock `omarchy-launch-shell`
+   path as of D257 (see below); live lock-screen compatibility is not yet
+   verified.
 5. No differential parity, performance, latency or physical-GPU claim is
    made; Atlas remains **0 Verified parity** and existing D247–D249 bounded
    lab evidence remains the only executed compatibility-court evidence.
@@ -250,3 +252,61 @@ instead of skewed slices) and the background reveal has no wipe; other
 `MultiEffect` uses in the stock shell (notification photos, lock view,
 tray colourisation, background intros) are not yet audited under software
 rendering. No differential parity or hardware/performance claim is made.
+
+## Desktop image correctness (D257)
+
+Implemented in the deployment sources and checked statically / in the lab
+adapter tests; not yet re-run live on this host (no Docker build/run here):
+
+- **Stock shell launch and lock admission.** `viewer-session.sh` no longer
+  launches `/usr/bin/quickshell` directly. The unmodified stock
+  `omarchy-launch-shell` is started by stock `autostart.lua` through the Lua
+  adapter's exact `session-exec ... role locker-launcher` path; if autostart
+  did not start it within the grace window, the viewer dispatches the same
+  stock launcher once via `pikes ctl ... session-exec <hex of
+  omarchy-launch-shell> role locker-launcher` and fails closed if no shell
+  starts. Quickshell is now also in the trusted-locker allowlist
+  (`--trusted-locker /usr/bin/quickshell`) so lock admission matches the
+  allowlist plus marked locker-launcher process-group rule.
+- **Real PAM password auth.** `pam/omarchy-lock-password` reproduces the
+  pinned `omarchy-apply-lock` PAM directives (`pam_faillock`, optional
+  `pam_systemd_home`, `pam_unix try_first_pass nullok`, `pam_env`,
+  `system-local-login`) and is installed at image build. The build creates
+  the `pikes` account with a real password from
+  `--build-arg PIKES_DESKTOP_PASSWORD=...` (default `pikes`; change it after
+  deployment — it is a documented test default, not a fake unlock).
+- **Honest `systemd-cat` shim.** The guest image has no journald/systemd;
+  `guest-boot.sh` installs `$HOME/.local/bin/systemd-cat` which parses the
+  stock `-t TAG -p PRIO --` subset, appends a bounded (`16 KiB` truncation)
+  `journald_absent` record to `$EVIDENCE/systemd-cat.log`, and `exec`s the
+  wrapped command so PIDs and the marked process group are preserved. No
+  fake journald or shell is provided.
+- **Persistent preferences.** `guest-boot.sh` seeds the font alias only when
+  `$XDG_CONFIG_HOME/fontconfig/fonts.conf` is absent (logging
+  `font_seed=skipped font_persisted=yes` otherwise) and keeps the existing
+  persisted theme/background/config paths. `viewer-session.sh` uses
+  `$XDG_STATE_HOME/omarchy/current/theme/colors.toml` when present and falls
+  back to stock Tokyo Night only when absent, logging
+  `theme_colors/theme_name/theme_source/theme_sha256`.
+- **Positive startup barrier and fail-closed readiness.** The Lua adapter
+  logs `event startup_complete ok=<n> error=<n>` once after the initial
+  `monitor.added`/`hyprland.start` event queue drains (including with zero
+  event callbacks). `viewer-session.sh` waits for that marker (fails on
+  timeout or `runtime_ended`) and validates Hyprland adapter sockets/identity,
+  configured Lua bindings, session bus, shell process plus layer/shortcut
+  readiness, and terminal mapping before writing `session-ready`
+  (`status=ready`) / `result=RAN`; failures call `die` and write no readiness.
+  `guest-boot.sh` emits `result=RAN` only after `session-ready` appears and
+  emits `result=FAIL` with the viewer failure detail on timeout/early exit.
+- **Bounded opt-in activity sampler.** `activity.log` sampling is disabled
+  unless `PIKES_DIAGNOSTIC_SAMPLER=1` (`activity_sampler=disabled` is logged
+  by default). When enabled it is capped at 120 samples and 256 KiB per log,
+  uses instantaneous `/proc/stat` total deltas and per-process
+  `utime+stime` deltas for the authority/worker/Quickshell/cage PIDs instead
+  of `ps` lifetime averages, and runs off the input/presentation paths. Any
+  run with the sampler enabled is excluded from idle-performance claims.
+- **Verification scope.** Static `sh -n`, `deploy/validate.sh` and lab
+  `compat_lua_adapter` tests for the startup marker have been run; a live
+  image rebuild, stock lock-screen lock/unlock, PAM authentication, and
+  menu-change persistence across a real restart remain NOT RUN here and are
+  not claimed as proven.

@@ -3663,10 +3663,17 @@ claim without evidence. Keep classifications honest and the authority razor-thin
   Quickshell processing → surface commit → renderer → visible presentation;
   report p50/p95/p99 under idle and concurrent workloads. Keep diagnostic work
   off input/presentation paths and bounded.
-- [ ] **Bounded diagnostic sampler.** Make the guest `activity.log` sampler
+- [x] **Bounded diagnostic sampler.** Make the guest `activity.log` sampler
   opt-in, cap file size/sample count/rotation, use instantaneous CPU
   measurement (not `ps` lifetime averages) and exclude sampler activity from
-  idle-performance claims.
+  idle-performance claims. D257: `viewer-session.sh` defaults to
+  `activity_sampler=disabled` and enables only with
+  `PIKES_DIAGNOSTIC_SAMPLER=1`; when enabled it caps 120 samples, truncates
+  `activity.log` at 256 KiB, samples `/proc/stat` total deltas plus per-PID
+  `utime+stime` deltas for pikes/worker/Quickshell/cage (no `ps` lifetime
+  average), runs off input/presentation paths, and the README excludes
+  sampler-enabled runs from idle-performance claims. Verified statically
+  (`sh -n`, `deploy/validate.sh` PASS); not exercised in a live guest.
 
 ### Desktop image, lock screen and persistence
 
@@ -3678,17 +3685,56 @@ claim without evidence. Keep classifications honest and the authority razor-thin
   honestly without a fake shell, and prove locking/unlocking with Omarchy's own
   lock screen including input routing and capture during recovery. Harness is
   not proof of full stock lock-screen compatibility until this passes.
+  **D257 implementation status (live proof NOT RUN):** `viewer-session.sh` no
+  longer launches Quickshell directly, waits on the stock autostart
+  `omarchy-launch-shell` via the Lua adapter's marked `session-exec ... role
+  locker-launcher` path (with a bounded same-role fallback if autostart did not
+  start it, failing closed otherwise), and adds `--trusted-locker
+  /usr/bin/quickshell`. `pam/omarchy-lock-password` reproduces the pinned
+  `omarchy-apply-lock` PAM file and is installed by the Dockerfile; the `pikes`
+  account gets a real password from `--build-arg PIKES_DESKTOP_PASSWORD`
+  (default `pikes`, documented in README, change after deployment; no fake
+  unlock). `guest-boot.sh` installs an honest `$HOME/.local/bin/systemd-cat`
+  shim that logs `journald_absent` to bounded evidence and execs the wrapped
+  command. Static `sh -n`, `deploy/validate.sh` and lab shim/exec checks pass;
+  live image rebuild and locking/unlocking with stock Omarchy lock screen,
+  input routing and recovery capture remain NOT RUN here.
 - [ ] **Persistent user preferences.** Stop resetting fonts on every boot
   (`guest-boot.sh` still runs `omarchy-font-set` unconditionally); use the
   persisted theme `colors.toml` instead of hardcoding Tokyo Night in the Pikes
   invocation; verify font, theme, wallpaper and configuration changes made
   through Omarchy menus survive a complete restart. Seed stock configuration
   once; preserve user changes unless an explicit reset is requested.
+  **D257 implementation status (live restart NOT RUN):** `guest-boot.sh` now
+  skips `omarchy-font-set` when `$XDG_CONFIG_HOME/fontconfig/fonts.conf` exists
+  and logs `font_seed=skipped font_persisted=yes` / `font_alias=...`; the
+  persisted theme/background/config paths remain seed-once/no-clobber.
+  `viewer-session.sh` uses
+  `$XDG_STATE_HOME/omarchy/current/theme/colors.toml` when present, falls back
+  to stock Tokyo Night only when absent, and logs
+  `theme_colors/theme_name/theme_source/theme_sha256`. Verified statically
+  (`sh -n`, `deploy/validate.sh` persistence checks PASS); a live menu-change
+  plus complete container restart verification remains NOT RUN.
 - [ ] **Fail-closed desktop readiness.** `viewer-session.sh` must not write
   `session-ready`/`result=RAN` when the shell, terminal mapping, compatibility
   adapter or other critical readiness checks fail; make the Lua startup barrier
   positively establish startup completion instead of counting three callbacks.
   Audit remaining stock command dependencies and record missing ones honestly.
+  **D257 implementation status (live guest readiness NOT RUN):** the external
+  Lua adapter logs `event startup_complete ok=<n> error=<n>` once after the
+  initial `monitor.added`/`hyprland.start` queue drains, including the
+  zero-callback case; new lab tests in `tests/compat_lua_adapter.rs` cover both
+  (`90 passed / 0 failed` in the `compat_lua_adapter` test binary).
+  `viewer-session.sh` waits for that positive marker (timeout/`runtime_ended`
+  fail closed), then checks Hyprland adapter sockets/identity, configured Lua
+  bindings, session bus, shell alive with layer/shortcut readiness, terminal
+  mapping and final adapter/authority liveness before writing
+  `session-ready` (`status=ready`) and `result=RAN`; failures call `die` and
+  write neither. `guest-boot.sh` emits `result=RAN` only after `session-ready`
+  and emits `result=FAIL` with viewer detail on timeout or early exit. Static
+  `sh -n` and `deploy/validate.sh` pass; live guest boot/readiness and the
+  remaining stock command dependency audit (beyond `systemd-cat`) remain
+  NOT RUN.
 - [ ] **Remaining software-renderer QML fallbacks.** Audit remaining stock shell
   `MultiEffect` sites (notification photos/mono, lock view, tray colourisation,
   background intros/theme transitions, bar glass); add conditional fallback

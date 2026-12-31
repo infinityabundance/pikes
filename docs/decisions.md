@@ -20744,3 +20744,42 @@ Omarchy edit, no diagnose schema change (`field_count=76`), no minification.
   a non-pinned Omarchy revision or changes GPU behaviour, persisted
   theme/background state is again overwritten at boot, or the fallback is
   presented as stock visual parity.
+
+## D257 — desktop-image lock launcher, persistence, readiness barrier and bounded sampler
+
+- **Decision.** Route the stock Omarchy shell through the unmodified stock
+  `omarchy-launch-shell` (autostart or same stock launcher fallback) via the
+  Lua adapter's exact marked `session-exec ... role locker-launcher` path; add
+  `--trusted-locker /usr/bin/quickshell`; ship the pinned
+  `omarchy-apply-lock` PAM file as `deploy/pikes/pam/omarchy-lock-password`
+  with a documented `PIKES_DESKTOP_PASSWORD` build arg default and real
+  `chpasswd`; install an honest `$HOME/.local/bin/systemd-cat` guest shim that
+  records `journald_absent` evidence and `exec`s its wrapped command; seed the
+  font alias only on first boot and use the persisted theme `colors.toml`;
+  add an explicit one-shot Lua adapter `event startup_complete ok=<n>
+  error=<n>` marker (including zero callbacks); make `viewer-session.sh`
+  validate all readiness conditions before writing `session-ready`
+  (`status=ready`) / `result=RAN`, with `guest-boot.sh` gating `result=RAN` on
+  `session-ready`; make `activity.log` sampling opt-in with sample/byte caps and
+  instantaneous `/proc` CPU deltas; exclude sampler-enabled runs from idle
+  claims.
+- **Alternatives.** Starting Quickshell directly (rejected: bypasses the
+  marked locker-launcher provenance required by lock admission); faking
+  journald/systemd or PAM (rejected: must be honest fail-closed); counting
+  three Lua startup callbacks (rejected: not a positive completion signal and
+  fails with zero callbacks).
+- **Risk.** Stock `omarchy-launch-shell` still spawns its own startup-cover
+  Quickshell and relies on `systemd-cat`/`logger` shims; PAM password auth and
+  lock-screen interaction are unverified live in this change; the sampler is
+  observational only and excluded from idle measurements when enabled.
+- **Acceptance.** `sh -n` deployment scripts; `deploy/validate.sh` PASS=57
+  FAIL=0 (including PAM/password, trusted locker, no direct Quickshell,
+  positive startup marker, sampler bounds, font/theme persistence and
+  fail-closed checks); lab `compat_lua_adapter` 90 passed/0 failed including
+  both new startup-complete tests; `architecture_budget` 6 passed with adapter
+  Rust 13,335/13,450 and deployment 72,597/72,600 SLOC; extracted shim test
+  verifies option parsing, evidence record and `exec`.
+- **Reverse if:** a live image rebuild/lock/unlock test requires direct shell
+  launch, PAM/password is replaced by a fake unlock, journald is pretended,
+  `systemd-cat` stops preserving the marked process group, persistence resets
+  user font/theme, or sampler-enabled measurements are used as idle evidence.

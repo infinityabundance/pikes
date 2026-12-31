@@ -19413,3 +19413,51 @@ no host devices, no Python). Artifacts are fresh under `lab/artifacts/`.
   applied to a non-pinned revision or alters GPU behaviour, persisted
   theme/background state is overwritten again, or the fallback is claimed
   as full visual parity.
+
+## D257 — desktop-image correctness and Lua startup barrier (static/lab slice)
+
+- **What changed.** `deploy/pikes/scripts/viewer-session.sh` now admits
+  `/usr/bin/quickshell` as a trusted locker, does not launch Quickshell
+  directly, waits for the Lua adapter's positive `event startup_complete`
+  marker, launches/observes the stock `omarchy-launch-shell` path through the
+  marked `session-exec ... role locker-launcher` role (with a bounded same-role
+  fallback), uses the persisted theme `colors.toml` when present, and performs
+  fail-closed readiness checks (Hyprland adapter sockets/identity, configured
+  Lua bindings, session bus, shell alive + layer/shortcut readiness, terminal
+  mapping, final liveness) before writing `session-ready` (`status=ready`) and
+  `result=RAN`. `deploy/pikes/scripts/guest-boot.sh` adds an honest bounded
+  `systemd-cat` shim (`journald_absent` evidence + `exec`), skips font seeding
+  when `$XDG_CONFIG_HOME/fontconfig/fonts.conf` exists, logs launcher/lock
+  evidence, and emits `result=RAN` only after `session-ready` (or `result=FAIL`
+  with viewer detail on timeout/early exit); the activity sampler is opt-in
+  (`PIKES_DIAGNOSTIC_SAMPLER=1`), capped at 120 samples/256 KiB, and uses
+  instantaneous `/proc/stat` plus per-process `utime+stime` deltas for
+  pikes/worker/Quickshell/cage instead of `ps` lifetime averages.
+  `deploy/pikes/pam/omarchy-lock-password` is installed by the Dockerfile and a
+  real `pikes` password is set from the documented
+  `PIKES_DESKTOP_PASSWORD` build arg (default `pikes`). The Lua adapter logs
+  `event startup_complete ok=<n> error=<n>` once after the initial startup
+  events drain (including zero callbacks).
+- **Lab results (actually run).** `sh -n` on the modified deployment scripts:
+  PASS. `deploy/validate.sh`: PASS=57 FAIL=0
+  (`compose_runtime=NOT_RUN` reason: bounded lab has no Docker socket).
+  Extracted `systemd-cat` shim executed in the lab: PASS (option parse,
+  `journald_absent` evidence line, `exec` output, unsupported option rejected).
+  `cargo fmt --all -- --check`: PASS. Targeted clippy
+  (`--bin pikes-compat-lua --test compat_lua_adapter --features lab-hooks -- -D
+  warnings`): PASS; full `--all-targets` clippy still reports pre-existing
+  `unusual_byte_groupings` in unrelated `src/session/adapter_ipc.rs` tests.
+  `cargo test --features lab-hooks --test compat_lua_adapter`: 90 passed, 0
+  failed (includes new
+  `external_adapter_logs_startup_complete_without_callbacks` and
+  `external_adapter_logs_startup_complete_after_startup_callbacks`).
+  `architecture_budget`: 6 passed; adapter Rust 13,335/13,450 SLOC, deployment
+  72,597/72,600 SLOC (authority 52,360, renderer 2,397, nested 1,339, adapter
+  13,335, client presentation 3,166).
+- **NOT RUN / non-claims.** No Docker image rebuild or guest boot was run in
+  this change (bounded lab has no Docker socket and the host was not used), so
+  live stock lock-screen lock/unlock, PAM password authentication, Quickshell
+  via `omarchy-launch-shell`, menu-change persistence across a real restart,
+  and guest readiness/sampler execution are **NOT RUN** and not claimed as
+  proven; the deployment `context/bin` binaries were not rebuilt here. No
+  differential parity or performance claim.

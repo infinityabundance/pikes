@@ -8950,6 +8950,56 @@ fn shell_quote_path(path: &Path) -> String {
 
 #[cfg(feature = "lab-hooks")]
 #[test]
+fn external_adapter_logs_startup_complete_without_callbacks() {
+    let mut sess = SessionProc::launch_wm(1000, 3000, None);
+    sess.wait_epoch_running(1, T);
+    let mut adapter = EvalAdapter::spawn(&sess, "d257nostart", "-- no event callbacks\n");
+    adapter.wait_log_contains(
+        "event startup_complete ok=0 error=0",
+        "zero-callback startup marker",
+    );
+    assert_eq!(adapter.log_count("event startup_complete"), 1);
+    assert_eq!(adapter.log_count("event runtime_ended"), 0);
+    adapter.kill();
+    sess.quit();
+}
+
+#[cfg(feature = "lab-hooks")]
+#[test]
+fn external_adapter_logs_startup_complete_after_startup_callbacks() {
+    let mut sess = SessionProc::launch_wm(1000, 3000, None);
+    sess.wait_epoch_running(1, T);
+    let base = sess
+        .runtime_dir
+        .join(format!("d257-start-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    fs::create_dir_all(&base).expect("create D257 startup dir");
+    let start = base.join("start.txt");
+    let config = format!(
+        "hl.on(\"hyprland.start\", function()\n\
+           hl.exec_cmd(\"printf 'started\\\\n' >> {start}\")\n\
+         end)\n\
+         hl.on(\"monitor.added\", function(mon)\n\
+           assert(mon and mon.name == \"HEADLESS-1\")\n\
+           hl.exec_cmd(\"printf 'mon-HEADLESS-1\\\\n' >> {start}\")\n\
+         end)\n",
+        start = shell_quote_path(&start)
+    );
+    let mut adapter = EvalAdapter::spawn(&sess, "d257start", &config);
+    adapter.wait_log_contains(
+        "event startup_complete ok=2 error=0",
+        "startup callbacks marker",
+    );
+    wait_file_contains(&start, "started", "hyprland.start callback");
+    wait_file_contains(&start, "mon-HEADLESS-1", "monitor.added callback");
+    assert_eq!(adapter.log_count("event startup_complete"), 1);
+    adapter.kill();
+    sess.quit();
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[cfg(feature = "lab-hooks")]
+#[test]
 fn external_adapter_env_startup_hook_reload_and_alias_apply() {
     let mut sess = SessionProc::launch_wm(1000, 3000, None);
     sess.wait_epoch_running(1, T);

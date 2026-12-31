@@ -429,6 +429,79 @@ for d in oracle comparison pikes; do
     fi
 done
 
+# --- D257 desktop image correctness static contract ---------------------------
+VP="$DEPLOY/pikes/scripts/viewer-session.sh"
+VG="$DEPLOY/pikes/scripts/guest-boot.sh"
+if [ -f "$DEPLOY/pikes/pam/omarchy-lock-password" ] \
+        && grep -q 'pam_faillock.so preauth silent deny=10 unlock_time=120' "$DEPLOY/pikes/pam/omarchy-lock-password" \
+        && grep -Eq '^-auth[[:space:]]+\[success=2 default=ignore\][[:space:]]+pam_systemd_home\.so' "$DEPLOY/pikes/pam/omarchy-lock-password" \
+        && grep -q 'pam_unix.so try_first_pass nullok' "$DEPLOY/pikes/pam/omarchy-lock-password" \
+        && grep -Eq '^account[[:space:]]+include[[:space:]]+system-local-login' "$DEPLOY/pikes/pam/omarchy-lock-password"; then
+    pass "Pikes PAM lock-password config matches pinned omarchy-apply-lock directives"
+else
+    fail "Pikes PAM lock-password config missing or mismatched"
+fi
+if grep -q '^COPY pam/omarchy-lock-password /etc/pam.d/omarchy-lock-password$' "$DEPLOY/pikes/Dockerfile" \
+        && grep -q '^ARG PIKES_DESKTOP_PASSWORD=' "$DEPLOY/pikes/Dockerfile" \
+        && grep -q 'chpasswd' "$DEPLOY/pikes/Dockerfile"; then
+    pass "Pikes image installs PAM lock config and sets the documented desktop password"
+else
+    fail "Pikes image missing lock PAM install or desktop password setup"
+fi
+if grep -Fq -- '--trusted-locker /usr/bin/quickshell' "$VP"; then
+    pass "Pikes viewer admits allowlisted Quickshell as trusted locker"
+else
+    fail "Pikes viewer missing Quickshell trusted-locker allowlist"
+fi
+if grep -Eq '^[[:space:]]*/usr/bin/quickshell[[:space:]]|quickshell -n -p' "$VP"; then
+    fail "Pikes viewer directly launches Quickshell bypassing stock launcher"
+else
+    pass "Pikes viewer does not directly launch Quickshell"
+fi
+if grep -Fq 'event startup_complete' "$VP" \
+        && ! grep -Eq 'startup_callbacks.*-ge 3' "$VP"; then
+    pass "Pikes viewer waits for the positive Lua startup_complete marker"
+else
+    fail "Pikes viewer startup barrier is not the positive startup_complete marker"
+fi
+if grep -Fq 'PIKES_DIAGNOSTIC_SAMPLER' "$VP" \
+        && grep -Fq 'activity_sampler=disabled' "$VP" \
+        && grep -Fq 'cpu_source=proc_stat_delta' "$VP" \
+        && ! grep -Fq 'ps -eo' "$VP"; then
+    pass "Pikes activity sampler is bounded, opt-in and instantaneous /proc based"
+else
+    fail "Pikes activity sampler contract missing or still uses ps lifetime sampling"
+fi
+if grep -Fq 'systemd-cat' "$VG" \
+        && grep -Fq 'journald_absent' "$VG" \
+        && grep -Fq 'fontconfig/fonts.conf' "$VG" \
+        && grep -Fq 'result=FAIL reason=session_ready_timeout' "$VG" \
+        && ! grep -Fq 'launcher_path=direct_quickshell_launch' "$VG"; then
+    pass "Pikes guest boot has honest systemd-cat shim, font persistence and ready-gated result"
+else
+    fail "Pikes guest boot missing systemd-cat shim, font persistence or ready gating"
+fi
+if grep -Fq 'theme_colors="$theme_state/theme/colors.toml"' "$VP" \
+        && grep -Fq 'theme_source=persisted' "$VP" \
+        && grep -Fq -- '--theme "$theme_colors"' "$VP" \
+        && grep -Fq 'font_seed=skipped font_persisted=yes' "$VG"; then
+    pass "Pikes persisted theme/font preference paths are used without resetting"
+else
+    fail "Pikes persisted theme/font preference contract missing"
+fi
+if grep -Fq 'die "hypr_adapter_not_ready"' "$VP" \
+        && grep -Fq 'die "lua_adapter_not_configured"' "$VP" \
+        && grep -Fq 'die "lua_startup_timeout"' "$VP" \
+        && grep -Fq 'die "shell_layers_not_ready"' "$VP" \
+        && grep -Fq 'die "shell_not_running"' "$VP" \
+        && grep -Fq 'die "terminal_not_mapped"' "$VP" \
+        && grep -Fq 'status=ready' "$VP" \
+        && grep -Fq 'session-ready' "$VP"; then
+    pass "Pikes viewer fails closed before writing session-ready/result=RAN"
+else
+    fail "Pikes viewer fail-closed readiness contract missing"
+fi
+
 # --- summary ------------------------------------------------------------------
 printf 'deploy-validate: PASS=%d FAIL=%d\n' "$PASS" "$FAIL"
 if [ "$FAIL" -ne 0 ]; then
