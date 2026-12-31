@@ -948,3 +948,22 @@ with baseline RSS 5,328/6,144 KiB, `prod_diagnose_bytes=1815`,
 `field_count=76`. No new performance claim is made for scrolling geometry;
 bench baseline/control-plane budgets remain governed by D230/D231 and were
 not redefined here.
+
+## 19. D233 bounded surface-bound idle inhibition
+
+D233 adds no steady-state frame, render, input or publication path work. The
+new inhibitor state is bounded (64 global / 16 per connection records, 16/4
+managers) and reconciled once per event-loop iteration inside the existing
+`sync_idle()` path only when a notification or inhibitor exists; while an
+honored inhibitor suspends an inhibit-aware notification, its deadline is
+excluded from `next_timeout()` and adds no timer or poll wakeup. The
+incremental real-client test `idle_inhibit_active_notification_does_not_add_idle_wakeups`
+measured ≤ 1 authority CPU tick over 400 ms with an inhibited long-timeout
+notification. Fresh bounded lab `budget-1798683743` PASS (oom_kill=0) reports
+ready RSS 4,944/6,144 KiB, idle **0 ns / 0 context switches**, unchanged
+dependency counts 64/70/125, authority stripped 4,672,128/4,692,000 B and
+deployment stripped 6,536,272/6,576,000 B; `footprint-1798683818`
+`budget_verdict=yes` with baseline RSS 5,176/6,144 KiB,
+`prod_diagnose_bytes=1815`, `field_count=76`. No performance claim beyond the
+unchanged idle/budget gates and no paired Hyprland/desktop differential
+measurement is made.

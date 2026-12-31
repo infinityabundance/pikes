@@ -13119,7 +13119,7 @@ fn run_shell_working_day(lines: &mut Vec<String>, lines_static: &mut Vec<String>
         );
     }
     lines_static.push(format!(
-        "scenario=idle_inhibitors_and_logind result=BLOCKED reason=no system bus/logind/PAM session in bounded headless container (system_bus={system_bus} seatd_sock={} drm_dev={}); inhibitor/sleep/lock authentication semantics unavailable claim=pikes_only",
+        "scenario=idle_inhibitors_and_logind result=BLOCKED reason=standard zwp_idle_inhibit_manager_v1 v1 idle inhibition and ext-idle-notify-v1 v2 are Implemented in the authority, but no system bus/logind/PAM session in bounded headless container (system_bus={system_bus} seatd_sock={} drm_dev={}); logind/PAM inhibitor/sleep/lock authentication semantics unavailable claim=pikes_only",
         probe_val("seatd_sock"),
         probe_val("drm_dev")
     ));
@@ -13757,6 +13757,7 @@ fn working_day_manifest_parsing_and_validation_are_monotonic() {
         "ext-idle-notify-v1",
         "Implemented",
         "zwp_idle_inhibit_manager_v1",
+        "surface-bound idle inhibition",
         "Missing",
         "logind/PAM",
     ] {

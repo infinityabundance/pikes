@@ -21,7 +21,7 @@ dock_glass_sync	SKIP	shell	deferred_capability	Missing	Missing	Not applicable	pr
 file_manager	SKIP	external	external_environment	Environment blocked	Not applicable	Environment blocked	no file manager binary in the pinned sparse lab image (nautilus/dolphin/thunar/nemo absent)
 hyprctl_read_queries	PASS	compat	required	Implemented	Implemented	Not applicable	-
 hyprctl_reload	PASS	compat	required	Implemented	Implemented	Not applicable	-
-idle_inhibitors_and_logind	BLOCKED	external	external_environment	Partial	Partial	Environment blocked	native ext-idle-notify-v1 v2 idle notification is Implemented within its own protocol scope; standard zwp_idle_inhibit_manager_v1 is Missing; logind/PAM inhibitor, sleep and lock-authentication integration is Missing (implementation gap, not only an environment blocker); no system bus, logind, PAM session, seatd socket or DRM device in the bounded headless container (Environment blocked)
+idle_inhibitors_and_logind	BLOCKED	external	external_environment	Partial	Partial	Environment blocked	native ext-idle-notify-v1 v2 idle notification and standard zwp_idle_inhibit_manager_v1 v1 surface-bound idle inhibition are Implemented within their own protocol scope; logind/PAM inhibitor, sleep and lock-authentication integration is Missing (implementation gap, not only an environment blocker); no system bus, logind, PAM session, seatd socket or DRM device in the bounded headless container (Environment blocked)
 layout_international	PASS	input	required	Implemented	Implemented	Not applicable	-
 lock_input_isolation	PASS	lock	required	Implemented	Implemented	Not applicable	-
 lock_reporting	PASS	lock	required	Implemented	Implemented	Not applicable	-

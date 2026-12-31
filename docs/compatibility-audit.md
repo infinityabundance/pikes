@@ -265,16 +265,20 @@ Observed facts (source + Quickshell binary strings):
   (`:4`), `ext_session_lock_manager_v1`.
 - Idle: `IdleMonitor` in idle and lock services (`services/idle/Service.qml:273`,
   `lock/Service.qml:889`) → `ext_idle_notifier_v1`; D154 implements the
-  bounded authority `ext-idle-notify-v1` v2 notification subset **within its
-  own protocol scope only** (real unmodified-shell `IdleMonitor`
-  idle/active/re-arm observed in `omarchy-court-1798503624` PASS 7/0 with
-  `warn_idle_notify=0`; `docs/contracts.md` §63). Standard
-  `zwp_idle_inhibit_manager_v1` is **Missing**; logind/PAM inhibitor, sleep and
-  lock-authentication integration is **Missing** and Environment blocked
-  (no system bus/logind/PAM/seatd/DRM in the bounded container); screensaver/
-  lock process orchestration and `screensaver.py` inhibitors remain
-  unimplemented. Native idle notification is not credited as idle-inhibit or
-  logind compatibility.
+  bounded authority `ext-idle-notify-v1` v2 notification subset and D233
+  implements standard `zwp_idle_inhibit_manager_v1` v1 surface-bound
+  inhibitors **within their own protocol scopes only** (real unmodified-shell
+  `IdleMonitor` idle/active/re-arm observed in `omarchy-court-1798503624`
+  PASS 7/0 with `warn_idle_notify=0`; `docs/contracts.md` §63/§129).
+  Standard idle inhibition is now Implemented with bounded 64/16 inhibitors,
+  16/4 managers, alive same-connection surface validation, visibility-honored
+  suppression, surface-destroy/disconnect cleanup, lock/worker-recovery
+  preservation and fresh full timeout re-arm on release. Logind/PAM
+  inhibitor, sleep and lock-authentication integration is **Missing** and
+  Environment blocked (no system bus/logind/PAM/seatd/DRM in the bounded
+  container); screensaver/lock process orchestration and `screensaver.py`
+  DBus ScreenSaver inhibitors remain unimplemented. Native idle notification
+  and surface-bound inhibit are not credited as logind/PAM compatibility.
 - Foreign toplevel: `Quickshell.Wayland ToplevelManager` in
   `services/AppLibrary.qml:279`, `bar/widgets/ActiveWindow.qml:12`,
   `plugins/agents/Panel.qml:1320`; Quickshell binary binds
@@ -2105,9 +2109,10 @@ median-to-max). See `docs/contracts.md` §119, `docs/decisions.md` D223 and
 
 **D224 protocol-level classification and IPC coverage audit update:** the
 working-day manifest now records `idle_inhibitors_and_logind` as `Partial` /
-`Partial` / `Environment blocked` (native `ext-idle-notify-v1` v2 Implemented
-in its own protocol scope; standard `zwp_idle_inhibit_manager_v1` and logind/PAM
-Missing), `screenshot_and_capture_tools` as `Missing` / `Missing` /
+`Partial` / `Environment blocked` (native `ext-idle-notify-v1` v2 and, since
+D233, standard `zwp_idle_inhibit_manager_v1` v1 surface-bound idle inhibition
+Implemented in their own protocol scopes; logind/PAM inhibitor/sleep/
+authentication integration Missing), `screenshot_and_capture_tools` as `Missing` / `Missing` /
 `Environment blocked` (standard `wlr-screencopy`/`ext-image-copy-capture`
 protocol and stock screenshot workflow Missing; native Pikes capture Implemented
 only in native scope), and `physical_gpu_drm_seat_login` as `Missing` / `Missing`

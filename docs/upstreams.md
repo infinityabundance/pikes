@@ -595,7 +595,8 @@ Protocol XML revisions vendored in `wayland-protocols-0.32.8/protocols/`
 | `staging/linux-drm-syncobj/linux-drm-syncobj-v1.xml` | `wp_linux_drm_syncobj_manager_v1` v1 | NOT IMPLEMENTED |
 | `stable/presentation-time/presentation-time.xml` | `wp_presentation` v2 | NOT IMPLEMENTED |
 | `stable/viewporter/viewporter.xml` | `wp_viewporter` v1 | NOT IMPLEMENTED |
-| `staging/ext-idle-notify/ext-idle-notify-v1.xml` | `ext_idle_notifier_v1` v2 | NOT IMPLEMENTED |
+| `staging/ext-idle-notify/ext-idle-notify-v1.xml` | `ext_idle_notifier_v1` v2 | **SUPPORTED bounded authority subset (D154, D233)** (v2 global with `get_idle_notification` + `get_input_idle_notification`, 16/4 managers, 64/16 notifications) |
+| `unstable/idle-inhibit/idle-inhibit-unstable-v1.xml` | `zwp_idle_inhibit_manager_v1` v1 | **SUPPORTED bounded authority surface-bound subset (D233)** (v1 global, 16/4 managers, 64/16 inhibitors, live same-connection visible-surface semantics, release re-arms fresh timeout) |
 | `wayland-protocols-wlr-0.3.8/wlr-protocols/unstable/wlr-layer-shell-unstable-v1.xml` | `zwlr_layer_shell_v1` v5 in XML | M1.3 advertises only **v4** minimal panel subset; v5 `set_exclusive_edge`/popups/IME NOT IMPLEMENTED |
 | `staging/ext-foreign-toplevel-list/ext-foreign-toplevel-list-v1.xml` | `ext_foreign_toplevel_list_v1` v1 | NOT IMPLEMENTED |
 

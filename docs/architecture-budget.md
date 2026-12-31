@@ -4790,3 +4790,45 @@ D56/D58/D59/D61/D62/D63/D64/D65/D66/D67/D68/D73/D82/D83/D84/D85/D86/D87/D88/D89/
   4/0; `lua-adapter-court-1798683009` 7/0; `budget-1798683030` PASS;
   `footprint-1798683039` `budget_verdict=yes`; all oom_kill=0. Remaining gaps
   are listed in contracts §128/evidence D232.
+
+## D233 measured addition — bounded standard `zwp_idle_inhibit_manager_v1` (v1) idle inhibition
+
+- **Scope.** Pure `src/core/idle.rs` inhibitor records/deadline semantics,
+  `src/session/idle.rs` bounded protocol manager/inhibitor dispatch (16/4
+  managers, 64/16 inhibitors) with surface visibility reconciliation and
+  status getters, one `src/session/mod.rs` surface-destroy hook and three
+  status fields. No dependency, stock Omarchy file, diagnose schema field
+  (`field_count=76`), image build, Lua split or minification change.
+- **Measured fresh bounded lab (`budget-1798683743` PASS, 64 s, peak
+  1,100,320,768 B, oom_kill=0; `footprint-1798683818`
+  `budget_verdict=yes`).** Authority **51,213/52,250** SLOC in 52 production
+  files (`src/session/mod.rs` raw **6,993/7,130**, SLOC 5,621;
+  `core/wm.rs` 3,730; `session/wayland.rs` 3,188); renderer **2,345/2,400**;
+  nested presenter **1,339/1,365**; adapter Rust **12,675/12,950**; Lua shim
+  **2,168/2,200** lines; client presentation **3,166/3,300**; deployment
+  **70,738/72,150** SLOC. Authority unstripped 39,408,504 B (diagnostic
+  reference 39,600,000) / stripped **4,672,128/4,692,000 B**; Lua adapter
+  stripped 1,180,936/1,185,000 B; Hyprland adapter stripped
+  683,208/695,800 B; deployment stripped **6,536,272/6,576,000 B**; ready
+  RSS 4,944/6,144 KiB (budget), baseline RSS 5,176/6,144 KiB (footprint);
+  idle 0 ns / 0 context switches; deps 64 normal / 70 all / 125 lock;
+  `prod_diagnose_bytes=1815`, `field_count=76`.
+- **Deliberate measured revision.** `SOURCE_TOTAL_SLOC_BUDGET 50,900 ->
+  52,250` (51,213 measured, 1,037 headroom ~2.0%) and
+  `DEPLOYMENT_SLOC_BUDGET 70,750 -> 72,150` (70,738 measured, 1,412 headroom
+  ~2.0%) for the new bounded inhibitor state/protocol/status production code
+  (+484 authority SLOC). All other SLOC/binary/RSS/dependency ceilings
+  unchanged and passing (binary/RSS ceilings retain their existing headroom).
+  No code was moved out/excluded/minified/compressed/obfuscated, no Lua split
+  and no dependency/package added.
+- **Validation summary.** `doctor-1798683479` PASS; `fmt-fix-1798684344`/
+  `fmt-1798684348` PASS; `clippy-1798684352` PASS; focused pure 15/0 and
+  real-protocol idle 17/0 (+3 common perf) plus session 4/0/session_lock
+  22/0; `test-1798683821` **966 passed / 0 failed / 60 ignored across 68
+  blocks**; `working-day-court-1798683900`/`-1798683942` 35 PASS / 11 SKIP /
+  6 BLOCKED / 0 FAIL across 52; `omarchy-court-1798683974`/`-1798684069`/
+  `-1798684161` three 10/0; `usability-court-1798684249` PASS;
+  `lock-court-1798684262` 4/0; `lua-adapter-court-1798684269` 7/0;
+  `budget-1798683743` PASS; `footprint-1798683818` `budget_verdict=yes`; all
+  oom_kill=0. Details in `docs/decisions.md` D233, `docs/evidence.md` D233
+  and `docs/contracts.md` §129.

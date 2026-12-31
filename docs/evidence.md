@@ -16813,8 +16813,9 @@ no host devices, no Python). Artifacts are fresh under `lab/artifacts/`.
   `lab/compat-requirements/working-day-manifest.tsv`:
   `idle_inhibitors_and_logind` = `Partial` / `Partial` / `Environment blocked`
   (native `ext-idle-notify-v1` v2 Implemented in its own protocol scope;
-  standard `zwp_idle_inhibit_manager_v1` Missing; logind/PAM inhibitor, sleep
-  and lock-authentication integration Missing; environment lacks system bus/
+  standard `zwp_idle_inhibit_manager_v1` was Missing at D224 and is now
+  Implemented bounded per D233/§129; logind/PAM inhibitor, sleep and
+  lock-authentication integration Missing; environment lacks system bus/
   logind/PAM/seatd/DRM); `screenshot_and_capture_tools` = `Missing` / `Missing`
   / `Environment blocked` (standard `wlr-screencopy`/`ext-image-copy-capture`
   protocol compatibility and stock screenshot workflow Missing; native Pikes
@@ -17746,3 +17747,84 @@ no host devices, no Python). Artifacts are fresh under `lab/artifacts/`.
   lists, follow/focus-fit/follow-min-visible/direction/animation options,
   tiled pointer drag-resize or non-covering fullscreen strip geometry; these
   remain open and are not faked.
+
+## D233 — Bounded standard `zwp_idle_inhibit_manager_v1` (v1) surface-bound idle inhibition evidence
+
+- **Change scope.** Production `src/core/idle.rs` (pure bounded inhibitor
+  records, visibility-honored suppression, agent/input distinction, fresh
+  full timeout re-arm on release, bounds 64/16, 8 new unit tests),
+  `src/session/idle.rs` (advertise `zwp_idle_inhibit_manager_v1` v1 in the
+  existing idle global creator; manager/inhibitor dispatch with 16/4 manager
+  and 64/16 inhibitor bounds; live same-connection tracked surface validation;
+  invalid/dead/foreign surface protocol-error fail-closed; manager destroy
+  keeps inhibitor objects; inhibitor destroy, surface destroy and disconnect
+  cleanup; once-per-loop visibility reconciliation; status getters; no extra
+  timer/thread/wakeup), minimal `src/session/mod.rs` hook
+  (`forget_idle_surface` in `remove_surface_key`) and `src/session/status.rs`
+  fields (`idle_notifications`, `idle_inhibitors`, `idle_inhibited`).
+  Tests: `tests/ext_idle_notify.rs` extended with real mapped-surface/
+  `zwp_idle_inhibit_manager_v1` fixture and 8 new tests (17 total);
+  `tests/working_day_court.rs`, `lab/compat-requirements/working-day-manifest.tsv`,
+  `tests/omarchy_court.rs` non-claim updated with the manifest still
+  `Partial` / `Partial` / `Environment blocked` (both protocols Implemented;
+  logind/PAM Missing + Environment blocked). No dependency/package,
+  `Cargo.lock`, stock Omarchy file, image build, diagnose schema field
+  (`field_count=76`), Lua split or minification change. Budgets deliberately
+  revised in `lab/budgets.env`: `SOURCE_TOTAL_SLOC_BUDGET 50,900 -> 52,250`
+  and `DEPLOYMENT_SLOC_BUDGET 70,750 -> 72,150` (measured 51,213 and 70,738,
+  ~2% headroom); all other ceilings unchanged and passing.
+- **Semantics verified.** Standard `idle-inhibit-unstable-v1.xml` reference:
+  inhibitor attached to a live same-connection tracked surface; honored only
+  while surface alive and in the authority visible scene; record retained
+  across unmap/hidden/lock and re-honored on visibility regain; surface
+  destroy/disconnect clears; manager destroy keeps inhibitor objects valid.
+  Active honored inhibitors suppress `get_idle_notification` (no `idled`,
+  already-idle notification emits one `resumed` and becomes non-idle, deadline
+  suspended), while `get_input_idle_notification` ignores inhibitors.
+  Releasing the last honored inhibitor re-arms a fresh full timeout from the
+  release instant (Smithay 0.7.1 `set_is_inhibited` semantics); notification
+  created while inhibited waits for release; activity while inhibited resets
+  input-only timers. Authority-owned state survives worker SIGKILL; lock
+  obscures surfaces (not honored while locked) but preserves the record and
+  re-honors on unlock. `sync_idle` adds no wakeups (400 ms authority CPU
+  measurement ≤ 1 tick with an inhibited long-timeout notification; budget
+  gate idle 0 ns/0 ctx).
+- **Validation commands/results (bounded lab, sequential, all oom_kill=0,
+  swap 0, 2 CPUs, 256 PIDs).** `doctor-1798683479` PASS (memory.max
+  17179869184, image matches lock); `fmt-fix-1798684344` / `fmt-1798684348`
+  PASS; `clippy-1798684352` PASS; focused `core::idle::tests` 15 passed / 0
+  failed (`shell-1798683562`); focused `ext_idle_notify` 17 real idle tests
+  plus 3 common perf harness tests, 20 passed / 0 failed
+  (`shell-1798683608`); focused `session::tests` 4/0 +
+  `session_lock` 22/0/1 ignored (`shell-1798683658`); full `./lab/run test`
+  `test-1798683821` **966 passed / 0 failed / 60 ignored** across 68 result
+  blocks (67 s, container peak 450,301,952 B); `working-day-court` twice
+  `-1798683900` / `-1798683942` **35 PASS / 11 SKIP / 6 BLOCKED / 0 FAIL
+  across 52** (`classification_counts=verified_parity=0 implemented=35
+  partial=4 missing=6 environment_blocked=5 unverified=2 not_applicable=0`;
+  scenario `idle_inhibitors_and_logind` BLOCKED with updated reason both
+  protocols Implemented/logind-PAM unavailable; 27.43/27.48 s, peaks
+  663,113,728 / 353,800,192 B); `omarchy-court` three consecutive
+  `-1798683974` / `-1798684069` / `-1798684161` **10 passed / 0 failed**
+  (92/89/84 s, peaks 445,603,840 / 218,300,416 / 217,526,272 B); real
+  unmodified-shell idle leaf retains `warn_idle_notify=0` and updated
+  non-claim text; `usability-court-1798684249` PASS (8.72 s, peak
+  393,506,816 B); `lock-court-1798684262` 4/0 (1.04 s, peak 279,457,792 B);
+  `lua-adapter-court-1798684269` 7/0 (15.60 s, peak 317,526,016 B);
+  `budget-1798683743` PASS (64 s, peak 1,100,320,768 B; authority
+  51,213/52,250 SLOC, session/mod.rs raw 6,993/7,130, renderer 2,345/2,400,
+  nested 1,339/1,365, adapter Rust 12,675/12,950, Lua shim 2,168/2,200,
+  client 3,166/3,300, deployment 70,738/72,150, authority unstripped
+  39,408,504 diagnostic / stripped 4,672,128/4,692,000 B, Lua adapter
+  stripped 1,180,936/1,185,000 B, Hypr adapter stripped 683,208/695,800 B,
+  deployment stripped 6,536,272/6,576,000 B, ready RSS 4,944/6,144 KiB,
+  idle 0 ns/ctx 0, deps 64/70/125); `footprint-1798683818`
+  `budget_verdict=yes` (baseline RSS 5,176/6,144 KiB,
+  `prod_diagnose_bytes=1815`, `field_count=76`, export ok, hooks absent).
+- **Remaining blocker and non-claims.** Logind/PAM inhibitor, sleep and
+  lock-authentication integration remains Missing and Environment blocked
+  (no system bus/logind/PAM/seatd/DRM in bounded headless container);
+  screensaver/lock process orchestration, `screensaver.py` DBus ScreenSaver
+  inhibitors and physical idle/power are not implemented or claimed. D233 is
+  a bounded single-output software-headless surface-bound protocol slice; no
+  differential Hyprland/stock Omarchy certification or physical claim.

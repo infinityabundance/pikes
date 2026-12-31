@@ -14196,9 +14196,10 @@ IPC request coverage baseline (D224)
   `tests/working_day_court.rs`:
   - `idle_inhibitors_and_logind` = `Partial` / `Partial` / `Environment blocked`:
     native `ext-idle-notify-v1` v2 idle notification Implemented in its own
-    protocol scope; standard `zwp_idle_inhibit_manager_v1` Missing; logind/PAM
-    inhibitor, sleep and lock-authentication integration Missing; environment
-    lacks system bus/logind/PAM/seatd/DRM.
+    protocol scope; standard `zwp_idle_inhibit_manager_v1` was Missing at D224
+    and is now Implemented (D233, §129) as surface-bound protocol inhibition;
+    logind/PAM inhibitor, sleep and lock-authentication integration Missing;
+    environment lacks system bus/logind/PAM/seatd/DRM.
   - `screenshot_and_capture_tools` = `Missing` / `Missing` /
     `Environment blocked`: standard `wlr-screencopy`/`ext-image-copy-capture`
     protocol compatibility and stock screenshot/region/annotation workflow
@@ -15009,3 +15010,77 @@ IPC request coverage baseline (D224)
   follow/focus-fit/follow-min-visible/direction/animation options, tiled
   pointer drag-resize and non-covering fullscreen strip geometry are bounded
   gaps; this is not full Hyprland scrolling parity.
+
+## 129. Bounded standard `zwp_idle_inhibit_manager_v1` (v1) surface-bound idle inhibition (D233)
+
+- **Protocol and references.** The authority advertises
+  `zwp_idle_inhibit_manager_v1` at version 1 using the pinned
+  `wayland-protocols 0.32.8` unstable server types (no new crate, XML copy or
+  `Cargo.lock` change). `create_inhibitor(id, surface)` and `destroy` are
+  implemented; `zwp_idle_inhibitor_v1` implements `destroy`. Reference
+  semantics are the upstream `idle-inhibit-unstable-v1.xml` protocol text
+  (inhibitor applies to its surface; destroyed, unmapped, occluded or
+  non-visually-relevant surfaces are not honored, and a surface regaining
+  visibility restores the inhibitor) and the pinned Smithay 0.7.1
+  `wayland::idle_notify`/`idle_inhibit` reference (an active inhibitor
+  suspends inhibit-aware timers, resumes an already-idle notification, and
+  uninhibit re-arms a fresh full timeout). This contract supersedes the D154
+  §63 non-claim that `zwp_idle_inhibit_manager_v1` is not advertised.
+- **Object lifecycle and bounds.** Bounded managers: 16 global /
+  4 per accepted connection. Bounded inhibitors: 64 global / 16 per
+  connection. `create_inhibitor` validates a live `wl_surface` tracked by the
+  authority and owned by the requesting connection (`surface_keys` connection
+  match and live `surfaces` record); invalid, dead or foreign surfaces
+  initialize their new object and fail closed with manager protocol error `0`
+  and add no state. Over-limit manager bind/create and inhibitor create fail
+  closed with protocol error `0` and add no state. A manager `destroy` removes
+  only the manager record: inhibitor objects remain valid. Inhibitor
+  `destroy` removes its record. Surface destruction clears every inhibitor
+  bound to that surface; connection disconnect clears that connection's
+  managers, inhibitors, notifications and notifier managers. All cleanup is
+  bounded and idempotent.
+- **Visibility semantics.** An inhibitor is honored only while its bound
+  surface is alive and present in the authority's visible scene
+  (`core.visible`). The record is retained across unmap, hidden workspace and
+  lock-obscured transitions; it is not honored while hidden and takes effect
+  again when the surface regains visibility. Inhibitor state and records are
+  authority-owned and survive worker SIGKILL/replacement on the original
+  client connection.
+- **Idle scheduling integration.** `get_idle_notification` is inhibit-aware;
+  the v2 `get_input_idle_notification` ignores inhibitors. While any honored
+  inhibitor exists, inhibit-aware notifications never emit `idled`; an
+  already-idle notification emits exactly one `resumed` and becomes non-idle;
+  its deadline is suspended and excluded from the poll budget. User activity
+  while inhibited still resets input-only notifications but does not arm
+  suspended notifications. When the last honored inhibitor stops being
+  honored (explicit destroy, surface hide/destroy, disconnect or lock), every
+  inhibit-aware notification is re-armed with a fresh full `timeout_ms` from
+  that instant (never immediately idle unless the timeout is zero). A
+  notification created while inhibited starts suspended and arms on release.
+  `sync_idle()` reconciles visibility once per event-loop iteration before
+  flush, returns immediately when no notifications or inhibitors exist, adds
+  no thread/timer/busy poll and adds no poll wakeup while a notification is
+  suspended. Status exposes bounded truthful `idle_notifications`,
+  `idle_inhibitors` and `idle_inhibited` counts; the diagnose schema is
+  unchanged (`field_count=76`).
+- **Tests. Verification contract.** `src/core/idle.rs` contains 15 pure
+  `#![deny(unsafe_code)]` unit tests (8 D233 additions: suppression/fresh
+  re-arm, already-idle resume, input-idle exemption, create-while-inhibited,
+  activity-while-inhibited, multiple inhibitors/surfaces, visibility toggle,
+  bounds/cleanup). Default `tests/ext_idle_notify.rs` contains 17 real
+  `wayland-client` idle tests (8 D233 additions: v1 discovery/suppression/
+  release fresh timeout, already-idle resume, surface unmap/remap/destroy,
+  multiple inhibitors/surfaces/disconnect cleanup, manager/inhibitor bounds,
+  invalid dead-surface fail-closed isolation, worker SIGKILL preservation,
+  lock visibility/record preservation and no extra idle wakeups) plus the
+  existing 9 notification tests unchanged. Manifest
+  `idle_inhibitors_and_logind` remains `Partial` / `Partial` / `Environment
+  blocked` with reason updated to state that both `ext-idle-notify-v1` v2 and
+  `zwp_idle_inhibit_manager_v1` v1 are Implemented and logind/PAM inhibitor/
+  sleep/lock-authentication remain Missing and Environment blocked; pinned by
+  `tests/working_day_court.rs`. Real unmodified-shell IdleMonitor court and
+  all real-shell log contracts remain unchanged (`warn_idle_notify=0`).
+- **Non-claims.** Surface-bound protocol inhibition only; no logind/PAM
+  inhibitor, sleep, lock-authentication, DBus ScreenSaver requests,
+  `screensaver.py`/screensaver/lock process orchestration, presence sensor,
+  physical GPU/DRM/input/seat or physical idle/power claim.

@@ -828,6 +828,9 @@ impl SessionState {
             "global_shortcuts",
             self.global_shortcuts.shortcut_count()
         );
+        write_field!(out, "idle_notifications", self.idle_notification_count());
+        write_field!(out, "idle_inhibitors", self.idle_inhibitor_count());
+        write_field!(out, "idle_inhibited", u8::from(self.idle_inhibited()));
         out.push_str("active_connection_ids=");
         for (index, connection) in self.core.active.iter().enumerate() {
             if index > 0 {

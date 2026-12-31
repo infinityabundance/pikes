@@ -1041,13 +1041,22 @@ rather than adding more.
   absent); full logind/PAM integration is Missing **and** Environment blocked.
   Native Pikes functionality must never be credited as compatibility for an
   unmodified upstream consumer. Re-audit all such rows, including the 244
-  “Not needed”/exclusion classifications: a feature disabled by default but
+  ‘Not needed’/exclusion classifications: a feature disabled by default but
   stock-selectable is required, not excluded. **(D224)** manifest rows
   `idle_inhibitors_and_logind` (`Partial`/`Partial`/`Environment blocked`),
   `screenshot_and_capture_tools` and `physical_gpu_drm_seat_login`
   (`Missing`/`Missing`/`Environment blocked`) are corrected and pinned by
   `tests/working_day_court.rs` assertions; Atlas §11, `docs/compatibility.md`
   and `docs/compatibility-audit.md` classify native scope separately.
+  **(D233)** standard `zwp_idle_inhibit_manager_v1` v1 surface-bound idle
+  inhibition is now Implemented at the authority (bounded 16/4 managers,
+  64/16 inhibitors, live same-connection surface validation, visibility-
+  honored suppression, fresh full timeout re-arm on release, surface-destroy/
+  disconnect cleanup, lock/worker-recovery preservation); `idle_inhibitors_and_logind`
+  remains `Partial`/`Partial`/`Environment blocked` because logind/PAM
+  inhibitor, sleep and lock-authentication integration is still Missing and
+  the bounded container has no system bus/logind/PAM/seatd/DRM (reason and
+  `tests/working_day_court.rs` assertions updated).
   Disabled-by-default stock-selectable rows remain required deferred
   capabilities. Two source-evidenced `requirements-v3.tsv` exclusions
   (`protocol.hyprland_toplevel_export_manager_v1`, `protocol.zwlr_virtual_pointer_manager_v1`)
@@ -1234,7 +1243,10 @@ Lua adapter, dependency, image, protocol wire or diagnose-schema
 - [x] **Protocol-level Atlas/manifest classifications.**
   `working-day-manifest.tsv`: `idle_inhibitors_and_logind` =
   `Partial`/`Partial`/`Environment blocked` (native `ext-idle-notify-v1` v2
-  Implemented; `zwp_idle_inhibit_manager_v1` Missing; logind/PAM Missing);
+  Implemented; D233 now also implements standard
+  `zwp_idle_inhibit_manager_v1` v1 surface-bound inhibition with the reason
+  updated, while logind/PAM inhibitor, sleep and lock-authentication remain
+  Missing);
   `screenshot_and_capture_tools` =
   `Missing`/`Missing`/`Environment blocked` (standard
   `wlr-screencopy`/`ext-image-copy-capture` protocol and stock screenshot
@@ -2494,3 +2506,28 @@ follow/focus-fit/row-height/direction/animation options, tiled pointer
 drag-resize, non-covering fullscreen strip geometry and no live Hyprland
 differential reference; full scrolling parity is not claimed. See
 `docs/contracts.md` §128, `docs/decisions.md` D232 and `docs/evidence.md` D232.
+
+## D233 — Bounded standard `zwp_idle_inhibit_manager_v1` (v1) surface-bound idle inhibition
+
+D233 advertises and implements standard `zwp_idle_inhibit_manager_v1` v1 at
+the authority using pinned `wayland-protocols 0.32.8` unstable server types:
+bounded managers 16 global/4 per connection and inhibitors 64 global/16 per
+connection, live same-connection tracked `wl_surface` validation and
+fail-closed protocol error for invalid/dead/foreign surfaces, manager destroy
+keeping inhibitors valid, inhibitor/surface-destroy/disconnect cleanup, and
+honor only while the surface is alive and visible in `core.visible` (retained
+across unmap/hidden/lock and re-honored on visibility regain). Active honored
+inhibitors suppress inhibit-aware `get_idle_notification` (no `idled`,
+already-idle emits one `resumed`, deadline suspended) while v2
+`get_input_idle_notification` ignores inhibitors; releasing the last honored
+inhibitor re-arms a fresh full timeout (Smithay 0.7.1 reference semantics).
+State is authority-owned and survives worker SIGKILL; status exposes bounded
+`idle_notifications`/`idle_inhibitors`/`idle_inhibited`; diagnose schema is
+unchanged (`field_count=76`). Manifest `idle_inhibitors_and_logind` remains
+Partial/Partial/Environment blocked because logind/PAM inhibitor, sleep and
+lock-authentication integration is still Missing and environment-blocked.
+Pure state + real protocol tests (15 core unit, 17 ext_idle_notify), full
+suite 966 passed/0 failed/60 ignored and two working-day/three omarchy courts
+PASS. Measured deliberate SLOC ceiling revision: authority 51,213/52,250,
+deployment 70,738/72,150; no dependency/stock/worker/minification change. See
+`docs/contracts.md` §129, `docs/decisions.md` D233 and `docs/evidence.md` D233.

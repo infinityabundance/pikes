@@ -3360,6 +3360,7 @@ impl SessionState {
         self.cancel_pending_map_for_key(key);
         self.on_surface_forgotten(key);
         self.forget_focus_grab_surface(key);
+        self.forget_idle_surface(key);
         let child_keys = if self.hierarchy.nodes.contains_key(&key) && !self.is_layer_key(key) {
             self.retire_hierarchy_nodes(key, true)
                 .into_iter()
