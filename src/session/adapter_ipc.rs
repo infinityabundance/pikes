@@ -292,30 +292,35 @@ fn parse_activation_request(line: &str) -> Option<u64> {
 }
 
 fn parse_color(value: &str) -> Result<u32, &'static str> {
-    let digits = if let Some(hex) = value.strip_prefix('#') {
-        match hex.len() {
-            6 => hex,
-            8 => &hex[2..],
-            _ => return Err("invalid_config"),
-        }
-    } else {
-        [("rgba(", 8), ("rgb(", 6)]
+    // Hyprland ParserUtils.cpp: `#RRGGBB`, `#RRGGBBAA` (alpha last) and
+    // `#RGB` (each nibble expanded to `RRGGBB` with opaque alpha).
+    let hex = match value.strip_prefix('#') {
+        Some(hex) => hex,
+        None => [("rgba(", 8), ("rgb(", 6)]
             .into_iter()
-            .find_map(|(prefix, digits)| {
+            .find_map(|(prefix, len)| {
                 value
                     .strip_prefix(prefix)
                     .and_then(|v| v.strip_suffix(')'))
-                    .filter(|v| v.len() == digits && v.bytes().all(|b| b.is_ascii_hexdigit()))
+                    .filter(|v| v.len() == len && v.bytes().all(|b| b.is_ascii_hexdigit()))
             })
-            .ok_or("invalid_config")?
+            .ok_or("invalid_config")?,
     };
-    if digits.len() != 6 && digits.len() != 8 {
+    if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err("invalid_config");
     }
-    if !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err("invalid_config");
-    }
-    u32::from_str_radix(&digits[..6], 16).map_err(|_| "invalid_config")
+    let rgb = match hex.len() {
+        6 | 8 => &hex[..6],
+        3 => {
+            let mut expanded = String::with_capacity(6);
+            for b in hex.bytes() {
+                expanded.extend([b as char, b as char]);
+            }
+            return u32::from_str_radix(&expanded, 16).map_err(|_| "invalid_config");
+        }
+        _ => return Err("invalid_config"),
+    };
+    u32::from_str_radix(rgb, 16).map_err(|_| "invalid_config")
 }
 
 fn parse_bound(value: &str, limit: u32) -> Result<u32, &'static str> {
@@ -2765,5 +2770,73 @@ impl SessionState {
             });
         }
         self.deliver_reload_outcomes();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{parse_adapter_config, parse_color};
+
+    #[test]
+    fn color_parser_matches_hyprland_hash_semantics() {
+        assert_eq!(parse_color("#33ccff"), Ok(0x33cc_ff));
+        assert_eq!(parse_color("#7AA2F7"), Ok(0x7aa2_f7));
+        assert_eq!(parse_color("#33ccff80"), Ok(0x33cc_ff));
+        assert_eq!(parse_color("#ff33ccff"), Ok(0xff33_cc));
+        assert_eq!(parse_color("#7af"), Ok(0x77aa_ff));
+        assert_eq!(parse_color("#000"), Ok(0));
+        assert_eq!(parse_color("#FFF"), Ok(0xffffff));
+        assert_eq!(parse_color("rgba(33ccffee)"), Ok(0x33cc_ff));
+        assert_eq!(parse_color("rgb(595959)"), Ok(0x595959));
+        assert_eq!(parse_color("#7aa2f7"), parse_color("#7aa2f700"));
+        for bad in [
+            "",
+            "#",
+            "#1",
+            "#12",
+            "#1234",
+            "#12345",
+            "#1234567",
+            "#123456789",
+            "#ggg",
+            "#12345g",
+            "#1234567g",
+            "#123456gz",
+            "#+12345",
+            "33ccff",
+            "rgba(33ccffee00)",
+            "rgb(33ccff80)",
+            "rgba(33ccf)",
+            "rgb(zzzzzz)",
+        ] {
+            assert_eq!(parse_color(bad), Err("invalid_config"), "{bad}");
+        }
+    }
+
+    #[test]
+    fn adapter_config_uses_hyprland_hash_color_semantics() {
+        let entries = |active: &str, inactive: &str| {
+            vec![
+                ("general.col.active_border".to_string(), active.to_string()),
+                (
+                    "general.col.active_border.colors.1".to_string(),
+                    active.to_string(),
+                ),
+                (
+                    "general.col.inactive_border".to_string(),
+                    inactive.to_string(),
+                ),
+            ]
+        };
+        let parsed = parse_adapter_config(&entries("#7af", "#59595980")).expect("config");
+        assert_eq!(parsed.config.active_border, 0x77aa_ff);
+        assert_eq!(parsed.config.inactive_border, 0x595959);
+        let parsed = parse_adapter_config(&entries("#12345678", "#abcdef")).expect("config");
+        assert_eq!(parsed.config.active_border, 0x123456);
+        assert_eq!(parsed.config.inactive_border, 0xabcdef);
+        assert_eq!(
+            parse_adapter_config(&entries("#1234", "#abcdef")).err(),
+            Some("invalid_config")
+        );
     }
 }

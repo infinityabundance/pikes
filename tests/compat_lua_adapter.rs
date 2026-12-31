@@ -2327,7 +2327,7 @@ fn adapter_config_installs_dwindle_gaps_borders_atomically_and_exact_pixels() {
             "cfg general.gaps_out 10",
             "cfg general.border_size 2",
             "cfg general.col.active_border #33ccff",
-            "cfg general.col.inactive_border #ff595959",
+            "cfg general.col.inactive_border #595959ff",
             "cfg general.resize_on_border true",
             "cfg general.extend_border_grab_area 8",
             "cfg binds.drag_threshold 4",
@@ -2345,6 +2345,9 @@ fn adapter_config_installs_dwindle_gaps_borders_atomically_and_exact_pixels() {
     for (token, line) in [
         (9, "cfg general.col.active_border #7aa2f"),
         (10, "cfg general.col.active_border #7aa2f7zz"),
+        (11, "cfg general.col.active_border #1234"),
+        (12, "cfg general.col.active_border #123456789"),
+        (13, "cfg general.col.active_border #ggg"),
     ] {
         assert_eq!(
             install_records(&mut client, token, &[line]),
@@ -2356,6 +2359,30 @@ fn adapter_config_installs_dwindle_gaps_borders_atomically_and_exact_pixels() {
     assert_eq!(after_bad["bindings_records"], "3");
     assert_eq!(after_bad["wm_gaps_out"], "10");
     assert_eq!(after_bad["wm_border_size"], "2");
+    let short_ok = install_records(
+        &mut client,
+        14,
+        &[
+            "cfg general.layout dwindle",
+            "cfg general.gaps_in 5",
+            "cfg general.gaps_out 10",
+            "cfg general.border_size 2",
+            "cfg general.col.active_border #3cf",
+            "cfg general.col.inactive_border #595959",
+            "cfg general.resize_on_border true",
+            "cfg general.extend_border_grab_area 8",
+            "cfg binds.drag_threshold 4",
+            "rec 64 105 native focus_left",
+            "rec 64 28 native fullscreen",
+            "rec 72 33 native maximized",
+        ],
+    );
+    assert!(
+        short_ok.starts_with("ok install token=14 gen=3 records=3 native=3"),
+        "install 3-digit hex border colors: {short_ok}"
+    );
+    assert_eq!(sess.status()["wm_col_active_border"], "33ccff");
+    assert_eq!(sess.status()["wm_col_inactive_border"], "595959");
 
     let col_a = [0x10, 0x20, 0x30, 0xFF];
     let col_b = [0x40, 0x50, 0x60, 0xFF];
