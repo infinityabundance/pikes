@@ -15824,3 +15824,53 @@ IPC request coverage baseline (D224)
   resize handles, curved corners, cursor icon, pointer warp, animation,
   differential Hyprland parity, physical GPU/DRM/seat/login or dedicated
   real-client scrolling pointer scenario is claimed.
+
+## 141. Review corrections: wake/env accounting, topmost tiled drop target, bounded nested resize and audit coverage (D246)
+
+- **Self-pipe wake contract.** `notify_wake` retries `Interrupted`, treats
+  `WouldBlock` as a successful coalescing write and returns `false` only when
+  the notify pipe is unusable; runtime-reader and stdin-thread callers stop
+  on `false` instead of spinning or silently ignoring permanent errors.
+- **Env overlay contract.** The shared runtime/eval env overlay check
+  subtracts the full previous `name+value` length on replacement before adding
+  the new `name+value`; replacement near `MAX_ENV_TOTAL_BYTES` is accepted while
+  entry-count and new-entry total overflow remain rejected.
+- **Topmost tiled drop target.** Release over a tiled drag resolves the
+  canonical topmost window under the pointer first; only when that topmost
+  window is the visible same-workspace tiled source-distinct non-floating,
+  non-fullscreen, non-grouped target does one atomic `SwapWindow` apply. A
+  floating, fullscreen, grouped or other ineligible topmost window yields a
+  consumed no-op and never see-through to an underlying tile.
+- **Bounded tiled resize axis.** Tiled border-only grabs expose only actually
+  outside canonical-outer edges; tiled resize bindings use the existing
+  midpoint edge pair and latch to one dominant pointer axis at threshold
+  (horizontal on ties). Only the latched axis delta is forwarded to the
+  existing deepest-split `ResizeWindow` ratio primitive, so horizontal drags
+  cannot modify nested vertical splits and vertical drags cannot modify the
+  root horizontal split. Floating resize retains its existing edge/clamp/aspect
+  semantics; this is a bounded rule, not claimed as full per-edge/corner
+  Hyprland parity.
+- **Audit contract.** Every `/usr/share/omarchy` citation must be a
+  non-comment consumer/call line carrying a recognised marker (`hyprctl`,
+  `Hyprland`, `hl.`, `o.`) and at least one citation per row must match the
+  derived request token. Every evidence value must be an existing
+  `src/`/`tests/`/`docs/`/`lab/` path or `working-day-court <scenario>` naming
+  a scenario in `tests/working_day_court.rs`; unknown/bypass strings fail.
+  Path existence is a structural check only and cannot prove classification
+  semantics. The audit writes an uncovered dynamic/transitive+companion
+  candidate report (`lab/out/ipc-consumer-uncovered.tsv` and committed
+  `lab/compat-requirements/ipc-consumer-uncovered.tsv`); default mode remains
+  PASS while reporting `uncovered_dynamic`/`uncovered_companion`, and
+  `--gate` or `PIKES_IPC_CENSUS_GATE=1` fails while candidates remain.
+  Current report: 17 dynamic / 53 companion uncovered candidates, no fabricated
+  coverage; Q47 remains Partial, Q42 Implemented, counts 43 Implemented /
+  8 Partial / 14 Missing (3 Environment blocked), 0 Verified parity.
+- **Executable proof.** Bin unit tests
+  `notify_wake_coalesces_would_block_and_reports_closed_pipe` and
+  `env_overlay_replacement_subtracts_previous_name_and_value`; core
+  `nested_split_resize_adjusts_only_matching_axis_and_restores`; integration
+  `authority_pointer_nested_dwindle_resize_is_axis_bounded_and_recovers`
+  (three real SHM clients: binding/border axis isolation, exact restore,
+  lock cancellation, worker SIGKILL continuation, floating topmost drop
+  no-see-through and exposed tiled B swap); audit PASS/gate-FAIL/synthetic
+  marker-evidence rejection artifacts in `docs/evidence.md` D246.

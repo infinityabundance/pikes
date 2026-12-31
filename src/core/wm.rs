@@ -8251,4 +8251,82 @@ mod tests {
         assert!(pinned.layout_equal(&pinned_before));
         assert!(!before_layout.is_empty());
     }
+
+    #[test]
+    fn nested_split_resize_adjusts_only_matching_axis_and_restores() {
+        let output = TileRect::new(0, 0, 320, 240);
+        let mut wm = Wm::new();
+        for i in 1..=3 {
+            assert!(wm.map_window_in(key(i), output, output));
+        }
+        assert_eq!(wm.focused(), Some(key(3)));
+        let initial = vec![
+            (key(1), TileRect::new(0, 0, 160, 240)),
+            (key(2), TileRect::new(160, 0, 160, 120)),
+            (key(3), TileRect::new(160, 120, 160, 120)),
+        ];
+        assert_eq!(wm.layout_in_output(0, output, output), initial);
+        assert!(wm
+            .apply_command_in(
+                WmCommand::ResizeWindow {
+                    window: key(3),
+                    x: -80,
+                    y: 0,
+                },
+                output,
+                output,
+            )
+            .changed());
+        assert_eq!(
+            wm.layout_in_output(0, output, output),
+            vec![
+                (key(1), TileRect::new(0, 0, 80, 240)),
+                (key(2), TileRect::new(80, 0, 240, 120)),
+                (key(3), TileRect::new(80, 120, 240, 120)),
+            ]
+        );
+        assert!(wm
+            .apply_command_in(
+                WmCommand::ResizeWindow {
+                    window: key(3),
+                    x: 80,
+                    y: 0,
+                },
+                output,
+                output,
+            )
+            .changed());
+        assert_eq!(wm.layout_in_output(0, output, output), initial);
+        assert!(wm
+            .apply_command_in(
+                WmCommand::ResizeWindow {
+                    window: key(3),
+                    x: 0,
+                    y: -60,
+                },
+                output,
+                output,
+            )
+            .changed());
+        assert_eq!(
+            wm.layout_in_output(0, output, output),
+            vec![
+                (key(1), TileRect::new(0, 0, 160, 240)),
+                (key(2), TileRect::new(160, 0, 160, 60)),
+                (key(3), TileRect::new(160, 60, 160, 180)),
+            ]
+        );
+        assert!(wm
+            .apply_command_in(
+                WmCommand::ResizeWindow {
+                    window: key(3),
+                    x: 0,
+                    y: 60,
+                },
+                output,
+                output,
+            )
+            .changed());
+        assert_eq!(wm.layout_in_output(0, output, output), initial);
+    }
 }

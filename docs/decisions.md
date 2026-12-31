@@ -20003,3 +20003,131 @@ Omarchy edit, no diagnose schema change (`field_count=76`), no minification.
   layouts reuse the same pointer resize/swap primitives but no dedicated
   real-client pointer scrolling scenario was added. No GPU/physical/seat/
   differential or visual-parity claim is made.
+
+## D246 — Review corrections: wake/env accounting, topmost tiled drop target, bounded nested resize and audit coverage
+
+- **Decision.** Apply the D243/D245 review corrections and strengthen the
+  existing consumer audit without a new framework: fix Lua self-pipe wake
+  error handling and env-overlay replacement accounting; stop tiled drop
+  targets seeing through topmost floating/ineligible windows; make tiled
+  pointer split resize axis-bounded with nested-tree proof; require every
+  fixture citation marker, row request-token match and recognised evidence
+  reference; publish an explicit uncovered dynamic/companion report with an
+  opt-in release gate. No dependency, stock Omarchy file, diagnose schema
+  field (`field_count=76`) or compatibility classification changed.
+- **Wake/env correction.** `notify_wake` now retries `Interrupted`, treats
+  `WouldBlock` as a successful coalesce, returns `false` only for an unusable
+  pipe, and runtime-reader/stdin callers stop on `false`; it no longer discards
+  every write error silently. `env_overlay_fits` (shared by runtime and eval
+  updates) subtracts the full previous `name+value` length when replacing an
+  existing variable before adding the new `name+value`, so replacement near
+  `MAX_ENV_TOTAL_BYTES` succeeds while new-entry overflow still rejects. Focused
+  bin unit tests cover coalesced `WouldBlock`/closed-pipe reporting and an
+  exact 4096-byte replacement/new-entry boundary.
+- **Topmost tiled drop target.** `pointer_tiled_drop_target` first resolves the
+  canonical topmost window under the pointer through the existing
+  `pointer_hit_window`/displayed stacking helper, then validates that this
+  topmost window is the eligible visible same-workspace tiled source-distinct
+  non-floating/non-fullscreen/non-grouped target. A floating, fullscreen,
+  grouped or other ineligible topmost window returns no target instead of
+  seeing through it to an underlying tile; source hit is a consumed no-op.
+- **Bounded nested tiled resize axis.** Border-only tiled grabs derive their
+  active edges from actual outside edges of the canonical outer box (a left
+  grab offers only horizontal; a bottom grab only vertical). Tiled resize
+  bindings use the existing midpoint edge pair and latch to one dominant
+  pointer axis at the threshold crossing (absolute delta, horizontal on ties);
+  the tiled motion path forwards only the latched axis delta to the existing
+  `ResizeWindow`/deepest-split ratio primitive, so horizontal drags cannot
+  modify a nested vertical split and vice versa. Floating drag/resize keeps
+  the existing edge/clamp/aspect path. This is a conservative bounded axis
+  rule, not a claim of full pinned Hyprland per-edge/corner tiled-handle parity.
+- **Nested-tree proof.** Core test
+  `core::wm::tests::nested_split_resize_adjusts_only_matching_axis_and_restores`
+  proves a horizontal root split plus vertical child changes only the matching
+  pair and restores exact geometry. New integration test
+  `tests/compat_lua_adapter.rs`
+  `authority_pointer_nested_dwindle_resize_is_axis_bounded_and_recovers` uses
+  three real SHM solid clients to prove horizontal/vertical binding drags,
+  left/bottom border-only drags and exact restore without modifying the other
+  split; lock cancellation preserves last committed geometry and clears the
+  button; worker SIGKILL during nested resize preserves committed geometry and
+  the active interaction which continues resizing after recovery; and a third
+  window test floats C over tiled B so dragging A onto C is a consumed no-op
+  (no see-through swap with B) while dragging onto exposed tiled B swaps A/B.
+- **Audit strengthening.** `lab/ipc_consumer_audit.sh` now requires every
+  `/usr/share/omarchy` citation line to be non-comment/non-blank with a
+  recognised consumer marker (`hyprctl`, `Hyprland`, `hl.`, `o.`) and at least
+  one citation per row to contain the derived request token. Evidence must be
+  an existing `src/`, `tests/`, `docs/` or `lab/` path or a
+  `working-day-court <scenario>` present in `tests/working_day_court.rs`;
+  unknown/bypass strings fail. Evidence file existence cannot semantically
+  prove classification honesty, which remains a human review obligation.
+  Q49's third citation was corrected to the actual pinned
+  `workspace-modes.lua:175` `hl.dsp.window.move` call. The script writes
+  `ipc-consumer-uncovered.tsv` (artifact plus committed report
+  `lab/compat-requirements/ipc-consumer-uncovered.tsv`) listing concrete
+  dynamic/transitive and companion candidates not reconciled by citation or
+  request token; default audit remains PASS while reporting
+  `uncovered_dynamic=17 uncovered_companion=53`, and `--gate` or
+  `PIKES_IPC_CENSUS_GATE=1` fails while candidates remain. No fabricated
+  coverage is added for clipboard/Quickshell/notification/companion surfaces.
+- **Scope.** `src/bin/pikes-compat-lua.rs` (wake retry/result and env overlay
+  helper/tests); `src/session/wm.rs` (topmost drop target, outside-edge and
+  dominant-axis latch, tiled motion mask); `src/core/wm.rs` (nested core test);
+  `tests/compat_lua_adapter.rs` (nested pointer/drop integration test);
+  `lab/ipc_consumer_audit.sh`, `lab/compat-requirements/ipc-consumer-requests.tsv`
+  (Q49 citation), `lab/compat-requirements/ipc-consumer-uncovered.tsv` (new
+  report); docs/TODO records below. No authority primitive beyond the bounded
+  axis semantics; no dependency or budget ceiling changed.
+- **Validation (sequential bounded lab; all oom_kill=0, swap 0, 2 CPUs, 256
+  PIDs).** `doctor-1798735746` PASS; `fmt-fix-1798736208` PASS;
+  `clippy-1798736669` PASS; focused architecture budget `shell-1798736674`
+  6/0; focused bin unit `shell-1798736080` 2/0; focused nested core
+  `shell-1798736087` 1/0; focused nested integration `shell-1798736212` 1/0;
+  focused existing pointer `shell-1798736218` 1/0; audit default
+  `shell-1798736677` PASS
+  (`rows=65 citations=115 content_matches=65 dynamic_lines=75
+  companion_lines=75 uncovered_dynamic=17 uncovered_companion=53`); audit
+  gate `shell-1798736223` FAIL as expected; synthetic bypass/marker audit
+  `shell-1798736235` FAIL as expected; full suite `test-1798736315`
+  **1005 passed / 0 failed / 61 ignored across 70 blocks**;
+  `working-day-court-1798736437` **36 PASS / 11 SKIP / 6 BLOCKED / 0 FAIL**;
+  `lua-adapter-court-1798736478` **7/0** with idle
+  `adapter_group_cpu_ns=0 adapter_group_ctxt_switches=0` (`open_ms=2`);
+  `omarchy-court-1798736497` **10/0**; `lock-court-1798736604` **4/0**;
+  `budget-1798736239` PASS; `footprint-1798736600`
+  `budget_verdict=yes`.
+- **Budget accounting.** No ceiling revision: authority **52,351/52,400 SLOC**
+  in 52 files (49 headroom; `session/wm.rs` 1,891/2,073 raw; `core/wm.rs`
+  4,083 SLOC / 8,332 raw; `session/mod.rs` raw 6,939/7,130); renderer
+  2,397/2,400; nested presenter 1,339/1,365; adapter Rust **13,293/13,450**;
+  Lua shim 2,201/2,250; client presentation 3,166/3,300; deployment
+  **72,546/72,600 SLOC** (54 headroom). Authority unstripped 39,405,280 B
+  (diagnostic reference 39,600,000); stripped **4,698,376/4,700,000 B**; Lua
+  adapter stripped 1,201,432/1,220,000 B; Hypr adapter stripped
+  693,176/695,800 B; deployment stripped **6,592,984/6,650,000 B**; ready RSS
+  6,100/6,656 KiB (budget) / baseline 5,960/6,656 KiB (footprint); idle 0 ns /
+  0 context switches; deps 64 normal / 70 all / 125 lock;
+  `prod_diagnose_bytes=1815`, `field_count=76`. No code moved, excluded,
+  minified, compressed or relocated; no test weakened.
+- **Compatibility accounting.** Q47 remains Partial, Q42 remains Implemented;
+  inventory counts remain **43 Implemented / 8 Partial / 14 Missing** (3
+  Environment blocked), **0 Verified parity**. The uncovered report is an
+  audit artifact, not a new contract; `uncovered_companion` includes real
+  clipboard/notification/Quickshell companion sites without inventory
+  contracts and `uncovered_dynamic` includes variable/expression IPC sites
+  beyond exact citation/token reconciliation.
+- **Remaining gaps/non-claims.** No exhaustive dynamic/transitive Omarchy/
+  Quickshell/companion census or gate activation yet; no clipboard,
+  notification, Quickshell service or companion integration contracts
+  fabricated. No temporary-float tiled drag, live preview, edge/corner tiled
+  resize handles, cursor hover icon, pointer warp, animation, differential
+  Hyprland geometry/visual parity, physical GPU/DRM/seat/login or dedicated
+  scrolling pointer scenario is claimed.
+- **Reverse if:** wake retries/permanent errors spin or are silently
+  swallowed; env replacement double-counts or overflow is accepted; tiled
+  drop sees through a floating/fullscreen/grouped topmost window; tiled
+  diagonal/horizontal drag modifies an unrelated nested split; audit accepts
+  markerless citations, unmatched rows, unknown evidence or bypass strings;
+  the gate reports PASS with uncovered candidates; or any budget/test/proof is
+  weakened.

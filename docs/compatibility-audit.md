@@ -2294,3 +2294,20 @@ extended `input:*` getoption, keyword mutations/`seterror`, `hyprsunset`
 fullscreen_state beyond internal=0 and Partial no_anim/command-option forms.
 See `docs/contracts.md` §138, `docs/decisions.md` D243 and `docs/evidence.md`
 D243.
+
+**D246 audit coverage update:** `ipc_consumer_audit.sh` now requires a
+recognised consumer marker on every fixture citation line, at least one
+request-token match per row, and universal evidence validation (existing
+`src/`/`tests/`/`docs/`/`lab/` path or `working-day-court <scenario>` present
+in `tests/working_day_court.rs`); unknown/bypass strings fail. Q49's third
+citation was corrected to `workspace-modes.lua:175`. The audit now emits an
+explicit uncovered candidate report (`lab/compat-requirements/ipc-consumer-uncovered.tsv` plus `/lab/out/ipc-consumer-uncovered.tsv`):
+`rows=65 citations=115 content_matches=65 hyprctl_files=111 dispatch_files=44
+dynamic_lines=75 companion_lines=75 uncovered_dynamic=17
+uncovered_companion=53 verdict=PASS`. `PIKES_IPC_CENSUS_GATE=1`/`--gate` fails
+while those candidates remain (verified `shell-1798736223` FAIL); no companion
+or dynamic coverage is fabricated. Q47 remains Partial, Q42 Implemented,
+counts remain **43 Implemented / 8 Partial / 14 Missing** (3 Environment
+blocked), **0 Verified parity**. Evidence existence cannot prove classification
+semantics. See `docs/contracts.md` §141, `docs/decisions.md` D246 and
+`docs/evidence.md` D246.

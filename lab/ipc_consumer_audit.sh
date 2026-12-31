@@ -7,16 +7,31 @@
 #   - pinned Omarchy commit metadata matches lab/omarchy.lock and the fixture;
 #   - exact schema/header, contiguous QNN IDs, no duplicates or gaps;
 #   - closed classification, implementation/environment consistency, dimensions;
-#   - every cited /usr/share/omarchy/...:line exists and its content matches a
-#     meaningful token derived from the row's request syntax (not just bounds);
-#   - evidence references to repo src/tests/docs/lab paths exist;
-#   - reports dynamic/indirect consumer scan counts for Lua/shell/Quickshell.
+#   - every cited /usr/share/omarchy/...:line exists, is a non-comment consumer/
+#     call line with a recognised marker (hyprctl, Hyprland, hl., o.) and at
+#     least one citation per row matches the row's derived request token;
+#   - every evidence reference is an existing src/tests/docs/lab path or
+#     `working-day-court <scenario>` naming a scenario in
+#     tests/working_day_court.rs (existence only; classification semantics are
+#     still a human judgement and cannot be proved by this script);
+#   - generates an explicit uncovered dynamic/transitive consumer report
+#     (uncovered_dynamic / uncovered_companion counts and file:line candidates).
+#     The report is informative by default; `--gate` or
+#     PIKES_IPC_CENSUS_GATE=1 fails while uncovered candidates remain, to be
+#     enabled once the exhaustive census reconciles every candidate.
 set -eu
 
 ROOT="/usr/share/omarchy"
 SCRIPT_DIR=$(CDPATH= cd -- "$(dirname "$0")" && pwd)
 REPO=$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd)
-MANIFEST="${1:-$REPO/lab/compat-requirements/ipc-consumer-requests.tsv}"
+GATE="${PIKES_IPC_CENSUS_GATE:-0}"
+MANIFEST="$REPO/lab/compat-requirements/ipc-consumer-requests.tsv"
+for arg in "$@"; do
+    case "$arg" in
+        --gate) GATE=1 ;;
+        *) MANIFEST="$arg" ;;
+    esac
+done
 FIELDS=13
 fail=0
 rows=0
@@ -33,6 +48,21 @@ if [ ! -d "$ROOT" ]; then
 fi
 [ -f "$MANIFEST" ] || { echo "ipc_consumer_audit: manifest missing: $MANIFEST"; exit 1; }
 [ -f "$REPO/lab/omarchy.lock" ] || { echo "ipc_consumer_audit: lab/omarchy.lock missing"; exit 1; }
+
+OUT="${PIKES_ARTIFACT_DIR:-/tmp}"
+mkdir -p "$OUT"
+REPORT="${PIKES_IPC_REPORT:-$OUT/ipc-consumer-uncovered.tsv}"
+WORK=$(mktemp -d "${TMPDIR:-/tmp}/ipc-audit.XXXXXX")
+trap 'rm -rf "$WORK"' 0
+TOKENS="$WORK/tokens.tsv"
+CITED="$WORK/cited.tsv"
+LOOKUP="$WORK/lookup.tsv"
+DYNAMIC="$WORK/dynamic.raw"
+COMPANION="$WORK/companion.raw"
+UNCOVERED="$WORK/uncovered.tsv"
+: > "$TOKENS"
+: > "$CITED"
+: > "$UNCOVERED"
 
 lock_commit=$(awk -F= '$1=="omarchy_commit"{print $2}' "$REPO/lab/omarchy.lock" | head -n1)
 [ -n "$lock_commit" ] || { echo "ipc_consumer_audit: omarchy_commit missing from lab/omarchy.lock"; exit 1; }
@@ -69,6 +99,24 @@ expected_token_for_syntax() {
             printf '%s\n' "${1%% *}"
             ;;
     esac
+}
+
+token_matches() {
+    _content="$1"
+    _token="$2"
+    if [ -z "$_token" ]; then
+        return 0
+    fi
+    if [ "$_token" = "__eval__" ]; then
+        case "$_content" in
+            *eval*|*hyprctl*) return 0 ;;
+        esac
+        return 1
+    fi
+    case "$_content" in
+        *"$_token"*) return 0 ;;
+    esac
+    return 1
 }
 
 classify=""
@@ -148,6 +196,18 @@ while IFS= read -r line; do
         src/*|tests/*|docs/*|lab/*)
             epath=${evidence%% *}
             [ -e "$REPO/$epath" ] || { echo "ipc_consumer_audit: $id evidence path missing: $epath"; fail=1; } ;;
+        "working-day-court "*)
+            scenario=${evidence#working-day-court }
+            scenario=${scenario%% *}
+            case "$scenario" in
+                ''|*[!A-Za-z0-9_]*)
+                    echo "ipc_consumer_audit: $id invalid working-day-court scenario '$scenario'"; fail=1 ;;
+                *)
+                    grep -Fq "scenario=$scenario" "$REPO/tests/working_day_court.rs" \
+                        || { echo "ipc_consumer_audit: $id unknown working-day-court scenario '$scenario'"; fail=1; } ;;
+            esac ;;
+        *)
+            echo "ipc_consumer_audit: $id unrecognised/bypass evidence '$evidence'"; fail=1 ;;
     esac
     # Metadata key check (exact pinned revision) is performed after reading it.
     case "$id" in
@@ -155,8 +215,9 @@ while IFS= read -r line; do
     esac
     # The manifest metadata is parsed below on comments; store pinned commit when seen.
     token=$(expected_token_for_syntax "$syntax")
+    printf '%s\t%s\n' "$id" "$token" >> "$TOKENS"
     row_citations=0
-    row_content_ok=0
+    row_token_ok=0
     old_ifs=$IFS
     IFS=';'
     for raw in $provenance; do
@@ -165,7 +226,9 @@ while IFS= read -r line; do
         case "$citation" in
             runtime:*)
                 row_citations=$((row_citations + 1))
-                row_content_ok=1
+                if token_matches "$citation" "$token"; then
+                    row_token_ok=1
+                fi
                 ;;
             "$ROOT/"*)
                 spec=${citation#"$ROOT/"}
@@ -198,17 +261,14 @@ while IFS= read -r line; do
                         echo "ipc_consumer_audit: $id citation points at a blank line: $citation"
                         fail=1 ;;
                 esac
-                if [ -z "$token" ]; then
-                    row_content_ok=1
-                elif [ "$token" = "__eval__" ]; then
-                    case "$content" in
-                        *eval*|*hyprctl*) row_content_ok=1 ;;
-                    esac
-                else
-                    case "$content" in
-                        *"$token"*) row_content_ok=1 ;;
-                    esac
+                case "$content" in
+                    *hyprctl*|*Hyprland*|*hl.*|*o.*) ;;
+                    *) echo "ipc_consumer_audit: $id citation lacks consumer marker: $citation"; fail=1 ;;
+                esac
+                if token_matches "$content" "$token"; then
+                    row_token_ok=1
                 fi
+                printf '%s:%s\n' "$file" "$lineno" >> "$CITED"
                 row_citations=$((row_citations + 1))
                 citations=$((citations + 1))
                 ;;
@@ -223,15 +283,12 @@ while IFS= read -r line; do
         echo "ipc_consumer_audit: $id has no verified provenance citation"
         fail=1
     fi
-    if [ "$row_content_ok" -ne 1 ]; then
+    if [ "$row_token_ok" -ne 1 ]; then
         echo "ipc_consumer_audit: $id citations do not contain expected request token '$token'"
         fail=1
     else
         content_matches=$((content_matches + 1))
     fi
-    case "$line" in
-        '') ;;
-    esac
 done < "$MANIFEST"
 
 # Read pinned commit metadata and compare with lock.
@@ -249,15 +306,99 @@ if [ "$rows" -lt 65 ]; then
     fail=1
 fi
 
+# Build lookup of request tokens and exact cited file:line references.
+{
+    awk -F '\t' '{ print "T\t" $2 }' "$TOKENS"
+    LC_ALL=C sort -u "$CITED" | awk '{ print "C\t" $0 }'
+} > "$LOOKUP"
+
 # Dynamic / transitive consumer evidence scan (reported, not a substitute for
 # contract mapping): Lua/shell/QML call sites and variable-driven commands.
 hyprctl_lines=$(grep -rlF "hyprctl" "$ROOT/bin" "$ROOT/default" "$ROOT/shell" "$ROOT/config" 2>/dev/null | wc -l | tr -d ' ')
 dispatch_lines=$(grep -rlE "Hyprland\.dispatch|hl\.dsp\.|o\.workspace_mode|o\.universes|o\.universal_paste" "$ROOT/bin" "$ROOT/default" "$ROOT/shell" "$ROOT/config" 2>/dev/null | wc -l | tr -d ' ')
-dynamic_lines=$(grep -rnE 'hyprctl[^#]*(\\$|\$\(|\$\{)|Hyprland\.dispatch\([^"'"'"']' "$ROOT/bin" "$ROOT/default" "$ROOT/shell" "$ROOT/config" 2>/dev/null | wc -l | tr -d ' ')
-companion_lines=$(grep -rnE 'hyprsunset|wl-copy|wl-paste|notify-send|quickshell|Hyprland\.' "$ROOT/bin" "$ROOT/default" "$ROOT/shell" "$ROOT/config" 2>/dev/null | wc -l | tr -d ' ')
+
+scan_candidates() {
+    _pattern="$1"
+    _out="$2"
+    grep -rnE "$_pattern" "$ROOT/bin" "$ROOT/default" "$ROOT/shell" "$ROOT/config" 2>/dev/null \
+        | sed "s#^$ROOT/##" \
+        | awk '
+            {
+                line=$0
+                i=index(line, ":")
+                file=substr(line, 1, i-1)
+                sub(/^[^:]*:[^:]*:/, "", line)
+                trimmed=line
+                sub(/^[[:space:]]+/, "", trimmed)
+                if (trimmed == "" || trimmed ~ /^#/ || trimmed ~ /^\/\//) next
+                if (file ~ /(^|\/)(i18n|agents)\// || file ~ /\.(json|md|toml|conf|hook)$/) next
+                print $0
+            }' \
+        | LC_ALL=C sort -u > "$_out"
+}
+
+scan_candidates 'hyprctl[[:space:]]+[^#]*\$|Hyprland\.dispatch\([^"]' "$DYNAMIC"
+scan_candidates 'hyprsunset|wl-copy|wl-paste|notify-send|quickshell' "$COMPANION"
+
+reconcile() {
+    _kind="$1"
+    _raw="$2"
+    awk -F '\t' -v kind="$_kind" '
+        FNR == NR {
+            if ($1 == "T") {
+                if ($2 != "" && $2 != "__eval__") {
+                    n++
+                    toks[n] = $2
+                }
+            } else if ($1 == "C") {
+                cited[$2] = 1
+            }
+            next
+        }
+        {
+            line=$0
+            i=index(line, ":")
+            file=substr(line, 1, i-1)
+            rest=substr(line, i+1)
+            j=index(rest, ":")
+            lineno=substr(rest, 1, j-1)
+            content=substr(rest, j+1)
+            covered=((file ":" lineno) in cited)
+            if (!covered) {
+                for (k = 1; k <= n; k++) {
+                    if (index(content, toks[k]) > 0) {
+                        covered=1
+                        break
+                    }
+                }
+            }
+            if (!covered) print kind "\t" file "\t" lineno "\t" content
+        }
+    ' "$LOOKUP" "$_raw" >> "$UNCOVERED"
+}
+
+reconcile dynamic "$DYNAMIC"
+reconcile companion "$COMPANION"
+LC_ALL=C sort -u "$UNCOVERED" -o "$UNCOVERED"
+dynamic_lines=$(wc -l < "$DYNAMIC" | tr -d ' ')
+companion_lines=$(wc -l < "$COMPANION" | tr -d ' ')
+uncovered_dynamic=$(awk -F '\t' '$1 == "dynamic" { c++ } END { print c + 0 }' "$UNCOVERED")
+uncovered_companion=$(awk -F '\t' '$1 == "companion" { c++ } END { print c + 0 }' "$UNCOVERED")
+
+mkdir -p "$(dirname "$REPORT")"
+{
+    printf '# D246 uncovered dynamic/transitive consumer candidates (generated by lab/ipc_consumer_audit.sh)\n'
+    printf 'kind\tfile\tline\tcontent\n'
+    cat "$UNCOVERED"
+} > "$REPORT"
+
+if [ "$GATE" = "1" ] && [ $((uncovered_dynamic + uncovered_companion)) -gt 0 ]; then
+    echo "ipc_consumer_audit: census gate: uncovered_dynamic=$uncovered_dynamic uncovered_companion=$uncovered_companion report=$REPORT"
+    fail=1
+fi
 
 if [ "$fail" -ne 0 ]; then
-    echo "ipc_consumer_audit rows=$rows citations=$citations content_matches=$content_matches hyprctl_files=$hyprctl_lines dispatch_files=$dispatch_lines dynamic_lines=$dynamic_lines companion_lines=$companion_lines pinned_commit=$lock_commit verdict=FAIL"
+    echo "ipc_consumer_audit rows=$rows citations=$citations content_matches=$content_matches hyprctl_files=$hyprctl_lines dispatch_files=$dispatch_lines dynamic_lines=$dynamic_lines companion_lines=$companion_lines uncovered_dynamic=$uncovered_dynamic uncovered_companion=$uncovered_companion report=$REPORT pinned_commit=$lock_commit verdict=FAIL"
     exit 1
 fi
-echo "ipc_consumer_audit rows=$rows citations=$citations content_matches=$content_matches hyprctl_files=$hyprctl_lines dispatch_files=$dispatch_lines dynamic_lines=$dynamic_lines companion_lines=$companion_lines pinned_commit=$lock_commit verdict=PASS"
+echo "ipc_consumer_audit rows=$rows citations=$citations content_matches=$content_matches hyprctl_files=$hyprctl_lines dispatch_files=$dispatch_lines dynamic_lines=$dynamic_lines companion_lines=$companion_lines uncovered_dynamic=$uncovered_dynamic uncovered_companion=$uncovered_companion report=$REPORT pinned_commit=$lock_commit verdict=PASS"

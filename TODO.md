@@ -167,9 +167,12 @@ better execution. Razor-thin is the implementation, not the experience.
   eligible tiled target) and pointer/border tiled split-ratio resize are now
   implemented through the existing authority interaction/transaction path;
   pinned temporary-float movement, live preview, `drag_center_window` and
-  edge-insertion ordering remain open. Evidence: `docs/decisions.md` D227,
-  `docs/evidence.md` D227, `docs/contracts.md` §123; D245 in
-  `docs/decisions.md`/`docs/evidence.md`/`docs/contracts.md` §140.
+  edge-insertion ordering remain open. D246 corrects topmost drop-target
+  validation (no see-through past floating/fullscreen/grouped topmost) and
+  bounds tiled resize to one latched axis with nested-tree proof. Evidence:
+  `docs/decisions.md` D227, `docs/evidence.md` D227, `docs/contracts.md` §123;
+  D245/D246 in `docs/decisions.md`/`docs/evidence.md`/`docs/contracts.md`
+  §140/§141.
 - [ ] **P1 cursor behaviour:** cursor theme/shape/size (hyprcursor/cursor-shape,
   `hide_on_key_press`, `warp_on_change_workspace`, `enable_hyprcursor`,
   `sync_gsettings_theme`, `no_hardware_cursors`/`use_cpu_buffer`, startup hiding,
@@ -756,9 +759,12 @@ programme documents are needed; this TODO and the Atlases govern execution.
   stdout and stdin threads wakes `poll(2)`; `IDLE_POLL_CAP` is now a 60 s
   safety ceiling only, busy wait 2 ms and all watch/timer/callback/eval
   deadlines preserved; `lua-adapter-court-1798731477` idle group CPU/context
-  switches 0/0. Still open: authority 50 ms child reaper event-driven
-  replacement, watch long-poll while callbacks are registered, and complete
-  zero-idle target.)
+  switches 0/0. D246 fixed `notify_wake` to retry `Interrupted`, coalesce
+  `WouldBlock` and stop callers on an unusable pipe, and fixed env-overlay
+  replacement accounting (full previous name+value subtraction) with focused
+  tests. Still open: authority 50 ms child reaper event-driven replacement,
+  watch long-poll while callbacks are registered, and complete zero-idle
+  target.)
 - [x] **Acceptance tests must not require missing functionality.** (D219)
   Replaced count-based assertions in `tests/working_day_court.rs` with the
   versioned monotonic manifest `lab/compat-requirements/working-day-manifest.tsv`
@@ -1245,8 +1251,9 @@ rather than adding more.
   titlebar/hyprbars) and advanced scrolling options (gestures, layoutmsg,
   column-width lists, follow/focus-fit/row-height/direction/animation,
   non-covering fullscreen strip; D245 delivered bounded tiled pointer
-  drag/reorder and split-ratio resize plus canonical outer geometry, with no
-  dedicated scrolling pointer scenario yet), complete protocols
+  drag/reorder and split-ratio resize plus canonical outer geometry; D246
+  fixed topmost tiled drop-target validation and bounded nested resize axis
+  semantics, with no dedicated scrolling pointer scenario yet), complete protocols
   (screencopy/wlr-screencopy/ext-image-copy-capture, linux-dmabuf/explicit sync,
   Xwayland, IME/text-input, portals, DnD, notifications, multi-output/
   fractional scaling, cursor/keymap), logind/PAM/login, physical GPU/DRM/seat and
@@ -2130,11 +2137,16 @@ enforcement, resolution-aware outputs), but the reviewer confirmed:
   content-vs-outer (2*border) conversion for hit testing/drop targets/border
   and floating outer reconstruction, with real-client geometry/pixel/lock/
   worker-SIGKILL/group-vs-ungrouped/fullscreen/floating tests. Event-driven
-  Lua wakeups landed D243; still open: capture/animation/pointer-conversion
-  consumer audit beyond the shared helper, animations/stacking/opacity rules,
-  group/target edge reorder, tiled edge-handle semantics, cursor hover icon,
-  pointer warp, dedicated scrolling real-client pointer scenario and
-  differential visual parity.)
+  Lua wakeups landed D243; D246 resolves the canonical topmost window first for
+  tiled drop targets (floating/fullscreen/grouped topmost is a consumed no-op,
+  never see-through) and latches tiled pointer resize to one bounded axis from
+  actual outside border edges or dominant threshold delta, with nested
+  horizontal+vertical split, exact-restore, lock and worker-SIGKILL tests; still
+  open: capture/animation/pointer-conversion consumer audit beyond the shared
+  helper, animations/stacking/opacity rules, group/target edge reorder, full
+  pinned per-edge/corner tiled-handle semantics and scroll-touchpad parity,
+  cursor hover icon, pointer warp, dedicated scrolling real-client pointer
+  scenario and differential visual parity.)
 
 ### E. Mandatory order, blockers and budget discipline
 - [ ] Execute in this order: (1) session launch environment/isolation and
@@ -3150,7 +3162,17 @@ existing bounded Docker laboratory, subject to every existing safety limit.
   header/contiguous-ID/classification/evidence-path/citation-content checks plus
   dynamic/transitive scan; `rows=65 citations=115 content_matches=65 verdict=
   PASS`; Q57 citation corrected. Remaining deep census/transitive package
-  coverage belongs to §B.)
+  coverage belongs to §B. **D246:** every fixture citation now requires a
+  recognised consumer marker and at least one citation per row must match the
+  derived request token; every evidence value must be an existing
+  `src/`/`tests/`/`docs/`/`lab/` path or a `working-day-court <scenario>`
+  present in `tests/working_day_court.rs` (existence only; classification
+  honesty remains human review); Q49's citation was corrected to
+  `workspace-modes.lua:175`. The audit emits an explicit uncovered report
+  (`lab/compat-requirements/ipc-consumer-uncovered.tsv`) with 17 dynamic and 53
+  companion candidates; `PIKES_IPC_CENSUS_GATE=1`/`--gate` fails while they
+  remain and stays opt-in until the exhaustive census maps those sites and
+  adds real companion contracts. No coverage is fabricated.)
 - [x] Reclassify Q47 `hl.dsp.window.set_prop(no_anim)` as Partial until the
   actual no-animation/animation behaviour is demonstrated; a no-op because
   animations do not exist is not parity. Inventory counts must reflect this.
@@ -3164,7 +3186,8 @@ existing bounded Docker laboratory, subject to every existing safety limit.
   authority SLOC covering the canonical outer helper, bounded tiled pointer
   state/drop target, explicit `SwapWindow` reusing existing swap, and tiled
   split resize reusing `ResizeWindow`; all other ceilings unchanged and
-  passing.)
+  passing. D246: no budget revision; measured 52,351/52,400 authority and
+  72,546/72,600 deployment SLOC, no test weakened.)
 - [ ] Extend damage-proportional work beyond the single busy window: concurrent
   busy windows currently frequently cause full-window authority copying and
   full-window WM renderer buffer acquisition. Investigate and implement
@@ -3200,7 +3223,9 @@ existing bounded Docker laboratory, subject to every existing safety limit.
   partial: the pinned closed `hl.env("NAME", "VALUE", true)` form now reaches
   authority `session-env runtime` through the bounded eval socket and real
   launched-child proof; persistent Lua runtime/general eval, `hl.monitor`,
-  `hl.config` and `hl.window_rule` remain open.)
+  `hl.config` and `hl.window_rule` remain open. D246 corrected the closed
+  adapter's self-pipe wake error handling and env-overlay replacement capacity
+  accounting.)
 
 ### B. Exhaustive Compatibility Atlas and upstream source census
 - [ ] Reconcile and extend the Compatibility Atlas, consumer inventory, parity

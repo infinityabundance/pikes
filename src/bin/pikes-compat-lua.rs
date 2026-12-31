@@ -841,8 +841,31 @@ impl Drop for LuaRuntime {
     }
 }
 
-fn notify_wake(writer: &UnixStream) {
-    let _ = (&mut &*writer).write(&[1]);
+/// Write one coalescing wake byte to the nonblocking notify pipe. Returns
+/// false only when the pipe is unusable; WouldBlock is a successful coalesce.
+fn notify_wake(writer: &UnixStream) -> bool {
+    loop {
+        match (&mut &*writer).write(&[1]) {
+            Ok(_) => return true,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => return true,
+            Err(_) => return false,
+        }
+    }
+}
+
+/// Bounded env overlay capacity check shared by runtime and eval updates.
+fn env_overlay_fits(env: &BTreeMap<String, String>, name: &str, value: &str) -> bool {
+    let previous = env.get(name).map_or(0, |old| name.len() + old.len());
+    let total: usize = env
+        .iter()
+        .map(|(key, old)| key.len() + old.len())
+        .sum::<usize>()
+        - previous
+        + name.len()
+        + value.len();
+    (env.contains_key(name) || env.len() < protocol::MAX_ENV_ENTRIES)
+        && total <= protocol::MAX_ENV_TOTAL_BYTES
 }
 
 fn spawn_runtime_reader(
@@ -895,7 +918,9 @@ fn spawn_runtime_reader(
                 if tx.send(RuntimeEvent::Line(text)).is_err() {
                     return;
                 }
-                notify_wake(&notify);
+                if !notify_wake(&notify) {
+                    return;
+                }
             }
         }
     });
@@ -2155,17 +2180,7 @@ impl Adapter {
     }
 
     fn env_fits(&self, name: &str, value: &str) -> bool {
-        let previous_len = self.env.get(name).map_or(0, String::len);
-        let total: usize = self
-            .env
-            .iter()
-            .map(|(key, old)| key.len() + old.len())
-            .sum::<usize>()
-            - previous_len
-            + name.len()
-            + value.len();
-        (self.env.contains_key(name) || self.env.len() < protocol::MAX_ENV_ENTRIES)
-            && total <= protocol::MAX_ENV_TOTAL_BYTES
+        env_overlay_fits(&self.env, name, value)
     }
 
     fn handle_runtime_line(&mut self, runtime: &mut LuaRuntime, line: &str, now: Instant) {
@@ -3374,9 +3389,11 @@ impl Adapter {
                 if tx.send(line).is_err() {
                     break;
                 }
-                notify_wake(&stdin_notify);
+                if !notify_wake(&stdin_notify) {
+                    break;
+                }
             }
-            notify_wake(&stdin_notify);
+            let _ = notify_wake(&stdin_notify);
         });
 
         let mut exit_code = 0;
@@ -3486,4 +3503,36 @@ fn run_main() -> i32 {
         return 1;
     }
     adapter.run()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn notify_wake_coalesces_would_block_and_reports_closed_pipe() {
+        let (reader, mut writer) = UnixStream::pair().expect("notify pair");
+        reader.set_nonblocking(true).expect("nonblocking reader");
+        writer.set_nonblocking(true).expect("nonblocking writer");
+        let chunk = [1u8; 4096];
+        while writer.write(&chunk).is_ok() {}
+        assert!(notify_wake(&writer));
+        drop(reader);
+        assert!(!notify_wake(&writer));
+    }
+
+    #[test]
+    fn env_overlay_replacement_subtracts_previous_name_and_value() {
+        let mut env = BTreeMap::new();
+        for index in 0..8 {
+            env.insert(format!("VAR{index:03}"), "x".repeat(506));
+        }
+        assert_eq!(
+            env.iter().map(|(k, v)| k.len() + v.len()).sum::<usize>(),
+            protocol::MAX_ENV_TOTAL_BYTES
+        );
+        assert!(env_overlay_fits(&env, "VAR000", &"y".repeat(506)));
+        assert!(!env_overlay_fits(&env, "VAR008", "x"));
+        assert!(!env_overlay_fits(&env, "VAR000", &"y".repeat(507)));
+    }
 }

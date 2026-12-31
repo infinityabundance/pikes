@@ -18666,3 +18666,77 @@ no host devices, no Python). Artifacts are fresh under `lab/artifacts/`.
   contract; animations, cursor hover icon, pointer warp, scrolling pointer
   real-client scenario, differential Hyprland parity, visual parity and
   physical GPU/DRM/seat/login remain unverified or absent.
+
+## D246 — Wake/env accounting, topmost tiled drop target, bounded nested resize and audit coverage
+
+- **Changes.** `src/bin/pikes-compat-lua.rs` makes `notify_wake` retry
+  `Interrupted`, coalesce on `WouldBlock` and return `false` only for an
+  unusable pipe (reader/stdin callers stop on `false`), extracts
+  `env_overlay_fits` and fixes replacement accounting to subtract the full
+  previous `name+value` length; adds two bin unit tests. `src/session/wm.rs`
+  resolves the canonical topmost window before validating a tiled drop target,
+  derives border-grab edges from actual outside edges of the canonical outer
+  rect, and latches tiled resize to one dominant axis at threshold before
+  forwarding only that axis delta to `ResizeWindow`. Floating resize/drag
+  semantics are unchanged. `src/core/wm.rs` adds the nested dwindle axis core
+  test; `tests/compat_lua_adapter.rs` adds
+  `authority_pointer_nested_dwindle_resize_is_axis_bounded_and_recovers` with
+  three real SHM clients covering horizontal/vertical binding and border-only
+  drags, exact restore, lock cancellation, worker SIGKILL continuation, and
+  topmost floating C blocking a see-through swap with tiled B while exposed B
+  still swaps.
+- **Audit/evidence.** `lab/ipc_consumer_audit.sh` now enforces per-citation
+  consumer markers (`hyprctl`/`Hyprland`/`hl.`/`o.`), per-row request-token
+  match, universal evidence validation (existing repo path or
+  `working-day-court <scenario>` present in `tests/working_day_court.rs`;
+  existence cannot prove classification semantics), and writes
+  `ipc-consumer-uncovered.tsv` with dynamic/transitive and companion candidates
+  reconciled by exact file:line citation or manifest request token. Q49's
+  `workspace-modes.lua` citation was corrected 174 -> 175. Default PASS:
+  `rows=65 citations=115 content_matches=65 hyprctl_files=111
+  dispatch_files=44 dynamic_lines=75 companion_lines=75 uncovered_dynamic=17
+  uncovered_companion=53 report=/lab/out/ipc-consumer-uncovered.tsv
+  pinned_commit=470ba00c2fc246eaa5903863d9a81c48225687e1 verdict=PASS`
+  `shell-1798736677`); `--gate` via `PIKES_IPC_CENSUS_GATE=1` fails on the
+  uncovered candidates (`shell-1798736223`, verdict=FAIL); a synthetic
+  bypass-evidence/comment-line manifest fails (`shell-1798736235`:
+  `Q02 unrecognised/bypass evidence`, `Q03 citation points at a comment line`,
+  `lacks consumer marker`, `citations do not contain expected request token
+  'monitors'`). Committed report mirrors the PASS artifact. Q47 remains
+  Partial, Q42 Implemented, counts 43 Implemented / 8 Partial / 14 Missing
+  (3 Environment blocked), 0 Verified parity.
+- **Validation commands/artifacts (sequential bounded lab; all oom_kill=0,
+  swap 0, 2 CPUs, 256 PIDs).** `doctor-1798735746` PASS;
+  `fmt-fix-1798736208` PASS; `clippy-1798736669` PASS; focused
+  architecture budget `shell-1798736674` 6/0; bin unit
+  `shell-1798736080` 2/0; nested core `shell-1798736087` 1/0; nested
+  integration `shell-1798736212` 1/0; existing pointer
+  `shell-1798736218` 1/0; full suite `test-1798736315` **1005 passed / 0 failed
+  / 61 ignored across 70 blocks** (exit 0); `working-day-court-1798736437`
+  **36 PASS / 11 SKIP / 6 BLOCKED / 0 FAIL across 53** (27,715 ms);
+  `lua-adapter-court-1798736478` **7/0** with idle evidence
+  `adapter_group_cpu_ns=0 adapter_group_ctxt_switches=0` over 1000 ms
+  (`open_ms=2`); `omarchy-court-1798736497` **10/0** (99.17 s);
+  `lock-court-1798736604` **4/0**; `budget-1798736239` **PASS**;
+  `footprint-1798736600` **budget_verdict=yes**. No mandatory test skipped.
+- **Budget/footprint.** Authority **52,351/52,400 SLOC** in 52 files
+  (`session/mod.rs` raw 6,939/7,130; `core/wm.rs` 4,083/8,332 raw;
+  `session/wm.rs` 1,891/2,073; `session/surface.rs` 3,098/3,383;
+  `core/input.rs` 1,499/2,813); renderer 2,397/2,400; nested presenter
+  1,339/1,365; adapter Rust **13,293/13,450**; Lua shim 2,201/2,250; client
+  presentation 3,166/3,300; deployment **72,546/72,600 SLOC**. Authority
+  unstripped 39,405,280 B (diagnostic reference 39,600,000); stripped
+  **4,698,376/4,700,000 B**; Lua adapter stripped 1,201,432/1,220,000 B; Hypr
+  adapter stripped 693,176/695,800 B; deployment stripped
+  **6,592,984/6,650,000 B**; ready RSS 6,100/6,656 KiB (budget), footprint
+  baseline 5,960/6,656 KiB; idle 0 ns / 0 context switches; deps 64/70/125;
+  `prod_diagnose_bytes=1815`, `field_count=76`. No ceiling revised, no code
+  moved/excluded/minified/compressed, no test weakened.
+- **Remaining gaps/non-claims.** Uncovered dynamic/transitive and companion
+  candidates (17/53) are explicitly reported, not mapped; gate stays opt-in
+  until the exhaustive census reconciles them and adds real companion
+  contracts. Evidence checks are structural; classification honesty remains
+  human review. Tiled resize is a conservative bounded axis rule, not full
+  per-edge/corner Hyprland parity; no temporary-float drag, live preview,
+  cursor icon, pointer warp, animation, visual/differential parity, physical
+  GPU/DRM/seat/login or dedicated scrolling pointer scenario is claimed.

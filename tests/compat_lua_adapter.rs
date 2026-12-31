@@ -3477,6 +3477,489 @@ fn authority_pointer_tiled_reorder_split_resize_border_lock_and_worker_recovery(
 
 #[cfg(feature = "lab-hooks")]
 #[test]
+fn authority_pointer_nested_dwindle_resize_is_axis_bounded_and_recovers() {
+    const COL_A: [u8; 4] = [0x11, 0x22, 0x33, 0xFF];
+    const COL_B: [u8; 4] = [0x44, 0x55, 0x66, 0xFF];
+    const COL_C: [u8; 4] = [0x77, 0x88, 0x99, 0xFF];
+    let mut sess = SessionProc::launch_wm(1000, 3000, None);
+    sess.wait_epoch_running(1, T);
+    let mut adapter = AdapterClient::connect(&sess);
+    adapter.send(HELLO_LINE);
+    assert_eq!(adapter.recv(), "ok hello\n");
+    let ok = install_records(
+        &mut adapter,
+        1,
+        &[
+            "cfg general.gaps_in 5",
+            "cfg general.gaps_out 10",
+            "cfg general.border_size 2",
+            "cfg general.resize_on_border true",
+            "cfg general.extend_border_grab_area 8",
+            "cfg binds.drag_threshold 8",
+            "rec 64 1019 native window_drag mouse",
+            "rec 64 1020 native window_resize mouse",
+        ],
+    );
+    assert!(ok.starts_with("ok install token=1"), "install: {ok}");
+    let mut a = WmFixtureClient::connect(&sess.socket_path, false).expect("connect a");
+    let mut b = WmFixtureClient::connect(&sess.socket_path, false).expect("connect b");
+    let mut c = WmFixtureClient::connect(&sess.socket_path, false).expect("connect c");
+    a.commit_solid(COL_A, 320, 240, T).expect("a frame");
+    b.commit_solid(COL_B, 320, 240, T).expect("b frame");
+    c.commit_solid(COL_C, 320, 240, T).expect("c frame");
+    let geom_map = |status: &BTreeMap<String, String>| -> BTreeMap<String, (i32, i32, u32, u32)> {
+        parse_wm_layout(status)
+            .expect("parse nested layout")
+            .into_iter()
+            .filter(|e| e.visible)
+            .map(|e| (e.key(), (e.x, e.y, e.tile_w, e.tile_h)))
+            .collect()
+    };
+    let initial_status = sess.wait_status(
+        |s| parse_wm_layout(s).is_ok_and(|l| l.len() == 3 && l.iter().all(|e| e.visible)),
+        T,
+        "three tiled nested clients",
+    );
+    let initial_geom = geom_map(&initial_status);
+    let layout = parse_wm_layout(&initial_status).expect("initial layout");
+    let mut visible: Vec<WmLayoutEntry> = layout.into_iter().filter(|e| e.visible).collect();
+    visible.sort_by_key(|e| (e.x, e.y));
+    let left = visible[0].clone();
+    let mut right: Vec<WmLayoutEntry> = visible
+        .iter()
+        .filter(|e| e.key() != left.key())
+        .cloned()
+        .collect();
+    right.sort_by_key(|e| e.y);
+    let top = right[0].clone();
+    let bottom = right[1].clone();
+    assert!(left.tile_h > top.tile_h && left.tile_h > bottom.tile_h);
+    assert_eq!(top.x, bottom.x);
+    assert!(top.y + (top.tile_h as i32) < bottom.y);
+    let a_key = left.key();
+    let b_key = top.key();
+    let c_key = bottom.key();
+    let (ax, ay, aw, ah) = initial_geom[&a_key];
+    let (bx, by, bw, bh) = initial_geom[&b_key];
+    let (cx, cy, cw, ch) = initial_geom[&c_key];
+    let pointer = |sess: &SessionProc, line: &str| {
+        let out = sess.ctl(line);
+        assert!(out.starts_with("ok"), "{line}: {out}");
+    };
+    let wait_geom =
+        |sess: &SessionProc, expected: &BTreeMap<String, (i32, i32, u32, u32)>, what: &str| {
+            let expected = expected.clone();
+            sess.wait_status(move |s| geom_map(s) == expected, T, what);
+        };
+
+    // Horizontal binding drag over the left tile: dominant-x latches the root
+    // horizontal split only; the nested vertical split heights stay exact.
+    synth_modifiers(&sess, MOD_SUPER);
+    let hx = ax + aw as i32 / 2;
+    let hy = ay + ah as i32 / 2;
+    pointer(&sess, &format!("synthetic-pointer-move {hx} {hy}"));
+    pointer(&sess, "synthetic-pointer-button 273 pressed");
+    pointer(
+        &sess,
+        &format!("synthetic-pointer-move {} {}", hx + 5, hy + 2),
+    );
+    pointer(
+        &sess,
+        &format!("synthetic-pointer-move {} {}", hx + 15, hy + 4),
+    );
+    assert_eq!(geom_map(&sess.status()), initial_geom);
+    pointer(
+        &sess,
+        &format!("synthetic-pointer-move {} {}", hx + 35, hy + 6),
+    );
+    let h_resized = sess.wait_status(
+        |s| {
+            let g = geom_map(s);
+            g.get(&a_key)
+                .is_some_and(|v| v.0 == ax && v.1 == ay && v.2 > aw && v.3 == ah)
+                && g.get(&b_key)
+                    .is_some_and(|v| v.0 > bx && v.1 == by && v.2 < bw && v.3 == bh)
+                && g.get(&c_key)
+                    .is_some_and(|v| v.0 > cx && v.1 == cy && v.2 < cw && v.3 == ch)
+        },
+        T,
+        "horizontal nested binding resize adjusts only horizontal split",
+    );
+    pointer(&sess, "synthetic-pointer-button 273 released");
+    let h_geom = geom_map(&h_resized);
+    let (rax, ray, raw, rah) = h_geom[&a_key];
+    let rx = rax + raw as i32 / 2;
+    let ry = ray + rah as i32 / 2;
+    pointer(&sess, &format!("synthetic-pointer-move {rx} {ry}"));
+    pointer(&sess, "synthetic-pointer-button 273 pressed");
+    pointer(
+        &sess,
+        &format!("synthetic-pointer-move {} {}", rx - 5, ry - 2),
+    );
+    pointer(
+        &sess,
+        &format!("synthetic-pointer-move {} {}", rx - 15, ry - 4),
+    );
+    pointer(
+        &sess,
+        &format!("synthetic-pointer-move {} {}", rx - 35, ry - 6),
+    );
+    pointer(&sess, "synthetic-pointer-button 273 released");
+    wait_geom(&sess, &initial_geom, "horizontal nested resize restored");
+
+    // Vertical binding drag over the bottom-right tile: dominant-y adjusts only
+    // the nested vertical split; the left tile geometry is unchanged.
+    let vx = cx + cw as i32 / 2;
+    let vy = cy + ch as i32 / 2;
+    pointer(&sess, &format!("synthetic-pointer-move {vx} {vy}"));
+    pointer(&sess, "synthetic-pointer-button 273 pressed");
+    pointer(
+        &sess,
+        &format!("synthetic-pointer-move {} {}", vx + 2, vy + 5),
+    );
+    pointer(
+        &sess,
+        &format!("synthetic-pointer-move {} {}", vx + 3, vy + 15),
+    );
+    assert_eq!(geom_map(&sess.status()), initial_geom);
+    pointer(
+        &sess,
+        &format!("synthetic-pointer-move {} {}", vx + 4, vy + 35),
+    );
+    let v_resized = sess.wait_status(
+        |s| {
+            let g = geom_map(s);
+            g.get(&a_key).is_some_and(|v| *v == (ax, ay, aw, ah))
+                && g.get(&b_key)
+                    .is_some_and(|v| v.0 == bx && v.1 == by && v.2 == bw && v.3 > bh)
+                && g.get(&c_key)
+                    .is_some_and(|v| v.0 == cx && v.1 > cy && v.2 == cw && v.3 < ch)
+        },
+        T,
+        "vertical nested binding resize adjusts only vertical split",
+    );
+    pointer(&sess, "synthetic-pointer-button 273 released");
+    let v_geom = geom_map(&v_resized);
+    let (_, rcy, rcw, rch) = v_geom[&c_key];
+    let rvx = cx + rcw as i32 / 2;
+    let rvy = rcy + rch as i32 / 2;
+    pointer(&sess, &format!("synthetic-pointer-move {rvx} {rvy}"));
+    pointer(&sess, "synthetic-pointer-button 273 pressed");
+    pointer(
+        &sess,
+        &format!("synthetic-pointer-move {} {}", rvx + 2, rvy - 5),
+    );
+    pointer(
+        &sess,
+        &format!("synthetic-pointer-move {} {}", rvx + 3, rvy - 15),
+    );
+    pointer(
+        &sess,
+        &format!("synthetic-pointer-move {} {}", rvx + 4, rvy - 35),
+    );
+    pointer(&sess, "synthetic-pointer-button 273 released");
+    wait_geom(&sess, &initial_geom, "vertical nested resize restored");
+
+    // Border-only left edge of the left tile: actual outside-left edge latches
+    // horizontal only; vertical jitter cannot touch the nested vertical split.
+    synth_modifiers(&sess, 0);
+    let press_x = ax - 2 - 3;
+    let press_y = ay + ah as i32 / 2;
+    pointer(
+        &sess,
+        &format!("synthetic-pointer-move {press_x} {press_y}"),
+    );
+    pointer(&sess, "synthetic-pointer-button 273 pressed");
+    pointer(
+        &sess,
+        &format!("synthetic-pointer-move {} {}", press_x + 5, press_y + 4),
+    );
+    pointer(
+        &sess,
+        &format!("synthetic-pointer-move {} {}", press_x + 15, press_y + 5),
+    );
+    assert_eq!(geom_map(&sess.status()), initial_geom);
+    pointer(
+        &sess,
+        &format!("synthetic-pointer-move {} {}", press_x + 35, press_y + 6),
+    );
+    sess.wait_status(
+        |s| {
+            let g = geom_map(s);
+            g.get(&a_key)
+                .is_some_and(|v| v.0 == ax && v.1 == ay && v.2 > aw && v.3 == ah)
+                && g.get(&b_key)
+                    .is_some_and(|v| v.0 > bx && v.1 == by && v.2 < bw && v.3 == bh)
+                && g.get(&c_key)
+                    .is_some_and(|v| v.0 > cx && v.1 == cy && v.2 < cw && v.3 == ch)
+        },
+        T,
+        "border horizontal nested resize changes only horizontal split",
+    );
+    pointer(
+        &sess,
+        &format!("synthetic-pointer-move {} {}", press_x + 15, press_y + 5),
+    );
+    wait_geom(
+        &sess,
+        &initial_geom,
+        "border horizontal nested resize restored",
+    );
+    pointer(&sess, "synthetic-pointer-button 273 released");
+
+    // Border-only bottom edge of the bottom-right tile: actual outside-bottom
+    // edge latches vertical only; horizontal jitter cannot touch the root split.
+    let press_x = cx + cw as i32 / 2;
+    let press_y = cy + ch as i32 + 2 + 3;
+    pointer(
+        &sess,
+        &format!("synthetic-pointer-move {press_x} {press_y}"),
+    );
+    pointer(&sess, "synthetic-pointer-button 273 pressed");
+    pointer(
+        &sess,
+        &format!("synthetic-pointer-move {} {}", press_x + 3, press_y - 5),
+    );
+    pointer(
+        &sess,
+        &format!("synthetic-pointer-move {} {}", press_x + 4, press_y - 15),
+    );
+    assert_eq!(geom_map(&sess.status()), initial_geom);
+    pointer(
+        &sess,
+        &format!("synthetic-pointer-move {} {}", press_x + 5, press_y - 35),
+    );
+    sess.wait_status(
+        |s| {
+            let g = geom_map(s);
+            g.get(&a_key).is_some_and(|v| *v == (ax, ay, aw, ah))
+                && g.get(&b_key)
+                    .is_some_and(|v| v.0 == bx && v.1 == by && v.2 == bw && v.3 < bh)
+                && g.get(&c_key)
+                    .is_some_and(|v| v.0 == cx && v.1 < cy && v.2 == cw && v.3 > ch)
+        },
+        T,
+        "border vertical nested resize changes only vertical split",
+    );
+    pointer(
+        &sess,
+        &format!("synthetic-pointer-move {} {}", press_x + 4, press_y - 15),
+    );
+    wait_geom(
+        &sess,
+        &initial_geom,
+        "border vertical nested resize restored",
+    );
+    pointer(&sess, "synthetic-pointer-button 273 released");
+
+    // Lock during a nested vertical resize cancels further motion at the last
+    // committed geometry and never leaks a held button; unlock restores input.
+    synth_modifiers(&sess, MOD_SUPER);
+    pointer(&sess, &format!("synthetic-pointer-move {vx} {vy}"));
+    pointer(&sess, "synthetic-pointer-button 273 pressed");
+    pointer(
+        &sess,
+        &format!("synthetic-pointer-move {} {}", vx + 2, vy + 5),
+    );
+    pointer(
+        &sess,
+        &format!("synthetic-pointer-move {} {}", vx + 3, vy + 15),
+    );
+    pointer(
+        &sess,
+        &format!("synthetic-pointer-move {} {}", vx + 4, vy + 35),
+    );
+    let locked_mid = sess.wait_status(
+        |s| geom_map(s) != initial_geom,
+        T,
+        "nested vertical resize before lock",
+    );
+    let locked_mid_geom = geom_map(&locked_mid);
+    let mut lock = LockFixtureClient::connect(&sess.lock_socket_path, true).expect("lock");
+    lock.lock_and_commit([0x12, 0x34, 0x56, 0xFF], 320, 240, T)
+        .expect("lock and commit");
+    lock.wait_locked(T).expect("locked event");
+    sess.wait_status(
+        |s| s.get("lock_phase").is_some_and(|v| v == "locked"),
+        T,
+        "locked during nested resize",
+    );
+    pointer(
+        &sess,
+        &format!("synthetic-pointer-move {} {}", vx + 4, vy + 60),
+    );
+    pointer(&sess, "synthetic-pointer-button 273 released");
+    synth_modifiers(&sess, 0);
+    sess.wait_status(
+        |s| s.get("pointer_buttons").is_some_and(|v| v == "0"),
+        T,
+        "lock cancelled nested resize button",
+    );
+    lock.unlock_and_destroy().expect("unlock");
+    sess.wait_status(
+        |s| s.get("lock_phase").is_some_and(|v| v == "unlocked"),
+        T,
+        "unlocked after nested resize",
+    );
+    wait_geom(
+        &sess,
+        &locked_mid_geom,
+        "nested resize preserved across lock",
+    );
+    synth_modifiers(&sess, MOD_SUPER);
+    let (_, lcy, lcw, lch) = locked_mid_geom[&c_key];
+    let lvx = cx + lcw as i32 / 2;
+    let lvy = lcy + lch as i32 / 2;
+    pointer(&sess, &format!("synthetic-pointer-move {lvx} {lvy}"));
+    pointer(&sess, "synthetic-pointer-button 273 pressed");
+    pointer(
+        &sess,
+        &format!("synthetic-pointer-move {} {}", lvx + 2, lvy - 5),
+    );
+    pointer(
+        &sess,
+        &format!("synthetic-pointer-move {} {}", lvx + 3, lvy - 15),
+    );
+    pointer(
+        &sess,
+        &format!("synthetic-pointer-move {} {}", lvx + 4, lvy - 35),
+    );
+    pointer(&sess, "synthetic-pointer-button 273 released");
+    wait_geom(&sess, &initial_geom, "nested resize restored after lock");
+
+    // Worker SIGKILL during a nested vertical resize preserves committed
+    // geometry and the active interaction, which keeps resizing after recovery.
+    pointer(&sess, &format!("synthetic-pointer-move {vx} {vy}"));
+    pointer(&sess, "synthetic-pointer-button 273 pressed");
+    pointer(
+        &sess,
+        &format!("synthetic-pointer-move {} {}", vx + 2, vy + 5),
+    );
+    pointer(
+        &sess,
+        &format!("synthetic-pointer-move {} {}", vx + 3, vy + 15),
+    );
+    pointer(
+        &sess,
+        &format!("synthetic-pointer-move {} {}", vx + 4, vy + 35),
+    );
+    let pre_kill = sess.wait_status(
+        |s| geom_map(s) != initial_geom,
+        T,
+        "nested resize before worker kill",
+    );
+    let pre_kill_geom = geom_map(&pre_kill);
+    let epoch = pre_kill["epoch"].parse::<u64>().expect("epoch");
+    let pid = pre_kill["worker_pid"].clone();
+    sess.kill_worker(Signal::KILL);
+    let recovered = sess.wait_epoch_running(epoch + 1, T);
+    assert_ne!(recovered["worker_pid"], pid);
+    sess.wait_status(
+        |s| {
+            s.get("phase").is_some_and(|v| v == "running")
+                && s.get("restoring").is_some_and(|v| v == "0")
+                && s.get("pointer_buttons").is_some_and(|v| v == "1")
+        },
+        T,
+        "worker recovered during nested resize",
+    );
+    assert_eq!(geom_map(&sess.status()), pre_kill_geom);
+    pointer(
+        &sess,
+        &format!("synthetic-pointer-move {} {}", vx + 5, vy + 50),
+    );
+    let continued = sess.wait_status(
+        |s| s.get("pointer_buttons").is_some_and(|v| v == "1") && geom_map(s) != pre_kill_geom,
+        T,
+        "nested resize continues after worker recovery",
+    );
+    let continued_geom = geom_map(&continued);
+    pointer(&sess, "synthetic-pointer-button 273 released");
+    synth_modifiers(&sess, 0);
+    sess.wait_status(
+        |s| s.get("pointer_buttons").is_some_and(|v| v == "0"),
+        T,
+        "nested resize release after recovery",
+    );
+    assert_eq!(geom_map(&sess.status()), continued_geom);
+
+    // Topmost drop-target enforcement: tiled A dragged onto floating C that
+    // overlaps tiled B must not see through C and swap A with B; an exposed
+    // tiled B remains a valid target.
+    synth_modifiers(&sess, 0);
+    let c_id = state_window_id(&sess.ctl("omarchy-state"), &c_key);
+    assert!(sess
+        .ctl(&format!("omarchy-toggle-float {c_id}"))
+        .starts_with("ok"));
+    let float_status = sess.wait_status(
+        |s| {
+            let g = geom_map(s);
+            g.get(&c_key)
+                .is_some_and(|v| v.0 == 55 && v.1 == 42 && v.2 == 209 && v.3 == 156)
+                && g.get(&b_key)
+                    .is_some_and(|v| v.0 == 167 && v.1 == 12 && v.2 == 141 && v.3 == 216)
+        },
+        T,
+        "C floating over tiled B",
+    );
+    let float_geom = geom_map(&float_status);
+    let a_rect = float_geom[&a_key];
+    let b_rect = float_geom[&b_key];
+    let c_rect = float_geom[&c_key];
+    let contains = |rect: (i32, i32, u32, u32), p: (i32, i32)| {
+        p.0 >= rect.0
+            && p.1 >= rect.1
+            && p.0 < rect.0 + rect.2 as i32
+            && p.1 < rect.1 + rect.3 as i32
+    };
+    let start = (a_rect.0 + 8, a_rect.1 + a_rect.3 as i32 / 2);
+    let overlap = (200, 80);
+    let exposed_b = (285, 40);
+    assert!(contains(a_rect, start) && !contains(c_rect, start));
+    assert!(contains(b_rect, overlap) && contains(c_rect, overlap));
+    assert!(contains(b_rect, exposed_b) && !contains(c_rect, exposed_b));
+    synth_modifiers(&sess, MOD_SUPER);
+    pointer(
+        &sess,
+        &format!("synthetic-pointer-move {} {}", start.0, start.1),
+    );
+    pointer(&sess, "synthetic-pointer-button 272 pressed");
+    pointer(
+        &sess,
+        &format!("synthetic-pointer-move {} {}", overlap.0, overlap.1),
+    );
+    pointer(&sess, "synthetic-pointer-button 272 released");
+    sess.wait_status(
+        |s| s.get("pointer_buttons").is_some_and(|v| v == "0"),
+        T,
+        "floating drop target release clears button",
+    );
+    assert_eq!(geom_map(&sess.status()), float_geom);
+    pointer(
+        &sess,
+        &format!("synthetic-pointer-move {} {}", start.0, start.1),
+    );
+    pointer(&sess, "synthetic-pointer-button 272 pressed");
+    pointer(
+        &sess,
+        &format!("synthetic-pointer-move {} {}", exposed_b.0, exposed_b.1),
+    );
+    pointer(&sess, "synthetic-pointer-button 272 released");
+    synth_modifiers(&sess, 0);
+    let mut expected_swap = float_geom.clone();
+    expected_swap.insert(a_key.clone(), b_rect);
+    expected_swap.insert(b_key.clone(), a_rect);
+    let swapped = sess.wait_status(
+        |s| s.get("pointer_buttons").is_some_and(|v| v == "0") && geom_map(s) == expected_swap,
+        T,
+        "tiled B drop swaps A and B while floating C stays",
+    );
+    assert_eq!(geom_map(&swapped), expected_swap);
+    sess.quit();
+}
+
+#[cfg(feature = "lab-hooks")]
+#[test]
 fn adapter_config_install_rejected_deferred_under_backpressure_then_commits_atomically() {
     let mut sess = SessionProc::launch_wm(10000, 3000, Some("recv_pause"));
     sess.wait_epoch_running(1, T);

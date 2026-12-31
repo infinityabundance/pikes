@@ -5130,3 +5130,37 @@ usability `usability-court-1798734265` PASS, omarchy `omarchy-court-1798734281`
 compressed or relocated; no dependency, stock Omarchy file or schema change.
 See `docs/decisions.md` D245, `docs/evidence.md` D245 and `docs/contracts.md`
 §140.
+
+## D246 budget accounting — wake/env accounting, topmost drop target, bounded nested resize and audit coverage
+
+D246 fixes the Lua adapter self-pipe wake error handling and env overlay
+replacement accounting (one shared `env_overlay_fits` helper), makes the tiled
+drop target resolve the canonical topmost window before validation, and bounds
+tiled pointer resize to one latched axis using actual outside border edges or
+dominant threshold delta. The new authority code is limited to those edge/axis
+and topmost helpers in `src/session/wm.rs`; core/integration tests live after
+the production-count boundary and no new authority primitive, dependency or
+budget ceiling was added.
+
+Measured fresh bounded lab (sequential, oom_kill=0, swap 0, 2 CPUs, 256 PIDs):
+**authority 52,351/52,400 SLOC in 52 files** (49 lines headroom;
+`session/mod.rs` raw 6,939/7,130; `core/wm.rs` 4,083 SLOC / 8,332 raw;
+`session/wm.rs` 1,891 / 2,073; `session/surface.rs` 3,098 / 3,383;
+`core/input.rs` 1,499 / 2,813); renderer 2,397/2,400; nested presenter
+1,339/1,365; adapter Rust **13,293/13,450**; Lua shim 2,201/2,250; client
+presentation 3,166/3,300; deployment **72,546/72,600 SLOC** (54 headroom). No
+budget revision was required. Authority unstripped 39,405,280 B (diagnostic
+reference 39,600,000 B); stripped **4,698,376/4,700,000 B**; Lua adapter
+stripped 1,201,432/1,220,000 B; Hypr adapter stripped 693,176/695,800 B;
+deployment stripped **6,592,984/6,650,000 B**; ready RSS 6,100/6,656 KiB
+(budget) / baseline 5,960/6,656 KiB (footprint); idle 0 ns / 0 context
+switches; deps 64 normal / 70 all / 125 lock; `prod_diagnose_bytes=1815`,
+`field_count=76`. No code moved, excluded, minified, compressed or relocated;
+no test weakened. Validation: `fmt-fix-1798736208` PASS; `clippy-1798736669`
+PASS; focused `architecture_budget` `shell-1798736674` 6/0;
+`budget-1798736239` PASS; `footprint-1798736600` `budget_verdict=yes`; full
+suite `test-1798736315` 1005/0/61 across 70 blocks;
+working-day `working-day-court-1798736437` 36/11/6/0; lua-adapter
+`lua-adapter-court-1798736478` 7/0; omarchy `omarchy-court-1798736497` 10/0;
+lock `lock-court-1798736604` 4/0. See `docs/decisions.md` D246,
+`docs/evidence.md` D246 and `docs/contracts.md` §141.

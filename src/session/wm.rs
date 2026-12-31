@@ -768,21 +768,45 @@ impl SessionState {
         }
     }
 
-    fn pointer_resize_edges(outer: TileRect, px: i32, py: i32) -> u8 {
-        let left = 2 * (i64::from(px) - i64::from(outer.x)) < i64::from(outer.width);
-        let top = 2 * (i64::from(py) - i64::from(outer.y)) < i64::from(outer.height);
+    fn pointer_resize_edges(outer: TileRect, px: i32, py: i32, outside_only: bool) -> u8 {
+        let (px, py) = (i64::from(px), i64::from(py));
+        let (x0, y0) = (i64::from(outer.x), i64::from(outer.y));
+        let (x1, y1) = (x0 + i64::from(outer.width), y0 + i64::from(outer.height));
+        let (left, right, top, bottom) = if outside_only {
+            (px < x0, px >= x1, py < y0, py >= y1)
+        } else {
+            let left = 2 * (px - x0) < i64::from(outer.width);
+            let top = 2 * (py - y0) < i64::from(outer.height);
+            (left, !left, top, !top)
+        };
         let mut edges = 0u8;
-        edges |= if left {
-            POINTER_EDGE_LEFT
-        } else {
-            POINTER_EDGE_RIGHT
-        };
-        edges |= if top {
-            POINTER_EDGE_TOP
-        } else {
-            POINTER_EDGE_BOTTOM
-        };
+        if left {
+            edges |= POINTER_EDGE_LEFT;
+        }
+        if right {
+            edges |= POINTER_EDGE_RIGHT;
+        }
+        if top {
+            edges |= POINTER_EDGE_TOP;
+        }
+        if bottom {
+            edges |= POINTER_EDGE_BOTTOM;
+        }
         edges
+    }
+
+    /// Latch tiled resize to one dominant axis (horizontal on ties) before
+    /// applying split deltas; border grabs only offer actually grabbed edges.
+    fn latch_tiled_resize_axis(edges: &mut u8, dx: i64, dy: i64) {
+        let horizontal = *edges & (POINTER_EDGE_LEFT | POINTER_EDGE_RIGHT) != 0;
+        let vertical = *edges & (POINTER_EDGE_TOP | POINTER_EDGE_BOTTOM) != 0;
+        if horizontal && vertical {
+            if dx.unsigned_abs() >= dy.unsigned_abs() {
+                *edges &= POINTER_EDGE_LEFT | POINTER_EDGE_RIGHT;
+            } else {
+                *edges &= POINTER_EDGE_TOP | POINTER_EDGE_BOTTOM;
+            }
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -805,7 +829,7 @@ impl SessionState {
             tiled,
             resize,
             edges: if resize {
-                Self::pointer_resize_edges(outer, px, py)
+                Self::pointer_resize_edges(outer, px, py, tiled && !outer.contains(px, py))
             } else {
                 0
             },
@@ -908,20 +932,14 @@ impl SessionState {
             return None;
         }
         let workspace = self.wm.workspace_of(source)?;
-        let output = self.wm_output_rect();
-        let area = self.usable_area_for(&self.layer_stack);
-        self.wm.displayed_windows().into_iter().rev().find(|key| {
-            *key != source
-                && self.wm.workspace_of(*key) == Some(workspace)
-                && self.wm.is_visible(*key)
-                && !self.wm.is_floating(*key)
-                && !self.wm.is_fullscreen(*key)
-                && !self.wm.window_grouped(*key)
-                && self
-                    .wm
-                    .outer_rect_for(*key, output, area)
-                    .is_some_and(|rect| !rect.is_empty() && rect.contains(px, py))
-        })
+        let (target, _, _) = self.pointer_hit_window(px, py, false)?;
+        (target != source
+            && self.wm.workspace_of(target) == Some(workspace)
+            && self.wm.is_visible(target)
+            && !self.wm.is_floating(target)
+            && !self.wm.is_fullscreen(target)
+            && !self.wm.window_grouped(target))
+        .then_some(target)
     }
 
     pub(super) fn pointer_interaction_end_button(&mut self, button: u32) -> bool {
@@ -985,6 +1003,9 @@ impl SessionState {
             state.threshold_reached = true;
             state.start_pointer_x = px;
             state.start_pointer_y = py;
+            if state.tiled && state.resize {
+                Self::latch_tiled_resize_axis(&mut state.edges, dx, dy);
+            }
             if let Some(current) = self.input.pointer_interaction_mut() {
                 *current = state;
             }
@@ -992,14 +1013,27 @@ impl SessionState {
         if state.tiled {
             if state.resize {
                 let max = i64::from(MAX_RESIZE_PIXELS);
-                let dx = (i64::from(px) - i64::from(state.start_pointer_x)).clamp(-max, max) as i32;
-                let dy = (i64::from(py) - i64::from(state.start_pointer_y)).clamp(-max, max) as i32;
-                if dx != 0 || dy != 0 {
+                let dx = i64::from(px) - i64::from(state.start_pointer_x);
+                let dy = i64::from(py) - i64::from(state.start_pointer_y);
+                Self::latch_tiled_resize_axis(&mut state.edges, dx, dy);
+                let x = if state.edges & (POINTER_EDGE_LEFT | POINTER_EDGE_RIGHT) != 0 {
+                    dx.clamp(-max, max) as i32
+                } else {
+                    0
+                };
+                let y = if state.edges & (POINTER_EDGE_TOP | POINTER_EDGE_BOTTOM) != 0 {
+                    dy.clamp(-max, max) as i32
+                } else {
+                    0
+                };
+                if x != 0 || y != 0 {
                     self.wm_handle_command(WmCommand::ResizeWindow {
                         window: state.surface,
-                        x: dx,
-                        y: dy,
+                        x,
+                        y,
                     });
+                }
+                if dx != 0 || dy != 0 {
                     state.start_pointer_x = px;
                     state.start_pointer_y = py;
                     if let Some(current) = self.input.pointer_interaction_mut() {
