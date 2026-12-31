@@ -19394,7 +19394,8 @@ no host devices, no Python). Artifacts are fresh under `lab/artifacts/`.
   reliably report Software, so the final patch keys on the
   `QT_QUICK_BACKEND` environment.
 - **Live evidence after rebuild.** `omarchy-shell shell ping` → `ok`;
-  background picker opened with the real stock previews (liftoff,
+  the menu path **Menu → Appearance → Background** was exercised with the
+  VNC pointer and opened the stock picker with the real previews (liftoff,
   winding-road, swirl-buck…); Right/Enter selected and applied
   `1-winding-road.webp` (symlink verified); container restart logged
   `theme_background=persisted file=1-winding-road.webp`; a direct

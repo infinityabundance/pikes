@@ -20727,10 +20727,9 @@ Omarchy edit, no diagnose schema change (`field_count=76`), no minification.
   `./lab/run budget` PASS (authority 52,365/52,400 SLOC, adapter Rust
   13,298/13,450, deployment 72,565/72,600, deployment stripped
   6,573,912/6,650,000 B). Live: guest `omarchy-shell shell ping` returned
-  `ok`; `omarchy-shell shell summon omarchy.image-picker
-  '{"source":"backgrounds"}'` opened the stock picker showing the selected
-  preview and neighbour slices (Tokyo Night `0-liftoff`, `1-winding-road`,
-  `3-swirl-buck`, …); navigating with Right selected `1-winding-road` and
+  `ok`; the menu path **Menu → Appearance → Background** opened the stock
+  picker showing the selected preview and neighbour slices (Tokyo Night
+  `0-liftoff`, `1-winding-road`, `3-swirl-buck`, …); navigating with Right selected `1-winding-road` and
   Enter applied it (symlink changed to `1-winding-road.webp`, background
   displayed); after a container restart the observation logged
   `theme_background=persisted file=1-winding-road.webp`; a direct
