@@ -1029,11 +1029,12 @@ fn capture_authorization_capabilities_cli_and_default_deny() {
 #[test]
 fn capture_rejects_unknown_destroyed_unmapped_and_oversized_targets() {
     let exe = canonical_exe();
-    // Pixel-count overflow: commit a 4096x2049 window geometry (8,392,704
-    // pixels > MAX_CAPTURE_PIXELS=8,388,608) using tiny 1x1 edge subsurfaces;
-    // both axes stay within MAX_CAPTURE_DIM and the setup needs only 1x1
-    // buffers on the default output, so the authority rejects the request
-    // before allocating a memfd or asking the worker, with no response pixels.
+    // Pixel-count overflow: commit an 8192x2049 window geometry
+    // (16,785,408 pixels > MAX_CAPTURE_PIXELS=16,777,216) using tiny 1x1 edge
+    // subsurfaces; both axes stay within MAX_CAPTURE_DIM and the setup needs
+    // only 1x1 buffers on the default output, so the authority rejects the
+    // request before allocating a memfd or asking the worker, with no response
+    // pixels.
     let mut sess = SessionProc::launch_with_capture_controller(1000, 3000, &exe);
     sess.wait_epoch_running(1, T);
     let mut client = SurfaceClient::connect(&sess.socket_path, true).expect("connect oversized");
@@ -1052,7 +1053,7 @@ fn capture_rejects_unknown_destroyed_unmapped_and_oversized_targets() {
         .create_subsurface(2, 1)
         .expect("right edge subsurface");
     client
-        .subsurface_set_position(2, 4095, 0)
+        .subsurface_set_position(2, 8191, 0)
         .expect("right edge pos");
     client
         .commit_solid(2, BLUE, 1, 1)
@@ -1069,7 +1070,7 @@ fn capture_rejects_unknown_destroyed_unmapped_and_oversized_targets() {
     client.commit_empty(1).expect("apply edge subsurfaces");
     wait_quiet(&sess, "oversized edge subsurfaces mapped");
     client
-        .set_window_geometry(1, 0, 0, 4096, 2049)
+        .set_window_geometry(1, 0, 0, 8192, 2049)
         .expect("oversized window geometry");
     client.commit_empty(1).expect("apply oversized geometry");
     wait_quiet(&sess, "oversized geometry mapped");
@@ -1871,7 +1872,7 @@ fn capture_popup_outside_parent_signed_bounds_generation_lock_and_recovery() {
     // A popup whose mapped hierarchy exceeds capture bounds rejects
     // capture_too_large instead of panicking or returning window_gone.
     let overflow = PositionerSpec {
-        width: 4096,
+        width: 8192,
         height: 1,
         anchor_x: 100,
         anchor_y: 10,
@@ -1885,9 +1886,9 @@ fn capture_popup_outside_parent_signed_bounds_generation_lock_and_recovery() {
         reactive: false,
     };
     let overflow_cfg = open_popup(&mut target, 4, 1, &overflow).expect("overflow popup");
-    assert_eq!(overflow_cfg, (110, 20, 4096, 1));
+    assert_eq!(overflow_cfg, (110, 20, 8192, 1));
     target
-        .commit_solid(4, GREEN, 4096, 1)
+        .commit_solid(4, GREEN, 8192, 1)
         .expect("overflow popup frame");
     target.commit_empty(1).expect("overflow parent commit");
     wait_quiet(&sess, "overflow popup mapped");

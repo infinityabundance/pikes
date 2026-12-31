@@ -1111,7 +1111,7 @@ fn agent_input_rejects_invalid_bounds_sessions_versions_destroyed_unmapped_and_n
     let (_, oversized_x) = input_raw_json(
         &sess,
         &format!(
-            r#"{{"protocol_version":7,"op":"input","window_id":{id},"expected_session_id":"{session}","action":{{"action":"pointer_move","x":5000,"y":1}}}}"#
+            r#"{{"protocol_version":7,"op":"input","window_id":{id},"expected_session_id":"{session}","action":{{"action":"pointer_move","x":8193,"y":1}}}}"#
         ),
     );
     assert_error(&oversized_x, "invalid_action");
@@ -2549,7 +2549,7 @@ fn agent_input_cli_json_human_text_convenience_and_argument_bounds() {
             "--session",
             &session,
             "click",
-            "5000",
+            "8193",
             "1",
         ],
         vec![

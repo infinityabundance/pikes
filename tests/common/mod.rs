@@ -3413,7 +3413,12 @@ impl WmFixtureClient {
             .checked_mul(height as usize)
             .and_then(|p| p.checked_mul(4))
             .ok_or_else(|| "solid size overflow".to_string())?;
-        if width == 0 || height == 0 || need > pikes::core::MAX_SNAPSHOT_BYTES {
+        if width == 0
+            || height == 0
+            || width > pikes::core::MAX_SURFACE_DIM
+            || height > pikes::core::MAX_SURFACE_DIM
+            || need > pikes::core::MAX_SNAPSHOT_BYTES
+        {
             return Err(format!("invalid solid geometry {width}x{height}"));
         }
         if need > self.pool_size {
@@ -3833,6 +3838,7 @@ pub struct LayerFixtureClient {
     layer_surface: Option<zwlr_layer_surface_v1::ZwlrLayerSurfaceV1>,
     file: File,
     pool: wl_shm_pool::WlShmPool,
+    pool_size: usize,
     buffers: Vec<wl_buffer::WlBuffer>,
     next_frame: u64,
     seat: Option<wl_seat::WlSeat>,
@@ -3903,6 +3909,7 @@ impl LayerFixtureClient {
             layer_surface: None,
             file,
             pool,
+            pool_size: (OUTPUT_WIDTH * OUTPUT_HEIGHT * 4) as usize,
             buffers: Vec::new(),
             next_frame: 0,
             seat,
@@ -4206,13 +4213,34 @@ impl LayerFixtureClient {
         Ok(configure)
     }
 
+    fn ensure_capacity(&mut self, width: u32, height: u32) -> Result<(), String> {
+        let need = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|p| p.checked_mul(4))
+            .ok_or_else(|| "solid size overflow".to_string())?;
+        if width == 0
+            || height == 0
+            || width > pikes::core::MAX_SURFACE_DIM
+            || height > pikes::core::MAX_SURFACE_DIM
+            || need > pikes::core::MAX_SNAPSHOT_BYTES
+        {
+            return Err(format!("invalid solid geometry {width}x{height}"));
+        }
+        if need > self.pool_size {
+            rustix::fs::ftruncate(&self.file, need as u64)
+                .map_err(|e| format!("grow layer solid memfd: {e}"))?;
+            self.pool.resize(need as i32);
+            self.pool_size = need;
+        }
+        Ok(())
+    }
+
     fn write_solid(&self, color: [u8; 4], width: u32, height: u32) -> Result<(), String> {
         let need = (width as usize)
             .checked_mul(height as usize)
             .and_then(|p| p.checked_mul(4))
             .ok_or_else(|| "solid size overflow".to_string())?;
-        let max = (OUTPUT_WIDTH * OUTPUT_HEIGHT * 4) as usize;
-        if width == 0 || height == 0 || need > max {
+        if width == 0 || height == 0 || need > self.pool_size {
             return Err(format!("invalid solid geometry {width}x{height}"));
         }
         let pixels = solid_pixels(color, width, height);
@@ -4233,6 +4261,7 @@ impl LayerFixtureClient {
         width: u32,
         height: u32,
     ) -> Result<(u64, u64), String> {
+        self.ensure_capacity(width, height)?;
         self.write_solid(color, width, height)?;
         let buffer = self.pool.create_buffer(
             0,

@@ -18188,3 +18188,104 @@ no host devices, no Python). Artifacts are fresh under `lab/artifacts/`.
   a reused PGID, kernel PID reuse was not forced deterministically, 50 ms
   periodic reaping remains open, and no differential Hyprland/performance/
   stock certification claim is made.
+
+## D238 — Proportional full-resolution clients, layers and capture evidence
+
+- **Changes.** `src/core/mod.rs` replaces the historical 4096/8 MiB client
+  class with `MAX_SURFACE_DIM = MAX_OUTPUT_DIM = 8192` and
+  `MAX_SNAPSHOT_BYTES = 2 * MAX_OUTPUT_FRAME_BYTES = 128 MiB` per-surface
+  envelope, adds `default_snapshot_budget_for_output` (`max(64 MiB, 4 *
+  output_frame_bytes)` capped at 4 * 64 MiB = 256 MiB),
+  `MAX_AGGREGATE_CLIENT_SNAPSHOT_BYTES`, 448 MiB `MAX_ARENA_BYTES` and
+  proportional arena reserve (zero for the <=8 MiB small-output tier,
+  explicit 3-frame reserve for 1440p/4K/5K capped at 192 MiB); capture bounds
+  derive from the output frame (`MAX_CAPTURE_DIM=8192`,
+  `MAX_CAPTURE_PIXELS=16,777,216`, bytes 50,331,648, file 50,331,712,
+  working 117,440,576, pending 4 * payload = 201,326,592). `src/main.rs`
+  applies the effective default budget unless `--snapshot-budget-bytes` is
+  passed. `src/ipc.rs` `LayerMeta::pixel_len` uses the Client envelope
+  (superset of Output) while output-class checks stay 64 MiB. Client/layer
+  validation, snapshot acquisition aggregate checks, capture authority/worker
+  checks, pointer/control/layer coordinate bounds follow the new checked
+  constants. `src/lock_fixture.rs` accepts 8192-based lock dimensions.
+  Fixtures `tests/fixtures/{gtk_app.c,qt_app.cpp}` accept `--fullscreen`.
+  `tests/common/{mod,surface}.rs` fixture buffers grow within 8192/
+  128 MiB; hostile/capture/layer/agent/control/session-lock tests updated to
+  new explicit bounds. `tests/resolution_accounting.rs` adds
+  `resolution_full_resolution_court` with real full-screen GTK3/Qt6/foot,
+  wallpaper/overlay layers, multiple full-size tiled SHM windows, transitions,
+  exact full-window capture, lock/unlock and worker recovery at 320x240,
+  1440p, 4K and 5K. No dependency, new crate, diagnose schema change
+  (`field_count=76`), stock Omarchy file edit or image build.
+- **Pure/focused contracts proved.** `core::tests` cover 1440p/4K/5K/2x-4K
+  (7680x4320) client acceptance, 8192x4096 envelope fit, 8192x4097 and
+  8193-wide rejection, 8192x2880/8192x4096 over aggregate refusal at the
+  64 MiB minimum, four-window 4K/5K budget arithmetic, zero/overflow
+  rejection, capture derived bounds/pending budget for 1440p/4K/5K,
+  legacy 320x240/1080p 64 MiB minimum and zero small-output arena reserve,
+  output class independence. `tests/hostile.rs` rejects 8193x1 over-dimension
+  and a sparse 8192x4096 (128 MiB) surface over the 64 MiB aggregate before
+  copying; `tests/capture_window.rs` updates pixel-overflow geometry to
+  8192x2049 and popup overflow to 8192-wide; `tests/common/surface.rs` buffers
+  accept 8192-based geometry; `tests/agent_input.rs`/`src/core/control.rs`
+  coordinate rejection moves to 8193; `tests/layer_shell.rs` oversize moves to
+  `MAX_SURFACE_DIM + 1`; `tests/session_lock.rs` asserts output-class fit and
+  unchanged 2-frame output accounting; `src/ipc.rs` layer metadata accepts
+  5120x2880 client/output layers and rejects 8192x4097; worker capture rejects
+  8192x2049 without allocating output.
+- **Executable full-resolution court.** `./lab/run resolution-court` runs both
+  the D228 baseline fixture measurement and the new full-resolution court.
+  `resolution-court-1798695533` (11 s container, 4/0 fullres, 3,892 ms court):
+  320x240 frame 307,200 B budget 67,108,864, live 4 full = 1,228,800, capture
+  file/working/pending-meta 230,415/537,664/230,400; 1440p frame 14,745,600,
+  live 58,982,400, capture 11,059,217/25,804,864/11,059,200; 4K frame
+  33,177,600, budget/live 132,710,400, capture 24,883,217/58,060,864/
+  24,883,200; 5K frame 58,982,400, budget/live 235,929,600, capture
+  44,236,817/103,219,264/44,236,800 against pending budget 201,326,592.
+  App tree PSS GTK 19,968/26,937/36,034/48,601 KiB; Qt 20,702/34,719/52,696/
+  77,976 KiB; foot 7,500/15,647/26,182/40,742 KiB. Steady authority/worker PSS
+  5,174/3,743 -> 234,356/289,762 KiB; recovery worker 2,527 -> 174,534 KiB;
+  cgroup current 151,740,416->163,106,816 B at 320x240 and 149,872,640->
+  1,142,525,952 B at 5K; container peak 793,649,152 -> 1,239,732,224 B;
+  oom_kill 0, all reaped. Full-window PPM dimensions/hashes and GTK/Qt drawn
+  pixel samples exact; overlay partial live + 3 full exact; fourth full
+  surface accepted and fifth rejected at 1440p/4K/5K; transitions, lock/
+  unlock and worker SIGKILL recovery preserve full-res frames/connections.
+  Baseline D228 court remains 5/0 (1,246 ms) with its 5K fixture capture now
+  succeeding (5096x2856, 43,662,545 B). Non-claims: Pikes-only software-
+  headless; no physical GPU/DRM/seat/Hyprland differential; synthetic SHM
+  fixtures are in-harness memfds; Chromium/authorized browser layer and real
+  wallpaper image assets remain BLOCKED/SKIP.
+- **Validation (sequential bounded lab; oom_kill=0, swap 0, 2 CPUs, 256
+  PIDs).** `doctor-1798695285` PASS; `fmt-fix-1798695290`/`clippy-1798695317`
+  PASS; focused `shell-1798695354` resolution_accounting 4/0 (2 ignored);
+  `shell-1798695360` agent_input 14/0, capture_window 14/0, control_plane
+  15/0, hostile 11/0, layer_shell 8/0, session_lock 22/0 (1 ignored);
+  `resolution-court-1798695533` 5/0 + 4/0; `test-1798695643` **982 passed /
+  0 failed / 61 ignored across 69 blocks** (121 s, exit 0);
+  `working-day-court-1798695875`/`-1798695910` 36 PASS/11 SKIP/6 BLOCKED/
+  0 FAIL across 53; `omarchy-court-1798695979`/`-1798696070` hit the documented
+  pre-existing notifications-layer remap race (9/1), then three consecutive
+  `omarchy-court-1798696163`/`-1798696252`/`-1798696338` **10/0**;
+  `usability-court-1798695938` PASS; `lock-court-1798695948` 4/0;
+  `lua-adapter-court-1798695951` 7/0; `budget-1798695785` PASS;
+  `footprint-1798696430` `budget_verdict=yes`. Final-tree confirmation after
+  the last test-fixture edits (docs/scripts only afterwards): `fmt-fix-1798696565`
+  (no changes)/`fmt-1798696576` PASS, `clippy-1798696587` PASS (41 s),
+  `shell-1798696635` resolution_accounting 4/0 (2 ignored),
+  `resolution-court-1798696644` 5/0 baseline + 4/0 fullres (same measured
+  bounds and exact oracles), oom_kill=0.
+- **Budget.** Ceiling held firm; authority **51,993/52,250 SLOC** in 52 files
+  (`session/mod.rs` raw 6,997/7,130; core/mod.rs 1,803), renderer 2,345/2,400,
+  nested 1,339/1,365, adapter Rust 12,878/12,950, shim 2,201/2,250, client
+  presentation 3,166/3,300, deployment 71,721/72,150 SLOC; authority stripped
+  4,666,760/4,692,000 B; deployment stripped 6,544,760/6,576,000 B; ready RSS
+  5,204/6,144 KiB (budget), baseline 5,744/6,144 KiB (footprint); idle
+  0 ns/0 ctx; deps 64/70/125; `prod_diagnose_bytes=1815`, `field_count=76`.
+- **Remaining blockers/non-claims.** Chromium/authorized browser full-screen
+  layer remains BLOCKED (absent authorized browser layer/image); real stock
+  wallpaper image assets absent (solid full-resolution layer fixture used);
+  no physical GPU/DRM/seat, input-to-photon or paired Hyprland differential
+  claim; no runtime output resize; synthetic SHM fixtures are in-harness
+  memfds, not separate processes; capture is worker-materialized over
+  existing sync control/IPC and not a continuous screenshot service.

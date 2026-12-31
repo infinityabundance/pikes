@@ -2519,7 +2519,8 @@ fn lock_snapshots_and_secure_blank_allow_output_sized_surfaces_within_output_fra
     const W: u32 = 2560;
     const H: u32 = 1440;
     let frame_bytes = pikes::core::output_frame_bytes(W, H).expect("frame bytes") as u64;
-    assert!(frame_bytes > pikes::core::MAX_SNAPSHOT_BYTES as u64);
+    assert!(pikes::core::SnapshotClass::Output.fits(W, H));
+    assert!(frame_bytes <= pikes::core::MAX_OUTPUT_FRAME_BYTES as u64);
     let mut sess = SessionProc::launch_wm_with_output_size(W, H);
     sess.wait_epoch_running(1, T);
     let st = sess.status();

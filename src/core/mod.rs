@@ -150,17 +150,14 @@ pub struct OutputResizePlan {
 
 /// Hard limits. All arithmetic touching client input is checked against these.
 pub const MAX_LAYERS: usize = 32;
-/// Client surface dimension limit (protocol buffers, layer surfaces, ordinary
-/// scene layers and client snapshots). Independent of `MAX_OUTPUT_DIM`.
-pub const MAX_SURFACE_DIM: u32 = 4096;
-/// Per-snapshot limit for one client surface snapshot (8 MiB). Kept under its
-/// historical name for compatibility; its scope is the client-surface class.
-/// Authority-owned output-sized snapshots and downstream output layers use
-/// `MAX_OUTPUT_FRAME_BYTES`/`SnapshotClass::Output`.
-pub const MAX_SNAPSHOT_BYTES: usize = 8 * 1024 * 1024;
-/// Output dimension limit (separate from the 4096 client surface limit).
-/// Supports 5120x2880; 7680x4320 is rejected by `MAX_OUTPUT_FRAME_BYTES` below.
+/// Output dimension limit. Supports 5120x2880; 7680x4320 is rejected by
+/// `MAX_OUTPUT_FRAME_BYTES` below.
 pub const MAX_OUTPUT_DIM: u32 = 8192;
+/// Client surface dimension limit (protocol buffers, layer surfaces, ordinary
+/// scene layers and client snapshots). Equal to `MAX_OUTPUT_DIM` so scaled
+/// surfaces and legitimate windows larger than one output fit: 5K width 5120
+/// and 2x-scaled 4K width 7680. Bytes remain separately bounded below.
+pub const MAX_SURFACE_DIM: u32 = MAX_OUTPUT_DIM;
 /// Per-output XRGB8888 frame byte limit: 64 MiB. Supports 5120x2880
 /// (58,982,400 B = 56.25 MiB) with 8,126,464 B (~7.75 MiB) headroom and
 /// rejects arbitrary giant outputs such as 7680x4320 (126.56 MiB).
@@ -169,21 +166,28 @@ pub const MAX_OUTPUT_FRAME_BYTES: usize = 64 * 1024 * 1024;
 /// two `MAX_OUTPUT_FRAME_BYTES` slots (128 MiB + 64 B).
 pub const MAX_OUTPUT_FILE_BYTES: usize =
     MAX_OUTPUT_FRAME_BYTES * crate::output::OUTPUT_SLOT_COUNT + crate::output::OUTPUT_HEADER_LEN;
-/// Aggregate budget over all live client surface snapshots (default 64 MiB,
-/// overrideable with `--snapshot-budget-bytes`), checked before copying or
-/// allocating a new client snapshot.
+/// Per-client-surface hard upper envelope: two output frames (128 MiB).
+/// Covers 4K@2x (7680x4320 = 132,710,400 B) and 5K@1x (58,982,400 B). Actual
+/// acquisition also charges the live aggregate budget below; this envelope is
+/// only the hard per-surface ceiling. Historical name retained for callers.
+pub const MAX_SNAPSHOT_BYTES: usize = 2 * MAX_OUTPUT_FRAME_BYTES;
+/// Minimum aggregate budget over all live client surface snapshots (64 MiB,
+/// overrideable with `--snapshot-budget-bytes`). The effective default scales
+/// with the configured output via `default_snapshot_budget_for_output`.
 pub const MAX_AGGREGATE_SNAPSHOT_BYTES: u64 = 64 * 1024 * 1024;
+/// Aggregate client snapshot default cap (4 output frames = 256 MiB).
+pub const MAX_AGGREGATE_CLIENT_SNAPSHOT_BYTES: u64 = 4 * MAX_OUTPUT_FRAME_BYTES as u64;
 /// Aggregate budget over authority-owned output-sized snapshots (authority
 /// secure blank + committed lock surface + one in-flight/retiring output
 /// snapshot per output; at most three `MAX_OUTPUT_FRAME_BYTES` frames = 192
-/// MiB). Client snapshots use the separate `MAX_AGGREGATE_SNAPSHOT_BYTES`
-/// budget above; neither class silently consumes the other's allowance.
+/// MiB). Client snapshots use the separate client aggregate budget above;
+/// neither class silently consumes the other's allowance.
 pub const MAX_AGGREGATE_OUTPUT_SNAPSHOT_BYTES: u64 = 3 * MAX_OUTPUT_FRAME_BYTES as u64;
-/// Upper bound for the authority-owned snapshot arena byte range: client
-/// snapshot aggregate plus output-sized snapshot aggregate (256 MiB), so one
-/// arena can hold both classes when the output exceeds the client envelope.
+/// Upper bound for the authority-owned snapshot arena byte range: maximum
+/// client snapshot aggregate plus output-sized snapshot aggregate (448 MiB),
+/// so one arena can hold both classes independently.
 pub const MAX_ARENA_BYTES: usize =
-    (MAX_AGGREGATE_SNAPSHOT_BYTES + MAX_AGGREGATE_OUTPUT_SNAPSHOT_BYTES) as usize;
+    (MAX_AGGREGATE_CLIENT_SNAPSHOT_BYTES + MAX_AGGREGATE_OUTPUT_SNAPSHOT_BYTES) as usize;
 pub const MAX_MESSAGE_BYTES: usize = 64 * 1024;
 pub const MAX_IN_FLIGHT: usize = 64;
 pub const MAX_PENDING_CALLBACKS: usize = 128;
@@ -235,25 +239,36 @@ pub fn client_snapshot_bytes(width: u32, height: u32) -> Option<usize> {
     SnapshotClass::Client.limit_for(width, height)
 }
 
-/// True when a client surface snapshot fits its class envelope.
+/// True when a client surface snapshot fits its hard per-surface envelope.
 pub fn client_snapshot_fits(width: u32, height: u32) -> bool {
     SnapshotClass::Client.fits(width, height)
 }
 
+/// Effective default aggregate client snapshot budget for an output geometry:
+/// `max(64 MiB, 4 * output_frame_bytes)` capped at
+/// `MAX_AGGREGATE_CLIENT_SNAPSHOT_BYTES` (256 MiB). Four full-screen 4K or 5K
+/// windows fit; small outputs retain the 64 MiB minimum.
+pub fn default_snapshot_budget_for_output(width: u32, height: u32) -> u64 {
+    let frame = output_frame_bytes(width, height)
+        .and_then(|bytes| u64::try_from(bytes).ok())
+        .unwrap_or(0);
+    MAX_AGGREGATE_SNAPSHOT_BYTES
+        .max(frame.saturating_mul(4))
+        .min(MAX_AGGREGATE_CLIENT_SNAPSHOT_BYTES)
+}
+
 /// Additional arena capacity reserved for output-sized snapshots when the
-/// configured output exceeds the client snapshot envelope (up to three output
-/// frames, capped by `MAX_AGGREGATE_OUTPUT_SNAPSHOT_BYTES`). Outputs already
-/// inside the client envelope add zero, preserving existing small-output arena
-/// sizing; their output snapshots still count against the explicit output
-/// aggregate budget in non-arena transports and can reuse the client arena
-/// capacity in arena mode.
+/// output exceeds the historical 8 MiB small-output tier (up to three output
+/// frames, capped by `MAX_AGGREGATE_OUTPUT_SNAPSHOT_BYTES`). Small outputs
+/// keep the established arena sizing; larger outputs reserve output-class
+/// frames explicitly so the two classes never silently share one allowance.
 pub fn output_snapshot_arena_reserve(width: u32, height: u32) -> u64 {
-    if client_snapshot_fits(width, height) {
-        return 0;
-    }
     let frame = output_frame_bytes(width, height)
         .and_then(|bytes| u64::try_from(bytes).ok())
         .unwrap_or(MAX_OUTPUT_FRAME_BYTES as u64);
+    if frame <= MAX_AGGREGATE_SNAPSHOT_BYTES / 8 {
+        return 0;
+    }
     frame
         .saturating_mul(3)
         .min(MAX_AGGREGATE_OUTPUT_SNAPSHOT_BYTES)
@@ -276,8 +291,8 @@ pub fn arena_budget_for_output(
 /// aggregate pending request bytes are bounded independently; larger windows
 /// are rejected with `capture_too_large` (aggregate pending saturation with
 /// `busy`).
-pub const MAX_CAPTURE_DIM: u32 = 4096;
-pub const MAX_CAPTURE_PIXELS: usize = 8_388_608;
+pub const MAX_CAPTURE_DIM: u32 = MAX_OUTPUT_DIM;
+pub const MAX_CAPTURE_PIXELS: usize = MAX_OUTPUT_FRAME_BYTES / 4;
 pub const MAX_CAPTURE_BYTES: usize = MAX_CAPTURE_PIXELS * 3;
 pub const MAX_CAPTURE_FILE_BYTES: usize = MAX_CAPTURE_BYTES + 64;
 /// Worker working-memory bound for one capture request: the transient xRGB
@@ -288,9 +303,9 @@ pub const MAX_CAPTURE_WORKING_BYTES: usize = MAX_CAPTURE_PIXELS * 4 + MAX_CAPTUR
 /// are rejected with `busy`.
 pub const MAX_PENDING_CAPTURES: usize = 4;
 /// Aggregate outstanding capture payload metadata bound (`width * height * 3`
-/// per pending request). The authority accounts metadata only and never
-/// allocates or stores pixels.
-pub const MAX_PENDING_CAPTURE_BYTES: usize = 64 * 1024 * 1024;
+/// per pending request): four maximum payloads, so multiple 5K captures fit.
+/// The authority accounts metadata only and never allocates or stores pixels.
+pub const MAX_PENDING_CAPTURE_BYTES: usize = 4 * MAX_CAPTURE_BYTES;
 
 /// Checked RGB payload bytes for one capture (`width * height * 3`).
 pub fn capture_payload_bytes(width: u32, height: u32) -> Option<usize> {
@@ -3196,13 +3211,16 @@ mod tests {
     }
 
     #[test]
-    fn capture_bounds_allow_1080p_and_4k_pixel_budget_but_reject_overages() {
+    fn capture_bounds_allow_up_to_full_output_pixels_but_reject_overages() {
+        let max_w = MAX_CAPTURE_DIM;
+        let max_h = (MAX_CAPTURE_PIXELS as u32) / MAX_CAPTURE_DIM;
         for (w, h) in [
             (1920, 1080),
-            (2048, 2048),
+            (2560, 1440),
             (3840, 2160),
             (4096, 2048),
-            (MAX_CAPTURE_DIM, MAX_CAPTURE_PIXELS as u32 / MAX_CAPTURE_DIM),
+            (5120, 2880),
+            (max_w, max_h),
         ] {
             assert!(capture_geometry_fits(w, h), "expected {w}x{h} to fit");
         }
@@ -3211,38 +3229,52 @@ mod tests {
             (1, 0),
             (MAX_CAPTURE_DIM + 1, 1),
             (1, MAX_CAPTURE_DIM + 1),
-            (4096, 2049),
-            (4096, 2160),
+            (max_w, max_h + 1),
+            (4096, 4097),
+            (7680, 4320),
             (u32::MAX, u32::MAX),
         ] {
             assert!(!capture_geometry_fits(w, h), "expected {w}x{h} rejected");
         }
         assert_eq!(
-            capture_payload_bytes(4096, 2048),
+            capture_payload_bytes(max_w, max_h),
             Some(MAX_CAPTURE_PIXELS * 3)
         );
-        assert_eq!(capture_file_bytes(4096, 2048), Some(MAX_CAPTURE_FILE_BYTES));
         assert_eq!(
-            capture_working_bytes(4096, 2048),
+            capture_file_bytes(max_w, max_h),
+            Some(MAX_CAPTURE_FILE_BYTES)
+        );
+        assert_eq!(
+            capture_working_bytes(max_w, max_h),
             Some(MAX_CAPTURE_WORKING_BYTES)
         );
         assert_eq!(capture_payload_bytes(u32::MAX, u32::MAX), None);
         assert_eq!(capture_file_bytes(u32::MAX, u32::MAX), None);
         assert_eq!(capture_working_bytes(u32::MAX, u32::MAX), None);
+        assert_eq!(MAX_CAPTURE_PIXELS, MAX_OUTPUT_FRAME_BYTES / 4);
+        assert_eq!(MAX_CAPTURE_DIM, MAX_OUTPUT_DIM);
 
-        // 1080p capture fits comfortably inside every independent bound.
-        assert!(capture_payload_bytes(1920, 1080).unwrap() < MAX_CAPTURE_PIXELS * 3);
-        assert!(capture_file_bytes(1920, 1080).unwrap() < MAX_CAPTURE_FILE_BYTES);
-        assert!(capture_working_bytes(1920, 1080).unwrap() < MAX_CAPTURE_WORKING_BYTES);
+        // 5K capture fits comfortably inside every independent bound.
+        let four_k = capture_payload_bytes(3840, 2160).unwrap();
+        let five_k = capture_payload_bytes(5120, 2880).unwrap();
+        assert!(five_k < MAX_CAPTURE_BYTES);
+        assert!(capture_file_bytes(5120, 2880).unwrap() < MAX_CAPTURE_FILE_BYTES);
+        assert!(capture_working_bytes(5120, 2880).unwrap() < MAX_CAPTURE_WORKING_BYTES);
 
-        // Aggregate pending request accounting: two max-size requests fit,
-        // a third max-size request saturates the bound; four 1080p fit.
-        let max_payload = capture_payload_bytes(4096, 2048).unwrap();
-        assert!(capture_pending_budget_allows(0, 4096, 2048));
-        assert!(capture_pending_budget_allows(max_payload, 4096, 2048));
-        assert!(!capture_pending_budget_allows(max_payload * 2, 4096, 2048));
-        let hd_payload = capture_payload_bytes(1920, 1080).unwrap();
-        assert!(capture_pending_budget_allows(hd_payload * 3, 1920, 1080));
+        // Aggregate pending metadata scales to four maximum payloads; two 5K
+        // captures fit and a fifth maximum request saturates the bound.
+        let max_payload = MAX_CAPTURE_BYTES;
+        assert_eq!(MAX_PENDING_CAPTURE_BYTES, 4 * max_payload);
+        assert!(capture_pending_budget_allows(0, max_w, max_h));
+        assert!(capture_pending_budget_allows(max_payload * 3, max_w, max_h));
+        assert!(!capture_pending_budget_allows(
+            max_payload * 4,
+            max_w,
+            max_h
+        ));
+        assert!(capture_pending_budget_allows(five_k, 5120, 2880));
+        assert!(capture_pending_budget_allows(five_k * 2, 5120, 2880));
+        assert!(capture_pending_budget_allows(four_k * 4, 3840, 2160));
         assert!(!capture_pending_budget_allows(usize::MAX, 1920, 1080));
         assert!(!capture_pending_budget_allows(0, u32::MAX, u32::MAX));
     }
@@ -3339,15 +3371,34 @@ mod tests {
 
     #[test]
     fn snapshot_classes_separate_client_and_output_limits() {
-        assert!(client_snapshot_fits(1920, 1080));
-        assert!(client_snapshot_fits(2048, 1024));
-        assert!(!client_snapshot_fits(2560, 1440));
-        assert!(!client_snapshot_fits(4096, 4096));
-        assert!(!client_snapshot_fits(5000, 1));
-        assert_eq!(client_snapshot_bytes(2048, 1024), Some(8_388_608));
-        assert_eq!(client_snapshot_bytes(2560, 1440), None);
+        for (w, h) in [
+            (1920, 1080),
+            (2048, 1024),
+            (2560, 1440),
+            (3840, 2160),
+            (5120, 2880),
+            (5000, 1),
+            (7680, 4320),
+            (8192, 4096),
+        ] {
+            assert!(client_snapshot_fits(w, h), "{w}x{h} client");
+            assert_eq!(client_snapshot_bytes(w, h), output_frame_bytes(w, h));
+        }
+        for (w, h) in [
+            (8193, 1),
+            (1, 8193),
+            (8192, 4097),
+            (0, 1),
+            (1, 0),
+            (u32::MAX, u32::MAX),
+        ] {
+            assert!(!client_snapshot_fits(w, h), "{w}x{h} client accepted");
+            assert_eq!(client_snapshot_bytes(w, h), None);
+        }
         assert!(MAX_SNAPSHOT_BYTES == SnapshotClass::Client.max_bytes());
+        assert_eq!(MAX_SNAPSHOT_BYTES, 2 * MAX_OUTPUT_FRAME_BYTES);
         assert_eq!(SnapshotClass::Client.max_dim(), MAX_SURFACE_DIM);
+        assert_eq!(MAX_SURFACE_DIM, MAX_OUTPUT_DIM);
         assert_eq!(SnapshotClass::Output.max_dim(), MAX_OUTPUT_DIM);
         assert_eq!(SnapshotClass::Output.max_bytes(), MAX_OUTPUT_FRAME_BYTES);
 
@@ -3375,22 +3426,32 @@ mod tests {
     }
 
     #[test]
-    fn layer_validation_keeps_client_snapshot_limit_while_output_layers_allow_output_size() {
-        // 2048x1024 is exactly the 8 MiB client snapshot envelope.
-        assert!(output_layer(2048, 1024).validate().is_ok());
-        assert!(output_layer(2048, 1024).validate_output().is_ok());
-        // Over the client byte limit but within the output frame limit.
-        for (w, h) in [(2049, 1024), (2560, 1440), (3840, 2160), (5120, 2880)] {
+    fn layer_validation_accepts_full_resolution_clients_within_class_envelopes() {
+        // 2048x1024, 1440p, 4K and 5K are ordinary full-resolution client
+        // surfaces as well as valid output layers.
+        for (w, h) in [
+            (2048, 1024),
+            (2049, 1024),
+            (2560, 1440),
+            (3840, 2160),
+            (5120, 2880),
+            (5000, 1),
+            (7680, 4320),
+        ] {
             let layer = output_layer(w, h);
-            assert!(layer.validate().is_err(), "client {w}x{h} accepted");
-            assert!(layer.validate_output().is_ok(), "output {w}x{h} rejected");
+            assert!(layer.validate().is_ok(), "client {w}x{h} rejected");
+            if output_frame_bytes(w, h).unwrap() <= MAX_OUTPUT_FRAME_BYTES {
+                assert!(layer.validate_output().is_ok(), "output {w}x{h} rejected");
+            } else {
+                assert!(layer.validate_output().is_err(), "output {w}x{h} accepted");
+            }
         }
-        // Over the client dimension limit but within output dimensions/bytes.
-        assert!(output_layer(5000, 1).validate().is_err());
-        assert!(output_layer(5000, 1).validate_output().is_ok());
-        // Output layers still respect MAX_OUTPUT_DIM/MAX_OUTPUT_FRAME_BYTES.
-        assert!(output_layer(7680, 4320).validate_output().is_err());
+        // Per-class envelopes still reject over-dimension and over-envelope
+        // surfaces.
+        assert!(output_layer(8193, 1).validate().is_err());
         assert!(output_layer(8193, 1).validate_output().is_err());
+        assert!(output_layer(8192, 4097).validate().is_err());
+        assert!(output_layer(7680, 4320).validate_output().is_err());
         assert!(output_layer(4096, 4097).validate_output().is_err());
         // Destination tile/clip are output-space bounds shared by client and
         // output layers; source dimensions remain class-specific.
@@ -3420,6 +3481,7 @@ mod tests {
             height: 1,
         };
         assert!(too_wide_clip.validate().is_err());
+        assert!(too_wide_clip.validate_output().is_err());
         assert!(ClipRect::NONE.validate_with_dim(MAX_OUTPUT_DIM));
     }
 
@@ -3427,16 +3489,46 @@ mod tests {
     fn aggregate_snapshot_policy_and_arena_reserve_are_separate_and_bounded() {
         const OUT_FRAME: u64 = MAX_OUTPUT_FRAME_BYTES as u64;
         assert_eq!(MAX_AGGREGATE_SNAPSHOT_BYTES, 64 * 1024 * 1024);
+        assert_eq!(MAX_AGGREGATE_CLIENT_SNAPSHOT_BYTES, 4 * OUT_FRAME);
         assert_eq!(MAX_AGGREGATE_OUTPUT_SNAPSHOT_BYTES, 3 * OUT_FRAME);
         let secure_5k = output_frame_bytes(5120, 2880).unwrap() as u64;
         let lock_5k = secure_5k;
-        assert!(secure_5k < MAX_AGGREGATE_SNAPSHOT_BYTES);
-        assert!(secure_5k + lock_5k > MAX_AGGREGATE_SNAPSHOT_BYTES);
+        assert!(secure_5k < MAX_SNAPSHOT_BYTES as u64);
         assert!(secure_5k + lock_5k <= MAX_AGGREGATE_OUTPUT_SNAPSHOT_BYTES);
         assert!(3 * secure_5k <= MAX_AGGREGATE_OUTPUT_SNAPSHOT_BYTES);
         assert_eq!(
             MAX_ARENA_BYTES as u64,
-            MAX_AGGREGATE_SNAPSHOT_BYTES + MAX_AGGREGATE_OUTPUT_SNAPSHOT_BYTES
+            MAX_AGGREGATE_CLIENT_SNAPSHOT_BYTES + MAX_AGGREGATE_OUTPUT_SNAPSHOT_BYTES
+        );
+        // Default client aggregate budget scales with output, preserves the
+        // 64 MiB small-output minimum, and caps at four output frames.
+        assert_eq!(
+            default_snapshot_budget_for_output(320, 240),
+            64 * 1024 * 1024
+        );
+        assert_eq!(
+            default_snapshot_budget_for_output(1920, 1080),
+            64 * 1024 * 1024
+        );
+        assert_eq!(
+            default_snapshot_budget_for_output(2560, 1440),
+            64 * 1024 * 1024
+        );
+        assert_eq!(
+            default_snapshot_budget_for_output(3840, 2160),
+            4 * 33_177_600
+        );
+        assert_eq!(
+            default_snapshot_budget_for_output(5120, 2880),
+            4 * 58_982_400
+        );
+        assert_eq!(
+            default_snapshot_budget_for_output(7680, 4320),
+            MAX_AGGREGATE_CLIENT_SNAPSHOT_BYTES
+        );
+        assert_eq!(
+            default_snapshot_budget_for_output(u32::MAX, u32::MAX),
+            64 * 1024 * 1024
         );
         // Small/1080p outputs keep the established arena sizing unchanged.
         assert_eq!(output_snapshot_arena_reserve(320, 240), 0);
@@ -3446,12 +3538,12 @@ mod tests {
             1000,
             "existing small-output arena budget must remain exact"
         );
-        // Higher resolutions reserve up to three output frames for output
-        // snapshots without touching the client budget.
+        // Higher resolutions reserve up to three output frames explicitly.
         assert_eq!(output_snapshot_arena_reserve(2560, 1440), 3 * 14_745_600);
+        assert_eq!(output_snapshot_arena_reserve(3840, 2160), 3 * 33_177_600);
         assert_eq!(output_snapshot_arena_reserve(5120, 2880), 3 * 58_982_400);
         assert!(
-            arena_budget_for_output(MAX_AGGREGATE_SNAPSHOT_BYTES, 5120, 2880)
+            arena_budget_for_output(default_snapshot_budget_for_output(5120, 2880), 5120, 2880)
                 <= MAX_ARENA_BYTES as u64
         );
         assert_eq!(
@@ -3461,18 +3553,57 @@ mod tests {
     }
 
     #[test]
-    fn capture_limits_remain_independent_of_output_geometry() {
-        // 3840x2160 is both a valid output (31.64 MiB > client snapshot) and a
-        // valid independent capture (within 8,388,608 pixels and PPM bounds).
-        assert!(SnapshotClass::Output.fits(3840, 2160));
-        assert!(!client_snapshot_fits(3840, 2160));
-        assert!(capture_geometry_fits(3840, 2160));
-        // 5120x2880 is a valid output but exceeds the independent capture
-        // axis/pixel bounds and must resolve to an explicit capture_too_large.
-        assert!(SnapshotClass::Output.fits(5120, 2880));
-        assert!(!capture_geometry_fits(5120, 2880));
-        assert!(capture_geometry_fits(1920, 1080));
-        assert!(!capture_geometry_fits(4096, 2160));
+    fn full_resolution_client_admission_is_proportional_and_fail_closed() {
+        // 1440p/4K/5K/2x-4K surfaces fit the hard envelope; a single 8192-wide
+        // surface over the live aggregate budget is rejected by budget.
+        let five_k = output_frame_bytes(5120, 2880).unwrap() as u64;
+        let four_k = output_frame_bytes(3840, 2160).unwrap() as u64;
+        let default_5k = default_snapshot_budget_for_output(5120, 2880);
+        assert!(five_k * 4 <= default_5k);
+        assert!(five_k * 5 > default_5k);
+        let default_4k = default_snapshot_budget_for_output(3840, 2160);
+        assert!(four_k * 4 <= default_4k);
+        let wide = output_frame_bytes(8192, 2880).unwrap() as u64;
+        assert!(client_snapshot_fits(8192, 2880));
+        assert!(wide <= SnapshotClass::Client.max_bytes() as u64);
+        assert!(wide > default_snapshot_budget_for_output(320, 240));
+        assert!(wide > default_snapshot_budget_for_output(5120, 2880) / 4);
+        assert!(client_snapshot_fits(7680, 4320));
+        assert!(
+            output_frame_bytes(7680, 4320).unwrap() as u64
+                > default_snapshot_budget_for_output(320, 240)
+        );
+        // Zero, overflow and over-dimension never fit any class.
+        for (w, h) in [
+            (0, 0),
+            (0, 240),
+            (240, 0),
+            (8193, 1),
+            (1, 8193),
+            (u32::MAX, u32::MAX),
+        ] {
+            assert!(!client_snapshot_fits(w, h), "{w}x{h} fits client");
+            assert!(!SnapshotClass::Output.fits(w, h), "{w}x{h} fits output");
+        }
+        assert_eq!(client_snapshot_bytes(u32::MAX, u32::MAX), None);
+    }
+
+    #[test]
+    fn capture_limits_derive_from_output_frame_without_sharing_snapshot_budget() {
+        // Capture now covers full-output 1440p/4K/5K geometries within the
+        // derived pixel bound (64 MiB / 4) independent of retained snapshots.
+        for (w, h) in [(2560, 1440), (3840, 2160), (5120, 2880)] {
+            assert!(SnapshotClass::Output.fits(w, h));
+            assert!(client_snapshot_fits(w, h));
+            assert!(capture_geometry_fits(w, h));
+        }
+        // Over the derived pixel/dimension bounds remain explicit rejection.
+        assert!(!capture_geometry_fits(8192, 2049));
         assert!(!capture_geometry_fits(7680, 4320));
+        assert!(!capture_geometry_fits(8193, 1));
+        assert!(capture_geometry_fits(1920, 1080));
+        // Working/file bounds remain capture-specific, not snapshot bounds.
+        assert!(capture_file_bytes(5120, 2880).unwrap() > MAX_SNAPSHOT_BYTES / 4);
+        const { assert!(MAX_CAPTURE_WORKING_BYTES <= MAX_SNAPSHOT_BYTES) };
     }
 }

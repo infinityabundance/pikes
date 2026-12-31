@@ -1851,3 +1851,24 @@ Remaining: no DBus/X11 service deployment, no forced kernel PID reuse test,
 unverifiable detached descendants preserved, 50 ms reaper timer remains. See
 `docs/contracts.md` §132, `docs/decisions.md` D237 and `docs/evidence.md`
 D237.
+
+**D238 proportional full-resolution clients, layers and capture update:** client
+and layer surfaces now admit real full-resolution workloads rather than the
+historical 4096/8 MiB cap: `MAX_SURFACE_DIM = MAX_OUTPUT_DIM = 8192`, per-surface
+envelope 128 MiB, default aggregate client budget `max(64 MiB, 4 * output_frame
+bytes)` capped at 256 MiB (override preserved), independent 64 MiB output
+frame/192 MiB output-snapshot classes and 448 MiB arena bound. Capture bounds
+derive from the output frame class (8192 dim, 16,777,216 pixels, 50,331,712 B
+file, 117,440,576 B working, 201,326,592 B pending metadata). `./lab/run
+resolution-court` now runs a real full-resolution court in addition to the
+320x240 baseline: real full-screen GTK3/Qt6/foot, full-resolution wallpaper
+and overlay layer surfaces, multiple full-size tiled windows, maximize/
+fullscreen transitions, exact full-window PPM capture at 1440p/4K/5K,
+lock/unlock and worker SIGKILL recovery; 4/0 fullres + 5/0 baseline
+(`resolution-court-1798695533`). Full suite 982/0/61; working-day 36/11/6/0
+twice; omarchy 10/0 thrice after documented pre-existing notifications remap
+transients; usability/lock/lua-adapter/budget/footprint pass; authority
+51,993/52,250 SLOC held firm. Chromium/authorized browser layer, real stock
+wallpaper assets, physical GPU/DRM/seat and Hyprland differential remain
+BLOCKED/SKIP/non-claims. See `docs/contracts.md` §133, `docs/decisions.md`
+D238, `docs/evidence.md` D238 and `docs/performance-atlas.md` §22.

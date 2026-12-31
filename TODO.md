@@ -1968,21 +1968,38 @@ enforcement, resolution-aware outputs), but the reviewer confirmed:
   remains from D225; tracked for the idle-wakeup programme).
 
 ### B. Full-resolution real applications, layers and capture (Priority 2)
-- [ ] Make client/layer-surface resource admission proportional to the actual
+- [x] Make client/layer-surface resource admission proportional to the actual
   live resource budget, not one historical 8 MiB/4096 constant: support
   full-screen ordinary GTK and Qt applications, Chromium (when an authorized
   browser layer exists), wallpaper layer surfaces, multiple tiled/overlapping
   windows, capture/resize and renderer recovery at **1440p, 4K and 5K**.
   Account scaled surfaces and legitimate windows larger than one output with
   checked per-class and aggregate limits; do not indiscriminately raise every
-  constant.
-- [ ] Extend the executable resolution court with **real full-resolution
+  constant. (D238: client dimension `MAX_SURFACE_DIM = MAX_OUTPUT_DIM = 8192`;
+  per-surface envelope `MAX_SNAPSHOT_BYTES = 2 * MAX_OUTPUT_FRAME_BYTES =
+  128 MiB`; default aggregate `max(64 MiB, 4 * output_frame_bytes)` capped at
+  `4 * MAX_OUTPUT_FRAME_BYTES = 256 MiB` with `--snapshot-budget-bytes`
+  override; independent output and capture classes; capture derived
+  `MAX_CAPTURE_DIM=8192`, `MAX_CAPTURE_PIXELS=16,777,216` (64 MiB/4), file
+  50,331,712 B, working 117,440,576 B, pending 201,326,592 B; pure/unit/
+  hostile/capture tests; Chromium and physical/GPU/differential remain
+  environment-blocked.)
+- [x] Extend the executable resolution court with **real full-resolution
   applications and layer surfaces**, not just a 320x240 fixture: per-resolution
   real GTK/Qt/foot/wallpaper-layer geometry, pixel/capture oracles, resize,
   lock/unlock, worker SIGKILL/recovery, retained snapshot and output traffic;
   extend independent capture bounds/evidence for large windows (capture file,
   worker working memory, aggregate pending are explicit classes). Report which
   workloads remain environment-blocked (Chromium layer, wallpaper assets).
+  (D238 `resolution_full_resolution_court` in the same `resolution-court`
+  command: real full-screen GTK3, Qt6 and foot, full-resolution wallpaper and
+  overlay layers, multiple tiled/full-size windows, maximize/fullscreen
+  transitions, full-window PPM capture hash/dimension/pixel oracles, lock/
+  unlock, worker SIGKILL recovery, exact live bytes/budget and aggregate
+  rejection beyond 4 full surfaces at 1440p/4K/5K; 4 PASS / 0 SKIP in 3,892 ms;
+  baseline 320x240 fixture court 5/0. Chromium browser layer and actual Omarchy
+  wallpaper image assets remain environment-blocked; synthetic SHM fixtures
+  are in-harness memfds, not separate application processes.)
 
 ### C. Damage-proportional retained snapshots (Priority 3)
 - [ ] Replace full-buffer `create_snapshot()` copying with damage-aware

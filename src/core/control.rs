@@ -4006,7 +4006,7 @@ mod tests {
             "input"
         );
         assert_eq!(
-            parse(r#"{"action":"pointer_move","x":-5000,"y":2}"#)
+            parse(r#"{"action":"pointer_move","x":-8193,"y":2}"#)
                 .unwrap_err()
                 .code,
             ControlErrorCode::InvalidAction

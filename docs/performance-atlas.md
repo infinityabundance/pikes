@@ -1022,3 +1022,69 @@ governed by existing gates and were not redefined; no paired differential or
 physical performance claim is made. See `docs/decisions.md` D237,
 `docs/evidence.md` D237, `docs/contracts.md` §132 and
 `docs/architecture-budget.md` D237.
+
+## 22. D238 proportional full-resolution clients, layers, capture and real full-resolution court
+
+D238 removes the historical 8 MiB/4096 client-surface limitation with
+proportional classes: client dimension `MAX_SURFACE_DIM = MAX_OUTPUT_DIM =
+8192`; per-client-surface envelope `MAX_SNAPSHOT_BYTES = 2 * 64 MiB = 128 MiB`;
+default aggregate client budget `max(64 MiB, 4 * output_frame_bytes)` capped
+at 256 MiB; independent output class (8192/64 MiB/192 MiB aggregate); arena
+upper bound 448 MiB; capture derived from the output frame class
+(`MAX_CAPTURE_DIM=8192`, `MAX_CAPTURE_PIXELS=16,777,216` = 64 MiB/4, file
+50,331,712 B, working 117,440,576 B, pending metadata 201,326,592 B =
+4 maximum payloads). No steady-state per-frame render, publication, input,
+BIPC or adapter path work is added; the changes are admission bounds and
+checked arithmetic only. No dependency, diagnose field (`field_count=76`),
+stock Omarchy file or image change. The executable court is the same
+`./lab/run resolution-court` (release, software-headless, sequential,
+`resolution-court-1798695533`, baseline + full-resolution 9 measurements /
+0 skipped, 1,246 ms + 3,892 ms, peak container memory 1,239,732,224 B,
+oom_kill 0).
+
+**Methods and labels.** Each D238 resolution starts a fresh release authority
++ software presentation worker + WM with a real GTK3 3.24.52 full-screen
+fixture, real Qt6 6.12.1 full-screen fixture, real unmodified foot 1.29.0
+made full-screen through a WM transition, a full-resolution `wlr-layer-shell`
+background wallpaper surface, an overlapping overlay layer, full-size SHM
+fixture windows, full-window authorized capture (PPM P6 with exact dimensions,
+length, fnv1a64 hash and GTK/Qt drawn-pixel samples), maximize/fullscreen/
+unfullscreen protocol transitions, lock/unlock and worker SIGKILL recovery
+with a post-recovery commit over the same connection. App PSS is the sum of
+`/proc/<pid>/smaps_rollup` Pss over the app process tree while full-screen;
+steady authority/worker PSS is the maximum measured at each application and
+four-surface stage; synthetic SHM fixtures are in-harness memfds rather than
+separate app processes. cgroup `memory.peak` is monotonic for the container
+lifetime and reported before/after plus at recovery. All claims are
+Pikes-only software-headless: no physical GPU/DRM/seat, no Hyprland
+differential, no Chromium/authorized browser layer, and actual Omarchy
+wallpaper image assets remain environment-blocked (the wallpaper surface is a
+full-resolution solid layer fixture).
+
+| Output | Frame bytes | Client default budget bytes | Live 4 full surfaces B | Capture file / working / one-request metadata bytes | Capture pending budget bytes | App tree PSS KiB (GTK / Qt / foot) | Authority / worker PSS KiB | cgroup current before -> after B | Peak cgroup peak B | Recovery worker PSS KiB / cgroup peak B |
+|---|---:|---:|---:|---|---:|---|---:|---|---:|---|
+| 320x240 | 307,200 | 67,108,864 (64 MiB min) | 1,228,800 | 230,415 / 537,664 / 230,400 | 201,326,592 | 19,968 / 20,702 / 7,500 | 5,174 / 3,743 | 151,740,416 -> 163,106,816 | 793,649,152 | 2,527 / 793,649,152 |
+| 2560x1440 (1440p) | 14,745,600 | 67,108,864 (64 MiB min) | 58,982,400 | 11,059,217 / 25,804,864 / 11,059,200 | 201,326,592 | 26,937 / 34,719 / 15,647 | 75,955 / 102,405 | 152,973,312 -> 434,245,632 | 793,649,152 | 44,755 / 793,649,152 |
+| 3840x2160 (4K) | 33,177,600 | 132,710,400 (4 x frame) | 132,710,400 | 24,883,217 / 58,060,864 / 24,883,200 | 201,326,592 | 36,034 / 52,696 / 26,182 | 165,751 / 228,545 | 152,100,864 -> 783,265,792 | 793,649,152 | 98,929 / 793,649,152 |
+| 5120x2880 (5K) | 58,982,400 | 235,929,600 (4 x frame) | 235,929,600 | 44,236,817 / 103,219,264 / 44,236,800 | 201,326,592 | 48,601 / 77,976 / 40,742 | 234,356 / 289,762 | 149,872,640 -> 1,142,525,952 | 1,239,732,224 | 174,534 / 952,700,928 |
+
+**Observations and non-claims.** At each resolution four full-resolution
+surfaces fit exactly at the live aggregate budget for 4K/5K (and below the
+64 MiB minimum at 320x240/1440p) and a fifth is rejected before copy at
+1440p/4K/5K; three full surfaces + a 16,384 B overlapping overlay surface are
+simultaneously retained and exact live bytes are asserted. Full-window capture
+now produces exact full-resolution PPMs at 1440p/4K/5K (24,883,217 B at 4K and
+44,236,817 B at 5K) with the capture classes independent of retained
+snapshots; the baseline 320x240 fixture court's 5K capture also succeeds
+(5096x2856, 43,662,545 B). Worker/authority PSS scale with the retained
+surfaces and worker output frame, app PSS scales with the full-screen toolkit
+buffer, and cgroup current/peak show the combined live buffer cost with
+oom_kill 0 and all processes reaped. No recovery-only full-frame copy is
+added; capture remains request-scoped and dropped after delivery. Validation:
+`test-1798695643` 982 passed/0 failed/61 ignored across 69 blocks;
+`working-day-court` 36/11/6/0 twice; three consecutive omarchy 10/0 after two
+pre-existing notifications-layer remap transients; usability/lock/lua-adapter
+pass; `budget-1798695785` PASS with authority 51,993/52,250 SLOC;
+`footprint-1798696430` `budget_verdict=yes`; all oom_kill=0. See
+`docs/decisions.md` D238, `docs/evidence.md` D238 and `docs/contracts.md`
+§133.

@@ -65,11 +65,14 @@ static void log_text(const char *prefix, const QString &text) {
 
 int main(int argc, char **argv) {
     const char *log_path = nullptr;
+    bool fullscreen = false;
     std::vector<char *> args;
     args.push_back(argv[0]);
     for (int i = 1; i < argc; i++) {
         if (std::strcmp(argv[i], "--log") == 0 && i + 1 < argc) {
             log_path = argv[++i];
+        } else if (std::strcmp(argv[i], "--fullscreen") == 0) {
+            fullscreen = true;
         } else {
             args.push_back(argv[i]);
         }
@@ -94,7 +97,9 @@ int main(int argc, char **argv) {
 
     QWidget window;
     window.setWindowFlags(Qt::FramelessWindowHint);
-    window.setFixedSize(300, 220);
+    if (!fullscreen) {
+        window.setFixedSize(300, 220);
+    }
     window.setWindowTitle(QStringLiteral("Pikes Qt Fixture"));
 
     auto *edit = new QLineEdit(&window);
@@ -152,7 +157,11 @@ int main(int argc, char **argv) {
     });
     timer.start(50);
 
-    window.show();
+    if (fullscreen) {
+        window.showFullScreen();
+    } else {
+        window.show();
+    }
     log_line("qt-ready");
     int rc = app.exec();
     if (g_log) {

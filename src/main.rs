@@ -557,9 +557,11 @@ fn run_session_command(args: &[String]) -> Result<(), String> {
     config.session_bus_address = session_bus_address;
     config.worker_stall_ms = stall_ms;
     config.worker_retire_grace_ms = retire_ms;
-    if let Some(budget) = snapshot_budget_bytes {
-        config.snapshot_budget_bytes = budget;
-    }
+    config.output_width = output_size.width;
+    config.output_height = output_size.height;
+    config.snapshot_budget_bytes = snapshot_budget_bytes.unwrap_or_else(|| {
+        pikes::core::default_snapshot_budget_for_output(output_size.width, output_size.height)
+    });
     config.snapshot_transport = snapshot_transport;
     config.presenter_mode = presenter_mode;
     if presenter_mode == PresenterMode::Accelerated && !cfg!(feature = "accelerated-gl") {
@@ -604,8 +606,6 @@ fn run_session_command(args: &[String]) -> Result<(), String> {
         config.test_session_stall_status_after = test_session_stall_status_after;
     }
     config.wm_enabled = wm_enabled;
-    config.output_width = output_size.width;
-    config.output_height = output_size.height;
     config.theme_path = theme_path;
     config.trusted_lockers = trusted_lockers;
     config.trusted_input_sources = trusted_input_sources;

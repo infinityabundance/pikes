@@ -14636,6 +14636,10 @@ IPC request coverage baseline (D224)
 
 ## 124. Resolution-aware resource accounting and high-resolution outputs (D228)
 
+> Note (D238): the D228 client-surface 4096/8 MiB and capture 4096-dim/8 MiB
+> numbers below are historical; current client/layer/capture bounds are the
+> proportional derived classes in §133.
+
 - **Resource classes are distinct and checked.** Client surfaces keep
   `MAX_SURFACE_DIM=4096` per axis and `MAX_SNAPSHOT_BYTES=8 MiB` per snapshot
   (historical name retained; client-surface scope), with the default aggregate
@@ -15422,3 +15426,76 @@ IPC request coverage baseline (D224)
   `tests/authority_boundary.rs` permits the child-launch env literal only in
   `src/session/exec.rs` while still forbidding Wayland client linkage/I/O in
   the authority.
+
+## 133. Proportional full-resolution client/layer/capture admission and real full-resolution court (D238)
+
+- **Client and layer classes (supersedes the D228 4096/8 MiB client cap).**
+  `MAX_SURFACE_DIM = MAX_OUTPUT_DIM = 8192` (supports 5K width 5120 and
+  2x-scaled 4K width 7680). Per-surface hard envelope
+  `MAX_SNAPSHOT_BYTES = 2 * MAX_OUTPUT_FRAME_BYTES = 128 MiB` covers 4K@2x
+  (7680x4320 = 132,710,400 B) and 5K (5120x2880 = 58,982,400 B); it is only
+  the hard ceiling. Acquisition still checks the live aggregate budget before
+  copying/allocating. `Layer::validate` (client layers/layer surfaces),
+  `create_snapshot(Client)` and IPC `LayerMeta::pixel_len` enforce the Client
+  class envelope (a superset of Output); output/internal lock/blank layers
+  keep `SnapshotClass::Output` (8192 dim, 64 MiB frame), and
+  `LayerMeta::pixel_len_for(Output)` stays 64 MiB. Pointer/control coordinate,
+  layer exclusive-zone and foreign-toplevel bounds follow `MAX_SURFACE_DIM
+  = 8192`. Zero/negative/overflow/over-dimension/over-envelope geometries
+  remain rejected fail-closed.
+- **Aggregate client snapshot budget.** Effective default is
+  `default_snapshot_budget_for_output = max(64 MiB, 4 * output_frame_bytes)`
+  capped at `MAX_AGGREGATE_CLIENT_SNAPSHOT_BYTES = 4 * MAX_OUTPUT_FRAME_BYTES
+  = 256 MiB`: 64 MiB at 320x240/1080p/1440p, 132,710,400 B at 4K,
+  235,929,600 B at 5K. `--snapshot-budget-bytes N` still overrides. Four
+  full-screen 4K or 5K client surfaces fit exactly; a fifth is rejected
+  before copy at 1440p/4K/5K; the 320x240 baseline keeps the 64 MiB minimum
+  (five 320x240 surfaces fit). A single 8192-wide surface over the live
+  aggregate (e.g. 8192x2880 against 64 MiB default; hostile sparse
+  8192x4096) is rejected without copying; 8192x4097 and 8193-wide fail the
+  envelope/dimension checks. `MAX_ARENA_BYTES = MAX_AGGREGATE_CLIENT_SNAPSHOT_
+  BYTES + MAX_AGGREGATE_OUTPUT_SNAPSHOT_BYTES = 448 MiB`;
+  `output_snapshot_arena_reserve` keeps the established zero reserve for the
+  <=8 MiB small-output tier and reserves up to three output frames (capped at
+  the separate 192 MiB output aggregate) for 1440p/4K/5K so client and output
+  classes never silently share an allowance.
+- **Capture class (derived and independent).** `MAX_CAPTURE_DIM = 8192`,
+  `MAX_CAPTURE_PIXELS = MAX_OUTPUT_FRAME_BYTES / 4 = 16,777,216`,
+  `MAX_CAPTURE_BYTES = 50,331,648`, `MAX_CAPTURE_FILE_BYTES = 50,331,712`,
+  `MAX_CAPTURE_WORKING_BYTES = 117,440,576` and
+  `MAX_PENDING_CAPTURE_BYTES = 4 * MAX_CAPTURE_BYTES = 201,326,592` (four
+  maximum payload metadata requests). 1440p/4K/5K full-window capture succeeds
+  with exact PPM dimensions/length/fnv1a64 hash; geometries beyond the derived
+  pixel/dimension bounds (8192x2049, 7680x4320, 8193-wide) return explicit
+  `capture_too_large`/worker rejection before allocating or composing. Capture
+  remains request-scoped and never consumes retained client/output snapshot
+  budget. Capabilities `limits` report the derived constants unchanged in
+  shape; diagnose schema is unchanged (`field_count=76`).
+- **Executable court contract.** `./lab/run resolution-court` runs both the
+  D228 baseline fixture court and D238 `resolution_full_resolution_court`.
+  The D238 court starts a real software-headless WM session at 320x240,
+  2560x1440, 3840x2160 and 5120x2880, mounts a full-resolution background
+  wallpaper layer, launches real GTK3 and Qt6 fixture apps full-screen and a
+  real foot terminal made full-screen through the WM, captures each
+  full-window PPM with exact dimension/length/hash plus GTK/Qt drawn-pixel
+  samples, mounts an overlapping overlay layer, tiles/fulls multiple
+  full-size SHM windows with maximize/fullscreen/unfullscreen protocol
+  transitions, verifies exact live snapshot bytes (3 full + 16,384 B partial,
+  then 4 full accepted and 5th rejected at 1440p/4K/5K), locks/unlocks with
+  two output-class frames and retained client live bytes, and kills/replaces
+  the worker while preserving a full-resolution frame/client connection and a
+  post-recovery commit. Reports client surface bytes, aggregate live bytes/
+  budget, output frame/file bytes, capture file/working/pending bytes,
+  authority/worker/app PSS, monotonic cgroup peak, recovery peak, reaping and
+  oom_kill=0. Fresh `resolution-court-1798695533`: baseline 5/0 (1,246 ms),
+  fullres 4/0 (3,892 ms); non-claims: software-headless only, no physical/
+  GPU/DRM/seat/Hyprland differential, synthetic SHM fixtures are in-harness
+  memfds, Chromium browser layer and real wallpaper assets BLOCKED/SKIP.
+- **Budget gate.** Authority ceiling 52,250 SLOC held firm; measured
+  51,993/52,250 SLOC in 52 files, `session/mod.rs` raw 6,997/7,130, renderer
+  2,345/2,400, nested 1,339/1,365, adapter Rust 12,878/12,950, shim
+  2,201/2,250, client presentation 3,166/3,300, deployment 71,721/72,150
+  SLOC; authority stripped 4,666,760/4,692,000 B; deployment stripped
+  6,544,760/6,576,000 B; ready RSS 5,204/6,144 KiB (budget), baseline 5,744/
+  6,144 KiB (footprint); idle 0 ns/0 ctx; deps 64/70/125;
+  `prod_diagnose_bytes=1815`, `field_count=76`.

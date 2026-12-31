@@ -1833,9 +1833,14 @@ mod tests {
     #[test]
     fn finish_capture_rejects_over_bound_geometry_before_allocating_output() {
         let (mut worker, _peer) = make_worker();
-        for (capture_id, width, height) in
-            [(1, crate::core::MAX_CAPTURE_DIM + 1, 1), (2, 4096, 2049)]
-        {
+        for (capture_id, width, height) in [
+            (1, crate::core::MAX_CAPTURE_DIM + 1, 1),
+            (
+                2,
+                crate::core::MAX_CAPTURE_DIM,
+                (crate::core::MAX_CAPTURE_PIXELS as u32) / crate::core::MAX_CAPTURE_DIM + 1,
+            ),
+        ] {
             let output = memfd_fd(&[]);
             let check = output.try_clone().expect("clone output fd");
             let err = worker

@@ -202,12 +202,11 @@ impl LayerMeta {
     }
 
     /// Downstream layer transport envelope: accepts client surfaces
-    /// (`SnapshotClass::Client`) and authority-owned output-sized layers
-    /// (`SnapshotClass::Output`, for the secure blank and lock surfaces).
-    /// Client surface snapshots are enforced at `MAX_SNAPSHOT_BYTES` during
-    /// acquisition (`create_snapshot(Client)`), never silently broadened here.
+    /// (`SnapshotClass::Client`, now a superset of output-sized layers) and
+    /// authority-owned output-sized layers. Client surface acquisition is
+    /// still enforced by `create_snapshot(Client)` and the live aggregate.
     pub fn pixel_len(&self) -> Option<usize> {
-        self.pixel_len_for(SnapshotClass::Output)
+        self.pixel_len_for(SnapshotClass::Client)
     }
 }
 
@@ -2182,7 +2181,7 @@ mod tests {
 
     #[test]
     fn capture_messages_enforce_shared_geometry_bounds() {
-        for (width, height) in [(4097u32, 1u32), (4096, 2049)] {
+        for (width, height) in [(8193u32, 1u32), (8192, 2049), (7680, 4320)] {
             assert!(matches!(
                 encode_message(&Message::Capture {
                     epoch: 1,
@@ -2231,7 +2230,10 @@ mod tests {
             output_sized.pixel_len_for(SnapshotClass::Output),
             Some(58_982_400)
         );
-        assert_eq!(output_sized.pixel_len_for(SnapshotClass::Client), None);
+        assert_eq!(
+            output_sized.pixel_len_for(SnapshotClass::Client),
+            Some(58_982_400)
+        );
         let bytes = encode_message(&Message::Present {
             epoch: 1,
             seq: 1,
@@ -2254,14 +2256,14 @@ mod tests {
         );
 
         let mut client_over_limit = meta();
-        client_over_limit.width = 2560;
-        client_over_limit.height = 1440;
-        client_over_limit.tile_width = 2560;
-        client_over_limit.tile_height = 1440;
+        client_over_limit.width = 8192;
+        client_over_limit.height = 4097;
+        client_over_limit.tile_width = 8192;
+        client_over_limit.tile_height = 4097;
         assert_eq!(client_over_limit.pixel_len_for(SnapshotClass::Client), None);
-        assert_eq!(client_over_limit.pixel_len(), Some(14_745_600));
+        assert_eq!(client_over_limit.pixel_len(), None);
 
-        for (width, height) in [(8193u32, 1u32), (7680, 4320), (1, 8193)] {
+        for (width, height) in [(8193u32, 1u32), (8192, 4097), (1, 8193)] {
             let mut bad = meta();
             bad.width = width;
             bad.height = height;

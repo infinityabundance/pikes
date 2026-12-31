@@ -39,21 +39,21 @@ fn oversized_dimension_commit_rejected_other_client_continues() {
     let (mut sess, mut good, good_ids) = launch();
     let mut hostile = FixtureClient::connect(&sess.socket_path).expect("hostile connect");
 
-    // 5000x1 exceeds MAX_SURFACE_DIM (4096) but is a well-formed SHM buffer.
-    let file = make_memfd("pikes-hostile-dim", 5000 * 4);
+    // 8193x1 exceeds MAX_SURFACE_DIM (8192) but is a well-formed SHM buffer.
+    let file = make_memfd("pikes-hostile-dim", 8193 * 4);
     let (_pool, buffer) = hostile.create_pool_buffer(
         &file,
         BufferSpec {
-            pool_size: 5000 * 4,
+            pool_size: 8193 * 4,
             offset: 0,
-            width: 5000,
+            width: 8193,
             height: 1,
-            stride: 5000 * 4,
+            stride: 8193 * 4,
             format: wl_shm::Format::Xrgb8888,
         },
     );
     let seq = hostile
-        .begin_frame_with_buffer(&buffer, 5000, 1)
+        .begin_frame_with_buffer(&buffer, 8193, 1)
         .expect("commit oversized");
 
     hostile
@@ -84,19 +84,20 @@ fn snapshot_budget_overflow_rejected_without_copying() {
     let (mut sess, mut good, good_ids) = launch();
     let mut hostile = FixtureClient::connect(&sess.socket_path).expect("hostile connect");
 
-    // 4096x4096 is within the per-dimension limit but needs 64 MiB, over the
-    // 8 MiB snapshot budget. The pool is sparse; the authority must reject
-    // before reading or copying any pixels.
-    let size: usize = 4096 * 4096 * 4;
+    // 8192x4096 is within the per-dimension and 128 MiB client envelope but
+    // needs 128 MiB, over the 64 MiB default aggregate at the 320x240 output.
+    // The pool is sparse; the authority must reject before reading or copying
+    // any pixels.
+    let size: usize = 8192 * 4096 * 4;
     let file = make_memfd("pikes-hostile-budget", size as u64);
     let (_pool, buffer) = hostile.create_pool_buffer(
         &file,
         BufferSpec {
             pool_size: size as i32,
             offset: 0,
-            width: 4096,
+            width: 8192,
             height: 4096,
-            stride: 4096 * 4,
+            stride: 8192 * 4,
             format: wl_shm::Format::Xrgb8888,
         },
     );
@@ -105,7 +106,7 @@ fn snapshot_budget_overflow_rejected_without_copying() {
     let created_before: u64 = before["snapshots_created"].parse().unwrap_or(0);
 
     let seq = hostile
-        .begin_frame_with_buffer(&buffer, 4096, 4096)
+        .begin_frame_with_buffer(&buffer, 8192, 4096)
         .expect("commit over-budget");
     hostile
         .wait_callback(seq, T)

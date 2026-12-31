@@ -19300,3 +19300,109 @@ Omarchy edit, no diagnose schema change (`field_count=76`), no minification.
   before shutdown are unverifiable and preserved; kernel PID reuse was not
   forced deterministically; periodic 50 ms reaping remains open; no stock
   Omarchy file or image build changed.
+
+## D238 — Proportional full-resolution client/layer/capture admission and real full-resolution court (D236 Priority 2)
+
+- **Decision.** Replace the historical 8 MiB/4096 client-surface cap with
+  proportional, checked resource classes derived from the actual output frame
+  class, without indiscriminately inflating unrelated constants. Client and
+  layer surfaces, aggregate retained snapshots, output frames, lock/blank
+  output snapshots and capture remain distinct classes; no public IPC/schema
+  change, no dependency/new crate, no diagnose field change (`field_count=76`),
+  no stock Omarchy file edit and no authority ceiling revision.
+- **Client/layer class.** `MAX_SURFACE_DIM = MAX_OUTPUT_DIM = 8192` (supports
+  5K width 5120 and 2x-scaled 4K width 7680) and per-surface hard envelope
+  `MAX_SNAPSHOT_BYTES = 2 * MAX_OUTPUT_FRAME_BYTES = 128 MiB` (covers
+  4K@2x 7680x4320 = 132,710,400 B and 5K 5120x2880 = 58,982,400 B). The
+  default aggregate client snapshot budget is
+  `default_snapshot_budget_for_output = max(64 MiB, 4 * output_frame_bytes)`
+  capped at `MAX_AGGREGATE_CLIENT_SNAPSHOT_BYTES = 4 * MAX_OUTPUT_FRAME_BYTES
+  = 256 MiB` (64 MiB at 320x240/1080p/1440p, 132,710,400 B at 4K,
+  235,929,600 B at 5K); `--snapshot-budget-bytes` still overrides. Acquisition
+  checks both the class envelope and the live aggregate before copying; a
+  single 8192-wide surface over the aggregate budget (e.g. 8192x2880 =
+  94,371,840 B against the 64 MiB default at 320x240; hostile 8192x4096 sparse
+  buffer) is rejected before copy, and 8192x4097 / 8193-wide fail the envelope/
+  dimension checks. `Layer::validate`/layer commits/IPC `LayerMeta` use the
+  Client class envelope (a superset of Output) while output/internal layers
+  keep the 64 MiB Output class; `MAX_SURFACE_DIM` propagation updates pointer/
+  control coordinate, layer exclusive-zone and foreign-toplevel bounds
+  deliberately (tests changed from 4096/5000 to 8192-based bounds).
+- **Arena/output separation.** `MAX_ARENA_BYTES = MAX_AGGREGATE_CLIENT_
+  SNAPSHOT_BYTES + MAX_AGGREGATE_OUTPUT_SNAPSHOT_BYTES = 448 MiB`.
+  `output_snapshot_arena_reserve` keeps the established 0 reserve for the
+  historical small-output (<=8 MiB frame) tier including 320x240/1080p and
+  reserves up to three output frames (capped at the explicit 192 MiB output
+  aggregate) for 1440p/4K/5K, so client and output snapshot classes never
+  silently share an allowance; the output class remains 8192/64 MiB with a
+  separate 192 MiB aggregate.
+- **Capture class (derived, independent).** `MAX_CAPTURE_DIM = MAX_OUTPUT_DIM
+  = 8192`; `MAX_CAPTURE_PIXELS = MAX_OUTPUT_FRAME_BYTES / 4 = 16,777,216`;
+  `MAX_CAPTURE_BYTES = 50,331,648`; `MAX_CAPTURE_FILE_BYTES = 50,331,712`;
+  `MAX_CAPTURE_WORKING_BYTES = 117,440,576`; aggregate pending metadata
+  `MAX_PENDING_CAPTURE_BYTES = 4 * MAX_CAPTURE_BYTES = 201,326,592` (four
+  maximum payloads; multiple 5K captures fit). Full-output 1440p/4K/5K window
+  capture now succeeds with exact PPM dimensions/payload/hash; over-limit
+  geometry (8192x2049 pixels > 16,777,216, 7680x4320, 8193-wide) still returns
+  explicit `capture_too_large`/worker rejection before allocation. Capture
+  state is request-scoped and independent of retained snapshots.
+- **Executable full-resolution court.** Existing `resolution_accounting_court`
+  remains the 320x240 baseline fixture measurement (5 PASS / 0 SKIP, 1,246 ms;
+  its 5K fixture capture now also succeeds at 5096x2856, 43,662,545 B). The
+  same `./lab/run resolution-court` runs new `resolution_full_resolution_court`
+  (`resolution-court-1798695533`, 4 PASS / 0 SKIP, 3,892 ms): real compiled
+  GTK3 and Qt6 full-screen fixture apps, real foot full-screen via WM
+  transition, full-resolution wallpaper background layer, an overlapping
+  overlay layer, two/four full-size tiled SHM fixture windows, maximize/
+  fullscreen/unfullscreen transitions, full-window PPM capture with exact
+  dimensions/length/fnv1a64 hash and GTK/Qt drawn-pixel samples (51/51/51 and
+  60/60/60), lock/unlock with output-class 2-frame accounting, worker SIGKILL
+  recovery restoring a full-resolution frame and same client connection, and
+  exact live snapshot accounting: three full surfaces + 16,384 B overlay
+  partial, then four full surfaces accepted exactly and a fifth rejected at
+  1440p/4K/5K (320x240 baseline 5 full surfaces fit the preserved 64 MiB
+  minimum). Measured per resolution: 320x240 frame 307,200 B / 5K frame
+  58,982,400 B; capture file 230,415 -> 44,236,817 B; capture working
+  537,664 -> 103,219,264 B; pending metadata 230,400 -> 44,236,800 B of
+  201,326,592 B; app tree PSS GTK 19,968 -> 48,601 KiB, Qt 20,702 -> 77,976
+  KiB, foot 7,500 -> 40,742 KiB; steady authority/worker PSS 5,174/3,743 ->
+  234,356/289,762 KiB; cgroup memory.current 151,740,416->163,106,816 B at
+  320x240 and 149,872,640->1,142,525,952 B at 5K, peak 793,649,152 ->
+  1,239,732,224 B, oom_kill 0, all reaped. All numbers are Pikes-only
+  software-headless; no physical/GPU/DRM/seat/Hyprland differential claim,
+  synthetic SHM fixtures are in-harness memfds rather than separate app
+  processes, Chromium/authorized browser layer and actual wallpaper image
+  assets remain SKIP/BLOCKED.
+- **Budget.** Authority ceiling **52,250 SLOC held firm**, measured
+  **51,993/52,250** SLOC in 52 files (`src/core/mod.rs` 1,803 SLOC;
+  `session/mod.rs` raw 6,997/7,130), renderer 2,345/2,400, nested 1,339/1,365,
+  adapter Rust 12,878/12,950, shim 2,201/2,250, client presentation 3,166/
+  3,300, deployment **71,721/72,150** SLOC; authority stripped 4,666,760/
+  4,692,000 B; deployment stripped 6,544,760/6,576,000 B; ready RSS
+  5,204/6,144 KiB (budget) / baseline 5,744/6,144 KiB (footprint); idle
+  0 ns/0 ctx; deps 64/70/125; `prod_diagnose_bytes=1815`, `field_count=76`.
+  No ceiling raise, minification, boundary move or new dependency.
+- **Validation (sequential bounded lab, oom_kill=0, swap 0, 2 CPUs, 256
+  PIDs).** `doctor-1798695285` PASS; `fmt-fix-1798695290`/`clippy-1798695317`
+  PASS; focused shell-1798695354 resolution_accounting 4/0 (2 ignored),
+  shell-1798695360 agent_input 14/0 / capture_window 14/0 / control_plane 15/0 /
+  hostile 11/0 / layer_shell 8/0 / session_lock 22/0 (1 ignored);
+  `resolution-court-1798695533` 5/0 baseline + 4/0 fullres; full default suite
+  `test-1798695643` (exit 0, 121 s; see docs/evidence.md D238 for the final
+  pass count); `working-day-court-1798695875`/`-1798695910` **36 PASS / 11 SKIP
+  / 6 BLOCKED / 0 FAIL across 53**; `omarchy-court-1798695979` and
+  `-1798696070` hit the documented pre-existing notifications-layer remap
+  race (9/1), then three consecutive **10/0** `omarchy-court-1798696163` /
+  `-1798696252` / `-1798696338`; `usability-court-1798695938` PASS;
+  `lock-court-1798695948` 4/0; `lua-adapter-court-1798695951` 7/0;
+  `budget-1798695785` PASS; `footprint-1798696430` `budget_verdict=yes`.
+  Final-tree confirmation (docs/scripts only afterwards):
+  `fmt-fix-1798696565`/`fmt-1798696576` PASS, `clippy-1798696587` PASS,
+  `shell-1798696635` resolution_accounting 4/0 (2 ignored),
+  `resolution-court-1798696644` 5/0 baseline + 4/0 fullres.
+- **Reverse if:** a full-screen 1440p/4K/5K ordinary SHM/layer client is
+  rejected below its live budget; an over-budget/over-envelope/over-dimension
+  surface is copied or allocated; capture exceeds its derived bounds or
+  shares retained-snapshot budget; the resolution court only exercises a
+  small fixture or fabricates full-resolution app/capture/layer claims; or a
+  budget ceiling is raised/hidden by minification or boundary moves.

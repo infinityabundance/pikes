@@ -1244,7 +1244,12 @@ impl SurfaceClient {
             .checked_mul(height as usize)
             .and_then(|v| v.checked_mul(4))
             .ok_or_else(|| "buffer overflow".to_string())?;
-        if len == 0 || pixels.len() != len || width > 4096 || height > 4096 {
+        if len == 0
+            || pixels.len() != len
+            || width > pikes::core::MAX_SURFACE_DIM
+            || height > pikes::core::MAX_SURFACE_DIM
+            || len > pikes::core::MAX_SNAPSHOT_BYTES
+        {
             return Err(format!("invalid buffer {}x{}", width, height));
         }
         let offset = self.next_offset.div_ceil(64) * 64;

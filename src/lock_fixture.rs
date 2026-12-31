@@ -396,7 +396,11 @@ pub fn run_lock_client(args: &[String]) -> Result<(), String> {
     let color_hex = color_hex.ok_or_else(|| "--color #RRGGBB required".to_string())?;
     let rgb = parse_hex_rgb(&color_hex).ok_or_else(|| "invalid --color".to_string())?;
     let color = rgb_to_xrgb_bytes(rgb);
-    if width == 0 || height == 0 || width > 4096 || height > 4096 {
+    if width == 0
+        || height == 0
+        || width > pikes::core::MAX_SURFACE_DIM
+        || height > pikes::core::MAX_SURFACE_DIM
+    {
         return Err("invalid lock surface dimensions".to_string());
     }
     let stream = std::os::unix::net::UnixStream::connect(&socket)

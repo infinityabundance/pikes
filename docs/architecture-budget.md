@@ -4920,3 +4920,44 @@ D56/D58/D59/D61/D62/D63/D64/D65/D66/D67/D68/D73/D82/D83/D84/D85/D86/D87/D88/D89/
   `budget-1798694044` PASS; `footprint-1798694119` `budget_verdict=yes`;
   all oom_kill=0. Details in `docs/decisions.md` D237, `docs/evidence.md`
   D237 and `docs/contracts.md` §132.
+
+## D238 measured addition — proportional full-resolution client/layer/capture admission
+
+- **Scope.** `src/core/{mod,control,layer}.rs`, `src/main.rs`, `src/ipc.rs`,
+  `src/lock_fixture.rs` (non-default fixture) and production comments only in
+  existing renderer/worker; new pure/unit tests in `src/core/mod.rs`, updated
+  hostile/capture/layer/agent/control/session-lock tests, fixture
+  `--fullscreen` arguments and new `resolution_full_resolution_court` in
+  `tests/resolution_accounting.rs`. No dependency/new crate, renderer or
+  adapter production growth, diagnose schema change (`field_count=76`), stock
+  Omarchy file, image build, minification, exclusion or boundary move.
+- **Measured fresh bounded lab.** `doctor-1798695285` PASS;
+  `fmt-fix-1798695290`/`clippy-1798695317` PASS; `resolution-court-1798695533`
+  baseline 5/0 + fullres 4/0; `test-1798695643` **982 passed / 0 failed / 61
+  ignored across 69 blocks**; `working-day-court` 36/11/6/0 twice;
+  `omarchy-court` two documented pre-existing notifications-layer remap
+  transients then three consecutive 10/0 `-1798696163`/`-1798696252`/
+  `-1798696338`; `usability-court-1798695938` PASS; `lock-court-1798695948`
+  4/0; `lua-adapter-court-1798695951` 7/0; `budget-1798695785` PASS;
+  `footprint-1798696430` `budget_verdict=yes`; all oom_kill=0, swap 0.
+- **Budget/footprint (no ceiling raises).** Authority **51,993/52,250 SLOC**
+  in 52 files (`session/mod.rs` raw 6,997/7,130; core/mod.rs 1,803); renderer
+  2,345/2,400; nested presenter 1,339/1,365; adapter Rust 12,878/12,950; Lua
+  shim 2,201/2,250 lines; client presentation 3,166/3,300; deployment
+  **71,721/72,150 SLOC**; authority unstripped 39,257,856 diagnostic /
+  stripped **4,666,760/4,692,000 B**; Lua adapter stripped 1,194,088/
+  1,220,000 B; Hyprland adapter stripped 683,912/695,800 B; deployment
+  stripped **6,544,760/6,576,000 B**; ready RSS 5,204/6,144 KiB (budget),
+  baseline 5,744/6,144 KiB (footprint); idle 0 ns/0 ctx; deps 64/70/125;
+  `prod_diagnose_bytes=1815`, `field_count=76`. Added authority business
+  code is +9 SLOC (51,984 -> 51,993), all inside the firm ceiling with 257
+  lines headroom; no new crate or dependency.
+- **Performance/quality.** No steady-state render/publication/input/control
+  path code is added; resource classes are admission bounds and checked
+  arithmetic. Full-resolution court (`resolution-court-1798695533`, 3,892 ms,
+  container peak 1,239,732,224 B, oom_kill 0) measures authority/worker/app
+  PSS, exact live snapshot bytes/budget, capture file/working/pending bytes,
+  lock/recovery and reaping at 320x240/1440p/4K/5K; all claims are Pikes-only
+  software-headless with no physical/GPU/differential/wallpaper-asset or
+  Chromium claim. Details in `docs/decisions.md` D238, `docs/evidence.md`
+  D238 and `docs/contracts.md` §133.

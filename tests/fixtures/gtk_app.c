@@ -210,6 +210,7 @@ int main(int argc, char **argv) {
     const char *log_path = NULL;
     const char *app_id = "pikes-gtk-fixture";
     const char *title = "Pikes GTK Fixture";
+    int fullscreen = 0;
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--log") == 0 && i + 1 < argc) {
             log_path = argv[++i];
@@ -217,6 +218,8 @@ int main(int argc, char **argv) {
             app_id = argv[++i];
         } else if (strcmp(argv[i], "--title") == 0 && i + 1 < argc) {
             title = argv[++i];
+        } else if (strcmp(argv[i], "--fullscreen") == 0) {
+            fullscreen = 1;
         }
     }
     if (!log_path) {
@@ -240,9 +243,14 @@ int main(int argc, char **argv) {
     GtkWidget *window = gtk_window_new(GTK_WINDOW_TOPLEVEL);
     gtk_window_set_title(GTK_WINDOW(window), title);
     gtk_window_set_decorated(GTK_WINDOW(window), FALSE);
-    gtk_window_set_resizable(GTK_WINDOW(window), FALSE);
-    gtk_window_set_default_size(GTK_WINDOW(window), 300, 220);
-    gtk_widget_set_size_request(window, 300, 220);
+    if (fullscreen) {
+        gtk_window_set_resizable(GTK_WINDOW(window), TRUE);
+        gtk_window_set_default_size(GTK_WINDOW(window), 300, 220);
+    } else {
+        gtk_window_set_resizable(GTK_WINDOW(window), FALSE);
+        gtk_window_set_default_size(GTK_WINDOW(window), 300, 220);
+        gtk_widget_set_size_request(window, 300, 220);
+    }
     g_signal_connect(window, "destroy", G_CALLBACK(gtk_main_quit), NULL);
     g_signal_connect(window, "map-event", G_CALLBACK(window_map_event), NULL);
 
@@ -290,6 +298,9 @@ int main(int argc, char **argv) {
     g_signal_connect(g_menu, "deactivate", G_CALLBACK(menu_deactivate), NULL);
 
     gtk_widget_show_all(window);
+    if (fullscreen) {
+        gtk_window_fullscreen(GTK_WINDOW(window));
+    }
     g_timeout_add(50, animation_tick, NULL);
     log_line("ready");
     gtk_main();

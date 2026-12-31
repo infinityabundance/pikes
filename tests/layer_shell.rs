@@ -353,7 +353,7 @@ fn layer_shell_handshake_configure_ack_errors_and_lifecycle() {
             false,
         )
         .expect("connect oversize");
-        bad.set_size(5000, 24);
+        bad.set_size(pikes::core::MAX_SURFACE_DIM + 1, 24);
         bad.flush().expect("flush oversize");
         let (code, msg) = bad.wait_protocol_error(T).expect("oversize error");
         assert_eq!(code, 1);

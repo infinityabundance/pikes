@@ -25,16 +25,19 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-use common::capture::{capture_raw, capture_request_json, fnv1a64, parse_ppm_p6, u64_field};
+use common::capture::{
+    capture_raw, capture_request_json, fnv1a64, parse_ppm_p6, str_field, u64_field,
+};
 use common::perf::{self, SmapsRollup};
 use common::{
-    configure_session_env, parse_wm_layout, setup_omarchy_stubs, LockFixtureClient, SessionProc,
-    WmFixtureClient,
+    configure_session_env, parse_layer_layout, parse_wm_layout, setup_omarchy_stubs, FixtureLayer,
+    LayerFixtureClient, LockFixtureClient, SessionProc, WmFixtureClient,
 };
-use pikes::core::control::{ControlCommand, InspectTarget, JsonValue};
+use pikes::core::control::{ControlAction, ControlCommand, InspectTarget, JsonValue};
 use pikes::core::{
-    capture_working_bytes, output_file_bytes, output_frame_bytes,
-    MAX_AGGREGATE_OUTPUT_SNAPSHOT_BYTES,
+    capture_payload_bytes, capture_working_bytes, default_snapshot_budget_for_output,
+    output_file_bytes, output_frame_bytes, MAX_AGGREGATE_OUTPUT_SNAPSHOT_BYTES,
+    MAX_PENDING_CAPTURE_BYTES,
 };
 use pikes::output::OutputHeader;
 use rustix::process::{kill_process, Pid, Signal};
@@ -1254,10 +1257,28 @@ fn resolution_resource_classes_and_sizes_are_checked() {
     }
     assert!(output_frame_bytes(7680, 4320).unwrap() > pikes::core::MAX_OUTPUT_FRAME_BYTES);
     assert!(pikes::core::OutputGeometry::new(7680, 4320).is_err());
-    // 5120x2880 full-output capture is an explicit independent-class rejection;
-    // the 320x240 fixture capture remains valid.
+    // Full-resolution 1440p/4K/5K client surfaces, layers and capture now fit
+    // the proportional derived bounds; arbitrary giant geometry still rejects.
+    for &(w, h) in &[(2560u32, 1440u32), (3840, 2160), (5120, 2880), (7680, 4320)] {
+        assert!(pikes::core::client_snapshot_fits(w, h), "{w}x{h} client");
+        assert!(pikes::core::SnapshotClass::Client.fits(w, h));
+    }
+    for &(w, h) in &[(2560u32, 1440u32), (3840, 2160), (5120, 2880)] {
+        assert!(pikes::core::capture_geometry_fits(w, h), "{w}x{h} capture");
+        assert!(pikes::core::SnapshotClass::Output.fits(w, h));
+    }
     assert!(pikes::core::capture_geometry_fits(FIXTURE_W, FIXTURE_H));
-    assert!(!pikes::core::capture_geometry_fits(5120, 2880));
+    assert!(!pikes::core::capture_geometry_fits(8192, 2049));
+    assert!(!pikes::core::capture_geometry_fits(7680, 4320));
+    assert!(!pikes::core::client_snapshot_fits(8192, 4097));
+    assert_eq!(
+        pikes::core::default_snapshot_budget_for_output(320, 240),
+        64 * 1024 * 1024
+    );
+    assert_eq!(
+        pikes::core::default_snapshot_budget_for_output(5120, 2880),
+        4 * output_frame_bytes(5120, 2880).unwrap() as u64
+    );
     assert!(capture_working_bytes(FIXTURE_W, FIXTURE_H).unwrap() > 0);
 }
 
@@ -1305,7 +1326,7 @@ fn resolution_accounting_court() {
         "method=authority_plus_worker_plus_external_adapters; per-role memory is conservative_aggregate_of_independently_observed_per_role_maxima over {MEMORY_SAMPLES} samples {MEMORY_SAMPLE_INTERVAL_MS}ms apart (NOT a simultaneous deployment peak); single-pass totals separately labelled sequential reads; cgroup memory.current/memory.peak reported side by side without claiming equality\n"
     ));
     summary.push_str(&format!(
-        "resource_classes=client_snapshot:{MAX_SNAPSHOT_BYTES_DISPLAY} bytes/snapshot aggregate_64MiB overrideable | output_frame:{MAX_OUTPUT_FRAME_BYTES_DISPLAY} bytes/snapshot dim:{MAX_OUTPUT_DIM_DISPLAY} aggregate_output_snapshot:{MAX_AGGREGATE_OUTPUT_SNAPSHOT_BYTES_DISPLAY} | capture:independent_4096dim_8MiBpixels\n",
+        "resource_classes=client_snapshot_envelope:{MAX_SNAPSHOT_BYTES_DISPLAY} default_budget=max(64MiB,4*output_frame)_capped_256MiB overrideable | output_frame:{MAX_OUTPUT_FRAME_BYTES_DISPLAY} bytes/snapshot dim:{MAX_OUTPUT_DIM_DISPLAY} aggregate_output_snapshot:{MAX_AGGREGATE_OUTPUT_SNAPSHOT_BYTES_DISPLAY} | capture:derived_dim_8192_pixels_16777216_file_50331712_working_117440576_pending_201326592\n",
         MAX_SNAPSHOT_BYTES_DISPLAY = pikes::core::MAX_SNAPSHOT_BYTES,
         MAX_OUTPUT_FRAME_BYTES_DISPLAY = pikes::core::MAX_OUTPUT_FRAME_BYTES,
         MAX_OUTPUT_DIM_DISPLAY = pikes::core::MAX_OUTPUT_DIM,
@@ -1408,7 +1429,7 @@ fn resolution_accounting_court() {
             m.output_file_bytes_expected,
             output_file_bytes(m.width, m.height).unwrap() as u64
         );
-        assert!(m.client_snapshot_bytes <= 8 * 1024 * 1024);
+        assert!(m.client_snapshot_bytes <= pikes::core::MAX_SNAPSHOT_BYTES as u64);
         assert!(m.output_snapshot_bytes <= MAX_AGGREGATE_OUTPUT_SNAPSHOT_BYTES);
         assert_eq!(
             m.snapshot_bytes,
@@ -1424,7 +1445,7 @@ fn resolution_accounting_court() {
         );
         assert!(m.lock_ok);
         assert!(m.lock_output_snapshot_bytes >= 2 * m.output_frame_bytes);
-        assert!(m.lock_client_snapshot_bytes <= 8 * 1024 * 1024);
+        assert!(m.lock_client_snapshot_bytes <= pikes::core::MAX_SNAPSHOT_BYTES as u64);
         assert_eq!(m.lock_released_output_snapshot_bytes, 0);
         assert!(m.hybrid_geometry_verified);
 
@@ -1541,6 +1562,1222 @@ fn resolution_accounting_court() {
         fs::write(&human_path, &human).expect("write resolution human artifact");
         println!("resolution-accounting artifact: {}", summary_path.display());
     }
+    println!("{summary}");
+    println!("{human}");
+}
+
+// ---------------------------------------------------------------------------
+// D238 full-resolution real applications, layers and capture court.
+// ---------------------------------------------------------------------------
+
+const FULLRES_RESOLUTIONS: &[(u32, u32)] = &[(320, 240), (2560, 1440), (3840, 2160), (5120, 2880)];
+const FULLRES_WALLPAPER_COLOR: [u8; 4] = [0x10, 0x20, 0x30, 0xFF];
+const FULLRES_OVERLAY_COLOR: [u8; 4] = [0xC0, 0x30, 0x40, 0xFF];
+const FULLRES_FIXTURE_A: [u8; 4] = [0x22, 0x44, 0x66, 0xFF];
+const FULLRES_FIXTURE_B: [u8; 4] = [0x66, 0x44, 0x22, 0xFF];
+const FULLRES_FIXTURE_C: [u8; 4] = [0x33, 0x77, 0x55, 0xFF];
+const FULLRES_FIXTURE_D: [u8; 4] = [0x55, 0x33, 0x77, 0xFF];
+const FULLRES_GTK_APP_ID: &str = "pikes.fullres.gtk";
+const FULLRES_QT_APP_ID: &str = "pikes-qt-fixture";
+const FULLRES_FOOT_APP_ID: &str = "pikes.fullres.foot";
+const FULLRES_OVERLAY_SIZE: u32 = 64;
+const GTK_APP_SRC: &str = include_str!("fixtures/gtk_app.c");
+const QT_APP_SRC: &str = include_str!("fixtures/qt_app.cpp");
+
+fn pkg_flags(package: &str, mode: &str) -> Vec<String> {
+    let output = Command::new("pkg-config")
+        .args([mode, package])
+        .output()
+        .unwrap_or_else(|e| panic!("run pkg-config {mode} {package}: {e}"));
+    assert!(
+        output.status.success(),
+        "pkg-config {mode} {package} failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8_lossy(&output.stdout)
+        .split_whitespace()
+        .map(str::to_string)
+        .collect()
+}
+
+fn compile_fullres_fixture(
+    dir: &Path,
+    source_name: &str,
+    source: &str,
+    binary_name: &str,
+    compiler: &str,
+    package: &str,
+    extra: &[&str],
+) -> PathBuf {
+    fs::create_dir_all(dir).expect("create fullres fixture dir");
+    let source_path = dir.join(source_name);
+    let binary_path = dir.join(binary_name);
+    fs::write(&source_path, source).expect("write fullres fixture source");
+    let mut args = vec![
+        "-O2".to_string(),
+        "-Wall".to_string(),
+        "-Wextra".to_string(),
+    ];
+    args.extend(extra.iter().map(|flag| flag.to_string()));
+    args.push("-o".to_string());
+    args.push(binary_path.to_string_lossy().into_owned());
+    args.push(source_path.to_string_lossy().into_owned());
+    args.extend(pkg_flags(package, "--cflags"));
+    args.extend(pkg_flags(package, "--libs"));
+    let output = Command::new(compiler)
+        .args(&args)
+        .env("TMPDIR", dir)
+        .output()
+        .unwrap_or_else(|e| panic!("spawn {compiler}: {e}"));
+    assert!(
+        output.status.success(),
+        "{compiler} fixture compile failed for {package}:\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    binary_path
+}
+
+#[derive(Clone, Copy)]
+enum FullResKind {
+    Gtk,
+    Qt,
+    Foot,
+}
+
+struct FullResApp {
+    child: Child,
+    pid: u32,
+    log_path: PathBuf,
+    err_path: PathBuf,
+    reaped: bool,
+}
+
+impl FullResApp {
+    fn spawn(
+        sess: &SessionProc,
+        binary: &Path,
+        name: &str,
+        app_id: &str,
+        kind: FullResKind,
+        fullscreen: bool,
+    ) -> Self {
+        let runtime = &sess.runtime_dir;
+        let home = runtime.join(format!("fullres-app-{name}"));
+        let config = home.join("config");
+        let cache = home.join("cache");
+        let data = home.join("data");
+        for dir in [&home, &config, &cache, &data] {
+            fs::create_dir_all(dir).expect("create fullres app dir");
+        }
+        let log_path = runtime.join(format!("fullres-{name}.log"));
+        let out_path = runtime.join(format!("fullres-{name}.out"));
+        let err_path = runtime.join(format!("fullres-{name}.err"));
+        let out_file = File::create(&out_path).expect("create fullres app stdout");
+        let err_file = File::create(&err_path).expect("create fullres app stderr");
+        let display = sess
+            .socket_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("wayland-0")
+            .to_string();
+        let mut cmd = Command::new(binary);
+        match kind {
+            FullResKind::Gtk => {
+                cmd.arg("--log")
+                    .arg(&log_path)
+                    .arg("--app-id")
+                    .arg(app_id)
+                    .arg("--title")
+                    .arg("Pikes FullRes GTK");
+                if fullscreen {
+                    cmd.arg("--fullscreen");
+                }
+            }
+            FullResKind::Qt => {
+                cmd.arg("--log").arg(&log_path);
+                if fullscreen {
+                    cmd.arg("--fullscreen");
+                }
+            }
+            FullResKind::Foot => {
+                cmd.args([
+                    "-a",
+                    app_id,
+                    "-o",
+                    "font=DejaVu Sans Mono:size=8",
+                    "-o",
+                    "pad=0x0",
+                    "-o",
+                    "csd.preferred=none",
+                    "-w",
+                    "180x120",
+                    "/bin/sh",
+                    "-c",
+                    "sleep 120",
+                ]);
+            }
+        }
+        cmd.env_clear()
+            .env(
+                "PATH",
+                "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+            )
+            .env("HOME", &home)
+            .env("XDG_RUNTIME_DIR", runtime)
+            .env("XDG_CONFIG_HOME", &config)
+            .env("XDG_CACHE_HOME", &cache)
+            .env("XDG_DATA_HOME", &data)
+            .env("WAYLAND_DISPLAY", &display)
+            .env("XDG_SESSION_TYPE", "wayland")
+            .env("LANG", "C.UTF-8")
+            .env("LC_ALL", "C.UTF-8")
+            .env("TMPDIR", "/tmp")
+            .env("TERM", "xterm-256color")
+            .stdin(Stdio::null())
+            .stdout(Stdio::from(out_file))
+            .stderr(Stdio::from(err_file));
+        match kind {
+            FullResKind::Gtk => {
+                cmd.env("GDK_BACKEND", "wayland")
+                    .env("GDK_GL", "disable")
+                    .env("GDK_SCALE", "1")
+                    .env("NO_AT_BRIDGE", "1");
+            }
+            FullResKind::Qt => {
+                cmd.env("QT_QPA_PLATFORM", "wayland")
+                    .env("QT_WAYLAND_DISABLE_WINDOWDECORATION", "1")
+                    .env("QT_QUICK_BACKEND", "software")
+                    .env("QT_OPENGL", "software")
+                    .env("QT_SCALE_FACTOR", "1")
+                    .env("QT_LOGGING_RULES", "*.debug=false");
+            }
+            FullResKind::Foot => {}
+        }
+        let child = cmd
+            .spawn()
+            .unwrap_or_else(|e| panic!("spawn fullres {name} ({}): {e}", binary.display()));
+        let pid = child.id();
+        Self {
+            child,
+            pid,
+            log_path,
+            err_path,
+            reaped: false,
+        }
+    }
+
+    fn log_text(&self) -> String {
+        fs::read_to_string(&self.log_path).unwrap_or_default()
+    }
+
+    fn err_text(&self) -> String {
+        fs::read_to_string(&self.err_path).unwrap_or_default()
+    }
+
+    fn alive(&mut self) -> bool {
+        !self.reaped && matches!(self.child.try_wait(), Ok(None))
+    }
+
+    fn terminate(&mut self) {
+        terminate_child_tree(&mut self.child, self.pid, &mut self.reaped);
+    }
+}
+
+impl Drop for FullResApp {
+    fn drop(&mut self) {
+        if !self.reaped {
+            terminate_child_tree(&mut self.child, self.pid, &mut self.reaped);
+        }
+    }
+}
+
+fn wait_app_log(app: &mut FullResApp, needle: &str, what: &str) {
+    let deadline = Instant::now() + APP_T;
+    loop {
+        if app.log_text().lines().any(|line| line == needle) {
+            return;
+        }
+        if !app.alive() {
+            panic!(
+                "{what}: app exited; log={:?} err={:?}",
+                bounded(&app.log_text()),
+                bounded(&app.err_text())
+            );
+        }
+        if Instant::now() >= deadline {
+            panic!(
+                "{what}: timeout; log={:?} err={:?}",
+                bounded(&app.log_text()),
+                bounded(&app.err_text())
+            );
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn pss_tree_kib(root: u32) -> u64 {
+    let mut pids = vec![root];
+    pids.extend(all_descendants(root));
+    pids.sort_unstable();
+    pids.dedup();
+    pids.into_iter()
+        .filter_map(try_read_smaps)
+        .map(|rollup| rollup.pss_kib)
+        .fold(0u64, u64::saturating_add)
+}
+
+fn window_by_app_id(sess: &SessionProc, app_id: &str) -> Option<JsonValue> {
+    inspect_workspace(sess)
+        .field("windows")
+        .and_then(JsonValue::as_array)
+        .and_then(|windows| {
+            windows
+                .iter()
+                .find(|window| window.field("app_id").and_then(JsonValue::as_str) == Some(app_id))
+        })
+        .cloned()
+}
+
+fn wait_window_cond<F: FnMut(&JsonValue) -> bool>(
+    sess: &SessionProc,
+    app_id: &str,
+    timeout: Duration,
+    what: &str,
+    mut pred: F,
+) -> JsonValue {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Some(entry) = window_by_app_id(sess, app_id) {
+            if pred(&entry) {
+                return entry;
+            }
+        }
+        if Instant::now() >= deadline {
+            panic!(
+                "timeout waiting for {what} ({app_id}); workspace={:?}",
+                inspect_workspace(sess)
+            );
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn wait_window_gone(sess: &SessionProc, app_id: &str, what: &str) {
+    let deadline = Instant::now() + APP_T;
+    loop {
+        if window_by_app_id(sess, app_id).is_none() {
+            wait_quiet(sess, what);
+            return;
+        }
+        if Instant::now() >= deadline {
+            panic!("timeout waiting for {what} ({app_id} gone)");
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn wait_client_live(sess: &SessionProc, expected: u64, what: &str) {
+    sess.wait_status(
+        |s| {
+            s.get("client_live_snapshot_bytes")
+                .and_then(|v| v.parse::<u64>().ok())
+                == Some(expected)
+        },
+        APP_T,
+        what,
+    );
+}
+
+fn apply_control_action(sess: &SessionProc, action: ControlAction, what: &str) -> JsonValue {
+    let workspace = inspect_workspace(sess);
+    let response = sess.control_cmd(&ControlCommand::Apply {
+        action,
+        expected_layout_generation: u64_field(&workspace, "layout_generation"),
+        expected_session_id: str_field(&workspace, "authority_session_id").to_string(),
+    });
+    assert!(
+        response.field("ok").and_then(JsonValue::as_bool) == Some(true),
+        "{what}: apply failed: {response:?}"
+    );
+    wait_quiet(sess, what);
+    response
+}
+
+fn verify_fullres_capture(
+    sess: &SessionProc,
+    window_id: u64,
+    width: u32,
+    height: u32,
+    expected_rgb: Option<[u8; 3]>,
+    what: &str,
+) -> (u64, u64) {
+    let reply = capture_raw(
+        &sess.runtime_dir,
+        &capture_request_json(window_id, None, None),
+    );
+    assert!(
+        reply.value.field("ok").and_then(JsonValue::as_bool) == Some(true),
+        "{what}: capture failed: {}",
+        bounded(&reply.raw)
+    );
+    let image = reply.image.as_ref().expect("capture image fd missing");
+    let (w, h, rgb) = parse_ppm_p6(image)
+        .map_err(|e| format!("{what}: ppm: {e}"))
+        .expect("ppm");
+    assert_eq!((w, h), (width, height), "{what}: capture dimensions");
+    assert_eq!(u64_field(&reply.value, "width"), u64::from(w));
+    assert_eq!(u64_field(&reply.value, "height"), u64::from(h));
+    assert_eq!(u64_field(&reply.value, "image_bytes"), image.len() as u64);
+    assert_eq!(
+        str_field(&reply.value, "image_hash"),
+        format!("{:016x}", fnv1a64(image))
+    );
+    assert_eq!(rgb.len(), (w as usize) * (h as usize) * 3);
+    assert!(image.len() <= pikes::core::MAX_CAPTURE_FILE_BYTES);
+    if let Some(expected) = expected_rgb {
+        let (sx, sy) = (250u32.min(w - 1), 160u32.min(h - 1));
+        let idx = ((sy as usize) * w as usize + sx as usize) * 3;
+        if rgb[idx..idx + 3] != expected {
+            let mut first = None;
+            let mut count = 0u64;
+            for y in 0..h {
+                for x in 0..w {
+                    let i = ((y as usize) * w as usize + x as usize) * 3;
+                    if rgb[i..i + 3] == expected {
+                        count += 1;
+                        if first.is_none() {
+                            first = Some((x, y));
+                        }
+                    }
+                }
+            }
+            panic!(
+                "{what}: capture pixel at ({sx},{sy}) = {:?} != {expected:?}; expected count={count} first={first:?}",
+                &rgb[idx..idx + 3]
+            );
+        }
+    }
+    (image.len() as u64, u64::from(w) * u64::from(h) * 3)
+}
+
+fn wait_frame_pixel_at(
+    sess: &SessionProc,
+    width: u32,
+    height: u32,
+    x: u32,
+    y: u32,
+    expected: [u8; 4],
+    what: &str,
+) -> (OutputHeader, Vec<u8>) {
+    let deadline = Instant::now() + T;
+    loop {
+        if let Some((header, pixels)) = sess.read_output() {
+            if header.width == width
+                && header.height == height
+                && pixels.len() == (width as usize) * (height as usize) * 4
+                && pixel_at(&pixels, width, x, y) == Some(expected)
+            {
+                return (header, pixels);
+            }
+        }
+        if Instant::now() >= deadline {
+            panic!("timeout waiting for full-resolution frame {what}");
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn wait_full_frame_pixel(
+    sess: &SessionProc,
+    width: u32,
+    height: u32,
+    expected: [u8; 4],
+    what: &str,
+) -> (OutputHeader, Vec<u8>) {
+    let deadline = Instant::now() + T;
+    loop {
+        if let Some((header, pixels)) = sess.read_output() {
+            if header.width == width
+                && header.height == height
+                && pixels.len() == (width as usize) * (height as usize) * 4
+                && pixel_at(&pixels, width, 0, 0) == Some(expected)
+                && pixel_at(&pixels, width, width / 2, height / 2) == Some(expected)
+                && pixel_at(&pixels, width, width - 1, height - 1) == Some(expected)
+            {
+                return (header, pixels);
+            }
+        }
+        if Instant::now() >= deadline {
+            panic!("timeout waiting for full-resolution frame {what}");
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+struct FullResMeasurement {
+    width: u32,
+    height: u32,
+    budget_bytes: u64,
+    output_frame_bytes: u64,
+    output_file_bytes: u64,
+    full_surface_bytes: u64,
+    aggregate_live_snapshot_bytes: u64,
+    multi_partial_live_snapshot_bytes: u64,
+    overlay_partial_bytes: u64,
+    capture_file_bytes: u64,
+    capture_working_bytes: u64,
+    capture_pending_metadata_bytes: u64,
+    capture_pending_budget_bytes: u64,
+    capture_gtk_ok: bool,
+    capture_qt_ok: bool,
+    capture_foot_ok: bool,
+    gtk_fullscreen: bool,
+    qt_fullscreen: bool,
+    foot_fullscreen: bool,
+    wallpaper_layer_ok: bool,
+    overlay_layer_ok: bool,
+    multi_tiled_ok: bool,
+    transitions_ok: bool,
+    aggregate_rejected: bool,
+    aggregate_rejection_expected: bool,
+    lock_ok: bool,
+    recovery_ok: bool,
+    connection_preserved: bool,
+    app_gtk_pss_kib: u64,
+    app_qt_pss_kib: u64,
+    app_foot_pss_kib: u64,
+    steady_authority_pss_kib: u64,
+    steady_worker_pss_kib: u64,
+    recovery_worker_pss_kib: u64,
+    cgroup_current_before: u64,
+    cgroup_current_after: u64,
+    cgroup_peak_before: u64,
+    cgroup_peak_after: u64,
+    recovery_cgroup_peak: u64,
+    oom_kill_before: u64,
+    oom_kill_after: u64,
+    all_reaped: bool,
+    duration_ms: u64,
+}
+
+fn measure_full_resolution(
+    width: u32,
+    height: u32,
+    gtk_bin: &Path,
+    qt_bin: &Path,
+    controller_specs: &[String],
+    capture_controllers: &[PathBuf],
+) -> Result<FullResMeasurement, String> {
+    let started = Instant::now();
+    let frame = output_frame_bytes(width, height).ok_or("frame bytes overflow")? as u64;
+    let file_bytes = output_file_bytes(width, height).ok_or("output file bytes overflow")? as u64;
+    let budget = default_snapshot_budget_for_output(width, height);
+    let overlay_size = FULLRES_OVERLAY_SIZE.min(width).min(height);
+    let overlay_bytes = u64::from(overlay_size) * u64::from(overlay_size) * 4;
+    let cgroup_before = read_cgroup_memory();
+    let mut sess = SessionProc::launch_wm_with_output_size_input_controllers_and_capture(
+        1000,
+        3000,
+        width,
+        height,
+        controller_specs,
+        capture_controllers,
+    );
+    sess.wait_epoch_running(1, T);
+    let status = wait_quiet(&sess, "fullres session quiet startup");
+    if status.get("output_size") != Some(&format!("{width}x{height}")) {
+        return Err(format!(
+            "output_size mismatch: {:?}",
+            status.get("output_size")
+        ));
+    }
+    if sess.val_u64("snapshot_budget_bytes") != budget {
+        return Err(format!(
+            "budget mismatch: {} != {budget}",
+            sess.val_u64("snapshot_budget_bytes")
+        ));
+    }
+    let authority_pid = sess.pid;
+    let mut max_authority_pss = try_read_smaps(authority_pid)
+        .map(|r| r.pss_kib)
+        .unwrap_or(0);
+    let mut max_worker_pss = try_read_smaps(sess.worker_pid())
+        .map(|r| r.pss_kib)
+        .unwrap_or(0);
+    let mut sample_steady = || {
+        max_authority_pss = max_authority_pss.max(
+            try_read_smaps(authority_pid)
+                .map(|r| r.pss_kib)
+                .unwrap_or(0),
+        );
+        max_worker_pss = max_worker_pss.max(
+            try_read_smaps(sess.worker_pid())
+                .map(|r| r.pss_kib)
+                .unwrap_or(0),
+        );
+    };
+
+    // Full-resolution wallpaper layer surface at output size.
+    let mut wallpaper = LayerFixtureClient::connect(
+        &sess.socket_path,
+        FixtureLayer::Background,
+        "pikes.wallpaper",
+        false,
+    )
+    .map_err(|e| format!("wallpaper connect: {e}"))?;
+    wallpaper.set_anchor(1 | 2 | 4 | 8);
+    wallpaper.set_size(0, 0);
+    wallpaper.set_exclusive_zone(0);
+    wallpaper.set_keyboard_interactivity(0);
+    let wallpaper_cfg = wallpaper
+        .handshake(T)
+        .map_err(|e| format!("wallpaper handshake: {e}"))?;
+    if (wallpaper_cfg.width, wallpaper_cfg.height) != (width, height) {
+        return Err(format!(
+            "wallpaper configure {}x{} != {width}x{height}",
+            wallpaper_cfg.width, wallpaper_cfg.height
+        ));
+    }
+    wallpaper
+        .commit_solid(FULLRES_WALLPAPER_COLOR, width, height, T)
+        .map_err(|e| format!("wallpaper commit: {e}"))?;
+    wait_quiet(&sess, "wallpaper mapped");
+    let layer_status = sess.status();
+    let layer_layout =
+        parse_layer_layout(&layer_status).map_err(|e| format!("layer layout: {e}"))?;
+    let wallpaper_layer_ok = layer_layout
+        .iter()
+        .any(|entry| entry.mapped && entry.width == width && entry.height == height);
+    if !wallpaper_layer_ok || sess.val_u64("client_live_snapshot_bytes") != frame {
+        return Err(format!(
+            "wallpaper layer/accounting mismatch: live={} frame={frame}",
+            sess.val_u64("client_live_snapshot_bytes")
+        ));
+    }
+
+    // Real GTK3 full-screen application.
+    let (gtk_pss, gtk_pid, gtk_capture_file_bytes) = {
+        let mut app = FullResApp::spawn(
+            &sess,
+            gtk_bin,
+            "gtk",
+            FULLRES_GTK_APP_ID,
+            FullResKind::Gtk,
+            true,
+        );
+        wait_app_log(&mut app, "ready", "GTK fullscreen ready");
+        let gtk_entry = wait_window_cond(
+            &sess,
+            FULLRES_GTK_APP_ID,
+            APP_T,
+            "GTK fullscreen surface",
+            |w| {
+                w.field("fullscreen").and_then(JsonValue::as_bool) == Some(true)
+                    && w.field("src_width").and_then(JsonValue::as_u64) == Some(u64::from(width))
+                    && w.field("src_height").and_then(JsonValue::as_u64) == Some(u64::from(height))
+            },
+        );
+        wait_quiet(&sess, "GTK fullscreen steady");
+        let window_id = u64_field(&gtk_entry, "window_id");
+        let (cap_bytes, _) = verify_fullres_capture(
+            &sess,
+            window_id,
+            width,
+            height,
+            Some([51, 51, 51]),
+            "GTK fullscreen capture",
+        );
+        assert!(cap_bytes > 0);
+        let app_pss = pss_tree_kib(app.pid);
+        let app_pid = app.pid;
+        sample_steady();
+        app.terminate();
+        wait_window_gone(&sess, FULLRES_GTK_APP_ID, "GTK fullscreen closed");
+        wait_client_live(&sess, frame, "GTK snapshot released");
+        (app_pss, app_pid, cap_bytes)
+    };
+
+    // Real Qt6 full-screen application.
+    let (qt_pss, qt_pid, qt_capture_file_bytes) = {
+        let mut app = FullResApp::spawn(
+            &sess,
+            qt_bin,
+            "qt",
+            FULLRES_QT_APP_ID,
+            FullResKind::Qt,
+            true,
+        );
+        wait_app_log(&mut app, "qt-ready", "Qt fullscreen ready");
+        let qt_entry = wait_window_cond(
+            &sess,
+            FULLRES_QT_APP_ID,
+            APP_T,
+            "Qt fullscreen surface",
+            |w| {
+                w.field("fullscreen").and_then(JsonValue::as_bool) == Some(true)
+                    && w.field("src_width").and_then(JsonValue::as_u64) == Some(u64::from(width))
+                    && w.field("src_height").and_then(JsonValue::as_u64) == Some(u64::from(height))
+            },
+        );
+        wait_quiet(&sess, "Qt fullscreen steady");
+        let window_id = u64_field(&qt_entry, "window_id");
+        let (cap_bytes, _) = verify_fullres_capture(
+            &sess,
+            window_id,
+            width,
+            height,
+            Some([60, 60, 60]),
+            "Qt fullscreen capture",
+        );
+        assert!(cap_bytes > 0);
+        let app_pss = pss_tree_kib(app.pid);
+        let app_pid = app.pid;
+        sample_steady();
+        app.terminate();
+        wait_window_gone(&sess, FULLRES_QT_APP_ID, "Qt fullscreen closed");
+        wait_client_live(&sess, frame, "Qt snapshot released");
+        (app_pss, app_pid, cap_bytes)
+    };
+
+    // Real foot full-screen via the WM fullscreen transition.
+    let (foot_pss, foot_pid, foot_capture_file_bytes) = {
+        let mut app = FullResApp::spawn(
+            &sess,
+            Path::new("/usr/bin/foot"),
+            "foot",
+            FULLRES_FOOT_APP_ID,
+            FullResKind::Foot,
+            false,
+        );
+        let foot_entry =
+            wait_window_cond(&sess, FULLRES_FOOT_APP_ID, APP_T, "foot window", |_| true);
+        let window_id = u64_field(&foot_entry, "window_id");
+        apply_control_action(
+            &sess,
+            ControlAction::ToggleFullscreen { window_id },
+            "foot fullscreen transition",
+        );
+        let foot_entry = wait_window_cond(
+            &sess,
+            FULLRES_FOOT_APP_ID,
+            APP_T,
+            "foot fullscreen surface",
+            |w| {
+                w.field("fullscreen").and_then(JsonValue::as_bool) == Some(true)
+                    && w.field("src_width").and_then(JsonValue::as_u64) == Some(u64::from(width))
+                    && w.field("src_height").and_then(JsonValue::as_u64) == Some(u64::from(height))
+            },
+        );
+        wait_quiet(&sess, "foot fullscreen steady");
+        let (cap_bytes, _) = verify_fullres_capture(
+            &sess,
+            u64_field(&foot_entry, "window_id"),
+            width,
+            height,
+            None,
+            "foot fullscreen capture",
+        );
+        assert!(cap_bytes > 0);
+        let app_pss = pss_tree_kib(app.pid);
+        let app_pid = app.pid;
+        sample_steady();
+        app.terminate();
+        wait_window_gone(&sess, FULLRES_FOOT_APP_ID, "foot closed");
+        wait_client_live(&sess, frame, "foot snapshot released");
+        (app_pss, app_pid, cap_bytes)
+    };
+
+    // Worker SIGKILL recovery preserving a full-resolution frame and client.
+    let mut recovery_client = WmFixtureClient::connect(&sess.socket_path, false)
+        .map_err(|e| format!("recovery client: {e}"))?;
+    recovery_client.set_app_id("pikes.fullres.recovery");
+    recovery_client
+        .commit_solid(FULLRES_FIXTURE_A, width, height, T)
+        .map_err(|e| format!("recovery commit A: {e}"))?;
+    let rec_entry = wait_window_cond(
+        &sess,
+        "pikes.fullres.recovery",
+        APP_T,
+        "recovery window",
+        |w| {
+            w.field("src_width").and_then(JsonValue::as_u64) == Some(u64::from(width))
+                && w.field("src_height").and_then(JsonValue::as_u64) == Some(u64::from(height))
+        },
+    );
+    let rec_key = str_field(&rec_entry, "key").to_string();
+    let rec_connection = rec_key.split(':').next().unwrap_or("").to_string();
+    wait_full_frame_pixel(&sess, width, height, FULLRES_FIXTURE_A, "recovery A");
+    wait_quiet(&sess, "recovery steady before kill");
+    let epoch_before = sess.epoch();
+    let accepted_before = sess.status()["accepted_connections"].clone();
+    sess.kill_worker(Signal::KILL);
+    sess.wait_status(
+        |s| {
+            s.get("phase").is_some_and(|v| v == "running")
+                && s.get("epoch")
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .is_some_and(|v| v > epoch_before)
+                && s.get("restoring").is_some_and(|v| v == "0")
+                && s.get("in_flight").is_some_and(|v| v == "0")
+                && s.get("pending_callbacks").is_some_and(|v| v == "0")
+        },
+        T,
+        "fullres worker recovery",
+    );
+    let epoch_after = sess.epoch();
+    wait_full_frame_pixel(&sess, width, height, FULLRES_FIXTURE_A, "recovered A");
+    recovery_client
+        .commit_solid(FULLRES_FIXTURE_B, width, height, T)
+        .map_err(|e| format!("recovery commit B: {e}"))?;
+    let (header_b, _) =
+        wait_full_frame_pixel(&sess, width, height, FULLRES_FIXTURE_B, "recovered B");
+    let recovery_ok = header_b.epoch >= epoch_after;
+    let recovery_status = sess.status();
+    let connection_preserved = recovery_status
+        .get("active_connection_ids")
+        .is_some_and(|ids| ids.split(',').any(|id| id == rec_connection))
+        && recovery_status.get("accepted_connections") == Some(&accepted_before);
+    let recovery_worker_pss_kib = try_read_smaps(sess.worker_pid())
+        .map(|r| r.pss_kib)
+        .unwrap_or(0);
+    let recovery_cgroup_peak = read_cgroup_memory().peak;
+    drop(recovery_client);
+    wait_quiet(&sess, "recovery client closed");
+    wait_client_live(&sess, frame, "recovery snapshot released");
+
+    // Multiple tiled windows, overlapping overlay layer, transitions and
+    // aggregate budget accounting.
+    let mut overlay = LayerFixtureClient::connect(
+        &sess.socket_path,
+        FixtureLayer::Overlay,
+        "pikes.overlay",
+        false,
+    )
+    .map_err(|e| format!("overlay connect: {e}"))?;
+    overlay.set_anchor(1 | 4);
+    overlay.set_size(overlay_size, overlay_size);
+    overlay.set_exclusive_zone(0);
+    overlay.set_keyboard_interactivity(0);
+    let overlay_cfg = overlay
+        .handshake(T)
+        .map_err(|e| format!("overlay handshake: {e}"))?;
+    let overlay_layer_ok = (overlay_cfg.width, overlay_cfg.height) == (overlay_size, overlay_size);
+    overlay
+        .commit_solid(FULLRES_OVERLAY_COLOR, overlay_size, overlay_size, T)
+        .map_err(|e| format!("overlay commit: {e}"))?;
+    wait_client_live(&sess, frame + overlay_bytes, "overlay partial layer live");
+    let mut a =
+        WmFixtureClient::connect(&sess.socket_path, false).map_err(|e| format!("A: {e}"))?;
+    a.set_app_id("pikes.fullres.a");
+    a.commit_solid(FULLRES_FIXTURE_A, width, height, T)
+        .map_err(|e| format!("A commit: {e}"))?;
+    wait_window_cond(
+        &sess,
+        "pikes.fullres.a",
+        APP_T,
+        "A full-size surface",
+        |w| {
+            w.field("src_width").and_then(JsonValue::as_u64) == Some(u64::from(width))
+                && w.field("src_height").and_then(JsonValue::as_u64) == Some(u64::from(height))
+        },
+    );
+    let mut b =
+        WmFixtureClient::connect(&sess.socket_path, false).map_err(|e| format!("B: {e}"))?;
+    b.set_app_id("pikes.fullres.b");
+    b.commit_solid(FULLRES_FIXTURE_B, width, height, T)
+        .map_err(|e| format!("B commit: {e}"))?;
+    wait_window_cond(
+        &sess,
+        "pikes.fullres.b",
+        APP_T,
+        "B full-size surface",
+        |w| {
+            w.field("src_width").and_then(JsonValue::as_u64) == Some(u64::from(width))
+                && w.field("src_height").and_then(JsonValue::as_u64) == Some(u64::from(height))
+        },
+    );
+    wait_quiet(&sess, "multi window steady");
+    let multi_partial_live = sess.val_u64("client_live_snapshot_bytes");
+    let multi_expected = 3 * frame + overlay_bytes;
+    if multi_partial_live != multi_expected {
+        return Err(format!(
+            "multi-window live accounting {multi_partial_live} != {multi_expected}"
+        ));
+    }
+    let a_entry = window_by_app_id(&sess, "pikes.fullres.a").ok_or("A missing")?;
+    let b_entry = window_by_app_id(&sess, "pikes.fullres.b").ok_or("B missing")?;
+    let a_w = u64_field(&a_entry, "width");
+    let b_w = u64_field(&b_entry, "width");
+    let multi_tiled_ok = a_w > 0 && b_w > 0 && a_w < u64::from(width) && b_w < u64::from(width);
+    // Overlay layer sits above the tiled windows at the top-left and is
+    // simultaneously visible over the full-resolution surfaces.
+    let _ = wait_frame_pixel_at(
+        &sess,
+        width,
+        height,
+        10,
+        10,
+        FULLRES_OVERLAY_COLOR,
+        "overlay top-left",
+    );
+    let cfg_before = a.toplevel_configures().len();
+    a.set_maximized_request();
+    wait_window_cond(&sess, "pikes.fullres.a", APP_T, "A maximized", |w| {
+        w.field("fullscreen").and_then(JsonValue::as_bool) == Some(true)
+            && w.field("width").and_then(JsonValue::as_u64).unwrap_or(0) > a_w
+    });
+    let _ = a.wait_toplevel_configure_count(cfg_before + 1, T);
+    let cfg_mid = a.toplevel_configures().len();
+    a.unset_maximized_request();
+    wait_window_cond(&sess, "pikes.fullres.a", APP_T, "A unmaximized", |w| {
+        w.field("fullscreen").and_then(JsonValue::as_bool) == Some(false)
+    });
+    let _ = a.wait_toplevel_configure_count(cfg_mid + 1, T);
+    let cfg_pre_full = a.toplevel_configures().len();
+    a.set_fullscreen_request();
+    wait_window_cond(&sess, "pikes.fullres.a", APP_T, "A fullscreen", |w| {
+        w.field("fullscreen").and_then(JsonValue::as_bool) == Some(true)
+            && w.field("width").and_then(JsonValue::as_u64) == Some(u64::from(width))
+            && w.field("height").and_then(JsonValue::as_u64) == Some(u64::from(height))
+    });
+    let _ = a.wait_toplevel_configure_count(cfg_pre_full + 1, T);
+    let cfg_pre_unfull = a.toplevel_configures().len();
+    a.unset_fullscreen_request();
+    wait_window_cond(&sess, "pikes.fullres.a", APP_T, "A unfullscreen", |w| {
+        w.field("fullscreen").and_then(JsonValue::as_bool) == Some(false)
+    });
+    let _ = a.wait_toplevel_configure_count(cfg_pre_unfull + 1, T);
+    wait_quiet(&sess, "transitions steady");
+    let transitions_ok = cfg_mid > cfg_before
+        && cfg_pre_full > cfg_mid
+        && cfg_pre_unfull > cfg_pre_full
+        && a.toplevel_configures().len() > cfg_pre_unfull;
+    // Destroy the overlay layer, then admit the fourth full-size surface.
+    overlay
+        .destroy_surface()
+        .map_err(|e| format!("overlay destroy: {e}"))?;
+    drop(overlay);
+    wait_client_live(&sess, 3 * frame, "overlay released");
+    let mut c =
+        WmFixtureClient::connect(&sess.socket_path, false).map_err(|e| format!("C: {e}"))?;
+    c.set_app_id("pikes.fullres.c");
+    c.commit_solid(FULLRES_FIXTURE_C, width, height, T)
+        .map_err(|e| format!("C commit: {e}"))?;
+    wait_window_cond(
+        &sess,
+        "pikes.fullres.c",
+        APP_T,
+        "C full-size surface",
+        |w| {
+            w.field("src_width").and_then(JsonValue::as_u64) == Some(u64::from(width))
+                && w.field("src_height").and_then(JsonValue::as_u64) == Some(u64::from(height))
+        },
+    );
+    wait_quiet(&sess, "four full-size surfaces steady");
+    let aggregate_live = sess.val_u64("client_live_snapshot_bytes");
+    if aggregate_live != 4 * frame {
+        return Err(format!("aggregate live {aggregate_live} != {}", 4 * frame));
+    }
+    sample_steady();
+    let rejected_before = sess.val_u64("rejected_commits");
+    let mut d =
+        WmFixtureClient::connect(&sess.socket_path, false).map_err(|e| format!("D: {e}"))?;
+    d.set_app_id("pikes.fullres.d");
+    d.commit_solid(FULLRES_FIXTURE_D, width, height, T)
+        .map_err(|e| format!("D commit: {e}"))?;
+    wait_quiet(&sess, "fifth full-size surface handled");
+    let aggregate_rejection_expected = budget < 5 * frame;
+    let rejected_after = sess.val_u64("rejected_commits");
+    let aggregate_rejected = rejected_after > rejected_before;
+    if aggregate_rejection_expected != aggregate_rejected {
+        return Err(format!(
+            "aggregate rejection {aggregate_rejected} != expected {aggregate_rejection_expected} (budget={budget} frame={frame})"
+        ));
+    }
+    let live_after_d = sess.val_u64("client_live_snapshot_bytes");
+    if aggregate_rejection_expected {
+        if live_after_d != aggregate_live {
+            return Err(format!(
+                "rejected surface changed live bytes {live_after_d}"
+            ));
+        }
+    } else if live_after_d != 5 * frame {
+        return Err(format!(
+            "baseline fifth surface live {live_after_d} != {}",
+            5 * frame
+        ));
+    }
+    drop(d);
+    wait_quiet(&sess, "fifth surface closed");
+    wait_client_live(&sess, 4 * frame, "post-fifth live bytes");
+
+    // Lock/unlock at full resolution with retained client surfaces.
+    let mut lock = LockFixtureClient::connect(&sess.lock_socket_path, false)
+        .map_err(|e| format!("lock fixture: {e}"))?;
+    lock.lock_and_commit(LOCK_COLOR, width, height, T)
+        .map_err(|e| format!("lock commit: {e}"))?;
+    lock.wait_locked(T)
+        .map_err(|e| format!("lock locked: {e}"))?;
+    let lock_status = sess.wait_status(
+        |s| {
+            s.get("lock_phase").is_some_and(|v| v == "locked")
+                && s.get("lock_outputs_secure_verified")
+                    .is_some_and(|v| v == "1")
+        },
+        T,
+        "fullres lock secure verified",
+    );
+    let lock_output_bytes = lock_status
+        .get("output_live_snapshot_bytes")
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(0);
+    let lock_client_live = lock_status
+        .get("client_live_snapshot_bytes")
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(0);
+    let lock_expected = [LOCK_COLOR[0], LOCK_COLOR[1], LOCK_COLOR[2], 0xFF];
+    let lock_frame_ok = wait_full_frame_pixel(&sess, width, height, lock_expected, "lock frame")
+        .0
+        .width
+        == width;
+    lock.unlock_and_destroy()
+        .map_err(|e| format!("unlock: {e}"))?;
+    let unlocked = sess.wait_status(
+        |s| {
+            s.get("lock_phase").is_some_and(|v| v == "unlocked")
+                && s.get("locked").is_some_and(|v| v == "0")
+                && s.get("output_live_snapshot_bytes")
+                    .is_some_and(|v| v == "0")
+        },
+        T,
+        "fullres unlocked",
+    );
+    let lock_ok = lock_output_bytes >= 2 * frame
+        && lock_client_live == aggregate_live
+        && lock_frame_ok
+        && unlocked
+            .get("output_live_snapshot_bytes")
+            .map(String::as_str)
+            == Some("0");
+    drop(lock);
+    wait_quiet(&sess, "fullres quiet after unlock");
+
+    let cgroup_after = read_cgroup_memory();
+    let expected_reap = vec![authority_pid, sess.worker_pid(), gtk_pid, qt_pid, foot_pid];
+    drop(a);
+    drop(b);
+    drop(c);
+    drop(wallpaper);
+    sess.quit();
+    let mut all_reaped = true;
+    for pid in expected_reap {
+        if pid != 0 && wait_proc_gone(pid, STEP_BOUND).is_err() {
+            all_reaped = false;
+        }
+    }
+    Ok(FullResMeasurement {
+        width,
+        height,
+        budget_bytes: budget,
+        output_frame_bytes: frame,
+        output_file_bytes: file_bytes,
+        full_surface_bytes: frame,
+        aggregate_live_snapshot_bytes: aggregate_live,
+        multi_partial_live_snapshot_bytes: multi_partial_live,
+        overlay_partial_bytes: overlay_bytes,
+        capture_file_bytes: gtk_capture_file_bytes
+            .max(qt_capture_file_bytes)
+            .max(foot_capture_file_bytes),
+        capture_working_bytes: capture_working_bytes(width, height).unwrap_or(0) as u64,
+        capture_pending_metadata_bytes: capture_payload_bytes(width, height).unwrap_or(0) as u64,
+        capture_pending_budget_bytes: MAX_PENDING_CAPTURE_BYTES as u64,
+        capture_gtk_ok: true,
+        capture_qt_ok: true,
+        capture_foot_ok: true,
+        gtk_fullscreen: true,
+        qt_fullscreen: true,
+        foot_fullscreen: true,
+        wallpaper_layer_ok,
+        overlay_layer_ok,
+        multi_tiled_ok,
+        transitions_ok,
+        aggregate_rejected,
+        aggregate_rejection_expected,
+        lock_ok,
+        recovery_ok,
+        connection_preserved,
+        app_gtk_pss_kib: gtk_pss,
+        app_qt_pss_kib: qt_pss,
+        app_foot_pss_kib: foot_pss,
+        steady_authority_pss_kib: max_authority_pss,
+        steady_worker_pss_kib: max_worker_pss,
+        recovery_worker_pss_kib,
+        cgroup_current_before: cgroup_before.current,
+        cgroup_current_after: cgroup_after.current,
+        cgroup_peak_before: cgroup_before.peak,
+        cgroup_peak_after: cgroup_after.peak,
+        recovery_cgroup_peak,
+        oom_kill_before: cgroup_before.oom_kill,
+        oom_kill_after: cgroup_after.oom_kill,
+        all_reaped,
+        duration_ms: started.elapsed().as_millis() as u64,
+    })
+}
+
+#[ignore]
+#[test]
+fn resolution_full_resolution_court() {
+    let test_exe =
+        fs::canonicalize(std::env::current_exe().expect("test exe")).expect("canonical test exe");
+    let controller_specs = vec![format!("{},input", test_exe.display())];
+    let capture_controllers = vec![test_exe.clone()];
+    let run_id = std::env::var("PIKES_RUN_ID").unwrap_or_else(|_| "unknown".to_string());
+    let profile = if cfg!(debug_assertions) {
+        "debug"
+    } else {
+        "release"
+    };
+    let base = std::env::var_os("XDG_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/tmp"));
+    let fixture_dir = base.join(format!("pikes-fullres-fixtures-{}", std::process::id()));
+    let gtk_bin = compile_fullres_fixture(
+        &fixture_dir,
+        "gtk_app.c",
+        GTK_APP_SRC,
+        "pikes-gtk-fixture",
+        "gcc",
+        "gtk+-3.0",
+        &[],
+    );
+    let qt_bin = compile_fullres_fixture(
+        &fixture_dir,
+        "qt_app.cpp",
+        QT_APP_SRC,
+        "pikes-qt-fixture",
+        "g++",
+        "Qt6Widgets",
+        &["-fPIC", "-pie"],
+    );
+    let court_started = Instant::now();
+    let mut measurements = Vec::new();
+    let mut skipped: Vec<(u32, u32, String)> = Vec::new();
+    for &(width, height) in FULLRES_RESOLUTIONS {
+        match measure_full_resolution(
+            width,
+            height,
+            &gtk_bin,
+            &qt_bin,
+            &controller_specs,
+            &capture_controllers,
+        ) {
+            Ok(m) => measurements.push(m),
+            Err(error) if width >= 3840 => skipped.push((width, height, error)),
+            Err(error) => panic!("fullres {width}x{height} failed: {error}"),
+        }
+    }
+    assert!(
+        !measurements.is_empty(),
+        "fullres court skipped every resolution: {skipped:?}"
+    );
+    let mut summary = String::new();
+    summary.push_str(&format!(
+        "claim=pikes_only backend=software-headless profile={profile} presenter=worker snapshot_transport=copy client_scope=fullscreen_real_GTK3_Qt6_foot_plus_wallpaper_layer_and_multiple_SHM_fixtures run_id={run_id}\n"
+    ));
+    summary.push_str(
+        "hyprland_reference=BLOCKED reason=no authorized pinned reference image; no physical/GPU/input-to-photon/differential claim\n",
+    );
+    summary.push_str(&format!(
+        "resource_classes=client_snapshot_envelope:{} default_budget=max(64MiB,4*output_frame) capped_256MiB overrideable | output_frame:{} | capture:derived_dim_{}_pixels_{} file_{} working_{} pending_budget_{}\n",
+        pikes::core::MAX_SNAPSHOT_BYTES,
+        pikes::core::MAX_OUTPUT_FRAME_BYTES,
+        pikes::core::MAX_CAPTURE_DIM,
+        pikes::core::MAX_CAPTURE_PIXELS,
+        pikes::core::MAX_CAPTURE_FILE_BYTES,
+        pikes::core::MAX_CAPTURE_WORKING_BYTES,
+        MAX_PENDING_CAPTURE_BYTES,
+    ));
+    summary.push_str("non_claims=software-headless-only;no-physical-GPU-DRM-seat;no-Hyprland-differential;Synthetic-WM-SHM-clients-are-in-harness-memfds-not-separate-application-processes;Chromium-browser-layer-BLOCKED-absent\n");
+    let mut human = String::new();
+    human.push_str(&format!(
+        "resolution-fullres court profile={profile} run_id={run_id} claim=pikes_only backend=software-headless\n"
+    ));
+    for m in &measurements {
+        let prefix = format!("resolution_fullres_{}x{}", m.width, m.height);
+        summary.push_str(&format!(
+            "{prefix}_result=PASS duration_ms={} budget_bytes={} output_frame_bytes={} output_file_bytes={} full_surface_bytes={} aggregate_live_snapshot_bytes={} multi_partial_live_snapshot_bytes={} overlay_partial_bytes={} capture_gtk_ok={} capture_qt_ok={} capture_foot_ok={} capture_file_bytes={} capture_working_bytes_estimate={} capture_pending_metadata_bytes={} capture_pending_budget_bytes={} gtk_fullscreen={} qt_fullscreen={} foot_fullscreen={} wallpaper_layer_ok={} overlay_layer_ok={} multi_tiled_ok={} transitions_ok={} aggregate_rejected={} aggregate_rejection_expected={} lock_ok={} recovery_ok={} connection_preserved={} app_gtk_pss_kib={} app_qt_pss_kib={} app_foot_pss_kib={} steady_authority_pss_kib={} steady_worker_pss_kib={} recovery_worker_pss_kib={} cgroup_current_before_bytes={} cgroup_current_after_bytes={} cgroup_peak_before_bytes={} cgroup_peak_after_bytes={} recovery_cgroup_peak_bytes={} oom_kill_before={} oom_kill_after={} all_reaped={}\n",
+            m.duration_ms, m.budget_bytes, m.output_frame_bytes, m.output_file_bytes,
+            m.full_surface_bytes, m.aggregate_live_snapshot_bytes, m.multi_partial_live_snapshot_bytes,
+            m.overlay_partial_bytes, m.capture_gtk_ok, m.capture_qt_ok, m.capture_foot_ok,
+            m.capture_file_bytes, m.capture_working_bytes, m.capture_pending_metadata_bytes,
+            m.capture_pending_budget_bytes, m.gtk_fullscreen, m.qt_fullscreen, m.foot_fullscreen,
+            m.wallpaper_layer_ok, m.overlay_layer_ok, m.multi_tiled_ok, m.transitions_ok,
+            m.aggregate_rejected, m.aggregate_rejection_expected, m.lock_ok, m.recovery_ok,
+            m.connection_preserved, m.app_gtk_pss_kib, m.app_qt_pss_kib, m.app_foot_pss_kib,
+            m.steady_authority_pss_kib, m.steady_worker_pss_kib, m.recovery_worker_pss_kib,
+            m.cgroup_current_before, m.cgroup_current_after, m.cgroup_peak_before,
+            m.cgroup_peak_after, m.recovery_cgroup_peak, m.oom_kill_before, m.oom_kill_after,
+            m.all_reaped,
+        ));
+        assert!(m.wallpaper_layer_ok);
+        assert!(m.overlay_layer_ok);
+        assert!(m.multi_tiled_ok);
+        assert!(m.transitions_ok);
+        assert!(m.gtk_fullscreen && m.qt_fullscreen && m.foot_fullscreen);
+        assert!(m.capture_gtk_ok && m.capture_qt_ok && m.capture_foot_ok);
+        assert!(m.lock_ok);
+        assert!(m.recovery_ok);
+        assert!(m.connection_preserved);
+        assert!(m.all_reaped);
+        assert_eq!(m.oom_kill_before, m.oom_kill_after);
+        assert_eq!(
+            m.output_frame_bytes,
+            output_frame_bytes(m.width, m.height).unwrap() as u64
+        );
+        assert_eq!(
+            m.output_file_bytes,
+            output_file_bytes(m.width, m.height).unwrap() as u64
+        );
+        assert_eq!(
+            m.aggregate_live_snapshot_bytes,
+            4 * m.output_frame_bytes,
+            "four full-size surfaces fit exactly at 4K/5K"
+        );
+        assert!(m.aggregate_live_snapshot_bytes <= m.budget_bytes);
+        assert!(m.output_frame_bytes <= pikes::core::MAX_OUTPUT_FRAME_BYTES as u64);
+        assert!(m.capture_pending_metadata_bytes <= m.capture_pending_budget_bytes);
+        human.push_str(&format!(
+            "\n== {}x{} ==\nresult=PASS duration_ms={} frame={} budget={} live={} overlay_with_multi={} capture_file={} working={} pending_meta={}/{} pss authority={} worker={} gtk={} qt={} foot={} peak_cgroup={} recovery_peak={}\n",
+            m.width, m.height, m.duration_ms, m.output_frame_bytes, m.budget_bytes,
+            m.aggregate_live_snapshot_bytes, m.multi_partial_live_snapshot_bytes,
+            m.capture_file_bytes, m.capture_working_bytes, m.capture_pending_metadata_bytes,
+            m.capture_pending_budget_bytes, m.steady_authority_pss_kib, m.steady_worker_pss_kib,
+            m.app_gtk_pss_kib, m.app_qt_pss_kib, m.app_foot_pss_kib, m.cgroup_peak_after,
+            m.recovery_cgroup_peak,
+        ));
+    }
+    for (w, h, reason) in &skipped {
+        summary.push_str(&format!(
+            "resolution_fullres_{w}x{h}_result=SKIP reason={}\n",
+            reason.replace('\n', " ")
+        ));
+        human.push_str(&format!("\n== {w}x{h} ==\nresult=SKIP reason={reason}\n"));
+    }
+    summary.push_str(&format!(
+        "court_result=PASS measurements={} skipped={} duration_ms={}\n",
+        measurements.len(),
+        skipped.len(),
+        court_started.elapsed().as_millis() as u64
+    ));
+    if let Some(dir) = std::env::var_os("PIKES_ARTIFACT_DIR") {
+        let dir = PathBuf::from(dir);
+        let summary_path = dir.join("resolution-fullres-summary.txt");
+        let human_path = dir.join("resolution-fullres-human.txt");
+        fs::write(&summary_path, &summary).expect("write fullres summary artifact");
+        fs::write(&human_path, &human).expect("write fullres human artifact");
+        println!("resolution-fullres artifact: {}", summary_path.display());
+    }
+    let _ = fs::remove_dir_all(&fixture_dir);
     println!("{summary}");
     println!("{human}");
 }

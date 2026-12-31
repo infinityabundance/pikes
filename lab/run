@@ -3036,7 +3036,10 @@ commands:
               photon claim
   resolution-court  run the bounded resolution-aware resource accounting
               court (release, Pikes-only, software-headless) at 320x240,
-              1920x1080, 2560x1440, 3840x2160 and 5120x2880: real pinned Omarchy
+              1920x1080, 2560x1440, 3840x2160 and 5120x2880 (baseline fixture)
+              plus D238 full-res 320x240/1440p/4K/5K real GTK3/Qt6/foot,
+              wallpaper/overlay layers, multi-window, full-window capture,
+              transitions, lock and worker recovery: real pinned Omarchy
               Lua config through the external Lua adapter + Hyprland IPC adapter
               + a real 320x240 Wayland SHM fixture client; measures authority,
               worker and adapter process-tree PSS/RSS (conservative per-role

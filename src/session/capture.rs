@@ -865,8 +865,8 @@ mod tests {
             1920 * 1080 * 3
         );
         assert_eq!(
-            pending_capture_payload_bytes([(4096, 2048), (4096, 2048)].into_iter()),
-            crate::core::MAX_CAPTURE_PIXELS * 6
+            pending_capture_payload_bytes([(5120, 2880), (5120, 2880)].into_iter()),
+            capture_payload_bytes(5120, 2880).unwrap() * 2
         );
         assert_eq!(
             pending_capture_payload_bytes([(u32::MAX, u32::MAX)].into_iter()),
