@@ -3572,7 +3572,7 @@ claim without evidence. Keep classifications honest and the authority razor-thin
   Unit tests cover two windows, overlay/bar mid-press, multi-button holds,
   removal and lock; real Wayland two-client test proves press/motion/release on
   the pressed client and leave/enter reconciliation (D257).
-- [ ] **Make the working launch environment the default.** Keep the user's real
+- [x] **Make the working launch environment the default.** Keep the user's real
   `XDG_RUNTIME_DIR` and `DBUS_SESSION_BUS_ADDRESS` (and PipeWire/Pulse session
   sockets) for launched applications with no extra deployment options; still
   enforce protected session identity (`WAYLAND_DISPLAY` = Pikes,
@@ -3585,15 +3585,49 @@ claim without evidence. Keep classifications honest and the authority razor-thin
   with deliberately conflicting inherited environments. Ensure no authority
   private runtime state leaks into applications while the guest desktop
   session environment is preserved.
-- [ ] **`hl.env` after reload.** Preserve configured/`hl.env` values across
+  **D257 status:** `fac0ff0` made the inherited session runtime/bus the
+  default. New default-suite test
+  `tests/session_env.rs::default_launch_services_reload_and_adapter_replacement_end_to_end`
+  (run PASS in the bounded lab; `session_env` 8 passed) launches two
+  concurrent Pikes sessions with deliberately conflicting inherited
+  `WAYLAND_DISPLAY`/`WAYLAND_SOCKET`/`DISPLAY`/`XDG_RUNTIME_DIR`/
+  `DBUS_SESSION_BUS_ADDRESS`/`HYPRLAND_INSTANCE_SIGNATURE`/`PULSE_SERVER`/
+  `PIPEWIRE_RUNTIME_DIR`; real Lua startup, Lua accepted config reload with
+  conflicting `hl.env`, and Hypr `dispatch hl.dsp.exec_cmd` launches reach
+  their own Wayland socket, configured D-Bus socket, `$XDG_RUNTIME_DIR/pulse/native`,
+  `$XDG_RUNTIME_DIR/pipewire-0` and `$XDG_RUNTIME_DIR/hypr/<sig>/.socket.sock`
+  (`j/status` response checked), with `WAYLAND_SOCKET`/`DISPLAY` absent and
+  protected identity winning over base/config overlays. Long-lived probes keep
+  their sockets and session across Hypr and Lua adapter replacement; per-session
+  listeners accept only that session's probe PIDs. Scope limit: D-Bus/PipeWire/
+  Pulse are proven at Unix-socket reachability and real daemon playback/recording
+  was not run here (the bounded lab image has `dbus-daemon`/`pactl` but no
+  `pipewire` daemon); live deployment services remain separately required.
+- [x] **`hl.env` after reload.** Preserve configured/`hl.env` values across
   adapter config reload according to the pinned Hyprland/Lua contract; add a
   differential/regression test (currently lost).
-- [ ] **Colour parsing.** Eight-digit `#` colours are `#RRGGBBAA` per pinned
+  **D257 status:** `6f3a27e` made accepted reloads merge `hl.env` additively
+  over the last accepted overlay and reject overflow atomically; lab test
+  `external_adapter_config_env_survives_accepted_reload_and_rejected_reload`
+  passes (re-run PASS), covering envless accepted reload retaining config env
+  and rejected reload retaining last-known-good values.
+- [x] **Colour parsing.** Eight-digit `#` colours are `#RRGGBBAA` per pinned
   Hyprland 0.57.2 `ParserUtils.cpp`, not `#AARRGGBB`; also support three-digit
   `#7af`. Audit every colour parser (Lua adapter, IPC, theme) and add tests.
-- [ ] **Canonical floating geometry.** A floating window set to 800×600 must
+  **D257 status:** `9952fe6` fixed `src/session/adapter_ipc.rs::parse_color`
+  to Hyprland semantics (`#RRGGBB`, `#RRGGBBAA` alpha last, `#RGB`, plus
+  `rgb()`/`rgba()` forms); `color_parser_matches_hyprland_hash_semantics`
+  passes (re-run PASS). The theme parser is not Hyprland syntax: Omarchy
+  `colors.toml` stays strict `#RRGGBB` per its TOML contract, and no other
+  Hyprland colour parser exists in the tree.
+- [x] **Canonical floating geometry.** A floating window set to 800×600 must
   report 800×600, not 796×596; find and fix the four-pixel border/gap/geometry
   discrepancy in the shared canonical geometry model and test it.
+  **D257 status:** `a5a068b` made `float_size`/`float_move` content coordinates
+  and expands only for hit testing/rendering; real-client test
+  `wm_floating_content_size_reports_exact_xdg_configure_geometry` passes
+  (re-run PASS) with 800×600 layout/configured geometry and real xdg_toplevel
+  configure 800×600.
 - [x] **Tiled drop semantics.** Dropping a tiled window splits the target like
   Hyprland, not swap. `WmCommand::DropWindow` atomically validates both windows
   on the same visible workspace as tiled, non-floating, non-fullscreen,
@@ -3617,6 +3651,11 @@ claim without evidence. Keep classifications honest and the authority razor-thin
 - [ ] **Workspace count.** Pikes reports 10 where pinned Hyprland reports 2 in
   the stock session; reconcile with pinned Hyprland semantics and add a
   comparison row.
+  **D257 partial status:** `ed60f84` changed `lab/compat_court.sh` to measure
+  Pikes' active+occupied workspace count like `hyprctl -j workspaces`
+  (`workspace_capacity` records the status shortcut capacity 10 separately);
+  the comparison row still requires a differential run against the pinned
+  Hyprland oracle.
 - [ ] **Remaining IPC/Lua contracts.** Reconstruct and implement the remaining
   reviewer request set (starting with `binds`) through the existing typed
   native operations and persistent bounded Lua dispatch, never phrase-specific

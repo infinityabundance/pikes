@@ -16,11 +16,15 @@ use std::fs::{self, DirBuilder};
 use std::io::{Read, Write};
 use std::net::Shutdown;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
-use std::os::unix::net::UnixStream;
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
 use std::time::{Duration, Instant};
+
+use rustix::net::sockopt::socket_peercred;
 
 use common::wait_until;
 use pikes::core::control::{parse_json, JsonValue};
@@ -225,11 +229,15 @@ struct AdapterProc {
 
 impl AdapterProc {
     fn spawn(sess: &TestSession, root: &Path, signature: &str) -> Self {
+        Self::spawn_at(sess, root, signature, &sess.runtime_dir)
+    }
+
+    fn spawn_at(sess: &TestSession, root: &Path, signature: &str, xdg: &Path) -> Self {
         let log_path = root.join(format!("compat-hypr-{signature}.log"));
         let err_path = root.join(format!("compat-hypr-{signature}.err"));
         let err_file = fs::File::create(&err_path).expect("create adapter stderr");
         let child = Command::new(env!("CARGO_BIN_EXE_pikes-compat-hypr"))
-            .env("XDG_RUNTIME_DIR", &sess.runtime_dir)
+            .env("XDG_RUNTIME_DIR", xdg)
             .arg("--runtime-dir")
             .arg(&sess.runtime_dir)
             .arg("--signature")
@@ -243,11 +251,7 @@ impl AdapterProc {
             .stderr(Stdio::from(err_file))
             .spawn()
             .expect("spawn pikes-compat-hypr");
-        let request_socket = sess
-            .runtime_dir
-            .join("hypr")
-            .join(signature)
-            .join(".socket.sock");
+        let request_socket = xdg.join("hypr").join(signature).join(".socket.sock");
         wait_until(
             || {
                 request_socket.exists()
@@ -282,6 +286,10 @@ impl AdapterProc {
     fn request(&self, request: &str) -> String {
         try_request(&self.request_socket, request)
             .unwrap_or_else(|e| panic!("adapter request {request:?} failed: {e}"))
+    }
+
+    fn dispatch(&self, expression: &str) -> String {
+        self.request(&format!("dispatch {expression}"))
     }
 }
 
@@ -675,6 +683,458 @@ fn proc_alive(pid: u32) -> bool {
     Path::new(&format!("/proc/{pid}")).exists()
 }
 
+const PROBE_SRC: &str = include_str!("fixtures/session_env_probe.c");
+
+fn compile_probe_fixture(dir: &Path) -> PathBuf {
+    fs::create_dir_all(dir).expect("create probe fixture dir");
+    let source = dir.join("session_env_probe.c");
+    let binary = dir.join("session-env-probe");
+    fs::write(&source, PROBE_SRC).expect("write probe fixture source");
+    let output = Command::new("gcc")
+        .args(["-O2", "-Wall", "-Wextra", "-o"])
+        .arg(&binary)
+        .arg(&source)
+        .env("TMPDIR", dir)
+        .output()
+        .expect("run gcc for session env probe fixture");
+    assert!(
+        output.status.success(),
+        "gcc probe fixture failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    binary
+}
+
+struct UnixService {
+    path: PathBuf,
+    stop: Arc<AtomicBool>,
+    pids: Arc<Mutex<Vec<u32>>>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+impl UnixService {
+    fn bind(path: &Path) -> Self {
+        if let Some(parent) = path.parent() {
+            DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(parent)
+                .unwrap_or_else(|e| panic!("create socket dir {}: {e}", parent.display()));
+            fs::set_permissions(parent, fs::Permissions::from_mode(0o700))
+                .unwrap_or_else(|e| panic!("chmod socket dir {}: {e}", parent.display()));
+        }
+        let _ = fs::remove_file(path);
+        let listener = UnixListener::bind(path)
+            .unwrap_or_else(|e| panic!("bind service socket {}: {e}", path.display()));
+        listener
+            .set_nonblocking(true)
+            .expect("nonblocking service listener");
+        let stop = Arc::new(AtomicBool::new(false));
+        let pids = Arc::new(Mutex::new(Vec::new()));
+        let stop_thread = stop.clone();
+        let pids_thread = pids.clone();
+        let handle = thread::spawn(move || {
+            let mut held: Vec<UnixStream> = Vec::new();
+            while !stop_thread.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        if let Ok(cred) = socket_peercred(&stream) {
+                            if let Ok(pid) = u32::try_from(cred.pid.as_raw_pid()) {
+                                if pid != 0 {
+                                    pids_thread.lock().expect("service pids").push(pid);
+                                }
+                            }
+                        }
+                        held.push(stream);
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(2));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        Self {
+            path: path.to_path_buf(),
+            stop,
+            pids,
+            handle: Some(handle),
+        }
+    }
+
+    fn accepted(&self) -> Vec<u32> {
+        self.pids.lock().expect("service pids").clone()
+    }
+
+    fn wait_for(&self, pid: u32, what: &str) {
+        wait_until(|| self.accepted().contains(&pid), T, what)
+            .unwrap_or_else(|e| panic!("{e}; accepted={:?}", self.accepted()));
+    }
+}
+
+impl Drop for UnixService {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+struct SessionServices {
+    bus: UnixService,
+    pulse: UnixService,
+    pipewire: UnixService,
+}
+
+impl SessionServices {
+    fn start(desktop_runtime: &Path) -> Self {
+        let bus = UnixService::bind(&desktop_runtime.join("bus"));
+        let pulse = UnixService::bind(&desktop_runtime.join("pulse/native"));
+        let pipewire = UnixService::bind(&desktop_runtime.join("pipewire-0"));
+        Self {
+            bus,
+            pulse,
+            pipewire,
+        }
+    }
+
+    fn wait_for_all(&self, pids: &[u32], label: &str) {
+        for service in [&self.bus, &self.pulse, &self.pipewire] {
+            for pid in pids {
+                service.wait_for(*pid, &format!("{label}: service accepted probe pid {pid}"));
+            }
+        }
+    }
+
+    fn assert_only(&self, expected: &[u32], label: &str) {
+        let mut expected_sorted = expected.to_vec();
+        expected_sorted.sort_unstable();
+        for (name, service) in [
+            ("bus", &self.bus),
+            ("pulse", &self.pulse),
+            ("pipewire", &self.pipewire),
+        ] {
+            let mut accepted = service.accepted();
+            accepted.sort_unstable();
+            assert_eq!(
+                accepted, expected_sorted,
+                "{label}: {name} service accepted unexpected peer pids"
+            );
+        }
+    }
+}
+
+struct LuaAdapterProc {
+    child: Child,
+    stdin: Option<ChildStdin>,
+    log: PathBuf,
+    config_path: PathBuf,
+    base: PathBuf,
+    reaped: bool,
+}
+
+impl LuaAdapterProc {
+    fn spawn(
+        sess: &TestSession,
+        root: &Path,
+        tag: &str,
+        signature: &str,
+        desktop_runtime: &Path,
+        config: &str,
+    ) -> Self {
+        let base = root.join(format!("lua-adapter-{tag}"));
+        let home = base.join("home");
+        for dir in [
+            home.join(".config"),
+            home.join(".local/state"),
+            home.join(".local/share"),
+            home.join(".cache"),
+        ] {
+            DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(&dir)
+                .expect("create lua adapter home dir");
+        }
+        let config_path = home.join(".config/hyprland.lua");
+        fs::write(&config_path, config).expect("write lua adapter config");
+        let log = base.join("adapter.log");
+        let display = fs::canonicalize(&sess.runtime_dir)
+            .expect("canonical session runtime")
+            .join("wayland-0");
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_pikes-compat-lua"));
+        cmd.arg("--runtime-dir")
+            .arg(&sess.runtime_dir)
+            .arg("--config")
+            .arg(&config_path)
+            .arg("--home")
+            .arg(&home)
+            .arg("--omarchy-path")
+            .arg("/usr/share/omarchy")
+            .arg("--log")
+            .arg(&log)
+            .arg("--lua-timeout-ms")
+            .arg("3000")
+            .arg("--config-mode")
+            .arg("trusted")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        cmd.env_clear()
+            .env(
+                "PATH",
+                "/usr/share/omarchy/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+            )
+            .env("HOME", &home)
+            .env("XDG_CONFIG_HOME", home.join(".config"))
+            .env("XDG_STATE_HOME", home.join(".local/state"))
+            .env("XDG_CACHE_HOME", home.join(".cache"))
+            .env("XDG_DATA_HOME", home.join(".local/share"))
+            .env("XDG_RUNTIME_DIR", desktop_runtime)
+            .env("WAYLAND_DISPLAY", &display)
+            .env("HYPRLAND_INSTANCE_SIGNATURE", signature)
+            .env("XDG_CURRENT_DESKTOP", "Hyprland")
+            .env("OMARCHY_PATH", "/usr/share/omarchy")
+            .env("LANG", "C.UTF-8")
+            .env("LC_ALL", "C.UTF-8")
+            .env("TMPDIR", "/tmp");
+        let mut child = cmd.spawn().expect("spawn pikes-compat-lua");
+        let stdin = child.stdin.take();
+        let adapter = Self {
+            child,
+            stdin,
+            log,
+            config_path,
+            base,
+            reaped: false,
+        };
+        adapter.wait_log_contains("event ready", "lua adapter ready");
+        adapter.wait_log_contains("event install_ok reload=0", "lua adapter initial install");
+        adapter
+    }
+
+    fn log_text(&self) -> String {
+        fs::read_to_string(&self.log).unwrap_or_default()
+    }
+
+    fn log_count(&self, needle: &str) -> usize {
+        self.log_text().matches(needle).count()
+    }
+
+    fn wait_log_contains(&self, needle: &str, what: &str) {
+        wait_until(|| self.log_text().contains(needle), T, what)
+            .unwrap_or_else(|e| panic!("{e} ({needle:?}); log={}", self.log_text()));
+    }
+
+    fn wait_log_count(&self, needle: &str, count: usize, what: &str) {
+        wait_until(|| self.log_count(needle) >= count, T, what).unwrap_or_else(|e| {
+            panic!(
+                "{e} ({needle:?} count={}); log={}",
+                self.log_count(needle),
+                self.log_text()
+            )
+        });
+    }
+
+    fn send_stdin(&mut self, line: &str) {
+        let stdin = self.stdin.as_mut().expect("lua adapter stdin");
+        stdin
+            .write_all(format!("{line}\n").as_bytes())
+            .expect("write lua adapter stdin");
+        stdin.flush().expect("flush lua adapter stdin");
+    }
+
+    fn reload(&mut self, config: &str, what: &str) {
+        fs::write(&self.config_path, config).expect("rewrite lua adapter config");
+        let before = self.log_count("event install_ok reload=1");
+        self.send_stdin("reload");
+        self.wait_log_count("event install_ok reload=1", before + 1, what);
+    }
+
+    fn kill(&mut self) {
+        if self.reaped {
+            return;
+        }
+        if matches!(self.child.try_wait(), Ok(None)) {
+            let _ = self.child.kill();
+        }
+        let _ = self.child.wait();
+        self.stdin = None;
+        self.reaped = true;
+    }
+}
+
+impl Drop for LuaAdapterProc {
+    fn drop(&mut self) {
+        self.kill();
+        let _ = fs::remove_dir_all(&self.base);
+    }
+}
+
+fn lua_env_config(label: &str, marker: &str, event: Option<(&str, &str)>) -> String {
+    let mut text = format!("hl.env(\"PIKES_LUA_MARKER\", \"{marker}\")\n");
+    for (name, value) in [
+        ("WAYLAND_DISPLAY", format!("evil-lua-display-{label}")),
+        ("WAYLAND_SOCKET", "7".to_string()),
+        ("XDG_RUNTIME_DIR", format!("/evil/lua/runtime-{label}")),
+        (
+            "HYPRLAND_INSTANCE_SIGNATURE",
+            format!("evil-lua-sig-{label}"),
+        ),
+        ("DISPLAY", ":96".to_string()),
+        (
+            "DBUS_SESSION_BUS_ADDRESS",
+            format!("unix:path=/evil/lua/bus-{label}"),
+        ),
+    ] {
+        text.push_str(&format!("hl.env(\"{name}\", \"{value}\")\n"));
+    }
+    if let Some((event, command)) = event {
+        let escaped = command.replace('\\', "\\\\").replace('"', "\\\"");
+        text.push_str(&format!(
+            "hl.on(\"{event}\", function()\n  hl.exec_cmd(\"{escaped}\")\nend)\n"
+        ));
+    }
+    text
+}
+
+fn probe_output(done: &Path) -> bool {
+    fs::read_to_string(done)
+        .map(|text| text.lines().any(|line| line == "probe_done=1"))
+        .unwrap_or(false)
+}
+
+fn wait_probe_output(path: &Path, what: &str) -> BTreeMap<String, String> {
+    wait_until(|| probe_output(path), T, what).unwrap_or_else(|e| {
+        panic!(
+            "{e}; probe output={:?}",
+            fs::read_to_string(path).unwrap_or_default()
+        )
+    });
+    let text = fs::read_to_string(path).expect("read probe output");
+    let mut map = BTreeMap::new();
+    for line in text.lines() {
+        if let Some((key, value)) = line.split_once('=') {
+            map.insert(key.to_string(), value.to_string());
+        }
+    }
+    map
+}
+
+fn assert_probe_env(
+    dump: &BTreeMap<String, String>,
+    sess: &TestSession,
+    desktop_runtime: &Path,
+    label: &str,
+    signature: &str,
+    bus: &str,
+    marker: &str,
+) -> u32 {
+    let session_runtime = fs::canonicalize(&sess.runtime_dir).expect("canonical session runtime");
+    let expected_display = session_runtime.join("wayland-0");
+    let expected_runtime = fs::canonicalize(desktop_runtime).expect("canonical desktop runtime");
+    assert_eq!(
+        dump.get("WAYLAND_DISPLAY").map(String::as_str),
+        Some(expected_display.to_string_lossy().as_ref()),
+        "{label}: WAYLAND_DISPLAY must address own Pikes session socket"
+    );
+    assert_eq!(
+        dump.get("XDG_RUNTIME_DIR").map(String::as_str),
+        Some(expected_runtime.to_string_lossy().as_ref()),
+        "{label}: XDG_RUNTIME_DIR must be the real session runtime"
+    );
+    assert_eq!(
+        dump.get("HYPRLAND_INSTANCE_SIGNATURE").map(String::as_str),
+        Some(signature),
+        "{label}: adapter signature identity"
+    );
+    assert_eq!(
+        dump.get("DBUS_SESSION_BUS_ADDRESS").map(String::as_str),
+        Some(bus),
+        "{label}: session bus address"
+    );
+    assert!(
+        !dump.contains_key("WAYLAND_SOCKET"),
+        "{label}: WAYLAND_SOCKET must be removed"
+    );
+    assert!(
+        !dump.contains_key("DISPLAY"),
+        "{label}: DISPLAY must be removed"
+    );
+    assert_eq!(
+        dump.get("PIKES_LUA_MARKER").map(String::as_str),
+        Some(marker),
+        "{label}: Lua config env overlay"
+    );
+    let expected_pulse = expected_runtime.join("pulse/native");
+    assert_eq!(
+        dump.get("PULSE_SERVER").map(String::as_str),
+        Some(format!("unix:{}", expected_pulse.display()).as_str()),
+        "{label}: inherited Pulse socket preserved"
+    );
+    assert_eq!(
+        dump.get("PIPEWIRE_RUNTIME_DIR").map(String::as_str),
+        Some(expected_runtime.to_string_lossy().as_ref()),
+        "{label}: inherited PipeWire runtime preserved"
+    );
+    assert_eq!(
+        dump.get("XMARKER").cloned(),
+        Some(format!("marker-{label}")),
+        "{label}: preserved base env marker"
+    );
+    for key in [
+        "probe_wayland",
+        "probe_bus",
+        "probe_pulse",
+        "probe_pipewire",
+        "probe_hypr",
+    ] {
+        assert_eq!(
+            dump.get(key).map(String::as_str),
+            Some("ok"),
+            "{label}: {key} must connect; dump={dump:?}"
+        );
+    }
+    dump.get("probe_pid")
+        .and_then(|raw| raw.parse::<u32>().ok())
+        .unwrap_or_else(|| panic!("{label}: missing probe pid: {dump:?}"))
+}
+
+fn dispatch_probe(adapter: &AdapterProc, probe: &Path, out: &Path, keep: bool, what: &str) {
+    let command = if keep {
+        format!(
+            "PIKES_PROBE_KEEP=1 exec {} {}",
+            shell_quote_path(probe),
+            shell_quote_path(out)
+        )
+    } else {
+        format!("exec {} {}", shell_quote_path(probe), shell_quote_path(out))
+    };
+    let response = adapter.dispatch(&format!("hl.dsp.exec_cmd(\"{command}\")"));
+    assert_eq!(
+        response.trim(),
+        "ok",
+        "{what}: adapter dispatch failed: {response:?}"
+    );
+}
+
+fn socket_fd_count(pid: u32) -> usize {
+    fs::read_dir(format!("/proc/{pid}/fd"))
+        .map(|entries| {
+            entries
+                .filter_map(|entry| entry.ok())
+                .filter(|entry| {
+                    fs::read_link(entry.path())
+                        .map(|target| target.to_string_lossy().starts_with("socket:["))
+                        .unwrap_or(false)
+                })
+                .count()
+        })
+        .unwrap_or(0)
+}
+
 #[test]
 fn two_sessions_enforce_protected_launch_identity_and_client_isolation() {
     let root = TempRoot::new("isolation");
@@ -1066,6 +1526,307 @@ fn default_launch_inherits_real_session_runtime_and_bus_per_session() {
     for (_, mut sess, _) in sessions {
         sess.quit();
     }
+}
+
+#[test]
+fn default_launch_services_reload_and_adapter_replacement_end_to_end() {
+    let root = TempRoot::new("launch-svc");
+    let probe = compile_probe_fixture(&root.path().join("fixtures"));
+    let mut rigs = Vec::new();
+    for label in ["a", "b"] {
+        let desktop_raw = root.path().join(format!("desktop-{label}"));
+        DirBuilder::new()
+            .mode(0o700)
+            .create(&desktop_raw)
+            .expect("create desktop runtime");
+        fs::set_permissions(&desktop_raw, fs::Permissions::from_mode(0o700))
+            .expect("chmod desktop runtime");
+        let desktop_runtime = fs::canonicalize(&desktop_raw).expect("canonical desktop runtime");
+        let services = SessionServices::start(&desktop_runtime);
+        let bus_path = desktop_runtime.join("bus");
+        let pulse_path = desktop_runtime.join("pulse/native");
+        let bus = format!("unix:path={}", bus_path.display());
+        let inherited = [
+            ("WAYLAND_DISPLAY", format!("evil-inherited-display-{label}")),
+            (
+                "WAYLAND_SOCKET",
+                if label == "a" { "6" } else { "5" }.to_string(),
+            ),
+            (
+                "XDG_RUNTIME_DIR",
+                desktop_runtime.to_string_lossy().into_owned(),
+            ),
+            (
+                "HYPRLAND_INSTANCE_SIGNATURE",
+                format!("evil-inherited-sig-{label}"),
+            ),
+            (
+                "DISPLAY",
+                if label == "a" { ":93" } else { ":94" }.to_string(),
+            ),
+            ("DBUS_SESSION_BUS_ADDRESS", bus.clone()),
+            ("PULSE_SERVER", format!("unix:{}", pulse_path.display())),
+            (
+                "PIPEWIRE_RUNTIME_DIR",
+                desktop_runtime.to_string_lossy().into_owned(),
+            ),
+        ];
+        let sess = TestSession::launch(root.path(), label, &inherited, None);
+        seed_session_env(&sess, root.path(), label);
+        let signature = format!("pikes-svc-{label}-{}", std::process::id());
+        let hypr = AdapterProc::spawn_at(&sess, root.path(), &signature, &desktop_runtime);
+        assert_eq!(sess.status()["session_identity_signature"], signature);
+
+        // Actual Lua adapter path: conflicting hl.env config overlay plus the
+        // stock startup exec action must still launch into the protected
+        // session identity and reach every session service socket.
+        let initial_out = root.path().join(format!("probe-{label}-initial.txt"));
+        let initial_cmd = format!(
+            "exec {} {}",
+            shell_quote_path(&probe),
+            shell_quote_path(&initial_out)
+        );
+        let config1 = lua_env_config(
+            label,
+            &format!("marker-{label}-1"),
+            Some(("hyprland.start", &initial_cmd)),
+        );
+        let mut lua = LuaAdapterProc::spawn(
+            &sess,
+            root.path(),
+            &format!("{label}-1"),
+            &signature,
+            &desktop_runtime,
+            &config1,
+        );
+        let dump = wait_probe_output(&initial_out, &format!("{label}: Lua startup probe"));
+        let pid1 = assert_probe_env(
+            &dump,
+            &sess,
+            &desktop_runtime,
+            label,
+            &signature,
+            &bus,
+            &format!("marker-{label}-1"),
+        );
+        services.wait_for_all(&[pid1], &format!("{label}: initial"));
+        wait_until(
+            || !proc_alive(pid1),
+            T,
+            &format!("{label}: initial probe exit"),
+        )
+        .expect("initial probe exit");
+
+        // Accepted Lua config reload: the reloaded config re-applies
+        // conflicting protected variables and its config.reloaded action
+        // still launches with the protected environment.
+        let reload_out = root.path().join(format!("probe-{label}-reload.txt"));
+        let reload_cmd = format!(
+            "exec {} {}",
+            shell_quote_path(&probe),
+            shell_quote_path(&reload_out)
+        );
+        let config2 = lua_env_config(
+            label,
+            &format!("marker-{label}-2"),
+            Some(("config.reloaded", &reload_cmd)),
+        );
+        lua.reload(&config2, &format!("{label}: lua config reload"));
+        let dump = wait_probe_output(&reload_out, &format!("{label}: reload probe"));
+        let pid2 = assert_probe_env(
+            &dump,
+            &sess,
+            &desktop_runtime,
+            label,
+            &signature,
+            &bus,
+            &format!("marker-{label}-2"),
+        );
+        services.wait_for_all(&[pid2], &format!("{label}: reload"));
+        wait_until(
+            || !proc_alive(pid2),
+            T,
+            &format!("{label}: reload probe exit"),
+        )
+        .expect("reload probe exit");
+
+        // A long-lived application retains its Wayland connection and service
+        // sockets across adapter replacement and later launches.
+        let keep_out = root.path().join(format!("probe-{label}-keep.txt"));
+        dispatch_probe(
+            &hypr,
+            &probe,
+            &keep_out,
+            true,
+            &format!("{label}: keep probe"),
+        );
+        let dump = wait_probe_output(&keep_out, &format!("{label}: keep probe"));
+        let keep_pid = assert_probe_env(
+            &dump,
+            &sess,
+            &desktop_runtime,
+            label,
+            &signature,
+            &bus,
+            &format!("marker-{label}-2"),
+        );
+        services.wait_for_all(&[keep_pid], &format!("{label}: keep"));
+        let keep_sockets = socket_fd_count(keep_pid);
+        assert!(
+            keep_sockets >= 5,
+            "{label}: keep probe expected retained sockets, found {keep_sockets}"
+        );
+
+        // Replace the Hypr adapter with the same session signature: identity
+        // stays session-owned and new launches still discover its socket from
+        // the real XDG_RUNTIME_DIR.
+        let identity_before = sess.status()["session_identity_signature"].clone();
+        drop(hypr);
+        let hypr2 = AdapterProc::spawn_at(&sess, root.path(), &signature, &desktop_runtime);
+        assert_eq!(
+            sess.status()["session_identity_signature"],
+            identity_before,
+            "{label}: adapter replacement must not change session identity"
+        );
+        let replaced_hypr_out = root.path().join(format!("probe-{label}-hypr-replaced.txt"));
+        dispatch_probe(
+            &hypr2,
+            &probe,
+            &replaced_hypr_out,
+            false,
+            &format!("{label}: hypr replacement probe"),
+        );
+        let dump = wait_probe_output(
+            &replaced_hypr_out,
+            &format!("{label}: hypr replacement probe"),
+        );
+        let pid3 = assert_probe_env(
+            &dump,
+            &sess,
+            &desktop_runtime,
+            label,
+            &signature,
+            &bus,
+            &format!("marker-{label}-2"),
+        );
+        services.wait_for_all(&[pid3], &format!("{label}: hypr replacement"));
+        wait_until(
+            || !proc_alive(pid3),
+            T,
+            &format!("{label}: hypr replacement probe exit"),
+        )
+        .expect("hypr replacement probe exit");
+        assert!(
+            proc_alive(keep_pid),
+            "{label}: existing app must survive Hypr adapter replacement"
+        );
+        assert!(
+            socket_fd_count(keep_pid) >= keep_sockets,
+            "{label}: existing app lost session sockets after Hypr adapter replacement"
+        );
+
+        // Replace the Lua adapter too: its config env overlay is re-applied
+        // and subsequent launches still receive the protected identity.
+        lua.kill();
+        let config3 = lua_env_config(label, &format!("marker-{label}-3"), None);
+        let lua2 = LuaAdapterProc::spawn(
+            &sess,
+            root.path(),
+            &format!("{label}-2"),
+            &signature,
+            &desktop_runtime,
+            &config3,
+        );
+        let replaced_lua_out = root.path().join(format!("probe-{label}-lua-replaced.txt"));
+        dispatch_probe(
+            &hypr2,
+            &probe,
+            &replaced_lua_out,
+            false,
+            &format!("{label}: lua replacement probe"),
+        );
+        let dump = wait_probe_output(
+            &replaced_lua_out,
+            &format!("{label}: lua replacement probe"),
+        );
+        let pid4 = assert_probe_env(
+            &dump,
+            &sess,
+            &desktop_runtime,
+            label,
+            &signature,
+            &bus,
+            &format!("marker-{label}-3"),
+        );
+        services.wait_for_all(&[pid4], &format!("{label}: lua replacement"));
+        wait_until(
+            || !proc_alive(pid4),
+            T,
+            &format!("{label}: lua replacement probe exit"),
+        )
+        .expect("lua replacement probe exit");
+        assert!(
+            proc_alive(keep_pid),
+            "{label}: existing app must survive Lua adapter replacement"
+        );
+        assert!(
+            socket_fd_count(keep_pid) >= keep_sockets,
+            "{label}: existing app lost session sockets after Lua adapter replacement"
+        );
+
+        let expected_pids = vec![pid1, pid2, keep_pid, pid3, pid4];
+        services.wait_for_all(&expected_pids, &format!("{label}: all probes"));
+        rigs.push(LaunchRig {
+            label: label.to_string(),
+            desktop_runtime,
+            bus,
+            signature,
+            sess,
+            services,
+            _hypr: hypr2,
+            _lua: lua2,
+            expected_pids,
+            keep_pid,
+        });
+    }
+
+    assert_ne!(rigs[0].sess.runtime_dir, rigs[1].sess.runtime_dir);
+    assert_ne!(rigs[0].desktop_runtime, rigs[1].desktop_runtime);
+    assert_ne!(rigs[0].bus, rigs[1].bus);
+    assert_ne!(rigs[0].signature, rigs[1].signature);
+    for rig in &rigs {
+        rig.services.assert_only(&rig.expected_pids, &rig.label);
+    }
+    for pid in &rigs[0].expected_pids {
+        assert!(
+            !rigs[1].expected_pids.contains(pid),
+            "session A probe pid {pid} leaked into session B"
+        );
+    }
+    for rig in &mut rigs {
+        rig.sess.quit();
+    }
+    for rig in &rigs {
+        wait_until(
+            || !proc_alive(rig.keep_pid),
+            Duration::from_secs(10),
+            "keep probe terminated on clean shutdown",
+        )
+        .unwrap_or_else(|e| panic!("{}: {e}", rig.label));
+    }
+}
+
+struct LaunchRig {
+    label: String,
+    desktop_runtime: PathBuf,
+    bus: String,
+    signature: String,
+    sess: TestSession,
+    services: SessionServices,
+    _hypr: AdapterProc,
+    _lua: LuaAdapterProc,
+    expected_pids: Vec<u32>,
+    keep_pid: u32,
 }
 
 #[test]

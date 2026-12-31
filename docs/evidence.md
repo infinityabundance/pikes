@@ -19461,3 +19461,37 @@ no host devices, no Python). Artifacts are fresh under `lab/artifacts/`.
   and guest readiness/sampler execution are **NOT RUN** and not claimed as
   proven; the deployment `context/bin` binaries were not rebuilt here. No
   differential parity or performance claim.
+
+## D257 — launch-environment end-to-end lab proof and checklist reconciliation
+
+- **What changed.** Added `tests/session_env.rs::default_launch_services_reload_and_adapter_replacement_end_to_end`
+  plus the bounded C probe fixture `tests/fixtures/session_env_probe.c` (no
+  production code change; `fac0ff0` already made the inherited session
+  runtime/bus the default). The test launches two concurrent Pikes sessions
+  with deliberately conflicting inherited `WAYLAND_DISPLAY`, `WAYLAND_SOCKET`,
+  `DISPLAY`, `XDG_RUNTIME_DIR`, `DBUS_SESSION_BUS_ADDRESS`,
+  `HYPRLAND_INSTANCE_SIGNATURE`, `PULSE_SERVER` and `PIPEWIRE_RUNTIME_DIR`.
+  Real Lua startup, Lua accepted config reload with conflicting `hl.env`, and
+  Hypr `dispatch hl.dsp.exec_cmd` launches must connect to their own Wayland
+  socket, configured D-Bus socket, `$XDG_RUNTIME_DIR/pulse/native`,
+  `$XDG_RUNTIME_DIR/pipewire-0` and
+  `$XDG_RUNTIME_DIR/hypr/<signature>/.socket.sock` (`j/status` response
+  checked); `WAYLAND_SOCKET`/`DISPLAY` must be absent and protected identity
+  must win over base/config overlays. Long-lived probes retain their sockets
+  across Hypr and Lua adapter replacement, and per-session listeners accept
+  only that session's probe PIDs.
+- **Lab results (actually run).** `cargo fmt --check`: PASS. Focused
+  `./lab/run shell -- cargo test --locked --offline --features lab-hooks --test
+  session_env default_launch_services_reload_and_adapter_replacement_end_to_end
+  -- --test-threads=1 --nocapture`: PASS (1 passed; `session_env` suite 8
+  passed/0 failed). Re-ran focused evidence tests: `--lib color_parser`: PASS;
+  `--test compat_lua_adapter
+  external_adapter_config_env_survives_accepted_reload_and_rejected_reload`:
+  PASS; `--test wm floating_content_size`: PASS. `TODO.md` now marks the
+  launch-environment, `hl.env` reload, colour-parsing and canonical-floating
+  D257 items complete with these evidence references; workspace count remains
+  partial until the differential oracle row runs.
+- **Non-claims.** D-Bus/PipeWire/Pulse are verified at Unix-socket
+  reachability, not through running real `dbus-daemon`/PipeWire daemons in
+  the bounded lab image (it has `dbus-daemon`/`pactl` but no `pipewire`); no
+  live Docker rebuild, lock-screen, differential parity or performance claim.
