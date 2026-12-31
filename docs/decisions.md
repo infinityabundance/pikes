@@ -18584,3 +18584,124 @@ Omarchy edit, no diagnose schema change (`field_count=76`), no minification.
   partial upload is unit-model tested but not runtime measured; runtime scaled
   transforms, animations/blur/shadow damage expansion and effect damage remain
   open; no paired Hyprland differential claim.
+
+## D231 — Accelerated software-GL worker damage composition, proportional publication and explicit completion sync (D222 §D item 9 slice)
+
+- **Decision.** D231 implements the honest feasible slice of priority 9
+  (accelerated/GL works, bounded and honest) inside the existing non-default
+  `accelerated-gl` Mesa surfaceless llvmpipe worker: persistent-target damage
+  composition with partial readback, D230 per-slot damage-proportional output
+  publication with the same truthful telemetry as the software worker, and an
+  explicit bounded EGL fence wait plus generation-checked publication gate.
+  No dependency/crate, no stock Omarchy file, no diagnose schema change
+  (`field_count=76`), no IPC change (stays v11), no minification. D231 makes
+  no hardware, DMA-BUF, DRM/KMS scanout, native fence or R2/R3 claim.
+- **GL damage composition (`src/backend/gles_worker.rs`).** `GlesCompositor`
+  keeps a persistent offscreen XRGB8888 target and a `target_valid` history
+  flag. New `render_damage(layers, requested, out)` clips the region to the
+  output, draws background/border/layer geometry clipped to that region into
+  the persistent target, waits for completion, copies back only the sub-region
+  through `copy_framebuffer`, and updates only those rows of the full frame
+  buffer while forcing XRGB alpha to `0xFF`. Initial frames, `invalidate`,
+  invalid target history or a mismatched output buffer force a full redraw and
+  full readback. Background dim and border-ring dim/opacity textures are cached
+  per dim key; transparency, ARGB/XRGB opacity, clip, source crop and border
+  semantics are preserved. The worker mirrors D229's safe-hint contract for
+  `Present`/`PresentArena`/`Scene`/`SceneArena`: content-only updates compose
+  the validated hint intersected with stable placement; moves, border/opacity/
+  clip/source/format/dim changes use old+new layer rectangles; full-output dim
+  changes use full output; order changes or uninitialized target use full
+  recompose; identical/empty/off-output/fully occluded updates skip publication;
+  removals recompose the removed layer rectangle when not occluded above;
+  `Hello`/`HelloArena`/recovery recompose full. The GL blend unit can round
+  one channel differently from the software integer oracle at fractional
+  opacity (e.g. 0.5); that unit step is compared byte-exactly against full GL
+  composition, while all other tested sequence steps match the software oracle
+  byte-exactly. Full-target GL draw geometry remains clipped to the region,
+  and no pixels outside the reported region are read back or written.
+- **Damage-proportional output publication and telemetry.** `GlesWorker` owns
+  a `FrameWriterState` and publishes through `write_frame_damage` using
+  `OutputDamage` from the composited region (full `None` on full recompose).
+  Alternating slots, per-slot pending history, header-last atomic publication
+  and restart/SIGKILL recovery full-write behaviour are unchanged from D230.
+  The GL worker populates `PresentedStats` `output_pixel_bytes`,
+  `output_write_bytes`, `output_slots_valid`, `output_partial_write` and
+  `output_full_write`, so the existing authority status fields
+  (`worker_output_*`, `worker_last_output_*`) truthfully compare software and
+  accelerated workers without schema/protocol changes. `write_frame` remains
+  available for tests/other callers.
+- **Explicit bounded completion sync (`FenceEvidence`, `SyncGate`,
+  `SyncCounters`).** Before readback/publication, `wait_for_fence` obtains the
+  frame sync point: an `EGLFence` is waited with `client_wait(Some(2 s), true)`;
+  timeout or error fails the worker before any readback/publication; an
+  unknown fence type fails closed; a fence-less sync point records `Signaled`
+  (the renderer's synchronous `glFinish` path). `SyncGate` binds completion to
+  the render generation: `Pending`, `Failed`, timeout and stale-generation
+  completions cannot authorize publication. The worker logs one bounded
+  truthful stderr line (`gl-worker: sync evidence=egl_fence_sync native=no
+  wait=explicit_client_wait timeout_ms=2000 ... hardware=false
+  async_claim=false`) on the pinned llvmpipe lab where `EGL_KHR_fence_sync` is
+  present and native fences are absent; counters are worker-local and unit
+  tested. No authority status/diagnose field was added, avoiding an IPC
+  payload/version change and `field_count=76` churn; no hardware/async fence
+  claim is made.
+- **Measured accelerated publication (`gl-seam-1798679360`, release,
+  software-GL llvmpipe surfaceless EGL, 320x240 output, deterministic 160x120
+  SHM fixture, 20x15 partial region at (40,30)).** After one warm-up partial
+  update (which also catches up the other slot's first layer-rect damage:
+  76,800 B), five steady same-region partial updates each wrote
+  `output_pixel_bytes=1,200`, `output_write_bytes=1,264` incl. 64 B header,
+  `partial_writes += 1`, `full_writes += 0`, `slots_valid=2`, with
+  `composed_pixels=300` and byte-exact `read_frame`. Full frame comparison:
+  307,200 B pixels / 307,264 B incl. header; full/steady **243.09x**.
+  SIGKILL recovery test: replacement `Hello` writes one full slot, the first
+  post-recovery publish fully writes the other invalid slot (307,200 B), then
+  the next same-region update is partial again (1,200/1,264 B), all byte-exact
+  over the original connection. Unit tests cover the partial-vs-full/software
+  oracle sequence (content update, move, border/opacity, border-crossing
+  region, dim, dimmed partial update, add opaque occluder, ARGB non-occluder,
+  removals, invalidated recovery full, post-recovery partial), alternating-slot
+  publication/read_frame exactness with restart full recovery, `SyncGate`
+  pending/stale/failed rejection and sync counters. Existing 101 seeded
+  recoveries remain 101/101. `perf-baseline` software traffic is unchanged
+  (client/composed 300/300 px, 1,200 B, steady write 1,264 B, 1.00x/243.09x)
+  and PASS.
+- **Hardware/DMA-BUF blockers (explicitly BLOCKED/absent).** Real DMA-BUF
+  import/export, `zwp_linux_dmabuf_v1`, `linux-drm-syncobj-v1`, native out-
+  fences, physical scanout and hardware recovery classes R2/R3 remain
+  unimplemented and unadvertised. D25–D29 establish the exact lab blockers:
+  llvmpipe surfaceless EGL advertises DMA-BUF import/modifiers but lacks
+  `EGL_MESA_image_dma_buf_export`, `EGL_ANDROID_native_fence_sync` and
+  `EGL_EXT_device_drm`; `EGL_KHR_fence_sync` creates only non-native sync
+  objects; there is no `/dev/dri`, `/dev/udmabuf`, `/dev/dma_heap`, DRM/syncobj
+  node, DRM master or seat in the bounded lab; guest DRM/VKMS/PRIME/explicit-
+  sync evidence is synthetic QEMU TCG only. No hardware/GPU claim is made.
+- **Budget and validation.** No measured ceiling revisions were required:
+  `budget-1798679907` PASS (14 s, peak 565,227,520 B, oom_kill=0;
+  `footprint-1798679924` `budget_verdict=yes`, baseline RSS 5,564/6,144 KiB,
+  deps 64 normal / 70 all / 125 lock, `prod_diagnose_bytes=1815`,
+  `field_count=76`). Authority 49,928/50,900 SLOC (`session/mod.rs` raw
+  6,992/7,130); renderer 2,345/2,400; nested 1,339/1,365; adapter Rust
+  12,543/12,650; Lua shim 2,140/2,200; client presentation 3,166/3,300;
+  deployment 69,321/70,750 SLOC; default authority stripped
+  4,606,240/4,692,000 B; deployment stripped 6,453,696/6,576,000 B; ready RSS
+  5,740/6,144 KiB. The growth is confined to the feature-gated
+  `src/backend/gles_worker.rs` and tests, which are not part of the default
+  authority/renderer/deployment SLOC or default stripped binary measurement
+  (lab/budget.sh measures `software.rs`+`worker.rs` for renderer SLOC); nothing
+  was moved out, excluded/minified/compressed/obfuscated, and no dependency or
+  package was added. Two pre-existing mechanical clippy lints in
+  `tests/compat_lua_adapter.rs` (`useless_format`, `int_plus_one`) were fixed
+  lint-only so the required all-targets accelerated clippy gate could pass;
+  no test semantics changed. Sequential bounded-lab validation (all
+  oom_kill=0): `doctor-1798679032` PASS; `fmt-fix-1798679327`/`fmt-1798679331`
+  PASS; `clippy-1798679335` PASS; `gl-seam-1798679360` PASS (accelerated
+  clippy, gles_worker lib 4/0, egl_probe 1/0, authority_boundary 15/0, release
+  accelerated_gl 11/0 incl. 101 recoveries; peak 789,985,136 B);
+  `test-1798679407` 944 passed / 0 failed / 60 ignored across 68 blocks;
+  `perf-baseline-1798679519` PASS; `working-day-court-1798679531`/`-1798679563`
+  34 PASS / 12 SKIP / 6 BLOCKED / 0 FAIL across 52;
+  `omarchy-court-1798679594`/`-1798679689`/`-1798679781` three 10/0;
+  `usability-court-1798679868` PASS; `lock-court-1798679881` 4/0;
+  `lua-adapter-court-1798679886` 7/0; `budget-1798679907` PASS;
+  `footprint-1798679924` `budget_verdict=yes`.

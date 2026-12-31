@@ -307,6 +307,275 @@ fn client_connectivity_check(sess: &SessionProc, client: &FixtureClient, epoch: 
     let _ = client;
 }
 
+fn apply_fixture_region(expected: &mut [u8], frame: u32, region: (u32, u32, u32, u32)) {
+    let (x, y, w, h) = region;
+    let pattern = fixture_pixels(frame, FIXTURE_WIDTH, FIXTURE_HEIGHT);
+    for oy in y..y + h {
+        for ox in x..x + w {
+            let si = ((oy * FIXTURE_WIDTH + ox) * 4) as usize;
+            let di = ((oy * OUTPUT_WIDTH + ox) * 4) as usize;
+            expected[di..di + 4].copy_from_slice(&pattern[si..si + 4]);
+        }
+    }
+}
+
+const GL_PARTIAL_REGION: (u32, u32, u32, u32) = (40, 30, 20, 15);
+const GL_PARTIAL_PIXEL_BYTES: u64 = 20 * 15 * 4;
+const GL_PARTIAL_WRITE_BYTES: u64 = GL_PARTIAL_PIXEL_BYTES + 64;
+const GL_FULL_PIXEL_BYTES: u64 = (OUTPUT_WIDTH * OUTPUT_HEIGHT * 4) as u64;
+const GL_FULL_WRITE_BYTES: u64 = GL_FULL_PIXEL_BYTES + 64;
+
+#[test]
+fn gl_worker_partial_updates_publish_damage_and_alternate_slots() {
+    println!(
+        "gl-partial: backend=software-GL(llvmpipe/surfaceless EGL) scope=nested contract experiment; no hardware scanout; R2/R3 NOT advertised"
+    );
+    let mut sess = SessionProc::launch_gl(2000, 3000, None);
+    sess.wait_epoch_running(1, T);
+    let mut client = FixtureClient::connect(&sess.socket_path).expect("fixture client");
+    let mut expected = expected_output(1);
+    let mut committed = 0u64;
+    let seq = client.begin_frame(1).expect("frame 1");
+    committed += 1;
+    client.wait_callback(seq, T).expect("callback 1");
+    client.wait_released(seq + 1, T).expect("release 1");
+    sess.wait_output_raw(1, &expected, T, "initial frame");
+    sess.wait_status(
+        |s| {
+            s.get("worker_last_output_slots_valid") == Some(&"2".to_string())
+                && s.get("worker_output_full_writes")
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .unwrap_or(0)
+                    >= 2
+        },
+        T,
+        "initial full slot population",
+    );
+
+    // Warm-up partial update settles both slots' catch-up damage for this
+    // region; the pre-warmup slot still carries the first layer-rect damage.
+    apply_fixture_region(&mut expected, 2, GL_PARTIAL_REGION);
+    let seq = client
+        .begin_frame_region(2, GL_PARTIAL_REGION)
+        .expect("warmup partial frame");
+    committed += 1;
+    client.wait_callback(seq, T).expect("warmup callback");
+    client.wait_released(seq + 1, T).expect("warmup release");
+    sess.wait_output_raw(1, &expected, T, "warmup partial frame");
+    let before = sess.wait_status(
+        |s| {
+            s.get("worker_last_composed_pixels") == Some(&"300".to_string())
+                && s.get("worker_output_partial_writes")
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .unwrap_or(0)
+                    >= 1
+        },
+        T,
+        "warmup partial telemetry",
+    );
+    let before_pixel = before["worker_output_pixel_bytes"].parse::<u64>().unwrap();
+    let before_write = before["worker_output_write_bytes"].parse::<u64>().unwrap();
+    let before_partial = before["worker_output_partial_writes"]
+        .parse::<u64>()
+        .unwrap();
+    let before_full = before["worker_output_full_writes"].parse::<u64>().unwrap();
+    let before_damage = before["worker_damage_recomposes"].parse::<u64>().unwrap();
+
+    // Five steady same-region partial updates at (40,30) 20x15.
+    for i in 0..5u32 {
+        let frame = 3 + i;
+        apply_fixture_region(&mut expected, frame, GL_PARTIAL_REGION);
+        let seq = client
+            .begin_frame_region(frame, GL_PARTIAL_REGION)
+            .expect("begin partial frame");
+        committed += 1;
+        client
+            .wait_callback(seq, T)
+            .unwrap_or_else(|e| panic!("callback partial {frame}: {e}"));
+        client
+            .wait_released(seq + 1, T)
+            .unwrap_or_else(|e| panic!("release partial {frame}: {e}"));
+        sess.wait_output_raw(1, &expected, T, &format!("partial frame {frame}"));
+        let count = u64::from(i + 1);
+        let st = sess.wait_status(
+            |s| {
+                let pixel = s["worker_output_pixel_bytes"].parse::<u64>().unwrap_or(0);
+                let write = s["worker_output_write_bytes"].parse::<u64>().unwrap_or(0);
+                let partial = s["worker_output_partial_writes"]
+                    .parse::<u64>()
+                    .unwrap_or(0);
+                let full = s["worker_output_full_writes"].parse::<u64>().unwrap_or(0);
+                pixel == before_pixel + count * GL_PARTIAL_PIXEL_BYTES
+                    && write == before_write + count * GL_PARTIAL_WRITE_BYTES
+                    && partial == before_partial + count
+                    && full == before_full
+            },
+            T,
+            &format!("partial telemetry update {i}"),
+        );
+        assert_eq!(st["worker_last_output_pixel_bytes"], "1200");
+        assert_eq!(st["worker_last_output_write_bytes"], "1264");
+        assert_eq!(st["worker_last_output_slots_valid"], "2");
+        assert_eq!(st["worker_last_composed_pixels"], "300");
+        assert_eq!(
+            st["worker_damage_recomposes"],
+            (before_damage + count).to_string()
+        );
+    }
+
+    // Byte-exact read_frame after alternating-slot publications.
+    let (hdr, pixels) = sess.read_output().expect("published output");
+    assert_eq!(hdr.epoch, 1);
+    assert_eq!(pixels, expected);
+    let st = sess.status();
+    assert_eq!(st["accepted_connections"], "1");
+    assert_eq!(
+        st["snapshot_bytes_copied"],
+        (committed * FRAME_SNAPSHOT_BYTES).to_string()
+    );
+    let final_pixel = st["worker_output_pixel_bytes"].parse::<u64>().unwrap();
+    let final_write = st["worker_output_write_bytes"].parse::<u64>().unwrap();
+    let final_partial = st["worker_output_partial_writes"].parse::<u64>().unwrap();
+    println!(
+        "gl-partial: region=20x15 at (40,30) partial_pixel_bytes={GL_PARTIAL_PIXEL_BYTES} partial_write_bytes={GL_PARTIAL_WRITE_BYTES} full_pixel_bytes={GL_FULL_PIXEL_BYTES} full_write_bytes={GL_FULL_WRITE_BYTES} steady_partial_writes_delta={} full_writes_delta={} publication_full_to_steady_ratio={:.2}x total_pixel_bytes={final_pixel} total_write_bytes={final_write} total_partial_writes={final_partial} slots_valid={} hardware=false",
+        final_partial - before_partial,
+        st["worker_output_full_writes"].parse::<u64>().unwrap() - before_full,
+        GL_FULL_WRITE_BYTES as f64 / GL_PARTIAL_WRITE_BYTES as f64,
+        st["worker_last_output_slots_valid"]
+    );
+    sess.quit();
+}
+
+#[test]
+fn gl_worker_recovery_recomposes_full_slots_then_resumes_partial() {
+    let mut sess = SessionProc::launch_gl(2000, 3000, None);
+    sess.wait_epoch_running(1, T);
+    let mut client = FixtureClient::connect(&sess.socket_path).expect("fixture client");
+    let mut expected = expected_output(1);
+    let seq = client.begin_frame(1).expect("frame 1");
+    client.wait_callback(seq, T).expect("callback 1");
+    client.wait_released(seq + 1, T).expect("release 1");
+    sess.wait_output_raw(1, &expected, T, "initial frame");
+    sess.wait_status(
+        |s| s.get("worker_last_output_slots_valid") == Some(&"2".to_string()),
+        T,
+        "two valid slots before partial",
+    );
+
+    // Warm-up partial update, then one steady partial update before the kill.
+    for frame in 2..=3u32 {
+        apply_fixture_region(&mut expected, frame, GL_PARTIAL_REGION);
+        let seq = client
+            .begin_frame_region(frame, GL_PARTIAL_REGION)
+            .unwrap_or_else(|e| panic!("partial {frame}: {e}"));
+        client
+            .wait_callback(seq, T)
+            .unwrap_or_else(|e| panic!("callback {frame}: {e}"));
+        client
+            .wait_released(seq + 1, T)
+            .unwrap_or_else(|e| panic!("release {frame}: {e}"));
+        sess.wait_output_raw(1, &expected, T, &format!("partial {frame}"));
+    }
+    let before = sess.wait_status(
+        |s| s.get("worker_last_output_pixel_bytes") == Some(&"1200".to_string()),
+        T,
+        "steady partial before kill",
+    );
+    let full_before = before["worker_output_full_writes"].parse::<u64>().unwrap();
+    let partial_before = before["worker_output_partial_writes"]
+        .parse::<u64>()
+        .unwrap();
+
+    // Kill the worker: replacement Hello restores the full frame from the
+    // authority's sealed snapshot and writes a full slot.
+    let epoch0 = sess.epoch();
+    sess.kill_worker(Signal::KILL);
+    let epoch1 = epoch0 + 1;
+    sess.wait_epoch_running(epoch1, T);
+    sess.wait_output_raw(epoch1, &expected, T, "restored frame");
+    let restored = sess.wait_status(
+        |s| {
+            s["worker_output_full_writes"].parse::<u64>().unwrap_or(0) > full_before
+                && s.get("worker_last_output_slots_valid") == Some(&"1".to_string())
+        },
+        T,
+        "restoration full slot write",
+    );
+    assert_eq!(
+        restored["worker_output_full_writes"]
+            .parse::<u64>()
+            .unwrap(),
+        full_before + 1
+    );
+    assert_eq!(
+        restored["worker_output_partial_writes"]
+            .parse::<u64>()
+            .unwrap(),
+        partial_before
+    );
+
+    // First post-recovery publish targets the other invalid slot: full write,
+    // then the next same-region update is partial again.
+    apply_fixture_region(&mut expected, 4, GL_PARTIAL_REGION);
+    let seq = client
+        .begin_frame_region(4, GL_PARTIAL_REGION)
+        .expect("partial 4 after recovery");
+    client.wait_callback(seq, T).expect("callback 4");
+    client.wait_released(seq + 1, T).expect("release 4");
+    sess.wait_output_raw(epoch1, &expected, T, "post recovery full");
+    let after_full = sess.wait_status(
+        |s| {
+            s["worker_output_full_writes"].parse::<u64>().unwrap_or(0) == full_before + 2
+                && s.get("worker_last_output_slots_valid") == Some(&"2".to_string())
+        },
+        T,
+        "post recovery second full slot",
+    );
+    assert_eq!(
+        after_full["worker_output_partial_writes"]
+            .parse::<u64>()
+            .unwrap(),
+        partial_before
+    );
+    assert_eq!(
+        after_full["worker_last_output_pixel_bytes"],
+        GL_FULL_PIXEL_BYTES.to_string()
+    );
+
+    apply_fixture_region(&mut expected, 5, GL_PARTIAL_REGION);
+    let seq = client
+        .begin_frame_region(5, GL_PARTIAL_REGION)
+        .expect("partial 5 after recovery");
+    client.wait_callback(seq, T).expect("callback 5");
+    client.wait_released(seq + 1, T).expect("release 5");
+    sess.wait_output_raw(epoch1, &expected, T, "post recovery partial");
+    let after_partial = sess.wait_status(
+        |s| {
+            s["worker_output_partial_writes"]
+                .parse::<u64>()
+                .unwrap_or(0)
+                == partial_before + 1
+        },
+        T,
+        "post recovery partial write",
+    );
+    assert_eq!(
+        after_partial["worker_last_output_pixel_bytes"],
+        GL_PARTIAL_PIXEL_BYTES.to_string()
+    );
+    assert_eq!(
+        after_partial["worker_last_output_write_bytes"],
+        GL_PARTIAL_WRITE_BYTES.to_string()
+    );
+    assert_eq!(after_partial["worker_last_output_slots_valid"], "2");
+    let (hdr, pixels) = sess.read_output().expect("published output");
+    assert_eq!(hdr.epoch, epoch1);
+    assert_eq!(pixels, expected);
+    assert_eq!(after_partial["accepted_connections"], "1");
+    assert_eq!(after_partial["active_connections"], "1");
+    sess.quit();
+}
+
 #[test]
 fn gl_worker_completion_fault_semantics_and_one_shot() {
     let mut sess = SessionProc::launch_gl(1500, 3000, None);

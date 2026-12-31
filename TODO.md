@@ -1100,7 +1100,30 @@ rather than adding more.
   GPU/DRM/accelerated-worker damage publication and telemetry, nested runtime
   byte measurement, runtime scaled-transform mapping, animations/blur/shadow
   damage expansion and effect damage.
-  Steps (3) and (8)–(11) remain open.
+- [ ] D222 §D item 9 — GPU buffer import/synchronisation and accelerated
+  composition: **partial software-GL slice complete (D231)**. The feature-gated
+  `accelerated-gl` Mesa surfaceless llvmpipe worker now composes only safe
+  damage regions into its persistent offscreen target, reads back only those
+  rows, publishes through `FrameWriterState::write_frame_damage`/
+  `OutputDamage` with per-slot history and the same truthful output telemetry
+  as the software worker, waits explicitly and boundedly (2 s) for EGL fence
+  completion before readback/publication, and gates publication on a
+  generation-checked `SyncGate`. Measured accelerated llvmpipe 20x15 partial
+  publication is 1,200 B pixels / 1,264 B incl. header vs 307,200 B / 307,264 B
+  full on 320x240 (243.09x), with recovery full recompose/read_frame exactness
+  and 101/101 seeded recoveries. **Remaining item-9 blockers (BLOCKED/absent,
+  no hardware or DMA-BUF claim):** real DMA-BUF import/export,
+  `zwp_linux_dmabuf_v1`, `linux-drm-syncobj-v1`, explicit native out-fences,
+  physical scanout and hardware recovery classes R2/R3 are not implemented or
+  advertised. D25–D29 establish the exact lab blockers: llvmpipe lacks
+  `EGL_MESA_image_dma_buf_export` and `EGL_ANDROID_native_fence_sync`
+  (`EGL_KHR_fence_sync` is non-native only), there is no `/dev/dri`,
+  `/dev/udmabuf`, `/dev/dma_heap`, syncobj or DRM master/seat in the bounded
+  lab, and guest DRM/VKMS/PRIME/explicit-sync evidence is synthetic QEMU TCG
+  only. GPU buffer import/synchronisation and hardware verification remain
+  open; D231 is a bounded software-GL contract slice only.
+  Steps (3), (8), (10), (11) and the hardware/DMA-BUF portion of (9) remain
+  open.
 - [ ] Finish the targeted corrections, then tighten the measured budgets to
   reflect deleted code (never keep stale headroom silently, never minify or
   obscure code to fit a line count). The existing TODO and Atlases govern the

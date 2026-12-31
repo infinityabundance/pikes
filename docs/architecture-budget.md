@@ -4700,3 +4700,55 @@ D56/D58/D59/D61/D62/D63/D64/D65/D66/D67/D68/D73/D82/D83/D84/D85/D86/D87/D88/D89/
   `budget-1798678168` PASS; `footprint-1798677707` `budget_verdict=yes`; all
   oom_kill=0. Details in `docs/decisions.md` D230, `docs/evidence.md` D230,
   `docs/contracts.md` §126 and `docs/performance-atlas.md` §16.
+
+## D231 measured addition — accelerated software-GL damaged composition, publication and explicit sync
+
+- **Scope.** Feature-gated `src/backend/gles_worker.rs` persistent-target partial
+  composition/readback, safe damage fallback/occlusion/removal/recovery,
+  `FrameWriterState`/`OutputDamage` publication and existing output telemetry,
+  bounded explicit EGL fence wait + `SyncGate` + sync counters/log;
+  `tests/accelerated_gl.rs` steady partial and recovery tests;
+  `tests/common/mod.rs` partial-region fixture helper; `gles_worker::tests`
+  unit oracles; two mechanical lint-only fixes in `tests/compat_lua_adapter.rs`;
+  D231 docs. No dependency, diagnose schema field (`field_count=76`), IPC v11
+  change, stock Omarchy file, image build, Lua split or minification change.
+- **Measured fresh bounded lab (`budget-1798679907` PASS, 14 s, peak
+  565,227,520 B, oom_kill=0; `footprint-1798679924` `budget_verdict=yes`,
+  baseline RSS 5,564/6,144 KiB, deps 64 normal / 70 all / 125 lock,
+  `prod_diagnose_bytes=1815`, `field_count=76`).** Authority
+  **49,928/50,900** SLOC in 52 production files (`session/mod.rs` raw
+  **6,992/7,130**, SLOC 5,620; `core/control.rs` 3,283;
+  `session/wayland.rs` 3,188; `session/surface.rs` 3,116); renderer
+  **2,345/2,400** SLOC; nested presenter **1,339/1,365**; adapter Rust
+  **12,543/12,650**; Lua shim **2,140/2,200** lines; client presentation
+  **3,166/3,300**; deployment **69,321/70,750** SLOC. Authority unstripped
+  **38,842,392 B** (diagnostic reference 39,600,000) / stripped
+  **4,606,240/4,692,000 B**; Lua adapter unstripped 6,542,872 B (reference
+  6,680,000) / stripped 1,164,824/1,185,000 B; Hyprland adapter unstripped
+  3,884,352 B (reference 3,960,000) / stripped 682,632/695,800 B; deployment
+  stripped **6,453,696/6,576,000 B**; ready RSS 5,740/6,144 KiB (budget),
+  baseline RSS 5,564/6,144 KiB (footprint); idle 0 ns / 0 ctx.
+- **Ceiling revisions.** None required; every existing ceiling remains passing
+  and unchanged. The new production code is confined to the non-default
+  feature-gated `src/backend/gles_worker.rs` (plus tests), which is not part of
+  the default authority/renderer/deployment SLOC or default stripped binary
+  measurement (`lab/budget.sh` measures `backend/software.rs` +
+  `backend/worker.rs` for renderer SLOC). It is not counted as zero or
+  concealed; the default artifact sizes are unchanged because the worker is
+  feature-gated and not linked into the default binary. No code was moved out
+  of a measured boundary, excluded, minified, compressed or obfuscated; no Lua
+  split and no dependency/package was added.
+- **Validation summary.** `doctor-1798679032` PASS; fmt-fix/fmt/clippy PASS;
+  `gl-seam-1798679360` PASS (accelerated clippy, gles_worker lib 4/0,
+  egl_probe 1/0, authority_boundary 15/0, release accelerated_gl 11/0 incl.
+  101 recoveries; steady partial 1,200 B pixels / 1,264 B header vs full
+  307,200/307,264 B, 243.09x); `test-1798679407` **944 passed / 0 failed / 60
+  ignored across 68 blocks**; `perf-baseline-1798679519` PASS;
+  `working-day-court-1798679531`/`-1798679563` 34/12/6/0 across 52;
+  `omarchy-court-1798679594`/`-1798679689`/`-1798679781` three 10/0;
+  `usability-court-1798679868` PASS; `lock-court-1798679881` 4/0;
+  `lua-adapter-court-1798679886` 7/0; `budget-1798679907` PASS;
+  `footprint-1798679924` `budget_verdict=yes`; all oom_kill=0. Hardware/
+  DMA-BUF/DRM/scanout/R2/R3 remain BLOCKED/absent (D25–D29, D231). Details in
+  `docs/decisions.md` D231, `docs/evidence.md` D231, `docs/contracts.md` §127
+  and `docs/performance-atlas.md` §17.

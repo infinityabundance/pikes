@@ -2703,7 +2703,7 @@ fn omarchy_float_relative_move_uses_outer_rect_clamps_and_fails_closed() {
             "err invalid move delta",
         ),
         (
-            format!("omarchy-float-move-rel 999999 1 1"),
+            "omarchy-float-move-rel 999999 1 1".to_string(),
             "err unknown window",
         ),
     ] {
@@ -4232,7 +4232,7 @@ fn authority_adapter_key_state_validates_tracks_and_auto_releases() {
     let stale_before = status_num(&sess.status(), "adapter_key_rejected");
     adapter.send("key 10 4 47 up\n");
     sess.wait_status(
-        |s| status_num(s, "adapter_key_rejected") >= stale_before + 1,
+        |s| status_num(s, "adapter_key_rejected") > stale_before,
         T,
         "stale up rejected",
     );

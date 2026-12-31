@@ -14839,3 +14839,74 @@ IPC request coverage baseline (D224)
   output publication, incremental snapshot retention, scaled-transform/effect
   damage mapping, nested runtime measurements, and physical/paired Hyprland
   claims remain open.
+
+## 127. Accelerated software-GL worker damage composition, publication and explicit completion sync (D231)
+
+- **Scope and non-claims.** The feature-gated `accelerated-gl` worker
+  (`src/backend/gles_worker.rs`) remains a Mesa surfaceless llvmpipe
+  software-GL contract experiment. D231 makes only its feasible honest slice
+  damage-proportional and synchronisation-explicit. It imports no DMA-BUF,
+  advertises no `linux-dmabuf`/`linux-drm-syncobj-v1`, performs no DRM/KMS
+  scanout and claims no hardware acceleration, native fence or R2/R3 recovery.
+- **Persistent-target damage composition.** `GlesCompositor` keeps one
+  persistent offscreen XRGB8888 target and a `target_valid` history flag.
+  `render_damage(layers, requested, out)` clips the requested region to the
+  output, draws the background/border/layer geometry clipped to that region,
+  waits for completion, reads back **only** that region with a sub-rectangle
+  `copy_framebuffer`, and updates only those rows of `out` while forcing XRGB
+  alpha to `0xFF`. It falls back to a full redraw/readback when the target is
+  invalid (initial frame, `invalidate`, recovery) or the output buffer is not a
+  full frame. Background dim and border-ring dim/opacity textures are cached
+  per dim key; ARGB/XRGB transparency, opacity, clip, source crop and border
+  semantics are unchanged. The worker mirrors D229's safe-hint contract:
+  content-only `Present`/`Scene` updates compose the validated hint clipped to
+  stable placement; moves/style/border/clip/source/format/dim changes use old/
+  new layer rectangles; order changes, uninitialized target or full-output dim
+  changes use full damage; identical, empty, off-output or fully occluded
+  updates publish nothing; removals recompose the removed layer rectangle when
+  visible; `Hello`/`HelloArena`/recovery always recompose full.
+  Fractional source opacity can round one channel differently between the
+  software integer oracle and GL's blend unit; the unit oracle compares that
+  step byte-exactly against full GL composition, while all other tested scene
+  steps match the software oracle byte-exactly.
+- **Damage-proportional output publication and telemetry.** The GL worker owns
+  a `FrameWriterState` and publishes through `write_frame_damage` with the
+  composited `OutputDamage` (full `None` on full recompose/recovery). Per-slot
+  valid/pending history, header-last atomic publication, alternating slots and
+  restart/recovery full writes are identical to D230. `PresentedStats`
+  `output_pixel_bytes`, `output_write_bytes`, `output_slots_valid`,
+  `output_partial_write` and `output_full_write` are populated by the GL worker
+  and accumulated by the unchanged authority status fields (`worker_output_*`,
+  `worker_last_output_*`). IPC stays v11 and the diagnose schema is unchanged
+  (`field_count=76`).
+- **Explicit bounded completion sync and publication gate.** Before readback or
+  publication the renderer obtains the frame's sync point and calls
+  `EGLFence::client_wait(Some(2 s), true)` for an `EGLFence`; a timeout fails
+  the worker (`timeouts` counter), an error or unknown fence type fails closed
+  (`failures` counter), and a fence-less sync point records `Signaled` (the
+  renderer's synchronous `glFinish` path). `SyncGate` binds completion to the
+  render generation: pending, failed, timed-out or stale-generation completions
+  cannot authorize publication. Worker-local `SyncCounters` and a bounded
+  `gl-worker: sync evidence=...` stderr line report the observed evidence
+  (`egl_fence_sync native=no wait=explicit_client_wait timeout_ms=2000` on the
+  pinned llvmpipe lab, with `0` timeouts/failures). No authority status or IPC
+  field was added, so no hardware/async fence claim is made.
+- **Verification contract.** Unit tests in `gles_worker::tests` cover the
+  partial-vs-full/software oracle sequence (content update, move, border/opacity,
+  border-crossing region, dim, dimmed partial update, add opaque occluder,
+  occlusion helper with ARGB non-occluder, removals, invalidated recovery full,
+  post-recovery partial), alternating-slot `FrameWriterState`/`read_frame`
+  exactness with full/partial telemetry and restart full recovery, `SyncGate`
+  pending/stale/failed rejection, and sync counters. `tests/accelerated_gl.rs`
+  adds real-client steady partial publication (five 20x15 updates at (40,30),
+  each 1,200 B pixels + 64 B header = 1,264 B, zero full writes, slots valid 2,
+  `read_frame` byte-exact) and SIGKILL recovery (restored Hello full write,
+  first post-recovery full slot, then steady partial) plus the existing 101
+  seeded recoveries. Measured accelerated llvmpipe comparison (320x240,
+  deterministic 160x120 SHM fixture): partial pixel/write **1,200 B / 1,264 B**
+  vs full frame **307,200 B / 307,264 B** (full/steady **243.09x**); first
+  warm-up partial still catches up the other slot's first layer-rect damage
+  (76,800 B), after which same-region updates are 1,264 B; software
+  `perf-baseline` remains unchanged. No DMA-BUF/hardware/DRM/scanout or
+  paired-Hyprland claim is made; see D25–D29/D231 for the BLOCKED hardware and
+  DMA-BUF blockers.

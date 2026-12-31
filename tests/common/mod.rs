@@ -2834,6 +2834,54 @@ impl FixtureClient {
         Ok(seq)
     }
 
+    /// Write only one `(x, y, w, h)` region of the fixture pattern for `frame`
+    /// into the client's SHM backing, leaving every other pixel untouched.
+    pub fn write_fixture_region(
+        &self,
+        frame: u32,
+        region: (u32, u32, u32, u32),
+    ) -> Result<(), String> {
+        let (x, y, w, h) = region;
+        if w == 0
+            || h == 0
+            || x.saturating_add(w) > FIXTURE_WIDTH
+            || y.saturating_add(h) > FIXTURE_HEIGHT
+        {
+            return Err(format!(
+                "invalid fixture region {x},{y} {w}x{h} in {FIXTURE_WIDTH}x{FIXTURE_HEIGHT}"
+            ));
+        }
+        let pattern = fixture_pixels(frame, FIXTURE_WIDTH, FIXTURE_HEIGHT);
+        for oy in y..y + h {
+            let start = ((oy * FIXTURE_WIDTH + x) * 4) as usize;
+            let end = start + (w * 4) as usize;
+            self.file
+                .write_all_at(&pattern[start..end], start as u64)
+                .map_err(|e| format!("write fixture region: {e}"))?;
+        }
+        Ok(())
+    }
+
+    /// Commit a frame whose backing region `(x, y, w, h)` is overwritten with
+    /// `frame`'s pattern and whose surface damage covers only that region.
+    /// Other pixels keep their previous committed bytes.
+    pub fn begin_frame_region(
+        &mut self,
+        frame: u32,
+        region: (u32, u32, u32, u32),
+    ) -> Result<u64, String> {
+        self.write_fixture_region(frame, region)?;
+        let (x, y, w, h) = region;
+        self.surface.attach(Some(&self.buffer), 0, 0);
+        self.surface.damage(x as i32, y as i32, w as i32, h as i32);
+        let seq = self.next_frame;
+        self.next_frame += 1;
+        let _callback = self.surface.frame(&self.qh, seq);
+        self.surface.commit();
+        self.conn.flush().map_err(|e| format!("flush: {e:?}"))?;
+        Ok(seq)
+    }
+
     pub fn wait_callback(&mut self, seq: u64, timeout: Duration) -> Result<(), String> {
         pump_until(
             &self.conn,

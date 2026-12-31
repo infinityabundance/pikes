@@ -17622,3 +17622,67 @@ no host devices, no Python). Artifacts are fresh under `lab/artifacts/`.
   transforms, animations/blur/shadow and effect damage expansion and paired
   Hyprland differential evidence remain open. Claims are Pikes-only
   software-headless 320x240; no physical GPU/DRM/seat/input-to-photon claim.
+
+## D231 — Accelerated software-GL damage composition, proportional publication and explicit completion sync evidence
+
+- **Scope.** `src/backend/gles_worker.rs` persistent target damage composition
+  (`render_damage`, `target_valid`, region-clipped draws, sub-region
+  `copy_framebuffer` readback, dim/background/border cache), safe D229-style
+  damage fallback/occlusion/removal/`Hello` semantics, `FrameWriterState`/
+  `OutputDamage` publication and existing `PresentedStats` output telemetry,
+  bounded explicit `EGLFence::client_wait(Some(2 s), true)` completion wait,
+  `SyncGate` generation gate, `SyncCounters` and truthful stderr log;
+  `tests/accelerated_gl.rs` steady partial publication and recovery tests;
+  `tests/common/mod.rs` fixture partial-region helper; `gles_worker::tests`
+  unit oracles and gate tests; two mechanical lint-only fixes in
+  `tests/compat_lua_adapter.rs`; D231 docs. No dependency, stock Omarchy file,
+  diagnose schema (`field_count=76`), IPC (`v11`) or budget ceiling change.
+- **GL damage/publication oracle.** Unit tests compare partial GL composition
+  byte-exactly with full GL/software composition across content partial
+  updates, moves, border/opacity (fractional opacity compared against full GL
+  because the software integer oracle and GL blend unit round one channel
+  differently), border-crossing partial regions, dim, dimmed partial updates,
+  opaque occlusion/ARGB non-occluder, removals, invalidated recovery full
+  recomposition and post-recovery partial updates. A second unit test drives
+  `FrameWriterState::write_frame_damage` from compositor output and asserts
+  first-two full writes, steady 20x15 partial writes of 1,200 B + 64 B header =
+  1,264 B, slots valid 2, restart two-full-slot recovery, partial resume and
+  byte-exact `read_frame` on every alternating slot. `SyncGate` rejects
+  pending, failed and stale-generation publication; `render_damage` records
+  the observed `egl_fence_sync native=no` completion and zero timeouts/
+  failures.
+- **Accelerated integration measurement (`gl-seam-1798679360`, release 320x240
+  llvmpipe software-GL).** Five steady 20x15 updates at (40,30) each publish
+  `output_pixel_bytes=1,200`, `output_write_bytes=1,264`, one partial write,
+  zero full writes, `slots_valid=2`, `composed_pixels=300`, `read_frame`
+  byte-exact; full frame is 307,200 B / 307,264 B (full/steady 243.09x). One
+  warm-up partial catches up the other slot's initial layer-rect damage
+  (76,800 B). SIGKILL recovery: restored `Hello` writes one full slot, first
+  post-recovery publish writes the other invalid slot full (307,200 B), then
+  the next same-region update is partial (1,200/1,264 B), byte-exact over the
+  original connection. Existing 101 seeded recoveries pass (101/101; seed
+  `0x474c7365616d0001`, iterations 65; authority/worker FD and RSS bounds
+  unchanged). Software `perf-baseline-1798679519` remains PASS with the same
+  1,200 B/1,264 B steady publication and 1.00x composition.
+- **Bounded-lab validation (sequential, all oom_kill=0, swap 0, 2 CPUs, 256
+  PIDs).** `doctor-1798679032` PASS; `fmt-fix-1798679327`/`fmt-1798679331`
+  PASS; `clippy-1798679335` PASS; `gl-seam-1798679360` PASS (gles_worker lib
+  4/0, egl_probe 1/0, authority_boundary 15/0, release accelerated_gl 11/0,
+  44 s, peak 789,985,136 B); `test-1798679407` 944 passed / 0 failed / 60
+  ignored across 68 blocks (109 s, peak 3,006,455,808 B);
+  `perf-baseline-1798679519` PASS; `working-day-court-1798679531`/
+  `-1798679563` 34 PASS / 12 SKIP / 6 BLOCKED / 0 FAIL across 52;
+  `omarchy-court-1798679594`/`-1798679689`/`-1798679781` three 10/0;
+  `usability-court-1798679868` PASS; `lock-court-1798679881` 4/0;
+  `lua-adapter-court-1798679886` 7/0; `budget-1798679907` PASS (14 s, peak
+  565,227,520 B; no ceiling revisions); `footprint-1798679924`
+  `budget_verdict=yes` (baseline RSS 5,564/6,144 KiB, `prod_diagnose_bytes=1815`,
+  `field_count=76`, deps 64/70/125).
+- **Hardware/DMA-BUF blockers and non-claims.** Real DMA-BUF import/export,
+  `zwp_linux_dmabuf_v1`, `linux-drm-syncobj-v1`, native out-fences, physical
+  scanout and hardware R2/R3 remain BLOCKED/absent (D25–D29): llvmpipe lacks
+  `EGL_MESA_image_dma_buf_export`, `EGL_ANDROID_native_fence_sync`,
+  `EGL_EXT_device_drm`; `/dev/dri`, `/dev/udmabuf`, `/dev/dma_heap` and
+  syncobj/DRM master/seat are absent in the bounded lab; guest DRM/VKMS/PRIME/
+  explicit-sync evidence is synthetic QEMU TCG only. D231 is a bounded
+  software-GL contract slice and makes no hardware/GPU/async-fence claim.

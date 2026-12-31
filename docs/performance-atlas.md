@@ -887,3 +887,50 @@ SHM fixture; no physical GPU/DRM/seat, accelerated-worker publication,
 nested runtime, input-to-photon or paired Hyprland differential claim is made.
 See `docs/decisions.md` D230, `docs/evidence.md` D230,
 `docs/contracts.md` §126 and `docs/architecture-budget.md` D230.
+
+## 17. D231 accelerated software-GL damage composition and publication
+
+D231 extends damage proportionality and truthful output telemetry to the
+feature-gated `accelerated-gl` Mesa surfaceless llvmpipe worker (a software-GL
+contract experiment, not hardware). The persistent offscreen target composes
+only the safe damage region, reads back only that region, and publishes through
+`FrameWriterState::write_frame_damage` with per-slot history and the same
+`PresentedStats` output counters as the software worker. The worker waits
+explicitly and boundedly (2 s) on the EGL fence before readback/publication and
+only authorizes publication for the completed render generation. The pinned
+lab observes `EGL_KHR_fence_sync` non-native completion (`native=no`, zero
+timeouts/failures); no hardware or async fence is claimed.
+
+**Measured accelerated llvmpipe publication (`gl-seam-1798679360`, release
+320x240, deterministic 160x120 SHM fixture, 20x15 partial region at (40,30),
+warm-up then five steady partial updates).**
+
+| Quantity | Full frame | Accelerated steady partial |
+|---|---:|---:|
+| Composed/readback pixels | 76,800 px | **300 px** |
+| Output pixel payload bytes | 307,200 B | **1,200 B** |
+| Output write bytes incl. 64 B header | 307,264 B | **1,264 B** |
+| Partial / full writes per update | 0 / 1 | **1 / 0** |
+| Slots valid after update | 2 | **2** |
+| Full-frame / steady write ratio | 1.00x | **243.09x** |
+| Warm-up slot catch-up write | — | 76,800 B (first layer-rect damage) |
+| Recovery full slot writes | — | 2 full slots, then partial resumes |
+
+Software `perf-baseline-1798679519` remains unchanged: client/composed
+300/300 px / 1,200 B (amplification 1.00x), steady output write 1,264 B,
+full/steady 243.09x, all oracles PASS. Oracle evidence: unit tests compare
+partial GL against full GL/software composition across content updates, moves,
+border/opacity, border-crossing regions, dim, occlusion, removals and recovery
+(fractional opacity is matched byte-exactly against full GL because the
+software integer oracle rounds one channel differently); integration tests
+assert `read_frame` exactness on alternating slots and recovery over a real
+client connection.
+
+**Non-claims and blockers.** Measurements are nested software-GL llvmpipe only;
+there is no hardware acceleration, DMA-BUF import/export, `linux-dmabuf`,
+`linux-drm-syncobj-v1`, native fence, DRM/KMS scanout, physical output or R2/R3
+claim. D25–D29 and D231 record the BLOCKED hardware/DMA-BUF blockers (no
+export/native-fence extensions on llvmpipe, no `/dev/dri`/`/dev/udmabuf`/
+`/dev/dma_heap`/syncobj/seat/DRM master; guest DRM evidence is synthetic QEMU
+TCG only). See `docs/decisions.md` D231, `docs/evidence.md` D231 and
+`docs/contracts.md` §127.
