@@ -16019,3 +16019,59 @@ IPC request coverage baseline (D224)
   `pikes_observation=PASS`, `dwindle_reference_compare=matched=15`, 141 s,
   container peak `2,433,785,856 B`, `oom_kill=0`, swap 0, 2 CPUs, 256 PIDs);
   artifacts and non-claims in `docs/evidence.md` D248.
+
+## 144. Stock Omarchy clipboard history, global-shortcut workflow and launcher prerequisites in the bounded desktop court (D249 / D242 §C/D)
+
+- **Guest helper closure contract.** `lab/compat_court.sh` `run_guest`
+  stages into the read-only runtime share only pinned-image binaries and
+  their measured closures: `jq` + `libjq.so.1` + `libonig.so.5`, `setpriv`
+  + `libcap-ng.so.0`, GNU `mktemp`/`timeout` (BusyBox `mktemp` lacks
+  `--tmpdir`), and `perl` + `libperl.so` + the exact 23 module files loaded
+  by the stock `capture.sh` `Encode`/`JSON::PP` invocation plus the five
+  required auto XS shared objects (`Encode`, `Encode/Unicode`, `Fcntl`,
+  `List/Util`, `Storable`). `omarchy-shell-run.sh` exports
+  `PERL5LIB=/mnt/runtime/perl5/arch:/mnt/runtime/perl5/share`; no package
+  pin, dependency, budget or guest bound changes. Runtime share size is
+  recorded in `guest/runtime-manifest.txt` (`4569` entries,
+  `612,874,930 B`, +37 files/+15,829,839 B over D248).
+- **Stock clipboard history contract.** The guest runs the unmodified
+  `shell/plugins/clipboard/capture.sh` direct text capture and the real
+  `wl-copy`/`wl-paste` roundtrip plus shell watcher path, then requires the
+  observed stock history file to contain the copied payload before claiming
+  `behavior.clipboard.transfer=verified:transfer_works:wl-copy-wl-paste-and-stock-history`.
+  Both sides record helper presence/versions and capture errors; failure to
+  capture leaves the value honest (`wl-copy-wl-paste-roundtrip` without
+  history or `unknown`). The guest records
+  `omarchy_clipboard_stock_history_captured=yes`, `capture_direct=ok`,
+  `qs_capture_errors=0`, `perl_probe="ok"`, `jq_version=jq-1.8.2`,
+  `setpriv_version=setpriv from util-linux 2.42.4`,
+  `history_sha256=a742bb5e...` and payload head in
+  `compat-court-1798740329`.
+- **Global-shortcut workflow contract.** The guest records the pinned
+  `default/omarchy/shortcuts` entry count/sha256 (`46`,
+  `e8531e29...`), `hyprctl -j binds` count (`252`) and, using Hyprland's
+  real Lua dispatcher `hl.dsp.global("omarchy:menu.root")` (the same
+  action the pinned `SUPER+SPACE` binding runs), requires the real stock
+  `omarchy-menu` layer to open, the captured frame to change, a second
+  dispatch to remove the layer, and the shell to remain alive throughout,
+  then emits `behavior.global_shortcuts.workflow=verified:shortcut_executes:...`.
+  Pikes sends the existing authority synthetic chord (`synthetic-modifiers
+  64 0 0 0`, `synthetic-key 57 pressed|released`) through the pinned
+  configured binding, requires the stock shell menu overlay to open and
+  change the output then hide cleanly, and emits the same behavioral outcome
+  with a distinct measured detail. Trigger methods are recorded, not
+  conflated; an IPC-only menu open is never used for this row.
+- **Launcher probe contract.** The guest records the staged
+  `omarchy-launch-shell` presence/sha256 and its prerequisites without
+  executing or fabricating services: `systemd-cat=missing`,
+  `/run/systemd=missing`, `uwsm=missing`, session D-Bus `missing` (`logger`
+  present), `used=direct_quickshell_launch`. While any prerequisite is
+  missing the stock launcher path remains blocked and documented.
+- **Observation/comparison contract.** Only measured, manifest-classified
+  keys change in `compat-observation/2`; `desktop-compare.txt` on
+  `compat-court-1798740329` is `rows=88 match=27 diff=56 unknown=5
+  architectural_difference=0` with new MATCH
+  `behavior.global_shortcuts.workflow` and strengthened
+  `behavior.clipboard.transfer`; `workspace.count` remains DIFF (2 vs 10),
+  comparator/gate/self-test unchanged. Honest scope and non-claims remain in
+  `docs/evidence.md` D249.

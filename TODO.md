@@ -3272,8 +3272,17 @@ existing bounded Docker laboratory, subject to every existing safety limit.
   menu overlay, `wl-copy`/`wl-paste` roundtrip, rendered-frame theme pixels
   and Pikes external Hyprland/Lua adapters + trusted data-control
   (`compat-court-1798738981` PASS; desktop compare match=26 diff=56
-  unknown=6). Still open next bullet: full stock Omarchy/Quickshell/themes/
-  services/companion oracle and complete reference behaviour capture.)
+  unknown=6). D249 adds guest staged `jq`/`perl`/`setpriv`/GNU
+  `mktemp`/`timeout` closure so the unmodified stock clipboard plugin
+  captures real history (`stock_history_captured=yes`, direct capture `ok`,
+  payload in clipboard-history.json), triggers the stock shell global
+  shortcut through Hyprland's Lua global dispatcher on both sides (menu
+  open/change/toggle-close, shell alive), and records `omarchy-launch-shell`
+  prerequisites (`systemd-cat`/`/run/systemd`/`uwsm`/session D-Bus missing;
+  direct Quickshell launch kept) (`compat-court-1798740329` PASS; desktop
+  compare match=27 diff=56 unknown=5). Still open next bullet: full stock
+  Omarchy/Quickshell/themes/services/companion oracle and complete reference
+  behaviour capture.)
 - [ ] Build a complete genuine Omarchy reference desktop using pinned Hyprland:
   stock unmodified Omarchy config; real Quickshell and stock plugins; complete
   stock themes, wallpaper assets and fonts; required applications and companion
@@ -3293,10 +3302,20 @@ existing bounded Docker laboratory, subject to every existing safety limit.
   (usable area `0,26,320,214`). Remaining: launch through
   `omarchy-launch-shell`/uwsm/systemd, stock wallpaper/font assets (sparse
   fixture has 24 `colors.toml`, 0 other files), D-Bus/PipeWire/
-  NetworkManager/UPower/polkit/PAM/systemd companion services, guest stock
-  clipboard history capture (initramfs lacks `perl`/`jq`), global-shortcut
-  trigger, complete package closure and virtual input/seat; no full stock
-  desktop certification yet.
+  NetworkManager/UPower/polkit/PAM/systemd companion services, complete
+  package closure and virtual input/seat; no full stock desktop
+  certification yet. **D249 partial:** the stock clipboard history plugin
+  path now runs in the guest with staged `perl`/`jq`/`setpriv`/mktemp/
+  timeout closure (direct `capture.sh` `ok`, real watcher history file
+  captured with payload, `qs_capture_errors=0`), and the stock shell's
+  `omarchy:menu.root` global shortcut executes on both sides (guest via
+  Hyprland's Lua global dispatcher; Pikes via configured `SUPER+SPACE`
+  synthetic chord, both menu open/change/hide with shell alive). Stock
+  launcher path is explicitly blocked, not fabricated: guest reports
+  `systemd-cat=missing`, `/run/systemd=missing`, `uwsm=missing`, session
+  D-Bus `missing` (`logger` present), so direct `quickshell -n -p` launch
+  remains; wallpaper/font assets, companion services, virtual input/seat
+  and full certification remain open.
 - [ ] Capture reference behaviour comprehensively across every supported stock
   desktop state, including visual, input, IPC, Lua, protocol, service, recovery
   and performance observations. **D247 partial:** first bounded desktop
@@ -3312,6 +3331,15 @@ existing bounded Docker laboratory, subject to every existing safety limit.
   adapters; `workspace.count` remains DIFF 2 vs 10; global-shortcut trigger /
   focus-grab / night-light / subsurface / waybar rows remain UNKNOWN; no
   visual parity claim; comprehensive stock state coverage remains open.
+  **D249 partial:** `compat-court-1798740329` adds real guest stock
+  clipboard-history capture and real global-shortcut menu toggle on both
+  sides, moving `behavior.global_shortcuts.workflow` to MATCH and
+  strengthening `behavior.clipboard.transfer`
+  (`rows=88 match=27 diff=56 unknown=5`), with measured helper/shortcut/
+  launcher evidence and honest launcher blocker; `workspace.count` remains
+  DIFF 2 vs 10; focus-grab / night-light / subsurface / waybar rows remain
+  UNKNOWN; no visual parity claim; comprehensive stock state coverage
+  remains open.
 
 ### D. Executable end-to-end parity contract
 - [ ] Every Atlas entry must carry stable unique identity, exact upstream
@@ -3323,11 +3351,12 @@ existing bounded Docker laboratory, subject to every existing safety limit.
   applicable). **D247 partial:** separate manifest-classified desktop
   observations and `desktop-compare.txt` now provide a reproducible first
   workflow comparison (D247 MATCH 22 / DIFF 56 / UNKNOWN 10 rows; D248
-  `compat-court-1798738981` MATCH 26 / DIFF 56 / UNKNOWN 6 rows; real shell
-  displayed both sides, workspace/client/foot/config/IPC/clipboard rows
-  matched) without changing the existing comparator/gate/self-test or
-  claiming Atlas Verified parity (still 0); complete per-Atlas differential
-  coverage remains open.
+  `compat-court-1798738981` MATCH 26 / DIFF 56 / UNKNOWN 6 rows; D249
+  `compat-court-1798740329` MATCH 27 / DIFF 56 / UNKNOWN 5 rows; real shell
+  displayed both sides, workspace/client/foot/config/IPC/clipboard/global-
+  shortcut rows matched) without changing the existing comparator/gate/
+  self-test or claiming Atlas Verified parity (still 0); complete per-Atlas
+  differential coverage remains open.
 - [ ] A command returning `ok`, an advertised protocol, an installed binding,
   source existence or two independent non-differential tests are not proof of
   parity; verify actual resulting behaviour in the real consumer. Release gate

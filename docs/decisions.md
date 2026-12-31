@@ -20320,3 +20320,102 @@ Omarchy edit, no diagnose schema change (`field_count=76`), no minification.
   external adapters are bypassed by reimplementing their behaviour in the
   authority; or safety limits or the existing comparator/gate/self-test are
   weakened.
+
+## D249 — Stock clipboard history capture, global-shortcut workflow and launcher-path probes (D242 §C/D)
+
+- **Decision.** Close the two highest-value feasible gaps from the pinned
+  primary image assets inside the existing bounded `compat-court` workflow
+  (no new dependency, package pin, Rust/C source, test, budget or gate
+  change). Stage a minimal, measured helper closure into the existing guest
+  runtime share so the unmodified stock Omarchy clipboard plugin can actually
+  capture history under real Hyprland, and exercise the stock shell's
+  registered `omarchy:menu.root` global shortcut on both sides. Investigate
+  the stock `omarchy-launch-shell` path without fabricating systemd/D-Bus
+  services and record the exact preconditions that block it in the guest.
+- **Guest clipboard helper staging (pinned image binaries, no new pin).**
+  `run_guest` stages `jq` (30,800 B; `libjq.so.1` 350,384 B;
+  `libonig.so.5` 622,584 B), `setpriv` (47,272 B; `libcap-ng.so.0` 34,896 B),
+  GNU coreutils `mktemp` (47,416 B, because BusyBox `mktemp` lacks
+  `--tmpdir`) and `timeout` (51,936 B), plus `perl` (14,416 B) with
+  `libperl.so` (12,804,104 B), only the 23 exact module files actually loaded
+  by the stock `capture.sh` `Encode`/`JSON::PP` path (491,788 B) and the five
+  required XS auto modules `Encode`, `Encode/Unicode`, `Fcntl`,
+  `List/Util`, `Storable` (1,187,856 B); all are ELF x86-64 dynamically
+  linked binaries/shared objects with closure captured by the existing
+  `stage_lib_closure`/`stage_dir_so_closure` helpers. Runtime share grew
+  from D248 `4532` entries/`597,045,091 B` to `4569` entries/
+  `612,874,930 B` (+37 files, +15,829,839 B) and remains read-only 9p with
+  guest bounds unchanged (1024 MiB / 2 CPUs / 420 s timeout).
+- **Guest stock clipboard history result.** `omarchy_clipboard_perl_probe="ok"`,
+  `jq_version=jq-1.8.2`, `setpriv_version=setpriv from util-linux 2.42.4`,
+  all three helpers present; the unmodified stock `capture.sh` direct text
+  capture returned `ok` with empty stderr; the real watcher path captured
+  the copied payload into
+  `/tmp/omarchy-home/.local/state/omarchy/clipboard-history.json`
+  (`stock_history_captured=yes`, `history_wait_quarters=1`, sha256
+  `a742bb5e073432dd637e7c006cc361f5286d7ac9f407fa724526b315eacddadf`,
+  head `[{"type":"text","text":"pikes-guest-clipboard-d249"}]`), with
+  `wl-copy`/`wl-paste` roundtrip `yes` and shell stderr capture errors `0`.
+  `behavior.clipboard.transfer` is now
+  `verified:transfer_works:wl-copy-wl-paste-and-stock-history` on both sides.
+- **Global-shortcut workflow result.** Guest reference: the staged pinned
+  `default/omarchy/shortcuts` file has `46` entries (sha256
+  `e8531e294eeac3ad78ec80c31e08a86589e0bd615d1dd453f21f70050ed34f19`);
+  `hyprctl -j binds` reports `252` binds and `0` binds with dispatcher
+  `global`; Hyprland's real Lua global dispatcher
+  `hyprctl dispatch 'hl.dsp.global("omarchy:menu.root")'` returned `ok`,
+  opened the real stock shell `omarchy-menu` layer (`menu_open=yes`),
+  changed the captured frame (`menu_changed=yes`, theme pixels `bg=46324
+  fg=2111 accent=46`), a second identical dispatch toggled it closed
+  (`hide_dispatch=ok`, layer gone `yes`), and the shell stayed alive
+  before/open/after (`yes/yes/yes`); the stale `omarchy-menu` overlay and
+  unchanged layer/menu behavior confirm a real shortcut execution rather
+  than an IPC menu call. Pikes: `global_shortcuts=46`; the existing
+  authority synthetic input hook sent `synthetic-modifiers 64 0 0 0`,
+  `synthetic-key 57 pressed|released`, `synthetic-modifiers 0 0 0 0`
+  (press/release `ok synthetic-key consumed`), which matched the pinned
+  configured `SUPER+SPACE` -> `global omarchy:menu.root` binding, opened
+  the stock shell menu (`triggered_menu=yes`, `changed=yes`) and hid it
+  cleanly (`hide_gone=yes`). Trigger method differs honestly (Hyprland
+  global dispatcher vs Pikes authority synthetic chord); both execute the
+  real stock shell GlobalShortcut workflow and
+  `behavior.global_shortcuts.workflow` is
+  `verified:shortcut_executes:...` on both sides.
+- **Stock launcher path investigation (blocked, not fabricated).** The
+  unmodified `/usr/share/omarchy/bin/omarchy-launch-shell` is staged
+  (`present`, sha256
+  `bfdb6eef84bd404a3c9586ed8a45199dff02f2b7c7ce4be5102bb55284f53f56`) but
+  its guest preconditions are recorded as `systemd-cat=missing`,
+  `/run/systemd=missing`, `uwsm=missing`, session D-Bus `missing` (`logger`
+  present); no journald/uwsm/systemd user services are fabricated, both
+  sides keep the direct `quickshell -n -p ...` launch, and the exact
+  missing pieces are recorded as the launcher blocker.
+- **Comparison and non-claims.** Manifest-classified desktop observations
+  use the same keys; `desktop_comparison_summary=rows=88 match=27 diff=56
+  unknown=5 architectural_difference=0` (D248 match=26/unknown=6), with
+  `behavior.clipboard.transfer` and `behavior.global_shortcuts.workflow`
+  now MATCH. `workspace.count` remains DIFF (2 vs 10); focus-grab,
+  night-light, subsurface, waybar and worker-restart rows remain UNKNOWN/
+  architectural; standard comparison stays `rows=88 match=21 diff=59
+  unknown=7 architectural_difference=1`; dwindle compare `matched=15
+  mismatched=0`. No wallpaper/assets, D-Bus/PipeWire/companion services,
+  systemd/uwsm launch, guest virtual input/seat/login, physical GPU/DRM,
+  visual/pixel parity or full desktop certification is claimed; Atlas
+  remains **0 Verified parity**, inventory 43 Implemented / 8 Partial / 14
+  Missing (3 Environment blocked).
+- **Validation (bounded lab; no host cargo/tests/Python).**
+  `./lab/run doctor` `doctor-1798739461` PASS; syntax checks inside lab
+  `shell-1798739456` (`sh -n /pikes/lab/compat_court.sh`) and
+  `shell-1798740329` (extracted guest script `sh -n`) PASS;
+  `./lab/run compat-court --mode guest` `compat-court-1798740004` PASS
+  (`result=RAN`, 145 s); `./lab/run compat-court --mode pikes`
+  `compat-court-1798739662` PASS (17 s); final
+  `./lab/run compat-court --mode all` `compat-court-1798740329` PASS
+  (164 s, container peak `2,485,264,384 B`, `oom_kill=0`, swap 0, 2 CPUs,
+  256 PIDs, pids peak 93); `git diff --check` clean. No guard bypass,
+  no host display/input/GPU, no new dependency or budget change.
+- **Reverse if:** the stock clipboard plugin history result or shortcut
+  execution is reported without the observed layer/history evidence; the
+  launcher is claimed to run while `systemd-cat`/systemd/D-Bus/uwsm remain
+  absent; trigger methods are conflated or hidden; or safety limits or the
+  existing comparator/gate/self-test are weakened.

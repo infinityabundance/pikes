@@ -18951,3 +18951,108 @@ no host devices, no Python). Artifacts are fresh under `lab/artifacts/`.
   guard bypass, no host execution, no new dependency or package pin. Final
   container peak `2,433,785,856 B` (D247 `2,363,621,376 B`), `oom_kill=0`,
   swap 0, pids peak 96.
+
+## D249 — Stock Omarchy clipboard history, global-shortcut workflow and launcher prerequisites
+
+- **Changes.** `lab/compat_court.sh` only (docs updated separately; no
+  C/Rust source, dependency, package pin, budget, test or gate rule
+  changed). `run_guest` now stages the minimal measured helper closure
+  (`jq` + `libjq.so.1` + `libonig.so.5`; `setpriv` + `libcap-ng.so.0`; GNU
+  coreutils `mktemp` + `timeout`; `perl` + `libperl.so` + the exact 23
+  modules and 5 auto XS objects used by the stock `capture.sh`
+  `Encode`/`JSON::PP` call) into the existing runtime share. The guest
+  `omarchy_shell_probe` now records helper versions/probes, direct and real
+  stock clipboard history capture, stock shortcut inventory and Hyprland
+  bind counts, triggers the stock `omarchy:menu.root` shortcut through
+  Hyprland's real Lua global dispatcher, toggles it closed, and probes
+  `omarchy-launch-shell` prerequisites. `run_pikes`
+  `pikes_desktop_workflow` triggers the pinned configured `SUPER+SPACE`
+  global shortcut through the existing authority synthetic key/modifier
+  hook, observes the stock shell menu overlay open/change/hide, strengthens
+  the clipboard observation detail when stock history is captured, and
+  records the direct launcher path. `--mode all` summary adds measured
+  clipboard-history, shortcut and launcher fields; existing comparator,
+  gate, self-test and prior observations/results are unchanged.
+- **Commands actually run (bounded lab; no host cargo/tests/Python; all
+  oom_kill=0, swap 0, 2 CPUs, 256 PIDs).** `./lab/run doctor`
+  (`doctor-1798739461`) **PASS**; `./lab/run shell -- sh -n
+  /pikes/lab/compat_court.sh` (`shell-1798739456`) **PASS**; extracted
+  guest script `sh -n` (`shell-1798740329`) **PASS**; intermediate
+  `./lab/run compat-court --mode guest` (`compat-court-1798740004`) **PASS**
+  (`result=RAN`, 145 s, container peak `2,405,109,760 B`); intermediate
+  `./lab/run compat-court --mode pikes` (`compat-court-1798739662`) **PASS**
+  (17 s, container peak `231,399,424 B`); final `./lab/run compat-court
+  --mode all` (`compat-court-1798740329`) **PASS** (164 s, container peak
+  `2,485,264,384 B`, `oom_kill=0`, swap 0, pids peak 93, `timed_out=no`);
+  `git diff --check` clean.
+- **Staged closure evidence (pinned compat image, ELF x86-64, no new
+  files from network).** Binary/library sizes measured inside the lab:
+  `jq 30,800 B` + `libjq.so.1 350,384 B` + `libonig.so.5 622,584 B`;
+  `setpriv 47,272 B` + `libcap-ng.so.0 34,896 B`; GNU `mktemp 47,416 B`,
+  `timeout 51,936 B`; `perl 14,416 B` + `libperl.so 12,804,104 B` + 23
+  loaded module files `491,788 B` + 5 auto XS shared objects `1,187,856 B`
+  (`Encode`, `Encode/Unicode`, `Fcntl`, `List/Util`, `Storable`). Guest
+  runtime manifest: `runtime_entries=4569` (D248 `4532`), `libs=326`,
+  `runtime_bytes=612,874,930` (D248 `597,045,091`; +15,829,839 B). Guest
+  bounds remained 1024 MiB / 2 CPUs / 420 s.
+- **Guest reference result (`compat-court-1798740329`).** Real pinned
+  Hyprland 0.57.2 + real unmodified Omarchy shell (Quickshell 0.3.2) under
+  pinned Omarchy config, `reference_guest=RAN`, `real_hyprland_executed=yes`,
+  `harness_self_test=PASS`, `reference_container=BLOCKED` (unchanged no
+  DRM/seat), `reference_guest_fallback_hyprland_env=yes`. Clipboard: helper
+  sources `perl=/mnt/runtime/perl`, `jq=/mnt/runtime/jq`,
+  `setpriv` util-linux 2.42.4, `mktemp`/`timeout` staged;
+  `perl_probe="ok"` (`Encode`/`JSON::PP`), `capture_direct=ok` with empty
+  stderr, `wl-copy`/`wl-paste` roundtrip `yes`, stock history captured `yes`
+  (`history_wait_quarters=1`, sha256
+  `a742bb5e073432dd637e7c006cc361f5286d7ac9f407fa724526b315eacddadf`,
+  head `[{"type":"text","text":"pikes-guest-clipboard-d249"}]`),
+  `qs_capture_errors=0`, `history_file=present`;
+  `behavior.clipboard.transfer=verified:transfer_works:wl-copy-wl-paste-and-stock-history`.
+  Shortcuts: `shortcuts_file_entries=46` (sha256
+  `e8531e294eeac3ad78ec80c31e08a86589e0bd615d1dd453f21f70050ed34f19`),
+  `hypr_binds=252`, `hypr_global_binds=0`; real Lua dispatcher
+  `hl.dsp.global("omarchy:menu.root")` returned `ok`, opened `omarchy-menu`
+  (`menu_open=yes`, wait 2 halfs), changed frame `yes` (menu theme pixels
+  `bg=46324 fg=2111 accent=46 default=0`), second dispatch toggled closed
+  (`hide_dispatch=ok`, `hide_layer_gone=yes`), shell alive
+  `before=yes/open=yes/after=yes`; no IPC menu call was used for this row.
+  Launcher probe: `omarchy_launch_shell_file=present`, sha256
+  `bfdb6eef84bd404a3c9586ed8a45199dff02f2b7c7ce4be5102bb55284f53f56`,
+  `systemd_cat=missing`, `systemd_runtime=missing`, `uwsm=missing`,
+  `dbus=missing`, `logger=present`, `used=direct_quickshell_launch`.
+- **Pikes result (`compat-court-1798740329`).** Real unmodified shell
+  `layer_count=5 layer_mapped=5 global_shortcuts=46 usable_area=0,26,320,214`;
+  configured Lua adapter `bindings_mode=configured records=232 native=86
+  aliases=95 globals=51`; `pikes_desktop_shortcut_key` recorded
+  `synthetic-modifiers 64 0 0 0` -> `no-focus`,
+  `synthetic-key 57 pressed`/`released` -> `consumed`, reset modifiers
+  `0 0 0 0`; `shortcut_triggered_menu=yes wait_tenths=1 changed=yes`
+  (menu frame hash `bf0afbb4696319a393b1f25519d50078c570a1baf7e590ea1233600131bad73f`),
+  `shortcut_hide_gone=yes`, shell alive; clipboard roundtrip `yes`,
+  `stock_history_captured=yes history_wait_quarters=1`;
+  `behavior.clipboard.transfer=verified:transfer_works:wl-copy-wl-paste-and-stock-history`,
+  `behavior.global_shortcuts.workflow=verified:shortcut_executes:pikes-synthetic-super-space-stock-shell-menu`;
+  `pikes_desktop_launcher_path=direct_quickshell_launch`.
+- **Extended comparison (`desktop-compare.txt`, `compat-court-1798740329`).**
+  `desktop_comparison=available`,
+  `desktop_comparison_summary=rows=88 match=27 diff=56 unknown=5
+  architectural_difference=0` (D248 match=26/diff=56/unknown=6). New MATCH
+  `behavior.global_shortcuts.workflow` (`verified:shortcut_executes:...`
+  both, trigger methods recorded separately) and strengthened MATCH
+  `behavior.clipboard.transfer` (`verified:transfer_works:wl-copy-wl-paste-and-stock-history`
+  both). Guest and Pikes theme state/sha256 remain identical
+  (`9e751459...`, `assets_0`, `name_failed=0`); menu overlay
+  open/change/hide/restore both `yes`. `workspace.count` remains DIFF
+  (2 reference vs 10 Pikes); focus-grab, night-light, subsurface, waybar
+  rows remain UNKNOWN; standard comparison unchanged `rows=88 match=21
+  diff=59 unknown=7 architectural_difference=1`;
+  `dwindle_reference_compare=matched=15 mismatched=0 missing=0`.
+- **Non-claims/remaining gaps.** Stock `omarchy-launch-shell` remains
+  blocked by absent `systemd-cat`/journald, systemd user session/uwsm and
+  D-Bus, so both sides keep direct Quickshell launch; no D-Bus/PipeWire/
+  NetworkManager/UPower/polkit/PAM/systemd services, wallpaper/font assets
+  (sparse fixture 24 `colors.toml`, 0 non-`colors.toml`), guest virtual
+  input/seat/login, physical GPU/DRM, visual/pixel differential parity or
+  full stock desktop certification; **0 Verified parity**, inventory 43
+  Implemented / 8 Partial / 14 Missing (3 Environment blocked).

@@ -2360,5 +2360,34 @@ remain open. Wallpaper assets are absent from the pinned sparse fixture (24
 `colors.toml`, 0 non-`colors.toml`) and were not invented. This is still
 not full stock desktop certification or visual parity; consumer inventory
 counts remain **43 Implemented / 8 Partial / 14 Missing** (3 Environment
-blocked) and **0 Verified parity**. See `docs/contracts.md` §143,
+blocked and **0 Verified parity**. See `docs/contracts.md` §143,
 `docs/decisions.md` D248 and `docs/evidence.md` D248.
+
+**D249 clipboard-history/shortcut/launcher update:** `lab/compat_court.sh`
+now stages the minimal measured `jq`/`perl`/`setpriv`/GNU `mktemp`/`timeout`
+closure into the guest runtime share (`4569` entries, `612,874,930 B`,
++37 files/+15,829,839 B over D248), so the unmodified stock Omarchy
+clipboard plugin path runs under real Hyprland: `capture.sh` direct probe
+`ok`, helper probe `"ok"`, `wl-copy`/`wl-paste` roundtrip `yes`, real
+clipboard-history.json captured with payload `pikes-guest-clipboard-d249`
+(sha256 `a742bb5e...`), `qs_capture_errors=0`. The bounded workflow also
+triggers the stock shell's registered `omarchy:menu.root` global shortcut
+on both sides: Hyprland's real Lua dispatcher `hl.dsp.global(...)` opens
+and toggles closed the real `omarchy-menu` layer with shell alive
+throughout (46 shortcut entries, 252 Hyprland binds), while Pikes'
+existing synthetic `SUPER+SPACE` chord (`synthetic-modifiers 64`,
+`synthetic-key 57` consumed) opens/changes/hides the stock shell menu with
+`global_shortcuts=46`. The stock `omarchy-launch-shell` path remains
+blocked and was not fabricated: guest preconditions report
+`systemd-cat=missing`, `/run/systemd=missing`, `uwsm=missing`, session D-Bus
+`missing` (`logger` present), so both sides keep direct Quickshell launch.
+`compat-court-1798740329` (`--mode all` PASS, 164 s, `oom_kill=0`) gives
+`desktop-compare.txt` `rows=88 match=27 diff=56 unknown=5
+architectural_difference=0` with `behavior.global_shortcuts.workflow` and
+strengthened `behavior.clipboard.transfer` MATCH; `workspace.count` remains
+DIFF (2 vs 10), focus-grab/night-light/subsurface/waybar rows remain
+UNKNOWN, and wallpaper assets/services/virtual input/physical GPU/visual
+parity/full desktop certification remain open. Consumer inventory counts
+remain **43 Implemented / 8 Partial / 14 Missing** (3 Environment blocked)
+and **0 Verified parity**. See `docs/contracts.md` §144,
+`docs/decisions.md` D249 and `docs/evidence.md` D249.

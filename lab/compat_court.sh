@@ -1542,6 +1542,71 @@ run_guest() {
             mv "$_rt/lib/$_u" "$_rt/$_u" && chmod 755 "$_rt/$_u"
         fi
     done
+    # D249: stage the stock Omarchy clipboard history helper closure so the
+    # unmodified capture.sh watcher can run under the real guest reference.
+    # jq/setpriv come from the pinned image; mktemp/timeout are GNU coreutils
+    # because BusyBox mktemp lacks --tmpdir; perl needs its shared libperl plus
+    # only the exact Encode/JSON::PP module files it loads, measured below.
+    for _u in jq setpriv mktemp timeout; do
+        _src="/usr/bin/$_u"
+        [ -x "$_src" ] || _src="$(command -v "$_u" 2>/dev/null || true)"
+        [ -n "$_src" ] && [ -x "$_src" ] || continue
+        stage_lib_closure "$_src" "$_rt/lib" || true
+        _base="$(basename "$_src")"
+        if [ -f "$_rt/lib/$_base" ]; then
+            mv "$_rt/lib/$_base" "$_rt/$_base" && chmod 755 "$_rt/$_base"
+        fi
+    done
+    _cl_perl="$(command -v perl 2>/dev/null || true)"
+    if [ -n "$_cl_perl" ] && [ -x "$_cl_perl" ]; then
+        stage_lib_closure "$_cl_perl" "$_rt/lib" || true
+        if [ -f "$_rt/lib/perl" ]; then
+            mv "$_rt/lib/perl" "$_rt/perl" && chmod 755 "$_rt/perl"
+        fi
+        _cl_arch="$("$_cl_perl" -MConfig -e 'print $Config{archlibexp}' 2>/dev/null || true)"
+        _cl_priv="$("$_cl_perl" -MConfig -e 'print $Config{privlibexp}' 2>/dev/null || true)"
+        mkdir -p "$_rt/perl5/arch" "$_rt/perl5/share"
+        _cl_mods="/tmp/clipboard-perlmods.$$"
+        "$_cl_perl" -MEncode=decode,FB_CROAK,LEAVE_SRC -MJSON::PP=encode_json -e '
+            encode_json("probe");
+            decode("UTF-16LE", "p\0r\0");
+            decode("UTF-16BE", "\0p\0r");
+            decode("UTF-16", "\xFF\xFEp\0");
+            decode("UTF-8", "probe");
+            for my $k (sort keys %INC) { print "$INC{$k}\n" }
+        ' > "$_cl_mods" 2>/dev/null || true
+        while IFS= read -r _mf; do
+            [ -f "$_mf" ] || continue
+            if [ -n "$_cl_arch" ]; then
+                case "$_mf" in
+                    "$_cl_arch"/*)
+                        _rel="${_mf#"$_cl_arch"/}"
+                        mkdir -p "$_rt/perl5/arch/$(dirname "$_rel")"
+                        cp -L "$_mf" "$_rt/perl5/arch/$_rel" 2>/dev/null || true
+                        continue
+                        ;;
+                esac
+            fi
+            if [ -n "$_cl_priv" ]; then
+                case "$_mf" in
+                    "$_cl_priv"/*)
+                        _rel="${_mf#"$_cl_priv"/}"
+                        mkdir -p "$_rt/perl5/share/$(dirname "$_rel")"
+                        cp -L "$_mf" "$_rt/perl5/share/$_rel" 2>/dev/null || true
+                        ;;
+                esac
+            fi
+        done < "$_cl_mods"
+        rm -f "$_cl_mods"
+        for _so in auto/Encode/Encode.so auto/Encode/Unicode/Unicode.so auto/Fcntl/Fcntl.so auto/List/Util/Util.so auto/Storable/Storable.so; do
+            [ -n "$_cl_arch" ] || break
+            _src="$_cl_arch/$_so"
+            [ -f "$_src" ] || continue
+            mkdir -p "$_rt/perl5/arch/$(dirname "$_so")"
+            cp -L "$_src" "$_rt/perl5/arch/$_so" 2>/dev/null || true
+        done
+        stage_dir_so_closure "$_rt/perl5" "$_rt/lib"
+    fi
     # Stage closure of Mesa EGL vendor and DRI swrast driver too.
     [ -f /usr/lib/libEGL_mesa.so.0 ] && stage_lib_closure /usr/lib/libEGL_mesa.so.0 "$_rt/lib" || true
     # Recent Mesa DRI drivers may be symlinks into /usr/lib/mesa-dri or contain
@@ -1890,6 +1955,7 @@ export XDG_CURRENT_DESKTOP=Hyprland
 export OMARCHY_PATH=/mnt/runtime/omarchy
 export PATH=/bin:/mnt/runtime:/tmp/bb-bin:/mnt/runtime/omarchy/bin:/usr/bin:/sbin:/usr/bin
 export LD_LIBRARY_PATH=/mnt/runtime/lib
+export PERL5LIB=/mnt/runtime/perl5/arch:/mnt/runtime/perl5/share
 export QT_QPA_PLATFORM=wayland
 export QT_PLUGIN_PATH=/mnt/runtime/qt6/plugins
 export QT_QPA_PLATFORM_PLUGIN_PATH=/mnt/runtime/qt6/plugins/platforms
@@ -1926,6 +1992,26 @@ QSENV
     say "omarchy_theme_assets_present=${_theme_assets:-0}"
     say "omarchy_theme_files=${_theme_files:-0}"
     say "omarchy_theme_background_link=$([ -e /tmp/omarchy-home/.local/state/omarchy/current/background ] && echo present || echo absent)"
+    # D249: record the staged clipboard helper closure and stock launcher
+    # prerequisites before starting the unmodified shell. The launcher path is
+    # not fabricated: systemd-cat/journald, uwsm and a session bus are absent.
+    _cl_perl_probe=$(/tmp/omarchy-shell-run.sh "$R/perl" -MEncode=decode,FB_CROAK,LEAVE_SRC -MJSON::PP=encode_json -e 'print encode_json(decode("UTF-8","ok"))' 2>&1 | head -c 120)
+    say "omarchy_clipboard_perl_probe=${_cl_perl_probe:-failed}"
+    say "omarchy_clipboard_jq_version=$(/tmp/omarchy-shell-run.sh "$R/jq" --version 2>&1 | head -n1)"
+    say "omarchy_clipboard_setpriv_version=$(/tmp/omarchy-shell-run.sh "$R/setpriv" --version 2>&1 | head -n1)"
+    say "omarchy_clipboard_tool_source_setpriv=$(command -v setpriv 2>/dev/null || echo missing)"
+    say "omarchy_clipboard_tool_source_perl=$(command -v perl 2>/dev/null || echo missing)"
+    say "omarchy_clipboard_tool_source_jq=$(command -v jq 2>/dev/null || echo missing)"
+    say "omarchy_clipboard_tool_source_mktemp=$(command -v mktemp 2>/dev/null || echo missing)"
+    say "omarchy_clipboard_tool_source_timeout=$(command -v timeout 2>/dev/null || echo missing)"
+    say "omarchy_launch_shell_file=$([ -f "$R/omarchy/bin/omarchy-launch-shell" ] && echo present || echo absent)"
+    say "omarchy_launch_shell_sha256=$(sha256sum "$R/omarchy/bin/omarchy-launch-shell" 2>/dev/null | cut -d' ' -f1)"
+    say "omarchy_launch_shell_prereq_systemd_cat=$(command -v systemd-cat >/dev/null 2>&1 && echo present || echo missing)"
+    say "omarchy_launch_shell_prereq_logger=$(command -v logger >/dev/null 2>&1 && echo present || echo missing)"
+    say "omarchy_launch_shell_prereq_systemd_runtime=$([ -d /run/systemd ] && echo present || echo missing)"
+    say "omarchy_launch_shell_prereq_uwsm=$(command -v uwsm >/dev/null 2>&1 && echo present || echo missing)"
+    say "omarchy_launch_shell_prereq_dbus=$([ -n "${DBUS_SESSION_BUS_ADDRESS:-}" ] && echo present || echo missing)"
+    say "omarchy_launch_shell_used=direct_quickshell_launch"
     /tmp/omarchy-shell-run.sh "$R/quickshell" -n -p "$R/omarchy/shell" > /tmp/qs.out 2> /tmp/qs.err &
     _qs_pid=$!
     say "omarchy_shell_pid=$_qs_pid"
@@ -1951,6 +2037,21 @@ QSENV
     say "omarchy_shell_ipc_ping_err=$(head -c 300 /tmp/qs-ping.err 2>/dev/null | tr '\n' ' ')"
     _plugins=$(/tmp/omarchy-shell-run.sh "$R/quickshell" ipc -n -p "$R/omarchy/shell" call -- shell listPlugins 2>/dev/null | head -c 1500)
     say "omarchy_shell_list_plugins=$(printf '%s' "$_plugins" | tr '\n' ' ')"
+    # D249: stock shell shortcut list and Hyprland bind inventory.
+    _sc_file="$R/omarchy/default/omarchy/shortcuts"
+    _sc_entries=0; _sc_sha=unknown
+    if [ -f "$_sc_file" ]; then
+        _sc_entries=$(grep -cvE '^[[:space:]]*(#|$)' "$_sc_file" 2>/dev/null || true)
+        _sc_sha=$(sha256sum "$_sc_file" 2>/dev/null | cut -d' ' -f1)
+    fi
+    say "omarchy_shortcuts_file_entries=${_sc_entries:-0}"
+    say "omarchy_shortcuts_file_sha256=${_sc_sha:-unknown}"
+    hyprctl -j binds > /tmp/shortcut-binds.json 2> /tmp/shortcut-binds.err || true
+    _sc_binds=$(grep -o '"dispatcher"' /tmp/shortcut-binds.json 2>/dev/null | wc -l | tr -d ' ')
+    _sc_gbinds=$(grep -oE '"dispatcher"[[:space:]]*:[[:space:]]*"global"' /tmp/shortcut-binds.json 2>/dev/null | wc -l | tr -d ' ')
+    say "omarchy_shortcuts_hypr_binds=${_sc_binds:-0}"
+    say "omarchy_shortcuts_hypr_global_binds=${_sc_gbinds:-0}"
+    say "omarchy_shortcuts_hypr_binds_err=$(head -c 120 /tmp/shortcut-binds.err 2>/dev/null | tr '\n' ' ')"
     _ws_before=$(hyprctl -j monitors 2>/dev/null | tr '\n' ' ' | sed -n 's/.*"activeWorkspace": *{[^}]*"id": *\([0-9]*\).*/\1/p' | head -n1)
     say "omarchy_shell_workspace_before=${_ws_before:-unknown}"
     /tmp/omarchy-shell-run.sh "$R/foot" --app-id=compat-shell-foot --title=compat-shell-foot -e /bin/sh -c 'sleep 40' > /tmp/shell-foot.log 2>&1 &
@@ -2040,13 +2141,13 @@ QSENV
     say "omarchy_menu_hide_restored=$([ -n "$_menu_closed_sha" ] && [ "$_menu_closed_sha" = "$_ws2_sha" ] && echo yes || echo no)"
     _menu_alive=no; kill -0 "$_qs_pid" 2>/dev/null && _menu_alive=yes
     say "omarchy_menu_shell_alive=$_menu_alive"
-    # D248: real wl-clipboard roundtrip under the guest Hyprland compositor.
-    # The stock shell clipboard history watcher needs helper binaries not in
-    # the minimal BusyBox initramfs (setpriv/perl/jq); record exact presence
-    # instead of claiming the plugin history workflow.
-    _clip_ok=no; _clip_wait=0
+    # D249: real wl-clipboard roundtrip under the guest Hyprland compositor
+    # plus the unmodified stock clipboard plugin capture path. The staged
+    # jq/setpriv/perl+mktemp/timeout closure lets the stock watcher write the
+    # real clipboard-history.json; record exact capture evidence, never fake it.
+    _clip_ok=no; _clip_wait=0; _clip_hist=no; _clip_hw=0
     if [ -x "$R/wl-copy" ] && [ -x "$R/wl-paste" ]; then
-        _clip_payload="pikes-guest-clipboard-d248"
+        _clip_payload="pikes-guest-clipboard-d249"
         printf '%s' "$_clip_payload" | /tmp/omarchy-shell-run.sh "$R/wl-copy" --type text/plain > /tmp/clip-copy.log 2>&1 || true
         _got=""
         while [ "$_clip_wait" -lt 20 ]; do
@@ -2054,17 +2155,70 @@ QSENV
             if [ "$_got" = "$_clip_payload" ]; then _clip_ok=yes; break; fi
             sleep 0.25; _clip_wait=$((_clip_wait + 1))
         done
+        printf '%s' "$_clip_payload" | /tmp/omarchy-shell-run.sh "$R/omarchy/shell/plugins/clipboard/capture.sh" text > /tmp/clip-capture.out 2> /tmp/clip-capture.err; _cap_rc=$?
+        _cap_out=$(head -c 240 /tmp/clip-capture.out 2>/dev/null)
+        say "omarchy_clipboard_capture_direct=$([ "$_cap_rc" = 0 ] && printf '%s' "$_cap_out" | grep -q "$_clip_payload" && echo ok || echo failed)"
+        say "omarchy_clipboard_capture_direct_err=$(head -c 300 /tmp/clip-capture.err 2>/dev/null | tr '\n' ' ')"
+        while [ "$_clip_hw" -lt 40 ]; do
+            if [ -f /tmp/omarchy-home/.local/state/omarchy/clipboard-history.json ] && \
+                    grep -q "$_clip_payload" /tmp/omarchy-home/.local/state/omarchy/clipboard-history.json 2>/dev/null; then
+                _clip_hist=yes; break
+            fi
+            sleep 0.25; _clip_hw=$((_clip_hw + 1))
+        done
         /tmp/omarchy-shell-run.sh "$R/wl-copy" --clear >/dev/null 2>&1 || true
         say "omarchy_clipboard_roundtrip=$_clip_ok wait_quarters=$_clip_wait"
+        say "omarchy_clipboard_stock_history_captured=$_clip_hist history_wait_quarters=$_clip_hw"
         say "omarchy_clipboard_copy_log=$(head -c 160 /tmp/clip-copy.log 2>/dev/null | tr '\n' ' ')"
         say "omarchy_clipboard_paste_err=$(head -c 160 /tmp/clip-paste.err 2>/dev/null | tr '\n' ' ')"
     else
         say "omarchy_clipboard_roundtrip=no_tools"
     fi
     say "omarchy_clipboard_history_file=$([ -f /tmp/omarchy-home/.local/state/omarchy/clipboard-history.json ] && echo present || echo absent)"
+    say "omarchy_clipboard_history_sha256=$(sha256sum /tmp/omarchy-home/.local/state/omarchy/clipboard-history.json 2>/dev/null | cut -d' ' -f1)"
+    say "omarchy_clipboard_history_head=$(head -c 240 /tmp/omarchy-home/.local/state/omarchy/clipboard-history.json 2>/dev/null | tr '\n' ' ')"
     say "omarchy_clipboard_helper_setpriv=$(command -v setpriv >/dev/null 2>&1 && echo present || echo missing)"
     say "omarchy_clipboard_helper_perl=$(command -v perl >/dev/null 2>&1 && echo present || echo missing)"
     say "omarchy_clipboard_helper_jq=$(command -v jq >/dev/null 2>&1 && echo present || echo missing)"
+    say "omarchy_clipboard_qs_capture_errors=$(grep -cE 'capture\.sh|Can.t locate|perl: not found|jq: not found|setpriv: not found|wl-paste: not found' /tmp/qs.err 2>/dev/null || true)"
+    # D249: trigger the stock shell's registered omarchy:menu.root global
+    # shortcut through Hyprland's real Lua dispatcher (the same action the
+    # pinned SUPER+SPACE binding runs) and observe the real menu overlay.
+    say "omarchy_shortcut_shell_alive_before=$(kill -0 "$_qs_pid" 2>/dev/null && echo yes || echo no)"
+    _sc_disp=$(hyprctl dispatch 'hl.dsp.global("omarchy:menu.root")' 2>&1 | tr '\n' ' ' | head -c 160)
+    say "omarchy_shortcut_dispatch=${_sc_disp:-empty}"
+    _sw=0; _sc_menu=no
+    while [ "$_sw" -lt 40 ]; do
+        hyprctl -j layers > /tmp/shortcut-layers.json 2>/dev/null || true
+        if grep -Eq '"namespace"[[:space:]]*:[[:space:]]*"omarchy-menu"' /tmp/shortcut-layers.json 2>/dev/null; then
+            _sc_menu=yes; break
+        fi
+        kill -0 "$_qs_pid" 2>/dev/null || break
+        sleep 0.5; _sw=$((_sw + 1))
+    done
+    say "omarchy_shortcut_menu_open=$_sc_menu wait_halfs=$_sw"
+    say "omarchy_shortcut_shell_alive_open=$(kill -0 "$_qs_pid" 2>/dev/null && echo yes || echo no)"
+    grim /tmp/shell-shortcut-menu.png > /tmp/shell-grim-shortcut.log 2>&1; _gsc=$?
+    _sc_menu_sha=$(sha256sum /tmp/shell-shortcut-menu.png 2>/dev/null | cut -d' ' -f1)
+    say "omarchy_shortcut_menu_grim_exit=$_gsc"
+    say "omarchy_shortcut_menu_sha256=$_sc_menu_sha"
+    say "omarchy_shortcut_menu_changed=$([ -n "$_sc_menu_sha" ] && [ -n "$_ws2_sha" ] && [ "$_sc_menu_sha" != "$_ws2_sha" ] && echo yes || echo no)"
+    say_png_pixels shortcut_menu /tmp/shell-shortcut-menu.png
+    # The stock menu shortcut toggles; dispatch the same global shortcut again
+    # to close it and observe the real shell restore its baseline layer stack.
+    _sc_hide=$(hyprctl dispatch 'hl.dsp.global("omarchy:menu.root")' 2>&1 | tr '\n' ' ' | head -c 160)
+    say "omarchy_shortcut_hide_dispatch=${_sc_hide:-empty}"
+    _sw=0; _sc_gone=no
+    while [ "$_sw" -lt 40 ]; do
+        hyprctl -j layers > /tmp/shortcut-layers-closed.json 2>/dev/null || true
+        if ! grep -Eq '"namespace"[[:space:]]*:[[:space:]]*"omarchy-menu"' /tmp/shortcut-layers-closed.json 2>/dev/null; then
+            _sc_gone=yes; break
+        fi
+        kill -0 "$_qs_pid" 2>/dev/null || break
+        sleep 0.5; _sw=$((_sw + 1))
+    done
+    say "omarchy_shortcut_hide_layer_gone=$_sc_gone wait_halfs=$_sw"
+    say "omarchy_shortcut_shell_alive=$(kill -0 "$_qs_pid" 2>/dev/null && echo yes || echo no)"
     _theme_failed=$(cat /tmp/qs.out /tmp/qs.err 2>/dev/null | grep -c 'theme.name failed' || true)
     say "omarchy_theme_name_failed=${_theme_failed:-0}"
     say "omarchy_shell_stdout_head=$(head -c 1200 /tmp/qs.out 2>/dev/null | tr '\n' ' ')"
@@ -2348,7 +2502,13 @@ else
     say "omarchy_config_tail=$(tail -n 8 /tmp/hypr-omarchy.log 2>/dev/null | tr '\n' ' ' | head -c 500)"
 fi
 kill "$_om_pid" 2>/dev/null || true
-sleep 1
+_k=0
+while [ "$_k" -lt 20 ]; do
+    kill -0 "$_om_pid" 2>/dev/null || break
+    sleep 0.5; _k=$((_k + 1))
+done
+kill -9 "$_om_pid" 2>/dev/null || true
+wait "$_om_pid" 2>/dev/null || true
 export HOME="$_old_home" XDG_CONFIG_HOME="$_old_xdg_cfg"
 if [ -n "$_old_xdg_state" ]; then export XDG_STATE_HOME="$_old_xdg_state"; else unset XDG_STATE_HOME || true; fi
 if [ -n "$_old_omarchy" ]; then export OMARCHY_PATH="$_old_omarchy"; else unset OMARCHY_PATH || true; fi
@@ -2541,8 +2701,40 @@ GUEST_EOF
         _ds_clip_setpriv="$(_rv omarchy_clipboard_helper_setpriv)"; [ -n "$_ds_clip_setpriv" ] || _ds_clip_setpriv=unknown
         _ds_clip_perl="$(_rv omarchy_clipboard_helper_perl)"; [ -n "$_ds_clip_perl" ] || _ds_clip_perl=unknown
         _ds_clip_jq="$(_rv omarchy_clipboard_helper_jq)"; [ -n "$_ds_clip_jq" ] || _ds_clip_jq=unknown
+        _ds_clip_histcap="$(_rv omarchy_clipboard_stock_history_captured)"; _ds_clip_histcap="${_ds_clip_histcap%% *}"; [ -n "$_ds_clip_histcap" ] || _ds_clip_histcap=unknown
+        _ds_clip_cap_direct="$(_rv omarchy_clipboard_capture_direct)"; [ -n "$_ds_clip_cap_direct" ] || _ds_clip_cap_direct=unknown
+        _ds_clip_perl_probe="$(_rv omarchy_clipboard_perl_probe)"; [ -n "$_ds_clip_perl_probe" ] || _ds_clip_perl_probe=unknown
+        _ds_clip_jq_ver="$(_rv omarchy_clipboard_jq_version)"; [ -n "$_ds_clip_jq_ver" ] || _ds_clip_jq_ver=unknown
+        _ds_clip_setpriv_ver="$(_rv omarchy_clipboard_setpriv_version)"; [ -n "$_ds_clip_setpriv_ver" ] || _ds_clip_setpriv_ver=unknown
+        _ds_clip_qs_err="$(_rv omarchy_clipboard_qs_capture_errors)"; [ -n "$_ds_clip_qs_err" ] || _ds_clip_qs_err=unknown
+        _ds_sc_entries="$(_rv omarchy_shortcuts_file_entries)"; [ -n "$_ds_sc_entries" ] || _ds_sc_entries=unknown
+        _ds_sc_sha="$(_rv omarchy_shortcuts_file_sha256)"; [ -n "$_ds_sc_sha" ] || _ds_sc_sha=unknown
+        _ds_sc_binds="$(_rv omarchy_shortcuts_hypr_binds)"; [ -n "$_ds_sc_binds" ] || _ds_sc_binds=unknown
+        _ds_sc_gbinds="$(_rv omarchy_shortcuts_hypr_global_binds)"; [ -n "$_ds_sc_gbinds" ] || _ds_sc_gbinds=unknown
+        _ds_sc_disp="$(_rv omarchy_shortcut_dispatch)"; [ -n "$_ds_sc_disp" ] || _ds_sc_disp=unknown
+        _ds_sc_menu="$(_rv omarchy_shortcut_menu_open)"; _ds_sc_menu="${_ds_sc_menu%% *}"; [ -n "$_ds_sc_menu" ] || _ds_sc_menu=no
+        _ds_sc_changed="$(_rv omarchy_shortcut_menu_changed)"; [ -n "$_ds_sc_changed" ] || _ds_sc_changed=unknown
+        _ds_sc_gone="$(_rv omarchy_shortcut_hide_layer_gone)"; _ds_sc_gone="${_ds_sc_gone%% *}"; [ -n "$_ds_sc_gone" ] || _ds_sc_gone=no
+        _ds_sc_alive="$(_rv omarchy_shortcut_shell_alive)"; [ -n "$_ds_sc_alive" ] || _ds_sc_alive=no
+        _ds_sc_alive_before="$(_rv omarchy_shortcut_shell_alive_before)"; [ -n "$_ds_sc_alive_before" ] || _ds_sc_alive_before=unknown
+        _ds_sc_alive_open="$(_rv omarchy_shortcut_shell_alive_open)"; [ -n "$_ds_sc_alive_open" ] || _ds_sc_alive_open=unknown
+        _ds_sc_hide_disp="$(_rv omarchy_shortcut_hide_dispatch)"; [ -n "$_ds_sc_hide_disp" ] || _ds_sc_hide_disp=unknown
+        _ds_launch_file="$(_rv omarchy_launch_shell_file)"; [ -n "$_ds_launch_file" ] || _ds_launch_file=unknown
+        _ds_launch_scat="$(_rv omarchy_launch_shell_prereq_systemd_cat)"; [ -n "$_ds_launch_scat" ] || _ds_launch_scat=unknown
+        _ds_launch_srt="$(_rv omarchy_launch_shell_prereq_systemd_runtime)"; [ -n "$_ds_launch_srt" ] || _ds_launch_srt=unknown
+        _ds_launch_uwsm="$(_rv omarchy_launch_shell_prereq_uwsm)"; [ -n "$_ds_launch_uwsm" ] || _ds_launch_uwsm=unknown
+        _ds_launch_dbus="$(_rv omarchy_launch_shell_prereq_dbus)"; [ -n "$_ds_launch_dbus" ] || _ds_launch_dbus=unknown
+        _ds_launch_used="$(_rv omarchy_launch_shell_used)"; [ -n "$_ds_launch_used" ] || _ds_launch_used=unknown
         _ds_clip_obs=unknown
-        if [ "$_ds_clip_rt" = "yes" ]; then _ds_clip_obs="verified:transfer_works:wl-copy-wl-paste-roundtrip"; fi
+        if [ "$_ds_clip_rt" = "yes" ] && [ "$_ds_clip_histcap" = "yes" ]; then
+            _ds_clip_obs="verified:transfer_works:wl-copy-wl-paste-and-stock-history"
+        elif [ "$_ds_clip_rt" = "yes" ]; then
+            _ds_clip_obs="verified:transfer_works:wl-copy-wl-paste-roundtrip"
+        fi
+        _ds_sc_obs=unknown
+        if [ "$_ds_sc_menu" = "yes" ] && [ "$_ds_sc_changed" = "yes" ] && [ "$_ds_sc_alive" = "yes" ]; then
+            _ds_sc_obs="verified:shortcut_executes:hyprland-global-dispatcher-stock-shell-menu"
+        fi
         _om_ready="$(_rv omarchy_config_ready)"
         _om_ready="${_om_ready%% *}"
         _om_ce="$(_rv omarchy_config_errors)"
@@ -2579,13 +2771,13 @@ GUEST_EOF
             printf 'ipc.hyprctl=%s\n' "$_hyprctl_ev"
             printf 'behavior.clipboard.transfer=%s\n' "$_ds_clip_obs"
             printf 'behavior.subsurface.composition=unknown\n'
-            printf 'behavior.global_shortcuts.workflow=unknown\n'
+            printf 'behavior.global_shortcuts.workflow=%s\n' "$_ds_sc_obs"
             printf 'behavior.focus_grab.interaction=unknown\n'
             printf 'behavior.night_light.color_adjust=unknown\n'
             printf 'behavior.layer_shell.stock_shell=%s\n' "$_ds_shell"
             printf 'recovery.worker_restart=not_applicable_no_worker_architecture\n'
         } > "$_gf/desktop-observation.txt"
-        grep -aE '^PIKES-COMPAT: (omarchy_shell_|omarchy_config_|omarchy_theme_|omarchy_pixels_|omarchy_menu_|omarchy_clipboard_|omarchy_wayland_socket=|hyprland_version=|hyprland_binary_sha256=|global interface:)' "$_gf/receipt.txt" > "$_gf/desktop-evidence.txt" 2>/dev/null || true
+        grep -aE '^PIKES-COMPAT: (omarchy_shell_|omarchy_config_|omarchy_theme_|omarchy_pixels_|omarchy_menu_|omarchy_clipboard_|omarchy_shortcuts_|omarchy_shortcut_|omarchy_launch_shell_|omarchy_wayland_socket=|hyprland_version=|hyprland_binary_sha256=|global interface:)' "$_gf/receipt.txt" > "$_gf/desktop-evidence.txt" 2>/dev/null || true
         _hver="$(_rv hyprland_version)"
         _hsha="$(_rv hyprland_binary_sha256)"
         _fmp="$(_rv foot_mapped)"
@@ -2656,9 +2848,33 @@ GUEST_EOF
             printf 'desktop_menu_hide_restored=%s\n' "$_ds_menu_restored"
             printf 'desktop_clipboard_roundtrip=%s\n' "$_ds_clip_rt"
             printf 'desktop_clipboard_stock_history_file=%s\n' "$_ds_clip_history"
+            printf 'desktop_clipboard_stock_history_captured=%s\n' "$_ds_clip_histcap"
+            printf 'desktop_clipboard_capture_direct=%s\n' "$_ds_clip_cap_direct"
+            printf 'desktop_clipboard_perl_probe=%s\n' "$_ds_clip_perl_probe"
+            printf 'desktop_clipboard_jq_version=%s\n' "$_ds_clip_jq_ver"
+            printf 'desktop_clipboard_setpriv_version=%s\n' "$_ds_clip_setpriv_ver"
+            printf 'desktop_clipboard_qs_capture_errors=%s\n' "$_ds_clip_qs_err"
             printf 'desktop_clipboard_helper_setpriv=%s\n' "$_ds_clip_setpriv"
             printf 'desktop_clipboard_helper_perl=%s\n' "$_ds_clip_perl"
             printf 'desktop_clipboard_helper_jq=%s\n' "$_ds_clip_jq"
+            printf 'desktop_shortcuts_file_entries=%s\n' "$_ds_sc_entries"
+            printf 'desktop_shortcuts_file_sha256=%s\n' "$_ds_sc_sha"
+            printf 'desktop_shortcuts_hypr_binds=%s\n' "$_ds_sc_binds"
+            printf 'desktop_shortcuts_hypr_global_binds=%s\n' "$_ds_sc_gbinds"
+            printf 'desktop_shortcut_dispatch=%s\n' "$_ds_sc_disp"
+            printf 'desktop_shortcut_menu_open=%s\n' "$_ds_sc_menu"
+            printf 'desktop_shortcut_menu_changed=%s\n' "$_ds_sc_changed"
+            printf 'desktop_shortcut_hide_dispatch=%s\n' "$_ds_sc_hide_disp"
+            printf 'desktop_shortcut_hide_layer_gone=%s\n' "$_ds_sc_gone"
+            printf 'desktop_shortcut_shell_alive_before=%s\n' "$_ds_sc_alive_before"
+            printf 'desktop_shortcut_shell_alive_open=%s\n' "$_ds_sc_alive_open"
+            printf 'desktop_shortcut_shell_alive=%s\n' "$_ds_sc_alive"
+            printf 'desktop_launch_shell_file=%s\n' "$_ds_launch_file"
+            printf 'desktop_launch_shell_systemd_cat=%s\n' "$_ds_launch_scat"
+            printf 'desktop_launch_shell_systemd_runtime=%s\n' "$_ds_launch_srt"
+            printf 'desktop_launch_shell_uwsm=%s\n' "$_ds_launch_uwsm"
+            printf 'desktop_launch_shell_dbus=%s\n' "$_ds_launch_dbus"
+            printf 'desktop_launch_shell_used=%s\n' "$_ds_launch_used"
             printf 'desktop_pixels_ws2_theme_bg=%s\n' "$_ds_pix_ws2_bg"
             printf 'desktop_pixels_ws2_default_bg=%s\n' "$_ds_pix_ws2_defbg"
             printf 'desktop_pixels_menu_open_theme_bg=%s\n' "$_ds_pix_menu_bg"
@@ -2978,6 +3194,7 @@ UWSM_EOF
             return 0
         fi
         pdesk_say "staged=yes quickshell_version=$(quickshell --version 2>&1 | head -n1)"
+        pdesk_say "launcher_path=direct_quickshell_launch"
         if [ -x "$HYPR_BIN" ]; then
             ln -sf "$HYPR_BIN" "$_dir/bin/hyprctl" 2>/dev/null || true
         fi
@@ -3338,12 +3555,69 @@ UWSM_EOF
         pdesk_say "menu_hide_restored=$_menu_restored hash=${_menu_closed_hash:-none}"
         _menu_alive=no; kill -0 "$_qspid" 2>/dev/null && _menu_alive=yes
         pdesk_say "menu_shell_alive=$_menu_alive"
-        # D248: real wl-copy/wl-paste roundtrip with the trusted data-control
+        # D249: trigger the pinned Omarchy SUPER+SPACE global shortcut binding
+        # through the existing authority synthetic input hook. The configured
+        # Lua adapter installed the pinned bindings; the unmodified shell
+        # registered omarchy:menu.root over hyprland_global_shortcuts_v1.
+        _pk_sc_menu=no; _pk_sc_changed=no; _pk_sc_hide_gone=no; _pk_sc_entry=""
+        _st="$("$BIN" ctl --runtime-dir "$_dir/run" status 2>/dev/null || true)"
+        _seq_pre=$(printf '%s\n' "$_st" | awk -F= '$1=="presented_seq"{print $2; exit}')
+        _pk_sc_mod=$("$BIN" ctl --runtime-dir "$_dir/run" synthetic-modifiers 64 0 0 0 2>&1 | tr ' \n' '__' | head -c 120)
+        sleep 0.05
+        _pk_sc_press=$("$BIN" ctl --runtime-dir "$_dir/run" synthetic-key 57 pressed 2>&1 | tr ' \n' '__' | head -c 120)
+        _pk_sc_release=$("$BIN" ctl --runtime-dir "$_dir/run" synthetic-key 57 released 2>&1 | tr ' \n' '__' | head -c 120)
+        _pk_sc_reset=$("$BIN" ctl --runtime-dir "$_dir/run" synthetic-modifiers 0 0 0 0 2>&1 | tr ' \n' '__' | head -c 120)
+        pdesk_say "shortcut_key=mod=$_pk_sc_mod press=$_pk_sc_press release=$_pk_sc_release reset=$_pk_sc_reset"
+        _ksw=0
+        while [ "$_ksw" -lt 80 ]; do
+            _st="$("$BIN" ctl --runtime-dir "$_dir/run" status 2>/dev/null || true)"
+            _mcount="$(printf '%s\n' "$_st" | awk -F= '$1=="layer_count"{print $2; exit}')"
+            _mmapped="$(printf '%s\n' "$_st" | awk -F= '$1=="layer_mapped"{print $2; exit}')"
+            case "${_mcount:-}" in
+                ''|*[!0-9]*) ;;
+                *)
+                    if [ "$_mcount" -gt "$_base_lc" ] && [ "${_mmapped:-0}" -gt "$_base_lm" ] 2>/dev/null; then
+                        _pk_sc_menu=yes
+                        _pk_sc_entry=$(printf '%s\n' "$_st" | awk -F= '$1=="layer_layout"{print $2}' | tr ';' '\n' | tail -n1)
+                        break
+                    fi
+                    ;;
+            esac
+            kill -0 "$_qspid" 2>/dev/null || break
+            sleep 0.1; _ksw=$((_ksw + 1))
+        done
+        if [ "$_pk_sc_menu" = yes ]; then
+            _sw=0
+            while [ "$_sw" -lt 30 ]; do
+                _st="$("$BIN" ctl --runtime-dir "$_dir/run" status 2>/dev/null || true)"
+                _seq_now=$(printf '%s\n' "$_st" | awk -F= '$1=="presented_seq"{print $2; exit}')
+                case "${_seq_now:-}" in ''|*[!0-9]*) ;; *) if [ "$_seq_now" -gt "${_seq_pre:-0}" ]; then break; fi ;; esac
+                sleep 0.1; _sw=$((_sw + 1))
+            done
+            sleep 0.2
+        fi
+        pdesk_frame_pixels shortcut_menu
+        if [ -n "$_last_phash" ] && [ -n "$_ws2_hash" ] && [ "$_last_phash" != "$_ws2_hash" ]; then _pk_sc_changed=yes; fi
+        pdesk_say "shortcut_triggered_menu=$_pk_sc_menu wait_tenths=$_ksw changed=$_pk_sc_changed hash=${_last_phash:-none} entry=${_pk_sc_entry:-none}"
+        if [ "$_pk_sc_menu" = yes ]; then
+            pdesk_run qs ipc -n -p /usr/share/omarchy/shell call -- shell hide omarchy.menu > "$_dir/shortcut-hide.out" 2> "$_dir/shortcut-hide.err" || true
+            _ksw=0
+            while [ "$_ksw" -lt 80 ]; do
+                _st="$("$BIN" ctl --runtime-dir "$_dir/run" status 2>/dev/null || true)"
+                _mcount="$(printf '%s\n' "$_st" | awk -F= '$1=="layer_count"{print $2; exit}')"
+                _mmapped="$(printf '%s\n' "$_st" | awk -F= '$1=="layer_mapped"{print $2; exit}')"
+                if [ "${_mcount:-x}" = "$_base_lc" ] && [ "${_mmapped:-x}" = "$_base_lm" ]; then _pk_sc_hide_gone=yes; break; fi
+                kill -0 "$_qspid" 2>/dev/null || break
+                sleep 0.1; _ksw=$((_ksw + 1))
+            done
+        fi
+        pdesk_say "shortcut_hide_gone=$_pk_sc_hide_gone wait_tenths=$_ksw"
+        # D249: real wl-copy/wl-paste roundtrip with the trusted data-control
         # allowlist; the unmodified stock shell clipboard watcher can also
         # capture it into the stock history file.
         _pclip_ok=no; _pclip_history=no; _pclip_wait=0
         if [ -x /usr/bin/wl-copy ] && [ -x /usr/bin/wl-paste ]; then
-            _pclip_payload="pikes-pikes-clipboard-d248"
+            _pclip_payload="pikes-pikes-clipboard-d249"
             printf '%s' "$_pclip_payload" | pdesk_run /usr/bin/wl-copy --type text/plain > "$_dir/clip-copy.log" 2>&1 || true
             _got=""
             while [ "$_pclip_wait" -lt 40 ]; do
@@ -3410,7 +3684,15 @@ UWSM_EOF
             _hyprctl_obs="verified:query_works:pikes-compat-hypr-shim"
         fi
         _clip_obs=unknown
-        if [ "$_pclip_ok" = yes ]; then _clip_obs="verified:transfer_works:wl-copy-wl-paste-roundtrip"; fi
+        if [ "$_pclip_ok" = yes ] && [ "$_pclip_history" = yes ]; then
+            _clip_obs="verified:transfer_works:wl-copy-wl-paste-and-stock-history"
+        elif [ "$_pclip_ok" = yes ]; then
+            _clip_obs="verified:transfer_works:wl-copy-wl-paste-roundtrip"
+        fi
+        _pdesk_sc_obs=unknown
+        if [ "$_pk_sc_menu" = yes ] && [ "$_pk_sc_changed" = yes ]; then
+            _pdesk_sc_obs="verified:shortcut_executes:pikes-synthetic-super-space-stock-shell-menu"
+        fi
         {
             printf 'schema=compat-observation/2\n'
             printf 'role=pikes\n'
@@ -3439,7 +3721,7 @@ UWSM_EOF
             printf 'ipc.hyprctl=%s\n' "$_hyprctl_obs"
             printf 'behavior.clipboard.transfer=%s\n' "$_clip_obs"
             printf 'behavior.subsurface.composition=unknown\n'
-            printf 'behavior.global_shortcuts.workflow=unknown\n'
+            printf 'behavior.global_shortcuts.workflow=%s\n' "$_pdesk_sc_obs"
             printf 'behavior.focus_grab.interaction=unknown\n'
             printf 'behavior.night_light.color_adjust=unknown\n'
             printf 'behavior.layer_shell.stock_shell=%s\n' "$_ds_shell"
@@ -3552,9 +3834,13 @@ run_all() {
     _dsk_pix_pks="ws2_theme_bg_$(_pfield "$_dsk_pix_pks_line" theme_bg):ws2_default_bg_$(_pfield "$_dsk_pix_pks_line" default_bg):menu_theme_bg_$(_pfield "$_dsk_pix_pks_menu_line" theme_bg):menu_default_bg_$(_pfield "$_dsk_pix_pks_menu_line" default_bg):menu_theme_fg_$(_pfield "$_dsk_pix_pks_menu_line" theme_fg):menu_theme_accent_$(_pfield "$_dsk_pix_pks_menu_line" theme_accent)"
     _dsk_menu_ref="open_$(_gr desktop_menu_open_layer):changed_$(_gr desktop_menu_open_changed):hide_gone_$(_gr desktop_menu_hide_layer_gone):restored_$(_gr desktop_menu_hide_restored)"
     _dsk_menu_pks="open_$(_pfirst "$(_pe menu_open_layer)"):changed_$(_pfirst "$(_pe menu_open_changed)"):hide_gone_$(_pfirst "$(_pe menu_hide_layer_gone)"):restored_$(_pfirst "$(_pe menu_hide_restored)")"
-    _dsk_clip_ref="roundtrip_$(_gr desktop_clipboard_roundtrip):stock_history_file_$(_gr desktop_clipboard_stock_history_file):helpers_setpriv_$(_gr desktop_clipboard_helper_setpriv)_perl_$(_gr desktop_clipboard_helper_perl)_jq_$(_gr desktop_clipboard_helper_jq)"
+    _dsk_clip_ref="roundtrip_$(_gr desktop_clipboard_roundtrip):stock_history_file_$(_gr desktop_clipboard_stock_history_file):stock_history_captured_$(_gr desktop_clipboard_stock_history_captured):capture_direct_$(_gr desktop_clipboard_capture_direct):helpers_setpriv_$(_gr desktop_clipboard_helper_setpriv)_perl_$(_gr desktop_clipboard_helper_perl)_jq_$(_gr desktop_clipboard_helper_jq)"
     _dsk_clip_pks_line="$(_pe clipboard_roundtrip)"
     _dsk_clip_pks="roundtrip_$(_pfirst "$_dsk_clip_pks_line"):stock_history_$(_pfield "$_dsk_clip_pks_line" stock_history_captured)"
+    _dsk_short_ref="file_entries_$(_gr desktop_shortcuts_file_entries):hypr_binds_$(_gr desktop_shortcuts_hypr_binds):global_binds_$(_gr desktop_shortcuts_hypr_global_binds):menu_open_$(_gr desktop_shortcut_menu_open):menu_changed_$(_gr desktop_shortcut_menu_changed):hide_gone_$(_gr desktop_shortcut_hide_layer_gone):alive_$(_gr desktop_shortcut_shell_alive)"
+    _dsk_short_pks_line="$(_pe shortcut_triggered_menu)"
+    _dsk_short_pks="global_shortcuts_$(_pfield "$(_pe layer_count)" global_shortcuts):menu_open_$(_pfirst "$_dsk_short_pks_line"):menu_changed_$(_pfield "$_dsk_short_pks_line" changed):hide_gone_$(_pfirst "$(_pe shortcut_hide_gone)"):press_$(_pfield "$(_pe shortcut_key)" press):release_$(_pfield "$(_pe shortcut_key)" release)"
+    _dsk_launch_ref="file_$(_gr desktop_launch_shell_file):systemd_cat_$(_gr desktop_launch_shell_systemd_cat):systemd_runtime_$(_gr desktop_launch_shell_systemd_runtime):uwsm_$(_gr desktop_launch_shell_uwsm):dbus_$(_gr desktop_launch_shell_dbus):used_$(_gr desktop_launch_shell_used)"
     _dsk_hypr_line="$(_pe hypr_adapter_ready)"
     _dsk_disp_line="$(_pe dispatch_workspace2)"
     if [ "$_real" = "yes" ]; then
@@ -3598,6 +3884,10 @@ run_all() {
         printf 'desktop_menu_pikes=%s\n' "$_dsk_menu_pks"
         printf 'desktop_clipboard_reference=%s\n' "$_dsk_clip_ref"
         printf 'desktop_clipboard_pikes=%s\n' "$_dsk_clip_pks"
+        printf 'desktop_shortcuts_reference=%s\n' "$_dsk_short_ref"
+        printf 'desktop_shortcuts_pikes=%s\n' "$_dsk_short_pks"
+        printf 'desktop_launcher_reference=%s\n' "$_dsk_launch_ref"
+        printf 'desktop_launcher_pikes=%s\n' "$(_pe launcher_path)"
         printf 'desktop_wallpaper_assets=absent_pinned_sparse_fixture_colors_toml_only\n'
         printf 'desktop_pikes_external_adapters=hypr_%s:sockets_%s:lua_%s:dispatch_%s\n' "$(_pfirst "$_dsk_hypr_line")" "$(_pfield "$_dsk_hypr_line" sockets)" "$(_pfirst "$(_pe lua_adapter_configured)")" "$(_pfield "$_dsk_disp_line" method)"
         printf 'classification_manifest=%s\n' "$MANIFEST_REL"
