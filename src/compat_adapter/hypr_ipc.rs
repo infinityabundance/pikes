@@ -192,6 +192,7 @@ pub enum DispatchAction {
     Workspace(u32),
     FocusDirection(Direction),
     FocusWindow(u64),
+    FocusCycle(bool),
     MoveWindow {
         window: u64,
         workspace: u32,
@@ -268,6 +269,10 @@ impl DispatchAction {
                 Some(format!("omarchy-focus-direction {}", direction.label()))
             }
             DispatchAction::FocusWindow(id) => Some(format!("omarchy-focus-window {id}")),
+            DispatchAction::FocusCycle(next) => Some(format!(
+                "omarchy-focus {}",
+                if *next { "next" } else { "prev" }
+            )),
             DispatchAction::MoveWindow {
                 window,
                 workspace,
@@ -1597,6 +1602,7 @@ pub fn parse_dispatch(
         return match path.as_slice() {
             ["window", "close"] => Ok(DispatchAction::CloseWindow(window)),
             ["window", "bring_to_top"] => Ok(DispatchAction::AlterZorder { window, top: true }),
+            ["window", "cycle_next"] => Ok(DispatchAction::FocusCycle(true)),
             _ => Err(ERR_UNSUPPORTED),
         };
     }
@@ -1752,6 +1758,15 @@ pub fn parse_dispatch(
             Ok(DispatchAction::CloseWindow(resolve_window_field(
                 &fields, snapshot,
             )?))
+        }
+        ["window", "cycle_next"] => {
+            if !fields_ok(&fields, &[], &["next"]) {
+                return Err(ERR_UNSUPPORTED);
+            }
+            Ok(DispatchAction::FocusCycle(match fields.get("next") {
+                None => true,
+                Some(value) => expect_bool(value)?,
+            }))
         }
         ["window", "float"] => {
             if !fields_ok(&fields, &["action"], &["action", "window"]) {
@@ -2764,6 +2779,18 @@ mod tests {
             (
                 "hl.dsp.window.bring_to_top()",
                 Some("omarchy-alter-zorder 26 top"),
+            ),
+            (
+                "hl.dsp.window.cycle_next()",
+                Some("omarchy-focus next"),
+            ),
+            (
+                "hl.dsp.window.cycle_next({ next = false })",
+                Some("omarchy-focus prev"),
+            ),
+            (
+                "hl.dsp.window.cycle_next({ next = true })",
+                Some("omarchy-focus next"),
             ),
             (
                 "hl.dsp.window.move({ workspace = \"2\" })",

@@ -3710,7 +3710,7 @@ claim without evidence. Keep classifications honest and the authority razor-thin
   `input:kb_layout` and `input:kb_variant`, both implemented (Q23/Q24);
   unknown input option names remain rejected. **D259 exhaustive dynamic census
   and dispatch closure:** the independent inventory now has **107 consumer
-  contracts** (`Q01`..`Q107`): **53 Implemented / 13 Partial / 41 Missing**
+  contracts** (`Q01`..`Q107`): **54 Implemented / 13 Partial / 40 Missing**
   (3 also Environment blocked), 0 Verified parity. Newly enumerated from the
   concrete dynamic/fallback call sites: legacy `focuswindow`, `resizewindowpixel`,
   `movewindowpixel`, `togglefloating`, `resizeactive`, `moveactive`,

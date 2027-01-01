@@ -20010,3 +20010,18 @@ no host devices, no Python). Artifacts are fresh under `lab/artifacts/`.
   13,445), `budget_deployment_sloc=72675/72800`.
 - **Non-claims.** No behavior change intended or claimed beyond the
   consolidation; no new dispatch contracts in this commit.
+
+## D265 — `hl.dsp.window.cycle_next()` dispatch closure
+
+- **Validation actually run.** `pikes-compat-hypr` 32/0 (new exact mappings:
+  `hl.dsp.window.cycle_next()` -> `omarchy-focus next`,
+  `cycle_next({ next = false })` -> `omarchy-focus prev`,
+  `cycle_next({ next = true })` -> `omarchy-focus next`); `hypr_ipc_adapter`
+  34/0; `lab/ipc_consumer_audit.sh` PASS `rows=107 citations=188
+  content_matches=107 citation_matches=188 ... verdict=PASS`; full
+  `./lab/run test` PASS (`test-1798805860`, 70 s, peak 587,657,216 B,
+  oom_kill 0) 1,028/0/61; `./lab/run budget` PASS: adapter Rust 13,410/13,450,
+  deployment 72,690/72,800.
+- **Non-claims.** Live Hyprland focus-history ordering for cycle_next is not
+  separately differentially observed; the mapping reuses the already-tested
+  authority focus-cycle operation.

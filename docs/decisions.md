@@ -21198,3 +21198,25 @@ Omarchy edit, no diagnose schema change (`field_count=76`), no minification.
   budget adapter SLOC 13,395/13,450, deployment 72,675/72,800.
 - **Reverse if:** any field-set acceptance or classification ordering differs
   from the previous behavior.
+
+## D265 — `hl.dsp.window.cycle_next()` dispatch closure
+
+- **Decision.** Implement pinned `hl.dsp.window.cycle_next()` / `{ next = false }`
+  (Q89) by mapping to the existing authority `omarchy-focus next|prev`
+  (`WmCommand::FocusNext`/`FocusPrev`). No new authority primitive. The zero-
+  argument form and explicit `{ next = bool }` field are both accepted; unknown
+  fields or non-boolean values reject as unsupported. Corrected Q89's syntax
+  record to the actual pinned call forms (`cycle_next()` and
+  `cycle_next({ next = false })`).
+- **Alternatives.** Implementing a separate focus-cycle authority command
+  (rejected: `omarchy-focus next|prev` already is the authority focus-cycle
+  operation used by the stock keyboard path); accepting only the default form
+  (rejected: ALT+SHIFT+TAB pinned bind uses `next = false`).
+- **Acceptance.** `pikes-compat-hypr` 32/0 with exact authority-line unit cases
+  (`omarchy-focus next` / `omarchy-focus prev`), `hypr_ipc_adapter` 34/0,
+  `ipc_consumer_audit.sh` PASS (`rows=107`, 188/188 citation matches),
+  full `./lab/run test` 1,028/0/61 (`test-1798805860`), budget PASS (adapter
+  13,410/13,450, deployment 72,690/72,800). Inventory now 54 Implemented /
+  13 Partial / 40 Missing.
+- **Reverse if:** live differential shows Hyprland cycle_next focus-history
+  semantics differ from Pikes `FocusNext`/`FocusPrev` ordering.
