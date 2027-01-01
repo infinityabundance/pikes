@@ -22506,3 +22506,41 @@ Omarchy edit, no diagnose schema change (`field_count=76`), no minification.
   effect, no differential/oracle or live `wayland-info` run (D282 measured 22
   interfaces; current code advertises 29 by construction); no Verified parity
   claim; `requirements-v3.tsv`, budgets and adapter untouched.
+
+## D290 — Comparison candidate refreshed to D289; live differential run measures 29 interfaces
+
+- **Decision.** Rebuild only the comparison candidate image from the current
+  D289 context binaries (reference and harness pinned images unchanged) and
+  rerun the isolated differential laboratory, preserving volumes and leaving
+  the standalone desktop untouched. Change the documented comparison command
+  from `up --abort-on-container-exit` to plain `up` because the first-exit
+  abort raced the slower reference guest.
+- **Result.** Both guests `result=RAN`; harness `comparison_complete=yes
+  rows=19 match=16 diff=3 unknown=0`. Live `wayland-info` measures candidate
+  **29** interfaces against reference 71; the seven D283–D289 globals
+  (`zwp_pointer_constraints_v1`, `zwlr_screencopy_manager_v1` v3,
+  `zwlr_virtual_pointer_manager_v1` v2, `wp_presentation`,
+  `wp_content_type_manager_v1`, `wp_tearing_control_manager_v1`,
+  `xdg_wm_dialog_v1`) are confirmed present in the live guest. Remaining DIFFs
+  are protocol count/list and bind count 252/232; 16 rows match (theme/shell
+  identity, 800x600, env reload, workspace counts, clients/layers, frames
+  captured both sides). Timing observation 1099 ms vs 170 ms is a single TCG
+  observation, not a certification; pixel/visual/performance claims remain
+  NO.
+- **Alternatives.** Rebuilding reference/harness images (rejected: unchanged
+  pinned images, no need); deleting volumes for a clean run (rejected: prior
+  evidence/state must persist; D257/D282 runs used the same volumes
+  successfully); retrying with `--abort-on-container-exit` (rejected: races
+  differing guest durations; plain `up` lets both finish and harness depends
+  on both completing successfully).
+- **Acceptance.** Static validation PASS=151/0 (`shell-1798846261`); lab
+  context build (`shell-1798846266`, `pikes_sha256=a1dc7295…`); candidate image
+  `a0164dd5…` embedded hashes match context.lock; reference/harness IDs
+  unchanged; harness report read from `pikes-comparison-report`; standalone
+  `pikes-desktop-desktop-1` still Up on 127.0.0.1:5900; disk above floors; no
+  volumes deleted.
+- **Non-claims.** No visual/pixel/performance parity claim
+  (`pixel_comparison=NOT_RUN`, `visual_parity_claim=NO`,
+  `performance_claim=NO`); no Verified parity classification; adapter evidence
+  still reports 22 unsupported rules and 20 skipped installs; no oracle
+  deployment rebuild.

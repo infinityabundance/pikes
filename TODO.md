@@ -4273,6 +4273,29 @@ claim without evidence. Keep classifications honest and the authority razor-thin
   differential/live `wayland-info` run (D282 measured 22 interfaces; current
   code advertises 29 by construction); no Verified parity claim;
   `requirements-v3.tsv`, budgets and adapter untouched.
+  **D290 fresh comparison run with D289 candidate:** candidate image rebuilt
+  from the D289 binaries (`shell-1798846266`, `pikes_sha256=a1dc7295…`; image
+  `a0164dd5…`) and the isolated differential laboratory rerun: reference and
+  candidate both `result=RAN`, `rows=19 match=16 diff=3 unknown=0`,
+  `comparison_complete=yes`. Live `wayland-info` now measures candidate
+  **29** interfaces (vs reference 71) and confirms all seven D283–D289
+  globals are advertised in the live guest (`zwp_pointer_constraints_v1` v1,
+  `zwlr_screencopy_manager_v1` v3, `zwlr_virtual_pointer_manager_v1` v2,
+  `wp_presentation` v1, `wp_content_type_manager_v1` v1,
+  `wp_tearing_control_manager_v1` v1, `xdg_wm_dialog_v1` v1); remaining DIFF
+  rows are `protocol_count` 71/29, `protocol_interfaces_sha256`, and
+  `binds_count` 252/232. MATCH includes 800x600 size, env before/after reload,
+  workspace counts, client/layer namespaces, theme/shell identity, frames
+  captured both sides (`changed=yes`), timing observation reference 1099 ms
+  vs candidate 170 ms (single TCG observation, not certification);
+  `pixel_comparison=NOT_RUN`, `visual_parity_claim=NO`,
+  `performance_claim=NO`. The first `up --abort-on-container-exit` attempt
+  raced (candidate finished ~77 s and compose stopped the still-running
+  reference; harness saw `reference_result=missing`); plain `up` completed
+  both guests. `deploy/comparison/README.md` now documents plain `up`;
+  volumes preserved, standalone desktop untouched. lua adapter evidence still
+  reports 22 unsupported rules and 20 skipped installs; adapter `modal=` rule
+  matching remains unintegrated.
 - [ ] **Full-resolution real applications and capture.** Prove at 1440p, 4K and
   5K with real full-screen GTK, Qt, Chromium, wallpaper layer surfaces and
   multiple tiled/overlapping windows, plus capture, resizing, renderer recovery
@@ -4724,9 +4747,9 @@ claim without evidence. Keep classifications honest and the authority razor-thin
   `wp_tearing_control_manager_v1` v1 (D287, tracked hints without scanout or
   tearing) and `xdg_wm_dialog_v1` v1 (D289, modal hint tracked only) are now
   advertised, so the current missing list is also minus those seven; the
-  18/71 counts remain the historical pre-D276..D289 measurement (D282 live
-  `wayland-info` measured 22 interfaces; current code advertises 29 by
-  construction, not live-measured). Still
+  18/71 counts remain the historical pre-D276..D289 measurement (D290 live
+  `wayland-info` now measures 29 candidate interfaces against reference 71 and
+  confirms the seven new globals live; D282 measured 22). Still
   open: comparison/harness image builds and live comparison run, the named
   workflow rows, protocol closure, and differential parity claims (none
   claimed).
@@ -4748,6 +4771,9 @@ claim without evidence. Keep classifications honest and the authority razor-thin
   remain open. **D282 fresh comparison run:** candidate rebuilt from D280
   binaries and the isolated comparison rerun on the authorized host Docker
   phase: `rows=19 match=16 diff=3 unknown=0`, `comparison_complete=yes`;
+  (superseded by **D290** below, which rebuilt the candidate from D289 binaries
+  and measured candidate protocol_count 29 vs reference 71 live with all seven
+  D283–D289 globals present.)
   MATCH covers 800×600 floating size, `hl.env` before/after reload, workspace
   counts 1→2, client/layer counts and layer namespaces, workspace switch
   `ok`/active workspace 2, theme and Quickshell identity; candidate evidence

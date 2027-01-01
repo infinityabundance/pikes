@@ -21042,3 +21042,59 @@ no host devices, no Python). Artifacts are fresh under `lab/artifacts/`.
   effect, no differential/oracle or live `wayland-info` measurement (D282
   measured 22 interfaces; current code advertises 29 by construction); no
   Verified parity claim; `requirements-v3.tsv`, budgets and adapter untouched.
+
+## D290 — Comparison candidate refreshed to D289 and live differential run
+
+- **Commands run (authorized host Docker phase + bounded lab).** `./lab/run
+  doctor` PASS; `./lab/run shell -- sh -c 'cd /pikes && sh deploy/validate.sh'`
+  PASS=151 FAIL=0 (`shell-1798846261`, `PASS scope=static-only`);
+  `sh deploy/comparison/scripts/build-context.sh` PASS (`shell-1798846266`,
+  40 s; `pikes_sha256=a1dc7295…`, lua `86ddbeb5…`, hypr `fddd3a66…`,
+  Cargo.lock `47da123a…`, rust 1.100.1); `docker compose -f
+  deploy/comparison/compose.yaml build candidate` PASS (103 s, image
+  `sha256:a0164dd5c26282db9b46ba3af1d4667485459a983b5a067424c7e74280f0e6e2`,
+  embedded binary hashes match context.lock; reference `91bf5ab6…` and harness
+  `502d10d1…` unchanged). First `up --abort-on-container-exit` attempt raced
+  (candidate finished at ~77 s; compose stopped the still-running reference;
+  harness reported `reference_result=missing`, harness exit 1). Plain `docker
+  compose -f deploy/comparison/compose.yaml up` completed both guests and
+  harness (exit 0, 128 s). Disk: Docker root free 8273 → 6620 MiB, `/` 10038
+  → 9984 MiB; no volumes deleted, no prune needed.
+- **Harness report (`pikes-comparison-report/comparison-report.txt`).**
+  `reference_result=RAN candidate_result=RAN`; `reference_complete=yes
+  candidate_complete=yes`; `rows=19 match=16 diff=3 unknown=0`;
+  `comparison_complete=yes`; `frame_before_hash_equality=no`; timing
+  `workspace_switch_dispatch_ms reference=1099 candidate=170` (single TCG
+  observation); `pixel_comparison=NOT_RUN raw_frames_preserved=yes`;
+  `visual_parity_claim=NO performance_claim=NO`. DIFF rows: `protocol_count
+  71/29`, `protocol_interfaces_sha256` mismatch, `binds_count 252/232`. MATCH
+  rows include omarchy release, theme name/sha, Quickshell version, foot
+  mapped, workspace switch/active workspace/counts, client count, layer
+  namespaces, `floating_800x600_size=800x600`, `env_before_reload=one`,
+  `env_after_reload=one`, `result=RAN`, `evidence_complete=yes`. Frames
+  captured both before/after on both sides with `changed=yes`.
+- **Candidate evidence.** `result=RAN`, `evidence_complete=yes`,
+  `session_ready=yes`, `compositor_query_ready=yes`, `compositor_kind=pikes`,
+  `compositor_binary_sha256=a1dc7295…`, `protocol_count=29`,
+  `protocol_interfaces_sha256=bf268eb5…`, `binds_count=232`,
+  `layer_count=6 layer_mapped=6`, `global_shortcuts=46`,
+  `client_foot_mapped=yes`, `floating_800x600_size=800x600`,
+  `workspace_count_before=1` → `after=2`, `env_before/after=one`, frames OK,
+  `pikes-status.txt` `presenter_failures=0 fallback_used=0 rejected_commits=0
+  stale_rejected=0 adapter_config_error=- last_worker_error=-`.
+  `wayland-info.txt` 29 interfaces; all seven D283–D289 globals present.
+  Reference evidence: `result=RAN`, Hyprland 0.57.2, `protocol_count=71`,
+  `binds_count=252`.
+- **Honest anomalies.** Candidate `pikes-session.log` shows `BrokenPipe` during
+  guest/QEMU teardown after the workload; `hypr-adapter.log` shows expected
+  `request_stalled_disconnected reason=drain_timeout` for shell request
+  connections (documented expected behaviour); lua adapter reports 22
+  unsupported rules and 20 skipped installs (`no_anim`, `rounding`,
+  `scroll_touchpad` 6, etc.); cage logs DRM lease permission warnings; foot
+  warns about missing fractional scaling/cursors/text-input/blur. None caused
+  run failures. `--abort-on-container-exit` race documented above; README now
+  documents plain `up`.
+- **Non-claims.** No pixel/visual/performance parity certification
+  (`pixel_comparison=NOT_RUN`, claims NO); no Verified parity classification;
+  no oracle deployment rebuild; `requirements-v3.tsv`, budgets and adapter
+  untouched; standalone desktop remained running and untouched.

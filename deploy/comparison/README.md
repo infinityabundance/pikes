@@ -58,7 +58,7 @@ sh deploy/comparison/scripts/build-context.sh
 # Authorized bounded network build phase — not run in D250:
 docker compose -f deploy/comparison/compose.yaml config
 docker compose -f deploy/comparison/compose.yaml build
-docker compose -f deploy/comparison/compose.yaml up --abort-on-container-exit
+docker compose -f deploy/comparison/compose.yaml up
 docker compose -f deploy/comparison/compose.yaml logs
 ```
 
