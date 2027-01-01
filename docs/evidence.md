@@ -20575,3 +20575,48 @@ no host devices, no Python). Artifacts are fresh under `lab/artifacts/`.
   performed by the agent in this increment; no lock/unlock PAM exercise, no
   differential parity, visual, performance or physical DRM claim. Oracle and
   comparison images were not rebuilt in this increment.
+
+## D282 — Fresh comparison differential run (D280 candidate)
+
+- **Commands (authorized host Docker phase; bounded lab has no Docker socket).**
+  - `sh deploy/comparison/scripts/build-context.sh` → staged current D280
+    release binaries in `deploy/comparison/context`.
+  - `docker compose -f deploy/comparison/compose.yaml build candidate` → PASS,
+    image `pikes-comparison-candidate:4.6.3-pikes-d250-arch2026-12-20`
+    rebuilt (`sha256:90612bac99344922e43296a3b928740898621a3f548b5fe5c761009ecd330310`);
+    reference (`11:43`) and harness (`11:41`) images unchanged/current.
+  - `docker compose -f deploy/comparison/compose.yaml up --no-build` →
+    reference and candidate `result=RAN`, harness exit 0.
+  - `docker image prune -f` → reclaimed 1.614 GB dangling old candidate
+    layers (named volumes untouched).
+- **Harness report (`pikes-comparison-report:/comparison-report.txt`).**
+  `rows=19 match=16 diff=3 unknown=0`, `comparison_complete=yes`,
+  `pixel_comparison=NOT_RUN raw_frames_preserved=yes`,
+  `visual_parity_claim=NO performance_claim=NO`.
+  MATCH rows include `omarchy_release`, `theme_name`,
+  `theme_colors_sha256=9e751459...`, `quickshell_version`,
+  `client_foot_mapped=yes`, `workspace_switch_result=ok`,
+  `active_workspace_after=2`, `workspace_count_before=1`,
+  `workspace_count_after=2`, `client_count=1`,
+  `layer_namespaces=omarchy-background,omarchy-bar-mist,omarchy-bar,omarchy-dock,omarchy-notifications`,
+  `floating_800x600_size=800x600`, `env_before_reload=one`,
+  `env_after_reload=one`, `result=RAN`, `evidence_complete=yes`.
+  DIFF rows: `protocol_count` reference 71 / candidate **22** (was 18 before
+  D276–D279), `protocol_interfaces_sha256` mismatch (expected),
+  `binds_count` reference 252 / candidate 232 (20 stock binds still skipped,
+  tracked honestly). `frame_before`/`frame_after` `CAPTURED_BOTH` with
+  `changed=yes` both; `frame_before_hash_equality=no`.
+  Timing row (single TCG observation, not certification):
+  `workspace_switch_dispatch_ms` reference 2242 / candidate 149.
+- **Candidate live evidence (comparison-candidate evidence volume).**
+  `compositor_query_ready=yes`; `hyprctl-version.json` =
+  `{"compositor":"pikes","version":"0.0.0","commit":"unknown","date":"unknown","branch":"unknown","dirty":false,"tag":"","commits":0,"flags":[],"configProvider":"lua"}`;
+  `wayland-info` interface list (22):
+  `ext_foreign_toplevel_list_v1 ext_idle_notifier_v1 ext_session_lock_manager_v1 hyprland_focus_grab_manager_v1 hyprland_global_shortcuts_manager_v1 hyprland_toplevel_mapping_manager_v1 wl_compositor wl_data_device_manager wl_output wl_seat wl_shm wl_subcompositor xdg_activation_v1 xdg_wm_base zwlr_foreign_toplevel_manager_v1 zwlr_layer_shell_v1 zwp_idle_inhibit_manager_v1 zwp_keyboard_shortcuts_inhibit_manager_v1 zwp_primary_selection_device_manager_v1 zwp_relative_pointer_manager_v1 zxdg_decoration_manager_v1 zxdg_output_manager_v1`;
+  `floating_800x600_size=800x600`, `env_after_reload=one`,
+  `workspace_count_after=2`, `protocol_count=22`, `binds_count=232`.
+- **Non-claims.** No pixel/visual parity, performance certification or
+  physical GPU claim; differential parity rows remain partial (3 honest
+  DIFFs); no `Verified parity` inventory rows changed; candidate context
+  binaries are rebuilt from D280; reference remains pinned unmodified
+  Hyprland. TCG timing is a single emulated observation only.

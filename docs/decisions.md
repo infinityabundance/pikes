@@ -22036,3 +22036,39 @@ Omarchy edit, no diagnose schema change (`field_count=76`), no minification.
   shortcuts, 232 bindings, terminal mapped, captures OK, new authority status
   counters present, and host VNC listener on `127.0.0.1:5900`. See
   `docs/evidence.md` D281 for exact values.
+
+## D282 — Fresh independent comparison run with D280 candidate binaries
+
+- **Decision.** Rebuild only the independent comparison *candidate* image
+  from the current bounded-lab context (HEAD `deabcc6`, D280 binaries),
+  preserving the existing pinned reference and harness images (their scripts
+  have not changed since the D257 run), and rerun the isolated differential
+  laboratory on the authorized host Docker phase. No source changed.
+- **Alternatives.** Rebuilding reference/harness images too (unnecessary:
+  reference is the pinned unmodified Hyprland image built after the last
+  reference script change; harness scripts are unchanged; avoids extra package
+  download layers and disk use); running the oracle desktop again (not needed
+  for this differential refresh).
+- **Acceptance.** `sh deploy/comparison/scripts/build-context.sh` staged the
+  D280 binaries; `docker compose -f deploy/comparison/compose.yaml build
+  candidate` PASS; `docker compose -f deploy/comparison/compose.yaml up
+  --no-build` completed reference and candidate with `result=RAN` and harness
+  exit 0. Report: **rows=19 match=16 diff=3 unknown=0**,
+  `comparison_complete=yes`, all named workflow rows MATCH
+  (`floating_800x600_size=800x600`, `env_before_reload=one`,
+  `env_after_reload=one`, `workspace_count_before=1`,
+  `workspace_count_after=2`, `client_count=1`,
+  `layer_namespaces=omarchy-background,omarchy-bar-mist,omarchy-bar,omarchy-dock,omarchy-notifications`,
+  `workspace_switch_result=ok`, `active_workspace_after=2`,
+  `quickshell_version` and `theme_colors_sha256` identical). Live candidate
+  evidence now records `compositor_query_ready=yes` with truthful Pikes
+  `j/version`, `protocol_count=22` against reference 71 (up from the
+  historical 18; includes `xdg_activation_v1`, `ext_foreign_toplevel_list_v1`,
+  `zwp_keyboard_shortcuts_inhibit_manager_v1`,
+  `zwp_relative_pointer_manager_v1`) and `binds_count=232` against reference
+  252 (honest difference: unreported stock binds). The three DIFF rows remain
+  protocol count/list and bind count; visual parity and performance claims
+  remain NO, pixel comparison NOT_RUN. Single TCG
+  `workspace_switch_dispatch_ms` observation: reference 2242, candidate 149
+  (not a certification). Old dangling candidate image pruned (1.614 GB
+  reclaimed; volumes untouched).

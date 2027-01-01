@@ -4445,7 +4445,22 @@ claim without evidence. Keep classifications honest and the authority razor-thin
   harness normalizes only the trailing `wait_tenths=` diagnostic before
   semantic comparison. Named workflow rows (800×600, tiled drop, `hl.env`
   reload, workspace count, protocols) and visual/performance parity claims
-  remain open.
+  remain open. **D282 fresh comparison run:** candidate rebuilt from D280
+  binaries and the isolated comparison rerun on the authorized host Docker
+  phase: `rows=19 match=16 diff=3 unknown=0`, `comparison_complete=yes`;
+  MATCH covers 800×600 floating size, `hl.env` before/after reload, workspace
+  counts 1→2, client/layer counts and layer namespaces, workspace switch
+  `ok`/active workspace 2, theme and Quickshell identity; candidate evidence
+  now shows `compositor_query_ready=yes` with truthful Pikes `j/version`,
+  live `wayland-info` **22** interfaces (was historical 18; now includes
+  `xdg_activation_v1`, `ext_foreign_toplevel_list_v1`,
+  `zwp_keyboard_shortcuts_inhibit_manager_v1`,
+  `zwp_relative_pointer_manager_v1`) against reference 71, and
+  `binds_count=232` against reference 252. Remaining honest DIFFs: protocol
+  count/list and bind count; tiled-drop row still not in the shared workload;
+  visual/pixel comparison NOT_RUN (`visual_parity_claim=NO`,
+  `performance_claim=NO`); single TCG timing observation reference 2242 ms /
+  candidate 149 ms is not a certification.
 - [ ] **Fair timing comparison in the same emulator.** Time menu open, workspace
   switch and wallpaper change on Hyprland and Pikes under identical emulated
   hardware, reporting medians and tail observations honestly (emulator/TCG
