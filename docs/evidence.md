@@ -19830,3 +19830,19 @@ no host devices, no Python). Artifacts are fresh under `lab/artifacts/`.
   Hyprland directly on virtio-gpu while candidate runs Pikes through nested
   presenter + cage (documented condition difference); no oracle/comparison
   live PAM lock-screen test in this run.
+
+## D257 — rebuilt Pikes image lock-screen fallback and PAM re-check
+
+- **Validation actually run (authorized host Docker phase).** After rebuilding
+  the standalone image with the expanded `software-renderer-effects.patch`
+  (LockView now hides the unsupported MultiEffect and draws a 0.08 neutral
+  contrast wash), live `SUPER+CTRL+L` opened the unmodified stock lock screen
+  with the persisted Vantablack wallpaper visible, the password field accepted
+  the real password `pikes` through Pikes input/PAM, and unlocked to the live
+  desktop; the captured screen showed the persisted desktop and the expanded
+  patch's files present in the image. `result=RAN` boot evidence in the same
+  run included `lock_shadow_bindmount=yes`, `lock_faillock_dir=present`,
+  `lua_startup_complete=yes line=event startup_complete ok=5 error=0` and
+  `theme_source=persisted`.
+- **Non-claims.** No exhaustive per-effect visual parity comparison; no
+  physical-hardware lock/input claim.

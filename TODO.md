@@ -3914,6 +3914,12 @@ claim without evidence. Keep classifications honest and the authority razor-thin
   pinned fixture with `git apply --check`; `qmlformat` parsed all eight changed
   files; static `deploy/validate.sh` PASS=151; live rebuilt-image visual
   verification of this expanded patch is NOT RUN (oracle stays unmodified).
+  **D257 live rebuild follow-up:** the expanded patch applied to the rebuilt
+  standalone image, the live desktop booted `result=RAN`, and the stock lock
+  screen rendered the persisted Vantablack wallpaper through the software
+  fallback and unlocked with the real PAM password (`SUPER+CTRL+L` live).
+  Coverage is still not an exhaustive per-effect visual comparison against the
+  unmodified oracle.
 - [ ] **Pause packaging expansion once the above image fixes are done.** The
   next value is desktop behaviour, not more package scaffolding.
 
