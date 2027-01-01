@@ -1583,11 +1583,11 @@ impl SessionState {
         valid.then_some(focus)
     }
 
-    pub(super) fn handle_adapter_key_request(
+    pub(super) fn apply_adapter_key_request(
         &mut self,
         request: super::adapter_ipc::AdapterKeyRequest,
         now: Instant,
-    ) {
+    ) -> Result<(), &'static str> {
         if request.down {
             if self
                 .adapter_key_held
@@ -1599,17 +1599,14 @@ impl SessionState {
                     .iter()
                     .any(|h| h.keycode == request.keycode)
             {
-                self.adapter.note_key_rejected();
-                return;
+                return Err("key busy");
             }
             let Some(focus) = self.adapter_key_focus_target() else {
-                self.adapter.note_key_rejected();
-                return;
+                return Err("no target");
             };
             let targets = self.keyboard_targets(focus.connection);
             if targets.is_empty() {
-                self.adapter.note_key_rejected();
-                return;
+                return Err("no target");
             }
             let temporary = self.temporary_modifiers(request.mods);
             self.send_modifiers_to_targets(&targets, temporary);
@@ -1632,27 +1629,36 @@ impl SessionState {
                     deadline: now
                         + Duration::from_millis(super::adapter_ipc::ADAPTER_KEY_DEADLINE_MS),
                 });
-            return;
+            return Ok(());
         }
         let Some(index) = self
             .adapter_key_held
             .iter()
             .position(|h| h.token == request.token)
         else {
-            self.adapter.note_key_rejected();
-            return;
+            return Err("key not held");
         };
         if self.adapter_key_held[index].keycode != request.keycode
             || self.adapter_key_held[index].mods != request.mods
         {
-            self.adapter.note_key_rejected();
-            return;
+            return Err("key mismatch");
         }
         let entry = self.adapter_key_held.remove(index);
         self.release_adapter_key_entry(entry);
+        Ok(())
     }
 
-    fn release_adapter_key_entry(&mut self, entry: super::adapter_ipc::HeldAdapterKey) {
+    pub(super) fn handle_adapter_key_request(
+        &mut self,
+        request: super::adapter_ipc::AdapterKeyRequest,
+        now: Instant,
+    ) {
+        if self.apply_adapter_key_request(request, now).is_err() {
+            self.adapter.note_key_rejected();
+        }
+    }
+
+    pub(super) fn release_adapter_key_entry(&mut self, entry: super::adapter_ipc::HeldAdapterKey) {
         let targets = self.keyboard_targets(entry.target.connection);
         if targets.is_empty() {
             return;

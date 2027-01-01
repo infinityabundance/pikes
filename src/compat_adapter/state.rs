@@ -63,10 +63,14 @@ pub struct WindowEntry {
     pub opaque: bool,
 }
 
-fn split_fields<'a>(value: &'a str, len: usize, what: &str) -> Result<Vec<&'a str>, String> {
+fn split_fields<'a>(
+    value: &'a str,
+    len: usize,
+    what: &'static str,
+) -> Result<Vec<&'a str>, StateError> {
     let fields: Vec<&str> = value.split(',').collect();
     if fields.len() != len {
-        return Err(format!("malformed {what}"));
+        return Err(StateError::malformed(what));
     }
     Ok(fields)
 }
@@ -144,6 +148,122 @@ pub fn json_string(value: &str) -> String {
     push_json_string(&mut out, value);
     out
 }
+
+pub fn bounded_utf8(value: &str, max_bytes: usize) -> &str {
+    if value.len() <= max_bytes {
+        return value;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !value.is_char_boundary(end) {
+        end -= 1;
+    }
+    &value[..end]
+}
+
+/// Reserved pseudo-keycodes shared with the authority for pointer bind chords:
+/// left/right buttons (`mouse:272`/`mouse:273`) and vertical wheel
+/// (`mouse_down`/`mouse_up`). They sit above Linux input `KEY_MAX` (0x2ff) inside
+/// the validated 10-bit keycode range and never match physical keyboard input.
+pub const KEYCODE_MOUSE_LEFT: u32 = 0x3fb;
+pub const KEYCODE_MOUSE_RIGHT: u32 = 0x3fc;
+pub const KEYCODE_MOUSE_DOWN: u32 = 0x3fd;
+pub const KEYCODE_MOUSE_UP: u32 = 0x3fe;
+pub const MOD_SHIFT: u32 = 1 << 0;
+pub const MOD_CONTROL: u32 = 1 << 2;
+pub const MOD_ALT: u32 = 1 << 3;
+pub const MOD_SUPER: u32 = 1 << 6;
+pub const MOD_ALLOWED_MASK: u32 = MOD_SHIFT | MOD_CONTROL | MOD_ALT | MOD_SUPER;
+
+pub fn is_pointer_button_keycode(keycode: u32) -> bool {
+    matches!(keycode, KEYCODE_MOUSE_LEFT | KEYCODE_MOUSE_RIGHT)
+}
+
+pub fn is_pointer_pseudo_keycode(keycode: u32) -> bool {
+    is_pointer_button_keycode(keycode) || matches!(keycode, KEYCODE_MOUSE_DOWN | KEYCODE_MOUSE_UP)
+}
+
+const MAX_EVDEV_KEYCODE: u32 = 0x3ff;
+
+pub fn supported_keycode(keycode: u32) -> bool {
+    (1..=MAX_EVDEV_KEYCODE).contains(&keycode)
+}
+
+pub fn parse_modifier(token: &str) -> Option<u32> {
+    match token.to_ascii_uppercase().as_str() {
+        "SUPER" | "LOGO" | "WIN" | "MOD4" | "SUPER_L" | "SUPER_R" => Some(MOD_SUPER),
+        "SHIFT" => Some(MOD_SHIFT),
+        "CTRL" | "CONTROL" | "CTRL_L" | "CTRL_R" => Some(MOD_CONTROL),
+        "ALT" | "MOD1" | "ALT_L" | "ALT_R" => Some(MOD_ALT),
+        _ => None,
+    }
+}
+
+pub fn parse_key_token(token: &str) -> Option<u32> {
+    let lower = token.to_ascii_lowercase();
+    if let Some(raw) = lower.strip_prefix("code:") {
+        if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let xkb: u32 = raw.parse().ok()?;
+        if xkb < 8 {
+            return None;
+        }
+        let keycode = xkb - 8;
+        if is_pointer_pseudo_keycode(keycode) {
+            return None;
+        }
+        return supported_keycode(keycode).then_some(keycode);
+    }
+    if let Some(raw) = lower.strip_prefix("mouse:") {
+        return match raw {
+            "272" => Some(KEYCODE_MOUSE_LEFT),
+            "273" => Some(KEYCODE_MOUSE_RIGHT),
+            _ => None,
+        };
+    }
+    let upper = token.to_ascii_uppercase();
+    if upper == "MOUSE_DOWN" {
+        return Some(KEYCODE_MOUSE_DOWN);
+    }
+    if upper == "MOUSE_UP" {
+        return Some(KEYCODE_MOUSE_UP);
+    }
+    if upper.len() == 1 {
+        let ch = upper.as_bytes()[0];
+        for (row, base) in [
+            (&b"1234567890"[..], 2),
+            (&b"QWERTYUIOP"[..], 16),
+            (&b"ASDFGHJKL"[..], 30),
+            (&b"ZXCVBNM"[..], 44),
+        ] {
+            if let Some(index) = row.iter().position(|&key| key == ch) {
+                return Some(base + index as u32);
+            }
+        }
+        return None;
+    }
+    let keycode = NAMED_KEYS.split(' ').find_map(|pair| {
+        let (name, code) = pair.split_once('=')?;
+        (name == upper).then(|| code.parse::<u32>().ok())?
+    })?;
+    supported_keycode(keycode).then_some(keycode)
+}
+
+const NAMED_KEYS: &str = concat!(
+    "RETURN=28 ENTER=28 ESCAPE=1 ESC=1 TAB=15 BACKSPACE=14 SPACE=57 LEFT=105 RIGHT=106 ",
+    "UP=103 DOWN=108 COMMA=51 PERIOD=52 DOT=52 SLASH=53 MINUS=12 EQUAL=13 GRAVE=41 ",
+    "BACKSLASH=43 SEMICOLON=39 APOSTROPHE=40 DELETE=111 DEL=111 INSERT=110 INS=110 ",
+    "HOME=102 END=107 PAGEUP=104 PAGE_UP=104 PRIOR=104 PAGEDOWN=109 PAGE_DOWN=109 NEXT=109 ",
+    "PRINT=99 PRINTSCREEN=99 SYSRQ=99 PAUSE=119 MENU=127 COMPOSE=127 NUMLOCK=69 ",
+    "NUM_LOCK=69 SCROLLLOCK=70 SCROLL_LOCK=70 F1=59 F2=60 F3=61 F4=62 F5=63 F6=64 ",
+    "F7=65 F8=66 F9=67 F10=68 F11=87 F12=88 XF86AUDIORAISEVOLUME=115 ",
+    "XF86AUDIOLOWERVOLUME=114 XF86AUDIOMUTE=113 XF86AUDIOMICMUTE=248 XF86AUDIOPLAY=164 ",
+    "XF86AUDIOPAUSE=201 XF86AUDIONEXT=163 XF86AUDIOPREV=165 XF86AUDIOSTOP=166 ",
+    "XF86MONBRIGHTNESSUP=225 XF86MONBRIGHTNESSDOWN=224 XF86KBDBRIGHTNESSUP=230 ",
+    "XF86KBDBRIGHTNESSDOWN=229 XF86KBDLIGHTONOFF=228 XF86TOUCHPADTOGGLE=530 ",
+    "XF86TOUCHPADON=531 XF86TOUCHPADOFF=532 XF86CALCULATOR=140 XF86DISPLAY=227 ",
+    "XF86EJECT=161 XF86POWEROFF=116"
+);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SpecialWorkspace {
@@ -325,6 +445,23 @@ impl StateEvent {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WorkspaceMode {
+    Dwindle,
+    Floating,
+    Scrolling,
+}
+
+impl WorkspaceMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Dwindle => "dwindle",
+            Self::Floating => "floating",
+            Self::Scrolling => "scrolling",
+        }
+    }
+}
+
 pub fn workspace_ids(snapshot: &Snapshot) -> BTreeSet<u32> {
     let mut ids = BTreeSet::new();
     ids.insert(snapshot.workspace);
@@ -363,6 +500,15 @@ pub fn window_map(snapshot: &Snapshot) -> BTreeMap<u64, &WindowEntry> {
 
 type LayerSignature = (String, String, u8, i32, i32, u32, u32, u64);
 
+fn mapped_layers(snapshot: &Snapshot) -> BTreeMap<&str, &LayerEntry> {
+    snapshot
+        .layers
+        .iter()
+        .filter(|layer| layer.mapped)
+        .map(|layer| (layer.key.as_str(), layer))
+        .collect()
+}
+
 fn layer_signature(snapshot: &Snapshot) -> Vec<LayerSignature> {
     let mut out: Vec<_> = snapshot
         .layers
@@ -395,6 +541,11 @@ pub fn diff_state_events(previous: &Snapshot, next: &Snapshot) -> Vec<StateEvent
             layer: None,
             monitor_name: None,
         };
+    let layer_event = |kind: EventKind, namespace: &str, key: &str| {
+        let mut event = event(kind, None, None, true);
+        event.layer = Some((namespace.to_string(), key.to_string()));
+        event
+    };
     if previous.session_id != next.session_id {
         let mut ids: Vec<u64> = previous.windows.iter().map(|window| window.id).collect();
         ids.sort_unstable();
@@ -411,9 +562,7 @@ pub fn diff_state_events(previous: &Snapshot, next: &Snapshot) -> Vec<StateEvent
             .collect();
         layers.sort();
         for (namespace, key) in layers {
-            let mut closed = event(EventKind::LayerClosed, None, None, true);
-            closed.layer = Some((namespace, key));
-            events.push(closed);
+            events.push(layer_event(EventKind::LayerClosed, &namespace, &key));
         }
         events.push(event(EventKind::ConfigReloaded, None, None, true));
         return events;
@@ -438,26 +587,18 @@ pub fn diff_state_events(previous: &Snapshot, next: &Snapshot) -> Vec<StateEvent
     if output_changed || layout_changed {
         events.push(event(EventKind::ConfigReloaded, None, None, true));
     }
-    let previous_layers: BTreeMap<&str, &LayerEntry> = previous
-        .layers
-        .iter()
-        .filter(|layer| layer.mapped)
-        .map(|layer| (layer.key.as_str(), layer))
-        .collect();
-    let next_layers: BTreeMap<&str, &LayerEntry> = next
-        .layers
-        .iter()
-        .filter(|layer| layer.mapped)
-        .map(|layer| (layer.key.as_str(), layer))
-        .collect();
+    let previous_layers = mapped_layers(previous);
+    let next_layers = mapped_layers(next);
     for (key, old) in &previous_layers {
         if next_layers
             .get(key)
             .is_none_or(|new| new.namespace != old.namespace)
         {
-            let mut closed = event(EventKind::LayerClosed, None, None, true);
-            closed.layer = Some((old.namespace.clone(), old.key.clone()));
-            events.push(closed);
+            events.push(layer_event(
+                EventKind::LayerClosed,
+                &old.namespace,
+                &old.key,
+            ));
         }
     }
     for (key, new) in &next_layers {
@@ -465,9 +606,11 @@ pub fn diff_state_events(previous: &Snapshot, next: &Snapshot) -> Vec<StateEvent
             .get(key)
             .is_none_or(|old| old.namespace != new.namespace)
         {
-            let mut opened = event(EventKind::LayerOpened, None, None, true);
-            opened.layer = Some((new.namespace.clone(), new.key.clone()));
-            events.push(opened);
+            events.push(layer_event(
+                EventKind::LayerOpened,
+                &new.namespace,
+                &new.key,
+            ));
         }
     }
     let previous_workspaces = workspace_ids(previous);
@@ -559,57 +702,118 @@ pub fn diff_state_events(previous: &Snapshot, next: &Snapshot) -> Vec<StateEvent
     events
 }
 
-fn parse_u64_digits(value: &str, max_len: usize, what: &str) -> Result<u64, String> {
-    if value.is_empty() || value.len() > max_len || !value.bytes().all(|b| b.is_ascii_digit()) {
-        return Err(format!("invalid {what}"));
-    }
-    value.parse::<u64>().map_err(|_| format!("invalid {what}"))
+#[derive(Clone, Copy)]
+pub struct StateError {
+    prefix: &'static str,
+    label: &'static str,
+    suffix: &'static str,
 }
 
-pub fn parse_u32_digits(value: &str, max: u32, what: &str) -> Result<u32, String> {
-    if value.is_empty() || value.len() > 10 || !value.bytes().all(|b| b.is_ascii_digit()) {
-        return Err(format!("invalid {what}"));
+impl StateError {
+    const fn fixed(text: &'static str) -> Self {
+        Self {
+            prefix: "",
+            label: text,
+            suffix: "",
+        }
     }
-    let parsed: u32 = value.parse().map_err(|_| format!("invalid {what}"))?;
+
+    const fn invalid(what: &'static str) -> Self {
+        Self {
+            prefix: "invalid ",
+            label: what,
+            suffix: "",
+        }
+    }
+
+    const fn invalid_flag(what: &'static str) -> Self {
+        Self {
+            prefix: "invalid ",
+            label: what,
+            suffix: " flag",
+        }
+    }
+
+    const fn malformed(what: &'static str) -> Self {
+        Self {
+            prefix: "malformed ",
+            label: what,
+            suffix: "",
+        }
+    }
+
+    const fn out_of_range(what: &'static str) -> Self {
+        Self {
+            prefix: "",
+            label: what,
+            suffix: " out of range",
+        }
+    }
+
+    const fn non_zero(what: &'static str) -> Self {
+        Self {
+            prefix: "",
+            label: what,
+            suffix: " must be non-zero",
+        }
+    }
+
+    fn text(self) -> String {
+        format!("{}{}{}", self.prefix, self.label, self.suffix)
+    }
+}
+
+fn parse_u64_digits(value: &str, max_len: usize, what: &'static str) -> Result<u64, StateError> {
+    if value.is_empty() || value.len() > max_len || !value.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(StateError::invalid(what));
+    }
+    value.parse::<u64>().map_err(|_| StateError::invalid(what))
+}
+
+pub fn parse_u32_digits(value: &str, max: u32, what: &'static str) -> Result<u32, StateError> {
+    if value.is_empty() || value.len() > 10 || !value.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(StateError::invalid(what));
+    }
+    let parsed: u32 = value.parse().map_err(|_| StateError::invalid(what))?;
     if parsed > max {
-        return Err(format!("{what} out of range"));
+        return Err(StateError::out_of_range(what));
     }
     Ok(parsed)
 }
 
-fn nonzero_u32(value: &str, max: u32, what: &str) -> Result<u32, String> {
+fn nonzero_u32(value: &str, max: u32, what: &'static str) -> Result<u32, StateError> {
     let parsed = parse_u32_digits(value, max, what)?;
     if parsed == 0 {
-        return Err(format!("{what} must be non-zero"));
+        return Err(StateError::non_zero(what));
     }
     Ok(parsed)
 }
 
-fn nonzero_u64(value: &str, max_len: usize, what: &str) -> Result<u64, String> {
+fn nonzero_u64(value: &str, max_len: usize, what: &'static str) -> Result<u64, StateError> {
     let parsed = parse_u64_digits(value, max_len, what)?;
     if parsed == 0 {
-        return Err(format!("{what} must be non-zero"));
+        return Err(StateError::non_zero(what));
     }
     Ok(parsed)
 }
 
-pub fn parse_i32_signed(value: &str, max: u32, what: &str) -> Result<i32, String> {
+pub fn parse_i32_signed(value: &str, max: u32, what: &'static str) -> Result<i32, StateError> {
     let magnitude = parse_u32_digits(value.strip_prefix('-').unwrap_or(value), max, what)? as i32;
     let sign = if value.starts_with('-') { -1 } else { 1 };
     Ok(sign * magnitude)
 }
 
-pub fn parse_bool01(value: &str, what: &str) -> Result<bool, String> {
+pub fn parse_bool01(value: &str, what: &'static str) -> Result<bool, StateError> {
     match value {
         "0" => Ok(false),
         "1" => Ok(true),
-        _ => Err(format!("invalid {what} flag")),
+        _ => Err(StateError::invalid_flag(what)),
     }
 }
 
-pub fn validate_key(value: &str) -> Result<String, String> {
+pub fn validate_key(value: &str) -> Result<String, StateError> {
     if value.is_empty() || value.len() > MAX_KEY_BYTES {
-        return Err("invalid surface key length".to_string());
+        return Err(StateError::fixed("invalid surface key length"));
     }
     let mut parts = value.split(':');
     let conn = parts.next().unwrap_or("");
@@ -620,7 +824,7 @@ pub fn validate_key(value: &str) -> Result<String, String> {
         || !conn.bytes().all(|b| b.is_ascii_digit())
         || !surf.bytes().all(|b| b.is_ascii_digit())
     {
-        return Err("invalid surface key".to_string());
+        return Err(StateError::fixed("invalid surface key"));
     }
     Ok(value.to_string())
 }
@@ -633,26 +837,30 @@ pub fn valid_special_name(value: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
 }
 
-pub fn validate_token(value: &str, max: usize, what: &str) -> Result<String, String> {
+pub fn validate_token(value: &str, max: usize, what: &'static str) -> Result<String, StateError> {
     if value.is_empty()
         || value.len() > max
         || !value
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b':'))
     {
-        return Err(format!("invalid {what}"));
+        return Err(StateError::invalid(what));
     }
     Ok(value.to_string())
 }
 
-fn validate_layout_value(value: &str, allow_empty: bool, what: &str) -> Result<String, String> {
+fn validate_layout_value(
+    value: &str,
+    allow_empty: bool,
+    what: &'static str,
+) -> Result<String, StateError> {
     if (!allow_empty && value.is_empty())
         || value.len() > 32
         || !value
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
     {
-        return Err(format!("invalid {what}"));
+        return Err(StateError::invalid(what));
     }
     Ok(value.to_string())
 }
@@ -691,14 +899,14 @@ pub fn hex_pairs(value: &str) -> Option<Vec<u8>> {
     Some(bytes)
 }
 
-pub fn decode_hex_text(value: &str, max_bytes: usize) -> Result<String, String> {
+pub fn decode_hex_text(value: &str, max_bytes: usize) -> Result<String, StateError> {
     if !value.len().is_multiple_of(2) || value.len() > max_bytes.saturating_mul(2) {
-        return Err("invalid hex text length".to_string());
+        return Err(StateError::fixed("invalid hex text length"));
     }
-    let bytes = hex_pairs(value).ok_or_else(|| "invalid hex text".to_string())?;
-    let text = String::from_utf8(bytes).map_err(|_| "hex text is not utf-8".to_string())?;
+    let bytes = hex_pairs(value).ok_or(StateError::fixed("invalid hex text"))?;
+    let text = String::from_utf8(bytes).map_err(|_| StateError::fixed("hex text is not utf-8"))?;
     if text.chars().any(char::is_control) {
-        return Err("hex text contains control characters".to_string());
+        return Err(StateError::fixed("hex text contains control characters"));
     }
     Ok(text)
 }
@@ -707,11 +915,15 @@ pub fn decode_hex_text(value: &str, max_bytes: usize) -> Result<String, String> 
 /// metadata. Rejects oversized or malformed input; unknown bounded keys are
 /// ignored for forward compatibility.
 pub fn parse_state_response(response: &str) -> Result<Snapshot, String> {
+    parse_state_response_inner(response).map_err(StateError::text)
+}
+
+fn parse_state_response_inner(response: &str) -> Result<Snapshot, StateError> {
     if response.len() > MAX_STATE_RESPONSE_BYTES {
-        return Err("state response too large".to_string());
+        return Err(StateError::fixed("state response too large"));
     }
     if !response.starts_with("ok\n") {
-        return Err("missing ok header".to_string());
+        return Err(StateError::fixed("missing ok header"));
     }
     let mut version: Option<u32> = None;
     let mut generation: Option<u64> = None;
@@ -759,32 +971,32 @@ pub fn parse_state_response(response: &str) -> Result<Snapshot, String> {
     for line in response.lines().skip(1) {
         lines += 1;
         if lines > MAX_STATE_LINES {
-            return Err("state response has too many lines".to_string());
+            return Err(StateError::fixed("state response has too many lines"));
         }
         if line.is_empty() {
             continue;
         }
         if saw_end {
-            return Err("state response has data after end".to_string());
+            return Err(StateError::fixed("state response has data after end"));
         }
         if line == "end" {
             if pending_meta.is_some() {
-                return Err("window missing window_meta".to_string());
+                return Err(StateError::fixed("window missing window_meta"));
             }
             saw_end = true;
             continue;
         }
         if line.len() > MAX_LINE_BYTES {
-            return Err("state line too long".to_string());
+            return Err(StateError::fixed("state line too long"));
         }
         let Some((key, value)) = line.split_once('=') else {
-            return Err("malformed state line".to_string());
+            return Err(StateError::fixed("malformed state line"));
         };
         if key.is_empty() || key.len() > 48 || value.len() > MAX_LINE_BYTES {
-            return Err("malformed state key/value".to_string());
+            return Err(StateError::fixed("malformed state key/value"));
         }
         if key != "window_meta" && pending_meta.is_some() {
-            return Err("window missing window_meta".to_string());
+            return Err(StateError::fixed("window missing window_meta"));
         }
         if key != "window_tags" {
             post_meta = None;
@@ -823,11 +1035,11 @@ pub fn parse_state_response(response: &str) -> Result<Snapshot, String> {
             }
             "workspace_entry" => {
                 if workspaces.len() >= MAX_WORKSPACES as usize {
-                    return Err("too many workspace entries".to_string());
+                    return Err(StateError::fixed("too many workspace entries"));
                 }
                 let fields: Vec<&str> = value.split(',').collect();
                 if fields.len() != 3 && fields.len() != 4 {
-                    return Err("malformed workspace_entry".to_string());
+                    return Err(StateError::fixed("malformed workspace_entry"));
                 }
                 let id = nonzero_u32(fields[0], MAX_WORKSPACES, "workspace id")?;
                 let active = parse_bool01(fields[1], "workspace active")?;
@@ -836,7 +1048,7 @@ pub fn parse_state_response(response: &str) -> Result<Snapshot, String> {
                 let layout = match fields.get(3).copied().unwrap_or("dwindle") {
                     "dwindle" => "dwindle",
                     "scrolling" => "scrolling",
-                    _ => return Err("invalid workspace layout".to_string()),
+                    _ => return Err(StateError::fixed("invalid workspace layout")),
                 };
                 workspaces.push(WorkspaceEntry {
                     id,
@@ -847,12 +1059,12 @@ pub fn parse_state_response(response: &str) -> Result<Snapshot, String> {
             }
             "special_entry" => {
                 if specials.len() >= MAX_SPECIAL_WORKSPACES {
-                    return Err("too many special workspaces".to_string());
+                    return Err(StateError::fixed("too many special workspaces"));
                 }
                 let fields = split_fields(value, 4, "special_entry")?;
                 let workspace = parse_u32_digits(fields[0], MAX_WORKSPACES, "special workspace")?;
                 if !valid_special_name(fields[1]) {
-                    return Err("invalid special workspace name".to_string());
+                    return Err(StateError::fixed("invalid special workspace name"));
                 }
                 let active = parse_bool01(fields[2], "special active")?;
                 let windows =
@@ -881,7 +1093,7 @@ pub fn parse_state_response(response: &str) -> Result<Snapshot, String> {
             "locked" => locked = Some(parse_bool01(value, "locked")?),
             "lock_phase" => {
                 if !matches!(value, "unlocked" | "engaging" | "locked" | "lost") {
-                    return Err("invalid lock_phase".to_string());
+                    return Err(StateError::fixed("invalid lock_phase"));
                 }
                 lock_phase = Some(value.to_string());
             }
@@ -939,12 +1151,12 @@ pub fn parse_state_response(response: &str) -> Result<Snapshot, String> {
             }
             "layer" => {
                 if layers.len() >= MAX_LAYERS {
-                    return Err("too many layer entries".to_string());
+                    return Err(StateError::fixed("too many layer entries"));
                 }
                 let fields = split_fields(value, 10, "layer entry")?;
                 let key = validate_key(fields[0])?;
                 if layers.iter().any(|layer| layer.key == key) {
-                    return Err("duplicate layer key".to_string());
+                    return Err(StateError::fixed("duplicate layer key"));
                 }
                 let namespace = decode_hex_text(fields[1], MAX_NAMESPACE_BYTES)?;
                 let kind = parse_u32_digits(fields[2], 3, "layer kind")? as u8;
@@ -955,7 +1167,7 @@ pub fn parse_state_response(response: &str) -> Result<Snapshot, String> {
                 let mapped = parse_bool01(fields[7], "layer mapped")?;
                 let onscreen = parse_bool01(fields[8], "layer onscreen")?;
                 if onscreen && !mapped {
-                    return Err("layer onscreen without mapped".to_string());
+                    return Err(StateError::fixed("layer onscreen without mapped"));
                 }
                 let order = parse_u32_digits(fields[9], u32::MAX, "layer order")? as u64;
                 layers.push(LayerEntry {
@@ -979,12 +1191,12 @@ pub fn parse_state_response(response: &str) -> Result<Snapshot, String> {
                 let layer = layers
                     .iter_mut()
                     .find(|layer| layer.key == key)
-                    .ok_or_else(|| "layer_pid unknown layer".to_string())?;
+                    .ok_or(StateError::fixed("layer_pid unknown layer"))?;
                 layer.pid = pid;
             }
             "window" => {
                 if windows.len() >= MAX_WINDOWS {
-                    return Err("too many window entries".to_string());
+                    return Err(StateError::fixed("too many window entries"));
                 }
                 let fields = split_fields(value, 10, "window entry")?;
                 let key = validate_key(fields[0])?;
@@ -1024,15 +1236,15 @@ pub fn parse_state_response(response: &str) -> Result<Snapshot, String> {
             }
             "window_meta" => {
                 let Some((pending_key, index)) = pending_meta.take() else {
-                    return Err("window_meta without window".to_string());
+                    return Err(StateError::fixed("window_meta without window"));
                 };
                 let fields = split_fields(value, 4, "window_meta")?;
                 if fields[0] != pending_key {
-                    return Err("window_meta key mismatch".to_string());
+                    return Err(StateError::fixed("window_meta key mismatch"));
                 }
                 let id: u64 = nonzero_u64(fields[1], 20, "window_meta id")?;
                 if windows.iter().any(|window| window.id == id) {
-                    return Err("duplicate window_meta id".to_string());
+                    return Err(StateError::fixed("duplicate window_meta id"));
                 }
                 let window = &mut windows[index];
                 window.id = id;
@@ -1042,20 +1254,20 @@ pub fn parse_state_response(response: &str) -> Result<Snapshot, String> {
             }
             "window_tags" => {
                 let Some(index) = post_meta.take() else {
-                    return Err("window_tags without window_meta".to_string());
+                    return Err(StateError::fixed("window_tags without window_meta"));
                 };
                 let fields: Vec<&str> = value.split(',').collect();
                 if fields.first().copied() != Some(windows[index].key.as_str()) {
-                    return Err("window_tags key mismatch".to_string());
+                    return Err(StateError::fixed("window_tags key mismatch"));
                 }
                 let mut tags = Vec::new();
                 let mut total = 0usize;
                 for tag in fields.iter().skip(1) {
                     if !valid_window_tag(tag) {
-                        return Err("invalid window tag".to_string());
+                        return Err(StateError::fixed("invalid window tag"));
                     }
                     if tags.len() >= 8 || total.saturating_add(tag.len()) > 120 {
-                        return Err("window tags out of range".to_string());
+                        return Err(StateError::fixed("window tags out of range"));
                     }
                     if !tags.iter().any(|existing| existing == tag) {
                         tags.push(tag.to_string());
@@ -1071,7 +1283,7 @@ pub fn parse_state_response(response: &str) -> Result<Snapshot, String> {
                 let window = windows
                     .iter_mut()
                     .find(|window| window.key == key)
-                    .ok_or_else(|| "window_pin unknown window".to_string())?;
+                    .ok_or(StateError::fixed("window_pin unknown window"))?;
                 window.pinned = pinned;
             }
             "window_opacity" => {
@@ -1083,7 +1295,7 @@ pub fn parse_state_response(response: &str) -> Result<Snapshot, String> {
                 let window = windows
                     .iter_mut()
                     .find(|window| window.key == key)
-                    .ok_or_else(|| "window_opacity unknown window".to_string())?;
+                    .ok_or(StateError::fixed("window_opacity unknown window"))?;
                 window.opacity_active_milli = active;
                 window.opacity_inactive_milli = inactive;
                 window.opaque = opaque;
@@ -1095,7 +1307,7 @@ pub fn parse_state_response(response: &str) -> Result<Snapshot, String> {
                 let window = windows
                     .iter_mut()
                     .find(|window| window.key == key)
-                    .ok_or_else(|| "window_pid unknown window".to_string())?;
+                    .ok_or(StateError::fixed("window_pid unknown window"))?;
                 window.pid = pid;
             }
             "windows_total" => {
@@ -1117,49 +1329,53 @@ pub fn parse_state_response(response: &str) -> Result<Snapshot, String> {
         }
     }
     if pending_meta.is_some() {
-        return Err("window missing window_meta".to_string());
+        return Err(StateError::fixed("window missing window_meta"));
     }
     if !saw_end {
-        return Err("missing end marker".to_string());
+        return Err(StateError::fixed("missing end marker"));
     }
-    let version = version.ok_or_else(|| "missing version".to_string())?;
+    let version = version.ok_or(StateError::fixed("missing version"))?;
     if version != 1 {
-        return Err("unsupported version".to_string());
+        return Err(StateError::fixed("unsupported version"));
     }
-    let workspace_count = workspace_count.ok_or_else(|| "missing workspace_count".to_string())?;
-    let workspace = workspace.ok_or_else(|| "missing workspace".to_string())?;
+    let workspace_count = workspace_count.ok_or(StateError::fixed("missing workspace_count"))?;
+    let workspace = workspace.ok_or(StateError::fixed("missing workspace"))?;
     if workspace > workspace_count {
-        return Err("workspace out of range".to_string());
+        return Err(StateError::fixed("workspace out of range"));
     }
     if workspaces.len() != workspace_count as usize {
-        return Err("workspace_entry count mismatch".to_string());
+        return Err(StateError::fixed("workspace_entry count mismatch"));
     }
     let mut active_entries = 0usize;
     for (index, entry) in workspaces.iter().enumerate() {
         if entry.id != index as u32 + 1 {
-            return Err("workspace ids must be contiguous from 1".to_string());
+            return Err(StateError::fixed("workspace ids must be contiguous from 1"));
         }
         if entry.active {
             active_entries += 1;
         }
         if entry.active != (entry.id == workspace) {
-            return Err("workspace active mismatch".to_string());
+            return Err(StateError::fixed("workspace active mismatch"));
         }
     }
     if active_entries != 1 {
-        return Err("exactly one active workspace required".to_string());
+        return Err(StateError::fixed("exactly one active workspace required"));
     }
     let mut active_special = 0usize;
     for (index, special) in specials.iter().enumerate() {
         if special.workspace != workspace_count + index as u32 + 1 {
-            return Err("special workspace ids must follow normal workspaces".to_string());
+            return Err(StateError::fixed(
+                "special workspace ids must follow normal workspaces",
+            ));
         }
         if special.active {
             active_special += 1;
         }
     }
     if active_special > 1 {
-        return Err("at most one active special workspace required".to_string());
+        return Err(StateError::fixed(
+            "at most one active special workspace required",
+        ));
     }
     for window in &windows {
         if window.workspace > workspace_count
@@ -1167,63 +1383,65 @@ pub fn parse_state_response(response: &str) -> Result<Snapshot, String> {
                 .iter()
                 .any(|special| special.workspace == window.workspace)
         {
-            return Err("window references unknown special workspace".to_string());
+            return Err(StateError::fixed(
+                "window references unknown special workspace",
+            ));
         }
     }
-    let emitted = windows_emitted.ok_or_else(|| "missing windows_emitted".to_string())?;
+    let emitted = windows_emitted.ok_or(StateError::fixed("missing windows_emitted"))?;
     if emitted as usize != windows.len() {
-        return Err("windows_emitted mismatch".to_string());
+        return Err(StateError::fixed("windows_emitted mismatch"));
     }
-    let windows_total = windows_total.ok_or_else(|| "missing windows_total".to_string())?;
-    let truncated = truncated.ok_or_else(|| "missing truncated".to_string())?;
-    let locked = locked.ok_or_else(|| "missing locked".to_string())?;
-    let lock_phase = lock_phase.ok_or_else(|| "missing lock_phase".to_string())?;
+    let windows_total = windows_total.ok_or(StateError::fixed("missing windows_total"))?;
+    let truncated = truncated.ok_or(StateError::fixed("missing truncated"))?;
+    let locked = locked.ok_or(StateError::fixed("missing locked"))?;
+    let lock_phase = lock_phase.ok_or(StateError::fixed("missing lock_phase"))?;
     if locked != (lock_phase != "unlocked") {
-        return Err("locked flag disagrees with lock_phase".to_string());
+        return Err(StateError::fixed("locked flag disagrees with lock_phase"));
     }
-    let keymap_layout = keymap_layout.ok_or_else(|| "missing keymap_layout".to_string())?;
-    let keymap_variant = keymap_variant.ok_or_else(|| "missing keymap_variant".to_string())?;
+    let keymap_layout = keymap_layout.ok_or(StateError::fixed("missing keymap_layout"))?;
+    let keymap_variant = keymap_variant.ok_or(StateError::fixed("missing keymap_variant"))?;
     if keymap_layout.is_none() != keymap_variant.is_none() {
-        return Err("keymap layout/variant unknown mismatch".to_string());
+        return Err(StateError::fixed("keymap layout/variant unknown mismatch"));
     }
     Ok(Snapshot {
         generation: generation.unwrap_or(0),
-        session_id: session_id.ok_or_else(|| "missing session_id".to_string())?,
-        pid: pid.ok_or_else(|| "missing pid".to_string())?,
-        wl_socket: wl_socket.ok_or_else(|| "missing wl_socket".to_string())?,
-        session_time: session_time.ok_or_else(|| "missing session_time".to_string())?,
-        output_name: output_name.ok_or_else(|| "missing output_name".to_string())?,
-        output_width: output_width.ok_or_else(|| "missing output_width".to_string())?,
-        output_height: output_height.ok_or_else(|| "missing output_height".to_string())?,
-        output_scale: output_scale.ok_or_else(|| "missing output_scale".to_string())?,
-        wm: wm.ok_or_else(|| "missing wm".to_string())?,
+        session_id: session_id.ok_or(StateError::fixed("missing session_id"))?,
+        pid: pid.ok_or(StateError::fixed("missing pid"))?,
+        wl_socket: wl_socket.ok_or(StateError::fixed("missing wl_socket"))?,
+        session_time: session_time.ok_or(StateError::fixed("missing session_time"))?,
+        output_name: output_name.ok_or(StateError::fixed("missing output_name"))?,
+        output_width: output_width.ok_or(StateError::fixed("missing output_width"))?,
+        output_height: output_height.ok_or(StateError::fixed("missing output_height"))?,
+        output_scale: output_scale.ok_or(StateError::fixed("missing output_scale"))?,
+        wm: wm.ok_or(StateError::fixed("missing wm"))?,
         workspace,
         workspace_count,
         workspaces,
         specials,
-        focus: focus.ok_or_else(|| "missing focus_key".to_string())?,
-        pointer_x: pointer_x.ok_or_else(|| "missing pointer_x".to_string())?,
-        pointer_y: pointer_y.ok_or_else(|| "missing pointer_y".to_string())?,
+        focus: focus.ok_or(StateError::fixed("missing focus_key"))?,
+        pointer_x: pointer_x.ok_or(StateError::fixed("missing pointer_x"))?,
+        pointer_y: pointer_y.ok_or(StateError::fixed("missing pointer_y"))?,
         locked,
         lock_phase,
-        wm_layout: wm_layout.ok_or_else(|| "missing wm_layout".to_string())?,
-        wm_gaps_in: wm_gaps_in.ok_or_else(|| "missing wm_gaps_in".to_string())?,
-        wm_gaps_out: wm_gaps_out.ok_or_else(|| "missing wm_gaps_out".to_string())?,
-        wm_border_size: wm_border_size.ok_or_else(|| "missing wm_border_size".to_string())?,
+        wm_layout: wm_layout.ok_or(StateError::fixed("missing wm_layout"))?,
+        wm_gaps_in: wm_gaps_in.ok_or(StateError::fixed("missing wm_gaps_in"))?,
+        wm_gaps_out: wm_gaps_out.ok_or(StateError::fixed("missing wm_gaps_out"))?,
+        wm_border_size: wm_border_size.ok_or(StateError::fixed("missing wm_border_size"))?,
         decoration_rounding: decoration_rounding
-            .ok_or_else(|| "missing decoration_rounding".to_string())?,
+            .ok_or(StateError::fixed("missing decoration_rounding"))?,
         animations_enabled: animations_enabled
-            .ok_or_else(|| "missing animations_enabled".to_string())?,
-        decoration_blur: decoration_blur.ok_or_else(|| "missing decoration_blur".to_string())?,
+            .ok_or(StateError::fixed("missing animations_enabled"))?,
+        decoration_blur: decoration_blur.ok_or(StateError::fixed("missing decoration_blur"))?,
         decoration_shadow: decoration_shadow
-            .ok_or_else(|| "missing decoration_shadow".to_string())?,
+            .ok_or(StateError::fixed("missing decoration_shadow"))?,
         misc_disable_autoreload: misc_disable_autoreload
-            .ok_or_else(|| "missing misc_disable_autoreload".to_string())?,
+            .ok_or(StateError::fixed("missing misc_disable_autoreload"))?,
         debug_suppress_errors: debug_suppress_errors
-            .ok_or_else(|| "missing debug_suppress_errors".to_string())?,
+            .ok_or(StateError::fixed("missing debug_suppress_errors"))?,
         keymap_layout,
         keymap_variant,
-        usable_area: usable_area.ok_or_else(|| "missing usable_area".to_string())?,
+        usable_area: usable_area.ok_or(StateError::fixed("missing usable_area"))?,
         layers,
         windows,
         windows_total,

@@ -3043,7 +3043,6 @@ fn hypr_ipc_universal_paste_maps_closed_symbol_to_installed_action() {
         "o.universal_paste()",
         "o.universal_paste extra",
         "o.universal_paste2",
-        "hl.dsp.send_key_state({ mods = \"CTRL\", key = \"V\", state = \"down\" })",
     ] {
         assert_eq!(
             adapter.dispatch(bad),
@@ -6741,5 +6740,276 @@ fn hyprctl_batch_mixed_query_reports_options_devices_and_binds() {
     let expected = format!("{layout}\n\n{variant}\n\n{devices}\n\n{binds}");
     assert_eq!(stdout, expected);
     assert!(stdout.contains("active keymap: English (US)"));
+    sess.quit();
+}
+
+#[test]
+fn hypr_ipc_key_state_and_legacy_sendshortcut_replay_to_focused_client() {
+    let mut sess = SessionProc::launch_wm(1000, 3000, None);
+    sess.wait_epoch_running(1, T);
+    let xdg = create_private_xdg(&sess);
+    let signature = format!("hypr-key-{}", std::process::id());
+    let adapter = AdapterProc::spawn(&sess, &xdg, &signature);
+    let link = create_hyprctl_symlink(&xdg);
+    let work = create_shim_workdir(&xdg);
+    let mut client = WmFixtureClient::connect(&sess.socket_path, true).expect("connect key target");
+    client.set_title("key-target");
+    client.set_app_id("pikes.key");
+    client.commit_solid(COL_A, 320, 240, T).expect("commit");
+    wait_layout(&sess, |layout| {
+        layout.len() == 1 && layout[0].visible && layout[0].focused
+    });
+    client
+        .wait_keyboard_enter_count(1, T)
+        .expect("keyboard enter");
+
+    let mut script = ScriptActionAdapter::connect(&sess);
+    script.send_line("install 1 1");
+    script.send_line("rec 9 38 alias c1-0 - 4c 4c");
+    script.send_line("end 1");
+    let reply = script.recv();
+    assert!(
+        reply.starts_with("ok install token=1 gen=1 records=1 native=0 aliases=1"),
+        "install reply: {reply:?}"
+    );
+    script
+        .stream
+        .set_read_timeout(Some(Duration::from_millis(250)))
+        .expect("short probe timeout");
+
+    let key_base = client.key_events().len();
+    let mod_base = client.modifier_events().len();
+    let down = "hl.dsp.send_key_state({ mods = \"SHIFT ALT\", key = \"L\", state = \"down\", window = \"activewindow\" })";
+    let up = "hl.dsp.send_key_state({ mods = \"SHIFT ALT\", key = \"L\", state = \"up\", window = \"activewindow\" })";
+    assert_eq!(adapter.dispatch(down), "ok");
+    client
+        .wait_modifier_count(mod_base + 1, T)
+        .expect("temporary modifiers");
+    client.wait_key_count(key_base + 1, T).expect("key press");
+    assert_eq!(client.modifier_events().last().unwrap().depressed, 9);
+    let press = client.key_events().last().unwrap().clone();
+    assert_eq!((press.key, press.state), (38, 1));
+    let status = sess.wait_status(
+        |s| s.get("adapter_key_pending") == Some(&"1".to_string()),
+        T,
+        "key held",
+    );
+    assert_eq!(status["keys_down"], "0");
+    assert_eq!(status["modifiers_active"], "0");
+    assert!(!sess.ctl("omarchy-state").contains("focus_key=-"));
+
+    assert_eq!(adapter.dispatch(up), "ok");
+    client.wait_key_count(key_base + 2, T).expect("key release");
+    let release = client.key_events().last().unwrap().clone();
+    assert_eq!((release.key, release.state), (38, 0));
+    client
+        .wait_modifier_count(mod_base + 2, T)
+        .expect("modifiers restored");
+    assert_eq!(client.modifier_events().last().unwrap().depressed, 0);
+    sess.wait_status(
+        |s| s.get("adapter_key_pending") == Some(&"0".to_string()),
+        T,
+        "key released",
+    );
+    assert_eq!(sess.status()["keys_down"], "0");
+    assert_eq!(sess.status()["modifiers_active"], "0");
+
+    assert_eq!(adapter.dispatch("sendshortcut SHIFT ALT,L,"), "ok");
+    client
+        .wait_key_count(key_base + 4, T)
+        .expect("shortcut L press/release");
+    let keys = client.key_events();
+    assert_eq!(
+        (keys[keys.len() - 2].key, keys[keys.len() - 2].state),
+        (38, 1)
+    );
+    assert_eq!(
+        (keys[keys.len() - 1].key, keys[keys.len() - 1].state),
+        (38, 0)
+    );
+    client
+        .wait_modifier_count(mod_base + 4, T)
+        .expect("shortcut L modifiers restored");
+    assert_eq!(client.modifier_events().last().unwrap().depressed, 0);
+    sess.wait_status(
+        |s| s.get("adapter_key_pending") == Some(&"0".to_string()),
+        T,
+        "shortcut L cleanup",
+    );
+    assert_eq!(adapter.dispatch("sendshortcut SHIFT ALT,D,"), "ok");
+    client
+        .wait_key_count(key_base + 6, T)
+        .expect("shortcut D press/release");
+    let keys = client.key_events();
+    assert_eq!(
+        (keys[keys.len() - 2].key, keys[keys.len() - 2].state),
+        (32, 1)
+    );
+    assert_eq!(
+        (keys[keys.len() - 1].key, keys[keys.len() - 1].state),
+        (32, 0)
+    );
+    client
+        .wait_modifier_count(mod_base + 6, T)
+        .expect("shortcut D modifiers restored");
+    assert_eq!(client.modifier_events().last().unwrap().depressed, 0);
+    let status = sess.wait_status(
+        |s| s.get("adapter_key_pending") == Some(&"0".to_string()),
+        T,
+        "shortcut D cleanup",
+    );
+    assert_eq!(status["keys_down"], "0");
+    assert_eq!(status["modifiers_active"], "0");
+
+    // Configured compositor bindings are neither consumed nor fired by replay.
+    let mut probe = String::new();
+    assert!(
+        script.reader.read_line(&mut probe).is_err(),
+        "replay fired configured binding: {probe:?}"
+    );
+
+    let keys_before_reject = client.key_events().len();
+    for bad in [
+        "hl.dsp.send_key_state({ mods = \"SHIFT ALT\", key = \"L\" })",
+        "hl.dsp.send_key_state({ mods = \"SHIFT ALT\", key = \"L\", state = \"down\", window = \"address:0x1\" })",
+        "hl.dsp.send_key_state({ mods = \"SHIFT  ALT\", key = \"L\", state = \"down\" })",
+        "hl.dsp.send_key_state({ mods = \"SHIFT ALT\", key = \"mouse_down\", state = \"down\" })",
+        "sendshortcut SHIFT ALT,L",
+        "sendshortcut SHIFT ALT,L,address:0x1",
+        "sendshortcut SHIFT ALT,,",
+    ] {
+        assert_eq!(
+            adapter.dispatch(bad),
+            "unsupported request",
+            "bad expression {bad:?}"
+        );
+    }
+    client
+        .pump(Duration::from_millis(30))
+        .expect("pump rejects");
+    assert_eq!(client.key_events().len(), keys_before_reject);
+    assert_eq!(sess.status()["adapter_key_pending"], "0");
+
+    // The hyprctl shim forwards the legacy multi-word form and Lua expression.
+    let (ok, stdout, stderr) = run_shim(
+        &link,
+        &work,
+        &["dispatch", "sendshortcut", "SHIFT ALT,L,"],
+        Some(&xdg),
+        Some(&signature),
+    );
+    assert!(
+        ok && stdout == "ok\n" && stderr.is_empty(),
+        "shim sendshortcut {stdout:?} {stderr:?}"
+    );
+    client
+        .wait_key_count(keys_before_reject + 2, T)
+        .expect("shim shortcut L press/release");
+    let keys = client.key_events();
+    assert_eq!(
+        (keys[keys.len() - 2].key, keys[keys.len() - 2].state),
+        (38, 1)
+    );
+    assert_eq!(
+        (keys[keys.len() - 1].key, keys[keys.len() - 1].state),
+        (38, 0)
+    );
+    let (ok, stdout, stderr) = run_shim(
+        &link,
+        &work,
+        &["dispatch", down],
+        Some(&xdg),
+        Some(&signature),
+    );
+    assert!(
+        ok && stdout == "ok\n" && stderr.is_empty(),
+        "shim send_key_state down {stdout:?} {stderr:?}"
+    );
+    sess.wait_status(
+        |s| s.get("adapter_key_pending") == Some(&"1".to_string()),
+        T,
+        "shim key held",
+    );
+    let (ok, stdout, stderr) = run_shim(
+        &link,
+        &work,
+        &["dispatch", up],
+        Some(&xdg),
+        Some(&signature),
+    );
+    assert!(
+        ok && stdout == "ok\n" && stderr.is_empty(),
+        "shim send_key_state up {stdout:?} {stderr:?}"
+    );
+    client
+        .wait_key_count(keys_before_reject + 4, T)
+        .expect("shim key state press/release");
+    sess.wait_status(
+        |s| s.get("adapter_key_pending") == Some(&"0".to_string()),
+        T,
+        "shim key cleanup",
+    );
+    assert_eq!(client.modifier_events().last().unwrap().depressed, 0);
+
+    let mut lock =
+        LockFixtureClient::connect(&sess.lock_socket_path, true).expect("connect lock fixture");
+    lock.lock_and_commit(LOCK_COL, 320, 240, T)
+        .expect("lock and commit");
+    lock.wait_locked(T).expect("locked event");
+    sess.wait_status(
+        |s| {
+            s.get("locked") == Some(&"1".to_string())
+                && s.get("lock_phase").is_some_and(|v| v == "locked")
+        },
+        T,
+        "session locked",
+    );
+    thread::sleep(Duration::from_millis(100));
+    let locked_keys = client.key_events().len();
+    assert_eq!(
+        adapter.dispatch(down),
+        "err locked",
+        "locked key_state must fail closed"
+    );
+    assert_eq!(
+        adapter.dispatch("sendshortcut SHIFT ALT,D,"),
+        "err locked",
+        "locked sendshortcut must fail closed"
+    );
+    client.pump(Duration::from_millis(30)).expect("pump locked");
+    lock.pump(Duration::from_millis(30))
+        .expect("pump lock client");
+    assert_eq!(client.key_events().len(), locked_keys);
+    assert!(
+        lock.key_events().is_empty(),
+        "locked replay leaked key to lock client"
+    );
+    assert_eq!(sess.status()["adapter_key_pending"], "0");
+    lock.unlock_and_destroy().expect("unlock");
+    sess.quit();
+}
+
+#[test]
+fn hypr_ipc_key_replay_rejects_without_focused_target() {
+    let mut sess = SessionProc::launch_wm(1000, 3000, None);
+    sess.wait_epoch_running(1, T);
+    let xdg = create_private_xdg(&sess);
+    let signature = format!("hypr-key-nofocus-{}", std::process::id());
+    let adapter = AdapterProc::spawn(&sess, &xdg, &signature);
+    assert_eq!(
+        adapter.dispatch("hl.dsp.send_key_state({ mods = \"SHIFT ALT\", key = \"L\", state = \"down\", window = \"activewindow\" })"),
+        "err no keyboard target"
+    );
+    assert_eq!(
+        adapter.dispatch("sendshortcut SHIFT ALT,D,"),
+        "err no keyboard target"
+    );
+    let status = sess.wait_status(
+        |s| s.get("adapter_key_pending") == Some(&"0".to_string()),
+        T,
+        "no focused key cleanup",
+    );
+    assert_eq!(status["keys_down"], "0");
+    assert_eq!(status["modifiers_active"], "0");
     sess.quit();
 }

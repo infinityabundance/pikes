@@ -7,6 +7,13 @@
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
+#[allow(unused_imports)]
+pub use crate::state::{
+    is_pointer_button_keycode, is_pointer_pseudo_keycode, parse_key_token, parse_modifier,
+    supported_keycode, WorkspaceMode, KEYCODE_MOUSE_DOWN, KEYCODE_MOUSE_LEFT, KEYCODE_MOUSE_RIGHT,
+    KEYCODE_MOUSE_UP, MOD_ALLOWED_MASK, MOD_ALT, MOD_CONTROL, MOD_SHIFT, MOD_SUPER,
+};
+
 pub const ADAPTER_PROTOCOL_VERSION: u32 = 5;
 pub const HELLO_LINE: &str = "hello 5\n";
 pub const MAX_BINDINGS: usize = 1024;
@@ -51,11 +58,6 @@ pub const MAX_ENV_TOTAL_BYTES: usize = 16384;
 pub const MAX_ACTION_TOKEN: u32 = 0x7fff_ffff;
 const KEY_MODIFIERS: [&str; 5] = ["SHIFT", "CTRL", "CONTROL", "ALT", "SUPER"];
 
-pub const MOD_SHIFT: u32 = 1 << 0;
-pub const MOD_CONTROL: u32 = 1 << 2;
-pub const MOD_ALT: u32 = 1 << 3;
-pub const MOD_SUPER: u32 = 1 << 6;
-pub const MOD_ALLOWED_MASK: u32 = MOD_SHIFT | MOD_CONTROL | MOD_ALT | MOD_SUPER;
 /// Binding option bits shared with the authority wire `rec` option field.
 pub const OPTION_LOCKED: u8 = 1;
 pub const OPTION_REPEATING: u8 = 2;
@@ -71,22 +73,6 @@ pub fn encode_callback_target(id: u32) -> String {
 
 pub fn decode_callback_target(command: &str) -> Option<u32> {
     command.strip_prefix("\u{1}cb:")?.parse().ok()
-}
-/// Reserved pseudo-keycodes shared with the authority for pointer bind chords:
-/// left/right buttons (`mouse:272`/`mouse:273`) and vertical wheel
-/// (`mouse_down`/`mouse_up`). They sit above Linux input `KEY_MAX` (0x2ff) inside
-/// the validated 10-bit keycode range and never match physical keyboard input.
-pub const KEYCODE_MOUSE_LEFT: u32 = 0x3fb;
-pub const KEYCODE_MOUSE_RIGHT: u32 = 0x3fc;
-pub const KEYCODE_MOUSE_DOWN: u32 = 0x3fd;
-pub const KEYCODE_MOUSE_UP: u32 = 0x3fe;
-
-pub fn is_pointer_button_keycode(keycode: u32) -> bool {
-    matches!(keycode, KEYCODE_MOUSE_LEFT | KEYCODE_MOUSE_RIGHT)
-}
-
-pub fn is_pointer_pseudo_keycode(keycode: u32) -> bool {
-    is_pointer_button_keycode(keycode) || matches!(keycode, KEYCODE_MOUSE_DOWN | KEYCODE_MOUSE_UP)
 }
 pub const MAX_SPECIAL_NAME_BYTES: usize = 32;
 /// Largest accepted relative keyboard resize delta per axis (pixels).
@@ -697,16 +683,6 @@ impl AliasBook {
 
     /// Mark a transaction as sent; any previously confirmed mapping remains
     /// stored for diagnostics but dispatch is uncertain until the matching ack.
-    pub fn mark_sent(
-        &mut self,
-        token: u64,
-        records: usize,
-        native: usize,
-        aliases: &[(String, String)],
-    ) {
-        self.mark_sent_with_action(token, records, native, aliases, None);
-    }
-
     pub fn mark_sent_with_action(
         &mut self,
         token: u64,
@@ -751,17 +727,6 @@ impl AliasBook {
         if self.pending.as_ref().is_some_and(|p| p.token == token) {
             self.uncertain = true;
         }
-    }
-
-    pub fn resolve_ok(
-        &mut self,
-        token: u64,
-        generation: u64,
-        records: usize,
-        native: usize,
-        aliases: usize,
-    ) -> AckOutcome {
-        self.resolve_ok_with_action(token, generation, records, native, aliases, false)
     }
 
     pub fn resolve_ok_with_action(
@@ -1516,11 +1481,7 @@ pub fn valid_env_value(value: &str) -> bool {
 }
 
 pub fn valid_rule_tag(tag: &str) -> bool {
-    !tag.is_empty()
-        && tag.len() <= MAX_RULE_TAG_BYTES
-        && tag
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'*'))
+    crate::state::valid_window_tag(tag)
 }
 
 pub fn encode_hex_field(value: &str, max_bytes: usize) -> Result<String, String> {
@@ -1665,11 +1626,11 @@ fn validate_policy_monitor(monitor_w: u32, monitor_h: u32) -> Result<(), String>
 
 /// Encode one bounded authority -> adapter pre-map policy query:
 /// `policy? <token> <generation> <workspace> <class-hex> <title-hex> <monitor_w> <monitor_h>`.
-/// Shared encoder. `window` is `None` for legacy requests without the
-/// dimensions field (interpreted as unknown) and `Some(option)` to emit the
-/// explicit strict `- -`/`w h` window dimension pair.
+/// `window` is `None` for legacy requests without the dimensions field
+/// (interpreted as unknown) and `Some(option)` to emit the explicit strict
+/// `- -`/`w h` window dimension pair.
 #[allow(clippy::too_many_arguments)]
-fn encode_policy_request_inner(
+pub fn encode_policy_request_with(
     token: u64,
     generation: u64,
     workspace: u32,
@@ -1727,81 +1688,8 @@ pub fn encode_policy_request(
     monitor_w: u32,
     monitor_h: u32,
 ) -> Result<String, String> {
-    encode_policy_request_inner(
+    encode_policy_request_with(
         token, generation, workspace, class, title, None, monitor_w, monitor_h, None,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-pub fn encode_policy_request_with_window(
-    token: u64,
-    generation: u64,
-    workspace: u32,
-    class: &str,
-    title: &str,
-    monitor_w: u32,
-    monitor_h: u32,
-    window: Option<(u32, u32)>,
-) -> Result<String, String> {
-    encode_policy_request_inner(
-        token,
-        generation,
-        workspace,
-        class,
-        title,
-        None,
-        monitor_w,
-        monitor_h,
-        Some(window),
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-pub fn encode_policy_request_with_tags(
-    token: u64,
-    generation: u64,
-    workspace: u32,
-    class: &str,
-    title: &str,
-    tags: &[String],
-    monitor_w: u32,
-    monitor_h: u32,
-) -> Result<String, String> {
-    encode_policy_request_inner(
-        token,
-        generation,
-        workspace,
-        class,
-        title,
-        Some(tags),
-        monitor_w,
-        monitor_h,
-        None,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-pub fn encode_policy_request_with_tags_window(
-    token: u64,
-    generation: u64,
-    workspace: u32,
-    class: &str,
-    title: &str,
-    tags: &[String],
-    monitor_w: u32,
-    monitor_h: u32,
-    window: Option<(u32, u32)>,
-) -> Result<String, String> {
-    encode_policy_request_inner(
-        token,
-        generation,
-        workspace,
-        class,
-        title,
-        Some(tags),
-        monitor_w,
-        monitor_h,
-        Some(window),
     )
 }
 
@@ -2476,23 +2364,6 @@ pub fn parse_runtime_config_layout(line: &str) -> Result<&'static str, String> {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum WorkspaceMode {
-    Dwindle,
-    Floating,
-    Scrolling,
-}
-
-impl WorkspaceMode {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Dwindle => "dwindle",
-            Self::Floating => "floating",
-            Self::Scrolling => "scrolling",
-        }
-    }
-}
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum EvalRequest {
     WorkspaceMode { workspace: u32, mode: WorkspaceMode },
@@ -2552,142 +2423,7 @@ pub fn parse_eval_request(line: &str) -> Result<EvalRequest, &'static str> {
 }
 
 fn truncate(value: &str, max: usize) -> String {
-    if value.len() <= max {
-        return value.to_string();
-    }
-    let mut end = max;
-    while end > 0 && !value.is_char_boundary(end) {
-        end -= 1;
-    }
-    value[..end].to_string()
-}
-
-const MAX_EVDEV_KEYCODE: u32 = 0x3ff;
-
-fn supported_keycode(keycode: u32) -> bool {
-    (1..=MAX_EVDEV_KEYCODE).contains(&keycode)
-}
-
-pub fn parse_modifier(token: &str) -> Option<u32> {
-    match token.to_ascii_uppercase().as_str() {
-        "SUPER" | "LOGO" | "WIN" | "MOD4" | "SUPER_L" | "SUPER_R" => Some(MOD_SUPER),
-        "SHIFT" => Some(MOD_SHIFT),
-        "CTRL" | "CONTROL" | "CTRL_L" | "CTRL_R" => Some(MOD_CONTROL),
-        "ALT" | "MOD1" | "ALT_L" | "ALT_R" => Some(MOD_ALT),
-        _ => None,
-    }
-}
-
-pub fn parse_key_token(token: &str) -> Option<u32> {
-    let lower = token.to_ascii_lowercase();
-    if let Some(raw) = lower.strip_prefix("code:") {
-        if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
-            return None;
-        }
-        let xkb: u32 = raw.parse().ok()?;
-        if xkb < 8 {
-            return None;
-        }
-        let keycode = xkb - 8;
-        if is_pointer_pseudo_keycode(keycode) {
-            return None;
-        }
-        return supported_keycode(keycode).then_some(keycode);
-    }
-    if let Some(raw) = lower.strip_prefix("mouse:") {
-        return match raw {
-            "272" => Some(KEYCODE_MOUSE_LEFT),
-            "273" => Some(KEYCODE_MOUSE_RIGHT),
-            _ => None,
-        };
-    }
-    let upper = token.to_ascii_uppercase();
-    if upper == "MOUSE_DOWN" {
-        return Some(KEYCODE_MOUSE_DOWN);
-    }
-    if upper == "MOUSE_UP" {
-        return Some(KEYCODE_MOUSE_UP);
-    }
-    if upper.len() == 1 {
-        let ch = upper.as_bytes()[0];
-        for (row, base) in [
-            (&b"1234567890"[..], 2),
-            (&b"QWERTYUIOP"[..], 16),
-            (&b"ASDFGHJKL"[..], 30),
-            (&b"ZXCVBNM"[..], 44),
-        ] {
-            if let Some(index) = row.iter().position(|&key| key == ch) {
-                return Some(base + index as u32);
-            }
-        }
-        return None;
-    }
-    let keycode = match upper.as_str() {
-        "RETURN" | "ENTER" => 28,
-        "ESCAPE" | "ESC" => 1,
-        "TAB" => 15,
-        "BACKSPACE" => 14,
-        "SPACE" => 57,
-        "LEFT" => 105,
-        "RIGHT" => 106,
-        "UP" => 103,
-        "DOWN" => 108,
-        "COMMA" => 51,
-        "PERIOD" | "DOT" => 52,
-        "SLASH" => 53,
-        "MINUS" => 12,
-        "EQUAL" => 13,
-        "GRAVE" => 41,
-        "BACKSLASH" => 43,
-        "SEMICOLON" => 39,
-        "APOSTROPHE" => 40,
-        "DELETE" | "DEL" => 111,
-        "INSERT" | "INS" => 110,
-        "HOME" => 102,
-        "END" => 107,
-        "PAGEUP" | "PAGE_UP" | "PRIOR" => 104,
-        "PAGEDOWN" | "PAGE_DOWN" | "NEXT" => 109,
-        "PRINT" | "PRINTSCREEN" | "SYSRQ" => 99,
-        "PAUSE" => 119,
-        "MENU" | "COMPOSE" => 127,
-        "NUMLOCK" | "NUM_LOCK" => 69,
-        "SCROLLLOCK" | "SCROLL_LOCK" => 70,
-        "F1" => 59,
-        "F2" => 60,
-        "F3" => 61,
-        "F4" => 62,
-        "F5" => 63,
-        "F6" => 64,
-        "F7" => 65,
-        "F8" => 66,
-        "F9" => 67,
-        "F10" => 68,
-        "F11" => 87,
-        "F12" => 88,
-        "XF86AUDIORAISEVOLUME" => 115,
-        "XF86AUDIOLOWERVOLUME" => 114,
-        "XF86AUDIOMUTE" => 113,
-        "XF86AUDIOMICMUTE" => 248,
-        "XF86AUDIOPLAY" => 164,
-        "XF86AUDIOPAUSE" => 201,
-        "XF86AUDIONEXT" => 163,
-        "XF86AUDIOPREV" => 165,
-        "XF86AUDIOSTOP" => 166,
-        "XF86MONBRIGHTNESSUP" => 225,
-        "XF86MONBRIGHTNESSDOWN" => 224,
-        "XF86KBDBRIGHTNESSUP" => 230,
-        "XF86KBDBRIGHTNESSDOWN" => 229,
-        "XF86KBDLIGHTONOFF" => 228,
-        "XF86TOUCHPADTOGGLE" => 530,
-        "XF86TOUCHPADON" => 531,
-        "XF86TOUCHPADOFF" => 532,
-        "XF86CALCULATOR" => 140,
-        "XF86DISPLAY" => 227,
-        "XF86EJECT" => 161,
-        "XF86POWEROFF" => 116,
-        _ => return None,
-    };
-    supported_keycode(keycode).then_some(keycode)
+    crate::state::bounded_utf8(value, max).to_string()
 }
 
 /// Parse a chord such as `SUPER + RETURN`, `SUPER + SHIFT + code:10` or
@@ -3008,23 +2744,7 @@ pub fn translate(report: &ShimReport, alias_prefix: &str) -> Result<Translation,
 
 /// Encode an atomic install request for the authority's private adapter socket.
 pub fn encode_install(token: u64, translation: &Translation) -> String {
-    encode_install_with_rules(token, translation, 0)
-}
-
-pub fn encode_install_with_rules(token: u64, translation: &Translation, rules: usize) -> String {
-    encode_install_with_rules_reload(token, translation, rules, None)
-}
-
-/// Encode a candidate install. Reload candidates carry the closed `reload <token>`
-/// marker (`0` for an adapter-local reload) so the authority stages them without
-/// activating until the explicit activation handshake completes.
-pub fn encode_install_with_rules_reload(
-    token: u64,
-    translation: &Translation,
-    rules: usize,
-    reload: Option<u64>,
-) -> String {
-    encode_install_with_env_reload(token, translation, rules, reload, &BTreeMap::new())
+    encode_install_with_env_reload(token, translation, 0, None, &BTreeMap::new())
 }
 
 /// Encode a candidate install including the bounded applied `hl.env` map;

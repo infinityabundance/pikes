@@ -4119,6 +4119,17 @@ impl WmFixtureClient {
         )
     }
 
+    pub fn wait_modifier_count(&mut self, count: usize, timeout: Duration) -> Result<(), String> {
+        pump_until(
+            &self.conn,
+            &mut self.event_queue,
+            &mut self.state,
+            |s| s.modifier_events.len() >= count,
+            timeout,
+            &format!("modifier event count {count}"),
+        )
+    }
+
     pub fn wait_pointer_enter_count(
         &mut self,
         count: usize,

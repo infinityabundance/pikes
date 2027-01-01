@@ -21924,3 +21924,93 @@ Omarchy edit, no diagnose schema change (`field_count=76`), no minification.
   deployment stripped 6,546,104/6,650,000 B. `ipc_consumer_audit.sh` and
   `requirements-v3.tsv` unchanged; no differential/oracle or live
   `wayland-info` re-measurement, no Verified parity claim.
+
+## D280 — Keybinding replay closure: `hl.dsp.send_key_state` (Q78) and legacy `sendshortcut` (Q77)
+
+- **Decision.** Implement the pinned Omarchy keybindings-menu replay
+  contracts by reusing the existing bounded adapter key-injection machinery
+  rather than adding a parallel key path:
+  - Authority: `SessionState::handle_adapter_key_request` was split into
+    `apply_adapter_key_request -> Result<(), &'static str>` (identical
+    validation order, focus guard, temporary modifiers, `wl_keyboard.modifiers`
+    / `key` delivery order, held-entry deadline/expiry and release effects) plus
+    the unchanged adapter wrapper that still calls `note_key_rejected()` on
+    rejection. Two new bounded control commands expose it:
+    `omarchy-key-state <mods> <keycode> down|up` and
+    `omarchy-key-shortcut <mods> <keycode>` (atomic down+immediate up). Both
+    validate a non-zero allowed modifier mask and supported non-pointer
+    keycode, require `wm_control_ready()` (WM enabled, unlocked), and use a
+    synthetic high-bit token unique among held entries; `omarchy-key-shortcut`
+    removes the held entry if the up fails. They never enter compositor
+    binding matching and never mutate authority `InputState` modifiers/keys.
+  - Adapter: `DispatchAction::SendKeyState { mods, keycode, down }` and
+    `DispatchAction::SendShortcut { mods, keycode }` translate to those
+    authority commands. `parse_dispatch` accepts the exact bounded Lua object
+    call `hl.dsp.send_key_state({ mods, key, state[, window] })` (field order
+    and whitespace tolerant; ASCII double-quoted strings with no escapes;
+    duplicate/unknown/missing/non-string fields rejected; `state` exactly
+    `down`/`up`; `window` omitted/empty/`activewindow` only) and the exact
+    legacy `sendshortcut <mods>,<key>,<window>` three-field comma form (fields
+    trimmed; empty/`activewindow` only). Modifiers use the shared modifier
+    parser (`SHIFT`, `CTRL`/`CONTROL`/`CTRL_L`/`CTRL_R`,
+    `ALT`/`MOD1`/`ALT_L`/`ALT_R`,
+    `SUPER`/`LOGO`/`WIN`/`MOD4`/`SUPER_L`/`SUPER_R`; non-zero allowed mask);
+    keys use the shared `parse_key_token` with pointer pseudo-keycodes
+    rejected. Explicit other window targets (addresses/classes/titles/pids)
+    are rejected honestly. The `hyprctl` shim joins argv words after
+    `dispatch`, so the pinned multi-word legacy form reaches the adapter
+    intact.
+  - Measured behaviour-preserving adapter consolidation preceded the feature
+    (adapter Rust SLOC 13,449 -> 13,364 before/after adding it; adapter limit
+    13,450): `pikes-compat-lua.rs` shared start/live-snapshot/stop-child/
+    logging/invoke helpers and removed redundant wrappers; shared
+    key/modifier/`WorkspaceMode` parsing moved into `state.rs` and re-exported
+    from `protocol.rs`; duplicate policy-encoder wrappers, install wrappers,
+    alias wrappers and `hyprctl` mode enum removed; `state.rs` gained copyable
+    `StateError` (identical message text at the `parse_state_response`
+    boundary), `mapped_layers`/`layer_event` helpers and a compact
+    `NAMED_KEYS` table with the identical 76-key name/code mapping verified
+    against the previous match. No accepted input, reply/error literal,
+    validation order, JSON/plain output or existing test changed. Two
+    non-behavioural binary-size controls kept `pikes-compat-hypr` under its
+    ceiling: compact key-name lookup and copyable `StateError` construction
+    (identical messages), final stripped 695,256/695,800 B.
+- **Alternatives.** Sending the adapter protocol `key` line directly from
+  `pikes-compat-hypr` or duplicating key injection in the Hyprland adapter
+  (rejected: reuses one authority key-state implementation and its existing
+  bounds/deadline/cleanup); accepting arbitrary window selectors for replay
+  (rejected: pinned consumers use only empty/`activewindow`; other targets are
+  rejected honestly rather than approximated); implementing `sendshortcut` as
+  two separate authority calls from the adapter (rejected: one atomic
+  authority command avoids a leave-behind on partial failure); revising
+  budgets or ceilings (rejected: all gates pass within existing ceilings).
+- **Acceptance.** Unit tests in `hypr_ipc.rs` cover accepted mappings
+  (`SHIFT ALT`+L = 9/38 down/up, `CTRL`+V = 4/47, four-modifier mask 77,
+  trimmed legacy forms including `SHIFT ALT,L,` / `SHIFT ALT,D,` and
+  `activewindow`) and a broad rejection matrix (malformed/extra/duplicate
+  fields, non-string fields, escapes, multiline/trailing content, bad state,
+  bad/empty/overlong modifiers, unknown/empty/pointer pseudo keys,
+  non-activewindow targets, malformed legacy commas/spacing). Integration
+  `hypr_ipc_key_state_and_legacy_sendshortcut_replay_to_focused_client` proves
+  with a real focused client that down/up sends modifier mask 9 then key 38
+  press and restores physical modifiers/key release, legacy sendshortcut sends
+  press+release for L/D, an installed matching binding is not fired, `hyprctl`
+  shim forwards both forms, malformed requests stay bounded errors, lock state
+  fails closed with no leaked key and status returns to zero held/keys/modifiers;
+  `hypr_ipc_key_replay_rejects_without_focused_target` covers no-target
+  rejection. Inventory Q77/Q78 reclassified Missing -> Implemented with
+  bounded notes (73 Implemented / 18 Partial / 16 Missing, 0 Verified parity);
+  `lab/ipc_consumer_audit.sh` PASS
+  (`rows=107 citations=188 content_matches=107 citation_matches=188
+  evidence_symbols=48 uncovered_dynamic=0 uncovered_companion=0
+  pinned_quickshell=0.3.2 verdict=PASS`). Fresh orchestrator verification:
+  fmt PASS (`fmt-1798824437`); audit PASS (`shell-1798824442`); focused suites
+  (hypr_ipc_adapter 42/0, compat_lua_adapter 93/0, input 12/0, wm 31/0,
+  session_lock 22/0/1 ignored, architecture_budget 6/0) PASS; full
+  `./lab/run test` PASS 1,083 passed / 0 failed / 61 ignored
+  (`test-1798824477`); budget PASS (`budget-1798824548`): authority
+  52,364/52,400 (36 headroom), adapter Rust 13,364/13,450 (86 headroom),
+  deployment 72,630/72,800, authority stripped 4,692,136/4,700,000 B,
+  hypr adapter stripped 695,256/695,800 B, deployment stripped
+  6,529,768/6,650,000 B. No differential/oracle run, no Verified parity claim;
+  `requirements-v3.tsv` and budgets untouched.

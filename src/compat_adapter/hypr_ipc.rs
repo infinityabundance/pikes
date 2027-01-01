@@ -304,6 +304,15 @@ pub enum DispatchAction {
         x: i32,
         y: i32,
     },
+    SendKeyState {
+        mods: u32,
+        keycode: u32,
+        down: bool,
+    },
+    SendShortcut {
+        mods: u32,
+        keycode: u32,
+    },
     UniversalPaste,
     LaunchShellLauncher,
     ExecCommand(String),
@@ -404,6 +413,17 @@ impl DispatchAction {
                 if *top { "top" } else { "bottom" }
             )),
             DispatchAction::PointerWarp { x, y } => Some(format!("omarchy-pointer-warp {x} {y}")),
+            DispatchAction::SendKeyState {
+                mods,
+                keycode,
+                down,
+            } => Some(format!(
+                "omarchy-key-state {mods} {keycode} {}",
+                if *down { "down" } else { "up" }
+            )),
+            DispatchAction::SendShortcut { mods, keycode } => {
+                Some(format!("omarchy-key-shortcut {mods} {keycode}"))
+            }
             DispatchAction::UniversalPaste => {
                 Some("omarchy-adapter-action universal_paste".to_string())
             }
@@ -1060,6 +1080,10 @@ fn option_bool_json(option: &str, value: bool) -> String {
     format!("{{\"option\":\"{option}\",\"int\":0,\"bool\":{value}}}")
 }
 
+fn option_str_json(option: &str, value: &str) -> String {
+    format!("{{\"option\":\"{option}\",\"int\":0,\"str\":\"{value}\"}}")
+}
+
 /// Truthful authority-backed `getoption` JSON for the closed option set.
 /// Values that the authority cannot determine (an unrecognized installed
 /// keymap layout) are refused rather than fabricated.
@@ -1078,9 +1102,7 @@ pub fn getoption_json(snapshot: &Snapshot, name: &str) -> Result<String, &'stati
         "animations:enabled" => Ok(option_bool_json(name, snapshot.animations_enabled)),
         "input:kb_layout" => {
             let layout = snapshot.keymap_layout.as_deref().ok_or(ERR_UNSUPPORTED)?;
-            Ok(format!(
-                "{{\"option\":\"input:kb_layout\",\"int\":0,\"str\":\"{layout}\"}}"
-            ))
+            Ok(option_str_json(name, layout))
         }
         "input:kb_variant" => {
             let variant = snapshot
@@ -1088,18 +1110,13 @@ pub fn getoption_json(snapshot: &Snapshot, name: &str) -> Result<String, &'stati
                 .as_deref()
                 .filter(|_| snapshot.keymap_layout.is_some())
                 .ok_or(ERR_UNSUPPORTED)?;
-            Ok(format!(
-                "{{\"option\":\"input:kb_variant\",\"int\":0,\"str\":\"{variant}\"}}"
-            ))
+            Ok(option_str_json(name, variant))
         }
         "general:layout" => {
             if snapshot.wm_layout.is_empty() {
                 return Err(ERR_UNSUPPORTED);
             }
-            Ok(format!(
-                "{{\"option\":\"general:layout\",\"int\":0,\"str\":\"{}\"}}",
-                snapshot.wm_layout
-            ))
+            Ok(option_str_json(name, &snapshot.wm_layout))
         }
         "misc:disable_autoreload" => Ok(option_bool_json(name, snapshot.misc_disable_autoreload)),
         "debug:suppress_errors" => Ok(option_bool_json(name, snapshot.debug_suppress_errors)),
@@ -1660,6 +1677,50 @@ fn checked_exec_command(command: &str) -> Result<DispatchAction, &'static str> {
     Ok(DispatchAction::ExecCommand(command.to_string()))
 }
 
+fn parse_mods_mask(text: &str) -> Result<u32, &'static str> {
+    if text.is_empty() || text.len() > MAX_TOKEN_BYTES {
+        return Err(ERR_UNSUPPORTED);
+    }
+    let mut mods = 0u32;
+    for token in text.split(' ') {
+        if token.is_empty() {
+            return Err(ERR_UNSUPPORTED);
+        }
+        mods |= parse_modifier(token).ok_or(ERR_UNSUPPORTED)?;
+    }
+    if mods == 0 || mods & !MOD_ALLOWED_MASK != 0 {
+        return Err(ERR_UNSUPPORTED);
+    }
+    Ok(mods)
+}
+
+fn parse_key_name(token: &str) -> Result<u32, &'static str> {
+    if token.is_empty() || token.len() > MAX_TOKEN_BYTES {
+        return Err(ERR_UNSUPPORTED);
+    }
+    let keycode = parse_key_token(token).ok_or(ERR_UNSUPPORTED)?;
+    if is_pointer_pseudo_keycode(keycode) {
+        return Err(ERR_UNSUPPORTED);
+    }
+    Ok(keycode)
+}
+
+fn parse_sendshortcut(rest: &str) -> Result<DispatchAction, &'static str> {
+    let mut fields = rest.split(',');
+    let (Some(mods), Some(key), Some(window), None) =
+        (fields.next(), fields.next(), fields.next(), fields.next())
+    else {
+        return Err(ERR_UNSUPPORTED);
+    };
+    let mods = parse_mods_mask(mods.trim_matches(' '))?;
+    let keycode = parse_key_name(key.trim_matches(' '))?;
+    match window.trim_matches(' ') {
+        "" | "activewindow" => {}
+        _ => return Err(ERR_UNSUPPORTED),
+    }
+    Ok(DispatchAction::SendShortcut { mods, keycode })
+}
+
 fn fullscreen_state_action(window: u64, client: i32) -> Result<DispatchAction, &'static str> {
     let mode = match client {
         0 => "none",
@@ -1710,6 +1771,9 @@ pub fn parse_dispatch(
             rest.trim_matches(' '),
             snapshot,
         )?));
+    }
+    if let Some(rest) = trimmed.strip_prefix("sendshortcut ") {
+        return parse_sendshortcut(rest);
     }
     if let Some(rest) = trimmed.strip_prefix("focuswindow ") {
         let window = parse_window_ref(rest.trim_matches(' '), snapshot)?;
@@ -2237,6 +2301,31 @@ pub fn parse_dispatch(
                 return Err(ERR_UNSUPPORTED);
             }
             Ok(DispatchAction::PointerWarp { x, y })
+        }
+        ["send_key_state"] => {
+            require_fields(
+                &fields,
+                &["mods", "key", "state"],
+                &["mods", "key", "state", "window"],
+            )?;
+            let mods = parse_mods_mask(expect_str(&fields["mods"])?)?;
+            let keycode = parse_key_name(expect_str(&fields["key"])?)?;
+            let down = match expect_str(&fields["state"])? {
+                "down" => true,
+                "up" => false,
+                _ => return Err(ERR_UNSUPPORTED),
+            };
+            if let Some(window) = fields.get("window") {
+                match expect_str(window)? {
+                    "" | "activewindow" => {}
+                    _ => return Err(ERR_UNSUPPORTED),
+                }
+            }
+            Ok(DispatchAction::SendKeyState {
+                mods,
+                keycode,
+                down,
+            })
         }
         _ => Err(ERR_UNSUPPORTED),
     }
@@ -3594,7 +3683,6 @@ mod tests {
             "o.universal_paste()",
             "o.universal_paste extra",
             "o.universal_paste2",
-            "hl.dsp.send_key_state({ mods = \"CTRL\", key = \"V\", state = \"down\" })",
         ];
         for expression in rejected {
             assert!(
@@ -3602,6 +3690,104 @@ mod tests {
                 "expression must be rejected: {expression:?}"
             );
         }
+    }
+
+    #[test]
+    fn dispatch_key_state_and_legacy_sendshortcut_map_bounded_forms() {
+        let snapshot = snap("s1", 1, None, vec![]);
+        for (expression, expected) in [
+            (
+                "hl.dsp.send_key_state({ mods = \"SHIFT ALT\", key = \"L\", state = \"down\", window = \"activewindow\" })",
+                "omarchy-key-state 9 38 down",
+            ),
+            (
+                "hl.dsp.send_key_state({ mods = \"SHIFT ALT\", key = \"L\", state = \"up\", window = \"activewindow\" })",
+                "omarchy-key-state 9 38 up",
+            ),
+            (
+                "hl.dsp.send_key_state({ mods = \"CTRL\", key = \"V\", state = \"down\" })",
+                "omarchy-key-state 4 47 down",
+            ),
+            (
+                "hl.dsp.send_key_state({key=\"d\",mods=\"ALT SHIFT\",state=\"up\",window=\"\"})",
+                "omarchy-key-state 9 32 up",
+            ),
+            (
+                "hl.dsp.send_key_state({ mods = \"SUPER CONTROL ALT SHIFT\", key = \"TAB\", state = \"down\", window = \"activewindow\" })",
+                "omarchy-key-state 77 15 down",
+            ),
+            ("sendshortcut SHIFT ALT,L,", "omarchy-key-shortcut 9 38"),
+            ("sendshortcut SHIFT ALT,D,", "omarchy-key-shortcut 9 32"),
+            (
+                "sendshortcut  CTRL , RETURN , activewindow ",
+                "omarchy-key-shortcut 4 28",
+            ),
+            (
+                "sendshortcut SHIFT ALT,L,activewindow",
+                "omarchy-key-shortcut 9 38",
+            ),
+            ("sendshortcut  SHIFT,L,", "omarchy-key-shortcut 1 38"),
+        ] {
+            let action = parse_dispatch(expression, &snapshot)
+                .unwrap_or_else(|_| panic!("rejected {expression:?}"));
+            assert_eq!(action.authority_line().as_deref(), Some(expected));
+        }
+        for expression in [
+            "hl.dsp.send_key_state({ mods = \"CTRL\", key = \"V\", state = \"pressed\" })",
+            "hl.dsp.send_key_state({ mods = \"CTRL\", key = \"V\", state = \"Down\" })",
+            "hl.dsp.send_key_state({ mods = \"\", key = \"V\", state = \"down\" })",
+            "hl.dsp.send_key_state({ mods = \"SHIFT  ALT\", key = \"V\", state = \"down\" })",
+            "hl.dsp.send_key_state({ mods = \"HYPER\", key = \"V\", state = \"down\" })",
+            "hl.dsp.send_key_state({ mods = \"CTRL\", key = \"\", state = \"down\" })",
+            "hl.dsp.send_key_state({ mods = \"CTRL\", key = \"NOPE\", state = \"down\" })",
+            "hl.dsp.send_key_state({ mods = \"CTRL\", key = \"mouse_down\", state = \"down\" })",
+            "hl.dsp.send_key_state({ mods = \"CTRL\", key = \"mouse:272\", state = \"down\" })",
+            "hl.dsp.send_key_state({ mods = \"CTRL\", key = \"code:1027\", state = \"down\" })",
+            "hl.dsp.send_key_state({ mods = \"CTRL\", key = \"V\", state = \"down\", window = \"address:0x1a\" })",
+            "hl.dsp.send_key_state({ mods = \"CTRL\", key = \"V\", state = \"down\", window = \"class:foot\" })",
+            "hl.dsp.send_key_state({ mods = \"CTRL\", key = \"V\", state = \"down\", window = \"1\" })",
+            "hl.dsp.send_key_state({ mods = \"CTRL\", key = \"V\", state = \"down\", window = 1 })",
+            "hl.dsp.send_key_state({ mods = \"CTRL\", key = \"V\", state = \"down\", window = true })",
+            "hl.dsp.send_key_state({ mods = \"CTRL\", key = \"V\" })",
+            "hl.dsp.send_key_state({ mods = \"CTRL\", state = \"down\" })",
+            "hl.dsp.send_key_state({ key = \"V\", state = \"down\" })",
+            "hl.dsp.send_key_state({ mods = \"CTRL\", key = \"V\", state = \"down\", extra = 1 })",
+            "hl.dsp.send_key_state({ mods = \"CTRL\", key = \"V\", state = \"down\", mods = \"CTRL\" })",
+            "hl.dsp.send_key_state({ mods = 4, key = \"V\", state = \"down\" })",
+            "hl.dsp.send_key_state({ mods = \"CTRL\", key = \"V\\x\", state = \"down\" })",
+            "hl.dsp.send_key_state({ mods = \"CTRL\", key = \"V\", state = \"down\" }) extra",
+            "hl.dsp.send_key_state({ mods = \"CTRL\", key = \"V\", state = \"down\" })\n",
+            "sendshortcut SHIFT ALT,L",
+            "sendshortcut SHIFT ALT,L,,",
+            "sendshortcut SHIFT ALT,L,extra",
+            "sendshortcut SHIFT ALT,L,activewindow extra",
+            "sendshortcut SHIFT ALT,L,1",
+            "sendshortcut ,L,",
+            "sendshortcut SHIFT,,",
+            "sendshortcut SHIFT,NOPE,",
+            "sendshortcut SHIFT,mouse_down,",
+            "sendshortcut SHIFT,mouse:272,",
+            "sendshortcut SHIFT  ALT,L,",
+            "sendshortcut SHIFT,ALT,L,",
+            "sendshortcut SHIFT,L",
+            "sendshortcut",
+            "sendshortcut SHIFT,L,\\x",
+        ] {
+            assert!(
+                parse_dispatch(expression, &snapshot).is_err(),
+                "expression must be rejected: {expression:?}"
+            );
+        }
+        let overlong_mods = format!(
+            "hl.dsp.send_key_state({{ mods = \"{}\", key = \"L\", state = \"down\" }})",
+            "SHIFT ".repeat(12)
+        );
+        assert!(parse_dispatch(&overlong_mods, &snapshot).is_err());
+        let overlong_key = format!("sendshortcut SHIFT,{},activewindow", "L".repeat(65));
+        assert!(parse_dispatch(&overlong_key, &snapshot).is_err());
+        let multiline =
+            "hl.dsp.send_key_state({ mods = \"CTRL\", key = \"V\", state = \"down\" })\n";
+        assert!(parse_dispatch(multiline, &snapshot).is_err());
     }
 
     #[test]

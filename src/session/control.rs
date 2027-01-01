@@ -15,13 +15,15 @@
 
 use super::exec::{self, ExecStatus};
 use super::*;
-use crate::core::bindings::validate_global_target;
+use crate::core::bindings::{
+    is_pointer_pseudo_keycode, supported_keycode, validate_global_target, MOD_ALLOWED_MASK,
+};
 use crate::core::wm::{
     valid_window_tag, Direction, FullscreenMode, SpecialWorkspaceName, WorkspaceLayout,
     MAX_FLOAT_COORD, MAX_FLOAT_DIMENSION, MAX_FLOAT_REL_STEP, MAX_GROUP_MEMBERS, MAX_RESIZE_PIXELS,
     MAX_SPECIAL_WORKSPACES,
 };
-use adapter_ipc::AdapterAction;
+use adapter_ipc::{AdapterAction, AdapterKeyRequest};
 use std::fmt::Write as _;
 
 pub(super) enum ControlDispatch {
@@ -110,6 +112,30 @@ fn hex_field(value: &str) -> String {
         let _ = write!(out, "{byte:02x}");
     }
     out
+}
+
+fn parse_key_fields(mods: &str, keycode: &str) -> Result<(u32, u32), ControlDispatch> {
+    let Ok(mods) = mods.parse::<u32>() else {
+        return Err("err invalid modifier mask\n".into());
+    };
+    if mods == 0 || mods & !MOD_ALLOWED_MASK != 0 {
+        return Err("err invalid modifier mask\n".into());
+    }
+    let Ok(keycode) = keycode.parse::<u32>() else {
+        return Err("err invalid keycode\n".into());
+    };
+    if !supported_keycode(keycode) || is_pointer_pseudo_keycode(keycode) {
+        return Err("err invalid keycode\n".into());
+    }
+    Ok((mods, keycode))
+}
+
+fn key_control_error(err: &'static str) -> ControlDispatch {
+    match err {
+        "no target" => "err no keyboard target\n".into(),
+        "key busy" => "err key state busy\n".into(),
+        _ => "err key state not held\n".into(),
+    }
 }
 
 impl SessionState {
@@ -672,6 +698,67 @@ impl SessionState {
                     return Err("err pointer out of range\n".into());
                 }
                 format!("ok wm-pointer-warp {x} {y}\n")
+            }
+            Some("omarchy-key-state") => {
+                let [mods, keycode, state] = required_args::<3>(
+                    &mut parts,
+                    "err usage: omarchy-key-state MODS KEYCODE down|up\n",
+                )?;
+                let (mods, keycode) = parse_key_fields(mods, keycode)?;
+                let down = match state {
+                    "down" => true,
+                    "up" => false,
+                    _ => return Err("err invalid key state\n".into()),
+                };
+                self.wm_control_ready()?;
+                let request = AdapterKeyRequest {
+                    token: (1u64 << 63) | u64::from(keycode),
+                    mods,
+                    keycode,
+                    down,
+                };
+                self.apply_adapter_key_request(request, std::time::Instant::now())
+                    .map_err(key_control_error)?;
+                format!(
+                    "ok wm-key-state {mods} {keycode} {}\n",
+                    if down { "down" } else { "up" }
+                )
+            }
+            Some("omarchy-key-shortcut") => {
+                let [mods, keycode] = required_args::<2>(
+                    &mut parts,
+                    "err usage: omarchy-key-shortcut MODS KEYCODE\n",
+                )?;
+                let (mods, keycode) = parse_key_fields(mods, keycode)?;
+                self.wm_control_ready()?;
+                let now = std::time::Instant::now();
+                let token = (1u64 << 63) | u64::from(keycode);
+                let down = AdapterKeyRequest {
+                    token,
+                    mods,
+                    keycode,
+                    down: true,
+                };
+                self.apply_adapter_key_request(down, now)
+                    .map_err(key_control_error)?;
+                let up = AdapterKeyRequest {
+                    token,
+                    mods,
+                    keycode,
+                    down: false,
+                };
+                if let Err(err) = self.apply_adapter_key_request(up, now) {
+                    if let Some(index) = self
+                        .adapter_key_held
+                        .iter()
+                        .position(|entry| entry.token == token)
+                    {
+                        let entry = self.adapter_key_held.remove(index);
+                        self.release_adapter_key_entry(entry);
+                    }
+                    return Err(key_control_error(err));
+                }
+                format!("ok wm-key-shortcut {mods} {keycode}\n")
             }
             Some("omarchy-close-window") => {
                 let id = self.dispatch_window_command(

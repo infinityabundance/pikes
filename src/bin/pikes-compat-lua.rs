@@ -60,6 +60,7 @@ use protocol::{
     InstallResponse, InvokedStatus, RuntimeAction, ShimTimer, Translation, HELLO_LINE,
     MAX_ACTION_TOKEN, MAX_CONFIG_BYTES, MAX_SHIM_OUTPUT_BYTES, MAX_TIMERS,
 };
+use state::bounded_utf8;
 
 const HL_SHIM: &str = include_str!("../compat_adapter/hl_shim.lua");
 const SOCKET_NAME: &str = "adapter.sock";
@@ -197,6 +198,12 @@ fn kill_process_group(pid: u32) {
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status();
+}
+
+fn stop_child(pid: u32, child: &mut Child) {
+    kill_process_group(pid);
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 fn runtime_reason(raw: &str) -> String {
@@ -377,17 +384,6 @@ fn process_nonce() -> u64 {
     (nanos ^ ((std::process::id() as u64) << 32) ^ 0x9e37_79b9_7f4a_7c15).max(1)
 }
 
-fn bounded_utf8(value: &str, max_bytes: usize) -> &str {
-    if value.len() <= max_bytes {
-        return value;
-    }
-    let mut end = max_bytes;
-    while end > 0 && !value.is_char_boundary(end) {
-        end -= 1;
-    }
-    &value[..end]
-}
-
 fn hex_text(value: &str, max_bytes: usize) -> String {
     state::hex_bytes(bounded_utf8(value, max_bytes).as_bytes())
 }
@@ -400,6 +396,38 @@ fn write_state_call(
     runtime
         .write_line(&format!("state {state_line}"))
         .and_then(|_| runtime.write_line(payload))
+}
+
+fn start_call(
+    runtime: &mut LuaRuntime,
+    logger: &mut Logger,
+    state_line: &str,
+    call: &str,
+    pending: PendingCall,
+) -> bool {
+    if write_state_call(runtime, call, state_line).is_err() {
+        log_callback_dropped(logger, "write", pending.callback_id);
+        runtime.kill();
+        return false;
+    }
+    runtime.pending_call = Some(pending);
+    true
+}
+
+fn record_pending_class(runtime: &mut LuaRuntime, class: ActionClass) {
+    if let Some(call) = runtime.pending_call.as_mut() {
+        call.counts.record(class);
+    }
+}
+
+fn log_callback_dropped(logger: &mut Logger, reason: &str, id: u32) {
+    logger.log(&format!("event callback_dropped reason={reason} id={id}"));
+}
+
+fn log_events_dropped(logger: &mut Logger, count: usize, reason: &str) {
+    logger.log(&format!(
+        "event events_dropped count={count} reason={reason}"
+    ));
 }
 
 fn count_reasons(counts: &BTreeMap<String, u64>, prefix: &str) -> String {
@@ -426,6 +454,82 @@ fn exec_error_reason(response: &str) -> &str {
         .trim()
 }
 
+fn log_exec_cmd(
+    logger: &mut Logger,
+    response: Result<String, &'static str>,
+    bytes: usize,
+    source: &str,
+) -> ActionClass {
+    log_exec_outcome(
+        logger,
+        "event exec_cmd ",
+        response,
+        bytes,
+        source,
+        true,
+        true,
+    )
+}
+
+fn log_dispatch_exec(
+    logger: &mut Logger,
+    alias: &str,
+    response: Result<String, &'static str>,
+    bytes: usize,
+) {
+    let prefix = format!("event dispatch alias={} ", log_escape(alias));
+    log_exec_outcome(logger, &prefix, response, bytes, "alias", false, false);
+}
+
+fn log_exec_outcome(
+    logger: &mut Logger,
+    prefix: &str,
+    response: Result<String, &'static str>,
+    bytes: usize,
+    source: &str,
+    skipped_ok: bool,
+    spawn_failed_error: bool,
+) -> ActionClass {
+    let (kind, detail, class) = match response {
+        Ok(r) if skipped_ok && r.starts_with("ok exec skipped") => (
+            "result=skipped reason=startup".to_string(),
+            "",
+            ActionClass::Accepted,
+        ),
+        Ok(r) if r.starts_with("ok exec pid=") => (
+            format!("result=spawned pid={}", exec_response_pid(&r)),
+            "",
+            ActionClass::Accepted,
+        ),
+        Ok(r) => match exec_error_reason(&r) {
+            "full" => ("result=full".to_string(), "", ActionClass::Rejected),
+            "spawn_failed" => (
+                "result=spawn_failed".to_string(),
+                if spawn_failed_error {
+                    " error=spawn_failed"
+                } else {
+                    ""
+                },
+                ActionClass::Rejected,
+            ),
+            other => (
+                format!("result=rejected reason={}", runtime_reason(other)),
+                "",
+                ActionClass::Rejected,
+            ),
+        },
+        Err(error) => (
+            format!("result=error reason={}", runtime_reason(error)),
+            "",
+            ActionClass::Uncertain,
+        ),
+    };
+    logger.log(&format!(
+        "{prefix}{kind} bytes={bytes}{detail} source={source}"
+    ));
+    class
+}
+
 fn event_map(report: &protocol::ShimReport) -> BTreeMap<String, Vec<u32>> {
     let mut map: BTreeMap<String, Vec<u32>> = BTreeMap::new();
     for event in &report.events {
@@ -446,9 +550,7 @@ fn state_payload(snapshot: &state::Snapshot) -> String {
     } else {
         None
     };
-    let active = active_id
-        .map(|id| id.to_string())
-        .unwrap_or_else(|| "-".to_string());
+    let active = active_id.map_or_else(|| "-".to_string(), |id| id.to_string());
     let (ux, uy, uw, uh) = snapshot.usable_area;
     let monitor = format!(
         "{},{},{},{},{},{},{},{},{}",
@@ -698,6 +800,24 @@ struct ActionCounts {
 }
 
 impl ActionCounts {
+    fn log_mode(
+        &self,
+        logger: &mut Logger,
+        result: &str,
+        invoke: &PendingInvoke,
+        extra_uncertain: bool,
+    ) {
+        let uncertain = if extra_uncertain {
+            self.uncertain.saturating_add(1)
+        } else {
+            self.uncertain
+        };
+        logger.log(&format!(
+            "event workspace_mode result={result} workspace={} mode={} accepted={} rejected={} uncertain={uncertain}",
+            invoke.workspace, invoke.mode, self.accepted, self.rejected
+        ));
+    }
+
     fn record(&mut self, class: ActionClass) {
         match class {
             ActionClass::Accepted => self.accepted = self.accepted.saturating_add(1),
@@ -720,32 +840,22 @@ impl ActionCounts {
         let accepted = self.accepted > 0;
         let rejected = self.rejected > 0;
         let uncertain = self.uncertain > 0;
+        if matches!(status, InvokedStatus::Unavailable) {
+            return ("err unavailable", "unavailable");
+        }
+        if uncertain && accepted {
+            return ("err partial_uncertain", "partial_uncertain");
+        }
+        if uncertain {
+            return ("err uncertain", "uncertain");
+        }
         match status {
             InvokedStatus::Unavailable => ("err unavailable", "unavailable"),
-            InvokedStatus::Error => {
-                if uncertain && accepted {
-                    ("err partial_uncertain", "partial_uncertain")
-                } else if uncertain {
-                    ("err uncertain", "uncertain")
-                } else if accepted {
-                    ("err partial", "partial")
-                } else {
-                    ("err lua_error", "lua_error")
-                }
-            }
-            InvokedStatus::Ok => {
-                if uncertain && accepted {
-                    ("err partial_uncertain", "partial_uncertain")
-                } else if uncertain {
-                    ("err uncertain", "uncertain")
-                } else if rejected && accepted {
-                    ("err partial", "partial")
-                } else if rejected {
-                    ("err rejected", "rejected")
-                } else {
-                    ("ok", "ok")
-                }
-            }
+            InvokedStatus::Error if accepted => ("err partial", "partial"),
+            InvokedStatus::Error => ("err lua_error", "lua_error"),
+            InvokedStatus::Ok if rejected && accepted => ("err partial", "partial"),
+            InvokedStatus::Ok if rejected => ("err rejected", "rejected"),
+            InvokedStatus::Ok => ("ok", "ok"),
         }
     }
 }
@@ -828,9 +938,7 @@ impl LuaRuntime {
             return;
         }
         self.alive = false;
-        kill_process_group(self.child.id());
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        stop_child(self.child.id(), &mut self.child);
     }
 }
 
@@ -1177,9 +1285,7 @@ impl Adapter {
                     }
                     Ok(RuntimeEvent::Line(_)) => {}
                     Ok(RuntimeEvent::Overflow) => {
-                        kill_process_group(pid);
-                        let _ = child.kill();
-                        let _ = child.wait();
+                        stop_child(pid, &mut child);
                         return Err("lua shim output overflow".to_string());
                     }
                     Ok(RuntimeEvent::Closed) => {
@@ -1208,18 +1314,14 @@ impl Adapter {
                 }
             }
             if Instant::now() >= deadline {
-                kill_process_group(pid);
-                let _ = child.kill();
-                let _ = child.wait();
+                stop_child(pid, &mut child);
                 return Err("lua config evaluation timed out".to_string());
             }
             thread::sleep(Duration::from_millis(2));
         }
         if !ready {
             if !exited {
-                kill_process_group(pid);
-                let _ = child.kill();
-                let _ = child.wait();
+                stop_child(pid, &mut child);
             }
             kill_process_group(pid);
         }
@@ -1335,6 +1437,19 @@ impl Adapter {
         self.last_snapshot
             .as_ref()
             .is_some_and(|snapshot| snapshot.locked || !snapshot.wm)
+    }
+
+    fn live_snapshot(&mut self) -> Option<state::Snapshot> {
+        let snapshot = self.fetch_snapshot();
+        if snapshot
+            .as_ref()
+            .is_some_and(|entry| entry.wm && !entry.locked)
+        {
+            snapshot
+        } else {
+            self.last_snapshot = snapshot;
+            None
+        }
     }
 
     fn enqueue_named_event(&mut self, event: &str, payload: &str) {
@@ -1517,14 +1632,7 @@ impl Adapter {
             return;
         };
         let (response, label) = call.counts.runtime_uncertain();
-        self.logger.log(&format!(
-            "event workspace_mode result={label} reason=runtime_ended workspace={} mode={} accepted={} rejected={} uncertain={}",
-            invoke.workspace,
-            invoke.mode,
-            call.counts.accepted,
-            call.counts.rejected,
-            call.counts.uncertain.saturating_add(1)
-        ));
+        call.counts.log_mode(&mut self.logger, label, &invoke, true);
         self.eval_respond(response);
     }
 
@@ -1548,18 +1656,13 @@ impl Adapter {
     }
 
     fn handle_eval_env(&mut self, name: &str, value: &str) {
-        let snapshot = self.fetch_snapshot();
-        if !snapshot
-            .as_ref()
-            .is_some_and(|entry| entry.wm && !entry.locked)
-        {
-            self.last_snapshot = snapshot;
+        if self.live_snapshot().is_none() {
             self.logger
                 .log("event env result=rejected reason=locked source=eval");
             self.eval_respond("err locked");
             return;
         }
-        if !self.env_fits(name, value) {
+        if !env_overlay_fits(&self.env, name, value) {
             self.logger.log(&format!(
                 "event env result=rejected reason=limit name={} source=eval",
                 log_escape(name)
@@ -1607,9 +1710,7 @@ impl Adapter {
         };
         let mode_token = mode.as_str();
         if !self.runtime.as_ref().is_some_and(|runtime| runtime.alive) {
-            self.logger.log(&format!(
-                "event workspace_mode result=rejected reason=runtime_unavailable workspace={workspace} mode={mode_token}"
-            ));
+            self.log_mode_rejected("runtime_unavailable", workspace, mode_token);
             self.eval_respond("err runtime_unavailable");
             return;
         }
@@ -1619,25 +1720,13 @@ impl Adapter {
             .is_some_and(|runtime| runtime.pending_call.is_some())
             || !self.callback_queue.is_empty()
         {
-            self.logger.log(&format!(
-                "event workspace_mode result=rejected reason=busy workspace={workspace} mode={mode_token}"
-            ));
+            self.log_mode_rejected("busy", workspace, mode_token);
             self.eval_respond("err busy");
             return;
         }
-        let snapshot = self.fetch_snapshot();
-        if !snapshot
-            .as_ref()
-            .is_some_and(|entry| entry.wm && !entry.locked)
-        {
-            self.last_snapshot = snapshot;
-            self.logger.log(&format!(
-                "event workspace_mode result=rejected reason=locked workspace={workspace} mode={mode_token}"
-            ));
+        let Some(snapshot) = self.live_snapshot() else {
+            self.log_mode_rejected("locked", workspace, mode_token);
             self.eval_respond("err locked");
-            return;
-        }
-        let Some(snapshot) = snapshot else {
             return;
         };
         let state_line = state_payload(&snapshot);
@@ -1778,17 +1867,18 @@ impl Adapter {
     }
 
     fn invoke_callback(&mut self, callback_id: u32, now: Instant) {
-        let Some(runtime) = self.runtime.as_ref().filter(|runtime| runtime.alive) else {
-            self.logger.log(&format!(
-                "event callback_dropped reason=unavailable id={callback_id}"
-            ));
+        if !self.runtime.as_ref().is_some_and(|runtime| runtime.alive) {
+            log_callback_dropped(&mut self.logger, "unavailable", callback_id);
             return;
-        };
-        if runtime.pending_call.is_some() || !self.callback_queue.is_empty() {
+        }
+        if self
+            .runtime
+            .as_ref()
+            .is_some_and(|runtime| runtime.pending_call.is_some())
+            || !self.callback_queue.is_empty()
+        {
             if self.callback_queue.len() >= MAX_CALLBACK_QUEUE {
-                self.logger.log(&format!(
-                    "event callback_dropped reason=busy id={callback_id}"
-                ));
+                log_callback_dropped(&mut self.logger, "busy", callback_id);
             } else {
                 self.callback_queue.push_back(callback_id);
                 self.logger
@@ -1798,18 +1888,12 @@ impl Adapter {
         }
         let state_line = self.refresh_state();
         let timeout = self.opts.callback_timeout;
+        let call = format!("call {callback_id}");
+        let pending = PendingCall::new(callback_id, None, now + timeout);
         let Some(runtime) = self.runtime.as_mut() else {
             return;
         };
-        let call = format!("call {callback_id}");
-        if write_state_call(runtime, &call, &state_line).is_err() {
-            self.logger.log(&format!(
-                "event callback_dropped reason=write id={callback_id}"
-            ));
-            runtime.kill();
-            return;
-        }
-        runtime.pending_call = Some(PendingCall::new(callback_id, None, now + timeout));
+        start_call(runtime, &mut self.logger, &state_line, &call, pending);
     }
 
     fn deliver_queued_action(&mut self, runtime: &mut LuaRuntime, now: Instant) -> bool {
@@ -1817,34 +1901,22 @@ impl Adapter {
             return false;
         };
         if !runtime.alive {
-            self.logger.log(&format!(
-                "event callback_dropped reason=unavailable id={callback_id}"
-            ));
+            log_callback_dropped(&mut self.logger, "unavailable", callback_id);
             return false;
         }
         let state_line = self.refresh_state();
         let timeout = self.opts.callback_timeout;
         let call = format!("call {callback_id}");
-        if write_state_call(runtime, &call, &state_line).is_err() {
-            self.logger.log(&format!(
-                "event callback_dropped reason=write id={callback_id}"
-            ));
-            runtime.kill();
-            return true;
-        }
-        runtime.pending_call = Some(PendingCall::new(callback_id, None, now + timeout));
+        let pending = PendingCall::new(callback_id, None, now + timeout);
+        start_call(runtime, &mut self.logger, &state_line, &call, pending);
         true
     }
 
     fn drop_locked_callback(&mut self, callback_id: u32) {
         let dropped = 1 + self.event_queue.len();
         self.event_queue.clear();
-        self.logger.log(&format!(
-            "event callback_dropped reason=locked id={callback_id}"
-        ));
-        self.logger.log(&format!(
-            "event events_dropped count={dropped} reason=locked"
-        ));
+        log_callback_dropped(&mut self.logger, "locked", callback_id);
+        log_events_dropped(&mut self.logger, dropped, "locked");
     }
 
     fn deliver_pending_event(&mut self, runtime: &mut LuaRuntime, now: Instant) -> bool {
@@ -1856,10 +1928,7 @@ impl Adapter {
             return true;
         }
         if !runtime.alive {
-            self.logger.log(&format!(
-                "event callback_dropped reason=unavailable id={}",
-                pending.callback_id
-            ));
+            log_callback_dropped(&mut self.logger, "unavailable", pending.callback_id);
             return false;
         }
         let state_line = self.refresh_state();
@@ -1872,20 +1941,9 @@ impl Adapter {
             "call {} {} {}",
             pending.event, pending.callback_id, pending.payload
         );
-        if write_state_call(runtime, &call, &state_line).is_err() {
-            self.logger.log(&format!(
-                "event callback_dropped reason=write id={}",
-                pending.callback_id
-            ));
-            runtime.kill();
-            return false;
-        }
-        runtime.pending_call = Some(PendingCall::new(
-            pending.callback_id,
-            Some(pending.event),
-            now + timeout,
-        ));
-        true
+        let pending_call =
+            PendingCall::new(pending.callback_id, Some(pending.event), now + timeout);
+        start_call(runtime, &mut self.logger, &state_line, &call, pending_call)
     }
 
     fn callbacks_registered(&self) -> bool {
@@ -1919,9 +1977,7 @@ impl Adapter {
             let dropped = self.event_queue.len();
             if dropped > 0 {
                 self.event_queue.clear();
-                self.logger.log(&format!(
-                    "event events_dropped count={dropped} reason=locked"
-                ));
+                log_events_dropped(&mut self.logger, dropped, "locked");
             }
             self.last_snapshot = Some(snapshot.clone());
             self.previous_snapshot = Some(snapshot);
@@ -1957,9 +2013,7 @@ impl Adapter {
             dropped += events.len() - MAX_EVENTS_PER_POLL;
         }
         if dropped > 0 {
-            self.logger.log(&format!(
-                "event events_dropped count={dropped} reason=limit"
-            ));
+            log_events_dropped(&mut self.logger, dropped, "limit");
         }
     }
 
@@ -2146,15 +2200,11 @@ impl Adapter {
         timeout
     }
 
-    fn env_fits(&self, name: &str, value: &str) -> bool {
-        env_overlay_fits(&self.env, name, value)
-    }
-
     fn handle_runtime_line(&mut self, runtime: &mut LuaRuntime, line: &str, now: Instant) {
         if line.starts_with("env\t") {
             match parse_runtime_env(line) {
                 Ok((name, value)) => {
-                    if !self.env_fits(&name, &value) {
+                    if !env_overlay_fits(&self.env, &name, &value) {
                         self.logger.log(&format!(
                             "event env result=rejected reason=limit name={} source=runtime",
                             log_escape(&name)
@@ -2210,9 +2260,7 @@ impl Adapter {
                     ActionClass::Rejected
                 }
             };
-            if let Some(call) = runtime.pending_call.as_mut() {
-                call.counts.record(class);
-            }
+            record_pending_class(runtime, class);
             return;
         }
         if line.starts_with("on ") {
@@ -2250,14 +2298,7 @@ impl Adapter {
                         Some((invoke, counts)) if invoke.seq == seq => {
                             runtime.pending_call.take();
                             let (response, label) = counts.invoke_response(status);
-                            self.logger.log(&format!(
-                                "event workspace_mode result={label} workspace={} mode={} accepted={} rejected={} uncertain={}",
-                                invoke.workspace,
-                                invoke.mode,
-                                counts.accepted,
-                                counts.rejected,
-                                counts.uncertain
-                            ));
+                            counts.log_mode(&mut self.logger, label, &invoke, false);
                             self.eval_respond(response);
                         }
                         Some(_) => self
@@ -2317,9 +2358,7 @@ impl Adapter {
             match parse_runtime_workspace_rule_layout(line) {
                 Ok((workspace, layout)) => {
                     let class = self.forward_workspace_layout(workspace, layout);
-                    if let Some(call) = runtime.pending_call.as_mut() {
-                        call.counts.record(class);
-                    }
+                    record_pending_class(runtime, class);
                 }
                 Err(_) => self.logger.log("event runtime_protocol_error"),
             }
@@ -2329,9 +2368,7 @@ impl Adapter {
             match parse_runtime_config_layout(line) {
                 Ok(layout) => {
                     let class = self.forward_default_layout(layout);
-                    if let Some(call) = runtime.pending_call.as_mut() {
-                        call.counts.record(class);
-                    }
+                    record_pending_class(runtime, class);
                 }
                 Err(_) => self.logger.log("event runtime_protocol_error"),
             }
@@ -2374,29 +2411,27 @@ impl Adapter {
                             "missing" => {}
                             _ => entry.1 = entry.1.saturating_add(1),
                         }
-                        match status {
-                            "ok" => self.logger.log(&format!(
+                        let line = match status {
+                            "ok" => format!(
                                 "event callback_done id={id} status=ok event={event} ok={} error={}",
                                 entry.0, entry.1
-                            )),
-                            "missing" => self.logger.log(&format!(
-                                "event callback_missing id={id} event={event}"
-                            )),
-                            _ => self.logger.log(&format!(
+                            ),
+                            "missing" => {
+                                format!("event callback_missing id={id} event={event}")
+                            }
+                            _ => format!(
                                 "event callback_error id={id} event={event} error={}",
                                 entry.1
-                            )),
-                        }
+                            ),
+                        };
+                        self.logger.log(&line);
                     } else {
-                        match status {
-                            "ok" => self
-                                .logger
-                                .log(&format!("event callback_done id={id} status=ok")),
-                            "missing" => {
-                                self.logger.log(&format!("event callback_missing id={id}"))
-                            }
-                            _ => self.logger.log(&format!("event callback_error id={id}")),
-                        }
+                        let line = match status {
+                            "ok" => format!("event callback_done id={id} status=ok"),
+                            "missing" => format!("event callback_missing id={id}"),
+                            _ => format!("event callback_error id={id}"),
+                        };
+                        self.logger.log(&line);
                     }
                     if counts.accepted + counts.rejected + counts.uncertain > 0 {
                         self.logger.log(&format!(
@@ -2420,9 +2455,7 @@ impl Adapter {
         }
         if let Some(rest) = line.strip_prefix("action_rejected ") {
             let reason = runtime_reason(rest);
-            if let Some(call) = runtime.pending_call.as_mut() {
-                call.counts.record(ActionClass::Rejected);
-            }
+            record_pending_class(runtime, ActionClass::Rejected);
             self.logger
                 .log(&format!("event action_rejected reason={reason}"));
             return;
@@ -2487,14 +2520,7 @@ impl Adapter {
             if let Some((callback_id, invoke, counts)) = timed_out {
                 if let Some(invoke) = invoke {
                     runtime.pending_call = None;
-                    self.logger.log(&format!(
-                        "event workspace_mode result=timeout_uncertain workspace={} mode={} accepted={} rejected={} uncertain={}",
-                        invoke.workspace,
-                        invoke.mode,
-                        counts.accepted,
-                        counts.rejected,
-                        counts.uncertain.saturating_add(1)
-                    ));
+                    counts.log_mode(&mut self.logger, "timeout_uncertain", &invoke, true);
                     self.eval_respond("err timeout_uncertain");
                     kill_reason = Some("invoke_timeout");
                 } else {
@@ -2539,13 +2565,10 @@ impl Adapter {
                         }
                         let state_line = self.refresh_state();
                         let call = format!("call {id}");
-                        if write_state_call(&mut runtime, &call, &state_line).is_err() {
-                            self.logger
-                                .log(&format!("event callback_dropped reason=write id={id}"));
+                        let pending = PendingCall::new(id, None, now + self.opts.callback_timeout);
+                        if !start_call(&mut runtime, &mut self.logger, &state_line, &call, pending)
+                        {
                             kill_reason = Some("write");
-                        } else {
-                            runtime.pending_call =
-                                Some(PendingCall::new(id, None, now + self.opts.callback_timeout));
                         }
                     }
                 }
@@ -2577,15 +2600,12 @@ impl Adapter {
             self.watch_retry_at = now;
             self.watch_backoff = WATCH_BACKOFF_BASE;
             if dropped > 0 {
-                self.logger.log(&format!(
-                    "event events_dropped count={dropped} reason=runtime_ended"
-                ));
+                log_events_dropped(&mut self.logger, dropped, "runtime_ended");
             }
             if let Some(reason) = kill_reason {
                 self.logger
                     .log(&format!("event runtime_ended reason={reason}"));
             }
-            drop(runtime);
         }
     }
 
@@ -2684,53 +2704,14 @@ impl Adapter {
         } else {
             "runtime"
         };
-        match self.session_exec_request(&command, startup) {
-            Ok(response) if response.starts_with("ok exec skipped") => {
-                self.logger.log(&format!(
-                    "event exec_cmd result=skipped reason=startup bytes={bytes} source={source}"
-                ));
-                ActionClass::Accepted
-            }
-            Ok(response) if response.starts_with("ok exec pid=") => {
-                let pid = exec_response_pid(&response);
-                self.logger.log(&format!(
-                    "event exec_cmd result=spawned pid={pid} bytes={bytes} source={source}"
-                ));
-                ActionClass::Accepted
-            }
-            Ok(response) => {
-                let reason = exec_error_reason(&response);
-                let class = match reason {
-                    "full" => {
-                        self.logger.log(&format!(
-                            "event exec_cmd result=full bytes={bytes} source={source}"
-                        ));
-                        ActionClass::Rejected
-                    }
-                    "spawn_failed" => {
-                        self.logger.log(&format!(
-                            "event exec_cmd result=spawn_failed bytes={bytes} error=spawn_failed source={source}"
-                        ));
-                        ActionClass::Rejected
-                    }
-                    other => {
-                        self.logger.log(&format!(
-                            "event exec_cmd result=rejected reason={} bytes={bytes} source={source}",
-                            runtime_reason(other)
-                        ));
-                        ActionClass::Rejected
-                    }
-                };
-                class
-            }
-            Err(error) => {
-                self.logger.log(&format!(
-                    "event exec_cmd result=error reason={} bytes={bytes} source={source}",
-                    runtime_reason(error)
-                ));
-                ActionClass::Uncertain
-            }
-        }
+        let response = self.session_exec_request(&command, startup);
+        log_exec_cmd(&mut self.logger, response, bytes, source)
+    }
+
+    fn log_mode_rejected(&mut self, reason: &str, workspace: u32, mode: &str) {
+        self.logger.log(&format!(
+            "event workspace_mode result=rejected reason={reason} workspace={workspace} mode={mode}"
+        ));
     }
 
     fn handle_dispatch_line(&mut self, line: &str) {
@@ -2771,38 +2752,8 @@ impl Adapter {
             return;
         }
         let bytes = exec.len();
-        match self.session_exec_request(&exec, None) {
-            Ok(response) if response.starts_with("ok exec pid=") => {
-                let pid = exec_response_pid(&response);
-                self.logger.log(&format!(
-                    "event dispatch alias={} result=spawned pid={pid} bytes={bytes} source=alias",
-                    log_escape(alias)
-                ));
-            }
-            Ok(response) => {
-                let reason = exec_error_reason(&response);
-                match reason {
-                    "full" => self.logger.log(&format!(
-                        "event dispatch alias={} result=full bytes={bytes} source=alias",
-                        log_escape(alias)
-                    )),
-                    "spawn_failed" => self.logger.log(&format!(
-                        "event dispatch alias={} result=spawn_failed bytes={bytes} source=alias",
-                        log_escape(alias)
-                    )),
-                    other => self.logger.log(&format!(
-                        "event dispatch alias={} result=rejected reason={} bytes={bytes} source=alias",
-                        log_escape(alias),
-                        runtime_reason(other)
-                    )),
-                }
-            }
-            Err(error) => self.logger.log(&format!(
-                "event dispatch alias={} result=error reason={} bytes={bytes} source=alias",
-                log_escape(alias),
-                runtime_reason(error)
-            )),
-        }
+        let response = self.session_exec_request(&exec, None);
+        log_dispatch_exec(&mut self.logger, alias, response, bytes);
     }
 
     fn hello(&mut self) -> Result<(), String> {
@@ -3009,14 +2960,12 @@ impl Adapter {
         );
         if let Some(reason) = reload.and_then(|_| self.lab_reload_event("prepared")) {
             let _ = self.book.resolve_err(token);
-            drop(runtime);
             return Err(reason);
         }
         let request =
             encode_install_with_env_reload(token, &translation, rules.len(), reload, &env);
         if let Err(e) = self.sock.write_all(request.as_bytes()) {
             self.book.timeout(token);
-            drop(runtime);
             return Err(e);
         }
         let deadline = Instant::now() + INSTALL_RESPONSE_TIMEOUT;
@@ -3026,7 +2975,6 @@ impl Adapter {
                 self.book.timeout(token);
                 self.logger
                     .log(&format!("event install_timeout token={token}"));
-                drop(runtime);
                 return Err("install response timeout".to_string());
             }
             match self.sock.read_line(Duration::from_millis(100))? {
@@ -3064,7 +3012,6 @@ impl Adapter {
                                 self.logger
                                     .log(&format!("event reload_stage_inconsistent token={token}"));
                                 self.book.timeout(token);
-                                drop(runtime);
                                 return Err("inconsistent install response".to_string());
                             }
                             if staged {
@@ -3081,7 +3028,6 @@ impl Adapter {
                             ));
                             if let Some(reason) = self.lab_reload_event("staged") {
                                 let _ = self.book.resolve_err(token);
-                                drop(runtime);
                                 return Err(reason);
                             }
                             if let Err(e) = self
@@ -3089,20 +3035,20 @@ impl Adapter {
                                 .write_all(format!("activate {token}\n").as_bytes())
                             {
                                 self.book.timeout(token);
-                                drop(runtime);
                                 return Err(e);
                             }
                             continue;
                         }
-                        if line.starts_with("ok install ") || line.starts_with("err install ") {
-                            match self.apply_install_reply(&line, token, false) {
-                                ReplyDisposition::Committed(response) => {
+                    }
+                    if line.starts_with("ok install ") || line.starts_with("err install ") {
+                        match self.apply_install_reply(&line, token, false) {
+                            ReplyDisposition::Committed(response) => {
+                                if let Some(reload_token) = reload {
                                     if !staged {
                                         self.logger.log(&format!(
                                             "event reload_commit_without_stage token={token}"
                                         ));
                                         self.book.timeout(token);
-                                        drop(runtime);
                                         return Err("inconsistent install response".to_string());
                                     }
                                     let rules_changed = self.commit_runtime_swap(
@@ -3132,49 +3078,24 @@ impl Adapter {
                                     {
                                         self.logger.log("event rules_changed_write_failed");
                                     }
-                                    return Ok(());
+                                } else {
+                                    self.commit_runtime_swap(
+                                        runtime,
+                                        rules,
+                                        rules_signature,
+                                        env,
+                                        false,
+                                    );
+                                    self.log_install_ok(false, &response, &translation);
                                 }
-                                ReplyDisposition::Rejected(reason) => {
-                                    drop(runtime);
-                                    return Err(reason);
-                                }
-                                ReplyDisposition::Ignored => continue,
-                                ReplyDisposition::Inconsistent => {
-                                    self.book.timeout(token);
-                                    drop(runtime);
-                                    return Err("inconsistent install response".to_string());
-                                }
-                            }
-                        }
-                        if !line.is_empty() {
-                            self.logger.log(&format!(
-                                "event unexpected_during_install {}",
-                                log_escape(&line)
-                            ));
-                        }
-                        continue;
-                    }
-                    if line.starts_with("ok install ") || line.starts_with("err install ") {
-                        match self.apply_install_reply(&line, token, false) {
-                            ReplyDisposition::Committed(response) => {
-                                self.commit_runtime_swap(
-                                    runtime,
-                                    rules,
-                                    rules_signature,
-                                    env,
-                                    false,
-                                );
-                                self.log_install_ok(false, &response, &translation);
                                 return Ok(());
                             }
                             ReplyDisposition::Rejected(reason) => {
-                                drop(runtime);
                                 return Err(reason);
                             }
                             ReplyDisposition::Ignored => continue,
                             ReplyDisposition::Inconsistent => {
                                 self.book.timeout(token);
-                                drop(runtime);
                                 return Err("inconsistent install response".to_string());
                             }
                         }
@@ -3189,10 +3110,6 @@ impl Adapter {
                 None => continue,
             }
         }
-    }
-
-    fn reload(&mut self) {
-        self.reload_tx(None);
     }
 
     /// Run one atomic reload candidate; the adapter always reports exactly one
@@ -3328,7 +3245,7 @@ impl Adapter {
             loop {
                 match rx.try_recv() {
                     Ok(line) => match line.trim() {
-                        "reload" => self.reload(),
+                        "reload" => self.reload_tx(None),
                         "status" => {
                             self.logger.log(&format!(
                                 "event status aliases={} action={} generation={} uncertain={} next_token={} dropped_uncertain={} dropped_unknown={} stale_acks={} duplicate_acks={}",

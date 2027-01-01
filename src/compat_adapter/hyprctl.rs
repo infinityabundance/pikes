@@ -64,7 +64,9 @@
 //! Arguments are bounded in count/length/total bytes and restricted to
 //! printable ASCII without control characters. Output JSON bytes are stable.
 
-pub use crate::hypr::{json_string, valid_window_ref_token, GetPropKind as PropName};
+pub use crate::hypr::{
+    json_string, valid_window_ref_token, GetPropKind as PropName, WorkspaceMode,
+};
 
 pub const MAX_ARGS: usize = 16;
 pub const MAX_ARG_BYTES: usize = 2048;
@@ -185,23 +187,6 @@ impl Query {
             Query::ActiveWorkspace => "j/activeworkspace",
             Query::Layers => "j/layers",
             Query::Instances => "j/instances",
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum WorkspaceMode {
-    Dwindle,
-    Floating,
-    Scrolling,
-}
-
-impl WorkspaceMode {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Dwindle => "dwindle",
-            Self::Floating => "floating",
-            Self::Scrolling => "scrolling",
         }
     }
 }

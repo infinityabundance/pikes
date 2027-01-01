@@ -52,8 +52,7 @@ use common::{
 use protocol::HELLO_LINE;
 use protocol::{
     decode_callback_target, encode_callback_target, encode_install, encode_policy_request,
-    encode_policy_request_with_tags, encode_policy_request_with_tags_window,
-    encode_policy_request_with_window, encode_policy_result, parse_chord, parse_eval_request,
+    encode_policy_request_with, encode_policy_result, parse_chord, parse_eval_request,
     parse_hello_response, parse_install_error, parse_install_response, parse_policy_request,
     parse_policy_result, parse_reload_request, parse_rule_opacity, parse_runtime_action,
     parse_runtime_config_layout, parse_runtime_env, parse_runtime_invoked, parse_runtime_on,
@@ -878,7 +877,13 @@ fn alias_generation_tokens_never_reuse_and_fail_closed_on_uncertain_ack() {
     let tx1 = translate(&report, &prefix1).expect("tx1");
     let (alias1, _) = tx1.aliases[0].clone();
     assert!(alias1.starts_with("cabc-1-"), "alias={alias1}");
-    book.mark_sent(token1, tx1.bindings.len(), tx1.native_count, &tx1.aliases);
+    book.mark_sent_with_action(
+        token1,
+        tx1.bindings.len(),
+        tx1.native_count,
+        &tx1.aliases,
+        None,
+    );
     // While the transaction is unacknowledged, external dispatch is disabled
     // with an explicit reason rather than resolving to any command.
     assert_eq!(
@@ -887,12 +892,13 @@ fn alias_generation_tokens_never_reuse_and_fail_closed_on_uncertain_ack() {
     );
     assert_eq!(book.dropped_uncertain(), 1);
     assert_eq!(
-        book.resolve_ok(
+        book.resolve_ok_with_action(
             token1,
             1,
             tx1.bindings.len(),
             tx1.native_count,
-            tx1.aliases.len()
+            tx1.aliases.len(),
+            false,
         ),
         AckOutcome::Committed { generation: 1 }
     );
@@ -908,7 +914,13 @@ fn alias_generation_tokens_never_reuse_and_fail_closed_on_uncertain_ack() {
     let tx2 = translate(&report, &book.alias_prefix(token2)).expect("tx2");
     let (alias2, _) = tx2.aliases[0].clone();
     assert_ne!(alias1, alias2);
-    book.mark_sent(token2, tx2.bindings.len(), tx2.native_count, &tx2.aliases);
+    book.mark_sent_with_action(
+        token2,
+        tx2.bindings.len(),
+        tx2.native_count,
+        &tx2.aliases,
+        None,
+    );
     // Lost acknowledgement: dispatch stays fail-closed even for a known alias.
     book.timeout(token2);
     assert_eq!(
@@ -921,12 +933,13 @@ fn alias_generation_tokens_never_reuse_and_fail_closed_on_uncertain_ack() {
     );
     // Delayed ack from the old generation and mismatched tokens are ignored.
     assert_eq!(
-        book.resolve_ok(
+        book.resolve_ok_with_action(
             token1,
             1,
             tx1.bindings.len(),
             tx1.native_count,
-            tx1.aliases.len()
+            tx1.aliases.len(),
+            false,
         ),
         AckOutcome::Duplicate
     );
@@ -936,12 +949,13 @@ fn alias_generation_tokens_never_reuse_and_fail_closed_on_uncertain_ack() {
     assert!(book.is_uncertain());
     // Matching ack resolves the uncertainty and installs the new map only.
     assert_eq!(
-        book.resolve_ok(
+        book.resolve_ok_with_action(
             token2,
             2,
             tx2.bindings.len(),
             tx2.native_count,
-            tx2.aliases.len()
+            tx2.aliases.len(),
+            false,
         ),
         AckOutcome::Committed { generation: 2 }
     );
@@ -955,12 +969,13 @@ fn alias_generation_tokens_never_reuse_and_fail_closed_on_uncertain_ack() {
     );
     // Duplicate ack of the committed generation is ignored without state change.
     assert_eq!(
-        book.resolve_ok(
+        book.resolve_ok_with_action(
             token2,
             2,
             tx2.bindings.len(),
             tx2.native_count,
-            tx2.aliases.len()
+            tx2.aliases.len(),
+            false,
         ),
         AckOutcome::Duplicate
     );
@@ -970,11 +985,23 @@ fn alias_generation_tokens_never_reuse_and_fail_closed_on_uncertain_ack() {
     // clear fail-closed uncertainty (the authority may hold the older table).
     let token3 = book.begin_attempt();
     let tx3 = translate(&report, &book.alias_prefix(token3)).expect("tx3");
-    book.mark_sent(token3, tx3.bindings.len(), tx3.native_count, &tx3.aliases);
+    book.mark_sent_with_action(
+        token3,
+        tx3.bindings.len(),
+        tx3.native_count,
+        &tx3.aliases,
+        None,
+    );
     book.timeout(token3);
     let token4 = book.begin_attempt();
     let tx4 = translate(&report, &book.alias_prefix(token4)).expect("tx4");
-    book.mark_sent(token4, tx4.bindings.len(), tx4.native_count, &tx4.aliases);
+    book.mark_sent_with_action(
+        token4,
+        tx4.bindings.len(),
+        tx4.native_count,
+        &tx4.aliases,
+        None,
+    );
     assert_eq!(book.resolve_err(token4), AckOutcome::RejectedUncertain);
     assert!(book.is_uncertain());
     assert_eq!(
@@ -984,14 +1011,21 @@ fn alias_generation_tokens_never_reuse_and_fail_closed_on_uncertain_ack() {
     // A later matching success recovers consistently.
     let token5 = book.begin_attempt();
     let tx5 = translate(&report, &book.alias_prefix(token5)).expect("tx5");
-    book.mark_sent(token5, tx5.bindings.len(), tx5.native_count, &tx5.aliases);
+    book.mark_sent_with_action(
+        token5,
+        tx5.bindings.len(),
+        tx5.native_count,
+        &tx5.aliases,
+        None,
+    );
     assert_eq!(
-        book.resolve_ok(
+        book.resolve_ok_with_action(
             token5,
             5,
             tx5.bindings.len(),
             tx5.native_count,
-            tx5.aliases.len()
+            tx5.aliases.len(),
+            false,
         ),
         AckOutcome::Committed { generation: 5 }
     );
@@ -1003,14 +1037,21 @@ fn alias_generation_tokens_never_reuse_and_fail_closed_on_uncertain_ack() {
     // Inconsistent ack counts do not swap the map.
     let token6 = book.begin_attempt();
     let tx6 = translate(&report, &book.alias_prefix(token6)).expect("tx6");
-    book.mark_sent(token6, tx6.bindings.len(), tx6.native_count, &tx6.aliases);
+    book.mark_sent_with_action(
+        token6,
+        tx6.bindings.len(),
+        tx6.native_count,
+        &tx6.aliases,
+        None,
+    );
     assert_eq!(
-        book.resolve_ok(
+        book.resolve_ok_with_action(
             token6,
             6,
             tx6.bindings.len() + 1,
             tx6.native_count,
-            tx6.aliases.len()
+            tx6.aliases.len(),
+            false,
         ),
         AckOutcome::Inconsistent
     );
@@ -6846,15 +6887,16 @@ fn opacity_rule_parsing_override_precedence_and_tag_seeded_eval_are_bounded() {
         None
     );
 
-    let request = encode_policy_request_with_tags(
+    let request = encode_policy_request_with(
         7,
         2,
         3,
         "foot",
         "term",
-        &["transparent".to_string()],
+        Some(&["transparent".to_string()]),
         320,
         240,
+        None,
     )
     .unwrap();
     assert!(request.starts_with("policy? 7 2 3 "));
@@ -7332,45 +7374,58 @@ fn policy_request_monitor_dimensions_and_legacy_fail_closed_are_bounded() {
     assert_eq!(parsed.monitor, Some((320, 240)));
     assert!(parsed.tags.is_empty());
     assert_eq!(parsed.window, None);
-    let with_window =
-        encode_policy_request_with_window(7, 2, 3, "foot", "term", 320, 240, Some((300, 220)))
-            .unwrap();
-    assert_eq!(with_window.split_whitespace().count(), 10);
-    let parsed = parse_policy_request(&with_window).unwrap();
-    assert_eq!(parsed.window, Some((300, 220)));
-    let unknown_window =
-        encode_policy_request_with_window(7, 2, 3, "foot", "term", 320, 240, None).unwrap();
-    assert!(unknown_window.ends_with(" - -"));
-    assert_eq!(parse_policy_request(&unknown_window).unwrap().window, None);
-    let tagged_window = encode_policy_request_with_tags_window(
+    let with_window = encode_policy_request_with(
         7,
         2,
         3,
         "foot",
         "term",
-        &["keep".to_string()],
+        None,
         320,
         240,
-        Some((296, 216)),
+        Some(Some((300, 220))),
+    )
+    .unwrap();
+    assert_eq!(with_window.split_whitespace().count(), 10);
+    let parsed = parse_policy_request(&with_window).unwrap();
+    assert_eq!(parsed.window, Some((300, 220)));
+    let unknown_window =
+        encode_policy_request_with(7, 2, 3, "foot", "term", None, 320, 240, Some(None)).unwrap();
+    assert!(unknown_window.ends_with(" - -"));
+    assert_eq!(parse_policy_request(&unknown_window).unwrap().window, None);
+    let tagged_window = encode_policy_request_with(
+        7,
+        2,
+        3,
+        "foot",
+        "term",
+        Some(&["keep".to_string()]),
+        320,
+        240,
+        Some(Some((296, 216))),
     )
     .unwrap();
     assert_eq!(tagged_window.split_whitespace().count(), 11);
     let parsed = parse_policy_request(&tagged_window).unwrap();
     assert_eq!(parsed.tags, vec!["keep".to_string()]);
     assert_eq!(parsed.window, Some((296, 216)));
-    assert!(encode_policy_request_with_window(1, 1, 1, "a", "b", 320, 240, Some((0, 10))).is_err());
     assert!(
-        encode_policy_request_with_window(1, 1, 1, "a", "b", 320, 240, Some((10, 16385))).is_err()
+        encode_policy_request_with(1, 1, 1, "a", "b", None, 320, 240, Some(Some((0, 10)))).is_err()
     );
-    let request = encode_policy_request_with_tags(
+    assert!(
+        encode_policy_request_with(1, 1, 1, "a", "b", None, 320, 240, Some(Some((10, 16385))))
+            .is_err()
+    );
+    let request = encode_policy_request_with(
         7,
         2,
         3,
         "foot",
         "term",
-        &["transparent".to_string()],
+        Some(&["transparent".to_string()]),
         320,
         240,
+        None,
     )
     .unwrap();
     assert_eq!(request.split_whitespace().count(), 9);

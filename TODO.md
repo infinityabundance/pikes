@@ -3710,7 +3710,7 @@ claim without evidence. Keep classifications honest and the authority razor-thin
   `input:kb_layout` and `input:kb_variant`, both implemented (Q23/Q24);
   unknown input option names remain rejected. **D259 exhaustive dynamic census
   and dispatch closure:** the independent inventory now has **107 consumer
-  contracts** (`Q01`..`Q107`): **71 Implemented / 18 Partial / 18 Missing**
+  contracts** (`Q01`..`Q107`): **73 Implemented / 18 Partial / 16 Missing**
   (3 also Environment blocked), 0 Verified parity. D269 implemented pinned
   `hl.dsp.layout("togglesplit")` (Q87) and
   `hl.dsp.window.swap({ direction = "l|r|u|d" })` (Q88) via bounded
@@ -3990,7 +3990,25 @@ claim without evidence. Keep classifications honest and the authority razor-thin
   `ext_foreign_toplevel_image_capture_source_manager_v1`,
   `ext_output_image_capture_source_manager_v1`,
   `hyprland_toplevel_export_manager_v1` and
-  `wp_single_pixel_buffer_manager_v1` rows.
+  `wp_single_pixel_buffer_manager_v1` rows. **D280 keybinding replay
+  closure:** Q78 `hl.dsp.send_key_state({ mods, key, state[, window] })` and
+  Q77 legacy `sendshortcut <mods>,<key>,<window>` are now Implemented. The
+  adapter parses the exact bounded Lua object call (field order/whitespace
+  tolerant, ASCII double-quoted strings without escapes, omitted/empty/
+  `activewindow` window only) and the exact 3-field comma form (trimmed
+  fields), using the shared modifier and keyboard-key parsers; other window
+  targets, extra/duplicate fields, escapes, malformed commas and pointer
+  pseudo-keycodes are rejected. They map to authority control commands
+  `omarchy-key-state <mods> <keycode> down|up` and `omarchy-key-shortcut
+  <mods> <keycode>`, reusing the extracted `apply_adapter_key_request`
+  adapter key-injection helper (temporary modifiers, `wl_keyboard.modifiers`/
+  `key`, held-entry deadline/expiry, no compositor binding matching,
+  fail-closed while locked or without a focused target).
+  `tests/hypr_ipc_adapter.rs` proves down/up and legacy press/release to a
+  focused real client with modifiers restored, no configured binding fired,
+  bounded rejections and lock fail-closed. Inventory now **73 Implemented /
+  18 Partial / 16 Missing**, 0 Verified parity; historical 71/18/18 counts in
+  earlier notes remain pre-D280 and `requirements-v3.tsv` was not edited.
 - [ ] **Full-resolution real applications and capture.** Prove at 1440p, 4K and
   5K with real full-screen GTK, Qt, Chromium, wallpaper layer surfaces and
   multiple tiled/overlapping windows, plus capture, resizing, renderer recovery

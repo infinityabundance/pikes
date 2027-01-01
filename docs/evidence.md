@@ -20452,3 +20452,65 @@ no host devices, no Python). Artifacts are fresh under `lab/artifacts/`.
   `ext_output_image_capture_source_manager_v1`,
   `hyprland_toplevel_export_manager_v1` and
   `wp_single_pixel_buffer_manager_v1` rows.
+
+## D280 — Keybinding replay: `hl.dsp.send_key_state` and legacy `sendshortcut`
+
+- **Commands (all inside the bounded Docker lab).** Fresh orchestrator
+  verification after the subagent's implementation:
+  - `./lab/run fmt` → PASS (`fmt-1798824437`).
+  - `./lab/run shell -- sh -c 'cd /pikes && sh lab/ipc_consumer_audit.sh'` →
+    PASS (`shell-1798824442`): `rows=107 citations=188 content_matches=107
+    citation_matches=188 evidence_symbols=48 hyprctl_files=115
+    dispatch_files=45 dynamic_lines=65 companion_lines=21 uncovered_dynamic=0
+    uncovered_companion=0 pinned_commit=470ba00c2fc246eaa5903863d9a81c48225687e1
+    pinned_quickshell=0.3.2 verdict=PASS`; counts 73 Implemented / 18 Partial
+    / 16 Missing, 0 Verified parity.
+  - `./lab/run shell -- sh -c 'cd /pikes && cargo test --locked --offline
+    --features lab-hooks -j 2 --test hypr_ipc_adapter --test compat_lua_adapter
+    --test input --test wm --test session_lock --test architecture_budget --
+    --test-threads=2'` → exit 0: architecture_budget 6/0,
+    compat_lua_adapter 93/0, hypr_ipc_adapter 42/0, input 12/0, session_lock
+    22/0/1 ignored, wm 31/0.
+  - `./lab/run test` → PASS, **1,083 passed / 0 failed / 61 ignored**
+    (`test-1798824477`, 68 s, peak 541,253,632 B, oom_kill 0).
+  - `./lab/run budget` → PASS (`budget-1798824548`): authority
+    **52,364/52,400** SLOC (36 headroom; max module 5,386/6,000;
+    `session/mod.rs` raw 6,784/7,130), adapter Rust **13,364/13,450** (86
+    headroom), deployment **72,630/72,800**, authority stripped
+    **4,692,136/4,700,000 B**, lua adapter stripped 1,142,376/1,220,000 B,
+    hypr adapter stripped 695,256/695,800 B, deployment stripped
+    6,529,768/6,650,000 B, `budget_verdict=PASS`; pre-existing informational
+    `bench: split_cpu_budget_5pct=FAIL` unchanged and perf court
+    `budget=PASS`.
+  - Subagent also reported: fmt `fmt-1798824295`, audit `shell-1798824265`,
+    inventory schema test `shell-1798824268`, full test `test-1798824299`
+    (1,083/0/61), budget `budget-1798824232` PASS, `cargo clippy --lib --bins
+    -- -D warnings` `shell-1798824272` PASS, focused clippy on
+    `hypr_ipc_adapter`/`compat_lua_adapter` `shell-1798824290` PASS; full
+    `./lab/run clippy` not run due to pre-existing unrelated
+    `unusual_byte_groupings` errors in `src/session/adapter_ipc.rs` tests.
+- **Behavior-preservation evidence.** Adapter consolidation (13,449 -> 13,364
+  before/after feature) replaced only structurally equivalent patterns:
+  shared child-stop/start-call/log helpers with identical `event ...` output
+  strings, `ActionCounts` status classification rewritten as equivalent
+  early-return + match arms (identical result/reason labels for every status),
+  shared `live_snapshot` preserving `last_snapshot` updates and locked/wm
+  handling, shared key/modifier/`WorkspaceMode` parsing relocated with the
+  same 76-key name table (verified identical against HEAD) and same modifier
+  mapping, `StateError` reproducing identical message text at the
+  `parse_state_response` boundary, `valid_rule_tag` delegating to the identical
+  `valid_window_tag`, and removed redundant API wrappers whose callers now
+  invoke the shared inner functions. Authority `apply_adapter_key_request`
+  preserves every validation/order/event/status effect of the original handler;
+  the adapter wrapper still records `note_key_rejected()` on rejection.
+- **Semantics/bounds.** Accepted forms and rejections as documented in D280;
+  replay targets the focused keyboard-capable client, fails closed while
+  locked or without focus, uses the existing held-key bound
+  (`MAX_ADAPTER_KEYS_HELD`) and deadline cleanup, restores physical modifiers
+  and never enters compositor binding dispatch.
+- **Non-claims.** Only omitted/empty/`activewindow` window targets are
+  supported; explicit window addresses/classes/titles/pids are rejected
+  honestly. No differential/oracle/compat-court or live desktop run, no
+  `wayland-info` re-measurement; historical 18/71 counts remain pre-D276..D280.
+  No Verified parity is claimed; `requirements-v3.tsv` and budgets were not
+  edited.
